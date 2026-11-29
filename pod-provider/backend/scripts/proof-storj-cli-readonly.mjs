@@ -111,22 +111,24 @@ test('successful read-only Storj preflight never asserts release acceptance',()=
   'exactVersionRetentionVerified','operatorIndependenceVerified',
   'monotonicLatestHeadVerified','releaseAccepted'
  ])assert.equal(v[field],false);
- assert.equal(r.commands.length,14);
+ assert.equal(r.commands.length,13);
  assert.match(r.commands.at(-2),/get-bucket-versioning/u);
  assert.match(r.commands.at(-1),/get-object-lock-configuration/u);
  assert.ok(r.commands.slice(1,-2).every(c=>c.startsWith('configure get ')));
+ assert.ok(!r.commands.some(c=>c.includes('aws_secret_access_key')));
+ assert.ok(!r.stdout.includes('fixture-only-reader-secret'));
 
  assert.ok(r.commands.every(c=>!/(put-object|delete-object|put-bucket)/u.test(c)));
 });
 for(const [kind,reason,count] of [
- ['badversion','STORJ_VERSIONING_NOT_VERIFIED',13],
- ['emptyversion','STORJ_VERSIONING_NOT_VERIFIED',13],
- ['failversion','STORJ_VERSIONING_READ_UNAVAILABLE',13],
- ['badlock','STORJ_DEFAULT_COMPLIANCE_400D_NOT_VERIFIED',14],
- ['governance','STORJ_DEFAULT_COMPLIANCE_400D_NOT_VERIFIED',14],
- ['noretention','STORJ_DEFAULT_COMPLIANCE_400D_NOT_VERIFIED',14],
- ['lockabsent','STORJ_DEFAULT_COMPLIANCE_400D_NOT_VERIFIED',14],
- ['faillock','STORJ_OBJECT_LOCK_READ_UNAVAILABLE',14],
+ ['badversion','STORJ_VERSIONING_NOT_VERIFIED',12],
+ ['emptyversion','STORJ_VERSIONING_NOT_VERIFIED',12],
+ ['failversion','STORJ_VERSIONING_READ_UNAVAILABLE',12],
+ ['badlock','STORJ_DEFAULT_COMPLIANCE_400D_NOT_VERIFIED',13],
+ ['governance','STORJ_DEFAULT_COMPLIANCE_400D_NOT_VERIFIED',13],
+ ['noretention','STORJ_DEFAULT_COMPLIANCE_400D_NOT_VERIFIED',13],
+ ['lockabsent','STORJ_DEFAULT_COMPLIANCE_400D_NOT_VERIFIED',13],
+ ['faillock','STORJ_OBJECT_LOCK_READ_UNAVAILABLE',13],
  ['cli1','STORJ_AWS_CLI_VERSION_UNSUPPORTED',1]
 ])test('fails closed on '+kind,()=>{
  const r=run(kind);

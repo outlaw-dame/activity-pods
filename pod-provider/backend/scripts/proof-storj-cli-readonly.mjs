@@ -206,3 +206,30 @@ for(const [source,body] of [
  assert.equal(r.stdout,'');
  assert.deepEqual(r.commands,['']);
 });
+
+test('rejects CR-only config before any AWS CLI invocation',()=>{
+ const r=run('pass',{TEST_CONFIG_BODY:'[default]\rdata_path=/tmp/forged-s3-models\r'});
+ assert.notEqual(r.status,0);
+ assert.equal(r.stderr.trim(),'REFUSED: STORJ_OPERATOR_CONFIG_ENCODING_UNSAFE');
+ assert.equal(r.stdout,'');
+ assert.deepEqual(r.commands,['']);
+});
+for(const [name,body] of [
+ ['nonbreaking-space','[default]\n\u00a0data_path=/tmp/forged-s3-models\n'],
+ ['form-feed','[default]\n\fdata_path=/tmp/forged-s3-models\n'],
+ ['CRLF','[default]\r\nlogin_session=untrusted\r\n'],
+ ['null-byte','[default]\nlogin_session=untrusted\x00\n']
+])test('rejects '+name+' in AWS config before CLI startup',()=>{
+ const r=run('pass',{TEST_CONFIG_BODY:body});
+ assert.notEqual(r.status,0);
+ assert.equal(r.stderr.trim(),'REFUSED: STORJ_OPERATOR_CONFIG_ENCODING_UNSAFE');
+ assert.equal(r.stdout,'');
+ assert.deepEqual(r.commands,['']);
+});
+test('rejects non-ASCII credentials file before CLI startup',()=>{
+ const r=run('pass',{TEST_CREDENTIALS_BODY:'[storj-custody-reader]\naws_access_key_id=reader\u00a0\n'});
+ assert.notEqual(r.status,0);
+ assert.equal(r.stderr.trim(),'REFUSED: STORJ_OPERATOR_CONFIG_ENCODING_UNSAFE');
+ assert.equal(r.stdout,'');
+ assert.deepEqual(r.commands,['']);
+});

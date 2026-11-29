@@ -348,7 +348,7 @@ profile name `storj-custody-reader`:
 ```sh
 aws configure --profile storj-custody-reader
 # region: us-east-1; default output: json
-# enter the Storj S3 access and secret keys only at the two hidden/sensitive prompts
+# enter Storj S3 access and secret keys in your trusted local Terminal only
 aws configure set s3.addressing_style path --profile storj-custody-reader
 bash pod-provider/backend/scripts/probe-storj-cli-readonly.sh
 ```

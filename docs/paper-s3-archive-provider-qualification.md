@@ -381,6 +381,14 @@ models can initialize before `--profile`, while login sessions can
 outrank static credentials. This conservative scan includes **all**
 profiles, so the operator should remove those settings from the
 trusted local test environment rather than bypass the guard.
+Because AWS CLI's Python INI parser can accept CR-only line endings
+and Unicode whitespace that a shell grep misses, the preflight now
+rejects **any** bytes in the AWS CLI config and credentials files
+other than printable ASCII, TAB, and LF before invoking AWS CLI.
+Files with CRLF, non-ASCII comments, binary/NUL or unusual whitespace
+must be normalized locally in a trusted test profile or by a separate
+operator; never bypass the guard. The scan reports only a redacted
+refusal code and never emits raw file content or credentials.
 It checks the named profile for role, `credential_process`,
 web identity, AWS login sessions and SSO settings using **local** `aws configure get`
 calls and requires a static access key ID. It **does not inspect

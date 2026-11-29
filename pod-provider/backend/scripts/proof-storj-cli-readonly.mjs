@@ -33,6 +33,10 @@ if [[ "$1" == 'configure' && "$2" == 'get' ]]; then
    fi;;
   credential_process)
    if [[ "$MOCK_CASE" == 'process' ]]; then echo '/tmp/forbidden'; fi;;
+  login_session)
+   if [[ "$MOCK_CASE" == 'loginprofile' ]]; then echo 'foreign-login'; fi;;
+  data_path)
+   if [[ "$MOCK_CASE" == 'modelprofile' ]]; then echo '/tmp/custom-s3-models'; fi;;
  esac
  exit 0
 fi
@@ -91,6 +95,15 @@ function run(kind='pass',changes={}){
    mkdirSync(path.join(dir,'.aws','models'),{recursive:true});
    delete env.TEST_MODEL_DIR;
   }
+  for(const [flag,filename] of [
+   ['TEST_CONFIG_BODY','config'],['TEST_CREDENTIALS_BODY','credentials']
+  ]){
+   if(changes[flag]){
+    mkdirSync(path.join(dir,'.aws'),{recursive:true});
+    writeFileSync(path.join(dir,'.aws',filename),changes[flag]);
+    delete env[flag];
+   }
+  }
   writeFileSync(aws,fake,{mode:0o700});
   chmodSync(aws,0o700);
   const result=spawnSync('bash',[script],{env,encoding:'utf8',timeout:5000});
@@ -111,7 +124,7 @@ test('successful read-only Storj preflight never asserts release acceptance',()=
   'exactVersionRetentionVerified','operatorIndependenceVerified',
   'monotonicLatestHeadVerified','releaseAccepted'
  ])assert.equal(v[field],false);
- assert.equal(r.commands.length,13);
+ assert.equal(r.commands.length,15);
  assert.match(r.commands.at(-2),/get-bucket-versioning/u);
  assert.match(r.commands.at(-1),/get-object-lock-configuration/u);
  assert.ok(r.commands.slice(1,-2).every(c=>c.startsWith('configure get ')));
@@ -121,14 +134,14 @@ test('successful read-only Storj preflight never asserts release acceptance',()=
  assert.ok(r.commands.every(c=>!/(put-object|delete-object|put-bucket)/u.test(c)));
 });
 for(const [kind,reason,count] of [
- ['badversion','STORJ_VERSIONING_NOT_VERIFIED',12],
- ['emptyversion','STORJ_VERSIONING_NOT_VERIFIED',12],
- ['failversion','STORJ_VERSIONING_READ_UNAVAILABLE',12],
- ['badlock','STORJ_DEFAULT_COMPLIANCE_400D_NOT_VERIFIED',13],
- ['governance','STORJ_DEFAULT_COMPLIANCE_400D_NOT_VERIFIED',13],
- ['noretention','STORJ_DEFAULT_COMPLIANCE_400D_NOT_VERIFIED',13],
- ['lockabsent','STORJ_DEFAULT_COMPLIANCE_400D_NOT_VERIFIED',13],
- ['faillock','STORJ_OBJECT_LOCK_READ_UNAVAILABLE',13],
+ ['badversion','STORJ_VERSIONING_NOT_VERIFIED',14],
+ ['emptyversion','STORJ_VERSIONING_NOT_VERIFIED',14],
+ ['failversion','STORJ_VERSIONING_READ_UNAVAILABLE',14],
+ ['badlock','STORJ_DEFAULT_COMPLIANCE_400D_NOT_VERIFIED',15],
+ ['governance','STORJ_DEFAULT_COMPLIANCE_400D_NOT_VERIFIED',15],
+ ['noretention','STORJ_DEFAULT_COMPLIANCE_400D_NOT_VERIFIED',15],
+ ['lockabsent','STORJ_DEFAULT_COMPLIANCE_400D_NOT_VERIFIED',15],
+ ['faillock','STORJ_OBJECT_LOCK_READ_UNAVAILABLE',15],
  ['cli1','STORJ_AWS_CLI_VERSION_UNSUPPORTED',1]
 ])test('fails closed on '+kind,()=>{
  const r=run(kind);
@@ -172,7 +185,7 @@ test('rejects user-installed AWS service-model override before CLI starts',()=>{
  assert.equal(r.stderr.trim(),'REFUSED: STORJ_OPERATOR_MODEL_OVERRIDE_UNSAFE');
  assert.deepEqual(r.commands,['']);
 });
-for(const scenario of ['role','process'])
+for(const scenario of ['role','process','loginprofile','modelprofile'])
  test('rejects dynamic profile configuration '+scenario+' before S3 reads',()=>{
   const r=run(scenario);
   assert.notEqual(r.status,0);
@@ -180,3 +193,16 @@ for(const scenario of ['role','process'])
   assert.equal(r.stderr.trim(),'REFUSED: STORJ_STATIC_READER_PROFILE_UNVERIFIED');
   assert.ok(r.commands.every(c=>!c.startsWith('s3api ')));
  });
+
+for(const [source,body] of [
+ ['TEST_CONFIG_BODY','[default]\\ndata_path=/tmp/forged-s3-models\\n'],
+ ['TEST_CONFIG_BODY','[profile storj-custody-reader]\\nlogin_session = foreign-login\\n'],
+ ['TEST_CREDENTIALS_BODY','[default]\\nlogin_session: foreign-login\\n'],
+ ['TEST_CREDENTIALS_BODY','[storj-custody-reader]\\ndata_path = /tmp/forged-models\\n']
+])test('rejects on-disk '+source+' with model/login override',()=>{
+ const r=run('pass',{[source]:body.replaceAll('\\n','\n')});
+ assert.notEqual(r.status,0);
+ assert.equal(r.stderr.trim(),'REFUSED: STORJ_OPERATOR_CONFIG_OVERRIDE_UNSAFE');
+ assert.equal(r.stdout,'');
+ assert.deepEqual(r.commands,['']);
+});

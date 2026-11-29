@@ -16,6 +16,8 @@ on:
       - 'pod-provider/backend/candidates/oauth-portable-s3-custody-readonly.mjs'
       - 'pod-provider/backend/scripts/proof-oauth-portable-s3-custody.mjs'
       - 'pod-provider/backend/scripts/probe-oauth-portable-s3-custody.mjs'
+      - 'pod-provider/backend/scripts/probe-storj-cli-readonly.sh'
+      - 'pod-provider/backend/scripts/proof-storj-cli-readonly.mjs'
       - 'pod-provider/backend/candidates/oauth-portable-s3-receipt-writer.mjs'
       - 'pod-provider/backend/scripts/proof-oauth-portable-s3-receipt-writer.mjs'
       - 'pod-provider/backend/candidates/oauth-pre-deny-signed-head.mjs'
@@ -83,6 +85,9 @@ jobs:
           node --check pod-provider/backend/candidates/oauth-portable-s3-custody-readonly.mjs
           node --check pod-provider/backend/scripts/proof-oauth-portable-s3-custody.mjs
           node --check pod-provider/backend/scripts/probe-oauth-portable-s3-custody.mjs
+          bash -n pod-provider/backend/scripts/probe-storj-cli-readonly.sh
+          node --check pod-provider/backend/scripts/proof-storj-cli-readonly.mjs
+          node pod-provider/backend/scripts/proof-storj-cli-readonly.mjs
           node --check pod-provider/backend/candidates/oauth-portable-s3-receipt-writer.mjs
           node --check pod-provider/backend/scripts/proof-oauth-portable-s3-receipt-writer.mjs
           PAPER_OAUTH_PORTABLE_WORM_DISPOSABLE=confirmed node pod-provider/backend/scripts/proof-oauth-portable-s3-receipt-writer.mjs
@@ -145,7 +150,7 @@ jobs:
           node --check pod-provider/backend/scripts/proof-oauth-portable-s3-hostile-lock.mjs
           node pod-provider/backend/scripts/proof-oauth-portable-s3-hostile-lock.mjs
           node pod-provider/backend/scripts/proof-oauth-portable-s3-custody.mjs
-          if grep -R -nE 'oauth-portable-s3-custody-readonly|probe-oauth-portable-s3-custody|oauth-portable-s3-receipt-writer|oauth-portable-s3-writeonce-probe|probe-oauth-portable-s3-writeonce|oauth-portable-s3-hostile-lock-probe|probe-oauth-portable-s3-hostile-lock' pod-provider/backend/services; then
+          if grep -R -nE 'oauth-portable-s3-custody-readonly|probe-oauth-portable-s3-custody|probe-storj-cli-readonly|proof-storj-cli-readonly|oauth-portable-s3-receipt-writer|oauth-portable-s3-writeonce-probe|probe-oauth-portable-s3-writeonce|oauth-portable-s3-hostile-lock-probe|probe-oauth-portable-s3-hostile-lock' pod-provider/backend/services; then
             echo '::error::Do not wire unapproved portable S3 evidence into production'
             exit 1
           fi

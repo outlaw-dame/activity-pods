@@ -28,6 +28,27 @@ if [[ -e "$HOME/.aws/models" || -L "$HOME/.aws/models" ]]; then
   refuse 'STORJ_OPERATOR_MODEL_OVERRIDE_UNSAFE'
 fi
 
+# The CLI may honor data_path from the default profile *before* --profile.
+# Login-session credentials may also outrank named static credentials.
+# Reject these dangerous options from BOTH default on-disk AWS INI files
+# before even starting aws --version. Scan all sections conservatively;
+# a different profile is not evidence that a global provider cannot load.
+for config_file in "$HOME/.aws/config" "$HOME/.aws/credentials"; do
+  if [[ -e "$config_file" || -L "$config_file" ]]; then
+    [[ -f "$config_file" && -r "$config_file" ]] || \
+      refuse 'STORJ_OPERATOR_CONFIG_UNREADABLE'
+    if LC_ALL=C grep -Eiq \
+      '^[[:space:]]*(data_path|login_session)[[:space:]]*[:=]' \
+      "$config_file"; then
+      refuse 'STORJ_OPERATOR_CONFIG_OVERRIDE_UNSAFE'
+    else
+      grep_status=$?
+      [[ "$grep_status" -eq 1 ]] || refuse 'STORJ_OPERATOR_CONFIG_UNREADABLE'
+    fi
+  fi
+done
+unset config_file grep_status
+
 command -v aws >/dev/null 2>&1 || refuse 'STORJ_AWS_CLI_MISSING'
 version_output=$(aws --version 2>&1) || refuse 'STORJ_AWS_CLI_INVALID'
 [[ "$version_output" == aws-cli/2.* ]] || refuse 'STORJ_AWS_CLI_VERSION_UNSUPPORTED'
@@ -37,7 +58,7 @@ version_output=$(aws --version 2>&1) || refuse 'STORJ_AWS_CLI_INVALID'
 # reads local config only; its output is captured and never printed.
 for field in role_arn source_profile credential_source credential_process \
   web_identity_token_file sso_session sso_start_url sso_account_id \
-  sso_role_name; do
+  sso_role_name login_session data_path; do
   config_value=$(aws configure get "$field" --profile storj-custody-reader \
     2>/dev/null) || config_value=''
   [[ -z "$config_value" ]] || refuse 'STORJ_STATIC_READER_PROFILE_UNVERIFIED'

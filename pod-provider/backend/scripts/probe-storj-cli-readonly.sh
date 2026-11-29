@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Non-activated, read-only qualification of an existing Storj disposable bucket.
+# No S3 mutations; no credential values or raw SDK errors written to logs.
+set -euo pipefail
+
+refuse() {
+  printf 'REFUSED: %s\n' "$1" >&2
+  exit 1
+}
+
+# Reject ambient identities, alternate endpoints and custom trust overrides.
+for variable in AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN \
+  AWS_PROFILE AWS_ENDPOINT_URL AWS_ENDPOINT_URL_S3 AWS_CA_BUNDLE \
+  AWS_IGNORE_CONFIGURED_ENDPOINT_URLS; do
+  if [[ -n "${!variable:-}" ]]; then
+    refuse 'STORJ_OPERATOR_ENVIRONMENT_UNSAFE'
+  fi
+done
+
+command -v aws >/dev/null 2>&1 || refuse 'STORJ_AWS_CLI_MISSING'
+version_output=$(aws --version 2>&1) || refuse 'STORJ_AWS_CLI_INVALID'
+[[ "$version_output" == aws-cli/2.* ]] || refuse 'STORJ_AWS_CLI_VERSION_UNSUPPORTED'
+
+# Explicit HTTPS endpoint, region and principal; no changes to default profiles.
+# The only API operations below are reads; bounded standard retries apply.
+options=(
+  --bucket paper-worm-disposable
+  --endpoint-url https://gateway.storjshare.io
+  --region us-east-1
+  --profile storj-custody-reader
+  --cli-connect-timeout 10
+  --cli-read-timeout 20
+  --no-cli-auto-prompt
+  --no-cli-pager
+  --output text
+)
+export AWS_PAGER='' AWS_EC2_METADATA_DISABLED=true
+export AWS_RETRY_MODE=standard AWS_MAX_ATTEMPTS=3
+
+observed_versioning=$(aws s3api get-bucket-versioning \
+  "${options[@]}" --query 'Status' 2>/dev/null) || \
+  refuse 'STORJ_VERSIONING_READ_UNAVAILABLE'
+[[ "$observed_versioning" == 'Enabled' ]] || \
+  refuse 'STORJ_VERSIONING_NOT_VERIFIED'
+
+# Object Lock, COMPLIANCE and duration are evaluated on the same read response.
+# Exactly 400 Days qualifies. A whole-year rule needs at least two Years.
+lock_pass=$(aws s3api get-object-lock-configuration \
+  "${options[@]}" --query \
+  'ObjectLockConfiguration.ObjectLockEnabled==`"Enabled"` && ObjectLockConfiguration.Rule.DefaultRetention.Mode==`"COMPLIANCE"` && (ObjectLockConfiguration.Rule.DefaultRetention.Days>=`400` || ObjectLockConfiguration.Rule.DefaultRetention.Years>=`2`)' \
+  2>/dev/null) || refuse 'STORJ_OBJECT_LOCK_READ_UNAVAILABLE'
+case "$lock_pass" in
+  True|true) ;;
+  *) refuse 'STORJ_DEFAULT_COMPLIANCE_400D_NOT_VERIFIED' ;;
+esac
+
+# Read-only configuration observation, NOT independent live custody certificate.
+printf '%s\n' '{"schema":"paper.storj-custody.readonly-preflight.v1","provider":"storj","bucket":"paper-worm-disposable","versioning":"Enabled","objectLock":"Enabled","defaultRetentionMode":"COMPLIANCE","defaultRetentionAtLeastDays":400,"exactVersionRetentionVerified":false,"operatorIndependenceVerified":false,"monotonicLatestHeadVerified":false,"releaseAccepted":false}'

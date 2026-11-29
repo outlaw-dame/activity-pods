@@ -233,3 +233,12 @@ test('rejects non-ASCII credentials file before CLI startup',()=>{
  assert.equal(r.stdout,'');
  assert.deepEqual(r.commands,['']);
 });
+
+test('accepts repeated printable ASCII config without od duplicate compression',()=>{
+ const plain='[default]\n#'+'-'.repeat(320)+'\n';
+ const r=run('pass',{TEST_CONFIG_BODY:plain});
+ assert.equal(r.status,0,r.stderr);
+ assert.equal(JSON.parse(r.stdout).releaseAccepted,false);
+ assert.ok(r.commands.some(c=>c.startsWith('s3api get-bucket-versioning')));
+ assert.ok(r.commands.some(c=>c.startsWith('s3api get-object-lock-configuration')));
+});

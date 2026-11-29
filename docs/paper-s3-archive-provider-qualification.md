@@ -369,6 +369,18 @@ returns a redacted `REFUSED` code and a nonzero exit; no S3 writes
 or deletion attempts exist in the script. Read-only calls use bounded
 standard-mode retries (3 attempts); no mutation is ever retried.
 
+The first Codex security review identified two important AWS CLI
+ambient override paths. Before any S3 request, the helper rejects
+`AWS_CONFIG_FILE`, `AWS_SHARED_CREDENTIALS_FILE`,
+`AWS_DATA_PATH`, alternate AWS identity/endpoint/CA environment
+variables, and any `~/.aws/models` custom-model directory.
+It checks the named profile for role, `credential_process`,
+web identity and SSO settings using **local** `aws configure get`
+calls and requires a static access key ID. It **does not inspect
+or print the secret key**; the first actual S3 read verifies the
+credential pair. Do not run the script with `bash -x`; it also
+disables inherited shell tracing to avoid accidental disclosure.
+
 A **successful local report is still not a signed independent
 certificate**. A qualified human custodian must retain separate
 API responses, verify access identity/permissions out of band, and

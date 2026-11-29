@@ -37,6 +37,20 @@ for config_file in "$HOME/.aws/config" "$HOME/.aws/credentials"; do
   if [[ -e "$config_file" || -L "$config_file" ]]; then
     [[ -f "$config_file" && -r "$config_file" ]] || \
       refuse 'STORJ_OPERATOR_CONFIG_UNREADABLE'
+    # Python's RawConfigParser treats CR-only line endings and Unicode
+    # whitespace as delimiters. Grep's C-locale line regex does not.
+    # Constrain trusted test-host INI input to printable ASCII, TAB and LF
+    # BEFORE invoking AWS CLI. This rejects all NUL, CR, Unicode whitespace
+    # and binary encodings without ever displaying the configuration.
+    if ! LC_ALL=C od -An -tu1 "$config_file" 2>/dev/null |
+      LC_ALL=C awk '{
+        for(i=1;i<=NF;i++){
+          c=$i+0;
+          if (!((c>=32&&c<=126)||c==9||c==10)) exit 1
+        }
+      }'; then
+      refuse 'STORJ_OPERATOR_CONFIG_ENCODING_UNSAFE'
+    fi
     if LC_ALL=C grep -Eiq \
       '^[[:space:]]*(data_path|login_session)[[:space:]]*[:=]' \
       "$config_file"; then

@@ -328,6 +328,70 @@ owner account lifecycle, positive hosted signup and independent
 human security review are still required. Production signup and
 release remain CLOSED.
 
+### Current Storj test project: AWS CLI-only read-only gate
+
+The operator has created a separate restricted S3 credential called
+`paper-custody-reader`, scoped to the empty Storj test bucket
+`paper-worm-disposable` in the `APods_test` project. The Storj web UI
+shows **Read**, **List**, **GetObjectRetention**, and
+**GetObjectLockConfiguration**; the credential carries no verified
+independent-custodian or production authority. The human operator
+controls its secret and must not copy the key, secret, encryption
+passphrase, full AWS config, or CLI `--debug` output into chats,
+logs, CI or source.
+
+For a minimal non-destructive on-Mac verification requiring only the
+**official AWS CLI v2** (https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html),
+configure the downloaded Storj **S3 key pair** locally under the exact
+profile name `storj-custody-reader`:
+
+```sh
+aws configure --profile storj-custody-reader
+# region: us-east-1; default output: json
+# enter Storj S3 access and secret keys in your trusted local Terminal only
+aws configure set s3.addressing_style path --profile storj-custody-reader
+bash pod-provider/backend/scripts/probe-storj-cli-readonly.sh
+```
+
+The script runs exactly two S3 read operations using the pinned
+`https://gateway.storjshare.io` endpoint and exact
+`paper-worm-disposable` bucket:
+`GetBucketVersioning` and `GetObjectLockConfiguration`.
+It checks **Enabled versioning**, **Enabled Object Lock**, and the
+**same-response** default retention `Mode=COMPLIANCE` with
+**Days >=400** or **Years >=2**. The only successful output is
+`paper.storj-custody.readonly-preflight.v1`, with all
+`releaseAccepted`, independent administration, exact-version receipt
+and monotonic-head assertions **false**. Any missing/malformed rule,
+GOVERNANCE, 399-day retention, suspended versioning, endpoint read
+error or unexpected credential/CA/endpoint environment override
+returns a redacted `REFUSED` code and a nonzero exit; no S3 writes
+or deletion attempts exist in the script. Read-only calls use bounded
+standard-mode retries (3 attempts); no mutation is ever retried.
+
+The first Codex security review identified two important AWS CLI
+ambient override paths. Before any S3 request, the helper rejects
+`AWS_CONFIG_FILE`, `AWS_SHARED_CREDENTIALS_FILE`,
+`AWS_DATA_PATH`, alternate AWS identity/endpoint/CA environment
+variables, and any `~/.aws/models` custom-model directory.
+It checks the named profile for role, `credential_process`,
+web identity and SSO settings using **local** `aws configure get`
+calls and requires a static access key ID. It **does not inspect
+or print the secret key**; the first actual S3 read verifies the
+credential pair. Do not run the script with `bash -x`; it also
+disables inherited shell tracing to avoid accidental disclosure.
+
+A **successful local report is still not a signed independent
+certificate**. A qualified human custodian must retain separate
+API responses, verify access identity/permissions out of band, and
+independently assess policy, account lifecycle and provider IAM.
+The user may share the one-line JSON report or redacted refusal
+code; these contain no access keys. If `STORJ_DEFAULT_COMPLIANCE_400D_NOT_VERIFIED`
+appears, run the individually documented read-only
+`get-object-lock-configuration` command to inspect the exact rule;
+do **not** change retention with this reader or upload a retained
+object as a workaround. `release=CLOSED` stays in force.
+
 ### Existing Storj bucket compatibility and non-destructive verification
 
 The Storj `APods_test` project has an existing **empty** bucket named

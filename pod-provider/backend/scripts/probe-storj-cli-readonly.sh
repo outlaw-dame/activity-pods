@@ -42,7 +42,7 @@ for config_file in "$HOME/.aws/config" "$HOME/.aws/credentials"; do
     # Constrain trusted test-host INI input to printable ASCII, TAB and LF
     # BEFORE invoking AWS CLI. This rejects all NUL, CR, Unicode whitespace
     # and binary encodings without ever displaying the configuration.
-    if ! LC_ALL=C od -An -tu1 "$config_file" 2>/dev/null |
+    if ! LC_ALL=C od -An -v -tu1 "$config_file" 2>/dev/null |
       LC_ALL=C awk '{
         for(i=1;i<=NF;i++){
           c=$i+0;

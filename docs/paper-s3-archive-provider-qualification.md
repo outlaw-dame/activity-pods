@@ -374,8 +374,15 @@ ambient override paths. Before any S3 request, the helper rejects
 `AWS_CONFIG_FILE`, `AWS_SHARED_CREDENTIALS_FILE`,
 `AWS_DATA_PATH`, alternate AWS identity/endpoint/CA environment
 variables, and any `~/.aws/models` custom-model directory.
+It also rejects any configuration-derived `data_path` or
+`login_session` entry in the operator's default `~/.aws/config`
+or `~/.aws/credentials` before starting the AWS CLI, since service
+models can initialize before `--profile`, while login sessions can
+outrank static credentials. This conservative scan includes **all**
+profiles, so the operator should remove those settings from the
+trusted local test environment rather than bypass the guard.
 It checks the named profile for role, `credential_process`,
-web identity and SSO settings using **local** `aws configure get`
+web identity, AWS login sessions and SSO settings using **local** `aws configure get`
 calls and requires a static access key ID. It **does not inspect
 or print the secret key**; the first actual S3 read verifies the
 credential pair. Do not run the script with `bash -x`; it also

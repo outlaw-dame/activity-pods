@@ -4,7 +4,7 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtempSync,writeFileSync,chmodSync,readFileSync,rmSync,existsSync} from 'node:fs';
+import {mkdtempSync,writeFileSync,chmodSync,readFileSync,rmSync,existsSync,mkdirSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {spawnSync} from 'node:child_process';
@@ -19,6 +19,20 @@ if [[ "$1" == '--version' ]]; then
  case "$MOCK_CASE" in
   cli1) echo 'aws-cli/1.99.0 Python/3';;
   *) echo 'aws-cli/2.99.0 Python/3 Darwin/24';;
+ esac
+ exit 0
+fi
+if [[ "$1" == 'configure' && "$2" == 'get' ]]; then
+ [[ "$*" == *'--profile storj-custody-reader'* ]] || exit 27
+ case "$3" in
+  aws_access_key_id) echo 'fixture-only-reader-key-id';;
+  aws_secret_access_key) echo 'fixture-only-reader-secret';;
+  role_arn)
+   if [[ "$MOCK_CASE" == 'role' ]]; then
+    echo 'arn:aws:iam::000000000000:role/forbidden';
+   fi;;
+  credential_process)
+   if [[ "$MOCK_CASE" == 'process' ]]; then echo '/tmp/forbidden'; fi;;
  esac
  exit 0
 fi
@@ -60,14 +74,23 @@ function run(kind='pass',changes={}){
  const dir=mkdtempSync(path.join(tmpdir(),'paper-storj-cli-proof-'));
  const log=path.join(dir,'commands');
  const aws=path.join(dir,'aws');
- const env={...process.env,PATH:dir+':'+process.env.PATH,MOCK_LOG:log,MOCK_CASE:kind};
+ const env={...process.env,HOME:dir,PATH:dir+':'+process.env.PATH,MOCK_LOG:log,MOCK_CASE:kind};
  for(const name of [
   'AWS_ACCESS_KEY_ID','AWS_SECRET_ACCESS_KEY','AWS_SESSION_TOKEN',
   'AWS_PROFILE','AWS_ENDPOINT_URL','AWS_ENDPOINT_URL_S3',
-  'AWS_CA_BUNDLE','AWS_IGNORE_CONFIGURED_ENDPOINT_URLS'
+  'AWS_CA_BUNDLE','AWS_IGNORE_CONFIGURED_ENDPOINT_URLS',
+  'AWS_SHARED_CREDENTIALS_FILE','AWS_CONFIG_FILE','AWS_DATA_PATH',
+  'AWS_ROLE_ARN','AWS_WEB_IDENTITY_TOKEN_FILE',
+  'AWS_CONTAINER_CREDENTIALS_RELATIVE_URI','AWS_CONTAINER_CREDENTIALS_FULL_URI',
+  'AWS_CONTAINER_AUTHORIZATION_TOKEN','AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE',
+  'BOTO_CONFIG'
  ])delete env[name];
  Object.assign(env,changes);
  try{
+  if(changes.TEST_MODEL_DIR){
+   mkdirSync(path.join(dir,'.aws','models'),{recursive:true});
+   delete env.TEST_MODEL_DIR;
+  }
   writeFileSync(aws,fake,{mode:0o700});
   chmodSync(aws,0o700);
   const result=spawnSync('bash',[script],{env,encoding:'utf8',timeout:5000});
@@ -88,20 +111,22 @@ test('successful read-only Storj preflight never asserts release acceptance',()=
   'exactVersionRetentionVerified','operatorIndependenceVerified',
   'monotonicLatestHeadVerified','releaseAccepted'
  ])assert.equal(v[field],false);
- assert.equal(r.commands.length,3);
- assert.match(r.commands[1],/get-bucket-versioning/u);
- assert.match(r.commands[2],/get-object-lock-configuration/u);
+ assert.equal(r.commands.length,14);
+ assert.match(r.commands.at(-2),/get-bucket-versioning/u);
+ assert.match(r.commands.at(-1),/get-object-lock-configuration/u);
+ assert.ok(r.commands.slice(1,-2).every(c=>c.startsWith('configure get ')));
+
  assert.ok(r.commands.every(c=>!/(put-object|delete-object|put-bucket)/u.test(c)));
 });
 for(const [kind,reason,count] of [
- ['badversion','STORJ_VERSIONING_NOT_VERIFIED',2],
- ['emptyversion','STORJ_VERSIONING_NOT_VERIFIED',2],
- ['failversion','STORJ_VERSIONING_READ_UNAVAILABLE',2],
- ['badlock','STORJ_DEFAULT_COMPLIANCE_400D_NOT_VERIFIED',3],
- ['governance','STORJ_DEFAULT_COMPLIANCE_400D_NOT_VERIFIED',3],
- ['noretention','STORJ_DEFAULT_COMPLIANCE_400D_NOT_VERIFIED',3],
- ['lockabsent','STORJ_DEFAULT_COMPLIANCE_400D_NOT_VERIFIED',3],
- ['faillock','STORJ_OBJECT_LOCK_READ_UNAVAILABLE',3],
+ ['badversion','STORJ_VERSIONING_NOT_VERIFIED',13],
+ ['emptyversion','STORJ_VERSIONING_NOT_VERIFIED',13],
+ ['failversion','STORJ_VERSIONING_READ_UNAVAILABLE',13],
+ ['badlock','STORJ_DEFAULT_COMPLIANCE_400D_NOT_VERIFIED',14],
+ ['governance','STORJ_DEFAULT_COMPLIANCE_400D_NOT_VERIFIED',14],
+ ['noretention','STORJ_DEFAULT_COMPLIANCE_400D_NOT_VERIFIED',14],
+ ['lockabsent','STORJ_DEFAULT_COMPLIANCE_400D_NOT_VERIFIED',14],
+ ['faillock','STORJ_OBJECT_LOCK_READ_UNAVAILABLE',14],
  ['cli1','STORJ_AWS_CLI_VERSION_UNSUPPORTED',1]
 ])test('fails closed on '+kind,()=>{
  const r=run(kind);
@@ -119,7 +144,17 @@ for(const [variable,value] of [
  ['AWS_ENDPOINT_URL','http://example.invalid'],
  ['AWS_ENDPOINT_URL_S3','https://example.invalid'],
  ['AWS_CA_BUNDLE','/tmp/ca.pem'],
- ['AWS_IGNORE_CONFIGURED_ENDPOINT_URLS','true']
+ ['AWS_IGNORE_CONFIGURED_ENDPOINT_URLS','true'],
+ ['AWS_SHARED_CREDENTIALS_FILE','/tmp/alternate-keys'],
+ ['AWS_CONFIG_FILE','/tmp/alternate-config'],
+ ['AWS_DATA_PATH','/tmp/forged-s3-service-model'],
+ ['AWS_ROLE_ARN','arn:aws:iam::000000000000:role/unknown'],
+ ['AWS_WEB_IDENTITY_TOKEN_FILE','/tmp/unknown-token'],
+ ['AWS_CONTAINER_CREDENTIALS_RELATIVE_URI','/tmp/credentials'],
+ ['AWS_CONTAINER_CREDENTIALS_FULL_URI','https://example.invalid'],
+ ['AWS_CONTAINER_AUTHORIZATION_TOKEN','unknown'],
+ ['AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE','/tmp/unknown'],
+ ['BOTO_CONFIG','/tmp/boto.cfg']
 ])test('rejects ambient '+variable+' before AWS CLI execution',()=>{
  const r=run('pass',{[variable]:value});
  assert.notEqual(r.status,0);
@@ -127,3 +162,19 @@ for(const [variable,value] of [
  assert.equal(r.stderr.trim(),'REFUSED: STORJ_OPERATOR_ENVIRONMENT_UNSAFE');
  assert.deepEqual(r.commands,['']);
 });
+
+test('rejects user-installed AWS service-model override before CLI starts',()=>{
+ const r=run('pass',{TEST_MODEL_DIR:'yes'});
+ assert.notEqual(r.status,0);
+ assert.equal(r.stdout,'');
+ assert.equal(r.stderr.trim(),'REFUSED: STORJ_OPERATOR_MODEL_OVERRIDE_UNSAFE');
+ assert.deepEqual(r.commands,['']);
+});
+for(const scenario of ['role','process'])
+ test('rejects dynamic profile configuration '+scenario+' before S3 reads',()=>{
+  const r=run(scenario);
+  assert.notEqual(r.status,0);
+  assert.equal(r.stdout,'');
+  assert.equal(r.stderr.trim(),'REFUSED: STORJ_STATIC_READER_PROFILE_UNVERIFIED');
+  assert.ok(r.commands.every(c=>!c.startsWith('s3api ')));
+ });

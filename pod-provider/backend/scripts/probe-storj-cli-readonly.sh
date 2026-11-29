@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Non-activated, read-only qualification of an existing Storj disposable bucket.
 # No S3 mutations; no credential values or raw SDK errors written to logs.
+set +x  # Do not emit locally read credential values even under `bash -x`.
 set -euo pipefail
 
 refuse() {
@@ -41,11 +42,12 @@ for field in role_arn source_profile credential_source credential_process \
     2>/dev/null) || config_value=''
   [[ -z "$config_value" ]] || refuse 'STORJ_STATIC_READER_PROFILE_UNVERIFIED'
 done
-for field in aws_access_key_id aws_secret_access_key; do
-  config_value=$(aws configure get "$field" --profile storj-custody-reader \
-    2>/dev/null) || refuse 'STORJ_STATIC_READER_PROFILE_UNVERIFIED'
-  [[ -n "$config_value" ]] || refuse 'STORJ_STATIC_READER_PROFILE_UNVERIFIED'
-done
+config_value=$(aws configure get aws_access_key_id \
+  --profile storj-custody-reader 2>/dev/null) || \
+  refuse 'STORJ_STATIC_READER_PROFILE_UNVERIFIED'
+[[ -n "$config_value" ]] || refuse 'STORJ_STATIC_READER_PROFILE_UNVERIFIED'
+# Never capture or print the secret key: the first authenticated GET
+# rejects an absent/mismatched secret without needing to read it here.
 unset config_value field
 
 # Explicit HTTPS endpoint, region and principal; no changes to default profiles.

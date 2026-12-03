@@ -8,6 +8,16 @@
  * sends is answered from it, so the tests exercise the real CONSTRUCT/ASK the
  * sandbox issues, not a mock of their results.
  */
+// @semapps/activitypub pulls in ESM-only crypto packages that this Jest setup
+// does not transform; the SPARQL branch of the middleware uses neither module.
+jest.mock('@semapps/activitypub', () => ({ FULL_ACTIVITY_TYPES: {}, FULL_ACTOR_TYPES: {} }));
+jest.mock('@semapps/ldp', () => ({
+  arrayOf: value => (value === undefined || value === null ? [] : [].concat(value)),
+  hasType: () => false,
+  getWebIdFromUri: uri => uri,
+  getParentContainerUri: uri => uri
+}));
+
 const oxigraph = require('oxigraph');
 const AppControlMiddleware = require('../middlewares/app-control');
 const {

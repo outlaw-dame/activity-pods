@@ -196,11 +196,15 @@ module.exports = {
         const recipients = [...new Set(owners.values())];
         if (recipients.length === 0) return { batched: true, results: [...results.values()] };
         const storable = typeof activity.id === 'string' && !activity.id.includes('#');
+        // Same switch as the inbox.post patch: APDM_INBOUND_COMBINED_WRITE=false stores each inbox's copy
+        // with the upstream ldp.remote.store, activity.attach and collection.add, batched or not.
+        const combinedWrite = process.env.APDM_INBOUND_COMBINED_WRITE !== 'false';
 
         // 4. Let the synchronizer store a Create's object and the activity in one update per Pod.
         let entry;
         if (
           storable &&
+          combinedWrite &&
           process.env.APDM_MERGE_LOCAL_DELIVERY !== 'false' &&
           process.env.APDM_COMBINED_LOCAL_WRITE !== 'false'
         ) {
@@ -239,7 +243,7 @@ module.exports = {
             try {
               if (storable) {
                 let stored = Boolean(entry && entry.delivered.has(owner));
-                if (!stored) {
+                if (!stored && combinedWrite) {
                   try {
                     const resource = objectIdToCurrent(activity);
                     const containerUri =

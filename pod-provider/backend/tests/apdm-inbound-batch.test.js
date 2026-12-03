@@ -218,6 +218,22 @@ describe('inbound batch delivery', () => {
     }
   });
 
+  test('APDM_INBOUND_COMBINED_WRITE=false stores batched copies with the upstream steps', async () => {
+    process.env.APDM_INBOUND_COMBINED_WRITE = 'false';
+    const { broker, calls } = await startBroker({ accounts: { bob: {}, alice: {} }, merge: true });
+    try {
+      const { results } = await deliver(broker, ['bob', 'alice']);
+      expect(results.map(r => r.status)).toEqual([202, 202]);
+      expect(named(calls, 'processInbox')).toHaveLength(1);
+      expect(named(calls, 'storeAndLink')).toHaveLength(0);
+      expect(named(calls, 'remote.store')).toHaveLength(2);
+      expect(named(calls, 'activity.attach')).toHaveLength(2);
+      expect(named(calls, 'collection.add')).toHaveLength(2);
+    } finally {
+      await broker.stop();
+    }
+  });
+
   test('the kill switch hands each inbox to activitypub.inbox.post', async () => {
     process.env.APDM_INBOUND_BATCH = 'false';
     const { broker, calls } = await startBroker({ accounts: { bob: {}, alice: {} } });

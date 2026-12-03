@@ -140,6 +140,6 @@ describe('dataset-exists guard cache', () => {
     const source = fs.readFileSync(path.join(__dirname, '../moleculer.config.js'), 'utf8');
     expect(source).toContain('ApdmDatasetExistGuardCacheMiddleware({');
     const config = fs.readFileSync(path.join(__dirname, '../config/config.js'), 'utf8');
-    expect(config).toContain("APDM_DATASET_EXIST_GUARD_CACHE: process.env.APDM_DATASET_EXIST_GUARD_CACHE !== 'false'");
+    expect(config).toContain("process.env.APDM_DATASET_EXIST_GUARD_CACHE !== 'false' && process.env.APDM_DATASET_EXIST_GUARD_CACHE_TTL_MS !== '0'");
   });
 });

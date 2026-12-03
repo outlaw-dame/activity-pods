@@ -259,7 +259,10 @@ jobs:
               all-exist) export APDM_SKIP_NOOP=true APDM_INDEXED_CACHE=true APDM_INBOX_SE=match APDM_SYNC_REUSE=true APDM_COMBINED=true APDM_BATCH_ACCOUNTS=true APDM_MERGE=true APDM_TAG_FIRST=true APDM_EXIST_CACHE=true ;;
               *) echo "Unknown variant ${variant}" >&2; exit 1 ;;
             esac
-            if [ "${APDM_INBOX_SE}" = match ]; then export APDM_INBOX_SE="${APDM_P9_CONCURRENCY:-4}"; fi
+            # Same concurrency suffix handling as the measured runs (e.g. reduced-inbox-c16).
+            export APDM_P9_CONCURRENCY=4
+            if [[ "${variant}" =~ -c([0-9]+)$ ]]; then export APDM_P9_CONCURRENCY="${BASH_REMATCH[1]}"; fi
+            if [ "${APDM_INBOX_SE}" = match ]; then export APDM_INBOX_SE="${APDM_P9_CONCURRENCY}"; fi
             ${COMPOSE} down -v || true
             sudo rm -rf data/fuseki_test data/redis_test measurements/cpuprof
             sudo cp -a snapshot/fuseki_test data/fuseki_test

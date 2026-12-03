@@ -51,6 +51,15 @@ function normalizeStringQueryShape(query) {
     if (char === '<') {
       const end = iriRefEnd(query, index);
       if (end !== undefined) { index = end; output += '<IRI>'; continue; }
+      // Not a well-formed IRIREF (or the < operator). Anything that looks like the start of an IRI is
+      // redacted up to the next '>' or whitespace so no IRI text ever reaches a shape.
+      if (/[A-Za-z0-9_:/.%-]/u.test(query[index + 1] || '')) {
+        let stop = index + 1;
+        while (stop < query.length && query[stop] !== '>' && !/\s/u.test(query[stop])) stop += 1;
+        index = stop < query.length && query[stop] === '>' ? stop + 1 : stop;
+        output += '<IRI?>';
+        continue;
+      }
     }
     if (char === '"' || char === "'") {
       const quote = char;

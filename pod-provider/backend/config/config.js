@@ -42,7 +42,9 @@ module.exports = {
   APDM_LOCAL_DELIVERY_DATASET_EXIST_MEMO_ENABLED: process.env.APDM_LOCAL_DELIVERY_DATASET_EXIST_MEMO_ENABLED === 'true',
   // Reuse a positive dataset-exists answer for the check SemApps makes before every data operation.
   // Default ON; APDM_DATASET_EXIST_GUARD_CACHE=false turns it off (see middlewares/apdm-dataset-exist-guard-cache.js).
-  APDM_DATASET_EXIST_GUARD_CACHE: process.env.APDM_DATASET_EXIST_GUARD_CACHE !== 'false',
+  // A TTL of 0 also turns it off.
+  APDM_DATASET_EXIST_GUARD_CACHE:
+    process.env.APDM_DATASET_EXIST_GUARD_CACHE !== 'false' && process.env.APDM_DATASET_EXIST_GUARD_CACHE_TTL_MS !== '0',
   APDM_DATASET_EXIST_GUARD_CACHE_TTL_MS: Number(process.env.APDM_DATASET_EXIST_GUARD_CACHE_TTL_MS || 30000),
   // APDM Phase 8 is opt-in measurement only. These settings do not alter
   // delivery behavior; they attach observers to the real local Tier 1 path.

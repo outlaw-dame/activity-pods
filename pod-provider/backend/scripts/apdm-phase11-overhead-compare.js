@@ -59,6 +59,13 @@ function compare(control, attributed) {
   }
 
   const n1000 = cases[1000];
+  // A zero control with a non-zero attributed value has no percentage: treat it as a failure, not as 0%.
+  for (const metric of ['elapsedMs', 'cpuMs', 'actionCount', 'fusekiRequestCount']) {
+    if (n1000[metric].deltaPercent === null) {
+      failures.push(`N=1000 ${metric} control is 0 while attribution is ${n1000[metric].attributed}; drift is undefined`);
+      n1000[metric].deltaPercent = Number.POSITIVE_INFINITY;
+    }
+  }
   if (Math.abs(n1000.elapsedMs.deltaPercent) > MAX_N1000_ELAPSED_DRIFT_PERCENT) {
     failures.push(
       `N=1000 attribution elapsed p50 drift ${n1000.elapsedMs.deltaPercent.toFixed(1)}% exceeds ±${MAX_N1000_ELAPSED_DRIFT_PERCENT}%`
@@ -104,7 +111,8 @@ function render(result) {
   ];
   for (const count of COUNTS) {
     const item = result.cases[count];
-    lines.push(`| ${count} | ${item.elapsedMs.deltaPercent.toFixed(1)}% | ${item.cpuMs.deltaPercent.toFixed(1)}% | ${item.actionCount.deltaPercent.toFixed(2)}% | ${item.fusekiRequestCount.deltaPercent.toFixed(2)}% |`);
+    const pct = (value, digits) => (Number.isFinite(value) ? `${value.toFixed(digits)}%` : 'n/a');
+    lines.push(`| ${count} | ${pct(item.elapsedMs.deltaPercent, 1)} | ${pct(item.cpuMs.deltaPercent, 1)} | ${pct(item.actionCount.deltaPercent, 2)} | ${pct(item.fusekiRequestCount.deltaPercent, 2)} |`);
   }
   if (result.gate.failures.length) lines.push('', '## Failures', '', ...result.gate.failures.map(value => `- ${value}`));
   return `${lines.join('\n')}\n`;

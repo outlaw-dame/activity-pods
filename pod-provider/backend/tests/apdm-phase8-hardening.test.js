@@ -93,6 +93,14 @@ describe('APDM Phase 8 hardening', () => {
     expect(evidenceFusekiPath(normalizeUrl('http://fuseki:3030/$/datasets/private-user'), [rootTarget])).toBe('/$/datasets/:dataset');
     const configured = normalizeUrl('http://fuseki:3030/settings');
     expect(evidenceFusekiPath(normalizeUrl('http://fuseki:3030/settings/query'), [rootTarget, configured])).toBe('/settings/query');
+    // A Fuseki base behind a path prefix still has its dataset names redacted.
+    const prefixed = normalizeUrl('http://fuseki:3030/triplestore/');
+    expect(evidenceFusekiPath(normalizeUrl('http://fuseki:3030/triplestore/alice/query'), [prefixed])).toBe(
+      '/triplestore/:dataset/query'
+    );
+    expect(evidenceFusekiPath(normalizeUrl('http://fuseki:3030/triplestore/$/datasets/alice'), [prefixed])).toBe(
+      '/triplestore/$/datasets/:dataset'
+    );
   });
 
   test('unbalanced or unknown completion observer events invalidate the trace', async () => {

@@ -6,7 +6,8 @@
   buffer for every SELECT/ASK response, which only a garbage collection frees; with one TDB2 dataset per
   Pod, a fan-out touching 1,000 Pods left about 5 GB of it (measured with NMT). Fixed upstream in Jena 6.3.0
   (apache/jena#4084). A larger buffer only batches socket writes; responses are streamed either way.
-  Header sizes stay at Fuseki 3.17's own defaults (512 KB), so long GET queries behave as before.
+  Everything else matches what fuseki-server sets up itself (read from Fuseki 3.17's JettyFusekiWebapp):
+  512 KB request headers, no Server version header, Jetty's default response header size and idle timeout.
 -->
 <Configure id="Fuseki" class="org.eclipse.jetty.server.Server">
   <Call name="addConnector">
@@ -21,7 +22,6 @@
                   <New id="httpConfig" class="org.eclipse.jetty.server.HttpConfiguration">
                     <Set name="outputBufferSize">32768</Set>
                     <Set name="requestHeaderSize">524288</Set>
-                    <Set name="responseHeaderSize">524288</Set>
                     <Set name="sendServerVersion">false</Set>
                   </New>
                 </Arg>
@@ -30,7 +30,6 @@
           </Array>
         </Arg>
         <Set name="port"><Property name="jetty.port" default="3030" /></Set>
-        <Set name="idleTimeout">300000</Set>
       </New>
     </Arg>
   </Call>

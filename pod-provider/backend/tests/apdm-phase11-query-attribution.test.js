@@ -316,4 +316,13 @@ describe('APDM Phase 11 query attribution', () => {
     expect(record.droppedLineageContexts).toBe(1);
     fs.rmSync(directory, { recursive: true, force: true });
   });
+
+test('malformed IRIs and IRIs with characters IRIREF forbids never reach a query shape', () => {
+  const shape = normalizeQueryShape(
+    'SELECT * WHERE { <https://alice.example/notes?tags=a|b> ?p <https://pod.example/alice\\x> . FILTER(?n < 5) }'
+  );
+  expect(shape).not.toContain('alice');
+  expect(shape).not.toContain('pod.example');
+  expect(shape).toContain('?n < NUMBER');
+});
 });

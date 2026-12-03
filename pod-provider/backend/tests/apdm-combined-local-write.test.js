@@ -152,6 +152,19 @@ describe('apdm.local-write.storeAndLink', () => {
     }
   });
 
+  test('two concurrent writes of the same activity to the same Pod run one after the other', async () => {
+    const { broker, calls } = startBroker();
+    await broker.start();
+    try {
+      await Promise.all([store(broker), store(broker)]);
+      const order = calls.filter(([name]) => name === 'query' || name === 'update').map(([name]) => name);
+      // The second probe runs after the first update, so it can see what was stored.
+      expect(order).toEqual(['query', 'update', 'query', 'update']);
+    } finally {
+      await broker.stop();
+    }
+  });
+
   test('storeAndLinkMany writes an object and its activity in one probe and one update', async () => {
     const { broker, calls, events } = startBroker();
     await broker.start();
@@ -387,6 +400,99 @@ describe('combined local write patch', () => {
     const fallback = outbox.slice(outbox.indexOf('if (!apdmCombinedHandled) {'));
     for (const call of ["'activitypub.collection.add'", "'ldp.remote.store'", "'activitypub.activity.attach'"]) {
       expect(fallback).toContain(call);
+    }
+  });
+});
+
+describe('combined local write falls back when it throws', () => {
+  const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor;
+  const failing = new Error('Fuseki said no');
+
+  test('outbox: a throwing storeAndLink still runs the upstream collection.add, remote.store and attach', async () => {
+    const calls = [];
+    const self = {
+      settings: { podProvider: true },
+      logger: { warn: jest.fn() },
+      broker: {
+        getLocalService: () => ({}),
+        call: jest.fn(async action => {
+          calls.push(action);
+          if (action === 'activitypub.activity.getContainerUri') return 'http://localhost:3000/bob/data/as/activity';
+          if (action === 'apdm.local-write.storeAndLink') throw failing;
+          return undefined;
+        })
+      }
+    };
+    const run = new AsyncFunction(
+      'activity',
+      'recipientUri',
+      'recipientInbox',
+      'dataset',
+      'objectIdToCurrent',
+      patch.AFTER
+    );
+    const activity = { id: 'http://localhost:3000/alice/data/as/activity/1', type: 'Create', object: 'x' };
+    await run.call(self, activity, 'http://localhost:3000/bob', 'http://localhost:3000/bob/inbox', 'bob', a => a);
+    expect(calls).toEqual(
+      expect.arrayContaining([
+        'apdm.local-write.storeAndLink',
+        'activitypub.collection.add',
+        'ldp.remote.store',
+        'activitypub.activity.attach'
+      ])
+    );
+    expect(self.logger.warn).toHaveBeenCalledWith(expect.stringContaining('Fuseki said no'));
+  });
+
+  test('synchronizer: a throwing merged or single combined write falls through to ldp.remote.store', async () => {
+    for (const failingAction of ['apdm.local-write.storeAndLinkMany', 'apdm.local-write.storeAndLink']) {
+      const calls = [];
+      const registry = new Map();
+      const activityId = 'https://remote.example/activities/1';
+      registry.set(activityId, {
+        resource: { id: activityId, type: 'Create' },
+        recipients: new Set(['http://localhost:3000/bob']),
+        delivered: new Set()
+      });
+      globalThis[Symbol.for('semapps-atproto.apdm.merged-local-delivery')] = registry;
+      const ctx = {
+        call: jest.fn(async action => {
+          calls.push(action);
+          if (action === 'type-registrations.findContainersUris') return ['http://localhost:3000/bob/data/as/note'];
+          if (action === 'activitypub.actor.getCollectionUri') return 'http://localhost:3000/bob/inbox';
+          if (action === 'activitypub.activity.getContainerUri') return 'http://localhost:3000/bob/data/as/activity';
+          if (action === failingAction) throw failing;
+          if (action === 'apdm.local-write.storeAndLinkMany') return { handled: false };
+          return { stored: true };
+        })
+      };
+      const self = {
+        settings: {
+          mirrorGraph: false,
+          synchronizeContainers: false,
+          attachToLocalContainers: true,
+          podProvider: true
+        },
+        logger: { warn: jest.fn() },
+        isLocal: () => false,
+        broker: { getLocalService: () => ({}) }
+      };
+      const body = `for (const recipientUri of ['http://localhost:3000/bob']) {\n${patch.SYNC_AFTER}\n} : { resource, webId: recipientUri, ...apdmDatasetParam });\n}\n}`;
+      const run = new AsyncFunction(
+        'ctx',
+        'activity',
+        'resource',
+        'resourceUri',
+        'apdmDataset',
+        'apdmDatasetParam',
+        body
+      );
+      const resource = { id: 'https://remote.example/notes/1', type: 'Note' };
+      await run.call(self, ctx, { id: activityId, '@context': {} }, resource, resource.id, 'bob', { dataset: 'bob' });
+      expect(calls).toContain(failingAction);
+      expect(calls[calls.length - 1]).toBe('ldp.remote.store');
+      expect(self.logger.warn).toHaveBeenCalledWith(expect.stringContaining('Fuseki said no'));
+      delete globalThis[Symbol.for('semapps-atproto.apdm.merged-local-delivery')];
     }
   });
 });

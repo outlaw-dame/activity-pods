@@ -69,18 +69,23 @@ const AFTER = `          // ${MARKER}: one probe and one SPARQL update when the 
                   )
                 : undefined;
             if (apdmActivitiesContainerUri) {
-              const apdmResult = await this.broker.call(
-                'apdm.local-write.storeAndLink',
-                {
-                  resource: apdmResource,
-                  webId: recipientUri,
-                  dataset,
-                  collectionUris: [recipientInbox],
-                  containerUris: [apdmActivitiesContainerUri]
-                },
-                { meta: { dataset } }
-              );
-              apdmCombinedHandled = Boolean(apdmResult && apdmResult.handled);
+              try {
+                const apdmResult = await this.broker.call(
+                  'apdm.local-write.storeAndLink',
+                  {
+                    resource: apdmResource,
+                    webId: recipientUri,
+                    dataset,
+                    collectionUris: [recipientInbox],
+                    containerUris: [apdmActivitiesContainerUri]
+                  },
+                  { meta: { dataset } }
+                );
+                apdmCombinedHandled = Boolean(apdmResult && apdmResult.handled);
+              } catch (apdmError) {
+                // Same as the inbound paths: a failed combined write falls back to the upstream steps.
+                this.logger.warn('Combined local write for ' + activity.id + ' failed, storing it step by step: ' + apdmError.message);
+              }
             }
           }
 
@@ -147,6 +152,7 @@ const SYNC_AFTER = `            // Ignore if the resource is on the same server
                 this.broker.getLocalService('apdm.local-write')
               ) {
                 const apdmResource = { '@context': activity['@context'], ...resource };
+                try {
                 const [apdmContainerUri] = await ctx.call('type-registrations.findContainersUris', {
                   type: apdmResource['@type'] || apdmResource.type,
                   webId: recipientUri
@@ -197,6 +203,10 @@ const SYNC_AFTER = `            // Ignore if the resource is on the same server
                     containerUris: [apdmContainerUri]
                   });
                   if (apdmResult && apdmResult.handled) continue;
+                }
+                } catch (apdmError) {
+                  // A failed combined write falls back to the upstream ldp.remote.store below.
+                  this.logger.warn('Combined local write for ' + resourceUri + ' failed, storing it step by step: ' + apdmError.message);
                 }
               }
               resource = await ctx.call(

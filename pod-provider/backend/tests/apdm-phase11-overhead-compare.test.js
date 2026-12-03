@@ -76,4 +76,10 @@ describe('APDM Phase 11 attribution overhead gate', () => {
     expect(result.gate.passed).toBe(false);
     expect(result.gate.failures.join(' ')).toMatch(/not observational/u);
   });
+
+  test('a zero control with a non-zero attributed value fails instead of passing as 0%', () => {
+    const result = compare(summary({ 1000: { fuseki: 0 } }), summary({ 1000: { fuseki: 5 } }));
+    expect(result.gate.passed).toBe(false);
+    expect(result.gate.failures.join(' ')).toMatch(/drift is undefined/u);
+  });
 });

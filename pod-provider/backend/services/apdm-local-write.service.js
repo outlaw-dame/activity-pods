@@ -109,6 +109,37 @@ function bindingTrue(row, name) {
   return Boolean(term) && (term.value === true || term.value === 'true');
 }
 
+// Blank node labels are scoped to one toRDF call, so two items' N-Quads both start at _:b0. Jena
+// rejects one update request that reuses a blank node label across INSERT DATA operations
+// ("Blank node label reuse not allowed"), so each item after the first gets its own label prefix.
+// Rewrites only blank node terms: IRIs and literals (which may contain the text "_:b0") are copied as-is.
+function relabelBlankNodes(nquads, tag) {
+  if (!tag) return nquads;
+  let output = '';
+  let index = 0;
+  while (index < nquads.length) {
+    const char = nquads[index];
+    if (char === '<') {
+      const end = nquads.indexOf('>', index);
+      if (end === -1) return output + nquads.slice(index);
+      output += nquads.slice(index, end + 1);
+      index = end + 1;
+    } else if (char === '"') {
+      let end = index + 1;
+      while (end < nquads.length && nquads[end] !== '"') end += nquads[end] === '\\' ? 2 : 1;
+      output += nquads.slice(index, end + 1);
+      index = end + 1;
+    } else if (char === '_' && nquads[index + 1] === ':') {
+      output += `_:${tag}`;
+      index += 2;
+    } else {
+      output += char;
+      index += 1;
+    }
+  }
+  return output;
+}
+
 function buildUpdate({ rdf, aclTriples, aclGraph, resourceUri, collectionUris, containerUris }) {
   const operations = [`INSERT DATA { ${rdf} }`];
   for (const collectionUri of collectionUris)
@@ -127,6 +158,10 @@ module.exports = {
   },
   created() {
     this.rdfCache = new Map();
+    // In-flight writes per (dataset, resource): the probe and the update are two requests, so two
+    // deliveries of the same activity to the same Pod (a remote retry while the first is still running)
+    // would both see "not stored" and both insert. Writes for the same key run one after another.
+    this.inFlight = new Map();
   },
   actions: {
     storeAndLink: {
@@ -220,8 +255,28 @@ module.exports = {
     }
   },
   methods: {
-    async storeItems(ctx, { webId, dataset, items }) {
+    async storeItems(ctx, params) {
+      const { dataset, items } = params;
       if (!isEnabled() || !this.settings.podProvider || !dataset) return { handled: false, reason: 'disabled' };
+      const keys = [
+        ...new Set(items.map(item => `${dataset}\n${item.resource && (item.resource.id || item.resource['@id'])}`))
+      ].sort();
+      const previous = keys.map(key => this.inFlight.get(key)).filter(Boolean);
+      let release;
+      const mine = new Promise(resolve => {
+        release = resolve;
+      });
+      for (const key of keys) this.inFlight.set(key, mine);
+      try {
+        // Wait for every earlier write that shares a key; the probe then sees what they stored.
+        await Promise.all(previous.map(promise => promise.catch(() => {})));
+        return await this.storeItemsUnlocked(ctx, params);
+      } finally {
+        release();
+        for (const key of keys) if (this.inFlight.get(key) === mine) this.inFlight.delete(key);
+      }
+    },
+    async storeItemsUnlocked(ctx, { webId, dataset, items }) {
       const prepared = items.map(item => ({
         resource: item.resource,
         resourceUri: item.resource.id || item.resource['@id'],
@@ -271,14 +326,14 @@ module.exports = {
       }
 
       const operations = [];
-      for (const item of prepared) {
+      for (const [n, item] of prepared.entries()) {
         // Same default context as ldp.remote.store adds when it is missing.
         if (!item.resource['@context']) {
           item.resource = { '@context': await ctx.call('jsonld.context.get'), ...item.resource };
         }
         operations.push(
           buildUpdate({
-            rdf: await this.toNQuads(ctx, item.resource),
+            rdf: relabelBlankNodes(await this.toNQuads(ctx, item.resource), n === 0 ? '' : `i${n}_`),
             aclTriples: readAuthorizationTriples(baseUrl, item.resourceUri, webId),
             aclGraph,
             resourceUri: item.resourceUri,
@@ -361,3 +416,4 @@ module.exports.readAuthorizationTriples = readAuthorizationTriples;
 module.exports.buildProbeQuery = buildProbeQuery;
 module.exports.buildUpdate = buildUpdate;
 module.exports.buildProbeQueryMany = buildProbeQueryMany;
+module.exports.relabelBlankNodes = relabelBlankNodes;

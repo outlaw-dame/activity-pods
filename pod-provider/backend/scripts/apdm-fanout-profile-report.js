@@ -58,9 +58,14 @@ function loadVariant(variant, directory) {
     .sort((a, b) => a - b);
   const cases = [];
   for (const count of counts) {
-    const p8 = readJsonLines(path.join(directory, `apdm-p8-${count}.jsonl`)).filter(
-      record => Array.isArray(record.errors) && record.errors.length === 0
-    );
+    const all = readJsonLines(path.join(directory, `apdm-p8-${count}.jsonl`));
+    const p8 = all.filter(record => Array.isArray(record.errors) && record.errors.length === 0);
+    if (p8.length !== all.length) {
+      // A variant that fails deliveries must not look faster: say so loudly.
+      process.stderr.write(
+        `WARNING ${variant} N=${count}: ${all.length - p8.length} sample(s) had delivery errors and are excluded\n`
+      );
+    }
     const profileByRequest = new Map(
       readJsonLines(path.join(directory, `apdm-fanout-${count}.jsonl`)).map(record => [record.requestId, record])
     );
@@ -90,18 +95,23 @@ function aggregateBy(entries, selectRecords, keyOf, valueOf) {
   // Returns Map<key, Array<{x: N, y: median value per sample}>> and a merged label map.
   const table = new Map();
   for (const entry of entries) {
-    const perSample = entry.samples.map(sample => {
-      const totals = new Map();
-      for (const item of selectRecords(sample)) {
-        const key = keyOf(item);
-        const current = totals.get(key) || { count: 0, durationMs: 0 };
-        const value = valueOf(item);
-        current.count += value.count;
-        current.durationMs += value.durationMs;
-        totals.set(key, current);
-      }
-      return totals;
-    });
+    // Only samples that have a call-path profile: a sample whose profile is missing would count as zero
+    // calls and pull the median (and the per-recipient slope) down.
+    const perSample = entry.samples
+      .filter(sample => sample.profile)
+      .map(sample => {
+        const totals = new Map();
+        for (const item of selectRecords(sample)) {
+          const key = keyOf(item);
+          const current = totals.get(key) || { count: 0, durationMs: 0 };
+          const value = valueOf(item);
+          current.count += value.count;
+          current.durationMs += value.durationMs;
+          totals.set(key, current);
+        }
+        return totals;
+      });
+    if (perSample.length === 0) continue;
     const keys = new Set(perSample.flatMap(totals => [...totals.keys()]));
     for (const key of keys) {
       if (!table.has(key)) table.set(key, []);
@@ -112,8 +122,8 @@ function aggregateBy(entries, selectRecords, keyOf, valueOf) {
       });
     }
   }
-  // Fill missing N with zero so slopes are honest.
-  const allCounts = entries.map(entry => entry.count);
+  // Fill missing N with zero so slopes are honest (only N that have at least one profiled sample).
+  const allCounts = entries.filter(entry => entry.samples.some(sample => sample.profile)).map(entry => entry.count);
   for (const points of table.values()) {
     for (const count of allCounts) {
       if (!points.some(point => point.x === count)) points.push({ x: count, count: 0, durationMs: 0 });
@@ -202,19 +212,39 @@ function markdown(results) {
   const lines = [];
   for (const result of results) {
     lines.push(`## Variant \`${result.variant}\``, '');
-    lines.push('| N | samples | elapsed ms (median) | CPU ms | Moleculer actions | Fuseki HTTP requests | triplestore calls |');
+    lines.push(
+      '| N | samples | elapsed ms (median) | CPU ms | Moleculer actions | Fuseki HTTP requests | triplestore calls |'
+    );
     lines.push('|---:|---:|---:|---:|---:|---:|---:|');
     for (const item of result.metrics) {
       lines.push(
         `| ${item.recipientCount} | ${item.samples} | ${round(item.elapsedMsMedian, 0)} | ${round(item.cpuMsMedian, 0)} | ${item.actionCountMedian} | ${item.fusekiRequestsMedian} | ${item.triplestoreCallsMedian ?? 'n/a'} |`
       );
     }
-    lines.push('', `Per additional recipient (least-squares slope): **${result.totals.actionsPerRecipient}** actions, **${result.totals.fusekiRequestsPerRecipient}** Fuseki requests, **${result.totals.triplestoreCallsPerRecipient}** triplestore calls, **${result.totals.elapsedMsPerRecipient} ms** elapsed, **${result.totals.cpuMsPerRecipient} ms** CPU.`, '');
-    lines.push('### Per-recipient actions by name', '', '| action | calls / recipient | ms / recipient |', '|---|---:|---:|');
-    for (const item of result.actionNames.slice(0, 30)) lines.push(`| ${item.key} | ${item.perRecipientCalls} | ${item.perRecipientMs} |`);
-    lines.push('', '### Per-recipient triplestore calls by call path', '', '| path | op | shape | calls / recipient | ms / recipient |', '|---|---|---|---:|---:|');
+    lines.push(
+      '',
+      `Per additional recipient (least-squares slope): **${result.totals.actionsPerRecipient}** actions, **${result.totals.fusekiRequestsPerRecipient}** Fuseki requests, **${result.totals.triplestoreCallsPerRecipient}** triplestore calls, **${result.totals.elapsedMsPerRecipient} ms** elapsed, **${result.totals.cpuMsPerRecipient} ms** CPU.`,
+      ''
+    );
+    lines.push(
+      '### Per-recipient actions by name',
+      '',
+      '| action | calls / recipient | ms / recipient |',
+      '|---|---:|---:|'
+    );
+    for (const item of result.actionNames.slice(0, 30))
+      lines.push(`| ${item.key} | ${item.perRecipientCalls} | ${item.perRecipientMs} |`);
+    lines.push(
+      '',
+      '### Per-recipient triplestore calls by call path',
+      '',
+      '| path | op | shape | calls / recipient | ms / recipient |',
+      '|---|---|---|---:|---:|'
+    );
     for (const item of result.queryPaths.slice(0, 40)) {
-      lines.push(`| ${shortenPath(item.path)} | ${item.operation} | \`${item.shapeHash}\` | ${item.perRecipientCalls} | ${item.perRecipientMs} |`);
+      lines.push(
+        `| ${shortenPath(item.path)} | ${item.operation} | \`${item.shapeHash}\` | ${item.perRecipientCalls} | ${item.perRecipientMs} |`
+      );
     }
     lines.push('', '<details><summary>Query shapes (IRIs and literals removed)</summary>', '');
     const seen = new Set();
@@ -228,9 +258,11 @@ function markdown(results) {
   if (results.length > 1) {
     const [base, ...others] = results;
     lines.push('## Comparison against `' + base.variant + '`', '');
-    lines.push('| variant | N | elapsed ms | Δ | Fuseki requests | Δ | actions | Δ |', '|---|---:|---:|---:|---:|---:|---:|---:|');
-    const pct = (value, reference) =>
-      reference ? `${(((value - reference) / reference) * 100).toFixed(1)}%` : 'n/a';
+    lines.push(
+      '| variant | N | elapsed ms | Δ | Fuseki requests | Δ | actions | Δ |',
+      '|---|---:|---:|---:|---:|---:|---:|---:|'
+    );
+    const pct = (value, reference) => (reference ? `${(((value - reference) / reference) * 100).toFixed(1)}%` : 'n/a');
     for (const other of others) {
       for (const item of other.metrics) {
         const reference = base.metrics.find(metric => metric.recipientCount === item.recipientCount);

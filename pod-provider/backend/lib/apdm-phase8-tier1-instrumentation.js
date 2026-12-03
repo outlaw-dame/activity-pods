@@ -181,8 +181,17 @@ function evidenceFusekiPath(target, fusekiTargets) {
   const candidate = matchingFusekiTarget(target, fusekiTargets);
   if (!candidate) return undefined;
   const configuredPrefix = candidate.pathname.replace(/\/$/u, '');
-  if (configuredPrefix !== '') return target.pathname;
-
+  if (configuredPrefix !== '') {
+    // A configured dataset endpoint (http://fuseki:3030/settings) names a fixed dataset: keep the path.
+    if (!candidate.pathname.endsWith('/')) return target.pathname;
+    // A Fuseki base behind a path prefix (http://fuseki:3030/triplestore/): strip the prefix, then redact
+    // the dataset segment that follows it, as for a base at the root.
+    const rest = target.pathname.slice(configuredPrefix.length);
+    if (/^\/\$\/datasets\/[^/]+\/?$/u.test(rest)) return `${configuredPrefix}/$/datasets/:dataset`;
+    const restSegments = rest.split('/').filter(Boolean);
+    if (restSegments.length === 0 || restSegments[0] === '$') return target.pathname;
+    return `${configuredPrefix}/:dataset${restSegments.length > 1 ? `/${restSegments.slice(1).join('/')}` : ''}`;
+  }
   const segments = target.pathname.split('/').filter(Boolean);
   if (segments.length === 0 || segments[0] === '$') return target.pathname;
   return `/:dataset${segments.length > 1 ? `/${segments.slice(1).join('/')}` : ''}`;

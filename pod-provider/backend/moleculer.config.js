@@ -46,16 +46,19 @@ function createPodCellMiddlewares() {
     redis: CONFIG.REDIS_CACHE_URL
   };
   // Indexed prefix cleans instead of whole-keyspace SCAN (lib/indexed-redis-cacher.js). Default ON;
-  // SEMAPPS_INDEXED_CACHE_CLEAN=false restores the upstream cacher. It uses its own key prefix and
-  // pauses caching while any node does not advertise the indexed cache (actionCacheKind below), so
-  // rolling deploys and the kill switch are safe in mixed fleets.
+  // SEMAPPS_INDEXED_CACHE_CLEAN=false switches to the upstream SCAN cleans on the upstream 'action-' keys
+  // ('scan' mode). The indexed cacher uses its own key prefix, pauses caching while any node does not
+  // advertise the indexed cache (actionCacheKind below), applies every clean to the upstream namespace
+  // while such a node is present, and empties that namespace when the last one leaves, so rolling
+  // deploys, the kill switch and a rollback to an older release never read entries nobody invalidated.
   const cacherConfig = CONFIG.REDIS_CACHE_URL
     ? CONFIG.INDEXED_CACHE_CLEAN_ENABLED
       ? new IndexedRedisCacher({
           ...redisCacherOptions,
-          prefix: `${redisCacherOptions.prefix}${INDEXED_PREFIX_SUFFIX}`
+          prefix: `${redisCacherOptions.prefix}${INDEXED_PREFIX_SUFFIX}`,
+          legacyPrefix: redisCacherOptions.prefix
         })
-      : { type: 'Redis', options: redisCacherOptions }
+      : new IndexedRedisCacher({ ...redisCacherOptions, mode: 'scan' })
     : undefined;
 
   const phase8Instrumentation = createPhase8Tier1Instrumentation({

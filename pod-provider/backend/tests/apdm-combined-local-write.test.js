@@ -169,6 +169,52 @@ describe('apdm.local-write.storeAndLink', () => {
     }
   });
 
+  test('findAccountsByWebIds resolves all recipients in one query and leaves ambiguous ones out', async () => {
+    const { broker, calls } = startBroker();
+    broker.createService({
+      name: 'auth.account',
+      created() {
+        this.adapter = { dataset: 'settings', ontology: 'http://semapps.org/ns/core#', type: 'AuthAccount' };
+      }
+    });
+    await broker.start();
+    try {
+      const lit = value => ({ termType: 'Literal', value });
+      const queries = [];
+      const local = broker.getLocalService('apdm.local-write');
+      const ctxCall = jest.fn(async (name, params) => {
+        queries.push(params);
+        return [
+          { webId: lit('https://pod.example/bob'), username: lit('bob') },
+          { webId: lit('https://pod.example/carol'), username: lit('carol') },
+          { webId: lit('https://pod.example/dup'), username: lit('dup1') },
+          { webId: lit('https://pod.example/dup'), username: lit('dup2') }
+        ];
+      });
+      const result = await local.schema.actions.findAccountsByWebIds.handler.call(local, {
+        params: {
+          webIds: [
+            'https://pod.example/bob',
+            'https://pod.example/carol',
+            'https://pod.example/dup',
+            'https://pod.example/none'
+          ]
+        },
+        call: ctxCall
+      });
+      expect(ctxCall).toHaveBeenCalledTimes(1);
+      expect(queries[0].dataset).toBe('settings');
+      expect(queries[0].query).toContain('VALUES ?webId { "https://pod.example/bob" "https://pod.example/carol"');
+      expect(result).toEqual({
+        'https://pod.example/bob': { webId: 'https://pod.example/bob', username: 'bob' },
+        'https://pod.example/carol': { webId: 'https://pod.example/carol', username: 'carol' }
+      });
+      expect(calls).toHaveLength(0);
+    } finally {
+      await broker.stop();
+    }
+  });
+
   test('kill switch declines without any call', async () => {
     process.env[patch.ENV] = 'false';
     const { broker, calls } = startBroker();
@@ -192,9 +238,32 @@ describe('combined local write patch', () => {
   );
   const SYNC = path.join(path.dirname(require.resolve('@semapps/sync/package.json')), 'services', 'synchronizer.js');
 
+  // node_modules may already be patched by postinstall; recover the text this patch expects.
+  const upstreamOutbox = () =>
+    fs
+      .readFileSync(OUTBOX, 'utf8')
+      .replace(patch.AFTER, () => patch.BEFORE)
+      .replace(patch.ACCOUNT_AFTER, () => patch.ACCOUNT_BEFORE);
+  const CACHE = path.join(path.dirname(require.resolve('@semapps/ldp/package.json')), 'services', 'cache', 'index.js');
+
+  test('LDP cache patch is exact and idempotent', () => {
+    const source = fs.readFileSync(CACHE, 'utf8').replace(patch.CACHE_AFTER, () => patch.CACHE_BEFORE);
+    expect(source).not.toContain(patch.CACHE_MARKER);
+    const once = patch.patchCache(source);
+    expect(once.changed).toBe(true);
+    expect(once.source).toContain('`ldp.resource.get:${resourceUri}**`');
+    expect(patch.patchCache(once.source).changed).toBe(false);
+  });
+
+  test('outbox account lookup patch keeps findByWebId for any recipient the batch did not resolve', () => {
+    const once = patch.patchOutbox(upstreamOutbox()).source;
+    expect(once).toContain("'apdm.local-write.findAccountsByWebIds'");
+    expect(once).toContain(": await ctx.call('auth.account.findByWebId', { webId: recipientUri });");
+    expect(() => patch.patchOutbox(once.replace(patch.AFTER, () => patch.BEFORE))).toThrow(/half applied/u);
+  });
+
   test('outbox patch is exact, idempotent and refuses drift', () => {
-    // node_modules may already be patched by postinstall; recover the text this patch expects.
-    const source = fs.readFileSync(OUTBOX, 'utf8').replace(patch.AFTER, () => patch.BEFORE);
+    const source = upstreamOutbox();
     expect(source).not.toContain(patch.MARKER);
     const once = patch.patchOutbox(source);
     expect(once.changed).toBe(true);
@@ -215,7 +284,7 @@ describe('combined local write patch', () => {
   });
 
   test('the upstream calls stay in place for every declined case', () => {
-    const outbox = patch.patchOutbox(fs.readFileSync(OUTBOX, 'utf8').replace(patch.AFTER, () => patch.BEFORE)).source;
+    const outbox = patch.patchOutbox(upstreamOutbox()).source;
     const fallback = outbox.slice(outbox.indexOf('if (!apdmCombinedHandled) {'));
     for (const call of ["'activitypub.collection.add'", "'ldp.remote.store'", "'activitypub.activity.attach'"]) {
       expect(fallback).toContain(call);

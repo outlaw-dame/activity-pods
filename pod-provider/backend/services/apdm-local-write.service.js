@@ -35,6 +35,7 @@ const LDP_CONTAINS = 'http://www.w3.org/ns/ldp#contains';
 const LDP_CONTAINER = 'http://www.w3.org/ns/ldp#Container';
 const AS_TOMBSTONE = 'https://www.w3.org/ns/activitystreams#Tombstone';
 const RDF_CACHE_SIZE = 64;
+const ACCOUNT_BATCH_SIZE = 500;
 
 function isEnabled(env = process.env) {
   return env[ENV] !== 'false';
@@ -188,7 +189,17 @@ module.exports = {
         if (!ctx.meta.skipEmitEvent) {
           ctx.emit(
             'ldp.remote.stored',
-            { resourceUri, resource, dataset, mirrorGraph: false, keepInSync: false, webId },
+            // apdmContainerUris lets the LDP cache skip its ldp:contains lookup for this new resource:
+            // these are exactly the containers it was just attached to.
+            {
+              resourceUri,
+              resource,
+              dataset,
+              mirrorGraph: false,
+              keepInSync: false,
+              webId,
+              apdmContainerUris: containerUris
+            },
             { meta: { webId: null, dataset } }
           );
         }
@@ -208,6 +219,44 @@ module.exports = {
         }
 
         return { handled: true, resource };
+      }
+    },
+    // One query for the accounts of all local recipients of a post, instead of one
+    // auth.account.findByWebId per recipient. Same match as TripleStoreAdapter.find({ query: { webId } })
+    // (no tombstone filter, like findByWebId). A webId with no account or several accounts is left
+    // out, so the caller falls back to findByWebId for it.
+    findAccountsByWebIds: {
+      visibility: 'public',
+      params: { webIds: { type: 'array', items: 'string' } },
+      async handler(ctx) {
+        const result = {};
+        const accountService = this.broker.getLocalService('auth.account');
+        const adapter = accountService && accountService.adapter;
+        if (!isEnabled() || !adapter || !adapter.dataset || !adapter.ontology || !adapter.type) return result;
+        const webIds = [...new Set(ctx.params.webIds)].filter(isSafeIri);
+        for (let start = 0; start < webIds.length; start += ACCOUNT_BATCH_SIZE) {
+          const chunk = webIds.slice(start, start + ACCOUNT_BATCH_SIZE);
+          const rows = await ctx.call('triplestore.query', {
+            query: `SELECT ?webId ?username WHERE {
+              ?s a <${adapter.ontology}${adapter.type}> .
+              ?s <${adapter.ontology}webId> ?webId .
+              ?s <${adapter.ontology}username> ?username .
+              VALUES ?webId { ${chunk.map(webId => JSON.stringify(webId)).join(' ')} }
+            }`,
+            accept: MIME_TYPES.JSON,
+            dataset: adapter.dataset,
+            webId: 'system'
+          });
+          const found = new Map();
+          for (const row of rows || []) {
+            const webId = row.webId && row.webId.value;
+            const username = row.username && row.username.value;
+            if (!webId || !username) continue;
+            found.set(webId, found.has(webId) && found.get(webId) !== username ? null : username);
+          }
+          for (const [webId, username] of found) if (username) result[webId] = { webId, username };
+        }
+        return result;
       }
     }
   },

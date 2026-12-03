@@ -186,16 +186,99 @@ function patchSynchronizer(source) {
   return { source: result, changed: true };
 }
 
-function patchOutbox(source) {
-  if (source.includes(MARKER)) {
-    if (source.includes(BEFORE) || !source.includes(AFTER))
-      throw new Error('Pinned outbox combined local write patch drifted');
+const ACCOUNT_MARKER = 'APDM_BATCH_ACCOUNT_LOOKUP_V1';
+const ACCOUNT_ENV = 'APDM_BATCH_ACCOUNT_LOOKUP';
+const ACCOUNT_BEFORE = `      for (const recipientUri of recipients) {
+        if (this.isLocalActor(recipientUri)) {
+          const account = await ctx.call('auth.account.findByWebId', { webId: recipientUri });
+`;
+
+const ACCOUNT_AFTER = `      // ${ACCOUNT_MARKER}: one query for the accounts of all local recipients.
+      let apdmAccounts = {};
+      if (
+        this.settings.podProvider &&
+        process.env.${ACCOUNT_ENV} !== 'false' &&
+        typeof this.broker.getLocalService === 'function' &&
+        this.broker.getLocalService('apdm.local-write')
+      ) {
+        const apdmLocalUris = recipients.filter(recipientUri => this.isLocalActor(recipientUri));
+        if (apdmLocalUris.length > 0) {
+          try {
+            apdmAccounts =
+              (await ctx.call('apdm.local-write.findAccountsByWebIds', { webIds: apdmLocalUris })) || {};
+          } catch (e) {
+            this.logger.warn(\`Batched account lookup failed, looking accounts up one by one: \${e.message}\`);
+            apdmAccounts = {};
+          }
+        }
+      }
+      for (const recipientUri of recipients) {
+        if (this.isLocalActor(recipientUri)) {
+          const account = Object.prototype.hasOwnProperty.call(apdmAccounts, recipientUri)
+            ? apdmAccounts[recipientUri]
+            : await ctx.call('auth.account.findByWebId', { webId: recipientUri });
+`;
+
+const LDP_PACKAGE = '@semapps/ldp';
+const CACHE_MARKER = 'APDM_REMOTE_STORED_CONTAINER_HINT_V1';
+const CACHE_BEFORE = `    async 'ldp.remote.stored'(ctx) {
+      const { resourceUri, dataset } = ctx.params;
+      await this.actions.invalidateResource({ resourceUri, dataset }, { parentCtx: ctx });
+    },
+`;
+
+const CACHE_AFTER = `    async 'ldp.remote.stored'(ctx) {
+      const { resourceUri, dataset } = ctx.params;
+      // ${CACHE_MARKER}: a resource stored by apdm.local-write.storeAndLink was new in this Pod and is
+      // contained exactly in apdmContainerUris, so skip the ldp:contains lookup (same keys cleaned).
+      if (this.broker.cacher && Array.isArray(ctx.params.apdmContainerUris)) {
+        await this.broker.cacher.clean(\`ldp.resource.get:\${resourceUri}**\`);
+        await this.broker.cacher.clean(\`ldp.resource.getTypes:\${resourceUri}**\`);
+        for (const containerUri of ctx.params.apdmContainerUris) {
+          await this.actions.invalidateContainer({ containerUri }, { parentCtx: ctx });
+        }
+        return;
+      }
+      await this.actions.invalidateResource({ resourceUri, dataset }, { parentCtx: ctx });
+    },
+`;
+
+function replaceOnce(source, before, after, label) {
+  if (source.split(before).length !== 2) throw new Error(`Pinned ${label} changed; refusing patch`);
+  const result = source.replace(before, () => after);
+  new vm.Script(result);
+  return result;
+}
+
+function patchCache(source) {
+  if (source.includes(CACHE_MARKER)) {
+    if (source.includes(CACHE_BEFORE) || !source.includes(CACHE_AFTER))
+      throw new Error('Pinned LDP cache hint patch drifted');
     new vm.Script(source);
     return { source, changed: false };
   }
+  return { source: replaceOnce(source, CACHE_BEFORE, CACHE_AFTER, 'LDP cache remote.stored handler'), changed: true };
+}
+
+function patchOutbox(source) {
+  const hasDeliver = source.includes(MARKER);
+  const hasAccount = source.includes(ACCOUNT_MARKER);
+  if (hasDeliver && hasAccount) {
+    if (
+      source.includes(BEFORE) ||
+      !source.includes(AFTER) ||
+      source.includes(ACCOUNT_BEFORE) ||
+      !source.includes(ACCOUNT_AFTER)
+    ) {
+      throw new Error('Pinned outbox combined local write patch drifted');
+    }
+    new vm.Script(source);
+    return { source, changed: false };
+  }
+  if (hasDeliver || hasAccount) throw new Error('Pinned outbox combined local write patch drifted (half applied)');
   if (source.split(BEFORE).length !== 2) throw new Error('Pinned outbox deliverRecipient changed; refusing patch');
-  const result = source.replace(BEFORE, () => AFTER);
-  new vm.Script(result);
+  let result = replaceOnce(source, BEFORE, AFTER, 'outbox deliverRecipient');
+  result = replaceOnce(result, ACCOUNT_BEFORE, ACCOUNT_AFTER, 'outbox.post local recipient lookup');
   return { source: result, changed: true };
 }
 
@@ -218,16 +301,35 @@ function packageRoot(name, version) {
 function applyPatch() {
   const targets = [
     [path.join(packageRoot(PACKAGE, VERSION), 'services', 'activitypub', 'subservices', 'outbox.js'), patchOutbox],
-    [path.join(packageRoot(SYNC_PACKAGE, VERSION), 'services', 'synchronizer.js'), patchSynchronizer]
+    [path.join(packageRoot(SYNC_PACKAGE, VERSION), 'services', 'synchronizer.js'), patchSynchronizer],
+    [path.join(packageRoot(LDP_PACKAGE, VERSION), 'services', 'cache', 'index.js'), patchCache]
   ];
   const results = targets.map(([file, patch]) => ({ file, ...patch(fs.readFileSync(file, 'utf8')) }));
   // Write only after both files validated, so a refusal never leaves one half applied.
   for (const result of results) if (result.changed) fs.writeFileSync(result.file, result.source, 'utf8');
   process.stdout.write(
-    `[APDM] ${results.some(r => r.changed) ? 'patched' : 'verified'} combined local write in outbox and synchronizer (default ON, ${ENV}=false opts out)\n`
+    `[APDM] ${results.some(r => r.changed) ? 'patched' : 'verified'} combined local write in outbox, synchronizer and LDP cache (default ON, ${ENV}=false / ${ACCOUNT_ENV}=false opt out)\n`
   );
   return results;
 }
 
 if (require.main === module) applyPatch();
-module.exports = { MARKER, ENV, BEFORE, AFTER, SYNC_BEFORE, SYNC_AFTER, patchOutbox, patchSynchronizer, applyPatch };
+module.exports = {
+  MARKER,
+  ENV,
+  BEFORE,
+  AFTER,
+  SYNC_BEFORE,
+  SYNC_AFTER,
+  ACCOUNT_MARKER,
+  ACCOUNT_ENV,
+  ACCOUNT_BEFORE,
+  ACCOUNT_AFTER,
+  CACHE_MARKER,
+  CACHE_BEFORE,
+  CACHE_AFTER,
+  patchOutbox,
+  patchSynchronizer,
+  patchCache,
+  applyPatch
+};

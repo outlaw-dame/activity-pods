@@ -51,7 +51,7 @@ jobs:
       run:
         working-directory: pod-provider
     env:
-      COUNTS: "${{ github.event.inputs.counts || '1 10 100 1000' }}"
+      COUNTS: "${{ github.event.inputs.counts || '1 10 100 200' }}"
       APDM_P8_SAMPLES: "${{ github.event.inputs.samples || '3' }}"
       APDM_P8_WARMUPS: "${{ github.event.inputs.warmups || '1' }}"
       VARIANTS: "${{ github.event.inputs.variants || 'baseline memo-off' }}"
@@ -94,9 +94,12 @@ jobs:
           FUSEKI_URL=http://localhost:3040 AUTH_DATASET=settings WAIT_SECONDS=90 ./scripts/fuseki-bootstrap.sh
           APDM_P8_ENABLED=false APDM_P8_COUNT=0 APDM_FANOUT_PROFILE_ENABLED=false ${COMPOSE} up -d --no-deps backend
           for attempt in $(seq 1 180); do curl -sS --max-time 2 http://localhost:3000/ >/dev/null 2>&1 && break; sleep 1; done
+          # Resource trace so a runner shutdown can be diagnosed afterwards.
+          ( while true; do echo "[resources] $(date -u +%T) $(free -m | awk '/Mem/{print "mem_used_mb="$3" avail_mb="$7}') $(df -m . | awk 'NR==2{print "disk_free_mb="$4}')"; sleep 60; done ) &
+          monitor_pid=$!
+          trap 'kill ${monitor_pid} 2>/dev/null || true' EXIT
           APDM_FANOUT_PROFILE_ENABLED=false ${COMPOSE} exec -T backend \
-            node scripts/apdm-phase8-real-measure.js provision /app/backend/measurements/apdm-p8-actors.json "${max}" \
-            2>&1 | tail -20
+            node scripts/apdm-phase8-real-measure.js provision /app/backend/measurements/apdm-p8-actors.json "${max}" 2>&1
           ${COMPOSE} stop backend fuseki_test redis
           sudo cp -a data/fuseki_test snapshot/fuseki_test
           sudo cp -a data/redis_test snapshot/redis_test

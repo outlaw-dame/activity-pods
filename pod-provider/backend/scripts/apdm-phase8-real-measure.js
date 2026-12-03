@@ -7,6 +7,9 @@ const fetch = require('node-fetch');
 const { ServiceBroker } = require('moleculer');
 
 const REQUIRED_RECIPIENT_COUNTS = [1, 10, 100, 200, 1000];
+// Exploratory fan-out profiling may also measure 400 (the largest fixture that fits a standard
+// GitHub runner's Fuseki memory); Phase 8 evidence summaries still require exactly the set above.
+const MEASURABLE_RECIPIENT_COUNTS = [...REQUIRED_RECIPIENT_COUNTS, 400];
 const DEFAULT_BASE_URL = 'http://localhost:3000';
 const DEFAULT_TRANSPORTER_URL = 'redis://redis:6379/12';
 const DEFAULT_PROVISION_CONCURRENCY = 4;
@@ -373,8 +376,8 @@ async function postMeasuredActivity(broker, manifest, recipients, label, followe
 }
 
 async function measure({ manifestPath, recipientCount, samples, warmups, outputPath, transporterUrl, readyTimeoutMs, sampleTimeoutMs }) {
-  if (!REQUIRED_RECIPIENT_COUNTS.includes(recipientCount)) {
-    throw new Error(`recipientCount must be one of ${REQUIRED_RECIPIENT_COUNTS.join(', ')}`);
+  if (!MEASURABLE_RECIPIENT_COUNTS.includes(recipientCount)) {
+    throw new Error(`recipientCount must be one of ${MEASURABLE_RECIPIENT_COUNTS.join(', ')}`);
   }
   if (process.env.SEMAPPS_APDM_PHASE8_INSTRUMENTATION_ENABLED !== 'true') {
     throw new Error('SEMAPPS_APDM_PHASE8_INSTRUMENTATION_ENABLED must be true for measurement');

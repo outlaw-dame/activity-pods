@@ -152,6 +152,16 @@ jobs:
           for variant in ${VARIANTS}; do args+=("${variant}=results/${variant}"); done
           node backend/scripts/apdm-fanout-profile-report.js results/report.json results/report.md "${args[@]}"
           cat results/report.md >> "$GITHUB_STEP_SUMMARY"
+          # Also print to the job log, which stays readable where artifact storage is not.
+          echo '=== FANOUT REPORT BEGIN ==='; cat results/report.md; echo '=== FANOUT REPORT END ==='
+          node -e '
+            const r = require("./results/report.json");
+            for (const v of r.results) {
+              console.log("=== FANOUT PATHS " + v.variant + " ===");
+              for (const a of v.actionPaths.slice(0, 120)) console.log(JSON.stringify([a.key, a.perRecipientCalls, a.perRecipientMs]));
+              console.log("=== FANOUT QUERIES " + v.variant + " ===");
+              for (const q of v.queryPaths.slice(0, 80)) console.log(JSON.stringify([q.path, q.operation, q.shapeHash, q.perRecipientCalls, q.perRecipientMs, (q.shape || "").slice(0, 700)]));
+            }'
 
       - name: Upload profile
         if: always()

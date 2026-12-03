@@ -22,7 +22,14 @@ const fs = require('fs');
 const crypto = require('crypto');
 
 const XSD_DATETIME = 'http://www.w3.org/2001/XMLSchema#dateTime';
-const TIMESTAMP_PREDICATES = new Set(['http://purl.org/dc/terms/created', 'http://purl.org/dc/terms/modified']);
+// dc:created, dc:modified and dc:creator are the metadata the sender's Pod adds to its own new
+// resources. Runs of the same setup have differed in whether one post (sender's resource and its
+// copies) carries them at all, so they are compared separately from everything else.
+const TIMESTAMP_PREDICATES = new Set([
+  'http://purl.org/dc/terms/created',
+  'http://purl.org/dc/terms/modified',
+  'http://purl.org/dc/terms/creator'
+]);
 // IRIs minted during the run (activities, objects and their ACL nodes) end in a fresh UUID. Other IRIs
 // that were not in the snapshot (for example followers added by the run's setup) are the same in every
 // variant, so they stay named: turning them into blank nodes too would make canonicalization explode
@@ -215,10 +222,9 @@ function shapeDiff(leftText, rightText) {
     .filter(entry => entry.left !== entry.right);
 }
 
-// dc:created / dc:modified values on stored copies vary with timing: the same setup run twice has
-// produced copies with one more or one fewer timestamp. A difference made only of these shapes is
-// reported but does not count as a data difference.
-const TIMESTAMP_SHAPE = /^_ <http:\/\/purl\.org\/dc\/terms\/(created|modified)> "normalized-datetime"/u;
+// A difference made only of dc:created / dc:modified / dc:creator quads (see TIMESTAMP_PREDICATES)
+// is reported as post metadata but does not count as a data difference.
+const TIMESTAMP_SHAPE = /^_ <http:\/\/purl\.org\/dc\/terms\/(created|modified|creator)> /u;
 
 function compare(a, b, maxLines = 40) {
   const keys = [...new Set([...Object.keys(a), ...Object.keys(b)])].sort();
@@ -234,14 +240,14 @@ function compare(a, b, maxLines = 40) {
         : shapes !== null && shapes.length > 0 && shapes.every(entry => TIMESTAMP_SHAPE.test(entry.shape));
     (onlyTimestamps ? timestampOnly : differing).push(key);
     lines.push(
-      `${onlyTimestamps ? 'timestamps only' : 'differing dataset'}: ${key} (quads ${a[key]?.quadCount ?? 'missing'} vs ${b[key]?.quadCount ?? 'missing'})`
+      `${onlyTimestamps ? 'post metadata only' : 'differing dataset'}: ${key} (quads ${a[key]?.quadCount ?? 'missing'} vs ${b[key]?.quadCount ?? 'missing'})`
     );
     if (shapes && shapes.length === 0) lines.push('  same quad shapes; only how minted resources link up differs');
     for (const entry of (shapes || []).slice(0, maxLines))
       lines.push(`  ${entry.left} vs ${entry.right}: ${entry.shape}`);
   }
   lines.unshift(
-    `datasets compared: ${keys.length}, differing: ${differing.length}, timestamps only: ${timestampOnly.length}`
+    `datasets compared: ${keys.length}, differing: ${differing.length}, post metadata only (dc:created/modified/creator): ${timestampOnly.length}`
   );
   return { equal: differing.length === 0, differing, timestampOnly, lines };
 }

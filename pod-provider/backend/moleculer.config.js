@@ -18,6 +18,7 @@ const Fep4adbMiddleware = require('./middlewares/fep-4adb');
 const Fep5bf0CollectionViewsMiddleware = require('./middlewares/fep-5bf0-collection-views');
 const SkipOrphanBlankNodesCleanupMiddleware = require('./middlewares/skip-orphan-blank-nodes-cleanup');
 const ApdmLocalDeliveryDatasetExistMemoMiddleware = require('./middlewares/apdm-local-delivery-dataset-exist-memo');
+const ApdmDatasetExistGuardCacheMiddleware = require('./middlewares/apdm-dataset-exist-guard-cache');
 const AdspActionLocalityMiddleware = require('./middlewares/adsp-action-locality');
 const AdspRootEntryEvidenceMiddleware = require('./middlewares/adsp-root-entry-evidence');
 const AdspLocalOntologyRegistrationMiddleware = require('./middlewares/adsp-local-ontology-registration');
@@ -32,11 +33,7 @@ const {
 } = require('./lib/indexed-redis-cacher');
 const CONFIG = require('./config/config');
 const errorHandler = require('./config/errorHandler');
-const {
-  GROUP_POD_CELL,
-  MODE_DISTRIBUTED,
-  createMoleculerFabricConfig
-} = require('./config/moleculer-fabric');
+const { GROUP_POD_CELL, MODE_DISTRIBUTED, createMoleculerFabricConfig } = require('./config/moleculer-fabric');
 
 Error.stackTraceLimit = Infinity;
 
@@ -117,6 +114,10 @@ function createPodCellMiddlewares() {
     // Phase 10 remains default-OFF. When explicitly enabled it owns exactly one
     // process-global local-delivery scope seam and refuses ambiguous duplicate ownership.
     ApdmLocalDeliveryDatasetExistMemoMiddleware({ enabled: CONFIG.APDM_LOCAL_DELIVERY_DATASET_EXIST_MEMO_ENABLED }),
+    ApdmDatasetExistGuardCacheMiddleware({
+      enabled: CONFIG.APDM_DATASET_EXIST_GUARD_CACHE,
+      ttlMs: CONFIG.APDM_DATASET_EXIST_GUARD_CACHE_TTL_MS
+    }),
     ObjectsWatcherMiddleware({ baseUrl: CONFIG.BASE_URL, podProvider: true, postWithoutRecipients: true }),
     LongFormTextMiddleware(),
     ContentWarningMiddleware(),
@@ -153,7 +154,11 @@ const actionCacheKind =
     : 'none';
 // Apply on every broker that may host auth actions, including distributed cells.
 middlewares.push(AccountEnrollmentMiddleware());
-if (process.env.PAPER_LOCAL_NATIVE_AUTH || process.env.PAPER_LOCAL_NATIVE_AUTH_DSN || CONFIG.AUTH_ACCOUNTS_DATASET === 'paper-private-auth') {
+if (
+  process.env.PAPER_LOCAL_NATIVE_AUTH ||
+  process.env.PAPER_LOCAL_NATIVE_AUTH_DSN ||
+  CONFIG.AUTH_ACCOUNTS_DATASET === 'paper-private-auth'
+) {
   middlewares.push(require('./candidates/local-native-account-store').localNativeAccountStore());
 }
 

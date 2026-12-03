@@ -127,7 +127,13 @@ describe('media signing', () => {
     expect(signing.verifyFileCapability(FILE, token, opts)).toEqual({ ok: true, exp: now + 60 });
     expect(signing.verifyFileCapability(OTHER_FILE, token, opts).ok).toBe(false);
     expect(signing.verifyFileCapability(FILE, token, { ...opts, nowSeconds: now + 61 }).reason).toBe('expired');
-    expect(signing.verifyFileCapability(FILE, token.replace(/.$/, c => (c === 'A' ? 'B' : 'A')), opts).ok).toBe(false);
+    expect(
+      signing.verifyFileCapability(
+        FILE,
+        token.replace(/.$/, c => (c === 'A' ? 'B' : 'A')),
+        opts
+      ).ok
+    ).toBe(false);
     const long = signing.signFileCapability(FILE, { secret: CAP_SECRET, exp: now + 7200 });
     expect(signing.verifyFileCapability(FILE, long, opts).reason).toBe('too-long');
     expect(signing.verifyFileCapability(FILE, token, { ...opts, secret: '' }).reason).toBe('disabled');
@@ -141,7 +147,10 @@ describe('media signing', () => {
 });
 
 describe('MediaAudienceMiddleware', () => {
-  const run = async (activity, { recipients = [], typesByUri = {}, failGrant = false } = {}) => {
+  const run = async (
+    activity,
+    { recipients = [], typesByUri = {}, failGrant = false, failPost = false, publicAlready = [], processed = {} } = {}
+  ) => {
     const { ctx, calls } = makeCtx(
       { collectionUri: `${ALICE}/outbox`, ...activity },
       {
@@ -149,8 +158,14 @@ describe('MediaAudienceMiddleware', () => {
           if (!(resourceUri in typesByUri)) throw Object.assign(new Error('not found'), { code: 404 });
           return typesByUri[resourceUri];
         },
+        'webacl.resource.isPublic': ({ resourceUri }) => publicAlready.includes(resourceUri),
         'webacl.resource.addRights': () => {
           if (failGrant) throw new Error('triplestore down');
+        },
+        'webacl.resource.removeRights': () => {},
+        'ldp.resource.get': ({ resourceUri }) => {
+          if (!(resourceUri in processed)) throw Object.assign(new Error('not found'), { code: 404 });
+          return processed[resourceUri];
         },
         'media-pipeline-emitter.promote': () => ({ queued: true }),
         'activitypub.activity.getRecipients': () => recipients
@@ -159,13 +174,21 @@ describe('MediaAudienceMiddleware', () => {
     let posted;
     const next = async c => {
       posted = c.params;
+      calls.push({ action: 'next' });
+      if (failPost) throw new Error('outbox failed');
       return { ...c.params, id: 'https://pod.example/alice/data/as/activity/a1' };
     };
     const handler = MediaAudienceMiddleware({ baseUrl: BASE, settings: settings() }).localAction(next, {
       name: 'activitypub.outbox.post'
     });
-    const result = await handler(ctx);
-    return { calls, posted, result };
+    let result;
+    let error;
+    try {
+      result = await handler(ctx);
+    } catch (thrown) {
+      error = thrown;
+    }
+    return { calls, posted, result, error };
   };
 
   test('a public post makes its own attached file readable by anyone and promotes it', async () => {
@@ -174,21 +197,92 @@ describe('MediaAudienceMiddleware', () => {
         type: 'Create',
         actor: ALICE,
         to: [PUBLIC],
-        object: { type: 'Note', id: NOTE, attachment: [{ type: 'Image', url: FILE }, { type: 'Image', url: OTHER_FILE }] }
+        object: {
+          type: 'Note',
+          id: NOTE,
+          attachment: [
+            { type: 'Image', url: FILE },
+            { type: 'Image', url: OTHER_FILE }
+          ]
+        }
       },
       { typesByUri: { [FILE]: [FILE_TYPE], [OTHER_FILE]: [FILE_TYPE] } }
     );
     expect(posted.object.attachment[0].url).toBe(FILE);
     const grants = calls.filter(c => c.action === 'webacl.resource.addRights');
     expect(grants).toHaveLength(1);
-    expect(grants[0].params).toEqual({ resourceUri: FILE, additionalRights: { anon: { read: true } }, webId: 'system' });
+    expect(grants[0].params).toEqual({
+      resourceUri: FILE,
+      additionalRights: { anon: { read: true } },
+      webId: 'system'
+    });
     expect(calls.filter(c => c.action === 'media-pipeline-emitter.promote').map(c => c.params.resourceUri)).toEqual([
       FILE
     ]);
     expect(calls.some(c => c.params?.resourceUri === OTHER_FILE && c.action !== 'ldp.resource.getTypes')).toBe(false);
   });
 
-  test("a followers-only post shares the file with its recipients and links it with an expiring capability", async () => {
+  test('a public post describes processed files with their digestMultibase and type', async () => {
+    const cdn = 'https://media.example/media/9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08.webp';
+    const digest = 'zQmYbWjGCcHg9fDBJrkn9ns5JuyhWt8Z6CzK2wT8dFYWfuP';
+    const { posted } = await run(
+      {
+        type: 'Create',
+        actor: ALICE,
+        to: [PUBLIC],
+        object: { type: 'Note', attachment: [{ type: 'Image', url: FILE, mediaType: 'image/png' }] }
+      },
+      {
+        typesByUri: { [FILE]: [FILE_TYPE] },
+        processed: {
+          [FILE]: {
+            id: FILE,
+            url: cdn,
+            mediaType: 'image/webp',
+            digestMultibase: digest,
+            'apods:mediaPipelineVisibility': 'public'
+          }
+        }
+      }
+    );
+    expect(posted.object.attachment[0]).toEqual({
+      type: 'Image',
+      url: FILE,
+      mediaType: 'image/webp',
+      digestMultibase: digest
+    });
+  });
+
+  test('public read is in place before the post is delivered', async () => {
+    const { calls } = await run(
+      { type: 'Create', actor: ALICE, to: [PUBLIC], object: { type: 'Note', attachment: { url: FILE } } },
+      { typesByUri: { [FILE]: [FILE_TYPE] } }
+    );
+    const order = calls.map(c => c.action);
+    expect(order.indexOf('webacl.resource.addRights')).toBeLessThan(order.indexOf('next'));
+  });
+
+  test('if posting fails, public read granted for it is taken back, but not on files already public', async () => {
+    const { calls, error } = await run(
+      {
+        type: 'Create',
+        actor: ALICE,
+        to: [PUBLIC],
+        object: { type: 'Note', attachment: [{ url: FILE }, { url: `${ALICE}/data/semapps/file/old.png` }] }
+      },
+      {
+        typesByUri: { [FILE]: [FILE_TYPE], [`${ALICE}/data/semapps/file/old.png`]: [FILE_TYPE] },
+        publicAlready: [`${ALICE}/data/semapps/file/old.png`],
+        failPost: true
+      }
+    );
+    expect(error.message).toBe('outbox failed');
+    const revoked = calls.filter(c => c.action === 'webacl.resource.removeRights').map(c => c.params);
+    expect(revoked).toEqual([{ resourceUri: FILE, rights: { anon: { read: true } }, webId: 'system' }]);
+    expect(calls.some(c => c.action === 'media-pipeline-emitter.promote')).toBe(false);
+  });
+
+  test('a followers-only post shares the file with its recipients and links it with an expiring capability', async () => {
     const followers = ['https://remote.example/users/bea', 'https://pod.example/carl'];
     const { calls, posted } = await run(
       {
@@ -232,7 +326,10 @@ describe('MediaAudienceMiddleware', () => {
       }
     );
     let posted;
-    const handler = MediaAudienceMiddleware({ baseUrl: BASE, settings: settings({ capabilitySecret: '' }) }).localAction(
+    const handler = MediaAudienceMiddleware({
+      baseUrl: BASE,
+      settings: settings({ capabilitySecret: '' })
+    }).localAction(
       async c => {
         posted = c.params;
         return c.params;
@@ -276,13 +373,22 @@ describe('MediaAudienceMiddleware', () => {
 describe('MediaFileAccessMiddleware', () => {
   const fileParams = extra => ({ username: 'alice', slugParts: ['data', 'semapps', 'file', 'photo.png'], ...extra });
 
-  const run = async ({ params = fileParams(), webId, file = { id: FILE, url: FILE }, isPublic = false, readable = true, accept }) => {
+  const run = async ({
+    params = fileParams(),
+    webId,
+    file = { id: FILE, url: FILE },
+    isPublic = false,
+    readable = true,
+    accept
+  }) => {
     const seenWebIds = [];
     const { ctx, calls } = makeCtx(
       params,
       {
         'ldp.registry.getByUri': ({ containerUri }) =>
-          containerUri.endsWith('/data/semapps/file') ? { acceptedTypes: ['semapps:File'] } : { acceptedTypes: ['as:Note'] },
+          containerUri.endsWith('/data/semapps/file')
+            ? { acceptedTypes: ['semapps:File'] }
+            : { acceptedTypes: ['as:Note'] },
         'ldp.resource.getTypes': () => [FILE_TYPE],
         'ldp.resource.get': ({ webId: asWebId }) => {
           if (!readable && asWebId !== 'system') throw Object.assign(new Error('Forbidden'), { code: 403 });
@@ -333,7 +439,11 @@ describe('MediaFileAccessMiddleware', () => {
       exp: Math.floor(Date.now() / 1000) + 600
     });
     for (const cap of [expired, forged, 'garbage']) {
-      const { ctx, seenWebIds, nextCalled } = await run({ params: fileParams({ cap }), webId: 'anon', readable: false });
+      const { ctx, seenWebIds, nextCalled } = await run({
+        params: fileParams({ cap }),
+        webId: 'anon',
+        readable: false
+      });
       expect(nextCalled).toBe(true);
       expect(seenWebIds).toEqual(['anon']);
       expect(ctx.meta.$statusCode).toBe(403);
@@ -352,6 +462,22 @@ describe('MediaFileAccessMiddleware', () => {
     expect(exp - Date.now() / 1000).toBeLessThanOrEqual(600 + 300);
     expect(ctx.meta.$responseHeaders['Cache-Control']).toBe('private, no-store');
     expect(ctx.meta.$responseHeaders['Referrer-Policy']).toBe('no-referrer');
+  });
+
+  test('readers of a processed public file get the CDN copy; the owner gets the original', async () => {
+    const cdn = 'https://media.example/media/9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08.webp';
+    const processed = { id: FILE, url: cdn, 'apods:mediaPipelineVisibility': 'public' };
+    const reader = await run({ webId: 'anon', isPublic: true, file: processed });
+    expect(reader.nextCalled).toBe(false);
+    expect(reader.ctx.meta.$statusCode).toBe(302);
+    expect(reader.ctx.meta.$location).toBe(cdn);
+
+    const owner = await run({ webId: ALICE, isPublic: true, file: processed });
+    expect(owner.nextCalled).toBe(true);
+    expect(owner.ctx.meta.$location).toBeUndefined();
+
+    const unprocessed = await run({ webId: 'anon', isPublic: true, file: { id: FILE, url: FILE } });
+    expect(unprocessed.nextCalled).toBe(true);
   });
 
   test('an unauthorised reader of a private-tier file gets no link', async () => {

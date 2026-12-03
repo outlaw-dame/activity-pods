@@ -7,8 +7,9 @@
  * posts a Create or Update whose object attaches one of their own files, this
  * middleware gives the file the post's audience:
  *
- *   - public post: anonymous read on the file, and the media pipeline is asked
- *     to promote the file to the public tier (CDN, immutable cache);
+ *   - public post: anonymous read on the file, granted before the post is
+ *     delivered (and taken back if posting fails), and the media pipeline is
+ *     asked to promote the file to the public tier (CDN, immutable cache);
  *   - any other audience: read for the post's recipients, the same actors
  *     SemApps gives read on the post itself.
  *
@@ -27,6 +28,7 @@
  */
 
 const { readMediaPrivacySettings } = require('../utils/media-privacy-settings');
+const { isProcessedPublicUrl } = require('./media-file-access');
 const {
   alignedExpiry,
   hasUsableSecret,
@@ -104,6 +106,47 @@ const actorOf = (activity, collectionUri) => {
   return null;
 };
 
+/** digestMultibase and media type of files the pipeline has processed for public delivery. */
+const describeProcessedFiles = async (ctx, files) => {
+  const described = new Map();
+  for (const resourceUri of files) {
+    try {
+      const file = await ctx.call('ldp.resource.get', { resourceUri, accept: 'application/ld+json', webId: 'system' });
+      const deliveryUrl = toArray(file?.url).find(value => typeof value === 'string');
+      const digest = typeof file?.digestMultibase === 'string' ? file.digestMultibase.trim() : '';
+      if (!digest || !isProcessedPublicUrl(file, deliveryUrl, resourceUri)) continue;
+      described.set(resourceUri, {
+        digestMultibase: digest,
+        mediaType: typeof file.mediaType === 'string' ? file.mediaType : undefined
+      });
+    } catch {
+      // Not processed yet or unreadable: the attachment stays as written.
+    }
+  }
+  return described;
+};
+
+/** Adds digestMultibase and mediaType to attachment/image objects that point at a described file. */
+const addMediaDescriptions = (object, described) => {
+  const describe = value => {
+    if (Array.isArray(value)) return value.map(describe);
+    if (!value || typeof value !== 'object') return value;
+    const url = typeof value.url === 'string' ? value.url : typeof value.href === 'string' ? value.href : null;
+    const info = url ? described.get(url) : null;
+    if (!info || value.digestMultibase) return value;
+    return {
+      ...value,
+      digestMultibase: info.digestMultibase,
+      ...(info.mediaType ? { mediaType: info.mediaType } : {})
+    };
+  };
+  const next = { ...object };
+  for (const field of MEDIA_FIELDS) {
+    if (object[field] !== undefined) next[field] = describe(object[field]);
+  }
+  return next;
+};
+
 const MediaAudienceMiddleware = ({ baseUrl, settings: settingsOverride } = {}) => {
   const baseOrigin = (() => {
     try {
@@ -178,16 +221,60 @@ const MediaAudienceMiddleware = ({ baseUrl, settings: settingsOverride } = {}) =
           ctx.params = { ...(collectionUri ? { collectionUri } : {}), ...activity, object };
         }
 
-        const result = await next(ctx);
-
-        try {
-          if (isPublic) {
-            for (const resourceUri of files) {
+        // A public post is delivered while next() runs, and receiving servers
+        // fetch its media straight away, so anonymous read is granted first.
+        // If posting then fails, grants made here are taken back; files that
+        // were already public stay as they were.
+        const grantedHere = [];
+        if (isPublic) {
+          for (const resourceUri of files) {
+            try {
+              const alreadyPublic = await ctx.call('webacl.resource.isPublic', { resourceUri });
+              if (alreadyPublic) continue;
               await ctx.call('webacl.resource.addRights', {
                 resourceUri,
                 additionalRights: { anon: { read: true } },
                 webId: 'system'
               });
+              grantedHere.push(resourceUri);
+            } catch (error) {
+              logger.error(`[MediaAudience] Could not make ${resourceUri} public: ${error.message}`);
+            }
+          }
+        }
+
+        // Readers other than the owner are sent to the processed public copy
+        // (MediaFileAccessMiddleware), so a public post can describe those
+        // bytes: digestMultibase (FEP-1311 / Data Integrity) and their type.
+        if (isPublic) {
+          const described = await describeProcessedFiles(ctx, files);
+          if (described.size > 0) {
+            const object = addMediaDescriptions(ctx.params.object, described);
+            ctx.params = { ...ctx.params, object };
+          }
+        }
+
+        let result;
+        try {
+          result = await next(ctx);
+        } catch (error) {
+          for (const resourceUri of grantedHere) {
+            try {
+              await ctx.call('webacl.resource.removeRights', {
+                resourceUri,
+                rights: { anon: { read: true } },
+                webId: 'system'
+              });
+            } catch (revokeError) {
+              logger.error(`[MediaAudience] Could not take back public read on ${resourceUri}: ${revokeError.message}`);
+            }
+          }
+          throw error;
+        }
+
+        try {
+          if (isPublic) {
+            for (const resourceUri of files) {
               try {
                 await ctx.call('media-pipeline-emitter.promote', { resourceUri });
               } catch (error) {

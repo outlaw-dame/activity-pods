@@ -12,7 +12,9 @@
  * 2. When the media pipeline holds the file in its private tier, an authorised
  *    reader is redirected to a short-lived signed CDN link
  *    (POD_MEDIA_SIGNED_URL_TTL_SECONDS) instead of being served from the pod.
- * 3. Files that are not publicly readable are no longer sent with
+ * 3. Public files the pipeline has processed redirect readers other than the
+ *    owner to the processed public copy on the CDN.
+ * 4. Files that are not publicly readable are no longer sent with
  *    `Cache-Control: public, max-age=31536000`, which let shared caches keep
  *    and re-serve them to anyone; they get `private` with a short max-age.
  *
@@ -37,6 +39,18 @@ const RDF_ACCEPTS = new Set(['application/ld+json', 'text/turtle']);
 const toArray = value => (value === undefined || value === null ? [] : Array.isArray(value) ? value : [value]);
 
 const firstString = value => toArray(value).find(item => typeof item === 'string');
+
+/** True when the file resource points at the pipeline's public processed copy. */
+const isProcessedPublicUrl = (file, deliveryUrl, resourceUri) => {
+  if (!deliveryUrl || deliveryUrl === resourceUri || isPrivateMediaUrl(deliveryUrl)) return false;
+  const visibility = file?.['apods:mediaPipelineVisibility'] ?? file?.mediaPipelineVisibility;
+  if (visibility !== 'public') return false;
+  try {
+    return new URL(deliveryUrl).protocol === 'https:';
+  } catch {
+    return false;
+  }
+};
 
 const MediaFileAccessMiddleware = ({ baseUrl, settings: settingsOverride } = {}) => ({
   name: 'MediaFileAccessMiddleware',
@@ -121,6 +135,22 @@ const MediaFileAccessMiddleware = ({ baseUrl, settings: settingsOverride } = {})
         return undefined;
       }
 
+      // Public files the pipeline has processed: readers other than the owner
+      // get the processed copy on the CDN (orientation applied, metadata such
+      // as GPS removed), the same bytes ATProto readers get and the bytes an
+      // attachment's digestMultibase describes. The owner still gets the
+      // original upload from the pod.
+      const ownerWebId = urlJoin(baseUrl, username);
+      if (isPublic && callerWebId !== ownerWebId && isProcessedPublicUrl(file, deliveryUrl, resourceUri)) {
+        ctx.meta.$statusCode = 302;
+        ctx.meta.$location = deliveryUrl;
+        Object.assign(headers, {
+          'Cache-Control': 'public, max-age=3600',
+          'Content-Length': 0
+        });
+        return undefined;
+      }
+
       let result;
       if (capability) {
         const previous = ctx.meta.webId;
@@ -136,7 +166,13 @@ const MediaFileAccessMiddleware = ({ baseUrl, settings: settingsOverride } = {})
 
       if (!isPublic) {
         const outgoing = (ctx.meta.$responseHeaders = ctx.meta.$responseHeaders || {});
-        const maxAge = Math.max(0, Math.min(settings.privateMaxCacheSeconds, capability ? capability.exp - nowSeconds : settings.privateMaxCacheSeconds));
+        const maxAge = Math.max(
+          0,
+          Math.min(
+            settings.privateMaxCacheSeconds,
+            capability ? capability.exp - nowSeconds : settings.privateMaxCacheSeconds
+          )
+        );
         outgoing['Cache-Control'] = `private, max-age=${maxAge}`;
         outgoing.Vary = 'Accept, Authorization, Signature';
         if (capability) outgoing['Referrer-Policy'] = 'no-referrer';
@@ -148,3 +184,4 @@ const MediaFileAccessMiddleware = ({ baseUrl, settings: settingsOverride } = {})
 });
 
 module.exports = MediaFileAccessMiddleware;
+module.exports.isProcessedPublicUrl = isProcessedPublicUrl;

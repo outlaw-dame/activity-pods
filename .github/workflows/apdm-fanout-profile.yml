@@ -109,7 +109,13 @@ jobs:
         run: |
           set -euo pipefail
           [[ "${FUSEKI_JVM_ARGS}" =~ ^[-A-Za-z0-9:=.+_\ ]+$ ]] || { echo 'Unexpected fuseki_jvm_args' >&2; exit 1; }
-          printf 'services:\n  fuseki_test:\n    environment:\n      JVM_ARGS: "%s"\n' "${FUSEKI_JVM_ARGS}" > docker-compose-fuseki-jvm.yml
+          # The pseudo-flag jetty-small-buffer starts Fuseki with fuseki/jetty-small-output-buffer.xml
+          # (32 KB response buffer instead of Fuseki 3.17's 5 MB off-heap one per query).
+          jvm_args="${FUSEKI_JVM_ARGS//jetty-small-buffer/}"
+          printf 'services:\n  fuseki_test:\n    environment:\n      JVM_ARGS: "%s"\n' "${jvm_args}" > docker-compose-fuseki-jvm.yml
+          if [[ "${FUSEKI_JVM_ARGS}" == *jetty-small-buffer* ]]; then
+            printf '    command: ["/jena-fuseki/fuseki-server", "--jetty-config=/fuseki-jetty/jetty-small-output-buffer.xml"]\n    volumes:\n      - ./fuseki:/fuseki-jetty:ro\n' >> docker-compose-fuseki-jvm.yml
+          fi
           cat docker-compose-fuseki-jvm.yml
           echo "COMPOSE=${COMPOSE} -f docker-compose-fuseki-jvm.yml" >> "${GITHUB_ENV}"
 
@@ -399,7 +405,12 @@ jobs:
           # GC logging in JAVA_TOOL_OPTIONS, which every JVM reads; heap and Native Memory Tracking on the
           # command line (NMT is only set up from there). The MEM lines show the command line actually used.
           # /tmp on a named volume, so a JDK sidecar can read the JVM's perf data (jstat) and attach (jcmd).
-          printf 'services:\n  fuseki_test:\n    volumes:\n      - fuseki_tmp:/tmp\n    environment:\n      JVM_ARGS: "-Xmx%s %s -XX:NativeMemoryTracking=summary -XX:+UnlockDiagnosticVMOptions -XX:+PrintNMTStatistics"\n      JAVA_TOOL_OPTIONS: "-Xmx%s %s"\nvolumes:\n  fuseki_tmp: {}\n' "${HEAP}" "${EXTRA_JVM_ARGS}" "${HEAP}" "${gc}" > docker-compose-fuseki-mem.yml
+          jvm_extra="${EXTRA_JVM_ARGS//jetty-small-buffer/}"
+          jetty=''
+          if [[ "${EXTRA_JVM_ARGS}" == *jetty-small-buffer* ]]; then
+            jetty='    command: ["/jena-fuseki/fuseki-server", "--jetty-config=/fuseki-jetty/jetty-small-output-buffer.xml"]\n'
+          fi
+          printf "services:\n  fuseki_test:\n${jetty}    volumes:\n      - fuseki_tmp:/tmp\n      - ./fuseki:/fuseki-jetty:ro\n    environment:\n      JVM_ARGS: \"-Xmx%s %s -XX:NativeMemoryTracking=summary -XX:+UnlockDiagnosticVMOptions -XX:+PrintNMTStatistics\"\n      JAVA_TOOL_OPTIONS: \"-Xmx%s %s\"\nvolumes:\n  fuseki_tmp: {}\n" "${HEAP}" "${jvm_extra}" "${HEAP}" "${gc}" > docker-compose-fuseki-mem.yml
           cat docker-compose-fuseki-mem.yml
           echo "FUSEKI_JAVA_MAJOR=${major}" >> "${GITHUB_ENV}"
           docker pull -q "eclipse-temurin:${major}-jdk" || echo 'No JDK sidecar image; heap comes from the GC log only'
@@ -563,7 +574,12 @@ jobs:
           [[ "${major}" =~ ^[0-9]+$ ]] || { echo 'Cannot read the Fuseki Java version' >&2; exit 1; }
           if (( major >= 9 )); then gc='-Xlog:gc:file=/fuseki/gc.log:uptime'; else gc='-XX:+PrintGCDetails -XX:+PrintGCTimeStamps -Xloggc:/fuseki/gc.log'; fi
           # /tmp on a named volume, so a JDK sidecar can read the JVM's perf data (jstat) and attach (jcmd).
-          printf 'services:\n  fuseki_test:\n    volumes:\n      - fuseki_tmp:/tmp\n    environment:\n      JVM_ARGS: "-Xmx%s %s -XX:NativeMemoryTracking=summary -XX:+UnlockDiagnosticVMOptions -XX:+PrintNMTStatistics"\n      JAVA_TOOL_OPTIONS: "-Xmx%s %s"\nvolumes:\n  fuseki_tmp: {}\n' "${HEAP}" "${EXTRA_JVM_ARGS}" "${HEAP}" "${gc}" > docker-compose-fuseki-mem.yml
+          jvm_extra="${EXTRA_JVM_ARGS//jetty-small-buffer/}"
+          jetty=''
+          if [[ "${EXTRA_JVM_ARGS}" == *jetty-small-buffer* ]]; then
+            jetty='    command: ["/jena-fuseki/fuseki-server", "--jetty-config=/fuseki-jetty/jetty-small-output-buffer.xml"]\n'
+          fi
+          printf "services:\n  fuseki_test:\n${jetty}    volumes:\n      - fuseki_tmp:/tmp\n      - ./fuseki:/fuseki-jetty:ro\n    environment:\n      JVM_ARGS: \"-Xmx%s %s -XX:NativeMemoryTracking=summary -XX:+UnlockDiagnosticVMOptions -XX:+PrintNMTStatistics\"\n      JAVA_TOOL_OPTIONS: \"-Xmx%s %s\"\nvolumes:\n  fuseki_tmp: {}\n" "${HEAP}" "${jvm_extra}" "${HEAP}" "${gc}" > docker-compose-fuseki-mem.yml
           echo "FUSEKI_JAVA_MAJOR=${major}" >> "${GITHUB_ENV}"
           docker pull -q "eclipse-temurin:${major}-jdk" || echo 'No JDK sidecar image; heap comes from the GC log only'
 

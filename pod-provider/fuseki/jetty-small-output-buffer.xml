@@ -1,0 +1,37 @@
+<?xml version="1.0"?>
+<!DOCTYPE Configure PUBLIC "-//Jetty//Configure//EN" "http://www.eclipse.org/jetty/configure_9_3.dtd">
+<!--
+  Jetty configuration for Fuseki 3.17 (fuseki-server with the jetty-config option): one HTTP connector on 3030 with a
+  32 KB response output buffer. Fuseki 3.17's built-in default allocates a 5 MB direct (off-heap) output
+  buffer for every SELECT/ASK response, which only a garbage collection frees; with one TDB2 dataset per
+  Pod, a fan-out touching 1,000 Pods left about 5 GB of it (measured with NMT). Fixed upstream in Jena 6.3.0
+  (apache/jena#4084). A larger buffer only batches socket writes; responses are streamed either way.
+  Header sizes stay at Fuseki 3.17's own defaults (512 KB), so long GET queries behave as before.
+-->
+<Configure id="Fuseki" class="org.eclipse.jetty.server.Server">
+  <Call name="addConnector">
+    <Arg>
+      <New id="httpConnector" class="org.eclipse.jetty.server.ServerConnector">
+        <Arg name="server"><Ref refid="Fuseki" /></Arg>
+        <Arg name="factories">
+          <Array type="org.eclipse.jetty.server.ConnectionFactory">
+            <Item>
+              <New class="org.eclipse.jetty.server.HttpConnectionFactory">
+                <Arg name="config">
+                  <New id="httpConfig" class="org.eclipse.jetty.server.HttpConfiguration">
+                    <Set name="outputBufferSize">32768</Set>
+                    <Set name="requestHeaderSize">524288</Set>
+                    <Set name="responseHeaderSize">524288</Set>
+                    <Set name="sendServerVersion">false</Set>
+                  </New>
+                </Arg>
+              </New>
+            </Item>
+          </Array>
+        </Arg>
+        <Set name="port"><Property name="jetty.port" default="3030" /></Set>
+        <Set name="idleTimeout">300000</Set>
+      </New>
+    </Arg>
+  </Call>
+</Configure>

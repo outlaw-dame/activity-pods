@@ -25,6 +25,7 @@ const MediaAudienceMiddleware = require('../middlewares/media-audience');
 const MediaFileAccessMiddleware = require('../middlewares/media-file-access');
 const signing = require('../utils/media-signing');
 const { readMediaPrivacySettings } = require('../utils/media-privacy-settings');
+const { signDeliveryBinding, verifyDeliveryBinding, bindingOf } = require('../utils/media-delivery-binding');
 
 const BASE = 'https://pod.example/';
 const ALICE = 'https://pod.example/alice';
@@ -36,6 +37,19 @@ const MEDIA_SECRET = 'test-signing-secret-0123456789abcdef';
 const CAP_SECRET = 'capability-secret-0123456789abcdefgh';
 const FILE_TYPE = 'http://semapps.org/ns/core#File';
 const PRIVATE_NAME = 'ee3e621648401cc15923558b3b1c6e444b9d8d7ab1ed3ce0d37fb08459d75e55';
+const VICTIM_NAME = '0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0';
+const BINDING_SECRET = 'binding-secret-0123456789abcdefghij';
+const CDN_URL = 'https://media.example/media/9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08.webp';
+const MEDIA_ORIGINS = {
+  publicOrigins: new Set(['https://media.example']),
+  privateOrigins: new Set(['https://media.example'])
+};
+
+/** A file resource as the pipeline callback leaves it: url plus the pod's binding for it. */
+const bound = (file, resourceUri = FILE) => ({
+  ...file,
+  'apods:mediaPipelineUrlBinding': signDeliveryBinding(resourceUri, file.url, BINDING_SECRET)
+});
 
 const settings = (overrides = {}) => ({
   ...readMediaPrivacySettings({}),
@@ -410,16 +424,71 @@ describe('MediaFileAccessMiddleware', () => {
       c.meta.$responseHeaders = { 'Cache-Control': 'public, max-age=31536000', Vary: 'Accept' };
       return Buffer.from('bytes');
     };
-    const handler = MediaFileAccessMiddleware({ baseUrl: BASE, settings: settings(), takedowns }).localAction(next, {
+    const handler = MediaFileAccessMiddleware({
+      baseUrl: BASE,
+      settings: settings(),
+      takedowns,
+      origins: MEDIA_ORIGINS,
+      bindingSecret: BINDING_SECRET
+    }).localAction(next, {
       name: 'ldp.api.get'
     });
     const result = await handler(ctx);
     return { ctx, calls, result, nextCalled, seenWebIds };
   };
 
-  test('public files keep their public cache header', async () => {
-    const { ctx } = await run({ webId: 'anon', isPublic: true });
-    expect(ctx.meta.$responseHeaders['Cache-Control']).toBe('public, max-age=31536000');
+  test('public files served from the pod get a short public cache, never a year', async () => {
+    // Not processed yet: everyone, the owner included, gets the original bytes.
+    for (const webId of ['anon', ALICE]) {
+      const { ctx, nextCalled } = await run({ webId, isPublic: true });
+      expect(nextCalled).toBe(true);
+      expect(ctx.meta.$responseHeaders['Cache-Control']).toBe('public, max-age=300');
+      expect(ctx.meta.$responseHeaders.Vary).toMatch(/Authorization/);
+      expect(ctx.meta.$responseHeaders.Vary).toMatch(/Signature/);
+    }
+    // Processed, but the redirect can't be verified (e.g. no binding secret): original, short cache.
+    const unverified = await run({
+      webId: 'anon',
+      isPublic: true,
+      file: { id: FILE, url: CDN_URL, 'apods:mediaPipelineVisibility': 'public' }
+    });
+    expect(unverified.nextCalled).toBe(true);
+    expect(unverified.ctx.meta.$responseHeaders['Cache-Control']).toBe('public, max-age=300');
+  });
+
+  test("the pod never signs or redirects to a url the file's owner wrote", async () => {
+    // Mallory copies another user's private object name onto her own file.
+    const stolen = `https://media.example/media/private/${VICTIM_NAME}/original.webp`;
+    const cases = [
+      // no binding at all
+      { id: FILE, url: stolen },
+      // the victim file's binding, copied over
+      {
+        id: FILE,
+        url: stolen,
+        'apods:mediaPipelineUrlBinding': signDeliveryBinding(OTHER_FILE, stolen, BINDING_SECRET)
+      },
+      // her own old binding, url changed afterwards
+      { ...bound({ id: FILE, url: `https://media.example/media/private/${PRIVATE_NAME}/original.webp` }), url: stolen }
+    ];
+    for (const file of cases) {
+      const { ctx, nextCalled } = await run({ webId: ALICE, file });
+      expect(ctx.meta.$location).toBeUndefined();
+      expect(ctx.meta.$statusCode).toBeUndefined();
+      expect(nextCalled).toBe(true);
+    }
+
+    // Open redirect: a public file whose url points elsewhere. Even a binding
+    // made with the pod's key doesn't help off the configured media origins.
+    for (const file of [
+      { id: FILE, url: 'https://evil.example/phish', 'apods:mediaPipelineVisibility': 'public' },
+      bound({ id: FILE, url: 'https://evil.example/phish', 'apods:mediaPipelineVisibility': 'public' }),
+      { id: FILE, url: CDN_URL, 'apods:mediaPipelineVisibility': 'public' }
+    ]) {
+      const { ctx, nextCalled } = await run({ webId: 'anon', isPublic: true, file });
+      expect(ctx.meta.$location).toBeUndefined();
+      expect(nextCalled).toBe(true);
+    }
   });
 
   test('a valid capability lets an anonymous fetcher read a followers-only file', async () => {
@@ -453,7 +522,7 @@ describe('MediaFileAccessMiddleware', () => {
 
   test('an authorised reader of a private-tier file is redirected to a short-lived signed CDN link', async () => {
     const privateUrl = `https://media.example/media/private/${PRIVATE_NAME}/original.webp`;
-    const { ctx, nextCalled } = await run({ webId: ALICE, file: { id: FILE, url: privateUrl } });
+    const { ctx, nextCalled } = await run({ webId: ALICE, file: bound({ id: FILE, url: privateUrl }) });
     expect(nextCalled).toBe(false);
     expect(ctx.meta.$statusCode).toBe(302);
     expect(ctx.meta.$location).toMatch(
@@ -466,8 +535,8 @@ describe('MediaFileAccessMiddleware', () => {
   });
 
   test('readers of a processed public file get the CDN copy; the owner gets the original', async () => {
-    const cdn = 'https://media.example/media/9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08.webp';
-    const processed = { id: FILE, url: cdn, 'apods:mediaPipelineVisibility': 'public' };
+    const cdn = CDN_URL;
+    const processed = bound({ id: FILE, url: cdn, 'apods:mediaPipelineVisibility': 'public' });
     const reader = await run({ webId: 'anon', isPublic: true, file: processed });
     expect(reader.nextCalled).toBe(false);
     expect(reader.ctx.meta.$statusCode).toBe(302);
@@ -490,8 +559,8 @@ describe('MediaFileAccessMiddleware', () => {
   });
 
   test('a taken-down file is refused to everyone, the owner included, before any redirect or bytes', async () => {
-    const cdn = 'https://media.example/media/9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08.webp';
-    const processed = { id: FILE, url: cdn, 'apods:mediaPipelineVisibility': 'public' };
+    const cdn = CDN_URL;
+    const processed = bound({ id: FILE, url: cdn, 'apods:mediaPipelineVisibility': 'public' });
     const asked = [];
     const takedowns = { isTakenDown: async query => (asked.push(query), true) };
     for (const webId of ['anon', ALICE]) {
@@ -514,7 +583,7 @@ describe('MediaFileAccessMiddleware', () => {
 
   test('an unauthorised reader of a private-tier file gets no link', async () => {
     const privateUrl = `https://media.example/media/private/${PRIVATE_NAME}/original.webp`;
-    const { ctx } = await run({ webId: 'anon', readable: false, file: { id: FILE, url: privateUrl } });
+    const { ctx } = await run({ webId: 'anon', readable: false, file: bound({ id: FILE, url: privateUrl }) });
     expect(ctx.meta.$statusCode).toBe(403);
     expect(ctx.meta.$location).toBeUndefined();
   });
@@ -531,10 +600,18 @@ describe('MediaFileAccessMiddleware', () => {
 
 describe('media pipeline asset callback', () => {
   const service = require('../services/internal-media-pipeline-api.service');
-  const bound = Object.fromEntries(Object.entries(service.methods).map(([name, fn]) => [name, fn]));
-  Object.keys(bound).forEach(name => {
-    bound[name] = service.methods[name].bind(bound);
+  const methods = Object.fromEntries(Object.entries(service.methods).map(([name, fn]) => [name, fn]));
+  Object.keys(methods).forEach(name => {
+    methods[name] = service.methods[name].bind(methods);
   });
+  const mergeAsset = (existing, canonicalUrl, visibility) =>
+    methods.mergeMediaAsset(
+      existing,
+      { assetId: 'abc', ownerId: ALICE, canonicalUrl, mimeType: 'image/webp', visibility },
+      null,
+      [],
+      null
+    );
 
   test('a late private result does not replace a public CDN URL', () => {
     const existing = {
@@ -550,9 +627,32 @@ describe('media pipeline asset callback', () => {
       mimeType: 'image/webp',
       visibility: 'private'
     };
-    const next = bound.mergeMediaAsset(existing, asset, null, [], null);
+    const next = methods.mergeMediaAsset(existing, asset, null, [], null);
     expect(next.url).toBe('https://cdn.example/abc.webp');
     expect(next['apods:mediaPipelineVisibility']).toBe('public');
+  });
+
+  test('the delivery URL the pipeline reports is bound to the file with a pod-only key', () => {
+    const previous = process.env.POD_MEDIA_BINDING_SECRET;
+    process.env.POD_MEDIA_BINDING_SECRET = BINDING_SECRET;
+    try {
+      const privateUrl = `https://media.example/media/private/${PRIVATE_NAME}/original.webp`;
+      const next = mergeAsset({ id: FILE, url: FILE }, privateUrl, 'private');
+      expect(verifyDeliveryBinding(FILE, privateUrl, bindingOf(next), BINDING_SECRET)).toBe(true);
+      expect(verifyDeliveryBinding(OTHER_FILE, privateUrl, bindingOf(next), BINDING_SECRET)).toBe(false);
+
+      // A stale (or forged) binding the owner left on the file is replaced.
+      const replaced = mergeAsset(
+        { id: FILE, url: FILE, mediaPipelineUrlBinding: 'v1.forged', 'apods:mediaPipelineUrlBinding': 'v1.forged' },
+        CDN_URL,
+        'public'
+      );
+      expect(replaced.mediaPipelineUrlBinding).toBeUndefined();
+      expect(verifyDeliveryBinding(FILE, CDN_URL, bindingOf(replaced), BINDING_SECRET)).toBe(true);
+    } finally {
+      if (previous === undefined) delete process.env.POD_MEDIA_BINDING_SECRET;
+      else process.env.POD_MEDIA_BINDING_SECRET = previous;
+    }
   });
 
   test('a public result replaces a private one', () => {
@@ -564,7 +664,7 @@ describe('media pipeline asset callback', () => {
       mimeType: 'image/webp',
       visibility: 'public'
     };
-    const next = bound.mergeMediaAsset(existing, asset, null, [], null);
+    const next = methods.mergeMediaAsset(existing, asset, null, [], null);
     expect(next.url).toBe('https://cdn.example/abc.webp');
     expect(next['apods:mediaPipelineVisibility']).toBe('public');
   });

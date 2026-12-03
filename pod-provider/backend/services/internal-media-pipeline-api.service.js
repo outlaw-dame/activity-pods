@@ -6,6 +6,12 @@ const path = require('path');
 const { getDatasetFromUri } = require('@semapps/ldp');
 const { Errors: WebErrors } = require('moleculer-web');
 const { MoleculerError } = require('moleculer').Errors;
+const {
+  BINDING_KEYS,
+  BINDING_PROPERTY,
+  readBindingSecret,
+  signDeliveryBinding
+} = require('../utils/media-delivery-binding');
 
 const JSON_LD = 'application/ld+json';
 const AS = 'https://www.w3.org/ns/activitystreams#';
@@ -544,6 +550,12 @@ module.exports = {
         next.url = preferredUrl;
         next.mediaType = preferredMimeType;
         next['apods:mediaPipelineVisibility'] = incomingVisibility;
+        // The pod redirects readers to this URL only while this pod-signed
+        // binding matches it: the file's own properties are writable by its
+        // owner through LDP (utils/media-delivery-binding.js).
+        for (const key of BINDING_KEYS) delete next[key];
+        const binding = signDeliveryBinding(existing?.id || existing?.['@id'], preferredUrl, readBindingSecret());
+        if (binding) next[BINDING_PROPERTY] = binding;
       }
 
       if (!next.name && typeof asset.alt === 'string' && asset.alt.trim()) {

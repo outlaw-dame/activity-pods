@@ -11,6 +11,8 @@
  * POD_MEDIA_FEDERATION_LINK_TTL_SECONDS   lifetime of those links (default 30 days; 0 turns them off)
  * POD_MEDIA_CAPABILITY_MAX_TTL_SECONDS    longest capability the pod accepts (default 90 days)
  * POD_MEDIA_PRIVATE_MAX_CACHE_SECONDS=3600 browser cache cap for non-public files
+ * POD_MEDIA_PUBLIC_ORIGINAL_CACHE_SECONDS=300 cache lifetime of a public file's original bytes served by the pod
+ * POD_MEDIA_PROMOTE_WAIT_MS=3000          longest a public post waits for its media to be promoted
  */
 
 const DAY = 24 * 60 * 60;
@@ -27,7 +29,9 @@ const readMediaPrivacySettings = (env = process.env) => ({
   capabilitySecret: env.POD_MEDIA_CAPABILITY_SECRET || '',
   federationLinkTtlSeconds: parsePositiveInt(env.POD_MEDIA_FEDERATION_LINK_TTL_SECONDS, 30 * DAY),
   capabilityMaxTtlSeconds: parsePositiveInt(env.POD_MEDIA_CAPABILITY_MAX_TTL_SECONDS, 90 * DAY),
-  privateMaxCacheSeconds: parsePositiveInt(env.POD_MEDIA_PRIVATE_MAX_CACHE_SECONDS, 3600)
+  privateMaxCacheSeconds: parsePositiveInt(env.POD_MEDIA_PRIVATE_MAX_CACHE_SECONDS, 3600),
+  publicOriginalMaxCacheSeconds: Math.min(3600, parsePositiveInt(env.POD_MEDIA_PUBLIC_ORIGINAL_CACHE_SECONDS, 300)),
+  promoteWaitMs: parsePositiveInt(env.POD_MEDIA_PROMOTE_WAIT_MS, 3000)
 });
 
 module.exports = { readMediaPrivacySettings };

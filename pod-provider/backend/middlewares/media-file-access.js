@@ -17,6 +17,14 @@
  * 4. Files that are not publicly readable are no longer sent with
  *    `Cache-Control: public, max-age=31536000`, which let shared caches keep
  *    and re-serve them to anyone; they get `private` with a short max-age.
+ *    Public files served from the pod (the original bytes: not processed yet,
+ *    or no verifiable processed copy) get a short public max-age, so a later
+ *    promotion or takedown reaches shared caches within minutes.
+ *
+ * Steps 2 and 3 only use a delivery URL the pipeline reported for this very
+ * file (pod-signed binding, utils/media-delivery-binding.js) on one of the
+ * configured media origins. The file's `url` is writable by its owner, so an
+ * unverified one is never redirected to or signed; the file is served as is.
  *
  * Unauthorised requests fall through to SemApps unchanged, so status codes
  * (401/403/404) stay as they were.
@@ -26,6 +34,13 @@ const urlJoin = require('url-join');
 const { readMediaPrivacySettings } = require('../utils/media-privacy-settings');
 const { readRemoteMediaSettings } = require('../utils/remote-media-links');
 const { MediaTakedownStatus } = require('../utils/media-takedown-status');
+const {
+  bindingOf,
+  originOf,
+  readBindingSecret,
+  readMediaOrigins,
+  verifyDeliveryBinding
+} = require('../utils/media-delivery-binding');
 const {
   alignedExpiry,
   hasUsableSecret,
@@ -57,8 +72,24 @@ const isProcessedPublicUrl = (file, deliveryUrl, resourceUri) => {
 // Every way a caller can identify itself to the pod.
 const CALLER_VARY = 'Accept, Authorization, Signature, Cookie';
 
-const MediaFileAccessMiddleware = ({ baseUrl, settings: settingsOverride, takedowns: takedownsOverride } = {}) => {
+const MediaFileAccessMiddleware = ({
+  baseUrl,
+  settings: settingsOverride,
+  takedowns: takedownsOverride,
+  origins: originsOverride,
+  bindingSecret: bindingSecretOverride
+} = {}) => {
   const pipeline = readRemoteMediaSettings();
+  const { publicOrigins, privateOrigins } = originsOverride || readMediaOrigins();
+  const bindingSecret = bindingSecretOverride ?? readBindingSecret();
+
+  /** The file's delivery URL, if the pipeline reported it for this file and it is on `allowed` origins. */
+  const verifiedDeliveryUrl = (file, resourceUri, allowed) => {
+    const deliveryUrl = firstString(file?.url);
+    if (!deliveryUrl || !allowed.has(originOf(deliveryUrl))) return null;
+    return verifyDeliveryBinding(resourceUri, deliveryUrl, bindingOf(file), bindingSecret) ? deliveryUrl : null;
+  };
+
   const takedowns =
     takedownsOverride === undefined
       ? pipeline.pipelineOrigin && pipeline.token
@@ -150,11 +181,11 @@ const MediaFileAccessMiddleware = ({ baseUrl, settings: settingsOverride, takedo
           ? Math.min(settings.signedUrlTtlSeconds, capability.exp - nowSeconds)
           : settings.signedUrlTtlSeconds;
 
-        const deliveryUrl = firstString(file?.url);
-        if (deliveryUrl && isPrivateMediaUrl(deliveryUrl) && hasUsableSecret(settings.mediaUrlSigningSecret)) {
+        const privateUrl = verifiedDeliveryUrl(file, resourceUri, privateOrigins);
+        if (privateUrl && isPrivateMediaUrl(privateUrl) && hasUsableSecret(settings.mediaUrlSigningSecret)) {
           const exp = alignedExpiry(nowSeconds, Math.max(1, linkLifetime), Math.min(300, Math.max(1, linkLifetime)));
           ctx.meta.$statusCode = 302;
-          ctx.meta.$location = signPrivateMediaUrl(deliveryUrl, { secret: settings.mediaUrlSigningSecret, exp });
+          ctx.meta.$location = signPrivateMediaUrl(privateUrl, { secret: settings.mediaUrlSigningSecret, exp });
           Object.assign(headers, {
             'Cache-Control': 'private, no-store',
             'Referrer-Policy': 'no-referrer',
@@ -171,10 +202,11 @@ const MediaFileAccessMiddleware = ({ baseUrl, settings: settingsOverride, takedo
         // That makes the answer depend on who asks, so both answers vary on the
         // credentials and the owner's is never stored by a shared cache.
         const ownerWebId = urlJoin(baseUrl, username);
-        const answerDependsOnCaller = isPublic && isProcessedPublicUrl(file, deliveryUrl, resourceUri);
+        const publicUrl = isPublic ? verifiedDeliveryUrl(file, resourceUri, publicOrigins) : null;
+        const answerDependsOnCaller = Boolean(publicUrl) && isProcessedPublicUrl(file, publicUrl, resourceUri);
         if (answerDependsOnCaller && callerWebId !== ownerWebId) {
           ctx.meta.$statusCode = 302;
-          ctx.meta.$location = deliveryUrl;
+          ctx.meta.$location = publicUrl;
           Object.assign(headers, {
             'Cache-Control': 'public, max-age=3600',
             Vary: CALLER_VARY,
@@ -199,6 +231,13 @@ const MediaFileAccessMiddleware = ({ baseUrl, settings: settingsOverride, takedo
         if (answerDependsOnCaller) {
           const outgoing = (ctx.meta.$responseHeaders = ctx.meta.$responseHeaders || {});
           outgoing['Cache-Control'] = 'private, no-cache';
+          outgoing.Vary = CALLER_VARY;
+        } else if (isPublic) {
+          // The original bytes, served to anyone. Never SemApps' year-long
+          // public cache: the pipeline may process (and strip) or take down
+          // this file later, and shared caches must pick that up.
+          const outgoing = (ctx.meta.$responseHeaders = ctx.meta.$responseHeaders || {});
+          outgoing['Cache-Control'] = `public, max-age=${settings.publicOriginalMaxCacheSeconds}`;
           outgoing.Vary = CALLER_VARY;
         }
 

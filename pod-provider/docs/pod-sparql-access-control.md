@@ -1,6 +1,6 @@
 # Pod SPARQL access control
 
-Status: fixed for application queries in this change. Fuseki network hardening and the Fuseki upgrade are proposals.
+Status: application queries are fixed, and Fuseki's admin credential and port exposure are hardened, in this change. The Fuseki upgrade and the items listed under "Not changed yet" are proposals.
 
 ## What was wrong
 
@@ -81,21 +81,37 @@ Tests: `tests/app-sparql-access.test.js` covers access decisions, scope, result 
 
 No Pod or Fuseki configuration in this repository enables jena-text. `tests/jena-text-guard.test.js` fails if one is added. Lucene hits are not filtered by WebACL in either dataset type, so full-text search must go through the sandbox or an external index that filters by grants.
 
-## Fuseki network exposure (proposal, not changed here)
+## Fuseki network exposure
 
-What ships today:
+Before this change:
 
-- `docker-compose.yml` publishes Fuseki on `127.0.0.1:3030` only, and Traefik has `exposedByDefault: false`. Every path except `/`, `/$/ping` and `/$/status` requires the admin password (image `shiro.ini`).
-- `/$/status` is anonymous and lists every dataset, which means every Pod username, to anything that can reach the port.
-- `docker-compose-test.yml` publishes Fuseki on `0.0.0.0:3040` with password `admin`, and Redis on `0.0.0.0:6379`.
+- `docker-compose.yml` published Fuseki on `127.0.0.1:3030` only, and Traefik has `exposedByDefault: false`. Every path except `/`, `/$/ping` and `/$/status` required the admin password (the image's `shiro.ini`).
+- `/$/status` was anonymous and listed every dataset, which means every Pod username, to anything that could reach the port.
+- `docker-compose-test.yml` published Fuseki on all interfaces (`3040`) with password `admin`, plus Redis, the backend, Arena and Mailcatcher. `docker-compose-adsp-p2-horizontal.yml` published three backend replicas on all interfaces.
 - The admin password is the only credential. Anyone holding it can send `X-SemappsUser: system` and read every Pod.
 
-Proposed:
+Changed here:
 
-1. Drop `/$/status = anon` from `shiro.ini`. Mount a reviewed `shiro.ini` read-only instead of relying on the entrypoint's first-run copy and `sed` (which also breaks on passwords containing `/` or `&`). `/$/ping` stays anonymous for the health check.
-2. Bind `docker-compose-test.yml` ports to `127.0.0.1`. That file is used by CI and benchmark workflows, so change it when no benchmark run depends on it.
-3. Run the backend in the compose project and put Fuseki on an `internal: true` network shared only with the backend, then stop publishing 3030 at all.
-4. Give the backend a non-admin Fuseki user for query/update, and keep the admin user for `$/datasets` only.
+1. **`docker/fuseki/hardened-entrypoint.sh`**, used by `docker-compose.yml`, runs before the image's own entrypoint.
+   - It rewrites `shiro.ini` (mode 600) on every start, so existing volumes are fixed too.
+   - Only `/$/ping` (health check) and `/` (static UI shell) stay anonymous. `/$/status`, `/$/server`, `/$/datasets` and every dataset need the admin password.
+   - It refuses to start (exit 64) when `ADMIN_PASSWORD` is missing, shorter than 16 characters, or contains anything other than `A-Z a-z 0-9 . _ ~ + / = -`. That stops the image from generating a password and printing it to the logs, and stops commas or spaces from silently changing the Shiro credential.
+   - It removes the password from the environment before handing over, so the image's `sed` rewrite never runs.
+   - Checked on the real image: start with no, weak and comma passwords; a fresh volume; and an existing volume created by the stock entrypoint (data kept, old password and anonymous status both refused afterwards); plus `docker compose up` with the health check reporting healthy.
+2. **Loopback only**: every port in `docker-compose-test.yml` and `docker-compose-adsp-p2-horizontal.yml` now binds to `127.0.0.1`. CI and local tools reach them through localhost as before.
+3. **`tests/fuseki-exposure-guard.test.js`** fails if any compose file publishes a port on a public interface (other than Traefik's 80/443). It also fails if production Fuseki loses the hardened entrypoint or the required password, and it runs the entrypoint against a stub to check every refusal and the generated `shiro.ini`.
+
+Deploy-time changes:
+
+- `SEMAPPS_JENA_PASSWORD` was already required. It must now be **at least 16 characters from `A-Z a-z 0-9 . _ ~ + / = -`** (e.g. `openssl rand -base64 32`). A deployment with a shorter or differently-shaped password will not start Fuseki until the password is rotated. Rotate it in the deployment secrets, then restart Fuseki and the backend together, since the backend uses the same value.
+- The compose file now mounts `./docker/fuseki/hardened-entrypoint.sh`, so deploy from a full checkout, as is already needed for `./docker/traefik`.
+- Anything that polled `/$/status` anonymously must use `/$/ping` or send the admin credential.
+
+Not changed yet:
+
+- **The test password.** The disposable test Fuseki still uses `admin`, now on loopback only. 22 workflows and about 15 proof scripts (including `scripts/fuseki-bootstrap.sh`) default to it, and PR #328 adds more references in the same compose files. Switching to a per-run generated secret is best done right after #328 merges, so the benchmark runs on that branch aren't disturbed.
+- **An internal network:** run the backend in the compose project and put Fuseki on an `internal: true` network shared only with the backend, then stop publishing 3030 at all.
+- **A non-admin Fuseki user** for the backend's queries and updates, keeping the admin user for `$/datasets` only. This needs a backend configuration change, because the backend uses one credential for both.
 
 ## Fuseki version and upgrade path
 

@@ -4,7 +4,7 @@ services:
     volumes:
       - ./data/fuseki_test:/fuseki:z
     ports:
-      - '3040:3030'
+      - '127.0.0.1:3040:3030'
     expose:
       - '3040'
     environment:
@@ -15,7 +15,7 @@ services:
     expose:
       - '6379'
     ports:
-      - '6379:6379'
+      - '127.0.0.1:6379:6379'
     volumes:
       - ./data/redis_test:/data:z
     command: ['redis-server', '--appendonly', 'yes']
@@ -32,7 +32,7 @@ services:
     expose:
       - '3000'
     ports:
-      - '3000:3000'
+      - '127.0.0.1:3000:3000'
     environment:
       NODE_ENV: test
       APODS_ATPROTO_TEST_STORAGE_DISPOSABLE: 'confirmed'
@@ -51,7 +51,7 @@ services:
     depends_on:
       - redis
     ports:
-      - '4567:4567'
+      - '127.0.0.1:4567:4567'
     expose:
       - '4567'
     environment:
@@ -60,6 +60,6 @@ services:
   mailcatcher:
     image: dockage/mailcatcher:0.7.1
     ports:
-      - '1080:1080'
-      - '1025:1025'
+      - '127.0.0.1:1080:1080'
+      - '127.0.0.1:1025:1025'
     restart: on-failure

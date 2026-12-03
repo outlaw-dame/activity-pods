@@ -262,7 +262,7 @@ function createPhase8Tier1Instrumentation(options = {}) {
   });
 
   function reportInstrumentationError(error) {
-    try { onInstrumentationError(error); } catch (_ignored) {}
+    try { onInstrumentationError(error); } catch (_ignored) { /* instrumentation errors never propagate */ }
   }
 
   function maybeFinalizeTrace(trace) {

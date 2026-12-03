@@ -184,7 +184,7 @@ function createPhase11QueryAttribution(options = {}) {
   const defaultRecipientCount = Number(options.recipientCount);
   const caseLabel = options.caseLabel || undefined;
   const onInstrumentationError = typeof options.onInstrumentationError === 'function' ? options.onInstrumentationError : () => {};
-  function reportInstrumentationError(error) { try { onInstrumentationError(error); } catch (_ignored) {} }
+  function reportInstrumentationError(error) { try { onInstrumentationError(error); } catch (_ignored) { /* instrumentation errors never propagate */ } }
   function newTrace(ctx) {
     return { version:1, phase:'APDM-P11-A', requestId:(ctx && (ctx.requestID || ctx.id)) || `apdm-p11-${Date.now()}`, caseLabel,
       recipientCount:Number.isFinite(defaultRecipientCount) ? defaultRecipientCount : undefined, startedAt:new Date().toISOString(),

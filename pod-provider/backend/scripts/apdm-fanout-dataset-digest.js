@@ -150,21 +150,39 @@ async function digest(manifest, k, knownIris) {
   return result;
 }
 
+// A label-free view of a quad: blank nodes (minted IRIs) become "_", so the shape counts of two
+// datasets can be compared even when one difference shifts every canonical label.
+function quadShape(line) {
+  return line.replace(/_:c14n\d+/gu, '_');
+}
+
+function shapeDiff(leftText, rightText) {
+  const count = text => {
+    const counts = new Map();
+    for (const line of (text || '').split('\n')) {
+      if (line) counts.set(quadShape(line), (counts.get(quadShape(line)) || 0) + 1);
+    }
+    return counts;
+  };
+  const left = count(leftText);
+  const right = count(rightText);
+  const shapes = [...new Set([...left.keys(), ...right.keys()])].sort();
+  return shapes
+    .map(shape => ({ shape, left: left.get(shape) || 0, right: right.get(shape) || 0 }))
+    .filter(entry => entry.left !== entry.right);
+}
+
 function compare(a, b, maxLines = 40) {
   const keys = [...new Set([...Object.keys(a), ...Object.keys(b)])].sort();
   const differing = keys.filter(key => !a[key] || !b[key] || a[key].sha256 !== b[key].sha256);
   const lines = [`datasets compared: ${keys.length}, differing: ${differing.length}`];
-  if (differing.length > 0) {
-    const key = differing[0];
+  for (const key of differing) {
     lines.push(
-      `first differing dataset: ${key} (quads ${a[key]?.quadCount ?? 'missing'} vs ${b[key]?.quadCount ?? 'missing'})`
+      `differing dataset: ${key} (quads ${a[key]?.quadCount ?? 'missing'} vs ${b[key]?.quadCount ?? 'missing'})`
     );
-    const left = new Set((a[key]?.nquads || '').split('\n'));
-    const right = new Set((b[key]?.nquads || '').split('\n'));
-    const onlyLeft = [...left].filter(line => line && !right.has(line)).slice(0, maxLines);
-    const onlyRight = [...right].filter(line => line && !left.has(line)).slice(0, maxLines);
-    for (const line of onlyLeft) lines.push(`- ${line}`);
-    for (const line of onlyRight) lines.push(`+ ${line}`);
+    const shapes = shapeDiff(a[key]?.nquads, b[key]?.nquads);
+    if (shapes.length === 0) lines.push('  same quad shapes; only how minted resources link up differs');
+    for (const entry of shapes.slice(0, maxLines)) lines.push(`  ${entry.left} vs ${entry.right}: ${entry.shape}`);
   }
   return { equal: differing.length === 0, differing, lines };
 }
@@ -204,4 +222,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { toTerm, canonicalDataset, compare, podDatasets, selectedPods };
+module.exports = { toTerm, canonicalDataset, compare, shapeDiff, podDatasets, selectedPods };

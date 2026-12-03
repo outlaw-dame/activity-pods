@@ -1,4 +1,4 @@
-const { canonicalDataset, compare, podDatasets } = require('../scripts/apdm-fanout-dataset-digest');
+const { canonicalDataset, compare, shapeDiff, podDatasets } = require('../scripts/apdm-fanout-dataset-digest');
 
 const uri = value => ({ type: 'uri', value });
 const lit = (value, datatype) => ({ type: 'literal', value, ...(datatype ? { datatype } : {}) });
@@ -88,7 +88,13 @@ describe('fan-out dataset digest', () => {
     expect(compare(same, same).equal).toBe(true);
     const outcome = compare(same, { sender: { sha256: 'b', quadCount: 2, nquads: 'x .\ny .' } });
     expect(outcome.equal).toBe(false);
-    expect(outcome.lines).toContain('+ y .');
+    expect(outcome.lines).toContain('  0 vs 1: y .');
+  });
+
+  test('shape diff ignores canonical labels', () => {
+    const left = '_:c14n0 <p> "a" .\n_:c14n1 <q> _:c14n0 .';
+    const right = '_:c14n1 <p> "a" .\n_:c14n0 <q> _:c14n1 .\n_:c14n2 <r> "x" .';
+    expect(shapeDiff(left, right)).toEqual([{ shape: '_ <r> "x" .', left: 0, right: 1 }]);
   });
 
   test('pod datasets include suffixed companions only', () => {

@@ -2,6 +2,12 @@ const fs = require('fs');
 const path = require('path');
 
 const COMPOSE_SOURCE = fs.readFileSync(path.join(__dirname, '../../docker-compose.yml'), 'utf8');
+const COMPACT_SOURCE = fs.readFileSync(path.join(__dirname, '../../docker/fuseki/compact-on-start.sh'), 'utf8');
+const COMPACT_JS_SOURCE = fs.readFileSync(path.join(__dirname, '../../docker/fuseki/compact-databases.js'), 'utf8');
+const WRAPPER_SOURCE = fs.readFileSync(
+  path.join(__dirname, '../../docker/fuseki/entrypoint-with-compaction.sh'),
+  'utf8'
+);
 const BOOTSTRAP_SOURCE = fs.readFileSync(path.join(__dirname, '../../scripts/fuseki-bootstrap.sh'), 'utf8');
 
 describe('Fuseki runtime scalability contract', () => {
@@ -25,5 +31,27 @@ describe('Fuseki runtime scalability contract', () => {
     expect(COMPOSE_SOURCE).not.toMatch(/healthcheck:[\s\S]*--user=/);
     expect(COMPOSE_SOURCE).not.toMatch(/healthcheck:[\s\S]*--password=/);
     expect(COMPOSE_SOURCE).not.toMatch(/healthcheck:[\s\S]*ADMIN_PASSWORD/);
+  });
+
+  test('compacts grown TDB2 datasets before Fuseki starts, on by default with an off switch', () => {
+    expect(COMPOSE_SOURCE).toContain("entrypoint: ['/fuseki-maintenance/entrypoint-with-compaction.sh']");
+    expect(COMPOSE_SOURCE).toContain("command: ['/jena-fuseki/fuseki-server']");
+    expect(COMPOSE_SOURCE).toContain('./docker/fuseki:/fuseki-maintenance:ro');
+    expect(COMPOSE_SOURCE).toContain("FUSEKI_COMPACT_ON_START: '${FUSEKI_COMPACT_ON_START:-true}'");
+  });
+
+  test('a compaction problem never stops Fuseki from starting, and the image entrypoint still runs', () => {
+    expect(WRAPPER_SOURCE).toMatch(/compact-on-start\.sh \|\| /);
+    expect(WRAPPER_SOURCE).toContain('exec /docker-entrypoint.sh "$@"');
+  });
+
+  test('old data is deleted only after a verified copy; interrupted copies are rolled back', () => {
+    // The JS side writes START before compacting and DONE with quad counts after.
+    expect(COMPACT_JS_SOURCE.indexOf("ledger('START ")).toBeLessThan(COMPACT_JS_SOURCE.indexOf('DatabaseMgr.compact(dsg)'));
+    expect(COMPACT_JS_SOURCE.indexOf('DatabaseMgr.compact(dsg)')).toBeLessThan(COMPACT_JS_SOURCE.indexOf("ledger('DONE "));
+    // The shell side deletes old generations only when counts match and the new generation exists.
+    expect(COMPACT_SOURCE).toContain('[ "${before}" = "${after}" ] && [ -d "${db}/${new}" ]');
+    expect(COMPACT_SOURCE).toContain('removing partial generation');
+    expect(COMPACT_SOURCE).toContain('rm -rf -- "${db:?}/${g}"');
   });
 });

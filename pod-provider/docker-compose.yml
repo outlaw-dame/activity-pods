@@ -28,8 +28,14 @@ services:
   fuseki:
     image: semapps/jena-fuseki-webacl
     container_name: fuseki
+    # Wraps the image's entrypoint to compact grown TDB2 Pod datasets while Fuseki is still stopped
+    # (docker/fuseki/compact-on-start.sh). TDB2 never reuses blocks, so each small write grows a Pod by
+    # ~180 KB until compaction; Fuseki 3.17 can only free the old data when its JVM is not running.
+    entrypoint: ['/fuseki-maintenance/entrypoint-with-compaction.sh']
+    command: ['/jena-fuseki/fuseki-server']
     volumes:
       - ./data/fuseki:/fuseki:z
+      - ./docker/fuseki:/fuseki-maintenance:ro,z
     # Expose only on the local Docker host. Other services reach Fuseki via
     # the internal compose network; none should publish admin SPARQL publicly.
     ports:
@@ -41,6 +47,12 @@ services:
       # Preserve the image's documented 1200 MiB default while allowing
       # operators to tune from observed JVM + host page-cache pressure.
       JVM_ARGS: '${FUSEKI_JVM_ARGS:--Xmx1200M}'
+      # Compaction at start: on by default; set FUSEKI_COMPACT_ON_START=false to turn it off.
+      FUSEKI_COMPACT_ON_START: '${FUSEKI_COMPACT_ON_START:-true}'
+      # Only databases whose current data is at least this many MB (a fresh Pod is under 1 MB).
+      FUSEKI_COMPACT_MIN_MB: '${FUSEKI_COMPACT_MIN_MB:-8}'
+      # Bounds start-up time: at most this many databases per start, largest first (0 = all).
+      FUSEKI_COMPACT_MAX_DATABASES: '${FUSEKI_COMPACT_MAX_DATABASES:-0}'
     healthcheck:
       # BusyBox wget is available in the image's Alpine base. Fuseki's /$/ping
       # endpoint is intentionally low-cost and anonymously readable in the
@@ -50,7 +62,8 @@ services:
       interval: 15s
       timeout: 5s
       retries: 4
-      start_period: 30s
+      # Long enough for compaction at start (about 0.15 s per grown Pod, measured) before checks count.
+      start_period: 10m
 
   mailcatcher:
     image: dockage/mailcatcher

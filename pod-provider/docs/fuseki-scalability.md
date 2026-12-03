@@ -32,7 +32,30 @@ Do not mistake `LIMIT` for bounded execution. A query that must sort or material
 
 ## Compaction
 
-TDB2 databases can accumulate old generations as updates occur. Apache Jena supports live TDB2 compaction. Reads can continue, but writes are held while compaction finishes, so compaction must be an explicit operator action in a quiet window and with an appropriate backup policy.
+TDB2 is copy-on-write and never reuses a block: every write transaction copies the index blocks it changes, and the old blocks stay on disk until the database is compacted. Pods receive many small writes (deliveries, ACLs, cache updates), so a Pod's disk use follows its write count, not its data size.
+
+Measured on `semapps/jena-fuseki-webacl` (Fuseki 3.17, Java 8) with 1,500-triple Pods and writes of one default-graph triple plus one WebACL triple:
+
+| Pod state | Disk per Pod |
+| --- | --- |
+| Fresh (one load transaction) | ~0.6 MB |
+| After 200 small write transactions | ~36 MB (~180 KB per transaction) |
+| After compaction | ~0.7 MB |
+
+Compaction copies the live data into a new `Data-NNNN` generation. On Fuseki 3.17 the online `POST /$/compact/{name}` works (writers to that dataset wait about 0.15 s per small Pod, readers continue, compactions run one at a time JVM-wide), but it does not free disk: 3.17 keeps the old generation's files open (and doubles that dataset's open files) until the JVM exits, and it has no `deleteOld` option. Deleting the old directory while Fuseki runs frees nothing until a restart.
+
+So the provider compose compacts at start, while Fuseki is stopped (`docker/fuseki/compact-on-start.sh`, wired through `docker/fuseki/entrypoint-with-compaction.sh`):
+
+1. Databases whose current generation is at least `FUSEKI_COMPACT_MIN_MB` (default 8) are compacted in one JVM (Nashorn from the image), largest first, at most `FUSEKI_COMPACT_MAX_DATABASES` per start (default 0 = all).
+2. A ledger records `START` before and `DONE` with quad counts after each database. The old generation is deleted only when the counts match and the new generation exists.
+3. A `START` without `DONE` (crash or kill mid-copy) removes the partial new generation on the next start, so Fuseki never opens a partial copy (Fuseki opens the highest `Data-NNNN`).
+4. Any failure leaves the data as it was and Fuseki starts normally.
+
+Cost: Fuseki is unavailable while it compacts, about 0.15 s per grown Pod (measured: 100 Pods in 15 s). Reclaiming disk therefore means a planned Fuseki restart, for example in a quiet window (`docker compose restart fuseki`). Use `FUSEKI_COMPACT_MAX_DATABASES` to cap the pause; the largest Pods go first. Set `FUSEKI_COMPACT_ON_START=false` to turn it off.
+
+Test and measure: `scripts/fuseki-compaction-test.sh` (workflow `Fuseki compaction at start`) checks identical quads per Pod, one generation per database, roll-back of an interrupted run, reclaimed disk and working writes.
+
+Newer Jena releases make the online path sufficient: later Fuseki versions accept `deleteOld=true` on `/$/compact` (JENA-2096), and the Jena 6 release notes add releasing database files promptly on deletion, including after compaction (apache/jena#3240). After such an upgrade, compaction can run online without a restart.
 
 ## Query and update timeouts
 
@@ -48,5 +71,5 @@ Do not opportunistically jump Jena major versions while measuring APDM. The SemA
 2. Verify selective query plans and bounded result production.
 3. Observe request, JVM, disk, and host-memory pressure.
 4. Tune `FUSEKI_JVM_ARGS` for the actual host while retaining OS file cache.
-5. Compact TDB2 when storage growth warrants it and a write-pause window is acceptable.
+5. Compact TDB2 when storage growth warrants it: on Fuseki 3.17, by restarting Fuseki with compaction at start (see Compaction).
 6. Only then consider a separately tested Fuseki/Jena image migration or larger deployment topology.

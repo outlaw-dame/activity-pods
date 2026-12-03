@@ -1,0 +1,51 @@
+name: Fuseki compaction at start
+
+# End-to-end test of pod-provider/docker/fuseki/compact-on-start.sh against the real Fuseki image:
+# grown Pod datasets are compacted before Fuseki starts, data stays identical, old generations are
+# deleted only after a verified copy, and an interrupted compaction is rolled back.
+# Dispatch with larger counts to measure disk before/after at production-like Pod numbers.
+
+on:
+  pull_request:
+    paths:
+      - 'pod-provider/docker/fuseki/**'
+      - 'pod-provider/scripts/fuseki-compaction-test.sh'
+      - 'pod-provider/docker-compose.yml'
+      - '.github/workflows/fuseki-compaction.yml'
+  workflow_dispatch:
+    inputs:
+      pods:
+        description: 'Pod datasets to create'
+        required: false
+        default: '100'
+      writes:
+        description: 'Small write transactions per Pod'
+        required: false
+        default: '130'
+
+permissions:
+  contents: read
+
+jobs:
+  compaction:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    defaults:
+      run:
+        working-directory: pod-provider
+    env:
+      PODS: ${{ github.event.inputs.pods || '100' }}
+      WRITES: ${{ github.event.inputs.writes || '130' }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate inputs
+        run: |
+          [[ "${PODS}" =~ ^[0-9]+$ && "${WRITES}" =~ ^[0-9]+$ ]] || { echo 'pods and writes must be numbers' >&2; exit 1; }
+      - name: Pull Fuseki image
+        run: docker pull -q semapps/jena-fuseki-webacl
+      - name: Compaction test and measurement
+        # sudo: the Fuseki container writes the data directory as root.
+        run: sudo -E env "PATH=${PATH}" bash scripts/fuseki-compaction-test.sh
+      - name: Fuseki log on failure
+        if: failure()
+        run: docker logs --tail 200 fuseki-compaction-test || true

@@ -52,8 +52,9 @@ permissions:
   contents: read
 
 concurrency:
-  # Dispatches with different counts may run side by side (e.g. a 200 comparison and a 1,000 run).
-  group: apdm-fanout-profile-${{ github.ref }}-${{ github.event.inputs.counts || 'push' }}
+  # Dispatches with different counts, modes or Fuseki settings may run side by side (e.g. a 200 comparison
+  # and a 1,000 run, or a memory run beside a profile run); only an identical dispatch replaces a running one.
+  group: apdm-fanout-profile-${{ github.ref }}-${{ github.event.inputs.mode || 'profile' }}-${{ github.event.inputs.counts || 'push' }}-${{ github.event.inputs.fuseki_jvm_args || 'default' }}
   cancel-in-progress: true
 
 jobs:

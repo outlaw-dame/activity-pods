@@ -42,7 +42,7 @@ describe('Fuseki runtime scalability contract', () => {
 
   test('a compaction problem never stops Fuseki from starting, and the image entrypoint still runs', () => {
     expect(WRAPPER_SOURCE).toMatch(/compact-on-start\.sh \|\| /);
-    expect(WRAPPER_SOURCE).toContain('exec /docker-entrypoint.sh "$@"');
+    expect(WRAPPER_SOURCE).toContain('exec ${FUSEKI_INNER_ENTRYPOINT:-/docker-entrypoint.sh} "$@"');
   });
 
   test('old data is deleted only after a verified copy; interrupted copies are rolled back', () => {

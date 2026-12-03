@@ -91,6 +91,31 @@ describe('fan-out dataset digest', () => {
     expect(outcome.lines).toContain('  0 vs 1: y .');
   });
 
+  test('a difference made only of dc:created / dc:modified counts is reported but not a mismatch', () => {
+    const created =
+      '_:c14n0 <http://purl.org/dc/terms/created> "normalized-datetime"^^<http://www.w3.org/2001/XMLSchema#dateTime> .';
+    const left = { sender: { sha256: 'a', quadCount: 2, nquads: `${created}\n_:c14n0 <p> "x" .` } };
+    const right = {
+      sender: {
+        sha256: 'b',
+        quadCount: 3,
+        nquads: `${created}\n${created.replace('c14n0', 'c14n1')}\n_:c14n0 <p> "x" .`
+      }
+    };
+    const outcome = compare(left, right);
+    expect(outcome.equal).toBe(true);
+    expect(outcome.timestampOnly).toEqual(['sender']);
+    const other = { sender: { sha256: 'c', quadCount: 3, nquads: `${created}\n_:c14n0 <p> "x" .\n_:c14n0 <p> "y" .` } };
+    expect(compare(left, other).equal).toBe(false);
+  });
+
+  test('the timestamp-free hash decides when both digests carry it', () => {
+    const left = { sender: { sha256: 'a', sha256WithoutTimestamps: 'same', quadCount: 2, nquads: 'x .' } };
+    const right = { sender: { sha256: 'b', sha256WithoutTimestamps: 'same', quadCount: 2, nquads: 'x .' } };
+    expect(compare(left, right)).toMatchObject({ equal: true, timestampOnly: ['sender'] });
+    expect(compare(left, { sender: { ...right.sender, sha256WithoutTimestamps: 'other' } }).equal).toBe(false);
+  });
+
   test('shape diff ignores canonical labels', () => {
     const left = '_:c14n0 <p> "a" .\n_:c14n1 <q> _:c14n0 .';
     const right = '_:c14n1 <p> "a" .\n_:c14n0 <q> _:c14n1 .\n_:c14n2 <r> "x" .';

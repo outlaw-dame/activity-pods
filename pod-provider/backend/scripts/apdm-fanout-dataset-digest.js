@@ -22,6 +22,7 @@ const fs = require('fs');
 const crypto = require('crypto');
 
 const XSD_DATETIME = 'http://www.w3.org/2001/XMLSchema#dateTime';
+const TIMESTAMP_PREDICATES = new Set(['http://purl.org/dc/terms/created', 'http://purl.org/dc/terms/modified']);
 // IRIs minted during the run (activities, objects and their ACL nodes) end in a fresh UUID. Other IRIs
 // that were not in the snapshot (for example followers added by the run's setup) are the same in every
 // variant, so they stay named: turning them into blank nodes too would make canonicalization explode
@@ -138,9 +139,16 @@ async function digest(manifest, k, knownIris) {
   for (const pod of selectedPods(manifest, k)) {
     for (const dataset of podDatasets(all, pod.username)) {
       const key = `${pod.role}${dataset.slice(pod.username.length)}`;
-      const { nquads, quadCount, freshIris } = await canonicalDataset(await dumpQuads(config, dataset), known);
+      const rows = await dumpQuads(config, dataset);
+      const { nquads, quadCount, freshIris } = await canonicalDataset(rows, known);
+      // The same dataset without dc:created / dc:modified, whose values on stored copies vary with timing.
+      const withoutTimestamps = await canonicalDataset(
+        rows.filter(row => !TIMESTAMP_PREDICATES.has(row.p.value)),
+        known
+      );
       result[key] = {
         sha256: crypto.createHash('sha256').update(nquads).digest('hex'),
+        sha256WithoutTimestamps: crypto.createHash('sha256').update(withoutTimestamps.nquads).digest('hex'),
         quadCount,
         freshIris,
         nquads
@@ -172,19 +180,35 @@ function shapeDiff(leftText, rightText) {
     .filter(entry => entry.left !== entry.right);
 }
 
+// dc:created / dc:modified values on stored copies vary with timing: the same setup run twice has
+// produced copies with one more or one fewer timestamp. A difference made only of these shapes is
+// reported but does not count as a data difference.
+const TIMESTAMP_SHAPE = /^_ <http:\/\/purl\.org\/dc\/terms\/(created|modified)> "normalized-datetime"/u;
+
 function compare(a, b, maxLines = 40) {
   const keys = [...new Set([...Object.keys(a), ...Object.keys(b)])].sort();
-  const differing = keys.filter(key => !a[key] || !b[key] || a[key].sha256 !== b[key].sha256);
-  const lines = [`datasets compared: ${keys.length}, differing: ${differing.length}`];
-  for (const key of differing) {
+  const differing = [];
+  const timestampOnly = [];
+  const lines = [];
+  for (const key of keys) {
+    if (a[key] && b[key] && a[key].sha256 === b[key].sha256) continue;
+    const shapes = a[key] && b[key] ? shapeDiff(a[key].nquads, b[key].nquads) : null;
+    const onlyTimestamps =
+      a[key] && b[key] && a[key].sha256WithoutTimestamps && b[key].sha256WithoutTimestamps
+        ? a[key].sha256WithoutTimestamps === b[key].sha256WithoutTimestamps
+        : shapes !== null && shapes.length > 0 && shapes.every(entry => TIMESTAMP_SHAPE.test(entry.shape));
+    (onlyTimestamps ? timestampOnly : differing).push(key);
     lines.push(
-      `differing dataset: ${key} (quads ${a[key]?.quadCount ?? 'missing'} vs ${b[key]?.quadCount ?? 'missing'})`
+      `${onlyTimestamps ? 'timestamps only' : 'differing dataset'}: ${key} (quads ${a[key]?.quadCount ?? 'missing'} vs ${b[key]?.quadCount ?? 'missing'})`
     );
-    const shapes = shapeDiff(a[key]?.nquads, b[key]?.nquads);
-    if (shapes.length === 0) lines.push('  same quad shapes; only how minted resources link up differs');
-    for (const entry of shapes.slice(0, maxLines)) lines.push(`  ${entry.left} vs ${entry.right}: ${entry.shape}`);
+    if (shapes && shapes.length === 0) lines.push('  same quad shapes; only how minted resources link up differs');
+    for (const entry of (shapes || []).slice(0, maxLines))
+      lines.push(`  ${entry.left} vs ${entry.right}: ${entry.shape}`);
   }
-  return { equal: differing.length === 0, differing, lines };
+  lines.unshift(
+    `datasets compared: ${keys.length}, differing: ${differing.length}, timestamps only: ${timestampOnly.length}`
+  );
+  return { equal: differing.length === 0, differing, timestampOnly, lines };
 }
 
 async function main(argv = process.argv.slice(2)) {

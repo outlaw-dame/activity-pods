@@ -24,6 +24,7 @@ const AdspLocalOntologyRegistrationMiddleware = require('./middlewares/adsp-loca
 const { createPhase8Tier1Instrumentation } = require('./lib/apdm-phase8-tier1-instrumentation');
 const { createPhase11QueryAttribution } = require('./lib/apdm-phase11-query-attribution');
 const { createFanoutCallPathProfile } = require('./lib/apdm-fanout-call-path-profile');
+const { IndexedRedisCacher } = require('./lib/indexed-redis-cacher');
 const CONFIG = require('./config/config');
 const errorHandler = require('./config/errorHandler');
 const {
@@ -37,15 +38,17 @@ Error.stackTraceLimit = Infinity;
 const fabric = createMoleculerFabricConfig();
 
 function createPodCellMiddlewares() {
+  const redisCacherOptions = {
+    prefix: 'action',
+    ttl: 2592000,
+    redis: CONFIG.REDIS_CACHE_URL
+  };
+  // SEMAPPS_INDEXED_CACHE_CLEAN=true replaces whole-keyspace SCAN prefix cleans with an indexed
+  // lookup (lib/indexed-redis-cacher.js). Enable on every broker sharing this cache at once.
   const cacherConfig = CONFIG.REDIS_CACHE_URL
-    ? {
-        type: 'Redis',
-        options: {
-          prefix: 'action',
-          ttl: 2592000,
-          redis: CONFIG.REDIS_CACHE_URL
-        }
-      }
+    ? CONFIG.INDEXED_CACHE_CLEAN_ENABLED
+      ? new IndexedRedisCacher(redisCacherOptions)
+      : { type: 'Redis', options: redisCacherOptions }
     : undefined;
 
   const phase8Instrumentation = createPhase8Tier1Instrumentation({

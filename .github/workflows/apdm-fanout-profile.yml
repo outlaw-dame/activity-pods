@@ -20,11 +20,11 @@ on:
         required: false
         default: '1'
       variants:
-        description: Space-separated variants (see run_variant in this file)
+        description: Space-separated variants (see run_variant in this file), or 'none'
         required: false
         default: 'baseline skip-noop'
       cpu_variants:
-        description: Variants to CPU-profile at the largest N with the call-path profiler off ('' to skip)
+        description: Variants to CPU-profile at the largest N with the call-path profiler off ('none' to skip)
         required: false
         default: 'skip-noop'
   push:
@@ -114,6 +114,7 @@ jobs:
           cp measurements/apdm-p8-actors.json snapshot/
 
       - name: Measure variants
+        if: env.VARIANTS != 'none'
         shell: bash
         run: |
           set -euo pipefail
@@ -155,7 +156,7 @@ jobs:
           for variant in ${VARIANTS}; do run_variant "${variant}"; done
 
       - name: CPU-profile the largest N
-        if: env.CPU_VARIANTS != ''
+        if: env.CPU_VARIANTS != 'none'
         shell: bash
         run: |
           set -euo pipefail
@@ -188,6 +189,7 @@ jobs:
             echo "=== CPU P8 ${variant} N=${max} (profiler off, cpu-prof on) ==="
             cat "measurements/apdm-p8-${max}.jsonl" | node -e 'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>{for(const l of d.trim().split("\n")){const r=JSON.parse(l);console.log(JSON.stringify({elapsedMs:r.elapsedMs,cpuMs:r.cpuUserMs+r.cpuSystemMs,actions:r.actionCount,fuseki:r.fuseki.requestCount}))}})'
             ${COMPOSE} stop -t 90 backend
+            sudo chmod -R a+rX measurements/cpuprof
             biggest=$(ls -S measurements/cpuprof/*.cpuprofile | head -1)
             echo "=== CPU PROFILE ${variant} N=${max} BEGIN ==="
             node backend/scripts/apdm-cpuprofile-summary.js "${biggest}" 45
@@ -196,6 +198,7 @@ jobs:
           done
 
       - name: Build report
+        if: env.VARIANTS != 'none'
         shell: bash
         run: |
           set -euo pipefail

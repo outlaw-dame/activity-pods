@@ -384,6 +384,196 @@ describe('MediaAudienceMiddleware', () => {
   });
 });
 
+describe('MediaAudienceMiddleware: profile media and shared grants', () => {
+  const AVATAR = `${ALICE}/data/semapps/file/avatar.png`;
+  const BANNER = `${ALICE}/data/semapps/file/banner.png`;
+
+  /** A pod whose ACLs and file types are kept in memory, shared by every call. */
+  const makePod = ({ promote = () => ({ queued: true }), actor = {} } = {}) => {
+    const anonRead = new Set();
+    const calls = [];
+    const handlers = {
+      'ldp.resource.getTypes': ({ resourceUri }) => {
+        if (resourceUri.includes('/data/semapps/file/')) return [FILE_TYPE];
+        throw Object.assign(new Error('not found'), { code: 404 });
+      },
+      'webacl.resource.isPublic': ({ resourceUri }) => anonRead.has(resourceUri),
+      'webacl.resource.addRights': ({ resourceUri }) => anonRead.add(resourceUri),
+      'webacl.resource.removeRights': ({ resourceUri }) => anonRead.delete(resourceUri),
+      'ldp.resource.get': ({ resourceUri }) => {
+        if (resourceUri === ALICE) return actor;
+        throw Object.assign(new Error('not found'), { code: 404 });
+      },
+      'media-pipeline-emitter.promote': promote,
+      'activitypub.activity.getRecipients': () => []
+    };
+    const ctxFor = (params, meta = {}) => makeCtx(params, handlers, meta);
+    return { anonRead, calls, ctxFor };
+  };
+
+  test('an LDP PUT of the actor by its owner makes the new avatar and banner public before the write', async () => {
+    const pod = makePod();
+    const mw = MediaAudienceMiddleware({ baseUrl: BASE, settings: settings() });
+    let publicAtWrite;
+    const handler = mw.localAction(
+      async () => {
+        publicAtWrite = [...pod.anonRead];
+        return { resourceUri: ALICE };
+      },
+      { name: 'ldp.resource.put' }
+    );
+    const { ctx, calls } = pod.ctxFor(
+      {
+        resource: {
+          id: ALICE,
+          type: 'Person',
+          icon: { type: 'Image', mediaType: 'image/png', url: AVATAR },
+          image: { type: 'Image', url: BANNER },
+          attachment: [{ type: 'Image', url: `${ALICE}/data/semapps/file/other.png` }]
+        },
+        contentType: 'application/ld+json'
+      },
+      { webId: ALICE }
+    );
+    await handler(ctx);
+    expect(publicAtWrite.sort()).toEqual([AVATAR, BANNER].sort());
+    expect(
+      calls
+        .filter(c => c.action === 'media-pipeline-emitter.promote')
+        .map(c => c.params.resourceUri)
+        .sort()
+    ).toEqual([AVATAR, BANNER].sort());
+  });
+
+  test('profile media: only the actor writing itself, and only files in its own pod', async () => {
+    const pod = makePod();
+    const mw = MediaAudienceMiddleware({ baseUrl: BASE, settings: settings() });
+    const handler = mw.localAction(async () => ({}), { name: 'ldp.resource.put' });
+    // Someone else (or the system) writing the actor; and an avatar in another pod.
+    for (const [webId, icon] of [
+      ['https://pod.example/bob', AVATAR],
+      ['system', AVATAR],
+      [ALICE, OTHER_FILE],
+      [ALICE, 'https://elsewhere.example/alice/data/semapps/file/x.png']
+    ]) {
+      const { ctx } = pod.ctxFor(
+        { resource: { id: ALICE, icon: { url: icon } }, contentType: 'application/ld+json' },
+        { webId }
+      );
+      await handler(ctx);
+    }
+    expect([...pod.anonRead]).toEqual([]);
+  });
+
+  test('a failed actor PUT takes the grant back', async () => {
+    const pod = makePod();
+    const mw = MediaAudienceMiddleware({ baseUrl: BASE, settings: settings() });
+    const handler = mw.localAction(
+      async () => {
+        throw new Error('403');
+      },
+      { name: 'ldp.resource.put' }
+    );
+    const { ctx } = pod.ctxFor(
+      { resource: { id: ALICE, icon: { url: AVATAR } }, contentType: 'application/ld+json' },
+      { webId: ALICE }
+    );
+    await expect(handler(ctx)).rejects.toThrow('403');
+    expect([...pod.anonRead]).toEqual([]);
+  });
+
+  test('an LDP PATCH of the actor is read back and its avatar made public', async () => {
+    const pod = makePod({ actor: { id: ALICE, type: 'Person', icon: { type: 'Image', url: AVATAR } } });
+    const mw = MediaAudienceMiddleware({ baseUrl: BASE, settings: settings() });
+    const handler = mw.localAction(async () => undefined, { name: 'ldp.resource.patch' });
+    const { ctx } = pod.ctxFor({ resourceUri: ALICE, triplesToAdd: [{}], webId: ALICE });
+    await handler(ctx);
+    expect([...pod.anonRead]).toEqual([AVATAR]);
+  });
+
+  test('an outbox Update of the actor makes its avatar public whatever the addressing, with no capability link', async () => {
+    const pod = makePod();
+    const mw = MediaAudienceMiddleware({ baseUrl: BASE, settings: settings() });
+    let posted;
+    const handler = mw.localAction(
+      async c => {
+        posted = c.params;
+        return c.params;
+      },
+      { name: 'activitypub.outbox.post' }
+    );
+    const { ctx } = pod.ctxFor({
+      collectionUri: `${ALICE}/outbox`,
+      type: 'Update',
+      actor: ALICE,
+      to: [`${ALICE}/followers`],
+      object: { id: ALICE, type: 'Person', icon: { type: 'Image', url: AVATAR } }
+    });
+    await handler(ctx);
+    expect([...pod.anonRead]).toEqual([AVATAR]);
+    expect(posted.object.icon.url).toBe(AVATAR);
+  });
+
+  test("a failed post doesn't take back public read another post made use of meanwhile", async () => {
+    const pod = makePod();
+    const mw = MediaAudienceMiddleware({ baseUrl: BASE, settings: settings() });
+    let releaseA;
+    const aMayFinish = new Promise(resolve => {
+      releaseA = resolve;
+    });
+    const handler = mw.localAction(
+      async c => {
+        if (c.params.object.id === 'a') {
+          await aMayFinish;
+          throw new Error('outbox failed');
+        }
+        return c.params;
+      },
+      { name: 'activitypub.outbox.post' }
+    );
+    const post = id =>
+      pod.ctxFor({
+        collectionUri: `${ALICE}/outbox`,
+        type: 'Create',
+        actor: ALICE,
+        to: [PUBLIC],
+        object: { id, type: 'Note', attachment: { type: 'Image', url: FILE } }
+      }).ctx;
+
+    const a = handler(post('a')); // grants FILE, then waits
+    await new Promise(resolve => setImmediate(resolve));
+    expect(pod.anonRead.has(FILE)).toBe(true);
+    await handler(post('b')); // finds FILE public, delivered successfully
+    releaseA();
+    await expect(a).rejects.toThrow('outbox failed');
+    expect(pod.anonRead.has(FILE)).toBe(true);
+  });
+
+  test('promotions run together and the post waits for them only briefly', async () => {
+    const started = [];
+    const pod = makePod({
+      promote: ({ resourceUri }) => {
+        started.push(resourceUri);
+        return new Promise(() => {}); // a pipeline that never answers
+      }
+    });
+    const mw = MediaAudienceMiddleware({ baseUrl: BASE, settings: settings({ promoteWaitMs: 50 }) });
+    const handler = mw.localAction(async c => c.params, { name: 'activitypub.outbox.post' });
+    const files = ['a', 'b', 'c'].map(name => `${ALICE}/data/semapps/file/${name}.png`);
+    const { ctx } = pod.ctxFor({
+      collectionUri: `${ALICE}/outbox`,
+      type: 'Create',
+      actor: ALICE,
+      to: [PUBLIC],
+      object: { type: 'Note', attachment: files.map(url => ({ type: 'Image', url })) }
+    });
+    const startedAt = Date.now();
+    await handler(ctx);
+    expect(Date.now() - startedAt).toBeLessThan(1000);
+    expect(started.sort()).toEqual(files.sort());
+  });
+});
+
 describe('MediaFileAccessMiddleware', () => {
   const fileParams = extra => ({ username: 'alice', slugParts: ['data', 'semapps', 'file', 'photo.png'], ...extra });
 

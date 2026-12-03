@@ -24,6 +24,21 @@
  * Grants only ever add readers, like SemApps' own handling of Update: narrowing
  * a post's audience later does not revoke access already granted.
  *
+ * Profile media: the actor document is public, so the files its `icon`
+ * (avatar) and `image` (banner) point at are made public whenever the owner
+ * writes them onto their actor: an outbox Update of the actor (whatever its
+ * addressing), and an LDP PUT or PATCH of the actor resource by the actor
+ * itself (the pod frontend sets the avatar that way). Only files in the
+ * owner's own pod are touched.
+ *
+ * Rollback when posting fails only takes back public read nobody else relies
+ * on: grants are reference-counted across posts in flight, and once any post
+ * (or profile write) attaching the file succeeds it is never revoked.
+ *
+ * Promotion to the pipeline's public tier runs for all files at once, and the
+ * post waits for it at most POD_MEDIA_PROMOTE_WAIT_MS (3 s); slower
+ * promotions finish in the background.
+ *
  * Failures to grant are logged and never fail the post.
  */
 
@@ -39,7 +54,9 @@ const {
 
 const PUBLIC_AUDIENCE = new Set(['https://www.w3.org/ns/activitystreams#Public', 'as:Public', 'Public']);
 const OBJECT_BEARING_TYPES = new Set(['Create', 'Update']);
-const MEDIA_FIELDS = ['attachment', 'image'];
+const MEDIA_FIELDS = ['attachment', 'image', 'icon'];
+const PROFILE_FIELDS = ['icon', 'image', 'as:icon', 'as:image'];
+const LDP_WRITE_ACTIONS = new Set(['ldp.resource.put', 'ldp.resource.patch']);
 const SEMAPPS_FILE_TYPE = 'http://semapps.org/ns/core#File';
 
 const toArray = value => (value === undefined || value === null ? [] : Array.isArray(value) ? value : [value]);
@@ -57,8 +74,8 @@ const audienceOf = activity =>
 const isPublicActivity = activity =>
   audienceOf(activity).some(value => typeof value === 'string' && PUBLIC_AUDIENCE.has(value));
 
-/** Every URL string referenced from attachment/image fields, wherever it sits. */
-const collectMediaUrls = object => {
+/** Every URL string referenced from attachment/image/icon fields, wherever it sits. */
+const collectMediaUrls = (object, fields = MEDIA_FIELDS) => {
   const urls = [];
   const visit = value => {
     if (typeof value === 'string') {
@@ -75,7 +92,7 @@ const collectMediaUrls = object => {
       if (typeof value.id === 'string' && value.url === undefined && value.href === undefined) visit(value.id);
     }
   };
-  for (const field of MEDIA_FIELDS) visit(object?.[field]);
+  for (const field of fields) visit(object?.[field]);
   return urls;
 };
 
@@ -98,6 +115,8 @@ const rewriteMediaUrls = (object, replace) => {
   }
   return next;
 };
+
+const idOf = value => (typeof value === 'string' ? value : typeof value?.id === 'string' ? value.id : value?.['@id']);
 
 const actorOf = (activity, collectionUri) => {
   if (typeof activity?.actor === 'string') return activity.actor;
@@ -156,6 +175,83 @@ const MediaAudienceMiddleware = ({ baseUrl, settings: settingsOverride } = {}) =
     }
   })();
 
+  /**
+   * Public read held by posts in flight, per file: how many hold it, and
+   * whether one of them granted it (so a rollback may take it back). Once a
+   * post or profile write relying on the file succeeds, it is not revocable.
+   * In-process: posts handled by another node don't see these holds.
+   */
+  const publicHolds = new Map();
+
+  /** Makes files public before delivery; returns the holds to release. */
+  const holdPublic = async (ctx, files, logger) => {
+    const held = [];
+    for (const resourceUri of files) {
+      const entry = publicHolds.get(resourceUri) || { holders: 0, revocable: false };
+      entry.holders += 1;
+      publicHolds.set(resourceUri, entry);
+      const hold = { resourceUri, granted: false };
+      held.push(hold);
+      try {
+        const alreadyPublic = await ctx.call('webacl.resource.isPublic', { resourceUri });
+        if (alreadyPublic) continue;
+        await ctx.call('webacl.resource.addRights', {
+          resourceUri,
+          additionalRights: { anon: { read: true } },
+          webId: 'system'
+        });
+        entry.revocable = true;
+        hold.granted = true;
+      } catch (error) {
+        logger.error(`[MediaAudience] Could not make ${resourceUri} public: ${error.message}`);
+      }
+    }
+    return held;
+  };
+
+  /** Releases holds; on failure, takes back grants no other post still relies on. */
+  const releasePublic = async (ctx, held, succeeded, logger) => {
+    for (const { resourceUri } of held) {
+      const entry = publicHolds.get(resourceUri);
+      if (!entry) continue;
+      entry.holders -= 1;
+      if (succeeded) entry.revocable = false;
+      if (entry.holders > 0) continue;
+      publicHolds.delete(resourceUri);
+      if (succeeded || !entry.revocable) continue;
+      try {
+        await ctx.call('webacl.resource.removeRights', {
+          resourceUri,
+          rights: { anon: { read: true } },
+          webId: 'system'
+        });
+      } catch (revokeError) {
+        logger.error(`[MediaAudience] Could not take back public read on ${resourceUri}: ${revokeError.message}`);
+      }
+    }
+  };
+
+  /** Asks the pipeline to promote files, all at once; waits at most promoteWaitMs. */
+  const promoteAll = async (ctx, files, settings, logger) => {
+    if (files.length === 0) return;
+    const promotions = Promise.all(
+      files.map(resourceUri =>
+        Promise.resolve()
+          .then(() => ctx.call('media-pipeline-emitter.promote', { resourceUri }))
+          .catch(error =>
+            logger.warn(`[MediaAudience] Could not promote ${resourceUri} to the public tier: ${error.message}`)
+          )
+      )
+    );
+    let timer;
+    const waited = new Promise(resolve => {
+      timer = setTimeout(resolve, Math.max(0, settings.promoteWaitMs ?? 3000));
+      if (typeof timer.unref === 'function') timer.unref();
+    });
+    await Promise.race([promotions, waited]);
+    clearTimeout(timer);
+  };
+
   /** Local semapps:File resources in the actor's own pod, keyed by bare URI. */
   const resolveOwnFiles = async (ctx, actorUri, urls) => {
     const files = new Set();
@@ -179,9 +275,81 @@ const MediaAudienceMiddleware = ({ baseUrl, settings: settingsOverride } = {}) =
     return files;
   };
 
+  const isLocalUri = uri => {
+    if (typeof uri !== 'string') return false;
+    try {
+      return !baseOrigin || new URL(uri).origin === baseOrigin;
+    } catch {
+      return false;
+    }
+  };
+
+  /** Profile files (icon, image) of an actor object that are files in the actor's own pod. */
+  const profileFiles = async (ctx, actorUri, actor) => {
+    const urls = collectMediaUrls(actor, PROFILE_FIELDS);
+    return urls.length === 0 ? new Set() : resolveOwnFiles(ctx, actorUri, urls);
+  };
+
+  /**
+   * LDP PUT/PATCH of an actor resource by that actor: the avatar and banner it
+   * references become public. A PUT's JSON-LD is read before the write, so
+   * the files are public by the time anyone sees the new profile (and taken
+   * back if the write fails); a PATCH, or a PUT with a non-JSON body, is read
+   * back after the write.
+   */
+  const profileWriteHandler = (next, action) => async ctx => {
+    const isPut = action.name === 'ldp.resource.put';
+    const writer = ctx.params?.webId || ctx.meta?.webId;
+    const resourceUri = isPut ? idOf(ctx.params?.resource) : ctx.params?.resourceUri;
+    if (typeof writer !== 'string' || writer !== resourceUri || !isLocalUri(resourceUri)) return next(ctx);
+
+    const logger = ctx.service?.logger || console;
+    const settings = settingsOverride || readMediaPrivacySettings();
+    let held = [];
+    try {
+      if (isPut && !ctx.params.body) {
+        held = await holdPublic(ctx, await profileFiles(ctx, resourceUri, ctx.params.resource), logger);
+      }
+    } catch (error) {
+      logger.warn(`[MediaAudience] Could not resolve profile media: ${error.message}`);
+    }
+
+    let result;
+    try {
+      result = await next(ctx);
+    } catch (error) {
+      await releasePublic(ctx, held, false, logger);
+      throw error;
+    }
+    await releasePublic(ctx, held, true, logger);
+
+    try {
+      if (!isPut || ctx.params.body) {
+        const actor = await ctx.call('ldp.resource.get', {
+          resourceUri,
+          accept: 'application/ld+json',
+          webId: 'system'
+        });
+        const after = await holdPublic(ctx, await profileFiles(ctx, resourceUri, actor), logger);
+        await releasePublic(ctx, after, true, logger);
+        held = held.concat(after);
+      }
+      await promoteAll(
+        ctx,
+        held.filter(hold => hold.granted).map(hold => hold.resourceUri),
+        settings,
+        logger
+      );
+    } catch (error) {
+      logger.error(`[MediaAudience] Could not make profile media public: ${error.message}`);
+    }
+    return result;
+  };
+
   return {
     name: 'MediaAudienceMiddleware',
     localAction(next, action) {
+      if (LDP_WRITE_ACTIONS.has(action.name)) return profileWriteHandler(next, action);
       if (action.name !== 'activitypub.outbox.post') return next;
 
       return async ctx => {
@@ -199,7 +367,10 @@ const MediaAudienceMiddleware = ({ baseUrl, settings: settingsOverride } = {}) =
 
         const logger = ctx.service?.logger || console;
         const settings = settingsOverride || readMediaPrivacySettings();
-        const isPublic = isPublicActivity(activity);
+        // The actor document is public: media an Update of the actor itself
+        // carries (avatar, banner) is public whatever the activity's addressing.
+        const isProfileUpdate = typesOf(activity).includes('Update') && idOf(activity.object) === actorUri;
+        const isPublic = isProfileUpdate || isPublicActivity(activity);
 
         let files;
         try {
@@ -223,25 +394,9 @@ const MediaAudienceMiddleware = ({ baseUrl, settings: settingsOverride } = {}) =
 
         // A public post is delivered while next() runs, and receiving servers
         // fetch its media straight away, so anonymous read is granted first.
-        // If posting then fails, grants made here are taken back; files that
-        // were already public stay as they were.
-        const grantedHere = [];
-        if (isPublic) {
-          for (const resourceUri of files) {
-            try {
-              const alreadyPublic = await ctx.call('webacl.resource.isPublic', { resourceUri });
-              if (alreadyPublic) continue;
-              await ctx.call('webacl.resource.addRights', {
-                resourceUri,
-                additionalRights: { anon: { read: true } },
-                webId: 'system'
-              });
-              grantedHere.push(resourceUri);
-            } catch (error) {
-              logger.error(`[MediaAudience] Could not make ${resourceUri} public: ${error.message}`);
-            }
-          }
-        }
+        // If posting then fails, grants made here are taken back unless
+        // another post relies on them; files already public stay as they were.
+        const held = isPublic ? await holdPublic(ctx, files, logger) : [];
 
         // Readers other than the owner are sent to the processed public copy
         // (MediaFileAccessMiddleware), so a public post can describe those
@@ -258,29 +413,14 @@ const MediaAudienceMiddleware = ({ baseUrl, settings: settingsOverride } = {}) =
         try {
           result = await next(ctx);
         } catch (error) {
-          for (const resourceUri of grantedHere) {
-            try {
-              await ctx.call('webacl.resource.removeRights', {
-                resourceUri,
-                rights: { anon: { read: true } },
-                webId: 'system'
-              });
-            } catch (revokeError) {
-              logger.error(`[MediaAudience] Could not take back public read on ${resourceUri}: ${revokeError.message}`);
-            }
-          }
+          await releasePublic(ctx, held, false, logger);
           throw error;
         }
+        await releasePublic(ctx, held, true, logger);
 
         try {
           if (isPublic) {
-            for (const resourceUri of files) {
-              try {
-                await ctx.call('media-pipeline-emitter.promote', { resourceUri });
-              } catch (error) {
-                logger.warn(`[MediaAudience] Could not promote ${resourceUri} to the public tier: ${error.message}`);
-              }
-            }
+            await promoteAll(ctx, [...files], settings, logger);
           } else {
             const recipients = toArray(
               await ctx.call('activitypub.activity.getRecipients', {

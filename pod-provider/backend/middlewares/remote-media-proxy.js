@@ -21,22 +21,56 @@
  * than handed to the app.
  */
 
-const { RemoteMediaLinks, readRemoteMediaSettings, originOf } = require('../utils/remote-media-links');
+const { RemoteMediaLinks, readRemoteMediaSettings, originOf, linkKey } = require('../utils/remote-media-links');
 
 const MEDIA_KEYS = new Set(['attachment', 'image', 'icon']);
 const READ_ACTIONS = new Set(['ldp.api.get', 'signature.proxy.api_query']);
-const MAX_DEPTH = 12;
+const ACTOR_TYPES = new Set(['Person', 'Service', 'Application', 'Group', 'Organization']);
+const MAX_DEPTH = 32;
 const MAX_URLS = 500;
 
 const isHttpUrl = value => typeof value === 'string' && /^https?:\/\//i.test(value) && value.length <= 2048;
 
-/** Calls visit(url, replace) for each media URL under a media key. */
-const walkMedia = (root, visit) => {
-  const visitMediaValue = (value, depth) => {
-    if (depth > MAX_DEPTH) return value;
-    if (typeof value === 'string') return visit(value);
+const idOf = value =>
+  typeof value === 'string' ? value : value && typeof value.id === 'string' ? value.id : undefined;
+
+const typesOf = value => {
+  const type = value && (value.type ?? value['@type']);
+  return (Array.isArray(type) ? type : [type]).filter(entry => typeof entry === 'string');
+};
+
+/**
+ * The account whose media this object carries: its author (`attributedTo`,
+ * or `actor` for an activity), or the actor itself for an actor's avatar
+ * and banner. Media links carry it so suspending the account stops them.
+ */
+const ownerOf = (value, inherited) => {
+  const author =
+    idOf(Array.isArray(value.attributedTo) ? value.attributedTo[0] : value.attributedTo) ?? idOf(value.actor);
+  if (author) return author;
+  if (typesOf(value).some(type => ACTOR_TYPES.has(type)) && typeof value.id === 'string') return value.id;
+  return inherited;
+};
+
+/** Removes every media key, at any depth (used past the depth limit: fail closed). */
+const stripMedia = value => {
+  if (Array.isArray(value)) return value.map(stripMedia);
+  if (!value || typeof value !== 'object') return value;
+  const next = {};
+  for (const [key, child] of Object.entries(value)) if (!MEDIA_KEYS.has(key)) next[key] = stripMedia(child);
+  return next;
+};
+
+/** Calls visit(url, owner) for each media URL under a media key; its return value replaces the URL. */
+const walkMedia = (root, visit, onTruncated = () => {}) => {
+  const visitMediaValue = (value, depth, owner) => {
+    if (depth > MAX_DEPTH) {
+      onTruncated();
+      return undefined;
+    }
+    if (typeof value === 'string') return visit(value, owner);
     if (Array.isArray(value)) {
-      return value.map(entry => visitMediaValue(entry, depth + 1)).filter(entry => entry !== undefined);
+      return value.map(entry => visitMediaValue(entry, depth + 1, owner)).filter(entry => entry !== undefined);
     }
     if (value && typeof value === 'object') {
       const next = { ...value };
@@ -44,34 +78,44 @@ const walkMedia = (root, visit) => {
       for (const key of ['url', 'href']) {
         if (next[key] === undefined) continue;
         hadLink = true;
-        const rewritten = visitMediaValue(next[key], depth + 1);
+        const rewritten = visitMediaValue(next[key], depth + 1, owner);
         if (rewritten === undefined || (Array.isArray(rewritten) && rewritten.length === 0)) delete next[key];
         else next[key] = rewritten;
       }
       // A media object whose every link was removed is dropped whole, so
       // apps don't get an attachment with nothing to load.
       if (hadLink && next.url === undefined && next.href === undefined) return undefined;
-      return walkObject(next, depth + 1);
+      return walkObject(next, depth + 1, owner);
     }
     return value;
   };
-  const walkObject = (value, depth) => {
-    if (depth > MAX_DEPTH || !value || typeof value !== 'object') return value;
-    if (Array.isArray(value)) return value.map(entry => walkObject(entry, depth + 1));
+  const walkObject = (value, depth, inheritedOwner) => {
+    if (!value || typeof value !== 'object') return value;
+    if (depth > MAX_DEPTH) {
+      onTruncated();
+      return stripMedia(value);
+    }
+    if (Array.isArray(value)) return value.map(entry => walkObject(entry, depth + 1, inheritedOwner));
+    const owner = ownerOf(value, inheritedOwner);
     const next = {};
     for (const [key, child] of Object.entries(value)) {
       if (MEDIA_KEYS.has(key)) {
-        const rewritten = visitMediaValue(child, depth + 1);
+        const rewritten = visitMediaValue(child, depth + 1, owner);
         if (rewritten !== undefined) next[key] = rewritten;
       } else if (child && typeof child === 'object') {
-        next[key] = walkObject(child, depth + 1);
+        // An actor embedded as attributedTo/actor carries its own avatar.
+        next[key] = walkObject(
+          child,
+          depth + 1,
+          key === 'attributedTo' || key === 'actor' ? (idOf(child) ?? owner) : owner
+        );
       } else {
         next[key] = child;
       }
     }
     return next;
   };
-  return walkObject(root, 0);
+  return walkObject(root, 0, undefined);
 };
 
 const RemoteMediaProxyMiddleware = ({ baseUrl, settings: settingsOverride, links: linksOverride } = {}) => {
@@ -96,21 +140,31 @@ const RemoteMediaProxyMiddleware = ({ baseUrl, settings: settingsOverride, links
   };
 
   const rewrite = async (body, logger) => {
-    const remote = [];
-    walkMedia(body, url => {
-      if (isHttpUrl(url) && isRemote(url) && remote.length < MAX_URLS) remote.push(url);
-      return url;
-    });
-    if (remote.length === 0) return { body, changed: false };
+    const remote = new Map();
+    let truncated = false;
+    const scanned = walkMedia(
+      body,
+      (url, owner) => {
+        if (isHttpUrl(url) && isRemote(url) && remote.size < MAX_URLS)
+          remote.set(linkKey(url, owner), { url, account: owner });
+        return url;
+      },
+      () => {
+        truncated = true;
+      }
+    );
+    // Nothing remote to link: hand back the body as is, unless media past the
+    // depth limit had to be removed (never pass unchecked media through).
+    if (remote.size === 0) return truncated ? { body: scanned, changed: true } : { body, changed: false };
     let map = new Map();
     try {
-      map = await links.linksFor(remote);
+      map = await links.linksFor([...remote.values()]);
     } catch (error) {
       logger.warn(`[RemoteMedia] ${error.message}`);
     }
-    const next = walkMedia(body, url => {
+    const next = walkMedia(body, (url, owner) => {
       if (!isHttpUrl(url) || !isRemote(url)) return url;
-      return map.get(url); // undefined removes it
+      return map.get(linkKey(url, owner)); // undefined removes it
     });
     return { body: next, changed: true };
   };

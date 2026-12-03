@@ -58,24 +58,28 @@ class RemoteMediaLinks {
   }
 
   /**
-   * Returns a Map of source URL -> proxy link. A URL missing from the map has
-   * no link (pipeline unreachable or URL refused); callers leave it out.
+   * Proxy links for [{ url, account? }] entries, as a Map keyed by
+   * linkKey(url, account). The account (the post's author) is signed into the
+   * link, so suspending the account stops its media. A missing key has no
+   * link (pipeline unreachable or URL refused); callers leave that media out.
    */
-  async linksFor(urls) {
+  async linksFor(entries) {
     const result = new Map();
-    const missing = [];
-    for (const url of new Set(urls)) {
-      const cached = this.cache.get(url);
-      if (cached) result.set(url, cached);
-      else missing.push(url);
+    const missing = new Map();
+    for (const entry of entries) {
+      const key = linkKey(entry.url, entry.account);
+      const cached = this.cache.get(key);
+      if (cached) result.set(key, cached);
+      else missing.set(key, entry.account ? { url: entry.url, account: entry.account } : { url: entry.url });
     }
-    for (let start = 0; start < missing.length; start += 100) {
-      const batch = missing.slice(start, start + 100);
+    const pending = [...missing.values()];
+    for (let start = 0; start < pending.length; start += 100) {
+      const batch = pending.slice(start, start + 100);
       try {
         const response = await this.fetchImpl(`${this.pipelineOrigin}/internal/remote-media/links`, {
           method: 'POST',
           headers: { authorization: `Bearer ${this.token}`, 'content-type': 'application/json' },
-          body: JSON.stringify({ urls: batch }),
+          body: JSON.stringify({ items: batch }),
           signal: AbortSignal.timeout(this.timeoutMs)
         });
         if (!response.ok) {
@@ -83,12 +87,13 @@ class RemoteMediaLinks {
           break;
         }
         const body = await response.json();
-        for (const url of batch) {
-          const link = body?.links?.[url];
-          if (typeof link === 'string' && link.startsWith('https://')) {
-            this.remember(url, link);
-            result.set(url, link);
-          }
+        for (const item of Array.isArray(body?.items) ? body.items : []) {
+          if (typeof item?.url !== 'string' || typeof item?.link !== 'string' || !item.link.startsWith('https://'))
+            continue;
+          const key = linkKey(item.url, typeof item.account === 'string' ? item.account : undefined);
+          if (!missing.has(key)) continue;
+          this.remember(key, item.link);
+          result.set(key, item.link);
         }
       } catch (error) {
         this.logger.warn(`[RemoteMedia] Proxy links unavailable (${error.message}); remote media left out`);
@@ -107,4 +112,6 @@ class RemoteMediaLinks {
   }
 }
 
-module.exports = { RemoteMediaLinks, readRemoteMediaSettings, originOf };
+const linkKey = (url, account) => (account ? `${url}\n${account}` : url);
+
+module.exports = { RemoteMediaLinks, readRemoteMediaSettings, originOf, linkKey };

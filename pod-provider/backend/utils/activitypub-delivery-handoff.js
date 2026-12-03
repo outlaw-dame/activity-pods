@@ -1,5 +1,8 @@
 'use strict';
 
+const { startBullAgeRetention } = require('./bull-age-retention');
+const { MAX_AUTOMATIC_RECONCILIATION_LOOKBACK_MS } = require('./activitypub-delivery-reconciliation-policy');
+
 const DELIVERY_HANDOFF_QUEUE = 'deliveryHandoff';
 const DELIVERY_HANDOFF_JOB_NAME = 'apdm-delivery-handoff-v1';
 
@@ -7,7 +10,12 @@ const DELIVERY_HANDOFF_QUEUE_OPTIONS =
   process.env.NODE_ENV === 'test'
     ? {}
     : {
-        removeOnComplete: { age: 259200 },
+        // No removeOnComplete here on purpose. Bull 3 (moleculer-bull 0.2) ignored the
+        // old { age: 259200 } object, so every job stayed in Redis forever. A count
+        // limit would be wrong too: the reconciler re-enqueues Delivery Plans inside
+        // its lookback window (up to 48 h) and relies on the completed job with the
+        // same jobId to drop the duplicate. Completed and failed jobs are removed by
+        // age instead, by startDeliveryHandoffRetention below (72 h / 7 days).
         attempts: 12,
         backoff: { type: 'exponential', delay: 30000 }
       };
@@ -127,7 +135,32 @@ async function processDeliveryHandoffJob(service, job, fetchImpl = fetch) {
   };
 }
 
+// Completed handoff jobs deduplicate reconciler re-enqueues by jobId, so they
+// must outlive the longest allowed reconciliation lookback (48 h) with margin.
+const DELIVERY_HANDOFF_COMPLETED_RETENTION_MS = 72 * 60 * 60 * 1000;
+const DELIVERY_HANDOFF_FAILED_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+const DELIVERY_HANDOFF_RETENTION_INTERVAL_MS = 10 * 60 * 1000;
+
+if (DELIVERY_HANDOFF_COMPLETED_RETENTION_MS <= MAX_AUTOMATIC_RECONCILIATION_LOOKBACK_MS) {
+  throw new Error('Delivery handoff completed-job retention must exceed the maximum reconciliation lookback');
+}
+
+function startDeliveryHandoffRetention(service, options = {}) {
+  return startBullAgeRetention({
+    getQueue: () => service.getQueue(DELIVERY_HANDOFF_QUEUE),
+    completedGraceMs: DELIVERY_HANDOFF_COMPLETED_RETENTION_MS,
+    failedGraceMs: DELIVERY_HANDOFF_FAILED_RETENTION_MS,
+    intervalMs: DELIVERY_HANDOFF_RETENTION_INTERVAL_MS,
+    logger: service.logger,
+    ...options
+  });
+}
+
 module.exports = {
+  DELIVERY_HANDOFF_COMPLETED_RETENTION_MS,
+  DELIVERY_HANDOFF_FAILED_RETENTION_MS,
+  DELIVERY_HANDOFF_RETENTION_INTERVAL_MS,
+  startDeliveryHandoffRetention,
   DELIVERY_HANDOFF_JOB_NAME,
   DELIVERY_HANDOFF_QUEUE,
   DELIVERY_HANDOFF_QUEUE_OPTIONS,

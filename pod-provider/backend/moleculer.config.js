@@ -2,6 +2,7 @@ const { WebAclMiddleware, CacherMiddleware } = require('@semapps/webacl');
 const { ObjectsWatcherMiddleware } = require('@semapps/sync');
 const AccountEnrollmentMiddleware = require('./middlewares/account-enrollment');
 const AppControlMiddleware = require('./middlewares/app-control');
+const SanitizeStatusMessageMiddleware = require('./middlewares/sanitize-status-message');
 const HashtagNormalizationMiddleware = require('./middlewares/hashtag-normalization');
 const TrustEvaluatorMiddleware = require('./middlewares/trust-evaluator');
 const ContentWarningMiddleware = require('./middlewares/content-warning');
@@ -102,6 +103,9 @@ function createPodCellMiddlewares() {
 const middlewares = fabric.serviceGroup === GROUP_POD_CELL ? createPodCellMiddlewares() : [];
 // Apply on every broker that may host auth actions, including distributed cells.
 middlewares.push(AccountEnrollmentMiddleware());
+// Apply on every broker: any action may set ctx.meta.$statusMessage, and a
+// refused character there crashes the process that writes the HTTP response.
+middlewares.push(SanitizeStatusMessageMiddleware());
 if (process.env.PAPER_LOCAL_NATIVE_AUTH || process.env.PAPER_LOCAL_NATIVE_AUTH_DSN || CONFIG.AUTH_ACCOUNTS_DATASET === 'paper-private-auth') {
   middlewares.push(require('./candidates/local-native-account-store').localNativeAccountStore());
 }

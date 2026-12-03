@@ -9,7 +9,8 @@ const { sanitizeDeliveryActivity } = require('../utils/activitypub-delivery-plan
 const {
   DELIVERY_HANDOFF_QUEUE,
   enqueueDeliveryHandoff,
-  processDeliveryHandoffJob
+  processDeliveryHandoffJob,
+  startDeliveryHandoffRetention
 } = require('../utils/activitypub-delivery-handoff');
 
 const SUPPORTED_SEMAPPS_ACTIVITYPUB_VERSION = '1.1.4';
@@ -457,6 +458,18 @@ function createOutboxServiceSchema({
   return {
     mixins: [OutboxService, queueMixin],
     settings,
+    started() {
+      // Only a real Bull queue keeps finished jobs; FakeQueueMixin has none.
+      if (queueServiceUrl && typeof this.getQueue === 'function') {
+        this.deliveryHandoffRetention = startDeliveryHandoffRetention(this);
+      }
+    },
+    stopped() {
+      if (this.deliveryHandoffRetention) {
+        this.deliveryHandoffRetention.stop();
+        this.deliveryHandoffRetention = null;
+      }
+    },
     actions: {
       post: createOutboxPostHandler(OutboxService.actions.post, { buildDeliveryPlan, enqueueHandoff }),
       enqueueDeliveryHandoff: {

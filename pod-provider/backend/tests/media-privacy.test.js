@@ -379,7 +379,8 @@ describe('MediaFileAccessMiddleware', () => {
     file = { id: FILE, url: FILE },
     isPublic = false,
     readable = true,
-    accept
+    accept,
+    takedowns = null
   }) => {
     const seenWebIds = [];
     const { ctx, calls } = makeCtx(
@@ -409,7 +410,7 @@ describe('MediaFileAccessMiddleware', () => {
       c.meta.$responseHeaders = { 'Cache-Control': 'public, max-age=31536000', Vary: 'Accept' };
       return Buffer.from('bytes');
     };
-    const handler = MediaFileAccessMiddleware({ baseUrl: BASE, settings: settings() }).localAction(next, {
+    const handler = MediaFileAccessMiddleware({ baseUrl: BASE, settings: settings(), takedowns }).localAction(next, {
       name: 'ldp.api.get'
     });
     const result = await handler(ctx);
@@ -488,6 +489,29 @@ describe('MediaFileAccessMiddleware', () => {
     expect(unprocessed.nextCalled).toBe(true);
   });
 
+  test('a taken-down file is refused to everyone, the owner included, before any redirect or bytes', async () => {
+    const cdn = 'https://media.example/media/9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08.webp';
+    const processed = { id: FILE, url: cdn, 'apods:mediaPipelineVisibility': 'public' };
+    const asked = [];
+    const takedowns = { isTakenDown: async query => (asked.push(query), true) };
+    for (const webId of ['anon', ALICE]) {
+      const { ctx, nextCalled } = await run({ webId, isPublic: true, file: processed, takedowns });
+      expect(ctx.meta.$statusCode).toBe(410);
+      expect(ctx.meta.$location).toBeUndefined();
+      expect(nextCalled).toBe(false);
+      expect(ctx.meta.$responseHeaders['Cache-Control']).toBe('no-store');
+    }
+    expect(asked[0]).toEqual({ sourceUrl: FILE, deliveryUrl: cdn });
+
+    const served = await run({
+      webId: 'anon',
+      isPublic: true,
+      file: processed,
+      takedowns: { isTakenDown: async () => false }
+    });
+    expect(served.ctx.meta.$statusCode).toBe(302);
+  });
+
   test('an unauthorised reader of a private-tier file gets no link', async () => {
     const privateUrl = `https://media.example/media/private/${PRIVATE_NAME}/original.webp`;
     const { ctx } = await run({ webId: 'anon', readable: false, file: { id: FILE, url: privateUrl } });
@@ -543,5 +567,45 @@ describe('media pipeline asset callback', () => {
     const next = bound.mergeMediaAsset(existing, asset, null, [], null);
     expect(next.url).toBe('https://cdn.example/abc.webp');
     expect(next['apods:mediaPipelineVisibility']).toBe('public');
+  });
+});
+
+describe('MediaTakedownStatus', () => {
+  const { MediaTakedownStatus, sha256FromUrl } = require('../utils/media-takedown-status');
+  const SHA = '9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08';
+
+  test('asks the pipeline by file URL and the content hash in the CDN URL, and caches the answer', async () => {
+    const fetchImpl = jest.fn(async () => ({ ok: true, json: async () => ({ blocked: true }) }));
+    const status = new MediaTakedownStatus({ pipelineOrigin: 'http://pipeline:8090', token: 't', fetchImpl });
+    const query = { sourceUrl: FILE, deliveryUrl: `https://media.example/media/${SHA}.webp` };
+    expect(await status.isTakenDown(query)).toBe(true);
+    expect(await status.isTakenDown(query)).toBe(true);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchImpl.mock.calls[0];
+    expect(url).toBe('http://pipeline:8090/internal/remote-media/status');
+    expect(init.headers.authorization).toBe('Bearer t');
+    expect(JSON.parse(init.body)).toEqual({ sourceUrl: FILE, sha256: SHA });
+  });
+
+  test('serves when the pipeline cannot be reached, and asks again next time', async () => {
+    const fetchImpl = jest.fn(async () => {
+      throw new Error('ECONNREFUSED');
+    });
+    const status = new MediaTakedownStatus({
+      pipelineOrigin: 'http://pipeline:8090',
+      token: 't',
+      fetchImpl,
+      logger: { warn: () => {} }
+    });
+    expect(await status.isTakenDown({ sourceUrl: FILE })).toBe(false);
+    expect(await status.isTakenDown({ sourceUrl: FILE })).toBe(false);
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
+  test('finds the content hash in CDN URLs only where it names the object', () => {
+    expect(sha256FromUrl(`https://cdn.example/${SHA}-thumb.webp`)).toBe(SHA);
+    expect(sha256FromUrl(`https://cdn.example/${SHA}/hls/master.m3u8`)).toBe(SHA);
+    expect(sha256FromUrl('https://pod.example/alice/data/file/photo.png')).toBeNull();
+    expect(sha256FromUrl('not a url')).toBeNull();
   });
 });

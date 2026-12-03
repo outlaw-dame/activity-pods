@@ -24,6 +24,8 @@
 
 const urlJoin = require('url-join');
 const { readMediaPrivacySettings } = require('../utils/media-privacy-settings');
+const { readRemoteMediaSettings } = require('../utils/remote-media-links');
+const { MediaTakedownStatus } = require('../utils/media-takedown-status');
 const {
   alignedExpiry,
   hasUsableSecret,
@@ -55,146 +57,170 @@ const isProcessedPublicUrl = (file, deliveryUrl, resourceUri) => {
 // Every way a caller can identify itself to the pod.
 const CALLER_VARY = 'Accept, Authorization, Signature, Cookie';
 
-const MediaFileAccessMiddleware = ({ baseUrl, settings: settingsOverride } = {}) => ({
-  name: 'MediaFileAccessMiddleware',
-  localAction(next, action) {
-    if (action.name !== 'ldp.api.get') return next;
+const MediaFileAccessMiddleware = ({ baseUrl, settings: settingsOverride, takedowns: takedownsOverride } = {}) => {
+  const pipeline = readRemoteMediaSettings();
+  const takedowns =
+    takedownsOverride === undefined
+      ? pipeline.pipelineOrigin && pipeline.token
+        ? new MediaTakedownStatus({
+            pipelineOrigin: pipeline.pipelineOrigin,
+            token: pipeline.token,
+            timeoutMs: pipeline.timeoutMs
+          })
+        : null
+      : takedownsOverride;
+  return {
+    name: 'MediaFileAccessMiddleware',
+    localAction(next, action) {
+      if (action.name !== 'ldp.api.get') return next;
 
-    return async ctx => {
-      const { username, slugParts } = ctx.params || {};
-      if (!username || !slugParts) return next(ctx);
-      if (RDF_ACCEPTS.has(ctx.meta?.originalHeaders?.accept)) return next(ctx);
+      return async ctx => {
+        const { username, slugParts } = ctx.params || {};
+        if (!username || !slugParts) return next(ctx);
+        if (RDF_ACCEPTS.has(ctx.meta?.originalHeaders?.accept)) return next(ctx);
 
-      const resourceUri = urlJoin(baseUrl, username, ...toArray(slugParts));
+        const resourceUri = urlJoin(baseUrl, username, ...toArray(slugParts));
 
-      // Cheap gate first: only resources whose parent container is registered
-      // for semapps:File get the extra checks below. The registry lookup by
-      // container URI is in memory; every other LDP GET pays nothing.
-      const containerUri = resourceUri.replace(/\/[^/]+\/?$/, '');
-      try {
-        const registration = await ctx.call('ldp.registry.getByUri', { containerUri });
-        const accepted = toArray(registration?.acceptedTypes);
-        if (!accepted.some(type => FILE_TYPE_NAMES.has(type))) return next(ctx);
-      } catch {
-        return next(ctx);
-      }
-
-      let types;
-      try {
-        types = toArray(await ctx.call('ldp.resource.getTypes', { resourceUri }));
-      } catch {
-        return next(ctx);
-      }
-      if (!types.includes(SEMAPPS_FILE_TYPE)) return next(ctx);
-
-      const settings = settingsOverride || readMediaPrivacySettings();
-      const nowSeconds = Math.floor(Date.now() / 1000);
-      const callerWebId = ctx.meta.webId || 'anon';
-
-      let capability = null;
-      if (typeof ctx.params.cap === 'string') {
-        const verdict = verifyFileCapability(resourceUri, ctx.params.cap, {
-          secret: settings.capabilitySecret,
-          nowSeconds,
-          maxTtlSeconds: settings.capabilityMaxTtlSeconds
-        });
-        if (verdict.ok) capability = verdict;
-      }
-
-      let file;
-      try {
-        file = await ctx.call('ldp.resource.get', {
-          resourceUri,
-          accept: 'application/ld+json',
-          webId: capability ? 'system' : callerWebId
-        });
-      } catch {
-        // Not readable by this caller (or gone): let SemApps answer as before.
-        return next(ctx);
-      }
-
-      let isPublic = false;
-      try {
-        isPublic = Boolean(await ctx.call('webacl.resource.isPublic', { resourceUri }));
-      } catch {
-        isPublic = false;
-      }
-
-      const headers = (ctx.meta.$responseHeaders = ctx.meta.$responseHeaders || {});
-      const linkLifetime = capability
-        ? Math.min(settings.signedUrlTtlSeconds, capability.exp - nowSeconds)
-        : settings.signedUrlTtlSeconds;
-
-      const deliveryUrl = firstString(file?.url);
-      if (deliveryUrl && isPrivateMediaUrl(deliveryUrl) && hasUsableSecret(settings.mediaUrlSigningSecret)) {
-        const exp = alignedExpiry(nowSeconds, Math.max(1, linkLifetime), Math.min(300, Math.max(1, linkLifetime)));
-        ctx.meta.$statusCode = 302;
-        ctx.meta.$location = signPrivateMediaUrl(deliveryUrl, { secret: settings.mediaUrlSigningSecret, exp });
-        Object.assign(headers, {
-          'Cache-Control': 'private, no-store',
-          'Referrer-Policy': 'no-referrer',
-          'Content-Length': 0
-        });
-        return undefined;
-      }
-
-      // Public files the pipeline has processed: readers other than the owner
-      // get the processed copy on the CDN (orientation applied, metadata such
-      // as GPS removed), the same bytes ATProto readers get and the bytes an
-      // attachment's digestMultibase describes. The owner still gets the
-      // original upload from the pod.
-      // That makes the answer depend on who asks, so both answers vary on the
-      // credentials and the owner's is never stored by a shared cache.
-      const ownerWebId = urlJoin(baseUrl, username);
-      const answerDependsOnCaller = isPublic && isProcessedPublicUrl(file, deliveryUrl, resourceUri);
-      if (answerDependsOnCaller && callerWebId !== ownerWebId) {
-        ctx.meta.$statusCode = 302;
-        ctx.meta.$location = deliveryUrl;
-        Object.assign(headers, {
-          'Cache-Control': 'public, max-age=3600',
-          Vary: CALLER_VARY,
-          'Content-Length': 0
-        });
-        return undefined;
-      }
-
-      let result;
-      if (capability) {
-        const previous = ctx.meta.webId;
-        ctx.meta.webId = 'system';
+        // Cheap gate first: only resources whose parent container is registered
+        // for semapps:File get the extra checks below. The registry lookup by
+        // container URI is in memory; every other LDP GET pays nothing.
+        const containerUri = resourceUri.replace(/\/[^/]+\/?$/, '');
         try {
-          result = await next(ctx);
-        } finally {
-          ctx.meta.webId = previous;
+          const registration = await ctx.call('ldp.registry.getByUri', { containerUri });
+          const accepted = toArray(registration?.acceptedTypes);
+          if (!accepted.some(type => FILE_TYPE_NAMES.has(type))) return next(ctx);
+        } catch {
+          return next(ctx);
         }
-      } else {
-        result = await next(ctx);
-      }
 
-      if (answerDependsOnCaller) {
-        const outgoing = (ctx.meta.$responseHeaders = ctx.meta.$responseHeaders || {});
-        outgoing['Cache-Control'] = 'private, no-cache';
-        outgoing.Vary = CALLER_VARY;
-      }
+        let types;
+        try {
+          types = toArray(await ctx.call('ldp.resource.getTypes', { resourceUri }));
+        } catch {
+          return next(ctx);
+        }
+        if (!types.includes(SEMAPPS_FILE_TYPE)) return next(ctx);
 
-      if (!isPublic) {
-        const outgoing = (ctx.meta.$responseHeaders = ctx.meta.$responseHeaders || {});
-        const maxAge = Math.max(
-          0,
-          Math.min(
-            settings.privateMaxCacheSeconds,
-            capability ? capability.exp - nowSeconds : settings.privateMaxCacheSeconds
-          )
-        );
-        outgoing['Cache-Control'] = `private, max-age=${maxAge}`;
-        outgoing.Vary = 'Accept, Authorization, Signature';
-        if (capability) outgoing['Referrer-Policy'] = 'no-referrer';
-      }
+        const settings = settingsOverride || readMediaPrivacySettings();
+        const nowSeconds = Math.floor(Date.now() / 1000);
+        const callerWebId = ctx.meta.webId || 'anon';
 
-      return result;
-    };
-  }
-});
+        let capability = null;
+        if (typeof ctx.params.cap === 'string') {
+          const verdict = verifyFileCapability(resourceUri, ctx.params.cap, {
+            secret: settings.capabilitySecret,
+            nowSeconds,
+            maxTtlSeconds: settings.capabilityMaxTtlSeconds
+          });
+          if (verdict.ok) capability = verdict;
+        }
+
+        let file;
+        try {
+          file = await ctx.call('ldp.resource.get', {
+            resourceUri,
+            accept: 'application/ld+json',
+            webId: capability ? 'system' : callerWebId
+          });
+        } catch {
+          // Not readable by this caller (or gone): let SemApps answer as before.
+          return next(ctx);
+        }
+
+        let isPublic = false;
+        try {
+          isPublic = Boolean(await ctx.call('webacl.resource.isPublic', { resourceUri }));
+        } catch {
+          isPublic = false;
+        }
+
+        const headers = (ctx.meta.$responseHeaders = ctx.meta.$responseHeaders || {});
+
+        // Moderation takedown: refused for everyone, the owner included, before
+        // any redirect or byte is served.
+        if (
+          takedowns &&
+          (await takedowns.isTakenDown({ sourceUrl: resourceUri, deliveryUrl: firstString(file?.url) }))
+        ) {
+          ctx.meta.$statusCode = 410;
+          Object.assign(headers, { 'Cache-Control': 'no-store', 'Content-Length': 0 });
+          return undefined;
+        }
+        const linkLifetime = capability
+          ? Math.min(settings.signedUrlTtlSeconds, capability.exp - nowSeconds)
+          : settings.signedUrlTtlSeconds;
+
+        const deliveryUrl = firstString(file?.url);
+        if (deliveryUrl && isPrivateMediaUrl(deliveryUrl) && hasUsableSecret(settings.mediaUrlSigningSecret)) {
+          const exp = alignedExpiry(nowSeconds, Math.max(1, linkLifetime), Math.min(300, Math.max(1, linkLifetime)));
+          ctx.meta.$statusCode = 302;
+          ctx.meta.$location = signPrivateMediaUrl(deliveryUrl, { secret: settings.mediaUrlSigningSecret, exp });
+          Object.assign(headers, {
+            'Cache-Control': 'private, no-store',
+            'Referrer-Policy': 'no-referrer',
+            'Content-Length': 0
+          });
+          return undefined;
+        }
+
+        // Public files the pipeline has processed: readers other than the owner
+        // get the processed copy on the CDN (orientation applied, metadata such
+        // as GPS removed), the same bytes ATProto readers get and the bytes an
+        // attachment's digestMultibase describes. The owner still gets the
+        // original upload from the pod.
+        // That makes the answer depend on who asks, so both answers vary on the
+        // credentials and the owner's is never stored by a shared cache.
+        const ownerWebId = urlJoin(baseUrl, username);
+        const answerDependsOnCaller = isPublic && isProcessedPublicUrl(file, deliveryUrl, resourceUri);
+        if (answerDependsOnCaller && callerWebId !== ownerWebId) {
+          ctx.meta.$statusCode = 302;
+          ctx.meta.$location = deliveryUrl;
+          Object.assign(headers, {
+            'Cache-Control': 'public, max-age=3600',
+            Vary: CALLER_VARY,
+            'Content-Length': 0
+          });
+          return undefined;
+        }
+
+        let result;
+        if (capability) {
+          const previous = ctx.meta.webId;
+          ctx.meta.webId = 'system';
+          try {
+            result = await next(ctx);
+          } finally {
+            ctx.meta.webId = previous;
+          }
+        } else {
+          result = await next(ctx);
+        }
+
+        if (answerDependsOnCaller) {
+          const outgoing = (ctx.meta.$responseHeaders = ctx.meta.$responseHeaders || {});
+          outgoing['Cache-Control'] = 'private, no-cache';
+          outgoing.Vary = CALLER_VARY;
+        }
+
+        if (!isPublic) {
+          const outgoing = (ctx.meta.$responseHeaders = ctx.meta.$responseHeaders || {});
+          const maxAge = Math.max(
+            0,
+            Math.min(
+              settings.privateMaxCacheSeconds,
+              capability ? capability.exp - nowSeconds : settings.privateMaxCacheSeconds
+            )
+          );
+          outgoing['Cache-Control'] = `private, max-age=${maxAge}`;
+          outgoing.Vary = 'Accept, Authorization, Signature';
+          if (capability) outgoing['Referrer-Policy'] = 'no-referrer';
+        }
+
+        return result;
+      };
+    }
+  };
+};
 
 module.exports = MediaFileAccessMiddleware;
 module.exports.isProcessedPublicUrl = isProcessedPublicUrl;

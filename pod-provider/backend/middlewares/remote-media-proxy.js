@@ -15,18 +15,32 @@
  * unchanged, so federation and signatures are untouched. Stored objects are
  * never modified; only the response is.
  *
- * Fields: media URLs under `attachment`, `image` and `icon`, at any depth.
- * Media of our own origins (pods, CDN) is left alone. When the pipeline
- * cannot make a link, that remote media is removed from the response rather
- * than handed to the app.
+ * Fields: media under `attachment`, `image` and `icon`, at any depth. Under
+ * `attachment` only items that are media are rewritten: type Image, Video,
+ * Audio or Document, or a mediaType image/*, video/* or audio/*. Link
+ * previews and other links (`{type: 'Link', mediaType: 'text/html'}`,
+ * FEP-0ea0) are left as they are. Under `icon` and `image` an untyped value
+ * is taken as an image. A media item's link may be `url`, `href`, or only
+ * its `id`. Media of our own origins (this pod, the media CDN) is left alone.
+ *
+ * When the pipeline refuses a URL (blocked, taken down), that media is
+ * removed from the response rather than handed to the app. When the
+ * pipeline can't answer at all (down, or without the links endpoint), media
+ * is passed through unchanged, as before this middleware existed.
  */
 
 const { RemoteMediaLinks, readRemoteMediaSettings, originOf, linkKey } = require('../utils/remote-media-links');
 
 const MEDIA_KEYS = new Set(['attachment', 'image', 'icon']);
+// Keys whose untyped values are images (ActivityStreams range: Image | Link).
+const IMAGE_KEYS = new Set(['image', 'icon']);
+const MEDIA_OBJECT_TYPES = new Set(['Image', 'Video', 'Audio', 'Document']);
+const MEDIA_MIME = /^(image|video|audio)\//i;
 const READ_ACTIONS = new Set(['ldp.api.get', 'signature.proxy.api_query']);
 const ACTOR_TYPES = new Set(['Person', 'Service', 'Application', 'Group', 'Organization']);
 const MAX_DEPTH = 32;
+// stripMedia runs past MAX_DEPTH; anything nested deeper than this is dropped.
+const MAX_STRIP_DEPTH = 256;
 const MAX_URLS = 500;
 
 const isHttpUrl = value => typeof value === 'string' && /^https?:\/\//i.test(value) && value.length <= 2048;
@@ -52,40 +66,94 @@ const ownerOf = (value, inherited) => {
   return inherited;
 };
 
-/** Removes every media key, at any depth (used past the depth limit: fail closed). */
-const stripMedia = value => {
-  if (Array.isArray(value)) return value.map(stripMedia);
+/**
+ * 'media' for a media item, 'other' for an object that says it is something
+ * else (a typed Link to a page, a PropertyValue...), 'unknown' when it says
+ * neither.
+ */
+const classify = value => {
+  const types = typesOf(value);
+  const mediaType = typeof value.mediaType === 'string' ? value.mediaType : '';
+  if (types.some(type => MEDIA_OBJECT_TYPES.has(type)) || MEDIA_MIME.test(mediaType)) return 'media';
+  return types.length > 0 || mediaType ? 'other' : 'unknown';
+};
+
+/**
+ * Removes every media key, at any depth (used past the depth limit: fail
+ * closed). Bounded too: anything nested past MAX_STRIP_DEPTH is dropped.
+ */
+const stripMedia = (value, depth = 0) => {
   if (!value || typeof value !== 'object') return value;
+  if (depth > MAX_STRIP_DEPTH) return undefined;
+  if (Array.isArray(value)) {
+    return value.map(entry => stripMedia(entry, depth + 1)).filter(entry => entry !== undefined);
+  }
   const next = {};
-  for (const [key, child] of Object.entries(value)) if (!MEDIA_KEYS.has(key)) next[key] = stripMedia(child);
+  for (const [key, child] of Object.entries(value)) {
+    if (MEDIA_KEYS.has(key)) continue;
+    const stripped = stripMedia(child, depth + 1);
+    if (stripped !== undefined) next[key] = stripped;
+  }
   return next;
 };
 
 /** Calls visit(url, owner) for each media URL under a media key; its return value replaces the URL. */
 const walkMedia = (root, visit, onTruncated = () => {}) => {
-  const visitMediaValue = (value, depth, owner) => {
-    if (depth > MAX_DEPTH) {
-      onTruncated();
-      return undefined;
+  const tooDeep = depth => {
+    if (depth <= MAX_DEPTH) return false;
+    onTruncated();
+    return true;
+  };
+
+  /** A media item: its url/href links, or its id when it has neither. Undefined drops it. */
+  const visitMediaObject = (value, depth, owner) => {
+    const next = { ...value };
+    let hadLink = false;
+    for (const key of ['url', 'href']) {
+      if (next[key] === undefined) continue;
+      hadLink = true;
+      const rewritten = visitLinks(next[key], depth + 1, owner);
+      if (rewritten === undefined || (Array.isArray(rewritten) && rewritten.length === 0)) delete next[key];
+      else next[key] = rewritten;
     }
-    if (typeof value === 'string') return visit(value, owner);
-    if (Array.isArray(value)) {
-      return value.map(entry => visitMediaValue(entry, depth + 1, owner)).filter(entry => entry !== undefined);
-    }
-    if (value && typeof value === 'object') {
-      const next = { ...value };
-      let hadLink = false;
-      for (const key of ['url', 'href']) {
-        if (next[key] === undefined) continue;
-        hadLink = true;
-        const rewritten = visitMediaValue(next[key], depth + 1, owner);
-        if (rewritten === undefined || (Array.isArray(rewritten) && rewritten.length === 0)) delete next[key];
-        else next[key] = rewritten;
-      }
+    if (hadLink) {
       // A media object whose every link was removed is dropped whole, so
       // apps don't get an attachment with nothing to load.
-      if (hadLink && next.url === undefined && next.href === undefined) return undefined;
-      return walkObject(next, depth + 1, owner);
+      if (next.url === undefined && next.href === undefined) return undefined;
+    } else if (typeof next.id === 'string') {
+      const rewritten = visit(next.id, owner);
+      if (rewritten === undefined) return undefined;
+      next.id = rewritten;
+    }
+    return walkObject(next, depth + 1, owner);
+  };
+
+  /** The url/href value of a media item: strings and untyped or media links are media. */
+  const visitLinks = (value, depth, owner) => {
+    if (tooDeep(depth)) return undefined;
+    if (typeof value === 'string') return visit(value, owner);
+    if (Array.isArray(value)) {
+      return value.map(entry => visitLinks(entry, depth + 1, owner)).filter(entry => entry !== undefined);
+    }
+    if (value && typeof value === 'object') {
+      return classify(value) === 'other' ? walkObject(value, depth + 1, owner) : visitMediaObject(value, depth, owner);
+    }
+    return value;
+  };
+
+  /** A value under a media key. `implicitImage`: untyped values are images (icon, image). */
+  const visitMediaValue = (value, depth, owner, implicitImage) => {
+    if (tooDeep(depth)) return undefined;
+    if (typeof value === 'string') return implicitImage ? visit(value, owner) : value;
+    if (Array.isArray(value)) {
+      return value
+        .map(entry => visitMediaValue(entry, depth + 1, owner, implicitImage))
+        .filter(entry => entry !== undefined);
+    }
+    if (value && typeof value === 'object') {
+      const kind = classify(value);
+      if (kind === 'media' || (kind === 'unknown' && implicitImage)) return visitMediaObject(value, depth, owner);
+      return walkObject(value, depth + 1, owner);
     }
     return value;
   };
@@ -100,7 +168,7 @@ const walkMedia = (root, visit, onTruncated = () => {}) => {
     const next = {};
     for (const [key, child] of Object.entries(value)) {
       if (MEDIA_KEYS.has(key)) {
-        const rewritten = visitMediaValue(child, depth + 1, owner);
+        const rewritten = visitMediaValue(child, depth + 1, owner, IMAGE_KEYS.has(key));
         if (rewritten !== undefined) next[key] = rewritten;
       } else if (child && typeof child === 'object') {
         // An actor embedded as attributedTo/actor carries its own avatar.
@@ -156,15 +224,26 @@ const RemoteMediaProxyMiddleware = ({ baseUrl, settings: settingsOverride, links
     // Nothing remote to link: hand back the body as is, unless media past the
     // depth limit had to be removed (never pass unchecked media through).
     if (remote.size === 0) return truncated ? { body: scanned, changed: true } : { body, changed: false };
-    let map = new Map();
+    let map;
+    // null: the pipeline answered for every URL. A Set: it could not answer
+    // (down, or no links endpoint); URLs outside it pass through unchanged.
+    let answered = null;
     try {
       map = await links.linksFor([...remote.values()]);
     } catch (error) {
       logger.warn(`[RemoteMedia] ${error.message}`);
+      map = error?.links instanceof Map ? error.links : new Map();
+      answered = error?.answered instanceof Set ? error.answered : new Set();
+      if (map.size === 0 && answered.size === 0)
+        return truncated ? { body: scanned, changed: true } : { body, changed: false };
     }
     const next = walkMedia(body, (url, owner) => {
       if (!isHttpUrl(url) || !isRemote(url)) return url;
-      return map.get(linkKey(url, owner)); // undefined removes it
+      const key = linkKey(url, owner);
+      const link = map.get(key);
+      if (link) return link;
+      if (answered && !answered.has(key)) return url; // fail open: never asked successfully
+      return undefined; // refused by the pipeline: removed
     });
     return { body: next, changed: true };
   };

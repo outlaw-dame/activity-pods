@@ -5,7 +5,12 @@
  */
 
 const RemoteMediaProxyMiddleware = require('../middlewares/remote-media-proxy');
-const { RemoteMediaLinks, readRemoteMediaSettings, linkKey } = require('../utils/remote-media-links');
+const {
+  RemoteMediaLinks,
+  LinksUnavailableError,
+  readRemoteMediaSettings,
+  linkKey
+} = require('../utils/remote-media-links');
 
 const BASE = 'https://pod.example/';
 const ALICE = 'https://pod.example/alice';
@@ -21,10 +26,12 @@ const proxied = (url, account) =>
     account ? `/${Buffer.from(account).toString('base64url')}` : ''
   }`;
 
-const fakeLinks = ({ fail = false } = {}) => ({
+// fail: the pipeline answers and refuses every URL. unavailable: it can't answer.
+const fakeLinks = ({ fail = false, unavailable = false } = {}) => ({
   calls: [],
   async linksFor(entries) {
     this.calls.push(entries);
+    if (unavailable) throw new LinksUnavailableError('down', { links: new Map(), answered: new Set() });
     if (fail) return new Map();
     return new Map(entries.map(({ url, account }) => [linkKey(url, account), proxied(url, account)]));
   }
@@ -100,7 +107,7 @@ describe('RemoteMediaProxyMiddleware', () => {
     }
   });
 
-  test('when the pipeline cannot make links, remote media is removed, never handed out', async () => {
+  test('when the pipeline refuses links, remote media is removed, never handed out', async () => {
     const { output } = await run({ result: note(), webId: ALICE, links: fakeLinks({ fail: true }) });
     expect(output.attachment.map(item => item.url)).toEqual([OWN_FILE, CDN_FILE]);
     expect(output.attributedTo.icon).toBeUndefined();
@@ -145,6 +152,114 @@ describe('RemoteMediaProxyMiddleware', () => {
   });
 });
 
+describe('RemoteMediaProxyMiddleware: what counts as media', () => {
+  const ARTICLE = 'https://news.example/2026/12/story.html';
+
+  test('link previews and other links under attachment are left as they are', async () => {
+    const result = {
+      id: 'https://mastodon.example/statuses/2',
+      type: 'Note',
+      attributedTo: BOB,
+      attachment: [
+        { type: 'Link', mediaType: 'text/html', href: ARTICLE, name: 'A story' },
+        { type: 'Link', href: ARTICLE, rel: 'alternate' },
+        { type: 'PropertyValue', name: 'Site', value: ARTICLE },
+        { type: 'Image', url: REMOTE_IMG }
+      ]
+    };
+    for (const links of [fakeLinks(), fakeLinks({ fail: true })]) {
+      const { output } = await run({ result, webId: ALICE, links });
+      expect(output.attachment.slice(0, 3)).toEqual(result.attachment.slice(0, 3));
+      expect(links.calls.flat().map(entry => entry.url)).toEqual([REMOTE_IMG]);
+    }
+  });
+
+  test("a video's page link is left, its media links are proxied", async () => {
+    const result = {
+      type: 'Video',
+      attributedTo: BOB,
+      attachment: {
+        type: 'Video',
+        url: [
+          { type: 'Link', mediaType: 'text/html', href: ARTICLE },
+          { type: 'Link', mediaType: 'video/mp4', href: 'https://mastodon.example/v.mp4' }
+        ]
+      }
+    };
+    const { output } = await run({ result, webId: ALICE });
+    expect(output.attachment.url[0].href).toBe(ARTICLE);
+    expect(output.attachment.url[1].href).toBe(proxied('https://mastodon.example/v.mp4', BOB));
+  });
+
+  test('media given only by id is proxied (or removed if refused) like url and href', async () => {
+    const result = {
+      type: 'Note',
+      attributedTo: BOB,
+      attachment: [{ type: 'Image', id: REMOTE_IMG }],
+      icon: REMOTE_AVATAR
+    };
+    const { output } = await run({ result, webId: ALICE });
+    expect(output.attachment[0]).toEqual({ type: 'Image', id: proxied(REMOTE_IMG, BOB) });
+    expect(output.icon).toBe(proxied(REMOTE_AVATAR, BOB));
+    const refused = await run({ result, webId: ALICE, links: fakeLinks({ fail: true }) });
+    expect(refused.output.attachment).toEqual([]);
+    expect(refused.output.icon).toBeUndefined();
+  });
+
+  test('very deeply nested JSON is handled without a stack overflow', async () => {
+    let nested = { type: 'Note', attachment: [{ type: 'Image', url: REMOTE_IMG }] };
+    for (let index = 0; index < 20000; index += 1) nested = { wrapper: nested };
+    const { output } = await run({ result: nested, webId: ALICE });
+    expect(() => JSON.stringify(output)).not.toThrow();
+    expect(JSON.stringify(output)).not.toContain('mastodon.example');
+  });
+});
+
+describe('RemoteMediaProxyMiddleware: pipeline unavailable', () => {
+  test('when the pipeline cannot answer, media is passed through unchanged', async () => {
+    const result = note();
+    const { output } = await run({ result, webId: ALICE, links: fakeLinks({ unavailable: true }) });
+    expect(output).toEqual(note());
+  });
+
+  test('a pipeline without the links endpoint (404) leaves responses unchanged, and is not asked on every read', async () => {
+    const fetchImpl = jest.fn(async () => ({ ok: false, status: 404 }));
+    const links = new RemoteMediaLinks({
+      pipelineOrigin: 'http://pipeline:8090',
+      token: 't',
+      fetchImpl,
+      logger: { warn: () => {} }
+    });
+    for (let index = 0; index < 3; index += 1) {
+      const { output } = await run({ result: note(), webId: ALICE, links });
+      expect(output).toEqual(note());
+    }
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  test("our own media origins default to the pipeline's public and private bases", () => {
+    const settings = readRemoteMediaSettings({
+      MEDIA_PIPELINE_INGRESS_URL: 'http://pipeline:8090/internal/media/ingest',
+      MEDIA_PIPELINE_TOKEN: 't',
+      MEDIA_OBJECT_PUBLIC_BASE_URL: 'https://cdn.example/media',
+      MEDIA_PRIVATE_BASE_URL: 'https://private.example/media'
+    });
+    expect(settings.localOrigins).toEqual(expect.arrayContaining(['https://cdn.example', 'https://private.example']));
+  });
+
+  test("the pod's own origin is never proxied, whatever the settings", async () => {
+    const own = 'https://pod.example/bob/data/semapps/file/x.png';
+    const links = fakeLinks();
+    const mw = RemoteMediaProxyMiddleware({ baseUrl: BASE, settings: { ...settings, localOrigins: [] }, links });
+    const handler = mw.localAction(async () => ({ type: 'Note', attachment: [{ type: 'Image', url: own }] }), {
+      name: 'ldp.api.get'
+    });
+    const output = await handler({ meta: { webId: ALICE }, service: { logger: { warn: () => {} } } });
+    expect(output.attachment[0].url).toBe(own);
+    expect(links.calls).toHaveLength(0);
+  });
+});
+
 describe('RemoteMediaLinks', () => {
   test('asks the pipeline once per URL and account, and caches the answer', async () => {
     const fetchImpl = jest.fn(async (_url, init) => ({
@@ -167,11 +282,34 @@ describe('RemoteMediaLinks', () => {
     expect(fetchImpl.mock.calls[0][1].headers.authorization).toBe('Bearer t');
   });
 
-  test('a pipeline error gives no links', async () => {
+  test('a pipeline error or outage is reported as unavailable and remembered for a while', async () => {
+    for (const fetchImpl of [
+      jest.fn(async () => ({ ok: false, status: 503 })),
+      jest.fn(async () => {
+        throw new Error('ECONNREFUSED');
+      })
+    ]) {
+      const links = new RemoteMediaLinks({
+        pipelineOrigin: 'http://pipeline:8090',
+        token: 't',
+        fetchImpl,
+        failureTtlMs: 30000,
+        logger: { warn: () => {} }
+      });
+      await expect(links.linksFor([{ url: REMOTE_IMG }])).rejects.toBeInstanceOf(LinksUnavailableError);
+      await expect(links.linksFor([{ url: REMOTE_AVATAR }])).rejects.toBeInstanceOf(LinksUnavailableError);
+      expect(fetchImpl).toHaveBeenCalledTimes(1);
+      links.unavailableUntil = 0; // the failure window has passed
+      await expect(links.linksFor([{ url: REMOTE_IMG }])).rejects.toBeInstanceOf(LinksUnavailableError);
+      expect(fetchImpl).toHaveBeenCalledTimes(2);
+    }
+  });
+
+  test('a URL the pipeline answered for without a link is refused, not unavailable', async () => {
     const links = new RemoteMediaLinks({
       pipelineOrigin: 'http://pipeline:8090',
       token: 't',
-      fetchImpl: async () => ({ ok: false, status: 503 }),
+      fetchImpl: async () => ({ ok: true, json: async () => ({ items: [] }) }),
       logger: { warn: () => {} }
     });
     expect((await links.linksFor([{ url: REMOTE_IMG }])).size).toBe(0);

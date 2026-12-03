@@ -131,6 +131,41 @@ async function canonicalDataset(rows, known) {
   return { nquads, quadCount: quads.length, freshIris: fresh.size };
 }
 
+async function countQuads(config, dataset) {
+  const response = await fetch(`${config.url}${dataset}/query`, {
+    method: 'POST',
+    body: 'SELECT (COUNT(*) AS ?n) WHERE { { ?s ?p ?o } UNION { GRAPH ?g { ?s ?p ?o } } }',
+    headers: {
+      'Content-Type': 'application/sparql-query',
+      Accept: 'application/sparql-results+json',
+      'X-SemappsUser': 'system',
+      Authorization: config.auth
+    }
+  });
+  if (!response.ok) throw new Error(`Counting ${dataset} failed: ${response.status}`);
+  const body = await response.json();
+  return Number(body.results.bindings[0].n.value);
+}
+
+// Work the app finishes after local delivery (later Update activities, notifications) can still be
+// writing. Wait until the selected Pods' quad counts stay the same over two checks, so a digest does
+// not depend on how far that work got.
+async function waitUntilQuiet(manifest, k, { intervalMs = 10_000, maxWaitMs = 180_000 } = {}) {
+  const config = fusekiConfig();
+  const all = await listDatasets(config);
+  const datasets = selectedPods(manifest, k).flatMap(pod => podDatasets(all, pod.username));
+  const snapshot = async () => (await Promise.all(datasets.map(dataset => countQuads(config, dataset)))).join(',');
+  const started = Date.now();
+  let previous = await snapshot();
+  while (Date.now() - started < maxWaitMs) {
+    await new Promise(resolve => setTimeout(resolve, intervalMs));
+    const current = await snapshot();
+    if (current === previous) return { quiet: true, waitedMs: Date.now() - started };
+    previous = current;
+  }
+  return { quiet: false, waitedMs: Date.now() - started };
+}
+
 async function digest(manifest, k, knownIris) {
   const config = fusekiConfig();
   const all = await listDatasets(config);
@@ -222,6 +257,10 @@ async function main(argv = process.argv.slice(2)) {
   } else if (command === 'digest') {
     const [manifestPath, k, irisPath, outPath] = args;
     const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    const quiet = await waitUntilQuiet(manifest, Number(k));
+    process.stdout.write(
+      `[APDM-DATA] ${quiet.quiet ? 'quiet' : 'STILL WRITING'} after ${Math.round(quiet.waitedMs / 1000)} s\n`
+    );
     const result = await digest(manifest, Number(k), JSON.parse(fs.readFileSync(irisPath, 'utf8')));
     fs.writeFileSync(outPath, JSON.stringify(result));
     for (const [key, value] of Object.entries(result)) {

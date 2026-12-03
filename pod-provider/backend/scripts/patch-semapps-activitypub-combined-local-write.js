@@ -14,8 +14,10 @@ const vm = require('vm');
 
 const PACKAGE = '@semapps/activitypub';
 const VERSION = '1.1.4';
-const MARKER = 'APDM_COMBINED_LOCAL_WRITE_V1';
+const MARKER = 'APDM_COMBINED_LOCAL_WRITE_V2';
 const ENV = 'APDM_COMBINED_LOCAL_WRITE';
+const MERGE_MARKER = 'APDM_MERGED_LOCAL_DELIVERY_V1';
+const MERGE_ENV = 'APDM_MERGE_LOCAL_DELIVERY';
 
 const BEFORE = `          // Attach activity to the inbox of the recipient
           await this.broker.call(
@@ -150,6 +152,43 @@ const SYNC_AFTER = `            // Ignore if the resource is on the same server
                   webId: recipientUri
                 });
                 if (apdmContainerUri) {
+                  // ${MERGE_MARKER}: when this Pod is also a local delivery target of the post, store the
+                  // post's activity (inbox item, activities container) in the same update as its object.
+                  const apdmMergeRegistry = globalThis[Symbol.for('semapps-atproto.apdm.merged-local-delivery')];
+                  const apdmPending =
+                    process.env.${MERGE_ENV} !== 'false' && apdmMergeRegistry instanceof Map
+                      ? apdmMergeRegistry.get(activity.id)
+                      : undefined;
+                  if (apdmPending && apdmPending.recipients.has(recipientUri) && !apdmPending.delivered.has(recipientUri)) {
+                    const apdmInboxUri = await ctx.call(
+                      'activitypub.actor.getCollectionUri',
+                      { actorUri: recipientUri, predicate: 'inbox', webId: 'system' },
+                      { meta: { dataset: apdmDataset } }
+                    );
+                    const apdmActivitiesContainerUri = await ctx.call(
+                      'activitypub.activity.getContainerUri',
+                      { webId: recipientUri },
+                      { meta: { dataset: apdmDataset } }
+                    );
+                    if (apdmInboxUri && apdmActivitiesContainerUri) {
+                      const apdmMerged = await ctx.call('apdm.local-write.storeAndLinkMany', {
+                        webId: recipientUri,
+                        dataset: apdmDataset,
+                        items: [
+                          { resource: apdmResource, collectionUris: [], containerUris: [apdmContainerUri] },
+                          {
+                            resource: apdmPending.resource,
+                            collectionUris: [apdmInboxUri],
+                            containerUris: [apdmActivitiesContainerUri]
+                          }
+                        ]
+                      });
+                      if (apdmMerged && apdmMerged.handled) {
+                        apdmPending.delivered.add(recipientUri);
+                        continue;
+                      }
+                    }
+                  }
                   const apdmResult = await ctx.call('apdm.local-write.storeAndLink', {
                     resource: apdmResource,
                     webId: recipientUri,
@@ -260,25 +299,85 @@ function patchCache(source) {
   return { source: replaceOnce(source, CACHE_BEFORE, CACHE_AFTER, 'LDP cache remote.stored handler'), changed: true };
 }
 
+const MERGE_EDITS = [
+  [
+    `      // Leave the capability separate because we don't want to store it.
+      const { capability, ...activity } = activityToPost;
+`,
+    `      // Leave the capability separate because we don't want to store it.
+      const { capability, ...activity } = activityToPost;
+      // ${MERGE_MARKER}: let the synchronizer store this activity together with the post's object.
+      const apdmMergeRegistryKey = Symbol.for('semapps-atproto.apdm.merged-local-delivery');
+      let apdmMergeEntry;
+      if (
+        this.settings.podProvider &&
+        process.env.${MERGE_ENV} !== 'false' &&
+        process.env.${ENV} !== 'false' &&
+        typeof this.broker.getLocalService === 'function' &&
+        this.broker.getLocalService('apdm.local-write') &&
+        activity &&
+        typeof activity.id === 'string'
+      ) {
+        if (!(globalThis[apdmMergeRegistryKey] instanceof Map)) globalThis[apdmMergeRegistryKey] = new Map();
+        const apdmMergeResource = objectIdToCurrent(activity);
+        if (
+          apdmMergeResource &&
+          (apdmMergeResource.id || apdmMergeResource['@id']) === activity.id &&
+          !globalThis[apdmMergeRegistryKey].has(activity.id)
+        ) {
+          apdmMergeEntry = { resource: apdmMergeResource, recipients: new Set(recipients), delivered: new Set() };
+          globalThis[apdmMergeRegistryKey].set(activity.id, apdmMergeEntry);
+        }
+      }
+`,
+    'localPost capability split'
+  ],
+  [
+    `      const deliverRecipient = async (recipientUri, recipientIndex) => {
+        try {
+`,
+    `      const deliverRecipient = async (recipientUri, recipientIndex) => {
+        try {
+          // ${MERGE_MARKER}: already stored with the post's object by the synchronizer.
+          if (apdmMergeEntry && apdmMergeEntry.delivered.has(recipientUri)) {
+            successResults[recipientIndex] = recipientUri;
+            return;
+          }
+`,
+    'localPost deliverRecipient start'
+  ],
+  [
+    `      await Promise.all(workers);
+`,
+    `      await Promise.all(workers);
+      if (apdmMergeEntry) globalThis[apdmMergeRegistryKey].delete(activity.id); // ${MERGE_MARKER}
+`,
+    'localPost workers end'
+  ]
+];
+
 function patchOutbox(source) {
-  const hasDeliver = source.includes(MARKER);
-  const hasAccount = source.includes(ACCOUNT_MARKER);
-  if (hasDeliver && hasAccount) {
+  const edits = [
+    [BEFORE, AFTER, 'outbox deliverRecipient'],
+    [ACCOUNT_BEFORE, ACCOUNT_AFTER, 'outbox.post local recipient lookup'],
+    ...MERGE_EDITS
+  ];
+  const markers = [MARKER, ACCOUNT_MARKER, MERGE_MARKER].map(marker => source.includes(marker));
+  if (markers.every(Boolean)) {
+    // BEFORE and ACCOUNT_BEFORE do not occur inside their AFTER text, so finding them means drift.
     if (
       source.includes(BEFORE) ||
-      !source.includes(AFTER) ||
       source.includes(ACCOUNT_BEFORE) ||
-      !source.includes(ACCOUNT_AFTER)
-    ) {
+      edits.some(([, after]) => !source.includes(after))
+    )
       throw new Error('Pinned outbox combined local write patch drifted');
-    }
     new vm.Script(source);
     return { source, changed: false };
   }
-  if (hasDeliver || hasAccount) throw new Error('Pinned outbox combined local write patch drifted (half applied)');
+  if (markers.some(Boolean)) throw new Error('Pinned outbox combined local write patch drifted (half applied)');
   if (source.split(BEFORE).length !== 2) throw new Error('Pinned outbox deliverRecipient changed; refusing patch');
-  let result = replaceOnce(source, BEFORE, AFTER, 'outbox deliverRecipient');
-  result = replaceOnce(result, ACCOUNT_BEFORE, ACCOUNT_AFTER, 'outbox.post local recipient lookup');
+  let result = source;
+  for (const [before, after, label] of edits) result = replaceOnce(result, before, after, label);
   return { source: result, changed: true };
 }
 
@@ -308,13 +407,16 @@ function applyPatch() {
   // Write only after both files validated, so a refusal never leaves one half applied.
   for (const result of results) if (result.changed) fs.writeFileSync(result.file, result.source, 'utf8');
   process.stdout.write(
-    `[APDM] ${results.some(r => r.changed) ? 'patched' : 'verified'} combined local write in outbox, synchronizer and LDP cache (default ON, ${ENV}=false / ${ACCOUNT_ENV}=false opt out)\n`
+    `[APDM] ${results.some(r => r.changed) ? 'patched' : 'verified'} combined local write in outbox, synchronizer and LDP cache (default ON, ${ENV}=false / ${ACCOUNT_ENV}=false / ${MERGE_ENV}=false opt out)\n`
   );
   return results;
 }
 
 if (require.main === module) applyPatch();
 module.exports = {
+  MERGE_MARKER,
+  MERGE_ENV,
+  MERGE_EDITS,
   MARKER,
   ENV,
   BEFORE,

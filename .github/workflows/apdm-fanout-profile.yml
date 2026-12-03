@@ -137,7 +137,7 @@ jobs:
             local tdb_small=false
             if [[ "${variant}" == *-tdbsmall ]]; then tdb_small=true; variant_base="${variant%-tdbsmall}"; else variant_base="${variant}"; fi
             # Variant switches. Every variant starts from the identical snapshot.
-            export APDM_P10_DATASET_EXIST_MEMO_ENABLED=true APDM_SKIP_NOOP=false APDM_INDEXED_CACHE=false APDM_INBOX_SE=off APDM_SYNC_REUSE=false APDM_COMBINED=false APDM_BATCH_ACCOUNTS=false
+            export APDM_P10_DATASET_EXIST_MEMO_ENABLED=true APDM_SKIP_NOOP=false APDM_INDEXED_CACHE=false APDM_INBOX_SE=off APDM_SYNC_REUSE=false APDM_COMBINED=false APDM_BATCH_ACCOUNTS=false APDM_MERGE=false
             case "${variant_base%-c[0-9]*}" in
               baseline) ;;                                     # post-Phase-10 profile (memo ON), as Phase 11
               memo-off) export APDM_P10_DATASET_EXIST_MEMO_ENABLED=false ;;  # current production default
@@ -150,6 +150,7 @@ jobs:
               optimized) export APDM_SKIP_NOOP=true APDM_INDEXED_CACHE=true APDM_INBOX_SE=match APDM_SYNC_REUSE=true ;;
               combined) export APDM_SKIP_NOOP=true APDM_INDEXED_CACHE=true APDM_INBOX_SE=match APDM_SYNC_REUSE=true APDM_COMBINED=true ;;
               combined-batch) export APDM_SKIP_NOOP=true APDM_INDEXED_CACHE=true APDM_INBOX_SE=match APDM_SYNC_REUSE=true APDM_COMBINED=true APDM_BATCH_ACCOUNTS=true ;;
+              merged) export APDM_SKIP_NOOP=true APDM_INDEXED_CACHE=true APDM_INBOX_SE=match APDM_SYNC_REUSE=true APDM_COMBINED=true APDM_BATCH_ACCOUNTS=true APDM_MERGE=true ;;
               *) echo "Unknown variant ${variant}" >&2; exit 1 ;;
             esac
             # Optional concurrency suffix, e.g. reduced-c16; the base name selects the switches above.
@@ -222,7 +223,7 @@ jobs:
           set -euo pipefail
           max=$(tr ' ' '\n' <<<"${COUNTS}" | sort -n | tail -1)
           for variant in ${CPU_VARIANTS}; do
-            export APDM_P10_DATASET_EXIST_MEMO_ENABLED=true APDM_SKIP_NOOP=false APDM_INDEXED_CACHE=false APDM_INBOX_SE=off APDM_SYNC_REUSE=false APDM_COMBINED=false APDM_BATCH_ACCOUNTS=false
+            export APDM_P10_DATASET_EXIST_MEMO_ENABLED=true APDM_SKIP_NOOP=false APDM_INDEXED_CACHE=false APDM_INBOX_SE=off APDM_SYNC_REUSE=false APDM_COMBINED=false APDM_BATCH_ACCOUNTS=false APDM_MERGE=false
             case "${variant%-c[0-9]*}" in
               baseline) ;;
               memo-off) export APDM_P10_DATASET_EXIST_MEMO_ENABLED=false ;;
@@ -235,6 +236,7 @@ jobs:
               optimized) export APDM_SKIP_NOOP=true APDM_INDEXED_CACHE=true APDM_INBOX_SE=match APDM_SYNC_REUSE=true ;;
               combined) export APDM_SKIP_NOOP=true APDM_INDEXED_CACHE=true APDM_INBOX_SE=match APDM_SYNC_REUSE=true APDM_COMBINED=true ;;
               combined-batch) export APDM_SKIP_NOOP=true APDM_INDEXED_CACHE=true APDM_INBOX_SE=match APDM_SYNC_REUSE=true APDM_COMBINED=true APDM_BATCH_ACCOUNTS=true ;;
+              merged) export APDM_SKIP_NOOP=true APDM_INDEXED_CACHE=true APDM_INBOX_SE=match APDM_SYNC_REUSE=true APDM_COMBINED=true APDM_BATCH_ACCOUNTS=true APDM_MERGE=true ;;
               *) echo "Unknown variant ${variant}" >&2; exit 1 ;;
             esac
             if [ "${APDM_INBOX_SE}" = match ]; then export APDM_INBOX_SE="${APDM_P9_CONCURRENCY:-4}"; fi

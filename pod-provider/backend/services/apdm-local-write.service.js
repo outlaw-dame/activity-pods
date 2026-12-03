@@ -76,17 +76,31 @@ function readAuthorizationTriples(baseUrl, resourceUri, webId) {
   return triples;
 }
 
-function buildProbeQuery(resourceUri, collectionUris, containerUris) {
-  const binds = [`BIND(EXISTS { <${resourceUri}> ?rp ?ro } AS ?resource)`];
+function probeBinds(resourceUri, collectionUris, containerUris, prefix = '') {
+  const v = name => `?${prefix}${name}`;
+  const binds = [`BIND(EXISTS { <${resourceUri}> ${v('rp')} ${v('ro')} } AS ${v('resource')})`];
   collectionUris.forEach((uri, index) =>
-    binds.push(`BIND(EXISTS { <${uri}> ?c${index}p ?c${index}o } AS ?collection${index})`)
+    binds.push(`BIND(EXISTS { <${uri}> ${v(`c${index}p`)} ${v(`c${index}o`)} } AS ${v(`collection${index}`)})`)
   );
   containerUris.forEach((uri, index) => {
     const bare = uri.replace(/\/+$/u, '');
+    const k = v(`k${index}`);
     binds.push(
-      `BIND(EXISTS { ?k${index} a <${LDP_CONTAINER}> . FILTER(?k${index} IN (<${bare}>, <${bare}/>)) } AS ?container${index})`
+      `BIND(EXISTS { ${k} a <${LDP_CONTAINER}> . FILTER(${k} IN (<${bare}>, <${bare}/>)) } AS ${v(`container${index}`)})`
     );
   });
+  return binds;
+}
+
+function buildProbeQuery(resourceUri, collectionUris, containerUris) {
+  return `SELECT * WHERE {\n  ${probeBinds(resourceUri, collectionUris, containerUris).join('\n  ')}\n}`;
+}
+
+// Item n > 0 gets its variables prefixed with i<n>_.
+function buildProbeQueryMany(items) {
+  const binds = items.flatMap((item, n) =>
+    probeBinds(item.resourceUri, item.collectionUris, item.containerUris, n === 0 ? '' : `i${n}_`)
+  );
   return `SELECT * WHERE {\n  ${binds.join('\n  ')}\n}`;
 }
 
@@ -125,100 +139,37 @@ module.exports = {
         containerUris: { type: 'array', items: 'string', default: [] }
       },
       async handler(ctx) {
-        let { resource } = ctx.params;
-        const { webId, dataset, collectionUris, containerUris } = ctx.params;
-        const resourceUri = resource.id || resource['@id'];
-
-        if (!isEnabled() || !this.settings.podProvider || !dataset) return { handled: false, reason: 'disabled' };
-        if (![resourceUri, webId, ...collectionUris, ...containerUris].every(isSafeIri)) {
-          return { handled: false, reason: 'unsafe-iri' };
-        }
-        if (isTombstone(resource)) return { handled: false, reason: 'tombstone' };
-        if (collectionUris.some(uri => getDatasetFromUri(uri) !== dataset)) {
-          return { handled: false, reason: 'foreign-collection' };
-        }
-        if (!(await ctx.call('ldp.remote.isRemote', { resourceUri, dataset })))
-          return { handled: false, reason: 'local-resource' };
-        for (const containerUri of containerUris) {
-          if (await ctx.call('ldp.remote.isRemote', { resourceUri: containerUri })) {
-            return { handled: false, reason: 'remote-container' };
+        const { resource, webId, dataset, collectionUris, containerUris } = ctx.params;
+        const outcome = await this.storeItems(ctx, {
+          webId,
+          dataset,
+          items: [{ resource, collectionUris, containerUris }]
+        });
+        return outcome.handled ? { handled: true, resource: outcome.resources[0] } : outcome;
+      }
+    },
+    // Several resources for the same Pod (for example a post's object and its activity) in one probe
+    // and one update. All or nothing: if any item is declined, nothing is written.
+    storeAndLinkMany: {
+      visibility: 'public',
+      params: {
+        webId: { type: 'string' },
+        dataset: { type: 'string' },
+        items: {
+          type: 'array',
+          min: 1,
+          items: {
+            type: 'object',
+            props: {
+              resource: { type: 'object' },
+              collectionUris: { type: 'array', items: 'string', default: [] },
+              containerUris: { type: 'array', items: 'string', default: [] }
+            }
           }
         }
-        const aclGraph = this.aclGraphName();
-        const baseUrl = this.aclBaseUrl();
-        if (!aclGraph || !baseUrl) return { handled: false, reason: 'no-webacl' };
-
-        const rows = await ctx.call('triplestore.query', {
-          query: buildProbeQuery(resourceUri, collectionUris, containerUris),
-          accept: MIME_TYPES.JSON,
-          webId: 'system',
-          dataset
-        });
-        const row = Array.isArray(rows) ? rows[0] : undefined;
-        if (!row) return { handled: false, reason: 'probe-empty' };
-        if (bindingTrue(row, 'resource')) return { handled: false, reason: 'already-stored' };
-        if (collectionUris.some((_uri, index) => !bindingTrue(row, `collection${index}`))) {
-          return { handled: false, reason: 'missing-collection' };
-        }
-        if (containerUris.some((_uri, index) => !bindingTrue(row, `container${index}`))) {
-          return { handled: false, reason: 'missing-container' };
-        }
-
-        // Same default context as ldp.remote.store adds when it is missing.
-        if (!resource['@context']) resource = { '@context': await ctx.call('jsonld.context.get'), ...resource };
-        const rdf = await this.toNQuads(ctx, resource);
-
-        await ctx.call('triplestore.update', {
-          query: buildUpdate({
-            rdf,
-            aclTriples: readAuthorizationTriples(baseUrl, resourceUri, webId),
-            aclGraph,
-            resourceUri,
-            collectionUris,
-            containerUris
-          }),
-          webId: 'system',
-          dataset
-        });
-
-        // Same events, payloads and order as collection.add, ldp.remote.store (+ WebACL middleware)
-        // and ldp.container.attach.
-        for (const collectionUri of collectionUris) {
-          await ctx.emit('activitypub.collection.added', { collectionUri, itemUri: resourceUri });
-        }
-        if (!ctx.meta.skipEmitEvent) {
-          ctx.emit(
-            'ldp.remote.stored',
-            // apdmContainerUris lets the LDP cache skip its ldp:contains lookup for this new resource:
-            // these are exactly the containers it was just attached to.
-            {
-              resourceUri,
-              resource,
-              dataset,
-              mirrorGraph: false,
-              keepInSync: false,
-              webId,
-              apdmContainerUris: containerUris
-            },
-            { meta: { webId: null, dataset } }
-          );
-        }
-        ctx.emit(
-          'webacl.resource.created',
-          { uri: resourceUri, created: true, isContainer: undefined },
-          { meta: { webId: null, dataset: null } }
-        );
-        if (!ctx.meta.skipEmitEvent) {
-          for (const containerUri of containerUris) {
-            ctx.emit(
-              'ldp.container.attached',
-              { containerUri, resourceUri, webId, dataset: ctx.meta.dataset },
-              { meta: { webId: null, dataset: null } }
-            );
-          }
-        }
-
-        return { handled: true, resource };
+      },
+      async handler(ctx) {
+        return this.storeItems(ctx, ctx.params);
       }
     },
     // One query for the accounts of all local recipients of a post, instead of one
@@ -261,6 +212,115 @@ module.exports = {
     }
   },
   methods: {
+    async storeItems(ctx, { webId, dataset, items }) {
+      if (!isEnabled() || !this.settings.podProvider || !dataset) return { handled: false, reason: 'disabled' };
+      const prepared = items.map(item => ({
+        resource: item.resource,
+        resourceUri: item.resource.id || item.resource['@id'],
+        collectionUris: item.collectionUris || [],
+        containerUris: item.containerUris || []
+      }));
+      const uris = new Set(prepared.map(item => item.resourceUri));
+      if (uris.size !== prepared.length) return { handled: false, reason: 'duplicate-resource' };
+      for (const item of prepared) {
+        if (![item.resourceUri, webId, ...item.collectionUris, ...item.containerUris].every(isSafeIri)) {
+          return { handled: false, reason: 'unsafe-iri' };
+        }
+        if (isTombstone(item.resource)) return { handled: false, reason: 'tombstone' };
+        if (item.collectionUris.some(uri => getDatasetFromUri(uri) !== dataset)) {
+          return { handled: false, reason: 'foreign-collection' };
+        }
+        if (!(await ctx.call('ldp.remote.isRemote', { resourceUri: item.resourceUri, dataset }))) {
+          return { handled: false, reason: 'local-resource' };
+        }
+        for (const containerUri of item.containerUris) {
+          if (await ctx.call('ldp.remote.isRemote', { resourceUri: containerUri })) {
+            return { handled: false, reason: 'remote-container' };
+          }
+        }
+      }
+      const aclGraph = this.aclGraphName();
+      const baseUrl = this.aclBaseUrl();
+      if (!aclGraph || !baseUrl) return { handled: false, reason: 'no-webacl' };
+
+      const rows = await ctx.call('triplestore.query', {
+        query: buildProbeQueryMany(prepared),
+        accept: MIME_TYPES.JSON,
+        webId: 'system',
+        dataset
+      });
+      const row = Array.isArray(rows) ? rows[0] : undefined;
+      if (!row) return { handled: false, reason: 'probe-empty' };
+      for (const [n, item] of prepared.entries()) {
+        const prefix = n === 0 ? '' : `i${n}_`;
+        if (bindingTrue(row, `${prefix}resource`)) return { handled: false, reason: 'already-stored' };
+        if (item.collectionUris.some((_uri, index) => !bindingTrue(row, `${prefix}collection${index}`))) {
+          return { handled: false, reason: 'missing-collection' };
+        }
+        if (item.containerUris.some((_uri, index) => !bindingTrue(row, `${prefix}container${index}`))) {
+          return { handled: false, reason: 'missing-container' };
+        }
+      }
+
+      const operations = [];
+      for (const item of prepared) {
+        // Same default context as ldp.remote.store adds when it is missing.
+        if (!item.resource['@context']) {
+          item.resource = { '@context': await ctx.call('jsonld.context.get'), ...item.resource };
+        }
+        operations.push(
+          buildUpdate({
+            rdf: await this.toNQuads(ctx, item.resource),
+            aclTriples: readAuthorizationTriples(baseUrl, item.resourceUri, webId),
+            aclGraph,
+            resourceUri: item.resourceUri,
+            collectionUris: item.collectionUris,
+            containerUris: item.containerUris
+          })
+        );
+      }
+      await ctx.call('triplestore.update', { query: operations.join(' ;\n'), webId: 'system', dataset });
+
+      // Same events, payloads and order as collection.add, ldp.remote.store (+ WebACL middleware)
+      // and ldp.container.attach, item by item.
+      for (const { resource, resourceUri, collectionUris, containerUris } of prepared) {
+        for (const collectionUri of collectionUris) {
+          await ctx.emit('activitypub.collection.added', { collectionUri, itemUri: resourceUri });
+        }
+        if (!ctx.meta.skipEmitEvent) {
+          ctx.emit(
+            'ldp.remote.stored',
+            // apdmContainerUris lets the LDP cache skip its ldp:contains lookup for this new resource:
+            // these are exactly the containers it was just attached to.
+            {
+              resourceUri,
+              resource,
+              dataset,
+              mirrorGraph: false,
+              keepInSync: false,
+              webId,
+              apdmContainerUris: containerUris
+            },
+            { meta: { webId: null, dataset } }
+          );
+        }
+        ctx.emit(
+          'webacl.resource.created',
+          { uri: resourceUri, created: true, isContainer: undefined },
+          { meta: { webId: null, dataset: null } }
+        );
+        if (!ctx.meta.skipEmitEvent) {
+          for (const containerUri of containerUris) {
+            ctx.emit(
+              'ldp.container.attached',
+              { containerUri, resourceUri, webId, dataset: ctx.meta.dataset },
+              { meta: { webId: null, dataset: null } }
+            );
+          }
+        }
+      }
+      return { handled: true, resources: prepared.map(item => item.resource) };
+    },
     aclGraphName() {
       const service = this.broker.getLocalService('webacl.resource') || this.broker.getLocalService('webacl');
       return service && service.settings && service.settings.graphName;
@@ -290,3 +350,4 @@ module.exports.isEnabled = isEnabled;
 module.exports.readAuthorizationTriples = readAuthorizationTriples;
 module.exports.buildProbeQuery = buildProbeQuery;
 module.exports.buildUpdate = buildUpdate;
+module.exports.buildProbeQueryMany = buildProbeQueryMany;

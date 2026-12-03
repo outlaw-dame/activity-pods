@@ -29,7 +29,7 @@ function startBroker({ exists = {}, remote = true } = {}) {
     actions: {
       isRemote(ctx) {
         calls.push(['isRemote', ctx.params]);
-        return ctx.params.resourceUri === ACTIVITY.id ? remote : false;
+        return ctx.params.resourceUri.startsWith('https://pod.example/alice/') ? remote : false;
       }
     }
   });
@@ -39,13 +39,18 @@ function startBroker({ exists = {}, remote = true } = {}) {
       query(ctx) {
         calls.push(['query', ctx.params]);
         const flag = value => ({ termType: 'Literal', value: String(value) });
-        return [
-          {
-            resource: flag(exists.resource ?? false),
-            collection0: flag(exists.collection ?? true),
-            container0: flag(exists.container ?? true)
-          }
-        ];
+        const row = {};
+        for (const [, name] of ctx.params.query.matchAll(/AS \?(\w+)\)/gu)) {
+          const base = name.replace(/^i\d+_/u, '');
+          row[name] = flag(
+            base === 'resource'
+              ? (exists.resource ?? false) || (exists.storedResources || []).includes(name)
+              : base.startsWith('collection')
+                ? (exists.collection ?? true)
+                : (exists.container ?? true)
+          );
+        }
+        return [row];
       },
       update(ctx) {
         calls.push(['update', ctx.params]);
@@ -75,6 +80,20 @@ function startBroker({ exists = {}, remote = true } = {}) {
   broker.createService(LocalWriteService);
   return { broker, calls, events };
 }
+
+const OUTBOX_FILE = path.join(
+  path.dirname(require.resolve('@semapps/activitypub/package.json')),
+  'services',
+  'activitypub',
+  'subservices',
+  'outbox.js'
+);
+const upstreamOutboxForMerge = () =>
+  [
+    [patch.AFTER, patch.BEFORE],
+    [patch.ACCOUNT_AFTER, patch.ACCOUNT_BEFORE],
+    ...patch.MERGE_EDITS.map(([before, after]) => [after, before])
+  ].reduce((source, [after, before]) => source.replace(after, () => before), fs.readFileSync(OUTBOX_FILE, 'utf8'));
 
 const store = (broker, extra = {}) =>
   broker.call(
@@ -129,6 +148,81 @@ describe('apdm.local-write.storeAndLink', () => {
     } finally {
       await broker.stop();
     }
+  });
+
+  test('storeAndLinkMany writes an object and its activity in one probe and one update', async () => {
+    const { broker, calls, events } = startBroker();
+    await broker.start();
+    try {
+      const note = { ...ACTIVITY, id: 'https://pod.example/alice/data/notes/1', type: 'Note', actor: undefined };
+      const result = await broker.call(
+        'apdm.local-write.storeAndLinkMany',
+        {
+          webId: BOB,
+          dataset: 'bob',
+          items: [
+            { resource: note, containerUris: ['https://pod.example/bob/data/as/note'] },
+            { resource: ACTIVITY, collectionUris: [INBOX], containerUris: [CONTAINER] }
+          ]
+        },
+        { meta: { dataset: 'bob' } }
+      );
+      expect(result.handled).toBe(true);
+      expect(calls.filter(([name]) => name === 'query')).toHaveLength(1);
+      expect(calls.find(([name]) => name === 'query')[1].query).toContain('AS ?i1_collection0)');
+      const updates = calls.filter(([name]) => name === 'update');
+      expect(updates).toHaveLength(1);
+      expect(updates[0][1].query).toContain(
+        `<https://pod.example/bob/data/as/note> <http://www.w3.org/ns/ldp#contains> <${note.id}>`
+      );
+      expect(updates[0][1].query).toContain(
+        `<${INBOX}> <https://www.w3.org/ns/activitystreams#items> <${ACTIVITY.id}>`
+      );
+      await new Promise(resolve => setTimeout(resolve, 10));
+      expect(events.map(([name, params]) => `${name}:${params.resourceUri || params.itemUri || params.uri}`)).toEqual([
+        `remote.stored:${note.id}`,
+        `webacl.created:${note.id}`,
+        `container.attached:${note.id}`,
+        `collection.added:${ACTIVITY.id}`,
+        `remote.stored:${ACTIVITY.id}`,
+        `webacl.created:${ACTIVITY.id}`,
+        `container.attached:${ACTIVITY.id}`
+      ]);
+    } finally {
+      await broker.stop();
+    }
+  });
+
+  test('storeAndLinkMany writes nothing when any item is already stored', async () => {
+    const { broker, calls, events } = startBroker({ exists: { storedResources: ['i1_resource'] } });
+    await broker.start();
+    try {
+      const note = { ...ACTIVITY, id: 'https://pod.example/alice/data/notes/1', type: 'Note' };
+      const result = await broker.call(
+        'apdm.local-write.storeAndLinkMany',
+        {
+          webId: BOB,
+          dataset: 'bob',
+          items: [
+            { resource: note, containerUris: ['https://pod.example/bob/data/as/note'] },
+            { resource: ACTIVITY, collectionUris: [INBOX], containerUris: [CONTAINER] }
+          ]
+        },
+        { meta: { dataset: 'bob' } }
+      );
+      expect(result).toEqual({ handled: false, reason: 'already-stored' });
+      expect(calls.filter(([name]) => name === 'update')).toHaveLength(0);
+      expect(events).toHaveLength(0);
+    } finally {
+      await broker.stop();
+    }
+  });
+
+  test('merge registry: outbox registers the activity, skips merged recipients and clears it', () => {
+    const outbox = patch.patchOutbox(upstreamOutboxForMerge()).source;
+    expect(outbox).toContain("Symbol.for('semapps-atproto.apdm.merged-local-delivery')");
+    expect(outbox).toContain('if (apdmMergeEntry && apdmMergeEntry.delivered.has(recipientUri)) {');
+    expect(outbox).toContain('if (apdmMergeEntry) globalThis[apdmMergeRegistryKey].delete(activity.id);');
   });
 
   test('the N-Quads of one resource are computed once for all followers', async () => {
@@ -243,7 +337,10 @@ describe('combined local write patch', () => {
     fs
       .readFileSync(OUTBOX, 'utf8')
       .replace(patch.AFTER, () => patch.BEFORE)
-      .replace(patch.ACCOUNT_AFTER, () => patch.ACCOUNT_BEFORE);
+      .replace(patch.ACCOUNT_AFTER, () => patch.ACCOUNT_BEFORE)
+      .replace(patch.MERGE_EDITS[0][1], () => patch.MERGE_EDITS[0][0])
+      .replace(patch.MERGE_EDITS[1][1], () => patch.MERGE_EDITS[1][0])
+      .replace(patch.MERGE_EDITS[2][1], () => patch.MERGE_EDITS[2][0]);
   const CACHE = path.join(path.dirname(require.resolve('@semapps/ldp/package.json')), 'services', 'cache', 'index.js');
 
   test('LDP cache patch is exact and idempotent', () => {

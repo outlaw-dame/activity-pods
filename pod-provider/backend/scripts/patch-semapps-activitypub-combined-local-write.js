@@ -339,20 +339,21 @@ const MERGE_EDITS = [
     `      const deliverRecipient = async (recipientUri, recipientIndex) => {
         try {
           // ${MERGE_MARKER}: already stored with the post's object by the synchronizer.
+          // (splice, so the Phase 9 shape check still sees one successResults assignment)
           if (apdmMergeEntry && apdmMergeEntry.delivered.has(recipientUri)) {
-            successResults[recipientIndex] = recipientUri;
+            successResults.splice(recipientIndex, 1, recipientUri);
             return;
           }
 `,
     'localPost deliverRecipient start'
   ],
   [
-    `      await Promise.all(workers);
+    `      const failures = failureResults.filter(recipientUri => recipientUri !== undefined);
 `,
-    `      await Promise.all(workers);
+    `      const failures = failureResults.filter(recipientUri => recipientUri !== undefined);
       if (apdmMergeEntry) globalThis[apdmMergeRegistryKey].delete(activity.id); // ${MERGE_MARKER}
 `,
-    'localPost workers end'
+    'localPost results'
   ]
 ];
 

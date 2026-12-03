@@ -8,6 +8,9 @@ const ContentWarningMiddleware = require('./middlewares/content-warning');
 const LinkPreviewMiddleware = require('./middlewares/link-preview');
 const LongFormTextMiddleware = require('./middlewares/long-form-text');
 const MediaAttachmentsMiddleware = require('./middlewares/media-attachments');
+const MediaAudienceMiddleware = require('./middlewares/media-audience');
+const MediaFileAccessMiddleware = require('./middlewares/media-file-access');
+const RemoteMediaProxyMiddleware = require('./middlewares/remote-media-proxy');
 const PollsMiddleware = require('./middlewares/polls');
 const ReplyPoliciesMiddleware = require('./middlewares/reply-policies');
 const SearchConsentMiddleware = require('./middlewares/search-consent');
@@ -90,6 +93,9 @@ function createPodCellMiddlewares() {
     HashtagNormalizationMiddleware(),
     LinkPreviewMiddleware(),
     MediaAttachmentsMiddleware(),
+    MediaAudienceMiddleware({ baseUrl: CONFIG.BASE_URL }),
+    MediaFileAccessMiddleware({ baseUrl: CONFIG.BASE_URL }),
+    RemoteMediaProxyMiddleware({ baseUrl: CONFIG.BASE_URL }),
     SearchConsentMiddleware(),
     TrustEvaluatorMiddleware(),
     AppControlMiddleware({ baseUrl: CONFIG.BASE_URL })

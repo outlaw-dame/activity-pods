@@ -1,0 +1,33 @@
+'use strict';
+
+/**
+ * Settings for non-public media. Read from the environment so the media
+ * pipeline sidecar and the pod can share MEDIA_URL_SIGNING_SECRET.
+ *
+ * POD_UPLOADS_PUBLIC_BY_DEFAULT=true      old behaviour: every upload is world-readable
+ * MEDIA_URL_SIGNING_SECRET                shared with the sidecar; enables signed private CDN links
+ * POD_MEDIA_SIGNED_URL_TTL_SECONDS=600    lifetime of a private CDN link issued after the access check
+ * POD_MEDIA_CAPABILITY_SECRET             pod-only; enables expiring links in followers-only posts
+ * POD_MEDIA_FEDERATION_LINK_TTL_SECONDS   lifetime of those links (default 30 days; 0 turns them off)
+ * POD_MEDIA_CAPABILITY_MAX_TTL_SECONDS    longest capability the pod accepts (default 90 days)
+ * POD_MEDIA_PRIVATE_MAX_CACHE_SECONDS=3600 browser cache cap for non-public files
+ */
+
+const DAY = 24 * 60 * 60;
+
+const parsePositiveInt = (value, fallback) => {
+  const parsed = Number.parseInt(String(value ?? ''), 10);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
+};
+
+const readMediaPrivacySettings = (env = process.env) => ({
+  uploadsPublicByDefault: String(env.POD_UPLOADS_PUBLIC_BY_DEFAULT || '').toLowerCase() === 'true',
+  mediaUrlSigningSecret: env.MEDIA_URL_SIGNING_SECRET || '',
+  signedUrlTtlSeconds: Math.max(30, parsePositiveInt(env.POD_MEDIA_SIGNED_URL_TTL_SECONDS, 600)),
+  capabilitySecret: env.POD_MEDIA_CAPABILITY_SECRET || '',
+  federationLinkTtlSeconds: parsePositiveInt(env.POD_MEDIA_FEDERATION_LINK_TTL_SECONDS, 30 * DAY),
+  capabilityMaxTtlSeconds: parsePositiveInt(env.POD_MEDIA_CAPABILITY_MAX_TTL_SECONDS, 90 * DAY),
+  privateMaxCacheSeconds: parsePositiveInt(env.POD_MEDIA_PRIVATE_MAX_CACHE_SECONDS, 3600)
+});
+
+module.exports = { readMediaPrivacySettings };

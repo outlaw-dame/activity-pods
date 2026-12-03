@@ -1,0 +1,136 @@
+'use strict';
+
+/**
+ * MediaFileAccessMiddleware
+ *
+ * Wraps the LDP GET of a pod file's bytes (semapps:File, non-RDF accept):
+ *
+ * 1. `?cap=<exp>.<sig>` capability links (see MediaAudienceMiddleware) are
+ *    honoured while valid, so servers that fetch media without signing in can
+ *    read a followers-only post's media they were sent. An invalid or expired
+ *    capability is ignored, and the normal access check applies.
+ * 2. When the media pipeline holds the file in its private tier, an authorised
+ *    reader is redirected to a short-lived signed CDN link
+ *    (POD_MEDIA_SIGNED_URL_TTL_SECONDS) instead of being served from the pod.
+ * 3. Files that are not publicly readable are no longer sent with
+ *    `Cache-Control: public, max-age=31536000`, which let shared caches keep
+ *    and re-serve them to anyone; they get `private` with a short max-age.
+ *
+ * Unauthorised requests fall through to SemApps unchanged, so status codes
+ * (401/403/404) stay as they were.
+ */
+
+const urlJoin = require('url-join');
+const { readMediaPrivacySettings } = require('../utils/media-privacy-settings');
+const {
+  alignedExpiry,
+  hasUsableSecret,
+  isPrivateMediaUrl,
+  signPrivateMediaUrl,
+  verifyFileCapability
+} = require('../utils/media-signing');
+
+const SEMAPPS_FILE_TYPE = 'http://semapps.org/ns/core#File';
+const RDF_ACCEPTS = new Set(['application/ld+json', 'text/turtle']);
+
+const toArray = value => (value === undefined || value === null ? [] : Array.isArray(value) ? value : [value]);
+
+const firstString = value => toArray(value).find(item => typeof item === 'string');
+
+const MediaFileAccessMiddleware = ({ baseUrl, settings: settingsOverride } = {}) => ({
+  name: 'MediaFileAccessMiddleware',
+  localAction(next, action) {
+    if (action.name !== 'ldp.api.get') return next;
+
+    return async ctx => {
+      const { username, slugParts } = ctx.params || {};
+      if (!username || !slugParts) return next(ctx);
+      if (RDF_ACCEPTS.has(ctx.meta?.originalHeaders?.accept)) return next(ctx);
+
+      const resourceUri = urlJoin(baseUrl, username, ...toArray(slugParts));
+      let types;
+      try {
+        types = toArray(await ctx.call('ldp.resource.getTypes', { resourceUri }));
+      } catch {
+        return next(ctx);
+      }
+      if (!types.includes(SEMAPPS_FILE_TYPE)) return next(ctx);
+
+      const settings = settingsOverride || readMediaPrivacySettings();
+      const nowSeconds = Math.floor(Date.now() / 1000);
+      const callerWebId = ctx.meta.webId || 'anon';
+
+      let capability = null;
+      if (typeof ctx.params.cap === 'string') {
+        const verdict = verifyFileCapability(resourceUri, ctx.params.cap, {
+          secret: settings.capabilitySecret,
+          nowSeconds,
+          maxTtlSeconds: settings.capabilityMaxTtlSeconds
+        });
+        if (verdict.ok) capability = verdict;
+      }
+
+      let file;
+      try {
+        file = await ctx.call('ldp.resource.get', {
+          resourceUri,
+          accept: 'application/ld+json',
+          webId: capability ? 'system' : callerWebId
+        });
+      } catch {
+        // Not readable by this caller (or gone): let SemApps answer as before.
+        return next(ctx);
+      }
+
+      let isPublic = false;
+      try {
+        isPublic = Boolean(await ctx.call('webacl.resource.isPublic', { resourceUri }));
+      } catch {
+        isPublic = false;
+      }
+
+      const headers = (ctx.meta.$responseHeaders = ctx.meta.$responseHeaders || {});
+      const linkLifetime = capability
+        ? Math.min(settings.signedUrlTtlSeconds, capability.exp - nowSeconds)
+        : settings.signedUrlTtlSeconds;
+
+      const deliveryUrl = firstString(file?.url);
+      if (deliveryUrl && isPrivateMediaUrl(deliveryUrl) && hasUsableSecret(settings.mediaUrlSigningSecret)) {
+        const exp = alignedExpiry(nowSeconds, Math.max(1, linkLifetime), Math.min(300, Math.max(1, linkLifetime)));
+        ctx.meta.$statusCode = 302;
+        ctx.meta.$location = signPrivateMediaUrl(deliveryUrl, { secret: settings.mediaUrlSigningSecret, exp });
+        Object.assign(headers, {
+          'Cache-Control': 'private, no-store',
+          'Referrer-Policy': 'no-referrer',
+          'Content-Length': 0
+        });
+        return undefined;
+      }
+
+      let result;
+      if (capability) {
+        const previous = ctx.meta.webId;
+        ctx.meta.webId = 'system';
+        try {
+          result = await next(ctx);
+        } finally {
+          ctx.meta.webId = previous;
+        }
+      } else {
+        result = await next(ctx);
+      }
+
+      if (!isPublic) {
+        const outgoing = (ctx.meta.$responseHeaders = ctx.meta.$responseHeaders || {});
+        const maxAge = Math.max(0, Math.min(settings.privateMaxCacheSeconds, capability ? capability.exp - nowSeconds : settings.privateMaxCacheSeconds));
+        outgoing['Cache-Control'] = `private, max-age=${maxAge}`;
+        outgoing.Vary = 'Accept, Authorization, Signature';
+        if (capability) outgoing['Referrer-Policy'] = 'no-referrer';
+      }
+
+      return result;
+    };
+  }
+});
+
+module.exports = MediaFileAccessMiddleware;

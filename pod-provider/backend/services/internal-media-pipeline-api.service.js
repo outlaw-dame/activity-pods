@@ -533,8 +533,18 @@ module.exports = {
 
       this.ensureMediaPipelineContext(next);
 
-      next.url = preferredUrl;
-      next.mediaType = preferredMimeType;
+      // Public wins: once a public post has promoted this file, a late private
+      // result (from the upload-time ingest) must not swap the public CDN URL
+      // back for a private one.
+      const incomingVisibility = asset.visibility === 'private' ? 'private' : 'public';
+      const currentVisibility = existing?.['apods:mediaPipelineVisibility'] || existing?.mediaPipelineVisibility;
+      const keepCurrentDelivery = currentVisibility === 'public' && incomingVisibility === 'private';
+
+      if (!keepCurrentDelivery) {
+        next.url = preferredUrl;
+        next.mediaType = preferredMimeType;
+        next['apods:mediaPipelineVisibility'] = incomingVisibility;
+      }
 
       if (!next.name && typeof asset.alt === 'string' && asset.alt.trim()) {
         next.name = asset.alt.trim();

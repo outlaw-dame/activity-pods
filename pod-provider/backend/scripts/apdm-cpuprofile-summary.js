@@ -62,7 +62,36 @@ function summarize(profile, topN = 40) {
       .sort((a, b) => b[1] - a[1])
       .slice(0, topN)
       .map(([key, micros]) => ({ key, ms: Math.round(micros / 1000), pct: Number(((micros / total) * 100).toFixed(2)) }));
-  return { totalMs: Math.round(total / 1000), packages: rank(byPackage), functions: rank(byFunction) };
+  // For the heaviest functions, attribute their self time to the nearest ancestor frames
+  // outside node internals, so time spent in e.g. socket/stream writes is traced to the
+  // library or app code that caused it.
+  const parent = new Map();
+  for (const node of profile.nodes) for (const child of node.children || []) parent.set(child, node.id);
+  const keyOfNode = node => `${node.callFrame.functionName || '(anonymous)'} ${location(node.callFrame.url, node.callFrame.lineNumber)}`;
+  const isLibraryFrame = node => {
+    const pkg = packageOf(node.callFrame.url);
+    return pkg !== 'node:internal' && pkg !== '(native/idle)' && pkg !== 'other';
+  };
+  const topKeys = new Set(rank(byFunction).slice(0, 8).map(item => item.key));
+  const callers = new Map();
+  for (const [id, micros] of selfMicros) {
+    const node = nodes.get(id);
+    if (!node || !topKeys.has(keyOfNode(node))) continue;
+    const chain = [];
+    let current = parent.get(id);
+    while (current !== undefined && chain.length < 3) {
+      const ancestor = nodes.get(current);
+      if (!ancestor) break;
+      if (isLibraryFrame(ancestor)) chain.push(`${packageOf(ancestor.callFrame.url)}:${keyOfNode(ancestor)}`);
+      current = parent.get(current);
+    }
+    const byCaller = callers.get(keyOfNode(node)) || new Map();
+    const callerKey = chain.join(' <- ') || '(no library frame)';
+    byCaller.set(callerKey, (byCaller.get(callerKey) || 0) + micros);
+    callers.set(keyOfNode(node), byCaller);
+  }
+  const callerSummary = [...callers.entries()].map(([key, map]) => ({ key, callers: rank(map).slice(0, 6) }));
+  return { totalMs: Math.round(total / 1000), packages: rank(byPackage), functions: rank(byFunction), callers: callerSummary };
 }
 
 if (require.main === module) {
@@ -73,6 +102,11 @@ if (require.main === module) {
   for (const item of result.packages) console.log(`${String(item.pct).padStart(6)}%  ${String(item.ms).padStart(7)} ms  ${item.key}`);
   console.log('--- self time by function ---');
   for (const item of result.functions) console.log(`${String(item.pct).padStart(6)}%  ${String(item.ms).padStart(7)} ms  ${item.key}`);
+  console.log('--- callers of the heaviest functions (nearest library/app frames) ---');
+  for (const entry of result.callers) {
+    console.log(`# ${entry.key}`);
+    for (const item of entry.callers) console.log(`    ${String(item.ms).padStart(7)} ms  ${item.key}`);
+  }
 }
 
 module.exports = { summarize, packageOf };

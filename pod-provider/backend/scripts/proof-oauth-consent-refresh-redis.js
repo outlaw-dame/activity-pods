@@ -92,7 +92,7 @@ async function main(){
   assert.equal(await c.ping(),'PONG');
  }));
  const info=String(await one.info('server'));
- assert.match(info,/redis_version:8\.2\./u,'Require real Redis 8.2');
+ assert.match(info,/(?:valkey_version:9\.|redis_version:8\.2\.)/u,'Require real Valkey 9.x or Redis 8.2');
  const {privateKey,publicKey}=await generateKeyPair('ES256');
  const privateJwk=await exportJWK(privateKey),publicJwk=await exportJWK(publicKey);
  privateJwk.alg='ES256';publicJwk.alg='ES256';

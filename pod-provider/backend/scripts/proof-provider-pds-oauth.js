@@ -45,8 +45,9 @@ async function main(){
  try{
    await redis.connect();
    assert.equal(await redis.ping(),'PONG');
-   const version=String((await redis.info('server')).match(/redis_version:([^\r\n]+)/u)?.[1]||'');
-   assert(version.startsWith('8.2.'),'Require real Redis 8.2 GETDEL/SET NX semantics');
+   // Valkey reports redis_version:7.2.4 for compatibility; its real version is valkey_version.
+   const serverInfo=String(await redis.info('server'));
+   assert(/(?:valkey_version:9\.|redis_version:8\.2\.)/u.test(serverInfo),'Require real Valkey 9.x or Redis 8.2 GETDEL/SET NX semantics');
    const namespace='paper:pds:oauth:proof:'+crypto.randomBytes(10).toString('hex');
    const dpopState={
      redis,

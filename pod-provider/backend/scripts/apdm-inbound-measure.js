@@ -52,7 +52,9 @@ function inboundActivity(recipientCount, sample) {
       id: `${REMOTE}/notes/${key}`,
       type: 'Note',
       attributedTo: ACTOR,
-      content: `Inbound fan-out benchmark ${key}`,
+      content: `Inbound fan-out benchmark ${key} #apdmbench`,
+      // A hashtag gives the object a blank node, like most real posts.
+      tag: [{ type: 'Hashtag', name: '#apdmbench', href: `${REMOTE}/tags/apdmbench` }],
       published,
       to: [PUBLIC],
       cc: [`${ACTOR}/followers`]

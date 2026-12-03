@@ -394,7 +394,13 @@ async function postMeasuredActivity(broker, manifest, recipients, label, followe
       type: 'Create',
       actor: manifest.sender.webId,
       ...addressing,
-      object: { type: 'Note', content: `APDM Phase 8 local fan-out measurement ${label}` }
+      // A hashtag gives the post a blank node, like most real posts (tags, mentions, attachments), so the
+      // stored-data check covers writes that carry blank nodes.
+      object: {
+        type: 'Note',
+        content: `APDM Phase 8 local fan-out measurement ${label} #apdmbench`,
+        tag: [{ type: 'Hashtag', name: '#apdmbench' }]
+      }
     },
     {
       meta: { webId: manifest.sender.webId, dataset: manifest.sender.username },

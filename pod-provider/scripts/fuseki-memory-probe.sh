@@ -33,21 +33,26 @@ java_major() {
   esac
 }
 
-# Runs jcmd against the Fuseki JVM; prints nothing and fails when jcmd cannot attach.
-run_jcmd() {
-  local pid cid major
+# Runs a JDK tool (jcmd, jstat) against the Fuseki JVM; prints nothing and fails when it cannot attach.
+# Inside the Fuseki container first; otherwise from a JDK sidecar that shares the container's process
+# namespace and its /tmp volume (where the JVM's attach socket and perf data live), as the same user.
+jdk_tool() {
+  local tool="$1"; shift
+  local pid cid major uid
   pid=$(in_fuseki "${FIND_JAVA}" 2>/dev/null || true)
   [ -n "${pid}" ] || return 1
-  if in_fuseki "command -v jcmd >/dev/null 2>&1" 2>/dev/null; then
-    ${COMPOSE} exec -T "${SERVICE}" jcmd "${pid}" "$@" 2>/dev/null && return 0
+  if in_fuseki "command -v ${tool} >/dev/null 2>&1" 2>/dev/null; then
+    ${COMPOSE} exec -T "${SERVICE}" "${tool}" "$@" 2>/dev/null && return 0
   fi
   cid=$(${COMPOSE} ps -q "${SERVICE}")
   major="${FUSEKI_JAVA_MAJOR:-}"
   [ -n "${cid}" ] && [ -n "${major}" ] || return 1
-  local uid
   uid=$(in_fuseki "awk '/^Uid:/{print \$2}' /proc/${pid}/status")
-  docker run --rm --pid="container:${cid}" --user "${uid}" "eclipse-temurin:${major}-jdk" jcmd "${pid}" "$@" 2>/dev/null
+  docker run --rm --pid="container:${cid}" --volumes-from "${cid}" --user "${uid}" \
+    --entrypoint "${tool}" "eclipse-temurin:${major}-jdk" "$@" 2>/dev/null
 }
+
+java_pid() { in_fuseki "${FIND_JAVA}" 2>/dev/null; }
 
 snapshot() {
   local label="$1"
@@ -66,28 +71,32 @@ snapshot() {
     echo \"rss=\$(kb VmRSS) rss_anon=\$(kb RssAnon) rss_file=\$(kb RssFile) rss_shmem=\$(kb RssShmem) swap=\$(kb VmSwap)\" \
       \"threads=\$(awk '/^Threads:/{print \$2}' /proc/\$pid/status) fds=\$(ls /proc/\$pid/fd | wc -l) maps=\$(wc -l < /proc/\$pid/maps)\" \
       \"cg_current=\$((cur/1048576)) cg_peak=\$((peak/1048576)) cg_anon=\$(st anon) cg_file=\$(st file) cg_active_file=\$(st active_file) cg_inactive_file=\$(st inactive_file) cg_file_mapped=\$(st file_mapped) cg_kernel=\$(st kernel) cg_slab=\$(st slab)\" \
-      \"datasets=\${dbs} disk_mb=\${disk}\"
+      \"datasets=\${dbs} disk_mb=\${disk} jvm_flags=\$(tr '\\0' '\\n' < /proc/\$pid/cmdline | grep -E '^-Xmx|NativeMemoryTracking' | tr '\\n' ',')\"
   " 2>/dev/null || echo 'unavailable=1')
   echo "MEM label=${label} t=$(date -u +%T) ${line}"
   # Heap after the most recent collection, from the GC log (works without jcmd).
   local last_gc
-  last_gc=$(in_fuseki "grep -E 'GC\\(|Pause|Full GC' '${GC_LOG}' 2>/dev/null | tail -1" 2>/dev/null || true)
+  last_gc=$(in_fuseki "grep -E '\\[(Full )?GC|GC\\(|Pause' '${GC_LOG}' 2>/dev/null | tail -1" 2>/dev/null || true)
   [ -n "${last_gc}" ] && echo "MEM-GC label=${label} ${last_gc}"
   # Light mode (frequent sampling during a run) skips the JVM's own view, which costs a jcmd attach.
   [ "${FUSEKI_PROBE_LIGHT:-}" = 1 ] && return 0
-  local heap
-  if heap=$(run_jcmd GC.heap_info); then
-    echo "${heap}" | grep -E 'total|used|Metaspace|class space' | sed "s/^/MEM-HEAP label=${label} /"
+  local pid heap
+  pid=$(java_pid || true)
+  if [ -n "${pid}" ] && heap=$(jdk_tool jstat -gc "${pid}"); then
+    # KiB columns: S0C S1C S0U S1U EC EU OC OU MC MU ... ; heap = survivors + eden + old.
+    echo "${heap}" | awk -v l="${label}" 'NR==1{for(i=1;i<=NF;i++)c[$i]=i} NR==2{
+      com=$c["S0C"]+$c["S1C"]+$c["EC"]+$c["OC"]; use=$c["S0U"]+$c["S1U"]+$c["EU"]+$c["OU"];
+      printf "MEM-HEAP label=%s heap_used_mb=%d heap_committed_mb=%d old_used_mb=%d metaspace_used_mb=%d metaspace_committed_mb=%d\n", l, use/1024, com/1024, $c["OU"]/1024, $c["MU"]/1024, $c["MC"]/1024}'
   fi
   local nmt
-  if nmt=$(run_jcmd VM.native_memory summary scale=MB); then
+  if [ -n "${pid}" ] && nmt=$(jdk_tool jcmd "${pid}" VM.native_memory summary scale=MB); then
     echo "${nmt}" | grep -E '^(Total|-)|committed=' | grep -E '^Total|^-' | sed "s/^/MEM-NMT label=${label} /"
   fi
 }
 
 case "${1:-}" in
   snapshot) snapshot "${2:?label required}" ;;
-  gc) run_jcmd GC.run >/dev/null && echo "MEM forced full GC" || echo "MEM no jcmd: GC not forced" ;;
+  gc) pid=$(java_pid || true); { [ -n "${pid}" ] && jdk_tool jcmd "${pid}" GC.run >/dev/null && echo "MEM forced full GC"; } || echo "MEM no jcmd: GC not forced" ;;
   java-major) java_major ;;
   *) echo "Usage: $0 snapshot <label> | gc | java-major" >&2; exit 2 ;;
 esac

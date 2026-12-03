@@ -146,7 +146,7 @@ jobs:
             local tdb_small=false
             if [[ "${variant}" == *-tdbsmall ]]; then tdb_small=true; variant_base="${variant%-tdbsmall}"; else variant_base="${variant}"; fi
             # Variant switches. Every variant starts from the identical snapshot.
-            export APDM_P10_DATASET_EXIST_MEMO_ENABLED=true APDM_SKIP_NOOP=false APDM_INDEXED_CACHE=false APDM_INBOX_SE=off APDM_SYNC_REUSE=false APDM_COMBINED=false APDM_BATCH_ACCOUNTS=false APDM_MERGE=false APDM_TAG_FIRST=false
+            export APDM_P10_DATASET_EXIST_MEMO_ENABLED=true APDM_SKIP_NOOP=false APDM_INDEXED_CACHE=false APDM_INBOX_SE=off APDM_SYNC_REUSE=false APDM_COMBINED=false APDM_BATCH_ACCOUNTS=false APDM_MERGE=false APDM_TAG_FIRST=false APDM_EXIST_CACHE=false
             case "${variant_base%-c[0-9]*}" in
               baseline) ;;                                     # post-Phase-10 profile (memo ON), as Phase 11
               memo-off) export APDM_P10_DATASET_EXIST_MEMO_ENABLED=false ;;  # current production default
@@ -161,6 +161,7 @@ jobs:
               combined-batch) export APDM_SKIP_NOOP=true APDM_INDEXED_CACHE=true APDM_INBOX_SE=match APDM_SYNC_REUSE=true APDM_COMBINED=true APDM_BATCH_ACCOUNTS=true ;;
               merged) export APDM_SKIP_NOOP=true APDM_INDEXED_CACHE=true APDM_INBOX_SE=match APDM_SYNC_REUSE=true APDM_COMBINED=true APDM_BATCH_ACCOUNTS=true APDM_MERGE=true ;;
               all) export APDM_SKIP_NOOP=true APDM_INDEXED_CACHE=true APDM_INBOX_SE=match APDM_SYNC_REUSE=true APDM_COMBINED=true APDM_BATCH_ACCOUNTS=true APDM_MERGE=true APDM_TAG_FIRST=true ;;
+              all-exist) export APDM_SKIP_NOOP=true APDM_INDEXED_CACHE=true APDM_INBOX_SE=match APDM_SYNC_REUSE=true APDM_COMBINED=true APDM_BATCH_ACCOUNTS=true APDM_MERGE=true APDM_TAG_FIRST=true APDM_EXIST_CACHE=true ;;
               *) echo "Unknown variant ${variant}" >&2; exit 1 ;;
             esac
             # Optional concurrency suffix, e.g. reduced-c16; the base name selects the switches above.
@@ -233,7 +234,7 @@ jobs:
           set -euo pipefail
           max=$(tr ' ' '\n' <<<"${COUNTS}" | sort -n | tail -1)
           for variant in ${CPU_VARIANTS}; do
-            export APDM_P10_DATASET_EXIST_MEMO_ENABLED=true APDM_SKIP_NOOP=false APDM_INDEXED_CACHE=false APDM_INBOX_SE=off APDM_SYNC_REUSE=false APDM_COMBINED=false APDM_BATCH_ACCOUNTS=false APDM_MERGE=false APDM_TAG_FIRST=false
+            export APDM_P10_DATASET_EXIST_MEMO_ENABLED=true APDM_SKIP_NOOP=false APDM_INDEXED_CACHE=false APDM_INBOX_SE=off APDM_SYNC_REUSE=false APDM_COMBINED=false APDM_BATCH_ACCOUNTS=false APDM_MERGE=false APDM_TAG_FIRST=false APDM_EXIST_CACHE=false
             case "${variant%-c[0-9]*}" in
               baseline) ;;
               memo-off) export APDM_P10_DATASET_EXIST_MEMO_ENABLED=false ;;
@@ -248,6 +249,7 @@ jobs:
               combined-batch) export APDM_SKIP_NOOP=true APDM_INDEXED_CACHE=true APDM_INBOX_SE=match APDM_SYNC_REUSE=true APDM_COMBINED=true APDM_BATCH_ACCOUNTS=true ;;
               merged) export APDM_SKIP_NOOP=true APDM_INDEXED_CACHE=true APDM_INBOX_SE=match APDM_SYNC_REUSE=true APDM_COMBINED=true APDM_BATCH_ACCOUNTS=true APDM_MERGE=true ;;
               all) export APDM_SKIP_NOOP=true APDM_INDEXED_CACHE=true APDM_INBOX_SE=match APDM_SYNC_REUSE=true APDM_COMBINED=true APDM_BATCH_ACCOUNTS=true APDM_MERGE=true APDM_TAG_FIRST=true ;;
+              all-exist) export APDM_SKIP_NOOP=true APDM_INDEXED_CACHE=true APDM_INBOX_SE=match APDM_SYNC_REUSE=true APDM_COMBINED=true APDM_BATCH_ACCOUNTS=true APDM_MERGE=true APDM_TAG_FIRST=true APDM_EXIST_CACHE=true ;;
               *) echo "Unknown variant ${variant}" >&2; exit 1 ;;
             esac
             if [ "${APDM_INBOX_SE}" = match ]; then export APDM_INBOX_SE="${APDM_P9_CONCURRENCY:-4}"; fi
@@ -386,12 +388,14 @@ jobs:
           printf 'services:\n  fuseki_test:\n    environment:\n      JVM_ARGS: "-Xmx%s"\n' "${HEAP}" > docker-compose-fuseki-mem.yml
           ${COMPOSE} pull -q fuseki_test || true
           major=$(${PROBE} java-major)
+          sudo rm -rf data/fuseki_test
           echo "Fuseki image Java major version: ${major}"
           [[ "${major}" =~ ^[0-9]+$ ]] || { echo 'Cannot read the Fuseki Java version' >&2; exit 1; }
           if (( major >= 9 )); then gc='-Xlog:gc:file=/fuseki/gc.log:uptime'; else gc='-XX:+PrintGCDetails -XX:+PrintGCTimeStamps -Xloggc:/fuseki/gc.log'; fi
           # GC logging in JAVA_TOOL_OPTIONS, which every JVM reads; heap and Native Memory Tracking on the
           # command line (NMT is only set up from there). The MEM lines show the command line actually used.
-          printf 'services:\n  fuseki_test:\n    environment:\n      JVM_ARGS: "-Xmx%s -XX:NativeMemoryTracking=summary -XX:+UnlockDiagnosticVMOptions -XX:+PrintNMTStatistics"\n      JAVA_TOOL_OPTIONS: "-Xmx%s %s"\n' "${HEAP}" "${HEAP}" "${gc}" > docker-compose-fuseki-mem.yml
+          # /tmp on a named volume, so a JDK sidecar can read the JVM's perf data (jstat) and attach (jcmd).
+          printf 'services:\n  fuseki_test:\n    volumes:\n      - fuseki_tmp:/tmp\n    environment:\n      JVM_ARGS: "-Xmx%s -XX:NativeMemoryTracking=summary -XX:+UnlockDiagnosticVMOptions -XX:+PrintNMTStatistics"\n      JAVA_TOOL_OPTIONS: "-Xmx%s %s"\nvolumes:\n  fuseki_tmp: {}\n' "${HEAP}" "${HEAP}" "${gc}" > docker-compose-fuseki-mem.yml
           cat docker-compose-fuseki-mem.yml
           echo "FUSEKI_JAVA_MAJOR=${major}" >> "${GITHUB_ENV}"
           docker pull -q "eclipse-temurin:${major}-jdk" || echo 'No JDK sidecar image; heap comes from the GC log only'
@@ -410,7 +414,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          rm -rf measurements data/fuseki_test data/redis_test results
+          sudo rm -rf measurements data/fuseki_test data/redis_test results
           mkdir -p measurements data/fuseki_test data/redis_test results
           sampler_pid=''
           start_sampler() { ( while true; do FUSEKI_PROBE_LIGHT=1 ${PROBE} snapshot "$1" || true; sleep "$2"; done ) & sampler_pid=$!; }
@@ -510,7 +514,7 @@ jobs:
         run: |
           echo "Memory lines are in the step above (MEM, MEM-GC, MEM-HEAP, MEM-NMT, NMT AT EXIT, POD SIZE, FANOUT)."
           ls -la results 2>/dev/null || true
-          for f in results/gc-*.log; do [ -f "$f" ] && { echo "=== $f (last 5) ==="; tail -5 "$f"; }; done
+          for f in results/gc-*.log; do [ -f "$f" ] && { echo "=== $f (last 5) ==="; tail -5 "$f"; }; done; true
 
   memory-synthetic:
     name: memory, synthetic datasets (${{ matrix.layout }}, ${{ matrix.caches }} caches)
@@ -546,10 +550,12 @@ jobs:
           printf 'services:\n  fuseki_test:\n    environment:\n      JVM_ARGS: "-Xmx%s"\n' "${HEAP}" > docker-compose-fuseki-mem.yml
           ${COMPOSE} pull -q fuseki_test || true
           major=$(${PROBE} java-major)
+          sudo rm -rf data/fuseki_test
           echo "Fuseki image Java major version: ${major}"
           [[ "${major}" =~ ^[0-9]+$ ]] || { echo 'Cannot read the Fuseki Java version' >&2; exit 1; }
           if (( major >= 9 )); then gc='-Xlog:gc:file=/fuseki/gc.log:uptime'; else gc='-XX:+PrintGCDetails -XX:+PrintGCTimeStamps -Xloggc:/fuseki/gc.log'; fi
-          printf 'services:\n  fuseki_test:\n    environment:\n      JVM_ARGS: "-Xmx%s -XX:NativeMemoryTracking=summary -XX:+UnlockDiagnosticVMOptions -XX:+PrintNMTStatistics"\n      JAVA_TOOL_OPTIONS: "-Xmx%s %s"\n' "${HEAP}" "${HEAP}" "${gc}" > docker-compose-fuseki-mem.yml
+          # /tmp on a named volume, so a JDK sidecar can read the JVM's perf data (jstat) and attach (jcmd).
+          printf 'services:\n  fuseki_test:\n    volumes:\n      - fuseki_tmp:/tmp\n    environment:\n      JVM_ARGS: "-Xmx%s -XX:NativeMemoryTracking=summary -XX:+UnlockDiagnosticVMOptions -XX:+PrintNMTStatistics"\n      JAVA_TOOL_OPTIONS: "-Xmx%s %s"\nvolumes:\n  fuseki_tmp: {}\n' "${HEAP}" "${HEAP}" "${gc}" > docker-compose-fuseki-mem.yml
           echo "FUSEKI_JAVA_MAJOR=${major}" >> "${GITHUB_ENV}"
           docker pull -q "eclipse-temurin:${major}-jdk" || echo 'No JDK sidecar image; heap comes from the GC log only'
 
@@ -557,7 +563,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          rm -rf data/fuseki_test results && mkdir -p data/fuseki_test results
+          sudo rm -rf data/fuseki_test results && mkdir -p data/fuseki_test results
           F=http://localhost:3040
           wait_fuseki() { for attempt in $(seq 1 120); do curl -sS --max-time 2 "${F}/$/ping" >/dev/null 2>&1 && return 0; sleep 1; done; echo 'Fuseki not reachable' >&2; exit 1; }
           # One Pod's worth of generated data: TRIPLES triples, most in the default graph and some in the

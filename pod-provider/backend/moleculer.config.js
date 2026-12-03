@@ -23,6 +23,7 @@ const AdspRootEntryEvidenceMiddleware = require('./middlewares/adsp-root-entry-e
 const AdspLocalOntologyRegistrationMiddleware = require('./middlewares/adsp-local-ontology-registration');
 const { createPhase8Tier1Instrumentation } = require('./lib/apdm-phase8-tier1-instrumentation');
 const { createPhase11QueryAttribution } = require('./lib/apdm-phase11-query-attribution');
+const { createFanoutCallPathProfile } = require('./lib/apdm-fanout-call-path-profile');
 const CONFIG = require('./config/config');
 const errorHandler = require('./config/errorHandler');
 const {
@@ -66,6 +67,17 @@ function createPodCellMiddlewares() {
     caseLabel: CONFIG.APDM_PHASE8_CASE_LABEL,
     maxKeys: CONFIG.APDM_PHASE11_QUERY_ATTRIBUTION_MAX_KEYS,
     maxContexts: CONFIG.APDM_PHASE11_QUERY_ATTRIBUTION_MAX_CONTEXTS
+  });
+
+  // Measurement-only local fan-out call-path profile (default OFF). Records the
+  // full action path for every nested call of one outbox post, so per-recipient
+  // cost can be attributed to individual local-delivery steps.
+  const fanoutCallPathProfile = createFanoutCallPathProfile({
+    enabled: CONFIG.APDM_FANOUT_CALL_PATH_PROFILE_ENABLED,
+    outputPath: CONFIG.APDM_FANOUT_CALL_PATH_PROFILE_OUTPUT,
+    recipientCount: CONFIG.APDM_PHASE8_RECIPIENT_COUNT,
+    caseLabel: CONFIG.APDM_PHASE8_CASE_LABEL,
+    variant: CONFIG.APDM_FANOUT_CALL_PATH_PROFILE_VARIANT
   });
 
   // In a replicated Pod cell, SemApps' ontology registry is broker-local
@@ -114,6 +126,7 @@ function createPodCellMiddlewares() {
   // Phase 11 can safely chain its local-delivery observer in benchmark runs.
   if (phase8Instrumentation.middleware) middlewares.push(phase8Instrumentation.middleware);
   if (phase11QueryAttribution.middleware) middlewares.push(phase11QueryAttribution.middleware);
+  if (fanoutCallPathProfile.middleware) middlewares.push(fanoutCallPathProfile.middleware);
   return middlewares;
 }
 

@@ -1,0 +1,170 @@
+name: APDM local fan-out profile
+
+# Measurement-only. Profiles where per-recipient local-delivery cost goes and
+# compares variants on one runner from one provisioned snapshot. Produces no
+# promotion evidence by itself and changes no production default.
+
+on:
+  workflow_dispatch:
+    inputs:
+      counts:
+        description: Space-separated recipient counts (subset of 1 10 100 200 1000)
+        required: false
+        default: '1 10 100 1000'
+      samples:
+        description: Measured samples per recipient count
+        required: false
+        default: '3'
+      warmups:
+        description: Warmup roots per recipient count
+        required: false
+        default: '1'
+      variants:
+        description: Space-separated variants (see run_variant in this file)
+        required: false
+        default: 'baseline'
+  push:
+    branches:
+      - claude/project-thread-3zaqv6
+    paths:
+      - '.github/workflows/apdm-fanout-profile.yml'
+      - 'pod-provider/docker-compose-fanout-profile.yml'
+      - 'pod-provider/backend/lib/apdm-fanout-call-path-profile.js'
+      - 'pod-provider/backend/scripts/apdm-fanout-profile-report.js'
+      - 'pod-provider/backend/scripts/patch-semapps-*.js'
+      - 'pod-provider/backend/middlewares/**'
+      - 'pod-provider/backend/services/core/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: apdm-fanout-profile-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  profile:
+    name: local fan-out profile
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    defaults:
+      run:
+        working-directory: pod-provider
+    env:
+      COUNTS: "${{ github.event.inputs.counts || '1 10 100 1000' }}"
+      APDM_P8_SAMPLES: "${{ github.event.inputs.samples || '3' }}"
+      APDM_P8_WARMUPS: "${{ github.event.inputs.warmups || '1' }}"
+      VARIANTS: "${{ github.event.inputs.variants || 'baseline memo-off' }}"
+      APDM_P8_PROVISION_CONCURRENCY: '4'
+      APDM_P9_CONCURRENCY: '4'
+      APDM_P11_ENABLED: 'false'
+      APDM_FANOUT_PROFILE_ENABLED: 'true'
+      COMPOSE: docker compose -f docker-compose-test.yml -f docker-compose-phase8.yml -f docker-compose-fanout-profile.yml
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Generate disposable cookie secret
+        run: echo "APDM_FANOUT_COOKIE_SECRET=$(openssl rand -hex 32)" >> "$GITHUB_ENV"
+
+      - name: Build benchmark backend image once
+        shell: bash
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            if ${COMPOSE} build backend; then exit 0; fi
+            [[ "${attempt}" -eq 3 ]] && { echo 'Backend image build failed after 3 attempts' >&2; exit 1; }
+            sleep $((attempt * 10))
+          done
+
+      - name: Provision one fixture snapshot
+        shell: bash
+        run: |
+          set -euo pipefail
+          max=$(tr ' ' '\n' <<<"${COUNTS}" | sort -n | tail -1)
+          rm -rf measurements data/fuseki_test data/redis_test snapshot
+          mkdir -p measurements data/fuseki_test data/redis_test snapshot
+          ${COMPOSE} up -d fuseki_test redis mailcatcher
+          FUSEKI_URL=http://localhost:3040 AUTH_DATASET=settings WAIT_SECONDS=90 ./scripts/fuseki-bootstrap.sh
+          APDM_P8_ENABLED=false APDM_P8_COUNT=0 APDM_FANOUT_PROFILE_ENABLED=false ${COMPOSE} up -d --no-deps backend
+          for attempt in $(seq 1 180); do curl -sS --max-time 2 http://localhost:3000/ >/dev/null 2>&1 && break; sleep 1; done
+          APDM_FANOUT_PROFILE_ENABLED=false ${COMPOSE} exec -T backend \
+            node scripts/apdm-phase8-real-measure.js provision /app/backend/measurements/apdm-p8-actors.json "${max}" \
+            2>&1 | tail -20
+          ${COMPOSE} stop backend fuseki_test redis
+          sudo cp -a data/fuseki_test snapshot/fuseki_test
+          sudo cp -a data/redis_test snapshot/redis_test
+          cp measurements/apdm-p8-actors.json snapshot/
+
+      - name: Measure variants
+        shell: bash
+        run: |
+          set -euo pipefail
+          run_variant() {
+            local variant="$1"
+            # Variant switches. Every variant starts from the identical snapshot.
+            export APDM_P10_DATASET_EXIST_MEMO_ENABLED=true
+            case "${variant}" in
+              baseline) ;;                                     # post-Phase-10 profile (memo ON), as Phase 11
+              memo-off) export APDM_P10_DATASET_EXIST_MEMO_ENABLED=false ;;  # current production default
+              *) echo "Unknown variant ${variant}" >&2; exit 1 ;;
+            esac
+            export APDM_FANOUT_VARIANT="${variant}"
+            ${COMPOSE} down -v || true
+            sudo rm -rf data/fuseki_test data/redis_test
+            sudo cp -a snapshot/fuseki_test data/fuseki_test
+            sudo cp -a snapshot/redis_test data/redis_test
+            mkdir -p "results/${variant}"
+            sudo cp snapshot/apdm-p8-actors.json measurements/apdm-p8-actors.json
+            ${COMPOSE} up -d fuseki_test redis mailcatcher
+            for attempt in $(seq 1 60); do curl -sS --max-time 2 http://localhost:3040/$/ping >/dev/null 2>&1 && break; sleep 1; done
+            for count in ${COUNTS}; do
+              export APDM_P8_ENABLED=true APDM_P8_COUNT="${count}"
+              rm -f "measurements/apdm-p8-${count}.jsonl" "measurements/apdm-fanout-${count}.jsonl"
+              ${COMPOSE} up -d --force-recreate --no-deps backend
+              ready=false
+              for attempt in $(seq 1 180); do curl -sS --max-time 2 http://localhost:3000/ >/dev/null 2>&1 && { ready=true; break; }; sleep 1; done
+              [[ "${ready}" == true ]] || { echo "Backend not reachable for ${variant} N=${count}" >&2; exit 1; }
+              ${COMPOSE} exec -T backend node scripts/apdm-phase8-warm-restart-ready.js
+              ${COMPOSE} exec -T backend \
+                node scripts/apdm-phase8-real-measure.js measure /app/backend/measurements/apdm-p8-actors.json "${count}"
+              cp "measurements/apdm-p8-${count}.jsonl" "results/${variant}/"
+              # The profiler finalizes asynchronously after local delivery; keep only measured request IDs in the report.
+              cp "measurements/apdm-fanout-${count}.jsonl" "results/${variant}/" || true
+            done
+          }
+          for variant in ${VARIANTS}; do run_variant "${variant}"; done
+
+      - name: Build report
+        shell: bash
+        run: |
+          set -euo pipefail
+          args=()
+          for variant in ${VARIANTS}; do args+=("${variant}=results/${variant}"); done
+          node backend/scripts/apdm-fanout-profile-report.js results/report.json results/report.md "${args[@]}"
+          cat results/report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload profile
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: apdm-fanout-profile-${{ github.run_id }}-${{ github.run_attempt }}
+          path: pod-provider/results/
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Show service logs on failure
+        if: failure()
+        run: ${COMPOSE} logs --no-color --tail=300 backend fuseki_test || true
+
+      - name: Stop stack
+        if: always()
+        run: |
+          ${COMPOSE} down -v || true
+          sudo rm -rf data/fuseki_test data/redis_test snapshot

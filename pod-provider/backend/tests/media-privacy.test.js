@@ -94,6 +94,7 @@ describe('exposure on the previous code', () => {
     const { ctx } = makeCtx(
       { username: 'alice', slugParts: ['data', 'semapps', 'file', 'photo.png'] },
       {
+        'ldp.registry.getByUri': () => ({ acceptedTypes: ['semapps:File'] }),
         'ldp.resource.getTypes': () => [FILE_TYPE],
         'ldp.resource.get': () => ({ id: FILE, url: FILE }),
         'webacl.resource.isPublic': () => false
@@ -280,6 +281,8 @@ describe('MediaFileAccessMiddleware', () => {
     const { ctx, calls } = makeCtx(
       params,
       {
+        'ldp.registry.getByUri': ({ containerUri }) =>
+          containerUri.endsWith('/data/semapps/file') ? { acceptedTypes: ['semapps:File'] } : { acceptedTypes: ['as:Note'] },
         'ldp.resource.getTypes': () => [FILE_TYPE],
         'ldp.resource.get': ({ webId: asWebId }) => {
           if (!readable && asWebId !== 'system') throw Object.assign(new Error('Forbidden'), { code: 403 });
@@ -361,6 +364,10 @@ describe('MediaFileAccessMiddleware', () => {
   test('RDF metadata requests and non-file resources pass straight through', async () => {
     const { calls } = await run({ webId: ALICE, accept: 'application/ld+json' });
     expect(calls).toHaveLength(0);
+
+    const note = await run({ webId: ALICE, params: { username: 'alice', slugParts: ['data', 'as', 'note', 'n1'] } });
+    expect(note.calls.map(c => c.action)).toEqual(['ldp.registry.getByUri']);
+    expect(note.nextCalled).toBe(true);
   });
 });
 

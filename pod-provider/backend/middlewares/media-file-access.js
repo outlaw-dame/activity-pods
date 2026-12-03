@@ -31,6 +31,7 @@ const {
 } = require('../utils/media-signing');
 
 const SEMAPPS_FILE_TYPE = 'http://semapps.org/ns/core#File';
+const FILE_TYPE_NAMES = new Set(['semapps:File', SEMAPPS_FILE_TYPE]);
 const RDF_ACCEPTS = new Set(['application/ld+json', 'text/turtle']);
 
 const toArray = value => (value === undefined || value === null ? [] : Array.isArray(value) ? value : [value]);
@@ -48,6 +49,19 @@ const MediaFileAccessMiddleware = ({ baseUrl, settings: settingsOverride } = {})
       if (RDF_ACCEPTS.has(ctx.meta?.originalHeaders?.accept)) return next(ctx);
 
       const resourceUri = urlJoin(baseUrl, username, ...toArray(slugParts));
+
+      // Cheap gate first: only resources whose parent container is registered
+      // for semapps:File get the extra checks below. The registry lookup by
+      // container URI is in memory; every other LDP GET pays nothing.
+      const containerUri = resourceUri.replace(/\/[^/]+\/?$/, '');
+      try {
+        const registration = await ctx.call('ldp.registry.getByUri', { containerUri });
+        const accepted = toArray(registration?.acceptedTypes);
+        if (!accepted.some(type => FILE_TYPE_NAMES.has(type))) return next(ctx);
+      } catch {
+        return next(ctx);
+      }
+
       let types;
       try {
         types = toArray(await ctx.call('ldp.resource.getTypes', { resourceUri }));

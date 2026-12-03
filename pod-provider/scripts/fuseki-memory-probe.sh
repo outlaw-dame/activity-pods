@@ -69,9 +69,9 @@ snapshot() {
     dbs=\$(ls -1 /fuseki/databases 2>/dev/null | wc -l)
     disk=\$(du -sm /fuseki/databases 2>/dev/null | awk '{print \$1}')
     echo \"rss=\$(kb VmRSS) rss_anon=\$(kb RssAnon) rss_file=\$(kb RssFile) rss_shmem=\$(kb RssShmem) swap=\$(kb VmSwap)\" \
-      \"threads=\$(awk '/^Threads:/{print \$2}' /proc/\$pid/status) fds=\$(ls /proc/\$pid/fd | wc -l) maps=\$(wc -l < /proc/\$pid/maps)\" \
+      \"threads=\$(awk '/^Threads:/{print \$2}' /proc/\$pid/status) fds=\$(ls /proc/\$pid/fd | wc -l) nofile_limit=\$(awk '/Max open files/{print \$4}' /proc/\$pid/limits) maps=\$(wc -l < /proc/\$pid/maps)\" \
       \"cg_current=\$((cur/1048576)) cg_peak=\$((peak/1048576)) cg_anon=\$(st anon) cg_file=\$(st file) cg_active_file=\$(st active_file) cg_inactive_file=\$(st inactive_file) cg_file_mapped=\$(st file_mapped) cg_kernel=\$(st kernel) cg_slab=\$(st slab)\" \
-      \"datasets=\${dbs} disk_mb=\${disk} jvm_flags=\$(tr '\\0' '\\n' < /proc/\$pid/cmdline | grep -E '^-Xmx|NativeMemoryTracking' | tr '\\n' ',')\"
+      \"datasets=\${dbs} disk_mb=\${disk} jvm_flags=\$(tr '\\0' '\\n' < /proc/\$pid/cmdline | grep -E '^-Xmx|NativeMemoryTracking|MaxDirectMemorySize|GC\$' | tr '\\n' ',')\"
   " 2>/dev/null || echo 'unavailable=1')
   echo "MEM label=${label} t=$(date -u +%T) ${line}"
   # Heap after the most recent collection, from the GC log (works without jcmd).

@@ -1,0 +1,224 @@
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const { ServiceBroker } = require('moleculer');
+
+const LocalWriteService = require('../services/apdm-local-write.service');
+const patch = require('../scripts/patch-semapps-activitypub-combined-local-write');
+
+const BASE = 'https://pod.example/';
+const ACTIVITY = {
+  '@context': 'https://www.w3.org/ns/activitystreams',
+  id: 'https://pod.example/alice/data/activities/1',
+  type: 'Create',
+  actor: 'https://pod.example/alice',
+  object: 'https://pod.example/alice/data/notes/1'
+};
+const BOB = 'https://pod.example/bob';
+const INBOX = 'https://pod.example/bob/inbox';
+const CONTAINER = 'https://pod.example/bob/data/as/activity';
+const ACL_GRAPH = 'http://semapps.org/webacl';
+
+function startBroker({ exists = {}, remote = true } = {}) {
+  const calls = [];
+  const events = [];
+  const broker = new ServiceBroker({ logger: false });
+  broker.createService({
+    name: 'ldp.remote',
+    actions: {
+      isRemote(ctx) {
+        calls.push(['isRemote', ctx.params]);
+        return ctx.params.resourceUri === ACTIVITY.id ? remote : false;
+      }
+    }
+  });
+  broker.createService({
+    name: 'triplestore',
+    actions: {
+      query(ctx) {
+        calls.push(['query', ctx.params]);
+        const flag = value => ({ termType: 'Literal', value: String(value) });
+        return [
+          {
+            resource: flag(exists.resource ?? false),
+            collection0: flag(exists.collection ?? true),
+            container0: flag(exists.container ?? true)
+          }
+        ];
+      },
+      update(ctx) {
+        calls.push(['update', ctx.params]);
+      }
+    }
+  });
+  broker.createService({
+    name: 'jsonld.parser',
+    actions: {
+      toRDF(ctx) {
+        calls.push(['toRDF', ctx.params]);
+        return `<${ctx.params.input.id}> <https://www.w3.org/ns/activitystreams#actor> <${ctx.params.input.actor}> .\n`;
+      }
+    }
+  });
+  broker.createService({ name: 'jsonld.context', actions: { get: () => 'https://www.w3.org/ns/activitystreams' } });
+  broker.createService({ name: 'webacl.resource', settings: { graphName: ACL_GRAPH, baseUrl: BASE } });
+  broker.createService({
+    name: 'listener',
+    events: {
+      'activitypub.collection.added': ctx => events.push(['collection.added', ctx.params]),
+      'ldp.remote.stored': ctx => events.push(['remote.stored', ctx.params]),
+      'webacl.resource.created': ctx => events.push(['webacl.created', ctx.params]),
+      'ldp.container.attached': ctx => events.push(['container.attached', ctx.params])
+    }
+  });
+  broker.createService(LocalWriteService);
+  return { broker, calls, events };
+}
+
+const store = (broker, extra = {}) =>
+  broker.call(
+    'apdm.local-write.storeAndLink',
+    { resource: ACTIVITY, webId: BOB, dataset: 'bob', collectionUris: [INBOX], containerUris: [CONTAINER], ...extra },
+    { meta: { dataset: 'bob' } }
+  );
+
+describe('apdm.local-write.storeAndLink', () => {
+  afterEach(() => {
+    delete process.env[patch.ENV];
+  });
+
+  test('a new activity costs one probe and one atomic update, with the upstream events in order', async () => {
+    const { broker, calls, events } = startBroker();
+    await broker.start();
+    try {
+      const result = await store(broker);
+      expect(result.handled).toBe(true);
+      expect(calls.filter(([name]) => name === 'query')).toHaveLength(1);
+      const updates = calls.filter(([name]) => name === 'update');
+      expect(updates).toHaveLength(1);
+      const { query, dataset, webId } = updates[0][1];
+      expect(dataset).toBe('bob');
+      expect(webId).toBe('system');
+      expect(query).toContain(`<${ACTIVITY.id}> <https://www.w3.org/ns/activitystreams#actor>`);
+      expect(query).toContain(
+        `INSERT DATA { <${INBOX}> <https://www.w3.org/ns/activitystreams#items> <${ACTIVITY.id}> }`
+      );
+      expect(query).toContain(`INSERT DATA { <${CONTAINER}> <http://www.w3.org/ns/ldp#contains> <${ACTIVITY.id}> }`);
+      expect(query).toContain(`GRAPH <${ACL_GRAPH}>`);
+      expect(query).toContain(
+        '<https://pod.example/_acl/alice/data/activities/1#Read> <http://www.w3.org/ns/auth/acl#agent> <https://pod.example/bob>.'
+      );
+      await new Promise(resolve => setTimeout(resolve, 10));
+      expect(events.map(([name]) => name)).toEqual([
+        'collection.added',
+        'remote.stored',
+        'webacl.created',
+        'container.attached'
+      ]);
+      expect(events[0][1]).toEqual({ collectionUri: INBOX, itemUri: ACTIVITY.id });
+      expect(events[1][1]).toMatchObject({
+        resourceUri: ACTIVITY.id,
+        dataset: 'bob',
+        mirrorGraph: false,
+        keepInSync: false,
+        webId: BOB
+      });
+      expect(events[2][1]).toEqual({ uri: ACTIVITY.id, created: true });
+      expect(events[3][1]).toEqual({ containerUri: CONTAINER, resourceUri: ACTIVITY.id, webId: BOB, dataset: 'bob' });
+    } finally {
+      await broker.stop();
+    }
+  });
+
+  test('the N-Quads of one resource are computed once for all followers', async () => {
+    const { broker, calls } = startBroker();
+    await broker.start();
+    try {
+      await store(broker);
+      await store(broker, {
+        webId: 'https://pod.example/carol',
+        dataset: 'carol',
+        collectionUris: ['https://pod.example/carol/inbox'],
+        containerUris: []
+      });
+      expect(calls.filter(([name]) => name === 'toRDF')).toHaveLength(1);
+      expect(calls.filter(([name]) => name === 'update')).toHaveLength(2);
+    } finally {
+      await broker.stop();
+    }
+  });
+
+  test.each([
+    ['already-stored', { exists: { resource: true } }, {}],
+    ['missing-collection', { exists: { collection: false } }, {}],
+    ['missing-container', { exists: { container: false } }, {}],
+    ['local-resource', { remote: false }, {}],
+    ['foreign-collection', {}, { collectionUris: ['https://pod.example/carol/inbox'] }],
+    ['unsafe-iri', {}, { containerUris: ['https://pod.example/bob/x> } ; DROP ALL ; #'] }],
+    ['tombstone', {}, { resource: { ...ACTIVITY, type: 'Tombstone' } }]
+  ])('declines (%s) before writing anything', async (reason, options, extra) => {
+    const { broker, calls, events } = startBroker(options);
+    await broker.start();
+    try {
+      expect(await store(broker, extra)).toEqual({ handled: false, reason });
+      expect(calls.filter(([name]) => name === 'update')).toHaveLength(0);
+      expect(events).toHaveLength(0);
+    } finally {
+      await broker.stop();
+    }
+  });
+
+  test('kill switch declines without any call', async () => {
+    process.env[patch.ENV] = 'false';
+    const { broker, calls } = startBroker();
+    await broker.start();
+    try {
+      expect(await store(broker)).toEqual({ handled: false, reason: 'disabled' });
+      expect(calls).toHaveLength(0);
+    } finally {
+      await broker.stop();
+    }
+  });
+});
+
+describe('combined local write patch', () => {
+  const OUTBOX = path.join(
+    path.dirname(require.resolve('@semapps/activitypub/package.json')),
+    'services',
+    'activitypub',
+    'subservices',
+    'outbox.js'
+  );
+  const SYNC = path.join(path.dirname(require.resolve('@semapps/sync/package.json')), 'services', 'synchronizer.js');
+
+  test('outbox patch is exact, idempotent and refuses drift', () => {
+    // node_modules may already be patched by postinstall; recover the text this patch expects.
+    const source = fs.readFileSync(OUTBOX, 'utf8').replace(patch.AFTER, () => patch.BEFORE);
+    expect(source).not.toContain(patch.MARKER);
+    const once = patch.patchOutbox(source);
+    expect(once.changed).toBe(true);
+    expect(once.source).toContain("'apdm.local-write.storeAndLink'");
+    expect(patch.patchOutbox(once.source).changed).toBe(false);
+    expect(() => patch.patchOutbox(source.replace(patch.BEFORE, ''))).toThrow(/refusing patch/u);
+    expect(() => patch.patchOutbox(`${once.source}\n${patch.BEFORE}`)).toThrow(/drifted/u);
+  });
+
+  test('synchronizer patch is exact, idempotent and refuses drift', () => {
+    const source = fs.readFileSync(SYNC, 'utf8').replace(patch.SYNC_AFTER, () => patch.SYNC_BEFORE);
+    expect(source).not.toContain(patch.MARKER);
+    const once = patch.patchSynchronizer(source);
+    expect(once.changed).toBe(true);
+    expect(once.source).toContain('if (apdmResult && apdmResult.handled) continue;');
+    expect(patch.patchSynchronizer(once.source).changed).toBe(false);
+    expect(() => patch.patchSynchronizer(source.replace(patch.SYNC_BEFORE, ''))).toThrow(/refusing patch/u);
+  });
+
+  test('the upstream calls stay in place for every declined case', () => {
+    const outbox = patch.patchOutbox(fs.readFileSync(OUTBOX, 'utf8').replace(patch.AFTER, () => patch.BEFORE)).source;
+    const fallback = outbox.slice(outbox.indexOf('if (!apdmCombinedHandled) {'));
+    for (const call of ["'activitypub.collection.add'", "'ldp.remote.store'", "'activitypub.activity.attach'"]) {
+      expect(fallback).toContain(call);
+    }
+  });
+});

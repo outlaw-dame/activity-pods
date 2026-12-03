@@ -38,4 +38,5 @@ services:
       # Each fix is on by default in the app; variants set every switch explicitly (baseline = all off).
       APDM_INBOX_SIDE_EFFECTS_CONCURRENCY: '${APDM_INBOX_SE:-off}'
       APDM_SYNC_REUSE_RECIPIENT_DATASET: '${APDM_SYNC_REUSE:-false}'
+      APDM_COMBINED_LOCAL_WRITE: '${APDM_COMBINED:-false}'
       NODE_OPTIONS: '${APDM_NODE_OPTIONS:-}'

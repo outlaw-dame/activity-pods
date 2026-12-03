@@ -5,6 +5,7 @@ const path = require('path');
 const Module = require('module');
 
 const { patchSynchronizer, MARKER, ENV, BEFORE, AFTER } = require('../scripts/patch-semapps-sync-create-reuse-dataset');
+const combined = require('../scripts/patch-semapps-activitypub-combined-local-write');
 
 const FILE = path.join(path.dirname(require.resolve('@semapps/sync/package.json')), 'services', 'synchronizer.js');
 
@@ -116,7 +117,11 @@ describe('synchronizer Create dataset reuse patch', () => {
 
   test('patch is exact, idempotent and refuses drift', () => {
     // node_modules may already be patched by postinstall; recover the pinned upstream text.
-    const source = fs.readFileSync(FILE, 'utf8').replace(AFTER, () => BEFORE);
+    // The combined local write patch edits inside this patch's text, so undo it first.
+    const source = fs
+      .readFileSync(FILE, 'utf8')
+      .replace(combined.SYNC_AFTER, () => combined.SYNC_BEFORE)
+      .replace(AFTER, () => BEFORE);
     expect(source).not.toContain(MARKER);
     const once = patchSynchronizer(source);
     expect(once.changed).toBe(true);

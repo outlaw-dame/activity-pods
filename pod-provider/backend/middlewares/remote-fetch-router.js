@@ -1,0 +1,130 @@
+const { SidecarRemoteFetch, readRemoteFetchSettings } = require('../utils/sidecar-remote-fetch');
+
+/**
+ * Sends the pod's remote reads through the sidecar (Tier 2), per
+ * POD_REMOTE_FETCH:
+ *
+ *   direct   today's behaviour: the pod fetches remote servers itself
+ *   shadow   the pod still fetches itself and serves that result; the same
+ *            read also goes through the sidecar and differences are logged
+ *   sidecar  remote reads go through the sidecar only; if it cannot be
+ *            reached, the read fails (no direct fallback)
+ *
+ * Covered: `signature.proxy.query` (signed reads: the /proxy endpoint apps
+ * use, ldp.remote.get for pod users, Solid notification channels) and the
+ * unsigned branch of `ldp.remote.getNetwork` (system and anonymous reads).
+ * Writes (POST, PUT, DELETE through /proxy) and reads of this provider's own
+ * URLs are left as they are; writes move to the sidecar in a later phase.
+ */
+
+const READ = 'GET';
+
+const originOf = value => {
+  try {
+    return new URL(value).origin;
+  } catch {
+    return null;
+  }
+};
+
+const acceptOf = headers => {
+  if (!headers) return undefined;
+  if (typeof headers.get === 'function') return headers.get('accept') || undefined;
+  return headers.accept || headers.Accept || undefined;
+};
+
+const summarize = result =>
+  result && typeof result === 'object' ? { ok: Boolean(result.ok), status: result.status } : { ok: false };
+
+const RemoteFetchRouterMiddleware = ({ baseUrl, settings: settingsOverride, client: clientOverride, logger } = {}) => {
+  const settings = settingsOverride || readRemoteFetchSettings();
+  const baseOrigin = originOf(baseUrl || '');
+  const enabled = settings.mode !== 'direct' && Boolean(settings.endpoint) && Boolean(settings.token);
+  const client =
+    clientOverride ||
+    (enabled
+      ? new SidecarRemoteFetch({ endpoint: settings.endpoint, token: settings.token, timeoutMs: settings.timeoutMs })
+      : null);
+
+  const isRemote = url => {
+    const origin = originOf(url);
+    return Boolean(origin) && origin !== baseOrigin && /^https?:/.test(origin);
+  };
+  const localSigner = actorUri => (actorUri && originOf(actorUri) === baseOrigin ? actorUri : null);
+
+  const shadowCompare = (log, url, direct, viaSidecar) => {
+    viaSidecar
+      .then(sidecar => {
+        const a = summarize(direct);
+        const b = summarize(sidecar);
+        if (a.ok !== b.ok || a.status !== b.status) {
+          log.warn(
+            `[RemoteFetch] shadow difference for ${url}: direct ${a.status} / sidecar ${b.status} (${sidecar.statusText || ''})`
+          );
+        }
+      })
+      .catch(() => undefined);
+  };
+
+  return {
+    name: 'RemoteFetchRouterMiddleware',
+    localAction(next, action) {
+      if (!enabled) return next;
+
+      if (action.name === 'signature.proxy.query') {
+        return async ctx => {
+          const { url, method = READ, headers, actorUri } = ctx.params || {};
+          if (String(method).toUpperCase() !== READ || !isRemote(url)) return next(ctx);
+          const log = ctx.service?.logger || logger || console;
+          const request = { url, signAs: localSigner(actorUri), accept: acceptOf(headers) };
+
+          if (settings.mode === 'shadow') {
+            const direct = await next(ctx);
+            shadowCompare(log, url, direct, client.fetch(request));
+            return direct;
+          }
+          const result = await client.fetch(request);
+          if (result.unavailable) log.error(`[RemoteFetch] sidecar unreachable; read of ${url} refused`);
+          return result;
+        };
+      }
+
+      if (action.name === 'ldp.remote.getNetwork') {
+        return async ctx => {
+          const { resourceUri, accept, jsonContext } = ctx.params || {};
+          const webId = ctx.params?.webId || ctx.meta?.webId || 'anon';
+          // Reads made as a pod user go through signature.proxy.query (above).
+          if (localSigner(webId) || !isRemote(resourceUri)) return next(ctx);
+          const log = ctx.service?.logger || logger || console;
+          const request = { url: resourceUri, signAs: null, accept };
+
+          if (settings.mode === 'shadow' || jsonContext) {
+            // A JsonLdContext header can't be passed through the sidecar yet:
+            // such reads stay direct (and are logged) until it can.
+            if (jsonContext && settings.mode === 'sidecar') {
+              log.warn(`[RemoteFetch] read of ${resourceUri} with a JSON-LD context stays direct`);
+              return next(ctx);
+            }
+            const direct = next(ctx);
+            direct.then(
+              body => shadowCompare(log, resourceUri, { ok: true, status: 200, body }, client.fetch(request)),
+              () => undefined
+            );
+            return direct;
+          }
+
+          const result = await client.fetch(request);
+          if (!result.ok) {
+            const { MoleculerError } = require('moleculer').Errors;
+            throw new MoleculerError(result.statusText || 'Remote fetch failed', result.status);
+          }
+          return result.body;
+        };
+      }
+
+      return next;
+    }
+  };
+};
+
+module.exports = RemoteFetchRouterMiddleware;

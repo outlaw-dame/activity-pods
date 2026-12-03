@@ -2,6 +2,7 @@ const { WebAclMiddleware, CacherMiddleware } = require('@semapps/webacl');
 const { ObjectsWatcherMiddleware } = require('@semapps/sync');
 const AccountEnrollmentMiddleware = require('./middlewares/account-enrollment');
 const AppControlMiddleware = require('./middlewares/app-control');
+const RemoteFetchRouterMiddleware = require('./middlewares/remote-fetch-router');
 const HashtagNormalizationMiddleware = require('./middlewares/hashtag-normalization');
 const TrustEvaluatorMiddleware = require('./middlewares/trust-evaluator');
 const ContentWarningMiddleware = require('./middlewares/content-warning');
@@ -92,7 +93,9 @@ function createPodCellMiddlewares() {
     MediaAttachmentsMiddleware(),
     SearchConsentMiddleware(),
     TrustEvaluatorMiddleware(),
-    AppControlMiddleware({ baseUrl: CONFIG.BASE_URL })
+    AppControlMiddleware({ baseUrl: CONFIG.BASE_URL }),
+    // Remote reads through the sidecar per POD_REMOTE_FETCH (direct by default).
+    RemoteFetchRouterMiddleware({ baseUrl: CONFIG.BASE_URL })
   );
 
   if (phase8Instrumentation.middleware) middlewares.push(phase8Instrumentation.middleware);

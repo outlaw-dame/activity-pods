@@ -90,6 +90,38 @@ describe('dataset-exists guard cache', () => {
     expect(middleware.stats().entries).toBe(2);
   });
 
+  test('with a real broker, only checks called by the triplestore service are served from the cache', async () => {
+    const { ServiceBroker } = require('moleculer');
+    const middleware = createMiddleware({ enabled: true });
+    const broker = new ServiceBroker({ logger: false, middlewares: [middleware] });
+    let fusekiCalls = 0;
+    broker.createService({
+      name: 'triplestore.dataset',
+      actions: {
+        exist: async () => {
+          fusekiCalls += 1;
+          return true;
+        }
+      }
+    });
+    const check = ctx => ctx.call('triplestore.dataset.exist', { dataset: ctx.params.dataset });
+    broker.createService({ name: 'triplestore', actions: { query: check, update: check } });
+    broker.createService({ name: 'dataset-provisioning', actions: { ensureSecureDataset: check } });
+    await broker.start();
+    try {
+      await broker.call('triplestore.query', { dataset: 'alice' });
+      await broker.call('triplestore.update', { dataset: 'alice' });
+      await broker.call('triplestore.query', { dataset: 'alice' });
+      expect(fusekiCalls).toBe(1);
+      await broker.call('dataset-provisioning.ensureSecureDataset', { dataset: 'alice' });
+      await broker.call('triplestore.dataset.exist', { dataset: 'alice' });
+      expect(fusekiCalls).toBe(3);
+      expect(middleware.stats()).toMatchObject({ hits: 2, misses: 3 });
+    } finally {
+      await broker.stop();
+    }
+  });
+
   test('the guard callers are exactly the SemApps actions that check before their query', () => {
     const actionsDir = path.dirname(require.resolve('@semapps/triplestore/actions/query.js'));
     const guarded = fs

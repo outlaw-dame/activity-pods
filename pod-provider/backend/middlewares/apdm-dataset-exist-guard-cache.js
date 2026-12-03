@@ -26,8 +26,14 @@ const GUARD_CALLERS = new Set([
 const DEFAULT_TTL_MS = 30000;
 const DEFAULT_MAX_ENTRIES = 50000;
 
-function callerName(ctx) {
-  return ctx && ctx.parentCtx && ctx.parentCtx.action ? ctx.parentCtx.action.name : undefined;
+// Moleculer 0.14 does not keep parentCtx on a child context, only ctx.caller (the calling service's
+// full name). Every action of the "triplestore" service that checks existence is a data operation on
+// that dataset, so a check called by that service is the guard. Where parentCtx is available, the
+// calling action must also be one of GUARD_CALLERS.
+function isGuardCall(ctx) {
+  const parentAction = ctx && ctx.parentCtx && ctx.parentCtx.action ? ctx.parentCtx.action.name : undefined;
+  if (parentAction) return GUARD_CALLERS.has(parentAction);
+  return Boolean(ctx) && ctx.caller === 'triplestore';
 }
 
 module.exports = ({
@@ -66,7 +72,7 @@ module.exports = ({
         return async ctx => {
           const dataset = getDataset(ctx);
           if (!dataset) return next(ctx);
-          if (GUARD_CALLERS.has(callerName(ctx))) {
+          if (isGuardCall(ctx)) {
             const expiry = verified.get(dataset);
             if (expiry !== undefined && expiry > now()) {
               stats.hits += 1;

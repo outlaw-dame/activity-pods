@@ -58,6 +58,14 @@ function objectIdToCurrent(activity) {
   return require('@semapps/activitypub/utils').objectIdToCurrent(activity);
 }
 
+// Moleculer merges a callee's ctx.meta back into the caller's, and SemApps' ldp.resource hook sets
+// ctx.meta.dataset from the resource URI when none is set. Without an explicit dataset, the first inbox's
+// dataset would leak into every later call of this batch, so each call states its own (undefined lets the
+// callee resolve it from the URI, as for a lone inbox.post).
+function isolated(meta) {
+  return { meta: { dataset: undefined, ...meta } };
+}
+
 function statusOf(error) {
   const code = Number(error && (error.code || error.status));
   return code >= 400 && code < 600 ? code : 500;
@@ -90,7 +98,7 @@ module.exports = {
         if (!isEnabled() || !this.settings.podProvider) {
           await boundedMap(collectionUris, concurrency(), async collectionUri => {
             try {
-              await ctx.call('activitypub.inbox.post', { collectionUri, ...activity }, { meta });
+              await ctx.call('activitypub.inbox.post', { collectionUri, ...activity }, isolated(meta));
             } catch (error) {
               fail(collectionUri, error);
             }
@@ -109,10 +117,20 @@ module.exports = {
             if (!collectionUri.startsWith('http')) {
               throw new MoleculerError(`The collectionUri ${collectionUri} is not a valid URL`, 400, 'BAD_REQUEST');
             }
-            if (!(await ctx.call('ldp.resource.exist', { resourceUri: collectionUri, webId: 'system' }))) {
+            if (
+              !(await ctx.call(
+                'ldp.resource.exist',
+                { resourceUri: collectionUri, webId: 'system' },
+                isolated({ webId: 'system' })
+              ))
+            ) {
               throw new MoleculerError('Not found', 404, 'NOT_FOUND');
             }
-            const owner = await ctx.call('activitypub.collection.getOwner', { collectionUri, collectionKey: 'inbox' });
+            const owner = await ctx.call(
+              'activitypub.collection.getOwner',
+              { collectionUri, collectionKey: 'inbox' },
+              isolated({ webId: meta.webId }) // as inbox.post: the posting actor
+            );
             if (!owner) throw new MoleculerError('Not found', 404, 'NOT_FOUND');
             owners.set(collectionUri, owner);
           } catch (error) {
@@ -124,7 +142,12 @@ module.exports = {
         const ownerWebIds = [...new Set(owners.values())];
         let accounts = {};
         try {
-          accounts = (await ctx.call('apdm.local-write.findAccountsByWebIds', { webIds: ownerWebIds })) || {};
+          accounts =
+            (await ctx.call(
+              'apdm.local-write.findAccountsByWebIds',
+              { webIds: ownerWebIds },
+              isolated({ webId: 'system' })
+            )) || {};
         } catch (error) {
           this.logger.warn(`Batched account lookup failed, looking accounts up one by one: ${error.message}`);
         }
@@ -133,7 +156,7 @@ module.exports = {
           concurrency(),
           async webId => {
             try {
-              const account = await ctx.call('auth.account.findByWebId', { webId });
+              const account = await ctx.call('auth.account.findByWebId', { webId }, isolated({ webId: meta.webId }));
               if (account) accounts[webId] = account;
             } catch (error) {
               this.logger.warn(`Account lookup for ${webId} failed: ${error.message}`);
@@ -202,7 +225,7 @@ module.exports = {
             await ctx.call(
               'activitypub.side-effects.processInbox',
               { activity, recipients, apdmRecipientDatasets: datasets },
-              { meta: { webId: 'system' } }
+              isolated({ webId: 'system' })
             );
           } catch (error) {
             // inbox.post logs processor failures and carries on; so does the batch.

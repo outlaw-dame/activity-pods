@@ -23,7 +23,21 @@ async function startBroker({ accounts = {}, missing = [], batchAccounts = true, 
   broker.createService(BatchService);
   broker.createService({
     name: 'ldp.resource',
-    actions: { exist: ctx => !missing.some(name => ctx.params.resourceUri === inbox(name)) }
+    // Like SemApps' ldp.resource before-hook: guess the dataset from the URI when none is set. Moleculer
+    // merges this ctx.meta back into the caller, so a caller that does not set its own dataset per call
+    // would carry the first Pod's dataset into the next call.
+    hooks: {
+      before: {
+        '*'(ctx) {
+          if (!ctx.meta.dataset) ctx.meta.dataset = new URL(ctx.params.resourceUri).pathname.split('/')[1];
+        }
+      }
+    },
+    actions: {
+      exist: ctx =>
+        !missing.some(name => ctx.params.resourceUri === inbox(name)) &&
+        ctx.meta.dataset === new URL(ctx.params.resourceUri).pathname.split('/')[1]
+    }
   });
   broker.createService({
     name: 'activitypub.collection',
@@ -130,6 +144,19 @@ describe('inbound batch delivery', () => {
           .sort()
       ).toEqual([pod('alice'), pod('bob'), pod('dan')]);
       expect(globalThis[REGISTRY].has(ACTIVITY.id)).toBe(false);
+    } finally {
+      await broker.stop();
+    }
+  });
+
+  test('each inbox is checked in its own dataset, however many inboxes the batch has', async () => {
+    const names = Array.from({ length: 40 }, (_, i) => `user${i}`);
+    const { broker, calls } = await startBroker({ accounts: Object.fromEntries(names.map(name => [name, {}])) });
+    try {
+      const { results } = await deliver(broker, names);
+      expect(results.filter(r => r.status !== 202)).toEqual([]);
+      expect(named(calls, 'processInbox')[0][1]).toHaveLength(40);
+      expect(named(calls, 'storeAndLink')).toHaveLength(40);
     } finally {
       await broker.stop();
     }

@@ -141,7 +141,9 @@ describe('apdm.local-write.storeAndLink', () => {
         dataset: 'bob',
         mirrorGraph: false,
         keepInSync: false,
-        webId: BOB
+        webId: BOB,
+        // The container is invalidated once, by container.attached, not a second time from remote.stored.
+        apdmContainerUris: []
       });
       expect(events[2][1]).toEqual({ uri: ACTIVITY.id, created: true });
       expect(events[3][1]).toEqual({ containerUri: CONTAINER, resourceUri: ACTIVITY.id, webId: BOB, dataset: 'bob' });

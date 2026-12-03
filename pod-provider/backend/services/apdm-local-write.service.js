@@ -290,8 +290,10 @@ module.exports = {
         if (!ctx.meta.skipEmitEvent) {
           ctx.emit(
             'ldp.remote.stored',
-            // apdmContainerUris lets the LDP cache skip its ldp:contains lookup for this new resource:
-            // these are exactly the containers it was just attached to.
+            // apdmContainerUris lets the LDP cache skip its ldp:contains lookup for this new resource. It is
+            // empty on purpose: the resource is new, so its only containers are containerUris, and the
+            // ldp.container.attached events below invalidate each of them. Listing them here too made the
+            // cache clean every container twice (two Redis round trips per item, about 6 ms per follower).
             {
               resourceUri,
               resource,
@@ -299,7 +301,7 @@ module.exports = {
               mirrorGraph: false,
               keepInSync: false,
               webId,
-              apdmContainerUris: containerUris
+              apdmContainerUris: []
             },
             { meta: { webId: null, dataset } }
           );

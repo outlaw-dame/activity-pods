@@ -116,7 +116,7 @@ jobs:
           APDM_P8_ENABLED=false APDM_P8_COUNT=0 APDM_FANOUT_PROFILE_ENABLED=false ${COMPOSE} up -d --no-deps backend
           for attempt in $(seq 1 180); do curl -sS --max-time 2 http://localhost:3000/ >/dev/null 2>&1 && break; sleep 1; done
           # Resource trace so a runner shutdown can be diagnosed afterwards.
-          ( while true; do echo "[resources] $(date -u +%T) $(free -m | awk '/Mem/{print "mem_used_mb="$3" avail_mb="$7}') $(df -m . | awk 'NR==2{print "disk_free_mb="$4}')"; docker stats --no-stream --format '[resources]   {{.Name}} mem={{.MemUsage}} cpu={{.CPUPerc}}' 2>/dev/null || true; echo "[resources]   fuseki-java $(${COMPOSE} exec -T fuseki_test sh -c 'grep -E "^(VmRSS|RssAnon|RssFile)" /proc/1/status | tr -s " \t\n" " "; echo JVM_ARGS=$JVM_ARGS' 2>/dev/null || true)"; sleep 60; done ) &
+          ( while true; do echo "[resources] $(date -u +%T) $(free -m | awk '/Mem/{print "mem_used_mb="$3" avail_mb="$7}') $(df -m . | awk 'NR==2{print "disk_free_mb="$4}')"; docker stats --no-stream --format '[resources]   {{.Name}} mem={{.MemUsage}} cpu={{.CPUPerc}}' 2>/dev/null || true; echo "[resources]   fuseki-java $(${COMPOSE} exec -T fuseki_test sh -c 'pid=$(for p in /proc/[0-9]*; do grep -qa java $p/cmdline 2>/dev/null && { echo ${p#/proc/}; break; }; done); [ -n "$pid" ] && grep -E "^(VmRSS|RssAnon|RssFile)" /proc/$pid/status | tr -s " \t\n" " "; grep -E "^(anon|file) " /sys/fs/cgroup/memory.stat 2>/dev/null | tr "\n" " "; echo JVM_ARGS=$JVM_ARGS' 2>/dev/null || true)"; sleep 60; done ) &
           monitor_pid=$!
           trap 'kill ${monitor_pid} 2>/dev/null || true' EXIT
           APDM_FANOUT_PROFILE_ENABLED=false ${COMPOSE} exec -T backend \
@@ -133,9 +133,12 @@ jobs:
           set -euo pipefail
           run_variant() {
             local variant="$1"
+            # Optional -tdbsmall suffix: small TDB2 node caches (tdb.cfg) in every Pod dataset.
+            local tdb_small=false
+            if [[ "${variant}" == *-tdbsmall ]]; then tdb_small=true; variant_base="${variant%-tdbsmall}"; else variant_base="${variant}"; fi
             # Variant switches. Every variant starts from the identical snapshot.
             export APDM_P10_DATASET_EXIST_MEMO_ENABLED=true APDM_SKIP_NOOP=false APDM_INDEXED_CACHE=false APDM_INBOX_SE=off APDM_SYNC_REUSE=false APDM_COMBINED=false APDM_BATCH_ACCOUNTS=false
-            case "${variant%-c[0-9]*}" in
+            case "${variant_base%-c[0-9]*}" in
               baseline) ;;                                     # post-Phase-10 profile (memo ON), as Phase 11
               memo-off) export APDM_P10_DATASET_EXIST_MEMO_ENABLED=false ;;  # current production default
               skip-noop) export APDM_SKIP_NOOP=true ;;
@@ -151,7 +154,7 @@ jobs:
             esac
             # Optional concurrency suffix, e.g. reduced-c16; the base name selects the switches above.
             export APDM_P9_CONCURRENCY=4
-            if [[ "${variant}" =~ -c([0-9]+)$ ]]; then export APDM_P9_CONCURRENCY="${BASH_REMATCH[1]}"; fi
+            if [[ "${variant_base}" =~ -c([0-9]+)$ ]]; then export APDM_P9_CONCURRENCY="${BASH_REMATCH[1]}"; fi
             # reduced-inbox runs inbox side effects with the same bound as delivery.
             if [ "${APDM_INBOX_SE}" = match ]; then export APDM_INBOX_SE="${APDM_P9_CONCURRENCY}"; fi
             export APDM_FANOUT_VARIANT="${variant}"
@@ -159,6 +162,18 @@ jobs:
             sudo rm -rf data/fuseki_test data/redis_test
             sudo cp -a snapshot/fuseki_test data/fuseki_test
             sudo cp -a snapshot/redis_test data/redis_test
+            if [[ "${tdb_small}" == true ]]; then
+              # Per-connect store parameters, read when a dataset is opened. Written both in the database
+              # directory and in its live Data-NNNN generation, since TDB2's docs do not say which it reads.
+              cfg='{ "tdb.node2nodeid_cache_size": 2000, "tdb.nodeid2node_cache_size": 5000, "tdb.node_miss_cache_size": 100 }'
+              written=0
+              for db in data/fuseki_test/databases/*/; do
+                echo "${cfg}" | sudo tee "${db}tdb.cfg" >/dev/null
+                for gen in "${db}"Data-*/; do [ -d "${gen}" ] && echo "${cfg}" | sudo tee "${gen}tdb.cfg" >/dev/null; done
+                written=$((written + 1))
+              done
+              echo "=== TDB SMALL CACHES written to ${written} databases ==="
+            fi
             mkdir -p "results/${variant}"
             sudo cp snapshot/apdm-p8-actors.json measurements/apdm-p8-actors.json
             ${COMPOSE} up -d fuseki_test redis mailcatcher

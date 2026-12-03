@@ -40,7 +40,7 @@ on:
         required: false
         default: ''
       mode:
-        description: "profile (fan-out cost) or memory (Fuseki memory curve: counts = Pod stages, see the memory jobs)"
+        description: "profile (fan-out cost), memory (Fuseki memory curve: counts = Pod stages) or inbound (remote post to N local Pods)"
         required: false
         default: 'profile'
       synthetic_stages:
@@ -667,3 +667,97 @@ jobs:
             ${PROBE} snapshot "${n}-touched-gc"
           done
           restart_fuseki "final"
+
+  # Inbound mode: one remote post delivered to N local Pods the way the sidecar hands it over (one
+  # activitypub.inbox.post per recipient inbox), timed with the combined inbound write off and on. Both
+  # variants start from one provisioned snapshot and must store the same data.
+  inbound:
+    name: inbound delivery
+    if: github.event.inputs.mode == 'inbound'
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    defaults:
+      run:
+        working-directory: pod-provider
+    env:
+      COUNTS: "${{ github.event.inputs.counts || '1 100 200' }}"
+      APDM_INBOUND_SAMPLES: "${{ github.event.inputs.samples || '3' }}"
+      APDM_P8_PROVISION_CONCURRENCY: '4'
+      APDM_P11_ENABLED: 'false'
+      DATA_CHECK_PODS: '10'
+      COMPOSE: docker compose -f docker-compose-test.yml -f docker-compose-phase8.yml -f docker-compose-fanout-profile.yml
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Generate disposable cookie secret
+        run: echo "APDM_FANOUT_COOKIE_SECRET=$(openssl rand -hex 32)" >> "$GITHUB_ENV"
+
+      - name: Build benchmark backend image once
+        shell: bash
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            if ${COMPOSE} build backend; then exit 0; fi
+            [[ "${attempt}" -eq 3 ]] && { echo 'Backend image build failed after 3 attempts' >&2; exit 1; }
+            sleep $((attempt * 10))
+          done
+
+      - name: Provision one fixture snapshot
+        shell: bash
+        run: |
+          set -euo pipefail
+          max=$(tr ' ' '\n' <<<"${COUNTS}" | sort -n | tail -1)
+          sudo rm -rf measurements data snapshot results
+          mkdir -p measurements data/fuseki_test data/redis_test snapshot results
+          ${COMPOSE} up -d fuseki_test redis mailcatcher
+          FUSEKI_URL=http://localhost:3040 AUTH_DATASET=settings WAIT_SECONDS=90 ./scripts/fuseki-bootstrap.sh
+          APDM_P8_ENABLED=false APDM_P8_COUNT=0 APDM_FANOUT_PROFILE_ENABLED=false ${COMPOSE} up -d --no-deps backend
+          for attempt in $(seq 1 180); do curl -sS --max-time 2 http://localhost:3000/ >/dev/null 2>&1 && break; sleep 1; done
+          APDM_FANOUT_PROFILE_ENABLED=false ${COMPOSE} exec -T backend \
+            node scripts/apdm-phase8-real-measure.js provision /app/backend/measurements/apdm-p8-actors.json "${max}" 2>&1 | grep -E 'provisioned|"ok"' | tail -3
+          ${COMPOSE} stop backend fuseki_test redis
+          sudo cp -a data/fuseki_test snapshot/fuseki_test
+          sudo cp -a data/redis_test snapshot/redis_test
+          cp measurements/apdm-p8-actors.json snapshot/
+
+      - name: Measure inbound delivery
+        shell: bash
+        run: |
+          set -euo pipefail
+          for variant in inbound-off inbound-on; do
+            # Every other fan-out change on; only the combined inbound write differs.
+            export APDM_P10_DATASET_EXIST_MEMO_ENABLED=true APDM_SKIP_NOOP=true APDM_INDEXED_CACHE=true APDM_INBOX_SE=4 \
+              APDM_SYNC_REUSE=true APDM_COMBINED=true APDM_BATCH_ACCOUNTS=true APDM_MERGE=true APDM_TAG_FIRST=true \
+              APDM_EXIST_CACHE=true APDM_P9_CONCURRENCY=4 APDM_FANOUT_PROFILE_ENABLED=false APDM_P8_ENABLED=false APDM_P8_COUNT=0
+            if [ "${variant}" = inbound-on ]; then export APDM_INBOUND=true; else export APDM_INBOUND=false; fi
+            echo "=== INBOUND VARIANT ${variant} ==="
+            ${COMPOSE} down -v || true
+            sudo rm -rf data/fuseki_test data/redis_test
+            sudo cp -a snapshot/fuseki_test data/fuseki_test
+            sudo cp -a snapshot/redis_test data/redis_test
+            sudo cp snapshot/apdm-p8-actors.json measurements/apdm-p8-actors.json
+            ${COMPOSE} up -d fuseki_test redis mailcatcher
+            for attempt in $(seq 1 60); do curl -sS --max-time 2 http://localhost:3040/$/ping >/dev/null 2>&1 && break; sleep 1; done
+            ${COMPOSE} up -d --force-recreate --no-deps backend
+            for attempt in $(seq 1 180); do curl -sS --max-time 2 http://localhost:3000/ >/dev/null 2>&1 && break; sleep 1; done
+            ${COMPOSE} exec -T backend node scripts/apdm-phase8-warm-restart-ready.js
+            ${COMPOSE} exec -T backend node scripts/apdm-fanout-dataset-digest.js iris \
+              /app/backend/measurements/apdm-p8-actors.json "${DATA_CHECK_PODS}" /app/backend/measurements/data-iris.json
+            for count in ${COUNTS}; do
+              ${COMPOSE} exec -T -e APDM_INBOUND_SAMPLES="${APDM_INBOUND_SAMPLES}" backend \
+                node scripts/apdm-inbound-measure.js /app/backend/measurements/apdm-p8-actors.json "${count}" | sed "s/^/[${variant}] /"
+            done
+            sleep 15
+            ${COMPOSE} exec -T backend node scripts/apdm-fanout-dataset-digest.js digest \
+              /app/backend/measurements/apdm-p8-actors.json "${DATA_CHECK_PODS}" \
+              /app/backend/measurements/data-iris.json /app/backend/measurements/data-digest.json
+            mkdir -p "results/${variant}"
+            sudo cp measurements/data-digest.json "results/${variant}/data-digest.json"
+            sudo chmod a+r "results/${variant}/data-digest.json"
+            echo "=== BACKEND ERRORS ${variant} ==="
+            ${COMPOSE} logs --no-color backend 2>/dev/null | grep -E 'Combined inbound write|Error when posting|processors failed|ERROR |\[ERROR\]|level":"error' | tail -15 || true
+          done
+          echo "=== DATA EQUIVALENCE inbound-off vs inbound-on ==="
+          node backend/scripts/apdm-fanout-dataset-digest.js compare results/inbound-off/data-digest.json results/inbound-on/data-digest.json

@@ -6,6 +6,7 @@
 //   list-file   one database directory per line (the directory that holds Data-NNNN)
 //   ledger-file appended: "START <db> <oldGen>" before, "DONE <db> <oldGen> <newGen> <before> <after>" after,
 //               "FAIL <db> <oldGen> <message>" when compaction throws.
+/* global Java, java, arguments -- Nashorn (jjs) globals: Java interop and the script's command-line arguments */
 var DatabaseMgr = Java.type('org.apache.jena.tdb2.DatabaseMgr');
 var TDBInternal = Java.type('org.apache.jena.tdb2.sys.TDBInternal');
 var Txn = Java.type('org.apache.jena.system.Txn');
@@ -28,14 +29,18 @@ function ledger(line) {
 }
 
 function newestGeneration(dir) {
-  var best = null, bestN = -1;
+  var best = null,
+    bestN = -1;
   var entries = new java.io.File(dir).listFiles();
   if (entries === null) return null;
   for (var i = 0; i < entries.length; i++) {
     var m = genPattern.matcher(entries[i].getName());
     if (entries[i].isDirectory() && m.matches()) {
       var n = parseInt(m.group(1), 10);
-      if (n > bestN) { bestN = n; best = entries[i].getName(); }
+      if (n > bestN) {
+        bestN = n;
+        best = entries[i].getName();
+      }
     }
   }
   return best;
@@ -43,17 +48,26 @@ function newestGeneration(dir) {
 
 // All quads: default graph triples plus every named graph, counted inside one read transaction.
 function countQuads(dsg) {
-  return Txn.calculateRead(dsg, new Supplier({
-    get: function () {
-      var n = 0;
-      var it = dsg.find(Node.ANY, Node.ANY, Node.ANY, Node.ANY);
-      while (it.hasNext()) { it.next(); n++; }
-      var dit = dsg.getDefaultGraph().find(Node.ANY, Node.ANY, Node.ANY);
-      var d = 0;
-      while (dit.hasNext()) { dit.next(); d++; }
-      return n + ':' + d;
-    }
-  }));
+  return Txn.calculateRead(
+    dsg,
+    new Supplier({
+      get: function () {
+        var n = 0;
+        var it = dsg.find(Node.ANY, Node.ANY, Node.ANY, Node.ANY);
+        while (it.hasNext()) {
+          it.next();
+          n++;
+        }
+        var dit = dsg.getDefaultGraph().find(Node.ANY, Node.ANY, Node.ANY);
+        var d = 0;
+        while (dit.hasNext()) {
+          dit.next();
+          d++;
+        }
+        return n + ':' + d;
+      }
+    })
+  );
 }
 
 var dbs = Files.readAllLines(Paths.get(listFile));
@@ -61,7 +75,10 @@ for (var i = 0; i < dbs.size(); i++) {
   var db = String(dbs.get(i)).trim();
   if (db === '') continue;
   var oldGen = newestGeneration(db);
-  if (oldGen === null) { ledger('FAIL ' + db + ' none no-generation'); continue; }
+  if (oldGen === null) {
+    ledger('FAIL ' + db + ' none no-generation');
+    continue;
+  }
   var dsg = null;
   try {
     dsg = DatabaseMgr.connectDatasetGraph(db);
@@ -74,6 +91,12 @@ for (var i = 0; i < dbs.size(); i++) {
     ledger('FAIL ' + db + ' ' + oldGen + ' ' + String(e).replace(/\s+/g, '_').substring(0, 200));
   } finally {
     // Release this database's files now; otherwise every compacted database stays open until the JVM exits.
-    if (dsg !== null) { try { TDBInternal.expel(dsg); } catch (e2) {} }
+    if (dsg !== null) {
+      try {
+        TDBInternal.expel(dsg);
+      } catch (e2) {
+        // Already released; nothing else holds it.
+      }
+    }
   }
 }

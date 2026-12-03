@@ -14,6 +14,7 @@
 #   FUSEKI_BASE                 Fuseki run area                              (default /fuseki)
 #   FUSEKI_COMPACT_MIN_MB       compact a database whose newest generation is at least this size (default 8)
 #   FUSEKI_COMPACT_MAX_DATABASES at most this many databases per start, largest first (default 0 = no limit)
+#   FUSEKI_COMPACT_BATCH        databases per compaction JVM                  (default 100)
 #   FUSEKI_COMPACT_JVM_ARGS     JVM options for the compaction JVM            (default -Xmx512m)
 #   FUSEKI_HOME                 Fuseki install with fuseki-server.jar         (default /jena-fuseki)
 #
@@ -32,6 +33,9 @@ WORK="${FUSEKI_BASE}/compaction"
 LEDGER="${WORK}/ledger"
 MIN_MB="${FUSEKI_COMPACT_MIN_MB:-8}"
 MAX_DBS="${FUSEKI_COMPACT_MAX_DATABASES:-0}"
+# Fuseki 3.17 keeps a compacted database's old files open until its JVM exits (about 43 per database),
+# so one JVM per batch keeps open files bounded instead of growing with the number of databases.
+BATCH="${FUSEKI_COMPACT_BATCH:-100}"
 JVM_ARGS_COMPACT="${FUSEKI_COMPACT_JVM_ARGS:--Xmx512m}"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
@@ -39,6 +43,7 @@ log() { echo "[fuseki-compact] $*"; }
 
 [[ "${MIN_MB}" =~ ^[0-9]+$ ]] || { log "FUSEKI_COMPACT_MIN_MB must be a whole number"; exit 1; }
 [[ "${MAX_DBS}" =~ ^[0-9]+$ ]] || { log "FUSEKI_COMPACT_MAX_DATABASES must be a whole number"; exit 1; }
+[[ "${BATCH}" =~ ^[1-9][0-9]*$ ]] || { log "FUSEKI_COMPACT_BATCH must be a positive whole number"; exit 1; }
 [ -d "${DB_ROOT}" ] || { log "no ${DB_ROOT}; nothing to do"; exit 0; }
 mkdir -p "${WORK}"
 
@@ -113,19 +118,23 @@ cut -d' ' -f2- "${LIST}.chosen" > "${LIST}"
 before_kb=$(awk '{s+=$1} END {print s}' "${LIST}.chosen")
 log "compacting ${n} database(s), ${before_kb} KB in their newest generations"
 
-# 3. Compact in one JVM (Nashorn ships with the image's Java 8). Ledger lines are written before and after each.
+# 3. Compact in batches, one JVM each (Nashorn ships with the image's Java 8). Ledger lines are written
+#    before and after each database; after each batch, verified old generations are deleted.
 JJS="${JAVA_HOME:-/usr/lib/jvm/default-jvm/jre}/bin/jjs"
 [ -x "${JJS}" ] || JJS=$(command -v jjs || true)
 [ -n "${JJS}" ] || { log "no jjs (Nashorn) in this image; skipping compaction"; exit 1; }
 started_at=$(date +%s)
-# shellcheck disable=SC2086
-"${JJS}" -J-Djava.awt.headless=true $(for a in ${JVM_ARGS_COMPACT}; do printf -- '-J%s ' "$a"; done) \
-  -cp "${FUSEKI_HOME}/fuseki-server.jar" "${SCRIPT_DIR}/compact-databases.js" -- "${LIST}" "${LEDGER}"
-rc=$?
-[ "${rc}" -eq 0 ] || log "compaction JVM exited with ${rc}; verified databases are still cleaned up, the rest are left as they were"
+split -l "${BATCH}" "${LIST}" "${LIST}.batch."
+for batch in "${LIST}".batch.*; do
+  # shellcheck disable=SC2086
+  "${JJS}" -J-Djava.awt.headless=true $(for a in ${JVM_ARGS_COMPACT}; do printf -- '-J%s ' "$a"; done) \
+    -cp "${FUSEKI_HOME}/fuseki-server.jar" "${SCRIPT_DIR}/compact-databases.js" -- "${batch}" "${LEDGER}"
+  rc=$?
+  [ "${rc}" -eq 0 ] || log "a compaction JVM exited with ${rc}; verified databases are still cleaned up, the rest are left as they were"
+  apply_ledger "${LEDGER}"
+done
 
-# 4. Delete verified old generations, roll back partial ones.
-apply_ledger "${LEDGER}"
+# 4. Totals (apply_ledger already ran after each batch; it is idempotent).
 done_n=$(grep -c '^DONE' "${LEDGER}" 2>/dev/null || true)
 fail_n=$(grep -c '^FAIL' "${LEDGER}" 2>/dev/null || true)
 mv -f "${LEDGER}" "${LEDGER}.$(date +%s).done"

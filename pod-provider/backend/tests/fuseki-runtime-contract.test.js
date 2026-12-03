@@ -25,9 +25,7 @@ describe('Fuseki runtime scalability contract', () => {
   });
 
   test('healthcheck stays compatible with BusyBox wget and does not expose credentials', () => {
-    expect(COMPOSE_SOURCE).toContain(
-      "wget -q -O /dev/null http://localhost:3030/$$/ping || exit 1"
-    );
+    expect(COMPOSE_SOURCE).toContain('wget -q -O /dev/null http://localhost:3030/$$/ping || exit 1');
     expect(COMPOSE_SOURCE).not.toMatch(/healthcheck:[\s\S]*--user=/);
     expect(COMPOSE_SOURCE).not.toMatch(/healthcheck:[\s\S]*--password=/);
     expect(COMPOSE_SOURCE).not.toMatch(/healthcheck:[\s\S]*ADMIN_PASSWORD/);
@@ -47,8 +45,12 @@ describe('Fuseki runtime scalability contract', () => {
 
   test('old data is deleted only after a verified copy; interrupted copies are rolled back', () => {
     // The JS side writes START before compacting and DONE with quad counts after.
-    expect(COMPACT_JS_SOURCE.indexOf("ledger('START ")).toBeLessThan(COMPACT_JS_SOURCE.indexOf('DatabaseMgr.compact(dsg)'));
-    expect(COMPACT_JS_SOURCE.indexOf('DatabaseMgr.compact(dsg)')).toBeLessThan(COMPACT_JS_SOURCE.indexOf("ledger('DONE "));
+    expect(COMPACT_JS_SOURCE.indexOf("ledger('START ")).toBeLessThan(
+      COMPACT_JS_SOURCE.indexOf('DatabaseMgr.compact(dsg)')
+    );
+    expect(COMPACT_JS_SOURCE.indexOf('DatabaseMgr.compact(dsg)')).toBeLessThan(
+      COMPACT_JS_SOURCE.indexOf("ledger('DONE ")
+    );
     // The shell side deletes old generations only when counts match and the new generation exists.
     expect(COMPACT_SOURCE).toContain('[ "${before}" = "${after}" ] && [ -d "${db}/${new}" ]');
     expect(COMPACT_SOURCE).toContain('removing partial generation');

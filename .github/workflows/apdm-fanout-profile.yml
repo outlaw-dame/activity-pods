@@ -61,6 +61,7 @@ jobs:
       APDM_P8_ADDRESSING: "${{ github.event.inputs.addressing || 'followers' }}"
       APDM_P8_PROVISION_CONCURRENCY: '4'
       APDM_P9_CONCURRENCY: '4'
+      DATA_CHECK_PODS: '10'
       APDM_P11_ENABLED: 'false'
       APDM_FANOUT_PROFILE_ENABLED: 'true'
       COMPOSE: docker compose -f docker-compose-test.yml -f docker-compose-phase8.yml -f docker-compose-fanout-profile.yml
@@ -155,6 +156,7 @@ jobs:
             sudo cp snapshot/apdm-p8-actors.json measurements/apdm-p8-actors.json
             ${COMPOSE} up -d fuseki_test redis mailcatcher
             for attempt in $(seq 1 60); do curl -sS --max-time 2 http://localhost:3040/$/ping >/dev/null 2>&1 && break; sleep 1; done
+            first_count=true
             for count in ${COUNTS}; do
               export APDM_P8_ENABLED=true APDM_P8_COUNT="${count}"
               rm -f "measurements/apdm-p8-${count}.jsonl" "measurements/apdm-fanout-${count}.jsonl"
@@ -163,6 +165,12 @@ jobs:
               for attempt in $(seq 1 180); do curl -sS --max-time 2 http://localhost:3000/ >/dev/null 2>&1 && { ready=true; break; }; sleep 1; done
               [[ "${ready}" == true ]] || { echo "Backend not reachable for ${variant} N=${count}" >&2; exit 1; }
               ${COMPOSE} exec -T backend node scripts/apdm-phase8-warm-restart-ready.js
+              if [[ "${first_count}" == true ]]; then
+                # Data-equivalence check: record the snapshot's IRIs before anything is posted.
+                ${COMPOSE} exec -T backend node scripts/apdm-fanout-dataset-digest.js iris \
+                  /app/backend/measurements/apdm-p8-actors.json "${DATA_CHECK_PODS}" /app/backend/measurements/data-iris.json
+                first_count=false
+              fi
               ${COMPOSE} exec -T -e APDM_P8_ADDRESSING="${APDM_P8_ADDRESSING}" backend \
                 node scripts/apdm-phase8-real-measure.js measure /app/backend/measurements/apdm-p8-actors.json "${count}"
               cp "measurements/apdm-p8-${count}.jsonl" "results/${variant}/"
@@ -172,6 +180,13 @@ jobs:
               # The profiler finalizes asynchronously after local delivery; keep only measured request IDs in the report.
               cp "measurements/apdm-fanout-${count}.jsonl" "results/${variant}/" || true
             done
+            # Every variant posted the same activities to the same Pods: digest what they stored.
+            sleep 15
+            ${COMPOSE} exec -T backend node scripts/apdm-fanout-dataset-digest.js digest \
+              /app/backend/measurements/apdm-p8-actors.json "${DATA_CHECK_PODS}" \
+              /app/backend/measurements/data-iris.json /app/backend/measurements/data-digest.json
+            sudo cp measurements/data-digest.json "results/${variant}/data-digest.json"
+            sudo chmod a+r "results/${variant}/data-digest.json"
           }
           for variant in ${VARIANTS}; do run_variant "${variant}"; done
 
@@ -231,6 +246,17 @@ jobs:
           args=()
           for variant in ${VARIANTS}; do args+=("${variant}=results/${variant}"); done
           node backend/scripts/apdm-fanout-profile-report.js results/report.json results/report.md "${args[@]}"
+          # Data equivalence: every variant must leave the same triples as the first one.
+          first_variant=$(awk '{print $1}' <<<"${VARIANTS}")
+          data_mismatch=false
+          for variant in ${VARIANTS}; do
+            [[ "${variant}" == "${first_variant}" ]] && continue
+            echo "=== DATA EQUIVALENCE ${first_variant} vs ${variant} ==="
+            if ! node backend/scripts/apdm-fanout-dataset-digest.js compare \
+              "results/${first_variant}/data-digest.json" "results/${variant}/data-digest.json"; then
+              data_mismatch=true
+            fi
+          done
           cat results/report.md >> "$GITHUB_STEP_SUMMARY"
           # Also print to the job log, which stays readable where artifact storage is not.
           echo "=== FANOUT REPORT BEGIN (addressing=${APDM_P8_ADDRESSING}) ==="; cat results/report.md; echo '=== FANOUT REPORT END ==='
@@ -242,6 +268,10 @@ jobs:
               console.log("=== FANOUT QUERIES " + v.variant + " ===");
               for (const q of v.queryPaths.slice(0, 80)) console.log(JSON.stringify([q.path, q.operation, q.shapeHash, q.perRecipientCalls, q.perRecipientMs, (q.shape || "").slice(0, 700)]));
             }'
+          if [[ "${data_mismatch}" == true ]]; then
+            echo "::error::A variant stored different data than ${first_variant}; see DATA EQUIVALENCE above" >&2
+            exit 1
+          fi
 
       - name: Upload profile
         if: always()

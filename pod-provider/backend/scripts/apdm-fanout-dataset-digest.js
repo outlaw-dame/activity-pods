@@ -1,0 +1,202 @@
+'use strict';
+
+// Data-equivalence check for the local fan-out profile.
+//
+// Every variant of the profile workflow starts from the same Fuseki/Redis snapshot and posts the same
+// activities (same labels, same sender, same followers). A variant that only changes HOW the write
+// happens (skipped no-op cleanup, reused account lookups, concurrency, combined writes) must leave
+// exactly the same triples in every Pod. This script makes that checkable:
+//
+//   iris   <manifest> <k> <out.json>               before measuring: record every IRI in the sender's and
+//                                                 the first k recipients' datasets.
+//   digest <manifest> <k> <iris.json> <out.json>  after measuring: dump the same datasets, turn every IRI
+//                                                 that was not in the snapshot (activities, objects,
+//                                                 their ACL nodes) into a blank node, replace dateTime
+//                                                 literals by a constant, canonicalize (RDFC-1.0 /
+//                                                 URDNA2015) and hash each dataset.
+//   compare <a.json> <b.json>                     print whether two digests match, and the first
+//                                                 differing lines of the first dataset that differs.
+//
+// Run it inside the backend container, which has the Fuseki endpoint and credentials in its env.
+const fs = require('fs');
+const crypto = require('crypto');
+
+const XSD_DATETIME = 'http://www.w3.org/2001/XMLSchema#dateTime';
+
+function fusekiConfig() {
+  const url = process.env.SEMAPPS_SPARQL_ENDPOINT;
+  const user = process.env.SEMAPPS_JENA_USER;
+  const password = process.env.SEMAPPS_JENA_PASSWORD;
+  if (!url || !user || !password)
+    throw new Error('SEMAPPS_SPARQL_ENDPOINT, SEMAPPS_JENA_USER and SEMAPPS_JENA_PASSWORD are required');
+  return {
+    url: url.endsWith('/') ? url : `${url}/`,
+    auth: `Basic ${Buffer.from(`${user}:${password}`).toString('base64')}`
+  };
+}
+
+async function listDatasets(config) {
+  const response = await fetch(`${config.url}$/datasets`, { headers: { Authorization: config.auth } });
+  if (!response.ok) throw new Error(`Listing datasets failed: ${response.status}`);
+  const body = await response.json();
+  return body.datasets.map(dataset => dataset['ds.name'].replace(/^\//u, ''));
+}
+
+// The datasets that belong to one Pod: its own and any suffixed companions (for example a mirror).
+function podDatasets(all, username) {
+  return all
+    .filter(name => name === username || name.startsWith(`${username}_`) || name.startsWith(`${username}-`))
+    .sort();
+}
+
+async function dumpQuads(config, dataset) {
+  const query = 'SELECT ?s ?p ?o ?g WHERE { { ?s ?p ?o } UNION { GRAPH ?g { ?s ?p ?o } } }';
+  const response = await fetch(`${config.url}${dataset}/query`, {
+    method: 'POST',
+    body: query,
+    headers: {
+      'Content-Type': 'application/sparql-query',
+      Accept: 'application/sparql-results+json',
+      'X-SemappsUser': 'system',
+      Authorization: config.auth
+    }
+  });
+  if (!response.ok) throw new Error(`Dumping ${dataset} failed: ${response.status}`);
+  const body = await response.json();
+  return body.results.bindings;
+}
+
+function selectedPods(manifest, k) {
+  if (!manifest.sender || !Array.isArray(manifest.recipients)) throw new Error('Manifest needs sender and recipients');
+  return [
+    { role: 'sender', username: manifest.sender.username },
+    ...manifest.recipients
+      .slice(0, k)
+      .map((recipient, index) => ({ role: `recipient-${index}`, username: recipient.username }))
+  ];
+}
+
+async function collectIris(manifest, k) {
+  const config = fusekiConfig();
+  const all = await listDatasets(config);
+  const iris = new Set();
+  for (const pod of selectedPods(manifest, k)) {
+    for (const dataset of podDatasets(all, pod.username)) {
+      for (const row of await dumpQuads(config, dataset)) {
+        for (const term of [row.s, row.p, row.o, row.g]) if (term && term.type === 'uri') iris.add(term.value);
+      }
+    }
+  }
+  return [...iris].sort();
+}
+
+function toTerm(term, known, fresh) {
+  if (term.type === 'uri') {
+    if (known.has(term.value)) return { termType: 'NamedNode', value: term.value };
+    if (!fresh.has(term.value)) fresh.set(term.value, `n${fresh.size}`);
+    return { termType: 'BlankNode', value: fresh.get(term.value) };
+  }
+  if (term.type === 'bnode') return { termType: 'BlankNode', value: `b${term.value}` };
+  const datatype =
+    term.datatype ||
+    (term['xml:lang']
+      ? 'http://www.w3.org/1999/02/22-rdf-syntax-ns#langString'
+      : 'http://www.w3.org/2001/XMLSchema#string');
+  return {
+    termType: 'Literal',
+    value: datatype === XSD_DATETIME ? 'normalized-datetime' : term.value,
+    datatype: { termType: 'NamedNode', value: datatype },
+    language: term['xml:lang'] || ''
+  };
+}
+
+async function canonicalDataset(rows, known) {
+  const fresh = new Map();
+  const quads = rows.map(row => ({
+    subject: toTerm(row.s, known, fresh),
+    predicate: toTerm(row.p, known, fresh),
+    object: toTerm(row.o, known, fresh),
+    graph: row.g ? toTerm(row.g, known, fresh) : { termType: 'DefaultGraph', value: '' }
+  }));
+  // Loaded here so `compare` also runs on a host without the backend's node_modules.
+  // eslint-disable-next-line global-require
+  const canonize = require('rdf-canonize');
+  const nquads = await canonize.canonize(quads, { algorithm: 'RDFC-1.0', maxWorkFactor: 3 });
+  return { nquads, quadCount: quads.length, freshIris: fresh.size };
+}
+
+async function digest(manifest, k, knownIris) {
+  const config = fusekiConfig();
+  const all = await listDatasets(config);
+  const known = new Set(knownIris);
+  const result = {};
+  for (const pod of selectedPods(manifest, k)) {
+    for (const dataset of podDatasets(all, pod.username)) {
+      const key = `${pod.role}${dataset.slice(pod.username.length)}`;
+      const { nquads, quadCount, freshIris } = await canonicalDataset(await dumpQuads(config, dataset), known);
+      result[key] = {
+        sha256: crypto.createHash('sha256').update(nquads).digest('hex'),
+        quadCount,
+        freshIris,
+        nquads
+      };
+    }
+  }
+  return result;
+}
+
+function compare(a, b, maxLines = 40) {
+  const keys = [...new Set([...Object.keys(a), ...Object.keys(b)])].sort();
+  const differing = keys.filter(key => !a[key] || !b[key] || a[key].sha256 !== b[key].sha256);
+  const lines = [`datasets compared: ${keys.length}, differing: ${differing.length}`];
+  if (differing.length > 0) {
+    const key = differing[0];
+    lines.push(
+      `first differing dataset: ${key} (quads ${a[key]?.quadCount ?? 'missing'} vs ${b[key]?.quadCount ?? 'missing'})`
+    );
+    const left = new Set((a[key]?.nquads || '').split('\n'));
+    const right = new Set((b[key]?.nquads || '').split('\n'));
+    const onlyLeft = [...left].filter(line => line && !right.has(line)).slice(0, maxLines);
+    const onlyRight = [...right].filter(line => line && !left.has(line)).slice(0, maxLines);
+    for (const line of onlyLeft) lines.push(`- ${line}`);
+    for (const line of onlyRight) lines.push(`+ ${line}`);
+  }
+  return { equal: differing.length === 0, differing, lines };
+}
+
+async function main(argv = process.argv.slice(2)) {
+  const [command, ...args] = argv;
+  if (command === 'iris') {
+    const [manifestPath, k, outPath] = args;
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    const iris = await collectIris(manifest, Number(k));
+    fs.writeFileSync(outPath, JSON.stringify(iris));
+    process.stdout.write(`[APDM-DATA] recorded ${iris.length} snapshot IRIs\n`);
+  } else if (command === 'digest') {
+    const [manifestPath, k, irisPath, outPath] = args;
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    const result = await digest(manifest, Number(k), JSON.parse(fs.readFileSync(irisPath, 'utf8')));
+    fs.writeFileSync(outPath, JSON.stringify(result));
+    for (const [key, value] of Object.entries(result)) {
+      process.stdout.write(
+        `[APDM-DATA] ${key} quads=${value.quadCount} new=${value.freshIris} sha256=${value.sha256.slice(0, 16)}\n`
+      );
+    }
+  } else if (command === 'compare') {
+    const [aPath, bPath] = args;
+    const outcome = compare(JSON.parse(fs.readFileSync(aPath, 'utf8')), JSON.parse(fs.readFileSync(bPath, 'utf8')));
+    for (const line of outcome.lines) process.stdout.write(`${line}\n`);
+    process.exitCode = outcome.equal ? 0 : 3;
+  } else {
+    throw new Error('Usage: apdm-fanout-dataset-digest.js iris|digest|compare ...');
+  }
+}
+
+if (require.main === module) {
+  main().catch(error => {
+    process.stderr.write(`${error.stack || error.message}\n`);
+    process.exitCode = 1;
+  });
+}
+
+module.exports = { toTerm, canonicalDataset, compare, podDatasets, selectedPods };

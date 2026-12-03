@@ -9,7 +9,8 @@ const { ServiceBroker } = require('moleculer');
 const REQUIRED_RECIPIENT_COUNTS = [1, 10, 100, 200, 1000];
 // Exploratory fan-out profiling may also measure 400 (the largest fixture that fits a standard
 // GitHub runner's Fuseki memory); Phase 8 evidence summaries still require exactly the set above.
-const MEASURABLE_RECIPIENT_COUNTS = [...REQUIRED_RECIPIENT_COUNTS, 400];
+// 250 and 500 are steps of the Fuseki memory curve (apdm-fuseki-memory workflow).
+const MEASURABLE_RECIPIENT_COUNTS = [...REQUIRED_RECIPIENT_COUNTS, 250, 400, 500];
 const DEFAULT_BASE_URL = 'http://localhost:3000';
 const DEFAULT_TRANSPORTER_URL = 'redis://redis:6379/12';
 const DEFAULT_PROVISION_CONCURRENCY = 4;
@@ -57,8 +58,9 @@ function createMeasurementRequestId(manifest, label) {
 function isUsernameNotAllowed(error) {
   return Boolean(
     error &&
-      Number(error.status) === 422 &&
-      (error.body?.type === 'USERNAME_NOT_ALLOWED' || /USERNAME_NOT_ALLOWED|username is not available/iu.test(error.message || ''))
+    Number(error.status) === 422 &&
+    (error.body?.type === 'USERNAME_NOT_ALLOWED' ||
+      /USERNAME_NOT_ALLOWED|username is not available/iu.test(error.message || ''))
   );
 }
 
@@ -101,7 +103,9 @@ async function requestJsonOnce(url, options, { timeoutMs = DEFAULT_READY_TIMEOUT
   try {
     response = await fetch(url, { ...options, timeout: timeoutMs });
   } catch (error) {
-    const ambiguous = new Error(`Non-replayable request failed with an ambiguous result: ${error.message || String(error)}`);
+    const ambiguous = new Error(
+      `Non-replayable request failed with an ambiguous result: ${error.message || String(error)}`
+    );
     ambiguous.cause = error;
     ambiguous.ambiguous = true;
     throw ambiguous;
@@ -215,6 +219,15 @@ async function awaitActorBootstrap(broker, actor, predicate, readyTimeoutMs) {
   return actor;
 }
 
+function readExistingManifest(manifestPath) {
+  if (!fs.existsSync(manifestPath)) return null;
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  if (!manifest || typeof manifest.runId !== 'string' || !manifest.sender || !Array.isArray(manifest.recipients)) {
+    throw new Error(`Cannot append to ${manifestPath}: not a provisioning manifest`);
+  }
+  return manifest;
+}
+
 async function provisionActors({
   manifestPath,
   recipientCount,
@@ -224,22 +237,31 @@ async function provisionActors({
   batchSize,
   bootstrapConcurrency,
   readyTimeoutMs,
-  runId
+  runId,
+  append = false
 }) {
+  // append: grow an existing manifest to recipientCount instead of starting over, keeping its run ID,
+  // sender and recipients (used to measure Fuseki memory at several Pod counts in one run).
+  const existing = append ? readExistingManifest(manifestPath) : null;
+  if (existing && existing.recipients.length >= recipientCount) return existing;
   const broker = createRemoteBroker(transporterUrl);
   await broker.start();
   try {
     await broker.waitForServices(['auth', 'activitypub.outbox', 'activitypub.actor'], readyTimeoutMs);
-    const prefix = normalizeRunId(runId);
+    const prefix = existing ? existing.runId : normalizeRunId(runId);
     const password = process.env.APDM_P8_SIGNUP_PASSWORD || 'Phase8MeasurePass123!';
     const startedAt = Date.now();
 
-    const sender = await signupWithCandidateRetries({ baseUrl, password, runId: prefix, role: 'sender' });
-    await awaitActorBootstrap(broker, sender, 'outbox', readyTimeoutMs);
+    let sender = existing?.sender;
+    if (!sender) {
+      sender = await signupWithCandidateRetries({ baseUrl, password, runId: prefix, role: 'sender' });
+      await awaitActorBootstrap(broker, sender, 'outbox', readyTimeoutMs);
+    }
 
-    const indexes = Array.from({ length: recipientCount }, (_, index) => index + 1);
-    const recipients = [];
-    let completed = 0;
+    const recipients = existing ? [...existing.recipients] : [];
+    const firstIndex = recipients.length + 1;
+    const indexes = Array.from({ length: recipientCount - recipients.length }, (_, index) => firstIndex + index);
+    let completed = recipients.length;
 
     for (const indexBatch of chunk(indexes, batchSize)) {
       const signedUp = await boundedMap(indexBatch, concurrency, index =>
@@ -253,7 +275,7 @@ async function provisionActors({
       completed += completedBatch.length;
 
       const elapsedSeconds = Math.max(0.001, (Date.now() - startedAt) / 1000);
-      const rate = completed / elapsedSeconds;
+      const rate = (completed - firstIndex + 1) / elapsedSeconds;
       process.stdout.write(
         `[APDM-P8] provisioned ${completed}/${recipientCount} recipients elapsed=${elapsedSeconds.toFixed(1)}s rate=${rate.toFixed(2)}/s\n`
       );
@@ -338,13 +360,21 @@ async function syncSenderFollowers(broker, manifest, recipients, readyTimeoutMs)
   let removed = 0;
   for (const itemUri of current) {
     if (!wanted.has(itemUri)) {
-      await broker.call('activitypub.collection.remove', { collectionUri: followersUri, itemUri }, { meta: { webId: 'system' } });
+      await broker.call(
+        'activitypub.collection.remove',
+        { collectionUri: followersUri, itemUri },
+        { meta: { webId: 'system' } }
+      );
       removed += 1;
     }
   }
   for (const itemUri of wanted) {
     if (!current.has(itemUri)) {
-      await broker.call('activitypub.collection.add', { collectionUri: followersUri, itemUri }, { meta: { webId: 'system' } });
+      await broker.call(
+        'activitypub.collection.add',
+        { collectionUri: followersUri, itemUri },
+        { meta: { webId: 'system' } }
+      );
       added += 1;
     }
   }
@@ -375,7 +405,16 @@ async function postMeasuredActivity(broker, manifest, recipients, label, followe
   return { requestId, result };
 }
 
-async function measure({ manifestPath, recipientCount, samples, warmups, outputPath, transporterUrl, readyTimeoutMs, sampleTimeoutMs }) {
+async function measure({
+  manifestPath,
+  recipientCount,
+  samples,
+  warmups,
+  outputPath,
+  transporterUrl,
+  readyTimeoutMs,
+  sampleTimeoutMs
+}) {
   if (!MEASURABLE_RECIPIENT_COUNTS.includes(recipientCount)) {
     throw new Error(`recipientCount must be one of ${MEASURABLE_RECIPIENT_COUNTS.join(', ')}`);
   }
@@ -384,7 +423,9 @@ async function measure({ manifestPath, recipientCount, samples, warmups, outputP
   }
   const configuredCount = Number(process.env.SEMAPPS_APDM_PHASE8_RECIPIENT_COUNT);
   if (configuredCount !== recipientCount) {
-    throw new Error(`Configured instrumentation recipient count ${configuredCount} does not match runner count ${recipientCount}`);
+    throw new Error(
+      `Configured instrumentation recipient count ${configuredCount} does not match runner count ${recipientCount}`
+    );
   }
 
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
@@ -398,7 +439,9 @@ async function measure({ manifestPath, recipientCount, samples, warmups, outputP
   try {
     await broker.waitForServices(['activitypub.outbox', 'activitypub.actor'], readyTimeoutMs);
     const followersUri =
-      addressingMode() === 'followers' ? await syncSenderFollowers(broker, manifest, recipients, readyTimeoutMs) : undefined;
+      addressingMode() === 'followers'
+        ? await syncSenderFollowers(broker, manifest, recipients, readyTimeoutMs)
+        : undefined;
     fs.rmSync(outputPath, { force: true });
 
     for (let index = 0; index < warmups; index += 1) {
@@ -445,7 +488,11 @@ async function main(argv = process.argv.slice(2)) {
   const command = argv[0];
   const baseUrl = process.env.APDM_P8_BACKEND_BASE_URL || DEFAULT_BASE_URL;
   const transporterUrl = process.env.SEMAPPS_REDIS_TRANSPORTER_URL || DEFAULT_TRANSPORTER_URL;
-  const readyTimeoutMs = positiveInteger(process.env.APDM_P8_READY_TIMEOUT_MS, DEFAULT_READY_TIMEOUT_MS, 'ready timeout');
+  const readyTimeoutMs = positiveInteger(
+    process.env.APDM_P8_READY_TIMEOUT_MS,
+    DEFAULT_READY_TIMEOUT_MS,
+    'ready timeout'
+  );
 
   if (command === 'provision') {
     const manifestPath = path.resolve(argv[1] || './measurements/apdm-p8-actors.json');
@@ -474,7 +521,8 @@ async function main(argv = process.argv.slice(2)) {
       batchSize,
       bootstrapConcurrency,
       readyTimeoutMs,
-      runId: process.env.APDM_P8_RUN_ID
+      runId: process.env.APDM_P8_RUN_ID,
+      append: process.env.APDM_P8_PROVISION_APPEND === 'true'
     });
     process.stdout.write(
       `${JSON.stringify({ ok: true, command, manifestPath, recipients: manifest.recipients.length, sender: manifest.sender.webId })}\n`
@@ -505,11 +553,15 @@ async function main(argv = process.argv.slice(2)) {
       readyTimeoutMs,
       sampleTimeoutMs
     });
-    process.stdout.write(`${JSON.stringify({ ok: true, command, recipientCount, samples: records.length, outputPath })}\n`);
+    process.stdout.write(
+      `${JSON.stringify({ ok: true, command, recipientCount, samples: records.length, outputPath })}\n`
+    );
     return;
   }
 
-  throw new Error('Usage: node scripts/apdm-phase8-real-measure.js provision <manifest> [maxRecipients] | measure <manifest> <recipientCount>');
+  throw new Error(
+    'Usage: node scripts/apdm-phase8-real-measure.js provision <manifest> [maxRecipients] | measure <manifest> <recipientCount>'
+  );
 }
 
 if (require.main === module) {
@@ -531,6 +583,8 @@ module.exports = {
   normalizeRunId,
   positiveInteger,
   postMeasuredActivity,
+  provisionActors,
+  readExistingManifest,
   readJsonLines,
   requestJsonOnce,
   signupWithCandidateRetries,

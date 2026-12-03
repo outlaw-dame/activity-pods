@@ -61,8 +61,6 @@ module.exports = {
     Number(process.env.SEMAPPS_APDM_PHASE11_QUERY_ATTRIBUTION_MAX_KEYS) || 4096,
   APDM_PHASE11_QUERY_ATTRIBUTION_MAX_CONTEXTS:
     Number(process.env.SEMAPPS_APDM_PHASE11_QUERY_ATTRIBUTION_MAX_CONTEXTS) || 65536,
-  // Coalesce identical cacher.clean(pattern) calls; default OFF (see middlewares/apdm-coalesce-cache-clean.js).
-  APDM_COALESCE_CACHE_CLEAN_ENABLED: process.env.APDM_COALESCE_CACHE_CLEAN === 'true',
   // Local fan-out call-path profile: measurement only, default OFF.
   APDM_FANOUT_CALL_PATH_PROFILE_ENABLED: process.env.SEMAPPS_APDM_FANOUT_CALL_PATH_PROFILE_ENABLED === 'true',
   APDM_FANOUT_CALL_PATH_PROFILE_OUTPUT:

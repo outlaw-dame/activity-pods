@@ -22,6 +22,11 @@ const fs = require('fs');
 const crypto = require('crypto');
 
 const XSD_DATETIME = 'http://www.w3.org/2001/XMLSchema#dateTime';
+// IRIs minted during the run (activities, objects and their ACL nodes) end in a fresh UUID. Other IRIs
+// that were not in the snapshot (for example followers added by the run's setup) are the same in every
+// variant, so they stay named: turning them into blank nodes too would make canonicalization explode
+// on hundreds of indistinguishable nodes.
+const MINTED_IRI = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/iu;
 
 function fusekiConfig() {
   const url = process.env.SEMAPPS_SPARQL_ENDPOINT;
@@ -92,7 +97,7 @@ async function collectIris(manifest, k) {
 
 function toTerm(term, known, fresh) {
   if (term.type === 'uri') {
-    if (known.has(term.value)) return { termType: 'NamedNode', value: term.value };
+    if (known.has(term.value) || !MINTED_IRI.test(term.value)) return { termType: 'NamedNode', value: term.value };
     if (!fresh.has(term.value)) fresh.set(term.value, `n${fresh.size}`);
     return { termType: 'BlankNode', value: fresh.get(term.value) };
   }

@@ -26,11 +26,19 @@ function rows(activity, note, published, content = 'hello') {
 describe('fan-out dataset digest', () => {
   test('new IRIs and timestamps do not change the digest', async () => {
     const a = await canonicalDataset(
-      rows('https://pod.example/bob/data/1', 'https://pod.example/bob/data/2', '2026-12-03T10:00:00Z'),
+      rows(
+        'https://pod.example/bob/data/0b7e2a52-6c1f-4d4e-9d0a-1f1e2a3b4c5d',
+        'https://pod.example/bob/data/1c8f3b63-7d2a-4e5f-8e1b-2a2f3b4c5d6e',
+        '2026-12-03T10:00:00Z'
+      ),
       KNOWN
     );
     const b = await canonicalDataset(
-      rows('https://pod.example/bob/data/x', 'https://pod.example/bob/data/y', '2026-12-04T11:00:00Z'),
+      rows(
+        'https://pod.example/bob/data/9a9e2a52-6c1f-4d4e-9d0a-1f1e2a3b4c5d',
+        'https://pod.example/bob/data/8b8f3b63-7d2a-4e5f-8e1b-2a2f3b4c5d6e',
+        '2026-12-04T11:00:00Z'
+      ),
       KNOWN
     );
     expect(a.nquads).toBe(b.nquads);
@@ -38,19 +46,41 @@ describe('fan-out dataset digest', () => {
   });
 
   test('a missing triple, other content or another graph changes the digest', async () => {
-    const base = rows('https://pod.example/bob/data/1', 'https://pod.example/bob/data/2', '2026-12-03T10:00:00Z');
+    const base = rows(
+      'https://pod.example/bob/data/0b7e2a52-6c1f-4d4e-9d0a-1f1e2a3b4c5d',
+      'https://pod.example/bob/data/1c8f3b63-7d2a-4e5f-8e1b-2a2f3b4c5d6e',
+      '2026-12-03T10:00:00Z'
+    );
     const a = await canonicalDataset(base, KNOWN);
     expect((await canonicalDataset(base.slice(1), KNOWN)).nquads).not.toBe(a.nquads);
     expect(
       (
         await canonicalDataset(
-          rows('https://pod.example/bob/data/1', 'https://pod.example/bob/data/2', 'x', 'bye'),
+          rows(
+            'https://pod.example/bob/data/0b7e2a52-6c1f-4d4e-9d0a-1f1e2a3b4c5d',
+            'https://pod.example/bob/data/1c8f3b63-7d2a-4e5f-8e1b-2a2f3b4c5d6e',
+            'x',
+            'bye'
+          ),
           KNOWN
         )
       ).nquads
     ).not.toBe(a.nquads);
     const moved = base.map((row, index) => (index === 3 ? { ...row, g: undefined } : row));
     expect((await canonicalDataset(moved, KNOWN)).nquads).not.toBe(a.nquads);
+  });
+
+  test('IRIs added by setup stay named, so hundreds of followers canonicalize quickly', async () => {
+    const followers = Array.from({ length: 400 }, (_, i) => ({
+      s: uri('https://pod.example/alice/followers'),
+      p: uri(`${AS}items`),
+      o: uri(`https://pod.example/p8mr${String(i).padStart(16, '0')}`)
+    }));
+    const started = Date.now();
+    const result = await canonicalDataset(followers, KNOWN);
+    expect(result.freshIris).toBe(0);
+    expect(result.nquads).toContain('<https://pod.example/p8mr0000000000000399>');
+    expect(Date.now() - started).toBeLessThan(5000);
   });
 
   test('compare reports the first differing dataset', () => {

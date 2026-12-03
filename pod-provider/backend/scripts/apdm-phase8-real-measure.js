@@ -305,15 +305,62 @@ function assertUsableRecord(record, recipientCount, expectedRequestId) {
   }
 }
 
-async function postMeasuredActivity(broker, manifest, recipients, label) {
+const AS_PUBLIC = 'https://www.w3.org/ns/activitystreams#Public';
+
+// APDM_P8_ADDRESSING=direct (default, historical Phase 8 shape): one Note addressed `to` every recipient,
+// which is a direct message and also triggers per-recipient mail notifications.
+// APDM_P8_ADDRESSING=followers: an ordinary public post `to` Public and `cc` the sender's followers collection,
+// whose membership is set to exactly the N recipients before measuring (setup, not measured work).
+function addressingMode() {
+  const mode = process.env.APDM_P8_ADDRESSING || 'direct';
+  if (mode !== 'direct' && mode !== 'followers') throw new Error(`Unsupported APDM_P8_ADDRESSING ${mode}`);
+  return mode;
+}
+
+async function syncSenderFollowers(broker, manifest, recipients, readyTimeoutMs) {
+  const followersUri = await waitForCollection(broker, manifest.sender, 'followers', readyTimeoutMs);
+  const rows = await broker.call(
+    'triplestore.query',
+    {
+      query: `SELECT ?item WHERE { <${followersUri}> <https://www.w3.org/ns/activitystreams#items> ?item }`,
+      accept: 'application/json',
+      dataset: manifest.sender.username,
+      webId: 'system'
+    },
+    { timeout: readyTimeoutMs }
+  );
+  const current = new Set((rows || []).map(row => row.item && row.item.value).filter(Boolean));
+  const wanted = new Set(recipients.map(recipient => recipient.webId));
+  let added = 0;
+  let removed = 0;
+  for (const itemUri of current) {
+    if (!wanted.has(itemUri)) {
+      await broker.call('activitypub.collection.remove', { collectionUri: followersUri, itemUri }, { meta: { webId: 'system' } });
+      removed += 1;
+    }
+  }
+  for (const itemUri of wanted) {
+    if (!current.has(itemUri)) {
+      await broker.call('activitypub.collection.add', { collectionUri: followersUri, itemUri }, { meta: { webId: 'system' } });
+      added += 1;
+    }
+  }
+  process.stdout.write(`[APDM-P8] followers of sender set to ${wanted.size} (added ${added}, removed ${removed})\n`);
+  return followersUri;
+}
+
+async function postMeasuredActivity(broker, manifest, recipients, label, followersUri) {
   const requestId = createMeasurementRequestId(manifest, label);
+  const addressing = followersUri
+    ? { to: [AS_PUBLIC], cc: [followersUri] }
+    : { to: recipients.map(recipient => recipient.webId) };
   const result = await broker.call(
     'activitypub.outbox.post',
     {
       collectionUri: manifest.sender.outbox,
       type: 'Create',
       actor: manifest.sender.webId,
-      to: recipients.map(recipient => recipient.webId),
+      ...addressing,
       object: { type: 'Note', content: `APDM Phase 8 local fan-out measurement ${label}` }
     },
     {
@@ -347,6 +394,8 @@ async function measure({ manifestPath, recipientCount, samples, warmups, outputP
   await broker.start();
   try {
     await broker.waitForServices(['activitypub.outbox', 'activitypub.actor'], readyTimeoutMs);
+    const followersUri =
+      addressingMode() === 'followers' ? await syncSenderFollowers(broker, manifest, recipients, readyTimeoutMs) : undefined;
     fs.rmSync(outputPath, { force: true });
 
     for (let index = 0; index < warmups; index += 1) {
@@ -354,7 +403,8 @@ async function measure({ manifestPath, recipientCount, samples, warmups, outputP
         broker,
         manifest,
         recipients,
-        `warmup-${recipientCount}-${index + 1}`
+        `warmup-${recipientCount}-${index + 1}`,
+        followersUri
       );
       const record = await waitForRecordByRequestId(outputPath, requestId, sampleTimeoutMs);
       assertUsableRecord(record, recipientCount, requestId);
@@ -368,7 +418,8 @@ async function measure({ manifestPath, recipientCount, samples, warmups, outputP
         broker,
         manifest,
         recipients,
-        `sample-${recipientCount}-${index + 1}`
+        `sample-${recipientCount}-${index + 1}`,
+        followersUri
       );
       expectedRequestIds.push(requestId);
       const record = await waitForRecordByRequestId(outputPath, requestId, sampleTimeoutMs);

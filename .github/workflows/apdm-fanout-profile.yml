@@ -23,6 +23,10 @@ on:
         description: Space-separated variants (see run_variant in this file), or 'none'
         required: false
         default: 'baseline skip-noop'
+      addressing:
+        description: "followers (public post to the sender's followers) or direct (historical Phase 8 DM-to-N shape)"
+        required: false
+        default: 'followers'
       cpu_variants:
         description: Variants to CPU-profile at the largest N with the call-path profiler off ('none' to skip)
         required: false
@@ -36,6 +40,9 @@ on:
       - 'pod-provider/backend/lib/apdm-fanout-call-path-profile.js'
       - 'pod-provider/backend/scripts/apdm-fanout-profile-report.js'
       - 'pod-provider/backend/scripts/apdm-cpuprofile-summary.js'
+      - 'pod-provider/backend/scripts/apdm-phase8-real-measure.js'
+      - 'pod-provider/backend/services/**'
+      - 'pod-provider/backend/utils/**'
       - 'pod-provider/backend/scripts/patch-semapps-*.js'
       - 'pod-provider/backend/package.json'
       - 'pod-provider/docker/backend.dockerfile'
@@ -63,6 +70,7 @@ jobs:
       APDM_P8_WARMUPS: "${{ github.event.inputs.warmups || '1' }}"
       VARIANTS: "${{ github.event.inputs.variants || 'baseline skip-noop' }}"
       CPU_VARIANTS: "${{ github.event.inputs.cpu_variants || 'skip-noop' }}"
+      APDM_P8_ADDRESSING: "${{ github.event.inputs.addressing || 'followers' }}"
       APDM_P8_PROVISION_CONCURRENCY: '4'
       APDM_P9_CONCURRENCY: '4'
       APDM_P11_ENABLED: 'false'
@@ -146,7 +154,7 @@ jobs:
               for attempt in $(seq 1 180); do curl -sS --max-time 2 http://localhost:3000/ >/dev/null 2>&1 && { ready=true; break; }; sleep 1; done
               [[ "${ready}" == true ]] || { echo "Backend not reachable for ${variant} N=${count}" >&2; exit 1; }
               ${COMPOSE} exec -T backend node scripts/apdm-phase8-warm-restart-ready.js
-              ${COMPOSE} exec -T backend \
+              ${COMPOSE} exec -T -e APDM_P8_ADDRESSING="${APDM_P8_ADDRESSING}" backend \
                 node scripts/apdm-phase8-real-measure.js measure /app/backend/measurements/apdm-p8-actors.json "${count}"
               cp "measurements/apdm-p8-${count}.jsonl" "results/${variant}/"
               # The profiler finalizes asynchronously after local delivery; keep only measured request IDs in the report.
@@ -184,7 +192,7 @@ jobs:
             ${COMPOSE} up -d --force-recreate --no-deps backend
             for attempt in $(seq 1 180); do curl -sS --max-time 2 http://localhost:3000/ >/dev/null 2>&1 && break; sleep 1; done
             ${COMPOSE} exec -T backend node scripts/apdm-phase8-warm-restart-ready.js
-            ${COMPOSE} exec -T -e NODE_OPTIONS= backend \
+            ${COMPOSE} exec -T -e NODE_OPTIONS= -e APDM_P8_ADDRESSING="${APDM_P8_ADDRESSING}" backend \
               node scripts/apdm-phase8-real-measure.js measure /app/backend/measurements/apdm-p8-actors.json "${max}"
             echo "=== CPU P8 ${variant} N=${max} (profiler off, cpu-prof on) ==="
             cat "measurements/apdm-p8-${max}.jsonl" | node -e 'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>{for(const l of d.trim().split("\n")){const r=JSON.parse(l);console.log(JSON.stringify({elapsedMs:r.elapsedMs,cpuMs:r.cpuUserMs+r.cpuSystemMs,actions:r.actionCount,fuseki:r.fuseki.requestCount}))}})'
@@ -207,7 +215,7 @@ jobs:
           node backend/scripts/apdm-fanout-profile-report.js results/report.json results/report.md "${args[@]}"
           cat results/report.md >> "$GITHUB_STEP_SUMMARY"
           # Also print to the job log, which stays readable where artifact storage is not.
-          echo '=== FANOUT REPORT BEGIN ==='; cat results/report.md; echo '=== FANOUT REPORT END ==='
+          echo "=== FANOUT REPORT BEGIN (addressing=${APDM_P8_ADDRESSING}) ==="; cat results/report.md; echo '=== FANOUT REPORT END ==='
           node -e '
             const r = require("./results/report.json");
             for (const v of r.results) {

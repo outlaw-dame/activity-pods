@@ -35,7 +35,11 @@ describe('ldp.remote.store no-op cleanup patch', () => {
     const ctx = {
       meta: {},
       params: {
-        resource: { id: 'https://remote.example/activity/1', type: 'Create', '@context': 'https://www.w3.org/ns/activitystreams' },
+        resource: {
+          id: 'https://remote.example/activity/1',
+          type: 'Create',
+          '@context': 'https://www.w3.org/ns/activitystreams'
+        },
         mirrorGraph: false,
         keepInSync: false,
         dataset: 'alice'
@@ -68,30 +72,34 @@ describe('ldp.remote.store no-op cleanup patch', () => {
     expect(patchRemoteStore(once)).toEqual({ source: once, changed: false });
   });
 
-  test('flag OFF keeps the upstream DELETE and orphan cleanup without an extra query', async () => {
+  test('opt-out (false) keeps the upstream DELETE and orphan cleanup without an extra query', async () => {
+    process.env[ENV] = 'false';
     const { calls } = await run(loadPatchedAction(), { exists: false });
     const names = calls.map(call => call.name);
     expect(names).toEqual(['triplestore.update', 'triplestore.deleteOrphanBlankNodes', 'triplestore.insert']);
   });
 
-  test('flag ON skips DELETE and orphan cleanup only when the resource has no triples', async () => {
-    process.env[ENV] = 'true';
-    const absent = await run(loadPatchedAction(), { exists: false });
-    expect(absent.calls.map(call => call.name)).toEqual(['triplestore.query', 'triplestore.insert']);
-    expect(absent.calls[0].params.query).toMatch(/ASK/u);
-    expect(absent.calls[0].params.dataset).toBe('alice');
-    expect(absent.ctx.emit).toHaveBeenCalledWith('ldp.remote.stored', expect.any(Object), expect.any(Object));
+  test.each([undefined, 'true', ''])(
+    'default/on (%p) skips DELETE and orphan cleanup only when the resource has no triples',
+    async value => {
+      if (value !== undefined) process.env[ENV] = value;
+      const absent = await run(loadPatchedAction(), { exists: false });
+      expect(absent.calls.map(call => call.name)).toEqual(['triplestore.query', 'triplestore.insert']);
+      expect(absent.calls[0].params.query).toMatch(/ASK/u);
+      expect(absent.calls[0].params.dataset).toBe('alice');
+      expect(absent.ctx.emit).toHaveBeenCalledWith('ldp.remote.stored', expect.any(Object), expect.any(Object));
 
-    const present = await run(loadPatchedAction(), { exists: true });
-    expect(present.calls.map(call => call.name)).toEqual([
-      'triplestore.query',
-      'triplestore.update',
-      'triplestore.deleteOrphanBlankNodes',
-      'triplestore.insert'
-    ]);
-  });
+      const present = await run(loadPatchedAction(), { exists: true });
+      expect(present.calls.map(call => call.name)).toEqual([
+        'triplestore.query',
+        'triplestore.update',
+        'triplestore.deleteOrphanBlankNodes',
+        'triplestore.insert'
+      ]);
+    }
+  );
 
-  test('flag ON fails open to the upstream path when the existence check errors', async () => {
+  test('on by default, fails open to the upstream path when the existence check errors', async () => {
     process.env[ENV] = 'true';
     const { calls } = await run(loadPatchedAction(), { exists: false, askThrows: true });
     expect(calls.map(call => call.name)).toEqual([

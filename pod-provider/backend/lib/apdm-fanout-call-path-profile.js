@@ -80,7 +80,10 @@ function createFanoutCallPathProfile(options = {}) {
     Number.isInteger(options.maxPathDepth) && options.maxPathDepth > 1 ? options.maxPathDepth : DEFAULT_MAX_PATH_DEPTH;
   const recipientCount = Number(options.recipientCount);
   const caseLabel = options.caseLabel || undefined;
-  const variant = typeof options.variant === 'string' && /^[A-Za-z0-9_.-]{1,64}$/u.test(options.variant) ? options.variant : undefined;
+  const variant =
+    typeof options.variant === 'string' && /^[A-Za-z0-9_.-]{1,64}$/u.test(options.variant)
+      ? options.variant
+      : undefined;
   const onInstrumentationError =
     typeof options.onInstrumentationError === 'function' ? options.onInstrumentationError : () => {};
   const reportError = error => {
@@ -126,7 +129,9 @@ function createFanoutCallPathProfile(options = {}) {
     const actions = [...trace.actions.entries()]
       .map(([actionPath, value]) => ({ path: actionPath, ...value }))
       .sort((a, b) => b.count - a.count || a.path.localeCompare(b.path));
-    const queries = [...trace.queries.values()].sort((a, b) => b.count - a.count || b.totalDurationMs - a.totalDurationMs);
+    const queries = [...trace.queries.values()].sort(
+      (a, b) => b.count - a.count || b.totalDurationMs - a.totalDurationMs
+    );
     const shapes = Object.fromEntries(trace.shapes);
     const record = {
       version: 1,
@@ -192,7 +197,12 @@ function createFanoutCallPathProfile(options = {}) {
       if (!registered || traceStorage.getStore()) return processFn.call(this, job);
       const { trace, parentPath } = registered;
       const jobPath = joinPath(parentPath, `job:${queueName}`, maxPathDepth);
-      bump(trace.actions, jobPath, () => ({ count: 0, errorCount: 0, totalDurationMs: 0 }), () => {});
+      bump(
+        trace.actions,
+        jobPath,
+        () => ({ count: 0, errorCount: 0, totalDurationMs: 0 }),
+        () => {}
+      );
       const started = performance.now();
       let failed = false;
       try {
@@ -238,14 +248,23 @@ function createFanoutCallPathProfile(options = {}) {
         let actionPath;
         try {
           const parentPath =
-            (ctx && ctx.parentID != null && trace.contextPaths.get(String(ctx.parentID))) || pathStorage.getStore() || '';
+            (ctx && ctx.parentID != null && trace.contextPaths.get(String(ctx.parentID))) ||
+            pathStorage.getStore() ||
+            '';
           actionPath = joinPath(parentPath, actionName, maxPathDepth);
           if (ctx && ctx.id != null) {
             if (trace.contextPaths.size < maxContexts) trace.contextPaths.set(String(ctx.id), actionPath);
             else trace.droppedContexts += 1;
           }
           trace.totalActions += 1;
-          if (!bump(trace.actions, actionPath, () => ({ count: 0, errorCount: 0, totalDurationMs: 0 }), () => {})) {
+          if (
+            !bump(
+              trace.actions,
+              actionPath,
+              () => ({ count: 0, errorCount: 0, totalDurationMs: 0 }),
+              () => {}
+            )
+          ) {
             trace.droppedPaths += 1;
           }
         } catch (error) {
@@ -288,7 +307,8 @@ function createFanoutCallPathProfile(options = {}) {
                   }
                 );
                 if (!recorded) trace.droppedPaths += 1;
-                if (!trace.shapes.has(shapeHash) && trace.shapes.size < maxPaths) trace.shapes.set(shapeHash, shapeText);
+                if (!trace.shapes.has(shapeHash) && trace.shapes.size < maxPaths)
+                  trace.shapes.set(shapeHash, shapeText);
               }
             } catch (error) {
               reportError(error);

@@ -54,7 +54,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: apdm-fanout-profile-${{ github.ref }}
+  # Dispatches with different counts may run side by side (e.g. a 200 comparison and a 1,000 run).
+  group: apdm-fanout-profile-${{ github.ref }}-${{ github.event.inputs.counts || 'push' }}
   cancel-in-progress: true
 
 jobs:
@@ -112,7 +113,7 @@ jobs:
           APDM_P8_ENABLED=false APDM_P8_COUNT=0 APDM_FANOUT_PROFILE_ENABLED=false ${COMPOSE} up -d --no-deps backend
           for attempt in $(seq 1 180); do curl -sS --max-time 2 http://localhost:3000/ >/dev/null 2>&1 && break; sleep 1; done
           # Resource trace so a runner shutdown can be diagnosed afterwards.
-          ( while true; do echo "[resources] $(date -u +%T) $(free -m | awk '/Mem/{print "mem_used_mb="$3" avail_mb="$7}') $(df -m . | awk 'NR==2{print "disk_free_mb="$4}')"; sleep 60; done ) &
+          ( while true; do echo "[resources] $(date -u +%T) $(free -m | awk '/Mem/{print "mem_used_mb="$3" avail_mb="$7}') $(df -m . | awk 'NR==2{print "disk_free_mb="$4}')"; docker stats --no-stream --format '[resources]   {{.Name}} mem={{.MemUsage}} cpu={{.CPUPerc}}' 2>/dev/null || true; sleep 60; done ) &
           monitor_pid=$!
           trap 'kill ${monitor_pid} 2>/dev/null || true' EXIT
           APDM_FANOUT_PROFILE_ENABLED=false ${COMPOSE} exec -T backend \
@@ -130,7 +131,7 @@ jobs:
           run_variant() {
             local variant="$1"
             # Variant switches. Every variant starts from the identical snapshot.
-            export APDM_P10_DATASET_EXIST_MEMO_ENABLED=true APDM_SKIP_NOOP=false APDM_INDEXED_CACHE=false APDM_INBOX_SE=
+            export APDM_P10_DATASET_EXIST_MEMO_ENABLED=true APDM_SKIP_NOOP=false APDM_INDEXED_CACHE=false APDM_INBOX_SE= APDM_SYNC_REUSE=false
             case "${variant%-c[0-9]*}" in
               baseline) ;;                                     # post-Phase-10 profile (memo ON), as Phase 11
               memo-off) export APDM_P10_DATASET_EXIST_MEMO_ENABLED=false ;;  # current production default
@@ -140,6 +141,7 @@ jobs:
               reduced) export APDM_SKIP_NOOP=true APDM_INDEXED_CACHE=true ;;
               reduced-memo-off) export APDM_P10_DATASET_EXIST_MEMO_ENABLED=false APDM_SKIP_NOOP=true APDM_INDEXED_CACHE=true ;;
               reduced-inbox) export APDM_SKIP_NOOP=true APDM_INDEXED_CACHE=true APDM_INBOX_SE=match ;;
+              optimized) export APDM_SKIP_NOOP=true APDM_INDEXED_CACHE=true APDM_INBOX_SE=match APDM_SYNC_REUSE=true ;;
               *) echo "Unknown variant ${variant}" >&2; exit 1 ;;
             esac
             # Optional concurrency suffix, e.g. reduced-c16; the base name selects the switches above.
@@ -180,7 +182,7 @@ jobs:
           set -euo pipefail
           max=$(tr ' ' '\n' <<<"${COUNTS}" | sort -n | tail -1)
           for variant in ${CPU_VARIANTS}; do
-            export APDM_P10_DATASET_EXIST_MEMO_ENABLED=true APDM_SKIP_NOOP=false APDM_INDEXED_CACHE=false APDM_INBOX_SE=
+            export APDM_P10_DATASET_EXIST_MEMO_ENABLED=true APDM_SKIP_NOOP=false APDM_INDEXED_CACHE=false APDM_INBOX_SE= APDM_SYNC_REUSE=false
             case "${variant%-c[0-9]*}" in
               baseline) ;;
               memo-off) export APDM_P10_DATASET_EXIST_MEMO_ENABLED=false ;;
@@ -190,6 +192,7 @@ jobs:
               reduced) export APDM_SKIP_NOOP=true APDM_INDEXED_CACHE=true ;;
               reduced-memo-off) export APDM_P10_DATASET_EXIST_MEMO_ENABLED=false APDM_SKIP_NOOP=true APDM_INDEXED_CACHE=true ;;
               reduced-inbox) export APDM_SKIP_NOOP=true APDM_INDEXED_CACHE=true APDM_INBOX_SE=match ;;
+              optimized) export APDM_SKIP_NOOP=true APDM_INDEXED_CACHE=true APDM_INBOX_SE=match APDM_SYNC_REUSE=true ;;
               *) echo "Unknown variant ${variant}" >&2; exit 1 ;;
             esac
             if [ "${APDM_INBOX_SE}" = match ]; then export APDM_INBOX_SE="${APDM_P9_CONCURRENCY:-4}"; fi

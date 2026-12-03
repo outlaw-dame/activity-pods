@@ -8,7 +8,7 @@
 // Pod, so a 1,000-follower post runs 3,000 whole-dataset orphan scans that cannot delete
 // anything this call created.
 //
-// With APDM_REMOTE_STORE_SKIP_NOOP_CLEANUP=true (default OFF), the patched action first asks
+// By default (opt out with APDM_REMOTE_STORE_SKIP_NOOP_CLEANUP=false), the patched action first asks
 // whether the resource has any triple in the target dataset/graph. Only when it does are the
 // DELETE and the orphan cleanup run, exactly as upstream. When it has none, the DELETE would
 // remove nothing, so no blank node can become orphaned by this call; the upstream cleanup would
@@ -20,7 +20,7 @@ const vm = require('vm');
 
 const PACKAGE = '@semapps/ldp';
 const VERSION = '1.1.4';
-const MARKER = 'APDM_REMOTE_STORE_SKIP_NOOP_CLEANUP_V1';
+const MARKER = 'APDM_REMOTE_STORE_SKIP_NOOP_CLEANUP_V2';
 const ENV = 'APDM_REMOTE_STORE_SKIP_NOOP_CLEANUP';
 
 const BEFORE = `    // Delete the existing cached resource (if it exists)
@@ -45,7 +45,7 @@ const BEFORE = `    // Delete the existing cached resource (if it exists)
 
 const AFTER = `    // ${MARKER}: skip the no-op DELETE and orphan scan when the resource has no triples here.
     let apdmResourceMayExist = true;
-    if (process.env.${ENV} === 'true') {
+    if (process.env.${ENV} !== 'false') {
       try {
         apdmResourceMayExist =
           (await ctx.call('triplestore.query', {
@@ -122,7 +122,7 @@ function applyPatch() {
         const result = patchRemoteStore(original);
         if (result.changed) fs.writeFileSync(file, result.source, 'utf8');
         process.stdout.write(
-          `[APDM] ${result.changed ? 'patched' : 'verified'} ldp.remote.store no-op cleanup skip (default OFF, ${ENV})\n`
+          `[APDM] ${result.changed ? 'patched' : 'verified'} ldp.remote.store no-op cleanup skip (default ON, ${ENV}=false opts out)\n`
         );
         return result;
       }

@@ -29,6 +29,7 @@ ADD backend/scripts/patch-semapps-jsonld-distributed-locality.js /app/backend/sc
 ADD backend/scripts/patch-semapps-ldp-distributed-semantic-locality.js /app/backend/scripts/patch-semapps-ldp-distributed-semantic-locality.js
 ADD backend/scripts/patch-semapps-ldp-remote-store-noop-cleanup.js /app/backend/scripts/patch-semapps-ldp-remote-store-noop-cleanup.js
 ADD backend/scripts/patch-semapps-activitypub-inbox-side-effects.js /app/backend/scripts/patch-semapps-activitypub-inbox-side-effects.js
+ADD backend/scripts/patch-semapps-sync-create-reuse-dataset.js /app/backend/scripts/patch-semapps-sync-create-reuse-dataset.js
 RUN yarn install && yarn cache clean
 
 ADD backend /app/backend

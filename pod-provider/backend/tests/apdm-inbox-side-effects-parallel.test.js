@@ -83,7 +83,11 @@ function makeService({ failLookupFor, processorError } = {}) {
 function job(recipients, apdmRecipientDatasets) {
   const logs = [];
   return {
-    data: { activity: { id: 'https://pod.example/alice/data/act/1', type: 'Create' }, recipients, apdmRecipientDatasets },
+    data: {
+      activity: { id: 'https://pod.example/alice/data/act/1', type: 'Create' },
+      recipients,
+      apdmRecipientDatasets
+    },
     log: line => logs.push(line),
     logs
   };
@@ -106,7 +110,9 @@ describe('side-effects processInbox parallel patch', () => {
   test('unset flag keeps the upstream serial loop and per-recipient lookups', async () => {
     const { service, lookups, order, stats } = makeService();
     const known = Object.fromEntries(RECIPIENTS.map(uri => [uri, `known:${uri}`]));
-    await expect(processJob.call(service, job(RECIPIENTS, known))).resolves.toMatchObject({ executionTime: expect.any(String) });
+    await expect(processJob.call(service, job(RECIPIENTS, known))).resolves.toMatchObject({
+      executionTime: expect.any(String)
+    });
     expect(lookups).toEqual(RECIPIENTS);
     expect(stats().maxInFlight).toBe(1);
     expect(order).toEqual(RECIPIENTS.flatMap(uri => ['a', 'b', 'c'].map(key => `${uri}:${key}:ds:${uri}`)));
@@ -165,8 +171,12 @@ describe('side-effects processInbox parallel patch', () => {
       }
     };
     const handler = processInboxAction.handler || processInboxAction;
-    await handler.call(service, { params: { activity: { id: 'x' }, recipients: ['r'], apdmRecipientDatasets: { r: 'd' } } });
-    await handler.call(service, { params: { activity: { id: 'x' }, recipients: ['r'], apdmRecipientDatasets: ['bad'] } });
+    await handler.call(service, {
+      params: { activity: { id: 'x' }, recipients: ['r'], apdmRecipientDatasets: { r: 'd' } }
+    });
+    await handler.call(service, {
+      params: { activity: { id: 'x' }, recipients: ['r'], apdmRecipientDatasets: ['bad'] }
+    });
     await handler.call(service, { params: { activity: { id: 'x' }, recipients: ['r'] } });
     expect(created).toEqual([
       { activity: { id: 'x' }, recipients: ['r'], apdmRecipientDatasets: { r: 'd' } },
@@ -183,12 +193,14 @@ describe('side-effects processInbox parallel patch', () => {
     const outboxOnce = patchOutbox(outbox);
     expect(outboxOnce.source).toContain(OUTBOX_AFTER);
     expect(patchOutbox(outboxOnce.source).changed).toBe(false);
-    expect(() => patchSideEffects(sideEffects.replace('for (const recipientUri of recipients) {', 'for (const r of recipients) {'))).toThrow(
-      /changed; refusing patch/u
+    expect(() =>
+      patchSideEffects(sideEffects.replace('for (const recipientUri of recipients) {', 'for (const r of recipients) {'))
+    ).toThrow(/changed; refusing patch/u);
+    expect(() => patchSideEffects(`${once.source}\n// ${MARKER}`.replace('apdmConcurrencyRaw', 'x'))).toThrow(
+      /drifted/u
     );
-    expect(() => patchSideEffects(`${once.source}\n// ${MARKER}`.replace('apdmConcurrencyRaw', 'x'))).toThrow(/drifted/u);
-    expect(() => patchOutbox(outbox.replaceAll("Symbol.for('semapps-atproto.apdm.local-recipient-contexts')", 'X'))).toThrow(
-      /APDM-P7/u
-    );
+    expect(() =>
+      patchOutbox(outbox.replaceAll("Symbol.for('semapps-atproto.apdm.local-recipient-contexts')", 'X'))
+    ).toThrow(/APDM-P7/u);
   });
 });

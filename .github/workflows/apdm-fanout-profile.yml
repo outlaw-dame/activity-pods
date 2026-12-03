@@ -166,6 +166,9 @@ jobs:
               ${COMPOSE} exec -T -e APDM_P8_ADDRESSING="${APDM_P8_ADDRESSING}" backend \
                 node scripts/apdm-phase8-real-measure.js measure /app/backend/measurements/apdm-p8-actors.json "${count}"
               cp "measurements/apdm-p8-${count}.jsonl" "results/${variant}/"
+              # Show whether the indexed action cache paused for a node it took for a legacy writer.
+              echo "=== CACHE STATE ${variant} N=${count} ==="
+              ${COMPOSE} logs --no-color backend 2>/dev/null | grep -E 'Indexed cacher' | tail -5 || true
               # The profiler finalizes asynchronously after local delivery; keep only measured request IDs in the report.
               cp "measurements/apdm-fanout-${count}.jsonl" "results/${variant}/" || true
             done

@@ -194,14 +194,16 @@ describe('indexed redis cacher against real Redis', () => {
       expect(await indexed.get(key)).toBe(1);
 
       // An older node joins: this cacher stops serving and storing.
-      others = [{ id: 'old-node', metadata: {} }];
+      others = [{ id: 'old-node', metadata: {}, services: [{ name: '$node' }, { name: 'ldp.resource' }] }];
       recheck();
       expect(await indexed.get(key)).toBeNull();
       await indexed.set('ldp.resource.get:https://pod.example/a/y|system', 2);
       expect(await indexed.client.exists(`${indexed.prefix}ldp.resource.get:https://pod.example/a/y|system`)).toBe(0);
 
       // It leaves: entries cached before it appeared may be stale, so the namespace is flushed once.
+      // A client-only broker (no services but $node, no cache metadata) never pauses caching.
       others = [
+        { id: 'measure-client', metadata: {}, services: [{ name: '$node' }] },
         { id: 'new-node', metadata: { apdmActionCache: 'indexed-v1' } },
         { id: 'group-node', metadata: { apdmActionCache: 'none' } }
       ];
@@ -211,7 +213,7 @@ describe('indexed redis cacher against real Redis', () => {
       expect(await indexed.get(key)).toBe(3);
 
       // A node with the kill switch set (scan) also counts as legacy.
-      others = [{ id: 'switched-off', metadata: { apdmActionCache: 'scan' } }];
+      others = [{ id: 'switched-off', metadata: { apdmActionCache: 'scan' }, services: [{ name: 'webacl.resource' }] }];
       recheck();
       expect(await indexed.get(key)).toBeNull();
     } finally {

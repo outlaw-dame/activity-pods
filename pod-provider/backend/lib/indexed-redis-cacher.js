@@ -108,6 +108,17 @@ function splitKey(key) {
   return { action, member: key.slice(index + 1) };
 }
 
+/**
+ * Only a node that hosts services can write to or clean an action cache: the cacher middleware
+ * runs on the node that serves the action. A client-only broker (a CLI, a measurement script, a
+ * REPL) that joins the transporter hosts nothing but the internal $node service, so it never
+ * counts as a legacy cache writer. When the service list is unknown, assume it hosts services.
+ */
+function hostsServices(node) {
+  if (!Array.isArray(node.services)) return true;
+  return node.services.some(service => !(service && typeof service.name === 'string' && service.name.startsWith('$')));
+}
+
 class IndexedRedisCacher extends RedisCacher {
   constructor(opts) {
     super(opts);
@@ -135,11 +146,12 @@ class IndexedRedisCacher extends RedisCacher {
     let legacy;
     try {
       legacy = this.broker.registry
-        .getNodeList({ onlyAvailable: true })
+        .getNodeList({ onlyAvailable: true, withServices: true })
         .some(
           node =>
             node.id !== this.broker.nodeID &&
-            !COMPATIBLE_CACHE_KINDS.has(node.metadata && node.metadata[CACHE_METADATA_KEY])
+            !COMPATIBLE_CACHE_KINDS.has(node.metadata && node.metadata[CACHE_METADATA_KEY]) &&
+            hostsServices(node)
         );
     } catch (error) {
       this.logger.warn('Indexed cacher could not read the node list; treating the fleet as mixed', error);

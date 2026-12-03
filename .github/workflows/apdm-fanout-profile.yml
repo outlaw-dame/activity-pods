@@ -388,7 +388,8 @@ jobs:
           printf 'services:\n  fuseki_test:\n    environment:\n      JVM_ARGS: "-Xmx%s"\n' "${HEAP}" > docker-compose-fuseki-mem.yml
           ${COMPOSE} pull -q fuseki_test || true
           major=$(${PROBE} java-major)
-          sudo rm -rf data/fuseki_test
+          # That probe's docker run created data/ as root; start from a directory the runner owns.
+          sudo rm -rf data
           echo "Fuseki image Java major version: ${major}"
           [[ "${major}" =~ ^[0-9]+$ ]] || { echo 'Cannot read the Fuseki Java version' >&2; exit 1; }
           if (( major >= 9 )); then gc='-Xlog:gc:file=/fuseki/gc.log:uptime'; else gc='-XX:+PrintGCDetails -XX:+PrintGCTimeStamps -Xloggc:/fuseki/gc.log'; fi
@@ -550,7 +551,8 @@ jobs:
           printf 'services:\n  fuseki_test:\n    environment:\n      JVM_ARGS: "-Xmx%s"\n' "${HEAP}" > docker-compose-fuseki-mem.yml
           ${COMPOSE} pull -q fuseki_test || true
           major=$(${PROBE} java-major)
-          sudo rm -rf data/fuseki_test
+          # That probe's docker run created data/ as root; start from a directory the runner owns.
+          sudo rm -rf data
           echo "Fuseki image Java major version: ${major}"
           [[ "${major}" =~ ^[0-9]+$ ]] || { echo 'Cannot read the Fuseki Java version' >&2; exit 1; }
           if (( major >= 9 )); then gc='-Xlog:gc:file=/fuseki/gc.log:uptime'; else gc='-XX:+PrintGCDetails -XX:+PrintGCTimeStamps -Xloggc:/fuseki/gc.log'; fi

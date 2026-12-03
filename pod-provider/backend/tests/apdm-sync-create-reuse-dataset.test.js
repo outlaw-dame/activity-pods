@@ -4,7 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const Module = require('module');
 
-const { patchSynchronizer, MARKER, ENV } = require('../scripts/patch-semapps-sync-create-reuse-dataset');
+const { patchSynchronizer, MARKER, ENV, BEFORE, AFTER } = require('../scripts/patch-semapps-sync-create-reuse-dataset');
 
 const FILE = path.join(path.dirname(require.resolve('@semapps/sync/package.json')), 'services', 'synchronizer.js');
 
@@ -112,11 +112,17 @@ describe('synchronizer Create dataset reuse patch', () => {
   });
 
   test('patch is exact, idempotent and refuses drift', () => {
-    const source = fs.readFileSync(FILE, 'utf8');
+    // node_modules may already be patched by postinstall; recover the pinned upstream text.
+    const source = fs.readFileSync(FILE, 'utf8').replace(AFTER, () => BEFORE);
+    expect(source).not.toContain(MARKER);
     const once = patchSynchronizer(source);
+    expect(once.changed).toBe(true);
     expect(patchSynchronizer(once.source).changed).toBe(false);
     expect(() =>
       patchSynchronizer(source.replace('mirrorGraph: this.settings.mirrorGraph,', 'mirrorGraph: true,'))
-    ).toThrow(/refusing patch|drifted/u);
+    ).toThrow(/refusing patch/u);
+    expect(() => patchSynchronizer(once.source.replace('apdmDatasetParam = apdmDataset', 'x = apdmDataset'))).toThrow(
+      /drifted/u
+    );
   });
 });

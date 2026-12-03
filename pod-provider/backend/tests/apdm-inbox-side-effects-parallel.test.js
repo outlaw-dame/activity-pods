@@ -9,6 +9,11 @@ const {
   patchOutbox,
   MARKER,
   ENV,
+  ACTION_BEFORE,
+  ACTION_AFTER,
+  LOOP_BEFORE,
+  LOOP_AFTER,
+  OUTBOX_BEFORE,
   OUTBOX_AFTER
 } = require('../scripts/patch-semapps-activitypub-inbox-side-effects');
 
@@ -186,9 +191,18 @@ describe('side-effects processInbox parallel patch', () => {
   });
 
   test('patches are exact, idempotent and refuse drifted sources', () => {
-    const sideEffects = fs.readFileSync(path.join(SUBSERVICES, 'side-effects.js'), 'utf8');
-    const outbox = fs.readFileSync(path.join(SUBSERVICES, 'outbox.js'), 'utf8');
+    // node_modules may already be patched by postinstall; recover the pinned upstream text.
+    const sideEffects = fs
+      .readFileSync(path.join(SUBSERVICES, 'side-effects.js'), 'utf8')
+      .replace(ACTION_AFTER, () => ACTION_BEFORE)
+      .replace(LOOP_AFTER, () => LOOP_BEFORE);
+    const outbox = fs
+      .readFileSync(path.join(SUBSERVICES, 'outbox.js'), 'utf8')
+      .replace(OUTBOX_AFTER, () => OUTBOX_BEFORE);
+    expect(sideEffects).not.toContain(MARKER);
+    expect(outbox).not.toContain(MARKER);
     const once = patchSideEffects(sideEffects);
+    expect(once.changed).toBe(true);
     expect(patchSideEffects(once.source).changed).toBe(false);
     const outboxOnce = patchOutbox(outbox);
     expect(outboxOnce.source).toContain(OUTBOX_AFTER);
@@ -196,9 +210,7 @@ describe('side-effects processInbox parallel patch', () => {
     expect(() =>
       patchSideEffects(sideEffects.replace('for (const recipientUri of recipients) {', 'for (const r of recipients) {'))
     ).toThrow(/changed; refusing patch/u);
-    expect(() => patchSideEffects(`${once.source}\n// ${MARKER}`.replace('apdmConcurrencyRaw', 'x'))).toThrow(
-      /drifted/u
-    );
+    expect(() => patchSideEffects(once.source.replace('apdmConcurrencyRaw', 'x'))).toThrow(/drifted/u);
     expect(() =>
       patchOutbox(outbox.replaceAll("Symbol.for('semapps-atproto.apdm.local-recipient-contexts')", 'X'))
     ).toThrow(/APDM-P7/u);

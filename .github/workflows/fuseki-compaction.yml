@@ -44,8 +44,8 @@ jobs:
       - name: Pull Fuseki image
         run: docker pull -q semapps/jena-fuseki-webacl
       - name: Compaction test and measurement
-        # sudo: the Fuseki container writes the data directory as root.
-        run: sudo -E env "PATH=${PATH}" bash scripts/fuseki-compaction-test.sh
+        # sudo: the Fuseki container writes the data directory as root. sudo drops the environment, so pass it.
+        run: sudo env "PATH=${PATH}" "PODS=${PODS}" "WRITES=${WRITES}" bash scripts/fuseki-compaction-test.sh
       - name: Fuseki log on failure
         if: failure()
         run: docker logs --tail 200 fuseki-compaction-test || true

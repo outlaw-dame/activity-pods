@@ -31,24 +31,10 @@ on:
         description: Variants to CPU-profile at the largest N with the call-path profiler off ('none' to skip)
         required: false
         default: 'skip-noop'
-  push:
-    branches:
-      - claude/project-thread-3zaqv6
-    paths:
-      - '.github/workflows/apdm-fanout-profile.yml'
-      - 'pod-provider/docker-compose-fanout-profile.yml'
-      - 'pod-provider/backend/lib/**'
-      - 'pod-provider/backend/moleculer.config.js'
-      - 'pod-provider/backend/scripts/apdm-fanout-profile-report.js'
-      - 'pod-provider/backend/scripts/apdm-cpuprofile-summary.js'
-      - 'pod-provider/backend/scripts/apdm-phase8-real-measure.js'
-      - 'pod-provider/backend/services/**'
-      - 'pod-provider/backend/utils/**'
-      - 'pod-provider/backend/scripts/patch-semapps-*.js'
-      - 'pod-provider/backend/package.json'
-      - 'pod-provider/docker/backend.dockerfile'
-      - 'pod-provider/backend/middlewares/**'
-      - 'pod-provider/backend/services/core/**'
+      fuseki_jvm_args:
+        description: "Optional JVM_ARGS for the disposable Fuseki (e.g. -Xmx10g); empty keeps the image default"
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -78,6 +64,7 @@ jobs:
       APDM_P11_ENABLED: 'false'
       APDM_FANOUT_PROFILE_ENABLED: 'true'
       COMPOSE: docker compose -f docker-compose-test.yml -f docker-compose-phase8.yml -f docker-compose-fanout-profile.yml
+      FUSEKI_JVM_ARGS: "${{ github.event.inputs.fuseki_jvm_args || '' }}"
 
     steps:
       - name: Checkout repository
@@ -101,6 +88,16 @@ jobs:
             sleep $((attempt * 10))
           done
 
+      - name: Configure Fuseki JVM (optional)
+        if: env.FUSEKI_JVM_ARGS != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "${FUSEKI_JVM_ARGS}" =~ ^[-A-Za-z0-9:=.+_\ ]+$ ]] || { echo 'Unexpected fuseki_jvm_args' >&2; exit 1; }
+          printf 'services:\n  fuseki_test:\n    environment:\n      JVM_ARGS: "%s"\n' "${FUSEKI_JVM_ARGS}" > docker-compose-fuseki-jvm.yml
+          cat docker-compose-fuseki-jvm.yml
+          echo "COMPOSE=${COMPOSE} -f docker-compose-fuseki-jvm.yml" >> "${GITHUB_ENV}"
+
       - name: Provision one fixture snapshot
         shell: bash
         run: |
@@ -113,7 +110,7 @@ jobs:
           APDM_P8_ENABLED=false APDM_P8_COUNT=0 APDM_FANOUT_PROFILE_ENABLED=false ${COMPOSE} up -d --no-deps backend
           for attempt in $(seq 1 180); do curl -sS --max-time 2 http://localhost:3000/ >/dev/null 2>&1 && break; sleep 1; done
           # Resource trace so a runner shutdown can be diagnosed afterwards.
-          ( while true; do echo "[resources] $(date -u +%T) $(free -m | awk '/Mem/{print "mem_used_mb="$3" avail_mb="$7}') $(df -m . | awk 'NR==2{print "disk_free_mb="$4}')"; docker stats --no-stream --format '[resources]   {{.Name}} mem={{.MemUsage}} cpu={{.CPUPerc}}' 2>/dev/null || true; sleep 60; done ) &
+          ( while true; do echo "[resources] $(date -u +%T) $(free -m | awk '/Mem/{print "mem_used_mb="$3" avail_mb="$7}') $(df -m . | awk 'NR==2{print "disk_free_mb="$4}')"; docker stats --no-stream --format '[resources]   {{.Name}} mem={{.MemUsage}} cpu={{.CPUPerc}}' 2>/dev/null || true; echo "[resources]   fuseki-java $(${COMPOSE} exec -T fuseki_test sh -c 'grep -E "^(VmRSS|RssAnon|RssFile)" /proc/1/status | tr -s " \t\n" " "; echo JVM_ARGS=$JVM_ARGS' 2>/dev/null || true)"; sleep 60; done ) &
           monitor_pid=$!
           trap 'kill ${monitor_pid} 2>/dev/null || true' EXIT
           APDM_FANOUT_PROFILE_ENABLED=false ${COMPOSE} exec -T backend \

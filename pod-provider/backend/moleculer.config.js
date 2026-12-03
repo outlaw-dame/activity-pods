@@ -10,6 +10,7 @@ const LongFormTextMiddleware = require('./middlewares/long-form-text');
 const MediaAttachmentsMiddleware = require('./middlewares/media-attachments');
 const MediaAudienceMiddleware = require('./middlewares/media-audience');
 const MediaFileAccessMiddleware = require('./middlewares/media-file-access');
+const RemoteMediaProxyMiddleware = require('./middlewares/remote-media-proxy');
 const PollsMiddleware = require('./middlewares/polls');
 const ReplyPoliciesMiddleware = require('./middlewares/reply-policies');
 const SearchConsentMiddleware = require('./middlewares/search-consent');
@@ -94,6 +95,7 @@ function createPodCellMiddlewares() {
     MediaAttachmentsMiddleware(),
     MediaAudienceMiddleware({ baseUrl: CONFIG.BASE_URL }),
     MediaFileAccessMiddleware({ baseUrl: CONFIG.BASE_URL }),
+    RemoteMediaProxyMiddleware({ baseUrl: CONFIG.BASE_URL }),
     SearchConsentMiddleware(),
     TrustEvaluatorMiddleware(),
     AppControlMiddleware({ baseUrl: CONFIG.BASE_URL })
@@ -106,7 +108,11 @@ function createPodCellMiddlewares() {
 const middlewares = fabric.serviceGroup === GROUP_POD_CELL ? createPodCellMiddlewares() : [];
 // Apply on every broker that may host auth actions, including distributed cells.
 middlewares.push(AccountEnrollmentMiddleware());
-if (process.env.PAPER_LOCAL_NATIVE_AUTH || process.env.PAPER_LOCAL_NATIVE_AUTH_DSN || CONFIG.AUTH_ACCOUNTS_DATASET === 'paper-private-auth') {
+if (
+  process.env.PAPER_LOCAL_NATIVE_AUTH ||
+  process.env.PAPER_LOCAL_NATIVE_AUTH_DSN ||
+  CONFIG.AUTH_ACCOUNTS_DATASET === 'paper-private-auth'
+) {
   middlewares.push(require('./candidates/local-native-account-store').localNativeAccountStore());
 }
 

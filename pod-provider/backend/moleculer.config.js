@@ -24,7 +24,12 @@ const AdspLocalOntologyRegistrationMiddleware = require('./middlewares/adsp-loca
 const { createPhase8Tier1Instrumentation } = require('./lib/apdm-phase8-tier1-instrumentation');
 const { createPhase11QueryAttribution } = require('./lib/apdm-phase11-query-attribution');
 const { createFanoutCallPathProfile } = require('./lib/apdm-fanout-call-path-profile');
-const { IndexedRedisCacher } = require('./lib/indexed-redis-cacher');
+const {
+  IndexedRedisCacher,
+  CACHE_METADATA_KEY,
+  INDEXED_CACHE_KIND,
+  INDEXED_PREFIX_SUFFIX
+} = require('./lib/indexed-redis-cacher');
 const CONFIG = require('./config/config');
 const errorHandler = require('./config/errorHandler');
 const {
@@ -43,11 +48,16 @@ function createPodCellMiddlewares() {
     ttl: 2592000,
     redis: CONFIG.REDIS_CACHE_URL
   };
-  // SEMAPPS_INDEXED_CACHE_CLEAN=true replaces whole-keyspace SCAN prefix cleans with an indexed
-  // lookup (lib/indexed-redis-cacher.js). Enable on every broker sharing this cache at once.
+  // Indexed prefix cleans instead of whole-keyspace SCAN (lib/indexed-redis-cacher.js). Default ON;
+  // SEMAPPS_INDEXED_CACHE_CLEAN=false restores the upstream cacher. It uses its own key prefix and
+  // pauses caching while any node does not advertise the indexed cache (actionCacheKind below), so
+  // rolling deploys and the kill switch are safe in mixed fleets.
   const cacherConfig = CONFIG.REDIS_CACHE_URL
     ? CONFIG.INDEXED_CACHE_CLEAN_ENABLED
-      ? new IndexedRedisCacher(redisCacherOptions)
+      ? new IndexedRedisCacher({
+          ...redisCacherOptions,
+          prefix: `${redisCacherOptions.prefix}${INDEXED_PREFIX_SUFFIX}`
+        })
       : { type: 'Redis', options: redisCacherOptions }
     : undefined;
 
@@ -134,6 +144,13 @@ function createPodCellMiddlewares() {
 }
 
 const middlewares = fabric.serviceGroup === GROUP_POD_CELL ? createPodCellMiddlewares() : [];
+// Advertised in node metadata so indexed cachers can detect brokers that write unindexed keys.
+const actionCacheKind =
+  fabric.serviceGroup === GROUP_POD_CELL && CONFIG.REDIS_CACHE_URL
+    ? CONFIG.INDEXED_CACHE_CLEAN_ENABLED
+      ? INDEXED_CACHE_KIND
+      : 'scan'
+    : 'none';
 // Apply on every broker that may host auth actions, including distributed cells.
 middlewares.push(AccountEnrollmentMiddleware());
 if (process.env.PAPER_LOCAL_NATIVE_AUTH || process.env.PAPER_LOCAL_NATIVE_AUTH_DSN || CONFIG.AUTH_ACCOUNTS_DATASET === 'paper-private-auth') {
@@ -170,6 +187,7 @@ module.exports = {
   heartbeatInterval: fabric.heartbeatInterval,
   heartbeatTimeout: fabric.heartbeatTimeout,
   registry: fabric.registry,
+  metadata: { [CACHE_METADATA_KEY]: actionCacheKind },
   middlewares,
   errorHandler,
   logger: [

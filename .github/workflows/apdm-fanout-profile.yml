@@ -128,7 +128,7 @@ jobs:
           run_variant() {
             local variant="$1"
             # Variant switches. Every variant starts from the identical snapshot.
-            export APDM_P10_DATASET_EXIST_MEMO_ENABLED=true APDM_SKIP_NOOP=false APDM_INDEXED_CACHE=false APDM_INBOX_SE= APDM_SYNC_REUSE=false
+            export APDM_P10_DATASET_EXIST_MEMO_ENABLED=true APDM_SKIP_NOOP=false APDM_INDEXED_CACHE=false APDM_INBOX_SE=off APDM_SYNC_REUSE=false
             case "${variant%-c[0-9]*}" in
               baseline) ;;                                     # post-Phase-10 profile (memo ON), as Phase 11
               memo-off) export APDM_P10_DATASET_EXIST_MEMO_ENABLED=false ;;  # current production default
@@ -179,7 +179,7 @@ jobs:
           set -euo pipefail
           max=$(tr ' ' '\n' <<<"${COUNTS}" | sort -n | tail -1)
           for variant in ${CPU_VARIANTS}; do
-            export APDM_P10_DATASET_EXIST_MEMO_ENABLED=true APDM_SKIP_NOOP=false APDM_INDEXED_CACHE=false APDM_INBOX_SE= APDM_SYNC_REUSE=false
+            export APDM_P10_DATASET_EXIST_MEMO_ENABLED=true APDM_SKIP_NOOP=false APDM_INDEXED_CACHE=false APDM_INBOX_SE=off APDM_SYNC_REUSE=false
             case "${variant%-c[0-9]*}" in
               baseline) ;;
               memo-off) export APDM_P10_DATASET_EXIST_MEMO_ENABLED=false ;;

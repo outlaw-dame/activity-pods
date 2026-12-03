@@ -85,7 +85,10 @@ describe('indexed redis cacher against real Redis', () => {
     ['ldp.resource.getTypes:https://pod.example/alice/data/activities/1**'],
     ['ldp.container.get:https://pod.example/alice/inbox**'],
     ['other.action:éà**'],
-    ['ldp.resource.get:https://pod.example/alice/data/activities/1**', 'ldp.container.get:https://pod.example/alice/inbox**'],
+    [
+      'ldp.resource.get:https://pod.example/alice/data/activities/1**',
+      'ldp.container.get:https://pod.example/alice/inbox**'
+    ],
     ['ldp.resource.get:**'],
     ['ldp.resource.get:https://pod.example/*/data/activities/1**']
   ];
@@ -122,8 +125,12 @@ describe('indexed redis cacher against real Redis', () => {
     try {
       await indexed.ready;
       const key = 'ldp.resource.get:https://pod.example/x|system';
-      await Promise.all(Array.from({ length: 50 }, (_, index) => (index % 2 ? indexed.set(key, index) : indexed.clean('ldp.resource.get:https://pod.example/x**'))));
-      if (await indexed.get(key) !== null) {
+      await Promise.all(
+        Array.from({ length: 50 }, (_, index) =>
+          index % 2 ? indexed.set(key, index) : indexed.clean('ldp.resource.get:https://pod.example/x**')
+        )
+      );
+      if ((await indexed.get(key)) !== null) {
         await indexed.clean('ldp.resource.get:https://pod.example/x**');
         expect(await indexed.get(key)).toBeNull();
       }
@@ -167,6 +174,77 @@ describe('indexed redis cacher against real Redis', () => {
     } finally {
       await indexed.clean('**');
       await broker.stop();
+    }
+  });
+  test('mixed fleet: no hits or stores while a legacy node is present, one flush when it leaves', async () => {
+    if (!available) return;
+    const indexed = new IndexedRedisCacher({ redis: REDIS_URL, prefix: 'apdm-test-mixed-ix1', ttl: 60 });
+    const broker = await makeBroker(indexed);
+    let others = [];
+    jest
+      .spyOn(broker.registry, 'getNodeList')
+      .mockImplementation(() => [{ id: broker.nodeID, metadata: { apdmActionCache: 'indexed-v1' } }, ...others]);
+    const recheck = () => {
+      indexed.legacyCheckedAt = 0;
+    };
+    try {
+      await indexed.ready;
+      const key = 'ldp.resource.get:https://pod.example/a/x|system';
+      await indexed.set(key, 1);
+      expect(await indexed.get(key)).toBe(1);
+
+      // An older node joins: this cacher stops serving and storing.
+      others = [{ id: 'old-node', metadata: {} }];
+      recheck();
+      expect(await indexed.get(key)).toBeNull();
+      await indexed.set('ldp.resource.get:https://pod.example/a/y|system', 2);
+      expect(await indexed.client.exists(`${indexed.prefix}ldp.resource.get:https://pod.example/a/y|system`)).toBe(0);
+
+      // It leaves: entries cached before it appeared may be stale, so the namespace is flushed once.
+      others = [
+        { id: 'new-node', metadata: { apdmActionCache: 'indexed-v1' } },
+        { id: 'group-node', metadata: { apdmActionCache: 'none' } }
+      ];
+      recheck();
+      expect(await indexed.get(key)).toBeNull();
+      await indexed.set(key, 3);
+      expect(await indexed.get(key)).toBe(3);
+
+      // A node with the kill switch set (scan) also counts as legacy.
+      others = [{ id: 'switched-off', metadata: { apdmActionCache: 'scan' } }];
+      recheck();
+      expect(await indexed.get(key)).toBeNull();
+    } finally {
+      others = [];
+      recheck();
+      await indexed.clean('**');
+      await broker.stop();
+    }
+  });
+
+  test('startup flush clears indexed entries atomically and never deletes index sets of concurrent sets', async () => {
+    if (!available) return;
+    const prefix = 'apdm-test-restart-ix1';
+    const first = new IndexedRedisCacher({ redis: REDIS_URL, prefix, ttl: 60 });
+    const firstBroker = await makeBroker(first);
+    await first.ready;
+    await first.set('ldp.resource.get:https://pod.example/old|system', 1);
+    const second = new IndexedRedisCacher({ redis: REDIS_URL, prefix, ttl: 60 });
+    const secondBroker = await makeBroker(second);
+    try {
+      // Sets from the running node race the new node's startup flush.
+      const racing = Array.from({ length: 40 }, (_, i) =>
+        first.set(`ldp.resource.get:https://pod.example/r${i}|system`, i)
+      );
+      await Promise.all([second.ready, ...racing]);
+      expect(await second.get('ldp.resource.get:https://pod.example/old|system')).toBeNull();
+      // Whatever survived the flush is still indexed, so a prefix clean removes all of it.
+      await second.clean('ldp.resource.get:https://pod.example/**');
+      const left = (await second.client.keys(`${second.prefix}ldp.resource.get:*`)).length;
+      expect(left).toBe(0);
+    } finally {
+      await second.clean('**');
+      await Promise.all([firstBroker.stop(), secondBroker.stop()]);
     }
   });
 });

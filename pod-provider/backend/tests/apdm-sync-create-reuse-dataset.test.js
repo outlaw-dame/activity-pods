@@ -75,7 +75,8 @@ describe('synchronizer Create dataset reuse patch', () => {
     delete process.env[ENV];
   });
 
-  test('flag OFF keeps the upstream account lookup and no dataset param', async () => {
+  test('kill switch (false) keeps the upstream account lookup and no dataset param', async () => {
+    process.env[ENV] = 'false';
     const { brokerCalls, ctxCalls } = await run(schema, { webId: RECIPIENT, dataset: 'bob' });
     expect(brokerCalls.map(call => call.name)).toEqual(['auth.account.findByWebId']);
     const store = ctxCalls.find(call => call.name === 'ldp.remote.store');
@@ -87,21 +88,23 @@ describe('synchronizer Create dataset reuse patch', () => {
     ]);
   });
 
-  test('flag ON with the side-effects meta skips the lookup and passes the dataset', async () => {
-    process.env[ENV] = 'true';
-    const { brokerCalls, ctxCalls } = await run(schema, { webId: RECIPIENT, dataset: 'bob' });
-    expect(brokerCalls).toEqual([]);
-    const store = ctxCalls.find(call => call.name === 'ldp.remote.store');
-    expect(store.params).toMatchObject({ dataset: 'bob', webId: RECIPIENT, mirrorGraph: false });
-    expect(ctxCalls.map(call => call.name)).toEqual([
-      'ldp.remote.store',
-      'type-registrations.findContainersUris',
-      'ldp.container.attach'
-    ]);
-  });
+  test.each([undefined, 'true'])(
+    'on (%p) with the side-effects meta skips the lookup and passes the dataset',
+    async value => {
+      if (value !== undefined) process.env[ENV] = value;
+      const { brokerCalls, ctxCalls } = await run(schema, { webId: RECIPIENT, dataset: 'bob' });
+      expect(brokerCalls).toEqual([]);
+      const store = ctxCalls.find(call => call.name === 'ldp.remote.store');
+      expect(store.params).toMatchObject({ dataset: 'bob', webId: RECIPIENT, mirrorGraph: false });
+      expect(ctxCalls.map(call => call.name)).toEqual([
+        'ldp.remote.store',
+        'type-registrations.findContainersUris',
+        'ldp.container.attach'
+      ]);
+    }
+  );
 
-  test('flag ON without a matching meta falls back to the upstream checks', async () => {
-    process.env[ENV] = 'true';
+  test('on without a matching meta falls back to the upstream checks', async () => {
     for (const meta of [{}, { webId: SENDER, dataset: 'alice' }, { webId: RECIPIENT, dataset: '' }]) {
       const { brokerCalls, ctxCalls } = await run(schema, meta);
       expect(brokerCalls.map(call => call.name)).toEqual(['auth.account.findByWebId']);

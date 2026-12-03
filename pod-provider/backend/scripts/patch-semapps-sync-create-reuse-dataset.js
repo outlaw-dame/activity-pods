@@ -8,7 +8,7 @@
 // accounts dataset, and the side-effects job already resolved that same account: it calls every
 // inbox processor with ctx.meta = { webId: recipientUri, dataset }.
 //
-// With APDM_SYNC_REUSE_RECIPIENT_DATASET=true (default OFF), when ctx.meta.webId is this recipient
+// By default (kill switch: APDM_SYNC_REUSE_RECIPIENT_DATASET=false), when ctx.meta.webId is this recipient
 // and ctx.meta.dataset is a non-empty string, the Create handler treats the recipient as valid (its
 // account was just resolved) and passes that dataset to ldp.remote.store. Otherwise it runs the
 // upstream checks. The update/delete handlers and every other behaviour are unchanged.
@@ -18,7 +18,7 @@ const vm = require('vm');
 
 const PACKAGE = '@semapps/sync';
 const VERSION = '1.1.4';
-const MARKER = 'APDM_SYNC_CREATE_REUSE_DATASET_V1';
+const MARKER = 'APDM_SYNC_CREATE_REUSE_DATASET_V2';
 const ENV = 'APDM_SYNC_REUSE_RECIPIENT_DATASET';
 
 const BEFORE = `      async onReceive(ctx, activity, recipientUri) {
@@ -47,7 +47,7 @@ const BEFORE = `      async onReceive(ctx, activity, recipientUri) {
 const AFTER = `      async onReceive(ctx, activity, recipientUri) {
         // ${MARKER}: reuse the recipient dataset the side-effects job already resolved.
         const apdmDataset =
-          process.env.${ENV} === 'true' &&
+          process.env.${ENV} !== 'false' &&
           this.settings.podProvider &&
           ctx &&
           ctx.meta &&
@@ -109,7 +109,7 @@ function applyPatch() {
         const result = patchSynchronizer(fs.readFileSync(file, 'utf8'));
         if (result.changed) fs.writeFileSync(file, result.source, 'utf8');
         process.stdout.write(
-          `[APDM] ${result.changed ? 'patched' : 'verified'} synchronizer Create dataset reuse (default OFF, ${ENV})\n`
+          `[APDM] ${result.changed ? 'patched' : 'verified'} synchronizer Create dataset reuse (default ON, ${ENV}=false opts out)\n`
         );
         return result;
       }

@@ -61,8 +61,9 @@ module.exports = {
     Number(process.env.SEMAPPS_APDM_PHASE11_QUERY_ATTRIBUTION_MAX_KEYS) || 4096,
   APDM_PHASE11_QUERY_ATTRIBUTION_MAX_CONTEXTS:
     Number(process.env.SEMAPPS_APDM_PHASE11_QUERY_ATTRIBUTION_MAX_CONTEXTS) || 65536,
-  // Redis cache prefix cleans via a lexicographic index instead of whole-keyspace SCAN; default OFF.
-  INDEXED_CACHE_CLEAN_ENABLED: process.env.SEMAPPS_INDEXED_CACHE_CLEAN === 'true',
+  // Redis cache prefix cleans via a lexicographic index instead of whole-keyspace SCAN.
+  // Default ON; SEMAPPS_INDEXED_CACHE_CLEAN=false is the kill switch (upstream SCAN cleans).
+  INDEXED_CACHE_CLEAN_ENABLED: process.env.SEMAPPS_INDEXED_CACHE_CLEAN !== 'false',
   // Local fan-out call-path profile: measurement only, default OFF.
   APDM_FANOUT_CALL_PATH_PROFILE_ENABLED: process.env.SEMAPPS_APDM_FANOUT_CALL_PATH_PROFILE_ENABLED === 'true',
   APDM_FANOUT_CALL_PATH_PROFILE_OUTPUT:

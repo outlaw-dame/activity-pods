@@ -110,9 +110,11 @@ describe('side-effects processInbox parallel patch', () => {
   });
   afterEach(() => {
     delete process.env[ENV];
+    delete process.env.APDM_LOCAL_DELIVERY_CONCURRENCY;
   });
 
-  test('unset flag keeps the upstream serial loop and per-recipient lookups', async () => {
+  test('kill switch (off) keeps the upstream serial loop and per-recipient lookups', async () => {
+    process.env[ENV] = 'off';
     const { service, lookups, order, stats } = makeService();
     const known = Object.fromEntries(RECIPIENTS.map(uri => [uri, `known:${uri}`]));
     await expect(processJob.call(service, job(RECIPIENTS, known))).resolves.toMatchObject({
@@ -157,8 +159,23 @@ describe('side-effects processInbox parallel patch', () => {
     expect(lookups.length).toBeLessThan(RECIPIENTS.length);
   });
 
-  test('invalid flag values fall back to the upstream path', async () => {
-    for (const value of ['0', '-1', 'abc', '']) {
+  test('on by default, bounded like inbox delivery', async () => {
+    for (const [delivery, expectedMax] of [
+      [undefined, 4],
+      ['2', 2],
+      ['1', 1]
+    ]) {
+      if (delivery === undefined) delete process.env.APDM_LOCAL_DELIVERY_CONCURRENCY;
+      else process.env.APDM_LOCAL_DELIVERY_CONCURRENCY = delivery;
+      const { service, lookups, stats } = makeService();
+      await processJob.call(service, job(RECIPIENTS, { [RECIPIENTS[0]]: 'known' }));
+      expect(lookups).toEqual(RECIPIENTS.slice(1));
+      expect(stats().maxInFlight).toBe(expectedMax);
+    }
+  });
+
+  test('kill-switch and invalid values fall back to the upstream path', async () => {
+    for (const value of ['off', 'false', '0', '-1', 'abc']) {
       process.env[ENV] = value;
       const { service, lookups, stats } = makeService();
       await processJob.call(service, job(RECIPIENTS.slice(0, 3), { [RECIPIENTS[0]]: 'known' }));

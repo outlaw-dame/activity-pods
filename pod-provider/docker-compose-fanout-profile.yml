@@ -35,7 +35,7 @@ services:
       # Candidate reductions; the workflow sets each explicitly per variant (baseline = all off).
       APDM_REMOTE_STORE_SKIP_NOOP_CLEANUP: '${APDM_SKIP_NOOP:-false}'
       SEMAPPS_INDEXED_CACHE_CLEAN: '${APDM_INDEXED_CACHE:-false}'
-      # Empty = upstream serial inbox side effects.
-      APDM_INBOX_SIDE_EFFECTS_CONCURRENCY: '${APDM_INBOX_SE:-}'
+      # Each fix is on by default in the app; variants set every switch explicitly (baseline = all off).
+      APDM_INBOX_SIDE_EFFECTS_CONCURRENCY: '${APDM_INBOX_SE:-off}'
       APDM_SYNC_REUSE_RECIPIENT_DATASET: '${APDM_SYNC_REUSE:-false}'
       NODE_OPTIONS: '${APDM_NODE_OPTIONS:-}'

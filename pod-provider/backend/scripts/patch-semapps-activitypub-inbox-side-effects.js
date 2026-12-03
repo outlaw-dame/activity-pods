@@ -8,8 +8,10 @@
 // processor's matcher/handler, one recipient after another. For a post to N followers that is
 // N serial account lookups plus N x processors, before the first follower receives anything.
 //
-// With APDM_INBOX_SIDE_EFFECTS_CONCURRENCY set to an integer 1..32 (default unset = upstream,
-// byte-for-byte behaviour), the patched code:
+// By default the patched code below is ON, bounded like inbox delivery (APDM_LOCAL_DELIVERY_
+// CONCURRENCY, default 4). APDM_INBOX_SIDE_EFFECTS_CONCURRENCY=<1..32> sets the bound explicitly;
+// =off (or false / 0) is the kill switch and restores the upstream serial loop; any other value
+// also falls back to upstream. When on, the patched code:
 //   1. passes the datasets that outbox.post already resolved for its local recipients to the job
 //      (recipient URI -> account username), so the job skips its per-recipient account lookup
 //      whenever a dataset is known; unknown recipients still use the upstream lookup;
@@ -24,7 +26,7 @@ const vm = require('vm');
 
 const PACKAGE = '@semapps/activitypub';
 const VERSION = '1.1.4';
-const MARKER = 'APDM_INBOX_SIDE_EFFECTS_PARALLEL_V1';
+const MARKER = 'APDM_INBOX_SIDE_EFFECTS_PARALLEL_V2';
 const ENV = 'APDM_INBOX_SIDE_EFFECTS_CONCURRENCY';
 
 const ACTION_BEFORE = `    async processInbox(ctx) {
@@ -90,8 +92,20 @@ const LOOP_AFTER = `        try {
           // Process activity for each recipient and activity handler.
           // ${MARKER}: optional bounded concurrency across recipients and reuse of known datasets.
           const apdmConcurrencyRaw = process.env.${ENV};
-          const apdmEnabled = typeof apdmConcurrencyRaw === 'string' && /^[1-9]\\d*$/u.test(apdmConcurrencyRaw);
-          const apdmConcurrency = apdmEnabled ? Math.min(Number(apdmConcurrencyRaw), 32) : 1;
+          const apdmDeliveryRaw = process.env.APDM_LOCAL_DELIVERY_CONCURRENCY;
+          const apdmEnabled =
+            apdmConcurrencyRaw === undefined ||
+            apdmConcurrencyRaw === '' ||
+            /^[1-9]\\d*$/u.test(apdmConcurrencyRaw);
+          const apdmConcurrency = !apdmEnabled
+            ? 1
+            : /^[1-9]\\d*$/u.test(apdmConcurrencyRaw || '')
+              ? Math.min(Number(apdmConcurrencyRaw), 32)
+              : apdmDeliveryRaw === undefined || apdmDeliveryRaw === ''
+                ? 4
+                : /^[1-9]\\d*$/u.test(apdmDeliveryRaw)
+                  ? Math.min(Number(apdmDeliveryRaw), 32)
+                  : 1;
           const apdmKnownDatasets =
             apdmEnabled &&
             job.data.apdmRecipientDatasets &&
@@ -180,7 +194,9 @@ const OUTBOX_AFTER = `        // ${MARKER}: hand the datasets resolved by outbox
         if (
           this.settings.podProvider &&
           localRecipientContexts instanceof Map &&
-          /^[1-9]\\d*$/u.test(process.env.${ENV} || '')
+          (process.env.${ENV} === undefined ||
+            process.env.${ENV} === '' ||
+            /^[1-9]\\d*$/u.test(process.env.${ENV}))
         ) {
           for (const [recipientUri, context] of localRecipientContexts) {
             if (context && typeof context.dataset === 'string' && context.dataset.length > 0) {
@@ -255,7 +271,7 @@ function applyPatch() {
         // Write only after both files validated, so a refusal never leaves one half applied.
         for (const result of results) if (result.changed) fs.writeFileSync(result.file, result.source, 'utf8');
         process.stdout.write(
-          `[APDM] ${results.some(r => r.changed) ? 'patched' : 'verified'} side-effects processInbox (default upstream, ${ENV})\n`
+          `[APDM] ${results.some(r => r.changed) ? 'patched' : 'verified'} side-effects processInbox (default ON, ${ENV}=off opts out)\n`
         );
         return results;
       }

@@ -131,7 +131,7 @@ jobs:
             local variant="$1"
             # Variant switches. Every variant starts from the identical snapshot.
             export APDM_P10_DATASET_EXIST_MEMO_ENABLED=true APDM_SKIP_NOOP=false APDM_INDEXED_CACHE=false
-            case "${variant}" in
+            case "${variant%-c[0-9]*}" in
               baseline) ;;                                     # post-Phase-10 profile (memo ON), as Phase 11
               memo-off) export APDM_P10_DATASET_EXIST_MEMO_ENABLED=false ;;  # current production default
               skip-noop) export APDM_SKIP_NOOP=true ;;
@@ -141,6 +141,9 @@ jobs:
               reduced-memo-off) export APDM_P10_DATASET_EXIST_MEMO_ENABLED=false APDM_SKIP_NOOP=true APDM_INDEXED_CACHE=true ;;
               *) echo "Unknown variant ${variant}" >&2; exit 1 ;;
             esac
+            # Optional concurrency suffix, e.g. reduced-c16; the base name selects the switches above.
+            export APDM_P9_CONCURRENCY=4
+            if [[ "${variant}" =~ -c([0-9]+)$ ]]; then export APDM_P9_CONCURRENCY="${BASH_REMATCH[1]}"; fi
             export APDM_FANOUT_VARIANT="${variant}"
             ${COMPOSE} down -v || true
             sudo rm -rf data/fuseki_test data/redis_test
@@ -175,7 +178,7 @@ jobs:
           max=$(tr ' ' '\n' <<<"${COUNTS}" | sort -n | tail -1)
           for variant in ${CPU_VARIANTS}; do
             export APDM_P10_DATASET_EXIST_MEMO_ENABLED=true APDM_SKIP_NOOP=false APDM_INDEXED_CACHE=false
-            case "${variant}" in
+            case "${variant%-c[0-9]*}" in
               baseline) ;;
               memo-off) export APDM_P10_DATASET_EXIST_MEMO_ENABLED=false ;;
               skip-noop) export APDM_SKIP_NOOP=true ;;

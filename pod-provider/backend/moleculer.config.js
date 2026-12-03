@@ -19,6 +19,7 @@ const Fep5bf0CollectionViewsMiddleware = require('./middlewares/fep-5bf0-collect
 const SkipOrphanBlankNodesCleanupMiddleware = require('./middlewares/skip-orphan-blank-nodes-cleanup');
 const ApdmLocalDeliveryDatasetExistMemoMiddleware = require('./middlewares/apdm-local-delivery-dataset-exist-memo');
 const AdspActionLocalityMiddleware = require('./middlewares/adsp-action-locality');
+const ApdmCoalesceCacheCleanMiddleware = require('./middlewares/apdm-coalesce-cache-clean');
 const AdspRootEntryEvidenceMiddleware = require('./middlewares/adsp-root-entry-evidence');
 const AdspLocalOntologyRegistrationMiddleware = require('./middlewares/adsp-local-ontology-registration');
 const { createPhase8Tier1Instrumentation } = require('./lib/apdm-phase8-tier1-instrumentation');
@@ -99,6 +100,8 @@ function createPodCellMiddlewares() {
   if (localOntologyRegistration) middlewares.push(localOntologyRegistration);
   middlewares.push(
     CacherMiddleware(cacherConfig),
+    // Default OFF. Must follow CacherMiddleware, which creates broker.cacher.
+    ApdmCoalesceCacheCleanMiddleware({ enabled: CONFIG.APDM_COALESCE_CACHE_CLEAN_ENABLED }),
     WebAclMiddleware({ baseUrl: CONFIG.BASE_URL, podProvider: true }),
     SkipOrphanBlankNodesCleanupMiddleware({ enabled: CONFIG.SKIP_ORPHAN_BLANK_NODE_CLEANUP }),
     // Phase 10 remains default-OFF. When explicitly enabled it owns exactly one

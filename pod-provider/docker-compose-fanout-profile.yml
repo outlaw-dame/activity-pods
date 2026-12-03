@@ -31,3 +31,7 @@ services:
       SEMAPPS_APDM_FANOUT_CALL_PATH_PROFILE_ENABLED: '${APDM_FANOUT_PROFILE_ENABLED:-false}'
       SEMAPPS_APDM_FANOUT_CALL_PATH_PROFILE_OUTPUT: '/app/backend/measurements/apdm-fanout-${APDM_P8_COUNT:-0}.jsonl'
       SEMAPPS_APDM_FANOUT_CALL_PATH_PROFILE_VARIANT: '${APDM_FANOUT_VARIANT:-}'
+
+      # Candidate reductions, all default OFF; the workflow sets them per variant.
+      APDM_REMOTE_STORE_SKIP_NOOP_CLEANUP: '${APDM_SKIP_NOOP:-false}'
+      APDM_COALESCE_CACHE_CLEAN: '${APDM_COALESCE:-false}'

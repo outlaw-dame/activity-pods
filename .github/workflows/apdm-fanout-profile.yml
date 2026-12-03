@@ -32,6 +32,8 @@ on:
       - 'pod-provider/backend/lib/apdm-fanout-call-path-profile.js'
       - 'pod-provider/backend/scripts/apdm-fanout-profile-report.js'
       - 'pod-provider/backend/scripts/patch-semapps-*.js'
+      - 'pod-provider/backend/package.json'
+      - 'pod-provider/docker/backend.dockerfile'
       - 'pod-provider/backend/middlewares/**'
       - 'pod-provider/backend/services/core/**'
 
@@ -54,7 +56,7 @@ jobs:
       COUNTS: "${{ github.event.inputs.counts || '1 10 100 200' }}"
       APDM_P8_SAMPLES: "${{ github.event.inputs.samples || '3' }}"
       APDM_P8_WARMUPS: "${{ github.event.inputs.warmups || '1' }}"
-      VARIANTS: "${{ github.event.inputs.variants || 'baseline memo-off' }}"
+      VARIANTS: "${{ github.event.inputs.variants || 'baseline skip-noop coalesce reduced' }}"
       APDM_P8_PROVISION_CONCURRENCY: '4'
       APDM_P9_CONCURRENCY: '4'
       APDM_P11_ENABLED: 'false'
@@ -112,10 +114,14 @@ jobs:
           run_variant() {
             local variant="$1"
             # Variant switches. Every variant starts from the identical snapshot.
-            export APDM_P10_DATASET_EXIST_MEMO_ENABLED=true
+            export APDM_P10_DATASET_EXIST_MEMO_ENABLED=true APDM_SKIP_NOOP=false APDM_COALESCE=false
             case "${variant}" in
               baseline) ;;                                     # post-Phase-10 profile (memo ON), as Phase 11
               memo-off) export APDM_P10_DATASET_EXIST_MEMO_ENABLED=false ;;  # current production default
+              skip-noop) export APDM_SKIP_NOOP=true ;;
+              coalesce) export APDM_COALESCE=true ;;
+              reduced) export APDM_SKIP_NOOP=true APDM_COALESCE=true ;;
+              reduced-memo-off) export APDM_P10_DATASET_EXIST_MEMO_ENABLED=false APDM_SKIP_NOOP=true APDM_COALESCE=true ;;
               *) echo "Unknown variant ${variant}" >&2; exit 1 ;;
             esac
             export APDM_FANOUT_VARIANT="${variant}"

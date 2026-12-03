@@ -877,7 +877,7 @@ describe('MediaTakedownStatus', () => {
     expect(JSON.parse(init.body)).toEqual({ sourceUrl: FILE, sha256: SHA });
   });
 
-  test('serves when the pipeline cannot be reached, and asks again next time', async () => {
+  test('serves when the pipeline cannot be reached, without waiting on it again for a while', async () => {
     const fetchImpl = jest.fn(async () => {
       throw new Error('ECONNREFUSED');
     });
@@ -885,9 +885,15 @@ describe('MediaTakedownStatus', () => {
       pipelineOrigin: 'http://pipeline:8090',
       token: 't',
       fetchImpl,
+      failureTtlMs: 15000,
       logger: { warn: () => {} }
     });
     expect(await status.isTakenDown({ sourceUrl: FILE })).toBe(false);
+    expect(await status.isTakenDown({ sourceUrl: FILE })).toBe(false);
+    expect(await status.isTakenDown({ sourceUrl: OTHER_FILE })).toBe(false);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+
+    status.unavailableUntil = 0; // the failure window has passed
     expect(await status.isTakenDown({ sourceUrl: FILE })).toBe(false);
     expect(fetchImpl).toHaveBeenCalledTimes(2);
   });

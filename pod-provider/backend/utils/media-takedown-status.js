@@ -5,7 +5,9 @@
  * reaches every reader within `ttlMs`.
  *
  * If the pipeline can't be reached the file is served (fail open, logged):
- * a pipeline outage must not make every pod's media unavailable. The public
+ * a pipeline outage must not make every pod's media unavailable. A failed
+ * check is remembered for `failureTtlMs`, during which files are served
+ * without asking, so an outage doesn't add the timeout to every file GET. The public
  * copies of taken-down media are also moved out of the CDN bucket by the
  * pipeline itself, so an outage here doesn't re-expose those.
  */
@@ -28,6 +30,7 @@ class MediaTakedownStatus {
     token,
     timeoutMs = 2000,
     ttlMs = 30000,
+    failureTtlMs = 15000,
     maxEntries = 5000,
     fetchImpl = globalThis.fetch,
     logger = console
@@ -36,6 +39,8 @@ class MediaTakedownStatus {
     this.token = token;
     this.timeoutMs = timeoutMs;
     this.ttlMs = ttlMs;
+    this.failureTtlMs = failureTtlMs;
+    this.unavailableUntil = 0;
     this.maxEntries = maxEntries;
     this.fetchImpl = fetchImpl;
     this.logger = logger;
@@ -50,6 +55,7 @@ class MediaTakedownStatus {
     const now = Date.now();
     const hit = this.cache.get(key);
     if (hit && hit.expiresAt > now) return hit.blocked;
+    if (this.unavailableUntil > now) return false; // pipeline failed recently: serve without waiting
 
     let blocked = false;
     try {
@@ -67,7 +73,9 @@ class MediaTakedownStatus {
         this.lastWarnAt = now;
         this.logger.warn(`[MediaTakedown] status check failed, serving: ${error.message}`);
       }
-      return false; // not cached: the next read asks again
+      // Negative cache: for a short while every file is served without asking.
+      this.unavailableUntil = Date.now() + this.failureTtlMs;
+      return false;
     }
 
     if (this.cache.size >= this.maxEntries) this.cache.delete(this.cache.keys().next().value);

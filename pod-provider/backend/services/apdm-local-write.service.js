@@ -188,10 +188,11 @@ module.exports = {
         for (let start = 0; start < webIds.length; start += ACCOUNT_BATCH_SIZE) {
           const chunk = webIds.slice(start, start + ACCOUNT_BATCH_SIZE);
           const rows = await ctx.call('triplestore.query', {
-            query: `SELECT ?webId ?username WHERE {
+            query: `SELECT ?webId ?username ?deletedAt WHERE {
               ?s a <${adapter.ontology}${adapter.type}> .
               ?s <${adapter.ontology}webId> ?webId .
               ?s <${adapter.ontology}username> ?username .
+              OPTIONAL { ?s <${adapter.ontology}deletedAt> ?deletedAt }
               VALUES ?webId { ${chunk.map(webId => JSON.stringify(webId)).join(' ')} }
             }`,
             accept: MIME_TYPES.JSON,
@@ -199,13 +200,20 @@ module.exports = {
             webId: 'system'
           });
           const found = new Map();
+          const deleted = new Map();
           for (const row of rows || []) {
             const webId = row.webId && row.webId.value;
             const username = row.username && row.username.value;
             if (!webId || !username) continue;
             found.set(webId, found.has(webId) && found.get(webId) !== username ? null : username);
+            if (row.deletedAt && row.deletedAt.value) deleted.set(webId, row.deletedAt.value);
           }
-          for (const [webId, username] of found) if (username) result[webId] = { webId, username };
+          for (const [webId, username] of found) {
+            if (!username) continue;
+            result[webId] = deleted.has(webId)
+              ? { webId, username, deletedAt: deleted.get(webId) }
+              : { webId, username };
+          }
         }
         return result;
       }

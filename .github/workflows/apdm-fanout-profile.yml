@@ -732,12 +732,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for variant in inbound-off inbound-on; do
+          for variant in inbound-off inbound-on inbound-batch; do
             # Every other fan-out change on; only the combined inbound write differs.
             export APDM_P10_DATASET_EXIST_MEMO_ENABLED=true APDM_SKIP_NOOP=true APDM_INDEXED_CACHE=true APDM_INBOX_SE=4 \
               APDM_SYNC_REUSE=true APDM_COMBINED=true APDM_BATCH_ACCOUNTS=true APDM_MERGE=true APDM_TAG_FIRST=true \
               APDM_EXIST_CACHE=true APDM_P9_CONCURRENCY=4 APDM_FANOUT_PROFILE_ENABLED=false APDM_P8_ENABLED=false APDM_P8_COUNT=0
-            if [ "${variant}" = inbound-on ]; then export APDM_INBOUND=true; else export APDM_INBOUND=false; fi
+            # inbound-batch: the combined inbound write plus one call for every inbox (as the sidecar groups them).
+            export APDM_INBOUND=false APDM_INBOUND_MODE=per-inbox
+            if [ "${variant}" != inbound-off ]; then export APDM_INBOUND=true; fi
+            if [ "${variant}" = inbound-batch ]; then export APDM_INBOUND_MODE=batch; fi
             echo "=== INBOUND VARIANT ${variant} ==="
             ${COMPOSE} down -v || true
             sudo rm -rf data/fuseki_test data/redis_test
@@ -752,7 +755,7 @@ jobs:
             ${COMPOSE} exec -T backend node scripts/apdm-fanout-dataset-digest.js iris \
               /app/backend/measurements/apdm-p8-actors.json "${DATA_CHECK_PODS}" /app/backend/measurements/data-iris.json
             for count in ${COUNTS}; do
-              ${COMPOSE} exec -T -e APDM_INBOUND_SAMPLES="${APDM_INBOUND_SAMPLES}" backend \
+              ${COMPOSE} exec -T -e APDM_INBOUND_SAMPLES="${APDM_INBOUND_SAMPLES}" -e APDM_INBOUND_MODE="${APDM_INBOUND_MODE}" backend \
                 node scripts/apdm-inbound-measure.js /app/backend/measurements/apdm-p8-actors.json "${count}" | sed "s/^/[${variant}] /"
             done
             sleep 15
@@ -765,5 +768,9 @@ jobs:
             echo "=== BACKEND ERRORS ${variant} ==="
             ${COMPOSE} logs --no-color backend 2>/dev/null | grep -E 'Combined inbound write|Error when posting|processors failed|ERROR |\[ERROR\]|level":"error' | tail -15 || true
           done
-          echo "=== DATA EQUIVALENCE inbound-off vs inbound-on ==="
-          node backend/scripts/apdm-fanout-dataset-digest.js compare results/inbound-off/data-digest.json results/inbound-on/data-digest.json
+          status=0
+          for variant in inbound-on inbound-batch; do
+            echo "=== DATA EQUIVALENCE inbound-off vs ${variant} ==="
+            node backend/scripts/apdm-fanout-dataset-digest.js compare results/inbound-off/data-digest.json "results/${variant}/data-digest.json" || status=1
+          done
+          exit "${status}"

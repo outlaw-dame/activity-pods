@@ -7,7 +7,8 @@
 // and the dataset digest can compare them.
 //
 // Usage: node scripts/apdm-inbound-measure.js <manifest> <recipientCount>
-// Env: APDM_INBOUND_SAMPLES (default 3), APDM_INBOUND_CONCURRENCY (default 8), SEMAPPS_REDIS_TRANSPORTER_URL.
+// Env: APDM_INBOUND_SAMPLES (default 3), APDM_INBOUND_CONCURRENCY (default 8), APDM_INBOUND_MODE
+// (per-inbox, or batch: one apdm.inbound-batch.deliver call for every inbox), SEMAPPS_REDIS_TRANSPORTER_URL.
 
 const fs = require('fs');
 const path = require('path');
@@ -59,22 +60,36 @@ function inboundActivity(recipientCount, sample) {
   };
 }
 
-async function deliver(broker, recipients, activity, concurrency) {
+async function deliver(broker, recipients, activity, concurrency, mode = 'per-inbox') {
   const started = process.hrtime.bigint();
-  const outcomes = await boundedMap(recipients, concurrency, async recipient => {
-    try {
-      await broker.call(
-        'activitypub.inbox.post',
-        { collectionUri: recipient.inbox, ...activity },
-        { meta: { webId: ACTOR, skipSignatureValidation: true } }
-      );
-      return null;
-    } catch (error) {
-      return `${recipient.username}: ${error.message}`;
-    }
-  });
+  let failures;
+  if (mode === 'batch') {
+    // One call for every recipient inbox, as the sidecar hands over copies of one activity together.
+    const { results } = await broker.call(
+      'apdm.inbound-batch.deliver',
+      { collectionUris: recipients.map(recipient => recipient.inbox), activity },
+      { meta: { webId: ACTOR, skipSignatureValidation: true } }
+    );
+    failures = results
+      .filter(result => result.status >= 300)
+      .map(result => `${result.targetInbox}: ${result.status} ${result.error || ''}`);
+  } else {
+    const outcomes = await boundedMap(recipients, concurrency, async recipient => {
+      try {
+        await broker.call(
+          'activitypub.inbox.post',
+          { collectionUri: recipient.inbox, ...activity },
+          { meta: { webId: ACTOR, skipSignatureValidation: true } }
+        );
+        return null;
+      } catch (error) {
+        return `${recipient.username}: ${error.message}`;
+      }
+    });
+    failures = outcomes.filter(Boolean);
+  }
   const elapsedMs = Number(process.hrtime.bigint() - started) / 1e6;
-  return { elapsedMs, failures: outcomes.filter(Boolean) };
+  return { elapsedMs, failures };
 }
 
 async function main(argv = process.argv.slice(2)) {
@@ -82,6 +97,7 @@ async function main(argv = process.argv.slice(2)) {
   const recipientCount = positiveInteger(argv[1], undefined, 'recipient count');
   const samples = positiveInteger(process.env.APDM_INBOUND_SAMPLES, 3, 'samples');
   const concurrency = positiveInteger(process.env.APDM_INBOUND_CONCURRENCY, 8, 'concurrency');
+  const mode = process.env.APDM_INBOUND_MODE === 'batch' ? 'batch' : 'per-inbox';
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
   const recipients = manifest.recipients.slice(0, recipientCount);
   if (recipients.length !== recipientCount || recipients.some(r => !r.inbox)) {
@@ -96,13 +112,16 @@ async function main(argv = process.argv.slice(2)) {
   });
   await broker.start();
   try {
-    await broker.waitForServices(['activitypub.inbox'], 120_000);
+    await broker.waitForServices(
+      mode === 'batch' ? ['activitypub.inbox', 'apdm.inbound-batch'] : ['activitypub.inbox'],
+      120_000
+    );
     // One warmup on a sample index no measured run uses, so caches and JIT are warm for every variant.
-    await deliver(broker, recipients, inboundActivity(recipientCount, 0), concurrency);
+    await deliver(broker, recipients, inboundActivity(recipientCount, 0), concurrency, mode);
     for (let sample = 1; sample <= samples; sample++) {
-      const result = await deliver(broker, recipients, inboundActivity(recipientCount, sample), concurrency);
+      const result = await deliver(broker, recipients, inboundActivity(recipientCount, sample), concurrency, mode);
       process.stdout.write(
-        `INBOUND recipients=${recipientCount} sample=${sample} elapsedMs=${result.elapsedMs.toFixed(0)} perRecipientMs=${(
+        `INBOUND mode=${mode} recipients=${recipientCount} sample=${sample} elapsedMs=${result.elapsedMs.toFixed(0)} perRecipientMs=${(
           result.elapsedMs / recipientCount
         ).toFixed(2)} failures=${result.failures.length}\n`
       );

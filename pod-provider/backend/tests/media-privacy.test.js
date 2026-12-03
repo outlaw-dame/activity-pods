@@ -476,6 +476,14 @@ describe('MediaFileAccessMiddleware', () => {
     expect(owner.nextCalled).toBe(true);
     expect(owner.ctx.meta.$location).toBeUndefined();
 
+    // One URL, two answers: neither may be shared across callers by a cache,
+    // or the owner's original (EXIF/GPS included) would be served to everyone.
+    expect(owner.ctx.meta.$responseHeaders['Cache-Control']).toMatch(/^private/);
+    expect(owner.ctx.meta.$responseHeaders.Vary).toMatch(/Authorization/);
+    expect(owner.ctx.meta.$responseHeaders.Vary).toMatch(/Signature/);
+    expect(reader.ctx.meta.$responseHeaders.Vary).toMatch(/Authorization/);
+    expect(reader.ctx.meta.$responseHeaders.Vary).toMatch(/Signature/);
+
     const unprocessed = await run({ webId: 'anon', isPublic: true, file: { id: FILE, url: FILE } });
     expect(unprocessed.nextCalled).toBe(true);
   });

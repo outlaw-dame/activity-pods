@@ -52,6 +52,9 @@ const isProcessedPublicUrl = (file, deliveryUrl, resourceUri) => {
   }
 };
 
+// Every way a caller can identify itself to the pod.
+const CALLER_VARY = 'Accept, Authorization, Signature, Cookie';
+
 const MediaFileAccessMiddleware = ({ baseUrl, settings: settingsOverride } = {}) => ({
   name: 'MediaFileAccessMiddleware',
   localAction(next, action) {
@@ -140,12 +143,16 @@ const MediaFileAccessMiddleware = ({ baseUrl, settings: settingsOverride } = {})
       // as GPS removed), the same bytes ATProto readers get and the bytes an
       // attachment's digestMultibase describes. The owner still gets the
       // original upload from the pod.
+      // That makes the answer depend on who asks, so both answers vary on the
+      // credentials and the owner's is never stored by a shared cache.
       const ownerWebId = urlJoin(baseUrl, username);
-      if (isPublic && callerWebId !== ownerWebId && isProcessedPublicUrl(file, deliveryUrl, resourceUri)) {
+      const answerDependsOnCaller = isPublic && isProcessedPublicUrl(file, deliveryUrl, resourceUri);
+      if (answerDependsOnCaller && callerWebId !== ownerWebId) {
         ctx.meta.$statusCode = 302;
         ctx.meta.$location = deliveryUrl;
         Object.assign(headers, {
           'Cache-Control': 'public, max-age=3600',
+          Vary: CALLER_VARY,
           'Content-Length': 0
         });
         return undefined;
@@ -162,6 +169,12 @@ const MediaFileAccessMiddleware = ({ baseUrl, settings: settingsOverride } = {})
         }
       } else {
         result = await next(ctx);
+      }
+
+      if (answerDependsOnCaller) {
+        const outgoing = (ctx.meta.$responseHeaders = ctx.meta.$responseHeaders || {});
+        outgoing['Cache-Control'] = 'private, no-cache';
+        outgoing.Vary = CALLER_VARY;
       }
 
       if (!isPublic) {

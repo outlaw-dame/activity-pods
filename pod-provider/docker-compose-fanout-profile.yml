@@ -35,4 +35,6 @@ services:
       # Candidate reductions, all default OFF; the workflow sets them per variant.
       APDM_REMOTE_STORE_SKIP_NOOP_CLEANUP: '${APDM_SKIP_NOOP:-false}'
       SEMAPPS_INDEXED_CACHE_CLEAN: '${APDM_INDEXED_CACHE:-false}'
+      # Empty = upstream serial inbox side effects.
+      APDM_INBOX_SIDE_EFFECTS_CONCURRENCY: '${APDM_INBOX_SE:-}'
       NODE_OPTIONS: '${APDM_NODE_OPTIONS:-}'

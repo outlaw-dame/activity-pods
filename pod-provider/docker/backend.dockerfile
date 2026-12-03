@@ -28,6 +28,7 @@ ADD backend/scripts/patch-semapps-ontologies-distributed-cache.js /app/backend/s
 ADD backend/scripts/patch-semapps-jsonld-distributed-locality.js /app/backend/scripts/patch-semapps-jsonld-distributed-locality.js
 ADD backend/scripts/patch-semapps-ldp-distributed-semantic-locality.js /app/backend/scripts/patch-semapps-ldp-distributed-semantic-locality.js
 ADD backend/scripts/patch-semapps-ldp-remote-store-noop-cleanup.js /app/backend/scripts/patch-semapps-ldp-remote-store-noop-cleanup.js
+ADD backend/scripts/patch-semapps-activitypub-inbox-side-effects.js /app/backend/scripts/patch-semapps-activitypub-inbox-side-effects.js
 RUN yarn install && yarn cache clean
 
 ADD backend /app/backend

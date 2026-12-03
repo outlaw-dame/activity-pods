@@ -130,7 +130,7 @@ jobs:
           run_variant() {
             local variant="$1"
             # Variant switches. Every variant starts from the identical snapshot.
-            export APDM_P10_DATASET_EXIST_MEMO_ENABLED=true APDM_SKIP_NOOP=false APDM_INDEXED_CACHE=false
+            export APDM_P10_DATASET_EXIST_MEMO_ENABLED=true APDM_SKIP_NOOP=false APDM_INDEXED_CACHE=false APDM_INBOX_SE=
             case "${variant%-c[0-9]*}" in
               baseline) ;;                                     # post-Phase-10 profile (memo ON), as Phase 11
               memo-off) export APDM_P10_DATASET_EXIST_MEMO_ENABLED=false ;;  # current production default
@@ -139,11 +139,14 @@ jobs:
               indexed-cache) export APDM_INDEXED_CACHE=true ;;
               reduced) export APDM_SKIP_NOOP=true APDM_INDEXED_CACHE=true ;;
               reduced-memo-off) export APDM_P10_DATASET_EXIST_MEMO_ENABLED=false APDM_SKIP_NOOP=true APDM_INDEXED_CACHE=true ;;
+              reduced-inbox) export APDM_SKIP_NOOP=true APDM_INDEXED_CACHE=true APDM_INBOX_SE=match ;;
               *) echo "Unknown variant ${variant}" >&2; exit 1 ;;
             esac
             # Optional concurrency suffix, e.g. reduced-c16; the base name selects the switches above.
             export APDM_P9_CONCURRENCY=4
             if [[ "${variant}" =~ -c([0-9]+)$ ]]; then export APDM_P9_CONCURRENCY="${BASH_REMATCH[1]}"; fi
+            # reduced-inbox runs inbox side effects with the same bound as delivery.
+            if [ "${APDM_INBOX_SE}" = match ]; then export APDM_INBOX_SE="${APDM_P9_CONCURRENCY}"; fi
             export APDM_FANOUT_VARIANT="${variant}"
             ${COMPOSE} down -v || true
             sudo rm -rf data/fuseki_test data/redis_test
@@ -177,7 +180,7 @@ jobs:
           set -euo pipefail
           max=$(tr ' ' '\n' <<<"${COUNTS}" | sort -n | tail -1)
           for variant in ${CPU_VARIANTS}; do
-            export APDM_P10_DATASET_EXIST_MEMO_ENABLED=true APDM_SKIP_NOOP=false APDM_INDEXED_CACHE=false
+            export APDM_P10_DATASET_EXIST_MEMO_ENABLED=true APDM_SKIP_NOOP=false APDM_INDEXED_CACHE=false APDM_INBOX_SE=
             case "${variant%-c[0-9]*}" in
               baseline) ;;
               memo-off) export APDM_P10_DATASET_EXIST_MEMO_ENABLED=false ;;
@@ -186,8 +189,10 @@ jobs:
               indexed-cache) export APDM_INDEXED_CACHE=true ;;
               reduced) export APDM_SKIP_NOOP=true APDM_INDEXED_CACHE=true ;;
               reduced-memo-off) export APDM_P10_DATASET_EXIST_MEMO_ENABLED=false APDM_SKIP_NOOP=true APDM_INDEXED_CACHE=true ;;
+              reduced-inbox) export APDM_SKIP_NOOP=true APDM_INDEXED_CACHE=true APDM_INBOX_SE=match ;;
               *) echo "Unknown variant ${variant}" >&2; exit 1 ;;
             esac
+            if [ "${APDM_INBOX_SE}" = match ]; then export APDM_INBOX_SE="${APDM_P9_CONCURRENCY:-4}"; fi
             ${COMPOSE} down -v || true
             sudo rm -rf data/fuseki_test data/redis_test measurements/cpuprof
             sudo cp -a snapshot/fuseki_test data/fuseki_test

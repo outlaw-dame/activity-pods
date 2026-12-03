@@ -132,4 +132,53 @@ describe('APDM local fan-out call-path profile', () => {
     const updateEntry = record.queries.find(entry => entry.operation === 'delete');
     expect(updateEntry).toMatchObject({ count: 1, errorCount: 1 });
   });
+  test('attributes work done in a side-effects queue job to the enqueuing action', async () => {
+    const outputPath = tempOutput();
+    const profile = createFanoutCallPathProfile({ enabled: true, outputPath });
+    const wrap = (name, handler) => profile.middleware.localAction(handler, { name });
+    const lookup = wrap('auth.account.findDatasetByWebId', async () => 'alice');
+
+    // A Bull-style queue: the job runs later, outside the enqueuing async context.
+    let pendingJob;
+    const schema = {
+      name: 'activitypub.side-effects',
+      queues: {
+        processInbox: {
+          name: '*',
+          concurrency: 5,
+          async process(job) {
+            for (const recipient of job.data.recipients) await lookup({ id: `l-${recipient}`, params: {} });
+            return { ok: true, self: this && this.marker };
+          }
+        }
+      }
+    };
+    profile.middleware.serviceCreating({}, schema);
+    const service = { marker: 'svc' };
+    const processInbox = wrap('activitypub.side-effects.processInbox', ctx =>
+      new Promise(resolve => {
+        pendingJob = { data: ctx.params, resolve };
+      })
+    );
+    const root = wrap('activitypub.outbox.post', async ctx => {
+      const done = processInbox({ id: 'pi', parentID: ctx.id, params: { activity: { id: 'act-1' }, recipients: ['a', 'b'] } });
+      return done;
+    });
+
+    const rootPromise = root({ id: 'root', params: {} });
+    await new Promise(resolve => setImmediate(resolve));
+    // Run the job from a fresh async context, as Bull does.
+    const jobResult = await new Promise(resolve =>
+      setImmediate(() => resolve(schema.queues.processInbox.process.call(service, { data: pendingJob.data })))
+    );
+    expect(jobResult).toEqual({ ok: true, self: 'svc' });
+    pendingJob.resolve(jobResult);
+    await rootPromise;
+    profile.dispose();
+
+    const [record] = readRecords(outputPath);
+    const byPath = Object.fromEntries(record.actions.map(entry => [entry.path, entry.count]));
+    expect(byPath['activitypub.outbox.post>activitypub.side-effects.processInbox>job:processInbox']).toBe(1);
+    expect(byPath['activitypub.outbox.post>activitypub.side-effects.processInbox>job:processInbox>auth.account.findDatasetByWebId']).toBe(2);
+  });
 });

@@ -13,7 +13,7 @@
  * Invariants, matching the Phase 8/11 instrumentation contract:
  * - never changes a Context, its params, its result or its error;
  * - only records within one activitypub.outbox.post trace, including the
- *   detached local-delivery work it starts;
+ *   detached local-delivery work it starts and the side-effect jobs it awaits;
  * - bounded maps; overflow is counted, never silently dropped;
  * - artifacts contain action names, operation classes, SHA-256 fingerprints
  *   and IRI/literal-free shape text only (no IRIs, literals or identifiers).
@@ -172,8 +172,61 @@ function createFanoutCallPathProfile(options = {}) {
   };
   globalThis[observerKey] = observer;
 
+  // Side-effect processing (activitypub.side-effects.processInbox/processOutbox) runs in a Bull
+  // job, so its broker calls start a fresh async context with no parent Context and were invisible
+  // to the path profile. The action that enqueues the job registers its trace by activity id; the
+  // wrapped job processor re-enters that trace, so job work is attributed under '<action>>job:<queue>'.
+  const jobTraces = new Map();
+  const JOB_QUEUE_ACTIONS = new Map([
+    ['activitypub.side-effects.processInbox', 'processInbox'],
+    ['activitypub.side-effects.processOutbox', 'processOutbox']
+  ]);
+  const jobTraceKey = (queueName, activityId) => `${queueName}\u0000${activityId}`;
+  const activityIdOf = value =>
+    value && typeof value === 'object' && typeof value.id === 'string' ? value.id : undefined;
+
+  function wrapQueueProcessor(queueName, processFn) {
+    return async function apdmFanoutProfiledJob(job) {
+      const activityId = activityIdOf(job && job.data && job.data.activity);
+      const registered = activityId ? jobTraces.get(jobTraceKey(queueName, activityId)) : undefined;
+      if (!registered || traceStorage.getStore()) return processFn.call(this, job);
+      const { trace, parentPath } = registered;
+      const jobPath = joinPath(parentPath, `job:${queueName}`, maxPathDepth);
+      bump(trace.actions, jobPath, () => ({ count: 0, errorCount: 0, totalDurationMs: 0 }), () => {});
+      const started = performance.now();
+      let failed = false;
+      try {
+        return await traceStorage.run(trace, () => pathStorage.run(jobPath, () => processFn.call(this, job)));
+      } catch (error) {
+        failed = true;
+        throw error;
+      } finally {
+        const entry = trace.actions.get(jobPath);
+        if (entry) {
+          entry.count += 1;
+          entry.totalDurationMs += performance.now() - started;
+          if (failed) entry.errorCount += 1;
+        }
+      }
+    };
+  }
+
   const middleware = {
     name: 'APDMFanoutCallPathProfile',
+    serviceCreating(_service, schema) {
+      try {
+        if (!schema || !schema.queues || typeof schema.queues !== 'object') return;
+        for (const queueName of JOB_QUEUE_ACTIONS.values()) {
+          const handler = schema.queues[queueName];
+          if (typeof handler === 'function') schema.queues[queueName] = wrapQueueProcessor(queueName, handler);
+          else if (handler && typeof handler.process === 'function') {
+            schema.queues[queueName] = { ...handler, process: wrapQueueProcessor(queueName, handler.process) };
+          }
+        }
+      } catch (error) {
+        reportError(error);
+      }
+    },
     localAction(next, action) {
       const actionName = safeActionName(action && action.name);
       return async function apdmFanoutProfiledAction(ctx) {
@@ -242,7 +295,17 @@ function createFanoutCallPathProfile(options = {}) {
             }
           }
         };
-        const runInPath = () => pathStorage.run(actionPath, invoke);
+        const queueName = JOB_QUEUE_ACTIONS.get(actionName);
+        const jobActivityId = queueName ? activityIdOf(ctx && ctx.params && ctx.params.activity) : undefined;
+        const jobKey = jobActivityId ? jobTraceKey(queueName, jobActivityId) : undefined;
+        if (jobKey && jobTraces.size < maxPaths) jobTraces.set(jobKey, { trace, parentPath: actionPath });
+        const runInPath = async () => {
+          try {
+            return await pathStorage.run(actionPath, invoke);
+          } finally {
+            if (jobKey && jobTraces.get(jobKey)?.trace === trace) jobTraces.delete(jobKey);
+          }
+        };
         try {
           return isRoot ? await traceStorage.run(trace, runInPath) : await runInPath();
         } finally {
@@ -263,6 +326,7 @@ function createFanoutCallPathProfile(options = {}) {
         if (previousObserver === undefined) delete globalThis[observerKey];
         else globalThis[observerKey] = previousObserver;
       }
+      jobTraces.clear();
       pathStorage.disable();
       traceStorage.disable();
     }

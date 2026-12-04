@@ -101,6 +101,57 @@ describe('apdm.local-write.storeAndLink', () => {
     delete process.env[patch.ENV];
   });
 
+  test('publicRead adds the anonymous read right to the same update, on the same #Read node', async () => {
+    const { broker, calls } = startBroker();
+    await broker.start();
+    try {
+      const result = await store(broker, { publicRead: true });
+      expect(result.handled).toBe(true);
+      const updates = calls.filter(([name]) => name === 'update');
+      expect(updates).toHaveLength(1);
+      const { query } = updates[0][1];
+      const node = '<https://pod.example/_acl/alice/data/activities/1#Read>';
+      expect(query).toContain(`${node} <http://www.w3.org/ns/auth/acl#agent> <https://pod.example/bob>.`);
+      expect(query).toContain(`${node} <http://www.w3.org/ns/auth/acl#agentClass> <http://xmlns.com/foaf/0.1/Agent>.`);
+      // One authorization node, declared once (as webacl.resource.addRights would leave it).
+      expect(query.split(`${node} <http://www.w3.org/1999/02/22-rdf-syntax-ns#type>`).length - 1).toBe(1);
+    } finally {
+      await broker.stop();
+    }
+  });
+
+  test('without publicRead no anonymous right is written', async () => {
+    const { broker, calls } = startBroker();
+    await broker.start();
+    try {
+      await store(broker);
+      const { query } = calls.find(([name]) => name === 'update')[1];
+      expect(query).not.toContain('http://xmlns.com/foaf/0.1/Agent');
+    } finally {
+      await broker.stop();
+    }
+  });
+
+  test('publicRead clears the rights cache of the new resource, as the addRights event would', async () => {
+    const { broker } = startBroker();
+    broker.cacher = { clean: async () => {} };
+    const invalidated = [];
+    broker.createService({
+      name: 'webacl.cache',
+      actions: { invalidateResourceRights: ctx => invalidated.push(ctx.params) }
+    });
+    await broker.start();
+    try {
+      await store(broker, { publicRead: true });
+      expect(invalidated).toEqual([{ uri: ACTIVITY.id, specificUriOnly: true }]);
+      invalidated.length = 0;
+      await store(broker, { resource: { ...ACTIVITY, id: 'https://pod.example/alice/data/activities/2' } });
+      expect(invalidated).toEqual([]);
+    } finally {
+      await broker.stop();
+    }
+  });
+
   test('a new activity costs one probe and one atomic update, with the upstream events in order', async () => {
     const { broker, calls, events } = startBroker();
     await broker.start();
@@ -360,7 +411,9 @@ describe('combined local write patch (SemApps 1.3.6)', () => {
     const once = patch.patchSynchronizer(reused);
     expect(once.changed).toBe(true);
     expect(() => assertModuleSyntax(once.source, 'test')).not.toThrow();
-    expect(once.source).toContain('await this.replicatePublicVisibility(ctx, activity, resourceUri, recipientUri);\n                                continue;');
+    expect(once.source).toContain(
+      'if (!apdmPublicReadStored) {\n                                    // @ts-expect-error TS(2339): Property \'replicatePublicVisibility\' does not exist on type \'{ matc...\n                                    await this.replicatePublicVisibility(ctx, activity, resourceUri, recipientUri);\n                                }\n                                continue;'
+    );
     expect(patch.patchSynchronizer(once.source).changed).toBe(false);
     expect(() => patch.patchSynchronizer(`${once.source}\n${patch.SYNC_BEFORE}`)).toThrow(/drifted/u);
   });
@@ -654,22 +707,45 @@ describe('combined local write behaviour in the patched 1.3.6 synchronizer', () 
     expect(calls.map(call => call.action)).not.toContain('apdm.local-write.storeAndLinkMany');
   });
 
-  test('a merged write stores the object and the activity once, then replicates public visibility', async () => {
+  test('a merged write stores the object, its public read right and the activity in one update', async () => {
     const { calls } = await run();
     const actions = calls.map(call => call.action);
     expect(actions).toContain('apdm.local-write.storeAndLinkMany');
     expect(actions).not.toContain('ldp.remote.store');
     expect(actions).not.toContain('ldp.container.attach');
-    expect(actions.slice(-2)).toEqual(['activitypub.activity.isPublic', 'webacl.resource.addRights']);
+    expect(actions).not.toContain('webacl.resource.addRights');
+    const merged = calls.find(call => call.action === 'apdm.local-write.storeAndLinkMany');
+    expect(merged.params.items.map(item => item.publicRead)).toEqual([true, undefined]);
+    expect(actions.indexOf('activitypub.activity.isPublic')).toBeLessThan(actions.indexOf('apdm.local-write.storeAndLinkMany'));
     expect(globalThis[REGISTRY].get(activityId).delivered.has(BOB_URI)).toBe(true);
   });
 
-  test('a single combined write also replicates public visibility', async () => {
+  test('a single combined write also carries the public read right', async () => {
     const { calls } = await run({ merged: false });
     const actions = calls.map(call => call.action);
     expect(actions).toContain('apdm.local-write.storeAndLink');
     expect(actions).not.toContain('ldp.remote.store');
-    expect(actions.slice(-2)).toEqual(['activitypub.activity.isPublic', 'webacl.resource.addRights']);
+    expect(actions).not.toContain('webacl.resource.addRights');
+    expect(calls.find(call => call.action === 'apdm.local-write.storeAndLink').params.publicRead).toBe(true);
+  });
+
+  test('a post that is not public gets no public read right and no addRights call', async () => {
+    const { calls } = await run({ merged: false, respond: { 'activitypub.activity.isPublic': () => false } });
+    const actions = calls.map(call => call.action);
+    expect(calls.find(call => call.action === 'apdm.local-write.storeAndLink').params.publicRead).toBe(false);
+    expect(actions).not.toContain('webacl.resource.addRights');
+  });
+
+  test('with APDM_PUBLIC_READ_IN_COMBINED_WRITE=false the upstream replicatePublicVisibility runs after the write', async () => {
+    process.env.APDM_PUBLIC_READ_IN_COMBINED_WRITE = 'false';
+    try {
+      const { calls } = await run({ merged: false });
+      const actions = calls.map(call => call.action);
+      expect(calls.find(call => call.action === 'apdm.local-write.storeAndLink').params.publicRead).toBe(false);
+      expect(actions.slice(-2)).toEqual(['activitypub.activity.isPublic', 'webacl.resource.addRights']);
+    } finally {
+      delete process.env.APDM_PUBLIC_READ_IN_COMBINED_WRITE;
+    }
   });
 
   test('a throwing merged or single combined write falls through to the upstream store, replicate and attach', async () => {

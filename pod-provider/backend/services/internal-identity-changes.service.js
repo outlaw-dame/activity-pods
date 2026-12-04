@@ -31,12 +31,10 @@ module.exports = {
             { since: ctx.params.since || null, limit },
             { parentCtx: ctx }
           );
+          const legacyItems = Array.isArray(legacy?.items) ? legacy.items : [];
           return {
-            items: Array.isArray(legacy?.items) ? legacy.items.map(binding => this.normalize(binding)) : [],
-            nextCursor:
-              typeof legacy?.nextCursor === 'string' || legacy?.nextCursor === null
-                ? legacy.nextCursor
-                : ctx.params.since || null
+            items: legacyItems.map(binding => this.normalize(binding)),
+            nextCursor: this.legacyCheckpoint(legacy?.nextCursor, legacyItems, ctx.params.since)
           };
         }
 
@@ -80,6 +78,25 @@ module.exports = {
       } catch {
         throw new MoleculerError('Invalid cursor', 400, 'INVALID_CURSOR');
       }
+    },
+
+    // identitybindings.list returns nextCursor null on its terminal page,
+    // because a repair drain stops there. This feed's contract is a checkpoint
+    // the consumer polls again: the last item on a final page, or the input
+    // cursor on an empty poll. Dropping it would send the consumer's next poll
+    // down the cursorless v2 path and replay the whole index. The checkpoint
+    // stays in the unversioned legacy encoding so the consumer stays on the
+    // ordering its earlier cursors came from.
+    legacyCheckpoint(nextCursor, items, since) {
+      if (typeof nextCursor === 'string' && nextCursor) return nextCursor;
+      const last = items[items.length - 1];
+      if (last?.updatedAt && last?.canonicalAccountId) {
+        return Buffer.from(
+          JSON.stringify({ updatedAt: last.updatedAt, canonicalAccountId: last.canonicalAccountId }),
+          'utf8'
+        ).toString('base64url');
+      }
+      return since || null;
     },
 
     encodeCursor(entry) {

@@ -147,6 +147,54 @@ describe('internal identity change feed scalability', () => {
     expect(ctx.call).toHaveBeenCalledTimes(1);
   });
 
+  test('legacy consumers keep a checkpoint when identitybindings reports a terminal page', async () => {
+    const service = createService();
+    const legacyCursor = Buffer.from(
+      JSON.stringify({
+        updatedAt: '2026-08-15T10:00:00.000Z',
+        canonicalAccountId: 'https://example.test/Alice'
+      }),
+      'utf8'
+    ).toString('base64url');
+
+    // Final page with items: the checkpoint is the last item, still in the
+    // unversioned legacy encoding so the next poll stays on the legacy path.
+    const finalPage = {
+      params: { since: legacyCursor, limit: 20 },
+      call: jest.fn(async () => ({
+        items: [
+          {
+            canonicalAccountId: 'https://example.test/bob',
+            webId: 'https://example.test/bob',
+            status: 'active',
+            updatedAt: '2026-08-15T10:00:01.000Z'
+          }
+        ],
+        nextCursor: null
+      }))
+    };
+    const result = await schema.actions.listChanges.handler.call(service, finalPage);
+    expect(result.nextCursor).toEqual(expect.any(String));
+    expect(service.parseCursor(result.nextCursor)).toEqual({
+      version: 1,
+      updatedAt: '2026-08-15T10:00:01.000Z',
+      canonicalAccountId: 'https://example.test/bob'
+    });
+
+    // Empty poll: the consumer's own checkpoint is preserved, not dropped.
+    const emptyPoll = {
+      params: { since: result.nextCursor, limit: 20 },
+      call: jest.fn(async (action, params) => {
+        expect(action).toBe('identitybindings.list');
+        expect(params.since).toBe(result.nextCursor);
+        return { items: [], nextCursor: null };
+      })
+    };
+    const empty = await schema.actions.listChanges.handler.call(service, emptyPoll);
+    expect(empty.items).toEqual([]);
+    expect(empty.nextCursor).toBe(result.nextCursor);
+  });
+
   test('rejects malformed cursors', () => {
     const service = createService();
     expect(() => service.parseCursor('not-base64-json')).toThrow('Invalid cursor');

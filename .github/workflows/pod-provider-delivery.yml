@@ -36,7 +36,7 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: 'Branch, tag or commit to put on staging (production only ever takes master)'
+        description: 'Branch of this repository to put on staging (production only ever takes master)'
         required: false
         default: ''
 
@@ -51,7 +51,8 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ inputs.ref || github.sha }}
+          # Only a branch of this repository, never a fork's pull request commit.
+          ref: ${{ inputs.ref && format('refs/heads/{0}', inputs.ref) || github.sha }}
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
@@ -74,7 +75,8 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ inputs.ref || github.sha }}
+          # Only a branch of this repository, never a fork's pull request commit.
+          ref: ${{ inputs.ref && format('refs/heads/{0}', inputs.ref) || github.sha }}
           persist-credentials: false
       - id: rev
         name: Resolve the commit

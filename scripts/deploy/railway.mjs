@@ -12,13 +12,21 @@
  *   node railway.mjs deploy --plan plan.json [--out result.json]
  *   node railway.mjs logs (--deployment <id> | --service <id> --environment <id>)
  *                         [--filter text] [--limit n] [--out file.json]
- *     With --service, reads the service's latest deployment in that environment.
- *   node railway.mjs ensure-secrets --environment <id> --names NAME:hex,NAME:hex
- *     Creates each listed environment-wide (shared) variable that is missing or
- *     empty, with a fresh random value (hex = 32 random bytes as 64 hex
- *     characters). Existing values are never changed or read out. Values are
- *     made here and sent straight to Railway, so they appear in no log, chat or
- *     file. Services use them as ${{shared.NAME}}.
+ *     With --service, reads the service's newest running deployment in that
+ *     environment (or the newest of any status if none is running) and says
+ *     which one it read.
+ *   node railway.mjs ensure-secrets --environment <id> --names NAME:hex,NAME:hex [--record VAR]
+ *     Creates each listed environment-wide (shared) variable that does not
+ *     exist at all, with a fresh random value (hex = 32 random bytes as 64 hex
+ *     characters). A name that exists, even empty or with a value the API
+ *     won't show (a sealed variable), is never touched. Every name this command
+ *     creates is also recorded in a plain shared variable (--record, default
+ *     DEPLOY_SECRETS_CREATED; give each workflow its own so two running at once
+ *     can't overwrite each other's list), so a secret sealed later is still
+ *     known to exist.
+ *     If the variables can't be read, nothing is created. Values are made here
+ *     and sent straight to Railway, so they appear in no log, chat or file.
+ *     Services use them as ${{shared.NAME}}.
  *
  * plan.json
  *   { "environmentId": "<uuid>",
@@ -32,9 +40,14 @@
  *   RAILWAY_IMAGE_PREFIX      images must start with this; default ghcr.io/outlaw-dame/
  *   RAILWAY_DEPLOY_TIMEOUT_MS per-service wait; default 900000 (15 min)
  *   RAILWAY_POLL_MS           status poll interval; default 10000
+ *   RAILWAY_SETTLE_MS         after the last service is up, wait this long and
+ *                             check every deployment is still running (catches a
+ *                             service with no health check that crashes after
+ *                             start); default 90000, 0 turns it off
  *   RAILWAY_ROLLBACK_ON_FAILURE=true
  *                             on a failed service, put the previous image back on
  *                             every service this run changed and redeploy them
+ *                             (only digest-pinned images under the prefix)
  *
  * Safety
  *   - Only digest-pinned images under RAILWAY_IMAGE_PREFIX are accepted, so a
@@ -128,7 +141,13 @@ export class RailwayClient {
     }
     if (Array.isArray(payload?.errors) && payload.errors.length > 0) {
       const message = payload.errors.map(e => String(e?.message || 'error')).join('; ').slice(0, 500);
-      throw new RailwayError(`Railway API: ${message}`, { retryable: /rate limit|timeout|try again/i.test(message) });
+      // A timeout may have happened after the change was made, so it is ambiguous:
+      // non-idempotent calls are then resolved by looking, never by retrying.
+      const timedOut = /timeout|timed out/i.test(message);
+      throw new RailwayError(`Railway API: ${message}`, {
+        retryable: timedOut || /rate limit|try again/i.test(message),
+        ambiguous: timedOut
+      });
     }
     if (!response.ok) throw new RailwayError(`Railway API HTTP ${response.status}`);
     return payload.data;
@@ -206,18 +225,32 @@ export async function setImage(client, serviceId, environmentId, image) {
   }
 }
 
-export async function latestDeployment(client, serviceId, environmentId) {
+export async function recentDeployments(client, serviceId, environmentId, first = 1) {
   const data = await client.request(
-    'query($input: DeploymentListInput!) { deployments(input: $input, first: 1) { edges { node { id status createdAt } } } }',
-    { input: { serviceId, environmentId } }
+    'query($input: DeploymentListInput!, $first: Int) { deployments(input: $input, first: $first) { edges { node { id status createdAt } } } }',
+    { input: { serviceId, environmentId }, first }
   );
-  return data?.deployments?.edges?.[0]?.node ?? null;
+  return (data?.deployments?.edges ?? []).map(e => e?.node).filter(Boolean);
 }
 
-/** Starts one deployment. Not blindly retried: a lost answer is resolved by looking. */
-export async function startDeployment(client, serviceId, environmentId, { startedAfter = Date.now() } = {}) {
+export async function latestDeployment(client, serviceId, environmentId) {
+  return (await recentDeployments(client, serviceId, environmentId, 1))[0] ?? null;
+}
+
+/** The newest deployment that is running (SUCCESS), else the newest of any status. */
+export async function runningDeployment(client, serviceId, environmentId) {
+  const recent = await recentDeployments(client, serviceId, environmentId, 10);
+  return recent.find(d => d.status === 'SUCCESS') ?? recent[0] ?? null;
+}
+
+/**
+ * Starts one deployment. Not blindly retried: a lost answer is resolved by
+ * looking for a deployment newer than the one that was latest before the call.
+ */
+export async function startDeployment(client, serviceId, environmentId) {
   const mutation =
     'mutation($serviceId: String!, $environmentId: String!) { serviceInstanceDeployV2(serviceId: $serviceId, environmentId: $environmentId) }';
+  const before = (await latestDeployment(client, serviceId, environmentId))?.id ?? null;
   try {
     const data = await client.request(mutation, { serviceId, environmentId }, { idempotent: false });
     const id = data?.serviceInstanceDeployV2;
@@ -228,9 +261,11 @@ export async function startDeployment(client, serviceId, environmentId, { starte
     // The deploy may have started. Use it if so, rather than starting a second one.
     await sleep(3000);
     const latest = await latestDeployment(client, serviceId, environmentId);
-    if (latest && Date.parse(latest.createdAt) >= startedAfter - 5000) return latest.id;
+    if (latest?.id && latest.id !== before) return latest.id;
     const data = await client.request(mutation, { serviceId, environmentId }, { idempotent: false });
-    return data.serviceInstanceDeployV2;
+    const id = data?.serviceInstanceDeployV2;
+    if (typeof id !== 'string' || !id) throw new RailwayError('Railway did not return a deployment id');
+    return id;
   }
 }
 
@@ -257,7 +292,8 @@ export async function deployPlan(client, plan, options = {}) {
     pollMs = 10_000,
     rollbackOnFailure = false,
     log = console.log,
-    imagePrefix = 'ghcr.io/outlaw-dame/'
+    imagePrefix = 'ghcr.io/outlaw-dame/',
+    settleMs = 90_000
   } = options;
   validatePlan(plan, { imagePrefix });
   await checkSchema(client);
@@ -286,8 +322,31 @@ export async function deployPlan(client, plan, options = {}) {
       result.status = 'FAILED';
       result.error = error.message;
       log(`${service.label}: ${error.message}`);
-      if (rollbackOnFailure) await rollback(client, plan.environmentId, changed, { timeoutMs, pollMs, log });
+      if (rollbackOnFailure) await rollback(client, plan.environmentId, changed, { timeoutMs, pollMs, log, imagePrefix });
       const failure = new RailwayError(`${service.label} did not deploy: ${error.message}`);
+      failure.results = results;
+      throw failure;
+    }
+  }
+
+  // A service with no health check reports SUCCESS as soon as it starts. Wait,
+  // then make sure every deployment from this run is still up.
+  if (settleMs > 0) {
+    log(`waiting ${Math.round(settleMs / 1000)} s, then checking every service is still running`);
+    await sleep(settleMs);
+    const down = [];
+    for (const result of results) {
+      const data = await client.request('query($id: String!) { deployment(id: $id) { id status } }', { id: result.deploymentId });
+      const status = data?.deployment?.status ?? 'UNKNOWN';
+      if (!TERMINAL_OK.has(status)) {
+        result.status = status;
+        down.push(`${result.label} is ${status}`);
+      }
+    }
+    if (down.length) {
+      log(`not running after start: ${down.join(', ')}`);
+      if (rollbackOnFailure) await rollback(client, plan.environmentId, changed, { timeoutMs, pollMs, log, imagePrefix });
+      const failure = new RailwayError(`not running after start: ${down.join(', ')}`);
       failure.results = results;
       throw failure;
     }
@@ -295,10 +354,20 @@ export async function deployPlan(client, plan, options = {}) {
   return results;
 }
 
-async function rollback(client, environmentId, changed, { timeoutMs, pollMs, log }) {
+/** An image that may be put back: digest-pinned and from our own registry path. */
+export function isRestorableImage(image, imagePrefix = 'ghcr.io/outlaw-dame/') {
+  return typeof image === 'string' && image.startsWith(imagePrefix) && DIGEST.test(image);
+}
+
+async function rollback(client, environmentId, changed, { timeoutMs, pollMs, log, imagePrefix }) {
   for (const result of [...changed].reverse()) {
     if (!result.previousImage) {
       log(`${result.label}: no earlier image to go back to`);
+      continue;
+    }
+    if (!isRestorableImage(result.previousImage, imagePrefix)) {
+      result.rollbackError = 'earlier image is not digest-pinned under the allowed prefix';
+      log(`${result.label}: not rolled back, the earlier image is not a digest-pinned ${imagePrefix} image; fix it by hand`);
       continue;
     }
     try {
@@ -339,8 +408,10 @@ export function parseSecretSpecs(raw) {
  * Creates missing shared variables with random values. Returns, per name,
  * whether it was created or kept; never returns or logs a value.
  */
-export async function ensureSecrets(client, environmentId, specs) {
+export async function ensureSecrets(client, environmentId, specs, { record = CREATED_MARKER } = {}) {
   if (!UUID.test(environmentId)) throw new Error('environment must be a Railway environment id (uuid)');
+  if (!/^[A-Z][A-Z0-9_]{2,63}$/.test(record)) throw new Error(`bad --record name: ${record}`);
+  if (specs.some(s => s.name === record)) throw new Error('--record cannot also be a secret name');
   const data = await client.request(`query {
     q: __type(name: "Query") { fields { name args { name } } }
     m: __type(name: "Mutation") { fields { name args { name } } }
@@ -352,7 +423,8 @@ export async function ensureSecrets(client, environmentId, specs) {
   const missingApi = [];
   if (!varArgs || !['projectId', 'environmentId'].every(a => varArgs.includes(a))) missingApi.push('Query.variables');
   if (!fieldArgs('m', 'variableUpsert')) missingApi.push('Mutation.variableUpsert');
-  for (const f of ['projectId', 'environmentId', 'name', 'value']) if (!inputs.includes(f)) missingApi.push(`VariableUpsertInput.${f}`);
+  // skipDeploys is required: without it every new variable would redeploy services mid-run.
+  for (const f of ['projectId', 'environmentId', 'name', 'value', 'skipDeploys']) if (!inputs.includes(f)) missingApi.push(`VariableUpsertInput.${f}`);
   if (missingApi.length) throw new RailwayError(`Railway API schema no longer has: ${missingApi.join(', ')}. Nothing was changed.`);
 
   const { projectId } = await assertTokenEnvironment(client, environmentId);
@@ -360,19 +432,40 @@ export async function ensureSecrets(client, environmentId, specs) {
     'query($projectId: String!, $environmentId: String!) { variables(projectId: $projectId, environmentId: $environmentId) }',
     { projectId, environmentId }
   );
-  const existing = current?.variables && typeof current.variables === 'object' ? current.variables : {};
+  const existing = current?.variables;
+  // Fail closed: if the variables can't be read as a map, nothing may be created,
+  // or every existing secret would be replaced.
+  if (!existing || typeof existing !== 'object' || Array.isArray(existing)) {
+    throw new RailwayError('Railway did not return the environment variables as a map. Nothing was changed.');
+  }
+  const recordedRaw = existing[record];
+  const recorded = new Set(
+    typeof recordedRaw === 'string' ? recordedRaw.split(',').map(n => n.trim()).filter(Boolean) : []
+  );
   const results = [];
   for (const { name, format } of specs) {
-    if (typeof existing[name] === 'string' && existing[name].length > 0) {
+    // Present at all (even empty, or a sealed value the API hides) or created by
+    // an earlier run: never touched.
+    if (Object.hasOwn(existing, name) || recorded.has(name)) {
       results.push({ name, action: 'kept' });
       continue;
     }
-    const input = { projectId, environmentId, name, value: SECRET_FORMATS[format]() };
-    if (inputs.includes('skipDeploys')) input.skipDeploys = true;
-    await client.request('mutation($input: VariableUpsertInput!) { variableUpsert(input: $input) }', { input });
+    // Record the name first: if the next call's answer is lost, a later run must
+    // not make a second value.
+    recorded.add(name);
+    await upsert(client, { projectId, environmentId, name: record, value: [...recorded].sort().join(',') });
+    await upsert(client, { projectId, environmentId, name, value: SECRET_FORMATS[format]() });
     results.push({ name, action: 'created' });
   }
   return results;
+}
+
+export const CREATED_MARKER = 'DEPLOY_SECRETS_CREATED';
+
+async function upsert(client, fields) {
+  await client.request('mutation($input: VariableUpsertInput!) { variableUpsert(input: $input) }', {
+    input: { ...fields, skipDeploys: true }
+  });
 }
 
 export async function deploymentLogs(client, deploymentId, { filter = '', limit = 1000 } = {}) {
@@ -413,7 +506,8 @@ async function main() {
         timeoutMs: Number(process.env.RAILWAY_DEPLOY_TIMEOUT_MS) || 900_000,
         pollMs: Number(process.env.RAILWAY_POLL_MS) || 10_000,
         rollbackOnFailure: process.env.RAILWAY_ROLLBACK_ON_FAILURE === 'true',
-        imagePrefix: process.env.RAILWAY_IMAGE_PREFIX || 'ghcr.io/outlaw-dame/'
+        imagePrefix: process.env.RAILWAY_IMAGE_PREFIX || 'ghcr.io/outlaw-dame/',
+        settleMs: process.env.RAILWAY_SETTLE_MS === undefined ? 90_000 : Number(process.env.RAILWAY_SETTLE_MS) || 0
       });
     } catch (error) {
       results = error.results || [];
@@ -429,8 +523,12 @@ async function main() {
     let deploymentId = args.deployment;
     if (!deploymentId && args.service && args.environment) {
       if (!UUID.test(args.service) || !UUID.test(args.environment)) throw new Error('--service and --environment must be uuids');
-      deploymentId = (await latestDeployment(client, args.service, args.environment))?.id;
-      if (!deploymentId) throw new Error('that service has no deployment in that environment');
+      const found = await runningDeployment(client, args.service, args.environment);
+      if (!found) throw new Error('that service has no deployment in that environment');
+      deploymentId = found.id;
+      // Says which deployment was read, so a report on a failed or new one isn't taken for the live one.
+      console.error(`reading deployment ${found.id} (${found.status}, created ${found.createdAt})`);
+      await summary(`Read deployment \`${found.id}\` (${found.status}, created ${found.createdAt}).`);
     }
     if (!deploymentId) throw new Error('logs needs --deployment, or --service with --environment');
     const lines = await deploymentLogs(client, deploymentId, {
@@ -444,7 +542,9 @@ async function main() {
   }
   if (args.command === 'ensure-secrets') {
     if (!args.environment || !args.names) throw new Error('ensure-secrets needs --environment and --names');
-    const results = await ensureSecrets(client, args.environment, parseSecretSpecs(args.names));
+    const results = await ensureSecrets(client, args.environment, parseSecretSpecs(args.names), {
+      ...(args.record ? { record: args.record } : {})
+    });
     for (const r of results) console.log(`${r.name}: ${r.action}`);
     await summary(`Shared secrets: ${results.map(r => `${r.name} ${r.action}`).join(', ')}`);
     return;

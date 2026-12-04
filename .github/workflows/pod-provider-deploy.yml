@@ -33,7 +33,9 @@ jobs:
   deploy:
     name: Deploy to ${{ inputs.environment }}
     runs-on: ubuntu-latest
-    timeout-minutes: 75
+    # Worst case: two services at 15 min each, 1.5 min settle check, 10 min smoke
+    # test, then a rollback of both.
+    timeout-minutes: 100
     environment:
       name: ${{ inputs.environment }}
       url: ${{ vars.POD_BASE_URL }}
@@ -44,9 +46,13 @@ jobs:
     outputs:
       deployed: ${{ steps.done.outputs.deployed }}
     steps:
+      # The deploy tooling and the environment file come from this workflow's own
+      # commit (master for merges and normal manual runs), never from the commit
+      # being deployed: a manual run of some other ref only chooses which images
+      # are built, not which code runs with the Railway token.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ inputs.ref }}
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
@@ -127,7 +133,7 @@ jobs:
         # ${{shared.NAME}}. Missing ones get fresh random values made on the runner
         # and sent straight to Railway; existing ones are never changed or read out.
         # Each environment has its own token, so staging and production never share one.
-        run: node scripts/deploy/railway.mjs ensure-secrets --environment "${RAILWAY_ENVIRONMENT_ID}" --names "${SECRET_NAMES}"
+        run: node scripts/deploy/railway.mjs ensure-secrets --environment "${RAILWAY_ENVIRONMENT_ID}" --names "${SECRET_NAMES}" --record DEPLOY_SECRETS_CREATED_POD
         env:
           RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
           SECRET_NAMES: SIDECAR_TOKEN,ACTIVITYPODS_TOKEN,SIGNING_API_TOKEN,SEMAPPS_COOKIE_SECRET,OAUTH_SESSION_SECRET,OAUTH_REFRESH_TOKEN_ENC_KEY_HEX,ATPROTO_MIGRATION_SECRET_ENC_KEY_HEX,SEMAPPS_LOG_HMAC_KEY,POD_MEDIA_BINDING_SECRET
@@ -150,7 +156,8 @@ jobs:
           READY_TIMEOUT_MS: ${{ vars.SMOKE_READY_TIMEOUT_MS || '600000' }}
 
       - name: Put the earlier images back after a failed smoke test
-        if: failure() && inputs.rollback_on_failure && steps.deploy.outcome == 'success' && steps.smoke.outcome == 'failure'
+        # Also runs when the job is cancelled or times out during the smoke test.
+        if: (failure() || cancelled()) && inputs.rollback_on_failure && steps.deploy.outcome == 'success' && (steps.smoke.outcome == 'failure' || steps.smoke.outcome == 'cancelled')
         run: |
           set -euo pipefail
           jq --arg env "${RAILWAY_ENVIRONMENT_ID}" \
@@ -177,4 +184,5 @@ jobs:
           name: deploy-${{ inputs.environment }}-${{ inputs.ref }}
           path: ${{ runner.temp }}/result.json
           if-no-files-found: ignore
+          overwrite: true
           retention-days: 30

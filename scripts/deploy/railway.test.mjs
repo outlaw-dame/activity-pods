@@ -37,11 +37,13 @@ const SCHEMA = {
 };
 
 /** A small in-memory Railway: images per service, deployments with scripted outcomes. */
-function fakeRailway({ tokenEnv = ENV, outcomes = {}, schema = SCHEMA, failFirstDeployCall = false } = {}) {
-  const images = new Map([
-    [SVC_A, img(1)],
-    [SVC_B, img(2)]
-  ]);
+function fakeRailway({ tokenEnv = ENV, outcomes = {}, later = {}, schema = SCHEMA, failFirstDeployCall = false, startImages } = {}) {
+  const images = new Map(
+    startImages ?? [
+      [SVC_A, img(1)],
+      [SVC_B, img(2)]
+    ]
+  );
   const deployments = new Map();
   const calls = [];
   let n = 0;
@@ -75,7 +77,10 @@ function fakeRailway({ tokenEnv = ENV, outcomes = {}, schema = SCHEMA, failFirst
       const d = deployments.get(variables.id);
       d.polls++;
       const final = outcomes[d.image] ?? 'SUCCESS';
-      return ok({ deployment: { id: variables.id, status: d.polls < 2 ? 'DEPLOYING' : final } });
+      // `later` is what a deployment turns into after it first reported its outcome
+      // (a service with no health check that crashes after start).
+      const status = d.polls < 2 ? 'DEPLOYING' : d.polls > 2 && later[d.image] ? later[d.image] : final;
+      return ok({ deployment: { id: variables.id, status } });
     }
     throw new Error(`unexpected query ${query}`);
   };
@@ -83,7 +88,7 @@ function fakeRailway({ tokenEnv = ENV, outcomes = {}, schema = SCHEMA, failFirst
 }
 
 const client = fake => new RailwayClient({ token: 'secret-token', fetchImpl: fake.fetchImpl, baseDelayMs: 1 });
-const quiet = { pollMs: 1, timeoutMs: 2000, log: () => {} };
+const quiet = { pollMs: 1, timeoutMs: 2000, settleMs: 0, log: () => {} };
 const plan = services => ({ environmentId: ENV, services });
 
 test('validatePlan accepts digest-pinned images only', () => {
@@ -189,7 +194,7 @@ test('rolls changed services back to their earlier images when asked', async () 
 
 test('a lost deploy answer reuses the deployment that started instead of starting two', async () => {
   const fake = fakeRailway({ failFirstDeployCall: true });
-  const id = await startDeployment(client(fake), SVC_A, ENV, { startedAfter: Date.now() });
+  const id = await startDeployment(client(fake), SVC_A, ENV);
   assert.equal(id, 'dep-1');
   assert.equal(fake.deployCalls(), 1);
 });
@@ -221,7 +226,7 @@ test('a timeout waiting for a deployment fails the run', async () => {
 
 test('ensure-secrets creates only missing shared variables and never returns values', async () => {
   const { ensureSecrets, parseSecretSpecs } = await import('./railway.mjs');
-  const stored = { KEEP_ME: 'existing-value', EMPTY_ONE: '' };
+  const stored = { KEEP_ME: 'existing-value', EMPTY_ONE: '', DEPLOY_SECRETS_CREATED: 'SEALED_ONE' };
   const upserts = [];
   const fetchImpl = async (_url, init) => {
     const { query, variables } = JSON.parse(init.body);
@@ -242,15 +247,21 @@ test('ensure-secrets creates only missing shared variables and never returns val
     throw new Error(`unexpected ${query}`);
   };
   const c = new RailwayClient({ token: 'secret-token', fetchImpl, baseDelayMs: 1 });
-  const results = await ensureSecrets(c, ENV, parseSecretSpecs('KEEP_ME:hex,EMPTY_ONE:hex,NEW_ONE'));
+  // SEALED_ONE: created by an earlier run and sealed since, so the API no longer lists it.
+  const results = await ensureSecrets(c, ENV, parseSecretSpecs('KEEP_ME:hex,EMPTY_ONE:hex,SEALED_ONE:hex,NEW_ONE'));
   assert.deepEqual(results, [
     { name: 'KEEP_ME', action: 'kept' },
-    { name: 'EMPTY_ONE', action: 'created' },
+    { name: 'EMPTY_ONE', action: 'kept' },
+    { name: 'SEALED_ONE', action: 'kept' },
     { name: 'NEW_ONE', action: 'created' }
   ]);
   assert.equal(stored.KEEP_ME, 'existing-value');
+  assert.equal(stored.EMPTY_ONE, '');
+  assert.equal(stored.SEALED_ONE, undefined);
   assert.match(stored.NEW_ONE, /^[0-9a-f]{64}$/);
-  assert.notEqual(stored.NEW_ONE, stored.EMPTY_ONE);
+  assert.equal(stored.DEPLOY_SECRETS_CREATED, 'NEW_ONE,SEALED_ONE');
+  // The name is recorded before the value is written.
+  assert.deepEqual(upserts.map(u => u.name), ['DEPLOY_SECRETS_CREATED', 'NEW_ONE']);
   assert.ok(upserts.every(u => u.skipDeploys === true && u.projectId === 'p' && u.environmentId === ENV));
   assert.ok(!JSON.stringify(results).includes(stored.NEW_ONE));
 });
@@ -261,4 +272,101 @@ test('ensure-secrets refuses bad names, formats and repeats', async () => {
   assert.throws(() => parseSecretSpecs('GOOD_NAME:base32'), /bad secret format/);
   assert.throws(() => parseSecretSpecs('A_ONE,A_ONE'), /twice/);
   assert.throws(() => parseSecretSpecs(''), /no secrets/);
+});
+
+function secretsFake(variablesAnswer, { skipDeploys = true } = {}) {
+  const upserts = [];
+  const fetchImpl = async (_url, init) => {
+    const { query, variables } = JSON.parse(init.body);
+    const ok = data => ({ ok: true, status: 200, json: async () => ({ data }) });
+    if (query.includes('__type'))
+      return ok({
+        q: { fields: [{ name: 'variables', args: [{ name: 'projectId' }, { name: 'environmentId' }] }] },
+        m: { fields: [{ name: 'variableUpsert', args: [{ name: 'input' }] }] },
+        i: {
+          inputFields: ['projectId', 'environmentId', 'name', 'value', ...(skipDeploys ? ['skipDeploys'] : [])].map(name => ({ name }))
+        }
+      });
+    if (query.includes('projectToken')) return ok({ projectToken: { projectId: 'p', environmentId: ENV } });
+    if (query.includes('variableUpsert')) {
+      upserts.push(variables.input.name);
+      return ok({ variableUpsert: true });
+    }
+    if (query.includes('variables(')) return ok({ variables: variablesAnswer });
+    throw new Error(`unexpected ${query}`);
+  };
+  return { client: new RailwayClient({ token: 'secret-token', fetchImpl, baseDelayMs: 1 }), upserts };
+}
+
+test('ensure-secrets creates nothing when the variables cannot be read as a map', async () => {
+  const { ensureSecrets, parseSecretSpecs } = await import('./railway.mjs');
+  for (const answer of [null, 'oops', ['A'], undefined]) {
+    const { client: c, upserts } = secretsFake(answer);
+    await assert.rejects(ensureSecrets(c, ENV, parseSecretSpecs('NEW_ONE')), /Nothing was changed/);
+    assert.deepEqual(upserts, []);
+  }
+});
+
+test('ensure-secrets refuses to run when variables cannot be set without redeploying', async () => {
+  const { ensureSecrets, parseSecretSpecs } = await import('./railway.mjs');
+  const { client: c, upserts } = secretsFake({}, { skipDeploys: false });
+  await assert.rejects(ensureSecrets(c, ENV, parseSecretSpecs('NEW_ONE')), /skipDeploys/);
+  assert.deepEqual(upserts, []);
+});
+
+test('a service that crashes after reporting SUCCESS fails the run and is rolled back', async () => {
+  const fake = fakeRailway({ later: { [img(4)]: 'CRASHED' } });
+  await assert.rejects(
+    deployPlan(
+      client(fake),
+      plan([
+        { label: 'a', serviceId: SVC_A, image: img(3) },
+        { label: 'b', serviceId: SVC_B, image: img(4) }
+      ]),
+      { ...quiet, settleMs: 1, rollbackOnFailure: true }
+    ),
+    /b is CRASHED/
+  );
+  assert.equal(fake.images.get(SVC_A), img(1));
+  assert.equal(fake.images.get(SVC_B), img(2));
+});
+
+test('rollback never puts back an image that is not digest-pinned under the prefix', async () => {
+  const fake = fakeRailway({ outcomes: { [img(3)]: 'FAILED' }, startImages: [[SVC_A, 'ghcr.io/outlaw-dame/app:latest']] });
+  let error;
+  try {
+    await deployPlan(client(fake), plan([{ label: 'a', serviceId: SVC_A, image: img(3) }]), { ...quiet, rollbackOnFailure: true });
+  } catch (e) {
+    error = e;
+  }
+  assert.match(error.message, /did not deploy/);
+  assert.equal(fake.images.get(SVC_A), img(3));
+  assert.match(error.results[0].rollbackError, /not digest-pinned/);
+});
+
+test('a GraphQL timeout on starting a deploy is resolved by looking, not by a second deploy', async () => {
+  let deployCalls = 0;
+  const fetchImpl = async (_url, init) => {
+    const { query } = JSON.parse(init.body);
+    const ok = data => ({ ok: true, status: 200, json: async () => ({ data }) });
+    if (query.includes('serviceInstanceDeployV2')) {
+      deployCalls++;
+      return { ok: true, status: 200, json: async () => ({ errors: [{ message: 'upstream request timeout' }] }) };
+    }
+    if (query.includes('deployments('))
+      return ok({ deployments: { edges: deployCalls ? [{ node: { id: 'dep-new', status: 'BUILDING' } }] : [{ node: { id: 'dep-old', status: 'SUCCESS' } }] } });
+    throw new Error(`unexpected ${query}`);
+  };
+  const id = await startDeployment(new RailwayClient({ token: 'secret-token', fetchImpl, baseDelayMs: 1 }), SVC_A, ENV);
+  assert.equal(id, 'dep-new');
+  assert.equal(deployCalls, 1);
+});
+
+test('ensure-secrets keeps its record under the name it is given', async () => {
+  const { ensureSecrets, parseSecretSpecs } = await import('./railway.mjs');
+  const { client: c, upserts } = secretsFake({ DEPLOY_SECRETS_CREATED_POD: 'OLD_ONE' });
+  const results = await ensureSecrets(c, ENV, parseSecretSpecs('OLD_ONE,NEW_ONE'), { record: 'DEPLOY_SECRETS_CREATED_POD' });
+  assert.deepEqual(results.map(r => r.action), ['kept', 'created']);
+  assert.deepEqual(upserts, ['DEPLOY_SECRETS_CREATED_POD', 'NEW_ONE']);
+  await assert.rejects(ensureSecrets(c, ENV, parseSecretSpecs('NEW_ONE'), { record: 'NEW_ONE' }), /--record/);
 });

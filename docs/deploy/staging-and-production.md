@@ -20,14 +20,17 @@ behaves, Redpanda, buckets) in more detail.
    `sha-<commit>`, and record their `@sha256:` digests. Pull requests that
    change the Dockerfiles or dependency files build without publishing.
 3. **Staging** (environment `staging`, no approval): backend, then frontend,
-   each waited on; then `scripts/deploy/smoke-pod-provider.mjs`.
+   each waited on; 90 seconds later every service must still be running
+   (`RAILWAY_SETTLE_MS`); then `scripts/deploy/smoke-pod-provider.mjs`.
 4. **Production** (environment `production`, required reviewer): only for
    pushes to `master`, only when staging passed, only when the repository
    variable `PRODUCTION_ENABLED` is `true`. A failed deploy or smoke test puts
    the earlier images back.
 
-`workflow_dispatch` with a `ref` puts any branch on staging. Manual runs never
-go on to production.
+`workflow_dispatch` with a `ref` puts a branch of this repository on staging
+(only a branch name; commits from forks are refused). The deploy tooling and
+environment settings always come from the workflow's own commit, not from that
+branch. Manual runs never go on to production.
 
 ## Smoke test (read-only, no account, no credentials)
 
@@ -75,9 +78,13 @@ the owner's to make: this repository's automation cannot change them.
 
 The deploy workflow creates them. Before each deploy,
 `scripts/deploy/railway.mjs ensure-secrets` creates any listed shared variable
-that is missing, with a random value made on the runner and sent straight to
-Railway; existing values are never changed or read out, and no value appears in
-a log, chat or file. This workflow owns `SIDECAR_TOKEN`, `ACTIVITYPODS_TOKEN`,
+that does not exist at all, with a random value made on the runner and sent
+straight to Railway; no value appears in a log, chat or file. A variable that
+exists, even empty or sealed, is never touched, and if Railway's answer can't
+be read nothing is created. Each name it creates is also listed in the plain
+shared variable `DEPLOY_SECRETS_CREATED_POD`, so sealing a secret later is safe.
+If you set and seal one of these secrets yourself before the first deploy, add
+its name to `DEPLOY_SECRETS_CREATED_POD` too. This workflow owns `SIDECAR_TOKEN`, `ACTIVITYPODS_TOKEN`,
 `SIGNING_API_TOKEN`, `SEMAPPS_COOKIE_SECRET`, `OAUTH_SESSION_SECRET`,
 `OAUTH_REFRESH_TOKEN_ENC_KEY_HEX`, `ATPROTO_MIGRATION_SECRET_ENC_KEY_HEX`,
 `SEMAPPS_LOG_HMAC_KEY` and `POD_MEDIA_BINDING_SECRET`. The pod reads the Fuseki
@@ -100,6 +107,13 @@ public domains, with a trailing slash), `SEMAPPS_SPARQL_ENDPOINT=http://fuseki.r
 
 ## Rolling back by hand
 
-Each run uploads `result.json` with every service's earlier image. Re-run the
-workflow with `ref` set to the earlier commit, or set the service's image in
-Railway to the `previousImage` digest and redeploy.
+Each run uploads `result.json` with every service's earlier image. For
+production, set the service's image in Railway to the `previousImage` digest
+and redeploy, or re-run the earlier commit's own run from master (that goes
+through staging and the production approval again). A manual run with `ref`
+only reaches staging.
+
+A failed deploy, a service that stops within 90 seconds of starting, or a
+failed or timed-out smoke test puts the earlier images back in production.
+Cancelling a run by hand while a service is deploying does not: check
+`result.json` and Railway afterwards.

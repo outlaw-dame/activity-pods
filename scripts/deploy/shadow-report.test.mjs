@@ -24,3 +24,10 @@ test('groups by domain and outcome and drops the fetched paths', () => {
 test('says plainly when there were no differences', () => {
   assert.match(markdown(summarize([])), /No differences/);
 });
+
+test('says when the log window hit the read limit', async () => {
+  const { summarize, markdown } = await import('./shadow-report.mjs');
+  const lines = ['[RemoteFetch] shadow difference for https://a.example/x: direct 200 / sidecar 403 (blocked)'];
+  assert.match(markdown(summarize(lines), { read: 5000, readLimit: 5000 }), /maximum of 5000 log lines/);
+  assert.doesNotMatch(markdown(summarize(lines), { read: 1, readLimit: 5000 }), /maximum/);
+});

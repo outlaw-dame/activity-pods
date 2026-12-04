@@ -4,6 +4,9 @@ name: Staging remote fetch shadow report
 # POD_REMOTE_FETCH=shadow saw the sidecar answer differently from a direct
 # fetch. The summary shows domains and outcomes only, never fetched URLs,
 # because this repository's run pages are public.
+#
+# It uses the `staging` GitHub environment for its token, so that environment
+# must stay without required reviewers or these scheduled runs would wait.
 
 on:
   schedule:
@@ -37,9 +40,10 @@ jobs:
           fi
           node scripts/deploy/railway.mjs logs \
             --service "${service_id}" --environment "${environment_id}" \
-            --filter "shadow difference" --limit 5000 --out "${RUNNER_TEMP}/logs.json"
+            --filter "shadow difference" --limit "${SHADOW_LOG_LIMIT}" --out "${RUNNER_TEMP}/logs.json"
           node scripts/deploy/shadow-report.mjs "${RUNNER_TEMP}/logs.json"
         env:
+          SHADOW_LOG_LIMIT: '5000'
           HAS_TOKEN: ${{ secrets.RAILWAY_TOKEN != '' }}
           RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
           VAR_ENVIRONMENT_ID: ${{ vars.RAILWAY_ENVIRONMENT_ID }}

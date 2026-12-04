@@ -49,8 +49,11 @@ export function summarize(entries) {
   return { total, unparsed, rows: sorted };
 }
 
-export function markdown({ total, unparsed, rows }, { limit = 50 } = {}) {
+export function markdown({ total, unparsed, rows }, { limit = 50, read = null, readLimit = null } = {}) {
   const lines = [`### Remote fetch shadow differences: ${total}`];
+  if (read !== null && readLimit !== null && read >= readLimit) {
+    lines.push('', `Read the maximum of ${readLimit} log lines, so older differences in this deployment are not counted.`);
+  }
   if (total === 0) lines.push('', 'No differences between direct and sidecar fetches in this log window.');
   else {
     lines.push('', '| Domain | Direct | Sidecar | Reason | Count |', '| --- | --- | --- | --- | --- |');
@@ -68,7 +71,9 @@ if (import.meta.url === pathToFileURL(process.argv[1] || '').href) {
     process.exit(2);
   }
   const entries = JSON.parse(await readFile(file, 'utf8'));
-  const text = markdown(summarize(Array.isArray(entries) ? entries : []));
+  const list = Array.isArray(entries) ? entries : [];
+  const readLimit = Number(process.env.SHADOW_LOG_LIMIT) || null;
+  const text = markdown(summarize(list), { read: list.length, readLimit });
   process.stdout.write(text + '\n');
   if (process.env.GITHUB_STEP_SUMMARY) await appendFile(process.env.GITHUB_STEP_SUMMARY, text + '\n');
 }

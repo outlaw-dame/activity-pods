@@ -433,6 +433,51 @@ describe('MediaAudienceMiddleware', () => {
     }
   });
 
+  test('an id-only attachment of a followers-only post gets a url with the capability link, keeping its id', async () => {
+    const { calls, posted } = await run(
+      {
+        type: 'Create',
+        actor: ALICE,
+        to: [`${ALICE}/followers`],
+        object: { type: 'Note', id: NOTE, attachment: [{ type: 'Image', id: FILE, mediaType: 'image/png' }] }
+      },
+      { recipients: ['https://remote.example/users/bea'], typesByUri: { [FILE]: [FILE_TYPE] } }
+    );
+    const [attachment] = posted.object.attachment;
+    expect(attachment.id).toBe(FILE);
+    expect(attachment.type).toBe('Image');
+    expect(attachment.mediaType).toBe('image/png');
+    const { uri, cap } = signing.splitCapability(attachment.url);
+    expect(uri).toBe(FILE);
+    expect(
+      signing.verifyFileCapability(FILE, cap, {
+        secret: CAP_SECRET,
+        nowSeconds: Math.floor(Date.now() / 1000),
+        maxTtlSeconds: 90 * 24 * 3600
+      }).ok
+    ).toBe(true);
+    expect(calls.filter(c => c.action === 'webacl.resource.addRights')).toHaveLength(1);
+  });
+
+  test('id-only attachments that are not files of the pod are left as they are', async () => {
+    const { posted } = await run(
+      {
+        type: 'Create',
+        actor: ALICE,
+        to: [`${ALICE}/followers`],
+        object: {
+          type: 'Note',
+          attachment: [
+            { type: 'Image', id: FILE },
+            { type: 'Image', id: OTHER_FILE }
+          ]
+        }
+      },
+      { typesByUri: { [FILE]: [FILE_TYPE], [OTHER_FILE]: [FILE_TYPE] } }
+    );
+    expect(posted.object.attachment[1]).toEqual({ type: 'Image', id: OTHER_FILE });
+  });
+
   test('no capability rewrite when capabilities are off', async () => {
     const { ctx } = makeCtx(
       {

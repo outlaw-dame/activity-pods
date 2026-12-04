@@ -125,7 +125,14 @@ const collectMediaUrls = (object, fields = MEDIA_FIELDS) => {
   return urls;
 };
 
-/** Returns a copy of the object with matching URL strings replaced. */
+/**
+ * Returns a copy of the object with matching URL strings replaced.
+ *
+ * A media object found through its `id` alone (no url/href, as collectMediaUrls
+ * reads it) keeps that id, which names the object, and gets the replacement as
+ * its `url`, where receiving servers look for the bytes to fetch. Rewriting
+ * the id would give the attachment a different, expiring identity per post.
+ */
 const rewriteMediaUrls = (object, replace) => {
   const rewrite = value => {
     if (typeof value === 'string') return replace(value);
@@ -134,6 +141,10 @@ const rewriteMediaUrls = (object, replace) => {
       const next = { ...value };
       if (value.url !== undefined) next.url = rewrite(value.url);
       if (value.href !== undefined) next.href = rewrite(value.href);
+      if (typeof value.id === 'string' && value.url === undefined && value.href === undefined) {
+        const replaced = replace(value.id);
+        if (replaced !== value.id) next.url = replaced;
+      }
       return next;
     }
     return value;

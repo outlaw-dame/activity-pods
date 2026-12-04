@@ -86,6 +86,7 @@ module.exports = tsEslint.config(
       'app-framework/app/**',
       'pod-provider/backend/**',
       'pod-provider/docker/**',
+      'pod-provider/scripts/**',
       'tests/**',
       'scripts/**',
       'pod-provider/backend/tests/**',

@@ -123,6 +123,23 @@ function toTerm(term, known, fresh) {
   };
 }
 
+// A readable, label-free view of each quad: minted UUIDs become {id} and timestamps are normalized, so a
+// difference can be traced to a path (which collection, which kind of resource) without canonical labels.
+const MINTED_IRI_GLOBAL = new RegExp(MINTED_IRI.source, 'giu');
+function maskedQuadLines(rows) {
+  const term = value =>
+    !value
+      ? ''
+      : value.type === 'uri'
+        ? `<${value.value.replace(MINTED_IRI_GLOBAL, '{id}')}>`
+        : value.type === 'bnode'
+          ? '_:b'
+          : value.datatype === XSD_DATETIME
+            ? '"normalized-datetime"'
+            : JSON.stringify(String(value.value).replace(MINTED_IRI_GLOBAL, '{id}').slice(0, 80));
+  return rows.map(row => [term(row.s), term(row.p), term(row.o), row.g ? term(row.g) : ''].join(' ').trim()).sort();
+}
+
 async function canonicalDataset(rows, known) {
   const fresh = new Map();
   const quads = rows.map(row => ({
@@ -193,7 +210,8 @@ async function digest(manifest, k, knownIris) {
         sha256WithoutTimestamps: crypto.createHash('sha256').update(withoutTimestamps.nquads).digest('hex'),
         quadCount,
         freshIris,
-        nquads
+        nquads,
+        masked: maskedQuadLines(rows)
       };
     }
   }
@@ -245,6 +263,16 @@ function compare(a, b, maxLines = 40) {
     if (shapes && shapes.length === 0) lines.push('  same quad shapes; only how minted resources link up differs');
     for (const entry of (shapes || []).slice(0, maxLines))
       lines.push(`  ${entry.left} vs ${entry.right}: ${entry.shape}`);
+    if (!onlyTimestamps && a[key] && b[key] && a[key].masked && b[key].masked) {
+      // Which paths differ: multiset difference of the masked quads, both directions.
+      const counts = list => list.reduce((map, line) => map.set(line, (map.get(line) || 0) + 1), new Map());
+      const left = counts(a[key].masked);
+      const right = counts(b[key].masked);
+      const masked = [...new Set([...left.keys(), ...right.keys()])]
+        .filter(line => (left.get(line) || 0) !== (right.get(line) || 0))
+        .slice(0, maxLines);
+      for (const line of masked) lines.push(`  paths ${left.get(line) || 0} vs ${right.get(line) || 0}: ${line}`);
+    }
   }
   lines.unshift(
     `datasets compared: ${keys.length}, differing: ${differing.length}, post metadata only (dc:created/modified/creator): ${timestampOnly.length}`

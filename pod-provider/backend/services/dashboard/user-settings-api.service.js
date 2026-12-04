@@ -45,10 +45,10 @@ const BLOCK_ENFORCEMENT_SETTINGS_ONLY = 'settings-only';
 // Entries naming an ATProto handle that one unmute call resolves to their DID (see removeAtprotoMute).
 const ATPROTO_MUTE_RESOLVE_LIMIT = 20;
 
-// Block records this Pod writes for Settings entries (see noteOwnRepoBlockWrite): the sidecar's notice of such a
-// record (block.created) is the echo of the Pod's own write, never a block made in an ATProto app. How long a write
-// is remembered after it returned (a late notice), and at most while it runs (a node that dies mid-write never says
-// it returned). Shared with the other nodes by an event.
+// Block (and block-list) records this Pod writes or deletes for Settings entries (see noteOwnRepoBlockWrite): the
+// sidecar's notice of such a change is its echo, never a change made in an ATProto app, and a repo sync that reads
+// the repo meanwhile must not undo it. How long a change is remembered after it returned (a late notice), and at
+// most while it runs (a node that dies mid-write never says it returned). Shared with the other nodes by an event.
 const ATPROTO_OWN_WRITE_GRACE_MS = 5 * 60 * 1000;
 const ATPROTO_OWN_WRITE_PENDING_MAX_MS = 10 * 60 * 1000;
 const ATPROTO_OWN_WRITES_MAX = 10000;
@@ -1736,6 +1736,9 @@ module.exports = {
           });
           return { created: 1, deleted: 0 };
         }
+        // The Pod's own unblock of this DID runs or just ran: this is its echo. The entry it removed is gone; one
+        // still here was added since and its record follows (one deleted elsewhere meanwhile: reconcileRepoBlocks).
+        if (this.isOwnRepoUnblock(webId, { did })) return { created: 0, deleted: 0, skipped: 'own-unblock' };
         // The record is gone, so is the block: the entries go too (nothing to send, the repo already changed).
         const dataset = getDatasetFromUri(webId);
         let deleted = 0;
@@ -1769,12 +1772,17 @@ module.exports = {
         );
         if (change === 'created') {
           if (matching.length > 0) return { created: 0, deleted: 0 };
+          // As for blocks (applyRepoBlockChange): the echo of a subscription the Pod made for a Settings entry.
+          if (this.isOwnRepoBlockEcho(webId, null, undefined, { listUri })) {
+            return { created: 0, deleted: 0, skipped: 'own-write' };
+          }
           await this.createSettingsResource(ctx, webId, 'blocks', {
             subjectCanonicalId: listUri,
             subjectProtocol: ATPROTO_LIST_PROTOCOL
           });
           return { created: 1, deleted: 0 };
         }
+        if (this.isOwnRepoUnblock(webId, { listUri })) return { created: 0, deleted: 0, skipped: 'own-unblock' };
         const dataset = getDatasetFromUri(webId);
         let deleted = 0;
         for (const entry of matching) {
@@ -2543,7 +2551,24 @@ module.exports = {
       // (subjectActorUri and subjectDid only once its block ran).
       const key = `${webId}\n${normalizeBlockSubject(entry.subjectCanonicalId)}`;
       const previous = this._blockSyncChains.get(key) || Promise.resolve();
-      const run = previous.then(() => this.syncBlockEntry(ctx, webId, entry, direction));
+      // An unblock is a change of the Pod's own from the still-listed check to the record delete and for a while
+      // after: a repo sync or a notice meanwhile must not bring the removed entry back (see isOwnRepoBlockEcho).
+      const family = this.blockEntryFamily(entry);
+      const subject =
+        direction !== 'unblock'
+          ? null
+          : family === 'atproto'
+            ? { did: atprotoEntryDid(entry) }
+            : family === 'atproto-list'
+              ? { listUri: this.listBlockEntryUri(entry) }
+              : null;
+      const run = previous.then(() =>
+        subject
+          ? this.withOwnRepoBlockChange(ctx, webId, subject, 'unblock', () =>
+              this.syncBlockEntry(ctx, webId, entry, direction)
+            )
+          : this.syncBlockEntry(ctx, webId, entry, direction)
+      );
       const tracked = run.finally(() => {
         if (this._blockSyncChains.get(key) === tracked) this._blockSyncChains.delete(key);
       });
@@ -2756,19 +2781,39 @@ module.exports = {
       // after, so that its notice is not taken for a block made elsewhere: see applyRepoBlockChange. A handle the
       // Pod could not resolve beforehand is not: its DID is known only once the record is written (if that entry
       // is removed meanwhile, its unblock names the handle and still deletes the record).
-      const write = direction === 'block' && did ? { webId, did, writeId: ulid().toLowerCase() } : null;
-      if (write) await this.announceOwnRepoBlockWrite(ctx, { ...write, state: 'pending' });
-      let result;
-      try {
-        result = await ctx.call(`atproto.block-enforcement.${action}`, {
+      // (An unblock is tracked by its caller: scheduleBlockSync, applyLinkedBlock.)
+      const send = () =>
+        ctx.call(`atproto.block-enforcement.${action}`, {
           ownerUri: webId,
           subjectCanonicalId: did || entry.subjectCanonicalId.trim(),
           subjectProtocol: entry.subjectProtocol
         });
+      return direction === 'block' && did ? this.withOwnRepoBlockChange(ctx, webId, { did }, 'block', send) : send();
+    },
+
+    /**
+     * Run change (a write, kind "block", or delete, kind "unblock", of the owner's block record of subject { did } or
+     * block-list subscription { listUri }, done for Settings) as a change of the Pod's own, known on every node while
+     * it runs and for a while after it returned. Untracked when the subject names neither.
+     */
+    async withOwnRepoBlockChange(ctx, webId, subject, kind, change) {
+      const write = { webId, ...subject, kind, writeId: ulid().toLowerCase() };
+      if (!this.ownRepoChangeKey(write)) return change();
+      await this.announceOwnRepoBlockWrite(ctx, { ...write, state: 'pending' });
+      let result;
+      try {
+        result = await change();
         return result;
       } finally {
-        if (write) await this.announceOwnRepoBlockWrite(ctx, { ...write, state: 'done', rkey: rkeyOf(result?.uri) });
+        await this.announceOwnRepoBlockWrite(ctx, { ...write, state: 'done', rkey: rkeyOf(result?.uri) });
       }
+    },
+
+    /** The key of an own change: owner and DID, or owner and list URI; null when it names neither. */
+    ownRepoChangeKey({ webId, did, listUri } = {}) {
+      if (typeof webId !== 'string' || !webId) return null;
+      const subject = didOf(did) || (listUriOf(listUri) && `list:${listUriOf(listUri)}`);
+      return subject ? `${webId}\n${subject}` : null;
     },
 
     /** Note a block-record write of this node, here and (by an event) on the other nodes. Never throws. */
@@ -2783,12 +2828,14 @@ module.exports = {
     },
 
     /**
-     * Remember a block record the Pod writes (state "pending") or wrote ("done", with its record key when known)
-     * for a Settings entry, keyed by owner and DID. A write only moves from pending to done, whatever order the
+     * Remember a block record (or list subscription) the Pod writes or deletes (kind "block" or "unblock") for a
+     * Settings entry, running (state "pending") or returned ("done", with the record key of a write when known),
+     * keyed by owner and DID (or list URI). A write only moves from pending to done, whatever order the
      * local note and the event arrive in. Expired writes are dropped as new ones come; the map is capped.
      */
-    noteOwnRepoBlockWrite({ webId, did, writeId, state, rkey } = {}) {
-      if (typeof webId !== 'string' || !isDid(did) || typeof writeId !== 'string') return;
+    noteOwnRepoBlockWrite({ webId, did, listUri, kind, writeId, state, rkey } = {}) {
+      const key = this.ownRepoChangeKey({ webId, did, listUri });
+      if (!key || typeof writeId !== 'string') return;
       if (state !== 'pending' && state !== 'done') return;
       if (!this._ownRepoBlockWrites) this._ownRepoBlockWrites = new Map();
       const now = Date.now();
@@ -2796,11 +2843,11 @@ module.exports = {
         for (const [id, write] of writes) if (write.until <= now) writes.delete(id);
         if (writes.size === 0) this._ownRepoBlockWrites.delete(key);
       }
-      const key = `${webId}\n${did}`;
       const writes = this._ownRepoBlockWrites.get(key) || new Map();
       const known = writes.get(writeId);
       if (known?.done && state === 'pending') return;
       writes.set(writeId, {
+        kind: kind === 'unblock' ? 'unblock' : 'block',
         done: state === 'done',
         rkey: (typeof rkey === 'string' && rkey) || known?.rkey || null,
         until: now + (state === 'done' ? ATPROTO_OWN_WRITE_GRACE_MS : ATPROTO_OWN_WRITE_PENDING_MAX_MS)
@@ -2818,15 +2865,33 @@ module.exports = {
      * or when either key is unknown (a block made meanwhile in an ATProto app is then mirrored by the next sync
      * with the repo, reconcileRepoBlocks, rather than now).
      */
-    isOwnRepoBlockEcho(webId, did, rkey) {
-      const writes = this._ownRepoBlockWrites && this._ownRepoBlockWrites.get(`${webId}\n${did}`);
-      if (!writes) return false;
+    isOwnRepoBlockEcho(webId, did, rkey, subject = { did }) {
+      return this.liveOwnRepoChanges(webId, subject).some(
+        write => write.kind === 'block' && (!write.done || !rkey || !write.rkey || write.rkey === rkey)
+      );
+    },
+
+    /**
+     * For a repo sync, whose view of the repo may predate a change of the Pod's own: is a record of this subject the
+     * echo of a Settings write, or one a Settings unblock deletes (or just deleted)? It then gets no entry.
+     */
+    isOwnRepoChange(webId, subject, rkey) {
+      return this.isOwnRepoBlockEcho(webId, null, rkey, subject) || this.isOwnRepoUnblock(webId, subject);
+    },
+
+    /**
+     * Does a Settings unblock of this subject ({ did } or { listUri }) run, or did one just run? Then the repo's
+     * view of it is the Pod's own doing: a notice of its deletion is an echo, and a repo sync writes no record for it.
+     */
+    isOwnRepoUnblock(webId, subject) {
+      return this.liveOwnRepoChanges(webId, subject).some(write => write.kind === 'unblock');
+    },
+
+    liveOwnRepoChanges(webId, subject) {
+      const key = this.ownRepoChangeKey({ webId, ...subject });
+      const writes = key && this._ownRepoBlockWrites && this._ownRepoBlockWrites.get(key);
       const now = Date.now();
-      for (const write of writes.values()) {
-        if (write.until <= now) continue;
-        if (!write.done || !rkey || !write.rkey || write.rkey === rkey) return true;
-      }
-      return false;
+      return writes ? [...writes.values()].filter(write => write.until > now) : [];
     },
 
     /**
@@ -2865,14 +2930,22 @@ module.exports = {
 
       if (direction === 'block') {
         if (entries.length === 0) await this.createSettingsResource(ctx, webId, 'blocks', counterpart);
-      } else {
+        const result = await this.sendBlockForEntry(ctx, webId, counterpart, link.protocol, direction);
+        return { protocol: link.protocol, subjectCanonicalId: link.subjectCanonicalId, result };
+      }
+      const unblock = async () => {
         const dataset = getDatasetFromUri(webId);
         for (const item of entries) {
           const resourceUri = item?.['@id'] || item?.id;
           if (resourceUri) await ctx.call('ldp.resource.delete', { resourceUri, webId }, { meta: { dataset } });
         }
-      }
-      const result = await this.sendBlockForEntry(ctx, webId, counterpart, link.protocol, direction);
+        return this.sendBlockForEntry(ctx, webId, counterpart, link.protocol, direction);
+      };
+      // An ATProto counterpart's removal is tracked as scheduleBlockSync tracks an unblock.
+      const result =
+        link.protocol === 'atproto'
+          ? await this.withOwnRepoBlockChange(ctx, webId, { did: counterpart.subjectDid }, 'unblock', unblock)
+          : await unblock();
       return { protocol: link.protocol, subjectCanonicalId: link.subjectCanonicalId, result };
     },
 
@@ -2914,6 +2987,17 @@ module.exports = {
       }
       const listUri = listUriOf(result?.listUri) || listUriOf(requested);
       if (listUri) data.subjectCanonicalId = listUri;
+      // A late notice of this subscription is its echo (see applyRepoListBlockChange).
+      if (result && listUri) {
+        await this.announceOwnRepoBlockWrite(ctx, {
+          webId,
+          listUri,
+          kind: 'block',
+          writeId: ulid().toLowerCase(),
+          state: 'done',
+          rkey: rkeyOf(result.uri)
+        });
+      }
       if (!data.name && typeof result?.name === 'string' && result.name) data.name = result.name.slice(0, 200);
       if (!listUri) return null;
       const entries = await this.listByContainer(ctx, webId, 'blocks', { skipAtprotoMirror: true });
@@ -2969,7 +3053,8 @@ module.exports = {
       let deleted = 0;
       let rewritten = 0;
       for (const listUri of active) {
-        if (byList.has(listUri)) continue;
+        // An entry removed while its unsubscribe runs (or just ran) is not brought back.
+        if (byList.has(listUri) || this.isOwnRepoChange(webId, { listUri })) continue;
         await this.createSettingsResource(ctx, webId, 'blocks', {
           subjectCanonicalId: listUri,
           subjectProtocol: ATPROTO_LIST_PROTOCOL
@@ -2987,9 +3072,11 @@ module.exports = {
             await ctx.call('ldp.resource.delete', { resourceUri, webId }, { meta: { dataset } });
             deleted += 1;
           }
-        } else if (isBlockEnforcementEnabled()) {
+        } else if (isBlockEnforcementEnabled() && !this.isOwnRepoUnblock(webId, { listUri })) {
           try {
-            await ctx.call('atproto.block-enforcement.subscribeListFromSettings', { ownerUri: webId, list: listUri });
+            await this.withOwnRepoBlockChange(ctx, webId, { listUri }, 'block', () =>
+              ctx.call('atproto.block-enforcement.subscribeListFromSettings', { ownerUri: webId, list: listUri })
+            );
             rewritten += 1;
           } catch (error) {
             this.logger.warn('[user-settings] could not write the block-list record of %s: %s', listUri, error.message);
@@ -3084,9 +3171,14 @@ module.exports = {
         byDid.get(did).push(entry);
       }
 
-      const active = new Set(
-        (Array.isArray(repo?.blocks) ? repo.blocks : []).map(record => didOf(record?.subjectDid)).filter(Boolean)
-      );
+      // DID -> the record keys of its records.
+      const active = new Map();
+      for (const record of Array.isArray(repo?.blocks) ? repo.blocks : []) {
+        const did = didOf(record?.subjectDid);
+        if (!did) continue;
+        if (!active.has(did)) active.set(did, []);
+        active.get(did).push(rkeyOf(record?.uri));
+      }
       const removedAt = new Map(
         (Array.isArray(repo?.removed) ? repo.removed : [])
           .map(record => [didOf(record?.subjectDid), Date.parse(record?.deletedAt) || 0])
@@ -3096,8 +3188,10 @@ module.exports = {
       let created = 0;
       let deleted = 0;
       let rewritten = 0;
-      for (const did of active) {
+      for (const [did, rkeys] of active) {
         if (byDid.has(did)) continue;
+        // Records the Pod writes or deletes for Settings right now (an entry removed meanwhile) get no entry here.
+        if (rkeys.every(rkey => this.isOwnRepoChange(webId, { did }, rkey))) continue;
         await this.createSettingsResource(ctx, webId, 'blocks', {
           subjectCanonicalId: did,
           subjectProtocol: 'atproto',
@@ -3117,13 +3211,16 @@ module.exports = {
             await ctx.call('ldp.resource.delete', { resourceUri, webId }, { meta: { dataset } });
             deleted += 1;
           }
-        } else if (enforcing) {
+        } else if (enforcing && !this.isOwnRepoUnblock(webId, { did })) {
+          // (Not while a Settings unblock of this DID runs or just ran: this list may predate it.)
           try {
-            await ctx.call('atproto.block-enforcement.blockFromSettings', {
-              ownerUri: webId,
-              subjectCanonicalId: did,
-              subjectProtocol: 'atproto'
-            });
+            await this.withOwnRepoBlockChange(ctx, webId, { did }, 'block', () =>
+              ctx.call('atproto.block-enforcement.blockFromSettings', {
+                ownerUri: webId,
+                subjectCanonicalId: did,
+                subjectProtocol: 'atproto'
+              })
+            );
             rewritten += 1;
           } catch (error) {
             this.logger.warn('[user-settings] could not write the block record of %s: %s', did, error.message);

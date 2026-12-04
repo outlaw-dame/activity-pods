@@ -606,6 +606,114 @@ describe('one implementation for both protocols: subject keys and "still listed"
     await service.flushBlockSyncs();
     expect(order).toEqual(['block', 'unblock']);
   });
+
+  test('a repo sync while a Settings unblock runs (or just ran) never brings the entry back or rewrites its record', async () => {
+    const RECORD = { subjectDid: MALLORY_DID, uri: 'at://did:plc:alice/app.bsky.graph.block/3kold' };
+    let release;
+    const { pod, service, ctx } = createPod({
+      entries: [
+        {
+          type: 'apods:Block',
+          subjectCanonicalId: MALLORY_DID,
+          subjectProtocol: 'atproto',
+          subjectDid: MALLORY_DID,
+          createdAt: '2026-12-01T00:00:00.000Z'
+        }
+      ],
+      answers: {
+        'atproto.block-enforcement.unblockFromSettings': () =>
+          new Promise(resolve => {
+            release = () => resolve({ deleted: 1 });
+          }),
+        // Read before the record is deleted.
+        'atproto.block-enforcement.listRepoBlocks': { blocks: [RECORD], removed: [] }
+      }
+    });
+    const removed = pod.entries[0];
+    ctx.params = { resourceUri: removed['@id'] };
+    await userSettings.actions.remove.call(service, ctx);
+    await new Promise(resolve => setImmediate(resolve));
+    expect(release).toEqual(expect.any(Function)); // the record delete is in flight
+
+    expect(await service.reconcileRepoBlocks(ctx, ALICE)).toMatchObject({ created: 0 });
+    expect(pod.entries).toEqual([]);
+    release();
+    await service.flushBlockSyncs();
+    // Just after: a sync that read the repo before the delete does not bring the entry back either.
+    expect(await service.reconcileRepoBlocks(ctx, ALICE)).toMatchObject({ created: 0 });
+    expect(pod.entries).toEqual([]);
+
+    // A sync that read the entry before it was removed does not write its record again.
+    service.listByContainer = jest.fn(async () => [removed]);
+    ctx.call.mockClear();
+    const stale = await service.reconcileRepoBlocks(
+      {
+        ...ctx,
+        call: (action, params) => (action.endsWith('listRepoBlocks') ? { blocks: [] } : ctx.call(action, params))
+      },
+      ALICE
+    );
+    expect(stale).toMatchObject({ rewritten: 0 });
+    expect(calls(ctx, 'atproto.block-enforcement.blockFromSettings')).toEqual([]);
+  });
+
+  test('a late notice that the removed record is gone leaves an entry added again since in place', async () => {
+    const { pod, service, ctx } = createPod({
+      entries: [{ type: 'apods:Block', subjectCanonicalId: MALLORY_DID, subjectProtocol: 'atproto' }]
+    });
+    ctx.params = { resourceUri: `${ALICE}/data/block-0` };
+    await userSettings.actions.remove.call(service, ctx);
+    await service.flushBlockSyncs();
+    expect(calls(ctx, 'atproto.block-enforcement.unblockFromSettings')).toHaveLength(1);
+
+    // Blocked again at once; the sidecar's notice of the first record's deletion comes after.
+    ctx.params = { container: 'blocks', data: { subjectCanonicalId: MALLORY_DID, subjectProtocol: 'atproto' } };
+    await userSettings.actions.create.call(service, ctx);
+    await service.flushBlockSyncs();
+    ctx.params = { webId: ALICE, did: MALLORY_DID, change: 'deleted' };
+    await expect(userSettings.actions.applyRepoBlockChange.handler.call(service, ctx)).resolves.toMatchObject({
+      deleted: 0
+    });
+    expect(pod.entries).toEqual([expect.objectContaining({ subjectDid: MALLORY_DID })]);
+  });
+
+  test('a block list left from Settings is not brought back by a repo sync or a late notice', async () => {
+    const LIST = 'at://did:plc:lister/app.bsky.graph.list/3kmod';
+    let release;
+    const { pod, service, ctx } = createPod({
+      answers: {
+        'atproto.block-enforcement.subscribeListFromSettings': {
+          written: true,
+          listUri: LIST,
+          uri: 'at://did:plc:alice/app.bsky.graph.listblock/3ksub'
+        },
+        'atproto.block-enforcement.unsubscribeListFromSettings': () =>
+          new Promise(resolve => {
+            release = () => resolve({ deleted: 1, listUri: LIST });
+          }),
+        // Read before the subscription is deleted.
+        'atproto.block-enforcement.listRepoListBlocks': { lists: [{ listUri: LIST }], removed: [] }
+      }
+    });
+    ctx.params = { container: 'blocks', data: { subjectCanonicalId: LIST, subjectProtocol: 'atproto-list' } };
+    const answer = await userSettings.actions.create.call(service, ctx);
+    pod.entries[0].type = 'apods:Block';
+    ctx.params = { resourceUri: answer.data['@id'] };
+    await userSettings.actions.remove.call(service, ctx);
+    await new Promise(resolve => setImmediate(resolve));
+    expect(release).toEqual(expect.any(Function));
+
+    expect(await service.reconcileRepoListBlocks(ctx, ALICE)).toMatchObject({ created: 0 });
+    release();
+    await service.flushBlockSyncs();
+    expect(await service.reconcileRepoListBlocks(ctx, ALICE)).toMatchObject({ created: 0 });
+    // A late notice of the subscription made from Settings is its echo.
+    ctx.params = { webId: ALICE, listUri: LIST, change: 'created' };
+    await expect(userSettings.actions.applyRepoListBlockChange.handler.call(service, ctx)).resolves.toMatchObject({
+      created: 0
+    });
+    expect(pod.entries).toEqual([]);
+  });
 });
 
 describe('a block an app adds (settings-only) writes no ATProto record', () => {

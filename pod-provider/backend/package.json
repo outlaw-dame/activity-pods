@@ -34,8 +34,6 @@
     "proof:oauth:smoke": "bash scripts/proof-oauth-smoke.sh",
     "proof:hashtags:ap-actions": "node scripts/proof-hashtag-ap-actions-e2e.js",
     "proof:emoji-reactions:ap-actions": "node scripts/proof-emoji-reactions-ap-actions-e2e.js",
-    "proof:atproto:migration:local:dry-run": "bash scripts/proof-atproto-migration-local-dry-run.sh",
-    "proof:atproto:migration:local:full": "bash scripts/proof-atproto-migration-local-full.sh",
     "proof:atproto:migration:dry-run": "node scripts/proof-atproto-migration-dry-run.js",
     "proof:atproto:migration:repo": "node scripts/proof-atproto-migration-repo.js",
     "proof:atproto:migration:full": "node scripts/proof-atproto-migration-full.js",

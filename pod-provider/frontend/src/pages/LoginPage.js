@@ -682,7 +682,6 @@ const LogInForm = ({ onLogin, interactionId, redirectTarget }) => {
           </Button>
         </Box>
 
-
         <Box sx={{ display: 'flex', justifyContent: 'center', gap: 1 }}>
           <Link to="/reset-password" style={{ color: '#aaa', fontSize: 13, textDecoration: 'none' }}>
             Reset password

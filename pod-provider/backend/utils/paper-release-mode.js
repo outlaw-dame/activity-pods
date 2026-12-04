@@ -1,0 +1,228 @@
+'use strict';
+
+/**
+ * Single source of truth for the hosted staging signup mode.
+ *
+ * Three modes exist:
+ *  - closed            production default; unified signup returns 503.
+ *  - test-disposable   NODE_ENV=test with the existing *_DISPOSABLE fuses. Each
+ *                      gate keeps checking its own flags exactly as before;
+ *                      this module does not change that path.
+ *  - hosted-staging    NODE_ENV=production on a disposable hosted deployment,
+ *                      opened only by a short-lived Ed25519-signed staging
+ *                      authorization that names the exact Railway project,
+ *                      environment, origins and database.
+ *
+ * Fixture paths that fabricate evidence (synthetic repo bootstrap, fixture
+ * attestations) never consult this module, so they stay unreachable in
+ * hosted-staging.
+ *
+ * Every failure is fail-closed and reported with one generic error; the
+ * reason never includes file contents, keys or environment values.
+ */
+
+const fs = require('node:fs');
+const crypto = require('node:crypto');
+
+// Ed25519 public keys allowed to sign staging authorizations, as base64
+// SPKI DER. Empty means hosted-staging cannot be enabled by any deployment.
+// Adding a key is a reviewed source change; its SHA-256 fingerprint is also
+// recorded in the federation repository's deploy/paper-staging/lock.json.
+const TRUSTED_STAGING_AUTHORIZATION_KEYS = Object.freeze([]);
+
+// Hosted staging may only use Railway-generated public domains and Railway
+// private networking. Production uses neither, so a leaked authorization
+// cannot be pointed at production names.
+const PUBLIC_HOST_SUFFIX = '.up.railway.app';
+const PRIVATE_HOST_SUFFIX = '.railway.internal';
+const FORBIDDEN_HOSTS = Object.freeze(['plc.directory', 'bsky.social', 'bsky.app', 'bsky.network']);
+
+const MAX_LIFETIME_SECONDS = 7 * 24 * 60 * 60;
+const CLOCK_SKEW_SECONDS = 60;
+const MAX_FILE_BYTES = 8192;
+const ORIGIN_KEYS = Object.freeze(['provider', 'frontend', 'callback', 'plc']);
+const PAYLOAD_KEYS = Object.freeze([
+  'v', 'mode', 'railwayProjectId', 'railwayEnvironmentId', 'origins', 'postgres', 'notBefore', 'expiresAt'
+]);
+
+class HostedStagingRefused extends Error {
+  constructor() {
+    super('Hosted staging authorization refused');
+    this.code = 'HOSTED_STAGING_AUTHORIZATION_REFUSED';
+  }
+}
+function refuse() { throw new HostedStagingRefused(); }
+
+function exactKeys(value, keys) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value) &&
+    Object.keys(value).sort().join() === [...keys].sort().join();
+}
+
+function railwayId(value) {
+  return typeof value === 'string' &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(value);
+}
+
+function stagingOrigin(value) {
+  if (typeof value !== 'string' || value.length > 253 + 8) return false;
+  let url;
+  try { url = new URL(value); } catch { return false; }
+  const host = url.hostname;
+  return url.protocol === 'https:' && url.origin === value && !url.port &&
+    host.endsWith(PUBLIC_HOST_SUFFIX) && host.length > PUBLIC_HOST_SUFFIX.length &&
+    !FORBIDDEN_HOSTS.some(name => host === name || host.endsWith('.' + name));
+}
+
+function canonicalBase64url(value, length) {
+  if (typeof value !== 'string' || !/^[A-Za-z0-9_-]+$/.test(value)) return null;
+  const bytes = Buffer.from(value, 'base64url');
+  if (bytes.toString('base64url') !== value || (length && bytes.length !== length)) return null;
+  return bytes;
+}
+
+function readAuthorizationFile(filename) {
+  if (typeof filename !== 'string' || !filename.startsWith('/')) refuse();
+  let fd;
+  try {
+    fd = fs.openSync(filename, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  } catch { refuse(); }
+  const buffer = Buffer.alloc(MAX_FILE_BYTES + 1);
+  try {
+    const stat = fs.fstatSync(fd);
+    // Owner-only and owned by the runtime user, like the local runtime's
+    // private configuration. Group or world access refuses.
+    if (!stat.isFile() || stat.uid !== process.getuid() || (stat.mode & 0o077) ||
+        stat.size < 2 || stat.size > MAX_FILE_BYTES) refuse();
+    const length = fs.readSync(fd, buffer, 0, buffer.length, 0);
+    if (length !== stat.size) refuse();
+    return buffer.subarray(0, length).toString('utf8');
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/**
+ * Verify an authorization document against the environment. Returns a frozen
+ * description of the hosted deployment, or throws HostedStagingRefused.
+ * `trustedKeys` and `now` exist for tests; production callers use defaults.
+ */
+function verifyHostedStagingAuthorization(text, {
+  env = process.env, trustedKeys = TRUSTED_STAGING_AUTHORIZATION_KEYS, now = () => Date.now()
+} = {}) {
+  try {
+    if (env.NODE_ENV !== 'production' || env.PAPER_RELEASE_MODE !== 'hosted-staging') refuse();
+    // Never mix the test fuses with hosted staging.
+    if (Object.keys(env).some(name => name.endsWith('_DISPOSABLE'))) refuse();
+    if (!Array.isArray(trustedKeys) || trustedKeys.length === 0) refuse();
+
+    const envelope = JSON.parse(text);
+    if (!exactKeys(envelope, ['payload', 'signature'])) refuse();
+    const payloadBytes = canonicalBase64url(envelope.payload);
+    const signature = canonicalBase64url(envelope.signature, 64);
+    if (!payloadBytes || payloadBytes.length > 4096 || !signature) refuse();
+
+    const verified = trustedKeys.some(spki => {
+      try {
+        const key = crypto.createPublicKey({ key: Buffer.from(spki, 'base64'), format: 'der', type: 'spki' });
+        return key.asymmetricKeyType === 'ed25519' && crypto.verify(null, payloadBytes, key, signature);
+      } catch { return false; }
+    });
+    if (!verified) refuse();
+
+    const payload = JSON.parse(payloadBytes.toString('utf8'));
+    if (!exactKeys(payload, PAYLOAD_KEYS) || payload.v !== 1 || payload.mode !== 'hosted-staging') refuse();
+    if (!railwayId(payload.railwayProjectId) || !railwayId(payload.railwayEnvironmentId) ||
+        env.RAILWAY_PROJECT_ID !== payload.railwayProjectId ||
+        env.RAILWAY_ENVIRONMENT_ID !== payload.railwayEnvironmentId) refuse();
+
+    if (!exactKeys(payload.origins, ORIGIN_KEYS) ||
+        !ORIGIN_KEYS.every(name => stagingOrigin(payload.origins[name]))) refuse();
+    const { provider, frontend, plc } = payload.origins;
+    if (env.SEMAPPS_HOME_URL !== provider + '/' || env.SEMAPPS_FRONTEND_URL !== frontend + '/') refuse();
+    for (const name of ['APODS_ATPROTO_PLC_DIRECTORY_URL', 'ATPROTO_PLC_DIRECTORY_URL']) {
+      if (env[name] !== undefined && env[name] !== plc && env[name] !== plc + '/') refuse();
+    }
+    if (env.APODS_ATPROTO_PLC_DIRECTORY_URL === undefined) refuse();
+
+    if (!exactKeys(payload.postgres, ['host', 'database']) ||
+        typeof payload.postgres.host !== 'string' ||
+        !/^[a-z0-9-]{1,63}\.railway\.internal$/.test(payload.postgres.host) ||
+        !payload.postgres.host.endsWith(PRIVATE_HOST_SUFFIX) ||
+        typeof payload.postgres.database !== 'string' ||
+        !/^[a-z_][a-z0-9_]{0,62}$/.test(payload.postgres.database)) refuse();
+
+    const { notBefore, expiresAt } = payload;
+    const nowSeconds = Math.floor(now() / 1000);
+    if (!Number.isSafeInteger(notBefore) || !Number.isSafeInteger(expiresAt) ||
+        expiresAt <= notBefore || expiresAt - notBefore > MAX_LIFETIME_SECONDS ||
+        nowSeconds + CLOCK_SKEW_SECONDS < notBefore || nowSeconds >= expiresAt) refuse();
+
+    return Object.freeze({
+      mode: 'hosted-staging',
+      railwayProjectId: payload.railwayProjectId,
+      railwayEnvironmentId: payload.railwayEnvironmentId,
+      origins: Object.freeze({ ...payload.origins }),
+      postgres: Object.freeze({ ...payload.postgres }),
+      notBefore,
+      expiresAt
+    });
+  } catch (error) {
+    if (error instanceof HostedStagingRefused) throw error;
+    refuse();
+  }
+}
+
+let cached;
+let testTrustedKeys;
+
+/**
+ * Returns the verified hosted-staging authorization, or null when the
+ * deployment is not in hosted-staging mode. The file is verified once per
+ * process; expiry is re-checked on every call so signup closes the moment the
+ * authorization lapses. A deployment that asks for hosted-staging but fails
+ * verification throws, so startup fails instead of silently running closed.
+ */
+function hostedStagingAuthorization({ env = process.env, now = () => Date.now() } = {}) {
+  if (env.PAPER_RELEASE_MODE === undefined) return null;
+  if (env.PAPER_RELEASE_MODE !== 'hosted-staging') refuse();
+  if (!cached) {
+    const text = readAuthorizationFile(env.PAPER_STAGING_AUTHORIZATION_FILE);
+    cached = verifyHostedStagingAuthorization(text, {
+      env, now, trustedKeys: testTrustedKeys || TRUSTED_STAGING_AUTHORIZATION_KEYS
+    });
+  }
+  if (Math.floor(now() / 1000) >= cached.expiresAt) refuse();
+  return cached;
+}
+
+/** True only for a verified, unexpired hosted-staging deployment. Never throws. */
+function isHostedStaging(options) {
+  try { return hostedStagingAuthorization(options) !== null; } catch { return false; }
+}
+
+function releaseMode(env = process.env) {
+  if (isHostedStaging({ env })) return 'hosted-staging';
+  if (env.NODE_ENV === 'test') return 'test-disposable';
+  return 'closed';
+}
+
+function stagingKeyFingerprint(spkiBase64) {
+  return 'sha256:' + crypto.createHash('sha256').update(Buffer.from(spkiBase64, 'base64')).digest('hex');
+}
+
+module.exports = {
+  TRUSTED_STAGING_AUTHORIZATION_KEYS,
+  HostedStagingRefused,
+  verifyHostedStagingAuthorization,
+  hostedStagingAuthorization,
+  isHostedStaging,
+  releaseMode,
+  stagingKeyFingerprint,
+  // Test-only: clears the cached verification and optionally trusts a
+  // throwaway key generated inside the test process. Code running in the same
+  // process is already trusted; nothing outside the process can reach this.
+  _resetForTests({ trustedKeys } = {}) {
+    cached = undefined;
+    testTrustedKeys = trustedKeys ? Object.freeze([...trustedKeys]) : undefined;
+  }
+};

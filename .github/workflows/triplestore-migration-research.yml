@@ -171,7 +171,7 @@ jobs:
   # middleware chain (Redis cacher, WebACL in Pod-provider mode, #360 write checks), Pods written by those services,
   # both stores in containers with the same memory and CPU limits. Script: pod-provider/backend/scripts/triplestore-backend-bench.js
   backend-path:
-    name: Backend path ${{ matrix.tune || '' }}${{ matrix.cache && format(' {0}', matrix.cache) || '' }} ${{ matrix.kind }} ${{ matrix.pods }} Pods ${{ matrix.queryTimeout && format('QUERY_TIMEOUT={0}', matrix.queryTimeout) || '' }}${{ matrix.maxOpen && format('MAX_OPEN_DATASETS={0}', matrix.maxOpen) || '' }}${{ matrix.workers && format(' workers={0}', matrix.workers) || '' }}${{ matrix.writeBuffer && format(' WRITE_BUFFER_SIZE={0}', matrix.writeBuffer) || '' }}${{ matrix.storeMemory && format(' memory={0}', matrix.storeMemory) || '' }}
+    name: Backend path ${{ matrix.tune || '' }}${{ matrix.cache && format(' {0}', matrix.cache) || '' }} ${{ matrix.kind }} ${{ matrix.pods }} Pods ${{ matrix.queryTimeout && format('QUERY_TIMEOUT={0}', matrix.queryTimeout) || '' }}${{ matrix.maxOpen && format('MAX_OPEN_DATASETS={0}', matrix.maxOpen) || '' }}${{ matrix.workers && format(' workers={0}', matrix.workers) || '' }}${{ matrix.writeBuffer && format(' WRITE_BUFFER_SIZE={0}', matrix.writeBuffer) || '' }}${{ matrix.storeMemory && format(' memory={0}', matrix.storeMemory) || '' }}${{ matrix.arena && format(' ARENA_BLOCK_SIZE={0}', matrix.arena) || '' }}${{ matrix.maxFiles && format(' MAX_OPEN_FILES_PER_DATASET={0}', matrix.maxFiles) || '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 330
     continue-on-error: true
@@ -196,6 +196,11 @@ jobs:
           - { kind: oxigraph, pods: '10000', resources: '100', maxOpen: '2500', storeMemory: '6g', workers: '2', spreads: '50,500,2000', tune: 'tune2' }
           - { kind: oxigraph, pods: '10000', resources: '100', maxOpen: '2500', storeMemory: '6g', workers: '3', spreads: '50,500,2000', tune: 'tune2' }
           - { kind: oxigraph, pods: '10000', resources: '100', maxOpen: '1500', workers: '2', spreads: '50,500,1500', tune: 'tune2' }
+          # Cost of each open Pod without code changes: 12 column families each keep a memtable arena block (64 KiB
+          # default) and RocksDB files; smaller arena blocks, write buffers and per-Pod file limits, 2,500 open in 4 GiB
+          - { kind: oxigraph, pods: '10000', resources: '100', maxOpen: '2500', workers: '2', spreads: '50,500,2000', arena: '16384', tune: 'openpods' }
+          - { kind: oxigraph, pods: '10000', resources: '100', maxOpen: '2500', workers: '2', spreads: '50,500,2000', arena: '16384', writeBuffer: '1048576', maxFiles: '16', tune: 'openpods' }
+          - { kind: oxigraph, pods: '10000', resources: '100', maxOpen: '4000', workers: '2', spreads: '50,500,2000,3500', arena: '16384', writeBuffer: '1048576', maxFiles: '16', tune: 'openpods' }
           - { kind: fuseki, pods: '10000', resources: '100' }
           - { kind: oxigraph, pods: '10000', resources: '100' }
     env:
@@ -211,7 +216,7 @@ jobs:
         id: gate
         working-directory: .
         run: |
-          label="${{ matrix.tune || '' }}${{ matrix.cache && format(' {0}', matrix.cache) || '' }} ${{ matrix.kind }} ${{ matrix.pods }} Pods ${{ matrix.queryTimeout && format('QUERY_TIMEOUT={0}', matrix.queryTimeout) || '' }}${{ matrix.maxOpen && format('MAX_OPEN_DATASETS={0}', matrix.maxOpen) || '' }}${{ matrix.workers && format(' workers={0}', matrix.workers) || '' }}${{ matrix.writeBuffer && format(' WRITE_BUFFER_SIZE={0}', matrix.writeBuffer) || '' }}${{ matrix.storeMemory && format(' memory={0}', matrix.storeMemory) || '' }}"
+          label="${{ matrix.tune || '' }}${{ matrix.cache && format(' {0}', matrix.cache) || '' }} ${{ matrix.kind }} ${{ matrix.pods }} Pods ${{ matrix.queryTimeout && format('QUERY_TIMEOUT={0}', matrix.queryTimeout) || '' }}${{ matrix.maxOpen && format('MAX_OPEN_DATASETS={0}', matrix.maxOpen) || '' }}${{ matrix.workers && format(' workers={0}', matrix.workers) || '' }}${{ matrix.writeBuffer && format(' WRITE_BUFFER_SIZE={0}', matrix.writeBuffer) || '' }}${{ matrix.storeMemory && format(' memory={0}', matrix.storeMemory) || '' }}${{ matrix.arena && format(' ARENA_BLOCK_SIZE={0}', matrix.arena) || '' }}${{ matrix.maxFiles && format(' MAX_OPEN_FILES_PER_DATASET={0}', matrix.maxFiles) || '' }}"
           only="${{ github.event.inputs.only }}"
           if [ "${{ matrix.pods }}" = "10000" ] && { [ "${{ github.event_name }}" != "workflow_dispatch" ] || [ "${{ github.event.inputs.large }}" != "true" ]; }; then
             echo run=false >> "$GITHUB_OUTPUT"
@@ -272,6 +277,8 @@ jobs:
               ${{ matrix.queryTimeout && format('-e QUERY_TIMEOUT={0}', matrix.queryTimeout) || '' }} \
               ${{ matrix.maxOpen && format('-e MAX_OPEN_DATASETS={0}', matrix.maxOpen) || '' }} \
               ${{ matrix.writeBuffer && format('-e WRITE_BUFFER_SIZE={0}', matrix.writeBuffer) || '' }} \
+              ${{ matrix.arena && format('-e ARENA_BLOCK_SIZE={0}', matrix.arena) || '' }} \
+              ${{ matrix.maxFiles && format('-e MAX_OPEN_FILES_PER_DATASET={0}', matrix.maxFiles) || '' }} \
               -v /tmp/store-data:/data -p 127.0.0.1:3030:3030 "$OXIGRAPH_IMAGE"
           fi
           for i in $(seq 1 90); do curl -fs 'http://127.0.0.1:3030/$/ping' >/dev/null && break; sleep 2; done

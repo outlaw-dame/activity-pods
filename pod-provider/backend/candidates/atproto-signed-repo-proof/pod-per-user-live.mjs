@@ -18,6 +18,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 const execFileAsync = promisify(execFile);
 import { createRequire } from 'node:module';
 const { buildIndexPageQuery } = createRequire(import.meta.url)('../../utils/identitybinding-index-query.js');
+import { cid as contentCid } from './signed-single-record.mjs';
 import { createPodOperationTicketAuthority } from './pod-operation-ticket.mjs';
 import { createPodActivityPodsProjection } from './pod-activitypods-adapter.mjs';
 
@@ -175,6 +176,8 @@ const ticket = (operation, epoch = '1', head = {}) => authority.issue({
 });
 const base = { accountId, did, appUri, grantUri, epoch: '1' };
 const oidcToken = 'synthetic-verified-local-jwk-fixture';
+const blockBytes = Buffer.from([0xa1, 0x61, 0x78, 0x01]);
+const blockCid = (await contentCid(blockBytes)).toString();
 
 async function prepare() {
   // Seed the actual SemApps AuthAccount shape only in the existing settings
@@ -422,6 +425,20 @@ async function prepare() {
     adapter.bootstrapConsent({ ...base, oidcToken, ticket: ticket('bootstrap') }),
     e => e.code === 'POD_CONSENT_CONFLICT'
   );
+  const blocks = await adapter.openRepositoryBlocks({ accountId, did });
+  assert.equal(await blocks.read(blockCid), null);
+  await assert.rejects(blocks.put(blockCid, Buffer.from('different bytes')),
+    { code: 'POD_BLOCK_BYTES_INVALID' });
+  await Promise.all([blocks.put(blockCid, blockBytes), blocks.put(blockCid, blockBytes)]);
+  assert.deepEqual(await blocks.read(blockCid), blockBytes);
+  await assert.rejects(
+    adapter.openRepositoryBlocks({ accountId, did: 'did:plc:' + 'b'.repeat(24) }),
+    { code: 'POD_PROJECTION_IDENTITY_DRIFT' }
+  );
+  assert.deepEqual(await sparql('query',
+    'SELECT ?data WHERE { GRAPH <urn:paper:atproto:repository-blocks> { ?s ?p ?data } } LIMIT 1',
+    'settings'), [], 'Repository blocks stay out of the shared account dataset');
+
   console.log('PASS: real username-scoped TDB2 dataset, SAI grant, OIDC claims, CAS, irrevocable block, bounded calls');
 }
 async function verify() {
@@ -441,6 +458,8 @@ async function verify() {
       projectionFence: val(rows[0], 'epoch'), oidcToken }),
     e => e.code === 'POD_CONSENT_NOT_ACTIVE'
   );
+  const blocks = await adapter.openRepositoryBlocks({ accountId, did });
+  assert.deepEqual(await blocks.read(blockCid), blockBytes);
   await http(host + '/$/datasets/alice', { method: 'DELETE' });
   console.log('PASS: per-user TDB2 projection + SAI revocation persisted across restart');
 }

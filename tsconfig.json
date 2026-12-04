@@ -15,5 +15,7 @@
     "noEmit": true,
     "jsx": "react",
     "rootDir": "./"
-  }
+  },
+  // The backend has its own TypeScript settings: pod-provider/backend/tsconfig.json.
+  "exclude": ["**/node_modules", "pod-provider/backend"]
 }

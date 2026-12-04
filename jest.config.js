@@ -7,6 +7,11 @@
 /** @type {import('jest').Config} */
 module.exports = {
   testEnvironment: 'node',
+  // Backend TypeScript is written as .mts (ES modules) and .ts; see
+  // pod-provider/backend/tsconfig.json.
+  moduleFileExtensions: ['js', 'mjs', 'cjs', 'jsx', 'ts', 'mts', 'cts', 'tsx', 'json', 'node'],
+  // Jest's default patterns plus TypeScript ES module tests (.mts) and .cts.
+  testMatch: ['**/__tests__/**/*.[jt]s?(x)', '**/?(*.)+(spec|test).[jt]s?(x)', '**/?(*.)+(spec|test).[cm]ts'],
   transform: {
     '\\.[cm]?[jt]sx?$': '<rootDir>/pod-provider/backend/tests/support/esm-node-modules-jest-transform.js'
   },

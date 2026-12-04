@@ -103,6 +103,26 @@ module.exports = tsEslint.config(
   {
     files: ['pod-provider/frontend/**']
   },
+  // Backend TypeScript: the compiler checks types (pod-provider/backend/scripts/typecheck.sh),
+  // so these rules need no type information.
+  ...[...tsEslint.configs.recommended, ...tsEslint.configs.stylistic].map(config => ({
+    ...config,
+    files: ['pod-provider/backend/**/*.{ts,mts,cts}']
+  })),
+  {
+    files: ['pod-provider/backend/**/*.{ts,mts,cts}'],
+    languageOptions: { parser: tsEslint.parser, sourceType: 'module' },
+    rules: {
+      'jsdoc/require-jsdoc': 'off',
+      // Imports name the file they load, extension included, as Node requires.
+      'import-x/extensions': 'off'
+    }
+  },
+  {
+    // Ambient declarations describe globals the way TypeScript's own libraries do.
+    files: ['pod-provider/backend/**/*.d.ts'],
+    rules: { 'no-var': 'off', 'vars-on-top': 'off' }
+  },
   // These SemApps runtime exports are absent from upstream TypeScript declarations.
   // Keep this exception here: CRA's separate ESLint configuration lacks import-x.
   {
@@ -122,7 +142,7 @@ module.exports = tsEslint.config(
     }
   },
   {
-    files: ['tests/**', 'pod-provider/backend/tests/**', '**/*.test.js'],
+    files: ['tests/**', 'pod-provider/backend/tests/**', '**/*.test.js', '**/*.test.mts'],
     languageOptions: { globals: { ...globals.jest } },
     // plugins: { jest: eslintJest },
     rules: {

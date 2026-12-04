@@ -4,7 +4,7 @@ const assert=require('node:assert/strict');
 const crypto=require('node:crypto');
 const fs=require('node:fs');
 const path=require('node:path');
-const {Pool}=require('pg');
+const {Pool,Client}=require('pg');
 const {createCandidate}=require('../candidates/postgres-account-lifecycle');
 const DSN=process.env.PAPER_ACCOUNTS_TEST_DSN||'';
 if(process.env.PAPER_ACCOUNTS_DISPOSABLE!=='confirmed'||
@@ -21,6 +21,34 @@ const identity=(name)=>({webId:web(name),activityPubActorId:web(name),atprotoDid
 async function rejected(promise,code){
   await assert.rejects(promise,error=>error.code===code,
     'Expected '+code);
+}
+// Make overlapping reservations deterministic: hold a SHARE lock on the
+// accounts table (it allows their SELECT ... FOR UPDATE but blocks INSERT)
+// until every call is waiting at its INSERT, so all of them have already
+// found no existing row. Release well inside the candidate's lock_timeout.
+async function overlappedAtAccountInsert(count,start){
+  const blocker=new Client({connectionString:DSN});
+  await blocker.connect();
+  let waiting=0;
+  try{
+    await blocker.query('BEGIN');
+    await blocker.query('LOCK TABLE paper_account_candidate.accounts IN SHARE MODE');
+    const calls=start();
+    const deadline=Date.now()+1500;
+    while(Date.now()<deadline){
+      // pg_stat_activity is snapshotted per transaction; refresh it.
+      await blocker.query('SELECT pg_stat_clear_snapshot()');
+      waiting=(await blocker.query(
+        "SELECT count(*)::int AS n FROM pg_stat_activity WHERE wait_event_type='Lock' "+
+        "AND query LIKE 'INSERT INTO paper_account_candidate.accounts%'")).rows[0].n;
+      if(waiting>=count)break;
+      await new Promise(resolve=>setTimeout(resolve,10));
+    }
+    await blocker.query('COMMIT');
+    const settled=await Promise.allSettled(calls);
+    assert.equal(waiting,count,'reservations did not overlap at the account insert');
+    return settled;
+  }finally{await blocker.end();}
 }
 async function main(){
   try{
@@ -43,6 +71,14 @@ async function main(){
     const results=await Promise.allSettled(competing);
     assert.equal(results.filter(x=>x.status==='fulfilled').length,1,'one canonical username winner');
     assert.equal(results.filter(x=>x.status==='rejected'&&x.reason.code==='ACCOUNT_USERNAME_CONFLICT').length,7);
+    // Overlapping IDENTICAL reservations are retries, not username conflicts.
+    const same=id();
+    const identical=await overlappedAtAccountInsert(3,()=>Array.from({length:3},
+      ()=>model.reserve({providerId:provider,accountId:same,username:'samereserve'})));
+    assert.deepEqual(identical.map(x=>x.status),['fulfilled','fulfilled','fulfilled'],
+      'concurrent identical reserve must replay: '+identical.map(x=>x.reason?.code).join(','));
+    assert.equal(identical.filter(x=>x.value.replay===false).length,1);
+    assert(identical.every(x=>x.value.accountId===same&&x.value.generation===1&&x.value.state==='reserved'));
     const b=id();
     assert.equal((await model.reserve({providerId:other,accountId:b,username:'alice'})).state,'reserved');
     assert.equal(await model.read({providerId:other,accountId:a}),null,'tenant isolation');
@@ -267,6 +303,18 @@ async function main(){
     })));
     assert.equal(sameName.filter(x=>x.status==='fulfilled').length,1);
     assert.equal(sameName.filter(x=>x.status==='rejected'&&x.reason.code==='ACCOUNT_USERNAME_CONFLICT').length,5);
+    // Overlapping deliveries of the SAME scoped key and request (each with a
+    // fresh account/operation id) replay the one committed operation.
+    const sameKey={...signup,username:'signup-samekey',
+      idempotencyHmac:hmac('account-signup-idempotency-v1','same-key'),
+      requestHmac:hmac('account-signup-request-v1','same-key')};
+    const duplicate=await overlappedAtAccountInsert(3,()=>Array.from({length:3},
+      ()=>model.reserveSignup({...sameKey,accountId:id(),operationId:id()})));
+    assert.deepEqual(duplicate.map(x=>x.status),['fulfilled','fulfilled','fulfilled'],
+      'concurrent same-key signup must replay: '+duplicate.map(x=>x.reason?.code).join(','));
+    assert.equal(duplicate.filter(x=>x.value.replay===false).length,1);
+    assert.equal(new Set(duplicate.map(x=>x.value.operationId)).size,1);
+    assert.equal(new Set(duplicate.map(x=>x.value.accountId)).size,1);
     const oldCount=await pool.query(
       "SELECT count(*)::int AS n FROM paper_account_candidate.accounts WHERE provider_id=$1 AND username_key='signup-race'",[provider]);
     assert.equal(oldCount.rows[0].n,1);

@@ -25,10 +25,15 @@ const fs = require('node:fs');
 const crypto = require('node:crypto');
 
 // Ed25519 public keys allowed to sign staging authorizations, as base64
-// SPKI DER. Empty means hosted-staging cannot be enabled by any deployment.
-// Adding a key is a reviewed source change; its SHA-256 fingerprint is also
-// recorded in the federation repository's deploy/paper-staging/lock.json.
-const TRUSTED_STAGING_AUTHORIZATION_KEYS = Object.freeze([]);
+// SPKI DER. Adding or removing a key is a reviewed source change; each key's
+// SHA-256 fingerprint is also recorded in the federation repository's
+// deploy/paper-staging/lock.json. The private key is held offline by the
+// staging operator (age-encrypted) and never stored in CI, GitHub or Railway.
+const TRUSTED_STAGING_AUTHORIZATION_KEYS = Object.freeze([
+  // Paper staging operator key, generated 2026-12-03.
+  // sha256:d29b8ec9c8f23da813ce8f8af2fd9c93a6b7c2a8769a13d6fa5a055248d76051
+  'MCowBQYDK2VwAyEAOVcGXzAyDz4mhnvMOGWH6xmk9BBk0nqE3nSF3jjL/gk='
+]);
 
 // Hosted staging may only use Railway-generated public domains and Railway
 // private networking. Production uses neither, so a leaked authorization

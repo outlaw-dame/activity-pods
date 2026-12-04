@@ -1,0 +1,188 @@
+name: Pod provider deploy (reusable)
+
+# Called by pod-provider-delivery.yml once per environment. Puts the given
+# digest-pinned images on the environment's Railway services, waits for them,
+# then runs the read-only smoke test. In production a failed deploy or smoke
+# test puts the earlier images back.
+#
+# Per GitHub environment (staging, production):
+#   secret   RAILWAY_TOKEN                 Railway project token for that environment only
+#   variable RAILWAY_ENVIRONMENT_ID        Railway environment id
+#   variable RAILWAY_SERVICE_POD_BACKEND   Railway service id of the pod backend
+#   variable RAILWAY_SERVICE_POD_FRONTEND  Railway service id of the frontend (optional)
+#   variable POD_BASE_URL                  https origin of the pod backend
+#   variable FRONTEND_URL                  https origin of the frontend (optional)
+
+on:
+  workflow_call:
+    inputs:
+      environment: { type: string, required: true }
+      ref: { type: string, required: true }
+      backend_image: { type: string, required: true }
+      frontend_image: { type: string, required: true }
+      rollback_on_failure: { type: boolean, required: true }
+    outputs:
+      deployed:
+        description: "'true' when the images are live and the smoke test passed"
+        value: ${{ jobs.deploy.outputs.deployed }}
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    name: Deploy to ${{ inputs.environment }}
+    runs-on: ubuntu-latest
+    # Worst case: two services at 15 min each, 1.5 min settle check, 10 min smoke
+    # test, then a rollback of both.
+    timeout-minutes: 100
+    environment:
+      name: ${{ inputs.environment }}
+      url: ${{ vars.POD_BASE_URL }}
+    # One deploy per environment at a time; a newer waiting run replaces an older waiting one.
+    concurrency:
+      group: pod-provider-${{ inputs.environment }}
+      cancel-in-progress: false
+    outputs:
+      deployed: ${{ steps.done.outputs.deployed }}
+    steps:
+      # The deploy tooling and the environment file come from this workflow's own
+      # commit (master for merges and normal manual runs), never from the commit
+      # being deployed: a manual run of some other ref only chooses which images
+      # are built, not which code runs with the Railway token.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+
+      - name: Load the environment's settings
+        # Ids and public URLs (not secrets) come from scripts/deploy/environments/<environment>.json;
+        # a GitHub environment variable of the same name overrides the file.
+        run: |
+          set -euo pipefail
+          file="scripts/deploy/environments/${TARGET}.json"
+          pick() {
+            local name="$1" override="$2" key="${3:-$1}" value=""
+            if [ -n "${override}" ]; then value="${override}"
+            elif [ -f "${file}" ]; then value="$(jq -r --arg k "${key}" '.[$k] // ""' "${file}")"; fi
+            # Only ids and https origins: nothing that could inject into later steps.
+            if [ -n "${value}" ] && ! [[ "${value}" =~ ^[0-9a-f-]{36}(,[0-9a-f-]{36})*$ || "${value}" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?$ ]]; then
+              echo "::error::${name} must be a Railway id or an https origin"; exit 1
+            fi
+            echo "${name}=${value}" >> "$GITHUB_ENV"
+          }
+          pick RAILWAY_ENVIRONMENT_ID "${VAR_RAILWAY_ENVIRONMENT_ID}"
+          pick SERVICE_BACKEND "${VAR_RAILWAY_SERVICE_POD_BACKEND}" RAILWAY_SERVICE_POD_BACKEND
+          pick SERVICE_FRONTEND "${VAR_RAILWAY_SERVICE_POD_FRONTEND}" RAILWAY_SERVICE_POD_FRONTEND
+          pick POD_BASE_URL "${VAR_POD_BASE_URL}"
+          pick FRONTEND_URL "${VAR_FRONTEND_URL}"
+        env:
+          TARGET: ${{ inputs.environment }}
+          VAR_RAILWAY_ENVIRONMENT_ID: ${{ vars.RAILWAY_ENVIRONMENT_ID }}
+          VAR_RAILWAY_SERVICE_POD_BACKEND: ${{ vars.RAILWAY_SERVICE_POD_BACKEND }}
+          VAR_RAILWAY_SERVICE_POD_FRONTEND: ${{ vars.RAILWAY_SERVICE_POD_FRONTEND }}
+          VAR_POD_BASE_URL: ${{ vars.POD_BASE_URL }}
+          VAR_FRONTEND_URL: ${{ vars.FRONTEND_URL }}
+
+      - id: cfg
+        name: Check the environment is configured
+        run: |
+          set -euo pipefail
+          missing=()
+          [ "${HAS_TOKEN}" = true ] || missing+=(secret:RAILWAY_TOKEN)
+          [ -n "${RAILWAY_ENVIRONMENT_ID}" ] || missing+=(var:RAILWAY_ENVIRONMENT_ID)
+          [ -n "${SERVICE_BACKEND}" ] || missing+=(var:RAILWAY_SERVICE_POD_BACKEND)
+          [ -n "${POD_BASE_URL}" ] || missing+=(var:POD_BASE_URL)
+          if [ "${#missing[@]}" -gt 0 ]; then
+            if [ "${TARGET}" = staging ]; then
+              echo "::notice::Staging is not configured yet (${missing[*]}); images were built, nothing was deployed. See docs/deploy/staging-and-production.md"
+              echo "configured=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "::error::${TARGET} is enabled but not configured: ${missing[*]}"
+            exit 1
+          fi
+          echo "configured=true" >> "$GITHUB_OUTPUT"
+        env:
+          TARGET: ${{ inputs.environment }}
+          HAS_TOKEN: ${{ secrets.RAILWAY_TOKEN != '' }}
+
+      - id: plan
+        if: steps.cfg.outputs.configured == 'true'
+        name: Write the deploy plan
+        run: |
+          set -euo pipefail
+          jq -n \
+            --arg env "${RAILWAY_ENVIRONMENT_ID}" \
+            --arg backendSvc "${SERVICE_BACKEND}" --arg backendImg "${BACKEND_IMAGE}" \
+            --arg frontendSvc "${SERVICE_FRONTEND}" --arg frontendImg "${FRONTEND_IMAGE}" \
+            '{environmentId: $env, services: ([{label: "pod-backend", serviceId: $backendSvc, image: $backendImg}]
+               + (if $frontendSvc == "" then [] else [{label: "pod-frontend", serviceId: $frontendSvc, image: $frontendImg}] end))}' \
+            > "${RUNNER_TEMP}/plan.json"
+          cat "${RUNNER_TEMP}/plan.json"
+        env:
+          BACKEND_IMAGE: ${{ inputs.backend_image }}
+          FRONTEND_IMAGE: ${{ inputs.frontend_image }}
+
+      - name: Create missing shared secrets
+        if: steps.cfg.outputs.configured == 'true'
+        # This workflow owns these environment-wide secrets; services read them as
+        # ${{shared.NAME}}. Missing ones get fresh random values made on the runner
+        # and sent straight to Railway; existing ones are never changed or read out.
+        # Each environment has its own token, so staging and production never share one.
+        run: node scripts/deploy/railway.mjs ensure-secrets --environment "${RAILWAY_ENVIRONMENT_ID}" --names "${SECRET_NAMES}" --record DEPLOY_SECRETS_CREATED_POD
+        env:
+          RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
+          SECRET_NAMES: SIDECAR_TOKEN,ACTIVITYPODS_TOKEN,SIGNING_API_TOKEN,SEMAPPS_COOKIE_SECRET,OAUTH_SESSION_SECRET,OAUTH_REFRESH_TOKEN_ENC_KEY_HEX,ATPROTO_MIGRATION_SECRET_ENC_KEY_HEX,SEMAPPS_LOG_HMAC_KEY,POD_MEDIA_BINDING_SECRET
+
+      - id: deploy
+        if: steps.cfg.outputs.configured == 'true'
+        name: Deploy to Railway
+        run: node scripts/deploy/railway.mjs deploy --plan "${RUNNER_TEMP}/plan.json" --out "${RUNNER_TEMP}/result.json"
+        env:
+          # The token reaches only the steps that call Railway.
+          RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
+          RAILWAY_ROLLBACK_ON_FAILURE: ${{ inputs.rollback_on_failure }}
+
+      - id: smoke
+        if: steps.cfg.outputs.configured == 'true'
+        name: Smoke test
+        run: node scripts/deploy/smoke-pod-provider.mjs
+        env:
+          # The first boot on an empty triple store takes longer.
+          READY_TIMEOUT_MS: ${{ vars.SMOKE_READY_TIMEOUT_MS || '600000' }}
+
+      - name: Put the earlier images back after a failed smoke test
+        # Also runs when the job is cancelled or times out during the smoke test.
+        if: (failure() || cancelled()) && inputs.rollback_on_failure && steps.deploy.outcome == 'success' && (steps.smoke.outcome == 'failure' || steps.smoke.outcome == 'cancelled')
+        run: |
+          set -euo pipefail
+          jq --arg env "${RAILWAY_ENVIRONMENT_ID}" \
+            '{environmentId: $env, services: [ .[]
+               | select(.previousImage != null and .previousImage != .image
+                        and (.previousImage | test("^ghcr\\.io/outlaw-dame/[a-z0-9-]+@sha256:[0-9a-f]{64}$")))
+               | {label, serviceId, image: .previousImage} ]}' \
+            "${RUNNER_TEMP}/result.json" > "${RUNNER_TEMP}/rollback.json"
+          if [ "$(jq '.services | length' "${RUNNER_TEMP}/rollback.json")" -eq 0 ]; then
+            echo "::error::No earlier digest-pinned images to go back to; roll back by hand in Railway."
+            exit 1
+          fi
+          node scripts/deploy/railway.mjs deploy --plan "${RUNNER_TEMP}/rollback.json"
+        env:
+          RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
+
+      - id: done
+        if: always()
+        run: echo "deployed=${{ steps.cfg.outputs.configured == 'true' && steps.smoke.outcome == 'success' }}" >> "$GITHUB_OUTPUT"
+
+      - if: always() && steps.deploy.outcome != 'skipped'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: deploy-${{ inputs.environment }}-${{ inputs.ref }}
+          path: ${{ runner.temp }}/result.json
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 30

@@ -18,7 +18,6 @@ import DataResourcePage from './pages/DataPage/DataShowPage';
 import SettingsPage from './pages/SettingsPage/SettingsPage';
 import SettingsOwnerDashboardPage from './pages/SettingsPage/SettingsOwnerDashboardPage';
 import SettingsProviderDashboardPage from './pages/SettingsPage/SettingsProviderDashboardPage';
-import SettingsAtprotoLinkPage from './pages/SettingsPage/SettingsAtprotoLinkPage';
 import AdvancedSettingsPage from './pages/SettingsPage/AdvancedSettingsPage';
 import SettingsPasswordPage from './pages/SettingsPage/SettingsPasswordPage';
 import SettingsEmailPage from './pages/SettingsPage/SettingsEmailPage';
@@ -120,7 +119,6 @@ const App = () => (
             </Route>
             <Route path="email" element={<SettingsEmailPage />} />
             <Route path="password" element={<SettingsPasswordPage />} />
-            <Route path="atproto-link" element={<SettingsAtprotoLinkPage />} />
             <Route path="locale" element={<SettingsLocalePage />} />
             <Route path="advanced" element={<AdvancedSettingsPage />} />
             <Route path="export" element={<SettingsExportPage />} />

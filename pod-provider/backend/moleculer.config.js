@@ -2,6 +2,7 @@ const { WebAclMiddleware, CacherMiddleware } = require('@semapps/webacl');
 const { ObjectsWatcherMiddleware } = require('@semapps/sync');
 const AccountEnrollmentMiddleware = require('./middlewares/account-enrollment');
 const AppControlMiddleware = require('./middlewares/app-control');
+const RemoteFetchRouterMiddleware = require('./middlewares/remote-fetch-router');
 const SanitizeStatusMessageMiddleware = require('./middlewares/sanitize-status-message');
 const HashtagNormalizationMiddleware = require('./middlewares/hashtag-normalization');
 const TrustEvaluatorMiddleware = require('./middlewares/trust-evaluator');
@@ -26,6 +27,7 @@ const ApdmDatasetExistGuardCacheMiddleware = require('./middlewares/apdm-dataset
 const AdspActionLocalityMiddleware = require('./middlewares/adsp-action-locality');
 const AdspRootEntryEvidenceMiddleware = require('./middlewares/adsp-root-entry-evidence');
 const AdspLocalOntologyRegistrationMiddleware = require('./middlewares/adsp-local-ontology-registration');
+const BlockEnforcementMiddleware = require('./middlewares/block-enforcement');
 const { createPhase8Tier1Instrumentation } = require('./lib/apdm-phase8-tier1-instrumentation');
 const { createPhase11QueryAttribution } = require('./lib/apdm-phase11-query-attribution');
 const { createFanoutCallPathProfile } = require('./lib/apdm-fanout-call-path-profile');
@@ -143,7 +145,12 @@ function createPodCellMiddlewares() {
     RemoteMediaProxyMiddleware({ baseUrl: CONFIG.BASE_URL }),
     SearchConsentMiddleware(),
     TrustEvaluatorMiddleware(),
-    AppControlMiddleware({ baseUrl: CONFIG.BASE_URL })
+    AppControlMiddleware({ baseUrl: CONFIG.BASE_URL }),
+    // Remote reads through the sidecar per POD_REMOTE_FETCH (direct by default).
+    RemoteFetchRouterMiddleware({ baseUrl: CONFIG.BASE_URL }),
+    // Last, so it wraps outermost: an activity from a blocked actor is dropped before any other inbox
+    // middleware does work for it. Off switch: POD_BLOCK_ENFORCEMENT=false.
+    BlockEnforcementMiddleware()
   );
 
   // Keep APDM measurement entirely opt-in. Phase 8 is installed first so

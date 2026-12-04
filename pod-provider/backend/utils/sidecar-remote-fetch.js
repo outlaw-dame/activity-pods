@@ -73,14 +73,18 @@ class SidecarRemoteFetch {
       const unavailable = response.status === 401 && reason === 'unauthorized';
       return { ok: false, status: unavailable ? 502 : response.status, statusText: reason, unavailable };
     }
-    const isText = typeof payload?.text === 'string';
+    // A 200 whose body broke off or isn't our JSON is an outage, never an empty success.
+    if (!payload || typeof payload !== 'object' || (typeof payload.text !== 'string' && !('body' in payload))) {
+      return { ok: false, status: 502, statusText: 'remote-fetch-unavailable', unavailable: true };
+    }
+    const isText = typeof payload.text === 'string';
     return {
       ok: true,
       status: 200,
       statusText: 'OK',
-      body: isText ? payload.text : payload?.body,
+      body: isText ? payload.text : payload.body,
       isText,
-      headers: { 'content-type': payload?.contentType || 'application/activity+json' }
+      headers: { 'content-type': payload.contentType || 'application/activity+json' }
     };
   }
 }

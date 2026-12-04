@@ -165,6 +165,44 @@ describe('signature.proxy.query: what SemApps sends', () => {
   });
 });
 
+describe('incomplete settings', () => {
+  const direct = jest.fn(async () => ({ ok: true, status: 200, body: 'direct' }));
+
+  test('sidecar mode without a token or endpoint refuses remote reads instead of going direct', async () => {
+    const log = { warn: jest.fn(), error: jest.fn() };
+    for (const missing of [{ token: '' }, { endpoint: '' }]) {
+      const middleware = RemoteFetchRouterMiddleware({
+        baseUrl: BASE,
+        settings: { ...settings('sidecar'), ...missing },
+        logger: log
+      });
+      const proxy = middleware.localAction(direct, { name: 'signature.proxy.query' });
+      expect(await proxy({ params: { url: REMOTE, actorUri: ALICE } })).toMatchObject({
+        ok: false,
+        status: 502,
+        statusText: 'remote-fetch-misconfigured'
+      });
+      const network = middleware.localAction(direct, { name: 'ldp.remote.getNetwork' });
+      await expect(network({ params: { resourceUri: REMOTE, webId: 'anon' }, meta: {} })).rejects.toMatchObject({
+        code: 502
+      });
+    }
+    expect(direct).not.toHaveBeenCalled();
+    expect(log.error).toHaveBeenCalledWith(expect.stringContaining('remote reads will be refused'));
+  });
+
+  test('shadow mode without them serves direct reads and says the comparison is off', () => {
+    const log = { warn: jest.fn(), error: jest.fn() };
+    const handler = RemoteFetchRouterMiddleware({
+      baseUrl: BASE,
+      settings: { ...settings('shadow'), token: '' },
+      logger: log
+    }).localAction(direct, { name: 'signature.proxy.query' });
+    expect(handler).toBe(direct);
+    expect(log.error).toHaveBeenCalledWith(expect.stringContaining('shadow comparison is off'));
+  });
+});
+
 describe('ldp.remote.getNetwork (unsigned reads)', () => {
   const direct = jest.fn(async () => ({ id: REMOTE, via: 'direct' }));
   beforeEach(() => direct.mockClear());
@@ -262,6 +300,27 @@ describe('SidecarRemoteFetch', () => {
       accept: 'text/turtle',
       jsonLdContext: '{}'
     });
+  });
+
+  test('a 200 whose body breaks off or is not our JSON is an outage, not an empty success', async () => {
+    const broken = new SidecarRemoteFetch({
+      endpoint: 'http://sidecar',
+      token: 't',
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => {
+          throw new Error('terminated');
+        }
+      })
+    });
+    expect(await broken.fetch({ url: REMOTE })).toMatchObject({ ok: false, status: 502, unavailable: true });
+    const odd = new SidecarRemoteFetch({
+      endpoint: 'http://sidecar',
+      token: 't',
+      fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ hello: 'world' }) })
+    });
+    expect(await odd.fetch({ url: REMOTE })).toMatchObject({ ok: false, status: 502, unavailable: true });
   });
 
   test('an unreachable sidecar or a rejected token is an outage, not a remote answer', async () => {

@@ -48,12 +48,24 @@ const summarize = result =>
 const RemoteFetchRouterMiddleware = ({ baseUrl, settings: settingsOverride, client: clientOverride, logger } = {}) => {
   const settings = settingsOverride || readRemoteFetchSettings();
   const baseOrigin = originOf(baseUrl || '');
-  const enabled = settings.mode !== 'direct' && Boolean(settings.endpoint) && Boolean(settings.token);
+  const configured = Boolean(clientOverride) || (Boolean(settings.endpoint) && Boolean(settings.token));
+  const startupLog = logger || console;
+  if (settings.mode !== 'direct' && !configured) {
+    // `sidecar` must never quietly become direct: its reads are refused until
+    // SIDECAR_TOKEN and the endpoint are set. `shadow` serves direct reads anyway.
+    startupLog.error(
+      `[RemoteFetch] POD_REMOTE_FETCH=${settings.mode} needs SIDECAR_TOKEN and a sidecar endpoint; ` +
+        (settings.mode === 'sidecar' ? 'remote reads will be refused' : 'shadow comparison is off')
+    );
+  }
+  const enabled = settings.mode === 'sidecar' || (settings.mode === 'shadow' && configured);
   const client =
     clientOverride ||
-    (enabled
+    (configured
       ? new SidecarRemoteFetch({ endpoint: settings.endpoint, token: settings.token, timeoutMs: settings.timeoutMs })
-      : null);
+      : {
+          fetch: async () => ({ ok: false, status: 502, statusText: 'remote-fetch-misconfigured', unavailable: true })
+        });
 
   const isRemote = url => {
     const origin = originOf(url);

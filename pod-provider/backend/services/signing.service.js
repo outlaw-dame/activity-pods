@@ -8,6 +8,7 @@ require('dotenv-flow').config();
 const crypto = require('crypto');
 const { URL } = require('url');
 const { MoleculerError } = require('moleculer').Errors;
+const { isEnabled: isActorBindingEnabled, signedBodyRefusalReason } = require('../lib/actor-binding');
 const {
   INTERNAL_TOKEN_ENV_NAMES,
   assertUsableInternalTokens,
@@ -389,6 +390,19 @@ module.exports = {
           }
 
           for (const r of items) {
+            // Defence in depth: the sidecar asks for the key of the actor the activity names. Never sign a body
+            // for an actor it does not name, nor an activity minted in another Pod of this server (an outbox
+            // post mints its activity in the posting outbox owner's Pod). Off switch: POD_ACTOR_BINDING_CHECK=false.
+            const bindingReason = isActorBindingEnabled()
+              ? signedBodyRefusalReason(this._parseBodyBytes(r), actorUri)
+              : null;
+            if (bindingReason) {
+              this.logger.warn(`[Signing] refused to sign for ${actorUri}: ${bindingReason}`, {
+                requestId: r?.requestId
+              });
+              results.push(this._err(r, 'ACTOR_MISMATCH', bindingReason, false));
+              continue;
+            }
             results.push(await this._signOne(ctx, actorUri, material.keyId, material.privateKeyPem, r));
           }
         }

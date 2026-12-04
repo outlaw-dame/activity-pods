@@ -4,23 +4,24 @@
 // middlewares/block-enforcement.js).
 //
 // On by default. POD_BLOCK_ENFORCEMENT=false is an escape hatch that turns every part of it off:
-// the follower clean-up when the owner blocks, the inbound drop, the 404 on signed GETs and the Block /
-// Undo sent for blocks made in Settings. The blocked collection itself (activitypub.blocked) is recorded
-// either way.
+// the follower clean-up when the owner blocks, the inbound drop, the outbound filter, the 404 on signed GETs
+// and the Block / Undo sent for blocks made in Settings. The blocked collection itself (activitypub.blocked)
+// is recorded either way.
 const ENV = 'POD_BLOCK_ENFORCEMENT';
 const SERVICE = 'activitypub.block-enforcement';
 const INVALIDATE_EVENT = 'activitypub.block-enforcement.invalidate';
 
-// Activities a blocked actor may still deliver, so that they can take back what they sent.
-const ALWAYS_ALLOWED_TYPES = new Set(['Delete', 'Undo']);
-
-// Paths that server-wide ("instance") actors use to sign fetches. A signed GET from one of them is never
-// answered with a 404, even when its URI is in a blocked collection: a block is about one person, and these
-// actors sign on behalf of a whole server.
-const INSTANCE_ACTOR_PATHS = new Set(['/', '/actor', '/internal/fetch', '/instance/actor']);
+const AS_NAMESPACE = 'https://www.w3.org/ns/activitystreams#';
+const PUBLIC_ADDRESSES = new Set([`${AS_NAMESPACE}Public`, 'as:Public', 'Public']);
+const ACTOR_TYPES = new Set(['Application', 'Group', 'Organization', 'Person', 'Service']);
+const ADDRESS_FIELDS = ['to', 'bto', 'cc', 'bcc', 'audience'];
 
 // Characters that make a URI unusable in a SPARQL IRI (sanitizeSparqlQuery would throw on them).
 const UNSAFE_IRI_CHARS = /[\s<>"{}|\\^`]/u;
+
+const WARN_WINDOW_MS = 60 * 1000;
+const WARN_KEYS_MAX = 256;
+const warnState = new WeakMap();
 
 function isEnabled(env = process.env) {
   return env[ENV] !== 'false';
@@ -35,8 +36,16 @@ function idOf(value) {
   return null;
 }
 
+function idsOf(value) {
+  return (Array.isArray(value) ? value : [value]).map(idOf).filter(Boolean);
+}
+
+function isObject(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
 function typesOf(value) {
-  if (!value || typeof value !== 'object') return [];
+  if (!isObject(value)) return [];
   const raw = value.type || value['@type'];
   const list = Array.isArray(raw) ? raw : [raw];
   return list
@@ -58,30 +67,131 @@ function isHttpUri(value) {
   }
 }
 
-/**
- * True for activities a blocked actor may still deliver: Delete and Undo (to retract what they sent) and an
- * Update of their own actor (profile changes are stored like any other inbound activity today).
- */
-function isAlwaysAllowed(activity) {
-  if (!activity || typeof activity !== 'object') return false;
-  if (typesOf(activity).some(type => ALWAYS_ALLOWED_TYPES.has(type))) return true;
-  if (hasType(activity, 'Update')) {
-    const actorUri = idOf(activity.actor);
-    return Boolean(actorUri) && idOf(activity.object) === actorUri;
+/** The WHATWG-normalised form of an http(s) URI (lower-case host, default port dropped...), or null. */
+function normalizeUri(value) {
+  if (!isHttpUri(value)) return null;
+  try {
+    const { href } = new URL(value);
+    return isHttpUri(href) ? href : null;
+  } catch {
+    return null;
   }
-  return false;
 }
 
-function isInstanceActorUri(uri) {
+/** The URI as given and its normalised form (when they differ), both usable in a SPARQL IRI. */
+function uriVariants(value) {
+  if (!isHttpUri(value)) return [];
+  const normalized = normalizeUri(value);
+  return normalized && normalized !== value ? [value, normalized] : [value];
+}
+
+function sameUri(a, b) {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  const na = normalizeUri(a);
+  return Boolean(na) && na === normalizeUri(b);
+}
+
+function originOf(value) {
   try {
-    const parsed = new URL(uri);
-    const path = parsed.pathname.replace(/\/+$/u, '') || '/';
-    if (INSTANCE_ACTOR_PATHS.has(path)) return true;
-    // GoToSocial-style instance actor: /users/<the server's own host name>
-    return path.toLowerCase() === `/users/${parsed.hostname.toLowerCase()}`;
+    return new URL(value).origin;
   } catch {
-    return false;
+    return null;
   }
+}
+
+function sameOrigin(a, b) {
+  const oa = originOf(a);
+  return Boolean(oa) && oa !== 'null' && oa === originOf(b);
+}
+
+/**
+ * An Undo the actor may send even when blocked: it takes back something the actor itself did.
+ *  - embedded object: the undone activity's actor is the Undo's actor (or, with no actor, its id is on the
+ *    actor's server); for Undo{Accept|Reject{Follow}} the answered Follow must also have been addressed to
+ *    the Undo's actor (the one who accepted or rejected it);
+ *  - object given by id only: the id is on the actor's server.
+ */
+function isOwnUndo(activity, actorUri) {
+  const { object } = activity;
+  if (typeof object === 'string') return sameOrigin(object, actorUri);
+  if (!isObject(object)) return false;
+  const objectActor = idOf(object.actor);
+  if (objectActor) {
+    if (!sameUri(objectActor, actorUri)) return false;
+  } else {
+    const objectId = idOf(object);
+    if (!objectId || !sameOrigin(objectId, actorUri)) return false;
+  }
+  if (hasType(object, 'Accept') || hasType(object, 'Reject')) {
+    const answered = object.object;
+    if (isObject(answered) && hasType(answered, 'Follow')) {
+      const followed = idOf(answered.object);
+      if (followed && !sameUri(followed, actorUri)) return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * True for activities a blocked actor may still deliver, so that they can take back what they sent: a
+ * Delete, an Undo of their own activity (see isOwnUndo) and an Update of their own actor. Every type of the
+ * activity must be one of these: SemApps runs the handlers of every type an activity has, so
+ * {"type": ["Follow", "Undo"]} is a Follow too.
+ */
+function isAlwaysAllowed(activity) {
+  if (!isObject(activity)) return false;
+  const types = typesOf(activity);
+  const actorUri = idOf(activity.actor);
+  if (types.length === 0 || !actorUri) return false;
+  return types.every(type => {
+    if (type === 'Delete') return true;
+    if (type === 'Undo') return isOwnUndo(activity, actorUri);
+    if (type === 'Update') return sameUri(idOf(activity.object), actorUri);
+    return false;
+  });
+}
+
+function authorsOfObject(object, depth) {
+  if (Array.isArray(object)) return object.flatMap(item => authorsOfObject(item, depth));
+  if (!isObject(object)) return [];
+  const authors = [...idsOf(object.attributedTo), ...idsOf(object.actor)];
+  // The object is itself an actor (e.g. an Announce of a profile).
+  if (typesOf(object).some(type => ACTOR_TYPES.has(type))) {
+    const id = idOf(object);
+    if (id) authors.push(id);
+  }
+  if (depth > 0) authors.push(...authorsOfObject(object.object, depth - 1));
+  return authors;
+}
+
+/**
+ * Every actor whose block keeps this activity out of a recipient's Pod: the actor, and the author of an
+ * embedded object (and of the object of an embedded activity: an Announce{Create{Note}} from a relay or a
+ * group). Empty for an activity a blocked actor may always send.
+ */
+function actorsToCheck(activity) {
+  if (!isObject(activity) || isAlwaysAllowed(activity)) return [];
+  const actors = [idOf(activity.actor), ...authorsOfObject(activity.object, 1)];
+  return [...new Set(actors.filter(isHttpUri))];
+}
+
+/** The object of an Announce given by id only: its author is known once it is fetched. */
+function objectToDereference(activity) {
+  if (!isObject(activity) || !hasType(activity, 'Announce')) return null;
+  return typeof activity.object === 'string' && isHttpUri(activity.object) ? activity.object : null;
+}
+
+/** Actors the activity names directly in to / bto / cc / bcc / audience (not through a collection). */
+function explicitAddressees(activity) {
+  if (!isObject(activity)) return [];
+  const out = [];
+  for (const field of ADDRESS_FIELDS) {
+    for (const id of idsOf(activity[field])) {
+      if (!PUBLIC_ADDRESSES.has(id)) out.push(id);
+    }
+  }
+  return [...new Set(out)];
 }
 
 function errorMessage(error) {
@@ -89,70 +199,156 @@ function errorMessage(error) {
 }
 
 /**
- * Split recipients into those that get the activity and those that blocked its actor. Never throws: when the
- * check cannot run, every recipient gets the activity (fail open, so no mail is lost) and a warning is logged.
- * `caller` is a broker (or anything with call()); a broker call does not merge meta back into a parent ctx.
+ * Log a warning at most once per window for this logger and key; the next one says how many were held back.
+ * Fail-open paths call this on every failure, so a triplestore outage costs one line a minute, not one per
+ * activity.
  */
-async function splitRecipients(caller, logger, { actorUri, activity, recipients }) {
-  const list = Array.isArray(recipients) ? recipients.filter(Boolean) : [];
-  if (!isEnabled() || list.length === 0 || !actorUri || isAlwaysAllowed(activity)) {
-    return { allowed: list, blocked: [] };
+function warnThrottled(logger, key, message, data, { windowMs = WARN_WINDOW_MS, now = Date.now() } = {}) {
+  if (!logger || typeof logger.warn !== 'function') return;
+  let byKey = warnState.get(logger);
+  if (!byKey) {
+    byKey = new Map();
+    warnState.set(logger, byKey);
   }
+  const entry = byKey.get(key);
+  if (entry && now - entry.at < windowMs) {
+    entry.suppressed += 1;
+    return;
+  }
+  const suppressed = entry ? entry.suppressed : 0;
+  byKey.delete(key);
+  byKey.set(key, { at: now, suppressed: 0 });
+  if (byKey.size > WARN_KEYS_MAX) byKey.delete(byKey.keys().next().value);
+  logger.warn(message, suppressed > 0 ? { ...data, suppressedSinceLastWarning: suppressed } : data);
+}
+
+/** Run fn over items with at most `limit` in flight; results keep the order of items. */
+async function boundedMap(items, limit, fn) {
+  const results = new Array(items.length);
+  let next = 0;
+  await Promise.all(
+    Array.from({ length: Math.min(Math.max(1, limit), items.length) }, async () => {
+      while (next < items.length) {
+        const index = next;
+        next += 1;
+        // eslint-disable-next-line no-await-in-loop
+        results[index] = await fn(items[index], index);
+      }
+    })
+  );
+  return results;
+}
+
+const SYSTEM_META = { meta: { webId: 'system', dataset: undefined } };
+
+/**
+ * Split recipients into those that get the activity and those that blocked its actor (or the author of what
+ * it carries). Never throws: when the check cannot run, every recipient gets the activity (fail open, so no
+ * mail is lost) and a warning is logged (at most once a minute). `caller` is a broker (or anything with
+ * call()); a broker call does not merge meta back into a parent ctx.
+ */
+async function splitRecipients(caller, logger, { activity, recipients }) {
+  const list = Array.isArray(recipients) ? [...new Set(recipients.filter(Boolean))] : [];
+  if (!isEnabled() || list.length === 0) return { allowed: list, blocked: [] };
+  const actorUris = actorsToCheck(activity);
+  if (actorUris.length === 0) return { allowed: list, blocked: [] };
+  const objectUri = objectToDereference(activity);
   try {
     const result = await caller.call(
       `${SERVICE}.filterRecipients`,
-      { actorUri, recipients: list },
-      { meta: { webId: 'system', dataset: undefined } }
+      { actorUri: actorUris[0], actorUris, recipients: list, ...(objectUri ? { objectUri } : {}) },
+      SYSTEM_META
     );
     const blocked = new Set(Array.isArray(result?.blocked) ? result.blocked : []);
     return { allowed: list.filter(uri => !blocked.has(uri)), blocked: list.filter(uri => blocked.has(uri)) };
   } catch (error) {
-    if (logger) {
-      logger.warn('[block-enforcement] blocked-actor check failed, delivering normally', {
-        actorUri,
-        error: errorMessage(error)
-      });
-    }
+    warnThrottled(logger, 'split-recipients', '[block-enforcement] blocked-actor check failed, delivering normally', {
+      actorUri: actorUris[0],
+      error: errorMessage(error)
+    });
     return { allowed: list, blocked: [] };
   }
 }
 
 /**
- * Answer a Follow from an actor the owner blocked with a Reject (Mastodon does the same). Never throws.
+ * Drop, from the recipients of an activity by a local actor, the actors that actor blocked, unless the
+ * activity names them directly (a Block, an Undo(Follow) or a Reject sent to them; a mention). A blocked
+ * follower so never gets a followers-only or public post, even if severing the follow failed. Never throws.
+ */
+async function filterOutboundRecipients(caller, logger, { activity, recipients }) {
+  const list = Array.isArray(recipients) ? recipients : [];
+  const ownerUri = isObject(activity) ? idOf(activity.actor) : null;
+  if (!isEnabled() || list.length === 0 || !isHttpUri(ownerUri)) return list;
+  const explicit = new Set(explicitAddressees(activity));
+  const candidates = [...new Set(list.filter(uri => typeof uri === 'string' && !explicit.has(uri)))];
+  if (candidates.length === 0) return list;
+  try {
+    const result = await caller.call(`${SERVICE}.blockedByOwner`, { ownerUri, actorUris: candidates }, SYSTEM_META);
+    const blocked = new Set(Array.isArray(result?.blocked) ? result.blocked : []);
+    if (blocked.size === 0) return list;
+    if (logger && typeof logger.info === 'function') {
+      logger.info('[block-enforcement] outbound delivery skipped for actors the sender blocked', {
+        activityId: idOf(activity),
+        actorUri: ownerUri,
+        skipped: blocked.size
+      });
+    }
+    return list.filter(uri => !blocked.has(uri));
+  } catch (error) {
+    warnThrottled(logger, 'outbound-recipients', '[block-enforcement] outbound blocked-actor filter failed', {
+      actorUri: ownerUri,
+      error: errorMessage(error)
+    });
+    return list;
+  }
+}
+
+/**
+ * Answer a Follow of one of the owners from an actor that owner blocked with a Reject (Mastodon does the
+ * same). Only a Follow whose object is that owner. Never throws.
  */
 async function rejectFollows(caller, logger, { activity, ownerUris }) {
   if (!hasType(activity, 'Follow')) return;
+  const followed = idOf(activity.object);
   for (const ownerUri of ownerUris) {
+    if (!sameUri(followed, ownerUri)) continue;
     try {
-      await caller.call(
-        `${SERVICE}.rejectFollow`,
-        { ownerUri, activity },
-        { meta: { webId: 'system', dataset: undefined } }
-      );
+      // eslint-disable-next-line no-await-in-loop
+      await caller.call(`${SERVICE}.rejectFollow`, { ownerUri, activity }, SYSTEM_META);
     } catch (error) {
-      if (logger) {
-        logger.warn('[block-enforcement] could not reject a Follow from a blocked actor', {
-          ownerUri,
-          followerUri: idOf(activity.actor),
-          error: errorMessage(error)
-        });
-      }
+      warnThrottled(logger, 'reject-follow', '[block-enforcement] could not reject a Follow from a blocked actor', {
+        ownerUri,
+        followerUri: idOf(activity.actor),
+        error: errorMessage(error)
+      });
     }
   }
 }
 
 module.exports = {
+  ACTOR_TYPES,
   ENV,
   SERVICE,
   INVALIDATE_EVENT,
+  actorsToCheck,
+  boundedMap,
   errorMessage,
+  explicitAddressees,
+  filterOutboundRecipients,
   hasType,
   idOf,
+  idsOf,
   isAlwaysAllowed,
   isEnabled,
   isHttpUri,
-  isInstanceActorUri,
+  isOwnUndo,
+  normalizeUri,
+  objectToDereference,
   rejectFollows,
+  sameOrigin,
+  sameUri,
   splitRecipients,
-  typesOf
+  typesOf,
+  uriVariants,
+  warnThrottled
 };

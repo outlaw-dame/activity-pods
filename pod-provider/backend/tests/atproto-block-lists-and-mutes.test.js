@@ -120,6 +120,7 @@ describe('Settings block lists (atproto-list entries)', () => {
       }
     };
     await userSettings.actions.create.call(service, ctx);
+    await service.flushBlockSyncs();
 
     expect(calls(ctx, 'atproto.block-enforcement.subscribeListFromSettings')).toEqual([
       { ownerUri: ALICE, list: 'https://bsky.app/profile/lister.example.com/lists/3kmod' }
@@ -169,6 +170,7 @@ describe('Settings block lists (atproto-list entries)', () => {
     });
     single.ctx.params = { resourceUri: `${ALICE}/data/blocks-0` };
     await userSettings.actions.remove.call(single.service, single.ctx);
+    await single.service.flushBlockSyncs();
     expect(calls(single.ctx, 'atproto.block-enforcement.unsubscribeListFromSettings')).toEqual([
       { ownerUri: ALICE, list: LIST }
     ]);
@@ -176,6 +178,7 @@ describe('Settings block lists (atproto-list entries)', () => {
     const twice = createPod({ containers: { blocks: [entry, entry] } });
     twice.ctx.params = { resourceUri: `${ALICE}/data/blocks-0` };
     await userSettings.actions.remove.call(twice.service, twice.ctx);
+    await twice.service.flushBlockSyncs();
     expect(calls(twice.ctx, 'atproto.block-enforcement.unsubscribeListFromSettings')).toEqual([]);
   });
 
@@ -301,6 +304,7 @@ describe('labelers and ATProto preferences, both ways', () => {
       }
     };
     await userSettings.actions.create.call(service, ctx);
+    await service.flushBlockSyncs();
     expect(calls(ctx, 'atproto.block-enforcement.setLabelers')).toEqual([{ ownerUri: ALICE, labelers: [LABELER] }]);
   });
 

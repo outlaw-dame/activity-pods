@@ -87,6 +87,8 @@ describe('ATProto entries in the Settings blocks list', () => {
 
     await userSettings.actions.create.call(service, ctx);
 
+    await service.flushBlockSyncs();
+
     expect(pod.entries).toEqual([
       expect.objectContaining({
         subjectCanonicalId: '@mallory.example.com',
@@ -108,6 +110,7 @@ describe('ATProto entries in the Settings blocks list', () => {
     const byDid = createPod();
     byDid.ctx.params = { container: 'blocks', data: { subjectCanonicalId: MALLORY_DID, subjectProtocol: 'atproto' } };
     await userSettings.actions.create.call(byDid.service, byDid.ctx);
+    await byDid.service.flushBlockSyncs();
     expect(calls(byDid.ctx, 'atproto.block-enforcement.describeSubject')).toEqual([]);
     expect(byDid.pod.entries[0].subjectDid).toBe(MALLORY_DID);
 
@@ -126,6 +129,7 @@ describe('ATProto entries in the Settings blocks list', () => {
       data: { subjectCanonicalId: 'nobody.example.com', subjectProtocol: 'atproto' }
     };
     await expect(userSettings.actions.create.call(unresolved.service, unresolved.ctx)).resolves.toBeDefined();
+    await unresolved.service.flushBlockSyncs();
     expect(unresolved.pod.entries).toHaveLength(1);
     expect(unresolved.pod.entries[0].subjectDid).toBeUndefined();
     expect(unresolved.service.logger.warn).toHaveBeenCalled();
@@ -144,6 +148,7 @@ describe('ATProto entries in the Settings blocks list', () => {
     });
     single.ctx.params = { resourceUri: `${ALICE}/data/block-0` };
     await userSettings.actions.remove.call(single.service, single.ctx);
+    await single.service.flushBlockSyncs();
     expect(calls(single.ctx, 'atproto.block-enforcement.unblockFromSettings')).toEqual([
       [
         'atproto.block-enforcement.unblockFromSettings',
@@ -164,6 +169,7 @@ describe('ATProto entries in the Settings blocks list', () => {
     });
     twice.ctx.params = { resourceUri: `${ALICE}/data/block-0` };
     await userSettings.actions.remove.call(twice.service, twice.ctx);
+    await twice.service.flushBlockSyncs();
     expect(calls(twice.ctx, 'atproto.block-enforcement.unblockFromSettings')).toEqual([]);
   });
 
@@ -175,6 +181,7 @@ describe('ATProto entries in the Settings blocks list', () => {
       data: { subjectCanonicalId: 'mallory.example.com', subjectProtocol: 'atproto' }
     };
     await userSettings.actions.create.call(service, ctx);
+    await service.flushBlockSyncs();
     expect(calls(ctx, 'atproto.block-enforcement.describeSubject')).toEqual([]);
     expect(calls(ctx, 'atproto.block-enforcement.findLinkedSubject')).toEqual([]);
   });
@@ -195,6 +202,8 @@ describe('one block, both accounts', () => {
     ctx.params = { container: 'blocks', data: { subjectCanonicalId: MALLORY_ACTOR, subjectProtocol: 'ap' } };
 
     await userSettings.actions.create.call(service, ctx);
+
+    await service.flushBlockSyncs();
 
     expect(ctx.call).toHaveBeenCalledWith('atproto.block-enforcement.findLinkedSubject', {
       subjectCanonicalId: MALLORY_ACTOR,
@@ -233,11 +242,14 @@ describe('one block, both accounts', () => {
 
     await userSettings.actions.remove.call(service, ctx);
 
+    await service.flushBlockSyncs();
+
     expect(calls(ctx, 'atproto.block-enforcement.unblockFromSettings')).toHaveLength(1);
     expect(calls(ctx, 'activitypub.block-enforcement.unblockFromSettings')).toEqual([
       [
         'activitypub.block-enforcement.unblockFromSettings',
-        { ownerUri: ALICE, subjectCanonicalId: MALLORY_ACTOR, subjectProtocol: 'ap' }
+        // The link check verified the actor: its id goes with the Undo (no second resolution).
+        { ownerUri: ALICE, subjectCanonicalId: MALLORY_ACTOR, subjectProtocol: 'ap', subjectActorUri: MALLORY_ACTOR }
       ]
     ]);
     expect(pod.entries).toEqual([]);
@@ -247,6 +259,7 @@ describe('one block, both accounts', () => {
     const { pod, service, ctx } = createPod();
     ctx.params = { container: 'blocks', data: { subjectCanonicalId: MALLORY_ACTOR, subjectProtocol: 'ap' } };
     await userSettings.actions.create.call(service, ctx);
+    await service.flushBlockSyncs();
     expect(calls(ctx, 'atproto.block-enforcement.blockFromSettings')).toEqual([]);
     expect(pod.entries).toHaveLength(1);
   });
@@ -335,6 +348,308 @@ describe('the Settings list follows the repo', () => {
     expect(ctx.call).toHaveBeenCalledWith('atproto.block-enforcement.listRepoListBlocks', { ownerUri: ALICE });
     expect(service.syncAtprotoLabelersIntoTrustSources).toHaveBeenCalledWith(ctx, ALICE, []);
     expect(service.fetchAtprotoModerationState).not.toHaveBeenCalled();
+  });
+});
+
+describe('one implementation for both protocols: subject keys and "still listed"', () => {
+  const LIST = 'at://did:plc:lister/app.bsky.graph.list/3kmod';
+
+  test('blockSubjectKeys: ActivityPub actor and typed subject, ATProto DID and handle, a list by its URI', () => {
+    const { service } = createPod();
+    expect([
+      ...service.blockSubjectKeys({
+        subjectCanonicalId: '@Mallory@social.example',
+        subjectProtocol: 'ap',
+        subjectActorUri: MALLORY_ACTOR
+      })
+    ]).toEqual([`ap:actor:${MALLORY_ACTOR}`, 'ap:subject:@mallory@social.example']);
+    expect([
+      ...service.blockSubjectKeys({
+        subjectCanonicalId: '@Mallory.Example.com',
+        subjectProtocol: 'atproto',
+        subjectDid: MALLORY_DID
+      })
+    ]).toEqual([`atproto:did:${MALLORY_DID}`, 'atproto:subject:mallory.example.com']);
+    expect([...service.blockSubjectKeys({ subjectCanonicalId: `at://${MALLORY_DID}`, subjectProtocol: 'at' })]).toEqual(
+      [`atproto:did:${MALLORY_DID}`]
+    );
+    expect([...service.blockSubjectKeys({ subjectCanonicalId: LIST, subjectProtocol: 'atproto-list' })]).toEqual([
+      `atproto-list:${LIST}`
+    ]);
+    expect([...service.blockSubjectKeys({ subjectCanonicalId: 'x', subjectProtocol: 'nostr' })]).toEqual([]);
+  });
+
+  test('isBlockSubjectStillListed answers for ActivityPub and ATProto subjects alike', async () => {
+    const entries = [
+      // ActivityPub, typed as a handle, resolved to the actor.
+      {
+        '@id': `${ALICE}/data/a`,
+        subjectCanonicalId: '@mallory@social.example',
+        subjectProtocol: 'ap',
+        subjectActorUri: MALLORY_ACTOR
+      },
+      // ATProto, typed as a DID (protocol alias "at").
+      { '@id': `${ALICE}/data/b`, subjectCanonicalId: `at://${MALLORY_DID}`, subjectProtocol: 'at' },
+      // A block list.
+      { '@id': `${ALICE}/data/c`, subjectCanonicalId: LIST, subjectProtocol: 'atproto-list' }
+    ];
+    const { service, ctx } = createPod({ entries });
+    service.listByContainer = jest.fn(async () => entries);
+
+    // ActivityPub: the actor URI as typed, or the resolved actor.
+    expect(
+      await service.isBlockSubjectStillListed(ctx, ALICE, {
+        subjectCanonicalId: MALLORY_ACTOR,
+        subjectProtocol: 'activitypub'
+      })
+    ).toBe(true);
+    // ATProto: a handle entry that was resolved to the same DID.
+    expect(
+      await service.isBlockSubjectStillListed(ctx, ALICE, {
+        subjectCanonicalId: 'mallory.example.com',
+        subjectProtocol: 'atproto',
+        subjectDid: MALLORY_DID
+      })
+    ).toBe(true);
+    // A list.
+    expect(
+      await service.isBlockSubjectStillListed(ctx, ALICE, { subjectCanonicalId: LIST, subjectProtocol: 'atproto-list' })
+    ).toBe(true);
+    // Never across protocols, and the removed entry itself does not count.
+    expect(
+      await service.isBlockSubjectStillListed(ctx, ALICE, { subjectCanonicalId: MALLORY_DID, subjectProtocol: 'ap' })
+    ).toBe(false);
+    expect(await service.isBlockSubjectStillListed(ctx, ALICE, entries[1])).toBe(false);
+    // The Settings list is read as is (no AppView mirror run on the way).
+    expect(service.listByContainer).toHaveBeenCalledWith(ctx, ALICE, 'blocks', { skipAtprotoMirror: true });
+  });
+
+  test('an app’s settings-only entry never keeps a block listed, on either protocol', async () => {
+    const entries = [
+      { subjectCanonicalId: MALLORY_ACTOR, subjectProtocol: 'ap', enforcement: 'settings-only' },
+      { subjectCanonicalId: MALLORY_DID, subjectProtocol: 'atproto', enforcement: 'settings-only' },
+      { subjectCanonicalId: LIST, subjectProtocol: 'atproto-list', enforcement: 'settings-only' }
+    ];
+    const { service, ctx } = createPod();
+    service.listByContainer = jest.fn(async () => entries);
+    for (const entry of entries) {
+      // eslint-disable-next-line no-await-in-loop
+      expect(await service.isBlockSubjectStillListed(ctx, ALICE, { ...entry, enforcement: undefined })).toBe(false);
+    }
+  });
+
+  test('an ATProto record write runs after the answer, and an unblock never overtakes its block', async () => {
+    const order = [];
+    let release;
+    const { pod, service, ctx } = createPod({
+      answers: {
+        'atproto.block-enforcement.describeSubject': () =>
+          new Promise(resolve => {
+            release = () => resolve({ did: MALLORY_DID });
+          }),
+        'atproto.block-enforcement.blockFromSettings': () => {
+          order.push('block');
+          return { written: true, subjectDid: MALLORY_DID };
+        },
+        'atproto.block-enforcement.unblockFromSettings': () => {
+          order.push('unblock');
+          return { deleted: 1 };
+        }
+      }
+    });
+    ctx.params = {
+      container: 'blocks',
+      data: { subjectCanonicalId: 'mallory.example.com', subjectProtocol: 'atproto' }
+    };
+    // Answered while the handle is still being resolved.
+    const answer = await userSettings.actions.create.call(service, ctx);
+    expect(answer.data).toMatchObject({ subjectCanonicalId: 'mallory.example.com' });
+    expect(order).toEqual([]);
+
+    // (This in-memory container drops the type on write; the real one keeps it.)
+    pod.entries[0].type = 'apods:Block';
+    ctx.params = { resourceUri: answer.data['@id'] };
+    await userSettings.actions.remove.call(service, ctx);
+    await new Promise(resolve => setImmediate(resolve));
+    expect(order).toEqual([]);
+    release();
+    await service.flushBlockSyncs();
+    expect(order).toEqual(['block', 'unblock']);
+  });
+});
+
+describe('a block an app adds (settings-only) writes no ATProto record', () => {
+  const LIST = 'at://did:plc:lister/app.bsky.graph.list/3kmod';
+
+  test('an app’s ATProto account block: no lookup, no record, no link; removing it deletes no record', async () => {
+    const { pod, service, ctx } = createPod();
+    ctx.params = {
+      container: 'blocks',
+      data: { subjectCanonicalId: 'mallory.example.com', subjectProtocol: 'atproto', enforcement: 'settings-only' }
+    };
+    await userSettings.actions.create.call(service, ctx);
+    await service.flushBlockSyncs();
+    expect(pod.entries).toEqual([expect.objectContaining({ enforcement: 'settings-only' })]);
+
+    ctx.params = { resourceUri: pod.entries[0]['@id'] };
+    await userSettings.actions.remove.call(service, ctx);
+    await service.flushBlockSyncs();
+
+    expect(pod.entries).toEqual([]);
+    expect(calls(ctx, 'atproto.')).toEqual([]);
+    expect(calls(ctx, 'activitypub.')).toEqual([]);
+  });
+
+  test('an app’s block list: no listblock record is written, and removing it deletes none', async () => {
+    const { pod, service, ctx } = createPod();
+    ctx.params = {
+      container: 'blocks',
+      data: { subjectCanonicalId: LIST, subjectProtocol: 'atproto-list', enforcement: 'settings-only' }
+    };
+    await userSettings.actions.create.call(service, ctx);
+    await service.flushBlockSyncs();
+    expect(pod.entries).toEqual([
+      expect.objectContaining({
+        subjectCanonicalId: LIST,
+        subjectProtocol: 'atproto-list',
+        enforcement: 'settings-only'
+      })
+    ]);
+
+    ctx.params = { resourceUri: pod.entries[0]['@id'] };
+    await userSettings.actions.remove.call(service, ctx);
+    await service.flushBlockSyncs();
+
+    expect(calls(ctx, 'atproto.')).toEqual([]);
+  });
+
+  test('createAppModerationBlock marks an app’s ATProto block settings-only', async () => {
+    const service = {
+      ...userSettings.methods,
+      requireDelegatedModerationAccess: jest
+        .fn()
+        .mockResolvedValue({ ownerWebId: ALICE, clientId: 'https://app.example/client' })
+    };
+    const ctx = {
+      meta: {},
+      params: { data: { subjectCanonicalId: MALLORY_DID, subjectProtocol: 'atproto' } },
+      call: jest.fn().mockResolvedValue({ data: {} })
+    };
+    await userSettings.actions.createAppModerationBlock.call(service, ctx);
+    expect(ctx.call).toHaveBeenCalledWith(
+      'user-settings-api.create',
+      {
+        container: 'blocks',
+        data: { subjectCanonicalId: MALLORY_DID, subjectProtocol: 'atproto', enforcement: 'settings-only' }
+      },
+      { meta: { webId: ALICE } }
+    );
+  });
+
+  test('the repo sync neither writes records for settings-only entries nor removes them with a record', async () => {
+    const { pod, service, ctx } = createPod({
+      entries: [
+        {
+          subjectCanonicalId: 'did:plc:app',
+          subjectProtocol: 'atproto',
+          enforcement: 'settings-only',
+          createdAt: '2026-12-01T00:00:00.000Z'
+        },
+        {
+          subjectCanonicalId: LIST,
+          subjectProtocol: 'atproto-list',
+          enforcement: 'settings-only',
+          createdAt: '2026-12-01T00:00:00.000Z'
+        }
+      ],
+      answers: {
+        'atproto.block-enforcement.listRepoBlocks': {
+          blocks: [],
+          removed: [{ subjectDid: 'did:plc:app', deletedAt: '2026-12-02T00:00:00.000Z' }]
+        },
+        'atproto.block-enforcement.listRepoListBlocks': {
+          lists: [],
+          removed: [{ listUri: LIST, deletedAt: '2026-12-02T00:00:00.000Z' }]
+        }
+      }
+    });
+
+    expect(await service.reconcileRepoBlocks(ctx, ALICE)).toMatchObject({ created: 0, deleted: 0, rewritten: 0 });
+    expect(await service.reconcileRepoListBlocks(ctx, ALICE)).toMatchObject({ created: 0, deleted: 0, rewritten: 0 });
+    expect(
+      await userSettings.actions.applyRepoBlockChange.handler.call(service, {
+        ...ctx,
+        params: { webId: ALICE, did: 'did:plc:app', change: 'deleted' }
+      })
+    ).toEqual({ created: 0, deleted: 0 });
+    expect(pod.entries).toHaveLength(2);
+    expect(calls(ctx, 'atproto.block-enforcement.blockFromSettings')).toEqual([]);
+    expect(calls(ctx, 'atproto.block-enforcement.subscribeListFromSettings')).toEqual([]);
+  });
+
+  test('removing the owner’s entry deletes the record even while an app’s settings-only entry names the DID', async () => {
+    const { service, ctx } = createPod({
+      entries: [
+        { type: 'apods:Block', subjectCanonicalId: MALLORY_DID, subjectProtocol: 'atproto', subjectDid: MALLORY_DID },
+        {
+          type: 'apods:Block',
+          subjectCanonicalId: MALLORY_DID,
+          subjectProtocol: 'atproto',
+          enforcement: 'settings-only'
+        }
+      ]
+    });
+    ctx.params = { resourceUri: `${ALICE}/data/block-0` };
+    await userSettings.actions.remove.call(service, ctx);
+    await service.flushBlockSyncs();
+    expect(calls(ctx, 'atproto.block-enforcement.unblockFromSettings')).toHaveLength(1);
+  });
+});
+
+describe('the DID of an ATProto block is set by the server and immutable', () => {
+  test('a subjectDid in the request is ignored; a DID subject is its own subjectDid', async () => {
+    const { pod, service, ctx } = createPod({
+      answers: { 'atproto.block-enforcement.describeSubject': { did: MALLORY_DID } }
+    });
+    ctx.params = {
+      container: 'blocks',
+      data: { subjectCanonicalId: 'mallory.example.com', subjectProtocol: 'atproto', subjectDid: 'did:plc:someoneelse' }
+    };
+    await userSettings.actions.create.call(service, ctx);
+    const [, posted] = ctx.call.mock.calls.find(([action]) => action === 'ldp.container.post');
+    expect(posted.resource.subjectDid).toBeUndefined();
+    await service.flushBlockSyncs();
+    expect(pod.entries[0].subjectDid).toBe(MALLORY_DID);
+    expect(calls(ctx, 'atproto.block-enforcement.blockFromSettings')[0][1].subjectCanonicalId).toBe(MALLORY_DID);
+
+    const byDid = createPod();
+    byDid.ctx.params = {
+      container: 'blocks',
+      data: { subjectCanonicalId: `at://${MALLORY_DID}`, subjectProtocol: 'atproto', subjectDid: 'did:plc:someoneelse' }
+    };
+    await userSettings.actions.create.call(byDid.service, byDid.ctx);
+    await byDid.service.flushBlockSyncs();
+    expect(byDid.pod.entries[0].subjectDid).toBe(MALLORY_DID);
+  });
+
+  test('subjectDid cannot be changed in place', async () => {
+    const { service, ctx } = createPod({
+      entries: [
+        {
+          type: 'apods:Block',
+          subjectCanonicalId: 'mallory.example.com',
+          subjectProtocol: 'atproto',
+          subjectDid: MALLORY_DID
+        }
+      ]
+    });
+    service.containerForResource = () => 'blocks';
+    ctx.params = { resourceUri: `${ALICE}/data/block-0`, data: { subjectDid: 'did:plc:someoneelse' } };
+    await expect(userSettings.actions.update.call(service, ctx)).rejects.toThrow('subjectDid is immutable');
+
+    // Unchanged values, and other fields, are accepted.
+    ctx.params = { resourceUri: `${ALICE}/data/block-0`, data: { subjectDid: MALLORY_DID, name: 'Mallory' } };
+    await expect(userSettings.actions.update.call(service, ctx)).resolves.toBeDefined();
   });
 });
 

@@ -81,6 +81,9 @@ const validCredentials = {
   iat: Math.floor(Date.now()/1000), exp: Math.floor(Date.now()/1000) + 600
 };
 let failOidc = false, failGrant = false, forgedLocation = false;
+// When set, the next repository projection update (issued by the adapter
+// only AFTER its active-consent read) is held until the proof releases it.
+let holdProjection = null;
 const actions = [];
 async function call(name, params) {
   actions.push(name);
@@ -152,6 +155,13 @@ async function call(name, params) {
       repoRev: val(rows[0], 'rev'),
       repoProjectionFence: val(rows[0], 'fence')
     };
+  }
+  if (name === 'triplestore.update' && holdProjection &&
+      params.query.includes('apods:repoRootCid')) {
+    const hold = holdProjection;
+    holdProjection = null;
+    hold.reached();
+    await hold.release;
   }
   if (name === 'triplestore.query' || name === 'triplestore.update') {
     assert.equal(params.webId, 'system');
@@ -389,16 +399,39 @@ async function prepare() {
   assert.equal(val(afterWrongParent[0], 'rev'), successorRev);
   assert.equal(val(afterWrongParent[0], 'fence'), '9');
 
-  // Two independent async request sequences race a live Jena permission
-  // revocation and a stale projection. Either could acquire the Jena writer
-  // first, but the FINAL state must always be denied, never false-ready.
-  const contested = await Promise.allSettled([
-    adapter.project({ ...projectScope, ...base, rootCid, rev, projectionFence: '2', oidcToken,
-      ticket: ticket('project', '1', { projectionFence: '2' }) }),
-    adapter.revoke({ ...base, ticket: ticket('revoke') })
-  ]);
-  assert.equal(contested[1].status, 'fulfilled', 'Revocation must durably win eventual access state');
-  assert.equal(contested[1].value.epoch, '2');
+  // Race revocation against a projection that COULD mutate RDF: a valid
+  // successor of the current head (exact parent, newer rev, fence 10 > 9),
+  // so the fence and parent CAS would both accept it. It is paused after its
+  // active-consent read; revocation commits; then the pending update runs.
+  // Only the consent guard in the same RDF transaction can stop it.
+  const racedScope = {
+    generation: 3, previousRootCid: successorRootCid, previousRev: successorRev,
+    rootCid: 'bafyre' + 'e'.repeat(53), rev: '2222222222225', projectionFence: '10'
+  };
+  let releaseRaced;
+  const racedReached = new Promise(resolve => {
+    holdProjection = {
+      reached: resolve,
+      release: new Promise(done => { releaseRaced = done; })
+    };
+  });
+  const raced = adapter.project({ ...base, ...racedScope, oidcToken,
+    ticket: ticket('project', '1', racedScope) });
+  await racedReached;
+  const revoked = await adapter.revoke({ ...base, ticket: ticket('revoke') });
+  assert.equal(revoked.epoch, '2', 'Revocation must commit while the projection is pending');
+  releaseRaced();
+  // The update reached Jena (read-back, not a pre-check, rejects it) but
+  // wrote nothing: the head is still the pre-race successor at fence 9.
+  await assert.rejects(raced, e => e.code === 'POD_PROJECTION_READBACK_MISMATCH');
+  assert.equal(holdProjection, null, 'The raced projection update was actually issued');
+  const afterRace = await sparql('query',
+    prefix + 'SELECT ?root ?rev ?fence WHERE { ' + iri(subjectUri) +
+    ' apods:repoRootCid ?root ; apods:repoRev ?rev ; apods:repoProjectionFence ?fence . }');
+  assert.equal(afterRace.length, 1, 'Revoked consent let a projection write RDF');
+  assert.equal(val(afterRace[0], 'root'), successorRootCid);
+  assert.equal(val(afterRace[0], 'rev'), successorRev);
+  assert.equal(val(afterRace[0], 'fence'), '9');
   // Even a newly claimed PostgreSQL fence cannot pass a revoked SAI
   // predicate in the same protected RDF transaction.
   await execFileAsync(process.execPath, [childFile, 'write', '9'], {

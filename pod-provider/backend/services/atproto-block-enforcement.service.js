@@ -43,7 +43,6 @@ const {
   protocolFamily
 } = require('../lib/atproto-block-enforcement');
 
-const ACCOUNT_HANDLE_RE = /^@?([^@\s/]+)@([^@\s/]+\.[^@\s/]+)$/u;
 const DEFAULT_CACHE_TTL_MS = 60 * 1000;
 const DEFAULT_LINK_CACHE_TTL_MS = 10 * 60 * 1000;
 const CACHE_MAX_OWNERS = 5000;
@@ -231,6 +230,8 @@ module.exports = {
       params: {
         subjectCanonicalId: { type: 'string', min: 1 },
         subjectProtocol: { type: 'string', min: 1 },
+        // ActivityPub: the actor the subject was already resolved to (a Settings entry's subjectActorUri).
+        subjectActorUri: { type: 'string', optional: true },
         fresh: { type: 'boolean', optional: true }
       },
       async handler(ctx) {
@@ -441,7 +442,10 @@ module.exports = {
       await ctx.broadcast(INVALIDATE_EVENT, { ownerUri });
     },
 
-    /** Is there an ATProto entry for this DID in the owner's Settings "blocks" list? One ASK in the owner's pod. */
+    /**
+     * Is there an ATProto entry for this DID in the owner's Settings "blocks" list? One ASK in the owner's pod.
+     * An app's settings-only entry does not count: as on ActivityPub, it is recorded in Settings only.
+     */
     async settingsListsDid(ctx, ownerUri, did) {
       const base = new URL(ownerUri);
       base.hash = '';
@@ -456,6 +460,10 @@ module.exports = {
             FILTER(STRSTARTS(STR(?entry), "${dataContainer}"))
             FILTER(LCASE(STR(?protocol)) IN ("atproto", "at"))
             FILTER(STR(?subject) = "${did}" || STR(?subject) = "at://${did}")
+            FILTER NOT EXISTS {
+              ?entry apods:enforcement ?enforcement .
+              FILTER(STR(?enforcement) = "settings-only")
+            }
           }
         `,
         accept: MIME_TYPES.JSON,
@@ -551,13 +559,24 @@ module.exports = {
 
     // ------------------------------------------------------------------------------------------------ linking
 
+    /**
+     * The actor an ActivityPub subject (user@host handle or URI) names, through the resolver block enforcement
+     * uses for Settings (activitypub.block-enforcement.resolveSubject: https only, every hop checked against
+     * private addresses, one deadline). A URI that could not be read is kept as typed: the link check reads the
+     * actor document again and links nothing unless it is that actor.
+     */
     async resolveActorUri(ctx, subject) {
       const value = String(subject || '').trim();
-      if (isHttpUri(value)) return value;
-      const handle = ACCOUNT_HANDLE_RE.exec(value);
-      if (!handle) return null;
-      const resolved = await ctx.call('webfinger.getRemoteUri', { account: `${handle[1]}@${handle[2]}` });
-      return isHttpUri(resolved) ? resolved : null;
+      if (!value) return null;
+      try {
+        const resolved = await ctx.call('activitypub.block-enforcement.resolveSubject', { subject: value });
+        if (resolved && isHttpUri(resolved.actorUri)) return resolved.actorUri;
+      } catch (error) {
+        this.logger.warn('[atproto-block-enforcement] could not resolve an ActivityPub subject for a link check', {
+          error: errorMessage(error)
+        });
+      }
+      return null;
     },
 
     async fetchActor(ctx, actorUri) {
@@ -603,7 +622,7 @@ module.exports = {
      * alsoKnownAs must list at://<did> AND the DID document's alsoKnownAs must list the actor URL. A one-sided
      * claim never links (anyone can claim to be someone else). Cached; `fresh` checks again.
      */
-    async findLinkedSubject(ctx, { subjectCanonicalId, subjectProtocol, fresh = false }) {
+    async findLinkedSubject(ctx, { subjectCanonicalId, subjectProtocol, subjectActorUri, fresh = false }) {
       if (!isEnabled()) return null;
       const family = protocolFamily(subjectProtocol);
       if (!family) return null;
@@ -617,7 +636,7 @@ module.exports = {
 
       let link = null;
       if (family === 'ap') {
-        const actorUri = await this.resolveActorUri(ctx, subject);
+        const actorUri = isHttpUri(subjectActorUri) ? subjectActorUri : await this.resolveActorUri(ctx, subject);
         const actor = actorUri ? await this.fetchActor(ctx, actorUri) : null;
         if (actor && idOf(actor) === actorUri) {
           const dids = toStringList(actor.alsoKnownAs)

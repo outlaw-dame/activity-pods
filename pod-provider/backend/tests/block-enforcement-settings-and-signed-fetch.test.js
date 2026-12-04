@@ -31,13 +31,18 @@ function createService(overrides = {}) {
 }
 
 function createCtx({ params, entry, blockSync } = {}) {
+  let stored = null;
   return {
     meta: { webId: ALICE },
     params,
     call: jest.fn(async (action, callParams) => {
-      if (action === 'ldp.container.post') return ENTRY_URI;
-      if (action === 'ldp.resource.get') return entry || { id: ENTRY_URI, ...callParams };
+      if (action === 'ldp.container.post') {
+        stored = callParams.resource;
+        return ENTRY_URI;
+      }
+      if (action === 'ldp.resource.get') return entry || { id: ENTRY_URI, ...stored };
       if (action === 'ldp.resource.delete') return undefined;
+      if (action === 'ldp.resource.put') return undefined;
       if (action.startsWith('activitypub.block-enforcement.')) {
         if (blockSync) return blockSync(action, callParams);
         return { sent: true };
@@ -55,20 +60,65 @@ function blockSyncCalls(ctx) {
 }
 
 describe('dashboard blocks list and the outbox', () => {
-  test('creating an ActivityPub block entry asks for the Block once', async () => {
+  test('creating an ActivityPub block entry answers at once; the Block is asked for after, once', async () => {
     const service = createService();
+    let release;
     const ctx = createCtx({
-      params: { container: 'blocks', data: { subjectCanonicalId: MALLORY, subjectProtocol: 'ap' } }
+      params: { container: 'blocks', data: { subjectCanonicalId: MALLORY, subjectProtocol: 'ap' } },
+      blockSync: () =>
+        new Promise(resolve => {
+          release = () => resolve({ sent: true, actorUri: MALLORY });
+        })
     });
 
-    await userSettings.actions.create.call(service, ctx);
-
+    // The request does not wait for WebFinger or the outbox.
+    await expect(userSettings.actions.create.call(service, ctx)).resolves.toMatchObject({ data: { id: ENTRY_URI } });
+    await new Promise(resolve => setImmediate(resolve));
     expect(blockSyncCalls(ctx)).toEqual([
       [
         'activitypub.block-enforcement.blockFromSettings',
         { ownerUri: ALICE, subjectCanonicalId: MALLORY, subjectProtocol: 'ap' }
       ]
     ]);
+    release();
+    await service.flushBlockSyncs();
+  });
+
+  test('the resolved actor is stored on the entry (subjectActorUri), once', async () => {
+    const service = createService();
+    const ctx = createCtx({
+      params: { container: 'blocks', data: { subjectCanonicalId: '@mallory@evil.example', subjectProtocol: 'ap' } },
+      blockSync: async () => ({ sent: true, actorUri: MALLORY })
+    });
+
+    await userSettings.actions.create.call(service, ctx);
+    await service.flushBlockSyncs();
+
+    const puts = ctx.call.mock.calls.filter(([action]) => action === 'ldp.resource.put');
+    expect(puts).toHaveLength(1);
+    expect(puts[0][1]).toMatchObject({
+      resourceUri: ENTRY_URI,
+      resource: expect.objectContaining({ subjectCanonicalId: '@mallory@evil.example', subjectActorUri: MALLORY })
+    });
+  });
+
+  test('a subjectActorUri in the request is ignored (the server sets it)', async () => {
+    const service = createService();
+    const ctx = createCtx({
+      params: {
+        container: 'blocks',
+        data: {
+          subjectCanonicalId: MALLORY,
+          subjectProtocol: 'ap',
+          subjectActorUri: 'https://good.example/users/carol'
+        }
+      }
+    });
+    await userSettings.actions.create.call(service, ctx);
+    await service.flushBlockSyncs();
+    const [, posted] = ctx.call.mock.calls.find(([action]) => action === 'ldp.container.post');
+    expect(posted.resource.subjectActorUri).toBeUndefined();
+    expect(blockSyncCalls(ctx)[0][1]).not.toHaveProperty('subjectActorUri');
   });
 
   test('an ATProto block entry, and other containers, send no ActivityPub Block', async () => {
@@ -81,6 +131,7 @@ describe('dashboard blocks list and the outbox', () => {
       params: { container: 'mutes', data: { subjectCanonicalId: MALLORY, subjectProtocol: 'ap' } }
     });
     await userSettings.actions.create.call(service, mute);
+    await service.flushBlockSyncs();
 
     expect(blockSyncCalls(atproto)).toEqual([]);
     expect(blockSyncCalls(mute)).toEqual([]);
@@ -105,21 +156,20 @@ describe('dashboard blocks list and the outbox', () => {
     await expect(userSettings.actions.create.call(service, ctx)).resolves.toMatchObject({
       data: { id: ENTRY_URI }
     });
+    await service.flushBlockSyncs();
     expect(service.logger.warn).toHaveBeenCalled();
   });
 
-  test('app-moderation blocks use the same container and so the same path', async () => {
+  test('the owner’s own session (no app) adds blocks that take effect', async () => {
     const service = createService({
-      requireDelegatedModerationAccess: jest.fn().mockResolvedValue({ ownerWebId: ALICE })
+      requireDelegatedModerationAccess: jest.fn().mockResolvedValue({ ownerWebId: ALICE, clientId: null })
     });
     const ctx = {
       meta: {},
       params: { data: { subjectCanonicalId: MALLORY, subjectProtocol: 'ap' } },
       call: jest.fn().mockResolvedValue({ data: {} })
     };
-
     await userSettings.actions.createAppModerationBlock.call(service, ctx);
-
     expect(ctx.call).toHaveBeenCalledWith(
       'user-settings-api.create',
       { container: 'blocks', data: { subjectCanonicalId: MALLORY, subjectProtocol: 'ap' } },
@@ -127,37 +177,155 @@ describe('dashboard blocks list and the outbox', () => {
     );
   });
 
-  test('deleting an ActivityPub block entry asks for the Undo', async () => {
+  test('a block an app adds is recorded in Settings only: no Block, no Undo', async () => {
+    const service = createService({
+      requireDelegatedModerationAccess: jest
+        .fn()
+        .mockResolvedValue({ ownerWebId: ALICE, clientId: 'https://app.example/client' })
+    });
+    const ctx = {
+      meta: {},
+      params: { data: { subjectCanonicalId: MALLORY, subjectProtocol: 'ap', enforcement: 'pod' } },
+      call: jest.fn().mockResolvedValue({ data: {} })
+    };
+
+    await userSettings.actions.createAppModerationBlock.call(service, ctx);
+
+    expect(ctx.call).toHaveBeenCalledWith(
+      'user-settings-api.create',
+      {
+        container: 'blocks',
+        data: { subjectCanonicalId: MALLORY, subjectProtocol: 'ap', enforcement: 'settings-only' }
+      },
+      { meta: { webId: ALICE } }
+    );
+
+    // What create then does with it.
+    const created = createCtx({ params: ctx.call.mock.calls[0][1] });
+    await userSettings.actions.create.call(service, created);
+    const removed = createCtx({
+      params: { resourceUri: ENTRY_URI },
+      entry: {
+        id: ENTRY_URI,
+        type: 'apods:Block',
+        subjectCanonicalId: MALLORY,
+        subjectProtocol: 'ap',
+        enforcement: 'settings-only'
+      }
+    });
+    await userSettings.actions.remove.call(service, removed);
+    await service.flushBlockSyncs();
+    expect(blockSyncCalls(created)).toEqual([]);
+    expect(blockSyncCalls(removed)).toEqual([]);
+  });
+
+  test('deleting an ActivityPub block entry asks for the Undo, with the stored actor', async () => {
     const service = createService();
     const ctx = createCtx({
       params: { resourceUri: ENTRY_URI },
-      entry: { id: ENTRY_URI, type: 'apods:Block', subjectCanonicalId: MALLORY, subjectProtocol: 'ap' }
+      entry: {
+        id: ENTRY_URI,
+        type: 'apods:Block',
+        subjectCanonicalId: '@mallory@evil.example',
+        subjectProtocol: 'ap',
+        subjectActorUri: MALLORY
+      }
     });
 
     await expect(userSettings.actions.remove.call(service, ctx)).resolves.toEqual({ deleted: true });
+    await service.flushBlockSyncs();
 
     expect(blockSyncCalls(ctx)).toEqual([
       [
         'activitypub.block-enforcement.unblockFromSettings',
-        { ownerUri: ALICE, subjectCanonicalId: MALLORY, subjectProtocol: 'ap' }
+        {
+          ownerUri: ALICE,
+          subjectCanonicalId: '@mallory@evil.example',
+          subjectProtocol: 'ap',
+          subjectActorUri: MALLORY
+        }
       ]
     ]);
   });
 
-  test('no Undo while another entry still lists the same actor', async () => {
+  test('no Undo while another entry still lists the same actor (typed or resolved)', async () => {
+    for (const other of [
+      { subjectCanonicalId: MALLORY.toUpperCase(), subjectProtocol: 'activitypub' },
+      { subjectCanonicalId: '@mallory@evil.example', subjectProtocol: 'ap', subjectActorUri: MALLORY }
+    ]) {
+      const service = createService({ listByContainer: jest.fn().mockResolvedValue([other]) });
+      const ctx = createCtx({
+        params: { resourceUri: ENTRY_URI },
+        entry: { id: ENTRY_URI, type: 'apods:Block', subjectCanonicalId: MALLORY, subjectProtocol: 'ap' }
+      });
+
+      // eslint-disable-next-line no-await-in-loop
+      await userSettings.actions.remove.call(service, ctx);
+      // eslint-disable-next-line no-await-in-loop
+      await service.flushBlockSyncs();
+
+      expect(blockSyncCalls(ctx)).toEqual([]);
+    }
+  });
+
+  test('an entry an app made does not keep the block listed', async () => {
     const service = createService({
       listByContainer: jest
         .fn()
-        .mockResolvedValue([{ subjectCanonicalId: MALLORY.toUpperCase(), subjectProtocol: 'activitypub' }])
+        .mockResolvedValue([{ subjectCanonicalId: MALLORY, subjectProtocol: 'ap', enforcement: 'settings-only' }])
     });
     const ctx = createCtx({
       params: { resourceUri: ENTRY_URI },
       entry: { id: ENTRY_URI, type: 'apods:Block', subjectCanonicalId: MALLORY, subjectProtocol: 'ap' }
     });
-
     await userSettings.actions.remove.call(service, ctx);
+    await service.flushBlockSyncs();
+    expect(blockSyncCalls(ctx)).toHaveLength(1);
+  });
 
-    expect(blockSyncCalls(ctx)).toEqual([]);
+  test('an unblock never overtakes its block (same owner and subject)', async () => {
+    const service = createService();
+    const order = [];
+    let release;
+    const blockSync = action =>
+      action.endsWith('.blockFromSettings')
+        ? new Promise(resolve => {
+            release = () => {
+              order.push('block');
+              resolve({ sent: true });
+            };
+          })
+        : (order.push('unblock'), Promise.resolve({ sent: 1 }));
+    const create = createCtx({
+      params: { container: 'blocks', data: { subjectCanonicalId: MALLORY, subjectProtocol: 'ap' } },
+      blockSync
+    });
+    const remove = createCtx({
+      params: { resourceUri: ENTRY_URI },
+      entry: { id: ENTRY_URI, type: 'apods:Block', subjectCanonicalId: MALLORY, subjectProtocol: 'ap' },
+      blockSync
+    });
+    await userSettings.actions.create.call(service, create);
+    await userSettings.actions.remove.call(service, remove);
+    await new Promise(resolve => setImmediate(resolve));
+    release();
+    await service.flushBlockSyncs();
+    expect(order).toEqual(['block', 'unblock']);
+  });
+
+  test('the subject of a blocks entry cannot be changed in place', async () => {
+    const service = createService();
+    const ctx = {
+      meta: { webId: ALICE },
+      params: { resourceUri: ENTRY_URI, data: { subjectCanonicalId: 'https://good.example/users/carol' } },
+      call: jest.fn(async action => {
+        if (action === 'ldp.resource.get') {
+          return { id: ENTRY_URI, type: 'apods:Block', subjectCanonicalId: MALLORY, subjectProtocol: 'ap' };
+        }
+        throw new Error(`unexpected call ${action}`);
+      })
+    };
+    await expect(userSettings.actions.update.call(service, ctx)).rejects.toThrow('subjectCanonicalId is immutable');
   });
 
   test('deleting an ATProto block entry sends no ActivityPub Undo', async () => {
@@ -168,6 +336,7 @@ describe('dashboard blocks list and the outbox', () => {
     });
 
     await userSettings.actions.remove.call(service, ctx);
+    await service.flushBlockSyncs();
 
     expect(blockSyncCalls(ctx)).toEqual([]);
     expect(ctx.call).toHaveBeenCalledWith('atproto.block-enforcement.unblockFromSettings', {

@@ -49,6 +49,32 @@ describe('internal identity change feed scalability', () => {
     expect(ctx.call).toHaveBeenCalledTimes(1);
   });
 
+  test('selects the bounded page before joining optional metadata', async () => {
+    const service = createService();
+    let query = '';
+    const ctx = {
+      call: jest.fn(async (_action, params) => {
+        query = params.query;
+        return [];
+      })
+    };
+    await service.selectChangePage(
+      ctx,
+      { version: 2, updatedAt: '2026-08-15T10:00:00.000Z', canonicalAccountId: 'https://example.test/alice' },
+      25
+    );
+
+    // Measured on TDB2 at 300k accounts: joining every OPTIONAL before
+    // ORDER BY ... LIMIT took ~11 s per first page, the subselect ~1 s.
+    const limitAt = query.indexOf('LIMIT 25');
+    const firstOptional = query.indexOf('OPTIONAL');
+    expect(limitAt).toBeGreaterThan(-1);
+    expect(firstOptional).toBeGreaterThan(limitAt);
+    expect(query.indexOf('FILTER(')).toBeLessThan(limitAt);
+    expect(query.match(/LIMIT \d/g)).toHaveLength(1);
+    expect(query.slice(firstOptional)).toContain('ORDER BY ?updatedAt ?canonicalAccountId');
+  });
+
   test('v2 cursor filter is strict and tie-breaks on canonical account id', async () => {
     const service = createService();
     let query = '';
@@ -147,8 +173,76 @@ describe('internal identity change feed scalability', () => {
     expect(ctx.call).toHaveBeenCalledTimes(1);
   });
 
+  test('legacy consumers keep a checkpoint when identitybindings reports a terminal page', async () => {
+    const service = createService();
+    const legacyCursor = Buffer.from(
+      JSON.stringify({
+        updatedAt: '2026-08-15T10:00:00.000Z',
+        canonicalAccountId: 'https://example.test/Alice'
+      }),
+      'utf8'
+    ).toString('base64url');
+
+    // Final page with items: the checkpoint is the last item, still in the
+    // unversioned legacy encoding so the next poll stays on the legacy path.
+    const finalPage = {
+      params: { since: legacyCursor, limit: 20 },
+      call: jest.fn(async () => ({
+        items: [
+          {
+            canonicalAccountId: 'https://example.test/bob',
+            webId: 'https://example.test/bob',
+            status: 'active',
+            updatedAt: '2026-08-15T10:00:01.000Z'
+          }
+        ],
+        nextCursor: null
+      }))
+    };
+    const result = await schema.actions.listChanges.handler.call(service, finalPage);
+    expect(result.nextCursor).toEqual(expect.any(String));
+    expect(service.parseCursor(result.nextCursor)).toEqual({
+      version: 1,
+      updatedAt: '2026-08-15T10:00:01.000Z',
+      canonicalAccountId: 'https://example.test/bob'
+    });
+
+    // Empty poll: the consumer's own checkpoint is preserved, not dropped.
+    const emptyPoll = {
+      params: { since: result.nextCursor, limit: 20 },
+      call: jest.fn(async (action, params) => {
+        expect(action).toBe('identitybindings.list');
+        expect(params.since).toBe(result.nextCursor);
+        return { items: [], nextCursor: null };
+      })
+    };
+    const empty = await schema.actions.listChanges.handler.call(service, emptyPoll);
+    expect(empty.items).toEqual([]);
+    expect(empty.nextCursor).toBe(result.nextCursor);
+  });
+
   test('rejects malformed cursors', () => {
     const service = createService();
     expect(() => service.parseCursor('not-base64-json')).toThrow('Invalid cursor');
+  });
+
+  test('rejects a valid cursor corrupted with characters outside base64url before querying', async () => {
+    const service = createService();
+    const valid = service.encodeCursor({
+      updatedAt: '2026-08-15T10:00:00.000Z',
+      canonicalAccountId: 'https://example.test/alice'
+    });
+    // Node's base64url decoder skips these characters, so without a charset
+    // check each one still decodes to the original position.
+    for (const corrupted of [`${valid}!`, `${valid}=`, `${valid.slice(0, 4)} ${valid.slice(4)}`, `${valid}+/`]) {
+      const ctx = { params: { since: corrupted, limit: 10 }, call: jest.fn(async () => []) };
+      await expect(schema.actions.listChanges.handler.call(service, ctx)).rejects.toMatchObject({
+        code: 400,
+        type: 'INVALID_CURSOR'
+      });
+      expect(ctx.call).not.toHaveBeenCalled();
+    }
+    expect(() => service.parseCursor('A'.repeat(4097))).toThrow('Invalid cursor');
+    expect(service.parseCursor(valid)).toMatchObject({ version: 2 });
   });
 });

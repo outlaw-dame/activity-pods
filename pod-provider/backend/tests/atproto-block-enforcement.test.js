@@ -101,8 +101,11 @@ function createCtx({ settings = {}, actors = {}, queryError = null } = {}) {
         return (settings[owner] || new Set()).has(did);
       }
       if (action === 'activitypub.actor.get') return actors[params.actorUri] || false;
-      if (action === 'webfinger.getRemoteUri')
-        return params.account === 'mallory@social.example' ? MALLORY_ACTOR : null;
+      // The resolver block enforcement uses for Settings subjects (https only, SSRF-checked).
+      if (action === 'activitypub.block-enforcement.resolveSubject') {
+        if (params.subject === 'mallory@social.example') return { actorUri: MALLORY_ACTOR, verified: true };
+        return /^https:\/\//u.test(params.subject) ? { actorUri: params.subject, verified: true } : null;
+      }
       if (action === 'user-settings-api.applyRepoBlockChange') return { created: 1, deleted: 0 };
       throw new Error(`unexpected call ${action}`);
     })
@@ -340,6 +343,56 @@ describe('one block, both accounts: the link check', () => {
     expect(sidecar.fetch).toHaveBeenCalledTimes(1);
     await service.findLinkedSubject(ctx, { ...params, fresh: true });
     expect(sidecar.fetch).toHaveBeenCalledTimes(2);
+  });
+
+  test('an ActivityPub subject resolves through the block-enforcement resolver, never upstream WebFinger', async () => {
+    const service = createService(createSidecar({ identities: { [MALLORY_DID]: linkedIdentity } }));
+    const ctx = createCtx({ actors: { [MALLORY_ACTOR]: linkedActor } });
+    await service.findLinkedSubject(ctx, { subjectCanonicalId: 'mallory@social.example', subjectProtocol: 'ap' });
+    expect(ctx.call).toHaveBeenCalledWith('activitypub.block-enforcement.resolveSubject', {
+      subject: 'mallory@social.example'
+    });
+    expect(ctx.call.mock.calls.map(([action]) => action)).not.toContain('webfinger.getRemoteUri');
+  });
+
+  test('an actor already resolved for the entry (subjectActorUri) is used as is', async () => {
+    const service = createService(createSidecar({ identities: { [MALLORY_DID]: linkedIdentity } }));
+    const ctx = createCtx({ actors: { [MALLORY_ACTOR]: linkedActor } });
+    const link = await service.findLinkedSubject(ctx, {
+      subjectCanonicalId: 'mallory@social.example',
+      subjectProtocol: 'ap',
+      subjectActorUri: MALLORY_ACTOR
+    });
+    expect(link).toEqual({
+      protocol: 'atproto',
+      subjectCanonicalId: MALLORY_DID,
+      did: MALLORY_DID,
+      actorUri: MALLORY_ACTOR
+    });
+    expect(ctx.call.mock.calls.map(([action]) => action)).not.toContain('activitypub.block-enforcement.resolveSubject');
+  });
+
+  test('a subject the resolver refuses (not https, private address, unreachable) links nothing', async () => {
+    const service = createService(createSidecar({ identities: { [MALLORY_DID]: linkedIdentity } }));
+    const ctx = createCtx({ actors: { [MALLORY_ACTOR]: linkedActor } });
+    ctx.call.mockImplementationOnce(async () => {
+      throw new Error('only https urls without credentials are fetched');
+    });
+    expect(
+      await service.findLinkedSubject(ctx, { subjectCanonicalId: 'http://10.0.0.1/actor', subjectProtocol: 'ap' })
+    ).toBe(null);
+    expect(ctx.call.mock.calls.map(([action]) => action)).not.toContain('activitypub.actor.get');
+  });
+});
+
+describe('ATProto Settings entries made by an app', () => {
+  test('a settings-only entry does not count as a block at the Pod (as on ActivityPub)', async () => {
+    const service = createService(createSidecar({ relationships: { [ALICE]: {} } }));
+    const ctx = createCtx();
+    await service.settingsListsDid(ctx, ALICE, MALLORY_DID);
+    const [, params] = ctx.call.mock.calls.find(([action]) => action === 'triplestore.query');
+    expect(params.query).toMatch(/FILTER NOT EXISTS \{\s*\?entry apods:enforcement \?enforcement/u);
+    expect(params.query).toContain('"settings-only"');
   });
 });
 

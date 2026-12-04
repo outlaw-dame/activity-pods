@@ -56,10 +56,14 @@ function cleanRemote(row) {
     invalid('remote recipient requires an actor and resolved inbox');
   }
   const inbox = parseDeliveryEndpointUrl(row.inboxUrl);
-  const shared = row.sharedInboxUrl == null || row.sharedInboxUrl === ''
-    ? null : parseDeliveryEndpointUrl(row.sharedInboxUrl);
+  // An absent sharedInbox is optional; a supplied one that fails parsing is a
+  // malformed snapshot and must be refused, never treated as absent (that
+  // would silently turn one shared destination into per-actor routes).
+  const sharedSupplied = !(row.sharedInboxUrl == null || row.sharedInboxUrl === '');
+  const shared = sharedSupplied ? parseDeliveryEndpointUrl(row.sharedInboxUrl) : null;
   const domain = normalizeDeliveryTargetDomain(row.targetDomain);
   if (!inbox || inbox.protocol !== 'https:' || !domain || inbox.hostname !== domain ||
+      (sharedSupplied && !shared) ||
       (shared && (shared.protocol !== 'https:' || shared.hostname !== domain))) {
     invalid('remote delivery endpoint/domain mismatch');
   }

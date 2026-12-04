@@ -2569,7 +2569,14 @@ module.exports = {
             )
           : this.syncBlockEntry(ctx, webId, entry, direction)
       );
+      // An unblock queued here for this entry: a block of it that ran first leaves the undoing to it.
+      const removedUri = direction === 'unblock' ? entry['@id'] || entry.id : null;
+      if (removedUri) {
+        if (!this._queuedUnblocks) this._queuedUnblocks = new Set();
+        this._queuedUnblocks.add(removedUri);
+      }
       const tracked = run.finally(() => {
+        if (removedUri) this._queuedUnblocks.delete(removedUri);
         if (this._blockSyncChains.get(key) === tracked) this._blockSyncChains.delete(key);
       });
       this._blockSyncChains.set(key, tracked);
@@ -2636,6 +2643,16 @@ module.exports = {
           if (did) subject = { ...entry, subjectDid: did };
         }
         const result = await this.sendBlockForEntry(ctx, webId, subject, family, direction);
+        if (direction === 'block' && (await this.isBlockEntryRemovedElsewhere(ctx, webId, entry))) {
+          // Removed while this block was sent, its unblock run on another node: that one may have run first and
+          // undone nothing, so the block is undone here (and no linked account is blocked).
+          if (await this.isBlockSubjectStillListed(ctx, webId, subject)) return result;
+          const resolved = { ...subject, ...(result?.actorUri ? { subjectActorUri: result.actorUri } : {}) };
+          const did = family === 'atproto' ? atprotoEntryDid(resolved) : null;
+          const undo = () => this.sendBlockForEntry(ctx, webId, resolved, family, 'unblock');
+          const undone = did ? await this.withOwnRepoBlockChange(ctx, webId, { did }, 'unblock', undo) : await undo();
+          return { ...(result || {}), undone };
+        }
         if (direction === 'block') await this.storeResolvedBlockSubject(ctx, webId, subject, family, result);
         let linked = null;
         try {
@@ -2647,6 +2664,17 @@ module.exports = {
       } catch (error) {
         this.logger.warn('[user-settings] could not apply the %s for a blocks entry: %s', direction, error.message);
         return null;
+      }
+    },
+
+    /** Is this entry gone from Settings, with no unblock of it queued on this node? False when not known. */
+    async isBlockEntryRemovedElsewhere(ctx, webId, entry) {
+      const resourceUri = entry?.['@id'] || entry?.id;
+      if (!resourceUri || this._queuedUnblocks?.has(resourceUri)) return false;
+      try {
+        return !(await ctx.call('ldp.resource.get', { resourceUri, webId, accept: JSON_LD, jsonContext: CONTEXT }));
+      } catch (error) {
+        return error?.code === 404 || error?.type === 'NOT_FOUND';
       }
     },
 

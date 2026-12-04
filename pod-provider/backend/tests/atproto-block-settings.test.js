@@ -607,6 +607,42 @@ describe('one implementation for both protocols: subject keys and "still listed"
     expect(order).toEqual(['block', 'unblock']);
   });
 
+  test('a block removed on another node while it is sent is undone, on either protocol', async () => {
+    for (const [protocol, subjectCanonicalId, prefix] of [
+      ['atproto', MALLORY_DID, 'atproto.block-enforcement.'],
+      ['ap', MALLORY_ACTOR, 'activitypub.block-enforcement.']
+    ]) {
+      const blocked = new Set();
+      let release;
+      const { pod, service, ctx } = createPod({
+        answers: {
+          [`${prefix}blockFromSettings`]: () =>
+            new Promise(resolve => {
+              release = () => {
+                blocked.add(subjectCanonicalId);
+                resolve({ written: true, subjectDid: MALLORY_DID, actorUri: MALLORY_ACTOR });
+              };
+            }),
+          [`${prefix}unblockFromSettings`]: () => ({ deleted: Number(blocked.delete(subjectCanonicalId)) })
+        }
+      });
+      ctx.params = { container: 'blocks', data: { subjectCanonicalId, subjectProtocol: protocol } };
+      await userSettings.actions.create.call(service, ctx);
+      await new Promise(resolve => setImmediate(resolve));
+      expect(release).toEqual(expect.any(Function));
+
+      // Another node removes the entry and runs its unblock first: nothing to undo yet.
+      pod.entries = [];
+      await ctx.call(`${prefix}unblockFromSettings`, { ownerUri: ALICE, subjectCanonicalId });
+      release();
+      await service.flushBlockSyncs();
+
+      expect(blocked.size).toBe(0);
+      expect(calls(ctx, `${prefix}unblockFromSettings`)).toHaveLength(2);
+      expect(pod.entries).toEqual([]);
+    }
+  });
+
   test('a repo sync while a Settings unblock runs (or just ran) never brings the entry back or rewrites its record', async () => {
     const RECORD = { subjectDid: MALLORY_DID, uri: 'at://did:plc:alice/app.bsky.graph.block/3kold' };
     let release;

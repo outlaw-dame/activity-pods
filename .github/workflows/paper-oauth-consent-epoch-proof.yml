@@ -23,6 +23,7 @@ on:
       - 'pod-provider/backend/scripts/proof-oauth-owner-bearer-signature.cjs'
       - 'pod-provider/backend/scripts/proof-provider-pds-oauth.js'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/provider-pds-write-oauth.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/space-oauth-scope*.mjs'
   push:
     branches: [master]
     paths:
@@ -34,6 +35,7 @@ on:
       - 'pod-provider/backend/scripts/proof-oauth-browser-session-redis.js'
       - 'pod-provider/backend/scripts/proof-provider-pds-oauth.js'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/provider-pds-write-oauth.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/space-oauth-scope*.mjs'
   workflow_dispatch:
 
 permissions:
@@ -113,6 +115,9 @@ jobs:
           node --check pod-provider/backend/scripts/proof-oauth-owner-bearer-signature.cjs
           node --check pod-provider/backend/scripts/proof-provider-pds-oauth.js
           node --check pod-provider/backend/candidates/atproto-signed-repo-proof/provider-pds-write-oauth.mjs
+      - name: Verify Space OAuth scope boundaries
+        run: node --test pod-provider/backend/candidates/atproto-signed-repo-proof/space-oauth-scope.test.mjs
+
       - name: Install exact locked backend runtime without package scripts
         run: |
           set -euo pipefail

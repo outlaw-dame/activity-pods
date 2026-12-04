@@ -572,9 +572,12 @@ module.exports = {
      */
     innerObjectToDereference(activity) {
       if (!CONTENT_ACTIVITY_TYPES.some(type => hasType(activity, type))) return null;
-      const inner = activity.object;
+      const inner =
+        Array.isArray(activity.object) && activity.object.length === 1 ? activity.object[0] : activity.object;
       if (typeof inner === 'string') return isHttpUri(inner) ? inner : null;
-      if (!isObject(inner) || inner.attributedTo || inner.actor || typesOf(inner).length > 0) return null;
+      // A type alone says nothing about who wrote it: only a node that names an author (or is an actor) is
+      // checked as it is, the same rule as objectToDereference for the Announce itself.
+      if (!isObject(inner) || authorsCarriedBy(inner, 1).length > 0) return null;
       const id = idOf(inner);
       return isHttpUri(id) ? id : null;
     },

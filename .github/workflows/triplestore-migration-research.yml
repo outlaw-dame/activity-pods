@@ -391,7 +391,7 @@ jobs:
             docker run -d --name store --memory 4g --memory-swap 4g --cpus 2 --ulimit nofile=1048576:1048576 \
               -e ADMIN_PASSWORD="$STORE_PASSWORD" -e MAX_OPEN_DATASETS=600 -v /tmp/store-data:/data -p 127.0.0.1:3030:3030 "$OXIGRAPH_IMAGE"
             for i in $(seq 1 90); do curl -fs 'http://127.0.0.1:3030/$/ping' >/dev/null && break; sleep 2; done
-            n=$(ls /tmp/cache-*.json 2>/dev/null | wc -l)
+            n=$(find /tmp -maxdepth 1 -name 'cache-*.json' | wc -l)
             node scripts/triplestore-backend-bench.js --kind oxigraph --url http://127.0.0.1:3030/ --password "$STORE_PASSWORD" \
               --redis redis://127.0.0.1:6379/0 --pods 10000 --resources 100 --container store --data-dir /tmp/store-data \
               --workers 2 --spreads 50,500 --out "/tmp/cache-$n-$cache.json" 2>&1 | grep -E '^\{"phase"|permission check' | cut -c1-400

@@ -8,11 +8,15 @@ jest.mock('@semapps/activitypub', () => ({
   matchActivity: jest.requireActual('@semapps/activitypub/dist/utils/matchActivity.js').default
 }));
 jest.mock('@semapps/ldp', () => ({
-  arrayOf: value => (value === undefined || value === null ? [] : Array.isArray(value) ? value : [value])
+  arrayOf: value => (value === undefined || value === null ? [] : Array.isArray(value) ? value : [value]),
+  getDatasetFromUri: uri => new URL(uri).pathname.split('/')[1],
+  ControlledContainerMixin: {}
 }));
 
 const contactRequests = require('../services/contacts/request');
 const quoteAuthorization = require('../services/quote-authorization.service');
+const quoteAuthorizationStamps = require('../services/quote-authorization-stamps.service');
+const { QUOTE_AUTHORIZATION_CONTEXT } = require('../lib/quote-authorization');
 const { ENV } = require('../lib/actor-binding');
 
 const BASE = 'https://pod.example/';
@@ -229,107 +233,474 @@ describe('contact requests: only a request the user received, and addressed to t
 
 // ---------------------------------------------------------------------------------------------------------------
 
-describe("quote requests: automatic acceptance follows the quoted post's author", () => {
+describe("quote requests: the quoted post's author answers, with a stamp anyone can fetch", () => {
   const service = { ...quoteAuthorization.methods, logger: quiet };
   const { quoteRequest } = quoteAuthorization.activities;
 
   const POST = `${ALICE}/data/notes/1`;
+  const POST_URL = `${BASE}@alice/1`;
   const QUOTE = 'https://remote.example/users/bob/statuses/2';
+  const MALLORYS_QUOTE = 'https://evil.example/users/mallory/statuses/3';
+  const STAMPS = `${ALICE}/data/quote-authorizations`;
+  const REQUEST_ID = actor => `${actor}/quote-requests/1`;
+
   const request = (actor = BOB, extra = {}) => ({
-    id: `${actor}/quote-requests/1`,
+    id: REQUEST_ID(actor),
     type: 'QuoteRequest',
     actor,
     object: POST,
-    instrument: QUOTE,
+    instrument: actor === MALLORY ? MALLORYS_QUOTE : QUOTE,
     ...extra
   });
-  const note = extra => ({ id: POST, type: 'Note', attributedTo: ALICE, to: PUBLIC, ...extra });
-  const pod = ({ post = note(), blocked = [], followers = [], fail } = {}) => ({
-    'ldp.resource.get': params => {
-      if (fail === 'post') throw new Error('triplestore down');
-      if (params.resourceUri !== POST) throw new Error('Not found');
-      return post;
-    },
-    'triplestore.query': params => {
-      if (fail === 'blocks') throw new Error('triplestore down');
-      return blocked.some(actor => params.query.includes(`<${actor}>`));
-    },
-    'activitypub.collection.includes': params =>
-      params.collectionUri === `${ALICE}/followers` && followers.includes(params.itemUri)
+  const note = extra => ({ id: POST, type: 'Note', attributedTo: ALICE, to: PUBLIC, url: POST_URL, ...extra });
+  const quoting = (id = QUOTE, author = BOB, extra = {}) => ({
+    id,
+    type: 'Note',
+    attributedTo: author,
+    to: PUBLIC,
+    quote: POST,
+    ...extra
   });
-  const receive = async (answers, activity) => {
-    const ctx = makeCtx(answers);
-    await quoteRequest.onReceive.call(service, ctx, activity, ALICE);
-    return ctx.called('activitypub.outbox.post');
+  const trustSource = domain => ({
+    '@id': `${ALICE}/data/trust-sources/${domain}`,
+    sourceType: 'domain-blocklist',
+    source: domain,
+    enabled: true,
+    weight: 1,
+    scopes: ['label:actor', 'filter:actor']
+  });
+
+  /** Alice's Pod and the network, as the service sees them. `stamps` is shared to see what was stored. */
+  const pod = ({
+    post = note(),
+    blocked = [],
+    domainBlocks = [],
+    followers = [],
+    remote = { [QUOTE]: quoting(), [MALLORYS_QUOTE]: quoting(MALLORYS_QUOTE, MALLORY) },
+    local = {},
+    fail = [],
+    stamps = new Map()
+  } = {}) => {
+    const sources = domainBlocks.map(trustSource);
+    const failing = what => [].concat(fail).includes(what);
+    return {
+      stamps,
+      'ldp.resource.get': params => {
+        const source = sources.find(ts => ts['@id'] === params.resourceUri);
+        if (source) return source;
+        if (params.resourceUri === POST) {
+          if (failing('post')) throw new Error('triplestore down');
+          return post;
+        }
+        if (local[params.resourceUri]) return local[params.resourceUri];
+        throw Object.assign(new Error('Not found'), { code: 404 });
+      },
+      'triplestore.query': () => {
+        if (failing('domains')) throw new Error('triplestore down');
+        return sources.map(ts => ({ resource: { value: ts['@id'] } }));
+      },
+      'activitypub.block-enforcement.isBlocked': params => {
+        if (failing('blocks')) throw new Error('triplestore down');
+        return params.ownerUri === ALICE && blocked.includes(params.actorUri);
+      },
+      'activitypub.collection.includes': params => {
+        if (failing('collections')) throw new Error('triplestore down');
+        return params.collectionUri === `${ALICE}/followers` && followers.includes(params.itemUri);
+      },
+      'ldp.remote.get': params => {
+        if (failing('fetch') || !remote[params.resourceUri]) {
+          throw Object.assign(new Error('Fetch failed'), { code: failing('fetch') ? 503 : 404 });
+        }
+        return remote[params.resourceUri];
+      },
+      'quote-authorization-stamps.issue': params => {
+        if (failing('stamp')) throw new Error('triplestore down');
+        const key = `${params.authorUri} ${params.quotePostUri} ${params.quotedObjectUri}`;
+        if (!stamps.has(key)) stamps.set(key, `${STAMPS}/${stamps.size + 1}`);
+        return stamps.get(key);
+      }
+    };
   };
+  let lastCtx; // the ctx of the last request received
+  const receive = async (answers, activity, recipient = ALICE) => {
+    lastCtx = makeCtx(answers);
+    await quoteRequest.onReceive.call(service, lastCtx, activity, recipient);
+    return lastCtx.called('activitypub.outbox.post');
+  };
+  const accepted = posted => posted.length === 1 && posted[0].type === 'Accept';
+  const rejected = posted => posted.length === 1 && posted[0].type === 'Reject';
 
-  test('a public post of the recipient is quoted automatically by anyone not blocked (FEP-044f form)', async () => {
-    const [accept] = await receive(pod(), request());
-    expect(accept).toMatchObject({
-      collectionUri: `${ALICE}/outbox`,
-      type: 'Accept',
-      actor: ALICE,
-      object: `${BOB}/quote-requests/1`,
-      to: BOB,
-      result: { attributedTo: ALICE, interactingObject: QUOTE, interactionTarget: POST }
+  test('an approved quote gets an Accept whose result is the URI of a stored stamp (FEP-044f form)', async () => {
+    const answers = pod();
+    const posted = await receive(answers, request());
+    expect(posted).toEqual([
+      {
+        collectionUri: `${ALICE}/outbox`,
+        '@context': QUOTE_AUTHORIZATION_CONTEXT,
+        type: 'Accept',
+        actor: ALICE,
+        object: REQUEST_ID(BOB),
+        result: `${STAMPS}/1`,
+        to: BOB
+      }
+    ]);
+    expect(lastCtx.called('quote-authorization-stamps.issue')).toEqual([
+      { authorUri: ALICE, quotePostUri: QUOTE, quotedObjectUri: POST }
+    ]);
+    // The Accept speaks ActivityStreams, with the FEP-044f terms.
+    expect(QUOTE_AUTHORIZATION_CONTEXT[0]).toBe('https://www.w3.org/ns/activitystreams');
+    expect(QUOTE_AUTHORIZATION_CONTEXT[1]).toMatchObject({
+      QuoteAuthorization: 'https://w3id.org/fep/044f#QuoteAuthorization',
+      interactingObject: { '@id': 'gts:interactingObject', '@type': '@id' },
+      interactionTarget: { '@id': 'gts:interactionTarget', '@type': '@id' }
     });
+    // The quoting post was fetched signed as Alice, through the Pod's remote fetch path.
+    expect(lastCtx.called('ldp.remote.get')).toEqual([expect.objectContaining({ resourceUri: QUOTE, webId: ALICE })]);
+
     // The earlier form (object: the quote, target: the quoted post).
-    expect(await receive(pod(), request(BOB, { object: QUOTE, instrument: undefined, target: POST }))).toHaveLength(1);
+    expect(await receive(pod(), request(BOB, { object: QUOTE, instrument: undefined, target: POST }))).toEqual([
+      expect.objectContaining({ type: 'Accept', result: `${STAMPS}/1` })
+    ]);
   });
 
-  test('a blocked requester gets no automatic acceptance', async () => {
-    expect(await receive(pod({ blocked: [MALLORY] }), request(MALLORY))).toEqual([]);
-    expect(await receive(pod({ blocked: [MALLORY] }), request(BOB))).toHaveLength(1);
+  test('a repeated request for the same quote is answered with the same stamp', async () => {
+    const stamps = new Map();
+    const first = await receive(pod({ stamps }), request());
+    const second = await receive(pod({ stamps }), request());
+    expect(first[0].result).toBe(`${STAMPS}/1`);
+    expect(second[0].result).toBe(`${STAMPS}/1`);
+    expect(stamps.size).toBe(1);
   });
 
-  test('without a quote policy, a post that is not public is not quoted automatically', async () => {
-    expect(await receive(pod({ post: note({ to: `${ALICE}/followers` }) }), request())).toEqual([]);
-    expect(await receive(pod({ post: note({ to: BOB, cc: PUBLIC }) }), request())).toHaveLength(1);
-  });
-
-  test("the post's quote policy decides who is accepted automatically", async () => {
-    const withPolicy = automaticApproval =>
-      note({ to: `${ALICE}/followers`, interactionPolicy: { canQuote: { automaticApproval } } });
-    expect(await receive(pod({ post: withPolicy([BOB]) }), request(BOB))).toHaveLength(1);
-    expect(await receive(pod({ post: withPolicy([BOB]) }), request(MALLORY))).toEqual([]);
-    expect(await receive(pod({ post: withPolicy(`${ALICE}/followers`), followers: [BOB] }), request(BOB))).toHaveLength(
-      1
+  test('a refusal of the quote policy is answered with a Reject', async () => {
+    const posted = await receive(
+      pod({ post: note({ interactionPolicy: { canQuote: { automaticApproval: [CAROL] } } }) }),
+      request()
     );
-    expect(await receive(pod({ post: withPolicy(`${ALICE}/followers`), followers: [BOB] }), request(MALLORY))).toEqual(
-      []
+    expect(posted).toEqual([
+      {
+        collectionUri: `${ALICE}/outbox`,
+        '@context': 'https://www.w3.org/ns/activitystreams',
+        type: 'Reject',
+        actor: ALICE,
+        object: REQUEST_ID(BOB),
+        to: BOB
+      }
+    ]);
+    expect(lastCtx.called('quote-authorization-stamps.issue')).toEqual([]);
+  });
+
+  test('a blocked requester, or one from a blocked domain, gets a Reject', async () => {
+    expect(rejected(await receive(pod({ blocked: [MALLORY] }), request(MALLORY)))).toBe(true);
+    expect(accepted(await receive(pod({ blocked: [MALLORY] }), request(BOB)))).toBe(true);
+    expect(rejected(await receive(pod({ domainBlocks: ['evil.example'] }), request(MALLORY)))).toBe(true);
+    expect(accepted(await receive(pod({ domainBlocks: ['evil.example'] }), request(BOB)))).toBe(true);
+    // Blocks win over the policy.
+    const naming = note({ interactionPolicy: { canQuote: { automaticApproval: [MALLORY] } } });
+    expect(rejected(await receive(pod({ post: naming, blocked: [MALLORY] }), request(MALLORY)))).toBe(true);
+  });
+
+  test('a post that is not public is its author’s alone to quote, whatever its policy says', async () => {
+    const followersOnly = extra => note({ to: `${ALICE}/followers`, ...extra });
+    expect(rejected(await receive(pod({ post: followersOnly() }), request()))).toBe(true);
+    const publicPolicy = { interactionPolicy: { canQuote: { automaticApproval: PUBLIC } } };
+    expect(rejected(await receive(pod({ post: followersOnly(publicPolicy) }), request()))).toBe(true);
+    const followersPolicy = { interactionPolicy: { canQuote: { automaticApproval: `${ALICE}/followers` } } };
+    expect(rejected(await receive(pod({ post: followersOnly(followersPolicy), followers: [BOB] }), request()))).toBe(
+      true
     );
-    expect(await receive(pod({ post: withPolicy([]) }), request(BOB))).toEqual([]);
-    // A public policy on a public post, and a policy written with full IRIs.
-    expect(
-      await receive(pod({ post: note({ interactionPolicy: { canQuote: { automaticApproval: PUBLIC } } }) }), request())
-    ).toHaveLength(1);
+    expect(rejected(await receive(pod({ post: note({ to: BOB }) }), request()))).toBe(true);
+    // Unlisted (the public in cc) is public.
+    expect(accepted(await receive(pod({ post: note({ to: `${ALICE}/followers`, cc: PUBLIC }) }), request()))).toBe(
+      true
+    );
+  });
+
+  test("on a public post, the post's quote policy decides who is accepted automatically", async () => {
+    const withPolicy = automaticApproval => note({ interactionPolicy: { canQuote: { automaticApproval } } });
+    expect(accepted(await receive(pod({ post: withPolicy([BOB]) }), request(BOB)))).toBe(true);
+    expect(rejected(await receive(pod({ post: withPolicy([BOB]) }), request(MALLORY)))).toBe(true);
+    const followers = withPolicy(`${ALICE}/followers`);
+    expect(accepted(await receive(pod({ post: followers, followers: [BOB] }), request(BOB)))).toBe(true);
+    expect(rejected(await receive(pod({ post: followers, followers: [BOB] }), request(MALLORY)))).toBe(true);
+    expect(rejected(await receive(pod({ post: withPolicy([]) }), request(BOB)))).toBe(true);
+    expect(accepted(await receive(pod({ post: withPolicy(PUBLIC) }), request()))).toBe(true);
+    // A policy written with full IRIs.
     const expanded = note({
-      to: `${ALICE}/followers`,
       'https://gotosocial.org/ns#interactionPolicy': {
         'https://gotosocial.org/ns#canQuote': { 'https://gotosocial.org/ns#automaticApproval': BOB }
       }
     });
-    expect(await receive(pod({ post: expanded }), request(BOB))).toHaveLength(1);
-    // Blocks win over the policy.
-    expect(await receive(pod({ post: withPolicy([MALLORY]), blocked: [MALLORY] }), request(MALLORY))).toEqual([]);
+    expect(accepted(await receive(pod({ post: expanded }), request(BOB)))).toBe(true);
+    expect(rejected(await receive(pod({ post: expanded }), request(MALLORY)))).toBe(true);
+    // A collection of the policy that cannot be read is no answer.
+    expect(await receive(pod({ post: followers, followers: [BOB], fail: 'collections' }), request(BOB))).toEqual([]);
   });
 
-  test("a post that is not the recipient's own is never accepted on their behalf", async () => {
+  test('a quoting post by someone else than the requester gets a Reject', async () => {
+    const byMallory = { [QUOTE]: quoting(QUOTE, MALLORY) };
+    expect(rejected(await receive(pod({ remote: byMallory }), request()))).toBe(true);
+    const unattributed = { [QUOTE]: { ...quoting(), attributedTo: undefined } };
+    expect(rejected(await receive(pod({ remote: unattributed }), request()))).toBe(true);
+    // Served under another id than the one requested.
+    const otherId = { [QUOTE]: quoting(`${QUOTE}-other`) };
+    expect(rejected(await receive(pod({ remote: otherId }), request()))).toBe(true);
+    // A quoting post on another server than the requester's is refused without fetching it.
+    const elsewhere = await receive(pod(), request(BOB, { instrument: MALLORYS_QUOTE }));
+    expect(rejected(elsewhere)).toBe(true);
+    expect(lastCtx.called('ldp.remote.get')).toEqual([]);
+  });
+
+  test('a quoting post that does not quote this post gets a Reject', async () => {
+    const quotesOther = { [QUOTE]: quoting(QUOTE, BOB, { quote: `${ALICE}/data/notes/9` }) };
+    expect(rejected(await receive(pod({ remote: quotesOther }), request()))).toBe(true);
+    const quotesNothing = { [QUOTE]: quoting(QUOTE, BOB, { quote: undefined }) };
+    expect(rejected(await receive(pod({ remote: quotesNothing }), request()))).toBe(true);
+  });
+
+  test('every way a post names the post it quotes is understood', async () => {
+    for (const named of [
+      { quoteUrl: POST },
+      { quoteUri: POST },
+      { _misskey_quote: POST },
+      { 'https://w3id.org/fep/044f#quote': POST },
+      { 'https://w3id.org/fep/044f#quote': { id: POST } },
+      { 'as:quoteUrl': POST },
+      { 'https://www.w3.org/ns/activitystreams#quoteUrl': POST },
+      { 'http://fedibird.com/ns#quoteUri': { '@value': POST } },
+      { 'https://misskey-hub.net/ns#_misskey_quote': POST },
+      { quoteUrl: POST_URL } // the quoted post's url
+    ]) {
+      const remote = { [QUOTE]: quoting(QUOTE, BOB, { quote: undefined, ...named }) };
+      expect(accepted(await receive(pod({ remote }), request()))).toBe(true);
+    }
+  });
+
+  test('when the answer cannot be known yet, nothing is sent (the requester may ask again)', async () => {
+    for (const fail of ['fetch', 'blocks', 'domains', 'post', 'stamp']) {
+      expect(await receive(pod({ fail }), request())).toEqual([]);
+    }
+  });
+
+  test('a quoting post the recipient may not fetch is checked on the copy in the request, from its server', async () => {
+    const embedded = quoting(QUOTE, BOB, { to: `${BOB}/followers` });
+    expect(accepted(await receive(pod({ remote: {} }), request(BOB, { instrument: embedded })))).toBe(true);
+    // The copy is checked like a fetched post.
+    const byMallory = quoting(QUOTE, MALLORY);
+    expect(rejected(await receive(pod({ remote: {} }), request(BOB, { instrument: byMallory })))).toBe(true);
+    // A fetched post wins over the copy.
+    const fetchedByMallory = { [QUOTE]: quoting(QUOTE, MALLORY) };
+    expect(rejected(await receive(pod({ remote: fetchedByMallory }), request(BOB, { instrument: embedded })))).toBe(
+      true
+    );
+  });
+
+  test('the author may always quote their own post', async () => {
+    const OWN_QUOTE = `${ALICE}/data/notes/2`;
+    const own = request(ALICE, { instrument: OWN_QUOTE });
+    const local = { [OWN_QUOTE]: quoting(OWN_QUOTE, ALICE) };
+    const privatePost = note({ to: `${ALICE}/followers`, interactionPolicy: { canQuote: { automaticApproval: [] } } });
+    const posted = await receive(pod({ post: privatePost, local }), own);
+    expect(posted).toEqual([expect.objectContaining({ type: 'Accept', to: ALICE, result: `${STAMPS}/1` })]);
+    expect(lastCtx.called('ldp.remote.get')).toEqual([]);
+    // Still only with a quote that is theirs, on their Pod.
+    const carolsQuote = `${CAROL}/data/notes/2`;
+    const elsewhere = { [carolsQuote]: quoting(carolsQuote, ALICE) };
+    expect(rejected(await receive(pod({ local: elsewhere }), request(ALICE, { instrument: carolsQuote })))).toBe(true);
+  });
+
+  test("a request about a post that is not the recipient's own is not theirs to answer", async () => {
     expect(await receive(pod(), request(BOB, { object: `${CAROL}/data/notes/1` }))).toEqual([]);
     expect(await receive(pod({ post: note({ attributedTo: CAROL }) }), request())).toEqual([]);
     expect(await receive(pod(), request(BOB, { object: undefined, instrument: QUOTE }))).toEqual([]);
+    expect(await receive(pod(), request(BOB, { object: `${ALICE}/data/notes/missing` }))).toEqual([]);
   });
 
-  test('a lookup that fails accepts nothing', async () => {
-    expect(await receive(pod({ fail: 'post' }), request())).toEqual([]);
-    expect(await receive(pod({ fail: 'blocks' }), request())).toEqual([]);
-  });
-
-  test('off switch: every request is accepted, as before', async () => {
+  test('off switch: every request is accepted, as before, with a proper stamp', async () => {
     await withBindingOff(async () => {
-      expect(
-        await receive(pod({ blocked: [MALLORY], post: note({ to: `${ALICE}/followers` }) }), request(MALLORY))
-      ).toHaveLength(1);
+      const posted = await receive(
+        pod({ blocked: [MALLORY], post: note({ to: `${ALICE}/followers` }), fail: 'fetch' }),
+        request(MALLORY)
+      );
+      expect(posted).toEqual([
+        expect.objectContaining({
+          '@context': QUOTE_AUTHORIZATION_CONTEXT,
+          type: 'Accept',
+          object: REQUEST_ID(MALLORY),
+          result: `${STAMPS}/1`,
+          to: MALLORY
+        })
+      ]);
+      expect(lastCtx.called('quote-authorization-stamps.issue')).toEqual([
+        { authorUri: ALICE, quotePostUri: MALLORYS_QUOTE, quotedObjectUri: POST }
+      ]);
+      // A stamp that cannot be stored is still no Accept.
+      expect(await receive(pod({ fail: 'stamp' }), request(MALLORY))).toEqual([]);
     });
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+
+describe('quote authorization stamps: stored once per quote, readable by anyone, served as Mastodon reads them', () => {
+  const jsonld = require('jsonld');
+  const AS_CONTEXT_DOCUMENT = require('../config/context-as.json');
+
+  const POST = `${ALICE}/data/notes/1`;
+  const QUOTE = 'https://remote.example/users/bob/statuses/2';
+  const STAMPS = `${ALICE}/data/quote-authorizations`;
+  const STAMP = `${STAMPS}/stamp-1`;
+
+  const documentLoader = async url => {
+    if (url === 'https://www.w3.org/ns/activitystreams') {
+      return { contextUrl: null, documentUrl: url, document: AS_CONTEXT_DOCUMENT };
+    }
+    throw new Error(`No network in tests: ${url}`);
+  };
+
+  const makeService = () => {
+    const service = {
+      ...quoteAuthorizationStamps.methods,
+      settings: quoteAuthorizationStamps.settings,
+      logger: quiet,
+      actions: { getContainerUri: jest.fn(async () => STAMPS) }
+    };
+    quoteAuthorizationStamps.created.call(service);
+    return service;
+  };
+
+  /** A Pod with a triplestore holding the posted stamps (as quads, after a JSON-LD round trip). */
+  const podStore = ({ containerExists = true, failPost = false } = {}) => {
+    const stored = new Map();
+    const answers = {
+      'ldp.container.exist': () => containerExists,
+      'ldp.container.createAndAttach': () => {
+        containerExists = true;
+      },
+      'ldp.container.post': async params => {
+        if (failPost) throw new Error('triplestore down');
+        const uri = `${STAMPS}/stamp-${stored.size + 1}`;
+        const nquads = await jsonld.toRDF(
+          { '@id': uri, ...params.resource },
+          { format: 'application/n-quads', documentLoader }
+        );
+        stored.set(uri, nquads);
+        return uri;
+      },
+      'triplestore.query': params => {
+        const match = [...stored.entries()].find(([, nquads]) =>
+          ['interactingObject', 'interactionTarget'].every(term => {
+            const iri = new RegExp(`<https://gotosocial.org/ns#${term}> <([^>]+)>`).exec(nquads)?.[1];
+            return iri && params.query.includes(`<https://gotosocial.org/ns#${term}> <${iri}>`);
+          })
+        );
+        return match ? [{ stamp: { value: match[0] } }] : [];
+      }
+    };
+    return { stored, answers };
+  };
+  const issue = (service, ctx, params = {}) =>
+    quoteAuthorizationStamps.actions.issue.handler.call(service, {
+      ...ctx,
+      params: { authorUri: ALICE, quotePostUri: QUOTE, quotedObjectUri: POST, ...params }
+    });
+
+  test('each stamp is readable by anyone; the container is the owner’s', () => {
+    expect(quoteAuthorizationStamps.settings).toMatchObject({
+      path: '/quote-authorizations',
+      acceptedTypes: ['https://w3id.org/fep/044f#QuoteAuthorization'],
+      newResourcesPermissions: { anon: { read: true } },
+      permissions: {}
+    });
+  });
+
+  test('a stamp is stored once per quote, and a repeated request gets the same one', async () => {
+    const service = makeService();
+    const { stored, answers } = podStore();
+    const ctx = makeCtx(answers);
+    expect(await issue(service, ctx)).toBe(`${STAMPS}/stamp-1`);
+    expect(await issue(service, ctx)).toBe(`${STAMPS}/stamp-1`);
+    expect(stored.size).toBe(1);
+    // Two requests at once still make one stamp.
+    const both = await Promise.all([
+      issue(service, ctx, { quotePostUri: `${QUOTE}-b` }),
+      issue(service, ctx, { quotePostUri: `${QUOTE}-b` })
+    ]);
+    expect(both).toEqual([`${STAMPS}/stamp-2`, `${STAMPS}/stamp-2`]);
+    // Another quote gets another stamp.
+    expect(await issue(service, ctx, { quotePostUri: `${QUOTE}-c` })).toBe(`${STAMPS}/stamp-3`);
+    expect(ctx.called('ldp.container.post')).toHaveLength(3);
+    expect(ctx.called('ldp.container.post')[0]).toMatchObject({ containerUri: STAMPS, webId: 'system' });
+  });
+
+  test('the container of a Pod that predates it is created with the first stamp; failures throw', async () => {
+    const service = makeService();
+    const { answers } = podStore({ containerExists: false });
+    const ctx = makeCtx(answers);
+    await issue(service, ctx);
+    expect(ctx.called('ldp.container.createAndAttach')).toEqual([{ containerUri: STAMPS, webId: ALICE }]);
+
+    const failing = makeCtx(podStore({ failPost: true }).answers);
+    await expect(issue(makeService(), failing)).rejects.toThrow('triplestore down');
+    await expect(
+      issue(makeService(), makeCtx(podStore().answers), { quotePostUri: 'https://x.example/a b' })
+    ).rejects.toThrow('Not a usable IRI');
+  });
+
+  test('the stored stamp reads back in the shape Mastodon verifies', async () => {
+    const service = makeService();
+    const { stored, answers } = podStore();
+    const uri = await issue(service, makeCtx(answers));
+
+    // What the container's get asks of ldp.resource.get: the FEP-044f context, unless the client asked another.
+    const getCtx = makeCtx({
+      'ldp.resource.get': async params => {
+        if (typeof params.jsonContext === 'string') return {}; // another context, asked by the client
+        const expanded = await jsonld.fromRDF(stored.get(params.resourceUri), { format: 'application/n-quads' });
+        return jsonld.frame(
+          expanded,
+          { '@context': params.jsonContext, '@id': params.resourceUri },
+          { documentLoader }
+        );
+      }
+    });
+    const served = await quoteAuthorizationStamps.actions.get.handler.call(service, {
+      ...getCtx,
+      params: { resourceUri: uri, accept: 'application/ld+json' }
+    });
+    expect(getCtx.called('ldp.resource.get')[0]).toMatchObject({
+      resourceUri: uri,
+      accept: 'application/ld+json',
+      jsonContext: QUOTE_AUTHORIZATION_CONTEXT
+    });
+    expect(served).toEqual({
+      '@context': [
+        'https://www.w3.org/ns/activitystreams',
+        {
+          QuoteAuthorization: 'https://w3id.org/fep/044f#QuoteAuthorization',
+          QuoteRequest: 'https://w3id.org/fep/044f#QuoteRequest',
+          gts: 'https://gotosocial.org/ns#',
+          interactingObject: { '@id': 'gts:interactingObject', '@type': '@id' },
+          interactionTarget: { '@id': 'gts:interactionTarget', '@type': '@id' }
+        }
+      ],
+      id: uri,
+      type: 'QuoteAuthorization',
+      attributedTo: ALICE,
+      interactingObject: QUOTE,
+      interactionTarget: POST
+    });
+    // As stored: full IRIs, so the stamp is found again by the quote it is for.
+    expect(stored.get(uri)).toContain(
+      '<http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://w3id.org/fep/044f#QuoteAuthorization>'
+    );
+    expect(stored.get(uri)).toContain(`<https://gotosocial.org/ns#interactingObject> <${QUOTE}>`);
+
+    // A client asking for another context gets it.
+    await quoteAuthorizationStamps.actions.get.handler.call(service, {
+      ...getCtx,
+      params: { resourceUri: uri, accept: 'application/ld+json', jsonContext: 'https://example.org/ctx' }
+    });
+    expect(getCtx.called('ldp.resource.get')[1].jsonContext).toBe('https://example.org/ctx');
   });
 });

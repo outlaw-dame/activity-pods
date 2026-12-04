@@ -384,6 +384,7 @@ jobs:
 
       - name: Prove real per-user Pod Jena consent and grant-fenced write
         env:
+          ATPROTO_POD_RECONSTRUCTION_FIXTURE_DIR: ${{ runner.temp }}
           ATPROTO_REPO_FUSEKI_PROOF_DISPOSABLE: confirmed
           FUSEKI_URL: http://127.0.0.1:3040
         run: |
@@ -427,6 +428,7 @@ jobs:
 
       - name: Verify per-user grant/revocation durability after Fuseki restart
         env:
+          ATPROTO_POD_RECONSTRUCTION_FIXTURE_DIR: ${{ runner.temp }}
           ATPROTO_REPO_FUSEKI_PROOF_DISPOSABLE: confirmed
           FUSEKI_URL: http://127.0.0.1:3040
         run: |

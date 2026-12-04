@@ -4,7 +4,8 @@
  * MediaAudienceMiddleware
  *
  * Uploads are private to the pod owner (services/files.js). When the owner
- * posts a Create or Update whose object attaches one of their own files, this
+ * posts a Create or Update whose object attaches one of their own files, or a
+ * bare object (Note, Article...) that the outbox wraps in a Create, this
  * middleware gives the file the post's audience:
  *
  *   - public post: anonymous read on the file, granted before the post is
@@ -54,6 +55,22 @@ const {
 
 const PUBLIC_AUDIENCE = new Set(['https://www.w3.org/ns/activitystreams#Public', 'as:Public', 'Public']);
 const OBJECT_BEARING_TYPES = new Set(['Create', 'Update']);
+// Object types SemApps' activitypub.object.wrap puts in a Create when they are
+// posted to the outbox on their own (OBJECT_TYPES in @semapps/activitypub).
+const WRAPPED_OBJECT_TYPES = new Set([
+  'Article',
+  'Audio',
+  'Document',
+  'Event',
+  'Image',
+  'Note',
+  'Page',
+  'Place',
+  'Profile',
+  'Relationship',
+  'Tombstone',
+  'Video'
+]);
 const MEDIA_FIELDS = ['attachment', 'image', 'icon'];
 const PROFILE_FIELDS = ['icon', 'image', 'as:icon', 'as:image'];
 const LDP_WRITE_ACTIONS = new Set(['ldp.resource.put', 'ldp.resource.patch']);
@@ -64,6 +81,18 @@ const toArray = value => (value === undefined || value === null ? [] : Array.isA
 const typesOf = value => toArray(value?.type ?? value?.['@type']).filter(type => typeof type === 'string');
 
 const isObjectBearing = activity => typesOf(activity).some(type => OBJECT_BEARING_TYPES.has(type));
+
+/** A bare object posted to the outbox, which SemApps wraps in a Create (same type test as object.wrap). */
+const isBareObject = activity => {
+  const type = activity?.type ?? activity?.['@type'];
+  return typeof type === 'string' && WRAPPED_OBJECT_TYPES.has(type);
+};
+
+/** The Create SemApps makes of a bare object: to and cc move to the activity, attributedTo is the actor. */
+const wrapBareObject = bare => {
+  const { to, cc, '@id': _id, ...object } = bare;
+  return { type: 'Create', to, cc, actor: bare.attributedTo, object };
+};
 
 const audienceOf = activity =>
   ['to', 'cc', 'bto', 'bcc', 'audience'].flatMap(field => [
@@ -96,7 +125,14 @@ const collectMediaUrls = (object, fields = MEDIA_FIELDS) => {
   return urls;
 };
 
-/** Returns a copy of the object with matching URL strings replaced. */
+/**
+ * Returns a copy of the object with matching URL strings replaced.
+ *
+ * A media object found through its `id` alone (no url/href, as collectMediaUrls
+ * reads it) keeps that id, which names the object, and gets the replacement as
+ * its `url`, where receiving servers look for the bytes to fetch. Rewriting
+ * the id would give the attachment a different, expiring identity per post.
+ */
 const rewriteMediaUrls = (object, replace) => {
   const rewrite = value => {
     if (typeof value === 'string') return replace(value);
@@ -105,6 +141,10 @@ const rewriteMediaUrls = (object, replace) => {
       const next = { ...value };
       if (value.url !== undefined) next.url = rewrite(value.url);
       if (value.href !== undefined) next.href = rewrite(value.href);
+      if (typeof value.id === 'string' && value.url === undefined && value.href === undefined) {
+        const replaced = replace(value.id);
+        if (replaced !== value.id) next.url = replaced;
+      }
       return next;
     }
     return value;
@@ -176,9 +216,12 @@ const MediaAudienceMiddleware = ({ baseUrl, settings: settingsOverride } = {}) =
   })();
 
   /**
-   * Public read held by posts in flight, per file: how many hold it, and
-   * whether one of them granted it (so a rollback may take it back). Once a
-   * post or profile write relying on the file succeeds, it is not revocable.
+   * Public read held by posts in flight, per file: how many hold it, whether
+   * one of them granted it (so a rollback may take it back), and whether a
+   * post or profile write relying on it has succeeded. A success is kept
+   * apart from `revocable`, which a grant still in flight when the success
+   * came may set afterwards: once anything relying on the file succeeded,
+   * public read is never taken back.
    * In-process: posts handled by another node don't see these holds.
    */
   const publicHolds = new Map();
@@ -187,7 +230,7 @@ const MediaAudienceMiddleware = ({ baseUrl, settings: settingsOverride } = {}) =
   const holdPublic = async (ctx, files, logger) => {
     const held = [];
     for (const resourceUri of files) {
-      const entry = publicHolds.get(resourceUri) || { holders: 0, revocable: false };
+      const entry = publicHolds.get(resourceUri) || { holders: 0, revocable: false, succeeded: false };
       entry.holders += 1;
       publicHolds.set(resourceUri, entry);
       const hold = { resourceUri, granted: false };
@@ -215,10 +258,10 @@ const MediaAudienceMiddleware = ({ baseUrl, settings: settingsOverride } = {}) =
       const entry = publicHolds.get(resourceUri);
       if (!entry) continue;
       entry.holders -= 1;
-      if (succeeded) entry.revocable = false;
+      if (succeeded) entry.succeeded = true;
       if (entry.holders > 0) continue;
       publicHolds.delete(resourceUri);
-      if (succeeded || !entry.revocable) continue;
+      if (entry.succeeded || !entry.revocable) continue;
       try {
         await ctx.call('webacl.resource.removeRights', {
           resourceUri,
@@ -354,10 +397,31 @@ const MediaAudienceMiddleware = ({ baseUrl, settings: settingsOverride } = {}) =
 
       return async ctx => {
         if (!ctx.params || typeof ctx.params !== 'object') return next(ctx);
-        const { collectionUri, ...activity } = ctx.params;
-        if (!isObjectBearing(activity) || !activity.object || typeof activity.object !== 'object') {
+        const { collectionUri, ...posted } = ctx.params;
+        // A bare object (a Note, an Article...) is wrapped in a Create by the
+        // outbox: it is handled as that Create, its media being on the object
+        // itself. What is passed on keeps the shape it was posted in.
+        const bare = !isObjectBearing(posted) && isBareObject(posted);
+        if (!bare && (!isObjectBearing(posted) || !posted.object || typeof posted.object !== 'object')) {
           return next(ctx);
         }
+        const activity = bare ? wrapBareObject(posted) : posted;
+        // The outbox handler strips bto/bcc from what it posts and returns
+        // (createPrivacySafeOutboxContext), and routes an activity's top-level
+        // blind recipients only through its own context. They are kept here,
+        // as posted, so the files can be shared with them too; they go
+        // nowhere but the ACL grant. A bare object's bto/bcc are not lifted
+        // onto the Create by object.wrap, so nobody receives the post that way.
+        const blindRecipients = bare ? [] : [...toArray(posted.bto), ...toArray(posted.bcc)];
+        /** The object carrying the media, as it currently stands in ctx.params. */
+        const postedObject = () => {
+          if (!bare) return ctx.params.object;
+          const { collectionUri: _collectionUri, ...object } = ctx.params;
+          return object;
+        };
+        const setPostedObject = object => {
+          ctx.params = bare ? { ...(collectionUri ? { collectionUri } : {}), ...object } : { ...ctx.params, object };
+        };
 
         const urls = collectMediaUrls(activity.object);
         if (urls.length === 0) return next(ctx);
@@ -383,13 +447,14 @@ const MediaAudienceMiddleware = ({ baseUrl, settings: settingsOverride } = {}) =
 
         if (!isPublic && settings.federationLinkTtlSeconds > 0 && hasUsableSecret(settings.capabilitySecret)) {
           const exp = alignedExpiry(Date.now() / 1000, settings.federationLinkTtlSeconds, 3600);
-          const object = rewriteMediaUrls(activity.object, value => {
-            const { uri } = splitCapability(value);
-            return files.has(uri)
-              ? withCapability(uri, signFileCapability(uri, { secret: settings.capabilitySecret, exp }))
-              : value;
-          });
-          ctx.params = { ...(collectionUri ? { collectionUri } : {}), ...activity, object };
+          setPostedObject(
+            rewriteMediaUrls(postedObject(), value => {
+              const { uri } = splitCapability(value);
+              return files.has(uri)
+                ? withCapability(uri, signFileCapability(uri, { secret: settings.capabilitySecret, exp }))
+                : value;
+            })
+          );
         }
 
         // A public post is delivered while next() runs, and receiving servers
@@ -403,10 +468,7 @@ const MediaAudienceMiddleware = ({ baseUrl, settings: settingsOverride } = {}) =
         // bytes: digestMultibase (FEP-1311 / Data Integrity) and their type.
         if (isPublic) {
           const described = await describeProcessedFiles(ctx, files);
-          if (described.size > 0) {
-            const object = addMediaDescriptions(ctx.params.object, described);
-            ctx.params = { ...ctx.params, object };
-          }
+          if (described.size > 0) setPostedObject(addMediaDescriptions(postedObject(), described));
         }
 
         let result;
@@ -422,11 +484,18 @@ const MediaAudienceMiddleware = ({ baseUrl, settings: settingsOverride } = {}) =
           if (isPublic) {
             await promoteAll(ctx, [...files], settings, logger);
           } else {
-            const recipients = toArray(
-              await ctx.call('activitypub.activity.getRecipients', {
-                activity: result && typeof result === 'object' ? result : activity
-              })
-            ).filter(uri => typeof uri === 'string' && uri !== actorUri);
+            const visibleRecipients = await ctx.call('activitypub.activity.getRecipients', {
+              activity: result && typeof result === 'object' ? result : { ...activity, actor: actorUri }
+            });
+            const hiddenRecipients =
+              blindRecipients.length > 0
+                ? await ctx.call('activitypub.activity.getRecipients', {
+                    activity: { actor: actorUri, bcc: blindRecipients }
+                  })
+                : [];
+            const recipients = [...new Set([...toArray(visibleRecipients), ...toArray(hiddenRecipients)])].filter(
+              uri => typeof uri === 'string' && uri !== actorUri
+            );
             if (recipients.length > 0) {
               for (const resourceUri of files) {
                 await ctx.call('webacl.resource.addRights', {

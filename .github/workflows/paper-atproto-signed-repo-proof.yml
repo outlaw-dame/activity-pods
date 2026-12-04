@@ -382,8 +382,20 @@ jobs:
           set -euo pipefail
           node backend/candidates/atproto-signed-repo-proof/cross-store-live.mjs prepare
 
+      - name: Prepare isolated signed Pod round-trip database and reference MST
+        run: |
+          set -euo pipefail
+          docker exec -e PGPASSWORD=probe_local_only "${{ job.services.postgres.id }}" \
+            psql -h 127.0.0.1 -U paper_probe -X -v ON_ERROR_STOP=1 -d postgres \
+            -c 'CREATE DATABASE paper_pod_repo_roundtrip'
+          npm install --prefix "$RUNNER_TEMP/pod-atproto-reference" \
+            --no-save --no-package-lock --ignore-scripts --no-audit --no-fund @atproto/repo@0.11.0
+
       - name: Prove real per-user Pod Jena consent and grant-fenced write
         env:
+          ATPROTO_REPO_PROOF_DISPOSABLE: confirmed
+          ATPROTO_POD_MULTI_RECORD_DSN: postgres://paper_probe:probe_local_only@127.0.0.1:5548/paper_pod_repo_roundtrip
+          ATPROTO_REFERENCE_REPO_ENTRY: ${{ runner.temp }}/pod-atproto-reference/node_modules/@atproto/repo/dist/index.js
           ATPROTO_POD_RECONSTRUCTION_FIXTURE_DIR: ${{ runner.temp }}
           ATPROTO_REPO_FUSEKI_PROOF_DISPOSABLE: confirmed
           FUSEKI_URL: http://127.0.0.1:3040
@@ -428,6 +440,9 @@ jobs:
 
       - name: Verify per-user grant/revocation durability after Fuseki restart
         env:
+          ATPROTO_REPO_PROOF_DISPOSABLE: confirmed
+          ATPROTO_POD_MULTI_RECORD_DSN: postgres://paper_probe:probe_local_only@127.0.0.1:5548/paper_pod_repo_roundtrip
+          ATPROTO_REFERENCE_REPO_ENTRY: ${{ runner.temp }}/pod-atproto-reference/node_modules/@atproto/repo/dist/index.js
           ATPROTO_POD_RECONSTRUCTION_FIXTURE_DIR: ${{ runner.temp }}
           ATPROTO_REPO_FUSEKI_PROOF_DISPOSABLE: confirmed
           FUSEKI_URL: http://127.0.0.1:3040

@@ -635,6 +635,44 @@ describe('quote authorization stamps: stored once per quote, readable by anyone,
     });
   });
 
+  test('the LDP write checks leave the stamps service alone and keep everyone else out', async () => {
+    const LdpWritePermissionsMiddleware = require('../middlewares/ldp-write-permissions');
+    const middleware = LdpWritePermissionsMiddleware({ enabled: true });
+    // What the service calls internally (as 'system', or with Alice's WebID to create her container) is not the
+    // LDP HTTP API, so it is not checked there.
+    for (const name of ['ldp.container.createAndAttach', 'ldp.container.post', 'ldp.container.exist']) {
+      const next = jest.fn();
+      expect(middleware.localAction(next, { name })).toBe(next);
+    }
+    // Over HTTP: the stamps carry anonymous read only (newResourcesPermissions), the container nothing (permissions).
+    const action = name => ({
+      name,
+      service: { getUriFromSlugParts: (slugParts, username) => `${BASE}${[username, ...slugParts].join('/')}` }
+    });
+    const write = async (name, webId, slugParts) => {
+      const next = jest.fn(async () => 'written');
+      const ctx = {
+        params: { username: 'alice', slugParts },
+        meta: { webId, parser: 'sparql' },
+        call: jest.fn(async () => ({ read: slugParts.length > 2, write: false, append: false }))
+      };
+      try {
+        return await middleware.localAction(next, action(name))(ctx);
+      } catch (error) {
+        return error.code;
+      }
+    };
+    const stamp = ['data', 'quote-authorizations', 'stamp-1'];
+    const container = ['data', 'quote-authorizations'];
+    for (const webId of [undefined, BOB, CAROL]) {
+      expect(await write('ldp.api.post', webId, container)).toBe(403);
+      expect(await write('ldp.api.put', webId, stamp)).toBe(403);
+      expect(await write('ldp.api.patch', webId, stamp)).toBe(403);
+      expect(await write('ldp.api.delete', webId, stamp)).toBe(403);
+    }
+    expect(await write('ldp.api.delete', ALICE, stamp)).toBe('written');
+  });
+
   test('a stamp is stored once per quote, and a repeated request gets the same one', async () => {
     const service = makeService();
     const { stored, answers } = podStore();

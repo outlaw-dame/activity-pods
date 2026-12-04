@@ -24,7 +24,7 @@ jest.mock('@semapps/ldp', () => ({
 const MediaAudienceMiddleware = require('../middlewares/media-audience');
 const MediaFileAccessMiddleware = require('../middlewares/media-file-access');
 const signing = require('../utils/media-signing');
-const { readMediaPrivacySettings } = require('../utils/media-privacy-settings');
+const { readMediaPrivacySettings } = require('../utils/media-privacy-settings.mts');
 const { signDeliveryBinding, verifyDeliveryBinding, bindingOf } = require('../utils/media-delivery-binding');
 
 const BASE = 'https://pod.example/';
@@ -1059,7 +1059,7 @@ describe('media pipeline asset callback', () => {
 });
 
 describe('MediaTakedownStatus', () => {
-  const { MediaTakedownStatus, sha256FromUrl } = require('../utils/media-takedown-status');
+  const { MediaTakedownStatus, sha256FromUrl } = require('../utils/media-takedown-status.mts');
   const SHA = '9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08';
 
   test('asks the pipeline by file URL and the content hash in the CDN URL, and caches the answer', async () => {

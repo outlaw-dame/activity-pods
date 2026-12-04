@@ -11,7 +11,7 @@
  * "pod owns canonical blob, sidecar owns derivatives and analysis" boundary.
  */
 
-const { readMediaPrivacySettings } = require('../utils/media-privacy-settings');
+const { readMediaPrivacySettings } = require('../utils/media-privacy-settings.mts');
 
 const SEMAPPS_FILE_TYPES = new Set([
   'semapps:File',

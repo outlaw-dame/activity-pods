@@ -1,6 +1,6 @@
 const dns = require('node:dns').promises;
 const fetch = require('node-fetch');
-const { resolvePlcDirectory } = require('../../utils/atproto-plc-directory-policy');
+const { resolvePlcDirectory } = require('../../utils/atproto-plc-directory-policy.mts');
 const { MoleculerError } = require('moleculer').Errors;
 
 const TRANSIENT_NETWORK_CODES = new Set(['ECONNRESET', 'ECONNREFUSED', 'EAI_AGAIN', 'ENOTFOUND', 'ETIMEDOUT']);

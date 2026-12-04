@@ -3,7 +3,7 @@
 const assert = require('node:assert/strict');
 const http = require('node:http');
 const { test } = require('node:test');
-const { resolvePlcDirectory, allowMockAtprotoIdentity } = require('../utils/atproto-plc-directory-policy');
+const { resolvePlcDirectory, allowMockAtprotoIdentity } = require('../utils/atproto-plc-directory-policy.mts');
 const { submitPlcGenesis } = require('../utils/atproto-plc-submission');
 
 test('retry reuses the queued signed genesis without signing again; changed intents are refused', async () => {

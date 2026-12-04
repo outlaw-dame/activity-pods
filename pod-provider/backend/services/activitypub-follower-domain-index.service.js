@@ -4,7 +4,7 @@ const crypto = require('crypto');
 const { getDatasetFromUri } = require('@semapps/ldp');
 const { MIME_TYPES } = require('@semapps/mime-types');
 const { retryWithBackoff } = require('../utils/backoff');
-const { isPossibleFollowersCollectionUri } = require('../utils/followers-collection-uri');
+const { isPossibleFollowersCollectionUri } = require('../utils/followers-collection-uri.mts');
 
 const APODS = 'http://activitypods.org/ns/core#';
 const ENTRY_TYPE = 'apods:FollowerDomainIndexEntry';

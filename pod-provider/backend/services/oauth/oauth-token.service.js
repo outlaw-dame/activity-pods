@@ -1,7 +1,7 @@
 const crypto = require('crypto');
 const { MoleculerError } = require('moleculer').Errors;
 const { SignJWT, importJWK, jwtVerify } = require('jose');
-const { nowEpochSec, parseIntWithBounds, parseBoolean } = require('../../utils/oauth-security');
+const { nowEpochSec, parseIntWithBounds, parseBoolean } = require('../../utils/oauth-security.mts');
 const CONFIG = require('../../config/config');
 const pgEpoch = require('../../utils/oauth-pg-epoch-policy');
 

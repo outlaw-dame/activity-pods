@@ -1,4 +1,4 @@
-const { SidecarRemoteFetch, readRemoteFetchSettings } = require('../utils/sidecar-remote-fetch');
+const { SidecarRemoteFetch, readRemoteFetchSettings } = require('../utils/sidecar-remote-fetch.mts');
 
 /**
  * Sends the pod's remote reads through the sidecar (Tier 2), per

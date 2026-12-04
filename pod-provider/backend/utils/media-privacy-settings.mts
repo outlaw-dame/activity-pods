@@ -1,5 +1,3 @@
-'use strict';
-
 /**
  * Settings for non-public media. Read from the environment so the media
  * pipeline sidecar and the pod can share MEDIA_URL_SIGNING_SECRET.
@@ -17,12 +15,24 @@
 
 const DAY = 24 * 60 * 60;
 
-const parsePositiveInt = (value, fallback) => {
+export interface MediaPrivacySettings {
+  uploadsPublicByDefault: boolean;
+  mediaUrlSigningSecret: string;
+  signedUrlTtlSeconds: number;
+  capabilitySecret: string;
+  federationLinkTtlSeconds: number;
+  capabilityMaxTtlSeconds: number;
+  privateMaxCacheSeconds: number;
+  publicOriginalMaxCacheSeconds: number;
+  promoteWaitMs: number;
+}
+
+const parsePositiveInt = (value: string | undefined, fallback: number): number => {
   const parsed = Number.parseInt(String(value ?? ''), 10);
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
 };
 
-const readMediaPrivacySettings = (env = process.env) => ({
+export const readMediaPrivacySettings = (env: NodeJS.ProcessEnv = process.env): MediaPrivacySettings => ({
   uploadsPublicByDefault: String(env.POD_UPLOADS_PUBLIC_BY_DEFAULT || '').toLowerCase() === 'true',
   mediaUrlSigningSecret: env.MEDIA_URL_SIGNING_SECRET || '',
   signedUrlTtlSeconds: Math.max(30, parsePositiveInt(env.POD_MEDIA_SIGNED_URL_TTL_SECONDS, 600)),
@@ -33,5 +43,3 @@ const readMediaPrivacySettings = (env = process.env) => ({
   publicOriginalMaxCacheSeconds: Math.min(3600, parsePositiveInt(env.POD_MEDIA_PUBLIC_ORIGINAL_CACHE_SECONDS, 300)),
   promoteWaitMs: parsePositiveInt(env.POD_MEDIA_PROMOTE_WAIT_MS, 3000)
 });
-
-module.exports = { readMediaPrivacySettings };

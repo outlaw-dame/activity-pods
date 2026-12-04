@@ -5,10 +5,41 @@
  * signs through this pod's signing API.
  */
 
-const MODES = new Set(['direct', 'shadow', 'sidecar']);
+export type RemoteFetchMode = 'direct' | 'shadow' | 'sidecar';
 
-const readRemoteFetchSettings = (env = process.env) => {
-  const mode = MODES.has(env.POD_REMOTE_FETCH) ? env.POD_REMOTE_FETCH : 'direct';
+const MODES: ReadonlySet<string> = new Set<RemoteFetchMode>(['direct', 'shadow', 'sidecar']);
+
+export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
+
+export interface RemoteFetchSettings {
+  mode: RemoteFetchMode;
+  endpoint: string;
+  token: string;
+  timeoutMs: number;
+}
+
+export interface RemoteFetchRequest {
+  url: string;
+  signAs?: string;
+  accept?: string;
+  jsonLdContext?: unknown;
+}
+
+export type RemoteFetchResult =
+  | { ok: false; status: number; statusText: string; unavailable: boolean }
+  | {
+      ok: true;
+      status: 200;
+      statusText: 'OK';
+      body: unknown;
+      isText: boolean;
+      headers: { 'content-type': string };
+    };
+
+const isMode = (value: unknown): value is RemoteFetchMode => typeof value === 'string' && MODES.has(value);
+
+export const readRemoteFetchSettings = (env: NodeJS.ProcessEnv = process.env): RemoteFetchSettings => {
+  const mode = isMode(env.POD_REMOTE_FETCH) ? env.POD_REMOTE_FETCH : 'direct';
   const explicit = (env.SIDECAR_REMOTE_FETCH_URL || '').trim();
   let endpoint = explicit;
   if (!endpoint) {
@@ -28,8 +59,18 @@ const readRemoteFetchSettings = (env = process.env) => {
   };
 };
 
-class SidecarRemoteFetch {
-  constructor({ endpoint, token, timeoutMs = 15000, fetchImpl = globalThis.fetch }) {
+export class SidecarRemoteFetch {
+  endpoint: string;
+  token: string;
+  timeoutMs: number;
+  fetchImpl: FetchLike;
+
+  constructor({
+    endpoint,
+    token,
+    timeoutMs = 15000,
+    fetchImpl = globalThis.fetch
+  }: { endpoint: string; token: string; timeoutMs?: number; fetchImpl?: FetchLike }) {
     this.endpoint = endpoint;
     this.token = token;
     this.timeoutMs = timeoutMs;
@@ -44,8 +85,8 @@ class SidecarRemoteFetch {
    * unreachable sidecar resolve to { ok: false, status: 502 } with
    * `unavailable: true`; nothing is thrown.
    */
-  async fetch({ url, signAs, accept, jsonLdContext }) {
-    let response;
+  async fetch({ url, signAs, accept, jsonLdContext }: RemoteFetchRequest): Promise<RemoteFetchResult> {
+    let response: Response;
     try {
       response = await this.fetchImpl(this.endpoint, {
         method: 'POST',
@@ -58,12 +99,12 @@ class SidecarRemoteFetch {
         }),
         signal: AbortSignal.timeout(this.timeoutMs)
       });
-    } catch (error) {
+    } catch {
       return { ok: false, status: 502, statusText: 'remote-fetch-unavailable', unavailable: true };
     }
-    let payload = null;
+    let payload: Record<string, unknown> | null = null;
     try {
-      payload = await response.json();
+      payload = (await response.json()) as Record<string, unknown> | null;
     } catch {
       payload = null;
     }
@@ -78,15 +119,14 @@ class SidecarRemoteFetch {
       return { ok: false, status: 502, statusText: 'remote-fetch-unavailable', unavailable: true };
     }
     const isText = typeof payload.text === 'string';
+    const contentType = payload.contentType;
     return {
       ok: true,
       status: 200,
       statusText: 'OK',
       body: isText ? payload.text : payload.body,
       isText,
-      headers: { 'content-type': payload.contentType || 'application/activity+json' }
+      headers: { 'content-type': (contentType as string | undefined) || 'application/activity+json' }
     };
   }
 }
-
-module.exports = { SidecarRemoteFetch, readRemoteFetchSettings };

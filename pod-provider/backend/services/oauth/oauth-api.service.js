@@ -1,5 +1,5 @@
 const { MoleculerError } = require('moleculer').Errors;
-const { sanitizeErrorMessage, parseBoolean } = require('../../utils/oauth-security');
+const { sanitizeErrorMessage, parseBoolean } = require('../../utils/oauth-security.mts');
 const CONFIG = require('../../config/config');
 const crypto = require('crypto');
 

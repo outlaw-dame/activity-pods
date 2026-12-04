@@ -14,17 +14,51 @@
 
 const SHA256_IN_URL = /(?:^|\/)([0-9a-f]{64})(?:[.\-/]|$)/;
 
-const sha256FromUrl = url => {
+export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
+
+export interface WarnLogger {
+  warn(message: string): void;
+}
+
+export interface MediaTakedownStatusOptions {
+  pipelineOrigin: string;
+  token: string;
+  timeoutMs?: number;
+  ttlMs?: number;
+  failureTtlMs?: number;
+  maxEntries?: number;
+  fetchImpl?: FetchLike;
+  logger?: WarnLogger;
+}
+
+interface CacheEntry {
+  blocked: boolean;
+  expiresAt: number;
+}
+
+export const sha256FromUrl = (url: unknown): string | null => {
   if (typeof url !== 'string') return null;
   try {
     const match = SHA256_IN_URL.exec(new URL(url).pathname);
-    return match ? match[1] : null;
+    return match?.[1] ?? null;
   } catch {
     return null;
   }
 };
 
-class MediaTakedownStatus {
+export class MediaTakedownStatus {
+  pipelineOrigin: string;
+  token: string;
+  timeoutMs: number;
+  ttlMs: number;
+  failureTtlMs: number;
+  unavailableUntil: number;
+  maxEntries: number;
+  fetchImpl: FetchLike;
+  logger: WarnLogger;
+  cache: Map<string, CacheEntry>;
+  lastWarnAt: number;
+
   constructor({
     pipelineOrigin,
     token,
@@ -34,7 +68,7 @@ class MediaTakedownStatus {
     maxEntries = 5000,
     fetchImpl = globalThis.fetch,
     logger = console
-  }) {
+  }: MediaTakedownStatusOptions) {
     this.pipelineOrigin = pipelineOrigin;
     this.token = token;
     this.timeoutMs = timeoutMs;
@@ -48,7 +82,7 @@ class MediaTakedownStatus {
     this.lastWarnAt = 0;
   }
 
-  async isTakenDown({ sourceUrl, deliveryUrl }) {
+  async isTakenDown({ sourceUrl, deliveryUrl }: { sourceUrl?: string | null; deliveryUrl?: string | null }): Promise<boolean> {
     const sha256 = sha256FromUrl(deliveryUrl);
     if (!sourceUrl && !sha256) return false;
     const key = `${sourceUrl || ''}\n${sha256 || ''}`;
@@ -66,22 +100,23 @@ class MediaTakedownStatus {
         signal: AbortSignal.timeout(this.timeoutMs)
       });
       if (!response.ok) throw new Error(`status ${response.status}`);
-      const body = await response.json();
+      const body = (await response.json()) as { blocked?: unknown } | null;
       blocked = body?.blocked === true;
     } catch (error) {
       if (now - this.lastWarnAt > 60000) {
         this.lastWarnAt = now;
-        this.logger.warn(`[MediaTakedown] status check failed, serving: ${error.message}`);
+        this.logger.warn(`[MediaTakedown] status check failed, serving: ${(error as Error | undefined)?.message}`);
       }
       // Negative cache: for a short while every file is served without asking.
       this.unavailableUntil = Date.now() + this.failureTtlMs;
       return false;
     }
 
-    if (this.cache.size >= this.maxEntries) this.cache.delete(this.cache.keys().next().value);
+    if (this.cache.size >= this.maxEntries) {
+      const oldest = this.cache.keys().next();
+      if (!oldest.done) this.cache.delete(oldest.value);
+    }
     this.cache.set(key, { blocked, expiresAt: now + this.ttlMs });
     return blocked;
   }
 }
-
-module.exports = { MediaTakedownStatus, sha256FromUrl };

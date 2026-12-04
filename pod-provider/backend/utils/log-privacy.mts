@@ -1,5 +1,3 @@
-'use strict';
-
 /**
  * Privacy-preserving log helpers.
  *
@@ -15,7 +13,7 @@
  *   https://cheatsheetseries.owasp.org/cheatsheets/Logging_Cheat_Sheet.html
  */
 
-const crypto = require('crypto');
+import crypto from 'node:crypto';
 
 // Fall back to a fixed weak key and warn loudly — operator must set this in production.
 const LOG_HMAC_KEY = process.env.SEMAPPS_LOG_HMAC_KEY || null;
@@ -37,23 +35,20 @@ const EFFECTIVE_KEY = LOG_HMAC_KEY || crypto.randomBytes(32).toString('hex');
  * Produce a short, deterministic, keyed HMAC-SHA256 token for a PII value.
  * Safe to write to logs and audit tables.
  *
- * @param {string} value - The raw PII value (username, email, IP, etc.)
- * @returns {string}     - 16-character hex string (64-bit token)
+ * @param value - The raw PII value (username, email, IP, etc.)
+ * @returns 16-character hex string (64-bit token)
  */
-function hashForLog(value) {
+export function hashForLog(value: unknown): string {
   if (!value || typeof value !== 'string') return 'null';
-  return crypto.createHmac('sha256', EFFECTIVE_KEY).update(value).digest('hex').slice(0, 16); // 64-bit prefix — enough for audit correlation, not enough for brute-force
+  // 64-bit prefix — enough for audit correlation, not enough for brute-force
+  return crypto.createHmac('sha256', EFFECTIVE_KEY).update(value).digest('hex').slice(0, 16);
 }
 
 /**
  * Produce a RFC 4122 v4 UUID suitable for use as a correlation ID.
  * Prefer ctx.id from the Moleculer context if available — only call this
  * as a fallback when generating IDs outside a Moleculer action context.
- *
- * @returns {string}
  */
-function newCorrelationId() {
+export function newCorrelationId(): string {
   return crypto.randomUUID();
 }
-
-module.exports = { hashForLog, newCorrelationId };

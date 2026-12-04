@@ -26,7 +26,7 @@ const { MoleculerError } = require('moleculer').Errors;
 
 const ENV = 'APDM_INBOUND_BATCH';
 const REGISTRY_KEY = Symbol.for('semapps-atproto.apdm.merged-local-delivery');
-const { activityFingerprint } = require('../utils/apdm-activity-fingerprint');
+const { activityFingerprint } = require('../utils/apdm-activity-fingerprint.mts');
 const MAX_INBOXES = 2000;
 const DEFAULT_CONCURRENCY = 8;
 

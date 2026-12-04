@@ -1,5 +1,3 @@
-'use strict';
-
 /**
  * True when a collection URI can be a SemApps followers collection.
  *
@@ -11,7 +9,7 @@
  * whose path does not end in /followers therefore has no followers owner, so the
  * owner lookup (one SPARQL query per collection.added event) can be skipped.
  */
-function isPossibleFollowersCollectionUri(collectionUri) {
+export function isPossibleFollowersCollectionUri(collectionUri: unknown): boolean {
   if (typeof collectionUri !== 'string') return false;
   try {
     const { pathname } = new URL(collectionUri);
@@ -20,5 +18,3 @@ function isPossibleFollowersCollectionUri(collectionUri) {
     return false;
   }
 }
-
-module.exports = { isPossibleFollowersCollectionUri };

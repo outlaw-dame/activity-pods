@@ -1,7 +1,7 @@
 const crypto = require('crypto');
-const { resolvePlcDirectory, allowMockAtprotoIdentity } = require('../../utils/atproto-plc-directory-policy');
+const { resolvePlcDirectory, allowMockAtprotoIdentity } = require('../../utils/atproto-plc-directory-policy.mts');
 const { MoleculerError } = require('moleculer').Errors;
-const { requireVerifiedManagedRepoProof } = require('../../utils/atproto-managed-repo-proof-policy');
+const { requireVerifiedManagedRepoProof } = require('../../utils/atproto-managed-repo-proof-policy.mts');
 
 // ATProto handle syntax (RFC-1035 hostname, ≥2 labels, TLD does not start
 // with a digit). See https://atproto.com/specs/handle

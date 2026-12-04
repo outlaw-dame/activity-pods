@@ -1,5 +1,3 @@
-'use strict';
-
 /**
  * Structural admission boundary for evidence returned by the *trusted*
  * provider-owned, signed PostgreSQL repository bridge. This must never be
@@ -13,13 +11,30 @@ const DID = /^did:plc:[a-z2-7]{24}$/u;
 const CID = /^bafyre[a-z2-7]{53}$/u;
 const TID = /^[234567abcdefghij][234567abcdefghijklmnopqrstuvwxyz]{12}$/u;
 
-function fail() {
-  const error = new Error('Trusted managed repository evidence is absent or inconsistent');
-  error.code = 'ATPROTO_REPO_PROOF_INVALID';
-  throw error;
+export interface VerifiedManagedRepoProof {
+  readonly accountId: string;
+  readonly did: string;
+  readonly pdsOrigin: string;
+  readonly commitCid: string;
+  readonly rootCid: string;
+  readonly rev: string;
+  readonly outboxStatus: 'pending' | 'delivered';
 }
 
-function canonicalWebId(value) {
+export interface ManagedRepoProofInput {
+  canonicalAccountId: unknown;
+  did: unknown;
+  expectedPdsOrigin: unknown;
+  proof: unknown;
+}
+
+function fail(): never {
+  throw Object.assign(new Error('Trusted managed repository evidence is absent or inconsistent'), {
+    code: 'ATPROTO_REPO_PROOF_INVALID'
+  });
+}
+
+function canonicalWebId(value: unknown): value is string {
   if (typeof value !== 'string' || value.length < 10 || value.length > 2048) return false;
   try {
     const parsed = new URL(value);
@@ -31,7 +46,7 @@ function canonicalWebId(value) {
   }
 }
 
-function canonicalOrigin(value) {
+function canonicalOrigin(value: unknown): value is string {
   if (typeof value !== 'string' || value.length > 2048) return false;
   try {
     const parsed = new URL(value);
@@ -43,18 +58,21 @@ function canonicalOrigin(value) {
   }
 }
 
-function requireVerifiedManagedRepoProof({ canonicalAccountId, did, expectedPdsOrigin, proof }) {
-  if (!canonicalWebId(canonicalAccountId) || !DID.test(did || '') ||
+export function requireVerifiedManagedRepoProof(
+  { canonicalAccountId, did, expectedPdsOrigin, proof }: ManagedRepoProofInput
+): VerifiedManagedRepoProof {
+  if (!canonicalWebId(canonicalAccountId) || typeof did !== 'string' || !DID.test(did) ||
       !canonicalOrigin(expectedPdsOrigin)) fail();
-  if (!proof || typeof proof !== 'object' || Array.isArray(proof) ||
-      proof.verified !== true ||
-      proof.accountId !== canonicalAccountId || proof.did !== did ||
-      proof.pdsOrigin !== expectedPdsOrigin ||
-      typeof proof.commitCid !== 'string' || !CID.test(proof.commitCid) ||
-      typeof proof.rootCid !== 'string' || !CID.test(proof.rootCid) ||
-      proof.commitCid === proof.rootCid ||
-      typeof proof.rev !== 'string' || !TID.test(proof.rev) ||
-      !['pending', 'delivered'].includes(proof.outboxStatus)) {
+  if (!proof || typeof proof !== 'object' || Array.isArray(proof)) fail();
+  const p = proof as Record<string, unknown>;
+  if (p.verified !== true ||
+      p.accountId !== canonicalAccountId || p.did !== did ||
+      p.pdsOrigin !== expectedPdsOrigin ||
+      typeof p.commitCid !== 'string' || !CID.test(p.commitCid) ||
+      typeof p.rootCid !== 'string' || !CID.test(p.rootCid) ||
+      p.commitCid === p.rootCid ||
+      typeof p.rev !== 'string' || !TID.test(p.rev) ||
+      (p.outboxStatus !== 'pending' && p.outboxStatus !== 'delivered')) {
     fail();
   }
   // Never project CAR bytes, signing keys, secrets or arbitrary result fields
@@ -62,9 +80,7 @@ function requireVerifiedManagedRepoProof({ canonicalAccountId, did, expectedPdsO
   return Object.freeze({
     accountId: canonicalAccountId, did,
     pdsOrigin: expectedPdsOrigin,
-    commitCid: proof.commitCid, rootCid: proof.rootCid,
-    rev: proof.rev, outboxStatus: proof.outboxStatus
+    commitCid: p.commitCid, rootCid: p.rootCid,
+    rev: p.rev, outboxStatus: p.outboxStatus
   });
 }
-
-module.exports = { requireVerifiedManagedRepoProof };

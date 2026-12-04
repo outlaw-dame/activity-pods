@@ -1,12 +1,10 @@
-'use strict';
-
-const BLIND_RECIPIENT_SNAPSHOT_TTL_MS = 72 * 60 * 60 * 1000;
-const AUTOMATIC_RECONCILIATION_SNAPSHOT_MARGIN_MS = 24 * 60 * 60 * 1000;
-const MAX_AUTOMATIC_RECONCILIATION_LOOKBACK_MS =
+export const BLIND_RECIPIENT_SNAPSHOT_TTL_MS = 72 * 60 * 60 * 1000;
+export const AUTOMATIC_RECONCILIATION_SNAPSHOT_MARGIN_MS = 24 * 60 * 60 * 1000;
+export const MAX_AUTOMATIC_RECONCILIATION_LOOKBACK_MS =
   BLIND_RECIPIENT_SNAPSHOT_TTL_MS - AUTOMATIC_RECONCILIATION_SNAPSHOT_MARGIN_MS;
-const DEFAULT_AUTOMATIC_RECONCILIATION_LOOKBACK_MS = 15 * 60 * 1000;
+export const DEFAULT_AUTOMATIC_RECONCILIATION_LOOKBACK_MS = 15 * 60 * 1000;
 
-function parseAutomaticReconciliationLookbackMs(rawValue) {
+export function parseAutomaticReconciliationLookbackMs(rawValue: unknown): number {
   if (rawValue === undefined || rawValue === null || rawValue === '') {
     return DEFAULT_AUTOMATIC_RECONCILIATION_LOOKBACK_MS;
   }
@@ -23,11 +21,3 @@ function parseAutomaticReconciliationLookbackMs(rawValue) {
 
   return Math.floor(parsed);
 }
-
-module.exports = {
-  AUTOMATIC_RECONCILIATION_SNAPSHOT_MARGIN_MS,
-  BLIND_RECIPIENT_SNAPSHOT_TTL_MS,
-  DEFAULT_AUTOMATIC_RECONCILIATION_LOOKBACK_MS,
-  MAX_AUTOMATIC_RECONCILIATION_LOOKBACK_MS,
-  parseAutomaticReconciliationLookbackMs
-};

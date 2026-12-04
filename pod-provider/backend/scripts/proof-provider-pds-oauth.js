@@ -30,7 +30,7 @@ const clientId='https://writer.paper.example.org/oauth-client';
 const appUri='https://writer.paper.example.org/app';
 const webId='https://paper.example.org/users/oauth-proof';
 const did='did:plc:'+'v'.repeat(24);
-const collection='app.bsky.feed.post';
+const collection='app.example.feed.noteDraft';
 const allowedScope='atproto repo:'+collection+'?action=create&action=update&action=delete';
 const path='/xrpc/com.atproto.repo.createRecord';
 const htu=origin+path;
@@ -238,6 +238,13 @@ async function main(){
    const otherCollection=await issue('atproto repo:app.bsky.feed.like');
    await error(candidate.authorize(params(otherCollection,
      await signedProof(otherCollection))),'PDS_OAUTH_NOT_AUTHORIZED');
+
+   const wrongCase=await issue('atproto repo:app.example.feed.notedraft');
+   await error(candidate.authorize(params(wrongCase,
+     await signedProof(wrongCase))),'PDS_OAUTH_NOT_AUTHORIZED');
+   const spaceOnly=await issue('atproto space:app.example.workspace?collection='+collection);
+   await error(candidate.authorize(params(spaceOnly,
+     await signedProof(spaceOnly))),'PDS_OAUTH_NOT_AUTHORIZED');
 
    const putProof=await signedProof(token,{endpoint:origin+'/xrpc/com.atproto.repo.putRecord'});
    assert.equal((await candidate.authorize(params(token,putProof,'put'))).action,'put');

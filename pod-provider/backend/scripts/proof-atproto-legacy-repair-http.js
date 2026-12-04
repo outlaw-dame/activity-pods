@@ -1,5 +1,8 @@
 'use strict';
 
+const { requireInternalToken } = require('./lib/internal-token');
+
+
 const fetch = require('node-fetch');
 
 const DEFAULT_BASE_URL = 'http://localhost:3000';
@@ -94,7 +97,7 @@ function sanitizeForLogs(value) {
 
 (async () => {
   const base = env('BACKEND_BASE_URL', DEFAULT_BASE_URL).replace(/\/$/, '');
-  const token = env('ACTIVITYPODS_TOKEN', 'test-atproto-signing-token-local');
+  const token = requireInternalToken();
   const canonicalAccountId = env(
     'ATPROTO_LEGACY_CANONICAL_ACCOUNT_ID',
     'http://localhost:3000/atproto365133'

@@ -144,7 +144,7 @@ async function receipt(c,op,revision){
 async function mainTest(){
   await main.connect();await root.connect();await redis.connect();
   assert.equal(await redis.ping(),'PONG');
-  assert.match(await redis.info('server'),/redis_version:8\.2\./u);
+  assert.match(await redis.info('server'),/(?:valkey_version:9\.|redis_version:8\.2\.)/u);
   const primaryId=(await main.query('SELECT system_identifier::text AS id FROM pg_control_system()')).rows[0].id;
   const witnessId=(await root.query('SELECT system_identifier::text AS id FROM pg_control_system()')).rows[0].id;
   assert.notEqual(primaryId,witnessId,'Witness MUST be a different PostgreSQL cluster');

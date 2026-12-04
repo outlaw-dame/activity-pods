@@ -1,5 +1,8 @@
 'use strict';
 
+const { requireInternalToken } = require('./lib/internal-token');
+
+
 const fetch = require('node-fetch');
 
 const DEFAULT_BASE_URL = 'http://localhost:3000';
@@ -169,7 +172,7 @@ async function drainChangesFeed(base, token, limit) {
 
 (async () => {
   const base = env('BACKEND_BASE_URL', DEFAULT_BASE_URL).replace(/\/$/, '');
-  const token = env('ACTIVITYPODS_TOKEN', 'test-atproto-signing-token-local');
+  const token = requireInternalToken();
   const password = process.env.UNIFIED_TEST_PASSWORD || DEFAULT_PASSWORD;
   const limit = Math.max(10, Math.min(Number(process.env.IDENTITY_CHANGES_BATCH_LIMIT) || 100, 500));
 

@@ -1,5 +1,3 @@
-'use strict';
-
 /**
  * Gives a WebAssembly module's own linear memory a maximum size.
  *
@@ -15,18 +13,33 @@
  * the cap can never be silently skipped.
  */
 
-const PAGE_BYTES = 65536;
+import { Buffer } from 'node:buffer';
+
+export const PAGE_BYTES = 65536;
 const MEMORY_SECTION = 5;
 const IMPORT_SECTION = 2;
 const MEMORY_IMPORT_KIND = 2;
 
-function readU32(bytes, offset) {
+type WasmBytes = Buffer | ArrayBufferView | ArrayBuffer;
+
+interface U32Read {
+  value: number;
+  next: number;
+}
+
+/** Reads one byte, refusing to read past the end of the module. */
+function byteAt(bytes: Buffer, position: number): number {
+  const byte = bytes[position];
+  if (byte === undefined) throw new Error('Truncated WebAssembly module');
+  return byte;
+}
+
+function readU32(bytes: Buffer, offset: number): U32Read {
   let result = 0;
   let shift = 0;
   let position = offset;
   for (;;) {
-    if (position >= bytes.length) throw new Error('Truncated WebAssembly module');
-    const byte = bytes[position++];
+    const byte = byteAt(bytes, position++);
     result += (byte & 0x7f) * 2 ** shift;
     if ((byte & 0x80) === 0) break;
     shift += 7;
@@ -36,8 +49,8 @@ function readU32(bytes, offset) {
   return { value: result, next: position };
 }
 
-function writeU32(value) {
-  const out = [];
+function writeU32(value: number): Buffer {
+  const out: number[] = [];
   let rest = value;
   do {
     let byte = rest & 0x7f;
@@ -48,18 +61,19 @@ function writeU32(value) {
   return Buffer.from(out);
 }
 
-function readName(bytes, offset) {
+function readName(bytes: Buffer, offset: number): number {
   const { value: length, next } = readU32(bytes, offset);
   return next + length;
 }
 
 /** Throws if the import section imports a memory (its size would then be set by the importer). */
-function assertNoImportedMemory(bytes, start, end) {
-  let { value: count, next: position } = readU32(bytes, start);
+function assertNoImportedMemory(bytes: Buffer, start: number, end: number): void {
+  const { value: count, next: firstImport } = readU32(bytes, start);
+  let position = firstImport;
   for (let i = 0; i < count; i++) {
     position = readName(bytes, position);
     position = readName(bytes, position);
-    const kind = bytes[position++];
+    const kind = byteAt(bytes, position++);
     if (kind === MEMORY_IMPORT_KIND)
       throw new Error('WebAssembly module imports its memory; refusing to run it uncapped');
     switch (kind) {
@@ -69,7 +83,7 @@ function assertNoImportedMemory(bytes, start, end) {
       case 1: {
         // table: reftype, limits
         position += 1;
-        const flags = bytes[position++];
+        const flags = byteAt(bytes, position++);
         position = readU32(bytes, position).next;
         if (flags & 1) position = readU32(bytes, position).next;
         break;
@@ -92,9 +106,11 @@ function assertNoImportedMemory(bytes, start, end) {
  * Returns a copy of `wasmBytes` whose single defined memory has a maximum of
  * `maxBytes` (rounded down to whole 64 KiB pages). An existing smaller maximum is kept.
  */
-function capWasmMemory(wasmBytes, maxBytes) {
+export function capWasmMemory(wasmBytes: WasmBytes, maxBytes: number): Buffer {
   const bytes = Buffer.from(
-    wasmBytes.buffer ? new Uint8Array(wasmBytes.buffer, wasmBytes.byteOffset, wasmBytes.byteLength) : wasmBytes
+    ArrayBuffer.isView(wasmBytes)
+      ? new Uint8Array(wasmBytes.buffer, wasmBytes.byteOffset, wasmBytes.byteLength)
+      : new Uint8Array(wasmBytes)
   );
   if (!Number.isFinite(maxBytes) || maxBytes < PAGE_BYTES)
     throw new Error('WebAssembly memory cap must be at least 64 KiB');
@@ -103,11 +119,11 @@ function capWasmMemory(wasmBytes, maxBytes) {
     throw new Error('Not a WebAssembly 1.0 binary module');
   }
 
-  const parts = [bytes.subarray(0, 8)];
+  const parts: Buffer[] = [bytes.subarray(0, 8)];
   let position = 8;
   let memories = 0;
   while (position < bytes.length) {
-    const id = bytes[position];
+    const id = byteAt(bytes, position);
     const { value: size, next: contentStart } = readU32(bytes, position + 1);
     const contentEnd = contentStart + size;
     if (contentEnd > bytes.length) throw new Error('Truncated WebAssembly section');
@@ -117,7 +133,7 @@ function capWasmMemory(wasmBytes, maxBytes) {
     if (id === MEMORY_SECTION) {
       const { value: count, next: limitsStart } = readU32(bytes, contentStart);
       if (count !== 1) throw new Error(`WebAssembly module defines ${count} memories; expected exactly one`);
-      const flags = bytes[limitsStart];
+      const flags = byteAt(bytes, limitsStart);
       if (flags !== 0 && flags !== 1) {
         throw new Error(`WebAssembly memory with limits flags ${flags} (shared or 64-bit) is not supported`);
       }
@@ -154,17 +170,17 @@ function capWasmMemory(wasmBytes, maxBytes) {
  * Runs `load` (which must create exactly one WebAssembly.Module, such as require('oxigraph'))
  * with that module's memory capped. Fails closed if no module, or more than one, was created.
  */
-function loadWithCappedWasmMemory(load, maxBytes) {
+export function loadWithCappedWasmMemory<T>(load: () => T, maxBytes: number): T {
   const NativeModule = WebAssembly.Module;
   let created = 0;
-  function CappedModule(bytes, ...rest) {
+  function CappedModule(bytes: WasmBytes, ...rest: unknown[]): WebAssembly.Module {
     created += 1;
-    return new NativeModule(capWasmMemory(bytes, maxBytes), ...rest);
+    return Reflect.construct(NativeModule, [capWasmMemory(bytes, maxBytes), ...rest]);
   }
   CappedModule.prototype = NativeModule.prototype;
   Object.assign(CappedModule, NativeModule);
-  WebAssembly.Module = CappedModule;
-  let loaded;
+  WebAssembly.Module = CappedModule as unknown as typeof WebAssembly.Module;
+  let loaded: T;
   try {
     loaded = load();
   } finally {
@@ -175,5 +191,3 @@ function loadWithCappedWasmMemory(load, maxBytes) {
   }
   return loaded;
 }
-
-module.exports = { capWasmMemory, loadWithCappedWasmMemory, PAGE_BYTES };

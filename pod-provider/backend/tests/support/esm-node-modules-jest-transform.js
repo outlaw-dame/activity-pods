@@ -10,6 +10,9 @@
  *
  * - ES module files under node_modules (selected by transformIgnorePatterns in
  *   the root jest.config.js) go through esbuild, format "cjs".
+ * - Our own TypeScript files (.ts, .mts, .cts) have their types stripped and are
+ *   converted to CommonJS by esbuild, then go through babel-jest like JavaScript.
+ *   In production Node strips the types itself (see pod-provider/backend/tsconfig.json).
  * - Everything else goes through babel-jest, which is Jest's default and hoists
  *   jest.mock() calls, exactly as before this transformer existed.
  *
@@ -23,7 +26,7 @@ const fs = require('fs');
 const path = require('path');
 
 const IMPORT_META_URL = '__esmJestImportMetaUrl';
-const TRANSFORM_VERSION = '1';
+const TRANSFORM_VERSION = '2';
 
 function resolveFromJest(request) {
   const searchFrom = [];
@@ -104,6 +107,29 @@ function isEsmFile(file) {
   return file.includes(`${path.sep}node_modules${path.sep}`) && nearestPackageType(file) === 'module';
 }
 
+function isOwnTypeScriptFile(file) {
+  return /\.[cm]?ts$/.test(file) && !file.includes(`${path.sep}node_modules${path.sep}`);
+}
+
+// Strips types and converts ES module syntax to CommonJS.
+function stripTypeScript(sourceText, sourcePath) {
+  const { code } = getEsbuild().transformSync(sourceText, {
+    loader: 'ts',
+    format: 'cjs',
+    platform: 'node',
+    target: 'node22',
+    sourcefile: sourcePath,
+    sourcemap: 'inline',
+    define: {
+      'import.meta.url': IMPORT_META_URL,
+      'import.meta.dirname': '__dirname',
+      'import.meta.filename': '__filename'
+    }
+  });
+  if (!code.includes(IMPORT_META_URL)) return code;
+  return `const ${IMPORT_META_URL} = require('url').pathToFileURL(__filename).href;\n${code}`;
+}
+
 function transformEsm(sourceText, sourcePath) {
   const result = getEsbuild().transformSync(sourceText, {
     loader: 'js',
@@ -125,7 +151,7 @@ function transformEsm(sourceText, sourcePath) {
 module.exports = {
   canInstrument: false,
   getCacheKey(sourceText, sourcePath, options) {
-    if (!isEsmFile(sourcePath)) {
+    if (!isEsmFile(sourcePath) && !isOwnTypeScriptFile(sourcePath)) {
       const babel = getBabelTransformer();
       if (typeof babel.getCacheKey === 'function') return `babel:${babel.getCacheKey(sourceText, sourcePath, options)}`;
     }
@@ -142,6 +168,10 @@ module.exports = {
   },
   process(sourceText, sourcePath, options) {
     if (isEsmFile(sourcePath)) return transformEsm(sourceText, sourcePath);
+    if (isOwnTypeScriptFile(sourcePath)) {
+      // babel-jest then hoists jest.mock() calls, as it does for JavaScript tests.
+      return getBabelTransformer().process(stripTypeScript(sourceText, sourcePath), `${sourcePath}.js`, options);
+    }
     return getBabelTransformer().process(sourceText, sourcePath, options);
   }
 };

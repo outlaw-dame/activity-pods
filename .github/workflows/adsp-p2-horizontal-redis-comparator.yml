@@ -63,7 +63,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: '22.12.0'
+          node-version: '22.18.0'
 
       - name: Resolve smoke versus evidence parameters
         run: |
@@ -184,7 +184,7 @@ jobs:
               /app/backend/measurements/adsp-p2/actors.json "$ADSP_P2_MAX_RECIPIENTS"
 
           docker compose $files stop -t 30 backend
-          docker compose $files exec -T redis redis-cli SAVE >/dev/null
+          docker compose $files exec -T redis valkey-cli SAVE >/dev/null
           docker compose $files stop -t 30 redis fuseki_test
 
           sudo cp -a data/fuseki_test measurements/adsp-p2/seed/fuseki_test
@@ -321,8 +321,8 @@ jobs:
                 for service in $services fuseki_test redis; do
                   snapshot_container "$service" "$sample_dir/${service}-before.txt"
                 done
-                docker compose $files exec -T redis redis-cli INFO commandstats > "$sample_dir/redis-commandstats-before.txt"
-                docker compose $files exec -T redis redis-cli INFO memory > "$sample_dir/redis-memory-before.txt"
+                docker compose $files exec -T redis valkey-cli INFO commandstats > "$sample_dir/redis-commandstats-before.txt"
+                docker compose $files exec -T redis valkey-cli INFO memory > "$sample_dir/redis-memory-before.txt"
 
                 touch "$barrier_host/go"
                 wait_barrier "$barrier_host/done" "$load_pid" "$load_log"
@@ -330,8 +330,8 @@ jobs:
                 for service in $services fuseki_test redis; do
                   snapshot_container "$service" "$sample_dir/${service}-after.txt"
                 done
-                docker compose $files exec -T redis redis-cli INFO commandstats > "$sample_dir/redis-commandstats-after.txt"
-                docker compose $files exec -T redis redis-cli INFO memory > "$sample_dir/redis-memory-after.txt"
+                docker compose $files exec -T redis valkey-cli INFO commandstats > "$sample_dir/redis-commandstats-after.txt"
+                docker compose $files exec -T redis valkey-cli INFO memory > "$sample_dir/redis-memory-after.txt"
                 retain_traces "$replicas" "$count" "$sample_dir/traces"
 
                 touch "$barrier_host/release"

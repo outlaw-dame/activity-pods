@@ -100,7 +100,7 @@ async function main(){
   await admin.connect();
   await redis.connect();
   assert.equal(await redis.ping(),'PONG');
-  assert.match(await redis.info('server'),/redis_version:8\.2\./u);
+  assert.match(await redis.info('server'),/(?:valkey_version:9\.|redis_version:8\.2\.)/u);
   assert.equal((await admin.query("SELECT current_setting('server_version_num') AS version"))
     .rows[0].version >= 180000,true);
   if((await admin.query("SELECT to_regnamespace('paper_atproto_authority') AS existing"))

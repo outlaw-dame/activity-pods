@@ -6,6 +6,7 @@ on:
       - 'pod-provider/backend/**'
       - 'pod-provider/independent-authority/**'
       - 'tests/**'
+      - 'jest.config.js'
       - '.github/workflows/backend.yml'
   workflow_dispatch:
 
@@ -104,6 +105,9 @@ jobs:
             git --no-pager diff -- yarn.lock | sed -n '1,240p'
           fi
 
+      - name: Type-check backend TypeScript
+        run: sh scripts/typecheck.sh
+
       - name: Run stable backend unit tests
         working-directory: .
         run: |
@@ -116,16 +120,30 @@ jobs:
               --roots=pod-provider/backend/tests \
               --testPathIgnorePatterns='hashtag-conformance-matrix.test.js|create-unified-account.test.js'
 
-      - name: Start isolated pinned Redis 8.2.11 DPoP replay ledger
+      - name: Prove LDP write permissions against the production Fuseki image
+        # Real SemApps LDP and WebACL services, a Pod dataset created like production (plain TDB2). Fails if the
+        # attacks do not go through with the middleware off (control) or are not refused with it on.
+        run: |
+          set -euo pipefail
+          docker run --detach --rm --name ldp-write-proof-fuseki -e ADMIN_PASSWORD=ldp-write-proof-local-only \
+            --publish 127.0.0.1:3045:3030 semapps/jena-fuseki-webacl
+          for i in $(seq 1 60); do curl -fs 'http://127.0.0.1:3045/$/ping' >/dev/null && break; sleep 2; done
+          STORE_URL=http://127.0.0.1:3045/ STORE_PASSWORD=ldp-write-proof-local-only node scripts/proof-ldp-write-permissions.js
+
+      - name: Remove LDP write proof Fuseki container
+        if: always()
+        run: docker rm -f ldp-write-proof-fuseki || true
+
+      - name: Start isolated pinned Valkey 9.1.4 DPoP replay ledger
         run: |
           set -euo pipefail
           docker run --detach --rm --name paper-pds-dpop-redis \
             --publish 127.0.0.1:6398:6379 \
-            redis:8.2.11-alpine redis-server \
+            valkey/valkey:9.1.4-alpine valkey-server \
             --save '' --appendonly no --maxmemory 32mb --maxmemory-policy noeviction
           ready=false
           for attempt in $(seq 1 30); do
-            if docker exec paper-pds-dpop-redis redis-cli ping | grep -qx PONG; then
+            if docker exec paper-pds-dpop-redis valkey-cli ping | grep -qx PONG; then
               ready=true
               break
             fi

@@ -353,6 +353,7 @@ test('native AccessAuthorization post honors the ATProto fence even when Group b
     '../utils/sai-scoped-lookup': require('../services/utils/sai-scoped-lookup'),
     '../utils/atproto-sai-native-fence': native,
     '../utils/collective-special-rights': { isGroupRight: () => false, onlyGroupRights: () => false },
+    '../../lib/app-block-permissions': require('../lib/app-block-permissions'),
     '@semapps/ldp': { ControlledContainerMixin: {}, arrayOf: x => Array.isArray(x) ? x : x ? [x] : [] },
     '@semapps/mime-types': { MIME_TYPES: { JSON: 'application/json' } }
   });
@@ -462,6 +463,7 @@ test('native SAI grant and authorization lookups require a unique owner, applica
         '../utils/sai-scoped-lookup': { findScopedRecord },
         '../utils/atproto-sai-native-fence': native,
         '../utils/collective-special-rights': {},
+        '../../lib/app-block-permissions': require('../lib/app-block-permissions'),
         '@semapps/mime-types': { MIME_TYPES: {} },
         '@semapps/ldp': { ControlledContainerMixin: {} }
       });

@@ -6,7 +6,22 @@ const { beforeSaiMutation } = require('../utils/atproto-sai-native-fence');
 // Provider-owned social Group capability grants are NOT WebACL permissions
 // on a person's Pod collections/files. These rights are enforced by the
 // provider's collective identity service only.
-const { isGroupRight, onlyGroupRights } = require('../utils/collective-special-rights');
+const { isGroupRight } = require('../utils/collective-special-rights');
+const { scopesFromSpecialRights } = require('../../lib/app-block-permissions');
+
+/**
+ * Capability-only special rights (group rights, and apods:WriteBlocks / apods:WriteMutes) are enforced by their own
+ * services and carry none of the legacy WebACL grants on the owner's data (activities, WebID, collections, files).
+ * An authorization that holds only such rights must not open the owner's files or collections: its consent screen
+ * shows none of that. An authorization with no special rights at all keeps the legacy grants, as before.
+ */
+function isCapabilityOnlyRight(right) {
+  return isGroupRight(right) || scopesFromSpecialRights([right]).length > 0;
+}
+
+function onlyCapabilityRights(rights) {
+  return Array.isArray(rights) && rights.length > 0 && rights.every(isCapabilityOnlyRight);
+}
 
 // Never store internal mutation tokens in propagating ctx.meta or client data.
 const inFlightGroupMutations = new WeakMap();
@@ -168,7 +183,7 @@ module.exports = {
     },
     async addPermissionsFromSpecialRights(ctx) {
       const { podOwner, appUri, specialRightsUris } = ctx.params;
-      if (onlyGroupRights(specialRightsUris)) return;
+      if (onlyCapabilityRights(specialRightsUris)) return;
 
       // Give read permissions on all activities, if requested
       if (specialRightsUris.includes('apods:ReadInbox') || specialRightsUris.includes('apods:ReadOutbox')) {
@@ -243,7 +258,7 @@ module.exports = {
     },
     async removePermissionsFromSpecialRights(ctx) {
       const { podOwner, appUri, specialRightsUris } = ctx.params;
-      if (onlyGroupRights(specialRightsUris)) return;
+      if (onlyCapabilityRights(specialRightsUris)) return;
 
       // Remove read permissions on all activities, if requested
       if (specialRightsUris.includes('apods:ReadInbox') || specialRightsUris.includes('apods:ReadOutbox')) {

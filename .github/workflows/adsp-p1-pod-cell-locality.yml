@@ -32,11 +32,11 @@ jobs:
 
     services:
       redis:
-        image: redis:7-alpine
+        image: valkey/valkey:9.1.4-alpine
         ports:
           - 6379:6379
         options: >-
-          --health-cmd "redis-cli ping"
+          --health-cmd "valkey-cli ping"
           --health-interval 5s
           --health-timeout 3s
           --health-retries 20
@@ -46,7 +46,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: '22.12.0'
+          node-version: '22.18.0'
           cache: yarn
           cache-dependency-path: pod-provider/backend/yarn.lock
 
@@ -89,7 +89,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: '22.12.0'
+          node-version: '22.18.0'
 
       - name: Prepare isolated evidence directory
         run: |

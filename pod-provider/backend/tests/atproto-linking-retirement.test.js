@@ -15,7 +15,18 @@ jest.mock(
 );
 jest.mock(
   'moleculer-web',
-  () => ({ Errors: { UnAuthorizedError: class extends Error {}, ERR_INVALID_TOKEN: 'ERR_INVALID_TOKEN' } }),
+  () => ({
+    Errors: {
+      UnAuthorizedError: class UnAuthorizedError extends Error {
+        constructor(type, data, message) {
+          super(message);
+          this.type = type;
+          this.code = 401;
+        }
+      },
+      ERR_INVALID_TOKEN: 'ERR_INVALID_TOKEN'
+    }
+  }),
   { virtual: true }
 );
 
@@ -24,6 +35,7 @@ const serviceDefinition = require('../services/core/atproto-linking-retirement.s
 function binding(id, extra = {}) {
   return {
     canonicalAccountId: `https://pod.example/${id}`,
+    webId: `https://pod.example/${id}`,
     atprotoSource: 'local',
     atprotoManaged: true,
     updatedAt: '2026-12-01T00:00:00.000Z',
@@ -31,66 +43,75 @@ function binding(id, extra = {}) {
   };
 }
 
-function createService(pages, detachImpl) {
+function createService(pages, options = {}) {
+  const {
+    detach = ({ canonicalAccountId }) => ({ detached: true, previousDid: `did:plc:${canonicalAccountId.slice(-1)}` }),
+    migrationState = () => 'none',
+    clearSync = () => ({ cleared: true }),
+    settings = serviceDefinition.settings
+  } = options;
   const calls = [];
   const ctx = {
+    meta: {},
     call: jest.fn(async (action, params) => {
       calls.push([action, params]);
       if (action === 'identitybindings.list') {
         const index = params.since ? Number(params.since) : 0;
         return pages[index];
       }
-      if (action === 'identitybindings.detachExternalAtproto') {
-        return detachImpl(params);
+      if (action === 'identitybindings.detachExternalAtproto') return detach(params);
+      if (action === 'atproto-migration.getMigrationStatus') {
+        return { canonicalAccountId: params.canonicalAccountId, migrationState: migrationState(params) };
       }
+      if (action === 'user-settings-api.clearAtprotoSyncConfigInternal') return clearSync(params);
       throw new Error(`unexpected call ${action}`);
     })
   };
-  const service = {
-    settings: serviceDefinition.settings,
-    logger: { info: jest.fn(), warn: jest.fn() },
-    ...serviceDefinition.methods
-  };
+  const logger = { info: jest.fn(), warn: jest.fn() };
+  const service = { settings, logger, ...serviceDefinition.methods };
   const run = (name, params = {}) => serviceDefinition.actions[name].handler.call(service, { ...ctx, params });
-  return { run, calls };
+  service.actions = Object.fromEntries(
+    Object.keys(serviceDefinition.actions).map(name => [name, jest.fn(params => run(name, params))])
+  );
+  const callsTo = action => calls.filter(([a]) => a === action);
+  return { run, calls, callsTo, logger, service };
 }
 
-describe('atproto-linking-retirement', () => {
-  const pages = [
-    { items: [binding('a'), binding('b', { atprotoSource: 'external', atprotoManaged: false })], nextCursor: '1' },
-    { items: [binding('c', { atprotoManaged: false }), binding('d')], nextCursor: null }
-  ];
+const pages = [
+  { items: [binding('a'), binding('b', { atprotoSource: 'external', atprotoManaged: false })], nextCursor: '1' },
+  { items: [binding('c', { atprotoManaged: false }), binding('d')], nextCursor: null }
+];
 
-  test('count pages through every binding and changes nothing', async () => {
-    const { run, calls } = createService(pages, () => {
-      throw new Error('must not detach');
+describe('atproto-linking-retirement scan and dry run', () => {
+  test('count pages through every binding, reports skips and changes nothing', async () => {
+    const { run, callsTo } = createService(pages, {
+      detach: () => {
+        throw new Error('must not detach');
+      },
+      migrationState: ({ canonicalAccountId }) => (canonicalAccountId.endsWith('/c') ? 'repo_imported' : 'none')
     });
     const result = await run('count');
     expect(result).toEqual({
       dryRun: true,
       linkedCount: 2,
-      canonicalAccountIds: ['https://pod.example/b', 'https://pod.example/c']
+      detachableCount: 1,
+      canonicalAccountIds: ['https://pod.example/b', 'https://pod.example/c'],
+      skipped: [{ canonicalAccountId: 'https://pod.example/c', reason: 'migration_in_progress' }]
     });
-    expect(calls.filter(([a]) => a === 'identitybindings.detachExternalAtproto')).toHaveLength(0);
-    expect(calls.filter(([a]) => a === 'identitybindings.list')).toHaveLength(2);
+    expect(callsTo('identitybindings.detachExternalAtproto')).toHaveLength(0);
+    expect(callsTo('user-settings-api.clearAtprotoSyncConfigInternal')).toHaveLength(0);
+    expect(callsTo('identitybindings.list')).toHaveLength(2);
   });
 
-  test('detachAll detaches only linked bindings and reports failures without stopping', async () => {
-    const { run } = createService(pages, ({ canonicalAccountId }) => {
-      if (canonicalAccountId.endsWith('/c')) {
-        const error = new Error('fenced');
-        error.type = 'IDENTITY_BINDING_FENCED';
-        throw error;
-      }
-      return { detached: true };
-    });
-    const result = await run('detachAll', { confirm: true });
-    expect(result.linkedCount).toBe(2);
-    expect(result.detachedCount).toBe(1);
-    expect(result.results).toEqual([
-      { canonicalAccountId: 'https://pod.example/b', detached: true, reason: null },
-      { canonicalAccountId: 'https://pod.example/c', detached: false, reason: 'IDENTITY_BINDING_FENCED' }
-    ]);
+  test('the scan keeps one entry per account when the index repeats it', async () => {
+    const repeated = [
+      { items: [binding('b', { atprotoSource: 'external' })], nextCursor: '1' },
+      { items: [binding('b', { atprotoSource: 'external', updatedAt: '2026-12-02T00:00:00.000Z' })], nextCursor: null }
+    ];
+    const { run, callsTo } = createService(repeated);
+    expect((await run('count')).canonicalAccountIds).toEqual(['https://pod.example/b']);
+    await run('detachAll', { confirm: true });
+    expect(callsTo('identitybindings.detachExternalAtproto')).toHaveLength(1);
   });
 
   test('isLinked recognises external or unmanaged bindings only', () => {
@@ -100,10 +121,279 @@ describe('atproto-linking-retirement', () => {
     expect(isLinked(binding('x', { atprotoManaged: false }))).toBe(true);
     expect(isLinked(null)).toBe(false);
   });
+});
 
+describe('atproto-linking-retirement detach', () => {
+  test('detaches linked bindings, logs each one and clears the stored moderation sync sign-in', async () => {
+    const { run, callsTo, logger } = createService(pages);
+    const result = await run('detachAll', { confirm: true });
+    expect(result).toEqual({
+      dryRun: false,
+      linkedCount: 2,
+      detachedCount: 2,
+      remainingCount: 0,
+      hasMore: false,
+      results: [
+        { canonicalAccountId: 'https://pod.example/b', detached: true, reason: null, moderationSyncCleared: true },
+        { canonicalAccountId: 'https://pod.example/c', detached: true, reason: null, moderationSyncCleared: true }
+      ]
+    });
+    expect(callsTo('user-settings-api.clearAtprotoSyncConfigInternal').map(([, p]) => p)).toEqual([
+      { webId: 'https://pod.example/b' },
+      { webId: 'https://pod.example/c' }
+    ]);
+    expect(logger.info).toHaveBeenCalledWith('[AtprotoLinkingRetirement] detached', {
+      canonicalAccountId: 'https://pod.example/b',
+      previousDid: 'did:plc:b'
+    });
+  });
+
+  test('never detaches an account whose move is under way', async () => {
+    const { run, callsTo } = createService(pages, {
+      migrationState: ({ canonicalAccountId }) => (canonicalAccountId.endsWith('/b') ? 'activated' : 'completed')
+    });
+    const result = await run('detachAll', { confirm: true });
+    expect(result.results[0]).toEqual({
+      canonicalAccountId: 'https://pod.example/b',
+      detached: false,
+      reason: 'migration_in_progress'
+    });
+    expect(result.detachedCount).toBe(1);
+    expect(callsTo('identitybindings.detachExternalAtproto').map(([, p]) => p.canonicalAccountId)).toEqual([
+      'https://pod.example/c'
+    ]);
+  });
+
+  test.each(['none', 'completed', 'failed', 'rolled_back'])('migration state %s allows a detach', async state => {
+    const { run } = createService(pages, { migrationState: () => state });
+    expect((await run('detachAll', { confirm: true })).detachedCount).toBe(2);
+  });
+
+  test('skips every account when the migration state cannot be read', async () => {
+    const { run, callsTo, logger } = createService(pages, {
+      migrationState: () => {
+        const error = new Error('Service not found');
+        error.type = 'SERVICE_NOT_FOUND';
+        throw error;
+      }
+    });
+    const result = await run('detachAll', { confirm: true });
+    expect(result.detachedCount).toBe(0);
+    expect(result.results.map(r => r.reason)).toEqual(['migration_status_unknown', 'migration_status_unknown']);
+    expect(callsTo('identitybindings.detachExternalAtproto')).toHaveLength(0);
+    expect(logger.warn).toHaveBeenCalledWith('[AtprotoLinkingRetirement] migration status unavailable', {
+      canonicalAccountId: 'https://pod.example/b',
+      reason: 'SERVICE_NOT_FOUND'
+    });
+    const dryRun = await run('count');
+    expect(dryRun.detachableCount).toBe(0);
+    expect(dryRun.skipped.map(s => s.reason)).toEqual(['migration_status_unknown', 'migration_status_unknown']);
+  });
+
+  test('a migration answer without a state counts as unknown', async () => {
+    const { run } = createService(pages, { migrationState: () => undefined });
+    const result = await run('detachAll', { confirm: true });
+    expect(result.results.map(r => r.reason)).toEqual(['migration_status_unknown', 'migration_status_unknown']);
+  });
+
+  test('reports failures and refusals without stopping, and logs them', async () => {
+    const { run, logger, callsTo } = createService(pages, {
+      detach: ({ canonicalAccountId }) => {
+        if (canonicalAccountId.endsWith('/c')) {
+          const error = new Error('fenced');
+          error.type = 'IDENTITY_BINDING_FENCED_LEGACY_MUTATION_FORBIDDEN';
+          throw error;
+        }
+        return { detached: false, reason: 'not_external' };
+      }
+    });
+    const result = await run('detachAll', { confirm: true });
+    expect(result.detachedCount).toBe(0);
+    expect(result.results).toEqual([
+      { canonicalAccountId: 'https://pod.example/b', detached: false, reason: 'not_external' },
+      {
+        canonicalAccountId: 'https://pod.example/c',
+        detached: false,
+        reason: 'IDENTITY_BINDING_FENCED_LEGACY_MUTATION_FORBIDDEN'
+      }
+    ]);
+    expect(logger.warn).toHaveBeenCalledWith('[AtprotoLinkingRetirement] detach failed', {
+      canonicalAccountId: 'https://pod.example/c',
+      reason: 'IDENTITY_BINDING_FENCED_LEGACY_MUTATION_FORBIDDEN'
+    });
+    expect(callsTo('user-settings-api.clearAtprotoSyncConfigInternal')).toHaveLength(0);
+  });
+
+  test('a failure to clear the moderation sync config does not undo or fail the detach', async () => {
+    const { run, logger } = createService(pages, {
+      clearSync: () => {
+        const error = new Error('ldp down');
+        error.code = 503;
+        throw error;
+      }
+    });
+    const result = await run('detachAll', { confirm: true });
+    expect(result.detachedCount).toBe(2);
+    expect(result.results.every(r => r.moderationSyncCleared === false)).toBe(true);
+    expect(logger.warn).toHaveBeenCalledWith('[AtprotoLinkingRetirement] moderation sync config not cleared', {
+      canonicalAccountId: 'https://pod.example/b',
+      reason: 503
+    });
+  });
+
+  test('limit stops after that many detach attempts and reports what is left', async () => {
+    const many = [
+      {
+        items: ['p', 'q', 'r', 's'].map(id => binding(id, { atprotoSource: 'external' })),
+        nextCursor: null
+      }
+    ];
+    const { run, callsTo } = createService(many, {
+      migrationState: ({ canonicalAccountId }) => (canonicalAccountId.endsWith('/p') ? 'pending' : 'none')
+    });
+    const result = await run('detachAll', { confirm: true, limit: 2 });
+    // p is skipped (move under way) and does not use up the limit
+    expect(result.results.map(r => [r.canonicalAccountId.slice(-1), r.reason])).toEqual([
+      ['p', 'migration_in_progress'],
+      ['q', null],
+      ['r', null]
+    ]);
+    expect(result.detachedCount).toBe(2);
+    expect(result.remainingCount).toBe(1);
+    expect(result.hasMore).toBe(true);
+    expect(callsTo('identitybindings.detachExternalAtproto')).toHaveLength(2);
+  });
+});
+
+describe('atproto-linking-retirement HTTP handlers', () => {
   test('the HTTP detach route refuses without an explicit confirm', async () => {
-    const { run } = createService(pages, () => ({ detached: true }));
-    await expect(run('detachHttp', {})).rejects.toMatchObject({ type: 'CONFIRM_REQUIRED' });
+    const { run, service } = createService(pages);
+    await expect(run('detachHttp', {})).rejects.toMatchObject({ type: 'CONFIRM_REQUIRED', code: 400 });
+    await expect(run('detachHttp', { confirm: 'true' })).rejects.toMatchObject({ type: 'CONFIRM_REQUIRED' });
+    expect(service.actions.detachAll).not.toHaveBeenCalled();
+  });
+
+  test('the HTTP detach route runs the detach on confirm and passes a valid limit through', async () => {
+    const { run, service } = createService(pages);
+    const result = await run('detachHttp', { confirm: true });
+    expect(result.detachedCount).toBe(2);
+    expect(service.actions.detachAll).toHaveBeenLastCalledWith({ confirm: true }, expect.anything());
+
+    await run('detachHttp', { confirm: true, limit: 5 });
+    expect(service.actions.detachAll).toHaveBeenLastCalledWith({ confirm: true, limit: 5 }, expect.anything());
+    await run('detachHttp', { confirm: true, limit: '1000' });
+    expect(service.actions.detachAll).toHaveBeenLastCalledWith({ confirm: true, limit: 1000 }, expect.anything());
+  });
+
+  test.each([0, 1001, -1, 2.5, 'ten', '5x', true, {}])('the HTTP detach route rejects limit %p', async limit => {
+    const { run, service } = createService(pages);
+    await expect(run('detachHttp', { confirm: true, limit })).rejects.toMatchObject({
+      type: 'INVALID_INPUT',
+      code: 400
+    });
+    expect(service.actions.detachAll).not.toHaveBeenCalled();
+  });
+
+  test('the HTTP count route is the dry run', async () => {
+    const { run, callsTo } = createService(pages);
+    const result = await run('countHttp');
+    expect(result.dryRun).toBe(true);
+    expect(callsTo('identitybindings.detachExternalAtproto')).toHaveLength(0);
+  });
+
+  test('detachAll declares the confirm and limit parameters', () => {
+    expect(serviceDefinition.actions.detachAll.params).toEqual({
+      confirm: { type: 'equal', value: true, strict: true },
+      limit: { type: 'number', integer: true, min: 1, max: 1000, optional: true }
+    });
+  });
+});
+
+describe('atproto-linking-retirement route auth', () => {
+  async function registeredRoute(bearerToken) {
+    let route;
+    const service = {
+      settings: { ...serviceDefinition.settings, bearerToken },
+      logger: { info: jest.fn(), warn: jest.fn() },
+      broker: {
+        call: jest.fn(async (action, params) => {
+          if (action === 'api.addRoute') route = params.route;
+        })
+      },
+      ...serviceDefinition.methods
+    };
+    await serviceDefinition.started.call(service);
+    return { route, service };
+  }
+
+  test('the route is internal, unauthenticated by the API layer and guarded by onBeforeCall', async () => {
+    const { route } = await registeredRoute('secret-token');
+    expect(route).toMatchObject({
+      path: '/api/internal/atproto/linking-retirement',
+      authorization: false,
+      authentication: false,
+      aliases: {
+        'GET /': 'atproto-linking-retirement.countHttp',
+        'POST /': 'atproto-linking-retirement.detachHttp'
+      }
+    });
+  });
+
+  test.each([
+    ['missing', {}],
+    ['wrong', { authorization: 'Bearer secret-tokeX' }],
+    ['wrong length', { authorization: 'Bearer secret' }],
+    ['wrong scheme', { authorization: 'Basic secret-token' }]
+  ])('onBeforeCall rejects a %s token', async (_label, headers) => {
+    const { route } = await registeredRoute('secret-token');
+    const ctx = { meta: {} };
+    expect(() => route.onBeforeCall(ctx, route, { headers })).toThrow(
+      expect.objectContaining({ type: 'ERR_INVALID_TOKEN', code: 401 })
+    );
+    expect(ctx.meta.$responseHeaders).toBeUndefined();
+  });
+
+  test('onBeforeCall accepts the right token and marks the response uncacheable', async () => {
+    const { route } = await registeredRoute('secret-token');
+    const ctx = { meta: {} };
+    route.onBeforeCall(ctx, route, { headers: { authorization: 'Bearer secret-token' } });
+    expect(ctx.meta.$responseHeaders).toEqual({ 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
+  });
+
+  test('with no token configured every request is rejected', async () => {
+    const { route, service } = await registeredRoute('');
+    expect(service.logger.warn).toHaveBeenCalled();
+    expect(() => route.onBeforeCall({ meta: {} }, route, { headers: { authorization: 'Bearer ' } })).toThrow(
+      expect.objectContaining({ type: 'ERR_INVALID_TOKEN' })
+    );
+  });
+
+  test('accepts the same internal tokens as the repair API, in the same order', () => {
+    const saved = { ...process.env };
+    try {
+      delete process.env.ACTIVITYPODS_TOKEN;
+      delete process.env.INTERNAL_API_TOKEN;
+      process.env.SIDECAR_TOKEN = 'sidecar-token';
+      jest.isolateModules(() => {
+        expect(require('../services/core/atproto-linking-retirement.service').settings.bearerToken).toBe(
+          'sidecar-token'
+        );
+      });
+      process.env.INTERNAL_API_TOKEN = 'internal-token';
+      jest.isolateModules(() => {
+        expect(require('../services/core/atproto-linking-retirement.service').settings.bearerToken).toBe(
+          'internal-token'
+        );
+      });
+      process.env.ACTIVITYPODS_TOKEN = 'activitypods-token';
+      jest.isolateModules(() => {
+        expect(require('../services/core/atproto-linking-retirement.service').settings.bearerToken).toBe(
+          'activitypods-token'
+        );
+      });
+    } finally {
+      process.env = saved;
+    }
   });
 
   test('token comparison is exact', () => {

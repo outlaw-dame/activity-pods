@@ -31,6 +31,10 @@ const PREDICATES = {
   updatedAt: `${APODS}updatedAt`
 };
 
+// A suspended or deactivated account stays disabled when its linked
+// external ATProto account is detached.
+const DISABLED_STATUSES = new Set(['suspended', 'deactivated']);
+
 // Only these service-built index requests use the separate disposable index.
 const localIndex = require('../candidates/local-binding-index').createLocalBindingIndex();
 function indexCall(ctx, action, params) {
@@ -194,9 +198,16 @@ module.exports = {
 
     /**
      * Remove a linked external ATProto account from a binding (account
-     * linking is retired). Clears the Bluesky DID, handle and PDS fields and
-     * returns the binding to local mode. Only external, unfenced bindings are
-     * accepted; a locally managed identity is never touched here.
+     * linking is retired). Clears the Bluesky DID, handle, PDS, key and repo
+     * fields and returns the binding to the "managed, not yet provisioned"
+     * state: atprotoSource 'local', atprotoManaged true, status 'pending'
+     * (kept 'suspended'/'deactivated' if the account was disabled). That is
+     * the same shape the identity projection reports for an account with no
+     * ATProto identity yet, and atproto-provisioning treats it as a fresh
+     * account. ActivityPub/WebID fields are kept as they are.
+     *
+     * Only external, unfenced bindings are accepted; a locally managed
+     * identity is never touched here.
      */
     detachExternalAtproto: {
       params: {
@@ -212,9 +223,16 @@ module.exports = {
 
         const before = this._toDto(existing);
         if (before.atprotoSource !== 'external' && before.atprotoManaged !== false) {
+          // The scan reads the disposable index; if an earlier run saved the
+          // LDP resource but failed before the index write, the index still
+          // says "external". Rewrite the index row from the authoritative LDP
+          // resource (idempotent) so the stale row stops being reported.
+          await this._syncBindingIndex(ctx, before);
           return { detached: false, reason: 'not_external', canonicalAccountId };
         }
-        this._assertUnfencedMutation(existing, 'detachExternalAtproto');
+        // Detaching is an unfenced full-resource PUT, the same legacy write
+        // path as upsert, so it is held to the same fence policy.
+        this._assertUnfencedMutation(existing, 'upsert');
 
         const now = new Date().toISOString();
         const resource = this._compactNulls({
@@ -226,7 +244,7 @@ module.exports = {
           [PREDICATES.activityPubHandle]: before.activityPubHandle || null,
           [PREDICATES.atprotoSource]: 'local',
           [PREDICATES.atprotoManaged]: true,
-          [PREDICATES.status]: before.status || 'pending',
+          [PREDICATES.status]: DISABLED_STATUSES.has(before.status) ? before.status : 'pending',
           [PREDICATES.repoInitialized]: false,
           [PREDICATES.createdAt]: before.createdAt || now,
           [PREDICATES.updatedAt]: now
@@ -245,6 +263,7 @@ module.exports = {
         return {
           detached: true,
           canonicalAccountId,
+          webId: dto?.webId || before.webId || null,
           previousDid: before.atprotoDid || null
         };
       }

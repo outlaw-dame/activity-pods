@@ -39,9 +39,8 @@ go on to production.
 
 ## Remote fetch shadow mode on staging
 
-Staging runs with `POD_REMOTE_FETCH=shadow` (it takes effect once the switch
-from PR #331 is on `master`, or when that branch is put on staging by hand).
-The pod serves its own direct fetch and also asks the sidecar, logging every
+Staging runs with `POD_REMOTE_FETCH=shadow` (the switch from #331 and the
+sidecar route from mastopod #244 are both on `master`). The pod serves its own direct fetch and also asks the sidecar, logging every
 difference. `.github/workflows/staging-shadow-report.yml` reads those lines
 from the backend's latest deployment every six hours and sums them up by
 domain and outcome. The run pages of this repository are public, so the

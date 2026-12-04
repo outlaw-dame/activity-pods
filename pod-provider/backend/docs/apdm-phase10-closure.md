@@ -46,3 +46,7 @@ The first Phase 11 task is therefore **query attribution before batching**:
 5. reject any change that merely moves datastore work, weakens authority checks, or improves averages while materially worsening tail latency.
 
 No Phase 11 persistence batching should be implemented before that attribution evidence identifies which repeated queries can be removed safely.
+
+## Default changed (Dec 4, 2026)
+
+The project rule is now that all of our fixes are on by default. `APDM_LOCAL_DELIVERY_DATASET_EXIST_MEMO_ENABLED` therefore defaults ON, and setting it to exactly `false` turns it off. The fan-out benchmark (`apdm-fanout-profile`) has always run with the memo on in every variant. The N=1 tail outliers recorded above came from a fixed OFF-then-ON arm order, and have not been reproduced since.

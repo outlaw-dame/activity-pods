@@ -53,7 +53,7 @@ services:
       # Phase 10 remains fail-closed in production and in the shared measurement
       # overlay. Phase 11 explicitly sets this true so it profiles the residual
       # post-Phase-10 bottleneck rather than re-measuring dataset-existence work.
-      APDM_LOCAL_DELIVERY_DATASET_EXIST_MEMO_ENABLED: '${APDM_P10_DATASET_EXIST_MEMO_ENABLED:-false}'
+      APDM_LOCAL_DELIVERY_DATASET_EXIST_MEMO_ENABLED: '${APDM_P10_DATASET_EXIST_MEMO_ENABLED:-true}'
       # Empty outside Phase 10. During its real evidence run, the readiness script
       # uses this arm label to prove the recreated backend received c4 plus the
       # intended memo boolean before any measured root is accepted.

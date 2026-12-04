@@ -192,8 +192,8 @@ jobs:
           - { kind: oxigraph, pods: '10000', resources: '100', maxOpen: '2500', workers: '3', spreads: '50,500,2000', tune: 'tune' }
           - { kind: oxigraph, pods: '10000', resources: '100', maxOpen: '2500', workers: '2', spreads: '50,500,2000', writeBuffer: '1048576', tune: 'tune' }
           # Shared backend cache on Redis 8.2 (production compose) vs Valkey 9.1 (merged in #334), same run
-          - { kind: oxigraph, pods: '10000', resources: '100', maxOpen: '2500', workers: '2', spreads: '50,500,2000', cache: 'redis', tune: 'cachecmp' }
-          - { kind: oxigraph, pods: '10000', resources: '100', maxOpen: '2500', workers: '2', spreads: '50,500,2000', cache: 'valkey', tune: 'cachecmp' }
+          - { kind: oxigraph, pods: '10000', resources: '100', maxOpen: '600', workers: '2', spreads: '50,500', cache: 'redis', tune: 'cachecmp' }
+          - { kind: oxigraph, pods: '10000', resources: '100', maxOpen: '600', workers: '2', spreads: '50,500', cache: 'valkey', tune: 'cachecmp' }
           - { kind: fuseki, pods: '10000', resources: '100' }
           - { kind: oxigraph, pods: '10000', resources: '100' }
     env:
@@ -264,7 +264,9 @@ jobs:
               -p 127.0.0.1:3030:3030 "$FUSEKI_IMAGE" /jena-fuseki/fuseki-server --jetty-config=/fuseki-jetty/jetty-small-output-buffer.xml
           else
             # Upstream's image as shipped (password on, MAX_OPEN_DATASETS=100, CLOSE_AFTER=300 s), optionally QUERY_TIMEOUT
-            docker run -d --name store $limits -e ADMIN_PASSWORD="$STORE_PASSWORD" \
+            # Same open-file limit as Fuseki gets: each open Pod keeps ~30 RocksDB files open, and the runner's
+            # default container limit stopped Oxigraph at ~2,250 open Pods ("Too many open files", run 47440520265)
+            docker run -d --name store $limits --ulimit nofile=1048576:1048576 -e ADMIN_PASSWORD="$STORE_PASSWORD" \
               ${{ matrix.queryTimeout && format('-e QUERY_TIMEOUT={0}', matrix.queryTimeout) || '' }} \
               ${{ matrix.maxOpen && format('-e MAX_OPEN_DATASETS={0}', matrix.maxOpen) || '' }} \
               ${{ matrix.writeBuffer && format('-e WRITE_BUFFER_SIZE={0}', matrix.writeBuffer) || '' }} \

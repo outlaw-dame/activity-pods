@@ -7,9 +7,12 @@
 #   2. Creates PODS TDB2 datasets with TRIPLES triples each, then WRITES small write transactions per Pod
 #      (one default-graph triple plus one WebACL-graph triple each, like a delivery).
 #   3. Records each Pod's quad count and a digest of its sorted N-Quads, and the disk used.
-#   4. Plants an interrupted compaction (partial Data-NNNN plus a START ledger line) in one Pod.
-#   5. Restarts Fuseki with FUSEKI_COMPACT_ON_START=true and checks: identical counts and digests for every
-#      Pod, one generation per database, the partial generation removed, disk reclaimed, writes still work.
+#   4. Plants three unverified copies (a newer Data-NNNN each) with ledger lines: killed mid-copy (START only),
+#      failed (START + FAIL) and mismatched counts (START + DONE with different counts). Starts Fuseki with
+#      FUSEKI_COMPACT_ON_START=false and checks they were rolled back and every Pod is unchanged.
+#   5. Plants an interrupted compaction again and restarts Fuseki with FUSEKI_COMPACT_ON_START=true; checks:
+#      identical counts and digests for every Pod, one generation per database, the partial generation removed,
+#      disk reclaimed, writes still work.
 #
 # Usage: scripts/fuseki-compaction-test.sh   (env: PODS=100 TRIPLES=1500 WRITES=200 PORT=3045 IMAGE=...)
 # Prints RESULT lines; exits non-zero on any failed check.
@@ -22,6 +25,7 @@ IMAGE="${IMAGE:-semapps/jena-fuseki-webacl}"; NAME="${NAME:-fuseki-compaction-te
 DATA="${DATA:-$(pwd)/data/fuseki_compaction_test}"
 F="http://localhost:${PORT}"; AUTH='admin:admin'
 for v in PODS TRIPLES WRITES PORT; do [[ "${!v}" =~ ^[0-9]+$ ]] || { echo "${v} must be a number" >&2; exit 2; }; done
+[ "${PODS}" -ge 3 ] || { echo "PODS must be at least 3" >&2; exit 2; }
 
 fail=0
 check() { if eval "$2"; then echo "PASS $1"; else echo "FAIL $1"; fail=1; fi; }
@@ -86,11 +90,26 @@ seq 1 "${PODS}" | xargs -P 8 -I{} bash -c 'digest_pod {}' | sort > "${DATA}/../d
 grown_mb=$(disk_mb)
 docker stop -t 60 "${NAME}" >/dev/null
 
+# Plant unverified copies in pod1..pod3 and start with compaction switched off: recovery must still run.
+# Ledger paths are as the container sees them.
+mkdir -p "${DATA}/compaction"
+for i in 1 2 3; do mkdir -p "${DATA}/databases/pod${i}/Data-0009" && echo 'partial' > "${DATA}/databases/pod${i}/Data-0009/nodes.dat"; done
+printf '%s\n' 'START /fuseki/databases/pod1 Data-0001' \
+  'START /fuseki/databases/pod2 Data-0001' 'FAIL /fuseki/databases/pod2 Data-0001 java.io.IOException: test' \
+  'START /fuseki/databases/pod3 Data-0001' 'DONE /fuseki/databases/pod3 Data-0001 Data-0009 4400:400 4399:400' \
+  > "${DATA}/compaction/ledger"
+start_fuseki false
+docker logs "${NAME}" 2>&1 | grep '\[fuseki-compact\]' || true
+seq 1 "${PODS}" | xargs -P 8 -I{} bash -c 'digest_pod {}' | sort > "${DATA}/../digests-recovered.txt"
+check "compaction off: unverified copies rolled back (killed, failed, mismatched counts)" \
+  "[ ! -d '${DATA}/databases/pod1/Data-0009' ] && [ ! -d '${DATA}/databases/pod2/Data-0009' ] && [ ! -d '${DATA}/databases/pod3/Data-0009' ]"
+check "compaction off: every pod unchanged after recovery" "diff -q '${DATA}/../digests-before.txt' '${DATA}/../digests-recovered.txt' >/dev/null"
+docker stop -t 60 "${NAME}" >/dev/null
+
 # Plant an interrupted compaction in pod1: a partial newer generation and a START line without DONE.
 part="${DATA}/databases/pod1/Data-0009"
 mkdir -p "${part}" && echo 'partial' > "${part}/nodes.dat"
-# Ledger paths are as the container sees them.
-mkdir -p "${DATA}/compaction" && echo "START /fuseki/databases/pod1 Data-0001" > "${DATA}/compaction/ledger"
+echo "START /fuseki/databases/pod1 Data-0001" > "${DATA}/compaction/ledger"
 
 t0=$(date +%s); start_fuseki true; startup_s=$(( $(date +%s) - t0 ))
 docker logs "${NAME}" 2>&1 | grep '\[fuseki-compact\]' || true

@@ -10,6 +10,12 @@
 # /$/compact until the JVM exits), so this script compacts while Fuseki is stopped and deletes an old
 # generation only after the copy is verified (same quad counts before and after).
 #
+# Usage: compact-on-start.sh                 recover any interrupted run, then compact
+#        compact-on-start.sh --recover-only  recover any interrupted run only (used when compaction is off)
+#
+# Exit codes: 0 done or nothing to do; 1 compaction skipped (data left as it was, safe to start Fuseki);
+#             3 an interrupted or unverified copy could not be rolled back (do NOT start Fuseki on it).
+#
 # Environment (all optional):
 #   FUSEKI_BASE                 Fuseki run area                              (default /fuseki)
 #   FUSEKI_COMPACT_MIN_MB       compact a database whose newest generation is at least this size (default 8)
@@ -19,10 +25,15 @@
 #   FUSEKI_HOME                 Fuseki install with fuseki-server.jar         (default /jena-fuseki)
 #
 # Safety:
-#   * An old generation is deleted only after a DONE ledger line with equal counts.
-#   * A START without DONE (crash or kill mid-copy) removes the partial new generation, keeping the old one,
-#     so Fuseki (which opens the highest Data-NNNN) never starts on a partial copy.
-#   * Any failure leaves the data as it was; the caller starts Fuseki regardless.
+#   * An old generation is deleted only after a DONE ledger line with equal, non-empty quad counts and an
+#     existing new generation.
+#   * Anything else for a database that was started (START alone after a crash or kill, FAIL, or a DONE whose
+#     counts differ or are missing) removes every generation newer than the one recorded at START, keeping the
+#     original, so Fuseki (which opens the highest Data-NNNN) never starts on a partial or unverified copy.
+#   * Recovery runs on every start, also with compaction switched off, and a ledger is kept until it has been
+#     applied in full, so a failed recovery is retried on the next start.
+#   * A compaction problem leaves the data as it was and the caller starts Fuseki; only a failed rollback
+#     (exit 3) stops the start, because Fuseki would otherwise open a partial copy.
 
 set -uo pipefail
 
@@ -38,14 +49,16 @@ MAX_DBS="${FUSEKI_COMPACT_MAX_DATABASES:-0}"
 BATCH="${FUSEKI_COMPACT_BATCH:-100}"
 JVM_ARGS_COMPACT="${FUSEKI_COMPACT_JVM_ARGS:--Xmx512m}"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+MODE=compact
+case "${1:-}" in
+  "") ;;
+  --recover-only) MODE=recover ;;
+  *) echo "[fuseki-compact] unknown argument: $1" >&2; exit 1 ;;
+esac
 
 log() { echo "[fuseki-compact] $*"; }
 
-[[ "${MIN_MB}" =~ ^[0-9]+$ ]] || { log "FUSEKI_COMPACT_MIN_MB must be a whole number"; exit 1; }
-[[ "${MAX_DBS}" =~ ^[0-9]+$ ]] || { log "FUSEKI_COMPACT_MAX_DATABASES must be a whole number"; exit 1; }
-[[ "${BATCH}" =~ ^[1-9][0-9]*$ ]] || { log "FUSEKI_COMPACT_BATCH must be a positive whole number"; exit 1; }
 [ -d "${DB_ROOT}" ] || { log "no ${DB_ROOT}; nothing to do"; exit 0; }
-mkdir -p "${WORK}"
 
 # Generations of one database, oldest first (Data-0001, Data-0002, ...).
 generations() {
@@ -58,48 +71,78 @@ generations() {
 }
 newest() { generations "$1" | tail -1; }
 
-# Applies a ledger: deletes verified old generations, removes partial new generations. Idempotent.
+# Applies a ledger. Idempotent; returns non-zero if a database could not be put back to a safe state.
+#   START db old                           compaction of db began while generation `old` was live
+#   DONE  db old new before after          copy finished; `before`/`after` are quad counts (all:default)
+#   FAIL  db old message...                compaction threw
+# A database stays pending rollback from its START until a DONE proves the new copy: new generation exists,
+# differs from old, and both counts are present and equal. FAIL, a DONE that does not prove the copy, or no
+# line after START all roll back to `old`.
 apply_ledger() {
-  local file="$1" kind db old new before after
+  local file="$1" kind db old new before after g rc=0
   [ -s "${file}" ] || return 0
-  declare -A started=()
+  declare -A pending=()
   while read -r kind db old new before after _; do
+    [ -n "${db:-}" ] || continue
     case "${kind}" in
-      START) started["${db}"]="${old}" ;;
+      START) pending["${db}"]="${old}" ;;
       DONE)
-        unset 'started[$db]'
-        if [ -n "${new}" ] && [ "${new}" != "${old}" ] && [ "${before}" = "${after}" ] && [ -d "${db}/${new}" ]; then
+        if [ -n "${new}" ] && [ "${new}" != "${old}" ] && [ -n "${before}" ] && [ "${before}" = "${after}" ] && [ -d "${db}/${new}" ]; then
+          unset 'pending[$db]'
           # Every generation older than the verified new one is superseded.
           for g in $(generations "${db}"); do
             [ "${g}" = "${new}" ] && break
-            rm -rf -- "${db:?}/${g}"
+            rm -rf -- "${db:?}/${g}" || { log "could not delete old generation ${db}/${g}"; rc=1; }
           done
         else
-          log "NOT deleting old data for ${db}: counts ${before} -> ${after}, generations ${old} -> ${new}"
+          pending["${db}"]="${old}"
+          log "copy of ${db} not verified (counts '${before}' -> '${after}', generations ${old} -> ${new}); keeping ${old}"
         fi ;;
-      FAIL) unset 'started[$db]'; log "compaction failed for ${db}: ${new} ${before:-}" ;;
+      FAIL)
+        pending["${db}"]="${old}"
+        log "compaction failed for ${db}; keeping ${old}: ${new} ${before} ${after}" ;;
     esac
   done < "${file}"
-  # Interrupted copies: any generation newer than the one recorded at START is partial.
-  for db in "${!started[@]}"; do
-    old="${started[$db]}"
+  # Roll back every database without a verified copy: any generation newer than the recorded one is partial
+  # or unverified. Never roll back if the recorded generation is missing, which would leave no data at all.
+  for db in "${!pending[@]}"; do
+    old="${pending[$db]}"
+    if ! [[ "${old}" =~ ^Data-[0-9]+$ ]] || [ ! -d "${db}/${old}" ]; then
+      log "cannot roll back ${db}: recorded generation '${old}' is not there; leaving it for an operator"
+      rc=3
+      continue
+    fi
     for g in $(generations "${db}"); do
       if [ "$((10#${g#Data-}))" -gt "$((10#${old#Data-}))" ]; then
-        log "removing partial generation ${db}/${g} (interrupted compaction)"
-        rm -rf -- "${db:?}/${g}"
+        log "removing unverified generation ${db}/${g} (interrupted or failed compaction)"
+        rm -rf -- "${db:?}/${g}" || { log "could not remove ${db}/${g}"; rc=3; }
       fi
     done
+    [ "$(newest "${db}")" = "${old}" ] || { log "${db} still has a generation newer than ${old}"; rc=3; }
   done
+  return "${rc}"
 }
 
-# 1. Finish or roll back a previous run that was interrupted.
+# 1. Finish or roll back a previous run that was interrupted. Runs in both modes. The ledger is kept until it
+#    applied cleanly, so a failed recovery is retried on the next start.
 if [ -s "${LEDGER}" ]; then
   log "applying ledger left by an earlier run"
   apply_ledger "${LEDGER}"
-  mv -f "${LEDGER}" "${LEDGER}.$(date +%s).done"
+  rc=$?
+  if [ "${rc}" -eq 3 ]; then
+    log "an interrupted compaction could not be rolled back; not starting Fuseki on it (ledger kept: ${LEDGER})"
+    exit 3
+  fi
+  [ "${rc}" -eq 0 ] && mv -f "${LEDGER}" "${LEDGER}.$(date +%s).done"
 fi
 # Keep only the last 5 applied ledgers.
 ls -1t "${WORK}"/ledger.*.done 2>/dev/null | tail -n +6 | xargs -r rm -f
+[ "${MODE}" = recover ] && exit 0
+
+[[ "${MIN_MB}" =~ ^[0-9]+$ ]] || { log "FUSEKI_COMPACT_MIN_MB must be a whole number"; exit 1; }
+[[ "${MAX_DBS}" =~ ^[0-9]+$ ]] || { log "FUSEKI_COMPACT_MAX_DATABASES must be a whole number"; exit 1; }
+[[ "${BATCH}" =~ ^[1-9][0-9]*$ ]] || { log "FUSEKI_COMPACT_BATCH must be a positive whole number"; exit 1; }
+mkdir -p "${WORK}"
 
 # 2. Candidates: databases whose newest generation is at least MIN_MB, largest first.
 LIST="${WORK}/candidates"
@@ -132,6 +175,10 @@ for batch in "${LIST}".batch.*; do
   rc=$?
   [ "${rc}" -eq 0 ] || log "a compaction JVM exited with ${rc}; verified databases are still cleaned up, the rest are left as they were"
   apply_ledger "${LEDGER}"
+  if [ $? -eq 3 ]; then
+    log "a failed compaction could not be rolled back; not starting Fuseki on it (ledger kept: ${LEDGER})"
+    exit 3
+  fi
 done
 
 # 4. Totals (apply_ledger already ran after each batch; it is idempotent).

@@ -69,13 +69,14 @@ Compaction copies the live data into a new `Data-NNNN` generation. On Fuseki 3.1
 So the provider compose compacts at start, while Fuseki is stopped (`docker/fuseki/compact-on-start.sh`, wired through `docker/fuseki/entrypoint-with-compaction.sh`):
 
 1. Databases whose current generation is at least `FUSEKI_COMPACT_MIN_MB` (default 8) are compacted in one JVM (Nashorn from the image), largest first, at most `FUSEKI_COMPACT_MAX_DATABASES` per start (default 0 = all).
-2. A ledger records `START` before and `DONE` with quad counts after each database. The old generation is deleted only when the counts match and the new generation exists.
-3. A `START` without `DONE` (crash or kill mid-copy) removes the partial new generation on the next start, so Fuseki never opens a partial copy (Fuseki opens the highest `Data-NNNN`).
-4. Any failure leaves the data as it was and Fuseki starts normally.
+2. A ledger records `START` before and `DONE` with quad counts after each database (`FAIL` if it throws). The old generation is deleted only when both counts are present and equal and the new generation exists.
+3. Every other outcome rolls back to the original: a `START` with nothing after it (crash or kill mid-copy), a `FAIL`, or a `DONE` whose counts differ or are missing all remove every generation newer than the one recorded at `START`. Fuseki opens the highest `Data-NNNN`, so it never starts on a partial or unverified copy.
+4. This recovery runs on every start, also with `FUSEKI_COMPACT_ON_START=false`, and the ledger is kept until it has been applied in full.
+5. Any compaction failure leaves the data as it was and Fuseki starts normally. The one exception: if an unverified copy cannot be rolled back (for example the recorded original is missing), the container exits with code 3 instead of serving it, and the ledger stays in `/fuseki/compaction/` for an operator.
 
 Cost: Fuseki is unavailable while it compacts, about 0.15 s per grown Pod (measured: 100 Pods in 15 s). Reclaiming disk therefore means a planned Fuseki restart, for example in a quiet window (`docker compose restart fuseki`). Use `FUSEKI_COMPACT_MAX_DATABASES` to cap the pause; the largest Pods go first. Set `FUSEKI_COMPACT_ON_START=false` to turn it off.
 
-Test and measure: `scripts/fuseki-compaction-test.sh` (workflow `Fuseki compaction at start`) checks identical quads per Pod, one generation per database, roll-back of an interrupted run, reclaimed disk and working writes.
+Test and measure: `scripts/fuseki-compaction-test.sh` (workflow `Fuseki compaction at start`) checks roll-back of killed, failed and mismatched copies with compaction switched off, identical quads per Pod, one generation per database, reclaimed disk and working writes. `backend/tests/fuseki-compaction-recovery.test.js` covers the ledger cases without Docker.
 
 Newer Jena releases make the online path sufficient: later Fuseki versions accept `deleteOld=true` on `/$/compact` (JENA-2096), and the Jena 6 release notes add releasing database files promptly on deletion, including after compaction (apache/jena#3240). After such an upgrade, compaction can run online without a restart.
 

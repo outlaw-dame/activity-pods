@@ -40,8 +40,9 @@ describe('Fuseki runtime scalability contract', () => {
     expect(COMPOSE_SOURCE).toContain("FUSEKI_COMPACT_ON_START: '${FUSEKI_COMPACT_ON_START:-true}'");
   });
 
-  test('a compaction problem never stops Fuseki from starting, and the image entrypoint still runs', () => {
-    expect(WRAPPER_SOURCE).toMatch(/compact-on-start\.sh \|\| /);
+  test('recovery always runs, a compaction problem never stops Fuseki, and the image entrypoint still runs', () => {
+    // Behaviour is covered in fuseki-compaction-recovery.test.js; this pins the wiring.
+    expect(WRAPPER_SOURCE).toContain('"${COMPACT}" --recover-only');
     expect(WRAPPER_SOURCE).toContain('exec ${FUSEKI_INNER_ENTRYPOINT:-/docker-entrypoint.sh} "$@"');
   });
 
@@ -54,8 +55,8 @@ describe('Fuseki runtime scalability contract', () => {
       COMPACT_JS_SOURCE.indexOf("ledger('DONE ")
     );
     // The shell side deletes old generations only when counts match and the new generation exists.
-    expect(COMPACT_SOURCE).toContain('[ "${before}" = "${after}" ] && [ -d "${db}/${new}" ]');
-    expect(COMPACT_SOURCE).toContain('removing partial generation');
+    expect(COMPACT_SOURCE).toContain('[ -n "${before}" ] && [ "${before}" = "${after}" ] && [ -d "${db}/${new}" ]');
+    expect(COMPACT_SOURCE).toContain('removing unverified generation');
     expect(COMPACT_SOURCE).toContain('rm -rf -- "${db:?}/${g}"');
   });
 

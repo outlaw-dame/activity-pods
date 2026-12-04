@@ -24,10 +24,6 @@ import Header from '../common/Header';
 import { signInWithPasskey } from '../utils/passkeys';
 import { resolveLoginReturn } from './loginNavigationPolicy.mjs';
 
-const BlueskyGlyph = () => (
-  <Box component="img" src="/bluesky-logo.svg" alt="" aria-hidden sx={{ width: 16, height: 16 }} />
-);
-
 // ─── Shared layout wrapper ────────────────────────────────────────────────────
 
 const PageShell = ({ children, titleKey }) => {
@@ -686,40 +682,6 @@ const LogInForm = ({ onLogin, interactionId, redirectTarget }) => {
           </Button>
         </Box>
 
-        <Button
-          variant="outlined"
-          disabled={loading}
-          startIcon={<BlueskyGlyph />}
-          onClick={e => handleSubmit(e, { redirectAfterLogin: '/settings/atproto-link' })}
-          sx={{
-            borderColor: '#1d9bf0',
-            color: '#1d9bf0',
-            borderRadius: 50,
-            px: 2,
-            py: 0.6,
-            minWidth: 0,
-            textTransform: 'none',
-            fontWeight: 700,
-            fontSize: 13,
-            mb: 2,
-            mx: 'auto',
-            display: 'flex',
-            backgroundColor: 'rgba(29,155,240,0.08)',
-            '&:hover': {
-              backgroundColor: 'rgba(29,155,240,0.16)',
-              borderColor: '#1d9bf0'
-            },
-            '& .MuiButton-startIcon': { mr: 0.75 }
-          }}
-          aria-label="Log in and link Bluesky account"
-        >
-          bluesky
-        </Button>
-
-        <Typography sx={{ fontSize: 12, color: '#6b7280', textAlign: 'center', mb: 2, px: 2 }}>
-          Use your MyPod.local username and password on this page. You will enter your Bluesky credentials on the next
-          screen.
-        </Typography>
 
         <Box sx={{ display: 'flex', justifyContent: 'center', gap: 1 }}>
           <Link to="/reset-password" style={{ color: '#aaa', fontSize: 13, textDecoration: 'none' }}>

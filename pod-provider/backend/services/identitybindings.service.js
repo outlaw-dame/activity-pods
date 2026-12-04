@@ -192,6 +192,64 @@ module.exports = {
       }
     },
 
+    /**
+     * Remove a linked external ATProto account from a binding (account
+     * linking is retired). Clears the Bluesky DID, handle and PDS fields and
+     * returns the binding to local mode. Only external, unfenced bindings are
+     * accepted; a locally managed identity is never touched here.
+     */
+    detachExternalAtproto: {
+      params: {
+        canonicalAccountId: { type: 'string', min: 1 }
+      },
+      async handler(ctx) {
+        const canonicalAccountId = String(ctx.params.canonicalAccountId).trim();
+        const { resourceUri } = await this._resolveBindingLocation(canonicalAccountId, ctx);
+        const existing = await this._getBindingResourceOrNull(resourceUri, ctx);
+        if (!existing) {
+          return { detached: false, reason: 'not_found', canonicalAccountId };
+        }
+
+        const before = this._toDto(existing);
+        if (before.atprotoSource !== 'external' && before.atprotoManaged !== false) {
+          return { detached: false, reason: 'not_external', canonicalAccountId };
+        }
+        this._assertUnfencedMutation(existing, 'detachExternalAtproto');
+
+        const now = new Date().toISOString();
+        const resource = this._compactNulls({
+          '@id': resourceUri,
+          '@type': [BINDING_TYPE],
+          [PREDICATES.canonicalAccountId]: before.canonicalAccountId,
+          [PREDICATES.webId]: before.webId,
+          [PREDICATES.activityPubActorId]: before.activityPubActorId || before.webId,
+          [PREDICATES.activityPubHandle]: before.activityPubHandle || null,
+          [PREDICATES.atprotoSource]: 'local',
+          [PREDICATES.atprotoManaged]: true,
+          [PREDICATES.status]: before.status || 'pending',
+          [PREDICATES.repoInitialized]: false,
+          [PREDICATES.createdAt]: before.createdAt || now,
+          [PREDICATES.updatedAt]: now
+        });
+
+        await this.actions.put(
+          { resourceUri, resource, contentType: MIME_TYPES.JSON, webId: 'system' },
+          { parentCtx: ctx }
+        );
+        const saved = await this.actions.get(
+          { resourceUri, webId: 'system', accept: MIME_TYPES.JSON },
+          { parentCtx: ctx }
+        );
+        const dto = this._toDto(saved);
+        await this._syncBindingIndex(ctx, dto);
+        return {
+          detached: true,
+          canonicalAccountId,
+          previousDid: before.atprotoDid || null
+        };
+      }
+    },
+
     upsertRepoBootstrap: {
       params: {
         canonicalAccountId: { type: 'string', min: 1 },

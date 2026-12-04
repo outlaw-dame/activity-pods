@@ -47,6 +47,9 @@ function createCtx({ params, entry, blockSync } = {}) {
         if (blockSync) return blockSync(action, callParams);
         return { sent: true };
       }
+      // ATProto side (see atproto-block-settings.test.js): no linked account here.
+      if (action === 'atproto.block-enforcement.findLinkedSubject') return null;
+      if (action.startsWith('atproto.block-enforcement.')) return { written: true };
       throw new Error(`unexpected call ${action}`);
     })
   };
@@ -118,7 +121,7 @@ describe('dashboard blocks list and the outbox', () => {
     expect(blockSyncCalls(ctx)[0][1]).not.toHaveProperty('subjectActorUri');
   });
 
-  test('an ATProto block entry, and other containers, send nothing', async () => {
+  test('an ATProto block entry, and other containers, send no ActivityPub Block', async () => {
     const service = createService();
     const atproto = createCtx({
       params: { container: 'blocks', data: { subjectCanonicalId: 'did:plc:abc', subjectProtocol: 'atproto' } }
@@ -132,6 +135,13 @@ describe('dashboard blocks list and the outbox', () => {
 
     expect(blockSyncCalls(atproto)).toEqual([]);
     expect(blockSyncCalls(mute)).toEqual([]);
+    // The ATProto entry writes its record instead (atproto.block-enforcement); the mute does nothing.
+    expect(atproto.call).toHaveBeenCalledWith('atproto.block-enforcement.blockFromSettings', {
+      ownerUri: ALICE,
+      subjectCanonicalId: 'did:plc:abc',
+      subjectProtocol: 'atproto'
+    });
+    expect(mute.call.mock.calls.filter(([action]) => action.startsWith('atproto.'))).toEqual([]);
   });
 
   test('the entry is kept when sending the Block fails', async () => {
@@ -376,7 +386,7 @@ describe('dashboard blocks list and the outbox', () => {
     await expect(userSettings.actions.update.call(service, ctx)).rejects.toThrow('subjectCanonicalId is immutable');
   });
 
-  test('deleting an ATProto block entry sends nothing', async () => {
+  test('deleting an ATProto block entry sends no ActivityPub Undo', async () => {
     const service = createService();
     const ctx = createCtx({
       params: { resourceUri: ENTRY_URI },
@@ -387,6 +397,11 @@ describe('dashboard blocks list and the outbox', () => {
     await service.flushBlockSyncs();
 
     expect(blockSyncCalls(ctx)).toEqual([]);
+    expect(ctx.call).toHaveBeenCalledWith('atproto.block-enforcement.unblockFromSettings', {
+      ownerUri: ALICE,
+      subjectCanonicalId: 'did:plc:abc',
+      subjectProtocol: 'atproto'
+    });
   });
 });
 

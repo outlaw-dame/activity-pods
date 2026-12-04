@@ -39,6 +39,7 @@ const MastodonImportPage = () => {
   const [counts, setCounts] = useState<Record<string, number> | null>(null);
   const [problems, setProblems] = useState<RowResult[]>([]);
   const [truncated, setTruncated] = useState(false);
+  const [domainBlocksNotEnforced, setDomainBlocksNotEnforced] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const runImport = useCallback(async () => {
@@ -47,6 +48,7 @@ const MastodonImportPage = () => {
     setError(null);
     setCounts(null);
     setProblems([]);
+    setDomainBlocksNotEnforced(false);
 
     try {
       const { chunks, totalRows, truncated: wasTruncated } = splitMastodonCsv(await file.text());
@@ -60,6 +62,8 @@ const MastodonImportPage = () => {
       // Sequential requests: the backend already parallelises lookups within a chunk.
       for (const chunk of chunks) {
         const result = await dashboardApi.importMastodonCsv(type, chunk.csv);
+        // Imported domain blocks only reject activities when the server enforces trust sources.
+        if (result.domainBlocksEnforced === false) setDomainBlocksNotEnforced(true);
         for (const [status, count] of Object.entries(result.counts || {})) {
           totals[status] = (totals[status] || 0) + Number(count);
         }
@@ -139,6 +143,12 @@ const MastodonImportPage = () => {
             </Alert>
           )}
 
+          {domainBlocksNotEnforced && (
+            <Alert severity="info" sx={{ mt: 2 }}>
+              {translate('app.mastodon_import.domain_blocks_not_enforced')}
+            </Alert>
+          )}
+
           {error && (
             <Alert severity="error" sx={{ mt: 2 }}>
               {translate('app.mastodon_import.failed', { error })}
@@ -169,7 +179,9 @@ const MastodonImportPage = () => {
                     <ListItemText
                       primary={`#${row.line} ${row.value || ''}`}
                       secondary={`${translate(`app.mastodon_import.status_${row.status}`, { _: row.status })}${
-                        row.reason ? ` — ${row.reason}` : ''
+                        row.reason
+                          ? ` — ${translate(`app.mastodon_import.reason_${row.reason}`, { _: row.reason })}`
+                          : ''
                       }`}
                     />
                   </ListItem>

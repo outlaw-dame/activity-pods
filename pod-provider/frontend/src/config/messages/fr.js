@@ -118,13 +118,13 @@ module.exports = {
       locale: 'Langue',
       atproto_link: 'Compte ATProto',
       atproto_link_description: 'Lier un compte ATProto externe existant',
+      export: 'Exporter les données',
+      delete: 'Effacer le compte',
+      developer_mode: 'Mode développeur',
       move_account_here: 'Déménager un compte ici',
       move_account_here_description: 'Récupérer vos abonné·es depuis un autre compte du Fédivers',
       mastodon_import: 'Importer depuis Mastodon',
       mastodon_import_description: 'Abonnements, blocages, masquages et domaines bloqués depuis les exports CSV',
-      export: 'Exporter les données',
-      delete: 'Effacer le compte',
-      developer_mode: 'Mode développeur',
       moderation: 'Modération',
       app_permissions: 'Permissions des applications',
       trust_sources: 'Sources de confiance',
@@ -256,7 +256,8 @@ module.exports = {
         "Vous ne pouvez pas ajouter d'adresses car votre hébergeur n'a pas configuré d'access token pour MapBox"
     },
     message: {
-      authorization_verification_failed: "Impossible de vérifier l’autorisation du fournisseur ou d’ouvrir l’application en toute sécurité. Vérifiez la session du Pod et l’adresse de retour de l’application.",
+      authorization_verification_failed:
+        'Impossible de vérifier l’autorisation du fournisseur ou d’ouvrir l’application en toute sécurité. Vérifiez la session du Pod et l’adresse de retour de l’application.',
       copied_to_clipboard: 'Copié !',
       creating_invite_link: 'Créer...',
       loading_invite_link: 'Chargement en cours...',
@@ -368,7 +369,19 @@ module.exports = {
       status_skipped: 'Ignoré',
       status_invalid: 'Ligne invalide',
       status_failed: 'Échec',
-      failed: "Échec de l'import : %{error}"
+      failed: "Échec de l'import : %{error}",
+      domain_blocks_not_enforced:
+        "Les domaines bloqués ont été enregistrés comme sources de confiance. Ce serveur se contente pour l'instant de journaliser leurs activités (évaluation de confiance en mode observation) ; elles ne sont pas encore rejetées.",
+      reason_blocked: 'vous bloquez ce compte ou son domaine',
+      reason_block_check_failed: "vos blocages n'ont pas pu être vérifiés, le compte n'a donc pas été suivi",
+      reason_target_unreachable: "le compte n'a pas pu être joint",
+      reason_invalid_target: "ce n'est pas une adresse de compte valide",
+      reason_not_an_actor: "ce n'est pas un compte ActivityPub",
+      reason_timeout: "délai dépassé ; relancez l'import pour réessayer",
+      reason_failed: "n'a pas pu être importé",
+      reason_self: "c'est votre propre compte",
+      reason_invalid_account_address: "ce n'est pas une adresse de compte valide",
+      reason_invalid_domain: "ce n'est pas un domaine valide"
     },
     user: {
       unknown: 'Inconnu',

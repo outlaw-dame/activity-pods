@@ -14,6 +14,8 @@ const AS_MOVED_TO = `${AS_NAMESPACE}movedTo`;
 const AS_MOVE = `${AS_NAMESPACE}Move`;
 const FEP_7628_NAMESPACE = 'https://w3id.org/fep/7628#';
 const FEP_7628_MOVED_TO = `${FEP_7628_NAMESPACE}movedTo`;
+// FEP-c648 blocked collection, as master's activitypub-blocked-collection service reads it.
+const BL_BLOCKED = 'https://purl.archive.org/socialweb/blocked#blocked';
 
 // Mastodon refuses a second migration within 30 days of the previous one.
 const MOVE_COOLDOWN_MS = 30 * 24 * 60 * 60 * 1000;
@@ -104,6 +106,48 @@ const extractMovedTo = actor => {
 };
 
 /**
+ * The FEP-c648 blocked collection of a local actor, read with the same
+ * fallbacks as activitypub-blocked-collection.service.js. Null when unknown.
+ */
+const blockedCollectionOf = actor => {
+  if (!actor || typeof actor !== 'object') return null;
+  return idOf(actor.blocked) || idOf(actor['bl:blocked']) || idOf(actor[BL_BLOCKED]) || null;
+};
+
+const TRANSIENT_ERROR_CODES = new Set([
+  'ECONNRESET',
+  'ECONNREFUSED',
+  'ECONNABORTED',
+  'ETIMEDOUT',
+  'ESOCKETTIMEDOUT',
+  'EAI_AGAIN',
+  'EPIPE',
+  'EHOSTUNREACH',
+  'ENETUNREACH'
+]);
+
+/** Moleculer's RequestTimeoutError: the call may still complete after this. */
+const isRequestTimeout = error => error?.name === 'RequestTimeoutError' || error?.type === 'REQUEST_TIMEOUT';
+
+/**
+ * True for failures worth retrying later: HTTP 429/5xx, connection resets and
+ * time-outs, temporary DNS failures. A refused (unsafe) target never is.
+ */
+const isTransientError = error => {
+  if (!error) return false;
+  if (error.code === 'UNSAFE_TARGET' || error.publicCode === 'invalid_target') return false;
+  if (isRequestTimeout(error)) return true;
+  const status = Number(error.status ?? (typeof error.code === 'number' ? error.code : NaN));
+  if (Number.isFinite(status) && status > 0) return status === 429 || (status >= 500 && status < 600);
+  if (TRANSIENT_ERROR_CODES.has(error.code) || TRANSIENT_ERROR_CODES.has(error.errno)) return true;
+  if (error.type === 'request-timeout' || error.name === 'AbortError') return true;
+  const message = String(error.message || '').toLowerCase();
+  return ['timeout', 'timed out', 'socket hang up', 'econnreset', 'etimedout', 'eai_again'].some(part =>
+    message.includes(part)
+  );
+};
+
+/**
  * Accepts `@user@host`, `user@host` and `acct:user@host`.
  * Returns { username, domain, acct } with a lower-cased domain, or null.
  */
@@ -191,6 +235,33 @@ const buildLastMoveQuery = (outboxUri, actorUri) => sanitizeSparqlQuery`
   LIMIT 1
 `;
 
+// Moves this actor sent to `targetUri`, newest first (used to undo a failed send).
+const buildMoveLookupQuery = (outboxUri, actorUri, targetUri) => sanitizeSparqlQuery`
+  PREFIX as: <https://www.w3.org/ns/activitystreams#>
+  SELECT ?move ?published
+  WHERE {
+    <${outboxUri}> as:items ?move .
+    ?move a as:Move ;
+          as:actor <${actorUri}> ;
+          as:target <${targetUri}> .
+    OPTIONAL { ?move as:published ?published . }
+  }
+  ORDER BY DESC(?published)
+  LIMIT 10
+`;
+
+// A Block of `objectUri` in the outbox (confirms a Block post whose answer was lost).
+const buildOutboxBlockLookupQuery = (outboxUri, objectUri) => sanitizeSparqlQuery`
+  PREFIX as: <https://www.w3.org/ns/activitystreams#>
+  SELECT ?block
+  WHERE {
+    <${outboxUri}> as:items ?block .
+    ?block a as:Block ;
+           as:object <${objectUri}> .
+  }
+  LIMIT 1
+`;
+
 const buildBlockLookupQuery = (blockedCollectionUri, targetUri) => sanitizeSparqlQuery`
   PREFIX as: <https://www.w3.org/ns/activitystreams#>
   SELECT ?block
@@ -238,6 +309,7 @@ module.exports = {
   AS_MOVE,
   FEP_7628_NAMESPACE,
   FEP_7628_MOVED_TO,
+  BL_BLOCKED,
   MOVE_COOLDOWN_MS,
   MAX_ALIASES,
   ACTOR_TYPES,
@@ -248,12 +320,17 @@ module.exports = {
   isActorDocument,
   extractAliases,
   extractMovedTo,
+  blockedCollectionOf,
+  isRequestTimeout,
+  isTransientError,
   parseAccountHandle,
   extractActivityPubHref,
   validateInboundMove,
   verifyTargetAliases,
   evaluateMoveCooldown,
   buildLastMoveQuery,
+  buildMoveLookupQuery,
+  buildOutboxBlockLookupQuery,
   buildBlockLookupQuery,
   buildFollowLookupQuery
 };

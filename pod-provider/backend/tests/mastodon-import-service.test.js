@@ -1,14 +1,27 @@
+// The trust evaluator only needs the dataset name (first path segment).
+jest.mock('@semapps/ldp', () => ({
+  getDatasetFromUri: uri => new URL(uri).pathname.split('/')[1]
+}));
+
 const serviceDefinition = require('../services/mastodon-import.service');
 
 const ALICE = 'https://pod.example/alice';
 const actorFor = acct => `https://${acct.split('@')[1]}/users/${acct.split('@')[0]}`;
+
+const timeoutError = () =>
+  Object.assign(new Error('Request is timed out'), { name: 'RequestTimeoutError', code: 504, type: 'REQUEST_TIMEOUT' });
 
 function createHarness({
   following = [],
   existingBlocks = [],
   existingSources = [],
   unresolvable = [],
-  flaky = {}
+  flaky = {},
+  timeouts = {},
+  blockedRows = [],
+  pendingFollowAfterTimeout = false,
+  actor = { id: ALICE, outbox: `${ALICE}/outbox`, blocked: `${ALICE}/blocked` },
+  rateLimited = false
 } = {}) {
   const service = {
     name: 'mastodon-import',
@@ -19,27 +32,53 @@ function createHarness({
   const posted = [];
   const created = [];
   const failures = { ...flaky };
+  const timeoutsLeft = { ...timeouts };
+  const postAttempts = [];
+  let followStored = false;
 
   const call = jest.fn(async (action, params = {}) => {
     switch (action) {
       case 'auth.account.findByWebId':
         return { username: 'alice', webId: ALICE };
       case 'activitypub.actor.get':
-        return { id: ALICE, outbox: `${ALICE}/outbox`, blocked: `${ALICE}/blocked` };
+        return actor;
+      case 'rate-limiter.check':
+        return { allowed: !rateLimited, remaining: 0, resetAt: Date.now() + 60000 };
       case 'user-settings-api.list':
         if (params.container === 'trust-sources') return { data: existingSources };
         return { data: params.container === 'blocks' ? existingBlocks : [] };
       case 'fediverse-move.resolveActor':
-        if (unresolvable.includes(params.identifier)) throw new Error('WebFinger returned no ActivityPub actor link');
+        if (unresolvable.includes(params.identifier)) {
+          throw Object.assign(new Error('That address is not an ActivityPub account'), {
+            code: 422,
+            type: 'ACTOR_NOT_RESOLVABLE',
+            data: { reason: 'not_an_actor' }
+          });
+        }
         return { actorUri: actorFor(params.identifier), actor: {} };
       case 'activitypub.follow.isFollowing':
         return following.includes(params.following);
       case 'triplestore.query':
+        if (params.query.includes('?block') && blockedRows.some(uri => params.query.includes(`<${uri}>`))) {
+          return [{ block: { value: `${ALICE}/activities/block` } }];
+        }
+        if (params.query.includes('as:Follow') && followStored) return [{ follow: { value: `${ALICE}/f` } }];
+        if (params.query.includes('TrustSource')) {
+          return existingSources.filter(item => item['@id']).map(item => ({ resource: { value: item['@id'] } }));
+        }
         return [];
+      case 'ldp.resource.get':
+        return existingSources.find(item => item['@id'] === params.resourceUri) || null;
       case 'user-settings-api.create':
         created.push(params);
         return { data: params.data };
       case 'activitypub.outbox.post':
+        postAttempts.push(params);
+        if (timeoutsLeft[params.object] > 0) {
+          timeoutsLeft[params.object] -= 1;
+          if (pendingFollowAfterTimeout) followStored = true;
+          throw timeoutError();
+        }
         if (failures[params.object] > 0) {
           failures[params.object] -= 1;
           throw Object.assign(new Error('upstream timeout'), { status: 503 });
@@ -53,7 +92,7 @@ function createHarness({
 
   const run = params =>
     serviceDefinition.actions.importCsv.handler.call(service, { meta: { webId: ALICE }, params, call });
-  return { run, posted, created, call };
+  return { run, posted, created, call, postAttempts };
 }
 
 describe('mastodon-import', () => {
@@ -86,7 +125,9 @@ describe('mastodon-import', () => {
     const { run, posted } = createHarness({ unresolvable: ['ghost@gone.example'] });
     const result = await run({ type: 'blocks', csv: 'ghost@gone.example\nspam@bad.example\n' });
 
-    expect(result.rows[0]).toMatchObject({ value: 'ghost@gone.example', status: 'failed' });
+    expect(result.rows[0]).toEqual(
+      expect.objectContaining({ value: 'ghost@gone.example', status: 'failed', reason: 'not_an_actor' })
+    );
     expect(result.rows[1]).toMatchObject({ value: 'spam@bad.example', status: 'blocked' });
     expect(posted).toEqual([expect.objectContaining({ type: 'Block', object: actorFor('spam@bad.example') })]);
   });
@@ -143,6 +184,107 @@ describe('mastodon-import', () => {
     await expect(
       serviceDefinition.actions.importCsv.handler.call({}, { meta: { webId: 'anon' }, params: {}, call: jest.fn() })
     ).rejects.toMatchObject({ code: 401 });
+  });
+
+  test('does not retry a Follow whose post timed out, and reports it', async () => {
+    const carol = actorFor('carol@one.example');
+    const { run, postAttempts } = createHarness({ timeouts: { [carol]: 1 } });
+    const result = await run({ type: 'following', csv: 'carol@one.example\n' });
+    expect(postAttempts).toHaveLength(1);
+    expect(result.rows[0]).toMatchObject({ status: 'failed', reason: 'timeout' });
+  });
+
+  test('counts a timed-out Follow as done when it was stored after all', async () => {
+    const carol = actorFor('carol@one.example');
+    const { run, postAttempts } = createHarness({ timeouts: { [carol]: 1 }, pendingFollowAfterTimeout: true });
+    const result = await run({ type: 'following', csv: 'carol@one.example\n' });
+    expect(postAttempts).toHaveLength(1);
+    expect(result.rows[0]).toMatchObject({ status: 'followed' });
+  });
+
+  test('does not follow blocked accounts or accounts on blocked domains, and fails closed', async () => {
+    const blocked = actorFor('spam@one.example');
+    const { run, posted } = createHarness({
+      blockedRows: [blocked],
+      existingSources: [
+        {
+          '@id': `${ALICE}/data/ts1`,
+          source: 'bad.example',
+          sourceType: 'domain-blocklist',
+          enabled: true,
+          weight: 1,
+          scopes: ['label:actor', 'filter:actor']
+        }
+      ]
+    });
+    const result = await run({
+      type: 'following',
+      csv: 'spam@one.example\ntroll@bad.example\nfriend@good.example\n'
+    });
+    expect(result.rows.map(row => [row.status, row.reason])).toEqual([
+      ['skipped', 'blocked'],
+      ['skipped', 'blocked'],
+      ['followed', undefined]
+    ]);
+    expect(posted.map(activity => activity.object)).toEqual([actorFor('friend@good.example')]);
+
+    const noCollection = createHarness({ actor: { id: ALICE, outbox: `${ALICE}/outbox` } });
+    const closed = await noCollection.run({ type: 'following', csv: 'friend@good.example\n' });
+    expect(closed.rows[0]).toMatchObject({ status: 'skipped', reason: 'block_check_failed' });
+    expect(noCollection.posted).toHaveLength(0);
+  });
+
+  test('reads the blocked collection under bl:blocked when importing blocks', async () => {
+    const already = actorFor('old@one.example');
+    const { run, posted, call } = createHarness({
+      actor: { id: ALICE, outbox: `${ALICE}/outbox`, 'bl:blocked': `${ALICE}/blocked` },
+      blockedRows: [already]
+    });
+    await run({ type: 'blocks', csv: 'old@one.example\n' });
+    expect(posted).toHaveLength(0);
+    expect(
+      call.mock.calls.some(
+        ([action, params]) => action === 'triplestore.query' && params.query.includes(`<${ALICE}/blocked>`)
+      )
+    ).toBe(true);
+  });
+
+  test('caps the invalid rows listed in a response but counts them all', async () => {
+    const { run } = createHarness();
+    const csv = Array.from({ length: 250 }, (_, i) => `bad row ${i}`).join('\n');
+    const result = await run({ type: 'mutes', csv });
+    expect(result.rows).toHaveLength(100);
+    expect(result.counts).toEqual({ invalid: 250 });
+    expect(result.invalidTotal).toBe(250);
+    expect(result.invalidRowsTruncated).toBe(true);
+  });
+
+  test('says whether imported domain blocks are enforced', async () => {
+    const previous = process.env.TRUST_EVAL_MODE;
+    try {
+      delete process.env.TRUST_EVAL_MODE;
+      const observe = await createHarness().run({ type: 'domain_blocks', csv: 'new.example\n' });
+      expect(observe).toMatchObject({ trustEvaluationMode: 'observe', domainBlocksEnforced: false });
+
+      process.env.TRUST_EVAL_MODE = 'enforce';
+      const enforce = await createHarness().run({ type: 'domain_blocks', csv: 'new.example\n' });
+      expect(enforce).toMatchObject({ trustEvaluationMode: 'enforce', domainBlocksEnforced: true });
+
+      const follows = await createHarness().run({ type: 'following', csv: 'carol@one.example\n' });
+      expect(follows).not.toHaveProperty('domainBlocksEnforced');
+    } finally {
+      if (previous === undefined) delete process.env.TRUST_EVAL_MODE;
+      else process.env.TRUST_EVAL_MODE = previous;
+    }
+  });
+
+  test('is rate limited per user', async () => {
+    const { run, posted } = createHarness({ rateLimited: true });
+    await expect(run({ type: 'following', csv: 'carol@one.example\n' })).rejects.toMatchObject({
+      code: 429,
+      type: 'RATE_LIMITED'
+    });
+    expect(posted).toHaveLength(0);
   });
 
   test('caps the number of processed rows', async () => {

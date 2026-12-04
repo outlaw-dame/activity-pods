@@ -21,12 +21,15 @@
  *   to list the moved actor, then Follow the target and Undo the old Follow.
  */
 
+const crypto = require('crypto');
 const fetch = require('node-fetch');
 const { MoleculerError } = require('moleculer').Errors;
+const QueueService = require('moleculer-bull');
 const { ActivitiesHandlerMixin } = require('@semapps/activitypub');
-const dataModel = require('@rdfjs/data-model').default || require('@rdfjs/data-model');
-const { assertSafeTarget } = require('../utils/oauth-http');
+const { assertSafeTarget, guardedAgent } = require('../utils/oauth-http');
 const { retryWithBackoff } = require('../utils/backoff');
+const { enforceUserRateLimit } = require('../utils/user-rate-limit');
+const { findActorDomainBlock } = require('../middlewares/trust-evaluator');
 const {
   AS_ALSO_KNOWN_AS,
   AS_MOVED_TO,
@@ -38,12 +41,16 @@ const {
   isActorDocument,
   extractAliases,
   extractMovedTo,
+  blockedCollectionOf,
+  isRequestTimeout,
+  isTransientError,
   parseAccountHandle,
   extractActivityPubHref,
   validateInboundMove,
   verifyTargetAliases,
   evaluateMoveCooldown,
   buildLastMoveQuery,
+  buildMoveLookupQuery,
   buildBlockLookupQuery,
   buildFollowLookupQuery
 } = require('../utils/fediverse-move');
@@ -53,21 +60,82 @@ const ACTIVITY_ACCEPT =
   'application/activity+json, application/ld+json; profile="https://www.w3.org/ns/activitystreams"';
 const JRD_ACCEPT = 'application/jrd+json, application/json';
 const USER_AGENT = 'ActivityPods (FEP-7628 account move)';
+const RETRY_QUEUE = 'fediverseMoveRetry';
+// Same setting as CONFIG.QUEUE_SERVICE_URL (config/config.js), read directly so
+// this module loads without the full configuration.
+const QUEUE_SERVICE_URL = process.env.SEMAPPS_QUEUE_SERVICE_URL;
 
-const namedNode = value => dataModel.namedNode(value);
-const triple = (subject, predicate, object) =>
-  dataModel.triple
-    ? dataModel.triple(namedNode(subject), namedNode(predicate), namedNode(object))
-    : dataModel.quad(namedNode(subject), namedNode(predicate), namedNode(object));
-
-const isTransientError = error => {
-  const status = Number(error?.status || error?.code);
-  if (status === 429 || (status >= 500 && status < 600)) return true;
-  const message = String(error?.message || '').toLowerCase();
-  return ['timeout', 'econnreset', 'econnrefused', 'etimedout', 'socket hang up', 'network'].some(part =>
-    message.includes(part)
-  );
+// Local RDF/JS terms, as in activitypub-blocked-collection.service.js.
+const DEFAULT_GRAPH = {
+  termType: 'DefaultGraph',
+  value: '',
+  equals(other) {
+    return Boolean(other) && other.termType === 'DefaultGraph';
+  }
 };
+
+const namedNode = value => ({
+  termType: 'NamedNode',
+  value,
+  equals(other) {
+    return Boolean(other) && other.termType === 'NamedNode' && other.value === value;
+  }
+});
+
+const triple = (subject, predicate, object) => ({
+  termType: 'Quad',
+  subject: namedNode(subject),
+  predicate: namedNode(predicate),
+  object: namedNode(object),
+  graph: DEFAULT_GRAPH,
+  value: '',
+  equals(other) {
+    return (
+      Boolean(other) &&
+      other.termType === 'Quad' &&
+      this.subject.equals(other.subject) &&
+      this.predicate.equals(other.predicate) &&
+      this.object.equals(other.object) &&
+      this.graph.equals(other.graph)
+    );
+  }
+});
+
+/**
+ * Errors from resolving or fetching a remote account carry one of these codes;
+ * clients only ever see the code and a fixed message, never the upstream text.
+ *   invalid_target      not an https actor URI or @user@host handle, or an IP address
+ *   target_unreachable  DNS, connection, HTTP or private-network failure
+ *   not_an_actor        the document is not an ActivityPub actor for that URI
+ */
+const RESOLVE_ERROR_MESSAGES = {
+  invalid_target: 'Enter an https:// profile address or an @user@server account address',
+  target_unreachable: 'Could not reach an ActivityPub account at that address',
+  not_an_actor: 'That address is not an ActivityPub account'
+};
+
+const resolveError = (publicCode, message) => Object.assign(new Error(message), { publicCode });
+
+const publicCodeOf = error => {
+  if (error?.publicCode && RESOLVE_ERROR_MESSAGES[error.publicCode]) return error.publicCode;
+  if (error?.code === 'UNSAFE_TARGET') {
+    // A name that resolves to a private address looks like any unreachable
+    // name to the client, so the endpoint cannot be used to probe internal DNS.
+    return error.reason === 'private_address' ? 'target_unreachable' : 'invalid_target';
+  }
+  return 'target_unreachable';
+};
+
+const hostForLog = value => {
+  try {
+    return new URL(String(value)).host;
+  } catch {
+    const handle = parseAccountHandle(String(value || ''));
+    return handle ? handle.domain : null;
+  }
+};
+
+const hashKey = value => crypto.createHash('sha256').update(value).digest('hex').slice(0, 32);
 
 /**
  * Small insertion-ordered map with per-entry expiry and a hard size cap, used
@@ -97,6 +165,17 @@ class BoundedTtlMap {
     }
   }
 
+  /** Adds one to a counter whose window starts with its first increment. */
+  increment(key, ttlMs, now = Date.now()) {
+    const entry = this.entries.get(key);
+    if (entry && entry.expiresAt > now) {
+      entry.value += 1;
+      return entry.value;
+    }
+    this.set(key, 1, ttlMs, now);
+    return 1;
+  }
+
   delete(key) {
     this.entries.delete(key);
   }
@@ -104,7 +183,9 @@ class BoundedTtlMap {
 
 module.exports = {
   name: 'fediverse-move',
-  mixins: [ActivitiesHandlerMixin],
+  // The Bull queue (when configured) carries delayed retries of inbound Moves
+  // across restarts; without it they are kept in memory (see scheduleInboundRetry).
+  mixins: [ActivitiesHandlerMixin, ...(QUEUE_SERVICE_URL ? [QueueService(QUEUE_SERVICE_URL)] : [])],
   dependencies: ['api', 'ldp.resource', 'ontologies', 'activitypub.outbox', 'activitypub.follow'],
 
   settings: {
@@ -115,10 +196,18 @@ module.exports = {
     maxResponseBytes: 512 * 1024,
     maxRedirects: 3,
     fetchRetries: 2,
+    // A positive target verification is reused for this long by every recipient.
     verificationCacheTtlMs: 10 * 60 * 1000,
-    // Inbound Move verification attempts allowed per moved (old) actor per window.
+    // A failed one (unreachable target, missing alias) is reused briefly, so the
+    // other local recipients of the same Move do not each refetch the target.
+    failedVerificationTtlMs: 60 * 1000,
+    // Target fetches allowed per (moved actor, target) per window. Fetches that
+    // fail transiently (time-out, 5xx, 429) do not count.
     inboundRateLimit: { windowMs: 60 * 60 * 1000, max: 5 },
-    // A processed (recipient, old actor, target) triple is ignored for this long.
+    // Recipients whose Move could not be verified yet (target unreachable for
+    // now, or rate limited) are retried later with exponential backoff.
+    inboundRetry: { maxAttempts: 5, baseDelayMs: 10 * 60 * 1000, maxDelayMs: 6 * 60 * 60 * 1000, maxPending: 1000 },
+    // A processed (recipient, moved actor) pair is ignored for this long.
     processedTtlMs: 7 * 24 * 60 * 60 * 1000,
     maxTrackedEntries: 10000
   },
@@ -128,6 +217,14 @@ module.exports = {
     this.verificationAttempts = new BoundedTtlMap(this.settings.maxTrackedEntries);
     this.processedMoves = new BoundedTtlMap(this.settings.maxTrackedEntries);
     this.inFlight = new Map();
+    this.serialLocks = new Map();
+    this.outboundInFlight = new Map();
+    this.pendingRetries = new Map();
+  },
+
+  stopped() {
+    for (const timer of this.pendingRetries.values()) clearTimeout(timer);
+    this.pendingRetries.clear();
   },
 
   async started() {
@@ -187,15 +284,12 @@ module.exports = {
       },
       async handler(ctx) {
         const webId = this.requireWebId(ctx);
+        await enforceUserRateLimit(ctx, 'fediverse_move_alias', webId, this.logger);
         const { actor, dataset } = await this.getLocalActor(ctx, webId);
         const aliases = extractAliases(actor);
 
         const resolved = await this.resolveActorIdentifier(ctx, ctx.params.alias, webId).catch(error => {
-          throw new MoleculerError(
-            `Could not find an ActivityPub account at ${ctx.params.alias}: ${error.message}`,
-            422,
-            'ALIAS_NOT_RESOLVABLE'
-          );
+          throw this.publicResolveError(error, ctx.params.alias, 'ALIAS_NOT_RESOLVABLE');
         });
         const aliasUri = resolved.actorUri;
 
@@ -221,6 +315,7 @@ module.exports = {
       },
       async handler(ctx) {
         const webId = this.requireWebId(ctx);
+        await enforceUserRateLimit(ctx, 'fediverse_move_alias', webId, this.logger);
         const { actor, dataset } = await this.getLocalActor(ctx, webId);
         const aliases = extractAliases(actor);
 
@@ -246,14 +341,17 @@ module.exports = {
       },
       async handler(ctx) {
         const webId = this.requireWebId(ctx);
-        return this.withLock(`outbound:${webId}`, () => this.performOutboundMove(ctx, webId, ctx.params.target));
+        await enforceUserRateLimit(ctx, 'fediverse_move', webId, this.logger);
+        return this.runOutbound(webId, { kind: 'move', target: ctx.params.target }, () =>
+          this.performOutboundMove(ctx, webId, ctx.params.target)
+        );
       }
     },
 
     cancelMove: {
       async handler(ctx) {
         const webId = this.requireWebId(ctx);
-        return this.withLock(`outbound:${webId}`, async () => {
+        return this.runOutbound(webId, { kind: 'cancel' }, async () => {
           const { actor, dataset } = await this.getLocalActor(ctx, webId);
           const movedTo = extractMovedTo(actor);
           if (!movedTo) return { movedTo: null, cancelled: false };
@@ -276,7 +374,9 @@ module.exports = {
         signAs: { type: 'string', optional: true }
       },
       async handler(ctx) {
-        return this.resolveActorIdentifier(ctx, ctx.params.identifier, ctx.params.signAs);
+        return this.resolveActorIdentifier(ctx, ctx.params.identifier, ctx.params.signAs).catch(error => {
+          throw this.publicResolveError(error, ctx.params.identifier, 'ACTOR_NOT_RESOLVABLE');
+        });
       }
     }
   },
@@ -301,6 +401,17 @@ module.exports = {
     }
   },
 
+  // Processed only when the Bull mixin is present (SEMAPPS_QUEUE_SERVICE_URL set).
+  queues: {
+    [RETRY_QUEUE]: {
+      name: '*',
+      concurrency: 2,
+      async process(job) {
+        return this.runInboundRetry(job.data);
+      }
+    }
+  },
+
   methods: {
     requireWebId(ctx) {
       const webId = ctx.meta.webId;
@@ -320,6 +431,7 @@ module.exports = {
       }
     },
 
+    /** Concurrent callers with the same key share one run and its result. */
     async withLock(key, fn) {
       if (this.inFlight.has(key)) {
         return this.inFlight.get(key);
@@ -329,6 +441,55 @@ module.exports = {
         .finally(() => this.inFlight.delete(key));
       this.inFlight.set(key, promise);
       return promise;
+    },
+
+    /** Callers with the same key run one after the other, each with its own result. */
+    withSerialLock(key, fn) {
+      const previous = this.serialLocks.get(key) || Promise.resolve();
+      const run = previous.then(fn);
+      const tail = run.then(
+        () => undefined,
+        () => undefined
+      );
+      this.serialLocks.set(key, tail);
+      tail.then(() => {
+        if (this.serialLocks.get(key) === tail) this.serialLocks.delete(key);
+      });
+      return run;
+    },
+
+    /**
+     * One outbound move operation per account at a time. A repeat of the same
+     * request shares the running one; a different one (another target, or a
+     * cancel during a move) is refused instead of silently getting the first
+     * request's result.
+     */
+    runOutbound(webId, operation, fn) {
+      const current = this.outboundInFlight.get(webId);
+      if (current) {
+        if (current.kind === operation.kind && current.target === operation.target) return current.promise;
+        throw new MoleculerError(
+          'Another move operation is already in progress for this account',
+          409,
+          'MOVE_IN_PROGRESS'
+        );
+      }
+      const promise = Promise.resolve()
+        .then(fn)
+        .finally(() => this.outboundInFlight.delete(webId));
+      this.outboundInFlight.set(webId, { ...operation, promise });
+      return promise;
+    },
+
+    /** Turns a resolution failure into a client error with a fixed message and code. */
+    publicResolveError(error, identifier, type) {
+      const reason = publicCodeOf(error);
+      this.logger.info('[fediverse-move] could not resolve account', {
+        host: hostForLog(identifier),
+        reason,
+        error: error?.message
+      });
+      return new MoleculerError(RESOLVE_ERROR_MESSAGES[reason], 422, type, { reason });
     },
 
     async getLocalActor(ctx, actorUri) {
@@ -413,11 +574,7 @@ module.exports = {
       }
 
       const resolved = await this.resolveActorIdentifier(ctx, targetInput, webId).catch(error => {
-        throw new MoleculerError(
-          `Could not find an ActivityPub account at ${targetInput}: ${error.message}`,
-          422,
-          'TARGET_NOT_RESOLVABLE'
-        );
+        throw this.publicResolveError(error, targetInput, 'TARGET_NOT_RESOLVABLE');
       });
       const targetUri = resolved.actorUri;
       if (targetUri === webId) {
@@ -441,6 +598,7 @@ module.exports = {
 
       await this.patchActor(ctx, webId, dataset, { add: [triple(webId, AS_MOVED_TO, targetUri)] });
 
+      const startedAt = Date.now();
       let moveActivity;
       try {
         moveActivity = await ctx.call('activitypub.outbox.post', {
@@ -453,12 +611,26 @@ module.exports = {
           to: followers
         });
       } catch (error) {
-        // Do not leave a redirect in place when no Move went out.
+        if (isRequestTimeout(error)) {
+          // The post may still complete after the call timed out, so neither
+          // movedTo nor a stored Move is undone; the status shows movedTo and
+          // the owner can cancel.
+          this.logger.warn('[fediverse-move] Move post timed out; keeping movedTo', { webId, targetUri });
+          throw new MoleculerError(
+            'The move is taking longer than expected. Check its status again in a moment.',
+            504,
+            'MOVE_PENDING'
+          );
+        }
+        this.logger.error('[fediverse-move] Move could not be posted; rolling back', { webId, error: error.message });
+        // Do not leave a redirect in place when no Move went out, nor a stored
+        // Move that would start the 30-day cooldown.
         await this.patchActor(ctx, webId, dataset, { remove: [triple(webId, AS_MOVED_TO, targetUri)] }).catch(
           rollbackError =>
             this.logger.error('[fediverse-move] movedTo rollback failed', { webId, error: rollbackError.message })
         );
-        throw error;
+        await this.removeStoredMoves(ctx, actor, targetUri, dataset, startedAt);
+        throw new MoleculerError('The move could not be sent. Nothing was changed.', 502, 'MOVE_FAILED');
       }
 
       await this.announceActorUpdate(ctx, actor);
@@ -470,10 +642,56 @@ module.exports = {
     },
 
     /**
-     * Inbound Move. Returns a status string for tests and logs; never throws for
-     * a Move that simply fails verification (those are ignored).
+     * Removes Moves to `targetUri` stored since `sinceMs` from the outbox (and
+     * deletes them), after a failed send. Best effort: failures are logged.
      */
-    async handleInboundMove(ctx, activity, recipientUri) {
+    async removeStoredMoves(ctx, actor, targetUri, dataset, sinceMs) {
+      const actorUri = idOf(actor?.id || actor?.['@id']);
+      const outbox = normalizeHttpIri(actor?.outbox, { allowHttp: true });
+      const target = normalizeHttpIri(targetUri, { allowHttp: true });
+      if (!actorUri || !outbox || !target) return;
+      try {
+        const rows = await ctx.call('triplestore.query', {
+          query: buildMoveLookupQuery(outbox, actorUri, target),
+          webId: 'system',
+          dataset
+        });
+        // Allow for clock differences between this process and the triplestore writer.
+        const since = sinceMs - 60 * 1000;
+        const moves = (Array.isArray(rows) ? rows : [])
+          .filter(row => {
+            const published = Date.parse(row?.published?.value || '');
+            return !Number.isFinite(published) || published >= since;
+          })
+          .map(row => row?.move?.value)
+          .filter(Boolean);
+        for (const moveUri of moves) {
+          await ctx.call(
+            'activitypub.collection.remove',
+            { collectionUri: outbox, itemUri: moveUri },
+            { meta: { dataset } }
+          );
+          await ctx
+            .call('ldp.resource.delete', { resourceUri: moveUri, webId: 'system' }, { meta: { dataset } })
+            .catch(error =>
+              this.logger.warn('[fediverse-move] could not delete a failed Move', { moveUri, error: error.message })
+            );
+          this.logger.info('[fediverse-move] removed a Move that was not sent', { moveUri });
+        }
+      } catch (error) {
+        this.logger.error('[fediverse-move] could not clean up a failed Move', { actorUri, error: error.message });
+      }
+    },
+
+    /**
+     * Inbound Move. Returns a status for tests and logs; never throws for a Move
+     * that simply fails verification (those are ignored).
+     *
+     * One Move per (recipient, moved actor) is applied: the lock and the
+     * processed marker leave the target out, so two Moves of the same account
+     * to different targets cannot both apply.
+     */
+    async handleInboundMove(ctx, activity, recipientUri, { attempt = 0 } = {}) {
       const check = validateInboundMove(activity);
       if (!check.ok) {
         this.logger.info('[fediverse-move] ignoring invalid Move', { reason: check.reason, recipientUri });
@@ -488,11 +706,25 @@ module.exports = {
         return { status: 'ignored', reason: 'recipient_is_party' };
       }
 
-      const processedKey = `${recipientUri}\n${oldActor}\n${targetUri}`;
-      if (this.processedMoves.get(processedKey)) return { status: 'duplicate' };
+      const retryMove = {
+        id: idOf(activity.id || activity['@id']),
+        type: 'Move',
+        actor: check.actorUri,
+        object: check.objectUri,
+        target: check.targetUri
+      };
+      const processedKey = `${recipientUri}\n${oldActor}`;
+      const alreadyProcessed = () => {
+        const done = this.processedMoves.get(processedKey);
+        if (!done) return null;
+        return done.targetUri === targetUri ? { status: 'duplicate' } : { status: 'ignored', reason: 'already_moved' };
+      };
+      const early = alreadyProcessed();
+      if (early) return early;
 
-      return this.withLock(`inbound:${processedKey}`, async () => {
-        if (this.processedMoves.get(processedKey)) return { status: 'duplicate' };
+      return this.withSerialLock(`inbound:${processedKey}`, async () => {
+        const processed = alreadyProcessed();
+        if (processed) return processed;
 
         const verification = await this.verifyInboundTarget(ctx, oldActor, targetUri, recipientUri);
         if (!verification.ok) {
@@ -501,18 +733,114 @@ module.exports = {
             targetUri,
             reason: verification.reason
           });
-          return { status: 'ignored', reason: verification.reason };
+          const result = { status: 'ignored', reason: verification.reason };
+          const retriable =
+            verification.reason === 'rate_limited' ||
+            (verification.reason === 'target_unreachable' && verification.transient);
+          if (retriable) this.attachRetry(result, retryMove, recipientUri, attempt);
+          return result;
         }
 
         const result = await this.migrateFollow(ctx, recipientUri, oldActor, targetUri);
-        this.processedMoves.set(processedKey, result.status, this.settings.processedTtlMs);
+        if (result.status === 'block_check_failed') {
+          // Nothing was changed; try again later rather than following blindly.
+          if (result.transient) this.attachRetry(result, retryMove, recipientUri, attempt);
+          delete result.transient;
+          return result;
+        }
+        this.processedMoves.set(processedKey, { targetUri, status: result.status }, this.settings.processedTtlMs);
         return result;
       });
     },
 
+    attachRetry(result, move, recipientUri, attempt) {
+      const scheduled = this.scheduleInboundRetry(move, recipientUri, attempt);
+      if (scheduled) result.retryInMs = scheduled.delayMs;
+      return result;
+    },
+
+    /** Delay before retry number `attempt + 1`: exponential, capped, half jittered. */
+    retryDelayMs(attempt) {
+      const { baseDelayMs, maxDelayMs } = this.settings.inboundRetry;
+      const ceiling = Math.min(maxDelayMs, baseDelayMs * 2 ** attempt);
+      return Math.floor(ceiling / 2 + Math.random() * (ceiling / 2));
+    },
+
     /**
-     * Fetches the target once per (old actor, target) for all local recipients,
-     * with a per-old-actor attempt limit so a remote cannot make us refetch in a loop.
+     * Schedules a later attempt for one recipient of a Move that could not be
+     * verified yet. Uses the Bull queue when one is configured (survives
+     * restarts, shared by all nodes); otherwise a bounded in-memory timer.
+     * Returns { delayMs } or null when no retry was scheduled.
+     */
+    scheduleInboundRetry(move, recipientUri, attempt) {
+      const { maxAttempts, maxPending } = this.settings.inboundRetry;
+      const logContext = { recipientUri, oldActor: move.object, targetUri: move.target, attempt: attempt + 1 };
+      if (attempt >= maxAttempts) {
+        this.logger.warn('[fediverse-move] giving up on an inbound Move after retries', logContext);
+        return null;
+      }
+      const key = `${recipientUri}\n${move.object}\n${move.target}`;
+      const delayMs = this.retryDelayMs(attempt);
+      const payload = { recipientUri, attempt: attempt + 1, move };
+
+      if (typeof this.createJob === 'function') {
+        Promise.resolve()
+          .then(() =>
+            this.createJob(RETRY_QUEUE, 'retry', payload, {
+              delay: delayMs,
+              jobId: `fediverse-move:${hashKey(key)}:${attempt + 1}`,
+              attempts: 1,
+              removeOnComplete: true,
+              removeOnFail: 100
+            })
+          )
+          .catch(error =>
+            this.logger.warn('[fediverse-move] could not queue an inbound Move retry', {
+              ...logContext,
+              error: error.message
+            })
+          );
+        this.logger.info('[fediverse-move] inbound Move retry queued', { ...logContext, delayMs });
+        return { delayMs };
+      }
+
+      if (this.pendingRetries.has(key)) return { delayMs: null };
+      if (this.pendingRetries.size >= maxPending) {
+        this.logger.warn('[fediverse-move] too many pending inbound Move retries; dropping one', logContext);
+        return null;
+      }
+      const timer = setTimeout(() => {
+        this.pendingRetries.delete(key);
+        this.runInboundRetry(payload).catch(error =>
+          this.logger.warn('[fediverse-move] inbound Move retry failed', { ...logContext, error: error.message })
+        );
+      }, delayMs);
+      if (typeof timer.unref === 'function') timer.unref();
+      this.pendingRetries.set(key, timer);
+      this.logger.info('[fediverse-move] inbound Move retry scheduled in memory (no job queue configured)', {
+        ...logContext,
+        delayMs
+      });
+      return { delayMs };
+    },
+
+    async runInboundRetry({ recipientUri, attempt, move }) {
+      const result = await this.handleInboundMove(this.broker, move, recipientUri, { attempt });
+      this.logger.info('[fediverse-move] inbound Move retry result', {
+        recipientUri,
+        oldActor: move?.object,
+        attempt,
+        status: result.status,
+        reason: result.reason
+      });
+      return result;
+    },
+
+    /**
+     * Fetches the target once per (moved actor, target) for all local
+     * recipients. Verdicts are cached (successes for longer than failures) and
+     * definitive fetches are limited per (moved actor, target) and window, so a
+     * remote cannot make us refetch in a loop; transient failures do not count.
      */
     async verifyInboundTarget(ctx, oldActor, targetUri, signAs) {
       const cacheKey = `${oldActor}\n${targetUri}`;
@@ -524,24 +852,37 @@ module.exports = {
         if (again) return again;
 
         const { windowMs, max } = this.settings.inboundRateLimit;
-        const attempts = this.verificationAttempts.get(oldActor) || 0;
+        const attempts = this.verificationAttempts.get(cacheKey) || 0;
         if (attempts >= max) {
-          this.logger.warn('[fediverse-move] Move verification rate limit reached', { oldActor });
+          this.logger.warn('[fediverse-move] Move verification rate limit reached', { oldActor, targetUri });
           return { ok: false, reason: 'rate_limited' };
         }
-        this.verificationAttempts.set(oldActor, attempts + 1, windowMs);
 
         let targetDocument;
         try {
+          // There is no instance actor in a pod provider: the request is signed
+          // as the recipient, for servers that require signed fetches.
           targetDocument = await this.fetchActorDocument(ctx, targetUri, signAs);
         } catch (error) {
-          this.logger.info('[fediverse-move] could not fetch Move target', { targetUri, error: error.message });
-          return { ok: false, reason: 'target_unreachable' };
+          const transient = isTransientError(error);
+          this.logger.info('[fediverse-move] could not fetch Move target', {
+            targetUri,
+            transient,
+            error: error.message
+          });
+          if (!transient) this.verificationAttempts.increment(cacheKey, windowMs);
+          const verdict = { ok: false, reason: 'target_unreachable', transient };
+          this.verifiedTargets.set(cacheKey, verdict, this.settings.failedVerificationTtlMs);
+          return verdict;
         }
 
+        this.verificationAttempts.increment(cacheKey, windowMs);
         const verdict = verifyTargetAliases(targetDocument, targetUri, oldActor);
-        // Only successes are cached; a failure may be fixed by the target adding the alias.
-        if (verdict.ok) this.verifiedTargets.set(cacheKey, verdict, this.settings.verificationCacheTtlMs);
+        this.verifiedTargets.set(
+          cacheKey,
+          verdict,
+          verdict.ok ? this.settings.verificationCacheTtlMs : this.settings.failedVerificationTtlMs
+        );
         return verdict;
       });
     },
@@ -552,9 +893,14 @@ module.exports = {
       const followsOld = await this.isFollowing(ctx, recipientUri, oldActor, dataset);
       if (!followsOld) return { status: 'not_following' };
 
-      if (await this.isBlocking(ctx, recipient, targetUri, dataset)) {
+      const blockState = await this.getBlockState(ctx, recipient, recipientUri, targetUri, dataset);
+      if (blockState.blocked) {
         // Keep the existing relationship rather than following an account this person blocked.
-        return { status: 'target_blocked' };
+        return { status: 'target_blocked', reason: blockState.reason };
+      }
+      if (blockState.unknown) {
+        // Fail closed: without knowing the blocks, do not follow anyone on this person's behalf.
+        return { status: 'block_check_failed', transient: blockState.transient };
       }
 
       const outbox = idOf(recipient.outbox);
@@ -595,21 +941,41 @@ module.exports = {
       return Boolean(await ctx.call('activitypub.follow.isFollowing', { follower, following }, { meta: { dataset } }));
     },
 
-    async isBlocking(ctx, recipient, targetUri, dataset) {
-      const blocked = normalizeHttpIri(recipient?.blocked, { allowHttp: true });
+    /**
+     * Whether the recipient blocks the target, through their FEP-c648 blocked
+     * collection or a domain-blocklist trust source. Returns
+     *   { blocked: true, reason }        blocked
+     *   { unknown: true, transient }     could not be determined (callers fail closed)
+     *   {}                               not blocked
+     */
+    async getBlockState(ctx, recipient, recipientUri, targetUri, dataset) {
+      const blocked = normalizeHttpIri(blockedCollectionOf(recipient), { allowHttp: true });
       const target = normalizeHttpIri(targetUri, { allowHttp: true });
-      if (!blocked || !target) return false;
+      if (!blocked || !target) {
+        this.logger.warn("[fediverse-move] blocked collection unknown; not following on the recipient's behalf", {
+          recipientUri
+        });
+        return { unknown: true, transient: false };
+      }
       try {
         const rows = await ctx.call('triplestore.query', {
           query: buildBlockLookupQuery(blocked, target),
           webId: 'system',
           dataset
         });
-        return Array.isArray(rows) && rows.length > 0;
+        if (Array.isArray(rows) && rows.length > 0) return { blocked: true, reason: 'blocked_actor' };
       } catch (error) {
         this.logger.warn('[fediverse-move] block lookup failed', { error: error.message });
-        return false;
+        return { unknown: true, transient: true };
       }
+      try {
+        const domainBlock = await findActorDomainBlock(ctx, recipientUri, target);
+        if (domainBlock) return { blocked: true, reason: 'blocked_domain' };
+      } catch (error) {
+        this.logger.warn('[fediverse-move] domain block lookup failed', { error: error.message });
+        return { unknown: true, transient: true };
+      }
+      return {};
     },
 
     async findFollowActivity(ctx, outbox, followedUri, dataset) {
@@ -637,20 +1003,31 @@ module.exports = {
       const value = String(identifier || '').trim();
       let actorUri;
 
-      const handle = value.startsWith('http://') || value.startsWith('https://') ? null : parseAccountHandle(value);
+      const isUrl = value.startsWith('http://') || value.startsWith('https://');
+      const handle = isUrl ? null : parseAccountHandle(value);
       if (handle) {
         actorUri = await this.webfinger(ctx, handle);
-      } else {
+      } else if (isUrl) {
         actorUri = value;
+      } else {
+        throw resolveError('invalid_target', 'not an https:// ActivityPub actor URI or @user@host handle');
       }
 
       const allowHttp = this.settings.allowInsecureTargets || this.isLocalUri(actorUri);
       const safeUri = normalizeHttpIri(actorUri, { allowHttp });
-      if (!safeUri) throw new Error('not an https:// ActivityPub actor URI or @user@host handle');
+      if (!safeUri) {
+        // A WebFinger answer pointing elsewhere is the remote's fault, not the input's.
+        throw resolveError(
+          handle ? 'not_an_actor' : 'invalid_target',
+          'not an https:// ActivityPub actor URI or @user@host handle'
+        );
+      }
 
       const actor = await this.fetchActorDocument(ctx, safeUri, signAs);
-      if (!isActorDocument(actor)) throw new Error('the document is not an ActivityPub actor');
-      if (idOf(actor.id || actor['@id']) !== safeUri) throw new Error('the actor id does not match its URI');
+      if (!isActorDocument(actor)) throw resolveError('not_an_actor', 'the document is not an ActivityPub actor');
+      if (idOf(actor.id || actor['@id']) !== safeUri) {
+        throw resolveError('not_an_actor', 'the actor id does not match its URI');
+      }
       return { actorUri: safeUri, actor };
     },
 
@@ -667,7 +1044,7 @@ module.exports = {
       }
 
       const href = extractActivityPubHref(jrd);
-      if (!href) throw new Error('WebFinger returned no ActivityPub actor link');
+      if (!href) throw resolveError('not_an_actor', 'WebFinger returned no ActivityPub actor link');
       return href;
     },
 
@@ -683,11 +1060,13 @@ module.exports = {
     },
 
     /**
-     * GET a JSON document from the network with SSRF guards: https only, every
-     * hop's host must resolve to public addresses, redirects are followed by
-     * hand (max 3, re-validated), bounded size and time, transient retries.
-     * When signAs is a local actor the request carries an HTTP signature so
-     * servers in authorized-fetch mode answer.
+     * GET a JSON document from the network with SSRF guards: https only, DNS
+     * names only (no IP literals), every hop's host must resolve to public
+     * addresses only, and the connection itself goes through an agent whose
+     * lookup validates the addresses again (DNS rebinding). Redirects are
+     * followed by hand (max 3, re-validated), bounded size and time,
+     * transient retries. When signAs is a local actor the request carries an
+     * HTTP signature so servers in authorized-fetch mode answer.
      */
     async safeFetchJson(ctx, url, { accept, signAs } = {}) {
       return retryWithBackoff(() => this.safeFetchJsonOnce(ctx, url, { accept, signAs }), {
@@ -722,12 +1101,13 @@ module.exports = {
           headers,
           redirect: 'manual',
           timeout: this.settings.requestTimeoutMs,
-          size: this.settings.maxResponseBytes
+          size: this.settings.maxResponseBytes,
+          ...(this.settings.allowInsecureTargets ? {} : { agent: guardedAgent })
         });
 
         if (response.status >= 300 && response.status < 400) {
           const location = response.headers.get('location');
-          if (!location) throw Object.assign(new Error(`redirect without location`), { status: response.status });
+          if (!location) throw Object.assign(new Error('redirect without location'), { status: response.status });
           currentUrl = new URL(location, currentUrl).href;
           continue;
         }
@@ -742,8 +1122,8 @@ module.exports = {
     async assertFetchable(url) {
       if (this.settings.allowInsecureTargets) return;
       const safe = normalizeHttpIri(url);
-      if (!safe) throw new Error('only https:// URLs can be fetched');
-      await assertSafeTarget(safe, false);
+      if (!safe) throw resolveError('invalid_target', 'only https:// URLs can be fetched');
+      await assertSafeTarget(safe, false, { rejectIpLiteral: true });
     }
   }
 };

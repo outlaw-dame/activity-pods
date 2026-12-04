@@ -1,6 +1,10 @@
 jest.mock('@semapps/activitypub', () => ({
   ActivitiesHandlerMixin: {}
 }));
+// The trust evaluator only needs the dataset name (first path segment).
+jest.mock('@semapps/ldp', () => ({
+  getDatasetFromUri: uri => new URL(uri).pathname.split('/')[1]
+}));
 
 const serviceDefinition = require('../services/fediverse-move.service');
 
@@ -39,21 +43,27 @@ function createService({ settings = {}, remoteDocs = {} } = {}) {
     ...serviceDefinition.methods
   };
   serviceDefinition.created.call(service);
-  // Network is never touched: remote documents come from this map.
+  // Network is never touched: remote documents come from this map; a value
+  // that is an Error is thrown instead.
   service.safeFetchJson = jest.fn(async (ctx, url) => {
     if (!(url in remoteDocs)) throw Object.assign(new Error('not found'), { status: 404 });
-    return remoteDocs[url];
+    const doc = typeof remoteDocs[url] === 'function' ? remoteDocs[url]() : remoteDocs[url];
+    if (doc instanceof Error) throw doc;
+    return doc;
   });
   return service;
 }
+
+const unavailable = () => Object.assign(new Error('remote server answered 503'), { status: 503 });
 
 /**
  * Fake broker for one pod provider: local actors, follows, outbox records and
  * patched actor triples. Returns { ctx, calls, posted, patches }.
  */
-function createCtx({ webId = ALICE, actors = {}, following = {}, queries = {} } = {}) {
+function createCtx({ webId = ALICE, actors = {}, following = {}, queries = {}, rateLimit = {} } = {}) {
   const posted = [];
   const patches = [];
+  const removed = [];
   const call = jest.fn(async (action, params = {}) => {
     switch (action) {
       case 'auth.account.findByWebId': {
@@ -66,7 +76,10 @@ function createCtx({ webId = ALICE, actors = {}, following = {}, queries = {} } 
         patches.push(params);
         return undefined;
       case 'activitypub.outbox.post': {
-        if (queries.failPost && queries.failPost(params)) throw new Error('outbox unavailable');
+        if (queries.failPost && queries.failPost(params)) {
+          const failure = queries.failPost(params);
+          throw failure instanceof Error ? failure : new Error('outbox unavailable');
+        }
         const activity = { ...params, id: `${params.actor}/activities/${posted.length + 1}` };
         posted.push(activity);
         return activity;
@@ -74,17 +87,31 @@ function createCtx({ webId = ALICE, actors = {}, following = {}, queries = {} } 
       case 'activitypub.follow.isFollowing':
         return Boolean(following[params.follower]?.includes(params.following));
       case 'triplestore.query':
+        if (params.query.includes('as:target')) return queries.storedMoves || [];
         if (params.query.includes('as:Move')) return queries.lastMove || [];
         if (params.query.includes('as:Follow')) return queries.follow || [];
-        if (params.query.includes('?block')) return queries.block || [];
+        if (params.query.includes('?block')) {
+          if (queries.block instanceof Error) throw queries.block;
+          return queries.block || [];
+        }
+        if (params.query.includes('TrustSource'))
+          return (queries.trustSources || []).map(ts => ({ resource: { value: ts['@id'] } }));
         return [];
+      case 'ldp.resource.get':
+        return (queries.trustSources || []).find(ts => ts['@id'] === params.resourceUri) || null;
+      case 'activitypub.collection.remove':
+      case 'ldp.resource.delete':
+        removed.push({ action, ...params });
+        return undefined;
+      case 'rate-limiter.check':
+        return { allowed: !rateLimit[params.bucket], remaining: 0, resetAt: Date.now() + 60000 };
       case 'signature.generateSignatureHeaders':
         return {};
       default:
         throw new Error(`unexpected call ${action}`);
     }
   });
-  return { ctx: { meta: { webId }, params: {}, call }, posted, patches };
+  return { ctx: { meta: { webId }, params: {}, call }, posted, patches, removed, call };
 }
 
 const patchedValues = (patches, kind, predicate) =>
@@ -259,7 +286,7 @@ describe('fediverse-move: inbound Move', () => {
     const third = await service.handleInboundMove(ctx, move, BOB);
 
     expect(first).toEqual({ status: 'migrated', followed: true });
-    expect(second).toEqual(first);
+    expect(second).toEqual({ status: 'duplicate' });
     expect(third).toEqual({ status: 'duplicate' });
     expect(posted.map(a => a.type)).toEqual(['Follow', 'Undo']);
     expect(service.safeFetchJson).toHaveBeenCalledTimes(1);
@@ -285,13 +312,118 @@ describe('fediverse-move: inbound Move', () => {
       following: { [BOB]: [OLD] },
       queries: { block: [{ block: { value: `${BOB}/activities/block` } }] }
     });
-    await expect(service.handleInboundMove(ctx, move, BOB)).resolves.toEqual({ status: 'target_blocked' });
+    await expect(service.handleInboundMove(ctx, move, BOB)).resolves.toEqual({
+      status: 'target_blocked',
+      reason: 'blocked_actor'
+    });
     expect(posted).toHaveLength(0);
   });
 
-  test('rate-limits verification attempts per moved actor', async () => {
+  test.each([
+    ['bl:blocked', { 'bl:blocked': `${BOB}/blocked` }],
+    ['the full blocked IRI', { 'https://purl.archive.org/socialweb/blocked#blocked': `${BOB}/blocked` }]
+  ])('reads the blocked collection from %s', async (_label, extra) => {
+    const service = createService({ remoteDocs: { [NEW]: remoteActor(NEW, { alsoKnownAs: [OLD] }) } });
+    const recipient = { ...localActor(BOB), blocked: undefined, ...extra };
+    const { ctx, posted, call } = createCtx({
+      webId: 'system',
+      actors: { [BOB]: recipient },
+      following: { [BOB]: [OLD] },
+      queries: { block: [{ block: { value: `${BOB}/activities/block` } }] }
+    });
+    await expect(service.handleInboundMove(ctx, move, BOB)).resolves.toMatchObject({ status: 'target_blocked' });
+    expect(posted).toHaveLength(0);
+    const blockQuery = call.mock.calls.find(
+      ([action, params]) => action === 'triplestore.query' && params.query.includes('?block')
+    );
+    expect(blockQuery[1].query).toContain(`<${BOB}/blocked>`);
+  });
+
+  test('fails closed when the blocked collection is unknown', async () => {
+    const service = createService({ remoteDocs: { [NEW]: remoteActor(NEW, { alsoKnownAs: [OLD] }) } });
+    const { ctx, posted } = createCtx({
+      webId: 'system',
+      actors: { [BOB]: { ...localActor(BOB), blocked: undefined } },
+      following: { [BOB]: [OLD] }
+    });
+    await expect(service.handleInboundMove(ctx, move, BOB)).resolves.toEqual({ status: 'block_check_failed' });
+    expect(posted).toHaveLength(0);
+  });
+
+  test('fails closed and retries later when the block lookup fails', async () => {
+    jest.useFakeTimers();
+    try {
+      const service = createService({ remoteDocs: { [NEW]: remoteActor(NEW, { alsoKnownAs: [OLD] }) } });
+      const { ctx, posted } = createCtx({
+        webId: 'system',
+        actors: { [BOB]: localActor(BOB) },
+        following: { [BOB]: [OLD] },
+        queries: { block: new Error('triplestore down') }
+      });
+      const result = await service.handleInboundMove(ctx, move, BOB);
+      expect(result).toMatchObject({ status: 'block_check_failed', retryInMs: expect.any(Number) });
+      expect(posted).toHaveLength(0);
+      expect(service.pendingRetries.size).toBe(1);
+      serviceDefinition.stopped.call(service);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  test('does not follow a target on a domain the recipient blocked', async () => {
+    const service = createService({ remoteDocs: { [NEW]: remoteActor(NEW, { alsoKnownAs: [OLD] }) } });
+    const { ctx, posted } = createCtx({
+      webId: 'system',
+      actors: { [BOB]: localActor(BOB) },
+      following: { [BOB]: [OLD] },
+      queries: {
+        trustSources: [
+          {
+            '@id': `${BASE}/bob/data/ts1`,
+            source: 'new.example',
+            sourceType: 'domain-blocklist',
+            enabled: true,
+            weight: 1,
+            scopes: ['label:actor', 'filter:actor']
+          }
+        ]
+      }
+    });
+    await expect(service.handleInboundMove(ctx, move, BOB)).resolves.toEqual({
+      status: 'target_blocked',
+      reason: 'blocked_domain'
+    });
+    expect(posted).toHaveLength(0);
+  });
+
+  test('applies only one Move per moved account, even to different targets', async () => {
+    const OTHER = 'https://other.example/users/carol';
     const service = createService({
-      settings: { inboundRateLimit: { windowMs: 60000, max: 2 } },
+      remoteDocs: {
+        [NEW]: remoteActor(NEW, { alsoKnownAs: [OLD] }),
+        [OTHER]: remoteActor(OTHER, { alsoKnownAs: [OLD] })
+      }
+    });
+    const { ctx, posted } = createCtx({
+      webId: 'system',
+      actors: { [BOB]: localActor(BOB) },
+      following: { [BOB]: [OLD] },
+      queries: { follow: [{ follow: { value: `${BOB}/activities/follow-old` } }] }
+    });
+
+    const [first, second] = await Promise.all([
+      service.handleInboundMove(ctx, move, BOB),
+      service.handleInboundMove(ctx, { ...move, id: `${OLD}#moves/2`, target: OTHER }, BOB)
+    ]);
+
+    expect(first).toEqual({ status: 'migrated', followed: true });
+    expect(second).toEqual({ status: 'ignored', reason: 'already_moved' });
+    expect(posted.filter(a => a.type === 'Follow').map(a => a.object)).toEqual([NEW]);
+  });
+
+  test('rate-limits definitive verification fetches per (moved actor, target)', async () => {
+    const service = createService({
+      settings: { inboundRateLimit: { windowMs: 60000, max: 2 }, failedVerificationTtlMs: 0 },
       remoteDocs: { [NEW]: remoteActor(NEW, { alsoKnownAs: [] }) }
     });
     const { ctx } = createCtx({ webId: 'system', actors: { [BOB]: localActor(BOB) }, following: { [BOB]: [OLD] } });
@@ -300,8 +432,102 @@ describe('fediverse-move: inbound Move', () => {
     await service.handleInboundMove(ctx, move, BOB);
     const third = await service.handleInboundMove(ctx, move, BOB);
 
-    expect(third).toEqual({ status: 'ignored', reason: 'rate_limited' });
+    expect(third).toMatchObject({ status: 'ignored', reason: 'rate_limited' });
     expect(service.safeFetchJson).toHaveBeenCalledTimes(2);
+    serviceDefinition.stopped.call(service);
+
+    // Another target of the same moved actor has its own budget.
+    const OTHER = 'https://other.example/users/carol';
+    service.safeFetchJson.mockResolvedValueOnce(remoteActor(OTHER, { alsoKnownAs: [OLD] }));
+    const elsewhere = await service.handleInboundMove(ctx, { ...move, target: OTHER }, BOB);
+    expect(elsewhere).toEqual({ status: 'migrated', followed: true });
+  });
+
+  test('reuses a failed verification for other recipients and does not count transient failures', async () => {
+    jest.useFakeTimers();
+    try {
+      const CAROL = `${BASE}/carol`;
+      let calls = 0;
+      const service = createService({
+        settings: { inboundRateLimit: { windowMs: 60000, max: 1 } },
+        remoteDocs: {
+          [NEW]: () => {
+            calls += 1;
+            return calls === 1 ? unavailable() : remoteActor(NEW, { alsoKnownAs: [OLD] });
+          }
+        }
+      });
+      const { ctx, posted } = createCtx({
+        webId: 'system',
+        actors: { [BOB]: localActor(BOB), [CAROL]: localActor(CAROL) },
+        following: { [BOB]: [OLD], [CAROL]: [OLD] }
+      });
+
+      const forBob = await service.handleInboundMove(ctx, move, BOB);
+      const forCarol = await service.handleInboundMove(ctx, move, CAROL);
+      expect(forBob).toMatchObject({ status: 'ignored', reason: 'target_unreachable', retryInMs: expect.any(Number) });
+      expect(forCarol).toMatchObject({
+        status: 'ignored',
+        reason: 'target_unreachable',
+        retryInMs: expect.any(Number)
+      });
+      // One fetch for both recipients, and it did not use up the limit of 1.
+      expect(service.safeFetchJson).toHaveBeenCalledTimes(1);
+      expect(service.pendingRetries.size).toBe(2);
+      expect(posted).toHaveLength(0);
+
+      // The cached failure expires, the delayed retries run and both recipients migrate.
+      service.broker.call = ctx.call;
+      jest.advanceTimersByTime(service.settings.inboundRetry.maxDelayMs + 1);
+      await jest.runAllTimersAsync?.();
+      for (let i = 0; i < 20 && posted.length < 4; i += 1) await Promise.resolve();
+      expect(service.pendingRetries.size).toBe(0);
+      expect(service.safeFetchJson).toHaveBeenCalledTimes(2);
+      expect(
+        posted
+          .filter(a => a.type === 'Follow')
+          .map(a => a.actor)
+          .sort()
+      ).toEqual([BOB, CAROL].sort());
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  test('queues retries when a job queue is configured, and gives up after the last attempt', async () => {
+    const service = createService({ remoteDocs: { [NEW]: unavailable() } });
+    service.createJob = jest.fn(async () => ({}));
+    const { ctx } = createCtx({ webId: 'system', actors: { [BOB]: localActor(BOB) }, following: { [BOB]: [OLD] } });
+
+    const result = await service.handleInboundMove(ctx, move, BOB);
+    expect(result).toMatchObject({ status: 'ignored', reason: 'target_unreachable', retryInMs: expect.any(Number) });
+    expect(service.createJob).toHaveBeenCalledWith(
+      'fediverseMoveRetry',
+      'retry',
+      expect.objectContaining({
+        recipientUri: BOB,
+        attempt: 1,
+        move: expect.objectContaining({ object: OLD, target: NEW })
+      }),
+      expect.objectContaining({ delay: result.retryInMs, jobId: expect.stringMatching(/^fediverse-move:[0-9a-f]+:1$/) })
+    );
+
+    const last = service.settings.inboundRetry.maxAttempts;
+    service.verifiedTargets.delete(`${OLD}\n${NEW}`);
+    const final = await service.handleInboundMove(ctx, move, BOB, { attempt: last });
+    expect(final).toEqual({ status: 'ignored', reason: 'target_unreachable' });
+    expect(service.createJob).toHaveBeenCalledTimes(1);
+  });
+
+  test('retry delays grow exponentially with jitter and are capped', () => {
+    const service = createService();
+    const { baseDelayMs, maxDelayMs } = service.settings.inboundRetry;
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      const ceiling = Math.min(maxDelayMs, baseDelayMs * 2 ** attempt);
+      const delay = service.retryDelayMs(attempt);
+      expect(delay).toBeGreaterThanOrEqual(ceiling / 2);
+      expect(delay).toBeLessThanOrEqual(ceiling);
+    }
   });
 
   test('the activity handler matches Move and never throws', async () => {
@@ -395,11 +621,69 @@ describe('fediverse-move: outbound Move', () => {
     });
   });
 
-  test('rolls movedTo back when the Move cannot be posted', async () => {
-    const { service, ctx, patches } = setup({ failPost: params => params.type === 'Move' });
-    await expect(runAction(service, 'moveTo', ctx, { target: NEW })).rejects.toThrow('outbox unavailable');
+  test('rolls movedTo back and removes a stored Move when the Move cannot be posted', async () => {
+    const storedMove = `${ALICE}/activities/move-1`;
+    const service = createService({ remoteDocs: { [NEW]: remoteActor(NEW, { alsoKnownAs: [ALICE] }) } });
+    const { ctx, patches, removed } = createCtx({
+      actors: { [ALICE]: localActor(ALICE) },
+      queries: {
+        failPost: params => params.type === 'Move',
+        storedMoves: [{ move: { value: storedMove }, published: { value: new Date().toISOString() } }]
+      }
+    });
+    await expect(runAction(service, 'moveTo', ctx, { target: NEW })).rejects.toMatchObject({
+      code: 502,
+      type: 'MOVE_FAILED',
+      message: expect.not.stringContaining('outbox unavailable')
+    });
     expect(patchedValues(patches, 'triplesToAdd', `${AS}movedTo`)).toEqual([{ subject: ALICE, object: NEW }]);
     expect(patchedValues(patches, 'triplesToRemove', `${AS}movedTo`)).toEqual([{ subject: ALICE, object: NEW }]);
+    expect(removed).toEqual([
+      expect.objectContaining({
+        action: 'activitypub.collection.remove',
+        collectionUri: `${ALICE}/outbox`,
+        itemUri: storedMove
+      }),
+      expect.objectContaining({ action: 'ldp.resource.delete', resourceUri: storedMove })
+    ]);
+  });
+
+  test('keeps movedTo when the Move post times out, since it may still go out', async () => {
+    const timeout = Object.assign(new Error('Request timed out'), {
+      name: 'RequestTimeoutError',
+      code: 504,
+      type: 'REQUEST_TIMEOUT'
+    });
+    const { service, ctx, patches } = setup({ failPost: params => (params.type === 'Move' ? timeout : null) });
+    await expect(runAction(service, 'moveTo', ctx, { target: NEW })).rejects.toMatchObject({
+      code: 504,
+      type: 'MOVE_PENDING'
+    });
+    expect(patchedValues(patches, 'triplesToRemove', `${AS}movedTo`)).toEqual([]);
+  });
+
+  test('refuses a second, different move while one is in flight, and shares an identical one', async () => {
+    const { service, ctx } = setup();
+    const first = runAction(service, 'moveTo', ctx, { target: NEW });
+    const same = runAction(service, 'moveTo', ctx, { target: NEW });
+    await expect(runAction(service, 'moveTo', ctx, { target: 'https://other.example/users/x' })).rejects.toMatchObject({
+      code: 409,
+      type: 'MOVE_IN_PROGRESS'
+    });
+    await expect(runAction(service, 'cancelMove', ctx, {})).rejects.toMatchObject({ code: 409 });
+    await expect(first).resolves.toMatchObject({ movedTo: NEW });
+    await expect(same).resolves.toMatchObject({ movedTo: NEW });
+  });
+
+  test('is rate limited per user', async () => {
+    const service = createService({ remoteDocs: { [NEW]: remoteActor(NEW, { alsoKnownAs: [ALICE] }) } });
+    const { ctx, posted } = createCtx({ actors: { [ALICE]: localActor(ALICE) }, rateLimit: { fediverse_move: true } });
+    await expect(runAction(service, 'moveTo', ctx, { target: NEW })).rejects.toMatchObject({
+      code: 429,
+      type: 'RATE_LIMITED'
+    });
+    expect(posted).toHaveLength(0);
+    expect(service.safeFetchJson).not.toHaveBeenCalled();
   });
 
   test('status reports aliases, movedTo and the next allowed move', async () => {
@@ -416,10 +700,61 @@ describe('fediverse-move: outbound Move', () => {
 });
 
 describe('fediverse-move: safe fetch guard', () => {
-  test('refuses non-https and private-network targets before any request', async () => {
+  test('refuses non-https and IP-literal targets before any request', async () => {
     const service = createService();
     await expect(service.assertFetchable('http://old.example/users/carol')).rejects.toThrow(/https/);
-    await expect(service.assertFetchable('https://127.0.0.1/users/carol')).rejects.toThrow(/private/);
-    await expect(service.assertFetchable('https://10.1.2.3/users/carol')).rejects.toThrow(/private/);
+    for (const url of [
+      'https://127.0.0.1/users/carol',
+      'https://10.1.2.3/users/carol',
+      'https://8.8.8.8/users/carol',
+      'https://[::1]/users/carol',
+      'https://[::ffff:127.0.0.1]/users/carol'
+    ]) {
+      await expect(service.assertFetchable(url)).rejects.toMatchObject({ code: 'UNSAFE_TARGET', reason: 'ip_literal' });
+    }
+  });
+});
+
+describe('fediverse-move: client errors', () => {
+  test.each([
+    ['an unreachable account', OLD, {}, 'target_unreachable'],
+    ['a plain-http URI', 'http://old.example/users/carol', {}, 'invalid_target'],
+    ['an IP address', 'https://10.0.0.1/users/carol', {}, 'invalid_target'],
+    ['garbage', 'not an account', {}, 'invalid_target'],
+    ['a document that is not an actor', OLD, { [OLD]: { id: OLD, type: 'Note' } }, 'not_an_actor']
+  ])('maps %s to a generic reason without upstream text', async (_label, alias, remoteDocs, reason) => {
+    const service = createService({ remoteDocs });
+    if (alias.includes('10.0.0.1')) {
+      service.safeFetchJson.mockImplementation((ctx, url) => service.assertFetchable(url));
+    }
+    const { ctx } = createCtx({ actors: { [ALICE]: localActor(ALICE) } });
+    const error = await runAction(service, 'addAlias', ctx, { alias }).catch(e => e);
+    expect(error).toMatchObject({ code: 422, type: 'ALIAS_NOT_RESOLVABLE', data: { reason } });
+    expect(error.message).not.toMatch(/not found|answered|10\.0\.0\.1|old\.example/);
+  });
+
+  test('a host resolving to a private address reads as unreachable, not as invalid', async () => {
+    const service = createService();
+    service.safeFetchJson.mockRejectedValue(
+      Object.assign(new Error('target resolves to private network address'), {
+        code: 'UNSAFE_TARGET',
+        reason: 'private_address'
+      })
+    );
+    const { ctx } = createCtx({ actors: { [ALICE]: localActor(ALICE) } });
+    await expect(runAction(service, 'addAlias', ctx, { alias: OLD })).rejects.toMatchObject({
+      data: { reason: 'target_unreachable' }
+    });
+  });
+
+  test('alias changes are rate limited per user', async () => {
+    const service = createService({ remoteDocs: { [OLD]: remoteActor(OLD) } });
+    const { ctx, patches } = createCtx({
+      actors: { [ALICE]: localActor(ALICE) },
+      rateLimit: { fediverse_move_alias: true }
+    });
+    await expect(runAction(service, 'addAlias', ctx, { alias: OLD })).rejects.toMatchObject({ code: 429 });
+    await expect(runAction(service, 'removeAlias', ctx, { alias: OLD })).rejects.toMatchObject({ code: 429 });
+    expect(patches).toHaveLength(0);
   });
 });

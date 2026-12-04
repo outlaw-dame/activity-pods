@@ -9,6 +9,10 @@ const {
   validateInboundMove,
   verifyTargetAliases,
   evaluateMoveCooldown,
+  blockedCollectionOf,
+  isTransientError,
+  isRequestTimeout,
+  buildMoveLookupQuery,
   buildFollowLookupQuery
 } = require('../utils/fediverse-move');
 
@@ -140,5 +144,38 @@ describe('fediverse-move utils', () => {
     expect(buildFollowLookupQuery('https://a.example/outbox', OLD, { pendingOnly: true })).toContain(
       'FILTER NOT EXISTS'
     );
+  });
+
+  test('blockedCollectionOf uses the same fallbacks as the blocked collection service', () => {
+    expect(blockedCollectionOf({ blocked: 'https://p.example/a/blocked' })).toBe('https://p.example/a/blocked');
+    expect(blockedCollectionOf({ 'bl:blocked': { id: 'https://p.example/a/blocked' } })).toBe(
+      'https://p.example/a/blocked'
+    );
+    expect(
+      blockedCollectionOf({ 'https://purl.archive.org/socialweb/blocked#blocked': 'https://p.example/a/blocked' })
+    ).toBe('https://p.example/a/blocked');
+    expect(blockedCollectionOf({})).toBeNull();
+  });
+
+  test('isTransientError separates retryable failures from refusals', () => {
+    expect(isTransientError({ status: 503 })).toBe(true);
+    expect(isTransientError({ status: 429 })).toBe(true);
+    expect(isTransientError({ status: 404 })).toBe(false);
+    expect(isTransientError({ code: 'EAI_AGAIN', message: 'getaddrinfo EAI_AGAIN x' })).toBe(true);
+    expect(isTransientError({ code: 'ENOTFOUND', message: 'getaddrinfo ENOTFOUND x' })).toBe(false);
+    expect(isTransientError({ type: 'request-timeout', message: 'network timeout at: https://x' })).toBe(true);
+    // "private network address" must not read as a network error.
+    expect(isTransientError({ code: 'UNSAFE_TARGET', message: 'target resolves to private network address' })).toBe(
+      false
+    );
+    const moleculerTimeout = { name: 'RequestTimeoutError', code: 504, type: 'REQUEST_TIMEOUT' };
+    expect(isRequestTimeout(moleculerTimeout)).toBe(true);
+    expect(isRequestTimeout({ status: 504 })).toBe(false);
+  });
+
+  test('buildMoveLookupQuery selects Moves of one actor to one target', () => {
+    const query = buildMoveLookupQuery('https://a.example/outbox', OLD, NEW);
+    expect(query).toContain(`as:target <${NEW}>`);
+    expect(query).toContain(`as:actor <${OLD}>`);
   });
 });

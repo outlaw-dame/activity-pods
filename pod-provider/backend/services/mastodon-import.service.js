@@ -14,13 +14,31 @@
  *   mutes          dashboard mute entry (apods:Mute), the source of the muted collection
  *   domain_blocks  per-user `domain-blocklist` trust source (as the Trust sources page does)
  *
- * The request is synchronous and bounded (row cap, concurrency, retries). The
- * settings page sends large files in chunks so each request stays short.
+ * The request is synchronous and bounded (row cap, concurrency, retries, a
+ * per-user request rate limit). The settings page sends large files in chunks
+ * so each request stays short.
+ *
+ * Writes are retried only when they cannot have happened twice: a call that
+ * timed out (Moleculer RequestTimeoutError, which may still complete) is not
+ * repeated; when possible the existing activity or entry is looked up instead.
+ * Row failures carry a short reason code, never an upstream error text.
  */
 
 const { MoleculerError } = require('moleculer').Errors;
-const { retryWithBackoff } = require('../utils/backoff');
-const { idOf, normalizeHttpIri, buildBlockLookupQuery, buildFollowLookupQuery } = require('../utils/fediverse-move');
+const { jitteredDelay } = require('../utils/backoff');
+const { enforceUserRateLimit } = require('../utils/user-rate-limit');
+const { domainPatternMatchesHost, hostOf } = require('../utils/domain-blocks');
+const { loadEnabledTrustSources, resolveTrustEvalMode } = require('../middlewares/trust-evaluator');
+const {
+  idOf,
+  normalizeHttpIri,
+  blockedCollectionOf,
+  isRequestTimeout,
+  isTransientError,
+  buildBlockLookupQuery,
+  buildOutboxBlockLookupQuery,
+  buildFollowLookupQuery
+} = require('../utils/fediverse-move');
 const {
   IMPORT_TYPES,
   MAX_IMPORT_ROWS,
@@ -38,19 +56,26 @@ const SUCCESS_STATUS = {
   domain_blocks: 'domain_blocked'
 };
 
-const isTransientError = error => {
-  const status = Number(error?.status || error?.code);
-  if (status === 429 || (status >= 500 && status < 600)) return true;
-  const message = String(error?.message || '').toLowerCase();
-  return ['timeout', 'econnreset', 'econnrefused', 'etimedout', 'socket hang up', 'network'].some(part =>
-    message.includes(part)
-  );
+// Invalid rows listed in a response; the total is always counted.
+const MAX_INVALID_ROWS_REPORTED = 100;
+
+const PUBLIC_REASONS = new Set(['invalid_target', 'target_unreachable', 'not_an_actor', 'timeout']);
+
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+// Reason codes returned to the owner: never an upstream error text or body.
+const publicReason = error => {
+  const reason = error?.data?.reason || error?.publicReason;
+  if (PUBLIC_REASONS.has(reason)) return reason;
+  if (isRequestTimeout(error)) return 'timeout';
+  return 'failed';
 };
 
-// Messages returned to the owner: short, no stack traces or remote bodies.
-const publicReason = error => {
-  const message = String(error?.message || 'failed');
-  return message.length > 200 ? `${message.slice(0, 197)}...` : message;
+const scalar = value => (value && typeof value === 'object' && '@value' in value ? value['@value'] : value);
+const scopesOf = value => {
+  const raw = scalar(value);
+  const list = Array.isArray(raw) ? raw : raw ? [raw] : [];
+  return list.map(item => String(scalar(item)));
 };
 
 module.exports = {
@@ -90,6 +115,7 @@ module.exports = {
         if (!webId || webId === 'anon' || webId === 'system') {
           throw new MoleculerError('Authentication required', 401, 'UNAUTHORIZED');
         }
+        await enforceUserRateLimit(ctx, 'mastodon_import', webId, this.logger);
 
         let parsed;
         try {
@@ -113,7 +139,9 @@ module.exports = {
         try {
           return await this.importRow(ctx, webId, type, row, state, claimed);
         } catch (error) {
-          return { status: 'failed', reason: publicReason(error) };
+          const reason = publicReason(error);
+          this.logger.info('[mastodon-import] row failed', { type, line: row.line, reason, error: error?.message });
+          return { status: 'failed', reason };
         }
       });
 
@@ -122,11 +150,15 @@ module.exports = {
         value: row.account || row.domain,
         ...results[index]
       }));
-      const invalidRows = parsed.invalid.map(item => ({ line: item.line, status: 'invalid', reason: item.reason }));
+      const invalidRows = parsed.invalid
+        .slice(0, MAX_INVALID_ROWS_REPORTED)
+        .map(item => ({ line: item.line, status: 'invalid', reason: item.reason }));
 
       const counts = {};
-      for (const row of [...rows, ...invalidRows]) counts[row.status] = (counts[row.status] || 0) + 1;
+      for (const row of rows) counts[row.status] = (counts[row.status] || 0) + 1;
+      if (parsed.invalid.length > 0) counts.invalid = parsed.invalid.length;
 
+      const trustEvaluationMode = resolveTrustEvalMode();
       return {
         type,
         total: parsed.totalRecords,
@@ -135,6 +167,16 @@ module.exports = {
         truncated: parsed.truncated,
         maxRows: this.settings.maxRows,
         counts,
+        invalidTotal: parsed.invalid.length,
+        invalidRowsTruncated: parsed.invalid.length > invalidRows.length,
+        ...(type === 'domain_blocks'
+          ? {
+              // Domain blocks are trust sources: they reject inbound activities only
+              // when the server runs trust evaluation in enforce mode.
+              trustEvaluationMode,
+              domainBlocksEnforced: trustEvaluationMode === 'enforce'
+            }
+          : {}),
         rows: [...rows, ...invalidRows].sort((a, b) => a.line - b.line)
       };
     },
@@ -154,7 +196,7 @@ module.exports = {
       );
       if (!actor) throw new MoleculerError('Actor not found', 404, 'ACTOR_NOT_FOUND');
 
-      const state = { dataset, actor, existing: new Set() };
+      const state = { dataset, actor, existing: new Set(), domainBlocks: [] };
 
       if (type === 'blocks' || type === 'mutes') {
         const listed = await ctx.call('user-settings-api.list', { container: type });
@@ -167,6 +209,14 @@ module.exports = {
             .toLowerCase();
           if (key) state.existing.add(key);
         }
+      } else if (type === 'following') {
+        // Imported follows skip accounts on domains this person blocked.
+        const sources = await loadEnabledTrustSources(ctx, webId);
+        state.domainBlocks = sources
+          .filter(
+            item => scalar(item?.sourceType) === 'domain-blocklist' && scopesOf(item?.scopes).includes('filter:actor')
+          )
+          .map(item => String(scalar(item?.source) || ''));
       } else if (type === 'domain_blocks') {
         const listed = await ctx.call('user-settings-api.list', { container: 'trust-sources' });
         for (const item of listed?.data || []) {
@@ -182,35 +232,68 @@ module.exports = {
     },
 
     /**
-     * Retries one write with backoff on transient failures. Each write is
+     * Runs one write, retrying transient failures with backoff. Each write is
      * retried on its own so a retry never repeats an earlier, successful step.
+     *
+     * `confirm` (optional) checks whether the write happened anyway; it runs
+     * after any transient failure before deciding. A timed-out call is never
+     * repeated, because it may still complete: unless `confirm` finds the
+     * result, the row fails with the reason `timeout`.
      */
-    withRetry(fn) {
-      return retryWithBackoff(fn, {
-        maxRetries: this.settings.retries,
-        baseDelayMs: 250,
-        maxDelayMs: 2000,
-        retryIf: isTransientError
-      });
+    async writeWithRetry(fn, { confirm } = {}) {
+      for (let attempt = 0; ; attempt += 1) {
+        try {
+          return await fn();
+        } catch (error) {
+          const timedOut = isRequestTimeout(error);
+          if ((timedOut || isTransientError(error)) && confirm) {
+            const done = await confirm().catch(() => false);
+            if (done) return { confirmed: true };
+          }
+          if (timedOut) throw Object.assign(new Error('write timed out'), { publicReason: 'timeout' });
+          if (!isTransientError(error) || attempt >= this.settings.retries) throw error;
+          await sleep(jitteredDelay(attempt, 250, 2000));
+        }
+      }
+    },
+
+    async hasSettingsEntry(ctx, container, actorUri) {
+      const listed = await ctx.call('user-settings-api.list', { container });
+      return (listed?.data || []).some(
+        item => String(item?.subjectCanonicalId || '').toLowerCase() === actorUri.toLowerCase()
+      );
+    },
+
+    async hasDomainBlockSource(ctx, domain) {
+      const listed = await ctx.call('user-settings-api.list', { container: 'trust-sources' });
+      return (listed?.data || []).some(
+        item =>
+          item?.sourceType === 'domain-blocklist' &&
+          String(item?.source || '')
+            .trim()
+            .toLowerCase() === domain
+      );
     },
 
     async importRow(ctx, webId, type, row, state, claimed) {
       if (type === 'domain_blocks') {
         if (state.existing.has(row.domain) || claimed.has(row.domain)) return { status: 'already_present' };
         claimed.add(row.domain);
-        await this.withRetry(() =>
-          ctx.call('user-settings-api.create', {
-            container: 'trust-sources',
-            data: {
-              source: row.domain,
-              sourceType: 'domain-blocklist',
-              name: `Domain block: ${row.domain}`,
-              description: 'Imported from a Mastodon export',
-              enabled: true,
-              weight: 1,
-              scopes: ['label:actor', 'filter:actor']
-            }
-          })
+        await this.writeWithRetry(
+          () =>
+            ctx.call('user-settings-api.create', {
+              container: 'trust-sources',
+              data: {
+                source: row.domain,
+                sourceType: 'domain-blocklist',
+                name: `Domain block: ${row.domain}`,
+                description: 'Imported from a Mastodon export',
+                enabled: true,
+                weight: 1,
+                scopes: ['label:actor', 'filter:actor']
+              }
+            }),
+          { confirm: () => this.hasDomainBlockSource(ctx, row.domain) }
         );
         return { status: SUCCESS_STATUS.domain_blocks };
       }
@@ -240,54 +323,86 @@ module.exports = {
       );
       if (following) return { status: 'already_present', actorUri };
 
-      if (await this.hasRow(ctx, dataset, buildFollowLookupQuery, actor.outbox, actorUri, { pendingOnly: true })) {
+      const followPending = () =>
+        this.hasRow(ctx, dataset, buildFollowLookupQuery, actor.outbox, actorUri, { pendingOnly: true });
+      if (await followPending()) {
         return { status: 'already_present', reason: 'follow_pending', actorUri };
       }
 
-      await this.withRetry(() =>
-        ctx.call('activitypub.outbox.post', {
-          collectionUri: actor.outbox,
-          '@context': 'https://www.w3.org/ns/activitystreams',
-          type: 'Follow',
-          actor: webId,
-          object: actorUri,
-          to: actorUri
-        })
+      const block = await this.blockStateFor(ctx, state, actorUri);
+      if (block) return { status: 'skipped', reason: block, actorUri };
+
+      await this.writeWithRetry(
+        () =>
+          ctx.call('activitypub.outbox.post', {
+            collectionUri: actor.outbox,
+            '@context': 'https://www.w3.org/ns/activitystreams',
+            type: 'Follow',
+            actor: webId,
+            object: actorUri,
+            to: actorUri
+          }),
+        { confirm: followPending }
       );
       return { status: SUCCESS_STATUS.following, actorUri };
     },
 
+    /**
+     * Why an account must not be followed: 'blocked' (blocked collection or a
+     * domain block), 'block_check_failed' when the blocks cannot be read (fail
+     * closed), or null.
+     */
+    async blockStateFor(ctx, state, actorUri) {
+      const host = hostOf(actorUri);
+      if (host && state.domainBlocks.some(source => domainPatternMatchesHost(source, host))) return 'blocked';
+      const blocked = blockedCollectionOf(state.actor);
+      if (!normalizeHttpIri(blocked, { allowHttp: true })) return 'block_check_failed';
+      try {
+        return (await this.hasRow(ctx, state.dataset, buildBlockLookupQuery, blocked, actorUri)) ? 'blocked' : null;
+      } catch (error) {
+        this.logger.warn('[mastodon-import] block lookup failed', { error: error.message });
+        return 'block_check_failed';
+      }
+    },
+
     async importBlock(ctx, webId, actorUri, state) {
       const { actor, dataset } = state;
-      await this.withRetry(() =>
-        ctx.call('user-settings-api.create', {
-          container: 'blocks',
-          data: { subjectCanonicalId: actorUri, subjectProtocol: AP_PROTOCOL }
-        })
+      await this.writeWithRetry(
+        () =>
+          ctx.call('user-settings-api.create', {
+            container: 'blocks',
+            data: { subjectCanonicalId: actorUri, subjectProtocol: AP_PROTOCOL }
+          }),
+        { confirm: () => this.hasSettingsEntry(ctx, 'blocks', actorUri) }
       );
 
-      const alreadyInCollection = await this.hasRow(ctx, dataset, buildBlockLookupQuery, actor.blocked, actorUri);
+      const blockedCollection = blockedCollectionOf(actor);
+      const alreadyInCollection = await this.hasRow(ctx, dataset, buildBlockLookupQuery, blockedCollection, actorUri);
       if (!alreadyInCollection && idOf(actor.outbox)) {
-        await this.withRetry(() =>
-          ctx.call('activitypub.outbox.post', {
-            collectionUri: actor.outbox,
-            '@context': 'https://www.w3.org/ns/activitystreams',
-            type: 'Block',
-            actor: webId,
-            object: actorUri,
-            to: actorUri
-          })
+        await this.writeWithRetry(
+          () =>
+            ctx.call('activitypub.outbox.post', {
+              collectionUri: actor.outbox,
+              '@context': 'https://www.w3.org/ns/activitystreams',
+              type: 'Block',
+              actor: webId,
+              object: actorUri,
+              to: actorUri
+            }),
+          { confirm: () => this.hasRow(ctx, dataset, buildOutboxBlockLookupQuery, actor.outbox, actorUri) }
         );
       }
       return { status: SUCCESS_STATUS.blocks, actorUri };
     },
 
     async importMute(ctx, actorUri, row) {
-      await this.withRetry(() =>
-        ctx.call('user-settings-api.create', {
-          container: 'mutes',
-          data: { subjectCanonicalId: actorUri, subjectProtocol: AP_PROTOCOL }
-        })
+      await this.writeWithRetry(
+        () =>
+          ctx.call('user-settings-api.create', {
+            container: 'mutes',
+            data: { subjectCanonicalId: actorUri, subjectProtocol: AP_PROTOCOL }
+          }),
+        { confirm: () => this.hasSettingsEntry(ctx, 'mutes', actorUri) }
       );
       // Mute entries have no "hide notifications" field; report when the file asked for false.
       return row.hideNotifications === false

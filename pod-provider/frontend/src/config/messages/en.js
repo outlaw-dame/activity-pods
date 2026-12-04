@@ -119,13 +119,13 @@ module.exports = {
       locale: 'Language',
       atproto_link: 'ATProto account',
       atproto_link_description: 'Link an existing external ATProto account',
+      export: 'Export all my data',
+      delete: 'Delete my Pod',
+      developer_mode: 'Developer mode',
       move_account_here: 'Move an account here',
       move_account_here_description: 'Bring your followers from another Fediverse account',
       mastodon_import: 'Import from Mastodon',
       mastodon_import_description: 'Follows, blocks, mutes and blocked domains from CSV exports',
-      export: 'Export all my data',
-      delete: 'Delete my Pod',
-      developer_mode: 'Developer mode',
       moderation: 'Moderation',
       app_permissions: 'App Permissions',
       trust_sources: 'Trust Sources',
@@ -250,7 +250,8 @@ module.exports = {
       cannot_add_addresses: 'You cannot add addresses because your provider did not configure a MapBox access token'
     },
     message: {
-      authorization_verification_failed: "Unable to verify provider authorization or safely open the application. Check the Pod session and application callback.",
+      authorization_verification_failed:
+        'Unable to verify provider authorization or safely open the application. Check the Pod session and application callback.',
       copied_to_clipboard: 'Copied !',
       loading_invite_link: 'Loading...',
       loading_invite_link_failed: 'Loading failed',
@@ -361,7 +362,19 @@ module.exports = {
       status_skipped: 'Skipped',
       status_invalid: 'Invalid row',
       status_failed: 'Failed',
-      failed: 'Import failed: %{error}'
+      failed: 'Import failed: %{error}',
+      domain_blocks_not_enforced:
+        'The blocked domains were saved as trust sources. This server currently only logs activities from them (trust evaluation in observe mode); they are not rejected yet.',
+      reason_blocked: 'you block this account or its domain',
+      reason_block_check_failed: 'your blocks could not be checked, so it was not followed',
+      reason_target_unreachable: 'the account could not be reached',
+      reason_invalid_target: 'not a valid account address',
+      reason_not_an_actor: 'not an ActivityPub account',
+      reason_timeout: 'timed out; run the import again to retry',
+      reason_failed: 'could not be imported',
+      reason_self: 'this is your own account',
+      reason_invalid_account_address: 'not a valid account address',
+      reason_invalid_domain: 'not a valid domain'
     },
     user: {
       unknown: 'Unknown',

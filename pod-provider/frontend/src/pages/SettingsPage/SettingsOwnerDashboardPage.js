@@ -87,6 +87,12 @@ const SettingsOwnerDashboardPage = () => {
             actionIcon={<ArrowForwardIosIcon />}
           />
           <SettingsItem
+            onClick={() => navigate('/settings/locale')}
+            icon={<TranslateIcon />}
+            label="app.setting.locale"
+            value={availableLocales.find(l => l.locale === locale)?.name}
+          />
+          <SettingsItem
             onClick={() => navigate('/settings/move')}
             icon={<SwapHorizIcon />}
             label="app.setting.move_account_here"
@@ -99,12 +105,6 @@ const SettingsOwnerDashboardPage = () => {
             label="app.setting.mastodon_import"
             value={translate('app.setting.mastodon_import_description')}
             actionIcon={<ArrowForwardIosIcon />}
-          />
-          <SettingsItem
-            onClick={() => navigate('/settings/locale')}
-            icon={<TranslateIcon />}
-            label="app.setting.locale"
-            value={availableLocales.find(l => l.locale === locale)?.name}
           />
           <CopyToClipboard text={contactLinkStatus === 'loaded' ? contactLink : undefined}>
             <SettingsItem

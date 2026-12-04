@@ -50,7 +50,9 @@ module.exports = {
   methods: {
     async authenticate(ctx, route, req, res) {
       if (req.headers.signature) {
-        return ctx.call('signature.authenticate', { route, req, res });
+        const result = await ctx.call('signature.authenticate', { route, req, res });
+        this.markSignedRequest(ctx);
+        return result;
       }
       const token = req.headers.authorization?.split(' ')[1];
       if (token) {
@@ -68,7 +70,9 @@ module.exports = {
     },
     async authorize(ctx, route, req, res) {
       if (req.headers.signature) {
-        return ctx.call('signature.authorize', { route, req, res });
+        const result = await ctx.call('signature.authorize', { route, req, res });
+        this.markSignedRequest(ctx);
+        return result;
       }
       const token = req.headers.authorization?.split(' ')[1];
       if (token) {
@@ -82,6 +86,14 @@ module.exports = {
       }
       ctx.meta.webId = 'anon';
       throw new E.UnAuthorizedError(E.ERR_NO_TOKEN);
+    },
+    // Remember which identity came from a verified HTTP signature (signed fetch), so that
+    // middlewares/block-enforcement.js can answer the pod owner's blocked actors with a 404.
+    markSignedRequest(ctx) {
+      const { webId } = ctx.meta;
+      if (typeof webId === 'string' && /^https?:\/\//u.test(webId)) {
+        ctx.meta.httpSignatureActor = webId;
+      }
     },
     // Overwrite optimization method to put catchAll routes at the end
     // See https://github.com/moleculerjs/moleculer-web/issues/335

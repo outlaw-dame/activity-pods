@@ -6,6 +6,7 @@ on:
       - 'pod-provider/backend/**'
       - 'pod-provider/independent-authority/**'
       - 'tests/**'
+      - 'jest.config.js'
       - '.github/workflows/backend.yml'
   workflow_dispatch:
 
@@ -103,6 +104,9 @@ jobs:
             echo '::warning file=pod-provider/backend/yarn.lock::yarn.lock is out of sync with package.json or contains legacy SSH Git URLs. Run `cd pod-provider/backend && yarn install`, ensure GitHub Git dependencies use HTTPS, then commit yarn.lock.'
             git --no-pager diff -- yarn.lock | sed -n '1,240p'
           fi
+
+      - name: Type-check backend TypeScript
+        run: sh scripts/typecheck.sh
 
       - name: Run stable backend unit tests
         working-directory: .

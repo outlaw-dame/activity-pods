@@ -1,15 +1,20 @@
-'use strict';
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { dirname, join } from 'node:path';
+import { capWasmMemory, loadWithCappedWasmMemory, PAGE_BYTES } from '../utils/wasm-memory-cap.mts';
 
-const { capWasmMemory, loadWithCappedWasmMemory, PAGE_BYTES } = require('../utils/wasm-memory-cap');
+// Resolves packages the way CommonJS does, from this file.
+const requireFromHere = createRequire(import.meta.url);
 
 const HEADER = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
-const section = (id, content) => [id, content.length, ...content];
+const section = (id: number, content: number[]): number[] => [id, content.length, ...content];
 // export "m" = memory 0
 const EXPORT_MEMORY = section(7, [0x01, 0x01, 0x6d, 0x02, 0x00]);
-const moduleWith = (...sections) => Buffer.from([...HEADER, ...sections.flat()]);
-const memorySection = limits => section(5, [0x01, ...limits]);
+const moduleWith = (...sections: number[][]): Buffer => Buffer.from([...HEADER, ...sections.flat()]);
+const memorySection = (limits: number[]): number[] => section(5, [0x01, ...limits]);
 
-const memoryOf = bytes => new WebAssembly.Instance(new WebAssembly.Module(bytes), {}).exports.m;
+const memoryOf = (bytes: Buffer): WebAssembly.Memory =>
+  new WebAssembly.Instance(new WebAssembly.Module(bytes), {}).exports.m as WebAssembly.Memory;
 
 describe('capWasmMemory', () => {
   test('a memory without a maximum gets the cap, and cannot grow past it', () => {
@@ -62,10 +67,8 @@ describe('capWasmMemory', () => {
   });
 
   test('Oxigraph defines its own memory with no maximum, which the cap covers', () => {
-    const fs = require('fs');
-    const path = require('path');
-    const wasmPath = path.join(path.dirname(require.resolve('oxigraph')), 'node_bg.wasm');
-    const capped = capWasmMemory(fs.readFileSync(wasmPath), 64 * 1024 * 1024);
+    const wasmPath = join(dirname(requireFromHere.resolve('oxigraph')), 'node_bg.wasm');
+    const capped = capWasmMemory(readFileSync(wasmPath), 64 * 1024 * 1024);
     expect(() => new WebAssembly.Module(capped)).not.toThrow();
   });
 });
@@ -75,7 +78,7 @@ describe('loadWithCappedWasmMemory', () => {
     const NativeModule = WebAssembly.Module;
     const bytes = moduleWith(memorySection([0x00, 0x01]), EXPORT_MEMORY);
     const memory = loadWithCappedWasmMemory(
-      () => new WebAssembly.Instance(new WebAssembly.Module(bytes), {}).exports.m,
+      () => new WebAssembly.Instance(new WebAssembly.Module(bytes), {}).exports.m as WebAssembly.Memory,
       2 * PAGE_BYTES
     );
     expect(WebAssembly.Module).toBe(NativeModule);

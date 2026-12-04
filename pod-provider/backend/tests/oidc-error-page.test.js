@@ -5,7 +5,7 @@ const makeConfig = require('../config/oidc');
 test('native OIDC error page escapes client-supplied markup and limits output', async () => {
   const config = makeConfig({
     frontendUrl: 'https://app.example.test/',
-    cookieSecret: 'test-only-cookie-secret'
+    cookieSecret: 'test-only-cookie-secret-'.padEnd(32, 'x')
   }, { alg: 'ES256' });
   const ctx = {};
   const log = jest.spyOn(console, 'error').mockImplementation(() => {});
@@ -37,7 +37,7 @@ test('native OIDC error page escapes client-supplied markup and limits output', 
 
 test('unexpected OIDC error metadata fails to a non-sensitive log code', async () => {
   const config = makeConfig({ frontendUrl: 'https://app.example.test/',
-    cookieSecret: 'test-only-secret' }, { alg: 'ES256' });
+    cookieSecret: 'test-only-secret-'.padEnd(32, 'x') }, { alg: 'ES256' });
   const ctx = {};
   const log = jest.spyOn(console, 'error').mockImplementation(() => {});
   try {
@@ -47,6 +47,24 @@ test('unexpected OIDC error metadata fails to a non-sensitive log code', async (
     expect(log).toHaveBeenCalledWith('OIDC error response', {
       errorCode: 'unspecified', statusCode: null
     });
+  } finally {
+    log.mockRestore();
+  }
+});
+
+test('an unexpected exception is logged by its class and Node code, never its message', async () => {
+  const config = makeConfig({ frontendUrl: 'https://app.example.test/',
+    cookieSecret: 'test-only-secret-'.padEnd(32, 'x') }, { alg: 'ES256' });
+  const ctx = {};
+  const log = jest.spyOn(console, 'error').mockImplementation(() => {});
+  try {
+    const error = new TypeError('The "key" argument must be of type string. Received private-test-value');
+    error.code = 'ERR_INVALID_ARG_TYPE';
+    await config.renderError(ctx, { error: 'server_error' }, error);
+    expect(log).toHaveBeenCalledWith('OIDC error response', {
+      errorCode: 'unspecified', statusCode: null, errorName: 'TypeError', nodeCode: 'ERR_INVALID_ARG_TYPE'
+    });
+    expect(JSON.stringify(log.mock.calls)).not.toContain('private-test-value');
   } finally {
     log.mockRestore();
   }

@@ -76,8 +76,9 @@ SEMAPPS_SMTP_SECURE=false
 SEMAPPS_SMTP_USER=
 SEMAPPS_SMTP_PASS=
 
-# OIDC Provider
-SEMAPPS_COOKIE_SECRET=COOKIE-SECRET
+# OIDC Provider: a random value of at least 32 characters (e.g. `openssl rand -base64 48`).
+# The backend refuses to start without one.
+SEMAPPS_COOKIE_SECRET=
 ```
 
 A [MapBox](https://mapbox.com) access token is required for the autocomplete feature of location field on the Pod provider frontend. Fortunately MapBox has a generous free tier with 100,000 requests per month, so you should not need to pay anything. But you still need to [get the token](https://docs.mapbox.com/help/getting-started/access-tokens/), otherwise your users won't be able to add addresses.

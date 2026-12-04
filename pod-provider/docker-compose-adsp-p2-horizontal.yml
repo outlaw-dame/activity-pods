@@ -25,6 +25,8 @@ x-adsp-p2-common: &adsp-p2-common
     SEMAPPS_SHAPE_REPOSITORY_URL: 'https://shapes.activitypods.org/'
     SEMAPPS_JENA_USER: 'admin'
     SEMAPPS_JENA_PASSWORD: 'admin'
+    # Same disposable test-only key on every replica, so their OIDC cookies agree.
+    SEMAPPS_COOKIE_SECRET: 'test-only-disposable-oidc-cookie-signing-key'
     SEMAPPS_FUSEKI_BASE: '/fuseki'
     SEMAPPS_FROM_EMAIL: 'test@example.invalid'
     SEMAPPS_FROM_NAME: 'test'

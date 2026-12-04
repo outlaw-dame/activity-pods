@@ -15,7 +15,8 @@
  *   3. copies only those resources' triples (and their blank-node trees, the
  *      same shape ldp.resource.get returns) out of the default graph;
  *   4. evaluates the application's query over that copy in a worker thread,
- *      with a timeout, a heap cap and result caps.
+ *      with a timeout, a heap cap, a cap on the query engine's own
+ *      (WebAssembly) memory and result caps.
  *
  * The result can only contain triples the application could already GET over
  * LDP. Nothing else in the Pod (private keys, the WebACL graph, other
@@ -68,6 +69,9 @@ function readSandboxConfig(env = process.env) {
     maxResultBytes: readInt(env, 'APODS_APP_SPARQL_MAX_RESULT_BYTES', 16 * 1024 * 1024, 1024, 1024 * 1024 * 1024),
     timeoutMs: readInt(env, 'APODS_APP_SPARQL_TIMEOUT_MS', 10000, 100, 120000),
     workerHeapMb: readInt(env, 'APODS_APP_SPARQL_WORKER_HEAP_MB', 256, 16, 8192),
+    // Oxigraph's memory lives outside the V8 heap. 500,000 triples (the default
+    // maxTriples) take about 240 MB there, which leaves room for query work.
+    workerWasmMb: readInt(env, 'APODS_APP_SPARQL_WORKER_WASM_MB', 512, 16, 4095),
     aclConcurrency: readInt(env, 'APODS_APP_SPARQL_ACL_CONCURRENCY', 8, 1, 64),
     fetchChunkSize: readInt(env, 'APODS_APP_SPARQL_FETCH_CHUNK', 200, 1, 2000)
   };
@@ -156,7 +160,11 @@ async function listReadableResources(ctx, { appUri, podOwner, dataset, config })
     else toCheck.push(uri);
   }
   await mapWithConcurrency(toCheck, config.aclConcurrency, async resourceUri => {
-    const rights = await ctx.call('webacl.resource.hasRights', { resourceUri, rights: { read: true }, webId: appUri }, opts);
+    const rights = await ctx.call(
+      'webacl.resource.hasRights',
+      { resourceUri, rights: { read: true }, webId: appUri },
+      opts
+    );
     if (rights && rights.read === true) readable.push(resourceUri);
   });
   readable.sort();
@@ -229,7 +237,8 @@ async function copyReadableTriples(ctx, { dataset, resources, containerOf, confi
       // the application may read, and Fuseki filters nothing on Pod datasets.
       webId: 'system'
     });
-    if (typeof text !== 'string') throw new MoleculerError('Unexpected triplestore response', 500, 'SPARQL_SANDBOX_FAILED');
+    if (typeof text !== 'string')
+      throw new MoleculerError('Unexpected triplestore response', 500, 'SPARQL_SANDBOX_FAILED');
     count(text);
     chunks.push(text);
   }
@@ -252,7 +261,8 @@ function evaluateInWorker({ query, chunks, rdfFormat, config }) {
         chunks,
         rdfFormat,
         maxResultRows: config.maxResultRows,
-        maxResultBytes: config.maxResultBytes
+        maxResultBytes: config.maxResultBytes,
+        maxWasmMb: config.workerWasmMb
       },
       resourceLimits: { maxOldGenerationSizeMb: config.workerHeapMb, maxYoungGenerationSizeMb: 32 }
     });
@@ -274,7 +284,14 @@ function evaluateInWorker({ query, chunks, rdfFormat, config }) {
     );
     worker.once('message', message => {
       if (message.ok) return settle(resolve, message.result);
-      const status = message.code === 'INVALID_QUERY' ? 400 : message.code === 'RESULT_TOO_LARGE' ? 413 : 500;
+      const status =
+        message.code === 'INVALID_QUERY'
+          ? 400
+          : message.code === 'RESULT_TOO_LARGE'
+            ? 413
+            : message.code === 'SPARQL_MEMORY_LIMIT'
+              ? 503
+              : 500;
       return settle(reject, new MoleculerError(message.message, status, message.code));
     });
     worker.once('error', error =>
@@ -332,9 +349,7 @@ async function executeAppSparqlQuery(ctx, { appUri, podOwner, dataset, query, ac
   }
 
   const { resources, containerOf } = await listReadableResources(ctx, { appUri, podOwner, dataset, config });
-  const chunks = resources.length
-    ? await copyReadableTriples(ctx, { dataset, resources, containerOf, config })
-    : [];
+  const chunks = resources.length ? await copyReadableTriples(ctx, { dataset, resources, containerOf, config }) : [];
   const rdfFormat = accept === MIME.TURTLE || accept === MIME.TRIPLE ? accept : MIME.JSON;
   const result = await evaluateInWorker({ query, chunks, rdfFormat, config });
   return shapeResult(result, accept);

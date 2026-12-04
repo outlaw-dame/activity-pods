@@ -41,6 +41,11 @@ const OUTBOX_PATH = 'services/activitypub/subservices/outbox.js';
 const MARKER = 'APDM_COMBINED_LOCAL_WRITE_V2';
 const ENV = 'APDM_COMBINED_LOCAL_WRITE';
 const MERGE_MARKER = 'APDM_MERGED_LOCAL_DELIVERY_V1';
+// APDM_PUBLIC_READ_IN_COMBINED_WRITE_V1 (kill switch APDM_PUBLIC_READ_IN_COMBINED_WRITE=false): a public post's
+// object copied into a Pod gets its anonymous read right in the combined write, instead of the separate
+// webacl.resource.addRights that upstream replicatePublicVisibility makes afterwards.
+const PUBLIC_READ_MARKER = 'APDM_PUBLIC_READ_IN_COMBINED_WRITE_V1';
+const PUBLIC_READ_ENV = 'APDM_PUBLIC_READ_IN_COMBINED_WRITE';
 // Canonical JSON of an activity without its top-level capability. A merged-delivery entry is keyed by the
 // activity id, which a remote sender controls, so every user of an entry must present the same body.
 const FINGERPRINT_FN = "const apdmFingerprint = apdmValue => { const apdmNorm = v => (Array.isArray(v) ? v.map(apdmNorm) : v && typeof v === 'object' ? Object.keys(v).sort().reduce((o, k) => { o[k] = apdmNorm(v[k]); return o; }, {}) : v); const { capability: _apdmFpCapability, ...apdmFpRest } = apdmValue || {}; return JSON.stringify(apdmNorm(JSON.parse(JSON.stringify(apdmFpRest)))); };";
@@ -294,6 +299,7 @@ const SYNC_BEFORE = `                        if (!this.isLocal(resourceUri, reci
 const SYNC_AFTER = `                        if (!this.isLocal(resourceUri, recipientUri)) {
                             // ${MARKER}: one probe and one SPARQL update when the object is new in this Pod.
                             let apdmStored = false;
+                            let apdmPublicReadStored = false;
                             if (apdmDataset &&
                                 resource &&
                                 typeof resource === 'object' &&
@@ -306,6 +312,10 @@ const SYNC_AFTER = `                        if (!this.isLocal(resourceUri, recip
                                 this.broker.getLocalService('apdm.local-write')) {
                                 const apdmResource = { '@context': activity['@context'], ...resource };
                                 try {
+                                    // ${PUBLIC_READ_MARKER}: the anonymous read right that replicatePublicVisibility adds
+                                    // with webacl.resource.addRights (about 15 triplestore calls) goes in the same update.
+                                    const apdmPublicRead = process.env.${PUBLIC_READ_ENV} !== 'false' &&
+                                        (await ctx.call('activitypub.activity.isPublic', { activity })) === true;
                                     const [apdmContainerUri] = await ctx.call('type-registrations.findContainersUris', {
                                         type: apdmResource['@type'] || apdmResource.type,
                                         webId: recipientUri
@@ -331,7 +341,7 @@ const SYNC_AFTER = `                        if (!this.isLocal(resourceUri, recip
                                                     webId: recipientUri,
                                                     dataset: apdmDataset,
                                                     items: [
-                                                        { resource: apdmResource, collectionUris: [], containerUris: [apdmContainerUri] },
+                                                        { resource: apdmResource, collectionUris: [], containerUris: [apdmContainerUri], publicRead: apdmPublicRead },
                                                         {
                                                             resource: apdmPending.resource,
                                                             collectionUris: [apdmInboxUri],
@@ -342,6 +352,7 @@ const SYNC_AFTER = `                        if (!this.isLocal(resourceUri, recip
                                                 if (apdmMerged && apdmMerged.handled) {
                                                     apdmPending.delivered.add(recipientUri);
                                                     apdmStored = true;
+                                                    apdmPublicReadStored = apdmPublicRead;
                                                 }
                                             }
                                         }
@@ -351,9 +362,11 @@ const SYNC_AFTER = `                        if (!this.isLocal(resourceUri, recip
                                                 webId: recipientUri,
                                                 dataset: apdmDataset,
                                                 collectionUris: [],
-                                                containerUris: [apdmContainerUri]
+                                                containerUris: [apdmContainerUri],
+                                                publicRead: apdmPublicRead
                                             });
                                             apdmStored = Boolean(apdmResult && apdmResult.handled);
+                                            apdmPublicReadStored = apdmStored && apdmPublicRead;
                                         }
                                     }
                                 }
@@ -363,9 +376,12 @@ const SYNC_AFTER = `                        if (!this.isLocal(resourceUri, recip
                                 }
                             }
                             if (apdmStored) {
-                                // Stored and attached to its container: replicate the public visibility as upstream does.
-                                // @ts-expect-error TS(2339): Property 'replicatePublicVisibility' does not exist on type '{ matc...
-                                await this.replicatePublicVisibility(ctx, activity, resourceUri, recipientUri);
+                                // Stored and attached to its container. The public read right is already in the same
+                                // update (${PUBLIC_READ_MARKER}); otherwise replicate the public visibility as upstream does.
+                                if (!apdmPublicReadStored) {
+                                    // @ts-expect-error TS(2339): Property 'replicatePublicVisibility' does not exist on type '{ matc...
+                                    await this.replicatePublicVisibility(ctx, activity, resourceUri, recipientUri);
+                                }
                                 continue;
                             }
                             resource = await ctx.call('ldp.remote.store', typeof resource === 'string'
@@ -510,6 +526,8 @@ function applyPatch() {
 
 if (require.main === module) applyPatch();
 module.exports = {
+  PUBLIC_READ_MARKER,
+  PUBLIC_READ_ENV,
   MERGE_MARKER,
   FINGERPRINT_FN,
   MERGE_ENV,

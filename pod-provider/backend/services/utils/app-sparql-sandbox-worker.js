@@ -8,10 +8,13 @@
  * else: no Pod dataset, no named graph (the WebACL graph included), no network
  * (Oxigraph rejects SERVICE) and no updates (store.query only parses queries).
  * Running in a worker lets the main thread enforce a wall-clock timeout and a
- * heap cap without blocking the backend's event loop.
+ * heap cap without blocking the backend's event loop. Oxigraph allocates in
+ * WebAssembly linear memory, outside the V8 heap the worker's resourceLimits
+ * bound, so its module is compiled with a maximum memory size: past it the
+ * engine refuses to grow and the query stops with an error.
  */
 const { parentPort, workerData } = require('worker_threads');
-const oxigraph = require('oxigraph');
+const { loadWithCappedWasmMemory } = require('../../utils/wasm-memory-cap');
 
 const XSD_STRING = 'http://www.w3.org/2001/XMLSchema#string';
 const RDF_LANG_STRING = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#langString';
@@ -41,6 +44,13 @@ function toTermJson(raw) {
   }
 }
 
+function memoryLimitError(maxWasmMb) {
+  return new SandboxError(
+    `The SPARQL query needed more than the sandbox's ${maxWasmMb} MB of query memory`,
+    'SPARQL_MEMORY_LIMIT'
+  );
+}
+
 function evaluate(store, query, format) {
   try {
     return store.query(query, { results_format: format });
@@ -49,12 +59,19 @@ function evaluate(store, query, format) {
   }
 }
 
-function run({ query, chunks, rdfFormat, maxResultRows, maxResultBytes }) {
+function run({ query, chunks, rdfFormat, maxResultRows, maxResultBytes, maxWasmMb }) {
+  const oxigraph = loadWithCappedWasmMemory(() => require('oxigraph'), maxWasmMb * 1024 * 1024);
   const store = new oxigraph.Store();
   // Each chunk is a separate Fuseki response, so blank node labels are only
   // unique within a chunk. Oxigraph scopes labels to each load() call.
-  for (const chunk of chunks) {
-    if (chunk) store.load(chunk, { format: 'application/n-triples' });
+  try {
+    for (const chunk of chunks) {
+      if (chunk) store.load(chunk, { format: 'application/n-triples' });
+    }
+  } catch (e) {
+    // A trap (the memory cap) leaves the module unusable; anything else is a load failure.
+    if (e instanceof WebAssembly.RuntimeError) throw memoryLimitError(maxWasmMb);
+    throw e;
   }
 
   // SELECT and ASK serialize as SPARQL results; CONSTRUCT and DESCRIBE are
@@ -62,10 +79,12 @@ function run({ query, chunks, rdfFormat, maxResultRows, maxResultBytes }) {
   // query form with its own parser, so no regex guessing is needed here.
   let body = evaluate(store, query, 'application/sparql-results+json');
   let form = 'results';
-  if (body instanceof Error && /RDF format/i.test(body.message)) {
+  if (body instanceof Error && !(body instanceof WebAssembly.RuntimeError) && /RDF format/i.test(body.message)) {
     body = evaluate(store, query, rdfFormat);
     form = 'graph';
   }
+  // A trap is the engine refusing to grow memory past the cap (the module is unusable after it).
+  if (body instanceof WebAssembly.RuntimeError) throw memoryLimitError(maxWasmMb);
   if (body instanceof Error) {
     throw new SandboxError(`Invalid or unsupported SPARQL query: ${body.message}`, 'INVALID_QUERY');
   }

@@ -1,37 +1,211 @@
-const dns = require('dns').promises;
+const dns = require('dns');
 const net = require('net');
+const https = require('https');
 const fetch = require('node-fetch');
 const { assertHttpsUrl } = require('./oauth-security');
 
-function isPrivateIp(ip) {
-  if (!net.isIP(ip)) return false;
-  if (ip === '127.0.0.1' || ip === '::1') return true;
-  if (ip.startsWith('10.')) return true;
-  if (ip.startsWith('192.168.')) return true;
-  if (ip.startsWith('169.254.')) return true;
-  if (ip.startsWith('172.')) {
-    const second = Number.parseInt(ip.split('.')[1], 10);
-    if (second >= 16 && second <= 31) return true;
+/**
+ * SSRF guard for server-side fetches of user- or remote-supplied URLs.
+ *
+ * Only public unicast addresses are allowed. Everything below is refused:
+ * IPv4 this-network, private, shared (CGNAT), loopback, link-local, IETF
+ * protocol assignments, documentation, benchmarking, 6to4 relay, multicast,
+ * reserved and broadcast; IPv6 unspecified, loopback, IPv4-compatible,
+ * NAT64, discard, IETF protocol assignments (Teredo included), documentation,
+ * 6to4, ULA, link-local, site-local and multicast. IPv4-mapped IPv6
+ * addresses (::ffff:a.b.c.d) are unmapped first and checked as IPv4.
+ *
+ * Checking the name before the request is not enough on its own: the name can
+ * resolve differently when the socket connects (DNS rebinding). guardedAgent()
+ * therefore gives the request an https.Agent whose `lookup` validates every
+ * address the name resolves to, at connection time.
+ */
+const BLOCKED_IPV4 = [
+  ['0.0.0.0', 8],
+  ['10.0.0.0', 8],
+  ['100.64.0.0', 10],
+  ['127.0.0.0', 8],
+  ['169.254.0.0', 16],
+  ['172.16.0.0', 12],
+  ['192.0.0.0', 24],
+  ['192.0.2.0', 24],
+  ['192.88.99.0', 24],
+  ['192.168.0.0', 16],
+  ['198.18.0.0', 15],
+  ['198.51.100.0', 24],
+  ['203.0.113.0', 24],
+  ['224.0.0.0', 4],
+  ['240.0.0.0', 4]
+];
+const BLOCKED_IPV6 = [
+  // ::/96 covers ::, ::1 and the deprecated IPv4-compatible addresses.
+  ['::', 96],
+  ['64:ff9b::', 96],
+  ['64:ff9b:1::', 48],
+  ['100::', 64],
+  ['2001::', 23],
+  ['2001:db8::', 32],
+  ['2002::', 16],
+  ['3fff::', 20],
+  ['5f00::', 16],
+  ['fc00::', 7],
+  ['fe80::', 10],
+  ['fec0::', 10],
+  ['ff00::', 8]
+];
+
+const blockedRanges = new net.BlockList();
+for (const [prefix, bits] of BLOCKED_IPV4) blockedRanges.addSubnet(prefix, bits, 'ipv4');
+for (const [prefix, bits] of BLOCKED_IPV6) blockedRanges.addSubnet(prefix, bits, 'ipv6');
+
+const MAPPED_IPV4_RE = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/u;
+
+/**
+ * Returns the address in canonical form, with an IPv4-mapped IPv6 address
+ * turned into its IPv4 form. Returns null for anything that is not an IP
+ * address (including IPv6 with a zone index such as fe80::1%eth0).
+ */
+function canonicalIp(ip) {
+  if (typeof ip !== 'string') return null;
+  const bare = ip.startsWith('[') && ip.endsWith(']') ? ip.slice(1, -1) : ip;
+  const family = net.isIP(bare);
+  if (family === 4) return { address: bare, family: 4 };
+  if (family !== 6 || bare.includes('%')) return null;
+
+  let canonical;
+  try {
+    // The WHATWG URL serializer lowercases and compresses IPv6 addresses.
+    canonical = new URL(`http://[${bare}]/`).hostname.slice(1, -1);
+  } catch {
+    return null;
   }
-  if (ip.startsWith('fc') || ip.startsWith('fd') || ip.startsWith('fe80:')) return true;
-  return false;
+  const mapped = MAPPED_IPV4_RE.exec(canonical);
+  if (mapped) {
+    const high = Number.parseInt(mapped[1], 16);
+    const low = Number.parseInt(mapped[2], 16);
+    return { address: `${high >> 8}.${high & 255}.${low >> 8}.${low & 255}`, family: 4 };
+  }
+  return { address: canonical, family: 6 };
 }
 
-async function assertSafeTarget(url, allowLocalhostHttp) {
+/**
+ * True when the address is not a public unicast address. Anything that does
+ * not parse as an IP address is treated as not public.
+ */
+function isPrivateIp(ip) {
+  const parsed = canonicalIp(ip);
+  if (!parsed) return true;
+  return blockedRanges.check(parsed.address, parsed.family === 4 ? 'ipv4' : 'ipv6');
+}
+
+function isLoopbackIp(ip) {
+  const parsed = canonicalIp(ip);
+  if (!parsed) return false;
+  return parsed.family === 4 ? parsed.address.startsWith('127.') : parsed.address === '::1';
+}
+
+/** True when the URL host is an IP literal (IPv4, or bracketed IPv6). */
+function isIpLiteralHost(hostname) {
+  const value = String(hostname || '');
+  const bare = value.startsWith('[') && value.endsWith(']') ? value.slice(1, -1) : value;
+  return net.isIP(bare) !== 0;
+}
+
+class UnsafeTargetError extends Error {
+  constructor(message, reason) {
+    super(message);
+    this.name = 'UnsafeTargetError';
+    this.code = 'UNSAFE_TARGET';
+    this.reason = reason;
+  }
+}
+
+/**
+ * dns.lookup replacement for https.Agent: resolves every address, refuses the
+ * connection when any of them is not public, then answers in the shape the
+ * caller asked for (Node 22's autoSelectFamily asks for `all: true`).
+ */
+function guardedLookup(hostname, options, callback) {
+  if (typeof options === 'function') {
+    callback = options;
+    options = {};
+  }
+  const opts = typeof options === 'number' ? { family: options } : options || {};
+  dns.lookup(hostname, { all: true, verbatim: true }, (error, rows) => {
+    if (error) return callback(error);
+    const addresses = Array.isArray(rows) ? rows : [];
+    if (addresses.length === 0) {
+      return callback(Object.assign(new Error(`no address for ${hostname}`), { code: 'ENOTFOUND' }));
+    }
+    if (addresses.some(row => isPrivateIp(row.address))) {
+      return callback(new UnsafeTargetError('target resolves to private network address', 'private_address'));
+    }
+    const usable = opts.family ? addresses.filter(row => row.family === opts.family) : addresses;
+    if (usable.length === 0) {
+      return callback(Object.assign(new Error(`no address for ${hostname}`), { code: 'ENOTFOUND' }));
+    }
+    if (opts.all) return callback(null, usable);
+    return callback(null, usable[0].address, usable[0].family);
+  });
+}
+
+const guardedHttpsAgent = new https.Agent({
+  keepAlive: true,
+  maxSockets: 16,
+  maxTotalSockets: 64,
+  lookup: guardedLookup
+});
+
+/**
+ * node-fetch `agent` option. As a function it is called for the first request
+ * and for every redirect hop: plain http is refused; an IP-literal host (for
+ * which the Agent's lookup is never called) is checked here directly; every
+ * other https request goes through the guarded agent. Callers that must not
+ * reach IP literals at all also pass { rejectIpLiteral: true } to
+ * assertSafeTarget for each hop.
+ */
+function guardedAgent(parsedUrl) {
+  if (parsedUrl.protocol !== 'https:') {
+    throw new UnsafeTargetError('target url must use https', 'not_https');
+  }
+  if (isIpLiteralHost(parsedUrl.hostname) && isPrivateIp(parsedUrl.hostname)) {
+    throw new UnsafeTargetError('target resolves to private network address', 'private_address');
+  }
+  return guardedHttpsAgent;
+}
+
+/**
+ * Validates a URL before a request: https only (http only for localhost when
+ * allowLocalhostHttp), and every address the host resolves to must be public.
+ * With { rejectIpLiteral: true } the host must be a DNS name, which is what
+ * user-triggered fetches of ActivityPub actors and WebFinger documents use.
+ * Pair with `agent: guardedAgent` so the address is validated again when the
+ * socket connects. Resolves to the validated addresses.
+ */
+async function assertSafeTarget(url, allowLocalhostHttp, { rejectIpLiteral = false } = {}) {
   const parsed = assertHttpsUrl(url, { allowLocalhostHttp, field: 'target url' });
-  const addresses = await dns.lookup(parsed.hostname, { all: true });
+  if (parsed.username || parsed.password) {
+    throw new UnsafeTargetError('target url must not contain credentials', 'credentials');
+  }
+  const hostname = parsed.hostname.startsWith('[') ? parsed.hostname.slice(1, -1) : parsed.hostname;
+  const literal = isIpLiteralHost(hostname);
+  if (literal && rejectIpLiteral) {
+    throw new UnsafeTargetError('target url must not be an IP address', 'ip_literal');
+  }
+
+  const addresses = literal
+    ? [{ address: hostname, family: net.isIP(hostname) }]
+    : await dns.promises.lookup(hostname, { all: true, verbatim: true });
   if (!addresses.length) {
     throw new Error('target host has no resolvable address');
   }
 
   for (const item of addresses) {
-    if (isPrivateIp(item.address)) {
-      const isLocal = item.address === '127.0.0.1' || item.address === '::1';
-      if (!(allowLocalhostHttp && isLocal)) {
-        throw new Error('target resolves to private network address');
-      }
+    if (isPrivateIp(item.address) && !(allowLocalhostHttp && isLoopbackIp(item.address))) {
+      throw new UnsafeTargetError('target resolves to private network address', 'private_address');
     }
   }
+  return addresses;
 }
 
 function isRetryableStatus(status) {
@@ -65,6 +239,7 @@ async function fetchJsonWithRetry(url, options) {
   } = options || {};
 
   await assertSafeTarget(url, allowLocalhostHttp);
+  const isLocalDevTarget = Boolean(allowLocalhostHttp) && ['localhost', '127.0.0.1'].includes(new URL(url).hostname);
 
   let lastError;
 
@@ -76,6 +251,9 @@ async function fetchJsonWithRetry(url, options) {
         method: 'GET',
         redirect: 'error',
         signal: controller.signal,
+        // Localhost development targets were allowed above; everything else is
+        // pinned to validated public addresses at connection time.
+        ...(isLocalDevTarget ? {} : { agent: guardedAgent }),
         headers: {
           Accept: 'application/json',
           ...headers
@@ -85,7 +263,7 @@ async function fetchJsonWithRetry(url, options) {
 
       if (!response.ok) {
         if (isRetryableStatus(response.status) && attempt < maxAttempts) {
-          const cap = Math.min(maxDelayMs, baseDelayMs * (2 ** (attempt - 1)));
+          const cap = Math.min(maxDelayMs, baseDelayMs * 2 ** (attempt - 1));
           await sleep(Math.floor(Math.random() * cap));
           continue;
         }
@@ -103,7 +281,7 @@ async function fetchJsonWithRetry(url, options) {
       if (attempt >= maxAttempts || !isRetryableError(error)) {
         break;
       }
-      const cap = Math.min(maxDelayMs, baseDelayMs * (2 ** (attempt - 1)));
+      const cap = Math.min(maxDelayMs, baseDelayMs * 2 ** (attempt - 1));
       await sleep(Math.floor(Math.random() * cap));
     }
   }
@@ -113,5 +291,11 @@ async function fetchJsonWithRetry(url, options) {
 
 module.exports = {
   fetchJsonWithRetry,
-  assertSafeTarget
+  assertSafeTarget,
+  isPrivateIp,
+  isIpLiteralHost,
+  canonicalIp,
+  guardedLookup,
+  guardedAgent,
+  UnsafeTargetError
 };

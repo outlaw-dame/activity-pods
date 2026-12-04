@@ -42,6 +42,8 @@ import PublicProfilePage from './pages/SettingsPage/ProfilesPage/PublicProfilePa
 import PrivateProfilePage from './pages/SettingsPage/ProfilesPage/PrivateProfilePage';
 import ModerationPage from './pages/SettingsPage/ModerationPage';
 import ModerationListsPage from './pages/SettingsPage/ModerationListsPage';
+import AccountMovePage from './pages/SettingsPage/AccountMovePage';
+import MastodonImportPage from './pages/SettingsPage/MastodonImportPage';
 import AppPermissionsPage from './pages/SettingsPage/AppPermissionsPage';
 import TrustSourcesPage from './pages/SettingsPage/TrustSourcesPage';
 import MrfControlPage from './pages/SettingsPage/MrfControlPage';
@@ -123,6 +125,8 @@ const App = () => (
             <Route path="advanced" element={<AdvancedSettingsPage />} />
             <Route path="export" element={<SettingsExportPage />} />
             <Route path="delete" element={<SettingsDeletePage />} />
+            <Route path="move" element={<AccountMovePage />} />
+            <Route path="import" element={<MastodonImportPage />} />
             <Route path="moderation" element={<ModerationListsPage />} />
             <Route path="moderation/reports" element={<OwnerModerationPage />} />
             <Route path="moderation/rules" element={<ModerationPage />} />

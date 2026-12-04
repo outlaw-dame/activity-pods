@@ -14,10 +14,13 @@ import { execFile, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { once } from 'node:events';
+import { readFile, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 const execFileAsync = promisify(execFile);
 import { createRequire } from 'node:module';
 const { buildIndexPageQuery } = createRequire(import.meta.url)('../../utils/identitybinding-index-query.js');
+import { buildSignedEmptyRepo, carFromBlocks, verifySignedEmptyRepo } from './genesis.mjs';
 import { cid as contentCid } from './signed-single-record.mjs';
 import { createPodOperationTicketAuthority } from './pod-operation-ticket.mjs';
 import { createPodActivityPodsProjection } from './pod-activitypods-adapter.mjs';
@@ -65,7 +68,7 @@ async function http(url, { method = 'GET', body = null, type = null, accept = nu
   return response;
 }
 async function sparql(kind, query, dataset = 'alice') {
-  assert.ok(['alice', 'settings'].includes(dataset), 'Only canonical Pod or owner index dataset');
+  assert.ok(['alice', 'bob', 'settings'].includes(dataset), 'Only canonical Pod or owner index dataset');
   const reply = await http(host + '/' + dataset + '/' + kind, {
     method: 'POST',
     type: kind === 'query' ? 'application/sparql-query' : 'application/sparql-update',
@@ -178,6 +181,80 @@ const base = { accountId, did, appUri, grantUri, epoch: '1' };
 const oidcToken = 'synthetic-verified-local-jwk-fixture';
 const blockBytes = Buffer.from([0xa1, 0x61, 0x78, 0x01]);
 const blockCid = (await contentCid(blockBytes)).toString();
+const bob = origin + '/bob';
+const bobDid = 'did:plc:' + 'b'.repeat(24);
+const bobStorage = bob + '/data/';
+const bobBindings = bobStorage + 'identity-bindings/';
+const bobSubject = bobBindings + 'atproto-' +
+  crypto.createHash('sha256').update(bob).digest('hex').slice(0, 24);
+
+const stateDirectory = process.env.ATPROTO_POD_RECONSTRUCTION_FIXTURE_DIR;
+const reconstructionState = stateDirectory && join(stateDirectory, 'pod-repo-genesis-evidence.json');
+
+async function bobCall(name, params) {
+  if (name === 'solid-storage.getUrl' || name === 'identitybindings.getContainerUri') {
+    assert.equal(params.webId, bob);
+    return name === 'solid-storage.getUrl' ? bobStorage : bobBindings;
+  }
+  if (name === 'identitybindings.getByCanonicalAccountId') {
+    assert.equal(params.canonicalAccountId, bob);
+    const rows = await sparql('query', prefix + 'SELECT ?did WHERE { ' +
+      iri(bobSubject) + ' apods:atprotoDid ?did } LIMIT 2', 'bob');
+    assert.equal(rows.length, 1);
+    return {
+      id: bobSubject, canonicalAccountId: bob, webId: bob, activityPubActorId: bob,
+      atprotoDid: val(rows[0], 'did'), atprotoManaged: true, atprotoSource: 'local',
+      status: 'active'
+    };
+  }
+  if (name === 'triplestore.dataset.exist') {
+    assert.equal(params.dataset, 'bob');
+    return true;
+  }
+  if (params.dataset === 'settings' && name === 'triplestore.query') return call(name, params);
+  assert.ok(name === 'triplestore.query' || name === 'triplestore.update');
+  assert.equal(params.webId, 'system');
+  assert.equal(params.dataset, 'bob');
+  return sparql(name.endsWith('query') ? 'query' : 'update', params.query, 'bob');
+}
+const bobAdapter = createPodActivityPodsProjection({
+  call: bobCall, operationTickets: authority, expectedIssuer: origin + '/',
+  expectedRepoShapeTree: shape, fixtureOnly: true
+});
+
+async function stageSignedGenesis(ownerAdapter, owner, repoDid) {
+  const { privateKey, publicKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'secp256k1' });
+  const publicKeyPem = publicKey.export({ format: 'pem', type: 'spki' }).toString();
+  const signed = await buildSignedEmptyRepo({
+    did: repoDid, rev, publicKeyPem,
+    signer: async bytes => crypto.sign('sha256', bytes, { key: privateKey, dsaEncoding: 'ieee-p1363' })
+  });
+  const blocks = await ownerAdapter.openRepositoryBlocks({ accountId: owner, did: repoDid });
+  await blocks.put(signed.commitCid, signed.commitBytes);
+  await blocks.put(signed.rootCid, signed.rootBytes);
+  return { publicKeyPem, commitCid: signed.commitCid, rootCid: signed.rootCid };
+}
+
+async function verifyPodGenesis(ownerAdapter, owner, repoDid, evidence, otherEvidence) {
+  const blocks = await ownerAdapter.openRepositoryBlocks({ accountId: owner, did: repoDid });
+  assert.equal(await blocks.read(otherEvidence.commitCid), null, 'Other Pod commit must be absent');
+  const commitBytes = await blocks.read(evidence.commitCid);
+  const rootBytes = await blocks.read(evidence.rootCid);
+  assert.ok(commitBytes && rootBytes, 'Both signed repository blocks must come from the Pod');
+  const carBytes = await carFromBlocks({ ...evidence, commitBytes, rootBytes });
+  const verified = await verifySignedEmptyRepo({ did: repoDid, carBytes, publicKeyPem: evidence.publicKeyPem });
+  assert.equal(verified.commitCid, evidence.commitCid);
+  assert.equal(verified.rootCid, evidence.rootCid);
+  assert.equal(verified.rev, rev);
+}
+
+async function verifyBothPodRepositories(evidence) {
+  assert.notEqual(evidence.alice.commitCid, evidence.bob.commitCid);
+  assert.equal(evidence.alice.rootCid, evidence.bob.rootCid, 'Empty MST bytes are identical across owners');
+  await verifyPodGenesis(adapter, accountId, did, evidence.alice, evidence.bob);
+  await verifyPodGenesis(bobAdapter, bob, bobDid, evidence.bob, evidence.alice);
+  console.log('PASS: reconstructed and signature-verified both repositories from owner-scoped Pod blocks');
+}
 
 async function prepare() {
   // Seed the actual SemApps AuthAccount shape only in the existing settings
@@ -439,6 +516,27 @@ async function prepare() {
     'SELECT ?data WHERE { GRAPH <urn:paper:atproto:repository-blocks> { ?s ?p ?data } } LIMIT 1',
     'settings'), [], 'Repository blocks stay out of the shared account dataset');
 
+  if (reconstructionState) {
+    await http(host + '/$/datasets', {
+      method: 'POST', type: 'application/x-www-form-urlencoded',
+      body: new URLSearchParams({ dbName: 'bob', dbType: 'tdb2' }).toString()
+    });
+    await sparql('update', 'PREFIX semapps: <' + semapps + '> INSERT DATA { ' +
+      '<urn:AuthAccount:bob> a semapps:AuthAccount ; semapps:webId "' + bob + '" ; ' +
+      'semapps:username "bob" . }', 'settings');
+    await sparql('update', prefix + 'INSERT DATA { ' +
+      iri(bobSubject) + ' apods:atprotoDid "' + bobDid + '" . }', 'bob');
+
+    const evidence = {
+      alice: await stageSignedGenesis(adapter, accountId, did),
+      bob: await stageSignedGenesis(bobAdapter, bob, bobDid)
+    };
+    await verifyBothPodRepositories(evidence);
+    // Preserve expected public keys and CIDs across test processes. No block
+    // payloads or signing keys are copied out of the Pod datasets.
+    await writeFile(reconstructionState, JSON.stringify(evidence), { flag: 'wx', mode: 0o600 });
+  }
+
   console.log('PASS: real username-scoped TDB2 dataset, SAI grant, OIDC claims, CAS, irrevocable block, bounded calls');
 }
 async function verify() {
@@ -460,6 +558,11 @@ async function verify() {
   );
   const blocks = await adapter.openRepositoryBlocks({ accountId, did });
   assert.deepEqual(await blocks.read(blockCid), blockBytes);
+  if (reconstructionState) {
+    const evidence = JSON.parse(await readFile(reconstructionState, 'utf8'));
+    await verifyBothPodRepositories(evidence);
+    await http(host + '/$/datasets/bob', { method: 'DELETE' });
+  }
   await http(host + '/$/datasets/alice', { method: 'DELETE' });
   console.log('PASS: per-user TDB2 projection + SAI revocation persisted across restart');
 }

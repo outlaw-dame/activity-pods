@@ -42,6 +42,9 @@ const IMMUTABLE_FIELDS_BY_CONTAINER = {
 // deleted when the entry goes), no linked account blocked. See createAppModerationBlock.
 const BLOCK_ENFORCEMENT_SETTINGS_ONLY = 'settings-only';
 
+// Entries naming an ATProto handle that one unmute call resolves to their DID (see removeAtprotoMute).
+const ATPROTO_MUTE_RESOLVE_LIMIT = 20;
+
 // Set by the server on create, never taken from the request data.
 const SERVER_SET_FIELDS = ['@context', '@id', 'id', 'type', '@type'];
 
@@ -1808,7 +1811,18 @@ module.exports = {
       }
     },
 
-    /** Internal (the sidecar's app.bsky.graph.unmuteActor): remove the ATProto mutes of this DID from Settings. */
+    /**
+     * Internal (the sidecar's app.bsky.graph.unmuteActor): remove the ATProto mutes of this DID from Settings.
+     *
+     * An entry the owner added by handle names no DID until it is resolved (listAtprotoMuteDids does it a few at a
+     * time, for getMutes). Matching only entries that already name one would leave such an entry in place,
+     * answer { deleted: 0 }, and getMutes would show the account muted again once it resolves. So the entries that
+     * name a handle are resolved first, by the same lookup, and keep their DID; then every entry of this DID goes.
+     * When an entry cannot be resolved now (the lookup failed, or more are left than one call resolves), nothing
+     * is removed and the call fails with a retryable error (fail closed): a silent { deleted: 0 } would tell the
+     * client the account is unmuted when it may not be. Each retry keeps the DIDs resolved so far, so it gets
+     * further. A handle the lookup says does not exist any more cannot name this DID now and is left alone.
+     */
     removeAtprotoMute: {
       visibility: 'public',
       params: { webId: { type: 'string', min: 1 }, did: { type: 'string', min: 1 } },
@@ -1816,12 +1830,37 @@ module.exports = {
         const { webId } = ctx.params;
         const did = didOf(ctx.params.did);
         if (!did) throw new MoleculerError('did must be a DID', 400, 'VALIDATION_ERROR');
-        const entries = (await this.listByContainer(ctx, webId, 'mutes', { skipAtprotoMirror: true })).filter(
-          entry => atprotoEntryDid(entry) === did
+        const entries = (await this.listByContainer(ctx, webId, 'mutes', { skipAtprotoMirror: true })).filter(entry =>
+          isAtprotoProtocol(entry?.subjectProtocol)
         );
+        const matching = [];
+        let unresolved = 0;
+        let attempts = 0;
+        for (const entry of entries) {
+          let entryDid = atprotoEntryDid(entry);
+          if (!entryDid) {
+            if (attempts >= ATPROTO_MUTE_RESOLVE_LIMIT) {
+              unresolved += 1;
+              continue;
+            }
+            attempts += 1;
+            const resolution = await this.resolveEntrySubjectDidStrict(ctx, webId, entry, 'mutes');
+            if (resolution.status === 'unavailable') unresolved += 1;
+            entryDid = resolution.did;
+          }
+          if (entryDid === did) matching.push(entry);
+        }
+        if (unresolved > 0) {
+          throw new MoleculerError(
+            'Some ATProto mutes name a handle that could not be resolved yet; nothing was removed, try again',
+            503,
+            'ATPROTO_MUTE_UNRESOLVED',
+            { retryable: true, unresolved }
+          );
+        }
         const dataset = getDatasetFromUri(webId);
         let deleted = 0;
-        for (const entry of entries) {
+        for (const entry of matching) {
           const resourceUri = entry?.['@id'] || entry?.id;
           if (!resourceUri) continue;
           await ctx.call('ldp.resource.delete', { resourceUri, webId }, { meta: { dataset } });
@@ -2954,18 +2993,36 @@ module.exports = {
       return { created, deleted, rewritten, totalAfterSync: byDid.size + created - deleted };
     },
 
-    async resolveEntrySubjectDid(ctx, webId, entry, container = 'blocks') {
+    /**
+     * resolveEntrySubjectDid for a caller that must tell "no such account" from "not known now":
+     * { status: 'resolved', did } (stored on the entry), { status: 'not-found', did: null } (the lookup says the
+     * subject names no account) or { status: 'unavailable', did: null } (the lookup failed; try again later).
+     */
+    async resolveEntrySubjectDidStrict(ctx, webId, entry, container) {
+      let described;
       try {
-        const described = await ctx.call('atproto.block-enforcement.describeSubject', {
+        described = await ctx.call('atproto.block-enforcement.describeSubject', {
           subject: normalizeAtSubject(entry.subjectCanonicalId)
         });
-        if (!isDid(described?.did)) return null;
-        await this.storeBlockSubjectFields(ctx, webId, entry, container, { subjectDid: described.did });
-        return described.did;
       } catch (error) {
-        this.logger.warn('[user-settings] could not resolve the DID of an ATProto block: %s', error.message);
-        return null;
+        if (error?.code === 'SubjectNotFound' || error?.status === 404) return { status: 'not-found', did: null };
+        this.logger.warn('[user-settings] could not resolve the DID of an ATProto entry: %s', error?.message);
+        return { status: 'unavailable', did: null };
       }
+      const did = didOf(described?.did);
+      if (!did) return { status: 'not-found', did: null };
+      try {
+        await this.storeBlockSubjectFields(ctx, webId, entry, container, { subjectDid: did });
+      } catch (error) {
+        // The DID is known for this call; it is looked up again next time.
+        this.logger.warn('[user-settings] could not keep the DID of an ATProto entry: %s', error?.message);
+      }
+      return { status: 'resolved', did };
+    },
+
+    /** The DID an entry naming an ATProto handle resolves to, kept on the entry; null when not known now. */
+    async resolveEntrySubjectDid(ctx, webId, entry, container = 'blocks') {
+      return (await this.resolveEntrySubjectDidStrict(ctx, webId, entry, container)).did;
     },
 
     requireModerationCaseDedupeKey(value) {

@@ -337,7 +337,16 @@ module.exports = {
           ctx.meta.$statusCode = 400;
           return { error: 'invalid_request', message: 'canonicalAccountId and did are required' };
         }
-        return ctx.call('user-settings-api.removeAtprotoMute', { webId, did });
+        try {
+          return await ctx.call('user-settings-api.removeAtprotoMute', { webId, did });
+        } catch (error) {
+          // An entry naming a handle could not be resolved: nothing was removed. Retryable, never { deleted: 0 }.
+          if (error?.type === 'ATPROTO_MUTE_UNRESOLVED') {
+            ctx.meta.$statusCode = 503;
+            return { error: 'TemporarilyUnavailable', message: error.message, retryable: true };
+          }
+          throw error;
+        }
       }
     },
     invalidate: {

@@ -267,6 +267,92 @@ describe('ATProto mutes are the private Settings mutes', () => {
     ]);
   });
 
+  test('unmuteActor before getMutes resolved a mute added by handle: the handle is resolved, the mute removed', async () => {
+    const { pod, service, ctx } = createPod({
+      containers: {
+        mutes: [
+          // Added in Settings by handle, never resolved yet.
+          { type: 'apods:Mute', subjectCanonicalId: '@Mallory.Example.com', subjectProtocol: 'atproto' },
+          { type: 'apods:Mute', subjectCanonicalId: 'zed.example.com', subjectProtocol: 'atproto' }
+        ]
+      },
+      answers: {
+        'atproto.block-enforcement.describeSubject': ({ subject }) =>
+          ({ 'mallory.example.com': { did: MALLORY_DID }, 'zed.example.com': { did: 'did:plc:zed' } })[subject]
+      }
+    });
+    ctx.params = { webId: ALICE, did: MALLORY_DID };
+    expect(await userSettings.actions.removeAtprotoMute.handler.call(service, ctx)).toEqual({ deleted: 1 });
+    // The other handle keeps the DID it was resolved to.
+    expect(pod.containers.mutes).toEqual([
+      expect.objectContaining({ subjectCanonicalId: 'zed.example.com', subjectDid: 'did:plc:zed' })
+    ]);
+
+    ctx.params = { webId: ALICE };
+    expect(await userSettings.actions.listAtprotoMuteDids.handler.call(service, ctx)).toEqual({
+      dids: ['did:plc:zed']
+    });
+  });
+
+  test('unmuteActor fails closed (retryable, nothing removed) while a handle cannot be resolved', async () => {
+    const { pod, service, ctx } = createPod({
+      containers: {
+        mutes: [
+          { type: 'apods:Mute', subjectCanonicalId: 'mallory.example.com', subjectProtocol: 'atproto' },
+          { type: 'apods:Mute', subjectCanonicalId: MALLORY_DID, subjectProtocol: 'atproto', subjectDid: MALLORY_DID }
+        ]
+      },
+      answers: {
+        'atproto.block-enforcement.describeSubject': () => {
+          throw Object.assign(new Error('The sidecar answered 502'), { status: 502, code: 'SidecarError' });
+        }
+      }
+    });
+    ctx.params = { webId: ALICE, did: MALLORY_DID };
+    await expect(userSettings.actions.removeAtprotoMute.handler.call(service, ctx)).rejects.toMatchObject({
+      code: 503,
+      type: 'ATPROTO_MUTE_UNRESOLVED',
+      data: { retryable: true, unresolved: 1 }
+    });
+    expect(pod.containers.mutes).toHaveLength(2);
+  });
+
+  test('a handle that names no account any more does not hold an unmute back', async () => {
+    const { pod, service, ctx } = createPod({
+      containers: {
+        mutes: [
+          { type: 'apods:Mute', subjectCanonicalId: 'gone.example.com', subjectProtocol: 'atproto' },
+          { type: 'apods:Mute', subjectCanonicalId: MALLORY_DID, subjectProtocol: 'atproto', subjectDid: MALLORY_DID }
+        ]
+      },
+      answers: {
+        'atproto.block-enforcement.describeSubject': () => {
+          throw Object.assign(new Error('unknown'), { status: 404, code: 'SubjectNotFound' });
+        }
+      }
+    });
+    ctx.params = { webId: ALICE, did: MALLORY_DID };
+    expect(await userSettings.actions.removeAtprotoMute.handler.call(service, ctx)).toEqual({ deleted: 1 });
+    expect(pod.containers.mutes.map(e => e.subjectCanonicalId)).toEqual(['gone.example.com']);
+  });
+
+  test('the sidecar unmute route answers a retryable 503 when Settings could not resolve a handle', async () => {
+    const service = createEnforcement();
+    const unresolved = Object.assign(new Error('not resolved yet'), { code: 503, type: 'ATPROTO_MUTE_UNRESOLVED' });
+    const ctx = {
+      meta: {},
+      params: { canonicalAccountId: ALICE, did: MALLORY_DID },
+      call: jest.fn().mockRejectedValue(unresolved)
+    };
+    expect(await enforcementDefinition.actions.sidecarRemoveMute.handler.call(service, ctx)).toMatchObject({
+      error: 'TemporarilyUnavailable',
+      retryable: true
+    });
+    expect(ctx.meta.$statusCode).toBe(503);
+    ctx.call.mockRejectedValue(new Error('other'));
+    await expect(enforcementDefinition.actions.sidecarRemoveMute.handler.call(service, ctx)).rejects.toThrow('other');
+  });
+
   test('the sidecar mutes route validates its input', async () => {
     const service = createEnforcement();
     const ctx = { meta: {}, params: { canonicalAccountId: ALICE, did: 'not-a-did' }, call: jest.fn() };

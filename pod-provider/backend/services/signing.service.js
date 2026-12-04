@@ -9,6 +9,15 @@ const crypto = require('crypto');
 const { URL } = require('url');
 const { MoleculerError } = require('moleculer').Errors;
 const { isEnabled: isActorBindingEnabled, signedBodyRefusalReason } = require('../lib/actor-binding');
+const {
+  INTERNAL_TOKEN_ENV_NAMES,
+  assertUsableInternalTokens,
+  internalTokenMatches,
+  readInternalToken
+} = require('../lib/internal-bearer-token');
+
+// The signing API accepts the shared internal token from either variable.
+const SIGNING_TOKEN_ENV_NAMES = ['ACTIVITYPODS_TOKEN', 'SIDECAR_TOKEN'];
 
 // ============================================================================
 // Utility Functions
@@ -217,6 +226,19 @@ module.exports = {
 
   dependencies: ['api', 'keys', 'activitypub.actor', 'identitybindings', 'auth.account'],
 
+  created() {
+    // Refuse to start with a formerly published token, and in production with
+    // a missing or short ACTIVITYPODS_TOKEN. Elsewhere a missing token leaves the signing API
+    // refusing every request.
+    assertUsableInternalTokens({ names: INTERNAL_TOKEN_ENV_NAMES, production: false });
+    // Production needs ACTIVITYPODS_TOKEN itself: the PLC builder, account
+    // provisioning and the other internal callers read only that variable.
+    assertUsableInternalTokens({ names: ['ACTIVITYPODS_TOKEN'] });
+    if (!this.settings.auth.bearerToken) {
+      this.logger.warn('[Signing] ACTIVITYPODS_TOKEN is not set: the internal signing API will refuse every request');
+    }
+  },
+
   async started() {
     // Register all internal signing endpoints with the API Gateway.
     // Bearer token auth is enforced inside each handler via this._auth(ctx).
@@ -265,7 +287,8 @@ module.exports = {
     auth: {
       // Must match ACTIVITYPODS_TOKEN in the sidecar's environment.
       // Both sides MUST reference the same shared secret value.
-      bearerToken: process.env.ACTIVITYPODS_TOKEN || process.env.SIDECAR_TOKEN || 'test-atproto-signing-token-local'
+      // No default: without a configured token every signing request is refused.
+      bearerToken: readInternalToken(SIGNING_TOKEN_ENV_NAMES)
       // Strong recommendation: also enforce mTLS at the reverse proxy / mesh
     },
     limits: {
@@ -707,7 +730,7 @@ module.exports = {
         throw new MoleculerError('Missing bearer token', 401, 'AUTH_FAILED');
       }
       const token = String(auth).slice(7);
-      if (!this.settings.auth.bearerToken || token !== this.settings.auth.bearerToken) {
+      if (!internalTokenMatches(token, this.settings.auth.bearerToken)) {
         throw new MoleculerError('Invalid bearer token', 403, 'AUTH_FAILED');
       }
     },

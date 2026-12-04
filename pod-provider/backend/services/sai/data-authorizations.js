@@ -26,7 +26,10 @@ module.exports = {
       const { accessNeedUri, podOwner, appUri } = ctx.params;
 
       // Check if a data authorization already exist for this access need
-      const dataAuthorization = await this.actions.getByAccessNeed({ accessNeedUri, podOwner, appUri }, { parentCtx: ctx });
+      const dataAuthorization = await this.actions.getByAccessNeed(
+        { accessNeedUri, podOwner, appUri },
+        { parentCtx: ctx }
+      );
 
       if (dataAuthorization) {
         this.logger.info(`Found data authorization ${dataAuthorization.id} linked with access need ${accessNeedUri}`);
@@ -130,6 +133,9 @@ module.exports = {
             user: {
               uri: appUri,
               read: accessMode.includes('acl:Read'),
+              // Append on the container itself lets an append-only application POST new resources
+              // (middlewares/ldp-write-permissions.js checks it); default.append only covers contained resources.
+              append: accessMode.includes('acl:Append'),
               write: accessMode.includes('acl:Write')
             },
             // Resources default rights
@@ -190,6 +196,7 @@ module.exports = {
               user: {
                 uri: appUri,
                 read: accessMode.includes('acl:Read'),
+                append: accessMode.includes('acl:Append'),
                 write: accessMode.includes('acl:Write')
               },
               default: {

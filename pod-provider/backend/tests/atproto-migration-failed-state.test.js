@@ -55,4 +55,17 @@ describe('atproto-migration failed state', () => {
     expect(result.migrationState).toBe('rolled_back');
     expect(result.migrationRolledBackFromState).toBe('identity_updated');
   });
+
+  test('the furthest step survives a resume that restarts from pending', async () => {
+    const svc = service();
+    const state = { canonicalAccountId: 'https://pod.example/a', migrationState: 'none' };
+    await svc.updateState.call(svc, state.canonicalAccountId, state, 'pending');
+    await svc.updateState.call(svc, state.canonicalAccountId, state, 'identity_updated');
+    await svc.markFailed.call(svc, state, { type: 'X' }, 'c1');
+    await svc.updateState.call(svc, state.canonicalAccountId, state, 'pending');
+    await svc.markFailed.call(svc, state, { type: 'Y' }, 'c2');
+    expect(state.migrationFailedFromState).toBe('pending');
+    expect(state.migrationHighestStep).toBe('identity_updated');
+    expect(svc.statusResponse.call(svc, state, 'c').migrationHighestStep).toBe('identity_updated');
+  });
 });

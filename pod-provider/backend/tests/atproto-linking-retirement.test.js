@@ -36,6 +36,7 @@ function binding(id, extra = {}) {
   return {
     canonicalAccountId: `https://pod.example/${id}`,
     webId: `https://pod.example/${id}`,
+    atprotoDid: `did:plc:${id}`,
     atprotoSource: 'local',
     atprotoManaged: true,
     updatedAt: '2026-12-01T00:00:00.000Z',
@@ -48,7 +49,8 @@ function createService(pages, options = {}) {
     detach = ({ canonicalAccountId }) => ({ detached: true, previousDid: `did:plc:${canonicalAccountId.slice(-1)}` }),
     migrationState = () => 'none',
     clearSync = () => ({ cleared: true }),
-    settings = serviceDefinition.settings
+    resolvePds = () => ({ pdsUrl: 'https://elsewhere.example' }),
+    settings = { ...serviceDefinition.settings, managedPdsUrl: 'https://pds.ours.example' }
   } = options;
   const calls = [];
   const ctx = {
@@ -67,6 +69,7 @@ function createService(pages, options = {}) {
           : { canonicalAccountId: params.canonicalAccountId, migrationState: answer };
       }
       if (action === 'user-settings-api.clearAtprotoSyncConfigInternal') return clearSync(params);
+      if (action === 'atproto-verification.resolvePdsEndpoint') return resolvePds(params);
       throw new Error(`unexpected call ${action}`);
     })
   };
@@ -205,6 +208,49 @@ describe('atproto-linking-retirement detach', () => {
     const { run } = createService(pages, { migrationState: () => answer });
     const result = await run('detachAll', { confirm: true });
     expect(result.results.map(r => r.reason)).toEqual([reason, reason]);
+  });
+
+  test('an identity that already points at our PDS is skipped, even with no move record', async () => {
+    const { run, callsTo } = createService(pages, {
+      migrationState: () => 'none',
+      resolvePds: ({ did }) => ({
+        pdsUrl: did.endsWith(':b') ? 'https://PDS.ours.example/' : 'https://elsewhere.example'
+      })
+    });
+    const result = await run('detachAll', { confirm: true });
+    expect(result.results.map(r => [r.canonicalAccountId.slice(-1), r.reason])).toEqual([
+      ['b', 'identity_points_here'],
+      ['c', null]
+    ]);
+    expect(callsTo('identitybindings.detachExternalAtproto')).toHaveLength(1);
+  });
+
+  test('an identity that cannot be read is skipped', async () => {
+    const { run } = createService(pages, {
+      resolvePds: () => {
+        throw Object.assign(new Error('plc down'), { type: 'ATPROTO_DID_DOCUMENT_NOT_FOUND' });
+      }
+    });
+    const result = await run('detachAll', { confirm: true });
+    expect(result.results.map(r => r.reason)).toEqual(['identity_unverified', 'identity_unverified']);
+  });
+
+  test('without our PDS URL nothing is detached', async () => {
+    const { run } = createService(pages, { settings: { ...serviceDefinition.settings, managedPdsUrl: '' } });
+    const result = await run('detachAll', { confirm: true });
+    expect(result.results.map(r => r.reason)).toEqual(['managed_pds_unknown', 'managed_pds_unknown']);
+  });
+
+  test('a failed retry keeps the furthest step an earlier attempt reached', async () => {
+    const { run } = createService(pages, {
+      migrationState: () => ({
+        migrationState: 'failed',
+        migrationFailedFromState: 'pending',
+        migrationHighestStep: 'identity_updated'
+      })
+    });
+    const result = await run('detachAll', { confirm: true });
+    expect(result.results.map(r => r.reason)).toEqual(['migration_failed_unresolved', 'migration_failed_unresolved']);
   });
 
   test.each([

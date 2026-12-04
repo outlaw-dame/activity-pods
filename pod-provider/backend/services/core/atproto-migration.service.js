@@ -602,6 +602,7 @@ module.exports = {
         migrationLastErrorAt: state.migrationLastErrorAt,
         migrationFailedFromState: state.migrationFailedFromState || null,
         migrationRolledBackFromState: state.migrationRolledBackFromState || null,
+        migrationHighestStep: state.migrationHighestStep || null,
         migrationDryRun: Boolean(state.migrationDryRun),
         requiresConfirmation: state.migrationLastErrorCode === 'ATPROTO_MIGRATION_REQUIRES_CONFIRMATION' && !state.confirmedAt,
         confirmedAt: state.confirmedAt || null,
@@ -623,6 +624,14 @@ module.exports = {
         throw new Error(`Invalid migration state: ${migrationState}`);
       }
       state.migrationState = migrationState;
+      // The furthest step any attempt reached. A resume starts again from
+      // pending, but a PLC operation sent by an earlier attempt stays sent,
+      // so this is never lowered.
+      const reached = MIGRATION_STATES.indexOf(migrationState);
+      const highest = MIGRATION_STATES.indexOf(state.migrationHighestStep || 'none');
+      if (!TERMINAL_STATES.has(migrationState) && reached > highest) {
+        state.migrationHighestStep = migrationState;
+      }
       state.migrationFailedFromState = null;
       state.migrationLastErrorCode = null;
       state.migrationLastErrorAt = null;

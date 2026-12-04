@@ -4,6 +4,7 @@ const crypto = require('crypto');
 const { MoleculerError } = require('moleculer').Errors;
 const { Errors: WebErrors } = require('moleculer-web');
 const CONFIG = require('../config/config');
+const { didOfActorRef, splitAtprotoRecipients } = require('../lib/atproto-block-enforcement');
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -159,7 +160,26 @@ module.exports = {
 
         try {
           const actorUri = await this.resolveActorUri(ctx, params.actor);
-          const localRecipients = await this.resolveLocalRecipients(ctx, params);
+          let localRecipients = await this.resolveLocalRecipients(ctx, params);
+
+          // ATProto blocks are mutual: nothing from an account a recipient blocked, or that blocked the
+          // recipient, reaches them (replies, quotes, mentions, likes, reposts, follows, DMs).
+          const actorDid = didOfActorRef(params.actor);
+          if (actorDid && localRecipients.length > 0) {
+            const { allowed, blocked } = await splitAtprotoRecipients(this.broker, this.logger, {
+              did: actorDid,
+              recipients: localRecipients
+            });
+            if (blocked.length > 0) {
+              this.logger.info('[CanonicalNotificationApi] Dropped an ATProto interaction across a block', {
+                canonicalIntentId,
+                kind,
+                actorDid,
+                dropped: blocked.length
+              });
+            }
+            localRecipients = allowed;
+          }
 
           if (localRecipients.length > 0 && actorUri) {
             deliveredRecipients = await this.deliverToLocalInboxes(ctx, params, localRecipients, actorUri);

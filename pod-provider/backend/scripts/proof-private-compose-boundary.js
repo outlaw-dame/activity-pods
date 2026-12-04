@@ -20,8 +20,8 @@ function assertLocal(name) {
 for (const service of ['fuseki', 'redis', 'mailcatcher', 'arena', 'tripleadmin']) {
   assertLocal(service);
 }
-assert.equal(services.redis.image, 'redis:8.2.11-alpine',
-  'First-party queue/cache Redis must use the tested version pin');
+assert.equal(services.redis.image, 'valkey/valkey:9.1.4-alpine',
+  'First-party queue/cache Valkey must use the tested version pin');
 const redisCommand = services.redis.command;
 assert(Array.isArray(redisCommand) && redisCommand.includes('noeviction') &&
        redisCommand.includes('--appendonly') && redisCommand.includes('yes'),

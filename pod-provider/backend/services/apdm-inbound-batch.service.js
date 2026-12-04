@@ -26,6 +26,7 @@ const { MoleculerError } = require('moleculer').Errors;
 
 const ENV = 'APDM_INBOUND_BATCH';
 const REGISTRY_KEY = Symbol.for('semapps-atproto.apdm.merged-local-delivery');
+const { activityFingerprint } = require('../utils/apdm-activity-fingerprint');
 const MAX_INBOXES = 2000;
 const DEFAULT_CONCURRENCY = 8;
 
@@ -55,7 +56,7 @@ async function boundedMap(items, limit, fn) {
 function objectIdToCurrent(activity) {
   // Same as @semapps/activitypub utils.objectIdToCurrent: keep the activity, with its object id as-is.
   // eslint-disable-next-line global-require
-  return require('@semapps/activitypub/utils').objectIdToCurrent(activity);
+  return require('@semapps/activitypub/dist/utils.js').objectIdToCurrent(activity);
 }
 
 // Moleculer merges a callee's ctx.meta back into the caller's, and SemApps' ldp.resource hook sets
@@ -211,10 +212,13 @@ module.exports = {
           if (!(globalThis[REGISTRY_KEY] instanceof Map)) globalThis[REGISTRY_KEY] = new Map();
           const existing = globalThis[REGISTRY_KEY].get(activity.id);
           const resource = objectIdToCurrent(activity);
-          if (existing && Number.isInteger(existing.apdmInboundRefs)) {
+          // The id is the sender's choice: only deliveries of this exact body share an entry, and the
+          // synchronizer merges only when the activity it processes has the same fingerprint.
+          const fingerprint = activityFingerprint(activity);
+          if (existing && Number.isInteger(existing.apdmInboundRefs) && existing.fingerprint === fingerprint) {
             entry = existing;
           } else if (!existing && resource && (resource.id || resource['@id']) === activity.id) {
-            entry = { resource, recipients: new Set(), delivered: new Set(), apdmInboundRefs: 0 };
+            entry = { resource, fingerprint, recipients: new Set(), delivered: new Set(), apdmInboundRefs: 0 };
             globalThis[REGISTRY_KEY].set(activity.id, entry);
           }
           if (entry) {

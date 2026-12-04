@@ -44,11 +44,29 @@ function consentSubject(owner, app) {
   return '<urn:apods:collective-consent:' +
     crypto.createHash('sha256').update(value).digest('hex') + '>';
 }
-function consentCondition(owner, app) {
+function validateConsentRevision(value) {
+  if (!Number.isSafeInteger(value) || value < 1) fail('invalid consent revision');
+  return value;
+}
+// Writes pass the consent ledger revision the caller read BEFORE its live SAI
+// check. Every SAI mutation (including a revocation) advances the revision in
+// beginQuery, and completeQuery restores "stable" without changing it back, so
+// requiring the exact checked revision stops a write from committing after a
+// revocation completed between the check and the write. Reads omit it.
+function consentCondition(owner, app, revision = null) {
   const ledger = consentSubject(owner, app);
   return ledger + ' apods:collectiveConsentStatus "stable" ; ' +
     'apods:collectiveConsentRevision ?membershipConsentRevision . ' +
+    (revision === null ? ''
+      : 'FILTER(xsd:integer(?membershipConsentRevision) = ' + validateConsentRevision(revision) + ') ') +
     'FILTER NOT EXISTS { ' + ledger + ' apods:collectivePendingMutation ?membershipPending . } ';
+}
+function readConsentRevisionQuery({ owner, app }) {
+  const ledger = consentSubject(owner, app);
+  return 'PREFIX apods: <' + NS + '>\n' +
+    'SELECT ?consentRevision WHERE { ' + ledger + ' apods:collectiveConsentStatus "stable" ; ' +
+    'apods:collectiveConsentRevision ?consentRevision . ' +
+    'FILTER NOT EXISTS { ' + ledger + ' apods:collectivePendingMutation ?membershipPending . } } LIMIT 2';
 }
 
 // SemApps AuthAccount and Group revision live in the SAME Fuseki settings
@@ -76,9 +94,10 @@ function memberSubject(id, actorUri) {
   const seed = JSON.stringify([validateId(id), validateActor(actorUri)]);
   return '<' + MEMBER_PREFIX + crypto.createHash('sha256').update(seed).digest('hex') + '>';
 }
-function initializeQuery({ groupId, owner, app }) {
+function initializeQuery({ groupId, owner, app, consentRevision }) {
   const g = groupSubject(groupId);
   const ownerUri = validateActor(owner);
+  validateConsentRevision(consentRevision);
   const m = memberSubject(groupId, ownerUri);
   return 'PREFIX apods: <' + NS + '>\nPREFIX xsd: <http://www.w3.org/2001/XMLSchema#>\n' +
     'INSERT { ' + g + ' apods:collectiveMembershipEpoch "1"^^xsd:integer . ' +
@@ -91,24 +110,35 @@ function initializeQuery({ groupId, owner, app }) {
       'apods:collectiveOwner ' + literal(ownerUri) + ' ; ' +
       'apods:collectiveApp ' + literal(validateActor(app)) + ' . ' +
       activeOwnerCondition(ownerUri) +
-      consentCondition(ownerUri, app) +
+      consentCondition(ownerUri, app, consentRevision) +
       'FILTER NOT EXISTS { ' + g + ' apods:collectiveMembershipEpoch ?existing . } ' +
       'FILTER NOT EXISTS { ' + m + ' ?existingMemberProperty ?existingMemberValue . } }';
 }
-function mutateQuery({ groupId, owner, app, member, role, status, expectedEpoch, receipt,
+// Validates everything a mutation needs except the consent revision, so a
+// caller can refuse bad input before any storage or SAI lookup.
+function assertMutationInput({ groupId, owner, member, role, status, expectedEpoch, receipt,
   indexDelta = false }) {
-  const g = groupSubject(groupId);
+  validateId(groupId);
   const memberUri = validateActor(member);
   const ownerUri = validateActor(owner);
   if (memberUri === ownerUri) fail('cannot modify Group owner membership');
   if (!ROLES.has(role) || !STATUSES.has(status)) fail('invalid role/status');
   if (!Number.isSafeInteger(expectedEpoch) || expectedEpoch < 1) fail('invalid expected epoch');
-  const m = memberSubject(groupId, memberUri);
   if (typeof receipt !== 'string' ||
       !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(receipt)) {
     fail('invalid mutation receipt');
   }
   if (typeof indexDelta !== 'boolean') fail('invalid index delta flag');
+  return { memberUri, ownerUri };
+}
+function mutateQuery({ groupId, owner, app, member, role, status, expectedEpoch, receipt,
+  indexDelta = false, consentRevision }) {
+  const g = groupSubject(groupId);
+  const { memberUri, ownerUri } = assertMutationInput({
+    groupId, owner, member, role, status, expectedEpoch, receipt, indexDelta
+  });
+  validateConsentRevision(consentRevision);
+  const m = memberSubject(groupId, memberUri);
   // Additional index delta records only when explicitly requested by a
   // trusted provider worker. The ordinary release-disabled G2 mutation
   // query remains byte-for-byte unchanged when indexDelta is false.
@@ -138,7 +168,8 @@ function mutateQuery({ groupId, owner, app, member, role, status, expectedEpoch,
       deltaDelete +
       m + ' apods:collectiveMemberRole ?oldRole ; ' +
       'apods:collectiveMemberStatus ?oldStatus ; ' +
-      'apods:collectiveMemberMutationReceipt ?oldReceipt . }\n' +
+      'apods:collectiveMemberMutationReceipt ?oldReceipt ; ' +
+      'apods:collectiveMemberMutationRevision ?oldMutationRevision . }\n' +
     'INSERT { ' + g + ' apods:collectiveMembershipEpoch ?nextEpoch . ' +
       deltaInsert +
       m + ' a apods:CollectiveMembershipV1 ; ' +
@@ -146,19 +177,23 @@ function mutateQuery({ groupId, owner, app, member, role, status, expectedEpoch,
       'apods:collectiveMemberActor ' + literal(memberUri) + ' ; ' +
       'apods:collectiveMemberRole ' + literal(role) + ' ; ' +
       'apods:collectiveMemberStatus ' + literal(status) + ' ; ' +
-      'apods:collectiveMemberMutationReceipt ' + literal(receipt) + ' . }\n' +
+      'apods:collectiveMemberMutationReceipt ' + literal(receipt) + ' ; ' +
+      // The revision this mutation committed, kept with its receipt so the
+      // caller can confirm success after later writes advance the Group epoch.
+      'apods:collectiveMemberMutationRevision ?nextEpoch . }\n' +
     'WHERE { ' + g + ' a apods:CollectiveReservationV1 ; ' +
       'apods:collectiveOwner ' + literal(ownerUri) + ' ; ' +
       'apods:collectiveApp ' + literal(validateActor(app)) + ' ; ' +
       'apods:collectiveMembershipEpoch ?oldEpoch . ' +
       activeOwnerCondition(ownerUri) +
-      consentCondition(ownerUri, app) +
+      consentCondition(ownerUri, app, consentRevision) +
       'FILTER(xsd:integer(?oldEpoch) = ' + expectedEpoch + ') ' +
       'BIND(xsd:integer(?oldEpoch) + 1 AS ?nextEpoch) ' +
       deltaWhere +
       'OPTIONAL { ' + m + ' apods:collectiveMemberRole ?oldRole . } ' +
       'OPTIONAL { ' + m + ' apods:collectiveMemberStatus ?oldStatus . } ' +
       'OPTIONAL { ' + m + ' apods:collectiveMemberMutationReceipt ?oldReceipt . } ' +
+      'OPTIONAL { ' + m + ' apods:collectiveMemberMutationRevision ?oldMutationRevision . } ' +
       'FILTER NOT EXISTS { ' + m + ' apods:collectiveMemberActor ?otherActor . ' +
       'FILTER(?otherActor != ' + literal(memberUri) + ') } ' +
       'FILTER NOT EXISTS { ' + m + ' apods:collectiveMemberGroup ?otherGroup . ' +
@@ -178,7 +213,7 @@ function readMutationQuery({ groupId, owner, app, member }) {
   const g = groupSubject(groupId);
   const m = memberSubject(groupId, member);
   return 'PREFIX apods: <' + NS + '>\n' +
-    'SELECT ?epoch ?role ?status ?receipt WHERE { ' +
+    'SELECT ?epoch ?role ?status ?receipt ?mutationRevision WHERE { ' +
       g + ' a apods:CollectiveReservationV1 ; ' +
       'apods:collectiveOwner ' + literal(validateActor(owner)) + ' ; ' +
       'apods:collectiveApp ' + literal(validateActor(app)) + ' ; ' +
@@ -189,7 +224,8 @@ function readMutationQuery({ groupId, owner, app, member }) {
       'apods:collectiveMemberGroup ' + literal(groupId) + ' ; ' +
       'apods:collectiveMemberActor ' + literal(validateActor(member)) + ' ; ' +
       'apods:collectiveMemberRole ?role ; apods:collectiveMemberStatus ?status ; ' +
-      'apods:collectiveMemberMutationReceipt ?receipt . } LIMIT 2';
+      'apods:collectiveMemberMutationReceipt ?receipt ; ' +
+      'apods:collectiveMemberMutationRevision ?mutationRevision . } LIMIT 2';
 }
 function listQuery({ groupId, owner, app, cursor = null, limit = 100 }) {
   const g = groupSubject(groupId);
@@ -215,5 +251,6 @@ function listQuery({ groupId, owner, app, cursor = null, limit = 100 }) {
 module.exports = Object.freeze({
   MAX_LIMIT, MAX_INDEX_DELTA, ROLES, STATUSES,
   validateId, validateActor, groupSubject, memberSubject, consentSubject,
+  assertMutationInput, readConsentRevisionQuery,
   initializeQuery, mutateQuery, readEpochQuery, readMutationQuery, listQuery
 });

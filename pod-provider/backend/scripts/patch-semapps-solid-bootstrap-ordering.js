@@ -1,13 +1,13 @@
 'use strict';
 
-// Narrow, fail-closed compatibility repair for pinned SemApps Solid 1.1.4.
+// Narrow, fail-closed compatibility repair for pinned SemApps Solid 1.3.6 (both bugs are still present
+// there; SemApps `next` fixes them in ee62c974/df78b4a8, so drop this script when moving to 1.4).
 // No alternate account bootstrap, event emission, storage writer or synthetic resource.
 const fs = require('fs');
-const path = require('path');
-const vm = require('vm');
+const { SEMAPPS_VERSION, assertModuleSyntax, locatePinnedFile, writeIfChanged } = require('./lib/semapps-dist-patch');
 
 const PACKAGE = '@semapps/solid';
-const VERSION = '1.1.4';
+const VERSION = SEMAPPS_VERSION;
 const MARKER = 'APODS_SOLID_BOOTSTRAP_DEPENDENCY_BARRIER_V1';
 const WAIT_OLD = 'while (!indexUri || attempts > 30);';
 const WAIT_NEW = 'while (!indexUri && attempts <= 30);';
@@ -26,7 +26,6 @@ function patchTypeIndexes(source) {
         occurrences(source, WAIT_OLD) !== 0) {
       throw new Error('Existing SemApps Solid bootstrap repair drifted');
     }
-    new vm.Script(source);
     return { source, changed: false };
   }
   if (occurrences(source, CREATE_OLD) !== 1 ||
@@ -37,34 +36,16 @@ function patchTypeIndexes(source) {
       !source.includes('waitForIndexCreation')) {
     throw new Error('Pinned SemApps Solid type-indexes implementation changed; refusing patch');
   }
-  const patched = source.replace(CREATE_OLD, CREATE_NEW).replace(WAIT_OLD, WAIT_NEW);
-  new vm.Script(patched);
+  const patched = source.replace(CREATE_OLD, () => CREATE_NEW).replace(WAIT_OLD, () => WAIT_NEW);
   return { source: patched, changed: true };
 }
 
-function packageRoot() {
-  let current = path.dirname(require.resolve(PACKAGE));
-  while (current !== path.dirname(current)) {
-    const filename = path.join(current, 'package.json');
-    if (fs.existsSync(filename)) {
-      const data = JSON.parse(fs.readFileSync(filename, 'utf8'));
-      if (data.name === PACKAGE) {
-        if (data.version !== VERSION) throw new Error(`Expected ${PACKAGE}@${VERSION}, got ${data.version}`);
-        return current;
-      }
-    }
-    current = path.dirname(current);
-  }
-  throw new Error('Cannot locate pinned SemApps Solid package');
-}
-
 function applyPatch() {
-  const root = packageRoot();
-  const file = path.join(root, 'services', 'type-index', 'type-indexes.js');
-  if (!fs.existsSync(file)) throw new Error('Pinned SemApps Solid type-indexes path missing');
+  const { file } = locatePinnedFile(PACKAGE, 'services/type-index/type-indexes.js', { label: '[Solid bootstrap]' });
   const original = fs.readFileSync(file, 'utf8');
   const result = patchTypeIndexes(original);
-  if (result.changed) fs.writeFileSync(file, result.source, 'utf8');
+  assertModuleSyntax(result.source, '[Solid bootstrap]');
+  writeIfChanged(file, original, result.source);
   process.stdout.write(`[Solid bootstrap] ${result.changed ? 'patched' : 'verified'} pinned type-index dependency barrier\n`);
   return result;
 }

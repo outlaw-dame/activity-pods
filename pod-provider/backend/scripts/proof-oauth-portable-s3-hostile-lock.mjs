@@ -70,9 +70,10 @@ function fixture(options={}){
    }
    if(name==='GetObjectRetentionCommand'){
     state.retentionReads++;
-    if(options.retriableReadOnce&&state.retentionReads===2)
+    if((options.retriableReadOnce&&state.retentionReads===2)||
+       (options.retriableReads??[]).includes(state.retentionReads))
      throw Object.assign(Error('Retryable'),{
-      $metadata:{httpStatusCode:503}});
+      $metadata:{httpStatusCode:options.retriableStatus??503}});
     return {Retention:{Mode:options.retentionGovernance?'GOVERNANCE':'COMPLIANCE',
      RetainUntilDate:new Date(state.retention)}};
    }
@@ -316,6 +317,36 @@ test('read-only 503 is retried with bounded backoff, not an S3 write',async()=>{
  const result=await f.observe();
  assert.equal(result.phase,'preflight');
  assert.equal(f.state.retentionReads,3);
+ assert.equal(f.state.mutations.length,0);
+});
+test('a transient first retention read inside the inspector is retried, not unverified',async()=>{
+ // Read 1 is the inspector's own GetObjectRetention during preflight.
+ for(const status of [429,503,504]){
+  const f=fixture({retriableReads:[1],retriableStatus:status});
+  const result=await f.observe();
+  assert.equal(result.phase,'preflight');
+  assert.equal(f.state.retentionReads,3);
+  assert.equal(f.state.mutations.length,0);
+ }
+});
+test('a transient retention read in a post-mutation recheck is retried; mutations are not',async()=>{
+ await withGate(async()=>{
+  const f=fixture();
+  const approved=await approval(f);
+  const before=f.state.retentionReads;
+  // before+1: the inspector's read in the hostile preflight; before+3: the
+  // inspector's read in the recheck that follows the denied exact delete.
+  const g=fixture({retriableReads:[before+3]});
+  const result=await g.hostile(approved);
+  assert.equal(result.exactVersionDeleteRejected,true);
+  assert.equal(result.shorteningRejected,true);
+  assert.equal(g.state.mutations.length,2,'mutations are never retried');
+ });
+});
+test('a persistently unavailable inspector retention read stays unverified',async()=>{
+ const f=fixture({retriableReads:[1,2,3]});
+ await refused(f.observe,'PORTABLE_WORM_HOSTILE_EVIDENCE_UNVERIFIED');
+ assert.equal(f.state.retentionReads,3,'bounded to three read attempts');
  assert.equal(f.state.mutations.length,0);
 });
 test('unexpected denied status or errors cannot masquerade as compliance',async()=>{

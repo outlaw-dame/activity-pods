@@ -1,0 +1,33 @@
+'use strict';
+
+/**
+ * Canonical fingerprint of an activity for the merged-delivery registry.
+ *
+ * Registry entries (globalThis[Symbol.for('semapps-atproto.apdm.merged-local-delivery')]) are keyed by the
+ * activity id, which a remote sender chooses. Every producer and consumer of an entry therefore compares this
+ * fingerprint, so that only deliveries of the exact same body share an entry.
+ *
+ * It must give the same result as the FINGERPRINT_FN that
+ * scripts/patch-semapps-activitypub-combined-local-write.js writes into the patched SemApps outbox, inbox and
+ * synchronizer (tests/apdm-activity-fingerprint.test.js checks both): JSON round trip, object keys sorted at
+ * every level, top-level `capability` left out.
+ */
+function normalize(value) {
+  if (Array.isArray(value)) return value.map(normalize);
+  if (value && typeof value === 'object') {
+    return Object.keys(value)
+      .sort()
+      .reduce((out, key) => {
+        out[key] = normalize(value[key]);
+        return out;
+      }, {});
+  }
+  return value;
+}
+
+function activityFingerprint(activity) {
+  const { capability: _capability, ...rest } = activity || {};
+  return JSON.stringify(normalize(JSON.parse(JSON.stringify(rest))));
+}
+
+module.exports = { activityFingerprint };

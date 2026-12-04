@@ -1,4 +1,6 @@
 const { MoleculerError } = require('moleculer').Errors;
+const { internalTokenMatches } = require('../../lib/internal-bearer-token');
+const { resolveOauthSessionSecret } = require('../../lib/oauth-session-secret');
 const { sanitizeErrorMessage, parseBoolean } = require('../../utils/oauth-security');
 const CONFIG = require('../../config/config');
 const crypto = require('crypto');
@@ -24,6 +26,8 @@ module.exports = {
   ],
 
   settings: {
+    // Never published to other nodes through the service registry.
+    $secureSettings: ['auth.internalBearerToken', 'sessionSecret'],
     auth: {
       internalBearerToken: process.env.ACTIVITYPODS_TOKEN || ''
     },
@@ -31,9 +35,8 @@ module.exports = {
     csrfCookieName: process.env.OAUTH_CSRF_COOKIE_NAME || 'oauth_csrf',
     sessionCookieName: process.env.OAUTH_SESSION_COOKIE_NAME || 'oauth_session',
     sessionTtlSec: Math.max(300, Math.min(Number(process.env.OAUTH_SESSION_TTL_SECONDS) || 3600, 86400)),
-    sessionSecret: String(
-      process.env.OAUTH_SESSION_SECRET || process.env.ACTIVITYPODS_TOKEN || 'dev-oauth-session-secret'
-    ),
+    // Resolved and checked in created(); see lib/oauth-session-secret.js.
+    sessionSecret: process.env.OAUTH_SESSION_SECRET || '',
     allowInternalAuthorizeFallback: parseBoolean(
       process.env.OAUTH_ALLOW_INTERNAL_AUTHORIZE_FALLBACK,
       process.env.NODE_ENV !== 'production'
@@ -41,15 +44,12 @@ module.exports = {
   },
 
   created() {
-    // A predictable fallback would let an attacker forge an OAuth browser
-    // session for any WebID if the provider was started without a secret.
-    // Existing strong ACTIVITYPODS_TOKEN secrets remain compatible.
-    const secret = String(this.settings.sessionSecret || '');
-    if (process.env.NODE_ENV === 'production' &&
-        (secret === 'dev-oauth-session-secret' ||
-         Buffer.byteLength(secret, 'utf8') < 32)) {
-      throw new Error('OAuth browser sessions require a private 32-byte signing secret');
-    }
+    // A predictable or shared key would let an attacker forge an OAuth
+    // browser session for any WebID, so production needs its own secret
+    // and there is no fallback to ACTIVITYPODS_TOKEN or a built-in value.
+    const { secret, warnings } = resolveOauthSessionSecret({ secret: this.settings.sessionSecret });
+    this.settings.sessionSecret = secret;
+    for (const warning of warnings) this.logger?.warn(`[oauth-api] ${warning}`);
   },
 
   async started() {
@@ -558,7 +558,7 @@ module.exports = {
         throw new MoleculerError('Missing bearer token', 401, 'AUTH_FAILED');
       }
       const token = String(header).slice(7);
-      if (!this.settings.auth.internalBearerToken || token !== this.settings.auth.internalBearerToken) {
+      if (!internalTokenMatches(token, this.settings.auth.internalBearerToken)) {
         throw new MoleculerError('Invalid bearer token', 403, 'AUTH_FAILED');
       }
     },

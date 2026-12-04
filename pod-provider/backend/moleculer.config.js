@@ -2,6 +2,10 @@ const { WebAclMiddleware, CacherMiddleware } = require('@semapps/webacl');
 const { ObjectsWatcherMiddleware } = require('@semapps/sync');
 const AccountEnrollmentMiddleware = require('./middlewares/account-enrollment');
 const AppControlMiddleware = require('./middlewares/app-control');
+const LdpWritePermissionsMiddleware = require('./middlewares/ldp-write-permissions');
+const RemoteFetchRouterMiddleware = require('./middlewares/remote-fetch-router');
+const SanitizeStatusMessageMiddleware = require('./middlewares/sanitize-status-message');
+const UndoOwnershipMiddleware = require('./middlewares/undo-ownership');
 const HashtagNormalizationMiddleware = require('./middlewares/hashtag-normalization');
 const TrustEvaluatorMiddleware = require('./middlewares/trust-evaluator');
 const ContentWarningMiddleware = require('./middlewares/content-warning');
@@ -25,6 +29,8 @@ const ApdmDatasetExistGuardCacheMiddleware = require('./middlewares/apdm-dataset
 const AdspActionLocalityMiddleware = require('./middlewares/adsp-action-locality');
 const AdspRootEntryEvidenceMiddleware = require('./middlewares/adsp-root-entry-evidence');
 const AdspLocalOntologyRegistrationMiddleware = require('./middlewares/adsp-local-ontology-registration');
+const ActorBindingMiddleware = require('./middlewares/actor-binding');
+const BlockEnforcementMiddleware = require('./middlewares/block-enforcement');
 const { createPhase8Tier1Instrumentation } = require('./lib/apdm-phase8-tier1-instrumentation');
 const { createPhase11QueryAttribution } = require('./lib/apdm-phase11-query-attribution');
 const { createFanoutCallPathProfile } = require('./lib/apdm-fanout-call-path-profile');
@@ -35,6 +41,13 @@ const {
   INDEXED_PREFIX_SUFFIX
 } = require('./lib/indexed-redis-cacher');
 const CONFIG = require('./config/config');
+const { assertUsableInternalTokens } = require('./lib/internal-bearer-token');
+
+// Every node refuses to start while any internal token variable holds a value
+// that was once published in this repository (see
+// docs/activitypods-tracked-runtime-artifacts-incident.md). This runs after
+// .env files are loaded, so it covers them too.
+assertUsableInternalTokens({ production: false });
 const errorHandler = require('./config/errorHandler');
 const { GROUP_POD_CELL, MODE_DISTRIBUTED, createMoleculerFabricConfig } = require('./config/moleculer-fabric');
 
@@ -142,7 +155,15 @@ function createPodCellMiddlewares() {
     RemoteMediaProxyMiddleware({ baseUrl: CONFIG.BASE_URL }),
     SearchConsentMiddleware(),
     TrustEvaluatorMiddleware(),
-    AppControlMiddleware({ baseUrl: CONFIG.BASE_URL })
+    AppControlMiddleware({ baseUrl: CONFIG.BASE_URL }),
+    // WebACL write checks for LDP PUT/PATCH/DELETE/POST over HTTP (SemApps 1.3.6 left them to Fuseki secure datasets,
+    // which our plain Pod datasets never use). Off switch: APODS_LDP_WRITE_CHECKS=false.
+    LdpWritePermissionsMiddleware(),
+    // Remote reads through the sidecar per POD_REMOTE_FETCH (direct by default).
+    RemoteFetchRouterMiddleware({ baseUrl: CONFIG.BASE_URL }),
+    // Last, so it wraps outermost: an activity from a blocked actor is dropped before any other inbox
+    // middleware does work for it. Off switch: POD_BLOCK_ENFORCEMENT=false.
+    BlockEnforcementMiddleware()
   );
 
   // Keep APDM measurement entirely opt-in. Phase 8 is installed first so
@@ -154,6 +175,9 @@ function createPodCellMiddlewares() {
 }
 
 const middlewares = fabric.serviceGroup === GROUP_POD_CELL ? createPodCellMiddlewares() : [];
+// Apply on every broker, innermost, so that it sees what SemApps itself will see: an activity is posted, received,
+// stored and signed only for the actor it comes from. Off switch: POD_ACTOR_BINDING_CHECK=false.
+middlewares.unshift(ActorBindingMiddleware());
 // Advertised in node metadata so indexed cachers can detect brokers that write unindexed keys.
 const actionCacheKind =
   fabric.serviceGroup === GROUP_POD_CELL && CONFIG.REDIS_CACHE_URL
@@ -163,6 +187,12 @@ const actionCacheKind =
     : 'none';
 // Apply on every broker that may host auth actions, including distributed cells.
 middlewares.push(AccountEnrollmentMiddleware());
+// Apply on every broker: any action may set ctx.meta.$statusMessage, and a
+// refused character there crashes the process that writes the HTTP response.
+middlewares.push(SanitizeStatusMessageMiddleware());
+// Apply on every broker that may run ActivityPub inbox handlers: an incoming Undo is honoured only when the
+// activity it undoes belongs to its sender. Off switch: POD_UNDO_OWNERSHIP_CHECK=false.
+middlewares.push(UndoOwnershipMiddleware());
 if (
   process.env.PAPER_LOCAL_NATIVE_AUTH ||
   process.env.PAPER_LOCAL_NATIVE_AUTH_DSN ||

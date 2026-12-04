@@ -1,126 +1,94 @@
 'use strict';
 
-const fs = require('fs');
 const {
   LOCAL_CONTEXT_SYMBOL_KEY,
   LOCAL_DELIVERY_SCOPE_RUNNER_SYMBOL_KEY,
-  findPackageRoot,
-  locateOutboxSource,
+  PHASE7_CONTEXT_AWARE_LOOKUP,
+  PHASE7_JOB_DISPATCH,
+  PHASE10_SCOPE_DISPATCH,
+  PHASE10_JOB_DISPATCH,
   patchOutboxSource
 } = require('../scripts/patch-semapps-activitypub-local-delivery');
 const createPhase10Middleware = require('../middlewares/apdm-local-delivery-dataset-exist-memo');
+const {
+  ALICE,
+  ACTIVITY_ID,
+  pristine,
+  patchedChain,
+  loadPatchedModule,
+  createOutboxHarness,
+  callsTo
+} = require('./support/apdm-semapps-1.3.6');
 
-function representativeOutboxSource() {
-  return `
-const localRecipients = [];
-const remoteRecipients = [];
-for (const recipientUri of recipients) {
-  if (this.isLocalActor(recipientUri)) {
-    const account = await ctx.call('auth.account.findByWebId', { webId: recipientUri });
-    if (account) {
-      localRecipients.push(recipientUri);
-    }
-  }
-}
-if (localRecipients.length > 0) {
-  this.localPost(localRecipients, activity);
-}
-async localPost(recipients, activityToPost) {
-  const success = [];
-  const failures = [];
-  await this.broker.call('activitypub.side-effects.processInbox', { activity: activityToPost, recipients });
-  for (const recipientUri of recipients) {
-    const account = await this.broker.call('auth.account.findByWebId', { webId: recipientUri });
-    if (!account) throw new Error(\`No account found with webId \${recipientUri}\`);
-    const dataset = this.settings.podProvider ? account.username : undefined;
-    success.push(recipientUri);
-  }
-      return { success, failures };
-    }
-`;
-}
+const BOB = 'https://pod.example/bob';
 
-function installedOutboxFile() {
-  return locateOutboxSource(findPackageRoot());
-}
-
-function loadInstalledLocalPost() {
-  const outboxFile = installedOutboxFile();
-  delete require.cache[require.resolve(outboxFile)];
-  return require(outboxFile).methods.localPost;
-}
-
-function createLocalPostHarness(account) {
-  const calls = [];
-  return {
-    calls,
-    service: {
-      settings: { podProvider: true },
-      logger: { error: jest.fn(), warn: jest.fn() },
-      broker: {
-        call: jest.fn(async (action, params, options) => {
-          calls.push({ action, params, options });
-          if (action === 'auth.account.findByWebId') return account;
-          if (action === 'activitypub.actor.getCollectionUri') return 'https://pod.example/alice/inbox';
-          return undefined;
-        }),
-        emit: jest.fn()
-      }
-    }
-  };
-}
-
-describe('APDM Phase 7 and Phase 10 adversarial hardening', () => {
+describe('APDM Phase 7 and Phase 10 adversarial hardening (SemApps 1.3.6)', () => {
   test('Phase 7 rejects marker-preserving drift in the reviewed context-reuse shape', () => {
-    const patched = patchOutboxSource(representativeOutboxSource()).source;
-    const drifted = patched.replace('localRecipientContexts.get(recipientUri).dataset.length > 0', 'localRecipientContexts.get(recipientUri).dataset.length >= 0');
-
-    expect(drifted).toContain('APDM-P7_LOCAL_RECIPIENT_CONTEXT_REUSE');
-    expect(() => patchOutboxSource(drifted)).toThrow(/APDM-P7.*context-aware account lookup/u);
-  });
-
-  test('Phase 10 rejects marker-preserving drift in the exact localPost scope dispatch', () => {
-    const patched = patchOutboxSource(representativeOutboxSource()).source;
-    const drifted = patched.replace(
-      "if (typeof phase10LocalDeliveryScopeRunner === 'function')",
-      'if (phase10LocalDeliveryScopeRunner)'
+    const patched = patchOutboxSource(pristine('outbox')).source;
+    const driftedLookup = patched.replace(
+      PHASE7_CONTEXT_AWARE_LOOKUP,
+      PHASE7_CONTEXT_AWARE_LOOKUP.replace('apdmRecipientDataset.length > 0', 'apdmRecipientDataset')
     );
-
-    expect(drifted).toContain('APDM-P10_LOCAL_DELIVERY_SCOPE_RUNNER');
-    expect(() => patchOutboxSource(drifted)).toThrow(/APDM-P10.*scope dispatch/u);
+    expect(() => patchOutboxSource(driftedLookup)).toThrow(/context-aware account lookup/u);
+    const driftedJob = patched.replace(PHASE7_JOB_DISPATCH, PHASE7_JOB_DISPATCH.replace('? { recipientUri, activity, apdmRecipientDataset }', '? { recipientUri, activity }'));
+    expect(() => patchOutboxSource(driftedJob)).toThrow(/job dataset hand-off/u);
+    const retryTrust = patched.replace('!job.attemptsMade && ', '');
+    expect(() => patchOutboxSource(retryTrust)).toThrow(/first-attempt-only job dataset/u);
   });
 
-  test('Phase 7 integrity checks accept the fully installed Phase 9-overlaid artifact on repeated lifecycle runs', () => {
-    const source = fs.readFileSync(installedOutboxFile(), 'utf8');
-    const result = patchOutboxSource(source);
-    expect(result.changed).toBe(false);
-    expect(result.source).toBe(source);
+  test('Phase 10 rejects marker-preserving drift in the exact localPost scope dispatches', () => {
+    const patched = patchOutboxSource(pristine('outbox')).source;
+    expect(() =>
+      patchOutboxSource(patched.replace(PHASE10_SCOPE_DISPATCH, PHASE10_SCOPE_DISPATCH.replace('this.localPost(localRecipients, activity));', 'this.localPost(localRecipients));')))
+    ).toThrow(/scope dispatch/u);
+    expect(() =>
+      patchOutboxSource(patched.replace(PHASE10_JOB_DISPATCH, PHASE10_JOB_DISPATCH.replace('await phase10LocalDeliveryJobScopeRunner', 'phase10LocalDeliveryJobScopeRunner')))
+    ).toThrow(/job scope dispatch/u);
+  });
+
+  test('Phase 7 integrity checks accept the fully patched postinstall artifact on repeated lifecycle runs', () => {
+    const full = patchedChain().outbox;
+    const rerun = patchOutboxSource(full);
+    expect(rerun.changed).toBe(false);
+    expect(rerun.source).toBe(full);
   });
 
   test('Phase 7 falls back to the authoritative account lookup when cached dataset context is invalid', async () => {
-    const localPost = loadInstalledLocalPost();
-    const { service, calls } = createLocalPostHarness({ username: 'fresh-dataset' });
-    const recipientUri = 'https://pod.example/alice';
-    const activity = {
-      id: 'https://pod.example/activities/hardened',
-      type: 'Create',
-      actor: 'https://pod.example/bob',
-      object: 'https://pod.example/objects/hardened'
-    };
+    const outbox = loadPatchedModule('outbox', patchedChain().outbox);
+    const { service, calls } = createOutboxHarness(outbox, {
+      respond: { 'auth.account.findByWebId': () => ({ username: 'fresh-dataset' }) }
+    });
+    const activity = { id: ACTIVITY_ID, actor: ALICE, type: 'Create' };
     Object.defineProperty(activity, Symbol.for(LOCAL_CONTEXT_SYMBOL_KEY), {
-      value: new Map([[recipientUri, { dataset: '' }]]),
+      value: new Map([[BOB, { dataset: '' }]]),
       configurable: true,
       enumerable: false
     });
-
-    await expect(localPost.call(service, [recipientUri], activity)).resolves.toEqual({
-      success: [recipientUri],
-      failures: []
-    });
-
-    expect(calls.filter(call => call.action === 'auth.account.findByWebId')).toHaveLength(1);
-    expect(calls.find(call => call.action === 'ldp.remote.store').params.dataset).toBe('fresh-dataset');
+    await service.localPost([BOB], activity);
+    expect(callsTo(calls, 'auth.account.findByWebId')).toHaveLength(1);
+    expect(callsTo(calls, 'ldp.remote.store')[0].params.dataset).toBe('fresh-dataset');
     expect(activity[Symbol.for(LOCAL_CONTEXT_SYMBOL_KEY)]).toBeUndefined();
+  });
+
+  test('Phase 10 runner wraps the direct localPost call and each localPost job', async () => {
+    const key = Symbol.for(LOCAL_DELIVERY_SCOPE_RUNNER_SYMBOL_KEY);
+    const outbox = loadPatchedModule('outbox', patchedChain().outbox);
+    const scopes = [];
+    globalThis[key] = callback => {
+      scopes.push('enter');
+      return callback();
+    };
+    try {
+      const { service, calls } = createOutboxHarness(outbox);
+      await outbox.queues.localPost.process.call(service, {
+        data: { recipientUri: BOB, activity: { id: ACTIVITY_ID, actor: ALICE }, apdmRecipientDataset: 'bob' },
+        attemptsMade: 0
+      });
+      expect(scopes).toEqual(['enter']);
+      expect(callsTo(calls, 'activitypub.side-effects.processInbox')).toHaveLength(1);
+    } finally {
+      delete globalThis[key];
+    }
   });
 
   test('Phase 10 refuses to overwrite an already-owned process-global scope runner', () => {

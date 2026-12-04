@@ -79,7 +79,7 @@ async function prepareGroup(group, indexed) {
     ' a apods:CollectiveReservationV1 ; ' +
     'apods:collectiveOwner ' + JSON.stringify(owner) + ' ; ' +
     'apods:collectiveApp ' + JSON.stringify(app) + ' . }');
-  await request('update', rdf.initializeQuery({groupId:group, owner, app}));
+  await request('update', rdf.initializeQuery({groupId:group, owner, app, consentRevision:1}));
   if (indexed) {
     const page = index.encodePage({
       groupId: group, revision: 1,
@@ -109,12 +109,17 @@ async function runOne(mode, concurrency) {
         await request('update',rdf.mutateQuery({
           groupId:g, owner, app, member:memberUri(g,i),
           role:'member',status:'active',expectedEpoch:i+1,
-          receipt:crypto.randomUUID(),indexDelta:indexed
+          receipt:crypto.randomUUID(),indexDelta:indexed,consentRevision:1
         }));
         elapsed.push(performance.now()-started);
       }
     } catch (e) { errors.push(String(e)); }
   }));
+  // Stop the throughput clock as soon as the writers finish, as the
+  // PostgreSQL candidate benchmark does. The sequential verification reads
+  // below (one per Group, two in indexed mode) are not write cost and would
+  // otherwise depress mutationsPerSecond more as concurrency grows.
+  const ms = performance.now()-start;
   assert.deepEqual(errors,[], 'Writer errors must not be hidden');
   for (const g of groups) {
     const epoch = await request('query',rdf.readEpochQuery({groupId:g,owner,app}));
@@ -130,7 +135,6 @@ async function runOne(mode, concurrency) {
         'Unique Group delta pointer count does not match durable writes');
     }
   }
-  const ms = performance.now()-start;
   return {
     mode,concurrentGroupWriters:concurrency,mutations:concurrency*count,
     wallMs:Number(ms.toFixed(2)),mutationsPerSecond:Number(

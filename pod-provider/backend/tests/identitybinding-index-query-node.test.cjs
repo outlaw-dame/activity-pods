@@ -61,11 +61,46 @@ test('keyset cursor is strict and cannot inject malicious SPARQL', () => {
   assert.ok(q.includes(JSON.stringify(id('alice'))));
   for (const bad of [
     { updatedAt: '2026-11-11" } UNION { ?x ?y ?z }', canonicalAccountId: id('alice') },
-    { updatedAt: utc, canonicalAccountId: 'http://evil.example.org/a' },
-    { updatedAt: utc, canonicalAccountId: id('alice') + '?x=1' },
-    { updatedAt: utc, canonicalAccountId: 'https://evil.example.org/<inject>' }
+    { updatedAt: utc, canonicalAccountId: 'https://evil.example.org/<inject>' },
+    { updatedAt: utc, canonicalAccountId: 'https://evil.example.org/a#" } UNION { ?x ?y ?z }' },
+    { updatedAt: utc, canonicalAccountId: 'https://user:pw@evil.example.org/a' },
+    { updatedAt: utc, canonicalAccountId: 'ftp://evil.example.org/a' },
+    { updatedAt: utc, canonicalAccountId: 'HTTPS://Paper.example.org/users/alice' }
   ]) {
     assert.throws(() => index.buildIndexPageQuery({ cursor: bad }), /Invalid/);
+  }
+});
+
+test('cursors accept every canonical WebID shape the binding writer stores', async () => {
+  // Signup stores the WebID itself as canonicalAccountId, so `#me` profile
+  // WebIDs and http development hosts are real account IDs. A page that ends on
+  // one must produce a cursor the next request accepts.
+  const s = serviceModule();
+  const instance = { ...s.methods, logger: { warn() {} } };
+  for (const account of [
+    'https://example.test/alice/profile/card#me',
+    'http://localhost:3000/alice',
+    'http://localhost:3000/',
+    id('alice') + '?x=1'
+  ]) {
+    const q = index.buildIndexPageQuery({ cursor: { updatedAt: utc, canonicalAccountId: account }, limit: 2 });
+    assert.ok(q.includes(JSON.stringify(account)));
+    const rows = [account, account + 'x'].map(value => ({
+      binding: { value: 'urn:binding:' + value },
+      canonicalAccountId: { value },
+      updatedAt: { value: utc }
+    }));
+    const first = await s.methods._listBindingsWithSparql.call(
+      instance, { call: async () => rows }, { since: null, limit: 1 }
+    );
+    assert.ok(first.nextCursor);
+    let query = '';
+    const second = await s.methods._listBindingsWithSparql.call(
+      instance, { call: async (_name, params) => { query = params.query; return []; } },
+      { since: first.nextCursor, limit: 1 }
+    );
+    assert.deepEqual(second.items, []);
+    assert.ok(query.includes(JSON.stringify(account)));
   }
 });
 

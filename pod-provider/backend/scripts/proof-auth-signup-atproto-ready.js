@@ -1,5 +1,8 @@
 'use strict';
 
+const { requireInternalToken } = require('./lib/internal-token');
+
+
 const fetch = require('node-fetch');
 
 const DEFAULT_BASE_URL = 'http://localhost:3000';
@@ -107,7 +110,7 @@ function expectedAtprotoHandle(username) {
 
 (async () => {
   const base = env('BACKEND_BASE_URL', DEFAULT_BASE_URL).replace(/\/$/, '');
-  const token = env('ACTIVITYPODS_TOKEN', 'test-atproto-signing-token-local');
+  const token = requireInternalToken();
   const password = env('SIGNUP_PASSWORD', 'Phase7LivePass123');
 
   const username = process.env.SIGNUP_USERNAME || uniqueUsername();

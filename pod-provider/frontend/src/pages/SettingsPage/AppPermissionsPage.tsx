@@ -20,11 +20,19 @@ import {
   Tooltip,
   Typography
 } from '@mui/material';
+import { useTranslate } from 'react-admin';
 import { dashboardApi } from './dashboardApi';
 
 type LdpResource = { '@id': string };
 
-type ConsentScope = 'read:moderation' | 'write:moderation' | 'app:overrides' | 'read:trust' | string;
+type ConsentScope =
+  | 'read:moderation'
+  | 'write:moderation'
+  | 'app:overrides'
+  | 'read:trust'
+  | 'write:blocks'
+  | 'write:mutes'
+  | string;
 
 type AppConsent = LdpResource & {
   clientId: string;
@@ -35,7 +43,8 @@ type AppConsent = LdpResource & {
 
 type ScopeColor = 'default' | 'primary' | 'warning';
 
-const SCOPE_META: Record<string, { label: string; description: string; color: ScopeColor }> = {
+// label and description are message keys when `translated` is set (the wording the authorisation screen uses).
+const SCOPE_META: Record<string, { label: string; description: string; color: ScopeColor; translated?: boolean }> = {
   'read:moderation': {
     label: 'Read moderation',
     description: 'Can read your filters, mutes, and blocks',
@@ -43,8 +52,21 @@ const SCOPE_META: Record<string, { label: string; description: string; color: Sc
   },
   'write:moderation': {
     label: 'Write moderation',
-    description: 'Can add, modify, or remove your filters, mutes, and blocks',
+    description:
+      'Can manage your filters and add mutes and blocks. Blocks it adds stay in your Settings and are not sent to other networks',
     color: 'warning'
+  },
+  'write:blocks': {
+    label: 'app.authorization.write_blocks',
+    description: 'app.authorization.write_blocks_help',
+    color: 'warning',
+    translated: true
+  },
+  'write:mutes': {
+    label: 'app.authorization.write_mutes',
+    description: 'app.authorization.write_mutes_help',
+    color: 'warning',
+    translated: true
   },
   'app:overrides': {
     label: 'App-local overrides',
@@ -58,7 +80,14 @@ const SCOPE_META: Record<string, { label: string; description: string; color: Sc
   }
 };
 
-const KNOWN_SCOPES: ConsentScope[] = ['read:moderation', 'write:moderation', 'app:overrides', 'read:trust'];
+const KNOWN_SCOPES: ConsentScope[] = [
+  'read:moderation',
+  'write:moderation',
+  'write:blocks',
+  'write:mutes',
+  'app:overrides',
+  'read:trust'
+];
 
 function normalizePermissions(p: string | string[] | undefined): ConsentScope[] {
   if (!p) return [];
@@ -70,6 +99,12 @@ function normalizePermissions(p: string | string[] | undefined): ConsentScope[] 
 }
 
 const AppPermissionsPage = () => {
+  const translate = useTranslate();
+  const scopeText = (scope: ConsentScope, field: 'label' | 'description') => {
+    const meta = SCOPE_META[scope];
+    if (!meta) return scope;
+    return meta.translated ? translate(meta[field]) : meta[field];
+  };
   const [consents, setConsents] = useState<AppConsent[]>([]);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -174,8 +209,13 @@ const AppPermissionsPage = () => {
                       scopes.map(scope => {
                         const meta = SCOPE_META[scope];
                         return meta ? (
-                          <Tooltip key={scope} title={meta.description} arrow>
-                            <Chip label={meta.label} color={meta.color as ScopeColor} variant="outlined" size="small" />
+                          <Tooltip key={scope} title={scopeText(scope, 'description')} arrow>
+                            <Chip
+                              label={scopeText(scope, 'label')}
+                              color={meta.color as ScopeColor}
+                              variant="outlined"
+                              size="small"
+                            />
                           </Tooltip>
                         ) : (
                           <Chip key={scope} label={scope} variant="outlined" size="small" />
@@ -227,7 +267,6 @@ const AppPermissionsPage = () => {
             </Typography>
             <FormGroup>
               {KNOWN_SCOPES.map(scope => {
-                const meta = SCOPE_META[scope]!;
                 return (
                   <FormControlLabel
                     key={scope}
@@ -236,9 +275,9 @@ const AppPermissionsPage = () => {
                     }
                     label={
                       <Box>
-                        <Typography variant="body2">{meta.label}</Typography>
+                        <Typography variant="body2">{scopeText(scope, 'label')}</Typography>
                         <Typography variant="caption" color="text.secondary">
-                          {meta.description}
+                          {scopeText(scope, 'description')}
                         </Typography>
                       </Box>
                     }

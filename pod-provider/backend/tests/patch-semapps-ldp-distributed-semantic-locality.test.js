@@ -1,22 +1,33 @@
 'use strict';
 
+const fs = require('fs');
+const { assertModuleSyntax } = require('../scripts/lib/semapps-dist-patch');
 const {
   PATCH_MARKER,
-  patchRegisterSource
+  ORIGINAL_EXPANSION,
+  REPLACEMENT_EXPANSION,
+  patchRegisterSource,
+  applyPatch
 } = require('../scripts/patch-semapps-ldp-distributed-semantic-locality');
 
+const CONTRACT_ERROR = /ldp\.registry\.register no longer matches the pinned SemApps v1\.3\.6 contract/u;
+
+// Same shape as @semapps/ldp 1.3.6 dist/services/registry/actions/register.js (ESM, compiled TS).
 function fixture() {
-  return `
+  return `import urlJoin from 'url-join';
+import { arrayOf } from "../../../utils.js";
 const Schema = {
-  visibility: 'public',
-  async handler(ctx) {
-    let options = { ...ctx.params };
-    options.acceptedTypes =
-      options.acceptedTypes && (await ctx.call('jsonld.parser.expandTypes', { types: options.acceptedTypes }));
-    this.registeredContainers[options.name] = options;
-    return options;
-  }
+    visibility: 'public',
+    async handler(ctx) {
+        let options = { ...this.settings.defaultOptions, ...ctx.params };
+        options.acceptedTypes =
+            options.acceptedTypes && (await ctx.call('jsonld.parser.expandTypes', { types: options.acceptedTypes }));
+        // Save the options
+        this.registeredContainers[options.name] = options;
+        return options;
+    }
 };
+export default Schema;
 `;
 }
 
@@ -25,10 +36,13 @@ describe('ADSP P2 distributed LDP semantic locality patch', () => {
     const result = patchRegisterSource(fixture());
     expect(result.changed).toBe(true);
     expect(result.source).toContain(PATCH_MARKER);
+    expect(result.source).toContain(REPLACEMENT_EXPANSION);
+    expect(result.source).not.toContain(ORIGINAL_EXPANSION);
     expect(result.source).toContain("process.env.SEMAPPS_MOLECULER_MODE === 'distributed'");
     expect(result.source).toContain("this.broker.getLocalService('jsonld.parser')");
     expect(result.source).toContain('service.actions.expandTypes');
     expect(result.source).toContain("ctx.call('jsonld.parser.expandTypes'");
+    expect(() => assertModuleSyntax(result.source)).not.toThrow();
   });
 
   test('is idempotent', () => {
@@ -52,14 +66,30 @@ describe('ADSP P2 distributed LDP semantic locality patch', () => {
     const markerlessPartial = first.source
       .replace(`// ${PATCH_MARKER}`, '')
       .replace("this.broker.getLocalService('jsonld.parser')", "this.broker.getLocalService('jsonld.context')");
-    expect(() => patchRegisterSource(markerlessPartial)).toThrow(
-      /ldp\.registry\.register no longer matches the pinned SemApps contract/u
+    expect(() => patchRegisterSource(markerlessPartial)).toThrow(CONTRACT_ERROR);
+
+    const markedPartial = first.source.replace(
+      "this.broker.getLocalService('jsonld.parser')",
+      "this.broker.getLocalService('jsonld.context')"
     );
+    expect(() => patchRegisterSource(markedPartial)).toThrow(CONTRACT_ERROR);
   });
 
   test('fails closed on structural drift', () => {
-    expect(() => patchRegisterSource('const Schema = {};')).toThrow(
-      /ldp\.registry\.register no longer matches the pinned SemApps contract/u
+    expect(() => patchRegisterSource('const Schema = {};')).toThrow(CONTRACT_ERROR);
+    const doubled = fixture().replace(
+      '        return options;',
+      `        options.other = ${ORIGINAL_EXPANSION};\n        return options;`
     );
+    expect(() => patchRegisterSource(doubled)).toThrow(CONTRACT_ERROR);
+  });
+
+  test('postinstall applied patch to installed version-locked SemApps LDP', () => {
+    const result = applyPatch();
+    expect(result.changed).toBe(false);
+    const source = fs.readFileSync(result.file, 'utf8');
+    expect(source).toContain(PATCH_MARKER);
+    expect(source).toContain(REPLACEMENT_EXPANSION);
+    expect(source).not.toContain(ORIGINAL_EXPANSION);
   });
 });

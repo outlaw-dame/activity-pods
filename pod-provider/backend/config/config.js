@@ -37,9 +37,11 @@ module.exports = {
   ACTIVITYPUB_ALLOW_EXTERNAL_DELIVERY_PREVIEW:
     process.env.SEMAPPS_ACTIVITYPUB_ALLOW_EXTERNAL_DELIVERY_PREVIEW === 'true',
   ACTIVITYPUB_EXTERNAL_AUTHORITY_CUTOVER: process.env.SEMAPPS_ACTIVITYPUB_EXTERNAL_AUTHORITY_CUTOVER === 'true',
-  // Phase 10 remains fail-closed in production. Phase 11 explicitly enables it
-  // only inside its benchmark so attribution measures the post-Phase-10 profile.
-  APDM_LOCAL_DELIVERY_DATASET_EXIST_MEMO_ENABLED: process.env.APDM_LOCAL_DELIVERY_DATASET_EXIST_MEMO_ENABLED === 'true',
+  // Phase 10 dataset-existence memo within one local delivery. Default ON (all our fixes are on by
+  // default, Dec 4 2026); APDM_LOCAL_DELIVERY_DATASET_EXIST_MEMO_ENABLED=false is the kill switch.
+  // The fan-out benchmark has always run with it on. See docs/apdm-phase10-closure.md for the
+  // earlier opt-in decision.
+  APDM_LOCAL_DELIVERY_DATASET_EXIST_MEMO_ENABLED: process.env.APDM_LOCAL_DELIVERY_DATASET_EXIST_MEMO_ENABLED !== 'false',
   // Reuse a positive dataset-exists answer for the check SemApps makes before every data operation.
   // Default ON; APDM_DATASET_EXIST_GUARD_CACHE=false turns it off (see middlewares/apdm-dataset-exist-guard-cache.js).
   // A TTL of 0 also turns it off.

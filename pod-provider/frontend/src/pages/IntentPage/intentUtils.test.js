@@ -92,7 +92,7 @@ describe('Activity Intent utilities', () => {
     });
   });
 
-  test('builds Create with explicit object attribution and public follower addressing', () => {
+  test('builds Create with explicit object attribution and the same public follower addressing on the object', () => {
     expect(
       buildIntentActivity('Create', { content: 'Hello', summary: 'CW' }, 'https://pod.test/alice/')
     ).toEqual({
@@ -102,7 +102,9 @@ describe('Activity Intent utilities', () => {
         type: 'Note',
         attributedTo: 'https://pod.test/alice/',
         content: 'Hello',
-        summary: 'CW'
+        summary: 'CW',
+        to: PUBLIC_URI,
+        cc: ['https://pod.test/alice/followers']
       },
       to: PUBLIC_URI,
       cc: ['https://pod.test/alice/followers']

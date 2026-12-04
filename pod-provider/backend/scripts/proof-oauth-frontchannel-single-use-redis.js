@@ -41,7 +41,7 @@ async function proof() {
     await redis.connect();
     assert.equal(await redis.ping(), 'PONG');
   }));
-  assert.match(await a.info('server'), /redis_version:8\.2\./u);
+  assert.match(await a.info('server'), /(?:valkey_version:9\.|redis_version:8\.2\.)/u);
 
   const request = await par.actions.create.handler.call(
     { redis: a, settings: parSettings }, {

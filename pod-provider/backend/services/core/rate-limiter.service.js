@@ -20,6 +20,9 @@
  *   signup_email   3 / email hash / day
  *   check_ip      30 / IP  / minute
  *   check_session 20 / session-id / minute
+ *   fediverse_move_alias 20 / user / hour   (add or remove an account alias)
+ *   fediverse_move        5 / user / hour   (move this account to another one)
+ *   mastodon_import     120 / user / hour   (one CSV chunk of up to 100 rows per request)
  *
  * Retry: exponential backoff with full jitter, max 2 retries, max delay 200ms.
  * Circuit breaker: opens after 5 consecutive Redis failures; probes after 30s.
@@ -36,7 +39,11 @@ const BUCKETS = {
   signup_ip: { windowSec: 3_600, max: 10 }, // 10 signups  / IP    / hour
   signup_email: { windowSec: 86_400, max: 3 }, // 3 signups   / email / day
   check_ip: { windowSec: 60, max: 30 }, // 30 checks   / IP    / minute
-  check_session: { windowSec: 60, max: 20 } // 20 checks   / session / minute
+  check_session: { windowSec: 60, max: 20 }, // 20 checks   / session / minute
+  // User-triggered remote lookups (WebFinger + actor fetch) and federated Updates.
+  fediverse_move_alias: { windowSec: 3_600, max: 20 }, // 20 alias changes / user / hour
+  fediverse_move: { windowSec: 3_600, max: 5 }, // 5 move attempts / user / hour
+  mastodon_import: { windowSec: 3_600, max: 120 } // 120 CSV chunks / user / hour
 };
 
 // Backoff configuration for Redis pipeline retries

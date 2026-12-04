@@ -70,9 +70,13 @@ function mergeWindow({ groupId, pages, delta, after = null, limit = PAGE_SIZE,
   }
   let i = 0, j = 0;
   const result = [];
+  const finalPage = pages[pages.length - 1];
   // Bound useful work to <= 8*100 base items + 512 changed actors. No DB,
   // resolver, broker or per-recipient network work occurs here.
-  while (i < base.length || j < changes.length) {
+  // When the loaded base window is incomplete, unread base actors may sort
+  // before any change past its last actor, so merging stops at that boundary
+  // (every change at or before it is merged with the base it sorts among).
+  while (i < base.length || (j < changes.length && !finalPage.hasMore)) {
     const existing = base[i];
     const changed = changes[j];
     let selected = null;
@@ -95,7 +99,6 @@ function mergeWindow({ groupId, pages, delta, after = null, limit = PAGE_SIZE,
       if (result.length > limit) break;
     }
   }
-  const finalPage = pages[pages.length - 1];
   if (result.length <= limit && finalPage.hasMore) {
     fail('MEMBERSHIP_MERGE_NEEDS_MORE_BASE_PAGES');
   }

@@ -33,7 +33,14 @@ function validCursor(cursor) {
   const account = cursor.canonicalAccountId;
   let uri;
   try { uri = new URL(account); } catch { invalid('Invalid canonical account cursor'); }
-  if (uri.protocol !== 'https:' || uri.href !== account || uri.search || uri.hash ||
+  // The cursor only feeds escaped string literals in the keyset FILTER, so its
+  // job is to be a well-formed canonical WebID, not a policy gate. Accept every
+  // WebID shape the binding writer stores (http dev hosts, `#me` fragments,
+  // query-bearing IDs); otherwise the next page of a list that ends on such an
+  // account fails with INVALID_CURSOR and the drain can never move past it.
+  // The exact href round trip still rejects raw quotes, brackets, spaces and
+  // non-canonical spellings before anything reaches SPARQL.
+  if ((uri.protocol !== 'https:' && uri.protocol !== 'http:') || uri.href !== account ||
       uri.username || uri.password || account.length > 2048) {
     invalid('Invalid canonical account cursor');
   }

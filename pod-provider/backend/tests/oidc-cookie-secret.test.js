@@ -14,6 +14,8 @@ describe('OIDC cookie signing key', () => {
     ['missing', undefined],
     ['empty', ''],
     ['too short', 'x'.repeat(31)],
+    ['only whitespace', ' '.repeat(48)],
+    ['too short once padding is ignored', ` ${'x'.repeat(31)} `],
     ['not a string', Buffer.alloc(48, 1)]
   ])('refuses to build the provider configuration when the key is %s', (_label, cookieSecret) => {
     expect(() => build(cookieSecret)).toThrow(/SEMAPPS_COOKIE_SECRET must be set .* at least 32 characters/u);

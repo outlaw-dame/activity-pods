@@ -14,7 +14,8 @@ function escapeOidcError(value) {
 // request answers 500 while discovery still works. Refuse to start instead.
 const MIN_COOKIE_SECRET_LENGTH = 32;
 function assertCookieSecret(secret) {
-  if (typeof secret !== 'string' || secret.length < MIN_COOKIE_SECRET_LENGTH) {
+  // Surrounding whitespace doesn't count: 32 spaces is not a key.
+  if (typeof secret !== 'string' || secret.trim().length < MIN_COOKIE_SECRET_LENGTH) {
     throw new Error(
       `SEMAPPS_COOKIE_SECRET must be set to a random value of at least ${MIN_COOKIE_SECRET_LENGTH} characters ` +
         '(e.g. openssl rand -base64 48); the OIDC provider cannot sign its session cookies without it'

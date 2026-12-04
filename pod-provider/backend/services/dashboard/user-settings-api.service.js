@@ -2630,10 +2630,6 @@ module.exports = {
       return { protocol: link.protocol, subjectCanonicalId: link.subjectCanonicalId, result };
     },
 
-    isActivityPubBlockEntry(entry) {
-      return protocolFamily(entry?.subjectProtocol) === 'ap';
-    },
-
     isExternalAtprotoBinding(binding) {
       return binding?.atprotoManaged === false || binding?.atprotoSource === 'external';
     },

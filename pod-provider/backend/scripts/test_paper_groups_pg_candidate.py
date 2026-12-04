@@ -308,6 +308,8 @@ class CandidateIntegration(unittest.TestCase):
         # Separate, freshly provisioned owner so the earlier revocation
         # does not affect this test. A writer that holds the consent SHARE
         # lock must finish before revocation's exclusive row lock can commit.
+        # Ordering is proven from the database (lock waits and committed
+        # state), never from the order Python threads append to a list.
         owner2="https://paper-test.example/users/second-owner#me"
         app2="https://paper-test.example/second-app"
         g=gid(202)
@@ -315,38 +317,77 @@ class CandidateIntegration(unittest.TestCase):
         reserve_group(self.admin,g,owner2,app2)
         ready=threading.Event()
         release=threading.Event()
-        results=[]
+        pids={}
+        failures=[]
+        outcome={}
         def writer():
-            with connection() as conn:
-                with conn.transaction():
-                    conn.execute(
-                        "SELECT granted FROM paper_groups_candidate.consent "
-                        "WHERE owner_webid=%s AND app_uri=%s FOR SHARE",
-                        (owner2,app2)
-                    )
-                    ready.set()
-                    release.wait(timeout=3)
-                results.append("writer_done")
+            try:
+                with connection() as conn:
+                    pids["writer"]=conn.execute("SELECT pg_backend_pid()").fetchone()[0]
+                    with conn.transaction():
+                        # A real in-flight membership write that has passed
+                        # its consent check; its OWN consent lock (taken by
+                        # mutate_member) is what must hold off revocation.
+                        outcome["writer"]=mutate_member(conn,group=g,owner=owner2,
+                            app=app2,member=actor(39),role="member",status="active",
+                            expected_revision=1,operation_id=str(uuid.uuid4()))
+                        ready.set()
+                        if not release.wait(timeout=10):
+                            raise RuntimeError("writer was never released")
+            except Exception as error:
+                failures.append(("writer",repr(error)))
+                ready.set()
         t=threading.Thread(target=writer,daemon=True)
         t.start()
-        self.assertTrue(ready.wait(timeout=3))
+        self.assertTrue(ready.wait(timeout=5))
+        self.assertEqual(failures,[])
         def revoker():
-            with connection() as conn:
-                revoke_consent(conn,owner2,app2,1)
-                results.append("revoked")
+            try:
+                with connection() as conn:
+                    pids["revoker"]=conn.execute("SELECT pg_backend_pid()").fetchone()[0]
+                    outcome["revoked"]=revoke_consent(conn,owner2,app2,1)
+            except Exception as error:
+                failures.append(("revoker",repr(error)))
         r=threading.Thread(target=revoker,daemon=True)
         r.start()
-        self.assertFalse("revoked" in results)
+        # Wait until PostgreSQL itself reports the revoker blocked by the
+        # writer's lock, not merely until the thread was started. Stay well
+        # under the candidate's 2500ms lock_timeout and 5000ms idle timeout.
+        blocked=False
+        deadline=time.monotonic()+2
+        while time.monotonic()<deadline and not failures:
+            if "revoker" in pids and self.admin.execute(
+                    "SELECT %s = ANY(pg_blocking_pids(%s))",
+                    (pids["writer"],pids["revoker"])).fetchone()[0]:
+                blocked=True
+                break
+            time.sleep(0.02)
+        self.assertTrue(blocked,"revoker was never observed waiting on the writer's lock: "+
+                        repr(failures))
+        self.assertEqual(failures,[])
+        # While blocked, revocation has not committed.
+        self.assertEqual(self.admin.execute(
+            "SELECT granted,revision FROM paper_groups_candidate.consent "
+            "WHERE owner_webid=%s AND app_uri=%s",(owner2,app2)).fetchone(),(True,1))
         release.set()
-        t.join(timeout=5)
-        r.join(timeout=5)
+        t.join(timeout=10)
+        r.join(timeout=10)
         self.assertFalse(t.is_alive() or r.is_alive())
-        self.assertEqual(results,["writer_done","revoked"])
+        self.assertEqual(failures,[])
+        # Committed state: the in-flight write landed, then revocation did.
+        self.assertEqual(outcome["writer"],{"revision":2,"replay":False})
+        self.assertEqual(outcome["revoked"],2)
+        self.assertEqual(self.admin.execute(
+            "SELECT revision FROM paper_groups_candidate.groups WHERE group_id=%s",
+            (g,)).fetchone()[0],2)
+        self.assertEqual(self.admin.execute(
+            "SELECT granted,revision FROM paper_groups_candidate.consent "
+            "WHERE owner_webid=%s AND app_uri=%s",(owner2,app2)).fetchone(),(False,2))
         with connection() as conn:
             with self.assertRaises(AuthorityDenied):
                 mutate_member(conn,group=g,owner=owner2,app=app2,
                     member=actor(40),role="member",status="active",
-                    expected_revision=1,operation_id=str(uuid.uuid4()))
+                    expected_revision=2,operation_id=str(uuid.uuid4()))
 
     def test_06_disabled_account_denies_all_group_writes(self):
         owner3="https://paper-test.example/users/disabled#me"

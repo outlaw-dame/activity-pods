@@ -92,6 +92,50 @@ function sameUri(a, b) {
   return Boolean(na) && na === normalizeUri(b);
 }
 
+/**
+ * A DID in the form two DIDs are compared in, or null when value is not a DID: the "did:" scheme and the method
+ * name in lower case (DID Core method names are lower case); a did:plc identifier in lower case (lower-case
+ * base32 by spec); the host of a did:web (its first segment, a DNS name) in lower case, its path segments as
+ * they are. Any other method keeps its method-specific id as given.
+ */
+function canonicalDid(value) {
+  const match = /^did:([a-z0-9]+):(\S+)$/iu.exec(typeof value === 'string' ? value.trim() : '');
+  if (!match) return null;
+  const method = match[1].toLowerCase();
+  let id = match[2];
+  if (method === 'plc') id = id.toLowerCase();
+  else if (method === 'web') {
+    const [host, ...path] = id.split(':');
+    id = [host.toLowerCase(), ...path].join(':');
+  }
+  return `did:${method}:${id}`;
+}
+
+/**
+ * The form in which two block (or mute) subjects as typed in Settings are compared. Only what is
+ * case-insensitive is folded, so two subjects that name different accounts never meet:
+ *  - an http(s) URI: WHATWG-normalised (scheme and host in lower case, default port dropped); its path and
+ *    query keep their case, since /users/Alice and /users/alice can be two actors;
+ *  - a DID: see canonicalDid;
+ *  - a handle (user@host, or an ATProto domain handle), with or without a leading @: in lower case, no @;
+ *  - anything else: trimmed, as it is.
+ */
+function normalizeBlockSubject(value) {
+  const subject = typeof value === 'string' ? value.trim() : '';
+  if (!subject) return '';
+  if (/^https?:\/\//iu.test(subject)) {
+    try {
+      return new URL(subject).href;
+    } catch {
+      return subject;
+    }
+  }
+  if (/^did:/iu.test(subject)) return canonicalDid(subject) || subject;
+  const handle = subject.startsWith('@') ? subject.slice(1) : subject;
+  if (/^[^\s/@:]+(@[^\s/@:]+)?$/u.test(handle) && /[.@]/u.test(handle)) return handle.toLowerCase();
+  return subject;
+}
+
 function originOf(value) {
   try {
     return new URL(value).origin;
@@ -347,6 +391,7 @@ module.exports = {
   actorsToCheck,
   authorsOfObject,
   boundedMap,
+  canonicalDid,
   errorMessage,
   explicitAddressees,
   filterOutboundRecipients,
@@ -358,6 +403,7 @@ module.exports = {
   isHttpUri,
   isObject,
   isOwnUndo,
+  normalizeBlockSubject,
   normalizeUri,
   objectToDereference,
   rejectFollows,

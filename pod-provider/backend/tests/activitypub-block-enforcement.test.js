@@ -17,7 +17,7 @@ jest.mock('@semapps/ldp', () => ({
 }));
 
 const serviceDefinition = require('../services/activitypub-block-enforcement.service');
-const { INVALIDATE_EVENT } = require('../lib/block-enforcement');
+const { INVALIDATE_EVENT, canonicalDid, normalizeBlockSubject } = require('../lib/block-enforcement');
 const { createFakePodCall, createFakePodState } = require('./fixtures/block-enforcement-fake-pod');
 
 const ALICE = 'https://pod.example/alice';
@@ -392,6 +392,23 @@ describe('activitypub.block-enforcement service', () => {
       const { ctx } = createPod({ blocked: ['https://EVIL.example:443/users/mallory'] });
       await expect(service.isBlockedBy(ctx, ALICE, MALLORY)).resolves.toBe(true);
       await expect(service.isBlockedBy(ctx, ALICE, 'https://evil.example/users/mallory2')).resolves.toBe(false);
+    });
+
+    test('a path keeps its case: /users/Mallory and /users/mallory are two actors (cached set and batches)', async () => {
+      const capital = 'https://evil.example/users/Mallory';
+      for (const summaryMaxActors of [100, 0]) {
+        const service = createService();
+        service.settings = { ...service.settings, summaryMaxActors };
+        const { ctx } = createPod({ blocked: [capital] });
+        // eslint-disable-next-line no-await-in-loop
+        await expect(service.isBlockedBy(ctx, ALICE, MALLORY)).resolves.toBe(false);
+        // eslint-disable-next-line no-await-in-loop
+        await expect(service.isBlockedBy(ctx, ALICE, 'HTTPS://EVIL.EXAMPLE/users/Mallory')).resolves.toBe(true);
+        // eslint-disable-next-line no-await-in-loop
+        await expect(service.blockedAmong(ctx, ALICE, [MALLORY, capital], { fresh: true })).resolves.toEqual(
+          new Set([capital])
+        );
+      }
     });
 
     test('an owner with too many blocks to keep is asked per batch, with per-actor answers cached', async () => {
@@ -820,5 +837,36 @@ describe('activitypub.block-enforcement service', () => {
       await expect(service.unblockFromSettingsEntry(ctx, params)).resolves.toEqual({ sent: 0, reason: 'disabled' });
       expect(ctx.call).not.toHaveBeenCalled();
     });
+  });
+});
+
+describe('subjects as compared (normalizeBlockSubject, canonicalDid)', () => {
+  test('a URI: scheme, host and default port folded; path and query kept', () => {
+    expect(normalizeBlockSubject(' HTTPS://Evil.Example:443/users/Mallory?Page=A ')).toBe(
+      'https://evil.example/users/Mallory?Page=A'
+    );
+    expect(normalizeBlockSubject('https://evil.example/users/Mallory')).not.toBe(
+      normalizeBlockSubject('https://evil.example/users/mallory')
+    );
+  });
+
+  test('a handle: lower case, no leading @', () => {
+    expect(normalizeBlockSubject('@Mallory@Evil.Example')).toBe('mallory@evil.example');
+    expect(normalizeBlockSubject('Alice.Bsky.Social')).toBe('alice.bsky.social');
+    expect(normalizeBlockSubject('@alice.bsky.social')).toBe('alice.bsky.social');
+  });
+
+  test('a DID: did:plc in lower case; a did:web host folded, its path kept; other methods as given', () => {
+    expect(canonicalDid('DID:PLC:AbCdEf234')).toBe('did:plc:abcdef234');
+    expect(canonicalDid('did:web:Example.COM%3A3000:Users:Alice')).toBe('did:web:example.com%3a3000:Users:Alice');
+    expect(canonicalDid('did:Key:z6MkHaXU')).toBe('did:key:z6MkHaXU');
+    expect(canonicalDid('not a did')).toBeNull();
+    expect(normalizeBlockSubject('did:plc:ABC')).toBe('did:plc:abc');
+  });
+
+  test('anything else is kept as typed', () => {
+    expect(normalizeBlockSubject('Some Name')).toBe('Some Name');
+    expect(normalizeBlockSubject('')).toBe('');
+    expect(normalizeBlockSubject(undefined)).toBe('');
   });
 });

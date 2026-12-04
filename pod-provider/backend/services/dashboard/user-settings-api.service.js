@@ -9,6 +9,7 @@ const { ulid } = require('ulid');
 const { retryWithBackoff, CircuitBreaker, CircuitOpenError } = require('../../utils/backoff');
 const { prepareForContainer, prepareAppConsent } = require('../../lib/user-settings-validators');
 const { normalizeHashtag } = require('../../utils/hashtags');
+const { normalizeBlockSubject } = require('../../lib/block-enforcement');
 
 const JSON_LD = 'application/ld+json';
 
@@ -2182,8 +2183,9 @@ module.exports = {
     scheduleBlockSync(ctx, webId, entry, direction) {
       if (!this.shouldSyncBlockEntry(entry)) return null;
       if (!this._blockSyncChains) this._blockSyncChains = new Map();
-      // Keyed by the subject as typed: an entry has it from the start (subjectActorUri only once its block ran).
-      const key = `${webId}\n${String(entry.subjectCanonicalId).trim().toLowerCase()}`;
+      // Keyed by the subject as typed (normalised as blockSubjectKeys does): an entry has it from the start
+      // (subjectActorUri only once its block ran).
+      const key = `${webId}\n${normalizeBlockSubject(entry.subjectCanonicalId)}`;
       const previous = this._blockSyncChains.get(key) || Promise.resolve();
       const run = previous.then(() => this.syncBlockToOutbox(ctx, webId, entry, direction));
       const tracked = run.finally(() => {
@@ -2257,37 +2259,20 @@ module.exports = {
     },
 
     /**
-     * The key two entries share when they block the same actor: the resolved actor (normalised) when the
-     * entry has one, otherwise the subject as typed (trimmed, lower case).
+     * The keys an entry is known by; two entries block the same actor when their sets meet: the resolved actor
+     * (subjectActorUri) and the subject as typed, each normalised by normalizeBlockSubject, plus the typed subject
+     * as an actor when it is a URI. Only the scheme and host of a URI are case-folded (and handles, DIDs by their
+     * own rules), never a path: /users/Alice and /users/alice can be two actors, and removing one must still send
+     * its Undo.
      */
-    blockSubjectKey(entry) {
-      const actorUri = typeof entry?.subjectActorUri === 'string' ? entry.subjectActorUri.trim() : '';
-      if (actorUri) {
-        try {
-          return `actor:${new URL(actorUri).href}`;
-        } catch {
-          // fall through
-        }
-      }
-      return `subject:${String(entry?.subjectCanonicalId || '')
-        .trim()
-        .toLowerCase()}`;
-    },
-
     blockSubjectKeys(entry) {
-      const keys = new Set([this.blockSubjectKey(entry)]);
-      keys.add(
-        `subject:${String(entry?.subjectCanonicalId || '')
-          .trim()
-          .toLowerCase()}`
-      );
-      const subject = String(entry?.subjectCanonicalId || '').trim();
-      if (/^https?:\/\//iu.test(subject)) {
-        try {
-          keys.add(`actor:${new URL(subject).href}`);
-        } catch {
-          // not a URI
-        }
+      const keys = new Set();
+      const actorUri = normalizeBlockSubject(entry?.subjectActorUri);
+      if (/^https?:\/\//iu.test(actorUri)) keys.add(`actor:${actorUri}`);
+      const subject = normalizeBlockSubject(entry?.subjectCanonicalId);
+      if (subject) {
+        keys.add(`subject:${subject}`);
+        if (/^https?:\/\//iu.test(subject)) keys.add(`actor:${subject}`);
       }
       return keys;
     },

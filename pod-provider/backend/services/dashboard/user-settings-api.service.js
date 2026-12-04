@@ -9,6 +9,14 @@ const { ulid } = require('ulid');
 const { retryWithBackoff, CircuitBreaker, CircuitOpenError } = require('../../utils/backoff');
 const { prepareForContainer, prepareAppConsent } = require('../../lib/user-settings-validators');
 const { normalizeHashtag } = require('../../utils/hashtags');
+const { isEnabled: isBlockEnforcementEnabled } = require('../../lib/block-enforcement');
+const {
+  entryDid: atprotoEntryDid,
+  isAtprotoProtocol,
+  isDid,
+  normalizeAtSubject,
+  protocolFamily
+} = require('../../lib/atproto-block-enforcement');
 
 const JSON_LD = 'application/ld+json';
 
@@ -34,6 +42,7 @@ const CONTEXT = {
   expiresAt: 'apods:expiresAt',
   subjectCanonicalId: 'apods:subjectCanonicalId',
   subjectProtocol: 'apods:subjectProtocol',
+  subjectDid: 'apods:subjectDid',
   clientId: 'apods:clientId',
   permissions: 'apods:permissions',
   source: 'apods:source',
@@ -1420,26 +1429,43 @@ module.exports = {
       const limit = this.clampInt(input.limit, 50, 1, 100);
       const maxPages = this.clampInt(input.maxPages, 5, 1, 20);
 
+      const hostedHere = !this.isExternalAtprotoBinding(binding);
       const session =
         credentials.mode === 'managed-internal'
           ? await this.createManagedAtprotoSession(pdsUrl, webId)
           : await this.createAtprotoSession(pdsUrl, credentials.identifier, credentials.password);
-      const mutes = await this.fetchAtprotoPagedList({
-        pdsUrl,
-        accessJwt: session.accessJwt,
-        path: '/xrpc/app.bsky.graph.getMutes',
-        listField: 'mutes',
-        limit,
-        maxPages
-      });
-      const blocks = await this.fetchAtprotoPagedList({
-        pdsUrl,
-        accessJwt: session.accessJwt,
-        path: '/xrpc/app.bsky.graph.getBlocks',
-        listField: 'blocks',
-        limit,
-        maxPages
-      });
+      let mutes;
+      let mutesUnavailable = false;
+      try {
+        mutes = await this.fetchAtprotoPagedList({
+          pdsUrl,
+          accessJwt: session.accessJwt,
+          path: '/xrpc/app.bsky.graph.getMutes',
+          listField: 'mutes',
+          limit,
+          maxPages
+        });
+      } catch (error) {
+        // getMutes is an AppView (app.bsky.*) read; our PDS does not serve it. Blocks come from the repo below.
+        if (!hostedHere) throw error;
+        this.logger.warn('[ATProtoSync] Mutes are not available from this PDS: %s', error.message);
+        mutes = [];
+        mutesUnavailable = true;
+      }
+      // Blocks are records in the owner's own repo: read them there for accounts hosted on this PDS
+      // (app.bsky.graph.getBlocks is an AppView read that this PDS does not serve).
+      const blocks = hostedHere
+        ? ((await ctx.call('atproto.block-enforcement.listRepoBlocks', { ownerUri: webId }))?.blocks || []).map(
+            record => ({ did: record.subjectDid, uri: record.uri, createdAt: record.createdAt })
+          )
+        : await this.fetchAtprotoPagedList({
+            pdsUrl,
+            accessJwt: session.accessJwt,
+            path: '/xrpc/app.bsky.graph.getBlocks',
+            listField: 'blocks',
+            limit,
+            maxPages
+          });
 
       return {
         data: {
@@ -1448,6 +1474,8 @@ module.exports = {
           handle: binding.atprotoHandle,
           mutes,
           blocks,
+          blocksSource: hostedHere ? 'repo' : 'appview',
+          ...(mutesUnavailable ? { mutesUnavailable: true } : {}),
           fetchedAt: new Date().toISOString()
         }
       };
@@ -1478,7 +1506,11 @@ module.exports = {
       const blockIds = fetched.data.blocks.map(item => this.extractAtprotoSubjectId(item)).filter(Boolean);
 
       const mutesResult = await this.syncAtprotoSubjectsIntoContainer(ctx, webId, 'mutes', muteIds, replace);
-      const blocksResult = await this.syncAtprotoSubjectsIntoContainer(ctx, webId, 'blocks', blockIds, replace);
+      // Blocks read from the owner's own repo are merged both ways (see reconcileRepoBlocks), whatever `replace`.
+      const blocksResult =
+        fetched.data.blocksSource === 'repo'
+          ? await this.reconcileRepoBlocks(ctx, webId)
+          : await this.syncAtprotoSubjectsIntoContainer(ctx, webId, 'blocks', blockIds, replace);
 
       return {
         data: {
@@ -1604,6 +1636,45 @@ module.exports = {
       return this.dispatchMonthlyModerationSummaryInternal(ctx, webId, { force, reason });
     },
 
+    /**
+     * Internal (no route): a block record was written to or deleted from the owner's own repo, for instance by
+     * an ATProto app. The ATProto entries of the Settings "blocks" list follow. Idempotent.
+     */
+    applyRepoBlockChange: {
+      visibility: 'public',
+      params: {
+        webId: { type: 'string', min: 1 },
+        did: { type: 'string', min: 1 },
+        change: { type: 'enum', values: ['created', 'deleted'] }
+      },
+      async handler(ctx) {
+        const { webId, did, change } = ctx.params;
+        if (!isDid(did)) throw new MoleculerError('did must be a DID', 400, 'VALIDATION_ERROR');
+        const matching = (await this.listByContainer(ctx, webId, 'blocks', { skipAtprotoMirror: true })).filter(
+          entry => atprotoEntryDid(entry) === did
+        );
+        if (change === 'created') {
+          if (matching.length > 0) return { created: 0, deleted: 0 };
+          await this.createSettingsResource(ctx, webId, 'blocks', {
+            subjectCanonicalId: did,
+            subjectProtocol: 'atproto',
+            subjectDid: did
+          });
+          return { created: 1, deleted: 0 };
+        }
+        // The record is gone, so is the block: the entries go too (nothing to send, the repo already changed).
+        const dataset = getDatasetFromUri(webId);
+        let deleted = 0;
+        for (const entry of matching) {
+          const resourceUri = entry?.['@id'] || entry?.id;
+          if (!resourceUri) continue;
+          await ctx.call('ldp.resource.delete', { resourceUri, webId }, { meta: { dataset } });
+          deleted += 1;
+        }
+        return { created: 0, deleted };
+      }
+    },
+
     async list(ctx) {
       const webId = this.requireWebId(ctx);
       const c = this.requireContainer(ctx.params.container);
@@ -1616,6 +1687,10 @@ module.exports = {
       const { data, error: validationError } = prepareForContainer(c, ctx.params.data || {});
 
       if (validationError) throw new MoleculerError(validationError, 400, 'VALIDATION_ERROR');
+
+      // An ATProto block is recorded against a DID: resolve a handle first, so the entry and the repo record
+      // name the same account (and a notice of the new record finds this entry).
+      if (c === 'blocks') await this.addSubjectDidToAtprotoBlock(ctx, data);
 
       const uri = this.dataContainer(webId);
 
@@ -1644,7 +1719,7 @@ module.exports = {
         jsonContext: CONTEXT
       });
 
-      if (c === 'blocks') await this.syncBlockToOutbox(ctx, webId, data, 'block');
+      if (c === 'blocks') await this.syncBlockEntry(ctx, webId, data, 'block');
 
       return { data: created };
     },
@@ -1727,7 +1802,7 @@ module.exports = {
       const dataset = getDatasetFromUri(webId);
       await ctx.call('ldp.resource.delete', { resourceUri, webId }, { meta: { dataset } });
 
-      if (container === 'blocks') await this.syncBlockToOutbox(ctx, webId, existing, 'unblock');
+      if (container === 'blocks') await this.syncBlockEntry(ctx, webId, existing, 'unblock');
 
       return { deleted: true };
     },
@@ -2125,46 +2200,234 @@ module.exports = {
 
   methods: {
     /**
-     * A block added to (removed from) the dashboard "blocks" list also sends the Block (its Undo) through the
-     * owner's outbox for an ActivityPub subject, so that the block takes effect at the Pod: see
-     * activitypub.block-enforcement. ATProto subjects are left as they are. The settings entry is kept
-     * whatever happens; a failure is logged.
+     * A block added to (removed from) the dashboard "blocks" list takes effect on its protocol:
+     *  - an ActivityPub subject: the Block (its Undo) goes out through the owner's outbox
+     *    (activitypub.block-enforcement);
+     *  - an ATProto subject: an app.bsky.graph.block record is written to (deleted from) the owner's own repo
+     *    (atproto.block-enforcement).
+     * When the subject has a verifiably linked account on the other protocol (both sides name each other), the
+     * block applies to that account too: its Settings entry is added (removed) and its protocol's block sent.
+     * The settings entry is kept whatever happens; a failure is logged.
      */
-    async syncBlockToOutbox(ctx, webId, entry, direction) {
+    async syncBlockEntry(ctx, webId, entry, direction) {
       const subjectCanonicalId = typeof entry?.subjectCanonicalId === 'string' ? entry.subjectCanonicalId.trim() : '';
-      if (!subjectCanonicalId || !this.isActivityPubBlockEntry(entry)) return null;
+      const family = protocolFamily(entry?.subjectProtocol);
+      if (!subjectCanonicalId || !family) return null;
       try {
-        if (direction === 'unblock') {
-          // Another entry for the same subject keeps the block.
-          const key = subjectCanonicalId.toLowerCase();
-          const remaining = await this.listByContainer(ctx, webId, 'blocks');
-          const stillListed = (remaining || []).some(
-            item =>
-              this.isActivityPubBlockEntry(item) &&
-              String(item.subjectCanonicalId || '')
-                .trim()
-                .toLowerCase() === key
-          );
-          if (stillListed) return { sent: 0, reason: 'still-listed' };
+        // Another entry for the same subject keeps the block.
+        if (direction === 'unblock' && (await this.isBlockSubjectStillListed(ctx, webId, entry, family))) {
+          return { sent: 0, reason: 'still-listed' };
         }
-        return await ctx.call(
-          direction === 'unblock'
-            ? 'activitypub.block-enforcement.unblockFromSettings'
-            : 'activitypub.block-enforcement.blockFromSettings',
-          { ownerUri: webId, subjectCanonicalId, subjectProtocol: entry.subjectProtocol }
-        );
+        const result = await this.sendBlockForEntry(ctx, webId, entry, family, direction);
+        let linked = null;
+        try {
+          linked = await this.applyLinkedBlock(ctx, webId, entry, family, direction);
+        } catch (error) {
+          this.logger.warn('[user-settings] could not apply the %s to a linked account: %s', direction, error.message);
+        }
+        return linked ? { ...(result || {}), linked } : result;
       } catch (error) {
-        this.logger.warn('[user-settings] could not send the %s for a blocks entry: %s', direction, error.message);
+        this.logger.warn('[user-settings] could not apply the %s for a blocks entry: %s', direction, error.message);
         return null;
       }
     },
 
-    isActivityPubBlockEntry(entry) {
-      const protocol = String(entry?.subjectProtocol || '')
-        .trim()
-        .toLowerCase();
-      return protocol === 'ap' || protocol === 'activitypub';
+    blockSubjectKeys(entry, family) {
+      if (family === 'atproto') {
+        return [atprotoEntryDid(entry), normalizeAtSubject(entry?.subjectCanonicalId)].filter(Boolean);
+      }
+      return [
+        String(entry?.subjectCanonicalId || '')
+          .trim()
+          .toLowerCase()
+      ].filter(Boolean);
     },
+
+    async isBlockSubjectStillListed(ctx, webId, entry, family) {
+      const keys = new Set(this.blockSubjectKeys(entry, family));
+      const remaining = await this.listByContainer(ctx, webId, 'blocks', { skipAtprotoMirror: true });
+      return (remaining || []).some(
+        item =>
+          protocolFamily(item?.subjectProtocol) === family &&
+          this.blockSubjectKeys(item, family).some(key => keys.has(key))
+      );
+    },
+
+    async sendBlockForEntry(ctx, webId, entry, family, direction) {
+      const service = family === 'ap' ? 'activitypub.block-enforcement' : 'atproto.block-enforcement';
+      const subjectCanonicalId =
+        family === 'atproto'
+          ? atprotoEntryDid(entry) || entry.subjectCanonicalId.trim()
+          : entry.subjectCanonicalId.trim();
+      return ctx.call(`${service}.${direction === 'unblock' ? 'unblockFromSettings' : 'blockFromSettings'}`, {
+        ownerUri: webId,
+        subjectCanonicalId,
+        subjectProtocol: entry.subjectProtocol
+      });
+    },
+
+    /**
+     * One block, both accounts: when the subject's account on the other protocol is verifiably the same person,
+     * block (unblock) it too, with its own Settings entry. The link is checked again when blocking.
+     */
+    async applyLinkedBlock(ctx, webId, entry, family, direction) {
+      if (!isBlockEnforcementEnabled()) return null;
+      const link = await ctx.call('atproto.block-enforcement.findLinkedSubject', {
+        subjectCanonicalId:
+          family === 'atproto' ? atprotoEntryDid(entry) || entry.subjectCanonicalId : entry.subjectCanonicalId,
+        subjectProtocol: family,
+        fresh: direction === 'block'
+      });
+      if (!link || !link.subjectCanonicalId || (link.protocol !== 'ap' && link.protocol !== 'atproto')) return null;
+
+      const counterpart = {
+        subjectCanonicalId: link.subjectCanonicalId,
+        subjectProtocol: link.protocol === 'ap' ? 'ap' : 'atproto',
+        ...(link.protocol === 'atproto' && isDid(link.did) ? { subjectDid: link.did } : {})
+      };
+      const keys = new Set(this.blockSubjectKeys(counterpart, link.protocol));
+      const entries = (await this.listByContainer(ctx, webId, 'blocks', { skipAtprotoMirror: true })).filter(
+        item =>
+          protocolFamily(item?.subjectProtocol) === link.protocol &&
+          this.blockSubjectKeys(item, link.protocol).some(key => keys.has(key))
+      );
+
+      if (direction === 'block') {
+        if (entries.length === 0) await this.createSettingsResource(ctx, webId, 'blocks', counterpart);
+      } else {
+        const dataset = getDatasetFromUri(webId);
+        for (const item of entries) {
+          const resourceUri = item?.['@id'] || item?.id;
+          if (resourceUri) await ctx.call('ldp.resource.delete', { resourceUri, webId }, { meta: { dataset } });
+        }
+      }
+      const result = await this.sendBlockForEntry(ctx, webId, counterpart, link.protocol, direction);
+      return { protocol: link.protocol, subjectCanonicalId: link.subjectCanonicalId, result };
+    },
+
+    /** Resolve the DID of a new ATProto blocks entry (subjectDid), when it can be resolved. */
+    async addSubjectDidToAtprotoBlock(ctx, data) {
+      if (!data || !isAtprotoProtocol(data.subjectProtocol) || isDid(data.subjectDid)) return;
+      const subject = normalizeAtSubject(data.subjectCanonicalId);
+      if (isDid(subject)) {
+        data.subjectDid = subject;
+        return;
+      }
+      if (!isBlockEnforcementEnabled() || !subject) return;
+      try {
+        const described = await ctx.call('atproto.block-enforcement.describeSubject', { subject });
+        if (isDid(described?.did)) data.subjectDid = described.did;
+      } catch (error) {
+        this.logger.warn('[user-settings] could not resolve the DID of an ATProto block: %s', error.message);
+      }
+    },
+
+    isActivityPubBlockEntry(entry) {
+      return protocolFamily(entry?.subjectProtocol) === 'ap';
+    },
+
+    isExternalAtprotoBinding(binding) {
+      return binding?.atprotoManaged === false || binding?.atprotoSource === 'external';
+    },
+
+    /**
+     * Keep the ATProto entries of the Settings "blocks" list and the owner's own repo in step, both ways:
+     *  - a block record with no entry (written by an ATProto app) gets an entry;
+     *  - an entry whose records were all deleted after it was made (unblocked in an ATProto app) is removed;
+     *  - any other entry with no record (its write failed, or it predates this) gets its record written.
+     * Entries that name a handle are resolved to their DID first (a few per run).
+     */
+    async reconcileRepoBlocks(ctx, webId) {
+      const repo = await ctx.call('atproto.block-enforcement.listRepoBlocks', { ownerUri: webId });
+      const entries = await this.listByContainer(ctx, webId, 'blocks', { skipAtprotoMirror: true });
+      const enforcing = isBlockEnforcementEnabled();
+      const byDid = new Map();
+      let resolved = 0;
+      for (const entry of entries) {
+        if (!isAtprotoProtocol(entry?.subjectProtocol)) continue;
+        let did = atprotoEntryDid(entry);
+        if (!did && enforcing && resolved < 20) {
+          resolved += 1;
+          did = await this.resolveEntrySubjectDid(ctx, webId, entry);
+        }
+        if (!did) continue;
+        if (!byDid.has(did)) byDid.set(did, []);
+        byDid.get(did).push(entry);
+      }
+
+      const active = new Set(
+        (Array.isArray(repo?.blocks) ? repo.blocks : []).map(record => record?.subjectDid).filter(isDid)
+      );
+      const removedAt = new Map(
+        (Array.isArray(repo?.removed) ? repo.removed : [])
+          .filter(record => isDid(record?.subjectDid) && !active.has(record.subjectDid))
+          .map(record => [record.subjectDid, Date.parse(record.deletedAt) || 0])
+      );
+
+      let created = 0;
+      let deleted = 0;
+      let rewritten = 0;
+      for (const did of active) {
+        if (byDid.has(did)) continue;
+        await this.createSettingsResource(ctx, webId, 'blocks', {
+          subjectCanonicalId: did,
+          subjectProtocol: 'atproto',
+          subjectDid: did
+        });
+        created += 1;
+      }
+
+      const dataset = getDatasetFromUri(webId);
+      for (const [did, list] of byDid.entries()) {
+        if (active.has(did)) continue;
+        const removed = removedAt.get(did);
+        if (removed && list.every(entry => (Date.parse(entry?.createdAt) || 0) <= removed)) {
+          for (const entry of list) {
+            const resourceUri = entry?.['@id'] || entry?.id;
+            if (!resourceUri) continue;
+            await ctx.call('ldp.resource.delete', { resourceUri, webId }, { meta: { dataset } });
+            deleted += 1;
+          }
+        } else if (enforcing) {
+          try {
+            await ctx.call('atproto.block-enforcement.blockFromSettings', {
+              ownerUri: webId,
+              subjectCanonicalId: did,
+              subjectProtocol: 'atproto'
+            });
+            rewritten += 1;
+          } catch (error) {
+            this.logger.warn('[user-settings] could not write the block record of %s: %s', did, error.message);
+          }
+        }
+      }
+      return { created, deleted, rewritten, totalAfterSync: byDid.size + created - deleted };
+    },
+
+    async resolveEntrySubjectDid(ctx, webId, entry) {
+      const resourceUri = entry?.['@id'] || entry?.id;
+      try {
+        const described = await ctx.call('atproto.block-enforcement.describeSubject', {
+          subject: normalizeAtSubject(entry.subjectCanonicalId)
+        });
+        if (!isDid(described?.did)) return null;
+        if (resourceUri) {
+          const { data: next, error } = prepareForContainer('blocks', {
+            ...entry,
+            subjectDid: described.did,
+            updatedAt: new Date().toISOString()
+          });
+          if (!error) {
+            await ctx.call('ldp.resource.put', { resourceUri, resource: next, contentType: JSON_LD, webId });
+          }
+        }
+        return described.did;
+      } catch (error) {
+        this.logger.warn('[user-settings] could not resolve the DID of an ATProto block: %s', error.message);
+        return null;
+      }
+    },
+
     requireModerationCaseDedupeKey(value) {
       const dedupeKey = String(value || '').trim();
       if (!/^[a-f0-9]{32,128}$/i.test(dedupeKey)) {
@@ -4855,7 +5118,7 @@ module.exports = {
       return [...dids];
     },
 
-    async fetchAtprotoModerationState(ctx, webId, binding) {
+    async fetchAtprotoModerationState(ctx, webId, binding, { includeBlocks = true } = {}) {
       const credentials = await this.resolveAtprotoSyncCredentials(ctx, webId, {}, binding);
       const pdsUrl = credentials.pdsUrl;
 
@@ -4873,14 +5136,16 @@ module.exports = {
         maxPages: 10
       });
 
-      const blocks = await this.fetchAtprotoPagedList({
-        pdsUrl,
-        accessJwt: session.accessJwt,
-        path: '/xrpc/app.bsky.graph.getBlocks',
-        listField: 'blocks',
-        limit: 100,
-        maxPages: 10
-      });
+      const blocks = includeBlocks
+        ? await this.fetchAtprotoPagedList({
+            pdsUrl,
+            accessJwt: session.accessJwt,
+            path: '/xrpc/app.bsky.graph.getBlocks',
+            listField: 'blocks',
+            limit: 100,
+            maxPages: 10
+          })
+        : [];
 
       const preferences = await this.fetchAtprotoPreferences(pdsUrl, session.accessJwt).catch(() => []);
       const labelerDids = this.extractAtprotoLabelerDids(preferences);
@@ -5284,14 +5549,26 @@ module.exports = {
         const binding = await this.getAtprotoBindingForWebId(ctx, webId).catch(() => null);
         if (!binding) return;
 
-        const mirror = await this.fetchAtprotoModerationState(ctx, webId, binding).catch(() => null);
+        // Accounts hosted on this PDS: blocks are the block records in the owner's own repo (the AppView read
+        // below, app.bsky.graph.getBlocks, is not served by this PDS).
+        const hostedHere = !this.isExternalAtprotoBinding(binding);
+        if (hostedHere) {
+          await this.reconcileRepoBlocks(ctx, webId).catch(error => {
+            this.logger.warn('[ATProtoSync] Could not sync blocks with the repo: %s', error.message);
+          });
+        }
+
+        const mirror = await this.fetchAtprotoModerationState(ctx, webId, binding, {
+          includeBlocks: !hostedHere
+        }).catch(() => null);
         if (!mirror) return;
 
         const muteIds = mirror.mutes.map(item => this.extractAtprotoSubjectId(item)).filter(Boolean);
-        const blockIds = mirror.blocks.map(item => this.extractAtprotoSubjectId(item)).filter(Boolean);
-
         await this.syncAtprotoSubjectsIntoContainer(ctx, webId, 'mutes', muteIds, true);
-        await this.syncAtprotoSubjectsIntoContainer(ctx, webId, 'blocks', blockIds, true);
+        if (!hostedHere) {
+          const blockIds = mirror.blocks.map(item => this.extractAtprotoSubjectId(item)).filter(Boolean);
+          await this.syncAtprotoSubjectsIntoContainer(ctx, webId, 'blocks', blockIds, true);
+        }
         await this.syncAtprotoLabelersIntoTrustSources(ctx, webId, mirror.labelerDids);
       } finally {
         this._atprotoMirrorLastRunByWebId.set(webId, Date.now());

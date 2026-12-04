@@ -44,6 +44,8 @@ const BLOCK_ENFORCEMENT_SETTINGS_ONLY = 'settings-only';
 
 // Entries naming an ATProto handle that one unmute call resolves to their DID (see removeAtprotoMute).
 const ATPROTO_MUTE_RESOLVE_LIMIT = 20;
+// Handle-named mutes whose last lookup failed or found no account, remembered per process (oldest dropped first).
+const ATPROTO_MUTE_RESOLVE_MEMORY = 10000;
 
 // Set by the server on create, never taken from the request data.
 const SERVER_SET_FIELDS = ['@context', '@id', 'id', 'type', '@type'];
@@ -1777,14 +1779,15 @@ module.exports = {
       async handler(ctx) {
         const { webId } = ctx.params;
         const entries = await this.listByContainer(ctx, webId, 'mutes', { skipAtprotoMirror: true });
+        const atEntries = entries.filter(entry => isAtprotoProtocol(entry?.subjectProtocol));
+        const toResolve = this.muteEntriesToResolve(webId, atEntries);
         const dids = [];
-        let resolved = 0;
-        for (const entry of entries) {
-          if (!isAtprotoProtocol(entry?.subjectProtocol)) continue;
+        for (const entry of atEntries) {
           let did = atprotoEntryDid(entry);
-          if (!did && resolved < 20) {
-            resolved += 1;
-            did = await this.resolveEntrySubjectDid(ctx, webId, entry, 'mutes');
+          if (!did && toResolve.has(entry)) {
+            const resolution = await this.resolveEntrySubjectDidStrict(ctx, webId, entry, 'mutes');
+            this.noteMuteResolution(webId, entry, resolution.status);
+            did = resolution.did;
           }
           if (did && !dids.includes(did)) dids.push(did);
         }
@@ -1835,16 +1838,17 @@ module.exports = {
         );
         const matching = [];
         let unresolved = 0;
-        let attempts = 0;
+        const toResolve = this.muteEntriesToResolve(webId, entries);
         for (const entry of entries) {
           let entryDid = atprotoEntryDid(entry);
           if (!entryDid) {
-            if (attempts >= ATPROTO_MUTE_RESOLVE_LIMIT) {
-              unresolved += 1;
+            if (!toResolve.has(entry)) {
+              // A handle the lookup already said names no account cannot be this DID: it holds nothing back.
+              if (!this.isKnownMissingMuteSubject(webId, entry)) unresolved += 1;
               continue;
             }
-            attempts += 1;
             const resolution = await this.resolveEntrySubjectDidStrict(ctx, webId, entry, 'mutes');
+            this.noteMuteResolution(webId, entry, resolution.status);
             if (resolution.status === 'unavailable') unresolved += 1;
             entryDid = resolution.did;
           }
@@ -1923,6 +1927,12 @@ module.exports = {
         }
         // An ATProto subject typed as a DID names its account already; a handle is resolved to its DID with the
         // rest of the sync, after the answer (see syncBlockEntry).
+        const subject = isAtprotoProtocol(data.subjectProtocol) ? normalizeAtSubject(data.subjectCanonicalId) : '';
+        if (isDid(subject)) data.subjectDid = subject;
+      }
+      if (c === 'mutes') {
+        // Set by the server, as for blocks: a DID in the request would mute another account than the one shown.
+        delete data.subjectDid;
         const subject = isAtprotoProtocol(data.subjectProtocol) ? normalizeAtSubject(data.subjectCanonicalId) : '';
         if (isDid(subject)) data.subjectDid = subject;
       }
@@ -3019,6 +3029,44 @@ module.exports = {
         }
       }
       return { created, deleted, rewritten, totalAfterSync: byDid.size + created - deleted };
+    },
+
+    /**
+     * The handle-named mutes to look up in this call: at most ATPROTO_MUTE_RESOLVE_LIMIT, those never tried first,
+     * then the ones tried longest ago. Without this, the same unresolvable handles (gone, or failing lookups) would
+     * take the whole budget on every call and a later handle would never be looked up. Kept per process.
+     */
+    muteEntriesToResolve(webId, entries) {
+      const attempts = this.muteResolveAttempts();
+      const pending = entries
+        .filter(entry => !atprotoEntryDid(entry))
+        .map((entry, index) => ({ entry, index, last: attempts.get(this.muteResolveKey(webId, entry))?.at ?? -1 }));
+      pending.sort((a, b) => a.last - b.last || a.index - b.index);
+      return new Set(pending.slice(0, ATPROTO_MUTE_RESOLVE_LIMIT).map(item => item.entry));
+    },
+
+    /** Remember when a handle-named mute was looked up and how it went (a bounded, oldest-first map). */
+    noteMuteResolution(webId, entry, status) {
+      const attempts = this.muteResolveAttempts();
+      const key = this.muteResolveKey(webId, entry);
+      attempts.delete(key);
+      if (status === 'resolved') return;
+      attempts.set(key, { at: Date.now(), status });
+      while (attempts.size > ATPROTO_MUTE_RESOLVE_MEMORY) attempts.delete(attempts.keys().next().value);
+    },
+
+    /** True when the last lookup of this handle-named mute said it names no account. */
+    isKnownMissingMuteSubject(webId, entry) {
+      return this.muteResolveAttempts().get(this.muteResolveKey(webId, entry))?.status === 'not-found';
+    },
+
+    muteResolveAttempts() {
+      if (!this._muteResolveAttempts) this._muteResolveAttempts = new Map();
+      return this._muteResolveAttempts;
+    },
+
+    muteResolveKey(webId, entry) {
+      return `${webId}\n${normalizeAtSubject(entry?.subjectCanonicalId)}`;
     },
 
     /**

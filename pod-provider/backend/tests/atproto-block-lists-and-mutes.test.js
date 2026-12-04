@@ -294,6 +294,86 @@ describe('ATProto mutes are the private Settings mutes', () => {
     });
   });
 
+  test('unresolvable handles cannot starve a later handle: lookups rotate across calls', async () => {
+    const ghosts = Array.from({ length: 20 }, (_, i) => ({
+      type: 'apods:Mute',
+      subjectCanonicalId: `ghost${i}.example.com`,
+      subjectProtocol: 'atproto'
+    }));
+    const { pod, service, ctx } = createPod({
+      containers: {
+        mutes: [
+          ...ghosts,
+          { type: 'apods:Mute', subjectCanonicalId: 'mallory.example.com', subjectProtocol: 'atproto' }
+        ]
+      },
+      answers: {
+        'atproto.block-enforcement.describeSubject': ({ subject }) => {
+          if (subject === 'mallory.example.com') return { did: MALLORY_DID };
+          throw Object.assign(new Error('gone'), { code: 'SubjectNotFound', status: 404 });
+        }
+      }
+    });
+    ctx.params = { webId: ALICE };
+    // First call: the 20 never-tried ghosts take the budget.
+    expect(await userSettings.actions.listAtprotoMuteDids.handler.call(service, ctx)).toEqual({ dids: [] });
+    // Next call: the never-tried handle goes first.
+    expect(await userSettings.actions.listAtprotoMuteDids.handler.call(service, ctx)).toEqual({
+      dids: [MALLORY_DID]
+    });
+    expect(pod.containers.mutes.at(-1).subjectDid).toBe(MALLORY_DID);
+  });
+
+  test('unmute is not held back forever by handles that name no account', async () => {
+    const ghosts = Array.from({ length: 20 }, (_, i) => ({
+      type: 'apods:Mute',
+      subjectCanonicalId: `ghost${i}.example.com`,
+      subjectProtocol: 'atproto'
+    }));
+    const { pod, service, ctx } = createPod({
+      containers: {
+        mutes: [
+          ...ghosts,
+          { type: 'apods:Mute', subjectCanonicalId: 'mallory.example.com', subjectProtocol: 'atproto' }
+        ]
+      },
+      answers: {
+        'atproto.block-enforcement.describeSubject': ({ subject }) => {
+          if (subject === 'mallory.example.com') return { did: MALLORY_DID };
+          throw Object.assign(new Error('gone'), { code: 'SubjectNotFound', status: 404 });
+        }
+      }
+    });
+    const remove = () => {
+      ctx.params = { webId: ALICE, did: MALLORY_DID };
+      return userSettings.actions.removeAtprotoMute.handler.call(service, ctx);
+    };
+    // The first call can't reach the 21st handle yet: retryable, nothing removed.
+    await expect(remove()).rejects.toMatchObject({ code: 503, type: 'ATPROTO_MUTE_UNRESOLVED' });
+    // The retry looks it up (the ghosts are known to name no account) and removes the mute.
+    expect(await remove()).toEqual({ deleted: 1 });
+    expect(pod.containers.mutes.some(e => e.subjectCanonicalId === 'mallory.example.com')).toBe(false);
+  });
+
+  test('creating a mute never keeps a subjectDid from the request', async () => {
+    const { pod, service, ctx } = createPod();
+    const create = userSettings.actions.create.handler || userSettings.actions.create;
+    ctx.params = {
+      container: 'mutes',
+      data: { subjectCanonicalId: 'did:plc:intended', subjectProtocol: 'atproto', subjectDid: 'did:plc:other' }
+    };
+    await create.call(service, ctx);
+    ctx.params = {
+      container: 'mutes',
+      data: { subjectCanonicalId: 'zed.example.com', subjectProtocol: 'atproto', subjectDid: 'did:plc:other' }
+    };
+    await create.call(service, ctx);
+    expect(pod.containers.mutes.map(e => [e.subjectCanonicalId, e.subjectDid])).toEqual([
+      ['did:plc:intended', 'did:plc:intended'],
+      ['zed.example.com', undefined]
+    ]);
+  });
+
   test('changing the subject of a mute drops the DID resolved for the old one; a request never sets subjectDid', async () => {
     const { pod, service, ctx } = createPod({
       containers: {

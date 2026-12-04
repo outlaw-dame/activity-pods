@@ -409,13 +409,13 @@ export function createReferenceMstWriter({
       if(typeof storage?.put!=='function' || typeof storage?.read!=='function'){
         fail('REFERENCE_MST_POD_BLOCK_STORE_INVALID');
       }
-      async function verifyStoredBlock(blockCid){
+      const verifyStoredBlock=async blockCid=>{
         const bytes=await storage.read(blockCid);
         if(!(bytes instanceof Uint8Array) || bytes.byteLength<1 ||
            bytes.byteLength>MAX_BLOCK_BYTES || !(await cid(bytes)).equals(checkedCid(blockCid))){
           fail('REFERENCE_MST_POD_BLOCK_UNVERIFIED');
         }
-      }
+      };
       // An unseeded Pod may not start from a PostgreSQL-only head.
       await verifyStoredBlock(prior.commitCid);
       await verifyStoredBlock(prior.rootCid);

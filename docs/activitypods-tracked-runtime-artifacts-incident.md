@@ -57,6 +57,14 @@ Do not publish their values in issues, CI, documentation or logs.
   dependencies. It audits tracked INDEX paths, permits local untracked files,
   checks the test-only fixture's strict key allowlist, and rejects populated
   credential fields in the example.
+- No internal token has a built-in default any more. The formerly committed
+  `SIDECAR_TOKEN` and `SIGNING_API_TOKEN` values, and the old
+  `ACTIVITYPODS_TOKEN` default that scripts and the signing service carried,
+  are retired: `lib/internal-bearer-token.js` keeps only their SHA-256
+  fingerprints, every backend node (and the sidecar) refuses to start with
+  one, and `tests/internal-bearer-token.test.js` fails CI if any of them
+  reappears in the source. The signing API refuses every request when no
+  token is configured and compares tokens in constant time.
 - The security cleanup does not disable any auth checks, change signer
   delegation, open signup, or qualify an independent immutable witness.
 

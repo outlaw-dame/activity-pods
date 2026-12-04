@@ -38,8 +38,8 @@ main() {
 
   : "${ACTIVITYPODS_URL:=http://localhost:3000}"
   ACTIVITYPODS_URL=$(printf '%s' "$ACTIVITYPODS_URL" | sed 's#/*$##')
-  : "${ACTIVITYPODS_TOKEN:=test-atproto-signing-token-local}"
-  : "${SIDECAR_TOKEN:=sidecar-local-token}"
+  ensure_local_secret ACTIVITYPODS_TOKEN "$FEDIFY_ROOT/.env.local"
+  ensure_local_secret SIDECAR_TOKEN "$FEDIFY_ROOT/.env.local"
   : "${REDPANDA_BROKERS:=localhost:19092}"
   : "${MEDIA_PIPELINE_PORT:=8090}"
   : "${MEDIA_PIPELINE_HOST:=0.0.0.0}"

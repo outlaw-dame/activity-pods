@@ -1,4 +1,5 @@
 const { MoleculerError } = require('moleculer').Errors;
+const { internalTokenMatches } = require('../../lib/internal-bearer-token');
 const { sanitizeErrorMessage, parseBoolean } = require('../../utils/oauth-security.mts');
 const CONFIG = require('../../config/config');
 const crypto = require('crypto');
@@ -558,7 +559,7 @@ module.exports = {
         throw new MoleculerError('Missing bearer token', 401, 'AUTH_FAILED');
       }
       const token = String(header).slice(7);
-      if (!this.settings.auth.internalBearerToken || token !== this.settings.auth.internalBearerToken) {
+      if (!internalTokenMatches(token, this.settings.auth.internalBearerToken)) {
         throw new MoleculerError('Invalid bearer token', 403, 'AUTH_FAILED');
       }
     },

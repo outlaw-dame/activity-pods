@@ -2,6 +2,7 @@ const { WebAclMiddleware, CacherMiddleware } = require('@semapps/webacl');
 const { ObjectsWatcherMiddleware } = require('@semapps/sync');
 const AccountEnrollmentMiddleware = require('./middlewares/account-enrollment');
 const AppControlMiddleware = require('./middlewares/app-control');
+const LdpWritePermissionsMiddleware = require('./middlewares/ldp-write-permissions');
 const RemoteFetchRouterMiddleware = require('./middlewares/remote-fetch-router');
 const SanitizeStatusMessageMiddleware = require('./middlewares/sanitize-status-message');
 const UndoOwnershipMiddleware = require('./middlewares/undo-ownership');
@@ -39,6 +40,13 @@ const {
   INDEXED_PREFIX_SUFFIX
 } = require('./lib/indexed-redis-cacher');
 const CONFIG = require('./config/config');
+const { assertUsableInternalTokens } = require('./lib/internal-bearer-token');
+
+// Every node refuses to start while any internal token variable holds a value
+// that was once published in this repository (see
+// docs/activitypods-tracked-runtime-artifacts-incident.md). This runs after
+// .env files are loaded, so it covers them too.
+assertUsableInternalTokens({ production: false });
 const errorHandler = require('./config/errorHandler');
 const { GROUP_POD_CELL, MODE_DISTRIBUTED, createMoleculerFabricConfig } = require('./config/moleculer-fabric');
 
@@ -147,6 +155,9 @@ function createPodCellMiddlewares() {
     SearchConsentMiddleware(),
     TrustEvaluatorMiddleware(),
     AppControlMiddleware({ baseUrl: CONFIG.BASE_URL }),
+    // WebACL write checks for LDP PUT/PATCH/DELETE/POST over HTTP (SemApps 1.3.6 left them to Fuseki secure datasets,
+    // which our plain Pod datasets never use). Off switch: APODS_LDP_WRITE_CHECKS=false.
+    LdpWritePermissionsMiddleware(),
     // Remote reads through the sidecar per POD_REMOTE_FETCH (direct by default).
     RemoteFetchRouterMiddleware({ baseUrl: CONFIG.BASE_URL }),
     // Last, so it wraps outermost: an activity from a blocked actor is dropped before any other inbox

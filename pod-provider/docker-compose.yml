@@ -32,10 +32,21 @@ services:
     # (docker/fuseki/compact-on-start.sh). TDB2 never reuses blocks, so each small write grows a Pod by
     # ~180 KB until compaction; Fuseki 3.17 can only free the old data when its JVM is not running.
     entrypoint: ['/fuseki-maintenance/entrypoint-with-compaction.sh']
-    command: ['/jena-fuseki/fuseki-server']
+    # 32 KB response buffer (fuseki/jetty-small-output-buffer.xml). Fuseki 3.17's default allocates a fresh
+    # 5 MB off-heap buffer for every SELECT/ASK response, freed only by a garbage collection (measured:
+    # ~300 MB left after 10,000 queries, 47 full GCs; with 32 KB: 7 MB, no full GCs, 33% faster).
+    command: ['/jena-fuseki/fuseki-server', '--jetty-config=/fuseki-jetty/jetty-small-output-buffer.xml']
     volumes:
       - ./data/fuseki:/fuseki:z
       - ./docker/fuseki:/fuseki-maintenance:ro,z
+      - ./fuseki/jetty-small-output-buffer.xml:/fuseki-jetty/jetty-small-output-buffer.xml:ro,z
+    # Every Pod dataset keeps 43 files open while Fuseki runs, and Fuseki opens all of them at start
+    # (measured). Without an explicit limit the host's Docker default applies (as low as 1,024 soft on
+    # containerd 2.x); a 20,000 limit stopped Fuseki at about 465 Pods. 1,048,576 covers ~24,000 Pods.
+    ulimits:
+      nofile:
+        soft: ${FUSEKI_NOFILE:-1048576}
+        hard: ${FUSEKI_NOFILE:-1048576}
     # Expose only on the local Docker host. Other services reach Fuseki via
     # the internal compose network; none should publish admin SPARQL publicly.
     ports:

@@ -8,6 +8,7 @@ const WRAPPER_SOURCE = fs.readFileSync(
   path.join(__dirname, '../../docker/fuseki/entrypoint-with-compaction.sh'),
   'utf8'
 );
+const JETTY_SOURCE = fs.readFileSync(path.join(__dirname, '../../fuseki/jetty-small-output-buffer.xml'), 'utf8');
 const BOOTSTRAP_SOURCE = fs.readFileSync(path.join(__dirname, '../../scripts/fuseki-bootstrap.sh'), 'utf8');
 
 describe('Fuseki runtime scalability contract', () => {
@@ -33,7 +34,7 @@ describe('Fuseki runtime scalability contract', () => {
 
   test('compacts grown TDB2 datasets before Fuseki starts, on by default with an off switch', () => {
     expect(COMPOSE_SOURCE).toContain("entrypoint: ['/fuseki-maintenance/entrypoint-with-compaction.sh']");
-    expect(COMPOSE_SOURCE).toContain("command: ['/jena-fuseki/fuseki-server']");
+    expect(COMPOSE_SOURCE).toContain("command: ['/jena-fuseki/fuseki-server'");
     expect(COMPOSE_SOURCE).toContain('./docker/fuseki:/fuseki-maintenance:ro');
     expect(COMPOSE_SOURCE).toContain("FUSEKI_COMPACT_ON_START: '${FUSEKI_COMPACT_ON_START:-true}'");
   });
@@ -55,5 +56,24 @@ describe('Fuseki runtime scalability contract', () => {
     expect(COMPACT_SOURCE).toContain('[ "${before}" = "${after}" ] && [ -d "${db}/${new}" ]');
     expect(COMPACT_SOURCE).toContain('removing partial generation');
     expect(COMPACT_SOURCE).toContain('rm -rf -- "${db:?}/${g}"');
+  });
+
+  test('serves responses through a 32 KB Jetty buffer instead of a fresh 5 MB off-heap buffer per query', () => {
+    expect(COMPOSE_SOURCE).toContain(
+      "command: ['/jena-fuseki/fuseki-server', '--jetty-config=/fuseki-jetty/jetty-small-output-buffer.xml']"
+    );
+    expect(COMPOSE_SOURCE).toContain(
+      './fuseki/jetty-small-output-buffer.xml:/fuseki-jetty/jetty-small-output-buffer.xml:ro'
+    );
+    expect(JETTY_SOURCE).toContain('<Set name="outputBufferSize">32768</Set>');
+    // What fuseki-server sets itself without a Jetty file, kept.
+    expect(JETTY_SOURCE).toContain('<Set name="requestHeaderSize">524288</Set>');
+    expect(JETTY_SOURCE).toContain('<Property name="jetty.port" default="3030" />');
+  });
+
+  test('sets an explicit open-file limit, since every Pod dataset keeps 43 files open', () => {
+    expect(COMPOSE_SOURCE).toMatch(
+      /ulimits:\s+nofile:\s+soft: \$\{FUSEKI_NOFILE:-1048576\}\s+hard: \$\{FUSEKI_NOFILE:-1048576\}/
+    );
   });
 });

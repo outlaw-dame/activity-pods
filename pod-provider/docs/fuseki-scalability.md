@@ -16,6 +16,28 @@ FUSEKI_JVM_ARGS='-Xmx2g' docker compose up -d fuseki
 
 Do not automatically allocate all host memory to the Java heap. TDB2 depends heavily on operating-system file cache for its indexes, so excessive heap can compete with storage cache. Tune from observed JVM, request-latency, disk, and host-memory data.
 
+## Query response buffer (off-heap memory)
+
+Fuseki 3.17's own Jetty setup gives every response a 5 MB output buffer. Jetty only pools buffers up to 64 KB, so each SELECT or ASK allocates a fresh 5 MB direct (off-heap) buffer that only a garbage collection frees. SemApps sends every query as `POST application/sparql-query`, so this grows with query volume, not with Pods. On Java 8 the default direct-memory ceiling equals `-Xmx`, so up to about one heap's worth can pile up before a collection is forced. Upstream fixed it in Jena 6.3.0 (apache/jena#4084).
+
+Compose starts Fuseki with `--jetty-config=/fuseki-jetty/jetty-small-output-buffer.xml` (`fuseki/jetty-small-output-buffer.xml`): one connector on 3030 with a 32 KB output buffer, otherwise the same settings `fuseki-server` uses. Measured with 300 Pods, a 1.2 GB heap and 10,000 SemApps-style SELECTs:
+
+| Setting | Time | Full GCs | Off-heap left after |
+| --- | --- | --- | --- |
+| Built-in 5 MB buffer | 35.8 s | 47 | 312 MB |
+| `-XX:MaxDirectMemorySize=256m` alone | 50.2 s | 200 | 187 MB |
+| 32 KB buffer | 23.8 s | 0 | 7 MB |
+
+A direct-memory cap alone is not a fix: each time the cap is reached Java runs a full collection. It is fine as a backstop next to the 32 KB buffer. Never combine a cap with `-XX:+DisableExplicitGC`, which turns a reached cap into an `OutOfMemoryError`.
+
+With a 32 KB buffer, a response larger than 32 KB starts streaming before the query finishes, so a query that fails midway cannot change the status already sent. Pod responses are small. `scripts/fuseki-runtime-test.sh` checks that large responses arrive whole and bad queries still get HTTP 400.
+
+## Open files and memory maps
+
+Each TDB2 Pod dataset keeps 43 files open while Fuseki runs, and Fuseki 3.17 opens every configured dataset at start (measured). Compose sets `ulimits: nofile` to `FUSEKI_NOFILE` (default 1,048,576, enough for about 24,000 Pods). Without it the host's Docker default applies: containerd 2.x gives 1,024 soft. The Docker daemon must allow that hard limit; if a host allows less, set `FUSEKI_NOFILE` to its maximum.
+
+TDB2 also memory-maps its index files: about 9 maps per Pod that has been read since start (measured: 2,636 maps at 300 Pods). Linux's default `vm.max_map_count` is 65,530, so a host serving more than roughly 7,000 active Pods from one Fuseki needs it raised on the host (`sysctl vm.max_map_count=262144`). This is inferred from the per-Pod count, not tested at that scale.
+
 ## Health and observability
 
 Use Fuseki's low-cost `/$/ping` administrative endpoint for health rather than an application SPARQL query. Current Apache Fuseki also exposes request statistics at `/$/stats` and, in versions that support it, metrics at `/$/metrics`.

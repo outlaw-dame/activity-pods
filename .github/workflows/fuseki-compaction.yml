@@ -1,4 +1,4 @@
-name: Fuseki compaction at start
+name: Fuseki runtime and compaction at start
 
 # End-to-end test of pod-provider/docker/fuseki/compact-on-start.sh against the real Fuseki image:
 # grown Pod datasets are compacted before Fuseki starts, data stays identical, old generations are
@@ -10,6 +10,8 @@ on:
     paths:
       - 'pod-provider/docker/fuseki/**'
       - 'pod-provider/scripts/fuseki-compaction-test.sh'
+      - 'pod-provider/scripts/fuseki-runtime-test.sh'
+      - 'pod-provider/fuseki/**'
       - 'pod-provider/docker-compose.yml'
       - '.github/workflows/fuseki-compaction.yml'
   workflow_dispatch:
@@ -49,3 +51,21 @@ jobs:
       - name: Fuseki log on failure
         if: failure()
         run: docker logs --tail 200 fuseki-compaction-test || true
+
+  runtime:
+    # Production docker-compose.yml Fuseki: open-file limit, 32 KB Jetty buffer, no per-query off-heap
+    # buffers, large responses intact. CONTROL=1 also measures Fuseki's built-in 5 MB buffer for comparison.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: pod-provider
+    steps:
+      - uses: actions/checkout@v4
+      - name: Pull Fuseki image
+        run: docker pull -q semapps/jena-fuseki-webacl
+      - name: Runtime test and measurement
+        run: CONTROL=1 QUERIES=300 bash scripts/fuseki-runtime-test.sh
+      - name: Fuseki log on failure
+        if: failure()
+        run: docker logs --tail 200 fuseki || true

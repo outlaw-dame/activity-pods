@@ -227,10 +227,12 @@ module.exports = {
 
   created() {
     // Refuse to start with a formerly published token, and in production with
-    // a missing or short one. Elsewhere a missing token leaves the signing API
+    // a missing or short ACTIVITYPODS_TOKEN. Elsewhere a missing token leaves the signing API
     // refusing every request.
     assertUsableInternalTokens({ names: INTERNAL_TOKEN_ENV_NAMES, production: false });
-    assertUsableInternalTokens({ names: SIGNING_TOKEN_ENV_NAMES });
+    // Production needs ACTIVITYPODS_TOKEN itself: the PLC builder, account
+    // provisioning and the other internal callers read only that variable.
+    assertUsableInternalTokens({ names: ['ACTIVITYPODS_TOKEN'] });
     if (!this.settings.auth.bearerToken) {
       this.logger.warn('[Signing] ACTIVITYPODS_TOKEN is not set: the internal signing API will refuse every request');
     }

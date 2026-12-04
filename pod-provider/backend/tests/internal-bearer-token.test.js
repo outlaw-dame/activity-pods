@@ -38,6 +38,17 @@ describe('internal bearer token helper', () => {
     expect(internalTokenMatches(undefined, token)).toBe(false);
   });
 
+  test('ignores surrounding whitespace on both sides', () => {
+    const token = freshToken();
+    expect(internalTokenMatches(`${token}\n`, token)).toBe(true);
+    expect(internalTokenMatches(token, `  ${token}\n`)).toBe(true);
+    expect(internalTokenMatches('   ', '   ')).toBe(false);
+  });
+
+  test('the old sidecar dev default is retired too', () => {
+    expect(isRetiredInternalToken(['local', 'dev', 'token'].join('-'))).toBe(true);
+  });
+
   test('a retired configured token matches nothing', () => {
     withRetiredHash(retired => {
       expect(isRetiredInternalToken(retired)).toBe(true);
@@ -119,49 +130,63 @@ describe('signing service bearer auth', () => {
     expect(authWith(service, `Bearer ${token}`)).not.toThrow();
   });
 
+  test('refuses to start in production with only SIDECAR_TOKEN set', () => {
+    const { schema, service } = loadSigningService({ NODE_ENV: 'production', SIDECAR_TOKEN: freshToken() });
+    expect(() => schema.created.call(service)).toThrow('ACTIVITYPODS_TOKEN');
+  });
+
+  test('starts in production with a 32+ byte ACTIVITYPODS_TOKEN', () => {
+    const { schema, service } = loadSigningService({ NODE_ENV: 'production', ACTIVITYPODS_TOKEN: freshToken() });
+    expect(() => schema.created.call(service)).not.toThrow();
+  });
+
   test('refuses to start in production without a token', () => {
     const { schema, service } = loadSigningService({ NODE_ENV: 'production' });
     expect(() => schema.created.call(service)).toThrow('ACTIVITYPODS_TOKEN');
   });
 });
 
-describe('no copy of a retired token is left in the source', () => {
-  // Scans the backend and repository scripts for any string whose SHA-256 is
-  // a retired fingerprint, so a reintroduced literal fails CI.
+describe('no copy of a retired token is left in the repository', () => {
+  // Scans every tracked file in the repository for any string whose SHA-256
+  // is a retired fingerprint, so a reintroduced literal fails CI. Untracked
+  // files (for example an old local .env) are deliberately not read.
   const fs = require('fs');
-  const { isRetiredInternalToken: isRetired } = require('../lib/internal-bearer-token');
-  const roots = [path.join(__dirname, '..'), path.join(__dirname, '..', '..', '..', 'scripts')];
-  const skipDirs = new Set(['node_modules', '.git', 'data', 'dist', 'build', 'coverage', 'logs']);
-  const exts = new Set(['.js', '.cjs', '.mjs', '.ts', '.sh', '.md', '.json', '.yml', '.yaml', '.env', '.example']);
+  const { execFileSync } = require('child_process');
+  const repoRoot = path.join(__dirname, '..', '..', '..');
 
-  function* walk(dir) {
-    let entries;
+  function trackedFiles() {
     try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
+      return execFileSync('git', ['ls-files', '-z'], { cwd: repoRoot, maxBuffer: 64 * 1024 * 1024 })
+        .toString('utf8')
+        .split('\0')
+        .filter(Boolean);
     } catch {
-      return;
-    }
-    for (const entry of entries) {
-      if (entry.isDirectory()) {
-        if (!skipDirs.has(entry.name)) yield* walk(path.join(dir, entry.name));
-      } else if (exts.has(path.extname(entry.name)) || entry.name.startsWith('.env')) {
-        yield path.join(dir, entry.name);
-      }
+      return null;
     }
   }
 
-  test('no retired token literal appears in tracked source', () => {
+  test('no retired token literal appears in any tracked file', () => {
+    const files = trackedFiles();
+    if (files === null) {
+      // No git checkout (e.g. inside an image build): nothing to scan.
+      return;
+    }
+    expect(files.length).toBeGreaterThan(100);
     const offenders = [];
-    for (const root of roots) {
-      for (const file of walk(root)) {
-        const text = fs.readFileSync(file, 'utf8');
-        if (text.length > 2_000_000) continue;
-        for (const run of text.match(/[A-Za-z0-9_-]{8,128}/g) || []) {
-          const candidate = run.replace(/^-+|-+$/g, '');
-          if (isRetired(candidate)) {
-            offenders.push(path.relative(path.join(__dirname, '..', '..', '..'), file));
-            break;
-          }
+    for (const rel of files) {
+      const full = path.join(repoRoot, rel);
+      let stat;
+      try {
+        stat = fs.lstatSync(full);
+      } catch {
+        continue;
+      }
+      if (!stat.isFile() || stat.size > 2_000_000) continue;
+      const text = fs.readFileSync(full).toString('latin1');
+      for (const run of text.match(/[A-Za-z0-9_-]{8,128}/g) || []) {
+        if (isRetiredInternalToken(run.replace(/^-+|-+$/g, ''))) {
+          offenders.push(rel);
+          break;
         }
       }
     }

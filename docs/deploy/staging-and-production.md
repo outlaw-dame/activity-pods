@@ -102,7 +102,13 @@ Startup checks, on by default with no off switch:
   set a new value (`openssl rand -hex 32`) on the backend and the sidecar
   together.
 - With `NODE_ENV=production` the backend refuses to start unless
-  `ACTIVITYPODS_TOKEN` (or `SIDECAR_TOKEN`) is set and at least 32 bytes.
+  `ACTIVITYPODS_TOKEN` itself is set and at least 32 bytes (the PLC builder
+  and account provisioning read only that variable).
+- Before rotating `ACTIVITYPODS_TOKEN`, make sure `OAUTH_SESSION_SECRET` and
+  `ATPROTO_SYNC_SECRET_KEY` are set to their own values. When either is unset
+  the backend falls back to `ACTIVITYPODS_TOKEN`, so rotating it would also
+  sign everyone out of OAuth sessions and change the key the ATProto sync
+  settings are encrypted with.
 - There is no built-in token. Outside production, a backend without one
   starts, but its internal signing API refuses every request.
 

@@ -5,11 +5,32 @@ const path = require('path');
 const { ServiceBroker } = require('moleculer');
 const patch = require('../scripts/patch-semapps-ldp-tag-before-created-event');
 
+// @semapps/ldp 1.3.6 ships compiled ESM under dist/; jest's CommonJS loader cannot require it, so
+// the runtime test evaluates the (patched in memory) installed source of the mixin itself.
 const ROOT = path.dirname(require.resolve('@semapps/ldp/package.json'));
-const CREATE = path.join(ROOT, 'services', 'resource', 'actions', 'create.js');
-const TAGGER = path.join(ROOT, 'mixins', 'document-tagger.js');
+const CREATE = path.join(ROOT, 'dist', patch.CREATE_PATH);
+const TAGGER = path.join(ROOT, 'dist', patch.TAGGER_PATH);
 
+// Installed sources with our patch reverted (a no-op before postinstall), i.e. pristine upstream.
 const upstream = (file, before, after) => fs.readFileSync(file, 'utf8').replace(after, () => before);
+
+// Turns the patched ESM DocumentTaggerMixin into a plain object; its two imports are stubbed.
+function loadPatchedTagger() {
+  const source = patch.patchTagger(upstream(TAGGER, patch.HANDLER_BEFORE, patch.HANDLER_AFTER)).source;
+  const imports = [
+    "import { dc } from '@semapps/ontologies';\n",
+    'import { getDatasetFromUri } from "../utils.js";\n'
+  ];
+  let body = source;
+  for (const line of imports) {
+    expect(body.split(line)).toHaveLength(2);
+    body = body.replace(line, '');
+  }
+  expect(body.split('export default Schema;')).toHaveLength(2);
+  body = body.replace('export default Schema;', 'return Schema;');
+  // eslint-disable-next-line no-new-func
+  return new Function('dc', 'getDatasetFromUri', body)({ prefix: 'dc' }, uri => uri);
+}
 
 describe('tag resources before ldp.resource.created', () => {
   afterEach(() => {
@@ -25,8 +46,11 @@ describe('tag resources before ldp.resource.created', () => {
       expect(source).not.toContain(patch.MARKER);
       const once = fn(source);
       expect(once.changed).toBe(true);
+      expect(once.source).toContain(after);
       expect(fn(once.source).changed).toBe(false);
       expect(() => fn(source.replace(before, ''))).toThrow(/refusing patch/u);
+      expect(() => fn(`${once.source}\n// ${patch.MARKER}\n`)).toThrow(/drifted/u);
+      expect(() => fn(once.source.replace(after, `${after}\n${before}`))).toThrow(/drifted/u);
     }
   });
 
@@ -36,7 +60,7 @@ describe('tag resources before ldp.resource.created', () => {
     const order = [];
     const tagged = [];
     const broker = new ServiceBroker({ logger: false });
-    const tagger = require(TAGGER); // eslint-disable-line global-require
+    const tagger = loadPatchedTagger();
     broker.createService({ name: 'ontologies', actions: { register() {} } });
     broker.createService({
       name: 'ldp',
@@ -54,7 +78,7 @@ describe('tag resources before ldp.resource.created', () => {
       name: 'listener',
       events: { 'ldp.resource.created': ctx => order.push(`event:${ctx.params.apdmTagged === true}`) }
     });
-    const create = require(CREATE); // eslint-disable-line global-require
+    const patchedCreate = patch.patchCreate(upstream(CREATE, patch.CREATE_BEFORE, patch.CREATE_AFTER)).source;
     broker.createService({
       name: 'ldp.resource',
       actions: {
@@ -65,8 +89,7 @@ describe('tag resources before ldp.resource.created', () => {
             const newData = { type: 'Note' };
             const webId = 'https://pod.example/alice';
             const returnValues = { resourceUri, newData, webId, dataset: ctx.meta.dataset };
-            const tail = create.handler.toString();
-            expect(tail).toContain(patch.MARKER);
+            expect(patchedCreate).toContain(patch.CREATE_AFTER);
             // eslint-disable-next-line no-new-func
             const runTail = new Function(
               'ctx',
@@ -113,5 +136,12 @@ describe('tag resources before ldp.resource.created', () => {
     expect(order[0]).toBe('tag');
     expect(order).toContain('event:false');
     expect(order.filter(step => step === 'tag')).toHaveLength(2);
+  });
+
+  test('postinstall applied patch to installed version-locked SemApps LDP', () => {
+    const results = patch.applyPatch();
+    expect(results.map(result => result.changed)).toEqual([false, false]);
+    expect(fs.readFileSync(CREATE, 'utf8')).toContain(patch.CREATE_AFTER);
+    expect(fs.readFileSync(TAGGER, 'utf8')).toContain(patch.HANDLER_AFTER);
   });
 });

@@ -27,7 +27,7 @@ const {
   FULL_MODE_URI,
   FULL_ACCESSTO_URI,
   ACL_NS
-} = require('@semapps/webacl/utils');
+} = require('@semapps/webacl');
 
 const ENV = 'APDM_COMBINED_LOCAL_WRITE';
 const AS_ITEMS = 'https://www.w3.org/ns/activitystreams#items';

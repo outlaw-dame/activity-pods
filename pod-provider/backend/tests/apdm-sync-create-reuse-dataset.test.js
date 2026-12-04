@@ -1,36 +1,13 @@
 'use strict';
 
-const fs = require('fs');
-const path = require('path');
-const Module = require('module');
+jest.mock('@semapps/crypto', () => ({ credentialsContext: [] }));
 
-const { patchSynchronizer, MARKER, ENV, BEFORE, AFTER } = require('../scripts/patch-semapps-sync-create-reuse-dataset');
-const combined = require('../scripts/patch-semapps-activitypub-combined-local-write');
-
-const FILE = path.join(path.dirname(require.resolve('@semapps/sync/package.json')), 'services', 'synchronizer.js');
+const { patchSynchronizer, MARKER, ENV, AFTER_HEAD, AFTER_TAIL } = require('../scripts/patch-semapps-sync-create-reuse-dataset');
+const { assertModuleSyntax } = require('../scripts/lib/semapps-dist-patch');
+const { pristine, patchedChain, loadPatchedModule } = require('./support/apdm-semapps-1.3.6');
 
 function loadPatched() {
-  let source = fs.readFileSync(FILE, 'utf8');
-  if (!source.includes(MARKER)) source = patchSynchronizer(source).source;
-  const realRequire = Module.createRequire(FILE);
-  // @semapps/activitypub pulls ESM-only crypto libraries; the handler only needs these constants.
-  const stubbedRequire = id =>
-    id === '@semapps/activitypub'
-      ? {
-          ACTIVITY_TYPES: { CREATE: 'Create', UPDATE: 'Update', DELETE: 'Delete' },
-          OBJECT_TYPES: {},
-          ActivitiesHandlerMixin: {}
-        }
-      : realRequire(id);
-  const localModule = { exports: {} };
-  // eslint-disable-next-line no-new-func
-  new Function('require', 'module', 'exports', 'process', source)(
-    stubbedRequire,
-    localModule,
-    localModule.exports,
-    process
-  );
-  return localModule.exports;
+  return loadPatchedModule('synchronizer', patchedChain({ until: 'syncReuse' }).synchronizer);
 }
 
 const SENDER = 'https://pod.example/alice';
@@ -53,12 +30,14 @@ function run(schema, meta, { accountExists = true } = {}) {
   };
   service.isValid = schema.methods.isValid.bind(service);
   service.isLocal = schema.methods.isLocal.bind(service);
+  service.replicatePublicVisibility = schema.methods.replicatePublicVisibility.bind(service);
   const ctx = {
     meta,
-    call: async (name, params) => {
-      ctxCalls.push({ name, params });
+    call: async (name, params, options) => {
+      ctxCalls.push({ name, params, options });
       if (name === 'ldp.remote.store') return { ...NOTE };
       if (name === 'type-registrations.findContainersUris') return ['https://pod.example/bob/data/notes'];
+      if (name === 'activitypub.activity.isPublic') return true;
       return undefined;
     }
   };
@@ -67,7 +46,15 @@ function run(schema, meta, { accountExists = true } = {}) {
     .then(() => ({ brokerCalls, ctxCalls }));
 }
 
-describe('synchronizer Create dataset reuse patch', () => {
+const UPSTREAM_SEQUENCE = [
+  'ldp.remote.store',
+  'activitypub.activity.isPublic',
+  'webacl.resource.addRights',
+  'type-registrations.findContainersUris',
+  'ldp.container.attach'
+];
+
+describe('synchronizer Create dataset reuse patch (SemApps sync 1.3.6)', () => {
   let schema;
   beforeAll(() => {
     schema = loadPatched();
@@ -82,11 +69,7 @@ describe('synchronizer Create dataset reuse patch', () => {
     expect(brokerCalls.map(call => call.name)).toEqual(['auth.account.findByWebId']);
     const store = ctxCalls.find(call => call.name === 'ldp.remote.store');
     expect(store.params).not.toHaveProperty('dataset');
-    expect(ctxCalls.map(call => call.name)).toEqual([
-      'ldp.remote.store',
-      'type-registrations.findContainersUris',
-      'ldp.container.attach'
-    ]);
+    expect(ctxCalls.map(call => call.name)).toEqual(UPSTREAM_SEQUENCE);
   });
 
   test.each([undefined, 'true'])(
@@ -97,11 +80,9 @@ describe('synchronizer Create dataset reuse patch', () => {
       expect(brokerCalls).toEqual([]);
       const store = ctxCalls.find(call => call.name === 'ldp.remote.store');
       expect(store.params).toMatchObject({ dataset: 'bob', webId: RECIPIENT, mirrorGraph: false });
-      expect(ctxCalls.map(call => call.name)).toEqual([
-        'ldp.remote.store',
-        'type-registrations.findContainersUris',
-        'ldp.container.attach'
-      ]);
+      expect(ctxCalls.map(call => call.name)).toEqual(UPSTREAM_SEQUENCE);
+      // replicatePublicVisibility (upstream db91c60b) still runs, with the slug dataset.
+      expect(ctxCalls.find(call => call.name === 'webacl.resource.addRights').options.meta.dataset).toBe('bob');
     }
   );
 
@@ -115,22 +96,24 @@ describe('synchronizer Create dataset reuse patch', () => {
     expect(ctxCalls).toEqual([]);
   });
 
-  test('patch is exact, idempotent and refuses drift', () => {
-    // node_modules may already be patched by postinstall; recover the pinned upstream text.
-    // The combined local write patch edits inside this patch's text, so undo it first.
-    const source = fs
-      .readFileSync(FILE, 'utf8')
-      .replace(combined.SYNC_AFTER, () => combined.SYNC_BEFORE)
-      .replace(AFTER, () => BEFORE);
+  test('patch is exact, idempotent, valid ES module syntax and refuses drift', () => {
+    const source = pristine('synchronizer');
     expect(source).not.toContain(MARKER);
     const once = patchSynchronizer(source);
     expect(once.changed).toBe(true);
+    expect(() => assertModuleSyntax(once.source, 'test')).not.toThrow();
     expect(patchSynchronizer(once.source).changed).toBe(false);
+    // The combined local write patch inserts its block between the two pinned halves.
+    expect(patchSynchronizer(patchedChain().synchronizer).changed).toBe(false);
     expect(() =>
       patchSynchronizer(source.replace('mirrorGraph: this.settings.mirrorGraph,', 'mirrorGraph: true,'))
+    ).toThrow(/refusing patch/u);
+    expect(() =>
+      patchSynchronizer(source.replace('await this.replicatePublicVisibility(ctx, activity, resourceUri, recipientUri);', 'void 0;'))
     ).toThrow(/refusing patch/u);
     expect(() => patchSynchronizer(once.source.replace('apdmDatasetParam = apdmDataset', 'x = apdmDataset'))).toThrow(
       /drifted/u
     );
+    expect(() => patchSynchronizer(once.source.replace(AFTER_TAIL, `${AFTER_TAIL}\n${AFTER_HEAD}`))).toThrow(/drifted/u);
   });
 });

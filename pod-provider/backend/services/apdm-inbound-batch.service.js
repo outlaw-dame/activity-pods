@@ -55,7 +55,7 @@ async function boundedMap(items, limit, fn) {
 function objectIdToCurrent(activity) {
   // Same as @semapps/activitypub utils.objectIdToCurrent: keep the activity, with its object id as-is.
   // eslint-disable-next-line global-require
-  return require('@semapps/activitypub/utils').objectIdToCurrent(activity);
+  return require('@semapps/activitypub/dist/utils.js').objectIdToCurrent(activity);
 }
 
 // Moleculer merges a callee's ctx.meta back into the caller's, and SemApps' ldp.resource hook sets

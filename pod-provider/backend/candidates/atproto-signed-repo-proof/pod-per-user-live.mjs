@@ -248,6 +248,15 @@ async function verifyPodGenesis(ownerAdapter, owner, repoDid, evidence, otherEvi
   assert.equal(verified.rev, rev);
 }
 
+async function exerciseMultiRecord(evidence) {
+  const { exercisePodMultiRecord } = await import('./pod-multi-record-live.mjs');
+  return exercisePodMultiRecord({
+    accountId, did, evidence,
+    blocks: await adapter.openRepositoryBlocks({ accountId, did }),
+    otherBlocks: await bobAdapter.openRepositoryBlocks({ accountId: bob, did: bobDid })
+  });
+}
+
 async function verifyBothPodRepositories(evidence) {
   assert.notEqual(evidence.alice.commitCid, evidence.bob.commitCid);
   assert.equal(evidence.alice.rootCid, evidence.bob.rootCid, 'Empty MST bytes are identical across owners');
@@ -532,6 +541,9 @@ async function prepare() {
       bob: await stageSignedGenesis(bobAdapter, bob, bobDid)
     };
     await verifyBothPodRepositories(evidence);
+    if (process.env.ATPROTO_POD_MULTI_RECORD_DSN) {
+      evidence.multiRecord = await exerciseMultiRecord();
+    }
     // Preserve expected public keys and CIDs across test processes. No block
     // payloads or signing keys are copied out of the Pod datasets.
     await writeFile(reconstructionState, JSON.stringify(evidence), { flag: 'wx', mode: 0o600 });
@@ -561,6 +573,10 @@ async function verify() {
   if (reconstructionState) {
     const evidence = JSON.parse(await readFile(reconstructionState, 'utf8'));
     await verifyBothPodRepositories(evidence);
+    if (process.env.ATPROTO_POD_MULTI_RECORD_DSN) {
+      assert.ok(evidence.multiRecord, 'Multi-record setup evidence is required');
+      await exerciseMultiRecord(evidence.multiRecord);
+    }
     await http(host + '/$/datasets/bob', { method: 'DELETE' });
   }
   await http(host + '/$/datasets/alice', { method: 'DELETE' });

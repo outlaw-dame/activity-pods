@@ -2,6 +2,7 @@ const { WebAclMiddleware, CacherMiddleware } = require('@semapps/webacl');
 const { ObjectsWatcherMiddleware } = require('@semapps/sync');
 const AccountEnrollmentMiddleware = require('./middlewares/account-enrollment');
 const AppControlMiddleware = require('./middlewares/app-control');
+const RemoteFetchRouterMiddleware = require('./middlewares/remote-fetch-router');
 const SanitizeStatusMessageMiddleware = require('./middlewares/sanitize-status-message');
 const HashtagNormalizationMiddleware = require('./middlewares/hashtag-normalization');
 const TrustEvaluatorMiddleware = require('./middlewares/trust-evaluator');
@@ -143,7 +144,9 @@ function createPodCellMiddlewares() {
     RemoteMediaProxyMiddleware({ baseUrl: CONFIG.BASE_URL }),
     SearchConsentMiddleware(),
     TrustEvaluatorMiddleware(),
-    AppControlMiddleware({ baseUrl: CONFIG.BASE_URL })
+    AppControlMiddleware({ baseUrl: CONFIG.BASE_URL }),
+    // Remote reads through the sidecar per POD_REMOTE_FETCH (direct by default).
+    RemoteFetchRouterMiddleware({ baseUrl: CONFIG.BASE_URL })
   );
 
   // Keep APDM measurement entirely opt-in. Phase 8 is installed first so

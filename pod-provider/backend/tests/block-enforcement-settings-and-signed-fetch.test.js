@@ -332,6 +332,143 @@ describe('dashboard blocks list and the outbox', () => {
   });
 });
 
+describe('app endpoints (write:moderation) never federate a Block or its Undo', () => {
+  const APP = 'https://app.example/client';
+  const OWNER_BLOCK = {
+    id: ENTRY_URI,
+    type: 'apods:Block',
+    subjectCanonicalId: MALLORY,
+    subjectProtocol: 'ap',
+    subjectActorUri: MALLORY
+  };
+  const APP_BLOCK = { ...OWNER_BLOCK, enforcement: 'settings-only' };
+
+  function appService() {
+    return createService({
+      requireDelegatedModerationAccess: jest.fn().mockResolvedValue({ ownerWebId: ALICE, clientId: APP })
+    });
+  }
+
+  // An app's request: the endpoint's inner call runs the real update / remove action as the owner, the way
+  // Moleculer does it (meta merged into the child context).
+  function appCtx(service, { params, entry }) {
+    const ctx = {
+      meta: { webId: APP, impersonatedUser: ALICE },
+      params,
+      call: jest.fn(async (action, callParams, opts = {}) => {
+        if (action === 'user-settings-api.remove' || action === 'user-settings-api.update') {
+          const child = { ...ctx, meta: { ...ctx.meta, ...(opts.meta || {}) }, params: callParams };
+          const name = action === 'user-settings-api.remove' ? 'remove' : 'update';
+          return userSettings.actions[name].call(service, child);
+        }
+        if (action === 'ldp.resource.get') return entry;
+        if (action === 'ldp.resource.delete' || action === 'ldp.resource.put') return undefined;
+        if (action.startsWith('activitypub.block-enforcement.')) return { sent: true };
+        throw new Error(`unexpected call ${action}`);
+      })
+    };
+    return ctx;
+  }
+
+  function writes(ctx) {
+    return ctx.call.mock.calls.filter(([action]) => action === 'ldp.resource.delete' || action === 'ldp.resource.put');
+  }
+
+  test('an owner block given to the filters endpoint is refused, and no Undo is sent', async () => {
+    const service = appService();
+    const ctx = appCtx(service, { params: { resourceUri: ENTRY_URI }, entry: OWNER_BLOCK });
+
+    await expect(userSettings.actions.removeAppModerationFilter.call(service, ctx)).rejects.toMatchObject({
+      code: 403,
+      type: 'RESOURCE_TYPE_MISMATCH'
+    });
+    await service.flushBlockSyncs();
+    expect(writes(ctx)).toEqual([]);
+    expect(blockSyncCalls(ctx)).toEqual([]);
+  });
+
+  test('no app endpoint may remove or change a block, whoever made it', async () => {
+    const endpoints = [
+      'removeAppModerationFilter',
+      'removeAppModerationPreference',
+      'removeAppTrustSource',
+      'updateAppModerationFilter',
+      'updateAppModerationPreference',
+      'updateAppTrustSource'
+    ];
+    for (const entry of [OWNER_BLOCK, APP_BLOCK]) {
+      for (const endpoint of endpoints) {
+        const service = appService();
+        const ctx = appCtx(service, { params: { resourceUri: ENTRY_URI, data: { pattern: 'x' } }, entry });
+        // eslint-disable-next-line no-await-in-loop
+        await expect(userSettings.actions[endpoint].call(service, ctx)).rejects.toMatchObject({ code: 403 });
+        // eslint-disable-next-line no-await-in-loop
+        await service.flushBlockSyncs();
+        expect(writes(ctx)).toEqual([]);
+        expect(blockSyncCalls(ctx)).toEqual([]);
+      }
+    }
+  });
+
+  test('a filter is still removed through the filters endpoint', async () => {
+    const service = appService();
+    const ctx = appCtx(service, {
+      params: { resourceUri: ENTRY_URI },
+      entry: { id: ENTRY_URI, type: 'apods:Filter', pattern: 'spam' }
+    });
+    await expect(userSettings.actions.removeAppModerationFilter.call(service, ctx)).resolves.toEqual({
+      deleted: true
+    });
+    expect(writes(ctx)).toEqual([['ldp.resource.delete', { resourceUri: ENTRY_URI, webId: ALICE }, expect.anything()]]);
+  });
+
+  test('an app-made (settings-only) block removed on an app’s behalf is deleted and sends nothing', async () => {
+    const service = createService();
+    const ctx = createCtx({ params: { resourceUri: ENTRY_URI, delegatedContainer: 'blocks' }, entry: APP_BLOCK });
+    await expect(userSettings.actions.remove.call(service, ctx)).resolves.toEqual({ deleted: true });
+    await service.flushBlockSyncs();
+    expect(ctx.call).toHaveBeenCalledWith('ldp.resource.delete', expect.anything(), expect.anything());
+    expect(blockSyncCalls(ctx)).toEqual([]);
+  });
+
+  test('an owner block is never removed on an app’s behalf', async () => {
+    const service = createService();
+    const ctx = createCtx({ params: { resourceUri: ENTRY_URI, delegatedContainer: 'blocks' }, entry: OWNER_BLOCK });
+    await expect(userSettings.actions.remove.call(service, ctx)).rejects.toMatchObject({
+      code: 403,
+      type: 'BLOCK_NOT_APP_MANAGED'
+    });
+    await service.flushBlockSyncs();
+    expect(ctx.call).not.toHaveBeenCalledWith('ldp.resource.delete', expect.anything(), expect.anything());
+    expect(blockSyncCalls(ctx)).toEqual([]);
+  });
+
+  test('a type in the request does not make an app’s filter a block', async () => {
+    const service = appService();
+    const ctx = {
+      meta: { webId: APP, impersonatedUser: ALICE },
+      params: {
+        data: { pattern: 'x', type: 'apods:Block', subjectCanonicalId: MALLORY, subjectProtocol: 'ap', id: ENTRY_URI }
+      },
+      call: jest.fn(async (action, callParams, opts = {}) => {
+        if (action === 'user-settings-api.create') {
+          const child = { ...ctx, meta: { ...ctx.meta, ...(opts.meta || {}) }, params: callParams };
+          return userSettings.actions.create.call(service, child);
+        }
+        if (action === 'ldp.container.post') return ENTRY_URI;
+        if (action === 'ldp.resource.get') return {};
+        throw new Error(`unexpected call ${action}`);
+      })
+    };
+    await userSettings.actions.createAppModerationFilter.call(service, ctx);
+    await service.flushBlockSyncs();
+    const [, posted] = ctx.call.mock.calls.find(([action]) => action === 'ldp.container.post');
+    expect(posted.resource.type).toBe('apods:Filter');
+    expect(posted.resource).not.toHaveProperty('id');
+    expect(blockSyncCalls(ctx)).toEqual([]);
+  });
+});
+
 describe('API gateway: identities from an HTTP signature are marked', () => {
   const api = require('../services/api');
 

@@ -537,6 +537,59 @@ describe('activitypub.block-enforcement service', () => {
       );
     });
 
+    test('a Create given by id is checked like an embedded one, its Note fetched once, and cached', async () => {
+      const create = 'https://relay-source.example/activities/create-1';
+      const note = 'https://evil.example/notes/9';
+      const service = createService();
+      const { ctx } = createPod({
+        blocked: [MALLORY],
+        objects: {
+          [create]: { id: create, type: 'Create', actor: CAROL, object: note },
+          [note]: { id: note, type: 'Note', attributedTo: MALLORY }
+        }
+      });
+      ctx.params = { actorUri: CAROL, recipients: [ALICE], objectUri: create };
+      await expect(serviceDefinition.actions.filterRecipients.handler.call(service, ctx)).resolves.toEqual({
+        blocked: [ALICE]
+      });
+      await expect(serviceDefinition.actions.filterRecipients.handler.call(service, ctx)).resolves.toEqual({
+        blocked: [ALICE]
+      });
+      const fetched = ctx.call.mock.calls
+        .filter(([action]) => action === 'ldp.remote.get')
+        .map(([, params]) => params.resourceUri);
+      expect(fetched).toEqual([create, note]);
+    });
+
+    test('a Note given by id that cannot be fetched lets the activity through, and is asked again', async () => {
+      const create = 'https://relay-source.example/activities/create-2';
+      const service = createService();
+      const { ctx } = createPod({
+        blocked: [MALLORY],
+        objects: { [create]: { id: create, type: 'Create', actor: CAROL, object: 'https://evil.example/notes/gone' } }
+      });
+      ctx.params = { actorUri: CAROL, recipients: [ALICE], objectUri: create };
+      await expect(serviceDefinition.actions.filterRecipients.handler.call(service, ctx)).resolves.toEqual({
+        blocked: []
+      });
+      expect(service.cacheGet(`a:${create}`)).toBeUndefined();
+    });
+
+    test('only a Create or Update has its object fetched; a Like given by id does not', async () => {
+      const like = 'https://good.example/activities/like-1';
+      const service = createService();
+      const { ctx } = createPod({
+        blocked: [MALLORY],
+        objects: { [like]: { id: like, type: 'Like', actor: CAROL, object: 'https://evil.example/notes/9' } }
+      });
+      ctx.params = { actorUri: CAROL, recipients: [ALICE], objectUri: like };
+      await serviceDefinition.actions.filterRecipients.handler.call(service, ctx);
+      const fetched = ctx.call.mock.calls
+        .filter(([action]) => action === 'ldp.remote.get')
+        .map(([, params]) => params.resourceUri);
+      expect(fetched).toEqual([like]);
+    });
+
     test('an object that cannot be fetched lets the activity through', async () => {
       const service = createService();
       const { ctx } = createPod({ blocked: [MALLORY] });

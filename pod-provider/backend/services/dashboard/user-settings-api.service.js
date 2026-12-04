@@ -27,6 +27,9 @@ const IMMUTABLE_FIELDS_BY_CONTAINER = {
 // Block sent and no follow severed. See createAppModerationBlock.
 const BLOCK_ENFORCEMENT_SETTINGS_ONLY = 'settings-only';
 
+// Set by the server on create, never taken from the request data.
+const SERVER_SET_FIELDS = ['@context', '@id', 'id', 'type', '@type'];
+
 const CONTEXT = {
   apods: 'https://activitypods.org/ns/core#',
   dc: 'http://purl.org/dc/terms/',
@@ -1629,6 +1632,10 @@ module.exports = {
 
       if (validationError) throw new MoleculerError(validationError, 400, 'VALIDATION_ERROR');
 
+      // The container decides what the resource is: a type (or id) in the request would let an entry posted
+      // to one list (e.g. an app's filter) be stored as another (a block that federates when removed).
+      for (const field of SERVER_SET_FIELDS) delete data[field];
+
       if (c === 'blocks') {
         // Set by the server once the subject is resolved, never taken from the request.
         delete data.subjectActorUri;
@@ -1688,6 +1695,7 @@ module.exports = {
       if (!container) {
         throw new MoleculerError('Unknown resource type', 400, 'VALIDATION_ERROR');
       }
+      this.assertDelegatedTarget(existing, container, ctx.params.delegatedContainer);
 
       if (container === 'trust-sources' && this.isProviderActor(webId) && this.isDefaultBlueskyTrustSource(existing)) {
         throw new MoleculerError(
@@ -1736,6 +1744,8 @@ module.exports = {
         jsonContext: CONTEXT
       });
       const container = this.containerForResource(existing);
+      const { delegatedContainer } = ctx.params;
+      this.assertDelegatedTarget(existing, container, delegatedContainer);
       if (container === 'trust-sources' && this.isProviderActor(webId) && this.isDefaultBlueskyTrustSource(existing)) {
         throw new MoleculerError(
           'The default Bluesky moderation trust source is immutable and cannot be removed',
@@ -1747,7 +1757,10 @@ module.exports = {
       const dataset = getDatasetFromUri(webId);
       await ctx.call('ldp.resource.delete', { resourceUri, webId }, { meta: { dataset } });
 
-      if (container === 'blocks') this.scheduleBlockSync(ctx, webId, existing, 'unblock');
+      // An app's removal (only ever of an entry an app made: see assertDelegatedTarget) never sends an Undo.
+      if (container === 'blocks' && delegatedContainer === undefined) {
+        this.scheduleBlockSync(ctx, webId, existing, 'unblock');
+      }
 
       return { deleted: true };
     },
@@ -1864,7 +1877,8 @@ module.exports = {
         'user-settings-api.update',
         {
           resourceUri: ctx.params.resourceUri,
-          data: ctx.params.data || {}
+          data: ctx.params.data || {},
+          delegatedContainer: 'preferences'
         },
         {
           meta: {
@@ -1880,7 +1894,8 @@ module.exports = {
       return ctx.call(
         'user-settings-api.remove',
         {
-          resourceUri: ctx.params.resourceUri || ctx.meta?.$query?.resourceUri
+          resourceUri: ctx.params.resourceUri || ctx.meta?.$query?.resourceUri,
+          delegatedContainer: 'preferences'
         },
         {
           meta: {
@@ -1924,7 +1939,8 @@ module.exports = {
         'user-settings-api.update',
         {
           resourceUri: ctx.params.resourceUri,
-          data: ctx.params.data || {}
+          data: ctx.params.data || {},
+          delegatedContainer: 'trust-sources'
         },
         {
           meta: {
@@ -1940,7 +1956,8 @@ module.exports = {
       return ctx.call(
         'user-settings-api.remove',
         {
-          resourceUri: ctx.params.resourceUri || ctx.meta?.$query?.resourceUri
+          resourceUri: ctx.params.resourceUri || ctx.meta?.$query?.resourceUri,
+          delegatedContainer: 'trust-sources'
         },
         {
           meta: {
@@ -2030,7 +2047,8 @@ module.exports = {
         'user-settings-api.update',
         {
           resourceUri: ctx.params.resourceUri,
-          data: ctx.params.data || {}
+          data: ctx.params.data || {},
+          delegatedContainer: 'filters'
         },
         {
           meta: {
@@ -2046,7 +2064,8 @@ module.exports = {
       return ctx.call(
         'user-settings-api.remove',
         {
-          resourceUri: ctx.params.resourceUri || ctx.meta?.$query?.resourceUri
+          resourceUri: ctx.params.resourceUri || ctx.meta?.$query?.resourceUri,
+          delegatedContainer: 'filters'
         },
         {
           meta: {
@@ -2283,6 +2302,24 @@ module.exports = {
         if (removedUri && itemUri === removedUri) return false;
         return [...this.blockSubjectKeys(item)].some(key => keys.has(key));
       });
+    },
+
+    /**
+     * The app-facing endpoints (/apps/moderation/...) change one kind of entry each, and say which with
+     * delegatedContainer: the resource must be of that kind, so that a filters endpoint cannot remove or change
+     * a block, say. A blocks entry is open to them only when an app made it (enforcement "settings-only"), and
+     * removing it sends no Undo: write:moderation never federates a Block or its Undo. Without
+     * delegatedContainer (the owner's own /settings routes) nothing changes; with it, a caller can only narrow
+     * what the action may touch.
+     */
+    assertDelegatedTarget(existing, container, delegatedContainer) {
+      if (delegatedContainer === undefined) return;
+      if (!container || container !== delegatedContainer) {
+        throw new MoleculerError('This endpoint cannot change that resource', 403, 'RESOURCE_TYPE_MISMATCH');
+      }
+      if (container === 'blocks' && !this.isSettingsOnlyBlock(existing)) {
+        throw new MoleculerError('Only a block an app made can be changed by an app', 403, 'BLOCK_NOT_APP_MANAGED');
+      }
     },
 
     isSettingsOnlyBlock(entry) {

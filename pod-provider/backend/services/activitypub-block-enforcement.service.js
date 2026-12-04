@@ -29,10 +29,11 @@ const {
   boundedMap,
   errorMessage,
   hasType,
+  authorsOfObject: authorsCarriedBy,
   idOf,
-  idsOf,
   isEnabled,
   isHttpUri,
+  isObject,
   sameOrigin,
   sameUri,
   typesOf,
@@ -56,6 +57,8 @@ const DEFAULT_SUMMARY_MAX_ACTORS = 2000;
 const QUERY_BATCH_SIZE = 100;
 const DEFAULT_FILTER_CONCURRENCY = 8;
 const OBJECT_FETCH_TIMEOUT_MS = 8000;
+// Activities whose object, given by id, is fetched too when an Announce names the activity by id.
+const CONTENT_ACTIVITY_TYPES = ['Create', 'Update'];
 const REJECT_DEDUPE_TTL_MS = 10 * 60 * 1000;
 const REJECT_DEDUPE_MAX = 10000;
 const BACKFILL_PAGE_SIZE = 200;
@@ -499,11 +502,21 @@ module.exports = {
       });
       return { blocked: owners.filter((_, index) => flags[index]) };
     },
-    /** The authors of an object given by id (an Announce's): attributedTo / actor, or the actor itself. */
+    /**
+     * The authors of an object given by id (an Announce's), checked as an embedded one is (actorsToCheck):
+     * attributedTo / actor, or the actor itself, and the same one level down, for an activity that carries
+     * another object (Announce of a Create by id, the Create embedding a Note). When that inner object is
+     * itself given by id only, it is fetched too, within the same time limit: the outer fetch already went to
+     * the remote server, the second runs only for a Create / Update that names its object by id, and the
+     * answer is cached under the outer id. Without it a Create whose actor is not blocked could carry, by id,
+     * a Note attributed to a blocked actor. Fail open: no author is known when a fetch fails, and a partial
+     * answer (the inner fetch failed) is not cached.
+     */
     async authorsOfObject(ctx, objectUri, ownerUri) {
       const key = `a:${objectUri}`;
       const cached = this.cacheGet(key);
       if (cached) return cached;
+      const deadline = Date.now() + OBJECT_FETCH_TIMEOUT_MS;
       let authors = [];
       try {
         const object = await withTimeout(
@@ -511,12 +524,29 @@ module.exports = {
           OBJECT_FETCH_TIMEOUT_MS,
           'object fetch'
         );
-        if (object && typeof object === 'object') {
-          authors = [...idsOf(object.attributedTo), ...idsOf(object.actor)];
-          if (typesOf(object).some(type => ACTOR_TYPES.has(type))) authors.push(idOf(object) || objectUri);
+        let complete = true;
+        if (isObject(object)) {
+          authors = this.fetchedObjectAuthors(object, objectUri, 1);
+          const innerUri = this.innerObjectToDereference(object);
+          if (innerUri) {
+            try {
+              const remaining = deadline - Date.now();
+              if (remaining <= 0) throw new Error('object fetch timed out');
+              const inner = await withTimeout(this.fetchObject(ctx, innerUri, ownerUri), remaining, 'object fetch');
+              if (isObject(inner)) authors.push(...this.fetchedObjectAuthors(inner, innerUri, 0));
+            } catch (error) {
+              complete = false;
+              warnThrottled(
+                this.logger,
+                'object-authors',
+                '[block-enforcement] could not fetch the object of an announced activity, delivering normally',
+                { objectUri: innerUri, error: errorMessage(error) }
+              );
+            }
+          }
           authors = [...new Set(authors.filter(isHttpUri))];
         }
-        this.cacheSet(key, authors, { weight: 1 + authors.length });
+        if (complete) this.cacheSet(key, authors, { weight: 1 + authors.length });
       } catch (error) {
         warnThrottled(
           this.logger,
@@ -529,6 +559,24 @@ module.exports = {
         );
       }
       return authors;
+    },
+    /** authorsOfObject (lib) for a fetched object, whose id may be missing: it is then the id it was fetched at. */
+    fetchedObjectAuthors(object, fetchedUri, depth) {
+      const authors = authorsCarriedBy(object, depth);
+      if (!idOf(object) && typesOf(object).some(type => ACTOR_TYPES.has(type))) authors.push(fetchedUri);
+      return authors;
+    },
+    /**
+     * The id of the object a fetched Create / Update names without embedding it (a bare id, or a node with an
+     * id and nothing that says who wrote it), or null.
+     */
+    innerObjectToDereference(activity) {
+      if (!CONTENT_ACTIVITY_TYPES.some(type => hasType(activity, type))) return null;
+      const inner = activity.object;
+      if (typeof inner === 'string') return isHttpUri(inner) ? inner : null;
+      if (!isObject(inner) || inner.attributedTo || inner.actor || typesOf(inner).length > 0) return null;
+      const id = idOf(inner);
+      return isHttpUri(id) ? id : null;
     },
     async fetchObject(ctx, objectUri, ownerUri) {
       if (this.settings.baseUrl && sameOrigin(objectUri, this.settings.baseUrl)) {

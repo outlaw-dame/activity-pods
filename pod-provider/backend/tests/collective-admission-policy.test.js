@@ -77,6 +77,15 @@ describe('Paper G2 admission policy: consent, moderation and non-activation', ()
     expect(t({ action: 'unban', actor: admin, actorRole: 'admin',
       current: banned })).toEqual({ role: 'member', status: 'left' });
   });
+  test('unban keeps the target-role ceiling: an admin cannot unban a peer admin', () => {
+    const bannedAdmin = { role: 'admin', status: 'banned' };
+    deny({ action: 'unban', actor: admin, actorRole: 'admin', subject: bob,
+      current: bannedAdmin }, 'GROUP_ADMISSION_INSUFFICIENT_ROLE');
+    expect(t({ action: 'unban', actor: owner, actorRole: 'owner', subject: bob,
+      current: bannedAdmin })).toEqual({ role: 'member', status: 'left' });
+    expect(t({ action: 'unban', actor: admin, actorRole: 'admin', subject: bob,
+      current: { role: 'moderator', status: 'banned' } })).toEqual({ role: 'member', status: 'left' });
+  });
   test('owner is immutable; neither role nor member action can transfer ownership', () => {
     deny({ action: 'ban', actor: admin, actorRole: 'admin', subject: owner },
       'GROUP_ADMISSION_IMMUTABLE_OWNER');

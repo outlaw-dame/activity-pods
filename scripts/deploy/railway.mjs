@@ -20,7 +20,7 @@
  *     exist at all, with a fresh random value (hex = 32 random bytes as 64 hex
  *     characters). A name that exists, even empty or with a value the API
  *     won't show (a sealed variable), is never touched. Every name this command
- *     creates is also recorded in a plain shared variable (--record, default
+ *     creates is then recorded in a plain shared variable (--record, default
  *     DEPLOY_SECRETS_CREATED; give each workflow its own so two running at once
  *     can't overwrite each other's list), so a secret sealed later is still
  *     known to exist.
@@ -336,8 +336,15 @@ export async function deployPlan(client, plan, options = {}) {
     await sleep(settleMs);
     const down = [];
     for (const result of results) {
-      const data = await client.request('query($id: String!) { deployment(id: $id) { id status } }', { id: result.deploymentId });
-      const status = data?.deployment?.status ?? 'UNKNOWN';
+      let status;
+      try {
+        const data = await client.request('query($id: String!) { deployment(id: $id) { id status } }', { id: result.deploymentId });
+        status = data?.deployment?.status ?? 'UNKNOWN';
+      } catch (error) {
+        // Not knowing is not running: treat it like a failure, so it is rolled
+        // back and the earlier images are kept in the results.
+        status = `UNKNOWN (${error.message})`;
+      }
       if (!TERMINAL_OK.has(status)) {
         result.status = status;
         down.push(`${result.label} is ${status}`);
@@ -450,11 +457,13 @@ export async function ensureSecrets(client, environmentId, specs, { record = CRE
       results.push({ name, action: 'kept' });
       continue;
     }
-    // Record the name first: if the next call's answer is lost, a later run must
-    // not make a second value.
+    // Write the secret first and record it only after Railway confirmed the
+    // write. A secret whose record is lost still shows up as existing next time;
+    // a record written before a failed secret write would hide the gap forever.
+    // (The upsert is idempotent: a retry sends the same value.)
+    await upsert(client, { projectId, environmentId, name, value: SECRET_FORMATS[format]() });
     recorded.add(name);
     await upsert(client, { projectId, environmentId, name: record, value: [...recorded].sort().join(',') });
-    await upsert(client, { projectId, environmentId, name, value: SECRET_FORMATS[format]() });
     results.push({ name, action: 'created' });
   }
   return results;

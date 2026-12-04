@@ -36,6 +36,8 @@ const { OntologiesService, as, dc, pair } = require('@semapps/ontologies');
 const { LdpService } = require('@semapps/ldp');
 const { WebAclService, WebAclMiddleware, CacherMiddleware } = require('@semapps/webacl');
 const LdpWritePermissionsMiddleware = require('../middlewares/ldp-write-permissions');
+const ApdmDatasetExistGuardCacheMiddleware = require('../middlewares/apdm-dataset-exist-guard-cache');
+const { fork } = require('child_process');
 const {
   IndexedRedisCacher,
   CACHE_METADATA_KEY,
@@ -58,6 +60,11 @@ const { values: args } = parseArgs({
     wide: { type: 'string', default: '500' },
     duration: { type: 'string', default: '120' },
     concurrency: { type: 'string', default: '16' },
+    // Backend processes sharing the Redis cache, like replicas of the Pod cell (each with --concurrency clients)
+    workers: { type: 'string', default: '1' },
+    // Traffic phases: how many Pods each one spreads its requests over
+    spreads: { type: 'string', default: '' },
+    role: { type: 'string', default: 'main' },
     'load-concurrency': { type: 'string', default: '8' },
     'load-timeout': { type: 'string', default: '7200' },
     'max-failures': { type: 'string', default: '25' },
@@ -136,7 +143,7 @@ const diskMiB = async () => {
   }
 };
 let sample = { peakMiB: 0, cpu: [], backendRssPeak: 0 };
-let sampling = true;
+let sampling = args.role === 'main';
 const sampler = (async () => {
   while (sampling) {
     const s = await containerStats();
@@ -156,11 +163,13 @@ const startBroker = async () => {
     redis: args.redis
   });
   const broker = new ServiceBroker({
-    nodeID: `bench-${args.kind}`,
+    nodeID: `bench-${args.kind}-${args.role}-${process.pid}`,
     metadata: { [CACHE_METADATA_KEY]: INDEXED_CACHE_KIND },
     middlewares: [
       CacherMiddleware(cacher),
       WebAclMiddleware({ baseUrl: BASE, podProvider: true }),
+      // Production default (config APDM_DATASET_EXIST_GUARD_CACHE, 30 s)
+      ApdmDatasetExistGuardCacheMiddleware({ enabled: true, ttlMs: 30000 }),
       LdpWritePermissionsMiddleware({ enabled: true })
     ],
     logger: { type: 'Console', options: { level: process.env.BENCH_LOG || 'warn' } }
@@ -315,6 +324,149 @@ const buildTemplate = async (broker, store, name) => {
   return notes;
 };
 
+// ---- requests through the LDP API, as the HTTP layer calls it ----
+const requests = (broker, template) => {
+  const probe = (action, name, slugParts, webId, extraMeta = {}, params = {}) =>
+    broker.call('probe.run', {
+      action,
+      params: { username: name, slugParts, ...params },
+      meta: { webId, dataset: name, headers: { accept: 'application/ld+json' }, ...extraMeta }
+    });
+  const noteSlug = id => id.split('/');
+  const pub = template.filter(n => n.isPublic);
+  const priv = template.filter(n => !n.isPublic);
+  const slug = () => `data${NOTE_PATH}`.split('/');
+  const operations = [
+    // [weight, label, expected status, request]
+    [25, 'anon GET public note', 200, name => probe('ldp.api.get', name, noteSlug(pub[random(pub.length)].id), 'anon')],
+    [
+      15,
+      'follower GET followers-only note',
+      200,
+      name => probe('ldp.api.get', name, noteSlug(priv[random(priv.length)].id), FOLLOWERS[random(5)])
+    ],
+    [
+      5,
+      'stranger GET followers-only note',
+      403,
+      name => probe('ldp.api.get', name, noteSlug(priv[random(priv.length)].id), STRANGER)
+    ],
+    [
+      5,
+      'anon GET notes container (page of 20)',
+      200,
+      name =>
+        probe(
+          'ldp.api.get',
+          name,
+          slug(name),
+          'anon',
+          { headers: { accept: 'application/ld+json', prefer: 'return=representation; max-member-count="20"' } },
+          { page: '1' }
+        )
+    ],
+    [
+      20,
+      'owner GET note',
+      200,
+      name => probe('ldp.api.get', name, noteSlug(template[random(template.length)].id), webIdOf(name))
+    ],
+    [
+      5,
+      'owner GET notes container (page of 20)',
+      200,
+      name =>
+        probe(
+          'ldp.api.get',
+          name,
+          slug(name),
+          webIdOf(name),
+          { headers: { accept: 'application/ld+json', prefer: 'return=representation; max-member-count="20"' } },
+          { page: '1' }
+        )
+    ],
+    [
+      10,
+      'owner POST note',
+      201,
+      name =>
+        probe(
+          'ldp.api.post',
+          name,
+          slug(name),
+          webIdOf(name),
+          { headers: { 'content-type': 'application/ld+json' }, parser: 'json' },
+          note(name, 100000 + random(1e6))
+        )
+    ],
+    [
+      10,
+      'app PATCH insert (#360 Append check)',
+      204,
+      name => {
+        const n = pub[random(pub.length)];
+        return probe(
+          'ldp.api.patch',
+          name,
+          noteSlug(n.id),
+          APP,
+          { parser: 'sparql', headers: { 'content-type': 'application/sparql-update' } },
+          {
+            body: `INSERT DATA { <${BASE}${name}/${n.id}> <${AS}#tag> <${BASE}${name}/tags/app${random(1e6)}> }`
+          }
+        );
+      }
+    ],
+    [
+      5,
+      'owner PUT note',
+      204,
+      name => {
+        const n = template[random(template.length)];
+        return probe(
+          'ldp.api.put',
+          name,
+          noteSlug(n.id),
+          webIdOf(name),
+          { headers: { 'content-type': 'application/ld+json' }, parser: 'json' },
+          { ...note(name, 7), id: `${BASE}${name}/${n.id}` }
+        );
+      }
+    ]
+  ];
+  return { probe, pub, priv, noteSlug, weighted: operations.flatMap(op => Array(op[0]).fill(op)) };
+};
+
+// Requests from `clients` concurrent clients for durationMs, each to a random Pod of `pods`
+const runTraffic = async (broker, template, pods, durationMs, clients) => {
+  const { weighted } = requests(broker, template);
+  const byOp = {};
+  const errors = [];
+  const end = Date.now() + durationMs;
+  await Promise.all(
+    Array.from({ length: clients }, async () => {
+      while (Date.now() < end) {
+        const [, opLabel, expected, run] = weighted[random(weighted.length)];
+        const name = pods[random(pods.length)];
+        const start = performance.now();
+        let status;
+        try {
+          status = await run(name);
+        } catch (e) {
+          status = `error ${e.message.slice(0, 120)}`;
+        }
+        const entry = (byOp[opLabel] = byOp[opLabel] || { latencies: [], wrong: 0 });
+        entry.latencies.push(+(performance.now() - start).toFixed(2));
+        if (status !== expected) {
+          entry.wrong++;
+          if (errors.length < 30) errors.push(`${opLabel} on ${name}: ${status} (expected ${expected})`);
+        }
+      }
+    })
+  );
+  return { byOp, errors };
+};
+
 // Same data under another Pod's URIs. The template's own name only appears as a path segment or as the username.
 const rewrite = (nquads, from, to) =>
   nquads
@@ -322,343 +474,273 @@ const rewrite = (nquads, from, to) =>
     .replace(new RegExp(`"${from}"`, 'g'), `"${to}"`)
     .replace(new RegExp(`/notes/${from}-`, 'g'), `/notes/${to}-`);
 
-(async () => {
-  const { createClient, parseNQuads } = await import('../../scripts/triplestore-migration/store.mjs');
-  const store = createClient({ url: args.url, user: args.user, password: args.password, kind: args.kind });
-  const result = {
-    kind: args.kind,
-    pods: PODS,
-    resourcesPerPod: RESOURCES,
-    concurrency: CONCURRENCY,
-    phases: [],
-    errors: []
-  };
-  const phase = async (label, fn) => {
-    sample = { peakMiB: 0, cpu: [], backendRssPeak: 0 };
-    const cpuStart = process.cpuUsage();
-    const started = Date.now();
-    const out = (await fn()) || {};
-    const seconds = (Date.now() - started) / 1000;
-    const cpu = process.cpuUsage(cpuStart);
-    const stats = await containerStats();
-    const row = {
-      phase: label,
-      seconds: +seconds.toFixed(1),
-      ...out.summary,
-      storePeakMiB: sample.peakMiB ? Math.round(sample.peakMiB) : null,
-      storeEndMiB: stats.memMiB ? Math.round(stats.memMiB) : null,
-      storeLimitMiB: stats.limitMiB ? Math.round(stats.limitMiB) : null,
-      storeCpuAvgPct: sample.cpu.length
-        ? +(sample.cpu.reduce((a, b) => a + b, 0) / sample.cpu.length).toFixed(0)
-        : null,
-      backendCpuPct: +(((cpu.user + cpu.system) / 1e6 / seconds) * 100).toFixed(0),
-      backendRssPeakMiB: Math.round(sample.backendRssPeak),
-      diskMiB: await diskMiB(),
-      store: await containerState()
-    };
-    result.phases.push(row);
-    console.log(JSON.stringify(row));
-    return out;
-  };
-
-  if ((await store.request('/$/datasets/settings', { method: 'GET', ok: [404] })).status === 404) {
-    await store.createDataset('settings');
-  }
+const workerMain = async () => {
   const broker = await startBroker();
-  let ready = [];
   let template;
-  try {
-    // 1. Template Pod through the services, then every other Pod from its dump
-    await phase('write the template Pod through LDP + WebACL', async () => {
-      template = await buildTemplate(broker, store, podName(0));
-      const quads = parseNQuads(await store.dump(podName(0)));
-      const graphs = {};
-      for (const q of quads) graphs[q.g || '(default)'] = (graphs[q.g || '(default)'] || 0) + 1;
-      result.templateQuads = quads.length;
-      result.templateGraphs = graphs;
-      return { summary: { quads: quads.length, graphs: JSON.stringify(graphs) } };
-    });
-    const templateDump = await store.dump(podName(0));
-    ready = [podName(0)];
-    await phase(`create and load ${PODS} Pods`, async () => {
-      const names = Array.from({ length: PODS - 1 }, (_, i) => podName(i + 1));
-      const latencies = [];
-      let next = 0;
-      let failures = 0;
-      let consecutive = 0;
-      let stopped = null;
-      const deadline = Date.now() + parseInt(args['load-timeout'], 10) * 1000;
-      await Promise.all(
-        Array.from({ length: parseInt(args['load-concurrency'], 10) }, async () => {
-          while (next < names.length && !stopped) {
-            if (Date.now() > deadline) {
-              stopped = 'time limit';
-              break;
-            }
-            const name = names[next++];
-            const start = performance.now();
-            try {
-              await store.createDataset(name);
-              await store.load(name, rewrite(templateDump, podName(0), name));
-              latencies.push(performance.now() - start);
-              ready.push(name);
-              consecutive = 0;
-            } catch (e) {
-              failures++;
-              consecutive++;
-              if (result.errors.length < 30) result.errors.push(`load ${name}: ${e.message.slice(0, 200)}`);
-              if (consecutive >= parseInt(args['max-failures'], 10)) stopped = `${consecutive} failures in a row`;
-            }
-          }
-        })
-      );
-      return {
-        summary: {
-          podsLoaded: ready.length,
-          failures,
-          stoppedBecause: stopped,
-          p50ms: percentile(latencies, 50),
-          p95ms: percentile(latencies, 95)
-        }
+  process.on('message', async m => {
+    if (m.type === 'init') {
+      template = m.template;
+      process.send({ type: 'ready' });
+    } else if (m.type === 'run') {
+      const cpuStart = process.cpuUsage();
+      const out = await runTraffic(broker, template, m.pods, m.durationMs, m.clients);
+      const cpu = process.cpuUsage(cpuStart);
+      process.send({ ...out, cpuSeconds: (cpu.user + cpu.system) / 1e6, rssMiB: process.memoryUsage().rss / 1048576 });
+    }
+  });
+};
+
+(args.role === 'worker'
+  ? workerMain()
+  : (async () => {
+      const { createClient, parseNQuads } = await import('../../scripts/triplestore-migration/store.mjs');
+      const store = createClient({ url: args.url, user: args.user, password: args.password, kind: args.kind });
+      const result = {
+        kind: args.kind,
+        pods: PODS,
+        resourcesPerPod: RESOURCES,
+        concurrency: CONCURRENCY,
+        phases: [],
+        errors: []
       };
-    });
-    result.podsLoaded = ready.length;
-
-    // 2. Check that a loaded Pod answers like the template (statuses through WebACL)
-    const probe = (action, name, slugParts, webId, extraMeta = {}, params = {}) =>
-      broker.call('probe.run', {
-        action,
-        params: { username: name, slugParts, ...params },
-        meta: { webId, dataset: name, headers: { accept: 'application/ld+json' }, ...extraMeta }
-      });
-    const noteSlug = id => id.split('/');
-    const pub = template.filter(n => n.isPublic);
-    const priv = template.filter(n => !n.isPublic);
-    const check = async name => {
-      const got = [
-        await probe('ldp.api.get', name, noteSlug(pub[0].id), 'anon'),
-        await probe('ldp.api.get', name, noteSlug(priv[0].id), 'anon'),
-        await probe('ldp.api.get', name, noteSlug(priv[0].id), FOLLOWERS[0]),
-        await probe('ldp.api.get', name, noteSlug(priv[0].id), webIdOf(name))
-      ];
-      return got.join(',');
-    };
-    const sampleChecks = {};
-    for (const name of [ready[0], ready[Math.floor(ready.length / 2)], ready[ready.length - 1]]) {
-      sampleChecks[name] = await check(name);
-    }
-    result.permissionCheck = { expected: '200,403,200,200', got: sampleChecks };
-    console.log('permission check', JSON.stringify(result.permissionCheck));
-
-    // 3. Traffic through the LDP API
-    const slug = () => `data${NOTE_PATH}`.split('/');
-    const operations = [
-      // [weight, label, expected status, request]
-      [
-        25,
-        'anon GET public note',
-        200,
-        name => probe('ldp.api.get', name, noteSlug(pub[random(pub.length)].id), 'anon')
-      ],
-      [
-        15,
-        'follower GET followers-only note',
-        200,
-        name => probe('ldp.api.get', name, noteSlug(priv[random(priv.length)].id), FOLLOWERS[random(5)])
-      ],
-      [
-        5,
-        'stranger GET followers-only note',
-        403,
-        name => probe('ldp.api.get', name, noteSlug(priv[random(priv.length)].id), STRANGER)
-      ],
-      [
-        5,
-        'anon GET notes container (page of 20)',
-        200,
-        name =>
-          probe(
-            'ldp.api.get',
-            name,
-            slug(name),
-            'anon',
-            { headers: { accept: 'application/ld+json', prefer: 'return=representation; max-member-count="20"' } },
-            { page: '1' }
-          )
-      ],
-      [
-        20,
-        'owner GET note',
-        200,
-        name => probe('ldp.api.get', name, noteSlug(template[random(template.length)].id), webIdOf(name))
-      ],
-      [
-        5,
-        'owner GET notes container (page of 20)',
-        200,
-        name =>
-          probe(
-            'ldp.api.get',
-            name,
-            slug(name),
-            webIdOf(name),
-            { headers: { accept: 'application/ld+json', prefer: 'return=representation; max-member-count="20"' } },
-            { page: '1' }
-          )
-      ],
-      [
-        10,
-        'owner POST note',
-        201,
-        name =>
-          probe(
-            'ldp.api.post',
-            name,
-            slug(name),
-            webIdOf(name),
-            { headers: { 'content-type': 'application/ld+json' }, parser: 'json' },
-            note(name, 100000 + random(1e6))
-          )
-      ],
-      [
-        10,
-        'app PATCH insert (#360 Append check)',
-        204,
-        name => {
-          const n = pub[random(pub.length)];
-          return probe(
-            'ldp.api.patch',
-            name,
-            noteSlug(n.id),
-            APP,
-            { parser: 'sparql', headers: { 'content-type': 'application/sparql-update' } },
-            {
-              body: `INSERT DATA { <${BASE}${name}/${n.id}> <${AS}#tag> <${BASE}${name}/tags/app${random(1e6)}> }`
-            }
-          );
-        }
-      ],
-      [
-        5,
-        'owner PUT note',
-        204,
-        name => {
-          const n = template[random(template.length)];
-          return probe(
-            'ldp.api.put',
-            name,
-            noteSlug(n.id),
-            webIdOf(name),
-            { headers: { 'content-type': 'application/ld+json' }, parser: 'json' },
-            { ...note(name, 7), id: `${BASE}${name}/${n.id}` }
-          );
-        }
-      ]
-    ];
-    const weighted = operations.flatMap(op => Array(op[0]).fill(op));
-    const traffic = async (pods, label) =>
-      phase(label, async () => {
-        const byOp = {};
-        const all = [];
-        let wrong = 0;
-        const end = Date.now() + parseInt(args.duration, 10) * 1000;
-        await Promise.all(
-          Array.from({ length: CONCURRENCY }, async () => {
-            while (Date.now() < end) {
-              const [, opLabel, expected, run] = weighted[random(weighted.length)];
-              const name = pods[random(pods.length)];
-              const start = performance.now();
-              let status;
-              try {
-                status = await run(name);
-              } catch (e) {
-                status = `error ${e.message.slice(0, 120)}`;
-              }
-              const ms = performance.now() - start;
-              all.push(ms);
-              (byOp[opLabel] = byOp[opLabel] || { latencies: [], wrong: 0 }).latencies.push(ms);
-              if (status !== expected) {
-                wrong++;
-                byOp[opLabel].wrong++;
-                if (result.errors.length < 30)
-                  result.errors.push(`${label} / ${opLabel} on ${name}: ${status} (expected ${expected})`);
-              }
-            }
-          })
-        );
-        const seconds = parseInt(args.duration, 10);
-        return {
-          summary: {
-            requests: all.length,
-            requestsPerSecond: +(all.length / seconds).toFixed(1),
-            unexpectedStatus: wrong,
-            p50ms: percentile(all, 50),
-            p95ms: percentile(all, 95),
-            p99ms: percentile(all, 99),
-            byOperation: Object.fromEntries(
-              Object.entries(byOp).map(([k, v]) => [
-                k,
-                {
-                  n: v.latencies.length,
-                  p50ms: percentile(v.latencies, 50),
-                  p95ms: percentile(v.latencies, 95),
-                  wrong: v.wrong
-                }
-              ])
-            )
-          }
+      const phase = async (label, fn) => {
+        sample = { peakMiB: 0, cpu: [], backendRssPeak: 0 };
+        const cpuStart = process.cpuUsage();
+        const started = Date.now();
+        const out = (await fn()) || {};
+        const seconds = (Date.now() - started) / 1000;
+        const cpu = process.cpuUsage(cpuStart);
+        const stats = await containerStats();
+        const row = {
+          phase: label,
+          seconds: +seconds.toFixed(1),
+          ...out.summary,
+          storePeakMiB: sample.peakMiB ? Math.round(sample.peakMiB) : null,
+          storeEndMiB: stats.memMiB ? Math.round(stats.memMiB) : null,
+          storeLimitMiB: stats.limitMiB ? Math.round(stats.limitMiB) : null,
+          storeCpuAvgPct: sample.cpu.length
+            ? +(sample.cpu.reduce((a, b) => a + b, 0) / sample.cpu.length).toFixed(0)
+            : null,
+          backendCpuPct: +(((cpu.user + cpu.system) / 1e6 / seconds) * 100).toFixed(0),
+          backendRssPeakMiB: Math.round(sample.backendRssPeak),
+          diskMiB: await diskMiB(),
+          store: await containerState()
         };
-      });
-    if (ready.length > 1) {
-      const shuffled = [...ready].sort(() => Math.random() - 0.5);
-      await phase('idle 30 s', () => wait(30000));
-      await traffic(
-        shuffled.slice(0, Math.min(parseInt(args.hot, 10), shuffled.length)),
-        `hot: ${Math.min(parseInt(args.hot, 10), shuffled.length)} Pods, ${CONCURRENCY} clients`
+        result.phases.push(row);
+        console.log(JSON.stringify(row));
+        return out;
+      };
+
+      if ((await store.request('/$/datasets/settings', { method: 'GET', ok: [404] })).status === 404) {
+        await store.createDataset('settings');
+      }
+      const broker = await startBroker();
+      let ready = [];
+      let template;
+      try {
+        // 1. Template Pod through the services, then every other Pod from its dump
+        await phase('write the template Pod through LDP + WebACL', async () => {
+          template = await buildTemplate(broker, store, podName(0));
+          const quads = parseNQuads(await store.dump(podName(0)));
+          const graphs = {};
+          for (const q of quads) graphs[q.g || '(default)'] = (graphs[q.g || '(default)'] || 0) + 1;
+          result.templateQuads = quads.length;
+          result.templateGraphs = graphs;
+          return { summary: { quads: quads.length, graphs: JSON.stringify(graphs) } };
+        });
+        const templateDump = await store.dump(podName(0));
+        ready = [podName(0)];
+        await phase(`create and load ${PODS} Pods`, async () => {
+          const names = Array.from({ length: PODS - 1 }, (_, i) => podName(i + 1));
+          const latencies = [];
+          let next = 0;
+          let failures = 0;
+          let consecutive = 0;
+          let stopped = null;
+          const deadline = Date.now() + parseInt(args['load-timeout'], 10) * 1000;
+          await Promise.all(
+            Array.from({ length: parseInt(args['load-concurrency'], 10) }, async () => {
+              while (next < names.length && !stopped) {
+                if (Date.now() > deadline) {
+                  stopped = 'time limit';
+                  break;
+                }
+                const name = names[next++];
+                const start = performance.now();
+                try {
+                  await store.createDataset(name);
+                  await store.load(name, rewrite(templateDump, podName(0), name));
+                  latencies.push(performance.now() - start);
+                  ready.push(name);
+                  consecutive = 0;
+                } catch (e) {
+                  failures++;
+                  consecutive++;
+                  if (result.errors.length < 30) result.errors.push(`load ${name}: ${e.message.slice(0, 200)}`);
+                  if (consecutive >= parseInt(args['max-failures'], 10)) stopped = `${consecutive} failures in a row`;
+                }
+              }
+            })
+          );
+          return {
+            summary: {
+              podsLoaded: ready.length,
+              failures,
+              stoppedBecause: stopped,
+              p50ms: percentile(latencies, 50),
+              p95ms: percentile(latencies, 95)
+            }
+          };
+        });
+        result.podsLoaded = ready.length;
+
+        // 2. Check that a loaded Pod answers like the template (statuses through WebACL)
+        const { probe, pub, priv, noteSlug } = requests(broker, template);
+        const check = async name => {
+          const got = [
+            await probe('ldp.api.get', name, noteSlug(pub[0].id), 'anon'),
+            await probe('ldp.api.get', name, noteSlug(priv[0].id), 'anon'),
+            await probe('ldp.api.get', name, noteSlug(priv[0].id), FOLLOWERS[0]),
+            await probe('ldp.api.get', name, noteSlug(priv[0].id), webIdOf(name))
+          ];
+          return got.join(',');
+        };
+        const sampleChecks = {};
+        for (const name of [ready[0], ready[Math.floor(ready.length / 2)], ready[ready.length - 1]]) {
+          sampleChecks[name] = await check(name);
+        }
+        result.permissionCheck = { expected: '200,403,200,200', got: sampleChecks };
+        console.log('permission check', JSON.stringify(result.permissionCheck));
+
+        const WORKERS = parseInt(args.workers, 10);
+        let workers = [];
+        if (WORKERS > 1) {
+          // Each worker is a backend process with its own broker, sharing the Redis cache and the store
+          workers = Array.from({ length: WORKERS }, () =>
+            fork(__filename, [...process.argv.slice(2), '--role', 'worker'], { stdio: 'inherit' })
+          );
+          await Promise.all(
+            workers.map(
+              w =>
+                new Promise((resolve, reject) => {
+                  w.once('message', m => (m.type === 'ready' ? resolve() : reject(new Error(JSON.stringify(m)))));
+                  w.once('exit', code => reject(new Error(`worker exited ${code}`)));
+                  w.send({ type: 'init', template });
+                })
+            )
+          );
+        }
+        const traffic = (pods, label) =>
+          phase(label, async () => {
+            const durationMs = parseInt(args.duration, 10) * 1000;
+            let parts;
+            let workerCpu = 0;
+            let workerRss = 0;
+            if (workers.length) {
+              parts = await Promise.all(
+                workers.map(
+                  w =>
+                    new Promise(resolve => {
+                      w.once('message', resolve);
+                      w.send({ type: 'run', pods, durationMs, clients: CONCURRENCY });
+                    })
+                )
+              );
+              for (const part of parts) {
+                workerCpu += part.cpuSeconds;
+                workerRss += part.rssMiB;
+              }
+            } else {
+              parts = [await runTraffic(broker, template, pods, durationMs, CONCURRENCY)];
+            }
+            const byOp = {};
+            for (const part of parts) {
+              for (const [k, v] of Object.entries(part.byOp)) {
+                const e = (byOp[k] = byOp[k] || { latencies: [], wrong: 0 });
+                for (const x of v.latencies) e.latencies.push(x);
+                e.wrong += v.wrong;
+              }
+              for (const e of part.errors) if (result.errors.length < 30) result.errors.push(`${label} / ${e}`);
+            }
+            const all = Object.values(byOp).flatMap(v => v.latencies);
+            const wrong = Object.values(byOp).reduce((a, v) => a + v.wrong, 0);
+            return {
+              summary: {
+                requests: all.length,
+                requestsPerSecond: +(all.length / (durationMs / 1000)).toFixed(1),
+                unexpectedStatus: wrong,
+                p50ms: percentile(all, 50),
+                p95ms: percentile(all, 95),
+                p99ms: percentile(all, 99),
+                ...(workers.length && {
+                  workers: workers.length,
+                  workersCpuPct: +((workerCpu / (durationMs / 1000)) * 100).toFixed(0),
+                  workersRssMiB: Math.round(workerRss)
+                }),
+                byOperation: Object.fromEntries(
+                  Object.entries(byOp).map(([k, v]) => [
+                    k,
+                    {
+                      n: v.latencies.length,
+                      p50ms: percentile(v.latencies, 50),
+                      p95ms: percentile(v.latencies, 95),
+                      wrong: v.wrong
+                    }
+                  ])
+                )
+              }
+            };
+          });
+        if (ready.length > 1) {
+          const shuffled = [...ready].sort(() => Math.random() - 0.5);
+          const spreads = (args.spreads || `${args.hot},${args.wide}`).split(',').map(n => parseInt(n, 10));
+          const clients = workers.length ? `${workers.length} x ${CONCURRENCY}` : `${CONCURRENCY}`;
+          await phase('idle 30 s', () => wait(30000));
+          for (const n of spreads) {
+            const count = Math.min(n, shuffled.length);
+            await traffic(shuffled.slice(0, count), `spread over ${count} Pods, ${clients} clients`);
+          }
+          await phase('idle 30 s', () => wait(30000));
+        }
+        for (const w of workers) w.kill();
+      } finally {
+        sampling = false;
+        await sampler;
+        await broker.stop().catch(() => {});
+      }
+      console.table(
+        result.phases.map(
+          ({
+            phase: p,
+            seconds,
+            requestsPerSecond,
+            unexpectedStatus,
+            p50ms,
+            p95ms,
+            p99ms,
+            storePeakMiB,
+            storeCpuAvgPct,
+            backendCpuPct,
+            diskMiB: d
+          }) => ({
+            p,
+            seconds,
+            requestsPerSecond,
+            unexpectedStatus,
+            p50ms,
+            p95ms,
+            p99ms,
+            storePeakMiB,
+            storeCpuAvgPct,
+            backendCpuPct,
+            d
+          })
+        )
       );
-      await traffic(
-        shuffled.slice(0, Math.min(parseInt(args.wide, 10), shuffled.length)),
-        `wide: ${Math.min(parseInt(args.wide, 10), shuffled.length)} Pods, ${CONCURRENCY} clients`
-      );
-      await phase('idle 30 s', () => wait(30000));
-    }
-  } finally {
-    sampling = false;
-    await sampler;
-    await broker.stop().catch(() => {});
-  }
-  console.table(
-    result.phases.map(
-      ({
-        phase: p,
-        seconds,
-        requestsPerSecond,
-        unexpectedStatus,
-        p50ms,
-        p95ms,
-        p99ms,
-        storePeakMiB,
-        storeCpuAvgPct,
-        backendCpuPct,
-        diskMiB: d
-      }) => ({
-        p,
-        seconds,
-        requestsPerSecond,
-        unexpectedStatus,
-        p50ms,
-        p95ms,
-        p99ms,
-        storePeakMiB,
-        storeCpuAvgPct,
-        backendCpuPct,
-        d
-      })
-    )
-  );
-  if (args.out) await writeFile(args.out, JSON.stringify(result, null, 2));
-  process.exit(0);
-})().catch(e => {
+      if (args.out) await writeFile(args.out, JSON.stringify(result, null, 2));
+      process.exit(0);
+    })()
+).catch(e => {
   console.error(e);
   process.exit(1);
 });

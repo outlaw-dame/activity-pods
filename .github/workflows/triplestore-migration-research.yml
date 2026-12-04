@@ -169,7 +169,7 @@ jobs:
   # middleware chain (Redis cacher, WebACL in Pod-provider mode, #360 write checks), Pods written by those services,
   # both stores in containers with the same memory and CPU limits. Script: pod-provider/backend/scripts/triplestore-backend-bench.js
   backend-path:
-    name: Backend path ${{ matrix.kind }} ${{ matrix.pods }} Pods ${{ matrix.queryTimeout && format('QUERY_TIMEOUT={0}', matrix.queryTimeout) || '' }}${{ matrix.maxOpen && format('MAX_OPEN_DATASETS={0}', matrix.maxOpen) || '' }}
+    name: Backend path ${{ matrix.tune || '' }} ${{ matrix.kind }} ${{ matrix.pods }} Pods ${{ matrix.queryTimeout && format('QUERY_TIMEOUT={0}', matrix.queryTimeout) || '' }}${{ matrix.maxOpen && format('MAX_OPEN_DATASETS={0}', matrix.maxOpen) || '' }}${{ matrix.workers && format(' workers={0}', matrix.workers) || '' }}${{ matrix.writeBuffer && format(' WRITE_BUFFER_SIZE={0}', matrix.writeBuffer) || '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 330
     continue-on-error: true
@@ -183,6 +183,12 @@ jobs:
           - { kind: oxigraph, pods: '1000', resources: '300', queryTimeout: '60' }
           # More Pods open at once than requests spread over (wide: 500), instead of the image's default 100
           - { kind: oxigraph, pods: '1000', resources: '300', maxOpen: '600' }
+          # Tuning at 10,000 Pods (label prefix "tune"): open-Pod limit, backend processes, RocksDB write buffer
+          - { kind: oxigraph, pods: '10000', resources: '100', maxOpen: '600', workers: '1', spreads: '50,500,2000', tune: 'tune' }
+          - { kind: oxigraph, pods: '10000', resources: '100', maxOpen: '2500', workers: '1', spreads: '50,500,2000', tune: 'tune' }
+          - { kind: oxigraph, pods: '10000', resources: '100', maxOpen: '2500', workers: '2', spreads: '50,500,2000', tune: 'tune' }
+          - { kind: oxigraph, pods: '10000', resources: '100', maxOpen: '2500', workers: '3', spreads: '50,500,2000', tune: 'tune' }
+          - { kind: oxigraph, pods: '10000', resources: '100', maxOpen: '2500', workers: '2', spreads: '50,500,2000', writeBuffer: '1048576', tune: 'tune' }
           - { kind: fuseki, pods: '10000', resources: '100' }
           - { kind: oxigraph, pods: '10000', resources: '100' }
     env:
@@ -198,7 +204,7 @@ jobs:
         id: gate
         working-directory: .
         run: |
-          label="${{ matrix.kind }} ${{ matrix.pods }} Pods ${{ matrix.queryTimeout && format('QUERY_TIMEOUT={0}', matrix.queryTimeout) || '' }}${{ matrix.maxOpen && format('MAX_OPEN_DATASETS={0}', matrix.maxOpen) || '' }}"
+          label="${{ matrix.tune || '' }} ${{ matrix.kind }} ${{ matrix.pods }} Pods ${{ matrix.queryTimeout && format('QUERY_TIMEOUT={0}', matrix.queryTimeout) || '' }}${{ matrix.maxOpen && format('MAX_OPEN_DATASETS={0}', matrix.maxOpen) || '' }}${{ matrix.workers && format(' workers={0}', matrix.workers) || '' }}${{ matrix.writeBuffer && format(' WRITE_BUFFER_SIZE={0}', matrix.writeBuffer) || '' }}"
           only="${{ github.event.inputs.only }}"
           if [ "${{ matrix.pods }}" = "10000" ] && { [ "${{ github.event_name }}" != "workflow_dispatch" ] || [ "${{ github.event.inputs.large }}" != "true" ]; }; then
             echo run=false >> "$GITHUB_OUTPUT"
@@ -251,6 +257,7 @@ jobs:
             docker run -d --name store $limits -e ADMIN_PASSWORD="$STORE_PASSWORD" \
               ${{ matrix.queryTimeout && format('-e QUERY_TIMEOUT={0}', matrix.queryTimeout) || '' }} \
               ${{ matrix.maxOpen && format('-e MAX_OPEN_DATASETS={0}', matrix.maxOpen) || '' }} \
+              ${{ matrix.writeBuffer && format('-e WRITE_BUFFER_SIZE={0}', matrix.writeBuffer) || '' }} \
               -v /tmp/store-data:/data -p 127.0.0.1:3030:3030 "$OXIGRAPH_IMAGE"
           fi
           for i in $(seq 1 90); do curl -fs 'http://127.0.0.1:3030/$/ping' >/dev/null && break; sleep 2; done
@@ -264,6 +271,7 @@ jobs:
           node scripts/triplestore-backend-bench.js --kind ${{ matrix.kind }} --url http://127.0.0.1:3030/ \
             --password "$STORE_PASSWORD" --redis redis://127.0.0.1:6379/0 --pods ${{ matrix.pods }} \
             --resources ${{ matrix.resources }} --container store --data-dir /tmp/store-data --out /tmp/backend-path.json \
+            --workers ${{ matrix.workers || '1' }} ${{ matrix.spreads && format('--spreads {0}', matrix.spreads) || '' }} \
             2>&1 | grep -v '^\s*at ' | tail -400
       - name: Store state, threads and log
         if: steps.gate.outputs.run == 'true' && always()
@@ -282,5 +290,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: steps.gate.outputs.run == 'true' && always()
         with:
-          name: backend-path-${{ matrix.kind }}-${{ matrix.pods }}${{ matrix.queryTimeout && '-timeout' || '' }}${{ matrix.maxOpen && '-maxopen' || '' }}
+          name: backend-path-${{ strategy.job-index }}-${{ matrix.kind }}-${{ matrix.pods }}
           path: /tmp/backend-path.json

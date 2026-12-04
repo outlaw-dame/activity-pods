@@ -8,6 +8,7 @@ on:
   pull_request:
     paths:
       - 'pod-provider/scripts/triplestore-migration/**'
+      - 'pod-provider/backend/scripts/triplestore-backend-bench.js'
       - '.github/workflows/triplestore-migration-research.yml'
   workflow_dispatch:
     inputs:
@@ -152,3 +153,116 @@ jobs:
           path: |
             /tmp/scale.json
             /tmp/restart.txt
+
+  # Same comparison through the backend's own request path: real SemApps LDP + WebACL services with the production
+  # middleware chain (Redis cacher, WebACL in Pod-provider mode, #360 write checks), Pods written by those services,
+  # both stores in containers with the same memory and CPU limits. Script: pod-provider/backend/scripts/triplestore-backend-bench.js
+  backend-path:
+    name: Backend path ${{ matrix.kind }} ${{ matrix.pods }} Pods ${{ matrix.queryTimeout && format('QUERY_TIMEOUT={0}', matrix.queryTimeout) || '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { kind: fuseki, pods: '1000', resources: '300' }
+          - { kind: oxigraph, pods: '1000', resources: '300' }
+          # The image's QUERY_TIMEOUT option starts one thread per query that sleeps for the whole timeout
+          - { kind: oxigraph, pods: '1000', resources: '300', queryTimeout: '60' }
+          - { kind: fuseki, pods: '10000', resources: '100' }
+          - { kind: oxigraph, pods: '10000', resources: '100' }
+    env:
+      # Same limits for both stores. Production's docker-compose.yml sets none, so this is an assumed share of a host.
+      STORE_MEMORY: 4g
+      STORE_CPUS: '2'
+      STORE_PASSWORD: bench-local-only-${{ github.run_id }}
+    defaults:
+      run:
+        working-directory: pod-provider/backend
+    steps:
+      - name: Skip large runs unless asked
+        id: gate
+        working-directory: .
+        run: |
+          if [ "${{ matrix.pods }}" = "10000" ] && { [ "${{ github.event_name }}" != "workflow_dispatch" ] || [ "${{ github.event.inputs.large }}" != "true" ]; }; then
+            echo run=false >> "$GITHUB_OUTPUT"
+          else
+            echo run=true >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v4
+        if: steps.gate.outputs.run == 'true'
+      - uses: actions/setup-node@v4
+        if: steps.gate.outputs.run == 'true'
+        with:
+          node-version: 22
+          cache: yarn
+          cache-dependency-path: pod-provider/backend/yarn.lock
+      - name: Install backend dependencies (as backend.yml does)
+        if: steps.gate.outputs.run == 'true'
+        env:
+          SHARP_FORCE_GLOBAL_LIBVIPS: '1'
+          npm_config_build_from_source: 'true'
+        run: |
+          set -euo pipefail
+          git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+          sed -i 's#ssh://git@github.com/#https://github.com/#g; s#git+ssh://git@github.com/#git+https://github.com/#g; s#git@github.com:#https://github.com/#g' yarn.lock
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libvips-dev pkg-config build-essential python3
+          for attempt in 1 2 3; do
+            yarn install && exit 0
+            [ "$attempt" -eq 3 ] && exit 1
+            sleep $(( 7 * attempt * attempt ))
+          done
+      - name: Start Redis (production image and settings) and the store
+        if: steps.gate.outputs.run == 'true'
+        run: |
+          set -euo pipefail
+          docker run -d --name redis -p 127.0.0.1:6379:6379 redis:8.2.11-alpine \
+            redis-server --appendonly yes --appendfsync everysec --maxmemory-policy noeviction
+          mkdir -p /tmp/store-data
+          limits="--memory $STORE_MEMORY --memory-swap $STORE_MEMORY --cpus $STORE_CPUS"
+          if [ "${{ matrix.kind }}" = fuseki ]; then
+            # Production docker-compose.yml: 1200 MiB heap, 32 KB Jetty response buffer, open-file limit, admin password
+            docker run -d --name store $limits --ulimit nofile=1048576:1048576 \
+              -e ADMIN_PASSWORD="$STORE_PASSWORD" -e JVM_ARGS=-Xmx1200M -v /tmp/store-data:/fuseki \
+              -v "$PWD/../fuseki/jetty-small-output-buffer.xml:/fuseki-jetty/jetty-small-output-buffer.xml:ro" \
+              -p 127.0.0.1:3030:3030 "$FUSEKI_IMAGE" /jena-fuseki/fuseki-server --jetty-config=/fuseki-jetty/jetty-small-output-buffer.xml
+          else
+            # Upstream's image as shipped (password on, MAX_OPEN_DATASETS=100, CLOSE_AFTER=300 s), optionally QUERY_TIMEOUT
+            docker run -d --name store $limits -e ADMIN_PASSWORD="$STORE_PASSWORD" \
+              ${{ matrix.queryTimeout && format('-e QUERY_TIMEOUT={0}', matrix.queryTimeout) || '' }} \
+              -v /tmp/store-data:/data -p 127.0.0.1:3030:3030 "$OXIGRAPH_IMAGE"
+          fi
+          for i in $(seq 1 90); do curl -fs 'http://127.0.0.1:3030/$/ping' >/dev/null && break; sleep 2; done
+          curl -fs 'http://127.0.0.1:3030/$/ping' >/dev/null || { docker logs store | tail -50; exit 1; }
+          docker image inspect --format '{{index .RepoDigests 0}}' "$(docker inspect -f '{{.Config.Image}}' store)"
+          docker inspect -f 'memory={{.HostConfig.Memory}} nanoCpus={{.HostConfig.NanoCpus}}' store
+          nproc; free -m
+      - name: Benchmark through the backend
+        if: steps.gate.outputs.run == 'true'
+        run: |
+          node scripts/triplestore-backend-bench.js --kind ${{ matrix.kind }} --url http://127.0.0.1:3030/ \
+            --password "$STORE_PASSWORD" --redis redis://127.0.0.1:6379/0 --pods ${{ matrix.pods }} \
+            --resources ${{ matrix.resources }} --container store --data-dir /tmp/store-data --out /tmp/backend-path.json \
+            2>&1 | grep -v '^\s*at ' | tail -400
+      - name: Store state, threads and log
+        if: steps.gate.outputs.run == 'true' && always()
+        run: |
+          docker inspect -f 'running={{.State.Running}} oomKilled={{.State.OOMKilled}} exit={{.State.ExitCode}}' store || true
+          docker exec store sh -c 'grep -E "Threads|VmRSS" /proc/1/status' 2>/dev/null || true
+          echo "disk=$(sudo du -sh /tmp/store-data | cut -f1)"
+          docker logs --tail 60 store 2>&1 | tail -60
+      - name: Result
+        if: steps.gate.outputs.run == 'true' && always()
+        working-directory: .
+        run: |
+          echo '::group::backend-path.json'
+          cat /tmp/backend-path.json 2>/dev/null || echo 'no result file'
+          echo '::endgroup::'
+      - uses: actions/upload-artifact@v4
+        if: steps.gate.outputs.run == 'true' && always()
+        with:
+          name: backend-path-${{ matrix.kind }}-${{ matrix.pods }}${{ matrix.queryTimeout && '-timeout' || '' }}
+          path: /tmp/backend-path.json

@@ -10,13 +10,22 @@
  * Configuration via environment variables:
  *   TRUST_EVAL_MODE            'observe' (default) | 'enforce'
  *   TRUST_EVAL_BLOCK_THRESHOLD  float 0–1 (default 0.9)
- *     In enforce mode, any enabled filter-scoped trust source whose weight
- *     meets or exceeds this threshold will cause the activity to be blocked.
+ *     In enforce mode, an enabled filter-scoped trust source whose weight
+ *     meets or exceeds this threshold blocks the activity when the source
+ *     applies to it (see sourceMembership below).
+ *
+ * Only domain-blocklist sources with a domain pattern are evaluated against
+ * the activity here: they apply when the actor's host is that domain or one
+ * of its subdomains (utils/domain-blocks.js). Other source types (relays,
+ * lists, labelers, Fediseer, remote blocklist URLs) publish data this
+ * middleware does not read, so they are logged as scope-only matches and
+ * never block on their own.
  */
 
 const { Errors } = require('moleculer');
 const { getDatasetFromUri } = require('@semapps/ldp');
 const { sanitizeSparqlQuery } = require('@semapps/triplestore');
+const { parseDomainPattern, hostOf, domainPatternMatchesHost } = require('../utils/domain-blocks');
 
 const TRUST_SOURCE_CLASS = 'https://activitypods.org/ns/core#TrustSource';
 
@@ -121,6 +130,93 @@ const activityRelevantScopes = activity => {
   return scopes;
 };
 
+// --- Trust sources ---------------------------------------------------
+
+/**
+ * Loads the enabled trust sources stored in a pod (JSON-LD compacted with
+ * CONTEXT). Returns [] when there are none.
+ */
+async function loadEnabledTrustSources(broker, webId) {
+  const u = new URL(webId);
+  u.hash = '';
+  const base = u.toString().replace(/\/?$/, '/');
+  const dataBase = `${base}data/`;
+  const dataset = getDatasetFromUri(webId);
+
+  const rows = await broker.call('triplestore.query', {
+    query: sanitizeSparqlQuery`
+      SELECT DISTINCT ?resource
+      WHERE {
+        ?resource a <${TRUST_SOURCE_CLASS}> .
+        FILTER(STRSTARTS(STR(?resource), "${dataBase}"))
+      }
+    `,
+    dataset,
+    webId: 'system'
+  });
+
+  if (!rows || rows.length === 0) return [];
+
+  const uris = rows.map(row => row?.resource?.value).filter(Boolean);
+
+  const trustSources = (
+    await Promise.all(
+      uris.map(async resourceUri => {
+        try {
+          return await broker.call('ldp.resource.get', {
+            resourceUri,
+            webId: 'system',
+            accept: 'application/ld+json',
+            jsonContext: CONTEXT
+          });
+        } catch {
+          return null;
+        }
+      })
+    )
+  ).filter(Boolean);
+
+  return trustSources.filter(ts => normalizeBoolean(ts.enabled));
+}
+
+/**
+ * Whether a trust source applies to an actor:
+ *   applies    the source's verdict concerns this actor
+ *   evaluated  membership was actually checked here (only then may it block)
+ */
+const sourceMembership = (trustSource, actorHost) => {
+  const sourceType = scalarValue(trustSource.sourceType);
+  if (sourceType === 'domain-blocklist') {
+    const source = scalarValue(trustSource.source);
+    // A remote blocklist URL is not fetched here, so it cannot match.
+    if (!parseDomainPattern(source)) return { applies: false, evaluated: false };
+    return { applies: domainPatternMatchesHost(source, actorHost), evaluated: true };
+  }
+  return { applies: true, evaluated: false };
+};
+
+/**
+ * Returns the first enabled domain-blocklist source with the filter:actor
+ * scope whose domain covers the actor's host, or null. Used where a pod acts
+ * on someone's behalf (an account move following a new account) and must not
+ * reach a domain its owner blocked.
+ */
+async function findActorDomainBlock(broker, webId, actorUri) {
+  const host = hostOf(actorUri);
+  if (!host) return null;
+  const sources = await loadEnabledTrustSources(broker, webId);
+  return (
+    sources.find(
+      ts =>
+        scalarValue(ts.sourceType) === 'domain-blocklist' &&
+        normalizeScopes(ts.scopes).includes('filter:actor') &&
+        domainPatternMatchesHost(scalarValue(ts.source), host)
+    ) || null
+  );
+}
+
+const resolveTrustEvalMode = (value = process.env.TRUST_EVAL_MODE) => (value === 'enforce' ? 'enforce' : 'observe');
+
 // --- Core evaluation --------------------------------------------------
 
 /**
@@ -141,47 +237,9 @@ async function evaluateActivity(ctx, blockThreshold) {
   const activityId = activity.id || activity['@id'];
   const actorUri = typeof activity.actor === 'string' ? activity.actor : activity.actor?.id || activity.actor?.['@id'];
   const activityType = normalizeType(activity.type || activity['@type']);
+  const actorHost = hostOf(actorUri);
 
-  const u = new URL(webId);
-  u.hash = '';
-  const base = u.toString().replace(/\/?$/, '/');
-  const dataBase = `${base}data/`;
-  const dataset = getDatasetFromUri(webId);
-
-  const rows = await ctx.broker.call('triplestore.query', {
-    query: sanitizeSparqlQuery`
-      SELECT DISTINCT ?resource
-      WHERE {
-        ?resource a <${TRUST_SOURCE_CLASS}> .
-        FILTER(STRSTARTS(STR(?resource), "${dataBase}"))
-      }
-    `,
-    dataset,
-    webId: 'system'
-  });
-
-  if (!rows || rows.length === 0) return null;
-
-  const uris = rows.map(row => row?.resource?.value).filter(Boolean);
-
-  const trustSources = (
-    await Promise.all(
-      uris.map(async resourceUri => {
-        try {
-          return await ctx.broker.call('ldp.resource.get', {
-            resourceUri,
-            webId: 'system',
-            accept: 'application/ld+json',
-            jsonContext: CONTEXT
-          });
-        } catch {
-          return null;
-        }
-      })
-    )
-  ).filter(Boolean);
-
-  const enabledSources = trustSources.filter(ts => normalizeBoolean(ts.enabled));
+  const enabledSources = await loadEnabledTrustSources(ctx.broker, webId);
   if (enabledSources.length === 0) return null;
 
   const relevantScopes = activityRelevantScopes(activity);
@@ -190,20 +248,23 @@ async function evaluateActivity(ctx, blockThreshold) {
     const tsScopes = normalizeScopes(ts.scopes);
     const hit = tsScopes.filter(s => relevantScopes.has(s));
     if (hit.length === 0) return [];
+    const membership = sourceMembership(ts, actorHost);
+    if (!membership.applies) return [];
     return [
       {
         trustSourceUri: ts['@id'] || ts.id,
         source: scalarValue(ts.source),
         sourceType: scalarValue(ts.sourceType),
         weight: normalizeNumber(ts.weight),
-        matchedScopes: hit
+        matchedScopes: hit,
+        evaluated: membership.evaluated
       }
     ];
   });
 
-  // shouldBlock: any matched source has a filter scope AND weight >= threshold
+  // shouldBlock: an evaluated source applies, has a filter scope AND weight >= threshold
   const shouldBlock = matches.some(
-    m => normalizeNumber(m.weight) >= blockThreshold && m.matchedScopes.some(s => FILTER_SCOPES.has(s))
+    m => m.evaluated && normalizeNumber(m.weight) >= blockThreshold && m.matchedScopes.some(s => FILTER_SCOPES.has(s))
   );
 
   return {
@@ -287,3 +348,7 @@ const TrustEvaluatorMiddleware = ({
 });
 
 module.exports = TrustEvaluatorMiddleware;
+module.exports.evaluateActivity = evaluateActivity;
+module.exports.loadEnabledTrustSources = loadEnabledTrustSources;
+module.exports.findActorDomainBlock = findActorDomainBlock;
+module.exports.resolveTrustEvalMode = resolveTrustEvalMode;

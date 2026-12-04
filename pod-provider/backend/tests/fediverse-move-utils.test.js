@@ -1,0 +1,144 @@
+const {
+  MOVE_COOLDOWN_MS,
+  normalizeHttpIri,
+  isActorDocument,
+  extractAliases,
+  extractMovedTo,
+  parseAccountHandle,
+  extractActivityPubHref,
+  validateInboundMove,
+  verifyTargetAliases,
+  evaluateMoveCooldown,
+  buildFollowLookupQuery
+} = require('../utils/fediverse-move');
+
+const OLD = 'https://old.example/users/alice';
+const NEW = 'https://new.example/users/alice';
+
+const actor = (id, extra = {}) => ({
+  id,
+  type: 'Person',
+  inbox: `${id}/inbox`,
+  outbox: `${id}/outbox`,
+  ...extra
+});
+
+describe('fediverse-move utils', () => {
+  test('normalizeHttpIri accepts https actor URIs and rejects unsafe ones', () => {
+    expect(normalizeHttpIri(OLD)).toBe(OLD);
+    expect(normalizeHttpIri({ id: OLD })).toBe(OLD);
+    expect(normalizeHttpIri('http://old.example/users/alice')).toBeNull();
+    expect(normalizeHttpIri('http://localhost:3000/alice', { allowHttp: true })).toBe('http://localhost:3000/alice');
+    expect(normalizeHttpIri('https://user:pass@old.example/a')).toBeNull();
+    expect(normalizeHttpIri('https://old.example/a> . } DROP')).toBeNull();
+    expect(normalizeHttpIri('javascript:alert(1)')).toBeNull();
+    expect(normalizeHttpIri('')).toBeNull();
+    expect(normalizeHttpIri(`https://old.example/${'a'.repeat(3000)}`)).toBeNull();
+  });
+
+  test('extractAliases reads compact, prefixed, full-IRI and node-reference forms', () => {
+    expect(extractAliases({ alsoKnownAs: OLD })).toEqual([OLD]);
+    expect(extractAliases({ alsoKnownAs: [OLD, { id: NEW }, OLD] })).toEqual([OLD, NEW]);
+    expect(extractAliases({ 'as:alsoKnownAs': { '@id': OLD } })).toEqual([OLD]);
+    expect(extractAliases({ 'https://www.w3.org/ns/activitystreams#alsoKnownAs': [OLD] })).toEqual([OLD]);
+    expect(extractAliases(null)).toEqual([]);
+  });
+
+  test('extractMovedTo reads movedTo in its compact and expanded forms', () => {
+    expect(extractMovedTo({ movedTo: NEW })).toBe(NEW);
+    expect(extractMovedTo({ 'as:movedTo': { id: NEW } })).toBe(NEW);
+    expect(extractMovedTo({ 'https://w3id.org/fep/7628#movedTo': NEW })).toBe(NEW);
+    expect(extractMovedTo({})).toBeNull();
+  });
+
+  test('parseAccountHandle accepts Mastodon address forms', () => {
+    expect(parseAccountHandle('@alice@Old.Example')).toEqual({
+      username: 'alice',
+      domain: 'old.example',
+      acct: 'alice@old.example'
+    });
+    expect(parseAccountHandle('alice@old.example').acct).toBe('alice@old.example');
+    expect(parseAccountHandle('acct:alice@old.example').acct).toBe('alice@old.example');
+    expect(parseAccountHandle('alice')).toBeNull();
+    expect(parseAccountHandle('alice@')).toBeNull();
+    expect(parseAccountHandle('a l@old.example')).toBeNull();
+    expect(parseAccountHandle('alice@-bad-.example')).toBeNull();
+    expect(parseAccountHandle('https://old.example/users/alice')).toBeNull();
+  });
+
+  test('extractActivityPubHref picks the ActivityPub self link only', () => {
+    expect(
+      extractActivityPubHref({
+        links: [
+          { rel: 'http://webfinger.net/rel/profile-page', type: 'text/html', href: 'https://old.example/@alice' },
+          { rel: 'self', type: 'application/activity+json', href: OLD }
+        ]
+      })
+    ).toBe(OLD);
+    expect(
+      extractActivityPubHref({
+        links: [
+          { rel: 'self', type: 'application/ld+json; profile="https://www.w3.org/ns/activitystreams"', href: OLD }
+        ]
+      })
+    ).toBe(OLD);
+    expect(extractActivityPubHref({ links: [{ rel: 'self', type: 'text/html', href: OLD }] })).toBeNull();
+    expect(extractActivityPubHref(null)).toBeNull();
+  });
+
+  test('isActorDocument requires an actor type, an id and an inbox', () => {
+    expect(isActorDocument(actor(NEW))).toBe(true);
+    expect(isActorDocument({ ...actor(NEW), type: 'Note' })).toBe(false);
+    expect(isActorDocument({ id: NEW, type: 'Person' })).toBe(false);
+    expect(isActorDocument({ ...actor(NEW), type: ['as:Service'] })).toBe(true);
+  });
+
+  test('validateInboundMove requires actor === object and a distinct target', () => {
+    expect(validateInboundMove({ type: 'Move', actor: OLD, object: OLD, target: NEW })).toEqual({
+      ok: true,
+      actorUri: OLD,
+      objectUri: OLD,
+      targetUri: NEW
+    });
+    expect(validateInboundMove({ type: 'Move', actor: OLD, object: { id: OLD }, target: { id: NEW } }).ok).toBe(true);
+    expect(validateInboundMove({ type: 'Move', actor: NEW, object: OLD, target: NEW }).reason).toBe(
+      'actor_is_not_object'
+    );
+    expect(validateInboundMove({ type: 'Move', actor: OLD, object: OLD, target: OLD }).reason).toBe('target_is_object');
+    expect(validateInboundMove({ type: 'Move', actor: OLD, object: OLD }).reason).toBe('missing_fields');
+    expect(validateInboundMove({ type: 'Follow', actor: OLD, object: OLD, target: NEW }).reason).toBe('not_move');
+  });
+
+  test('verifyTargetAliases requires the target to alias the moved actor', () => {
+    expect(verifyTargetAliases(actor(NEW, { alsoKnownAs: [OLD] }), NEW, OLD)).toEqual({ ok: true });
+    expect(verifyTargetAliases(actor(NEW, { alsoKnownAs: [] }), NEW, OLD).reason).toBe('target_missing_alias');
+    expect(verifyTargetAliases(actor(NEW), NEW, OLD).reason).toBe('target_missing_alias');
+    expect(verifyTargetAliases(actor('https://evil.example/x', { alsoKnownAs: [OLD] }), NEW, OLD).reason).toBe(
+      'target_id_mismatch'
+    );
+    expect(verifyTargetAliases({ id: NEW, type: 'Note', alsoKnownAs: [OLD] }, NEW, OLD).reason).toBe(
+      'target_not_actor'
+    );
+  });
+
+  test('evaluateMoveCooldown enforces 30 days between moves', () => {
+    const now = Date.parse('2026-12-04T00:00:00.000Z');
+    expect(evaluateMoveCooldown(null, now)).toEqual({ allowed: true, retryAt: null });
+    expect(evaluateMoveCooldown('not a date', now).allowed).toBe(true);
+
+    const recent = new Date(now - 5 * 24 * 60 * 60 * 1000).toISOString();
+    const result = evaluateMoveCooldown(recent, now);
+    expect(result.allowed).toBe(false);
+    expect(result.retryAt).toBe(new Date(Date.parse(recent) + MOVE_COOLDOWN_MS).toISOString());
+
+    const old = new Date(now - MOVE_COOLDOWN_MS - 1).toISOString();
+    expect(evaluateMoveCooldown(old, now).allowed).toBe(true);
+  });
+
+  test('SPARQL builders refuse IRIs that would break out of an IRI reference', () => {
+    expect(() => buildFollowLookupQuery('https://a.example/outbox', 'https://b.example/x> . }')).toThrow();
+    expect(buildFollowLookupQuery('https://a.example/outbox', OLD, { pendingOnly: true })).toContain(
+      'FILTER NOT EXISTS'
+    );
+  });
+});

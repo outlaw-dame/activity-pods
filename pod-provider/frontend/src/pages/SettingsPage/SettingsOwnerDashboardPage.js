@@ -17,6 +17,8 @@ import ArrowForwardIosIcon from '@mui/icons-material/ArrowForwardIos';
 import AppsIcon from '@mui/icons-material/Apps';
 import FileCopyIcon from '@mui/icons-material/FileCopy';
 import ViewListIcon from '@mui/icons-material/ViewList';
+import SwapHorizIcon from '@mui/icons-material/SwapHoriz';
+import FileUploadIcon from '@mui/icons-material/FileUpload';
 import Header from '../../common/Header';
 import useContactLink from '../../hooks/useContactLink';
 import SettingsItem from './SettingsItem';
@@ -82,6 +84,20 @@ const SettingsOwnerDashboardPage = () => {
             icon={<AccountTreeIcon />}
             label="app.setting.atproto_link"
             value={translate('app.setting.atproto_link_description')}
+            actionIcon={<ArrowForwardIosIcon />}
+          />
+          <SettingsItem
+            onClick={() => navigate('/settings/move')}
+            icon={<SwapHorizIcon />}
+            label="app.setting.move_account_here"
+            value={translate('app.setting.move_account_here_description')}
+            actionIcon={<ArrowForwardIosIcon />}
+          />
+          <SettingsItem
+            onClick={() => navigate('/settings/import')}
+            icon={<FileUploadIcon />}
+            label="app.setting.mastodon_import"
+            value={translate('app.setting.mastodon_import_description')}
             actionIcon={<ArrowForwardIosIcon />}
           />
           <SettingsItem

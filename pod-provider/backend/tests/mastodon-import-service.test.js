@@ -4,6 +4,8 @@ jest.mock('@semapps/ldp', () => ({
 }));
 
 const serviceDefinition = require('../services/mastodon-import.service');
+const { PENDING_FOLLOW_MAX_AGE_MS } = require('../utils/fediverse-move');
+const { answerPendingFollowQuery } = require('./support/pending-follow-query');
 
 const ALICE = 'https://pod.example/alice';
 const actorFor = acct => `https://${acct.split('@')[1]}/users/${acct.split('@')[0]}`;
@@ -23,7 +25,9 @@ function createHarness({
   actor = { id: ALICE, outbox: `${ALICE}/outbox`, blocked: `${ALICE}/blocked` },
   rateLimited = false,
   // Trust source id -> number of reads that fail before it can be read (Infinity: never).
-  unreadableSources = {}
+  unreadableSources = {},
+  // Earlier Follows in the outbox: { id, object, published, answered, undone }.
+  outboxFollows = []
 } = {}) {
   const service = {
     name: 'mastodon-import',
@@ -66,6 +70,12 @@ function createHarness({
           return [{ block: { value: `${ALICE}/activities/block` } }];
         }
         if (params.query.includes('as:Follow') && followStored) return [{ follow: { value: `${ALICE}/f` } }];
+        if (params.query.includes('as:Follow') && params.query.includes('FILTER NOT EXISTS')) {
+          return answerPendingFollowQuery(
+            params.query,
+            outboxFollows.map(follow => ({ outbox: actor.outbox, ...follow }))
+          );
+        }
         if (params.query.includes('TrustSource')) {
           return existingSources.filter(item => item['@id']).map(item => ({ resource: { value: item['@id'] } }));
         }
@@ -310,6 +320,38 @@ describe('mastodon-import', () => {
       ['followed', undefined]
     ]);
     expect(posted.map(activity => activity.object)).toEqual([actorFor('friend@good.example')]);
+  });
+
+  test('follows again an account whose accepted Follow was later dropped by reconciliation', async () => {
+    const hourAgo = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+    const { run, posted } = createHarness({
+      // Not in the following collection any more; the old Follows have no Undo.
+      outboxFollows: [
+        // Accepted, then removed by internal-followers-sync-api.unfollow.
+        { id: `${ALICE}/activities/f1`, object: actorFor('carol@one.example'), published: hourAgo, answered: 'Accept' },
+        // Accepted without a stored Accept (Mastodon), long ago, then removed.
+        {
+          id: `${ALICE}/activities/f2`,
+          object: actorFor('dave@two.example'),
+          published: new Date(Date.now() - PENDING_FOLLOW_MAX_AGE_MS - 60000).toISOString()
+        },
+        // Sent an hour ago, no answer yet: still pending.
+        { id: `${ALICE}/activities/f3`, object: actorFor('erin@three.example'), published: hourAgo }
+      ]
+    });
+    const result = await run({
+      type: 'following',
+      csv: 'carol@one.example\ndave@two.example\nerin@three.example\n'
+    });
+    expect(result.rows.map(row => [row.value, row.status, row.reason])).toEqual([
+      ['carol@one.example', 'followed', undefined],
+      ['dave@two.example', 'followed', undefined],
+      ['erin@three.example', 'already_present', 'follow_pending']
+    ]);
+    expect(posted.map(activity => activity.object)).toEqual([
+      actorFor('carol@one.example'),
+      actorFor('dave@two.example')
+    ]);
   });
 
   test('reads the blocked collection under bl:blocked when importing blocks', async () => {

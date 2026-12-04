@@ -13,6 +13,7 @@ const {
   isTransientError,
   isTransientLocalError,
   isRequestTimeout,
+  PENDING_FOLLOW_MAX_AGE_MS,
   buildMoveLookupQuery,
   buildFollowLookupQuery
 } = require('../utils/fediverse-move');
@@ -145,6 +146,19 @@ describe('fediverse-move utils', () => {
     expect(buildFollowLookupQuery('https://a.example/outbox', OLD, { pendingOnly: true })).toContain(
       'FILTER NOT EXISTS'
     );
+  });
+
+  test('a pending Follow is recent, not undone, and has no Accept or Reject stored', () => {
+    const now = Date.parse('2026-12-04T12:00:00.000Z');
+    const query = buildFollowLookupQuery('https://a.example/outbox', OLD, { pendingOnly: true, now });
+    expect(query).toContain(
+      `FILTER(?published >= "${new Date(now - PENDING_FOLLOW_MAX_AGE_MS).toISOString()}"^^xsd:dateTime)`
+    );
+    expect(query).toContain('?undo a as:Undo');
+    expect(query).toContain('VALUES ?answerType { as:Accept as:Reject }');
+    expect(PENDING_FOLLOW_MAX_AGE_MS).toBe(24 * 60 * 60 * 1000);
+    // The plain lookup (the Follow an Undo refers to) is unchanged.
+    expect(buildFollowLookupQuery('https://a.example/outbox', OLD)).not.toContain('xsd:dateTime');
   });
 
   test('blockedCollectionOf uses the same fallbacks as the blocked collection service', () => {

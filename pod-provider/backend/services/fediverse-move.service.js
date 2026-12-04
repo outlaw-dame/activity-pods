@@ -929,8 +929,10 @@ module.exports = {
 
       const outbox = idOf(recipient.outbox);
       let followed = false;
-      // A Follow already sent, accepted or still pending, is not sent again:
-      // a retry after a failed Undo must not post a second Follow.
+      // A Follow already accepted (in the following collection) or sent
+      // recently and not answered yet is not sent again: a retry after a failed
+      // Undo must not post a second Follow. An accepted Follow whose account
+      // has since left the collection (e.g. a reconciled unfollow) is sent again.
       const alreadyFollowing =
         (await this.isFollowing(ctx, recipientUri, targetUri, dataset)) ||
         (await this.hasPendingFollow(ctx, outbox, targetUri, dataset));
@@ -967,9 +969,10 @@ module.exports = {
     },
 
     /**
-     * Whether the outbox holds a Follow of `followedUri` that was not undone
-     * (sent, possibly not accepted yet). Errors propagate: a failed lookup must
-     * not read as "no Follow", or a retry could follow twice.
+     * Whether the outbox holds a Follow of `followedUri` that may still be
+     * waiting for an answer: recent, not undone, no Accept or Reject stored
+     * (buildFollowLookupQuery pendingOnly). Errors propagate: a failed lookup
+     * must not read as "no Follow", or a retry could follow twice.
      */
     async hasPendingFollow(ctx, outbox, followedUri, dataset) {
       const outboxUri = normalizeHttpIri(outbox, { allowHttp: true });

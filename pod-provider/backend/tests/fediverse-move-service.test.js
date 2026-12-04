@@ -7,6 +7,8 @@ jest.mock('@semapps/ldp', () => ({
 }));
 
 const serviceDefinition = require('../services/fediverse-move.service');
+const { PENDING_FOLLOW_MAX_AGE_MS } = require('../utils/fediverse-move');
+const { answerPendingFollowQuery } = require('./support/pending-follow-query');
 
 const BASE = 'https://pod.example';
 const ALICE = `${BASE}/alice`;
@@ -88,16 +90,12 @@ function createCtx({ webId = ALICE, actors = {}, following = {}, queries = {}, r
         if (params.query.includes('as:target')) return queries.storedMoves || [];
         if (params.query.includes('as:Move')) return queries.lastMove || [];
         if (params.query.includes('as:Follow') && params.query.includes('FILTER NOT EXISTS')) {
-          // Pending Follow lookup: a Follow this fake outbox stored for that object.
+          // Pending Follow lookup: earlier outbox Follows plus the ones posted here (just now).
           if (queries.pendingFollow instanceof Error) throw queries.pendingFollow;
-          return posted
-            .filter(
-              a =>
-                a.type === 'Follow' &&
-                params.query.includes(`<${a.collectionUri}>`) &&
-                params.query.includes(`<${a.object}>`)
-            )
-            .map(a => ({ follow: { value: a.id } }));
+          const sent = posted
+            .filter(a => a.type === 'Follow')
+            .map(a => ({ id: a.id, outbox: a.collectionUri, object: a.object }));
+          return answerPendingFollowQuery(params.query, [...(queries.outboxFollows || []), ...sent]);
         }
         if (params.query.includes('as:Follow')) return queries.follow || [];
         if (params.query.includes('?block')) {
@@ -481,6 +479,69 @@ describe('fediverse-move: inbound Move', () => {
     } finally {
       jest.useRealTimers();
     }
+  });
+
+  test('follows the target again when its earlier Follow was accepted and later dropped by reconciliation', async () => {
+    // Bob followed NEW before; the follow was accepted, then removed from the
+    // following collection by internal-followers-sync-api.unfollow (no Undo stored).
+    const earlier = {
+      outbox: `${BOB}/outbox`,
+      object: NEW,
+      published: new Date(Date.now() - 60 * 60 * 1000).toISOString()
+    };
+    for (const history of [
+      [{ ...earlier, id: `${BOB}/activities/follow-new-accepted`, answered: 'Accept' }],
+      [
+        {
+          ...earlier,
+          id: `${BOB}/activities/follow-new-old`,
+          published: new Date(Date.now() - PENDING_FOLLOW_MAX_AGE_MS - 60000).toISOString()
+        }
+      ]
+    ]) {
+      const service = createService({ remoteDocs: { [NEW]: remoteActor(NEW, { alsoKnownAs: [OLD] }) } });
+      const { ctx, posted } = createCtx({
+        webId: 'system',
+        actors: { [BOB]: localActor(BOB) },
+        following: { [BOB]: [OLD] },
+        queries: { follow: [{ follow: { value: `${BOB}/activities/follow-old` } }], outboxFollows: history }
+      });
+      await expect(service.handleInboundMove(ctx, move, BOB)).resolves.toEqual({ status: 'migrated', followed: true });
+      expect(posted.map(a => a.type)).toEqual(['Follow', 'Undo']);
+      expect(posted[0]).toMatchObject({ actor: BOB, object: NEW });
+    }
+  });
+
+  test('a recent unanswered Follow of the target is not sent again', async () => {
+    const service = createService({ remoteDocs: { [NEW]: remoteActor(NEW, { alsoKnownAs: [OLD] }) } });
+    const { ctx, posted } = createCtx({
+      webId: 'system',
+      actors: { [BOB]: localActor(BOB) },
+      following: { [BOB]: [OLD] },
+      queries: {
+        follow: [{ follow: { value: `${BOB}/activities/follow-old` } }],
+        outboxFollows: [
+          {
+            id: `${BOB}/activities/follow-new`,
+            outbox: `${BOB}/outbox`,
+            object: NEW,
+            published: new Date(Date.now() - 60 * 60 * 1000).toISOString()
+          }
+        ]
+      }
+    });
+    await expect(service.handleInboundMove(ctx, move, BOB)).resolves.toEqual({ status: 'migrated', followed: false });
+    expect(posted.map(a => a.type)).toEqual(['Undo']);
+  });
+
+  test('the pending-Follow window covers the whole inbound Move retry schedule', () => {
+    const service = createService();
+    const { baseDelayMs, maxDelayMs, maxAttempts } = service.settings.inboundRetry;
+    let longest = 0;
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      longest += Math.min(maxDelayMs, baseDelayMs * 2 ** attempt);
+    }
+    expect(longest).toBeLessThan(PENDING_FOLLOW_MAX_AGE_MS);
   });
 
   test('retries when the relationship lookup fails transiently, and queues it when a job queue is configured', async () => {

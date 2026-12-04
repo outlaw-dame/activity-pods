@@ -8,7 +8,8 @@
  * Each account address is resolved with WebFinger and its actor fetched fresh
  * (fediverse-move.resolveActor, SSRF-guarded), then the pod's existing
  * mechanisms are used:
- *   following      Follow through the outbox (skipped when already followed or pending)
+ *   following      Follow through the outbox (skipped when already followed, or when a
+ *                  recent Follow is still unanswered)
  *   blocks         dashboard block entry (apods:Block) + Block activity, which the
  *                  activitypub.blocked service adds to the FEP-c648 blocked collection
  *   mutes          dashboard mute entry (apods:Mute), the source of the muted collection

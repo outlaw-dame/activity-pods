@@ -22,6 +22,20 @@ const MOVE_COOLDOWN_MS = 30 * 24 * 60 * 60 * 1000;
 const MAX_ALIASES = 10;
 const MAX_IRI_LENGTH = 2048;
 
+// How long a Follow with no Undo and no stored Accept or Reject may still be
+// waiting for an answer. Only a recent Follow counts as pending, because
+// acceptance is not always recorded: Mastodon's Accept ids carry a fragment
+// (#accepts/follows/…), and SemApps does not store such activities in the
+// inbox, while a follow later dropped by the followers-sync reconciliation
+// (internal-followers-sync-api.unfollow) leaves no Undo either. Without a bound
+// such a Follow would read as pending for ever and never be sent again.
+// 24 hours covers what the pending check is for: confirming a Follow post whose
+// answer was lost (seconds), a reimport the same day, and the whole inbound
+// Move retry schedule (about 5 hours with the default settings), with margin.
+// An older request still unanswered (a locked account) is sent again, which
+// servers treat as the same request.
+const PENDING_FOLLOW_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
 const ACTOR_TYPES = new Set(['Person', 'Service', 'Application', 'Group', 'Organization']);
 
 const asArray = value => {
@@ -287,20 +301,39 @@ const buildBlockLookupQuery = (blockedCollectionUri, targetUri) => sanitizeSparq
   LIMIT 1
 `;
 
-// Latest Follow of `objectUri` in the outbox; with `pendingOnly`, one that was not undone.
-const buildFollowLookupQuery = (outboxUri, objectUri, { pendingOnly = false } = {}) =>
+/**
+ * Latest Follow of `objectUri` in the outbox. With `pendingOnly`, a Follow that
+ * may still be waiting for an answer: not undone, with no Accept or Reject
+ * stored for it, and published within `maxPendingAgeMs` (see
+ * PENDING_FOLLOW_MAX_AGE_MS). An accepted Follow whose account is no longer in
+ * the following collection is therefore not pending, and the caller, having
+ * checked the collection, follows again.
+ */
+const buildFollowLookupQuery = (
+  outboxUri,
+  objectUri,
+  { pendingOnly = false, now = Date.now(), maxPendingAgeMs = PENDING_FOLLOW_MAX_AGE_MS } = {}
+) =>
   pendingOnly
     ? sanitizeSparqlQuery`
   PREFIX as: <https://www.w3.org/ns/activitystreams#>
+  PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
   SELECT ?follow
   WHERE {
     <${outboxUri}> as:items ?follow .
     ?follow a as:Follow ;
-            as:object <${objectUri}> .
+            as:object <${objectUri}> ;
+            as:published ?published .
+    FILTER(?published >= "${new Date(now - maxPendingAgeMs).toISOString()}"^^xsd:dateTime)
     FILTER NOT EXISTS {
       <${outboxUri}> as:items ?undo .
       ?undo a as:Undo ;
             as:object ?follow .
+    }
+    FILTER NOT EXISTS {
+      ?answer a ?answerType ;
+              as:object ?follow .
+      VALUES ?answerType { as:Accept as:Reject }
     }
   }
   LIMIT 1
@@ -326,6 +359,7 @@ module.exports = {
   FEP_7628_MOVED_TO,
   BL_BLOCKED,
   MOVE_COOLDOWN_MS,
+  PENDING_FOLLOW_MAX_AGE_MS,
   MAX_ALIASES,
   ACTOR_TYPES,
   asArray,

@@ -305,7 +305,16 @@ describe('BlockEnforcementMiddleware', () => {
         [create]: { id: create, type: 'Create', actor: CAROL, object: note },
         [note]: { id: note, type: 'Note', attributedTo: MALLORY }
       };
-      for (const objects of [embedded, embeddedActor, byId]) {
+      // The Create names its Note by a typed id-only node, or a one-item array of one: fetched as well.
+      const typedNode = {
+        [create]: { id: create, type: 'Create', actor: CAROL, object: { id: note, type: 'Note' } },
+        [note]: { id: note, type: 'Note', attributedTo: MALLORY }
+      };
+      const arrayNode = {
+        [create]: { id: create, type: 'Create', actor: CAROL, object: [{ id: note, type: 'Note' }] },
+        [note]: { id: note, type: 'Note', attributedTo: MALLORY }
+      };
+      for (const objects of [embedded, embeddedActor, byId, typedNode, arrayNode]) {
         const harness = createHarness({ objects });
         const { next, result } = inboxPost(harness, activityFrom(CAROL, 'Announce', { object: create }));
         // eslint-disable-next-line no-await-in-loop

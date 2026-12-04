@@ -147,7 +147,9 @@ jobs:
             --data 'SELECT (COUNT(*) AS ?c) WHERE { ?s ?p ?o }' http://localhost:3030/bench0/query | tee -a /tmp/restart.txt || true
           sleep 20
           docker stats --no-stream --format 'memory_after_restart={{.MemUsage}}' store | tee -a /tmp/restart.txt
-          echo "disk=$(sudo du -sh /tmp/store-data | cut -f1)" | tee -a /tmp/restart.txt
+          echo "disk=$(sudo du -sh /tmp/store-data | cut -f1)"
+          docker exec redis sh -c 'redis-cli info memory 2>/dev/null || valkey-cli info memory' | grep -E '^used_memory(_rss)?:' || true
+          docker exec redis sh -c 'redis-cli info server 2>/dev/null || valkey-cli info server' | grep -E '_version:' || true | tee -a /tmp/restart.txt
           sudo find /tmp/store-data -maxdepth 2 -type d | head -5
       - name: Summary
         if: steps.gate.outputs.run == 'true' && always()
@@ -169,7 +171,7 @@ jobs:
   # middleware chain (Redis cacher, WebACL in Pod-provider mode, #360 write checks), Pods written by those services,
   # both stores in containers with the same memory and CPU limits. Script: pod-provider/backend/scripts/triplestore-backend-bench.js
   backend-path:
-    name: Backend path ${{ matrix.tune || '' }} ${{ matrix.kind }} ${{ matrix.pods }} Pods ${{ matrix.queryTimeout && format('QUERY_TIMEOUT={0}', matrix.queryTimeout) || '' }}${{ matrix.maxOpen && format('MAX_OPEN_DATASETS={0}', matrix.maxOpen) || '' }}${{ matrix.workers && format(' workers={0}', matrix.workers) || '' }}${{ matrix.writeBuffer && format(' WRITE_BUFFER_SIZE={0}', matrix.writeBuffer) || '' }}
+    name: Backend path ${{ matrix.tune || '' }}${{ matrix.cache && format(' {0}', matrix.cache) || '' }} ${{ matrix.kind }} ${{ matrix.pods }} Pods ${{ matrix.queryTimeout && format('QUERY_TIMEOUT={0}', matrix.queryTimeout) || '' }}${{ matrix.maxOpen && format('MAX_OPEN_DATASETS={0}', matrix.maxOpen) || '' }}${{ matrix.workers && format(' workers={0}', matrix.workers) || '' }}${{ matrix.writeBuffer && format(' WRITE_BUFFER_SIZE={0}', matrix.writeBuffer) || '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 330
     continue-on-error: true
@@ -189,6 +191,9 @@ jobs:
           - { kind: oxigraph, pods: '10000', resources: '100', maxOpen: '2500', workers: '2', spreads: '50,500,2000', tune: 'tune' }
           - { kind: oxigraph, pods: '10000', resources: '100', maxOpen: '2500', workers: '3', spreads: '50,500,2000', tune: 'tune' }
           - { kind: oxigraph, pods: '10000', resources: '100', maxOpen: '2500', workers: '2', spreads: '50,500,2000', writeBuffer: '1048576', tune: 'tune' }
+          # Shared backend cache on Redis 8.2 (production compose) vs Valkey 9.1 (merged in #334), same run
+          - { kind: oxigraph, pods: '10000', resources: '100', maxOpen: '2500', workers: '2', spreads: '50,500,2000', cache: 'redis', tune: 'cachecmp' }
+          - { kind: oxigraph, pods: '10000', resources: '100', maxOpen: '2500', workers: '2', spreads: '50,500,2000', cache: 'valkey', tune: 'cachecmp' }
           - { kind: fuseki, pods: '10000', resources: '100' }
           - { kind: oxigraph, pods: '10000', resources: '100' }
     env:
@@ -204,7 +209,7 @@ jobs:
         id: gate
         working-directory: .
         run: |
-          label="${{ matrix.tune || '' }} ${{ matrix.kind }} ${{ matrix.pods }} Pods ${{ matrix.queryTimeout && format('QUERY_TIMEOUT={0}', matrix.queryTimeout) || '' }}${{ matrix.maxOpen && format('MAX_OPEN_DATASETS={0}', matrix.maxOpen) || '' }}${{ matrix.workers && format(' workers={0}', matrix.workers) || '' }}${{ matrix.writeBuffer && format(' WRITE_BUFFER_SIZE={0}', matrix.writeBuffer) || '' }}"
+          label="${{ matrix.tune || '' }}${{ matrix.cache && format(' {0}', matrix.cache) || '' }} ${{ matrix.kind }} ${{ matrix.pods }} Pods ${{ matrix.queryTimeout && format('QUERY_TIMEOUT={0}', matrix.queryTimeout) || '' }}${{ matrix.maxOpen && format('MAX_OPEN_DATASETS={0}', matrix.maxOpen) || '' }}${{ matrix.workers && format(' workers={0}', matrix.workers) || '' }}${{ matrix.writeBuffer && format(' WRITE_BUFFER_SIZE={0}', matrix.writeBuffer) || '' }}"
           only="${{ github.event.inputs.only }}"
           if [ "${{ matrix.pods }}" = "10000" ] && { [ "${{ github.event_name }}" != "workflow_dispatch" ] || [ "${{ github.event.inputs.large }}" != "true" ]; }; then
             echo run=false >> "$GITHUB_OUTPUT"
@@ -242,8 +247,13 @@ jobs:
         if: steps.gate.outputs.run == 'true'
         run: |
           set -euo pipefail
-          docker run -d --name redis -p 127.0.0.1:6379:6379 redis:8.2.11-alpine \
-            redis-server --appendonly yes --appendfsync everysec --maxmemory-policy noeviction
+          if [ "${{ matrix.cache }}" = valkey ]; then
+            docker run -d --name redis -p 127.0.0.1:6379:6379 valkey/valkey:9.1.4-alpine \
+              valkey-server --appendonly yes --appendfsync everysec --maxmemory-policy noeviction
+          else
+            docker run -d --name redis -p 127.0.0.1:6379:6379 redis:8.2.11-alpine \
+              redis-server --appendonly yes --appendfsync everysec --maxmemory-policy noeviction
+          fi
           mkdir -p /tmp/store-data
           limits="--memory $STORE_MEMORY --memory-swap $STORE_MEMORY --cpus $STORE_CPUS"
           if [ "${{ matrix.kind }}" = fuseki ]; then
@@ -279,6 +289,8 @@ jobs:
           docker inspect -f 'running={{.State.Running}} oomKilled={{.State.OOMKilled}} exit={{.State.ExitCode}}' store || true
           docker exec store sh -c 'grep -E "Threads|VmRSS" /proc/1/status' 2>/dev/null || true
           echo "disk=$(sudo du -sh /tmp/store-data | cut -f1)"
+          docker exec redis sh -c 'redis-cli info memory 2>/dev/null || valkey-cli info memory' | grep -E '^used_memory(_rss)?:' || true
+          docker exec redis sh -c 'redis-cli info server 2>/dev/null || valkey-cli info server' | grep -E '_version:' || true
           docker logs --tail 60 store 2>&1 | tail -60
       - name: Result
         if: steps.gate.outputs.run == 'true' && always()
@@ -292,3 +304,36 @@ jobs:
         with:
           name: backend-path-${{ strategy.job-index }}-${{ matrix.kind }}-${{ matrix.pods }}
           path: /tmp/backend-path.json
+
+  # The stream pattern the sidecar uses (XADD with XLEN admission, XREADGROUP, delete-on-ack) on Redis 8.2 vs Valkey 9.1
+  streams:
+    name: Streams ${{ matrix.server }}
+    if: github.event.inputs.jobs != 'backend-path' || contains(github.event.inputs.only, 'cachecmp')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { server: redis, image: 'redis:8.2.11-alpine', bin: redis-server }
+          - { server: valkey, image: 'valkey/valkey:9.1.4-alpine', bin: valkey-server }
+    defaults:
+      run:
+        working-directory: pod-provider/backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Start the server (production settings)
+        run: |
+          docker run -d --name kv --cpus 2 -p 127.0.0.1:6379:6379 ${{ matrix.image }} \
+            ${{ matrix.bin }} --appendonly yes --appendfsync everysec --maxmemory-policy noeviction
+          for i in $(seq 1 30); do docker exec kv sh -c 'redis-cli ping 2>/dev/null || valkey-cli ping' | grep -q PONG && break; sleep 1; done
+      - name: Install ioredis only
+        run: mkdir -p /tmp/sb && cd /tmp/sb && npm init -y >/dev/null && npm install --no-audit --no-fund ioredis@5
+      - name: Benchmark
+        run: |
+          NODE_PATH=/tmp/sb/node_modules node scripts/stream-bench.js --url redis://127.0.0.1:6379/0 \
+            --messages 200000 --size 1024 --producers 4 --consumers 4 --duration 60 --out /tmp/streams.json
+          docker stats --no-stream --format 'container memory={{.MemUsage}}' kv

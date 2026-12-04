@@ -4,6 +4,7 @@ const AccountEnrollmentMiddleware = require('./middlewares/account-enrollment');
 const AppControlMiddleware = require('./middlewares/app-control');
 const RemoteFetchRouterMiddleware = require('./middlewares/remote-fetch-router');
 const SanitizeStatusMessageMiddleware = require('./middlewares/sanitize-status-message');
+const UndoOwnershipMiddleware = require('./middlewares/undo-ownership');
 const HashtagNormalizationMiddleware = require('./middlewares/hashtag-normalization');
 const TrustEvaluatorMiddleware = require('./middlewares/trust-evaluator');
 const ContentWarningMiddleware = require('./middlewares/content-warning');
@@ -170,6 +171,9 @@ middlewares.push(AccountEnrollmentMiddleware());
 // Apply on every broker: any action may set ctx.meta.$statusMessage, and a
 // refused character there crashes the process that writes the HTTP response.
 middlewares.push(SanitizeStatusMessageMiddleware());
+// Apply on every broker that may run ActivityPub inbox handlers: an incoming Undo is honoured only when the
+// activity it undoes belongs to its sender. Off switch: POD_UNDO_OWNERSHIP_CHECK=false.
+middlewares.push(UndoOwnershipMiddleware());
 if (
   process.env.PAPER_LOCAL_NATIVE_AUTH ||
   process.env.PAPER_LOCAL_NATIVE_AUTH_DSN ||

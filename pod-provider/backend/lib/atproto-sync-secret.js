@@ -8,40 +8,34 @@
  * ACTIVITYPODS_TOKEN and then to a built-in development value, both of which
  * are now public, so:
  * - production refuses to start unless it holds its own random value of at
- *   least 32 bytes that is not one of the internal tokens and not retired;
+ *   least 32 bytes that is not one of the other secrets and not retired
+ *   (a retired value is refused in every environment);
  * - outside production an unset key gets a random per-process key (stored
  *   passwords then need re-entering after a restart) and a warning.
  *
- * Moving off an old key: list it in ATPROTO_SYNC_SECRET_KEY_PREVIOUS
- * (comma-separated, decrypt only). Stored passwords that only decrypt with a
- * previous key are re-encrypted with the current one, on use and by a one-time
- * sweep at startup; the sweep logs when the variable can be removed. The
- * value LEGACY_BUILT_IN_KEYWORD stands for the old built-in development value,
- * so it never has to be written down again.
+ * There is no migration path from the old fallback: no real accounts had
+ * stored passwords under it.
  */
 
 const crypto = require('crypto');
 const { INTERNAL_TOKEN_ENV_NAMES, isRetiredInternalToken } = require('./internal-bearer-token');
 
-const LEGACY_BUILT_IN_KEYWORD = 'legacy-built-in-default';
-// SHA-256 of the old built-in development value, which is also the AES key it
-// produced (the key is the SHA-256 of the secret).
-const LEGACY_BUILT_IN_KEY_HEX = '157ced771bacbc81552168d82355be8b1a50481d72eede6c924983c8b25e2f89';
 const MIN_PRODUCTION_KEY_BYTES = 32;
+// The key must not reuse any of these: rotating one would then silently change
+// the others.
+const MUST_DIFFER_FROM = Object.freeze([
+  ...INTERNAL_TOKEN_ENV_NAMES,
+  'SIGNING_API_TOKEN',
+  'OAUTH_SESSION_SECRET',
+  'SEMAPPS_COOKIE_SECRET'
+]);
 
 function deriveKey(secret) {
   return crypto.createHash('sha256').update(String(secret), 'utf8').digest();
 }
 
-function parsePrevious(raw) {
-  return String(raw || '')
-    .split(/[,\n]/)
-    .map(value => value.trim())
-    .filter(Boolean);
-}
-
 /**
- * Resolves the current key and any previous (decrypt-only) keys.
+ * Resolves the key.
  * Throws with a message naming the variable when the configuration can't be
  * used. Never returns or logs secret values.
  */
@@ -53,13 +47,13 @@ function resolveAtprotoSyncKeys({ env = process.env, production } = {}) {
   let ephemeral = false;
 
   if (secret) {
-    if (secret === LEGACY_BUILT_IN_KEYWORD || isRetiredInternalToken(secret)) {
+    if (isRetiredInternalToken(secret)) {
       throw new Error(
         'ATPROTO_SYNC_SECRET_KEY is set to a value that was published in this repository. ' +
-          'Set a new one (openssl rand -hex 32) and list the old one in ATPROTO_SYNC_SECRET_KEY_PREVIOUS.'
+          'Set a new one (openssl rand -hex 32).'
       );
     }
-    const borrowed = INTERNAL_TOKEN_ENV_NAMES.filter(
+    const borrowed = MUST_DIFFER_FROM.filter(
       name => typeof env[name] === 'string' && env[name].trim() && env[name].trim() === secret
     );
     if (borrowed.length > 0) {
@@ -84,14 +78,7 @@ function resolveAtprotoSyncKeys({ env = process.env, production } = {}) {
     );
   }
 
-  const previous = [];
-  for (const value of parsePrevious(env.ATPROTO_SYNC_SECRET_KEY_PREVIOUS)) {
-    const key = value === LEGACY_BUILT_IN_KEYWORD ? Buffer.from(LEGACY_BUILT_IN_KEY_HEX, 'hex') : deriveKey(value);
-    if (key.equals(current)) continue;
-    if (!previous.some(existing => existing.equals(key))) previous.push(key);
-  }
-
-  return { current, previous, ephemeral, warnings };
+  return { current, ephemeral, warnings };
 }
 
 function encryptWithKey(key, plaintext) {
@@ -110,26 +97,9 @@ function decryptWithKey(key, encoded) {
   return Buffer.concat([decipher.update(raw.subarray(28)), decipher.final()]).toString('utf8');
 }
 
-/**
- * Decrypts with the current key, then each previous key in order.
- * Returns { secret, usedPrevious }. Throws 'invalid_encrypted_secret' when no
- * key opens it.
- */
-function decryptWithKeys(encoded, { current, previous = [] }) {
-  for (const [index, key] of [current, ...previous].entries()) {
-    try {
-      return { secret: decryptWithKey(key, encoded), usedPrevious: index > 0 };
-    } catch {
-      // Try the next key; GCM authentication rejects a wrong key.
-    }
-  }
-  throw new Error('invalid_encrypted_secret');
-}
-
 module.exports = {
-  LEGACY_BUILT_IN_KEYWORD,
   MIN_PRODUCTION_KEY_BYTES,
-  decryptWithKeys,
+  decryptWithKey,
   encryptWithKey,
   resolveAtprotoSyncKeys
 };

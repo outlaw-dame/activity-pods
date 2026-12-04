@@ -113,20 +113,17 @@ Startup checks, on by default with no off switch:
   sessions.
 - `ATPROTO_SYNC_SECRET_KEY` encrypts the external ATProto passwords users
   store for list sync. It has no fallback any more: production refuses to
-  start unless it holds its own value of at least 32 bytes that is not one of
-  the internal tokens. Outside production an unset key is random per process,
-  so stored passwords need re-entering after a restart. The service needs
-  `ATPROTO_SYNC_SECRET_KEY=${{shared.ATPROTO_SYNC_SECRET_KEY}}` in its
-  variables.
-- Moving off the old key, once: until now the key was `ATPROTO_SYNC_SECRET_KEY`
-  if set, else `ACTIVITYPODS_TOKEN`, else a built-in development value. Put
-  whichever was in effect in `ATPROTO_SYNC_SECRET_KEY_PREVIOUS` (on Railway
-  `${{shared.ACTIVITYPODS_TOKEN}}`; for the built-in value write
-  `legacy-built-in-default`; several can be listed, comma-separated). About 30
-  seconds after start the backend re-encrypts every stored password that only
-  opens with a previous key and logs the counts. When it logs that
-  `ATPROTO_SYNC_SECRET_KEY_PREVIOUS` can be removed, remove it. Passwords used
-  before that are re-encrypted on use as well.
+  start unless it holds its own value of at least 32 bytes that differs from
+  the internal tokens, `SIGNING_API_TOKEN`, `OAUTH_SESSION_SECRET` and
+  `SEMAPPS_COOKIE_SECRET`. The old built-in development value is refused in
+  every environment. Outside production an unset key is random per process,
+  so stored passwords need re-entering after a restart (locally,
+  `scripts/start-local-services.sh` generates one and keeps it).
+- **Before the first deploy that includes this check**, add
+  `ATPROTO_SYNC_SECRET_KEY=${{shared.ATPROTO_SYNC_SECRET_KEY}}` to the
+  pod-backend service's variables in each Railway environment. The deploy
+  workflow creates the shared variable, but only the service reference makes
+  the backend see it; without it the backend refuses to start.
 - There is no built-in token. Outside production, a backend without one
   starts, but its internal signing API refuses every request.
 
@@ -140,7 +137,8 @@ public domains, with a trailing slash), `SEMAPPS_SPARQL_ENDPOINT=http://fuseki.r
 `SIDECAR_DELIVERY_HANDOFF_URL=http://fedify-sidecar.railway.internal:8080/webhook/outbox`,
 `SIDECAR_WEBHOOK_URL`, `POD_REMOTE_FETCH=shadow`,
 `SIDECAR_REMOTE_FETCH_URL=http://fedify-sidecar.railway.internal:8080/internal/ap/fetch`,
-`MEDIA_PRIVATE_BASE_URL` (the pipeline's private base). Frontend:
+`MEDIA_PRIVATE_BASE_URL` (the pipeline's private base),
+`ATPROTO_SYNC_SECRET_KEY=${{shared.ATPROTO_SYNC_SECRET_KEY}}`. Frontend:
 `REACT_APP_CONFIG_URL=https://<backend>/.well-known/config.js`.
 
 ## Rolling back by hand

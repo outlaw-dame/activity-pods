@@ -1,7 +1,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { decryptWithKeys, encryptWithKey, resolveAtprotoSyncKeys } = require('../../lib/atproto-sync-secret');
+const { decryptWithKey, encryptWithKey, resolveAtprotoSyncKeys } = require('../../lib/atproto-sync-secret');
 const fetch = require('node-fetch');
 const { MoleculerError } = require('moleculer').Errors;
 const { getDatasetFromUri } = require('@semapps/ldp');
@@ -268,7 +268,6 @@ module.exports = {
     // without its own ATPROTO_SYNC_SECRET_KEY (see lib/atproto-sync-secret.js).
     this._atprotoSyncKeys = resolveAtprotoSyncKeys();
     for (const warning of this._atprotoSyncKeys.warnings) this.logger.warn(`[ATProtoSync] ${warning}`);
-    this._atprotoSyncSecretMigrationTimer = null;
   },
 
   async started() {
@@ -391,17 +390,6 @@ module.exports = {
       }
     });
 
-    if (this._atprotoSyncKeys.previous.length > 0) {
-      // One-time re-encryption of stored passwords still on a previous key.
-      this._atprotoSyncSecretMigrationTimer = setTimeout(() => {
-        this._atprotoSyncSecretMigrationTimer = null;
-        this.migrateAtprotoSyncSecrets().catch(err => {
-          this.logger.warn('[ATProtoSync] Re-encrypting stored passwords failed: %s', err.message);
-        });
-      }, 30 * 1000);
-      this._atprotoSyncSecretMigrationTimer.unref?.();
-    }
-
     this._atprotoAutoSyncTimer = setInterval(
       () => {
         this.runAtprotoAutoSyncSweep().catch(err => {
@@ -419,10 +407,6 @@ module.exports = {
     if (this._atprotoAutoSyncTimer) {
       clearInterval(this._atprotoAutoSyncTimer);
       this._atprotoAutoSyncTimer = null;
-    }
-    if (this._atprotoSyncSecretMigrationTimer) {
-      clearTimeout(this._atprotoSyncSecretMigrationTimer);
-      this._atprotoSyncSecretMigrationTimer = null;
     }
 
     if (this._providerDataWriteChains?.size) {
@@ -6756,84 +6740,8 @@ module.exports = {
       return encryptWithKey(this._atprotoSyncKeys.current, secret);
     },
 
-    // Returns { secret, usedPrevious }: usedPrevious means only a key from
-    // ATPROTO_SYNC_SECRET_KEY_PREVIOUS opened it and it should be re-encrypted.
-    decryptAtprotoSecretDetailed(encoded) {
-      return decryptWithKeys(encoded, this._atprotoSyncKeys);
-    },
-
     decryptAtprotoSecret(encoded) {
-      return this.decryptAtprotoSecretDetailed(encoded).secret;
-    },
-
-    /**
-     * One pass over every account: stored passwords that only open with a
-     * previous key are re-encrypted with the current one. Writes only when the
-     * stored value is still the one that was read. Logs counts, never values.
-     */
-    async migrateAtprotoSyncSecrets() {
-      if (this._atprotoSyncSecretMigrationInFlight) return null;
-      this._atprotoSyncSecretMigrationInFlight = true;
-      const counts = { reencrypted: 0, current: 0, unreadable: 0, failed: 0 };
-      try {
-        const accounts = await this.broker.call('auth.account.find').catch(() => []);
-        for (const account of accounts) {
-          const webId = account?.webId || account?.['@id'];
-          if (!webId) continue;
-          const ctx = { meta: { webId }, call: (...args) => this.broker.call(...args) };
-          try {
-            const config = await this.getAtprotoSyncConfigValue(ctx, webId);
-            if (!config.encryptedSecret) continue;
-            let opened;
-            try {
-              opened = this.decryptAtprotoSecretDetailed(config.encryptedSecret);
-            } catch {
-              counts.unreadable += 1;
-              continue;
-            }
-            if (!opened.usedPrevious) {
-              counts.current += 1;
-              continue;
-            }
-            if (await this.reencryptAtprotoSyncSecret(ctx, webId, config.encryptedSecret, opened.secret)) {
-              counts.reencrypted += 1;
-            }
-          } catch {
-            counts.failed += 1;
-          }
-        }
-      } finally {
-        this._atprotoSyncSecretMigrationInFlight = false;
-      }
-      this.logger.info(
-        '[ATProtoSync] Stored passwords: %d re-encrypted with the current key, %d already current, %d unreadable with any configured key, %d accounts failed.',
-        counts.reencrypted,
-        counts.current,
-        counts.unreadable,
-        counts.failed
-      );
-      if (counts.failed === 0) {
-        this.logger.info(
-          '[ATProtoSync] No stored password needs a previous key any more: ATPROTO_SYNC_SECRET_KEY_PREVIOUS can be removed.'
-        );
-      }
-      return counts;
-    },
-
-    /**
-     * Re-encrypts one account's stored password with the current key, but only
-     * if the stored ciphertext is still the one that was decrypted (so a change
-     * the user saved meanwhile is never overwritten). Returns true when written.
-     */
-    async reencryptAtprotoSyncSecret(ctx, webId, previousCiphertext, secret) {
-      const fresh = await this.getAtprotoSyncConfigValue(ctx, webId);
-      if (fresh.encryptedSecret !== previousCiphertext) return false;
-      await this.upsertAtprotoSyncConfig(ctx, webId, {
-        ...fresh,
-        encryptedSecret: this.encryptAtprotoSecret(secret),
-        updatedAt: fresh.updatedAt || undefined
-      });
-      return true;
+      return decryptWithKey(this._atprotoSyncKeys.current, encoded);
     },
 
     publicAtprotoSyncConfig(config) {
@@ -6952,17 +6860,10 @@ module.exports = {
         );
       }
 
-      const opened = this.decryptAtprotoSecretDetailed(config.encryptedSecret);
-      if (opened.usedPrevious) {
-        await this.reencryptAtprotoSyncSecret(ctx, webId, config.encryptedSecret, opened.secret).catch(err => {
-          this.logger.warn('[ATProtoSync] Could not re-encrypt a stored password: %s', err.message);
-        });
-      }
-
       return {
         mode: 'external-credentials',
         identifier: config.identifier,
-        password: opened.secret,
+        password: this.decryptAtprotoSecret(config.encryptedSecret),
         pdsUrl: this.normalizeHttpUrlOrDefault(
           explicitPdsUrl || config.pdsUrl || binding.atprotoPdsUrl,
           binding.atprotoPdsUrl
@@ -7281,13 +7182,8 @@ module.exports = {
         };
 
         if (isExternal) {
-          const opened = this.decryptAtprotoSecretDetailed(config.encryptedSecret);
           syncInput.identifier = config.identifier;
-          syncInput.password = opened.secret;
-          if (opened.usedPrevious) {
-            // The config written back below then carries the re-encrypted value.
-            config.encryptedSecret = this.encryptAtprotoSecret(opened.secret);
-          }
+          syncInput.password = this.decryptAtprotoSecret(config.encryptedSecret);
         }
 
         const result = await this.actions.syncAtprotoUserLists(

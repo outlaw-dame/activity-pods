@@ -19,34 +19,28 @@ jobs:
     timeout-minutes: 10
     environment: staging
     steps:
-      - id: cfg
-        run: |
-          if [ "${HAS_TOKEN}" = true ] && [ -n "${ENVIRONMENT_ID}" ] && [ -n "${SERVICE_BACKEND}" ]; then
-            echo "configured=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "::notice::Staging is not configured yet; no report."
-            echo "configured=false" >> "$GITHUB_OUTPUT"
-          fi
-        env:
-          HAS_TOKEN: ${{ secrets.RAILWAY_TOKEN != '' }}
-          ENVIRONMENT_ID: ${{ vars.RAILWAY_ENVIRONMENT_ID }}
-          SERVICE_BACKEND: ${{ vars.RAILWAY_SERVICE_POD_BACKEND }}
-      - if: steps.cfg.outputs.configured == 'true'
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - if: steps.cfg.outputs.configured == 'true'
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
-      - if: steps.cfg.outputs.configured == 'true'
-        name: Read shadow lines from the backend's logs
+      - name: Read shadow lines from the backend's logs
         run: |
+          set -euo pipefail
+          file=scripts/deploy/environments/staging.json
+          environment_id="${VAR_ENVIRONMENT_ID:-$(jq -r '.RAILWAY_ENVIRONMENT_ID // ""' "${file}")}"
+          service_id="${VAR_SERVICE_BACKEND:-$(jq -r '.RAILWAY_SERVICE_POD_BACKEND // ""' "${file}")}"
+          if [ "${HAS_TOKEN}" != true ] || [ -z "${environment_id}" ] || [ -z "${service_id}" ]; then
+            echo "::notice::Staging is not configured yet; no report."
+            exit 0
+          fi
           node scripts/deploy/railway.mjs logs \
-            --service "${SERVICE_BACKEND}" --environment "${ENVIRONMENT_ID}" \
+            --service "${service_id}" --environment "${environment_id}" \
             --filter "shadow difference" --limit 5000 --out "${RUNNER_TEMP}/logs.json"
           node scripts/deploy/shadow-report.mjs "${RUNNER_TEMP}/logs.json"
         env:
+          HAS_TOKEN: ${{ secrets.RAILWAY_TOKEN != '' }}
           RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
-          ENVIRONMENT_ID: ${{ vars.RAILWAY_ENVIRONMENT_ID }}
-          SERVICE_BACKEND: ${{ vars.RAILWAY_SERVICE_POD_BACKEND }}
+          VAR_ENVIRONMENT_ID: ${{ vars.RAILWAY_ENVIRONMENT_ID }}
+          VAR_SERVICE_BACKEND: ${{ vars.RAILWAY_SERVICE_POD_BACKEND }}

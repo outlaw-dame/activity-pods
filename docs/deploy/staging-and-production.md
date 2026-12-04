@@ -49,17 +49,17 @@ report never shows the fetched URLs.
 
 ## One-time setup
 
-Nothing below exists yet. It is listed here to be reviewed before it is
-created.
+Railway staging was set up on Dec 4 (lean layout). GitHub settings below are
+the owner's to make: this repository's automation cannot change them.
 
 ### GitHub (this repository)
 
 | What | Setting |
 | --- | --- |
-| Environment `staging` | no reviewers |
+| Environment `staging` | created by the first run; no reviewers |
 | Environment `production` | required reviewer (the owner); deployment branches: `master` only |
 | Secret `RAILWAY_TOKEN` in each environment | a Railway **project token** for that environment only |
-| Variables in each environment | `RAILWAY_ENVIRONMENT_ID`, `RAILWAY_SERVICE_POD_BACKEND`, `RAILWAY_SERVICE_POD_FRONTEND`, `POD_BASE_URL`, `FRONTEND_URL` |
+| Ids and URLs | committed in `scripts/deploy/environments/staging.json` (not secrets); a GitHub environment variable of the same name overrides it. Production gets its own file when it exists |
 | Repository variable `PRODUCTION_ENABLED` | leave unset until production exists |
 | GHCR packages | after the first build, set `activitypods-backend` and `activitypods-frontend` to public, or give Railway registry credentials in its dashboard |
 

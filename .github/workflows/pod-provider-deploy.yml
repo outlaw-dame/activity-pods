@@ -43,13 +43,44 @@ jobs:
       cancel-in-progress: false
     outputs:
       deployed: ${{ steps.done.outputs.deployed }}
-    env:
-      RAILWAY_ENVIRONMENT_ID: ${{ vars.RAILWAY_ENVIRONMENT_ID }}
-      SERVICE_BACKEND: ${{ vars.RAILWAY_SERVICE_POD_BACKEND }}
-      SERVICE_FRONTEND: ${{ vars.RAILWAY_SERVICE_POD_FRONTEND }}
-      POD_BASE_URL: ${{ vars.POD_BASE_URL }}
-      FRONTEND_URL: ${{ vars.FRONTEND_URL }}
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+
+      - name: Load the environment's settings
+        # Ids and public URLs (not secrets) come from scripts/deploy/environments/<environment>.json;
+        # a GitHub environment variable of the same name overrides the file.
+        run: |
+          set -euo pipefail
+          file="scripts/deploy/environments/${TARGET}.json"
+          pick() {
+            local name="$1" override="$2" key="${3:-$1}" value=""
+            if [ -n "${override}" ]; then value="${override}"
+            elif [ -f "${file}" ]; then value="$(jq -r --arg k "${key}" '.[$k] // ""' "${file}")"; fi
+            # Only ids and https origins: nothing that could inject into later steps.
+            if [ -n "${value}" ] && ! [[ "${value}" =~ ^[0-9a-f-]{36}(,[0-9a-f-]{36})*$ || "${value}" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?$ ]]; then
+              echo "::error::${name} must be a Railway id or an https origin"; exit 1
+            fi
+            echo "${name}=${value}" >> "$GITHUB_ENV"
+          }
+          pick RAILWAY_ENVIRONMENT_ID "${VAR_RAILWAY_ENVIRONMENT_ID}"
+          pick SERVICE_BACKEND "${VAR_RAILWAY_SERVICE_POD_BACKEND}" RAILWAY_SERVICE_POD_BACKEND
+          pick SERVICE_FRONTEND "${VAR_RAILWAY_SERVICE_POD_FRONTEND}" RAILWAY_SERVICE_POD_FRONTEND
+          pick POD_BASE_URL "${VAR_POD_BASE_URL}"
+          pick FRONTEND_URL "${VAR_FRONTEND_URL}"
+        env:
+          TARGET: ${{ inputs.environment }}
+          VAR_RAILWAY_ENVIRONMENT_ID: ${{ vars.RAILWAY_ENVIRONMENT_ID }}
+          VAR_RAILWAY_SERVICE_POD_BACKEND: ${{ vars.RAILWAY_SERVICE_POD_BACKEND }}
+          VAR_RAILWAY_SERVICE_POD_FRONTEND: ${{ vars.RAILWAY_SERVICE_POD_FRONTEND }}
+          VAR_POD_BASE_URL: ${{ vars.POD_BASE_URL }}
+          VAR_FRONTEND_URL: ${{ vars.FRONTEND_URL }}
+
       - id: cfg
         name: Check the environment is configured
         run: |
@@ -72,16 +103,6 @@ jobs:
         env:
           TARGET: ${{ inputs.environment }}
           HAS_TOKEN: ${{ secrets.RAILWAY_TOKEN != '' }}
-
-      - if: steps.cfg.outputs.configured == 'true'
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          ref: ${{ inputs.ref }}
-          persist-credentials: false
-      - if: steps.cfg.outputs.configured == 'true'
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: 22
 
       - id: plan
         if: steps.cfg.outputs.configured == 'true'
@@ -124,6 +145,9 @@ jobs:
         if: steps.cfg.outputs.configured == 'true'
         name: Smoke test
         run: node scripts/deploy/smoke-pod-provider.mjs
+        env:
+          # The first boot on an empty triple store takes longer.
+          READY_TIMEOUT_MS: ${{ vars.SMOKE_READY_TIMEOUT_MS || '600000' }}
 
       - name: Put the earlier images back after a failed smoke test
         if: failure() && inputs.rollback_on_failure && steps.deploy.outcome == 'success' && steps.smoke.outcome == 'failure'

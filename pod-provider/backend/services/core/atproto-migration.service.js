@@ -593,6 +593,7 @@ module.exports = {
         migrationCompletedAt: state.migrationCompletedAt,
         migrationLastErrorCode: state.migrationLastErrorCode,
         migrationLastErrorAt: state.migrationLastErrorAt,
+        migrationFailedFromState: state.migrationFailedFromState || null,
         migrationDryRun: Boolean(state.migrationDryRun),
         requiresConfirmation: state.migrationLastErrorCode === 'ATPROTO_MIGRATION_REQUIRES_CONFIRMATION' && !state.confirmedAt,
         confirmedAt: state.confirmedAt || null,
@@ -614,6 +615,7 @@ module.exports = {
         throw new Error(`Invalid migration state: ${migrationState}`);
       }
       state.migrationState = migrationState;
+      state.migrationFailedFromState = null;
       state.migrationLastErrorCode = null;
       state.migrationLastErrorAt = null;
       state.updatedAt = nowIso();
@@ -622,6 +624,11 @@ module.exports = {
     },
 
     async markFailed(state, error, correlationId) {
+      // Keep the last step reached: it tells whether the move had already
+      // changed anything outside this server (PLC operation, activation).
+      if (state.migrationState !== 'failed') {
+        state.migrationFailedFromState = state.migrationState || null;
+      }
       state.migrationState = 'failed';
       state.migrationLastErrorCode = String(error?.type || error?.code || 'ATPROTO_MIGRATION_VERIFICATION_FAILED');
       state.migrationLastErrorAt = nowIso();

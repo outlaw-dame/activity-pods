@@ -61,7 +61,10 @@ function createService(pages, options = {}) {
       }
       if (action === 'identitybindings.detachExternalAtproto') return detach(params);
       if (action === 'atproto-migration.getMigrationStatus') {
-        return { canonicalAccountId: params.canonicalAccountId, migrationState: migrationState(params) };
+        const answer = migrationState(params);
+        return answer && typeof answer === 'object'
+          ? { canonicalAccountId: params.canonicalAccountId, ...answer }
+          : { canonicalAccountId: params.canonicalAccountId, migrationState: answer };
       }
       if (action === 'user-settings-api.clearAtprotoSyncConfigInternal') return clearSync(params);
       throw new Error(`unexpected call ${action}`);
@@ -165,9 +168,41 @@ describe('atproto-linking-retirement detach', () => {
     ]);
   });
 
-  test.each(['none', 'completed', 'failed', 'rolled_back'])('migration state %s allows a detach', async state => {
+  test.each(['none', 'completed', 'rolled_back'])('migration state %s allows a detach', async state => {
     const { run } = createService(pages, { migrationState: () => state });
     expect((await run('detachAll', { confirm: true })).detachedCount).toBe(2);
+  });
+
+  test.each([
+    ['pending', null],
+    ['repo_imported', null],
+    ['blobs_migrated', null],
+    ['preferences_migrated', null]
+  ])('a move that failed from %s, before any outside change, allows a detach', async (from, confirmedAt) => {
+    const { run } = createService(pages, {
+      migrationState: () => ({ migrationState: 'failed', migrationFailedFromState: from, confirmedAt })
+    });
+    expect((await run('detachAll', { confirm: true })).detachedCount).toBe(2);
+  });
+
+  test.each([
+    [{ migrationState: 'failed' }],
+    [{ migrationState: 'failed', migrationFailedFromState: null }],
+    [
+      {
+        migrationState: 'failed',
+        migrationFailedFromState: 'preferences_migrated',
+        confirmedAt: '2026-12-04T00:00:00Z'
+      }
+    ],
+    [{ migrationState: 'failed', migrationFailedFromState: 'identity_updated' }],
+    [{ migrationState: 'failed', migrationFailedFromState: 'activated' }]
+  ])('a failed move that may have changed the identity is skipped: %p', async answer => {
+    const { run, callsTo } = createService(pages, { migrationState: () => answer });
+    const result = await run('detachAll', { confirm: true });
+    expect(result.detachedCount).toBe(0);
+    expect(result.results.map(r => r.reason)).toEqual(['migration_failed_unresolved', 'migration_failed_unresolved']);
+    expect(callsTo('identitybindings.detachExternalAtproto')).toHaveLength(0);
   });
 
   test('skips every account when the migration state cannot be read', async () => {

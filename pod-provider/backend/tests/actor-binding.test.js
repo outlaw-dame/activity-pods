@@ -26,6 +26,7 @@ const SideEffectsService = require(`${SUBSERVICES}/side-effects.js`).default;
 const FakeQueueMixin = require('@semapps/activitypub/dist/mixins/fake-queue.js').default;
 const ActivitiesHandlerMixin = require('@semapps/activitypub/dist/mixins/activities-handler.js').default;
 const ActorBindingMiddleware = require('../middlewares/actor-binding');
+const InboundBatchService = require('../services/apdm-inbound-batch.service');
 const signingSchema = require('../services/signing.service');
 const {
   ENV,
@@ -282,6 +283,8 @@ async function startPod({ triplestoreQuery, compactStorage = false } = {}) {
     settings: { baseUri: BASE, podProvider: true }
   });
   broker.createService({ name: 'activitypub.inbox', mixins: [InboxService], settings: { podProvider: true } });
+  // The sidecar's handover of one activity to several inboxes, which stores it without going through inbox.post.
+  broker.createService(InboundBatchService);
   broker.createService({ name: 'activitypub.follow', mixins: [FollowService], settings: { baseUri: BASE } });
 
   await broker.start();
@@ -292,6 +295,12 @@ async function startPod({ triplestoreQuery, compactStorage = false } = {}) {
     broker.call(
       'activitypub.inbox.post',
       { collectionUri: `${recipient}/inbox`, ...activity },
+      { meta: { webId: sender, skipSignatureValidation: true } }
+    );
+  pod.receiveBatch = (recipients, activity, sender = idOf(activity.actor)) =>
+    broker.call(
+      'apdm.inbound-batch.deliver',
+      { collectionUris: recipients.map(recipient => `${recipient}/inbox`), activity },
       { meta: { webId: sender, skipSignatureValidation: true } }
     );
   return pod;
@@ -744,6 +753,43 @@ describe('inbound ids, through the real SemApps inbox', () => {
     await pod.receive(BOB, { type: 'Like', actor: RITA, object: `${BOB}/data/notes/4` });
     expect(pod.items(`${BOB}/inbox`)).toEqual([`${RITA}/activities/1`, `${RITA}/activities/2`]);
     expect(pod.effects.filter(effect => effect.boxType === 'inbox').length).toBe(5);
+  });
+
+  test('the same holds, inbox by inbox, for the batched handover (apdm.inbound-batch.deliver)', async () => {
+    pod = await startPod();
+    await pod.receiveBatch([BOB], ritasActivity);
+    expect(pod.stored('bob', ritasActivity.id).actor).toBe(RITA);
+
+    // Another server reusing Rita's id: refused for every inbox.
+    const mallorys = { id: ritasActivity.id, type: 'Like', actor: MALLORY, object: `${BOB}/data/notes/2` };
+    const refused = await pod.receiveBatch([BOB, ALICE], mallorys);
+    expect(refused.results).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ targetInbox: `${BOB}/inbox`, status: 403 }),
+        expect.objectContaining({ targetInbox: `${ALICE}/inbox`, status: 403 })
+      ])
+    );
+    // Rita's server, another actor: refused where the id is taken (Bob), delivered where it is not (Alice).
+    const eves = { id: ritasActivity.id, type: 'Like', actor: EVE, object: `${BOB}/data/notes/2` };
+    const { results } = await pod.receiveBatch([BOB, ALICE], eves);
+    expect(results).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ targetInbox: `${BOB}/inbox`, status: 403 }),
+        expect.objectContaining({ targetInbox: `${ALICE}/inbox`, status: 202 })
+      ])
+    );
+    expect(pod.stored('bob', ritasActivity.id).actor).toBe(RITA);
+    expect(pod.stored('alice', ritasActivity.id).actor).toBe(EVE);
+    expect(pod.effects.filter(effect => effect.actor === MALLORY)).toEqual([]);
+    expect(pod.effects.filter(effect => effect.actor === EVE).map(effect => effect.actorUri)).toEqual([ALICE]);
+
+    // A redelivery, and a transient activity, go through as before.
+    await expect(pod.receiveBatch([BOB], ritasActivity)).resolves.toMatchObject({
+      results: [{ targetInbox: `${BOB}/inbox`, status: 202 }]
+    });
+    const transient = { id: `${RITA}#likes/9`, type: 'Like', actor: RITA, object: `${BOB}/data/notes/9` };
+    const delivered = await pod.receiveBatch([BOB, ALICE], transient);
+    expect(delivered.results.map(result => result.status)).toEqual([202, 202]);
   });
 
   test('a lookup that fails refuses the activity (503), it is not stored', async () => {

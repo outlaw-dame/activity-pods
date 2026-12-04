@@ -16,6 +16,11 @@ on:
         description: 'Also run the 10,000-Pod scale runs'
         type: boolean
         default: true
+      jobs:
+        description: 'Which jobs: all, or backend-path only (the store-only runs are already measured)'
+        type: choice
+        options: ['all', 'backend-path']
+        default: 'all'
 
 permissions:
   contents: read
@@ -27,6 +32,7 @@ env:
 jobs:
   compat:
     name: Migration rehearsal + query compatibility
+    if: github.event.inputs.jobs != 'backend-path'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     defaults:
@@ -65,6 +71,7 @@ jobs:
 
   scale:
     name: Scale ${{ matrix.kind }} ${{ matrix.datasets }} Pods ${{ matrix.heap || '' }}
+    if: github.event.inputs.jobs != 'backend-path'
     runs-on: ubuntu-latest
     timeout-minutes: 330
     continue-on-error: ${{ matrix.datasets == '10000' }}

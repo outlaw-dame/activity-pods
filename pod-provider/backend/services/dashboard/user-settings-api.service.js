@@ -52,6 +52,23 @@ const BLOCK_ENFORCEMENT_SETTINGS_ONLY = 'settings-only';
 // Entries naming an ATProto handle that one unmute call resolves to their DID (see removeAtprotoMute).
 const ATPROTO_MUTE_RESOLVE_LIMIT = 20;
 
+// Block records this Pod writes for Settings entries (see noteOwnRepoBlockWrite): the sidecar's notice of such a
+// record (block.created) is the echo of the Pod's own write, never a block made in an ATProto app. How long a write
+// is remembered after it returned (a late notice), and at most while it runs (a node that dies mid-write never says
+// it returned). Shared with the other nodes by an event.
+const ATPROTO_OWN_WRITE_GRACE_MS = 5 * 60 * 1000;
+const ATPROTO_OWN_WRITE_PENDING_MAX_MS = 10 * 60 * 1000;
+const ATPROTO_OWN_WRITES_MAX = 10000;
+const ATPROTO_OWN_WRITE_EVENT = 'user-settings-api.atproto-own-block-write';
+
+/** The record key of an at:// record URI (its last path segment), or null. */
+function rkeyOf(uri) {
+  const match = /^at:\/\/[^/]+\/[^/]+\/([^/?#]+)$/u.exec(typeof uri === 'string' ? uri.trim() : '');
+  return match ? match[1] : null;
+}
+// Handle-named mutes whose last lookup failed or found no account, remembered per process (oldest dropped first).
+const ATPROTO_MUTE_RESOLVE_MEMORY = 10000;
+
 // Set by the server on create, never taken from the request data.
 const SERVER_SET_FIELDS = ['@context', '@id', 'id', 'type', '@type'];
 
@@ -404,6 +421,13 @@ module.exports = {
     if (this._providerInboxEventOperationChain) {
       await this._providerInboxEventOperationChain.catch(() => undefined);
       this._providerInboxEventOperationChain = Promise.resolve();
+    }
+  },
+
+  events: {
+    /** Another node writes (wrote) a block record for a Settings entry: see noteOwnRepoBlockWrite. */
+    [ATPROTO_OWN_WRITE_EVENT](ctx) {
+      this.noteOwnRepoBlockWrite(ctx.params || {});
     }
   },
 
@@ -1693,7 +1717,10 @@ module.exports = {
       params: {
         webId: { type: 'string', min: 1 },
         did: { type: 'string', min: 1 },
-        change: { type: 'enum', values: ['created', 'deleted'] }
+        change: { type: 'enum', values: ['created', 'deleted'] },
+        // The record key of the record, when the notice gives it: tells a late echo of the Pod's own write from a
+        // later record.
+        rkey: { type: 'string', optional: true }
       },
       async handler(ctx) {
         const { webId, change } = ctx.params;
@@ -1705,6 +1732,12 @@ module.exports = {
         );
         if (change === 'created') {
           if (matching.length > 0) return { created: 0, deleted: 0 };
+          // The record is one the Pod wrote for a Settings entry, and that entry is gone (removed while the write
+          // ran, or before a late notice): mirroring it back would resurrect the entry, and the unblock queued
+          // behind the write would then find it "still listed" and leave the record, and the block, in place.
+          if (this.isOwnRepoBlockEcho(webId, did, ctx.params.rkey)) {
+            return { created: 0, deleted: 0, skipped: 'own-write' };
+          }
           await this.createSettingsResource(ctx, webId, 'blocks', {
             subjectCanonicalId: did,
             subjectProtocol: 'atproto',
@@ -1786,14 +1819,15 @@ module.exports = {
       async handler(ctx) {
         const { webId } = ctx.params;
         const entries = await this.listByContainer(ctx, webId, 'mutes', { skipAtprotoMirror: true });
+        const atEntries = entries.filter(entry => isAtprotoProtocol(entry?.subjectProtocol));
+        const toResolve = this.muteEntriesToResolve(webId, atEntries);
         const dids = [];
-        let resolved = 0;
-        for (const entry of entries) {
-          if (!isAtprotoProtocol(entry?.subjectProtocol)) continue;
+        for (const entry of atEntries) {
           let did = atprotoEntryDid(entry);
-          if (!did && resolved < 20) {
-            resolved += 1;
-            did = await this.resolveEntrySubjectDid(ctx, webId, entry, 'mutes');
+          if (!did && toResolve.has(entry)) {
+            const resolution = await this.resolveEntrySubjectDidStrict(ctx, webId, entry, 'mutes');
+            this.noteMuteResolution(webId, entry, resolution.status);
+            did = resolution.did;
           }
           if (did && !dids.includes(did)) dids.push(did);
         }
@@ -1844,16 +1878,17 @@ module.exports = {
         );
         const matching = [];
         let unresolved = 0;
-        let attempts = 0;
+        const toResolve = this.muteEntriesToResolve(webId, entries);
         for (const entry of entries) {
           let entryDid = atprotoEntryDid(entry);
           if (!entryDid) {
-            if (attempts >= ATPROTO_MUTE_RESOLVE_LIMIT) {
-              unresolved += 1;
+            if (!toResolve.has(entry)) {
+              // A handle the lookup already said names no account cannot be this DID: it holds nothing back.
+              if (!this.isKnownMissingMuteSubject(webId, entry)) unresolved += 1;
               continue;
             }
-            attempts += 1;
             const resolution = await this.resolveEntrySubjectDidStrict(ctx, webId, entry, 'mutes');
+            this.noteMuteResolution(webId, entry, resolution.status);
             if (resolution.status === 'unavailable') unresolved += 1;
             entryDid = resolution.did;
           }
@@ -1877,6 +1912,33 @@ module.exports = {
         }
         return { deleted };
       }
+    },
+
+    /**
+     * Internal (no HTTP alias): turn off ATProto moderation sync for an
+     * account and forget the stored sign-in (identifier and encrypted app
+     * password) of the outside account it used. Called when a linked
+     * external ATProto account is detached. Never returns the secret.
+     */
+    async clearAtprotoSyncConfigInternal(ctx) {
+      const webId = this.requireWebIdParam(ctx.params?.webId);
+      const existing = await this.getAtprotoSyncConfigValue(ctx, webId);
+      if (!existing.resourceUri) {
+        return { cleared: false, reason: 'not_configured' };
+      }
+      if (!existing.enabled && !existing.identifier && !existing.encryptedSecret && !existing.pdsUrl) {
+        return { cleared: false, reason: 'already_clear' };
+      }
+      await this.upsertAtprotoSyncConfig(ctx, webId, {
+        ...existing,
+        enabled: false,
+        pdsUrl: null,
+        identifier: null,
+        encryptedSecret: null,
+        lastSyncError: null,
+        updatedAt: new Date().toISOString()
+      });
+      return { cleared: true };
     },
 
     async list(ctx) {
@@ -1905,6 +1967,12 @@ module.exports = {
         }
         // An ATProto subject typed as a DID names its account already; a handle is resolved to its DID with the
         // rest of the sync, after the answer (see syncBlockEntry).
+        const subject = isAtprotoProtocol(data.subjectProtocol) ? normalizeAtSubject(data.subjectCanonicalId) : '';
+        if (isDid(subject)) data.subjectDid = subject;
+      }
+      if (c === 'mutes') {
+        // Set by the server, as for blocks: a DID in the request would mute another account than the one shown.
+        delete data.subjectDid;
         const subject = isAtprotoProtocol(data.subjectProtocol) ? normalizeAtSubject(data.subjectCanonicalId) : '';
         if (isDid(subject)) data.subjectDid = subject;
       }
@@ -1989,6 +2057,7 @@ module.exports = {
         ...data,
         updatedAt: new Date().toISOString()
       };
+      if (container === 'mutes') this.resetMuteSubjectDid(existing, data || {}, candidate);
 
       const { data: next, error: validationError } = prepareForContainer(container, candidate);
       if (validationError) throw new MoleculerError(validationError, 400, 'VALIDATION_ERROR');
@@ -2742,11 +2811,82 @@ module.exports = {
           ...(subjectActorUri ? { subjectActorUri } : {})
         });
       }
-      return ctx.call(`atproto.block-enforcement.${action}`, {
-        ownerUri: webId,
-        subjectCanonicalId: atprotoEntryDid(entry) || entry.subjectCanonicalId.trim(),
-        subjectProtocol: entry.subjectProtocol
+      const did = atprotoEntryDid(entry);
+      // A record written for a Settings entry is remembered (on every node) while the write runs and for a while
+      // after, so that its notice is not taken for a block made elsewhere: see applyRepoBlockChange. A handle the
+      // Pod could not resolve beforehand is not: its DID is known only once the record is written (if that entry
+      // is removed meanwhile, its unblock names the handle and still deletes the record).
+      const write = direction === 'block' && did ? { webId, did, writeId: ulid().toLowerCase() } : null;
+      if (write) await this.announceOwnRepoBlockWrite(ctx, { ...write, state: 'pending' });
+      let result;
+      try {
+        result = await ctx.call(`atproto.block-enforcement.${action}`, {
+          ownerUri: webId,
+          subjectCanonicalId: did || entry.subjectCanonicalId.trim(),
+          subjectProtocol: entry.subjectProtocol
+        });
+        return result;
+      } finally {
+        if (write) await this.announceOwnRepoBlockWrite(ctx, { ...write, state: 'done', rkey: rkeyOf(result?.uri) });
+      }
+    },
+
+    /** Note a block-record write of this node, here and (by an event) on the other nodes. Never throws. */
+    async announceOwnRepoBlockWrite(ctx, write) {
+      this.noteOwnRepoBlockWrite(write);
+      try {
+        if (typeof ctx?.broadcast === 'function') await ctx.broadcast(ATPROTO_OWN_WRITE_EVENT, write);
+        else if (this.broker?.broadcast) await this.broker.broadcast(ATPROTO_OWN_WRITE_EVENT, write);
+      } catch (error) {
+        this.logger.warn('[user-settings] could not tell the other nodes of an ATProto block write: %s', error.message);
+      }
+    },
+
+    /**
+     * Remember a block record the Pod writes (state "pending") or wrote ("done", with its record key when known)
+     * for a Settings entry, keyed by owner and DID. A write only moves from pending to done, whatever order the
+     * local note and the event arrive in. Expired writes are dropped as new ones come; the map is capped.
+     */
+    noteOwnRepoBlockWrite({ webId, did, writeId, state, rkey } = {}) {
+      if (typeof webId !== 'string' || !isDid(did) || typeof writeId !== 'string') return;
+      if (state !== 'pending' && state !== 'done') return;
+      if (!this._ownRepoBlockWrites) this._ownRepoBlockWrites = new Map();
+      const now = Date.now();
+      for (const [key, writes] of this._ownRepoBlockWrites) {
+        for (const [id, write] of writes) if (write.until <= now) writes.delete(id);
+        if (writes.size === 0) this._ownRepoBlockWrites.delete(key);
+      }
+      const key = `${webId}\n${did}`;
+      const writes = this._ownRepoBlockWrites.get(key) || new Map();
+      const known = writes.get(writeId);
+      if (known?.done && state === 'pending') return;
+      writes.set(writeId, {
+        done: state === 'done',
+        rkey: (typeof rkey === 'string' && rkey) || known?.rkey || null,
+        until: now + (state === 'done' ? ATPROTO_OWN_WRITE_GRACE_MS : ATPROTO_OWN_WRITE_PENDING_MAX_MS)
       });
+      this._ownRepoBlockWrites.delete(key);
+      this._ownRepoBlockWrites.set(key, writes);
+      while (this._ownRepoBlockWrites.size > ATPROTO_OWN_WRITES_MAX) {
+        this._ownRepoBlockWrites.delete(this._ownRepoBlockWrites.keys().next().value);
+      }
+    },
+
+    /**
+     * Is a block.created notice for (owner, DID) the echo of a record the Pod wrote for a Settings entry? Yes while
+     * such a write runs; after it returned (for the grace period), when the notice's record key is that write's,
+     * or when either key is unknown (a block made meanwhile in an ATProto app is then mirrored by the next sync
+     * with the repo, reconcileRepoBlocks, rather than now).
+     */
+    isOwnRepoBlockEcho(webId, did, rkey) {
+      const writes = this._ownRepoBlockWrites && this._ownRepoBlockWrites.get(`${webId}\n${did}`);
+      if (!writes) return false;
+      const now = Date.now();
+      for (const write of writes.values()) {
+        if (write.until <= now) continue;
+        if (!write.done || !rkey || !write.rkey || write.rkey === rkey) return true;
+      }
+      return false;
     },
 
     /**
@@ -3051,6 +3191,44 @@ module.exports = {
         }
       }
       return { created, deleted, rewritten, totalAfterSync: byDid.size + created - deleted };
+    },
+
+    /**
+     * The handle-named mutes to look up in this call: at most ATPROTO_MUTE_RESOLVE_LIMIT, those never tried first,
+     * then the ones tried longest ago. Without this, the same unresolvable handles (gone, or failing lookups) would
+     * take the whole budget on every call and a later handle would never be looked up. Kept per process.
+     */
+    muteEntriesToResolve(webId, entries) {
+      const attempts = this.muteResolveAttempts();
+      const pending = entries
+        .filter(entry => !atprotoEntryDid(entry))
+        .map((entry, index) => ({ entry, index, last: attempts.get(this.muteResolveKey(webId, entry))?.at ?? -1 }));
+      pending.sort((a, b) => a.last - b.last || a.index - b.index);
+      return new Set(pending.slice(0, ATPROTO_MUTE_RESOLVE_LIMIT).map(item => item.entry));
+    },
+
+    /** Remember when a handle-named mute was looked up and how it went (a bounded, oldest-first map). */
+    noteMuteResolution(webId, entry, status) {
+      const attempts = this.muteResolveAttempts();
+      const key = this.muteResolveKey(webId, entry);
+      attempts.delete(key);
+      if (status === 'resolved') return;
+      attempts.set(key, { at: Date.now(), status });
+      while (attempts.size > ATPROTO_MUTE_RESOLVE_MEMORY) attempts.delete(attempts.keys().next().value);
+    },
+
+    /** True when the last lookup of this handle-named mute said it names no account. */
+    isKnownMissingMuteSubject(webId, entry) {
+      return this.muteResolveAttempts().get(this.muteResolveKey(webId, entry))?.status === 'not-found';
+    },
+
+    muteResolveAttempts() {
+      if (!this._muteResolveAttempts) this._muteResolveAttempts = new Map();
+      return this._muteResolveAttempts;
+    },
+
+    muteResolveKey(webId, entry) {
+      return `${webId}\n${normalizeAtSubject(entry?.subjectCanonicalId)}`;
     },
 
     /**
@@ -5287,6 +5465,29 @@ module.exports = {
           RESOURCE_CLASS_URI_BY_CONTAINER[container] === resourceType
         );
       });
+    },
+
+    /**
+     * A mute's subjectDid is set by the server, never taken from a request. When an update changes the subject, the
+     * DID resolved for the old subject no longer applies: drop it (a DID subject names its account at once; a
+     * handle is resolved again on the next read, as for a new entry), so ATProto mutes the account Settings shows.
+     */
+    resetMuteSubjectDid(existing, patch, candidate) {
+      const subjectChanged = ['subjectCanonicalId', 'subjectProtocol'].some(
+        field =>
+          Object.prototype.hasOwnProperty.call(patch, field) &&
+          JSON.stringify(existing[field]) !== JSON.stringify(patch[field])
+      );
+      if (!subjectChanged) {
+        if (existing.subjectDid === undefined) delete candidate.subjectDid;
+        else candidate.subjectDid = existing.subjectDid;
+        return;
+      }
+      delete candidate.subjectDid;
+      const subject = isAtprotoProtocol(candidate.subjectProtocol)
+        ? normalizeAtSubject(candidate.subjectCanonicalId)
+        : '';
+      if (isDid(subject)) candidate.subjectDid = subject;
     },
 
     assertImmutableFields(existing, patch, container) {

@@ -17,7 +17,7 @@ jest.mock('../config/config', () => ({
   BASE_URL: 'https://provider.example',
   FRONTEND_URL: 'https://provider.example',
   REDIS_OIDC_PROVIDER_URL: 'redis://127.0.0.1:6379',
-  COOKIE_SECRET: 'test-only-solid-cookie-secret',
+  COOKIE_SECRET: 'test-only-solid-oidc-cookie-signing-key',
   SEMAPPS_AVAILABLE_LOCALES: 'en'
 }));
 const solidOidc = require('../services/solid/solid-oidc');

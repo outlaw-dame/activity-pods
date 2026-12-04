@@ -1,0 +1,178 @@
+name: Pod provider delivery
+
+# Every merge to master that touches the pod provider is built once, deployed to
+# Railway staging and smoke-tested. Production gets the very same image digests,
+# and only after someone approves the `production` environment in GitHub.
+#
+# Setup (variables, secrets, environments): docs/deploy/staging-and-production.md
+# Until the `staging` environment is configured, the deploy steps are skipped
+# with a notice; the images are still built and published.
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - 'pod-provider/backend/**'
+      - 'pod-provider/frontend/**'
+      - 'pod-provider/docker/**'
+      - 'scripts/deploy/**'
+      - '.github/workflows/pod-provider-delivery.yml'
+      - '.github/workflows/pod-provider-deploy.yml'
+  # Pull requests build both images without publishing them, so a broken
+  # Dockerfile shows up before merge. Nothing is deployed from a pull request.
+  pull_request:
+    branches: [master]
+    paths:
+      - 'pod-provider/docker/**'
+      - 'pod-provider/backend/package.json'
+      - 'pod-provider/backend/yarn.lock'
+      - 'pod-provider/backend/scripts/patch-semapps-*.js'
+      - 'pod-provider/backend/scripts/lib/semapps-dist-patch.js'
+      - 'pod-provider/frontend/package.json'
+      - 'pod-provider/frontend/yarn.lock'
+      - 'scripts/deploy/**'
+      - '.github/workflows/pod-provider-delivery.yml'
+      - '.github/workflows/pod-provider-deploy.yml'
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Branch of this repository to put on staging (production only ever takes master)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  deploy-tooling:
+    name: Deploy tooling tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          # Only a branch of this repository, never a fork's pull request commit.
+          ref: ${{ inputs.ref && format('refs/heads/{0}', inputs.ref) || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+      - run: node --test scripts/deploy/*.test.mjs
+
+  build:
+    name: Build images
+    needs: deploy-tooling
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      sha: ${{ steps.rev.outputs.sha }}
+      backend: ${{ steps.out.outputs.backend }}
+      frontend: ${{ steps.out.outputs.frontend }}
+      production_eligible: ${{ steps.rev.outputs.production_eligible }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          # Only a branch of this repository, never a fork's pull request commit.
+          ref: ${{ inputs.ref && format('refs/heads/{0}', inputs.ref) || github.sha }}
+          persist-credentials: false
+      - id: rev
+        name: Resolve the commit
+        run: |
+          set -euo pipefail
+          sha="$(git rev-parse HEAD)"
+          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
+          # Only a push to master may go on to production; manual runs stop at staging.
+          if [ "${GITHUB_EVENT_NAME}" = push ] && [ "${GITHUB_REF}" = refs/heads/master ]; then
+            echo "production_eligible=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "production_eligible=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - if: github.event_name != 'pull_request'
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: backend
+        name: Build and push the backend
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: pod-provider
+          file: pod-provider/docker/backend.dockerfile
+          platforms: linux/amd64
+          push: ${{ github.event_name != 'pull_request' }}
+          provenance: false
+          tags: ghcr.io/outlaw-dame/activitypods-backend:sha-${{ steps.rev.outputs.sha }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ steps.rev.outputs.sha }}
+            org.opencontainers.image.licenses=Apache-2.0
+          cache-from: type=gha,scope=pod-backend
+          cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,scope=pod-backend,mode=max' || '' }}
+      - id: frontend
+        name: Build and push the frontend
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: pod-provider
+          file: pod-provider/docker/frontend.dockerfile
+          platforms: linux/amd64
+          push: ${{ github.event_name != 'pull_request' }}
+          provenance: false
+          tags: ghcr.io/outlaw-dame/activitypods-frontend:sha-${{ steps.rev.outputs.sha }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ steps.rev.outputs.sha }}
+            org.opencontainers.image.licenses=Apache-2.0
+          cache-from: type=gha,scope=pod-frontend
+          cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,scope=pod-frontend,mode=max' || '' }}
+      - id: out
+        if: github.event_name != 'pull_request'
+        name: Record digest-pinned images
+        run: |
+          set -euo pipefail
+          for d in "${BACKEND_DIGEST}" "${FRONTEND_DIGEST}"; do
+            [[ "$d" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::build returned no digest"; exit 1; }
+          done
+          echo "backend=ghcr.io/outlaw-dame/activitypods-backend@${BACKEND_DIGEST}" >> "$GITHUB_OUTPUT"
+          echo "frontend=ghcr.io/outlaw-dame/activitypods-frontend@${FRONTEND_DIGEST}" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Images for ${SHA::12}"
+            echo "- backend: \`ghcr.io/outlaw-dame/activitypods-backend@${BACKEND_DIGEST}\`"
+            echo "- frontend: \`ghcr.io/outlaw-dame/activitypods-frontend@${FRONTEND_DIGEST}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+        env:
+          SHA: ${{ steps.rev.outputs.sha }}
+          BACKEND_DIGEST: ${{ steps.backend.outputs.digest }}
+          FRONTEND_DIGEST: ${{ steps.frontend.outputs.digest }}
+
+  staging:
+    name: Staging
+    needs: build
+    if: github.event_name != 'pull_request'
+    uses: ./.github/workflows/pod-provider-deploy.yml
+    with:
+      environment: staging
+      ref: ${{ needs.build.outputs.sha }}
+      backend_image: ${{ needs.build.outputs.backend }}
+      frontend_image: ${{ needs.build.outputs.frontend }}
+      rollback_on_failure: false
+    secrets: inherit
+
+  production:
+    name: Production
+    needs: [build, staging]
+    # Repository variable PRODUCTION_ENABLED=true turns this on once production
+    # exists, so merges don't raise approval requests for nothing before that.
+    if: needs.build.outputs.production_eligible == 'true' && needs.staging.outputs.deployed == 'true' && vars.PRODUCTION_ENABLED == 'true'
+    uses: ./.github/workflows/pod-provider-deploy.yml
+    with:
+      environment: production
+      ref: ${{ needs.build.outputs.sha }}
+      backend_image: ${{ needs.build.outputs.backend }}
+      frontend_image: ${{ needs.build.outputs.frontend }}
+      rollback_on_failure: true
+    secrets: inherit

@@ -425,10 +425,12 @@ describe('notices from the sidecar', () => {
       subjectCanonicalAccountId: null
     });
     expect(result).toEqual({ ok: true, settings: { created: 1, deleted: 0 } });
+    // The record key goes along: it tells a late echo of the Pod's own write from a later record.
     expect(ctx.call).toHaveBeenCalledWith('user-settings-api.applyRepoBlockChange', {
       webId: ALICE,
       did: MALLORY_DID,
-      change: 'created'
+      change: 'created',
+      rkey: '3k'
     });
     expect(ctx.broadcast).toHaveBeenCalledWith(INVALIDATE_EVENT, { ownerUri: ALICE });
   });

@@ -1,0 +1,143 @@
+#!/usr/bin/env node
+/**
+ * Read-only smoke test for a deployed pod provider. Creates no account, writes
+ * nothing, sends no credentials.
+ *
+ *   POD_BASE_URL=https://pods.example.org FRONTEND_URL=https://login.example.org \
+ *     node scripts/deploy/smoke-pod-provider.mjs
+ *
+ * Checks, after waiting up to READY_TIMEOUT_MS (default 5 min) for the backend:
+ *   1. NodeInfo discovery and document (the Moleculer API and triple store answer)
+ *   2. OIDC discovery stays on this origin; JWKS has public keys only (Redis-backed provider)
+ *   3. /.well-known/config.js names this origin
+ *   4. WebFinger for an account that can't exist answers 404 (or 400), never 5xx
+ *   5. Frontend serves its app shell (when FRONTEND_URL is set)
+ */
+
+import assert from 'node:assert/strict';
+import { appendFile } from 'node:fs/promises';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { pathToFileURL } from 'node:url';
+
+const MAX_BYTES = 256 * 1024;
+
+function originOf(value, name, allowHttp = false) {
+  let url;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new Error(`${name} must be an absolute URL`);
+  }
+  assert.ok(url.protocol === 'https:' || (allowHttp && url.protocol === 'http:'), `${name} must use https`);
+  return url.origin;
+}
+
+async function get(url, { accept = 'application/json', timeoutMs = 10_000 } = {}) {
+  const response = await fetch(url, { redirect: 'manual', headers: { accept }, signal: AbortSignal.timeout(timeoutMs) });
+  const chunks = [];
+  let bytes = 0;
+  if (response.body) {
+    for await (const chunk of response.body) {
+      bytes += chunk.length;
+      if (bytes > MAX_BYTES) throw new Error(`${url}: response larger than ${MAX_BYTES} bytes`);
+      chunks.push(chunk);
+    }
+  }
+  return { status: response.status, headers: response.headers, text: Buffer.concat(chunks).toString('utf8') };
+}
+
+const json = (res, label) => {
+  assert.equal(res.status, 200, `${label}: HTTP ${res.status}`);
+  try {
+    return JSON.parse(res.text);
+  } catch {
+    throw new Error(`${label}: body is not JSON`);
+  }
+};
+
+export async function smoke({ base, frontend, readyTimeoutMs = 300_000, log = console.log, allowHttp = false }) {
+  const origin = originOf(base, 'POD_BASE_URL', allowHttp);
+  const results = [];
+  const check = async (name, fn) => {
+    await fn();
+    results.push(name);
+    log(`ok - ${name}`);
+  };
+
+  // Readiness: the first deploy runs migrations and SemApps bootstrap.
+  const deadline = Date.now() + readyTimeoutMs;
+  let discovery;
+  for (;;) {
+    try {
+      discovery = json(await get(`${origin}/.well-known/nodeinfo`), 'NodeInfo discovery');
+      break;
+    } catch (error) {
+      if (Date.now() > deadline) throw new Error(`backend not ready after ${readyTimeoutMs / 1000} s: ${error.message}`);
+      await sleep(5000);
+    }
+  }
+
+  await check('NodeInfo discovery and document', async () => {
+    const link = discovery?.links?.find(l => typeof l?.href === 'string' && /nodeinfo\.diaspora\.software\/ns\/schema\//.test(l.rel));
+    assert.ok(link, 'NodeInfo discovery lists no schema link');
+    assert.equal(new URL(link.href).origin, origin, 'NodeInfo document must be on this origin');
+    const doc = json(await get(link.href), 'NodeInfo document');
+    assert.equal(typeof doc?.software?.name, 'string', 'NodeInfo has no software name');
+    assert.ok(doc?.protocols?.includes?.('activitypub'), 'NodeInfo does not list activitypub');
+  });
+
+  await check('OIDC discovery and public signing keys', async () => {
+    const oidc = json(await get(`${origin}/.well-known/openid-configuration`), 'OIDC discovery');
+    assert.equal(oidc.issuer, `${origin}/`, 'OIDC issuer must be this origin');
+    for (const key of ['authorization_endpoint', 'token_endpoint', 'jwks_uri']) {
+      assert.equal(new URL(oidc[key]).origin, origin, `OIDC ${key} must stay on this origin`);
+    }
+    const jwks = json(await get(oidc.jwks_uri), 'JWKS');
+    assert.ok(Array.isArray(jwks.keys) && jwks.keys.length > 0, 'JWKS has no keys');
+    for (const key of jwks.keys) {
+      for (const field of ['d', 'p', 'q', 'dp', 'dq', 'qi', 'k']) {
+        assert.equal(Object.hasOwn(key, field), false, 'JWKS discloses private key material');
+      }
+    }
+  });
+
+  await check('frontend config names this origin', async () => {
+    const res = await get(`${origin}/.well-known/config.js`, { accept: '*/*' });
+    assert.equal(res.status, 200, `config.js: HTTP ${res.status}`);
+    assert.ok(res.text.includes(origin), 'config.js does not name this origin');
+  });
+
+  await check('WebFinger answers 404 for an account that cannot exist', async () => {
+    const host = new URL(origin).host;
+    const res = await get(`${origin}/.well-known/webfinger?resource=${encodeURIComponent(`acct:smoke-${Date.now()}-absent@${host}`)}`);
+    // 404 is SemApps' answer for an unknown account; anything 5xx means the lookup itself broke.
+    assert.ok(res.status === 404 || res.status === 400, `WebFinger: HTTP ${res.status} (expected 404)`);
+  });
+
+  if (frontend) {
+    const frontOrigin = originOf(frontend, 'FRONTEND_URL', allowHttp);
+    await check('frontend serves the app shell', async () => {
+      const res = await get(`${frontOrigin}/`, { accept: 'text/html' });
+      assert.equal(res.status, 200, `frontend: HTTP ${res.status}`);
+      assert.match(res.text, /<div id="root"><\/div>/, 'frontend app shell missing');
+    });
+  }
+  return results;
+}
+
+if (import.meta.url === pathToFileURL(process.argv[1] || '').href) {
+  smoke({
+    base: process.env.POD_BASE_URL,
+    frontend: process.env.FRONTEND_URL || '',
+    readyTimeoutMs: Number(process.env.READY_TIMEOUT_MS) || 300_000
+  })
+    .then(async results => {
+      if (process.env.GITHUB_STEP_SUMMARY) {
+        await appendFile(process.env.GITHUB_STEP_SUMMARY, `Smoke: ${results.length} checks passed\n`);
+      }
+    })
+    .catch(error => {
+      console.error(`::error::smoke test failed: ${error.message}`);
+      process.exit(1);
+    });
+}

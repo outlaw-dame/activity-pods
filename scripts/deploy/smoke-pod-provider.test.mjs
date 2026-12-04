@@ -1,0 +1,73 @@
+// node --test scripts/deploy/smoke-pod-provider.test.mjs
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { smoke } from './smoke-pod-provider.mjs';
+
+function provider(overrides = {}) {
+  const server = createServer((req, res) => {
+    const origin = `http://127.0.0.1:${server.address().port}`;
+    const url = new URL(req.url, origin);
+    const send = (status, body, type = 'application/json') => {
+      res.writeHead(status, { 'content-type': type });
+      res.end(typeof body === 'string' ? body : JSON.stringify(body));
+    };
+    const routes = {
+      '/.well-known/nodeinfo': () => send(200, { links: [{ rel: 'http://nodeinfo.diaspora.software/ns/schema/2.1', href: `${origin}/nodeinfo/2.1` }] }),
+      '/nodeinfo/2.1': () => send(200, { software: { name: 'activitypods' }, protocols: ['activitypub'] }),
+      '/.well-known/openid-configuration': () =>
+        send(200, {
+          issuer: `${origin}/`,
+          authorization_endpoint: `${origin}/.oidc/auth`,
+          token_endpoint: `${origin}/.oidc/token`,
+          jwks_uri: `${origin}/.oidc/jwks`
+        }),
+      '/.oidc/jwks': () => send(200, { keys: [{ kty: 'RSA', n: 'x', e: 'AQAB' }] }),
+      '/.well-known/config.js': () => send(200, `window.CONFIG = { BACKEND_URL: '${origin}/' };`, 'text/javascript'),
+      '/.well-known/webfinger': () => send(404, { message: 'not found' }),
+      '/': () => send(200, '<html><body><div id="root"></div></body></html>', 'text/html')
+    };
+    (overrides[url.pathname] ? () => overrides[url.pathname](send, origin) : routes[url.pathname] ?? (() => send(404, {})))();
+  });
+  return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server)));
+}
+
+const run = async (server, extra = {}) => {
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    return await smoke({ base, frontend: base, allowHttp: true, readyTimeoutMs: 1, log: () => {}, ...extra });
+  } finally {
+    server.close();
+  }
+};
+
+test('passes against a healthy provider', async () => {
+  assert.equal((await run(await provider())).length, 5);
+});
+
+test('fails when JWKS leaks a private key', async () => {
+  const server = await provider({ '/.oidc/jwks': send => send(200, { keys: [{ kty: 'RSA', n: 'x', e: 'AQAB', d: 'secret' }] }) });
+  await assert.rejects(run(server), /private key material/);
+});
+
+test('fails when OIDC points at another origin', async () => {
+  const server = await provider({
+    '/.well-known/openid-configuration': (send, origin) =>
+      send(200, { issuer: `${origin}/`, authorization_endpoint: 'https://evil.example/auth', token_endpoint: `${origin}/t`, jwks_uri: `${origin}/.oidc/jwks` })
+  });
+  await assert.rejects(run(server), /authorization_endpoint must stay/);
+});
+
+test('fails when WebFinger lookups break with a 5xx', async () => {
+  const server = await provider({ '/.well-known/webfinger': send => send(500, { message: 'triple store down' }) });
+  await assert.rejects(run(server), /WebFinger: HTTP 500/);
+});
+
+test('fails when the backend never becomes ready', async () => {
+  const server = await provider({ '/.well-known/nodeinfo': send => send(503, {}) });
+  await assert.rejects(run(server), /not ready/);
+});
+
+test('refuses plain http outside tests', async () => {
+  await assert.rejects(smoke({ base: 'http://pods.example.org', log: () => {} }), /must use https/);
+});

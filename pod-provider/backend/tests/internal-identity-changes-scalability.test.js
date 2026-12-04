@@ -151,4 +151,24 @@ describe('internal identity change feed scalability', () => {
     const service = createService();
     expect(() => service.parseCursor('not-base64-json')).toThrow('Invalid cursor');
   });
+
+  test('rejects a valid cursor corrupted with characters outside base64url before querying', async () => {
+    const service = createService();
+    const valid = service.encodeCursor({
+      updatedAt: '2026-08-15T10:00:00.000Z',
+      canonicalAccountId: 'https://example.test/alice'
+    });
+    // Node's base64url decoder skips these characters, so without a charset
+    // check each one still decodes to the original position.
+    for (const corrupted of [`${valid}!`, `${valid}=`, `${valid.slice(0, 4)} ${valid.slice(4)}`, `${valid}+/`]) {
+      const ctx = { params: { since: corrupted, limit: 10 }, call: jest.fn(async () => []) };
+      await expect(schema.actions.listChanges.handler.call(service, ctx)).rejects.toMatchObject({
+        code: 400,
+        type: 'INVALID_CURSOR'
+      });
+      expect(ctx.call).not.toHaveBeenCalled();
+    }
+    expect(() => service.parseCursor('A'.repeat(4097))).toThrow('Invalid cursor');
+    expect(service.parseCursor(valid)).toMatchObject({ version: 2 });
+  });
 });

@@ -4,6 +4,7 @@ const APODS = 'http://activitypods.org/ns/core#';
 const DEFAULT_LIMIT = 100;
 const MAX_LIMIT = 500;
 const CURSOR_VERSION = 2;
+const MAX_CURSOR_LENGTH = 4096;
 
 module.exports = {
   name: 'internal-identity-changes',
@@ -55,6 +56,13 @@ module.exports = {
     parseCursor(value) {
       if (!value) return null;
       try {
+        // Buffer.from(..., 'base64url') silently skips characters outside the
+        // alphabet, so a corrupted cursor would otherwise still decode and run
+        // a query. Every cursor this feed or identitybindings has issued is
+        // unpadded base64url.
+        if (typeof value !== 'string' || value.length > MAX_CURSOR_LENGTH || !/^[A-Za-z0-9_-]+$/u.test(value)) {
+          throw new Error('invalid cursor encoding');
+        }
         const parsed = JSON.parse(Buffer.from(String(value), 'base64url').toString('utf8'));
         if (
           typeof parsed?.updatedAt !== 'string' ||

@@ -267,6 +267,18 @@ describe('BlockEnforcementMiddleware', () => {
       expect(bobHarness.podCall).not.toHaveBeenCalledWith('ldp.remote.get', expect.anything());
     });
 
+    test.each([
+      ['an id-only node', note => ({ id: note })],
+      ['an id-only node with a type', note => ({ id: note, type: 'Note' })],
+      ['a one-item array', note => [{ id: note }]]
+    ])('an Announce of a blocked actor’s post given as %s is dropped too', async (_label, wrap) => {
+      const note = `${MALLORY}/notes/3`;
+      const harness = createHarness({ objects: { [note]: { id: note, type: 'Note', attributedTo: MALLORY } } });
+      const { next, result } = inboxPost(harness, activityFrom(CAROL, 'Announce', { object: wrap(note) }));
+      await expect(result).resolves.toBeUndefined();
+      expect(next).not.toHaveBeenCalled();
+    });
+
     test('an Announce of a Create given by id that embeds a blocked actor’s Note is dropped', async () => {
       // A relay Carol does not block announces, by id, a Create whose actor is not blocked either.
       const create = 'https://relay-source.example/activities/create-1';

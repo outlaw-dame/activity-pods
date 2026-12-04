@@ -531,11 +531,16 @@ module.exports = {
       if (!isAtprotoProtocol(subjectProtocol)) return { written: false, reason: 'not-atproto' };
       const subject = normalizeAtSubject(subjectCanonicalId);
       if (!subject) return { written: false, reason: 'unresolved' };
-      const result = await this.sidecarRequest('POST', '/api/internal/atproto/blocks', {
-        canonicalAccountId: ownerUri,
-        subject
-      });
-      await this.invalidateOwner(ctx, ownerUri);
+      let result;
+      try {
+        result = await this.sidecarRequest('POST', '/api/internal/atproto/blocks', {
+          canonicalAccountId: ownerUri,
+          subject
+        });
+      } finally {
+        // Also when the write fails: the Settings entry already counts, and a cached "not blocking" must go.
+        await this.invalidateOwner(ctx, ownerUri);
+      }
       return {
         written: result.created === true,
         reason: result.created === true ? undefined : 'already-blocked',
@@ -549,11 +554,15 @@ module.exports = {
       if (!isAtprotoProtocol(subjectProtocol)) return { deleted: 0, reason: 'not-atproto' };
       const subject = normalizeAtSubject(subjectCanonicalId);
       if (!subject) return { deleted: 0, reason: 'unresolved' };
-      const result = await this.sidecarRequest('POST', '/api/internal/atproto/blocks/remove', {
-        canonicalAccountId: ownerUri,
-        subject
-      });
-      await this.invalidateOwner(ctx, ownerUri);
+      let result;
+      try {
+        result = await this.sidecarRequest('POST', '/api/internal/atproto/blocks/remove', {
+          canonicalAccountId: ownerUri,
+          subject
+        });
+      } finally {
+        await this.invalidateOwner(ctx, ownerUri);
+      }
       return { deleted: Number(result.deleted) || 0, subjectDid: result.subjectDid };
     },
 

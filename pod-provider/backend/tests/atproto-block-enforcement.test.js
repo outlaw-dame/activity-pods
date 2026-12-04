@@ -246,6 +246,22 @@ describe('ATProto block records for Settings entries', () => {
     expect(ctx.broadcast).toHaveBeenCalledWith(INVALIDATE_EVENT, { ownerUri: ALICE });
   });
 
+  test.each(['blockFromSettingsEntry', 'unblockFromSettingsEntry'])(
+    '%s drops cached answers even when the sidecar write fails',
+    async method => {
+      const sidecar = createSidecar();
+      sidecar.down = true;
+      const service = createService(sidecar);
+      const ctx = createCtx();
+      service.relationCache.set(ALICE, new Map([[MALLORY_DID, { value: { blocking: false }, expiresAt: Infinity }]]));
+      await expect(
+        service[method](ctx, { ownerUri: ALICE, subjectCanonicalId: MALLORY_DID, subjectProtocol: 'atproto' })
+      ).rejects.toThrow();
+      expect(service.relationCache.has(ALICE)).toBe(false);
+      expect(ctx.broadcast).toHaveBeenCalledWith(INVALIDATE_EVENT, { ownerUri: ALICE });
+    }
+  );
+
   test('unblocking deletes the records', async () => {
     const sidecar = createSidecar();
     const service = createService(sidecar);

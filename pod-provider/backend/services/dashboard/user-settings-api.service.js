@@ -1891,7 +1891,11 @@ module.exports = {
         jsonContext: CONTEXT
       });
 
-      if (c === 'blocks') this.scheduleBlockSync(ctx, webId, { ...data, id: resourceUri }, 'block');
+      if (c === 'blocks') {
+        // The Settings entry counts for the ATProto check from now on, whatever the repo write does later.
+        await this.dropAtprotoRelations(ctx, webId, data);
+        this.scheduleBlockSync(ctx, webId, { ...data, id: resourceUri }, 'block');
+      }
       if (c === 'trust-sources' && this.isAtprotoLabelerSource(data)) await this.pushLabelersToPreferences(ctx, webId);
 
       return { data: created };
@@ -1988,6 +1992,7 @@ module.exports = {
       // ActivityPub Undo, ATProto record delete, block-list unsubscribe: after the answer, in order per subject.
       // An app's removal (only ever of an entry an app made, settings-only: see assertDelegatedTarget) sends
       // nothing on either protocol: no Undo, no ATProto block or listblock record deleted.
+      if (container === 'blocks') await this.dropAtprotoRelations(ctx, webId, existing);
       if (container === 'blocks' && delegatedContainer === undefined) {
         this.scheduleBlockSync(ctx, webId, existing, 'unblock');
       }
@@ -2432,6 +2437,26 @@ module.exports = {
       });
       this._blockSyncChains.set(key, tracked);
       return tracked;
+    },
+
+    /**
+     * Drop the owner's cached ATProto relationships as soon as an ATProto blocks entry is stored or removed, so
+     * the Pod's check reads Settings again at once, even when the repo write that follows fails or is late.
+     * Best effort: the cache also expires on its own.
+     */
+    async dropAtprotoRelations(ctx, webId, entry) {
+      // An app's settings-only entry never counts for the check (settingsListsDid), so nothing to drop.
+      if (!this.shouldSyncBlockEntry(entry)) return;
+      const family = this.blockEntryFamily(entry);
+      if (family !== 'atproto' && family !== 'atproto-list') return;
+      try {
+        await ctx.call('atproto.block-enforcement.invalidate', { ownerUri: webId });
+      } catch (error) {
+        this.logger.warn('[user-settings-api] could not drop cached ATProto relationships', {
+          webId,
+          error: error instanceof Error ? error.message : String(error)
+        });
+      }
     },
 
     /** Wait for the block syncs scheduled on this node (tests, shutdown). */

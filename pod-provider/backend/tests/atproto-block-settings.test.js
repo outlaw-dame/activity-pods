@@ -607,6 +607,19 @@ describe('one implementation for both protocols: subject keys and "still listed"
     expect(order).toEqual(['block', 'unblock']);
   });
 
+  test('what another node says of its writes is bounded: a few per account and subject, fields of sane size', () => {
+    const { service } = createPod();
+    const onEvent = userSettings.events['user-settings-api.atproto-own-block-write'];
+    for (let i = 0; i < 1000; i += 1) {
+      onEvent.call(service, { params: { webId: ALICE, did: MALLORY_DID, writeId: `w${i}`, state: 'pending' } });
+    }
+    expect(service._ownRepoBlockWrites.get(`${ALICE}\n${MALLORY_DID}`).size).toBeLessThanOrEqual(32);
+    onEvent.call(service, { params: { webId: ALICE, did: 'did:plc:other', writeId: 'x'.repeat(65), state: 'done' } });
+    onEvent.call(service, { params: { webId: 'x'.repeat(5000), did: 'did:plc:other', writeId: 'w', state: 'done' } });
+    expect(service.isOwnRepoBlockEcho(ALICE, 'did:plc:other')).toBe(false);
+    expect(service._ownRepoBlockWrites.size).toBe(1);
+  });
+
   test('a block removed on another node while it is sent is undone, on either protocol', async () => {
     for (const [protocol, subjectCanonicalId, prefix] of [
       ['atproto', MALLORY_DID, 'atproto.block-enforcement.'],

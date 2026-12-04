@@ -52,6 +52,8 @@ const ATPROTO_MUTE_RESOLVE_LIMIT = 20;
 const ATPROTO_OWN_WRITE_GRACE_MS = 5 * 60 * 1000;
 const ATPROTO_OWN_WRITE_PENDING_MAX_MS = 10 * 60 * 1000;
 const ATPROTO_OWN_WRITES_MAX = 10000;
+// Changes kept per owner and subject (oldest dropped first): the event comes from any node.
+const ATPROTO_OWN_WRITES_PER_SUBJECT_MAX = 32;
 const ATPROTO_OWN_WRITE_EVENT = 'user-settings-api.atproto-own-block-write';
 
 /** The record key of an at:// record URI (its last path segment), or null. */
@@ -2839,7 +2841,7 @@ module.exports = {
 
     /** The key of an own change: owner and DID, or owner and list URI; null when it names neither. */
     ownRepoChangeKey({ webId, did, listUri } = {}) {
-      if (typeof webId !== 'string' || !webId) return null;
+      if (typeof webId !== 'string' || !webId || webId.length > 2048) return null;
       const subject = didOf(did) || (listUriOf(listUri) && `list:${listUriOf(listUri)}`);
       return subject ? `${webId}\n${subject}` : null;
     },
@@ -2863,7 +2865,7 @@ module.exports = {
      */
     noteOwnRepoBlockWrite({ webId, did, listUri, kind, writeId, state, rkey } = {}) {
       const key = this.ownRepoChangeKey({ webId, did, listUri });
-      if (!key || typeof writeId !== 'string') return;
+      if (!key || typeof writeId !== 'string' || !writeId || writeId.length > 64) return;
       if (state !== 'pending' && state !== 'done') return;
       if (!this._ownRepoBlockWrites) this._ownRepoBlockWrites = new Map();
       const now = Date.now();
@@ -2877,9 +2879,10 @@ module.exports = {
       writes.set(writeId, {
         kind: kind === 'unblock' ? 'unblock' : 'block',
         done: state === 'done',
-        rkey: (typeof rkey === 'string' && rkey) || known?.rkey || null,
+        rkey: (typeof rkey === 'string' && rkey.length <= 512 && rkey) || known?.rkey || null,
         until: now + (state === 'done' ? ATPROTO_OWN_WRITE_GRACE_MS : ATPROTO_OWN_WRITE_PENDING_MAX_MS)
       });
+      while (writes.size > ATPROTO_OWN_WRITES_PER_SUBJECT_MAX) writes.delete(writes.keys().next().value);
       this._ownRepoBlockWrites.delete(key);
       this._ownRepoBlockWrites.set(key, writes);
       while (this._ownRepoBlockWrites.size > ATPROTO_OWN_WRITES_MAX) {

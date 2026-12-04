@@ -10,7 +10,15 @@ const action = name => ({
   service: { getUriFromSlugParts: (slugParts, username) => `${BASE}${[username, ...(slugParts || [])].join('/')}` }
 });
 
-const run = async ({ name = 'ldp.api.put', webId, rights = {}, params = {}, meta = {}, enabled = true }) => {
+const run = async ({
+  name = 'ldp.api.put',
+  webId,
+  rights = {},
+  params = {},
+  meta = {},
+  enabled = true,
+  handlers = {}
+}) => {
   const calls = [];
   const next = jest.fn(async () => 'handled');
   const ctx = {
@@ -18,6 +26,7 @@ const run = async ({ name = 'ldp.api.put', webId, rights = {}, params = {}, meta
     meta: { webId, ...meta },
     call: jest.fn(async (actionName, callParams) => {
       calls.push([actionName, callParams]);
+      if (handlers[actionName]) return handlers[actionName](callParams);
       return rights;
     })
   };
@@ -138,5 +147,52 @@ describe('LDP write permissions middleware', () => {
         ctx('DELETE { <a:b> <a:c> ?o } INSERT { <a:b> <a:c> "1" } WHERE { <a:b> <a:c> ?o }')
       )
     ).toBe('write');
+  });
+
+  describe('POST by an application whose SAI grant predates container Append', () => {
+    const app = 'https://app.example/app';
+    const container = `${ALICE}/data/note`;
+    const post = handlers =>
+      run({ name: 'ldp.api.post', webId: app, params: { slugParts: ['data', 'note'] }, rights: {}, handlers });
+    const grant = (modes, registered = container) => ({
+      'data-authorizations.getForApp': () => [
+        { 'interop:accessMode': modes, 'interop:registeredShapeTree': 'https://shapes.example/note' }
+      ],
+      'data-registrations.getByShapeTree': () => registered
+    });
+
+    test('is allowed for its own container and the container right is repaired', async () => {
+      const { result, calls } = await post(grant(['acl:Read', 'acl:Append']));
+      expect(result).toBe('handled');
+      expect(calls.find(([n]) => n === 'data-authorizations.getForApp')[1]).toEqual({ appUri: app, podOwner: ALICE });
+      expect(calls.find(([n]) => n === 'webacl.resource.addRights')[1]).toEqual({
+        resourceUri: container,
+        additionalRights: { user: { uri: app, append: true } },
+        webId: 'system'
+      });
+    });
+
+    test('is refused for another container, without Append, or when the lookup fails', async () => {
+      expect((await post(grant(['acl:Append'], `${ALICE}/data/other`))).error.code).toBe(403);
+      expect((await post(grant('acl:Read'))).error.code).toBe(403);
+      const failing = await post({
+        'data-authorizations.getForApp': () => {
+          throw new Error('down');
+        }
+      });
+      expect(failing.error.code).toBe(403);
+      for (const outcome of [failing]) {
+        expect(outcome.calls.some(([n]) => n === 'webacl.resource.addRights')).toBe(false);
+      }
+    });
+
+    test('is never looked up for anonymous callers or other methods', async () => {
+      const anon = await run({ name: 'ldp.api.post', webId: undefined, handlers: grant(['acl:Append']) });
+      expect(anon.error.code).toBe(403);
+      expect(anon.calls.some(([n]) => n === 'data-authorizations.getForApp')).toBe(false);
+      const put = await run({ name: 'ldp.api.put', webId: app, handlers: grant(['acl:Append']) });
+      expect(put.error.code).toBe(403);
+      expect(put.calls.some(([n]) => n === 'data-authorizations.getForApp')).toBe(false);
+    });
   });
 });

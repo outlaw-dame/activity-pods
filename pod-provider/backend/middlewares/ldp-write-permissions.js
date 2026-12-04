@@ -60,6 +60,34 @@ const requiredMode = (actionName, ctx) => {
 // "bob" out of "bobby"'s Pod.
 const isOwnPod = (webId, uri) => uri === webId || uri.startsWith(`${webId}/`);
 
+// Data authorizations recorded before container Append was provisioned (services/sai/data-authorizations.js) gave an
+// append-only application Append only on the contained resources (acl:default). For a POST to the container such a
+// grant still counts: if one of the application's data authorizations in this Pod has acl:Append and registers this very
+// container, the POST is allowed and the missing container right is added, so the next POST passes the WebACL check.
+// Any failure here leaves the request refused.
+const appendGrantedByDataAuthorization = async (ctx, { appUri, containerUri, username, action }) => {
+  try {
+    const podOwner = action.service.getUriFromSlugParts([], username);
+    const authorizations = await ctx.call('data-authorizations.getForApp', { appUri, podOwner });
+    for (const authorization of authorizations || []) {
+      const modes = [].concat(authorization?.['interop:accessMode'] || []);
+      const shapeTreeUri = authorization?.['interop:registeredShapeTree'];
+      if (!modes.includes('acl:Append') || !shapeTreeUri) continue;
+      const registered = await ctx.call('data-registrations.getByShapeTree', { shapeTreeUri, podOwner });
+      if (registered !== containerUri) continue;
+      await ctx.call('webacl.resource.addRights', {
+        resourceUri: containerUri,
+        additionalRights: { user: { uri: appUri, append: true } },
+        webId: 'system'
+      });
+      return true;
+    }
+  } catch (error) {
+    (ctx.broker?.logger || console).warn(`[LdpWritePermissions] data authorization lookup failed: ${error.message}`);
+  }
+  return false;
+};
+
 const LdpWritePermissionsMiddleware = ({ enabled = process.env.APODS_LDP_WRITE_CHECKS !== 'false', logger } = {}) => ({
   name: 'LdpWritePermissionsMiddleware',
   started(broker) {
@@ -85,7 +113,10 @@ const LdpWritePermissionsMiddleware = ({ enabled = process.env.APODS_LDP_WRITE_C
         rights: mode === WRITE ? { write: true } : { write: true, append: true },
         webId
       });
-      const allowed = mode === WRITE ? rights?.write === true : rights?.write === true || rights?.append === true;
+      let allowed = mode === WRITE ? rights?.write === true : rights?.write === true || rights?.append === true;
+      if (!allowed && action.name === 'ldp.api.post' && webId !== 'anon' && username) {
+        allowed = await appendGrantedByDataAuthorization(ctx, { appUri: webId, containerUri: uri, username, action });
+      }
       if (!allowed) {
         throw new MoleculerError(
           `Forbidden: ${mode === WRITE ? 'acl:Write' : 'acl:Append'} is required`,

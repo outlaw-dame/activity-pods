@@ -145,7 +145,11 @@ ls -1t "${WORK}"/ledger.*.done 2>/dev/null | tail -n +6 | xargs -r rm -f
 mkdir -p "${WORK}"
 
 # 2. Candidates: databases whose newest generation is at least MIN_MB, largest first.
-LIST="${WORK}/candidates"
+# Each run works in a fresh directory, so lists or batches left by an interrupted run are never executed.
+# Only this script writes here, and Fuseki is stopped, so leftovers are safe to remove.
+rm -rf -- "${WORK}"/run.* "${WORK}"/candidates "${WORK}"/candidates.*
+RUN=$(mktemp -d "${WORK}/run.XXXXXX") || { log "cannot create a work directory in ${WORK}; skipping compaction"; exit 1; }
+LIST="${RUN}/candidates"
 : > "${LIST}.sized"
 for db in "${DB_ROOT}"/*/; do
   db="${db%/}"
@@ -156,7 +160,7 @@ for db in "${DB_ROOT}"/*/; do
 done
 sort -rn "${LIST}.sized" | { if [ "${MAX_DBS}" -gt 0 ]; then head -n "${MAX_DBS}"; else cat; fi; } > "${LIST}.chosen"
 n=$(wc -l < "${LIST}.chosen")
-if [ "${n}" -eq 0 ]; then log "no database at or above ${MIN_MB} MB; nothing to compact"; rm -f "${LIST}".*; exit 0; fi
+if [ "${n}" -eq 0 ]; then log "no database at or above ${MIN_MB} MB; nothing to compact"; rm -rf -- "${RUN}"; exit 0; fi
 cut -d' ' -f2- "${LIST}.chosen" > "${LIST}"
 before_kb=$(awk '{s+=$1} END {print s}' "${LIST}.chosen")
 log "compacting ${n} database(s), ${before_kb} KB in their newest generations"
@@ -165,7 +169,7 @@ log "compacting ${n} database(s), ${before_kb} KB in their newest generations"
 #    before and after each database; after each batch, verified old generations are deleted.
 JJS="${JAVA_HOME:-/usr/lib/jvm/default-jvm/jre}/bin/jjs"
 [ -x "${JJS}" ] || JJS=$(command -v jjs || true)
-[ -n "${JJS}" ] || { log "no jjs (Nashorn) in this image; skipping compaction"; exit 1; }
+[ -n "${JJS}" ] || { log "no jjs (Nashorn) in this image; skipping compaction"; rm -rf -- "${RUN}"; exit 1; }
 started_at=$(date +%s)
 split -l "${BATCH}" "${LIST}" "${LIST}.batch."
 for batch in "${LIST}".batch.*; do
@@ -188,5 +192,5 @@ mv -f "${LEDGER}" "${LEDGER}.$(date +%s).done"
 after_kb=0
 while read -r db; do g=$(newest "${db}"); [ -n "${g}" ] && after_kb=$((after_kb + $(du -sk "${db}" | cut -f1))); done < "${LIST}"
 log "done in $(( $(date +%s) - started_at ))s: ${done_n} compacted, ${fail_n} failed; ${before_kb} KB -> ${after_kb} KB"
-rm -f "${LIST}" "${LIST}".*
+rm -rf -- "${RUN}"
 exit 0

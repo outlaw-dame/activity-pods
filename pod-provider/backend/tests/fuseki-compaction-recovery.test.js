@@ -112,3 +112,49 @@ describe('Fuseki compaction ledger recovery', () => {
     expect(r.stdout.trim()).toBe('fuseki-server');
   });
 });
+
+describe('Fuseki compaction run selection', () => {
+  // A stand-in for jjs that records which databases each compaction JVM was given, and writes no ledger.
+  const fakeJava = () => {
+    const home = path.join(base, 'java');
+    fs.mkdirSync(path.join(home, 'bin'), { recursive: true });
+    const jjs = path.join(home, 'bin', 'jjs');
+    fs.writeFileSync(
+      jjs,
+      `#!/bin/bash\nwhile [ "$1" != "--" ]; do shift; done\ncat "$2" >> "${path.join(base, 'jvm-calls')}"\n`
+    );
+    fs.chmodSync(jjs, 0o755);
+    return home;
+  };
+  const compacted = () =>
+    fs
+      .readFileSync(path.join(base, 'jvm-calls'), 'utf8')
+      .trim()
+      .split('\n')
+      .map(db => path.basename(db));
+
+  test('batches left by an interrupted run are never executed, and the database cap holds', () => {
+    makeDb('pod1', ['Data-0001']);
+    makeDb('pod2', ['Data-0001']);
+    makeDb('pod3', ['Data-0001']);
+    fs.writeFileSync(path.join(base, 'databases', 'pod1', 'Data-0001', 'nodes.dat'), 'x'.repeat(64 * 1024));
+    // Leftovers from a run killed before its cleanup, in the old and the new layout.
+    const stale = path.join(base, 'databases', 'pod3');
+    fs.writeFileSync(path.join(base, 'compaction', 'candidates.batch.ab'), `${stale}\n`);
+    fs.mkdirSync(path.join(base, 'compaction', 'run.old'));
+    fs.writeFileSync(path.join(base, 'compaction', 'run.old', 'candidates.batch.ab'), `${stale}\n`);
+
+    const r = run(COMPACT, [], {
+      JAVA_HOME: fakeJava(),
+      FUSEKI_COMPACT_MIN_MB: '0',
+      FUSEKI_COMPACT_MAX_DATABASES: '1',
+      FUSEKI_COMPACT_BATCH: '1'
+    });
+    expect(r.status).toBe(0);
+    // Only the largest database, once.
+    expect(compacted()).toEqual(['pod1']);
+    expect(
+      fs.readdirSync(path.join(base, 'compaction')).filter(f => f.startsWith('run.') || f.startsWith('candidates'))
+    ).toEqual([]);
+  });
+});

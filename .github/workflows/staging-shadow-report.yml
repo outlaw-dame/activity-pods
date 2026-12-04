@@ -1,0 +1,52 @@
+name: Staging remote fetch shadow report
+
+# Reads the staging pod backend's latest deployment logs and sums up where
+# POD_REMOTE_FETCH=shadow saw the sidecar answer differently from a direct
+# fetch. The summary shows domains and outcomes only, never fetched URLs,
+# because this repository's run pages are public.
+
+on:
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: staging
+    steps:
+      - id: cfg
+        run: |
+          if [ "${HAS_TOKEN}" = true ] && [ -n "${ENVIRONMENT_ID}" ] && [ -n "${SERVICE_BACKEND}" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Staging is not configured yet; no report."
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          fi
+        env:
+          HAS_TOKEN: ${{ secrets.RAILWAY_TOKEN != '' }}
+          ENVIRONMENT_ID: ${{ vars.RAILWAY_ENVIRONMENT_ID }}
+          SERVICE_BACKEND: ${{ vars.RAILWAY_SERVICE_POD_BACKEND }}
+      - if: steps.cfg.outputs.configured == 'true'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - if: steps.cfg.outputs.configured == 'true'
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+      - if: steps.cfg.outputs.configured == 'true'
+        name: Read shadow lines from the backend's logs
+        run: |
+          node scripts/deploy/railway.mjs logs \
+            --service "${SERVICE_BACKEND}" --environment "${ENVIRONMENT_ID}" \
+            --filter "shadow difference" --limit 5000 --out "${RUNNER_TEMP}/logs.json"
+          node scripts/deploy/shadow-report.mjs "${RUNNER_TEMP}/logs.json"
+        env:
+          RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
+          ENVIRONMENT_ID: ${{ vars.RAILWAY_ENVIRONMENT_ID }}
+          SERVICE_BACKEND: ${{ vars.RAILWAY_SERVICE_POD_BACKEND }}

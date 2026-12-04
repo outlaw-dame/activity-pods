@@ -1,0 +1,220 @@
+// node --test scripts/deploy/railway.test.mjs
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  RailwayClient,
+  RailwayError,
+  validatePlan,
+  deployPlan,
+  checkSchema,
+  startDeployment
+} from './railway.mjs';
+
+const ENV = '11111111-1111-4111-8111-111111111111';
+const OTHER_ENV = '22222222-2222-4222-8222-222222222222';
+const SVC_A = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+const SVC_B = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+const img = n => `ghcr.io/outlaw-dame/app@sha256:${String(n).repeat(64).slice(0, 64)}`;
+
+const SCHEMA = {
+  q: {
+    fields: [
+      { name: 'projectToken', args: [] },
+      { name: 'serviceInstance', args: [{ name: 'serviceId' }, { name: 'environmentId' }] },
+      { name: 'deployment', args: [{ name: 'id' }] },
+      { name: 'deploymentLogs', args: [{ name: 'deploymentId' }] },
+      { name: 'deployments', args: [{ name: 'input' }] }
+    ]
+  },
+  m: {
+    fields: [
+      { name: 'serviceInstanceUpdate', args: [{ name: 'serviceId' }, { name: 'environmentId' }, { name: 'input' }] },
+      { name: 'serviceInstanceDeployV2', args: [{ name: 'serviceId' }, { name: 'environmentId' }] }
+    ]
+  },
+  u: { inputFields: [{ name: 'source' }] },
+  s: { inputFields: [{ name: 'image' }] }
+};
+
+/** A small in-memory Railway: images per service, deployments with scripted outcomes. */
+function fakeRailway({ tokenEnv = ENV, outcomes = {}, schema = SCHEMA, failFirstDeployCall = false } = {}) {
+  const images = new Map([
+    [SVC_A, img(1)],
+    [SVC_B, img(2)]
+  ]);
+  const deployments = new Map();
+  const calls = [];
+  let n = 0;
+  let deployCalls = 0;
+  const fetchImpl = async (_url, init) => {
+    assert.equal(init.headers['project-access-token'], 'secret-token');
+    const { query, variables } = JSON.parse(init.body);
+    calls.push(query.replace(/\s+/g, ' ').trim().slice(0, 40));
+    const ok = data => ({ ok: true, status: 200, json: async () => ({ data }) });
+    if (query.includes('__type')) return ok(schema);
+    if (query.includes('projectToken')) return ok({ projectToken: { projectId: 'p', environmentId: tokenEnv } });
+    if (query.includes('serviceInstanceUpdate')) {
+      images.set(variables.serviceId, variables.input.source.image);
+      return ok({ serviceInstanceUpdate: true });
+    }
+    if (query.includes('serviceInstance(')) return ok({ serviceInstance: { source: { image: images.get(variables.serviceId) } } });
+    if (query.includes('serviceInstanceDeployV2')) {
+      deployCalls++;
+      const id = `dep-${++n}`;
+      const image = images.get(variables.serviceId);
+      deployments.set(id, { serviceId: variables.serviceId, image, polls: 0, createdAt: new Date().toISOString() });
+      if (failFirstDeployCall && deployCalls === 1) throw new TypeError('socket hang up');
+      return ok({ serviceInstanceDeployV2: id });
+    }
+    if (query.includes('deployments(')) {
+      const entries = [...deployments.entries()].filter(([, d]) => d.serviceId === variables.input.serviceId);
+      const [id, d] = entries.at(-1) ?? [];
+      return ok({ deployments: { edges: id ? [{ node: { id, status: 'BUILDING', createdAt: d.createdAt } }] : [] } });
+    }
+    if (query.includes('deployment(')) {
+      const d = deployments.get(variables.id);
+      d.polls++;
+      const final = outcomes[d.image] ?? 'SUCCESS';
+      return ok({ deployment: { id: variables.id, status: d.polls < 2 ? 'DEPLOYING' : final } });
+    }
+    throw new Error(`unexpected query ${query}`);
+  };
+  return { fetchImpl, images, deployments, calls, deployCalls: () => deployCalls };
+}
+
+const client = fake => new RailwayClient({ token: 'secret-token', fetchImpl: fake.fetchImpl, baseDelayMs: 1 });
+const quiet = { pollMs: 1, timeoutMs: 2000, log: () => {} };
+const plan = services => ({ environmentId: ENV, services });
+
+test('validatePlan accepts digest-pinned images only', () => {
+  assert.doesNotThrow(() => validatePlan(plan([{ label: 'a', serviceId: SVC_A, image: img(3) }])));
+  assert.throws(() => validatePlan(plan([{ label: 'a', serviceId: SVC_A, image: 'ghcr.io/outlaw-dame/app:latest' }])), /digest/);
+  assert.throws(() => validatePlan(plan([{ label: 'a', serviceId: SVC_A, image: `docker.io/evil/app@sha256:${'a'.repeat(64)}` }])), /start with/);
+  assert.throws(
+    () =>
+      validatePlan(
+        plan([
+          { label: 'a', serviceId: SVC_A, image: img(3) },
+          { label: 'b', serviceId: SVC_A, image: img(4) }
+        ])
+      ),
+    /twice/
+  );
+  assert.throws(() => validatePlan({ environmentId: 'staging', services: [] }), /environmentId/);
+});
+
+test('deploys services in order and records the earlier image', async () => {
+  const fake = fakeRailway();
+  const results = await deployPlan(
+    client(fake),
+    plan([
+      { label: 'pipeline', serviceId: SVC_B, image: img(4) },
+      { label: 'sidecar', serviceId: SVC_A, image: img(3) }
+    ]),
+    quiet
+  );
+  assert.deepEqual(
+    results.map(r => [r.label, r.status, r.previousImage]),
+    [
+      ['pipeline', 'SUCCESS', img(2)],
+      ['sidecar', 'SUCCESS', img(1)]
+    ]
+  );
+  assert.equal(fake.images.get(SVC_A), img(3));
+  assert.equal(fake.images.get(SVC_B), img(4));
+});
+
+test('refuses a token from another environment before changing anything', async () => {
+  const fake = fakeRailway({ tokenEnv: OTHER_ENV });
+  await assert.rejects(deployPlan(client(fake), plan([{ label: 'a', serviceId: SVC_A, image: img(3) }]), quiet), /different Railway environment/);
+  assert.equal(fake.images.get(SVC_A), img(1));
+  assert.ok(!fake.calls.some(c => c.includes('serviceInstanceUpdate')));
+});
+
+test('stops when the API schema moved, before changing anything', async () => {
+  const fake = fakeRailway({ schema: { ...SCHEMA, s: { inputFields: [{ name: 'repo' }] } } });
+  await assert.rejects(checkSchema(client(fake)), /ServiceSourceInput.image/);
+  await assert.rejects(deployPlan(client(fake), plan([{ label: 'a', serviceId: SVC_A, image: img(3) }]), quiet), /Nothing was changed/);
+  assert.equal(fake.images.get(SVC_A), img(1));
+});
+
+test('stops at the first failed service and leaves later ones alone', async () => {
+  const fake = fakeRailway({ outcomes: { [img(4)]: 'CRASHED' } });
+  await assert.rejects(
+    deployPlan(
+      client(fake),
+      plan([
+        { label: 'pipeline', serviceId: SVC_B, image: img(4) },
+        { label: 'sidecar', serviceId: SVC_A, image: img(3) }
+      ]),
+      quiet
+    ),
+    error => {
+      assert.match(error.message, /pipeline did not deploy: .*CRASHED/);
+      assert.deepEqual(
+        error.results.map(r => r.label),
+        ['pipeline']
+      );
+      return true;
+    }
+  );
+  assert.equal(fake.images.get(SVC_A), img(1), 'the sidecar must not move after the pipeline failed');
+});
+
+test('rolls changed services back to their earlier images when asked', async () => {
+  const fake = fakeRailway({ outcomes: { [img(3)]: 'FAILED' } });
+  await assert.rejects(
+    deployPlan(
+      client(fake),
+      plan([
+        { label: 'pipeline', serviceId: SVC_B, image: img(4) },
+        { label: 'sidecar', serviceId: SVC_A, image: img(3) }
+      ]),
+      { ...quiet, rollbackOnFailure: true }
+    ),
+    error => {
+      assert.deepEqual(
+        error.results.map(r => [r.label, Boolean(r.rolledBack)]),
+        [
+          ['pipeline', true],
+          ['sidecar', true]
+        ]
+      );
+      return true;
+    }
+  );
+  assert.equal(fake.images.get(SVC_A), img(1));
+  assert.equal(fake.images.get(SVC_B), img(2));
+});
+
+test('a lost deploy answer reuses the deployment that started instead of starting two', async () => {
+  const fake = fakeRailway({ failFirstDeployCall: true });
+  const id = await startDeployment(client(fake), SVC_A, ENV, { startedAfter: Date.now() });
+  assert.equal(id, 'dep-1');
+  assert.equal(fake.deployCalls(), 1);
+});
+
+test('retries rate limits, never leaks the token in errors', async () => {
+  let n = 0;
+  const fetchImpl = async () => {
+    n++;
+    if (n < 3) return { ok: false, status: 429, json: async () => ({}) };
+    return { ok: true, status: 200, json: async () => ({ errors: [{ message: 'Not Authorized' }] }) };
+  };
+  const c = new RailwayClient({ token: 'secret-token', fetchImpl, baseDelayMs: 1 });
+  await assert.rejects(c.request('query { x }'), error => {
+    assert.ok(error instanceof RailwayError);
+    assert.match(error.message, /Not Authorized/);
+    assert.ok(!error.message.includes('secret-token'));
+    return true;
+  });
+  assert.equal(n, 3);
+});
+
+test('a timeout waiting for a deployment fails the run', async () => {
+  const fake = fakeRailway({ outcomes: { [img(3)]: 'DEPLOYING' } });
+  await assert.rejects(
+    deployPlan(client(fake), plan([{ label: 'a', serviceId: SVC_A, image: img(3) }]), { ...quiet, timeoutMs: 30 }),
+    /still DEPLOYING/
+  );
+});

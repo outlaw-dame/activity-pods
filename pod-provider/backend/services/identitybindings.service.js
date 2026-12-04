@@ -31,6 +31,10 @@ const PREDICATES = {
   updatedAt: `${APODS}updatedAt`
 };
 
+// A suspended or deactivated account stays disabled when its linked
+// external ATProto account is detached.
+const DISABLED_STATUSES = new Set(['suspended', 'deactivated']);
+
 // Only these service-built index requests use the separate disposable index.
 const localIndex = require('../candidates/local-binding-index').createLocalBindingIndex();
 function indexCall(ctx, action, params) {
@@ -189,6 +193,79 @@ module.exports = {
         const dto = this._toDto(saved);
         await this._syncBindingIndex(ctx, dto);
         return dto;
+      }
+    },
+
+    /**
+     * Remove a linked external ATProto account from a binding (account
+     * linking is retired). Clears the Bluesky DID, handle, PDS, key and repo
+     * fields and returns the binding to the "managed, not yet provisioned"
+     * state: atprotoSource 'local', atprotoManaged true, status 'pending'
+     * (kept 'suspended'/'deactivated' if the account was disabled). That is
+     * the same shape the identity projection reports for an account with no
+     * ATProto identity yet, and atproto-provisioning treats it as a fresh
+     * account. ActivityPub/WebID fields are kept as they are.
+     *
+     * Only external, unfenced bindings are accepted; a locally managed
+     * identity is never touched here.
+     */
+    detachExternalAtproto: {
+      params: {
+        canonicalAccountId: { type: 'string', min: 1 }
+      },
+      async handler(ctx) {
+        const canonicalAccountId = String(ctx.params.canonicalAccountId).trim();
+        const { resourceUri } = await this._resolveBindingLocation(canonicalAccountId, ctx);
+        const existing = await this._getBindingResourceOrNull(resourceUri, ctx);
+        if (!existing) {
+          return { detached: false, reason: 'not_found', canonicalAccountId };
+        }
+
+        const before = this._toDto(existing);
+        if (before.atprotoSource !== 'external' && before.atprotoManaged !== false) {
+          // The scan reads the disposable index; if an earlier run saved the
+          // LDP resource but failed before the index write, the index still
+          // says "external". Rewrite the index row from the authoritative LDP
+          // resource (idempotent) so the stale row stops being reported.
+          await this._syncBindingIndex(ctx, before);
+          return { detached: false, reason: 'not_external', canonicalAccountId };
+        }
+        // Detaching is an unfenced full-resource PUT, the same legacy write
+        // path as upsert, so it is held to the same fence policy.
+        this._assertUnfencedMutation(existing, 'upsert');
+
+        const now = new Date().toISOString();
+        const resource = this._compactNulls({
+          '@id': resourceUri,
+          '@type': [BINDING_TYPE],
+          [PREDICATES.canonicalAccountId]: before.canonicalAccountId,
+          [PREDICATES.webId]: before.webId,
+          [PREDICATES.activityPubActorId]: before.activityPubActorId || before.webId,
+          [PREDICATES.activityPubHandle]: before.activityPubHandle || null,
+          [PREDICATES.atprotoSource]: 'local',
+          [PREDICATES.atprotoManaged]: true,
+          [PREDICATES.status]: DISABLED_STATUSES.has(before.status) ? before.status : 'pending',
+          [PREDICATES.repoInitialized]: false,
+          [PREDICATES.createdAt]: before.createdAt || now,
+          [PREDICATES.updatedAt]: now
+        });
+
+        await this.actions.put(
+          { resourceUri, resource, contentType: MIME_TYPES.JSON, webId: 'system' },
+          { parentCtx: ctx }
+        );
+        const saved = await this.actions.get(
+          { resourceUri, webId: 'system', accept: MIME_TYPES.JSON },
+          { parentCtx: ctx }
+        );
+        const dto = this._toDto(saved);
+        await this._syncBindingIndex(ctx, dto);
+        return {
+          detached: true,
+          canonicalAccountId,
+          webId: dto?.webId || before.webId || null,
+          previousDid: before.atprotoDid || null
+        };
       }
     },
 

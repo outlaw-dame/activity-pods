@@ -3,7 +3,7 @@
 const fetch = require('node-fetch');
 const { Errors } = require('moleculer');
 const { retryWithBackoff, CircuitBreaker, CircuitOpenError } = require('../utils/backoff');
-const { assertSafeTarget } = require('../utils/oauth-http');
+const { assertSafeTarget, guardedAgent } = require('../utils/oauth-http');
 
 const { MoleculerError } = Errors;
 
@@ -275,6 +275,9 @@ module.exports = {
         const response = await fetch(href, {
           method: 'GET',
           redirect: 'follow',
+          // Validates every hop's resolved addresses at connection time (DNS
+          // rebinding, redirects to private networks).
+          agent: guardedAgent,
           signal: controller.signal,
           headers: {
             Accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.1',

@@ -9,6 +9,7 @@ const { ulid } = require('ulid');
 const { retryWithBackoff, CircuitBreaker, CircuitOpenError } = require('../../utils/backoff');
 const { prepareForContainer, prepareAppConsent } = require('../../lib/user-settings-validators');
 const { normalizeHashtag } = require('../../utils/hashtags');
+const { normalizeBlockSubject } = require('../../lib/block-enforcement');
 
 const JSON_LD = 'application/ld+json';
 
@@ -17,8 +18,18 @@ const ALLOWED = new Set(['filters', 'blocks', 'mutes', 'preferences', 'app-conse
 const IMMUTABLE_FIELDS = ['@context', '@id', 'id', 'type', '@type', 'createdAt', 'schemaVersion'];
 
 const IMMUTABLE_FIELDS_BY_CONTAINER = {
-  'app-consents': ['clientId']
+  'app-consents': ['clientId'],
+  // A block's subject is what was blocked: change it by removing the entry and adding another, so the Block
+  // (or its Undo) that went out always matches the entry. subjectActorUri is set by the server.
+  blocks: ['subjectCanonicalId', 'subjectProtocol', 'subjectActorUri', 'enforcement']
 };
+
+// enforcement of a blocks entry made by an app (delegated write:moderation): recorded in Settings only, with no
+// Block sent and no follow severed. See createAppModerationBlock.
+const BLOCK_ENFORCEMENT_SETTINGS_ONLY = 'settings-only';
+
+// Set by the server on create, never taken from the request data.
+const SERVER_SET_FIELDS = ['@context', '@id', 'id', 'type', '@type'];
 
 const CONTEXT = {
   apods: 'https://activitypods.org/ns/core#',
@@ -34,6 +45,8 @@ const CONTEXT = {
   expiresAt: 'apods:expiresAt',
   subjectCanonicalId: 'apods:subjectCanonicalId',
   subjectProtocol: 'apods:subjectProtocol',
+  subjectActorUri: 'apods:subjectActorUri',
+  enforcement: 'apods:enforcement',
   clientId: 'apods:clientId',
   permissions: 'apods:permissions',
   source: 'apods:source',
@@ -343,6 +356,9 @@ module.exports = {
   },
 
   async stopped() {
+    // Give block syncs in flight a moment to finish (they are logged, never retried).
+    await Promise.race([this.flushBlockSyncs(), new Promise(resolve => setTimeout(resolve, 10000).unref())]);
+
     if (this._atprotoAutoSyncTimer) {
       clearInterval(this._atprotoAutoSyncTimer);
       this._atprotoAutoSyncTimer = null;
@@ -1604,6 +1620,33 @@ module.exports = {
       return this.dispatchMonthlyModerationSummaryInternal(ctx, webId, { force, reason });
     },
 
+    /**
+     * Internal (no HTTP alias): turn off ATProto moderation sync for an
+     * account and forget the stored sign-in (identifier and encrypted app
+     * password) of the outside account it used. Called when a linked
+     * external ATProto account is detached. Never returns the secret.
+     */
+    async clearAtprotoSyncConfigInternal(ctx) {
+      const webId = this.requireWebIdParam(ctx.params?.webId);
+      const existing = await this.getAtprotoSyncConfigValue(ctx, webId);
+      if (!existing.resourceUri) {
+        return { cleared: false, reason: 'not_configured' };
+      }
+      if (!existing.enabled && !existing.identifier && !existing.encryptedSecret && !existing.pdsUrl) {
+        return { cleared: false, reason: 'already_clear' };
+      }
+      await this.upsertAtprotoSyncConfig(ctx, webId, {
+        ...existing,
+        enabled: false,
+        pdsUrl: null,
+        identifier: null,
+        encryptedSecret: null,
+        lastSyncError: null,
+        updatedAt: new Date().toISOString()
+      });
+      return { cleared: true };
+    },
+
     async list(ctx) {
       const webId = this.requireWebId(ctx);
       const c = this.requireContainer(ctx.params.container);
@@ -1616,6 +1659,18 @@ module.exports = {
       const { data, error: validationError } = prepareForContainer(c, ctx.params.data || {});
 
       if (validationError) throw new MoleculerError(validationError, 400, 'VALIDATION_ERROR');
+
+      // The container decides what the resource is: a type (or id) in the request would let an entry posted
+      // to one list (e.g. an app's filter) be stored as another (a block that federates when removed).
+      for (const field of SERVER_SET_FIELDS) delete data[field];
+
+      if (c === 'blocks') {
+        // Set by the server once the subject is resolved, never taken from the request.
+        delete data.subjectActorUri;
+        if (data.enforcement !== undefined && data.enforcement !== BLOCK_ENFORCEMENT_SETTINGS_ONLY) {
+          delete data.enforcement;
+        }
+      }
 
       const uri = this.dataContainer(webId);
 
@@ -1644,6 +1699,8 @@ module.exports = {
         jsonContext: CONTEXT
       });
 
+      if (c === 'blocks') this.scheduleBlockSync(ctx, webId, { ...data, id: resourceUri }, 'block');
+
       return { data: created };
     },
 
@@ -1666,6 +1723,7 @@ module.exports = {
       if (!container) {
         throw new MoleculerError('Unknown resource type', 400, 'VALIDATION_ERROR');
       }
+      this.assertDelegatedTarget(existing, container, ctx.params.delegatedContainer);
 
       if (container === 'trust-sources' && this.isProviderActor(webId) && this.isDefaultBlueskyTrustSource(existing)) {
         throw new MoleculerError(
@@ -1714,6 +1772,8 @@ module.exports = {
         jsonContext: CONTEXT
       });
       const container = this.containerForResource(existing);
+      const { delegatedContainer } = ctx.params;
+      this.assertDelegatedTarget(existing, container, delegatedContainer);
       if (container === 'trust-sources' && this.isProviderActor(webId) && this.isDefaultBlueskyTrustSource(existing)) {
         throw new MoleculerError(
           'The default Bluesky moderation trust source is immutable and cannot be removed',
@@ -1724,6 +1784,11 @@ module.exports = {
 
       const dataset = getDatasetFromUri(webId);
       await ctx.call('ldp.resource.delete', { resourceUri, webId }, { meta: { dataset } });
+
+      // An app's removal (only ever of an entry an app made: see assertDelegatedTarget) never sends an Undo.
+      if (container === 'blocks' && delegatedContainer === undefined) {
+        this.scheduleBlockSync(ctx, webId, existing, 'unblock');
+      }
 
       return { deleted: true };
     },
@@ -1840,7 +1905,8 @@ module.exports = {
         'user-settings-api.update',
         {
           resourceUri: ctx.params.resourceUri,
-          data: ctx.params.data || {}
+          data: ctx.params.data || {},
+          delegatedContainer: 'preferences'
         },
         {
           meta: {
@@ -1856,7 +1922,8 @@ module.exports = {
       return ctx.call(
         'user-settings-api.remove',
         {
-          resourceUri: ctx.params.resourceUri || ctx.meta?.$query?.resourceUri
+          resourceUri: ctx.params.resourceUri || ctx.meta?.$query?.resourceUri,
+          delegatedContainer: 'preferences'
         },
         {
           meta: {
@@ -1900,7 +1967,8 @@ module.exports = {
         'user-settings-api.update',
         {
           resourceUri: ctx.params.resourceUri,
-          data: ctx.params.data || {}
+          data: ctx.params.data || {},
+          delegatedContainer: 'trust-sources'
         },
         {
           meta: {
@@ -1916,7 +1984,8 @@ module.exports = {
       return ctx.call(
         'user-settings-api.remove',
         {
-          resourceUri: ctx.params.resourceUri || ctx.meta?.$query?.resourceUri
+          resourceUri: ctx.params.resourceUri || ctx.meta?.$query?.resourceUri,
+          delegatedContainer: 'trust-sources'
         },
         {
           meta: {
@@ -1934,11 +2003,17 @@ module.exports = {
     async createAppModerationBlock(ctx) {
       const delegated = await this.requireDelegatedModerationAccess(ctx, 'write:moderation');
 
+      // write:moderation lets an app keep the owner's moderation lists. Federating a Block and severing follows
+      // acts on the owner's social graph and tells the blocked actor's server: no scope grants that today, so a
+      // block an app adds (delegated access) is recorded in Settings only. The owner's own session is unchanged.
+      const data = delegated.clientId
+        ? { ...(ctx.params.data || {}), enforcement: BLOCK_ENFORCEMENT_SETTINGS_ONLY }
+        : ctx.params.data || {};
       return ctx.call(
         'user-settings-api.create',
         {
           container: 'blocks',
-          data: ctx.params.data || {}
+          data
         },
         {
           meta: {
@@ -2000,7 +2075,8 @@ module.exports = {
         'user-settings-api.update',
         {
           resourceUri: ctx.params.resourceUri,
-          data: ctx.params.data || {}
+          data: ctx.params.data || {},
+          delegatedContainer: 'filters'
         },
         {
           meta: {
@@ -2016,7 +2092,8 @@ module.exports = {
       return ctx.call(
         'user-settings-api.remove',
         {
-          resourceUri: ctx.params.resourceUri || ctx.meta?.$query?.resourceUri
+          resourceUri: ctx.params.resourceUri || ctx.meta?.$query?.resourceUri,
+          delegatedContainer: 'filters'
         },
         {
           meta: {
@@ -2120,6 +2197,153 @@ module.exports = {
   },
 
   methods: {
+    /**
+     * A block added to (removed from) the dashboard "blocks" list also sends the Block (its Undo) through the
+     * owner's outbox for an ActivityPub subject, so that the block takes effect at the Pod: see
+     * activitypub.block-enforcement. ATProto subjects are left as they are, and so are entries an app made
+     * (enforcement "settings-only").
+     *
+     * Off the request path: resolving a handle or reading the actor document can take seconds, so the entry is
+     * stored and answered at once and the sync runs after it, logged. Syncs for the same owner and subject run
+     * one after the other on this node, so an unblock never overtakes its block.
+     */
+    scheduleBlockSync(ctx, webId, entry, direction) {
+      if (!this.shouldSyncBlockEntry(entry)) return null;
+      if (!this._blockSyncChains) this._blockSyncChains = new Map();
+      // Keyed by the subject as typed (normalised as blockSubjectKeys does): an entry has it from the start
+      // (subjectActorUri only once its block ran).
+      const key = `${webId}\n${normalizeBlockSubject(entry.subjectCanonicalId)}`;
+      const previous = this._blockSyncChains.get(key) || Promise.resolve();
+      const run = previous.then(() => this.syncBlockToOutbox(ctx, webId, entry, direction));
+      const tracked = run.finally(() => {
+        if (this._blockSyncChains.get(key) === tracked) this._blockSyncChains.delete(key);
+      });
+      this._blockSyncChains.set(key, tracked);
+      return tracked;
+    },
+
+    /** Wait for the block syncs scheduled on this node (tests, shutdown). */
+    async flushBlockSyncs() {
+      while (this._blockSyncChains && this._blockSyncChains.size > 0) {
+        // eslint-disable-next-line no-await-in-loop
+        await Promise.allSettled([...this._blockSyncChains.values()]);
+      }
+    },
+
+    shouldSyncBlockEntry(entry) {
+      const subjectCanonicalId = typeof entry?.subjectCanonicalId === 'string' ? entry.subjectCanonicalId.trim() : '';
+      return Boolean(subjectCanonicalId) && this.isActivityPubBlockEntry(entry) && !this.isSettingsOnlyBlock(entry);
+    },
+
+    /** Never throws: the settings entry is kept whatever happens; a failure is logged. */
+    async syncBlockToOutbox(ctx, webId, entry, direction) {
+      if (!this.shouldSyncBlockEntry(entry)) return null;
+      const subjectCanonicalId = entry.subjectCanonicalId.trim();
+      const subjectActorUri = typeof entry.subjectActorUri === 'string' ? entry.subjectActorUri.trim() : '';
+      try {
+        // Another entry for the same subject keeps the block.
+        if (direction === 'unblock' && (await this.isBlockSubjectStillListed(ctx, webId, entry))) {
+          return { sent: 0, reason: 'still-listed' };
+        }
+        const result = await ctx.call(
+          direction === 'unblock'
+            ? 'activitypub.block-enforcement.unblockFromSettings'
+            : 'activitypub.block-enforcement.blockFromSettings',
+          {
+            ownerUri: webId,
+            subjectCanonicalId,
+            subjectProtocol: entry.subjectProtocol,
+            ...(subjectActorUri ? { subjectActorUri } : {})
+          }
+        );
+        if (direction === 'block' && result?.actorUri && result.actorUri !== subjectActorUri) {
+          await this.storeBlockSubjectActorUri(ctx, webId, entry, result.actorUri);
+        }
+        return result;
+      } catch (error) {
+        this.logger.warn('[user-settings] could not send the %s for a blocks entry: %s', direction, error.message);
+        return null;
+      }
+    },
+
+    /** Record the actor the entry was resolved to, so its unblock and duplicate checks use the same one. */
+    async storeBlockSubjectActorUri(ctx, webId, entry, actorUri) {
+      const resourceUri = entry?.['@id'] || entry?.id;
+      if (!resourceUri) return;
+      let current;
+      try {
+        current = await ctx.call('ldp.resource.get', { resourceUri, webId, accept: JSON_LD, jsonContext: CONTEXT });
+      } catch {
+        return; // removed meanwhile: its unblock follows in the same chain
+      }
+      const { data: next, error } = prepareForContainer('blocks', {
+        ...current,
+        subjectActorUri: actorUri,
+        updatedAt: new Date().toISOString()
+      });
+      if (error) return;
+      await ctx.call('ldp.resource.put', { resourceUri, resource: next, contentType: JSON_LD, webId });
+    },
+
+    /**
+     * The keys an entry is known by; two entries block the same actor when their sets meet: the resolved actor
+     * (subjectActorUri) and the subject as typed, each normalised by normalizeBlockSubject, plus the typed subject
+     * as an actor when it is a URI. Only the scheme and host of a URI are case-folded (and handles, DIDs by their
+     * own rules), never a path: /users/Alice and /users/alice can be two actors, and removing one must still send
+     * its Undo.
+     */
+    blockSubjectKeys(entry) {
+      const keys = new Set();
+      const actorUri = normalizeBlockSubject(entry?.subjectActorUri);
+      if (/^https?:\/\//iu.test(actorUri)) keys.add(`actor:${actorUri}`);
+      const subject = normalizeBlockSubject(entry?.subjectCanonicalId);
+      if (subject) {
+        keys.add(`subject:${subject}`);
+        if (/^https?:\/\//iu.test(subject)) keys.add(`actor:${subject}`);
+      }
+      return keys;
+    },
+
+    async isBlockSubjectStillListed(ctx, webId, entry) {
+      const keys = this.blockSubjectKeys(entry);
+      const removedUri = entry?.['@id'] || entry?.id;
+      const remaining = await this.listByContainer(ctx, webId, 'blocks');
+      return (remaining || []).some(item => {
+        if (!this.shouldSyncBlockEntry(item)) return false;
+        const itemUri = item?.['@id'] || item?.id;
+        if (removedUri && itemUri === removedUri) return false;
+        return [...this.blockSubjectKeys(item)].some(key => keys.has(key));
+      });
+    },
+
+    /**
+     * The app-facing endpoints (/apps/moderation/...) change one kind of entry each, and say which with
+     * delegatedContainer: the resource must be of that kind, so that a filters endpoint cannot remove or change
+     * a block, say. A blocks entry is open to them only when an app made it (enforcement "settings-only"), and
+     * removing it sends no Undo: write:moderation never federates a Block or its Undo. Without
+     * delegatedContainer (the owner's own /settings routes) nothing changes; with it, a caller can only narrow
+     * what the action may touch.
+     */
+    assertDelegatedTarget(existing, container, delegatedContainer) {
+      if (delegatedContainer === undefined) return;
+      if (!container || container !== delegatedContainer) {
+        throw new MoleculerError('This endpoint cannot change that resource', 403, 'RESOURCE_TYPE_MISMATCH');
+      }
+      if (container === 'blocks' && !this.isSettingsOnlyBlock(existing)) {
+        throw new MoleculerError('Only a block an app made can be changed by an app', 403, 'BLOCK_NOT_APP_MANAGED');
+      }
+    },
+
+    isSettingsOnlyBlock(entry) {
+      return String(entry?.enforcement || '').trim() === BLOCK_ENFORCEMENT_SETTINGS_ONLY;
+    },
+
+    isActivityPubBlockEntry(entry) {
+      const protocol = String(entry?.subjectProtocol || '')
+        .trim()
+        .toLowerCase();
+      return protocol === 'ap' || protocol === 'activitypub';
+    },
     requireModerationCaseDedupeKey(value) {
       const dedupeKey = String(value || '').trim();
       if (!/^[a-f0-9]{32,128}$/i.test(dedupeKey)) {

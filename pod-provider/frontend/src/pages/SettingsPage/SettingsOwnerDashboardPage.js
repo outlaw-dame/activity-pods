@@ -8,7 +8,6 @@ import EmailIcon from '@mui/icons-material/Email';
 import PersonIcon from '@mui/icons-material/Person';
 import PlaceIcon from '@mui/icons-material/Place';
 import LockIcon from '@mui/icons-material/Lock';
-import AccountTreeIcon from '@mui/icons-material/AccountTree';
 import GavelIcon from '@mui/icons-material/Gavel';
 import LinkIcon from '@mui/icons-material/Link';
 import TuneIcon from '@mui/icons-material/Tune';
@@ -17,6 +16,8 @@ import ArrowForwardIosIcon from '@mui/icons-material/ArrowForwardIos';
 import AppsIcon from '@mui/icons-material/Apps';
 import FileCopyIcon from '@mui/icons-material/FileCopy';
 import ViewListIcon from '@mui/icons-material/ViewList';
+import SwapHorizIcon from '@mui/icons-material/SwapHoriz';
+import FileUploadIcon from '@mui/icons-material/FileUpload';
 import Header from '../../common/Header';
 import useContactLink from '../../hooks/useContactLink';
 import SettingsItem from './SettingsItem';
@@ -78,17 +79,24 @@ const SettingsOwnerDashboardPage = () => {
             value="***************"
           />
           <SettingsItem
-            onClick={() => navigate('/settings/atproto-link')}
-            icon={<AccountTreeIcon />}
-            label="app.setting.atproto_link"
-            value={translate('app.setting.atproto_link_description')}
-            actionIcon={<ArrowForwardIosIcon />}
-          />
-          <SettingsItem
             onClick={() => navigate('/settings/locale')}
             icon={<TranslateIcon />}
             label="app.setting.locale"
             value={availableLocales.find(l => l.locale === locale)?.name}
+          />
+          <SettingsItem
+            onClick={() => navigate('/settings/move')}
+            icon={<SwapHorizIcon />}
+            label="app.setting.move_account_here"
+            value={translate('app.setting.move_account_here_description')}
+            actionIcon={<ArrowForwardIosIcon />}
+          />
+          <SettingsItem
+            onClick={() => navigate('/settings/import')}
+            icon={<FileUploadIcon />}
+            label="app.setting.mastodon_import"
+            value={translate('app.setting.mastodon_import_description')}
+            actionIcon={<ArrowForwardIosIcon />}
           />
           <CopyToClipboard text={contactLinkStatus === 'loaded' ? contactLink : undefined}>
             <SettingsItem

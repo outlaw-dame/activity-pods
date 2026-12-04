@@ -24,6 +24,7 @@
     "proof:atproto:plc-builder": "node scripts/proof-atproto-plc-builder.js",
     "proof:atproto-legacy-repair": "node scripts/proof-atproto-legacy-repair-http.js",
     "proof:secure-dataset": "node scripts/proof-secure-dataset-provisioning.js",
+    "proof:ldp-write-permissions": "node scripts/proof-ldp-write-permissions.js",
     "proof:identity-projection": "node scripts/proof-internal-identity-projection.js",
     "proof:identity-changes": "node scripts/proof-internal-identity-changes.js",
     "proof:provider-inbox-events:dashboard": "node scripts/proof-provider-inbox-events-dashboard.js",

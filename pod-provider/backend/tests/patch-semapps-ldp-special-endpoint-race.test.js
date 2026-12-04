@@ -1,49 +1,52 @@
 'use strict';
 
-const vm = require('vm');
+const fs = require('fs');
+const { assertModuleSyntax } = require('../scripts/lib/semapps-dist-patch');
 const {
   PATCH_MARKER,
   PATCH_REVALIDATION_CONTRACT,
   assertParsableJavaScript,
   isPatchedSpecialEndpointCandidate,
   isSpecialEndpointCandidate,
-  patchSpecialEndpointSource
+  patchSpecialEndpointSource,
+  CREATE_BEFORE,
+  applyPatch
 } = require('../scripts/patch-semapps-ldp-special-endpoint-race');
 
-const PINNED_SOURCE = `
-module.exports = {
-  settings: {
-    baseUrl: null,
-    settingsDataset: null,
-    endpoint: { path: null, initialData: {} }
-  },
-  async started() {
-    this.endpointUrl = urlJoin(this.settings.baseUrl, this.settings.endpoint.path);
-    const endpointExist = await this.broker.call(
-      'ldp.resource.exist',
-      { resourceUri: this.endpointUrl, webId: 'system' },
-      { meta: { dataset: this.settings.settingsDataset } }
-    );
-    if (!endpointExist) {
-      await this.broker.call(
-        'ldp.resource.create',
-        {
-          resource: {
-            id: this.endpointUrl,
-            ...this.settings.endpoint.initialData
-          },
-          contentType: MIME_TYPES.JSON,
-          webId: 'system'
-        },
-        { meta: { dataset: this.settings.settingsDataset, skipEmitEvent: true, skipObjectsWatcher: true } }
-      );
-    }
-  }
+// Same shape as @semapps/ldp 1.3.6 dist/mixins/special-endpoint.js (ESM, compiled TS).
+const PINNED_SOURCE = `import urlJoin from 'url-join';
+import { MIME_TYPES } from '@semapps/mime-types';
+const Schema = {
+    settings: {
+        baseUrl: null,
+        settingsDataset: null,
+        endpoint: {
+            path: null, // Should start with a dot
+            initialData: {}
+        }
+    },
+    dependencies: ['api', 'ldp'],
+    async started() {
+        this.endpointUrl = urlJoin(this.settings.baseUrl, this.settings.endpoint.path);
+        const endpointExist = await this.broker.call('ldp.resource.exist', { resourceUri: this.endpointUrl, webId: 'system' }, { meta: { dataset: this.settings.settingsDataset } });
+        if (!endpointExist) {
+            await this.broker.call('ldp.resource.create', {
+                resource: {
+                    id: this.endpointUrl,
+                    ...this.settings.endpoint.initialData
+                },
+                contentType: MIME_TYPES.JSON,
+                webId: 'system'
+            }, { meta: { dataset: this.settings.settingsDataset, skipEmitEvent: true, skipObjectsWatcher: true } });
+        }
+    },
+    actions: {}
 };
+export default Schema;
 `;
 
 describe('SemApps special-endpoint horizontal startup patch', () => {
-  test('recognizes the pinned SemApps v1.1.4 special-endpoint contract', () => {
+  test('recognizes the pinned SemApps v1.3.6 special-endpoint contract', () => {
     expect(isSpecialEndpointCandidate(PINNED_SOURCE)).toBe(true);
   });
 
@@ -56,12 +59,12 @@ describe('SemApps special-endpoint horizontal startup patch', () => {
     expect(result.source).toContain("error.code === 400");
     expect(result.source).toContain("error.type === 'BAD_REQUEST'");
     expect(result.source).toContain('error.message === `A resource already exist with URI ${this.endpointUrl}`');
-    expect(result.source).toContain('if (!adspP2IsCreateConflict) throw error;');
+    expect(result.source).toContain('if (!adspP2IsCreateConflict)\n                    throw error;');
     expect(result.source).toContain("'ldp.resource.create'");
     expect(result.source.match(/'ldp\.resource\.exist'/gu)).toHaveLength(2);
     expect(result.source).toContain('Special endpoint already initialized by another replica');
     expect(result.source).not.toMatch(/await\s+\/\* ADSP-P2_IDEMPOTENT_SPECIAL_ENDPOINT_STARTUP \*\/\s*try/u);
-    expect(() => new vm.Script(result.source)).not.toThrow();
+    expect(() => assertModuleSyntax(result.source)).not.toThrow();
   });
 
   test('is idempotent when postinstall runs more than once', () => {
@@ -69,12 +72,12 @@ describe('SemApps special-endpoint horizontal startup patch', () => {
     const twice = patchSpecialEndpointSource(once.source);
     expect(twice.changed).toBe(false);
     expect(twice.source).toBe(once.source);
-    expect(() => new vm.Script(twice.source)).not.toThrow();
+    expect(() => assertModuleSyntax(twice.source)).not.toThrow();
   });
 
   test('fails closed when the upstream artifact drifts', () => {
     expect(() => patchSpecialEndpointSource('module.exports = {};')).toThrow(
-      /no longer matches the expected v1\.1\.4 contract/u
+      /no longer matches the expected v1\.3\.6 contract/u
     );
   });
 
@@ -85,14 +88,15 @@ describe('SemApps special-endpoint horizontal startup patch', () => {
   });
 
   test('fails closed if the reviewed create call is no longer directly awaited', () => {
-    const drifted = PINNED_SOURCE.replace("await this.broker.call(\n        'ldp.resource.create'", "this.broker.call(\n        'ldp.resource.create'");
-    expect(() => patchSpecialEndpointSource(drifted)).toThrow(/no longer directly awaited as reviewed/u);
+    const drifted = PINNED_SOURCE.replace("await this.broker.call('ldp.resource.create'", "this.broker.call('ldp.resource.create'");
+    expect(drifted).not.toBe(PINNED_SOURCE);
+    expect(() => patchSpecialEndpointSource(drifted)).toThrow(/refusing patch/u);
   });
 
   test('fails closed when an existing marker broadens conflict classification', () => {
     const patched = patchSpecialEndpointSource(PINNED_SOURCE).source;
     const broadContract = PATCH_REVALIDATION_CONTRACT.replace(
-      "error.type === 'BAD_REQUEST' &&\n          error.message === `A resource already exist with URI ${this.endpointUrl}`;",
+      "error.type === 'BAD_REQUEST' &&\n                    error.message === `A resource already exist with URI ${this.endpointUrl}`;",
       "error.type === 'BAD_REQUEST';"
     );
     const drifted = patched.replace(PATCH_REVALIDATION_CONTRACT, broadContract);
@@ -120,5 +124,13 @@ describe('SemApps special-endpoint horizontal startup patch', () => {
     const drifted = patched.replace(PATCH_REVALIDATION_CONTRACT, wrongContract);
     expect(isPatchedSpecialEndpointCandidate(drifted)).toBe(false);
     expect(() => patchSpecialEndpointSource(drifted)).toThrow(/marker no longer matches the reviewed repair contract/u);
+  });
+
+  test('the installed pinned SemApps artifact keeps the idempotent startup repair after postinstall', () => {
+    const result = applyPatch();
+    expect(result.changed).toBe(false);
+    const source = fs.readFileSync(result.file, 'utf8');
+    expect(isPatchedSpecialEndpointCandidate(source)).toBe(true);
+    expect(source).not.toContain(CREATE_BEFORE);
   });
 });

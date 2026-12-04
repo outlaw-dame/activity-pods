@@ -78,10 +78,22 @@ describe('dataset-exists guard cache', () => {
     expect(fuseki.calls).toBe(3);
   });
 
-  test('switched off it passes every call through', async () => {
+  test('switched off it caches nothing and only clears the SemApps exist cache before each call', async () => {
     const { middleware } = setup({ enabled: false });
-    const next = async () => true;
-    expect(middleware.localAction(next, EXIST)).toBe(next);
+    let calls = 0;
+    const next = async () => {
+      calls += 1;
+      return true;
+    };
+    const existingDatasets = new Set(['alice']);
+    const action = { ...EXIST, service: { existingDatasets } };
+    const handler = middleware.localAction(next, action);
+    await expect(handler(existCtx('alice', 'triplestore.query'))).resolves.toBe(true);
+    await expect(handler(existCtx('alice', 'triplestore.query'))).resolves.toBe(true);
+    expect(calls).toBe(2);
+    expect(existingDatasets.has('alice')).toBe(false);
+    const other = async () => 'x';
+    expect(middleware.localAction(other, { name: 'triplestore.query' })).toBe(other);
   });
 
   test('keeps at most maxEntries datasets', async () => {
@@ -122,8 +134,60 @@ describe('dataset-exists guard cache', () => {
     }
   });
 
+  // SemApps 1.3.6 (bd70818d) keeps its own per-process Set of datasets seen to exist, served to every
+  // caller until this node deletes the dataset. Reproduce that service shape and check that a dataset
+  // deleted elsewhere is noticed by every check that is not a fresh guard hit.
+  function createUpstreamShapedDatasetService(broker, fuseki) {
+    broker.createService({
+      name: 'triplestore.dataset',
+      started() {
+        this.existingDatasets = new Set();
+      },
+      actions: {
+        async exist(ctx) {
+          const { dataset } = ctx.params;
+          if (this.existingDatasets.has(dataset)) return true;
+          fuseki.calls += 1;
+          if (fuseki.datasets.has(dataset)) {
+            this.existingDatasets.add(dataset);
+            return true;
+          }
+          return false;
+        }
+      }
+    });
+  }
+
+  for (const enabled of [true, false]) {
+    test(`SemApps 1.3.6 exist cache cannot hide a dataset deleted on another node (guard cache ${enabled ? 'on' : 'off'})`, async () => {
+      const { ServiceBroker } = require('moleculer');
+      let clock = 0;
+      const middleware = createMiddleware({ enabled, ttlMs: 1000, now: () => clock });
+      const broker = new ServiceBroker({ logger: false, middlewares: [middleware] });
+      const fuseki = { calls: 0, datasets: new Set(['alice']) };
+      createUpstreamShapedDatasetService(broker, fuseki);
+      const check = ctx => ctx.call('triplestore.dataset.exist', { dataset: ctx.params.dataset });
+      broker.createService({ name: 'triplestore', actions: { query: check } });
+      broker.createService({ name: 'provisioning', actions: { check } });
+      await broker.start();
+      try {
+        await expect(broker.call('triplestore.query', { dataset: 'alice' })).resolves.toBe(true);
+        // Another node deletes the dataset; this node's upstream Set still holds it.
+        fuseki.datasets.delete('alice');
+        // A non-guard caller (e.g. dataset creation) must reach Fuseki and see it is gone.
+        await expect(broker.call('provisioning.check', { dataset: 'alice' })).resolves.toBe(false);
+        // A guard call after the TTL must reach Fuseki too.
+        clock += 2000;
+        await expect(broker.call('triplestore.query', { dataset: 'alice' })).resolves.toBe(false);
+        expect(fuseki.calls).toBe(3);
+      } finally {
+        await broker.stop();
+      }
+    });
+  }
+
   test('the guard callers are exactly the SemApps actions that check before their query', () => {
-    const actionsDir = path.dirname(require.resolve('@semapps/triplestore/actions/query.js'));
+    const actionsDir = path.dirname(require.resolve('@semapps/triplestore/dist/actions/query.js'));
     const guarded = fs
       .readdirSync(actionsDir)
       .filter(file =>

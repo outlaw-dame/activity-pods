@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const { randomUUID } = require('node:crypto');
 const { ServiceBroker } = require('moleculer');
 const { Pool } = require('pg');
-const NativeAccount = require('@semapps/auth/services/account');
+const { AuthAccountService: NativeAccount } = require('@semapps/auth');
 const { TripleStoreAdapter } = require('@semapps/triplestore');
 const { localNativeAccountStore } = require('../candidates/local-native-account-store');
 const accountEnrollment = require('../middlewares/account-enrollment');
@@ -48,7 +48,7 @@ test('native signup stores a bcrypt account, attaches the reserved owner and enf
     assert.equal(await account.comparePassword(password+'wrong',record.hashedPassword),false);
     await assert.rejects(broker.call('auth.account.attachWebId',{accountUri:id,webId:webId+'wrong'}));
     await broker.call('auth.account.attachWebId',{accountUri:id,webId});
-    // Verify the actual upstream @semapps/auth 1.1.4 action handlers are
+    // Verify the actual upstream @semapps/auth 1.3.6 action handlers are
     // blocked by the always-registered broker middleware, not only a fake
     // action fixture. The underlying PostgreSQL v3 trigger is an additional
     // independent defense against direct adapter or service bypass.

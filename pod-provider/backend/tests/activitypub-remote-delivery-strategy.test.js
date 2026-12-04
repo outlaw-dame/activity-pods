@@ -12,6 +12,7 @@ const {
   resolveSemappsInternalPaths
 } = require('../lib/activitypub-service-with-delivery-strategy');
 
+const { ServiceBroker } = require('moleculer');
 const semappsActivityPubPackage = require('@semapps/activitypub/package.json');
 
 function createFakeInternals() {
@@ -28,9 +29,16 @@ function createFakeInternals() {
     OutboxService: {
       name: 'activitypub.outbox',
       actions: {
-        async post() {
-          return { id: 'https://pods.example/as/activity/fake' };
+        post: {
+          async handler() {
+            return { id: 'https://pods.example/as/activity/fake' };
+          }
         }
+      },
+      methods: { localPost() {}, localPostToRecipient() {}, addToLocalInbox() {} },
+      queues: {
+        localPost: { name: '*', concurrency: 4, async process() {} },
+        remotePost: { name: '*', async process() {} }
       }
     },
     CollectionsRegistryService: service('activitypub.collections-registry'),
@@ -76,7 +84,7 @@ function createStubPlan(activity, localRecipientUris = [], remoteRecipientUris =
 }
 
 describe('APDM Phase 2-4 ActivityPub remote delivery strategy', () => {
-  test('pins the adapter and internal paths to SemApps ActivityPub 1.1.4', () => {
+  test('pins the adapter and internal paths to SemApps ActivityPub 1.3.6', () => {
     expect(semappsActivityPubPackage.version).toBe(SUPPORTED_SEMAPPS_ACTIVITYPUB_VERSION);
     expect(() => assertSupportedSemappsVersion()).not.toThrow();
     const resolved = resolveSemappsInternalPaths();
@@ -338,5 +346,93 @@ describe('APDM Phase 2-4 ActivityPub remote delivery strategy', () => {
     expect(outbox.queues.deliveryHandoff).toEqual(expect.objectContaining({ name: '*' }));
     expect(typeof outbox.queues.deliveryHandoff.process).toBe('function');
     expect(typeof outbox.actions.enqueueDeliveryHandoff.handler).toBe('function');
+  });
+
+  test('external mode records SemApps 1.3.6 per-recipient localPost jobs and still sends them to the native queue', async () => {
+    const activity = { id: 'https://pods.example/as/activity/jobs', actor: 'https://pods.example/alice' };
+    const nativeHandler = async function nativePost() {
+      this.createJob('remotePost', 'https://remote.example/users/bob', { recipientUri: 'https://remote.example/users/bob', activity }, { attempts: 10 });
+      if (this.createJob) {
+        this.createJob('localPost', 'https://pods.example/carol', { recipientUri: 'https://pods.example/carol', activity, apdmRecipientDataset: 'carol' }, { attempts: 10 });
+        this.createJob('localPost', 'https://pods.example/dan', { recipientUri: 'https://pods.example/dan', activity }, { attempts: 10 });
+      }
+      return activity;
+    };
+    const buildDeliveryPlan = jest.fn(async (_ctx, input) =>
+      createStubPlan(input.activity, input.localRecipientUris, input.remoteRecipientUris)
+    );
+    const enqueueHandoff = jest.fn(async (_service, plan) => plan.intentId);
+    const wrapped = createOutboxPostHandler(nativeHandler, { buildDeliveryPlan, enqueueHandoff });
+    const createJob = jest.fn();
+    const service = { settings: externalSettings(), createJob, broker: { emit: jest.fn() } };
+
+    await expect(wrapped.call(service, {})).resolves.toBe(activity);
+    expect(createJob.mock.calls.map(([queue, name]) => [queue, name])).toEqual([
+      ['localPost', 'https://pods.example/carol'],
+      ['localPost', 'https://pods.example/dan']
+    ]);
+    expect(createJob.mock.calls[0][2]).toEqual({ recipientUri: 'https://pods.example/carol', activity, apdmRecipientDataset: 'carol' });
+    expect(buildDeliveryPlan).toHaveBeenCalledWith(
+      {},
+      expect.objectContaining({
+        localRecipientUris: ['https://pods.example/carol', 'https://pods.example/dan'],
+        remoteRecipientUris: ['https://remote.example/users/bob']
+      })
+    );
+  });
+
+  test('external mode fails closed on a malformed or foreign localPost job before it reaches the queue or the plan', async () => {
+    const activity = { id: 'https://pods.example/as/activity/bad-local', actor: 'https://pods.example/alice' };
+    for (const [name, payload, error] of [
+      ['https://pods.example/carol', { recipientUri: 'https://pods.example/dan', activity }, /jobId === recipientUri/u],
+      ['not-a-url', { recipientUri: 'not-a-url', activity }, /safe concrete HTTP\(S\) recipientUri/u],
+      ['https://pods.example/carol', { recipientUri: 'https://pods.example/carol', activity: { id: activity.id } }, /concrete Activity id and actor/u],
+      [
+        'https://pods.example/carol',
+        { recipientUri: 'https://pods.example/carol', activity: { id: 'https://pods.example/as/activity/other', actor: activity.actor } },
+        /does not match the outbox result/u
+      ]
+    ]) {
+      const buildDeliveryPlan = jest.fn();
+      const createJob = jest.fn();
+      const wrapped = createOutboxPostHandler(async function nativePost() {
+        this.createJob('localPost', name, payload, {});
+        return activity;
+      }, { buildDeliveryPlan, enqueueHandoff: jest.fn() });
+      await expect(wrapped.call({ settings: externalSettings(), createJob, broker: { emit: jest.fn() } }, {})).rejects.toThrow(error);
+      expect(buildDeliveryPlan).not.toHaveBeenCalled();
+    }
+  });
+
+  test('the outbox keeps the upstream localPost queue; only native mode registers the remotePost processor', async () => {
+    for (const [mode, expected] of [
+      ['native', ['deliveryHandoff', 'localPost', 'remotePost']],
+      ['external', ['deliveryHandoff', 'localPost']]
+    ]) {
+      const serviceSchema = createActivityPubServiceWithDeliveryStrategy({
+        remoteDeliveryMode: mode,
+        allowExternalDeliveryPreview: mode === 'external',
+        settings: {
+          baseUri: 'https://pods.example',
+          podProvider: true,
+          queueServiceUrl: 'redis://queue.example:6379',
+          deliveryHandoffUrl: 'http://sidecar/webhook/outbox',
+          deliveryHandoffToken: 'secret'
+        },
+        internals: createFakeInternals(),
+        buildDeliveryPlan: jest.fn(),
+        enqueueHandoff: jest.fn()
+      });
+      const registered = [];
+      serviceSchema.created.call({ settings: serviceSchema.settings, broker: { createService(schema) { registered.push(schema); } } });
+      const outbox = registered.find(schema => schema.mixins.some(mixin => mixin?.name === 'activitypub.outbox'));
+      expect(Object.keys(outbox.queues).sort()).toEqual(expected);
+      expect(outbox.queues.localPost.concurrency).toBe(4);
+
+      // Moleculer replaces a mixin's queues with the service's own: check what a broker really keeps.
+      const broker = new ServiceBroker({ logger: false });
+      const merged = broker.createService({ name: 'activitypub.outbox', mixins: [outbox.mixins[0]], queues: outbox.queues });
+      expect(Object.keys(merged.schema.queues).sort()).toEqual(expected);
+    }
   });
 });

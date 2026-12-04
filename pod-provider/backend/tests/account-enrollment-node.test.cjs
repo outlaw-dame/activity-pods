@@ -8,7 +8,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { ServiceBroker } = require('moleculer');
 const jwt = require('jsonwebtoken');
-const JwtService = require('@semapps/auth/services/jwt');
+const { AuthJWTService: JwtService } = require('@semapps/auth');
 const AccountEnrollment = require('../middlewares/account-enrollment');
 
 test('real broker and RS256 service fence incomplete accounts across password, token mint and token use', async () => {

@@ -3,8 +3,9 @@
 const fs = require('fs');
 const { ServiceBroker } = require('moleculer');
 const patch = require('../scripts/patch-semapps-activitypub-inbound-combined-write');
+const { assertModuleSyntax } = require('../scripts/lib/semapps-dist-patch');
+const { pristine, patchedChain, installedFile, loadPatchedModule } = require('./support/apdm-semapps-1.3.6');
 
-const INBOX_FILE = require.resolve('@semapps/activitypub/services/activitypub/subservices/inbox.js');
 const REGISTRY = Symbol.for('semapps-atproto.apdm.merged-local-delivery');
 const REMOTE_ACTOR = 'https://remote.example/users/carol';
 const BOB = 'https://pod.example/bob';
@@ -21,8 +22,7 @@ const ACTIVITY = {
 // The patched SemApps inbox service with every collaborator stubbed. processInbox stands in for the
 // synchronizer: when merge is true it stores the activity with the object, as the merged path does.
 async function startBroker({ merge = false, combinedHandled = true, owners = { [INBOX]: BOB } } = {}) {
-  delete require.cache[INBOX_FILE];
-  const InboxService = require(INBOX_FILE);
+  const InboxService = loadPatchedModule('inbox', patchedChain().inbox);
   const calls = [];
   const broker = new ServiceBroker({ logger: false });
   broker.createService({ ...InboxService, settings: { ...InboxService.settings, podProvider: true } });
@@ -88,12 +88,8 @@ const post = (broker, collectionUri = INBOX) =>
     { meta: { webId: REMOTE_ACTOR, skipSignatureValidation: true } }
   );
 
-describe('combined inbound write', () => {
+describe('combined inbound write (SemApps 1.3.6)', () => {
   const previousEnv = { ...process.env };
-  beforeAll(() => {
-    // The installed SemApps must carry the patch (postinstall); the test exercises the real code.
-    expect(fs.readFileSync(INBOX_FILE, 'utf8')).toContain(patch.MARKER);
-  });
   afterEach(() => {
     process.env = { ...previousEnv };
     delete globalThis[REGISTRY];
@@ -183,14 +179,17 @@ describe('combined inbound write', () => {
   });
 
   test('the patch applies once, refuses drift and keeps the file valid', () => {
-    const pristine = fs
-      .readFileSync(INBOX_FILE, 'utf8')
-      .replace(patch.SIDE_EFFECTS_AFTER, patch.SIDE_EFFECTS_BEFORE)
-      .replace(patch.STORE_AFTER, patch.STORE_BEFORE);
-    expect(pristine).not.toContain(patch.MARKER);
-    const once = patch.patchInbox(pristine);
+    const source = pristine('inbox');
+    expect(source).not.toContain(patch.MARKER);
+    const once = patch.patchInbox(source);
     expect(once.changed).toBe(true);
+    expect(() => assertModuleSyntax(once.source, 'test')).not.toThrow();
     expect(patch.patchInbox(once.source).changed).toBe(false);
-    expect(() => patch.patchInbox(pristine.replace(patch.STORE_BEFORE, 'changed upstream'))).toThrow('refusing patch');
+    expect(() => patch.patchInbox(source.replace(patch.STORE_BEFORE, 'changed upstream'))).toThrow('refusing patch');
+    expect(() => patch.patchInbox(`${once.source}\n${patch.STORE_BEFORE}`)).toThrow('drifted');
+  });
+
+  test('the installed SemApps inbox carries the patch (after the postinstall chain)', () => {
+    expect(fs.readFileSync(installedFile('inbox'), 'utf8')).toContain(patch.MARKER);
   });
 });

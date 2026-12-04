@@ -5,6 +5,14 @@ on:
       - 'pod-provider/backend/utils/paper-release-mode.js'
       - 'pod-provider/backend/scripts/sign-staging-authorization.cjs'
       - 'pod-provider/backend/tests/paper-release-mode-node.test.cjs'
+      - 'pod-provider/backend/tests/paper-hosted-staging-gates-node.test.cjs'
+      - 'pod-provider/backend/candidates/browser-signup-transaction.js'
+      - 'pod-provider/backend/candidates/journal-bound-consent-issuer.js'
+      - 'pod-provider/backend/candidates/local-browser-signup-verifier.js'
+      - 'pod-provider/backend/candidates/postgres-account-lifecycle.js'
+      - 'pod-provider/backend/candidates/provider-browser-enrollment.js'
+      - 'pod-provider/backend/candidates/provider-enrollment-handoff.js'
+      - 'pod-provider/backend/services/unified-account-api.service.js'
       - '.github/workflows/paper-hosted-staging-release-mode.yml'
   workflow_dispatch:
 permissions:
@@ -21,6 +29,10 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      # The module and its tests use only Node built-ins; no install step.
+      # The release-mode module and its tests use only Node built-ins.
       - name: Signed authorization, environment binding and fail-closed checks
         run: node --test pod-provider/backend/tests/paper-release-mode-node.test.cjs
+      - name: Install locked backend dependencies
+        run: npm ci --prefix pod-provider/backend --ignore-scripts --no-audit --no-fund
+      - name: Signup gates open only under a verified hosted-staging authorization
+        run: node --test pod-provider/backend/tests/paper-hosted-staging-gates-node.test.cjs

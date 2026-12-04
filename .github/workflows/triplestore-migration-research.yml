@@ -1,0 +1,151 @@
+name: Triplestore migration research (Fuseki vs Oxigraph)
+
+# Research only: measures what moving Pod datasets from Jena Fuseki (semapps/jena-fuseki-webacl, production
+# settings) to Oxigraph (activitypods/oxigraph, what upstream ActivityPods `next` uses) would change, and rehearses the
+# data migration. Nothing here is used by the running Pod provider. Scripts: pod-provider/scripts/triplestore-migration.
+
+on:
+  pull_request:
+    paths:
+      - 'pod-provider/scripts/triplestore-migration/**'
+      - '.github/workflows/triplestore-migration-research.yml'
+  workflow_dispatch:
+    inputs:
+      large:
+        description: 'Also run the 10,000-Pod scale runs'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  FUSEKI_IMAGE: semapps/jena-fuseki-webacl
+  OXIGRAPH_IMAGE: activitypods/oxigraph:1
+
+jobs:
+  compat:
+    name: Migration rehearsal + query compatibility
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: pod-provider
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Start Fuseki (production settings) and Oxigraph
+        run: |
+          docker pull -q "$FUSEKI_IMAGE"; docker pull -q "$OXIGRAPH_IMAGE"
+          docker run -d --name fuseki --ulimit nofile=1048576:1048576 -e ADMIN_PASSWORD=admin -e JVM_ARGS=-Xmx1200M \
+            -v "$PWD/fuseki/jetty-small-output-buffer.xml:/fuseki-jetty/jetty-small-output-buffer.xml:ro" \
+            -p 3030:3030 "$FUSEKI_IMAGE" /jena-fuseki/fuseki-server --jetty-config=/fuseki-jetty/jetty-small-output-buffer.xml
+          docker run -d --name oxigraph -e ADMIN_PASSWORD=admin -p 3031:3030 "$OXIGRAPH_IMAGE"
+          for port in 3030 3031; do
+            for i in $(seq 1 90); do curl -fs "http://localhost:$port/\$/ping" >/dev/null && break; sleep 2; done
+            curl -fs "http://localhost:$port/\$/ping" >/dev/null || { docker logs fuseki | tail -50; docker logs oxigraph | tail -50; exit 1; }
+          done
+          docker image inspect --format '{{index .RepoDigests 0}}' "$FUSEKI_IMAGE" "$OXIGRAPH_IMAGE"
+      - name: Rehearse the migration and compare query results
+        run: node scripts/triplestore-migration/compat-migrate.mjs --pods 20 --out /tmp/compat.json
+      - name: Summary
+        if: always()
+        run: node scripts/triplestore-migration/summarize.mjs /tmp/compat.json >> "$GITHUB_STEP_SUMMARY"
+      - name: Store logs on failure
+        if: failure()
+        run: docker logs --tail 100 fuseki; docker logs --tail 100 oxigraph
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: compat
+          path: /tmp/compat.json
+
+  scale:
+    name: Scale ${{ matrix.kind }} ${{ matrix.datasets }} Pods
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    continue-on-error: ${{ matrix.datasets == '10000' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { kind: fuseki, datasets: '1000', resources: '300', loadTimeout: '7200' }
+          - { kind: oxigraph, datasets: '1000', resources: '300', loadTimeout: '7200' }
+          - { kind: fuseki, datasets: '10000', resources: '100', loadTimeout: '14400' }
+          - { kind: oxigraph, datasets: '10000', resources: '100', loadTimeout: '14400' }
+    defaults:
+      run:
+        working-directory: pod-provider
+    steps:
+      - name: Skip large runs unless asked
+        id: gate
+        working-directory: .
+        run: |
+          if [ "${{ matrix.datasets }}" = "10000" ] && [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ github.event.inputs.large }}" != "true" ]; then
+            echo run=false >> "$GITHUB_OUTPUT"
+          else
+            echo run=true >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v4
+        if: steps.gate.outputs.run == 'true'
+      - uses: actions/setup-node@v4
+        if: steps.gate.outputs.run == 'true'
+        with:
+          node-version: '22'
+      - name: Start the store
+        if: steps.gate.outputs.run == 'true'
+        run: |
+          mkdir -p /tmp/store-data
+          if [ "${{ matrix.kind }}" = fuseki ]; then
+            docker pull -q "$FUSEKI_IMAGE"
+            # Same as production docker-compose.yml: 1200 MiB heap, 32 KB Jetty buffer, open-file limit
+            docker run -d --name store --ulimit nofile=1048576:1048576 -e ADMIN_PASSWORD=admin -e JVM_ARGS=-Xmx1200M \
+              -v /tmp/store-data:/fuseki \
+              -v "$PWD/fuseki/jetty-small-output-buffer.xml:/fuseki-jetty/jetty-small-output-buffer.xml:ro" \
+              -p 3030:3030 "$FUSEKI_IMAGE" /jena-fuseki/fuseki-server --jetty-config=/fuseki-jetty/jetty-small-output-buffer.xml
+          else
+            docker pull -q "$OXIGRAPH_IMAGE"
+            # Image defaults (MAX_OPEN_DATASETS=100, CLOSE_AFTER=300 s), as upstream ships it
+            docker run -d --name store -e ADMIN_PASSWORD=admin -v /tmp/store-data:/data -p 3030:3030 "$OXIGRAPH_IMAGE"
+          fi
+          for i in $(seq 1 90); do curl -fs 'http://localhost:3030/$/ping' >/dev/null && break; sleep 2; done
+          curl -fs 'http://localhost:3030/$/ping' >/dev/null || { docker logs store | tail -50; exit 1; }
+          docker image inspect --format '{{index .RepoDigests 0}}' "$(docker inspect -f '{{.Config.Image}}' store)"
+          nproc; free -m; df -h /tmp
+      - name: Benchmark
+        if: steps.gate.outputs.run == 'true'
+        run: |
+          node scripts/triplestore-migration/scale-bench.mjs --kind ${{ matrix.kind }} --container store \
+            --data-dir /tmp/store-data --datasets ${{ matrix.datasets }} --resources ${{ matrix.resources }} \
+            --load-timeout ${{ matrix.loadTimeout }} --out /tmp/scale.json
+      - name: Restart cost (time until the store answers again, memory after restart)
+        if: steps.gate.outputs.run == 'true' && always()
+        run: |
+          start=$(date +%s.%N)
+          docker restart store >/dev/null
+          for i in $(seq 1 1800); do curl -fs 'http://localhost:3030/$/ping' >/dev/null && break; sleep 1; done
+          end=$(date +%s.%N)
+          echo "restart_seconds=$(echo "$end - $start" | bc)" | tee /tmp/restart.txt
+          curl -fs -u admin:admin -X POST -H 'Content-Type: application/sparql-query' -H 'Accept: application/sparql-results+json' \
+            --data 'SELECT (COUNT(*) AS ?c) WHERE { ?s ?p ?o }' http://localhost:3030/bench0/query | tee -a /tmp/restart.txt || true
+          sleep 20
+          docker stats --no-stream --format 'memory_after_restart={{.MemUsage}}' store | tee -a /tmp/restart.txt
+          echo "disk=$(sudo du -sh /tmp/store-data | cut -f1)" | tee -a /tmp/restart.txt
+          sudo find /tmp/store-data -maxdepth 2 -type d | head -5
+      - name: Summary
+        if: steps.gate.outputs.run == 'true' && always()
+        run: |
+          node scripts/triplestore-migration/summarize.mjs /tmp/scale.json >> "$GITHUB_STEP_SUMMARY"
+          { echo '```'; cat /tmp/restart.txt 2>/dev/null; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Store log
+        if: steps.gate.outputs.run == 'true' && always()
+        run: docker logs --tail 60 store 2>&1 | tail -60
+      - uses: actions/upload-artifact@v4
+        if: steps.gate.outputs.run == 'true' && always()
+        with:
+          name: scale-${{ matrix.kind }}-${{ matrix.datasets }}
+          path: |
+            /tmp/scale.json
+            /tmp/restart.txt

@@ -182,10 +182,18 @@ function actorsToCheck(activity) {
   return [...new Set(actors.filter(isHttpUri))];
 }
 
-/** The object of an Announce given by id only: its author is known once it is fetched. */
+/**
+ * The object of an Announce given by reference only: a bare id string, or a node that carries an id but no
+ * author (`{ "id": ... }`, possibly with a type). Its author is known once it is fetched, so both forms are
+ * dereferenced alike and changing the representation cannot skip the check.
+ */
 function objectToDereference(activity) {
   if (!isObject(activity) || !hasType(activity, 'Announce')) return null;
-  return typeof activity.object === 'string' && isHttpUri(activity.object) ? activity.object : null;
+  const object = Array.isArray(activity.object) && activity.object.length === 1 ? activity.object[0] : activity.object;
+  if (typeof object === 'string') return isHttpUri(object) ? object : null;
+  if (!isObject(object) || authorsOfObject(object, 1).length > 0) return null;
+  const id = idOf(object);
+  return isHttpUri(id) ? id : null;
 }
 
 /** Actors the activity names directly in to / bto / cc / bcc / audience (not through a collection). */

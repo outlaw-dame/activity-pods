@@ -149,6 +149,16 @@ describe('lib/block-enforcement helpers', () => {
     expect(actorsToCheck({ type: 'Delete', actor: MALLORY, object: 'x' })).toEqual([]);
     expect(objectToDereference({ type: 'Announce', actor: MALLORY, object: `${MALLORY}/n` })).toBe(`${MALLORY}/n`);
     expect(objectToDereference({ type: 'Like', actor: MALLORY, object: `${MALLORY}/n` })).toBeNull();
+    expect(objectToDereference({ type: 'Announce', actor: MALLORY, object: { id: `${MALLORY}/n` } })).toBe(
+      `${MALLORY}/n`
+    );
+    expect(
+      objectToDereference({ type: 'Announce', actor: MALLORY, object: [{ id: `${MALLORY}/n`, type: 'Note' }] })
+    ).toBe(`${MALLORY}/n`);
+    // An embedded object that names its author is checked as it is, without a fetch.
+    expect(
+      objectToDereference({ type: 'Announce', actor: MALLORY, object: { id: `${MALLORY}/n`, attributedTo: MALLORY } })
+    ).toBeNull();
   });
 
   test('explicitAddressees leaves out the public address', () => {

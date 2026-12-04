@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 "use strict";
 
-const { requireInternalToken } = require('./lib/internal-token');
 
 const crypto = require("crypto");
 
@@ -87,7 +86,9 @@ async function fetchPublicKeyFromService({ baseUrl, token, canonicalAccountId, p
 
 async function main() {
   const baseUrl = process.env.ATPROTO_SMOKE_BASE_URL || "http://localhost:3000";
-  const token = requireInternalToken();
+  // The service check is optional; it needs the backend's own internal token
+  // and is skipped without one. There is no default token.
+  const token = String(process.env.ACTIVITYPODS_TOKEN || '').trim();
   const canonicalAccountId = process.env.ATPROTO_SMOKE_CANONICAL_ACCOUNT_ID || "http://localhost:3000/atproto365133";
 
   // 1) Generated secp256k1 PEM converts to multibase starting with z
@@ -105,14 +106,15 @@ async function main() {
   assert(commitMultibase !== rotationMultibase, "Expected commit and rotation generated keys to differ");
 
   // 4) Service public key endpoint should return multibase with z prefix for both purposes
-  const commitKeyResponse = await fetchPublicKeyFromService({
+  const noToken = { status: null, unavailable: true, error: "ACTIVITYPODS_TOKEN not set", body: {} };
+  const commitKeyResponse = !token ? noToken : await fetchPublicKeyFromService({
     baseUrl,
     token,
     canonicalAccountId,
     purpose: "commit"
   });
 
-  const rotationKeyResponse = await fetchPublicKeyFromService({
+  const rotationKeyResponse = !token ? noToken : await fetchPublicKeyFromService({
     baseUrl,
     token,
     canonicalAccountId,

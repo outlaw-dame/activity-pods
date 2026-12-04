@@ -8,6 +8,7 @@
  * enumeration, no unbounded fan-out, no DB connections held across I/O.
  */
 import crypto from 'node:crypto';
+import { cid as contentCid } from './signed-single-record.mjs';
 import { buildCanonicalPodAccountLookup, parseCanonicalPodAccount } from './pod-account-lookup.mjs';
 import { buildFencedRepoProjectionSparql } from './fuseki-fence.mjs';
 import {
@@ -22,6 +23,9 @@ const CID = /^bafyre[a-z2-7]{53}$/u;
 const TID = /^[234567abcdefghij][234567abcdefghijklmnopqrstuvwxyz]{12}$/u;
 const FENCE = /^[1-9][0-9]{0,18}$/u;
 const MAX = 9223372036854775807n;
+const MAX_BLOCK_BYTES = 131072;
+const BLOCK_GRAPH = '<urn:paper:atproto:repository-blocks>';
+const BLOCK_DATA = '<' + APODS + 'repoBlockBase64>';
 
 function deny(code, text) {
   const e = new Error(text);
@@ -145,7 +149,8 @@ export function createPodActivityPodsProjection({
     process.env.NODE_ENV !== 'production';
   if (!enabled) {
     const closed = async () => deny('POD_PROJECTION_NOT_RELEASED', 'Per-Pod repository writer is not released');
-    return Object.freeze({ locate: closed, bootstrapConsent: closed, project: closed, revoke: closed, check: closed });
+    return Object.freeze({ locate: closed, bootstrapConsent: closed, project: closed, revoke: closed, check: closed,
+      openRepositoryBlocks: closed });
   }
   if (typeof call !== 'function' || !operationTickets ||
       typeof operationTickets.verify !== 'function' ||
@@ -285,6 +290,61 @@ export function createPodActivityPodsProjection({
     checkBinding(value, location, did);
     return value;
   }
+  // Only trusted provider code may open this storage handle. It stages
+  // immutable blocks. The signer and authorized head publication stay separate.
+  async function openRepositoryBlocks({ accountId, did }) {
+    if (!DID.test(did || '')) deny('POD_BLOCK_SCOPE_INVALID', 'Invalid repository DID');
+    const location = await locate(accountId);
+    await binding(location, did);
+    function subject(blockCid) {
+      if (!CID.test(blockCid || '')) deny('POD_BLOCK_CID_INVALID', 'Invalid repository block CID');
+      return safeIri(location.resourceUri + '/blocks/' + did + '/' + blockCid, { httpsOnly: true });
+    }
+    async function checkedBytes(blockCid, raw) {
+      if (!(raw instanceof Uint8Array) || !raw.byteLength || raw.byteLength > MAX_BLOCK_BYTES) {
+        deny('POD_BLOCK_BYTES_INVALID', 'Repository block exceeds byte limits or is empty');
+      }
+      const bytes = Buffer.from(raw);
+      if ((await contentCid(bytes)).toString() !== blockCid) {
+        deny('POD_BLOCK_BYTES_INVALID', 'Repository block does not match its CID');
+      }
+      return bytes;
+    }
+    async function read(blockCid) {
+      const block = subject(blockCid);
+      const rows = await invoke('triplestore.query', {
+        dataset: location.dataset, webId: 'system',
+        query: 'SELECT ?data WHERE { GRAPH ' + BLOCK_GRAPH + ' { ' +
+          block + ' ' + BLOCK_DATA + ' ?data } } LIMIT 2'
+      });
+      if (Array.isArray(rows) && rows.length === 0) return null;
+      const encoded = rows?.[0]?.data?.value;
+      if (!Array.isArray(rows) || rows.length !== 1 || typeof encoded !== 'string' ||
+          encoded.length > 4 * Math.ceil(MAX_BLOCK_BYTES / 3)) {
+        deny('POD_BLOCK_READ_UNVERIFIED', 'Repository block storage returned malformed data');
+      }
+      const bytes = Buffer.from(encoded, 'base64');
+      if (bytes.toString('base64') !== encoded) {
+        deny('POD_BLOCK_READ_UNVERIFIED', 'Repository block encoding is not canonical');
+      }
+      return checkedBytes(blockCid, bytes);
+    }
+    async function put(blockCid, raw) {
+      const block = subject(blockCid);
+      const bytes = await checkedBytes(blockCid, raw);
+      const match = block + ' ' + BLOCK_DATA;
+      await invoke('triplestore.update', {
+        dataset: location.dataset, webId: 'system',
+        query: 'INSERT { GRAPH ' + BLOCK_GRAPH + ' { ' + match + ' "' + bytes.toString('base64') +
+          '" } } WHERE { FILTER NOT EXISTS { GRAPH ' + BLOCK_GRAPH + ' { ' + match + ' ?prior } } }'
+      });
+      const durable = await read(blockCid);
+      if (!durable?.equals(bytes)) {
+        deny('POD_BLOCK_READ_UNVERIFIED', 'Repository block did not persist');
+      }
+    }
+    return Object.freeze({ read, put });
+  }
   async function bootstrapConsent({ accountId, did, appUri, grantUri, epoch, ticket, oidcToken }) {
     const s = scope({ accountId, did, appUri, grantUri, epoch, operation: 'bootstrap' });
     if (epoch !== '1') deny('POD_CONSENT_INVALID', 'Consent bootstrap requires epoch 1');
@@ -387,5 +447,5 @@ export function createPodActivityPodsProjection({
     return Object.freeze({ projectionVerified: true, accountId, did,
       consentRevision: epoch, projectionFence });
   }
-  return Object.freeze({ locate, bootstrapConsent, project, revoke, check });
+  return Object.freeze({ locate, bootstrapConsent, project, revoke, check, openRepositoryBlocks });
 }

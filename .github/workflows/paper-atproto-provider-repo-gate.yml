@@ -39,7 +39,7 @@ jobs:
           set -euo pipefail
           node --check pod-provider/backend/services/core/atproto-provisioning.js
           node --check pod-provider/backend/services/unified-account-api.service.js
-          node --check pod-provider/backend/utils/atproto-managed-repo-proof-policy.mts
+          node -e "require('./pod-provider/backend/utils/atproto-managed-repo-proof-policy.mts')"
           node --check pod-provider/backend/tests/atproto-managed-repo-boundary.test.cjs
       - name: Prove provider capability and release-fuse invariants
         run: |

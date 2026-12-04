@@ -1,0 +1,344 @@
+/**
+ * Application SPARQL queries must only see what the application may read.
+ *
+ * The fixture Pod is a real Oxigraph store standing in for Fuseki. Like a Pod
+ * dataset created by dataset-provisioning.js, it applies no access control of
+ * its own: it holds the owner's private key, the WebACL graph, data the app was
+ * granted and data it was not. Every triplestore.query the code under test
+ * sends is answered from it, so the tests exercise the real CONSTRUCT/ASK the
+ * sandbox issues, not a mock of their results.
+ */
+// @semapps/activitypub pulls in ESM-only crypto packages that this Jest setup
+// does not transform; the SPARQL branch of the middleware uses neither module.
+jest.mock('@semapps/activitypub', () => ({ FULL_ACTIVITY_TYPES: {}, FULL_ACTOR_TYPES: {} }));
+jest.mock('@semapps/ldp', () => ({
+  arrayOf: value => (value === undefined || value === null ? [] : [].concat(value)),
+  hasType: () => false,
+  getWebIdFromUri: uri => uri,
+  getParentContainerUri: uri => uri
+}));
+
+const oxigraph = require('oxigraph');
+const AppControlMiddleware = require('../middlewares/app-control');
+const {
+  executeAppSparqlQuery,
+  readSandboxConfig,
+  constructQuery
+} = require('../services/utils/app-sparql-sandbox');
+
+jest.setTimeout(30000);
+
+const BASE = 'http://localhost:3000';
+const OWNER = `${BASE}/alice`;
+const APP = 'http://localhost:3001/app';
+const APP_WITHOUT_RIGHT = 'http://localhost:3002/app';
+const UNREGISTERED_CLIENT = 'http://localhost:3003/app';
+const EVENTS = `${OWNER}/data/as/event`;
+const NOTES = `${OWNER}/data/as/note`;
+const CONTACTS = `${OWNER}/data/vcard/individual`;
+const DRAFTS = `${OWNER}/data/as/article`;
+const KEY = `${OWNER}/key/k1`;
+const WEBACL = 'http://semapps.org/webacl';
+const SECRET = 'PRIVATE-KEY-MATERIAL';
+
+const FIXTURE = `
+@prefix as: <https://www.w3.org/ns/activitystreams#> .
+@prefix ldp: <http://www.w3.org/ns/ldp#> .
+@prefix sec: <https://w3id.org/security#> .
+@prefix vcard: <http://www.w3.org/2006/vcard/ns#> .
+@prefix acl: <http://www.w3.org/ns/auth/acl#> .
+
+<${OWNER}/key> ldp:contains <${KEY}> .
+<${KEY}> a sec:Key ; sec:privateKeyPem "${SECRET}" ; sec:owner <${OWNER}> .
+
+<${EVENTS}> a ldp:Container ; ldp:contains <${EVENTS}/e1>, <${EVENTS}/e2> .
+<${EVENTS}/e1> a as:Event ; as:name "Picnic" .
+<${EVENTS}/e2> a as:Event ; as:name "Concert" ; as:location [ a as:Place ; as:name "Park" ; as:attributedTo [ as:name "City" ] ] .
+
+<${NOTES}> a ldp:Container ; ldp:contains <${NOTES}/n1>, <${NOTES}/n2> .
+<${NOTES}/n1> a as:Note ; as:content "Shared note" .
+<${NOTES}/n2> a as:Note ; as:content "Private note" .
+
+<${CONTACTS}> a ldp:Container ; ldp:contains <${CONTACTS}/c1> .
+<${CONTACTS}/c1> a vcard:Individual ; vcard:fn "Bob" .
+
+<${DRAFTS}> a ldp:Container ; ldp:contains <${DRAFTS}/d1> .
+<${DRAFTS}/d1> a as:Article ; as:name "Write-only draft" .
+
+GRAPH <${WEBACL}> {
+  <${BASE}/_acl/alice/data/as/event#DefaultRead> a acl:Authorization ;
+    acl:default <${EVENTS}> ; acl:mode acl:Read ; acl:agent <${APP}> .
+  <${BASE}/_acl/alice/key/k1#Read> a acl:Authorization ;
+    acl:accessTo <${KEY}> ; acl:mode acl:Read ; acl:agent <${OWNER}> .
+}
+`;
+
+const PREFIXES = `
+  PREFIX as: <https://www.w3.org/ns/activitystreams#>
+  PREFIX ldp: <http://www.w3.org/ns/ldp#>
+  PREFIX sec: <https://w3id.org/security#>
+`;
+
+function makePod() {
+  const store = new oxigraph.Store();
+  store.load(FIXTURE, { format: 'application/trig' });
+
+  const dataAuthorizations = {
+    [APP]: [
+      { 'interop:dataOwner': OWNER, 'interop:grantee': APP, 'interop:accessMode': ['acl:Read', 'acl:Write'], 'interop:hasDataRegistration': EVENTS },
+      { 'interop:dataOwner': OWNER, 'interop:grantee': APP, 'interop:accessMode': 'acl:Read', 'interop:registeredShapeTree': 'https://shapes.example/note' },
+      { 'interop:dataOwner': OWNER, 'interop:grantee': APP, 'interop:accessMode': 'acl:Write', 'interop:hasDataRegistration': DRAFTS },
+      // A row that names another grantee must never widen scope.
+      { 'interop:dataOwner': OWNER, 'interop:grantee': 'http://evil.example/app', 'interop:accessMode': 'acl:Read', 'interop:hasDataRegistration': CONTACTS }
+    ]
+  };
+  // Per-resource WebACL outcome for resources without an inherited default.
+  const resourceReadable = { [`${NOTES}/n1`]: true, [`${NOTES}/n2`]: false };
+
+  const calls = [];
+  const call = jest.fn(async (action, params) => {
+    calls.push({ action, params });
+    switch (action) {
+      case 'app-registrations.isRegistered':
+        return [APP, APP_WITHOUT_RIGHT].includes(params.appUri) && params.podOwner === OWNER;
+      case 'access-authorizations.getSpecialRights':
+        return params.appUri === APP ? ['apods:QuerySparqlEndpoint'] : [];
+      case 'data-authorizations.getForApp':
+        return dataAuthorizations[params.appUri] || [];
+      case 'data-registrations.getByShapeTree':
+        return params.shapeTreeUri === 'https://shapes.example/note' ? NOTES : undefined;
+      case 'ldp.container.getUris':
+        return store
+          .query(`SELECT ?r WHERE { <${params.containerUri}> <http://www.w3.org/ns/ldp#contains> ?r }`)
+          .map(row => row.get('r').value);
+      case 'webacl.resource.hasRights':
+        if (params.webId !== APP) return { read: false };
+        return { read: resourceReadable[params.resourceUri] === true };
+      case 'triplestore.query': {
+        if (params.accept === 'application/n-triples') {
+          return store.query(params.query, { results_format: 'application/n-triples' });
+        }
+        return store.query(params.query);
+      }
+      default:
+        throw new Error(`Unexpected call ${action}`);
+    }
+  });
+  return { store, call, calls };
+}
+
+const ctxFor = (pod, webId, { query, accept = 'application/sparql-results+json', impersonatedUser } = {}) => ({
+  params: { username: 'alice', query },
+  meta: { webId, impersonatedUser, dataset: 'alice', headers: { accept } },
+  call: pod.call
+});
+
+const middleware = AppControlMiddleware({ baseUrl: BASE });
+
+function wrapQuery(next) {
+  return middleware.localAction(next, { name: 'sparqlEndpoint.query' });
+}
+
+const values = (rows, name) => rows.map(row => row[name].value).sort();
+
+describe('SPARQL endpoint access for applications', () => {
+  test('the Pod owner still queries the dataset directly', async () => {
+    const pod = makePod();
+    const next = jest.fn(async () => 'owner result');
+    const result = await wrapQuery(next)(ctxFor(pod, OWNER, { query: 'SELECT * WHERE { ?s ?p ?o }' }));
+    expect(result).toBe('owner result');
+    expect(next).toHaveBeenCalledTimes(1);
+    expect(pod.calls).toHaveLength(0);
+  });
+
+  test.each([
+    ['an unregistered Solid-OIDC client acting for the owner', UNREGISTERED_CLIENT, OWNER],
+    ['an anonymous caller', 'anon', undefined],
+    ['the system identity', 'system', undefined],
+    ['another user', `${BASE}/bob`, undefined]
+  ])('%s is refused before any query runs', async (_label, webId, impersonatedUser) => {
+    const pod = makePod();
+    const next = jest.fn();
+    await expect(
+      wrapQuery(next)(ctxFor(pod, webId, { query: `${PREFIXES} SELECT ?pem WHERE { ?k sec:privateKeyPem ?pem }`, impersonatedUser }))
+    ).rejects.toMatchObject({ code: 403 });
+    expect(next).not.toHaveBeenCalled();
+    expect(pod.calls.filter(c => c.action === 'triplestore.query')).toHaveLength(0);
+  });
+
+  test('a registered app without apods:QuerySparqlEndpoint is refused', async () => {
+    const pod = makePod();
+    const next = jest.fn();
+    await expect(wrapQuery(next)(ctxFor(pod, APP_WITHOUT_RIGHT, { query: 'ASK { ?s ?p ?o }' }))).rejects.toMatchObject({
+      code: 403
+    });
+    expect(next).not.toHaveBeenCalled();
+  });
+
+  test('an app with the right never reaches the Pod dataset with its own query', async () => {
+    const pod = makePod();
+    const next = jest.fn();
+    const appQuery = `${PREFIXES} SELECT ?pem WHERE { ?k sec:privateKeyPem ?pem }`;
+    const ctx = ctxFor(pod, APP, { query: appQuery });
+    const rows = await wrapQuery(next)(ctx);
+
+    expect(rows).toEqual([]);
+    expect(next).not.toHaveBeenCalled();
+    expect(ctx.meta.$responseType).toBe('application/sparql-results+json');
+    const storeCalls = pod.calls.filter(c => c.action === 'triplestore.query');
+    expect(storeCalls.length).toBeGreaterThan(0);
+    for (const { params } of storeCalls) {
+      expect(params.query).not.toContain('privateKeyPem');
+      expect(params.webId).toBe('system');
+    }
+  });
+
+  test('an app sees exactly the resources it may read over LDP', async () => {
+    const pod = makePod();
+    const run = query => wrapQuery(jest.fn())(ctxFor(pod, APP, { query }));
+
+    expect(values(await run(`${PREFIXES} SELECT ?name WHERE { ?e a as:Event ; as:name ?name }`), 'name')).toEqual([
+      'Concert',
+      'Picnic'
+    ]);
+    // Per-resource WebACL: n1 readable, n2 not.
+    expect(values(await run(`${PREFIXES} SELECT ?c WHERE { ?n as:content ?c }`), 'c')).toEqual(['Shared note']);
+    // Blank-node trees come with their resource, as with ldp.resource.get.
+    expect(values(await run(`${PREFIXES} SELECT ?n WHERE { ?e as:location/as:attributedTo/as:name ?n }`), 'n')).toEqual([
+      'City'
+    ]);
+    // Containment is limited to readable resources.
+    expect(values(await run(`${PREFIXES} SELECT ?r WHERE { <${NOTES}> ldp:contains ?r }`), 'r')).toEqual([`${NOTES}/n1`]);
+
+    // Nothing outside the grants: keys, other apps' data, write-only grants, every subject at all.
+    const subjects = values(await run('SELECT DISTINCT ?s WHERE { ?s ?p ?o FILTER(isIRI(?s)) }'), 's');
+    expect(subjects).toEqual([EVENTS, `${EVENTS}/e1`, `${EVENTS}/e2`, NOTES, `${NOTES}/n1`].sort());
+    expect(await run(`SELECT ?s WHERE { GRAPH ?g { ?s ?p ?o } }`)).toEqual([]);
+    expect(await run(`SELECT ?s WHERE { GRAPH <${WEBACL}> { ?s ?p ?o } }`)).toEqual([]);
+    expect(await run(`${PREFIXES} ASK { ?k sec:privateKeyPem ?pem }`)).toBe(false);
+  });
+
+  test('result shapes match what the triplestore returns to the owner', async () => {
+    const pod = makePod();
+    const run = (query, accept) => wrapQuery(jest.fn())(ctxFor(pod, APP, { query, accept }));
+
+    const [row] = await run(`${PREFIXES} SELECT ?e ?name WHERE { ?e a as:Event ; as:name ?name } ORDER BY ?name LIMIT 1`);
+    expect(row).toEqual({
+      e: { termType: 'NamedNode', value: `${EVENTS}/e2` },
+      name: {
+        termType: 'Literal',
+        value: 'Concert',
+        language: '',
+        datatype: { termType: 'NamedNode', value: 'http://www.w3.org/2001/XMLSchema#string' }
+      }
+    });
+
+    const turtle = await run(`${PREFIXES} CONSTRUCT WHERE { ?s ?p ?o }`, 'text/turtle');
+    expect(typeof turtle).toBe('string');
+    expect(turtle).toContain('Picnic');
+    expect(turtle).not.toContain(SECRET);
+    expect(turtle).not.toContain('Private note');
+
+    const jsonld = await run(`${PREFIXES} CONSTRUCT { ?e as:name ?n } WHERE { ?e as:name ?n }`, 'application/ld+json');
+    expect(Array.isArray(jsonld)).toBe(true);
+    expect(JSON.stringify(jsonld)).toContain('Picnic');
+  });
+
+  test('updates, federated queries and unsupported formats are refused', async () => {
+    const pod = makePod();
+    const run = (query, accept) => wrapQuery(jest.fn())(ctxFor(pod, APP, { query, accept }));
+
+    await expect(run(`INSERT DATA { <${KEY}> <urn:x> "y" }`)).rejects.toMatchObject({ code: 400 });
+    await expect(run('SELECT * WHERE { SERVICE <http://169.254.169.254/sparql> { ?s ?p ?o } }')).rejects.toMatchObject({
+      code: 400
+    });
+    await expect(run('SELECT * WHERE { ?s ?p ?o }', 'text/csv')).rejects.toMatchObject({ code: 406 });
+  });
+
+  test('the inherited container default replaces per-resource checks; other containers are checked one by one', async () => {
+    const pod = makePod();
+    await wrapQuery(jest.fn())(ctxFor(pod, APP, { query: 'ASK { ?s ?p ?o }' }));
+    const checked = pod.calls.filter(c => c.action === 'webacl.resource.hasRights').map(c => c.params.resourceUri);
+    expect(checked.sort()).toEqual([`${NOTES}/n1`, `${NOTES}/n2`]);
+    for (const c of pod.calls.filter(x => x.action === 'webacl.resource.hasRights')) {
+      expect(c.params.webId).toBe(APP);
+    }
+  });
+});
+
+describe('sandbox limits and modes', () => {
+  const base = readSandboxConfig({});
+  const call = (pod, config, query, accept = 'application/sparql-results+json') =>
+    executeAppSparqlQuery(ctxFor(pod, APP), {
+      appUri: APP,
+      podOwner: OWNER,
+      dataset: 'alice',
+      query,
+      accept,
+      config: { ...base, ...config }
+    }).then(result => result.body);
+
+  test('defaults are bounded and invalid settings fail closed', () => {
+    expect(base.mode).toBe('filtered');
+    expect(base.timeoutMs).toBeGreaterThan(0);
+    expect(() => readSandboxConfig({ APODS_APP_SPARQL_MODE: 'unfiltered' })).toThrow();
+    expect(() => readSandboxConfig({ APODS_APP_SPARQL_TIMEOUT_MS: '0' })).toThrow();
+    expect(() => readSandboxConfig({ APODS_APP_SPARQL_MAX_RESOURCES: 'lots' })).toThrow();
+  });
+
+  test('deny mode refuses every application query', async () => {
+    await expect(call(makePod(), { mode: 'deny' }, 'ASK { ?s ?p ?o }')).rejects.toMatchObject({ code: 403 });
+  });
+
+  test('a scope larger than the cap is refused instead of truncated', async () => {
+    await expect(call(makePod(), { maxResources: 1 }, 'ASK { ?s ?p ?o }')).rejects.toMatchObject({ code: 413 });
+    await expect(call(makePod(), { maxTriples: 3 }, 'ASK { ?s ?p ?o }')).rejects.toMatchObject({ code: 413 });
+  });
+
+  test('a runaway query is stopped without blocking the backend', async () => {
+    const pod = makePod();
+    const started = Date.now();
+    let ticks = 0;
+    const timer = setInterval(() => {
+      ticks += 1;
+    }, 20);
+    await expect(
+      call(
+        pod,
+        { timeoutMs: 300, maxResultRows: 1e9, maxResultBytes: 1024 ** 3 },
+        'SELECT * WHERE { ?a ?b ?c . ?d ?e ?f . ?g ?h ?i . ?j ?k ?l . ?m ?n ?o . ?p ?q ?r }'
+      )
+    ).rejects.toMatchObject({ code: 503 });
+    clearInterval(timer);
+    expect(Date.now() - started).toBeLessThan(5000);
+    // The event loop kept running while the worker computed.
+    expect(ticks).toBeGreaterThan(3);
+  });
+
+  test('too many result rows are refused', async () => {
+    await expect(call(makePod(), { maxResultRows: 2 }, 'SELECT * WHERE { ?s ?p ?o }')).rejects.toMatchObject({
+      code: 413
+    });
+  });
+
+  test('the copy query reads the named resources from the default graph only', () => {
+    const query = constructQuery([`${EVENTS}/e1`]);
+    expect(query).toContain(`VALUES ?s { <${EVENTS}/e1> }`);
+    expect(query).not.toMatch(/GRAPH/);
+  });
+
+  test('container listings with unsafe or foreign IRIs are dropped, not interpolated', async () => {
+    const pod = makePod();
+    const realCall = pod.call.getMockImplementation();
+    pod.call.mockImplementation(async (action, params) => {
+      if (action === 'ldp.container.getUris' && params.containerUri === NOTES) {
+        return [`${NOTES}/n1`, `${NOTES}/n1> } . ?x ?y ?z . VALUES ?q { <x`, 'http://other.example/alice/data/x'];
+      }
+      return realCall(action, params);
+    });
+    const rows = await call(pod, {}, 'SELECT DISTINCT ?s WHERE { ?s ?p ?o FILTER(isIRI(?s)) }');
+    expect(values(rows, 's')).toEqual([EVENTS, `${EVENTS}/e1`, `${EVENTS}/e2`, NOTES, `${NOTES}/n1`].sort());
+    const checked = pod.calls.filter(c => c.action === 'webacl.resource.hasRights').map(c => c.params.resourceUri);
+    expect(checked).toEqual([`${NOTES}/n1`]);
+  });
+});

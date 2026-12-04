@@ -208,6 +208,11 @@ jobs:
           - { kind: oxigraph, pods: '10000', resources: '100', maxOpen: '600', workers: '2', spreads: '50,500,2000,5000', patched: 'true', tune: 'fastreopen patched' }
           - { kind: oxigraph, pods: '10000', resources: '100', maxOpen: '100', workers: '2', spreads: '50,500,2000,5000', patched: 'true', tune: 'fastreopen patched' }
           - { kind: oxigraph, pods: '10000', resources: '100', maxOpen: '600', workers: '2', spreads: '50,500,2000,5000', patched: 'true', readOnlyReopen: 'false', tune: 'fastreopen patched threads-only' }
+          # Patch v2: read-only Pods use the same memtable sizes (was ~2 MB more each), dirty Pods are flushed before
+          # closing, one shared block cache, and QUERY_TIMEOUT no longer starts a thread per query
+          - { kind: oxigraph, pods: '10000', resources: '100', maxOpen: '100', workers: '2', spreads: '50,500,2000,5000', patched: 'true', tune: 'fastreopen2 patched' }
+          - { kind: oxigraph, pods: '10000', resources: '100', maxOpen: '300', workers: '2', spreads: '50,500,2000,5000', patched: 'true', tune: 'fastreopen2 patched' }
+          - { kind: oxigraph, pods: '10000', resources: '100', maxOpen: '300', workers: '2', spreads: '50,500,2000,5000', patched: 'true', queryTimeout: '60', tune: 'fastreopen2 patched' }
           - { kind: fuseki, pods: '10000', resources: '100' }
           - { kind: oxigraph, pods: '10000', resources: '100' }
     env:

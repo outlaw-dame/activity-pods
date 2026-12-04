@@ -12,7 +12,7 @@ index 5f81d86..4768409 100644
          .ok_or_else(|| format!("Unknown dataset {dataset}"))?;
      let dir = app.config.base.join("backups");
 diff --git a/src/datasets.rs b/src/datasets.rs
-index 5e36fdf..d0bde9b 100644
+index 5e36fdf..0d2e5fd 100644
 --- a/src/datasets.rs
 +++ b/src/datasets.rs
 @@ -19,6 +19,7 @@ pub struct Datasets {
@@ -23,7 +23,7 @@ index 5e36fdf..d0bde9b 100644
      options: StoreOptions,
      state: Mutex<State>,
  }
-@@ -55,6 +56,9 @@ struct Entry {
+@@ -55,9 +56,14 @@ struct Entry {
      store: Arc<Dataset>,
      last_used: Instant,
      flushed: bool,
@@ -32,8 +32,14 @@ index 5e36fdf..d0bde9b 100644
 +    writable: bool,
  }
  
- type Closing = (String, Arc<Dataset>, Arc<Signal>);
-@@ -97,6 +101,7 @@ impl Datasets {
+-type Closing = (String, Arc<Dataset>, Arc<Signal>);
++/// The last field is true when the store has unflushed writes: it is flushed before closing, so that reopening it
++/// (above all read-only, which can't flush) doesn't replay its write-ahead log into memory again each time.
++type Closing = (String, Arc<Dataset>, Arc<Signal>, bool);
+ 
+ #[derive(Default)]
+ struct Signal {
+@@ -97,6 +103,7 @@ impl Datasets {
              flush_after: Duration::from_secs(config.flush_after),
              close_after: Duration::from_secs(config.close_after),
              max_open: config.max_open_datasets.max(1),
@@ -41,7 +47,7 @@ index 5e36fdf..d0bde9b 100644
              options: StoreOptions::default()
                  .with_max_open_files(config.max_open_files)
                  .with_write_buffer_size(config.write_buffer_size)
-@@ -140,7 +145,7 @@ impl Datasets {
+@@ -140,7 +147,7 @@ impl Datasets {
          self.lock().open.len()
      }
  
@@ -50,16 +56,20 @@ index 5e36fdf..d0bde9b 100644
          if !is_valid_name(name) {
              return Ok(None);
          }
-@@ -152,7 +157,18 @@ impl Datasets {
+@@ -151,8 +158,21 @@ impl Datasets {
+             }
              if let Some(entry) = state.open.get_mut(name) {
                  entry.last_used = Instant::now();
-                 entry.flushed = false;
+-                entry.flushed = false;
 -                return Ok(Some(Arc::clone(&entry.store)));
++                if write {
++                    entry.flushed = false;
++                }
 +                if entry.writable || !write {
 +                    return Ok(Some(Arc::clone(&entry.store)));
 +                }
 +                // Upgrade: close the read-only instance once no request uses it, then open read-write
-+                let (_, old, signal) = take(&mut state, name.to_owned());
++                let (_, old, signal, _) = take(&mut state, name.to_owned());
 +                drop(state);
 +                let started = Instant::now();
 +                while Arc::strong_count(&old) > 1 && started.elapsed() < Duration::from_secs(60) {
@@ -70,7 +80,7 @@ index 5e36fdf..d0bde9b 100644
              }
              if let Some(signal) = state.busy.get(name).map(Arc::clone) {
                  drop(state);
-@@ -164,7 +180,7 @@ impl Datasets {
+@@ -164,7 +184,7 @@ impl Datasets {
              }
              break mark_busy(&mut state, name);
          };
@@ -79,7 +89,7 @@ index 5e36fdf..d0bde9b 100644
      }
  
      /// Returns false if the dataset already exists
-@@ -180,12 +196,17 @@ impl Datasets {
+@@ -180,12 +200,17 @@ impl Datasets {
              fs::create_dir_all(self.path(name))?;
              mark_busy(&mut state, name)
          };
@@ -100,7 +110,7 @@ index 5e36fdf..d0bde9b 100644
          let (result, evicted) = {
              let mut state = self.lock();
              state.busy.remove(name);
-@@ -201,6 +222,7 @@ impl Datasets {
+@@ -201,6 +226,7 @@ impl Datasets {
                              store: Arc::clone(&store),
                              last_used: Instant::now(),
                              flushed: false,
@@ -108,7 +118,21 @@ index 5e36fdf..d0bde9b 100644
                          },
                      );
                      let evicted = self.take_excess(&mut state);
-@@ -299,7 +321,7 @@ impl Datasets {
+@@ -238,7 +264,12 @@ impl Datasets {
+             return;
+         }
+         let mut done = Vec::with_capacity(closing.len());
+-        for (name, store, signal) in closing {
++        for (name, store, signal, dirty) in closing {
++            if dirty {
++                if let Err(e) = store.flush() {
++                    eprintln!("Failed to flush dataset {name} before closing it: {e}");
++                }
++            }
+             drop(store);
+             done.push((name, signal));
+         }
+@@ -299,7 +330,7 @@ impl Datasets {
              let to_flush = state
                  .open
                  .iter_mut()
@@ -117,6 +141,14 @@ index 5e36fdf..d0bde9b 100644
                  .map(|(n, e)| {
                      e.flushed = true;
                      (n.clone(), Arc::clone(&e.store))
+@@ -325,5 +356,6 @@ fn mark_busy(state: &mut State, name: &str) -> Arc<Signal> {
+ fn take(state: &mut State, name: String) -> Closing {
+     let entry = state.open.remove(&name).unwrap();
+     let signal = mark_busy(state, &name);
+-    (name, entry.store, signal)
++    let dirty = entry.writable && !entry.flushed;
++    (name, entry.store, signal, dirty)
+ }
 diff --git a/src/http.rs b/src/http.rs
 index 93a5cb0..88fabda 100644
 --- a/src/http.rs
@@ -290,10 +322,28 @@ index 9a52954..a07e2ff 100644
      let mut prepared = evaluator.parse_query(query).map_err(bad_request)?;
      if params.contains("union-default-graph") {
 diff --git a/vendor/oxigraph/src/storage/rocksdb_wrapper.rs b/vendor/oxigraph/src/storage/rocksdb_wrapper.rs
-index abad683..9eafc43 100644
+index abad683..6206669 100644
 --- a/vendor/oxigraph/src/storage/rocksdb_wrapper.rs
 +++ b/vendor/oxigraph/src/storage/rocksdb_wrapper.rs
-@@ -264,7 +264,16 @@ impl Db {
+@@ -149,16 +149,7 @@ impl Db {
+             rocksdb_options_set_create_if_missing(options, 1);
+             rocksdb_options_set_create_missing_column_families(options, 1);
+             rocksdb_options_set_compression(options, rocksdb_lz4_compression.try_into().unwrap());
+-            let block_based_table_options = rocksdb_block_based_options_create();
+-            assert!(
+-                !block_based_table_options.is_null(),
+-                "rocksdb_block_based_options_create returned null"
+-            );
+-            rocksdb_block_based_options_set_format_version(block_based_table_options, 5);
+-            rocksdb_block_based_options_set_index_block_restart_interval(
+-                block_based_table_options,
+-                16,
+-            );
++            let block_based_table_options = Self::block_based_table_options();
+             rocksdb_options_set_block_based_table_factory(options, block_based_table_options);
+             #[cfg(feature = "rocksdb-debug")]
+             {
+@@ -264,7 +255,26 @@ impl Db {
      ) -> Result<Self, StorageError> {
          unsafe {
              let c_path = path_to_cstring(path)?;
@@ -304,14 +354,69 @@ index abad683..9eafc43 100644
 +                .ok()
 +                .and_then(|v| v.parse::<i32>().ok())
 +                .unwrap_or(64);
++            // and the same memtable sizes: RocksDB's defaults (128 MiB write buffer, 1 MiB arena blocks) made each
++            // read-only Pod cost about 2 MiB more memory than a read-write one
++            let env_size = |name: &str, default: usize| {
++                std::env::var(name).ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(default)
++            };
 +            let options = Self::db_options(DbOptions {
 +                max_open_files: Some(max_open_files),
++                write_buffer_size: Some(env_size("WRITE_BUFFER_SIZE", 4 << 20)),
++                arena_block_size: Some(env_size("ARENA_BLOCK_SIZE", 64 << 10)),
 +                ..DbOptions::default()
 +            })?;
++            let block_based_table_options = Self::block_based_table_options();
++            rocksdb_options_set_block_based_table_factory(options, block_based_table_options);
++            rocksdb_block_based_options_destroy(block_based_table_options);
              let (column_family_names, c_column_family_names, cf_options) =
                  Self::column_families_names_and_options(column_families, options);
              let mut cf_handles: Vec<*mut rocksdb_column_family_handle_t> =
-@@ -340,6 +349,17 @@ impl Db {
+@@ -320,6 +330,44 @@ impl Db {
+         }
+     }
+ 
++    /// Table options shared by every store. Without a block cache set, RocksDB gives each store its own 32 MiB
++    /// cache and keeps each table file's index and filter outside any cache, so memory grows with every Pod held
++    /// open. With BLOCK_CACHE_SIZE (bytes, default 128 MiB; 0 turns it off) all stores share one cache that also
++    /// holds index and filter blocks, so it bounds that memory however many Pods are open.
++    unsafe fn block_based_table_options() -> *mut rocksdb_block_based_table_options_t {
++        struct SharedCache(*mut rocksdb_cache_t);
++        unsafe impl Send for SharedCache {}
++        unsafe impl Sync for SharedCache {}
++        static CACHE: OnceLock<Option<SharedCache>> = OnceLock::new();
++        unsafe {
++            let options = rocksdb_block_based_options_create();
++            assert!(
++                !options.is_null(),
++                "rocksdb_block_based_options_create returned null"
++            );
++            rocksdb_block_based_options_set_format_version(options, 5);
++            rocksdb_block_based_options_set_index_block_restart_interval(options, 16);
++            let cache = CACHE.get_or_init(|| {
++                let size = std::env::var("BLOCK_CACHE_SIZE")
++                    .ok()
++                    .and_then(|v| v.parse::<usize>().ok())
++                    .unwrap_or(128 << 20);
++                (size > 0).then(|| {
++                    let cache = rocksdb_cache_create_lru(size);
++                    assert!(!cache.is_null(), "rocksdb_cache_create_lru returned null");
++                    SharedCache(cache)
++                })
++            });
++            if let Some(cache) = cache {
++                rocksdb_block_based_options_set_block_cache(options, cache.0);
++                if std::env::var("CACHE_INDEX_AND_FILTER_BLOCKS").map_or(true, |v| v != "false") {
++                    rocksdb_block_based_options_set_cache_index_and_filter_blocks(options, 1);
++                }
++            }
++            options
++        }
++    }
++
+     fn db_options(db_options: DbOptions) -> Result<*mut rocksdb_options_t, StorageError> {
+         static ROCKSDB_ENV: OnceLock<UnsafeEnv> = OnceLock::new();
+         unsafe {
+@@ -340,6 +388,17 @@ impl Db {
                  .inspect_err(|_| rocksdb_options_destroy(options))?;
                  rocksdb_options_set_max_open_files(options, max_open_files);
              }

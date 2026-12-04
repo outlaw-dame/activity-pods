@@ -27,6 +27,8 @@ x-adsp-p2-common: &adsp-p2-common
     SEMAPPS_JENA_PASSWORD: 'admin'
     # Same disposable test-only key on every replica, so their OIDC cookies agree.
     SEMAPPS_COOKIE_SECRET: 'test-only-disposable-oidc-cookie-signing-key'
+    # Same for OAuth browser-session cookies: without it each replica draws its own key.
+    OAUTH_SESSION_SECRET: 'test-only-disposable-oauth-session-signing-key'
     SEMAPPS_FUSEKI_BASE: '/fuseki'
     SEMAPPS_FROM_EMAIL: 'test@example.invalid'
     SEMAPPS_FROM_NAME: 'test'

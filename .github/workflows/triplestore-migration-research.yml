@@ -171,7 +171,7 @@ jobs:
   # middleware chain (Redis cacher, WebACL in Pod-provider mode, #360 write checks), Pods written by those services,
   # both stores in containers with the same memory and CPU limits. Script: pod-provider/backend/scripts/triplestore-backend-bench.js
   backend-path:
-    name: Backend path ${{ matrix.tune || '' }}${{ matrix.cache && format(' {0}', matrix.cache) || '' }} ${{ matrix.kind }} ${{ matrix.pods }} Pods ${{ matrix.queryTimeout && format('QUERY_TIMEOUT={0}', matrix.queryTimeout) || '' }}${{ matrix.maxOpen && format('MAX_OPEN_DATASETS={0}', matrix.maxOpen) || '' }}${{ matrix.workers && format(' workers={0}', matrix.workers) || '' }}${{ matrix.writeBuffer && format(' WRITE_BUFFER_SIZE={0}', matrix.writeBuffer) || '' }}
+    name: Backend path ${{ matrix.tune || '' }}${{ matrix.cache && format(' {0}', matrix.cache) || '' }} ${{ matrix.kind }} ${{ matrix.pods }} Pods ${{ matrix.queryTimeout && format('QUERY_TIMEOUT={0}', matrix.queryTimeout) || '' }}${{ matrix.maxOpen && format('MAX_OPEN_DATASETS={0}', matrix.maxOpen) || '' }}${{ matrix.workers && format(' workers={0}', matrix.workers) || '' }}${{ matrix.writeBuffer && format(' WRITE_BUFFER_SIZE={0}', matrix.writeBuffer) || '' }}${{ matrix.storeMemory && format(' memory={0}', matrix.storeMemory) || '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 330
     continue-on-error: true
@@ -191,14 +191,16 @@ jobs:
           - { kind: oxigraph, pods: '10000', resources: '100', maxOpen: '2500', workers: '2', spreads: '50,500,2000', tune: 'tune' }
           - { kind: oxigraph, pods: '10000', resources: '100', maxOpen: '2500', workers: '3', spreads: '50,500,2000', tune: 'tune' }
           - { kind: oxigraph, pods: '10000', resources: '100', maxOpen: '2500', workers: '2', spreads: '50,500,2000', writeBuffer: '1048576', tune: 'tune' }
-          # Shared backend cache on Redis 8.2 (production compose) vs Valkey 9.1 (merged in #334), same run
-          - { kind: oxigraph, pods: '10000', resources: '100', maxOpen: '600', workers: '2', spreads: '50,500', cache: 'redis', tune: 'cachecmp' }
-          - { kind: oxigraph, pods: '10000', resources: '100', maxOpen: '600', workers: '2', spreads: '50,500', cache: 'valkey', tune: 'cachecmp' }
+          # 2,500 open Pods did not fit in 4 GiB (run 47442494082: OOM at ~8,000 Pods loaded): 6 GiB, and 1,500 open in 4 GiB
+          - { kind: oxigraph, pods: '10000', resources: '100', maxOpen: '2500', storeMemory: '6g', workers: '1', spreads: '50,500,2000', tune: 'tune2' }
+          - { kind: oxigraph, pods: '10000', resources: '100', maxOpen: '2500', storeMemory: '6g', workers: '2', spreads: '50,500,2000', tune: 'tune2' }
+          - { kind: oxigraph, pods: '10000', resources: '100', maxOpen: '2500', storeMemory: '6g', workers: '3', spreads: '50,500,2000', tune: 'tune2' }
+          - { kind: oxigraph, pods: '10000', resources: '100', maxOpen: '1500', workers: '2', spreads: '50,500,1500', tune: 'tune2' }
           - { kind: fuseki, pods: '10000', resources: '100' }
           - { kind: oxigraph, pods: '10000', resources: '100' }
     env:
       # Same limits for both stores. Production's docker-compose.yml sets none, so this is an assumed share of a host.
-      STORE_MEMORY: 4g
+      STORE_MEMORY: ${{ matrix.storeMemory || '4g' }}
       STORE_CPUS: '2'
       STORE_PASSWORD: bench-local-only-${{ github.run_id }}
     defaults:
@@ -209,7 +211,7 @@ jobs:
         id: gate
         working-directory: .
         run: |
-          label="${{ matrix.tune || '' }}${{ matrix.cache && format(' {0}', matrix.cache) || '' }} ${{ matrix.kind }} ${{ matrix.pods }} Pods ${{ matrix.queryTimeout && format('QUERY_TIMEOUT={0}', matrix.queryTimeout) || '' }}${{ matrix.maxOpen && format('MAX_OPEN_DATASETS={0}', matrix.maxOpen) || '' }}${{ matrix.workers && format(' workers={0}', matrix.workers) || '' }}${{ matrix.writeBuffer && format(' WRITE_BUFFER_SIZE={0}', matrix.writeBuffer) || '' }}"
+          label="${{ matrix.tune || '' }}${{ matrix.cache && format(' {0}', matrix.cache) || '' }} ${{ matrix.kind }} ${{ matrix.pods }} Pods ${{ matrix.queryTimeout && format('QUERY_TIMEOUT={0}', matrix.queryTimeout) || '' }}${{ matrix.maxOpen && format('MAX_OPEN_DATASETS={0}', matrix.maxOpen) || '' }}${{ matrix.workers && format(' workers={0}', matrix.workers) || '' }}${{ matrix.writeBuffer && format(' WRITE_BUFFER_SIZE={0}', matrix.writeBuffer) || '' }}${{ matrix.storeMemory && format(' memory={0}', matrix.storeMemory) || '' }}"
           only="${{ github.event.inputs.only }}"
           if [ "${{ matrix.pods }}" = "10000" ] && { [ "${{ github.event_name }}" != "workflow_dispatch" ] || [ "${{ github.event.inputs.large }}" != "true" ]; }; then
             echo run=false >> "$GITHUB_OUTPUT"
@@ -310,7 +312,7 @@ jobs:
   # The stream pattern the sidecar uses (XADD with XLEN admission, XREADGROUP, delete-on-ack) on Redis 8.2 vs Valkey 9.1
   streams:
     name: Streams ${{ matrix.server }}
-    if: github.event.inputs.jobs != 'backend-path' || contains(github.event.inputs.only, 'cachecmp')
+    if: github.event.inputs.jobs != 'backend-path' || contains(github.event.inputs.only, 'streams')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
@@ -339,3 +341,60 @@ jobs:
           NODE_PATH=/tmp/sb/node_modules node scripts/stream-bench.js --url redis://127.0.0.1:6379/0 \
             --messages 200000 --size 1024 --producers 4 --consumers 4 --duration 60 --out /tmp/streams.json
           docker stats --no-stream --format 'container memory={{.MemUsage}}' kv
+
+  # Shared backend cache on Redis 8.2 vs Valkey 9.1 on the SAME runner (separate runners differed ~1.5x in CPU speed),
+  # alternating redis, valkey, valkey, redis; a fresh store and cache each time; 10,000 Pods, 600 open, 2 backend processes
+  cache-same-runner:
+    name: Cache Redis vs Valkey, same runner
+    if: github.event_name == 'workflow_dispatch' && contains(github.event.inputs.only, 'samerunner')
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      STORE_PASSWORD: bench-local-only-${{ github.run_id }}
+    defaults:
+      run:
+        working-directory: pod-provider/backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: yarn
+          cache-dependency-path: pod-provider/backend/yarn.lock
+      - name: Install backend dependencies (as backend.yml does)
+        env:
+          SHARP_FORCE_GLOBAL_LIBVIPS: '1'
+          npm_config_build_from_source: 'true'
+        run: |
+          set -euo pipefail
+          git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+          sed -i 's#ssh://git@github.com/#https://github.com/#g; s#git+ssh://git@github.com/#git+https://github.com/#g; s#git@github.com:#https://github.com/#g' yarn.lock
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libvips-dev pkg-config build-essential python3
+          for attempt in 1 2 3; do
+            yarn install && exit 0
+            [ "$attempt" -eq 3 ] && exit 1
+            sleep $(( 7 * attempt * attempt ))
+          done
+      - name: Four runs, alternating
+        run: |
+          set -uo pipefail
+          for cache in redis valkey valkey redis; do
+            docker rm -f store kv >/dev/null 2>&1 || true
+            sudo rm -rf /tmp/store-data && mkdir -p /tmp/store-data
+            if [ "$cache" = valkey ]; then
+              docker run -d --name kv -p 127.0.0.1:6379:6379 valkey/valkey:9.1.4-alpine valkey-server --appendonly yes --appendfsync everysec --maxmemory-policy noeviction
+            else
+              docker run -d --name kv -p 127.0.0.1:6379:6379 redis:8.2.11-alpine redis-server --appendonly yes --appendfsync everysec --maxmemory-policy noeviction
+            fi
+            docker run -d --name store --memory 4g --memory-swap 4g --cpus 2 --ulimit nofile=1048576:1048576 \
+              -e ADMIN_PASSWORD="$STORE_PASSWORD" -e MAX_OPEN_DATASETS=600 -v /tmp/store-data:/data -p 127.0.0.1:3030:3030 "$OXIGRAPH_IMAGE"
+            for i in $(seq 1 90); do curl -fs 'http://127.0.0.1:3030/$/ping' >/dev/null && break; sleep 2; done
+            n=$(ls /tmp/cache-*.json 2>/dev/null | wc -l)
+            node scripts/triplestore-backend-bench.js --kind oxigraph --url http://127.0.0.1:3030/ --password "$STORE_PASSWORD" \
+              --redis redis://127.0.0.1:6379/0 --pods 10000 --resources 100 --container store --data-dir /tmp/store-data \
+              --workers 2 --spreads 50,500 --out "/tmp/cache-$n-$cache.json" 2>&1 | grep -E '^\{"phase"|permission check' | cut -c1-400
+            echo "== $cache: $(docker exec kv sh -c 'redis-cli info memory 2>/dev/null || valkey-cli info memory' | grep -E '^used_memory:')"
+          done
+          for f in /tmp/cache-*.json; do echo "::group::$f"; cat "$f"; echo '::endgroup::'; done

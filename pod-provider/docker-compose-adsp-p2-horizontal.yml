@@ -82,7 +82,7 @@ services:
   backend_p2_2:
     <<: *adsp-p2-common
     ports:
-      - '3102:3000'
+      - '127.0.0.1:3102:3000'
     environment:
       <<: *adsp-p2-environment
       SEMAPPS_MOLECULER_NODE_ID: adsp-p2-pod-cell-2
@@ -92,7 +92,7 @@ services:
   backend_p2_3:
     <<: *adsp-p2-common
     ports:
-      - '3103:3000'
+      - '127.0.0.1:3103:3000'
     environment:
       <<: *adsp-p2-environment
       SEMAPPS_MOLECULER_NODE_ID: adsp-p2-pod-cell-3
@@ -102,7 +102,7 @@ services:
   backend_p2_4:
     <<: *adsp-p2-common
     ports:
-      - '3104:3000'
+      - '127.0.0.1:3104:3000'
     environment:
       <<: *adsp-p2-environment
       SEMAPPS_MOLECULER_NODE_ID: adsp-p2-pod-cell-4

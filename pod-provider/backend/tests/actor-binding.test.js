@@ -813,6 +813,30 @@ describe('Follow delivered to another inbox, through the real SemApps follow han
     expect(pod.signedAs).toEqual([ALICE]);
   });
 
+  test("an Undo posted to one's own outbox cannot undo someone else's Follow (embedded, or by id)", async () => {
+    const carolsFollow = { id: `${CAROL}/data/activities/5`, type: 'Follow', actor: CAROL, object: BOB };
+    // A copy Alice's Pod may hold (e.g. she was cc'd), which the side effects read when the Undo names it by id.
+    pod.activities.set(carolsFollow.id, carolsFollow);
+
+    for (const object of [{ type: 'Follow', actor: CAROL, object: BOB }, carolsFollow.id]) {
+      pod.collections.set(`${BOB}/followers`, new Set([CAROL]));
+      pod.collections.set(`${CAROL}/following`, new Set([BOB]));
+      await pod.post(ALICE, { type: 'Undo', object, to: [RITA] });
+      await settle();
+      expect(pod.items(`${BOB}/followers`)).toEqual([CAROL]);
+      expect(pod.items(`${CAROL}/following`)).toEqual([BOB]);
+    }
+  });
+
+  test('an Undo of their own Follow still unfollows (embedded with or without its actor)', async () => {
+    pod.collections.set(`${RITA}/followers`, new Set([ALICE]));
+    pod.collections.set(`${ALICE}/following`, new Set([RITA, MALLORY]));
+    await pod.post(ALICE, { type: 'Undo', object: { type: 'Follow', actor: ALICE, object: RITA }, to: [RITA] });
+    await pod.post(ALICE, { type: 'Undo', object: { type: 'Follow', object: MALLORY }, to: [MALLORY] });
+    await settle();
+    expect(pod.items(`${ALICE}/following`)).toEqual([]);
+  });
+
   test('without the check (off switch), the Follow sent to Bob makes Mallory a follower of Alice', async () => {
     await withBindingOff(() => pod.receive(BOB, followOfAlice));
     expect(pod.items(`${ALICE}/followers`)).toEqual([MALLORY]);

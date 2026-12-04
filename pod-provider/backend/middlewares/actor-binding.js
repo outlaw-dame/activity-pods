@@ -20,7 +20,8 @@
  *  - activitypub.follow.processActivity (inbox side): a Follow, or an Undo of one, is only acted upon by the
  *    inbox it is addressed to: its object must be the inbox owner or one of their own resources. Otherwise a
  *    Follow of A delivered to B's inbox made the sender A's follower, past A's blocks. The activity is still
- *    stored in B's inbox like any other.
+ *    stored in B's inbox like any other. On the outbox side, an Undo of a Follow (undoFollow) only undoes a Follow
+ *    of the outbox owner: SemApps removes the undone Follow's own actor from the followers of its object.
  *
  * It lives in our code and does not depend on a postinstall patch of SemApps having run.
  * On by default. Off switch: POD_ACTOR_BINDING_CHECK=false (read on every call).
@@ -35,6 +36,7 @@ const {
   typesOf,
   isObject,
   parseHttpUri,
+  sameIri,
   isOnActorPod,
   isTransientId,
   outboxRefusalReason,
@@ -188,11 +190,27 @@ const ActorBindingMiddleware = ({ logger: injectedLogger } = {}) => {
     return next(ctx);
   };
 
+  // Outbox side: undoFollow removes the undone Follow's actor (`object.actor`, the emitter only when the Follow names
+  // none) from the followers of its object. The Follow, embedded or read by id from the emitter's Pod, must be the
+  // emitter's own: an Undo posted to one's own outbox cannot unfollow for someone else.
+  const checkOutboxUndoFollow = (ctx, next) => {
+    const { params } = ctx;
+    const follow = followOf(params.dereferencedActivity, params.key);
+    const followers = follow ? listOf(follow.actor) : [];
+    if (followers.every(follower => sameIri(idOf(follower), params.actorUri))) return next(ctx);
+    warn("refused an Undo of someone else's Follow", {
+      activity: idOf(params.dereferencedActivity),
+      follower: followers.map(idOf),
+      emitter: params.actorUri
+    });
+    throw forbidden('ACTOR_NOT_OUTBOX_OWNER', "the undone Follow is not the outbox owner's");
+  };
+
   const wrapFollowProcess = next => async ctx => {
     const { params } = ctx;
-    if (!isEnabled() || !params || params.boxType !== 'inbox' || !FOLLOW_OBJECT_KEYS.has(params.key)) {
-      return next(ctx);
-    }
+    if (!isEnabled() || !params) return next(ctx);
+    if (params.boxType === 'outbox' && params.key === 'undoFollow') return checkOutboxUndoFollow(ctx, next);
+    if (params.boxType !== 'inbox' || !FOLLOW_OBJECT_KEYS.has(params.key)) return next(ctx);
     const recipientUri = params.actorUri;
     const follow = followOf(params.dereferencedActivity, params.key);
     const followed = follow ? listOf(follow.object).map(idOf) : [];

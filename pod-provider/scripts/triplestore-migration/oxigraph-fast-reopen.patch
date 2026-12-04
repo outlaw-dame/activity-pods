@@ -151,6 +151,144 @@ index 93a5cb0..88fabda 100644
      match request.method().as_str() {
          "GET" => {
              let format = sparql::rdf_format(request, RdfFormat::NQuads)?;
+diff --git a/src/sparql.rs b/src/sparql.rs
+index 9a52954..a07e2ff 100644
+--- a/src/sparql.rs
++++ b/src/sparql.rs
+@@ -9,10 +9,12 @@ use oxigraph::model::{GraphName, IriParseError, NamedNode, NamedOrBlankNode};
+ use oxigraph::sparql::results::{QueryResultsFormat, QueryResultsSerializer};
+ use oxigraph::sparql::{CancellationToken, QueryResults};
+ use oxigraph::store::Store;
+-use std::collections::{HashMap, HashSet};
++use std::cmp::Reverse;
++use std::collections::{BinaryHeap, HashMap, HashSet};
+ use std::str::FromStr;
++use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+ use std::thread;
+-use std::time::Duration;
++use std::time::{Duration, Instant};
+ use url::form_urlencoded;
+ 
+ pub struct Params(HashMap<String, Vec<String>>);
+@@ -55,6 +57,98 @@ impl Params {
+     }
+ }
+ 
++// Query timeouts share one timer thread. A thread per query (sleeping for the whole timeout) exhausted
++// the process's threads under load and crashed the server.
++struct Timer {
++    state: Mutex<TimerState>,
++    wake: Condvar,
++}
++
++#[derive(Default)]
++struct TimerState {
++    deadlines: BinaryHeap<Reverse<(Instant, u64)>>,
++    tokens: HashMap<u64, CancellationToken>,
++    next_id: u64,
++}
++
++impl Timer {
++    fn get() -> Result<&'static Self, HttpError> {
++        static TIMER: OnceLock<Result<&'static Timer, String>> = OnceLock::new();
++        TIMER
++            .get_or_init(|| {
++                let timer: &'static Timer = Box::leak(Box::new(Timer {
++                    state: Mutex::new(TimerState::default()),
++                    wake: Condvar::new(),
++                }));
++                thread::Builder::new()
++                    .name("query timeouts".into())
++                    .spawn(move || timer.run())
++                    .map(|_| timer)
++                    .map_err(|e| e.to_string())
++            })
++            .clone()
++            .map_err(internal_server_error)
++    }
++
++    fn lock(&self) -> MutexGuard<'_, TimerState> {
++        self.state.lock().unwrap_or_else(|e| e.into_inner())
++    }
++
++    fn run(&self) {
++        let mut state = self.lock();
++        loop {
++            let now = Instant::now();
++            while let Some(&Reverse((at, id))) = state.deadlines.peek() {
++                if at > now {
++                    break;
++                }
++                state.deadlines.pop();
++                if let Some(token) = state.tokens.remove(&id) {
++                    token.cancel();
++                }
++            }
++            state = match state.deadlines.peek() {
++                Some(&Reverse((at, _))) => {
++                    self.wake
++                        .wait_timeout(state, at.saturating_duration_since(now))
++                        .unwrap_or_else(|e| e.into_inner())
++                        .0
++                }
++                None => self.wake.wait(state).unwrap_or_else(|e| e.into_inner()),
++            };
++        }
++    }
++}
++
++struct Deadline(u64);
++
++impl Deadline {
++    fn new(token: CancellationToken, after: Duration) -> Result<Self, HttpError> {
++        let timer = Timer::get()?;
++        let mut state = timer.lock();
++        let id = state.next_id;
++        state.next_id += 1;
++        state.deadlines.push(Reverse((Instant::now() + after, id)));
++        state.tokens.insert(id, token);
++        drop(state);
++        timer.wake.notify_one();
++        Ok(Self(id))
++    }
++}
++
++impl Drop for Deadline {
++    fn drop(&mut self) {
++        if let Ok(timer) = Timer::get() {
++            let mut state = timer.lock();
++            state.tokens.remove(&self.0);
++            // Finished queries leave their deadline in the heap; drop them while the heap only holds those
++            if state.tokens.is_empty() {
++                state.deadlines.clear();
++            }
++        }
++    }
++}
++
+ fn named_nodes<T: From<NamedNode>>(iris: Vec<String>) -> Result<Vec<T>, HttpError> {
+     iris.into_iter()
+         .map(|e| Ok(NamedNode::new(e)?.into()))
+@@ -73,16 +167,12 @@ pub fn query(
+     let named_graph_uris = params.remove_all("named-graph-uri");
+ 
+     let mut evaluator = functions::evaluator();
++    // Held until the response is built: dropping it forgets the query's deadline
++    let mut _deadline = None;
+     if let Some(timeout) = timeout {
+         let token = CancellationToken::new();
+         evaluator = evaluator.with_cancellation_token(token.clone());
+-        thread::Builder::new()
+-            .name("query timeout".into())
+-            .spawn(move || {
+-                thread::sleep(Duration::from_secs(timeout));
+-                token.cancel();
+-            })
+-            .map_err(internal_server_error)?;
++        _deadline = Some(Deadline::new(token, Duration::from_secs(timeout))?);
+     }
+     let mut prepared = evaluator.parse_query(query).map_err(bad_request)?;
+     if params.contains("union-default-graph") {
 diff --git a/vendor/oxigraph/src/storage/rocksdb_wrapper.rs b/vendor/oxigraph/src/storage/rocksdb_wrapper.rs
 index abad683..9eafc43 100644
 --- a/vendor/oxigraph/src/storage/rocksdb_wrapper.rs

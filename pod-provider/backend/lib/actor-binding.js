@@ -157,6 +157,71 @@ function outboxRefusalReason(activity, ownerUri) {
   return null;
 }
 
+// The same rules, on the activity as JSON-LD reads it (jsonld.expand's output): its triples do not depend on the
+// keys the poster wrote but on what they mean in the poster's own context, where any term (or a @nest) can stand
+// for as:actor or as:attributedTo. That is what SemApps stores, reads back with the Pod's context, and acts upon.
+const EXPANDED_ACTOR = `${AS}actor`;
+const EXPANDED_ATTRIBUTED_TO = `${AS}attributedTo`;
+const EXPANDED_OBJECT = `${AS}object`;
+
+/** The top-level nodes of an expanded JSON-LD document. */
+function expandedNodes(expanded) {
+  return listOf(expanded).filter(isObject);
+}
+
+function expandedTypesOf(node) {
+  return listOf(node['@type'])
+    .filter(type => typeof type === 'string')
+    .map(type => (type.startsWith(AS) ? type.slice(AS.length) : type));
+}
+
+/** The first value (a node reference, a node, or a literal) that is not exactly `ownerUri`, if any. */
+function firstWrongExpandedParty(values, ownerUri) {
+  return values.find(value => !isObject(value) || !sameIri(value['@id'], ownerUri));
+}
+
+/** The values of every property that says who wrote a node: its actor and its attributedTo. */
+function expandedPartiesOf(node) {
+  return [...listOf(node[EXPANDED_ACTOR]), ...listOf(node[EXPANDED_ATTRIBUTED_TO])];
+}
+
+/** The objects a node carries in full (not a bare reference by id). */
+function expandedObjectNodesOf(node) {
+  return listOf(node[EXPANDED_OBJECT]).filter(
+    object => isObject(object) && Object.keys(object).some(key => key !== '@id')
+  );
+}
+
+/** outboxRefusalReason, on jsonld.expand's output of the outbox params (with their own @context). */
+function expandedOutboxRefusalReason(expanded, ownerUri) {
+  if (!ownerUri) return null;
+  for (const node of expandedNodes(expanded)) {
+    if (firstWrongExpandedParty(listOf(node[EXPANDED_ACTOR]), ownerUri) !== undefined) {
+      return 'the activity actor is not the outbox owner';
+    }
+    if (firstWrongExpandedParty(listOf(node[EXPANDED_ATTRIBUTED_TO]), ownerUri) !== undefined) {
+      return 'attributedTo is not the outbox owner';
+    }
+    if (expandedTypesOf(node).some(type => OBJECT_BEARING_TYPES.includes(type))) {
+      for (const object of expandedObjectNodesOf(node)) {
+        if (firstWrongExpandedParty(expandedPartiesOf(object), ownerUri) !== undefined) {
+          return 'the object is attributed to someone other than the outbox owner';
+        }
+      }
+    }
+  }
+  return null;
+}
+
+/** claimsAuthorship, on jsonld.expand's output. */
+function expandedClaimsAuthorship(expanded) {
+  return expandedNodes(expanded).some(
+    node =>
+      expandedPartiesOf(node).length > 0 ||
+      expandedObjectNodesOf(node).some(object => expandedPartiesOf(object).length > 0)
+  );
+}
+
 /** True when the outbox params name an actor or an author at all (when not, nothing needs to be looked up). */
 function claimsAuthorship(activity) {
   if (!isObject(activity)) return false;
@@ -272,6 +337,8 @@ module.exports = {
   namesOnly,
   outboxRefusalReason,
   claimsAuthorship,
+  expandedOutboxRefusalReason,
+  expandedClaimsAuthorship,
   isTransientId,
   inboundIdRefusalReason,
   isSparqlSafeIri,

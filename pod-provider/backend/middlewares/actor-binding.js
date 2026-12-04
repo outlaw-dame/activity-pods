@@ -39,6 +39,8 @@ const {
   isTransientId,
   outboxRefusalReason,
   claimsAuthorship,
+  expandedOutboxRefusalReason,
+  expandedClaimsAuthorship,
   inboundIdRefusalReason,
   isSparqlSafeIri,
   storedOwnersQuery,
@@ -81,17 +83,37 @@ const ActorBindingMiddleware = ({ logger: injectedLogger } = {}) => {
     if (logger) logger.warn(`[actor-binding] ${message}`, data);
   };
 
+  /**
+   * The outbox params as JSON-LD reads them, with their own @context or, when they have none, the Pod's (which
+   * SemApps adds). Any term of the poster's context can mean as:actor or as:attributedTo: SemApps stores those
+   * triples, reads the activity back with the Pod's context and acts as the actor it finds there. The capability,
+   * which SemApps does not store, is left out.
+   */
+  const expandOutboxParams = async (ctx, activity) => {
+    const { capability, ...stored } = activity;
+    const input = stored['@context'] ? stored : { ...stored, '@context': await ctx.call('jsonld.context.get') };
+    try {
+      return await ctx.call('jsonld.parser.expand', { input });
+    } catch (error) {
+      warn('refused an outbox post that cannot be read as JSON-LD', { error: error && error.message });
+      throw new WebErrors.BadRequestError('INVALID_ACTIVITY', {
+        reason: `the activity cannot be read as JSON-LD (${(error && error.message) || error})`
+      });
+    }
+  };
+
   const wrapOutboxPost = next => async ctx => {
     if (!isEnabled()) return next(ctx);
     const { collectionUri, username, transient, ...activity } = ctx.params || {};
-    if (!claimsAuthorship(activity)) return next(ctx);
+    const expanded = await expandOutboxParams(ctx, activity);
+    if (!claimsAuthorship(activity) && !expandedClaimsAuthorship(expanded)) return next(ctx);
 
     // The same lookup SemApps makes; it throws when it fails, so nothing is posted then.
     const ownerUri = await ctx.call('activitypub.collection.getOwner', { collectionUri, collectionKey: 'outbox' });
     // SemApps refuses an outbox without an owner itself.
     if (!ownerUri) return next(ctx);
 
-    const reason = outboxRefusalReason(activity, ownerUri);
+    const reason = outboxRefusalReason(activity, ownerUri) || expandedOutboxRefusalReason(expanded, ownerUri);
     if (reason) {
       warn(`refused an outbox post that speaks for someone else: ${reason}`, {
         outbox: collectionUri,

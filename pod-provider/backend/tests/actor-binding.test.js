@@ -14,7 +14,9 @@ jest.mock('@semapps/triplestore', () => ({
 jest.mock('node-fetch', () => jest.fn(async () => ({ ok: true, status: 202, statusText: 'Accepted' })));
 
 const crypto = require('crypto');
+const jsonld = require('jsonld');
 const { ServiceBroker } = require('moleculer');
+const AS_CONTEXT_DOCUMENT = require('../config/context-as.json');
 const SUBSERVICES = '@semapps/activitypub/dist/services/activitypub/subservices';
 const OutboxService = require(`${SUBSERVICES}/outbox.js`).default;
 const InboxService = require(`${SUBSERVICES}/inbox.js`).default;
@@ -30,6 +32,7 @@ const {
   sameIri,
   isOnActorPod,
   outboxRefusalReason,
+  expandedOutboxRefusalReason,
   inboundIdRefusalReason,
   storedOwnersQuery,
   storedResourceRefusalReason,
@@ -45,6 +48,12 @@ const RITA = 'http://localhost:4000/users/rita';
 const EVE = 'http://localhost:4000/users/eve'; // on Rita's server
 const MALLORY = 'http://localhost:5000/users/mallory';
 const PUBLIC = 'https://www.w3.org/ns/activitystreams#Public';
+const AS_URL = 'https://www.w3.org/ns/activitystreams';
+
+async function documentLoader(url) {
+  if (url === AS_URL) return { contextUrl: null, documentUrl: url, document: AS_CONTEXT_DOCUMENT };
+  throw new Error(`No network in tests: ${url}`);
+}
 
 const listOf = value => (value === undefined || value === null ? [] : Array.isArray(value) ? value : [value]);
 const idOf = value => (typeof value === 'string' ? value : value && (value.id || value['@id']));
@@ -80,7 +89,7 @@ async function settle(predicate = () => true) {
  * A Pod provider with the real SemApps 1.3.6 outbox, inbox, object.wrap, side-effects and follow services, and
  * in-memory stand-ins for storage, accounts and signing. `pod.effects` records every side effect run, as whom.
  */
-async function startPod({ triplestoreQuery } = {}) {
+async function startPod({ triplestoreQuery, compactStorage = false } = {}) {
   const pod = {
     activities: new Map(), // activities minted by the outboxes
     collections: new Map(), // collectionUri -> Set of item ids
@@ -120,7 +129,15 @@ async function startPod({ triplestoreQuery } = {}) {
       includes: ctx => items(ctx.params.collectionUri).has(ctx.params.itemUri)
     }
   });
-  broker.createService({ name: 'jsonld.context', actions: { get: () => 'https://www.w3.org/ns/activitystreams' } });
+  broker.createService({ name: 'jsonld.context', actions: { get: () => AS_URL } });
+  // The real JSON-LD processor, with the ActivityStreams context served from config/ as the Pod does.
+  broker.createService({
+    name: 'jsonld.parser',
+    actions: {
+      expand: ctx => jsonld.expand(ctx.params.input, { ...ctx.params.options, documentLoader }),
+      compact: ctx => jsonld.compact(ctx.params.input, ctx.params.context, { ...ctx.params.options, documentLoader })
+    }
+  });
   broker.createService({
     name: 'activitypub.object',
     actions: { wrap: ObjectService.actions.wrap, process: ctx => ctx.params.activity }
@@ -129,10 +146,17 @@ async function startPod({ triplestoreQuery } = {}) {
     name: 'activitypub.activity',
     actions: {
       getContainerUri: ctx => `${ctx.params.webId}/data/activities`,
-      post: ctx => {
+      post: async ctx => {
         minted += 1;
         const id = `${ctx.params.containerUri}/${minted}`;
-        pod.activities.set(id, { ...ctx.params.resource, id });
+        // compactStorage: as the triplestore does, keep the triples the activity's own context gives and read them
+        // back with the Pod's context.
+        const stored = compactStorage
+          ? await jsonld.compact(await jsonld.expand({ ...ctx.params.resource, id }, { documentLoader }), AS_URL, {
+              documentLoader
+            })
+          : { ...ctx.params.resource, id };
+        pod.activities.set(id, stored);
         return id;
       },
       get: ctx => pod.activities.get(ctx.params.resourceUri),
@@ -320,6 +344,27 @@ describe('lib/actor-binding', () => {
     expect(outboxRefusalReason({ type: 'Announce', object: note(RITA) }, ALICE)).toBeNull();
   });
 
+  test('outbox, as JSON-LD reads it: every actor and author is the outbox owner, by reference', () => {
+    const AS_NS = 'https://www.w3.org/ns/activitystreams#';
+    const node = (property, value) => [{ '@type': [`${AS_NS}Like`], [`${AS_NS}${property}`]: [value] }];
+    expect(expandedOutboxRefusalReason(node('actor', { '@id': ALICE }), ALICE)).toBeNull();
+    expect(expandedOutboxRefusalReason(node('actor', { '@id': CAROL }), ALICE)).toMatch(/actor/);
+    // A literal or a node without an id is no reference to the owner.
+    expect(expandedOutboxRefusalReason(node('actor', { '@value': ALICE }), ALICE)).toMatch(/actor/);
+    expect(expandedOutboxRefusalReason(node('actor', { [`${AS_NS}name`]: [{ '@value': 'x' }] }), ALICE)).toMatch(
+      /actor/
+    );
+    expect(expandedOutboxRefusalReason(node('attributedTo', { '@id': CAROL }), ALICE)).toMatch(/attributedTo/);
+    const create = attributedTo => [
+      {
+        '@type': [`${AS_NS}Create`],
+        [`${AS_NS}object`]: [{ '@type': [`${AS_NS}Note`], [`${AS_NS}attributedTo`]: [{ '@id': attributedTo }] }]
+      }
+    ];
+    expect(expandedOutboxRefusalReason(create(ALICE), ALICE)).toBeNull();
+    expect(expandedOutboxRefusalReason(create(CAROL), ALICE)).toMatch(/attributed/);
+  });
+
   test("inbound: a stored activity's id is on its sender's server, and on its own Pod for a local sender", () => {
     const local = { localOrigin: 'http://localhost:3000' };
     expect(inboundIdRefusalReason(`${RITA}/activities/1`, RITA, local)).toBeNull();
@@ -469,6 +514,112 @@ describe('outbox impersonation, through the real SemApps outbox', () => {
       actorUri: CAROL
     });
     expect(pod.signedAs).toEqual([CAROL, CAROL]);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+
+describe('outbox impersonation through JSON-LD, stored and read back as the triplestore does', () => {
+  let pod;
+  beforeEach(async () => {
+    pod = await startPod({ compactStorage: true });
+  });
+  afterEach(async () => {
+    await pod.broker.stop();
+  });
+
+  // A term of the poster's own context that means as:actor (or as:attributedTo). `actor: []` keeps SemApps from
+  // filling in the outbox owner: once stored and read back with the Pod's context, Carol is the only actor.
+  const aliased = (term, iri) => ({ [term]: { '@id': iri, '@type': '@id' } });
+
+  test('an actor given under another term of the context is refused', async () => {
+    await expect(
+      pod.post(ALICE, {
+        '@context': [AS_URL, aliased('by', 'as:actor')],
+        type: 'Like',
+        actor: [],
+        by: CAROL,
+        object: `${BOB}/data/notes/1`,
+        to: [BOB]
+      })
+    ).rejects.toMatchObject({ code: 403, type: 'ACTOR_NOT_OUTBOX_OWNER' });
+    await settle();
+    expect(pod.activities.size).toBe(0);
+    expect(pod.effects).toEqual([]);
+    expect(pod.delivered).toEqual([]);
+  });
+
+  test('so is one nested with @nest, and an author given under another term', async () => {
+    await expect(
+      pod.post(ALICE, {
+        '@context': [AS_URL, { meta: '@nest' }],
+        type: 'Like',
+        actor: [],
+        meta: { actor: CAROL },
+        object: `${BOB}/data/notes/1`,
+        to: [BOB]
+      })
+    ).rejects.toMatchObject({ code: 403 });
+    await expect(
+      pod.post(ALICE, {
+        '@context': [AS_URL, aliased('author', 'as:attributedTo')],
+        type: 'Create',
+        object: { type: 'Note', author: CAROL, content: 'not mine' },
+        to: [BOB]
+      })
+    ).rejects.toMatchObject({ code: 403 });
+    await settle();
+    expect(pod.activities.size).toBe(0);
+    expect(pod.effects).toEqual([]);
+  });
+
+  test("the owner's posts with a context of their own are unchanged", async () => {
+    const posted = await pod.post(ALICE, {
+      '@context': [
+        AS_URL,
+        { toot: 'http://joinmastodon.org/ns#', sensitive: 'as:sensitive' },
+        aliased('by', 'as:actor')
+      ],
+      type: 'Like',
+      by: ALICE,
+      actor: [],
+      sensitive: false,
+      // Not stored by SemApps, so not read as JSON-LD here either (its contexts may not be at hand).
+      capability: { '@context': 'https://contexts.example/credentials', type: 'VerifiablePresentation' },
+      object: `${BOB}/data/notes/1`,
+      to: [BOB]
+    });
+    await settle(() => pod.delivered.length > 0);
+    expect(posted.actor).toBe(ALICE);
+    expect(pod.delivered).toEqual([{ recipient: BOB, actor: ALICE }]);
+  });
+
+  test('an activity whose context cannot be read is refused before anything is stored', async () => {
+    await expect(
+      pod.post(ALICE, { '@context': 'https://contexts.example/unreachable', type: 'Like', object: RITA, to: [BOB] })
+    ).rejects.toMatchObject({ code: 400 });
+    expect(pod.activities.size).toBe(0);
+    expect(pod.effects).toEqual([]);
+  });
+
+  test('without the check (off switch), the aliased actor is run and delivered as Carol', async () => {
+    await withBindingOff(async () => {
+      await pod.post(ALICE, {
+        '@context': [AS_URL, aliased('by', 'as:actor')],
+        type: 'Like',
+        actor: [],
+        by: CAROL,
+        object: `${BOB}/data/notes/1`,
+        to: [BOB]
+      });
+      await settle(() => pod.delivered.length > 0);
+    });
+    expect(pod.effects).toEqual(
+      expect.arrayContaining([
+        { boxType: 'outbox', key: 'any', actorUri: CAROL, webId: CAROL, actor: CAROL },
+        { boxType: 'inbox', key: 'any', actorUri: BOB, webId: BOB, actor: CAROL }
+      ])
+    );
   });
 });
 

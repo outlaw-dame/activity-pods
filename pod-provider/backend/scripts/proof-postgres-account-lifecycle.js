@@ -57,6 +57,14 @@ async function main(){
     await pool.query(fs.readFileSync(path.resolve(__dirname,'../sql/paper-account-postgres-candidate-v1.sql'),'utf8'));
     await pool.query(fs.readFileSync(path.resolve(__dirname,'../sql/paper-account-postgres-candidate-v2-signup-ledger.sql'),'utf8'));
     await pool.query(fs.readFileSync(path.resolve(__dirname,'../sql/paper-account-postgres-candidate-v3-evidence-seal.sql'),'utf8'));
+    // Direct SQL, bypassing the adapter: a bound (even ready) account must
+    // not exist without its mandatory ActivityPub actor.
+    await assert.rejects(pool.query(
+      'INSERT INTO paper_account_candidate.accounts (account_id,provider_id,username_key,webid,'+
+      'activitypub_actor_uri,atproto_did,atproto_handle,atproto_pds_url,atproto_repo_initialized,state) '+
+      "VALUES ($1,$2,'noactor',$3,NULL,$4,'noactor.paper.example','https://pds.paper.example',true,'ready')",
+      [id(),provider,web('noactor'),'did:plc:'+'n'.repeat(24)]),
+    error=>error.code==='23514','SQL accepted a bound account with a NULL ActivityPub actor');
     const locked=createCandidate({pool});
     await rejected(locked.reserve({providerId:provider,accountId:id(),username:'blocked'}),'ACCOUNT_CANDIDATE_NOT_RELEASED');
 

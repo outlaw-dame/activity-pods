@@ -1,7 +1,6 @@
 const crypto = require('crypto');
 const { MIME_TYPES } = require('@semapps/mime-types');
-const { KEY_TYPES } = require('@semapps/crypto/constants');
-const { KeysService } = require('@semapps/crypto');
+const { KEY_TYPES, KeysService } = require('@semapps/crypto');
 
 const ATPROTO_KEY_TYPE = 'urn:secp256k1-key';
 const VERIFICATION_METHOD_TYPE = 'https://w3id.org/security#VerificationMethod';

@@ -3,7 +3,7 @@
 /**
  * True when a collection URI can be a SemApps followers collection.
  *
- * SemApps 1.1.4 creates every local followers collection through
+ * SemApps (1.1.4 through 1.3.6) creates every local followers collection through
  * activitypub.collections-registry.createAndAttachCollection with
  * followersCollectionOptions.path '/followers', i.e. urlJoin(actorUri, '/followers'),
  * and that is the only writer of the as:followers link that

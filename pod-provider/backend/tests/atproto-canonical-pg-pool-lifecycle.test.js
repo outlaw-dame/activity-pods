@@ -16,7 +16,9 @@ const restrictedRole = {
   schema_create:false,identity_read:true,consent_read:true,
   identity_insert:false,identity_update:false,identity_delete:false,
   identity_truncate:false,consent_insert:false,consent_update:false,
-  consent_delete:false,consent_truncate:false,revoke_execute:true
+  consent_delete:false,consent_truncate:false,revoke_execute:true,
+  identity_column_insert:false,identity_column_update:false,
+  consent_column_insert:false,consent_column_update:false
 };
 
 const keys = [
@@ -82,7 +84,12 @@ test('role validation rejects privileged importer or schema-owner credentials',a
     {rolsuper:true},{identity_insert:true},{identity_update:true},
     {identity_delete:true},{identity_truncate:true},{consent_update:true},
     {schema_create:true},{importer_member:true},{owner_member:true},
-    {revoke_execute:false},{identity_read:false}
+    {revoke_execute:false},{identity_read:false},
+    // Column-only write grants are invisible to has_table_privilege.
+    {consent_column_update:true},{consent_column_insert:true},
+    {identity_column_update:true},{identity_column_insert:true},
+    // A row from an older query shape (column checks missing) is unsafe.
+    {consent_column_update:undefined}
   ]){
     await expect(assertRestrictedPgAuthorityLogin({
       query:async()=>({rowCount:1,rows:[{...restrictedRole,...violation}]})
@@ -91,6 +98,13 @@ test('role validation rejects privileged importer or schema-owner credentials',a
   await expect(assertRestrictedPgAuthorityLogin({
     query:async()=>({rowCount:1,rows:[restrictedRole]})
   })).resolves.toBe(true);
+  let sql='';
+  await assertRestrictedPgAuthorityLogin({
+    query:async text=>{ sql=text; return {rowCount:1,rows:[restrictedRole]}; }
+  });
+  for(const table of ['identities','consents'])for(const op of ['INSERT','UPDATE']){
+    expect(sql).toContain("has_any_column_privilege(current_user,'paper_atproto_authority."+table+"','"+op+"')");
+  }
 });
 test('disposable authority cannot connect to an arbitrary host',async()=>{
   process.env.APODS_ATPROTO_AUTHORITY_PG_URL='postgres://role:secret@remote.example.test/production';

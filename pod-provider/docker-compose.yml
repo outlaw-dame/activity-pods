@@ -28,8 +28,30 @@ services:
   fuseki:
     image: semapps/jena-fuseki-webacl
     container_name: fuseki
+    # Rewrites shiro.ini on every start: no anonymous /$/status (it lists every
+    # Pod username), and a missing or weak admin password stops the container
+    # instead of being generated and logged. See docs/pod-sparql-access-control.md.
+    # It then runs FUSEKI_IMAGE_ENTRYPOINT (below), which compacts grown TDB2 Pod datasets while
+    # Fuseki is still stopped (docker/fuseki/compact-on-start.sh) before the image's own entrypoint.
+    # TDB2 never reuses blocks, so each small write grows a Pod by ~180 KB until compaction; Fuseki
+    # 3.17 can only free the old data when its JVM is not running.
+    entrypoint: ['/bin/sh', '/opt/apods/hardened-entrypoint.sh']
+    # 32 KB response buffer (fuseki/jetty-small-output-buffer.xml). Fuseki 3.17's default allocates a fresh
+    # 5 MB off-heap buffer for every SELECT/ASK response, freed only by a garbage collection (measured:
+    # ~300 MB left after 10,000 queries, 47 full GCs; with 32 KB: 7 MB, no full GCs, 33% faster).
+    command: ['/jena-fuseki/fuseki-server', '--jetty-config=/fuseki-jetty/jetty-small-output-buffer.xml']
     volumes:
       - ./data/fuseki:/fuseki:z
+      - ./docker/fuseki/hardened-entrypoint.sh:/opt/apods/hardened-entrypoint.sh:ro
+      - ./docker/fuseki:/fuseki-maintenance:ro,z
+      - ./fuseki/jetty-small-output-buffer.xml:/fuseki-jetty/jetty-small-output-buffer.xml:ro,z
+    # Every Pod dataset keeps 43 files open while Fuseki runs, and Fuseki opens all of them at start
+    # (measured). Without an explicit limit the host's Docker default applies (as low as 1,024 soft on
+    # containerd 2.x); a 20,000 limit stopped Fuseki at about 465 Pods. 1,048,576 covers ~24,000 Pods.
+    ulimits:
+      nofile:
+        soft: ${FUSEKI_NOFILE:-1048576}
+        hard: ${FUSEKI_NOFILE:-1048576}
     # Expose only on the local Docker host. Other services reach Fuseki via
     # the internal compose network; none should publish admin SPARQL publicly.
     ports:
@@ -37,10 +59,19 @@ services:
     expose:
       - '3030'
     environment:
+      # At least 16 characters of A-Z a-z 0-9 . _ ~ + / = - (e.g. openssl rand -base64 32).
       ADMIN_PASSWORD: ${SEMAPPS_JENA_PASSWORD:?Set a unique Fuseki admin password in deployment secrets}
       # Preserve the image's documented 1200 MiB default while allowing
       # operators to tune from observed JVM + host page-cache pressure.
       JVM_ARGS: '${FUSEKI_JVM_ARGS:--Xmx1200M}'
+      # The hardened entrypoint hands over to the compaction wrapper, which runs the image's entrypoint.
+      FUSEKI_IMAGE_ENTRYPOINT: /fuseki-maintenance/entrypoint-with-compaction.sh
+      # Compaction at start: on by default; set FUSEKI_COMPACT_ON_START=false to turn it off.
+      FUSEKI_COMPACT_ON_START: '${FUSEKI_COMPACT_ON_START:-true}'
+      # Only databases whose current data is at least this many MB (a fresh Pod is under 1 MB).
+      FUSEKI_COMPACT_MIN_MB: '${FUSEKI_COMPACT_MIN_MB:-8}'
+      # Bounds start-up time: at most this many databases per start, largest first (0 = all).
+      FUSEKI_COMPACT_MAX_DATABASES: '${FUSEKI_COMPACT_MAX_DATABASES:-0}'
     healthcheck:
       # BusyBox wget is available in the image's Alpine base. Fuseki's /$/ping
       # endpoint is intentionally low-cost and anonymously readable in the
@@ -50,7 +81,8 @@ services:
       interval: 15s
       timeout: 5s
       retries: 4
-      start_period: 30s
+      # Long enough for compaction at start (about 0.15 s per grown Pod, measured) before checks count.
+      start_period: 10m
 
   mailcatcher:
     image: dockage/mailcatcher

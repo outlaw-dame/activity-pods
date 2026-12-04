@@ -1,164 +1,213 @@
 'use strict';
 
+// In distributed Moleculer mode the JSON-LD context chain (ontologies.list ->
+// jsonld.context.get/getLocal/parse -> jsonld.document-loader -> jsonld.parser)
+// must resolve on the local node, because each node holds its own ontology
+// registry. Outside distributed mode the upstream ctx.call/broker.call paths
+// are kept unchanged.
+// Still needed in @semapps/jsonld 1.3.6: all four call sites still go through
+// the broker. Runs after patch-semapps-jsonld-distributed-context-cache.js,
+// which edits the `cache:` line of the same two context action files.
 const fs = require('fs');
-const path = require('path');
+const {
+  SEMAPPS_VERSION,
+  assertModuleSyntax,
+  countOccurrences,
+  locatePinnedFile,
+  writeIfChanged
+} = require('./lib/semapps-dist-patch');
 
+const LABEL = '[ADSP-P2]';
 const EXPECTED_PACKAGE = '@semapps/jsonld';
-const EXPECTED_VERSION = '1.1.4';
+const EXPECTED_VERSION = SEMAPPS_VERSION;
 const PATCH_MARKER = 'ADSP-P2_DISTRIBUTED_JSONLD_LOCALITY';
 
-function findPackageRoot() {
-  let current = path.dirname(require.resolve(EXPECTED_PACKAGE));
-  while (current !== path.dirname(current)) {
-    const packageJsonPath = path.join(current, 'package.json');
-    if (fs.existsSync(packageJsonPath)) {
-      const packageJson = JSON.parse(fs.readFileSync(packageJsonPath, 'utf8'));
-      if (packageJson.name === EXPECTED_PACKAGE) return current;
-    }
-    current = path.dirname(current);
-  }
-  throw new Error(`[ADSP-P2] Could not locate ${EXPECTED_PACKAGE} package root`);
-}
+const ONTOLOGIES_LIST_NEEDLE = "await ctx.call('ontologies.list')";
+const ONTOLOGIES_LIST_REPLACEMENT = `process.env.SEMAPPS_MOLECULER_MODE === 'distributed'
+            ? await (() => {
+                const service = this.broker.getLocalService('ontologies');
+                if (!service?.actions?.list)
+                    throw new Error('[ADSP-P2] Local ontologies.list is not ready');
+                return service.actions.list({}, { parentCtx: ctx });
+            })()
+            : await ctx.call('ontologies.list')`;
 
-function replaceExactly(source, needle, replacement, label, expectedCount = 1) {
-  let count = 0;
-  let offset = 0;
-  while (true) {
-    const index = source.indexOf(needle, offset);
-    if (index === -1) break;
-    count += 1;
-    offset = index + needle.length;
-  }
-  if (count !== expectedCount) {
-    throw new Error(`[ADSP-P2] Expected exactly ${expectedCount} ${label} occurrence(s), found ${count}`);
-  }
-  return source.split(needle).join(replacement);
-}
+const CONTEXT_PARSE_NEEDLE = `        context = await ctx.call('jsonld.context.parse', {
+            context: [...context, prefixes]
+        });`;
+const CONTEXT_PARSE_REPLACEMENT = `        context = process.env.SEMAPPS_MOLECULER_MODE === 'distributed'
+            ? await this.actions.parse({ context: [...context, prefixes] }, { parentCtx: ctx })
+            : await ctx.call('jsonld.context.parse', {
+                context: [...context, prefixes]
+            });`;
 
-function alreadyPatched(source, requiredFragments = []) {
-  return source.includes(PATCH_MARKER) || requiredFragments.every(fragment => source.includes(fragment));
-}
+const PARSER_LOADER_NEEDLE = "this.broker.call('jsonld.document-loader.loadWithCache', { url, options })";
+const PARSER_LOADER_REPLACEMENT = `process.env.SEMAPPS_MOLECULER_MODE === 'distributed'
+            ? (() => {
+                const service = this.broker.getLocalService('jsonld.document-loader');
+                if (!service?.actions?.loadWithCache)
+                    throw new Error('[ADSP-P2] Local jsonld.document-loader is not ready');
+                return service.actions.loadWithCache({ url, options });
+            })()
+            : this.broker.call('jsonld.document-loader.loadWithCache', { url, options })`;
 
-function addPatchMarker(source, schemaNeedle) {
-  if (source.includes(PATCH_MARKER)) return source;
-  if (schemaNeedle && source.includes(schemaNeedle)) {
-    return source.replace(schemaNeedle, `${schemaNeedle}\n  // ${PATCH_MARKER}`);
-  }
-  return `// ${PATCH_MARKER}\n${source}`;
-}
+const PARSER_STREAMING_NEEDLE =
+  "this.broker.call('jsonld.document-loader.loadWithCache', { url }).then(context => context.document)";
+const PARSER_STREAMING_REPLACEMENT = `process.env.SEMAPPS_MOLECULER_MODE === 'distributed'
+                    ? (() => {
+                        const service = this.broker.getLocalService('jsonld.document-loader');
+                        if (!service?.actions?.loadWithCache)
+                            throw new Error('[ADSP-P2] Local jsonld.document-loader is not ready');
+                        return service.actions.loadWithCache({ url }).then(context => context.document);
+                    })()
+                    : this.broker.call('jsonld.document-loader.loadWithCache', { url }).then(context => context.document)`;
 
-function patchContextGet(source) {
-  const patchedFragments = [
-    "process.env.SEMAPPS_MOLECULER_MODE === 'distributed'",
-    "getLocalService('ontologies')",
-    "service.actions.list({}, { parentCtx: ctx })",
-    "await ctx.call('ontologies.list')"
-  ];
-  if (alreadyPatched(source, patchedFragments)) return { source, changed: false };
-  if (!source.includes("ctx.call('ontologies.list')") || !source.includes('this.actions.getLocal')) {
-    throw new Error('[ADSP-P2] jsonld.context.get no longer matches the pinned SemApps contract');
+// 1.3.6 compiles the single-statement `if` onto two lines (expandPredicate + expandTypes).
+const PARSER_CONTEXT_NEEDLE = `if (!context)
+                    context = await ctx.call('jsonld.context.get');`;
+const PARSER_CONTEXT_REPLACEMENT = `if (!context) {
+                    if (process.env.SEMAPPS_MOLECULER_MODE === 'distributed') {
+                        const service = this.broker.getLocalService('jsonld.context');
+                        if (!service?.actions?.get)
+                            throw new Error('[ADSP-P2] Local jsonld.context is not ready');
+                        context = await service.actions.get({}, { parentCtx: ctx });
+                    }
+                    else {
+                        context = await ctx.call('jsonld.context.get');
+                    }
+                }`;
+
+const LOADER_LOCAL_CONTEXT_NEEDLE = "document: await ctx.call('jsonld.context.getLocal')";
+const LOADER_LOCAL_CONTEXT_REPLACEMENT = `document: process.env.SEMAPPS_MOLECULER_MODE === 'distributed'
+                            ? await (() => {
+                                const service = this.broker.getLocalService('jsonld.context');
+                                if (!service?.actions?.getLocal)
+                                    throw new Error('[ADSP-P2] Local jsonld.context is not ready');
+                                return service.actions.getLocal({}, { parentCtx: ctx });
+                            })()
+                            : await ctx.call('jsonld.context.getLocal')`;
+
+const ARTIFACTS = {
+  contextGet: {
+    name: 'jsonld.context.get',
+    relativePath: 'services/context/actions/get.js',
+    schemaNeedle: 'const Schema = {',
+    signatures: ['this.actions.getLocal', 'export default Schema;'],
+    edits: [{ name: 'ontologies.list', needle: ONTOLOGIES_LIST_NEEDLE, replacement: ONTOLOGIES_LIST_REPLACEMENT, count: 1 }]
+  },
+  contextGetLocal: {
+    name: 'jsonld.context.getLocal',
+    relativePath: 'services/context/actions/getLocal.js',
+    schemaNeedle: 'const Schema = {',
+    signatures: ['Object.fromEntries', 'export default Schema;'],
+    edits: [
+      { name: 'ontologies.list', needle: ONTOLOGIES_LIST_NEEDLE, replacement: ONTOLOGIES_LIST_REPLACEMENT, count: 1 },
+      { name: 'parse', needle: CONTEXT_PARSE_NEEDLE, replacement: CONTEXT_PARSE_REPLACEMENT, count: 1 }
+    ]
+  },
+  parser: {
+    name: 'jsonld.parser',
+    relativePath: 'services/parser/index.js',
+    schemaNeedle: 'const JsonldParserSchema = {',
+    signatures: ["name: 'jsonld.parser'", 'export default JsonldParserSchema;'],
+    edits: [
+      { name: 'document loader', needle: PARSER_LOADER_NEEDLE, replacement: PARSER_LOADER_REPLACEMENT, count: 1 },
+      {
+        name: 'streaming document loader',
+        needle: PARSER_STREAMING_NEEDLE,
+        replacement: PARSER_STREAMING_REPLACEMENT,
+        count: 1
+      },
+      { name: 'context lookup', needle: PARSER_CONTEXT_NEEDLE, replacement: PARSER_CONTEXT_REPLACEMENT, count: 2 }
+    ]
+  },
+  documentLoader: {
+    name: 'jsonld.document-loader',
+    relativePath: 'services/document-loader/index.js',
+    schemaNeedle: 'const JsonldDocumentLoaderSchema = {',
+    signatures: ['url === this.settings.localContextUri', 'export default JsonldDocumentLoaderSchema;'],
+    edits: [
+      {
+        name: 'local context',
+        needle: LOADER_LOCAL_CONTEXT_NEEDLE,
+        replacement: LOADER_LOCAL_CONTEXT_REPLACEMENT,
+        count: 1
+      }
+    ]
   }
-  const replacement = `process.env.SEMAPPS_MOLECULER_MODE === 'distributed'\n      ? await (() => {\n          const service = this.broker.getLocalService('ontologies');\n          if (!service?.actions?.list) throw new Error('[ADSP-P2] Local ontologies.list is not ready');\n          return service.actions.list({}, { parentCtx: ctx });\n        })()\n      : await ctx.call('ontologies.list')`;
-  let patched = replaceExactly(
-    source,
-    "await ctx.call('ontologies.list')",
-    replacement,
-    'jsonld.context.get ontologies.list'
+};
+
+function editState(source, edit, artifactName) {
+  const rewritten = countOccurrences(source, edit.replacement);
+  const needles = countOccurrences(source, edit.needle);
+  const needlesInsideRewrite = edit.replacement.includes(edit.needle) ? countOccurrences(edit.replacement, edit.needle) : 0;
+  if (rewritten === 0 && needles === edit.count) return 'pristine';
+  if (rewritten === edit.count && needles === edit.count * needlesInsideRewrite) return 'patched';
+  throw new Error(
+    `${LABEL} ${artifactName} ${edit.name} anchor drifted (expected ${edit.count}, found ${needles} pinned and ${rewritten} rewritten); refusing patch`
   );
-  patched = addPatchMarker(patched, 'const Schema = {');
+}
+
+function patchArtifact(source, artifact) {
+  if (!artifact.signatures.every(signature => source.includes(signature))) {
+    throw new Error(`${LABEL} ${artifact.name} no longer matches the pinned SemApps contract`);
+  }
+  const states = artifact.edits.map(edit => editState(source, edit, artifact.name));
+  const markers = countOccurrences(source, PATCH_MARKER);
+
+  if (states.every(state => state === 'patched')) {
+    // Markerless but fully rewritten artifacts are accepted as already patched.
+    if (markers > 1) throw new Error(`${LABEL} ${artifact.name} carries the patch marker ${markers} times`);
+    return { source, changed: false };
+  }
+  if (!states.every(state => state === 'pristine')) {
+    throw new Error(`${LABEL} ${artifact.name} is partially patched; refusing patch`);
+  }
+  if (markers !== 0) {
+    throw new Error(`${LABEL} ${artifact.name} carries the patch marker without the distributed rewrite`);
+  }
+  if (countOccurrences(source, artifact.schemaNeedle) !== 1) {
+    throw new Error(`${LABEL} ${artifact.name} expected exactly one ${artifact.schemaNeedle} declaration`);
+  }
+
+  let patched = source;
+  for (const edit of artifact.edits) {
+    patched = patched.split(edit.needle).join(edit.replacement);
+  }
+  patched = patched.replace(artifact.schemaNeedle, () => `${artifact.schemaNeedle}\n    // ${PATCH_MARKER}`);
   return { source: patched, changed: true };
 }
 
-function patchContextGetLocal(source) {
-  const patchedFragments = [
-    "process.env.SEMAPPS_MOLECULER_MODE === 'distributed'",
-    "getLocalService('ontologies')",
-    "service.actions.list({}, { parentCtx: ctx })",
-    'this.actions.parse({ context: [...context, prefixes] }, { parentCtx: ctx })',
-    "ctx.call('jsonld.context.parse'"
-  ];
-  if (alreadyPatched(source, patchedFragments)) return { source, changed: false };
-  if (!source.includes("ctx.call('ontologies.list')") || !source.includes("ctx.call('jsonld.context.parse'")) {
-    throw new Error('[ADSP-P2] jsonld.context.getLocal no longer matches the pinned SemApps contract');
-  }
-  const ontologyReplacement = `process.env.SEMAPPS_MOLECULER_MODE === 'distributed'\n      ? await (() => {\n          const service = this.broker.getLocalService('ontologies');\n          if (!service?.actions?.list) throw new Error('[ADSP-P2] Local ontologies.list is not ready');\n          return service.actions.list({}, { parentCtx: ctx });\n        })()\n      : await ctx.call('ontologies.list')`;
-  let patched = replaceExactly(
-    source,
-    "await ctx.call('ontologies.list')",
-    ontologyReplacement,
-    'jsonld.context.getLocal ontologies.list'
-  );
-  const parseNeedle = "context = await ctx.call('jsonld.context.parse', {\n      context: [...context, prefixes]\n    });";
-  const parseReplacement = `context = process.env.SEMAPPS_MOLECULER_MODE === 'distributed'\n      ? await this.actions.parse({ context: [...context, prefixes] }, { parentCtx: ctx })\n      : await ctx.call('jsonld.context.parse', {\n          context: [...context, prefixes]\n        });`;
-  patched = replaceExactly(patched, parseNeedle, parseReplacement, 'jsonld.context.getLocal parse');
-  patched = addPatchMarker(patched, 'const Schema = {');
-  return { source: patched, changed: true };
-}
-
-function patchParser(source) {
-  const patchedFragments = [
-    "getLocalService('jsonld.document-loader')",
-    "getLocalService('jsonld.context')",
-    "this.broker.call('jsonld.document-loader.loadWithCache'",
-    "ctx.call('jsonld.context.get')"
-  ];
-  if (alreadyPatched(source, patchedFragments)) return { source, changed: false };
-  const loaderNeedle = "this.broker.call('jsonld.document-loader.loadWithCache', { url, options })";
-  const streamingNeedle = "this.broker.call('jsonld.document-loader.loadWithCache', { url }).then(context => context.document)";
-  const contextNeedle = "if (!context) context = await ctx.call('jsonld.context.get');";
-  if (!source.includes(loaderNeedle) || !source.includes(streamingNeedle) || !source.includes(contextNeedle)) {
-    throw new Error('[ADSP-P2] jsonld.parser no longer matches the pinned SemApps contract');
-  }
-  const loaderReplacement = `process.env.SEMAPPS_MOLECULER_MODE === 'distributed'\n        ? (() => {\n            const service = this.broker.getLocalService('jsonld.document-loader');\n            if (!service?.actions?.loadWithCache) throw new Error('[ADSP-P2] Local jsonld.document-loader is not ready');\n            return service.actions.loadWithCache({ url, options });\n          })()\n        : this.broker.call('jsonld.document-loader.loadWithCache', { url, options })`;
-  const streamingReplacement = `process.env.SEMAPPS_MOLECULER_MODE === 'distributed'\n          ? (() => {\n              const service = this.broker.getLocalService('jsonld.document-loader');\n              if (!service?.actions?.loadWithCache) throw new Error('[ADSP-P2] Local jsonld.document-loader is not ready');\n              return service.actions.loadWithCache({ url }).then(context => context.document);\n            })()\n          : this.broker.call('jsonld.document-loader.loadWithCache', { url }).then(context => context.document)`;
-  const contextReplacement = `if (!context) {\n          if (process.env.SEMAPPS_MOLECULER_MODE === 'distributed') {\n            const service = this.broker.getLocalService('jsonld.context');\n            if (!service?.actions?.get) throw new Error('[ADSP-P2] Local jsonld.context is not ready');\n            context = await service.actions.get({}, { parentCtx: ctx });\n          } else {\n            context = await ctx.call('jsonld.context.get');\n          }\n        }`;
-  let patched = replaceExactly(source, loaderNeedle, loaderReplacement, 'jsonld.parser document loader');
-  patched = replaceExactly(patched, streamingNeedle, streamingReplacement, 'jsonld.parser streaming document loader');
-  patched = replaceExactly(patched, contextNeedle, contextReplacement, 'jsonld.parser context lookup', 2);
-  patched = addPatchMarker(patched, 'const JsonldParserSchema = {');
-  return { source: patched, changed: true };
-}
-
-function patchDocumentLoader(source) {
-  const patchedFragments = [
-    "getLocalService('jsonld.context')",
-    'service.actions.getLocal({}, { parentCtx: ctx })',
-    "ctx.call('jsonld.context.getLocal')"
-  ];
-  if (alreadyPatched(source, patchedFragments)) return { source, changed: false };
-  const needle = "document: await ctx.call('jsonld.context.getLocal')";
-  if (!source.includes(needle) || !source.includes('url === this.settings.localContextUri')) {
-    throw new Error('[ADSP-P2] jsonld.document-loader no longer matches the pinned SemApps contract');
-  }
-  const replacement = `document: process.env.SEMAPPS_MOLECULER_MODE === 'distributed'\n              ? await (() => {\n                  const service = this.broker.getLocalService('jsonld.context');\n                  if (!service?.actions?.getLocal) throw new Error('[ADSP-P2] Local jsonld.context is not ready');\n                  return service.actions.getLocal({}, { parentCtx: ctx });\n                })()\n              : await ctx.call('jsonld.context.getLocal')`;
-  let patched = replaceExactly(source, needle, replacement, 'jsonld.document-loader local context');
-  patched = addPatchMarker(patched, 'const JsonldDocumentLoaderSchema = {');
-  return { source: patched, changed: true };
-}
+const patchContextGet = source => patchArtifact(source, ARTIFACTS.contextGet);
+const patchContextGetLocal = source => patchArtifact(source, ARTIFACTS.contextGetLocal);
+const patchParser = source => patchArtifact(source, ARTIFACTS.parser);
+const patchDocumentLoader = source => patchArtifact(source, ARTIFACTS.documentLoader);
 
 const TARGETS = [
-  ['services/context/actions/get.js', patchContextGet, 'jsonld.context.get'],
-  ['services/context/actions/getLocal.js', patchContextGetLocal, 'jsonld.context.getLocal'],
-  ['services/parser/index.js', patchParser, 'jsonld.parser'],
-  ['services/document-loader/index.js', patchDocumentLoader, 'jsonld.document-loader']
+  [ARTIFACTS.contextGet, patchContextGet],
+  [ARTIFACTS.contextGetLocal, patchContextGetLocal],
+  [ARTIFACTS.parser, patchParser],
+  [ARTIFACTS.documentLoader, patchDocumentLoader]
 ];
 
 function applyPatch() {
-  const packageRoot = findPackageRoot();
-  const packageJson = JSON.parse(fs.readFileSync(path.join(packageRoot, 'package.json'), 'utf8'));
-  if (packageJson.version !== EXPECTED_VERSION) {
-    throw new Error(`[ADSP-P2] Refusing to patch ${EXPECTED_PACKAGE}@${packageJson.version}; expected exactly ${EXPECTED_VERSION}`);
-  }
-  const results = TARGETS.map(([relativePath, patcher, name]) => {
-    const file = path.join(packageRoot, relativePath);
-    if (!fs.existsSync(file)) throw new Error(`[ADSP-P2] Missing pinned ${name} artifact at ${relativePath}`);
+  // Check every file before writing any, so a drifted file never leaves the package half patched.
+  const planned = TARGETS.map(([artifact, patcher]) => {
+    const { file } = locatePinnedFile(EXPECTED_PACKAGE, artifact.relativePath, { label: LABEL });
     const original = fs.readFileSync(file, 'utf8');
     const result = patcher(original);
-    if (result.changed) fs.writeFileSync(file, result.source, 'utf8');
-    return { name, file, changed: result.changed };
+    assertModuleSyntax(result.source, `${LABEL} ${artifact.name}`);
+    return { artifact, file, original, result };
   });
-  process.stdout.write(`[ADSP-P2] Distributed JSON-LD semantic locality verified for ${results.length} pinned artifact(s); patched ${results.filter(r => r.changed).length}\n`);
-  return { packageRoot, results };
+  const results = planned.map(({ artifact, file, original, result }) => {
+    writeIfChanged(file, original, result.source);
+    return { name: artifact.name, file, changed: result.changed };
+  });
+  const changed = results.filter(r => r.changed).length;
+  process.stdout.write(
+    `${LABEL} Distributed JSON-LD semantic locality ${changed ? 'patched' : 'verified'} for ${results.length} pinned artifact(s); patched ${changed}\n`
+  );
+  return { results };
 }
 
 if (require.main === module) applyPatch();
@@ -167,9 +216,8 @@ module.exports = {
   EXPECTED_PACKAGE,
   EXPECTED_VERSION,
   PATCH_MARKER,
-  replaceExactly,
-  alreadyPatched,
-  addPatchMarker,
+  ARTIFACTS,
+  patchArtifact,
   patchContextGet,
   patchContextGetLocal,
   patchParser,

@@ -84,7 +84,7 @@ async function main() {
     subject + ' a <' + ns + 'CollectiveReservationV1> ; ' +
     '<' + ns + 'collectiveOwner> ' + JSON.stringify(owner) + ' ; ' +
     '<' + ns + 'collectiveApp> ' + JSON.stringify(app) + ' . }');
-  await request('update', rdf.initializeQuery({ groupId, owner, app }));
+  await request('update', rdf.initializeQuery({ groupId, owner, app, consentRevision: 1 }));
   const batchSize = 250;
   const started = performance.now();
   for (let start = 0; start < count; start += batchSize) {
@@ -248,7 +248,7 @@ async function main() {
   assert.deepEqual(await readDelta(), { epoch: 1, count: 0 });
   const mutation = (member, status, expectedEpoch) => rdf.mutateQuery({
     groupId, owner, app, member, role: 'member', status,
-    expectedEpoch, receipt: crypto.randomUUID(), indexDelta: true
+    expectedEpoch, receipt: crypto.randomUUID(), indexDelta: true, consentRevision: 1
   });
   await request('update', mutation(actor(0), 'banned', 1));
   assert.deepEqual(await readDelta(), { epoch: 2, count: 1 });

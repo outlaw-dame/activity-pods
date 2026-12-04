@@ -33,6 +33,8 @@ services:
       SEMAPPS_APDM_FANOUT_CALL_PATH_PROFILE_VARIANT: '${APDM_FANOUT_VARIANT:-}'
 
       # Candidate reductions; the workflow sets each explicitly per variant (baseline = all off).
+      # APDM_SKIP_NOOP is accepted but has no effect since SemApps 1.3.6: upstream (26e03a34) now does the
+      # one targeted blank-node delete our remote-store patch used to add, so every variant gets it.
       APDM_REMOTE_STORE_SKIP_NOOP_CLEANUP: '${APDM_SKIP_NOOP:-false}'
       SEMAPPS_INDEXED_CACHE_CLEAN: '${APDM_INDEXED_CACHE:-false}'
       # Each fix is on by default in the app; variants set every switch explicitly (baseline = all off).

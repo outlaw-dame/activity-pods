@@ -227,6 +227,44 @@ test('unrelated application does not touch the repository consent dataset', asyn
   assert.equal(calls.length, 0);
 });
 
+test('unrelated http, fragment and query apps keep their SAI path while the fence is on', async () => {
+  env(true);
+  const { ctx, calls } = setup();
+  for (const other of [
+    'http://localhost:3000/clients/dev-app',
+    'https://other.example.org/app#this',
+    'https://other.example.org/app?client=1'
+  ]) {
+    for (const [kind, ownerKey] of [['access-grants', 'interop:grantedBy'], ['data-authorizations', 'interop:dataOwner']]) {
+      for (const holder of [owner, 'http://localhost:3000/alice', 'https://paper.example.org/alice#me']) {
+        for (const operation of ['post', 'delete']) {
+          const unrelated = { [ownerKey]: holder, 'interop:grantee': other };
+          assert.equal((await native.beforeSaiMutation(ctx, kind, unrelated, operation)).checked, false);
+        }
+      }
+    }
+  }
+  assert.equal(calls.length, 0);
+  // The managed-repository identity rules still apply to approved apps.
+  await assert.rejects(
+    native.beforeSaiMutation(ctx, 'access-grants', {
+      'interop:grantedBy': 'http://paper.example.org/alice', 'interop:grantee': app
+    }, 'post')
+  );
+  await assert.rejects(
+    native.beforeSaiMutation(ctx, 'access-grants', {
+      'interop:grantedBy': owner + '#me', 'interop:grantee': app
+    }, 'post'),
+    e => e.type === 'ATPROTO_SAI_FENCE_IDENTITY_INVALID'
+  );
+  // A grantee that cannot be classified still fails closed.
+  await assert.rejects(
+    native.beforeSaiMutation(ctx, 'access-grants', { 'interop:grantedBy': owner }, 'post'),
+    e => e.type === 'ATPROTO_SAI_FENCE_IDENTITY_INVALID'
+  );
+  assert.equal(calls.length, 0);
+});
+
 test('native grant mutation first durably blocks the exact per-user consent revision', async () => {
   env(true);
   const { ctx, calls, current } = setup();

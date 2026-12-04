@@ -114,7 +114,7 @@ describe('APDM Phase 10 real measurement workflow contract', () => {
   test('shared compose overlay keeps Phase 10 off and exposes the arm only when explicitly supplied', () => {
     const compose = fs.readFileSync(composePath, 'utf8');
     expect(compose).toContain(
-      "APDM_LOCAL_DELIVERY_DATASET_EXIST_MEMO_ENABLED: '${APDM_P10_DATASET_EXIST_MEMO_ENABLED:-false}'"
+      "APDM_LOCAL_DELIVERY_DATASET_EXIST_MEMO_ENABLED: '${APDM_P10_DATASET_EXIST_MEMO_ENABLED:-true}'"
     );
     expect(compose).toContain("APDM_P10_MEASUREMENT_ARM: '${APDM_P10_ARM:-}'");
     expect(compose).toContain("APDM_LOCAL_DELIVERY_CONCURRENCY: '${APDM_P9_CONCURRENCY:-1}'");

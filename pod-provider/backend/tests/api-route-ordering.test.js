@@ -86,7 +86,7 @@ test('alias regeneration keeps signup ahead of the Pod catch-all', () => {
     const gateway = broker.createService(require('../services/api'));
     gateway.addRoute({ name: 'signup-enrollment', path: '/api/signup-enrollment',
       aliases: { 'POST /verify': 'signup-enrollment.verify' } });
-    gateway.addRoute(require('@semapps/ldp/routes/getCatchAllRoute')('/', true));
+    gateway.addRoute(require('@semapps/ldp/dist/routes/getCatchAllRoute.js').default('/', true));
     gateway.optimizeAliasesOrder();
     expect(gateway.resolveAlias('/api/signup-enrollment/verify', 'POST').alias.route.opts.name).toBe('signup-enrollment');
     expect(gateway.resolveAlias('/alice/documents', 'POST').alias.route.opts.name).toBe('ldp');

@@ -1,5 +1,4 @@
-const { ACTIVITY_TYPES, OBJECT_TYPES } = require('@semapps/activitypub');
-const { ACTOR_TYPES } = require('@semapps/activitypub/constants');
+const { ACTIVITY_TYPES, OBJECT_TYPES, ACTOR_TYPES } = require('@semapps/activitypub');
 
 const CONTACT_REQUEST = {
   type: ACTIVITY_TYPES.OFFER,

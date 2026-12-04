@@ -132,6 +132,9 @@ function transition(input) {
       if (!['owner', 'admin'].includes(actorRole)) {
         fail('GROUP_ADMISSION_INSUFFICIENT_ROLE');
       }
+      // The target-role ceiling still applies: the membership writer allows
+      // a banned admin, and an admin must not unban (and so demote) a peer.
+      assertMayModerate(actorRole, role);
       if (state !== 'banned') fail('GROUP_ADMISSION_INVALID_TRANSITION');
       return next('left', 'member');
     default:

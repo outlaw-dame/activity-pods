@@ -150,6 +150,8 @@ def run_one(mode,writers):
     started=time.perf_counter()
     with concurrent.futures.ThreadPoolExecutor(max_workers=writers) as executor:
         work=list(executor.map(lambda group: worker(group,indexed),groups))
+    # Same boundary as proof-collective-tdb2-writer-contention.js: the clock
+    # stops when the mutation workers finish; verification below is untimed.
     wall_ms=(time.perf_counter()-started)*1000
     samples=[x for group in work for x in group]
     with connect() as conn:

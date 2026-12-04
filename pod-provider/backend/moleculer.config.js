@@ -27,6 +27,7 @@ const ApdmDatasetExistGuardCacheMiddleware = require('./middlewares/apdm-dataset
 const AdspActionLocalityMiddleware = require('./middlewares/adsp-action-locality');
 const AdspRootEntryEvidenceMiddleware = require('./middlewares/adsp-root-entry-evidence');
 const AdspLocalOntologyRegistrationMiddleware = require('./middlewares/adsp-local-ontology-registration');
+const ActorBindingMiddleware = require('./middlewares/actor-binding');
 const { createPhase8Tier1Instrumentation } = require('./lib/apdm-phase8-tier1-instrumentation');
 const { createPhase11QueryAttribution } = require('./lib/apdm-phase11-query-attribution');
 const { createFanoutCallPathProfile } = require('./lib/apdm-fanout-call-path-profile');
@@ -158,6 +159,9 @@ function createPodCellMiddlewares() {
 }
 
 const middlewares = fabric.serviceGroup === GROUP_POD_CELL ? createPodCellMiddlewares() : [];
+// Apply on every broker, innermost, so that it sees what SemApps itself will see: an activity is posted, received,
+// stored and signed only for the actor it comes from. Off switch: POD_ACTOR_BINDING_CHECK=false.
+middlewares.unshift(ActorBindingMiddleware());
 // Advertised in node metadata so indexed cachers can detect brokers that write unindexed keys.
 const actionCacheKind =
   fabric.serviceGroup === GROUP_POD_CELL && CONFIG.REDIS_CACHE_URL

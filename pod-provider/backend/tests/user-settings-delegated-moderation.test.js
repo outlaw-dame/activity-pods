@@ -446,7 +446,8 @@ describe('delegated-moderation-api', () => {
         'user-settings-api.update',
         {
           resourceUri: 'https://pod.example/prefs/sensitive-media',
-          data: { value: 'hide' }
+          data: { value: 'hide' },
+          delegatedContainer: 'preferences'
         },
         {
           meta: {
@@ -468,7 +469,8 @@ describe('delegated-moderation-api', () => {
       expect(ctx.call).toHaveBeenCalledWith(
         'user-settings-api.remove',
         {
-          resourceUri: 'https://pod.example/test/resource/123'
+          resourceUri: 'https://pod.example/test/resource/123',
+          delegatedContainer: 'preferences'
         },
         {
           meta: {
@@ -551,7 +553,8 @@ describe('delegated-moderation-api', () => {
         'user-settings-api.update',
         {
           resourceUri: 'https://pod.example/trust/labeler-1',
-          data: { enabled: false, actionMode: 'hide' }
+          data: { enabled: false, actionMode: 'hide' },
+          delegatedContainer: 'trust-sources'
         },
         {
           meta: {
@@ -573,7 +576,8 @@ describe('delegated-moderation-api', () => {
       expect(ctx.call).toHaveBeenCalledWith(
         'user-settings-api.remove',
         {
-          resourceUri: 'https://pod.example/test/resource/123'
+          resourceUri: 'https://pod.example/test/resource/123',
+          delegatedContainer: 'trust-sources'
         },
         {
           meta: {
@@ -735,7 +739,8 @@ describe('delegated-moderation-api', () => {
         'user-settings-api.update',
         {
           resourceUri: 'https://pod.example/filter/spam-keywords',
-          data: { keywords: ['spam', 'scam', 'phishing'] }
+          data: { keywords: ['spam', 'scam', 'phishing'] },
+          delegatedContainer: 'filters'
         },
         {
           meta: {
@@ -757,7 +762,8 @@ describe('delegated-moderation-api', () => {
       expect(ctx.call).toHaveBeenCalledWith(
         'user-settings-api.remove',
         {
-          resourceUri: 'https://pod.example/test/resource/123'
+          resourceUri: 'https://pod.example/test/resource/123',
+          delegatedContainer: 'filters'
         },
         {
           meta: {
@@ -884,7 +890,8 @@ describe('delegated-moderation-api', () => {
       expect(ctx.call).toHaveBeenCalledWith(
         'user-settings-api.remove',
         {
-          resourceUri: 'https://pod.example/prefs/from-query'
+          resourceUri: 'https://pod.example/prefs/from-query',
+          delegatedContainer: 'preferences'
         },
         expect.any(Object)
       );

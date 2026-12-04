@@ -13,6 +13,12 @@
  *   node railway.mjs logs (--deployment <id> | --service <id> --environment <id>)
  *                         [--filter text] [--limit n] [--out file.json]
  *     With --service, reads the service's latest deployment in that environment.
+ *   node railway.mjs ensure-secrets --environment <id> --names NAME:hex,NAME:hex
+ *     Creates each listed environment-wide (shared) variable that is missing or
+ *     empty, with a fresh random value (hex = 32 random bytes as 64 hex
+ *     characters). Existing values are never changed or read out. Values are
+ *     made here and sent straight to Railway, so they appear in no log, chat or
+ *     file. Services use them as ${{shared.NAME}}.
  *
  * plan.json
  *   { "environmentId": "<uuid>",
@@ -41,6 +47,7 @@
  *   - The token is never printed. Errors carry Railway's message only.
  */
 
+import { randomBytes } from 'node:crypto';
 import { readFile, writeFile, appendFile } from 'node:fs/promises';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
@@ -307,6 +314,67 @@ async function rollback(client, environmentId, changed, { timeoutMs, pollMs, log
   }
 }
 
+const SECRET_FORMATS = {
+  hex: () => randomBytes(32).toString('hex')
+};
+
+/** Parses "NAME:hex,NAME2:hex". Names are upper-case variable names. */
+export function parseSecretSpecs(raw) {
+  const specs = String(raw || '')
+    .split(',')
+    .map(item => item.trim())
+    .filter(Boolean)
+    .map(item => {
+      const [name, format = 'hex'] = item.split(':');
+      if (!/^[A-Z][A-Z0-9_]{2,63}$/.test(name)) throw new Error(`bad secret name: ${name}`);
+      if (!Object.hasOwn(SECRET_FORMATS, format)) throw new Error(`bad secret format for ${name}: ${format}`);
+      return { name, format };
+    });
+  if (specs.length === 0) throw new Error('--names lists no secrets');
+  if (new Set(specs.map(s => s.name)).size !== specs.length) throw new Error('--names lists a secret twice');
+  return specs;
+}
+
+/**
+ * Creates missing shared variables with random values. Returns, per name,
+ * whether it was created or kept; never returns or logs a value.
+ */
+export async function ensureSecrets(client, environmentId, specs) {
+  if (!UUID.test(environmentId)) throw new Error('environment must be a Railway environment id (uuid)');
+  const data = await client.request(`query {
+    q: __type(name: "Query") { fields { name args { name } } }
+    m: __type(name: "Mutation") { fields { name args { name } } }
+    i: __type(name: "VariableUpsertInput") { inputFields { name } }
+  }`);
+  const fieldArgs = (type, name) => data?.[type]?.fields?.find(f => f.name === name)?.args?.map(a => a.name) ?? null;
+  const inputs = data?.i?.inputFields?.map(f => f.name) ?? [];
+  const varArgs = fieldArgs('q', 'variables');
+  const missingApi = [];
+  if (!varArgs || !['projectId', 'environmentId'].every(a => varArgs.includes(a))) missingApi.push('Query.variables');
+  if (!fieldArgs('m', 'variableUpsert')) missingApi.push('Mutation.variableUpsert');
+  for (const f of ['projectId', 'environmentId', 'name', 'value']) if (!inputs.includes(f)) missingApi.push(`VariableUpsertInput.${f}`);
+  if (missingApi.length) throw new RailwayError(`Railway API schema no longer has: ${missingApi.join(', ')}. Nothing was changed.`);
+
+  const { projectId } = await assertTokenEnvironment(client, environmentId);
+  const current = await client.request(
+    'query($projectId: String!, $environmentId: String!) { variables(projectId: $projectId, environmentId: $environmentId) }',
+    { projectId, environmentId }
+  );
+  const existing = current?.variables && typeof current.variables === 'object' ? current.variables : {};
+  const results = [];
+  for (const { name, format } of specs) {
+    if (typeof existing[name] === 'string' && existing[name].length > 0) {
+      results.push({ name, action: 'kept' });
+      continue;
+    }
+    const input = { projectId, environmentId, name, value: SECRET_FORMATS[format]() };
+    if (inputs.includes('skipDeploys')) input.skipDeploys = true;
+    await client.request('mutation($input: VariableUpsertInput!) { variableUpsert(input: $input) }', { input });
+    results.push({ name, action: 'created' });
+  }
+  return results;
+}
+
 export async function deploymentLogs(client, deploymentId, { filter = '', limit = 1000 } = {}) {
   const data = await client.request(
     'query($deploymentId: String!, $filter: String, $limit: Int) { deploymentLogs(deploymentId: $deploymentId, filter: $filter, limit: $limit) { timestamp message severity } }',
@@ -374,7 +442,14 @@ async function main() {
     else process.stdout.write(text + '\n');
     return;
   }
-  throw new Error('usage: railway.mjs deploy --plan plan.json [--out result.json] | logs --deployment id [--filter text]');
+  if (args.command === 'ensure-secrets') {
+    if (!args.environment || !args.names) throw new Error('ensure-secrets needs --environment and --names');
+    const results = await ensureSecrets(client, args.environment, parseSecretSpecs(args.names));
+    for (const r of results) console.log(`${r.name}: ${r.action}`);
+    await summary(`Shared secrets: ${results.map(r => `${r.name} ${r.action}`).join(', ')}`);
+    return;
+  }
+  throw new Error('usage: railway.mjs deploy --plan plan.json [--out result.json] | logs --deployment id [--filter text] | ensure-secrets --environment id --names NAME:hex,...');
 }
 
 function table(results) {

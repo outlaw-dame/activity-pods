@@ -100,6 +100,17 @@ jobs:
           BACKEND_IMAGE: ${{ inputs.backend_image }}
           FRONTEND_IMAGE: ${{ inputs.frontend_image }}
 
+      - name: Create missing shared secrets
+        if: steps.cfg.outputs.configured == 'true'
+        # This workflow owns these environment-wide secrets; services read them as
+        # ${{shared.NAME}}. Missing ones get fresh random values made on the runner
+        # and sent straight to Railway; existing ones are never changed or read out.
+        # Each environment has its own token, so staging and production never share one.
+        run: node scripts/deploy/railway.mjs ensure-secrets --environment "${RAILWAY_ENVIRONMENT_ID}" --names "${SECRET_NAMES}"
+        env:
+          RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
+          SECRET_NAMES: SIDECAR_TOKEN,ACTIVITYPODS_TOKEN,SIGNING_API_TOKEN,SEMAPPS_COOKIE_SECRET,OAUTH_SESSION_SECRET,OAUTH_REFRESH_TOKEN_ENC_KEY_HEX,ATPROTO_MIGRATION_SECRET_ENC_KEY_HEX,SEMAPPS_LOG_HMAC_KEY,POD_MEDIA_BINDING_SECRET
+
       - id: deploy
         if: steps.cfg.outputs.configured == 'true'
         name: Deploy to Railway

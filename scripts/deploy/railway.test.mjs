@@ -218,3 +218,47 @@ test('a timeout waiting for a deployment fails the run', async () => {
     /still DEPLOYING/
   );
 });
+
+test('ensure-secrets creates only missing shared variables and never returns values', async () => {
+  const { ensureSecrets, parseSecretSpecs } = await import('./railway.mjs');
+  const stored = { KEEP_ME: 'existing-value', EMPTY_ONE: '' };
+  const upserts = [];
+  const fetchImpl = async (_url, init) => {
+    const { query, variables } = JSON.parse(init.body);
+    const ok = data => ({ ok: true, status: 200, json: async () => ({ data }) });
+    if (query.includes('__type'))
+      return ok({
+        q: { fields: [{ name: 'variables', args: [{ name: 'projectId' }, { name: 'environmentId' }] }] },
+        m: { fields: [{ name: 'variableUpsert', args: [{ name: 'input' }] }] },
+        i: { inputFields: ['projectId', 'environmentId', 'name', 'value', 'skipDeploys'].map(name => ({ name })) }
+      });
+    if (query.includes('projectToken')) return ok({ projectToken: { projectId: 'p', environmentId: ENV } });
+    if (query.includes('variableUpsert')) {
+      upserts.push(variables.input);
+      stored[variables.input.name] = variables.input.value;
+      return ok({ variableUpsert: true });
+    }
+    if (query.includes('variables(')) return ok({ variables: { ...stored } });
+    throw new Error(`unexpected ${query}`);
+  };
+  const c = new RailwayClient({ token: 'secret-token', fetchImpl, baseDelayMs: 1 });
+  const results = await ensureSecrets(c, ENV, parseSecretSpecs('KEEP_ME:hex,EMPTY_ONE:hex,NEW_ONE'));
+  assert.deepEqual(results, [
+    { name: 'KEEP_ME', action: 'kept' },
+    { name: 'EMPTY_ONE', action: 'created' },
+    { name: 'NEW_ONE', action: 'created' }
+  ]);
+  assert.equal(stored.KEEP_ME, 'existing-value');
+  assert.match(stored.NEW_ONE, /^[0-9a-f]{64}$/);
+  assert.notEqual(stored.NEW_ONE, stored.EMPTY_ONE);
+  assert.ok(upserts.every(u => u.skipDeploys === true && u.projectId === 'p' && u.environmentId === ENV));
+  assert.ok(!JSON.stringify(results).includes(stored.NEW_ONE));
+});
+
+test('ensure-secrets refuses bad names, formats and repeats', async () => {
+  const { parseSecretSpecs } = await import('./railway.mjs');
+  assert.throws(() => parseSecretSpecs('lower:hex'), /bad secret name/);
+  assert.throws(() => parseSecretSpecs('GOOD_NAME:base32'), /bad secret format/);
+  assert.throws(() => parseSecretSpecs('A_ONE,A_ONE'), /twice/);
+  assert.throws(() => parseSecretSpecs(''), /no secrets/);
+});

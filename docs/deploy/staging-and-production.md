@@ -72,16 +72,19 @@ created.
 | `fuseki` (exists) | unchanged; volume grown from 1 GB to 5 GB (about 24 MB per pod) | private only | |
 | `Redis` (exists, 8.2) | databases 0–3 for the pod | private only | |
 
-### Secrets generated for staging
+### Secrets
 
-Generated with `openssl rand`, set straight into Railway, never shown or
-committed, and never reused from the leaked `pod-provider/backend/.env`:
-`SEMAPPS_JENA_PASSWORD` (`openssl rand -base64 32`, which meets Fuseki's
-16+ characters of `A-Z a-z 0-9 . _ ~ + / = -`), `SEMAPPS_COOKIE_SECRET`,
-`OAUTH_SESSION_SECRET` (32+ bytes), `OAUTH_REFRESH_TOKEN_ENC_KEY_HEX`,
-`ATPROTO_MIGRATION_SECRET_ENC_KEY_HEX`, `AT_SESSION_SECRET`,
-`SEMAPPS_LOG_HMAC_KEY`, `POD_MEDIA_BINDING_SECRET`, and the tokens shared with
-the sidecar: `SIDECAR_TOKEN`, `ACTIVITYPODS_TOKEN`, `SIGNING_API_TOKEN`.
+The deploy workflow creates them. Before each deploy,
+`scripts/deploy/railway.mjs ensure-secrets` creates any listed shared variable
+that is missing, with a random value made on the runner and sent straight to
+Railway; existing values are never changed or read out, and no value appears in
+a log, chat or file. This workflow owns `SIDECAR_TOKEN`, `ACTIVITYPODS_TOKEN`,
+`SIGNING_API_TOKEN`, `SEMAPPS_COOKIE_SECRET`, `OAUTH_SESSION_SECRET`,
+`OAUTH_REFRESH_TOKEN_ENC_KEY_HEX`, `ATPROTO_MIGRATION_SECRET_ENC_KEY_HEX`,
+`SEMAPPS_LOG_HMAC_KEY` and `POD_MEDIA_BINDING_SECRET`. The pod reads the Fuseki
+password from the Fuseki service (`${{fuseki.ADMIN_PASSWORD}}`). Production
+has its own token and so its own set; nothing reuses a value from the leaked
+`pod-provider/backend/.env`.
 
 ### Key backend variables
 

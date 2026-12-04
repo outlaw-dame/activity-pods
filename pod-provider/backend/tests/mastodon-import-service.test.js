@@ -27,7 +27,9 @@ function createHarness({
   // Trust source id -> number of reads that fail before it can be read (Infinity: never).
   unreadableSources = {},
   // Earlier Follows in the outbox: { id, object, published, answered, undone }.
-  outboxFollows = []
+  outboxFollows = [],
+  // Address -> actor URI, where it isn't actorFor(address).
+  resolved = {}
 } = {}) {
   const service = {
     name: 'mastodon-import',
@@ -62,7 +64,7 @@ function createHarness({
             data: { reason: 'not_an_actor' }
           });
         }
-        return { actorUri: actorFor(params.identifier), actor: {} };
+        return { actorUri: resolved[params.identifier] || actorFor(params.identifier), actor: {} };
       case 'activitypub.follow.isFollowing':
         return following.includes(params.following);
       case 'triplestore.query':
@@ -197,6 +199,24 @@ describe('mastodon-import', () => {
       ['Block', actorFor('half@one.example')],
       ['Block', actorFor('other@two.example')]
     ]);
+  });
+
+  test('actors whose URIs differ only in path case are two accounts; existing entries match by host case only', async () => {
+    const { run, created } = createHarness({
+      resolved: {
+        'first@one.example': 'https://one.example/users/Alice',
+        'second@one.example': 'https://one.example/users/alice'
+      },
+      // Same actor as bob@one.example, host typed in upper case: already present.
+      existingBlocks: [{ subjectCanonicalId: 'https://ONE.example/users/bob', subjectProtocol: 'ap' }],
+      blockedRows: [actorFor('bob@one.example')]
+    });
+    const result = await run({ type: 'blocks', csv: 'first@one.example\nsecond@one.example\nbob@one.example\n' });
+    expect(created.map(c => c.data.subjectCanonicalId)).toEqual([
+      'https://one.example/users/Alice',
+      'https://one.example/users/alice'
+    ]);
+    expect(result.counts).toEqual({ blocked: 2, already_present: 1 });
   });
 
   test('mutes create dashboard mute entries', async () => {

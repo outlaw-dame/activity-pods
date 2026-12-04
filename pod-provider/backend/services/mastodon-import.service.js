@@ -28,7 +28,7 @@
 const { MoleculerError } = require('moleculer').Errors;
 const { jitteredDelay } = require('../utils/backoff');
 const { enforceUserRateLimit } = require('../utils/user-rate-limit');
-const { isEnabled: isBlockEnforcementEnabled } = require('../lib/block-enforcement');
+const { isEnabled: isBlockEnforcementEnabled, normalizeBlockSubject } = require('../lib/block-enforcement');
 const { domainPatternMatchesHost, hostOf } = require('../utils/domain-blocks');
 const { loadEnabledTrustSources, resolveTrustEvalMode } = require('../middlewares/trust-evaluator');
 const {
@@ -204,11 +204,10 @@ module.exports = {
         const listed = await ctx.call('user-settings-api.list', { container: type });
         for (const item of listed?.data || []) {
           if (String(item?.subjectProtocol || '').toLowerCase() !== AP_PROTOCOL) continue;
-          // Entries added by hand or by the dashboard CSV import may be @user@host handles.
-          const key = String(item?.subjectCanonicalId || '')
-            .trim()
-            .replace(/^@/u, '')
-            .toLowerCase();
+          // Entries added by hand or by the dashboard CSV import may be @user@host handles. Handles and hosts
+          // compare case-insensitively; an actor URI's path keeps its case (/users/Alice and /users/alice can be
+          // two actors).
+          const key = normalizeBlockSubject(String(item?.subjectCanonicalId || ''));
           if (key) state.existing.add(key);
         }
       } else if (type === 'following') {
@@ -285,7 +284,7 @@ module.exports = {
     async hasSettingsEntry(ctx, container, actorUri) {
       const listed = await ctx.call('user-settings-api.list', { container });
       return (listed?.data || []).some(
-        item => String(item?.subjectCanonicalId || '').toLowerCase() === actorUri.toLowerCase()
+        item => normalizeBlockSubject(String(item?.subjectCanonicalId || '')) === normalizeBlockSubject(actorUri)
       );
     },
 
@@ -323,7 +322,7 @@ module.exports = {
         return { status: SUCCESS_STATUS.domain_blocks };
       }
 
-      const handleKey = row.account.toLowerCase();
+      const handleKey = normalizeBlockSubject(row.account);
       // A block's Settings entry can exist while its Block activity never went
       // out (an earlier import stopped in between), so blocks are resolved and
       // completed below instead of being skipped here.
@@ -333,7 +332,7 @@ module.exports = {
       const { actorUri } = await ctx.call('fediverse-move.resolveActor', { identifier: row.account, signAs: webId });
       if (actorUri === webId) return { status: 'skipped', reason: 'self' };
 
-      const actorKey = actorUri.toLowerCase();
+      const actorKey = normalizeBlockSubject(actorUri);
       if (claimed.has(actorKey)) return { status: 'already_present', actorUri };
       if (state.existing.has(actorKey) || state.existing.has(handleKey)) {
         claimed.add(actorKey);

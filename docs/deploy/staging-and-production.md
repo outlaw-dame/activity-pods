@@ -92,6 +92,20 @@ password from the Fuseki service (`${{fuseki.ADMIN_PASSWORD}}`). Production
 has its own token and so its own set; nothing reuses a value from the leaked
 `pod-provider/backend/.env`.
 
+Startup checks, on by default with no off switch:
+
+- Every backend node and the sidecar refuse to start when an internal token
+  variable (`ACTIVITYPODS_TOKEN`, `INTERNAL_API_TOKEN`, `SIDECAR_TOKEN`, and on
+  the sidecar also `SIGNING_API_TOKEN`, `INTERNAL_IDENTITY_BEARER_TOKEN`,
+  `MEDIA_PIPELINE_TOKEN`, `ACTIVITYPODS_MEDIA_SOURCE_TOKEN`) holds a value that
+  was once published in these repositories. The error names the variable;
+  set a new value (`openssl rand -hex 32`) on the backend and the sidecar
+  together.
+- With `NODE_ENV=production` the backend refuses to start unless
+  `ACTIVITYPODS_TOKEN` (or `SIDECAR_TOKEN`) is set and at least 32 bytes.
+- There is no built-in token. Outside production, a backend without one
+  starts, but its internal signing API refuses every request.
+
 ### Key backend variables
 
 `NODE_ENV=production`, `SEMAPPS_HOME_URL` and `SEMAPPS_FRONTEND_URL` (the two

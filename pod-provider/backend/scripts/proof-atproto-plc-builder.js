@@ -14,7 +14,7 @@
  * 5. Inserting a key in different positions in the source object does
  *    not change the encoded bytes (canonical ordering invariance).
  *
- * Run: ACTIVITYPODS_TOKEN=test-atproto-signing-token-local \
+ * Run: ACTIVITYPODS_TOKEN=<the backend's internal token> \
  *      node scripts/proof-atproto-plc-builder.js
  *
  * Exit code 0 = pass.

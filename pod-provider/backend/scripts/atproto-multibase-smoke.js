@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 "use strict";
 
+const { requireInternalToken } = require('./lib/internal-token');
+
 const crypto = require("crypto");
 
 const SECP256K1_MULTICODEC_PREFIX = Buffer.from([0xe7, 0x01]);
@@ -85,7 +87,7 @@ async function fetchPublicKeyFromService({ baseUrl, token, canonicalAccountId, p
 
 async function main() {
   const baseUrl = process.env.ATPROTO_SMOKE_BASE_URL || "http://localhost:3000";
-  const token = process.env.ACTIVITYPODS_TOKEN || "test-atproto-signing-token-local";
+  const token = requireInternalToken();
   const canonicalAccountId = process.env.ATPROTO_SMOKE_CANONICAL_ACCOUNT_ID || "http://localhost:3000/atproto365133";
 
   // 1) Generated secp256k1 PEM converts to multibase starting with z

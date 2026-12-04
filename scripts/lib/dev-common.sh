@@ -10,6 +10,27 @@ fail() {
   exit 1
 }
 
+# Make sure a local-only secret exists. When the variable is empty, a fresh
+# random value is generated once and appended to the given env file (mode 600,
+# gitignored) so every local service started from this workspace shares it.
+# There is deliberately no fixed default: a literal checked into the repo
+# would be a working credential on any server that forgot to set its own.
+ensure_local_secret() {
+  name="$1"
+  file="$2"
+  eval "current=\${$name:-}"
+  if [ -n "$current" ]; then
+    return 0
+  fi
+  value=$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')
+  [ ${#value} -eq 64 ] || { printf '%s\n' "could not generate $name" >&2; exit 1; }
+  [ -f "$file" ] || (umask 077 && : > "$file")
+  chmod 600 "$file" 2>/dev/null || true
+  printf '%s=%s\n' "$name" "$value" >> "$file"
+  eval "$name=\$value"
+  export "$name"
+}
+
 require_cmd() {
   if ! command -v "$1" >/dev/null 2>&1; then
     fail "missing required command: $1"

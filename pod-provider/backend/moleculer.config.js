@@ -39,6 +39,13 @@ const {
   INDEXED_PREFIX_SUFFIX
 } = require('./lib/indexed-redis-cacher');
 const CONFIG = require('./config/config');
+const { assertUsableInternalTokens } = require('./lib/internal-bearer-token');
+
+// Every node refuses to start while any internal token variable holds a value
+// that was once published in this repository (see
+// docs/activitypods-tracked-runtime-artifacts-incident.md). This runs after
+// .env files are loaded, so it covers them too.
+assertUsableInternalTokens({ production: false });
 const errorHandler = require('./config/errorHandler');
 const { GROUP_POD_CELL, MODE_DISTRIBUTED, createMoleculerFabricConfig } = require('./config/moleculer-fabric');
 

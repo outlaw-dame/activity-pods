@@ -395,6 +395,13 @@ const MediaAudienceMiddleware = ({ baseUrl, settings: settingsOverride } = {}) =
           return next(ctx);
         }
         const activity = bare ? wrapBareObject(posted) : posted;
+        // The outbox handler strips bto/bcc from what it posts and returns
+        // (createPrivacySafeOutboxContext), and routes an activity's top-level
+        // blind recipients only through its own context. They are kept here,
+        // as posted, so the files can be shared with them too; they go
+        // nowhere but the ACL grant. A bare object's bto/bcc are not lifted
+        // onto the Create by object.wrap, so nobody receives the post that way.
+        const blindRecipients = bare ? [] : [...toArray(posted.bto), ...toArray(posted.bcc)];
         /** The object carrying the media, as it currently stands in ctx.params. */
         const postedObject = () => {
           if (!bare) return ctx.params.object;
@@ -466,11 +473,18 @@ const MediaAudienceMiddleware = ({ baseUrl, settings: settingsOverride } = {}) =
           if (isPublic) {
             await promoteAll(ctx, [...files], settings, logger);
           } else {
-            const recipients = toArray(
-              await ctx.call('activitypub.activity.getRecipients', {
-                activity: result && typeof result === 'object' ? result : { ...activity, actor: actorUri }
-              })
-            ).filter(uri => typeof uri === 'string' && uri !== actorUri);
+            const visibleRecipients = await ctx.call('activitypub.activity.getRecipients', {
+              activity: result && typeof result === 'object' ? result : { ...activity, actor: actorUri }
+            });
+            const hiddenRecipients =
+              blindRecipients.length > 0
+                ? await ctx.call('activitypub.activity.getRecipients', {
+                    activity: { actor: actorUri, bcc: blindRecipients }
+                  })
+                : [];
+            const recipients = [...new Set([...toArray(visibleRecipients), ...toArray(hiddenRecipients)])].filter(
+              uri => typeof uri === 'string' && uri !== actorUri
+            );
             if (recipients.length > 0) {
               for (const resourceUri of files) {
                 await ctx.call('webacl.resource.addRights', {

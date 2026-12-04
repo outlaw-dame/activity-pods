@@ -372,6 +372,57 @@ describe('MediaAudienceMiddleware', () => {
     expect(grants.map(c => c.params.additionalRights)).toEqual([{ user: { uri: followers, read: true } }]);
   });
 
+  test('blind (bto/bcc) recipients get read on the files of the post they receive, without being disclosed', async () => {
+    const { createOutboxPostHandler } = require('../lib/activitypub-service-with-delivery-strategy');
+    const visible = 'https://remote.example/users/bea';
+    const blindTo = 'https://remote.example/users/hidden-bto';
+    const blindCc = 'https://pod.example/carl';
+    const objectOnly = 'https://remote.example/users/object-bcc';
+    const explicit = activity =>
+      ['to', 'bto', 'cc', 'bcc'].flatMap(key => [].concat(activity?.[key] ?? [])).filter(uri => uri !== PUBLIC);
+    const { ctx, calls } = makeCtx(
+      {
+        collectionUri: `${ALICE}/outbox`,
+        type: 'Create',
+        actor: ALICE,
+        to: [visible],
+        bto: [blindTo],
+        bcc: blindCc,
+        // Object-level blind addressing is stripped and not routed by the outbox.
+        object: { id: NOTE, type: 'Note', bcc: [objectOnly], attachment: { type: 'Image', url: FILE } }
+      },
+      {
+        'ldp.resource.getTypes': () => [FILE_TYPE],
+        'webacl.resource.addRights': () => {},
+        'activitypub.activity.getRecipients': ({ activity }) => explicit(activity)
+      }
+    );
+    // The outbox handler as it runs in the pod: it posts the sanitized
+    // activity, and routes the blind recipients only through its own context.
+    let delivered;
+    const nativePost = async safeCtx => {
+      const { collectionUri, ...activity } = safeCtx.params;
+      delivered = await safeCtx.call('activitypub.activity.getRecipients', { activity });
+      return { ...activity, id: 'https://pod.example/alice/data/as/activity/a1' };
+    };
+    const outboxPost = createOutboxPostHandler(nativePost);
+    const next = c => outboxPost.call({ settings: { remoteDeliveryMode: 'native' } }, c);
+    const handler = MediaAudienceMiddleware({ baseUrl: BASE, settings: settings() }).localAction(next, {
+      name: 'activitypub.outbox.post'
+    });
+
+    const result = await handler(ctx);
+
+    expect(delivered.sort()).toEqual([visible, blindTo, blindCc].sort());
+    const grants = calls.filter(c => c.action === 'webacl.resource.addRights');
+    expect(grants).toHaveLength(1);
+    expect(grants[0].params.resourceUri).toBe(FILE);
+    expect(grants[0].params.additionalRights.user.read).toBe(true);
+    expect([...grants[0].params.additionalRights.user.uri].sort()).toEqual([visible, blindTo, blindCc].sort());
+    // Nothing published carries the blind recipients.
+    expect(JSON.stringify(result)).not.toMatch(/"bto"|"bcc"|hidden-bto|pod\.example\/carl|object-bcc/);
+  });
+
   test('a bare activity of another type, or an object of an unknown type, passes straight through', async () => {
     for (const activity of [
       { type: 'Like', actor: ALICE, to: [PUBLIC], object: NOTE, attachment: { url: FILE } },

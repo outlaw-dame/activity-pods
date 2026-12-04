@@ -26,7 +26,9 @@ function authorized(operation, extras = {}) {
     requestHash, issuedAt, expiresAt, mac
   } };
 }
-function fakeCtx(params, queryRows, rightsProvider = () => ['http://activitypods.org/ns/core#ManageMembers']) {
+const isConsentRead = args => args.query.includes('SELECT ?consentRevision');
+function fakeCtx(params, queryRows, rightsProvider = () => ['http://activitypods.org/ns/core#ManageMembers'],
+  consentRows = [{ consentRevision: { value: '7' } }]) {
   const calls = [];
   const ctx = {
     params,
@@ -36,6 +38,9 @@ function fakeCtx(params, queryRows, rightsProvider = () => ['http://activitypods
       if (name === 'app-registrations.isRegistered') return true;
       if (name === 'access-authorizations.getSpecialRights') {
         return rightsProvider(calls);
+      }
+      if (name === 'triplestore.query' && isConsentRead(args)) {
+        return typeof consentRows === 'function' ? consentRows(calls) : consentRows;
       }
       if (name === 'triplestore.query') return typeof queryRows === 'function'
         ? queryRows(calls) : queryRows;
@@ -70,7 +75,10 @@ describe('G2 owner-scoped membership authority release boundary', () => {
       () => ['apods:CreateGroup', 'apods:ReadGroups']);
     await expect(service.actions.initialize.handler.call({ settings }, t.ctx))
       .rejects.toMatchObject({ type: 'COLLECTIVE_APP_CONSENT_MISSING' });
-    expect(t.calls.some(c => c.name.startsWith('triplestore.'))).toBe(false);
+    // Only the consent-ledger revision is read before the live check; no write.
+    expect(t.calls.filter(c => c.name.startsWith('triplestore.')).map(c => c.name))
+      .toEqual(['triplestore.query']);
+    expect(isConsentRead(t.calls.find(c => c.name === 'triplestore.query').args)).toBe(true);
   });
   test('revoked consent between membership write and final check fails closed', async () => {
     const params = authorized('change', {
@@ -86,13 +94,53 @@ describe('G2 owner-scoped membership authority release boundary', () => {
     await expect(service.actions.change.handler.call({ settings }, t.ctx))
       .rejects.toMatchObject({ type: 'COLLECTIVE_APP_CONSENT_MISSING' });
     expect(checks).toBe(2);
-    expect(t.calls.filter(c => c.name.startsWith('triplestore.'))).toHaveLength(2);
+    expect(t.calls.filter(c => c.name.startsWith('triplestore.'))).toHaveLength(3);
+  });
+  test('membership write is bound to the consent revision read before the live check', async () => {
+    const params = authorized('change', {
+      member, role: 'member', status: 'active', expectedEpoch: 2
+    });
+    const t = fakeCtx(params, []);
+    await expect(service.actions.change.handler.call({ settings }, t.ctx))
+      .rejects.toMatchObject({ type: 'GROUP_MEMBERSHIP_STALE_EPOCH' });
+    const names = t.calls.map(c => c.name);
+    // Ledger revision is captured BEFORE the SAI check it is bound to.
+    expect(names.slice(0, 2)).toEqual(['triplestore.query', 'auth.account.findByWebId']);
+    expect(isConsentRead(t.calls[0].args)).toBe(true);
+    const write = t.calls.find(c => c.name === 'triplestore.update').args.query;
+    // A revocation completed after the check has advanced the revision past 7,
+    // so this conditional write cannot commit under the revoked consent.
+    expect(write).toContain('FILTER(xsd:integer(?membershipConsentRevision) = 7)');
+  });
+  test('an unreadable or pending consent ledger refuses before any write', async () => {
+    for (const consentRows of [[], [{ consentRevision: binding(1) }, { consentRevision: binding(2) }],
+      [{ consentRevision: binding('x') }]]) {
+      const params = authorized('change', {
+        member, role: 'member', status: 'active', expectedEpoch: 2
+      });
+      const t = fakeCtx(params, [], undefined, consentRows);
+      await expect(service.actions.change.handler.call({ settings }, t.ctx))
+        .rejects.toMatchObject({ type: 'GROUP_MEMBERSHIP_CONSENT_UNVERIFIED' });
+      expect(t.calls.map(c => c.name)).toEqual(['triplestore.query']);
+    }
+  });
+  test('membership templates require and bind an exact consent revision', () => {
+    const base = { groupId, owner, app, member, role: 'member', status: 'active',
+      expectedEpoch: 1, receipt: crypto.randomUUID() };
+    expect(() => rdf.mutateQuery(base)).toThrow('consent revision');
+    expect(() => rdf.mutateQuery({ ...base, consentRevision: 0 })).toThrow('consent revision');
+    expect(() => rdf.initializeQuery({ groupId, owner, app })).toThrow('consent revision');
+    expect(rdf.initializeQuery({ groupId, owner, app, consentRevision: 3 }))
+      .toContain('FILTER(xsd:integer(?membershipConsentRevision) = 3)');
+    expect(rdf.mutateQuery({ ...base, consentRevision: 4 }))
+      .toContain('FILTER(xsd:integer(?membershipConsentRevision) = 4)');
   });
   test('initialization verifies real owner/account in one settings transaction', async () => {
     const t = fakeCtx(authorized('initialize'), [{ epoch: binding(1) }]);
     const result = await service.actions.initialize.handler.call({ settings }, t.ctx);
     expect(result).toEqual({ groupId, membershipRevision: 1 });
     expect(t.calls.map(c => c.name)).toEqual([
+      'triplestore.query',
       'auth.account.findByWebId', 'app-registrations.isRegistered',
       'access-authorizations.getSpecialRights',
       'triplestore.update', 'triplestore.query',
@@ -101,9 +149,11 @@ describe('G2 owner-scoped membership authority release boundary', () => {
     ]);
     const storage = t.calls.filter(c => c.name.startsWith('triplestore.'));
     expect(storage.every(c => c.args.dataset === 'settings')).toBe(true);
-    expect(storage[0].args.query).toContain('AuthAccount');
-    expect(storage[0].args.query).toContain('deletedAt');
-    expect(storage[0].args.query).toContain('collectiveConsentStatus "stable"');
+    expect(isConsentRead(storage[0].args)).toBe(true);
+    expect(storage[1].args.query).toContain('AuthAccount');
+    expect(storage[1].args.query).toContain('deletedAt');
+    expect(storage[1].args.query).toContain('collectiveConsentStatus "stable"');
+    expect(storage[1].args.query).toContain('FILTER(xsd:integer(?membershipConsentRevision) = 7)');
   });
   test('membership mutation checks the same committed receipt, not just matching state', async () => {
     const params = authorized('change', {
@@ -116,20 +166,48 @@ describe('G2 owner-scoped membership authority release boundary', () => {
       receipt = found && found[1];
       return [{
         epoch: binding(4), role: binding('moderator'),
-        status: binding('active'), receipt: binding(receipt)
+        status: binding('active'), receipt: binding(receipt), mutationRevision: binding(4)
       }];
     });
     expect(await service.actions.change.handler.call({ settings }, t.ctx))
       .toMatchObject({ membershipRevision: 4, member, role: 'moderator' });
     expect(receipt).toMatch(/^[0-9a-f-]{36}$/u);
-    expect(t.calls.filter(c => c.name.startsWith('triplestore.'))).toHaveLength(2);
-    expect(t.calls.find(c => c.name === 'triplestore.update').args.query)
-      .toContain('FILTER(xsd:integer(?oldEpoch) = 3)');
+    expect(t.calls.filter(c => c.name.startsWith('triplestore.'))).toHaveLength(3);
+    const write = t.calls.find(c => c.name === 'triplestore.update').args.query;
+    expect(write).toContain('FILTER(xsd:integer(?oldEpoch) = 3)');
+    expect(write).toContain('apods:collectiveMemberMutationRevision ?nextEpoch');
     const losing = fakeCtx(params, [{
       epoch: binding(4), role: binding('moderator'),
-      status: binding('active'), receipt: binding(crypto.randomUUID())
+      status: binding('active'), receipt: binding(crypto.randomUUID()), mutationRevision: binding(4)
     }]);
     await expect(service.actions.change.handler.call({ settings }, losing.ctx))
+      .rejects.toMatchObject({ type: 'GROUP_MEMBERSHIP_STALE_EPOCH' });
+  });
+  test('a committed mutation is confirmed even after a concurrent write advances the epoch', async () => {
+    // A commits 3 -> 4; B (any member) commits 4 -> 5 before A reads back.
+    const params = authorized('change', {
+      member, role: 'moderator', status: 'active', expectedEpoch: 3
+    });
+    const t = fakeCtx(params, calls => {
+      const body = calls.find(c => c.name === 'triplestore.update').args.query;
+      const receipt = body.match(/apods:collectiveMemberMutationReceipt "([0-9a-f-]{36})"/u)[1];
+      return [{
+        epoch: binding(5), role: binding('moderator'), status: binding('active'),
+        receipt: binding(receipt), mutationRevision: binding(4)
+      }];
+    });
+    expect(await service.actions.change.handler.call({ settings }, t.ctx))
+      .toMatchObject({ membershipRevision: 4, member, role: 'moderator', status: 'active' });
+    // Our receipt with a different committed revision is not our write.
+    const wrong = fakeCtx(params, calls => {
+      const body = calls.find(c => c.name === 'triplestore.update').args.query;
+      const receipt = body.match(/apods:collectiveMemberMutationReceipt "([0-9a-f-]{36})"/u)[1];
+      return [{
+        epoch: binding(5), role: binding('moderator'), status: binding('active'),
+        receipt: binding(receipt), mutationRevision: binding(5)
+      }];
+    });
+    await expect(service.actions.change.handler.call({ settings }, wrong.ctx))
       .rejects.toMatchObject({ type: 'GROUP_MEMBERSHIP_STALE_EPOCH' });
   });
   test('owner identity cannot be overwritten and no provider-scanning calls occur', async () => {

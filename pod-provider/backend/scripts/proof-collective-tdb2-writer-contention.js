@@ -79,7 +79,7 @@ async function prepareGroup(group, indexed) {
     ' a apods:CollectiveReservationV1 ; ' +
     'apods:collectiveOwner ' + JSON.stringify(owner) + ' ; ' +
     'apods:collectiveApp ' + JSON.stringify(app) + ' . }');
-  await request('update', rdf.initializeQuery({groupId:group, owner, app}));
+  await request('update', rdf.initializeQuery({groupId:group, owner, app, consentRevision:1}));
   if (indexed) {
     const page = index.encodePage({
       groupId: group, revision: 1,
@@ -109,7 +109,7 @@ async function runOne(mode, concurrency) {
         await request('update',rdf.mutateQuery({
           groupId:g, owner, app, member:memberUri(g,i),
           role:'member',status:'active',expectedEpoch:i+1,
-          receipt:crypto.randomUUID(),indexDelta:indexed
+          receipt:crypto.randomUUID(),indexDelta:indexed,consentRevision:1
         }));
         elapsed.push(performance.now()-started);
       }

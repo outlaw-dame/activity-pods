@@ -133,6 +133,7 @@ describe('atproto-linking-retirement detach', () => {
       detachedCount: 2,
       remainingCount: 0,
       hasMore: false,
+      nextCursor: null,
       results: [
         { canonicalAccountId: 'https://pod.example/b', detached: true, reason: null, moderationSyncCleared: true },
         { canonicalAccountId: 'https://pod.example/c', detached: true, reason: null, moderationSyncCleared: true }
@@ -261,7 +262,38 @@ describe('atproto-linking-retirement detach', () => {
     expect(result.detachedCount).toBe(2);
     expect(result.remainingCount).toBe(1);
     expect(result.hasMore).toBe(true);
+    expect(result.nextCursor).toBe('https://pod.example/r');
     expect(callsTo('identitybindings.detachExternalAtproto')).toHaveLength(2);
+  });
+
+  test('a failing account cannot hold every batch: the cursor moves past it', async () => {
+    // q always fails to detach and so stays linked; the others detach.
+    const linkedIds = new Set(['q', 'p', 'r']);
+    const pagesNow = () => [
+      { items: [...linkedIds].map(id => binding(id, { atprotoSource: 'external' })), nextCursor: null }
+    ];
+    let current = pagesNow();
+    const { run } = createService(new Proxy([], { get: (_, k) => current[k] }), {
+      detach: ({ canonicalAccountId }) => {
+        const id = canonicalAccountId.slice(-1);
+        if (id === 'q') return { detached: false, reason: 'fenced' };
+        linkedIds.delete(id);
+        return { detached: true };
+      }
+    });
+
+    const first = await run('detachAll', { confirm: true, limit: 1 });
+    expect(first.results.map(r => r.canonicalAccountId.slice(-1))).toEqual(['p']);
+    current = pagesNow();
+    const second = await run('detachAll', { confirm: true, limit: 1, after: first.nextCursor });
+    expect(second.results.map(r => [r.canonicalAccountId.slice(-1), r.detached])).toEqual([['q', false]]);
+    expect(second.nextCursor).toBe('https://pod.example/q');
+    current = pagesNow();
+    const third = await run('detachAll', { confirm: true, limit: 1, after: second.nextCursor });
+    expect(third.results.map(r => [r.canonicalAccountId.slice(-1), r.detached])).toEqual([['r', true]]);
+    expect(third.hasMore).toBe(false);
+    expect(third.nextCursor).toBeNull();
+    expect([...linkedIds]).toEqual(['q']);
   });
 });
 
@@ -283,6 +315,17 @@ describe('atproto-linking-retirement HTTP handlers', () => {
     expect(service.actions.detachAll).toHaveBeenLastCalledWith({ confirm: true, limit: 5 }, expect.anything());
     await run('detachHttp', { confirm: true, limit: '1000' });
     expect(service.actions.detachAll).toHaveBeenLastCalledWith({ confirm: true, limit: 1000 }, expect.anything());
+    await run('detachHttp', { confirm: true, limit: 5, after: 'https://pod.example/b' });
+    expect(service.actions.detachAll).toHaveBeenLastCalledWith(
+      { confirm: true, limit: 5, after: 'https://pod.example/b' },
+      expect.anything()
+    );
+  });
+
+  test.each([5, {}, 'x'.repeat(2049)])('the HTTP detach route rejects after %p', async after => {
+    const { run, service } = createService(pages);
+    await expect(run('detachHttp', { confirm: true, after })).rejects.toMatchObject({ type: 'INVALID_INPUT' });
+    expect(service.actions.detachAll).not.toHaveBeenCalled();
   });
 
   test.each([0, 1001, -1, 2.5, 'ten', '5x', true, {}])('the HTTP detach route rejects limit %p', async limit => {
@@ -304,7 +347,8 @@ describe('atproto-linking-retirement HTTP handlers', () => {
   test('detachAll declares the confirm and limit parameters', () => {
     expect(serviceDefinition.actions.detachAll.params).toEqual({
       confirm: { type: 'equal', value: true, strict: true },
-      limit: { type: 'number', integer: true, min: 1, max: 1000, optional: true }
+      limit: { type: 'number', integer: true, min: 1, max: 1000, optional: true },
+      after: { type: 'string', min: 1, max: 2048, optional: true }
     });
   });
 });

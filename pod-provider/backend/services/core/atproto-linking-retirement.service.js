@@ -10,7 +10,9 @@ const { Errors: WebErrors } = require('moleculer-web');
  * explicitly confirmed, detaches them. GET lists them (dry run, changes
  * nothing); POST with {"confirm": true} detaches, optionally only up to
  * {"limit": n} accounts per call so a large population can be done in
- * batches within the HTTP timeout. Internal route, bearer token only.
+ * batches within the HTTP timeout. A batched run returns nextCursor; pass it
+ * back as {"after": "..."} so accounts that keep failing to detach can't
+ * hold every later batch. Internal route, bearer token only.
  *
  * An account whose move to this server (atproto-migration) is under way is
  * never detached: its binding stays external until the move's final write.
@@ -26,6 +28,15 @@ const MAX_LIMIT = 1000;
 // Migration states in which no move is running. Anything else (pending,
 // service_auth_ready, ... activated) means a move is mid-way.
 const MIGRATION_IDLE_STATES = new Set(['none', 'completed', 'failed', 'rolled_back']);
+
+// Plain code-unit order, the same on every run and every Node version.
+function compareIds(a, b) {
+  const x = String(a);
+  const y = String(b);
+  if (x < y) return -1;
+  if (x > y) return 1;
+  return 0;
+}
 
 module.exports = {
   name: 'atproto-linking-retirement',
@@ -89,18 +100,27 @@ module.exports = {
     detachAll: {
       params: {
         confirm: { type: 'equal', value: true, strict: true },
-        limit: { type: 'number', integer: true, min: 1, max: MAX_LIMIT, optional: true }
+        limit: { type: 'number', integer: true, min: 1, max: MAX_LIMIT, optional: true },
+        after: { type: 'string', min: 1, max: 2048, optional: true }
       },
       async handler(ctx) {
         const limit = ctx.params.limit || Infinity;
-        const linked = await this.findLinkedBindings(ctx);
+        const after = ctx.params.after;
+        // Walk accounts in account-id order so a cursor stays valid between
+        // runs: a detached account leaves the list, a failed one keeps its
+        // place behind the cursor instead of coming back at the front.
+        const linked = (await this.findLinkedBindings(ctx))
+          .sort((a, b) => compareIds(a.canonicalAccountId, b.canonicalAccountId))
+          .filter(b => after === undefined || compareIds(b.canonicalAccountId, after) > 0);
         const results = [];
         let attempted = 0;
         let examined = 0;
+        let lastExamined = null;
 
         for (const binding of linked) {
           if (attempted >= limit) break;
           examined += 1;
+          lastExamined = binding.canonicalAccountId;
           const { canonicalAccountId } = binding;
 
           const skip = await this.migrationSkipReason(ctx, canonicalAccountId);
@@ -116,6 +136,7 @@ module.exports = {
 
         const detachedCount = results.filter(r => r.detached).length;
         const remainingCount = linked.length - examined;
+        const hasMore = remainingCount > 0;
         this.logger.info('[AtprotoLinkingRetirement] detach run finished', {
           linkedCount: linked.length,
           attempted,
@@ -127,7 +148,10 @@ module.exports = {
           linkedCount: linked.length,
           detachedCount,
           remainingCount,
-          hasMore: remainingCount > 0,
+          hasMore,
+          // Pass back as "after" for the next batch. When a full pass ends,
+          // start again without it to retry accounts that failed.
+          nextCursor: hasMore ? lastExamined : null,
           results
         };
       }
@@ -149,7 +173,11 @@ module.exports = {
           );
         }
         const limit = this.parseLimit(ctx.params?.limit);
-        return this.actions.detachAll({ confirm: true, ...(limit !== undefined ? { limit } : {}) }, { parentCtx: ctx });
+        const after = this.parseAfter(ctx.params?.after);
+        return this.actions.detachAll(
+          { confirm: true, ...(limit !== undefined ? { limit } : {}), ...(after !== undefined ? { after } : {}) },
+          { parentCtx: ctx }
+        );
       }
     }
   },
@@ -175,6 +203,14 @@ module.exports = {
         throw new MoleculerError(`limit must be a whole number from 1 to ${MAX_LIMIT}`, 400, 'INVALID_INPUT');
       }
       return limit;
+    },
+
+    parseAfter(value) {
+      if (value === undefined || value === null || value === '') return undefined;
+      if (typeof value !== 'string' || value.length > 2048) {
+        throw new MoleculerError('after must be the nextCursor of an earlier run', 400, 'INVALID_INPUT');
+      }
+      return value;
     },
 
     async detachOne(ctx, binding) {

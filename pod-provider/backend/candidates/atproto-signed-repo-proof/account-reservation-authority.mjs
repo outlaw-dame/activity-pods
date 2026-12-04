@@ -6,10 +6,15 @@
  * No automatic lease takeover, failed-state reuse, or response/token replay:
  * a network timeout can follow an irreversible WebID/DID operation.
  */
+import releaseMode from '../../utils/paper-release-mode.js';
+import deploymentScopeModule from '../../utils/paper-deployment-scope.js';
+const { isHostedStaging } = releaseMode;
+const { deploymentScope } = deploymentScopeModule;
 import { ownerWebId } from '../../services/utils/disposable-provider-identity.js';
 import crypto from 'node:crypto';
 
-const PROVIDER = 'https://paper.example.org/provider';
+// Provider scope bound into every reservation row and HMAC.
+const providerScope = () => deploymentScope().providerOrigin + '/provider';
 const FP = /^[a-f0-9]{64}$/u;
 const USERNAME = /^[a-z][a-z0-9_-]{1,31}$/u;
 const KEY = /^[a-zA-Z0-9._:-]{8,128}$/u;
@@ -17,6 +22,7 @@ const APP = /^[a-zA-Z0-9._:-]{1,128}$/u;
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/iu;
 
 function assertDisposable() {
+  if (isHostedStaging()) return;
   if (process.env.NODE_ENV !== 'test' ||
       process.env.ATPROTO_REPO_PROOF_DISPOSABLE !== 'confirmed' ||
       process.env.APODS_ACCOUNT_RESERVATION_DISPOSABLE !== 'confirmed') {
@@ -38,7 +44,7 @@ function validateInput(input) {
 function hashKey(app, key) {
   return crypto.createHash('sha256')
     .update('activitypods:account-reservation:key:v1\0', 'utf8')
-    .update(PROVIDER, 'utf8').update('\0', 'utf8')
+    .update(providerScope(), 'utf8').update('\0', 'utf8')
     .update(app, 'utf8').update('\0', 'utf8')
     .update(key, 'utf8').digest();
 }
@@ -60,7 +66,7 @@ export function makeAccountReservationAuthority({workerPool, issuerPool} = {}) {
       const result = await workerPool.query(
         'SELECT outcome,reservation_id,fence_token,lease_expires_at ' +
         'FROM paper_account_reservation_proof.reserve($1,$2,$3,$4,$5,$6,$7,$8)',
-        [PROVIDER, input.appClientId, hashKey(input.appClientId, input.idempotencyKey),
+        [providerScope(), input.appClientId, hashKey(input.appClientId, input.idempotencyKey),
           Buffer.from(input.requestFingerprint, 'hex'), input.username,
           ownerWebId(input.username), input.dailyLimit, 120]
       );
@@ -85,7 +91,7 @@ export function makeAccountReservationAuthority({workerPool, issuerPool} = {}) {
       assertFence(fence);
       const result = await workerPool.query(
         'SELECT paper_account_reservation_proof.start_side_effects($1,$2,$3,$4,$5) AS started',
-        [PROVIDER, fence.appClientId, hashKey(fence.appClientId, fence.idempotencyKey),
+        [providerScope(), fence.appClientId, hashKey(fence.appClientId, fence.idempotencyKey),
           fence.reservationId, fence.fenceToken]
       );
       return result.rowCount === 1 && result.rows[0]?.started === true;
@@ -100,7 +106,7 @@ export function makeAccountReservationAuthority({workerPool, issuerPool} = {}) {
           !UUID.test(input.reservationId)) deny();
       const result=await workerPool.query(
         'SELECT paper_account_reservation_proof.claim_signup_once($1,$2,$3,$4,$5,$6,$7) AS claimed',
-        [PROVIDER,input.appClientId,
+        [providerScope(),input.appClientId,
           hashKey(input.appClientId,input.idempotencyKey),
           Buffer.from(input.requestFingerprint,'hex'),
           input.reservationId,input.username,ownerWebId(input.username)]
@@ -121,7 +127,7 @@ export function makeAccountReservationAuthority({workerPool, issuerPool} = {}) {
       // attestation. A production caller MUST verify the evidence independently.
       const result = await workerPool.query(
         'SELECT paper_account_reservation_proof.complete($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) AS completed',
-        [PROVIDER, fence.appClientId, hashKey(fence.appClientId, fence.idempotencyKey),
+        [providerScope(), fence.appClientId, hashKey(fence.appClientId, fence.idempotencyKey),
           fence.reservationId, fence.fenceToken, proof.webId,
           proof.activityPubActorId, proof.atprotoDid, proof.atprotoPdsUrl,
           Buffer.from(proof.evidenceSha256, 'hex')]
@@ -136,7 +142,7 @@ export function makeAccountReservationAuthority({workerPool, issuerPool} = {}) {
       if (!USERNAME.test(dataset) || expectedWebId !== ownerWebId(dataset)) deny();
       const result = await issuerPool.query(
         'SELECT paper_account_reservation_proof.dataset_claim_lease($1,$2,$3,$4,$5,$6) AS lease_expires_at',
-        [PROVIDER, fence.appClientId, fence.reservationId,
+        [providerScope(), fence.appClientId, fence.reservationId,
           fence.fenceToken, dataset, expectedWebId]
       );
       const expiry = result.rows?.[0]?.lease_expires_at;
@@ -154,7 +160,7 @@ export function makeAccountReservationAuthority({workerPool, issuerPool} = {}) {
       if (!USERNAME.test(dataset) || expectedWebId !== ownerWebId(dataset)) deny();
       const result = await issuerPool.query(
         'SELECT paper_account_reservation_proof.dataset_binding_is_live($1,$2,$3,$4,$5,$6) AS admitted',
-        [PROVIDER, fence.appClientId, fence.reservationId,
+        [providerScope(), fence.appClientId, fence.reservationId,
           fence.fenceToken, dataset, expectedWebId]
       );
       return result.rowCount === 1 && result.rows[0]?.admitted === true;

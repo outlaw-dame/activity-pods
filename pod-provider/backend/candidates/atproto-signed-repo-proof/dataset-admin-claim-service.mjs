@@ -10,12 +10,17 @@
  * This candidate uses real PostgreSQL 18 and real Fuseki HTTP only in a
  * strictly disposable local CI fixture. No production service registration.
  */
+import releaseMode from '../../utils/paper-release-mode.js';
+import deploymentScopeModule from '../../utils/paper-deployment-scope.js';
+const { isHostedStaging } = releaseMode;
+const { deploymentScope } = deploymentScopeModule;
 import { ownerWebId } from '../../services/utils/disposable-provider-identity.js';
 import crypto from 'node:crypto';
 import http from 'node:http';
 
-const ORIGIN='http://127.0.0.1:3041';
-const ISSUER='https://paper.example.org/provider';
+// Fuseki origin and claim issuer come from the deployment scope.
+const fusekiOrigin=()=>deploymentScope().fusekiOrigin;
+const issuerScope=()=>deploymentScope().providerOrigin+'/provider';
 const AUDIENCE='urn:activitypods:dataset-admin:v1';
 const DOMAIN=Buffer.from('activitypods:dataset-admin:claim:v1\0','utf8');
 const DATASET=/^claimtest-[a-z0-9]{8,24}$/u;
@@ -29,10 +34,11 @@ function fail(code='DATASET_ADMIN_CLAIM_REFUSED',httpStatus=403){
   error.code=code;error.httpStatus=httpStatus;throw error;
 }
 function disposable(){
+  if(isHostedStaging())return true;
   return process.env.NODE_ENV==='test'&&
     process.env.ATPROTO_FUSEKI_ISOLATION_DISPOSABLE==='confirmed'&&
     process.env.ATPROTO_REPO_PROOF_DISPOSABLE==='confirmed'&&
-    process.env.FUSEKI_ISOLATION_URL===ORIGIN;
+    process.env.FUSEKI_ISOLATION_URL===fusekiOrigin();
 }
 function object(x,keys){
   if(!x||typeof x!=='object'||Array.isArray(x)||
@@ -42,7 +48,7 @@ function object(x,keys){
 }
 function canonical(c,now){
   object(c,KEYS);
-  if(c.version!==1||c.issuer!==ISSUER||c.audience!==AUDIENCE||
+  if(c.version!==1||c.issuer!==issuerScope()||c.audience!==AUDIENCE||
      typeof c.dataset!=='string'||!DATASET.test(c.dataset)||
      c.ownerWebid!==ownerWebId(c.dataset)||
      typeof c.reservationId!=='string'||!UUID.test(c.reservationId)||
@@ -153,9 +159,9 @@ async function bounded(response){
   return Buffer.concat(pieces,total).toString('utf8');
 }
 export async function createDisposableDatasetAdmin({
-  pool,origin=ORIGIN,adminUsername,adminPassword,podDataPassword,publicKeyPem
+  pool,origin=fusekiOrigin(),adminUsername,adminPassword,podDataPassword,publicKeyPem
 }={}){
-  if(!disposable()||origin!==ORIGIN||
+  if(!disposable()||origin!==fusekiOrigin()||
      adminUsername!=='fixture-provisioner'||adminPassword!=='fixture-admin-only'||podDataPassword!=='fixture-ordinary-only'||
      typeof publicKeyPem!=='string'||!publicKeyPem||
      typeof pool?.connect!=='function')fail('DATASET_ADMIN_CONFIG_UNSAFE');

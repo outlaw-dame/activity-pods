@@ -14,6 +14,10 @@ const { createProviderEnrollmentHandoff } = require('../candidates/provider-enro
 const { createDisposableJournalBoundConsentIssuer } = require('../candidates/journal-bound-consent-issuer');
 const { createCandidate } = require('../candidates/postgres-account-lifecycle');
 const unifiedAccountApi = require('../services/unified-account-api.service');
+const coordinatorClient = require('../services/utils/atproto-account-coordinator-client');
+const datasetDelegation = require('../services/utils/atproto-dataset-admin-delegation');
+const { ownerWebId } = require('../services/utils/disposable-provider-identity');
+const scope = require('../utils/paper-deployment-scope');
 
 const PROJECT = '93161ec9-89dc-49a2-82a4-45220f357245';
 const ENVIRONMENT = 'ec8fdfe3-31f3-4a77-8ef7-f9c7caa847df';
@@ -100,9 +104,43 @@ test('a verified hosted-staging authorization opens the in-process gates', async
   assert.equal(typeof issuer().reserve, 'function');
   // The evidence gate opens; the real signed-repo evidence check still runs.
   assert.notEqual(await sealEvidence(), 'ACCOUNT_SIGNUP_EVIDENCE_NOT_RELEASED');
-  // The 503 fuse opens, and the request reaches the coordinator, which is
-  // still closed until the hosted runtime wires its private services.
-  assert.equal(await unifiedCreate(), 'ACCOUNT_COORDINATOR_NOT_RELEASED');
+  // Neither the 503 fuse nor the coordinator refusal stops the request now;
+  // it proceeds into the coordinated signup (here with a stub service).
+  const outcome = await unifiedCreate();
+  assert.notEqual(outcome, 'UNIFIED_ACCOUNT_RELEASE_GATE_CLOSED');
+  assert.notEqual(outcome, 'ACCOUNT_COORDINATOR_NOT_RELEASED');
+  assert.doesNotThrow(() => coordinatorClient.assertDisposable());
+  assert.doesNotThrow(() => datasetDelegation.assertDisposableProvider());
+});
+
+test('hosted staging moves only the dependencies named in the authorization', () => {
+  hosted();
+  const current = scope.deploymentScope();
+  assert.equal(current.mode, 'hosted-staging');
+  assert.equal(current.providerOrigin, origins.provider);
+  assert.equal(current.fusekiOrigin, 'http://fuseki.railway.internal:3030');
+  assert.equal(current.plcOrigin, origins.plc);
+  assert.deepEqual({ ...current.postgres },
+    { host: 'postgres.railway.internal', port: '5432', database: 'paper', tls: true });
+  assert.equal(ownerWebId('claimtest-abcdefgh'), origins.provider + '/claimtest-abcdefgh');
+  assert.ok(scope.isScopedPostgresUrl('postgres://paper_account_worker_login:x@postgres.railway.internal:5432/paper',
+    'paper_account_worker_login'));
+  assert.ok(!scope.isScopedPostgresUrl('postgres://paper_account_worker_login:x@127.0.0.1:5548/atproto_signed_repo_proof_test',
+    'paper_account_worker_login'));
+  assert.ok(!scope.isScopedPostgresUrl('postgres://other_login:x@postgres.railway.internal:5432/paper',
+    'paper_account_worker_login'));
+  // FUSEKI_ISOLATION_URL in the environment cannot redirect hosted staging.
+  hosted({ FUSEKI_ISOLATION_URL: 'http://evil.railway.internal:3030' });
+  assert.equal(scope.deploymentScope().fusekiOrigin, 'http://fuseki.railway.internal:3030');
+});
+
+test('test mode keeps the fixed local scope; production has none', () => {
+  setEnv({ NODE_ENV: 'test' });
+  assert.equal(scope.deploymentScope(), scope.FIXTURE_SCOPE);
+  assert.equal(ownerWebId('claimtest-abcdefgh'), 'https://paper.example.org/claimtest-abcdefgh');
+  production();
+  assert.throws(() => scope.deploymentScope(), error => error.code === 'DEPLOYMENT_SCOPE_UNAVAILABLE');
+  assert.throws(() => ownerWebId('claimtest-abcdefgh'));
 });
 
 test('the consent issuer still requires its explicit opt-in under hosted staging', () => {
@@ -127,5 +165,9 @@ for (const [name, apply] of [
     assert.throws(issuer, error => error.code === 'OWNER_CONSENT_ISSUER_NOT_RELEASED');
     assert.equal(await sealEvidence(), 'ACCOUNT_SIGNUP_EVIDENCE_NOT_RELEASED');
     assert.equal(await unifiedCreate(), 'UNIFIED_ACCOUNT_RELEASE_GATE_CLOSED');
+    assert.throws(() => coordinatorClient.assertDisposable(), error => error.code === 'ACCOUNT_COORDINATOR_NOT_RELEASED');
+    assert.throws(() => datasetDelegation.assertDisposableProvider(),
+      error => error.code === 'DATASET_ADMIN_DELEGATION_NOT_RELEASED');
+    assert.throws(() => scope.deploymentScope(), error => error.code === 'DEPLOYMENT_SCOPE_UNAVAILABLE');
   });
 }

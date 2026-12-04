@@ -1,4 +1,6 @@
 'use strict';
+const { isHostedStaging } = require('../../utils/paper-release-mode');
+const { deploymentScope } = require('../../utils/paper-deployment-scope');
 const { ownerWebId } = require('./disposable-provider-identity');
 
 /**
@@ -37,13 +39,14 @@ function reject(code) {
   throw error;
 }
 function assertDisposable(env = process.env) {
-  if (env.NODE_ENV !== 'test' ||
+  const hosted = env === process.env && isHostedStaging();
+  if ((!hosted && (env.NODE_ENV !== 'test' ||
       env.APODS_ACCOUNT_COORDINATOR_DISPOSABLE !== 'confirmed' ||
       env.APODS_ACCOUNT_RESERVATION_DISPOSABLE !== 'confirmed' ||
       env.ATPROTO_REPO_PROOF_DISPOSABLE !== 'confirmed' ||
       env.APODS_ATPROTO_DATASET_ADMIN_DELEGATION_DISPOSABLE !== 'confirmed' ||
       env.ATPROTO_FUSEKI_ISOLATION_DISPOSABLE !== 'confirmed' ||
-      env.FUSEKI_ISOLATION_URL !== 'http://127.0.0.1:3041' ||
+      env.FUSEKI_ISOLATION_URL !== 'http://127.0.0.1:3041')) ||
       FORBIDDEN_ENV.some(key => typeof env[key] === 'string' && env[key].length)) {
     reject('ACCOUNT_COORDINATOR_NOT_RELEASED');
   }

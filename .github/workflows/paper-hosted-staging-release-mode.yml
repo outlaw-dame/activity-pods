@@ -13,6 +13,14 @@ on:
       - 'pod-provider/backend/candidates/provider-browser-enrollment.js'
       - 'pod-provider/backend/candidates/provider-enrollment-handoff.js'
       - 'pod-provider/backend/services/unified-account-api.service.js'
+      - 'pod-provider/backend/utils/paper-deployment-scope.js'
+      - 'pod-provider/backend/services/utils/disposable-provider-identity.js'
+      - 'pod-provider/backend/services/utils/atproto-account-coordinator-client.js'
+      - 'pod-provider/backend/services/utils/atproto-dataset-admin-delegation.js'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/account-reservation-*.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/canonical-coordinator-admission.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/pg-v4-bridge-role-admission.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-admin-claim-service.mjs'
       - '.github/workflows/paper-hosted-staging-release-mode.yml'
   workflow_dispatch:
 permissions:

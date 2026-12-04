@@ -1,4 +1,6 @@
 'use strict';
+const { isHostedStaging } = require('../../utils/paper-release-mode');
+const { deploymentScope } = require('../../utils/paper-deployment-scope');
 const { ownerWebId } = require('./disposable-provider-identity');
 
 /**
@@ -41,11 +43,11 @@ function isExactObject(value, keys) {
     keys.every(key => Object.hasOwn(value, key));
 }
 function assertDisposableProvider(env = process.env) {
-  if (env.NODE_ENV !== 'test' ||
+  if (!(env === process.env && isHostedStaging()) && (env.NODE_ENV !== 'test' ||
       env.APODS_ATPROTO_DATASET_ADMIN_DELEGATION_DISPOSABLE !== 'confirmed' ||
       env.ATPROTO_REPO_PROOF_DISPOSABLE !== 'confirmed' ||
       env.ATPROTO_FUSEKI_ISOLATION_DISPOSABLE !== 'confirmed' ||
-      env.FUSEKI_ISOLATION_URL !== 'http://127.0.0.1:3041') {
+      env.FUSEKI_ISOLATION_URL !== 'http://127.0.0.1:3041')) {
     refusal('DATASET_ADMIN_DELEGATION_NOT_RELEASED');
   }
   // A working credential-isolation proof cannot reside in a process that
@@ -62,7 +64,7 @@ function validateTicket(dataset, ticket, now = Date.now()) {
   }
   const claim = ticket.claim;
   if (claim.version !== 1 ||
-      claim.issuer !== 'https://paper.example.org/provider' ||
+      claim.issuer !== deploymentScope().providerOrigin + '/provider' ||
       claim.audience !== 'urn:activitypods:dataset-admin:v1' ||
       claim.dataset !== dataset ||
       claim.ownerWebid !== ownerWebId(dataset) ||

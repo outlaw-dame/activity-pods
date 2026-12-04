@@ -1644,6 +1644,8 @@ module.exports = {
         jsonContext: CONTEXT
       });
 
+      if (c === 'blocks') await this.syncBlockToOutbox(ctx, webId, data, 'block');
+
       return { data: created };
     },
 
@@ -1724,6 +1726,8 @@ module.exports = {
 
       const dataset = getDatasetFromUri(webId);
       await ctx.call('ldp.resource.delete', { resourceUri, webId }, { meta: { dataset } });
+
+      if (container === 'blocks') await this.syncBlockToOutbox(ctx, webId, existing, 'unblock');
 
       return { deleted: true };
     },
@@ -2120,6 +2124,47 @@ module.exports = {
   },
 
   methods: {
+    /**
+     * A block added to (removed from) the dashboard "blocks" list also sends the Block (its Undo) through the
+     * owner's outbox for an ActivityPub subject, so that the block takes effect at the Pod: see
+     * activitypub.block-enforcement. ATProto subjects are left as they are. The settings entry is kept
+     * whatever happens; a failure is logged.
+     */
+    async syncBlockToOutbox(ctx, webId, entry, direction) {
+      const subjectCanonicalId = typeof entry?.subjectCanonicalId === 'string' ? entry.subjectCanonicalId.trim() : '';
+      if (!subjectCanonicalId || !this.isActivityPubBlockEntry(entry)) return null;
+      try {
+        if (direction === 'unblock') {
+          // Another entry for the same subject keeps the block.
+          const key = subjectCanonicalId.toLowerCase();
+          const remaining = await this.listByContainer(ctx, webId, 'blocks');
+          const stillListed = (remaining || []).some(
+            item =>
+              this.isActivityPubBlockEntry(item) &&
+              String(item.subjectCanonicalId || '')
+                .trim()
+                .toLowerCase() === key
+          );
+          if (stillListed) return { sent: 0, reason: 'still-listed' };
+        }
+        return await ctx.call(
+          direction === 'unblock'
+            ? 'activitypub.block-enforcement.unblockFromSettings'
+            : 'activitypub.block-enforcement.blockFromSettings',
+          { ownerUri: webId, subjectCanonicalId, subjectProtocol: entry.subjectProtocol }
+        );
+      } catch (error) {
+        this.logger.warn('[user-settings] could not send the %s for a blocks entry: %s', direction, error.message);
+        return null;
+      }
+    },
+
+    isActivityPubBlockEntry(entry) {
+      const protocol = String(entry?.subjectProtocol || '')
+        .trim()
+        .toLowerCase();
+      return protocol === 'ap' || protocol === 'activitypub';
+    },
     requireModerationCaseDedupeKey(value) {
       const dedupeKey = String(value || '').trim();
       if (!/^[a-f0-9]{32,128}$/i.test(dedupeKey)) {

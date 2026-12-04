@@ -11,9 +11,12 @@ const { prepareForContainer, prepareAppConsent } = require('../../lib/user-setti
 const { normalizeHashtag } = require('../../utils/hashtags');
 const { isEnabled: isBlockEnforcementEnabled } = require('../../lib/block-enforcement');
 const {
+  ATPROTO_LIST_PROTOCOL,
   entryDid: atprotoEntryDid,
+  isAtprotoListProtocol,
   isAtprotoProtocol,
   isDid,
+  listUriOf,
   normalizeAtSubject,
   protocolFamily
 } = require('../../lib/atproto-block-enforcement');
@@ -1424,48 +1427,50 @@ module.exports = {
       const webId = this.requireWebId(ctx);
       const input = ctx.params?.data || ctx.params || {};
       const binding = await this.getAtprotoBindingForWebId(ctx, webId);
+      const hostedHere = !this.isExternalAtprotoBinding(binding);
+
+      // Accounts hosted on this PDS: mutes are the Settings mutes themselves (the PDS serves app.bsky.graph.getMutes
+      // from them) and blocks are the block records in the owner's own repo. No AppView read.
+      if (hostedHere) {
+        const state = await this.fetchHostedAtprotoModerationState(ctx, webId);
+        return {
+          data: {
+            pdsUrl: binding.atprotoPdsUrl,
+            did: binding.atprotoDid,
+            handle: binding.atprotoHandle,
+            mutes: state.mutes,
+            blocks: state.blocks,
+            mutesSource: 'settings',
+            blocksSource: 'repo',
+            fetchedAt: new Date().toISOString()
+          }
+        };
+      }
+
       const credentials = await this.resolveAtprotoSyncCredentials(ctx, webId, input, binding);
       const pdsUrl = credentials.pdsUrl;
       const limit = this.clampInt(input.limit, 50, 1, 100);
       const maxPages = this.clampInt(input.maxPages, 5, 1, 20);
-
-      const hostedHere = !this.isExternalAtprotoBinding(binding);
       const session =
         credentials.mode === 'managed-internal'
           ? await this.createManagedAtprotoSession(pdsUrl, webId)
           : await this.createAtprotoSession(pdsUrl, credentials.identifier, credentials.password);
-      let mutes;
-      let mutesUnavailable = false;
-      try {
-        mutes = await this.fetchAtprotoPagedList({
-          pdsUrl,
-          accessJwt: session.accessJwt,
-          path: '/xrpc/app.bsky.graph.getMutes',
-          listField: 'mutes',
-          limit,
-          maxPages
-        });
-      } catch (error) {
-        // getMutes is an AppView (app.bsky.*) read; our PDS does not serve it. Blocks come from the repo below.
-        if (!hostedHere) throw error;
-        this.logger.warn('[ATProtoSync] Mutes are not available from this PDS: %s', error.message);
-        mutes = [];
-        mutesUnavailable = true;
-      }
-      // Blocks are records in the owner's own repo: read them there for accounts hosted on this PDS
-      // (app.bsky.graph.getBlocks is an AppView read that this PDS does not serve).
-      const blocks = hostedHere
-        ? ((await ctx.call('atproto.block-enforcement.listRepoBlocks', { ownerUri: webId }))?.blocks || []).map(
-            record => ({ did: record.subjectDid, uri: record.uri, createdAt: record.createdAt })
-          )
-        : await this.fetchAtprotoPagedList({
-            pdsUrl,
-            accessJwt: session.accessJwt,
-            path: '/xrpc/app.bsky.graph.getBlocks',
-            listField: 'blocks',
-            limit,
-            maxPages
-          });
+      const mutes = await this.fetchAtprotoPagedList({
+        pdsUrl,
+        accessJwt: session.accessJwt,
+        path: '/xrpc/app.bsky.graph.getMutes',
+        listField: 'mutes',
+        limit,
+        maxPages
+      });
+      const blocks = await this.fetchAtprotoPagedList({
+        pdsUrl,
+        accessJwt: session.accessJwt,
+        path: '/xrpc/app.bsky.graph.getBlocks',
+        listField: 'blocks',
+        limit,
+        maxPages
+      });
 
       return {
         data: {
@@ -1474,8 +1479,8 @@ module.exports = {
           handle: binding.atprotoHandle,
           mutes,
           blocks,
-          blocksSource: hostedHere ? 'repo' : 'appview',
-          ...(mutesUnavailable ? { mutesUnavailable: true } : {}),
+          mutesSource: 'appview',
+          blocksSource: 'appview',
           fetchedAt: new Date().toISOString()
         }
       };
@@ -1505,12 +1510,24 @@ module.exports = {
       const muteIds = fetched.data.mutes.map(item => this.extractAtprotoSubjectId(item)).filter(Boolean);
       const blockIds = fetched.data.blocks.map(item => this.extractAtprotoSubjectId(item)).filter(Boolean);
 
-      const mutesResult = await this.syncAtprotoSubjectsIntoContainer(ctx, webId, 'mutes', muteIds, replace);
-      // Blocks read from the owner's own repo are merged both ways (see reconcileRepoBlocks), whatever `replace`.
-      const blocksResult =
-        fetched.data.blocksSource === 'repo'
-          ? await this.reconcileRepoBlocks(ctx, webId)
-          : await this.syncAtprotoSubjectsIntoContainer(ctx, webId, 'blocks', blockIds, replace);
+      // Mutes of an account hosted here are the Settings mutes themselves: nothing to copy.
+      const mutesResult =
+        fetched.data.mutesSource === 'settings'
+          ? { created: 0, deleted: 0, totalAfterSync: muteIds.length }
+          : await this.syncAtprotoSubjectsIntoContainer(ctx, webId, 'mutes', muteIds, replace);
+      // Blocks read from the owner's own repo are merged both ways (see reconcileRepoBlocks), whatever `replace`;
+      // so are block-list subscriptions.
+      let blocksResult;
+      if (fetched.data.blocksSource === 'repo') {
+        blocksResult = await this.reconcileRepoBlocks(ctx, webId);
+        const lists = await this.reconcileRepoListBlocks(ctx, webId).catch(error => {
+          this.logger.warn('[ATProtoSync] Could not sync block lists with the repo: %s', error.message);
+          return null;
+        });
+        if (lists) blocksResult = { ...blocksResult, lists };
+      } else {
+        blocksResult = await this.syncAtprotoSubjectsIntoContainer(ctx, webId, 'blocks', blockIds, replace);
+      }
 
       return {
         data: {
@@ -1675,6 +1692,122 @@ module.exports = {
       }
     },
 
+    /**
+     * Internal (no route): a block-list subscription (app.bsky.graph.listblock record) was written to or deleted
+     * from the owner's own repo, for instance by an ATProto app. The Settings "blocks" list follows. Idempotent.
+     */
+    applyRepoListBlockChange: {
+      visibility: 'public',
+      params: {
+        webId: { type: 'string', min: 1 },
+        listUri: { type: 'string', min: 1 },
+        change: { type: 'enum', values: ['created', 'deleted'] }
+      },
+      async handler(ctx) {
+        const { webId, change } = ctx.params;
+        const listUri = listUriOf(ctx.params.listUri);
+        if (!listUri) throw new MoleculerError('listUri must be an at:// list URI', 400, 'VALIDATION_ERROR');
+        const matching = (await this.listByContainer(ctx, webId, 'blocks', { skipAtprotoMirror: true })).filter(
+          entry => this.listBlockEntryUri(entry) === listUri
+        );
+        if (change === 'created') {
+          if (matching.length > 0) return { created: 0, deleted: 0 };
+          await this.createSettingsResource(ctx, webId, 'blocks', {
+            subjectCanonicalId: listUri,
+            subjectProtocol: ATPROTO_LIST_PROTOCOL
+          });
+          return { created: 1, deleted: 0 };
+        }
+        const dataset = getDatasetFromUri(webId);
+        let deleted = 0;
+        for (const entry of matching) {
+          const resourceUri = entry?.['@id'] || entry?.id;
+          if (!resourceUri) continue;
+          await ctx.call('ldp.resource.delete', { resourceUri, webId }, { meta: { dataset } });
+          deleted += 1;
+        }
+        return { created: 0, deleted };
+      }
+    },
+
+    /** Internal (no route): the owner changed their ATProto preferences in an ATProto app; labelers follow. */
+    applyAtprotoPreferencesChange: {
+      visibility: 'public',
+      params: { webId: { type: 'string', min: 1 } },
+      async handler(ctx) {
+        const { webId } = ctx.params;
+        const preferences = await ctx.call('atproto.block-enforcement.getPreferences', { ownerUri: webId });
+        const labelers = Array.isArray(preferences?.labelers) ? preferences.labelers.filter(isDid) : [];
+        await this.syncAtprotoLabelersIntoTrustSources(ctx, webId, labelers);
+        return { labelers: labelers.length };
+      }
+    },
+
+    /**
+     * Internal (the sidecar's app.bsky.graph.getMutes): the DIDs of the owner's ATProto mutes in Settings, newest
+     * first. Entries naming a handle are resolved to their DID (a few per call) and keep it.
+     */
+    listAtprotoMuteDids: {
+      visibility: 'public',
+      params: { webId: { type: 'string', min: 1 } },
+      async handler(ctx) {
+        const { webId } = ctx.params;
+        const entries = await this.listByContainer(ctx, webId, 'mutes', { skipAtprotoMirror: true });
+        const dids = [];
+        let resolved = 0;
+        for (const entry of entries) {
+          if (!isAtprotoProtocol(entry?.subjectProtocol)) continue;
+          let did = atprotoEntryDid(entry);
+          if (!did && resolved < 20) {
+            resolved += 1;
+            did = await this.resolveEntrySubjectDid(ctx, webId, entry, 'mutes');
+          }
+          if (did && !dids.includes(did)) dids.push(did);
+        }
+        return { dids };
+      }
+    },
+
+    /** Internal (the sidecar's app.bsky.graph.muteActor): add an ATProto mute to Settings. Private, no record. */
+    addAtprotoMute: {
+      visibility: 'public',
+      params: { webId: { type: 'string', min: 1 }, did: { type: 'string', min: 1 } },
+      async handler(ctx) {
+        const { webId, did } = ctx.params;
+        if (!isDid(did)) throw new MoleculerError('did must be a DID', 400, 'VALIDATION_ERROR');
+        const entries = await this.listByContainer(ctx, webId, 'mutes', { skipAtprotoMirror: true });
+        if (entries.some(entry => atprotoEntryDid(entry) === did)) return { created: false };
+        await this.createSettingsResource(ctx, webId, 'mutes', {
+          subjectCanonicalId: did,
+          subjectProtocol: 'atproto',
+          subjectDid: did
+        });
+        return { created: true };
+      }
+    },
+
+    /** Internal (the sidecar's app.bsky.graph.unmuteActor): remove the ATProto mutes of this DID from Settings. */
+    removeAtprotoMute: {
+      visibility: 'public',
+      params: { webId: { type: 'string', min: 1 }, did: { type: 'string', min: 1 } },
+      async handler(ctx) {
+        const { webId, did } = ctx.params;
+        if (!isDid(did)) throw new MoleculerError('did must be a DID', 400, 'VALIDATION_ERROR');
+        const entries = (await this.listByContainer(ctx, webId, 'mutes', { skipAtprotoMirror: true })).filter(
+          entry => atprotoEntryDid(entry) === did
+        );
+        const dataset = getDatasetFromUri(webId);
+        let deleted = 0;
+        for (const entry of entries) {
+          const resourceUri = entry?.['@id'] || entry?.id;
+          if (!resourceUri) continue;
+          await ctx.call('ldp.resource.delete', { resourceUri, webId }, { meta: { dataset } });
+          deleted += 1;
+        }
+        return { deleted };
+      }
+    },
+
     async list(ctx) {
       const webId = this.requireWebId(ctx);
       const c = this.requireContainer(ctx.params.container);
@@ -1691,6 +1824,12 @@ module.exports = {
       // An ATProto block is recorded against a DID: resolve a handle first, so the entry and the repo record
       // name the same account (and a notice of the new record finds this entry).
       if (c === 'blocks') await this.addSubjectDidToAtprotoBlock(ctx, data);
+
+      // A Bluesky block list: subscribe first (the list must be a moderation list), then keep one entry per list.
+      if (c === 'blocks' && isAtprotoListProtocol(data.subjectProtocol)) {
+        const existing = await this.subscribeBlockListEntry(ctx, webId, data);
+        if (existing) return { data: existing };
+      }
 
       const uri = this.dataContainer(webId);
 
@@ -1720,6 +1859,7 @@ module.exports = {
       });
 
       if (c === 'blocks') await this.syncBlockEntry(ctx, webId, data, 'block');
+      if (c === 'trust-sources' && this.isAtprotoLabelerSource(data)) await this.pushLabelersToPreferences(ctx, webId);
 
       return { data: created };
     },
@@ -1770,6 +1910,13 @@ module.exports = {
         webId
       });
 
+      if (
+        container === 'trust-sources' &&
+        (this.isAtprotoLabelerSource(existing) || this.isAtprotoLabelerSource(next))
+      ) {
+        await this.pushLabelersToPreferences(ctx, webId);
+      }
+
       return { data: next };
     },
 
@@ -1803,6 +1950,12 @@ module.exports = {
       await ctx.call('ldp.resource.delete', { resourceUri, webId }, { meta: { dataset } });
 
       if (container === 'blocks') await this.syncBlockEntry(ctx, webId, existing, 'unblock');
+      if (container === 'blocks' && isAtprotoListProtocol(existing?.subjectProtocol)) {
+        await this.unsubscribeBlockListEntry(ctx, webId, existing);
+      }
+      if (container === 'trust-sources' && this.isAtprotoLabelerSource(existing)) {
+        await this.pushLabelersToPreferences(ctx, webId);
+      }
 
       return { deleted: true };
     },
@@ -2330,6 +2483,175 @@ module.exports = {
       return binding?.atprotoManaged === false || binding?.atprotoSource === 'external';
     },
 
+    /** The list URI of a Settings block-list entry, or null. */
+    listBlockEntryUri(entry) {
+      if (!entry || !isAtprotoListProtocol(entry.subjectProtocol)) return null;
+      return listUriOf(entry.subjectCanonicalId);
+    },
+
+    /**
+     * A new Settings block-list entry: write the listblock record (the sidecar resolves a bsky.app link or a handle
+     * URI and refuses anything but a moderation list), then name the list by its at:// URI on the entry. Returns the
+     * existing entry when the list is already in Settings (one entry per list). A refusal is the API's answer.
+     */
+    async subscribeBlockListEntry(ctx, webId, data) {
+      const requested = String(data.subjectCanonicalId || '').trim();
+      let result;
+      try {
+        result = await ctx.call('atproto.block-enforcement.subscribeListFromSettings', {
+          ownerUri: webId,
+          list: requested
+        });
+      } catch (error) {
+        const status = Number(error?.status || error?.code) || 502;
+        throw new MoleculerError(
+          error?.message || 'Could not subscribe to the block list',
+          status >= 400 && status < 600 ? status : 502,
+          typeof error?.code === 'string' ? error.code : 'ATPROTO_BLOCK_LIST_FAILED'
+        );
+      }
+      const listUri = listUriOf(result?.listUri) || listUriOf(requested);
+      if (listUri) data.subjectCanonicalId = listUri;
+      if (!data.name && typeof result?.name === 'string' && result.name) data.name = result.name.slice(0, 200);
+      if (!listUri) return null;
+      const entries = await this.listByContainer(ctx, webId, 'blocks', { skipAtprotoMirror: true });
+      return entries.find(entry => this.listBlockEntryUri(entry) === listUri) || null;
+    },
+
+    /** A Settings block-list entry was removed: leave the list, unless another entry still names it. */
+    async unsubscribeBlockListEntry(ctx, webId, entry) {
+      const listUri = this.listBlockEntryUri(entry);
+      if (!listUri) return null;
+      try {
+        const remaining = await this.listByContainer(ctx, webId, 'blocks', { skipAtprotoMirror: true });
+        if (remaining.some(item => this.listBlockEntryUri(item) === listUri))
+          return { deleted: 0, reason: 'still-listed' };
+        return await ctx.call('atproto.block-enforcement.unsubscribeListFromSettings', {
+          ownerUri: webId,
+          list: listUri
+        });
+      } catch (error) {
+        this.logger.warn('[user-settings] could not leave the block list %s: %s', listUri, error.message);
+        return null;
+      }
+    },
+
+    /**
+     * Keep the block-list entries of Settings and the owner's listblock records in step, both ways (as
+     * reconcileRepoBlocks does for blocks): a record with no entry gets one; an entry whose records were all
+     * deleted after it was made is removed; any other entry with no record gets its record written.
+     */
+    async reconcileRepoListBlocks(ctx, webId) {
+      const repo = await ctx.call('atproto.block-enforcement.listRepoListBlocks', { ownerUri: webId });
+      const entries = await this.listByContainer(ctx, webId, 'blocks', { skipAtprotoMirror: true });
+      const byList = new Map();
+      for (const entry of entries) {
+        const listUri = this.listBlockEntryUri(entry);
+        if (!listUri) continue;
+        if (!byList.has(listUri)) byList.set(listUri, []);
+        byList.get(listUri).push(entry);
+      }
+      const active = new Set(
+        (Array.isArray(repo?.lists) ? repo.lists : []).map(r => listUriOf(r?.listUri)).filter(Boolean)
+      );
+      const removedAt = new Map(
+        (Array.isArray(repo?.removed) ? repo.removed : [])
+          .filter(r => listUriOf(r?.listUri) && !active.has(r.listUri))
+          .map(r => [r.listUri, Date.parse(r.deletedAt) || 0])
+      );
+      let created = 0;
+      let deleted = 0;
+      let rewritten = 0;
+      for (const listUri of active) {
+        if (byList.has(listUri)) continue;
+        await this.createSettingsResource(ctx, webId, 'blocks', {
+          subjectCanonicalId: listUri,
+          subjectProtocol: ATPROTO_LIST_PROTOCOL
+        });
+        created += 1;
+      }
+      const dataset = getDatasetFromUri(webId);
+      for (const [listUri, list] of byList.entries()) {
+        if (active.has(listUri)) continue;
+        const removed = removedAt.get(listUri);
+        if (removed && list.every(entry => (Date.parse(entry?.createdAt) || 0) <= removed)) {
+          for (const entry of list) {
+            const resourceUri = entry?.['@id'] || entry?.id;
+            if (!resourceUri) continue;
+            await ctx.call('ldp.resource.delete', { resourceUri, webId }, { meta: { dataset } });
+            deleted += 1;
+          }
+        } else if (isBlockEnforcementEnabled()) {
+          try {
+            await ctx.call('atproto.block-enforcement.subscribeListFromSettings', { ownerUri: webId, list: listUri });
+            rewritten += 1;
+          } catch (error) {
+            this.logger.warn('[user-settings] could not write the block-list record of %s: %s', listUri, error.message);
+          }
+        }
+      }
+      return { created, deleted, rewritten };
+    },
+
+    isAtprotoLabelerSource(resource) {
+      return String(resource?.sourceType || '').toLowerCase() === 'atproto-labeler';
+    },
+
+    /**
+     * Settings -> ATProto preferences: the enabled ATProto labelers of the owner's trust sources become the
+     * labelersPref the sidecar keeps for accounts hosted there (the default Bluesky labeler is implicit in Bluesky
+     * apps and is not listed). Other preferences are kept. Logged, never fatal.
+     */
+    async pushLabelersToPreferences(ctx, webId) {
+      try {
+        const binding = await this.getAtprotoBindingForWebId(ctx, webId).catch(() => null);
+        if (!binding || this.isExternalAtprotoBinding(binding)) return null;
+        const sources = await this.listByContainer(ctx, webId, 'trust-sources', {
+          seedProviderDefaults: false,
+          skipAtprotoMirror: true
+        });
+        const labelers = [
+          ...new Set(
+            sources
+              .filter(item => this.isAtprotoLabelerSource(item) && item.enabled !== false && isDid(item.source))
+              .filter(item => !this.isDefaultBlueskyTrustSourceSafe(item))
+              .map(item => item.source.trim())
+          )
+        ].slice(0, 100);
+        return await ctx.call('atproto.block-enforcement.setLabelers', { ownerUri: webId, labelers });
+      } catch (error) {
+        this.logger.warn('[user-settings] could not set the ATProto labelers from Settings: %s', error.message);
+        return null;
+      }
+    },
+
+    isDefaultBlueskyTrustSourceSafe(resource) {
+      try {
+        return this.isDefaultBlueskyTrustSource(resource);
+      } catch {
+        return false;
+      }
+    },
+
+    /** Mutes, blocks and labelers of an account hosted on this PDS, from this Pod and the sidecar (no AppView). */
+    async fetchHostedAtprotoModerationState(ctx, webId) {
+      const mutes = (await this.listByContainer(ctx, webId, 'mutes', { skipAtprotoMirror: true }))
+        .filter(entry => isAtprotoProtocol(entry?.subjectProtocol))
+        .map(entry => ({ did: atprotoEntryDid(entry) || undefined, handle: entry.subjectCanonicalId }))
+        .map(item => (item.did ? { did: item.did } : { handle: item.handle }));
+      const blocks = (
+        (await ctx.call('atproto.block-enforcement.listRepoBlocks', { ownerUri: webId }))?.blocks || []
+      ).map(record => ({ did: record.subjectDid, uri: record.uri, createdAt: record.createdAt }));
+      const preferences = await ctx
+        .call('atproto.block-enforcement.getPreferences', { ownerUri: webId })
+        .catch(error => {
+          this.logger.warn('[ATProtoSync] Could not read the ATProto preferences: %s', error.message);
+          return null;
+        });
+      const labelerDids = Array.isArray(preferences?.labelers) ? preferences.labelers.filter(isDid) : null;
+      return { mutes, blocks, labelerDids };
+    },
+
     /**
      * Keep the ATProto entries of the Settings "blocks" list and the owner's own repo in step, both ways:
      *  - a block record with no entry (written by an ATProto app) gets an entry;
@@ -2404,7 +2726,7 @@ module.exports = {
       return { created, deleted, rewritten, totalAfterSync: byDid.size + created - deleted };
     },
 
-    async resolveEntrySubjectDid(ctx, webId, entry) {
+    async resolveEntrySubjectDid(ctx, webId, entry, container = 'blocks') {
       const resourceUri = entry?.['@id'] || entry?.id;
       try {
         const described = await ctx.call('atproto.block-enforcement.describeSubject', {
@@ -2412,7 +2734,7 @@ module.exports = {
         });
         if (!isDid(described?.did)) return null;
         if (resourceUri) {
-          const { data: next, error } = prepareForContainer('blocks', {
+          const { data: next, error } = prepareForContainer(container, {
             ...entry,
             subjectDid: described.did,
             updatedAt: new Date().toISOString()
@@ -5119,6 +5441,11 @@ module.exports = {
     },
 
     async fetchAtprotoModerationState(ctx, webId, binding, { includeBlocks = true } = {}) {
+      if (!this.isExternalAtprotoBinding(binding)) {
+        // Hosted on this PDS: Settings mutes, repo blocks, preferences kept by the sidecar. No AppView.
+        const state = await this.fetchHostedAtprotoModerationState(ctx, webId);
+        return { ...state, blocks: includeBlocks ? state.blocks : [] };
+      }
       const credentials = await this.resolveAtprotoSyncCredentials(ctx, webId, {}, binding);
       const pdsUrl = credentials.pdsUrl;
 
@@ -5549,26 +5876,34 @@ module.exports = {
         const binding = await this.getAtprotoBindingForWebId(ctx, webId).catch(() => null);
         if (!binding) return;
 
-        // Accounts hosted on this PDS: blocks are the block records in the owner's own repo (the AppView read
-        // below, app.bsky.graph.getBlocks, is not served by this PDS).
-        const hostedHere = !this.isExternalAtprotoBinding(binding);
-        if (hostedHere) {
+        // Accounts hosted on this PDS: blocks and block lists are records in the owner's own repo, mutes are the
+        // Settings mutes themselves, labelers come from the preferences the sidecar keeps. No AppView read.
+        if (!this.isExternalAtprotoBinding(binding)) {
           await this.reconcileRepoBlocks(ctx, webId).catch(error => {
             this.logger.warn('[ATProtoSync] Could not sync blocks with the repo: %s', error.message);
           });
+          await this.reconcileRepoListBlocks(ctx, webId).catch(error => {
+            this.logger.warn('[ATProtoSync] Could not sync block lists with the repo: %s', error.message);
+          });
+          const preferences = await ctx
+            .call('atproto.block-enforcement.getPreferences', { ownerUri: webId })
+            .catch(error => {
+              this.logger.warn('[ATProtoSync] Could not read the ATProto preferences: %s', error.message);
+              return null;
+            });
+          if (preferences && Array.isArray(preferences.labelers)) {
+            await this.syncAtprotoLabelersIntoTrustSources(ctx, webId, preferences.labelers.filter(isDid));
+          }
+          return;
         }
 
-        const mirror = await this.fetchAtprotoModerationState(ctx, webId, binding, {
-          includeBlocks: !hostedHere
-        }).catch(() => null);
+        const mirror = await this.fetchAtprotoModerationState(ctx, webId, binding).catch(() => null);
         if (!mirror) return;
 
         const muteIds = mirror.mutes.map(item => this.extractAtprotoSubjectId(item)).filter(Boolean);
         await this.syncAtprotoSubjectsIntoContainer(ctx, webId, 'mutes', muteIds, true);
-        if (!hostedHere) {
-          const blockIds = mirror.blocks.map(item => this.extractAtprotoSubjectId(item)).filter(Boolean);
-          await this.syncAtprotoSubjectsIntoContainer(ctx, webId, 'blocks', blockIds, true);
-        }
+        const blockIds = mirror.blocks.map(item => this.extractAtprotoSubjectId(item)).filter(Boolean);
+        await this.syncAtprotoSubjectsIntoContainer(ctx, webId, 'blocks', blockIds, true);
         await this.syncAtprotoLabelersIntoTrustSources(ctx, webId, mirror.labelerDids);
       } finally {
         this._atprotoMirrorLastRunByWebId.set(webId, Date.now());
@@ -6161,7 +6496,7 @@ module.exports = {
 
         if (!isExternal) {
           const mirror = await this.fetchAtprotoModerationState(ctx, webId, binding).catch(() => null);
-          if (mirror) {
+          if (mirror && Array.isArray(mirror.labelerDids)) {
             await this.syncAtprotoLabelersIntoTrustSources(ctx, webId, mirror.labelerDids);
           }
         }

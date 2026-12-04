@@ -17,6 +17,12 @@ const INVALIDATE_EVENT = 'atproto.block-enforcement.invalidate';
 const ATPROTO_SUBJECT_PROTOCOLS = new Set(['atproto', 'at']);
 const AP_SUBJECT_PROTOCOLS = new Set(['ap', 'activitypub']);
 const DID_RE = /^did:[a-z]+:[a-zA-Z0-9._:%-]*[a-zA-Z0-9._-]$/u;
+// A Settings "blocks" entry whose subject is a Bluesky moderation list (a block list subscription,
+// app.bsky.graph.listblock) rather than one account. Its own protocol value, so no code that reads ATProto
+// account entries ever takes a list URI for the DID of its owner.
+const ATPROTO_LIST_PROTOCOL = 'atproto-list';
+const LIST_URI_RE =
+  /^at:\/\/(did:[a-z]+:[a-zA-Z0-9._:%-]*[a-zA-Z0-9._-])\/app\.bsky\.graph\.list\/([A-Za-z0-9._:~-]{1,512})$/u;
 
 function protocolFamily(subjectProtocol) {
   const protocol = String(subjectProtocol || '')
@@ -29,6 +35,20 @@ function protocolFamily(subjectProtocol) {
 
 function isAtprotoProtocol(subjectProtocol) {
   return protocolFamily(subjectProtocol) === 'atproto';
+}
+
+function isAtprotoListProtocol(subjectProtocol) {
+  return (
+    String(subjectProtocol || '')
+      .trim()
+      .toLowerCase() === ATPROTO_LIST_PROTOCOL
+  );
+}
+
+/** An at:// list URI with a DID authority (as the sidecar returns it), or null. */
+function listUriOf(value) {
+  const uri = typeof value === 'string' ? value.trim() : '';
+  return LIST_URI_RE.test(uri) ? uri : null;
 }
 
 function isDid(value) {
@@ -85,12 +105,15 @@ async function splitAtprotoRecipients(caller, logger, { did, recipients }) {
 }
 
 module.exports = {
+  ATPROTO_LIST_PROTOCOL,
   SERVICE,
   INVALIDATE_EVENT,
   didOfActorRef,
   entryDid,
+  isAtprotoListProtocol,
   isAtprotoProtocol,
   isDid,
+  listUriOf,
   normalizeAtSubject,
   protocolFamily,
   splitAtprotoRecipients

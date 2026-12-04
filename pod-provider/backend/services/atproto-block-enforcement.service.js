@@ -15,7 +15,16 @@
 //  - listRepoBlocks: the owner's own block records, for keeping Settings in step with the repo.
 //  - findLinkedSubject: the same person's account on the other protocol, only when both sides name each other
 //    (ActivityPub actor alsoKnownAs lists at://<did> AND the DID document's alsoKnownAs lists the actor URL).
-//  - POST /api/internal/atproto-blocks/notify: the sidecar's notice of a block record change.
+//  - subscribeListFromSettings / unsubscribeListFromSettings / listRepoListBlocks: Bluesky block lists
+//    (app.bsky.graph.listblock records in the owner's repo). A subscription blocks every member of the moderation
+//    list, mutually, like a block; the sidecar reads the members from the list owner's repo and folds them into
+//    its relationships answer, so the checks here cover list blocks unchanged.
+//  - getPreferences / setLabelers: the owner's ATProto preferences, kept by the sidecar for accounts hosted
+//    there (app.bsky.actor.getPreferences), and the labelers chosen in Settings.
+//  - POST /api/internal/atproto-blocks/notify: the sidecar's notice of a block record change, a block-list
+//    subscription change, a change of a subscribed list's members, or a preferences change.
+//  - POST /api/internal/atproto-moderation/mutes[/add|/remove]: the sidecar serves app.bsky.graph.muteActor,
+//    unmuteActor and getMutes from the owner's private Settings mutes (one-directional, never a repo record).
 //
 // On by default; POD_BLOCK_ENFORCEMENT=false turns enforcement, record writes and linking off. Fails open: when
 // a check cannot run, the interaction goes through and a warning is logged.
@@ -29,6 +38,7 @@ const {
   INVALIDATE_EVENT,
   isAtprotoProtocol,
   isDid,
+  listUriOf,
   normalizeAtSubject,
   protocolFamily
 } = require('../lib/atproto-block-enforcement');
@@ -39,7 +49,9 @@ const DEFAULT_LINK_CACHE_TTL_MS = 10 * 60 * 1000;
 const CACHE_MAX_OWNERS = 5000;
 const CACHE_MAX_DIDS_PER_OWNER = 2000;
 const LINK_CACHE_MAX = 5000;
-const NOTIFY_EVENTS = new Set(['block.created', 'block.deleted']);
+const BLOCK_EVENTS = new Set(['block.created', 'block.deleted']);
+const LIST_BLOCK_EVENTS = new Set(['listblock.created', 'listblock.deleted']);
+const MAX_NOTICE_OWNERS = 500;
 
 function positiveInteger(raw, fallback) {
   return /^[1-9]\d*$/u.test(String(raw || '')) ? Number(raw) : fallback;
@@ -74,7 +86,8 @@ module.exports = {
     timeoutMs: positiveInteger(process.env.ATPROTO_BLOCKS_TIMEOUT_MS, 5000),
     cacheTtlMs: positiveInteger(process.env.POD_BLOCK_ENFORCEMENT_CACHE_TTL_MS, DEFAULT_CACHE_TTL_MS),
     linkCacheTtlMs: DEFAULT_LINK_CACHE_TTL_MS,
-    routePath: '/api/internal/atproto-blocks'
+    routePath: '/api/internal/atproto-blocks',
+    moderationRoutePath: '/api/internal/atproto-moderation'
   },
   created() {
     // ownerUri -> Map(did -> { value, expiresAt })
@@ -106,6 +119,29 @@ module.exports = {
         },
         aliases: {
           'POST /notify': 'atproto.block-enforcement.receiveNotification'
+        }
+      },
+      toBottom: false
+    });
+    // The sidecar's app.bsky.graph mutes read and write the owner's Settings mutes.
+    await this.broker.call('api.addRoute', {
+      route: {
+        name: 'atproto-moderation-internal',
+        path: this.settings.moderationRoutePath,
+        authorization: false,
+        authentication: false,
+        bodyParsers: { json: { strict: true, limit: '16kb' } },
+        onBeforeCall: (ctx, route, req) => {
+          const authHeader = (req.headers.authorization || req.headers.Authorization || '').trim();
+          if (!this.safeTokenEquals(bearerToken, this.parseBearerToken(authHeader))) {
+            throw new WebErrors.UnAuthorizedError(WebErrors.ERR_INVALID_TOKEN, null, 'Unauthorized');
+          }
+          ctx.meta.$responseHeaders = { ...(ctx.meta.$responseHeaders || {}), 'Cache-Control': 'no-store' };
+        },
+        aliases: {
+          'POST /mutes': 'atproto.block-enforcement.sidecarListMutes',
+          'POST /mutes/add': 'atproto.block-enforcement.sidecarAddMute',
+          'POST /mutes/remove': 'atproto.block-enforcement.sidecarRemoveMute'
         }
       },
       toBottom: false
@@ -201,6 +237,108 @@ module.exports = {
         return this.findLinkedSubject(ctx, ctx.params);
       }
     },
+    subscribeListFromSettings: {
+      visibility: 'public',
+      params: {
+        ownerUri: { type: 'string', min: 1 },
+        list: { type: 'string', min: 1, max: 2048 }
+      },
+      async handler(ctx) {
+        const { ownerUri, list } = ctx.params;
+        if (!isEnabled()) return { written: false, reason: 'disabled' };
+        const result = await this.sidecarRequest('POST', '/api/internal/atproto/blocks/lists', {
+          canonicalAccountId: ownerUri,
+          list: list.trim()
+        });
+        await this.invalidateOwner(ctx, ownerUri);
+        return {
+          written: result.created === true,
+          reason: result.created === true ? undefined : 'already-subscribed',
+          listUri: listUriOf(result.listUri),
+          name: typeof result.name === 'string' ? result.name : null,
+          uri: result.uri || null
+        };
+      }
+    },
+    unsubscribeListFromSettings: {
+      visibility: 'public',
+      params: {
+        ownerUri: { type: 'string', min: 1 },
+        list: { type: 'string', min: 1, max: 2048 }
+      },
+      async handler(ctx) {
+        const { ownerUri, list } = ctx.params;
+        if (!isEnabled()) return { deleted: 0, reason: 'disabled' };
+        const result = await this.sidecarRequest('POST', '/api/internal/atproto/blocks/lists/remove', {
+          canonicalAccountId: ownerUri,
+          list: list.trim()
+        });
+        await this.invalidateOwner(ctx, ownerUri);
+        return { deleted: Number(result.deleted) || 0, listUri: listUriOf(result.listUri) };
+      }
+    },
+    listRepoListBlocks: {
+      visibility: 'public',
+      params: { ownerUri: { type: 'string', min: 1 } },
+      async handler(ctx) {
+        return this.sidecarRequest(
+          'GET',
+          `/api/internal/atproto/blocks/lists?canonicalAccountId=${encodeURIComponent(ctx.params.ownerUri)}`
+        );
+      }
+    },
+    getPreferences: {
+      visibility: 'public',
+      params: { ownerUri: { type: 'string', min: 1 } },
+      async handler(ctx) {
+        return this.sidecarRequest(
+          'GET',
+          `/api/internal/atproto/preferences?canonicalAccountId=${encodeURIComponent(ctx.params.ownerUri)}`
+        );
+      }
+    },
+    setLabelers: {
+      visibility: 'public',
+      params: {
+        ownerUri: { type: 'string', min: 1 },
+        labelers: { type: 'array', items: 'string', max: 100 }
+      },
+      async handler(ctx) {
+        return this.sidecarRequest('POST', '/api/internal/atproto/preferences/labelers', {
+          canonicalAccountId: ctx.params.ownerUri,
+          labelers: ctx.params.labelers
+        });
+      }
+    },
+    sidecarListMutes: {
+      async handler(ctx) {
+        const webId = this.requireOwnerParam(ctx);
+        if (!webId) return { error: 'invalid_request', message: 'canonicalAccountId is required' };
+        return ctx.call('user-settings-api.listAtprotoMuteDids', { webId });
+      }
+    },
+    sidecarAddMute: {
+      async handler(ctx) {
+        const webId = this.requireOwnerParam(ctx);
+        const did = ctx.params && ctx.params.did;
+        if (!webId || !isDid(did)) {
+          ctx.meta.$statusCode = 400;
+          return { error: 'invalid_request', message: 'canonicalAccountId and did are required' };
+        }
+        return ctx.call('user-settings-api.addAtprotoMute', { webId, did });
+      }
+    },
+    sidecarRemoveMute: {
+      async handler(ctx) {
+        const webId = this.requireOwnerParam(ctx);
+        const did = ctx.params && ctx.params.did;
+        if (!webId || !isDid(did)) {
+          ctx.meta.$statusCode = 400;
+          return { error: 'invalid_request', message: 'canonicalAccountId and did are required' };
+        }
+        return ctx.call('user-settings-api.removeAtprotoMute', { webId, did });
+      }
+    },
     invalidate: {
       visibility: 'public',
       params: { ownerUri: { type: 'string', min: 1 } },
@@ -221,6 +359,12 @@ module.exports = {
     }
   },
   methods: {
+    requireOwnerParam(ctx) {
+      const webId = ctx.params && ctx.params.canonicalAccountId;
+      if (isHttpUri(webId)) return webId;
+      ctx.meta.$statusCode = 400;
+      return null;
+    },
     parseBearerToken(authHeader) {
       const match = /^Bearer\s+(\S+)$/iu.exec(String(authHeader || '').trim());
       return match ? match[1] : null;
@@ -511,13 +655,17 @@ module.exports = {
     // --------------------------------------------------------------------------------------- sidecar notices
 
     async receiveNotification(ctx, params) {
-      const { event, blockerDid, subjectDid, blockerCanonicalAccountId, subjectCanonicalAccountId } = params;
-      if (!NOTIFY_EVENTS.has(event) || !isDid(blockerDid) || !isDid(subjectDid)) {
-        ctx.meta.$statusCode = 400;
-        return { error: 'invalid_request', message: 'event, blockerDid and subjectDid are required' };
-      }
-      const owners = [blockerCanonicalAccountId, subjectCanonicalAccountId].filter(isHttpUri);
-      for (const ownerUri of owners) {
+      const event = params && params.event;
+      if (BLOCK_EVENTS.has(event)) return this.receiveBlockNotice(ctx, params);
+      if (LIST_BLOCK_EVENTS.has(event)) return this.receiveListBlockNotice(ctx, params);
+      if (event === 'list.members.changed') return this.receiveListMembersNotice(ctx, params);
+      if (event === 'preferences.updated') return this.receivePreferencesNotice(ctx, params);
+      ctx.meta.$statusCode = 400;
+      return { error: 'invalid_request', message: 'Unknown event' };
+    },
+
+    async dropCachedOwners(ctx, owners) {
+      for (const ownerUri of [...new Set(owners.filter(isHttpUri))].slice(0, MAX_NOTICE_OWNERS)) {
         await this.invalidateOwner(ctx, ownerUri).catch(error => {
           this.logger.warn('[atproto-block-enforcement] could not drop cached block state', {
             ownerUri,
@@ -525,6 +673,15 @@ module.exports = {
           });
         });
       }
+    },
+
+    async receiveBlockNotice(ctx, params) {
+      const { event, blockerDid, subjectDid, blockerCanonicalAccountId, subjectCanonicalAccountId } = params;
+      if (!isDid(blockerDid) || !isDid(subjectDid)) {
+        ctx.meta.$statusCode = 400;
+        return { error: 'invalid_request', message: 'event, blockerDid and subjectDid are required' };
+      }
+      await this.dropCachedOwners(ctx, [blockerCanonicalAccountId, subjectCanonicalAccountId]);
       // A block record in one of our users' own repos (for instance written by an ATProto app): the Settings
       // list follows it.
       let settings = null;
@@ -542,6 +699,70 @@ module.exports = {
             error: errorMessage(error)
           });
         }
+      }
+      ctx.meta.$statusCode = 202;
+      return { ok: true, settings };
+    },
+
+    /** One of our users subscribed to (or left) a block list in their repo: Settings follows. */
+    async receiveListBlockNotice(ctx, params) {
+      const { event, subscriberDid, subscriberCanonicalAccountId } = params;
+      const listUri = listUriOf(params.listUri);
+      if (!isDid(subscriberDid) || !listUri) {
+        ctx.meta.$statusCode = 400;
+        return { error: 'invalid_request', message: 'event, subscriberDid and listUri are required' };
+      }
+      await this.dropCachedOwners(ctx, [subscriberCanonicalAccountId]);
+      let settings = null;
+      if (isHttpUri(subscriberCanonicalAccountId)) {
+        try {
+          settings = await ctx.call('user-settings-api.applyRepoListBlockChange', {
+            webId: subscriberCanonicalAccountId,
+            listUri,
+            change: event === 'listblock.created' ? 'created' : 'deleted'
+          });
+        } catch (error) {
+          this.logger.warn('[atproto-block-enforcement] could not update Settings from a block-list change', {
+            ownerUri: subscriberCanonicalAccountId,
+            listUri,
+            error: errorMessage(error)
+          });
+        }
+      }
+      ctx.meta.$statusCode = 202;
+      return { ok: true, settings };
+    },
+
+    /** A subscribed list's members changed: answers cached for its subscribers and the members are stale. */
+    async receiveListMembersNotice(ctx, params) {
+      if (!listUriOf(params.listUri)) {
+        ctx.meta.$statusCode = 400;
+        return { error: 'invalid_request', message: 'listUri is required' };
+      }
+      const owners = [
+        ...(Array.isArray(params.subscriberCanonicalAccountIds) ? params.subscriberCanonicalAccountIds : []),
+        ...(Array.isArray(params.memberCanonicalAccountIds) ? params.memberCanonicalAccountIds : [])
+      ];
+      await this.dropCachedOwners(ctx, owners);
+      ctx.meta.$statusCode = 202;
+      return { ok: true };
+    },
+
+    /** The owner changed their ATProto preferences in an ATProto app: Settings follows (labelers). */
+    async receivePreferencesNotice(ctx, params) {
+      const webId = params.canonicalAccountId;
+      if (!isHttpUri(webId) || !isDid(params.did)) {
+        ctx.meta.$statusCode = 400;
+        return { error: 'invalid_request', message: 'canonicalAccountId and did are required' };
+      }
+      let settings = null;
+      try {
+        settings = await ctx.call('user-settings-api.applyAtprotoPreferencesChange', { webId });
+      } catch (error) {
+        this.logger.warn('[atproto-block-enforcement] could not update Settings from a preferences change', {
+          ownerUri: webId,
+          error: errorMessage(error)
+        });
       }
       ctx.meta.$statusCode = 202;
       return { ok: true, settings };

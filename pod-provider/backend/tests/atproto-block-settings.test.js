@@ -316,20 +316,25 @@ describe('the Settings list follows the repo', () => {
           atprotoDid: 'did:plc:alice',
           atprotoPdsUrl: 'https://pds.example'
         },
-        'atproto.block-enforcement.listRepoBlocks': { did: 'did:plc:alice', blocks: [], removed: [] }
+        'atproto.block-enforcement.listRepoBlocks': { did: 'did:plc:alice', blocks: [], removed: [] },
+        'atproto.block-enforcement.listRepoListBlocks': { did: 'did:plc:alice', lists: [], removed: [] },
+        'atproto.block-enforcement.getPreferences': { did: 'did:plc:alice', preferences: [], labelers: [] }
       }
     });
     service.settings = { atprotoMirrorMinIntervalSeconds: 300 };
     service._atprotoMirrorInFlightByWebId = new Set();
     service._atprotoMirrorLastRunByWebId = new Map();
     service.fetchAtprotoModerationState = jest.fn().mockResolvedValue(null);
+    service.syncAtprotoLabelersIntoTrustSources = jest.fn().mockResolvedValue(undefined);
 
     await service.maybeSyncAtprotoModerationMirror(ctx, ALICE, 'blocks');
 
+    // Blocks and block lists from the repo, labelers from the preferences the sidecar keeps; mutes are the Settings
+    // mutes themselves. No AppView read at all.
     expect(ctx.call).toHaveBeenCalledWith('atproto.block-enforcement.listRepoBlocks', { ownerUri: ALICE });
-    expect(service.fetchAtprotoModerationState).toHaveBeenCalledWith(ctx, ALICE, expect.anything(), {
-      includeBlocks: false
-    });
+    expect(ctx.call).toHaveBeenCalledWith('atproto.block-enforcement.listRepoListBlocks', { ownerUri: ALICE });
+    expect(service.syncAtprotoLabelersIntoTrustSources).toHaveBeenCalledWith(ctx, ALICE, []);
+    expect(service.fetchAtprotoModerationState).not.toHaveBeenCalled();
   });
 });
 

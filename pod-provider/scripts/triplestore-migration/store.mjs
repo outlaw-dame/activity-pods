@@ -2,6 +2,8 @@
 // (semapps/jena-fuseki-webacl) and activitypods/oxigraph implement. Research tooling for the Fuseki -> Oxigraph
 // migration plan; not loaded by the backend.
 
+import { createHash } from 'node:crypto';
+
 export const createClient = ({ url, user = 'admin', password = 'admin', kind }) => {
   if (!['fuseki', 'oxigraph'].includes(kind)) throw new Error(`Unknown store kind ${kind}`);
   const root = url.replace(/\/$/, '');
@@ -82,27 +84,76 @@ export const parseNQuads = text => {
 // Normalises literal datatypes that only differ in serialisation (xsd:string is implicit in RDF 1.1)
 const normLiteral = t => t.replace(/\^\^<http:\/\/www\.w3\.org\/2001\/XMLSchema#string>$/, '');
 
-// A blank-node-insensitive fingerprint of a dataset: per-graph counts, the exact set of ground quads, and the
-// multiset of quads with blank node labels replaced. Equal fingerprints mean the same data up to blank node renaming
-// for the shapes we store (blank nodes are only nested under one resource, never shared).
+// A fingerprint of a dataset that is independent of blank node labels but keeps how blank nodes connect: each blank
+// node gets a label derived from everything around it (colour refinement: a hash of its quads with neighbouring
+// blank nodes replaced by their current label, repeated until the labels stop splitting). For blank nodes that form
+// trees, which is how our data uses them (nested under one resource, never shared), equal fingerprints mean the
+// datasets are isomorphic. Refinement can't prove that for cycles of blank nodes, so a fingerprint with such a cycle
+// never compares equal (fails closed).
+const hashOf = text => createHash('sha256').update(text).digest('base64url').slice(0, 22);
+const isBlank = t => t.startsWith('_:');
+
 export const fingerprint = quads => {
+  const norm = quads.map(q => ({ s: q.s, p: q.p, o: normLiteral(q.o), g: q.g || '' }));
   const graphs = {};
-  const ground = [];
-  const withBlank = [];
-  for (const q of quads) {
+  const incident = new Map();
+  const parent = new Map();
+  const root = b => {
+    while (parent.get(b) !== b) {
+      parent.set(b, parent.get(parent.get(b)));
+      b = parent.get(b);
+    }
+    return b;
+  };
+  let cyclic = false;
+  for (const q of norm) {
     const g = q.g || '(default)';
     graphs[g] = (graphs[g] || 0) + 1;
-    const o = normLiteral(q.o);
-    const isBlank = [q.s, o].some(t => t.startsWith('_:'));
-    const line = [q.s, q.p, o, q.g].map(t => (t.startsWith('_:') ? '_:b' : t)).join(' ');
-    (isBlank ? withBlank : ground).push(line);
+    const blanks = [...new Set([q.s, q.o, q.g].filter(isBlank))];
+    for (const b of blanks) {
+      if (!incident.has(b)) {
+        incident.set(b, []);
+        parent.set(b, b);
+      }
+      incident.get(b).push(q);
+    }
+    // Union-find over the links between distinct blank nodes: a link inside one component closes a cycle
+    for (let i = 1; i < blanks.length; i++) {
+      const [x, y] = [root(blanks[0]), root(blanks[i])];
+      if (x === y) cyclic = true;
+      else parent.set(x, y);
+    }
+  }
+  let label = new Map([...incident.keys()].map(b => [b, '']));
+  const classes = m => new Set(m.values()).size;
+  for (let round = 0; round <= incident.size; round++) {
+    const next = new Map();
+    for (const [b, qs] of incident) {
+      const around = qs
+        .map(q => [q.s, q.p, q.o, q.g].map(t => (t === b ? '_:self' : isBlank(t) ? `_:${label.get(t)}` : t)).join(' '))
+        .sort()
+        .join('\n');
+      next.set(b, hashOf(`${label.get(b)}\n${around}`));
+    }
+    const stable = classes(next) === classes(label);
+    label = next;
+    if (stable) break;
+  }
+  const ground = [];
+  const withBlank = [];
+  for (const q of norm) {
+    const terms = [q.s, q.p, q.o, q.g];
+    const line = terms.map(t => (isBlank(t) ? `_:${label.get(t)}` : t)).join(' ');
+    (terms.some(isBlank) ? withBlank : ground).push(line);
   }
   ground.sort();
   withBlank.sort();
-  return { total: quads.length, graphs, ground, withBlank };
+  return { total: quads.length, graphs, ground, withBlank, cyclic };
 };
 
 export const sameFingerprint = (a, b) =>
+  !a.cyclic &&
+  !b.cyclic &&
   a.total === b.total &&
   JSON.stringify(Object.entries(a.graphs).sort()) === JSON.stringify(Object.entries(b.graphs).sort()) &&
   a.ground.join('\n') === b.ground.join('\n') &&

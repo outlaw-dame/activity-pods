@@ -54,7 +54,9 @@ const stats = async () => {
       const [rss, threads, fds] = stdout.trim().split('\n');
       return { rssMiB: Math.round(parseInt(/\d+/.exec(rss)[0], 10) / 1024), threads: parseInt(/\d+/.exec(threads)[0], 10), fds: parseInt(fds, 10) };
     }
-  } catch {}
+  } catch {
+    // The process or container may be gone; report no figures rather than fail the run
+  }
   return {};
 };
 const pct = (v, p) => (v.length ? +[...v].sort((a, b) => a - b)[Math.min(v.length - 1, Math.floor((p / 100) * v.length))].toFixed(1) : null);

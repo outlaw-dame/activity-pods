@@ -115,6 +115,11 @@ async function runOne(mode, concurrency) {
       }
     } catch (e) { errors.push(String(e)); }
   }));
+  // Stop the throughput clock as soon as the writers finish, as the
+  // PostgreSQL candidate benchmark does. The sequential verification reads
+  // below (one per Group, two in indexed mode) are not write cost and would
+  // otherwise depress mutationsPerSecond more as concurrency grows.
+  const ms = performance.now()-start;
   assert.deepEqual(errors,[], 'Writer errors must not be hidden');
   for (const g of groups) {
     const epoch = await request('query',rdf.readEpochQuery({groupId:g,owner,app}));
@@ -130,7 +135,6 @@ async function runOne(mode, concurrency) {
         'Unique Group delta pointer count does not match durable writes');
     }
   }
-  const ms = performance.now()-start;
   return {
     mode,concurrentGroupWriters:concurrency,mutations:concurrency*count,
     wallMs:Number(ms.toFixed(2)),mutationsPerSecond:Number(

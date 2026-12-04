@@ -19,7 +19,7 @@ jobs:
     timeout-minutes: 12
     services:
       redis:
-        image: redis:8.2.11-alpine
+        image: valkey/valkey:9.1.4-alpine
         ports:
           - 6379:6379
     steps:

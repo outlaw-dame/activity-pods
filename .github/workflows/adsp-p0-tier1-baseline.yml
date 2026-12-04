@@ -155,9 +155,9 @@ jobs:
         run: |
           set -euo pipefail
           docker compose -f docker-compose-test.yml -f docker-compose-phase8.yml exec -T redis \
-            redis-cli INFO commandstats > measurements/adsp-p0/runtime/redis-commandstats-before.txt
+            valkey-cli INFO commandstats > measurements/adsp-p0/runtime/redis-commandstats-before.txt
           docker compose -f docker-compose-test.yml -f docker-compose-phase8.yml exec -T redis \
-            redis-cli INFO memory > measurements/adsp-p0/runtime/redis-memory-before.txt
+            valkey-cli INFO memory > measurements/adsp-p0/runtime/redis-memory-before.txt
 
       - name: Measure canonical Tier-1 matrix
         run: |
@@ -203,9 +203,9 @@ jobs:
         run: |
           set -euo pipefail
           docker compose -f docker-compose-test.yml -f docker-compose-phase8.yml exec -T redis \
-            redis-cli INFO commandstats > measurements/adsp-p0/runtime/redis-commandstats-after.txt
+            valkey-cli INFO commandstats > measurements/adsp-p0/runtime/redis-commandstats-after.txt
           docker compose -f docker-compose-test.yml -f docker-compose-phase8.yml exec -T redis \
-            redis-cli INFO memory > measurements/adsp-p0/runtime/redis-memory-after.txt
+            valkey-cli INFO memory > measurements/adsp-p0/runtime/redis-memory-after.txt
 
       - name: Summarize variance and enforce evidence completeness
         run: |

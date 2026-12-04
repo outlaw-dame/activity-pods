@@ -93,17 +93,21 @@ services:
     restart: on-failure
 
   redis:
-    # Fresh-install baseline only. Back up and rehearse restore before
-    # replacing a persisted Redis 7 volume; never downgrade an 8.2 dataset.
-    image: redis:8.2.11-alpine
+    # Valkey 9.1 (BSD-3-Clause), wire-compatible with the Redis clients used
+    # here. Valkey cannot load data files written by Redis 7.4+/8.x, so it
+    # uses a new data directory and leaves ./data/redis untouched for rollback.
+    # To migrate an existing install: let the Bull queues drain, stop the
+    # provider, start Valkey on the fresh directory (users sign in again;
+    # OAuth sessions and grants live here). See docs/valkey-migration.md.
+    image: valkey/valkey:9.1.4-alpine
     container_name: redis
     expose:
       - '6379'
     ports:
       - '127.0.0.1:6379:6379'
     volumes:
-      - ./data/redis:/data:z
-    command: ['redis-server', '--appendonly', 'yes', '--appendfsync', 'everysec', '--maxmemory-policy', 'noeviction']
+      - ./data/valkey:/data:z
+    command: ['valkey-server', '--appendonly', 'yes', '--appendfsync', 'everysec', '--maxmemory', '${VALKEY_MAXMEMORY:-1gb}', '--maxmemory-policy', 'noeviction']
 
   arena:
     profiles: ['admin']

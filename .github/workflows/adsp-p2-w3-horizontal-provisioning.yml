@@ -129,7 +129,7 @@ jobs:
             mkdir -p data/fuseki_test data/redis_test
             docker compose $files up -d fuseki_test redis mailcatcher
             FUSEKI_URL=http://localhost:3040 AUTH_DATASET=settings WAIT_SECONDS=90 ./scripts/fuseki-bootstrap.sh
-            docker compose $files exec -T redis redis-cli PING
+            docker compose $files exec -T redis valkey-cli PING
 
             services=(backend)
             ports=(3000)

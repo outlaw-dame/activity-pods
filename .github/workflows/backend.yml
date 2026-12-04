@@ -134,16 +134,16 @@ jobs:
         if: always()
         run: docker rm -f ldp-write-proof-fuseki || true
 
-      - name: Start isolated pinned Redis 8.2.11 DPoP replay ledger
+      - name: Start isolated pinned Valkey 9.1.4 DPoP replay ledger
         run: |
           set -euo pipefail
           docker run --detach --rm --name paper-pds-dpop-redis \
             --publish 127.0.0.1:6398:6379 \
-            redis:8.2.11-alpine redis-server \
+            valkey/valkey:9.1.4-alpine valkey-server \
             --save '' --appendonly no --maxmemory 32mb --maxmemory-policy noeviction
           ready=false
           for attempt in $(seq 1 30); do
-            if docker exec paper-pds-dpop-redis redis-cli ping | grep -qx PONG; then
+            if docker exec paper-pds-dpop-redis valkey-cli ping | grep -qx PONG; then
               ready=true
               break
             fi

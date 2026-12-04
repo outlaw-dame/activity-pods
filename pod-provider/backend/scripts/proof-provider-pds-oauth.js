@@ -48,6 +48,7 @@ async function main(){
    // Valkey reports redis_version:7.2.4 for compatibility; its real version is valkey_version.
    const serverInfo=String(await redis.info('server'));
    assert(/(?:valkey_version:9\.|redis_version:8\.2\.)/u.test(serverInfo),'Require real Valkey 9.x or Redis 8.2 GETDEL/SET NX semantics');
+   const version=serverInfo.match(/valkey_version:([^\r\n]+)/u)?.[1]?'valkey '+serverInfo.match(/valkey_version:([^\r\n]+)/u)[1]:'redis '+(serverInfo.match(/redis_version:([^\r\n]+)/u)?.[1]||'');
    const namespace='paper:pds:oauth:proof:'+crypto.randomBytes(10).toString('hex');
    const dpopState={
      redis,

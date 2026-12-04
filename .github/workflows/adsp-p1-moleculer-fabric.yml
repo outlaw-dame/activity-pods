@@ -25,6 +25,12 @@ jobs:
   fabric-proof:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    # The tracked backend .env was removed, and config/config.js splits these at load time.
+    # Nonsecret values from .env.example; the proofs start real brokers from moleculer.config.js.
+    env:
+      SEMAPPS_AVAILABLE_LOCALES: 'en'
+      SEMAPPS_DEFAULT_LOCALE: 'en'
+      SEMAPPS_AUTH_RESERVED_USER_NAMES: 'sparql,auth,common,data,settings,localData,testData'
 
     services:
       redis:
@@ -42,7 +48,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: '22.12.0'
+          node-version: '22.18.0'
           cache: yarn
           cache-dependency-path: pod-provider/backend/yarn.lock
 

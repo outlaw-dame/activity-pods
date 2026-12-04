@@ -21,6 +21,21 @@ module.exports = {
   },
 
   actions: {
+    /**
+     * The PDS a DID's document points at right now, read from the PLC
+     * directory or the did:web document. Throws when it cannot be read.
+     */
+    resolvePdsEndpoint: {
+      params: {
+        did: { type: 'string', min: 1, max: 2048 }
+      },
+      async handler(ctx) {
+        const did = this.normalizeDid(ctx.params.did);
+        const didDocument = await this.resolveDidDocument(did);
+        return { did, pdsUrl: this.extractPdsEndpoint({ didDocument, did }) };
+      }
+    },
+
     verifyLinkableIdentity: {
       params: {
         pdsUrl: 'string|min:1',

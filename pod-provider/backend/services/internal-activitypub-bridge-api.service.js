@@ -3,6 +3,9 @@ const net = require('net');
 const { MoleculerError } = require('moleculer').Errors;
 const { Errors: WebErrors } = require('moleculer-web');
 
+// Most inboxes one batched inbound delivery may name (apdm.inbound-batch accepts up to 2,000).
+const MAX_BATCH_INBOXES = 1000;
+
 // ---------------------------------------------------------------------------
 // Media resolution helpers (inline — these run inside the activity-pods
 // process; the fedify-sidecar bridge clients POST mediaUrl here and expect
@@ -281,11 +284,19 @@ module.exports = {
   actions: {
     receiveInbound: {
       async handler(ctx) {
-        const { targetInbox, activity, verifiedActorUri, receivedAt, remoteIp, benchmark } = ctx.params || {};
+        const { targetInbox, targetInboxes, activity, verifiedActorUri, receivedAt, remoteIp, benchmark } =
+          ctx.params || {};
         const benchmarkMode = this.parseBooleanLike(benchmark);
 
-        const normalizedTargetInbox = this.normalizeTrustedInboxUrl(targetInbox);
-        if (!normalizedTargetInbox) {
+        // A batch (targetInboxes) is one activity delivered to several local inboxes; each inbox gets
+        // its own result so the sidecar can acknowledge, retry or drop each delivery on its own.
+        const batch = Array.isArray(targetInboxes);
+        if (batch && (targetInboxes.length === 0 || targetInboxes.length > MAX_BATCH_INBOXES)) {
+          ctx.meta.$statusCode = 400;
+          return { error: 'invalid_request', message: `targetInboxes must hold 1 to ${MAX_BATCH_INBOXES} inbox URLs` };
+        }
+        const normalizedTargetInbox = batch ? null : this.normalizeTrustedInboxUrl(targetInbox);
+        if (!batch && !normalizedTargetInbox) {
           ctx.meta.$statusCode = 400;
           return { error: 'invalid_request', message: 'targetInbox must be a trusted local inbox URL' };
         }
@@ -316,6 +327,9 @@ module.exports = {
           ctx.meta.$statusCode = 400;
           return { error: 'actor_mismatch', message: 'activity.actor does not match verifiedActorUri' };
         }
+
+        if (batch)
+          return this.receiveInboundBatch(ctx, { targetInboxes, activity, verifiedActorUri, remoteIp, benchmarkMode });
 
         this.logger.info(
           `[ActivityPubBridgeApi] ${activity.type || 'Activity'} from ${verifiedActorUri} -> ${normalizedTargetInbox}`,
@@ -537,6 +551,55 @@ module.exports = {
       }
 
       return allowed;
+    },
+
+    /**
+     * One verified activity for several local inboxes (APDM inbound batch). Untrusted inbox URLs get
+     * their own 400 result; the rest go to apdm.inbound-batch.deliver, which looks the accounts up and
+     * runs the side-effects job once, and still writes each recipient's Pod. Returns HTTP 200 with a
+     * result per inbox, each with its own status, keyed by the URL exactly as the sidecar sent it.
+     */
+    async receiveInboundBatch(ctx, { targetInboxes, activity, verifiedActorUri, remoteIp, benchmarkMode }) {
+      const results = [];
+      const trusted = [];
+      for (const value of targetInboxes) {
+        const normalized = this.normalizeTrustedInboxUrl(value);
+        if (normalized) trusted.push({ value, normalized });
+        else results.push({ targetInbox: String(value), status: 400, error: 'not a trusted local inbox URL' });
+      }
+      this.logger.info(
+        `[ActivityPubBridgeApi] ${activity.type || 'Activity'} from ${verifiedActorUri} -> ${trusted.length} inboxes (batch)`,
+        { activityId: activity.id, remoteIpHash: this.hashRemoteIp(remoteIp) }
+      );
+      if (trusted.length > 0) {
+        try {
+          const delivered = await ctx.call(
+            'apdm.inbound-batch.deliver',
+            { collectionUris: trusted.map(item => item.normalized), activity },
+            { meta: { webId: verifiedActorUri, skipSignatureValidation: true } }
+          );
+          const byInbox = new Map(((delivered && delivered.results) || []).map(result => [result.targetInbox, result]));
+          for (const { value, normalized } of trusted) {
+            const result = byInbox.get(normalized) || { status: 500, error: 'no result for this inbox' };
+            const accepted = benchmarkMode && result.status === 404;
+            results.push(
+              accepted
+                ? { targetInbox: value, status: 202, benchmarkAccepted: true, reason: 'not_found' }
+                : { ...result, targetInbox: value }
+            );
+          }
+        } catch (err) {
+          this.logger.error('[ActivityPubBridgeApi] Failed to deliver inbound batch', {
+            error: err.message,
+            activityId: activity.id,
+            inboxes: trusted.length
+          });
+          const status = Number(err.code) >= 400 && Number(err.code) < 600 ? Number(err.code) : 500;
+          for (const { value } of trusted) results.push({ targetInbox: value, status, error: err.message });
+        }
+      }
+      ctx.meta.$statusCode = 200;
+      return { success: results.every(result => result.status < 300), batch: true, results };
     },
 
     normalizeTrustedInboxUrl(value) {

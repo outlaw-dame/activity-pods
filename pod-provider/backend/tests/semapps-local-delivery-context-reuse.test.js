@@ -2,98 +2,57 @@
 
 const fs = require('fs');
 const path = require('path');
+
 const {
+  EXPECTED_VERSION,
   PATCH_MARKER,
   PHASE8_COMPLETION_MARKER,
-  EXPECTED_VERSION,
+  PHASE10_SCOPE_MARKER,
   LOCAL_CONTEXT_SYMBOL_KEY,
   LOCAL_DELIVERY_OBSERVER_SYMBOL_KEY,
+  PHASE7_CONTEXT_AWARE_LOOKUP,
   findPackageRoot,
   locateOutboxSource,
   patchOutboxSource
 } = require('../scripts/patch-semapps-activitypub-local-delivery');
+const { assertSupportedSemappsOutboxShape } = require('../lib/activitypub-service-with-delivery-strategy');
+const { assertModuleSyntax } = require('../scripts/lib/semapps-dist-patch');
 const {
-  assertSupportedSemappsOutboxShape,
-  createOutboxPostHandler
-} = require('../lib/activitypub-service-with-delivery-strategy');
+  ALICE,
+  ACTIVITY_ID,
+  pristine,
+  patchedChain,
+  loadPatchedModule,
+  createOutboxHarness,
+  outboxShapeFromSource,
+  callsTo
+} = require('./support/apdm-semapps-1.3.6');
 
-function representativeOutboxSource() {
-  return `
-const localRecipients = [];
-const remoteRecipients = [];
-for (const recipientUri of recipients) {
-  if (this.isLocalActor(recipientUri)) {
-    const account = await ctx.call('auth.account.findByWebId', { webId: recipientUri });
-    if (account) {
-      localRecipients.push(recipientUri);
-    }
-  }
-}
-if (localRecipients.length > 0) {
-  this.localPost(localRecipients, activity);
-}
-async localPost(recipients, activityToPost) {
-  const success = [];
-  const failures = [];
-  await this.broker.call('activitypub.side-effects.processInbox', { activity: activityToPost, recipients });
-  for (const recipientUri of recipients) {
-    const account = await this.broker.call('auth.account.findByWebId', { webId: recipientUri });
-    if (!account) throw new Error(\`No account found with webId \${recipientUri}\`);
-    const dataset = this.settings.podProvider ? account.username : undefined;
-    success.push(recipientUri);
-  }
-      return { success, failures };
-    }
-`;
+const BOB = 'https://pod.example/bob';
+const CAROL = 'https://pod.example/carol';
+const REMOTE = 'https://remote.example/users/dan';
+
+function withNodeEnv(value, fn) {
+  const previous = process.env.NODE_ENV;
+  process.env.NODE_ENV = value;
+  return Promise.resolve()
+    .then(fn)
+    .finally(() => {
+      process.env.NODE_ENV = previous;
+    });
 }
 
-function loadInstalledOutboxService() {
-  const packageRoot = findPackageRoot();
-  const outboxFile = locateOutboxSource(packageRoot);
-  delete require.cache[require.resolve(outboxFile)];
-  return require(outboxFile);
-}
+const flush = () => new Promise(resolve => setImmediate(resolve));
 
-function loadInstalledLocalPost() {
-  return loadInstalledOutboxService().methods.localPost;
-}
-
-function createLocalPostHarness({ account } = {}) {
-  const calls = [];
-  const emitted = [];
-  const broker = {
-    call: jest.fn(async (action, params, options) => {
-      calls.push({ action, params, options });
-      if (action === 'auth.account.findByWebId') return account;
-      if (action === 'activitypub.actor.getCollectionUri') return 'https://pod.example/alice/inbox';
-      return undefined;
-    }),
-    emit: jest.fn((event, payload) => emitted.push({ event, payload }))
-  };
-
-  return {
-    service: {
-      broker,
-      settings: { podProvider: true },
-      logger: { error: jest.fn(), warn: jest.fn() }
-    },
-    calls,
-    emitted
-  };
-}
-
-function attachResolvedContext(activity, recipientUri, dataset) {
-  Object.defineProperty(activity, Symbol.for(LOCAL_CONTEXT_SYMBOL_KEY), {
-    value: new Map([[recipientUri, { dataset }]]),
-    configurable: true,
-    enumerable: false
+describe('APDM Phase 7 SemApps 1.3.6 local delivery patch', () => {
+  let outbox;
+  beforeAll(() => {
+    outbox = loadPatchedModule('outbox', patchedChain().outbox);
   });
-}
 
-describe('APDM Phase 7 SemApps local delivery patch', () => {
   test('published dependency is pinned to the version the patch was reviewed against', () => {
-    const packageRoot = findPackageRoot();
-    const packageJson = JSON.parse(fs.readFileSync(`${packageRoot}/package.json`, 'utf8'));
+    const packageJson = JSON.parse(fs.readFileSync(`${findPackageRoot()}/package.json`, 'utf8'));
+    expect(EXPECTED_VERSION).toBe('1.3.6');
     expect(packageJson.version).toBe(EXPECTED_VERSION);
   });
 
@@ -101,220 +60,153 @@ describe('APDM Phase 7 SemApps local delivery patch', () => {
     const dockerfile = fs.readFileSync(path.resolve(__dirname, '../../docker/backend.dockerfile'), 'utf8');
     const patcherCopy = dockerfile.indexOf('ADD backend/scripts/patch-semapps-activitypub-local-delivery.js');
     const install = dockerfile.indexOf('RUN yarn install && yarn cache clean');
-
     expect(patcherCopy).toBeGreaterThan(-1);
     expect(install).toBeGreaterThan(patcherCopy);
   });
 
-  test('installed outbox artifact is patched without changing the reviewed localPost dispatch shape', () => {
-    const packageRoot = findPackageRoot();
-    const outboxFile = locateOutboxSource(packageRoot);
-    const source = fs.readFileSync(outboxFile, 'utf8');
-
-    expect(source).toContain(PATCH_MARKER);
-    expect(source).toContain(PHASE8_COMPLETION_MARKER);
-    expect(source).toContain(`Symbol.for('${LOCAL_CONTEXT_SYMBOL_KEY}')`);
-    expect(source).toContain(`Symbol.for('${LOCAL_DELIVERY_OBSERVER_SYMBOL_KEY}')`);
-    expect(source).toContain('Object.defineProperty(activity, Symbol.for(');
-    expect(source).toContain('this.localPost(localRecipients, activity);');
-    expect(source).not.toContain('this.localPost(localRecipients, activity, localRecipientContexts);');
-    expect(source).toContain('localRecipientContexts instanceof Map && localRecipientContexts.has(recipientUri)');
-    expect(source).toContain('delete activityToPost[localRecipientContextKey]');
-    expect(source).toContain("ctx.call('auth.account.findByWebId', { webId: recipientUri })");
-    expect(source).toContain("this.broker.call('auth.account.findByWebId', { webId: recipientUri })");
-  });
-
-  test('delivery-strategy startup guard accepts the installed Phase 7 outbox shape', () => {
-    const outboxService = loadInstalledOutboxService();
-    expect(() => assertSupportedSemappsOutboxShape(outboxService)).not.toThrow();
-  });
-
-  test('normal localPost path reuses resolved dataset with zero duplicate account lookups and removes private context', async () => {
-    const localPost = loadInstalledLocalPost();
-    const { service, calls, emitted } = createLocalPostHarness({
-      account: { username: 'should-not-be-read' }
-    });
-    const recipientUri = 'https://pod.example/alice';
-    const activity = {
-      id: 'https://pod.example/activities/1',
-      type: 'Create',
-      actor: 'https://pod.example/bob',
-      object: 'https://pod.example/objects/1'
-    };
-    attachResolvedContext(activity, recipientUri, 'alice-dataset');
-    const contextSymbol = Symbol.for(LOCAL_CONTEXT_SYMBOL_KEY);
-
-    expect(Object.getOwnPropertyDescriptor(activity, contextSymbol).enumerable).toBe(false);
-    expect(JSON.stringify(activity)).not.toContain(LOCAL_CONTEXT_SYMBOL_KEY);
-
-    const result = await localPost.call(service, [recipientUri], activity);
-
-    expect(result).toEqual({ success: [recipientUri], failures: [] });
-    expect(activity[contextSymbol]).toBeUndefined();
-    expect(calls.filter(call => call.action === 'auth.account.findByWebId')).toHaveLength(0);
-
-    const datasetBoundCalls = calls.filter(call =>
-      [
-        'activitypub.actor.getCollectionUri',
-        'activitypub.collection.add',
-        'ldp.remote.store',
-        'activitypub.activity.attach'
-      ].includes(call.action)
-    );
-    expect(datasetBoundCalls).toHaveLength(4);
-
-    const getInbox = datasetBoundCalls.find(call => call.action === 'activitypub.actor.getCollectionUri');
-    const addInbox = datasetBoundCalls.find(call => call.action === 'activitypub.collection.add');
-    const remoteStore = datasetBoundCalls.find(call => call.action === 'ldp.remote.store');
-    const attach = datasetBoundCalls.find(call => call.action === 'activitypub.activity.attach');
-
-    expect(getInbox.options).toEqual({ meta: { dataset: 'alice-dataset' } });
-    expect(addInbox.options).toEqual({ meta: { dataset: 'alice-dataset' } });
-    expect(remoteStore.params.dataset).toBe('alice-dataset');
-    expect(remoteStore.params.webId).toBe(recipientUri);
-    expect(attach.options).toEqual({ meta: { dataset: 'alice-dataset' } });
-    expect(emitted).toEqual([
-      {
-        event: 'activitypub.inbox.received',
-        payload: { activity, recipients: [recipientUri], local: true }
-      }
-    ]);
-  });
-
-  test('Phase 8 observer sees localPost start and finish without changing its result', async () => {
-    const localPost = loadInstalledLocalPost();
-    const { service } = createLocalPostHarness({ account: { username: 'alice-dataset' } });
-    const recipientUri = 'https://pod.example/alice';
-    const activity = {
-      id: 'https://pod.example/activities/observed',
-      type: 'Like',
-      actor: 'https://pod.example/bob',
-      object: 'https://remote.example/objects/observed'
-    };
-    const observerKey = Symbol.for(LOCAL_DELIVERY_OBSERVER_SYMBOL_KEY);
-    const previousObserver = globalThis[observerKey];
-    const observations = [];
-    globalThis[observerKey] = (phase, observedActivity, error) => {
-      observations.push({ phase, observedActivity, error });
-    };
-
-    try {
-      await expect(localPost.call(service, [recipientUri], activity)).resolves.toEqual({
-        success: [recipientUri],
-        failures: []
-      });
-      expect(observations.map(observation => observation.phase)).toEqual(['start', 'finish']);
-      expect(observations.every(observation => observation.observedActivity === activity)).toBe(true);
-      expect(observations[1].error).toBeUndefined();
-    } finally {
-      if (previousObserver === undefined) delete globalThis[observerKey];
-      else globalThis[observerKey] = previousObserver;
-    }
-  });
-
-  test('external delivery interception preserves the same Activity-bound context without a third localPost argument', async () => {
-    const localPost = loadInstalledLocalPost();
-    const { service: localPostService, calls } = createLocalPostHarness({ account: { username: 'should-not-be-read' } });
-    const recipientUri = 'https://pod.example/alice';
-    const activity = {
-      id: 'https://pod.example/activities/external',
-      type: 'Create',
-      actor: 'https://pod.example/bob',
-      object: 'https://pod.example/objects/external'
-    };
-    attachResolvedContext(activity, recipientUri, 'alice-dataset');
-
-    const nativeLocalPost = jest.fn((...args) => localPost.call(localPostService, ...args));
-    const nativeHandler = async function nativePost() {
-      this.localPost([recipientUri], activity);
-      return activity;
-    };
-    const buildDeliveryPlan = jest.fn(async () => ({ intentId: 'phase-7-external-proof' }));
-    const enqueueHandoff = jest.fn(async () => 'phase-7-external-proof');
-    const wrapped = createOutboxPostHandler(nativeHandler, { buildDeliveryPlan, enqueueHandoff });
-    const service = {
-      settings: {
-        remoteDeliveryMode: 'external',
-        allowExternalDeliveryPreview: true,
-        podProvider: true,
-        queueServiceUrl: 'redis://queue.example:6379',
-        deliveryHandoffUrl: 'http://fedify-sidecar:8080/webhook/outbox',
-        deliveryHandoffToken: 'secret',
-        deliveryHandoffTimeoutMs: 1000
-      },
-      createJob: jest.fn(),
-      localPost: nativeLocalPost,
-      broker: { emit: jest.fn() }
-    };
-
-    await expect(wrapped.call(service, {})).resolves.toBe(activity);
-
-    expect(nativeLocalPost).toHaveBeenCalledTimes(1);
-    const [passedRecipients, passedActivity] = nativeLocalPost.mock.calls[0];
-    expect(passedRecipients).toEqual([recipientUri]);
-    expect(passedActivity).toBe(activity);
-    expect(calls.filter(call => call.action === 'auth.account.findByWebId')).toHaveLength(0);
-    expect(calls.find(call => call.action === 'ldp.remote.store').params.dataset).toBe('alice-dataset');
-    expect(activity[Symbol.for(LOCAL_CONTEXT_SYMBOL_KEY)]).toBeUndefined();
-  });
-
-  test('legacy direct localPost caller keeps original account lookup and dataset behavior', async () => {
-    const localPost = loadInstalledLocalPost();
-    const { service, calls } = createLocalPostHarness({ account: { username: 'alice-dataset' } });
-    const recipientUri = 'https://pod.example/alice';
-    const activity = {
-      id: 'https://pod.example/activities/2',
-      type: 'Like',
-      actor: 'https://pod.example/bob',
-      object: 'https://remote.example/objects/2'
-    };
-    const result = await localPost.call(service, [recipientUri], activity);
-
-    expect(result).toEqual({ success: [recipientUri], failures: [] });
-    expect(calls.filter(call => call.action === 'auth.account.findByWebId')).toHaveLength(1);
-    expect(calls.find(call => call.action === 'ldp.remote.store').params.dataset).toBe('alice-dataset');
-    expect(calls.find(call => call.action === 'activitypub.collection.add').options).toEqual({
-      meta: { dataset: 'alice-dataset' }
-    });
-    expect(calls.find(call => call.action === 'activitypub.activity.attach').options).toEqual({
-      meta: { dataset: 'alice-dataset' }
-    });
-  });
-
-  test('normal post-to-localPost source carries dataset context, completion observation and a legacy fallback', () => {
-    const result = patchOutboxSource(representativeOutboxSource());
-
-    expect(result.changed).toBe(true);
-    expect(result.source).toContain(PATCH_MARKER);
-    expect(result.source).toContain(PHASE8_COMPLETION_MARKER);
-    expect(result.source).toContain('dataset: this.settings.podProvider ? account.username : undefined');
-    expect(result.source).toContain(`Symbol.for('${LOCAL_CONTEXT_SYMBOL_KEY}')`);
-    expect(result.source).toContain(`Symbol.for('${LOCAL_DELIVERY_OBSERVER_SYMBOL_KEY}')`);
-    expect(result.source).toContain('enumerable: false');
-    expect(result.source).toContain('this.localPost(localRecipients, activity);');
-    expect(result.source).toContain('delete activityToPost[localRecipientContextKey]');
-    expect(result.source).toContain('localRecipientContexts instanceof Map && localRecipientContexts.has(recipientUri)');
-    expect(result.source).toContain("phase8LocalDeliveryObserver('start', activityToPost)");
-    expect(result.source).toContain("phase8LocalDeliveryObserver('finish', activityToPost, phase8LocalDeliveryError)");
-    expect(result.source).toContain(
-      ": await this.broker.call('auth.account.findByWebId', { webId: recipientUri });"
-    );
-
-    expect((result.source.match(/auth\.account\.findByWebId/gu) || []).length).toBe(2);
-  });
-
-  test('patch is idempotent', () => {
-    const once = patchOutboxSource(representativeOutboxSource());
-    const twice = patchOutboxSource(once.source);
-
+  test('patches the pristine 1.3.6 outbox once, as valid ES module syntax, and is idempotent', () => {
+    const once = patchOutboxSource(pristine('outbox'));
     expect(once.changed).toBe(true);
+    expect(() => assertModuleSyntax(once.source, 'test')).not.toThrow();
+    expect(once.source).toContain(PHASE7_CONTEXT_AWARE_LOOKUP);
+    expect(once.source).toContain('? { recipientUri, activity, apdmRecipientDataset }');
+    expect(once.source).toContain('!job.attemptsMade &&');
+    expect(once.source).not.toContain('this.localPost(localRecipients, activity, localRecipientContexts)');
+    const twice = patchOutboxSource(once.source);
     expect(twice.changed).toBe(false);
     expect(twice.source).toBe(once.source);
   });
 
-  test('fails closed when the SemApps outbox contract drifts', () => {
-    expect(() => patchOutboxSource('export default {};')).toThrow(
-      'SemApps outbox artifact no longer matches the expected v1.1.4 contract'
+  test('delivery-strategy startup guard accepts the pristine and the fully patched outbox shapes', () => {
+    expect(() => assertSupportedSemappsOutboxShape(outboxShapeFromSource(outbox, pristine('outbox')))).not.toThrow();
+    expect(() => assertSupportedSemappsOutboxShape(outboxShapeFromSource(outbox, patchedChain().outbox))).not.toThrow();
+  });
+
+  test('job path: one localPost job per local recipient carrying its dataset, no self-delivery, remote jobs kept', async () => {
+    const { service, calls, jobs, ctx } = createOutboxHarness(outbox, { recipients: [ALICE, BOB, CAROL, REMOTE] });
+    await withNodeEnv('production', () =>
+      outbox.actions.post.handler.call(service, ctx({ collectionUri: `${ALICE}/outbox`, '@context': 'ctx', type: 'Note' }))
     );
+    expect(callsTo(calls, 'auth.account.findByWebId').map(call => call.params.webId)).toEqual([BOB, CAROL]);
+    expect(jobs.filter(job => job.queue === 'remotePost').map(job => job.name)).toEqual([REMOTE]);
+    const localJobs = jobs.filter(job => job.queue === 'localPost');
+    expect(localJobs.map(job => [job.name, job.data.recipientUri, job.data.apdmRecipientDataset])).toEqual([
+      [BOB, BOB, 'bob'],
+      [CAROL, CAROL, 'carol']
+    ]);
+    expect(localJobs[0].data.activity.id).toBe(ACTIVITY_ID);
+    expect(Object.getOwnPropertySymbols(localJobs[0].data.activity)).toEqual([]);
+  });
+
+  test('job path: a pod-less (non podProvider) post carries no dataset', async () => {
+    const { service, jobs, ctx } = createOutboxHarness(outbox, { podProvider: false, recipients: [BOB] });
+    await withNodeEnv('production', () =>
+      outbox.actions.post.handler.call(service, ctx({ collectionUri: `${ALICE}/outbox`, '@context': 'ctx', type: 'Note' }))
+    );
+    expect(jobs.find(job => job.queue === 'localPost').data).not.toHaveProperty('apdmRecipientDataset');
+  });
+
+  test('a localPost job reuses the dataset on its first attempt only and never on a retry', async () => {
+    const activity = { id: ACTIVITY_ID, type: 'Create', actor: ALICE };
+    for (const [attemptsMade, lookups] of [
+      [0, 0],
+      [undefined, 0],
+      [1, 1]
+    ]) {
+      const { service, calls } = createOutboxHarness(outbox);
+      await outbox.queues.localPost.process.call(service, {
+        data: { recipientUri: BOB, activity, apdmRecipientDataset: 'bob' },
+        attemptsMade
+      });
+      expect(callsTo(calls, 'auth.account.findByWebId')).toHaveLength(lookups);
+      const store = callsTo(calls, 'ldp.remote.store')[0];
+      expect(store.params.dataset).toBe('bob');
+      const processInbox = callsTo(calls, 'activitypub.side-effects.processInbox')[0];
+      expect(processInbox.params.recipients).toEqual([BOB]);
+      expect(processInbox.params.apdmRecipientDatasets).toEqual(lookups === 0 ? { [BOB]: 'bob' } : undefined);
+    }
+  });
+
+  test('addToLocalInbox ignores an empty or non-string dataset and a pod-less configuration', async () => {
+    const activity = { id: ACTIVITY_ID, type: 'Create', actor: ALICE };
+    for (const [dataset, podProvider] of [
+      ['', true],
+      [42, true],
+      ['bob', false]
+    ]) {
+      const { service, calls } = createOutboxHarness(outbox, { podProvider });
+      await service.addToLocalInbox(BOB, activity, dataset);
+      expect(callsTo(calls, 'auth.account.findByWebId')).toHaveLength(1);
+    }
+  });
+
+  test('direct path: localPost reuses every resolved dataset and removes the private context first', async () => {
+    const { service, calls, emitted, ctx } = createOutboxHarness(outbox, { recipients: [BOB, CAROL] });
+    let returned;
+    await withNodeEnv('test', async () => {
+      returned = await outbox.actions.post.handler.call(
+        service,
+        ctx({ collectionUri: `${ALICE}/outbox`, '@context': 'ctx', type: 'Note' })
+      );
+      expect(returned[Symbol.for(LOCAL_CONTEXT_SYMBOL_KEY)]).toBeUndefined();
+      await flush();
+    });
+    // Two lookups in outbox.post, none in delivery.
+    expect(callsTo(calls, 'auth.account.findByWebId')).toHaveLength(2);
+    expect(callsTo(calls, 'ldp.remote.store').map(call => call.params.dataset)).toEqual(['bob', 'carol']);
+    expect(callsTo(calls, 'activitypub.side-effects.processInbox')[0].params.apdmRecipientDatasets).toEqual({
+      [BOB]: 'bob',
+      [CAROL]: 'carol'
+    });
+    expect(emitted.some(([event, payload]) => event === 'activitypub.inbox.received' && payload.local === true)).toBe(true);
+  });
+
+  test('legacy direct localPost caller (no context) keeps the original account lookup', async () => {
+    const { service, calls } = createOutboxHarness(outbox);
+    const result = await service.localPost([BOB], { id: ACTIVITY_ID, type: 'Create', actor: ALICE });
+    expect(result).toEqual({ success: [BOB], failures: [] });
+    expect(callsTo(calls, 'auth.account.findByWebId')).toHaveLength(1);
+  });
+
+  test('Phase 8 observer sees localPost start and finish without changing its result', async () => {
+    const key = Symbol.for(LOCAL_DELIVERY_OBSERVER_SYMBOL_KEY);
+    const seen = [];
+    globalThis[key] = (phase, activity) => {
+      seen.push([phase, activity.id]);
+      throw new Error('instrumentation must not break delivery');
+    };
+    try {
+      const { service } = createOutboxHarness(outbox);
+      await expect(service.localPost([BOB], { id: ACTIVITY_ID, actor: ALICE })).resolves.toEqual({
+        success: [BOB],
+        failures: []
+      });
+      await service.localPostToRecipient(CAROL, { id: ACTIVITY_ID, actor: ALICE }, 'carol');
+      expect(seen).toEqual([
+        ['start', ACTIVITY_ID],
+        ['finish', ACTIVITY_ID],
+        ['start', ACTIVITY_ID],
+        ['finish', ACTIVITY_ID]
+      ]);
+    } finally {
+      delete globalThis[key];
+    }
+  });
+
+  test('installed outbox artifact carries the Phase 7/8/10 seams (after the postinstall chain)', () => {
+    const source = fs.readFileSync(locateOutboxSource(), 'utf8');
+    expect(source).toContain(PATCH_MARKER);
+    expect(source).toContain(PHASE8_COMPLETION_MARKER);
+    expect(source).toContain(PHASE10_SCOPE_MARKER);
+    expect(source).toContain(PHASE7_CONTEXT_AWARE_LOOKUP);
+  });
+
+  test('fails closed when the SemApps outbox contract drifts', () => {
+    expect(() => patchOutboxSource('export default {};')).toThrow(/no longer matches the expected 1\.3\.6 contract/u);
+    const drifted = pristine('outbox').replace(
+      "this.createJob('localPost', recipientUri, { recipientUri, activity }, localQueueOptions);",
+      "this.createJob('localPost', recipientUri, { activity, recipientUri }, localQueueOptions);"
+    );
+    expect(() => patchOutboxSource(drifted)).toThrow(/no longer matches/u);
   });
 });

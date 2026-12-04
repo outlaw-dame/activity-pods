@@ -13,6 +13,10 @@ on:
       - 'pod-provider/backend/services/sai/app-registrations.js'
       - 'pod-provider/backend/services/sai/auth-agent.js'
       - 'pod-provider/backend/services/solid/solid-oidc.js'
+      # The login flow this check proves depends on these; a change to either
+      # (or a missing cookie key in the test stack) must re-run it.
+      - 'pod-provider/backend/config/oidc.js'
+      - 'pod-provider/docker-compose-test.yml'
       - 'pod-provider/backend/config/oidc-cors-policy.js'
       - 'pod-provider/backend/tests/oidc-cors-policy.test.js'
       - 'pod-provider/backend/services/collective-consent-fence.service.js'
@@ -35,7 +39,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: '22.12.0'
+          node-version: '22.18.0'
 
       - name: Create disposable TLS authority and two HTTPS origins
         run: |

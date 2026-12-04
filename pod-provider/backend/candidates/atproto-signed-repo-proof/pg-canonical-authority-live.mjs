@@ -29,12 +29,14 @@ const readerName = 'paper_auth_reader_' + rand;
 const revokerName = 'paper_auth_revoker_' + rand;
 const secondRevokerName = 'paper_auth_revoker2_' + rand;
 const escalatableName = 'paper_auth_escalatable_' + rand;
+const columnWriterName = 'paper_auth_column_writer_' + rand;
 const temporaryRoles = [
   [genericName, null],
   [readerName, 'paper_atproto_authority_reader'],
   [revokerName, 'paper_atproto_authority_revoker'],
   [secondRevokerName, 'paper_atproto_authority_revoker'],
-  [escalatableName, 'paper_atproto_authority_revoker']
+  [escalatableName, 'paper_atproto_authority_revoker'],
+  [columnWriterName, 'paper_atproto_authority_revoker']
 ];
 const allSecrets = new Map(temporaryRoles.map(([name]) =>
   [name, crypto.randomBytes(32).toString('base64url')]));
@@ -227,8 +229,13 @@ async function run() {
         await admin.query('GRANT paper_atproto_authority_importer TO '+
           ident(name)+' WITH INHERIT FALSE, SET TRUE');
       }
+      if(name===columnWriterName) {
+        // Looks like a revoker, plus one column-level write grant that
+        // table-level privilege checks do not report.
+        await admin.query('GRANT UPDATE (state) ON '+SCHEMA+'.consents TO '+ident(name));
+      }
     }
-    const [generic,reader,revoker,revoker2,escalatable]=await Promise.all(
+    const [generic,reader,revoker,revoker2,escalatable,columnWriter]=await Promise.all(
       temporaryRoles.map(([name])=>connectRole(name)));
     assert.equal(await assertRestrictedPgAuthorityLogin(revoker),true);
     assert.equal(await assertRestrictedPgAuthorityLogin(revoker2),true);
@@ -241,6 +248,12 @@ async function run() {
     assert.equal(escalationCheck.rows[0].importer_member,true,
       'The login must be able to switch roles in this negative proof');
     await assert.rejects(assertRestrictedPgAuthorityLogin(escalatable),
+      e=>e?.code==='ATPROTO_PG_AUTHORITY_PRIVILEGES_UNSAFE');
+    const columnCheck=await columnWriter.query(
+      "SELECT pg_catalog.has_table_privilege(current_user,'paper_atproto_authority.consents','UPDATE') AS table_update");
+    assert.equal(columnCheck.rows[0].table_update,false,
+      'The column-only grant must be invisible to table-level checks in this negative proof');
+    await assert.rejects(assertRestrictedPgAuthorityLogin(columnWriter),
       e=>e?.code==='ATPROTO_PG_AUTHORITY_PRIVILEGES_UNSAFE');
     await assert.rejects(assertRestrictedPgAuthorityLogin(admin),
       e=>e?.code==='ATPROTO_PG_AUTHORITY_PRIVILEGES_UNSAFE');

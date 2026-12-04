@@ -64,12 +64,23 @@ function approvedApps() {
   return verified;
 }
 
-function bindingIdentity(kind, resource) {
+// Classify the grantee before any managed-repository identity rules apply.
+// Only apps in the approved set are fenced; every other SAI grant keeps its
+// existing path, including http development apps and app IDs with a fragment
+// or query. An unreadable or ambiguous grantee cannot be classified, so it
+// still fails closed.
+function granteeOf(kind, resource) {
   if (!ALLOWED_KINDS.has(kind)) deny('ATPROTO_SAI_FENCE_KIND_INVALID');
+  const app = claim(resource, 'grantee');
+  if (!app) deny('ATPROTO_SAI_FENCE_IDENTITY_INVALID');
+  return app;
+}
+
+function bindingIdentity(kind, resource) {
+  const app = granteeOf(kind, resource);
   const ownerKey = kind.startsWith('access-') ? 'grantedBy' : 'dataOwner';
   const owner = claim(resource, ownerKey);
-  const app = claim(resource, 'grantee');
-  if (!owner || !app) deny('ATPROTO_SAI_FENCE_IDENTITY_INVALID');
+  if (!owner) deny('ATPROTO_SAI_FENCE_IDENTITY_INVALID');
   safeIri(owner, { httpsOnly: true });
   safeIri(app, { httpsOnly: true });
   if (new URL(owner).hash || new URL(app).hash || new URL(owner).search ||
@@ -97,8 +108,8 @@ async function beforeSaiMutation(ctx, kind, resource, operation) {
   // No broad Solid or provider-wide feature flag is needed for unrelated
   // SAI grants. Parse the small approved-app set before any broker calls.
   const apps = approvedApps();
+  if (!apps.has(granteeOf(kind, resource))) return { checked: false };
   const { owner, app } = bindingIdentity(kind, resource);
-  if (!apps.has(app)) return { checked: false };
   if (operation !== 'post' && operation !== 'delete') {
     deny('ATPROTO_SAI_FENCE_OPERATION_INVALID');
   }

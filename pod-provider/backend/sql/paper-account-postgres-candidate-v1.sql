@@ -32,7 +32,10 @@ CREATE TABLE paper_account_candidate.accounts (
   CHECK (
     (webid IS NULL AND activitypub_actor_uri IS NULL AND atproto_did IS NULL
       AND atproto_handle IS NULL AND atproto_pds_url IS NULL AND NOT atproto_repo_initialized)
-    OR (webid IS NOT NULL AND activitypub_actor_uri = webid AND atproto_did IS NOT NULL
+    -- activitypub_actor_uri IS NOT NULL is required explicitly: with a NULL
+    -- actor, "activitypub_actor_uri = webid" is NULL and CHECK accepts NULL.
+    OR (webid IS NOT NULL AND activitypub_actor_uri IS NOT NULL
+      AND activitypub_actor_uri = webid AND atproto_did IS NOT NULL
       AND atproto_handle IS NOT NULL AND atproto_pds_url IS NOT NULL AND atproto_repo_initialized)
   ),
   CHECK ((state = 'reserved') = (webid IS NULL))

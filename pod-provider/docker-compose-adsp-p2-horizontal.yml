@@ -11,6 +11,29 @@ x-adsp-p2-common: &adsp-p2-common
     - ./measurements:/app/backend/measurements
   environment: &adsp-p2-environment
     NODE_ENV: test
+    # Nonsecret settings the removed tracked backend .env used to provide (same values as
+    # docker-compose-test.yml); every pod-cell replica needs them, not only the base backend.
+    SEMAPPS_INSTANCE_NAME: 'ActivityPods test'
+    SEMAPPS_INSTANCE_DESCRIPTION_EN: 'Disposable test provider'
+    SEMAPPS_INSTANCE_AREA: 'CI'
+    SEMAPPS_AVAILABLE_LOCALES: 'en'
+    SEMAPPS_DEFAULT_LOCALE: 'en'
+    SEMAPPS_ENABLE_GROUPS: 'false'
+    SEMAPPS_HOME_URL: 'http://localhost:3000/'
+    SEMAPPS_PORT: '3000'
+    SEMAPPS_FRONTEND_URL: 'http://localhost:5001/'
+    SEMAPPS_SHAPE_REPOSITORY_URL: 'https://shapes.activitypods.org/'
+    SEMAPPS_JENA_USER: 'admin'
+    SEMAPPS_JENA_PASSWORD: 'admin'
+    # Same disposable test-only key on every replica, so their OIDC cookies agree.
+    SEMAPPS_COOKIE_SECRET: 'test-only-disposable-oidc-cookie-signing-key'
+    SEMAPPS_FUSEKI_BASE: '/fuseki'
+    SEMAPPS_FROM_EMAIL: 'test@example.invalid'
+    SEMAPPS_FROM_NAME: 'test'
+    SEMAPPS_SMTP_PORT: '1025'
+    SEMAPPS_SMTP_SECURE: 'false'
+    SEMAPPS_AUTH_RESERVED_USER_NAMES: 'sparql,auth,common,data,settings,localData,testData'
+    SEMAPPS_AUTH_ACCOUNTS_DATASET: 'settings'
     SEMAPPS_SPARQL_ENDPOINT: http://fuseki_test:3030/
     SEMAPPS_QUEUE_SERVICE_URL: redis://redis:6379/11
     SEMAPPS_REDIS_TRANSPORTER_URL: redis://redis:6379/12
@@ -32,7 +55,7 @@ x-adsp-p2-common: &adsp-p2-common
     APDM_P8_SIGNUP_TIMEOUT_MS: '900000'
     APODS_HTTP_SERVER_TIMEOUT_MS: '960000'
     APDM_LOCAL_DELIVERY_CONCURRENCY: '${APDM_P9_CONCURRENCY:-4}'
-    APDM_LOCAL_DELIVERY_DATASET_EXIST_MEMO_ENABLED: 'false'
+    APDM_LOCAL_DELIVERY_DATASET_EXIST_MEMO_ENABLED: '${APDM_P10_DATASET_EXIST_MEMO_ENABLED:-true}'
     SEMAPPS_MOLECULER_LOCALITY_TELEMETRY_ENABLED: '${ADSP_P2_LOCALITY_TELEMETRY_ENABLED:-false}'
     SEMAPPS_APDM_PHASE8_INSTRUMENTATION_ENABLED: '${APDM_P8_ENABLED:-false}'
     SEMAPPS_APDM_PHASE8_RECIPIENT_COUNT: '${APDM_P8_COUNT:-0}'
@@ -61,7 +84,7 @@ services:
   backend_p2_2:
     <<: *adsp-p2-common
     ports:
-      - '3102:3000'
+      - '127.0.0.1:3102:3000'
     environment:
       <<: *adsp-p2-environment
       SEMAPPS_MOLECULER_NODE_ID: adsp-p2-pod-cell-2
@@ -71,7 +94,7 @@ services:
   backend_p2_3:
     <<: *adsp-p2-common
     ports:
-      - '3103:3000'
+      - '127.0.0.1:3103:3000'
     environment:
       <<: *adsp-p2-environment
       SEMAPPS_MOLECULER_NODE_ID: adsp-p2-pod-cell-3
@@ -81,7 +104,7 @@ services:
   backend_p2_4:
     <<: *adsp-p2-common
     ports:
-      - '3104:3000'
+      - '127.0.0.1:3104:3000'
     environment:
       <<: *adsp-p2-environment
       SEMAPPS_MOLECULER_NODE_ID: adsp-p2-pod-cell-4

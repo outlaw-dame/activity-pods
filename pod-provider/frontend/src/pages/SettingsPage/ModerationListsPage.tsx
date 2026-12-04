@@ -40,13 +40,14 @@ import { useNavigate } from 'react-router-dom';
 import { dashboardApi } from './dashboardApi';
 
 type ListKind = 'mutes' | 'blocks';
-type SubjectProtocol = 'ap' | 'atproto';
+type SubjectProtocol = 'ap' | 'atproto' | 'atproto-list';
 
 type LdpResource = { '@id': string };
 
 type ModerationSubject = LdpResource & {
   subjectCanonicalId: string;
   subjectProtocol: string;
+  name?: string;
 };
 
 type SharingState = {
@@ -66,6 +67,18 @@ const PROTOCOL_OPTIONS: Array<{ value: SubjectProtocol; label: string }> = [
   { value: 'ap', label: 'ActivityPub' },
   { value: 'atproto', label: 'ATProto/Bluesky' }
 ];
+
+// Blocks only: subscribe to a Bluesky moderation list (blocks every account on it).
+const BLOCK_PROTOCOL_OPTIONS: Array<{ value: SubjectProtocol; label: string }> = [
+  ...PROTOCOL_OPTIONS,
+  { value: 'atproto-list', label: 'Bluesky block list' }
+];
+
+const PROTOCOL_LABELS: Record<string, string> = Object.fromEntries(
+  BLOCK_PROTOCOL_OPTIONS.map(option => [option.value, option.label])
+);
+
+const protocolLabel = (protocol: string): string => PROTOCOL_LABELS[protocol] || 'ActivityPub';
 
 const LIST_META: Record<
   ListKind,
@@ -323,7 +336,7 @@ const ModerationListsPage = () => {
 
     const protocolCounts = listState.items.reduce(
       (acc, item) => {
-        if (item.subjectProtocol === 'atproto') {
+        if (item.subjectProtocol === 'atproto' || item.subjectProtocol === 'atproto-list') {
           acc.atproto += 1;
         } else {
           acc.ap += 1;
@@ -465,14 +478,18 @@ const ModerationListsPage = () => {
               onChange={event => updateDraft(kind, { subject: event.target.value })}
               onKeyDown={event => event.key === 'Enter' && void handleAddSubject(kind)}
               sx={{ flex: 1 }}
-              helperText="Examples: @user@example.org, https://example.org/users/alice, did:plc:..."
+              helperText={
+                draft.protocol === 'atproto-list'
+                  ? 'A bsky.app list link or at://did:plc:.../app.bsky.graph.list/... (moderation lists only)'
+                  : 'Examples: @user@example.org, https://example.org/users/alice, did:plc:...'
+              }
             />
             <FormControl size="small" sx={{ minWidth: 190 }}>
               <Select
                 value={draft.protocol}
                 onChange={event => updateDraft(kind, { protocol: event.target.value as SubjectProtocol })}
               >
-                {PROTOCOL_OPTIONS.map(option => (
+                {(kind === 'blocks' ? BLOCK_PROTOCOL_OPTIONS : PROTOCOL_OPTIONS).map(option => (
                   <MenuItem key={option.value} value={option.value}>
                     {option.label}
                   </MenuItem>
@@ -525,16 +542,14 @@ const ModerationListsPage = () => {
                   <ListItemText
                     primary={
                       <Typography fontFamily="monospace" variant="body2">
-                        {item.subjectCanonicalId}
+                        {item.subjectProtocol === 'atproto-list' && item.name
+                          ? `${item.name} (${item.subjectCanonicalId})`
+                          : item.subjectCanonicalId}
                       </Typography>
                     }
                     secondary={
                       <Stack direction="row" spacing={1} mt={0.75} alignItems="center" flexWrap="wrap" useFlexGap>
-                        <Chip
-                          label={item.subjectProtocol === 'atproto' ? 'ATProto/Bluesky' : 'ActivityPub'}
-                          size="small"
-                          variant="outlined"
-                        />
+                        <Chip label={protocolLabel(item.subjectProtocol)} size="small" variant="outlined" />
                       </Stack>
                     }
                   />

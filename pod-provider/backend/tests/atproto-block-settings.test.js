@@ -424,6 +424,48 @@ describe('one implementation for both protocols: subject keys and "still listed"
     expect(service.listByContainer).toHaveBeenCalledWith(ctx, ALICE, 'blocks', { skipAtprotoMirror: true });
   });
 
+  test('subjects are folded only where case does not matter: handles, did:plc, a did:web host; never a path', async () => {
+    const listed = async (remaining, removed) => {
+      const { service, ctx } = createPod();
+      service.listByContainer = jest.fn(async () => [{ '@id': `${ALICE}/data/other`, ...remaining }]);
+      return service.isBlockSubjectStillListed(ctx, ALICE, { '@id': `${ALICE}/data/removed`, ...removed });
+    };
+    const at = subjectCanonicalId => ({ subjectCanonicalId, subjectProtocol: 'atproto' });
+    // The same account: a handle in any case, a did:plc in any case, a did:web whose host differs in case.
+    expect(await listed(at('@Mallory.Example.COM'), at('mallory.example.com'))).toBe(true);
+    expect(await listed(at('did:plc:MALLORY'), at(MALLORY_DID))).toBe(true);
+    expect(await listed(at('at://DID:PLC:Mallory'), { ...at('mallory.example.com'), subjectDid: MALLORY_DID })).toBe(
+      true
+    );
+    expect(await listed(at('did:web:Example.COM:u:alice'), at('did:web:example.com:u:alice'))).toBe(true);
+    // Two accounts: a did:web path is case-sensitive; so is an ActivityPub URI path; so is a list's record key.
+    expect(await listed(at('did:web:example.com:u:Alice'), at('did:web:example.com:u:alice'))).toBe(false);
+    expect(
+      await listed(
+        { subjectCanonicalId: 'https://social.example/users/Mallory', subjectProtocol: 'ap' },
+        { subjectCanonicalId: MALLORY_ACTOR, subjectProtocol: 'ap' }
+      )
+    ).toBe(false);
+    expect(
+      await listed(
+        { subjectCanonicalId: `${LIST.slice(0, -5)}3KMOD`, subjectProtocol: 'atproto-list' },
+        { subjectCanonicalId: LIST, subjectProtocol: 'atproto-list' }
+      )
+    ).toBe(false);
+  });
+
+  test('a repo change or an ATProto unmute names the DID canonically: an entry typed in another case is found', async () => {
+    const { pod, service, ctx } = createPod({
+      entries: [{ subjectCanonicalId: 'did:plc:MALLORY', subjectProtocol: 'atproto' }]
+    });
+    ctx.params = { webId: ALICE, did: MALLORY_DID, change: 'deleted' };
+    await expect(userSettings.actions.applyRepoBlockChange.handler.call(service, ctx)).resolves.toEqual({
+      created: 0,
+      deleted: 1
+    });
+    expect(pod.entries).toEqual([]);
+  });
+
   test('an app’s settings-only entry never keeps a block listed, on either protocol', async () => {
     const entries = [
       { subjectCanonicalId: MALLORY_ACTOR, subjectProtocol: 'ap', enforcement: 'settings-only' },

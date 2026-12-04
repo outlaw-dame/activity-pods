@@ -10,7 +10,7 @@
 // On by default. POD_BLOCK_ENFORCEMENT=false (the same switch as ActivityPub block enforcement) turns off the
 // inbound drop, the records written for Settings entries and the linking of identities; the Settings list
 // still follows the repo.
-const { errorMessage, isEnabled } = require('./block-enforcement');
+const { canonicalDid, errorMessage, isEnabled } = require('./block-enforcement');
 
 const SERVICE = 'atproto.block-enforcement';
 const INVALIDATE_EVENT = 'atproto.block-enforcement.invalidate';
@@ -45,36 +45,46 @@ function isAtprotoListProtocol(subjectProtocol) {
   );
 }
 
-/** An at:// list URI with a DID authority (as the sidecar returns it), or null. */
-function listUriOf(value) {
-  const uri = typeof value === 'string' ? value.trim() : '';
-  return LIST_URI_RE.test(uri) ? uri : null;
-}
-
 function isDid(value) {
   return typeof value === 'string' && value.length <= 2048 && DID_RE.test(value);
 }
 
-/** A DID or handle as typed in Settings, without an at:// scheme or a leading @. */
+/**
+ * A DID in the form DIDs are compared and stored in (canonicalDid: did:plc in lower case, a did:web host in lower
+ * case and its path as it is), or null when value is not one.
+ */
+function didOf(value) {
+  const did = canonicalDid(value);
+  return isDid(did) ? did : null;
+}
+
+/** An at:// list URI with a DID authority (as the sidecar returns it), its DID canonical, or null. */
+function listUriOf(value) {
+  const match = LIST_URI_RE.exec(typeof value === 'string' ? value.trim() : '');
+  const did = match && didOf(match[1]);
+  return did ? `at://${did}/app.bsky.graph.list/${match[2]}` : null;
+}
+
+/**
+ * A DID or handle as typed in Settings, without an at:// scheme or a leading @, in the form it is compared in: a
+ * DID canonical (didOf), a handle in lower case (ATProto handles are case-insensitive).
+ */
 function normalizeAtSubject(value) {
   let subject = String(value || '').trim();
   if (subject.toLowerCase().startsWith('at://')) subject = subject.slice(5).split('/')[0] || '';
   if (subject.startsWith('@')) subject = subject.slice(1);
-  return isDid(subject) ? subject : subject.toLowerCase();
+  return didOf(subject) || subject.toLowerCase();
 }
 
 /** The DID of an ATProto actor reference ({ did }) as sent by the sidecar, or null. */
 function didOfActorRef(actorRef) {
-  const did = actorRef && typeof actorRef === 'object' && typeof actorRef.did === 'string' ? actorRef.did.trim() : '';
-  return isDid(did) ? did : null;
+  return actorRef && typeof actorRef === 'object' ? didOf(actorRef.did) : null;
 }
 
 /** The DID a Settings entry names: subjectDid when known, else the subject itself when it is a DID. */
 function entryDid(entry) {
   if (!entry || !isAtprotoProtocol(entry.subjectProtocol)) return null;
-  if (isDid(entry.subjectDid)) return entry.subjectDid;
-  const subject = normalizeAtSubject(entry.subjectCanonicalId);
-  return isDid(subject) ? subject : null;
+  return didOf(entry.subjectDid) || didOf(normalizeAtSubject(entry.subjectCanonicalId));
 }
 
 /**
@@ -108,6 +118,7 @@ module.exports = {
   ATPROTO_LIST_PROTOCOL,
   SERVICE,
   INVALIDATE_EVENT,
+  didOf,
   didOfActorRef,
   entryDid,
   isAtprotoListProtocol,

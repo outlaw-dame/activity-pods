@@ -12,6 +12,7 @@ const { normalizeHashtag } = require('../../utils/hashtags');
 const { isEnabled: isBlockEnforcementEnabled, normalizeBlockSubject } = require('../../lib/block-enforcement');
 const {
   ATPROTO_LIST_PROTOCOL,
+  didOf,
   entryDid: atprotoEntryDid,
   isAtprotoListProtocol,
   isAtprotoProtocol,
@@ -1683,8 +1684,9 @@ module.exports = {
         change: { type: 'enum', values: ['created', 'deleted'] }
       },
       async handler(ctx) {
-        const { webId, did, change } = ctx.params;
-        if (!isDid(did)) throw new MoleculerError('did must be a DID', 400, 'VALIDATION_ERROR');
+        const { webId, change } = ctx.params;
+        const did = didOf(ctx.params.did);
+        if (!did) throw new MoleculerError('did must be a DID', 400, 'VALIDATION_ERROR');
         // Settings-only entries (made by an app) are not tied to records: a record change leaves them alone.
         const matching = (await this.listByContainer(ctx, webId, 'blocks', { skipAtprotoMirror: true })).filter(
           entry => atprotoEntryDid(entry) === did && !this.isSettingsOnlyBlock(entry)
@@ -1792,8 +1794,9 @@ module.exports = {
       visibility: 'public',
       params: { webId: { type: 'string', min: 1 }, did: { type: 'string', min: 1 } },
       async handler(ctx) {
-        const { webId, did } = ctx.params;
-        if (!isDid(did)) throw new MoleculerError('did must be a DID', 400, 'VALIDATION_ERROR');
+        const { webId } = ctx.params;
+        const did = didOf(ctx.params.did);
+        if (!did) throw new MoleculerError('did must be a DID', 400, 'VALIDATION_ERROR');
         const entries = await this.listByContainer(ctx, webId, 'mutes', { skipAtprotoMirror: true });
         if (entries.some(entry => atprotoEntryDid(entry) === did)) return { created: false };
         await this.createSettingsResource(ctx, webId, 'mutes', {
@@ -1810,8 +1813,9 @@ module.exports = {
       visibility: 'public',
       params: { webId: { type: 'string', min: 1 }, did: { type: 'string', min: 1 } },
       async handler(ctx) {
-        const { webId, did } = ctx.params;
-        if (!isDid(did)) throw new MoleculerError('did must be a DID', 400, 'VALIDATION_ERROR');
+        const { webId } = ctx.params;
+        const did = didOf(ctx.params.did);
+        if (!did) throw new MoleculerError('did must be a DID', 400, 'VALIDATION_ERROR');
         const entries = (await this.listByContainer(ctx, webId, 'mutes', { skipAtprotoMirror: true })).filter(
           entry => atprotoEntryDid(entry) === did
         );
@@ -2902,12 +2906,12 @@ module.exports = {
       }
 
       const active = new Set(
-        (Array.isArray(repo?.blocks) ? repo.blocks : []).map(record => record?.subjectDid).filter(isDid)
+        (Array.isArray(repo?.blocks) ? repo.blocks : []).map(record => didOf(record?.subjectDid)).filter(Boolean)
       );
       const removedAt = new Map(
         (Array.isArray(repo?.removed) ? repo.removed : [])
-          .filter(record => isDid(record?.subjectDid) && !active.has(record.subjectDid))
-          .map(record => [record.subjectDid, Date.parse(record.deletedAt) || 0])
+          .map(record => [didOf(record?.subjectDid), Date.parse(record?.deletedAt) || 0])
+          .filter(([did]) => did && !active.has(did))
       );
 
       let created = 0;

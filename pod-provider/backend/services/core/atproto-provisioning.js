@@ -133,7 +133,11 @@ module.exports = {
           );
         }
 
-        if (existing && !force) {
+        // A managed binding with no DID, handle or keys has no ATProto
+        // identity yet (for example one whose linked external account was
+        // detached when account linking was retired). Provision it like a
+        // new account instead of refusing it as an incomplete identity.
+        if (existing && !force && !this._isUnprovisionedManagedBinding(existing)) {
           if (this._isRecoverablePlcProvisioningBinding(existing, didMethod)) {
             const recovered = await this._completePendingPlcProvisioning(ctx, {
               canonicalAccountId,
@@ -340,6 +344,23 @@ module.exports = {
           }
         }
       };
+    },
+
+    _isUnprovisionedManagedBinding(binding) {
+      return Boolean(
+        binding &&
+          binding.atprotoSource !== 'external' &&
+          binding.atprotoManaged !== false &&
+          !binding.atprotoDid &&
+          !binding.atprotoHandle &&
+          !binding.atSigningKeyRef &&
+          !binding.atRotationKeyRef &&
+          !binding.repoInitialized &&
+          !binding.repoProjectionFence &&
+          // A suspended or deactivated account is not given a new identity.
+          binding.status !== 'suspended' &&
+          binding.status !== 'deactivated'
+      );
     },
 
     _isRecoverablePlcProvisioningBinding(binding, didMethod) {

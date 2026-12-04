@@ -18,8 +18,6 @@ module.exports = {
       login: 'Se connecter',
       open_app: "Ouvrir l'appli",
       link_atproto_account: 'Lier votre compte ATProto',
-      continue_to_bluesky: 'Continuer vers Bluesky',
-      atproto_link_starting: 'Démarrage de la liaison...',
       delete_app: "Supprimer l'appli",
       reject: 'Refuser',
       skip_optional_permissions: 'Continuer sans les autorisations facultatives',
@@ -76,7 +74,6 @@ module.exports = {
       settings_advanced: 'Paramètres avancés',
       settings_email: 'Modifier mon mail',
       settings_password: 'Modifier mon mot de passe',
-      settings_atproto_link: 'Lier un compte ATProto',
       settings_locale: 'Changer ma langue',
       add_contact: 'Demander une mise en relation',
       create_profile: 'Créez votre profil',
@@ -116,8 +113,6 @@ module.exports = {
       addresses: 'Mes adresses',
       address: '%{smart_count} adresse |||| %{smart_count} adresses',
       locale: 'Langue',
-      atproto_link: 'Compte ATProto',
-      atproto_link_description: 'Lier un compte ATProto externe existant',
       export: 'Exporter les données',
       delete: 'Effacer le compte',
       developer_mode: 'Mode développeur',
@@ -180,7 +175,6 @@ module.exports = {
       user_id: 'Identifiant utilisateur',
       email: 'Email',
       current_password: 'Mot de passe actuel',
-      atproto_link_activitypods_password: 'Votre mot de passe MyPod.local',
       new_password: 'Nouveau mot de passe',
       confirm_new_password: 'Confirmer le nouveau mot de passe',
       provider_url: "URL de l'espace personnel (POD)",
@@ -206,15 +200,6 @@ module.exports = {
         'Envoyer un message à %{username} lui donnera le droit de voir votre profil, pour lui permettre de vous répondre.',
       profile_visibility: "Votre profil n'est visible que des personnes que vous avez accepté dans votre réseau",
       share_contact: 'Pour vous connecter à une personne que vous connaissez, vous pouvez créer un lien ci-dessous.',
-      atproto_link:
-        "Utilisez cette page pour lier un compte ATProto externe. Entrez votre mot de passe ActivityPods actuel, puis continuez dans l'écran OAuth du fournisseur ATProto.",
-      atproto_link_passwords:
-        'Étape 1 : entrez ici votre mot de passe ActivityPods. Étape 2 : sur la page Bluesky, connectez-vous avec votre identifiant/e-mail Bluesky et votre mot de passe Bluesky.',
-      atproto_link_activitypods_password:
-        "Il s'agit de votre mot de passe local MyPod.local, pas de votre mot de passe Bluesky.",
-      atproto_link_identifier_hint:
-        'Si renseigné, cet identifiant est envoyé à Bluesky comme indication de connexion. Utilisez exactement le compte que vous voulez ouvrir.',
-      atproto_link_send_login_hint: "Envoyer l'identifiant à Bluesky comme indication de connexion",
       location_comment: 'Indications supplémentaires pour aider à trouver ce lieu',
       login: 'Je me connecte à mon espace personnel',
       signup: 'Je crée mon espace personnel',
@@ -321,10 +306,6 @@ module.exports = {
       contact_link_copied: 'Lien de contact copié avec succès',
       already_connected: "Tu es déjà connecté avec la personne qui t'a invité.",
       profile_metadata_verification_summary: '%{verified} lien(s) vérifié(s) sur %{total}',
-      atproto_link_success: 'Compte ATProto lié avec succès',
-      atproto_link_password_required: 'Veuillez entrer votre mot de passe MyPod.local pour continuer',
-      atproto_link_start_failed: 'Impossible de démarrer la liaison ATProto : %{error}',
-      atproto_link_start_failed_generic: 'Impossible de démarrer la liaison ATProto'
     },
     user: {
       unknown: 'Inconnu',

@@ -11,6 +11,8 @@
  * "pod owns canonical blob, sidecar owns derivatives and analysis" boundary.
  */
 
+const { readMediaPrivacySettings } = require('../utils/media-privacy-settings');
+
 const SEMAPPS_FILE_TYPES = new Set([
   'semapps:File',
   'http://semapps.org/ns/core#File',
@@ -80,16 +82,51 @@ module.exports = {
     }
   },
 
+  actions: {
+    /**
+     * Re-submits a file with visibility "public" once a public post attaches
+     * it, so the sidecar stores it in the public tier (CDN, immutable cache).
+     * Identical bytes keep the same public keys; nothing is re-uploaded twice.
+     */
+    promote: {
+      visibility: 'public',
+      params: {
+        resourceUri: { type: 'string' }
+      },
+      async handler(ctx) {
+        if (!this.settings.enabled) return { queued: false, reason: 'disabled' };
+        const resourceUri = ctx.params.resourceUri;
+        const resource = await ctx.call('ldp.resource.get', {
+          resourceUri,
+          accept: 'application/ld+json',
+          webId: 'system'
+        });
+        const queued = await this.forwardIfEligible({
+          eventName: 'media.promote',
+          resourceUri,
+          resource,
+          visibility: 'public'
+        });
+        return { queued };
+      }
+    }
+  },
+
   methods: {
-    async forwardIfEligible({ eventName, resourceUri, resource, webId, dataset }) {
+    async forwardIfEligible({ eventName, resourceUri, resource, webId, dataset, visibility }) {
       const normalizedResourceUri = normalizeAbsoluteUrl(resourceUri);
       if (!normalizedResourceUri || !isEligibleMediaResource(normalizedResourceUri, resource)) {
-        return;
+        return false;
       }
 
       if (!this.settings.mediaPipelineToken) {
-        return;
+        return false;
       }
+
+      // A new upload is private unless the pod is configured to keep the old
+      // world-readable default; a public post later promotes it.
+      const effectiveVisibility =
+        visibility || (readMediaPrivacySettings().uploadsPublicByDefault ? 'public' : 'private');
 
       const ownerId = extractOwnerId({ resource, webId, dataset, resourceUri: normalizedResourceUri });
       const alt = extractFirstString(resource, ['alt', 'name', 'title']);
@@ -102,7 +139,8 @@ module.exports = {
         sourceResolver: 'activitypods-file',
         alt: alt || undefined,
         contentWarning: contentWarning || undefined,
-        isSensitive
+        isSensitive,
+        visibility: effectiveVisibility
       });
 
       try {
@@ -121,7 +159,8 @@ module.exports = {
             this.logger.debug('[MediaPipelineEmitter] Queued media ingest', {
               eventName,
               resourceUri: normalizedResourceUri,
-              ownerId
+              ownerId,
+              visibility: effectiveVisibility
             });
             return;
           }
@@ -137,7 +176,9 @@ module.exports = {
           ownerId,
           error: error?.message || String(error)
         });
+        return false;
       }
+      return true;
     },
 
     async retryWithBackoff(fn) {

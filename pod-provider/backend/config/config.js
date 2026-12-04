@@ -6,9 +6,7 @@ if (!(process.env.NODE_ENV === 'test' && process.env.PAPER_LOCAL_POD_DATA_PASSWO
   require('dotenv-flow').config();
 }
 
-const {
-  parseAutomaticReconciliationLookbackMs
-} = require('../utils/activitypub-delivery-reconciliation-policy');
+const { parseAutomaticReconciliationLookbackMs } = require('../utils/activitypub-delivery-reconciliation-policy');
 
 module.exports = {
   INSTANCE_NAME: process.env.SEMAPPS_INSTANCE_NAME,
@@ -38,13 +36,16 @@ module.exports = {
   ACTIVITYPUB_REMOTE_DELIVERY_MODE: process.env.SEMAPPS_ACTIVITYPUB_REMOTE_DELIVERY_MODE || 'native',
   ACTIVITYPUB_ALLOW_EXTERNAL_DELIVERY_PREVIEW:
     process.env.SEMAPPS_ACTIVITYPUB_ALLOW_EXTERNAL_DELIVERY_PREVIEW === 'true',
-  ACTIVITYPUB_EXTERNAL_AUTHORITY_CUTOVER:
-    process.env.SEMAPPS_ACTIVITYPUB_EXTERNAL_AUTHORITY_CUTOVER === 'true',
-  // Phase 10 remains opt-in until its real OFF/ON measurement gate passes.
-  // A later evidence-backed closure commit may promote the default; merely
-  // merging the implementation must never activate unproven delivery behavior.
-  APDM_LOCAL_DELIVERY_DATASET_EXIST_MEMO_ENABLED:
-    process.env.APDM_LOCAL_DELIVERY_DATASET_EXIST_MEMO_ENABLED === 'true',
+  ACTIVITYPUB_EXTERNAL_AUTHORITY_CUTOVER: process.env.SEMAPPS_ACTIVITYPUB_EXTERNAL_AUTHORITY_CUTOVER === 'true',
+  // Phase 10 remains fail-closed in production. Phase 11 explicitly enables it
+  // only inside its benchmark so attribution measures the post-Phase-10 profile.
+  APDM_LOCAL_DELIVERY_DATASET_EXIST_MEMO_ENABLED: process.env.APDM_LOCAL_DELIVERY_DATASET_EXIST_MEMO_ENABLED === 'true',
+  // Reuse a positive dataset-exists answer for the check SemApps makes before every data operation.
+  // Default ON; APDM_DATASET_EXIST_GUARD_CACHE=false turns it off (see middlewares/apdm-dataset-exist-guard-cache.js).
+  // A TTL of 0 also turns it off.
+  APDM_DATASET_EXIST_GUARD_CACHE:
+    process.env.APDM_DATASET_EXIST_GUARD_CACHE !== 'false' && process.env.APDM_DATASET_EXIST_GUARD_CACHE_TTL_MS !== '0',
+  APDM_DATASET_EXIST_GUARD_CACHE_TTL_MS: Number(process.env.APDM_DATASET_EXIST_GUARD_CACHE_TTL_MS || 30000),
   // APDM Phase 8 is opt-in measurement only. These settings do not alter
   // delivery behavior; they attach observers to the real local Tier 1 path.
   APDM_PHASE8_INSTRUMENTATION_ENABLED: process.env.SEMAPPS_APDM_PHASE8_INSTRUMENTATION_ENABLED === 'true',
@@ -52,6 +53,22 @@ module.exports = {
     process.env.SEMAPPS_APDM_PHASE8_INSTRUMENTATION_OUTPUT || './apdm-phase8-tier1.jsonl',
   APDM_PHASE8_RECIPIENT_COUNT: Number(process.env.SEMAPPS_APDM_PHASE8_RECIPIENT_COUNT),
   APDM_PHASE8_CASE_LABEL: process.env.SEMAPPS_APDM_PHASE8_CASE_LABEL,
+  // Phase 11 query attribution is also measurement-only and fail-closed. The
+  // artifact contains hashes and action names, never raw SPARQL, IRIs or literals.
+  APDM_PHASE11_QUERY_ATTRIBUTION_ENABLED: process.env.SEMAPPS_APDM_PHASE11_QUERY_ATTRIBUTION_ENABLED === 'true',
+  APDM_PHASE11_QUERY_ATTRIBUTION_OUTPUT:
+    process.env.SEMAPPS_APDM_PHASE11_QUERY_ATTRIBUTION_OUTPUT || './apdm-phase11-query-attribution.jsonl',
+  APDM_PHASE11_QUERY_ATTRIBUTION_MAX_KEYS: Number(process.env.SEMAPPS_APDM_PHASE11_QUERY_ATTRIBUTION_MAX_KEYS) || 4096,
+  APDM_PHASE11_QUERY_ATTRIBUTION_MAX_CONTEXTS:
+    Number(process.env.SEMAPPS_APDM_PHASE11_QUERY_ATTRIBUTION_MAX_CONTEXTS) || 65536,
+  // Redis cache prefix cleans via a lexicographic index instead of whole-keyspace SCAN.
+  // Default ON; SEMAPPS_INDEXED_CACHE_CLEAN=false is the kill switch (upstream SCAN cleans).
+  INDEXED_CACHE_CLEAN_ENABLED: process.env.SEMAPPS_INDEXED_CACHE_CLEAN !== 'false',
+  // Local fan-out call-path profile: measurement only, default OFF.
+  APDM_FANOUT_CALL_PATH_PROFILE_ENABLED: process.env.SEMAPPS_APDM_FANOUT_CALL_PATH_PROFILE_ENABLED === 'true',
+  APDM_FANOUT_CALL_PATH_PROFILE_OUTPUT:
+    process.env.SEMAPPS_APDM_FANOUT_CALL_PATH_PROFILE_OUTPUT || './apdm-fanout-call-path-profile.jsonl',
+  APDM_FANOUT_CALL_PATH_PROFILE_VARIANT: process.env.SEMAPPS_APDM_FANOUT_CALL_PATH_PROFILE_VARIANT || '',
   // The durable APDM handoff is intentionally isolated from the legacy
   // SIDECAR_WEBHOOK_URL. That older setting may point at the sidecar origin
   // for transitional emitters, while Phase 4/5 requires the exact durable

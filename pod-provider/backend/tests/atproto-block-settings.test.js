@@ -606,6 +606,80 @@ describe('a block an app adds (settings-only) writes no ATProto record', () => {
   });
 });
 
+describe('app endpoints (delegatedContainer) and ATProto blocks', () => {
+  const LIST = 'at://did:plc:lister/app.bsky.graph.list/3kmod';
+  const ownerEntries = [
+    { type: 'apods:Block', subjectCanonicalId: MALLORY_DID, subjectProtocol: 'atproto', subjectDid: MALLORY_DID },
+    { type: 'apods:Block', subjectCanonicalId: LIST, subjectProtocol: 'atproto-list' }
+  ];
+
+  test('an app cannot remove or change the owner’s ATProto block or block list: no record is deleted', async () => {
+    for (const delegatedContainer of ['blocks', 'filters', 'trust-sources', 'preferences']) {
+      for (const index of [0, 1]) {
+        const { pod, service, ctx } = createPod({ entries: ownerEntries });
+        const resourceUri = `${ALICE}/data/block-${index}`;
+        ctx.params = { resourceUri, delegatedContainer };
+        // eslint-disable-next-line no-await-in-loop
+        await expect(userSettings.actions.remove.call(service, ctx)).rejects.toMatchObject({ code: 403 });
+        ctx.params = { resourceUri, delegatedContainer, data: { name: 'renamed' } };
+        // eslint-disable-next-line no-await-in-loop
+        await expect(userSettings.actions.update.call(service, ctx)).rejects.toMatchObject({ code: 403 });
+        // eslint-disable-next-line no-await-in-loop
+        await service.flushBlockSyncs();
+        expect(pod.entries).toHaveLength(2);
+        expect(calls(ctx, 'atproto.')).toEqual([]);
+        expect(calls(ctx, 'ldp.resource.delete')).toEqual([]);
+        expect(calls(ctx, 'ldp.resource.put')).toEqual([]);
+      }
+    }
+  });
+
+  test('an app removing its own settings-only ATProto entry or list deletes the entry and writes nothing', async () => {
+    const { pod, service, ctx } = createPod({
+      entries: ownerEntries.map(entry => ({ ...entry, enforcement: 'settings-only' }))
+    });
+    for (const index of [0, 1]) {
+      ctx.params = { resourceUri: `${ALICE}/data/block-${index}`, delegatedContainer: 'blocks' };
+      // eslint-disable-next-line no-await-in-loop
+      await expect(userSettings.actions.remove.call(service, ctx)).resolves.toEqual({ deleted: true });
+    }
+    await service.flushBlockSyncs();
+    expect(pod.entries).toEqual([]);
+    expect(calls(ctx, 'atproto.')).toEqual([]);
+    expect(calls(ctx, 'activitypub.')).toEqual([]);
+  });
+
+  test('the owner’s own route still deletes the record and leaves the list', async () => {
+    const { service, ctx } = createPod({ entries: ownerEntries });
+    for (const index of [0, 1]) {
+      ctx.params = { resourceUri: `${ALICE}/data/block-${index}` };
+      // eslint-disable-next-line no-await-in-loop
+      await userSettings.actions.remove.call(service, ctx);
+    }
+    await service.flushBlockSyncs();
+    expect(calls(ctx, 'atproto.block-enforcement.unblockFromSettings')).toHaveLength(1);
+    expect(calls(ctx, 'atproto.block-enforcement.unsubscribeListFromSettings')).toEqual([
+      ['atproto.block-enforcement.unsubscribeListFromSettings', { ownerUri: ALICE, list: LIST }]
+    ]);
+  });
+
+  test('a type in the request cannot turn another kind of entry into an ATProto block', async () => {
+    const { pod, service, ctx } = createPod({ answers: { 'atproto.block-enforcement.subscribeListFromSettings': {} } });
+    service.resourceTypeForContainer = container => (container === 'mutes' ? 'apods:Mute' : 'apods:Block');
+    ctx.params = {
+      container: 'mutes',
+      data: { subjectCanonicalId: MALLORY_DID, subjectProtocol: 'atproto', type: 'apods:Block', '@id': 'x' }
+    };
+    await userSettings.actions.create.call(service, ctx);
+    await service.flushBlockSyncs();
+    const [, posted] = ctx.call.mock.calls.find(([action]) => action === 'ldp.container.post');
+    expect(posted.resource.type).toBe('apods:Mute');
+    expect(posted.resource['@id']).toBeUndefined();
+    expect(pod.entries).toHaveLength(1);
+    expect(calls(ctx, 'atproto.')).toEqual([]);
+  });
+});
+
 describe('the DID of an ATProto block is set by the server and immutable', () => {
   test('a subjectDid in the request is ignored; a DID subject is its own subjectDid', async () => {
     const { pod, service, ctx } = createPod({

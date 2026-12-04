@@ -152,6 +152,12 @@ function isAlwaysAllowed(activity) {
   });
 }
 
+/**
+ * The authors of an object and, depth levels down, of the objects it embeds: attributedTo, actor (ids or
+ * embedded actor objects), and the object's own id when it is itself an actor. Used for what an activity
+ * embeds (actorsToCheck) and for what an Announce names by id once it is fetched (the block-enforcement
+ * service), so both are checked alike.
+ */
 function authorsOfObject(object, depth) {
   if (Array.isArray(object)) return object.flatMap(item => authorsOfObject(item, depth));
   if (!isObject(object)) return [];
@@ -331,6 +337,7 @@ module.exports = {
   SERVICE,
   INVALIDATE_EVENT,
   actorsToCheck,
+  authorsOfObject,
   boundedMap,
   errorMessage,
   explicitAddressees,
@@ -341,6 +348,7 @@ module.exports = {
   isAlwaysAllowed,
   isEnabled,
   isHttpUri,
+  isObject,
   isOwnUndo,
   normalizeUri,
   objectToDereference,

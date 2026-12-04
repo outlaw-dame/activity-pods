@@ -267,6 +267,55 @@ describe('BlockEnforcementMiddleware', () => {
       expect(bobHarness.podCall).not.toHaveBeenCalledWith('ldp.remote.get', expect.anything());
     });
 
+    test('an Announce of a Create given by id that embeds a blocked actor’s Note is dropped', async () => {
+      // A relay Carol does not block announces, by id, a Create whose actor is not blocked either.
+      const create = 'https://relay-source.example/activities/create-1';
+      const embedded = {
+        [create]: {
+          id: create,
+          type: 'Create',
+          actor: CAROL,
+          object: { id: `${MALLORY}/notes/3`, type: 'Note', attributedTo: MALLORY }
+        }
+      };
+      // The same with the Note's author as an embedded actor object.
+      const embeddedActor = {
+        [create]: {
+          id: create,
+          type: 'Create',
+          actor: CAROL,
+          object: { id: `${MALLORY}/notes/3`, type: 'Note', attributedTo: { id: MALLORY, type: 'Person' } }
+        }
+      };
+      // The Create names its Note by id too: that is fetched as well.
+      const note = `${MALLORY}/notes/4`;
+      const byId = {
+        [create]: { id: create, type: 'Create', actor: CAROL, object: note },
+        [note]: { id: note, type: 'Note', attributedTo: MALLORY }
+      };
+      for (const objects of [embedded, embeddedActor, byId]) {
+        const harness = createHarness({ objects });
+        const { next, result } = inboxPost(harness, activityFrom(CAROL, 'Announce', { object: create }));
+        // eslint-disable-next-line no-await-in-loop
+        await expect(result).resolves.toBeUndefined();
+        expect(next).not.toHaveBeenCalled();
+      }
+    });
+
+    test('an Announce of a Create given by id by someone not blocked, of their own Note, is stored', async () => {
+      const create = `${CAROL}/activities/create-2`;
+      const note = `${CAROL}/notes/5`;
+      const harness = createHarness({
+        objects: {
+          [create]: { id: create, type: 'Create', actor: CAROL, object: note },
+          [note]: { id: note, type: 'Note', attributedTo: CAROL }
+        }
+      });
+      const { next, result } = inboxPost(harness, activityFrom(CAROL, 'Announce', { object: create }));
+      await expect(result).resolves.toBe('stored');
+      expect(next).toHaveBeenCalledTimes(1);
+    });
+
     test('over HTTP, nothing is done for a blocked sender until the body digest verifies', async () => {
       const follow = activityFrom(MALLORY, 'Follow', { object: ALICE });
       const httpMeta = { skipSignatureValidation: false, rawBody: '{}', originalHeaders: { digest: 'x' } };

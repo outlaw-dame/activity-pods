@@ -1980,6 +1980,7 @@ module.exports = {
         ...data,
         updatedAt: new Date().toISOString()
       };
+      if (container === 'mutes') this.resetMuteSubjectDid(existing, data || {}, candidate);
 
       const { data: next, error: validationError } = prepareForContainer(container, candidate);
       if (validationError) throw new MoleculerError(validationError, 400, 'VALIDATION_ERROR');
@@ -5179,6 +5180,29 @@ module.exports = {
           RESOURCE_CLASS_URI_BY_CONTAINER[container] === resourceType
         );
       });
+    },
+
+    /**
+     * A mute's subjectDid is set by the server, never taken from a request. When an update changes the subject, the
+     * DID resolved for the old subject no longer applies: drop it (a DID subject names its account at once; a
+     * handle is resolved again on the next read, as for a new entry), so ATProto mutes the account Settings shows.
+     */
+    resetMuteSubjectDid(existing, patch, candidate) {
+      const subjectChanged = ['subjectCanonicalId', 'subjectProtocol'].some(
+        field =>
+          Object.prototype.hasOwnProperty.call(patch, field) &&
+          JSON.stringify(existing[field]) !== JSON.stringify(patch[field])
+      );
+      if (!subjectChanged) {
+        if (existing.subjectDid === undefined) delete candidate.subjectDid;
+        else candidate.subjectDid = existing.subjectDid;
+        return;
+      }
+      delete candidate.subjectDid;
+      const subject = isAtprotoProtocol(candidate.subjectProtocol)
+        ? normalizeAtSubject(candidate.subjectCanonicalId)
+        : '';
+      if (isDid(subject)) candidate.subjectDid = subject;
     },
 
     assertImmutableFields(existing, patch, container) {

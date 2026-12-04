@@ -294,6 +294,46 @@ describe('ATProto mutes are the private Settings mutes', () => {
     });
   });
 
+  test('changing the subject of a mute drops the DID resolved for the old one; a request never sets subjectDid', async () => {
+    const { pod, service, ctx } = createPod({
+      containers: {
+        mutes: [
+          {
+            type: 'apods:Mute',
+            subjectCanonicalId: 'zed.example.com',
+            subjectProtocol: 'atproto',
+            subjectDid: 'did:plc:zed'
+          }
+        ]
+      },
+      answers: {
+        'atproto.block-enforcement.describeSubject': ({ subject }) =>
+          ({ 'mallory.example.com': { did: MALLORY_DID }, 'zed.example.com': { did: 'did:plc:zed' } })[subject]
+      }
+    });
+    const update = userSettings.actions.update.handler || userSettings.actions.update;
+    const resourceUri = pod.containers.mutes[0]['@id'];
+
+    // Same subject: the resolved DID stays, and a DID in the request is ignored.
+    ctx.params = { resourceUri, data: { subjectDid: 'did:plc:other', note: 'x' } };
+    await update.call(service, ctx);
+    expect(pod.containers.mutes[0].subjectDid).toBe('did:plc:zed');
+
+    // New handle: the old DID goes and the new handle is resolved on the next read.
+    ctx.params = { resourceUri, data: { subjectCanonicalId: 'mallory.example.com' } };
+    await update.call(service, ctx);
+    expect(pod.containers.mutes[0].subjectDid).toBeUndefined();
+    ctx.params = { webId: ALICE };
+    expect(await userSettings.actions.listAtprotoMuteDids.handler.call(service, ctx)).toEqual({
+      dids: [MALLORY_DID]
+    });
+
+    // New subject typed as a DID: it names the account at once.
+    ctx.params = { resourceUri, data: { subjectCanonicalId: 'did:plc:Zed' } };
+    await update.call(service, ctx);
+    expect(pod.containers.mutes[0].subjectDid).toBe('did:plc:zed');
+  });
+
   test('unmuteActor fails closed (retryable, nothing removed) while a handle cannot be resolved', async () => {
     const { pod, service, ctx } = createPod({
       containers: {

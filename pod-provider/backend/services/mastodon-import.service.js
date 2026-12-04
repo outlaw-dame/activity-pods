@@ -211,12 +211,7 @@ module.exports = {
         }
       } else if (type === 'following') {
         // Imported follows skip accounts on domains this person blocked.
-        const sources = await loadEnabledTrustSources(ctx, webId);
-        state.domainBlocks = sources
-          .filter(
-            item => scalar(item?.sourceType) === 'domain-blocklist' && scopesOf(item?.scopes).includes('filter:actor')
-          )
-          .map(item => String(scalar(item?.source) || ''));
+        state.domainBlocks = await this.loadDomainBlocks(ctx, webId);
       } else if (type === 'domain_blocks') {
         const listed = await ctx.call('user-settings-api.list', { container: 'trust-sources' });
         for (const item of listed?.data || []) {
@@ -229,6 +224,34 @@ module.exports = {
       }
 
       return state;
+    },
+
+    /**
+     * The domain patterns of this person's enabled domain blocks (filter:actor),
+     * or null when they cannot all be read. The sources are read in strict mode,
+     * so one unreadable source makes the whole list unknown instead of silently
+     * shorter; follow rows then fail closed with 'block_check_failed'. Reads are
+     * retried with backoff first.
+     */
+    async loadDomainBlocks(ctx, webId) {
+      for (let attempt = 0; ; attempt += 1) {
+        try {
+          const sources = await loadEnabledTrustSources(ctx, webId, { strict: true });
+          return sources
+            .filter(
+              item => scalar(item?.sourceType) === 'domain-blocklist' && scopesOf(item?.scopes).includes('filter:actor')
+            )
+            .map(item => String(scalar(item?.source) || ''));
+        } catch (error) {
+          if (attempt >= this.settings.retries) {
+            this.logger.warn('[mastodon-import] domain blocks could not be read; not following anyone', {
+              error: error.message
+            });
+            return null;
+          }
+          await sleep(jitteredDelay(attempt, 250, 2000));
+        }
+      }
     },
 
     /**
@@ -362,6 +385,7 @@ module.exports = {
      * closed), or null.
      */
     async blockStateFor(ctx, state, actorUri) {
+      if (!Array.isArray(state.domainBlocks)) return 'block_check_failed';
       const host = hostOf(actorUri);
       if (host && state.domainBlocks.some(source => domainPatternMatchesHost(source, host))) return 'blocked';
       const blocked = blockedCollectionOf(state.actor);

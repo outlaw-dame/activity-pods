@@ -21,7 +21,9 @@ function createHarness({
   blockedRows = [],
   pendingFollowAfterTimeout = false,
   actor = { id: ALICE, outbox: `${ALICE}/outbox`, blocked: `${ALICE}/blocked` },
-  rateLimited = false
+  rateLimited = false,
+  // Trust source id -> number of reads that fail before it can be read (Infinity: never).
+  unreadableSources = {}
 } = {}) {
   const service = {
     name: 'mastodon-import',
@@ -35,6 +37,7 @@ function createHarness({
   const timeoutsLeft = { ...timeouts };
   const postAttempts = [];
   let followStored = false;
+  const readFailuresLeft = { ...unreadableSources };
 
   const call = jest.fn(async (action, params = {}) => {
     switch (action) {
@@ -68,6 +71,10 @@ function createHarness({
         }
         return [];
       case 'ldp.resource.get':
+        if (readFailuresLeft[params.resourceUri] > 0) {
+          readFailuresLeft[params.resourceUri] -= 1;
+          throw Object.assign(new Error('resource read failed'), { code: 503 });
+        }
         return existingSources.find(item => item['@id'] === params.resourceUri) || null;
       case 'user-settings-api.create':
         created.push(params);
@@ -250,6 +257,59 @@ describe('mastodon-import', () => {
     const closed = await noCollection.run({ type: 'following', csv: 'friend@good.example\n' });
     expect(closed.rows[0]).toMatchObject({ status: 'skipped', reason: 'block_check_failed' });
     expect(noCollection.posted).toHaveLength(0);
+  });
+
+  test('follows nobody when a domain block cannot be read, instead of ignoring that block', async () => {
+    const domainBlock = (id, domain) => ({
+      '@id': `${ALICE}/data/${id}`,
+      source: domain,
+      sourceType: 'domain-blocklist',
+      enabled: true,
+      weight: 1,
+      scopes: ['label:actor', 'filter:actor']
+    });
+    const { run, posted, call } = createHarness({
+      following: [actorFor('old@good.example')],
+      existingSources: [domainBlock('ts1', 'other.example'), domainBlock('ts2', 'bad.example')],
+      unreadableSources: { [`${ALICE}/data/ts2`]: Infinity }
+    });
+    const result = await run({
+      type: 'following',
+      csv: 'troll@bad.example\nfriend@good.example\nold@good.example\n'
+    });
+    expect(result.rows.map(row => [row.value, row.status, row.reason])).toEqual([
+      ['troll@bad.example', 'skipped', 'block_check_failed'],
+      ['friend@good.example', 'skipped', 'block_check_failed'],
+      ['old@good.example', 'already_present', undefined]
+    ]);
+    expect(posted).toHaveLength(0);
+    // The read was retried (settings.retries) before failing closed.
+    const reads = call.mock.calls.filter(
+      ([action, params]) => action === 'ldp.resource.get' && params.resourceUri === `${ALICE}/data/ts2`
+    );
+    expect(reads).toHaveLength(3);
+  });
+
+  test('a domain block that fails to read once is read again and still applies', async () => {
+    const { run, posted } = createHarness({
+      existingSources: [
+        {
+          '@id': `${ALICE}/data/ts1`,
+          source: 'bad.example',
+          sourceType: 'domain-blocklist',
+          enabled: true,
+          weight: 1,
+          scopes: ['label:actor', 'filter:actor']
+        }
+      ],
+      unreadableSources: { [`${ALICE}/data/ts1`]: 1 }
+    });
+    const result = await run({ type: 'following', csv: 'troll@bad.example\nfriend@good.example\n' });
+    expect(result.rows.map(row => [row.status, row.reason])).toEqual([
+      ['skipped', 'blocked'],
+      ['followed', undefined]
+    ]);
+    expect(posted.map(activity => activity.object)).toEqual([actorFor('friend@good.example')]);
   });
 
   test('reads the blocked collection under bl:blocked when importing blocks', async () => {

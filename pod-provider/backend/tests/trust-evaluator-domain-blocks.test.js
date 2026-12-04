@@ -6,7 +6,8 @@ jest.mock('@semapps/ldp', () => ({
 const TrustEvaluatorMiddleware = require('../middlewares/trust-evaluator');
 const { parseDomainPattern, hostOf, domainPatternMatchesHost } = require('../utils/domain-blocks');
 
-const { evaluateActivity, findActorDomainBlock, resolveTrustEvalMode } = TrustEvaluatorMiddleware;
+const { evaluateActivity, findActorDomainBlock, loadEnabledTrustSources, resolveTrustEvalMode } =
+  TrustEvaluatorMiddleware;
 
 const ALICE = 'https://pod.example/alice';
 
@@ -126,6 +127,33 @@ describe('trust evaluator: domain-blocklist sources', () => {
     await expect(findActorDomainBlock(broker, ALICE, 'https://label-only.example/users/x')).resolves.toBeNull();
     await expect(findActorDomainBlock(broker, ALICE, 'https://off.example/users/x')).resolves.toBeNull();
     await expect(findActorDomainBlock(broker, ALICE, 'https://good.example/users/x')).resolves.toBeNull();
+  });
+
+  test('an unreadable source is left out by default and throws in strict mode', async () => {
+    const readable = source('d1', { source: 'good-list.example', sourceType: 'domain-blocklist' });
+    const unreadable = source('d2', { source: 'bad.example', sourceType: 'domain-blocklist' });
+    const broker = brokerWith([readable, unreadable]);
+    const getSource = broker.call.getMockImplementation();
+    broker.call.mockImplementation(async (action, params) => {
+      if (action === 'ldp.resource.get' && params.resourceUri === unreadable['@id']) throw new Error('read failed');
+      return getSource(action, params);
+    });
+
+    await expect(loadEnabledTrustSources(broker, ALICE)).resolves.toEqual([readable]);
+    await expect(loadEnabledTrustSources(broker, ALICE, { strict: true })).rejects.toMatchObject({
+      type: 'TRUST_SOURCE_UNREADABLE',
+      data: { resourceUri: unreadable['@id'] }
+    });
+    // findActorDomainBlock is strict: the unreadable block does not read as "not blocked".
+    await expect(findActorDomainBlock(broker, ALICE, 'https://bad.example/users/x')).rejects.toMatchObject({
+      type: 'TRUST_SOURCE_UNREADABLE'
+    });
+
+    // The middleware keeps evaluating the sources it could read.
+    const middleware = TrustEvaluatorMiddleware({ mode: 'enforce', blockThreshold: 0.9 });
+    const next = jest.fn(async () => 'stored');
+    const handler = middleware.localAction(next, { name: 'activitypub.inbox.post' });
+    await expect(handler(inboxCtx(broker, 'https://bad.example/users/x'))).resolves.toBe('stored');
   });
 
   test('reads the evaluation mode the same way as the middleware', () => {

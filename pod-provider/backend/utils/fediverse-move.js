@@ -148,6 +148,21 @@ const isTransientError = error => {
 };
 
 /**
+ * True for a failed call to a local service (broker, triplestore) worth
+ * retrying later: everything isTransientError accepts, Moleculer's retryable
+ * errors (a service not available or not found while a node restarts, a
+ * rejected request, a disconnected broker) and a network failure reported as
+ * the cause (the triplestore could not be reached). A refused or invalid
+ * request, or a missing account, is permanent.
+ */
+const isTransientLocalError = error => {
+  if (!error) return false;
+  if (error.code === 'UNSAFE_TARGET' || error.publicCode === 'invalid_target') return false;
+  if (isTransientError(error) || error.retryable === true) return true;
+  return Boolean(error.cause && error.cause !== error && isTransientError(error.cause));
+};
+
+/**
  * Accepts `@user@host`, `user@host` and `acct:user@host`.
  * Returns { username, domain, acct } with a lower-cased domain, or null.
  */
@@ -323,6 +338,7 @@ module.exports = {
   blockedCollectionOf,
   isRequestTimeout,
   isTransientError,
+  isTransientLocalError,
   parseAccountHandle,
   extractActivityPubHref,
   validateInboundMove,

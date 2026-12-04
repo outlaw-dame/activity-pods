@@ -11,6 +11,7 @@ const {
   evaluateMoveCooldown,
   blockedCollectionOf,
   isTransientError,
+  isTransientLocalError,
   isRequestTimeout,
   buildMoveLookupQuery,
   buildFollowLookupQuery
@@ -171,6 +172,20 @@ describe('fediverse-move utils', () => {
     const moleculerTimeout = { name: 'RequestTimeoutError', code: 504, type: 'REQUEST_TIMEOUT' };
     expect(isRequestTimeout(moleculerTimeout)).toBe(true);
     expect(isRequestTimeout({ status: 504 })).toBe(false);
+  });
+
+  test('isTransientLocalError retries broker and triplestore outages, not refusals', () => {
+    const { Errors } = require('moleculer');
+    expect(isTransientLocalError(new Errors.RequestTimeoutError('outbox.post', 'node-1'))).toBe(true);
+    expect(isTransientLocalError(new Errors.ServiceNotAvailableError({ action: 'triplestore.query' }))).toBe(true);
+    expect(isTransientLocalError(new Errors.ServiceNotFoundError({ action: 'triplestore.query' }))).toBe(true);
+    expect(isTransientLocalError(new Errors.MoleculerError('Problem with SPARQL-request', 500))).toBe(true);
+    const unreachable = Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNREFUSED' } });
+    expect(isTransientLocalError(unreachable)).toBe(true);
+    expect(isTransientLocalError(new Errors.MoleculerError('No local account', 404, 'ACCOUNT_NOT_FOUND'))).toBe(false);
+    expect(isTransientLocalError(new Errors.MoleculerError('SPARQL injection', 400, 'SPARQL_INJECTION'))).toBe(false);
+    expect(isTransientLocalError(new Errors.ValidationError('bad params'))).toBe(false);
+    expect(isTransientLocalError(new Error('something broke'))).toBe(false);
   });
 
   test('buildMoveLookupQuery selects Moves of one actor to one target', () => {

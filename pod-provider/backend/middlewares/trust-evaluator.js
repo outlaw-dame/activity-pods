@@ -135,8 +135,15 @@ const activityRelevantScopes = activity => {
 /**
  * Loads the enabled trust sources stored in a pod (JSON-LD compacted with
  * CONTEXT). Returns [] when there are none.
+ *
+ * By default a source that cannot be read is left out, so inbound evaluation
+ * goes on with the others. With `strict: true` an unreadable source throws
+ * instead (TRUST_SOURCE_UNREADABLE): callers that treat the result as the
+ * complete list of the owner's blocks (an import following accounts, an
+ * account move following a new account) must fail closed rather than act on
+ * a partial list.
  */
-async function loadEnabledTrustSources(broker, webId) {
+async function loadEnabledTrustSources(broker, webId, { strict = false } = {}) {
   const u = new URL(webId);
   u.hash = '';
   const base = u.toString().replace(/\/?$/, '/');
@@ -162,16 +169,27 @@ async function loadEnabledTrustSources(broker, webId) {
   const trustSources = (
     await Promise.all(
       uris.map(async resourceUri => {
+        let trustSource = null;
+        let failure = null;
         try {
-          return await broker.call('ldp.resource.get', {
+          trustSource = await broker.call('ldp.resource.get', {
             resourceUri,
             webId: 'system',
             accept: 'application/ld+json',
             jsonContext: CONTEXT
           });
-        } catch {
-          return null;
+        } catch (error) {
+          failure = error;
         }
+        if (!trustSource && strict) {
+          throw Object.assign(
+            new Errors.MoleculerError('A trust source could not be read', 503, 'TRUST_SOURCE_UNREADABLE', {
+              resourceUri
+            }),
+            failure ? { cause: failure } : {}
+          );
+        }
+        return trustSource;
       })
     )
   ).filter(Boolean);
@@ -199,12 +217,13 @@ const sourceMembership = (trustSource, actorHost) => {
  * Returns the first enabled domain-blocklist source with the filter:actor
  * scope whose domain covers the actor's host, or null. Used where a pod acts
  * on someone's behalf (an account move following a new account) and must not
- * reach a domain its owner blocked.
+ * reach a domain its owner blocked, so by default it reads the sources in
+ * strict mode: an unreadable source throws instead of reading as "not blocked".
  */
-async function findActorDomainBlock(broker, webId, actorUri) {
+async function findActorDomainBlock(broker, webId, actorUri, { strict = true } = {}) {
   const host = hostOf(actorUri);
   if (!host) return null;
-  const sources = await loadEnabledTrustSources(broker, webId);
+  const sources = await loadEnabledTrustSources(broker, webId, { strict });
   return (
     sources.find(
       ts =>

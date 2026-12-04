@@ -44,6 +44,7 @@ const {
   blockedCollectionOf,
   isRequestTimeout,
   isTransientError,
+  isTransientLocalError,
   parseAccountHandle,
   extractActivityPubHref,
   validateInboundMove,
@@ -685,7 +686,8 @@ module.exports = {
 
     /**
      * Inbound Move. Returns a status for tests and logs; never throws for a Move
-     * that simply fails verification (those are ignored).
+     * that simply fails verification (those are ignored), nor when applying it
+     * fails (status 'error', retried later when the failure was transient).
      *
      * One Move per (recipient, moved actor) is applied: the lock and the
      * processed marker leave the target out, so two Moves of the same account
@@ -741,7 +743,27 @@ module.exports = {
           return result;
         }
 
-        const result = await this.migrateFollow(ctx, recipientUri, oldActor, targetUri);
+        let result;
+        try {
+          result = await this.migrateFollow(ctx, recipientUri, oldActor, targetUri);
+        } catch (error) {
+          // A local call (broker, triplestore) failed part way. A transient
+          // failure is retried later with the same backoff and attempt limit;
+          // migrateFollow checks what is already done, so a retry does not
+          // send a second Follow. The Move is not marked processed either way.
+          const transient = isTransientLocalError(error);
+          this.logger.warn('[fediverse-move] could not migrate a follow', {
+            recipientUri,
+            oldActor,
+            targetUri,
+            attempt,
+            transient,
+            error: error.message
+          });
+          const failed = { status: 'error', reason: 'migration_failed' };
+          if (transient) this.attachRetry(failed, retryMove, recipientUri, attempt);
+          return failed;
+        }
         if (result.status === 'block_check_failed') {
           // Nothing was changed; try again later rather than following blindly.
           if (result.transient) this.attachRetry(result, retryMove, recipientUri, attempt);
@@ -768,8 +790,10 @@ module.exports = {
 
     /**
      * Schedules a later attempt for one recipient of a Move that could not be
-     * verified yet. Uses the Bull queue when one is configured (survives
-     * restarts, shared by all nodes); otherwise a bounded in-memory timer.
+     * verified or applied yet (target unreachable, rate limited, blocks not
+     * readable, a local call that failed transiently). Uses the Bull queue when
+     * one is configured (survives restarts, shared by all nodes); otherwise a
+     * bounded in-memory timer.
      * Returns { delayMs } or null when no retry was scheduled.
      */
     scheduleInboundRetry(move, recipientUri, attempt) {
@@ -905,7 +929,12 @@ module.exports = {
 
       const outbox = idOf(recipient.outbox);
       let followed = false;
-      if (!(await this.isFollowing(ctx, recipientUri, targetUri, dataset))) {
+      // A Follow already sent, accepted or still pending, is not sent again:
+      // a retry after a failed Undo must not post a second Follow.
+      const alreadyFollowing =
+        (await this.isFollowing(ctx, recipientUri, targetUri, dataset)) ||
+        (await this.hasPendingFollow(ctx, outbox, targetUri, dataset));
+      if (!alreadyFollowing) {
         await ctx.call('activitypub.outbox.post', {
           collectionUri: outbox,
           '@context': 'https://www.w3.org/ns/activitystreams',
@@ -935,6 +964,23 @@ module.exports = {
 
       this.logger.info('[fediverse-move] migrated follow', { recipientUri, oldActor, targetUri, followed });
       return { status: 'migrated', followed };
+    },
+
+    /**
+     * Whether the outbox holds a Follow of `followedUri` that was not undone
+     * (sent, possibly not accepted yet). Errors propagate: a failed lookup must
+     * not read as "no Follow", or a retry could follow twice.
+     */
+    async hasPendingFollow(ctx, outbox, followedUri, dataset) {
+      const outboxUri = normalizeHttpIri(outbox, { allowHttp: true });
+      const followed = normalizeHttpIri(followedUri, { allowHttp: true });
+      if (!outboxUri || !followed) return false;
+      const rows = await ctx.call('triplestore.query', {
+        query: buildFollowLookupQuery(outboxUri, followed, { pendingOnly: true }),
+        webId: 'system',
+        dataset
+      });
+      return Array.isArray(rows) && rows.length > 0;
     },
 
     async isFollowing(ctx, follower, following, dataset) {
@@ -969,7 +1015,9 @@ module.exports = {
         return { unknown: true, transient: true };
       }
       try {
-        const domainBlock = await findActorDomainBlock(ctx, recipientUri, target);
+        // Strict: a trust source that cannot be read fails closed (retried below)
+        // instead of reading as "not blocked".
+        const domainBlock = await findActorDomainBlock(ctx, recipientUri, target, { strict: true });
         if (domainBlock) return { blocked: true, reason: 'blocked_domain' };
       } catch (error) {
         this.logger.warn('[fediverse-move] domain block lookup failed', { error: error.message });

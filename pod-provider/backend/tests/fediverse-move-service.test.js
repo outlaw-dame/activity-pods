@@ -76,10 +76,8 @@ function createCtx({ webId = ALICE, actors = {}, following = {}, queries = {}, r
         patches.push(params);
         return undefined;
       case 'activitypub.outbox.post': {
-        if (queries.failPost && queries.failPost(params)) {
-          const failure = queries.failPost(params);
-          throw failure instanceof Error ? failure : new Error('outbox unavailable');
-        }
+        const failure = queries.failPost && queries.failPost(params);
+        if (failure) throw failure instanceof Error ? failure : new Error('outbox unavailable');
         const activity = { ...params, id: `${params.actor}/activities/${posted.length + 1}` };
         posted.push(activity);
         return activity;
@@ -89,6 +87,18 @@ function createCtx({ webId = ALICE, actors = {}, following = {}, queries = {}, r
       case 'triplestore.query':
         if (params.query.includes('as:target')) return queries.storedMoves || [];
         if (params.query.includes('as:Move')) return queries.lastMove || [];
+        if (params.query.includes('as:Follow') && params.query.includes('FILTER NOT EXISTS')) {
+          // Pending Follow lookup: a Follow this fake outbox stored for that object.
+          if (queries.pendingFollow instanceof Error) throw queries.pendingFollow;
+          return posted
+            .filter(
+              a =>
+                a.type === 'Follow' &&
+                params.query.includes(`<${a.collectionUri}>`) &&
+                params.query.includes(`<${a.object}>`)
+            )
+            .map(a => ({ follow: { value: a.id } }));
+        }
         if (params.query.includes('as:Follow')) return queries.follow || [];
         if (params.query.includes('?block')) {
           if (queries.block instanceof Error) throw queries.block;
@@ -98,6 +108,7 @@ function createCtx({ webId = ALICE, actors = {}, following = {}, queries = {}, r
           return (queries.trustSources || []).map(ts => ({ resource: { value: ts['@id'] } }));
         return [];
       case 'ldp.resource.get':
+        if ((queries.unreadableSources || []).includes(params.resourceUri)) throw new Error('resource read failed');
         return (queries.trustSources || []).find(ts => ts['@id'] === params.resourceUri) || null;
       case 'activitypub.collection.remove':
       case 'ldp.resource.delete':
@@ -396,6 +407,125 @@ describe('fediverse-move: inbound Move', () => {
     expect(posted).toHaveLength(0);
   });
 
+  test('fails closed and retries later when a domain block cannot be read', async () => {
+    jest.useFakeTimers();
+    try {
+      const service = createService({ remoteDocs: { [NEW]: remoteActor(NEW, { alsoKnownAs: [OLD] }) } });
+      const unreadable = `${BASE}/bob/data/ts2`;
+      const { ctx, posted } = createCtx({
+        webId: 'system',
+        actors: { [BOB]: localActor(BOB) },
+        following: { [BOB]: [OLD] },
+        queries: {
+          trustSources: [
+            {
+              '@id': `${BASE}/bob/data/ts1`,
+              source: 'elsewhere.example',
+              sourceType: 'domain-blocklist',
+              enabled: true,
+              weight: 1,
+              scopes: ['label:actor', 'filter:actor']
+            },
+            { '@id': unreadable }
+          ],
+          unreadableSources: [unreadable]
+        }
+      });
+      const result = await service.handleInboundMove(ctx, move, BOB);
+      expect(result).toMatchObject({ status: 'block_check_failed', retryInMs: expect.any(Number) });
+      expect(posted).toHaveLength(0);
+      expect(service.pendingRetries.size).toBe(1);
+      expect(service.processedMoves.get(`${BOB}\n${OLD}`)).toBeUndefined();
+      serviceDefinition.stopped.call(service);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  test('retries a migration whose Undo failed transiently, without sending a second Follow', async () => {
+    jest.useFakeTimers();
+    try {
+      const service = createService({ remoteDocs: { [NEW]: remoteActor(NEW, { alsoKnownAs: [OLD] }) } });
+      let undoFailures = 1;
+      const { ctx, posted } = createCtx({
+        webId: 'system',
+        actors: { [BOB]: localActor(BOB) },
+        following: { [BOB]: [OLD] },
+        queries: {
+          follow: [{ follow: { value: `${BOB}/activities/follow-old` } }],
+          failPost: params => {
+            if (params.type !== 'Undo' || undoFailures === 0) return null;
+            undoFailures -= 1;
+            return Object.assign(new Error('Service unavailable'), { code: 503 });
+          }
+        }
+      });
+
+      const first = await service.handleInboundMove(ctx, move, BOB);
+      expect(first).toMatchObject({ status: 'error', reason: 'migration_failed', retryInMs: expect.any(Number) });
+      expect(posted.map(a => a.type)).toEqual(['Follow']);
+      expect(service.pendingRetries.size).toBe(1);
+      expect(service.processedMoves.get(`${BOB}\n${OLD}`)).toBeUndefined();
+
+      // The retry finds the pending Follow, sends only the Undo, and completes once.
+      service.broker.call = ctx.call;
+      jest.advanceTimersByTime(service.settings.inboundRetry.maxDelayMs + 1);
+      for (let i = 0; i < 50 && posted.length < 2; i += 1) await Promise.resolve();
+      expect(service.pendingRetries.size).toBe(0);
+      expect(posted.map(a => a.type)).toEqual(['Follow', 'Undo']);
+      expect(posted[1]).toMatchObject({ actor: BOB, to: OLD, object: { id: `${BOB}/activities/follow-old` } });
+      for (let i = 0; i < 20; i += 1) await Promise.resolve();
+      expect(service.processedMoves.get(`${BOB}\n${OLD}`)).toMatchObject({ targetUri: NEW, status: 'migrated' });
+      await expect(service.handleInboundMove(ctx, move, BOB)).resolves.toEqual({ status: 'duplicate' });
+      expect(posted.map(a => a.type)).toEqual(['Follow', 'Undo']);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  test('retries when the relationship lookup fails transiently, and queues it when a job queue is configured', async () => {
+    const service = createService({ remoteDocs: { [NEW]: remoteActor(NEW, { alsoKnownAs: [OLD] }) } });
+    service.createJob = jest.fn(async () => ({}));
+    const { ctx, posted, call } = createCtx({
+      webId: 'system',
+      actors: { [BOB]: localActor(BOB) },
+      following: { [BOB]: [OLD] },
+      queries: { pendingFollow: Object.assign(new Error('Problem with SPARQL-request'), { code: 500 }) }
+    });
+    const result = await service.handleInboundMove(ctx, move, BOB);
+    expect(result).toMatchObject({ status: 'error', reason: 'migration_failed', retryInMs: expect.any(Number) });
+    // A failed lookup is not read as "no Follow yet": nothing is sent.
+    expect(posted).toHaveLength(0);
+    expect(service.createJob).toHaveBeenCalledWith(
+      'fediverseMoveRetry',
+      'retry',
+      expect.objectContaining({ recipientUri: BOB, attempt: 1, move: expect.objectContaining({ object: OLD }) }),
+      expect.objectContaining({ delay: result.retryInMs })
+    );
+    expect(call).toHaveBeenCalledWith('triplestore.query', expect.objectContaining({ dataset: 'bob' }));
+  });
+
+  test('logs a permanent migration failure without retrying', async () => {
+    const service = createService({ remoteDocs: { [NEW]: remoteActor(NEW, { alsoKnownAs: [OLD] }) } });
+    const { ctx, posted } = createCtx({
+      webId: 'system',
+      actors: { [BOB]: localActor(BOB) },
+      following: { [BOB]: [OLD] },
+      queries: {
+        failPost: params =>
+          params.type === 'Follow' ? Object.assign(new Error('invalid activity'), { code: 400 }) : null
+      }
+    });
+    const result = await service.handleInboundMove(ctx, move, BOB);
+    expect(result).toEqual({ status: 'error', reason: 'migration_failed' });
+    expect(posted).toHaveLength(0);
+    expect(service.pendingRetries.size).toBe(0);
+    expect(service.logger.warn).toHaveBeenCalledWith(
+      '[fediverse-move] could not migrate a follow',
+      expect.objectContaining({ recipientUri: BOB, transient: false })
+    );
+  });
+
   test('applies only one Move per moved account, even to different targets', async () => {
     const OTHER = 'https://other.example/users/carol';
     const service = createService({
@@ -541,7 +671,7 @@ describe('fediverse-move: inbound Move', () => {
     ).resolves.toMatchObject({ match: false });
 
     const failing = { call: jest.fn(async () => Promise.reject(new Error('down'))), meta: {} };
-    await expect(serviceDefinition.activities.move.onReceive.call(service, failing, move, BOB)).resolves.toEqual({
+    await expect(serviceDefinition.activities.move.onReceive.call(service, failing, move, BOB)).resolves.toMatchObject({
       status: 'error'
     });
   });

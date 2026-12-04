@@ -51,7 +51,7 @@ async function main() {
     g+' a <'+ns+'CollectiveReservationV1> ; '+
     '<'+ns+'collectiveOwner> '+JSON.stringify(owner)+' ; '+
     '<'+ns+'collectiveApp> '+JSON.stringify(app)+' . }');
-  await send('update',rdf.initializeQuery({groupId,owner,app}));
+  await send('update',rdf.initializeQuery({groupId,owner,app,consentRevision:1}));
   const members=[{actorUri:owner,role:'owner'}];
   for(let i=0;i<300;i++) members.push({actorUri:actor(i),role:'member'});
   members.sort((a,b)=>a.actorUri<b.actorUri?-1:1);
@@ -70,7 +70,7 @@ async function main() {
     groupId,owner,app,revision:1,cursor:null}))).length,1);
   await send('update',rdf.mutateQuery({
     groupId,owner,app,member:actor(42),role:'moderator',status:'active',
-    expectedEpoch:1,receipt:crypto.randomUUID(),indexDelta:true
+    expectedEpoch:1,receipt:crypto.randomUUID(),indexDelta:true,consentRevision:1
   }));
   assert.equal((await send('query',index.readPageQuery({
     groupId,owner,app,revision:1,cursor:null}))).length,0);

@@ -70,6 +70,7 @@ Settings (all optional; an invalid value fails at the first query):
 | `APODS_APP_SPARQL_MAX_RESULT_BYTES` | 16 MiB | Serialized result |
 | `APODS_APP_SPARQL_TIMEOUT_MS` | 10000 | Worker wall clock (503 above) |
 | `APODS_APP_SPARQL_WORKER_HEAP_MB` | 256 | Worker heap cap |
+| `APODS_APP_SPARQL_WORKER_WASM_MB` | 512 | Cap on the query engine's own memory. Oxigraph allocates in WebAssembly memory, outside the worker heap; its module is compiled with this maximum, so a query that needs more stops with 503 `SPARQL_MEMORY_LIMIT` instead of growing towards 4 GB. 500,000 triples take about 240 MB. |
 | `APODS_APP_SPARQL_ACL_CONCURRENCY` | 8 | Parallel per-resource WebACL checks |
 | `APODS_APP_SPARQL_FETCH_CHUNK` | 200 | Resources per copy query |
 

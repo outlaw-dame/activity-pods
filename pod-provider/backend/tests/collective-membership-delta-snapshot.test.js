@@ -77,7 +77,7 @@ describe('G2 group-local bounded TDB2 delta read', () => {
   test('delta mutation links changed member to Group without altering legacy path', () => {
     const receipt = '00000000-0000-4000-8000-000000000001';
     const params = { groupId, owner, app, member: actor(1), role: 'member',
-      status: 'active', expectedEpoch: 1, receipt };
+      status: 'active', expectedEpoch: 1, receipt, consentRevision: 1 };
     const indexed = rdf.mutateQuery({ ...params, indexDelta: true });
     const plain = rdf.mutateQuery(params);
     expect(indexed).toContain('collectiveIndexChangedMember');

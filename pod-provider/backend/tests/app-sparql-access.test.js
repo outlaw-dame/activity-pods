@@ -20,11 +20,7 @@ jest.mock('@semapps/ldp', () => ({
 
 const oxigraph = require('oxigraph');
 const AppControlMiddleware = require('../middlewares/app-control');
-const {
-  executeAppSparqlQuery,
-  readSandboxConfig,
-  constructQuery
-} = require('../services/utils/app-sparql-sandbox');
+const { executeAppSparqlQuery, readSandboxConfig, constructQuery } = require('../services/utils/app-sparql-sandbox');
 
 jest.setTimeout(30000);
 
@@ -85,11 +81,31 @@ function makePod() {
 
   const dataAuthorizations = {
     [APP]: [
-      { 'interop:dataOwner': OWNER, 'interop:grantee': APP, 'interop:accessMode': ['acl:Read', 'acl:Write'], 'interop:hasDataRegistration': EVENTS },
-      { 'interop:dataOwner': OWNER, 'interop:grantee': APP, 'interop:accessMode': 'acl:Read', 'interop:registeredShapeTree': 'https://shapes.example/note' },
-      { 'interop:dataOwner': OWNER, 'interop:grantee': APP, 'interop:accessMode': 'acl:Write', 'interop:hasDataRegistration': DRAFTS },
+      {
+        'interop:dataOwner': OWNER,
+        'interop:grantee': APP,
+        'interop:accessMode': ['acl:Read', 'acl:Write'],
+        'interop:hasDataRegistration': EVENTS
+      },
+      {
+        'interop:dataOwner': OWNER,
+        'interop:grantee': APP,
+        'interop:accessMode': 'acl:Read',
+        'interop:registeredShapeTree': 'https://shapes.example/note'
+      },
+      {
+        'interop:dataOwner': OWNER,
+        'interop:grantee': APP,
+        'interop:accessMode': 'acl:Write',
+        'interop:hasDataRegistration': DRAFTS
+      },
       // A row that names another grantee must never widen scope.
-      { 'interop:dataOwner': OWNER, 'interop:grantee': 'http://evil.example/app', 'interop:accessMode': 'acl:Read', 'interop:hasDataRegistration': CONTACTS }
+      {
+        'interop:dataOwner': OWNER,
+        'interop:grantee': 'http://evil.example/app',
+        'interop:accessMode': 'acl:Read',
+        'interop:hasDataRegistration': CONTACTS
+      }
     ]
   };
   // Per-resource WebACL outcome for resources without an inherited default.
@@ -160,7 +176,9 @@ describe('SPARQL endpoint access for applications', () => {
     const pod = makePod();
     const next = jest.fn();
     await expect(
-      wrapQuery(next)(ctxFor(pod, webId, { query: `${PREFIXES} SELECT ?pem WHERE { ?k sec:privateKeyPem ?pem }`, impersonatedUser }))
+      wrapQuery(next)(
+        ctxFor(pod, webId, { query: `${PREFIXES} SELECT ?pem WHERE { ?k sec:privateKeyPem ?pem }`, impersonatedUser })
+      )
     ).rejects.toMatchObject({ code: 403 });
     expect(next).not.toHaveBeenCalled();
     expect(pod.calls.filter(c => c.action === 'triplestore.query')).toHaveLength(0);
@@ -204,11 +222,13 @@ describe('SPARQL endpoint access for applications', () => {
     // Per-resource WebACL: n1 readable, n2 not.
     expect(values(await run(`${PREFIXES} SELECT ?c WHERE { ?n as:content ?c }`), 'c')).toEqual(['Shared note']);
     // Blank-node trees come with their resource, as with ldp.resource.get.
-    expect(values(await run(`${PREFIXES} SELECT ?n WHERE { ?e as:location/as:attributedTo/as:name ?n }`), 'n')).toEqual([
-      'City'
-    ]);
+    expect(values(await run(`${PREFIXES} SELECT ?n WHERE { ?e as:location/as:attributedTo/as:name ?n }`), 'n')).toEqual(
+      ['City']
+    );
     // Containment is limited to readable resources.
-    expect(values(await run(`${PREFIXES} SELECT ?r WHERE { <${NOTES}> ldp:contains ?r }`), 'r')).toEqual([`${NOTES}/n1`]);
+    expect(values(await run(`${PREFIXES} SELECT ?r WHERE { <${NOTES}> ldp:contains ?r }`), 'r')).toEqual([
+      `${NOTES}/n1`
+    ]);
 
     // Nothing outside the grants: keys, other apps' data, write-only grants, every subject at all.
     const subjects = values(await run('SELECT DISTINCT ?s WHERE { ?s ?p ?o FILTER(isIRI(?s)) }'), 's');
@@ -222,7 +242,9 @@ describe('SPARQL endpoint access for applications', () => {
     const pod = makePod();
     const run = (query, accept) => wrapQuery(jest.fn())(ctxFor(pod, APP, { query, accept }));
 
-    const [row] = await run(`${PREFIXES} SELECT ?e ?name WHERE { ?e a as:Event ; as:name ?name } ORDER BY ?name LIMIT 1`);
+    const [row] = await run(
+      `${PREFIXES} SELECT ?e ?name WHERE { ?e a as:Event ; as:name ?name } ORDER BY ?name LIMIT 1`
+    );
     expect(row).toEqual({
       e: { termType: 'NamedNode', value: `${EVENTS}/e2` },
       name: {
@@ -284,6 +306,8 @@ describe('sandbox limits and modes', () => {
     expect(() => readSandboxConfig({ APODS_APP_SPARQL_MODE: 'unfiltered' })).toThrow();
     expect(() => readSandboxConfig({ APODS_APP_SPARQL_TIMEOUT_MS: '0' })).toThrow();
     expect(() => readSandboxConfig({ APODS_APP_SPARQL_MAX_RESOURCES: 'lots' })).toThrow();
+    expect(base.workerWasmMb).toBe(512);
+    expect(() => readSandboxConfig({ APODS_APP_SPARQL_WORKER_WASM_MB: '4096' })).toThrow();
   });
 
   test('deny mode refuses every application query', async () => {
@@ -313,6 +337,20 @@ describe('sandbox limits and modes', () => {
     expect(Date.now() - started).toBeLessThan(5000);
     // The event loop kept running while the worker computed.
     expect(ticks).toBeGreaterThan(3);
+  });
+
+  test('a query that needs more engine memory than the cap is stopped with an error, not run unbounded', async () => {
+    // Oxigraph allocates outside the V8 heap; ORDER BY over a cross product materialises every row.
+    const query = 'SELECT * WHERE { ?a ?b ?c . ?d ?e ?f . ?g ?h ?i . ?j ?k ?l } ORDER BY ?c ?f ?i ?l';
+    const started = Date.now();
+    await expect(
+      call(makePod(), { workerWasmMb: 16, timeoutMs: 60000, maxResultRows: 1e9, maxResultBytes: 1024 ** 3 }, query)
+    ).rejects.toMatchObject({ code: 503, type: 'SPARQL_MEMORY_LIMIT' });
+    expect(Date.now() - started).toBeLessThan(30000);
+    // The same query within a generous cap is not refused for memory.
+    await expect(
+      call(makePod(), { workerWasmMb: 1024, timeoutMs: 60000, maxResultRows: 1e9, maxResultBytes: 1024 ** 3 }, query)
+    ).resolves.toBeDefined();
   });
 
   test('too many result rows are refused', async () => {

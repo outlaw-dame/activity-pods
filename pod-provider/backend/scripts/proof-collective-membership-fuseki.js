@@ -21,7 +21,9 @@ const carol = 'https://remote-proof.example/users/carol';
 const dan = 'https://remote-proof.example/users/dan';
 const wrongOwner = 'https://paper-proof.example/users/eve#me';
 const g = rdf.groupSubject(groupId);
-const mutation = opts => rdf.mutateQuery({ ...opts, app, receipt: crypto.randomUUID() });
+const mutation = opts => rdf.mutateQuery({
+  ...opts, app, receipt: crypto.randomUUID(), consentRevision: 1
+});
 const uri = base.replace(/\/+$/u, '') + '/' + dataset;
 const headers = {
   ...(process.env.FUSEKI_PASSWORD ? {
@@ -71,8 +73,8 @@ async function prepare() {
     'apods:collectiveApp ' + JSON.stringify(app) + ' ; ' +
     'apods:canonicalGroupId ' + JSON.stringify(groupId) + ' ; ' +
     'apods:collectiveStage "reserved" . }');
-  await request('update', rdf.initializeQuery({ groupId, owner, app }));
-  await request('update', rdf.initializeQuery({ groupId, owner, app }));
+  await request('update', rdf.initializeQuery({ groupId, owner, app, consentRevision: 1 }));
+  await request('update', rdf.initializeQuery({ groupId, owner, app, consentRevision: 1 }));
   assert.equal(await epoch(), 1, 'Repeated initialize must not reset epoch');
   assert.equal(await epoch(wrongOwner), null, 'Foreign owner must not read registry');
   let rows = await members(null);
@@ -95,6 +97,11 @@ async function prepare() {
     }))
   ]);
   assert.equal(await epoch(), 3);
+  // Bob's earlier write stays confirmable by the revision it committed even
+  // though later writes to other members advanced the Group epoch.
+  const bobWrite = await request('query', rdf.readMutationQuery({ groupId, owner, app, member: bob }));
+  assert.equal(bobWrite.length, 1);
+  assert.equal(val(bobWrite, 'mutationRevision'), '2', 'Committed mutation revision not persisted');
   rows = await members(null);
   assert.equal(rows.length, 3, 'Exactly one concurrent CAS may win');
   const winner = rows.map(x => x.actor.value).find(x => x === carol || x === dan);
@@ -155,6 +162,19 @@ async function prepare() {
     'DELETE DATA { ' + ledger + ' apods:collectiveConsentStatus "blocked" . }; ' +
     'INSERT DATA { ' + ledger + ' apods:collectiveConsentStatus "stable" . }');
   assert.equal(await epoch(), 4, 'Revoked consent still changed membership epoch');
+  // A revocation that completed after the caller's live check leaves the
+  // ledger "stable" again, but at a newer revision (beginQuery advances it).
+  // A write bound to the revision that was checked must not commit.
+  await request('update', 'PREFIX apods: <http://activitypods.org/ns/core#>\n' +
+    'DELETE DATA { ' + ledger + ' apods:collectiveConsentRevision "1" . }; ' +
+    'INSERT DATA { ' + ledger + ' apods:collectiveConsentRevision 2 . }');
+  await request('update', mutation({
+    groupId, owner, member: dan, role: 'admin', status: 'active', expectedEpoch: 4
+  }));
+  assert.equal(await epoch(), 4, 'Write bound to a superseded consent revision committed');
+  await request('update', 'PREFIX apods: <http://activitypods.org/ns/core#>\n' +
+    'DELETE DATA { ' + ledger + ' apods:collectiveConsentRevision 2 . }; ' +
+    'INSERT DATA { ' + ledger + ' apods:collectiveConsentRevision "1" . }');
   const duplicate = '<urn:apods:proof:g2-owner-duplicate>';
   const authAccount = '<http://semapps.org/ns/core#AuthAccount>';
   const webId = '<http://semapps.org/ns/core#webId>';

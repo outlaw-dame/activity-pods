@@ -81,7 +81,7 @@ async function main() {
     subject + ' a <' + ns + 'CollectiveReservationV1> ; ' +
     '<' + ns + 'collectiveOwner> ' + JSON.stringify(owner) + ' ; ' +
     '<' + ns + 'collectiveApp> ' + JSON.stringify(app) + ' . }');
-  await request('update', rdf.initializeQuery({ groupId, owner, app }));
+  await request('update', rdf.initializeQuery({ groupId, owner, app, consentRevision: 1 }));
   const batchSize = 250;
   const started = performance.now();
   for (let start = 0; start < count; start += batchSize) {

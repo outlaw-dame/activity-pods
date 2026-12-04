@@ -136,6 +136,13 @@ async function assertRestrictedPgAuthorityLogin(pool) {
     "pg_catalog.has_table_privilege(current_user,'paper_atproto_authority.consents','UPDATE') AS consent_update, " +
     "pg_catalog.has_table_privilege(current_user,'paper_atproto_authority.consents','DELETE') AS consent_delete, " +
     "pg_catalog.has_table_privilege(current_user,'paper_atproto_authority.consents','TRUNCATE') AS consent_truncate, " +
+    // has_table_privilege does not see privileges granted only on columns
+    // (e.g. GRANT UPDATE (state) ON consents), which would let a login
+    // restore a blocked consent directly. Refuse any column-level write.
+    "pg_catalog.has_any_column_privilege(current_user,'paper_atproto_authority.identities','INSERT') AS identity_column_insert, " +
+    "pg_catalog.has_any_column_privilege(current_user,'paper_atproto_authority.identities','UPDATE') AS identity_column_update, " +
+    "pg_catalog.has_any_column_privilege(current_user,'paper_atproto_authority.consents','INSERT') AS consent_column_insert, " +
+    "pg_catalog.has_any_column_privilege(current_user,'paper_atproto_authority.consents','UPDATE') AS consent_column_update, " +
     "pg_catalog.has_function_privilege(current_user,'paper_atproto_authority.block_consent(text,text,text,bigint)','EXECUTE') AS revoke_execute " +
     'FROM pg_catalog.pg_roles r WHERE r.rolname=current_user'
     );
@@ -150,7 +157,9 @@ async function assertRestrictedPgAuthorityLogin(pool) {
     'rolbypassrls','schema_create','importer_member','owner_member',
     'identity_insert','identity_update',
     'identity_delete','identity_truncate','consent_insert',
-    'consent_update','consent_delete','consent_truncate'];
+    'consent_update','consent_delete','consent_truncate',
+    'identity_column_insert','identity_column_update',
+    'consent_column_insert','consent_column_update'];
   if(result.rowCount!==1 || !row || row.rolcanlogin!==true ||
       row.identity_read!==true || row.consent_read!==true ||
       row.revoke_execute!==true || blocked.some(key=>row[key]!==false)) {

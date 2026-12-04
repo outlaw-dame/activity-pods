@@ -36,6 +36,24 @@ describe('G2 bounded index delta merge: read-cost independent of total group siz
     expect(second.hasMore).toBe(true);
     expect(second.basePageCount).toBe(2);
   });
+  test('changes beyond an incomplete base window never stand in for unread base actors', () => {
+    // Base actors 0-199 exist; only the first page (0-99) is loaded.
+    const pages = baseline(300);
+    const delta = [
+      ...Array.from({ length: 100 }, (_, i) => ({ actorUri: actor(i), kind: 'remove' })),
+      { actorUri: actor(300), kind: 'upsert', role: 'member' },
+      { actorUri: actor(301), kind: 'upsert', role: 'member' }
+    ];
+    // Actors 100-199 sort before 300/301, so the window must ask for more.
+    expect(() => merge([pages[0]], delta, null, 1)).toThrow('MORE_BASE_PAGES');
+    const next = merge(pages.slice(0, 2), delta, null, 1);
+    expect(next.members.map(x => x.actorUri)).toEqual([actor(100)]);
+    expect(next.nextCursor).toBe(actor(100));
+    // With the complete base loaded, the upserts appear after the base.
+    const tail = merge(pages, delta, actor(299), 5);
+    expect(tail.members.map(x => x.actorUri)).toEqual([actor(300), actor(301)]);
+    expect(tail.hasMore).toBe(false);
+  });
   test('insertions, updated roles, and tombstones merge without duplicate actors', () => {
     const pages = baseline(200);
     const delta = [

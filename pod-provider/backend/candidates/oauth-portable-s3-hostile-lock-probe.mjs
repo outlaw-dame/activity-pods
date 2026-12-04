@@ -113,7 +113,31 @@ export async function probeDisposableS3HostileObjectLock({
  if(!Number.isSafeInteger(now)||now<=0||
     now>Number.MAX_SAFE_INTEGER-3001*DAY)
   fail('PORTABLE_WORM_HOSTILE_CLOCK_UNSAFE');
- const config={provider,endpoint,approvedEndpoint,bucket,reader,commands,
+ // Bounded exponential backoff with jitter applies ONLY to idempotent
+ // read-only retention observations (429/503/504); never to mutations.
+ // The adversary client is never wrapped. Exhaustion or any other error is
+ // rethrown, so callers still fail closed.
+ async function readRetentionWithBackoff(command,options){
+  for(let attempt=0;;attempt++){
+   try{
+    return await reader.send(command,attempt===0?options:
+     {...options,abortSignal:globalThis.AbortSignal.timeout(7000)});
+   }catch(e){
+    if(attempt===2||![429,503,504].includes(e?.$metadata?.httpStatusCode))
+     throw e;
+    const delay=Math.min(1000,150*2**attempt)+crypto.randomInt(0,65);
+    await sleep(delay);
+   }
+  }
+ }
+ // The read-only inspector's retention reads (preflight and every
+ // post-mutation recheck) get the same bounded backoff as getRetention().
+ const inspectionReader=Object.freeze({
+  send:(command,options)=>command instanceof commands.GetObjectRetentionCommand?
+   readRetentionWithBackoff(command,options):reader.send(command,options)
+ });
+ const config={provider,endpoint,approvedEndpoint,bucket,
+  reader:inspectionReader,commands,
   sample,minRetentionDays:400,minRemainingDays:32,clock:()=>now};
  async function inspect(){
   let observation;
@@ -126,23 +150,12 @@ export async function probeDisposableS3HostileObjectLock({
      observation.releaseAccepted!==false)
     fail('PORTABLE_WORM_HOSTILE_EVIDENCE_UNVERIFIED');
  }
- // Bounded exponential backoff with jitter applies ONLY to idempotent
- // read-only retention observations (429/503/504); never to mutations.
  async function getRetention(){
-  for(let attempt=0;attempt<3;attempt++){
-   try{
-    return await reader.send(new commands.GetObjectRetentionCommand({
-     Bucket:bucket,Key:sample.key,VersionId:sample.versionId
-    }),{abortSignal:globalThis.AbortSignal.timeout(7000)});
-   }catch(e){
-    if(attempt===2||![429,503,504].includes(
-     e?.$metadata?.httpStatusCode))
-     fail('PORTABLE_WORM_HOSTILE_READ_UNAVAILABLE');
-    const delay=Math.min(1000,150*2**attempt)+crypto.randomInt(0,65);
-    await sleep(delay);
-   }
-  }
-  fail('PORTABLE_WORM_HOSTILE_READ_UNAVAILABLE');
+  try{
+   return await readRetentionWithBackoff(new commands.GetObjectRetentionCommand({
+    Bucket:bucket,Key:sample.key,VersionId:sample.versionId
+   }),{abortSignal:globalThis.AbortSignal.timeout(7000)});
+  }catch{fail('PORTABLE_WORM_HOSTILE_READ_UNAVAILABLE')}
  }
  await inspect();
  const original=retainUntil(await getRetention(),now);

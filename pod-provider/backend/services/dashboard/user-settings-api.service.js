@@ -9,7 +9,7 @@ const { ulid } = require('ulid');
 const { retryWithBackoff, CircuitBreaker, CircuitOpenError } = require('../../utils/backoff');
 const { prepareForContainer, prepareAppConsent } = require('../../lib/user-settings-validators');
 const { normalizeHashtag } = require('../../utils/hashtags');
-const { isEnabled: isBlockEnforcementEnabled } = require('../../lib/block-enforcement');
+const { isEnabled: isBlockEnforcementEnabled, normalizeBlockSubject } = require('../../lib/block-enforcement');
 const {
   ATPROTO_LIST_PROTOCOL,
   entryDid: atprotoEntryDid,
@@ -2427,9 +2427,9 @@ module.exports = {
     scheduleBlockSync(ctx, webId, entry, direction) {
       if (!this.shouldSyncBlockEntry(entry)) return null;
       if (!this._blockSyncChains) this._blockSyncChains = new Map();
-      // Keyed by the subject as typed: an entry has it from the start (subjectActorUri and subjectDid only once
-      // its block ran).
-      const key = `${webId}\n${String(entry.subjectCanonicalId).trim().toLowerCase()}`;
+      // Keyed by the subject as typed (normalised as blockSubjectKeys does): an entry has it from the start
+      // (subjectActorUri and subjectDid only once its block ran).
+      const key = `${webId}\n${normalizeBlockSubject(entry.subjectCanonicalId)}`;
       const previous = this._blockSyncChains.get(key) || Promise.resolve();
       const run = previous.then(() => this.syncBlockEntry(ctx, webId, entry, direction));
       const tracked = run.finally(() => {
@@ -2550,12 +2550,15 @@ module.exports = {
 
     /**
      * The keys an entry is known by, one set for every protocol; two entries block the same subject when their
-     * sets meet. Each key starts with its protocol family, so entries of different protocols never match:
-     *  - ActivityPub: the resolved actor (subjectActorUri, normalised), the subject as typed (trimmed, lower case)
-     *    and, when the subject is a URI, that URI normalised;
+     * sets meet. Each key starts with its protocol family, so entries of different protocols never match. Only
+     * what is case-insensitive is folded (normalizeBlockSubject, canonicalDid): the scheme and host of a URI,
+     * never its path (/users/Alice and /users/alice can be two actors, and removing one must still send its
+     * Undo); a handle; a DID by its method's rules.
+     *  - ActivityPub: the resolved actor (subjectActorUri) and the subject as typed, both normalised, and the typed
+     *    subject as an actor when it is a URI;
      *  - ATProto: the DID (subjectDid, or the subject when it is one) and the subject as typed (normalised: no
      *    at://, no leading @, a handle in lower case);
-     *  - a Bluesky block list: its at:// list URI, or the subject as typed when it is not one.
+     *  - a Bluesky block list: its at:// list URI, or the subject as typed (normalised) when it is not one.
      */
     blockSubjectKeys(entry) {
       const family = this.blockEntryFamily(entry);
@@ -2572,19 +2575,16 @@ module.exports = {
       if (family === 'atproto-list') {
         const listUri = listUriOf(typed);
         if (listUri) keys.add(`atproto-list:${listUri}`);
-        else if (typed) keys.add(`atproto-list:subject:${typed.toLowerCase()}`);
+        else if (typed) keys.add(`atproto-list:subject:${normalizeBlockSubject(typed)}`);
         return keys;
       }
-      const actorUri = typeof entry?.subjectActorUri === 'string' ? entry.subjectActorUri.trim() : '';
-      for (const uri of [actorUri, /^https?:\/\//iu.test(typed) ? typed : '']) {
-        if (!uri) continue;
-        try {
-          keys.add(`ap:actor:${new URL(uri).href}`);
-        } catch {
-          // not a URI
-        }
+      const actorUri = normalizeBlockSubject(entry?.subjectActorUri);
+      if (/^https?:\/\//iu.test(actorUri)) keys.add(`ap:actor:${actorUri}`);
+      const subject = normalizeBlockSubject(typed);
+      if (subject) {
+        keys.add(`ap:subject:${subject}`);
+        if (/^https?:\/\//iu.test(subject)) keys.add(`ap:actor:${subject}`);
       }
-      if (typed) keys.add(`ap:subject:${typed.toLowerCase()}`);
       return keys;
     },
 

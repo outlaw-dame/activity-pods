@@ -31,6 +31,7 @@ const {
   hasType,
   authorsOfObject: authorsCarriedBy,
   idOf,
+  innerObjectToDereference,
   isEnabled,
   isHttpUri,
   isObject,
@@ -58,7 +59,6 @@ const QUERY_BATCH_SIZE = 100;
 const DEFAULT_FILTER_CONCURRENCY = 8;
 const OBJECT_FETCH_TIMEOUT_MS = 8000;
 // Activities whose object, given by id, is fetched too when an Announce names the activity by id.
-const CONTENT_ACTIVITY_TYPES = ['Create', 'Update'];
 const REJECT_DEDUPE_TTL_MS = 10 * 60 * 1000;
 const REJECT_DEDUPE_MAX = 10000;
 const BACKFILL_PAGE_SIZE = 200;
@@ -566,20 +566,9 @@ module.exports = {
       if (!idOf(object) && typesOf(object).some(type => ACTOR_TYPES.has(type))) authors.push(fetchedUri);
       return authors;
     },
-    /**
-     * The id of the object a fetched Create / Update names without embedding it (a bare id, or a node with an
-     * id and nothing that says who wrote it), or null.
-     */
+    /** The id of the object a fetched Create / Update names by reference only (lib innerObjectToDereference). */
     innerObjectToDereference(activity) {
-      if (!CONTENT_ACTIVITY_TYPES.some(type => hasType(activity, type))) return null;
-      const inner =
-        Array.isArray(activity.object) && activity.object.length === 1 ? activity.object[0] : activity.object;
-      if (typeof inner === 'string') return isHttpUri(inner) ? inner : null;
-      // A type alone says nothing about who wrote it: only a node that names an author (or is an actor) is
-      // checked as it is, the same rule as objectToDereference for the Announce itself.
-      if (!isObject(inner) || authorsCarriedBy(inner, 1).length > 0) return null;
-      const id = idOf(inner);
-      return isHttpUri(id) ? id : null;
+      return innerObjectToDereference(activity);
     },
     async fetchObject(ctx, objectUri, ownerUri) {
       if (this.settings.baseUrl && sameOrigin(objectUri, this.settings.baseUrl)) {

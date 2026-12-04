@@ -362,7 +362,7 @@ describe('one implementation for both protocols: subject keys and "still listed"
         subjectProtocol: 'ap',
         subjectActorUri: MALLORY_ACTOR
       })
-    ]).toEqual([`ap:actor:${MALLORY_ACTOR}`, 'ap:subject:@mallory@social.example']);
+    ]).toEqual([`ap:actor:${MALLORY_ACTOR}`, 'ap:subject:mallory@social.example']);
     expect([
       ...service.blockSubjectKeys({
         subjectCanonicalId: '@Mallory.Example.com',

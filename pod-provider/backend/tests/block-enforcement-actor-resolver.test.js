@@ -148,6 +148,27 @@ describe('lib/block-enforcement helpers', () => {
     ).toEqual(['https://relay.example/actor', 'https://g.example/g', MALLORY]);
     expect(actorsToCheck({ type: 'Delete', actor: MALLORY, object: 'x' })).toEqual([]);
     expect(objectToDereference({ type: 'Announce', actor: MALLORY, object: `${MALLORY}/n` })).toBe(`${MALLORY}/n`);
+    // An embedded Create / Update whose own object is a reference: that reference.
+    for (const inner of [`${MALLORY}/n`, { id: `${MALLORY}/n`, type: 'Note' }, [{ id: `${MALLORY}/n` }]]) {
+      expect(
+        objectToDereference({
+          type: 'Announce',
+          actor: 'https://relay.example/actor',
+          object: { type: 'Create', actor: 'https://good.example/u', object: inner }
+        })
+      ).toBe(`${MALLORY}/n`);
+    }
+    expect(
+      objectToDereference({
+        type: 'Announce',
+        actor: 'https://relay.example/actor',
+        object: {
+          type: 'Create',
+          actor: 'https://good.example/u',
+          object: { id: `${MALLORY}/n`, attributedTo: MALLORY }
+        }
+      })
+    ).toBeNull();
     expect(objectToDereference({ type: 'Like', actor: MALLORY, object: `${MALLORY}/n` })).toBeNull();
     expect(objectToDereference({ type: 'Announce', actor: MALLORY, object: { id: `${MALLORY}/n` } })).toBe(
       `${MALLORY}/n`

@@ -235,8 +235,8 @@ deployment, hosted PDS, or positive production signup readiness.
 
 ## OAuth owner browser-session cookie hardening (2026-11-21 candidate)
 
-The login/authorization HTTP service previously accepted the fixed
-`dev-oauth-session-secret` HMAC fallback even when `NODE_ENV=production`
+The login/authorization HTTP service previously accepted a fixed built-in
+HMAC fallback even when `NODE_ENV=production`
 if both `OAUTH_SESSION_SECRET` and `ACTIVITYPODS_TOKEN` were unset.
 This would permit forging a WebID-bearing owner browser session and is
 a **production authentication boundary**, not a cosmetic cookie concern.

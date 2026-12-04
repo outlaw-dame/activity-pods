@@ -1,6 +1,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { decryptWithKey, encryptWithKey, resolveAtprotoSyncKeys } = require('../../lib/atproto-sync-secret');
 const fetch = require('node-fetch');
 const { MoleculerError } = require('moleculer').Errors;
 const { getDatasetFromUri } = require('@semapps/ldp');
@@ -216,8 +217,6 @@ module.exports = {
     auditLogMaxEntries: Number(process.env.AUDIT_LOG_MAX_ENTRIES) || 500,
     atprotoAutoSyncSweepMinutes: Math.max(5, Number(process.env.ATPROTO_AUTO_SYNC_SWEEP_MINUTES) || 15),
     atprotoMirrorMinIntervalSeconds: Math.max(30, Number(process.env.ATPROTO_MIRROR_MIN_INTERVAL_SECONDS) || 300),
-    atprotoAutoSyncSecret:
-      process.env.ATPROTO_SYNC_SECRET_KEY || process.env.ACTIVITYPODS_TOKEN || 'activitypods-dev-sync-key',
     blueskyDefaultLabelerDid: (process.env.BLUESKY_DEFAULT_LABELER_DID || 'did:plc:ar7c4by46qjdydhdevvrndac').trim(),
     blueskyDefaultLabelerHandle: (process.env.BLUESKY_DEFAULT_LABELER_HANDLE || 'moderation.bsky.app').trim(),
     blueskyDefaultLabelerName: (process.env.BLUESKY_DEFAULT_LABELER_NAME || 'Bluesky Moderation Service').trim(),
@@ -265,10 +264,10 @@ module.exports = {
       expiresAt: 0,
       entries: []
     };
-    this._atprotoSyncEncryptionKey = crypto
-      .createHash('sha256')
-      .update(String(this.settings.atprotoAutoSyncSecret || ''), 'utf8')
-      .digest();
+    // Key for users' stored external ATProto passwords. Throws in production
+    // without its own ATPROTO_SYNC_SECRET_KEY (see lib/atproto-sync-secret.js).
+    this._atprotoSyncKeys = resolveAtprotoSyncKeys();
+    for (const warning of this._atprotoSyncKeys.warnings) this.logger.warn(`[ATProtoSync] ${warning}`);
   },
 
   async started() {
@@ -6738,22 +6737,11 @@ module.exports = {
     },
 
     encryptAtprotoSecret(secret) {
-      const iv = crypto.randomBytes(12);
-      const cipher = crypto.createCipheriv('aes-256-gcm', this._atprotoSyncEncryptionKey, iv);
-      const ciphertext = Buffer.concat([cipher.update(String(secret), 'utf8'), cipher.final()]);
-      const tag = cipher.getAuthTag();
-      return Buffer.concat([iv, tag, ciphertext]).toString('base64url');
+      return encryptWithKey(this._atprotoSyncKeys.current, secret);
     },
 
     decryptAtprotoSecret(encoded) {
-      const raw = Buffer.from(String(encoded || ''), 'base64url');
-      if (raw.length <= 28) throw new Error('invalid_encrypted_secret');
-      const iv = raw.subarray(0, 12);
-      const tag = raw.subarray(12, 28);
-      const ciphertext = raw.subarray(28);
-      const decipher = crypto.createDecipheriv('aes-256-gcm', this._atprotoSyncEncryptionKey, iv);
-      decipher.setAuthTag(tag);
-      return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
+      return decryptWithKey(this._atprotoSyncKeys.current, encoded);
     },
 
     publicAtprotoSyncConfig(config) {

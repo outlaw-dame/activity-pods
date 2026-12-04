@@ -320,9 +320,9 @@ jobs:
           driver_pid=$!
 
           wait_marker_or_driver "$barrier_host/ready"
-          docker compose $files exec -T redis redis-cli INFO commandstats > measurements/adsp-p2-node-loss/redis-commandstats-startup.txt
-          docker compose $files exec -T redis redis-cli INFO errorstats > measurements/adsp-p2-node-loss/redis-errorstats-startup.txt
-          docker compose $files exec -T redis redis-cli CONFIG RESETSTAT >/dev/null
+          docker compose $files exec -T redis valkey-cli INFO commandstats > measurements/adsp-p2-node-loss/redis-commandstats-startup.txt
+          docker compose $files exec -T redis valkey-cli INFO errorstats > measurements/adsp-p2-node-loss/redis-errorstats-startup.txt
+          docker compose $files exec -T redis valkey-cli CONFIG RESETSTAT >/dev/null
           write_epoch_marker "$barrier_host/go"
           wait_marker_or_driver "$barrier_host/victim-inflight"
 
@@ -384,7 +384,7 @@ jobs:
         run: |
           set -euo pipefail
           files='-f docker-compose-test.yml -f docker-compose-phase8.yml -f docker-compose-adsp-p2-horizontal.yml'
-          docker compose $files exec -T redis redis-cli INFO commandstats > measurements/adsp-p2-node-loss/redis-commandstats.txt
+          docker compose $files exec -T redis valkey-cli INFO commandstats > measurements/adsp-p2-node-loss/redis-commandstats.txt
           node backend/scripts/adsp-p2-node-loss-redis-audit.js \
             measurements/adsp-p2-node-loss/redis-commandstats.txt \
             measurements/adsp-p2-node-loss/redis-audit.json
@@ -414,8 +414,8 @@ jobs:
           files='-f docker-compose-test.yml -f docker-compose-phase8.yml -f docker-compose-adsp-p2-horizontal.yml'
           docker compose $files ps -a > measurements/adsp-p2-node-loss/compose-ps.txt 2>&1
           docker compose $files logs --no-color backend backend_p2_2 backend_p2_3 backend_p2_4 > measurements/adsp-p2-node-loss/backend.log 2>&1
-          docker compose $files exec -T redis redis-cli INFO commandstats > measurements/adsp-p2-node-loss/redis-commandstats-final.txt 2>&1
-          docker compose $files exec -T redis redis-cli INFO errorstats > measurements/adsp-p2-node-loss/redis-errorstats.txt 2>&1
+          docker compose $files exec -T redis valkey-cli INFO commandstats > measurements/adsp-p2-node-loss/redis-commandstats-final.txt 2>&1
+          docker compose $files exec -T redis valkey-cli INFO errorstats > measurements/adsp-p2-node-loss/redis-errorstats.txt 2>&1
           cp measurements/adsp-p2/root-entry-r*.jsonl measurements/adsp-p2-node-loss/ 2>/dev/null || true
           cp measurements/adsp-p2/trace-10-r*.jsonl measurements/adsp-p2-node-loss/ 2>/dev/null || true
 

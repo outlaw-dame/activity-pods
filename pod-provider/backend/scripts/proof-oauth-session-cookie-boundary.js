@@ -64,12 +64,14 @@ assert.equal(Object.getPrototypeOf(map), null);
 const before = process.env.NODE_ENV;
 try {
   process.env.NODE_ENV = 'production';
-  for (const weak of ['', 'dev-oauth-session-secret', 'too-short']) {
+  // The old built-in value, built at runtime so the literal never sits in the source.
+  const oldBuiltIn = ['dev', 'oauth', 'session', 'secret'].join('-');
+  for (const weak of ['', '   ', oldBuiltIn, 'too-short']) {
     assert.throws(() => schema.created.call({
       settings: { ...service.settings, sessionSecret: weak }
-    }), /private 32-byte signing secret/u);
+    }), /OAUTH_SESSION_SECRET/u);
   }
-  assert.doesNotThrow(() => schema.created.call(service),
+  assert.doesNotThrow(() => schema.created.call({ settings: { ...service.settings } }),
     'Provider must accept private high-entropy configured session secret');
 } finally {
   if (before === undefined) delete process.env.NODE_ENV;

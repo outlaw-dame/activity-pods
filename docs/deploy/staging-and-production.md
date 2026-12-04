@@ -86,7 +86,7 @@ shared variable `DEPLOY_SECRETS_CREATED_POD`, so sealing a secret later is safe.
 If you set and seal one of these secrets yourself before the first deploy, add
 its name to `DEPLOY_SECRETS_CREATED_POD` too. This workflow owns `SIDECAR_TOKEN`, `ACTIVITYPODS_TOKEN`,
 `SIGNING_API_TOKEN`, `SEMAPPS_COOKIE_SECRET`, `OAUTH_SESSION_SECRET`,
-`OAUTH_REFRESH_TOKEN_ENC_KEY_HEX`, `ATPROTO_MIGRATION_SECRET_ENC_KEY_HEX`,
+`OAUTH_REFRESH_TOKEN_ENC_KEY_HEX`, `ATPROTO_MIGRATION_SECRET_ENC_KEY_HEX`, `ATPROTO_SYNC_SECRET_KEY`,
 `SEMAPPS_LOG_HMAC_KEY` and `POD_MEDIA_BINDING_SECRET`. The backend refuses to start
 unless `SEMAPPS_COOKIE_SECRET` holds at least 32 characters, so an existing
 empty one must be filled in (`openssl rand -base64 48`) before the deploy;
@@ -107,11 +107,32 @@ Startup checks, on by default with no off switch:
 - With `NODE_ENV=production` the backend refuses to start unless
   `ACTIVITYPODS_TOKEN` itself is set and at least 32 bytes (the PLC builder
   and account provisioning read only that variable).
-- Before rotating `ACTIVITYPODS_TOKEN`, make sure `OAUTH_SESSION_SECRET` and
-  `ATPROTO_SYNC_SECRET_KEY` are set to their own values. When either is unset
-  the backend falls back to `ACTIVITYPODS_TOKEN`, so rotating it would also
-  sign everyone out of OAuth sessions and change the key the ATProto sync
-  settings are encrypted with.
+- `OAUTH_SESSION_SECRET` signs OAuth owner browser-session cookies. It has
+  no fallback any more: production refuses to start unless it holds its own
+  value of at least 32 bytes that differs from every other secret the
+  backend holds (the internal tokens, `SIGNING_API_TOKEN`,
+  `ATPROTO_SYNC_SECRET_KEY`, `SEMAPPS_COOKIE_SECRET`, the two
+  `*_ENC_KEY_HEX` keys, `SEMAPPS_LOG_HMAC_KEY` and `POD_MEDIA_BINDING_SECRET`).
+  Every value once published in these repositories is refused in every
+  environment.
+  Outside production an unset secret is random per process, so OAuth
+  browser sessions end on restart (locally, `scripts/start-local-services.sh`
+  generates one and keeps it). Changing it signs everyone out of OAuth
+  browser sessions.
+- `ATPROTO_SYNC_SECRET_KEY` encrypts the external ATProto passwords users
+  store for list sync. It has no fallback any more: production refuses to
+  start unless it holds its own value of at least 32 bytes that differs from
+  every other secret the backend holds (the same list, with
+  `OAUTH_SESSION_SECRET` in place of itself). Every value once published in
+  these repositories is refused in every environment. Outside production an unset key is random per process,
+  so stored passwords need re-entering after a restart (locally,
+  `scripts/start-local-services.sh` generates one and keeps it).
+- **Before the first deploy that includes these checks**, add
+  `ATPROTO_SYNC_SECRET_KEY=${{shared.ATPROTO_SYNC_SECRET_KEY}}` and
+  `OAUTH_SESSION_SECRET=${{shared.OAUTH_SESSION_SECRET}}` to the
+  pod-backend service's variables in each Railway environment. The deploy
+  workflow creates the shared variables, but only the service references make
+  the backend see them; without them the backend refuses to start.
 - There is no built-in token. Outside production, a backend without one
   starts, but its internal signing API refuses every request.
 
@@ -125,7 +146,9 @@ public domains, with a trailing slash), `SEMAPPS_SPARQL_ENDPOINT=http://fuseki.r
 `SIDECAR_DELIVERY_HANDOFF_URL=http://fedify-sidecar.railway.internal:8080/webhook/outbox`,
 `SIDECAR_WEBHOOK_URL`, `POD_REMOTE_FETCH=shadow`,
 `SIDECAR_REMOTE_FETCH_URL=http://fedify-sidecar.railway.internal:8080/internal/ap/fetch`,
-`MEDIA_PRIVATE_BASE_URL` (the pipeline's private base). Frontend:
+`MEDIA_PRIVATE_BASE_URL` (the pipeline's private base),
+`ATPROTO_SYNC_SECRET_KEY=${{shared.ATPROTO_SYNC_SECRET_KEY}}`,
+`OAUTH_SESSION_SECRET=${{shared.OAUTH_SESSION_SECRET}}`. Frontend:
 `REACT_APP_CONFIG_URL=https://<backend>/.well-known/config.js`.
 
 ## Rolling back by hand

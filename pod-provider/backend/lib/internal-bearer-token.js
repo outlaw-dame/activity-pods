@@ -27,7 +27,11 @@ const RETIRED_TOKEN_SHA256 = new Set([
   // SIDECAR_TOKEN default formerly hardcoded in the local start scripts
   'aa0acbed4d44e4ff9fee9b2d8a19285951bee9fb20c7a222caafb8ec2c4a63e7',
   // ACTIVITYPODS_TOKEN default formerly shipped in the sidecar's .env.local example and dev scripts
-  '0cd48eed49739dfdd99efaef37d251aae5a80866e5954763c6597943fff5ce9b'
+  '0cd48eed49739dfdd99efaef37d251aae5a80866e5954763c6597943fff5ce9b',
+  // ATPROTO_SYNC_SECRET_KEY built-in development value (see lib/atproto-sync-secret.js)
+  '157ced771bacbc81552168d82355be8b1a50481d72eede6c924983c8b25e2f89',
+  // OAUTH_SESSION_SECRET built-in development value (see lib/oauth-session-secret.js)
+  '757325f8edabc655641b3b45f38449804ad9f28915f0745cbec50e96bf226a70'
 ]);
 
 const MIN_PRODUCTION_TOKEN_BYTES = 32;

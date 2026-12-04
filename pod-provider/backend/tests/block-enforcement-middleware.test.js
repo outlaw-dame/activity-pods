@@ -18,6 +18,7 @@ jest.mock('@semapps/ldp', () => ({
 
 const BlockEnforcementMiddleware = require('../middlewares/block-enforcement');
 const serviceDefinition = require('../services/activitypub-block-enforcement.service');
+const { createFakePodCall, createFakePodState } = require('./fixtures/block-enforcement-fake-pod');
 
 const BASE = 'https://pod.example';
 const ALICE = `${BASE}/alice`; // blocked Mallory
@@ -27,31 +28,31 @@ const CAROL = 'https://good.example/users/carol';
 
 /**
  * The real activitypub.block-enforcement service behind a fake broker, over a triplestore where
- * `blockedBy[owner]` lists the actors in each owner's blocked collection.
+ * `blockedBy[owner]` lists the actors in each owner's blocked collection (ALICE and BOB are accounts here).
  */
-function createHarness({ blockedBy = { [ALICE]: [MALLORY] } } = {}) {
-  const state = { blockedBy, queryError: null, asks: 0 };
+function createHarness({ blockedBy = { [ALICE]: [MALLORY] }, objects = {}, digestValid = true } = {}) {
+  const state = createFakePodState({ blockedBy: { [BOB]: [], ...blockedBy } });
   const logger = { info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() };
   const service = {
     name: serviceDefinition.name,
-    settings: { ...serviceDefinition.settings },
+    settings: { ...serviceDefinition.settings, baseUrl: BASE },
     logger,
     ...serviceDefinition.methods
   };
   serviceDefinition.created.call(service);
+  const fakePod = createFakePodCall(state);
 
   const podCall = jest.fn(async (action, params) => {
-    if (action === 'triplestore.query') {
-      if (state.queryError) throw state.queryError;
-      state.asks += 1;
-      const owner = /<([^>]+)> <https:\/\/purl\.archive\.org\/socialweb\/blocked#blocked>/u.exec(params.query)[1];
-      const actor = /as:object <([^>]+)>/u.exec(params.query)[1];
-      return (state.blockedBy[owner] || []).includes(actor);
-    }
+    if (action.startsWith('triplestore.') || action.startsWith('auth.account.')) return fakePod(action, params);
     if (action === 'activitypub.actor.get') {
       return { id: params.actorUri, outbox: `${params.actorUri}/outbox` };
     }
     if (action === 'activitypub.outbox.post') return { id: `${params.actor}/activity`, ...params };
+    if (action === 'ldp.remote.get' || action === 'ldp.resource.get') {
+      if (objects[params.resourceUri]) return objects[params.resourceUri];
+      throw new Error(`not found ${params.resourceUri}`);
+    }
+    if (action === 'signature.verifyDigest') return digestValid;
     throw new Error(`unexpected call ${action}`);
   });
 
@@ -68,6 +69,10 @@ function createHarness({ blockedBy = { [ALICE]: [MALLORY] } } = {}) {
   };
   const middleware = BlockEnforcementMiddleware();
   return { state, service, broker, podCall, logger, middleware };
+}
+
+function queriesRun(harness) {
+  return harness.state.queries.length;
 }
 
 function rejectsPosted(podCall) {
@@ -120,13 +125,14 @@ describe('BlockEnforcementMiddleware', () => {
     test.each([
       ['Delete', { object: 'https://evil.example/notes/1' }],
       ['Undo', { object: 'https://evil.example/likes/1' }],
+      ['Undo', { object: { id: 'https://evil.example/likes/2', type: 'Like', actor: MALLORY, object: `${ALICE}/n` } }],
       ['Update', { object: MALLORY }]
     ])('a %s from a blocked actor is still processed (no check needed)', async (type, extra) => {
       const harness = createHarness();
       const { next, result } = inboxPost(harness, activityFrom(MALLORY, type, extra));
       await expect(result).resolves.toBe('stored');
       expect(next).toHaveBeenCalledTimes(1);
-      expect(harness.state.asks).toBe(0);
+      expect(queriesRun(harness)).toBe(0);
     });
 
     test('an Update of something other than their own actor is dropped', async () => {
@@ -171,7 +177,7 @@ describe('BlockEnforcementMiddleware', () => {
       const { next, result } = inboxPost(harness, activityFrom(MALLORY, 'Create'), { webId: CAROL });
       await expect(result).resolves.toBe('stored');
       expect(next).toHaveBeenCalledTimes(1);
-      expect(harness.state.asks).toBe(0);
+      expect(queriesRun(harness)).toBe(0);
     });
 
     test('the off switch disables the check', async () => {
@@ -183,11 +189,123 @@ describe('BlockEnforcementMiddleware', () => {
       expect(harness.broker.call).not.toHaveBeenCalled();
     });
 
+    test.each([
+      ['Follow', 'Undo'],
+      ['Undo', 'Follow'],
+      ['Delete', 'Create'],
+      ['Update', 'Like']
+    ])('a multi-type %s+%s from a blocked actor is dropped (every type must be exempt)', async (a, b) => {
+      const harness = createHarness();
+      const activity = { ...activityFrom(MALLORY, 'Follow'), type: [a, b], object: MALLORY };
+      const { next, result } = inboxPost(harness, activity);
+      await expect(result).resolves.toBeUndefined();
+      expect(next).not.toHaveBeenCalled();
+    });
+
+    test('an Undo of someone else’s activity from a blocked actor is dropped', async () => {
+      const harness = createHarness();
+      const forged = activityFrom(MALLORY, 'Undo', {
+        object: { id: `${CAROL}/follows/1`, type: 'Follow', actor: CAROL, object: ALICE }
+      });
+      const byId = activityFrom(MALLORY, 'Undo', { object: `${CAROL}/follows/1` });
+      for (const activity of [forged, byId]) {
+        const { next, result } = inboxPost(harness, activity);
+        // eslint-disable-next-line no-await-in-loop
+        await expect(result).resolves.toBeUndefined();
+        expect(next).not.toHaveBeenCalled();
+      }
+    });
+
+    test('Undo{Accept{Follow}} is exempt only from the actor who was followed', async () => {
+      const harness = createHarness();
+      const own = activityFrom(MALLORY, 'Undo', {
+        object: { type: 'Accept', actor: MALLORY, object: { type: 'Follow', actor: ALICE, object: MALLORY } }
+      });
+      const notOwn = activityFrom(MALLORY, 'Undo', {
+        object: { type: 'Accept', actor: MALLORY, object: { type: 'Follow', actor: ALICE, object: CAROL } }
+      });
+      const kept = inboxPost(harness, own);
+      await expect(kept.result).resolves.toBe('stored');
+      const dropped = inboxPost(harness, notOwn);
+      await expect(dropped.result).resolves.toBeUndefined();
+    });
+
+    test('an activity from someone else that carries a blocked actor’s post is dropped', async () => {
+      const harness = createHarness();
+      const relayed = activityFrom(CAROL, 'Announce', {
+        object: { id: `${MALLORY}/notes/1`, type: 'Note', attributedTo: MALLORY }
+      });
+      const grouped = activityFrom(CAROL, 'Announce', {
+        object: { type: 'Create', actor: CAROL, object: { type: 'Note', attributedTo: { id: MALLORY } } }
+      });
+      for (const activity of [relayed, grouped]) {
+        const { next, result } = inboxPost(harness, activity);
+        // eslint-disable-next-line no-await-in-loop
+        await expect(result).resolves.toBeUndefined();
+        expect(next).not.toHaveBeenCalled();
+      }
+    });
+
+    test('an Announce of a blocked actor’s post given by id is dropped once the post is fetched', async () => {
+      const note = `${MALLORY}/notes/2`;
+      const harness = createHarness({ objects: { [note]: { id: note, type: 'Note', attributedTo: MALLORY } } });
+      const { next, result } = inboxPost(harness, activityFrom(CAROL, 'Announce', { object: note }));
+      await expect(result).resolves.toBeUndefined();
+      expect(next).not.toHaveBeenCalled();
+
+      // Bob blocks nobody: his copy is stored without fetching anything.
+      const bobHarness = createHarness({ objects: { [note]: { id: note, type: 'Note', attributedTo: MALLORY } } });
+      const next2 = jest.fn(async () => 'stored');
+      const handler = bobHarness.middleware.localAction(next2, { name: 'activitypub.inbox.post' });
+      await expect(
+        handler({
+          params: { collectionUri: `${BOB}/inbox`, ...activityFrom(CAROL, 'Announce', { object: note }) },
+          meta: { webId: CAROL, skipSignatureValidation: true },
+          broker: bobHarness.broker
+        })
+      ).resolves.toBe('stored');
+      expect(bobHarness.podCall).not.toHaveBeenCalledWith('ldp.remote.get', expect.anything());
+    });
+
+    test('over HTTP, nothing is done for a blocked sender until the body digest verifies', async () => {
+      const follow = activityFrom(MALLORY, 'Follow', { object: ALICE });
+      const httpMeta = { skipSignatureValidation: false, rawBody: '{}', originalHeaders: { digest: 'x' } };
+
+      const tampered = createHarness({ digestValid: false });
+      const refused = inboxPost(tampered, follow, httpMeta);
+      // Left to inbox.post, which refuses it (401) on the same digest.
+      await expect(refused.result).resolves.toBe('stored');
+      expect(refused.next).toHaveBeenCalledTimes(1);
+      expect(rejectsPosted(tampered.podCall)).toEqual([]);
+
+      const genuine = createHarness({ digestValid: true });
+      const dropped = inboxPost(genuine, follow, httpMeta);
+      await expect(dropped.result).resolves.toBeUndefined();
+      expect(rejectsPosted(genuine.podCall)).toHaveLength(1);
+      expect(genuine.podCall).toHaveBeenCalledWith('signature.verifyDigest', { body: '{}', headers: { digest: 'x' } });
+    });
+
+    test('a Follow of something other than the owner is dropped but not rejected', async () => {
+      const harness = createHarness();
+      const follow = activityFrom(MALLORY, 'Follow', { object: `${ALICE}/collections/blocked` });
+      const { result } = inboxPost(harness, follow);
+      await expect(result).resolves.toBeUndefined();
+      expect(rejectsPosted(harness.podCall)).toEqual([]);
+    });
+
+    test('a redelivered Follow is rejected once', async () => {
+      const harness = createHarness();
+      const follow = activityFrom(MALLORY, 'Follow', { object: ALICE });
+      await inboxPost(harness, follow).result;
+      await inboxPost(harness, follow).result;
+      expect(rejectsPosted(harness.podCall)).toHaveLength(1);
+    });
+
     test('the answer is cached: a second delivery costs no query', async () => {
       const harness = createHarness();
       await inboxPost(harness, activityFrom(MALLORY, 'Create')).result;
       await inboxPost(harness, activityFrom(MALLORY, 'Like')).result;
-      expect(harness.state.asks).toBe(1);
+      expect(queriesRun(harness)).toBe(1);
     });
   });
 
@@ -246,11 +364,13 @@ describe('BlockEnforcementMiddleware', () => {
     test('Delete and Undo go to every inbox', async () => {
       const harness = createHarness();
       for (const type of ['Delete', 'Undo']) {
-        const { next, result } = deliver(harness, activityFrom(MALLORY, type, { object: 'x' }), [`${ALICE}/inbox`]);
+        const { next, result } = deliver(harness, activityFrom(MALLORY, type, { object: `${MALLORY}/likes/1` }), [
+          `${ALICE}/inbox`
+        ]);
         await result;
         expect(next).toHaveBeenCalledTimes(1);
       }
-      expect(harness.state.asks).toBe(0);
+      expect(queriesRun(harness)).toBe(0);
     });
 
     test('when the check fails every inbox is delivered', async () => {
@@ -334,6 +454,60 @@ describe('BlockEnforcementMiddleware', () => {
     });
   });
 
+  describe('outbound recipients (activitypub.activity.getRecipients)', () => {
+    function recipientsOf(harness, activity, expanded) {
+      const next = jest.fn(async () => expanded);
+      const handler = harness.middleware.localAction(next, { name: 'activitypub.activity.getRecipients' });
+      return handler({ params: { activity }, meta: {}, broker: harness.broker });
+    }
+
+    test('a followers-only or public post never reaches a blocked follower', async () => {
+      const harness = createHarness();
+      const post = {
+        id: `${ALICE}/notes/9`,
+        type: 'Create',
+        actor: ALICE,
+        to: ['https://www.w3.org/ns/activitystreams#Public'],
+        cc: [`${ALICE}/followers`]
+      };
+      await expect(recipientsOf(harness, post, [CAROL, MALLORY, BOB])).resolves.toEqual([CAROL, BOB]);
+    });
+
+    test('an actor the activity names directly still gets it (the Block, the Undo(Follow), a mention)', async () => {
+      const harness = createHarness();
+      const block = { id: `${ALICE}/block-1`, type: 'Block', actor: ALICE, object: MALLORY, to: MALLORY };
+      await expect(recipientsOf(harness, block, [MALLORY])).resolves.toEqual([MALLORY]);
+      const mention = { type: 'Create', actor: ALICE, to: [MALLORY], cc: [`${ALICE}/followers`] };
+      await expect(recipientsOf(harness, mention, [MALLORY, CAROL])).resolves.toEqual([MALLORY, CAROL]);
+    });
+
+    test('a sender who blocks nobody, and a remote sender, cost one cached lookup and change nothing', async () => {
+      const harness = createHarness({ blockedBy: {} });
+      const post = { type: 'Create', actor: BOB, cc: [`${BOB}/followers`] };
+      await expect(recipientsOf(harness, post, [CAROL, MALLORY])).resolves.toEqual([CAROL, MALLORY]);
+      await expect(recipientsOf(harness, post, [CAROL, MALLORY])).resolves.toEqual([CAROL, MALLORY]);
+      expect(queriesRun(harness)).toBe(1);
+      const remote = { type: 'Create', actor: CAROL, cc: [`${CAROL}/followers`] };
+      await expect(recipientsOf(harness, remote, [ALICE])).resolves.toEqual([ALICE]);
+      expect(queriesRun(harness)).toBe(1);
+    });
+
+    test('when the filter fails, every recipient is kept', async () => {
+      const harness = createHarness();
+      harness.state.queryError = new Error('triplestore down');
+      const post = { type: 'Create', actor: ALICE, cc: [`${ALICE}/followers`] };
+      await expect(recipientsOf(harness, post, [MALLORY, CAROL])).resolves.toEqual([MALLORY, CAROL]);
+    });
+
+    test('the off switch keeps every recipient', async () => {
+      process.env.POD_BLOCK_ENFORCEMENT = 'false';
+      const harness = createHarness();
+      const post = { type: 'Create', actor: ALICE, cc: [`${ALICE}/followers`] };
+      await expect(recipientsOf(harness, post, [MALLORY])).resolves.toEqual([MALLORY]);
+      expect(harness.broker.call).not.toHaveBeenCalled();
+    });
+  });
+
   describe('signed GET / HEAD on the pod (ldp.api.get / ldp.api.head)', () => {
     const ldpService = {
       getUriFromSlugParts: (slugParts, username) =>
@@ -389,14 +563,33 @@ describe('BlockEnforcementMiddleware', () => {
       expect(harness.broker.call).not.toHaveBeenCalled();
     });
 
-    test('an instance actor signer is served normally, even if its URI is in the blocked collection', async () => {
+    test('an instance actor in the blocked collection is treated like any other actor', async () => {
       const instanceActor = 'https://evil.example/actor';
       const harness = createHarness({ blockedBy: { [ALICE]: [MALLORY, instanceActor] } });
       const { next, ctx, result } = get(harness, { webId: instanceActor, httpSignatureActor: instanceActor });
       await result;
-      expect(next).toHaveBeenCalledTimes(1);
-      expect(ctx.meta.$statusCode).toBeUndefined();
-      expect(harness.broker.call).not.toHaveBeenCalled();
+      expect(next).not.toHaveBeenCalled();
+      expect(ctx.meta.$statusCode).toBe(404);
+    });
+
+    test('a path that is no Pod is served without a query, and the answer is cached', async () => {
+      const harness = createHarness();
+      const handler = harness.middleware.localAction(
+        jest.fn(async () => 'served'),
+        { name: 'ldp.api.get', service: ldpService }
+      );
+      for (let i = 0; i < 3; i += 1) {
+        const ctx = {
+          params: { slugParts: ['.well-known', 'nodeinfo'] },
+          meta: { webId: MALLORY, httpSignatureActor: MALLORY },
+          broker: harness.broker
+        };
+        // eslint-disable-next-line no-await-in-loop
+        await expect(handler(ctx)).resolves.toBe('served');
+      }
+      expect(queriesRun(harness)).toBe(0);
+      expect(harness.state.accountLookups).toBe(1);
+      expect(harness.logger.warn).not.toHaveBeenCalled();
     });
 
     test('the off switch serves normally', async () => {
@@ -407,14 +600,16 @@ describe('BlockEnforcementMiddleware', () => {
       expect(next).toHaveBeenCalledTimes(1);
     });
 
-    test('when the check fails the request is served normally and the failure is logged', async () => {
+    test('when the check fails the request is served normally and the failure is logged (debug)', async () => {
       const harness = createHarness();
       harness.state.queryError = new Error('triplestore down');
       const { next, ctx, result } = get(harness, { webId: MALLORY, httpSignatureActor: MALLORY });
       await result;
       expect(next).toHaveBeenCalledTimes(1);
       expect(ctx.meta.$statusCode).toBeUndefined();
-      expect(harness.logger.warn).toHaveBeenCalled();
+      // Signed GETs are frequent: their failures are logged at debug level.
+      expect(harness.logger.debug).toHaveBeenCalled();
+      expect(harness.logger.warn).not.toHaveBeenCalled();
     });
 
     test("another owner's resources are served to the same signer", async () => {
@@ -490,12 +685,12 @@ describe('BlockEnforcementMiddleware', () => {
       await broker.call(
         'activitypub.inbox.post',
         { collectionUri: `${ALICE}/inbox`, ...activityFrom(MALLORY, 'Create') },
-        { meta: { webId: MALLORY } }
+        { meta: { webId: MALLORY, skipSignatureValidation: true } }
       );
       await broker.call(
         'activitypub.inbox.post',
         { collectionUri: `${BOB}/inbox`, ...activityFrom(MALLORY, 'Create') },
-        { meta: { webId: MALLORY } }
+        { meta: { webId: MALLORY, skipSignatureValidation: true } }
       );
       await expect(
         broker.call('activitypub.outbox.deliverLocally', {

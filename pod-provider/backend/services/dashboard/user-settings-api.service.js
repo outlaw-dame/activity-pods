@@ -17,8 +17,15 @@ const ALLOWED = new Set(['filters', 'blocks', 'mutes', 'preferences', 'app-conse
 const IMMUTABLE_FIELDS = ['@context', '@id', 'id', 'type', '@type', 'createdAt', 'schemaVersion'];
 
 const IMMUTABLE_FIELDS_BY_CONTAINER = {
-  'app-consents': ['clientId']
+  'app-consents': ['clientId'],
+  // A block's subject is what was blocked: change it by removing the entry and adding another, so the Block
+  // (or its Undo) that went out always matches the entry. subjectActorUri is set by the server.
+  blocks: ['subjectCanonicalId', 'subjectProtocol', 'subjectActorUri', 'enforcement']
 };
+
+// enforcement of a blocks entry made by an app (delegated write:moderation): recorded in Settings only, with no
+// Block sent and no follow severed. See createAppModerationBlock.
+const BLOCK_ENFORCEMENT_SETTINGS_ONLY = 'settings-only';
 
 const CONTEXT = {
   apods: 'https://activitypods.org/ns/core#',
@@ -34,6 +41,8 @@ const CONTEXT = {
   expiresAt: 'apods:expiresAt',
   subjectCanonicalId: 'apods:subjectCanonicalId',
   subjectProtocol: 'apods:subjectProtocol',
+  subjectActorUri: 'apods:subjectActorUri',
+  enforcement: 'apods:enforcement',
   clientId: 'apods:clientId',
   permissions: 'apods:permissions',
   source: 'apods:source',
@@ -343,6 +352,9 @@ module.exports = {
   },
 
   async stopped() {
+    // Give block syncs in flight a moment to finish (they are logged, never retried).
+    await Promise.race([this.flushBlockSyncs(), new Promise(resolve => setTimeout(resolve, 10000).unref())]);
+
     if (this._atprotoAutoSyncTimer) {
       clearInterval(this._atprotoAutoSyncTimer);
       this._atprotoAutoSyncTimer = null;
@@ -1617,6 +1629,14 @@ module.exports = {
 
       if (validationError) throw new MoleculerError(validationError, 400, 'VALIDATION_ERROR');
 
+      if (c === 'blocks') {
+        // Set by the server once the subject is resolved, never taken from the request.
+        delete data.subjectActorUri;
+        if (data.enforcement !== undefined && data.enforcement !== BLOCK_ENFORCEMENT_SETTINGS_ONLY) {
+          delete data.enforcement;
+        }
+      }
+
       const uri = this.dataContainer(webId);
 
       const now = new Date().toISOString();
@@ -1644,7 +1664,7 @@ module.exports = {
         jsonContext: CONTEXT
       });
 
-      if (c === 'blocks') await this.syncBlockToOutbox(ctx, webId, data, 'block');
+      if (c === 'blocks') this.scheduleBlockSync(ctx, webId, { ...data, id: resourceUri }, 'block');
 
       return { data: created };
     },
@@ -1727,7 +1747,7 @@ module.exports = {
       const dataset = getDatasetFromUri(webId);
       await ctx.call('ldp.resource.delete', { resourceUri, webId }, { meta: { dataset } });
 
-      if (container === 'blocks') await this.syncBlockToOutbox(ctx, webId, existing, 'unblock');
+      if (container === 'blocks') this.scheduleBlockSync(ctx, webId, existing, 'unblock');
 
       return { deleted: true };
     },
@@ -1938,11 +1958,17 @@ module.exports = {
     async createAppModerationBlock(ctx) {
       const delegated = await this.requireDelegatedModerationAccess(ctx, 'write:moderation');
 
+      // write:moderation lets an app keep the owner's moderation lists. Federating a Block and severing follows
+      // acts on the owner's social graph and tells the blocked actor's server: no scope grants that today, so a
+      // block an app adds (delegated access) is recorded in Settings only. The owner's own session is unchanged.
+      const data = delegated.clientId
+        ? { ...(ctx.params.data || {}), enforcement: BLOCK_ENFORCEMENT_SETTINGS_ONLY }
+        : ctx.params.data || {};
       return ctx.call(
         'user-settings-api.create',
         {
           container: 'blocks',
-          data: ctx.params.data || {}
+          data
         },
         {
           meta: {
@@ -2127,36 +2153,140 @@ module.exports = {
     /**
      * A block added to (removed from) the dashboard "blocks" list also sends the Block (its Undo) through the
      * owner's outbox for an ActivityPub subject, so that the block takes effect at the Pod: see
-     * activitypub.block-enforcement. ATProto subjects are left as they are. The settings entry is kept
-     * whatever happens; a failure is logged.
+     * activitypub.block-enforcement. ATProto subjects are left as they are, and so are entries an app made
+     * (enforcement "settings-only").
+     *
+     * Off the request path: resolving a handle or reading the actor document can take seconds, so the entry is
+     * stored and answered at once and the sync runs after it, logged. Syncs for the same owner and subject run
+     * one after the other on this node, so an unblock never overtakes its block.
      */
-    async syncBlockToOutbox(ctx, webId, entry, direction) {
+    scheduleBlockSync(ctx, webId, entry, direction) {
+      if (!this.shouldSyncBlockEntry(entry)) return null;
+      if (!this._blockSyncChains) this._blockSyncChains = new Map();
+      // Keyed by the subject as typed: an entry has it from the start (subjectActorUri only once its block ran).
+      const key = `${webId}\n${String(entry.subjectCanonicalId).trim().toLowerCase()}`;
+      const previous = this._blockSyncChains.get(key) || Promise.resolve();
+      const run = previous.then(() => this.syncBlockToOutbox(ctx, webId, entry, direction));
+      const tracked = run.finally(() => {
+        if (this._blockSyncChains.get(key) === tracked) this._blockSyncChains.delete(key);
+      });
+      this._blockSyncChains.set(key, tracked);
+      return tracked;
+    },
+
+    /** Wait for the block syncs scheduled on this node (tests, shutdown). */
+    async flushBlockSyncs() {
+      while (this._blockSyncChains && this._blockSyncChains.size > 0) {
+        // eslint-disable-next-line no-await-in-loop
+        await Promise.allSettled([...this._blockSyncChains.values()]);
+      }
+    },
+
+    shouldSyncBlockEntry(entry) {
       const subjectCanonicalId = typeof entry?.subjectCanonicalId === 'string' ? entry.subjectCanonicalId.trim() : '';
-      if (!subjectCanonicalId || !this.isActivityPubBlockEntry(entry)) return null;
+      return Boolean(subjectCanonicalId) && this.isActivityPubBlockEntry(entry) && !this.isSettingsOnlyBlock(entry);
+    },
+
+    /** Never throws: the settings entry is kept whatever happens; a failure is logged. */
+    async syncBlockToOutbox(ctx, webId, entry, direction) {
+      if (!this.shouldSyncBlockEntry(entry)) return null;
+      const subjectCanonicalId = entry.subjectCanonicalId.trim();
+      const subjectActorUri = typeof entry.subjectActorUri === 'string' ? entry.subjectActorUri.trim() : '';
       try {
-        if (direction === 'unblock') {
-          // Another entry for the same subject keeps the block.
-          const key = subjectCanonicalId.toLowerCase();
-          const remaining = await this.listByContainer(ctx, webId, 'blocks');
-          const stillListed = (remaining || []).some(
-            item =>
-              this.isActivityPubBlockEntry(item) &&
-              String(item.subjectCanonicalId || '')
-                .trim()
-                .toLowerCase() === key
-          );
-          if (stillListed) return { sent: 0, reason: 'still-listed' };
+        // Another entry for the same subject keeps the block.
+        if (direction === 'unblock' && (await this.isBlockSubjectStillListed(ctx, webId, entry))) {
+          return { sent: 0, reason: 'still-listed' };
         }
-        return await ctx.call(
+        const result = await ctx.call(
           direction === 'unblock'
             ? 'activitypub.block-enforcement.unblockFromSettings'
             : 'activitypub.block-enforcement.blockFromSettings',
-          { ownerUri: webId, subjectCanonicalId, subjectProtocol: entry.subjectProtocol }
+          {
+            ownerUri: webId,
+            subjectCanonicalId,
+            subjectProtocol: entry.subjectProtocol,
+            ...(subjectActorUri ? { subjectActorUri } : {})
+          }
         );
+        if (direction === 'block' && result?.actorUri && result.actorUri !== subjectActorUri) {
+          await this.storeBlockSubjectActorUri(ctx, webId, entry, result.actorUri);
+        }
+        return result;
       } catch (error) {
         this.logger.warn('[user-settings] could not send the %s for a blocks entry: %s', direction, error.message);
         return null;
       }
+    },
+
+    /** Record the actor the entry was resolved to, so its unblock and duplicate checks use the same one. */
+    async storeBlockSubjectActorUri(ctx, webId, entry, actorUri) {
+      const resourceUri = entry?.['@id'] || entry?.id;
+      if (!resourceUri) return;
+      let current;
+      try {
+        current = await ctx.call('ldp.resource.get', { resourceUri, webId, accept: JSON_LD, jsonContext: CONTEXT });
+      } catch {
+        return; // removed meanwhile: its unblock follows in the same chain
+      }
+      const { data: next, error } = prepareForContainer('blocks', {
+        ...current,
+        subjectActorUri: actorUri,
+        updatedAt: new Date().toISOString()
+      });
+      if (error) return;
+      await ctx.call('ldp.resource.put', { resourceUri, resource: next, contentType: JSON_LD, webId });
+    },
+
+    /**
+     * The key two entries share when they block the same actor: the resolved actor (normalised) when the
+     * entry has one, otherwise the subject as typed (trimmed, lower case).
+     */
+    blockSubjectKey(entry) {
+      const actorUri = typeof entry?.subjectActorUri === 'string' ? entry.subjectActorUri.trim() : '';
+      if (actorUri) {
+        try {
+          return `actor:${new URL(actorUri).href}`;
+        } catch {
+          // fall through
+        }
+      }
+      return `subject:${String(entry?.subjectCanonicalId || '')
+        .trim()
+        .toLowerCase()}`;
+    },
+
+    blockSubjectKeys(entry) {
+      const keys = new Set([this.blockSubjectKey(entry)]);
+      keys.add(
+        `subject:${String(entry?.subjectCanonicalId || '')
+          .trim()
+          .toLowerCase()}`
+      );
+      const subject = String(entry?.subjectCanonicalId || '').trim();
+      if (/^https?:\/\//iu.test(subject)) {
+        try {
+          keys.add(`actor:${new URL(subject).href}`);
+        } catch {
+          // not a URI
+        }
+      }
+      return keys;
+    },
+
+    async isBlockSubjectStillListed(ctx, webId, entry) {
+      const keys = this.blockSubjectKeys(entry);
+      const removedUri = entry?.['@id'] || entry?.id;
+      const remaining = await this.listByContainer(ctx, webId, 'blocks');
+      return (remaining || []).some(item => {
+        if (!this.shouldSyncBlockEntry(item)) return false;
+        const itemUri = item?.['@id'] || item?.id;
+        if (removedUri && itemUri === removedUri) return false;
+        return [...this.blockSubjectKeys(item)].some(key => keys.has(key));
+      });
+    },
+
+    isSettingsOnlyBlock(entry) {
+      return String(entry?.enforcement || '').trim() === BLOCK_ENFORCEMENT_SETTINGS_ONLY;
     },
 
     isActivityPubBlockEntry(entry) {

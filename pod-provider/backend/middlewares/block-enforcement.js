@@ -3,9 +3,9 @@
 /**
  * BlockEnforcementMiddleware
  *
- * Applies the pod owner's blocks (their FEP-c648 blocked collection) where activities and fetches reach a Pod.
- * The check itself lives in activitypub.block-enforcement (one cached ASK per owner and actor); this
- * middleware only decides where it runs:
+ * Applies the pod owner's blocks (their FEP-c648 blocked collection) where activities and fetches reach a Pod,
+ * and where the owner's own activities leave it. The check itself lives in activitypub.block-enforcement (a
+ * cached set of blocked actors per owner); this middleware only decides where it runs:
  *
  *   inbound activities, before any side effect or storage, on every path that stores an activity for a
  *   recipient:
@@ -13,32 +13,41 @@
  *     - apdm.inbound-batch.deliver                the sidecar's once-per-post handover to several inboxes
  *     - activitypub.outbox localPost and          local fan-out from one Pod to the others
  *       localPostToRecipient (methods)
- *   An activity whose actor the recipient blocked is dropped for that recipient and acknowledged as
- *   delivered (202), so the sender learns nothing. Delete, Undo and an Update of the sender's own actor
- *   still go through. A Follow is answered with a Reject and never adds a follower.
+ *   An activity is dropped for a recipient who blocked its actor, or the author of the object it carries (an
+ *   embedded object, or the object of an Announce given by id, fetched for recipients who block someone),
+ *   and acknowledged as delivered (202), so the sender learns nothing. A Delete, an Undo of the sender's own
+ *   activity and an Update of the sender's own actor still go through (every type of the activity must be one
+ *   of these). A Follow of the owner is answered with a Reject and never adds a follower. Over HTTP the
+ *   body's digest is checked before anything is done for a blocked sender.
+ *
+ *   outbound recipients: activitypub.activity.getRecipients leaves out, for an activity by a local actor, the
+ *   actors that actor blocked, unless the activity names them directly (followers-only and public posts never
+ *   reach a blocked follower, even if severing the follow failed).
  *
  *   signed fetches: ldp.api.get / ldp.api.head answer a GET or HEAD signed (HTTP Signatures) by an actor
  *   the resource owner blocked exactly like a missing resource (404, "Resource not found <uri>").
- *   Unsigned requests and server-wide (instance) actors are never affected.
+ *   Unsigned requests are never affected; paths that are no Pod cost one cached account lookup.
  *
- * Fails open: when the check cannot run, the activity or the fetch goes through and a warning is logged.
+ * Fails open: when the check cannot run, the activity or the fetch goes through and a warning is logged (at
+ * most once a minute; at debug level for signed fetches).
  * Off switch: POD_BLOCK_ENFORCEMENT=false (read on every call).
  */
 const { getWebIdFromUri } = require('@semapps/ldp');
 const {
   errorMessage,
+  filterOutboundRecipients,
   idOf,
-  isAlwaysAllowed,
   isEnabled,
   isHttpUri,
-  isInstanceActorUri,
   rejectFollows,
+  sameUri,
   splitRecipients,
   SERVICE
 } = require('../lib/block-enforcement');
 
 const INBOX_POST = 'activitypub.inbox.post';
 const INBOUND_BATCH = 'apdm.inbound-batch.deliver';
+const GET_RECIPIENTS = 'activitypub.activity.getRecipients';
 const LDP_GET = 'ldp.api.get';
 const LDP_HEAD = 'ldp.api.head';
 const OUTBOX_SERVICE = 'activitypub.outbox';
@@ -56,6 +65,24 @@ function loggerOf(target) {
   return (target && target.logger) || (target && target.broker && target.broker.logger) || null;
 }
 
+/**
+ * A blocked sender's activity is acted on (dropped, a Follow rejected) only once its body is known to be the
+ * one that was signed. inbox.post checks the digest itself, after this middleware: here it is checked first,
+ * and only on the blocked path. A request whose digest does not verify goes on to inbox.post, which refuses it.
+ */
+async function bodyVerified(ctx) {
+  const meta = ctx.meta || {};
+  if (meta.skipSignatureValidation) return true;
+  if (!meta.rawBody || !meta.originalHeaders) return false;
+  try {
+    return Boolean(
+      await ctx.broker.call('signature.verifyDigest', { body: meta.rawBody, headers: meta.originalHeaders })
+    );
+  } catch {
+    return false;
+  }
+}
+
 function wrapInboxPost(next) {
   return async ctx => {
     const params = ctx.params || {};
@@ -63,16 +90,17 @@ function wrapInboxPost(next) {
     const actorUri = idOf(activity.actor);
     // inbox.post itself refuses an activity whose actor is not the (verified) poster: leave that to it, so
     // nothing here acts on an unverified sender.
-    if (!isEnabled() || !actorUri || actorUri !== ctx.meta?.webId || isAlwaysAllowed(activity)) return next(ctx);
+    if (!isEnabled() || !actorUri || actorUri !== ctx.meta?.webId) return next(ctx);
     const ownerUri = ownerOf(collectionUri);
     if (!ownerUri) return next(ctx);
 
     const logger = loggerOf(ctx.broker);
-    const { blocked } = await splitRecipients(ctx.broker, logger, { actorUri, activity, recipients: [ownerUri] });
+    const { blocked } = await splitRecipients(ctx.broker, logger, { activity, recipients: [ownerUri] });
     if (blocked.length === 0) return next(ctx);
+    if (!(await bodyVerified(ctx))) return next(ctx);
 
     if (logger) {
-      logger.info('[block-enforcement] dropped an inbound activity from a blocked actor', {
+      logger.info('[block-enforcement] dropped an inbound activity from (or carrying) a blocked actor', {
         activityId: idOf(activity),
         type: activity.type,
         actorUri,
@@ -90,13 +118,7 @@ function wrapInboundBatch(next) {
     const activity = params.activity || {};
     const actorUri = idOf(activity.actor);
     const collectionUris = Array.isArray(params.collectionUris) ? [...new Set(params.collectionUris)] : [];
-    if (
-      !isEnabled() ||
-      !actorUri ||
-      actorUri !== ctx.meta?.webId ||
-      isAlwaysAllowed(activity) ||
-      collectionUris.length === 0
-    ) {
+    if (!isEnabled() || !actorUri || actorUri !== ctx.meta?.webId || collectionUris.length === 0) {
       return next(ctx);
     }
 
@@ -107,23 +129,27 @@ function wrapInboundBatch(next) {
     }
     const logger = loggerOf(ctx.broker);
     const { blocked } = await splitRecipients(ctx.broker, logger, {
-      actorUri,
       activity,
       recipients: [...new Set(ownerByInbox.values())]
     });
     if (blocked.length === 0) return next(ctx);
+    // A batch only comes from the verifying sidecar; anything else is refused by the batch action itself.
+    if (!(await bodyVerified(ctx))) return next(ctx);
 
     const blockedOwners = new Set(blocked);
     const droppedInboxes = collectionUris.filter(uri => blockedOwners.has(ownerByInbox.get(uri)));
     const keptInboxes = collectionUris.filter(uri => !blockedOwners.has(ownerByInbox.get(uri)));
     if (logger) {
-      logger.info('[block-enforcement] dropped an inbound activity from a blocked actor for some inboxes', {
-        activityId: idOf(activity),
-        type: activity.type,
-        actorUri,
-        dropped: droppedInboxes.length,
-        kept: keptInboxes.length
-      });
+      logger.info(
+        '[block-enforcement] dropped an inbound activity from (or carrying) a blocked actor for some inboxes',
+        {
+          activityId: idOf(activity),
+          type: activity.type,
+          actorUri,
+          dropped: droppedInboxes.length,
+          kept: keptInboxes.length
+        }
+      );
     }
     await rejectFollows(ctx.broker, logger, { activity, ownerUris: blocked });
 
@@ -138,6 +164,15 @@ function wrapInboundBatch(next) {
   };
 }
 
+function wrapGetRecipients(next) {
+  return async ctx => {
+    const recipients = await next(ctx);
+    if (!isEnabled() || !Array.isArray(recipients) || recipients.length === 0) return recipients;
+    const activity = ctx.params && ctx.params.activity;
+    return filterOutboundRecipients(ctx.broker, loggerOf(ctx.broker), { activity, recipients });
+  };
+}
+
 function signedFetchActor(ctx) {
   const signer = ctx.meta && ctx.meta.httpSignatureActor;
   // Only a request whose identity came from its HTTP signature, and only that same identity.
@@ -148,7 +183,7 @@ function wrapLdpRead(next, action) {
   return async ctx => {
     if (!isEnabled()) return next(ctx);
     const signer = signedFetchActor(ctx);
-    if (!signer || isInstanceActorUri(signer)) return next(ctx);
+    if (!signer) return next(ctx);
 
     const { service } = action;
     let uri;
@@ -158,10 +193,11 @@ function wrapLdpRead(next, action) {
       return next(ctx);
     }
     const ownerUri = ownerOf(uri);
-    if (!ownerUri || ownerUri === signer) return next(ctx);
+    if (!ownerUri || sameUri(ownerUri, signer)) return next(ctx);
 
     let blocked = false;
     try {
+      // A path that is no Pod (no such account) is answered "not blocked" from the cache.
       blocked = await ctx.broker.call(
         `${SERVICE}.isBlocked`,
         { ownerUri, actorUri: signer },
@@ -169,8 +205,8 @@ function wrapLdpRead(next, action) {
       );
     } catch (error) {
       const logger = loggerOf(ctx.broker);
-      if (logger) {
-        logger.warn('[block-enforcement] blocked-actor check failed, serving the request normally', {
+      if (logger && typeof logger.debug === 'function') {
+        logger.debug('[block-enforcement] blocked-actor check failed, serving the request normally', {
           ownerUri,
           actorUri: signer,
           error: errorMessage(error)
@@ -191,11 +227,7 @@ function wrapLocalPost(next, method) {
   return async (recipients, activity, ...rest) => {
     if (!isEnabled() || !Array.isArray(recipients)) return next(recipients, activity, ...rest);
     const logger = loggerOf(method.service);
-    const { allowed, blocked } = await splitRecipients(method.service.broker, logger, {
-      actorUri: idOf(activity && activity.actor),
-      activity,
-      recipients
-    });
+    const { allowed, blocked } = await splitRecipients(method.service.broker, logger, { activity, recipients });
     if (blocked.length === 0) return next(recipients, activity, ...rest);
     if (logger) {
       logger.info('[block-enforcement] local delivery skipped for recipients who blocked the actor', {
@@ -215,7 +247,6 @@ function wrapLocalPostToRecipient(next, method) {
     if (!isEnabled() || typeof recipientUri !== 'string') return next(recipientUri, activity, ...rest);
     const logger = loggerOf(method.service);
     const { blocked } = await splitRecipients(method.service.broker, logger, {
-      actorUri: idOf(activity && activity.actor),
       activity,
       recipients: [recipientUri]
     });
@@ -242,6 +273,8 @@ const BlockEnforcementMiddleware = () => ({
         return wrapInboxPost(next);
       case INBOUND_BATCH:
         return wrapInboundBatch(next);
+      case GET_RECIPIENTS:
+        return wrapGetRecipients(next);
       case LDP_GET:
       case LDP_HEAD:
         return wrapLdpRead(next, action);

@@ -81,7 +81,7 @@ async function checkCurrent(pool,proof) {
   if(blocked.rowCount!==0)deny('REFERENCE_CAR_OUTBOX_BLOCKED');
 }
 
-/** Immutable block retrieval with a fixed account+CID predicate and SHA-256. */
+/** Default block retrieval for the existing PostgreSQL proof. */
 async function loadBlock(pool,did,link) {
   const cidText=link.toString();
   checkedCid(cidText);
@@ -89,8 +89,14 @@ async function loadBlock(pool,did,link) {
     'SELECT block FROM '+TABLE+'.blocks WHERE did=$1 AND cid=$2',
     [did,cidText]
   );
-  if(result.rowCount!==1)deny('REFERENCE_CAR_BLOCK_MISSING');
-  const bytes=Buffer.from(result.rows[0].block);
+  return result.rowCount===1 ? result.rows[0].block : null;
+}
+async function verifyBlock(raw,link) {
+  if(raw==null)deny('REFERENCE_CAR_BLOCK_MISSING');
+  if(!(raw instanceof Uint8Array)||raw.byteLength>MAX_BLOCK_BYTES){
+    deny('REFERENCE_CAR_BLOCK_INVALID');
+  }
+  const bytes=Buffer.from(raw);
   if(bytes.length<1 || bytes.length>MAX_BLOCK_BYTES ||
      !(await cid(bytes)).equals(link)){
     deny('REFERENCE_CAR_BLOCK_INVALID');
@@ -127,7 +133,7 @@ async function encodeCar(blocks,maxBytes) {
  * No user-selectable record store, arbitrary dataset, signer or URI.
  */
 export function createReferenceMstCarExporter({
-  pool,reference,verifySignedHead,authorize,fixtureOnly=false
+  pool,reference,verifySignedHead,authorize,readRepositoryBlock,fixtureOnly=false
 }={}) {
   if(fixtureOnly!==true || process.env.NODE_ENV==='production' ||
      process.env.ATPROTO_REPO_PROOF_DISPOSABLE!=='confirmed') {
@@ -137,7 +143,8 @@ export function createReferenceMstCarExporter({
      typeof reference?.MST?.load!=='function' ||
      typeof reference?.ReadableBlockstore!=='function' ||
      typeof reference?.BlockMap!=='function' ||
-     typeof verifySignedHead!=='function' || typeof authorize!=='function'){
+     typeof verifySignedHead!=='function' || typeof authorize!=='function' ||
+     (readRepositoryBlock!==undefined && typeof readRepositoryBlock!=='function')){
     deny('REFERENCE_CAR_CONFIGURATION_INVALID');
   }
   async function exportSnapshot({
@@ -159,6 +166,18 @@ export function createReferenceMstCarExporter({
     const visited=new Map();
     let leafCount=0,nodeCount=0;
     let payloadBytes=0;
+    // Bind the storage request to the verified owner and DID. A configured
+    // Pod block reader is the only byte source for this export.
+    async function readBlock(link) {
+      const blockCid=link.toString();
+      checkedCid(blockCid);
+      const raw=readRepositoryBlock===undefined
+        ? await loadBlock(pool,proof.did,link)
+        : await readRepositoryBlock(Object.freeze({
+            accountId:proof.accountId,did:proof.did,cid:blockCid
+          }));
+      return verifyBlock(raw,link);
+    }
     async function append(link,{recordPath=null,mst=false}={}){
       const text=link.toString();
       checkedCid(text);
@@ -170,7 +189,7 @@ export function createReferenceMstCarExporter({
         return;
       }
       if(blocks.length>=MAX_BLOCKS)deny('REFERENCE_CAR_BLOCK_LIMIT');
-      const bytes=await loadBlock(pool,did,link);
+      const bytes=await readBlock(link);
       payloadBytes+=bytes.length+96;
       if(payloadBytes+128>maxBytes)deny('REFERENCE_CAR_TOO_LARGE');
       if(recordPath!==null){
@@ -190,9 +209,9 @@ export function createReferenceMstCarExporter({
     // CARv1 header roots list. The signer/commit bytes were already
     // independently checked by verifySignedHead.
     await append(checkedCid(proof.commitCid));
-    const poolReader=new (class extends reference.ReadableBlockstore {
+    const blockReader=new (class extends reference.ReadableBlockstore {
       async getBytes(link){
-        return loadBlock(pool,did,link);
+        return readBlock(link);
       }
       async has(link){
         const bytes=await this.getBytes(link);
@@ -211,7 +230,7 @@ export function createReferenceMstCarExporter({
         return {blocks:output,missing};
       }
     })();
-    const tree=reference.MST.load(poolReader,checkedCid(proof.rootCid));
+    const tree=reference.MST.load(blockReader,checkedCid(proof.rootCid));
     try {
       // Upstream walk has cycle/duplicate-tree-node protection. Every
       // recorded node and leaf is verified against its CID and type.

@@ -107,6 +107,64 @@ describe('signature.proxy.query', () => {
   });
 });
 
+describe('signature.proxy.query: what SemApps sends', () => {
+  const direct = jest.fn(async () => ({ ok: true, status: 200, body: 'direct' }));
+
+  test('the accept and JsonLdContext headers reach the sidecar, from a Headers object or a plain one', async () => {
+    const client = fakeClient(okResult);
+    const handler = wrap('sidecar', client, 'signature.proxy.query', direct);
+    const context = JSON.stringify(['https://www.w3.org/ns/activitystreams']);
+    // ldp.remote.getNetwork passes node-fetch Headers; apps pass a plain object in any case.
+    await handler({
+      params: { url: REMOTE, headers: new Headers({ accept: 'text/turtle', JsonLdContext: context }), actorUri: ALICE }
+    });
+    await handler({
+      params: { url: REMOTE, headers: { ACCEPT: 'application/ld+json', jsonldcontext: context }, actorUri: ALICE }
+    });
+    expect(client.calls).toEqual([
+      { url: REMOTE, signAs: ALICE, accept: 'text/turtle', jsonLdContext: context },
+      { url: REMOTE, signAs: ALICE, accept: 'application/ld+json', jsonLdContext: context }
+    ]);
+  });
+
+  test('an RDF text answer is returned as text, like SemApps does, without internal flags', async () => {
+    const client = fakeClient({
+      ...okResult,
+      body: '<#me> a <#Person> .',
+      isText: true,
+      headers: { 'content-type': 'text/turtle' }
+    });
+    const handler = wrap('sidecar', client, 'signature.proxy.query', direct);
+    const result = await handler({ params: { url: REMOTE, headers: { accept: 'text/turtle' }, actorUri: ALICE } });
+    expect(result).toEqual({
+      ok: true,
+      status: 200,
+      statusText: 'OK',
+      body: '<#me> a <#Person> .',
+      headers: { 'content-type': 'text/turtle' }
+    });
+  });
+
+  test('shadow: a direct read that failed is still compared', async () => {
+    const failing = jest.fn(async () => {
+      const error = new Error('Not Found');
+      error.code = 404;
+      throw error;
+    });
+    const client = fakeClient(okResult);
+    const log = { warn: jest.fn(), error: jest.fn() };
+    const handler = RemoteFetchRouterMiddleware({
+      baseUrl: BASE,
+      settings: settings('shadow'),
+      client,
+      logger: log
+    }).localAction(failing, { name: 'signature.proxy.query' });
+    await expect(handler({ params: { url: REMOTE, actorUri: ALICE } })).rejects.toThrow('Not Found');
+    await new Promise(resolve => setImmediate(resolve));
+    expect(log.warn).toHaveBeenCalledWith(expect.stringContaining('direct 404 / sidecar 200'));
+  });
+});
+
 describe('ldp.remote.getNetwork (unsigned reads)', () => {
   const direct = jest.fn(async () => ({ id: REMOTE, via: 'direct' }));
   beforeEach(() => direct.mockClear());
@@ -127,6 +185,31 @@ describe('ldp.remote.getNetwork (unsigned reads)', () => {
     await expect(handler({ params: { resourceUri: REMOTE, webId: 'anon' }, meta: {} })).rejects.toMatchObject({
       code: 403
     });
+  });
+
+  test('sidecar: answers match SemApps: JSON for its JSON-LD type, text otherwise, and the JSON-LD context is passed', async () => {
+    const client = fakeClient(okResult);
+    const handler = wrap('sidecar', client, 'ldp.remote.getNetwork', direct);
+    const jsonContext = { as: 'https://www.w3.org/ns/activitystreams#' };
+    expect(await handler({ params: { resourceUri: REMOTE, jsonContext, webId: 'anon' }, meta: {} })).toEqual(
+      okResult.body
+    );
+    expect(client.calls[0]).toEqual({
+      url: REMOTE,
+      signAs: null,
+      accept: undefined,
+      jsonLdContext: JSON.stringify(jsonContext)
+    });
+    expect(
+      await handler({ params: { resourceUri: REMOTE, accept: 'application/activity+json', webId: 'anon' }, meta: {} })
+    ).toBe(JSON.stringify(okResult.body));
+
+    const turtle = fakeClient({ ...okResult, body: '<#me> a <#Person> .', isText: true });
+    const turtleHandler = wrap('sidecar', turtle, 'ldp.remote.getNetwork', direct);
+    expect(
+      await turtleHandler({ params: { resourceUri: REMOTE, accept: 'text/turtle', webId: 'system' }, meta: {} })
+    ).toBe('<#me> a <#Person> .');
+    expect(direct).not.toHaveBeenCalled();
   });
 
   test('reads as a pod user are left to signature.proxy.query', async () => {
@@ -159,6 +242,26 @@ describe('SidecarRemoteFetch', () => {
     expect(url).toBe('http://sidecar:8080/internal/ap/fetch');
     expect(init.headers.authorization).toBe('Bearer tok');
     expect(JSON.parse(init.body)).toEqual({ url: REMOTE, signAs: ALICE });
+  });
+
+  test('passes the JSON-LD context and returns RDF text as the body', async () => {
+    const fetchImpl = jest.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ contentType: 'text/turtle', text: '<#me> a <#Person> .' })
+    }));
+    const client = new SidecarRemoteFetch({ endpoint: 'http://sidecar/internal/ap/fetch', token: 'tok', fetchImpl });
+    expect(await client.fetch({ url: REMOTE, accept: 'text/turtle', jsonLdContext: '{}' })).toMatchObject({
+      ok: true,
+      body: '<#me> a <#Person> .',
+      isText: true,
+      headers: { 'content-type': 'text/turtle' }
+    });
+    expect(JSON.parse(fetchImpl.mock.calls[0][1].body)).toEqual({
+      url: REMOTE,
+      accept: 'text/turtle',
+      jsonLdContext: '{}'
+    });
   });
 
   test('an unreachable sidecar or a rejected token is an outage, not a remote answer', async () => {

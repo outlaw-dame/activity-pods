@@ -38,17 +38,24 @@ class SidecarRemoteFetch {
 
   /**
    * Resolves to the shape SemApps' signature.proxy.query returns:
-   * { ok, status, statusText, body?, headers? }. Network failures and an
+   * { ok, status, statusText, body?, headers? }: `body` is the parsed JSON
+   * object, or the text of an RDF document (Turtle and the like), as SemApps
+   * returns a body it can't parse as JSON. Network failures and an
    * unreachable sidecar resolve to { ok: false, status: 502 } with
    * `unavailable: true`; nothing is thrown.
    */
-  async fetch({ url, signAs, accept }) {
+  async fetch({ url, signAs, accept, jsonLdContext }) {
     let response;
     try {
       response = await this.fetchImpl(this.endpoint, {
         method: 'POST',
         headers: { authorization: `Bearer ${this.token}`, 'content-type': 'application/json' },
-        body: JSON.stringify({ url, ...(signAs ? { signAs } : {}), ...(accept ? { accept } : {}) }),
+        body: JSON.stringify({
+          url,
+          ...(signAs ? { signAs } : {}),
+          ...(accept ? { accept } : {}),
+          ...(jsonLdContext ? { jsonLdContext } : {})
+        }),
         signal: AbortSignal.timeout(this.timeoutMs)
       });
     } catch (error) {
@@ -66,11 +73,13 @@ class SidecarRemoteFetch {
       const unavailable = response.status === 401 && reason === 'unauthorized';
       return { ok: false, status: unavailable ? 502 : response.status, statusText: reason, unavailable };
     }
+    const isText = typeof payload?.text === 'string';
     return {
       ok: true,
       status: 200,
       statusText: 'OK',
-      body: payload?.body,
+      body: isText ? payload.text : payload?.body,
+      isText,
       headers: { 'content-type': payload?.contentType || 'application/activity+json' }
     };
   }

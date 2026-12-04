@@ -518,6 +518,32 @@ describe('combined local write behaviour in the patched 1.3.6 outbox', () => {
     expect(globalThis[REGISTRY].has(act.id)).toBe(false);
   });
 
+  test('per-recipient jobs do not join an entry registered for another body with the same id', async () => {
+    const act = activity();
+    const first = { ...act, object: 'https://pod.example/alice/data/notes/other' };
+    globalThis[REGISTRY] = new Map();
+    let checked = false;
+    const { service: firstService } = createOutboxHarness(outbox, {
+      localWrite: true,
+      respond: {
+        'activitypub.side-effects.processInbox': async () => {
+          // While the first job's entry is live, a job for a different body with the same id arrives.
+          const entry = globalThis[REGISTRY].get(act.id);
+          const { service, calls } = createOutboxHarness(outbox, { localWrite: true, respond: { 'apdm.local-write.storeAndLink': () => ({ handled: true }) } });
+          await service.localPostToRecipient(CAROL_URI, act, 'carol');
+          expect(entry.recipients.has(CAROL_URI)).toBe(false);
+          expect(entry.apdmLocalRefs).toBe(1);
+          expect(callsTo(calls, 'apdm.local-write.storeAndLink')).toHaveLength(1);
+          checked = true;
+        },
+        'apdm.local-write.storeAndLink': () => ({ handled: true })
+      }
+    });
+    await firstService.localPostToRecipient(BOB_URI, first, 'bob');
+    expect(checked).toBe(true);
+    expect(globalThis[REGISTRY].has(act.id)).toBe(false);
+  });
+
   test('per-recipient jobs leave an entry registered by another path alone', async () => {
     const act = activity();
     const foreign = { resource: act, recipients: new Set(), delivered: new Set(), apdmInboundRefs: 1 };
@@ -557,11 +583,32 @@ describe('combined local write behaviour in the patched 1.3.6 synchronizer', () 
     delete globalThis[REGISTRY];
   });
 
-  function run({ failing, merged = true, respond = {} } = {}) {
+  const fingerprint = (() => {
+    const { FINGERPRINT_FN } = require('../scripts/patch-semapps-activitypub-combined-local-write');
+    // eslint-disable-next-line no-new-func
+    return new Function(`${FINGERPRINT_FN} return apdmFingerprint;`)();
+  })();
+  const receivedActivity = () => ({
+    id: activityId,
+    '@context': {},
+    type: 'Create',
+    actor: 'https://remote.example/users/a',
+    object: { ...note }
+  });
+
+  function run({ failing, merged = true, respond = {}, entryActivity = receivedActivity() } = {}) {
     const calls = [];
     if (merged) {
       globalThis[REGISTRY] = new Map([
-        [activityId, { resource: { id: activityId, type: 'Create' }, recipients: new Set([BOB_URI]), delivered: new Set() }]
+        [
+          activityId,
+          {
+            resource: { id: activityId, type: 'Create' },
+            fingerprint: fingerprint(entryActivity),
+            recipients: new Set([BOB_URI]),
+            delivered: new Set()
+          }
+        ]
       ]);
     }
     const ctx = {
@@ -585,9 +632,27 @@ describe('combined local write behaviour in the patched 1.3.6 synchronizer', () 
       broker: { getLocalService: () => ({}) }
     };
     for (const [name, fn] of Object.entries(synchronizer.methods)) self[name] = fn.bind(self);
-    const act = { id: activityId, '@context': {}, type: 'Create', actor: 'https://remote.example/users/a', object: { ...note } };
+    const act = receivedActivity();
     return synchronizer.activities.create.onReceive.call(self, ctx, act, BOB_URI).then(() => ({ calls, self }));
   }
+
+  test('an entry registered for another body with the same id is never merged into this Pod', async () => {
+    // A remote sender chooses the activity id, so it can reuse the id of an activity on its way to another Pod.
+    const other = { ...receivedActivity(), to: ['http://localhost:3000/carol'], object: { ...note, content: 'private to Carol' } };
+    const { calls } = await run({ entryActivity: other });
+    const actions = calls.map(call => call.action);
+    expect(actions).not.toContain('apdm.local-write.storeAndLinkMany');
+    expect(actions).toContain('apdm.local-write.storeAndLink');
+    expect(globalThis[REGISTRY].get(activityId).delivered.has(BOB_URI)).toBe(false);
+  });
+
+  test('an entry without a fingerprint is never merged', async () => {
+    globalThis[REGISTRY] = new Map([
+      [activityId, { resource: { id: activityId, type: 'Create' }, recipients: new Set([BOB_URI]), delivered: new Set() }]
+    ]);
+    const { calls } = await run({ merged: false });
+    expect(calls.map(call => call.action)).not.toContain('apdm.local-write.storeAndLinkMany');
+  });
 
   test('a merged write stores the object and the activity once, then replicates public visibility', async () => {
     const { calls } = await run();

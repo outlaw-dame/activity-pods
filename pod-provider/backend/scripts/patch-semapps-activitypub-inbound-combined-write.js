@@ -28,6 +28,8 @@ const PACKAGE = '@semapps/activitypub';
 const VERSION = SEMAPPS_VERSION;
 const RELATIVE_PATH = 'services/activitypub/subservices/inbox.js';
 const MARKER = 'APDM_INBOUND_COMBINED_WRITE_V1';
+// Same canonical-body fingerprint as patch-semapps-activitypub-combined-local-write.js uses.
+const { FINGERPRINT_FN } = require('./patch-semapps-activitypub-combined-local-write');
 const ENV = 'APDM_INBOUND_COMBINED_WRITE';
 const LABEL = '[APDM inbound write]';
 
@@ -56,11 +58,14 @@ const SIDE_EFFECTS_AFTER = `                // ${MARKER}: let the synchronizer s
                         globalThis[apdmRegistryKey] = new Map();
                     const apdmExisting = globalThis[apdmRegistryKey].get(activity.id);
                     const apdmResource = objectIdToCurrent(activity);
-                    if (apdmExisting && Number.isInteger(apdmExisting.apdmInboundRefs)) {
+                    // The id is the sender's choice: only deliveries of this exact body share an entry.
+                    ${FINGERPRINT_FN}
+                    const apdmInboundFingerprint = apdmFingerprint(activity);
+                    if (apdmExisting && Number.isInteger(apdmExisting.apdmInboundRefs) && apdmExisting.fingerprint === apdmInboundFingerprint) {
                         apdmInboundEntry = apdmExisting;
                     }
                     else if (!apdmExisting && apdmResource && (apdmResource.id || apdmResource['@id']) === activity.id) {
-                        apdmInboundEntry = { resource: apdmResource, recipients: new Set(), delivered: new Set(), apdmInboundRefs: 0 };
+                        apdmInboundEntry = { resource: apdmResource, fingerprint: apdmInboundFingerprint, recipients: new Set(), delivered: new Set(), apdmInboundRefs: 0 };
                         globalThis[apdmRegistryKey].set(activity.id, apdmInboundEntry);
                     }
                     if (apdmInboundEntry) {

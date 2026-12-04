@@ -75,11 +75,15 @@ function patchContextActionSource(source, contract) {
 }
 
 function applyPatch() {
-  const results = ACTION_CONTRACTS.map(contract => {
+  // Check every file before writing any, so a drifted file never leaves the package half patched.
+  const planned = ACTION_CONTRACTS.map(contract => {
     const { file } = locatePinnedFile(EXPECTED_PACKAGE, contract.relativePath, { label: LABEL });
     const originalSource = fs.readFileSync(file, 'utf8');
     const result = patchContextActionSource(originalSource, contract);
     assertModuleSyntax(result.source, `${LABEL} ${contract.name}`);
+    return { contract, file, originalSource, result };
+  });
+  const results = planned.map(({ contract, file, originalSource, result }) => {
     writeIfChanged(file, originalSource, result.source);
     return { contract: contract.name, file, changed: result.changed };
   });

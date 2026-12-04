@@ -40,6 +40,102 @@ function fakeQueue(name = 'q') {
 }
 
 describe('startBullAgeRetention', () => {
+  function redisQueue({ completed = [], failed = [] } = {}) {
+    // Mirrors Bull 3: completed/failed are sorted sets scored by the time each job finished.
+    const sets = { completed: new Map(completed), failed: new Map(failed) };
+    const removed = [];
+    const ranges = [];
+    const key = status => `bull:q:${status}`;
+    return {
+      name: 'q',
+      removed,
+      ranges,
+      sets,
+      toKey: key,
+      async clean() {
+        throw new Error('Queue#clean must not be used on a real queue');
+      },
+      client: {
+        async zrangebyscore(setKey, min, max, word, offset, count) {
+          ranges.push({ setKey, min, max, word, offset, count });
+          const status = setKey.split(':').pop();
+          return [...sets[status].entries()]
+            .filter(([, finishedOn]) => finishedOn <= max)
+            .sort((a, b) => a[1] - b[1])
+            .slice(offset, offset + count)
+            .map(([id]) => id);
+        },
+        async zrem(setKey, id) {
+          sets[setKey.split(':').pop()].delete(id);
+        }
+      },
+      async getJob(id) {
+        const status = sets.completed.has(id) ? 'completed' : sets.failed.has(id) ? 'failed' : null;
+        if (!status) return null;
+        return {
+          async remove() {
+            sets[status].delete(id);
+            removed.push(id);
+          }
+        };
+      }
+    };
+  }
+
+  test('on a real queue it removes only jobs that finished before the grace period, oldest first, in bounded batches', async () => {
+    const completed = [];
+    for (let i = 0; i < 25; i += 1) completed.push([`c${i}`, 1000 + i]); // finished at 1000..1024
+    const queue = redisQueue({ completed, failed: [['f-old', 10], ['f-new', 5000]] });
+    const timers = fakeTimers();
+    const retention = startBullAgeRetention({
+      getQueue: () => queue,
+      completedGraceMs: 4000, // cutoff 6000 - 4000 = 2000: every completed job is old enough
+      failedGraceMs: 2000, // cutoff 4000: only f-old
+      limit: 10,
+      maxBatches: 2,
+      now: () => 6000,
+      ...timers
+    });
+    // Two batches of 10 per pass: 20 removed, 5 left for the next pass.
+    await expect(retention.runOnce()).resolves.toEqual({ completed: 20, failed: 1 });
+    expect(queue.removed.slice(0, 3)).toEqual(['c0', 'c1', 'c2']);
+    expect(queue.sets.completed.size).toBe(5);
+    expect(queue.sets.failed.has('f-new')).toBe(true);
+    expect(queue.ranges[0]).toEqual({ setKey: 'bull:q:completed', min: '-inf', max: 2000, word: 'LIMIT', offset: 0, count: 10 });
+    await expect(retention.runOnce()).resolves.toEqual({ completed: 5, failed: 0 });
+    expect(queue.sets.completed.size).toBe(0);
+    retention.stop();
+  });
+
+  test('on a real queue a job finished inside the grace period is kept', async () => {
+    const queue = redisQueue({ completed: [['recent', 5500]] });
+    const retention = startBullAgeRetention({
+      getQueue: () => queue,
+      completedGraceMs: 1000,
+      failedGraceMs: 1000,
+      now: () => 6000,
+      ...fakeTimers()
+    });
+    await expect(retention.runOnce()).resolves.toEqual({ completed: 0, failed: 0 });
+    expect(queue.sets.completed.has('recent')).toBe(true);
+    retention.stop();
+  });
+
+  test('on a real queue an id whose job hash is already gone is dropped from the set', async () => {
+    const queue = redisQueue({ completed: [['ghost', 1]] });
+    queue.getJob = async () => null;
+    const retention = startBullAgeRetention({
+      getQueue: () => queue,
+      completedGraceMs: 1000,
+      failedGraceMs: 1000,
+      now: () => 6000,
+      ...fakeTimers()
+    });
+    await expect(retention.runOnce()).resolves.toEqual({ completed: 1, failed: 0 });
+    expect(queue.sets.completed.size).toBe(0);
+    retention.stop();
+  });
+
   test('cleans completed and failed jobs older than their grace periods', async () => {
     const queue = fakeQueue();
     const timers = fakeTimers();

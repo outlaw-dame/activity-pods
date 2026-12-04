@@ -9,11 +9,21 @@
  *
  * Use this for queues whose finished jobs must stay for a known time, such as
  * the Delivery Plan handoff queue, whose completed jobs deduplicate reconciler
- * re-enqueues by jobId. It calls Queue#clean(grace, status, limit) on a timer.
+ * re-enqueues by jobId.
+ *
+ * Bull 3's own Queue#clean is not used on a real queue: its Lua script reads the
+ * whole completed/failed set on every call and blocks Redis for as long as the
+ * set is large. Bull keeps those sets as sorted sets scored by the time each job
+ * finished, so each pass instead reads at most `limit` ids that finished before
+ * the grace period (ZRANGEBYSCORE ... LIMIT) and removes them with Job#remove,
+ * repeating until nothing older is left or `maxBatches` is reached. Jobs are kept
+ * at least `grace` after they finished. A queue without a Redis client (tests,
+ * fakes) falls back to Queue#clean.
  */
 
 const DEFAULT_INTERVAL_MS = 10 * 60 * 1000;
 const DEFAULT_LIMIT = 1000;
+const DEFAULT_MAX_BATCHES = 20;
 
 function assertPositiveInteger(value, name) {
   if (!Number.isSafeInteger(value) || value <= 0) {
@@ -28,7 +38,9 @@ function assertPositiveInteger(value, name) {
  * @param {number} options.completedGraceMs keep completed jobs at least this long
  * @param {number} options.failedGraceMs keep failed jobs at least this long
  * @param {number} [options.intervalMs] how often to clean
- * @param {number} [options.limit] max jobs removed per status per pass
+ * @param {number} [options.limit] max jobs removed per status per batch
+ * @param {number} [options.maxBatches] max batches per status per pass
+ * @param {() => number} [options.now] for tests
  * @param {object} [options.logger]
  * @param {Function} [options.setIntervalImpl] for tests
  * @param {Function} [options.clearIntervalImpl] for tests
@@ -39,6 +51,8 @@ function startBullAgeRetention({
   failedGraceMs,
   intervalMs = DEFAULT_INTERVAL_MS,
   limit = DEFAULT_LIMIT,
+  maxBatches = DEFAULT_MAX_BATCHES,
+  now = Date.now,
   logger,
   setIntervalImpl = setInterval,
   clearIntervalImpl = clearInterval
@@ -48,6 +62,23 @@ function startBullAgeRetention({
   assertPositiveInteger(failedGraceMs, 'failedGraceMs');
   assertPositiveInteger(intervalMs, 'intervalMs');
   assertPositiveInteger(limit, 'limit');
+  assertPositiveInteger(maxBatches, 'maxBatches');
+
+  async function removeFinishedBefore(queue, status, cutoff) {
+    let removed = 0;
+    for (let batch = 0; batch < maxBatches; batch += 1) {
+      const ids = await queue.client.zrangebyscore(queue.toKey(status), '-inf', cutoff, 'LIMIT', 0, limit);
+      if (!Array.isArray(ids) || ids.length === 0) break;
+      for (const id of ids) {
+        const job = await queue.getJob(id);
+        if (job) await job.remove();
+        else await queue.client.zrem(queue.toKey(status), id);
+        removed += 1;
+      }
+      if (ids.length < limit) break;
+    }
+    return removed;
+  }
 
   let running = false;
   let stopped = false;
@@ -63,8 +94,12 @@ function startBullAgeRetention({
         ['failed', failedGraceMs]
       ]) {
         try {
-          const jobs = await queue.clean(grace, status, limit);
-          removed[status] = Array.isArray(jobs) ? jobs.length : 0;
+          if (queue.client && typeof queue.client.zrangebyscore === 'function' && typeof queue.toKey === 'function') {
+            removed[status] = await removeFinishedBefore(queue, status, now() - grace);
+          } else {
+            const jobs = await queue.clean(grace, status, limit);
+            removed[status] = Array.isArray(jobs) ? jobs.length : 0;
+          }
         } catch (error) {
           if (logger)
             logger.warn('Bull age retention pass failed', { queue: queue.name, status, error: error.message });
@@ -92,4 +127,4 @@ function startBullAgeRetention({
   };
 }
 
-module.exports = { startBullAgeRetention, DEFAULT_INTERVAL_MS, DEFAULT_LIMIT };
+module.exports = { startBullAgeRetention, DEFAULT_INTERVAL_MS, DEFAULT_LIMIT, DEFAULT_MAX_BATCHES };

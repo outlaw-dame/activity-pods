@@ -191,11 +191,15 @@ const TARGETS = [
 ];
 
 function applyPatch() {
-  const results = TARGETS.map(([artifact, patcher]) => {
+  // Check every file before writing any, so a drifted file never leaves the package half patched.
+  const planned = TARGETS.map(([artifact, patcher]) => {
     const { file } = locatePinnedFile(EXPECTED_PACKAGE, artifact.relativePath, { label: LABEL });
     const original = fs.readFileSync(file, 'utf8');
     const result = patcher(original);
     assertModuleSyntax(result.source, `${LABEL} ${artifact.name}`);
+    return { artifact, file, original, result };
+  });
+  const results = planned.map(({ artifact, file, original, result }) => {
     writeIfChanged(file, original, result.source);
     return { name: artifact.name, file, changed: result.changed };
   });

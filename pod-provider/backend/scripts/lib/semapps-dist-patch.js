@@ -80,9 +80,18 @@ function assertModuleSyntax(source, label = '[SemApps patch]') {
   }
 }
 
+// Write through a temporary file in the same directory and rename it into place, so a crash or a full
+// disk never leaves a truncated module behind.
 function writeIfChanged(file, original, patched) {
   if (patched === original) return false;
-  fs.writeFileSync(file, patched, 'utf8');
+  const temporary = path.join(path.dirname(file), `.${path.basename(file)}.${process.pid}.apdm-patch.tmp`);
+  try {
+    fs.writeFileSync(temporary, patched, { encoding: 'utf8', mode: fs.statSync(file).mode });
+    fs.renameSync(temporary, file);
+  } catch (error) {
+    fs.rmSync(temporary, { force: true });
+    throw error;
+  }
   return true;
 }
 

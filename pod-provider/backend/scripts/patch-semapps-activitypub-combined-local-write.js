@@ -41,6 +41,9 @@ const OUTBOX_PATH = 'services/activitypub/subservices/outbox.js';
 const MARKER = 'APDM_COMBINED_LOCAL_WRITE_V2';
 const ENV = 'APDM_COMBINED_LOCAL_WRITE';
 const MERGE_MARKER = 'APDM_MERGED_LOCAL_DELIVERY_V1';
+// Canonical JSON of an activity without its top-level capability. A merged-delivery entry is keyed by the
+// activity id, which a remote sender controls, so every user of an entry must present the same body.
+const FINGERPRINT_FN = "const apdmFingerprint = apdmValue => { const apdmNorm = v => (Array.isArray(v) ? v.map(apdmNorm) : v && typeof v === 'object' ? Object.keys(v).sort().reduce((o, k) => { o[k] = apdmNorm(v[k]); return o; }, {}) : v); const { capability: _apdmFpCapability, ...apdmFpRest } = apdmValue || {}; return JSON.stringify(apdmNorm(JSON.parse(JSON.stringify(apdmFpRest)))); };";
 const MERGE_ENV = 'APDM_MERGE_LOCAL_DELIVERY';
 const MERGE_REGISTRY_SYMBOL_KEY = 'semapps-atproto.apdm.merged-local-delivery';
 const LABEL = '[APDM combined write]';
@@ -189,7 +192,9 @@ const MERGE_EDITS = [
                 if (apdmMergeResource &&
                     (apdmMergeResource.id || apdmMergeResource['@id']) === activityToPost.id &&
                     !globalThis[apdmMergeRegistryKey].has(activityToPost.id)) {
-                    apdmMergeEntry = { resource: apdmMergeResource, recipients: new Set(recipients), delivered: new Set() };
+                    // Only a delivery of this exact activity body may use the entry (see the synchronizer).
+                    ${FINGERPRINT_FN}
+                    apdmMergeEntry = { resource: apdmMergeResource, fingerprint: apdmFingerprint(activityToPost), recipients: new Set(recipients), delivered: new Set() };
                     globalThis[apdmMergeRegistryKey].set(activityToPost.id, apdmMergeEntry);
                 }
             }
@@ -233,11 +238,14 @@ const MERGE_EDITS = [
                 const { capability: _apdmMergeCapability, ...apdmMergeActivity } = activityToPost;
                 const apdmMergeResource = objectIdToCurrent(apdmMergeActivity);
                 const apdmMergeExisting = globalThis[apdmMergeRegistryKey].get(activityToPost.id);
-                if (apdmMergeExisting && Number.isInteger(apdmMergeExisting.apdmLocalRefs)) {
+                // Only jobs of this exact activity body share an entry; anything else delivers on its own.
+                ${FINGERPRINT_FN}
+                const apdmMergeFingerprint = apdmFingerprint(activityToPost);
+                if (apdmMergeExisting && Number.isInteger(apdmMergeExisting.apdmLocalRefs) && apdmMergeExisting.fingerprint === apdmMergeFingerprint) {
                     apdmMergeEntry = apdmMergeExisting;
                 }
                 else if (!apdmMergeExisting && apdmMergeResource && (apdmMergeResource.id || apdmMergeResource['@id']) === activityToPost.id) {
-                    apdmMergeEntry = { resource: apdmMergeResource, recipients: new Set(), delivered: new Set(), apdmLocalRefs: 0 };
+                    apdmMergeEntry = { resource: apdmMergeResource, fingerprint: apdmMergeFingerprint, recipients: new Set(), delivered: new Set(), apdmLocalRefs: 0 };
                     globalThis[apdmMergeRegistryKey].set(activityToPost.id, apdmMergeEntry);
                 }
                 if (apdmMergeEntry) {
@@ -309,7 +317,13 @@ const SYNC_AFTER = `                        if (!this.isLocal(resourceUri, recip
                                         const apdmPending = process.env.${MERGE_ENV} !== 'false' && apdmMergeRegistry instanceof Map
                                             ? apdmMergeRegistry.get(activity.id)
                                             : undefined;
-                                        if (apdmPending && apdmPending.recipients.has(recipientUri) && !apdmPending.delivered.has(recipientUri)) {
+                                        // The entry is keyed by an id the sender chooses, so use it only for this exact activity body.
+                                        ${FINGERPRINT_FN}
+                                        if (apdmPending &&
+                                            typeof apdmPending.fingerprint === 'string' &&
+                                            apdmPending.fingerprint === apdmFingerprint(activity) &&
+                                            apdmPending.recipients.has(recipientUri) &&
+                                            !apdmPending.delivered.has(recipientUri)) {
                                             const apdmInboxUri = await ctx.call('activitypub.actor.getCollectionUri', { actorUri: recipientUri, predicate: 'inbox', webId: 'system' }, { meta: { dataset: apdmDataset } });
                                             const apdmActivitiesContainerUri = await ctx.call('activitypub.activity.getContainerUri', { webId: recipientUri }, { meta: { dataset: apdmDataset } });
                                             if (apdmInboxUri && apdmActivitiesContainerUri) {
@@ -497,6 +511,7 @@ function applyPatch() {
 if (require.main === module) applyPatch();
 module.exports = {
   MERGE_MARKER,
+  FINGERPRINT_FN,
   MERGE_ENV,
   MERGE_EDITS,
   MERGE_REGISTRY_SYMBOL_KEY,

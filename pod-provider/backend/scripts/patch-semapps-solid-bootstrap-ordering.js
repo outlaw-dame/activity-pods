@@ -4,7 +4,7 @@
 // there; SemApps `next` fixes them in ee62c974/df78b4a8, so drop this script when moving to 1.4).
 // No alternate account bootstrap, event emission, storage writer or synthetic resource.
 const fs = require('fs');
-const { SEMAPPS_VERSION, assertModuleSyntax, locatePinnedFile } = require('./lib/semapps-dist-patch');
+const { SEMAPPS_VERSION, assertModuleSyntax, locatePinnedFile, writeIfChanged } = require('./lib/semapps-dist-patch');
 
 const PACKAGE = '@semapps/solid';
 const VERSION = SEMAPPS_VERSION;
@@ -45,7 +45,7 @@ function applyPatch() {
   const original = fs.readFileSync(file, 'utf8');
   const result = patchTypeIndexes(original);
   assertModuleSyntax(result.source, '[Solid bootstrap]');
-  if (result.changed) fs.writeFileSync(file, result.source, 'utf8');
+  writeIfChanged(file, original, result.source);
   process.stdout.write(`[Solid bootstrap] ${result.changed ? 'patched' : 'verified'} pinned type-index dependency barrier\n`);
   return result;
 }

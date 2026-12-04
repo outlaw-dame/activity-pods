@@ -164,6 +164,31 @@ describe('combined inbound write (SemApps 1.3.6)', () => {
     }
   });
 
+  test('a delivery that reuses the id with another body never joins the entry', async () => {
+    // The sender chooses the activity id: a second sender can reuse it while the first delivery is in flight.
+    const ALICE = 'https://pod.example/alice';
+    const ALICE_INBOX = 'https://pod.example/alice/inbox';
+    const { broker, calls } = await startBroker({ merge: true, owners: { [INBOX]: BOB, [ALICE_INBOX]: ALICE } });
+    const forged = { ...ACTIVITY, object: { ...ACTIVITY.object, content: 'forged copy' } };
+    try {
+      await Promise.all([
+        post(broker),
+        broker.call(
+          'activitypub.inbox.post',
+          { collectionUri: ALICE_INBOX, ...forged },
+          { meta: { webId: REMOTE_ACTOR, skipSignatureValidation: true } }
+        )
+      ]);
+      const aliceProcess = calls.find(([name, recipient]) => name === 'processInbox' && recipient === ALICE);
+      expect(aliceProcess[2] === null || !aliceProcess[2].includes(ALICE)).toBe(true);
+      const aliceStore = calls.find(([name, params]) => name === 'storeAndLink' && params.webId === ALICE);
+      expect(aliceStore[1].resource.object.content).toBe('forged copy');
+      expect(globalThis[REGISTRY].has(ACTIVITY.id)).toBe(false);
+    } finally {
+      await broker.stop();
+    }
+  });
+
   test('an entry registered by a local post is left alone', async () => {
     const local = { resource: ACTIVITY, recipients: new Set(), delivered: new Set() };
     globalThis[REGISTRY] = new Map([[ACTIVITY.id, local]]);

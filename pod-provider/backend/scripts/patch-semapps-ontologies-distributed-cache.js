@@ -120,19 +120,23 @@ function verifyUncachedActionSource(source, contract) {
 }
 
 function applyPatch() {
-  const results = ACTION_CONTRACTS.map(contract => {
-    const file = locateActionSource(contract);
-    const originalSource = fs.readFileSync(file, 'utf8');
-    const result = patchOntologyActionSource(originalSource, contract);
-    assertModuleSyntax(result.source, `${LABEL} ${contract.name}`);
-    writeIfChanged(file, originalSource, result.source);
-    return { contract: contract.name, file, changed: result.changed };
-  });
-
+  // Check every file (including the uncached actions) before writing any, so drift never leaves the
+  // package half patched.
   for (const contract of UNCACHED_ACTION_CONTRACTS) {
     const file = locateActionSource(contract);
     verifyUncachedActionSource(fs.readFileSync(file, 'utf8'), contract);
   }
+  const planned = ACTION_CONTRACTS.map(contract => {
+    const file = locateActionSource(contract);
+    const originalSource = fs.readFileSync(file, 'utf8');
+    const result = patchOntologyActionSource(originalSource, contract);
+    assertModuleSyntax(result.source, `${LABEL} ${contract.name}`);
+    return { contract, file, originalSource, result };
+  });
+  const results = planned.map(({ contract, file, originalSource, result }) => {
+    writeIfChanged(file, originalSource, result.source);
+    return { contract: contract.name, file, changed: result.changed };
+  });
 
   const changed = results.filter(result => result.changed).length;
   process.stdout.write(

@@ -86,7 +86,7 @@ shared variable `DEPLOY_SECRETS_CREATED_POD`, so sealing a secret later is safe.
 If you set and seal one of these secrets yourself before the first deploy, add
 its name to `DEPLOY_SECRETS_CREATED_POD` too. This workflow owns `SIDECAR_TOKEN`, `ACTIVITYPODS_TOKEN`,
 `SIGNING_API_TOKEN`, `SEMAPPS_COOKIE_SECRET`, `OAUTH_SESSION_SECRET`,
-`OAUTH_REFRESH_TOKEN_ENC_KEY_HEX`, `ATPROTO_MIGRATION_SECRET_ENC_KEY_HEX`,
+`OAUTH_REFRESH_TOKEN_ENC_KEY_HEX`, `ATPROTO_MIGRATION_SECRET_ENC_KEY_HEX`, `ATPROTO_SYNC_SECRET_KEY`,
 `SEMAPPS_LOG_HMAC_KEY` and `POD_MEDIA_BINDING_SECRET`. The backend refuses to start
 unless `SEMAPPS_COOKIE_SECRET` holds at least 32 characters, so an existing
 empty one must be filled in (`openssl rand -base64 48`) before the deploy;
@@ -107,11 +107,26 @@ Startup checks, on by default with no off switch:
 - With `NODE_ENV=production` the backend refuses to start unless
   `ACTIVITYPODS_TOKEN` itself is set and at least 32 bytes (the PLC builder
   and account provisioning read only that variable).
-- Before rotating `ACTIVITYPODS_TOKEN`, make sure `OAUTH_SESSION_SECRET` and
-  `ATPROTO_SYNC_SECRET_KEY` are set to their own values. When either is unset
-  the backend falls back to `ACTIVITYPODS_TOKEN`, so rotating it would also
-  sign everyone out of OAuth sessions and change the key the ATProto sync
-  settings are encrypted with.
+- Before rotating `ACTIVITYPODS_TOKEN`, make sure `OAUTH_SESSION_SECRET` has
+  its own value. While it is unset, the backend falls back to
+  `ACTIVITYPODS_TOKEN`, so rotating it would also sign everyone out of OAuth
+  sessions.
+- `ATPROTO_SYNC_SECRET_KEY` encrypts the external ATProto passwords users
+  store for list sync. It has no fallback any more: production refuses to
+  start unless it holds its own value of at least 32 bytes that is not one of
+  the internal tokens. Outside production an unset key is random per process,
+  so stored passwords need re-entering after a restart. The service needs
+  `ATPROTO_SYNC_SECRET_KEY=${{shared.ATPROTO_SYNC_SECRET_KEY}}` in its
+  variables.
+- Moving off the old key, once: until now the key was `ATPROTO_SYNC_SECRET_KEY`
+  if set, else `ACTIVITYPODS_TOKEN`, else a built-in development value. Put
+  whichever was in effect in `ATPROTO_SYNC_SECRET_KEY_PREVIOUS` (on Railway
+  `${{shared.ACTIVITYPODS_TOKEN}}`; for the built-in value write
+  `legacy-built-in-default`; several can be listed, comma-separated). About 30
+  seconds after start the backend re-encrypts every stored password that only
+  opens with a previous key and logs the counts. When it logs that
+  `ATPROTO_SYNC_SECRET_KEY_PREVIOUS` can be removed, remove it. Passwords used
+  before that are re-encrypted on use as well.
 - There is no built-in token. Outside production, a backend without one
   starts, but its internal signing API refuses every request.
 

@@ -201,7 +201,15 @@ describe('validateAppConsent', () => {
 
   test('KNOWN_CONSENT_SCOPES contains expected values', () => {
     expect([...KNOWN_CONSENT_SCOPES].sort()).toEqual(
-      ['app:overrides', 'read:moderation', 'read:trust', 'write:moderation', 'write:trust'].sort()
+      [
+        'app:overrides',
+        'read:moderation',
+        'read:trust',
+        'write:blocks',
+        'write:moderation',
+        'write:mutes',
+        'write:trust'
+      ].sort()
     );
   });
 

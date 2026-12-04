@@ -2,12 +2,16 @@
 
 const CURRENT_SCHEMA_VERSION = 1;
 
+// write:blocks and write:mutes (lib/app-block-permissions.js) are separate from write:moderation, which never
+// federates a block: an app's block is real on every protocol only with write:blocks.
 const KNOWN_CONSENT_SCOPES = new Set([
   'read:moderation',
   'write:moderation',
   'app:overrides',
   'read:trust',
-  'write:trust'
+  'write:trust',
+  'write:blocks',
+  'write:mutes'
 ]);
 const TRUST_SOURCE_TYPES = new Set([
   'relay',

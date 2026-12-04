@@ -160,6 +160,12 @@ module.exports = {
       create_wac_group: 'Créer et gérer des groupes de permissions',
       create_collection: 'Créer et gérer des collections',
       update_webid: 'Modifier mon identité (WebId)',
+      write_blocks: 'Bloquer et débloquer des comptes pour moi, sur tous les réseaux',
+      write_blocks_help:
+        "Un blocage agit comme si je l'avais fait dans les paramètres : il est envoyé sur ActivityPub et Bluesky, met fin aux abonnements dans les deux sens et reste actif jusqu'à ce qu'il soit retiré. L'application peut aussi retirer n'importe lequel de mes blocages.",
+      write_mutes: 'Masquer et ne plus masquer des comptes pour moi, sur tous les réseaux',
+      write_mutes_help:
+        "Un masquage agit comme si je l'avais fait dans les paramètres : il reste sur mon Pod et s'applique dans toutes les applications. Le compte masqué n'est pas prévenu. L'application peut aussi retirer n'importe lequel de mes masquages.",
       unknown: 'Permission inconnue "%{key}"'
     },
     card: {
@@ -252,7 +258,8 @@ module.exports = {
         "Vous ne pouvez pas ajouter d'adresses car votre hébergeur n'a pas configuré d'access token pour MapBox"
     },
     message: {
-      authorization_verification_failed: "Impossible de vérifier l’autorisation du fournisseur ou d’ouvrir l’application en toute sécurité. Vérifiez la session du Pod et l’adresse de retour de l’application.",
+      authorization_verification_failed:
+        'Impossible de vérifier l’autorisation du fournisseur ou d’ouvrir l’application en toute sécurité. Vérifiez la session du Pod et l’adresse de retour de l’application.',
       copied_to_clipboard: 'Copié !',
       creating_invite_link: 'Créer...',
       loading_invite_link: 'Chargement en cours...',

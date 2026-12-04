@@ -11,6 +11,12 @@ const { prepareForContainer, prepareAppConsent } = require('../../lib/user-setti
 const { normalizeHashtag } = require('../../utils/hashtags');
 const { isEnabled: isBlockEnforcementEnabled } = require('../../lib/block-enforcement');
 const {
+  WRITE_BLOCKS,
+  WRITE_MUTES,
+  isOwnerGrantedScope,
+  scopesFromSpecialRights
+} = require('../../lib/app-block-permissions');
+const {
   ATPROTO_LIST_PROTOCOL,
   entryDid: atprotoEntryDid,
   isAtprotoListProtocol,
@@ -36,7 +42,8 @@ const IMMUTABLE_FIELDS_BY_CONTAINER = {
   blocks: ['subjectCanonicalId', 'subjectProtocol', 'subjectActorUri', 'subjectDid', 'enforcement']
 };
 
-// enforcement of a blocks entry made by an app (delegated write:moderation): recorded in Settings only, on either
+// enforcement of a blocks entry made by an app with write:moderation only (no write:blocks, see
+// lib/app-block-permissions.js): recorded in Settings only, on either
 // protocol: no ActivityPub Block sent and no follow severed, no ATProto block or listblock record written (nor
 // deleted when the entry goes), no linked account blocked. See createAppModerationBlock.
 const BLOCK_ENFORCEMENT_SETTINGS_ONLY = 'settings-only';
@@ -349,8 +356,10 @@ module.exports = {
           'DELETE /apps/moderation/trust-sources': 'user-settings-api.removeAppTrustSource',
           'GET /apps/moderation/blocks': 'user-settings-api.listAppModerationBlocks',
           'POST /apps/moderation/blocks': 'user-settings-api.createAppModerationBlock',
+          'DELETE /apps/moderation/blocks': 'user-settings-api.removeAppModerationBlock',
           'GET /apps/moderation/mutes': 'user-settings-api.listAppModerationMutes',
           'POST /apps/moderation/mutes': 'user-settings-api.createAppModerationMute',
+          'DELETE /apps/moderation/mutes': 'user-settings-api.removeAppModerationMute',
           'GET /apps/moderation/filters': 'user-settings-api.listAppModerationFilters',
           'POST /apps/moderation/filters': 'user-settings-api.createAppModerationFilter',
           'PUT /apps/moderation/filters': 'user-settings-api.updateAppModerationFilter',
@@ -1957,45 +1966,8 @@ module.exports = {
     async remove(ctx) {
       const webId = this.requireWebId(ctx);
       const resourceUri = ctx.params.resourceUri || ctx.meta.$query?.resourceUri;
-
-      if (!resourceUri) throw new MoleculerError('resourceUri is required', 400);
-
-      // Ownership guard: resource must live inside the caller's data container
-      if (!resourceUri.startsWith(this.dataContainer(webId))) {
-        throw new MoleculerError('Forbidden', 403);
-      }
-
-      const existing = await ctx.call('ldp.resource.get', {
-        resourceUri,
-        webId,
-        accept: JSON_LD,
-        jsonContext: CONTEXT
-      });
-      const container = this.containerForResource(existing);
-      const { delegatedContainer } = ctx.params;
-      this.assertDelegatedTarget(existing, container, delegatedContainer);
-      if (container === 'trust-sources' && this.isProviderActor(webId) && this.isDefaultBlueskyTrustSource(existing)) {
-        throw new MoleculerError(
-          'The default Bluesky moderation trust source is immutable and cannot be removed',
-          403,
-          'TRUST_SOURCE_IMMUTABLE'
-        );
-      }
-
-      const dataset = getDatasetFromUri(webId);
-      await ctx.call('ldp.resource.delete', { resourceUri, webId }, { meta: { dataset } });
-
-      // ActivityPub Undo, ATProto record delete, block-list unsubscribe: after the answer, in order per subject.
-      // An app's removal (only ever of an entry an app made, settings-only: see assertDelegatedTarget) sends
-      // nothing on either protocol: no Undo, no ATProto block or listblock record deleted.
-      if (container === 'blocks' && delegatedContainer === undefined) {
-        this.scheduleBlockSync(ctx, webId, existing, 'unblock');
-      }
-      if (container === 'trust-sources' && this.isAtprotoLabelerSource(existing)) {
-        await this.pushLabelersToPreferences(ctx, webId);
-      }
-
-      return { deleted: true };
+      // delegatedContainer comes from the request too: it can only narrow what is removed (assertDelegatedTarget).
+      return this.removeSettingsEntry(ctx, webId, resourceUri, { delegatedContainer: ctx.params.delegatedContainer });
     },
 
     async preview(ctx) {
@@ -2201,20 +2173,31 @@ module.exports = {
     },
 
     async listAppModerationBlocks(ctx) {
-      const delegated = await this.requireDelegatedModerationAccess(ctx, 'read:moderation');
+      // write:blocks may remove any block, so it reads the list it acts on.
+      const delegated = await this.requireDelegatedModerationAccess(ctx, ['read:moderation', WRITE_BLOCKS]);
       return { data: await this.listByContainer(ctx, delegated.ownerWebId, 'blocks') };
     },
 
     async createAppModerationBlock(ctx) {
-      const delegated = await this.requireDelegatedModerationAccess(ctx, 'write:moderation');
+      const delegated = await this.requireDelegatedModerationAccess(ctx, [WRITE_BLOCKS, 'write:moderation'], {
+        want: [WRITE_BLOCKS]
+      });
 
       // write:moderation lets an app keep the owner's moderation lists. Federating a Block and severing follows, or
       // writing an ATProto block record (public in the owner's repo), acts on the owner's social graph and tells
-      // the other side: no scope grants that today, so a block an app adds (delegated access) is recorded in
-      // Settings only, on either protocol. The owner's own session is unchanged.
-      const data = delegated.clientId
-        ? { ...(ctx.params.data || {}), enforcement: BLOCK_ENFORCEMENT_SETTINGS_ONLY }
-        : ctx.params.data || {};
+      // the other side: only write:blocks grants that. With it, an app's block is the owner's own block, on every
+      // protocol, as if made in Settings. With write:moderation alone, a block an app adds is recorded in Settings
+      // only, on either protocol. The owner's own session is unchanged.
+      let data = ctx.params.data || {};
+      if (delegated.clientId) {
+        data = { ...data };
+        if (this.delegatedHoldsPermission(delegated, WRITE_BLOCKS)) {
+          // The request does not choose the block's reach: never settings-only.
+          delete data.enforcement;
+        } else {
+          data.enforcement = BLOCK_ENFORCEMENT_SETTINGS_ONLY;
+        }
+      }
       return ctx.call(
         'user-settings-api.create',
         {
@@ -2229,13 +2212,29 @@ module.exports = {
       );
     },
 
+    /**
+     * Remove a block: write:blocks only. Any block, the owner's or an app's, with the owner's own effect: the
+     * ActivityPub Undo, the ATProto block or listblock record deleted, the linked account's block removed too.
+     * write:moderation never removes a block.
+     */
+    async removeAppModerationBlock(ctx) {
+      const delegated = await this.requireDelegatedModerationAccess(ctx, WRITE_BLOCKS);
+      return this.removeSettingsEntry(
+        ctx,
+        delegated.ownerWebId,
+        ctx.params.resourceUri || ctx.meta?.$query?.resourceUri,
+        { delegatedContainer: 'blocks', anyBlock: true }
+      );
+    },
+
     async listAppModerationMutes(ctx) {
-      const delegated = await this.requireDelegatedModerationAccess(ctx, 'read:moderation');
+      const delegated = await this.requireDelegatedModerationAccess(ctx, ['read:moderation', WRITE_MUTES]);
       return { data: await this.listByContainer(ctx, delegated.ownerWebId, 'mutes') };
     },
 
+    /** A mute an app adds is the Settings mute itself (private, on the Pod, both protocols), with either scope. */
     async createAppModerationMute(ctx) {
-      const delegated = await this.requireDelegatedModerationAccess(ctx, 'write:moderation');
+      const delegated = await this.requireDelegatedModerationAccess(ctx, [WRITE_MUTES, 'write:moderation']);
 
       return ctx.call(
         'user-settings-api.create',
@@ -2248,6 +2247,17 @@ module.exports = {
             webId: delegated.ownerWebId
           }
         }
+      );
+    },
+
+    /** Remove a mute, the owner's or an app's: write:mutes only. */
+    async removeAppModerationMute(ctx) {
+      const delegated = await this.requireDelegatedModerationAccess(ctx, WRITE_MUTES);
+      return this.removeSettingsEntry(
+        ctx,
+        delegated.ownerWebId,
+        ctx.params.resourceUri || ctx.meta?.$query?.resourceUri,
+        { delegatedContainer: 'mutes' }
       );
     },
 
@@ -2404,6 +2414,55 @@ module.exports = {
 
   methods: {
     /**
+     * Remove a Settings entry of the owner (webId), with its effect on each protocol (removeSettingsEntry's
+     * callers: the owner's remove action, and the app endpoints).
+     *  - delegatedContainer: the app endpoint's kind of entry (see assertDelegatedTarget);
+     *  - anyBlock: set by the server only, never from a request: the app holds write:blocks, so it may remove any
+     *    block, and the removal undoes it on its protocol (Undo, record delete, list unsubscribe) as in Settings.
+     */
+    async removeSettingsEntry(ctx, webId, resourceUri, { delegatedContainer, anyBlock = false } = {}) {
+      if (!resourceUri) throw new MoleculerError('resourceUri is required', 400);
+
+      // Ownership guard: resource must live inside the caller's data container
+      if (!resourceUri.startsWith(this.dataContainer(webId))) {
+        throw new MoleculerError('Forbidden', 403);
+      }
+
+      const existing = await ctx.call('ldp.resource.get', {
+        resourceUri,
+        webId,
+        accept: JSON_LD,
+        jsonContext: CONTEXT
+      });
+      const container = this.containerForResource(existing);
+      this.assertDelegatedTarget(existing, container, delegatedContainer, { anyBlock });
+      if (container === 'trust-sources' && this.isProviderActor(webId) && this.isDefaultBlueskyTrustSource(existing)) {
+        throw new MoleculerError(
+          'The default Bluesky moderation trust source is immutable and cannot be removed',
+          403,
+          'TRUST_SOURCE_IMMUTABLE'
+        );
+      }
+
+      const dataset = getDatasetFromUri(webId);
+      await ctx.call('ldp.resource.delete', { resourceUri, webId }, { meta: { dataset } });
+
+      // ActivityPub Undo, ATProto record delete, block-list unsubscribe: after the answer, in order per subject.
+      // A removal narrowed to an app's kind of entry (delegatedContainer) without anyBlock is only ever of a
+      // settings-only entry (assertDelegatedTarget) and sends nothing on either protocol: no Undo, no ATProto block
+      // or listblock record deleted. With write:blocks (anyBlock) it is the owner's own removal. A settings-only
+      // entry sends nothing either way (shouldSyncBlockEntry).
+      if (container === 'blocks' && (delegatedContainer === undefined || anyBlock)) {
+        this.scheduleBlockSync(ctx, webId, existing, 'unblock');
+      }
+      if (container === 'trust-sources' && this.isAtprotoLabelerSource(existing)) {
+        await this.pushLabelersToPreferences(ctx, webId);
+      }
+
+      return { deleted: true };
+    },
+
+    /**
      * A block added to (removed from) the dashboard "blocks" list takes effect on its protocol:
      *  - an ActivityPub subject: the Block (its Undo) goes out through the owner's outbox
      *    (activitypub.block-enforcement);
@@ -2413,7 +2472,8 @@ module.exports = {
      *    made (subscribeBlockListEntry, its refusal is the API's answer) and deleted here when it is removed.
      * When the subject has a verifiably linked account on the other protocol (both sides name each other), the
      * block applies to that account too: its Settings entry is added (removed) and its protocol's block sent.
-     * Entries an app made (enforcement "settings-only") are left as they are, on either protocol.
+     * Entries an app made with write:moderation alone (enforcement "settings-only") are left as they are, on either
+     * protocol. An app's block made with write:blocks is not settings-only: it takes effect like the owner's.
      *
      * Off the request path: resolving a handle or reading the actor document can take seconds, so the entry is
      * stored and answered at once and the sync runs after it, logged. Syncs for the same owner and subject run
@@ -2448,7 +2508,7 @@ module.exports = {
       return protocolFamily(entry?.subjectProtocol);
     },
 
-    /** Does this entry act on its protocol (a Block, a record, a subscription)? Not when an app made it. */
+    /** Does this entry act on its protocol (a Block, a record, a subscription)? Not when it is settings-only. */
     shouldSyncBlockEntry(entry) {
       const subjectCanonicalId = typeof entry?.subjectCanonicalId === 'string' ? entry.subjectCanonicalId.trim() : '';
       return Boolean(subjectCanonicalId) && Boolean(this.blockEntryFamily(entry)) && !this.isSettingsOnlyBlock(entry);
@@ -2585,16 +2645,16 @@ module.exports = {
      * The app-facing endpoints (/apps/moderation/...) change one kind of entry each, and say which with
      * delegatedContainer: the resource must be of that kind, so that a filters endpoint cannot remove or change
      * a block, say. A blocks entry is open to them only when an app made it (enforcement "settings-only"), and
-     * removing it sends no Undo: write:moderation never federates a Block or its Undo. Without
-     * delegatedContainer (the owner's own /settings routes) nothing changes; with it, a caller can only narrow
-     * what the action may touch.
+     * removing it sends no Undo: write:moderation never federates a Block or its Undo. anyBlock (write:blocks,
+     * set by the server, never from a request) opens every block. Without delegatedContainer (the owner's own
+     * /settings routes) nothing changes; with it, a caller can only narrow what the action may touch.
      */
-    assertDelegatedTarget(existing, container, delegatedContainer) {
+    assertDelegatedTarget(existing, container, delegatedContainer, { anyBlock = false } = {}) {
       if (delegatedContainer === undefined) return;
       if (!container || container !== delegatedContainer) {
         throw new MoleculerError('This endpoint cannot change that resource', 403, 'RESOURCE_TYPE_MISMATCH');
       }
-      if (container === 'blocks' && !this.isSettingsOnlyBlock(existing)) {
+      if (container === 'blocks' && !anyBlock && !this.isSettingsOnlyBlock(existing)) {
         throw new MoleculerError('Only a block an app made can be changed by an app', 403, 'BLOCK_NOT_APP_MANAGED');
       }
     },
@@ -5001,7 +5061,32 @@ module.exports = {
       );
     },
 
-    async requireDelegatedModerationAccess(ctx, requiredPermission) {
+    /**
+     * The scopes a token carries that count on their own. write:blocks and write:mutes need the owner's grant (an
+     * app consent, or the SAI authorisation of a right the app asked for): a token's scope is only the app's ask.
+     */
+    tokenGrantedPermissions(tokenPayload) {
+      return this.parseTokenPermissions(tokenPayload).filter(scope => !isOwnerGrantedScope(scope));
+    },
+
+    /** write:blocks / write:mutes from the special rights the owner granted this app on the SAI screen. */
+    async appSpecialRightPermissions(ctx, ownerWebId, appUri) {
+      try {
+        const rights = await ctx.call('access-authorizations.getSpecialRights', { appUri, podOwner: ownerWebId });
+        return scopesFromSpecialRights(rights);
+      } catch (error) {
+        this.logger.warn('[user-settings] could not read the special rights of %s: %s', appUri, error.message);
+        return [];
+      }
+    },
+
+    /**
+     * Let in the owner's own session, or an app that holds one of requiredPermission for the owner it acts for.
+     * An app's permissions come from its token, then its app consent, then (for write:blocks / write:mutes only)
+     * the special rights granted on the SAI screen. `want` names permissions the caller also needs to know about
+     * (delegatedHoldsPermission); they are looked up as far as the required ones.
+     */
+    async requireDelegatedModerationAccess(ctx, requiredPermission, { want = [] } = {}) {
       const actingWebId = this.requireWebId(ctx);
       const impersonatedUser = typeof ctx.meta?.impersonatedUser === 'string' ? ctx.meta.impersonatedUser.trim() : '';
       const requiredPermissions = Array.isArray(requiredPermission) ? requiredPermission : [requiredPermission];
@@ -5015,25 +5100,48 @@ module.exports = {
         };
       }
 
-      const tokenPermissions = this.parseTokenPermissions(ctx.meta?.tokenPayload);
-      if (this.hasAnyConsentPermission(tokenPermissions, requiredPermissions)) {
+      const tokenPermissions = this.tokenGrantedPermissions(ctx.meta?.tokenPayload);
+      const lacks = (held, permission) => !this.hasConsentPermission(held, permission);
+      if (
+        this.hasAnyConsentPermission(tokenPermissions, requiredPermissions) &&
+        !want.some(permission => lacks(tokenPermissions, permission))
+      ) {
         return {
           ownerWebId: impersonatedUser,
           clientId: actingWebId,
-          consent: null
+          consent: null,
+          permissions: tokenPermissions
         };
       }
 
       const consent = await this.findAppConsentForClient(ctx, impersonatedUser, actingWebId);
-      if (!consent || !this.hasAnyConsentPermission(consent.permissions, requiredPermissions)) {
+      const permissions = [...tokenPermissions, ...this.parseConsentPermissions(consent?.permissions)];
+      const needsSpecialRights =
+        (!this.hasAnyConsentPermission(permissions, requiredPermissions) &&
+          requiredPermissions.some(isOwnerGrantedScope)) ||
+        want.some(permission => isOwnerGrantedScope(permission) && lacks(permissions, permission));
+      if (needsSpecialRights) {
+        permissions.push(...(await this.appSpecialRightPermissions(ctx, impersonatedUser, actingWebId)));
+      }
+      if (!this.hasAnyConsentPermission(permissions, requiredPermissions)) {
         throw new MoleculerError('Forbidden', 403, 'APP_CONSENT_REQUIRED');
       }
 
       return {
         ownerWebId: impersonatedUser,
         clientId: actingWebId,
-        consent
+        consent,
+        permissions
       };
+    },
+
+    /**
+     * Does the caller requireDelegatedModerationAccess let in hold `permission` (asked for there, as required or
+     * wanted)? The owner's own session holds every one.
+     */
+    delegatedHoldsPermission(delegated, permission) {
+      if (!delegated?.clientId) return true;
+      return this.hasConsentPermission(delegated.permissions, permission);
     },
 
     async resolveCanonicalAccountId(ctx, webId) {

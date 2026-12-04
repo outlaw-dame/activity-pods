@@ -29,6 +29,7 @@ function payload(overrides = {}) {
   return {
     v: 1, mode: 'hosted-staging', railwayProjectId: PROJECT, railwayEnvironmentId: ENVIRONMENT,
     origins: { ...origins }, postgres: { host: 'postgres.railway.internal', database: 'paper' },
+    fuseki: 'http://fuseki.railway.internal:3030',
     notBefore: NOW - 60, expiresAt: NOW + 3 * 86400, ...overrides
   };
 }
@@ -145,6 +146,15 @@ test('PostgreSQL must be on the Railway private network with a plain database na
   ]) refused(() => verify(sign(payload({ postgres }))));
 });
 
+test('Fuseki must be an explicit-port private Railway URL', () => {
+  for (const fuseki of [
+    'http://fuseki.railway.internal', 'https://fuseki.up.railway.app', 'http://127.0.0.1:3041',
+    'http://fuseki.railway.internal:3030/', 'http://admin:pw@fuseki.railway.internal:3030',
+    'http://fuseki.railway.internal.evil.example:3030', undefined
+  ]) refused(() => verify(sign(payload({ fuseki }))));
+  assert.equal(verify(sign(payload())).fuseki, 'http://fuseki.railway.internal:3030');
+});
+
 test('lifetime is at most seven days and enforced against the clock', () => {
   refused(() => verify(sign(payload({ notBefore: NOW, expiresAt: NOW + 7 * 86400 + 1 }))));
   refused(() => verify(sign(payload({ expiresAt: NOW }))));
@@ -213,13 +223,15 @@ test('operator script signs an authorization the provider verifier accepts', () 
   const output = execFileSync(process.execPath, [script, 'sign',
     '--project', PROJECT, '--environment', ENVIRONMENT,
     '--provider', origins.provider, '--frontend', origins.frontend, '--callback', origins.callback,
-    '--plc', origins.plc, '--pg-host', 'postgres.railway.internal', '--pg-database', 'paper', '--days', '2'
+    '--plc', origins.plc, '--pg-host', 'postgres.railway.internal', '--pg-database', 'paper',
+    '--fuseki', 'http://fuseki.railway.internal:3030', '--days', '2'
   ], { input: pem, stdio: ['pipe', 'pipe', 'pipe'] }).toString();
   const result = mode.verifyHostedStagingAuthorization(output, { env: env(), trustedKeys: [signer.spki] });
   assert.equal(result.expiresAt - result.notBefore, 2 * 86400);
   assert.throws(() => execFileSync(process.execPath, [script, 'sign',
     '--project', PROJECT, '--environment', ENVIRONMENT,
     '--provider', origins.provider, '--frontend', origins.frontend, '--callback', origins.callback,
-    '--plc', 'https://plc.directory', '--pg-host', 'postgres.railway.internal', '--pg-database', 'paper'
+    '--plc', 'https://plc.directory', '--pg-host', 'postgres.railway.internal', '--pg-database', 'paper',
+    '--fuseki', 'http://fuseki.railway.internal:3030'
   ], { input: pem, stdio: ['pipe', 'pipe', 'pipe'] }));
 });

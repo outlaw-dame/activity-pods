@@ -16,6 +16,7 @@
  *               --project <railway project id> --environment <railway environment id> \
  *               --provider https://... --frontend https://... --callback https://... \
  *               --plc https://... --pg-host postgres.railway.internal --pg-database paper \
+ *               --fuseki http://fuseki.railway.internal:3030 \
  *               --days 7 > authorization.json
  *
  * The private key never touches disk unencrypted when used this way. The
@@ -69,7 +70,7 @@ async function main() {
   if (command !== 'sign') fail('Usage: sign-staging-authorization.cjs keygen | sign --project ... (see header)');
 
   const a = args(rest);
-  const required = ['project', 'environment', 'provider', 'frontend', 'callback', 'plc', 'pg-host', 'pg-database'];
+  const required = ['project', 'environment', 'provider', 'frontend', 'callback', 'plc', 'pg-host', 'pg-database', 'fuseki'];
   const allowed = [...required, 'days'];
   if (required.some(name => a[name] === undefined) || Object.keys(a).some(name => !allowed.includes(name))) {
     fail('Missing or unknown argument');
@@ -91,6 +92,7 @@ async function main() {
     railwayEnvironmentId: a.environment,
     origins: { provider: a.provider, frontend: a.frontend, callback: a.callback, plc: a.plc },
     postgres: { host: a['pg-host'], database: a['pg-database'] },
+    fuseki: a.fuseki,
     notBefore,
     expiresAt: notBefore + days * 24 * 60 * 60
   };

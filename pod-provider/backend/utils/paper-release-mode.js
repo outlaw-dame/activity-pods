@@ -47,7 +47,7 @@ const CLOCK_SKEW_SECONDS = 60;
 const MAX_FILE_BYTES = 8192;
 const ORIGIN_KEYS = Object.freeze(['provider', 'frontend', 'callback', 'plc']);
 const PAYLOAD_KEYS = Object.freeze([
-  'v', 'mode', 'railwayProjectId', 'railwayEnvironmentId', 'origins', 'postgres', 'notBefore', 'expiresAt'
+  'v', 'mode', 'railwayProjectId', 'railwayEnvironmentId', 'origins', 'postgres', 'fuseki', 'notBefore', 'expiresAt'
 ]);
 
 class HostedStagingRefused extends Error {
@@ -76,6 +76,16 @@ function stagingOrigin(value) {
   return url.protocol === 'https:' && url.origin === value && !url.port &&
     host.endsWith(PUBLIC_HOST_SUFFIX) && host.length > PUBLIC_HOST_SUFFIX.length &&
     !FORBIDDEN_HOSTS.some(name => host === name || host.endsWith('.' + name));
+}
+
+// Private Railway services are reached over Railway's encrypted private
+// network by plain HTTP with an explicit port, e.g. http://fuseki.railway.internal:3030
+function privateServiceUrl(value) {
+  if (typeof value !== 'string' || value.length > 200) return false;
+  let url;
+  try { url = new URL(value); } catch { return false; }
+  return url.protocol === 'http:' && url.origin === value && url.port !== '' &&
+    /^[a-z0-9-]{1,63}\.railway\.internal$/.test(url.hostname);
 }
 
 function canonicalBase64url(value, length) {
@@ -156,6 +166,8 @@ function verifyHostedStagingAuthorization(text, {
         typeof payload.postgres.database !== 'string' ||
         !/^[a-z_][a-z0-9_]{0,62}$/.test(payload.postgres.database)) refuse();
 
+    if (!privateServiceUrl(payload.fuseki)) refuse();
+
     const { notBefore, expiresAt } = payload;
     const nowSeconds = Math.floor(now() / 1000);
     if (!Number.isSafeInteger(notBefore) || !Number.isSafeInteger(expiresAt) ||
@@ -168,6 +180,7 @@ function verifyHostedStagingAuthorization(text, {
       railwayEnvironmentId: payload.railwayEnvironmentId,
       origins: Object.freeze({ ...payload.origins }),
       postgres: Object.freeze({ ...payload.postgres }),
+      fuseki: payload.fuseki,
       notBefore,
       expiresAt
     });

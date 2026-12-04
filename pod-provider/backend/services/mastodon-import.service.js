@@ -28,6 +28,7 @@
 const { MoleculerError } = require('moleculer').Errors;
 const { jitteredDelay } = require('../utils/backoff');
 const { enforceUserRateLimit } = require('../utils/user-rate-limit');
+const { isEnabled: isBlockEnforcementEnabled } = require('../lib/block-enforcement');
 const { domainPatternMatchesHost, hostOf } = require('../utils/domain-blocks');
 const { loadEnabledTrustSources, resolveTrustEvalMode } = require('../middlewares/trust-evaluator');
 const {
@@ -408,7 +409,11 @@ module.exports = {
           }),
         { confirm: () => this.hasSettingsEntry(ctx, 'blocks', actorUri) }
       );
-      await this.ensureBlockActivity(ctx, webId, actorUri, state);
+      // With block enforcement on, the new Settings entry sends its own Block (user-settings-api's block sync,
+      // idempotent on the blocked collection): posting another here would race it and send two. With it off,
+      // Settings sends nothing, so the import does. An entry whose Block never went out (an import that stopped
+      // in between) is completed by the reimport path above (ensureBlockActivity), either way.
+      if (!isBlockEnforcementEnabled()) await this.ensureBlockActivity(ctx, webId, actorUri, state);
       return { status: SUCCESS_STATUS.blocks, actorUri };
     },
 

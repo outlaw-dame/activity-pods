@@ -139,28 +139,47 @@ describe('mastodon-import', () => {
   });
 
   test('reports accounts that cannot be resolved as failed without stopping the import', async () => {
-    const { run, posted } = createHarness({ unresolvable: ['ghost@gone.example'] });
+    const { run, created } = createHarness({ unresolvable: ['ghost@gone.example'] });
     const result = await run({ type: 'blocks', csv: 'ghost@gone.example\nspam@bad.example\n' });
 
     expect(result.rows[0]).toEqual(
       expect.objectContaining({ value: 'ghost@gone.example', status: 'failed', reason: 'not_an_actor' })
     );
     expect(result.rows[1]).toMatchObject({ value: 'spam@bad.example', status: 'blocked' });
-    expect(posted).toEqual([expect.objectContaining({ type: 'Block', object: actorFor('spam@bad.example') })]);
+    expect(created).toEqual([
+      { container: 'blocks', data: { subjectCanonicalId: actorFor('spam@bad.example'), subjectProtocol: 'ap' } }
+    ]);
   });
 
-  test('blocks create a dashboard entry and a Block activity, skipping existing entries', async () => {
-    const { run, created, posted } = createHarness({
-      existingBlocks: [{ subjectCanonicalId: '@old@one.example', subjectProtocol: 'ap' }],
-      blockedRows: [actorFor('old@one.example')]
+  describe.each([
+    // Block enforcement on (the default): the new Settings entry sends its own Block, so the import sends none.
+    ['on', undefined, 0],
+    // Off: Settings sends nothing, so the import sends the Block itself.
+    ['off', 'false', 1]
+  ])('with block enforcement %s', (_mode, value, blocksPosted) => {
+    const original = process.env.POD_BLOCK_ENFORCEMENT;
+    beforeEach(() => {
+      if (value === undefined) delete process.env.POD_BLOCK_ENFORCEMENT;
+      else process.env.POD_BLOCK_ENFORCEMENT = value;
     });
-    const result = await run({ type: 'blocks', csv: 'old@one.example\nnew@two.example\n' });
+    afterEach(() => {
+      if (original === undefined) delete process.env.POD_BLOCK_ENFORCEMENT;
+      else process.env.POD_BLOCK_ENFORCEMENT = original;
+    });
 
-    expect(result.counts).toEqual({ already_present: 1, blocked: 1 });
-    expect(created).toEqual([
-      { container: 'blocks', data: { subjectCanonicalId: actorFor('new@two.example'), subjectProtocol: 'ap' } }
-    ]);
-    expect(posted).toHaveLength(1);
+    test('blocks create a dashboard entry, skipping existing entries; exactly one Block goes out per new block', async () => {
+      const { run, created, posted } = createHarness({
+        existingBlocks: [{ subjectCanonicalId: '@old@one.example', subjectProtocol: 'ap' }],
+        blockedRows: [actorFor('old@one.example')]
+      });
+      const result = await run({ type: 'blocks', csv: 'old@one.example\nnew@two.example\n' });
+
+      expect(result.counts).toEqual({ already_present: 1, blocked: 1 });
+      expect(created).toEqual([
+        { container: 'blocks', data: { subjectCanonicalId: actorFor('new@two.example'), subjectProtocol: 'ap' } }
+      ]);
+      expect(posted.filter(p => p.type === 'Block')).toHaveLength(blocksPosted);
+    });
   });
 
   test('a block whose dashboard entry exists but whose Block never went out is completed on reimport', async () => {
@@ -356,8 +375,10 @@ describe('mastodon-import', () => {
 
   test('reads the blocked collection under bl:blocked when importing blocks', async () => {
     const already = actorFor('old@one.example');
+    // Reimport of an existing entry: the import checks the blocked collection before completing its Block.
     const { run, posted, call } = createHarness({
       actor: { id: ALICE, outbox: `${ALICE}/outbox`, 'bl:blocked': `${ALICE}/blocked` },
+      existingBlocks: [{ subjectCanonicalId: already, subjectProtocol: 'ap' }],
       blockedRows: [already]
     });
     await run({ type: 'blocks', csv: 'old@one.example\n' });

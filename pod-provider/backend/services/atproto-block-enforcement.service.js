@@ -337,7 +337,16 @@ module.exports = {
           ctx.meta.$statusCode = 400;
           return { error: 'invalid_request', message: 'canonicalAccountId and did are required' };
         }
-        return ctx.call('user-settings-api.removeAtprotoMute', { webId, did });
+        try {
+          return await ctx.call('user-settings-api.removeAtprotoMute', { webId, did });
+        } catch (error) {
+          // An entry naming a handle could not be resolved: nothing was removed. Retryable, never { deleted: 0 }.
+          if (error?.type === 'ATPROTO_MUTE_UNRESOLVED') {
+            ctx.meta.$statusCode = 503;
+            return { error: 'TemporarilyUnavailable', message: error.message, retryable: true };
+          }
+          throw error;
+        }
       }
     },
     invalidate: {
@@ -531,11 +540,16 @@ module.exports = {
       if (!isAtprotoProtocol(subjectProtocol)) return { written: false, reason: 'not-atproto' };
       const subject = normalizeAtSubject(subjectCanonicalId);
       if (!subject) return { written: false, reason: 'unresolved' };
-      const result = await this.sidecarRequest('POST', '/api/internal/atproto/blocks', {
-        canonicalAccountId: ownerUri,
-        subject
-      });
-      await this.invalidateOwner(ctx, ownerUri);
+      let result;
+      try {
+        result = await this.sidecarRequest('POST', '/api/internal/atproto/blocks', {
+          canonicalAccountId: ownerUri,
+          subject
+        });
+      } finally {
+        // Also when the write fails: the Settings entry already counts, and a cached "not blocking" must go.
+        await this.invalidateOwner(ctx, ownerUri);
+      }
       return {
         written: result.created === true,
         reason: result.created === true ? undefined : 'already-blocked',
@@ -549,11 +563,15 @@ module.exports = {
       if (!isAtprotoProtocol(subjectProtocol)) return { deleted: 0, reason: 'not-atproto' };
       const subject = normalizeAtSubject(subjectCanonicalId);
       if (!subject) return { deleted: 0, reason: 'unresolved' };
-      const result = await this.sidecarRequest('POST', '/api/internal/atproto/blocks/remove', {
-        canonicalAccountId: ownerUri,
-        subject
-      });
-      await this.invalidateOwner(ctx, ownerUri);
+      let result;
+      try {
+        result = await this.sidecarRequest('POST', '/api/internal/atproto/blocks/remove', {
+          canonicalAccountId: ownerUri,
+          subject
+        });
+      } finally {
+        await this.invalidateOwner(ctx, ownerUri);
+      }
       return { deleted: Number(result.deleted) || 0, subjectDid: result.subjectDid };
     },
 
@@ -718,6 +736,10 @@ module.exports = {
             error: errorMessage(error)
           });
         }
+        // Again once Settings changed (or may have, on a failure part-way): a check that ran between the first
+        // drop and the Settings change read the old entry with the new repo state and must not stay cached
+        // (each drop also moves the generation, so a check still in flight does not cache its answer).
+        await this.dropCachedOwners(ctx, [blockerCanonicalAccountId]);
       }
       ctx.meta.$statusCode = 202;
       return { ok: true, settings };
@@ -747,12 +769,18 @@ module.exports = {
             error: errorMessage(error)
           });
         }
+        // Again once Settings changed: see receiveBlockNotice.
+        await this.dropCachedOwners(ctx, [subscriberCanonicalAccountId]);
       }
       ctx.meta.$statusCode = 202;
       return { ok: true, settings };
     },
 
-    /** A subscribed list's members changed: answers cached for its subscribers and the members are stale. */
+    /**
+     * A subscribed list's members changed: answers cached for its subscribers and the members are stale. Nothing
+     * in Settings changes here (the members are the sidecar's), so one drop is enough: it moves the generation, so
+     * a check already in flight with the old membership does not cache its answer.
+     */
     async receiveListMembersNotice(ctx, params) {
       if (!listUriOf(params.listUri)) {
         ctx.meta.$statusCode = 400;

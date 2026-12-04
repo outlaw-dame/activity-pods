@@ -9,7 +9,7 @@ const { ulid } = require('ulid');
 const { retryWithBackoff, CircuitBreaker, CircuitOpenError } = require('../../utils/backoff');
 const { prepareForContainer, prepareAppConsent } = require('../../lib/user-settings-validators');
 const { normalizeHashtag } = require('../../utils/hashtags');
-const { isEnabled: isBlockEnforcementEnabled } = require('../../lib/block-enforcement');
+const { isEnabled: isBlockEnforcementEnabled, normalizeBlockSubject } = require('../../lib/block-enforcement');
 const {
   WRITE_BLOCKS,
   WRITE_MUTES,
@@ -18,6 +18,7 @@ const {
 } = require('../../lib/app-block-permissions');
 const {
   ATPROTO_LIST_PROTOCOL,
+  didOf,
   entryDid: atprotoEntryDid,
   isAtprotoListProtocol,
   isAtprotoProtocol,
@@ -47,6 +48,9 @@ const IMMUTABLE_FIELDS_BY_CONTAINER = {
 // protocol: no ActivityPub Block sent and no follow severed, no ATProto block or listblock record written (nor
 // deleted when the entry goes), no linked account blocked. See createAppModerationBlock.
 const BLOCK_ENFORCEMENT_SETTINGS_ONLY = 'settings-only';
+
+// Entries naming an ATProto handle that one unmute call resolves to their DID (see removeAtprotoMute).
+const ATPROTO_MUTE_RESOLVE_LIMIT = 20;
 
 // Set by the server on create, never taken from the request data.
 const SERVER_SET_FIELDS = ['@context', '@id', 'id', 'type', '@type'];
@@ -1692,8 +1696,9 @@ module.exports = {
         change: { type: 'enum', values: ['created', 'deleted'] }
       },
       async handler(ctx) {
-        const { webId, did, change } = ctx.params;
-        if (!isDid(did)) throw new MoleculerError('did must be a DID', 400, 'VALIDATION_ERROR');
+        const { webId, change } = ctx.params;
+        const did = didOf(ctx.params.did);
+        if (!did) throw new MoleculerError('did must be a DID', 400, 'VALIDATION_ERROR');
         // Settings-only entries (made by an app) are not tied to records: a record change leaves them alone.
         const matching = (await this.listByContainer(ctx, webId, 'blocks', { skipAtprotoMirror: true })).filter(
           entry => atprotoEntryDid(entry) === did && !this.isSettingsOnlyBlock(entry)
@@ -1801,8 +1806,9 @@ module.exports = {
       visibility: 'public',
       params: { webId: { type: 'string', min: 1 }, did: { type: 'string', min: 1 } },
       async handler(ctx) {
-        const { webId, did } = ctx.params;
-        if (!isDid(did)) throw new MoleculerError('did must be a DID', 400, 'VALIDATION_ERROR');
+        const { webId } = ctx.params;
+        const did = didOf(ctx.params.did);
+        if (!did) throw new MoleculerError('did must be a DID', 400, 'VALIDATION_ERROR');
         const entries = await this.listByContainer(ctx, webId, 'mutes', { skipAtprotoMirror: true });
         if (entries.some(entry => atprotoEntryDid(entry) === did)) return { created: false };
         await this.createSettingsResource(ctx, webId, 'mutes', {
@@ -1814,19 +1820,56 @@ module.exports = {
       }
     },
 
-    /** Internal (the sidecar's app.bsky.graph.unmuteActor): remove the ATProto mutes of this DID from Settings. */
+    /**
+     * Internal (the sidecar's app.bsky.graph.unmuteActor): remove the ATProto mutes of this DID from Settings.
+     *
+     * An entry the owner added by handle names no DID until it is resolved (listAtprotoMuteDids does it a few at a
+     * time, for getMutes). Matching only entries that already name one would leave such an entry in place,
+     * answer { deleted: 0 }, and getMutes would show the account muted again once it resolves. So the entries that
+     * name a handle are resolved first, by the same lookup, and keep their DID; then every entry of this DID goes.
+     * When an entry cannot be resolved now (the lookup failed, or more are left than one call resolves), nothing
+     * is removed and the call fails with a retryable error (fail closed): a silent { deleted: 0 } would tell the
+     * client the account is unmuted when it may not be. Each retry keeps the DIDs resolved so far, so it gets
+     * further. A handle the lookup says does not exist any more cannot name this DID now and is left alone.
+     */
     removeAtprotoMute: {
       visibility: 'public',
       params: { webId: { type: 'string', min: 1 }, did: { type: 'string', min: 1 } },
       async handler(ctx) {
-        const { webId, did } = ctx.params;
-        if (!isDid(did)) throw new MoleculerError('did must be a DID', 400, 'VALIDATION_ERROR');
-        const entries = (await this.listByContainer(ctx, webId, 'mutes', { skipAtprotoMirror: true })).filter(
-          entry => atprotoEntryDid(entry) === did
+        const { webId } = ctx.params;
+        const did = didOf(ctx.params.did);
+        if (!did) throw new MoleculerError('did must be a DID', 400, 'VALIDATION_ERROR');
+        const entries = (await this.listByContainer(ctx, webId, 'mutes', { skipAtprotoMirror: true })).filter(entry =>
+          isAtprotoProtocol(entry?.subjectProtocol)
         );
+        const matching = [];
+        let unresolved = 0;
+        let attempts = 0;
+        for (const entry of entries) {
+          let entryDid = atprotoEntryDid(entry);
+          if (!entryDid) {
+            if (attempts >= ATPROTO_MUTE_RESOLVE_LIMIT) {
+              unresolved += 1;
+              continue;
+            }
+            attempts += 1;
+            const resolution = await this.resolveEntrySubjectDidStrict(ctx, webId, entry, 'mutes');
+            if (resolution.status === 'unavailable') unresolved += 1;
+            entryDid = resolution.did;
+          }
+          if (entryDid === did) matching.push(entry);
+        }
+        if (unresolved > 0) {
+          throw new MoleculerError(
+            'Some ATProto mutes name a handle that could not be resolved yet; nothing was removed, try again',
+            503,
+            'ATPROTO_MUTE_UNRESOLVED',
+            { retryable: true, unresolved }
+          );
+        }
         const dataset = getDatasetFromUri(webId);
         let deleted = 0;
-        for (const entry of entries) {
+        for (const entry of matching) {
           const resourceUri = entry?.['@id'] || entry?.id;
           if (!resourceUri) continue;
           await ctx.call('ldp.resource.delete', { resourceUri, webId }, { meta: { dataset } });
@@ -1900,7 +1943,11 @@ module.exports = {
         jsonContext: CONTEXT
       });
 
-      if (c === 'blocks') this.scheduleBlockSync(ctx, webId, { ...data, id: resourceUri }, 'block');
+      if (c === 'blocks') {
+        // The Settings entry counts for the ATProto check from now on, whatever the repo write does later.
+        await this.dropAtprotoRelations(ctx, webId, data);
+        this.scheduleBlockSync(ctx, webId, { ...data, id: resourceUri }, 'block');
+      }
       if (c === 'trust-sources' && this.isAtprotoLabelerSource(data)) await this.pushLabelersToPreferences(ctx, webId);
 
       return { data: created };
@@ -2452,6 +2499,7 @@ module.exports = {
       // settings-only entry (assertDelegatedTarget) and sends nothing on either protocol: no Undo, no ATProto block
       // or listblock record deleted. With write:blocks (anyBlock) it is the owner's own removal. A settings-only
       // entry sends nothing either way (shouldSyncBlockEntry).
+      if (container === 'blocks') await this.dropAtprotoRelations(ctx, webId, existing);
       if (container === 'blocks' && (delegatedContainer === undefined || anyBlock)) {
         this.scheduleBlockSync(ctx, webId, existing, 'unblock');
       }
@@ -2482,9 +2530,9 @@ module.exports = {
     scheduleBlockSync(ctx, webId, entry, direction) {
       if (!this.shouldSyncBlockEntry(entry)) return null;
       if (!this._blockSyncChains) this._blockSyncChains = new Map();
-      // Keyed by the subject as typed: an entry has it from the start (subjectActorUri and subjectDid only once
-      // its block ran).
-      const key = `${webId}\n${String(entry.subjectCanonicalId).trim().toLowerCase()}`;
+      // Keyed by the subject as typed (normalised as blockSubjectKeys does): an entry has it from the start
+      // (subjectActorUri and subjectDid only once its block ran).
+      const key = `${webId}\n${normalizeBlockSubject(entry.subjectCanonicalId)}`;
       const previous = this._blockSyncChains.get(key) || Promise.resolve();
       const run = previous.then(() => this.syncBlockEntry(ctx, webId, entry, direction));
       const tracked = run.finally(() => {
@@ -2492,6 +2540,26 @@ module.exports = {
       });
       this._blockSyncChains.set(key, tracked);
       return tracked;
+    },
+
+    /**
+     * Drop the owner's cached ATProto relationships as soon as an ATProto blocks entry is stored or removed, so
+     * the Pod's check reads Settings again at once, even when the repo write that follows fails or is late.
+     * Best effort: the cache also expires on its own.
+     */
+    async dropAtprotoRelations(ctx, webId, entry) {
+      // An app's settings-only entry never counts for the check (settingsListsDid), so nothing to drop.
+      if (!this.shouldSyncBlockEntry(entry)) return;
+      const family = this.blockEntryFamily(entry);
+      if (family !== 'atproto' && family !== 'atproto-list') return;
+      try {
+        await ctx.call('atproto.block-enforcement.invalidate', { ownerUri: webId });
+      } catch (error) {
+        this.logger.warn('[user-settings-api] could not drop cached ATProto relationships', {
+          webId,
+          error: error instanceof Error ? error.message : String(error)
+        });
+      }
     },
 
     /** Wait for the block syncs scheduled on this node (tests, shutdown). */
@@ -2585,12 +2653,15 @@ module.exports = {
 
     /**
      * The keys an entry is known by, one set for every protocol; two entries block the same subject when their
-     * sets meet. Each key starts with its protocol family, so entries of different protocols never match:
-     *  - ActivityPub: the resolved actor (subjectActorUri, normalised), the subject as typed (trimmed, lower case)
-     *    and, when the subject is a URI, that URI normalised;
+     * sets meet. Each key starts with its protocol family, so entries of different protocols never match. Only
+     * what is case-insensitive is folded (normalizeBlockSubject, canonicalDid): the scheme and host of a URI,
+     * never its path (/users/Alice and /users/alice can be two actors, and removing one must still send its
+     * Undo); a handle; a DID by its method's rules.
+     *  - ActivityPub: the resolved actor (subjectActorUri) and the subject as typed, both normalised, and the typed
+     *    subject as an actor when it is a URI;
      *  - ATProto: the DID (subjectDid, or the subject when it is one) and the subject as typed (normalised: no
      *    at://, no leading @, a handle in lower case);
-     *  - a Bluesky block list: its at:// list URI, or the subject as typed when it is not one.
+     *  - a Bluesky block list: its at:// list URI, or the subject as typed (normalised) when it is not one.
      */
     blockSubjectKeys(entry) {
       const family = this.blockEntryFamily(entry);
@@ -2607,19 +2678,16 @@ module.exports = {
       if (family === 'atproto-list') {
         const listUri = listUriOf(typed);
         if (listUri) keys.add(`atproto-list:${listUri}`);
-        else if (typed) keys.add(`atproto-list:subject:${typed.toLowerCase()}`);
+        else if (typed) keys.add(`atproto-list:subject:${normalizeBlockSubject(typed)}`);
         return keys;
       }
-      const actorUri = typeof entry?.subjectActorUri === 'string' ? entry.subjectActorUri.trim() : '';
-      for (const uri of [actorUri, /^https?:\/\//iu.test(typed) ? typed : '']) {
-        if (!uri) continue;
-        try {
-          keys.add(`ap:actor:${new URL(uri).href}`);
-        } catch {
-          // not a URI
-        }
+      const actorUri = normalizeBlockSubject(entry?.subjectActorUri);
+      if (/^https?:\/\//iu.test(actorUri)) keys.add(`ap:actor:${actorUri}`);
+      const subject = normalizeBlockSubject(typed);
+      if (subject) {
+        keys.add(`ap:subject:${subject}`);
+        if (/^https?:\/\//iu.test(subject)) keys.add(`ap:actor:${subject}`);
       }
-      if (typed) keys.add(`ap:subject:${typed.toLowerCase()}`);
       return keys;
     },
 
@@ -2937,12 +3005,12 @@ module.exports = {
       }
 
       const active = new Set(
-        (Array.isArray(repo?.blocks) ? repo.blocks : []).map(record => record?.subjectDid).filter(isDid)
+        (Array.isArray(repo?.blocks) ? repo.blocks : []).map(record => didOf(record?.subjectDid)).filter(Boolean)
       );
       const removedAt = new Map(
         (Array.isArray(repo?.removed) ? repo.removed : [])
-          .filter(record => isDid(record?.subjectDid) && !active.has(record.subjectDid))
-          .map(record => [record.subjectDid, Date.parse(record.deletedAt) || 0])
+          .map(record => [didOf(record?.subjectDid), Date.parse(record?.deletedAt) || 0])
+          .filter(([did]) => did && !active.has(did))
       );
 
       let created = 0;
@@ -2985,18 +3053,36 @@ module.exports = {
       return { created, deleted, rewritten, totalAfterSync: byDid.size + created - deleted };
     },
 
-    async resolveEntrySubjectDid(ctx, webId, entry, container = 'blocks') {
+    /**
+     * resolveEntrySubjectDid for a caller that must tell "no such account" from "not known now":
+     * { status: 'resolved', did } (stored on the entry), { status: 'not-found', did: null } (the lookup says the
+     * subject names no account) or { status: 'unavailable', did: null } (the lookup failed; try again later).
+     */
+    async resolveEntrySubjectDidStrict(ctx, webId, entry, container) {
+      let described;
       try {
-        const described = await ctx.call('atproto.block-enforcement.describeSubject', {
+        described = await ctx.call('atproto.block-enforcement.describeSubject', {
           subject: normalizeAtSubject(entry.subjectCanonicalId)
         });
-        if (!isDid(described?.did)) return null;
-        await this.storeBlockSubjectFields(ctx, webId, entry, container, { subjectDid: described.did });
-        return described.did;
       } catch (error) {
-        this.logger.warn('[user-settings] could not resolve the DID of an ATProto block: %s', error.message);
-        return null;
+        if (error?.code === 'SubjectNotFound' || error?.status === 404) return { status: 'not-found', did: null };
+        this.logger.warn('[user-settings] could not resolve the DID of an ATProto entry: %s', error?.message);
+        return { status: 'unavailable', did: null };
       }
+      const did = didOf(described?.did);
+      if (!did) return { status: 'not-found', did: null };
+      try {
+        await this.storeBlockSubjectFields(ctx, webId, entry, container, { subjectDid: did });
+      } catch (error) {
+        // The DID is known for this call; it is looked up again next time.
+        this.logger.warn('[user-settings] could not keep the DID of an ATProto entry: %s', error?.message);
+      }
+      return { status: 'resolved', did };
+    },
+
+    /** The DID an entry naming an ATProto handle resolves to, kept on the entry; null when not known now. */
+    async resolveEntrySubjectDid(ctx, webId, entry, container = 'blocks') {
+      return (await this.resolveEntrySubjectDidStrict(ctx, webId, entry, container)).did;
     },
 
     requireModerationCaseDedupeKey(value) {

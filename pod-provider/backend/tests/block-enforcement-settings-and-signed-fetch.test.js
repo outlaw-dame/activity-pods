@@ -250,7 +250,8 @@ describe('dashboard blocks list and the outbox', () => {
 
   test('no Undo while another entry still lists the same actor (typed or resolved)', async () => {
     for (const other of [
-      { subjectCanonicalId: MALLORY.toUpperCase(), subjectProtocol: 'activitypub' },
+      // Scheme and host are case-insensitive, and so is a default port.
+      { subjectCanonicalId: 'HTTPS://EVIL.EXAMPLE:443/users/mallory', subjectProtocol: 'activitypub' },
       { subjectCanonicalId: '@mallory@evil.example', subjectProtocol: 'ap', subjectActorUri: MALLORY }
     ]) {
       const service = createService({ listByContainer: jest.fn().mockResolvedValue([other]) });
@@ -266,6 +267,63 @@ describe('dashboard blocks list and the outbox', () => {
 
       expect(blockSyncCalls(ctx)).toEqual([]);
     }
+  });
+
+  test('two actors whose URIs differ only in path case are two blocks: removing one sends its Undo', async () => {
+    const MALLORY_CAPITAL = 'https://evil.example/users/Mallory';
+    for (const [removed, other] of [
+      // Typed only (not resolved yet).
+      [
+        { subjectCanonicalId: MALLORY, subjectProtocol: 'ap' },
+        { subjectCanonicalId: MALLORY_CAPITAL, subjectProtocol: 'ap' }
+      ],
+      // Resolved, both ways round.
+      [
+        { subjectCanonicalId: MALLORY, subjectProtocol: 'ap', subjectActorUri: MALLORY },
+        { subjectCanonicalId: MALLORY_CAPITAL, subjectProtocol: 'ap', subjectActorUri: MALLORY_CAPITAL }
+      ],
+      [
+        { subjectCanonicalId: MALLORY_CAPITAL, subjectProtocol: 'ap', subjectActorUri: MALLORY_CAPITAL },
+        { subjectCanonicalId: MALLORY, subjectProtocol: 'ap', subjectActorUri: MALLORY }
+      ],
+      // A query keeps its case too.
+      [
+        { subjectCanonicalId: `${MALLORY}?id=A`, subjectProtocol: 'ap' },
+        { subjectCanonicalId: `${MALLORY}?id=a`, subjectProtocol: 'ap' }
+      ]
+    ]) {
+      const service = createService({
+        listByContainer: jest.fn().mockResolvedValue([{ id: `${ALICE}/data/block-2`, ...other }])
+      });
+      const ctx = createCtx({
+        params: { resourceUri: ENTRY_URI },
+        entry: { id: ENTRY_URI, type: 'apods:Block', ...removed }
+      });
+
+      // eslint-disable-next-line no-await-in-loop
+      await userSettings.actions.remove.call(service, ctx);
+      // eslint-disable-next-line no-await-in-loop
+      await service.flushBlockSyncs();
+
+      expect(blockSyncCalls(ctx)).toEqual([
+        ['activitypub.block-enforcement.unblockFromSettings', expect.objectContaining(removed)]
+      ]);
+    }
+  });
+
+  test('a handle is compared without case or leading @', async () => {
+    const service = createService({
+      listByContainer: jest
+        .fn()
+        .mockResolvedValue([{ subjectCanonicalId: 'Mallory@EVIL.example', subjectProtocol: 'ap' }])
+    });
+    const ctx = createCtx({
+      params: { resourceUri: ENTRY_URI },
+      entry: { id: ENTRY_URI, type: 'apods:Block', subjectCanonicalId: '@mallory@evil.example', subjectProtocol: 'ap' }
+    });
+    await userSettings.actions.remove.call(service, ctx);
+    await service.flushBlockSyncs();
+    expect(blockSyncCalls(ctx)).toEqual([]);
   });
 
   test('an entry an app made does not keep the block listed', async () => {

@@ -15,6 +15,8 @@ const AS_NAMESPACE = 'https://www.w3.org/ns/activitystreams#';
 const PUBLIC_ADDRESSES = new Set([`${AS_NAMESPACE}Public`, 'as:Public', 'Public']);
 const ACTOR_TYPES = new Set(['Application', 'Group', 'Organization', 'Person', 'Service']);
 const ADDRESS_FIELDS = ['to', 'bto', 'cc', 'bcc', 'audience'];
+// Activities that carry content as their object: an Announce of one is checked for the content's author too.
+const CONTENT_ACTIVITY_TYPES = ['Create', 'Update'];
 
 // Characters that make a URI unusable in a SPARQL IRI (sanitizeSparqlQuery would throw on them).
 const UNSAFE_IRI_CHARS = /[\s<>"{}|\\^`]/u;
@@ -90,6 +92,50 @@ function sameUri(a, b) {
   if (a === b) return true;
   const na = normalizeUri(a);
   return Boolean(na) && na === normalizeUri(b);
+}
+
+/**
+ * A DID in the form two DIDs are compared in, or null when value is not a DID: the "did:" scheme and the method
+ * name in lower case (DID Core method names are lower case); a did:plc identifier in lower case (lower-case
+ * base32 by spec); the host of a did:web (its first segment, a DNS name) in lower case, its path segments as
+ * they are. Any other method keeps its method-specific id as given.
+ */
+function canonicalDid(value) {
+  const match = /^did:([a-z0-9]+):(\S+)$/iu.exec(typeof value === 'string' ? value.trim() : '');
+  if (!match) return null;
+  const method = match[1].toLowerCase();
+  let id = match[2];
+  if (method === 'plc') id = id.toLowerCase();
+  else if (method === 'web') {
+    const [host, ...path] = id.split(':');
+    id = [host.toLowerCase(), ...path].join(':');
+  }
+  return `did:${method}:${id}`;
+}
+
+/**
+ * The form in which two block (or mute) subjects as typed in Settings are compared. Only what is
+ * case-insensitive is folded, so two subjects that name different accounts never meet:
+ *  - an http(s) URI: WHATWG-normalised (scheme and host in lower case, default port dropped); its path and
+ *    query keep their case, since /users/Alice and /users/alice can be two actors;
+ *  - a DID: see canonicalDid;
+ *  - a handle (user@host, or an ATProto domain handle), with or without a leading @: in lower case, no @;
+ *  - anything else: trimmed, as it is.
+ */
+function normalizeBlockSubject(value) {
+  const subject = typeof value === 'string' ? value.trim() : '';
+  if (!subject) return '';
+  if (/^https?:\/\//iu.test(subject)) {
+    try {
+      return new URL(subject).href;
+    } catch {
+      return subject;
+    }
+  }
+  if (/^did:/iu.test(subject)) return canonicalDid(subject) || subject;
+  const handle = subject.startsWith('@') ? subject.slice(1) : subject;
+  if (/^[^\s/@:]+(@[^\s/@:]+)?$/u.test(handle) && /[.@]/u.test(handle)) return handle.toLowerCase();
+  return subject;
 }
 
 function originOf(value) {
@@ -182,10 +228,45 @@ function actorsToCheck(activity) {
   return [...new Set(actors.filter(isHttpUri))];
 }
 
-/** The object of an Announce given by id only: its author is known once it is fetched. */
+/** The one item of a one-item array, or the value as it is. */
+function soleObject(value) {
+  return Array.isArray(value) && value.length === 1 ? value[0] : value;
+}
+
+/**
+ * The id of a node given by reference only: a bare id string, or a node that carries an id but nothing that says
+ * who wrote it (no attributedTo or actor, here or one level down, and not itself an actor), possibly with a type.
+ * Its author is known once it is fetched, so both forms are dereferenced alike and changing the representation
+ * cannot skip the check. null for a node that names its author (checked as it is) or has no usable id.
+ */
+function unresolvedReference(value) {
+  const node = soleObject(value);
+  if (typeof node === 'string') return isHttpUri(node) ? node : null;
+  if (!isObject(node) || authorsOfObject(node, 1).length > 0) return null;
+  const id = idOf(node);
+  return isHttpUri(id) ? id : null;
+}
+
+/**
+ * The id of the object a Create / Update names by reference only (see unresolvedReference), or null: such an
+ * activity can carry, by id, a Note attributed to a blocked actor while its own actor is not blocked. Used for an
+ * Create / Update embedded in an Announce (objectToDereference) and for one fetched by id (the block-enforcement
+ * service), so both are checked alike.
+ */
+function innerObjectToDereference(activity) {
+  if (!isObject(activity) || !CONTENT_ACTIVITY_TYPES.some(type => hasType(activity, type))) return null;
+  return unresolvedReference(activity.object);
+}
+
+/**
+ * What an Announce carries by reference only, to be fetched for its author: its object given by reference
+ * (unresolvedReference), or else, when its object is an embedded Create / Update, that activity's own object given
+ * by reference (innerObjectToDereference). An embedded Create whose actor is not blocked so cannot carry a
+ * blocked author's Note by id past the check.
+ */
 function objectToDereference(activity) {
   if (!isObject(activity) || !hasType(activity, 'Announce')) return null;
-  return typeof activity.object === 'string' && isHttpUri(activity.object) ? activity.object : null;
+  return unresolvedReference(activity.object) || innerObjectToDereference(soleObject(activity.object));
 }
 
 /** Actors the activity names directly in to / bto / cc / bcc / audience (not through a collection). */
@@ -339,17 +420,20 @@ module.exports = {
   actorsToCheck,
   authorsOfObject,
   boundedMap,
+  canonicalDid,
   errorMessage,
   explicitAddressees,
   filterOutboundRecipients,
   hasType,
   idOf,
   idsOf,
+  innerObjectToDereference,
   isAlwaysAllowed,
   isEnabled,
   isHttpUri,
   isObject,
   isOwnUndo,
+  normalizeBlockSubject,
   normalizeUri,
   objectToDereference,
   rejectFollows,
@@ -357,6 +441,7 @@ module.exports = {
   sameUri,
   splitRecipients,
   typesOf,
+  unresolvedReference,
   uriVariants,
   warnThrottled
 };

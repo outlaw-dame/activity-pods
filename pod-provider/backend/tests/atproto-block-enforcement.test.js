@@ -246,6 +246,22 @@ describe('ATProto block records for Settings entries', () => {
     expect(ctx.broadcast).toHaveBeenCalledWith(INVALIDATE_EVENT, { ownerUri: ALICE });
   });
 
+  test.each(['blockFromSettingsEntry', 'unblockFromSettingsEntry'])(
+    '%s drops cached answers even when the sidecar write fails',
+    async method => {
+      const sidecar = createSidecar();
+      sidecar.down = true;
+      const service = createService(sidecar);
+      const ctx = createCtx();
+      service.relationCache.set(ALICE, new Map([[MALLORY_DID, { value: { blocking: false }, expiresAt: Infinity }]]));
+      await expect(
+        service[method](ctx, { ownerUri: ALICE, subjectCanonicalId: MALLORY_DID, subjectProtocol: 'atproto' })
+      ).rejects.toThrow();
+      expect(service.relationCache.has(ALICE)).toBe(false);
+      expect(ctx.broadcast).toHaveBeenCalledWith(INVALIDATE_EVENT, { ownerUri: ALICE });
+    }
+  );
+
   test('unblocking deletes the records', async () => {
     const sidecar = createSidecar();
     const service = createService(sidecar);
@@ -430,6 +446,117 @@ describe('notices from the sidecar', () => {
     expect(ctx.broadcast).toHaveBeenCalledWith(INVALIDATE_EVENT, { ownerUri: ALICE });
     expect(ctx.call).not.toHaveBeenCalledWith('user-settings-api.applyRepoBlockChange', expect.anything());
     expect(ctx.meta.$statusCode).toBe(202);
+  });
+
+  test.each([
+    [
+      'block.created',
+      { blockerDid: 'did:plc:alice', subjectDid: MALLORY_DID },
+      'user-settings-api.applyRepoBlockChange'
+    ],
+    [
+      'block.deleted',
+      { blockerDid: 'did:plc:alice', subjectDid: MALLORY_DID },
+      'user-settings-api.applyRepoBlockChange'
+    ],
+    [
+      'listblock.created',
+      { subscriberDid: 'did:plc:alice', listUri: 'at://did:plc:lister/app.bsky.graph.list/3k' },
+      'user-settings-api.applyRepoListBlockChange'
+    ],
+    [
+      'listblock.deleted',
+      { subscriberDid: 'did:plc:alice', listUri: 'at://did:plc:lister/app.bsky.graph.list/3k' },
+      'user-settings-api.applyRepoListBlockChange'
+    ]
+  ])('%s: cached answers are dropped before and again after Settings changes', async (event, ids, action) => {
+    const service = createService(createSidecar());
+    const ctx = createCtx();
+    await service.receiveNotification(ctx, {
+      event,
+      ...ids,
+      blockerCanonicalAccountId: ALICE,
+      subscriberCanonicalAccountId: ALICE
+    });
+    const settingsCall = ctx.call.mock.calls.findIndex(([name]) => name === action);
+    expect(settingsCall).toBeGreaterThanOrEqual(0);
+    const settingsOrder = ctx.call.mock.invocationCallOrder[settingsCall];
+    const drops = ctx.broadcast.mock.calls
+      .map((call, index) => [call, ctx.broadcast.mock.invocationCallOrder[index]])
+      .filter(([[name, params]]) => name === INVALIDATE_EVENT && params.ownerUri === ALICE)
+      .map(([, order]) => order);
+    expect(drops.some(order => order < settingsOrder)).toBe(true);
+    expect(drops.some(order => order > settingsOrder)).toBe(true);
+  });
+
+  test('block.deleted: a check between the first drop and the Settings change does not stay cached', async () => {
+    // Alice unblocked Mallory in an ATProto app: the record is gone (the sidecar says so) and Settings follows.
+    const sidecar = createSidecar({ relationships: { [ALICE]: {} } });
+    const service = createService(sidecar);
+    const settings = { [ALICE]: new Set([MALLORY_DID]) };
+    const ctx = createCtx({ settings });
+    const base = ctx.call.getMockImplementation();
+    ctx.call.mockImplementation(async (action, params) => {
+      if (action === 'user-settings-api.applyRepoBlockChange') {
+        // A check runs after the first drop, before the entry goes: it reads the old entry.
+        expect(await service.relationshipOf(ctx, ALICE, MALLORY_DID)).toEqual({ blocking: true, blockedBy: false });
+        settings[ALICE].delete(MALLORY_DID);
+        return { created: 0, deleted: 1 };
+      }
+      return base(action, params);
+    });
+
+    await service.receiveNotification(ctx, {
+      event: 'block.deleted',
+      blockerDid: 'did:plc:alice',
+      subjectDid: MALLORY_DID,
+      blockerCanonicalAccountId: ALICE
+    });
+
+    expect(await service.relationshipOf(ctx, ALICE, MALLORY_DID)).toEqual({ blocking: false, blockedBy: false });
+  });
+
+  test('block.deleted: a check in flight across the Settings change does not cache its answer', async () => {
+    const sidecar = createSidecar({ relationships: { [ALICE]: {} } });
+    const sidecarFetch = sidecar.fetch.getMockImplementation();
+    let release;
+    const gate = new Promise(resolve => {
+      release = resolve;
+    });
+    let gated = true;
+    sidecar.fetch.mockImplementation(async (url, init) => {
+      if (gated) {
+        gated = false;
+        await gate;
+      }
+      return sidecarFetch(url, init);
+    });
+    const service = createService(sidecar);
+    const settings = { [ALICE]: new Set([MALLORY_DID]) };
+    const ctx = createCtx({ settings });
+    const base = ctx.call.getMockImplementation();
+    let inFlight;
+    ctx.call.mockImplementation(async (action, params) => {
+      if (action === 'user-settings-api.applyRepoBlockChange') {
+        // A check starts before the entry goes (it reads the old entry), and answers only after the notice.
+        inFlight = service.relationshipOf(ctx, ALICE, MALLORY_DID);
+        await new Promise(resolve => setImmediate(resolve));
+        settings[ALICE].delete(MALLORY_DID);
+        return { created: 0, deleted: 1 };
+      }
+      return base(action, params);
+    });
+
+    await service.receiveNotification(ctx, {
+      event: 'block.deleted',
+      blockerDid: 'did:plc:alice',
+      subjectDid: MALLORY_DID,
+      blockerCanonicalAccountId: ALICE
+    });
+    release();
+    await expect(inFlight).resolves.toEqual({ blocking: true, blockedBy: false });
+
+    expect(await service.relationshipOf(ctx, ALICE, MALLORY_DID)).toEqual({ blocking: false, blockedBy: false });
   });
 
   test('an invalid notice is refused', async () => {

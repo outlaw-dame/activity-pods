@@ -267,6 +267,18 @@ describe('BlockEnforcementMiddleware', () => {
       expect(bobHarness.podCall).not.toHaveBeenCalledWith('ldp.remote.get', expect.anything());
     });
 
+    test.each([
+      ['an id-only node', note => ({ id: note })],
+      ['an id-only node with a type', note => ({ id: note, type: 'Note' })],
+      ['a one-item array', note => [{ id: note }]]
+    ])('an Announce of a blocked actor’s post given as %s is dropped too', async (_label, wrap) => {
+      const note = `${MALLORY}/notes/3`;
+      const harness = createHarness({ objects: { [note]: { id: note, type: 'Note', attributedTo: MALLORY } } });
+      const { next, result } = inboxPost(harness, activityFrom(CAROL, 'Announce', { object: wrap(note) }));
+      await expect(result).resolves.toBeUndefined();
+      expect(next).not.toHaveBeenCalled();
+    });
+
     test('an Announce of a Create given by id that embeds a blocked actor’s Note is dropped', async () => {
       // A relay Carol does not block announces, by id, a Create whose actor is not blocked either.
       const create = 'https://relay-source.example/activities/create-1';
@@ -293,7 +305,16 @@ describe('BlockEnforcementMiddleware', () => {
         [create]: { id: create, type: 'Create', actor: CAROL, object: note },
         [note]: { id: note, type: 'Note', attributedTo: MALLORY }
       };
-      for (const objects of [embedded, embeddedActor, byId]) {
+      // The Create names its Note by a typed id-only node, or a one-item array of one: fetched as well.
+      const typedNode = {
+        [create]: { id: create, type: 'Create', actor: CAROL, object: { id: note, type: 'Note' } },
+        [note]: { id: note, type: 'Note', attributedTo: MALLORY }
+      };
+      const arrayNode = {
+        [create]: { id: create, type: 'Create', actor: CAROL, object: [{ id: note, type: 'Note' }] },
+        [note]: { id: note, type: 'Note', attributedTo: MALLORY }
+      };
+      for (const objects of [embedded, embeddedActor, byId, typedNode, arrayNode]) {
         const harness = createHarness({ objects });
         const { next, result } = inboxPost(harness, activityFrom(CAROL, 'Announce', { object: create }));
         // eslint-disable-next-line no-await-in-loop
@@ -312,6 +333,42 @@ describe('BlockEnforcementMiddleware', () => {
         }
       });
       const { next, result } = inboxPost(harness, activityFrom(CAROL, 'Announce', { object: create }));
+      await expect(result).resolves.toBe('stored');
+      expect(next).toHaveBeenCalledTimes(1);
+    });
+
+    test.each([
+      ['a typed id-only node', note => ({ id: note, type: 'Note' })],
+      ['a bare id', note => note],
+      ['a one-item array', note => [{ id: note }]]
+    ])(
+      'an Announce of an embedded Create whose actor is not blocked, of a blocked actor’s Note given as %s, is dropped',
+      async (_label, wrap) => {
+        // A relay Carol does not block announces an embedded Create by someone she does not block either; only the
+        // Note it names by reference is Mallory's.
+        const note = `${MALLORY}/notes/6`;
+        const harness = createHarness({ objects: { [note]: { id: note, type: 'Note', attributedTo: MALLORY } } });
+        const announce = activityFrom(CAROL, 'Announce', {
+          object: {
+            id: 'https://relay-source.example/activities/create-3',
+            type: 'Create',
+            actor: CAROL,
+            object: wrap(note)
+          }
+        });
+        const { next, result } = inboxPost(harness, announce);
+        await expect(result).resolves.toBeUndefined();
+        expect(next).not.toHaveBeenCalled();
+      }
+    );
+
+    test('an Announce of an embedded Create of a Note by someone not blocked, given by id, is stored', async () => {
+      const note = `${CAROL}/notes/7`;
+      const harness = createHarness({ objects: { [note]: { id: note, type: 'Note', attributedTo: CAROL } } });
+      const announce = activityFrom(CAROL, 'Announce', {
+        object: { id: `${CAROL}/activities/create-4`, type: 'Create', actor: CAROL, object: note }
+      });
+      const { next, result } = inboxPost(harness, announce);
       await expect(result).resolves.toBe('stored');
       expect(next).toHaveBeenCalledTimes(1);
     });

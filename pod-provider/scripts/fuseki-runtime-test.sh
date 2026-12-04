@@ -9,7 +9,8 @@
 #   3. that responses larger than the 32 KB buffer still arrive whole and correct.
 # With CONTROL=1 it first measures the same queries without the Jetty file, for the before/after numbers.
 #
-# Usage: scripts/fuseki-runtime-test.sh   (env: QUERIES=300 FUSEKI_NOFILE=1048576 CONTROL=0)
+# Usage: scripts/fuseki-runtime-test.sh   (env: QUERIES=300 FUSEKI_NOFILE=1048576 CONTROL=0 PORT=3046)
+# Safe next to a running deployment: it uses its own compose project, container, port and data directory.
 # Prints RESULT lines; exits non-zero on any failed check.
 
 set -euo pipefail
@@ -19,12 +20,30 @@ QUERIES="${QUERIES:-300}"; export FUSEKI_NOFILE="${FUSEKI_NOFILE:-1048576}"; CON
 [[ "${QUERIES}" =~ ^[0-9]+$ && "${FUSEKI_NOFILE}" =~ ^[0-9]+$ ]] || { echo 'QUERIES and FUSEKI_NOFILE must be numbers' >&2; exit 2; }
 SEMAPPS_JENA_PASSWORD="test-$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')"; export SEMAPPS_JENA_PASSWORD
 export FUSEKI_JVM_ARGS="${FUSEKI_JVM_ARGS:--Xmx1200M}"
-F=http://127.0.0.1:3030; AUTH="admin:${SEMAPPS_JENA_PASSWORD}"
-COMPOSE=(docker compose -f docker-compose.yml)
+PORT="${PORT:-3046}"; F="http://127.0.0.1:${PORT}"; AUTH="admin:${SEMAPPS_JENA_PASSWORD}"
+NAME=fuseki-runtime-test
+DATA="$(pwd)/data/fuseki_runtime_test"
+# The production service definition, isolated from any real deployment on this host: its own compose
+# project, container name, port and data directory, so `down -v` and the data reset never touch a
+# running stack or data/fuseki.
+cat > docker-compose-runtime-test.yml <<YML
+services:
+  fuseki:
+    container_name: ${NAME}
+    ports: !override
+      - '127.0.0.1:${PORT}:3030'
+    volumes: !override
+      - ${DATA}:/fuseki:z
+      - ./docker/fuseki/hardened-entrypoint.sh:/opt/apods/hardened-entrypoint.sh:ro
+      - ./docker/fuseki:/fuseki-maintenance:ro,z
+      - ./fuseki/jetty-small-output-buffer.xml:/fuseki-jetty/jetty-small-output-buffer.xml:ro,z
+YML
+COMPOSE=(docker compose -p "${NAME}" -f docker-compose.yml -f docker-compose-runtime-test.yml)
+trap 'rm -f docker-compose-runtime-test.yml docker-compose-runtime-control.yml' EXIT
 fail=0
 check() { if eval "$2"; then echo "PASS $1"; else echo "FAIL $1"; fail=1; fi; }
 
-in_fuseki() { docker exec fuseki sh -c "$1"; }
+in_fuseki() { docker exec "${NAME}" sh -c "$1"; }
 java_status() {
   in_fuseki 'for p in /proc/[0-9]*; do [ "$(cat $p/comm 2>/dev/null)" = java ] && { cat $p/'"$1"'; break; }; done'
 }
@@ -32,11 +51,11 @@ rss_anon_mb() { java_status status | awk '/^RssAnon:/{print int($2/1024)}'; }
 
 start() {
   "${COMPOSE[@]}" down -v --remove-orphans >/dev/null 2>&1 || true
-  sudo rm -rf data/fuseki 2>/dev/null || rm -rf data/fuseki
-  mkdir -p data/fuseki
+  sudo rm -rf "${DATA}" 2>/dev/null || rm -rf "${DATA}"
+  mkdir -p "${DATA}"
   "${COMPOSE[@]}" "$@" up -d fuseki >/dev/null
   for _ in $(seq 1 300); do curl -s -o /dev/null --max-time 2 "${F}/\$/ping" && return 0; sleep 1; done
-  docker logs --tail 80 fuseki >&2; echo 'Fuseki did not start' >&2; exit 1
+  docker logs --tail 80 "${NAME}" >&2; echo 'Fuseki did not start' >&2; exit 1
 }
 
 load_pod() {
@@ -67,7 +86,6 @@ if [ "${CONTROL}" = 1 ]; then
   load_pod
   echo "RESULT control (5 MB buffer): ${QUERIES} SELECTs grew Fuseki's anonymous memory by $(burst) MB"
   "${COMPOSE[@]}" -f docker-compose-runtime-control.yml down -v >/dev/null 2>&1 || true
-  rm -f docker-compose-runtime-control.yml
 fi
 
 start

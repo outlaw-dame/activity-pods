@@ -68,4 +68,4 @@ jobs:
         run: CONTROL=1 QUERIES=300 bash scripts/fuseki-runtime-test.sh
       - name: Fuseki log on failure
         if: failure()
-        run: docker logs --tail 200 fuseki || true
+        run: docker logs --tail 200 fuseki-runtime-test || true

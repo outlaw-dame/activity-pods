@@ -31,7 +31,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: '22.12.0'
+          node-version: '22.18.0'
       - name: Static-check cost probe
         run: node --check backend/scripts/benchmark-collective-membership-tdb2.js
       - name: Run ordered cardinalities on one physical runner

@@ -14,7 +14,7 @@
  * engine refuses to grow and the query stops with an error.
  */
 const { parentPort, workerData } = require('worker_threads');
-const { loadWithCappedWasmMemory } = require('../../utils/wasm-memory-cap');
+const { loadWithCappedWasmMemory } = require('../../utils/wasm-memory-cap.mts');
 
 const XSD_STRING = 'http://www.w3.org/2001/XMLSchema#string';
 const RDF_LANG_STRING = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#langString';

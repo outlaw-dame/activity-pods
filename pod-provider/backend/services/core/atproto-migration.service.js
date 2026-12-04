@@ -217,6 +217,13 @@ module.exports = {
           }).catch(() => {});
         }
 
+        // Rollback only deactivates the account here; it does not undo a PLC
+        // operation. Keep the step the move had reached so callers can tell
+        // whether the identity may still point at this server.
+        if (state.migrationState !== 'rolled_back') {
+          state.migrationRolledBackFromState =
+            state.migrationState === 'failed' ? state.migrationFailedFromState || null : state.migrationState || null;
+        }
         state.migrationState = 'rolled_back';
         state.migrationLastErrorCode = null;
         state.migrationLastErrorAt = null;
@@ -594,6 +601,7 @@ module.exports = {
         migrationLastErrorCode: state.migrationLastErrorCode,
         migrationLastErrorAt: state.migrationLastErrorAt,
         migrationFailedFromState: state.migrationFailedFromState || null,
+        migrationRolledBackFromState: state.migrationRolledBackFromState || null,
         migrationDryRun: Boolean(state.migrationDryRun),
         requiresConfirmation: state.migrationLastErrorCode === 'ATPROTO_MIGRATION_REQUIRES_CONFIRMATION' && !state.confirmedAt,
         confirmedAt: state.confirmedAt || null,

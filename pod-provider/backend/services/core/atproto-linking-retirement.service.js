@@ -16,9 +16,10 @@ const { Errors: WebErrors } = require('moleculer-web');
  *
  * An account whose move to this server (atproto-migration) is under way is
  * never detached: its binding stays external until the move's final write.
- * A failed move is skipped too unless it failed before changing anything
- * outside this server (migration_failed_unresolved: resolve it first). If the
- * migration state cannot be read, the account is skipped.
+ * A failed or rolled-back move is skipped too unless it stopped before
+ * changing anything outside this server (migration_failed_unresolved or
+ * migration_rollback_unresolved: resolve it first). If the migration state
+ * cannot be read, the account is skipped.
  *
  * Stored Bluesky sessions for linked accounts live in the sidecar's Redis and
  * are removed by the sidecar's own retirement script.
@@ -28,9 +29,9 @@ const MAX_PAGES = 5000; // hard stop: 1,000,000 bindings
 const MAX_LIMIT = 1000;
 
 // Migration states in which no move is running. Anything else (pending,
-// service_auth_ready, ... activated) means a move is mid-way. 'failed' is
-// handled separately: see failedMigrationIsSafe.
-const MIGRATION_IDLE_STATES = new Set(['none', 'completed', 'rolled_back']);
+// service_auth_ready, ... activated) means a move is mid-way. 'failed' and
+// 'rolled_back' are handled separately: see stoppedMigrationIsSafe.
+const MIGRATION_IDLE_STATES = new Set(['none', 'completed']);
 
 // Steps of a move that change nothing outside this server. A move that failed
 // from one of these left the identity where it was; a move that failed later
@@ -291,19 +292,29 @@ module.exports = {
       }
       const state = status?.migrationState;
       if (typeof state !== 'string') return 'migration_status_unknown';
-      if (state === 'failed') return this.failedMigrationIsSafe(status) ? null : 'migration_failed_unresolved';
+      if (state === 'failed') {
+        return this.stoppedMigrationIsSafe(status.migrationFailedFromState, status)
+          ? null
+          : 'migration_failed_unresolved';
+      }
+      if (state === 'rolled_back') {
+        return this.stoppedMigrationIsSafe(status.migrationRolledBackFromState, status)
+          ? null
+          : 'migration_rollback_unresolved';
+      }
       return MIGRATION_IDLE_STATES.has(state) ? null : 'migration_in_progress';
     },
 
     /**
-     * A failed move may be detached only when it is known to have failed
-     * before touching anything outside this server. preferences_migrated is
-     * the step right before the identity update: it is safe only while the
-     * move was never confirmed, because the PLC operation follows the
-     * confirmation. An older failed record without the step is never safe.
+     * A failed or rolled-back move may be detached only when it is known to
+     * have stopped before touching anything outside this server (a rollback
+     * deactivates the account here but does not undo a PLC operation).
+     * preferences_migrated is the step right before the identity update: it
+     * is safe only while the move was never confirmed, because the PLC
+     * operation follows the confirmation. An older record without the step
+     * is never safe.
      */
-    failedMigrationIsSafe(status) {
-      const from = status?.migrationFailedFromState;
+    stoppedMigrationIsSafe(from, status) {
       if (typeof from !== 'string') return false;
       if (MIGRATION_LOCAL_ONLY_STEPS.has(from)) return true;
       return from === 'preferences_migrated' && !status.confirmedAt;

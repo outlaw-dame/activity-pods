@@ -41,4 +41,18 @@ describe('atproto-migration failed state', () => {
     expect(state.migrationFailedFromState).toBeNull();
     expect(svc.statusResponse.call(svc, state, 'c').migrationFailedFromState).toBeNull();
   });
+
+  test('rollback keeps the step the move had reached, through a failure', async () => {
+    const svc = service();
+    svc.requireCorrelationId = () => 'c';
+    svc.getSecretBundle = async () => null;
+    svc.deleteSecretBundle = async () => {};
+    const state = { canonicalAccountId: 'https://pod.example/a', migrationState: 'identity_updated' };
+    await svc.markFailed.call(svc, state, { type: 'X' }, 'c1');
+    svc.getState = async () => state;
+    const ctx = { params: { canonicalAccountId: state.canonicalAccountId }, call: jest.fn() };
+    const result = await serviceDefinition.actions.rollbackMigration.handler.call(svc, ctx);
+    expect(result.migrationState).toBe('rolled_back');
+    expect(result.migrationRolledBackFromState).toBe('identity_updated');
+  });
 });

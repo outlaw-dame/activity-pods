@@ -168,7 +168,7 @@ describe('atproto-linking-retirement detach', () => {
     ]);
   });
 
-  test.each(['none', 'completed', 'rolled_back'])('migration state %s allows a detach', async state => {
+  test.each(['none', 'completed'])('migration state %s allows a detach', async state => {
     const { run } = createService(pages, { migrationState: () => state });
     expect((await run('detachAll', { confirm: true })).detachedCount).toBe(2);
   });
@@ -183,6 +183,28 @@ describe('atproto-linking-retirement detach', () => {
       migrationState: () => ({ migrationState: 'failed', migrationFailedFromState: from, confirmedAt })
     });
     expect((await run('detachAll', { confirm: true })).detachedCount).toBe(2);
+  });
+
+  test.each([
+    [{ migrationState: 'rolled_back', migrationRolledBackFromState: 'repo_imported' }, null],
+    [{ migrationState: 'rolled_back', migrationRolledBackFromState: 'preferences_migrated' }, null],
+    [{ migrationState: 'rolled_back' }, 'migration_rollback_unresolved'],
+    [
+      { migrationState: 'rolled_back', migrationRolledBackFromState: 'identity_updated' },
+      'migration_rollback_unresolved'
+    ],
+    [
+      {
+        migrationState: 'rolled_back',
+        migrationRolledBackFromState: 'preferences_migrated',
+        confirmedAt: '2026-12-04T00:00:00Z'
+      },
+      'migration_rollback_unresolved'
+    ]
+  ])('a rolled-back move is detached only when it never changed the identity: %p', async (answer, reason) => {
+    const { run } = createService(pages, { migrationState: () => answer });
+    const result = await run('detachAll', { confirm: true });
+    expect(result.results.map(r => r.reason)).toEqual([reason, reason]);
   });
 
   test.each([

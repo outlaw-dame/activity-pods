@@ -205,9 +205,12 @@ const MediaAudienceMiddleware = ({ baseUrl, settings: settingsOverride } = {}) =
   })();
 
   /**
-   * Public read held by posts in flight, per file: how many hold it, and
-   * whether one of them granted it (so a rollback may take it back). Once a
-   * post or profile write relying on the file succeeds, it is not revocable.
+   * Public read held by posts in flight, per file: how many hold it, whether
+   * one of them granted it (so a rollback may take it back), and whether a
+   * post or profile write relying on it has succeeded. A success is kept
+   * apart from `revocable`, which a grant still in flight when the success
+   * came may set afterwards: once anything relying on the file succeeded,
+   * public read is never taken back.
    * In-process: posts handled by another node don't see these holds.
    */
   const publicHolds = new Map();
@@ -216,7 +219,7 @@ const MediaAudienceMiddleware = ({ baseUrl, settings: settingsOverride } = {}) =
   const holdPublic = async (ctx, files, logger) => {
     const held = [];
     for (const resourceUri of files) {
-      const entry = publicHolds.get(resourceUri) || { holders: 0, revocable: false };
+      const entry = publicHolds.get(resourceUri) || { holders: 0, revocable: false, succeeded: false };
       entry.holders += 1;
       publicHolds.set(resourceUri, entry);
       const hold = { resourceUri, granted: false };
@@ -244,10 +247,10 @@ const MediaAudienceMiddleware = ({ baseUrl, settings: settingsOverride } = {}) =
       const entry = publicHolds.get(resourceUri);
       if (!entry) continue;
       entry.holders -= 1;
-      if (succeeded) entry.revocable = false;
+      if (succeeded) entry.succeeded = true;
       if (entry.holders > 0) continue;
       publicHolds.delete(resourceUri);
-      if (succeeded || !entry.revocable) continue;
+      if (entry.succeeded || !entry.revocable) continue;
       try {
         await ctx.call('webacl.resource.removeRights', {
           resourceUri,

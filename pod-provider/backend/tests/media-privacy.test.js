@@ -447,7 +447,7 @@ describe('MediaAudienceMiddleware: profile media and shared grants', () => {
   const BANNER = `${ALICE}/data/semapps/file/banner.png`;
 
   /** A pod whose ACLs and file types are kept in memory, shared by every call. */
-  const makePod = ({ promote = () => ({ queued: true }), actor = {} } = {}) => {
+  const makePod = ({ promote = () => ({ queued: true }), actor = {}, addRights } = {}) => {
     const anonRead = new Set();
     const calls = [];
     const handlers = {
@@ -456,7 +456,9 @@ describe('MediaAudienceMiddleware: profile media and shared grants', () => {
         throw Object.assign(new Error('not found'), { code: 404 });
       },
       'webacl.resource.isPublic': ({ resourceUri }) => anonRead.has(resourceUri),
-      'webacl.resource.addRights': ({ resourceUri }) => anonRead.add(resourceUri),
+      'webacl.resource.addRights': addRights
+        ? params => addRights(params, anonRead)
+        : ({ resourceUri }) => anonRead.add(resourceUri),
       'webacl.resource.removeRights': ({ resourceUri }) => anonRead.delete(resourceUri),
       'ldp.resource.get': ({ resourceUri }) => {
         if (resourceUri === ALICE) return actor;
@@ -604,6 +606,48 @@ describe('MediaAudienceMiddleware: profile media and shared grants', () => {
     await handler(post('b')); // finds FILE public, delivered successfully
     releaseA();
     await expect(a).rejects.toThrow('outbox failed');
+    expect(pod.anonRead.has(FILE)).toBe(true);
+  });
+
+  test("a grant that completes after another post succeeded doesn't make that success revocable", async () => {
+    // Grants of public read wait until the test lets each one through.
+    const pendingGrants = [];
+    const pod = makePod({
+      addRights: ({ resourceUri }, anonRead) =>
+        new Promise(resolve => pendingGrants.push(() => resolve(anonRead.add(resourceUri))))
+    });
+    const mw = MediaAudienceMiddleware({ baseUrl: BASE, settings: settings() });
+    const handler = mw.localAction(
+      async c => {
+        if (c.params.object.id === 'b') throw new Error('outbox failed');
+        return c.params;
+      },
+      { name: 'activitypub.outbox.post' }
+    );
+    const post = id =>
+      pod.ctxFor({
+        collectionUri: `${ALICE}/outbox`,
+        type: 'Create',
+        actor: ALICE,
+        to: [PUBLIC],
+        object: { id, type: 'Note', attachment: { type: 'Image', url: FILE } }
+      }).ctx;
+    const flush = () => new Promise(resolve => setImmediate(resolve));
+
+    // Both posts find the file private and ask for public read.
+    const a = handler(post('a'));
+    const b = handler(post('b'));
+    await flush();
+    expect(pendingGrants).toHaveLength(2);
+
+    // A's grant lands and A is delivered while B's grant is still pending.
+    pendingGrants[0]();
+    await a;
+    expect(pod.anonRead.has(FILE)).toBe(true);
+
+    // B's grant lands late, then B fails: A's media must stay public.
+    pendingGrants[1]();
+    await expect(b).rejects.toThrow('outbox failed');
     expect(pod.anonRead.has(FILE)).toBe(true);
   });
 

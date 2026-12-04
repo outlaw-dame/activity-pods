@@ -134,7 +134,8 @@ describe('mastodon-import', () => {
 
   test('blocks create a dashboard entry and a Block activity, skipping existing entries', async () => {
     const { run, created, posted } = createHarness({
-      existingBlocks: [{ subjectCanonicalId: '@old@one.example', subjectProtocol: 'ap' }]
+      existingBlocks: [{ subjectCanonicalId: '@old@one.example', subjectProtocol: 'ap' }],
+      blockedRows: [actorFor('old@one.example')]
     });
     const result = await run({ type: 'blocks', csv: 'old@one.example\nnew@two.example\n' });
 
@@ -143,6 +144,23 @@ describe('mastodon-import', () => {
       { container: 'blocks', data: { subjectCanonicalId: actorFor('new@two.example'), subjectProtocol: 'ap' } }
     ]);
     expect(posted).toHaveLength(1);
+  });
+
+  test('a block whose dashboard entry exists but whose Block never went out is completed on reimport', async () => {
+    const { run, created, posted } = createHarness({
+      existingBlocks: [
+        { subjectCanonicalId: '@half@one.example', subjectProtocol: 'ap' },
+        { subjectCanonicalId: actorFor('other@two.example'), subjectProtocol: 'ap' }
+      ]
+    });
+    const result = await run({ type: 'blocks', csv: 'half@one.example\nother@two.example\n' });
+
+    expect(result.counts).toEqual({ blocked: 2 });
+    expect(created).toEqual([]);
+    expect(posted.map(p => [p.type, p.object])).toEqual([
+      ['Block', actorFor('half@one.example')],
+      ['Block', actorFor('other@two.example')]
+    ]);
   });
 
   test('mutes create dashboard mute entries', async () => {

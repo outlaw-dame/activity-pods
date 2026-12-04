@@ -299,14 +299,23 @@ module.exports = {
       }
 
       const handleKey = row.account.toLowerCase();
-      if (state.existing.has(handleKey)) return { status: 'already_present' };
+      // A block's Settings entry can exist while its Block activity never went
+      // out (an earlier import stopped in between), so blocks are resolved and
+      // completed below instead of being skipped here.
+      if (type !== 'blocks' && state.existing.has(handleKey)) return { status: 'already_present' };
 
       // Resolution retries transient network errors itself (fediverse-move.safeFetchJson).
       const { actorUri } = await ctx.call('fediverse-move.resolveActor', { identifier: row.account, signAs: webId });
       if (actorUri === webId) return { status: 'skipped', reason: 'self' };
 
       const actorKey = actorUri.toLowerCase();
-      if (state.existing.has(actorKey) || claimed.has(actorKey)) return { status: 'already_present', actorUri };
+      if (claimed.has(actorKey)) return { status: 'already_present', actorUri };
+      if (state.existing.has(actorKey) || state.existing.has(handleKey)) {
+        claimed.add(actorKey);
+        if (type !== 'blocks') return { status: 'already_present', actorUri };
+        const posted = await this.ensureBlockActivity(ctx, webId, actorUri, state);
+        return posted ? { status: SUCCESS_STATUS.blocks, actorUri } : { status: 'already_present', actorUri };
+      }
       claimed.add(actorKey);
 
       if (type === 'following') return this.importFollow(ctx, webId, actorUri, state);
@@ -366,7 +375,6 @@ module.exports = {
     },
 
     async importBlock(ctx, webId, actorUri, state) {
-      const { actor, dataset } = state;
       await this.writeWithRetry(
         () =>
           ctx.call('user-settings-api.create', {
@@ -375,24 +383,33 @@ module.exports = {
           }),
         { confirm: () => this.hasSettingsEntry(ctx, 'blocks', actorUri) }
       );
+      await this.ensureBlockActivity(ctx, webId, actorUri, state);
+      return { status: SUCCESS_STATUS.blocks, actorUri };
+    },
 
+    /**
+     * Sends the Block activity unless the account is already in the blocked
+     * collection (activitypub.blocked fills it when the Block goes out).
+     * Returns true when it sent one.
+     */
+    async ensureBlockActivity(ctx, webId, actorUri, state) {
+      const { actor, dataset } = state;
       const blockedCollection = blockedCollectionOf(actor);
       const alreadyInCollection = await this.hasRow(ctx, dataset, buildBlockLookupQuery, blockedCollection, actorUri);
-      if (!alreadyInCollection && idOf(actor.outbox)) {
-        await this.writeWithRetry(
-          () =>
-            ctx.call('activitypub.outbox.post', {
-              collectionUri: actor.outbox,
-              '@context': 'https://www.w3.org/ns/activitystreams',
-              type: 'Block',
-              actor: webId,
-              object: actorUri,
-              to: actorUri
-            }),
-          { confirm: () => this.hasRow(ctx, dataset, buildOutboxBlockLookupQuery, actor.outbox, actorUri) }
-        );
-      }
-      return { status: SUCCESS_STATUS.blocks, actorUri };
+      if (alreadyInCollection || !idOf(actor.outbox)) return false;
+      await this.writeWithRetry(
+        () =>
+          ctx.call('activitypub.outbox.post', {
+            collectionUri: actor.outbox,
+            '@context': 'https://www.w3.org/ns/activitystreams',
+            type: 'Block',
+            actor: webId,
+            object: actorUri,
+            to: actorUri
+          }),
+        { confirm: () => this.hasRow(ctx, dataset, buildOutboxBlockLookupQuery, actor.outbox, actorUri) }
+      );
+      return true;
     },
 
     async importMute(ctx, actorUri, row) {

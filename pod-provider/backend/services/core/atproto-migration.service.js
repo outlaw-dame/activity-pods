@@ -217,6 +217,13 @@ module.exports = {
           }).catch(() => {});
         }
 
+        // Rollback only deactivates the account here; it does not undo a PLC
+        // operation. Keep the step the move had reached so callers can tell
+        // whether the identity may still point at this server.
+        if (state.migrationState !== 'rolled_back') {
+          state.migrationRolledBackFromState =
+            state.migrationState === 'failed' ? state.migrationFailedFromState || null : state.migrationState || null;
+        }
         state.migrationState = 'rolled_back';
         state.migrationLastErrorCode = null;
         state.migrationLastErrorAt = null;
@@ -593,6 +600,9 @@ module.exports = {
         migrationCompletedAt: state.migrationCompletedAt,
         migrationLastErrorCode: state.migrationLastErrorCode,
         migrationLastErrorAt: state.migrationLastErrorAt,
+        migrationFailedFromState: state.migrationFailedFromState || null,
+        migrationRolledBackFromState: state.migrationRolledBackFromState || null,
+        migrationHighestStep: state.migrationHighestStep || null,
         migrationDryRun: Boolean(state.migrationDryRun),
         requiresConfirmation: state.migrationLastErrorCode === 'ATPROTO_MIGRATION_REQUIRES_CONFIRMATION' && !state.confirmedAt,
         confirmedAt: state.confirmedAt || null,
@@ -614,6 +624,15 @@ module.exports = {
         throw new Error(`Invalid migration state: ${migrationState}`);
       }
       state.migrationState = migrationState;
+      // The furthest step any attempt reached. A resume starts again from
+      // pending, but a PLC operation sent by an earlier attempt stays sent,
+      // so this is never lowered.
+      const reached = MIGRATION_STATES.indexOf(migrationState);
+      const highest = MIGRATION_STATES.indexOf(state.migrationHighestStep || 'none');
+      if (!TERMINAL_STATES.has(migrationState) && reached > highest) {
+        state.migrationHighestStep = migrationState;
+      }
+      state.migrationFailedFromState = null;
       state.migrationLastErrorCode = null;
       state.migrationLastErrorAt = null;
       state.updatedAt = nowIso();
@@ -622,6 +641,11 @@ module.exports = {
     },
 
     async markFailed(state, error, correlationId) {
+      // Keep the last step reached: it tells whether the move had already
+      // changed anything outside this server (PLC operation, activation).
+      if (state.migrationState !== 'failed') {
+        state.migrationFailedFromState = state.migrationState || null;
+      }
       state.migrationState = 'failed';
       state.migrationLastErrorCode = String(error?.type || error?.code || 'ATPROTO_MIGRATION_VERIFICATION_FAILED');
       state.migrationLastErrorAt = nowIso();

@@ -1604,6 +1604,33 @@ module.exports = {
       return this.dispatchMonthlyModerationSummaryInternal(ctx, webId, { force, reason });
     },
 
+    /**
+     * Internal (no HTTP alias): turn off ATProto moderation sync for an
+     * account and forget the stored sign-in (identifier and encrypted app
+     * password) of the outside account it used. Called when a linked
+     * external ATProto account is detached. Never returns the secret.
+     */
+    async clearAtprotoSyncConfigInternal(ctx) {
+      const webId = this.requireWebIdParam(ctx.params?.webId);
+      const existing = await this.getAtprotoSyncConfigValue(ctx, webId);
+      if (!existing.resourceUri) {
+        return { cleared: false, reason: 'not_configured' };
+      }
+      if (!existing.enabled && !existing.identifier && !existing.encryptedSecret && !existing.pdsUrl) {
+        return { cleared: false, reason: 'already_clear' };
+      }
+      await this.upsertAtprotoSyncConfig(ctx, webId, {
+        ...existing,
+        enabled: false,
+        pdsUrl: null,
+        identifier: null,
+        encryptedSecret: null,
+        lastSyncError: null,
+        updatedAt: new Date().toISOString()
+      });
+      return { cleared: true };
+    },
+
     async list(ctx) {
       const webId = this.requireWebId(ctx);
       const c = this.requireContainer(ctx.params.container);

@@ -3,7 +3,7 @@ const urlJoin = require('url-join');
 const { arrayOf } = require('@semapps/ldp');
 const { ACTIVITY_TYPES, ActivitiesHandlerMixin } = require('@semapps/activitypub');
 const { MIME_TYPES } = require('@semapps/mime-types');
-const matchActivity = require('@semapps/activitypub/utils/matchActivity');
+const { matchActivity } = require('@semapps/activitypub');
 
 const getAnnouncesGroupUri = eventUri => {
   const uri = new URL(eventUri);

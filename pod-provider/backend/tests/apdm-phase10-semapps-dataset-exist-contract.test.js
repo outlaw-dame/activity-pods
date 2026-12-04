@@ -1,99 +1,89 @@
 'use strict';
 
 const fs = require('fs');
-const path = require('path');
+const { SEMAPPS_VERSION, locatePinnedFile } = require('../scripts/lib/semapps-dist-patch');
 
+// Phase 10 memoises triplestore.dataset.exist within one local-delivery scope. That is
+// only safe while exist is a read: it must never create, delete or change a dataset.
+// SemApps 1.3.6 (bd70818d) added a per-process cache of positive answers to the same
+// action; it is still a read of Fuseki and a boolean result. The guard-cache middleware
+// clears that cache before every check that reaches Fuseki (see
+// middlewares/apdm-dataset-exist-guard-cache.js), so a dataset deleted on another node
+// is not reported as existing.
 const EXPECTED_PACKAGE = '@semapps/triplestore';
-const EXPECTED_VERSION = '1.1.4';
-
-function findPackageRoot() {
-  let current = path.dirname(require.resolve(EXPECTED_PACKAGE));
-  while (current !== path.dirname(current)) {
-    const packageJsonPath = path.join(current, 'package.json');
-    if (fs.existsSync(packageJsonPath)) {
-      const packageJson = JSON.parse(fs.readFileSync(packageJsonPath, 'utf8'));
-      if (packageJson.name === EXPECTED_PACKAGE) return { root: current, packageJson };
-    }
-    current = path.dirname(current);
-  }
-  throw new Error(`Could not locate ${EXPECTED_PACKAGE}`);
-}
-
-function walkJavaScriptFiles(directory) {
-  const files = [];
-  for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
-    const entryPath = path.join(directory, entry.name);
-    if (entry.isDirectory()) files.push(...walkJavaScriptFiles(entryPath));
-    else if (/\.(?:c?js|mjs)$/u.test(entry.name)) files.push(entryPath);
-  }
-  return files;
-}
+const RELATIVE_PATH = 'subservices/dataset.js';
 
 function extractDatasetExistBlock(source) {
-  const start = source.indexOf('async exist(ctx) {');
-  if (start === -1) throw new Error('Pinned SemApps dataset service no longer exposes async exist(ctx)');
-
-  // The compiled 1.1.4 service places list immediately after exist, but build
-  // formatting/indentation is not part of the semantic contract. Find the next
-  // action token rather than pinning whitespace so only meaningful drift fails.
-  const searchFrom = start + 'async exist(ctx) {'.length;
-  const endMarkers = ['async list()', 'list: {', 'async list(ctx)'];
-  const end = endMarkers
-    .map(marker => source.indexOf(marker, searchFrom))
-    .filter(index => index !== -1)
-    .sort((a, b) => a - b)[0];
-  if (end === undefined) throw new Error('Could not isolate pinned SemApps dataset.exist action boundary');
-
+  const startMarker = '        exist: {\n';
+  const start = source.indexOf(startMarker);
+  if (start === -1) throw new Error('Pinned SemApps dataset service no longer exposes an exist action');
+  if (source.indexOf(startMarker, start + 1) !== -1)
+    throw new Error('Pinned SemApps dataset service declares exist twice');
+  const end = source.indexOf('\n        },\n', start);
+  if (end === -1) throw new Error('Could not isolate pinned SemApps dataset.exist action boundary');
   return source.slice(start, end);
 }
 
-function isReviewedDatasetExistArtifact(source) {
-  if (!source.includes("name: 'triplestore.dataset'")) return false;
-  try {
-    const block = extractDatasetExistBlock(source);
-    return block.includes("'$/datasets/'") && block.includes('response.status === 200');
-  } catch (_error) {
-    return false;
-  }
+function readPinnedDatasetService() {
+  const { manifest, file } = locatePinnedFile(EXPECTED_PACKAGE, RELATIVE_PATH, { label: '[APDM-P10]' });
+  return { manifest, source: fs.readFileSync(file, 'utf8') };
 }
 
 describe('APDM Phase 10 pinned SemApps dataset.exist contract', () => {
-  test('fails closed if the reviewed pure GET-to-boolean contract drifts', () => {
-    const { root, packageJson } = findPackageRoot();
-    expect(packageJson.version).toBe(EXPECTED_VERSION);
+  test('exist is still a read of Fuseki that returns a boolean', () => {
+    const { manifest, source } = readPinnedDatasetService();
+    expect(manifest.version).toBe(SEMAPPS_VERSION);
+    expect(source).toContain("name: 'triplestore.dataset'");
 
-    const candidates = walkJavaScriptFiles(root).filter(file =>
-      isReviewedDatasetExistArtifact(fs.readFileSync(file, 'utf8'))
-    );
-
-    expect(candidates).toHaveLength(1);
-    const source = fs.readFileSync(candidates[0], 'utf8');
     const existBlock = extractDatasetExistBlock(source);
-
     expect(existBlock).toContain('const { dataset } = ctx.params;');
-    expect(existBlock).toContain("urlJoin(this.settings.url, '$/datasets/', dataset)");
-    expect(existBlock).toContain('headers: this.headers');
-    expect(existBlock).toContain('return response.status === 200;');
+    expect(existBlock).toContain('if (this.existingDatasets.has(dataset))\n                    return true;');
+    expect(existBlock).toContain(
+      "fetch(urlJoin(this.settings.url, '$/datasets/', dataset), {\n                    headers: this.headers\n                })"
+    );
+    expect(existBlock).toContain(
+      'if (response.status === 200) {\n                    this.existingDatasets.add(dataset);\n                    return true;\n                }'
+    );
+    expect(existBlock).toContain('return false;');
+    // No request method other than the default GET, no body, and no other action called.
     expect(existBlock).not.toMatch(/method\s*:/u);
+    expect(existBlock).not.toMatch(/body\s*:/u);
+    expect(existBlock).not.toMatch(/ctx\.call|broker\.call|this\.actions\./u);
   });
 
-  test('extractor ignores formatting and excludes neighboring mutating actions', () => {
+  test('the upstream positive cache is only filled by exist and only emptied by delete', () => {
+    const { source } = readPinnedDatasetService();
+    const adds = source.split('this.existingDatasets.add(').length - 1;
+    const deletes = source.split('this.existingDatasets.delete(').length - 1;
+    expect(adds).toBe(1);
+    expect(deletes).toBe(1);
+    expect(extractDatasetExistBlock(source)).toContain('this.existingDatasets.add(dataset)');
+  });
+
+  test('extractor isolates exist and excludes the neighbouring list action', () => {
     const source = [
-      "name: 'triplestore.dataset',",
-      'async exist(ctx) {',
-      '  const { dataset } = ctx.params;',
-      "  const response = await fetch(urlJoin(this.settings.url, '$/datasets/', dataset), { headers: this.headers });",
-      '  return response.status === 200;',
-      '},',
-      '        async list() {',
-      "  return fetch('/datasets', { method: 'POST' });",
-      '}'
+      "        name: 'triplestore.dataset',",
+      '        exist: {',
+      '            async handler(ctx) {',
+      '                const { dataset } = ctx.params;',
+      "                return (await fetch(urlJoin(this.settings.url, '$/datasets/', dataset))).status === 200;",
+      '            }',
+      '        },',
+      '        list: {',
+      "            async handler() { return fetch('/datasets', { method: 'POST' }); }",
+      '        },',
+      ''
     ].join('\n');
 
     const block = extractDatasetExistBlock(source);
-    expect(block).toContain('response.status === 200');
+    expect(block).toContain('status === 200');
     expect(block).not.toContain("method: 'POST'");
+  });
+
+  test('extractor refuses a second exist declaration', () => {
+    const one = '        exist: {\n            async handler() { return true; }\n        },\n';
+    expect(() => extractDatasetExistBlock(one + one)).toThrow('declares exist twice');
   });
 });
 
-module.exports = { extractDatasetExistBlock, isReviewedDatasetExistArtifact };
+module.exports = { extractDatasetExistBlock };

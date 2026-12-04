@@ -727,6 +727,10 @@ module.exports = {
             error: errorMessage(error)
           });
         }
+        // Again once Settings changed (or may have, on a failure part-way): a check that ran between the first
+        // drop and the Settings change read the old entry with the new repo state and must not stay cached
+        // (each drop also moves the generation, so a check still in flight does not cache its answer).
+        await this.dropCachedOwners(ctx, [blockerCanonicalAccountId]);
       }
       ctx.meta.$statusCode = 202;
       return { ok: true, settings };
@@ -756,12 +760,18 @@ module.exports = {
             error: errorMessage(error)
           });
         }
+        // Again once Settings changed: see receiveBlockNotice.
+        await this.dropCachedOwners(ctx, [subscriberCanonicalAccountId]);
       }
       ctx.meta.$statusCode = 202;
       return { ok: true, settings };
     },
 
-    /** A subscribed list's members changed: answers cached for its subscribers and the members are stale. */
+    /**
+     * A subscribed list's members changed: answers cached for its subscribers and the members are stale. Nothing
+     * in Settings changes here (the members are the sidecar's), so one drop is enough: it moves the generation, so
+     * a check already in flight with the old membership does not cache its answer.
+     */
     async receiveListMembersNotice(ctx, params) {
       if (!listUriOf(params.listUri)) {
         ctx.meta.$statusCode = 400;

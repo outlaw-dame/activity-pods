@@ -324,6 +324,64 @@ describe('MediaAudienceMiddleware', () => {
     expect(calls.some(c => c.action === 'media-pipeline-emitter.promote')).toBe(false);
   });
 
+  test('a public bare Note (no Create around it) makes its attached file public', async () => {
+    const { calls, posted } = await run(
+      {
+        type: 'Note',
+        attributedTo: ALICE,
+        to: [PUBLIC],
+        attachment: [{ type: 'Image', url: FILE }]
+      },
+      { typesByUri: { [FILE]: [FILE_TYPE] } }
+    );
+    // The bare object is passed on as it came, for SemApps to wrap.
+    expect(posted.type).toBe('Note');
+    expect(posted.object).toBeUndefined();
+    expect(posted.attachment[0].url).toBe(FILE);
+    const order = calls.map(c => c.action);
+    expect(order.indexOf('webacl.resource.addRights')).toBeGreaterThan(-1);
+    expect(order.indexOf('webacl.resource.addRights')).toBeLessThan(order.indexOf('next'));
+    expect(calls.find(c => c.action === 'webacl.resource.addRights').params).toEqual({
+      resourceUri: FILE,
+      additionalRights: { anon: { read: true } },
+      webId: 'system'
+    });
+    expect(calls.filter(c => c.action === 'media-pipeline-emitter.promote').map(c => c.params.resourceUri)).toEqual([
+      FILE
+    ]);
+  });
+
+  test('a followers-only bare Note shares its file with its recipients and links it with a capability', async () => {
+    const followers = ['https://remote.example/users/bea'];
+    const { calls, posted } = await run(
+      {
+        type: 'Note',
+        attributedTo: ALICE,
+        to: [`${ALICE}/followers`],
+        attachment: { type: 'Image', url: FILE }
+      },
+      { recipients: followers, typesByUri: { [FILE]: [FILE_TYPE] } }
+    );
+    expect(posted.type).toBe('Note');
+    expect(posted.to).toEqual([`${ALICE}/followers`]);
+    expect(posted.object).toBeUndefined();
+    const { uri, cap } = signing.splitCapability(posted.attachment.url);
+    expect(uri).toBe(FILE);
+    expect(cap).toBeTruthy();
+    const grants = calls.filter(c => c.action === 'webacl.resource.addRights');
+    expect(grants.map(c => c.params.additionalRights)).toEqual([{ user: { uri: followers, read: true } }]);
+  });
+
+  test('a bare activity of another type, or an object of an unknown type, passes straight through', async () => {
+    for (const activity of [
+      { type: 'Like', actor: ALICE, to: [PUBLIC], object: NOTE, attachment: { url: FILE } },
+      { type: 'pair:Thing', attributedTo: ALICE, to: [PUBLIC], attachment: { url: FILE } }
+    ]) {
+      const { calls } = await run(activity, { typesByUri: { [FILE]: [FILE_TYPE] } });
+      expect(calls.map(c => c.action)).toEqual(['next']);
+    }
+  });
+
   test('no capability rewrite when capabilities are off', async () => {
     const { ctx } = makeCtx(
       {

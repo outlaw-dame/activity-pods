@@ -15,6 +15,8 @@ const AS_NAMESPACE = 'https://www.w3.org/ns/activitystreams#';
 const PUBLIC_ADDRESSES = new Set([`${AS_NAMESPACE}Public`, 'as:Public', 'Public']);
 const ACTOR_TYPES = new Set(['Application', 'Group', 'Organization', 'Person', 'Service']);
 const ADDRESS_FIELDS = ['to', 'bto', 'cc', 'bcc', 'audience'];
+// Activities that carry content as their object: an Announce of one is checked for the content's author too.
+const CONTENT_ACTIVITY_TYPES = ['Create', 'Update'];
 
 // Characters that make a URI unusable in a SPARQL IRI (sanitizeSparqlQuery would throw on them).
 const UNSAFE_IRI_CHARS = /[\s<>"{}|\\^`]/u;
@@ -226,18 +228,45 @@ function actorsToCheck(activity) {
   return [...new Set(actors.filter(isHttpUri))];
 }
 
+/** The one item of a one-item array, or the value as it is. */
+function soleObject(value) {
+  return Array.isArray(value) && value.length === 1 ? value[0] : value;
+}
+
 /**
- * The object of an Announce given by reference only: a bare id string, or a node that carries an id but no
- * author (`{ "id": ... }`, possibly with a type). Its author is known once it is fetched, so both forms are
- * dereferenced alike and changing the representation cannot skip the check.
+ * The id of a node given by reference only: a bare id string, or a node that carries an id but nothing that says
+ * who wrote it (no attributedTo or actor, here or one level down, and not itself an actor), possibly with a type.
+ * Its author is known once it is fetched, so both forms are dereferenced alike and changing the representation
+ * cannot skip the check. null for a node that names its author (checked as it is) or has no usable id.
+ */
+function unresolvedReference(value) {
+  const node = soleObject(value);
+  if (typeof node === 'string') return isHttpUri(node) ? node : null;
+  if (!isObject(node) || authorsOfObject(node, 1).length > 0) return null;
+  const id = idOf(node);
+  return isHttpUri(id) ? id : null;
+}
+
+/**
+ * The id of the object a Create / Update names by reference only (see unresolvedReference), or null: such an
+ * activity can carry, by id, a Note attributed to a blocked actor while its own actor is not blocked. Used for an
+ * Create / Update embedded in an Announce (objectToDereference) and for one fetched by id (the block-enforcement
+ * service), so both are checked alike.
+ */
+function innerObjectToDereference(activity) {
+  if (!isObject(activity) || !CONTENT_ACTIVITY_TYPES.some(type => hasType(activity, type))) return null;
+  return unresolvedReference(activity.object);
+}
+
+/**
+ * What an Announce carries by reference only, to be fetched for its author: its object given by reference
+ * (unresolvedReference), or else, when its object is an embedded Create / Update, that activity's own object given
+ * by reference (innerObjectToDereference). An embedded Create whose actor is not blocked so cannot carry a
+ * blocked author's Note by id past the check.
  */
 function objectToDereference(activity) {
   if (!isObject(activity) || !hasType(activity, 'Announce')) return null;
-  const object = Array.isArray(activity.object) && activity.object.length === 1 ? activity.object[0] : activity.object;
-  if (typeof object === 'string') return isHttpUri(object) ? object : null;
-  if (!isObject(object) || authorsOfObject(object, 1).length > 0) return null;
-  const id = idOf(object);
-  return isHttpUri(id) ? id : null;
+  return unresolvedReference(activity.object) || innerObjectToDereference(soleObject(activity.object));
 }
 
 /** Actors the activity names directly in to / bto / cc / bcc / audience (not through a collection). */
@@ -398,6 +427,7 @@ module.exports = {
   hasType,
   idOf,
   idsOf,
+  innerObjectToDereference,
   isAlwaysAllowed,
   isEnabled,
   isHttpUri,
@@ -411,6 +441,7 @@ module.exports = {
   sameUri,
   splitRecipients,
   typesOf,
+  unresolvedReference,
   uriVariants,
   warnThrottled
 };

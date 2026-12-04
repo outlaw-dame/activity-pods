@@ -337,6 +337,42 @@ describe('BlockEnforcementMiddleware', () => {
       expect(next).toHaveBeenCalledTimes(1);
     });
 
+    test.each([
+      ['a typed id-only node', note => ({ id: note, type: 'Note' })],
+      ['a bare id', note => note],
+      ['a one-item array', note => [{ id: note }]]
+    ])(
+      'an Announce of an embedded Create whose actor is not blocked, of a blocked actor’s Note given as %s, is dropped',
+      async (_label, wrap) => {
+        // A relay Carol does not block announces an embedded Create by someone she does not block either; only the
+        // Note it names by reference is Mallory's.
+        const note = `${MALLORY}/notes/6`;
+        const harness = createHarness({ objects: { [note]: { id: note, type: 'Note', attributedTo: MALLORY } } });
+        const announce = activityFrom(CAROL, 'Announce', {
+          object: {
+            id: 'https://relay-source.example/activities/create-3',
+            type: 'Create',
+            actor: CAROL,
+            object: wrap(note)
+          }
+        });
+        const { next, result } = inboxPost(harness, announce);
+        await expect(result).resolves.toBeUndefined();
+        expect(next).not.toHaveBeenCalled();
+      }
+    );
+
+    test('an Announce of an embedded Create of a Note by someone not blocked, given by id, is stored', async () => {
+      const note = `${CAROL}/notes/7`;
+      const harness = createHarness({ objects: { [note]: { id: note, type: 'Note', attributedTo: CAROL } } });
+      const announce = activityFrom(CAROL, 'Announce', {
+        object: { id: `${CAROL}/activities/create-4`, type: 'Create', actor: CAROL, object: note }
+      });
+      const { next, result } = inboxPost(harness, announce);
+      await expect(result).resolves.toBe('stored');
+      expect(next).toHaveBeenCalledTimes(1);
+    });
+
     test('over HTTP, nothing is done for a blocked sender until the body digest verifies', async () => {
       const follow = activityFrom(MALLORY, 'Follow', { object: ALICE });
       const httpMeta = { skipSignatureValidation: false, rawBody: '{}', originalHeaders: { digest: 'x' } };

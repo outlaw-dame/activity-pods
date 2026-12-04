@@ -229,7 +229,7 @@ jobs:
             sudo cp measurements/data-digest.json "results/${variant}/data-digest.json"
             # Errors the app logged and swallowed during this variant (they can explain a data difference).
             echo "=== BACKEND ERRORS ${variant} ==="
-            ${COMPOSE} logs --no-color backend 2>/dev/null | grep -E 'Error when posting|processors failed|ERROR |\[ERROR\]|level":"error' | tail -15 || true
+            ${COMPOSE} logs --no-color backend 2>/dev/null | grep -E 'Error when posting|processors failed|ERROR |\[ERROR\]|level":"error|\[conversation-context\]|Combined local write' | grep -v 'native observation' | tail -15 || true
             sudo chmod a+r "results/${variant}/data-digest.json"
           }
           for variant in ${VARIANTS}; do run_variant "${variant}"; done

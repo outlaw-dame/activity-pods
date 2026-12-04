@@ -1,0 +1,193 @@
+diff --git a/src/backup.rs b/src/backup.rs
+index 5f81d86..4768409 100644
+--- a/src/backup.rs
++++ b/src/backup.rs
+@@ -93,7 +93,7 @@ fn to_json(id: u64, task: &Task) -> Value {
+ pub fn start(app: &Arc<App>, dataset: &str) -> Result<u64, String> {
+     let store = app
+         .datasets
+-        .get(dataset)
++        .get(dataset, false)
+         .map_err(|e| e.to_string())?
+         .ok_or_else(|| format!("Unknown dataset {dataset}"))?;
+     let dir = app.config.base.join("backups");
+diff --git a/src/datasets.rs b/src/datasets.rs
+index 5e36fdf..d0bde9b 100644
+--- a/src/datasets.rs
++++ b/src/datasets.rs
+@@ -19,6 +19,7 @@ pub struct Datasets {
+     flush_after: Duration,
+     close_after: Duration,
+     max_open: usize,
++    read_only_reopen: bool,
+     options: StoreOptions,
+     state: Mutex<State>,
+ }
+@@ -55,6 +56,9 @@ struct Entry {
+     store: Arc<Dataset>,
+     last_used: Instant,
+     flushed: bool,
++    /// Opened read-only: reopening a Pod just to read it then writes nothing (no new MANIFEST, WAL or OPTIONS
++    /// file, no fsync). The first write reopens it read-write.
++    writable: bool,
+ }
+ 
+ type Closing = (String, Arc<Dataset>, Arc<Signal>);
+@@ -97,6 +101,7 @@ impl Datasets {
+             flush_after: Duration::from_secs(config.flush_after),
+             close_after: Duration::from_secs(config.close_after),
+             max_open: config.max_open_datasets.max(1),
++            read_only_reopen: std::env::var("READ_ONLY_REOPEN").map_or(true, |v| v != "false"),
+             options: StoreOptions::default()
+                 .with_max_open_files(config.max_open_files)
+                 .with_write_buffer_size(config.write_buffer_size)
+@@ -140,7 +145,7 @@ impl Datasets {
+         self.lock().open.len()
+     }
+ 
+-    pub fn get(&self, name: &str) -> Result<Option<Arc<Dataset>>, StorageError> {
++    pub fn get(&self, name: &str, write: bool) -> Result<Option<Arc<Dataset>>, StorageError> {
+         if !is_valid_name(name) {
+             return Ok(None);
+         }
+@@ -152,7 +157,18 @@ impl Datasets {
+             if let Some(entry) = state.open.get_mut(name) {
+                 entry.last_used = Instant::now();
+                 entry.flushed = false;
+-                return Ok(Some(Arc::clone(&entry.store)));
++                if entry.writable || !write {
++                    return Ok(Some(Arc::clone(&entry.store)));
++                }
++                // Upgrade: close the read-only instance once no request uses it, then open read-write
++                let (_, old, signal) = take(&mut state, name.to_owned());
++                drop(state);
++                let started = Instant::now();
++                while Arc::strong_count(&old) > 1 && started.elapsed() < Duration::from_secs(60) {
++                    thread::sleep(Duration::from_millis(1));
++                }
++                drop(old);
++                return self.open(name, &signal, true);
+             }
+             if let Some(signal) = state.busy.get(name).map(Arc::clone) {
+                 drop(state);
+@@ -164,7 +180,7 @@ impl Datasets {
+             }
+             break mark_busy(&mut state, name);
+         };
+-        self.open(name, &signal)
++        self.open(name, &signal, write)
+     }
+ 
+     /// Returns false if the dataset already exists
+@@ -180,12 +196,17 @@ impl Datasets {
+             fs::create_dir_all(self.path(name))?;
+             mark_busy(&mut state, name)
+         };
+-        self.open(name, &signal)?;
++        self.open(name, &signal, true)?;
+         Ok(true)
+     }
+ 
+-    fn open(&self, name: &str, signal: &Signal) -> Result<Option<Arc<Dataset>>, StorageError> {
+-        let result = Store::open_with_options(self.path(name), self.options.clone());
++    fn open(&self, name: &str, signal: &Signal, write: bool) -> Result<Option<Arc<Dataset>>, StorageError> {
++        let result = if write || !self.read_only_reopen {
++            Store::open_with_options(self.path(name), self.options.clone())
++        } else {
++            Store::open_read_only(self.path(name))
++        };
++        let writable = write || !self.read_only_reopen;
+         let (result, evicted) = {
+             let mut state = self.lock();
+             state.busy.remove(name);
+@@ -201,6 +222,7 @@ impl Datasets {
+                             store: Arc::clone(&store),
+                             last_used: Instant::now(),
+                             flushed: false,
++                            writable,
+                         },
+                     );
+                     let evicted = self.take_excess(&mut state);
+@@ -299,7 +321,7 @@ impl Datasets {
+             let to_flush = state
+                 .open
+                 .iter_mut()
+-                .filter(|(_, e)| !e.flushed && e.last_used.elapsed() >= self.flush_after)
++                .filter(|(_, e)| e.writable && !e.flushed && e.last_used.elapsed() >= self.flush_after)
+                 .map(|(n, e)| {
+                     e.flushed = true;
+                     (n.clone(), Arc::clone(&e.store))
+diff --git a/src/http.rs b/src/http.rs
+index 93a5cb0..88fabda 100644
+--- a/src/http.rs
++++ b/src/http.rs
+@@ -117,9 +117,9 @@ fn dataset_json(name: String) -> Value {
+     json!({ "ds.name": format!("/{name}"), "ds.state": true })
+ }
+ 
+-fn get_store(app: &App, name: &str) -> Result<Arc<Dataset>, HttpError> {
++fn get_store(app: &App, name: &str, write: bool) -> Result<Arc<Dataset>, HttpError> {
+     app.datasets
+-        .get(name)
++        .get(name, write)
+         .map_err(internal_server_error)?
+         .ok_or_else(|| not_found(name))
+ }
+@@ -194,7 +194,7 @@ fn sparql_endpoint(
+         },
+         _ => return Err(method_not_allowed()),
+     };
+-    let store = get_store(app, name)?;
++    let store = get_store(app, name, matches!(operation, Operation::Update(_)))?;
+     match operation {
+         Operation::Query(query) if allow_query => {
+             sparql::query(&store, &query, params, request, app.config.query_timeout)
+@@ -223,7 +223,7 @@ fn data_endpoint(app: &App, name: &str, request: &mut Request<Body>) -> Result<R
+     } else {
+         None
+     };
+-    let store = get_store(app, name)?;
++    let store = get_store(app, name, request.method().as_str() != "GET")?;
+     match request.method().as_str() {
+         "GET" => {
+             let format = sparql::rdf_format(request, RdfFormat::NQuads)?;
+diff --git a/vendor/oxigraph/src/storage/rocksdb_wrapper.rs b/vendor/oxigraph/src/storage/rocksdb_wrapper.rs
+index abad683..9eafc43 100644
+--- a/vendor/oxigraph/src/storage/rocksdb_wrapper.rs
++++ b/vendor/oxigraph/src/storage/rocksdb_wrapper.rs
+@@ -264,7 +264,16 @@ impl Db {
+     ) -> Result<Self, StorageError> {
+         unsafe {
+             let c_path = path_to_cstring(path)?;
+-            let options = Self::db_options(DbOptions::default())?;
++            // Same per-store file limit as read-write stores (the server's MAX_OPEN_FILES_PER_DATASET), rather
++            // than one derived from the process limit, so read-only Pods do not keep every table file open
++            let max_open_files = std::env::var("MAX_OPEN_FILES_PER_DATASET")
++                .ok()
++                .and_then(|v| v.parse::<i32>().ok())
++                .unwrap_or(64);
++            let options = Self::db_options(DbOptions {
++                max_open_files: Some(max_open_files),
++                ..DbOptions::default()
++            })?;
+             let (column_family_names, c_column_family_names, cf_options) =
+                 Self::column_families_names_and_options(column_families, options);
+             let mut cf_handles: Vec<*mut rocksdb_column_family_handle_t> =
+@@ -340,6 +349,17 @@ impl Db {
+                 .inspect_err(|_| rocksdb_options_destroy(options))?;
+                 rocksdb_options_set_max_open_files(options, max_open_files);
+             }
++            // Opening a store loads each column family's table files with up to max_file_opening_threads new
++            // threads (default 16, so up to ~190 thread creations per open for 12 column families). For small
++            // per-Pod stores that are opened and closed often, opening them on the calling thread is far cheaper.
++            let opening_threads = std::env::var("ROCKSDB_FILE_OPENING_THREADS")
++                .ok()
++                .and_then(|v| v.parse::<i32>().ok())
++                .unwrap_or(1);
++            rocksdb_options_set_max_file_opening_threads(options, opening_threads);
++            if std::env::var("ROCKSDB_SKIP_STATS_ON_OPEN").map_or(true, |v| v != "false") {
++                rocksdb_options_set_skip_stats_update_on_db_open(options, 1);
++            }
+             rocksdb_options_set_info_log_level(options, 2); // We only log warnings
+             rocksdb_options_set_max_log_file_size(options, 1024 * 1024); // Only 1MB log size
+             rocksdb_options_set_recycle_log_file_num(options, 10); // We do not keep more than 10 log files

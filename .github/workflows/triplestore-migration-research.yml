@@ -171,7 +171,7 @@ jobs:
   # middleware chain (Redis cacher, WebACL in Pod-provider mode, #360 write checks), Pods written by those services,
   # both stores in containers with the same memory and CPU limits. Script: pod-provider/backend/scripts/triplestore-backend-bench.js
   backend-path:
-    name: Backend path ${{ matrix.tune || '' }}${{ matrix.cache && format(' {0}', matrix.cache) || '' }} ${{ matrix.kind }} ${{ matrix.pods }} Pods ${{ matrix.queryTimeout && format('QUERY_TIMEOUT={0}', matrix.queryTimeout) || '' }}${{ matrix.maxOpen && format('MAX_OPEN_DATASETS={0}', matrix.maxOpen) || '' }}${{ matrix.workers && format(' workers={0}', matrix.workers) || '' }}${{ matrix.writeBuffer && format(' WRITE_BUFFER_SIZE={0}', matrix.writeBuffer) || '' }}${{ matrix.storeMemory && format(' memory={0}', matrix.storeMemory) || '' }}${{ matrix.arena && format(' ARENA_BLOCK_SIZE={0}', matrix.arena) || '' }}${{ matrix.maxFiles && format(' MAX_OPEN_FILES_PER_DATASET={0}', matrix.maxFiles) || '' }}
+    name: Backend path ${{ matrix.tune || '' }}${{ matrix.cache && format(' {0}', matrix.cache) || '' }} ${{ matrix.kind }} ${{ matrix.pods }} Pods ${{ matrix.queryTimeout && format('QUERY_TIMEOUT={0}', matrix.queryTimeout) || '' }}${{ matrix.maxOpen && format('MAX_OPEN_DATASETS={0}', matrix.maxOpen) || '' }}${{ matrix.workers && format(' workers={0}', matrix.workers) || '' }}${{ matrix.writeBuffer && format(' WRITE_BUFFER_SIZE={0}', matrix.writeBuffer) || '' }}${{ matrix.storeMemory && format(' memory={0}', matrix.storeMemory) || '' }}${{ matrix.arena && format(' ARENA_BLOCK_SIZE={0}', matrix.arena) || '' }}${{ matrix.maxFiles && format(' MAX_OPEN_FILES_PER_DATASET={0}', matrix.maxFiles) || '' }}${{ matrix.readOnlyReopen && format(' READ_ONLY_REOPEN={0}', matrix.readOnlyReopen) || '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 330
     continue-on-error: true
@@ -201,6 +201,13 @@ jobs:
           - { kind: oxigraph, pods: '10000', resources: '100', maxOpen: '2500', workers: '2', spreads: '50,500,2000', arena: '16384', tune: 'openpods' }
           - { kind: oxigraph, pods: '10000', resources: '100', maxOpen: '2500', workers: '2', spreads: '50,500,2000', arena: '16384', writeBuffer: '1048576', maxFiles: '16', tune: 'openpods' }
           - { kind: oxigraph, pods: '10000', resources: '100', maxOpen: '4000', workers: '2', spreads: '50,500,2000,3500', arena: '16384', writeBuffer: '1048576', maxFiles: '16', tune: 'openpods' }
+          # Cheaper reopening (scripts/triplestore-migration/oxigraph-fast-reopen.patch on activitypods/oxigraph-docker
+          # 5fb0af4): RocksDB opens table files on the calling thread instead of starting up to 16 threads per column
+          # family, and a Pod reopened only to be read is opened read-only. Upstream image in the same run for comparison.
+          - { kind: oxigraph, pods: '10000', resources: '100', maxOpen: '600', workers: '2', spreads: '50,500,2000,5000', tune: 'fastreopen upstream' }
+          - { kind: oxigraph, pods: '10000', resources: '100', maxOpen: '600', workers: '2', spreads: '50,500,2000,5000', patched: 'true', tune: 'fastreopen patched' }
+          - { kind: oxigraph, pods: '10000', resources: '100', maxOpen: '100', workers: '2', spreads: '50,500,2000,5000', patched: 'true', tune: 'fastreopen patched' }
+          - { kind: oxigraph, pods: '10000', resources: '100', maxOpen: '600', workers: '2', spreads: '50,500,2000,5000', patched: 'true', readOnlyReopen: 'false', tune: 'fastreopen patched threads-only' }
           - { kind: fuseki, pods: '10000', resources: '100' }
           - { kind: oxigraph, pods: '10000', resources: '100' }
     env:
@@ -216,7 +223,7 @@ jobs:
         id: gate
         working-directory: .
         run: |
-          label="${{ matrix.tune || '' }}${{ matrix.cache && format(' {0}', matrix.cache) || '' }} ${{ matrix.kind }} ${{ matrix.pods }} Pods ${{ matrix.queryTimeout && format('QUERY_TIMEOUT={0}', matrix.queryTimeout) || '' }}${{ matrix.maxOpen && format('MAX_OPEN_DATASETS={0}', matrix.maxOpen) || '' }}${{ matrix.workers && format(' workers={0}', matrix.workers) || '' }}${{ matrix.writeBuffer && format(' WRITE_BUFFER_SIZE={0}', matrix.writeBuffer) || '' }}${{ matrix.storeMemory && format(' memory={0}', matrix.storeMemory) || '' }}${{ matrix.arena && format(' ARENA_BLOCK_SIZE={0}', matrix.arena) || '' }}${{ matrix.maxFiles && format(' MAX_OPEN_FILES_PER_DATASET={0}', matrix.maxFiles) || '' }}"
+          label="${{ matrix.tune || '' }}${{ matrix.cache && format(' {0}', matrix.cache) || '' }} ${{ matrix.kind }} ${{ matrix.pods }} Pods ${{ matrix.queryTimeout && format('QUERY_TIMEOUT={0}', matrix.queryTimeout) || '' }}${{ matrix.maxOpen && format('MAX_OPEN_DATASETS={0}', matrix.maxOpen) || '' }}${{ matrix.workers && format(' workers={0}', matrix.workers) || '' }}${{ matrix.writeBuffer && format(' WRITE_BUFFER_SIZE={0}', matrix.writeBuffer) || '' }}${{ matrix.storeMemory && format(' memory={0}', matrix.storeMemory) || '' }}${{ matrix.arena && format(' ARENA_BLOCK_SIZE={0}', matrix.arena) || '' }}${{ matrix.maxFiles && format(' MAX_OPEN_FILES_PER_DATASET={0}', matrix.maxFiles) || '' }}${{ matrix.readOnlyReopen && format(' READ_ONLY_REOPEN={0}', matrix.readOnlyReopen) || '' }}"
           only="${{ github.event.inputs.only }}"
           if [ "${{ matrix.pods }}" = "10000" ] && { [ "${{ github.event_name }}" != "workflow_dispatch" ] || [ "${{ github.event.inputs.large }}" != "true" ]; }; then
             echo run=false >> "$GITHUB_OUTPUT"
@@ -250,6 +257,18 @@ jobs:
             [ "$attempt" -eq 3 ] && exit 1
             sleep $(( 7 * attempt * attempt ))
           done
+      - name: Build the patched Oxigraph image
+        if: steps.gate.outputs.run == 'true' && matrix.patched
+        working-directory: .
+        run: |
+          set -euo pipefail
+          git clone -q https://github.com/activitypods/oxigraph-docker /tmp/oxigraph-docker
+          cd /tmp/oxigraph-docker
+          git checkout -q 5fb0af40bbb56c591bf3cb814daf0a0596b00a8f
+          git apply "$GITHUB_WORKSPACE/pod-provider/scripts/triplestore-migration/oxigraph-fast-reopen.patch"
+          git diff --stat
+          docker build -q -t oxigraph-fast-reopen:local .
+          echo "OXIGRAPH_IMAGE=oxigraph-fast-reopen:local" >> "$GITHUB_ENV"
       - name: Start Redis (production image and settings) and the store
         if: steps.gate.outputs.run == 'true'
         run: |
@@ -279,6 +298,7 @@ jobs:
               ${{ matrix.writeBuffer && format('-e WRITE_BUFFER_SIZE={0}', matrix.writeBuffer) || '' }} \
               ${{ matrix.arena && format('-e ARENA_BLOCK_SIZE={0}', matrix.arena) || '' }} \
               ${{ matrix.maxFiles && format('-e MAX_OPEN_FILES_PER_DATASET={0}', matrix.maxFiles) || '' }} \
+              ${{ matrix.readOnlyReopen && format('-e READ_ONLY_REOPEN={0}', matrix.readOnlyReopen) || '' }} \
               -v /tmp/store-data:/data -p 127.0.0.1:3030:3030 "$OXIGRAPH_IMAGE"
           fi
           for i in $(seq 1 90); do curl -fs 'http://127.0.0.1:3030/$/ping' >/dev/null && break; sleep 2; done

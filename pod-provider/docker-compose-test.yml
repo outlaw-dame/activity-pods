@@ -56,6 +56,8 @@ services:
       SEMAPPS_SHAPE_REPOSITORY_URL: 'https://shapes.activitypods.org/'
       SEMAPPS_JENA_USER: 'admin'
       SEMAPPS_JENA_PASSWORD: 'admin'
+      # Disposable test-only key: the OIDC provider refuses to start without one.
+      SEMAPPS_COOKIE_SECRET: 'test-only-disposable-oidc-cookie-signing-key'
       SEMAPPS_FUSEKI_BASE: '/fuseki'
       SEMAPPS_FROM_EMAIL: 'test@example.invalid'
       SEMAPPS_FROM_NAME: 'test'

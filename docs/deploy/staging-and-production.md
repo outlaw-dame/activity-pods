@@ -87,7 +87,10 @@ If you set and seal one of these secrets yourself before the first deploy, add
 its name to `DEPLOY_SECRETS_CREATED_POD` too. This workflow owns `SIDECAR_TOKEN`, `ACTIVITYPODS_TOKEN`,
 `SIGNING_API_TOKEN`, `SEMAPPS_COOKIE_SECRET`, `OAUTH_SESSION_SECRET`,
 `OAUTH_REFRESH_TOKEN_ENC_KEY_HEX`, `ATPROTO_MIGRATION_SECRET_ENC_KEY_HEX`,
-`SEMAPPS_LOG_HMAC_KEY` and `POD_MEDIA_BINDING_SECRET`. The pod reads the Fuseki
+`SEMAPPS_LOG_HMAC_KEY` and `POD_MEDIA_BINDING_SECRET`. The backend refuses to start
+unless `SEMAPPS_COOKIE_SECRET` holds at least 32 characters, so an existing
+empty one must be filled in (`openssl rand -base64 48`) before the deploy;
+changing it later signs everyone out of their login sessions. The pod reads the Fuseki
 password from the Fuseki service (`${{fuseki.ADMIN_PASSWORD}}`). Production
 has its own token and so its own set; nothing reuses a value from the leaked
 `pod-provider/backend/.env`.

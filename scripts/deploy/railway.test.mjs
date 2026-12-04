@@ -260,8 +260,8 @@ test('ensure-secrets creates only missing shared variables and never returns val
   assert.equal(stored.SEALED_ONE, undefined);
   assert.match(stored.NEW_ONE, /^[0-9a-f]{64}$/);
   assert.equal(stored.DEPLOY_SECRETS_CREATED, 'NEW_ONE,SEALED_ONE');
-  // The name is recorded before the value is written.
-  assert.deepEqual(upserts.map(u => u.name), ['DEPLOY_SECRETS_CREATED', 'NEW_ONE']);
+  // The name is recorded only after the value was written.
+  assert.deepEqual(upserts.map(u => u.name), ['NEW_ONE', 'DEPLOY_SECRETS_CREATED']);
   assert.ok(upserts.every(u => u.skipDeploys === true && u.projectId === 'p' && u.environmentId === ENV));
   assert.ok(!JSON.stringify(results).includes(stored.NEW_ONE));
 });
@@ -274,8 +274,9 @@ test('ensure-secrets refuses bad names, formats and repeats', async () => {
   assert.throws(() => parseSecretSpecs(''), /no secrets/);
 });
 
-function secretsFake(variablesAnswer, { skipDeploys = true } = {}) {
+function secretsFake(variablesAnswer, { skipDeploys = true, failSecretWrite = false } = {}) {
   const upserts = [];
+  const stored = variablesAnswer && typeof variablesAnswer === 'object' && !Array.isArray(variablesAnswer) ? variablesAnswer : null;
   const fetchImpl = async (_url, init) => {
     const { query, variables } = JSON.parse(init.body);
     const ok = data => ({ ok: true, status: 200, json: async () => ({ data }) });
@@ -289,10 +290,14 @@ function secretsFake(variablesAnswer, { skipDeploys = true } = {}) {
       });
     if (query.includes('projectToken')) return ok({ projectToken: { projectId: 'p', environmentId: ENV } });
     if (query.includes('variableUpsert')) {
+      if (failSecretWrite && !variables.input.name.startsWith('DEPLOY_SECRETS_CREATED')) {
+        return { ok: true, status: 200, json: async () => ({ errors: [{ message: 'permission denied' }] }) };
+      }
       upserts.push(variables.input.name);
+      if (stored) stored[variables.input.name] = variables.input.value;
       return ok({ variableUpsert: true });
     }
-    if (query.includes('variables(')) return ok({ variables: variablesAnswer });
+    if (query.includes('variables(')) return ok({ variables: stored ? { ...stored } : variablesAnswer });
     throw new Error(`unexpected ${query}`);
   };
   return { client: new RailwayClient({ token: 'secret-token', fetchImpl, baseDelayMs: 1 }), upserts };
@@ -367,6 +372,47 @@ test('ensure-secrets keeps its record under the name it is given', async () => {
   const { client: c, upserts } = secretsFake({ DEPLOY_SECRETS_CREATED_POD: 'OLD_ONE' });
   const results = await ensureSecrets(c, ENV, parseSecretSpecs('OLD_ONE,NEW_ONE'), { record: 'DEPLOY_SECRETS_CREATED_POD' });
   assert.deepEqual(results.map(r => r.action), ['kept', 'created']);
-  assert.deepEqual(upserts, ['DEPLOY_SECRETS_CREATED_POD', 'NEW_ONE']);
+  assert.deepEqual(upserts, ['NEW_ONE', 'DEPLOY_SECRETS_CREATED_POD']);
   await assert.rejects(ensureSecrets(c, ENV, parseSecretSpecs('NEW_ONE'), { record: 'NEW_ONE' }), /--record/);
+});
+
+test('ensure-secrets records nothing when the secret write fails, so the next run creates it', async () => {
+  const { ensureSecrets, parseSecretSpecs } = await import('./railway.mjs');
+  const vars = {};
+  const first = secretsFake(vars, { failSecretWrite: true });
+  await assert.rejects(ensureSecrets(first.client, ENV, parseSecretSpecs('NEW_ONE')), /permission denied/);
+  assert.deepEqual(first.upserts, []);
+  assert.equal(vars.DEPLOY_SECRETS_CREATED, undefined);
+  const second = secretsFake(vars);
+  const results = await ensureSecrets(second.client, ENV, parseSecretSpecs('NEW_ONE'));
+  assert.deepEqual(results, [{ name: 'NEW_ONE', action: 'created' }]);
+  assert.match(vars.NEW_ONE, /^[0-9a-f]{64}$/);
+});
+
+test('a settle check that cannot read a status rolls back and keeps the results', async () => {
+  const fake = fakeRailway();
+  let settling = false;
+  const fetchImpl = async (url, init) => {
+    const { query } = JSON.parse(init.body);
+    if (settling && query.includes('deployment(')) return { ok: false, status: 503, json: async () => ({}) };
+    return fake.fetchImpl(url, init);
+  };
+  const c = new RailwayClient({ token: 'secret-token', fetchImpl, baseDelayMs: 1, retries: 1 });
+  let error;
+  try {
+    await deployPlan(c, plan([{ label: 'a', serviceId: SVC_A, image: img(3) }]), {
+      ...quiet,
+      settleMs: 1,
+      rollbackOnFailure: true,
+      log: line => {
+        if (line.startsWith('waiting')) settling = true;
+        if (line.includes('rolling back')) settling = false;
+      }
+    });
+  } catch (e) {
+    error = e;
+  }
+  assert.match(error.message, /a is UNKNOWN \(Railway API HTTP 503\)/);
+  assert.equal(error.results[0].previousImage, img(1));
+  assert.equal(fake.images.get(SVC_A), img(1));
 });

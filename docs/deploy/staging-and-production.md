@@ -109,9 +109,12 @@ Startup checks, on by default with no off switch:
   and account provisioning read only that variable).
 - `OAUTH_SESSION_SECRET` signs OAuth owner browser-session cookies. It has
   no fallback any more: production refuses to start unless it holds its own
-  value of at least 32 bytes that differs from the internal tokens,
-  `SIGNING_API_TOKEN`, `ATPROTO_SYNC_SECRET_KEY` and `SEMAPPS_COOKIE_SECRET`.
-  The old built-in development value is refused in every environment.
+  value of at least 32 bytes that differs from every other secret the
+  backend holds (the internal tokens, `SIGNING_API_TOKEN`,
+  `ATPROTO_SYNC_SECRET_KEY`, `SEMAPPS_COOKIE_SECRET`, the two
+  `*_ENC_KEY_HEX` keys, `SEMAPPS_LOG_HMAC_KEY` and `POD_MEDIA_BINDING_SECRET`).
+  Every value once published in these repositories is refused in every
+  environment.
   Outside production an unset secret is random per process, so OAuth
   browser sessions end on restart (locally, `scripts/start-local-services.sh`
   generates one and keeps it). Changing it signs everyone out of OAuth
@@ -119,9 +122,9 @@ Startup checks, on by default with no off switch:
 - `ATPROTO_SYNC_SECRET_KEY` encrypts the external ATProto passwords users
   store for list sync. It has no fallback any more: production refuses to
   start unless it holds its own value of at least 32 bytes that differs from
-  the internal tokens, `SIGNING_API_TOKEN`, `OAUTH_SESSION_SECRET` and
-  `SEMAPPS_COOKIE_SECRET`. The old built-in development value is refused in
-  every environment. Outside production an unset key is random per process,
+  every other secret the backend holds (the same list, with
+  `OAUTH_SESSION_SECRET` in place of itself). Every value once published in
+  these repositories is refused in every environment. Outside production an unset key is random per process,
   so stored passwords need re-entering after a restart (locally,
   `scripts/start-local-services.sh` generates one and keeps it).
 - **Before the first deploy that includes these checks**, add

@@ -70,6 +70,8 @@ module.exports = {
   dependencies: ['api', 'auth.jwt'],
 
   settings: {
+    // Never published to other nodes through the service registry.
+    $secureSettings: ['auth.bearerToken', 'auth.oauthSessionSecret'],
     auth: {
       bearerToken: process.env.ACTIVITYPODS_TOKEN || process.env.INTERNAL_API_TOKEN || process.env.SIDECAR_TOKEN || '',
       oauthSessionCookieName: process.env.OAUTH_SESSION_COOKIE_NAME || 'oauth_session',

@@ -36,7 +36,11 @@ describe('resolveOauthSessionSecret', () => {
       'INTERNAL_API_TOKEN',
       'SIGNING_API_TOKEN',
       'ATPROTO_SYNC_SECRET_KEY',
-      'SEMAPPS_COOKIE_SECRET'
+      'SEMAPPS_COOKIE_SECRET',
+      'OAUTH_REFRESH_TOKEN_ENC_KEY_HEX',
+      'ATPROTO_MIGRATION_SECRET_ENC_KEY_HEX',
+      'SEMAPPS_LOG_HMAC_KEY',
+      'POD_MEDIA_BINDING_SECRET'
     ]) {
       expect(() =>
         resolveOauthSessionSecret({ env: { OAUTH_SESSION_SECRET: value, [name]: ` ${value}\n` }, production: true })
@@ -62,6 +66,13 @@ describe('resolveOauthSessionSecret', () => {
       );
       expect(() => resolveOauthSessionSecret({ secret: OLD_BUILT_IN, env: {}, production })).toThrow('published');
     }
+  });
+
+  test('refuses every retired internal token, not only the old session value', () => {
+    const oldSidecarDefault = ['sidecar', 'local', 'token'].join('-');
+    expect(() => resolveOauthSessionSecret({ secret: oldSidecarDefault, env: {}, production: false })).toThrow(
+      'published'
+    );
   });
 
   test('production accepts its own 32+ byte secret, trimmed', () => {
@@ -139,6 +150,16 @@ describe('services use the resolved secret', () => {
     expect(a.settings.sessionSecret).toBe(value);
     expect(s.settings.auth.oauthSessionSecret).toBe(value);
     expect(JSON.stringify(a.logger.warn.mock.calls)).not.toContain(value);
+  });
+
+  test('neither service publishes its secrets to other nodes', () => {
+    const { oauth, streaming } = loadSchemas({ NODE_ENV: 'development' });
+    expect(oauth.settings.$secureSettings).toEqual(
+      expect.arrayContaining(['sessionSecret', 'auth.internalBearerToken'])
+    );
+    expect(streaming.settings.$secureSettings).toEqual(
+      expect.arrayContaining(['auth.oauthSessionSecret', 'auth.bearerToken'])
+    );
   });
 
   test('outside production with no secret both services agree on the per-process key', () => {

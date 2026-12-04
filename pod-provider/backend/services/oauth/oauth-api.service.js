@@ -26,6 +26,8 @@ module.exports = {
   ],
 
   settings: {
+    // Never published to other nodes through the service registry.
+    $secureSettings: ['auth.internalBearerToken', 'sessionSecret'],
     auth: {
       internalBearerToken: process.env.ACTIVITYPODS_TOKEN || ''
     },

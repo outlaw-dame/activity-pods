@@ -9,6 +9,30 @@ function escapeOidcError(value) {
   return String(value ?? '').slice(0, 2048).replace(/[&<>"']/gu, char => ERROR_HTML_ENTITIES[char]);
 }
 
+// The provider signs its session and interaction cookies with this key. Without
+// one, oidc-provider fails on the first cookie it sets, so every authorization
+// request answers 500 while discovery still works. Refuse to start instead.
+const MIN_COOKIE_SECRET_LENGTH = 32;
+function assertCookieSecret(secret) {
+  if (typeof secret !== 'string' || secret.length < MIN_COOKIE_SECRET_LENGTH) {
+    throw new Error(
+      `SEMAPPS_COOKIE_SECRET must be set to a random value of at least ${MIN_COOKIE_SECRET_LENGTH} characters ` +
+        '(e.g. openssl rand -base64 48); the OIDC provider cannot sign its session cookies without it'
+    );
+  }
+  return secret;
+}
+
+// For an error that is not an OIDC protocol error, log only its class name and
+// Node error code (both fixed identifiers), never its message.
+function unexpectedErrorKind(error) {
+  if (!(error instanceof Error)) return {};
+  const kind = {};
+  const name = error.constructor && error.constructor.name;
+  if (typeof name === 'string' && /^[A-Za-z]{1,40}$/u.test(name)) kind.errorName = name;
+  if (typeof error.code === 'string' && /^ERR_[A-Z0-9_]{1,60}$/u.test(error.code)) kind.nodeCode = error.code;
+  return kind;
+}
 
 // Inspired from https://github.com/CommunitySolidServer/CommunitySolidServer/blob/15a929a87e4ce00c0ed266e296405c8e4a22d4a7/config/identity/handler/base/provider-factory.json#L30
 module.exports = (settings, privateJwk) => ({
@@ -24,7 +48,7 @@ module.exports = (settings, privateJwk) => ({
   clientDefaults: { id_token_signed_response_alg: privateJwk.alg },
   clockTolerance: 120,
   cookies: {
-    keys: [settings.cookieSecret],
+    keys: [assertCookieSecret(settings.cookieSecret)],
     long: { signed: true, maxAge: 86400000 },
     short: { signed: true }
   },
@@ -160,7 +184,11 @@ module.exports = (settings, privateJwk) => ({
     const errorCode = typeof error?.error === 'string' &&
       /^[a-z_]{1,48}$/u.test(error.error) ? error.error : 'unspecified';
     const statusCode = Number.isSafeInteger(error?.statusCode) ? error.statusCode : null;
-    console.error('OIDC error response', { errorCode, statusCode });
+    console.error('OIDC error response', {
+      errorCode,
+      statusCode,
+      ...(errorCode === 'unspecified' ? unexpectedErrorKind(error) : {})
+    });
     ctx.type = 'html';
     ctx.body = `
       <!DOCTYPE html>

@@ -140,8 +140,9 @@ const running = async () => {
 const diskMiB = async () => {
   if (!args['data-dir']) return NaN;
   try {
-    const { stdout } = await execFileAsync('sudo', ['du', '-sb', args['data-dir']]);
-    return parseInt(stdout) / 1048576;
+    // Blocks really used (TDB2 files are sparse, so their apparent size is far larger than what they occupy)
+    const { stdout } = await execFileAsync('sudo', ['du', '-sk', args['data-dir']]);
+    return parseInt(stdout) / 1024;
   } catch {
     return NaN;
   }

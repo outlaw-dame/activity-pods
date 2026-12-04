@@ -63,7 +63,7 @@ jobs:
           path: /tmp/compat.json
 
   scale:
-    name: Scale ${{ matrix.kind }} ${{ matrix.datasets }} Pods
+    name: Scale ${{ matrix.kind }} ${{ matrix.datasets }} Pods ${{ matrix.heap || '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 330
     continue-on-error: ${{ matrix.datasets == '10000' }}
@@ -72,6 +72,8 @@ jobs:
       matrix:
         include:
           - { kind: fuseki, datasets: '1000', resources: '300', loadTimeout: '7200' }
+          # Same, with a 4 GiB heap instead of production's 1200 MiB, to separate heap pressure from the store itself
+          - { kind: fuseki, datasets: '1000', resources: '300', loadTimeout: '7200', heap: '4g' }
           - { kind: oxigraph, datasets: '1000', resources: '300', loadTimeout: '7200' }
           - { kind: fuseki, datasets: '10000', resources: '100', loadTimeout: '14400' }
           - { kind: oxigraph, datasets: '10000', resources: '100', loadTimeout: '14400' }
@@ -83,7 +85,8 @@ jobs:
         id: gate
         working-directory: .
         run: |
-          if [ "${{ matrix.datasets }}" = "10000" ] && [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ github.event.inputs.large }}" != "true" ]; then
+          # 10,000-Pod runs take up to hours: only when dispatched with large=true (first results: run 47380175032)
+          if [ "${{ matrix.datasets }}" = "10000" ] && { [ "${{ github.event_name }}" != "workflow_dispatch" ] || [ "${{ github.event.inputs.large }}" != "true" ]; }; then
             echo run=false >> "$GITHUB_OUTPUT"
           else
             echo run=true >> "$GITHUB_OUTPUT"
@@ -101,7 +104,7 @@ jobs:
           if [ "${{ matrix.kind }}" = fuseki ]; then
             docker pull -q "$FUSEKI_IMAGE"
             # Same as production docker-compose.yml: 1200 MiB heap, 32 KB Jetty buffer, open-file limit
-            docker run -d --name store --ulimit nofile=1048576:1048576 -e ADMIN_PASSWORD=admin -e JVM_ARGS=-Xmx1200M \
+            docker run -d --name store --ulimit nofile=1048576:1048576 -e ADMIN_PASSWORD=admin -e JVM_ARGS=-Xmx${{ matrix.heap || '1200M' }} \
               -v /tmp/store-data:/fuseki \
               -v "$PWD/fuseki/jetty-small-output-buffer.xml:/fuseki-jetty/jetty-small-output-buffer.xml:ro" \
               -p 3030:3030 "$FUSEKI_IMAGE" /jena-fuseki/fuseki-server --jetty-config=/fuseki-jetty/jetty-small-output-buffer.xml
@@ -145,7 +148,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: steps.gate.outputs.run == 'true' && always()
         with:
-          name: scale-${{ matrix.kind }}-${{ matrix.datasets }}
+          name: scale-${{ matrix.kind }}-${{ matrix.datasets }}${{ matrix.heap && format('-{0}', matrix.heap) || '' }}
           path: |
             /tmp/scale.json
             /tmp/restart.txt

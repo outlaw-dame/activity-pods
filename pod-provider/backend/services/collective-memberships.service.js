@@ -67,6 +67,19 @@ async function currentEpoch(ctx, groupId, owner, app) {
   if (!Number.isSafeInteger(value)) deny('GROUP_MEMBERSHIP_EPOCH_UNVERIFIED', 503);
   return value;
 }
+// Read the consent ledger revision BEFORE the live SAI check. The write is
+// then bound to exactly this revision, so a revocation that begins (and so
+// advances the revision) after the check can never let the write commit.
+async function checkedConsentRevision(ctx, owner, app) {
+  const rows = await query(ctx, rdf.readConsentRevisionQuery({ owner, app }));
+  if (!Array.isArray(rows) || rows.length !== 1 ||
+      !/^[1-9][0-9]*$/u.test(String(getValue(rows[0], 'consentRevision')))) {
+    deny('GROUP_MEMBERSHIP_CONSENT_UNVERIFIED', 503);
+  }
+  const value = Number(getValue(rows[0], 'consentRevision'));
+  if (!Number.isSafeInteger(value)) deny('GROUP_MEMBERSHIP_CONSENT_UNVERIFIED', 503);
+  return value;
+}
 
 module.exports = {
   name: 'collective-memberships',
@@ -84,11 +97,15 @@ module.exports = {
         grant: { type: 'object', strict: false } },
       async handler(ctx) {
         authenticate(this.settings, ctx.params, 'initialize');
+        rdf.validateId(ctx.params.groupId);
+        rdf.validateActor(ctx.params.owner);
+        rdf.validateActor(ctx.params.app);
+        const consentRevision = await checkedConsentRevision(ctx, ctx.params.owner, ctx.params.app);
         await assertLiveCollectiveConsent(ctx, {
           principal: ctx.params.owner, app: ctx.params.app, operation: 'members',
           approvedApps: this.settings.approvedApps
         });
-        await update(ctx, rdf.initializeQuery(ctx.params));
+        await update(ctx, rdf.initializeQuery({ ...ctx.params, consentRevision }));
         const epoch = await currentEpoch(ctx, ctx.params.groupId, ctx.params.owner, ctx.params.app);
         await assertLiveCollectiveConsent(ctx, {
           principal: ctx.params.owner, app: ctx.params.app, operation: 'members',
@@ -104,23 +121,28 @@ module.exports = {
         grant: { type: 'object', strict: false } },
       async handler(ctx) {
         authenticate(this.settings, ctx.params, 'change');
-        // Build and validate the bounded statement before issuing three
-        // authoritative SAI lookups. Invalid owner/role/epoch inputs must
-        // consume no broker calls or Fuseki resources.
+        // Validate the bounded statement before issuing authoritative SAI
+        // lookups. Invalid owner/role/epoch inputs must consume no broker
+        // calls or Fuseki resources.
         const receipt = crypto.randomUUID();
-        const sparql = rdf.mutateQuery({ ...ctx.params, receipt });
+        rdf.assertMutationInput({ ...ctx.params, receipt });
+        rdf.validateActor(ctx.params.app);
+        const consentRevision = await checkedConsentRevision(ctx, ctx.params.owner, ctx.params.app);
         await assertLiveCollectiveConsent(ctx, {
           principal: ctx.params.owner, app: ctx.params.app, operation: 'members',
           approvedApps: this.settings.approvedApps
         });
-        await update(ctx, sparql);
+        await update(ctx, rdf.mutateQuery({ ...ctx.params, receipt, consentRevision }));
         const rows = await query(ctx, rdf.readMutationQuery(ctx.params));
         await assertLiveCollectiveConsent(ctx, {
           principal: ctx.params.owner, app: ctx.params.app, operation: 'members',
           approvedApps: this.settings.approvedApps
         });
+        // Confirm THIS mutation by its own receipt and the revision it
+        // committed, not by the Group's current epoch: a concurrent valid
+        // write (even to another member) may already have advanced the epoch.
         if (!Array.isArray(rows) || rows.length !== 1 ||
-            Number(getValue(rows[0], 'epoch')) !== ctx.params.expectedEpoch + 1 ||
+            getValue(rows[0], 'mutationRevision') !== String(ctx.params.expectedEpoch + 1) ||
             getValue(rows[0], 'role') !== ctx.params.role ||
             getValue(rows[0], 'status') !== ctx.params.status ||
             getValue(rows[0], 'receipt') !== receipt) {

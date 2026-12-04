@@ -4,6 +4,7 @@ const APODS = 'http://activitypods.org/ns/core#';
 const DEFAULT_LIMIT = 100;
 const MAX_LIMIT = 500;
 const CURSOR_VERSION = 2;
+const MAX_CURSOR_LENGTH = 4096;
 
 module.exports = {
   name: 'internal-identity-changes',
@@ -30,12 +31,10 @@ module.exports = {
             { since: ctx.params.since || null, limit },
             { parentCtx: ctx }
           );
+          const legacyItems = Array.isArray(legacy?.items) ? legacy.items : [];
           return {
-            items: Array.isArray(legacy?.items) ? legacy.items.map(binding => this.normalize(binding)) : [],
-            nextCursor:
-              typeof legacy?.nextCursor === 'string' || legacy?.nextCursor === null
-                ? legacy.nextCursor
-                : ctx.params.since || null
+            items: legacyItems.map(binding => this.normalize(binding)),
+            nextCursor: this.legacyCheckpoint(legacy?.nextCursor, legacyItems, ctx.params.since)
           };
         }
 
@@ -55,6 +54,13 @@ module.exports = {
     parseCursor(value) {
       if (!value) return null;
       try {
+        // Buffer.from(..., 'base64url') silently skips characters outside the
+        // alphabet, so a corrupted cursor would otherwise still decode and run
+        // a query. Every cursor this feed or identitybindings has issued is
+        // unpadded base64url.
+        if (typeof value !== 'string' || value.length > MAX_CURSOR_LENGTH || !/^[A-Za-z0-9_-]+$/u.test(value)) {
+          throw new Error('invalid cursor encoding');
+        }
         const parsed = JSON.parse(Buffer.from(String(value), 'base64url').toString('utf8'));
         if (
           typeof parsed?.updatedAt !== 'string' ||
@@ -72,6 +78,25 @@ module.exports = {
       } catch {
         throw new MoleculerError('Invalid cursor', 400, 'INVALID_CURSOR');
       }
+    },
+
+    // identitybindings.list returns nextCursor null on its terminal page,
+    // because a repair drain stops there. This feed's contract is a checkpoint
+    // the consumer polls again: the last item on a final page, or the input
+    // cursor on an empty poll. Dropping it would send the consumer's next poll
+    // down the cursorless v2 path and replay the whole index. The checkpoint
+    // stays in the unversioned legacy encoding so the consumer stays on the
+    // ordering its earlier cursors came from.
+    legacyCheckpoint(nextCursor, items, since) {
+      if (typeof nextCursor === 'string' && nextCursor) return nextCursor;
+      const last = items[items.length - 1];
+      if (last?.updatedAt && last?.canonicalAccountId) {
+        return Buffer.from(
+          JSON.stringify({ updatedAt: last.updatedAt, canonicalAccountId: last.canonicalAccountId }),
+          'utf8'
+        ).toString('base64url');
+      }
+      return since || null;
     },
 
     encodeCursor(entry) {
@@ -117,9 +142,21 @@ module.exports = {
                  ?atSigningKeyRef ?atRotationKeyRef ?status
                  ?repoInitialized ?repoRootCid ?repoRev ?createdAt ?updatedAt
           WHERE {
-            ?binding a apods:AtprotoIdentityBindingIndex ;
-                     apods:updatedAt ?updatedAt ;
-                     apods:canonicalAccountId ?canonicalAccountId .
+            {
+              # Pick the bounded page on the ordering key alone, then join the
+              # optional metadata for those rows only. Joining every optional
+              # for every index entry before ORDER BY ... LIMIT made Fuseki
+              # materialize the whole population on each poll.
+              SELECT ?binding ?canonicalAccountId ?updatedAt
+              WHERE {
+                ?binding a apods:AtprotoIdentityBindingIndex ;
+                         apods:updatedAt ?updatedAt ;
+                         apods:canonicalAccountId ?canonicalAccountId .
+                ${cursorFilter}
+              }
+              ORDER BY ?updatedAt ?canonicalAccountId
+              LIMIT ${limit}
+            }
             OPTIONAL { ?binding apods:webId ?webId . }
             OPTIONAL { ?binding apods:activityPubActorId ?activityPubActorId . }
             OPTIONAL { ?binding apods:activityPubHandle ?activityPubHandle . }
@@ -135,10 +172,8 @@ module.exports = {
             OPTIONAL { ?binding apods:repoRootCid ?repoRootCid . }
             OPTIONAL { ?binding apods:repoRev ?repoRev . }
             OPTIONAL { ?binding apods:createdAt ?createdAt . }
-            ${cursorFilter}
           }
           ORDER BY ?updatedAt ?canonicalAccountId
-          LIMIT ${limit}
         `,
         dataset: 'settings',
         webId: 'system'

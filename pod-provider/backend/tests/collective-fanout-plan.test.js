@@ -122,6 +122,11 @@ describe('Paper G2 local and remote bounded fan-out planning', () => {
       .toThrow('mismatch');
     expect(() => plan([], [{ ...remote(1), targetDomain: 'elsewhere.example' }]))
       .toThrow('mismatch');
+    // A supplied sharedInbox that fails endpoint parsing is malformed input,
+    // not an absent optional endpoint that would fall back to actor inboxes.
+    for (const sharedInboxUrl of ['https://remote.example/inbox#invalid', 'not a url', 42]) {
+      expect(() => plan([], [{ ...remote(1), sharedInboxUrl }])).toThrow('endpoint');
+    }
     expect(() => plan([{ ...local(1), dataset: '../../settings' }], []))
       .toThrow('dataset');
     expect(() => plan([{ ...local(1), webId: 'secret' }], []))

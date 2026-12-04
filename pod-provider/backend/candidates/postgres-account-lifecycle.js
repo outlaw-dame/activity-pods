@@ -39,8 +39,14 @@ function createCandidate({pool,fixtureOnly=false,verifyNewSignupEvidence=null}={
         return {accountId,generation:Number(old.rows[0].generation),state:old.rows[0].state,replay:true};
       }
       const created=await c.query('INSERT INTO '+SCHEMA+'.accounts (account_id,provider_id,username_key) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING RETURNING generation',[accountId,providerId,username]);
-      if(created.rowCount!==1)fail('ACCOUNT_USERNAME_CONFLICT');
-      return {accountId,generation:1,state:'reserved',replay:false};
+      if(created.rowCount===1)return {accountId,generation:1,state:'reserved',replay:false};
+      // FOR UPDATE cannot lock an absent row, so an overlapping identical
+      // reserve may have committed first. ON CONFLICT waited for it; this
+      // READ COMMITTED statement sees it. Classify like a sequential retry.
+      const winner=await c.query('SELECT provider_id,username_key,state,generation FROM '+SCHEMA+'.accounts WHERE account_id=$1 FOR UPDATE',[accountId]);
+      if(!winner.rowCount)fail('ACCOUNT_USERNAME_CONFLICT');
+      if(winner.rows[0].provider_id!==providerId||winner.rows[0].username_key!==username)fail('ACCOUNT_ID_COLLISION');
+      return {accountId,generation:Number(winner.rows[0].generation),state:winner.rows[0].state,replay:true};
     });
   }
   async function change({providerId,accountId,operationId,expectedGeneration,kind,webId,activityPubActorId,atprotoDid,atprotoHandle,atprotoPdsUrl,repoInitialized,nextState}){
@@ -131,14 +137,15 @@ function createCandidate({pool,fixtureOnly=false,verifyNewSignupEvidence=null}={
       fail('ACCOUNT_SIGNUP_INVALID_REQUEST');
     }
     return tx(pool,async c=>{
-      const prior=await c.query(
-        'SELECT o.operation_id,o.account_id,o.request_hmac,o.state,o.generation,a.username_key '+
-        'FROM '+signupTable+' o JOIN '+SCHEMA+'.accounts a ON a.account_id=o.account_id '+
-        'WHERE o.provider_id=$1 AND o.app_client_id=$2 AND o.hmac_key_version=$3 '+
-        'AND o.idempotency_hmac=$4 FOR UPDATE OF o',
-        [providerId,appClientId,hmacKeyVersion,idempotencyHmac]
-      );
-      if(prior.rowCount){
+      const readPrior=async()=>{
+        const prior=await c.query(
+          'SELECT o.operation_id,o.account_id,o.request_hmac,o.state,o.generation,a.username_key '+
+          'FROM '+signupTable+' o JOIN '+SCHEMA+'.accounts a ON a.account_id=o.account_id '+
+          'WHERE o.provider_id=$1 AND o.app_client_id=$2 AND o.hmac_key_version=$3 '+
+          'AND o.idempotency_hmac=$4 FOR UPDATE OF o',
+          [providerId,appClientId,hmacKeyVersion,idempotencyHmac]
+        );
+        if(!prior.rowCount)return null;
         const row=prior.rows[0];
         if(row.username_key!==username||
            !Buffer.isBuffer(row.request_hmac)||
@@ -146,7 +153,9 @@ function createCandidate({pool,fixtureOnly=false,verifyNewSignupEvidence=null}={
           fail('ACCOUNT_SIGNUP_IDEMPOTENCY_CONFLICT');
         }
         return signupResult(row,true);
-      }
+      };
+      const replayed=await readPrior();
+      if(replayed)return replayed;
       // One transaction reserves the canonical account and its operation.
       // No second account registry or orphaned operation is introduced.
       const account=await c.query(
@@ -154,7 +163,15 @@ function createCandidate({pool,fixtureOnly=false,verifyNewSignupEvidence=null}={
         'VALUES($1,$2,$3) ON CONFLICT DO NOTHING RETURNING account_id',
         [accountId,providerId,username]
       );
-      if(account.rowCount!==1)fail('ACCOUNT_USERNAME_CONFLICT');
+      if(account.rowCount!==1){
+        // FOR UPDATE above cannot lock an absent journal row: an overlapping
+        // delivery of the SAME scoped key may have committed first (ON
+        // CONFLICT waited for it). Re-read so it replays instead of
+        // reporting a false username conflict.
+        const concurrent=await readPrior();
+        if(concurrent)return concurrent;
+        fail('ACCOUNT_USERNAME_CONFLICT');
+      }
       const op=await c.query(
         'INSERT INTO '+signupTable+
         '(operation_id,provider_id,account_id,app_client_id,hmac_key_version,'+

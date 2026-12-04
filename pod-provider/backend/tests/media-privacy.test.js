@@ -324,6 +324,160 @@ describe('MediaAudienceMiddleware', () => {
     expect(calls.some(c => c.action === 'media-pipeline-emitter.promote')).toBe(false);
   });
 
+  test('a public bare Note (no Create around it) makes its attached file public', async () => {
+    const { calls, posted } = await run(
+      {
+        type: 'Note',
+        attributedTo: ALICE,
+        to: [PUBLIC],
+        attachment: [{ type: 'Image', url: FILE }]
+      },
+      { typesByUri: { [FILE]: [FILE_TYPE] } }
+    );
+    // The bare object is passed on as it came, for SemApps to wrap.
+    expect(posted.type).toBe('Note');
+    expect(posted.object).toBeUndefined();
+    expect(posted.attachment[0].url).toBe(FILE);
+    const order = calls.map(c => c.action);
+    expect(order.indexOf('webacl.resource.addRights')).toBeGreaterThan(-1);
+    expect(order.indexOf('webacl.resource.addRights')).toBeLessThan(order.indexOf('next'));
+    expect(calls.find(c => c.action === 'webacl.resource.addRights').params).toEqual({
+      resourceUri: FILE,
+      additionalRights: { anon: { read: true } },
+      webId: 'system'
+    });
+    expect(calls.filter(c => c.action === 'media-pipeline-emitter.promote').map(c => c.params.resourceUri)).toEqual([
+      FILE
+    ]);
+  });
+
+  test('a followers-only bare Note shares its file with its recipients and links it with a capability', async () => {
+    const followers = ['https://remote.example/users/bea'];
+    const { calls, posted } = await run(
+      {
+        type: 'Note',
+        attributedTo: ALICE,
+        to: [`${ALICE}/followers`],
+        attachment: { type: 'Image', url: FILE }
+      },
+      { recipients: followers, typesByUri: { [FILE]: [FILE_TYPE] } }
+    );
+    expect(posted.type).toBe('Note');
+    expect(posted.to).toEqual([`${ALICE}/followers`]);
+    expect(posted.object).toBeUndefined();
+    const { uri, cap } = signing.splitCapability(posted.attachment.url);
+    expect(uri).toBe(FILE);
+    expect(cap).toBeTruthy();
+    const grants = calls.filter(c => c.action === 'webacl.resource.addRights');
+    expect(grants.map(c => c.params.additionalRights)).toEqual([{ user: { uri: followers, read: true } }]);
+  });
+
+  test('blind (bto/bcc) recipients get read on the files of the post they receive, without being disclosed', async () => {
+    const { createOutboxPostHandler } = require('../lib/activitypub-service-with-delivery-strategy');
+    const visible = 'https://remote.example/users/bea';
+    const blindTo = 'https://remote.example/users/hidden-bto';
+    const blindCc = 'https://pod.example/carl';
+    const objectOnly = 'https://remote.example/users/object-bcc';
+    const explicit = activity =>
+      ['to', 'bto', 'cc', 'bcc'].flatMap(key => [].concat(activity?.[key] ?? [])).filter(uri => uri !== PUBLIC);
+    const { ctx, calls } = makeCtx(
+      {
+        collectionUri: `${ALICE}/outbox`,
+        type: 'Create',
+        actor: ALICE,
+        to: [visible],
+        bto: [blindTo],
+        bcc: blindCc,
+        // Object-level blind addressing is stripped and not routed by the outbox.
+        object: { id: NOTE, type: 'Note', bcc: [objectOnly], attachment: { type: 'Image', url: FILE } }
+      },
+      {
+        'ldp.resource.getTypes': () => [FILE_TYPE],
+        'webacl.resource.addRights': () => {},
+        'activitypub.activity.getRecipients': ({ activity }) => explicit(activity)
+      }
+    );
+    // The outbox handler as it runs in the pod: it posts the sanitized
+    // activity, and routes the blind recipients only through its own context.
+    let delivered;
+    const nativePost = async safeCtx => {
+      const { collectionUri, ...activity } = safeCtx.params;
+      delivered = await safeCtx.call('activitypub.activity.getRecipients', { activity });
+      return { ...activity, id: 'https://pod.example/alice/data/as/activity/a1' };
+    };
+    const outboxPost = createOutboxPostHandler(nativePost);
+    const next = c => outboxPost.call({ settings: { remoteDeliveryMode: 'native' } }, c);
+    const handler = MediaAudienceMiddleware({ baseUrl: BASE, settings: settings() }).localAction(next, {
+      name: 'activitypub.outbox.post'
+    });
+
+    const result = await handler(ctx);
+
+    expect(delivered.sort()).toEqual([visible, blindTo, blindCc].sort());
+    const grants = calls.filter(c => c.action === 'webacl.resource.addRights');
+    expect(grants).toHaveLength(1);
+    expect(grants[0].params.resourceUri).toBe(FILE);
+    expect(grants[0].params.additionalRights.user.read).toBe(true);
+    expect([...grants[0].params.additionalRights.user.uri].sort()).toEqual([visible, blindTo, blindCc].sort());
+    // Nothing published carries the blind recipients.
+    expect(JSON.stringify(result)).not.toMatch(/"bto"|"bcc"|hidden-bto|pod\.example\/carl|object-bcc/);
+  });
+
+  test('a bare activity of another type, or an object of an unknown type, passes straight through', async () => {
+    for (const activity of [
+      { type: 'Like', actor: ALICE, to: [PUBLIC], object: NOTE, attachment: { url: FILE } },
+      { type: 'pair:Thing', attributedTo: ALICE, to: [PUBLIC], attachment: { url: FILE } }
+    ]) {
+      const { calls } = await run(activity, { typesByUri: { [FILE]: [FILE_TYPE] } });
+      expect(calls.map(c => c.action)).toEqual(['next']);
+    }
+  });
+
+  test('an id-only attachment of a followers-only post gets a url with the capability link, keeping its id', async () => {
+    const { calls, posted } = await run(
+      {
+        type: 'Create',
+        actor: ALICE,
+        to: [`${ALICE}/followers`],
+        object: { type: 'Note', id: NOTE, attachment: [{ type: 'Image', id: FILE, mediaType: 'image/png' }] }
+      },
+      { recipients: ['https://remote.example/users/bea'], typesByUri: { [FILE]: [FILE_TYPE] } }
+    );
+    const [attachment] = posted.object.attachment;
+    expect(attachment.id).toBe(FILE);
+    expect(attachment.type).toBe('Image');
+    expect(attachment.mediaType).toBe('image/png');
+    const { uri, cap } = signing.splitCapability(attachment.url);
+    expect(uri).toBe(FILE);
+    expect(
+      signing.verifyFileCapability(FILE, cap, {
+        secret: CAP_SECRET,
+        nowSeconds: Math.floor(Date.now() / 1000),
+        maxTtlSeconds: 90 * 24 * 3600
+      }).ok
+    ).toBe(true);
+    expect(calls.filter(c => c.action === 'webacl.resource.addRights')).toHaveLength(1);
+  });
+
+  test('id-only attachments that are not files of the pod are left as they are', async () => {
+    const { posted } = await run(
+      {
+        type: 'Create',
+        actor: ALICE,
+        to: [`${ALICE}/followers`],
+        object: {
+          type: 'Note',
+          attachment: [
+            { type: 'Image', id: FILE },
+            { type: 'Image', id: OTHER_FILE }
+          ]
+        }
+      },
+      { typesByUri: { [FILE]: [FILE_TYPE], [OTHER_FILE]: [FILE_TYPE] } }
+    );
+    expect(posted.object.attachment[1]).toEqual({ type: 'Image', id: OTHER_FILE });
+  });
+
   test('no capability rewrite when capabilities are off', async () => {
     const { ctx } = makeCtx(
       {
@@ -389,7 +543,7 @@ describe('MediaAudienceMiddleware: profile media and shared grants', () => {
   const BANNER = `${ALICE}/data/semapps/file/banner.png`;
 
   /** A pod whose ACLs and file types are kept in memory, shared by every call. */
-  const makePod = ({ promote = () => ({ queued: true }), actor = {} } = {}) => {
+  const makePod = ({ promote = () => ({ queued: true }), actor = {}, addRights } = {}) => {
     const anonRead = new Set();
     const calls = [];
     const handlers = {
@@ -398,7 +552,9 @@ describe('MediaAudienceMiddleware: profile media and shared grants', () => {
         throw Object.assign(new Error('not found'), { code: 404 });
       },
       'webacl.resource.isPublic': ({ resourceUri }) => anonRead.has(resourceUri),
-      'webacl.resource.addRights': ({ resourceUri }) => anonRead.add(resourceUri),
+      'webacl.resource.addRights': addRights
+        ? params => addRights(params, anonRead)
+        : ({ resourceUri }) => anonRead.add(resourceUri),
       'webacl.resource.removeRights': ({ resourceUri }) => anonRead.delete(resourceUri),
       'ldp.resource.get': ({ resourceUri }) => {
         if (resourceUri === ALICE) return actor;
@@ -546,6 +702,48 @@ describe('MediaAudienceMiddleware: profile media and shared grants', () => {
     await handler(post('b')); // finds FILE public, delivered successfully
     releaseA();
     await expect(a).rejects.toThrow('outbox failed');
+    expect(pod.anonRead.has(FILE)).toBe(true);
+  });
+
+  test("a grant that completes after another post succeeded doesn't make that success revocable", async () => {
+    // Grants of public read wait until the test lets each one through.
+    const pendingGrants = [];
+    const pod = makePod({
+      addRights: ({ resourceUri }, anonRead) =>
+        new Promise(resolve => pendingGrants.push(() => resolve(anonRead.add(resourceUri))))
+    });
+    const mw = MediaAudienceMiddleware({ baseUrl: BASE, settings: settings() });
+    const handler = mw.localAction(
+      async c => {
+        if (c.params.object.id === 'b') throw new Error('outbox failed');
+        return c.params;
+      },
+      { name: 'activitypub.outbox.post' }
+    );
+    const post = id =>
+      pod.ctxFor({
+        collectionUri: `${ALICE}/outbox`,
+        type: 'Create',
+        actor: ALICE,
+        to: [PUBLIC],
+        object: { id, type: 'Note', attachment: { type: 'Image', url: FILE } }
+      }).ctx;
+    const flush = () => new Promise(resolve => setImmediate(resolve));
+
+    // Both posts find the file private and ask for public read.
+    const a = handler(post('a'));
+    const b = handler(post('b'));
+    await flush();
+    expect(pendingGrants).toHaveLength(2);
+
+    // A's grant lands and A is delivered while B's grant is still pending.
+    pendingGrants[0]();
+    await a;
+    expect(pod.anonRead.has(FILE)).toBe(true);
+
+    // B's grant lands late, then B fails: A's media must stay public.
+    pendingGrants[1]();
+    await expect(b).rejects.toThrow('outbox failed');
     expect(pod.anonRead.has(FILE)).toBe(true);
   });
 

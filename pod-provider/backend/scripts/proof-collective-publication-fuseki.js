@@ -52,7 +52,7 @@ async function main() {
     g+' a <'+ns+'CollectiveReservationV1> ; '+
     '<'+ns+'collectiveOwner> '+JSON.stringify(owner)+' ; '+
     '<'+ns+'collectiveApp> '+JSON.stringify(app)+' . }');
-  await send('update',rdf.initializeQuery({groupId,owner,app}));
+  await send('update',rdf.initializeQuery({groupId,owner,app,consentRevision:1}));
   const members=[{actorUri:owner,role:'owner'}];
   for(let i=0;i<300;i++) members.push({actorUri:actor(i),role:'member'});
   members.sort((a,b)=>a.actorUri<b.actorUri?-1:1);
@@ -71,7 +71,7 @@ async function main() {
     groupId,owner,app,revision:1,cursor:null}))).length,1);
   await send('update',rdf.mutateQuery({
     groupId,owner,app,member:actor(42),role:'moderator',status:'active',
-    expectedEpoch:1,receipt:crypto.randomUUID(),indexDelta:true
+    expectedEpoch:1,receipt:crypto.randomUUID(),indexDelta:true,consentRevision:1
   }));
   assert.equal((await send('query',index.readPageQuery({
     groupId,owner,app,revision:1,cursor:null}))).length,0);
@@ -142,12 +142,17 @@ async function main() {
   await send('update',pub.publishSealedManifestQuery(publicationArgs));
   assert.equal((await send('query',pub.readPublicationQuery(publicationArgs))).length,1);
   // Revoking current SAI immediately suppresses even trusted compaction reads.
+  // Query the base that is published NOW (indexed epoch 2 at membership
+  // epoch 2): the identical query must succeed before revocation, so the
+  // empty result afterwards can only come from the consent check.
+  const publishedBase={groupId,owner,app,baseRevision:2,membershipRevision:2,cursor:null};
+  assert.equal((await send('query',readCompactionBaseQuery(publishedBase))).length,1,
+    'Published base must be readable before revocation');
   await send('update','PREFIX apods: <'+ns+'> DELETE DATA { '+
     consent+' apods:collectiveConsentStatus "stable" . }; '+
     'INSERT DATA { '+consent+' apods:collectiveConsentStatus "blocked" . }');
-  assert.equal((await send('query',readCompactionBaseQuery({
-    groupId,owner,app,baseRevision:1,membershipRevision:2,cursor:null
-  }))).length,0);
+  assert.equal((await send('query',readCompactionBaseQuery(publishedBase))).length,0,
+    'Revoked consent still exposed the published base');
   console.log(JSON.stringify({proof:'g2-streaming-compaction-tdb2',ok:true,
     baselineMembers:301,initialPages,baseReadQueries:reads,
     stagingCalls:stageCalls,manifestPages:manifest.pageCount,

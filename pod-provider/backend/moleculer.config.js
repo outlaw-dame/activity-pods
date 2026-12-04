@@ -2,6 +2,8 @@ const { WebAclMiddleware, CacherMiddleware } = require('@semapps/webacl');
 const { ObjectsWatcherMiddleware } = require('@semapps/sync');
 const AccountEnrollmentMiddleware = require('./middlewares/account-enrollment');
 const AppControlMiddleware = require('./middlewares/app-control');
+const RemoteFetchRouterMiddleware = require('./middlewares/remote-fetch-router');
+const SanitizeStatusMessageMiddleware = require('./middlewares/sanitize-status-message');
 const HashtagNormalizationMiddleware = require('./middlewares/hashtag-normalization');
 const TrustEvaluatorMiddleware = require('./middlewares/trust-evaluator');
 const ContentWarningMiddleware = require('./middlewares/content-warning');
@@ -142,7 +144,9 @@ function createPodCellMiddlewares() {
     RemoteMediaProxyMiddleware({ baseUrl: CONFIG.BASE_URL }),
     SearchConsentMiddleware(),
     TrustEvaluatorMiddleware(),
-    AppControlMiddleware({ baseUrl: CONFIG.BASE_URL })
+    AppControlMiddleware({ baseUrl: CONFIG.BASE_URL }),
+    // Remote reads through the sidecar per POD_REMOTE_FETCH (direct by default).
+    RemoteFetchRouterMiddleware({ baseUrl: CONFIG.BASE_URL })
   );
 
   // Keep APDM measurement entirely opt-in. Phase 8 is installed first so
@@ -163,6 +167,9 @@ const actionCacheKind =
     : 'none';
 // Apply on every broker that may host auth actions, including distributed cells.
 middlewares.push(AccountEnrollmentMiddleware());
+// Apply on every broker: any action may set ctx.meta.$statusMessage, and a
+// refused character there crashes the process that writes the HTTP response.
+middlewares.push(SanitizeStatusMessageMiddleware());
 if (
   process.env.PAPER_LOCAL_NATIVE_AUTH ||
   process.env.PAPER_LOCAL_NATIVE_AUTH_DSN ||

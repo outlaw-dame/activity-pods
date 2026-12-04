@@ -96,6 +96,11 @@ export function buildIntentActivity(type, params, actor, options = {}) {
       if (key === 'type') continue;
       if (params[key] !== undefined && params[key] !== '') object[key] = params[key];
     }
+    // Receivers derive a created object's visibility from its own addressing,
+    // and SemApps does not copy the Create audience onto the object. Address
+    // the object exactly like its Create, as the backend Create builders do.
+    object.to = publicRecipients.to;
+    object.cc = [...publicRecipients.cc];
     return {
       type: 'Create',
       actor,

@@ -19,7 +19,7 @@ function fakeInternals() {
     LikeService: namedService('activitypub.like'),
     ObjectService: namedService('activitypub.object'),
     OutboxService: namedService('activitypub.outbox', {
-      actions: { async post() {} }
+      actions: { post: { async handler() {} } }
     }),
     CollectionsRegistryService: namedService('activitypub.collections-registry'),
     ReplyService: namedService('activitypub.reply'),
@@ -61,7 +61,7 @@ function podSubservices() {
   return registered;
 }
 
-describe('APDM Phase 2 SemApps 1.1.4 service-registration parity', () => {
+describe('APDM Phase 2 SemApps 1.3.6 service-registration parity', () => {
   test('registers the complete upstream ActivityPub subservice set exactly once', () => {
     const registered = podSubservices();
     const names = registered.map(primaryMixinName).filter(Boolean);

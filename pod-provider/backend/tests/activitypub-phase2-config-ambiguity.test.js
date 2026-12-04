@@ -16,7 +16,7 @@ function fakeInternals() {
     InboxService: service('activitypub.inbox'),
     LikeService: service('activitypub.like'),
     ObjectService: service('activitypub.object'),
-    OutboxService: { name: 'activitypub.outbox', actions: { async post() {} } },
+    OutboxService: { name: 'activitypub.outbox', actions: { post: { async handler() {} } } },
     CollectionsRegistryService: service('activitypub.collections-registry'),
     ReplyService: service('activitypub.reply'),
     ShareService: service('activitypub.share'),

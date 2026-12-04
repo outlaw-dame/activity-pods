@@ -7,27 +7,33 @@ const {
 } = require('../scripts/patch-semapps-solid-bootstrap-ordering');
 
 describe('distributed Solid type-index bootstrap ordering', () => {
+  // Same shape as @semapps/solid 1.3.6 dist/services/type-index/type-indexes.js (ESM).
   const fixture = [
-    'module.exports = {',
-    '  events: {',
-    "    'auth.registered': {",
-    '      async handler(ctx) {',
-    '        const { webId } = ctx.params;',
-    '        await this.actions.createPublicIndex({ webId }, { parentCtx: ctx });',
-    '        await this.actions.createPrivateIndex({ webId }, { parentCtx: ctx });',
-    '      }',
+    'const TypeIndexesSchema = {',
+    '    actions: {',
+    '        createPublicIndex: { async handler() {} },',
+    '        createPrivateIndex: { async handler() {} },',
+    '        waitForIndexCreation: {',
+    '            async handler() {',
+    '                let attempts = 0;',
+    '                let indexUri;',
+    '                do {',
+    '                    attempts += 1;',
+    '                } while (!indexUri || attempts > 30);',
+    '            }',
+    '        }',
+    '    },',
+    '    events: {',
+    "        'auth.registered': {",
+    '            async handler(ctx) {',
+    '                const { webId } = ctx.params;',
+    '                await this.actions.createPublicIndex({ webId }, { parentCtx: ctx });',
+    '                await this.actions.createPrivateIndex({ webId }, { parentCtx: ctx });',
+    '            }',
+    '        }',
     '    }',
-    '  },',
-    '  actions: {',
-    '    createPublicIndex() {}, createPrivateIndex() {},',
-    '    waitForIndexCreation: {',
-    '      async handler() {',
-    '        let attempts = 0, indexUri;',
-    '        do { attempts++; } while (!indexUri || attempts > 30);',
-    '      }',
-    '    }',
-    '  }',
-    '};'
+    '};',
+    'export default TypeIndexesSchema;'
   ].join('\n');
 
   test('requires persisted preferences before private index, retains event handler and public index order', () => {
@@ -53,13 +59,13 @@ describe('distributed Solid type-index bootstrap ordering', () => {
   });
 
   test('rejects upstream drift and incomplete prior patch', () => {
-    expect(() => patchTypeIndexes('module.exports={}')).toThrow('refusing patch');
+    expect(() => patchTypeIndexes('export default {}')).toThrow('refusing patch');
     expect(() => patchTypeIndexes(fixture.replace(WAIT_OLD, WAIT_NEW))).toThrow('refusing patch');
     const damaged = patchTypeIndexes(fixture).source.replace(WAIT_NEW, WAIT_OLD);
     expect(() => patchTypeIndexes(damaged)).toThrow('drifted');
   });
 
-  test('installed SemApps 1.1.4 artifact is patched by postinstall and validated', () => {
+  test('installed SemApps 1.3.6 artifact is patched by postinstall and validated', () => {
     const result = applyPatch();
     expect(result.source).toContain(MARKER);
     expect(result.source).toContain(WAIT_NEW);

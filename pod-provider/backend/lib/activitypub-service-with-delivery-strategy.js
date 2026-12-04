@@ -9,10 +9,11 @@ const { sanitizeDeliveryActivity } = require('../utils/activitypub-delivery-plan
 const {
   DELIVERY_HANDOFF_QUEUE,
   enqueueDeliveryHandoff,
-  processDeliveryHandoffJob
+  processDeliveryHandoffJob,
+  startDeliveryHandoffRetention
 } = require('../utils/activitypub-delivery-handoff');
 
-const SUPPORTED_SEMAPPS_ACTIVITYPUB_VERSION = '1.1.4';
+const SUPPORTED_SEMAPPS_ACTIVITYPUB_VERSION = '1.3.6';
 const REMOTE_DELIVERY_MODES = new Set(['native', 'external']);
 const REMOTE_DELIVERY_PLANNED_EVENT = 'activitypub.outbox.remote-delivery.handoff-queued';
 const PUBLIC_ADDRESSES = new Set(['https://www.w3.org/ns/activitystreams#Public', 'as:Public', 'Public']);
@@ -22,26 +23,34 @@ const ACTIVITY_TYPE_NAMES = new Set([
   'TentativeAccept', 'Travel', 'Undo', 'Update', 'View'
 ]);
 const ACTIVITYSTREAMS_NAMESPACE = 'https://www.w3.org/ns/activitystreams#';
+// SemApps 1.2+ is TypeScript compiled to ES modules under dist/; each module's default export is the
+// service schema (loaded through Node's require(esm), hence `.default`).
+const SEMAPPS_SUBSERVICES = '@semapps/activitypub/dist/services/activitypub/subservices';
 const SEMAPPS_INTERNAL_PATHS = Object.freeze({
-  ActorService: '@semapps/activitypub/services/activitypub/subservices/actor',
-  ActivityService: '@semapps/activitypub/services/activitypub/subservices/activity',
-  ApiService: '@semapps/activitypub/services/activitypub/subservices/api',
-  CollectionService: '@semapps/activitypub/services/activitypub/subservices/collection',
-  FollowService: '@semapps/activitypub/services/activitypub/subservices/follow',
-  InboxService: '@semapps/activitypub/services/activitypub/subservices/inbox',
-  LikeService: '@semapps/activitypub/services/activitypub/subservices/like',
-  ObjectService: '@semapps/activitypub/services/activitypub/subservices/object',
-  OutboxService: '@semapps/activitypub/services/activitypub/subservices/outbox',
-  CollectionsRegistryService: '@semapps/activitypub/services/activitypub/subservices/collections-registry',
-  ReplyService: '@semapps/activitypub/services/activitypub/subservices/reply',
-  ShareService: '@semapps/activitypub/services/activitypub/subservices/share',
-  SideEffectsService: '@semapps/activitypub/services/activitypub/subservices/side-effects',
-  FakeQueueMixin: '@semapps/activitypub/mixins/fake-queue'
+  ActorService: `${SEMAPPS_SUBSERVICES}/actor.js`,
+  ActivityService: `${SEMAPPS_SUBSERVICES}/activity.js`,
+  ApiService: `${SEMAPPS_SUBSERVICES}/api.js`,
+  CollectionService: `${SEMAPPS_SUBSERVICES}/collection/index.js`,
+  FollowService: `${SEMAPPS_SUBSERVICES}/follow.js`,
+  InboxService: `${SEMAPPS_SUBSERVICES}/inbox.js`,
+  LikeService: `${SEMAPPS_SUBSERVICES}/like.js`,
+  ObjectService: `${SEMAPPS_SUBSERVICES}/object.js`,
+  OutboxService: `${SEMAPPS_SUBSERVICES}/outbox.js`,
+  CollectionsRegistryService: `${SEMAPPS_SUBSERVICES}/collections-registry.js`,
+  ReplyService: `${SEMAPPS_SUBSERVICES}/reply.js`,
+  ShareService: `${SEMAPPS_SUBSERVICES}/share.js`,
+  SideEffectsService: `${SEMAPPS_SUBSERVICES}/side-effects.js`,
+  FakeQueueMixin: '@semapps/activitypub/dist/mixins/fake-queue.js'
 });
+// Order of the delivery steps in SemApps 1.3.6 outbox.post (with or without the APDM postinstall
+// patches): recipients are resolved, remotePost jobs are created, outbox.posted is emitted, then local
+// delivery is either one localPost job per recipient (queue, NODE_ENV !== 'test') or a direct localPost
+// call. External mode must see every remotePost creation before anything is emitted.
 const SEMAPPS_OUTBOX_INTERCEPTION_MARKERS = Object.freeze([
   'activitypub.activity.getRecipients',
   "this.createJob('remotePost'",
   'activitypub.outbox.posted',
+  "this.createJob('localPost'",
   'this.localPost(localRecipients, activity)'
 ]);
 
@@ -63,12 +72,23 @@ function assertSupportedSemappsVersion() {
 }
 
 function assertSupportedSemappsOutboxShape(OutboxService) {
-  const post = OutboxService?.actions?.post;
+  const post = OutboxService?.actions?.post?.handler;
   const localPost = OutboxService?.methods?.localPost;
+  const localPostToRecipient = OutboxService?.methods?.localPostToRecipient;
+  const addToLocalInbox = OutboxService?.methods?.addToLocalInbox;
   const remotePostProcessor = OutboxService?.queues?.remotePost?.process;
-  if (typeof post !== 'function' || typeof localPost !== 'function' || typeof remotePostProcessor !== 'function') {
+  const localPostProcessor = OutboxService?.queues?.localPost?.process;
+  if (
+    typeof post !== 'function' ||
+    typeof localPost !== 'function' ||
+    typeof localPostToRecipient !== 'function' ||
+    typeof addToLocalInbox !== 'function' ||
+    typeof remotePostProcessor !== 'function' ||
+    typeof localPostProcessor !== 'function'
+  ) {
     throw new Error(
-      'APDM delivery strategy requires the SemApps 1.1.4 outbox post/localPost/remotePost shape. ' +
+      `APDM delivery strategy requires the SemApps ${SUPPORTED_SEMAPPS_ACTIVITYPUB_VERSION} outbox ` +
+        'post.handler/localPost/localPostToRecipient/addToLocalInbox and remotePost/localPost queue shape. ' +
         'Review the installed outbox implementation before enabling the adapter.'
     );
   }
@@ -78,8 +98,12 @@ function assertSupportedSemappsOutboxShape(OutboxService) {
   if (indexes.some(index => index < 0) || indexes.some((index, position) => position > 0 && index <= indexes[position - 1])) {
     throw new Error(
       'APDM delivery strategy detected incompatible SemApps outbox ordering. Expected getRecipients -> remotePost -> ' +
-        'activitypub.outbox.posted -> localPost before intercepting remote delivery.'
+        'activitypub.outbox.posted -> localPost jobs / localPost before intercepting remote delivery.'
     );
+  }
+  // One remotePost creation site, so every remote delivery goes through the intercepted createJob call.
+  if (source.split("this.createJob('remotePost'").length !== 2) {
+    throw new Error('APDM delivery strategy detected more than one SemApps remotePost creation site.');
   }
 }
 
@@ -146,7 +170,7 @@ function assertSupportedAudienceAddressing(params) {
     if (PUBLIC_ADDRESSES.has(recipient)) continue;
     if (actorUri && isActorFollowersAddress(recipient, actorUri)) {
       throw new Error(
-        'ActivityPub sender-followers audience is unsupported by SemApps 1.1.4 recipient discovery; ' +
+        `ActivityPub sender-followers audience is unsupported by SemApps ${SUPPORTED_SEMAPPS_ACTIVITYPUB_VERSION} recipient discovery; ` +
           'duplicate the followers collection in to/cc only after an explicit compatibility decision.'
       );
     }
@@ -183,11 +207,32 @@ function assertCapturedRemotePostStructure(job) {
     throw new Error('APDM intercepted a remotePost job without a safe concrete HTTP(S) recipientUri.');
   }
   if (job.jobId !== recipientUri) {
-    throw new Error('APDM intercepted an incompatible remotePost job: SemApps 1.1.4 requires jobId === recipientUri.');
+    throw new Error(
+      `APDM intercepted an incompatible remotePost job: SemApps ${SUPPORTED_SEMAPPS_ACTIVITYPUB_VERSION} requires jobId === recipientUri.`
+    );
   }
   const identity = activityIdentity(job.activity);
   if (!identity.id || !identity.actor) {
     throw new Error('APDM intercepted a remotePost job without a concrete Activity id and actor.');
+  }
+}
+
+// SemApps 1.3.6 creates one localPost job per local recipient: createJob('localPost', recipientUri,
+// { recipientUri, activity[, apdmRecipientDataset] }). The job goes to the native queue; its recipient is
+// recorded as a local recipient of the plan.
+function assertCapturedLocalPostJobStructure(job) {
+  const recipientUri = job?.recipientUri;
+  if (!parseSafeHttpUrl(recipientUri)) {
+    throw new Error('APDM intercepted a localPost job without a safe concrete HTTP(S) recipientUri.');
+  }
+  if (job.jobId !== recipientUri) {
+    throw new Error(
+      `APDM intercepted an incompatible localPost job: SemApps ${SUPPORTED_SEMAPPS_ACTIVITYPUB_VERSION} requires jobId === recipientUri.`
+    );
+  }
+  const identity = activityIdentity(job.activity);
+  if (!identity.id || !identity.actor) {
+    throw new Error('APDM intercepted a localPost job without a concrete Activity id and actor.');
   }
 }
 
@@ -340,7 +385,15 @@ function resolveSemappsInternalPaths() {
 function loadSemappsActivityPubInternals() {
   assertSupportedSemappsVersion();
   const internals = Object.fromEntries(
-    Object.entries(SEMAPPS_INTERNAL_PATHS).map(([name, modulePath]) => [name, require(modulePath)])
+    Object.entries(SEMAPPS_INTERNAL_PATHS).map(([name, modulePath]) => {
+      const loaded = require(modulePath);
+      // require(esm) returns the module namespace; the service schema is its default export.
+      const schema = loaded && loaded.default;
+      if (!schema || typeof schema !== 'object') {
+        throw new Error(`APDM delivery strategy could not load the default export of ${modulePath}.`);
+      }
+      return [name, schema];
+    })
   );
   assertSupportedSemappsOutboxShape(internals.OutboxService);
   return internals;
@@ -368,6 +421,16 @@ function createOutboxPostHandler(
     const nativeLocalPost = typeof this.localPost === 'function' ? this.localPost.bind(this) : null;
 
     executionContext.createJob = (queueName, jobId, payload, options) => {
+      if (queueName === 'localPost') {
+        const capturedJob = {
+          jobId,
+          recipientUri: payload && payload.recipientUri,
+          activity: payload && payload.activity
+        };
+        assertCapturedLocalPostJobStructure(capturedJob);
+        capturedLocalPosts.push({ recipients: [capturedJob.recipientUri], activity: capturedJob.activity });
+        return nativeCreateJob(queueName, jobId, payload, options);
+      }
       if (queueName === 'remotePost') {
         const capturedJob = {
           jobId,
@@ -441,6 +504,10 @@ function createOutboxServiceSchema({
   enqueueHandoff
 }) {
   const { OutboxService, FakeQueueMixin } = internals;
+  const nativePostHandler = OutboxService?.actions?.post?.handler;
+  if (typeof nativePostHandler !== 'function') {
+    throw new TypeError(`SemApps ${SUPPORTED_SEMAPPS_ACTIVITYPUB_VERSION} outbox must expose actions.post.handler.`);
+  }
   const settings = {
     baseUri,
     podProvider,
@@ -453,12 +520,34 @@ function createOutboxServiceSchema({
   };
   assertExternalDeliveryConfiguration(settings);
   const queueMixin = queueServiceUrl ? QueueMixin(queueServiceUrl) : FakeQueueMixin;
+  // Moleculer replaces (does not merge) a mixin's `queues` with the service's own, so the upstream
+  // processors must be listed here or no localPost/remotePost job would ever be processed. External mode
+  // registers no remotePost processor: this node can never deliver remotely, even a job left in Redis.
+  const { remotePost: nativeRemotePostQueue, ...nativeQueues } = OutboxService.queues || {};
+  const upstreamQueues =
+    normalizeRemoteDeliveryMode(remoteDeliveryMode) === 'external' || !nativeRemotePostQueue
+      ? nativeQueues
+      : { ...nativeQueues, remotePost: nativeRemotePostQueue };
 
   return {
     mixins: [OutboxService, queueMixin],
     settings,
+    started() {
+      // Only a real Bull queue keeps finished jobs; FakeQueueMixin has none.
+      if (queueServiceUrl && typeof this.getQueue === 'function') {
+        this.deliveryHandoffRetention = startDeliveryHandoffRetention(this);
+      }
+    },
+    stopped() {
+      if (this.deliveryHandoffRetention) {
+        this.deliveryHandoffRetention.stop();
+        this.deliveryHandoffRetention = null;
+      }
+    },
     actions: {
-      post: createOutboxPostHandler(OutboxService.actions.post, { buildDeliveryPlan, enqueueHandoff }),
+      post: {
+        handler: createOutboxPostHandler(nativePostHandler, { buildDeliveryPlan, enqueueHandoff })
+      },
       enqueueDeliveryHandoff: {
         params: { deliveryPlan: { type: 'object' } },
         async handler(ctx) {
@@ -469,6 +558,7 @@ function createOutboxServiceSchema({
       }
     },
     queues: {
+      ...upstreamQueues,
       [DELIVERY_HANDOFF_QUEUE]: {
         name: '*',
         async process(job) {
@@ -609,6 +699,7 @@ module.exports = {
   SEMAPPS_INTERNAL_PATHS,
   SEMAPPS_OUTBOX_INTERCEPTION_MARKERS,
   SUPPORTED_SEMAPPS_ACTIVITYPUB_VERSION,
+  assertCapturedLocalPostJobStructure,
   assertCapturedRemotePostStructure,
   assertExternalDeliveryConfiguration,
   assertSupportedAudienceAddressing,

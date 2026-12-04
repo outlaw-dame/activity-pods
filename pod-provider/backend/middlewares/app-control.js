@@ -1,8 +1,10 @@
 const urlJoin = require('url-join');
 const { Errors: E } = require('moleculer-web');
+const { MoleculerError } = require('moleculer').Errors;
 const { arrayOf, hasType, getWebIdFromUri, getParentContainerUri } = require('@semapps/ldp');
 const { FULL_ACTIVITY_TYPES, FULL_ACTOR_TYPES } = require('@semapps/activitypub');
-const { MIME_TYPES } = require('@semapps/mime-types');
+const { MIME_TYPES, negotiateTypeMime } = require('@semapps/mime-types');
+const { executeAppSparqlQuery } = require('../services/utils/app-sparql-sandbox');
 
 const DEFAULT_ALLOWED_TYPES = [
   ...Object.values(FULL_ACTOR_TYPES),
@@ -264,33 +266,54 @@ const AppControlMiddleware = ({ baseUrl }) => ({
       return async ctx => {
         const { username } = ctx.params;
         const podOwner = urlJoin(baseUrl, username);
+        const caller = ctx.meta.webId;
 
-        // Bypass checks if user is acting on their own
-        if (ctx.meta.webId === podOwner) {
+        // The Pod owner queries their own dataset directly
+        if (caller === podOwner) {
           return next(ctx);
         }
 
-        // If the webId is a registered application, check it has the special right
+        // Everyone else is denied unless it is an application this Pod owner registered and granted
+        // apods:QuerySparqlEndpoint. That includes Solid-OIDC clients the owner signed in to without
+        // registering them: their token carries the owner as impersonatedUser, which the SemApps
+        // endpoint would otherwise accept and run unfiltered.
         if (
-          ctx.meta.webId !== 'anon' &&
-          ctx.meta.webId !== 'system' &&
-          (await ctx.call('app-registrations.isRegistered', { appUri: ctx.meta.webId, podOwner }))
+          !caller ||
+          caller === 'anon' ||
+          caller === 'system' ||
+          !(await ctx.call('app-registrations.isRegistered', { appUri: caller, podOwner }))
         ) {
-          const appUri = ctx.meta.webId;
-
-          const specialRights = await ctx.call('access-authorizations.getSpecialRights', { appUri, podOwner });
-          if (!specialRights.includes('apods:QuerySparqlEndpoint')) {
-            throw new E.ForbiddenError(
-              `The application has no permission to query the SPARQL endpoint (apods:QuerySparqlEndpoint)`
-            );
-          }
-
-          // Temporarily disable WAC permissions check on public SPARQL endpoint to see how it impacts performances
-          // (In the WebaclMiddleware, for all triplestore actions, we set the webId to "system" if the webId is the Pod owner)
-          ctx.meta.webId = podOwner;
+          throw new E.ForbiddenError(
+            'Only the Pod owner and registered applications granted apods:QuerySparqlEndpoint may query this endpoint'
+          );
         }
 
-        return next(ctx);
+        const specialRights = await ctx.call('access-authorizations.getSpecialRights', { appUri: caller, podOwner });
+        if (!specialRights.includes('apods:QuerySparqlEndpoint')) {
+          throw new E.ForbiddenError(
+            `The application has no permission to query the SPARQL endpoint (apods:QuerySparqlEndpoint)`
+          );
+        }
+
+        // Pod datasets are plain TDB2 datasets: Fuseki enforces no WebACL on them. The query is therefore never
+        // sent to the Pod dataset. It runs over a copy of what the application may already read over LDP.
+        let accept;
+        try {
+          accept = negotiateTypeMime(ctx.params.accept || ctx.meta.headers?.accept || MIME_TYPES.JSON);
+        } catch (e) {
+          throw new MoleculerError(`Unsupported accept type for the SPARQL endpoint`, 406, 'NOT_ACCEPTABLE');
+        }
+
+        const { body, responseType } = await executeAppSparqlQuery(ctx, {
+          appUri: caller,
+          podOwner,
+          dataset: username,
+          query: ctx.params.query || ctx.params.body,
+          accept
+        });
+
+        if (ctx.meta.$responseType === undefined) ctx.meta.$responseType = responseType;
+        return body;
       };
     } else if (action.name === 'activitypub.collection.get') {
       return async ctx => {

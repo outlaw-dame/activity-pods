@@ -28,8 +28,14 @@ services:
   fuseki:
     image: semapps/jena-fuseki-webacl
     container_name: fuseki
+    # Rewrites shiro.ini on every start: no anonymous /$/status (it lists every
+    # Pod username), and a missing or weak admin password stops the container
+    # instead of being generated and logged. See docs/pod-sparql-access-control.md.
+    entrypoint: ['/bin/sh', '/opt/apods/hardened-entrypoint.sh']
+    command: ['/jena-fuseki/fuseki-server']
     volumes:
       - ./data/fuseki:/fuseki:z
+      - ./docker/fuseki/hardened-entrypoint.sh:/opt/apods/hardened-entrypoint.sh:ro
     # Expose only on the local Docker host. Other services reach Fuseki via
     # the internal compose network; none should publish admin SPARQL publicly.
     ports:
@@ -37,6 +43,7 @@ services:
     expose:
       - '3030'
     environment:
+      # At least 16 characters of A-Z a-z 0-9 . _ ~ + / = - (e.g. openssl rand -base64 32).
       ADMIN_PASSWORD: ${SEMAPPS_JENA_PASSWORD:?Set a unique Fuseki admin password in deployment secrets}
       # Preserve the image's documented 1200 MiB default while allowing
       # operators to tune from observed JVM + host page-cache pressure.

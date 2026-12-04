@@ -13,9 +13,6 @@
 import { ownerWebId } from '../../services/utils/disposable-provider-identity.js';
 import crypto from 'node:crypto';
 import http from 'node:http';
-import { readFile } from 'node:fs/promises';
-import { createRequire } from 'node:module';
-const require = createRequire(import.meta.url);
 
 const ORIGIN='http://127.0.0.1:3041';
 const ISSUER='https://paper.example.org/provider';
@@ -170,7 +167,9 @@ export async function createDisposableDatasetAdmin({
   }catch{fail('DATASET_ADMIN_ISSUER_INVALID');}
   const podData='Basic '+Buffer.from('admin:'+podDataPassword).toString('base64');
   const basic='Basic '+Buffer.from(adminUsername+':'+adminPassword).toString('base64');
-  const template = await readFile(require.resolve('@semapps/triplestore/templates/secure-dataset.ttl'), 'utf8');
+  // SemApps 1.2+ ships the assembler template as a compiled ES module (default export string).
+  const { default: template } = await import('@semapps/triplestore/dist/templates/secure-dataset.ttl.js');
+  if (typeof template !== 'string' || !template.includes('{dataset}')) fail('DATASET_ADMIN_TEMPLATE_INVALID');
   async function fuseki(endpoint,method,body=null,type=null,principal='system'){
     const controller=new AbortController();
     const timer=setTimeout(()=>controller.abort(),6000);

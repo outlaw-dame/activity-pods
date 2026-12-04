@@ -4,7 +4,7 @@ services:
     volumes:
       - ./data/fuseki_test:/fuseki:z
     ports:
-      - '3040:3030'
+      - '127.0.0.1:3040:3030'
     expose:
       - '3040'
     environment:
@@ -15,7 +15,7 @@ services:
     expose:
       - '6379'
     ports:
-      - '6379:6379'
+      - '127.0.0.1:6379:6379'
     volumes:
       - ./data/redis_test:/data:z
     command: ['redis-server', '--appendonly', 'yes']
@@ -32,7 +32,7 @@ services:
     expose:
       - '3000'
     ports:
-      - '3000:3000'
+      - '127.0.0.1:3000:3000'
     environment:
       NODE_ENV: test
       APODS_ATPROTO_TEST_STORAGE_DISPOSABLE: 'confirmed'
@@ -41,6 +41,28 @@ services:
       SEMAPPS_REDIS_TRANSPORTER_URL: redis://redis:6379/12
       SEMAPPS_REDIS_OIDC_PROVIDER_URL: redis://redis:6379/13
       SEMAPPS_SMTP_HOST: mailcatcher
+      # Nonsecret settings the removed tracked backend .env used to provide; config/config.js
+      # fails at load without them. Values follow backend/.env.example; Fuseki is the disposable
+      # test instance above (ADMIN_PASSWORD admin).
+      SEMAPPS_INSTANCE_NAME: 'ActivityPods test'
+      SEMAPPS_INSTANCE_DESCRIPTION_EN: 'Disposable test provider'
+      SEMAPPS_INSTANCE_AREA: 'CI'
+      SEMAPPS_AVAILABLE_LOCALES: 'en'
+      SEMAPPS_DEFAULT_LOCALE: 'en'
+      SEMAPPS_ENABLE_GROUPS: 'false'
+      SEMAPPS_HOME_URL: 'http://localhost:3000/'
+      SEMAPPS_PORT: '3000'
+      SEMAPPS_FRONTEND_URL: 'http://localhost:5001/'
+      SEMAPPS_SHAPE_REPOSITORY_URL: 'https://shapes.activitypods.org/'
+      SEMAPPS_JENA_USER: 'admin'
+      SEMAPPS_JENA_PASSWORD: 'admin'
+      SEMAPPS_FUSEKI_BASE: '/fuseki'
+      SEMAPPS_FROM_EMAIL: 'test@example.invalid'
+      SEMAPPS_FROM_NAME: 'test'
+      SEMAPPS_SMTP_PORT: '1025'
+      SEMAPPS_SMTP_SECURE: 'false'
+      SEMAPPS_AUTH_RESERVED_USER_NAMES: 'sparql,auth,common,data,settings,localData,testData'
+      SEMAPPS_AUTH_ACCOUNTS_DATASET: 'settings'
 
   arena:
     image: activitypods/arena
@@ -51,7 +73,7 @@ services:
     depends_on:
       - redis
     ports:
-      - '4567:4567'
+      - '127.0.0.1:4567:4567'
     expose:
       - '4567'
     environment:
@@ -60,6 +82,6 @@ services:
   mailcatcher:
     image: dockage/mailcatcher:0.7.1
     ports:
-      - '1080:1080'
-      - '1025:1025'
+      - '127.0.0.1:1080:1080'
+      - '127.0.0.1:1025:1025'
     restart: on-failure

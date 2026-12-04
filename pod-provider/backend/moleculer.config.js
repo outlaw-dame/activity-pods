@@ -2,12 +2,16 @@ const { WebAclMiddleware, CacherMiddleware } = require('@semapps/webacl');
 const { ObjectsWatcherMiddleware } = require('@semapps/sync');
 const AccountEnrollmentMiddleware = require('./middlewares/account-enrollment');
 const AppControlMiddleware = require('./middlewares/app-control');
+const SanitizeStatusMessageMiddleware = require('./middlewares/sanitize-status-message');
 const HashtagNormalizationMiddleware = require('./middlewares/hashtag-normalization');
 const TrustEvaluatorMiddleware = require('./middlewares/trust-evaluator');
 const ContentWarningMiddleware = require('./middlewares/content-warning');
 const LinkPreviewMiddleware = require('./middlewares/link-preview');
 const LongFormTextMiddleware = require('./middlewares/long-form-text');
 const MediaAttachmentsMiddleware = require('./middlewares/media-attachments');
+const MediaAudienceMiddleware = require('./middlewares/media-audience');
+const MediaFileAccessMiddleware = require('./middlewares/media-file-access');
+const RemoteMediaProxyMiddleware = require('./middlewares/remote-media-proxy');
 const PollsMiddleware = require('./middlewares/polls');
 const ReplyPoliciesMiddleware = require('./middlewares/reply-policies');
 const SearchConsentMiddleware = require('./middlewares/search-consent');
@@ -18,32 +22,47 @@ const Fep4adbMiddleware = require('./middlewares/fep-4adb');
 const Fep5bf0CollectionViewsMiddleware = require('./middlewares/fep-5bf0-collection-views');
 const SkipOrphanBlankNodesCleanupMiddleware = require('./middlewares/skip-orphan-blank-nodes-cleanup');
 const ApdmLocalDeliveryDatasetExistMemoMiddleware = require('./middlewares/apdm-local-delivery-dataset-exist-memo');
+const ApdmDatasetExistGuardCacheMiddleware = require('./middlewares/apdm-dataset-exist-guard-cache');
 const AdspActionLocalityMiddleware = require('./middlewares/adsp-action-locality');
 const AdspRootEntryEvidenceMiddleware = require('./middlewares/adsp-root-entry-evidence');
 const AdspLocalOntologyRegistrationMiddleware = require('./middlewares/adsp-local-ontology-registration');
 const { createPhase8Tier1Instrumentation } = require('./lib/apdm-phase8-tier1-instrumentation');
+const { createPhase11QueryAttribution } = require('./lib/apdm-phase11-query-attribution');
+const { createFanoutCallPathProfile } = require('./lib/apdm-fanout-call-path-profile');
+const {
+  IndexedRedisCacher,
+  CACHE_METADATA_KEY,
+  INDEXED_CACHE_KIND,
+  INDEXED_PREFIX_SUFFIX
+} = require('./lib/indexed-redis-cacher');
 const CONFIG = require('./config/config');
 const errorHandler = require('./config/errorHandler');
-const {
-  GROUP_POD_CELL,
-  MODE_DISTRIBUTED,
-  createMoleculerFabricConfig
-} = require('./config/moleculer-fabric');
+const { GROUP_POD_CELL, MODE_DISTRIBUTED, createMoleculerFabricConfig } = require('./config/moleculer-fabric');
 
 Error.stackTraceLimit = Infinity;
 
 const fabric = createMoleculerFabricConfig();
 
 function createPodCellMiddlewares() {
+  const redisCacherOptions = {
+    prefix: 'action',
+    ttl: 2592000,
+    redis: CONFIG.REDIS_CACHE_URL
+  };
+  // Indexed prefix cleans instead of whole-keyspace SCAN (lib/indexed-redis-cacher.js). Default ON;
+  // SEMAPPS_INDEXED_CACHE_CLEAN=false switches to the upstream SCAN cleans on the upstream 'action-' keys
+  // ('scan' mode). The indexed cacher uses its own key prefix, pauses caching while any node does not
+  // advertise the indexed cache (actionCacheKind below), applies every clean to the upstream namespace
+  // while such a node is present, and empties that namespace when the last one leaves, so rolling
+  // deploys, the kill switch and a rollback to an older release never read entries nobody invalidated.
   const cacherConfig = CONFIG.REDIS_CACHE_URL
-    ? {
-        type: 'Redis',
-        options: {
-          prefix: 'action',
-          ttl: 2592000,
-          redis: CONFIG.REDIS_CACHE_URL
-        }
-      }
+    ? CONFIG.INDEXED_CACHE_CLEAN_ENABLED
+      ? new IndexedRedisCacher({
+          ...redisCacherOptions,
+          prefix: `${redisCacherOptions.prefix}${INDEXED_PREFIX_SUFFIX}`,
+          legacyPrefix: redisCacherOptions.prefix
+        })
+      : new IndexedRedisCacher({ ...redisCacherOptions, mode: 'scan' })
     : undefined;
 
   const phase8Instrumentation = createPhase8Tier1Instrumentation({
@@ -53,6 +72,29 @@ function createPodCellMiddlewares() {
     caseLabel: CONFIG.APDM_PHASE8_CASE_LABEL,
     fusekiBase: CONFIG.FUSEKI_BASE,
     sparqlEndpoint: CONFIG.SPARQL_ENDPOINT
+  });
+
+  // Phase 11 is measurement-only and fail-closed. It attributes triplestore.query
+  // calls within the same real local-delivery lineage observed by Phase 8, but it
+  // never changes a query, its result, or authorization context.
+  const phase11QueryAttribution = createPhase11QueryAttribution({
+    enabled: CONFIG.APDM_PHASE11_QUERY_ATTRIBUTION_ENABLED,
+    outputPath: CONFIG.APDM_PHASE11_QUERY_ATTRIBUTION_OUTPUT,
+    recipientCount: CONFIG.APDM_PHASE8_RECIPIENT_COUNT,
+    caseLabel: CONFIG.APDM_PHASE8_CASE_LABEL,
+    maxKeys: CONFIG.APDM_PHASE11_QUERY_ATTRIBUTION_MAX_KEYS,
+    maxContexts: CONFIG.APDM_PHASE11_QUERY_ATTRIBUTION_MAX_CONTEXTS
+  });
+
+  // Measurement-only local fan-out call-path profile (default OFF). Records the
+  // full action path for every nested call of one outbox post, so per-recipient
+  // cost can be attributed to individual local-delivery steps.
+  const fanoutCallPathProfile = createFanoutCallPathProfile({
+    enabled: CONFIG.APDM_FANOUT_CALL_PATH_PROFILE_ENABLED,
+    outputPath: CONFIG.APDM_FANOUT_CALL_PATH_PROFILE_OUTPUT,
+    recipientCount: CONFIG.APDM_PHASE8_RECIPIENT_COUNT,
+    caseLabel: CONFIG.APDM_PHASE8_CASE_LABEL,
+    variant: CONFIG.APDM_FANOUT_CALL_PATH_PROFILE_VARIANT
   });
 
   // In a replicated Pod cell, SemApps' ontology registry is broker-local
@@ -76,7 +118,13 @@ function createPodCellMiddlewares() {
     CacherMiddleware(cacherConfig),
     WebAclMiddleware({ baseUrl: CONFIG.BASE_URL, podProvider: true }),
     SkipOrphanBlankNodesCleanupMiddleware({ enabled: CONFIG.SKIP_ORPHAN_BLANK_NODE_CLEANUP }),
+    // Phase 10 remains default-OFF. When explicitly enabled it owns exactly one
+    // process-global local-delivery scope seam and refuses ambiguous duplicate ownership.
     ApdmLocalDeliveryDatasetExistMemoMiddleware({ enabled: CONFIG.APDM_LOCAL_DELIVERY_DATASET_EXIST_MEMO_ENABLED }),
+    ApdmDatasetExistGuardCacheMiddleware({
+      enabled: CONFIG.APDM_DATASET_EXIST_GUARD_CACHE,
+      ttlMs: CONFIG.APDM_DATASET_EXIST_GUARD_CACHE_TTL_MS
+    }),
     ObjectsWatcherMiddleware({ baseUrl: CONFIG.BASE_URL, podProvider: true, postWithoutRecipients: true }),
     LongFormTextMiddleware(),
     ContentWarningMiddleware(),
@@ -90,19 +138,40 @@ function createPodCellMiddlewares() {
     HashtagNormalizationMiddleware(),
     LinkPreviewMiddleware(),
     MediaAttachmentsMiddleware(),
+    MediaAudienceMiddleware({ baseUrl: CONFIG.BASE_URL }),
+    MediaFileAccessMiddleware({ baseUrl: CONFIG.BASE_URL }),
+    RemoteMediaProxyMiddleware({ baseUrl: CONFIG.BASE_URL }),
     SearchConsentMiddleware(),
     TrustEvaluatorMiddleware(),
     AppControlMiddleware({ baseUrl: CONFIG.BASE_URL })
   );
 
+  // Keep APDM measurement entirely opt-in. Phase 8 is installed first so
+  // Phase 11 can safely chain its local-delivery observer in benchmark runs.
   if (phase8Instrumentation.middleware) middlewares.push(phase8Instrumentation.middleware);
+  if (phase11QueryAttribution.middleware) middlewares.push(phase11QueryAttribution.middleware);
+  if (fanoutCallPathProfile.middleware) middlewares.push(fanoutCallPathProfile.middleware);
   return middlewares;
 }
 
 const middlewares = fabric.serviceGroup === GROUP_POD_CELL ? createPodCellMiddlewares() : [];
+// Advertised in node metadata so indexed cachers can detect brokers that write unindexed keys.
+const actionCacheKind =
+  fabric.serviceGroup === GROUP_POD_CELL && CONFIG.REDIS_CACHE_URL
+    ? CONFIG.INDEXED_CACHE_CLEAN_ENABLED
+      ? INDEXED_CACHE_KIND
+      : 'scan'
+    : 'none';
 // Apply on every broker that may host auth actions, including distributed cells.
 middlewares.push(AccountEnrollmentMiddleware());
-if (process.env.PAPER_LOCAL_NATIVE_AUTH || process.env.PAPER_LOCAL_NATIVE_AUTH_DSN || CONFIG.AUTH_ACCOUNTS_DATASET === 'paper-private-auth') {
+// Apply on every broker: any action may set ctx.meta.$statusMessage, and a
+// refused character there crashes the process that writes the HTTP response.
+middlewares.push(SanitizeStatusMessageMiddleware());
+if (
+  process.env.PAPER_LOCAL_NATIVE_AUTH ||
+  process.env.PAPER_LOCAL_NATIVE_AUTH_DSN ||
+  CONFIG.AUTH_ACCOUNTS_DATASET === 'paper-private-auth'
+) {
   middlewares.push(require('./candidates/local-native-account-store').localNativeAccountStore());
 }
 
@@ -136,6 +205,7 @@ module.exports = {
   heartbeatInterval: fabric.heartbeatInterval,
   heartbeatTimeout: fabric.heartbeatTimeout,
   registry: fabric.registry,
+  metadata: { [CACHE_METADATA_KEY]: actionCacheKind },
   middlewares,
   errorHandler,
   logger: [

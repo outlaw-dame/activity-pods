@@ -1,0 +1,97 @@
+'use strict';
+
+/**
+ * Worker thread that evaluates one application SPARQL query.
+ *
+ * It only ever sees the N-Triples the main thread already filtered down to
+ * resources the application may read, so the query cannot reach anything
+ * else: no Pod dataset, no named graph (the WebACL graph included), no network
+ * (Oxigraph rejects SERVICE) and no updates (store.query only parses queries).
+ * Running in a worker lets the main thread enforce a wall-clock timeout and a
+ * heap cap without blocking the backend's event loop.
+ */
+const { parentPort, workerData } = require('worker_threads');
+const oxigraph = require('oxigraph');
+
+const XSD_STRING = 'http://www.w3.org/2001/XMLSchema#string';
+const RDF_LANG_STRING = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#langString';
+
+class SandboxError extends Error {
+  constructor(message, code) {
+    super(message);
+    this.code = code;
+  }
+}
+
+// Same JSON shape the Pod owner gets from @semapps/triplestore, which parses
+// Fuseki's SPARQL JSON with sparqljson-parse into rdf-data-factory terms.
+function toTermJson(raw) {
+  switch (raw.type) {
+    case 'uri':
+      return { termType: 'NamedNode', value: raw.value };
+    case 'bnode':
+      return { termType: 'BlankNode', value: raw.value };
+    case 'literal': {
+      const language = raw['xml:lang'] || '';
+      const datatype = language ? RDF_LANG_STRING : raw.datatype || XSD_STRING;
+      return { termType: 'Literal', value: raw.value, language, datatype: { termType: 'NamedNode', value: datatype } };
+    }
+    default:
+      throw new SandboxError(`Unsupported term type in result: ${raw.type}`, 'UNSUPPORTED_RESULT');
+  }
+}
+
+function evaluate(store, query, format) {
+  try {
+    return store.query(query, { results_format: format });
+  } catch (e) {
+    return e;
+  }
+}
+
+function run({ query, chunks, rdfFormat, maxResultRows, maxResultBytes }) {
+  const store = new oxigraph.Store();
+  // Each chunk is a separate Fuseki response, so blank node labels are only
+  // unique within a chunk. Oxigraph scopes labels to each load() call.
+  for (const chunk of chunks) {
+    if (chunk) store.load(chunk, { format: 'application/n-triples' });
+  }
+
+  // SELECT and ASK serialize as SPARQL results; CONSTRUCT and DESCRIBE are
+  // refused for that format and serialize as RDF instead. Oxigraph decides the
+  // query form with its own parser, so no regex guessing is needed here.
+  let body = evaluate(store, query, 'application/sparql-results+json');
+  let form = 'results';
+  if (body instanceof Error && /RDF format/i.test(body.message)) {
+    body = evaluate(store, query, rdfFormat);
+    form = 'graph';
+  }
+  if (body instanceof Error) {
+    throw new SandboxError(`Invalid or unsupported SPARQL query: ${body.message}`, 'INVALID_QUERY');
+  }
+  if (Buffer.byteLength(body) > maxResultBytes) {
+    throw new SandboxError(`The query result is larger than ${maxResultBytes} bytes`, 'RESULT_TOO_LARGE');
+  }
+
+  if (form === 'graph') return { kind: 'graph', body };
+
+  const json = JSON.parse(body);
+  if (typeof json.boolean === 'boolean') return { kind: 'boolean', value: json.boolean };
+
+  const bindings = json.results.bindings;
+  if (bindings.length > maxResultRows) {
+    throw new SandboxError(`The query returned more than ${maxResultRows} results`, 'RESULT_TOO_LARGE');
+  }
+  const rows = bindings.map(binding => {
+    const row = {};
+    for (const [name, raw] of Object.entries(binding)) row[name] = toTermJson(raw);
+    return row;
+  });
+  return { kind: 'bindings', rows };
+}
+
+try {
+  parentPort.postMessage({ ok: true, result: run(workerData) });
+} catch (e) {
+  parentPort.postMessage({ ok: false, code: e.code || 'SANDBOX_FAILED', message: e.message });
+}

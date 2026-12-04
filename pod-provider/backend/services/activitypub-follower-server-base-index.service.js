@@ -4,6 +4,7 @@ const crypto = require('crypto');
 const { getDatasetFromUri } = require('@semapps/ldp');
 const { MIME_TYPES } = require('@semapps/mime-types');
 const { retryWithBackoff } = require('../utils/backoff');
+const { isPossibleFollowersCollectionUri } = require('../utils/followers-collection-uri');
 
 const APODS = 'http://activitypods.org/ns/core#';
 const ENTRY_TYPE = 'apods:FollowerServerBaseIndexEntry';
@@ -488,6 +489,8 @@ module.exports = {
       const collectionUri = normalizeHttpUri(collectionUriValue);
       const itemUri = normalizeHttpUri(itemUriValue);
       if (!collectionUri || !itemUri) return;
+      // Inbox, outbox, likes, ... can never have a followers owner: skip the per-item owner query.
+      if (!isPossibleFollowersCollectionUri(collectionUri)) return;
 
       if (this.rebuilds.has(collectionUri)) {
         this.queueMutation(collectionUri, { operation, itemUri });

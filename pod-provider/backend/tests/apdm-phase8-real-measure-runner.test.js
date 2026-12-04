@@ -10,6 +10,8 @@ const {
   isUsernameNotAllowed,
   normalizeRunId,
   positiveInteger,
+  provisionActors,
+  readExistingManifest,
   signupWithCandidateRetries
 } = require('../scripts/apdm-phase8-real-measure');
 
@@ -151,16 +153,43 @@ describe('APDM Phase 8 real measurement runner', () => {
 
   test('refuses mislabeled or partial-failure measurement records', () => {
     expect(() => assertUsableRecord({ phase: 'APDM-P8-A', recipientCount: 10, errors: [] }, 10)).not.toThrow();
-    expect(() => assertUsableRecord({ phase: 'APDM-P8-A', recipientCount: 1, errors: [] }, 10)).toThrow('does not match');
+    expect(() => assertUsableRecord({ phase: 'APDM-P8-A', recipientCount: 1, errors: [] }, 10)).toThrow(
+      'does not match'
+    );
     expect(() =>
       assertUsableRecord(
         {
           phase: 'APDM-P8-A',
           recipientCount: 10,
-          errors: [{ source: 'detached-local-delivery-count-mismatch', expectedRecipientCount: 10, successfulRecipientCount: 9 }]
+          errors: [
+            {
+              source: 'detached-local-delivery-count-mismatch',
+              expectedRecipientCount: 10,
+              successfulRecipientCount: 9
+            }
+          ]
         },
         10
       )
     ).toThrow('contains delivery/instrumentation errors');
+  });
+  test('append mode keeps a manifest that already has enough recipients without contacting the backend', async () => {
+    const os = require('os');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'apdm-p8-append-'));
+    const manifestPath = path.join(dir, 'actors.json');
+    const manifest = {
+      version: 1,
+      runId: 'p81234567890',
+      sender: { webId: 'https://pod.example/s' },
+      recipients: [{}, {}, {}]
+    };
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest));
+    // No transporter is reachable here: returning early proves nothing was provisioned.
+    await expect(provisionActors({ manifestPath, recipientCount: 3, append: true })).resolves.toEqual(manifest);
+    expect(normalizeRunId(manifest.runId)).toBe(manifest.runId);
+    fs.writeFileSync(manifestPath, JSON.stringify({ recipients: [] }));
+    expect(() => readExistingManifest(manifestPath)).toThrow('not a provisioning manifest');
+    expect(readExistingManifest(path.join(dir, 'missing.json'))).toBeNull();
+    fs.rmSync(dir, { recursive: true, force: true });
   });
 });

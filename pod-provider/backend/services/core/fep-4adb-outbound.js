@@ -38,7 +38,7 @@ module.exports = {
 
       const prepared = JSON.parse(JSON.stringify(activity)); // Deep copy
 
-      // SemApps 1.1.4 activitypub.actor.get validates actorUri (not id).
+      // SemApps (1.1.4 through 1.3.6) activitypub.actor.get validates actorUri (not id).
       // Keep webId explicit so the local actor lookup remains requester-scoped;
       // Moleculer inherits ctx.meta.dataset from the originating outbox.post,
       // preserving Pod-provider local-vs-remote dataset authority.

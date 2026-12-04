@@ -6,6 +6,12 @@ const path = require('path');
 const { getDatasetFromUri } = require('@semapps/ldp');
 const { Errors: WebErrors } = require('moleculer-web');
 const { MoleculerError } = require('moleculer').Errors;
+const {
+  BINDING_KEYS,
+  BINDING_PROPERTY,
+  readBindingSecret,
+  signDeliveryBinding
+} = require('../utils/media-delivery-binding');
 
 const JSON_LD = 'application/ld+json';
 const AS = 'https://www.w3.org/ns/activitystreams#';
@@ -533,8 +539,24 @@ module.exports = {
 
       this.ensureMediaPipelineContext(next);
 
-      next.url = preferredUrl;
-      next.mediaType = preferredMimeType;
+      // Public wins: once a public post has promoted this file, a late private
+      // result (from the upload-time ingest) must not swap the public CDN URL
+      // back for a private one.
+      const incomingVisibility = asset.visibility === 'private' ? 'private' : 'public';
+      const currentVisibility = existing?.['apods:mediaPipelineVisibility'] || existing?.mediaPipelineVisibility;
+      const keepCurrentDelivery = currentVisibility === 'public' && incomingVisibility === 'private';
+
+      if (!keepCurrentDelivery) {
+        next.url = preferredUrl;
+        next.mediaType = preferredMimeType;
+        next['apods:mediaPipelineVisibility'] = incomingVisibility;
+        // The pod redirects readers to this URL only while this pod-signed
+        // binding matches it: the file's own properties are writable by its
+        // owner through LDP (utils/media-delivery-binding.js).
+        for (const key of BINDING_KEYS) delete next[key];
+        const binding = signDeliveryBinding(existing?.id || existing?.['@id'], preferredUrl, readBindingSecret());
+        if (binding) next[BINDING_PROPERTY] = binding;
+      }
 
       if (!next.name && typeof asset.alt === 'string' && asset.alt.trim()) {
         next.name = asset.alt.trim();

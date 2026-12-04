@@ -5,6 +5,11 @@ const BatchService = require('../services/apdm-inbound-batch.service');
 const bridge = require('../services/internal-activitypub-bridge-api.service');
 
 const REGISTRY = Symbol.for('semapps-atproto.apdm.merged-local-delivery');
+const synchronizerFingerprint = (() => {
+  const { FINGERPRINT_FN } = require('../scripts/patch-semapps-activitypub-combined-local-write');
+  // eslint-disable-next-line no-new-func
+  return new Function(`${FINGERPRINT_FN} return apdmFingerprint;`)();
+})();
 const ACTOR = 'https://remote.example/users/carol';
 const pod = name => `http://localhost:3000/${name}`;
 const inbox = name => `${pod(name)}/inbox`;
@@ -80,7 +85,11 @@ async function startBroker({ accounts = {}, missing = [], batchAccounts = true, 
       processInbox(ctx) {
         calls.push(['processInbox', [...ctx.params.recipients], { ...ctx.params.apdmRecipientDatasets }]);
         const entry = globalThis[REGISTRY] && globalThis[REGISTRY].get(ctx.params.activity.id);
-        if (merge && entry) for (const recipient of ctx.params.recipients) entry.delivered.add(recipient);
+        // Same condition as the patched SemApps synchronizer: the entry must carry the fingerprint of the
+        // exact activity being processed (FINGERPRINT_FN in the combined-local-write patch).
+        if (merge && entry && entry.fingerprint === synchronizerFingerprint(ctx.params.activity)) {
+          for (const recipient of ctx.params.recipients) entry.delivered.add(recipient);
+        }
       }
     }
   });
@@ -199,6 +208,27 @@ describe('inbound batch delivery', () => {
       await deliver(broker, ['bob', 'alice']);
       expect(named(calls, 'storeAndLink')).toHaveLength(0);
       expect(named(calls, 'remote.store')).toHaveLength(0);
+    } finally {
+      await broker.stop();
+    }
+  });
+
+  test('an inbound entry for another body with the same id is never joined', async () => {
+    // The sender chooses the id: an entry left by another delivery of a different body must not be shared.
+    const foreign = {
+      resource: { id: ACTIVITY.id, type: 'Create' },
+      fingerprint: synchronizerFingerprint({ ...ACTIVITY, object: { ...ACTIVITY.object, content: 'other body' } }),
+      recipients: new Set(),
+      delivered: new Set(),
+      apdmInboundRefs: 1
+    };
+    globalThis[REGISTRY] = new Map([[ACTIVITY.id, foreign]]);
+    const { broker, calls } = await startBroker({ accounts: { bob: {} }, merge: true });
+    try {
+      await deliver(broker, ['bob']);
+      expect(foreign.recipients.size).toBe(0);
+      expect(foreign.apdmInboundRefs).toBe(1);
+      expect(named(calls, 'storeAndLink')).toHaveLength(1);
     } finally {
       await broker.stop();
     }

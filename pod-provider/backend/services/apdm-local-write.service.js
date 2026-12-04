@@ -56,10 +56,15 @@ function isTombstone(resource) {
 }
 
 // Same statements as webacl.resource.addRights with newRights { user: { uri, read: true } }
-// (processRights followed by generateNewAuthNode for each new authorization node).
-function readAuthorizationTriples(baseUrl, resourceUri, webId) {
+// (processRights followed by generateNewAuthNode for each new authorization node). With publicRead,
+// also the statement that the synchronizer's replicatePublicVisibility adds afterwards with
+// webacl.resource.addRights { additionalRights: { anon: { read: true } } }: it shares the #Read node.
+function readAuthorizationTriples(baseUrl, resourceUri, webId, publicRead = false) {
   const aclUri = `${getAclUriFromResourceUri(baseUrl, resourceUri)}#`;
-  const rights = processRights({ user: { uri: webId, read: true } }, aclUri);
+  const rights = processRights(
+    publicRead ? { user: { uri: webId, read: true }, anon: { read: true } } : { user: { uri: webId, read: true } },
+    aclUri
+  );
   const seen = new Set();
   let triples = '';
   for (const right of rights) {
@@ -171,14 +176,16 @@ module.exports = {
         webId: { type: 'string' },
         dataset: { type: 'string' },
         collectionUris: { type: 'array', items: 'string', default: [] },
-        containerUris: { type: 'array', items: 'string', default: [] }
+        containerUris: { type: 'array', items: 'string', default: [] },
+        // Also give anonymous read access in the same update (public post copied into this Pod).
+        publicRead: { type: 'boolean', optional: true }
       },
       async handler(ctx) {
-        const { resource, webId, dataset, collectionUris, containerUris } = ctx.params;
+        const { resource, webId, dataset, collectionUris, containerUris, publicRead } = ctx.params;
         const outcome = await this.storeItems(ctx, {
           webId,
           dataset,
-          items: [{ resource, collectionUris, containerUris }]
+          items: [{ resource, collectionUris, containerUris, publicRead: publicRead === true }]
         });
         return outcome.handled ? { handled: true, resource: outcome.resources[0] } : outcome;
       }
@@ -198,7 +205,8 @@ module.exports = {
             props: {
               resource: { type: 'object' },
               collectionUris: { type: 'array', items: 'string', default: [] },
-              containerUris: { type: 'array', items: 'string', default: [] }
+              containerUris: { type: 'array', items: 'string', default: [] },
+              publicRead: { type: 'boolean', optional: true }
             }
           }
         }
@@ -281,7 +289,8 @@ module.exports = {
         resource: item.resource,
         resourceUri: item.resource.id || item.resource['@id'],
         collectionUris: item.collectionUris || [],
-        containerUris: item.containerUris || []
+        containerUris: item.containerUris || [],
+        publicRead: item.publicRead === true
       }));
       const uris = new Set(prepared.map(item => item.resourceUri));
       if (uris.size !== prepared.length) return { handled: false, reason: 'duplicate-resource' };
@@ -334,7 +343,7 @@ module.exports = {
         operations.push(
           buildUpdate({
             rdf: relabelBlankNodes(await this.toNQuads(ctx, item.resource), n === 0 ? '' : `i${n}_`),
-            aclTriples: readAuthorizationTriples(baseUrl, item.resourceUri, webId),
+            aclTriples: readAuthorizationTriples(baseUrl, item.resourceUri, webId, item.publicRead),
             aclGraph,
             resourceUri: item.resourceUri,
             collectionUris: item.collectionUris,
@@ -346,7 +355,7 @@ module.exports = {
 
       // Same events, payloads and order as collection.add, ldp.remote.store (+ WebACL middleware)
       // and ldp.container.attach, item by item.
-      for (const { resource, resourceUri, collectionUris, containerUris } of prepared) {
+      for (const { resource, resourceUri, collectionUris, containerUris, publicRead } of prepared) {
         for (const collectionUri of collectionUris) {
           await ctx.emit('activitypub.collection.added', { collectionUri, itemUri: resourceUri });
         }
@@ -374,6 +383,18 @@ module.exports = {
           { uri: resourceUri, created: true, isContainer: undefined },
           { meta: { webId: null, dataset: null } }
         );
+        if (publicRead) {
+          // What the webacl.resource.updated event of addRights does for the rights cache. The LDP cache
+          // half of that event (invalidateResource, one ldp:contains query) is not needed: the resource
+          // is new in this Pod, written in this update, so no read of it can be cached yet.
+          if (this.broker.cacher) {
+            try {
+              await ctx.call('webacl.cache.invalidateResourceRights', { uri: resourceUri, specificUriOnly: true });
+            } catch (error) {
+              if (!error || error.name !== 'ServiceNotFoundError') throw error;
+            }
+          }
+        }
         if (!ctx.meta.skipEmitEvent) {
           for (const containerUri of containerUris) {
             ctx.emit(

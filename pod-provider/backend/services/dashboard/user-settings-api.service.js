@@ -44,6 +44,21 @@ const BLOCK_ENFORCEMENT_SETTINGS_ONLY = 'settings-only';
 
 // Entries naming an ATProto handle that one unmute call resolves to their DID (see removeAtprotoMute).
 const ATPROTO_MUTE_RESOLVE_LIMIT = 20;
+
+// Block records this Pod writes for Settings entries (see noteOwnRepoBlockWrite): the sidecar's notice of such a
+// record (block.created) is the echo of the Pod's own write, never a block made in an ATProto app. How long a write
+// is remembered after it returned (a late notice), and at most while it runs (a node that dies mid-write never says
+// it returned). Shared with the other nodes by an event.
+const ATPROTO_OWN_WRITE_GRACE_MS = 5 * 60 * 1000;
+const ATPROTO_OWN_WRITE_PENDING_MAX_MS = 10 * 60 * 1000;
+const ATPROTO_OWN_WRITES_MAX = 10000;
+const ATPROTO_OWN_WRITE_EVENT = 'user-settings-api.atproto-own-block-write';
+
+/** The record key of an at:// record URI (its last path segment), or null. */
+function rkeyOf(uri) {
+  const match = /^at:\/\/[^/]+\/[^/]+\/([^/?#]+)$/u.exec(typeof uri === 'string' ? uri.trim() : '');
+  return match ? match[1] : null;
+}
 // Handle-named mutes whose last lookup failed or found no account, remembered per process (oldest dropped first).
 const ATPROTO_MUTE_RESOLVE_MEMORY = 10000;
 
@@ -397,6 +412,13 @@ module.exports = {
     if (this._providerInboxEventOperationChain) {
       await this._providerInboxEventOperationChain.catch(() => undefined);
       this._providerInboxEventOperationChain = Promise.resolve();
+    }
+  },
+
+  events: {
+    /** Another node writes (wrote) a block record for a Settings entry: see noteOwnRepoBlockWrite. */
+    [ATPROTO_OWN_WRITE_EVENT](ctx) {
+      this.noteOwnRepoBlockWrite(ctx.params || {});
     }
   },
 
@@ -1686,7 +1708,10 @@ module.exports = {
       params: {
         webId: { type: 'string', min: 1 },
         did: { type: 'string', min: 1 },
-        change: { type: 'enum', values: ['created', 'deleted'] }
+        change: { type: 'enum', values: ['created', 'deleted'] },
+        // The record key of the record, when the notice gives it: tells a late echo of the Pod's own write from a
+        // later record.
+        rkey: { type: 'string', optional: true }
       },
       async handler(ctx) {
         const { webId, change } = ctx.params;
@@ -1698,6 +1723,12 @@ module.exports = {
         );
         if (change === 'created') {
           if (matching.length > 0) return { created: 0, deleted: 0 };
+          // The record is one the Pod wrote for a Settings entry, and that entry is gone (removed while the write
+          // ran, or before a late notice): mirroring it back would resurrect the entry, and the unblock queued
+          // behind the write would then find it "still listed" and leave the record, and the block, in place.
+          if (this.isOwnRepoBlockEcho(webId, did, ctx.params.rkey)) {
+            return { created: 0, deleted: 0, skipped: 'own-write' };
+          }
           await this.createSettingsResource(ctx, webId, 'blocks', {
             subjectCanonicalId: did,
             subjectProtocol: 'atproto',
@@ -2720,11 +2751,82 @@ module.exports = {
           ...(subjectActorUri ? { subjectActorUri } : {})
         });
       }
-      return ctx.call(`atproto.block-enforcement.${action}`, {
-        ownerUri: webId,
-        subjectCanonicalId: atprotoEntryDid(entry) || entry.subjectCanonicalId.trim(),
-        subjectProtocol: entry.subjectProtocol
+      const did = atprotoEntryDid(entry);
+      // A record written for a Settings entry is remembered (on every node) while the write runs and for a while
+      // after, so that its notice is not taken for a block made elsewhere: see applyRepoBlockChange. A handle the
+      // Pod could not resolve beforehand is not: its DID is known only once the record is written (if that entry
+      // is removed meanwhile, its unblock names the handle and still deletes the record).
+      const write = direction === 'block' && did ? { webId, did, writeId: ulid().toLowerCase() } : null;
+      if (write) await this.announceOwnRepoBlockWrite(ctx, { ...write, state: 'pending' });
+      let result;
+      try {
+        result = await ctx.call(`atproto.block-enforcement.${action}`, {
+          ownerUri: webId,
+          subjectCanonicalId: did || entry.subjectCanonicalId.trim(),
+          subjectProtocol: entry.subjectProtocol
+        });
+        return result;
+      } finally {
+        if (write) await this.announceOwnRepoBlockWrite(ctx, { ...write, state: 'done', rkey: rkeyOf(result?.uri) });
+      }
+    },
+
+    /** Note a block-record write of this node, here and (by an event) on the other nodes. Never throws. */
+    async announceOwnRepoBlockWrite(ctx, write) {
+      this.noteOwnRepoBlockWrite(write);
+      try {
+        if (typeof ctx?.broadcast === 'function') await ctx.broadcast(ATPROTO_OWN_WRITE_EVENT, write);
+        else if (this.broker?.broadcast) await this.broker.broadcast(ATPROTO_OWN_WRITE_EVENT, write);
+      } catch (error) {
+        this.logger.warn('[user-settings] could not tell the other nodes of an ATProto block write: %s', error.message);
+      }
+    },
+
+    /**
+     * Remember a block record the Pod writes (state "pending") or wrote ("done", with its record key when known)
+     * for a Settings entry, keyed by owner and DID. A write only moves from pending to done, whatever order the
+     * local note and the event arrive in. Expired writes are dropped as new ones come; the map is capped.
+     */
+    noteOwnRepoBlockWrite({ webId, did, writeId, state, rkey } = {}) {
+      if (typeof webId !== 'string' || !isDid(did) || typeof writeId !== 'string') return;
+      if (state !== 'pending' && state !== 'done') return;
+      if (!this._ownRepoBlockWrites) this._ownRepoBlockWrites = new Map();
+      const now = Date.now();
+      for (const [key, writes] of this._ownRepoBlockWrites) {
+        for (const [id, write] of writes) if (write.until <= now) writes.delete(id);
+        if (writes.size === 0) this._ownRepoBlockWrites.delete(key);
+      }
+      const key = `${webId}\n${did}`;
+      const writes = this._ownRepoBlockWrites.get(key) || new Map();
+      const known = writes.get(writeId);
+      if (known?.done && state === 'pending') return;
+      writes.set(writeId, {
+        done: state === 'done',
+        rkey: (typeof rkey === 'string' && rkey) || known?.rkey || null,
+        until: now + (state === 'done' ? ATPROTO_OWN_WRITE_GRACE_MS : ATPROTO_OWN_WRITE_PENDING_MAX_MS)
       });
+      this._ownRepoBlockWrites.delete(key);
+      this._ownRepoBlockWrites.set(key, writes);
+      while (this._ownRepoBlockWrites.size > ATPROTO_OWN_WRITES_MAX) {
+        this._ownRepoBlockWrites.delete(this._ownRepoBlockWrites.keys().next().value);
+      }
+    },
+
+    /**
+     * Is a block.created notice for (owner, DID) the echo of a record the Pod wrote for a Settings entry? Yes while
+     * such a write runs; after it returned (for the grace period), when the notice's record key is that write's,
+     * or when either key is unknown (a block made meanwhile in an ATProto app is then mirrored by the next sync
+     * with the repo, reconcileRepoBlocks, rather than now).
+     */
+    isOwnRepoBlockEcho(webId, did, rkey) {
+      const writes = this._ownRepoBlockWrites && this._ownRepoBlockWrites.get(`${webId}\n${did}`);
+      if (!writes) return false;
+      const now = Date.now();
+      for (const write of writes.values()) {
+        if (write.until <= now) continue;
+        if (!write.done || !rkey || !write.rkey || write.rkey === rkey) return true;
+      }
+      return false;
     },
 
     /**

@@ -480,6 +480,94 @@ describe('one implementation for both protocols: subject keys and "still listed"
     }
   });
 
+  test('a block removed while its record is written: the echo does not bring the entry back, the unblock runs', async () => {
+    const OWN_RECORD = 'at://did:plc:alice/app.bsky.graph.block/3kown';
+    const order = [];
+    let release;
+    const { pod, service, ctx } = createPod({
+      answers: {
+        'atproto.block-enforcement.blockFromSettings': () =>
+          new Promise(resolve => {
+            release = () => {
+              order.push('block');
+              resolve({ written: true, subjectDid: MALLORY_DID, uri: OWN_RECORD });
+            };
+          }),
+        'atproto.block-enforcement.unblockFromSettings': () => {
+          order.push('unblock');
+          return { deleted: 1 };
+        }
+      }
+    });
+    ctx.params = { container: 'blocks', data: { subjectCanonicalId: MALLORY_DID, subjectProtocol: 'atproto' } };
+    const answer = await userSettings.actions.create.call(service, ctx);
+    await new Promise(resolve => setImmediate(resolve));
+    expect(release).toEqual(expect.any(Function)); // the record write is in flight
+
+    // The owner removes the entry; its unblock waits behind the write.
+    pod.entries[0].type = 'apods:Block';
+    ctx.params = { resourceUri: answer.data['@id'] };
+    await userSettings.actions.remove.call(service, ctx);
+    expect(pod.entries).toEqual([]);
+
+    // The sidecar's notice of the record arrives before the write answers: it is the Pod's own write.
+    ctx.params = { webId: ALICE, did: MALLORY_DID, change: 'created' };
+    await expect(userSettings.actions.applyRepoBlockChange.handler.call(service, ctx)).resolves.toEqual({
+      created: 0,
+      deleted: 0,
+      skipped: 'own-write'
+    });
+    expect(pod.entries).toEqual([]);
+
+    release();
+    await service.flushBlockSyncs();
+    expect(order).toEqual(['block', 'unblock']);
+
+    // A late notice of that same record is its echo too; a later record (another key) is a block made elsewhere.
+    ctx.params = { webId: ALICE, did: MALLORY_DID, change: 'created', rkey: '3kown' };
+    await expect(userSettings.actions.applyRepoBlockChange.handler.call(service, ctx)).resolves.toMatchObject({
+      created: 0,
+      skipped: 'own-write'
+    });
+    ctx.params = { webId: ALICE, did: MALLORY_DID, change: 'created', rkey: '3kother' };
+    await expect(userSettings.actions.applyRepoBlockChange.handler.call(service, ctx)).resolves.toEqual({
+      created: 1,
+      deleted: 0
+    });
+    expect(pod.entries).toEqual([expect.objectContaining({ subjectDid: MALLORY_DID, subjectProtocol: 'atproto' })]);
+  });
+
+  test('a record written for a Settings entry is known on every node, and a write never goes back to running', async () => {
+    const { service, ctx } = createPod({
+      answers: { 'atproto.block-enforcement.blockFromSettings': { written: true, subjectDid: MALLORY_DID } }
+    });
+    ctx.broadcast = jest.fn(async () => undefined);
+    await service.sendBlockForEntry(
+      ctx,
+      ALICE,
+      { subjectCanonicalId: MALLORY_DID, subjectProtocol: 'atproto', subjectDid: MALLORY_DID },
+      'atproto',
+      'block'
+    );
+    const events = ctx.broadcast.mock.calls.map(([name, write]) => [name, write.state]);
+    expect(events).toEqual([
+      ['user-settings-api.atproto-own-block-write', 'pending'],
+      ['user-settings-api.atproto-own-block-write', 'done']
+    ]);
+
+    // Another node hears of it by the event: a notice it handles is then known as an echo.
+    const { service: other } = createPod();
+    const [, pending] = ctx.broadcast.mock.calls[0];
+    const [, done] = ctx.broadcast.mock.calls[1];
+    const onEvent = userSettings.events['user-settings-api.atproto-own-block-write'];
+    expect(other.isOwnRepoBlockEcho(ALICE, MALLORY_DID)).toBe(false);
+    onEvent.call(other, { params: done });
+    onEvent.call(other, { params: pending }); // late: stays done
+    expect(other._ownRepoBlockWrites.get(`${ALICE}\n${MALLORY_DID}`).get(done.writeId).done).toBe(true);
+    expect(other.isOwnRepoBlockEcho(ALICE, MALLORY_DID)).toBe(true);
+    expect(other.isOwnRepoBlockEcho(ALICE, 'did:plc:someone')).toBe(false);
+  });
+
   test('an ATProto record write runs after the answer, and an unblock never overtakes its block', async () => {
     const order = [];
     let release;

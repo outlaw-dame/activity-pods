@@ -727,7 +727,8 @@ module.exports = {
           settings = await ctx.call('user-settings-api.applyRepoBlockChange', {
             webId: blockerCanonicalAccountId,
             did: subjectDid,
-            change: event === 'block.created' ? 'created' : 'deleted'
+            change: event === 'block.created' ? 'created' : 'deleted',
+            ...(typeof params.rkey === 'string' && params.rkey ? { rkey: params.rkey } : {})
           });
         } catch (error) {
           this.logger.warn('[atproto-block-enforcement] could not update Settings from a repo block change', {

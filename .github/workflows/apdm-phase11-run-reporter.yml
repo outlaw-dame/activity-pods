@@ -4,8 +4,10 @@ on:
   workflow_run:
     workflows: ['APDM Phase 11 query attribution']
     types: [completed]
-  schedule:
-    - cron: '17 * * * *'
+  # No schedule: the frozen-head backfill is one-shot. PR #78's head and the
+  # expected SHA are frozen, so repeated runs cannot discover anything new.
+  # Run it again by hand with workflow_dispatch or the /apdm-phase11-backfill
+  # comment on PR #78.
   workflow_dispatch:
   push:
     branches:
@@ -122,7 +124,6 @@ jobs:
 
   backfill-frozen-head:
     if: >-
-      github.event_name == 'schedule' ||
       github.event_name == 'workflow_dispatch' ||
       github.event_name == 'push' ||
       (github.event_name == 'issue_comment' && github.event.issue.number == 78 && github.event.comment.body == '/apdm-phase11-backfill')
@@ -224,9 +225,13 @@ jobs:
           }
 
           runs="$(read_api "repos/${GITHUB_REPOSITORY}/actions/workflows/${WORKFLOW_FILE}/runs?branch=${EXPECTED_BRANCH}&head_sha=${EXPECTED_SHA}&per_page=100")"
-          run_id="$(jq -r '.workflow_runs | map(select(.head_sha == env.EXPECTED_SHA and .head_branch == env.EXPECTED_BRANCH)) | sort_by(.created_at) | reverse | .[0].id // empty' <<<"${runs}")"
+          # The original evidence campaign is the push-triggered run at the
+          # frozen head. Later manual dispatches at the same SHA may use custom
+          # samples/warmups (smoke or ad hoc runs), so they are never selected,
+          # and the earliest push run wins if a push run was ever repeated.
+          run_id="$(jq -r '.workflow_runs | map(select(.head_sha == env.EXPECTED_SHA and .head_branch == env.EXPECTED_BRANCH and .event == "push")) | sort_by(.created_at, .id) | .[0].id // empty' <<<"${runs}")"
           [[ "${run_id}" =~ ^[0-9]+$ ]] || {
-            echo "No Phase 11 run found at exact frozen head ${EXPECTED_SHA}" >&2
+            echo "No push-triggered Phase 11 run found at exact frozen head ${EXPECTED_SHA}" >&2
             exit 1
           }
 
@@ -236,6 +241,8 @@ jobs:
           run_attempt="$(jq -r '.run_attempt' <<<"${run}")"
           run_status="$(jq -r '.status' <<<"${run}")"
           run_conclusion="$(jq -r '.conclusion // ""' <<<"${run}")"
+          run_event="$(jq -r '.event' <<<"${run}")"
+          [[ "${run_event}" == "push" ]] || exit 1
           [[ "${run_sha}" == "${EXPECTED_SHA}" ]] || exit 1
           [[ "${run_branch}" == "${EXPECTED_BRANCH}" ]] || exit 1
 

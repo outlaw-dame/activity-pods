@@ -448,6 +448,9 @@ describe("quote requests: the quoted post's author answers, with a stamp anyone 
     // Served under another id than the one requested.
     const otherId = { [QUOTE]: quoting(`${QUOTE}-other`) };
     expect(rejected(await receive(pod({ remote: otherId }), request()))).toBe(true);
+    // Or without an id (a document served after a redirect, say).
+    const noId = { [QUOTE]: { ...quoting(), id: undefined } };
+    expect(rejected(await receive(pod({ remote: noId }), request()))).toBe(true);
     // A quoting post on another server than the requester's is refused without fetching it.
     const elsewhere = await receive(pod(), request(BOB, { instrument: MALLORYS_QUOTE }));
     expect(rejected(elsewhere)).toBe(true);

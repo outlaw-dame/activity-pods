@@ -316,8 +316,9 @@ module.exports = {
         }
       }
       if (!isObject(quotePost)) return silent('the quoting post could not be fetched');
-      const fetchedId = idOf(quotePost);
-      if (fetchedId && !sameIri(fetchedId, quotePostUri)) return final('the quoting post has another id');
+      // A document that names no id (or another one) is not that post, wherever it was served from (a fetch
+      // follows redirects).
+      if (!sameIri(idOf(quotePost), quotePostUri)) return final('the quoting post is not served under its id');
 
       const authors = authorsOf(quotePost);
       if (authors.length === 0 || !authors.every(author => sameIri(author, requestorUri))) {

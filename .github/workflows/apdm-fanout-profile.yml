@@ -1,0 +1,796 @@
+name: APDM local fan-out profile
+
+# Measurement-only. Profiles where per-recipient local-delivery cost goes and
+# compares variants on one runner from one provisioned snapshot. Produces no
+# promotion evidence by itself and changes no production default.
+
+on:
+  workflow_dispatch:
+    inputs:
+      counts:
+        description: Space-separated recipient counts (subset of 1 10 100 200 1000)
+        required: false
+        default: '1 10 100 1000'
+      samples:
+        description: Measured samples per recipient count
+        required: false
+        default: '3'
+      warmups:
+        description: Warmup roots per recipient count
+        required: false
+        default: '1'
+      variants:
+        description: Space-separated variants (see run_variant in this file), or 'none'
+        required: false
+        default: 'baseline skip-noop'
+      addressing:
+        description: "followers (public post to the sender's followers) or direct (historical Phase 8 DM-to-N shape)"
+        required: false
+        default: 'followers'
+      cpu_variants:
+        description: Variants to CPU-profile at the largest N with the call-path profiler off ('none' to skip)
+        required: false
+        default: 'skip-noop'
+      fuseki_jvm_args:
+        description: "Optional JVM_ARGS for the disposable Fuseki (e.g. -Xmx10g); empty keeps the image default"
+        required: false
+        default: ''
+      data_reference:
+        description: "Variant every other variant's stored data is compared with (empty: the first variant)"
+        required: false
+        default: ''
+      mode:
+        description: "profile (fan-out cost), memory (Fuseki memory curve: counts = Pod stages) or inbound (remote post to N local Pods)"
+        required: false
+        default: 'profile'
+      synthetic_stages:
+        description: "memory mode: dataset counts for the Fuseki-only synthetic job, ascending ('none' skips it)"
+        required: false
+        default: '250 500 1000 2000'
+
+permissions:
+  contents: read
+
+concurrency:
+  # Dispatches with different counts, modes or Fuseki settings may run side by side (e.g. a 200 comparison
+  # and a 1,000 run, or a memory run beside a profile run); only an identical dispatch replaces a running one.
+  group: apdm-fanout-profile-${{ github.ref }}-${{ github.event.inputs.mode || 'profile' }}-${{ github.event.inputs.counts || 'push' }}-${{ github.event.inputs.fuseki_jvm_args || 'default' }}
+  cancel-in-progress: true
+
+jobs:
+  profile:
+    name: local fan-out profile
+    if: (github.event.inputs.mode || 'profile') == 'profile'
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    defaults:
+      run:
+        working-directory: pod-provider
+    env:
+      COUNTS: "${{ github.event.inputs.counts || '1 10 100 200' }}"
+      APDM_P8_SAMPLES: "${{ github.event.inputs.samples || '3' }}"
+      APDM_P8_WARMUPS: "${{ github.event.inputs.warmups || '1' }}"
+      VARIANTS: "${{ github.event.inputs.variants || 'baseline skip-noop reduced' }}"
+      CPU_VARIANTS: "${{ github.event.inputs.cpu_variants || 'reduced' }}"
+      APDM_P8_ADDRESSING: "${{ github.event.inputs.addressing || 'followers' }}"
+      APDM_P8_PROVISION_CONCURRENCY: '4'
+      APDM_P9_CONCURRENCY: '4'
+      DATA_CHECK_PODS: '10'
+      APDM_P11_ENABLED: 'false'
+      APDM_FANOUT_PROFILE_ENABLED: 'true'
+      COMPOSE: docker compose -f docker-compose-test.yml -f docker-compose-phase8.yml -f docker-compose-fanout-profile.yml
+      FUSEKI_JVM_ARGS: "${{ github.event.inputs.fuseki_jvm_args || '' }}"
+      DATA_REFERENCE: "${{ github.event.inputs.data_reference || '' }}"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Generate disposable cookie secret
+        run: echo "APDM_FANOUT_COOKIE_SECRET=$(openssl rand -hex 32)" >> "$GITHUB_ENV"
+
+      - name: Build benchmark backend image once
+        shell: bash
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            if ${COMPOSE} build backend; then exit 0; fi
+            [[ "${attempt}" -eq 3 ]] && { echo 'Backend image build failed after 3 attempts' >&2; exit 1; }
+            sleep $((attempt * 10))
+          done
+
+      - name: Configure Fuseki JVM (optional)
+        if: env.FUSEKI_JVM_ARGS != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "${FUSEKI_JVM_ARGS}" =~ ^[-A-Za-z0-9:=.+_\ ]+$ ]] || { echo 'Unexpected fuseki_jvm_args' >&2; exit 1; }
+          # The pseudo-flag jetty-small-buffer starts Fuseki with fuseki/jetty-small-output-buffer.xml
+          # (32 KB response buffer instead of Fuseki 3.17's 5 MB off-heap one per query).
+          jvm_args="${FUSEKI_JVM_ARGS//jetty-small-buffer/}"
+          printf 'services:\n  fuseki_test:\n    environment:\n      JVM_ARGS: "%s"\n' "${jvm_args}" > docker-compose-fuseki-jvm.yml
+          if [[ "${FUSEKI_JVM_ARGS}" == *jetty-small-buffer* ]]; then
+            printf '    command: ["/jena-fuseki/fuseki-server", "--jetty-config=/fuseki-jetty/jetty-small-output-buffer.xml"]\n    volumes:\n      - ./fuseki:/fuseki-jetty:ro\n' >> docker-compose-fuseki-jvm.yml
+          fi
+          cat docker-compose-fuseki-jvm.yml
+          echo "COMPOSE=${COMPOSE} -f docker-compose-fuseki-jvm.yml" >> "${GITHUB_ENV}"
+
+      - name: Provision one fixture snapshot
+        shell: bash
+        run: |
+          set -euo pipefail
+          max=$(tr ' ' '\n' <<<"${COUNTS}" | sort -n | tail -1)
+          rm -rf measurements data/fuseki_test data/redis_test snapshot
+          mkdir -p measurements data/fuseki_test data/redis_test snapshot
+          ${COMPOSE} up -d fuseki_test redis mailcatcher
+          FUSEKI_URL=http://localhost:3040 AUTH_DATASET=settings WAIT_SECONDS=90 ./scripts/fuseki-bootstrap.sh
+          APDM_P8_ENABLED=false APDM_P8_COUNT=0 APDM_FANOUT_PROFILE_ENABLED=false ${COMPOSE} up -d --no-deps backend
+          for attempt in $(seq 1 180); do curl -sS --max-time 2 http://localhost:3000/ >/dev/null 2>&1 && break; sleep 1; done
+          # Resource trace so a runner shutdown can be diagnosed afterwards.
+          ( while true; do echo "[resources] $(date -u +%T) $(free -m | awk '/Mem/{print "mem_used_mb="$3" avail_mb="$7}') $(df -m . | awk 'NR==2{print "disk_free_mb="$4}')"; docker stats --no-stream --format '[resources]   {{.Name}} mem={{.MemUsage}} cpu={{.CPUPerc}}' 2>/dev/null || true; echo "[resources]   fuseki-java $(${COMPOSE} exec -T fuseki_test sh -c 'pid=$(for p in /proc/[0-9]*; do grep -qa java $p/cmdline 2>/dev/null && { echo ${p#/proc/}; break; }; done); [ -n "$pid" ] && grep -E "^(VmRSS|RssAnon|RssFile)" /proc/$pid/status | tr -s " \t\n" " "; grep -E "^(anon|file) " /sys/fs/cgroup/memory.stat 2>/dev/null | tr "\n" " "; echo JVM_ARGS=$JVM_ARGS' 2>/dev/null || true)"; sleep 60; done ) &
+          monitor_pid=$!
+          trap 'kill ${monitor_pid} 2>/dev/null || true' EXIT
+          APDM_FANOUT_PROFILE_ENABLED=false ${COMPOSE} exec -T backend \
+            node scripts/apdm-phase8-real-measure.js provision /app/backend/measurements/apdm-p8-actors.json "${max}" 2>&1
+          ${COMPOSE} stop backend fuseki_test redis
+          sudo cp -a data/fuseki_test snapshot/fuseki_test
+          sudo cp -a data/redis_test snapshot/redis_test
+          cp measurements/apdm-p8-actors.json snapshot/
+
+      - name: Measure variants
+        if: env.VARIANTS != 'none'
+        shell: bash
+        run: |
+          set -euo pipefail
+          run_variant() {
+            local variant="$1"
+            # Optional -tdbsmall suffix: small TDB2 node caches (tdb.cfg) in every Pod dataset.
+            local tdb_small=false
+            if [[ "${variant}" == *-tdbsmall ]]; then tdb_small=true; variant_base="${variant%-tdbsmall}"; else variant_base="${variant}"; fi
+            # Variant switches. Every variant starts from the identical snapshot.
+            export APDM_P10_DATASET_EXIST_MEMO_ENABLED=true APDM_SKIP_NOOP=false APDM_INDEXED_CACHE=false APDM_INBOX_SE=off APDM_SYNC_REUSE=false APDM_COMBINED=false APDM_BATCH_ACCOUNTS=false APDM_MERGE=false APDM_TAG_FIRST=false APDM_EXIST_CACHE=false
+            case "${variant_base%-c[0-9]*}" in
+              baseline) ;;                                     # post-Phase-10 profile (memo ON), as Phase 11
+              memo-off) export APDM_P10_DATASET_EXIST_MEMO_ENABLED=false ;;  # current production default
+              skip-noop) export APDM_SKIP_NOOP=true ;;
+              skip-noop-memo-off) export APDM_P10_DATASET_EXIST_MEMO_ENABLED=false APDM_SKIP_NOOP=true ;;
+              indexed-cache) export APDM_INDEXED_CACHE=true ;;
+              reduced) export APDM_SKIP_NOOP=true APDM_INDEXED_CACHE=true ;;
+              reduced-memo-off) export APDM_P10_DATASET_EXIST_MEMO_ENABLED=false APDM_SKIP_NOOP=true APDM_INDEXED_CACHE=true ;;
+              reduced-inbox) export APDM_SKIP_NOOP=true APDM_INDEXED_CACHE=true APDM_INBOX_SE=match ;;
+              optimized) export APDM_SKIP_NOOP=true APDM_INDEXED_CACHE=true APDM_INBOX_SE=match APDM_SYNC_REUSE=true ;;
+              combined) export APDM_SKIP_NOOP=true APDM_INDEXED_CACHE=true APDM_INBOX_SE=match APDM_SYNC_REUSE=true APDM_COMBINED=true ;;
+              combined-batch) export APDM_SKIP_NOOP=true APDM_INDEXED_CACHE=true APDM_INBOX_SE=match APDM_SYNC_REUSE=true APDM_COMBINED=true APDM_BATCH_ACCOUNTS=true ;;
+              merged) export APDM_SKIP_NOOP=true APDM_INDEXED_CACHE=true APDM_INBOX_SE=match APDM_SYNC_REUSE=true APDM_COMBINED=true APDM_BATCH_ACCOUNTS=true APDM_MERGE=true ;;
+              all) export APDM_SKIP_NOOP=true APDM_INDEXED_CACHE=true APDM_INBOX_SE=match APDM_SYNC_REUSE=true APDM_COMBINED=true APDM_BATCH_ACCOUNTS=true APDM_MERGE=true APDM_TAG_FIRST=true ;;
+              all-exist) export APDM_SKIP_NOOP=true APDM_INDEXED_CACHE=true APDM_INBOX_SE=match APDM_SYNC_REUSE=true APDM_COMBINED=true APDM_BATCH_ACCOUNTS=true APDM_MERGE=true APDM_TAG_FIRST=true APDM_EXIST_CACHE=true ;;
+              *) echo "Unknown variant ${variant}" >&2; exit 1 ;;
+            esac
+            # Optional concurrency suffix, e.g. reduced-c16; the base name selects the switches above.
+            export APDM_P9_CONCURRENCY=4
+            if [[ "${variant_base}" =~ -c([0-9]+)$ ]]; then export APDM_P9_CONCURRENCY="${BASH_REMATCH[1]}"; fi
+            # reduced-inbox runs inbox side effects with the same bound as delivery.
+            if [ "${APDM_INBOX_SE}" = match ]; then export APDM_INBOX_SE="${APDM_P9_CONCURRENCY}"; fi
+            export APDM_FANOUT_VARIANT="${variant}"
+            ${COMPOSE} down -v || true
+            sudo rm -rf data/fuseki_test data/redis_test
+            sudo cp -a snapshot/fuseki_test data/fuseki_test
+            sudo cp -a snapshot/redis_test data/redis_test
+            if [[ "${tdb_small}" == true ]]; then
+              # Per-connect store parameters, read when a dataset is opened. Written both in the database
+              # directory and in its live Data-NNNN generation, since TDB2's docs do not say which it reads.
+              cfg='{ "tdb.node2nodeid_cache_size": 2000, "tdb.nodeid2node_cache_size": 5000, "tdb.node_miss_cache_size": 100 }'
+              written=0
+              for db in data/fuseki_test/databases/*/; do
+                echo "${cfg}" | sudo tee "${db}tdb.cfg" >/dev/null
+                for gen in "${db}"Data-*/; do [ -d "${gen}" ] && echo "${cfg}" | sudo tee "${gen}tdb.cfg" >/dev/null; done
+                written=$((written + 1))
+              done
+              echo "=== TDB SMALL CACHES written to ${written} databases ==="
+            fi
+            mkdir -p "results/${variant}"
+            sudo cp snapshot/apdm-p8-actors.json measurements/apdm-p8-actors.json
+            ${COMPOSE} up -d fuseki_test redis mailcatcher
+            for attempt in $(seq 1 60); do curl -sS --max-time 2 http://localhost:3040/$/ping >/dev/null 2>&1 && break; sleep 1; done
+            first_count=true
+            for count in ${COUNTS}; do
+              export APDM_P8_ENABLED=true APDM_P8_COUNT="${count}"
+              rm -f "measurements/apdm-p8-${count}.jsonl" "measurements/apdm-fanout-${count}.jsonl"
+              ${COMPOSE} up -d --force-recreate --no-deps backend
+              ready=false
+              for attempt in $(seq 1 180); do curl -sS --max-time 2 http://localhost:3000/ >/dev/null 2>&1 && { ready=true; break; }; sleep 1; done
+              [[ "${ready}" == true ]] || { echo "Backend not reachable for ${variant} N=${count}" >&2; exit 1; }
+              ${COMPOSE} exec -T backend node scripts/apdm-phase8-warm-restart-ready.js
+              if [[ "${first_count}" == true ]]; then
+                # Data-equivalence check: record the snapshot's IRIs before anything is posted.
+                ${COMPOSE} exec -T backend node scripts/apdm-fanout-dataset-digest.js iris \
+                  /app/backend/measurements/apdm-p8-actors.json "${DATA_CHECK_PODS}" /app/backend/measurements/data-iris.json
+                first_count=false
+              fi
+              ${COMPOSE} exec -T -e APDM_P8_ADDRESSING="${APDM_P8_ADDRESSING}" backend \
+                node scripts/apdm-phase8-real-measure.js measure /app/backend/measurements/apdm-p8-actors.json "${count}"
+              cp "measurements/apdm-p8-${count}.jsonl" "results/${variant}/"
+              # Show whether the indexed action cache paused for a node it took for a legacy writer.
+              echo "=== CACHE STATE ${variant} N=${count} ==="
+              ${COMPOSE} logs --no-color backend 2>/dev/null | grep -E 'Indexed cacher' | tail -5 || true
+              # The profiler finalizes asynchronously after local delivery; keep only measured request IDs in the report.
+              cp "measurements/apdm-fanout-${count}.jsonl" "results/${variant}/" || true
+            done
+            # Every variant posted the same activities to the same Pods: digest what they stored.
+            sleep 15
+            ${COMPOSE} exec -T backend node scripts/apdm-fanout-dataset-digest.js digest \
+              /app/backend/measurements/apdm-p8-actors.json "${DATA_CHECK_PODS}" \
+              /app/backend/measurements/data-iris.json /app/backend/measurements/data-digest.json
+            sudo cp measurements/data-digest.json "results/${variant}/data-digest.json"
+            # Errors the app logged and swallowed during this variant (they can explain a data difference).
+            echo "=== BACKEND ERRORS ${variant} ==="
+            ${COMPOSE} logs --no-color backend 2>/dev/null | grep -E 'Error when posting|processors failed|ERROR |\[ERROR\]|level":"error|\[conversation-context\]|Combined local write' | grep -v 'native observation' | tail -15 || true
+            sudo chmod a+r "results/${variant}/data-digest.json"
+          }
+          for variant in ${VARIANTS}; do run_variant "${variant}"; done
+
+      - name: CPU-profile the largest N
+        if: env.CPU_VARIANTS != 'none'
+        shell: bash
+        run: |
+          set -euo pipefail
+          max=$(tr ' ' '\n' <<<"${COUNTS}" | sort -n | tail -1)
+          for variant in ${CPU_VARIANTS}; do
+            export APDM_P10_DATASET_EXIST_MEMO_ENABLED=true APDM_SKIP_NOOP=false APDM_INDEXED_CACHE=false APDM_INBOX_SE=off APDM_SYNC_REUSE=false APDM_COMBINED=false APDM_BATCH_ACCOUNTS=false APDM_MERGE=false APDM_TAG_FIRST=false APDM_EXIST_CACHE=false
+            case "${variant%-c[0-9]*}" in
+              baseline) ;;
+              memo-off) export APDM_P10_DATASET_EXIST_MEMO_ENABLED=false ;;
+              skip-noop) export APDM_SKIP_NOOP=true ;;
+              skip-noop-memo-off) export APDM_P10_DATASET_EXIST_MEMO_ENABLED=false APDM_SKIP_NOOP=true ;;
+              indexed-cache) export APDM_INDEXED_CACHE=true ;;
+              reduced) export APDM_SKIP_NOOP=true APDM_INDEXED_CACHE=true ;;
+              reduced-memo-off) export APDM_P10_DATASET_EXIST_MEMO_ENABLED=false APDM_SKIP_NOOP=true APDM_INDEXED_CACHE=true ;;
+              reduced-inbox) export APDM_SKIP_NOOP=true APDM_INDEXED_CACHE=true APDM_INBOX_SE=match ;;
+              optimized) export APDM_SKIP_NOOP=true APDM_INDEXED_CACHE=true APDM_INBOX_SE=match APDM_SYNC_REUSE=true ;;
+              combined) export APDM_SKIP_NOOP=true APDM_INDEXED_CACHE=true APDM_INBOX_SE=match APDM_SYNC_REUSE=true APDM_COMBINED=true ;;
+              combined-batch) export APDM_SKIP_NOOP=true APDM_INDEXED_CACHE=true APDM_INBOX_SE=match APDM_SYNC_REUSE=true APDM_COMBINED=true APDM_BATCH_ACCOUNTS=true ;;
+              merged) export APDM_SKIP_NOOP=true APDM_INDEXED_CACHE=true APDM_INBOX_SE=match APDM_SYNC_REUSE=true APDM_COMBINED=true APDM_BATCH_ACCOUNTS=true APDM_MERGE=true ;;
+              all) export APDM_SKIP_NOOP=true APDM_INDEXED_CACHE=true APDM_INBOX_SE=match APDM_SYNC_REUSE=true APDM_COMBINED=true APDM_BATCH_ACCOUNTS=true APDM_MERGE=true APDM_TAG_FIRST=true ;;
+              all-exist) export APDM_SKIP_NOOP=true APDM_INDEXED_CACHE=true APDM_INBOX_SE=match APDM_SYNC_REUSE=true APDM_COMBINED=true APDM_BATCH_ACCOUNTS=true APDM_MERGE=true APDM_TAG_FIRST=true APDM_EXIST_CACHE=true ;;
+              *) echo "Unknown variant ${variant}" >&2; exit 1 ;;
+            esac
+            # Same concurrency suffix handling as the measured runs (e.g. reduced-inbox-c16).
+            export APDM_P9_CONCURRENCY=4
+            if [[ "${variant}" =~ -c([0-9]+)$ ]]; then export APDM_P9_CONCURRENCY="${BASH_REMATCH[1]}"; fi
+            if [ "${APDM_INBOX_SE}" = match ]; then export APDM_INBOX_SE="${APDM_P9_CONCURRENCY}"; fi
+            ${COMPOSE} down -v || true
+            sudo rm -rf data/fuseki_test data/redis_test measurements/cpuprof
+            sudo cp -a snapshot/fuseki_test data/fuseki_test
+            sudo cp -a snapshot/redis_test data/redis_test
+            sudo cp snapshot/apdm-p8-actors.json measurements/apdm-p8-actors.json
+            mkdir -p measurements/cpuprof && chmod 777 measurements/cpuprof
+            ${COMPOSE} up -d fuseki_test redis mailcatcher
+            for attempt in $(seq 1 60); do curl -sS --max-time 2 http://localhost:3040/$/ping >/dev/null 2>&1 && break; sleep 1; done
+            export APDM_P8_ENABLED=true APDM_P8_COUNT="${max}" APDM_FANOUT_PROFILE_ENABLED=false
+            export APDM_NODE_OPTIONS="--cpu-prof --cpu-prof-dir=/app/backend/measurements/cpuprof"
+            rm -f "measurements/apdm-p8-${max}.jsonl"
+            ${COMPOSE} up -d --force-recreate --no-deps backend
+            for attempt in $(seq 1 180); do curl -sS --max-time 2 http://localhost:3000/ >/dev/null 2>&1 && break; sleep 1; done
+            ${COMPOSE} exec -T backend node scripts/apdm-phase8-warm-restart-ready.js
+            ${COMPOSE} exec -T -e NODE_OPTIONS= -e APDM_P8_ADDRESSING="${APDM_P8_ADDRESSING}" backend \
+              node scripts/apdm-phase8-real-measure.js measure /app/backend/measurements/apdm-p8-actors.json "${max}"
+            echo "=== CPU P8 ${variant} N=${max} (profiler off, cpu-prof on) ==="
+            cat "measurements/apdm-p8-${max}.jsonl" | node -e 'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>{for(const l of d.trim().split("\n")){const r=JSON.parse(l);console.log(JSON.stringify({elapsedMs:r.elapsedMs,cpuMs:r.cpuUserMs+r.cpuSystemMs,actions:r.actionCount,fuseki:r.fuseki.requestCount}))}})'
+            ${COMPOSE} stop -t 90 backend
+            sudo chmod -R a+rX measurements/cpuprof
+            biggest=$(ls -S measurements/cpuprof/*.cpuprofile | head -1)
+            echo "=== CPU PROFILE ${variant} N=${max} BEGIN ==="
+            node backend/scripts/apdm-cpuprofile-summary.js "${biggest}" 45
+            echo "=== CPU PROFILE ${variant} END ==="
+            unset APDM_NODE_OPTIONS
+          done
+
+      - name: Build report
+        if: env.VARIANTS != 'none'
+        shell: bash
+        run: |
+          set -euo pipefail
+          args=()
+          for variant in ${VARIANTS}; do args+=("${variant}=results/${variant}"); done
+          node backend/scripts/apdm-fanout-profile-report.js results/report.json results/report.md "${args[@]}"
+          # Data equivalence: every variant must leave the same triples as the first one.
+          first_variant="${DATA_REFERENCE:-$(awk '{print $1}' <<<"${VARIANTS}")}"
+          data_mismatch=false
+          for variant in ${VARIANTS}; do
+            [[ "${variant}" == "${first_variant}" ]] && continue
+            echo "=== DATA EQUIVALENCE ${first_variant} vs ${variant} ==="
+            if ! node backend/scripts/apdm-fanout-dataset-digest.js compare \
+              "results/${first_variant}/data-digest.json" "results/${variant}/data-digest.json"; then
+              # The first variant of a run has differed even from an identical re-run of itself, so when
+              # another reference is named, its difference is reported but does not fail the run.
+              if [[ -n "${DATA_REFERENCE}" && "${variant}" == "$(awk '{print $1}' <<<"${VARIANTS}")" ]]; then
+                echo "(informational: first variant of the run)"
+              else
+                data_mismatch=true
+              fi
+            fi
+          done
+          cat results/report.md >> "$GITHUB_STEP_SUMMARY"
+          # Also print to the job log, which stays readable where artifact storage is not.
+          echo "=== FANOUT REPORT BEGIN (addressing=${APDM_P8_ADDRESSING}) ==="; cat results/report.md; echo '=== FANOUT REPORT END ==='
+          node -e '
+            const r = require("./results/report.json");
+            for (const v of r.results) {
+              console.log("=== FANOUT PATHS " + v.variant + " ===");
+              for (const a of v.actionPaths.slice(0, 120)) console.log(JSON.stringify([a.key, a.perRecipientCalls, a.perRecipientMs]));
+              console.log("=== FANOUT QUERIES " + v.variant + " ===");
+              for (const q of v.queryPaths.slice(0, 80)) console.log(JSON.stringify([q.path, q.operation, q.shapeHash, q.perRecipientCalls, q.perRecipientMs, (q.shape || "").slice(0, 700)]));
+            }'
+          if [[ "${data_mismatch}" == true ]]; then
+            echo "::error::A variant stored different data than ${first_variant}; see DATA EQUIVALENCE above" >&2
+            exit 1
+          fi
+
+      - name: Upload profile
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: apdm-fanout-profile-${{ github.run_id }}-${{ github.run_attempt }}
+          path: pod-provider/results/
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Show service logs on failure
+        if: failure()
+        run: ${COMPOSE} logs --no-color --tail=300 backend fuseki_test || true
+
+      - name: Stop stack
+        if: always()
+        run: |
+          ${COMPOSE} down -v || true
+          sudo rm -rf data/fuseki_test data/redis_test snapshot
+
+  # Memory mode: how much memory the Pod triplestore (Fuseki, one TDB2 dataset per Pod) needs as Pods
+  # are added, and what drives it. Memory is split so reclaimable page cache (the mmap'd TDB files) is
+  # not counted as memory the JVM needs: RssAnon (heap, metaspace, threads, buffers, code) vs RssFile and
+  # cgroup file pages; the JVM's heap and native memory come from jcmd where it attaches, else the GC log.
+  # memory-pods: real Pods made through signup, grown in stages (the counts input). At each stage:
+  #   after provisioning; idle after a Fuseki restart, before and after a forced full GC; sampled every
+  #   5 s during one fan-out post to every Pod (all fan-out changes on); and after it.
+  # memory-synthetic: Fuseki only, generated data, more datasets quickly, to isolate the per-dataset
+  #   cost and compare one dataset per Pod with one named graph per Pod.
+  memory-pods:
+    name: memory, real Pods (${{ matrix.caches }} caches)
+    if: github.event.inputs.mode == 'memory'
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        caches: [normal, small]
+    defaults:
+      run:
+        working-directory: pod-provider
+    env:
+      HEAP: '8g'
+      EXTRA_JVM_ARGS: "${{ github.event.inputs.fuseki_jvm_args || '' }}"
+      STAGES: "${{ github.event.inputs.counts || '100 250 500 1000' }}"
+      CACHES: ${{ matrix.caches }}
+      APDM_P8_SAMPLES: '1'
+      APDM_P8_WARMUPS: '1'
+      APDM_P8_ADDRESSING: followers
+      APDM_P8_PROVISION_CONCURRENCY: '4'
+      APDM_P11_ENABLED: 'false'
+      COMPOSE: docker compose -f docker-compose-test.yml -f docker-compose-phase8.yml -f docker-compose-fanout-profile.yml -f docker-compose-fuseki-mem.yml
+      PROBE: scripts/fuseki-memory-probe.sh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Generate disposable cookie secret
+        run: echo "APDM_FANOUT_COOKIE_SECRET=$(openssl rand -hex 32)" >> "$GITHUB_ENV"
+
+      - name: Configure Fuseki JVM for memory accounting
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "${HEAP}" =~ ^[0-9]+[mMgG]$ ]] || { echo 'Unexpected heap' >&2; exit 1; }
+          # Optional extra Fuseki JVM flags (the fuseki_jvm_args input), e.g. a direct-memory cap.
+          [[ -z "${EXTRA_JVM_ARGS}" || "${EXTRA_JVM_ARGS}" =~ ^[-A-Za-z0-9:=.+_\ ]+$ ]] || { echo 'Unexpected fuseki_jvm_args' >&2; exit 1; }
+          printf 'services:\n  fuseki_test:\n    environment:\n      JVM_ARGS: "-Xmx%s"\n' "${HEAP}" > docker-compose-fuseki-mem.yml
+          ${COMPOSE} pull -q fuseki_test || true
+          major=$(${PROBE} java-major)
+          # That probe's docker run created data/ as root; start from a directory the runner owns.
+          sudo rm -rf data
+          echo "Fuseki image Java major version: ${major}"
+          [[ "${major}" =~ ^[0-9]+$ ]] || { echo 'Cannot read the Fuseki Java version' >&2; exit 1; }
+          if (( major >= 9 )); then gc='-Xlog:gc:file=/fuseki/gc.log:uptime'; else gc='-XX:+PrintGCDetails -XX:+PrintGCTimeStamps -Xloggc:/fuseki/gc.log'; fi
+          # GC logging in JAVA_TOOL_OPTIONS, which every JVM reads; heap and Native Memory Tracking on the
+          # command line (NMT is only set up from there). The MEM lines show the command line actually used.
+          # /tmp on a named volume, so a JDK sidecar can read the JVM's perf data (jstat) and attach (jcmd).
+          jvm_extra="${EXTRA_JVM_ARGS//jetty-small-buffer/}"
+          jetty=''
+          if [[ "${EXTRA_JVM_ARGS}" == *jetty-small-buffer* ]]; then
+            jetty='    command: ["/jena-fuseki/fuseki-server", "--jetty-config=/fuseki-jetty/jetty-small-output-buffer.xml"]\n'
+          fi
+          printf "services:\n  fuseki_test:\n${jetty}    volumes:\n      - fuseki_tmp:/tmp\n      - ./fuseki:/fuseki-jetty:ro\n    environment:\n      JVM_ARGS: \"-Xmx%s %s -XX:NativeMemoryTracking=summary -XX:+UnlockDiagnosticVMOptions -XX:+PrintNMTStatistics\"\n      JAVA_TOOL_OPTIONS: \"-Xmx%s %s\"\nvolumes:\n  fuseki_tmp: {}\n" "${HEAP}" "${jvm_extra}" "${HEAP}" "${gc}" > docker-compose-fuseki-mem.yml
+          cat docker-compose-fuseki-mem.yml
+          echo "FUSEKI_JAVA_MAJOR=${major}" >> "${GITHUB_ENV}"
+          docker pull -q "eclipse-temurin:${major}-jdk" || echo 'No JDK sidecar image; heap comes from the GC log only'
+
+      - name: Build benchmark backend image once
+        shell: bash
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            if ${COMPOSE} build backend; then exit 0; fi
+            [[ "${attempt}" -eq 3 ]] && { echo 'Backend image build failed after 3 attempts' >&2; exit 1; }
+            sleep $((attempt * 10))
+          done
+
+      - name: Measure memory at each Pod count
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo rm -rf measurements data/fuseki_test data/redis_test results
+          mkdir -p measurements data/fuseki_test data/redis_test results
+          sampler_pid=''
+          start_sampler() { ( while true; do FUSEKI_PROBE_LIGHT=1 ${PROBE} snapshot "$1" || true; sleep "$2"; done ) & sampler_pid=$!; }
+          stop_sampler() { [ -n "${sampler_pid}" ] && kill "${sampler_pid}" 2>/dev/null || true; sampler_pid=''; }
+          trap stop_sampler EXIT
+          wait_backend() {
+            for attempt in $(seq 1 180); do curl -sS --max-time 2 http://localhost:3000/ >/dev/null 2>&1 && return 0; sleep 1; done
+            echo 'Backend not reachable' >&2; exit 1
+          }
+          wait_fuseki() { for attempt in $(seq 1 120); do curl -sS --max-time 2 http://localhost:3040/$/ping >/dev/null 2>&1 && return 0; sleep 1; done; echo 'Fuseki not reachable' >&2; exit 1; }
+          # Stopping the JVM prints its Native Memory Tracking summary (-XX:+PrintNMTStatistics).
+          stop_fuseki() {
+            local label="$1" cid
+            cid=$(${COMPOSE} ps -q fuseki_test)
+            ${COMPOSE} stop -t 120 fuseki_test
+            echo "=== NMT AT EXIT ${label} ==="
+            docker logs --tail 250 "${cid}" 2>&1 | sed -n '/Native Memory Tracking/,$p' | grep -E 'Total|^-|committed=' | head -40 || true
+            sudo mv data/fuseki_test/gc.log "results/gc-${label}.log" 2>/dev/null || true
+          }
+          small_caches() {
+            # Per-connect TDB node cache sizes, read when a dataset is opened (both the database directory
+            # and its live Data-NNNN generation, since TDB2's docs do not say which it reads).
+            [ "${CACHES}" = small ] || return 0
+            local cfg='{ "tdb.node2nodeid_cache_size": 2000, "tdb.nodeid2node_cache_size": 5000, "tdb.node_miss_cache_size": 100 }' n=0
+            for db in data/fuseki_test/databases/*/; do
+              echo "${cfg}" | sudo tee "${db}tdb.cfg" >/dev/null
+              for gen in "${db}"Data-*/; do [ -d "${gen}" ] && echo "${cfg}" | sudo tee "${gen}tdb.cfg" >/dev/null; done
+              n=$((n + 1))
+            done
+            echo "=== small TDB caches written to ${n} databases ==="
+          }
+          pod_sizes() {
+            # Quads in a few Pods' datasets (default graph plus named graphs), to size the synthetic job.
+            node -e '
+              const m = require("./measurements/apdm-p8-actors.json");
+              const names = [m.sender, ...m.recipients.slice(0, 3), m.recipients[m.recipients.length - 1]].map(a => a.username).filter(Boolean);
+              console.log(names.join(" "));' | tr ' ' '\n' | while read -r ds; do
+              [ -n "${ds}" ] || continue
+              n=$(curl -sS -u admin:admin --max-time 60 "http://localhost:3040/${ds}/query" --data-urlencode 'query=SELECT (COUNT(*) AS ?n) WHERE { { ?s ?p ?o } UNION { GRAPH ?g { ?s ?p ?o } } }' -H 'Accept: text/csv' | tail -1 | tr -d '\r')
+              echo "POD SIZE dataset=${ds} quads=${n}"
+            done
+          }
+          export APDM_P10_DATASET_EXIST_MEMO_ENABLED=true APDM_SKIP_NOOP=true APDM_INDEXED_CACHE=true APDM_INBOX_SE=4 \
+            APDM_SYNC_REUSE=true APDM_COMBINED=true APDM_BATCH_ACCOUNTS=true APDM_MERGE=true APDM_TAG_FIRST=true \
+            APDM_P9_CONCURRENCY=4 APDM_FANOUT_VARIANT=all
+
+          ${COMPOSE} up -d fuseki_test redis mailcatcher
+          FUSEKI_URL=http://localhost:3040 AUTH_DATASET=settings WAIT_SECONDS=90 ./scripts/fuseki-bootstrap.sh
+          ${PROBE} snapshot start
+          for n in ${STAGES}; do
+            echo "=== STAGE ${n} Pods (${CACHES} caches) ==="
+            APDM_P8_ENABLED=false APDM_P8_COUNT=0 APDM_FANOUT_PROFILE_ENABLED=false ${COMPOSE} up -d --force-recreate --no-deps backend
+            wait_backend
+            start_sampler "provision-to-${n}" 60
+            APDM_P8_PROVISION_APPEND=true APDM_FANOUT_PROFILE_ENABLED=false ${COMPOSE} exec -T -e APDM_P8_PROVISION_APPEND=true backend \
+              node scripts/apdm-phase8-real-measure.js provision /app/backend/measurements/apdm-p8-actors.json "${n}" 2>&1 | grep -E 'provisioned|"ok"' | tail -3
+            stop_sampler
+            ${PROBE} snapshot "${n}-after-provision"
+            pod_sizes
+            ${COMPOSE} stop backend
+
+            stop_fuseki "${n}-after-provision"
+            small_caches
+            ${COMPOSE} start fuseki_test
+            wait_fuseki
+            sleep 90
+            ${PROBE} snapshot "${n}-idle"
+            ${PROBE} gc
+            sleep 5
+            ${PROBE} snapshot "${n}-idle-gc"
+
+            APDM_P8_ENABLED=true APDM_P8_COUNT="${n}" APDM_FANOUT_PROFILE_ENABLED=false ${COMPOSE} up -d --force-recreate --no-deps backend
+            wait_backend
+            ${COMPOSE} exec -T backend node scripts/apdm-phase8-warm-restart-ready.js
+            start_sampler "${n}-fanout" 5
+            ${COMPOSE} exec -T -e APDM_P8_ADDRESSING="${APDM_P8_ADDRESSING}" backend \
+              node scripts/apdm-phase8-real-measure.js measure /app/backend/measurements/apdm-p8-actors.json "${n}" 2>&1 | tail -2
+            sleep 20
+            stop_sampler
+            ${PROBE} snapshot "${n}-after-fanout"
+            sleep 60
+            ${PROBE} gc
+            sleep 5
+            ${PROBE} snapshot "${n}-after-fanout-gc"
+            node -e '
+              const fs = require("fs");
+              const rows = fs.readFileSync(process.argv[1], "utf8").trim().split("\n").map(l => JSON.parse(l));
+              for (const r of rows) console.log(`FANOUT followers=${r.recipientCount} elapsedMs=${r.elapsedMs} cpuMs=${r.cpuUserMs + r.cpuSystemMs}`);
+            ' "measurements/apdm-p8-${n}.jsonl" || true
+            ${COMPOSE} stop backend
+          done
+          stop_fuseki "final"
+
+      - name: Memory summary
+        if: always()
+        shell: bash
+        run: |
+          echo "Memory lines are in the step above (MEM, MEM-GC, MEM-HEAP, MEM-NMT, NMT AT EXIT, POD SIZE, FANOUT)."
+          ls -la results 2>/dev/null || true
+          for f in results/gc-*.log; do [ -f "$f" ] && { echo "=== $f (last 5) ==="; tail -5 "$f"; }; done; true
+
+  memory-synthetic:
+    name: memory, synthetic datasets (${{ matrix.layout }}, ${{ matrix.caches }} caches)
+    if: github.event.inputs.mode == 'memory' && github.event.inputs.synthetic_stages != 'none'
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        layout: [datasets, graphs]
+        caches: [normal, small]
+    defaults:
+      run:
+        working-directory: pod-provider
+    env:
+      HEAP: '8g'
+      EXTRA_JVM_ARGS: "${{ github.event.inputs.fuseki_jvm_args || '' }}"
+      STAGES: "${{ github.event.inputs.synthetic_stages || '250 500 1000 2000' }}"
+      TRIPLES: '1500'
+      LAYOUT: ${{ matrix.layout }}
+      CACHES: ${{ matrix.caches }}
+      COMPOSE: docker compose -f docker-compose-test.yml -f docker-compose-fuseki-mem.yml
+      PROBE: scripts/fuseki-memory-probe.sh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure Fuseki JVM for memory accounting
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "${HEAP}" =~ ^[0-9]+[mMgG]$ ]] || { echo 'Unexpected heap' >&2; exit 1; }
+          # Optional extra Fuseki JVM flags (the fuseki_jvm_args input), e.g. a direct-memory cap.
+          [[ -z "${EXTRA_JVM_ARGS}" || "${EXTRA_JVM_ARGS}" =~ ^[-A-Za-z0-9:=.+_\ ]+$ ]] || { echo 'Unexpected fuseki_jvm_args' >&2; exit 1; }
+          printf 'services:\n  fuseki_test:\n    environment:\n      JVM_ARGS: "-Xmx%s"\n' "${HEAP}" > docker-compose-fuseki-mem.yml
+          ${COMPOSE} pull -q fuseki_test || true
+          major=$(${PROBE} java-major)
+          # That probe's docker run created data/ as root; start from a directory the runner owns.
+          sudo rm -rf data
+          echo "Fuseki image Java major version: ${major}"
+          [[ "${major}" =~ ^[0-9]+$ ]] || { echo 'Cannot read the Fuseki Java version' >&2; exit 1; }
+          if (( major >= 9 )); then gc='-Xlog:gc:file=/fuseki/gc.log:uptime'; else gc='-XX:+PrintGCDetails -XX:+PrintGCTimeStamps -Xloggc:/fuseki/gc.log'; fi
+          # /tmp on a named volume, so a JDK sidecar can read the JVM's perf data (jstat) and attach (jcmd).
+          jvm_extra="${EXTRA_JVM_ARGS//jetty-small-buffer/}"
+          jetty=''
+          if [[ "${EXTRA_JVM_ARGS}" == *jetty-small-buffer* ]]; then
+            jetty='    command: ["/jena-fuseki/fuseki-server", "--jetty-config=/fuseki-jetty/jetty-small-output-buffer.xml"]\n'
+          fi
+          printf "services:\n  fuseki_test:\n${jetty}    volumes:\n      - fuseki_tmp:/tmp\n      - ./fuseki:/fuseki-jetty:ro\n    environment:\n      JVM_ARGS: \"-Xmx%s %s -XX:NativeMemoryTracking=summary -XX:+UnlockDiagnosticVMOptions -XX:+PrintNMTStatistics\"\n      JAVA_TOOL_OPTIONS: \"-Xmx%s %s\"\nvolumes:\n  fuseki_tmp: {}\n" "${HEAP}" "${jvm_extra}" "${HEAP}" "${gc}" > docker-compose-fuseki-mem.yml
+          echo "FUSEKI_JAVA_MAJOR=${major}" >> "${GITHUB_ENV}"
+          docker pull -q "eclipse-temurin:${major}-jdk" || echo 'No JDK sidecar image; heap comes from the GC log only'
+
+      - name: Measure memory at each dataset count
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo rm -rf data/fuseki_test results && mkdir -p data/fuseki_test results
+          F=http://localhost:3040
+          wait_fuseki() { for attempt in $(seq 1 120); do curl -sS --max-time 2 "${F}/$/ping" >/dev/null 2>&1 && return 0; sleep 1; done; echo 'Fuseki not reachable' >&2; exit 1; }
+          # One Pod's worth of generated data: TRIPLES triples, most in the default graph and some in the
+          # WebACL and mirror graphs like a Pod's dataset, with IRIs unique to that Pod (so node tables grow
+          # as they would). In the graphs layout the same data goes into one named graph per Pod.
+          pod_update() {
+            node -e '
+              const [id, n, layout] = [process.argv[1], Number(process.argv[2]), process.argv[3]];
+              const base = `http://localhost:3000/pod${id}/`;
+              const triples = [];
+              for (let i = 0; i < n; i++) {
+                const s = `<${base}r/${Math.floor(i / 10)}>`;
+                const k = i % 10;
+                if (k === 0) triples.push(`${s} <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/ns/activitystreams#Note>`);
+                else if (k < 5) triples.push(`${s} <https://www.w3.org/ns/activitystreams#content> "content ${id} ${i} lorem ipsum dolor sit amet"`);
+                else if (k < 8) triples.push(`${s} <http://purl.org/dc/terms/created> "2026-12-03T00:00:${String(i % 60).padStart(2, "0")}Z"^^<http://www.w3.org/2001/XMLSchema#dateTime>`);
+                else triples.push(`${s} <http://www.w3.org/ns/ldp#contains> <${base}r/${i}>`);
+              }
+              const acl = triples.slice(0, Math.floor(n / 10)).map((_, i) => `<${base}acl/${i}> <http://www.w3.org/ns/auth/acl#agent> <${base}profile/card#me>`);
+              if (layout === "graphs") {
+                console.log(`INSERT DATA { GRAPH <${base}> { ${triples.join(" . ")} . ${acl.join(" . ")} } }`);
+              } else {
+                console.log(`INSERT DATA { ${triples.join(" . ")} } ; INSERT DATA { GRAPH <http://semapps.org/webacl> { ${acl.join(" . ")} } }`);
+              }' "$1" "${TRIPLES}" "${LAYOUT}"
+          }
+          create_pod() {
+            local id="$1" ds
+            if [ "${LAYOUT}" = datasets ]; then
+              ds="pod${id}"
+              curl -sS -u admin:admin -o /dev/null -w '%{http_code}' -X POST "${F}/$/datasets" --data "dbName=${ds}&dbType=tdb2" | grep -qE '^(200|201)$'
+            else
+              ds=merged
+            fi
+            pod_update "${id}" | curl -sS -u admin:admin -o /dev/null -w '%{http_code}' -X POST "${F}/${ds}/update" -H 'Content-Type: application/sparql-update' --data-binary @- | grep -qE '^(200|204)$'
+          }
+          touch_pod() {
+            # What a delivery does to a Pod: one existence probe and one small write.
+            local id="$1" ds graph=''
+            if [ "${LAYOUT}" = datasets ]; then ds="pod${id}"; else ds=merged; graph="http://localhost:3000/pod${id}/"; fi
+            local base="http://localhost:3000/pod${id}/"
+            local q="ASK { <${base}r/1> ?p ?o }"
+            [ -n "${graph}" ] && q="ASK { GRAPH <${graph}> { <${base}r/1> ?p ?o } }"
+            curl -sS -u admin:admin -o /dev/null "${F}/${ds}/query" --data-urlencode "query=${q}"
+            local u="INSERT DATA { <${base}inbox/n$(date +%s%N)> <https://www.w3.org/ns/activitystreams#content> \"delivered\" }"
+            [ -n "${graph}" ] && u="INSERT DATA { GRAPH <${graph}> { <${base}inbox/n$(date +%s%N)> <https://www.w3.org/ns/activitystreams#content> \"delivered\" } }"
+            curl -sS -u admin:admin -o /dev/null -X POST "${F}/${ds}/update" -H 'Content-Type: application/sparql-update' --data-binary "${u}"
+          }
+          export -f pod_update create_pod touch_pod
+          export F TRIPLES LAYOUT
+          small_caches() {
+            [ "${CACHES}" = small ] || return 0
+            local cfg='{ "tdb.node2nodeid_cache_size": 2000, "tdb.nodeid2node_cache_size": 5000, "tdb.node_miss_cache_size": 100 }' n=0
+            for db in data/fuseki_test/databases/*/; do
+              echo "${cfg}" | sudo tee "${db}tdb.cfg" >/dev/null
+              for gen in "${db}"Data-*/; do [ -d "${gen}" ] && echo "${cfg}" | sudo tee "${gen}tdb.cfg" >/dev/null; done
+              n=$((n + 1))
+            done
+            echo "=== small TDB caches written to ${n} databases ==="
+          }
+          restart_fuseki() {
+            local label="$1" cid
+            cid=$(${COMPOSE} ps -q fuseki_test)
+            ${COMPOSE} stop -t 120 fuseki_test
+            echo "=== NMT AT EXIT ${label} ==="
+            docker logs --tail 250 "${cid}" 2>&1 | sed -n '/Native Memory Tracking/,$p' | grep -E 'Total|^-|committed=' | head -40 || true
+            sudo mv data/fuseki_test/gc.log "results/gc-${label}.log" 2>/dev/null || true
+            small_caches
+            ${COMPOSE} start fuseki_test
+            wait_fuseki
+          }
+
+          ${COMPOSE} up -d fuseki_test
+          wait_fuseki
+          if [ "${LAYOUT}" = graphs ]; then
+            curl -sS -u admin:admin -X POST "${F}/$/datasets" --data 'dbName=merged&dbType=tdb2' -o /dev/null -w '%{http_code}\n'
+          fi
+          sleep 30
+          ${PROBE} snapshot start
+          done_count=0
+          for n in ${STAGES}; do
+            echo "=== STAGE ${n} Pods (${LAYOUT}, ${CACHES} caches) ==="
+            started=$(date +%s)
+            seq $((done_count + 1)) "${n}" | xargs -P 8 -I{} bash -c 'create_pod {}'
+            done_count="${n}"
+            echo "loaded to ${n} in $(( $(date +%s) - started ))s"
+            ${PROBE} snapshot "${n}-after-load"
+            restart_fuseki "${n}-after-load"
+            sleep 60
+            ${PROBE} snapshot "${n}-idle"
+            ${PROBE} gc
+            sleep 5
+            ${PROBE} snapshot "${n}-idle-gc"
+            started=$(date +%s)
+            seq 1 "${n}" | xargs -P 8 -I{} bash -c 'touch_pod {}'
+            echo "touched ${n} Pods in $(( $(date +%s) - started ))s"
+            ${PROBE} snapshot "${n}-touched"
+            ${PROBE} gc
+            sleep 5
+            ${PROBE} snapshot "${n}-touched-gc"
+          done
+          restart_fuseki "final"
+
+  # Inbound mode: one remote post delivered to N local Pods the way the sidecar hands it over (one
+  # activitypub.inbox.post per recipient inbox), timed with the combined inbound write off and on. Both
+  # variants start from one provisioned snapshot and must store the same data.
+  inbound:
+    name: inbound delivery
+    if: github.event.inputs.mode == 'inbound'
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    defaults:
+      run:
+        working-directory: pod-provider
+    env:
+      COUNTS: "${{ github.event.inputs.counts || '1 100 200' }}"
+      APDM_INBOUND_SAMPLES: "${{ github.event.inputs.samples || '3' }}"
+      APDM_P8_PROVISION_CONCURRENCY: '4'
+      APDM_P11_ENABLED: 'false'
+      DATA_CHECK_PODS: '10'
+      COMPOSE: docker compose -f docker-compose-test.yml -f docker-compose-phase8.yml -f docker-compose-fanout-profile.yml
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Generate disposable cookie secret
+        run: echo "APDM_FANOUT_COOKIE_SECRET=$(openssl rand -hex 32)" >> "$GITHUB_ENV"
+
+      - name: Build benchmark backend image once
+        shell: bash
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            if ${COMPOSE} build backend; then exit 0; fi
+            [[ "${attempt}" -eq 3 ]] && { echo 'Backend image build failed after 3 attempts' >&2; exit 1; }
+            sleep $((attempt * 10))
+          done
+
+      - name: Provision one fixture snapshot
+        shell: bash
+        run: |
+          set -euo pipefail
+          max=$(tr ' ' '\n' <<<"${COUNTS}" | sort -n | tail -1)
+          sudo rm -rf measurements data snapshot results
+          mkdir -p measurements data/fuseki_test data/redis_test snapshot results
+          ${COMPOSE} up -d fuseki_test redis mailcatcher
+          FUSEKI_URL=http://localhost:3040 AUTH_DATASET=settings WAIT_SECONDS=90 ./scripts/fuseki-bootstrap.sh
+          APDM_P8_ENABLED=false APDM_P8_COUNT=0 APDM_FANOUT_PROFILE_ENABLED=false ${COMPOSE} up -d --no-deps backend
+          for attempt in $(seq 1 180); do curl -sS --max-time 2 http://localhost:3000/ >/dev/null 2>&1 && break; sleep 1; done
+          APDM_FANOUT_PROFILE_ENABLED=false ${COMPOSE} exec -T backend \
+            node scripts/apdm-phase8-real-measure.js provision /app/backend/measurements/apdm-p8-actors.json "${max}" 2>&1 | grep -E 'provisioned|"ok"' | tail -3
+          ${COMPOSE} stop backend fuseki_test redis
+          sudo cp -a data/fuseki_test snapshot/fuseki_test
+          sudo cp -a data/redis_test snapshot/redis_test
+          cp measurements/apdm-p8-actors.json snapshot/
+
+      - name: Measure inbound delivery
+        shell: bash
+        run: |
+          set -euo pipefail
+          for variant in inbound-off inbound-on inbound-batch; do
+            # Every other fan-out change on; only the combined inbound write differs.
+            export APDM_P10_DATASET_EXIST_MEMO_ENABLED=true APDM_SKIP_NOOP=true APDM_INDEXED_CACHE=true APDM_INBOX_SE=4 \
+              APDM_SYNC_REUSE=true APDM_COMBINED=true APDM_BATCH_ACCOUNTS=true APDM_MERGE=true APDM_TAG_FIRST=true \
+              APDM_EXIST_CACHE=true APDM_P9_CONCURRENCY=4 APDM_FANOUT_PROFILE_ENABLED=false APDM_P8_ENABLED=false APDM_P8_COUNT=0
+            # inbound-batch: the combined inbound write plus one call for every inbox (as the sidecar groups them).
+            export APDM_INBOUND=false APDM_INBOUND_MODE=per-inbox
+            if [ "${variant}" != inbound-off ]; then export APDM_INBOUND=true; fi
+            if [ "${variant}" = inbound-batch ]; then export APDM_INBOUND_MODE=batch; fi
+            echo "=== INBOUND VARIANT ${variant} ==="
+            ${COMPOSE} down -v || true
+            sudo rm -rf data/fuseki_test data/redis_test
+            sudo cp -a snapshot/fuseki_test data/fuseki_test
+            sudo cp -a snapshot/redis_test data/redis_test
+            sudo cp snapshot/apdm-p8-actors.json measurements/apdm-p8-actors.json
+            ${COMPOSE} up -d fuseki_test redis mailcatcher
+            for attempt in $(seq 1 60); do curl -sS --max-time 2 http://localhost:3040/$/ping >/dev/null 2>&1 && break; sleep 1; done
+            ${COMPOSE} up -d --force-recreate --no-deps backend
+            for attempt in $(seq 1 180); do curl -sS --max-time 2 http://localhost:3000/ >/dev/null 2>&1 && break; sleep 1; done
+            ${COMPOSE} exec -T backend node scripts/apdm-phase8-warm-restart-ready.js
+            ${COMPOSE} exec -T backend node scripts/apdm-fanout-dataset-digest.js iris \
+              /app/backend/measurements/apdm-p8-actors.json "${DATA_CHECK_PODS}" /app/backend/measurements/data-iris.json
+            for count in ${COUNTS}; do
+              ${COMPOSE} exec -T -e APDM_INBOUND_SAMPLES="${APDM_INBOUND_SAMPLES}" -e APDM_INBOUND_MODE="${APDM_INBOUND_MODE}" backend \
+                node scripts/apdm-inbound-measure.js /app/backend/measurements/apdm-p8-actors.json "${count}" | sed "s/^/[${variant}] /"
+            done
+            sleep 15
+            ${COMPOSE} exec -T backend node scripts/apdm-fanout-dataset-digest.js digest \
+              /app/backend/measurements/apdm-p8-actors.json "${DATA_CHECK_PODS}" \
+              /app/backend/measurements/data-iris.json /app/backend/measurements/data-digest.json
+            mkdir -p "results/${variant}"
+            sudo cp measurements/data-digest.json "results/${variant}/data-digest.json"
+            sudo chmod a+r "results/${variant}/data-digest.json"
+            echo "=== BACKEND ERRORS ${variant} ==="
+            ${COMPOSE} logs --no-color backend 2>/dev/null | grep -E 'Combined inbound write|Error when posting|processors failed|ERROR |\[ERROR\]|level":"error' | tail -15 || true
+          done
+          status=0
+          for variant in inbound-on inbound-batch; do
+            echo "=== DATA EQUIVALENCE inbound-off vs ${variant} ==="
+            node backend/scripts/apdm-fanout-dataset-digest.js compare results/inbound-off/data-digest.json "results/${variant}/data-digest.json" || status=1
+          done
+          exit "${status}"

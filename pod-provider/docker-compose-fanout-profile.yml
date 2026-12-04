@@ -1,0 +1,47 @@
+# Local fan-out profile overlay. Use together with docker-compose-test.yml and
+# docker-compose-phase8.yml. It supplies the nonsecret SemApps settings that the
+# removed tracked .env used to provide (never source a runtime .env here), turns
+# on the measurement-only call-path profiler, and exposes variant switches.
+services:
+  backend:
+    environment:
+      SEMAPPS_INSTANCE_NAME: 'ActivityPods fan-out profile'
+      SEMAPPS_INSTANCE_DESCRIPTION_EN: 'Disposable local fan-out benchmark'
+      SEMAPPS_INSTANCE_AREA: 'CI'
+      SEMAPPS_AVAILABLE_LOCALES: 'en'
+      SEMAPPS_DEFAULT_LOCALE: 'en'
+      SEMAPPS_ENABLE_GROUPS: 'false'
+      SEMAPPS_HOME_URL: 'http://localhost:3000/'
+      SEMAPPS_PORT: '3000'
+      SEMAPPS_FRONTEND_URL: 'http://localhost:5001/'
+      SEMAPPS_SHAPE_REPOSITORY_URL: 'https://shapes.activitypods.org/'
+      SEMAPPS_JENA_USER: 'admin'
+      # Disposable test Fuseki from docker-compose-test.yml (ADMIN_PASSWORD admin).
+      SEMAPPS_JENA_PASSWORD: 'admin'
+      SEMAPPS_FUSEKI_BASE: '/fuseki'
+      # Generated per run by the workflow; never committed.
+      SEMAPPS_COOKIE_SECRET: '${APDM_FANOUT_COOKIE_SECRET:?set APDM_FANOUT_COOKIE_SECRET}'
+      SEMAPPS_FROM_EMAIL: 'bench@example.invalid'
+      SEMAPPS_FROM_NAME: 'bench'
+      SEMAPPS_SMTP_PORT: '1025'
+      SEMAPPS_SMTP_SECURE: 'false'
+      SEMAPPS_AUTH_RESERVED_USER_NAMES: 'sparql,auth,common,data,settings,localData,testData'
+      SEMAPPS_AUTH_ACCOUNTS_DATASET: 'settings'
+
+      SEMAPPS_APDM_FANOUT_CALL_PATH_PROFILE_ENABLED: '${APDM_FANOUT_PROFILE_ENABLED:-false}'
+      SEMAPPS_APDM_FANOUT_CALL_PATH_PROFILE_OUTPUT: '/app/backend/measurements/apdm-fanout-${APDM_P8_COUNT:-0}.jsonl'
+      SEMAPPS_APDM_FANOUT_CALL_PATH_PROFILE_VARIANT: '${APDM_FANOUT_VARIANT:-}'
+
+      # Candidate reductions; the workflow sets each explicitly per variant (baseline = all off).
+      APDM_REMOTE_STORE_SKIP_NOOP_CLEANUP: '${APDM_SKIP_NOOP:-false}'
+      SEMAPPS_INDEXED_CACHE_CLEAN: '${APDM_INDEXED_CACHE:-false}'
+      # Each fix is on by default in the app; variants set every switch explicitly (baseline = all off).
+      APDM_INBOX_SIDE_EFFECTS_CONCURRENCY: '${APDM_INBOX_SE:-off}'
+      APDM_SYNC_REUSE_RECIPIENT_DATASET: '${APDM_SYNC_REUSE:-false}'
+      APDM_COMBINED_LOCAL_WRITE: '${APDM_COMBINED:-false}'
+      APDM_BATCH_ACCOUNT_LOOKUP: '${APDM_BATCH_ACCOUNTS:-false}'
+      APDM_MERGE_LOCAL_DELIVERY: '${APDM_MERGE:-false}'
+      APDM_TAG_BEFORE_CREATED_EVENT: '${APDM_TAG_FIRST:-false}'
+      APDM_DATASET_EXIST_GUARD_CACHE: '${APDM_EXIST_CACHE:-false}'
+      APDM_INBOUND_COMBINED_WRITE: '${APDM_INBOUND:-false}'
+      NODE_OPTIONS: '${APDM_NODE_OPTIONS:-}'

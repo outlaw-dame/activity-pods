@@ -1,8 +1,16 @@
 'use strict';
 
-const fs = require('fs');
-const path = require('path');
+jest.mock('@semapps/crypto', () => ({ credentialsContext: [] }));
+
 const { ServiceBroker } = require('moleculer');
+const { assertModuleSyntax } = require('../scripts/lib/semapps-dist-patch');
+const {
+  pristine,
+  patchedChain,
+  loadPatchedModule,
+  createOutboxHarness,
+  callsTo
+} = require('./support/apdm-semapps-1.3.6');
 
 const LocalWriteService = require('../services/apdm-local-write.service');
 const patch = require('../scripts/patch-semapps-activitypub-combined-local-write');
@@ -80,20 +88,6 @@ function startBroker({ exists = {}, remote = true } = {}) {
   broker.createService(LocalWriteService);
   return { broker, calls, events };
 }
-
-const OUTBOX_FILE = path.join(
-  path.dirname(require.resolve('@semapps/activitypub/package.json')),
-  'services',
-  'activitypub',
-  'subservices',
-  'outbox.js'
-);
-const upstreamOutboxForMerge = () =>
-  [
-    [patch.AFTER, patch.BEFORE],
-    [patch.ACCOUNT_AFTER, patch.ACCOUNT_BEFORE],
-    ...patch.MERGE_EDITS.map(([before, after]) => [after, before])
-  ].reduce((source, [after, before]) => source.replace(after, () => before), fs.readFileSync(OUTBOX_FILE, 'utf8'));
 
 const store = (broker, extra = {}) =>
   broker.call(
@@ -233,13 +227,6 @@ describe('apdm.local-write.storeAndLink', () => {
     }
   });
 
-  test('merge registry: outbox registers the activity, skips merged recipients and clears it', () => {
-    const outbox = patch.patchOutbox(upstreamOutboxForMerge()).source;
-    expect(outbox).toContain("Symbol.for('semapps-atproto.apdm.merged-local-delivery')");
-    expect(outbox).toContain('if (apdmMergeEntry && apdmMergeEntry.delivered.has(recipientUri)) {');
-    expect(outbox).toContain('if (apdmMergeEntry) globalThis[apdmMergeRegistryKey].delete(activity.id);');
-  });
-
   test('the N-Quads of one resource are computed once for all followers', async () => {
     const { broker, calls } = startBroker();
     await broker.start();
@@ -337,162 +324,306 @@ describe('apdm.local-write.storeAndLink', () => {
   });
 });
 
-describe('combined local write patch', () => {
-  const OUTBOX = path.join(
-    path.dirname(require.resolve('@semapps/activitypub/package.json')),
-    'services',
-    'activitypub',
-    'subservices',
-    'outbox.js'
-  );
-  const SYNC = path.join(path.dirname(require.resolve('@semapps/sync/package.json')), 'services', 'synchronizer.js');
 
-  // node_modules may already be patched by postinstall; recover the text this patch expects.
-  const upstreamOutbox = () =>
-    fs
-      .readFileSync(OUTBOX, 'utf8')
-      .replace(patch.AFTER, () => patch.BEFORE)
-      .replace(patch.ACCOUNT_AFTER, () => patch.ACCOUNT_BEFORE)
-      .replace(patch.MERGE_EDITS[0][1], () => patch.MERGE_EDITS[0][0])
-      .replace(patch.MERGE_EDITS[1][1], () => patch.MERGE_EDITS[1][0])
-      .replace(patch.MERGE_EDITS[2][1], () => patch.MERGE_EDITS[2][0]);
-  const CACHE = path.join(path.dirname(require.resolve('@semapps/ldp/package.json')), 'services', 'cache', 'index.js');
+describe('combined local write patch (SemApps 1.3.6)', () => {
+  const upToSideEffects = () => patchedChain({ until: 'sideEffects' });
 
-  test('LDP cache patch is exact and idempotent', () => {
-    const source = fs.readFileSync(CACHE, 'utf8').replace(patch.CACHE_AFTER, () => patch.CACHE_BEFORE);
-    expect(source).not.toContain(patch.CACHE_MARKER);
-    const once = patch.patchCache(source);
-    expect(once.changed).toBe(true);
-    expect(once.source).toContain('`ldp.resource.get:${resourceUri}**`');
-    expect(patch.patchCache(once.source).changed).toBe(false);
-  });
-
-  test('outbox account lookup patch keeps findByWebId for any recipient the batch did not resolve', () => {
-    const once = patch.patchOutbox(upstreamOutbox()).source;
-    expect(once).toContain("'apdm.local-write.findAccountsByWebIds'");
-    expect(once).toContain(": await ctx.call('auth.account.findByWebId', { webId: recipientUri });");
-    expect(() => patch.patchOutbox(once.replace(patch.AFTER, () => patch.BEFORE))).toThrow(/half applied/u);
-  });
-
-  test('outbox patch is exact, idempotent and refuses drift', () => {
-    const source = upstreamOutbox();
+  test('outbox patch is exact, idempotent, valid ES module syntax and refuses drift', () => {
+    const source = upToSideEffects().outbox;
     expect(source).not.toContain(patch.MARKER);
     const once = patch.patchOutbox(source);
     expect(once.changed).toBe(true);
+    expect(() => assertModuleSyntax(once.source, 'test')).not.toThrow();
     expect(once.source).toContain("'apdm.local-write.storeAndLink'");
+    expect(once.source).toContain("'apdm.local-write.findAccountsByWebIds'");
+    expect(once.source).toContain(": await ctx.call('auth.account.findByWebId', { webId: recipientUri });");
     expect(patch.patchOutbox(once.source).changed).toBe(false);
     expect(() => patch.patchOutbox(source.replace(patch.BEFORE, ''))).toThrow(/refusing patch/u);
     expect(() => patch.patchOutbox(`${once.source}\n${patch.BEFORE}`)).toThrow(/drifted/u);
-  });
-
-  test('synchronizer patch is exact, idempotent and refuses drift', () => {
-    const source = fs.readFileSync(SYNC, 'utf8').replace(patch.SYNC_AFTER, () => patch.SYNC_BEFORE);
-    expect(source).not.toContain(patch.MARKER);
-    const once = patch.patchSynchronizer(source);
-    expect(once.changed).toBe(true);
-    expect(once.source).toContain('if (apdmResult && apdmResult.handled) continue;');
-    expect(patch.patchSynchronizer(once.source).changed).toBe(false);
-    expect(() => patch.patchSynchronizer(source.replace(patch.SYNC_BEFORE, ''))).toThrow(/refusing patch/u);
+    expect(() => patch.patchOutbox(once.source.replace(patch.AFTER, () => patch.BEFORE))).toThrow(/drifted/u);
+    expect(() => patch.patchOutbox(once.source.replaceAll(patch.MARKER, 'X'))).toThrow(/half applied/u);
+    expect(() => patch.patchOutbox(pristine('outbox'))).toThrow(/predecessor/u);
   });
 
   test('the upstream calls stay in place for every declined case', () => {
-    const outbox = patch.patchOutbox(upstreamOutbox()).source;
+    const outbox = patchedChain().outbox;
     const fallback = outbox.slice(outbox.indexOf('if (!apdmCombinedHandled) {'));
     for (const call of ["'activitypub.collection.add'", "'ldp.remote.store'", "'activitypub.activity.attach'"]) {
       expect(fallback).toContain(call);
     }
   });
-});
 
-describe('combined local write falls back when it throws', () => {
-  const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor;
-  const failing = new Error('Fuseki said no');
-
-  test('outbox: a throwing storeAndLink still runs the upstream collection.add, remote.store and attach', async () => {
-    const calls = [];
-    const self = {
-      settings: { podProvider: true },
-      logger: { warn: jest.fn() },
-      broker: {
-        getLocalService: () => ({}),
-        call: jest.fn(async action => {
-          calls.push(action);
-          if (action === 'activitypub.activity.getContainerUri') return 'http://localhost:3000/bob/data/as/activity';
-          if (action === 'apdm.local-write.storeAndLink') throw failing;
-          return undefined;
-        })
-      }
-    };
-    const run = new AsyncFunction(
-      'activity',
-      'recipientUri',
-      'recipientInbox',
-      'dataset',
-      'objectIdToCurrent',
-      patch.AFTER
-    );
-    const activity = { id: 'http://localhost:3000/alice/data/as/activity/1', type: 'Create', object: 'x' };
-    await run.call(self, activity, 'http://localhost:3000/bob', 'http://localhost:3000/bob/inbox', 'bob', a => a);
-    expect(calls).toEqual(
-      expect.arrayContaining([
-        'apdm.local-write.storeAndLink',
-        'activitypub.collection.add',
-        'ldp.remote.store',
-        'activitypub.activity.attach'
-      ])
-    );
-    expect(self.logger.warn).toHaveBeenCalledWith(expect.stringContaining('Fuseki said no'));
+  test('synchronizer patch is exact, idempotent and refuses drift', () => {
+    const source = upToSideEffects().synchronizer;
+    const reused = require('../scripts/patch-semapps-sync-create-reuse-dataset').patchSynchronizer(source).source;
+    expect(() => patch.patchSynchronizer(source)).toThrow(/dataset reuse patch first/u);
+    const once = patch.patchSynchronizer(reused);
+    expect(once.changed).toBe(true);
+    expect(() => assertModuleSyntax(once.source, 'test')).not.toThrow();
+    expect(once.source).toContain('await this.replicatePublicVisibility(ctx, activity, resourceUri, recipientUri);\n                                continue;');
+    expect(patch.patchSynchronizer(once.source).changed).toBe(false);
+    expect(() => patch.patchSynchronizer(`${once.source}\n${patch.SYNC_BEFORE}`)).toThrow(/drifted/u);
   });
 
-  test('synchronizer: a throwing merged or single combined write falls through to ldp.remote.store', async () => {
-    for (const failingAction of ['apdm.local-write.storeAndLinkMany', 'apdm.local-write.storeAndLink']) {
-      const calls = [];
-      const registry = new Map();
-      const activityId = 'https://remote.example/activities/1';
-      registry.set(activityId, {
-        resource: { id: activityId, type: 'Create' },
-        recipients: new Set(['http://localhost:3000/bob']),
-        delivered: new Set()
-      });
-      globalThis[Symbol.for('semapps-atproto.apdm.merged-local-delivery')] = registry;
-      const ctx = {
-        call: jest.fn(async action => {
-          calls.push(action);
-          if (action === 'type-registrations.findContainersUris') return ['http://localhost:3000/bob/data/as/note'];
-          if (action === 'activitypub.actor.getCollectionUri') return 'http://localhost:3000/bob/inbox';
-          if (action === 'activitypub.activity.getContainerUri') return 'http://localhost:3000/bob/data/as/activity';
-          if (action === failingAction) throw failing;
-          if (action === 'apdm.local-write.storeAndLinkMany') return { handled: false };
-          return { stored: true };
-        })
-      };
-      const self = {
-        settings: {
-          mirrorGraph: false,
-          synchronizeContainers: false,
-          attachToLocalContainers: true,
-          podProvider: true
+  test('LDP cache patch is exact, idempotent and refuses a changed invalidateResource', () => {
+    const source = pristine('ldpCache');
+    const once = patch.patchCache(source);
+    expect(once.changed).toBe(true);
+    expect(() => assertModuleSyntax(once.source, 'test')).not.toThrow();
+    expect(once.source).toContain("await cleanCacheByUri(this.broker.cacher, 'ldp.remote.getStored', resourceUri);\n                    for (const containerUri");
+    expect(patch.patchCache(once.source).changed).toBe(false);
+    expect(() =>
+      patch.patchCache(source.replace("await cleanCacheByUri(this.broker.cacher, 'ldp.remote.getStored', resourceUri);", ''))
+    ).toThrow(/refusing patch/u);
+    expect(() => patch.patchCache(`${once.source}\n${patch.CACHE_BEFORE}`)).toThrow(/drifted/u);
+  });
+
+  test('LDP cache: the storeAndLink hint cleans resource, types and getStored caches with the 1.3.6 key format', async () => {
+    const cache = loadPatchedModule('ldpCache', patchedChain().ldpCache);
+    const handler = cache.events['ldp.remote.stored'].handler;
+    for (const cacher of [
+      { cleaned: [], cleanByUri(action, uri) { this.cleaned.push([action, uri]); } },
+      { cleaned: [], clean(keys) { this.cleaned.push(keys); } }
+    ]) {
+      const self = { broker: { cacher }, actions: { invalidateResource: jest.fn(), invalidateContainer: jest.fn() } };
+      await handler.call(self, { params: { resourceUri: 'https://remote.example/a/1', dataset: 'bob', apdmContainerUris: ['https://pod.example/bob/c'] } });
+      expect(self.actions.invalidateResource).not.toHaveBeenCalled();
+      expect(self.actions.invalidateContainer).toHaveBeenCalledWith({ containerUri: 'https://pod.example/bob/c' }, expect.any(Object));
+      const flat = JSON.stringify(cacher.cleaned);
+      for (const action of ['ldp.resource.get', 'ldp.resource.getTypes', 'ldp.remote.getStored']) expect(flat).toContain(action);
+      if (cacher.clean) expect(cacher.cleaned[0]).toEqual(['ldp.resource.get:https://remote.example/a/1', 'ldp.resource.get:https://remote.example/a/1|**']);
+    }
+    const self = { broker: { cacher: { cleanByUri: jest.fn() } }, actions: { invalidateResource: jest.fn() } };
+    await handler.call(self, { params: { resourceUri: 'https://remote.example/a/1', dataset: 'bob' } });
+    expect(self.actions.invalidateResource).toHaveBeenCalledWith({ resourceUri: 'https://remote.example/a/1', dataset: 'bob' }, expect.any(Object));
+  });
+});
+
+describe('combined local write behaviour in the patched 1.3.6 outbox', () => {
+  const ALICE_URI = 'https://pod.example/alice';
+  const BOB_URI = 'https://pod.example/bob';
+  const CAROL_URI = 'https://pod.example/carol';
+  const REGISTRY = Symbol.for('semapps-atproto.apdm.merged-local-delivery');
+  let outbox;
+  beforeAll(() => {
+    outbox = loadPatchedModule('outbox', patchedChain().outbox);
+  });
+  afterEach(() => {
+    delete globalThis[REGISTRY];
+  });
+  const activity = (id = 'https://pod.example/alice/data/as/activity/9') => ({ id, type: 'Create', actor: ALICE_URI, object: 'https://pod.example/alice/data/notes/9' });
+
+  test('addToLocalInbox: a handled combined write replaces the three upstream calls', async () => {
+    const { service, calls } = createOutboxHarness(outbox, {
+      localWrite: true,
+      respond: { 'apdm.local-write.storeAndLink': () => ({ handled: true }) }
+    });
+    await service.addToLocalInbox(BOB_URI, activity(), 'bob');
+    const [write] = callsTo(calls, 'apdm.local-write.storeAndLink');
+    expect(write.params).toMatchObject({
+      webId: BOB_URI,
+      dataset: 'bob',
+      collectionUris: [`${BOB_URI}/inbox`],
+      containerUris: [`${BOB_URI}/data/as/activity`]
+    });
+    for (const action of ['activitypub.collection.add', 'ldp.remote.store', 'activitypub.activity.attach', 'auth.account.findByWebId']) {
+      expect(callsTo(calls, action)).toHaveLength(0);
+    }
+  });
+
+  test('addToLocalInbox: a declined or throwing combined write runs the upstream calls', async () => {
+    for (const respond of [() => ({ handled: false }), () => { throw new Error('Fuseki said no'); }]) {
+      const { service, calls } = createOutboxHarness(outbox, { localWrite: true, respond: { 'apdm.local-write.storeAndLink': respond } });
+      service.logger.warn = jest.fn();
+      await service.addToLocalInbox(BOB_URI, activity(), 'bob');
+      for (const action of ['activitypub.collection.add', 'ldp.remote.store', 'activitypub.activity.attach']) {
+        expect(callsTo(calls, action)).toHaveLength(1);
+      }
+    }
+  });
+
+  test('addToLocalInbox: kill switch and transient activities never use the combined write', async () => {
+    process.env[patch.ENV] = 'false';
+    try {
+      const { service, calls } = createOutboxHarness(outbox, { localWrite: true });
+      await service.addToLocalInbox(BOB_URI, activity(), 'bob');
+      expect(callsTo(calls, 'apdm.local-write.storeAndLink')).toHaveLength(0);
+      expect(callsTo(calls, 'ldp.remote.store')).toHaveLength(1);
+    } finally {
+      delete process.env[patch.ENV];
+    }
+    const { service, calls, emitted } = createOutboxHarness(outbox, { localWrite: true });
+    await service.addToLocalInbox(BOB_URI, activity(`${ALICE_URI}/data/notes/9#create`), 'bob');
+    expect(callsTo(calls, 'apdm.local-write.storeAndLink')).toHaveLength(0);
+    expect(callsTo(calls, 'ldp.remote.store')).toHaveLength(0);
+    expect(emitted.map(([event]) => event)).toContain('activitypub.collection.added');
+  });
+
+  test('outbox.post resolves its local recipients in one query and skips the sender', async () => {
+    const { service, calls, ctx } = createOutboxHarness(outbox, {
+      localWrite: true,
+      recipients: [ALICE_URI, BOB_URI, CAROL_URI, 'https://remote.example/dan'],
+      respond: { 'apdm.local-write.findAccountsByWebIds': () => ({ [BOB_URI]: { webId: BOB_URI, username: 'bob' } }) }
+    });
+    const previous = process.env.NODE_ENV;
+    process.env.NODE_ENV = 'production';
+    try {
+      await outbox.actions.post.handler.call(service, ctx({ collectionUri: `${ALICE_URI}/outbox`, '@context': 'c', type: 'Note' }));
+    } finally {
+      process.env.NODE_ENV = previous;
+    }
+    expect(callsTo(calls, 'apdm.local-write.findAccountsByWebIds')[0].params.webIds).toEqual([BOB_URI, CAROL_URI]);
+    expect(callsTo(calls, 'auth.account.findByWebId').map(call => call.params.webId)).toEqual([CAROL_URI]);
+  });
+
+  test('per-recipient jobs share one counted merge entry; a merged recipient is not written twice', async () => {
+    const act = activity();
+    const seenDuringSideEffects = [];
+    const { service, calls } = createOutboxHarness(outbox, {
+      localWrite: true,
+      respond: {
+        'activitypub.side-effects.processInbox': async params => {
+          const entry = globalThis[REGISTRY].get(act.id);
+          seenDuringSideEffects.push([params.recipients[0], entry.apdmLocalRefs, [...entry.recipients]]);
+          // The synchronizer stores Bob's copy together with the post's object.
+          if (params.recipients[0] === BOB_URI) entry.delivered.add(BOB_URI);
+          await new Promise(resolve => setTimeout(resolve, 5));
         },
-        logger: { warn: jest.fn() },
-        isLocal: () => false,
-        broker: { getLocalService: () => ({}) }
-      };
-      const body = `for (const recipientUri of ['http://localhost:3000/bob']) {\n${patch.SYNC_AFTER}\n} : { resource, webId: recipientUri, ...apdmDatasetParam });\n}\n}`;
-      const run = new AsyncFunction(
-        'ctx',
-        'activity',
-        'resource',
-        'resourceUri',
-        'apdmDataset',
-        'apdmDatasetParam',
-        body
-      );
-      const resource = { id: 'https://remote.example/notes/1', type: 'Note' };
-      await run.call(self, ctx, { id: activityId, '@context': {} }, resource, resource.id, 'bob', { dataset: 'bob' });
-      expect(calls).toContain(failingAction);
-      expect(calls[calls.length - 1]).toBe('ldp.remote.store');
+        'apdm.local-write.storeAndLink': () => ({ handled: true })
+      }
+    });
+    await Promise.all([
+      service.localPostToRecipient(BOB_URI, act, 'bob'),
+      service.localPostToRecipient(CAROL_URI, act, 'carol')
+    ]);
+    expect(seenDuringSideEffects).toEqual([
+      [BOB_URI, 1, [BOB_URI]],
+      [CAROL_URI, 2, [BOB_URI, CAROL_URI]]
+    ]);
+    expect(callsTo(calls, 'apdm.local-write.storeAndLink').map(call => call.params.webId)).toEqual([CAROL_URI]);
+    expect(globalThis[REGISTRY].has(act.id)).toBe(false);
+  });
+
+  test('a failing per-recipient job releases its merge entry and rethrows for Bull to retry', async () => {
+    const act = activity();
+    const { service } = createOutboxHarness(outbox, {
+      localWrite: true,
+      respond: {
+        'activitypub.side-effects.processInbox': () => {
+          throw new Error('processor failed');
+        }
+      }
+    });
+    await expect(service.localPostToRecipient(BOB_URI, act, 'bob')).rejects.toThrow('processor failed');
+    expect(globalThis[REGISTRY].has(act.id)).toBe(false);
+  });
+
+  test('per-recipient jobs leave an entry registered by another path alone', async () => {
+    const act = activity();
+    const foreign = { resource: act, recipients: new Set(), delivered: new Set(), apdmInboundRefs: 1 };
+    globalThis[REGISTRY] = new Map([[act.id, foreign]]);
+    const { service, calls } = createOutboxHarness(outbox, { localWrite: true, respond: { 'apdm.local-write.storeAndLink': () => ({ handled: true }) } });
+    await service.localPostToRecipient(BOB_URI, act, 'bob');
+    expect(globalThis[REGISTRY].get(act.id)).toBe(foreign);
+    expect(foreign.recipients.size).toBe(0);
+    expect(callsTo(calls, 'apdm.local-write.storeAndLink')).toHaveLength(1);
+  });
+
+  test('direct localPost registers one entry, skips merged recipients and clears it', async () => {
+    const act = activity();
+    const { service, calls } = createOutboxHarness(outbox, {
+      localWrite: true,
+      respond: {
+        'activitypub.side-effects.processInbox': () => globalThis[REGISTRY].get(act.id).delivered.add(BOB_URI),
+        'apdm.local-write.storeAndLink': () => ({ handled: true })
+      }
+    });
+    await expect(service.localPost([BOB_URI, CAROL_URI], act)).resolves.toEqual({ success: [BOB_URI, CAROL_URI], failures: [] });
+    expect(callsTo(calls, 'apdm.local-write.storeAndLink').map(call => call.params.webId)).toEqual([CAROL_URI]);
+    expect(globalThis[REGISTRY].has(act.id)).toBe(false);
+  });
+});
+
+describe('combined local write behaviour in the patched 1.3.6 synchronizer', () => {
+  const REGISTRY = Symbol.for('semapps-atproto.apdm.merged-local-delivery');
+  const BOB_URI = 'http://localhost:3000/bob';
+  const activityId = 'https://remote.example/activities/1';
+  const note = { id: 'https://remote.example/notes/1', type: 'Note' };
+  let synchronizer;
+  beforeAll(() => {
+    synchronizer = loadPatchedModule('synchronizer', patchedChain().synchronizer);
+  });
+  afterEach(() => {
+    delete globalThis[REGISTRY];
+  });
+
+  function run({ failing, merged = true, respond = {} } = {}) {
+    const calls = [];
+    if (merged) {
+      globalThis[REGISTRY] = new Map([
+        [activityId, { resource: { id: activityId, type: 'Create' }, recipients: new Set([BOB_URI]), delivered: new Set() }]
+      ]);
+    }
+    const ctx = {
+      meta: { webId: BOB_URI, dataset: 'bob' },
+      call: jest.fn(async (action, params, options) => {
+        calls.push({ action, params, options });
+        if (action === failing) throw new Error('Fuseki said no');
+        if (respond[action]) return respond[action](params);
+        if (action === 'type-registrations.findContainersUris') return ['http://localhost:3000/bob/data/as/note'];
+        if (action === 'activitypub.actor.getCollectionUri') return 'http://localhost:3000/bob/inbox';
+        if (action === 'activitypub.activity.getContainerUri') return 'http://localhost:3000/bob/data/as/activity';
+        if (action === 'activitypub.activity.isPublic') return true;
+        if (action.startsWith('apdm.local-write.')) return { handled: true };
+        if (action === 'ldp.remote.store') return { ...note };
+        return undefined;
+      })
+    };
+    const self = {
+      settings: { mirrorGraph: false, synchronizeContainers: false, attachToLocalContainers: true, podProvider: true },
+      logger: { warn: jest.fn() },
+      broker: { getLocalService: () => ({}) }
+    };
+    for (const [name, fn] of Object.entries(synchronizer.methods)) self[name] = fn.bind(self);
+    const act = { id: activityId, '@context': {}, type: 'Create', actor: 'https://remote.example/users/a', object: { ...note } };
+    return synchronizer.activities.create.onReceive.call(self, ctx, act, BOB_URI).then(() => ({ calls, self }));
+  }
+
+  test('a merged write stores the object and the activity once, then replicates public visibility', async () => {
+    const { calls } = await run();
+    const actions = calls.map(call => call.action);
+    expect(actions).toContain('apdm.local-write.storeAndLinkMany');
+    expect(actions).not.toContain('ldp.remote.store');
+    expect(actions).not.toContain('ldp.container.attach');
+    expect(actions.slice(-2)).toEqual(['activitypub.activity.isPublic', 'webacl.resource.addRights']);
+    expect(globalThis[REGISTRY].get(activityId).delivered.has(BOB_URI)).toBe(true);
+  });
+
+  test('a single combined write also replicates public visibility', async () => {
+    const { calls } = await run({ merged: false });
+    const actions = calls.map(call => call.action);
+    expect(actions).toContain('apdm.local-write.storeAndLink');
+    expect(actions).not.toContain('ldp.remote.store');
+    expect(actions.slice(-2)).toEqual(['activitypub.activity.isPublic', 'webacl.resource.addRights']);
+  });
+
+  test('a throwing merged or single combined write falls through to the upstream store, replicate and attach', async () => {
+    for (const failing of ['apdm.local-write.storeAndLinkMany', 'apdm.local-write.storeAndLink']) {
+      const { calls, self } = await run({
+        failing,
+        respond: failing === 'apdm.local-write.storeAndLink' ? { 'apdm.local-write.storeAndLinkMany': () => ({ handled: false }) } : {}
+      });
+      const actions = calls.map(call => call.action);
+      expect(actions).toContain(failing);
+      expect(actions.slice(actions.indexOf('ldp.remote.store'))).toEqual([
+        'ldp.remote.store',
+        'activitypub.activity.isPublic',
+        'webacl.resource.addRights',
+        'type-registrations.findContainersUris',
+        'ldp.container.attach'
+      ]);
       expect(self.logger.warn).toHaveBeenCalledWith(expect.stringContaining('Fuseki said no'));
-      delete globalThis[Symbol.for('semapps-atproto.apdm.merged-local-delivery')];
+      expect(calls.find(call => call.action === 'ldp.remote.store').params.dataset).toBe('bob');
     }
   });
 });

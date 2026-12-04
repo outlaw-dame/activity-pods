@@ -1,141 +1,95 @@
 'use strict';
 
+// In distributed Moleculer mode every node keeps its own in-memory ontology
+// registry, so a shared cacher must not serve one node's jsonld.context.get /
+// getLocal result to another node. This turns `cache: true` into
+// `cache: <not distributed>` on both context actions.
+// Still needed in @semapps/jsonld 1.3.6: both actions still declare `cache: true`.
 const fs = require('fs');
-const path = require('path');
+const {
+  SEMAPPS_VERSION,
+  assertModuleSyntax,
+  countOccurrences,
+  locatePinnedFile,
+  writeIfChanged
+} = require('./lib/semapps-dist-patch');
 
+const LABEL = '[ADSP-P2]';
 const EXPECTED_PACKAGE = '@semapps/jsonld';
-const EXPECTED_VERSION = '1.1.4';
+const EXPECTED_VERSION = SEMAPPS_VERSION;
 const PATCH_MARKER = 'ADSP-P2_DISTRIBUTED_JSONLD_CONTEXT_CACHE';
 const ORIGINAL_CACHE_DECLARATION = 'cache: true';
 const PATCHED_CACHE_DECLARATION =
   "cache: process.env.SEMAPPS_MOLECULER_MODE === 'distributed' ? false : true";
+// Exact top-level schema property line in the 1.3.6 compiled output (4-space indent).
+const ORIGINAL_CACHE_LINE = `    ${ORIGINAL_CACHE_DECLARATION},\n`;
+const PATCHED_CACHE_LINE = `    ${PATCHED_CACHE_DECLARATION}, // ${PATCH_MARKER}\n`;
 
 const ACTION_CONTRACTS = [
   {
     name: 'jsonld.context.get',
-    signatures: ["ctx.call('ontologies.list')", 'this.actions.getLocal']
+    relativePath: 'services/context/actions/get.js',
+    signatures: ["ctx.call('ontologies.list')", 'this.actions.getLocal', 'export default Schema;']
   },
   {
     name: 'jsonld.context.getLocal',
+    relativePath: 'services/context/actions/getLocal.js',
     signatures: [
       "ctx.call('ontologies.list')",
       'Object.fromEntries',
-      "ctx.call('jsonld.context.parse'"
+      "ctx.call('jsonld.context.parse'",
+      'export default Schema;'
     ]
   }
 ];
-
-function findPackageRoot() {
-  let current = path.dirname(require.resolve(EXPECTED_PACKAGE));
-
-  while (current !== path.dirname(current)) {
-    const packageJsonPath = path.join(current, 'package.json');
-    if (fs.existsSync(packageJsonPath)) {
-      const packageJson = JSON.parse(fs.readFileSync(packageJsonPath, 'utf8'));
-      if (packageJson.name === EXPECTED_PACKAGE) return current;
-    }
-    current = path.dirname(current);
-  }
-
-  throw new Error(`[ADSP-P2] Could not locate ${EXPECTED_PACKAGE} package root`);
-}
-
-function walkJavaScriptFiles(directory) {
-  const files = [];
-  for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
-    if (entry.name === 'node_modules') continue;
-    const entryPath = path.join(directory, entry.name);
-    if (entry.isDirectory()) {
-      files.push(...walkJavaScriptFiles(entryPath));
-    } else if (/\.(?:c?js|mjs)$/u.test(entry.name)) {
-      files.push(entryPath);
-    }
-  }
-  return files;
-}
 
 function matchesActionContract(source, contract) {
   return contract.signatures.every(signature => source.includes(signature));
 }
 
-function locateActionSource(packageRoot, contract) {
-  const candidates = walkJavaScriptFiles(packageRoot).filter(file => {
-    const source = fs.readFileSync(file, 'utf8');
-    return matchesActionContract(source, contract);
-  });
-
-  if (candidates.length !== 1) {
-    throw new Error(
-      `[ADSP-P2] Expected exactly one ${contract.name} artifact in ${EXPECTED_PACKAGE}@${EXPECTED_VERSION}, found ${candidates.length}: ${candidates.join(', ')}`
-    );
-  }
-
-  return candidates[0];
-}
-
-function countOccurrences(source, needle) {
-  let count = 0;
-  let offset = 0;
-  while (true) {
-    const index = source.indexOf(needle, offset);
-    if (index === -1) return count;
-    count += 1;
-    offset = index + needle.length;
-  }
-}
-
 function patchContextActionSource(source, contract) {
   if (!matchesActionContract(source, contract)) {
-    throw new Error(`[ADSP-P2] ${contract.name} no longer matches the pinned SemApps context-action contract`);
+    throw new Error(`${LABEL} ${contract.name} no longer matches the pinned SemApps context-action contract`);
   }
 
   if (source.includes(PATCH_MARKER)) {
-    if (!source.includes(PATCHED_CACHE_DECLARATION)) {
-      throw new Error(`[ADSP-P2] ${contract.name} contains the patch marker without the expected cache declaration`);
+    if (
+      countOccurrences(source, PATCH_MARKER) !== 1 ||
+      countOccurrences(source, PATCHED_CACHE_LINE) !== 1 ||
+      source.includes(ORIGINAL_CACHE_DECLARATION)
+    ) {
+      throw new Error(`${LABEL} ${contract.name} contains the patch marker without the expected cache declaration`);
     }
     return { source, changed: false };
   }
 
   const cacheCount = countOccurrences(source, ORIGINAL_CACHE_DECLARATION);
-  if (cacheCount !== 1) {
+  const lineCount = countOccurrences(source, ORIGINAL_CACHE_LINE);
+  if (cacheCount !== 1 || lineCount !== 1) {
     throw new Error(
-      `[ADSP-P2] Expected exactly one ${ORIGINAL_CACHE_DECLARATION} declaration in ${contract.name}, found ${cacheCount}`
+      `${LABEL} Expected exactly one ${ORIGINAL_CACHE_DECLARATION} declaration in ${contract.name}, found ${cacheCount} (${lineCount} as the pinned schema line)`
     );
   }
 
-  return {
-    source: source.replace(
-      ORIGINAL_CACHE_DECLARATION,
-      `${PATCHED_CACHE_DECLARATION}, // ${PATCH_MARKER}`
-    ),
-    changed: true
-  };
+  return { source: source.replace(ORIGINAL_CACHE_LINE, () => PATCHED_CACHE_LINE), changed: true };
 }
 
 function applyPatch() {
-  const packageRoot = findPackageRoot();
-  const packageJson = JSON.parse(fs.readFileSync(path.join(packageRoot, 'package.json'), 'utf8'));
-  if (packageJson.version !== EXPECTED_VERSION) {
-    throw new Error(
-      `[ADSP-P2] Refusing to patch ${EXPECTED_PACKAGE}@${packageJson.version}; expected exactly ${EXPECTED_VERSION}`
-    );
-  }
-
-  const results = [];
-  for (const contract of ACTION_CONTRACTS) {
-    const file = locateActionSource(packageRoot, contract);
+  const results = ACTION_CONTRACTS.map(contract => {
+    const { file } = locatePinnedFile(EXPECTED_PACKAGE, contract.relativePath, { label: LABEL });
     const originalSource = fs.readFileSync(file, 'utf8');
     const result = patchContextActionSource(originalSource, contract);
-    if (result.changed) fs.writeFileSync(file, result.source, 'utf8');
-    results.push({ contract: contract.name, file, changed: result.changed });
-  }
+    assertModuleSyntax(result.source, `${LABEL} ${contract.name}`);
+    writeIfChanged(file, originalSource, result.source);
+    return { contract: contract.name, file, changed: result.changed };
+  });
 
   const changed = results.filter(result => result.changed).length;
   process.stdout.write(
-    `[ADSP-P2] Distributed JSON-LD context cache isolation verified for ${results.length} pinned action(s); patched ${changed}\n`
+    `${LABEL} Distributed JSON-LD context cache isolation ${changed ? 'patched' : 'verified'} for ${results.length} pinned action(s); patched ${changed}\n`
   );
 
-  return { packageRoot, results };
+  return { results };
 }
 
 if (require.main === module) applyPatch();
@@ -146,6 +100,8 @@ module.exports = {
   PATCH_MARKER,
   ORIGINAL_CACHE_DECLARATION,
   PATCHED_CACHE_DECLARATION,
+  ORIGINAL_CACHE_LINE,
+  PATCHED_CACHE_LINE,
   ACTION_CONTRACTS,
   matchesActionContract,
   patchContextActionSource,

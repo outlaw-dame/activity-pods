@@ -33,13 +33,14 @@ function createCompatibleOutboxShape() {
       await ctx.call('activitypub.activity.getRecipients', { activity: {} });
       this.createJob('remotePost', 'https://remote.example/users/a', {}, {});
       ctx.emit('activitypub.outbox.posted', { activity: {} });
+      this.createJob('localPost', recipientUri, { recipientUri, activity }, {});
       this.localPost(localRecipients, activity);
     }).call(this);`
   );
   return {
-    actions: { post },
-    methods: { localPost() {} },
-    queues: { remotePost: { async process() {} } }
+    actions: { post: { handler: post } },
+    methods: { localPost() {}, localPostToRecipient() {}, addToLocalInbox() {} },
+    queues: { remotePost: { async process() {} }, localPost: { async process() {} } }
   };
 }
 
@@ -49,18 +50,37 @@ describe('APDM Phase 2 interception hardening', () => {
       'activitypub.activity.getRecipients',
       "this.createJob('remotePost'",
       'activitypub.outbox.posted',
+      "this.createJob('localPost'",
       'this.localPost(localRecipients, activity)'
     ]);
     expect(() => assertSupportedSemappsOutboxShape(createCompatibleOutboxShape())).not.toThrow();
 
     const incompatible = createCompatibleOutboxShape();
-    incompatible.actions.post = function post(ctx) {
-      this.localPost([], {});
-      ctx.emit('activitypub.outbox.posted', { activity: {} });
-      this.createJob('remotePost', 'x', {}, {});
-      return ctx.call('activitypub.activity.getRecipients', { activity: {} });
+    incompatible.actions.post = {
+      handler: function post(ctx) {
+        this.localPost([], {});
+        this.createJob('localPost', 'x', {}, {});
+        ctx.emit('activitypub.outbox.posted', { activity: {} });
+        this.createJob('remotePost', 'x', {}, {});
+        return ctx.call('activitypub.activity.getRecipients', { activity: {} });
+      }
     };
     expect(() => assertSupportedSemappsOutboxShape(incompatible)).toThrow(/incompatible SemApps outbox ordering/u);
+
+    const twoRemoteSites = createCompatibleOutboxShape();
+    const compatibleSource = Function.prototype.toString.call(twoRemoteSites.actions.post.handler);
+    twoRemoteSites.actions.post = {
+      handler: new Function('ctx', `${compatibleSource.slice(compatibleSource.indexOf('{') + 1, compatibleSource.lastIndexOf('}'))}\nthis.createJob('remotePost', 'y', {}, {});`)
+    };
+    expect(() => assertSupportedSemappsOutboxShape(twoRemoteSites)).toThrow(/more than one SemApps remotePost creation site/u);
+
+    // The 1.1.4 shape (post as a bare function, no per-recipient job queue) is refused.
+    const legacy = createCompatibleOutboxShape();
+    legacy.actions.post = legacy.actions.post.handler;
+    expect(() => assertSupportedSemappsOutboxShape(legacy)).toThrow(/post\.handler/u);
+    const noLocalQueue = createCompatibleOutboxShape();
+    delete noLocalQueue.queues.localPost;
+    expect(() => assertSupportedSemappsOutboxShape(noLocalQueue)).toThrow(/localPost queue shape/u);
   });
 
   test('suppressed remotePost jobs fail closed when recipient identity is missing or unsafe', () => {

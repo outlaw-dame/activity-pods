@@ -16,100 +16,105 @@
 // Several inbox.post calls for the same activity (one per local recipient) share one registry entry,
 // counted, and the last one removes it. An entry registered by a local post is left alone.
 const fs = require('fs');
-const path = require('path');
-const vm = require('vm');
+const {
+  SEMAPPS_VERSION,
+  assertModuleSyntax,
+  countOccurrences,
+  locatePinnedFile,
+  writeIfChanged
+} = require('./lib/semapps-dist-patch');
 
 const PACKAGE = '@semapps/activitypub';
-const VERSION = '1.1.4';
+const VERSION = SEMAPPS_VERSION;
+const RELATIVE_PATH = 'services/activitypub/subservices/inbox.js';
 const MARKER = 'APDM_INBOUND_COMBINED_WRITE_V1';
 const ENV = 'APDM_INBOUND_COMBINED_WRITE';
+const LABEL = '[APDM inbound write]';
 
-const SIDE_EFFECTS_BEFORE = `      try {
-        await this.broker.call('activitypub.side-effects.processInbox', { activity, recipients: [inboxOwner] });
-      } catch (e) {
-        // If some processors failed, log error message but don't stop
-        this.logger.error(e.message);
-      }
+const SIDE_EFFECTS_BEFORE = `                try {
+                    await this.broker.call('activitypub.side-effects.processInbox', { activity, recipients: [inboxOwner] });
+                }
+                catch (e) {
+                    // If some processors failed, log error message but don't stop
+                    // @ts-expect-error TS(18046): 'e' is of type 'unknown'.
+                    this.logger.error(e.message);
+                }
 `;
 
-const SIDE_EFFECTS_AFTER = `      // ${MARKER}: let the synchronizer store a Create's object and this activity in one update.
-      const apdmInboundEnabled =
-        this.settings.podProvider &&
-        process.env.${ENV} !== 'false' &&
-        process.env.APDM_COMBINED_LOCAL_WRITE !== 'false' &&
-        typeof this.broker.getLocalService === 'function' &&
-        Boolean(this.broker.getLocalService('apdm.local-write')) &&
-        typeof activity.id === 'string' &&
-        !activity.id.includes('#');
-      const apdmRegistryKey = Symbol.for('semapps-atproto.apdm.merged-local-delivery');
-      let apdmInboundEntry;
-      if (apdmInboundEnabled && process.env.APDM_MERGE_LOCAL_DELIVERY !== 'false') {
-        if (!(globalThis[apdmRegistryKey] instanceof Map)) globalThis[apdmRegistryKey] = new Map();
-        const apdmExisting = globalThis[apdmRegistryKey].get(activity.id);
-        const apdmResource = objectIdToCurrent(activity);
-        if (apdmExisting && Number.isInteger(apdmExisting.apdmInboundRefs)) {
-          apdmInboundEntry = apdmExisting;
-        } else if (!apdmExisting && apdmResource && (apdmResource.id || apdmResource['@id']) === activity.id) {
-          apdmInboundEntry = { resource: apdmResource, recipients: new Set(), delivered: new Set(), apdmInboundRefs: 0 };
-          globalThis[apdmRegistryKey].set(activity.id, apdmInboundEntry);
-        }
-        if (apdmInboundEntry) {
-          apdmInboundEntry.recipients.add(inboxOwner);
-          apdmInboundEntry.apdmInboundRefs += 1;
-        }
-      }
-      const apdmReleaseInbound = () => {
-        if (!apdmInboundEntry) return;
-        apdmInboundEntry.apdmInboundRefs -= 1;
-        if (apdmInboundEntry.apdmInboundRefs <= 0 && globalThis[apdmRegistryKey].get(activity.id) === apdmInboundEntry) {
-          globalThis[apdmRegistryKey].delete(activity.id);
-        }
-      };
+const SIDE_EFFECTS_AFTER = `                // ${MARKER}: let the synchronizer store a Create's object and this activity in one update.
+                const apdmInboundEnabled = this.settings.podProvider &&
+                    process.env.${ENV} !== 'false' &&
+                    process.env.APDM_COMBINED_LOCAL_WRITE !== 'false' &&
+                    typeof this.broker.getLocalService === 'function' &&
+                    Boolean(this.broker.getLocalService('apdm.local-write')) &&
+                    typeof activity.id === 'string' &&
+                    !activity.id.includes('#');
+                const apdmRegistryKey = Symbol.for('semapps-atproto.apdm.merged-local-delivery');
+                let apdmInboundEntry;
+                if (apdmInboundEnabled && process.env.APDM_MERGE_LOCAL_DELIVERY !== 'false') {
+                    if (!(globalThis[apdmRegistryKey] instanceof Map))
+                        globalThis[apdmRegistryKey] = new Map();
+                    const apdmExisting = globalThis[apdmRegistryKey].get(activity.id);
+                    const apdmResource = objectIdToCurrent(activity);
+                    if (apdmExisting && Number.isInteger(apdmExisting.apdmInboundRefs)) {
+                        apdmInboundEntry = apdmExisting;
+                    }
+                    else if (!apdmExisting && apdmResource && (apdmResource.id || apdmResource['@id']) === activity.id) {
+                        apdmInboundEntry = { resource: apdmResource, recipients: new Set(), delivered: new Set(), apdmInboundRefs: 0 };
+                        globalThis[apdmRegistryKey].set(activity.id, apdmInboundEntry);
+                    }
+                    if (apdmInboundEntry) {
+                        apdmInboundEntry.recipients.add(inboxOwner);
+                        apdmInboundEntry.apdmInboundRefs += 1;
+                    }
+                }
+                const apdmReleaseInbound = () => {
+                    if (!apdmInboundEntry)
+                        return;
+                    apdmInboundEntry.apdmInboundRefs -= 1;
+                    if (apdmInboundEntry.apdmInboundRefs <= 0 && globalThis[apdmRegistryKey].get(activity.id) === apdmInboundEntry) {
+                        globalThis[apdmRegistryKey].delete(activity.id);
+                    }
+                };
+${SIDE_EFFECTS_BEFORE}`;
 
-      try {
-        await this.broker.call('activitypub.side-effects.processInbox', { activity, recipients: [inboxOwner] });
-      } catch (e) {
-        // If some processors failed, log error message but don't stop
-        this.logger.error(e.message);
-      }
-`;
+const STORE_BEFORE = `                if (activity.id && !activity.id.includes('#')) {
+                    // Save the remote activity in the local triple store
+                    await ctx.call('ldp.remote.store', {`;
 
-const STORE_BEFORE = `      if (activity.id && !activity.id.includes('#')) {
-        // Save the remote activity in the local triple store
-        await ctx.call('ldp.remote.store', {`;
-
-const STORE_AFTER = `      // ${MARKER}: already stored with its object by the synchronizer, or stored here in one update.
-      let apdmInboundStored = Boolean(apdmInboundEntry && apdmInboundEntry.delivered.has(inboxOwner));
-      if (!apdmInboundStored && apdmInboundEnabled) {
-        try {
-          const apdmResource = objectIdToCurrent(activity);
-          const apdmActivitiesContainerUri =
-            apdmResource && (apdmResource.id || apdmResource['@id']) === activity.id
-              ? await ctx.call('activitypub.activity.getContainerUri', { webId: inboxOwner })
-              : undefined;
-          if (apdmActivitiesContainerUri) {
-            const apdmResult = await ctx.call('apdm.local-write.storeAndLink', {
-              resource: apdmResource,
-              webId: inboxOwner,
-              dataset: ctx.meta.dataset,
-              collectionUris: [collectionUri],
-              containerUris: [apdmActivitiesContainerUri]
-            });
-            apdmInboundStored = Boolean(apdmResult && apdmResult.handled);
-          }
-        } catch (e) {
-          this.logger.warn(\`Combined inbound write for \${activity.id} failed, storing it step by step: \${e.message}\`);
-        }
-      }
-      apdmReleaseInbound();
-      if (apdmInboundStored) {
-        // Stored, attached and added to the inbox with the same triples and events.
-      } else if (activity.id && !activity.id.includes('#')) {
-        // Save the remote activity in the local triple store
-        await ctx.call('ldp.remote.store', {`;
+const STORE_AFTER = `                // ${MARKER}: already stored with its object by the synchronizer, or stored here in one update.
+                let apdmInboundStored = Boolean(apdmInboundEntry && apdmInboundEntry.delivered.has(inboxOwner));
+                if (!apdmInboundStored && apdmInboundEnabled) {
+                    try {
+                        const apdmResource = objectIdToCurrent(activity);
+                        const apdmActivitiesContainerUri = apdmResource && (apdmResource.id || apdmResource['@id']) === activity.id
+                            ? await ctx.call('activitypub.activity.getContainerUri', { webId: inboxOwner })
+                            : undefined;
+                        if (apdmActivitiesContainerUri) {
+                            const apdmResult = await ctx.call('apdm.local-write.storeAndLink', {
+                                resource: apdmResource,
+                                webId: inboxOwner,
+                                dataset: ctx.meta.dataset,
+                                collectionUris: [collectionUri],
+                                containerUris: [apdmActivitiesContainerUri]
+                            });
+                            apdmInboundStored = Boolean(apdmResult && apdmResult.handled);
+                        }
+                    }
+                    catch (e) {
+                        this.logger.warn(\`Combined inbound write for \${activity.id} failed, storing it step by step: \${e.message}\`);
+                    }
+                }
+                apdmReleaseInbound();
+                if (apdmInboundStored) {
+                    // Stored, attached and added to the inbox with the same triples and events.
+                }
+                else if (activity.id && !activity.id.includes('#')) {
+                    // Save the remote activity in the local triple store
+                    await ctx.call('ldp.remote.store', {`;
 
 function replaceOnce(source, before, after, label) {
-  if (source.split(before).length !== 2) throw new Error(`Pinned ${label} changed; refusing patch`);
+  if (countOccurrences(source, before) !== 1) throw new Error(`Pinned ${label} changed; refusing patch`);
   return source.replace(before, () => after);
 }
 
@@ -119,39 +124,34 @@ function patchInbox(source) {
       [SIDE_EFFECTS_BEFORE, SIDE_EFFECTS_AFTER, 'inbox side effects'],
       [STORE_BEFORE, STORE_AFTER, 'inbox store']
     ]) {
-      if (!source.includes(after) || source.split(before).length !== 1 + (after.includes(before) ? 1 : 0)) {
+      if (
+        countOccurrences(source, after) !== 1 ||
+        countOccurrences(source, before) !== (after.includes(before) ? 1 : 0)
+      ) {
         throw new Error(`Pinned ${label} patch drifted`);
       }
     }
-    new vm.Script(source);
+    if (countOccurrences(source, MARKER) !== 2) throw new Error('Pinned inbox patch drifted');
     return { source, changed: false };
+  }
+  if (!source.includes('export default InboxService;') || !source.includes('import { objectIdToCurrent')) {
+    throw new Error('Pinned inbox artifact changed; refusing patch');
   }
   let result = replaceOnce(source, SIDE_EFFECTS_BEFORE, SIDE_EFFECTS_AFTER, 'inbox side effects');
   result = replaceOnce(result, STORE_BEFORE, STORE_AFTER, 'inbox store');
-  new vm.Script(result);
   return { source: result, changed: true };
 }
 
 function applyPatch() {
-  let root = path.dirname(require.resolve(PACKAGE));
-  while (root !== path.dirname(root)) {
-    const manifest = path.join(root, 'package.json');
-    if (fs.existsSync(manifest)) {
-      const pkg = JSON.parse(fs.readFileSync(manifest, 'utf8'));
-      if (pkg.name === PACKAGE) {
-        if (pkg.version !== VERSION) throw new Error('Unexpected SemApps ActivityPub version');
-        const file = path.join(root, 'services', 'activitypub', 'subservices', 'inbox.js');
-        const result = patchInbox(fs.readFileSync(file, 'utf8'));
-        if (result.changed) fs.writeFileSync(file, result.source, 'utf8');
-        process.stdout.write(
-          `[APDM] ${result.changed ? 'patched' : 'verified'} combined inbound write (default ON, ${ENV}=false opts out)\n`
-        );
-        return result;
-      }
-    }
-    root = path.dirname(root);
-  }
-  throw new Error('Cannot locate pinned SemApps ActivityPub');
+  const { file } = locatePinnedFile(PACKAGE, RELATIVE_PATH, { label: LABEL, expectedVersion: VERSION });
+  const original = fs.readFileSync(file, 'utf8');
+  const result = patchInbox(original);
+  assertModuleSyntax(result.source, LABEL);
+  writeIfChanged(file, original, result.source);
+  process.stdout.write(
+    `[APDM] ${result.changed ? 'patched' : 'verified'} combined inbound write (default ON, ${ENV}=false opts out)\n`
+  );
+  return { file, ...result };
 }
 
 if (require.main === module) applyPatch();

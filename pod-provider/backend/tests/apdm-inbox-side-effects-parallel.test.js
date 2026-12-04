@@ -1,47 +1,25 @@
 'use strict';
 
-const fs = require('fs');
-const path = require('path');
-const Module = require('module');
+jest.mock('@semapps/crypto', () => ({ credentialsContext: [] }));
 
 const {
   patchSideEffects,
   patchOutbox,
   MARKER,
   ENV,
-  ACTION_BEFORE,
-  ACTION_AFTER,
-  LOOP_BEFORE,
-  LOOP_AFTER,
-  OUTBOX_BEFORE,
-  OUTBOX_AFTER
+  OUTBOX_AFTER,
+  OUTBOX_RECIPIENT_AFTER
 } = require('../scripts/patch-semapps-activitypub-inbox-side-effects');
-
-const SUBSERVICES = path.join(
-  path.dirname(require.resolve('@semapps/activitypub/package.json')),
-  'services',
-  'activitypub',
-  'subservices'
-);
-
-function loadPatchedSideEffects() {
-  const file = path.join(SUBSERVICES, 'side-effects.js');
-  let source = fs.readFileSync(file, 'utf8');
-  if (!source.includes(MARKER)) source = patchSideEffects(source).source;
-  const localModule = { exports: {} };
-  // Evaluate with this test's `process` so the runtime flag is observable under Jest's sandbox.
-  // eslint-disable-next-line no-new-func
-  const realRequire = Module.createRequire(file);
-  // @semapps/crypto pulls ESM-only key libraries; the job loop under test does not use it.
-  const stubbedRequire = id => (id === '@semapps/crypto' ? { credentialsContext: [] } : realRequire(id));
-  new Function('require', 'module', 'exports', 'process', source)(
-    stubbedRequire,
-    localModule,
-    localModule.exports,
-    process
-  );
-  return localModule.exports;
-}
+const { patchOutboxSource } = require('../scripts/patch-semapps-activitypub-local-delivery');
+const { patchPhase9OutboxSource } = require('../scripts/patch-semapps-activitypub-local-delivery-phase9');
+const { assertModuleSyntax } = require('../scripts/lib/semapps-dist-patch');
+const {
+  pristine,
+  patchedChain,
+  loadPatchedModule,
+  createOutboxHarness,
+  callsTo
+} = require('./support/apdm-semapps-1.3.6');
 
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -104,7 +82,7 @@ describe('side-effects processInbox parallel patch', () => {
   let processJob;
   let processInboxAction;
   beforeAll(() => {
-    const schema = loadPatchedSideEffects();
+    const schema = loadPatchedModule('sideEffects', patchedChain().sideEffects);
     processJob = schema.queues.processInbox.process;
     processInboxAction = schema.actions.processInbox;
   });
@@ -207,29 +185,42 @@ describe('side-effects processInbox parallel patch', () => {
     ]);
   });
 
-  test('patches are exact, idempotent and refuse drifted sources', () => {
-    // node_modules may already be patched by postinstall; recover the pinned upstream text.
-    const sideEffects = fs
-      .readFileSync(path.join(SUBSERVICES, 'side-effects.js'), 'utf8')
-      .replace(ACTION_AFTER, () => ACTION_BEFORE)
-      .replace(LOOP_AFTER, () => LOOP_BEFORE);
-    const outbox = fs
-      .readFileSync(path.join(SUBSERVICES, 'outbox.js'), 'utf8')
-      .replace(OUTBOX_AFTER, () => OUTBOX_BEFORE);
+  test('outbox hands the localPost job dataset to processInbox unless the kill switch is set', async () => {
+    const outbox = loadPatchedModule('outbox', patchedChain().outbox);
+    const bob = 'https://pod.example/bob';
+    for (const [value, expected] of [
+      [undefined, { [bob]: 'bob' }],
+      ['3', { [bob]: 'bob' }],
+      ['off', undefined]
+    ]) {
+      if (value === undefined) delete process.env[ENV];
+      else process.env[ENV] = value;
+      const { service, calls } = createOutboxHarness(outbox);
+      await service.localPostToRecipient(bob, { id: 'https://pod.example/alice/data/act/1', actor: 'https://pod.example/alice' }, 'bob');
+      const [call] = callsTo(calls, 'activitypub.side-effects.processInbox');
+      expect(call.params.recipients).toEqual([bob]);
+      expect(call.params.apdmRecipientDatasets).toEqual(expected);
+    }
+  });
+
+  test('patches are exact, idempotent, valid ES modules and refuse drifted sources', () => {
+    const sideEffects = pristine('sideEffects');
+    const outbox = patchPhase9OutboxSource(patchOutboxSource(pristine('outbox')).source).source;
     expect(sideEffects).not.toContain(MARKER);
-    expect(outbox).not.toContain(MARKER);
     const once = patchSideEffects(sideEffects);
     expect(once.changed).toBe(true);
+    expect(() => assertModuleSyntax(once.source, 'test')).not.toThrow();
     expect(patchSideEffects(once.source).changed).toBe(false);
     const outboxOnce = patchOutbox(outbox);
     expect(outboxOnce.source).toContain(OUTBOX_AFTER);
+    expect(outboxOnce.source).toContain(OUTBOX_RECIPIENT_AFTER);
+    expect(() => assertModuleSyntax(outboxOnce.source, 'test')).not.toThrow();
     expect(patchOutbox(outboxOnce.source).changed).toBe(false);
+    expect(patchOutbox(patchedChain().outbox).changed).toBe(false);
     expect(() =>
       patchSideEffects(sideEffects.replace('for (const recipientUri of recipients) {', 'for (const r of recipients) {'))
     ).toThrow(/changed; refusing patch/u);
     expect(() => patchSideEffects(once.source.replace('apdmConcurrencyRaw', 'x'))).toThrow(/drifted/u);
-    expect(() =>
-      patchOutbox(outbox.replaceAll("Symbol.for('semapps-atproto.apdm.local-recipient-contexts')", 'X'))
-    ).toThrow(/APDM-P7/u);
+    expect(() => patchOutbox(pristine('outbox'))).toThrow(/APDM-P7/u);
   });
 });

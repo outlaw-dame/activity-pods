@@ -2,7 +2,7 @@
 
 const { DATASET_EXIST_ACTION, getDataset, isDatasetMutation } = require('./apdm-local-delivery-dataset-exist-memo');
 
-// SemApps 1.1.4 checks that the dataset exists before every data operation: triplestore.query,
+// SemApps checks that the dataset exists before every data operation: triplestore.query,
 // update, insert, tripleExist and countTriplesOfSubject each call triplestore.dataset.exist first,
 // which is an HTTP GET to Fuseki's admin API. So every SPARQL round trip costs two, everywhere in the
 // app (the fan-out profile counts two per follower after every other reduction).
@@ -16,6 +16,13 @@ const { DATASET_EXIST_ACTION, getDataset, isDatasetMutation } = require('./apdm-
 //
 // Default ON; APDM_DATASET_EXIST_GUARD_CACHE=false turns it off; APDM_DATASET_EXIST_GUARD_CACHE_TTL_MS
 // sets how long a positive answer is reused (default 30 s).
+//
+// SemApps 1.3.6 (bd70818d) added its own cache inside triplestore.dataset.exist: a per-process Set of
+// datasets once seen to exist, kept until this node deletes the dataset, and served to every caller.
+// In a multi-node Pod cell a dataset deleted on another node then stays "existing" here for the life of
+// the process, so dataset creation on this node can skip creating it. This middleware keeps the
+// narrower contract above by removing the dataset from that Set before every check it lets through,
+// whether or not the guard cache is enabled, so a check that is not served from here reaches Fuseki.
 const GUARD_CALLERS = new Set([
   'triplestore.query',
   'triplestore.update',
@@ -34,6 +41,12 @@ function isGuardCall(ctx) {
   const parentAction = ctx && ctx.parentCtx && ctx.parentCtx.action ? ctx.parentCtx.action.name : undefined;
   if (parentAction) return GUARD_CALLERS.has(parentAction);
   return Boolean(ctx) && ctx.caller === 'triplestore';
+}
+
+// SemApps 1.3.6 triplestore.dataset service keeps `existingDatasets` (a Set) on the service instance.
+function evictUpstreamExistCache(action, dataset) {
+  const known = action && action.service ? action.service.existingDatasets : undefined;
+  if (known instanceof Set) known.delete(dataset);
 }
 
 module.exports = ({
@@ -66,7 +79,14 @@ module.exports = ({
     name: 'ApdmDatasetExistGuardCacheMiddleware',
 
     localAction(next, action) {
-      if (!enabled) return next;
+      if (!enabled) {
+        if (action.name !== DATASET_EXIST_ACTION) return next;
+        return async ctx => {
+          const dataset = getDataset(ctx);
+          if (dataset) evictUpstreamExistCache(action, dataset);
+          return next(ctx);
+        };
+      }
 
       if (action.name === DATASET_EXIST_ACTION) {
         return async ctx => {
@@ -81,6 +101,7 @@ module.exports = ({
           }
           stats.misses += 1;
           const epochAtStart = mutationEpoch;
+          evictUpstreamExistCache(action, dataset);
           const exists = await next(ctx);
           if (exists === true) {
             if (mutationEpoch === epochAtStart) remember(dataset);
@@ -115,3 +136,4 @@ module.exports = ({
 
 module.exports.GUARD_CALLERS = GUARD_CALLERS;
 module.exports.DEFAULT_TTL_MS = DEFAULT_TTL_MS;
+module.exports.evictUpstreamExistCache = evictUpstreamExistCache;

@@ -21,6 +21,10 @@ on:
         type: choice
         options: ['all', 'backend-path']
         default: 'all'
+      only:
+        description: 'Backend path: run only the entries whose label contains this text (empty = all)'
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -165,7 +169,7 @@ jobs:
   # middleware chain (Redis cacher, WebACL in Pod-provider mode, #360 write checks), Pods written by those services,
   # both stores in containers with the same memory and CPU limits. Script: pod-provider/backend/scripts/triplestore-backend-bench.js
   backend-path:
-    name: Backend path ${{ matrix.kind }} ${{ matrix.pods }} Pods ${{ matrix.queryTimeout && format('QUERY_TIMEOUT={0}', matrix.queryTimeout) || '' }}
+    name: Backend path ${{ matrix.kind }} ${{ matrix.pods }} Pods ${{ matrix.queryTimeout && format('QUERY_TIMEOUT={0}', matrix.queryTimeout) || '' }}${{ matrix.maxOpen && format('MAX_OPEN_DATASETS={0}', matrix.maxOpen) || '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 330
     continue-on-error: true
@@ -177,6 +181,8 @@ jobs:
           - { kind: oxigraph, pods: '1000', resources: '300' }
           # The image's QUERY_TIMEOUT option starts one thread per query that sleeps for the whole timeout
           - { kind: oxigraph, pods: '1000', resources: '300', queryTimeout: '60' }
+          # More Pods open at once than requests spread over (wide: 500), instead of the image's default 100
+          - { kind: oxigraph, pods: '1000', resources: '300', maxOpen: '600' }
           - { kind: fuseki, pods: '10000', resources: '100' }
           - { kind: oxigraph, pods: '10000', resources: '100' }
     env:
@@ -192,7 +198,11 @@ jobs:
         id: gate
         working-directory: .
         run: |
+          label="${{ matrix.kind }} ${{ matrix.pods }} Pods ${{ matrix.queryTimeout && format('QUERY_TIMEOUT={0}', matrix.queryTimeout) || '' }}${{ matrix.maxOpen && format('MAX_OPEN_DATASETS={0}', matrix.maxOpen) || '' }}"
+          only="${{ github.event.inputs.only }}"
           if [ "${{ matrix.pods }}" = "10000" ] && { [ "${{ github.event_name }}" != "workflow_dispatch" ] || [ "${{ github.event.inputs.large }}" != "true" ]; }; then
+            echo run=false >> "$GITHUB_OUTPUT"
+          elif [ -n "$only" ] && [[ "$label" != *"$only"* ]]; then
             echo run=false >> "$GITHUB_OUTPUT"
           else
             echo run=true >> "$GITHUB_OUTPUT"
@@ -240,6 +250,7 @@ jobs:
             # Upstream's image as shipped (password on, MAX_OPEN_DATASETS=100, CLOSE_AFTER=300 s), optionally QUERY_TIMEOUT
             docker run -d --name store $limits -e ADMIN_PASSWORD="$STORE_PASSWORD" \
               ${{ matrix.queryTimeout && format('-e QUERY_TIMEOUT={0}', matrix.queryTimeout) || '' }} \
+              ${{ matrix.maxOpen && format('-e MAX_OPEN_DATASETS={0}', matrix.maxOpen) || '' }} \
               -v /tmp/store-data:/data -p 127.0.0.1:3030:3030 "$OXIGRAPH_IMAGE"
           fi
           for i in $(seq 1 90); do curl -fs 'http://127.0.0.1:3030/$/ping' >/dev/null && break; sleep 2; done
@@ -271,5 +282,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: steps.gate.outputs.run == 'true' && always()
         with:
-          name: backend-path-${{ matrix.kind }}-${{ matrix.pods }}${{ matrix.queryTimeout && '-timeout' || '' }}
+          name: backend-path-${{ matrix.kind }}-${{ matrix.pods }}${{ matrix.queryTimeout && '-timeout' || '' }}${{ matrix.maxOpen && '-maxopen' || '' }}
           path: /tmp/backend-path.json

@@ -330,7 +330,12 @@ module.exports = {
       return null;
     },
 
-    /** The quoting post: read from the Pod when it is local, otherwise fetched, signed as the recipient. */
+    /**
+     * The quoting post: read from the Pod when it is local, otherwise fetched from its server, signed as the
+     * recipient. Never from the recipient's copy of remote data (ldp.remote.get reads it first by default): any
+     * triple stored under that id counts as a copy, and an inbound activity stores the nodes it embeds under the
+     * ids it gives them, so anyone could decide what the quoting post says.
+     */
     async fetchQuotePost(ctx, quotePostUri, recipientUri) {
       if (sameOrigin(quotePostUri, recipientUri)) {
         return ctx.call(
@@ -341,7 +346,7 @@ module.exports = {
       }
       return ctx.call(
         'ldp.remote.get',
-        { resourceUri: quotePostUri, accept: MIME_TYPES.JSON, webId: recipientUri },
+        { resourceUri: quotePostUri, accept: MIME_TYPES.JSON, webId: recipientUri, strategy: 'networkOnly' },
         { meta: { webId: recipientUri, dataset: getDatasetFromUri(recipientUri) } }
       );
     },

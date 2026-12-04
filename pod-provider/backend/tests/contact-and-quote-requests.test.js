@@ -278,6 +278,7 @@ describe("quote requests: the quoted post's author answers, with a stamp anyone 
     followers = [],
     remote = { [QUOTE]: quoting(), [MALLORYS_QUOTE]: quoting(MALLORYS_QUOTE, MALLORY) },
     local = {},
+    cached = {},
     fail = [],
     stamps = new Map()
   } = {}) => {
@@ -308,6 +309,8 @@ describe("quote requests: the quoted post's author answers, with a stamp anyone 
         return params.collectionUri === `${ALICE}/followers` && followers.includes(params.itemUri);
       },
       'ldp.remote.get': params => {
+        // What Alice's Pod stores under a remote id is read first, unless the network is asked for.
+        if (params.strategy !== 'networkOnly' && cached[params.resourceUri]) return cached[params.resourceUri];
         if (failing('fetch') || !remote[params.resourceUri]) {
           throw Object.assign(new Error('Fetch failed'), { code: failing('fetch') ? 503 : 404 });
         }
@@ -449,6 +452,21 @@ describe("quote requests: the quoted post's author answers, with a stamp anyone 
     const elsewhere = await receive(pod(), request(BOB, { instrument: MALLORYS_QUOTE }));
     expect(rejected(elsewhere)).toBe(true);
     expect(lastCtx.called('ldp.remote.get')).toEqual([]);
+  });
+
+  test("the quoting post is read from its server, never from what Alice's Pod stores under its id", async () => {
+    // An inbound activity stores the nodes it embeds under the ids it gives them: Mallory can make Alice's Pod
+    // hold a "copy" of Bob's quote saying anything.
+    const forgedByMallory = { [QUOTE]: quoting(QUOTE, MALLORY, { quote: undefined }) };
+    expect(accepted(await receive(pod({ cached: forgedByMallory }), request()))).toBe(true);
+    expect(lastCtx.called('ldp.remote.get')).toEqual([
+      expect.objectContaining({ resourceUri: QUOTE, webId: ALICE, strategy: 'networkOnly' })
+    ]);
+    // And Bob cannot pass someone else's post on his server off as his own quote through a stored copy.
+    const CAROLS_POST = 'https://remote.example/users/carol/statuses/4';
+    const remote = { [CAROLS_POST]: quoting(CAROLS_POST, 'https://remote.example/users/carol') };
+    const cached = { [CAROLS_POST]: quoting(CAROLS_POST, BOB) };
+    expect(rejected(await receive(pod({ remote, cached }), request(BOB, { instrument: CAROLS_POST })))).toBe(true);
   });
 
   test('a quoting post that does not quote this post gets a Reject', async () => {

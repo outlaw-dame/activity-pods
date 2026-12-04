@@ -142,9 +142,21 @@ module.exports = {
                  ?atSigningKeyRef ?atRotationKeyRef ?status
                  ?repoInitialized ?repoRootCid ?repoRev ?createdAt ?updatedAt
           WHERE {
-            ?binding a apods:AtprotoIdentityBindingIndex ;
-                     apods:updatedAt ?updatedAt ;
-                     apods:canonicalAccountId ?canonicalAccountId .
+            {
+              # Pick the bounded page on the ordering key alone, then join the
+              # optional metadata for those rows only. Joining every optional
+              # for every index entry before ORDER BY ... LIMIT made Fuseki
+              # materialize the whole population on each poll.
+              SELECT ?binding ?canonicalAccountId ?updatedAt
+              WHERE {
+                ?binding a apods:AtprotoIdentityBindingIndex ;
+                         apods:updatedAt ?updatedAt ;
+                         apods:canonicalAccountId ?canonicalAccountId .
+                ${cursorFilter}
+              }
+              ORDER BY ?updatedAt ?canonicalAccountId
+              LIMIT ${limit}
+            }
             OPTIONAL { ?binding apods:webId ?webId . }
             OPTIONAL { ?binding apods:activityPubActorId ?activityPubActorId . }
             OPTIONAL { ?binding apods:activityPubHandle ?activityPubHandle . }
@@ -160,10 +172,8 @@ module.exports = {
             OPTIONAL { ?binding apods:repoRootCid ?repoRootCid . }
             OPTIONAL { ?binding apods:repoRev ?repoRev . }
             OPTIONAL { ?binding apods:createdAt ?createdAt . }
-            ${cursorFilter}
           }
           ORDER BY ?updatedAt ?canonicalAccountId
-          LIMIT ${limit}
         `,
         dataset: 'settings',
         webId: 'system'

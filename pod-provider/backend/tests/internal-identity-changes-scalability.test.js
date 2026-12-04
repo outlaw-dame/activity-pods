@@ -49,6 +49,32 @@ describe('internal identity change feed scalability', () => {
     expect(ctx.call).toHaveBeenCalledTimes(1);
   });
 
+  test('selects the bounded page before joining optional metadata', async () => {
+    const service = createService();
+    let query = '';
+    const ctx = {
+      call: jest.fn(async (_action, params) => {
+        query = params.query;
+        return [];
+      })
+    };
+    await service.selectChangePage(
+      ctx,
+      { version: 2, updatedAt: '2026-08-15T10:00:00.000Z', canonicalAccountId: 'https://example.test/alice' },
+      25
+    );
+
+    // Measured on TDB2 at 300k accounts: joining every OPTIONAL before
+    // ORDER BY ... LIMIT took ~11 s per first page, the subselect ~1 s.
+    const limitAt = query.indexOf('LIMIT 25');
+    const firstOptional = query.indexOf('OPTIONAL');
+    expect(limitAt).toBeGreaterThan(-1);
+    expect(firstOptional).toBeGreaterThan(limitAt);
+    expect(query.indexOf('FILTER(')).toBeLessThan(limitAt);
+    expect(query.match(/LIMIT \d/g)).toHaveLength(1);
+    expect(query.slice(firstOptional)).toContain('ORDER BY ?updatedAt ?canonicalAccountId');
+  });
+
   test('v2 cursor filter is strict and tie-breaks on canonical account id', async () => {
     const service = createService();
     let query = '';

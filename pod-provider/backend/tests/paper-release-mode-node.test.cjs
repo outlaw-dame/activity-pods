@@ -425,7 +425,7 @@ test('isolated helper config pins database TLS and claim keys, rejects scope dri
       postgresCaPem: ca
     });
     const configs = {
-      coordinator: { ...base('paper_account_worker_login'), providerMacKey: mac(),
+      coordinator: { ...base('paper_account_hosted_coordinator_login'), providerMacKey: mac(),
         issuerMacKey: mac(), claimIssuerPublicKeyPem: publicPem },
       issuer: { ...base('paper_account_issuer_login'), issuerMacKey: mac(), claimSigningPrivateKeyPem: privatePem },
       'dataset-admin': { ...base('paper_dataset_admin_login'), claimIssuerPublicKeyPem: publicPem,

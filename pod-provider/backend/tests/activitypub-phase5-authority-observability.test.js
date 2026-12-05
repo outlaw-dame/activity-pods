@@ -3,7 +3,7 @@
 const {
   describePhase5RemoteAuthority,
   resolvePhase5RemoteAuthority
-} = require('../lib/activitypub-phase5-authority');
+} = require('../lib/activitypub-phase5-authority.mts');
 
 describe('APDM Phase 5 remote-delivery authority observability', () => {
   test('native rollback keeps the established resolver contract and derives native diagnostics separately', () => {

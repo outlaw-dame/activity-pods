@@ -7,7 +7,7 @@ const { beforeSaiMutation } = require('../utils/atproto-sai-native-fence');
 // on a person's Pod collections/files. These rights are enforced by the
 // provider's collective identity service only.
 const { isGroupRight } = require('../utils/collective-special-rights');
-const { scopesFromSpecialRights } = require('../../lib/app-block-permissions');
+const { scopesFromSpecialRights } = require('../../lib/app-block-permissions.mts');
 
 /**
  * Capability-only special rights (group rights, and apods:WriteBlocks / apods:WriteMutes) are enforced by their own

@@ -16,8 +16,8 @@ jest.mock('@semapps/ldp', () => ({
 const contactRequests = require('../services/contacts/request');
 const quoteAuthorization = require('../services/quote-authorization.service');
 const quoteAuthorizationStamps = require('../services/quote-authorization-stamps.service');
-const { QUOTE_AUTHORIZATION_CONTEXT } = require('../lib/quote-authorization');
-const { ENV } = require('../lib/actor-binding');
+const { QUOTE_AUTHORIZATION_CONTEXT } = require('../lib/quote-authorization.mts');
+const { ENV } = require('../lib/actor-binding.mts');
 
 const BASE = 'https://pod.example/';
 const ALICE = `${BASE}alice`; // local user

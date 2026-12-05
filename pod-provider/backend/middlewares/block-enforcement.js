@@ -43,7 +43,7 @@ const {
   sameUri,
   splitRecipients,
   SERVICE
-} = require('../lib/block-enforcement');
+} = require('../lib/block-enforcement.mts');
 
 const INBOX_POST = 'activitypub.inbox.post';
 const INBOUND_BATCH = 'apdm.inbound-batch.deliver';

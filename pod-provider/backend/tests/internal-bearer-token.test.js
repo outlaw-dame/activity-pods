@@ -8,7 +8,7 @@ const {
   internalTokenMatches,
   isRetiredInternalToken,
   readInternalToken
-} = require('../lib/internal-bearer-token');
+} = require('../lib/internal-bearer-token.mts');
 
 const TOKEN_VARS = ['ACTIVITYPODS_TOKEN', 'INTERNAL_API_TOKEN', 'SIDECAR_TOKEN'];
 function freshToken() {

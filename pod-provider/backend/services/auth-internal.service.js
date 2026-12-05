@@ -1,5 +1,5 @@
 const { Errors } = require('moleculer');
-const { internalTokenMatches } = require('../lib/internal-bearer-token');
+const { internalTokenMatches } = require('../lib/internal-bearer-token.mts');
 
 const { MoleculerError } = Errors;
 

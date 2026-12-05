@@ -1,5 +1,3 @@
-'use strict';
-
 /**
  * Who an activity may speak for, on this Pod provider.
  *
@@ -25,7 +23,9 @@
  * On by default. Off switch, for all of the checks of lib/actor-binding: POD_ACTOR_BINDING_CHECK=false (read on
  * every call).
  */
-const ENV = 'POD_ACTOR_BINDING_CHECK';
+type JsonRecord = Record<string, unknown>;
+
+export const ENV = 'POD_ACTOR_BINDING_CHECK';
 const AS = 'https://www.w3.org/ns/activitystreams#';
 const ACTOR_KEYS = ['actor', 'as:actor', `${AS}actor`];
 const ATTRIBUTED_TO_KEYS = ['attributedTo', 'as:attributedTo', `${AS}attributedTo`];
@@ -34,20 +34,20 @@ const OBJECT_BEARING_TYPES = ['Create', 'Update'];
 // Characters that may not appear in an IRI written between <> in SPARQL.
 const UNSAFE_IRI_CHARACTERS = /[\s<>"{}|\\^`]/u;
 
-function isEnabled(env = process.env) {
+export function isEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   return env[ENV] !== 'false';
 }
 
-function isObject(value) {
+export function isObject(value: unknown): value is JsonRecord {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
 
-function listOf(value) {
+export function listOf(value: unknown): unknown[] {
   if (value === undefined || value === null) return [];
   return Array.isArray(value) ? value : [value];
 }
 
-function idOf(value) {
+export function idOf(value: unknown): string | null {
   if (typeof value === 'string') return value.length > 0 ? value : null;
   if (isObject(value)) {
     if (typeof value.id === 'string' && value.id.length > 0) return value.id;
@@ -56,20 +56,20 @@ function idOf(value) {
   return null;
 }
 
-function typesOf(value) {
+export function typesOf(value: unknown): string[] {
   if (!isObject(value)) return [];
   return listOf(value.type || value['@type'])
-    .filter(type => typeof type === 'string')
+    .filter((type): type is string => typeof type === 'string')
     .map(type => (type.startsWith(AS) ? type.slice(AS.length) : type.replace(/^as:/u, '')));
 }
 
 /** Every value given under any of `keys` (compact, prefixed or expanded form of one property). */
-function valuesOf(resource, keys) {
+function valuesOf(resource: unknown, keys: readonly string[]): unknown[] {
   if (!isObject(resource)) return [];
   return keys.flatMap(key => listOf(resource[key]));
 }
 
-function parseHttpUri(value) {
+export function parseHttpUri(value: unknown): URL | null {
   if (typeof value !== 'string' || value.length === 0) return null;
   try {
     const url = new URL(value);
@@ -82,19 +82,19 @@ function parseHttpUri(value) {
 }
 
 /** Same IRI, as given or once WHATWG-normalised (lower-case host, default port dropped...). Never a prefix. */
-function sameIri(a, b) {
+export function sameIri(a: unknown, b: unknown): boolean {
   if (typeof a !== 'string' || typeof b !== 'string' || !a || !b) return false;
   if (a === b) return true;
   const ua = parseHttpUri(a);
   const ub = parseHttpUri(b);
-  return Boolean(ua && ub) && ua.href === ub.href;
+  return Boolean(ua && ub) && ua!.href === ub!.href;
 }
 
 /** Same scheme, host and port. */
-function sameOrigin(a, b) {
+export function sameOrigin(a: unknown, b: unknown): boolean {
   const ua = parseHttpUri(a);
   const ub = parseHttpUri(b);
-  return Boolean(ua && ub) && ua.origin === ub.origin;
+  return Boolean(ua && ub) && ua!.origin === ub!.origin;
 }
 
 /**
@@ -102,7 +102,7 @@ function sameOrigin(a, b) {
  * it (a Pod's resources live under `<base>/<username>/`, its actor being `<base>/<username>`). Dot segments
  * (also percent-encoded ones) are resolved by URL first, so `../` cannot climb out of the Pod.
  */
-function isOnActorPod(uri, actorUri) {
+export function isOnActorPod(uri: unknown, actorUri: unknown): boolean {
   const target = parseHttpUri(uri);
   const actor = parseHttpUri(actorUri);
   if (!target || !actor || target.origin !== actor.origin) return false;
@@ -112,17 +112,17 @@ function isOnActorPod(uri, actorUri) {
 }
 
 /** True when `value` (an IRI, an object with an id, or a list of them) names `uri` and nothing else. */
-function namesOnly(value, uri) {
+export function namesOnly(value: unknown, uri: unknown): boolean {
   const list = listOf(value);
   return list.length > 0 && list.every(item => sameIri(idOf(item), uri));
 }
 
 /** True when `value` names `uri`, among others or not. */
-function names(value, uri) {
+export function names(value: unknown, uri: unknown): boolean {
   return listOf(value).some(item => sameIri(idOf(item), uri));
 }
 
-function firstWrongParty(values, ownerUri) {
+function firstWrongParty(values: unknown[], ownerUri: unknown): unknown {
   return values.find(value => !sameIri(idOf(value), ownerUri));
 }
 
@@ -131,7 +131,7 @@ function firstWrongParty(values, ownerUri) {
  * collectionUri), or null when it may. A missing actor or attributedTo is not a reason: SemApps fills in the
  * actor with the outbox owner, as before.
  */
-function outboxRefusalReason(activity, ownerUri) {
+export function outboxRefusalReason(activity: unknown, ownerUri: unknown): string | null {
   if (!isObject(activity) || !ownerUri) return null;
 
   if (firstWrongParty(valuesOf(activity, ACTOR_KEYS), ownerUri) !== undefined) {
@@ -165,35 +165,35 @@ const EXPANDED_ATTRIBUTED_TO = `${AS}attributedTo`;
 const EXPANDED_OBJECT = `${AS}object`;
 
 /** The top-level nodes of an expanded JSON-LD document. */
-function expandedNodes(expanded) {
+function expandedNodes(expanded: unknown): JsonRecord[] {
   return listOf(expanded).filter(isObject);
 }
 
-function expandedTypesOf(node) {
+function expandedTypesOf(node: JsonRecord): string[] {
   return listOf(node['@type'])
-    .filter(type => typeof type === 'string')
+    .filter((type): type is string => typeof type === 'string')
     .map(type => (type.startsWith(AS) ? type.slice(AS.length) : type));
 }
 
 /** The first value (a node reference, a node, or a literal) that is not exactly `ownerUri`, if any. */
-function firstWrongExpandedParty(values, ownerUri) {
+function firstWrongExpandedParty(values: unknown[], ownerUri: unknown): unknown {
   return values.find(value => !isObject(value) || !sameIri(value['@id'], ownerUri));
 }
 
 /** The values of every property that says who wrote a node: its actor and its attributedTo. */
-function expandedPartiesOf(node) {
+function expandedPartiesOf(node: JsonRecord): unknown[] {
   return [...listOf(node[EXPANDED_ACTOR]), ...listOf(node[EXPANDED_ATTRIBUTED_TO])];
 }
 
 /** The objects a node carries in full (not a bare reference by id). */
-function expandedObjectNodesOf(node) {
+function expandedObjectNodesOf(node: JsonRecord): JsonRecord[] {
   return listOf(node[EXPANDED_OBJECT]).filter(
-    object => isObject(object) && Object.keys(object).some(key => key !== '@id')
+    (object): object is JsonRecord => isObject(object) && Object.keys(object).some(key => key !== '@id')
   );
 }
 
 /** outboxRefusalReason, on jsonld.expand's output of the outbox params (with their own @context). */
-function expandedOutboxRefusalReason(expanded, ownerUri) {
+export function expandedOutboxRefusalReason(expanded: unknown, ownerUri: unknown): string | null {
   if (!ownerUri) return null;
   for (const node of expandedNodes(expanded)) {
     if (firstWrongExpandedParty(listOf(node[EXPANDED_ACTOR]), ownerUri) !== undefined) {
@@ -214,7 +214,7 @@ function expandedOutboxRefusalReason(expanded, ownerUri) {
 }
 
 /** claimsAuthorship, on jsonld.expand's output. */
-function expandedClaimsAuthorship(expanded) {
+export function expandedClaimsAuthorship(expanded: unknown): boolean {
   return expandedNodes(expanded).some(
     node =>
       expandedPartiesOf(node).length > 0 ||
@@ -223,7 +223,7 @@ function expandedClaimsAuthorship(expanded) {
 }
 
 /** True when the outbox params name an actor or an author at all (when not, nothing needs to be looked up). */
-function claimsAuthorship(activity) {
+export function claimsAuthorship(activity: unknown): boolean {
   if (!isObject(activity)) return false;
   if (valuesOf(activity, ACTOR_KEYS).length > 0 || valuesOf(activity, ATTRIBUTED_TO_KEYS).length > 0) return true;
   return valuesOf(activity, OBJECT_KEYS).some(
@@ -232,7 +232,7 @@ function claimsAuthorship(activity) {
 }
 
 /** True for an id SemApps does not store (inbox.post and local delivery skip ids with a fragment). */
-function isTransientId(activityId) {
+export function isTransientId(activityId: unknown): boolean {
   return typeof activityId === 'string' && activityId.includes('#');
 }
 
@@ -241,7 +241,11 @@ function isTransientId(activityId) {
  * `localOrigin` is this server's origin (the recipient's inbox): a sender on it is one of this server's Pods,
  * and may only use ids of its own Pod.
  */
-function inboundIdRefusalReason(activityId, senderUri, { localOrigin } = {}) {
+export function inboundIdRefusalReason(
+  activityId: unknown,
+  senderUri: unknown,
+  { localOrigin }: { localOrigin?: unknown } = {}
+): string | null {
   if (activityId === null || activityId === undefined) return null;
   if (typeof activityId !== 'string' || activityId.length === 0) return 'the activity id is not an IRI';
   if (isTransientId(activityId)) return null;
@@ -254,12 +258,12 @@ function inboundIdRefusalReason(activityId, senderUri, { localOrigin } = {}) {
 }
 
 /** True when `iri` can be written between <> in a SPARQL query. */
-function isSparqlSafeIri(iri) {
-  return Boolean(parseHttpUri(iri)) && !UNSAFE_IRI_CHARACTERS.test(iri);
+export function isSparqlSafeIri(iri: unknown): boolean {
+  return Boolean(parseHttpUri(iri)) && !UNSAFE_IRI_CHARACTERS.test(iri as string);
 }
 
 /** SPARQL: the actor or author of whatever is stored under `resourceUri`, one row per triple's subject match. */
-function storedOwnersQuery(resourceUri) {
+export function storedOwnersQuery(resourceUri: unknown): string {
   if (!isSparqlSafeIri(resourceUri)) throw new Error('unsafe IRI');
   return `
     PREFIX as: <${AS}>
@@ -277,25 +281,25 @@ function storedOwnersQuery(resourceUri) {
  * null when it may. `rows` are the results of storedOwnersQuery: none when nothing is stored; a redelivery of
  * the sender's own activity names the sender only.
  */
-function storedResourceRefusalReason(rows, senderUri) {
-  const list = listOf(rows);
+export function storedResourceRefusalReason(rows: unknown, senderUri: unknown): string | null {
+  const list = listOf(rows) as ({ owner?: { value?: unknown } | null } | null | undefined)[];
   if (list.length === 0) return null;
   const owners = list
     .map(row => row && row.owner && row.owner.value)
-    .filter(value => typeof value === 'string' && value.length > 0);
+    .filter((value): value is string => typeof value === 'string' && value.length > 0);
   if (owners.length === 0) return 'a resource with no actor is already stored under this id';
   if (owners.every(owner => sameIri(owner, senderUri))) return null;
   return "another actor's resource is already stored under this id";
 }
 
-function parseJsonBody(body) {
+function parseJsonBody(body: unknown): JsonRecord | null {
   if (isObject(body) && !Buffer.isBuffer(body)) return body;
-  let text = null;
+  let text: string | null = null;
   if (typeof body === 'string') text = body;
   else if (Buffer.isBuffer(body)) text = body.toString('utf8');
   if (!text) return null;
   try {
-    const parsed = JSON.parse(text);
+    const parsed: unknown = JSON.parse(text);
     return isObject(parsed) ? parsed : null;
   } catch {
     return null;
@@ -307,7 +311,7 @@ function parseJsonBody(body) {
  * object (or no body) names no one. An activity is only signed for its own actor, for the author of what it
  * creates, and, when its id was minted on this server, for the owner of the Pod that minted it.
  */
-function signedBodyRefusalReason(body, actorUri) {
+export function signedBodyRefusalReason(body: unknown, actorUri: unknown): string | null {
   const activity = parseJsonBody(body);
   if (!activity) return null;
   if (!parseHttpUri(actorUri)) return 'the signing actor is not an http(s) IRI';
@@ -321,28 +325,3 @@ function signedBodyRefusalReason(body, actorUri) {
   }
   return null;
 }
-
-module.exports = {
-  ENV,
-  isEnabled,
-  idOf,
-  listOf,
-  isObject,
-  typesOf,
-  parseHttpUri,
-  sameIri,
-  sameOrigin,
-  isOnActorPod,
-  names,
-  namesOnly,
-  outboxRefusalReason,
-  claimsAuthorship,
-  expandedOutboxRefusalReason,
-  expandedClaimsAuthorship,
-  isTransientId,
-  inboundIdRefusalReason,
-  isSparqlSafeIri,
-  storedOwnersQuery,
-  storedResourceRefusalReason,
-  signedBodyRefusalReason
-};

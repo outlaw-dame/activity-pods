@@ -19,7 +19,7 @@ const SideEffectsService =
   require('@semapps/activitypub/dist/services/activitypub/subservices/side-effects.js').default;
 const matchActivity = require('@semapps/activitypub/dist/utils/matchActivity.js').default;
 const UndoOwnershipMiddleware = require('../middlewares/undo-ownership');
-const { ENV, refusalReason } = require('../lib/undo-ownership');
+const { ENV, refusalReason } = require('../lib/undo-ownership.mts');
 
 const BASE = 'https://pod.example/';
 const ALICE = `${BASE}alice`; // local Pod user

@@ -27,6 +27,7 @@ declare module 'node-fetch' {
     signal?: AbortSignal;
     follow?: number;
     timeout?: number;
+    size?: number;
     agent?: HttpAgent | HttpsAgent | ((parsedUrl: URL) => HttpAgent | HttpsAgent);
   }
 

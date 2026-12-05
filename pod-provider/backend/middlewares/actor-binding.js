@@ -3,7 +3,7 @@
 /**
  * ActorBindingMiddleware
  *
- * Binds what an activity says about who sent it to who actually sent it (see lib/actor-binding.js):
+ * Binds what an activity says about who sent it to who actually sent it (see lib/actor-binding.mts):
  *
  *  - activitypub.outbox.post: an activity whose `actor`, or an object whose `attributedTo`, is anyone but the
  *    owner of the outbox it is posted to is refused with 403, before SemApps stores it, runs its side effects as
@@ -49,7 +49,7 @@ const {
   storedOwnersQuery,
   storedResourceRefusalReason,
   signedBodyRefusalReason
-} = require('../lib/actor-binding');
+} = require('../lib/actor-binding.mts');
 
 const OUTBOX_POST = 'activitypub.outbox.post';
 const INBOX_POST = 'activitypub.inbox.post';

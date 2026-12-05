@@ -33,15 +33,15 @@ const ActorBindingMiddleware = require('./middlewares/actor-binding');
 const BlockEnforcementMiddleware = require('./middlewares/block-enforcement');
 const { createPhase8Tier1Instrumentation } = require('./lib/apdm-phase8-tier1-instrumentation');
 const { createPhase11QueryAttribution } = require('./lib/apdm-phase11-query-attribution');
-const { createFanoutCallPathProfile } = require('./lib/apdm-fanout-call-path-profile');
+const { createFanoutCallPathProfile } = require('./lib/apdm-fanout-call-path-profile.mts');
 const {
   IndexedRedisCacher,
   CACHE_METADATA_KEY,
   INDEXED_CACHE_KIND,
   INDEXED_PREFIX_SUFFIX
-} = require('./lib/indexed-redis-cacher');
+} = require('./lib/indexed-redis-cacher.mts');
 const CONFIG = require('./config/config');
-const { assertUsableInternalTokens } = require('./lib/internal-bearer-token');
+const { assertUsableInternalTokens } = require('./lib/internal-bearer-token.mts');
 
 // Every node refuses to start while any internal token variable holds a value
 // that was once published in this repository (see
@@ -61,7 +61,7 @@ function createPodCellMiddlewares() {
     ttl: 2592000,
     redis: CONFIG.REDIS_CACHE_URL
   };
-  // Indexed prefix cleans instead of whole-keyspace SCAN (lib/indexed-redis-cacher.js). Default ON;
+  // Indexed prefix cleans instead of whole-keyspace SCAN (lib/indexed-redis-cacher.mts). Default ON;
   // SEMAPPS_INDEXED_CACHE_CLEAN=false switches to the upstream SCAN cleans on the upstream 'action-' keys
   // ('scan' mode). The indexed cacher uses its own key prefix, pauses caching while any node does not
   // advertise the indexed cache (actionCacheKind below), applies every clean to the upstream namespace

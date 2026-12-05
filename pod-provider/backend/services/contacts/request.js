@@ -26,7 +26,7 @@ const {
   inboundIdRefusalReason,
   names,
   namesOnly
-} = require('../../lib/actor-binding');
+} = require('../../lib/actor-binding.mts');
 
 /** @type {import('moleculer').ServiceSchema} */
 module.exports = {

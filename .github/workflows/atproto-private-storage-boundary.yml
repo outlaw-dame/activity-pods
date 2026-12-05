@@ -34,4 +34,13 @@ jobs:
           node --check pod-provider/backend/scripts/proof-private-compose-boundary.js
           node pod-provider/backend/scripts/proof-private-compose-boundary.js \
             /tmp/paper-private-compose.json
+          # The store-neutral name alone works too, and with neither name Compose refuses to start Fuseki
+          env -u SEMAPPS_JENA_PASSWORD SEMAPPS_TRIPLESTORE_PASSWORD=ci-disposable-new-name-never-use-in-production \
+            docker compose --profile admin -f pod-provider/docker-compose.yml config --format json > /tmp/paper-private-compose.json
+          env -u SEMAPPS_JENA_PASSWORD SEMAPPS_TRIPLESTORE_PASSWORD=ci-disposable-new-name-never-use-in-production \
+            node pod-provider/backend/scripts/proof-private-compose-boundary.js /tmp/paper-private-compose.json
+          if env -u SEMAPPS_JENA_PASSWORD docker compose --profile admin -f pod-provider/docker-compose.yml \
+            config --format json > /dev/null 2>&1; then
+            echo 'Compose rendered without a Fuseki admin password'; exit 1
+          fi
           rm -f /tmp/paper-private-compose.json

@@ -34,7 +34,7 @@ describe('compose port exposure', () => {
     // fuseki-server, optionally with Jetty settings (fuseki-runtime-contract.test.js pins those).
     expect(fuseki).toContain("command: ['/jena-fuseki/fuseki-server'");
     expect(fuseki).toContain('./docker/fuseki/hardened-entrypoint.sh:/opt/apods/hardened-entrypoint.sh:ro');
-    expect(fuseki).toMatch(/ADMIN_PASSWORD: \$\{SEMAPPS_JENA_PASSWORD:\?/);
+    expect(fuseki).toMatch(/ADMIN_PASSWORD: \$\{SEMAPPS_TRIPLESTORE_PASSWORD:-\$\{SEMAPPS_JENA_PASSWORD:\?/);
     expect(fuseki).toContain("'127.0.0.1:3030:3030'");
   });
 });

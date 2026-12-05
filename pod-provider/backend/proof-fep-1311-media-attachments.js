@@ -274,7 +274,7 @@ ok('Video multi-version url array → same reference (valid FEP-1311)', () => {
   assert.strictEqual(normalizeMediaAttachment(item), item);
 });
 
-ok('Image preserves digestMultibase + size + focalPoint + blurHash', () => {
+ok('Image preserves digestMultibase + size + focalPoint + blurhash (from blurHash)', () => {
   const item = {
     type: 'Image',
     href: 'https://example.com/cow.jpg',
@@ -292,7 +292,7 @@ ok('Image preserves digestMultibase + size + focalPoint + blurHash', () => {
   assert.equal(result.size, 9045);
   assert.equal(result.digestMultibase, 'zQmaeDPzhNL32WQZnnzB1H6QJWvvFNEHdViDB71yrxyXU1t');
   assert.deepStrictEqual(result.focalPoint, [0.0, 0.5]);
-  assert.equal(result.blurHash, 'LGF5?xYk^6#M@-5c,1J5@[or[Q6.');
+  assert.equal(result.blurhash, 'LGF5?xYk^6#M@-5c,1J5@[or[Q6.');
 });
 
 // ============================================================================

@@ -1,14 +1,13 @@
-'use strict';
-const crypto=require('node:crypto');
+import crypto from 'node:crypto';
 
 // All mutating operations execute atomically in Redis 8.2. Key names are
 // supplied through KEYS, never arbitrary ARGV. No transaction is retried
 // after an unknown acknowledgment. Strings in the Redis record are encrypted
 // by the caller; the current approved OAuth generation remains server-side.
-const FAMILY_MAX_TOKENS=512;
-const REVOKE_TTL_EXTRA_SECONDS=7200;
-const ID=/^[A-Za-z0-9_-]{24}$/u;
-const CONSENT_ID=/^[A-Za-z0-9_-]{32}$/u;
+export const FAMILY_MAX_TOKENS=512;
+export const REVOKE_TTL_EXTRA_SECONDS=7200;
+export const ID=/^[A-Za-z0-9_-]{24}$/u;
+export const CONSENT_ID=/^[A-Za-z0-9_-]{32}$/u;
 
 const VERIFY_CONSENT=[
   "local raw=redis.call('GET',KEYS[5])",
@@ -19,7 +18,7 @@ const VERIFY_CONSENT=[
   "   g.clientId~=ARGV[6] or g.scope~=ARGV[7] then return -3 end"
 ].join('\n');
 
-const ISSUE_REFRESH=[
+export const ISSUE_REFRESH=[
   "if redis.call('EXISTS',KEYS[4])~=0 then return -2 end",
   VERIFY_CONSENT,
   "if redis.call('EXISTS',KEYS[1],KEYS[2])~=0 then return -4 end",
@@ -36,7 +35,7 @@ const ISSUE_REFRESH=[
 // current OAuth consent. ARGV: exact old ciphertext, consumed ciphertext,
 // successor ciphertext, successor token ID, TTL, marker TTL, grant ID,
 // owner WebID, client ID, scope, family item cap.
-const ROTATE_REFRESH=[
+export const ROTATE_REFRESH=[
   "if redis.call('EXISTS',KEYS[5])~=0 then return -2 end",
   "local current=redis.call('GET',KEYS[1])",
   "if not current then return -1 end",
@@ -65,15 +64,10 @@ const ROTATE_REFRESH=[
   "return 1"
 ].join('\n');
 
-function consentKey(prefix,owner,clientId){
+export function consentKey(prefix: string,owner: unknown,clientId: unknown): string {
   // URL components may contain colon delimiters. Hash the exact tuple to
   // prevent app/owner aliasing and avoid exposing WebIDs in Redis key lists.
   return prefix+':v2:'+crypto.createHash('sha256')
     .update('paper:oauth-consent-key:v2\0')
     .update(JSON.stringify([owner,clientId])).digest('hex');
 }
-module.exports={
-  ISSUE_REFRESH,ROTATE_REFRESH,
-  FAMILY_MAX_TOKENS,REVOKE_TTL_EXTRA_SECONDS,
-  ID,CONSENT_ID,consentKey
-};

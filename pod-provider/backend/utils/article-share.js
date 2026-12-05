@@ -1,7 +1,7 @@
 'use strict';
 
 const sanitizeHtml = require('sanitize-html');
-const { getAttributionDomains, isAuthorizedAttributionDomain } = require('./author-attribution');
+const { getAttributionDomains, isAuthorizedAttributionDomain } = require('./author-attribution.mts');
 const { sanitizeLongFormContent } = require('./long-form-text');
 
 const SUMMARY_ALLOWED_TAGS = [

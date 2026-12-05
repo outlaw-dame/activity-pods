@@ -11,7 +11,7 @@ const {
   BINDING_PROPERTY,
   readBindingSecret,
   signDeliveryBinding
-} = require('../utils/media-delivery-binding');
+} = require('../utils/media-delivery-binding.mts');
 
 const JSON_LD = 'application/ld+json';
 const AS = 'https://www.w3.org/ns/activitystreams#';
@@ -552,7 +552,7 @@ module.exports = {
         next['apods:mediaPipelineVisibility'] = incomingVisibility;
         // The pod redirects readers to this URL only while this pod-signed
         // binding matches it: the file's own properties are writable by its
-        // owner through LDP (utils/media-delivery-binding.js).
+        // owner through LDP (utils/media-delivery-binding.mts).
         for (const key of BINDING_KEYS) delete next[key];
         const binding = signDeliveryBinding(existing?.id || existing?.['@id'], preferredUrl, readBindingSecret());
         if (binding) next[BINDING_PROPERTY] = binding;

@@ -2,7 +2,7 @@
 
 const { MIME_TYPES } = require('@semapps/mime-types');
 const CONFIG = require('../config/config');
-const { retryWithBackoff } = require('../utils/backoff');
+const { retryWithBackoff } = require('../utils/backoff.mts');
 const {
   buildArticleShareUrl,
   hasArticleType,

@@ -1,5 +1,3 @@
-'use strict';
-
 /**
  * Age-based retention for Bull 3 queues.
  *
@@ -21,31 +19,76 @@
  * fakes) falls back to Queue#clean.
  */
 
-const DEFAULT_INTERVAL_MS = 10 * 60 * 1000;
-const DEFAULT_LIMIT = 1000;
-const DEFAULT_MAX_BATCHES = 20;
+export const DEFAULT_INTERVAL_MS = 10 * 60 * 1000;
+export const DEFAULT_LIMIT = 1000;
+export const DEFAULT_MAX_BATCHES = 20;
 
-function assertPositiveInteger(value, name) {
-  if (!Number.isSafeInteger(value) || value <= 0) {
+type FinishedStatus = 'completed' | 'failed';
+
+interface RetentionRedisClient {
+  zrangebyscore(key: string, min: string, max: number, limitWord: 'LIMIT', offset: number, count: number): Promise<unknown>;
+  zrem(key: string, member: unknown): Promise<unknown>;
+}
+
+/** The parts of a Bull 3 queue this module uses. */
+export interface RetentionQueue {
+  name?: string;
+  client?: Partial<RetentionRedisClient> | null;
+  toKey?: (status: FinishedStatus) => string;
+  getJob(id: unknown): Promise<{ remove(): Promise<unknown> } | null | undefined>;
+  clean(grace: number, status: FinishedStatus, limit: number): Promise<unknown>;
+}
+
+/** A queue with its Redis client, which is cleaned without Queue#clean. */
+type RedisRetentionQueue = RetentionQueue & {
+  client: RetentionRedisClient;
+  toKey(status: FinishedStatus): string;
+};
+
+export interface RetentionLogger {
+  warn(message: string, meta?: Record<string, unknown>): void;
+}
+
+interface TimerHandle {
+  unref?: () => unknown;
+}
+
+export interface BullAgeRetentionOptions {
+  /** Returns the Bull queue (lazy, so a service can pass `() => this.getQueue(name)`). */
+  getQueue: () => RetentionQueue;
+  /** Keep completed jobs at least this long. */
+  completedGraceMs: number;
+  /** Keep failed jobs at least this long. */
+  failedGraceMs: number;
+  /** How often to clean. */
+  intervalMs?: number;
+  /** Max jobs removed per status per batch. */
+  limit?: number;
+  /** Max batches per status per pass. */
+  maxBatches?: number;
+  /** For tests. */
+  now?: () => number;
+  logger?: RetentionLogger | null;
+  /** For tests. */
+  setIntervalImpl?: (callback: () => void, ms: number) => unknown;
+  /** For tests. */
+  clearIntervalImpl?: (handle: never) => void;
+}
+
+export type RetentionPassResult = { skipped: true } | Record<FinishedStatus, number>;
+
+export interface BullAgeRetention {
+  runOnce(): Promise<RetentionPassResult>;
+  stop(): void;
+}
+
+function assertPositiveInteger(value: unknown, name: string): void {
+  if (!Number.isSafeInteger(value) || (value as number) <= 0) {
     throw new TypeError(`${name} must be a positive safe integer`);
   }
 }
 
-/**
- * @param {object} options
- * @param {() => object} options.getQueue returns the Bull queue (lazy, so a
- *   service can pass `() => this.getQueue(name)`)
- * @param {number} options.completedGraceMs keep completed jobs at least this long
- * @param {number} options.failedGraceMs keep failed jobs at least this long
- * @param {number} [options.intervalMs] how often to clean
- * @param {number} [options.limit] max jobs removed per status per batch
- * @param {number} [options.maxBatches] max batches per status per pass
- * @param {() => number} [options.now] for tests
- * @param {object} [options.logger]
- * @param {Function} [options.setIntervalImpl] for tests
- * @param {Function} [options.clearIntervalImpl] for tests
- */
-function startBullAgeRetention({
+export function startBullAgeRetention({
   getQueue,
   completedGraceMs,
   failedGraceMs,
@@ -56,7 +99,7 @@ function startBullAgeRetention({
   logger,
   setIntervalImpl = setInterval,
   clearIntervalImpl = clearInterval
-}) {
+}: BullAgeRetentionOptions): BullAgeRetention {
   if (typeof getQueue !== 'function') throw new TypeError('getQueue must be a function');
   assertPositiveInteger(completedGraceMs, 'completedGraceMs');
   assertPositiveInteger(failedGraceMs, 'failedGraceMs');
@@ -64,7 +107,7 @@ function startBullAgeRetention({
   assertPositiveInteger(limit, 'limit');
   assertPositiveInteger(maxBatches, 'maxBatches');
 
-  async function removeFinishedBefore(queue, status, cutoff) {
+  async function removeFinishedBefore(queue: RedisRetentionQueue, status: FinishedStatus, cutoff: number): Promise<number> {
     let removed = 0;
     for (let batch = 0; batch < maxBatches; batch += 1) {
       const ids = await queue.client.zrangebyscore(queue.toKey(status), '-inf', cutoff, 'LIMIT', 0, limit);
@@ -83,26 +126,30 @@ function startBullAgeRetention({
   let running = false;
   let stopped = false;
 
-  async function runOnce() {
+  async function runOnce(): Promise<RetentionPassResult> {
     if (running || stopped) return { skipped: true };
     running = true;
-    const removed = { completed: 0, failed: 0 };
+    const removed: Record<FinishedStatus, number> = { completed: 0, failed: 0 };
     try {
       const queue = getQueue();
       for (const [status, grace] of [
         ['completed', completedGraceMs],
         ['failed', failedGraceMs]
-      ]) {
+      ] as const) {
         try {
           if (queue.client && typeof queue.client.zrangebyscore === 'function' && typeof queue.toKey === 'function') {
-            removed[status] = await removeFinishedBefore(queue, status, now() - grace);
+            removed[status] = await removeFinishedBefore(queue as RedisRetentionQueue, status, now() - grace);
           } else {
             const jobs = await queue.clean(grace, status, limit);
             removed[status] = Array.isArray(jobs) ? jobs.length : 0;
           }
         } catch (error) {
           if (logger)
-            logger.warn('Bull age retention pass failed', { queue: queue.name, status, error: error.message });
+            logger.warn('Bull age retention pass failed', {
+              queue: queue.name,
+              status,
+              error: (error as Error).message
+            });
         }
       }
       return removed;
@@ -112,19 +159,17 @@ function startBullAgeRetention({
   }
 
   const timer = setIntervalImpl(() => {
-    runOnce().catch(error => {
-      if (logger) logger.warn('Bull age retention pass failed', { error: error.message });
+    runOnce().catch((error: unknown) => {
+      if (logger) logger.warn('Bull age retention pass failed', { error: (error as Error).message });
     });
-  }, intervalMs);
+  }, intervalMs) as TimerHandle | null | undefined;
   if (timer && typeof timer.unref === 'function') timer.unref();
 
   return {
     runOnce,
     stop() {
       stopped = true;
-      clearIntervalImpl(timer);
+      clearIntervalImpl(timer as never);
     }
   };
 }
-
-module.exports = { startBullAgeRetention, DEFAULT_INTERVAL_MS, DEFAULT_LIMIT, DEFAULT_MAX_BATCHES };

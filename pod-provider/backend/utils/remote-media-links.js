@@ -21,11 +21,11 @@
  *   MEDIA_PIPELINE_TOKEN         bearer for the pipeline's internal API
  *   MEDIA_PUBLIC_ORIGINS         comma-separated origins of our own media (CDN); the
  *                                pipeline's public/private base settings, when set
- *                                here, count too (utils/media-delivery-binding.js)
+ *                                here, count too (utils/media-delivery-binding.mts)
  *   POD_REMOTE_MEDIA_PROXY       "false" turns the rewrite off
  */
 
-const { readMediaOrigins } = require('./media-delivery-binding');
+const { readMediaOrigins } = require('./media-delivery-binding.mts');
 
 const DEFAULT_CACHE_SIZE = 10000;
 

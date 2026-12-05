@@ -5,7 +5,7 @@ const fetch = require('node-fetch');
 const { isIP } = require('node:net');
 const { guardedWebAgent, isPrivateIp, requestDeadline } = require('./oauth-http');
 const { cleanText, decodeHtmlEntities } = require('./text-sanitize');
-const { getAttributionDomains, isAuthorizedAttributionDomain } = require('./author-attribution');
+const { getAttributionDomains, isAuthorizedAttributionDomain } = require('./author-attribution.mts');
 const { linkSafety } = require('./link-safety');
 
 const USER_AGENT = 'ActivityPods/1.0 (+https://activitypods.org; +bot)';

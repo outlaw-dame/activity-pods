@@ -2,11 +2,17 @@
 // See https://github.com/kerimdzhanov/dotenv-flow for more details
 // A disposable role-isolated Pod process receives its complete environment
 // from its launcher. Loading .env.test here would import the Jena admin login.
+// Names set by the environment itself, before the .env* files add theirs (see utils/triplestore-config.js)
+const EXPLICIT_ENV = new Set(Object.keys(process.env));
 if (!(process.env.NODE_ENV === 'test' && process.env.PAPER_LOCAL_POD_DATA_PASSWORD !== undefined)) {
   require('dotenv-flow').config();
 }
 
 const { parseAutomaticReconciliationLookbackMs } = require('../utils/activitypub-delivery-reconciliation-policy');
+
+const { resolveTriplestoreSettings } = require('../utils/triplestore-config');
+
+const TRIPLESTORE = resolveTriplestoreSettings(process.env, { explicit: EXPLICIT_ENV });
 
 module.exports = {
   INSTANCE_NAME: process.env.SEMAPPS_INSTANCE_NAME,
@@ -27,9 +33,11 @@ module.exports = {
   ENABLE_GROUPS: process.env.SEMAPPS_ENABLE_GROUPS === 'true',
   MAPBOX_ACCESS_TOKEN: process.env.SEMAPPS_MAPBOX_ACCESS_TOKEN,
   // Fuseki
-  SPARQL_ENDPOINT: process.env.SEMAPPS_SPARQL_ENDPOINT,
-  JENA_USER: process.env.SEMAPPS_JENA_USER,
-  JENA_PASSWORD: process.env.SEMAPPS_JENA_PASSWORD,
+  // SEMAPPS_TRIPLESTORE_URL / _USER / _PASSWORD, or the older SEMAPPS_SPARQL_ENDPOINT / SEMAPPS_JENA_USER /
+  // SEMAPPS_JENA_PASSWORD (utils/triplestore-config.js)
+  SPARQL_ENDPOINT: TRIPLESTORE.url,
+  JENA_USER: TRIPLESTORE.user,
+  JENA_PASSWORD: TRIPLESTORE.password,
   FUSEKI_BASE: process.env.SEMAPPS_FUSEKI_BASE,
   SKIP_ORPHAN_BLANK_NODE_CLEANUP: process.env.SEMAPPS_SKIP_ORPHAN_BLANK_NODE_CLEANUP === 'true',
   // ActivityPub delivery migration (APDM)

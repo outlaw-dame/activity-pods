@@ -60,7 +60,8 @@ services:
       - '3030'
     environment:
       # At least 16 characters of A-Z a-z 0-9 . _ ~ + / = - (e.g. openssl rand -base64 32).
-      ADMIN_PASSWORD: ${SEMAPPS_JENA_PASSWORD:?Set a unique Fuseki admin password in deployment secrets}
+      # SEMAPPS_TRIPLESTORE_PASSWORD, or its older name SEMAPPS_JENA_PASSWORD (the backend reads the same pair).
+      ADMIN_PASSWORD: ${SEMAPPS_TRIPLESTORE_PASSWORD:-${SEMAPPS_JENA_PASSWORD:?Set a unique Fuseki admin password in deployment secrets}}
       # Preserve the image's documented 1200 MiB default while allowing
       # operators to tune from observed JVM + host page-cache pressure.
       JVM_ARGS: '${FUSEKI_JVM_ARGS:--Xmx1200M}'

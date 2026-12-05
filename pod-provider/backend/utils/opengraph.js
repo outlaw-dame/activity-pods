@@ -115,6 +115,33 @@ const readBodyLimited = async (stream, maxBytes) => {
   return Buffer.concat(chunks, Math.min(totalBytes, maxBytes)).toString('utf8');
 };
 
+/**
+ * GET with redirects followed one hop at a time, each target checked before
+ * it is requested: a public address (the agent checks again at connect) and
+ * not a page Google lists. Returns the final response and its URL, or null.
+ */
+const fetchCheckedHops = async (startUrl, init) => {
+  let current = startUrl;
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
+    if (current.protocol !== 'http:' && current.protocol !== 'https:') return null;
+    if (current.username || current.password) return null;
+    if (!isPreviewTargetAllowed(current)) return null;
+    if (await linkSafety().isListed(current.toString())) return null;
+    const response = await fetch(current.toString(), { ...init, redirect: 'manual' });
+    const location = response.status >= 300 && response.status < 400 ? response.headers.get('location') : null;
+    if (!location) return { response, url: current };
+    // Not read: the agent doesn't pool sockets, so dropping the body frees it.
+    response.body?.on?.('error', () => {});
+    response.body?.destroy?.();
+    try {
+      current = new URL(location, current);
+    } catch {
+      return null;
+    }
+  }
+  return null;
+};
+
 const fetchJsonRecord = async (url, headers) => {
   let parsedUrl;
   try {
@@ -123,13 +150,10 @@ const fetchJsonRecord = async (url, headers) => {
     return null;
   }
 
-  if (!isPreviewTargetAllowed(parsedUrl)) return null;
-  if (await linkSafety().isListed(parsedUrl.toString())) return null;
-
   const deadline = requestDeadline(AUTHOR_ATTRIBUTION_TIMEOUT_MS);
   let response;
   try {
-    response = await fetch(parsedUrl.toString(), {
+    const fetched = await fetchCheckedHops(parsedUrl, {
       method: 'GET',
       ...guardedFetchOptions(AUTHOR_ATTRIBUTION_TIMEOUT_MS),
       signal: deadline.signal,
@@ -138,6 +162,8 @@ const fetchJsonRecord = async (url, headers) => {
         ...headers
       }
     });
+    if (!fetched) return null;
+    response = fetched.response;
 
     if (!response.ok) return null;
 
@@ -417,16 +443,13 @@ const fetchOpenGraph = async url => {
     return null;
   }
 
-  if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') return null;
-  if (parsedUrl.username || parsedUrl.password) return null;
-  if (!isPreviewTargetAllowed(parsedUrl)) return null;
-  // No card for (and no fetch of) a page Google lists as malware or phishing.
-  if (await linkSafety().isListed(parsedUrl.toString())) return null;
-
+  // No card for (and no fetch of) a page Google lists as malware or phishing,
+  // whether linked or reached by a redirect: each hop is checked first.
   const deadline = requestDeadline(TIMEOUT_MS);
   let response;
+  let pageUrl;
   try {
-    response = await fetch(parsedUrl.toString(), {
+    const fetched = await fetchCheckedHops(parsedUrl, {
       method: 'GET',
       ...guardedFetchOptions(TIMEOUT_MS),
       signal: deadline.signal,
@@ -435,6 +458,8 @@ const fetchOpenGraph = async url => {
         Accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.5'
       }
     });
+    if (!fetched) return null;
+    ({ response, url: pageUrl } = fetched);
 
     if (!response.ok) return null;
 
@@ -444,14 +469,6 @@ const fetchOpenGraph = async url => {
     }
 
     const html = await readBodyLimited(response.body, MAX_READ_BYTES);
-    let pageUrl = parsedUrl;
-    try {
-      pageUrl = new URL(response.url || parsedUrl.toString());
-    } catch {
-      // keep the requested URL
-    }
-    // A redirect to another page must pass the same check as the link itself.
-    if (pageUrl.toString() !== parsedUrl.toString() && (await linkSafety().isListed(pageUrl.toString()))) return null;
     return parseOpenGraph(pageUrl, html);
   } catch {
     return null;

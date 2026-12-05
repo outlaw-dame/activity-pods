@@ -71,6 +71,56 @@ test('without a token, or switched off, nobody is asked', async () => {
 
 describe('link previews', () => {
   beforeEach(() => jest.resetModules());
+  afterEach(() => {
+    delete process.env.ALLOW_PRIVATE_PREVIEW_FETCHES;
+    jest.dontMock('node-fetch');
+    jest.dontMock('../utils/link-safety');
+  });
+
+  test('a redirect to a listed page is never requested, even mid-chain', async () => {
+    const http = require('http');
+    const requested = [];
+    const server = http.createServer((req, res) => {
+      requested.push(req.url);
+      if (req.url === '/start') {
+        res.writeHead(302, { location: '/listed' });
+        return res.end();
+      }
+      if (req.url === '/listed') {
+        res.writeHead(302, { location: '/clean' });
+        return res.end();
+      }
+      res.writeHead(200, { 'content-type': 'text/html' });
+      return res.end('<html><head><meta property="og:title" content="Clean"></head></html>');
+    });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    const base = `http://127.0.0.1:${server.address().port}`;
+    process.env.ALLOW_PRIVATE_PREVIEW_FETCHES = '1';
+    const asked = [];
+    jest.doMock('../utils/link-safety', () => ({
+      linkSafety: () => ({
+        isListed: async url => {
+          asked.push(url);
+          return url.endsWith('/listed');
+        }
+      })
+    }));
+    try {
+      const { fetchOpenGraph } = require('../utils/opengraph');
+      expect(await fetchOpenGraph(`${base}/start`)).toBeNull();
+      expect(requested).toEqual(['/start']);
+      expect(asked).toEqual([`${base}/start`, `${base}/listed`]);
+
+      // A clean chain is followed to the end, each hop checked first.
+      requested.length = 0;
+      asked.length = 0;
+      const card = await fetchOpenGraph(`${base}/clean`);
+      expect(card?.title).toBe('Clean');
+      expect(asked).toEqual([`${base}/clean`]);
+    } finally {
+      server.close();
+    }
+  });
 
   test('a listed link gets no card, and its page is never fetched', async () => {
     const pageFetch = jest.fn();

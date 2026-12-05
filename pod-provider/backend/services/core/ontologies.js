@@ -15,7 +15,7 @@ const {
   vcard
 } = require('@semapps/ontologies');
 const CONFIG = require('../../config/config');
-const { mediaTerms } = require('../../utils/media-jsonld-terms');
+const { mediaTerms } = require('../../utils/media-jsonld-terms.mts');
 
 module.exports = {
   // Don't specify name/dependencies - the mixin provides them

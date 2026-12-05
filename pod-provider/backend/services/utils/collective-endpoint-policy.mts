@@ -1,7 +1,5 @@
-'use strict';
-
 /** Explicit browser origins for high-trust Group APIs. Does not grant access. */
-function canonicalOrigin(value) {
+export function canonicalOrigin(value: unknown): string | null {
   if (typeof value !== 'string' || value.length > 512 ||
       // eslint-disable-next-line no-control-regex -- Deliberately match individual control or ignorable code points at this input boundary.
       /[\u0000-\u0020\u007f\\]/u.test(value)) return null;
@@ -14,13 +12,12 @@ function canonicalOrigin(value) {
     return null;
   }
 }
-function approvedBrowserOrigins(providerOrigin, csv = '') {
+export function approvedBrowserOrigins(providerOrigin: unknown, csv: unknown = ''): string[] {
   const ownOrigin = canonicalOrigin(providerOrigin);
   if (!ownOrigin) throw new Error('Invalid canonical HTTPS provider origin for Groups');
   const items = String(csv || '').split(',').map(x => x.trim()).filter(Boolean);
   if (items.length > 32) throw new Error('Too many Group browser CORS origins');
   const parsed = items.map(canonicalOrigin);
   if (parsed.some(x => !x)) throw new Error('Invalid Group browser CORS origin');
-  return [...new Set([ownOrigin, ...parsed])];
+  return [...new Set([ownOrigin, ...parsed as string[]])];
 }
-module.exports = { canonicalOrigin, approvedBrowserOrigins };

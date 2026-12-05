@@ -17,7 +17,7 @@ const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const reservations = require('../services/collective-reservations.service');
 const liveFence = require('../services/collective-consent-fence.service');
-const recovery = require('../services/utils/collective-consent-recovery');
+const recovery = require('../services/utils/collective-consent-recovery.mts');
 
 const base = (process.env.FUSEKI_URL || 'http://127.0.0.1:3040').replace(/\/+$/u, '');
 const auth = 'Basic ' + Buffer.from((process.env.FUSEKI_USER || 'admin') +

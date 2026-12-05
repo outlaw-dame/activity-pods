@@ -2,7 +2,7 @@
 const crypto = require('node:crypto');
 const service = require('../services/collective-memberships.service');
 const rdf = require('../utils/collective-membership-rdf.mts');
-const gate = require('../services/utils/collective-release-gate');
+const gate = require('../services/utils/collective-release-gate.mts');
 
 const groupId = 'cg_1234567890abcdef1234567890abcdef';
 const owner = 'https://paper.example/users/alice#me';

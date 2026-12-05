@@ -1,7 +1,7 @@
 'use strict';
 
 const { createLocalSignupApp } = require('./local-signup-app');
-const { NS } = require('../services/utils/collective-special-rights');
+const { NS } = require('../services/utils/collective-special-rights.mts');
 const app = createLocalSignupApp();
 const ownerPattern = /^https:\/\/paper\.example\.org\/(claimtest-[a-z0-9]{8,24})$/u;
 

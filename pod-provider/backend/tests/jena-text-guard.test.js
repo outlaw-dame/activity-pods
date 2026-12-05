@@ -6,7 +6,7 @@
  * plain TDB2 datasets the backend creates nor SemApps' secured assembler apply
  * WebACL to those hits, so a text index would answer searches with resources
  * the caller cannot read. Applications already get SPARQL through the
- * filtered sandbox (services/utils/app-sparql-sandbox.js), where text:query does
+ * filtered sandbox (services/utils/app-sparql-sandbox.mts), where text:query does
  * not exist. If full-text search is wanted, route it through that sandbox or an
  * external index that filters by the caller's grants, then update this guard.
  */

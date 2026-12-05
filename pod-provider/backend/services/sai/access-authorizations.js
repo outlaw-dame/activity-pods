@@ -1,4 +1,4 @@
-const { findScopedRecord } = require('../utils/sai-scoped-lookup');
+const { findScopedRecord } = require('../utils/sai-scoped-lookup.mts');
 const { ControlledContainerMixin, arrayOf } = require('@semapps/ldp');
 const { MIME_TYPES } = require('@semapps/mime-types');
 const { beforeSaiMutation } = require('../utils/atproto-sai-native-fence');
@@ -6,7 +6,7 @@ const { beforeSaiMutation } = require('../utils/atproto-sai-native-fence');
 // Provider-owned social Group capability grants are NOT WebACL permissions
 // on a person's Pod collections/files. These rights are enforced by the
 // provider's collective identity service only.
-const { isGroupRight } = require('../utils/collective-special-rights');
+const { isGroupRight } = require('../utils/collective-special-rights.mts');
 const { scopesFromSpecialRights } = require('../../lib/app-block-permissions.mts');
 
 /**

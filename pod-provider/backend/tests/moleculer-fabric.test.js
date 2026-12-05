@@ -38,8 +38,8 @@ describe('ADSP P1 Moleculer fabric configuration', () => {
     expect(loaded.has('services/collective-reservations.service.js')).toBe(true);
     expect(loaded.has('services/sai/access-authorizations.js')).toBe(true);
     expect(loaded.has('services/core/auth.js')).toBe(true);
-    expect(loaded.has('services/utils/collective-release-gate.js')).toBe(false);
-    expect(loaded.has('services/utils/collective-consent-recovery.js')).toBe(false);
+    expect(loaded.has('services/utils/collective-release-gate.mts')).toBe(false);
+    expect(loaded.has('services/utils/collective-consent-recovery.mts')).toBe(false);
     expect([...loaded].some(x => x.startsWith('services/utils/'))).toBe(false);
     // Validate the exact glob selection without importing unrelated runtime
     // services into Jest (some contain ESM/native startup dependencies).

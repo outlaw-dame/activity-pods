@@ -3,7 +3,7 @@ name: Paper Groups G2 — Consent-First Admission Policy
 on:
   pull_request:
     paths:
-      - 'pod-provider/backend/services/utils/collective-admission-policy.js'
+      - 'pod-provider/backend/services/utils/collective-admission-policy.mts'
       - 'pod-provider/backend/tests/collective-admission-policy.test.js'
       - '.github/workflows/paper-groups-g2-admission-policy.yml'
   workflow_dispatch:
@@ -22,11 +22,12 @@ jobs:
           node-version: '22.18.0'
       - name: Check standalone policy syntax
         run: |
-          node --check pod-provider/backend/services/utils/collective-admission-policy.js
+          node -e "require('./pod-provider/backend/services/utils/collective-admission-policy.mts')"
           node --check pod-provider/backend/tests/collective-admission-policy.test.js
       - name: Verify consent and role transition matrix
         run: |
           set -euo pipefail
-          NODE_ENV=test npm exec --yes --package=jest@29.7.0 -- jest \
+          NODE_ENV=test npm exec --yes --package=jest@29.7.0 --package=esbuild@0.25.4 \
+            --package=esbuild-jest@0.5.0 -- jest \
             --runInBand --testEnvironment=node --runTestsByPath \
             pod-provider/backend/tests/collective-admission-policy.test.js

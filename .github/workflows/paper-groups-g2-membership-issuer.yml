@@ -5,7 +5,7 @@ on:
     paths:
       - 'pod-provider/backend/services/collective-reservations-api.service.js'
       - 'pod-provider/backend/services/collective-memberships.service.js'
-      - 'pod-provider/backend/services/utils/collective-membership-grant.js'
+      - 'pod-provider/backend/services/utils/collective-membership-grant.mts'
       - 'pod-provider/backend/tests/collective-membership-issuer.test.js'
       - 'pod-provider/backend/tests/collective-memberships.test.js'
       - 'pod-provider/backend/tests/collective-reservations-api.test.js'
@@ -32,7 +32,7 @@ jobs:
           set -euo pipefail
           node --check pod-provider/backend/services/collective-reservations-api.service.js
           node --check pod-provider/backend/services/collective-memberships.service.js
-          node --check pod-provider/backend/services/utils/collective-membership-grant.js
+          node -e "require('./pod-provider/backend/services/utils/collective-membership-grant.mts')"
           node --check pod-provider/backend/tests/collective-membership-issuer.test.js
 
       - name: Install backend dependency graph without unrelated native postinstalls

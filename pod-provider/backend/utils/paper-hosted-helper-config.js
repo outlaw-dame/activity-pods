@@ -13,7 +13,7 @@ const ROLE_CONFIG = Object.freeze({
     fields: ['providerMacKey', 'issuerMacKey', 'claimIssuerPublicKeyPem']
   }),
   issuer: Object.freeze({
-    login: 'paper_account_issuer_login',
+    login: 'paper_account_hosted_issuer_login',
     fields: ['issuerMacKey', 'claimSigningPrivateKeyPem']
   }),
   'dataset-admin': Object.freeze({

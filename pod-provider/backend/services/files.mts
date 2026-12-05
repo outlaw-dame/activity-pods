@@ -1,7 +1,11 @@
-const urlJoin = require('url-join');
-const { ControlledContainerMixin, MimeTypesMixin } = require('@semapps/ldp');
-const CONFIG = require('../config/config');
-const { readMediaPrivacySettings } = require('../utils/media-privacy-settings.mts');
+import { createRequire } from 'node:module';
+import urlJoin from 'url-join';
+import { ControlledContainerMixin, MimeTypesMixin } from '@semapps/ldp';
+import { readMediaPrivacySettings } from '../utils/media-privacy-settings.mts';
+
+// config/config.js is still CommonJS.
+const require = createRequire(import.meta.url);
+const CONFIG = require('../config/config.js') as { SHAPE_REPOSITORY_URL: string };
 
 /**
  * Uploads are private to the pod owner until a post shares them. When a post
@@ -11,7 +15,7 @@ const { readMediaPrivacySettings } = require('../utils/media-privacy-settings.mt
  */
 const newFilePermissions = () => (readMediaPrivacySettings().uploadsPublicByDefault ? { anon: { read: true } } : {});
 
-module.exports = {
+export const FilesService = {
   name: 'files',
   mixins: [ControlledContainerMixin, MimeTypesMixin],
   settings: {
@@ -26,3 +30,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default FilesService;

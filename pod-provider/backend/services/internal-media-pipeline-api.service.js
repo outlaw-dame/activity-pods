@@ -35,7 +35,7 @@ const MEDIA_PIPELINE_CONTEXT = {
   'apods:mediaPipelineSignalsUpdatedAt': { '@type': 'xsd:dateTime' },
   'apods:mediaPipelineModerationUpdatedAt': { '@type': 'xsd:dateTime' },
   'apods:mediaPipelineModerationConfidence': { '@type': 'xsd:double' },
-  // Also in the pod's own context (utils/media-jsonld-terms.js); repeated here
+  // Also in the pod's own context (utils/media-jsonld-terms.mts); repeated here
   // so a file read back with any other context still stores it.
   presentation: { '@id': `${APODS}presentation` }
 };
@@ -620,7 +620,7 @@ module.exports = {
         next.focalPoint = asset.focalPoint;
       }
       if (typeof asset.blurhash === 'string' && asset.blurhash.trim()) {
-        // Mastodon's spelling, a defined term (utils/media-jsonld-terms.js).
+        // Mastodon's spelling, a defined term (utils/media-jsonld-terms.mts).
         next.blurhash = asset.blurhash.trim();
         delete next.blurHash;
       }

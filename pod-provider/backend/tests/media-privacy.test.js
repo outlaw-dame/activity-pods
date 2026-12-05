@@ -4,7 +4,7 @@
  * the private CDN tier, and cache headers for non-public files.
  *
  * The first two tests describe the exposure on the code before this change:
- * every upload got anonymous read (files.js newResourcesPermissions) and was
+ * every upload got anonymous read (files.mts newResourcesPermissions) and was
  * served with `Cache-Control: public, max-age=31536000` whatever the post's
  * audience. Both fail on that code.
  */
@@ -64,7 +64,7 @@ const loadFilesService = env => {
   else process.env.POD_UPLOADS_PUBLIC_BY_DEFAULT = env;
   let service;
   jest.isolateModules(() => {
-    service = require('../services/files');
+    ({ FilesService: service } = require('../services/files.mts'));
   });
   if (previous === undefined) delete process.env.POD_UPLOADS_PUBLIC_BY_DEFAULT;
   else process.env.POD_UPLOADS_PUBLIC_BY_DEFAULT = previous;

@@ -1,5 +1,3 @@
-'use strict';
-
 /**
  * JSON-LD terms for media attachment fields that ActivityStreams does not
  * define, registered as an ontology so they are part of every context the
@@ -24,12 +22,12 @@
  * RDF list; it is left out until list storage is verified on both triple
  * stores.
  */
-const TOOT = 'http://joinmastodon.org/ns#';
+export const TOOT = 'http://joinmastodon.org/ns#';
 const SEC = 'https://w3id.org/security#';
 const APODS = 'http://activitypods.org/ns/core#';
-const PRESENTATION = `${APODS}presentation`;
+export const PRESENTATION = `${APODS}presentation`;
 
-const mediaTerms = {
+export const mediaTerms = {
   prefix: 'toot',
   namespace: TOOT,
   jsonldContext: {
@@ -40,5 +38,3 @@ const mediaTerms = {
     presentation: { '@id': PRESENTATION }
   }
 };
-
-module.exports = { mediaTerms, TOOT, PRESENTATION };

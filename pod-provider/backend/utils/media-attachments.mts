@@ -14,7 +14,7 @@ import { cleanText } from './text-sanitize.mts';
  *   - focalPoint, blurhash (Mastodon extensions) are preserved when present;
  *     the camel-case `blurHash` some software sends is read as `blurhash`
  *   - Multiple media versions: url as array of Link objects is valid and preserved
- *   - presentation "gif" (utils/media-jsonld-terms.js) is kept on a Video only:
+ *   - presentation "gif" (utils/media-jsonld-terms.mts) is kept on a Video only:
  *     an animated GIF published as a silent MP4, shown like a GIF
  *   - an Image whose mediaType is video/* (or a Video whose mediaType is
  *     image/*) is re-typed to match the bytes its mediaType names

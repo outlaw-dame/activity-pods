@@ -11,7 +11,7 @@ jest.mock('../config/config', () => ({ AUTH_ACCOUNTS_DATASET: 'settings' }));
 
 const jsonld = require('jsonld');
 const ontologies = require('../services/core/ontologies');
-const { mediaTerms } = require('../utils/media-jsonld-terms');
+const { mediaTerms } = require('../utils/media-jsonld-terms.mts');
 
 const AS = 'https://www.w3.org/ns/activitystreams';
 const asContext = require('../config/context-as.json');
@@ -23,7 +23,8 @@ const podContext = ontologyList => {
   for (const ontology of ontologyList) {
     if (ontology.preserveContextUri) continue;
     local[ontology.prefix] = ontology.namespace;
-    if (ontology.jsonldContext && typeof ontology.jsonldContext === 'object') Object.assign(local, ontology.jsonldContext);
+    if (ontology.jsonldContext && typeof ontology.jsonldContext === 'object')
+      Object.assign(local, ontology.jsonldContext);
   }
   return [AS, local];
 };
@@ -72,7 +73,9 @@ describe('media attachment terms', () => {
     const context = podContext(registered);
     const quads = await storedPredicates(context);
     expect(quads).toContain('<http://joinmastodon.org/ns#blurhash> "LEHV6nWB2yk8pyo0adR*.7kCMdnj"');
-    expect(quads).toContain('<https://w3id.org/security#digestMultibase> "zQmYbWjGCcHg9fDBJrkn9ns5JuyhWt8Z6CzK2wT8dFYWfuP"^^<https://w3id.org/security#multibase>');
+    expect(quads).toContain(
+      '<https://w3id.org/security#digestMultibase> "zQmYbWjGCcHg9fDBJrkn9ns5JuyhWt8Z6CzK2wT8dFYWfuP"^^<https://w3id.org/security#multibase>'
+    );
 
     const back = await jsonld.compact(await jsonld.fromRDF(quads, { format: 'application/n-quads' }), context, {
       documentLoader
@@ -134,6 +137,6 @@ describe('media attachment terms', () => {
 
   test('no other registered ontology already claims the toot prefix', () => {
     expect(registered.filter(o => o.prefix === 'toot')).toEqual([mediaTerms]);
-    expect(path.basename(require.resolve('../utils/media-jsonld-terms'))).toBe('media-jsonld-terms.js');
+    expect(path.basename(require.resolve('../utils/media-jsonld-terms.mts'))).toBe('media-jsonld-terms.mts');
   });
 });

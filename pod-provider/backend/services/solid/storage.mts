@@ -1,10 +1,49 @@
-const { StorageService } = require('@semapps/solid');
-const CONFIG = require('../../config/config');
-const urlJoin = require('url-join');
-const { MoleculerError } = require('moleculer').Errors;
-const { podDatasetNameProblem } = require('../../utils/pod-dataset-name.mts');
+import { createRequire } from 'node:module';
+import { StorageService } from '@semapps/solid';
+import urlJoin from 'url-join';
+import moleculer from 'moleculer';
+import { podDatasetNameProblem } from '../../utils/pod-dataset-name.mts';
 
-module.exports = {
+// config/config.js is still CommonJS.
+const require = createRequire(import.meta.url);
+const CONFIG = require('../../config/config.js') as { BASE_URL: string };
+
+const { MoleculerError } = moleculer.Errors;
+
+interface StorageSettings {
+  baseUrl: string;
+  secureDataset: boolean;
+  /** Set by StorageService. */
+  pathName: string;
+}
+/** The parts of a Moleculer Context the actions and createStorageRoot use. */
+interface StorageContext {
+  params: { username: string };
+  meta: { dataset?: string };
+  caller?: string | null;
+  call: (action: string, params: Record<string, unknown>) => Promise<unknown>;
+  broker: {
+    call: (
+      action: string,
+      params: Record<string, unknown>,
+      opts: { meta: Record<string, unknown>; timeout: number; retries: number }
+    ) => Promise<unknown>;
+  };
+}
+/** The account fields createPendingSignupRoot checks, as auth.account.findByUsername answers. */
+interface PendingSignupAccount {
+  username?: string;
+  webId?: string;
+  deletedAt?: string;
+  signupReservationId?: unknown;
+}
+/** The parts of the service the actions use. */
+interface StorageServiceThis {
+  settings: StorageSettings;
+  createStorageRoot: (ctx: StorageContext, username: string) => Promise<string>;
+}
+
+export const SolidStorageService = {
   mixins: [StorageService],
   dependencies: ['dataset-provisioning'],
   settings: {
@@ -12,7 +51,7 @@ module.exports = {
     secureDataset: process.env.SEMAPPS_SECURE_DATASET !== 'false'
   },
   actions: {
-    async create(ctx) {
+    async create(this: StorageServiceThis, ctx: StorageContext) {
       const { username } = ctx.params;
       if (!username) throw new Error('Cannot create Solid storage without a username');
 
@@ -42,7 +81,7 @@ module.exports = {
     createPendingSignupRoot: {
       visibility: 'protected',
       params: { $$strict: true, username: { type: 'string', pattern: /^claimtest-[a-z0-9]{8,24}$/u } },
-      async handler(ctx) {
+      async handler(this: StorageServiceThis, ctx: StorageContext) {
         if (process.env.NODE_ENV !== 'test' ||
             process.env.APODS_ATPROTO_DATASET_ADMIN_DELEGATION_DISPOSABLE !== 'confirmed' ||
             process.env.APODS_ACCOUNT_COORDINATOR_DISPOSABLE !== 'confirmed' ||
@@ -51,8 +90,8 @@ module.exports = {
           throw new Error('Pending storage creation unavailable');
         }
         const { username } = ctx.params;
-        const account = await ctx.broker.call('auth.account.findByUsername', { username },
-          { meta: {}, timeout: 5000, retries: 0 });
+        const account = (await ctx.broker.call('auth.account.findByUsername', { username },
+          { meta: {}, timeout: 5000, retries: 0 })) as PendingSignupAccount | null | undefined;
         if (!account || account.username !== username || account.webId || account.deletedAt ||
             typeof account.signupReservationId !== 'string' ||
             !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(account.signupReservationId)) {
@@ -63,7 +102,7 @@ module.exports = {
     }
   },
   methods: {
-    async createStorageRoot(ctx, username) {
+    async createStorageRoot(this: StorageServiceThis, ctx: StorageContext, username: string) {
       ctx.meta.dataset = username;
 
       const storageRootUri = urlJoin(this.settings.baseUrl, username, this.settings.pathName);
@@ -73,3 +112,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default SolidStorageService;

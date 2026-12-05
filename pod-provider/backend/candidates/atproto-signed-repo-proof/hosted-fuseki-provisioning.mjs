@@ -5,8 +5,7 @@
  * are accepted from the caller.
  */
 import https from 'node:https';
-import net from 'node:net';
-import dns from 'node:dns/promises';
+import {makePrivateResolver,isPrivateAddress} from './hosted-private-resolver.mjs';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { randomInt } from 'node:crypto';
 import { verifyScopedDatasetClaim } from './dataset-claim-codec.mjs';
@@ -22,38 +21,13 @@ function refused() {
   return error;
 }
 
-export function isPrivateFusekiAddress(address) {
-  if (net.isIPv6(address)) return /^f[cd][0-9a-f]{2}:/i.test(address);
-  if (!net.isIPv4(address)) return false;
-  const [a,b] = address.split('.').map(Number);
-  return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
-}
-
-// Bound both caller wait and unresolved OS DNS work. A timed-out lookup
-// keeps its slot until it actually settles; no unbounded queued lookups.
-function privateResolver(lookup) {
-  let pending = 0;
-  return async domain => {
-    if (pending >= MAX_ACTIVE) throw refused();
-    pending++;
-    let timer;
-    try {
-      const work = Promise.resolve().then(() => lookup(domain, { all: true }))
-        .finally(() => { pending--; });
-      const records = await Promise.race([work, new Promise((_,reject) => {
-        timer = setTimeout(() => reject(refused()), 1500);
-      })]);
-      if (!Array.isArray(records) || !records.length || records.length > 32 ||
-          records.some(r => !isPrivateFusekiAddress(r.address))) throw refused();
-      return records[0].address;
-    } finally { clearTimeout(timer); }
-  };
-}
+// Retain the existing fixture import as an alias of the shared validator.
+export {isPrivateAddress as isPrivateFusekiAddress};
 
 // Internal test seam: production composition supplies only the signed
 // configuration, pinned TLS loader and default OS resolver.
-export function makeHostedFusekiRequest({ config, transport, lookup = dns.lookup }) {
-  const resolve = privateResolver(lookup);
+export function makeHostedFusekiRequest({ config, transport, lookup }) {
+  const resolve = makePrivateResolver({lookup,unavailable:refused});
   const { fusekiAdminUsername, fusekiAdminPassword } = config.credentials;
   const authorization = 'Basic ' + Buffer.from(fusekiAdminUsername + ':' + fusekiAdminPassword).toString('base64');
   return async function request({ dataset, assembler, assertClaimCurrent }) {

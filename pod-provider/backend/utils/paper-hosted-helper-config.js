@@ -5,6 +5,7 @@
 // environment variables. The signed service authorization pins both the
 // PostgreSQL trust anchor and the dataset claim issuer public key.
 const crypto = require('node:crypto');
+const { pinnedPostgresTls } = require('./paper-postgres-tls');
 const { hostedHelperAuthorization, readOwnerOnlyFile } = require('./paper-release-mode');
 
 const ROLE_CONFIG = Object.freeze({
@@ -70,16 +71,13 @@ function postgresConfig(config, authorization, login, now) {
       url.pathname !== '/' + authorization.postgres.database || url.username !== login ||
       url.search || url.hash) refuse();
   const password = secret(decodeURIComponent(url.password));
-  const cert = new crypto.X509Certificate(config.postgresCaPem);
-  if (cert.ca !== true || sha256(cert.raw) !== authorization.postgresCaSha256 ||
-      config.postgresCaPem.trim() !== cert.toString().trim() ||
-      now < Date.parse(cert.validFrom) || now >= Date.parse(cert.validTo)) refuse();
+  const ssl = pinnedPostgresTls(config.postgresCaPem, authorization.postgresCaSha256, now);
   // Construct explicit node-postgres options. No connection-string query
   // option can disable TLS verification or redirect connections.
   return Object.freeze({
     host: url.hostname, port: 5432, database: authorization.postgres.database,
     user: login, password,
-    ssl: Object.freeze({ ca: cert.toString(), rejectUnauthorized: true }),
+    ssl,
     max: 2, connectionTimeoutMillis: 2500, statement_timeout: 4000,
     query_timeout: 5000, idleTimeoutMillis: 5000, allowExitOnIdle: true
   });

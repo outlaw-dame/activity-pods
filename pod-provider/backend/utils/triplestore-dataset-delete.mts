@@ -1,5 +1,3 @@
-'use strict';
-
 // Deletes a Pod dataset through the triplestore's admin API, for both Jena Fuseki and Oxigraph.
 //
 // SemApps 1.3.6 `triplestore.dataset.delete` treats any dataset with triples in the WebACL graph (every Pod) as a
@@ -12,19 +10,47 @@
 // (measured in CI on the production Fuseki image and on activitypods/oxigraph:1: the folder is gone and a new Pod
 // with the same name starts empty), and our Pods are plain datasets, so the admin API alone is enough.
 
-const fetch = require('node-fetch');
-const urlJoin = require('url-join');
-const { MoleculerError } = require('moleculer').Errors;
+import fetch, { type Response } from 'node-fetch';
+import urlJoin from 'url-join';
+import moleculer from 'moleculer';
+
+const { MoleculerError } = moleculer.Errors;
 
 // A store that stops answering must fail the deletion job, not hold it forever: Bull keeps renewing the lock of a job
 // whose worker is alive, so a hung request would leave the Pod's data in place with the job "active".
-const DEFAULT_TIMEOUT_MS = 30000;
+export const DEFAULT_TIMEOUT_MS = 30000;
+
+/** What the action uses of the SemApps DatasetService it runs in. */
+export interface DatasetServiceThis {
+  settings: { url: string };
+  headers?: Record<string, string>;
+  existingDatasets?: { delete(name: string): unknown } | null;
+  logger?: { warn(message: string): void } | null;
+}
+
+export interface DatasetDeleteParams {
+  dataset: string;
+  iKnowWhatImDoing?: boolean;
+}
+
+export interface DatasetDeleteAction {
+  params: {
+    dataset: { type: 'string'; min: number };
+    iKnowWhatImDoing: { type: 'boolean' };
+  };
+  handler(
+    this: DatasetServiceThis,
+    ctx: { params: DatasetDeleteParams }
+  ): Promise<{ dataset: string; deleted: boolean }>;
+}
 
 /**
  * The `delete` action for a SemApps DatasetService. Uses the service's own `settings.url`, `headers` and
  * `existingDatasets` (set up by DatasetService's `started`).
  */
-const datasetDeleteAction = ({ timeoutMs = DEFAULT_TIMEOUT_MS } = {}) => ({
+export const datasetDeleteAction = ({
+  timeoutMs = DEFAULT_TIMEOUT_MS
+}: { timeoutMs?: number } = {}): DatasetDeleteAction => ({
   params: {
     dataset: { type: 'string', min: 1 },
     iKnowWhatImDoing: { type: 'boolean' }
@@ -40,12 +66,12 @@ const datasetDeleteAction = ({ timeoutMs = DEFAULT_TIMEOUT_MS } = {}) => ({
       throw new MoleculerError(`Invalid dataset name "${dataset}"`, 400, 'INVALID_DATASET_NAME', { dataset });
     }
 
-    const failed = (reason, status) =>
+    const failed = (reason: string, status?: number): InstanceType<typeof MoleculerError> =>
       new MoleculerError(`Failed to delete dataset ${dataset}: ${reason}`, 500, 'DATASET_DELETE_FAILED', {
         dataset,
         status
       });
-    const request = async (method, ...path) => {
+    const request = async (method: string, ...path: string[]): Promise<Response> => {
       try {
         return await fetch(urlJoin(this.settings.url, '$/datasets', ...path), {
           method,
@@ -53,8 +79,9 @@ const datasetDeleteAction = ({ timeoutMs = DEFAULT_TIMEOUT_MS } = {}) => ({
           timeout: timeoutMs
         });
       } catch (error) {
+        const failure = error as { type?: unknown; message?: unknown };
         throw failed(
-          `${method} ${error.type === 'request-timeout' ? `timed out after ${timeoutMs} ms` : error.message}`
+          `${method} ${failure.type === 'request-timeout' ? `timed out after ${timeoutMs} ms` : failure.message}`
         );
       }
     };
@@ -73,5 +100,3 @@ const datasetDeleteAction = ({ timeoutMs = DEFAULT_TIMEOUT_MS } = {}) => ({
     return { dataset, deleted: response.ok };
   }
 });
-
-module.exports = { datasetDeleteAction, DEFAULT_TIMEOUT_MS };

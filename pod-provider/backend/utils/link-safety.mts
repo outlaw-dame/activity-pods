@@ -1,7 +1,34 @@
-'use strict';
+import fetch from 'node-fetch';
+import { requestDeadline } from './oauth-http.mts';
 
-const fetch = require('node-fetch');
-const { requestDeadline } = require('./oauth-http.mts');
+export interface LinkSafetySettings {
+  baseUrl: string;
+  token: string;
+  timeoutMs: number;
+  failClosed: boolean;
+  enabled: boolean;
+}
+
+interface LinkSafetyResponse {
+  ok: boolean;
+  json(): Promise<unknown>;
+  body?: { on?: (event: string, listener: () => void) => unknown } | null;
+}
+
+type LinkSafetyFetch = (
+  url: string,
+  init: {
+    method: string;
+    headers: Record<string, string>;
+    body: string;
+    signal: AbortSignal;
+    timeout: number;
+  }
+) => Promise<LinkSafetyResponse>;
+
+export interface LinkSafety {
+  isListed(url: unknown): Promise<boolean>;
+}
 
 /**
  * Is a link one Google lists (malware, phishing, unwanted software)?
@@ -16,7 +43,7 @@ const { requestDeadline } = require('./oauth-http.mts');
  * sidecar's own previews do by default (LINK_SAFETY_FAIL_CLOSED=true here
  * treats an unanswered link as listed instead).
  */
-const readLinkSafetySettings = (env = process.env) => ({
+export const readLinkSafetySettings = (env: NodeJS.ProcessEnv = process.env): LinkSafetySettings => ({
   baseUrl: (
     env.LINK_SAFETY_SIDECAR_URL ||
     env.ATPROTO_BLOCKS_SIDECAR_URL ||
@@ -29,13 +56,16 @@ const readLinkSafetySettings = (env = process.env) => ({
   enabled: env.LINK_SAFETY !== 'false'
 });
 
-const createLinkSafety = ({ settings = readLinkSafetySettings(), fetchImpl = fetch } = {}) => {
-  const unanswered = () => settings.failClosed;
+export const createLinkSafety = ({
+  settings = readLinkSafetySettings(),
+  fetchImpl = fetch
+}: { settings?: LinkSafetySettings; fetchImpl?: LinkSafetyFetch } = {}): LinkSafety => {
+  const unanswered = (): boolean => settings.failClosed;
   return {
     async isListed(url) {
       if (!settings.enabled || !settings.token) return false;
       const deadline = requestDeadline(settings.timeoutMs);
-      let response;
+      let response: LinkSafetyResponse | undefined;
       try {
         response = await fetchImpl(`${settings.baseUrl}/internal/link-safety/check`, {
           method: 'POST',
@@ -45,8 +75,11 @@ const createLinkSafety = ({ settings = readLinkSafetySettings(), fetchImpl = fet
           timeout: settings.timeoutMs
         });
         if (!response.ok) return unanswered();
-        const body = await response.json();
-        const result = Array.isArray(body?.results) ? body.results[0] : null;
+        const body = (await response.json()) as { results?: unknown } | null | undefined;
+        const result = (Array.isArray(body?.results) ? body.results[0] : null) as
+          | { verdict?: unknown; reason?: unknown }
+          | null
+          | undefined;
         if (result?.verdict === 'unsafe') return true;
         if (result?.verdict === 'safe') return false;
         // "unknown": not a web link, no key on the sidecar, or Google didn't answer.
@@ -60,11 +93,9 @@ const createLinkSafety = ({ settings = readLinkSafetySettings(), fetchImpl = fet
   };
 };
 
-let shared;
+let shared: LinkSafety | undefined;
 /** The pod's own checker, from the environment. */
-const linkSafety = () => {
+export const linkSafety = (): LinkSafety => {
   shared ||= createLinkSafety();
   return shared;
 };
-
-module.exports = { createLinkSafety, linkSafety, readLinkSafetySettings };

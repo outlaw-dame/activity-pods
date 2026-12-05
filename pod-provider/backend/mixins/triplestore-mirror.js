@@ -29,7 +29,7 @@ const {
   ORDER_ONLY,
   hashOf,
   ACCEPT
-} = require('../utils/triplestore-mirror');
+} = require('../utils/triplestore-mirror.mts');
 
 const DEFAULTS = Object.freeze({
   readSample: 0.02,

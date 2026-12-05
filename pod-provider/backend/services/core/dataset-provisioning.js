@@ -3,7 +3,7 @@ const urlJoin = require('url-join');
 const fetch = require('node-fetch');
 const CONFIG = require('../../config/config');
 const { createDelegatedDisposableDataset } = require('../utils/atproto-dataset-admin-delegation');
-const { podDatasetNameProblem } = require('../../utils/pod-dataset-name');
+const { podDatasetNameProblem } = require('../../utils/pod-dataset-name.mts');
 
 const WEBACL_GRAPH = 'http://semapps.org/webacl';
 const MIRROR_GRAPH = 'http://semapps.org/mirror';

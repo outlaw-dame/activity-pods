@@ -3,7 +3,7 @@
  * unwanted software). The pod asks the federation sidecar, which checks by
  * hash prefix only. Before: the pod built and pinned a card for any link.
  */
-const { createLinkSafety } = require('../utils/link-safety');
+const { createLinkSafety } = require('../utils/link-safety.mts');
 
 const settings = {
   baseUrl: 'http://sidecar:8080',
@@ -74,7 +74,7 @@ describe('link previews', () => {
   afterEach(() => {
     delete process.env.ALLOW_PRIVATE_PREVIEW_FETCHES;
     jest.dontMock('node-fetch');
-    jest.dontMock('../utils/link-safety');
+    jest.dontMock('../utils/link-safety.mts');
   });
 
   test('a redirect to a listed page is never requested, even mid-chain', async () => {
@@ -97,7 +97,7 @@ describe('link previews', () => {
     const base = `http://127.0.0.1:${server.address().port}`;
     process.env.ALLOW_PRIVATE_PREVIEW_FETCHES = '1';
     const asked = [];
-    jest.doMock('../utils/link-safety', () => ({
+    jest.doMock('../utils/link-safety.mts', () => ({
       linkSafety: () => ({
         isListed: async url => {
           asked.push(url);
@@ -137,7 +137,7 @@ describe('link previews', () => {
     process.env.ALLOW_PRIVATE_PREVIEW_FETCHES = '1';
     // Two lookups that each take most of the lookup timeout, then fail open:
     // 5 s in all, more than the 4 s page budget.
-    jest.doMock('../utils/link-safety', () => ({
+    jest.doMock('../utils/link-safety.mts', () => ({
       linkSafety: () => ({ isListed: () => new Promise(resolve => setTimeout(() => resolve(false), 2_500)) })
     }));
     try {
@@ -152,7 +152,7 @@ describe('link previews', () => {
   test('a listed link gets no card, and its page is never fetched', async () => {
     const pageFetch = jest.fn();
     jest.doMock('node-fetch', () => pageFetch);
-    jest.doMock('../utils/link-safety', () => ({ linkSafety: () => ({ isListed: async () => true }) }));
+    jest.doMock('../utils/link-safety.mts', () => ({ linkSafety: () => ({ isListed: async () => true }) }));
     const { fetchOpenGraph } = require('../utils/opengraph.mts');
     expect(await fetchOpenGraph('https://evil.example/login')).toBeNull();
     expect(pageFetch).not.toHaveBeenCalled();

@@ -2,7 +2,7 @@
  * An upload whose ingest call failed is tried again later instead of being
  * forgotten, by one pod cell at a time, and refusals are not retried.
  */
-const { MediaIngestRetryQueue, RETRY_KEY, retryDelayMs } = require('../utils/media-ingest-retry');
+const { MediaIngestRetryQueue, RETRY_KEY, retryDelayMs } = require('../utils/media-ingest-retry.mts');
 
 const fakeRedis = () => {
   const set = new Map(); // member -> score

@@ -134,6 +134,29 @@ jobs:
         if: always()
         run: docker rm -f ldp-write-proof-fuseki || true
 
+      - name: Prove Pod deletion against the production Fuseki image and Oxigraph
+        # Deleting a Pod through the store's admin API must remove it from the store and from disk (the store does
+        # that itself; the backend touches no files), and a new Pod with the same name must start empty.
+        run: |
+          set -euo pipefail
+          sudo rm -rf /tmp/delete-proof-fuseki /tmp/delete-proof-oxigraph
+          mkdir -p /tmp/delete-proof-fuseki /tmp/delete-proof-oxigraph
+          docker run --detach --rm --name delete-proof-fuseki -e ADMIN_PASSWORD=delete-proof-local-only \
+            -v /tmp/delete-proof-fuseki:/fuseki --publish 127.0.0.1:3046:3030 semapps/jena-fuseki-webacl
+          docker run --detach --rm --name delete-proof-oxigraph -e ADMIN_PASSWORD=delete-proof-local-only \
+            -v /tmp/delete-proof-oxigraph:/data --publish 127.0.0.1:3047:3030 activitypods/oxigraph:1
+          for port in 3046 3047; do
+            for i in $(seq 1 60); do curl -fs "http://127.0.0.1:$port/\$/ping" >/dev/null && break; sleep 2; done
+          done
+          STORE_URL=http://127.0.0.1:3046/ STORE_PASSWORD=delete-proof-local-only STORE_KIND=fuseki \
+            DATA_DIR=/tmp/delete-proof-fuseki node scripts/proof-triplestore-dataset-delete.js
+          STORE_URL=http://127.0.0.1:3047/ STORE_PASSWORD=delete-proof-local-only STORE_KIND=oxigraph \
+            DATA_DIR=/tmp/delete-proof-oxigraph node scripts/proof-triplestore-dataset-delete.js
+
+      - name: Remove Pod deletion proof containers
+        if: always()
+        run: docker rm -f delete-proof-fuseki delete-proof-oxigraph || true
+
       - name: Start isolated pinned Valkey 9.1.4 DPoP replay ledger
         run: |
           set -euo pipefail

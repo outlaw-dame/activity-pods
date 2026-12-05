@@ -16,6 +16,7 @@ import wire from '../../services/utils/atproto-account-coordinator-client.js';
 import { createHostedIssuerRequest, verifyHostedIssuerResponse } from './hosted-claim-issuer-protocol.mjs';
 import { verifyScopedDatasetClaim } from './dataset-claim-codec.mjs';
 import { issueBoundDatasetClaim } from './account-reservation-issuer.mjs';
+import { proveHostedIssuerNetwork } from './hosted-issuer-network-proof.mjs';
 import {
   openHostedPrecompletionAuthority, openHostedClaimLeaseAuthority,
   makeAccountReservationAuthority, openHostedDatasetClaimIssuer
@@ -400,6 +401,10 @@ try {
   await signer.close();
   await assert.rejects(signer.handleRequest(firstRequest));
 
+  // Separate private HTTPS processes, signed peer identities and real SQL.
+  await proveHostedIssuerNetwork({directory,certificateDirectory:path.dirname(savedEnv.PAPER_HOSTED_TLS_CA_FILE),
+    configFor,operator,trust,fence,dataset:input.username,ticket,secondDataset:second.username});
+
   // Do not sign a ticket whose database lease would outlive this operator authorization.
   await configFor('issuer',HOST,5);
   const shortSigner=await open(openHostedDatasetClaimIssuer);
@@ -424,6 +429,7 @@ try {
     signedHostedClaim: true, exactAppScope: true, responseReplayDenied: true,
     issuerWithdrawalDenied: true, issuerExpiryBound: true,
     providerVerifiedTls: true, providerWrongHostnameDenied: true, providerLegacyTlsDenied: true,
+    mutualTlsIssuerNetwork: true, alternatePeerDenied: true, networkAuthorizationWithdrawalDenied: true,
     productionReleased: false
   }));
 } finally {

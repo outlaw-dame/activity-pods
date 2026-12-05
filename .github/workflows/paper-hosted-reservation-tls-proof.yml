@@ -14,6 +14,7 @@ on:
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-admin-claim-service.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-claim-issuer-protocol.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-issuer-https.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-peer-https*.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-private-resolver*.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-dataset-protocol*.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-rpc-codec.mjs'

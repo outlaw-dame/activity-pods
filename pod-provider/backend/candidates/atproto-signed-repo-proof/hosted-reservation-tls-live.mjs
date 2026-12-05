@@ -154,6 +154,7 @@ try {
       '(login_name,provider_id,app_client_id,daily_limit) VALUES($1,$2,$3,$4)', [login, PROVIDER, APP, 2]);
   }
 
+  await assert.rejects(root.query('INSERT INTO ' + SCHEMA + '.hosted_reservation_scopes VALUES($1,$2,$3,2)', [COORDINATOR,PROVIDER,CLIENT_ID]), e=>e?.code==='23514');
   const config = await configFor('coordinator');
   const coordinator = await open(openHostedPrecompletionAuthority);
   await assert.rejects(openHostedDatasetClaimIssuer(), e => e?.code === 'HOSTED_HELPER_CONFIG_REFUSED');
@@ -311,8 +312,8 @@ try {
   assert.throws(()=>verify(firstRequest,{...response,mac:mac()}));
   const altered=JSON.parse(response.raw);
   altered.ticket.claim.ownerWebid=ORIGIN+'/'+second.username;
-  const raw=JSON.stringify(altered);
-  assert.throws(()=>verify(firstRequest,{raw,mac:wire.computeMac(issuerMacKey,'hosted-issuer-response',raw)}));
+  const alteredRaw=JSON.stringify(altered);
+  assert.throws(()=>verify(firstRequest,{raw:alteredRaw,mac:wire.computeMac(issuerMacKey,'hosted-issuer-response',alteredRaw)}));
   for (const bad of [
     {...firstRequest,mac:mac()},
     {...firstRequest,mac:wire.computeMac(issuerMacKey,'issuer',firstRequest.raw)},

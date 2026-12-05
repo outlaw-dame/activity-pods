@@ -43,12 +43,13 @@ GRANT USAGE ON SCHEMA paper_account_reservation_proof TO paper_account_precomple
 
 CREATE FUNCTION paper_account_reservation_proof.hosted_scope_quota(p_provider text, p_app text)
 RETURNS integer
-LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE approved integer;
 BEGIN
   SELECT s.daily_limit INTO approved
   FROM paper_account_reservation_proof.hosted_coordinator_scopes s
-  WHERE s.login_name = session_user AND s.provider_id = p_provider AND s.app_client_id = p_app;
+  WHERE s.login_name = session_user AND s.provider_id = p_provider AND s.app_client_id = p_app
+  FOR SHARE;
   IF NOT FOUND THEN
     RAISE EXCEPTION 'Hosted reservation scope denied' USING ERRCODE = '42501';
   END IF;

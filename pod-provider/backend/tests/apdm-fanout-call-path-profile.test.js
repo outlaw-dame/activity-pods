@@ -4,7 +4,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
-const { createFanoutCallPathProfile, joinPath, safeShapeText } = require('../lib/apdm-fanout-call-path-profile');
+const { createFanoutCallPathProfile, joinPath, safeShapeText } = require('../lib/apdm-fanout-call-path-profile.mts');
 
 const OBSERVER_KEY = Symbol.for('semapps-atproto.apdm-p8.local-delivery-observer');
 

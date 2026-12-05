@@ -1,7 +1,7 @@
 'use strict';
 const api = require('../services/collective-reservations-api.service');
 const membership = require('../services/collective-memberships.service');
-const { CONSENT_BRIDGE_RELEASED } = require('../services/utils/collective-release-gate');
+const { CONSENT_BRIDGE_RELEASED } = require('../services/utils/collective-release-gate.mts');
 
 const groupId = 'cg_' + 'a'.repeat(32);
 const owner = 'https://provider.example/users/alice#me';

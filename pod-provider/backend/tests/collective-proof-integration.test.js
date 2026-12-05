@@ -9,7 +9,7 @@
 const { generateKeyPair, exportJWK, SignJWT } = require('jose');
 const jwkService = require('../services/core/jwk');
 const groupApi = require('../services/collective-reservations-api.service');
-const { assertLiveCollectiveConsent } = require('../services/utils/collective-access-policy');
+const { assertLiveCollectiveConsent } = require('../services/utils/collective-access-policy.mts');
 
 const ISSUER = 'https://provider.example';
 const APP = 'https://paper.example/app';

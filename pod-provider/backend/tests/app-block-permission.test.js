@@ -22,8 +22,8 @@ const fs = require('fs');
 const path = require('path');
 const userSettings = require('../services/dashboard/user-settings-api.service');
 const apBlockEnforcement = require('../services/activitypub-block-enforcement.service');
-const { validateAppConsent, KNOWN_CONSENT_SCOPES } = require('../lib/user-settings-validators');
-const { scopesFromSpecialRights } = require('../lib/app-block-permissions');
+const { validateAppConsent, KNOWN_CONSENT_SCOPES } = require('../lib/user-settings-validators.mts');
+const { scopesFromSpecialRights } = require('../lib/app-block-permissions.mts');
 const { createFakePodCall, createFakePodState } = require('./fixtures/block-enforcement-fake-pod');
 
 const ALICE = 'https://pod.example/alice';

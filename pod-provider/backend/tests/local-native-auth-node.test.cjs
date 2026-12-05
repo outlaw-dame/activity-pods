@@ -7,7 +7,7 @@ const { Pool } = require('pg');
 const NativeAccount = require('@semapps/auth/dist/services/account.js').default;
 const { TripleStoreAdapter } = require('@semapps/triplestore');
 const { localNativeAccountStore } = require('../candidates/local-native-account-store');
-const accountEnrollment = require('../middlewares/account-enrollment');
+const { AccountEnrollmentMiddleware: accountEnrollment } = require('../middlewares/account-enrollment.mts');
 
 test('native signup stores a bcrypt account, attaches the reserved owner and enforces the login fence after restart', async () => {
   const username = 'claimtest-' + randomUUID().slice(0,8);

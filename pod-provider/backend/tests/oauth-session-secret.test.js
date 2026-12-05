@@ -5,7 +5,7 @@ const crypto = require('crypto');
 // The real config needs the full backend environment; only BASE_URL is read here.
 jest.mock('../config/config', () => ({ BASE_URL: 'https://pods.example' }));
 
-const { resolveOauthSessionSecret } = require('../lib/oauth-session-secret');
+const { resolveOauthSessionSecret } = require('../lib/oauth-session-secret.mts');
 
 const fresh = () => crypto.randomBytes(32).toString('hex');
 // The old built-in value, built at runtime so the literal never sits in the source.

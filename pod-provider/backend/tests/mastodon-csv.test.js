@@ -1,4 +1,4 @@
-const { readCsvRecords, parseMastodonCsv, normalizeDomain, mapWithConcurrency } = require('../utils/mastodon-csv');
+const { readCsvRecords, parseMastodonCsv, normalizeDomain, mapWithConcurrency } = require('../utils/mastodon-csv.mts');
 
 describe('Mastodon CSV import parsing', () => {
   test('readCsvRecords handles quotes, doubled quotes, CRLF and blank lines', () => {

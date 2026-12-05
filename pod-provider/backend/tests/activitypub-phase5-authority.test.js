@@ -1,6 +1,6 @@
 'use strict';
 
-const { resolvePhase5RemoteAuthority } = require('../lib/activitypub-phase5-authority');
+const { resolvePhase5RemoteAuthority } = require('../lib/activitypub-phase5-authority.mts');
 
 function withUnsetNodeEnv(callback) {
   const previous = process.env.NODE_ENV;

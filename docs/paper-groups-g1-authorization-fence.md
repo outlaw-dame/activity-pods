@@ -17,7 +17,7 @@ PR #117 does not meet this invariant. Its pre/post consent checks correctly fail
 - `pod-provider/backend/services/sai/access-authorizations.js`: `generateFromAccessNeedGroups` replaces/deletes authorizations; `post` and `delete` hooks update the authorization registry, special-right handling and matching access grants; `deleteOrphans` also deletes authorizations.
 - `pod-provider/backend/services/sai/access-grants.js`: derived `AccessGrant` resources, not an independent consent authority. A grant's existence must never override revoked `AccessAuthorization`.
 - `pod-provider/backend/services/sai/auth-registry.js`: index/reference management, not a serialized consent ledger.
-- `pod-provider/backend/services/utils/collective-access-policy.js`: validates provider app allowlist, local account, app registration, and current SAI special rights.
+- `pod-provider/backend/services/utils/collective-access-policy.mts`: validates provider app allowlist, local account, app registration, and current SAI special rights.
 - `pod-provider/backend/services/collective-reservations.service.js`: transactionally conditional Fuseki reservation and post-write consent check, but SAI consent reads and the settings dataset write are independent.
 - `pod-provider/backend/services/collective-reservations-api.service.js`: Solid-OIDC-facing route gated by `PROVIDER_COLLECTIVES_RESERVATIONS_ENABLED` and `PROVIDER_COLLECTIVES_API_ENABLED`.
 

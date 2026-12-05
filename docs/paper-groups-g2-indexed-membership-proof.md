@@ -44,7 +44,7 @@ epoch makes all previously indexed reads unavailable.
 
 ## Bounded write amplification: base-plus-delta candidate
 
-A separate pure, IO-free `collective-membership-delta-merge.js` kernel
+A separate pure, IO-free `collective-membership-delta-merge.mts` kernel
 bounds a prospective revision-aware overlay to **512 changed actor keys**
 and merges it into at most **8 verified base pages** of 100 members each.
 It handles added/role-changed members and removals (including bans/leaves),

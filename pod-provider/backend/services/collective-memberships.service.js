@@ -12,10 +12,10 @@
  */
 const crypto = require('node:crypto');
 const { MoleculerError } = require('moleculer').Errors;
-const { CONSENT_BRIDGE_RELEASED } = require('./utils/collective-release-gate');
-const { parseApprovedApps, assertLiveCollectiveConsent } = require('./utils/collective-access-policy');
-const rdf = require('../utils/collective-membership-rdf');
-const membershipGrant = require('./utils/collective-membership-grant');
+const { CONSENT_BRIDGE_RELEASED } = require('./utils/collective-release-gate.mts');
+const { parseApprovedApps, assertLiveCollectiveConsent } = require('./utils/collective-access-policy.mts');
+const rdf = require('../utils/collective-membership-rdf.mts');
+const membershipGrant = require('./utils/collective-membership-grant.mts');
 
 const PURPOSE = membershipGrant.PURPOSE;
 const NS = 'http://activitypods.org/ns/core#';

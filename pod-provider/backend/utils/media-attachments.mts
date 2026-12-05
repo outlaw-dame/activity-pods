@@ -1,6 +1,4 @@
-import textSanitize from './text-sanitize.js';
-
-const { cleanText } = textSanitize;
+import { cleanText } from './text-sanitize.mts';
 
 /**
  * FEP-1311: Media Attachments normalization for AP-side objects.

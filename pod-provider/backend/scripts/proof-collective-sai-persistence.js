@@ -18,7 +18,7 @@ const access = require('../services/sai/access-authorizations');
 const registration = require('../services/sai/app-registrations');
 const fence = require('../services/collective-consent-fence.service');
 const reservation = require('../services/collective-reservations.service');
-const { reserveFingerprint } = require('../services/utils/collective-grant-claims');
+const { reserveFingerprint } = require('../services/utils/collective-grant-claims.mts');
 
 const origin = (process.env.FUSEKI_URL || 'http://127.0.0.1:3040').replace(/\/+$/u, '');
 const credentials = 'Basic ' + Buffer.from((process.env.FUSEKI_USER || 'admin') + ':' +

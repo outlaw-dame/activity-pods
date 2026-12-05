@@ -1,4 +1,4 @@
-const { findScopedRecord } = require('../utils/sai-scoped-lookup');
+const { findScopedRecord } = require('../utils/sai-scoped-lookup.mts');
 const { ControlledContainerMixin, arrayOf } = require('@semapps/ldp');
 const { MIME_TYPES } = require('@semapps/mime-types');
 const { beforeSaiMutation } = require('../utils/atproto-sai-native-fence');
@@ -134,7 +134,7 @@ module.exports = {
               uri: appUri,
               read: accessMode.includes('acl:Read'),
               // Append on the container itself lets an append-only application POST new resources
-              // (middlewares/ldp-write-permissions.js checks it); default.append only covers contained resources.
+              // (middlewares/ldp-write-permissions.mts checks it); default.append only covers contained resources.
               append: accessMode.includes('acl:Append'),
               write: accessMode.includes('acl:Write')
             },

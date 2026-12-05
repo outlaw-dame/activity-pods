@@ -1,6 +1,6 @@
 'use strict';
 
-const gate = require('../services/utils/collective-release-gate');
+const gate = require('../services/utils/collective-release-gate.mts');
 const reservations = require('../services/collective-reservations.service');
 const api = require('../services/collective-reservations-api.service');
 const leases = require('../services/collective-provisioning-leases.service');
@@ -8,7 +8,11 @@ const leases = require('../services/collective-provisioning-leases.service');
 describe('incomplete SAI bridge cannot be enabled with environment variables', () => {
   test('a code-reviewed release fuse stays closed', () => {
     expect(gate).toEqual({ CONSENT_BRIDGE_RELEASED: false });
-    expect(Object.isFrozen(gate)).toBe(true);
+    // An ES module's exports are read-only bindings: the fuse cannot be flipped at runtime.
+    expect(() => {
+      gate.CONSENT_BRIDGE_RELEASED = true;
+    }).toThrow(TypeError);
+    expect(gate.CONSENT_BRIDGE_RELEASED).toBe(false);
     expect(reservations.settings.enabled).toBe(false);
     expect(api.settings.enabled).toBe(false);
     expect(leases.settings.enabled).toBe(false);

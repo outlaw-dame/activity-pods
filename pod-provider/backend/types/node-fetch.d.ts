@@ -12,6 +12,7 @@ declare module 'node-fetch' {
   interface Response {
     readonly ok: boolean;
     readonly status: number;
+    readonly statusText: string;
     readonly headers: Headers;
     readonly body: NodeJS.ReadableStream;
     json(): Promise<unknown>;
@@ -26,6 +27,7 @@ declare module 'node-fetch' {
     signal?: AbortSignal;
     follow?: number;
     timeout?: number;
+    size?: number;
     agent?: HttpAgent | HttpsAgent | ((parsedUrl: URL) => HttpAgent | HttpsAgent);
   }
 

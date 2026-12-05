@@ -31,7 +31,7 @@ runs in production is the code in the repository.
   re-require a module to reset it keep the old code until the process restarts. Jest
   is not affected; it has its own module registry.
 
-`utils/wasm-memory-cap.mts`, its caller `services/utils/app-sparql-sandbox-worker.js`
+`utils/wasm-memory-cap.mts`, its caller `services/utils/app-sparql-sandbox-worker.mts`
 and its test `tests/wasm-memory-cap.test.mts` are the first converted module and the
 reference for the pattern.
 

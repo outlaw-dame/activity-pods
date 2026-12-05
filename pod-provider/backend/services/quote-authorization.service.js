@@ -55,7 +55,7 @@ const {
   names,
   sameIri,
   sameOrigin
-} = require('../lib/actor-binding');
+} = require('../lib/actor-binding.mts');
 const {
   STAMPS_SERVICE,
   authorsOf,
@@ -66,7 +66,7 @@ const {
   namesOfPost,
   quoteAuthorizationContext,
   quotedIrisOf
-} = require('../lib/quote-authorization');
+} = require('../lib/quote-authorization.mts');
 const { findActorDomainBlock } = require('../middlewares/trust-evaluator');
 
 const AS_CONTEXT = 'https://www.w3.org/ns/activitystreams';

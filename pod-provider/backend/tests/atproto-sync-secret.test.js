@@ -7,7 +7,7 @@ jest.mock('@semapps/triplestore', () => ({
   sanitizeSparqlQuery: (strings, ...values) => String.raw(strings, ...values)
 }));
 
-const { decryptWithKey, encryptWithKey, resolveAtprotoSyncKeys } = require('../lib/atproto-sync-secret');
+const { decryptWithKey, encryptWithKey, resolveAtprotoSyncKeys } = require('../lib/atproto-sync-secret.mts');
 
 const fresh = () => crypto.randomBytes(32).toString('hex');
 const sha256 = value => crypto.createHash('sha256').update(value, 'utf8').digest();

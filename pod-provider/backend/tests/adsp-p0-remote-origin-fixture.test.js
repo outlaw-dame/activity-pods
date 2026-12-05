@@ -7,7 +7,7 @@ const {
   REMOTE_DELIVERY_PLANNED_EVENT,
   validateRemoteActorUri
 } = require('../scripts/adsp-p0-remote-origin-fixture');
-const { computeDeliveryPlanIntentId } = require('../utils/activitypub-delivery-plan');
+const { computeDeliveryPlanIntentId } = require('../utils/activitypub-delivery-plan.mts');
 
 const ACTIVITY_ID = 'https://pods.example/alice/as/activity/1';
 const SENDER_WEB_ID = 'https://pods.example/alice';

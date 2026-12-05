@@ -7,7 +7,7 @@ const {
   normalizeRunId,
   signupWithCandidateRetries
 } = require('./apdm-phase8-real-measure');
-const { validateDeliveryPlanV1 } = require('../utils/activitypub-delivery-plan');
+const { validateDeliveryPlanV1 } = require('../utils/activitypub-delivery-plan.mts');
 
 const DEFAULT_BASE_URL = 'http://localhost:3000';
 const DEFAULT_TRANSPORTER_URL = 'redis://127.0.0.1:6379/12';

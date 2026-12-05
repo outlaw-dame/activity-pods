@@ -9,7 +9,7 @@ const crypto = require('node:crypto');
 const { ServiceBroker } = require('moleculer');
 const jwt = require('jsonwebtoken');
 const JwtService = require('@semapps/auth/dist/services/jwt.js').default;
-const AccountEnrollment = require('../middlewares/account-enrollment');
+const { AccountEnrollmentMiddleware: AccountEnrollment } = require('../middlewares/account-enrollment.mts');
 
 test('real broker and RS256 service fence incomplete accounts across password, token mint and token use', async () => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'paper-enrollment-'));

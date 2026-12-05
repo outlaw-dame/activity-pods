@@ -4,7 +4,7 @@ process.env.SEMAPPS_AVAILABLE_LOCALES ||= 'en';
 process.env.SEMAPPS_AUTH_RESERVED_USER_NAMES ||= 'admin';
 
 const service = require('../services/activitypub-delivery-reconciler.service');
-const { resolveLocalFollowersUri } = require('../utils/activitypub-delivery-planner');
+const { resolveLocalFollowersUri } = require('../utils/activitypub-delivery-planner.mts');
 
 const SENDER = 'https://pods.example/alice';
 const FOLLOWERS = `${SENDER}/followers`;

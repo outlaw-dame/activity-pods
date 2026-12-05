@@ -19,8 +19,12 @@ jest.mock('@semapps/ldp', () => ({
 }));
 
 const oxigraph = require('oxigraph');
-const AppControlMiddleware = require('../middlewares/app-control');
-const { executeAppSparqlQuery, readSandboxConfig, constructQuery } = require('../services/utils/app-sparql-sandbox');
+const { AppControlMiddleware } = require('../middlewares/app-control.mts');
+const {
+  executeAppSparqlQuery,
+  readSandboxConfig,
+  constructQuery
+} = require('../services/utils/app-sparql-sandbox.mts');
 
 jest.setTimeout(30000);
 

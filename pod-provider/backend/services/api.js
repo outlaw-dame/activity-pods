@@ -88,7 +88,7 @@ module.exports = {
       throw new E.UnAuthorizedError(E.ERR_NO_TOKEN);
     },
     // Remember which identity came from a verified HTTP signature (signed fetch), so that
-    // middlewares/block-enforcement.js can answer the pod owner's blocked actors with a 404.
+    // middlewares/block-enforcement.mts can answer the pod owner's blocked actors with a 404.
     markSignedRequest(ctx) {
       const { webId } = ctx.meta;
       if (typeof webId === 'string' && /^https?:\/\//u.test(webId)) {

@@ -2,7 +2,7 @@
 
 const Redis = require('ioredis');
 const { ServiceBroker, Cachers } = require('moleculer');
-const { IndexedRedisCacher, parseIndexablePattern, splitKey } = require('../lib/indexed-redis-cacher');
+const { IndexedRedisCacher, parseIndexablePattern, splitKey } = require('../lib/indexed-redis-cacher.mts');
 
 const REDIS_URL = process.env.APDM_TEST_REDIS_URL || 'redis://127.0.0.1:6379/15';
 

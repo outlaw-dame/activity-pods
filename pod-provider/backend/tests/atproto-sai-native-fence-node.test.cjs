@@ -35,7 +35,7 @@ const native = load(path.join(backend, 'services/utils/atproto-sai-native-fence.
   moleculer: { Errors: { MoleculerError } },
   '../../candidates/atproto-signed-repo-proof/pod-account-lookup.cjs': account,
   '../../candidates/atproto-signed-repo-proof/pod-consent-fence.cjs': consent,
-  '../../utils/atproto-canonical-pg-authority': {
+  '../../utils/atproto-canonical-pg-authority.mts': {
     getProviderAtprotoPgAuthority: (...args) => getPgAuthority(...args)
   }
 });
@@ -327,7 +327,7 @@ test('actual AccessGrant and DataGrant hooks use persisted pre-delete identity',
   const stubLdp = { ControlledContainerMixin: {} };
   for (const serviceName of ['access-grants', 'data-grants']) {
     const s = load(path.join(backend, 'services/sai/' + serviceName + '.js'), {
-      '../utils/sai-scoped-lookup': require('../services/utils/sai-scoped-lookup'),
+      '../utils/sai-scoped-lookup.mts': require('../services/utils/sai-scoped-lookup.mts'),
     '../utils/atproto-sai-native-fence': native,
       '@semapps/ldp': stubLdp
     });
@@ -350,10 +350,10 @@ test('actual AccessGrant and DataGrant hooks use persisted pre-delete identity',
 test('native AccessAuthorization post honors the ATProto fence even when Group bridge is off', async () => {
   env(true);
   const s = load(path.join(backend, 'services/sai/access-authorizations.js'), {
-    '../utils/sai-scoped-lookup': require('../services/utils/sai-scoped-lookup'),
+    '../utils/sai-scoped-lookup.mts': require('../services/utils/sai-scoped-lookup.mts'),
     '../utils/atproto-sai-native-fence': native,
-    '../utils/collective-special-rights': { isGroupRight: () => false, onlyGroupRights: () => false },
-    '../../lib/app-block-permissions': require('../lib/app-block-permissions'),
+    '../utils/collective-special-rights.mts': { isGroupRight: () => false, onlyGroupRights: () => false },
+    '../../lib/app-block-permissions.mts': require('../lib/app-block-permissions.mts'),
     '@semapps/ldp': { ControlledContainerMixin: {}, arrayOf: x => Array.isArray(x) ? x : x ? [x] : [] },
     '@semapps/mime-types': { MIME_TYPES: { JSON: 'application/json' } }
   });
@@ -452,7 +452,7 @@ test('duplicate, unbounded and noncanonical app allowlists fail before any broke
 });
 
 test('native SAI grant and authorization lookups require a unique owner, application and need', async () => {
-  const { findScopedRecord } = require('../services/utils/sai-scoped-lookup');
+  const { findScopedRecord } = require('../services/utils/sai-scoped-lookup.mts');
   for (const prefix of ['access', 'data']) {
     const group = prefix === 'access';
     const needProperty = group ? 'hasAccessNeedGroup' : 'satisfiesAccessNeed';
@@ -460,10 +460,10 @@ test('native SAI grant and authorization lookups require a unique owner, applica
     const need = origin + '/needs/read-profile';
     for (const kind of ['grants', 'authorizations']) {
       const schema = load(path.join(backend, 'services/sai/' + prefix + '-' + kind + '.js'), {
-        '../utils/sai-scoped-lookup': { findScopedRecord },
+        '../utils/sai-scoped-lookup.mts': { findScopedRecord },
         '../utils/atproto-sai-native-fence': native,
-        '../utils/collective-special-rights': {},
-        '../../lib/app-block-permissions': require('../lib/app-block-permissions'),
+        '../utils/collective-special-rights.mts': {},
+        '../../lib/app-block-permissions.mts': require('../lib/app-block-permissions.mts'),
         '@semapps/mime-types': { MIME_TYPES: {} },
         '@semapps/ldp': { ControlledContainerMixin: {} }
       });

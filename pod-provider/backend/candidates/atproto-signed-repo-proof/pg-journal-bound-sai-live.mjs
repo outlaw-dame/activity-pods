@@ -13,7 +13,7 @@ import {createSignedSingleRecordWriter} from './single-record-writer.mjs';
 import {verifySignedSingleRecordSnapshot} from './signed-single-record.mjs';
 import {createDisposableJournalBoundSaiAttestor} from './journal-bound-sai-pg-attestor.mjs';
 const require=createRequire(import.meta.url);
-const {createCanonicalAtprotoPgAuthority}=require('../../utils/atproto-canonical-pg-authority.js');
+const {createCanonicalAtprotoPgAuthority}=require('../../utils/atproto-canonical-pg-authority.mts');
 const {createDisposableJournalBoundConsentIssuer}=require('../journal-bound-consent-issuer');
 const DSN='postgres://paper_probe:probe_local_only@127.0.0.1:5548/atproto_signed_repo_proof_test';
 if(process.env.NODE_ENV!=='test'||

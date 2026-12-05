@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Proof for utils/triplestore-dataset-delete.js against a real store: a Pod dataset created like production (admin
+ * Proof for utils/triplestore-dataset-delete.mts against a real store: a Pod dataset created like production (admin
  * form, dbName + dbType=tdb2), holding a note and a WebACL triple (which makes SemApps 1.3.6 call it "secure"), is
  * deleted through the backend's dataset service. Then a new Pod with the SAME name must start empty: the old Pod's
  * data must not come back.
@@ -15,7 +15,7 @@ const fs = require('fs');
 const path = require('path');
 const { ServiceBroker } = require('moleculer');
 const { DatasetService } = require('@semapps/triplestore');
-const { datasetDeleteAction } = require('../utils/triplestore-dataset-delete');
+const { datasetDeleteAction } = require('../utils/triplestore-dataset-delete.mts');
 
 const STORE_URL = process.env.STORE_URL || 'http://127.0.0.1:3030/';
 const STORE_USER = process.env.STORE_USER || 'admin';

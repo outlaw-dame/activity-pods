@@ -574,6 +574,11 @@ try {
   await assert.rejects(recoveryAdmin.assertClaimCurrent(recoveryTicket));
   assert.equal(await observe(),true);
   assert.deepEqual((await retrieve()).rows,[{payload:recoveryMaterial.payload,signature:recoveryMaterial.signature}]);
+  for(const wrong of [[PROVIDER,'b'.repeat(64),row.reservation_id,recoveryProof.sha256],
+    [PROVIDER,APP,crypto.randomUUID(),recoveryProof.sha256],[PROVIDER,APP,row.reservation_id,Buffer.alloc(32,9)]])
+    assert.equal((await reader.query(retrieveSql,wrong)).rowCount,0);
+  await assert.rejects(root.query('UPDATE paper_dataset_admin_proof.claims SET signed_ticket_signature=$1 WHERE reservation_id=$2',
+    [Buffer.alloc(64,7),row.reservation_id]),e=>e?.code==='23514');
   for(const [index,value] of [[0,'https://other.up.railway.app/provider'],[1,'b'.repeat(64)],
     [2,crypto.randomUUID()],[3,input.username],[4,webid],[5,recoveryTicket.claim.expiresAtMs+1],[6,Buffer.alloc(32,9)]]){
     const wrong=[...observationArgs];wrong[index]=value;assert.equal(await observe(wrong),false);

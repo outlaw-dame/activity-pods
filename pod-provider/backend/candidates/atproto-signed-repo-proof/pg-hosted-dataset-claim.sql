@@ -116,7 +116,8 @@ BEGIN
     p_provider,p_reservation,p_dataset,p_webid,p_expiry_ms);
   RETURN EXISTS (SELECT 1 FROM paper_dataset_admin_proof.claims c
     WHERE c.dataset=p_dataset AND c.owner_webid=p_webid AND c.reservation_id=p_reservation
-      AND c.signed_ticket_sha256=p_digest AND c.state='pending');
+      AND c.signed_ticket_sha256=p_digest AND c.state='pending'
+      AND c.signed_ticket_payload IS NOT NULL AND c.signed_ticket_signature IS NOT NULL);
 END;
 $$;
 REVOKE ALL ON FUNCTION paper_account_reservation_proof.hosted_dataset_claim_scope(

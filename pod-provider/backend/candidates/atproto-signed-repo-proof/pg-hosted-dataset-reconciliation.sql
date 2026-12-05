@@ -59,11 +59,11 @@ GRANT EXECUTE ON FUNCTION paper_account_reservation_proof.hosted_expired_dataset
 CREATE FUNCTION paper_account_reservation_proof.hosted_read_expired_dataset_ticket(
   p_provider text,p_app text,p_reservation uuid,p_digest bytea
 ) RETURNS TABLE(payload bytea,signature bytea)
-LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 DECLARE d text; w text; expiry bigint; material bytea; sig bytea;
 BEGIN
   IF p_provider IS NULL OR length(p_provider)>256 OR p_app IS NULL OR
-    p_app !~ '^[a-f0-9]{64} OR p_reservation IS NULL OR p_digest IS NULL OR octet_length(p_digest)<>32
+    p_app !~ '^[a-f0-9]{64}$' OR p_reservation IS NULL OR p_digest IS NULL OR octet_length(p_digest)<>32
   THEN RETURN; END IF;
   SELECT r.username,r.expected_webid,floor(extract(epoch FROM r.lease_expires_at)*1000)::bigint
   INTO d,w,expiry FROM paper_account_reservation_proof.reservations r
@@ -84,7 +84,7 @@ BEGIN
     p_provider,p_app,p_reservation,d,w,expiry,p_digest) THEN RETURN; END IF;
   RETURN QUERY SELECT material,sig;
 END;
-$;
+$$;
 REVOKE ALL ON FUNCTION paper_account_reservation_proof.hosted_read_expired_dataset_ticket(
   text,text,uuid,bytea) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION paper_account_reservation_proof.hosted_read_expired_dataset_ticket(

@@ -19,6 +19,7 @@ on:
       - 'pod-provider/backend/utils/paper-postgres-tls.js'
       - 'pod-provider/backend/scripts/sign-staging-authorization.cjs'
       - 'pod-provider/backend/tests/paper-release-mode-node.test.cjs'
+      - 'pod-provider/backend/tests/paper-hosted-reconciler-node.test.cjs'
       - 'pod-provider/backend/tests/paper-hosted-staging-gates-node.test.cjs'
       - 'pod-provider/backend/tests/paper-hosted-staging-durable-grant-node.test.cjs'
       - 'pod-provider/backend/services/provider-capabilities.service.js'
@@ -76,3 +77,5 @@ jobs:
         run: node --test pod-provider/backend/tests/paper-hosted-peer-channel.test.cjs
       - name: Independent historical dataset receipt verification
         run: node --test pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-creation-evidence.test.mjs
+      - name: Signed exact-scope reconciliation admission and offline signer
+        run: node --test pod-provider/backend/tests/paper-hosted-reconciler-node.test.cjs

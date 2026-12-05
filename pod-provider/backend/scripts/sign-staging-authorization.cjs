@@ -37,6 +37,9 @@
  *   and --fuseki-ca-sha256 plus --fuseki-cert-sha256. Mount the matching CA
  *   PEM owner-only at PAPER_HELPER_TRANSPORT_FILE in that service. This
  *   authorizes storage identity only, not a listener or signup activation.
+ *   For dataset-reconciler V4, use --role dataset-reconciler with
+ *   --app-scope --reservation-id --ticket-sha256 and optional --minutes 1..15.
+ *   The legacy Fuseki origin is deployment context only; no storage access.
  *   Sign separately for each helper service. Never reuse a provider document.
  *   sign-peer --payload-file /absolute/peer.json --provider-base /absolute/provider.json
  *     --helper-base /absolute/helper.json reads the offline Ed25519 key from stdin.
@@ -143,13 +146,18 @@ async function main() {
   const storageArgs = ['fuseki-ca-sha256', 'fuseki-cert-sha256'];
   const storage = helper && storageArgs.some(name => a[name] !== undefined);
   if (storage) required.push(...storageArgs);
-  if (network && storage) fail('Cannot mix helper network and storage authorization versions');
-  const allowed = [...required, 'days', ...(!helper ? ['pg-ca-sha256'] : [])];
+  const recovery = helper && a.role === 'dataset-reconciler';
+  if (recovery) required.push('app-scope', 'reservation-id', 'ticket-sha256');
+  if (Number(network) + Number(storage) + Number(recovery) > 1) fail('Cannot mix helper authorization versions');
+  const allowed = [...required, ...(recovery ? ['minutes'] : ['days']), ...(!helper ? ['pg-ca-sha256'] : [])];
   if (required.some(name => a[name] === undefined) || Object.keys(a).some(name => !allowed.includes(name))) {
     fail('Missing or unknown argument');
   }
   const days = a.days === undefined ? 7 : Number(a.days);
   if (!Number.isInteger(days) || days < 1 || days > 7) fail('--days must be an integer from 1 to 7');
+
+  const minutes = a.minutes === undefined ? 10 : Number(a.minutes);
+  if (recovery && (!Number.isInteger(minutes) || minutes < 1 || minutes > 15)) fail('--minutes must be an integer from 1 to 15');
 
   let privateKey;
   try {
@@ -159,7 +167,7 @@ async function main() {
 
   const notBefore = Math.floor(Date.now() / 1000);
   const payload = {
-    v: storage ? 3 : (network || (!helper && a['pg-ca-sha256'] !== undefined) ? 2 : 1),
+    v: recovery ? 4 : storage ? 3 : (network || (!helper && a['pg-ca-sha256'] !== undefined) ? 2 : 1),
     mode: helper ? 'hosted-staging-helper' : 'hosted-staging',
     railwayProjectId: a.project,
     railwayEnvironmentId: a.environment,
@@ -167,7 +175,7 @@ async function main() {
     postgres: { host: a['pg-host'], database: a['pg-database'] },
     fuseki: a.fuseki,
     notBefore,
-    expiresAt: notBefore + days * 24 * 60 * 60,
+    expiresAt: notBefore + (recovery ? minutes * 60 : days * 24 * 60 * 60),
     ...(helper ? { role: a.role, railwayServiceId: a.service, privateDomain: a['private-domain'],
       postgresCaSha256: a['pg-ca-sha256'], claimIssuerKeySha256: a['claim-key-sha256'] } :
       (a['pg-ca-sha256'] !== undefined ? { postgresCaSha256: a['pg-ca-sha256'] } : {})),
@@ -176,6 +184,8 @@ async function main() {
       coordinatorCertSha256: a['coordinator-cert-sha256'], issuerCertSha256: a['issuer-cert-sha256'],
       caSha256: a['transport-ca-sha256']
     } } : {}),
+    ...(recovery ? { reconciliation: { appScope:a['app-scope'], reservationId:a['reservation-id'],
+      ticketSha256:a['ticket-sha256'] } } : {}),
     ...(storage ? { fusekiTls: {
       caSha256: a['fuseki-ca-sha256'], certSha256: a['fuseki-cert-sha256']
     } } : {})

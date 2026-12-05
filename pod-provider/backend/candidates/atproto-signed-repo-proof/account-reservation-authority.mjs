@@ -9,7 +9,7 @@
 import helperConfig from '../../utils/paper-hosted-helper-config.js';
 import { Pool } from 'pg';
 import { deriveBoundDatasetClaim } from './account-reservation-issuer.mjs';
-import { verifyScopedDatasetClaim } from './dataset-claim-codec.mjs';
+import { verifyScopedDatasetClaim, verifyExpiredScopedDatasetClaim } from './dataset-claim-codec.mjs';
 import { makeHostedIssuerProtocol } from './hosted-claim-issuer-protocol.mjs';
 import transportLoader from '../../utils/paper-hosted-helper-transport.js';
 import { listenHostedIssuer, makeHostedIssuerClient } from './hosted-issuer-https.mjs';
@@ -208,7 +208,8 @@ async function assertReservationSqlPrivileges(pool, kind) {
   const expectedRole = kind === 'worker' ? 'paper_account_proof_worker' :
     kind === 'precompletion' ? 'paper_account_precompletion_worker' :
     kind === 'hosted-issuer' ? 'paper_account_hosted_issuer' :
-    kind === 'dataset-admin' ? 'paper_dataset_hosted_admin' : 'paper_account_proof_issuer';
+    kind === 'dataset-admin' ? 'paper_dataset_hosted_admin' :
+    kind === 'dataset-reconciler' ? 'paper_dataset_reconcile_reader' : 'paper_account_proof_issuer';
   const result = await pool.query(`
     SELECT current_user AS role_name,
       current_setting('server_version_num')::int AS version,
@@ -300,6 +301,8 @@ async function assertHostedConnection(client, config, kind) {
   ] : kind === 'dataset-admin' ? [
     'hosted_consume_dataset_claim(text,uuid,text,text,bigint,bytea)',
     'hosted_assert_dataset_claim(text,uuid,text,text,bigint,bytea)'
+  ] : kind === 'dataset-reconciler' ? [
+    'hosted_expired_dataset_claim_is_pending(text,text,uuid,text,text,bigint,bytea)'
   ] : [
     'hosted_dataset_binding_is_live(text,text,uuid,uuid,text,text)',
     'hosted_dataset_claim_lease(text,text,uuid,uuid,text,text)'
@@ -364,7 +367,8 @@ function hostedUnavailable() {
 async function openHostedReservation(role, signClaims = false, config = helperConfig.loadHostedHelperConfig(role)) {
   config.assertCurrent();
   const kind = role === 'coordinator' ? 'precompletion' :
-    role === 'dataset-admin' ? 'dataset-admin' : 'hosted-issuer';
+    role === 'dataset-admin' ? 'dataset-admin' :
+    role === 'dataset-reconciler' ? 'dataset-reconciler' : 'hosted-issuer';
   const pool = new Pool(config.postgres);
   pool.on('error', () => {}); // Never log a connection string or credentials.
   let closed = false;
@@ -405,6 +409,29 @@ async function openHostedReservation(role, signClaims = false, config = helperCo
     const close = async () => {
       if (!closed) { closed = true; await pool.end(); }
     };
+    if (role === 'dataset-reconciler') {
+      const origin=config.authorization.origins.provider;
+      const scope=config.authorization.reconciliation;
+      let active=0;
+      return Object.freeze({
+        async observeExpiredClaim(ticket) {
+          admit();
+          if(active>=2)throw hostedUnavailable();
+          active++;
+          try{
+            const proof=verifyExpiredScopedDatasetClaim(ticket,config.credentials.claimIssuerPublicKey,origin);
+            if(proof.reservationId!==scope.reservationId || proof.sha256.toString('hex')!==scope.ticketSha256) deny();
+            const values=[origin+'/provider',scope.appScope,proof.reservationId,proof.dataset,proof.ownerWebid,
+              ticket.claim.expiresAtMs,proof.sha256];
+            const result=await checkedQuery(
+              'SELECT paper_account_reservation_proof.hosted_expired_dataset_claim_is_pending($1,$2,$3,$4,$5,$6,$7) AS pending',values);
+            if(result.rowCount!==1 || result.rows[0]?.pending!==true) deny();
+            return Object.freeze({outcome:'pending_claim_observed'});
+          }finally{active--;}
+        },
+        close
+      });
+    }
     if (role === 'dataset-admin') {
       const origin = config.authorization.origins.provider;
       const verify = ticket => {
@@ -571,4 +598,9 @@ export function openHostedDatasetAdminServer(){
     provision:makeHostedDatasetProtocol({secret:link.macKey,publicKey:link.publicKey,providerOrigin:link.providerOrigin,
       provisioner,admit:link.assertCurrent})
   }));
+}
+
+// SQL-only historical observation; no storage or completion capability.
+export function openHostedDatasetReconciliationReader() {
+  return openHostedReservation('dataset-reconciler');
 }

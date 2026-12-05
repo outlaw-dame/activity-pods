@@ -185,7 +185,7 @@ function verifyDeploymentPayload(payload, env, now, fusekiProtocol = 'http:') {
       nowSeconds + CLOCK_SKEW_SECONDS < notBefore || nowSeconds >= expiresAt) refuse();
 }
 
-const HELPER_ROLES = Object.freeze(['coordinator', 'issuer', 'dataset-admin']);
+const HELPER_ROLES = Object.freeze(['coordinator', 'issuer', 'dataset-admin', 'dataset-reconciler']);
 const HELPER_PAYLOAD_KEYS = Object.freeze([...PAYLOAD_KEYS,
   'role', 'railwayServiceId', 'privateDomain', 'postgresCaSha256', 'claimIssuerKeySha256']);
 // Network-capable helper authorizations bind both ends of the one allowed
@@ -242,12 +242,14 @@ function verifyHostedHelperAuthorization(text, expectedRole, {
     if (!HELPER_ROLES.includes(expectedRole) || env.NODE_ENV !== 'production' ||
         env.PAPER_RELEASE_MODE !== 'hosted-staging-helper' ||
         Object.keys(env).some(name => !HELPER_ENV_KEYS.includes(name)) ||
-        (env.PAPER_HOSTED_PEER_CHANNEL_FILE !== undefined && expectedRole === 'issuer')) refuse();
+        (env.PAPER_HOSTED_PEER_CHANNEL_FILE !== undefined && ['issuer','dataset-reconciler'].includes(expectedRole))) refuse();
     const payload = verifySignedPayload(text, trustedKeys);
     const network = payload.v === 2;
     const storage = payload.v === 3;
-    const extraKeys = network ? ['transport'] : storage ? ['fusekiTls'] : [];
-    if ((!network && !storage && payload.v !== 1) ||
+    const recovery = payload.v === 4;
+    const extraKeys = network ? ['transport'] : storage ? ['fusekiTls'] : recovery ? ['reconciliation'] : [];
+    if ((!network && !storage && !recovery && payload.v !== 1) ||
+        recovery !== (expectedRole === 'dataset-reconciler') ||
         !exactKeys(payload, [...HELPER_PAYLOAD_KEYS, ...extraKeys]) ||
         payload.mode !== 'hosted-staging-helper' || payload.role !== expectedRole ||
         (!network && !storage && env.PAPER_HELPER_TRANSPORT_FILE !== undefined)) refuse();
@@ -264,10 +266,17 @@ function verifyHostedHelperAuthorization(text, expectedRole, {
         !/^[a-f0-9]{64}$/.test(payload.claimIssuerKeySha256)) refuse();
     if (network) verifyHelperTransport(payload);
     if (storage) verifyFusekiTransport(payload);
+    if (recovery) {
+      const scope = payload.reconciliation;
+      if (payload.expiresAt - payload.notBefore > 900 || Math.floor(now()/1000) < payload.notBefore ||
+          !exactKeys(scope, ['appScope', 'reservationId', 'ticketSha256']) ||
+          !digestHex(scope.appScope) || !railwayId(scope.reservationId) || !digestHex(scope.ticketSha256)) refuse();
+    }
     return Object.freeze({
       mode: payload.mode, role: payload.role,
       ...(network ? { transport: Object.freeze({ ...payload.transport }) } : {}),
       ...(storage ? { fusekiTls: Object.freeze({ ...payload.fusekiTls }) } : {}),
+      ...(recovery ? { reconciliation: Object.freeze({ ...payload.reconciliation }) } : {}),
       railwayProjectId: payload.railwayProjectId, railwayEnvironmentId: payload.railwayEnvironmentId,
       railwayServiceId: payload.railwayServiceId, privateDomain: payload.privateDomain,
       origins: Object.freeze({ ...payload.origins }),

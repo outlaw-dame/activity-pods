@@ -63,3 +63,16 @@ export function verifyScopedDatasetClaim(ticket,publicKey,providerOrigin,now=Dat
     sha256:crypto.createHash('sha256').update(bytes).update(sig).digest()
   });
 }
+
+// Historical signature verification ONLY. No mutation path may use this
+// helper as a replacement for live verification; SQL independently checks
+// expiry, the exact permit and the original pending claim.
+export function verifyExpiredScopedDatasetClaim(ticket,publicKey,providerOrigin,now=Date.now()){
+  object(ticket,['claim','signature']);
+  object(ticket.claim,KEYS);
+  const expiry=ticket.claim.expiresAtMs;
+  if(!Number.isSafeInteger(now)||!Number.isSafeInteger(expiry)||expiry<=0||now<expiry)fail();
+  const proof=verifyScopedDatasetClaim(ticket,publicKey,providerOrigin,expiry-1);
+  if(ticket.claim.nonce!==proof.reservationId)fail();
+  return proof;
+}

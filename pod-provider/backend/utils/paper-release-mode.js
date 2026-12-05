@@ -212,7 +212,7 @@ function verifyHostedHelperAuthorization(text, expectedRole, {
     verifyDeploymentPayload(payload, env, now);
     if (!railwayId(payload.railwayServiceId) || payload.railwayServiceId !== env.RAILWAY_SERVICE_ID ||
         typeof payload.privateDomain !== 'string' ||
-        !/^[a-z0-9-]{1,63}\\.railway\\.internal$/.test(payload.privateDomain) ||
+        !/^[a-z0-9-]{1,63}\.railway\.internal$/.test(payload.privateDomain) ||
         payload.privateDomain !== env.RAILWAY_PRIVATE_DOMAIN ||
         payload.privateDomain === payload.postgres.host ||
         payload.privateDomain === new URL(payload.fuseki).hostname ||
@@ -264,7 +264,6 @@ function verifyHostedStagingAuthorization(text, {
       if (env[name] !== undefined && env[name] !== plc && env[name] !== plc + '/') refuse();
     }
     if (env.APODS_ATPROTO_PLC_DIRECTORY_URL === undefined) refuse();
-
 
     return Object.freeze({
       mode: 'hosted-staging',

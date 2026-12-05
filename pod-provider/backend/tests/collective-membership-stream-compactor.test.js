@@ -1,8 +1,8 @@
 'use strict';
 const { stageCompactedMembership, verifyStagedCompactionManifest,
   readCompactionBaseQuery, decodeCompactionBase } =
-  require('../utils/collective-membership-stream-compactor');
-const index = require('../utils/collective-membership-page-index');
+  require('../utils/collective-membership-stream-compactor.mts');
+const index = require('../utils/collective-membership-page-index.mts');
 const groupId = 'cg_' + 'f'.repeat(32);
 const owner = 'https://provider.example/users/owner';
 const actor = i => 'https://a.example/users/' + String(i).padStart(7, '0');

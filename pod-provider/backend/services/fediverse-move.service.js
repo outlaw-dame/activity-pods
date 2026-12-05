@@ -26,7 +26,7 @@ const fetch = require('node-fetch');
 const { MoleculerError } = require('moleculer').Errors;
 const QueueService = require('moleculer-bull');
 const { ActivitiesHandlerMixin } = require('@semapps/activitypub');
-const { assertSafeTarget, guardedAgent } = require('../utils/oauth-http');
+const { assertSafeTarget, guardedAgent } = require('../utils/oauth-http.mts');
 const { retryWithBackoff } = require('../utils/backoff.mts');
 const { enforceUserRateLimit } = require('../utils/user-rate-limit.mts');
 const { findActorDomainBlock } = require('../middlewares/trust-evaluator');
@@ -54,7 +54,7 @@ const {
   buildMoveLookupQuery,
   buildBlockLookupQuery,
   buildFollowLookupQuery
-} = require('../utils/fediverse-move');
+} = require('../utils/fediverse-move.mts');
 
 const AS_PUBLIC = 'https://www.w3.org/ns/activitystreams#Public';
 const ACTIVITY_ACCEPT =

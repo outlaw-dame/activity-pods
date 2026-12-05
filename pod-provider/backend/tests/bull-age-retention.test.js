@@ -9,7 +9,7 @@ const {
   DELIVERY_HANDOFF_QUEUE,
   DELIVERY_HANDOFF_QUEUE_OPTIONS,
   startDeliveryHandoffRetention
-} = require('../utils/activitypub-delivery-handoff');
+} = require('../utils/activitypub-delivery-handoff.mts');
 const { MAX_AUTOMATIC_RECONCILIATION_LOOKBACK_MS } = require('../utils/activitypub-delivery-reconciliation-policy.mts');
 
 function fakeTimers() {
@@ -211,7 +211,7 @@ describe('Delivery Plan handoff queue retention', () => {
   test('does not use a count limit or the ignored { age } object', () => {
     // Loaded with NODE_ENV=test the options are {}, so check the source as well.
     expect(DELIVERY_HANDOFF_QUEUE_OPTIONS.removeOnComplete).toBeUndefined();
-    const source = fs.readFileSync(path.join(__dirname, '..', 'utils', 'activitypub-delivery-handoff.js'), 'utf8');
+    const source = fs.readFileSync(path.join(__dirname, '..', 'utils', 'activitypub-delivery-handoff.mts'), 'utf8');
     expect(source).not.toMatch(/removeOnComplete\s*:/);
     expect(source).not.toMatch(/removeOnFail\s*:/);
   });

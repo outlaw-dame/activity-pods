@@ -1,6 +1,6 @@
 'use strict';
 const crypto = require('node:crypto');
-const rdf = require('../../utils/collective-membership-rdf');
+const rdf = require('../../utils/collective-membership-rdf.mts');
 const PURPOSE = 'provider.collective.membership.v1';
 
 function requestHash(operation, params) {

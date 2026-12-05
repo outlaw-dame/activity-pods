@@ -8,7 +8,7 @@ const {
   renderArticleShareHtml,
   shouldBackfillArticleShareUrl,
   withPreferredArticleShareUrl
-} = require('../utils/article-share');
+} = require('../utils/article-share.mts');
 
 const baseUrl = 'https://pod.example';
 const objectUri = 'https://pod.example/posts/abc123';

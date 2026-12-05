@@ -2,7 +2,7 @@ const { TripleStoreService, DatasetService } = require('@semapps/triplestore');
 const { MoleculerError } = require('moleculer').Errors;
 const CONFIG = require('../../config/config');
 const { assertNativeProtectedStorageReleased } = require('../utils/atproto-production-release-gate');
-const { datasetDeleteAction } = require('../../utils/triplestore-dataset-delete');
+const { datasetDeleteAction } = require('../../utils/triplestore-dataset-delete.mts');
 const { TriplestoreMirrorMixin } = require('../../mixins/triplestore-mirror');
 
 // Verify the release boundary before the generic RDF update service exists.

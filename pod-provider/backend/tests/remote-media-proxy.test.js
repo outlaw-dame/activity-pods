@@ -10,7 +10,7 @@ const {
   LinksUnavailableError,
   readRemoteMediaSettings,
   linkKey
-} = require('../utils/remote-media-links');
+} = require('../utils/remote-media-links.mts');
 
 const BASE = 'https://pod.example/';
 const ALICE = 'https://pod.example/alice';

@@ -3,7 +3,7 @@ name: Paper Groups G2 — Bounded Streaming Compaction
 on:
   pull_request:
     paths:
-      - 'pod-provider/backend/utils/collective-membership-stream-compactor.js'
+      - 'pod-provider/backend/utils/collective-membership-stream-compactor.mts'
       - 'pod-provider/backend/tests/collective-membership-stream-compactor.test.js'
       - 'pod-provider/backend/scripts/proof-collective-stream-compaction-fuseki.js'
       - '.github/workflows/paper-groups-g2-stream-compactor.yml'
@@ -23,13 +23,14 @@ jobs:
           node-version: '22.18.0'
       - name: Check streaming source/test syntax
         run: |
-          node --check pod-provider/backend/utils/collective-membership-stream-compactor.js
+          node -e "require('./pod-provider/backend/utils/collective-membership-stream-compactor.mts')"
           node --check pod-provider/backend/tests/collective-membership-stream-compactor.test.js
           node --check pod-provider/backend/scripts/proof-collective-stream-compaction-fuseki.js
       - name: Execute bounded staged snapshot correctness tests
         run: |
           set -euo pipefail
-          NODE_ENV=test npm exec --yes --package=jest@29.7.0 -- jest \
+          NODE_ENV=test npm exec --yes --package=jest@29.7.0 --package=esbuild@0.25.4 \
+            --package=esbuild-jest@0.5.0 -- jest \
             --runInBand --testEnvironment=node --runTestsByPath \
             pod-provider/backend/tests/collective-membership-stream-compactor.test.js
       - name: Prove actual TDB2 compaction reads, writes and consent revocation

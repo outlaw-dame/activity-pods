@@ -7,12 +7,12 @@
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const { performance } = require('node:perf_hooks');
-const rdf = require('../utils/collective-membership-rdf');
-const index = require('../utils/collective-membership-page-index');
+const rdf = require('../utils/collective-membership-rdf.mts');
+const index = require('../utils/collective-membership-page-index.mts');
 const {
   readCompactionBaseQuery, decodeCompactionBase,
   stageCompactedMembership, verifyStagedCompactionManifest,
-} = require('../utils/collective-membership-stream-compactor');
+} = require('../utils/collective-membership-stream-compactor.mts');
 if (process.env.G2_BENCH_DISPOSABLE !== 'confirmed') throw Error('Disposable fixture required');
 const host = process.env.FUSEKI_URL;
 if (!host || !/^http:\/\/(?:localhost|127\.0\.0\.1):[0-9]+\/?$/u.test(host)) {

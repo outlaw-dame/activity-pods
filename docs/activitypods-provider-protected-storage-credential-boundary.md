@@ -21,7 +21,7 @@ is introduced.
 | Binding lookup index | same service | `settings` SPARQL index for efficient DID/handle discovery, **not** canonical WebID/consent authority |
 | SAI grant and authorization records | `backend/services/sai/{access-grants,data-grants,access-authorizations,data-authorizations,app-registrations}.js` | Per-Pod LDP `ControlledContainerMixin` paths, many with `webId: 'system'`; pre-hooks call `beforeSaiMutation` when enabled |
 | User account provisioning | `backend/services/unified-account.service.js` and `backend/services/core/atproto-provisioning.js` | ActivityPods account/WebID/ActivityPub and managed DID provider; no production release |
-| Provider canonical identity/consent control | `backend/utils/atproto-canonical-pg-authority.js` and restricted PG18 migrations | PostgreSQL 18 exact owner/DID, grant/revision and revocation, no authority from user-controlled SPARQL |
+| Provider canonical identity/consent control | `backend/utils/atproto-canonical-pg-authority.mts` and restricted PG18 migrations | PostgreSQL 18 exact owner/DID, grant/revision and revocation, no authority from user-controlled SPARQL |
 | Independent signed repository + projection | `backend/candidates/atproto-signed-repo-proof/` | Signed repo/blocks/intent in PG18, isolated per-head receipt plus a separately credentialed read-only RDF attestor; not registered on production services |
 
 The legacy `backend/services/core/ldp.js` hooks forbid general LDP

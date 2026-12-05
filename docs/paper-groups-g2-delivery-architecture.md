@@ -47,7 +47,7 @@ Do not create another Group-specific recipient-oriented loop that performs per-u
 
 ## G2-P1 completed components
 
-- `utils/collective-fanout-plan.js`: internal, pure deterministic planning function. It has zero Moleculer calls, Fuseki calls, Redis calls, outbound requests, side effects, keys or authorization decisions.
+- `utils/collective-fanout-plan.mts`: internal, pure deterministic planning function. It has zero Moleculer calls, Fuseki calls, Redis calls, outbound requests, side effects, keys or authorization decisions.
 - Consumes **pre-resolved, authoritative** local targets (`actorUri`, dataset, inbox URI) and remote targets (`actorUri`, inbox URL, optional shared inbox, target domain). It **does not** certify that the snapshot is authoritative.
 - Validates canonical HTTPS actor/recipient identities and resolved targets; rejects duplicate/conflicting recipients and malformed dataset keys.
 - Maximum 1,000 recipients per bounded page; groups local Pod work by dataset into batches of at most 32. Remote public work groups by distinct sharedInbox **destination** with one intent per URL, even when 1,000 members share it; it must not create 16 duplicate remote POSTs. Non-public visibility does not use sharedInbox, and direct actor inboxes are kept distinct even if endpoints coincide.

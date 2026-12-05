@@ -9,7 +9,7 @@ jest.mock('@semapps/ldp', () => ({
 }));
 
 const serviceDefinition = require('../services/atproto-block-enforcement.service');
-const { INVALIDATE_EVENT, splitAtprotoRecipients } = require('../lib/atproto-block-enforcement');
+const { INVALIDATE_EVENT, splitAtprotoRecipients } = require('../lib/atproto-block-enforcement.mts');
 
 const ALICE = 'https://pod.example/alice';
 const BOB = 'https://pod.example/bob';

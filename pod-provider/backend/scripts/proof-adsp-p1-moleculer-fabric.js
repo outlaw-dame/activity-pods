@@ -2,7 +2,7 @@
 
 const { ServiceBroker } = require('moleculer');
 const RdfJSONSerializer = require('../RdfJSONSerializer');
-const AdspActionLocalityMiddleware = require('../middlewares/adsp-action-locality');
+const { AdspActionLocalityMiddleware } = require('../middlewares/adsp-action-locality.mts');
 const probeService = require('../p1-fixtures/services/rdf-probe.service');
 
 const redisUrl = process.env.SEMAPPS_REDIS_TRANSPORTER_URL || 'redis://127.0.0.1:6379';

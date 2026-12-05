@@ -15,8 +15,8 @@
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const { performance } = require('node:perf_hooks');
-const rdf = require('../utils/collective-membership-rdf');
-const index = require('../utils/collective-membership-page-index');
+const rdf = require('../utils/collective-membership-rdf.mts');
+const index = require('../utils/collective-membership-page-index.mts');
 
 if (process.env.G2_BENCH_DISPOSABLE !== 'confirmed') {
   throw Error('G2_BENCH_DISPOSABLE=confirmed is mandatory');

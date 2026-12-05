@@ -1,22 +1,22 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { decryptWithKey, encryptWithKey, resolveAtprotoSyncKeys } = require('../../lib/atproto-sync-secret');
+const { decryptWithKey, encryptWithKey, resolveAtprotoSyncKeys } = require('../../lib/atproto-sync-secret.mts');
 const fetch = require('node-fetch');
 const { MoleculerError } = require('moleculer').Errors;
 const { getDatasetFromUri } = require('@semapps/ldp');
 const { sanitizeSparqlQuery } = require('@semapps/triplestore');
 const { ulid } = require('ulid');
 const { retryWithBackoff, CircuitBreaker, CircuitOpenError } = require('../../utils/backoff.mts');
-const { prepareForContainer, prepareAppConsent } = require('../../lib/user-settings-validators');
-const { normalizeHashtag } = require('../../utils/hashtags');
-const { isEnabled: isBlockEnforcementEnabled, normalizeBlockSubject } = require('../../lib/block-enforcement');
+const { prepareForContainer, prepareAppConsent } = require('../../lib/user-settings-validators.mts');
+const { normalizeHashtag } = require('../../utils/hashtags.mts');
+const { isEnabled: isBlockEnforcementEnabled, normalizeBlockSubject } = require('../../lib/block-enforcement.mts');
 const {
   WRITE_BLOCKS,
   WRITE_MUTES,
   isOwnerGrantedScope,
   scopesFromSpecialRights
-} = require('../../lib/app-block-permissions');
+} = require('../../lib/app-block-permissions.mts');
 const {
   ATPROTO_LIST_PROTOCOL,
   didOf,
@@ -27,7 +27,7 @@ const {
   listUriOf,
   normalizeAtSubject,
   protocolFamily
-} = require('../../lib/atproto-block-enforcement');
+} = require('../../lib/atproto-block-enforcement.mts');
 
 const JSON_LD = 'application/ld+json';
 
@@ -45,7 +45,7 @@ const IMMUTABLE_FIELDS_BY_CONTAINER = {
 };
 
 // enforcement of a blocks entry made by an app with write:moderation only (no write:blocks, see
-// lib/app-block-permissions.js): recorded in Settings only, on either
+// lib/app-block-permissions.mts): recorded in Settings only, on either
 // protocol: no ActivityPub Block sent and no follow severed, no ATProto block or listblock record written (nor
 // deleted when the entry goes), no linked account blocked. See createAppModerationBlock.
 const BLOCK_ENFORCEMENT_SETTINGS_ONLY = 'settings-only';
@@ -265,7 +265,7 @@ module.exports = {
       entries: []
     };
     // Key for users' stored external ATProto passwords. Throws in production
-    // without its own ATPROTO_SYNC_SECRET_KEY (see lib/atproto-sync-secret.js).
+    // without its own ATPROTO_SYNC_SECRET_KEY (see lib/atproto-sync-secret.mts).
     this._atprotoSyncKeys = resolveAtprotoSyncKeys();
     for (const warning of this._atprotoSyncKeys.warnings) this.logger.warn(`[ATProtoSync] ${warning}`);
   },

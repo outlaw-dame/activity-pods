@@ -14,7 +14,7 @@ const {
   inferApTypeFromMime,
   normalizeMediaAttachment,
   normalizeObjectMediaAttachments
-} = require('./utils/media-attachments');
+} = require('./utils/media-attachments.mts');
 const MediaAttachmentsMiddleware = require('./middlewares/media-attachments');
 
 let passed = 0;
@@ -181,7 +181,7 @@ ok('Document with Mastodon description → mapped to AP name', () => {
 console.log('\n§ 5  normalizeMediaAttachment — Link type');
 
 ok('Link image/jpeg (old-style `href`) → Image with url', () => {
-  // extractMediaAttachmentLinks in long-form-text.js produces {type:'Image', href:...}
+  // extractMediaAttachmentLinks in long-form-text.mts produces {type:'Image', href:...}
   // which is a kind of Link; this should be re-homed to url
   const item = {
     type: 'Image',

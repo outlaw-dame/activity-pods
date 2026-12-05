@@ -11,7 +11,7 @@ const {
   mapWithConcurrency,
   resolveLocalFollowersUri,
   resolveLocalOutboxUri
-} = require('../utils/activitypub-delivery-planner');
+} = require('../utils/activitypub-delivery-planner.mts');
 
 const ACCOUNT_CURSOR_KEY = 'apdm:delivery-reconciliation:account-keyset:v2';
 const RECONCILIATION_LOCK_KEY = 'apdm:delivery-reconciliation:lock:v1';

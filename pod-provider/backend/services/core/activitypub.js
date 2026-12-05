@@ -5,10 +5,10 @@ const {
 const {
   describePhase5RemoteAuthority,
   resolvePhase5RemoteAuthority
-} = require('../../lib/activitypub-phase5-authority');
+} = require('../../lib/activitypub-phase5-authority.mts');
 const {
   enqueueDeliveryHandoffWithObservation
-} = require('../../lib/activitypub-phase5-observation-handoff');
+} = require('../../lib/activitypub-phase5-observation-handoff.mts');
 
 const authorityState = resolvePhase5RemoteAuthority({
   remoteDeliveryMode: CONFIG.ACTIVITYPUB_REMOTE_DELIVERY_MODE,

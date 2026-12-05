@@ -50,7 +50,7 @@ function loadRealService(client) {
       JENA_USER: 'admin', JENA_PASSWORD: 'fixture-admin-only'
     };
     // The pure dataset name rule shared by every Pod creation path
-    if (name === '../../utils/pod-dataset-name') return require('../utils/pod-dataset-name');
+    if (name === '../../utils/pod-dataset-name.mts') return require('../utils/pod-dataset-name.mts');
     if (name === '../utils/atproto-dataset-admin-delegation') {
       return {createDelegatedDisposableDataset: client};
     }

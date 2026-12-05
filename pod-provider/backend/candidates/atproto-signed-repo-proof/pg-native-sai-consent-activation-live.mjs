@@ -9,7 +9,7 @@ import {createRequire} from 'node:module';
 import {Client} from 'pg';
 const require=createRequire(import.meta.url);
 const {createCanonicalAtprotoPgAuthority,assertRestrictedPgAuthorityLogin}=
-  require('../../utils/atproto-canonical-pg-authority.js');
+  require('../../utils/atproto-canonical-pg-authority.mts');
 const DSN='postgres://paper_probe:probe_local_only@127.0.0.1:5548/atproto_signed_repo_proof_test';
 if(process.env.NODE_ENV!=='test'||
    process.env.ATPROTO_REPO_PROOF_DISPOSABLE!=='confirmed'||

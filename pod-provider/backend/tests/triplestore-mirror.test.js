@@ -6,9 +6,9 @@ const {
   queryForm,
   queryShape,
   compareResults
-} = require('../utils/triplestore-mirror');
+} = require('../utils/triplestore-mirror.mts');
 const { createMirror, parseStoreUrl } = require('../mixins/triplestore-mirror');
-const { resolveTriplestoreMirrorSettings } = require('../utils/triplestore-config');
+const { resolveTriplestoreMirrorSettings } = require('../utils/triplestore-config.mts');
 
 const fp = text => fingerprint(parseNQuads(text));
 const tick = () => new Promise(resolve => setImmediate(resolve));

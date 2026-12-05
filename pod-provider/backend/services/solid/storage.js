@@ -2,7 +2,7 @@ const { StorageService } = require('@semapps/solid');
 const CONFIG = require('../../config/config');
 const urlJoin = require('url-join');
 const { MoleculerError } = require('moleculer').Errors;
-const { podDatasetNameProblem } = require('../../utils/pod-dataset-name');
+const { podDatasetNameProblem } = require('../../utils/pod-dataset-name.mts');
 
 module.exports = {
   mixins: [StorageService],

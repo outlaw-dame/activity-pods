@@ -3,7 +3,7 @@
 const crypto = require('crypto');
 const { Errors: WebErrors } = require('moleculer-web');
 const { MoleculerError } = require('moleculer').Errors;
-const { resolveOauthSessionSecret } = require('../lib/oauth-session-secret');
+const { resolveOauthSessionSecret } = require('../lib/oauth-session-secret.mts');
 
 function parseBearerToken(value) {
   if (!value || typeof value !== 'string') return null;
@@ -75,7 +75,7 @@ module.exports = {
     auth: {
       bearerToken: process.env.ACTIVITYPODS_TOKEN || process.env.INTERNAL_API_TOKEN || process.env.SIDECAR_TOKEN || '',
       oauthSessionCookieName: process.env.OAUTH_SESSION_COOKIE_NAME || 'oauth_session',
-      // Resolved and checked in created(); see lib/oauth-session-secret.js.
+      // Resolved and checked in created(); see lib/oauth-session-secret.mts.
       oauthSessionSecret: process.env.OAUTH_SESSION_SECRET || '',
       cookieResolverAction: process.env.STREAMING_PRINCIPAL_COOKIE_RESOLVER_ACTION || '',
       tokenCookieNames: String(process.env.STREAMING_PRINCIPAL_TOKEN_COOKIE_NAMES || 'access_token,token,jwt,id_token')

@@ -1,6 +1,6 @@
 const { MoleculerError } = require('moleculer').Errors;
-const { internalTokenMatches } = require('../../lib/internal-bearer-token');
-const { resolveOauthSessionSecret } = require('../../lib/oauth-session-secret');
+const { internalTokenMatches } = require('../../lib/internal-bearer-token.mts');
+const { resolveOauthSessionSecret } = require('../../lib/oauth-session-secret.mts');
 const { sanitizeErrorMessage, parseBoolean } = require('../../utils/oauth-security.mts');
 const CONFIG = require('../../config/config');
 const crypto = require('crypto');
@@ -35,7 +35,7 @@ module.exports = {
     csrfCookieName: process.env.OAUTH_CSRF_COOKIE_NAME || 'oauth_csrf',
     sessionCookieName: process.env.OAUTH_SESSION_COOKIE_NAME || 'oauth_session',
     sessionTtlSec: Math.max(300, Math.min(Number(process.env.OAUTH_SESSION_TTL_SECONDS) || 3600, 86400)),
-    // Resolved and checked in created(); see lib/oauth-session-secret.js.
+    // Resolved and checked in created(); see lib/oauth-session-secret.mts.
     sessionSecret: process.env.OAUTH_SESSION_SECRET || '',
     allowInternalAuthorizeFallback: parseBoolean(
       process.env.OAUTH_ALLOW_INTERNAL_AUTHORIZE_FALLBACK,

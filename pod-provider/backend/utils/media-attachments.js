@@ -1,4 +1,5 @@
 'use strict';
+const { cleanText } = require('./text-sanitize');
 
 /**
  * FEP-1311: Media Attachments normalization for AP-side objects.
@@ -101,15 +102,56 @@ const resolveSingleUrl = item => {
 const copyOptionalFields = (src, dst) => {
   const normalizedAlt = resolveAttachmentAltText(src);
   if (normalizedAlt != null) dst.name = normalizedAlt;
-  if (src.width != null) dst.width = src.width;
-  if (src.height != null) dst.height = src.height;
-  if (src.duration != null) dst.duration = src.duration;
-  if (src.size != null) dst.size = src.size;
-  if (src.digestMultibase != null) dst.digestMultibase = src.digestMultibase;
-  if (src.focalPoint != null) dst.focalPoint = src.focalPoint;
+  // Values from other servers are only kept when they are what they claim:
+  // they are re-published and handed to clients, which size boxes and decode
+  // placeholders with them.
+  const width = toDimension(src.width);
+  const height = toDimension(src.height);
+  if (width != null) dst.width = width;
+  if (height != null) dst.height = height;
+  const duration = toDuration(src.duration);
+  if (duration != null) dst.duration = duration;
+  if (Number.isSafeInteger(src.size) && src.size >= 0) dst.size = src.size;
+  if (typeof src.digestMultibase === 'string' && DIGEST_MULTIBASE_RE.test(src.digestMultibase)) {
+    dst.digestMultibase = src.digestMultibase;
+  }
+  const focalPoint = toFocalPoint(src.focalPoint);
+  if (focalPoint != null) dst.focalPoint = focalPoint;
   // Mastodon, Pleroma/Akkoma and Misskey write `blurhash`; accept `blurHash` too.
   const blurhash = src.blurhash ?? src.blurHash;
-  if (typeof blurhash === 'string' && blurhash.length > 0) dst.blurhash = blurhash;
+  if (typeof blurhash === 'string' && BLURHASH_RE.test(blurhash)) dst.blurhash = blurhash;
+};
+
+// Mastodon allows 1,500 characters of alt text.
+const MAX_ALT_TEXT = 1500;
+const MAX_DIMENSION = 20_000;
+// BlurHash's base-83 alphabet; 1x1 components is 6 characters, 9x9 is 166.
+const BLURHASH_RE = /^[0-9A-Za-z#$%*+,\-.:;=?@[\]^_{|}~]{6,166}$/;
+const DIGEST_MULTIBASE_RE = /^[zuUmMfF][0-9A-Za-z+/=_-]{8,200}$/;
+
+const toDimension = value => {
+  const number = typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : value;
+  return Number.isInteger(number) && number > 0 && number <= MAX_DIMENSION ? number : null;
+};
+
+// xsd:duration (ActivityStreams) or seconds.
+const toDuration = value => {
+  if (typeof value === 'number') return Number.isFinite(value) && value >= 0 && value <= 86_400 * 7 ? value : null;
+  if (
+    typeof value === 'string' &&
+    value.length <= 40 &&
+    /^-?P(?!$)(\d+Y)?(\d+M)?(\d+W)?(\d+D)?(T(?=\d)(\d+H)?(\d+M)?(\d+(\.\d+)?S)?)?$/.test(value)
+  ) {
+    return value.startsWith('-') ? null : value;
+  }
+  return null;
+};
+
+// Mastodon's focal point: [x, y], each from -1 to 1.
+const toFocalPoint = value => {
+  if (!Array.isArray(value) || value.length !== 2) return null;
+  const [x, y] = value.map(Number);
+  return Number.isFinite(x) && Number.isFinite(y) && Math.abs(x) <= 1 && Math.abs(y) <= 1 ? [x, y] : null;
 };
 
 /**
@@ -119,13 +161,32 @@ const copyOptionalFields = (src, dst) => {
  * @param {object} src
  * @returns {string | null}
  */
+const OPTIONAL_FIELDS = ['name', 'width', 'height', 'duration', 'size', 'digestMultibase', 'focalPoint', 'blurhash'];
+
+/**
+ * The item itself when its optional fields are already clean, otherwise a copy
+ * with every other property kept and the optional fields checked as in
+ * copyOptionalFields (anything that fails is dropped).
+ */
+const withCleanOptionalFields = item => {
+  const clean = {};
+  copyOptionalFields(item, clean);
+  const hasCamelBlurhash = Object.prototype.hasOwnProperty.call(item, 'blurHash');
+  const unchanged =
+    !hasCamelBlurhash && OPTIONAL_FIELDS.every(key => JSON.stringify(item[key]) === JSON.stringify(clean[key]));
+  if (unchanged) return item;
+  const next = { ...item };
+  for (const key of OPTIONAL_FIELDS) delete next[key];
+  delete next.blurHash;
+  return Object.assign(next, clean);
+};
+
 const resolveAttachmentAltText = src => {
   const candidates = [src?.name, src?.description, src?.alt, src?.altText, src?.alt_text, src?.summary];
 
   for (const value of candidates) {
-    if (typeof value !== 'string') continue;
-    const normalized = value.trim();
-    if (normalized.length > 0) return normalized;
+    const normalized = cleanText(value, MAX_ALT_TEXT, { multiline: true });
+    if (normalized) return normalized;
   }
 
   return null;
@@ -170,17 +231,18 @@ const normalizeMediaAttachment = item => {
 
   // ── Already a FEP-1311 media type (Image / Video / Audio) ─────────────────
   if (MEDIA_AP_TYPES.has(existingType)) {
-    // Multi-version url array is valid FEP-1311 — keep entirely as-is
-    if (Array.isArray(item.url)) return item;
+    // Multi-version url array is valid FEP-1311: keep its versions as they
+    // are, but its alt text and sizes are checked like any other.
+    if (Array.isArray(item.url)) return withCleanOptionalFields(item);
 
     const url = resolveSingleUrl(item);
-    if (!url) return item; // no resolvable URL — pass through
+    if (!url) return withCleanOptionalFields(item); // no resolvable URL — pass through
 
     const mime = item.mediaType || inferMimeFromUrl(url);
     const needsUrlFix = !item.url && item.href; // only href present
     const needsMimeFix = !item.mediaType && mime;
 
-    if (!needsUrlFix && !needsMimeFix) return item; // already conformant
+    if (!needsUrlFix && !needsMimeFix) return withCleanOptionalFields(item); // already conformant
 
     const normalized = { type: existingType, url };
     if (mime) normalized.mediaType = mime;

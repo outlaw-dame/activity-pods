@@ -1,13 +1,17 @@
 'use strict';
 
+const dns = require('node:dns');
 const fetch = require('node-fetch');
 const { isIP } = require('node:net');
+const { guardedWebAgent, isPrivateIp } = require('./oauth-http');
+const { cleanText, decodeHtmlEntities } = require('./text-sanitize');
 const { getAttributionDomains, isAuthorizedAttributionDomain } = require('./author-attribution');
 
 const USER_AGENT = 'ActivityPods/1.0 (+https://activitypods.org; +bot)';
 const TIMEOUT_MS = 4_000;
 const AUTHOR_ATTRIBUTION_TIMEOUT_MS = 3_000;
-const MAX_READ_BYTES = 50_000;
+const MAX_READ_BYTES = 256_000;
+const MAX_REDIRECTS = 3;
 const MAX_JSON_READ_BYTES = 100_000;
 const MAX_PREVIEW_AUTHORS = 4;
 const ALLOW_PRIVATE_PREVIEW_FETCHES_ENV = 'ALLOW_PRIVATE_PREVIEW_FETCHES';
@@ -30,38 +34,59 @@ const sanitizeHttpUrl = value => {
   }
 };
 
-const isPrivateIpv4 = ip => {
-  if (ip.startsWith('10.') || ip.startsWith('127.') || ip.startsWith('192.168.') || ip.startsWith('169.254.')) {
-    return true;
-  }
-  if (!ip.startsWith('172.')) return false;
-  const second = Number.parseInt(ip.split('.')[1] || '-1', 10);
-  return second >= 16 && second <= 31;
-};
-
-const isPrivateIpv6 = ip => {
-  const lower = ip.toLowerCase();
-  return lower === '::1' || lower.startsWith('fc') || lower.startsWith('fd') || lower.startsWith('fe80:');
-};
-
-const isDisallowedPreviewHost = hostname => {
-  const normalized = String(hostname || '')
-    .trim()
-    .toLowerCase()
-    .replace(/^\[(.*)\]$/, '$1');
-
-  if (!normalized) return true;
-  if (normalized === 'localhost' || normalized === '127.0.0.1' || normalized === '::1') return true;
-
-  const ipType = isIP(normalized);
-  if (ipType === 4) return isPrivateIpv4(normalized);
-  if (ipType === 6) return isPrivateIpv6(normalized);
-  return false;
-};
-
+/**
+ * Cheap check before a request: http(s), no userinfo, no internal names and
+ * no private literal address. Names are checked again, for every address
+ * they resolve to, at connect time by guardedWebAgent, on every redirect hop.
+ */
 const isPreviewTargetAllowed = url => {
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return false;
+  if (url.username || url.password) return false;
   if (isPrivatePreviewAllowed()) return true;
-  return !isDisallowedPreviewHost(url.hostname);
+  const host = String(url.hostname || '')
+    .toLowerCase()
+    .replace(/^\[(.*)\]$/, '$1')
+    .replace(/\.$/, '');
+  if (
+    !host ||
+    host === 'localhost' ||
+    /\.(localhost|local|internal|localdomain|home\.arpa|lan|corp|intranet)$/.test(host)
+  )
+    return false;
+  if (isIP(host)) return !isPrivateIp(host);
+  return host.includes('.');
+};
+
+/** node-fetch options that keep every hop on public addresses. */
+const guardedFetchOptions = timeout => ({
+  timeout,
+  follow: MAX_REDIRECTS,
+  ...(isPrivatePreviewAllowed() ? {} : { agent: guardedWebAgent })
+});
+
+/** For URLs we hand on to be fetched later (the card image): every address must be public now. */
+const isPublicUrl = async value => {
+  const url = sanitizeHttpUrl(value);
+  if (!url) return false;
+  const parsed = new URL(url);
+  if (!isPreviewTargetAllowed(parsed)) return false;
+  if (isPrivatePreviewAllowed()) return true;
+  const host = parsed.hostname.replace(/^\[(.*)\]$/, '$1');
+  if (isIP(host)) return !isPrivateIp(host);
+  try {
+    const answers = await dns.promises.lookup(host, { all: true, verbatim: true });
+    return answers.length > 0 && answers.every(answer => !isPrivateIp(answer.address));
+  } catch {
+    return false;
+  }
+};
+
+const sameHost = (value, pageUrl) => {
+  try {
+    return new URL(value).hostname.toLowerCase() === pageUrl.hostname.toLowerCase();
+  } catch {
+    return false;
+  }
 };
 
 const readBodyLimited = async (stream, maxBytes) => {
@@ -91,7 +116,7 @@ const fetchJsonRecord = async (url, headers) => {
   try {
     const response = await fetch(parsedUrl.toString(), {
       method: 'GET',
-      timeout: AUTHOR_ATTRIBUTION_TIMEOUT_MS,
+      ...guardedFetchOptions(AUTHOR_ATTRIBUTION_TIMEOUT_MS),
       headers: {
         'User-Agent': USER_AGENT,
         ...headers
@@ -256,7 +281,7 @@ const buildPreviewAuthorAccount = (actorDocument, creator) => {
       sanitizeHttpUrl(typeof actorDocument.id === 'string' ? actorDocument.id : null),
     displayName:
       typeof actorDocument.name === 'string' && actorDocument.name.trim()
-        ? actorDocument.name.trim().slice(0, 300)
+        ? cleanText(actorDocument.name, 300) || creator.handle
         : creator.handle,
     avatarUrl: avatarUrl || null,
     attributionDomains
@@ -332,7 +357,7 @@ const resolvePreviewAuthors = async (pageUrl, html) => {
 
 const parseOpenGraph = async (originalUrl, html) => {
   const og = extractMetaTags(html);
-  const title = og['og:title'] ?? og['twitter:title'] ?? extractPageTitle(html);
+  const title = cleanText(og['og:title'] ?? og['twitter:title'] ?? extractPageTitle(html), 300);
   if (!title) return null;
 
   const fallbackUri = sanitizeHttpUrl(originalUrl.toString());
@@ -341,12 +366,25 @@ const parseOpenGraph = async (originalUrl, html) => {
   const authors = await resolvePreviewAuthors(originalUrl, html);
   const primaryAuthor = authors[0];
 
+  // og:url may only name a page on the site fetched; the image must be on a
+  // public address (the pod and the media pipeline fetch it later).
+  const declaredUri = sanitizeHttpUrl(og['og:url']);
+  let imageCandidate = null;
+  try {
+    const rawImage = og['og:image'] ?? og['twitter:image'];
+    imageCandidate = rawImage ? sanitizeHttpUrl(new URL(rawImage, originalUrl).toString()) : null;
+  } catch {
+    imageCandidate = null;
+  }
+  const thumbUrl = imageCandidate && (await isPublicUrl(imageCandidate)) ? imageCandidate : undefined;
+
   return {
-    uri: sanitizeHttpUrl(og['og:url']) || fallbackUri,
-    title: title.trim().slice(0, 300),
-    description:
-      (og['og:description'] ?? og['twitter:description'] ?? og.description)?.trim().slice(0, 1000) || undefined,
-    thumbUrl: sanitizeHttpUrl(og['og:image'] ?? og['twitter:image']) || undefined,
+    uri: declaredUri && sameHost(declaredUri, originalUrl) ? declaredUri : fallbackUri,
+    title,
+    description: cleanText(og['og:description'] ?? og['twitter:description'] ?? og.description, 1000, {
+      multiline: true
+    }),
+    thumbUrl,
     authorName: primaryAuthor?.name,
     authorUrl: primaryAuthor?.url,
     authors: authors.length > 0 ? authors : undefined
@@ -368,7 +406,7 @@ const fetchOpenGraph = async url => {
   try {
     const response = await fetch(parsedUrl.toString(), {
       method: 'GET',
-      timeout: TIMEOUT_MS,
+      ...guardedFetchOptions(TIMEOUT_MS),
       headers: {
         'User-Agent': USER_AGENT,
         Accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.5'
@@ -383,19 +421,18 @@ const fetchOpenGraph = async url => {
     }
 
     const html = await readBodyLimited(response.body, MAX_READ_BYTES);
-    return parseOpenGraph(parsedUrl, html);
+    let pageUrl = parsedUrl;
+    try {
+      pageUrl = new URL(response.url || parsedUrl.toString());
+    } catch {
+      // keep the requested URL
+    }
+    return parseOpenGraph(pageUrl, html);
   } catch {
     return null;
   }
 };
 
-const unescapeHtml = value =>
-  String(value || '')
-    .replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&#0*39;/g, "'")
-    .replace(/&#(\d+);/g, (_, code) => String.fromCodePoint(Number(code)));
+const unescapeHtml = value => decodeHtmlEntities(value);
 
-module.exports = { fetchOpenGraph };
+module.exports = { fetchOpenGraph, isPreviewTargetAllowed, isPublicUrl };

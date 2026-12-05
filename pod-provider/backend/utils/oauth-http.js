@@ -1,5 +1,6 @@
 const dns = require('dns');
 const net = require('net');
+const http = require('http');
 const https = require('https');
 const fetch = require('node-fetch');
 const { assertHttpsUrl } = require('./oauth-security');
@@ -174,6 +175,32 @@ function guardedAgent(parsedUrl) {
   return guardedHttpsAgent;
 }
 
+const guardedHttpAgent = new http.Agent({
+  keepAlive: true,
+  maxSockets: 16,
+  maxTotalSockets: 64,
+  lookup: guardedLookup
+});
+
+/**
+ * node-fetch `agent` option for fetches of pages and images that posts link
+ * to (link previews, their images): like guardedAgent, but plain http is
+ * allowed too, since many linked pages and images are still served over
+ * http. Called again for every redirect hop, so each hop is checked.
+ */
+function guardedWebAgent(parsedUrl) {
+  if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') {
+    throw new UnsafeTargetError('target url must use http(s)', 'not_http');
+  }
+  if (parsedUrl.username || parsedUrl.password) {
+    throw new UnsafeTargetError('target url must not contain credentials', 'credentials');
+  }
+  if (isIpLiteralHost(parsedUrl.hostname) && isPrivateIp(parsedUrl.hostname)) {
+    throw new UnsafeTargetError('target resolves to private network address', 'private_address');
+  }
+  return parsedUrl.protocol === 'https:' ? guardedHttpsAgent : guardedHttpAgent;
+}
+
 /**
  * Validates a URL before a request: https only (http only for localhost when
  * allowLocalhostHttp), and every address the host resolves to must be public.
@@ -297,5 +324,6 @@ module.exports = {
   canonicalIp,
   guardedLookup,
   guardedAgent,
+  guardedWebAgent,
   UnsafeTargetError
 };

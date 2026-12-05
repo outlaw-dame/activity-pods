@@ -104,13 +104,13 @@ test('a verified hosted-staging authorization opens the in-process gates', async
   assert.equal(typeof issuer().reserve, 'function');
   // The evidence gate opens; the real signed-repo evidence check still runs.
   assert.notEqual(await sealEvidence(), 'ACCOUNT_SIGNUP_EVIDENCE_NOT_RELEASED');
-  // Neither the 503 fuse nor the coordinator refusal stops the request now;
-  // it proceeds into the coordinated signup (here with a stub service).
-  const outcome = await unifiedCreate();
-  assert.notEqual(outcome, 'UNIFIED_ACCOUNT_RELEASE_GATE_CLOSED');
-  assert.notEqual(outcome, 'ACCOUNT_COORDINATOR_NOT_RELEASED');
-  assert.doesNotThrow(() => coordinatorClient.assertDisposable());
-  assert.doesNotThrow(() => datasetDelegation.assertDisposableProvider());
+  // Signed hosted admission is not authority to use fixture loopback RPCs.
+  // Keep signup stopped until authenticated hosted transport is wired.
+  assert.equal(await unifiedCreate(), 'ACCOUNT_COORDINATOR_NOT_RELEASED');
+  assert.throws(() => coordinatorClient.assertDisposable(),
+    error => error.code === 'ACCOUNT_COORDINATOR_NOT_RELEASED');
+  assert.throws(() => datasetDelegation.assertDisposableProvider(),
+    error => error.code === 'DATASET_ADMIN_DELEGATION_NOT_RELEASED');
 });
 
 test('hosted staging moves only the dependencies named in the authorization', () => {
@@ -156,6 +156,26 @@ test('hosted signup must not initialize an administrator with public fixture cre
   assert.equal(dbCalls, 0, 'public fixture credentials must be rejected before SQL admission');
 });
 
+test('hosted authorization never admits disposable network or SQL entrypoints', async () => {
+  hosted();
+  const fixture = await import('../candidates/atproto-signed-repo-proof/dataset-admin-claim-service.mjs');
+  let calls = 0;
+  const forbidden = () => { calls++; throw new Error('unexpected fixture side effect'); };
+  await assert.rejects(coordinatorClient.reserveCoordinatedDataset({ fetchImpl: forbidden }),
+    error => error.code === 'ACCOUNT_COORDINATOR_NOT_RELEASED');
+  await assert.rejects(coordinatorClient.consumeCoordinatedSignup({ fetchImpl: forbidden }),
+    error => error.code === 'ACCOUNT_COORDINATOR_NOT_RELEASED');
+  await assert.rejects(datasetDelegation.createDelegatedDisposableDataset({ fetchImpl: forbidden }),
+    error => error.code === 'DATASET_ADMIN_DELEGATION_NOT_RELEASED');
+  await assert.rejects(fixture.assertRestrictedDatasetAdminLogin({ query: forbidden }),
+    error => error.code === 'DATASET_ADMIN_SQL_NOT_RELEASED');
+  assert.throws(() => fixture.verifyDisposableDatasetClaim({}, publicKey),
+    error => error.code === 'DATASET_ADMIN_NOT_RELEASED');
+  assert.throws(() => fixture.makeDisposableDatasetAdminHttpServer({ admin: { provision: forbidden } }),
+    error => error.code === 'DATASET_ADMIN_SERVER_NOT_RELEASED');
+  assert.equal(calls, 0, 'hosted mode must refuse before any network or SQL effect');
+});
+
 test('privileged dataset-admin HTTP listener can never bind a public interface', async () => {
   setEnv({
     NODE_ENV: 'test',
@@ -182,6 +202,11 @@ test('privileged dataset-admin HTTP listener can never bind a public interface',
       error => error.code === 'DATASET_ADMIN_BIND_UNSAFE');
     assert.equal(server.listening, false);
   }
+  // A fixture server constructed before a mode change must not bind later.
+  hosted();
+  assert.throws(() => server.listen(3042, '127.0.0.1'),
+    error => error.code === 'DATASET_ADMIN_SERVER_NOT_RELEASED');
+  assert.equal(server.listening, false);
   // The dedicated fixture child exercises a real fixed loopback bind and
   // PostgreSQL/Fuseki readback; this test has no external dependencies.
 });

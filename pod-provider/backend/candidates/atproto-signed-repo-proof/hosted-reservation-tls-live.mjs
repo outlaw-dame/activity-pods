@@ -15,7 +15,7 @@ import providerScope from '../../utils/paper-deployment-scope.js';
 import wire from '../../services/utils/atproto-account-coordinator-client.js';
 import { createHostedIssuerRequest, verifyHostedIssuerResponse } from './hosted-claim-issuer-protocol.mjs';
 import { createHostedReserveRequest,verifyHostedReserveResponse,createHostedConsumeRequest,verifyHostedConsumeResponse } from './hosted-coordinator-protocol.mjs';
-import { verifyScopedDatasetClaim } from './dataset-claim-codec.mjs';
+import { verifyScopedDatasetClaim,verifyScopedDatasetClaimMaterial } from './dataset-claim-codec.mjs';
 import { issueBoundDatasetClaim } from './account-reservation-issuer.mjs';
 import { proveHostedIssuerNetwork } from './hosted-issuer-network-proof.mjs';
 import { proveHostedFusekiRecovery } from './hosted-fuseki-recovery-proof.mjs';
@@ -431,13 +431,14 @@ try {
   await assert.rejects(admin.assertClaimCurrent(ticket));
   await assert.rejects(admin.consume({...ticket,signature:mac()}));
   const adminRaw=restricted(DATASET_ADMIN,adminPassword);
-  const consumeSql='SELECT '+SCHEMA+'.hosted_consume_dataset_claim($1,$2,$3,$4,$5,$6)';
-  const consumeArgs=[PROVIDER,receipt.reservationId,input.username,webid,ticket.claim.expiresAtMs,proof.sha256];
+  const consumeSql='SELECT '+SCHEMA+'.hosted_consume_dataset_claim($1,$2,$3,$4,$5,$6,$7,$8)';
+  const signedMaterial=verifyScopedDatasetClaimMaterial(ticket,claim.publicKey,ORIGIN);
+  const consumeArgs=[PROVIDER,receipt.reservationId,input.username,webid,ticket.claim.expiresAtMs,proof.sha256,signedMaterial.payload,signedMaterial.signature];
   for(const invalid of [
     ['https://other.up.railway.app/provider',...consumeArgs.slice(1)],
     [PROVIDER,crypto.randomUUID(),...consumeArgs.slice(2)],
     [PROVIDER,receipt.reservationId,second.username,ORIGIN+'/'+second.username,...consumeArgs.slice(4)],
-    [...consumeArgs.slice(0,4),ticket.claim.expiresAtMs+1,proof.sha256]
+    [...consumeArgs.slice(0,4),ticket.claim.expiresAtMs+1,...consumeArgs.slice(5)]
   ]) await assert.rejects(adminRaw.query(consumeSql,invalid),permission);
   await assert.rejects(adminRaw.query('SELECT * FROM paper_dataset_admin_proof.claims'),permission);
   await assert.rejects(adminRaw.query('UPDATE paper_dataset_admin_proof.claims SET state=\'created\''),permission);
@@ -448,7 +449,11 @@ try {
   assert.equal(outcomes.filter(x=>x==='admitted').length,1);
   assert.equal(outcomes.filter(x=>x==='reconcile_required').length,2);
   assert.equal(await admin.assertClaimCurrent(ticket),true);
-  await assert.rejects(adminRaw.query(consumeSql,[...consumeArgs.slice(0,5),Buffer.alloc(32,9)]),permission);
+  await assert.rejects(adminRaw.query(consumeSql,[...consumeArgs.slice(0,5),Buffer.alloc(32,9),...consumeArgs.slice(6)]),permission);
+  const stored=await root.query('SELECT signed_ticket_payload,signed_ticket_signature FROM paper_dataset_admin_proof.claims WHERE reservation_id=$1',[receipt.reservationId]);
+  assert.deepEqual(stored.rows[0],{signed_ticket_payload:signedMaterial.payload,signed_ticket_signature:signedMaterial.signature});
+  const swapped=Buffer.from(signedMaterial.payload);swapped[0]^=1;
+  await assert.rejects(adminRaw.query(consumeSql,[...consumeArgs.slice(0,6),swapped,signedMaterial.signature]),permission);
   await root.query('DELETE FROM '+SCHEMA+'.hosted_reservation_scopes WHERE login_name=$1',[ISSUER]);
   await assert.rejects(admin.assertClaimCurrent(ticket),unavailable);
   await assert.rejects(admin.consume(ticket),unavailable);
@@ -526,7 +531,11 @@ try {
   await configFor('dataset-admin');
   const recoveryAdmin=await open(openHostedDatasetClaimAuthority);
   assert.equal(await recoveryAdmin.consume(recoveryTicket),'admitted');
-  const recoveryProof=verifyScopedDatasetClaim(recoveryTicket,claim.publicKey,ORIGIN);
+  const recoveryMaterial=verifyScopedDatasetClaimMaterial(recoveryTicket,claim.publicKey,ORIGIN);
+  const recoveryProof=recoveryMaterial.proof;
+  const retrieveSql='SELECT * FROM '+SCHEMA+'.hosted_read_expired_dataset_ticket($1,$2,$3,$4)';
+  const retrieveArgs=[PROVIDER,APP,row.reservation_id,recoveryProof.sha256];
+  const retrieve=()=>reader.query(retrieveSql,retrieveArgs);
   const observationSql='SELECT '+SCHEMA+'.hosted_expired_dataset_claim_is_pending($1,$2,$3,$4,$5,$6,$7) AS pending';
   const observationArgs=[PROVIDER,APP,row.reservation_id,recoveryDataset,recoveryWebid,recoveryTicket.claim.expiresAtMs,recoveryProof.sha256];
   const observe=async(args=observationArgs)=>(await reader.query(observationSql,args)).rows[0].pending;
@@ -534,18 +543,21 @@ try {
   const permit=()=>root.query('INSERT INTO '+permitTable+'(login_name,provider_id,app_client_id,reservation_id,signed_ticket_sha256,valid_until) VALUES($1,$2,$3,$4,$5,clock_timestamp()+interval \'5 minutes\')',
     [recoveryLogin,PROVIDER,APP,row.reservation_id,recoveryProof.sha256]);
   assert.equal(await observe(),false,'No operator permit');
+  assert.equal((await retrieve()).rowCount,0);
   await permit();
   assert.equal(await observe(),false,'Active lease not recoverable through expired-claim reader');
+  assert.equal((await retrieve()).rowCount,0);
   const tlsReader=(await reader.query('SELECT current_user AS login,(SELECT ssl FROM pg_catalog.pg_stat_ssl WHERE pid=pg_backend_pid()) AS tls')).rows[0];
   assert.equal(tlsReader.login,recoveryLogin);assert.equal(tlsReader.tls,true);
   const privileges=(await reader.query("SELECT count(*)::int AS n FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname=$1 AND has_function_privilege(current_user,p.oid,'EXECUTE')",[SCHEMA])).rows[0].n;
-  assert.equal(privileges,1);
+  assert.equal(privileges,2);
+  for(const client of [raw,rawIssuer,adminRaw])await assert.rejects(client.query(retrieveSql,retrieveArgs),permission);
   for(const client of [raw,rawIssuer,adminRaw])await assert.rejects(client.query(observationSql,observationArgs),permission);
   for(const sql of ['SELECT * FROM '+permitTable,'SELECT * FROM '+SCHEMA+'.reservations',
     'SELECT * FROM paper_dataset_admin_proof.claims','DELETE FROM '+permitTable,
     'UPDATE paper_dataset_admin_proof.claims SET state=\'created\'','SET ROLE paper_dataset_reconcile_reader'])
     await assert.rejects(reader.query(sql),permission);
-  await assert.rejects(reader.query(consumeSql,[PROVIDER,row.reservation_id,recoveryDataset,recoveryWebid,recoveryTicket.claim.expiresAtMs,recoveryProof.sha256]),permission);
+  await assert.rejects(reader.query(consumeSql,[PROVIDER,row.reservation_id,recoveryDataset,recoveryWebid,recoveryTicket.claim.expiresAtMs,recoveryProof.sha256,recoveryMaterial.payload,recoveryMaterial.signature]),permission);
   await assert.rejects(reader.query(reserveSql,[PROVIDER,APP,recoveryHash,recoveryFp,recoveryDataset,recoveryWebid,4,120]),permission);
   await assert.rejects(reader.query('SELECT '+SCHEMA+'.complete($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)',
     [PROVIDER,APP,recoveryHash,row.reservation_id,row.fence_token,recoveryWebid,recoveryWebid,'did:plc:aaaaaaaaaaaaaaaaaaaaaaaa',ORIGIN,recoveryProof.sha256]),permission);
@@ -561,6 +573,12 @@ try {
   await assert.rejects(recoveryAdmin.consume(recoveryTicket));
   await assert.rejects(recoveryAdmin.assertClaimCurrent(recoveryTicket));
   assert.equal(await observe(),true);
+  assert.deepEqual((await retrieve()).rows,[{payload:recoveryMaterial.payload,signature:recoveryMaterial.signature}]);
+  for(const wrong of [[PROVIDER,'b'.repeat(64),row.reservation_id,recoveryProof.sha256],
+    [PROVIDER,APP,crypto.randomUUID(),recoveryProof.sha256],[PROVIDER,APP,row.reservation_id,Buffer.alloc(32,9)]])
+    assert.equal((await reader.query(retrieveSql,wrong)).rowCount,0);
+  await assert.rejects(root.query('UPDATE paper_dataset_admin_proof.claims SET signed_ticket_signature=$1 WHERE reservation_id=$2',
+    [Buffer.alloc(64,7),row.reservation_id]),e=>e?.code==='23514');
   for(const [index,value] of [[0,'https://other.up.railway.app/provider'],[1,'b'.repeat(64)],
     [2,crypto.randomUUID()],[3,input.username],[4,webid],[5,recoveryTicket.claim.expiresAtMs+1],[6,Buffer.alloc(32,9)]]){
     const wrong=[...observationArgs];wrong[index]=value;assert.equal(await observe(wrong),false);
@@ -568,6 +586,7 @@ try {
   // No permit implies no observation even with the exact old digest.
   await root.query('DELETE FROM '+permitTable+' WHERE login_name=$1 AND reservation_id=$2',[recoveryLogin,row.reservation_id]);
   assert.equal(await observe(),false);
+  assert.equal((await retrieve()).rowCount,0);
   // The operator may issue a fresh read-only permit without changing the
   // original lease or ticket. Expired permits fail closed.
   await root.query('INSERT INTO '+permitTable+'(login_name,provider_id,app_client_id,reservation_id,signed_ticket_sha256,issued_at,valid_until) VALUES($1,$2,$3,$4,$5,clock_timestamp()-interval \'2 minutes\',clock_timestamp()-interval \'1 minute\')',
@@ -595,7 +614,11 @@ try {
   process.env.RAILWAY_PRIVATE_DOMAIN=recoveryPayload.privateDomain;
   await write(authFile,recoveryEnvelope);await write(configFile,readerConfig);
   const reconciler=await open(openHostedDatasetReconciliationReader);
-  assert.deepEqual(Object.keys(reconciler).sort(),['close','observeExpiredClaim']);
+  assert.deepEqual(Object.keys(reconciler).sort(),['close','observeExpiredClaim','recoverExpiredClaim']);
+  assert.deepEqual(await reconciler.recoverExpiredClaim(),recoveryTicket);
+  // The original bytes survive closing the first pool and reopening the reader.
+  const freshReader=await open(openHostedDatasetReconciliationReader);
+  assert.deepEqual(await freshReader.recoverExpiredClaim(),recoveryTicket);await freshReader.close();
   assert.deepEqual(await reconciler.observeExpiredClaim(recoveryTicket),{outcome:'pending_claim_observed'});
   await assert.rejects(reconciler.observeExpiredClaim({...recoveryTicket,signature:mac()}));
   await assert.rejects(openHostedDatasetClaimAuthority());
@@ -604,6 +627,7 @@ try {
   finally {await root.query('REVOKE SELECT ON '+permitTable+' FROM '+recoveryLogin);}
   await root.query('DELETE FROM '+permitTable+' WHERE login_name=$1 AND reservation_id=$2',[recoveryLogin,row.reservation_id]);
   await assert.rejects(reconciler.observeExpiredClaim(recoveryTicket));
+  await assert.rejects(reconciler.recoverExpiredClaim());
   await permit();
   await write(configFile,JSON.stringify({...JSON.parse(readerConfig),podDataPassword:mac()}));
   await assert.rejects(reconciler.observeExpiredClaim(recoveryTicket));
@@ -611,7 +635,10 @@ try {
   await write(configFile,readerConfig);
   assert.deepEqual(await reconciler.observeExpiredClaim(recoveryTicket),{outcome:'pending_claim_observed'});
   await fs.unlink(authFile);await assert.rejects(reconciler.observeExpiredClaim(recoveryTicket));
+  await assert.rejects(reconciler.recoverExpiredClaim());
   await reconciler.close();
+  console.log('HOSTED_ORIGINAL_TICKET_RETENTION '+JSON.stringify({realPg18:true,exactSignedBytes:true,atomicFirstDispatch:true,expiredOnly:true,
+    separatePoolRecovery:true,permitWithdrawalDenied:true,otherRolesDenied:true,noStorageOrCompletion:true}));
   console.log('HOSTED_SIGNED_RECONCILER '+JSON.stringify({signedExactScope:true,realPg18:true,privilegeDriftDenied:true,permitWithdrawalDenied:true,secretMixingDenied:true,authorizationWithdrawalDenied:true,noStorageOrCompletion:true}));
   console.log('HOSTED_DATASET_EXPIRED_RECONCILIATION '+JSON.stringify({realPg18:true,verifiedTls:true,
     actualLeaseExpiry:true,exactPermitAndDigest:true,wrongScopeDenied:true,withdrawalDenied:true,expiredPermitDenied:true,

@@ -5,7 +5,7 @@
  * "settings" dataset, and does NOT assert unmeasured scalability SLAs.
  */
 const assert = require('node:assert/strict');
-const rdf = require('../utils/collective-membership-rdf');
+const rdf = require('../utils/collective-membership-rdf.mts');
 const { performance } = require('node:perf_hooks');
 
 if (process.env.G2_BENCH_DISPOSABLE !== 'confirmed') {

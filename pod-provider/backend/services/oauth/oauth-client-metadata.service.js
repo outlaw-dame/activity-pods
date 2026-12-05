@@ -1,6 +1,6 @@
 const Redis = require('ioredis');
 const { MoleculerError } = require('moleculer').Errors;
-const { fetchJsonWithRetry } = require('../../utils/oauth-http');
+const { fetchJsonWithRetry } = require('../../utils/oauth-http.mts');
 const {
   sha256,
   nowEpochSec,

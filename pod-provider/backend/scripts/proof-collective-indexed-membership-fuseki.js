@@ -6,9 +6,9 @@
  */
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
-const rdf = require('../utils/collective-membership-rdf');
-const index = require('../utils/collective-membership-page-index');
-const delta = require('../utils/collective-membership-delta-snapshot');
+const rdf = require('../utils/collective-membership-rdf.mts');
+const index = require('../utils/collective-membership-page-index.mts');
+const delta = require('../utils/collective-membership-delta-snapshot.mts');
 const { performance } = require('node:perf_hooks');
 
 if (process.env.G2_BENCH_DISPOSABLE !== 'confirmed') {

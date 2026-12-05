@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 const baseUrl = process.env.BACKEND_BASE_URL || 'http://localhost:3004';
-const { resolveTriplestoreSettings } = require('../utils/triplestore-config');
+const { resolveTriplestoreSettings } = require('../utils/triplestore-config.mts');
 
 const triplestore = resolveTriplestoreSettings();
 const fusekiBase = triplestore.url || 'http://localhost:3030/';

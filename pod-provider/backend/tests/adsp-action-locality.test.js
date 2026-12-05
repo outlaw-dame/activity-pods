@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { ServiceBroker } = require('moleculer');
-const AdspActionLocalityMiddleware = require('../middlewares/adsp-action-locality');
+const { AdspActionLocalityMiddleware } = require('../middlewares/adsp-action-locality.mts');
 
 describe('ADSP action locality middleware', () => {
   test('records local actions and flushes an atomic snapshot on broker stop', async () => {

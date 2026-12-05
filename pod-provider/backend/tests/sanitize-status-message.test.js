@@ -1,8 +1,11 @@
 'use strict';
 
 const http = require('http');
-const SanitizeStatusMessageMiddleware = require('../middlewares/sanitize-status-message');
-const { sanitizeStatusMessage, MAX_STATUS_MESSAGE_LENGTH } = SanitizeStatusMessageMiddleware;
+const {
+  SanitizeStatusMessageMiddleware,
+  sanitizeStatusMessage,
+  MAX_STATUS_MESSAGE_LENGTH
+} = require('../middlewares/sanitize-status-message.mts');
 
 // The multi-line message an overloaded Fuseki returns, which crashed the backend upstream (2b084319).
 const FUSEKI_OVERLOAD_MESSAGE =
@@ -68,7 +71,7 @@ describe('SanitizeStatusMessageMiddleware', () => {
     const fs = require('fs');
     const path = require('path');
     const source = fs.readFileSync(path.join(__dirname, '..', 'moleculer.config.js'), 'utf8');
-    expect(source).toMatch(/require\('\.\/middlewares\/sanitize-status-message'\)/);
+    expect(source).toMatch(/require\('\.\/middlewares\/sanitize-status-message\.mts'\)/);
     // Registered outside createPodCellMiddlewares, so distributed groups get it too.
     const globalSection = source.slice(source.indexOf('const middlewares = fabric.serviceGroup'));
     expect(globalSection).toMatch(/middlewares\.push\(SanitizeStatusMessageMiddleware\(\)\)/);

@@ -11,7 +11,7 @@ jest.mock('@semapps/ldp', () => ({
     return Array.isArray(types) ? types.includes(type) : types === type;
   }
 }));
-jest.mock('../utils/opengraph', () => ({
+jest.mock('../utils/opengraph.mts', () => ({
   fetchOpenGraph: jest.fn(async () => ({
     uri: 'https://news.example/story',
     title: 'Story',
@@ -19,7 +19,7 @@ jest.mock('../utils/opengraph', () => ({
   }))
 }));
 
-const { CardImagePins } = require('../utils/card-image-pins');
+const { CardImagePins } = require('../utils/card-image-pins.mts');
 const LinkPreviewMiddleware = require('../middlewares/link-preview');
 
 const LINK = 'https://media.example/media/proxy/sig/aHR0cHM6Ly9uZXdzLmV4YW1wbGUvb2cuanBn';

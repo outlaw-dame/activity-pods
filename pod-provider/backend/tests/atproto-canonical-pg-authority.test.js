@@ -1,6 +1,6 @@
 'use strict';
 const { createCanonicalAtprotoPgAuthority } =
-  require('../utils/atproto-canonical-pg-authority');
+  require('../utils/atproto-canonical-pg-authority.mts');
 
 function mockPg(response) {
   return {query:jest.fn(async()=>response)};
@@ -50,7 +50,7 @@ test('revocation rejects zero-row CAS even when database call returns success',a
 });
 
 test('canonical PG authority cannot be opened in production by environment flag',async()=>{
-  const name='../utils/atproto-canonical-pg-authority';
+  const name='../utils/atproto-canonical-pg-authority.mts';
   const original={...process.env};
   try{
     process.env.NODE_ENV='production';

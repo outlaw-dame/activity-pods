@@ -49,7 +49,7 @@ jobs:
           PAPER_CREDENTIAL_EPOCH_DISPOSABLE: confirmed
         run: |
           set -euo pipefail
-          node --check pod-provider/backend/middlewares/credential-epoch.js
+          node -e "require('./pod-provider/backend/middlewares/credential-epoch.mts')"
           node --check pod-provider/backend/scripts/proof-paper-credential-epoch.cjs
           node --test pod-provider/backend/scripts/proof-paper-credential-epoch.cjs
       - name: Test enrollment authentication boundary

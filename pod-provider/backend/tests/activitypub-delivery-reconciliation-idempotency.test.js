@@ -1,6 +1,6 @@
 'use strict';
 
-const { createDeliveryIntentId } = require('../utils/activitypub-delivery-planner');
+const { createDeliveryIntentId } = require('../utils/activitypub-delivery-planner.mts');
 
 function shuffled(values, seed) {
   const copy = [...values];

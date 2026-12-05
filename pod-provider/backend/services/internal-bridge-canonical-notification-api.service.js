@@ -4,7 +4,7 @@ const crypto = require('crypto');
 const { MoleculerError } = require('moleculer').Errors;
 const { Errors: WebErrors } = require('moleculer-web');
 const CONFIG = require('../config/config');
-const { didOfActorRef, splitAtprotoRecipients } = require('../lib/atproto-block-enforcement');
+const { didOfActorRef, splitAtprotoRecipients } = require('../lib/atproto-block-enforcement.mts');
 
 // ---------------------------------------------------------------------------
 // Constants

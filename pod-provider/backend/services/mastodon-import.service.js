@@ -28,7 +28,7 @@
 const { MoleculerError } = require('moleculer').Errors;
 const { jitteredDelay } = require('../utils/backoff.mts');
 const { enforceUserRateLimit } = require('../utils/user-rate-limit.mts');
-const { isEnabled: isBlockEnforcementEnabled, normalizeBlockSubject } = require('../lib/block-enforcement');
+const { isEnabled: isBlockEnforcementEnabled, normalizeBlockSubject } = require('../lib/block-enforcement.mts');
 const { domainPatternMatchesHost, hostOf } = require('../utils/domain-blocks.mts');
 const { loadEnabledTrustSources, resolveTrustEvalMode } = require('../middlewares/trust-evaluator');
 const {
@@ -40,14 +40,14 @@ const {
   buildBlockLookupQuery,
   buildOutboxBlockLookupQuery,
   buildFollowLookupQuery
-} = require('../utils/fediverse-move');
+} = require('../utils/fediverse-move.mts');
 const {
   IMPORT_TYPES,
   MAX_IMPORT_ROWS,
   MAX_IMPORT_CHARS,
   parseMastodonCsv,
   mapWithConcurrency
-} = require('../utils/mastodon-csv');
+} = require('../utils/mastodon-csv.mts');
 
 const AP_PROTOCOL = 'ap';
 

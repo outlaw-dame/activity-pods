@@ -8,13 +8,13 @@ require('dotenv-flow').config();
 const crypto = require('crypto');
 const { URL } = require('url');
 const { MoleculerError } = require('moleculer').Errors;
-const { isEnabled: isActorBindingEnabled, signedBodyRefusalReason } = require('../lib/actor-binding');
+const { isEnabled: isActorBindingEnabled, signedBodyRefusalReason } = require('../lib/actor-binding.mts');
 const {
   INTERNAL_TOKEN_ENV_NAMES,
   assertUsableInternalTokens,
   internalTokenMatches,
   readInternalToken
-} = require('../lib/internal-bearer-token');
+} = require('../lib/internal-bearer-token.mts');
 
 // The signing API accepts the shared internal token from either variable.
 const SIGNING_TOKEN_ENV_NAMES = ['ACTIVITYPODS_TOKEN', 'SIDECAR_TOKEN'];

@@ -16,7 +16,7 @@ const {
   CURRENT_SCHEMA_VERSION,
   TRUST_SOURCE_TYPES,
   TRUST_SOURCE_SCOPES
-} = require('../lib/user-settings-validators');
+} = require('../lib/user-settings-validators.mts');
 
 // ---------------------------------------------------------------------------
 // validateFilter

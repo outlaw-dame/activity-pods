@@ -1,7 +1,7 @@
 'use strict';
 const crypto = require('node:crypto');
 const service = require('../services/collective-memberships.service');
-const rdf = require('../utils/collective-membership-rdf');
+const rdf = require('../utils/collective-membership-rdf.mts');
 const gate = require('../services/utils/collective-release-gate');
 
 const groupId = 'cg_1234567890abcdef1234567890abcdef';

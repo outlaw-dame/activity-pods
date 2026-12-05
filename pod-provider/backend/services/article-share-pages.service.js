@@ -7,7 +7,7 @@ const {
   extractPrimaryActorUri,
   hasArticleType,
   renderArticleShareHtml
-} = require('../utils/article-share');
+} = require('../utils/article-share.mts');
 
 module.exports = {
   name: 'article-share-pages',

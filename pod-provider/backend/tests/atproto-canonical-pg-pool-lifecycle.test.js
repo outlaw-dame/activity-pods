@@ -7,7 +7,7 @@ const { Pool } = require('pg');
 const {
   getProviderAtprotoPgAuthority,
   closeProviderAtprotoPgAuthority
-} = require('../utils/atproto-canonical-pg-authority');
+} = require('../utils/atproto-canonical-pg-authority.mts');
 
 const restrictedRole = {
   rolsuper:false,rolcreatedb:false,rolcreaterole:false,
@@ -79,7 +79,7 @@ test('production mode cannot create a runtime authority client',async()=>{
 });
 
 test('role validation rejects privileged importer or schema-owner credentials',async()=>{
-  const {assertRestrictedPgAuthorityLogin}=require('../utils/atproto-canonical-pg-authority');
+  const {assertRestrictedPgAuthorityLogin}=require('../utils/atproto-canonical-pg-authority.mts');
   for(const violation of [
     {rolsuper:true},{identity_insert:true},{identity_update:true},
     {identity_delete:true},{identity_truncate:true},{consent_update:true},

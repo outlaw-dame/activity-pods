@@ -7,7 +7,7 @@ jest.mock('@semapps/ldp', () => ({
 }));
 
 const serviceDefinition = require('../services/fediverse-move.service');
-const { PENDING_FOLLOW_MAX_AGE_MS } = require('../utils/fediverse-move');
+const { PENDING_FOLLOW_MAX_AGE_MS } = require('../utils/fediverse-move.mts');
 const { answerPendingFollowQuery } = require('./support/pending-follow-query');
 
 const BASE = 'https://pod.example';

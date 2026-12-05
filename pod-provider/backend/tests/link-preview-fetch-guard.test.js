@@ -31,8 +31,8 @@ jest.mock('dns', () => {
 });
 jest.mock('node:dns', () => jest.requireMock('dns'));
 
-const { fetchOpenGraph, isPreviewTargetAllowed, isPublicUrl } = require('../utils/opengraph');
-const { cleanText, decodeHtmlEntities } = require('../utils/text-sanitize');
+const { fetchOpenGraph, isPreviewTargetAllowed, isPublicUrl } = require('../utils/opengraph.mts');
+const { cleanText, decodeHtmlEntities } = require('../utils/text-sanitize.mts');
 
 let server;
 let port;
@@ -135,7 +135,7 @@ describe('preview image check and agents', () => {
   });
 
   test('page and image fetches keep no idle connections and never share the OAuth pool', () => {
-    const { guardedAgent, guardedWebAgent } = require('../utils/oauth-http');
+    const { guardedAgent, guardedWebAgent } = require('../utils/oauth-http.mts');
     const web = guardedWebAgent(new URL('https://news.example/a'));
     const plain = guardedWebAgent(new URL('http://news.example/a'));
     expect(web.keepAlive).toBe(false);

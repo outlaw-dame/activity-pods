@@ -1,4 +1,4 @@
-const { normalizeMediaAttachment, normalizeObjectMediaAttachments } = require('../utils/media-attachments');
+const { normalizeMediaAttachment, normalizeObjectMediaAttachments } = require('../utils/media-attachments.mts');
 
 const base = { type: 'Image', url: 'https://remote.example/a.png', mediaType: 'image/png' };
 

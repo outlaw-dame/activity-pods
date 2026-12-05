@@ -7,7 +7,7 @@ const {
   enqueueDeliveryHandoff,
   processDeliveryHandoffJob,
   toSidecarOutboxPayload
-} = require('../utils/activitypub-delivery-handoff');
+} = require('../utils/activitypub-delivery-handoff.mts');
 
 function createPlan() {
   return {

@@ -30,7 +30,7 @@ are a distinct token class and do not fix the legacy RS256 route.
 
 ## New isolated prototype
 
-`pod-provider/backend/middlewares/credential-epoch.js` exposes:
+`pod-provider/backend/middlewares/credential-epoch.mts` exposes:
 
 - `createDisposableCredentialEpochMiddleware`: wraps only
   `auth.jwt.generateServerSignedToken` and

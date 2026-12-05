@@ -18,14 +18,14 @@
  * If OG fetch fails or the Note already has publisher-provided preview claims,
  * the object is returned unmodified.
  *
- * The card image is our own copy (utils/card-image-pins.js): pinned in the
+ * The card image is our own copy (utils/card-image-pins.mts): pinned in the
  * media pipeline while the post exists and named by our media link, on both
  * networks. A Delete releases the post's images.
  */
 
 const { hasType } = require('@semapps/ldp');
-const { fetchOpenGraph } = require('../utils/opengraph');
-const { CardImagePins } = require('../utils/card-image-pins');
+const { fetchOpenGraph } = require('../utils/opengraph.mts');
+const { CardImagePins } = require('../utils/card-image-pins.mts');
 
 // ---------------------------------------------------------------------------
 // URL extraction helpers

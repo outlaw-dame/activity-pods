@@ -7,8 +7,8 @@ on:
       - 'pod-provider/backend/package.json'
       - 'pod-provider/backend/moleculer.config.js'
       - 'pod-provider/backend/config/moleculer-fabric.js'
-      - 'pod-provider/backend/middlewares/adsp-local-ontology-registration.js'
-      - 'pod-provider/backend/middlewares/adsp-root-entry-evidence.js'
+      - 'pod-provider/backend/middlewares/adsp-local-ontology-registration.mts'
+      - 'pod-provider/backend/middlewares/adsp-root-entry-evidence.mts'
       - 'pod-provider/backend/scripts/adsp-p2-node-loss-load.js'
       - 'pod-provider/backend/scripts/adsp-p2-node-loss-removal-clock.js'
       - 'pod-provider/backend/scripts/adsp-p2-node-loss-persistence-audit.js'
@@ -98,8 +98,8 @@ jobs:
           set -euo pipefail
           docker run --rm -i apdm-phase8-backend:local node - <<'NODE'
           const assert = require('node:assert/strict');
-          const localOntologyRegistration = require('./middlewares/adsp-local-ontology-registration');
-          const middleware = require('./middlewares/adsp-root-entry-evidence');
+          const localOntologyRegistration = require('./middlewares/adsp-local-ontology-registration.mts');
+          const { AdspRootEntryEvidenceMiddleware: middleware } = require('./middlewares/adsp-root-entry-evidence.mts');
           const load = require('./scripts/adsp-p2-node-loss-load');
           const removalClock = require('./scripts/adsp-p2-node-loss-removal-clock');
           const persistence = require('./scripts/adsp-p2-node-loss-persistence-audit');
@@ -112,7 +112,7 @@ jobs:
           const ldpLocalityPatch = require('./scripts/patch-semapps-ldp-distributed-semantic-locality');
           const ontologyCachePatch = require('./scripts/patch-semapps-ontologies-distributed-cache');
           const ldpBootstrapPatch = require('./scripts/patch-semapps-ldp-local-registry-bootstrap');
-          assert.equal(localOntologyRegistration({ enabled: false }), null);
+          assert.equal(localOntologyRegistration.AdspLocalOntologyRegistrationMiddleware({ enabled: false }), null);
           assert.equal(typeof localOntologyRegistration.isLocalOntologyBaselineReady, 'function');
           assert.equal(middleware({ enabled: false }), null);
           assert.equal(load.EXPECTED_VICTIM_BOUNDARY, 'root-action-complete-response-held');

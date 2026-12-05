@@ -99,7 +99,7 @@ async function proof(keyPair, method, uri, nonce) {
 }
 
 async function providerDatasetQuery(dataset, query) {
-  const triplestore = require('../utils/triplestore-config').resolveTriplestoreSettings();
+  const triplestore = require('../utils/triplestore-config.mts').resolveTriplestoreSettings();
   const origin = (process.env.FUSEKI_URL ||
     triplestore.url || 'http://fuseki_test:3030/')
     .replace(/\/+$/u, '');

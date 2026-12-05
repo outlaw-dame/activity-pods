@@ -37,7 +37,7 @@ const TIMESTAMP_PREDICATES = new Set([
 const MINTED_IRI = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/iu;
 
 function fusekiConfig() {
-  const { url, user, password } = require('../utils/triplestore-config').resolveTriplestoreSettings();
+  const { url, user, password } = require('../utils/triplestore-config.mts').resolveTriplestoreSettings();
   if (!url || !user || !password)
     throw new Error(
       'SEMAPPS_TRIPLESTORE_URL, SEMAPPS_TRIPLESTORE_USER and SEMAPPS_TRIPLESTORE_PASSWORD (or their older names) are required'

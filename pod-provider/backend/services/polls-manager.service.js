@@ -2,8 +2,8 @@
 
 const { getDatasetFromUri } = require('@semapps/ldp');
 const { MIME_TYPES } = require('@semapps/mime-types');
-const { AS_PUBLIC } = require('../utils/search-consent');
-const { normalizePollActivity, getActivityObject, isQuestion, isVoteNote } = require('../utils/polls');
+const { AS_PUBLIC } = require('../utils/search-consent.mts');
+const { normalizePollActivity, getActivityObject, isQuestion, isVoteNote } = require('../utils/polls.mts');
 
 const AUDIENCE_MEMBERSHIP_MAX_ITEMS = 500;
 const AUDIENCE_MEMBERSHIP_VALUES_MAX_CHARS = 64 * 1024;

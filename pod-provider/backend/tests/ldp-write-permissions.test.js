@@ -1,6 +1,5 @@
-const LdpWritePermissionsMiddleware = require('../middlewares/ldp-write-permissions');
+const { LdpWritePermissionsMiddleware, requiredMode, isOwnPod } = require('../middlewares/ldp-write-permissions.mts');
 
-const { requiredMode, isOwnPod } = LdpWritePermissionsMiddleware;
 const BASE = 'https://pods.example/';
 const ALICE = 'https://pods.example/alice';
 

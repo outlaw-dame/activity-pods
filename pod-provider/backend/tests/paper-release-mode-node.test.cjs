@@ -174,7 +174,7 @@ test('the environment must be production hosted-staging with no test fuses', () 
 test('hosted provider authorization refuses inherited administrator or issuer credentials', () => {
   const signed = sign(payload());
   for (const key of [
-    ...require('../utils/triplestore-config').TRIPLESTORE_PASSWORD_ENV,
+    ...require('../utils/triplestore-config.mts').TRIPLESTORE_PASSWORD_ENV,
     'SEMAPPS_TRIPLESTORE_MIRROR_URL',
     'ATPROTO_REPO_PROOF_DSN', 'PGPASSWORD', 'PGUSER',
     'DATASET_ADMIN_AGENT_DSN', 'DATASET_ADMIN_FUSEKI_PASSWORD',

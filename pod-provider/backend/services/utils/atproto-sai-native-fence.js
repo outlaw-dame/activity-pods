@@ -1,7 +1,7 @@
 'use strict';
 
 const { MoleculerError } = require('moleculer').Errors;
-const { getProviderAtprotoPgAuthority } = require('../../utils/atproto-canonical-pg-authority');
+const { getProviderAtprotoPgAuthority } = require('../../utils/atproto-canonical-pg-authority.mts');
 const {
   buildCanonicalPodAccountLookup, parseCanonicalPodAccount
 } = require('../../candidates/atproto-signed-repo-proof/pod-account-lookup.cjs');

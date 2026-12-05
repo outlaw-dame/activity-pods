@@ -23,9 +23,9 @@
  */
 
 const { MoleculerClientError } = require('moleculer').Errors;
-const { checkUsername, POLICY_VERSION } = require('../../utils/username-checker');
+const { checkUsername, POLICY_VERSION } = require('../../utils/username-checker.mts');
 const { sanitizeUsername, sanitizeIp } = require('../../utils/sanitize.mts');
-const { generateSuggestions } = require('../../utils/username-suggestions');
+const { generateSuggestions } = require('../../utils/username-suggestions.mts');
 const { hashForLog } = require('../../utils/log-privacy.mts');
 
 // Base URI for RFC 9457 type URIs — must match your domain in production

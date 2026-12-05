@@ -11,6 +11,8 @@ on:
     paths:
       - 'pod-provider/backend/services/**'
       - 'pod-provider/backend/middlewares/**'
+      - 'pod-provider/backend/mixins/**'
+      - 'pod-provider/backend/scripts/proof-triplestore-mirror.js'
       - 'pod-provider/backend/utils/**'
       - 'pod-provider/backend/config/**'
       - 'pod-provider/backend/scripts/proof-ldp-write-permissions.js'
@@ -165,3 +167,107 @@ jobs:
       - name: Remove the store
         if: always()
         run: docker rm -f store || true
+
+  mirror:
+    # Phase 3 of the move: the backend's triplestore mirror (mixins/triplestore-mirror.js) from the Fuseki image
+    # production uses to our Oxigraph build, under concurrent writes and reads of the shapes SemApps sends. Pods that
+    # predate the mirror are copied while traffic writes to them, Pods are created and deleted mid-run, and the
+    # Oxigraph container is restarted mid-run so that mirrored writes fail and the sweep has to repair them. Fails
+    # unless every Pod is identical on both stores at the end and no compared read differed.
+    name: Mirror from Fuseki to our Oxigraph
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      PRIMARY_URL: http://127.0.0.1:3040/
+      MIRROR_URL: http://127.0.0.1:3041/
+      PRIMARY_PASSWORD: mirror-proof-local-only-${{ github.run_id }}
+      MIRROR_PASSWORD: mirror-proof-local-only-${{ github.run_id }}
+    defaults:
+      run:
+        working-directory: pod-provider/backend
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: yarn
+          cache-dependency-path: pod-provider/backend/yarn.lock
+
+      - name: Install backend dependencies (as backend.yml does)
+        env:
+          SHARP_FORCE_GLOBAL_LIBVIPS: '1'
+          npm_config_build_from_source: 'true'
+        run: |
+          set -euo pipefail
+          git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+          sed -i 's#ssh://git@github.com/#https://github.com/#g; s#git+ssh://git@github.com/#git+https://github.com/#g; s#git@github.com:#https://github.com/#g' yarn.lock
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libvips-dev pkg-config build-essential python3
+          for attempt in 1 2 3; do
+            yarn install && exit 0
+            [ "$attempt" -eq 3 ] && exit 1
+            sleep $(( 7 * attempt * attempt ))
+          done
+
+      - name: Prepare our Oxigraph source
+        working-directory: .
+        run: pod-provider/oxigraph/prepare-source.sh "$RUNNER_TEMP/oxigraph-src"
+
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Build our Oxigraph image
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: ${{ runner.temp }}/oxigraph-src
+          platforms: linux/amd64
+          load: true
+          push: false
+          provenance: false
+          tags: activitypods-oxigraph:check
+          cache-from: type=gha,scope=oxigraph
+
+      - name: Start Fuseki (primary) and our Oxigraph (mirror)
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/mirror-fuseki /tmp/mirror-oxigraph
+          docker run --detach --name mirror-primary --ulimit nofile=1048576:1048576 -e ADMIN_PASSWORD="$PRIMARY_PASSWORD" \
+            -v /tmp/mirror-fuseki:/fuseki --publish 127.0.0.1:3040:3030 semapps/jena-fuseki-webacl
+          # A volume, so that the restart mid-run keeps the mirror's data, as a real restart would
+          docker run --detach --name mirror-target --ulimit nofile=1048576:1048576 -e ADMIN_PASSWORD="$MIRROR_PASSWORD" \
+            -v /tmp/mirror-oxigraph:/data --publish 127.0.0.1:3041:3030 activitypods-oxigraph:check
+          FUSEKI_URL=http://127.0.0.1:3040 FUSEKI_PASSWORD="$PRIMARY_PASSWORD" WAIT_SECONDS=120 ../scripts/fuseki-bootstrap.sh
+          FUSEKI_URL=http://127.0.0.1:3041 FUSEKI_PASSWORD="$MIRROR_PASSWORD" WAIT_SECONDS=120 ../scripts/fuseki-bootstrap.sh
+
+      - name: Mirror under traffic, with the mirror restarted mid-run
+        env:
+          PODS: '150'
+          SECONDS: '120'
+          WORKERS: '16'
+          MIRROR_CONTAINER: mirror-target
+          OUT: ${{ runner.temp }}/mirror.json
+        run: |
+          set -euo pipefail
+          status=0
+          node scripts/proof-triplestore-mirror.js || status=$?
+          if [ -f "$OUT" ]; then
+            {
+              echo '### Triplestore mirror, Fuseki to our Oxigraph'
+              echo '```json'
+              cat "$OUT"
+              echo
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
+
+      - name: Store logs on failure
+        if: failure()
+        run: |
+          docker logs --tail 150 mirror-primary || true
+          docker logs --tail 150 mirror-target || true
+
+      - name: Remove the stores
+        if: always()
+        run: docker rm -f mirror-primary mirror-target || true

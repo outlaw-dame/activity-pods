@@ -37,7 +37,53 @@ const resolveTriplestoreSettings = (env = process.env, { explicit } = {}) => {
   return settings;
 };
 
-// Every environment variable that may hold the store's admin password (for checks that must keep it out of a process)
-const TRIPLESTORE_PASSWORD_ENV = Object.freeze(['SEMAPPS_TRIPLESTORE_PASSWORD', 'SEMAPPS_JENA_PASSWORD']);
+// Every environment variable that may hold a store's admin password (for checks that must keep it out of a process)
+const TRIPLESTORE_PASSWORD_ENV = Object.freeze([
+  'SEMAPPS_TRIPLESTORE_PASSWORD',
+  'SEMAPPS_JENA_PASSWORD',
+  'SEMAPPS_TRIPLESTORE_MIRROR_PASSWORD'
+]);
 
-module.exports = { resolveTriplestoreSettings, TRIPLESTORE_SETTINGS, TRIPLESTORE_PASSWORD_ENV };
+// The second store the triplestore mirror copies every Pod to while Pods move from Fuseki to Oxigraph
+// (mixins/triplestore-mirror.js). Off (null) unless SEMAPPS_TRIPLESTORE_MIRROR_URL is set.
+//   SEMAPPS_TRIPLESTORE_MIRROR_URL / _USER (default admin) / _PASSWORD (required)
+//   SEMAPPS_TRIPLESTORE_MIRROR_READ_SAMPLE       share of reads also run on the mirror and compared (default 0.02)
+//   SEMAPPS_TRIPLESTORE_MIRROR_COPY_ON_START     copy every Pod not in sync when the backend starts (default true)
+//   SEMAPPS_TRIPLESTORE_MIRROR_COPY_CONCURRENCY  Pods copied at once (default 2)
+//   SEMAPPS_TRIPLESTORE_MIRROR_TIMEOUT_MS        per request to the mirror (default 15000)
+const resolveTriplestoreMirrorSettings = (env = process.env, primaryUrl) => {
+  const url = env.SEMAPPS_TRIPLESTORE_MIRROR_URL;
+  if (!isSet(url)) return null;
+  if (!/^https?:\/\//.test(url)) throw new Error('SEMAPPS_TRIPLESTORE_MIRROR_URL must be an http(s) URL');
+  const normalise = u => String(u || '').replace(/\/+$/, '');
+  if (primaryUrl && normalise(url) === normalise(primaryUrl)) {
+    throw new Error('SEMAPPS_TRIPLESTORE_MIRROR_URL points at the primary store: the mirror would overwrite it');
+  }
+  if (!isSet(env.SEMAPPS_TRIPLESTORE_MIRROR_PASSWORD)) {
+    throw new Error('SEMAPPS_TRIPLESTORE_MIRROR_URL is set without SEMAPPS_TRIPLESTORE_MIRROR_PASSWORD');
+  }
+  const number = (name, fallback, { min, max, integer = false }) => {
+    if (!isSet(env[name])) return fallback;
+    const value = Number(env[name]);
+    if (!Number.isFinite(value) || value < min || value > max || (integer && !Number.isInteger(value))) {
+      throw new Error(`${name} must be ${integer ? 'an integer' : 'a number'} from ${min} to ${max}`);
+    }
+    return value;
+  };
+  return {
+    url,
+    user: isSet(env.SEMAPPS_TRIPLESTORE_MIRROR_USER) ? env.SEMAPPS_TRIPLESTORE_MIRROR_USER : 'admin',
+    password: env.SEMAPPS_TRIPLESTORE_MIRROR_PASSWORD,
+    readSample: number('SEMAPPS_TRIPLESTORE_MIRROR_READ_SAMPLE', 0.02, { min: 0, max: 1 }),
+    copyOnStart: env.SEMAPPS_TRIPLESTORE_MIRROR_COPY_ON_START !== 'false',
+    copyConcurrency: number('SEMAPPS_TRIPLESTORE_MIRROR_COPY_CONCURRENCY', 2, { min: 1, max: 32, integer: true }),
+    timeoutMs: number('SEMAPPS_TRIPLESTORE_MIRROR_TIMEOUT_MS', 15000, { min: 1000, max: 600000, integer: true })
+  };
+};
+
+module.exports = {
+  resolveTriplestoreSettings,
+  resolveTriplestoreMirrorSettings,
+  TRIPLESTORE_SETTINGS,
+  TRIPLESTORE_PASSWORD_ENV
+};

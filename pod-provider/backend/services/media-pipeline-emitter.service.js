@@ -12,7 +12,7 @@
  */
 
 const Redis = require('ioredis');
-const { readMediaPrivacySettings } = require('../utils/media-privacy-settings');
+const { readMediaPrivacySettings } = require('../utils/media-privacy-settings.mts');
 const { MediaIngestRetryQueue } = require('../utils/media-ingest-retry');
 
 const SEMAPPS_FILE_TYPES = new Set([

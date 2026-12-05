@@ -31,9 +31,9 @@
  */
 
 const urlJoin = require('url-join');
-const { readMediaPrivacySettings } = require('../utils/media-privacy-settings');
+const { readMediaPrivacySettings } = require('../utils/media-privacy-settings.mts');
 const { readRemoteMediaSettings } = require('../utils/remote-media-links');
-const { MediaTakedownStatus } = require('../utils/media-takedown-status');
+const { MediaTakedownStatus } = require('../utils/media-takedown-status.mts');
 const {
   bindingOf,
   originOf,

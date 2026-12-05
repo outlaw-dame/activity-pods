@@ -10,7 +10,7 @@ const {
   DELIVERY_HANDOFF_QUEUE_OPTIONS,
   startDeliveryHandoffRetention
 } = require('../utils/activitypub-delivery-handoff');
-const { MAX_AUTOMATIC_RECONCILIATION_LOOKBACK_MS } = require('../utils/activitypub-delivery-reconciliation-policy');
+const { MAX_AUTOMATIC_RECONCILIATION_LOOKBACK_MS } = require('../utils/activitypub-delivery-reconciliation-policy.mts');
 
 function fakeTimers() {
   const intervals = [];

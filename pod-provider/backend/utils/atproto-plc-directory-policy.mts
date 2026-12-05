@@ -1,8 +1,6 @@
-'use strict';
-
 const DEFAULT_DIRECTORY = 'https://plc.directory';
 
-function normalizeDirectory(value, env) {
+function normalizeDirectory(value: unknown, env: NodeJS.ProcessEnv): string {
   try {
     if (typeof value !== 'string' || value.trim() !== value || value.length > 2048) throw new Error();
     const url = new URL(value);
@@ -18,7 +16,7 @@ function normalizeDirectory(value, env) {
   }
 }
 
-function resolvePlcDirectory(env = process.env) {
+export function resolvePlcDirectory(env: NodeJS.ProcessEnv = process.env): string {
   const values = [env.APODS_ATPROTO_PLC_DIRECTORY_URL, env.ATPROTO_PLC_DIRECTORY_URL]
     .filter(value => value !== undefined)
     .map(value => normalizeDirectory(value, env));
@@ -28,7 +26,7 @@ function resolvePlcDirectory(env = process.env) {
   return values[0] || DEFAULT_DIRECTORY;
 }
 
-function allowMockAtprotoIdentity(env = process.env) {
+export function allowMockAtprotoIdentity(env: NodeJS.ProcessEnv = process.env): boolean {
   if (env.NODE_ENV === 'production' || env.APODS_ATPROTO_ENABLE_PLC_SUBMISSION === 'true') return false;
   const value = env.APODS_ATPROTO_ALLOW_MOCK_IDENTITY;
   if (value !== undefined && value !== 'true' && value !== 'false') {
@@ -36,5 +34,3 @@ function allowMockAtprotoIdentity(env = process.env) {
   }
   return value === undefined || value === 'true';
 }
-
-module.exports = { resolvePlcDirectory, allowMockAtprotoIdentity };

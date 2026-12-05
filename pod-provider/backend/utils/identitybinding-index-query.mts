@@ -1,5 +1,3 @@
-'use strict';
-
 /**
  * Bounded server-side keyset pagination for the global identity lookup index.
  * This is an index-only view. Per-WebID protected LDP is still authoritative.
@@ -8,30 +6,40 @@
  * on API reads: such behavior causes unbounded N+1 Moleculer/Jena traffic.
  */
 const APODS = 'http://activitypods.org/ns/core#';
-const MAX_PAGE = 500;
+export const MAX_PAGE = 500;
 const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/u;
 
-function invalid(message) {
-  const e = new Error(message);
-  e.code = 'IDENTITY_BINDING_INDEX_QUERY_INVALID';
-  throw e;
+export interface IndexCursor {
+  updatedAt: string;
+  canonicalAccountId: string;
 }
-function literal(value) {
+
+export interface IndexPageQueryOptions {
+  cursor?: unknown;
+  limit?: unknown;
+}
+
+function invalid(message: string): never {
+  throw Object.assign(new Error(message), { code: 'IDENTITY_BINDING_INDEX_QUERY_INVALID' });
+}
+
+function literal(value: unknown): string {
   if (typeof value !== 'string' || value.length === 0 || value.length > 2048) {
     invalid('Invalid index lookup literal');
   }
   return JSON.stringify(value);
 }
-function validCursor(cursor) {
+
+export function validCursor(cursor: unknown): IndexCursor | null {
   if (cursor === null) return null;
-  if (!cursor || typeof cursor !== 'object' ||
-      !ISO.test(cursor.updatedAt || '') ||
-      !Number.isFinite(Date.parse(cursor.updatedAt)) ||
-      typeof cursor.canonicalAccountId !== 'string') {
+  if (!cursor || typeof cursor !== 'object') invalid('Invalid identity index cursor');
+  const { updatedAt, canonicalAccountId: account } = cursor as Record<string, unknown>;
+  if (typeof updatedAt !== 'string' || !ISO.test(updatedAt) ||
+      !Number.isFinite(Date.parse(updatedAt)) ||
+      typeof account !== 'string') {
     invalid('Invalid identity index cursor');
   }
-  const account = cursor.canonicalAccountId;
-  let uri;
+  let uri: URL;
   try { uri = new URL(account); } catch { invalid('Invalid canonical account cursor'); }
   // The cursor only feeds escaped string literals in the keyset FILTER, so its
   // job is to be a well-formed canonical WebID, not a policy gate. Accept every
@@ -44,15 +52,17 @@ function validCursor(cursor) {
       uri.username || uri.password || account.length > 2048) {
     invalid('Invalid canonical account cursor');
   }
-  return { updatedAt: cursor.updatedAt, canonicalAccountId: account };
+  return { updatedAt, canonicalAccountId: account };
 }
-function boundedLimit(value) {
-  if (!Number.isInteger(value) || value < 1 || value > MAX_PAGE + 1) {
+
+function boundedLimit(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 1 || value > MAX_PAGE + 1) {
     invalid('Out-of-range identity index page size');
   }
   return value;
 }
-function buildIndexPageQuery({ cursor = null, limit = 101 } = {}) {
+
+export function buildIndexPageQuery({ cursor = null, limit = 101 }: IndexPageQueryOptions = {}): string {
   const size = boundedLimit(limit);
   const after = validCursor(cursor);
   const filter = !after ? '' :
@@ -78,4 +88,3 @@ function buildIndexPageQuery({ cursor = null, limit = 101 } = {}) {
     ].map(key => 'OPTIONAL { ?binding apods:' + key + ' ?' + key + ' . }').join(' ') +
     ' } ORDER BY STR(?updatedAt) STR(?canonicalAccountId)';
 }
-module.exports = { MAX_PAGE, buildIndexPageQuery, validCursor };

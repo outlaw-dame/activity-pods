@@ -1,25 +1,25 @@
-const crypto = require('crypto');
+import crypto from 'node:crypto';
 
-function sha256(input) {
+export function sha256(input: unknown): string {
   return crypto.createHash('sha256').update(String(input), 'utf8').digest('hex');
 }
 
-function randomToken(byteLength = 32) {
+export function randomToken(byteLength = 32): string {
   return crypto.randomBytes(byteLength).toString('base64url');
 }
 
-function nowEpochSec() {
+export function nowEpochSec(): number {
   return Math.floor(Date.now() / 1000);
 }
 
-function sanitizeErrorMessage(message) {
+export function sanitizeErrorMessage(message: unknown): string {
   return String(message || 'Request failed')
     .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/g, 'Bearer [redacted]')
     .replace(/(access_token|refresh_token|code_verifier|password)\s*[:=]\s*["'][^"']+["']/gi, '$1:[redacted]')
     .replace(/(access_token|refresh_token|code_verifier|password)\s*[:=]\s*[^\s,]+/gi, '$1:[redacted]');
 }
 
-function parseBoolean(input, fallback = false) {
+export function parseBoolean(input: unknown, fallback = false): boolean {
   if (input == null) return fallback;
   const normalized = String(input).trim().toLowerCase();
   if (normalized === '1' || normalized === 'true' || normalized === 'yes') return true;
@@ -27,7 +27,7 @@ function parseBoolean(input, fallback = false) {
   return fallback;
 }
 
-function parseIntWithBounds(raw, fallback, min, max, key) {
+export function parseIntWithBounds(raw: unknown, fallback: number, min: number, max: number, key: string): number {
   if (raw == null || raw === '') return fallback;
   if (!/^[0-9]+$/.test(String(raw))) {
     throw new Error(`${key} must be a positive integer`);
@@ -39,7 +39,12 @@ function parseIntWithBounds(raw, fallback, min, max, key) {
   return parsed;
 }
 
-function assertHttpsUrl(url, { allowLocalhostHttp = false, field = 'url' } = {}) {
+export interface HttpsUrlOptions {
+  allowLocalhostHttp?: boolean;
+  field?: string;
+}
+
+export function assertHttpsUrl(url: unknown, { allowLocalhostHttp = false, field = 'url' }: HttpsUrlOptions = {}): URL {
   const parsed = new URL(String(url));
   if (parsed.protocol === 'https:') return parsed;
   if (allowLocalhostHttp && parsed.protocol === 'http:' && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')) {
@@ -47,13 +52,3 @@ function assertHttpsUrl(url, { allowLocalhostHttp = false, field = 'url' } = {})
   }
   throw new Error(`${field} must use https`);
 }
-
-module.exports = {
-  sha256,
-  randomToken,
-  nowEpochSec,
-  sanitizeErrorMessage,
-  parseBoolean,
-  parseIntWithBounds,
-  assertHttpsUrl
-};

@@ -1,5 +1,3 @@
-'use strict';
-
 /**
  * Canonical fingerprint of an activity for the merged-delivery registry.
  *
@@ -12,22 +10,22 @@
  * synchronizer (tests/apdm-activity-fingerprint.test.js checks both): JSON round trip, object keys sorted at
  * every level, top-level `capability` left out.
  */
-function normalize(value) {
+function normalize(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(normalize);
   if (value && typeof value === 'object') {
-    return Object.keys(value)
+    const record = value as Record<string, unknown>;
+    return Object.keys(record)
       .sort()
-      .reduce((out, key) => {
-        out[key] = normalize(value[key]);
+      .reduce<Record<string, unknown>>((out, key) => {
+        out[key] = normalize(record[key]);
         return out;
       }, {});
   }
   return value;
 }
 
-function activityFingerprint(activity) {
-  const { capability: _capability, ...rest } = activity || {};
+export function activityFingerprint(activity: Record<string, unknown> | null | undefined): string {
+  const rest: Record<string, unknown> = { ...activity };
+  delete rest.capability;
   return JSON.stringify(normalize(JSON.parse(JSON.stringify(rest))));
 }
-
-module.exports = { activityFingerprint };

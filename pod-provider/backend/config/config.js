@@ -8,7 +8,7 @@ if (!(process.env.NODE_ENV === 'test' && process.env.PAPER_LOCAL_POD_DATA_PASSWO
   require('dotenv-flow').config();
 }
 
-const { parseAutomaticReconciliationLookbackMs } = require('../utils/activitypub-delivery-reconciliation-policy');
+const { parseAutomaticReconciliationLookbackMs } = require('../utils/activitypub-delivery-reconciliation-policy.mts');
 
 const { resolveTriplestoreSettings, resolveTriplestoreMirrorSettings } = require('../utils/triplestore-config');
 

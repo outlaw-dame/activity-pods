@@ -1,7 +1,7 @@
 const fs = require('fs');
 const path = require('path');
 const ApiGatewayService = require('moleculer-web');
-const { optimizeApiRouteOrder, prioritizeExplicitAliases } = require('../utils/api-route-ordering');
+const { optimizeApiRouteOrder, prioritizeExplicitAliases } = require('../utils/api-route-ordering.mts');
 const { Errors: E } = require('moleculer-web');
 const WebSocketMixin = require('../mixins/websocket');
 const CONFIG = require('../config/config');

@@ -6,7 +6,7 @@ const {
   DEFAULT_AUTOMATIC_RECONCILIATION_LOOKBACK_MS,
   MAX_AUTOMATIC_RECONCILIATION_LOOKBACK_MS,
   parseAutomaticReconciliationLookbackMs
-} = require('../utils/activitypub-delivery-reconciliation-policy');
+} = require('../utils/activitypub-delivery-reconciliation-policy.mts');
 
 describe('APDM automatic reconciliation horizon policy', () => {
   test('defaults to a bounded 15-minute replay lookback', () => {

@@ -14,7 +14,7 @@
  *   - RFC 9457 Problem Details for all HTTP error responses
  *   - Redis sliding-window rate limiting (via rate-limiter service)
  *   - Input sanitization at the boundary (sanitize.js)
- *   - Privacy-minimized audit log (log-privacy.js) — no raw PII in logs
+ *   - Privacy-minimized audit log (log-privacy.mts) — no raw PII in logs
  *   - Enumeration resistance: all block/review reasons are mapped to generic codes
  *   - Retry-After header on 429 responses
  *   - X-Correlation-ID on every response for incident investigation
@@ -26,7 +26,7 @@ const { MoleculerClientError } = require('moleculer').Errors;
 const { checkUsername, POLICY_VERSION } = require('../../utils/username-checker');
 const { sanitizeUsername, sanitizeIp } = require('../../utils/sanitize');
 const { generateSuggestions } = require('../../utils/username-suggestions');
-const { hashForLog } = require('../../utils/log-privacy');
+const { hashForLog } = require('../../utils/log-privacy.mts');
 
 // Base URI for RFC 9457 type URIs — must match your domain in production
 const PROBLEM_BASE = 'https://activitypods.org/problems';

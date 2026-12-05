@@ -4,7 +4,7 @@ const { KEY_PREFIX, digest, sessionKey, UPSERT_CONSENT_IF_SESSION_LIVE,
   REVOKE_CONSENT_IF_SESSION_AND_GENERATION } =
   require('../../utils/oauth-browser-session-policy');
 const crypto = require('node:crypto');
-const { parseIntWithBounds, nowEpochSec } = require('../../utils/oauth-security');
+const { parseIntWithBounds, nowEpochSec } = require('../../utils/oauth-security.mts');
 const { consentKey } = require('../../utils/oauth-refresh-atomic-policy');
 const pgEpoch = require('../../utils/oauth-pg-epoch-policy');
 

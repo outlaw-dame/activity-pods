@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const crypto = require('node:crypto');
-const policy = require('../utils/atproto-managed-repo-proof-policy');
+const policy = require('../utils/atproto-managed-repo-proof-policy.mts');
 
 const webId = 'https://paper.example.org/users/alice';
 const did = 'did:plc:abcdefghijklmnopqrstuvwx';
@@ -30,8 +30,8 @@ function service() {
   factory(name => {
     if (name === 'crypto') return crypto;
     if (name === 'moleculer') return { Errors: { MoleculerError } };
-    if (name === '../../utils/atproto-managed-repo-proof-policy') return policy;
-    if (name === '../../utils/atproto-plc-directory-policy') return require('../utils/atproto-plc-directory-policy');
+    if (name === '../../utils/atproto-managed-repo-proof-policy.mts') return policy;
+    if (name === '../../utils/atproto-plc-directory-policy.mts') return require('../utils/atproto-plc-directory-policy.mts');
     throw Error('Unexpected dependency: ' + name);
   }, m);
   return { ...m.exports.methods, actions: m.exports.actions,

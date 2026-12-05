@@ -23,6 +23,13 @@ runs in production is the code in the repository.
   `import.meta.dirname`, `import.meta.filename`, or `createRequire(import.meta.url)`.
 - **Callers:** change each `require('./name')` to `require('./name.mts')`; Node does
   not add the extension for TypeScript files.
+- **Syntax checks:** `node --check name.mts` exits 0 without parsing the file, so it
+  proves nothing. To check that a converted module loads, require it:
+  `node -e "require('./name.mts')"`.
+- **No hot reload:** a module loaded with `require(esm)` stays in memory even when its
+  `require.cache` entry is deleted, so Moleculer's `--hot` reload and scripts that
+  re-require a module to reset it keep the old code until the process restarts. Jest
+  is not affected; it has its own module registry.
 
 `utils/wasm-memory-cap.mts`, its caller `services/utils/app-sparql-sandbox-worker.js`
 and its test `tests/wasm-memory-cap.test.mts` are the first converted module and the

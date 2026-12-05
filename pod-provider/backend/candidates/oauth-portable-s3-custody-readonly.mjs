@@ -12,6 +12,7 @@ import {isIP} from 'node:net';
 import {assertReceipt} from './oauth-s3-compliance-archive.mjs';
 import {verifyExpiredScopedDatasetClaim} from './atproto-signed-repo-proof/dataset-claim-codec.mjs';
 import {verifyDatasetCreationReceipt} from './atproto-signed-repo-proof/dataset-creation-evidence.mjs';
+import releaseMode from '../utils/paper-release-mode.js';
 
 const BUCKET=/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/u;
 const HEX=/^[a-f0-9]{64}$/u;
@@ -301,5 +302,45 @@ export async function inspectPortableDatasetCreationReceipt({ticket,issuerPublic
   const sample=Object.freeze({key,versionId,sha256:pinned.receiptSha256});
   return inspectPortable({provider,endpoint,approvedEndpoint,reader,commands,bucket,sample,minRetentionDays,minRemainingDays,clock},
     Object.freeze({key,ticket:boundTicket,issuerPublicKey,witnessPublicKey,expected:pinned}));
+}
+// Operator-only candidate: every read is bounded by the exact separately
+// signed V4 reconciliation authorization and current owner-private files.
+// No environment-selected archive, arbitrary key, or caller-selected pins.
+export async function inspectAuthorizedDatasetCreationReceipt({authorizationFile,baseFile,ticket,issuerPublicKey,
+  witnessPublicKey,reader,commands,env=process.env,clock=()=>Date.now()}={}){
+  const {readOwnerOnlyFile,hostedArchiveAuthorization}=releaseMode;
+  const baseText=readOwnerOnlyFile(baseFile),authorizationText=readOwnerOnlyFile(authorizationFile);
+  if(env.PAPER_HELPER_AUTHORIZATION_FILE!==baseFile)deny('PORTABLE_WORM_AUTHORIZATION_REFUSED');
+  const admit=()=>{
+    if(env.PAPER_HELPER_AUTHORIZATION_FILE!==baseFile||
+       readOwnerOnlyFile(baseFile)!==baseText||readOwnerOnlyFile(authorizationFile)!==authorizationText)
+      deny('PORTABLE_WORM_AUTHORIZATION_REFUSED');
+    return hostedArchiveAuthorization(authorizationText,baseText,{env,now:clock});
+  };
+  const scope=admit(),a=scope.archive;
+  if(!(issuerPublicKey instanceof KeyObject)||issuerPublicKey.type!=='public'||
+     issuerPublicKey.asymmetricKeyType!=='ed25519'||
+     createHash('sha256').update(issuerPublicKey.export({type:'spki',format:'der'})).digest('hex')!==scope.claimIssuerKeySha256)
+    deny('PORTABLE_WORM_AUTHORIZATION_REFUSED');
+  const claim=verifyExpiredScopedDatasetClaim(ticket,issuerPublicKey,scope.providerOrigin,makeClock(clock));
+  if(claim.reservationId!==scope.reservationId||claim.sha256.toString('hex')!==scope.ticketSha256)
+    deny('PORTABLE_WORM_AUTHORIZATION_REFUSED');
+  const guardedReader={async send(command,options){
+    admit();
+    const result=await reader.send(command,options);
+    try{admit();}catch(error){discardBody(result?.Body);throw error;}
+    return result;
+  }};
+  const result=await inspectPortableDatasetCreationReceipt({ticket,issuerPublicKey,witnessPublicKey,
+    expected:{providerOrigin:scope.providerOrigin,assemblerSha256:scope.assemblerSha256,
+      storageServiceId:scope.storageServiceId,storageGenerationId:scope.storageGenerationId,
+      witnessKeySha256:scope.witnessKeySha256,receiptSha256:scope.receiptSha256},
+    versionId:a.versionId,provider:a.provider,endpoint:a.endpoint,
+    approvedEndpoint:a.provider==='custom-s3'?a.endpoint:null,bucket:a.bucket,
+    minRetentionDays:a.minRetentionDays,minRemainingDays:a.minRemainingDays,
+    reader:guardedReader,commands,clock});
+  admit();
+  if(result.evidence.storageEventSha256!==scope.storageEventSha256)deny('PORTABLE_WORM_AUTHORIZATION_REFUSED');
+  return Object.freeze({...result,operatorArchiveAuthorizationVerified:true});
 }
 export {validateEndpoint as validatePortableS3Endpoint};

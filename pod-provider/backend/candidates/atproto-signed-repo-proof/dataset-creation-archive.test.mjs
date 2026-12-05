@@ -1,8 +1,12 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import releaseMode from '../../utils/paper-release-mode.js';
 import {signScopedDatasetClaim,verifyScopedDatasetClaim} from './dataset-claim-codec.mjs';
-import {inspectPortableDatasetCreationReceipt,inspectPortableS3ObjectLock} from '../oauth-portable-s3-custody-readonly.mjs';
+import {inspectPortableDatasetCreationReceipt,inspectPortableS3ObjectLock,inspectAuthorizedDatasetCreationReceipt} from '../oauth-portable-s3-custody-readonly.mjs';
 const origin='https://paper-provider.up.railway.app',now=Date.now(),issued=now-600000,committed=issued+1000,day=86400000;
 const issuer=crypto.generateKeyPairSync('ed25519'),witness=crypto.generateKeyPairSync('ed25519');
 const sha=x=>crypto.createHash('sha256').update(x).digest('hex');
@@ -122,4 +126,61 @@ test('caller mutations during readback cannot substitute the independent digest 
   };
   const result=await inspectPortableDatasetCreationReceipt(options);
   assert.equal(result.evidence.reservationId,id);assert.equal(result.payloadSha256,expected.receiptSha256);
+});
+
+test('signed exact archive observation binds V4 scope, independent event and current owner-only files',async()=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'paper-archive-auth-'));
+  const operator=crypto.generateKeyPairSync('ed25519');
+  const spki=operator.publicKey.export({type:'spki',format:'der'}).toString('base64');
+  const envelope=value=>{const raw=Buffer.from(JSON.stringify(value));return JSON.stringify({
+    payload:raw.toString('base64url'),signature:crypto.sign(null,raw,operator.privateKey).toString('base64url')});};
+  const baseFile=path.join(dir,'base.json'),authorizationFile=path.join(dir,'archive.json');
+  const seconds=Math.floor(now/1000);
+  const base={v:4,mode:'hosted-staging-helper',role:'dataset-reconciler',railwayProjectId:crypto.randomUUID(),
+    railwayEnvironmentId:crypto.randomUUID(),railwayServiceId:crypto.randomUUID(),privateDomain:'reader.railway.internal',
+    origins:{provider:origin,frontend:'https://paper-ui.up.railway.app',callback:'https://paper-callback.up.railway.app',
+      plc:'https://paper-plc.up.railway.app'},postgres:{host:'postgres.railway.internal',database:'paper'},
+    fuseki:'http://fuseki.railway.internal:3030',postgresCaSha256:'e'.repeat(64),
+    claimIssuerKeySha256:sha(issuer.publicKey.export({type:'spki',format:'der'})),
+    reconciliation:{appScope:'f'.repeat(64),reservationId:id,ticketSha256:receipt.ticketSha256},
+    notBefore:seconds-5,expiresAt:seconds+600};
+  const env={NODE_ENV:'production',PAPER_RELEASE_MODE:'hosted-staging-helper',PAPER_HELPER_AUTHORIZATION_FILE:baseFile,
+    RAILWAY_PROJECT_ID:base.railwayProjectId,RAILWAY_ENVIRONMENT_ID:base.railwayEnvironmentId,
+    RAILWAY_SERVICE_ID:base.railwayServiceId,RAILWAY_PRIVATE_DOMAIN:base.privateDomain};
+  const baseText=envelope(base);
+  const auth={v:1,mode:'hosted-dataset-archive-observation',reconcilerBaseSha256:sha(baseText),
+    reservationId:id,ticketSha256:receipt.ticketSha256,storageServiceId:receipt.storageServiceId,
+    storageGenerationId:receipt.storageGenerationId,assemblerSha256:receipt.assemblerSha256,
+    witnessKeySha256:expected.witnessKeySha256,receiptSha256:expected.receiptSha256,
+    storageEventSha256:receipt.storageEventSha256,archive:{provider:'storj',endpoint:'https://gateway.storjshare.io/',
+      bucket:'paper-disposable-test',versionId,minRetentionDays:400,minRemainingDays:30},
+    notBefore:seconds-1,expiresAt:seconds+60};
+  const write=value=>fs.writeFileSync(authorizationFile,envelope(value),{mode:0o600});
+  releaseMode._resetForTests({trustedKeys:[spki]});
+  try{
+    fs.writeFileSync(baseFile,baseText,{mode:0o600});write(auth);
+    const make=()=>{const f=fixture();return {calls:f.calls,options:{authorizationFile,baseFile,ticket,
+      issuerPublicKey:issuer.publicKey,witnessPublicKey:witness.publicKey,reader:f.options.reader,commands,env,clock:()=>now}};};
+    const result=await inspectAuthorizedDatasetCreationReceipt(make().options);
+    assert.equal(result.operatorArchiveAuthorizationVerified,true);
+    assert.equal(result.storageCommitIndependentlyObserved,false);
+    for(const change of [{reconcilerBaseSha256:'0'.repeat(64)},{reservationId:crypto.randomUUID()},
+      {ticketSha256:'0'.repeat(64)},{expiresAt:base.expiresAt+1},{notBefore:seconds+1},
+      {witnessKeySha256:base.claimIssuerKeySha256},{witnessKeySha256:sha(operator.publicKey.export({type:'spki',format:'der'}))},
+      {archive:{...auth.archive,versionId:'null'}},{archive:{...auth.archive,endpoint:'https://wrong.example/'}}]){
+      write({...auth,...change});const f=make();
+      await assert.rejects(inspectAuthorizedDatasetCreationReceipt(f.options));assert.equal(f.calls.length,0);
+    }
+    write({...auth,storageEventSha256:'0'.repeat(64)});
+    await assert.rejects(inspectAuthorizedDatasetCreationReceipt(make().options),{code:'PORTABLE_WORM_AUTHORIZATION_REFUSED'});
+    write(auth);const f=make();const original=f.options.reader.send;
+    f.options.reader.send=async function(command,options){
+      const value=await original.call(this,command,options);
+      fs.unlinkSync(authorizationFile);return value;
+    };
+    await assert.rejects(inspectAuthorizedDatasetCreationReceipt(f.options));
+    assert(f.calls.every(c=>['GetBucketVersioningCommand','GetObjectLockConfigurationCommand'].includes(c.name)));
+    write(auth);fs.chmodSync(authorizationFile,0o644);const bad=make();
+    await assert.rejects(inspectAuthorizedDatasetCreationReceipt(bad.options));assert.equal(bad.calls.length,0);
+  }finally{releaseMode._resetForTests();fs.rmSync(dir,{recursive:true,force:true});}
 });

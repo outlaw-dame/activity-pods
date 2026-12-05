@@ -55,7 +55,7 @@
 
 const crypto = require('node:crypto');
 const { stagingKeyFingerprint, verifyHostedStagingAuthorization, verifyHostedHelperAuthorization,
-  verifyHostedPeerAuthorization, readOwnerOnlyFile } = require('../utils/paper-release-mode');
+  verifyHostedPeerAuthorization, verifyHostedArchiveAuthorization, readOwnerOnlyFile } = require('../utils/paper-release-mode');
 
 function fail(message) {
   process.stderr.write(message + '\n');
@@ -123,9 +123,36 @@ async function signPeer(rest) {
   }catch{fail('Peer authorization refused; check both base documents, identities, scope and public fingerprints');}
 }
 
+// The operator obtains the exact native event and retained-version pins
+// outside the ordinary provider; this tool never creates or reads an archive.
+async function signArchive(rest){
+  const a=args(rest);
+  if(Object.keys(a).length!==2||!a['payload-file']||!a['reconciler-base'])fail('Missing or unknown archive argument');
+  try{
+    const payload=JSON.parse(readOwnerOnlyFile(a['payload-file']));
+    const base=readOwnerOnlyFile(a['reconciler-base']);
+    const b=JSON.parse(Buffer.from(JSON.parse(base).payload,'base64url').toString('utf8'));
+    const key=crypto.createPrivateKey(await readStdin());
+    if(key.asymmetricKeyType!=='ed25519')fail('Signing key must be Ed25519');
+    const spki=crypto.createPublicKey(key).export({type:'spki',format:'der'}).toString('base64');
+    const bytes=Buffer.from(JSON.stringify(payload));
+    const envelope=JSON.stringify({payload:bytes.toString('base64url'),signature:crypto.sign(null,bytes,key).toString('base64url')});
+    const env={NODE_ENV:'production',PAPER_RELEASE_MODE:'hosted-staging-helper',
+      RAILWAY_PROJECT_ID:b.railwayProjectId,RAILWAY_ENVIRONMENT_ID:b.railwayEnvironmentId,
+      RAILWAY_SERVICE_ID:b.railwayServiceId,RAILWAY_PRIVATE_DOMAIN:b.privateDomain};
+    const verified=verifyHostedArchiveAuthorization(envelope,base,{env,trustedKeys:[spki]});
+    const {validatePortableS3Endpoint}=await import('../candidates/oauth-portable-s3-custody-readonly.mjs');
+    const {provider,endpoint}=verified.archive;
+    validatePortableS3Endpoint(provider,endpoint,provider==='custom-s3'?endpoint:null);
+    process.stdout.write(envelope+'\n');
+    process.stderr.write('signed archive observation by '+stagingKeyFingerprint(spki)+'\n');
+  }catch{fail('Archive observation authorization refused');}
+}
+
 async function main() {
   const [command, ...rest] = process.argv.slice(2);
   if(command==='sign-peer')return signPeer(rest);
+  if(command==='sign-archive')return signArchive(rest);
   if (command === 'keygen') {
     const { privateKey, publicKey } = crypto.generateKeyPairSync('ed25519');
     const spki = publicKey.export({ type: 'spki', format: 'der' }).toString('base64');

@@ -13,6 +13,7 @@ on:
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-rpc-codec.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-coordinator-protocol*.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-dataset-protocol*.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-creation-evidence*.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-claim-issuer-protocol.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-fuseki-provisioning*.mjs'
       - 'pod-provider/backend/utils/paper-postgres-tls.js'
@@ -73,3 +74,5 @@ jobs:
         run: node --test pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-peer-https.test.mjs
       - name: Independently signed peer channel admission
         run: node --test pod-provider/backend/tests/paper-hosted-peer-channel.test.cjs
+      - name: Independent historical dataset receipt verification
+        run: node --test pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-creation-evidence.test.mjs

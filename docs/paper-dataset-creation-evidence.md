@@ -1,0 +1,20 @@
+# Independent dataset creation evidence (candidate, not release authorization)
+
+The hosted dataset administrator has a durable one-dispatch claim and cannot create a second dataset after an uncertain response. Existence, active status, WebACL readback, and an RDF marker are not creation provenance. Neither a successful HTTP response nor a marker written after creation can resolve the crash window between actual storage mutation and an independently recorded receipt.
+
+## Receipt verification boundary
+
+The nonactivated verifier `dataset-creation-evidence.mjs` validates a canonical, independently signed creation receipt against the exact issuer-signed ticket digest, owner, dataset, reservation, assembler fingerprint, storage service and independently assigned storage generation. It requires an independently qualified immutable receipt digest, an independent witness key, and a commit time within the original signed lease. An expired ticket is verified only at the signed historical commit time; no new lease, storage mutation, SQL state transition or account completion is authorized. The return is a historical observation.
+
+This codec is not an attestor. The synthetic signatures in tests are not live creation evidence. The independent storage witness must obtain an actual storage-native creation event tied to the exact operation (including crash before/after commit), not merely proxy response or subsequent dataset presence. If a storage backend cannot supply that evidence atomically or via an independently durable log, leave the claim pending and require operator investigation; never recreate or adopt based on absence/presence.
+
+## Integration and release requirements
+
+- The storage observer must have an independently governed signing key and read-only observation authority; the ordinary provider and dataset administrator must not mint the receipt or alter its evidence source.
+- Bind each independently observed storage generation to the deployment and physical store lineage. A restore or migration (including an Oxigraph migration) cannot inherit the old generation's authority merely because names or contents match.
+- Archive each receipt using independently scoped conditional creation, exact-version COMPLIANCE retention readback, and independently tracked latest state. Do not silently broaden the existing OAuth receipt namespace.
+- The separate post-expiry reconciliation role must recheck its exact signed operator permit and pending PostgreSQL row, independent archive version and digest, independently pinned witness key and current storage generation, and protected readback. It cannot create, renew, release or complete.
+- Canonical completion remains a separate compare-and-set authority with independent identity/consent/repo evidence. Neither this receipt nor a successful historical observation is sufficient alone.
+- Run real storage crash/restart/restore tests covering all receipt/commit boundaries, and independent live custody/PITR certification before activation.
+
+Production signup remains CLOSED. No live credentials, witness signer, storage generation, immutable archive, or completion authority is configured by this candidate.

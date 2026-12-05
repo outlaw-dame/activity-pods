@@ -30,7 +30,10 @@ const main = async () => {
   const auth = `Basic ${Buffer.from(`${process.env.STORE_USER || 'admin'}:${process.env.STORE_PASSWORD || ''}`).toString('base64')}`;
   let body;
   try {
-    const response = await fetch(new URL('$/datasets', url), { headers: { Authorization: auth, Accept: 'application/json' } });
+    const response = await fetch(new URL('$/datasets', url), {
+      headers: { Authorization: auth, Accept: 'application/json' },
+      signal: AbortSignal.timeout(10000)
+    });
     if (!response.ok) throw new Error(`${response.status} ${response.statusText}`);
     body = await response.json();
   } catch (error) {

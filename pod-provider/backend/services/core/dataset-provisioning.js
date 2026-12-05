@@ -22,7 +22,9 @@ module.exports = {
       async handler(ctx) {
         const { dataset } = ctx.params;
 
-        // Only names both Fuseki and Oxigraph accept, so that every Pod can move between them
+        // Only names both Fuseki and Oxigraph accept, so that every Pod can move between them. Checked before the
+        // existence check on purpose: that check puts the name in an admin URL, and before launch no Pod has an
+        // invalid name to re-provision (the audit script lists any).
         const problem = podDatasetNameProblem(dataset);
         if (problem) {
           throw new MoleculerError(

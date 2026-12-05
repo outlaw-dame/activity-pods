@@ -139,7 +139,10 @@ jobs:
           cat /tmp/audit-fuseki.json
           test "$status" = 1
           node -e "const r=require('/tmp/audit-fuseki.json'); if (r.total<2 || r.invalid.map(i=>i.name).join()!=='a+b') process.exit(1)"
-          STORE_URL=http://127.0.0.1:3049/ STORE_PASSWORD=name-audit-local-only node scripts/audit-pod-dataset-names.js
+          # Oxigraph refuses "a+b" at creation, so its audit must see the two valid datasets and flag nothing
+          STORE_URL=http://127.0.0.1:3049/ STORE_PASSWORD=name-audit-local-only node scripts/audit-pod-dataset-names.js --json > /tmp/audit-oxigraph.json
+          cat /tmp/audit-oxigraph.json
+          node -e "const r=require('/tmp/audit-oxigraph.json'); if (r.total<2 || r.invalid.length) process.exit(1)"
 
       - name: Remove dataset name audit containers
         if: always()

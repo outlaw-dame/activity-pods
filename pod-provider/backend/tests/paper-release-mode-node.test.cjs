@@ -469,6 +469,8 @@ test('isolated helper config pins database TLS and claim keys, rejects scope dri
     const coordinator = configs.coordinator;
     for (const changed of [
       { providerMacKey: coordinator.issuerMacKey },
+      { providerMacKey: decodeURIComponent(new URL(coordinator.postgresDsn).password) },
+      { issuerMacKey: decodeURIComponent(new URL(coordinator.postgresDsn).password) },
       { claimIssuerPublicKeyPem: privatePem },
       { claimIssuerPublicKeyPem: crypto.generateKeyPairSync('ed25519').publicKey.export({ type: 'spki', format: 'pem' }) }
     ]) {
@@ -479,9 +481,15 @@ test('isolated helper config pins database TLS and claim keys, rejects scope dri
     write(authPath, sign(helperPayload('coordinator', { notBefore: seconds - 1,
       expiresAt: seconds + 300, postgresCaSha256: DIGEST, claimIssuerKeySha256: pin })));
     reject(() => loadHostedHelperConfig('coordinator', { env }));
+    write(authPath, signedRole('issuer'));
+    write(configPath, JSON.stringify({ ...configs.issuer,
+      issuerMacKey: decodeURIComponent(new URL(configs.issuer.postgresDsn).password) }));
+    reject(() => loadHostedHelperConfig('issuer', { env }));
     write(authPath, signedRole('dataset-admin'));
-    write(configPath, JSON.stringify({ ...configs['dataset-admin'], fusekiAdminPassword: 'fixture-admin-only' }));
-    reject(() => loadHostedHelperConfig('dataset-admin', { env }));
+    for (const password of ['fixture-admin-only', mac() + '\n', mac() + '\x00', mac() + '\x7f']) {
+      write(configPath, JSON.stringify({ ...configs['dataset-admin'], fusekiAdminPassword: password }));
+      reject(() => loadHostedHelperConfig('dataset-admin', { env }));
+    }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

@@ -1,5 +1,3 @@
-'use strict';
-
 /**
  * Who may change what, for an activity received in a Pod inbox.
  *
@@ -28,20 +26,27 @@
  *
  * On by default. Off switch: POD_UNDO_OWNERSHIP_CHECK=false (read on every call).
  */
-const ENV = 'POD_UNDO_OWNERSHIP_CHECK';
+type JsonRecord = Record<string, unknown>;
+
+export interface RefusalOptions {
+  recipientUri?: unknown;
+  getStoredActivity?: (id: string) => unknown;
+}
+
+export const ENV = 'POD_UNDO_OWNERSHIP_CHECK';
 const AS_NAMESPACE = 'https://www.w3.org/ns/activitystreams#';
 const ADDRESS_FIELDS = ['to', 'cc'];
 const OBJECT_ORIGIN_TYPES = ['Create', 'Update', 'Delete'];
 
-function isEnabled(env = process.env) {
+export function isEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   return env[ENV] !== 'false';
 }
 
-function isObject(value) {
+function isObject(value: unknown): value is JsonRecord {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
 
-function idOf(value) {
+export function idOf(value: unknown): string | null {
   if (typeof value === 'string' && value.length > 0) return value;
   if (isObject(value)) {
     if (typeof value.id === 'string' && value.id.length > 0) return value.id;
@@ -50,23 +55,23 @@ function idOf(value) {
   return null;
 }
 
-function listOf(value) {
+function listOf(value: unknown): unknown[] {
   if (value === undefined || value === null) return [];
   return Array.isArray(value) ? value : [value];
 }
 
-function typesOf(value) {
+function typesOf(value: unknown): string[] {
   if (!isObject(value)) return [];
   return listOf(value.type || value['@type'])
-    .filter(type => typeof type === 'string')
+    .filter((type): type is string => typeof type === 'string')
     .map(type => (type.startsWith(AS_NAMESPACE) ? type.slice(AS_NAMESPACE.length) : type.replace(/^as:/u, '')));
 }
 
-function hasType(value, type) {
+function hasType(value: unknown, type: string): boolean {
   return typesOf(value).includes(type);
 }
 
-function parseHttpUri(value) {
+function parseHttpUri(value: unknown): URL | null {
   if (typeof value !== 'string' || value.length === 0) return null;
   try {
     const url = new URL(value);
@@ -79,33 +84,33 @@ function parseHttpUri(value) {
 }
 
 /** Same URI, as given or once WHATWG-normalised (lower-case host, default port dropped...). */
-function sameUri(a, b) {
+export function sameUri(a: unknown, b: unknown): boolean {
   if (!a || !b) return false;
   if (a === b) return true;
   const ua = parseHttpUri(a);
   const ub = parseHttpUri(b);
-  return Boolean(ua && ub) && ua.href === ub.href;
+  return Boolean(ua && ub) && ua!.href === ub!.href;
 }
 
-function sameOrigin(a, b) {
+export function sameOrigin(a: unknown, b: unknown): boolean {
   const ua = parseHttpUri(a);
   const ub = parseHttpUri(b);
-  return Boolean(ua && ub) && ua.origin === ub.origin;
+  return Boolean(ua && ub) && ua!.origin === ub!.origin;
 }
 
 /** True when `value` (a URI, an object with an id, or a list of them) names `uri` and nothing else. */
-function namesOnly(value, uri) {
+function namesOnly(value: unknown, uri: unknown): boolean {
   const list = listOf(value);
   return list.length > 0 && list.every(item => sameUri(idOf(item), uri));
 }
 
 /** True when `value` names `uri` among others. */
-function names(value, uri) {
+function names(value: unknown, uri: unknown): boolean {
   return listOf(value).some(item => sameUri(idOf(item), uri));
 }
 
 /** True when both values name the same URIs. */
-function sameIds(a, b) {
+function sameIds(a: unknown, b: unknown): boolean {
   const ia = listOf(a).map(idOf);
   const ib = listOf(b).map(idOf);
   return (
@@ -115,15 +120,15 @@ function sameIds(a, b) {
   );
 }
 
-function isPresent(value) {
+function isPresent(value: unknown): boolean {
   return listOf(value).length > 0;
 }
 
-function isAnswer(value) {
+function isAnswer(value: unknown): value is JsonRecord {
   return hasType(value, 'Accept') || hasType(value, 'Reject');
 }
 
-function isFollowAnswer(value) {
+function isFollowAnswer(value: unknown): value is JsonRecord & { object: JsonRecord } {
   return isAnswer(value) && isObject(value.object) && hasType(value.object, 'Follow');
 }
 
@@ -131,17 +136,21 @@ function isFollowAnswer(value) {
  * Why `follow`, answered by `senderUri`, is not a Follow the recipient sent to the sender, or null when it is.
  * The Follow is checked against the copy stored on the recipient's Pod, never against what the sender says.
  */
-async function answeredFollowRefusalReason(follow, senderUri, { recipientUri, getStoredActivity }) {
+async function answeredFollowRefusalReason(
+  follow: unknown,
+  senderUri: string,
+  { recipientUri, getStoredActivity }: RefusalOptions
+): Promise<string | null> {
   const followId = idOf(follow);
   if (!followId) return 'answered Follow has no id, so it cannot be matched with a Follow sent from this Pod';
   if (!recipientUri || !sameOrigin(followId, recipientUri)) return 'answered Follow was not sent from this Pod';
   if (typeof getStoredActivity !== 'function') return 'answered Follow cannot be looked up';
 
-  let stored;
+  let stored: unknown;
   try {
     stored = await getStoredActivity(followId);
   } catch (error) {
-    return `answered Follow could not be read on this Pod (${error && error.message})`;
+    return `answered Follow could not be read on this Pod (${error && (error as { message?: unknown }).message})`;
   }
   if (!isObject(stored) || !hasType(stored, 'Follow')) return 'answered Follow is not a Follow stored on this Pod';
   if (!namesOnly(stored.actor, recipientUri)) return 'answered Follow was not sent by the recipient';
@@ -166,14 +175,18 @@ async function answeredFollowRefusalReason(follow, senderUri, { recipientUri, ge
  * Such a Create comes from that internal, authenticated API with a non-local actor. A remote sender can name such
  * an id too, but it then reaches only this bridge's transient notes, never another server's objects.
  */
-function isPodBridgeObjectId(objectId, recipientUri) {
+function isPodBridgeObjectId(objectId: unknown, recipientUri: unknown): boolean {
   if (!sameOrigin(objectId, recipientUri)) return false;
   const url = parseHttpUri(objectId);
-  return url.pathname.startsWith('/_bridge/') && url.hash.length > 1;
+  return url!.pathname.startsWith('/_bridge/') && url!.hash.length > 1;
 }
 
 /** Why the sender may not take back this one activity, or null when it may. */
-async function undoneRefusalReason(undone, senderUri, options) {
+async function undoneRefusalReason(
+  undone: unknown,
+  senderUri: string,
+  options: RefusalOptions
+): Promise<string | null> {
   if (typeof undone === 'string') {
     // Given by id and not resolved: only the sender's own server can have issued it.
     return sameOrigin(undone, senderUri) ? null : 'undone activity given by an id that is not on the sender server';
@@ -200,7 +213,7 @@ async function undoneRefusalReason(undone, senderUri, options) {
  * Options: `recipientUri`, the local actor whose inbox received it, and `getStoredActivity(id)`, which reads an
  * activity stored on the recipient's Pod (it may throw when there is none).
  */
-async function refusalReason(activity, options = {}) {
+export async function refusalReason(activity: unknown, options: RefusalOptions = {}): Promise<string | null> {
   if (!isObject(activity)) return null;
   const types = typesOf(activity);
   const checksUndo = types.includes('Undo');
@@ -238,12 +251,3 @@ async function refusalReason(activity, options = {}) {
   }
   return null;
 }
-
-module.exports = {
-  ENV,
-  isEnabled,
-  idOf,
-  sameUri,
-  sameOrigin,
-  refusalReason
-};

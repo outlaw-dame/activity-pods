@@ -1,10 +1,15 @@
-'use strict';
+/** A settings resource as the API receives it: any JSON object. */
+export type SettingsData = Record<string, unknown>;
+export interface PrepareResult {
+  data: SettingsData | null | undefined;
+  error: string | null;
+}
 
-const CURRENT_SCHEMA_VERSION = 1;
+export const CURRENT_SCHEMA_VERSION = 1;
 
-// write:blocks and write:mutes (lib/app-block-permissions.js) are separate from write:moderation, which never
+// write:blocks and write:mutes (lib/app-block-permissions.mts) are separate from write:moderation, which never
 // federates a block: an app's block is real on every protocol only with write:blocks.
-const KNOWN_CONSENT_SCOPES = new Set([
+export const KNOWN_CONSENT_SCOPES: ReadonlySet<string> = new Set([
   'read:moderation',
   'write:moderation',
   'app:overrides',
@@ -13,7 +18,7 @@ const KNOWN_CONSENT_SCOPES = new Set([
   'write:blocks',
   'write:mutes'
 ]);
-const TRUST_SOURCE_TYPES = new Set([
+export const TRUST_SOURCE_TYPES: ReadonlySet<string> = new Set([
   'relay',
   'curator',
   'list',
@@ -22,7 +27,7 @@ const TRUST_SOURCE_TYPES = new Set([
   'domain-blocklist',
   'fediseer'
 ]);
-const TRUST_SOURCE_SCOPES = new Set([
+export const TRUST_SOURCE_SCOPES: ReadonlySet<string> = new Set([
   'filter:content',
   'filter:actor',
   'label:content',
@@ -31,57 +36,57 @@ const TRUST_SOURCE_SCOPES = new Set([
   'rank:up'
 ]);
 
-const FILTER_ACTIONS = new Set(['hide', 'warn', 'filter']);
-const FILTER_MATCH_TYPES = new Set(['word', 'phrase']);
-const FILTER_DURATIONS = new Set(['indefinite', '12h', '1d', '1w', '1m']);
+export const FILTER_ACTIONS: ReadonlySet<string> = new Set(['hide', 'warn', 'filter']);
+export const FILTER_MATCH_TYPES: ReadonlySet<string> = new Set(['word', 'phrase']);
+export const FILTER_DURATIONS: ReadonlySet<string> = new Set(['indefinite', '12h', '1d', '1w', '1m']);
 
 /**
  * Returns an error message string if validation fails, or null if valid.
  * All validators are pure functions with no side effects.
  */
 
-function withSchemaVersion(data) {
+function withSchemaVersion<T extends SettingsData>(data: T | null | undefined): T & { schemaVersion: unknown } {
   return {
-    ...(data || {}),
+    ...(data || ({} as T)),
     schemaVersion: data?.schemaVersion ?? CURRENT_SCHEMA_VERSION
   };
 }
 
-function normalizeString(value) {
+function normalizeString(value: unknown): unknown {
   return typeof value === 'string' ? value.trim() : value;
 }
 
-function normalizePermissions(permissions) {
-  const scopeList = Array.isArray(permissions) ? permissions : permissions ? [permissions] : [];
+function normalizePermissions(permissions: unknown): unknown[] {
+  const scopeList: unknown[] = Array.isArray(permissions) ? permissions : permissions ? [permissions] : [];
   return [...new Set(scopeList.map(scope => normalizeString(scope)).filter(Boolean))];
 }
 
-function normalizeStringArray(values) {
-  const list = Array.isArray(values) ? values : values ? [values] : [];
+function normalizeStringArray(values: unknown): unknown[] {
+  const list: unknown[] = Array.isArray(values) ? values : values ? [values] : [];
   return [...new Set(list.map(value => normalizeString(value)).filter(Boolean))];
 }
 
-function isHttpUrl(value) {
+function isHttpUrl(value: unknown): boolean {
   try {
-    const url = new URL(value);
+    const url = new URL(value as string);
     return ['http:', 'https:'].includes(url.protocol);
   } catch {
     return false;
   }
 }
 
-function isAtprotoDid(value) {
+function isAtprotoDid(value: unknown): boolean {
   return typeof value === 'string' && /^did:[a-z0-9]+:[A-Za-z0-9._:%-]+$/i.test(value.trim());
 }
 
-function isDomainPattern(value) {
+function isDomainPattern(value: unknown): boolean {
   return (
     typeof value === 'string' &&
     /^(\*\.)?(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i.test(value.trim())
   );
 }
 
-function validateSchemaVersion(data) {
+function validateSchemaVersion(data: { schemaVersion: unknown }): string | null {
   if (!Number.isInteger(data.schemaVersion)) {
     return 'schemaVersion must be an integer';
   }
@@ -91,7 +96,7 @@ function validateSchemaVersion(data) {
   return null;
 }
 
-function prepareFilter(data) {
+function prepareFilter(data: SettingsData | null | undefined): PrepareResult {
   const prepared = withSchemaVersion({
     ...(data || {}),
     pattern: normalizeString(data?.pattern),
@@ -126,7 +131,7 @@ function prepareFilter(data) {
   return { data: prepared, error: validateFilter(prepared) };
 }
 
-function prepareMuteOrBlock(data) {
+function prepareMuteOrBlock(data: SettingsData | null | undefined): PrepareResult {
   const prepared = withSchemaVersion({
     ...(data || {}),
     subjectCanonicalId: normalizeString(data?.subjectCanonicalId),
@@ -136,7 +141,7 @@ function prepareMuteOrBlock(data) {
   return { data: prepared, error: validateMuteOrBlock(prepared) };
 }
 
-function preparePreference(data) {
+function preparePreference(data: SettingsData | null | undefined): PrepareResult {
   const prepared = withSchemaVersion({
     ...(data || {}),
     category: normalizeString(data?.category)
@@ -145,7 +150,7 @@ function preparePreference(data) {
   return { data: prepared, error: validatePreference(prepared) };
 }
 
-function prepareAppConsent(data) {
+export function prepareAppConsent(data: SettingsData | null | undefined): PrepareResult {
   const prepared = withSchemaVersion({
     ...(data || {}),
     clientId: normalizeString(data?.clientId),
@@ -155,8 +160,8 @@ function prepareAppConsent(data) {
   return { data: prepared, error: validateAppConsent(prepared) };
 }
 
-function prepareTrustSource(data) {
-  const prepared = withSchemaVersion({
+function prepareTrustSource(data: SettingsData | null | undefined): PrepareResult {
+  const prepared: SettingsData = withSchemaVersion({
     ...(data || {}),
     source: normalizeString(data?.source),
     sourceType: normalizeString(data?.sourceType),
@@ -175,7 +180,7 @@ function prepareTrustSource(data) {
   return { data: prepared, error: validateTrustSource(prepared) };
 }
 
-function validateFilter(data) {
+export function validateFilter(data: SettingsData | null | undefined): string | null {
   if (!data) {
     return 'filter requires a non-empty pattern or terms';
   }
@@ -189,20 +194,20 @@ function validateFilter(data) {
   if (!hasPattern && !hasTerms) {
     return 'filter requires a non-empty pattern or terms';
   }
-  if (data.action !== undefined && !FILTER_ACTIONS.has(data.action)) {
+  if (data.action !== undefined && !FILTER_ACTIONS.has(data.action as string)) {
     return `filter action must be one of: ${[...FILTER_ACTIONS].join(', ')}`;
   }
-  if (data.matchType !== undefined && !FILTER_MATCH_TYPES.has(data.matchType)) {
+  if (data.matchType !== undefined && !FILTER_MATCH_TYPES.has(data.matchType as string)) {
     return `filter matchType must be one of: ${[...FILTER_MATCH_TYPES].join(', ')}`;
   }
   if (data.includeHashtagVariants !== undefined && typeof data.includeHashtagVariants !== 'boolean') {
     return 'filter includeHashtagVariants must be boolean';
   }
-  if (data.duration !== undefined && !FILTER_DURATIONS.has(data.duration)) {
+  if (data.duration !== undefined && !FILTER_DURATIONS.has(data.duration as string)) {
     return `filter duration must be one of: ${[...FILTER_DURATIONS].join(', ')}`;
   }
   if (data.expiresAt !== undefined) {
-    const expiresAt = Date.parse(data.expiresAt);
+    const expiresAt = Date.parse(data.expiresAt as string);
     if (Number.isNaN(expiresAt)) {
       return 'filter expiresAt must be an ISO date string';
     }
@@ -210,7 +215,7 @@ function validateFilter(data) {
   return null;
 }
 
-function validateMuteOrBlock(data) {
+export function validateMuteOrBlock(data: SettingsData | null | undefined): string | null {
   if (!data) {
     return 'mute/block requires a non-empty subjectCanonicalId';
   }
@@ -227,7 +232,7 @@ function validateMuteOrBlock(data) {
   return null;
 }
 
-function validatePreference(data) {
+export function validatePreference(data: SettingsData | null | undefined): string | null {
   if (!data) {
     return 'preference requires a non-empty category';
   }
@@ -241,7 +246,7 @@ function validatePreference(data) {
   return null;
 }
 
-function validateAppConsent(data) {
+export function validateAppConsent(data: SettingsData | null | undefined): string | null {
   if (!data) {
     return 'app consent requires a non-empty clientId';
   }
@@ -257,7 +262,7 @@ function validateAppConsent(data) {
     return 'app consent requires at least one scope in permissions';
   }
   const scopeList = normalizePermissions(perms);
-  const unknown = scopeList.filter(s => !KNOWN_CONSENT_SCOPES.has(s));
+  const unknown = scopeList.filter(s => !KNOWN_CONSENT_SCOPES.has(s as string));
   if (unknown.length > 0) {
     return `unknown consent scope(s): ${unknown.join(', ')}. Allowed: ${[...KNOWN_CONSENT_SCOPES].join(', ')}`;
   }
@@ -270,7 +275,7 @@ function validateAppConsent(data) {
   return null;
 }
 
-function validateTrustSource(data) {
+export function validateTrustSource(data: SettingsData | null | undefined): string | null {
   if (!data) {
     return 'trust source requires a source';
   }
@@ -281,7 +286,7 @@ function validateTrustSource(data) {
   if (typeof data.source !== 'string' || data.source.trim().length === 0) {
     return 'trust source requires a non-empty source';
   }
-  if (!TRUST_SOURCE_TYPES.has(data.sourceType)) {
+  if (!TRUST_SOURCE_TYPES.has(data.sourceType as string)) {
     return `trust source sourceType must be one of: ${[...TRUST_SOURCE_TYPES].join(', ')}`;
   }
   if (data.sourceType === 'atproto-labeler') {
@@ -321,12 +326,12 @@ function validateTrustSource(data) {
   if (data.scopes.includes('filter:actor') && !data.scopes.includes('label:actor')) {
     return 'filter:actor requires label:actor';
   }
-  if (data.priority !== undefined && (!Number.isInteger(data.priority) || data.priority < 0)) {
+  if (data.priority !== undefined && (!Number.isInteger(data.priority) || (data.priority as number) < 0)) {
     return 'trust source priority must be a non-negative integer';
   }
   if (data.icon !== undefined) {
     try {
-      const url = new URL(data.icon);
+      const url = new URL(data.icon as string);
       if (!['http:', 'https:'].includes(url.protocol)) {
         return 'trust source icon must be an http(s) URI';
       }
@@ -337,7 +342,7 @@ function validateTrustSource(data) {
   return null;
 }
 
-const PREPARERS_BY_CONTAINER = {
+const PREPARERS_BY_CONTAINER: Record<string, (data: SettingsData | null | undefined) => PrepareResult> = {
   filters: prepareFilter,
   mutes: prepareMuteOrBlock,
   blocks: prepareMuteOrBlock,
@@ -349,32 +354,14 @@ const PREPARERS_BY_CONTAINER = {
 /**
  * Returns an error message if data is invalid for the given container, or null if valid.
  */
-function validateForContainer(container, data) {
+export function validateForContainer(container: unknown, data: SettingsData | null | undefined): string | null {
   return prepareForContainer(container, data).error;
 }
 
-function prepareForContainer(container, data) {
-  const fn = PREPARERS_BY_CONTAINER[container];
+export function prepareForContainer(container: unknown, data: SettingsData | null | undefined): PrepareResult {
+  const fn = PREPARERS_BY_CONTAINER[container as string];
   if (!fn) {
     return { data, error: null };
   }
   return fn(data);
 }
-
-module.exports = {
-  validateFilter,
-  validateMuteOrBlock,
-  validatePreference,
-  validateAppConsent,
-  validateTrustSource,
-  validateForContainer,
-  prepareAppConsent,
-  prepareForContainer,
-  KNOWN_CONSENT_SCOPES,
-  FILTER_ACTIONS,
-  FILTER_MATCH_TYPES,
-  FILTER_DURATIONS,
-  CURRENT_SCHEMA_VERSION,
-  TRUST_SOURCE_TYPES,
-  TRUST_SOURCE_SCOPES
-};

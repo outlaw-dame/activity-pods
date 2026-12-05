@@ -28,7 +28,7 @@
 const { MoleculerError } = require('moleculer').Errors;
 const { jitteredDelay } = require('../utils/backoff.mts');
 const { enforceUserRateLimit } = require('../utils/user-rate-limit.mts');
-const { isEnabled: isBlockEnforcementEnabled, normalizeBlockSubject } = require('../lib/block-enforcement');
+const { isEnabled: isBlockEnforcementEnabled, normalizeBlockSubject } = require('../lib/block-enforcement.mts');
 const { domainPatternMatchesHost, hostOf } = require('../utils/domain-blocks.mts');
 const { loadEnabledTrustSources, resolveTrustEvalMode } = require('../middlewares/trust-evaluator');
 const {

@@ -38,7 +38,7 @@ const {
   storedOwnersQuery,
   storedResourceRefusalReason,
   signedBodyRefusalReason
-} = require('../lib/actor-binding');
+} = require('../lib/actor-binding.mts');
 
 const BASE = 'http://localhost:3000/';
 const ALICE = `${BASE}alice`; // local user, the one posting

@@ -7,7 +7,7 @@
  * someone else's activity, an Accept or Reject of a Follow the recipient did not send to the sender (and an
  * Undo of one), or a Create, Update or Delete of an object on another server. So no actor can remove or add
  * someone else's follower or following, take back someone else's share, or rewrite or delete someone else's
- * objects in a Pod (see lib/undo-ownership.js for the rules).
+ * objects in a Pod (see lib/undo-ownership.mts for the rules).
  *
  * It wraps the inbox side of every ActivitiesHandlerMixin handler: activitypub.side-effects runs a handler
  * by calling `<service>.processActivity` with { key, boxType, dereferencedActivity, actorUri }, after the
@@ -22,7 +22,7 @@
  * It lives in our code and does not depend on a postinstall patch of SemApps having run.
  * On by default. Off switch: POD_UNDO_OWNERSHIP_CHECK=false (read on every call).
  */
-const { isEnabled, idOf, refusalReason } = require('../lib/undo-ownership');
+const { isEnabled, idOf, refusalReason } = require('../lib/undo-ownership.mts');
 
 const ACTION_SUFFIX = '.processActivity';
 

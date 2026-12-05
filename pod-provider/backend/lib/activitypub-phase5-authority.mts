@@ -1,21 +1,44 @@
-'use strict';
+export type RemoteDeliveryMode = 'native' | 'external';
 
-const REMOTE_DELIVERY_MODES = new Set(['native', 'external']);
-const EXPLICIT_PREVIEW_ENVIRONMENTS = new Set(['test', 'development']);
+export interface Phase5RemoteAuthorityState {
+  mode: RemoteDeliveryMode;
+  preview: boolean;
+  authority: boolean;
+  compatibilityPreviewGuard: boolean;
+}
 
-function normalizeMode(value) {
+export interface Phase5RemoteAuthorityDescription {
+  deliveryExecutor: 'semapps-native' | 'sidecar-external';
+  authorityProfile: 'native-rollback' | 'external-production-authority' | 'external-preview';
+  productionCanonical: boolean;
+  sidecarDeliveryAuthority: boolean;
+}
+
+export interface ResolvePhase5RemoteAuthorityOptions {
+  remoteDeliveryMode?: unknown;
+  allowExternalDeliveryPreview?: unknown;
+  externalAuthorityCutover?: unknown;
+  nodeEnv?: unknown;
+}
+
+const REMOTE_DELIVERY_MODES: ReadonlySet<string> = new Set(['native', 'external']);
+const EXPLICIT_PREVIEW_ENVIRONMENTS: ReadonlySet<string> = new Set(['test', 'development']);
+
+function normalizeMode(value: unknown): RemoteDeliveryMode {
   const normalized = value === undefined || value === null ? 'native' : String(value).trim().toLowerCase();
   if (!REMOTE_DELIVERY_MODES.has(normalized)) {
     throw new Error(`Unsupported ActivityPub remote delivery mode '${value}'. Expected native or external.`);
   }
-  return normalized;
+  return normalized as RemoteDeliveryMode;
 }
 
 /**
  * Derive non-secret operational diagnostics from the already-authorized Phase 5
  * state without changing the resolver's established return contract.
  */
-function describePhase5RemoteAuthority(state) {
+export function describePhase5RemoteAuthority(
+  state: Partial<Record<keyof Phase5RemoteAuthorityState, unknown>> | null | undefined
+): Phase5RemoteAuthorityDescription {
   if (!state || typeof state !== 'object' || Array.isArray(state)) {
     throw new TypeError('ActivityPub Phase 5 authority state must be an object.');
   }
@@ -68,16 +91,18 @@ function describePhase5RemoteAuthority(state) {
  * 5 authority cutover flag. This matches the shipped launcher, which may omit
  * NODE_ENV entirely.
  */
-function resolvePhase5RemoteAuthority({
+export function resolvePhase5RemoteAuthority({
   remoteDeliveryMode,
   allowExternalDeliveryPreview = false,
   externalAuthorityCutover = false,
   nodeEnv = process.env.NODE_ENV
-} = {}) {
+}: ResolvePhase5RemoteAuthorityOptions = {}): Phase5RemoteAuthorityState {
   const mode = normalizeMode(remoteDeliveryMode);
   const preview = allowExternalDeliveryPreview === true;
   const authority = externalAuthorityCutover === true;
-  const normalizedNodeEnv = String(nodeEnv || '').trim().toLowerCase();
+  const normalizedNodeEnv = String(nodeEnv || '')
+    .trim()
+    .toLowerCase();
   const previewEnvironment = EXPLICIT_PREVIEW_ENVIRONMENTS.has(normalizedNodeEnv);
 
   // Emergency rollback is intentionally one switch: native wins over stale
@@ -92,9 +117,7 @@ function resolvePhase5RemoteAuthority({
   }
 
   if (preview && authority) {
-    throw new Error(
-      'ActivityPub external preview and Phase 5 production authority cutover are mutually exclusive.'
-    );
+    throw new Error('ActivityPub external preview and Phase 5 production authority cutover are mutually exclusive.');
   }
 
   // Unset, production, staging, and any unknown environment are fail-closed:
@@ -118,8 +141,3 @@ function resolvePhase5RemoteAuthority({
     compatibilityPreviewGuard: true
   };
 }
-
-module.exports = {
-  describePhase5RemoteAuthority,
-  resolvePhase5RemoteAuthority
-};

@@ -22,7 +22,7 @@
 
 const { ControlledContainerMixin, getDatasetFromUri } = require('@semapps/ldp');
 const { MIME_TYPES } = require('@semapps/mime-types');
-const { isSparqlSafeIri, sameIri } = require('../lib/actor-binding');
+const { isSparqlSafeIri, sameIri } = require('../lib/actor-binding.mts');
 const {
   AS,
   INTERACTING_OBJECT,
@@ -32,7 +32,7 @@ const {
   STAMPS_SERVICE,
   quoteAuthorizationContext,
   stampResource
-} = require('../lib/quote-authorization');
+} = require('../lib/quote-authorization.mts');
 
 const LDP_CONTAINS = 'http://www.w3.org/ns/ldp#contains';
 

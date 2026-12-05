@@ -1,5 +1,3 @@
-'use strict';
-
 /**
  * Key for the external ATProto passwords that users store for list sync
  * (preferences category atproto-sync, field encryptedSecret, AES-256-GCM).
@@ -17,13 +15,19 @@
  * stored passwords under it.
  */
 
-const crypto = require('crypto');
-const { INTERNAL_TOKEN_ENV_NAMES, isRetiredInternalToken } = require('./internal-bearer-token');
+import crypto from 'crypto';
+import { INTERNAL_TOKEN_ENV_NAMES, isRetiredInternalToken } from './internal-bearer-token.mts';
 
-const MIN_PRODUCTION_KEY_BYTES = 32;
+export interface AtprotoSyncKeys {
+  current: Buffer;
+  ephemeral: boolean;
+  warnings: string[];
+}
+
+export const MIN_PRODUCTION_KEY_BYTES = 32;
 // The key must not reuse any of these: rotating one would then silently change
 // the others.
-const MUST_DIFFER_FROM = Object.freeze([
+const MUST_DIFFER_FROM: readonly string[] = Object.freeze([
   ...INTERNAL_TOKEN_ENV_NAMES,
   'SIGNING_API_TOKEN',
   'OAUTH_SESSION_SECRET',
@@ -34,7 +38,7 @@ const MUST_DIFFER_FROM = Object.freeze([
   'POD_MEDIA_BINDING_SECRET'
 ]);
 
-function deriveKey(secret) {
+function deriveKey(secret: unknown): Buffer {
   return crypto.createHash('sha256').update(String(secret), 'utf8').digest();
 }
 
@@ -43,11 +47,14 @@ function deriveKey(secret) {
  * Throws with a message naming the variable when the configuration can't be
  * used. Never returns or logs secret values.
  */
-function resolveAtprotoSyncKeys({ env = process.env, production } = {}) {
+export function resolveAtprotoSyncKeys({
+  env = process.env,
+  production
+}: { env?: NodeJS.ProcessEnv; production?: boolean } = {}): AtprotoSyncKeys {
   const isProduction = production ?? env.NODE_ENV === 'production';
   const secret = typeof env.ATPROTO_SYNC_SECRET_KEY === 'string' ? env.ATPROTO_SYNC_SECRET_KEY.trim() : '';
-  const warnings = [];
-  let current;
+  const warnings: string[] = [];
+  let current: Buffer;
   let ephemeral = false;
 
   if (secret) {
@@ -85,7 +92,7 @@ function resolveAtprotoSyncKeys({ env = process.env, production } = {}) {
   return { current, ephemeral, warnings };
 }
 
-function encryptWithKey(key, plaintext) {
+export function encryptWithKey(key: crypto.CipherKey, plaintext: unknown): string {
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
   const ciphertext = Buffer.concat([cipher.update(String(plaintext), 'utf8'), cipher.final()]);
@@ -93,17 +100,10 @@ function encryptWithKey(key, plaintext) {
   return Buffer.concat([iv, tag, ciphertext]).toString('base64url');
 }
 
-function decryptWithKey(key, encoded) {
+export function decryptWithKey(key: crypto.CipherKey, encoded: unknown): string {
   const raw = Buffer.from(String(encoded || ''), 'base64url');
   if (raw.length <= 28) throw new Error('invalid_encrypted_secret');
   const decipher = crypto.createDecipheriv('aes-256-gcm', key, raw.subarray(0, 12));
   decipher.setAuthTag(raw.subarray(12, 28));
   return Buffer.concat([decipher.update(raw.subarray(28)), decipher.final()]).toString('utf8');
 }
-
-module.exports = {
-  MIN_PRODUCTION_KEY_BYTES,
-  decryptWithKey,
-  encryptWithKey,
-  resolveAtprotoSyncKeys
-};

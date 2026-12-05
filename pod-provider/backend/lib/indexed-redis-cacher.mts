@@ -1,5 +1,3 @@
-'use strict';
-
 /**
  * Moleculer Redis cacher whose prefix cleans do not scan the whole keyspace.
  *
@@ -49,9 +47,47 @@
  * flush succeeds. Not supported on Redis Cluster (scripts touch keys in several hash slots).
  */
 
-const { Cachers } = require('moleculer');
+import moleculer from 'moleculer';
+import type { LoggerInstance, RedisCacherOptions, Serializer, ServiceBroker } from 'moleculer';
 
-const RedisCacher = Cachers.Redis;
+export interface IndexedRedisCacherOptions extends RedisCacherOptions {
+  mode?: unknown;
+  indexSweepIntervalMs?: unknown;
+  flushOnStart?: unknown;
+  mixedFleetCheck?: unknown;
+  legacyPrefix?: unknown;
+  scanModeGraceMs?: unknown;
+}
+export interface IndexablePattern {
+  action: string;
+  prefix: string;
+}
+/** A node as the registry lists it, as far as the mixed-fleet check reads it. */
+interface RegistryNode {
+  id: string;
+  metadata?: Record<string, unknown> | null;
+  services?: unknown;
+}
+/** The parts of the broker the cacher reads (ServiceRegistry.getNodeList is not in moleculer's types). */
+interface CacherBroker {
+  nodeID: string;
+  registry?: {
+    getNodeList(opts: { onlyAvailable: boolean; withServices: boolean }): RegistryNode[];
+  } | null;
+}
+type RedisKey = string | Buffer;
+/** The ioredis client, with the commands that init() defines. */
+interface IndexedRedisClient {
+  defineCommand(name: string, definition: { numberOfKeys: number; lua: string }): void;
+  scan(cursor: string, ...args: (string | number)[]): Promise<[string, string[]]>;
+  del(...keys: string[]): Promise<number>;
+  apdmIndexedSet(...args: RedisKey[]): Promise<unknown>;
+  apdmIndexedClean(...args: RedisKey[]): Promise<unknown>;
+  apdmIndexedDeleteMembers(...args: string[]): Promise<unknown>;
+  apdmIndexedSweep(...args: string[]): Promise<unknown>;
+}
+
+const RedisCacher = moleculer.Cachers.Redis;
 const INDEX_TAG = '__lexidx__';
 const EXPIRY_TAG = '__expidx__';
 const DELETE_BATCH = 500;
@@ -62,14 +98,14 @@ const SWEEP_BATCH = 1000;
 const MAX_SWEEP_ROUNDS = 100;
 const FLUSH_RETRY_MS = 5000;
 const DEFAULT_SCAN_MODE_GRACE_MS = 15000;
-const CACHE_METADATA_KEY = 'apdmActionCache';
+export const CACHE_METADATA_KEY = 'apdmActionCache';
 const LEGACY_CHECK_INTERVAL_MS = 1000;
 // The indexed cacher must use its own key prefix (see moleculer.config.js): legacy nodes never
 // read or write it, so it only ever holds keys written through the index.
-const INDEXED_PREFIX_SUFFIX = '-ix1';
-const INDEXED_CACHE_KIND = 'indexed-v1';
+export const INDEXED_PREFIX_SUFFIX = '-ix1';
+export const INDEXED_CACHE_KIND = 'indexed-v1';
 // Kinds that never write keys this cacher would need to clean by SCAN.
-const COMPATIBLE_CACHE_KINDS = new Set([INDEXED_CACHE_KIND, 'none']);
+const COMPATIBLE_CACHE_KINDS: ReadonlySet<unknown> = new Set([INDEXED_CACHE_KIND, 'none']);
 
 // KEYS[1]=cache key, KEYS[2]=lex index, KEYS[3]=expiry index
 // ARGV[1]=member, ARGV[2]=value, ARGV[3]=ttl seconds ('0' = none)
@@ -137,13 +173,13 @@ return #expired
 // Prefix pattern accepted by the indexed path: '<action>:<literal>**', with no other glob syntax.
 const INDEXABLE_PATTERN = /^([^:*?[\]\\]+):([^*?[\]\\]*)\*\*$/u;
 
-function parseIndexablePattern(pattern) {
+export function parseIndexablePattern(pattern: unknown): IndexablePattern | null {
   if (typeof pattern !== 'string') return null;
   const match = INDEXABLE_PATTERN.exec(pattern);
-  return match ? { action: match[1], prefix: match[2] } : null;
+  return match ? { action: match[1]!, prefix: match[2]! } : null;
 }
 
-function splitKey(key) {
+export function splitKey(key: unknown): { action: string; member: string } | null {
   if (typeof key !== 'string') return null;
   const index = key.indexOf(':');
   if (index <= 0) return null;
@@ -158,23 +194,50 @@ function splitKey(key) {
  * REPL) that joins the transporter hosts nothing but the internal $node service, so it never
  * counts as a legacy cache writer. When the service list is unknown, assume it hosts services.
  */
-function hostsServices(node) {
+function hostsServices(node: RegistryNode): boolean {
   if (!Array.isArray(node.services)) return true;
-  return node.services.some(service => !(service && typeof service.name === 'string' && service.name.startsWith('$')));
+  return node.services.some(
+    (service: { name?: unknown } | null | undefined) =>
+      !(service && typeof service.name === 'string' && service.name.startsWith('$'))
+  );
 }
 
-function isIndexKey(prefix, key) {
+function isIndexKey(prefix: string, key: string): boolean {
   return key.startsWith(`${prefix}${INDEX_TAG}:`) || key.startsWith(`${prefix}${EXPIRY_TAG}:`);
 }
 
-class IndexedRedisCacher extends RedisCacher {
-  constructor(opts) {
+export class IndexedRedisCacher extends RedisCacher {
+  // Declared only: the base classes and the constructor set them, in the same order as before.
+  declare opts: IndexedRedisCacherOptions;
+  declare broker: CacherBroker | undefined;
+  declare logger: LoggerInstance;
+  declare serializer: Serializer;
+  declare client: IndexedRedisClient;
+  declare prefix: string;
+  declare ready: Promise<unknown>;
+  declare mode: 'scan' | 'indexed';
+  declare indexedActions: Set<string>;
+  declare sweepIntervalMs: number;
+  declare flushOnStart: boolean;
+  declare mixedFleetCheck: boolean;
+  declare legacyPrefix: string | null;
+  declare scanModeGraceMs: number;
+  declare legacyWriterSeen: boolean;
+  declare legacyNodeIds: Set<string>;
+  declare legacyCheckedAt: number;
+  declare legacyCached: boolean;
+  declare flushFailed: boolean;
+  declare flushRetryAt: number;
+  declare scanReady: boolean;
+  declare sweepHandle: ReturnType<typeof setInterval> | null;
+
+  constructor(opts?: IndexedRedisCacherOptions) {
     super(opts);
     this.mode = this.opts.mode === 'scan' ? 'scan' : 'indexed';
     this.indexedActions = new Set();
     this.sweepIntervalMs =
-      Number.isInteger(this.opts.indexSweepIntervalMs) && this.opts.indexSweepIntervalMs > 0
-        ? this.opts.indexSweepIntervalMs
+      Number.isInteger(this.opts.indexSweepIntervalMs) && (this.opts.indexSweepIntervalMs as number) > 0
+        ? (this.opts.indexSweepIntervalMs as number)
         : DEFAULT_SWEEP_INTERVAL_MS;
     this.flushOnStart = this.opts.flushOnStart !== false;
     this.mixedFleetCheck = this.opts.mixedFleetCheck !== false;
@@ -182,8 +245,8 @@ class IndexedRedisCacher extends RedisCacher {
     this.legacyPrefix =
       typeof this.opts.legacyPrefix === 'string' && this.opts.legacyPrefix ? `${this.opts.legacyPrefix}-` : null;
     this.scanModeGraceMs =
-      Number.isInteger(this.opts.scanModeGraceMs) && this.opts.scanModeGraceMs >= 0
-        ? this.opts.scanModeGraceMs
+      Number.isInteger(this.opts.scanModeGraceMs) && (this.opts.scanModeGraceMs as number) >= 0
+        ? (this.opts.scanModeGraceMs as number)
         : DEFAULT_SCAN_MODE_GRACE_MS;
     this.legacyWriterSeen = false;
     this.legacyNodeIds = new Set();
@@ -201,15 +264,15 @@ class IndexedRedisCacher extends RedisCacher {
    * legacy until it is no longer available (disconnected), even after it announces an empty service
    * list on its way down. Memoized for 1 s.
    */
-  hasLegacyCacheWriter() {
+  hasLegacyCacheWriter(): boolean {
     if (!this.mixedFleetCheck || !this.broker || !this.broker.registry) return false;
     const now = Date.now();
     if (now - this.legacyCheckedAt < LEGACY_CHECK_INTERVAL_MS) return this.legacyCached;
-    let legacy;
+    let legacy: boolean;
     try {
       const nodes = this.broker.registry
         .getNodeList({ onlyAvailable: true, withServices: true })
-        .filter(node => node.id !== this.broker.nodeID);
+        .filter(node => node.id !== this.broker!.nodeID);
       const available = new Set(nodes.map(node => node.id));
       for (const node of nodes) {
         if (!COMPATIBLE_CACHE_KINDS.has(node.metadata && node.metadata[CACHE_METADATA_KEY]) && hostsServices(node)) {
@@ -232,7 +295,7 @@ class IndexedRedisCacher extends RedisCacher {
    * flush failed (retried at most every FLUSH_RETRY_MS). When the last legacy node is gone, entries
    * cached before it appeared may be stale, so both namespaces are flushed once before caching resumes.
    */
-  async legacyMode() {
+  async legacyMode(): Promise<boolean> {
     // Scan mode never waits: it serves nothing until its grace period and startup flush are over.
     if (this.mode === 'scan') return !this.scanReady;
     await this.ready;
@@ -251,7 +314,7 @@ class IndexedRedisCacher extends RedisCacher {
     return legacy || this.flushFailed;
   }
 
-  init(broker) {
+  override init(broker: ServiceBroker): void {
     super.init(broker);
     this.client.defineCommand('apdmIndexedSet', { numberOfKeys: 3, lua: SET_SCRIPT });
     this.client.defineCommand('apdmIndexedClean', { numberOfKeys: 2, lua: CLEAN_SCRIPT });
@@ -262,7 +325,7 @@ class IndexedRedisCacher extends RedisCacher {
       // indexed nodes see this node and start cleaning that namespace too, then flush it once.
       this.scanReady = false;
       this.ready = this.flushOnStart
-        ? new Promise(resolve => {
+        ? new Promise<void>(resolve => {
             const timer = setTimeout(resolve, this.scanModeGraceMs);
             if (typeof timer.unref === 'function') timer.unref();
           })
@@ -288,18 +351,18 @@ class IndexedRedisCacher extends RedisCacher {
     if (typeof this.sweepHandle.unref === 'function') this.sweepHandle.unref();
   }
 
-  close() {
+  override close(): Promise<unknown> {
     if (this.sweepHandle) clearInterval(this.sweepHandle);
     this.sweepHandle = null;
     return super.close();
   }
 
-  indexKeys(action) {
+  indexKeys(action: string): [string, string] {
     return [`${this.prefix}${INDEX_TAG}:${action}`, `${this.prefix}${EXPIRY_TAG}:${action}`];
   }
 
-  async scanKeys(pattern) {
-    const keys = [];
+  async scanKeys(pattern: string): Promise<string[]> {
+    const keys: string[] = [];
     let cursor = '0';
     do {
       const [next, batch] = await this.client.scan(cursor, 'MATCH', pattern, 'COUNT', 1000);
@@ -310,7 +373,7 @@ class IndexedRedisCacher extends RedisCacher {
   }
 
   /** Deletes every key under `prefix` except this cacher's own indexed namespace and index sets. */
-  async flushPrefix(prefix) {
+  async flushPrefix(prefix: string): Promise<void> {
     // Never touch an indexed namespace here: its keys are only removed together with their index members.
     const indexed = this.mode === 'indexed' ? this.prefix : `${this.opts.prefix}${INDEXED_PREFIX_SUFFIX}-`;
     const keys = (await this.scanKeys(`${prefix}*`)).filter(
@@ -326,7 +389,7 @@ class IndexedRedisCacher extends RedisCacher {
    * the flush runs is either removed with its index entry or stays fully indexed. The legacy
    * namespace, if configured, is emptied too.
    */
-  async flushNamespace() {
+  async flushNamespace(): Promise<void> {
     try {
       const indexPrefix = `${this.prefix}${INDEX_TAG}:`;
       for (const lexIndex of await this.scanKeys(`${indexPrefix}*`)) {
@@ -348,17 +411,17 @@ class IndexedRedisCacher extends RedisCacher {
     }
   }
 
-  async get(key) {
+  override async get(key: string): Promise<null | Record<string, unknown>> {
     if (await this.legacyMode()) return null;
     return super.get(key);
   }
 
-  async getWithTTL(key) {
+  override async getWithTTL(key: string): Promise<null | Record<string, unknown>> {
     if (await this.legacyMode()) return { data: null, ttl: null };
     return super.getWithTTL(key);
   }
 
-  async set(key, data, ttl) {
+  override async set(key: string, data: unknown, ttl?: number): Promise<unknown> {
     if (await this.legacyMode()) return undefined;
     if (this.mode === 'scan') return super.set(key, data, ttl);
     const parts = splitKey(key);
@@ -372,12 +435,12 @@ class IndexedRedisCacher extends RedisCacher {
       lexIndex,
       expiryIndex,
       parts.member,
-      this.serializer.serialize(data),
+      this.serializer.serialize(data as Record<string, unknown>),
       String(ttlSeconds)
     );
   }
 
-  async clean(match = '*') {
+  override async clean(match: string | string[] = '*'): Promise<void> {
     const patterns = Array.isArray(match) ? match : [match];
     if (this.mode === 'scan') {
       for (const pattern of patterns) await super.clean(pattern);
@@ -398,7 +461,7 @@ class IndexedRedisCacher extends RedisCacher {
     }
   }
 
-  async cleanChunked(action, min, max) {
+  async cleanChunked(action: string, min: RedisKey, max: RedisKey): Promise<void> {
     const [lexIndex, expiryIndex] = this.indexKeys(action);
     for (let round = 0; round < MAX_CHUNK_ROUNDS; round += 1) {
       const deleted = Number(
@@ -416,16 +479,16 @@ class IndexedRedisCacher extends RedisCacher {
     this.logger.warn(`Indexed cacher: clean of ${action} stopped after ${MAX_CHUNK_ROUNDS} chunks`);
   }
 
-  async indexedClean(parsed) {
+  async indexedClean(parsed: IndexablePattern): Promise<void> {
     const min = Buffer.from(`[${parsed.prefix}`, 'utf8');
     const max = Buffer.concat([Buffer.from(`[${parsed.prefix}`, 'utf8'), Buffer.from([0xff])]);
     await this.cleanChunked(parsed.action, min, max);
   }
 
   /** A pattern the index cannot serve: SCAN this namespace, then delete keys and index members together. */
-  async scanClean(pattern) {
-    const byAction = new Map();
-    const plain = [];
+  async scanClean(pattern: string): Promise<void> {
+    const byAction = new Map<string, string[]>();
+    const plain: string[] = [];
     for (const key of await this.scanKeys(`${this.prefix}${pattern}`)) {
       if (isIndexKey(this.prefix, key)) continue;
       const parts = splitKey(key.slice(this.prefix.length));
@@ -434,7 +497,7 @@ class IndexedRedisCacher extends RedisCacher {
         continue;
       }
       if (!byAction.has(parts.action)) byAction.set(parts.action, []);
-      byAction.get(parts.action).push(parts.member);
+      byAction.get(parts.action)!.push(parts.member);
     }
     for (const [action, members] of byAction) {
       const [lexIndex, expiryIndex] = this.indexKeys(action);
@@ -451,12 +514,12 @@ class IndexedRedisCacher extends RedisCacher {
   }
 
   /** The upstream SCAN clean, applied to another namespace (the legacy one). */
-  async scanCleanPrefix(prefix, pattern) {
+  async scanCleanPrefix(prefix: string, pattern: string): Promise<void> {
     const keys = (await this.scanKeys(`${prefix}${pattern}`)).filter(key => !key.startsWith(this.prefix));
     for (let i = 0; i < keys.length; i += DELETE_BATCH) await this.client.del(...keys.slice(i, i + DELETE_BATCH));
   }
 
-  async sweepExpired(now) {
+  async sweepExpired(now?: number): Promise<number> {
     let pruned = 0;
     for (const action of this.indexedActions) {
       const [lexIndex, expiryIndex] = this.indexKeys(action);
@@ -476,12 +539,3 @@ class IndexedRedisCacher extends RedisCacher {
     return pruned;
   }
 }
-
-module.exports = {
-  IndexedRedisCacher,
-  parseIndexablePattern,
-  splitKey,
-  CACHE_METADATA_KEY,
-  INDEXED_CACHE_KIND,
-  INDEXED_PREFIX_SUFFIX
-};

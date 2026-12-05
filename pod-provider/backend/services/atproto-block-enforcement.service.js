@@ -33,7 +33,7 @@ const { Errors: WebErrors } = require('moleculer-web');
 const { getDatasetFromUri } = require('@semapps/ldp');
 const { MIME_TYPES } = require('@semapps/mime-types');
 const { sanitizeSparqlQuery } = require('@semapps/triplestore');
-const { errorMessage, idOf, isEnabled, isHttpUri } = require('../lib/block-enforcement');
+const { errorMessage, idOf, isEnabled, isHttpUri } = require('../lib/block-enforcement.mts');
 const {
   INVALIDATE_EVENT,
   isAtprotoProtocol,
@@ -41,7 +41,7 @@ const {
   listUriOf,
   normalizeAtSubject,
   protocolFamily
-} = require('../lib/atproto-block-enforcement');
+} = require('../lib/atproto-block-enforcement.mts');
 
 const DEFAULT_CACHE_TTL_MS = 60 * 1000;
 const DEFAULT_LINK_CACHE_TTL_MS = 10 * 60 * 1000;

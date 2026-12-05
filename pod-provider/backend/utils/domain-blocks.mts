@@ -2,7 +2,7 @@
  * Matching for `domain-blocklist` trust sources.
  *
  * A source is either a domain pattern or the URL of a remote blocklist (see
- * lib/user-settings-validators.js and the Trust sources page: "example.org or
+ * lib/user-settings-validators.mts and the Trust sources page: "example.org or
  * *.example.org or https://example.org/blocklist.txt").
  *
  *   example.org     matches example.org and every subdomain (sub.example.org),

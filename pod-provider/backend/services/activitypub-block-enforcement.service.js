@@ -17,7 +17,7 @@
 //  - rejectFollow: a Follow of the owner from a blocked actor is answered with a Reject (once per Follow).
 //  - blockFromSettings / unblockFromSettings: an ActivityPub entry added to (removed from) the dashboard
 //    "blocks" list sends the Block (its Undo) through the owner's outbox, so all of the above runs. The
-//    subject is resolved to the actor's own id (lib/actor-resolver.js: https only, public hosts only, 8 s).
+//    subject is resolved to the actor's own id (lib/actor-resolver.mts: https only, public hosts only, 8 s).
 //
 // On by default; POD_BLOCK_ENFORCEMENT=false turns it all off (the blocked collection is still recorded).
 const { ActivitiesHandlerMixin, ACTIVITY_TYPES } = require('@semapps/activitypub');
@@ -41,8 +41,8 @@ const {
   uriVariants,
   warnThrottled,
   ACTOR_TYPES
-} = require('../lib/block-enforcement');
-const { DEFAULT_TIMEOUT_MS, resolveActorUri } = require('../lib/actor-resolver');
+} = require('../lib/block-enforcement.mts');
+const { DEFAULT_TIMEOUT_MS, resolveActorUri } = require('../lib/actor-resolver.mts');
 
 const AS_CONTEXT = 'https://www.w3.org/ns/activitystreams';
 const BLOCKED_PREDICATE = 'https://purl.archive.org/socialweb/blocked#blocked';

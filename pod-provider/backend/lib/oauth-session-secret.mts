@@ -1,5 +1,3 @@
-'use strict';
-
 /**
  * HMAC key for OAuth owner browser-session cookies. oauth-api signs them and
  * internal-streaming-principal-api verifies them, so both must use the same
@@ -16,14 +14,25 @@
  *   agree) and a warning; OAuth browser sessions then end on restart.
  */
 
-const crypto = require('crypto');
-const { INTERNAL_TOKEN_ENV_NAMES, isRetiredInternalToken } = require('./internal-bearer-token');
+import crypto from 'crypto';
+import { INTERNAL_TOKEN_ENV_NAMES, isRetiredInternalToken } from './internal-bearer-token.mts';
 
-const MIN_PRODUCTION_SECRET_BYTES = 32;
+export interface ResolveOauthSessionSecretOptions {
+  secret?: unknown;
+  env?: NodeJS.ProcessEnv;
+  production?: boolean;
+}
+export interface OauthSessionSecret {
+  secret: string;
+  ephemeral: boolean;
+  warnings: string[];
+}
+
+export const MIN_PRODUCTION_SECRET_BYTES = 32;
 // Reusing one of these would tie rotations together: rotating the other
 // secret would silently sign everyone out, and a leak of one would let an
 // attacker forge owner sessions.
-const MUST_DIFFER_FROM = Object.freeze([
+const MUST_DIFFER_FROM: readonly string[] = Object.freeze([
   ...INTERNAL_TOKEN_ENV_NAMES,
   'SIGNING_API_TOKEN',
   'ATPROTO_SYNC_SECRET_KEY',
@@ -34,8 +43,8 @@ const MUST_DIFFER_FROM = Object.freeze([
   'POD_MEDIA_BINDING_SECRET'
 ]);
 
-let processSecret = null;
-function ephemeralProcessSecret() {
+let processSecret: string | null = null;
+function ephemeralProcessSecret(): string {
   if (!processSecret) processSecret = crypto.randomBytes(32).toString('hex');
   return processSecret;
 }
@@ -47,11 +56,15 @@ function ephemeralProcessSecret() {
  * Throws with a message naming the variable when the value can't be used.
  * Never returns the value in a message or warning.
  */
-function resolveOauthSessionSecret({ secret, env = process.env, production } = {}) {
+export function resolveOauthSessionSecret({
+  secret,
+  env = process.env,
+  production
+}: ResolveOauthSessionSecretOptions = {}): OauthSessionSecret {
   const isProduction = production ?? env.NODE_ENV === 'production';
   const raw = secret === undefined ? env.OAUTH_SESSION_SECRET : secret;
   const value = typeof raw === 'string' ? raw.trim() : '';
-  const warnings = [];
+  const warnings: string[] = [];
 
   if (!value) {
     if (isProduction) {
@@ -85,8 +98,3 @@ function resolveOauthSessionSecret({ secret, env = process.env, production } = {
   }
   return { secret: value, ephemeral: false, warnings };
 }
-
-module.exports = {
-  MIN_PRODUCTION_SECRET_BYTES,
-  resolveOauthSessionSecret
-};

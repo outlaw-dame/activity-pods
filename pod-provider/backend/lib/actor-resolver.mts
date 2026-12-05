@@ -1,5 +1,3 @@
-'use strict';
-
 // Resolve what a person typed to name an ActivityPub account (a user@host handle or a URI) to that actor's
 // own `id`, for blocks made in Settings (see services/activitypub-block-enforcement.service.js).
 //
@@ -7,11 +5,46 @@
 // (utils/oauth-http.mts assertSafeTarget, checked again on each redirect), with one deadline for the whole
 // resolution (default 8 s) and a size cap on each answer. Upstream webfinger.getRemoteUri is not used: it
 // fetches over plain http, with no address check and no timeout.
-const fetch = require('node-fetch');
-const { assertSafeTarget } = require('../utils/oauth-http.mts');
-const { ACTOR_TYPES, idOf, isHttpUri, normalizeUri, sameOrigin, typesOf } = require('./block-enforcement');
+import fetch from 'node-fetch';
+import { assertSafeTarget } from '../utils/oauth-http.mts';
+import { ACTOR_TYPES, idOf, isHttpUri, normalizeUri, sameOrigin, typesOf } from './block-enforcement.mts';
 
-const DEFAULT_TIMEOUT_MS = 8000;
+type JsonRecord = Record<string, unknown>;
+/** The parts of a fetch response the resolver reads (node-fetch's, or a test double's). */
+export interface ResolverResponse {
+  status: number;
+  ok: boolean;
+  headers?: { get?: (name: string) => string | null } | null;
+  json(): Promise<unknown>;
+}
+export type ResolverFetch = (
+  url: string,
+  init: {
+    method: string;
+    redirect: 'manual';
+    signal: AbortSignal | undefined;
+    size: number;
+    headers: Record<string, string>;
+  }
+) => Promise<ResolverResponse>;
+export type AssertTarget = (url: string, allowLocalhostHttp: boolean) => Promise<unknown>;
+export interface GuardedGetOptions {
+  accept: string;
+  signal?: AbortSignal;
+  fetchImpl?: ResolverFetch;
+  assertTarget?: AssertTarget;
+}
+export interface ResolveActorOptions {
+  localOrigin?: string;
+  timeoutMs?: number;
+  fetchImpl?: ResolverFetch;
+  assertTarget?: AssertTarget;
+}
+export type ResolvedActor =
+  | { actorUri: string | null; verified: true; local?: true }
+  | { actorUri: string | null; verified: false; error: unknown };
+
+export const DEFAULT_TIMEOUT_MS = 8000;
 const MAX_REDIRECTS = 3;
 const MAX_BODY_BYTES = 1024 * 1024;
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
@@ -23,23 +56,26 @@ const AP_LINK_TYPES = new Set([
   'application/ld+json; profile="https://www.w3.org/ns/activitystreams"'
 ]);
 
-class ResolveError extends Error {
-  constructor(message, code) {
+export class ResolveError extends Error {
+  // Declared only: the constructor sets it after `name`, which keeps their order.
+  declare code: string;
+
+  constructor(message: string, code: string) {
     super(message);
     this.name = 'ResolveError';
     this.code = code;
   }
 }
 
-function parseHandle(value) {
+export function parseHandle(value: unknown): { user: string; host: string } | null {
   const match = ACCOUNT_HANDLE_RE.exec(String(value || '').trim());
-  return match ? { user: match[1], host: match[2].toLowerCase() } : null;
+  return match ? { user: match[1]!, host: match[2]!.toLowerCase() } : null;
 }
 
-function withDeadline(promise, signal) {
+function withDeadline<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
   if (!signal) return promise;
   if (signal.aborted) return Promise.reject(new ResolveError('timed out', 'TIMEOUT'));
-  return new Promise((resolve, reject) => {
+  return new Promise<T>((resolve, reject) => {
     const onAbort = () => reject(new ResolveError('timed out', 'TIMEOUT'));
     signal.addEventListener('abort', onAbort, { once: true });
     promise.then(
@@ -59,12 +95,15 @@ function withDeadline(promise, signal) {
  * GET a JSON document over https from a public host, following at most MAX_REDIRECTS redirects, each one
  * checked like the first. Returns { url, json } where url is the address the document was served from.
  */
-async function guardedGetJson(url, { accept, signal, fetchImpl = fetch, assertTarget = assertSafeTarget }) {
-  let current = url;
+export async function guardedGetJson(
+  url: unknown,
+  { accept, signal, fetchImpl = fetch, assertTarget = assertSafeTarget }: GuardedGetOptions
+): Promise<{ url: string; json: JsonRecord }> {
+  let current: unknown = url;
   for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
-    let parsed;
+    let parsed: URL;
     try {
-      parsed = new URL(current);
+      parsed = new URL(current as string);
     } catch {
       throw new ResolveError('invalid url', 'INVALID_URL');
     }
@@ -93,7 +132,7 @@ async function guardedGetJson(url, { accept, signal, fetchImpl = fetch, assertTa
     }
     if (!response.ok) throw new ResolveError(`${parsed.origin} answered ${response.status}`, 'UPSTREAM_STATUS');
     // eslint-disable-next-line no-await-in-loop
-    const json = await withDeadline(response.json(), signal);
+    const json = (await withDeadline(response.json(), signal)) as JsonRecord | null;
     if (!json || typeof json !== 'object' || Array.isArray(json)) {
       throw new ResolveError(`${parsed.origin} did not answer a JSON object`, 'BAD_DOCUMENT');
     }
@@ -102,8 +141,10 @@ async function guardedGetJson(url, { accept, signal, fetchImpl = fetch, assertTa
   throw new ResolveError('too many redirects', 'BAD_REDIRECT');
 }
 
-function selfLinkOf(jrd) {
-  const links = Array.isArray(jrd.links) ? jrd.links : [];
+function selfLinkOf(jrd: JsonRecord): unknown {
+  const links: ({ rel?: unknown; href?: unknown; type?: unknown } | null | undefined)[] = Array.isArray(jrd.links)
+    ? jrd.links
+    : [];
   const link = links.find(
     item =>
       item &&
@@ -119,7 +160,7 @@ function selfLinkOf(jrd) {
 }
 
 /** The actor document at actorUrl, and its own id (same origin as where it was served from). */
-async function fetchActorId(actorUrl, options) {
+async function fetchActorId(actorUrl: unknown, options: Omit<GuardedGetOptions, 'accept'>): Promise<string> {
   const { url, json } = await guardedGetJson(actorUrl, { ...options, accept: AP_ACCEPT });
   const id = idOf(json);
   if (!isHttpUri(id) || !sameOrigin(id, url)) {
@@ -139,7 +180,10 @@ async function fetchActorId(actorUrl, options) {
  *   null                          neither a URI nor a handle, or a handle that did not resolve (throws then)
  * Local accounts (on localOrigin) are not fetched: <origin>/<user> for a handle, the URI itself otherwise.
  */
-async function resolveActorUri(subject, { localOrigin, timeoutMs = DEFAULT_TIMEOUT_MS, fetchImpl, assertTarget } = {}) {
+export async function resolveActorUri(
+  subject: unknown,
+  { localOrigin, timeoutMs = DEFAULT_TIMEOUT_MS, fetchImpl, assertTarget }: ResolveActorOptions = {}
+): Promise<ResolvedActor | null> {
   const value = String(subject || '').trim();
   const signal = AbortSignal.timeout(timeoutMs);
   const options = { signal, fetchImpl, assertTarget };
@@ -174,11 +218,3 @@ async function resolveActorUri(subject, { localOrigin, timeoutMs = DEFAULT_TIMEO
   if (!isHttpUri(href)) throw new ResolveError('no ActivityPub actor link in the WebFinger answer', 'NO_ACTOR_LINK');
   return { actorUri: await fetchActorId(href, options), verified: true };
 }
-
-module.exports = {
-  DEFAULT_TIMEOUT_MS,
-  ResolveError,
-  guardedGetJson,
-  parseHandle,
-  resolveActorUri
-};

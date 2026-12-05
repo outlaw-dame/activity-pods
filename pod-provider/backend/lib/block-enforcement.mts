@@ -1,5 +1,3 @@
-'use strict';
-
 // Shared helpers for pod-side block enforcement (see services/activitypub-block-enforcement.service.js and
 // middlewares/block-enforcement.js).
 //
@@ -7,13 +5,33 @@
 // the follower clean-up when the owner blocks, the inbound drop, the outbound filter, the 404 on signed GETs
 // and the Block / Undo sent for blocks made in Settings. The blocked collection itself (activitypub.blocked)
 // is recorded either way.
-const ENV = 'POD_BLOCK_ENFORCEMENT';
-const SERVICE = 'activitypub.block-enforcement';
-const INVALIDATE_EVENT = 'activitypub.block-enforcement.invalidate';
+type JsonRecord = Record<string, unknown>;
+
+/** Anything with a Moleculer-style call(), such as a broker. */
+export interface Caller {
+  call(action: string, params?: object, opts?: object): Promise<unknown>;
+}
+/** The part of a Moleculer logger these helpers use. */
+export interface WarnLogger {
+  warn?: (message: string, data?: unknown) => void;
+  info?: (message: string, data?: unknown) => void;
+}
+interface WarnEntry {
+  at: number;
+  suppressed: number;
+}
+export interface Split {
+  allowed: string[];
+  blocked: string[];
+}
+
+export const ENV = 'POD_BLOCK_ENFORCEMENT';
+export const SERVICE = 'activitypub.block-enforcement';
+export const INVALIDATE_EVENT = 'activitypub.block-enforcement.invalidate';
 
 const AS_NAMESPACE = 'https://www.w3.org/ns/activitystreams#';
-const PUBLIC_ADDRESSES = new Set([`${AS_NAMESPACE}Public`, 'as:Public', 'Public']);
-const ACTOR_TYPES = new Set(['Application', 'Group', 'Organization', 'Person', 'Service']);
+const PUBLIC_ADDRESSES: ReadonlySet<string> = new Set([`${AS_NAMESPACE}Public`, 'as:Public', 'Public']);
+export const ACTOR_TYPES: ReadonlySet<string> = new Set(['Application', 'Group', 'Organization', 'Person', 'Service']);
 const ADDRESS_FIELDS = ['to', 'bto', 'cc', 'bcc', 'audience'];
 // Activities that carry content as their object: an Announce of one is checked for the content's author too.
 const CONTENT_ACTIVITY_TYPES = ['Create', 'Update'];
@@ -23,43 +41,44 @@ const UNSAFE_IRI_CHARS = /[\s<>"{}|\\^`]/u;
 
 const WARN_WINDOW_MS = 60 * 1000;
 const WARN_KEYS_MAX = 256;
-const warnState = new WeakMap();
+const warnState = new WeakMap<object, Map<string, WarnEntry>>();
 
-function isEnabled(env = process.env) {
+export function isEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   return env[ENV] !== 'false';
 }
 
-function idOf(value) {
+export function idOf(value: unknown): string | null {
   if (typeof value === 'string' && value.length > 0) return value;
   if (value && typeof value === 'object' && !Array.isArray(value)) {
-    if (typeof value.id === 'string' && value.id.length > 0) return value.id;
-    if (typeof value['@id'] === 'string' && value['@id'].length > 0) return value['@id'];
+    const node = value as JsonRecord;
+    if (typeof node.id === 'string' && node.id.length > 0) return node.id;
+    if (typeof node['@id'] === 'string' && node['@id'].length > 0) return node['@id'];
   }
   return null;
 }
 
-function idsOf(value) {
-  return (Array.isArray(value) ? value : [value]).map(idOf).filter(Boolean);
+export function idsOf(value: unknown): string[] {
+  return (Array.isArray(value) ? value : [value]).map(idOf).filter(Boolean) as string[];
 }
 
-function isObject(value) {
+export function isObject(value: unknown): value is JsonRecord {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
 
-function typesOf(value) {
+export function typesOf(value: unknown): string[] {
   if (!isObject(value)) return [];
   const raw = value.type || value['@type'];
-  const list = Array.isArray(raw) ? raw : [raw];
+  const list: unknown[] = Array.isArray(raw) ? raw : [raw];
   return list
-    .filter(type => typeof type === 'string')
+    .filter((type): type is string => typeof type === 'string')
     .map(type => type.replace(/^https:\/\/www\.w3\.org\/ns\/activitystreams#/u, '').replace(/^as:/u, ''));
 }
 
-function hasType(value, type) {
+export function hasType(value: unknown, type: string): boolean {
   return typesOf(value).includes(type);
 }
 
-function isHttpUri(value) {
+export function isHttpUri(value: unknown): value is string {
   if (typeof value !== 'string' || value.length === 0 || UNSAFE_IRI_CHARS.test(value)) return false;
   try {
     const parsed = new URL(value);
@@ -70,7 +89,7 @@ function isHttpUri(value) {
 }
 
 /** The WHATWG-normalised form of an http(s) URI (lower-case host, default port dropped...), or null. */
-function normalizeUri(value) {
+export function normalizeUri(value: unknown): string | null {
   if (!isHttpUri(value)) return null;
   try {
     const { href } = new URL(value);
@@ -81,13 +100,13 @@ function normalizeUri(value) {
 }
 
 /** The URI as given and its normalised form (when they differ), both usable in a SPARQL IRI. */
-function uriVariants(value) {
+export function uriVariants(value: unknown): string[] {
   if (!isHttpUri(value)) return [];
   const normalized = normalizeUri(value);
   return normalized && normalized !== value ? [value, normalized] : [value];
 }
 
-function sameUri(a, b) {
+export function sameUri(a: unknown, b: unknown): boolean {
   if (!a || !b) return false;
   if (a === b) return true;
   const na = normalizeUri(a);
@@ -100,15 +119,15 @@ function sameUri(a, b) {
  * base32 by spec); the host of a did:web (its first segment, a DNS name) in lower case, its path segments as
  * they are. Any other method keeps its method-specific id as given.
  */
-function canonicalDid(value) {
+export function canonicalDid(value: unknown): string | null {
   const match = /^did:([a-z0-9]+):(\S+)$/iu.exec(typeof value === 'string' ? value.trim() : '');
   if (!match) return null;
-  const method = match[1].toLowerCase();
-  let id = match[2];
+  const method = match[1]!.toLowerCase();
+  let id = match[2]!;
   if (method === 'plc') id = id.toLowerCase();
   else if (method === 'web') {
     const [host, ...path] = id.split(':');
-    id = [host.toLowerCase(), ...path].join(':');
+    id = [host!.toLowerCase(), ...path].join(':');
   }
   return `did:${method}:${id}`;
 }
@@ -122,7 +141,7 @@ function canonicalDid(value) {
  *  - a handle (user@host, or an ATProto domain handle), with or without a leading @: in lower case, no @;
  *  - anything else: trimmed, as it is.
  */
-function normalizeBlockSubject(value) {
+export function normalizeBlockSubject(value: unknown): string {
   const subject = typeof value === 'string' ? value.trim() : '';
   if (!subject) return '';
   if (/^https?:\/\//iu.test(subject)) {
@@ -138,15 +157,15 @@ function normalizeBlockSubject(value) {
   return subject;
 }
 
-function originOf(value) {
+function originOf(value: unknown): string | null {
   try {
-    return new URL(value).origin;
+    return new URL(value as string).origin;
   } catch {
     return null;
   }
 }
 
-function sameOrigin(a, b) {
+export function sameOrigin(a: unknown, b: unknown): boolean {
   const oa = originOf(a);
   return Boolean(oa) && oa !== 'null' && oa === originOf(b);
 }
@@ -158,7 +177,7 @@ function sameOrigin(a, b) {
  *    the Undo's actor (the one who accepted or rejected it);
  *  - object given by id only: the id is on the actor's server.
  */
-function isOwnUndo(activity, actorUri) {
+export function isOwnUndo(activity: JsonRecord, actorUri: unknown): boolean {
   const { object } = activity;
   if (typeof object === 'string') return sameOrigin(object, actorUri);
   if (!isObject(object)) return false;
@@ -185,7 +204,7 @@ function isOwnUndo(activity, actorUri) {
  * activity must be one of these: SemApps runs the handlers of every type an activity has, so
  * {"type": ["Follow", "Undo"]} is a Follow too.
  */
-function isAlwaysAllowed(activity) {
+export function isAlwaysAllowed(activity: unknown): boolean {
   if (!isObject(activity)) return false;
   const types = typesOf(activity);
   const actorUri = idOf(activity.actor);
@@ -204,7 +223,7 @@ function isAlwaysAllowed(activity) {
  * embeds (actorsToCheck) and for what an Announce names by id once it is fetched (the block-enforcement
  * service), so both are checked alike.
  */
-function authorsOfObject(object, depth) {
+export function authorsOfObject(object: unknown, depth: number): string[] {
   if (Array.isArray(object)) return object.flatMap(item => authorsOfObject(item, depth));
   if (!isObject(object)) return [];
   const authors = [...idsOf(object.attributedTo), ...idsOf(object.actor)];
@@ -222,14 +241,14 @@ function authorsOfObject(object, depth) {
  * embedded object (and of the object of an embedded activity: an Announce{Create{Note}} from a relay or a
  * group). Empty for an activity a blocked actor may always send.
  */
-function actorsToCheck(activity) {
+export function actorsToCheck(activity: unknown): string[] {
   if (!isObject(activity) || isAlwaysAllowed(activity)) return [];
   const actors = [idOf(activity.actor), ...authorsOfObject(activity.object, 1)];
   return [...new Set(actors.filter(isHttpUri))];
 }
 
 /** The one item of a one-item array, or the value as it is. */
-function soleObject(value) {
+function soleObject(value: unknown): unknown {
   return Array.isArray(value) && value.length === 1 ? value[0] : value;
 }
 
@@ -239,7 +258,7 @@ function soleObject(value) {
  * Its author is known once it is fetched, so both forms are dereferenced alike and changing the representation
  * cannot skip the check. null for a node that names its author (checked as it is) or has no usable id.
  */
-function unresolvedReference(value) {
+export function unresolvedReference(value: unknown): string | null {
   const node = soleObject(value);
   if (typeof node === 'string') return isHttpUri(node) ? node : null;
   if (!isObject(node) || authorsOfObject(node, 1).length > 0) return null;
@@ -253,7 +272,7 @@ function unresolvedReference(value) {
  * Create / Update embedded in an Announce (objectToDereference) and for one fetched by id (the block-enforcement
  * service), so both are checked alike.
  */
-function innerObjectToDereference(activity) {
+export function innerObjectToDereference(activity: unknown): string | null {
   if (!isObject(activity) || !CONTENT_ACTIVITY_TYPES.some(type => hasType(activity, type))) return null;
   return unresolvedReference(activity.object);
 }
@@ -264,15 +283,15 @@ function innerObjectToDereference(activity) {
  * by reference (innerObjectToDereference). An embedded Create whose actor is not blocked so cannot carry a
  * blocked author's Note by id past the check.
  */
-function objectToDereference(activity) {
+export function objectToDereference(activity: unknown): string | null {
   if (!isObject(activity) || !hasType(activity, 'Announce')) return null;
   return unresolvedReference(activity.object) || innerObjectToDereference(soleObject(activity.object));
 }
 
 /** Actors the activity names directly in to / bto / cc / bcc / audience (not through a collection). */
-function explicitAddressees(activity) {
+export function explicitAddressees(activity: unknown): string[] {
   if (!isObject(activity)) return [];
-  const out = [];
+  const out: string[] = [];
   for (const field of ADDRESS_FIELDS) {
     for (const id of idsOf(activity[field])) {
       if (!PUBLIC_ADDRESSES.has(id)) out.push(id);
@@ -281,7 +300,7 @@ function explicitAddressees(activity) {
   return [...new Set(out)];
 }
 
-function errorMessage(error) {
+export function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
@@ -290,7 +309,13 @@ function errorMessage(error) {
  * Fail-open paths call this on every failure, so a triplestore outage costs one line a minute, not one per
  * activity.
  */
-function warnThrottled(logger, key, message, data, { windowMs = WARN_WINDOW_MS, now = Date.now() } = {}) {
+export function warnThrottled(
+  logger: WarnLogger | null | undefined,
+  key: string,
+  message: string,
+  data: JsonRecord,
+  { windowMs = WARN_WINDOW_MS, now = Date.now() }: { windowMs?: number; now?: number } = {}
+): void {
   if (!logger || typeof logger.warn !== 'function') return;
   let byKey = warnState.get(logger);
   if (!byKey) {
@@ -305,13 +330,17 @@ function warnThrottled(logger, key, message, data, { windowMs = WARN_WINDOW_MS, 
   const suppressed = entry ? entry.suppressed : 0;
   byKey.delete(key);
   byKey.set(key, { at: now, suppressed: 0 });
-  if (byKey.size > WARN_KEYS_MAX) byKey.delete(byKey.keys().next().value);
+  if (byKey.size > WARN_KEYS_MAX) byKey.delete(byKey.keys().next().value!);
   logger.warn(message, suppressed > 0 ? { ...data, suppressedSinceLastWarning: suppressed } : data);
 }
 
 /** Run fn over items with at most `limit` in flight; results keep the order of items. */
-async function boundedMap(items, limit, fn) {
-  const results = new Array(items.length);
+export async function boundedMap<T, R>(
+  items: readonly T[],
+  limit: number,
+  fn: (item: T, index: number) => Promise<R> | R
+): Promise<R[]> {
+  const results: R[] = new Array(items.length);
   let next = 0;
   await Promise.all(
     Array.from({ length: Math.min(Math.max(1, limit), items.length) }, async () => {
@@ -319,7 +348,7 @@ async function boundedMap(items, limit, fn) {
         const index = next;
         next += 1;
         // eslint-disable-next-line no-await-in-loop
-        results[index] = await fn(items[index], index);
+        results[index] = await fn(items[index]!, index);
       }
     })
   );
@@ -334,19 +363,23 @@ const SYSTEM_META = { meta: { webId: 'system', dataset: undefined } };
  * mail is lost) and a warning is logged (at most once a minute). `caller` is a broker (or anything with
  * call()); a broker call does not merge meta back into a parent ctx.
  */
-async function splitRecipients(caller, logger, { activity, recipients }) {
-  const list = Array.isArray(recipients) ? [...new Set(recipients.filter(Boolean))] : [];
+export async function splitRecipients(
+  caller: Caller,
+  logger: WarnLogger | null | undefined,
+  { activity, recipients }: { activity: unknown; recipients: unknown }
+): Promise<Split> {
+  const list: string[] = Array.isArray(recipients) ? [...new Set<string>(recipients.filter(Boolean))] : [];
   if (!isEnabled() || list.length === 0) return { allowed: list, blocked: [] };
   const actorUris = actorsToCheck(activity);
   if (actorUris.length === 0) return { allowed: list, blocked: [] };
   const objectUri = objectToDereference(activity);
   try {
-    const result = await caller.call(
+    const result = (await caller.call(
       `${SERVICE}.filterRecipients`,
       { actorUri: actorUris[0], actorUris, recipients: list, ...(objectUri ? { objectUri } : {}) },
       SYSTEM_META
-    );
-    const blocked = new Set(Array.isArray(result?.blocked) ? result.blocked : []);
+    )) as { blocked?: unknown } | null | undefined;
+    const blocked = new Set<unknown>(Array.isArray(result?.blocked) ? result.blocked : []);
     return { allowed: list.filter(uri => !blocked.has(uri)), blocked: list.filter(uri => blocked.has(uri)) };
   } catch (error) {
     warnThrottled(logger, 'split-recipients', '[block-enforcement] blocked-actor check failed, delivering normally', {
@@ -362,16 +395,24 @@ async function splitRecipients(caller, logger, { activity, recipients }) {
  * activity names them directly (a Block, an Undo(Follow) or a Reject sent to them; a mention). A blocked
  * follower so never gets a followers-only or public post, even if severing the follow failed. Never throws.
  */
-async function filterOutboundRecipients(caller, logger, { activity, recipients }) {
-  const list = Array.isArray(recipients) ? recipients : [];
+export async function filterOutboundRecipients(
+  caller: Caller,
+  logger: WarnLogger | null | undefined,
+  { activity, recipients }: { activity: unknown; recipients: unknown }
+): Promise<unknown[]> {
+  const list: unknown[] = Array.isArray(recipients) ? recipients : [];
   const ownerUri = isObject(activity) ? idOf(activity.actor) : null;
   if (!isEnabled() || list.length === 0 || !isHttpUri(ownerUri)) return list;
   const explicit = new Set(explicitAddressees(activity));
   const candidates = [...new Set(list.filter(uri => typeof uri === 'string' && !explicit.has(uri)))];
   if (candidates.length === 0) return list;
   try {
-    const result = await caller.call(`${SERVICE}.blockedByOwner`, { ownerUri, actorUris: candidates }, SYSTEM_META);
-    const blocked = new Set(Array.isArray(result?.blocked) ? result.blocked : []);
+    const result = (await caller.call(
+      `${SERVICE}.blockedByOwner`,
+      { ownerUri, actorUris: candidates },
+      SYSTEM_META
+    )) as { blocked?: unknown } | null | undefined;
+    const blocked = new Set<unknown>(Array.isArray(result?.blocked) ? result.blocked : []);
     if (blocked.size === 0) return list;
     if (logger && typeof logger.info === 'function') {
       logger.info('[block-enforcement] outbound delivery skipped for actors the sender blocked', {
@@ -394,7 +435,11 @@ async function filterOutboundRecipients(caller, logger, { activity, recipients }
  * Answer a Follow of one of the owners from an actor that owner blocked with a Reject (Mastodon does the
  * same). Only a Follow whose object is that owner. Never throws.
  */
-async function rejectFollows(caller, logger, { activity, ownerUris }) {
+export async function rejectFollows(
+  caller: Caller,
+  logger: WarnLogger | null | undefined,
+  { activity, ownerUris }: { activity: JsonRecord; ownerUris: readonly string[] }
+): Promise<void> {
   if (!hasType(activity, 'Follow')) return;
   const followed = idOf(activity.object);
   for (const ownerUri of ownerUris) {
@@ -411,37 +456,3 @@ async function rejectFollows(caller, logger, { activity, ownerUris }) {
     }
   }
 }
-
-module.exports = {
-  ACTOR_TYPES,
-  ENV,
-  SERVICE,
-  INVALIDATE_EVENT,
-  actorsToCheck,
-  authorsOfObject,
-  boundedMap,
-  canonicalDid,
-  errorMessage,
-  explicitAddressees,
-  filterOutboundRecipients,
-  hasType,
-  idOf,
-  idsOf,
-  innerObjectToDereference,
-  isAlwaysAllowed,
-  isEnabled,
-  isHttpUri,
-  isObject,
-  isOwnUndo,
-  normalizeBlockSubject,
-  normalizeUri,
-  objectToDereference,
-  rejectFollows,
-  sameOrigin,
-  sameUri,
-  splitRecipients,
-  typesOf,
-  unresolvedReference,
-  uriVariants,
-  warnThrottled
-};

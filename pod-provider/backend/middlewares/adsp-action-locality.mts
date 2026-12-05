@@ -1,11 +1,29 @@
-'use strict';
-
-const fs = require('node:fs');
-const path = require('node:path');
+import fs from 'node:fs';
+import path from 'node:path';
 
 const DEFAULT_MAX_ACTIONS = 200;
 
-function createCounterState(maxActions) {
+export interface AdspActionLocalityOptions {
+  enabled?: unknown;
+  maxActions?: unknown;
+  outputPath?: unknown;
+}
+interface CounterState {
+  localExecutions: number;
+  remoteCalls: number;
+  localByAction: Map<string, number>;
+  remoteByAction: Map<string, number>;
+  maxActions: number;
+}
+/** The parts of a Moleculer broker the middleware reads and extends. */
+interface LocalityBroker {
+  nodeID?: string;
+  namespace?: string;
+  adspActionLocality?: unknown;
+}
+type ActionHandler = (ctx: unknown) => unknown;
+
+function createCounterState(maxActions: number): CounterState {
   return {
     localExecutions: 0,
     remoteCalls: 0,
@@ -15,29 +33,29 @@ function createCounterState(maxActions) {
   };
 }
 
-function incrementBounded(map, key, maxActions) {
+function incrementBounded(map: Map<string, number>, key: string, maxActions: number) {
   if (map.has(key)) {
-    map.set(key, map.get(key) + 1);
+    map.set(key, map.get(key)! + 1);
     return;
   }
   if (map.size < maxActions) map.set(key, 1);
 }
 
-function mapToObject(map) {
+function mapToObject(map: Map<string, number>) {
   return Object.fromEntries([...map.entries()].sort(([a], [b]) => a.localeCompare(b)));
 }
 
-module.exports = function AdspActionLocalityMiddleware(options = {}) {
+export function AdspActionLocalityMiddleware(options: AdspActionLocalityOptions = {}) {
   if (options.enabled !== true) return null;
 
-  const maxActions = Number.isInteger(options.maxActions) && options.maxActions > 0
-    ? options.maxActions
+  const maxActions = Number.isInteger(options.maxActions) && (options.maxActions as number) > 0
+    ? (options.maxActions as number)
     : DEFAULT_MAX_ACTIONS;
   const outputPath = typeof options.outputPath === 'string' && options.outputPath.trim().length > 0
     ? options.outputPath.trim()
     : undefined;
   const state = createCounterState(maxActions);
-  let brokerRef;
+  let brokerRef: LocalityBroker | undefined;
 
   function snapshot() {
     return {
@@ -61,7 +79,7 @@ module.exports = function AdspActionLocalityMiddleware(options = {}) {
   return {
     name: 'AdspActionLocality',
 
-    created(broker) {
+    created(broker: LocalityBroker) {
       brokerRef = broker;
       broker.adspActionLocality = {
         snapshot,
@@ -79,20 +97,20 @@ module.exports = function AdspActionLocalityMiddleware(options = {}) {
       flush();
     },
 
-    localAction(next, action) {
-      return function adspLocalityLocalAction(ctx) {
+    localAction(next: ActionHandler, action: { name: string }) {
+      return function adspLocalityLocalAction(ctx: unknown) {
         state.localExecutions += 1;
         incrementBounded(state.localByAction, action.name, state.maxActions);
         return next(ctx);
       };
     },
 
-    remoteAction(next, action) {
-      return function adspLocalityRemoteAction(ctx) {
+    remoteAction(next: ActionHandler, action: { name: string }) {
+      return function adspLocalityRemoteAction(ctx: unknown) {
         state.remoteCalls += 1;
         incrementBounded(state.remoteByAction, action.name, state.maxActions);
         return next(ctx);
       };
     }
   };
-};
+}

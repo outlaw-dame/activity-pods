@@ -1,6 +1,33 @@
-'use strict';
+import { createRequire } from 'node:module';
 
-const { DATASET_EXIST_ACTION, getDataset, isDatasetMutation } = require('./apdm-local-delivery-dataset-exist-memo');
+/** The parts of a Moleculer Context the middleware reads. */
+interface GuardContext {
+  params?: { dataset?: unknown } | null;
+  parentCtx?: { action?: { name: string } | null } | null;
+  caller?: unknown;
+}
+type ActionHandler = (ctx: GuardContext) => unknown;
+/** The parts of a Moleculer action the middleware reads. */
+interface GuardedAction {
+  name: string;
+  service?: { existingDatasets?: unknown } | null;
+}
+export interface ApdmDatasetExistGuardCacheOptions {
+  enabled?: unknown;
+  ttlMs?: unknown;
+  maxEntries?: unknown;
+  now?: () => number;
+}
+
+// apdm-local-delivery-dataset-exist-memo is still CommonJS. require() reads its exports however they are written; a
+// named ESM import would depend on Node spotting the properties it adds to module.exports.
+const require = createRequire(import.meta.url);
+const { DATASET_EXIST_ACTION, getDataset, isDatasetMutation } =
+  require('./apdm-local-delivery-dataset-exist-memo.js') as {
+    DATASET_EXIST_ACTION: string;
+    getDataset: (ctx: unknown) => string | undefined;
+    isDatasetMutation: (actionName: unknown) => boolean;
+  };
 
 // SemApps checks that the dataset exists before every data operation: triplestore.query,
 // update, insert, tripleExist and countTriplesOfSubject each call triplestore.dataset.exist first,
@@ -23,51 +50,51 @@ const { DATASET_EXIST_ACTION, getDataset, isDatasetMutation } = require('./apdm-
 // the process, so dataset creation on this node can skip creating it. This middleware keeps the
 // narrower contract above by removing the dataset from that Set before every check it lets through,
 // whether or not the guard cache is enabled, so a check that is not served from here reaches Fuseki.
-const GUARD_CALLERS = new Set([
+export const GUARD_CALLERS = new Set<unknown>([
   'triplestore.query',
   'triplestore.update',
   'triplestore.insert',
   'triplestore.tripleExist',
   'triplestore.countTriplesOfSubject'
 ]);
-const DEFAULT_TTL_MS = 30000;
+export const DEFAULT_TTL_MS = 30000;
 const DEFAULT_MAX_ENTRIES = 50000;
 
 // Moleculer 0.14 does not keep parentCtx on a child context, only ctx.caller (the calling service's
 // full name). Every action of the "triplestore" service that checks existence is a data operation on
 // that dataset, so a check called by that service is the guard. Where parentCtx is available, the
 // calling action must also be one of GUARD_CALLERS.
-function isGuardCall(ctx) {
+function isGuardCall(ctx: GuardContext | null | undefined) {
   const parentAction = ctx && ctx.parentCtx && ctx.parentCtx.action ? ctx.parentCtx.action.name : undefined;
   if (parentAction) return GUARD_CALLERS.has(parentAction);
-  return Boolean(ctx) && ctx.caller === 'triplestore';
+  return Boolean(ctx) && ctx!.caller === 'triplestore';
 }
 
 // SemApps 1.3.6 triplestore.dataset service keeps `existingDatasets` (a Set) on the service instance.
-function evictUpstreamExistCache(action, dataset) {
+export function evictUpstreamExistCache(action: GuardedAction | null | undefined, dataset: unknown) {
   const known = action && action.service ? action.service.existingDatasets : undefined;
   if (known instanceof Set) known.delete(dataset);
 }
 
-module.exports = ({
+export const ApdmDatasetExistGuardCacheMiddleware = ({
   enabled = false,
   ttlMs = DEFAULT_TTL_MS,
   maxEntries = DEFAULT_MAX_ENTRIES,
   now = Date.now
-} = {}) => {
-  const ttl = Number.isFinite(ttlMs) && ttlMs > 0 ? ttlMs : DEFAULT_TTL_MS;
-  const max = Number.isInteger(maxEntries) && maxEntries > 0 ? maxEntries : DEFAULT_MAX_ENTRIES;
-  const verified = new Map(); // dataset -> expiry; insertion order doubles as age for eviction
+}: ApdmDatasetExistGuardCacheOptions = {}) => {
+  const ttl = Number.isFinite(ttlMs) && (ttlMs as number) > 0 ? (ttlMs as number) : DEFAULT_TTL_MS;
+  const max = Number.isInteger(maxEntries) && (maxEntries as number) > 0 ? (maxEntries as number) : DEFAULT_MAX_ENTRIES;
+  const verified = new Map<string, number>(); // dataset -> expiry; insertion order doubles as age for eviction
   let mutationEpoch = 0;
   const stats = { hits: 0, misses: 0 };
 
-  function remember(dataset) {
+  function remember(dataset: string) {
     verified.delete(dataset);
     verified.set(dataset, now() + ttl);
-    if (verified.size > max) verified.delete(verified.keys().next().value);
+    if (verified.size > max) verified.delete(verified.keys().next().value!);
   }
 
-  function forget(dataset) {
+  function forget(dataset: string | undefined) {
     // Advancing the epoch stops an existence check that started before this change from storing
     // its (possibly outdated) positive answer afterwards.
     mutationEpoch += 1;
@@ -78,10 +105,10 @@ module.exports = ({
   return {
     name: 'ApdmDatasetExistGuardCacheMiddleware',
 
-    localAction(next, action) {
+    localAction(next: ActionHandler, action: GuardedAction) {
       if (!enabled) {
         if (action.name !== DATASET_EXIST_ACTION) return next;
-        return async ctx => {
+        return async (ctx: GuardContext) => {
           const dataset = getDataset(ctx);
           if (dataset) evictUpstreamExistCache(action, dataset);
           return next(ctx);
@@ -89,7 +116,7 @@ module.exports = ({
       }
 
       if (action.name === DATASET_EXIST_ACTION) {
-        return async ctx => {
+        return async (ctx: GuardContext) => {
           const dataset = getDataset(ctx);
           if (!dataset) return next(ctx);
           if (isGuardCall(ctx)) {
@@ -113,7 +140,7 @@ module.exports = ({
       }
 
       if (isDatasetMutation(action.name)) {
-        return async ctx => {
+        return async (ctx: GuardContext) => {
           const dataset = getDataset(ctx);
           forget(dataset);
           try {
@@ -133,7 +160,3 @@ module.exports = ({
     }
   };
 };
-
-module.exports.GUARD_CALLERS = GUARD_CALLERS;
-module.exports.DEFAULT_TTL_MS = DEFAULT_TTL_MS;
-module.exports.evictUpstreamExistCache = evictUpstreamExistCache;

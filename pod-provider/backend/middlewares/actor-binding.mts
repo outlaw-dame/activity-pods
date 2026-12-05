@@ -1,5 +1,3 @@
-'use strict';
-
 /**
  * ActorBindingMiddleware
  *
@@ -27,10 +25,10 @@
  * It lives in our code and does not depend on a postinstall patch of SemApps having run.
  * On by default. Off switch: POD_ACTOR_BINDING_CHECK=false (read on every call).
  */
-const { Errors: WebErrors } = require('moleculer-web');
-const { MoleculerError } = require('moleculer').Errors;
-const { MIME_TYPES } = require('@semapps/mime-types');
-const {
+import moleculerWeb from 'moleculer-web';
+import moleculer from 'moleculer';
+import { MIME_TYPES } from '@semapps/mime-types';
+import {
   isEnabled,
   idOf,
   listOf,
@@ -49,7 +47,30 @@ const {
   storedOwnersQuery,
   storedResourceRefusalReason,
   signedBodyRefusalReason
-} = require('../lib/actor-binding.mts');
+} from '../lib/actor-binding.mts';
+
+const { Errors: WebErrors } = moleculerWeb;
+const { MoleculerError } = moleculer.Errors;
+
+type JsonRecord = Record<string, unknown>;
+
+interface WarnLogger {
+  warn(message: string, data?: unknown): void;
+}
+/** What activitypub.side-effects passes to `<service>.processActivity`. */
+interface ProcessActivityParams {
+  key?: unknown;
+  boxType?: unknown;
+  dereferencedActivity?: JsonRecord | null;
+  actorUri?: unknown;
+}
+/** The parts of a Moleculer Context the middleware reads. */
+interface BindingContext {
+  params: JsonRecord;
+  meta?: { webId?: unknown } | null;
+  call: (action: string, params?: JsonRecord, opts?: object) => Promise<unknown>;
+}
+type ActionHandler = (ctx: BindingContext) => unknown;
 
 const OUTBOX_POST = 'activitypub.outbox.post';
 const INBOX_POST = 'activitypub.inbox.post';
@@ -60,15 +81,15 @@ const FOLLOW_PROCESS = 'activitypub.follow.processActivity';
 // activitypub.follow handlers whose effect is on the Follow's object: follow (addFollower + Accept on its
 // behalf) and undoFollow (removeFollower). acceptFollow and undoAcceptFollow act on the Follow's actor, which
 // UndoOwnershipMiddleware (PR #352) binds to the recipient by reading the stored Follow.
-const FOLLOW_OBJECT_KEYS = new Set(['follow', 'undoFollow']);
+const FOLLOW_OBJECT_KEYS = new Set<unknown>(['follow', 'undoFollow']);
 
-function forbidden(type, reason, data = {}) {
+function forbidden(type: string, reason: string, data: JsonRecord = {}) {
   return new WebErrors.ForbiddenError(type, { reason, ...data });
 }
 
-function lookupFailed(type, error) {
+function lookupFailed(type: string, error: unknown) {
   return new MoleculerError(
-    `Could not check who the activity belongs to: ${(error && error.message) || error}`,
+    `Could not check who the activity belongs to: ${(error && (error as Error).message) || error}`,
     503,
     type,
     { retryable: true }
@@ -76,15 +97,17 @@ function lookupFailed(type, error) {
 }
 
 /** The Follow an activitypub.follow handler acts on: the activity, or the object of an Undo. */
-function followOf(activity, key) {
+function followOf(activity: JsonRecord | null | undefined, key: unknown) {
   if (key === 'follow') return activity;
   const objects = listOf(activity && activity.object);
-  return objects.find(object => isObject(object) && typesOf(object).includes('Follow')) || null;
+  return (
+    (objects.find(object => isObject(object) && typesOf(object).includes('Follow')) as JsonRecord | undefined) || null
+  );
 }
 
-const ActorBindingMiddleware = ({ logger: injectedLogger } = {}) => {
+export const ActorBindingMiddleware = ({ logger: injectedLogger }: { logger?: WarnLogger } = {}) => {
   let logger = injectedLogger;
-  const warn = (message, data) => {
+  const warn = (message: string, data: unknown) => {
     if (logger) logger.warn(`[actor-binding] ${message}`, data);
   };
 
@@ -94,21 +117,23 @@ const ActorBindingMiddleware = ({ logger: injectedLogger } = {}) => {
    * triples, reads the activity back with the Pod's context and acts as the actor it finds there. The capability,
    * which SemApps does not store, is left out.
    */
-  const expandOutboxParams = async (ctx, activity) => {
+  const expandOutboxParams = async (ctx: BindingContext, activity: JsonRecord) => {
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars -- the capability is left out of what is expanded
     const { capability, ...stored } = activity;
     const input = stored['@context'] ? stored : { ...stored, '@context': await ctx.call('jsonld.context.get') };
     try {
       return await ctx.call('jsonld.parser.expand', { input });
     } catch (error) {
-      warn('refused an outbox post that cannot be read as JSON-LD', { error: error && error.message });
+      warn('refused an outbox post that cannot be read as JSON-LD', { error: error && (error as Error).message });
       throw new WebErrors.BadRequestError('INVALID_ACTIVITY', {
-        reason: `the activity cannot be read as JSON-LD (${(error && error.message) || error})`
+        reason: `the activity cannot be read as JSON-LD (${(error && (error as Error).message) || error})`
       });
     }
   };
 
-  const wrapOutboxPost = next => async ctx => {
+  const wrapOutboxPost = (next: ActionHandler) => async (ctx: BindingContext) => {
     if (!isEnabled()) return next(ctx);
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars -- username and transient are not part of the activity
     const { collectionUri, username, transient, ...activity } = ctx.params || {};
     const expanded = await expandOutboxParams(ctx, activity);
     if (!claimsAuthorship(activity) && !expandedClaimsAuthorship(expanded)) return next(ctx);
@@ -136,7 +161,13 @@ const ActorBindingMiddleware = ({ logger: injectedLogger } = {}) => {
    * `collectionUri`: its id is not on the sender's server (its Pod, for a local sender), or something another
    * actor sent, or a local resource, is already stored under it in the recipient's dataset.
    */
-  const checkInboundId = async (ctx, collectionUri, activity, senderUri, callOptions) => {
+  const checkInboundId = async (
+    ctx: BindingContext,
+    collectionUri: unknown,
+    activity: JsonRecord,
+    senderUri: string,
+    callOptions?: object
+  ) => {
     const activityId = activity.id !== undefined ? activity.id : activity['@id'];
     const inbox = parseHttpUri(collectionUri);
     const idReason = inboundIdRefusalReason(activityId, senderUri, { localOrigin: inbox && inbox.origin });
@@ -152,7 +183,7 @@ const ActorBindingMiddleware = ({ logger: injectedLogger } = {}) => {
     if (activityId === undefined || activityId === null || isTransientId(activityId)) return;
     if (!isSparqlSafeIri(activityId)) throw forbidden('ACTIVITY_ID_NOT_SENDERS', 'the activity id is not a valid IRI');
 
-    let rows;
+    let rows: unknown;
     try {
       // The same lookups SemApps makes next, to find the recipient's dataset.
       const ownerUri = await ctx.call(
@@ -160,7 +191,9 @@ const ActorBindingMiddleware = ({ logger: injectedLogger } = {}) => {
         { collectionUri, collectionKey: 'inbox' },
         callOptions
       );
-      const account = ownerUri ? await ctx.call('auth.account.findByWebId', { webId: ownerUri }, callOptions) : null;
+      const account = (
+        ownerUri ? await ctx.call('auth.account.findByWebId', { webId: ownerUri }, callOptions) : null
+      ) as { deletedAt?: unknown; username?: unknown } | null;
       // SemApps answers 404 / 410 itself for an inbox without a live account.
       if (!account || account.deletedAt) return;
       rows = await ctx.call(
@@ -177,7 +210,7 @@ const ActorBindingMiddleware = ({ logger: injectedLogger } = {}) => {
       warn('could not check what is stored under an inbound activity id; refused it', {
         activity: activityId,
         inbox: collectionUri,
-        error: error && error.message
+        error: error && (error as Error).message
       });
       throw lookupFailed('ACTIVITY_ID_LOOKUP_FAILED', error);
     }
@@ -189,7 +222,7 @@ const ActorBindingMiddleware = ({ logger: injectedLogger } = {}) => {
     }
   };
 
-  const wrapInboxPost = next => async ctx => {
+  const wrapInboxPost = (next: ActionHandler) => async (ctx: BindingContext) => {
     if (!isEnabled()) return next(ctx);
     const { collectionUri, ...activity } = ctx.params || {};
     const senderUri = activity.actor;
@@ -202,7 +235,7 @@ const ActorBindingMiddleware = ({ logger: injectedLogger } = {}) => {
   // apdm.inbound-batch.deliver (on by default: the sidecar hands one activity over for several inboxes) stores
   // the activity in each recipient's Pod without going through activitypub.inbox.post. The same checks apply, per
   // inbox: a refused inbox gets its own result (403, or 503), the others are delivered.
-  const wrapInboundBatch = next => async ctx => {
+  const wrapInboundBatch = (next: ActionHandler) => async (ctx: BindingContext) => {
     if (!isEnabled()) return next(ctx);
     const { activity, collectionUris } = ctx.params || {};
     const senderUri = isObject(activity) ? activity.actor : undefined;
@@ -213,8 +246,8 @@ const ActorBindingMiddleware = ({ logger: injectedLogger } = {}) => {
 
     // Its own meta, so that what the lookups resolve (the dataset) does not leak into the batch's calls.
     const callOptions = { meta: { dataset: undefined } };
-    const inboxes = [...new Set(collectionUris)];
-    const outcomes = new Array(inboxes.length);
+    const inboxes: unknown[] = [...new Set(collectionUris)];
+    const outcomes: (JsonRecord | null)[] = new Array(inboxes.length);
     let nextIndex = 0;
     // A few inboxes at a time (a batch may name up to 2,000); a transient activity costs no lookup.
     const worker = async () => {
@@ -225,13 +258,14 @@ const ActorBindingMiddleware = ({ logger: injectedLogger } = {}) => {
         try {
           // deliver answers an inbox that is not an http(s) URL itself.
           // eslint-disable-next-line no-await-in-loop
-          if (parseHttpUri(collectionUri)) await checkInboundId(ctx, collectionUri, activity, senderUri, callOptions);
+          if (parseHttpUri(collectionUri))
+            await checkInboundId(ctx, collectionUri, activity as JsonRecord, senderUri, callOptions);
           outcomes[index] = null;
         } catch (error) {
           outcomes[index] = {
             targetInbox: collectionUri,
-            status: Number(error && error.code) || 500,
-            error: error.message
+            status: Number(error && (error as { code?: unknown }).code) || 500,
+            error: (error as Error).message
           };
         }
       }
@@ -242,11 +276,11 @@ const ActorBindingMiddleware = ({ logger: injectedLogger } = {}) => {
     if (refused.length === 0) return next(ctx);
     if (allowed.length === 0) return { batched: true, results: refused };
     ctx.params = { ...ctx.params, collectionUris: allowed };
-    const result = await next(ctx);
+    const result = (await next(ctx)) as { results?: unknown[] } | null | undefined;
     return { ...result, results: [...((result && result.results) || []), ...refused] };
   };
 
-  const wrapNativeSigning = next => async ctx => {
+  const wrapNativeSigning = (next: ActionHandler) => async (ctx: BindingContext) => {
     if (!isEnabled()) return next(ctx);
     const { actorUri, body } = ctx.params || {};
     const reason = signedBodyRefusalReason(body, actorUri);
@@ -260,7 +294,7 @@ const ActorBindingMiddleware = ({ logger: injectedLogger } = {}) => {
   // Outbox side: undoFollow removes the undone Follow's actor (`object.actor`, the emitter only when the Follow names
   // none) from the followers of its object. The Follow, embedded or read by id from the emitter's Pod, must be the
   // emitter's own: an Undo posted to one's own outbox cannot unfollow for someone else.
-  const checkOutboxUndoFollow = (ctx, next) => {
+  const checkOutboxUndoFollow = (ctx: BindingContext & { params: ProcessActivityParams }, next: ActionHandler) => {
     const { params } = ctx;
     const follow = followOf(params.dereferencedActivity, params.key);
     const followers = follow ? listOf(follow.actor) : [];
@@ -273,38 +307,39 @@ const ActorBindingMiddleware = ({ logger: injectedLogger } = {}) => {
     throw forbidden('ACTOR_NOT_OUTBOX_OWNER', "the undone Follow is not the outbox owner's");
   };
 
-  const wrapFollowProcess = next => async ctx => {
-    const { params } = ctx;
-    if (!isEnabled() || !params) return next(ctx);
-    if (params.boxType === 'outbox' && params.key === 'undoFollow') return checkOutboxUndoFollow(ctx, next);
-    if (params.boxType !== 'inbox' || !FOLLOW_OBJECT_KEYS.has(params.key)) return next(ctx);
-    const recipientUri = params.actorUri;
-    const follow = followOf(params.dereferencedActivity, params.key);
-    const followed = follow ? listOf(follow.object).map(idOf) : [];
-    if (
-      recipientUri &&
-      followed.length > 0 &&
-      followed.every(objectUri => objectUri && isOnActorPod(objectUri, recipientUri))
-    ) {
-      return next(ctx);
-    }
-    warn('ignored a Follow (or its Undo) whose object is not the inbox owner', {
-      handler: `activitypub.follow.${params.key}`,
-      activity: idOf(params.dereferencedActivity),
-      followed,
-      recipient: recipientUri
-    });
-    return undefined;
-  };
+  const wrapFollowProcess =
+    (next: ActionHandler) => async (ctx: BindingContext & { params: ProcessActivityParams }) => {
+      const { params } = ctx;
+      if (!isEnabled() || !params) return next(ctx);
+      if (params.boxType === 'outbox' && params.key === 'undoFollow') return checkOutboxUndoFollow(ctx, next);
+      if (params.boxType !== 'inbox' || !FOLLOW_OBJECT_KEYS.has(params.key)) return next(ctx);
+      const recipientUri = params.actorUri;
+      const follow = followOf(params.dereferencedActivity, params.key);
+      const followed = follow ? listOf(follow.object).map(idOf) : [];
+      if (
+        recipientUri &&
+        followed.length > 0 &&
+        followed.every(objectUri => objectUri && isOnActorPod(objectUri, recipientUri))
+      ) {
+        return next(ctx);
+      }
+      warn('ignored a Follow (or its Undo) whose object is not the inbox owner', {
+        handler: `activitypub.follow.${params.key}`,
+        activity: idOf(params.dereferencedActivity),
+        followed,
+        recipient: recipientUri
+      });
+      return undefined;
+    };
 
   return {
     name: 'ActorBindingMiddleware',
 
-    created(broker) {
+    created(broker: { getLogger(name: string): WarnLogger }) {
       if (!logger) logger = broker.getLogger('actor-binding');
     },
 
-    localAction(next, action) {
+    localAction(next: ActionHandler, action: { name: string }) {
       switch (action.name) {
         case OUTBOX_POST:
           return wrapOutboxPost(next);
@@ -322,5 +357,3 @@ const ActorBindingMiddleware = ({ logger: injectedLogger } = {}) => {
     }
   };
 };
-
-module.exports = ActorBindingMiddleware;

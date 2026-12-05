@@ -1,5 +1,3 @@
-'use strict';
-
 /**
  * UndoOwnershipMiddleware
  *
@@ -22,26 +20,43 @@
  * It lives in our code and does not depend on a postinstall patch of SemApps having run.
  * On by default. Off switch: POD_UNDO_OWNERSHIP_CHECK=false (read on every call).
  */
-const { isEnabled, idOf, refusalReason } = require('../lib/undo-ownership.mts');
+import { isEnabled, idOf, refusalReason } from '../lib/undo-ownership.mts';
+
+interface WarnLogger {
+  warn(message: string, data?: unknown): void;
+}
+/** What activitypub.side-effects passes to `<service>.processActivity`. */
+interface ProcessActivityParams {
+  key?: unknown;
+  boxType?: unknown;
+  dereferencedActivity?: { actor?: unknown } | null;
+  actorUri?: unknown;
+}
+/** The parts of a Moleculer Context the middleware reads. */
+interface ProcessActivityContext {
+  params?: ProcessActivityParams | null;
+  call(action: string, params: Record<string, unknown>): unknown;
+}
+type ActionHandler = (ctx: ProcessActivityContext) => unknown;
 
 const ACTION_SUFFIX = '.processActivity';
 
-const UndoOwnershipMiddleware = ({ logger: injectedLogger } = {}) => {
+export const UndoOwnershipMiddleware = ({ logger: injectedLogger }: { logger?: WarnLogger } = {}) => {
   let logger = injectedLogger;
 
   return {
     name: 'UndoOwnershipMiddleware',
 
-    created(broker) {
+    created(broker: { getLogger(name: string): WarnLogger }) {
       if (!logger) logger = broker.getLogger('undo-ownership');
     },
 
-    localAction(next, action) {
+    localAction(next: ActionHandler, action: { name: string }) {
       if (typeof action.name !== 'string' || !action.name.endsWith(ACTION_SUFFIX)) {
         return next;
       }
 
-      return async ctx => {
+      return async (ctx: ProcessActivityContext) => {
         const { params } = ctx;
         if (!params || params.boxType !== 'inbox' || !isEnabled()) {
           return next(ctx);
@@ -70,5 +85,3 @@ const UndoOwnershipMiddleware = ({ logger: injectedLogger } = {}) => {
     }
   };
 };
-
-module.exports = UndoOwnershipMiddleware;

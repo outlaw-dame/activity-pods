@@ -11,7 +11,7 @@
 //  - isBlocked / filterRecipients / blockedByOwner: per owner, the set of blocked actors (one query, cached
 //    for a short while, an empty set for the many owners who block nobody) or, for an owner with very many
 //    blocks, one query per batch of actors. Dropped as soon as the owner blocks or unblocks (broadcast to
-//    every node). middlewares/block-enforcement.js uses it to drop inbound activities from blocked actors
+//    every node). middlewares/block-enforcement.mts uses it to drop inbound activities from blocked actors
 //    (and activities carrying their posts) on every path that stores an activity for a recipient, to leave
 //    blocked actors out of the owner's own deliveries, and to answer signed GETs from them with a 404.
 //  - rejectFollow: a Follow of the owner from a blocked actor is answered with a Reject (once per Follow).

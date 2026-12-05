@@ -8,7 +8,7 @@ const { SEMAPPS_VERSION, locatePinnedFile } = require('../scripts/lib/semapps-di
 // SemApps 1.3.6 (bd70818d) added a per-process cache of positive answers to the same
 // action; it is still a read of Fuseki and a boolean result. The guard-cache middleware
 // clears that cache before every check that reaches Fuseki (see
-// middlewares/apdm-dataset-exist-guard-cache.js), so a dataset deleted on another node
+// middlewares/apdm-dataset-exist-guard-cache.mts), so a dataset deleted on another node
 // is not reported as existing.
 const EXPECTED_PACKAGE = '@semapps/triplestore';
 const RELATIVE_PATH = 'subservices/dataset.js';

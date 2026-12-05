@@ -1,10 +1,25 @@
-'use strict';
+import urlJoin from 'url-join';
 
-const urlJoin = require('url-join');
+type JsonRecord = Record<string, unknown>;
 
-const isObject = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+/** The parts of a Moleculer Context the middleware reads. */
+interface CollectionViewsContext {
+  params: JsonRecord & { username?: string; slugParts?: string | string[] };
+  meta: {
+    webId?: unknown;
+    queryString?: { beforeEq?: unknown; afterEq?: unknown };
+    $responseType?: string;
+    $responseHeaders?: Record<string, unknown>;
+  };
+  call: (action: string, params: JsonRecord) => Promise<unknown>;
+  service: { logger: { debug(message: string): void } };
+}
+type ActionHandler = (ctx: CollectionViewsContext) => unknown;
 
-const toArray = value => (Array.isArray(value) ? value : value != null ? [value] : []);
+const isObject = (value: unknown): value is JsonRecord =>
+  Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+
+const toArray = (value: unknown): unknown[] => (Array.isArray(value) ? value : value != null ? [value] : []);
 
 const FEP_CONTEXT = {
   fep: 'https://w3id.org/fep#',
@@ -26,7 +41,7 @@ const FEP_CONTEXT = {
   minCount: 'sh:minCount'
 };
 
-const ensureFepContext = value => {
+const ensureFepContext = (value: unknown) => {
   const contexts = toArray(value);
   if (contexts.some(v => isObject(v) && v.CollectionView === 'fep:CollectionView')) {
     return value;
@@ -34,15 +49,15 @@ const ensureFepContext = value => {
   return [...contexts, FEP_CONTEXT];
 };
 
-const Fep5bf0CollectionViewsMiddleware = baseUrl => ({
+export const Fep5bf0CollectionViewsMiddleware = (baseUrl: string) => ({
   name: 'Fep5bf0CollectionViewsMiddleware',
 
-  localAction(next, action) {
+  localAction(next: ActionHandler, action: { name: string }) {
     // Intercept ldp.api.get to short-circuit view URIs before WebACL runs.
     // At this point ctx.params contains both route params (username, slugParts)
     // AND query params (beforeEq, afterEq), so we can extract them all.
     if (action.name === 'ldp.api.get') {
-      return async ctx => {
+      return async (ctx: CollectionViewsContext) => {
         const { username, slugParts } = ctx.params || {};
         if (!username || !slugParts) return next(ctx);
 
@@ -73,7 +88,7 @@ const Fep5bf0CollectionViewsMiddleware = baseUrl => ({
 
     if (action.name !== 'activitypub.collection.get') return next;
 
-    return async ctx => {
+    return async (ctx: CollectionViewsContext) => {
       if (!isObject(ctx.params) || typeof ctx.params.resourceUri !== 'string') {
         return next(ctx);
       }
@@ -83,7 +98,7 @@ const Fep5bf0CollectionViewsMiddleware = baseUrl => ({
       const beforeEq = ctx.params.beforeEq || ctx.meta.queryString?.beforeEq;
       const afterEq = ctx.params.afterEq || ctx.meta.queryString?.afterEq;
 
-      let isViewUri = false;
+      let isViewUri: unknown = false;
       try {
         isViewUri = await ctx.call('fep-5bf0-collection-views.isViewUri', { resourceUri });
       } catch {
@@ -116,12 +131,10 @@ const Fep5bf0CollectionViewsMiddleware = baseUrl => ({
           result['@context'] = ensureFepContext(result['@context']);
         }
       } catch (e) {
-        ctx.service.logger.debug(`FEP-5bf0 streams enrichment skipped: ${e.message}`);
+        ctx.service.logger.debug(`FEP-5bf0 streams enrichment skipped: ${(e as Error).message}`);
       }
 
       return result;
     };
   }
 });
-
-module.exports = Fep5bf0CollectionViewsMiddleware;

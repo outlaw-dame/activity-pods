@@ -15,25 +15,33 @@
  *    Normalizes actor-level searchableBy / indexable output and explicitly
  *    defaults missing actor consent to indexable: false for AP consumers.
  */
-'use strict';
-
-const {
+import {
   injectSearchableBy,
   getSearchableBy,
   normalizeActorSearchConsentForOutput,
   resolvePublicSearchConsent
-} = require('../utils/search-consent.mts');
+} from '../utils/search-consent.mts';
 
-const OBJECT_BEARING_TYPES = new Set(['Create', 'Update']);
-const SEARCHABLE_OBJECT_TYPES = new Set(['Note', 'Article', 'Page']);
+type JsonRecord = Record<string, unknown>;
 
-const extractObject = activity => {
+/** The parts of a Moleculer Context the middleware reads. */
+interface SearchConsentContext {
+  params: JsonRecord;
+  meta: { searchConsent?: unknown };
+  call: (action: string, params: JsonRecord) => unknown;
+}
+type ActionHandler = (ctx: SearchConsentContext) => unknown;
+
+const OBJECT_BEARING_TYPES = new Set<unknown>(['Create', 'Update']);
+const SEARCHABLE_OBJECT_TYPES = new Set<unknown>(['Note', 'Article', 'Page']);
+
+const extractObject = (activity: JsonRecord): JsonRecord | null => {
   if (!activity || typeof activity !== 'object') return null;
 
   const type = activity.type || activity['@type'];
   if (OBJECT_BEARING_TYPES.has(type)) {
     const obj = activity.object;
-    return obj && typeof obj === 'object' ? obj : null;
+    return obj && typeof obj === 'object' ? (obj as JsonRecord) : null;
   }
 
   if (SEARCHABLE_OBJECT_TYPES.has(type)) {
@@ -43,7 +51,7 @@ const extractObject = activity => {
   return null;
 };
 
-const enrichExplicitSearchableBy = activity => {
+const enrichExplicitSearchableBy = (activity: JsonRecord) => {
   if (!activity || typeof activity !== 'object') return activity;
 
   const type = activity.type || activity['@type'];
@@ -67,17 +75,17 @@ const enrichExplicitSearchableBy = activity => {
   return activity;
 };
 
-const attachSearchConsentMeta = async (ctx, activity) => {
+const attachSearchConsentMeta = async (ctx: SearchConsentContext, activity: JsonRecord) => {
   const obj = extractObject(activity);
   if (!obj) return;
 
-  let attributedToActor = null;
+  let attributedToActor: unknown = null;
   const attributedTo = obj.attributedTo;
   const attributedToUri =
     typeof attributedTo === 'string'
       ? attributedTo
       : attributedTo && typeof attributedTo === 'object'
-        ? attributedTo.id || attributedTo['@id'] || null
+        ? (attributedTo as JsonRecord).id || (attributedTo as JsonRecord)['@id'] || null
         : null;
 
   if (attributedTo && typeof attributedTo === 'object' && !Array.isArray(attributedTo)) {
@@ -94,10 +102,10 @@ const attachSearchConsentMeta = async (ctx, activity) => {
   ctx.meta.searchConsent = resolvePublicSearchConsent(obj, { attributedToActor });
 };
 
-const SearchConsentMiddleware = () => ({
+export const SearchConsentMiddleware = () => ({
   name: 'SearchConsentMiddleware',
 
-  localAction: (next, action) => {
+  localAction: (next: ActionHandler, action: { name: string }) => {
     const shouldNormalizeOutgoing = action.name === 'activitypub.outbox.post';
     const shouldReadIncoming = action.name === 'activitypub.inbox.post';
     const shouldNormalizeActorResult =
@@ -107,7 +115,7 @@ const SearchConsentMiddleware = () => ({
       return next;
     }
 
-    return async ctx => {
+    return async (ctx: SearchConsentContext) => {
       if (shouldNormalizeOutgoing && ctx.params && typeof ctx.params === 'object') {
         const { collectionUri, ...activity } = ctx.params;
         const enriched = enrichExplicitSearchableBy(activity);
@@ -134,5 +142,3 @@ const SearchConsentMiddleware = () => ({
     };
   }
 });
-
-module.exports = SearchConsentMiddleware;

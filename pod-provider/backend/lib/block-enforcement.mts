@@ -1,5 +1,5 @@
 // Shared helpers for pod-side block enforcement (see services/activitypub-block-enforcement.service.js and
-// middlewares/block-enforcement.js).
+// middlewares/block-enforcement.mts).
 //
 // On by default. POD_BLOCK_ENFORCEMENT=false is an escape hatch that turns every part of it off:
 // the follower clean-up when the owner blocks, the inbound drop, the outbound filter, the 404 on signed GETs

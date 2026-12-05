@@ -3,7 +3,7 @@
 const assert = require('assert');
 const CONFIG = require('./config/config');
 const replyPolicies = require('./services/reply-policies.service');
-const ReplyPoliciesMiddleware = require('./middlewares/reply-policies');
+const { ReplyPoliciesMiddleware } = require('./middlewares/reply-policies.mts');
 const {
   AS_PUBLIC,
   extractCanReplyState,

@@ -1,8 +1,16 @@
-const { hasType } = require('@semapps/ldp');
-const { normalizeActivityPubObjectHashtags } = require('../utils/hashtags.mts');
-const { normalizeEmojiReactionActivity } = require('../utils/emoji-reactions.mts');
+import { hasType } from '@semapps/ldp';
+import { normalizeActivityPubObjectHashtags } from '../utils/hashtags.mts';
+import { normalizeEmojiReactionActivity } from '../utils/emoji-reactions.mts';
 
-const shouldNormalizeActivityObject = activity => {
+type JsonRecord = Record<string, unknown>;
+
+/** The parts of a Moleculer Context the middleware reads. */
+interface HashtagContext {
+  params: unknown;
+}
+type ActionHandler = (ctx: HashtagContext) => unknown;
+
+const shouldNormalizeActivityObject = (activity: JsonRecord) => {
   if (!activity || typeof activity !== 'object') {
     return false;
   }
@@ -14,13 +22,13 @@ const shouldNormalizeActivityObject = activity => {
   return hasType(activity, 'Note') || hasType(activity, 'Article');
 };
 
-const normalizeParams = params => {
+const normalizeParams = (params: unknown) => {
   if (!params || typeof params !== 'object') {
     return params;
   }
 
-  const { collectionUri, ...activity } = params;
-  let nextActivity = normalizeEmojiReactionActivity(activity);
+  const { collectionUri, ...activity } = params as JsonRecord;
+  let nextActivity: JsonRecord = normalizeEmojiReactionActivity(activity);
 
   if (hasType(nextActivity, 'Undo') && nextActivity.object && typeof nextActivity.object === 'object') {
     nextActivity = {
@@ -51,18 +59,16 @@ const normalizeParams = params => {
   };
 };
 
-const HashtagNormalizationMiddleware = () => ({
+export const HashtagNormalizationMiddleware = () => ({
   name: 'HashtagNormalizationMiddleware',
-  localAction: (next, action) => {
+  localAction: (next: ActionHandler, action: { name: string }) => {
     if (action.name !== 'activitypub.outbox.post' && action.name !== 'activitypub.inbox.post') {
       return next;
     }
 
-    return async ctx => {
+    return async (ctx: HashtagContext) => {
       ctx.params = normalizeParams(ctx.params);
       return next(ctx);
     };
   }
 });
-
-module.exports = HashtagNormalizationMiddleware;

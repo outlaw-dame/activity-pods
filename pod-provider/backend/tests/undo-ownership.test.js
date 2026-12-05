@@ -18,7 +18,7 @@ const ReplyService = require('@semapps/activitypub/dist/services/activitypub/sub
 const SideEffectsService =
   require('@semapps/activitypub/dist/services/activitypub/subservices/side-effects.js').default;
 const matchActivity = require('@semapps/activitypub/dist/utils/matchActivity.js').default;
-const UndoOwnershipMiddleware = require('../middlewares/undo-ownership');
+const { UndoOwnershipMiddleware } = require('../middlewares/undo-ownership.mts');
 const { ENV, refusalReason } = require('../lib/undo-ownership.mts');
 
 const BASE = 'https://pod.example/';
@@ -558,7 +558,7 @@ describe('UndoOwnershipMiddleware with the SemApps follow and reply services', (
 
 test('is registered on every broker in moleculer.config.js', () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'moleculer.config.js'), 'utf8');
-  expect(source).toMatch(/require\('\.\/middlewares\/undo-ownership'\)/);
+  expect(source).toMatch(/require\('\.\/middlewares\/undo-ownership\.mts'\)/);
   // Registered outside createPodCellMiddlewares, so distributed groups that run inbox handlers get it too.
   const globalSection = source.slice(source.indexOf('const middlewares = fabric.serviceGroup'));
   expect(globalSection).toMatch(/middlewares\.push\(UndoOwnershipMiddleware\(\)\)/);

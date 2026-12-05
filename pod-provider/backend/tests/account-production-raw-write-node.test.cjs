@@ -5,7 +5,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { ServiceBroker } = require('moleculer');
-const AccountEnrollment = require('../middlewares/account-enrollment');
+const { AccountEnrollmentMiddleware: AccountEnrollment } = require('../middlewares/account-enrollment.mts');
 
 if (process.env.CI !== 'true' || process.env.NODE_ENV !== 'production')
   throw Error('Raw account closure proof requires isolated production CI mode');

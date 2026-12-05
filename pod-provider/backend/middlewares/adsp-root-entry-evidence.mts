@@ -1,16 +1,30 @@
-'use strict';
+import fs from 'node:fs';
+import path from 'node:path';
 
-const fs = require('node:fs');
-const path = require('node:path');
+export const DEFAULT_ACTION = 'activitypub.outbox.post';
 
-const DEFAULT_ACTION = 'activitypub.outbox.post';
+export interface AdspRootEntryEvidenceOptions {
+  enabled?: unknown;
+  outputPath?: string;
+  actionName?: string;
+  nodeID?: string;
+  holdAfterAction?: unknown;
+  holdRequestPrefix?: unknown;
+  onEvidenceError?: unknown;
+}
+/** The parts of a Moleculer Context the middleware reads. */
+interface EvidenceContext {
+  requestID?: unknown;
+  id?: unknown;
+}
+type ActionHandler = (ctx: EvidenceContext | null | undefined) => unknown;
 
-function appendJsonLine(outputPath, record) {
+export function appendJsonLine(outputPath: string, record: unknown) {
   fs.mkdirSync(path.dirname(outputPath), { recursive: true });
   fs.appendFileSync(outputPath, `${JSON.stringify(record)}\n`, 'utf8');
 }
 
-function reportEvidenceError(callback, error) {
+function reportEvidenceError(callback: (error: unknown) => void, error: unknown) {
   try {
     callback(error);
   } catch (_ignored) {
@@ -29,7 +43,7 @@ function reportEvidenceError(callback, error) {
  * ambiguity without changing production behavior. Both modes are disabled by
  * default and require explicit evidence configuration.
  */
-function AdspRootEntryEvidenceMiddleware(options = {}) {
+export function AdspRootEntryEvidenceMiddleware(options: AdspRootEntryEvidenceOptions = {}) {
   if (options.enabled !== true) return null;
 
   const outputPath = options.outputPath ? path.resolve(options.outputPath) : undefined;
@@ -42,12 +56,16 @@ function AdspRootEntryEvidenceMiddleware(options = {}) {
   if (holdAfterAction && !holdRequestPrefix) {
     throw new Error('ADSP root response hold requires a non-empty holdRequestPrefix');
   }
-  const onEvidenceError = typeof options.onEvidenceError === 'function' ? options.onEvidenceError : () => {};
+  const onEvidenceError =
+    typeof options.onEvidenceError === 'function'
+      ? (options.onEvidenceError as (error: unknown) => void)
+      : // eslint-disable-next-line @typescript-eslint/no-empty-function -- errors are dropped when nobody listens
+        () => {};
 
-  function record(phase, requestId, extra = {}) {
+  function record(phase: string, requestId: unknown, extra: Record<string, unknown> = {}) {
     const now = Date.now();
     const observedAt = new Date(now).toISOString();
-    appendJsonLine(outputPath, {
+    appendJsonLine(outputPath!, {
       version: 1,
       phase,
       action: actionName,
@@ -63,10 +81,10 @@ function AdspRootEntryEvidenceMiddleware(options = {}) {
 
   return {
     name: 'AdspRootEntryEvidenceMiddleware',
-    localAction(next, action) {
+    localAction(next: ActionHandler, action: { name?: string } | null | undefined) {
       if (action?.name !== actionName) return next;
 
-      return async function adspRootEntryEvidenceAction(ctx) {
+      return async function adspRootEntryEvidenceAction(ctx: EvidenceContext | null | undefined) {
         const requestId = (ctx && (ctx.requestID || ctx.id)) || null;
         const shouldHold = holdAfterAction && typeof requestId === 'string' && requestId.startsWith(holdRequestPrefix);
 
@@ -82,6 +100,7 @@ function AdspRootEntryEvidenceMiddleware(options = {}) {
           // The dedicated fault workflow kills this process after observing the
           // marker. Do not add a timer or synthetic error: either SIGKILL occurs
           // at the proven ambiguous boundary or the evidence lane times out.
+          // eslint-disable-next-line @typescript-eslint/no-empty-function -- a promise that never settles
           await new Promise(() => {});
           return result;
         }
@@ -96,7 +115,3 @@ function AdspRootEntryEvidenceMiddleware(options = {}) {
     }
   };
 }
-
-module.exports = AdspRootEntryEvidenceMiddleware;
-module.exports.DEFAULT_ACTION = DEFAULT_ACTION;
-module.exports.appendJsonLine = appendJsonLine;

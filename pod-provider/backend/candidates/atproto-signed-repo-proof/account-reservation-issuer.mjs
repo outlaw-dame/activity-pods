@@ -30,7 +30,8 @@ export async function issueBoundDatasetClaim({
        process.env.ATPROTO_REPO_PROOF_DISPOSABLE!=='confirmed' ||
        process.env.ATPROTO_FUSEKI_ISOLATION_DISPOSABLE!=='confirmed' ||
        process.env.APODS_ACCOUNT_RESERVATION_DISPOSABLE!=='confirmed' ||
-       process.env.APODS_DATASET_CLAIM_ISSUER_DISPOSABLE!=='confirmed')refuse();
+       process.env.APODS_DATASET_CLAIM_ISSUER_DISPOSABLE!=='confirmed'||
+       process.env.FUSEKI_ISOLATION_URL!==deploymentScope().fusekiOrigin)refuse();
   }
   admit();
   return deriveBoundDatasetClaim({authority, privateKey, fence, dataset,

@@ -161,6 +161,11 @@ async function bounded(response){
 export async function createDisposableDatasetAdmin({
   pool,origin=fusekiOrigin(),adminUsername,adminPassword,podDataPassword,publicKeyPem
 }={}){
+  // A hosted runtime must never adopt this fixture-only administrator: its
+  // literal credentials are public test values. The real operator-provisioned
+  // dataset administrator needs a separate secret and process boundary with
+  // independently proven PostgreSQL/Fuseki privileges before activation.
+  if(isHostedStaging())fail('DATASET_ADMIN_CONFIG_UNSAFE');
   if(!disposable()||origin!==fusekiOrigin()||
      adminUsername!=='fixture-provisioner'||adminPassword!=='fixture-admin-only'||podDataPassword!=='fixture-ordinary-only'||
      typeof publicKeyPem!=='string'||!publicKeyPem||

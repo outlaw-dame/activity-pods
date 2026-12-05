@@ -17,6 +17,10 @@ const ROLE_CONFIG = Object.freeze({
     login: 'paper_account_hosted_issuer_login',
     fields: ['issuerMacKey', 'claimSigningPrivateKeyPem']
   }),
+  'dataset-reconciler': Object.freeze({
+    login: 'paper_dataset_reconcile_login',
+    fields: ['claimIssuerPublicKeyPem']
+  }),
   'dataset-admin': Object.freeze({
     login: 'paper_dataset_hosted_admin_login',
     fields: ['claimIssuerPublicKeyPem', 'fusekiAdminUsername', 'fusekiAdminPassword', 'podDataPassword']
@@ -112,6 +116,8 @@ function loadHostedHelperConfig(role, { env = process.env, now = () => Date.now(
       if (issuerMacKey === postgres.password) refuse();
       credentials = { issuerMacKey,
         claimSigningPrivateKey: claimKey(config.claimSigningPrivateKeyPem, true, authorization.claimIssuerKeySha256) };
+    } else if (role === 'dataset-reconciler') {
+      credentials = { claimIssuerPublicKey: claimKey(config.claimIssuerPublicKeyPem, false, authorization.claimIssuerKeySha256) };
     } else {
       if (typeof config.fusekiAdminUsername !== 'string' ||
           !/^[a-z][a-z0-9_-]{2,63}$/.test(config.fusekiAdminUsername) ||

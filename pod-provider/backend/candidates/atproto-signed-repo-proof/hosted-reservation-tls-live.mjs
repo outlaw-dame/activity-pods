@@ -22,7 +22,7 @@ import { proveHostedFusekiRecovery } from './hosted-fuseki-recovery-proof.mjs';
 import {proveHostedProviderChannel} from './hosted-provider-peer-proof.mjs';
 import {
   openHostedPrecompletionAuthority, openHostedClaimLeaseAuthority,
-  makeAccountReservationAuthority, openHostedDatasetClaimIssuer, openHostedDatasetClaimAuthority, openHostedCoordinatorProtocol, openHostedCoordinatorServer
+  makeAccountReservationAuthority, openHostedDatasetClaimIssuer, openHostedDatasetClaimAuthority, openHostedCoordinatorProtocol, openHostedCoordinatorServer, openHostedDatasetReconciliationReader
 } from './account-reservation-authority.mjs';
 
 const DB = 'atproto_signed_repo_proof_test';
@@ -581,6 +581,38 @@ try {
   assert.equal(unchanged.rows[0].lease_expires_at.getTime(),recoveryTicket.claim.expiresAtMs);
   assert.deepEqual(unchanged.rows[0].signed_ticket_sha256,recoveryProof.sha256);
   await recoveryAdmin.close();
+  const baseRecovery=await configFor('dataset-admin');
+  const recoveryPayload=JSON.parse(Buffer.from(JSON.parse(baseRecovery.authorization).payload,'base64url').toString());
+  recoveryPayload.v=4; recoveryPayload.role='dataset-reconciler';
+  recoveryPayload.privateDomain='paper-dataset-reconciler.railway.internal';
+  recoveryPayload.notBefore=Math.floor(Date.now()/1000)-1;
+  recoveryPayload.expiresAt=recoveryPayload.notBefore+300;
+  recoveryPayload.reconciliation={appScope:APP,reservationId:row.reservation_id,ticketSha256:recoveryProof.sha256.toString('hex')};
+  const recoveryBytes=Buffer.from(JSON.stringify(recoveryPayload));
+  const recoveryEnvelope=JSON.stringify({payload:recoveryBytes.toString('base64url'),signature:crypto.sign(null,recoveryBytes,operator.privateKey).toString('base64url')});
+  const readerConfig=JSON.stringify({postgresDsn:'postgres://'+recoveryLogin+':'+recoveryPassword+'@'+HOST+':5432/'+DB,
+    postgresCaPem:ca,claimIssuerPublicKeyPem:claim.publicKey.export({type:'spki',format:'pem'})});
+  process.env.RAILWAY_PRIVATE_DOMAIN=recoveryPayload.privateDomain;
+  await write(authFile,recoveryEnvelope);await write(configFile,readerConfig);
+  const reconciler=await open(openHostedDatasetReconciliationReader);
+  assert.deepEqual(Object.keys(reconciler).sort(),['close','observeExpiredClaim']);
+  assert.deepEqual(await reconciler.observeExpiredClaim(recoveryTicket),{outcome:'pending_claim_observed'});
+  await assert.rejects(reconciler.observeExpiredClaim({...recoveryTicket,signature:mac()}));
+  await assert.rejects(openHostedDatasetClaimAuthority());
+  await root.query('GRANT SELECT ON '+permitTable+' TO '+recoveryLogin);
+  try {await assert.rejects(reconciler.observeExpiredClaim(recoveryTicket),unsafe);}
+  finally {await root.query('REVOKE SELECT ON '+permitTable+' FROM '+recoveryLogin);}
+  await root.query('DELETE FROM '+permitTable+' WHERE login_name=$1 AND reservation_id=$2',[recoveryLogin,row.reservation_id]);
+  await assert.rejects(reconciler.observeExpiredClaim(recoveryTicket));
+  await permit();
+  await write(configFile,JSON.stringify({...JSON.parse(readerConfig),podDataPassword:mac()}));
+  await assert.rejects(reconciler.observeExpiredClaim(recoveryTicket));
+  await assert.rejects(openHostedDatasetReconciliationReader());
+  await write(configFile,readerConfig);
+  assert.deepEqual(await reconciler.observeExpiredClaim(recoveryTicket),{outcome:'pending_claim_observed'});
+  await fs.unlink(authFile);await assert.rejects(reconciler.observeExpiredClaim(recoveryTicket));
+  await reconciler.close();
+  console.log('HOSTED_SIGNED_RECONCILER '+JSON.stringify({signedExactScope:true,realPg18:true,privilegeDriftDenied:true,permitWithdrawalDenied:true,secretMixingDenied:true,authorizationWithdrawalDenied:true,noStorageOrCompletion:true}));
   console.log('HOSTED_DATASET_EXPIRED_RECONCILIATION '+JSON.stringify({realPg18:true,verifiedTls:true,
     actualLeaseExpiry:true,exactPermitAndDigest:true,wrongScopeDenied:true,withdrawalDenied:true,expiredPermitDenied:true,
     noProvisionOrCompletion:true,originalLeaseUnchanged:true,productionReleased:false}));

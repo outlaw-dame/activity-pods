@@ -1,9 +1,35 @@
-'use strict';
+import crypto from 'crypto';
+import moleculer from 'moleculer';
 
-const crypto = require('crypto');
-const { MoleculerError } = require('moleculer').Errors;
+const { MoleculerError } = moleculer.Errors;
 
-module.exports = {
+/** The parts of a Moleculer Context the route hook and the actions use. */
+interface ModerationApiContext {
+  params: Record<string, unknown>;
+  meta: {
+    webId?: unknown;
+    correlationId?: string;
+    $headers?: Record<string, unknown>;
+    $query?: Record<string, unknown>;
+    $responseHeaders?: Record<string, string>;
+  };
+  call: (action: string, params: Record<string, unknown>, opts: { meta: Record<string, unknown> }) => Promise<unknown>;
+}
+/** The parts of the HTTP request the route hook reads. */
+interface ModerationApiRequest {
+  headers: Record<string, unknown>;
+  query: Record<string, unknown>;
+}
+/** The parts of the service the actions and started() use. */
+interface ModerationApiServiceThis {
+  settings: { routePath: string };
+  broker: { call: (action: string, params: Record<string, unknown>) => Promise<unknown> };
+  logger: { info: (message: string) => void };
+  sanitizeCorrelationId: (value: unknown) => string;
+  requireAuthenticatedWebId: (ctx: ModerationApiContext) => string;
+}
+
+export const ModerationApiService = {
   name: 'moderation-api',
 
   dependencies: ['api', 'user-settings-api'],
@@ -12,7 +38,7 @@ module.exports = {
     routePath: '/api/moderation'
   },
 
-  async started() {
+  async started(this: ModerationApiServiceThis) {
     await this.broker.call('api.addRoute', {
       route: {
         name: 'moderation-api',
@@ -23,7 +49,7 @@ module.exports = {
           json: { strict: false },
           urlencoded: { extended: false }
         },
-        onBeforeCall: (ctx, route, req) => {
+        onBeforeCall: (ctx: ModerationApiContext, route: unknown, req: ModerationApiRequest) => {
           ctx.meta.$headers = req.headers;
           ctx.meta.$query = req.query;
           const requestId = this.sanitizeCorrelationId(req.headers['x-request-id'] || req.headers['X-Request-Id']);
@@ -51,7 +77,7 @@ module.exports = {
 
   actions: {
     createReport: {
-      async handler(ctx) {
+      async handler(this: ModerationApiServiceThis, ctx: ModerationApiContext) {
         this.requireAuthenticatedWebId(ctx);
         return ctx.call('user-settings-api.createModerationReport', ctx.params, {
           meta: { ...ctx.meta, correlationId: ctx.meta.correlationId }
@@ -60,7 +86,7 @@ module.exports = {
     },
 
     listReports: {
-      async handler(ctx) {
+      async handler(this: ModerationApiServiceThis, ctx: ModerationApiContext) {
         this.requireAuthenticatedWebId(ctx);
         return ctx.call(
           'user-settings-api.listOwnerModerationCases',
@@ -73,7 +99,7 @@ module.exports = {
     },
 
     getReport: {
-      async handler(ctx) {
+      async handler(this: ModerationApiServiceThis, ctx: ModerationApiContext) {
         this.requireAuthenticatedWebId(ctx);
         return ctx.call('user-settings-api.getOwnerModerationCase', ctx.params, {
           meta: { ...ctx.meta, correlationId: ctx.meta.correlationId }
@@ -82,7 +108,7 @@ module.exports = {
     },
 
     listActions: {
-      async handler(ctx) {
+      async handler(this: ModerationApiServiceThis, ctx: ModerationApiContext) {
         this.requireAuthenticatedWebId(ctx);
         return ctx.call(
           'user-settings-api.listOwnerModerationDecisions',
@@ -96,12 +122,12 @@ module.exports = {
   },
 
   methods: {
-    sanitizeCorrelationId(value) {
+    sanitizeCorrelationId(value: unknown) {
       const normalized = String(value || '').trim();
       return normalized ? normalized.replace(/[^\w.-]/g, '').slice(0, 128) : crypto.randomUUID();
     },
 
-    requireAuthenticatedWebId(ctx) {
+    requireAuthenticatedWebId(ctx: ModerationApiContext) {
       const webId = String(ctx.meta?.webId || '').trim();
       if (!webId || webId === 'anon') {
         throw new MoleculerError('Authentication required', 401, 'LOGIN_REQUIRED');
@@ -110,3 +136,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default ModerationApiService;

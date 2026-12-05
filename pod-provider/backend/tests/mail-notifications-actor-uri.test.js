@@ -14,7 +14,7 @@ jest.mock('../config/config', () => ({
 }));
 jest.mock('../config/transport', () => ({}));
 
-const service = require('../services/mail-notifications');
+const { MailNotificationsService: service } = require('../services/mail-notifications.mts');
 
 const RECIPIENT_URI = 'https://pod.example/alice';
 const EMITTER_URI = 'https://pod.example/bob';

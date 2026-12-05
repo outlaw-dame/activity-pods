@@ -8,7 +8,7 @@
  *
  *  - Accept { object: <QuoteRequest id>, result: <stamp URI> } when the author allows the quote. The stamp is a
  *    QuoteAuthorization stored on the author's Pod and readable by anyone
- *    (services/quote-authorization-stamps.service.js): quoting servers dereference `result` and check that it is a
+ *    (services/quote-authorization-stamps.service.mts): quoting servers dereference `result` and check that it is a
  *    QuoteAuthorization by the quoted author, for this quoting post and this quoted post, and fetch it again
  *    regularly (a stamp that cannot be fetched counts as revoked). A repeated request for the same quote gets the
  *    same stamp. When the stamp cannot be stored, nothing is sent: the requester may ask again later.

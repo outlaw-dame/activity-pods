@@ -30,7 +30,7 @@ on:
       - 'pod-provider/backend/services/core/rate-limiter.service.js'
       - 'pod-provider/backend/services/activitypub-blocked-collection.service.js'
       - 'pod-provider/backend/services/activitypub-muted-collection.service.js'
-      - 'pod-provider/backend/services/mail-notifications.js'
+      - 'pod-provider/backend/services/mail-notifications.mts'
       - 'pod-provider/backend/tests/activitypub-collection-dataset-context.test.js'
       - 'pod-provider/backend/tests/apdm-phase8-*.test.js'
       - 'pod-provider/backend/tests/mail-notifications-actor-uri.test.js'

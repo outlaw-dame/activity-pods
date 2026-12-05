@@ -1,5 +1,3 @@
-'use strict';
-
 /**
  * FEP-044f QuoteAuthorization stamps: where they are kept, and how they are served.
  *
@@ -20,10 +18,10 @@
  * and sending Delete) is not offered yet.
  */
 
-const { ControlledContainerMixin, getDatasetFromUri } = require('@semapps/ldp');
-const { MIME_TYPES } = require('@semapps/mime-types');
-const { isSparqlSafeIri, sameIri } = require('../lib/actor-binding.mts');
-const {
+import { ControlledContainerMixin, getDatasetFromUri } from '@semapps/ldp';
+import { MIME_TYPES } from '@semapps/mime-types';
+import { isSparqlSafeIri, sameIri } from '../lib/actor-binding.mts';
+import {
   AS,
   INTERACTING_OBJECT,
   INTERACTION_TARGET,
@@ -32,11 +30,39 @@ const {
   STAMPS_SERVICE,
   quoteAuthorizationContext,
   stampResource
-} = require('../lib/quote-authorization.mts');
+} from '../lib/quote-authorization.mts';
+
+/** The quote a stamp is for. */
+interface QuoteParams {
+  authorUri: string;
+  quotePostUri: string;
+  quotedObjectUri: string;
+}
+/** Moleculer call options, as systemOpts gives them. */
+interface CallOpts {
+  meta: Record<string, unknown>;
+}
+/** The parts of a Moleculer Context the actions and methods use. */
+interface StampsContext {
+  params: Record<string, unknown>;
+  call: (action: string, params: Record<string, unknown>, opts?: CallOpts) => Promise<unknown>;
+}
+/** The parts of the service the actions, methods and created() use. */
+interface StampsServiceThis {
+  settings: { accept?: string };
+  issuing: Map<string, Promise<string>>;
+  actions: {
+    getContainerUri: (params: { webId: string }, opts: { parentCtx: StampsContext }) => Promise<unknown>;
+  };
+  systemOpts: (authorUri: string) => CallOpts;
+  findOrCreateStamp: (ctx: StampsContext, quote: QuoteParams) => Promise<string>;
+  ensureStampContainer: (ctx: StampsContext, authorUri: string) => Promise<string>;
+  findStamp: (ctx: StampsContext, query: QuoteParams & { containerUri: string }) => Promise<string | null>;
+}
 
 const LDP_CONTAINS = 'http://www.w3.org/ns/ldp#contains';
 
-module.exports = {
+export const QuoteAuthorizationStampsService = {
   name: STAMPS_SERVICE,
   mixins: [ControlledContainerMixin],
   settings: {
@@ -51,7 +77,7 @@ module.exports = {
       }
     }
   },
-  created() {
+  created(this: StampsServiceThis) {
     // <author>\n<quoting post>\n<quoted post> -> the issue in progress, so that two QuoteRequests for one quote
     // arriving together do not create two stamps.
     this.issuing = new Map();
@@ -62,7 +88,7 @@ module.exports = {
      * resource is served in the shape quoting servers read.
      */
     get: {
-      handler(ctx) {
+      handler(this: StampsServiceThis, ctx: StampsContext) {
         const { jsonContext, ...params } = ctx.params;
         return ctx.call('ldp.resource.get', {
           accept: this.settings.accept,
@@ -83,8 +109,8 @@ module.exports = {
         quotePostUri: { type: 'string', min: 1 },
         quotedObjectUri: { type: 'string', min: 1 }
       },
-      async handler(ctx) {
-        const { authorUri, quotePostUri, quotedObjectUri } = ctx.params;
+      async handler(this: StampsServiceThis, ctx: StampsContext) {
+        const { authorUri, quotePostUri, quotedObjectUri } = ctx.params as unknown as QuoteParams;
         for (const iri of [authorUri, quotePostUri, quotedObjectUri]) {
           if (!isSparqlSafeIri(iri)) throw new Error(`Not a usable IRI: ${iri}`);
         }
@@ -100,11 +126,15 @@ module.exports = {
     }
   },
   methods: {
-    systemOpts(authorUri) {
+    systemOpts(authorUri: string) {
       return { meta: { webId: 'system', dataset: getDatasetFromUri(authorUri), skipObjectsWatcher: true } };
     },
 
-    async findOrCreateStamp(ctx, { authorUri, quotePostUri, quotedObjectUri }) {
+    async findOrCreateStamp(
+      this: StampsServiceThis,
+      ctx: StampsContext,
+      { authorUri, quotePostUri, quotedObjectUri }: QuoteParams
+    ) {
       const containerUri = await this.ensureStampContainer(ctx, authorUri);
       const existing = await this.findStamp(ctx, { containerUri, authorUri, quotePostUri, quotedObjectUri });
       if (existing) return existing;
@@ -123,7 +153,7 @@ module.exports = {
     },
 
     /** The author's stamps container, created if their Pod predates this service. */
-    async ensureStampContainer(ctx, authorUri) {
+    async ensureStampContainer(this: StampsServiceThis, ctx: StampsContext, authorUri: string) {
       const containerUri = await this.actions.getContainerUri({ webId: authorUri }, { parentCtx: ctx });
       if (typeof containerUri !== 'string' || !isSparqlSafeIri(containerUri)) {
         throw new Error(`No stamps container for ${authorUri}`);
@@ -136,7 +166,11 @@ module.exports = {
     },
 
     /** The stamp already issued for this quote, if any. */
-    async findStamp(ctx, { containerUri, authorUri, quotePostUri, quotedObjectUri }) {
+    async findStamp(
+      this: StampsServiceThis,
+      ctx: StampsContext,
+      { containerUri, authorUri, quotePostUri, quotedObjectUri }: QuoteParams & { containerUri: string }
+    ) {
       const rows = await ctx.call(
         'triplestore.query',
         {
@@ -163,3 +197,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default QuoteAuthorizationStampsService;

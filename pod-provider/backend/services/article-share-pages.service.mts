@@ -1,15 +1,43 @@
-'use strict';
-
-const { MIME_TYPES } = require('@semapps/mime-types');
-const CONFIG = require('../config/config');
-const {
+import { createRequire } from 'node:module';
+import { MIME_TYPES } from '@semapps/mime-types';
+import {
   buildArticleShareUrl,
   extractPrimaryActorUri,
   hasArticleType,
   renderArticleShareHtml
-} = require('../utils/article-share.mts');
+} from '../utils/article-share.mts';
 
-module.exports = {
+// config/config.js is still CommonJS.
+const require = createRequire(import.meta.url);
+const CONFIG = require('../config/config.js') as { BASE_URL: unknown; INSTANCE_NAME: unknown };
+
+/** HTTP request headers, as ctx.meta.$headers holds them. */
+type Headers = Record<string, string | string[] | undefined>;
+/** The parts of a Moleculer Context the action and methods use. */
+interface SharePageContext {
+  params?: { postId?: unknown };
+  meta: {
+    $statusCode?: number;
+    $responseType?: string;
+    $responseHeaders?: Record<string, string>;
+    $headers?: Headers;
+  };
+  call: (action: string, params: Record<string, unknown>) => Promise<unknown>;
+}
+/** The parts of the service the action, methods and started() use. */
+interface ArticleSharePagesServiceThis {
+  settings: { routePath: string };
+  broker: { call: (action: string, params: Record<string, unknown>) => Promise<unknown> };
+  normalizePostId: (value: unknown) => string | null;
+  buildObjectUri: (postId: string) => string | null;
+  resolveShareUrl: (ctx: SharePageContext, objectUri: string, postId: string) => string;
+  resolveRequestOrigin: (ctx: SharePageContext) => string | null;
+  readHeader: (headers: Headers | null | undefined, key: string) => string | null;
+  fetchArticle: (ctx: SharePageContext, objectUri: string) => Promise<unknown>;
+  fetchActor: (ctx: SharePageContext, actorUri: string) => Promise<unknown>;
+}
+
+export const ArticleSharePagesService = {
   name: 'article-share-pages',
 
   dependencies: ['api', 'ldp.resource', 'activitypub.actor'],
@@ -18,7 +46,7 @@ module.exports = {
     routePath: '/posts'
   },
 
-  async started() {
+  async started(this: ArticleSharePagesServiceThis) {
     await this.broker.call('api.addRoute', {
       route: {
         name: 'article-share-pages',
@@ -36,7 +64,7 @@ module.exports = {
 
   actions: {
     render: {
-      async handler(ctx) {
+      async handler(this: ArticleSharePagesServiceThis, ctx: SharePageContext) {
         const postId = this.normalizePostId(ctx.params?.postId);
         if (!postId) {
           ctx.meta.$statusCode = 400;
@@ -85,19 +113,19 @@ module.exports = {
   },
 
   methods: {
-    normalizePostId(value) {
+    normalizePostId(value: unknown) {
       const normalized = Array.isArray(value) ? String(value[0] || '').trim() : String(value || '').trim();
       if (!normalized || normalized.length > 200 || normalized.includes('/')) return null;
       return normalized;
     },
 
-    buildObjectUri(postId) {
+    buildObjectUri(postId: string) {
       const baseUrl = typeof CONFIG.BASE_URL === 'string' ? CONFIG.BASE_URL.trim().replace(/\/+$/, '') : '';
       if (!baseUrl) return null;
       return `${baseUrl}/posts/${encodeURIComponent(postId)}`;
     },
 
-    resolveShareUrl(ctx, objectUri, postId) {
+    resolveShareUrl(this: ArticleSharePagesServiceThis, ctx: SharePageContext, objectUri: string, postId: string) {
       const requestOrigin = this.resolveRequestOrigin(ctx);
       const preferred = buildArticleShareUrl(requestOrigin || CONFIG.BASE_URL, objectUri);
       return (
@@ -105,7 +133,7 @@ module.exports = {
       );
     },
 
-    resolveRequestOrigin(ctx) {
+    resolveRequestOrigin(this: ArticleSharePagesServiceThis, ctx: SharePageContext) {
       const headers = ctx.meta?.$headers || {};
       const forwardedProto = this.readHeader(headers, 'x-forwarded-proto');
       const forwardedHost = this.readHeader(headers, 'x-forwarded-host');
@@ -121,7 +149,7 @@ module.exports = {
       }
     },
 
-    readHeader(headers, key) {
+    readHeader(headers: Headers | null | undefined, key: string) {
       if (!headers || typeof headers !== 'object') return null;
       const direct = headers[key] ?? headers[key.toLowerCase()] ?? headers[key.toUpperCase()];
       if (typeof direct === 'string' && direct.trim()) return direct.trim();
@@ -129,7 +157,7 @@ module.exports = {
       return null;
     },
 
-    async fetchArticle(ctx, objectUri) {
+    async fetchArticle(ctx: SharePageContext, objectUri: string) {
       try {
         const article = await ctx.call('ldp.resource.get', {
           resourceUri: objectUri,
@@ -142,7 +170,7 @@ module.exports = {
       }
     },
 
-    async fetchActor(ctx, actorUri) {
+    async fetchActor(ctx: SharePageContext, actorUri: string) {
       try {
         return await ctx.call('activitypub.actor.get', {
           actorUri,
@@ -154,3 +182,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default ArticleSharePagesService;

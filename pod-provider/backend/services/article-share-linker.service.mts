@@ -1,23 +1,44 @@
-'use strict';
-
-const { MIME_TYPES } = require('@semapps/mime-types');
-const CONFIG = require('../config/config');
-const { retryWithBackoff } = require('../utils/backoff.mts');
-const {
+import { createRequire } from 'node:module';
+import { MIME_TYPES } from '@semapps/mime-types';
+import { retryWithBackoff } from '../utils/backoff.mts';
+import {
   buildArticleShareUrl,
   hasArticleType,
   shouldBackfillArticleShareUrl,
   withPreferredArticleShareUrl
-} = require('../utils/article-share.mts');
+} from '../utils/article-share.mts';
 
-module.exports = {
+// config/config.js is still CommonJS.
+const require = createRequire(import.meta.url);
+const CONFIG = require('../config/config.js') as { BASE_URL: string };
+
+type JsonRecord = Record<string, unknown>;
+/** The fields of an error thrown by ldp.resource.put that the handler reads. */
+interface PutError {
+  code: number;
+  message?: string;
+}
+/** The parts of a Moleculer Context the event handler uses. */
+interface OutboxPostedContext {
+  params?: { activity?: JsonRecord | null };
+  meta?: { dataset?: unknown; podDataset?: unknown };
+  call: (action: string, params: Record<string, unknown>, opts: { meta: Record<string, unknown> }) => Promise<unknown>;
+}
+/** The parts of the service the event handler uses. */
+interface ArticleShareLinkerServiceThis {
+  logger: { warn: (message: string, details: Record<string, unknown>) => void };
+  extractArticleObject: (activity: JsonRecord | null | undefined) => JsonRecord | null;
+  extractObjectUri: (object: JsonRecord | null | undefined) => string | null;
+}
+
+export const ArticleShareLinkerService = {
   name: 'article-share-linker',
 
   dependencies: ['ldp.resource'],
 
   events: {
     'activitypub.outbox.posted': {
-      async handler(ctx) {
+      async handler(this: ArticleShareLinkerServiceThis, ctx: OutboxPostedContext) {
         const article = this.extractArticleObject(ctx.params?.activity);
         if (!article) return;
 
@@ -29,7 +50,7 @@ module.exports = {
         if (!shouldBackfillArticleShareUrl(article, objectUri, shareUrl)) return;
 
         const nextArticle = withPreferredArticleShareUrl(article, objectUri, shareUrl);
-        const meta = {
+        const meta: { webId: string; skipObjectsWatcher: boolean; dataset?: string } = {
           webId: 'system',
           skipObjectsWatcher: true
         };
@@ -58,14 +79,14 @@ module.exports = {
               maxRetries: 2,
               baseDelayMs: 100,
               maxDelayMs: 1000,
-              retryIf: error => error?.code === 429 || error?.code >= 500
+              retryIf: error => (error as PutError)?.code === 429 || (error as PutError)?.code >= 500
             }
           );
         } catch (error) {
           this.logger.warn('[article-share-linker] Failed to backfill article share URL', {
             objectUri,
             shareUrl,
-            error: error?.message
+            error: (error as PutError | undefined)?.message
           });
         }
       }
@@ -73,20 +94,23 @@ module.exports = {
   },
 
   methods: {
-    extractArticleObject(activity) {
+    extractArticleObject(activity: JsonRecord | null | undefined) {
       if (!activity || typeof activity !== 'object') return null;
       if (hasArticleType(activity)) return activity;
 
       const type = activity.type || activity['@type'];
       if (type !== 'Create' && type !== 'Update') return null;
       const object = activity.object;
-      return hasArticleType(object) ? object : null;
+      return hasArticleType(object) ? (object as JsonRecord) : null;
     },
 
-    extractObjectUri(object) {
+    extractObjectUri(object: JsonRecord | null | undefined) {
       if (!object || typeof object !== 'object') return null;
       const value = typeof object.id === 'string' ? object.id : object['@id'];
       return typeof value === 'string' && value.startsWith('http') ? value : null;
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default ArticleShareLinkerService;

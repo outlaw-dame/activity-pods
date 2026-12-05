@@ -1,9 +1,48 @@
-'use strict';
+import crypto from 'crypto';
+import Redis from 'ioredis';
+import moleculerWeb from 'moleculer-web';
+import moleculer from 'moleculer';
 
-const crypto = require('crypto');
-const Redis = require('ioredis');
-const { Errors: WebErrors } = require('moleculer-web');
-const { MoleculerError } = require('moleculer').Errors;
+/**
+ * moleculer-web's errors, as the route hook uses them. Its declarations give UnAuthorizedError two parameters;
+ * the hook passes a third, which the constructor ignores.
+ */
+interface WebErrorsUsed {
+  UnAuthorizedError: new (type: string, data: unknown, message: string) => Error;
+  ERR_INVALID_TOKEN: string;
+}
+/** The parameters of the publish action. */
+interface PublishParams {
+  topic?: unknown;
+  event?: unknown;
+  principal?: unknown;
+  occurredAt?: unknown;
+  payload?: unknown;
+  id?: unknown;
+}
+/** The parts of a Moleculer Context the action uses. */
+interface PublishContext {
+  params?: PublishParams;
+  meta: { $statusCode?: number; $responseHeaders?: Record<string, string> };
+}
+/** The parts of the HTTP request the route hook reads. */
+interface EmitterRequest {
+  headers: { authorization?: string; Authorization?: string };
+}
+/** The parts of the service the action and the lifecycle handlers use. */
+interface RealtimePrivateEmitterServiceThis {
+  settings: { auth: { bearerToken: string }; routePath: string; redisUrl: string; channel: string };
+  redis: Redis | null;
+  broker: { call: (action: string, params: Record<string, unknown>) => Promise<unknown> };
+  logger: {
+    info: (message: string) => void;
+    warn: (message: string) => void;
+    error: (message: string, detail: string) => void;
+  };
+}
+
+const { Errors: WebErrors } = moleculerWeb as unknown as { Errors: WebErrorsUsed };
+const { MoleculerError } = moleculer.Errors;
 
 const TOPIC_NOTIFICATIONS = 'notifications';
 const TOPIC_PERSONAL_FEED = 'feeds/personal';
@@ -13,13 +52,13 @@ const EVENT_FEED = 'feed';
 const TOPICS = new Set([TOPIC_NOTIFICATIONS, TOPIC_PERSONAL_FEED]);
 const EVENTS = new Set([EVENT_NOTIFICATION, EVENT_FEED]);
 
-function parseBearerToken(value) {
+function parseBearerToken(value: unknown) {
   if (!value || typeof value !== 'string') return null;
   const match = /^Bearer\s+(\S+)$/i.exec(value.trim());
   return match ? match[1] : null;
 }
 
-function safeTokenEquals(expected, provided) {
+function safeTokenEquals(expected: unknown, provided: unknown) {
   if (!expected || !provided) return false;
   const left = Buffer.from(String(expected), 'utf8');
   const right = Buffer.from(String(provided), 'utf8');
@@ -31,7 +70,7 @@ function safeTokenEquals(expected, provided) {
   return left.length === right.length && crypto.timingSafeEqual(leftPadded, rightPadded);
 }
 
-function normalizePrincipal(value) {
+function normalizePrincipal(value: unknown) {
   if (typeof value !== 'string') return null;
   const trimmed = value.trim();
   if (!trimmed || trimmed.length > 4096) return null;
@@ -47,14 +86,14 @@ function normalizePrincipal(value) {
   }
 }
 
-function normalizePayload(value) {
+function normalizePayload(value: unknown) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     throw new MoleculerError('payload must be a plain JSON object', 400, 'INVALID_PAYLOAD');
   }
   return value;
 }
 
-module.exports = {
+export const RealtimePrivateEmitterService = {
   name: 'realtime-private-emitter',
 
   dependencies: ['api'],
@@ -68,9 +107,9 @@ module.exports = {
     channel: process.env.FEP_3AB2_PRIVATE_REALTIME_CHANNEL || 'fep3ab2:private-events'
   },
 
-  async started() {
+  async started(this: RealtimePrivateEmitterServiceThis) {
     this.redis = new Redis(this.settings.redisUrl);
-    this.redis.on('error', error => {
+    this.redis.on('error', (error: Error) => {
       this.logger.error('[RealtimePrivateEmitter] Redis client error: %s', error.message);
     });
 
@@ -86,7 +125,7 @@ module.exports = {
         authorization: false,
         authentication: false,
         bodyParsers: { json: { strict: false, limit: '64kb' } },
-        onBeforeCall: (_ctx, _route, req) => {
+        onBeforeCall: (_ctx: unknown, _route: unknown, req: EmitterRequest) => {
           const token = parseBearerToken(req.headers.authorization || req.headers.Authorization);
           if (!safeTokenEquals(bearerToken, token)) {
             throw new WebErrors.UnAuthorizedError(WebErrors.ERR_INVALID_TOKEN, null, 'Unauthorized');
@@ -102,7 +141,7 @@ module.exports = {
     this.logger.info('[RealtimePrivateEmitter] Internal route registered under /api/internal/streaming/private-event');
   },
 
-  async stopped() {
+  async stopped(this: RealtimePrivateEmitterServiceThis) {
     if (this.redis) {
       try {
         await this.redis.quit();
@@ -114,7 +153,7 @@ module.exports = {
   },
 
   actions: {
-    async publish(ctx) {
+    async publish(this: RealtimePrivateEmitterServiceThis, ctx: PublishContext) {
       const topic = typeof ctx.params?.topic === 'string' ? ctx.params.topic.trim() : '';
       if (!TOPICS.has(topic)) {
         throw new MoleculerError(
@@ -143,7 +182,7 @@ module.exports = {
       const id =
         typeof ctx.params?.id === 'string' && ctx.params.id.trim() ? ctx.params.id.trim().slice(0, 512) : undefined;
 
-      await this.redis.publish(
+      await (this.redis as Redis).publish(
         this.settings.channel,
         JSON.stringify({
           topic,
@@ -172,3 +211,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default RealtimePrivateEmitterService;

@@ -41,7 +41,7 @@ const TRUSTED_STAGING_AUTHORIZATION_KEYS = Object.freeze([
 const PUBLIC_HOST_SUFFIX = '.up.railway.app';
 const PRIVATE_HOST_SUFFIX = '.railway.internal';
 const FORBIDDEN_HOSTS = Object.freeze(['plc.directory', 'bsky.social', 'bsky.app', 'bsky.network']);
- 
+
 // A hosted provider is NOT an administrator or claim issuer. These names
 // identify privileges that belong only in independently restricted workers.
 // Checking them once here prevents partial signup gates from opening before

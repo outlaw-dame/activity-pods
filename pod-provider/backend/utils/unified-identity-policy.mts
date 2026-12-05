@@ -32,7 +32,7 @@ function hasExplicitDisable(input: unknown): boolean {
     field(field(field(input, 'protocols'), kind), 'enabled') === false
   );
 }
-export function isCanonicalHttpsWebId(value: unknown): value is string {
+export function isCanonicalHttpsWebId(value: unknown): boolean {
   if (typeof value !== 'string') return false;
   try {
     const uri = new URL(value);

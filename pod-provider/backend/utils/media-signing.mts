@@ -50,7 +50,7 @@ export interface CapabilityVerifyOptions {
 
 export type CapabilityVerdict = { ok: true; exp: number } | { ok: false; reason: string };
 
-export const hasUsableSecret = (secret: unknown): secret is string => typeof secret === 'string' && secret.length >= MIN_SECRET_LENGTH;
+export const hasUsableSecret = (secret: unknown): boolean => typeof secret === 'string' && secret.length >= MIN_SECRET_LENGTH;
 
 function requireSecret(secret: unknown, name: string): asserts secret is string {
   if (!hasUsableSecret(secret)) {
@@ -124,7 +124,7 @@ export const verifyFileCapability = (
   const exp = Number(match[1]);
   if (exp <= nowSeconds) return { ok: false, reason: 'expired' };
   if (exp - nowSeconds > maxTtlSeconds) return { ok: false, reason: 'too-long' };
-  const expected = hmac(secret, `${CAPABILITY_CONTEXT}\n${exp}\n${resourceUri}`);
+  const expected = hmac(secret as string, `${CAPABILITY_CONTEXT}\n${exp}\n${resourceUri}`);
   return safeEqual(expected, match[2]) ? { ok: true, exp } : { ok: false, reason: 'bad-signature' };
 };
 

@@ -74,7 +74,7 @@ async function requireWitness(ctx: EpochContext,record: ConsentClaim,epoch: unkn
   }catch{invalid();}
   if(approved!==true)invalid();
 }
-export function validEpoch(value: unknown): value is string {
+export function validEpoch(value: unknown): boolean {
   return typeof value==='string'&&EPOCH.test(value)&&BigInt(value)<=MAX;
 }
 function claim(input: unknown): ConsentClaim {
@@ -100,7 +100,7 @@ export async function current(ctx: EpochContext,p: unknown): Promise<string | nu
   catch { invalid(); }
   if(!validEpoch(revision))invalid();
   await requireWitness(ctx,record,revision);
-  return revision;
+  return revision as string;
 }
 // Each minted refresh, rotated refresh and access-token introspection must
 // compare the EXACT originally authorized revision and grant/scope binding.

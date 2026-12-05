@@ -342,6 +342,9 @@ test('hosted helpers are admitted only for their separately signed role and serv
     refused(() => verify(signed));
   }
   refused(() => verifyHelper(sign(payload())));
+  for (const key of ['PAPER_HELPER_CONFIG_FILE', 'PAPER_HELPER_AUTHORIZATION_FILE']) {
+    refused(() => verify(sign(payload()), { env: env({ [key]: '/helper.json' }) }));
+  }
   refused(() => verifyHelper(sign(helperPayload()), 'provider'));
   const signed = sign(helperPayload());
   for (const changed of [

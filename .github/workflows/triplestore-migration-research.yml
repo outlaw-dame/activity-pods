@@ -511,3 +511,88 @@ jobs:
               --workers 2 --spreads 500,2000,5000 --out "/tmp/reopen-$n-$cfg.json" 2>&1 | grep -E '^\{"phase"|permission check' | cut -c1-400
           done
           for f in /tmp/reopen-*.json; do echo "::group::$f"; cat "$f"; echo '::endgroup::'; done
+
+  rocks-same-runner:
+    # Patch 0003 (RocksDB settings for many small stores, PR #371) against the published image's source without it, on
+    # ONE runner, alternating, each with fresh data. store: 2,000 Pods written through SPARQL updates, all open, then a
+    # third open; memory per open Pod, disk per Pod, write and read throughput. backend: 10,000 Pods through the backend,
+    # 600 open, 2 backend processes.
+    name: RocksDB settings, ${{ matrix.part }}, same runner
+    if: github.event_name == 'workflow_dispatch' && contains(github.event.inputs.only, 'samerocks')
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [store, backend]
+    env:
+      STORE_PASSWORD: bench-local-only-${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: yarn
+          cache-dependency-path: pod-provider/backend/yarn.lock
+      - name: Build both images (with and without patch 0003) from PR #371's pod-provider/oxigraph
+        run: |
+          set -euo pipefail
+          git fetch -q --depth 1 origin claude/project-thread-t82x2k-rocksdb-scale
+          mkdir -p /tmp/with && git --work-tree=/tmp/with checkout FETCH_HEAD -- pod-provider/oxigraph && git reset -q -- pod-provider/oxigraph
+          cp -r /tmp/with/pod-provider/oxigraph /tmp/without-oxigraph
+          rm /tmp/without-oxigraph/patches/0003-many-small-stores.patch
+          ls /tmp/with/pod-provider/oxigraph/patches /tmp/without-oxigraph/patches
+          /tmp/with/pod-provider/oxigraph/prepare-source.sh /tmp/src-with
+          /tmp/without-oxigraph/prepare-source.sh /tmp/src-without
+          docker build -q -t oxi:with /tmp/src-with
+          docker build -q -t oxi:without /tmp/src-without
+      - name: Store benchmark, alternating
+        if: matrix.part == 'store'
+        run: |
+          set -euo pipefail
+          b=pod-provider/scripts/triplestore-migration/many-stores-bench.mjs
+          node $b --image oxi:without --label 'without 0003' --pods 2000 --out /tmp/r1.json
+          node $b --image oxi:with --label 'with 0003' --pods 2000 --out /tmp/r2.json
+          node $b --image oxi:with --label 'with 0003 + 256 MB write buffer manager' --pods 2000 --env WRITE_BUFFER_MANAGER_SIZE=268435456 --out /tmp/r3.json
+          node $b --image oxi:without --label 'without 0003' --pods 2000 --out /tmp/r4.json
+          node $b --image oxi:with --label 'with 0003' --pods 2000 --out /tmp/r5.json
+          node $b --image oxi:with --label 'with 0003 + full bloom filters' --pods 2000 --env ROCKSDB_BLOOM_BITS=10 --out /tmp/r6.json
+          echo '### Store benchmark, 2,000 Pods, one runner' >> "$GITHUB_STEP_SUMMARY"
+          for f in /tmp/r*.json; do cat "$f" >> "$GITHUB_STEP_SUMMARY"; echo >> "$GITHUB_STEP_SUMMARY"; done
+      - name: Install backend dependencies (as backend.yml does)
+        if: matrix.part == 'backend'
+        working-directory: pod-provider/backend
+        env:
+          SHARP_FORCE_GLOBAL_LIBVIPS: '1'
+          npm_config_build_from_source: 'true'
+        run: |
+          set -euo pipefail
+          git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+          sed -i 's#ssh://git@github.com/#https://github.com/#g; s#git+ssh://git@github.com/#git+https://github.com/#g; s#git@github.com:#https://github.com/#g' yarn.lock
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libvips-dev pkg-config build-essential python3
+          for attempt in 1 2 3; do
+            yarn install && exit 0
+            [ "$attempt" -eq 3 ] && exit 1
+            sleep $(( 7 * attempt * attempt ))
+          done
+      - name: Backend benchmark, alternating
+        if: matrix.part == 'backend'
+        working-directory: pod-provider/backend
+        run: |
+          set -uo pipefail
+          for cfg in without with without with; do
+            docker rm -f store kv >/dev/null 2>&1 || true
+            sudo rm -rf /tmp/store-data && mkdir -p /tmp/store-data
+            docker run -d --name kv -p 127.0.0.1:6379:6379 redis:8.2.11-alpine redis-server --appendonly yes --appendfsync everysec --maxmemory-policy noeviction >/dev/null
+            docker run -d --name store --memory 4g --memory-swap 4g --cpus 2 --ulimit nofile=1048576:1048576 \
+              -e ADMIN_PASSWORD="$STORE_PASSWORD" -e MAX_OPEN_DATASETS=600 -v /tmp/store-data:/data -p 127.0.0.1:3030:3030 "oxi:$cfg" >/dev/null
+            for i in $(seq 1 90); do curl -fs 'http://127.0.0.1:3030/$/ping' >/dev/null && break; sleep 2; done
+            n=$(find /tmp -maxdepth 1 -name 'rocks-*.json' | wc -l)
+            echo "== $cfg"
+            node scripts/triplestore-backend-bench.js --kind oxigraph --url http://127.0.0.1:3030/ --password "$STORE_PASSWORD" \
+              --redis redis://127.0.0.1:6379/0 --pods 10000 --resources 100 --container store --data-dir /tmp/store-data \
+              --workers 2 --spreads 500,2000,5000 --out "/tmp/rocks-$n-$cfg.json" 2>&1 | grep -E '^\{"phase"|permission check' | cut -c1-400
+          done
+          for f in /tmp/rocks-*.json; do echo "::group::$f"; cat "$f"; echo '::endgroup::'; done

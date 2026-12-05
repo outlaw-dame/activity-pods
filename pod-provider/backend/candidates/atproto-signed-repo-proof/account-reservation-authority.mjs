@@ -1,5 +1,5 @@
 /**
- * TEST-ONLY PostgreSQL lifecycle reservation proof for ActivityPods NEW accounts.
+ * NONACTIVATED PostgreSQL lifecycle reservation proof for ActivityPods NEW accounts.
  * The issuer and the provider are NOT allowed to infer identity from a client
  * claim. ActivityPods remains the only WebID/AP/DID/PDS identity owner.
  *
@@ -145,7 +145,7 @@ function makeReservationAuthority({workerPool, issuerPool, admit, providerOrigin
       assertPool(issuerPool);
       if (!USERNAME.test(dataset) || expectedWebId !== ownerForScope(dataset)) deny();
       const result = await issuerPool.query(
-        'SELECT paper_account_reservation_proof.dataset_claim_lease($1,$2,$3,$4,$5,$6) AS lease_expires_at',
+        'SELECT ' + operation('dataset_claim_lease') + '($1,$2,$3,$4,$5,$6) AS lease_expires_at',
         [providerScope, fence.appClientId, fence.reservationId,
           fence.fenceToken, dataset, expectedWebId]
       );
@@ -163,7 +163,7 @@ function makeReservationAuthority({workerPool, issuerPool, admit, providerOrigin
       assertPool(issuerPool);
       if (!USERNAME.test(dataset) || expectedWebId !== ownerForScope(dataset)) deny();
       const result = await issuerPool.query(
-        'SELECT paper_account_reservation_proof.dataset_binding_is_live($1,$2,$3,$4,$5,$6) AS admitted',
+        'SELECT ' + operation('dataset_binding_is_live') + '($1,$2,$3,$4,$5,$6) AS admitted',
         [providerScope, fence.appClientId, fence.reservationId,
           fence.fenceToken, dataset, expectedWebId]
       );
@@ -193,7 +193,8 @@ export async function assertRestrictedAccountProofLogin(pool, kind) {
 async function assertReservationSqlPrivileges(pool, kind) {
   assertPool(pool);
   const expectedRole = kind === 'worker' ? 'paper_account_proof_worker' :
-    kind === 'precompletion' ? 'paper_account_precompletion_worker' : 'paper_account_proof_issuer';
+    kind === 'precompletion' ? 'paper_account_precompletion_worker' :
+    kind === 'hosted-issuer' ? 'paper_account_hosted_issuer' : 'paper_account_proof_issuer';
   const result = await pool.query(`
     SELECT current_user AS role_name,
       current_setting('server_version_num')::int AS version,
@@ -283,8 +284,8 @@ async function assertHostedConnection(client, config, kind) {
     'hosted_start_side_effects(text,text,bytea,uuid,uuid)',
     'hosted_claim_signup_once(text,text,bytea,bytea,uuid,text,text)'
   ] : [
-    'dataset_binding_is_live(text,text,uuid,uuid,text,text)',
-    'dataset_claim_lease(text,text,uuid,uuid,text,text)'
+    'hosted_dataset_binding_is_live(text,text,uuid,uuid,text,text)',
+    'hosted_dataset_claim_lease(text,text,uuid,uuid,text,text)'
   ];
   const result = await client.query(`
     SELECT current_user::text AS login, session_user::text AS session_login,
@@ -303,20 +304,34 @@ async function assertHostedConnection(client, config, kind) {
          AND has_function_privilege(current_user,p.oid,'EXECUTE WITH GRANT OPTION')) AS delegate_execute,
       EXISTS (SELECT 1 FROM pg_catalog.pg_class c
        JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
-       WHERE n.nspname='paper_account_reservation_proof' AND c.relkind IN ('r','p','v','m','f')
+       WHERE n.nspname NOT IN ('pg_catalog','information_schema')
+         AND n.nspname NOT LIKE 'pg_toast%' AND n.nspname NOT LIKE 'pg_temp_%'
+         AND c.relkind IN ('r','p','v','m','f')
          AND (has_table_privilege(current_user,c.oid,
            'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN')
          OR has_any_column_privilege(current_user,c.oid,'SELECT,INSERT,UPDATE,REFERENCES'))) AS table_access,
-      to_regclass('paper_account_reservation_proof.hosted_coordinator_scopes') IS NOT NULL AS scope_installed,
+      EXISTS (SELECT 1 FROM pg_catalog.pg_namespace n
+       WHERE n.nspname NOT IN ('pg_catalog','information_schema')
+         AND n.nspname NOT LIKE 'pg_toast%' AND n.nspname NOT LIKE 'pg_temp_%'
+         AND has_schema_privilege(current_user,n.oid,'CREATE')) AS schema_create_any,
+      has_database_privilege(current_user,current_database(),'CREATE') AS database_create,
+      EXISTS (SELECT 1 FROM pg_catalog.pg_proc p
+       JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace
+       WHERE n.nspname NOT IN ('paper_account_reservation_proof','pg_catalog','information_schema')
+         AND n.nspname NOT LIKE 'pg_toast%' AND n.nspname NOT LIKE 'pg_temp_%'
+         AND has_schema_privilege(current_user,n.oid,'USAGE')
+         AND has_function_privilege(current_user,p.oid,'EXECUTE')) AS other_functions,
+      to_regclass('paper_account_reservation_proof.hosted_reservation_scopes') IS NOT NULL AS scope_installed,
       (SELECT count(*)::int FROM pg_catalog.pg_auth_members m
        JOIN pg_catalog.pg_roles r ON r.oid=m.roleid
-       WHERE r.rolname='paper_account_proof_worker') AS fixture_members
+       WHERE r.rolname IN ('paper_account_proof_worker','paper_account_proof_issuer')) AS fixture_members
   `, [approved]);
   const row = result.rows[0];
   if (result.rowCount !== 1 || row.login !== config.postgres.user ||
       row.session_login !== config.postgres.user || row.database !== config.postgres.database ||
       row.tls !== true || row.executable !== approved.length || row.expected !== approved.length ||
       row.delegate_execute !== false || row.table_access !== false || row.scope_installed !== true ||
+      row.schema_create_any !== false || row.database_create !== false || row.other_functions !== false ||
       row.fixture_members !== 0) unsafePrivileges();
 }
 
@@ -330,7 +345,7 @@ function hostedUnavailable() {
 // registers HTTP routes, completes an account, or accepts arbitrary SQL.
 async function openHostedReservation(role) {
   const config = helperConfig.loadHostedHelperConfig(role);
-  const kind = role === 'coordinator' ? 'precompletion' : 'issuer';
+  const kind = role === 'coordinator' ? 'precompletion' : 'hosted-issuer';
   const pool = new Pool(config.postgres);
   pool.on('error', () => {}); // Never log a connection string or credentials.
   let closed = false;

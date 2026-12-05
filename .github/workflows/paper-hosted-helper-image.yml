@@ -1,0 +1,44 @@
+name: Hosted isolated helper image candidate
+on:
+  pull_request:
+    paths:
+      - 'pod-provider/docker/hosted-helper.dockerfile'
+      - 'pod-provider/docker/hosted-helper.dockerfile.dockerignore'
+      - 'pod-provider/backend/scripts/paper-hosted-image-dependencies.cjs'
+      - 'pod-provider/backend/scripts/paper-hosted-image-proof.py'
+      - 'pod-provider/backend/scripts/paper-hosted-railway-launch*.py'
+      - 'pod-provider/backend/package-lock.json'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/package*.json'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-*.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/account-reservation-*.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-claim-codec.mjs'
+      - 'pod-provider/backend/utils/paper-*.js'
+      - 'pod-provider/backend/services/utils/atproto-account-coordinator-client.js'
+      - 'pod-provider/backend/services/utils/atproto-dataset-admin-delegation.js'
+      - 'pod-provider/backend/services/utils/disposable-provider-identity.js'
+      - '.github/workflows/paper-hosted-helper-image.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: paper-hosted-helper-image-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Resolve official Node 22 Alpine digest and build candidate
+        run: |
+          set -euo pipefail
+          docker pull node:22-alpine
+          base="$(docker image inspect node:22-alpine --format '{{index .RepoDigests 0}}')"
+          printf '%s\n' "$base" | grep -Eq '^(docker.io/library/)?node@sha256:[a-f0-9]{64}$'
+          printf 'Resolved candidate base: %s\n' "$base"
+          docker build --build-arg NODE_IMAGE="$base" -f pod-provider/docker/hosted-helper.dockerfile -t paper-helper:ci pod-provider
+          docker image inspect paper-helper:ci --format 'Candidate image ID={{.Id}} bytes={{.Size}} user={{.Config.User}}'
+      - name: Real container isolation and fail-closed bootstrap
+        run: python3 -I -S pod-provider/backend/scripts/paper-hosted-image-proof.py

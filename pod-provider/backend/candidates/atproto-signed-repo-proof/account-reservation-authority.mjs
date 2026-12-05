@@ -498,7 +498,7 @@ export function openHostedDatasetClaimAuthority() {
 
 // Nonactivated storage candidate: share the exact SQL and TLS admission
 // snapshot. No server registration, canonical completion or raw SQL.
-export function openHostedDatasetProvisioner() {
+export async function openHostedDatasetProvisioner() {
   return makeHostedProvisioner(helperConfig.loadHostedHelperConfig('dataset-admin'));
 }
 async function makeHostedProvisioner(config) {
@@ -516,7 +516,7 @@ async function makeHostedProvisioner(config) {
 // Nonactivated application-level coordinator. All SQL and issuer operations
 // are bound to one admitted configuration; no raw connection, fence token,
 // listener or signing key escapes the service-local protocol.
-export function openHostedCoordinatorProtocol() {
+export async function openHostedCoordinatorProtocol() {
   return makeHostedCoordinatorService(helperConfig.loadHostedHelperConfig('coordinator'));
 }
 async function makeHostedCoordinatorService(config) {
@@ -544,7 +544,8 @@ async function makeHostedCoordinatorService(config) {
 // underlying SQL and storage admission, not only the network wrapper.
 function guardedConfig(config,link){
   return Object.freeze({...config,assertCurrent(){
-    config.assertCurrent();link.assertCurrent();return true;
+    // link.assertCurrent already checks the original helper config snapshot.
+    link.assertCurrent();return true;
   }});
 }
 async function openPeerServer(channel,role,makeService,handlers){

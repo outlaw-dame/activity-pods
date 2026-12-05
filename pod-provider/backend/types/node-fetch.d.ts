@@ -1,5 +1,6 @@
 // node-fetch 2 ships without type declarations, and @types/node-fetch is not a
 // backend dependency. The parts the backend's TypeScript uses are declared here.
+// Nothing checks these against the package, so update them when the package changes.
 declare module 'node-fetch' {
   import type { Agent as HttpAgent } from 'node:http';
   import type { Agent as HttpsAgent } from 'node:https';

@@ -1,13 +1,13 @@
 const HASHTAG_HASH_RE = /^[#＃]/u;
-const HASHTAG_SCAN_RE = /[#＃]([\p{L}\p{M}\p{N}\p{Pc}·・‌]+)/gu;
+const HASHTAG_SCAN_RE = /[#＃]([\p{L}\p{M}\p{N}\p{Pc}\u00B7\u30FB\u200C]+)/gu;
 const HASHTAG_STRIP_URL_RE = /\bhttps?:\/\/[^\s<>'"]+/giu;
-const HASHTAG_SEPARATOR_TRAILING_RE = /[·・‌]+$/gu;
+const HASHTAG_SEPARATOR_TRAILING_RE = /[\u00B7\u30FB\u200C]+$/gu;
 const HASHTAG_INVALID_EDGE_RE = /^[^\p{L}\p{N}]|[^\p{L}\p{M}\p{N}\p{Pc}]$/u;
-const HASHTAG_ALLOWED_BODY_RE = /^[\p{L}\p{M}\p{N}\p{Pc}·・‌]+$/u;
+const HASHTAG_ALLOWED_BODY_RE = /^[\p{L}\p{M}\p{N}\p{Pc}\u00B7\u30FB\u200C]+$/u;
 const HASHTAG_REQUIRES_LETTER_RE = /[\p{L}\p{M}]/u;
 
 const PUBLIC_HASHTAG_TYPE = 'Hashtag';
-const HASHTAG_LINK_SCAN_RE = /(^|[^\p{L}\p{M}\p{N}\p{Pc}·・‌&;/])[#＃]([\p{L}\p{M}\p{N}\p{Pc}·・‌]+)/gu;
+const HASHTAG_LINK_SCAN_RE = /(^|[^\p{L}\p{M}\p{N}\p{Pc}\u00B7\u30FB\u200C&;/])[#＃]([\p{L}\p{M}\p{N}\p{Pc}\u00B7\u30FB\u200C]+)/gu;
 
 type JsonRecord = Record<string, unknown>;
 

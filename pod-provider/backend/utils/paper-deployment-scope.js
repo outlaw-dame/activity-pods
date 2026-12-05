@@ -11,14 +11,15 @@
  * named in the signed staging authorization. Nothing else is configurable:
  * no environment variable can move a dependency.
  *
- * The coordinator, issuer and dataset-admin helpers keep their loopback
- * ports (3042, 3043, 3045) in both modes, because in hosted staging they run
- * in the same container as the provider.
+ * Loopback helper ports are fixture-only. Real hosted helpers require
+ * separate role-specific admission and authenticated private transport.
+ * This module does not authorize or start those helpers.
  *
  * Production without a verified authorization has no scope at all.
  */
 
-const { hostedStagingAuthorization } = require('./paper-release-mode');
+const { hostedStagingAuthorization, readOwnerOnlyFile } = require('./paper-release-mode');
+const { pinnedPostgresTls } = require('./paper-postgres-tls');
 
 const FIXTURE_SCOPE = Object.freeze({
   mode: 'test-disposable',
@@ -43,9 +44,8 @@ function deploymentScope(env = process.env) {
       providerOrigin: authorization.origins.provider,
       fusekiOrigin: authorization.fuseki,
       plcOrigin: authorization.origins.plc,
-      // Railway's standard PostgreSQL image serves TLS with a certificate it
-      // generates itself, so the client requires encryption; peer identity
-      // comes from Railway's private network and the restricted login roles.
+      // A signed origin does not itself authenticate a database peer.
+      // postgresTls separately requires a signed CA pin and matching PEM.
       postgres: Object.freeze({
         host: authorization.postgres.host, port: '5432',
         database: authorization.postgres.database, tls: true
@@ -69,7 +69,17 @@ function isScopedPostgresUrl(value, login, env = process.env) {
 
 /** node-postgres `ssl` option for the current scope. */
 function postgresTls(env = process.env) {
-  return deploymentScope(env).postgres.tls ? { rejectUnauthorized: false } : false;
+  try {
+    const authorization = hostedStagingAuthorization({ env });
+    if (!authorization) {
+      if (env.NODE_ENV === 'test') return false;
+      return refuse();
+    }
+    // A legacy V1 staging document cannot establish database peer identity.
+    if (!authorization.postgresCaSha256) return refuse();
+    return pinnedPostgresTls(readOwnerOnlyFile(env.PAPER_PROVIDER_POSTGRES_CA_FILE),
+      authorization.postgresCaSha256);
+  } catch { return refuse(); }
 }
 
 module.exports = { FIXTURE_SCOPE, deploymentScope, isScopedPostgresUrl, postgresTls };

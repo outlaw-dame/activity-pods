@@ -59,10 +59,10 @@ const fakeStore = () => {
 
 const logger = { info: jest.fn(), warn: jest.fn(), debug: jest.fn() };
 
-const setup = ({ primaryData = {}, readSample = 0, primaryQuery } = {}) => {
+const setup = ({ primaryData = {}, readSample = 0, primaryQuery, sameStore = false } = {}) => {
   const mirrorStore = fakeStore();
   const primary = {
-    exists: async d => d in primaryData,
+    exists: async d => sameStore || d in primaryData,
     dump: async d => primaryData[d],
     list: async () => Object.keys(primaryData),
     query: primaryQuery || (async () => JSON.stringify({ head: { vars: ['s'] }, results: { bindings: [] } }))
@@ -187,7 +187,7 @@ describe('the mirror', () => {
     await mirror.write('bob', 'INSERT DATA { <a> <b> "1" }', 'application/sparql-update', async () => ok);
     expect(mirrorStore.updates).toEqual([]);
     expect(mirror.status().byState).toEqual({ pending: 1 });
-    expect(await mirror.copyAll()).toEqual({ listed: 1, copied: 1, failed: 0, gone: 0 });
+    expect(await mirror.copyAll()).toEqual({ listed: 1, copied: 1, failed: 0, gone: 0, orphansRemoved: 0 });
     expect(mirrorStore.datasets.get('bob')).toContain('_:b <http://x/v> "1" <http://semapps.org/webacl>');
     expect(mirror.status().byState).toEqual({ synced: 1 });
     // A restart of a mirror in sync loads nothing
@@ -257,10 +257,33 @@ describe('the mirror', () => {
     expect(mirrorStore.datasets.has('gina')).toBe(false);
   });
 
+  test('refuses to mirror to the primary store under another name', async () => {
+    const { mirror, mirrorStore } = setup({ sameStore: true });
+    await expect(mirror.copyAll()).rejects.toThrow(/leads to the primary store/);
+    await mirror.created('ines');
+    expect(mirror.status().byState).toEqual({ recopy: 1 });
+    await mirror.write('ines', 'INSERT DATA { <a> <b> "1" }', undefined, async () => ({ ok: true }));
+    await mirror.settle('ines');
+    expect(mirrorStore.updates).toEqual([]);
+    // The probe dataset is gone again
+    expect([...mirrorStore.datasets.keys()].filter(d => d.startsWith('mirror-probe-'))).toEqual([]);
+  });
+
+  test('removes a Pod from the mirror that the primary no longer has', async () => {
+    const { mirror, mirrorStore } = setup({ primaryData: { kept: '' } });
+    mirrorStore.datasets.set('gone', '<http://x/a> <http://x/p> "1" .\n');
+    expect(await mirror.copyAll()).toMatchObject({ orphansRemoved: 1, copied: 1 });
+    expect([...mirrorStore.datasets.keys()]).toEqual(['kept']);
+  });
+
   test('copies again at the next sweep once a mirror that was down answers, without backing off', async () => {
     const { mirror, mirrorStore } = setup({ primaryData: { hana: '<http://x/a> <http://x/p> "1" .\n' } });
+    expect(await mirror.copyAll()).toMatchObject({ copied: 1 });
+    // The mirror goes down; a mirrored write fails and the Pod is due for a new copy, which fails too
     mirrorStore.down = true;
-    expect(await mirror.copyAll()).toMatchObject({ copied: 0, failed: 1 });
+    await mirror.write('hana', 'INSERT DATA { <a> <b> "2" }', undefined, async () => ({ ok: true }));
+    await mirror.settle('hana');
+    expect(await mirror.copy('hana')).toMatchObject({ result: 'failed' });
     mirrorStore.down = false;
     // The sweep only copies Pods whose retry time has come
     expect(await mirror.sweep()).toMatchObject({ copied: 1, failed: 0 });

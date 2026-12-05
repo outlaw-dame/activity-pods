@@ -16,6 +16,7 @@
 // Off unless settings.mirror.url is set (SEMAPPS_TRIPLESTORE_MIRROR_URL). It never changes what the primary store
 // returns: a mirror failure is logged, counted and repaired, never thrown to the caller.
 
+const { randomBytes } = require('node:crypto');
 const {
   createStoreClient,
   createKeyedLock,
@@ -76,6 +77,33 @@ const createMirror = ({ settings, primary, logger }) => {
   };
   let readChecks = 0;
   let sweeping = null;
+
+  // The mirror must be another store than the primary: mirrored writes applied twice to one store would duplicate
+  // blank nodes. A URL check can't see two names for one store, so a probe dataset made on the mirror must not show
+  // on the primary. Checked once, before any Pod is put in sync; a store that did not answer is checked again later.
+  let distinct = null;
+  const checkDistinct = async () => {
+    if (distinct === null) {
+      distinct = (async () => {
+        const probe = `mirror-probe-${randomBytes(6).toString('hex')}`;
+        await store.create(probe);
+        try {
+          return !(await primary.exists(probe));
+        } finally {
+          await store.delete(probe);
+        }
+      })().then(
+        same => same,
+        error => {
+          distinct = null;
+          throw error;
+        }
+      );
+    }
+    if (!(await distinct)) {
+      throw new Error('the mirror URL leads to the primary store: nothing is mirrored');
+    }
+  };
 
   const bump = dataset => versions.set(dataset, (versions.get(dataset) || 0) + 1);
   const setState = (dataset, state) => {
@@ -175,6 +203,7 @@ const createMirror = ({ settings, primary, logger }) => {
     lock.run(dataset, async () => {
       const started = Date.now();
       try {
+        await checkDistinct();
         if (!(await primary.exists(dataset))) {
           // Deleted since it was listed
           await store.delete(dataset);
@@ -234,8 +263,26 @@ const createMirror = ({ settings, primary, logger }) => {
   };
 
   // Copies every Pod not in sync (all of them with force), with a few at a time
+  // A dataset on the mirror that the primary no longer has: a Pod deleted while the mirror was unreachable. The
+  // mirror is listed first, so a Pod created meanwhile is on the primary's list (it reaches the mirror after the
+  // primary), and the Pod is checked again under its lock before it goes.
+  const removeOrphan = dataset =>
+    lock.run(dataset, async () => {
+      if (await primary.exists(dataset)) return false;
+      await store.delete(dataset);
+      states.delete(dataset);
+      retry.delete(dataset);
+      logger.info(`triplestore mirror orphan removed ${JSON.stringify({ dataset })}`);
+      return true;
+    });
+
   const copyAll = async ({ force = false, due = false } = {}) => {
+    await checkDistinct();
+    const onMirror = await store.list();
     const listed = await primary.list();
+    const known = new Set(listed);
+    const orphans = onMirror.filter(dataset => !known.has(dataset) && !dataset.startsWith('mirror-probe-'));
+    const removed = (await runPool(orphans, options.copyConcurrency, removeOrphan)).filter(Boolean).length;
     for (const dataset of listed) if (!states.has(dataset)) setState(dataset, PENDING);
     const now = Date.now();
     const todo = listed.filter(
@@ -247,7 +294,8 @@ const createMirror = ({ settings, primary, logger }) => {
       listed: listed.length,
       copied: results.filter(r => r.result === 'synced').length,
       failed: results.filter(r => r.result === 'failed').length,
-      gone: results.filter(r => r.result === 'gone').length
+      gone: results.filter(r => r.result === 'gone').length,
+      orphansRemoved: removed
     };
   };
 
@@ -268,6 +316,7 @@ const createMirror = ({ settings, primary, logger }) => {
   const created = dataset =>
     lock.run(dataset, async () => {
       try {
+        await checkDistinct();
         await store.ensure(dataset);
         await store.replace(dataset, '');
         setState(dataset, SYNCED);

@@ -22,3 +22,7 @@ is deployed.
 
 To upgrade upstream: change the commit in `source.env`, rebase the patches on it and let CI run the smoke test and the
 backend proofs (`.github/workflows/triplestore-both-stores.yml`) on the result.
+
+`pod-provider/docker-compose.yml` has an `oxigraph` service for it, opt-in with `--profile oxigraph`, on
+`127.0.0.1:3031`, pinned by digest, sharing Fuseki's admin password. After a new image is published, update the digest
+there from the workflow's job summary.

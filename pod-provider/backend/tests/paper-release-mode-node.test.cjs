@@ -536,7 +536,7 @@ test('isolated helper config pins database TLS and claim keys, rejects scope dri
       coordinator: { ...base('paper_account_hosted_coordinator_login'), providerMacKey: mac(),
         issuerMacKey: mac(), claimIssuerPublicKeyPem: publicPem },
       issuer: { ...base('paper_account_hosted_issuer_login'), issuerMacKey: mac(), claimSigningPrivateKeyPem: privatePem },
-      'dataset-admin': { ...base('paper_dataset_admin_login'), claimIssuerPublicKeyPem: publicPem,
+      'dataset-admin': { ...base('paper_dataset_hosted_admin_login'), claimIssuerPublicKeyPem: publicPem,
         fusekiAdminUsername: 'staging-provisioner', fusekiAdminPassword: mac(), podDataPassword: mac() }
     };
     for (const role of Object.keys(configs)) {

@@ -1,0 +1,6 @@
+**
+!docker/
+!docker/fuseki/
+!docker/fuseki/hosted-rehearsal-entrypoint.sh
+!fuseki/
+!fuseki/jetty-small-output-buffer.xml

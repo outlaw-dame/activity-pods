@@ -502,16 +502,21 @@ export function openHostedDatasetClaimIssuer() {
 // Actual listener remains opt-in through a role-specific V2 signed transport
 // authorization. SQL and transport share one admitted credential snapshot.
 export async function openHostedDatasetClaimIssuerServer() {
-  const config = helperConfig.loadHostedHelperConfig('issuer');
+  const base = helperConfig.loadHostedHelperConfig('issuer');
+  let stopping=false;
+  const config=Object.freeze({...base,assertCurrent(){if(stopping)deny();return base.assertCurrent();}});
   const transport = transportLoader.loadHostedHelperTransport(config);
   const authority = await openHostedReservation('issuer', true, config);
   let listener;
   try {
     listener = await listenHostedIssuer(transport, authority);
     config.assertCurrent();
-    return Object.freeze({ async close() {
-      try { await listener.close(); } finally { await authority.close(); }
-    } });
+    let closing;
+    return Object.freeze({assertCurrent(){config.assertCurrent();return listener.assertCurrent();},close() {
+      stopping=true;
+      if(!closing)closing=(async()=>{try{await listener.close();}finally{await authority.close();}})();
+      return closing;
+    }});
   } catch (error) {
     try { await listener?.close(); } finally { await authority.close(); }
     throw error;
@@ -526,7 +531,8 @@ export function openHostedDatasetClaimAuthority() {
 // Nonactivated storage candidate: share the exact SQL and TLS admission
 // snapshot. No server registration, canonical completion or raw SQL.
 export async function openHostedDatasetProvisioner() {
-  return makeHostedProvisioner(helperConfig.loadHostedHelperConfig('dataset-admin'));
+  const {provision,close}=await makeHostedProvisioner(helperConfig.loadHostedHelperConfig('dataset-admin'));
+  return Object.freeze({provision,close});
 }
 async function makeHostedProvisioner(config) {
   const transport = transportLoader.loadHostedFusekiTransport(config);
@@ -535,8 +541,9 @@ async function makeHostedProvisioner(config) {
   const authority = await openHostedReservation('dataset-admin', false, config);
   try {
     config.assertCurrent();
-    return makeHostedDatasetProvisioner({ config, authority, template,
+    const service=makeHostedDatasetProvisioner({ config, authority, template,
       request: makeHostedFusekiRequest({config,transport}), closeAuthority: authority.close });
+    return Object.freeze({...service,assertCurrent(){config.assertCurrent();transport.assertCurrent();return true;}});
   } catch (error) { await authority.close(); throw error; }
 }
 
@@ -544,7 +551,8 @@ async function makeHostedProvisioner(config) {
 // are bound to one admitted configuration; no raw connection, fence token,
 // listener or signing key escapes the service-local protocol.
 export async function openHostedCoordinatorProtocol() {
-  return makeHostedCoordinatorService(helperConfig.loadHostedHelperConfig('coordinator'));
+  const {reserve,consume,close}=await makeHostedCoordinatorService(helperConfig.loadHostedHelperConfig('coordinator'));
+  return Object.freeze({reserve,consume,close});
 }
 async function makeHostedCoordinatorService(config) {
   const transport=transportLoader.loadHostedHelperTransport(config);
@@ -560,7 +568,7 @@ async function makeHostedCoordinatorService(config) {
     const protocol=makeHostedCoordinatorProtocol({secret:config.credentials.providerMacKey,
       publicKey:config.credentials.claimIssuerPublicKey,providerOrigin:config.authorization.origins.provider,
       authority,issue:(fence,dataset)=>issuer.issue(fence,dataset),admit});
-    return Object.freeze({...protocol,async close(){
+    return Object.freeze({...protocol,assertCurrent(){admit();return true;},async close(){
       if(closed)return;closed=true;
       try{issuer.close();}finally{await authority.close();}
     }});
@@ -569,21 +577,24 @@ async function makeHostedCoordinatorService(config) {
 
 // Service-local listener factories. Link withdrawal must also reach the
 // underlying SQL and storage admission, not only the network wrapper.
-function guardedConfig(config,link){
+function guardedConfig(config,link,assertRunning){
   return Object.freeze({...config,assertCurrent(){
     // link.assertCurrent already checks the original helper config snapshot.
-    link.assertCurrent();return true;
+    assertRunning();link.assertCurrent();return true;
   }});
 }
 async function openPeerServer(channel,role,makeService,handlers){
   const base=helperConfig.loadHostedHelperConfig(role);
   const link=peerChannel.loadHostedPeerChannel(channel,role,{config:base});
-  const service=await makeService(guardedConfig(base,link));
+  let stopping=false;
+  const assertRunning=()=>{if(stopping)deny();};
+  const service=await makeService(guardedConfig(base,link,assertRunning));
   let listener,closing;
   try{
     listener=await listenHostedPeer(channel,link.transport,handlers(service,link));
     link.assertCurrent();
-    return Object.freeze({close(){
+    return Object.freeze({assertCurrent(){assertRunning();service.assertCurrent();return listener.assertCurrent();},close(){
+      stopping=true;
       if(!closing)closing=(async()=>{try{await listener.close();}finally{await service.close();}})();
       return closing;
     }});

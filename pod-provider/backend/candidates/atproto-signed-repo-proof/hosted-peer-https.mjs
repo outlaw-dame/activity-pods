@@ -124,7 +124,10 @@ export async function listenHostedPeer(channel,transport,handlers) {
   // A later server error is operational failure, not a credential-bearing log.
   server.on('error',()=>{server.closeAllConnections(); server.close();});
   let closing;
-  return Object.freeze({ close() {
+  return Object.freeze({ assertCurrent(){
+    if(closing||!server.listening)throw unavailable();
+    transport.assertCurrent();return true;
+  }, close() {
     if (!closing) closing = new Promise((resolve,reject)=>{
       server.closeAllConnections();
       server.close(error=>error && error.code !== 'ERR_SERVER_NOT_RUNNING' ? reject(unavailable()) : resolve());

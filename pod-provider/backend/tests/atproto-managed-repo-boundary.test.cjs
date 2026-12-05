@@ -77,6 +77,11 @@ test('raw signup input cannot hide an existing identity behind protocol override
     if (name === '../utils/unified-identity-policy.mts') {
       return require('../utils/unified-identity-policy.mts');
     }
+    // The signed hosted-staging authority; it opens nothing without a
+    // verified authorization, and this test runs without one.
+    if (name === '../utils/paper-release-mode') {
+      return require('../utils/paper-release-mode');
+    }
     throw Error('Unexpected API dependency ' + name);
   }, moduleMock);
   const methods = moduleMock.exports.methods;

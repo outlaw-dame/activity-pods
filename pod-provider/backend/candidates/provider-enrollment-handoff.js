@@ -1,4 +1,5 @@
 'use strict';
+const { isHostedStaging } = require('../utils/paper-release-mode');
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
 
@@ -6,9 +7,9 @@ function createProviderEnrollmentHandoff({
   broker, handoffPool, lifecycle, issue, providerId, appClientId, returnUri
 }) {
   const gate = () => {
-    if (process.env.NODE_ENV !== 'test' ||
+    if (!isHostedStaging() && (process.env.NODE_ENV !== 'test' ||
         process.env.PAPER_ACCOUNTS_DISPOSABLE !== 'confirmed' ||
-        process.env.PAPER_BROWSER_ENROLLMENT_DISPOSABLE !== 'confirmed') {
+        process.env.PAPER_BROWSER_ENROLLMENT_DISPOSABLE !== 'confirmed')) {
       throw new Error('Enrollment handoff is unavailable');
     }
   };

@@ -10,20 +10,16 @@
  * This candidate uses real PostgreSQL 18 and real Fuseki HTTP only in a
  * strictly disposable local CI fixture. No production service registration.
  */
-import { ownerWebId } from '../../services/utils/disposable-provider-identity.js';
+import releaseMode from '../../utils/paper-release-mode.js';
+import deploymentScopeModule from '../../utils/paper-deployment-scope.js';
+const { isHostedStaging } = releaseMode;
+const { deploymentScope } = deploymentScopeModule;
+import { signScopedDatasetClaim, verifyScopedDatasetClaim } from './dataset-claim-codec.mjs';
 import crypto from 'node:crypto';
 import http from 'node:http';
 
-const ORIGIN='http://127.0.0.1:3041';
-const ISSUER='https://paper.example.org/provider';
-const AUDIENCE='urn:activitypods:dataset-admin:v1';
-const DOMAIN=Buffer.from('activitypods:dataset-admin:claim:v1\0','utf8');
-const DATASET=/^claimtest-[a-z0-9]{8,24}$/u;
-const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
-const KEYS=Object.freeze([
-  'version','issuer','audience','dataset','ownerWebid',
-  'reservationId','nonce','issuedAtMs','expiresAtMs'
-]);
+// Fuseki origin and claim issuer come from the deployment scope.
+const fusekiOrigin=()=>deploymentScope().fusekiOrigin;
 function fail(code='DATASET_ADMIN_CLAIM_REFUSED',httpStatus=403){
   const error=new Error('Pre-account dataset provisioning refused');
   error.code=code;error.httpStatus=httpStatus;throw error;
@@ -32,7 +28,7 @@ function disposable(){
   return process.env.NODE_ENV==='test'&&
     process.env.ATPROTO_FUSEKI_ISOLATION_DISPOSABLE==='confirmed'&&
     process.env.ATPROTO_REPO_PROOF_DISPOSABLE==='confirmed'&&
-    process.env.FUSEKI_ISOLATION_URL===ORIGIN;
+    process.env.FUSEKI_ISOLATION_URL===fusekiOrigin();
 }
 function object(x,keys){
   if(!x||typeof x!=='object'||Array.isArray(x)||
@@ -40,44 +36,13 @@ function object(x,keys){
      Object.keys(x).length!==keys.length||
      keys.some(k=>!Object.hasOwn(x,k)))fail();
 }
-function canonical(c,now){
-  object(c,KEYS);
-  if(c.version!==1||c.issuer!==ISSUER||c.audience!==AUDIENCE||
-     typeof c.dataset!=='string'||!DATASET.test(c.dataset)||
-     c.ownerWebid!==ownerWebId(c.dataset)||
-     typeof c.reservationId!=='string'||!UUID.test(c.reservationId)||
-     typeof c.nonce!=='string'||!UUID.test(c.nonce)||
-     !Number.isSafeInteger(c.issuedAtMs)||
-     !Number.isSafeInteger(c.expiresAtMs)||
-     c.expiresAtMs-c.issuedAtMs<1000||
-     c.expiresAtMs-c.issuedAtMs>120000||
-     c.issuedAtMs-now>30000||now-c.issuedAtMs>120000||
-     now>=c.expiresAtMs)fail();
-  // Deterministic field ordering; signed bytes do not depend on JSON
-  // property order, whitespace, escaping choices or duplicate JSON keys.
-  return Buffer.concat([DOMAIN,Buffer.from(
-    JSON.stringify(KEYS.map(k=>c[k])),'utf8')]);
-}
 export function signDisposableDatasetClaim(claim,privateKey,now=Date.now()){
-  if(!disposable()||!privateKey)fail('DATASET_ADMIN_SIGNER_NOT_RELEASED');
-  const bytes=canonical(claim,now);
-  const signature=crypto.sign(null,bytes,privateKey).toString('base64url');
-  return Object.freeze({claim,signature});
+  if(isHostedStaging()||!disposable())fail('DATASET_ADMIN_SIGNER_NOT_RELEASED');
+  return signScopedDatasetClaim(claim,privateKey,deploymentScope().providerOrigin,now);
 }
 export function verifyDisposableDatasetClaim(ticket,publicKey,now=Date.now()){
   if(!disposable())fail('DATASET_ADMIN_NOT_RELEASED');
-  object(ticket,['claim','signature']);
-  const bytes=canonical(ticket.claim,now);
-  if(typeof ticket.signature!=='string'||
-     !/^[A-Za-z0-9_-]{86}$/u.test(ticket.signature))fail();
-  const sig=Buffer.from(ticket.signature,'base64url');
-  if(sig.length!==64||sig.toString('base64url')!==ticket.signature||
-     !crypto.verify(null,bytes,publicKey,sig))fail('DATASET_ADMIN_SIGNATURE_INVALID');
-  return Object.freeze({
-    dataset:ticket.claim.dataset,ownerWebid:ticket.claim.ownerWebid,
-    reservationId:ticket.claim.reservationId,
-    sha256:crypto.createHash('sha256').update(bytes).update(sig).digest()
-  });
+  return verifyScopedDatasetClaim(ticket,publicKey,deploymentScope().providerOrigin,now);
 }
 export async function assertRestrictedDatasetAdminLogin(pool){
   if(!disposable()||typeof pool?.query!=='function')fail('DATASET_ADMIN_SQL_NOT_RELEASED');
@@ -153,9 +118,14 @@ async function bounded(response){
   return Buffer.concat(pieces,total).toString('utf8');
 }
 export async function createDisposableDatasetAdmin({
-  pool,origin=ORIGIN,adminUsername,adminPassword,podDataPassword,publicKeyPem
+  pool,origin=fusekiOrigin(),adminUsername,adminPassword,podDataPassword,publicKeyPem
 }={}){
-  if(!disposable()||origin!==ORIGIN||
+  // A hosted runtime must never adopt this fixture-only administrator: its
+  // literal credentials are public test values. The real operator-provisioned
+  // dataset administrator needs a separate secret and process boundary with
+  // independently proven PostgreSQL/Fuseki privileges before activation.
+  if(isHostedStaging())fail('DATASET_ADMIN_CONFIG_UNSAFE');
+  if(!disposable()||origin!==fusekiOrigin()||
      adminUsername!=='fixture-provisioner'||adminPassword!=='fixture-admin-only'||podDataPassword!=='fixture-ordinary-only'||
      typeof publicKeyPem!=='string'||!publicKeyPem||
      typeof pool?.connect!=='function')fail('DATASET_ADMIN_CONFIG_UNSAFE');
@@ -288,6 +258,9 @@ export function makeDisposableDatasetAdminHttpServer({admin,port=3042}={}){
         'cache-control':'no-store','content-length':Buffer.byteLength(value)});
       res.end(value);
     };
+    if(!disposable()){
+      answer(403,{error:'Forbidden'});return;
+    }
     if(req.url!=='/v1/provision'||req.method!=='POST'){
       answer(404,{error:'NotFound'});return;
     }
@@ -306,6 +279,7 @@ export function makeDisposableDatasetAdminHttpServer({admin,port=3042}={}){
         chunks.push(chunk);
       }
       const body=JSON.parse(Buffer.concat(chunks,total).toString('utf8'));
+      if(!disposable())fail('DATASET_ADMIN_SERVER_NOT_RELEASED');
       object(body,['ticket']);
       const result=await admin.provision(body.ticket);
       answer(200,{created:result.created,idempotent:result.idempotent});
@@ -320,5 +294,22 @@ export function makeDisposableDatasetAdminHttpServer({admin,port=3042}={}){
   server.requestTimeout=10000;
   server.headersTimeout=8000;
   server.keepAliveTimeout=2000;
+  // The administrator handles privileged dataset creation. Do not trust each
+  // caller to remember a safe listen() host: Node otherwise binds all
+  // interfaces when the hostname is omitted. Only the explicitly reviewed
+  // loopback/port combination may be used, with no alternate overloads.
+  const bindLoopback = server.listen.bind(server);
+  Object.defineProperty(server, 'listen', {
+    configurable: false, writable: false,
+    value(portNumber, hostname, callback) {
+      if (!disposable()) fail('DATASET_ADMIN_SERVER_NOT_RELEASED');
+      if (arguments.length < 2 || arguments.length > 3 ||
+          portNumber !== 3042 || hostname !== '127.0.0.1' ||
+          (callback !== undefined && typeof callback !== 'function')) {
+        fail('DATASET_ADMIN_BIND_UNSAFE');
+      }
+      return bindLoopback(3042, '127.0.0.1', callback);
+    }
+  });
   return server;
 }

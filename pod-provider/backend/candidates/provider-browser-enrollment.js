@@ -1,4 +1,5 @@
 'use strict';
+const { isHostedStaging } = require('../utils/paper-release-mode');
 
 // Restricted enrollment only. No normal JWT, identity creation or completion.
 const crypto = require('node:crypto');
@@ -65,10 +66,12 @@ function createProviderBrowserEnrollment({ pool, providerId, appClientId, appUri
       (!journalBoundConsent && reserveOwnerConsent !== undefined)) deny('ENROLLMENT_CONFIGURATION_INVALID');
   const key = Buffer.from(csrfKey);
   const gate = () => {
-    if (fixtureOnly !== true || process.env.NODE_ENV !== 'test' ||
+    // Hosted staging replaces the test fuses with a verified, unexpired
+    // signed authorization; the caller must still opt in with fixtureOnly.
+    if (fixtureOnly !== true || (!isHostedStaging() && (process.env.NODE_ENV !== 'test' ||
         process.env.PAPER_ACCOUNTS_DISPOSABLE !== 'confirmed' ||
         process.env.PAPER_BROWSER_ENROLLMENT_DISPOSABLE !== 'confirmed' ||
-        (journalBoundConsent && process.env.PAPER_JOURNAL_BOUND_SAI_DISPOSABLE !== 'confirmed')) {
+        (journalBoundConsent && process.env.PAPER_JOURNAL_BOUND_SAI_DISPOSABLE !== 'confirmed')))) {
       deny('ENROLLMENT_NOT_RELEASED');
     }
   };

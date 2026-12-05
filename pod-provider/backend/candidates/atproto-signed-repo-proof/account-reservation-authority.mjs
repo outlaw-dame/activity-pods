@@ -1,15 +1,27 @@
 /**
- * TEST-ONLY PostgreSQL lifecycle reservation proof for ActivityPods NEW accounts.
+ * NONACTIVATED PostgreSQL lifecycle reservation proof for ActivityPods NEW accounts.
  * The issuer and the provider are NOT allowed to infer identity from a client
  * claim. ActivityPods remains the only WebID/AP/DID/PDS identity owner.
  *
  * No automatic lease takeover, failed-state reuse, or response/token replay:
  * a network timeout can follow an irreversible WebID/DID operation.
  */
-import { ownerWebId } from '../../services/utils/disposable-provider-identity.js';
+import helperConfig from '../../utils/paper-hosted-helper-config.js';
+import { Pool } from 'pg';
+import { deriveBoundDatasetClaim } from './account-reservation-issuer.mjs';
+import { verifyScopedDatasetClaimMaterial, verifyExpiredScopedDatasetClaim, recoverExpiredScopedDatasetClaim } from './dataset-claim-codec.mjs';
+import { makeHostedIssuerProtocol } from './hosted-claim-issuer-protocol.mjs';
+import transportLoader from '../../utils/paper-hosted-helper-transport.js';
+import { listenHostedIssuer, makeHostedIssuerClient } from './hosted-issuer-https.mjs';
+import { makeHostedCoordinatorProtocol } from './hosted-coordinator-protocol.mjs';
+import {makeHostedDatasetProtocol} from './hosted-dataset-protocol.mjs';
+import peerChannel from '../../utils/paper-hosted-peer-channel.js';
+import {listenHostedPeer} from './hosted-peer-https.mjs';
+import deploymentScopeModule from '../../utils/paper-deployment-scope.js';
+const { deploymentScope } = deploymentScopeModule;
 import crypto from 'node:crypto';
 
-const PROVIDER = 'https://paper.example.org/provider';
+// Provider scope bound into every reservation row and HMAC.
 const FP = /^[a-f0-9]{64}$/u;
 const USERNAME = /^[a-z][a-z0-9_-]{1,31}$/u;
 const KEY = /^[a-zA-Z0-9._:-]{8,128}$/u;
@@ -30,39 +42,49 @@ function deny() {
 }
 function validateInput(input) {
   if (!input || typeof input !== 'object' || Array.isArray(input) ||
-      !APP.test(input.appClientId) || !USERNAME.test(input.username) ||
-      !KEY.test(input.idempotencyKey) || !FP.test(input.requestFingerprint) ||
+      typeof input.appClientId !== 'string' || !APP.test(input.appClientId) ||
+      typeof input.username !== 'string' || !USERNAME.test(input.username) ||
+      typeof input.idempotencyKey !== 'string' || !KEY.test(input.idempotencyKey) ||
+      typeof input.requestFingerprint !== 'string' || !FP.test(input.requestFingerprint) ||
       !Number.isInteger(input.dailyLimit) || input.dailyLimit < 1 ||
       input.dailyLimit > 100000) deny();
 }
-function hashKey(app, key) {
+function hashKey(scope, app, key) {
   return crypto.createHash('sha256')
     .update('activitypods:account-reservation:key:v1\0', 'utf8')
-    .update(PROVIDER, 'utf8').update('\0', 'utf8')
+    .update(scope, 'utf8').update('\0', 'utf8')
     .update(app, 'utf8').update('\0', 'utf8')
     .update(key, 'utf8').digest();
 }
 function assertFence(value) {
   if (!value || typeof value !== 'object' ||
-      !APP.test(value.appClientId) || !KEY.test(value.idempotencyKey) ||
-      !UUID.test(value.reservationId) || !UUID.test(value.fenceToken)) deny();
+      typeof value.appClientId !== 'string' || !APP.test(value.appClientId) ||
+      typeof value.idempotencyKey !== 'string' || !KEY.test(value.idempotencyKey) ||
+      typeof value.reservationId !== 'string' || !UUID.test(value.reservationId) ||
+      typeof value.fenceToken !== 'string' || !UUID.test(value.fenceToken)) deny();
 }
 function assertPool(pool) {
   if (!pool || typeof pool.query !== 'function') deny();
 }
-export function makeAccountReservationAuthority({workerPool, issuerPool} = {}) {
-  assertDisposable();
-  assertPool(workerPool);
+// One implementation of reservation semantics, with fixed operation names
+// chosen internally. Hosted helpers cannot call the fixture completion path.
+function makeReservationAuthority({workerPool, issuerPool, admit, providerOrigin, hosted = false}) {
+  const providerScope = providerOrigin + '/provider';
+  const ownerForScope = username => {
+    if (typeof username !== 'string' || !USERNAME.test(username)) deny();
+    return providerOrigin + '/' + username;
+  };
+  const operation = name => 'paper_account_reservation_proof.' + (hosted ? 'hosted_' : '') + name;
   const api = {
     async reserve(input) {
-      assertDisposable();
+      admit();
       validateInput(input);
       const result = await workerPool.query(
         'SELECT outcome,reservation_id,fence_token,lease_expires_at ' +
-        'FROM paper_account_reservation_proof.reserve($1,$2,$3,$4,$5,$6,$7,$8)',
-        [PROVIDER, input.appClientId, hashKey(input.appClientId, input.idempotencyKey),
+        'FROM ' + operation('reserve') + '($1,$2,$3,$4,$5,$6,$7,$8)',
+        [providerScope, input.appClientId, hashKey(providerScope, input.appClientId, input.idempotencyKey),
           Buffer.from(input.requestFingerprint, 'hex'), input.username,
-          ownerWebId(input.username), input.dailyLimit, 120]
+          ownerForScope(input.username), input.dailyLimit, 120]
       );
       if (result.rowCount !== 1 ||
           !['reserved', 'already_reserved', 'completed', 'idempotency_conflict',
@@ -81,37 +103,38 @@ export function makeAccountReservationAuthority({workerPool, issuerPool} = {}) {
       });
     },
     async startSideEffects(fence) {
-      assertDisposable();
+      admit();
       assertFence(fence);
       const result = await workerPool.query(
-        'SELECT paper_account_reservation_proof.start_side_effects($1,$2,$3,$4,$5) AS started',
-        [PROVIDER, fence.appClientId, hashKey(fence.appClientId, fence.idempotencyKey),
+        'SELECT ' + operation('start_side_effects') + '($1,$2,$3,$4,$5) AS started',
+        [providerScope, fence.appClientId, hashKey(providerScope, fence.appClientId, fence.idempotencyKey),
           fence.reservationId, fence.fenceToken]
       );
       return result.rowCount === 1 && result.rows[0]?.started === true;
     },
     async claimSignup(input) {
-      assertDisposable();
+      admit();
       if (!input || typeof input !== 'object' ||
-          !APP.test(input.appClientId) ||
-          !KEY.test(input.idempotencyKey) ||
-          !FP.test(input.requestFingerprint) ||
-          !USERNAME.test(input.username) ||
-          !UUID.test(input.reservationId)) deny();
+          typeof input.appClientId !== 'string' || !APP.test(input.appClientId) ||
+          typeof input.idempotencyKey !== 'string' || !KEY.test(input.idempotencyKey) ||
+          typeof input.requestFingerprint !== 'string' || !FP.test(input.requestFingerprint) ||
+          typeof input.username !== 'string' || !USERNAME.test(input.username) ||
+          typeof input.reservationId !== 'string' || !UUID.test(input.reservationId)) deny();
       const result=await workerPool.query(
-        'SELECT paper_account_reservation_proof.claim_signup_once($1,$2,$3,$4,$5,$6,$7) AS claimed',
-        [PROVIDER,input.appClientId,
-          hashKey(input.appClientId,input.idempotencyKey),
+        'SELECT ' + operation('claim_signup_once') + '($1,$2,$3,$4,$5,$6,$7) AS claimed',
+        [providerScope,input.appClientId,
+          hashKey(providerScope, input.appClientId,input.idempotencyKey),
           Buffer.from(input.requestFingerprint,'hex'),
-          input.reservationId,input.username,ownerWebId(input.username)]
+          input.reservationId,input.username,ownerForScope(input.username)]
       );
       return result.rowCount===1 && result.rows[0]?.claimed===true;
     },
     async complete(fence, proof) {
-      assertDisposable();
+      admit();
+      if (hosted) deny();
       assertFence(fence);
       if (!proof || typeof proof !== 'object' ||
-          proof.webId !== ownerWebId(proof.username) ||
+          proof.webId !== ownerForScope(proof.username) ||
           !USERNAME.test(proof.username || '') ||
           typeof proof.activityPubActorId !== 'string' ||
           typeof proof.atprotoDid !== 'string' ||
@@ -121,7 +144,7 @@ export function makeAccountReservationAuthority({workerPool, issuerPool} = {}) {
       // attestation. A production caller MUST verify the evidence independently.
       const result = await workerPool.query(
         'SELECT paper_account_reservation_proof.complete($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) AS completed',
-        [PROVIDER, fence.appClientId, hashKey(fence.appClientId, fence.idempotencyKey),
+        [providerScope, fence.appClientId, hashKey(providerScope, fence.appClientId, fence.idempotencyKey),
           fence.reservationId, fence.fenceToken, proof.webId,
           proof.activityPubActorId, proof.atprotoDid, proof.atprotoPdsUrl,
           Buffer.from(proof.evidenceSha256, 'hex')]
@@ -129,14 +152,14 @@ export function makeAccountReservationAuthority({workerPool, issuerPool} = {}) {
       return result.rowCount === 1 && result.rows[0]?.completed === true;
     },
     async getDatasetClaimLease(fence, dataset, expectedWebId) {
-      assertDisposable();
+      admit();
       assertFence(fence);
       if (!issuerPool) throw Error('Restricted issuer PostgreSQL connection required');
       assertPool(issuerPool);
-      if (!USERNAME.test(dataset) || expectedWebId !== ownerWebId(dataset)) deny();
+      if (!USERNAME.test(dataset) || expectedWebId !== ownerForScope(dataset)) deny();
       const result = await issuerPool.query(
-        'SELECT paper_account_reservation_proof.dataset_claim_lease($1,$2,$3,$4,$5,$6) AS lease_expires_at',
-        [PROVIDER, fence.appClientId, fence.reservationId,
+        'SELECT ' + operation('dataset_claim_lease') + '($1,$2,$3,$4,$5,$6) AS lease_expires_at',
+        [providerScope, fence.appClientId, fence.reservationId,
           fence.fenceToken, dataset, expectedWebId]
       );
       const expiry = result.rows?.[0]?.lease_expires_at;
@@ -147,27 +170,46 @@ export function makeAccountReservationAuthority({workerPool, issuerPool} = {}) {
       return expiry;
     },
     async assertDatasetBinding(fence, dataset, expectedWebId) {
-      assertDisposable();
+      admit();
       assertFence(fence);
       if (!issuerPool) throw Error('Separate restricted issuer PostgreSQL connection is required');
       assertPool(issuerPool);
-      if (!USERNAME.test(dataset) || expectedWebId !== ownerWebId(dataset)) deny();
+      if (!USERNAME.test(dataset) || expectedWebId !== ownerForScope(dataset)) deny();
       const result = await issuerPool.query(
-        'SELECT paper_account_reservation_proof.dataset_binding_is_live($1,$2,$3,$4,$5,$6) AS admitted',
-        [PROVIDER, fence.appClientId, fence.reservationId,
+        'SELECT ' + operation('dataset_binding_is_live') + '($1,$2,$3,$4,$5,$6) AS admitted',
+        [providerScope, fence.appClientId, fence.reservationId,
           fence.fenceToken, dataset, expectedWebId]
       );
       return result.rowCount === 1 && result.rows[0]?.admitted === true;
     }
   };
+  if (hosted) {
+    return Object.freeze(workerPool ? { reserve: api.reserve, startSideEffects: api.startSideEffects,
+      claimSignup: api.claimSignup } : { getDatasetClaimLease: api.getDatasetClaimLease,
+      assertDatasetBinding: api.assertDatasetBinding });
+  }
   return Object.freeze(api);
+}
+
+export function makeAccountReservationAuthority({workerPool, issuerPool} = {}) {
+  assertDisposable();
+  assertPool(workerPool);
+  return makeReservationAuthority({ workerPool, issuerPool, admit: assertDisposable,
+    providerOrigin: deploymentScope().providerOrigin });
 }
 export async function assertRestrictedAccountProofLogin(pool, kind) {
   assertDisposable();
-  assertPool(pool);
   if (!['worker', 'issuer'].includes(kind)) deny();
-  const expectedRole = kind === 'worker' ?
-    'paper_account_proof_worker' : 'paper_account_proof_issuer';
+  return assertReservationSqlPrivileges(pool, kind);
+}
+
+async function assertReservationSqlPrivileges(pool, kind) {
+  assertPool(pool);
+  const expectedRole = kind === 'worker' ? 'paper_account_proof_worker' :
+    kind === 'precompletion' ? 'paper_account_precompletion_worker' :
+    kind === 'hosted-issuer' ? 'paper_account_hosted_issuer' :
+    kind === 'dataset-admin' ? 'paper_dataset_hosted_admin' :
+    kind === 'dataset-reconciler' ? 'paper_dataset_reconcile_reader' : 'paper_account_proof_issuer';
   const result = await pool.query(`
     SELECT current_user AS role_name,
       current_setting('server_version_num')::int AS version,
@@ -236,10 +278,355 @@ export async function assertRestrictedAccountProofLogin(pool, kind) {
     row.can_complete === (kind === 'worker') &&
     row.can_issue === (kind === 'issuer') &&
     row.can_read_lease === (kind === 'issuer');
-  if (!safe) {
-    const error = Error('Restricted pre-account PostgreSQL privileges are unsafe');
-    error.code = 'ACCOUNT_RESERVATION_SQL_PRIVILEGES_UNSAFE';
+  if (!safe) unsafePrivileges();
+  return true;
+}
+
+function unsafePrivileges() {
+  const error = Error('Restricted pre-account PostgreSQL privileges are unsafe');
+  error.code = 'ACCOUNT_RESERVATION_SQL_PRIVILEGES_UNSAFE';
+  throw error;
+}
+
+// For a hosted login, reject all effective EXECUTE grants in this schema
+// except the exact allowlist, including newly added routines and grant options.
+// This also inspects the operator scope table, not just the original ledger.
+async function assertHostedConnection(client, config, kind) {
+  await assertReservationSqlPrivileges(client, kind);
+  const coordinator = kind === 'precompletion';
+  const approved = coordinator ? [
+    'hosted_reserve(text,text,bytea,bytea,text,text,integer,integer)',
+    'hosted_start_side_effects(text,text,bytea,uuid,uuid)',
+    'hosted_claim_signup_once(text,text,bytea,bytea,uuid,text,text)'
+  ] : kind === 'dataset-admin' ? [
+    'hosted_consume_dataset_claim(text,uuid,text,text,bigint,bytea,bytea,bytea)',
+    'hosted_assert_dataset_claim(text,uuid,text,text,bigint,bytea)'
+  ] : kind === 'dataset-reconciler' ? [
+    'hosted_expired_dataset_claim_is_pending(text,text,uuid,text,text,bigint,bytea)',
+    'hosted_read_expired_dataset_ticket(text,text,uuid,bytea)'
+  ] : [
+    'hosted_dataset_binding_is_live(text,text,uuid,uuid,text,text)',
+    'hosted_dataset_claim_lease(text,text,uuid,uuid,text,text)'
+  ];
+  const result = await client.query(`
+    SELECT current_user::text AS login, session_user::text AS session_login,
+      current_database() AS database,
+      (SELECT ssl FROM pg_catalog.pg_stat_ssl WHERE pid=pg_backend_pid()) AS tls,
+      (SELECT count(*)::int FROM pg_catalog.pg_proc p
+       JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace
+       WHERE n.nspname='paper_account_reservation_proof'
+         AND has_function_privilege(current_user,p.oid,'EXECUTE')) AS executable,
+      (SELECT count(*)::int FROM unnest($1::text[]) AS a(signature)
+       WHERE has_function_privilege(current_user,
+         'paper_account_reservation_proof.' || a.signature,'EXECUTE')) AS expected,
+      EXISTS (SELECT 1 FROM pg_catalog.pg_proc p
+       JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace
+       WHERE n.nspname='paper_account_reservation_proof'
+         AND has_function_privilege(current_user,p.oid,'EXECUTE WITH GRANT OPTION')) AS delegate_execute,
+      EXISTS (SELECT 1 FROM pg_catalog.pg_class c
+       JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+       WHERE n.nspname NOT IN ('pg_catalog','information_schema')
+         AND n.nspname NOT LIKE 'pg_toast%' AND n.nspname NOT LIKE 'pg_temp_%'
+         AND c.relkind IN ('r','p','v','m','f')
+         AND (has_table_privilege(current_user,c.oid,
+           'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN')
+         OR has_any_column_privilege(current_user,c.oid,'SELECT,INSERT,UPDATE,REFERENCES'))) AS table_access,
+      EXISTS (SELECT 1 FROM pg_catalog.pg_namespace n
+       WHERE n.nspname NOT IN ('pg_catalog','information_schema')
+         AND n.nspname NOT LIKE 'pg_toast%' AND n.nspname NOT LIKE 'pg_temp_%'
+         AND has_schema_privilege(current_user,n.oid,'CREATE')) AS schema_create_any,
+      has_database_privilege(current_user,current_database(),'CREATE') AS database_create,
+      EXISTS (SELECT 1 FROM pg_catalog.pg_proc p
+       JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace
+       WHERE n.nspname NOT IN ('paper_account_reservation_proof','pg_catalog','information_schema')
+         AND n.nspname NOT LIKE 'pg_toast%' AND n.nspname NOT LIKE 'pg_temp_%'
+         AND has_schema_privilege(current_user,n.oid,'USAGE')
+         AND has_function_privilege(current_user,p.oid,'EXECUTE')) AS other_functions,
+      to_regclass('paper_account_reservation_proof.hosted_reservation_scopes') IS NOT NULL AS scope_installed,
+      (SELECT count(*)::int FROM pg_catalog.pg_auth_members m
+       JOIN pg_catalog.pg_roles r ON r.oid=m.roleid
+       WHERE r.rolname IN ('paper_account_proof_worker','paper_account_proof_issuer',
+         'paper_dataset_admin_agent')) AS fixture_members
+  `, [approved]);
+  const row = result.rows[0];
+  if (result.rowCount !== 1 || row.login !== config.postgres.user ||
+      row.session_login !== config.postgres.user || row.database !== config.postgres.database ||
+      row.tls !== true || row.executable !== approved.length || row.expected !== approved.length ||
+      row.delegate_execute !== false || row.table_access !== false || row.scope_installed !== true ||
+      row.schema_create_any !== false || row.database_create !== false || row.other_functions !== false ||
+      row.fixture_members !== 0) unsafePrivileges();
+}
+
+function hostedUnavailable() {
+  const error = new Error('Hosted reservation authority unavailable; reconcile before retrying');
+  error.code = 'HOSTED_RESERVATION_UNAVAILABLE';
+  return error;
+}
+
+// Nonactivated, service-local adapters. Neither returns a raw connection,
+// registers HTTP routes, completes an account, or accepts arbitrary SQL.
+async function openHostedReservation(role, signClaims = false, config = helperConfig.loadHostedHelperConfig(role)) {
+  config.assertCurrent();
+  const kind = role === 'coordinator' ? 'precompletion' :
+    role === 'dataset-admin' ? 'dataset-admin' :
+    role === 'dataset-reconciler' ? 'dataset-reconciler' : 'hosted-issuer';
+  const pool = new Pool(config.postgres);
+  pool.on('error', () => {}); // Never log a connection string or credentials.
+  let closed = false;
+  const admit = () => {
+    if (closed) throw hostedUnavailable();
+    config.assertCurrent();
+  };
+  const checkedQuery = async (sql, params) => {
+    let client;
+    let dispatched = false;
+    let failed = false;
+    try {
+      admit();
+      client = await pool.connect();
+      admit();
+      await assertHostedConnection(client, config, kind);
+      admit();
+      // No automatic retry of a mutation or of an uncertain acknowledgment.
+      dispatched = true;
+      const result = await client.query(sql, params);
+      admit();
+      return result;
+    } catch (error) {
+      failed = true;
+      // Once dispatched, even a later authorization refusal cannot prove
+      // that SQL did not commit. Return a reconciliation-only outcome.
+      if (!dispatched && (error?.code === 'HOSTED_HELPER_CONFIG_REFUSED' ||
+          error?.code === 'ACCOUNT_RESERVATION_SQL_PRIVILEGES_UNSAFE')) throw error;
+      throw hostedUnavailable();
+    } finally {
+      // A timed-out query or failed connection must never return to the pool
+      // as a healthy connection with an uncertain operation still in flight.
+      client?.release(failed);
+    }
+  };
+  try {
+    await checkedQuery('SELECT 1');
+    const close = async () => {
+      if (!closed) { closed = true; await pool.end(); }
+    };
+    if (role === 'dataset-reconciler') {
+      const origin=config.authorization.origins.provider;
+      const scope=config.authorization.reconciliation;
+      let active=0;
+      return Object.freeze({
+        async recoverExpiredClaim() {
+          admit();
+          if(active>=2)throw hostedUnavailable();
+          active++;
+          try {
+            const result=await checkedQuery('SELECT * FROM paper_account_reservation_proof.hosted_read_expired_dataset_ticket($1,$2,$3,$4)',
+              [origin+'/provider',scope.appScope,scope.reservationId,Buffer.from(scope.ticketSha256,'hex')]);
+            if(result.rowCount!==1)deny();
+            const {ticket,proof}=recoverExpiredScopedDatasetClaim(result.rows[0].payload,result.rows[0].signature,
+              config.credentials.claimIssuerPublicKey,origin);
+            if(proof.reservationId!==scope.reservationId||proof.sha256.toString('hex')!==scope.ticketSha256)deny();
+            admit();return ticket;
+          }finally{active--;}
+        },
+        async observeExpiredClaim(ticket) {
+          admit();
+          if(active>=2)throw hostedUnavailable();
+          active++;
+          try{
+            const proof=verifyExpiredScopedDatasetClaim(ticket,config.credentials.claimIssuerPublicKey,origin);
+            if(proof.reservationId!==scope.reservationId || proof.sha256.toString('hex')!==scope.ticketSha256) deny();
+            const values=[origin+'/provider',scope.appScope,proof.reservationId,proof.dataset,proof.ownerWebid,
+              ticket.claim.expiresAtMs,proof.sha256];
+            const result=await checkedQuery(
+              'SELECT paper_account_reservation_proof.hosted_expired_dataset_claim_is_pending($1,$2,$3,$4,$5,$6,$7) AS pending',values);
+            if(result.rowCount!==1 || result.rows[0]?.pending!==true) deny();
+            return Object.freeze({outcome:'pending_claim_observed'});
+          }finally{active--;}
+        },
+        close
+      });
+    }
+    if (role === 'dataset-admin') {
+      const origin = config.authorization.origins.provider;
+      const verify = ticket => {
+        admit();
+        const {proof,payload,signature} = verifyScopedDatasetClaimMaterial(ticket,config.credentials.claimIssuerPublicKey,origin);
+        const expiry = ticket.claim.expiresAtMs;
+        if (ticket.claim.nonce !== proof.reservationId ||
+            expiry > config.authorization.expiresAt * 1000) deny();
+        return {values:[origin+'/provider',proof.reservationId,proof.dataset,proof.ownerWebid,expiry,proof.sha256],payload,signature};
+      };
+      return Object.freeze({
+        async consume(ticket) {
+          const {values,payload,signature}=verify(ticket);
+          const result=await checkedQuery(
+            'SELECT paper_account_reservation_proof.hosted_consume_dataset_claim($1,$2,$3,$4,$5,$6,$7,$8) AS outcome',[...values,payload,signature]);
+          if (result.rowCount!==1 ||
+              !['admitted','reconcile_required'].includes(result.rows[0].outcome)) deny();
+          return result.rows[0].outcome;
+        },
+        async assertClaimCurrent(ticket) {
+          const {values}=verify(ticket);
+          const result=await checkedQuery(
+            'SELECT paper_account_reservation_proof.hosted_assert_dataset_claim($1,$2,$3,$4,$5,$6) AS current',values);
+          if (result.rowCount!==1 || result.rows[0].current!==true) deny();
+          return true;
+        },
+        close
+      });
+    }
+    const scopedPool = Object.freeze({ query: checkedQuery });
+    const authority = makeReservationAuthority({
+      ...(role === 'coordinator' ? { workerPool: scopedPool } : { issuerPool: scopedPool }),
+      admit, providerOrigin: config.authorization.origins.provider, hosted: true
+    });
+    if (signClaims) {
+      if (role !== 'issuer') deny();
+      // The lease authority, MAC and signing key all belong to the exact
+      // same verified configuration snapshot. No key or pool escapes.
+      const handleRequest = makeHostedIssuerProtocol({
+        secret: config.credentials.issuerMacKey, admit,
+        issue: (fence, dataset) => deriveBoundDatasetClaim({
+          authority, privateKey: config.credentials.claimSigningPrivateKey,
+          fence, dataset, providerOrigin: config.authorization.origins.provider,
+          admit, authorizationExpiresAtMs: config.authorization.expiresAt * 1000
+        })
+      });
+      return Object.freeze({ handleRequest, close });
+    }
+    return Object.freeze({ ...authority, close });
+  } catch (error) {
+    closed = true;
+    await pool.end();
     throw error;
   }
-  return true;
+}
+
+export function openHostedPrecompletionAuthority() {
+  return openHostedReservation('coordinator');
+}
+export function openHostedClaimLeaseAuthority() {
+  return openHostedReservation('issuer');
+}
+
+export function openHostedDatasetClaimIssuer() {
+  return openHostedReservation('issuer', true);
+}
+
+// Actual listener remains opt-in through a role-specific V2 signed transport
+// authorization. SQL and transport share one admitted credential snapshot.
+export async function openHostedDatasetClaimIssuerServer() {
+  const base = helperConfig.loadHostedHelperConfig('issuer');
+  let stopping=false;
+  const config=Object.freeze({...base,assertCurrent(){if(stopping)deny();return base.assertCurrent();}});
+  const transport = transportLoader.loadHostedHelperTransport(config);
+  const authority = await openHostedReservation('issuer', true, config);
+  let listener;
+  try {
+    listener = await listenHostedIssuer(transport, authority);
+    config.assertCurrent();
+    let closing;
+    return Object.freeze({assertCurrent(){config.assertCurrent();return listener.assertCurrent();},close() {
+      stopping=true;
+      if(!closing)closing=(async()=>{try{await listener.close();}finally{await authority.close();}})();
+      return closing;
+    }});
+  } catch (error) {
+    try { await listener?.close(); } finally { await authority.close(); }
+    throw error;
+  }
+}
+
+// Nonactivated SQL-only boundary; no Fuseki request or completion authority.
+export function openHostedDatasetClaimAuthority() {
+  return openHostedReservation('dataset-admin');
+}
+
+// Nonactivated storage candidate: share the exact SQL and TLS admission
+// snapshot. No server registration, canonical completion or raw SQL.
+export async function openHostedDatasetProvisioner() {
+  const {provision,close}=await makeHostedProvisioner(helperConfig.loadHostedHelperConfig('dataset-admin'));
+  return Object.freeze({provision,close});
+}
+async function makeHostedProvisioner(config) {
+  const transport = transportLoader.loadHostedFusekiTransport(config);
+  const { makeHostedFusekiRequest, makeHostedDatasetProvisioner } = await import('./hosted-fuseki-provisioning.mjs');
+  const { default: template } = await import('@semapps/triplestore/dist/templates/secure-dataset.ttl.js');
+  const authority = await openHostedReservation('dataset-admin', false, config);
+  try {
+    config.assertCurrent();
+    const service=makeHostedDatasetProvisioner({ config, authority, template,
+      request: makeHostedFusekiRequest({config,transport}), closeAuthority: authority.close });
+    return Object.freeze({...service,assertCurrent(){config.assertCurrent();transport.assertCurrent();return true;}});
+  } catch (error) { await authority.close(); throw error; }
+}
+
+// Nonactivated application-level coordinator. All SQL and issuer operations
+// are bound to one admitted configuration; no raw connection, fence token,
+// listener or signing key escapes the service-local protocol.
+export async function openHostedCoordinatorProtocol() {
+  const {reserve,consume,close}=await makeHostedCoordinatorService(helperConfig.loadHostedHelperConfig('coordinator'));
+  return Object.freeze({reserve,consume,close});
+}
+async function makeHostedCoordinatorService(config) {
+  const transport=transportLoader.loadHostedHelperTransport(config);
+  const authority=await openHostedReservation('coordinator',false,config);
+  let issuer,closed=false;
+  const admit=()=>{
+    if(closed)deny();
+    config.assertCurrent();transport.assertCurrent();
+  };
+  try {
+    issuer=makeHostedIssuerClient(config,transport);
+    admit();
+    const protocol=makeHostedCoordinatorProtocol({secret:config.credentials.providerMacKey,
+      publicKey:config.credentials.claimIssuerPublicKey,providerOrigin:config.authorization.origins.provider,
+      authority,issue:(fence,dataset)=>issuer.issue(fence,dataset),admit});
+    return Object.freeze({...protocol,assertCurrent(){admit();return true;},async close(){
+      if(closed)return;closed=true;
+      try{issuer.close();}finally{await authority.close();}
+    }});
+  }catch(error){try{issuer?.close();}finally{await authority.close();}throw error;}
+}
+
+// Service-local listener factories. Link withdrawal must also reach the
+// underlying SQL and storage admission, not only the network wrapper.
+function guardedConfig(config,link,assertRunning){
+  return Object.freeze({...config,assertCurrent(){
+    // link.assertCurrent already checks the original helper config snapshot.
+    assertRunning();link.assertCurrent();return true;
+  }});
+}
+async function openPeerServer(channel,role,makeService,handlers){
+  const base=helperConfig.loadHostedHelperConfig(role);
+  const link=peerChannel.loadHostedPeerChannel(channel,role,{config:base});
+  let stopping=false;
+  const assertRunning=()=>{if(stopping)deny();};
+  const service=await makeService(guardedConfig(base,link,assertRunning));
+  let listener,closing;
+  try{
+    listener=await listenHostedPeer(channel,link.transport,handlers(service,link));
+    link.assertCurrent();
+    return Object.freeze({assertCurrent(){assertRunning();service.assertCurrent();return listener.assertCurrent();},close(){
+      stopping=true;
+      if(!closing)closing=(async()=>{try{await listener.close();}finally{await service.close();}})();
+      return closing;
+    }});
+  }catch(error){try{await listener?.close();}finally{await service.close();}throw error;}
+}
+export function openHostedCoordinatorServer(){
+  return openPeerServer('coordinator','coordinator',makeHostedCoordinatorService,
+    service=>({reserve:service.reserve,consume:service.consume}));
+}
+export function openHostedDatasetAdminServer(){
+  return openPeerServer('dataset','dataset-admin',makeHostedProvisioner,(provisioner,link)=>({
+    provision:makeHostedDatasetProtocol({secret:link.macKey,publicKey:link.publicKey,providerOrigin:link.providerOrigin,
+      provisioner,admit:link.assertCurrent})
+  }));
+}
+
+// SQL-only historical observation; no storage or completion capability.
+export function openHostedDatasetReconciliationReader() {
+  return openHostedReservation('dataset-reconciler');
 }

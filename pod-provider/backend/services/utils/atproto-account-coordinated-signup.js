@@ -45,6 +45,58 @@ function fingerprint({api,appClientId,redirectUri,accountParams,protocols,env}){
     .update('activitypods:durable-signup-fingerprint:v1\0','utf8')
     .update(ordered,'utf8').digest('hex');
 }
+// Shared provider-authenticated scope; do not let a caller inject a grant.
+// Snapshot the exact challenge/origin/request binding before awaited work.
+function prepareCoordinatedSignupGrant({ctx,api,env=process.env}){
+  const accountParams=structuredClone(api.normalizeAccountCreateParams(ctx.params || {}));
+  rejectUntrustedInput(ctx.params,accountParams);
+  const headers=ctx.meta?.$headers || {};
+  const appClientId=ctx.params?.appClientId;
+  const redirectUri=ctx.params?.redirectUri;
+  const headerIdempotencyKey = headers['idempotency-key'] ||
+    headers['Idempotency-Key'];
+  const bodyIdempotencyKey = ctx.params?.idempotencyKey;
+  // Never let a valid header-bound verification silently override a
+  // different body key: those would identify different durable requests.
+  if (headerIdempotencyKey !== undefined &&
+      bodyIdempotencyKey !== undefined &&
+      headerIdempotencyKey !== bodyIdempotencyKey) {
+    deny('ACCOUNT_COORDINATOR_IDEMPOTENCY_SCOPE_CONFLICT',400);
+  }
+  const idempotencyKey=headerIdempotencyKey||bodyIdempotencyKey;
+  const protocols=api.requestedProtocolsFromAccountParams(accountParams);
+  const requestFingerprint=fingerprint({
+    api,appClientId,redirectUri,accountParams,protocols,env
+  });
+  // Broker.call is deliberately used rather than ctx.call; user-supplied
+  // ctx.meta (HTTP headers, user identity, account routing) must not be
+  // inherited by service-to-service calls, especially the signed claim.
+  const scope=structuredClone({
+      appClientId,
+      authorization:headers.authorization||headers.Authorization||'',
+      origin:headers.origin||headers.Origin||'',
+      redirectUri,
+      idempotencyKey,
+      requestFingerprint,
+      username:accountParams.username,
+      email:accountParams.email,
+      requestedProtocols:protocols,
+      verification:ctx.params?.verification
+    });
+  const broker=ctx.broker;
+  const authorize=async()=>{
+    const grant=await broker.call('provider-capabilities.authorizeDurableAccountProvisioning',structuredClone(scope),
+      {timeout:5000,retries:0,meta:{}});
+    if(grant?.allowed!==true || grant?.approvedApp!==true ||
+       grant?.verifiedUser!==true || grant?.appClientId!==appClientId ||
+       grant?.username!==scope.username ||
+       grant?.requestFingerprint!==requestFingerprint ||
+       grant?.idempotencyKey!==idempotencyKey)deny('ACCOUNT_COORDINATOR_AUTHORITY_MISMATCH');
+    return grant;
+  };
+  return {accountParams,appClientId,redirectUri,authorize};
+}
+
 async function coordinatedDisposableSignup({
   ctx,api,env=process.env,
   reserveImpl=reserveCoordinatedDataset, beginEnrollment, browserTransaction
@@ -73,47 +125,8 @@ async function coordinatedDisposableSignup({
     ctx.meta.$responseHeaders = privateContext.meta.$responseHeaders;
     return pending;
   }
-  const accountParams=api.normalizeAccountCreateParams(ctx.params || {});
-  rejectUntrustedInput(ctx.params,accountParams);
-  const headers=ctx.meta?.$headers || {};
-  const appClientId=ctx.params?.appClientId;
-  const redirectUri=ctx.params?.redirectUri;
-  const headerIdempotencyKey = headers['idempotency-key'] ||
-    headers['Idempotency-Key'];
-  const bodyIdempotencyKey = ctx.params?.idempotencyKey;
-  // Never let a valid header-bound verification silently override a
-  // different body key: those would identify different durable requests.
-  if (headerIdempotencyKey !== undefined &&
-      bodyIdempotencyKey !== undefined &&
-      headerIdempotencyKey !== bodyIdempotencyKey) {
-    deny('ACCOUNT_COORDINATOR_IDEMPOTENCY_SCOPE_CONFLICT',400);
-  }
-  const idempotencyKey=headerIdempotencyKey||bodyIdempotencyKey;
-  const protocols=api.requestedProtocolsFromAccountParams(accountParams);
-  const requestFingerprint=fingerprint({
-    api,appClientId,redirectUri,accountParams,protocols,env
-  });
-  // Broker.call is deliberately used rather than ctx.call; user-supplied
-  // ctx.meta (HTTP headers, user identity, account routing) must not be
-  // inherited by service-to-service calls, especially the signed claim.
-  const grant=await ctx.broker.call(
-    'provider-capabilities.authorizeDurableAccountProvisioning',{
-      appClientId,
-      authorization:headers.authorization||headers.Authorization||'',
-      origin:headers.origin||headers.Origin||'',
-      redirectUri,
-      idempotencyKey,
-      requestFingerprint,
-      username:accountParams.username,
-      email:accountParams.email,
-      requestedProtocols:protocols,
-      verification:ctx.params?.verification
-    },{timeout:5000,meta:{}});
-  if(grant?.allowed!==true || grant?.approvedApp!==true ||
-     grant?.verifiedUser!==true || grant?.appClientId!==appClientId ||
-     grant?.username!==accountParams.username ||
-     grant?.requestFingerprint!==requestFingerprint ||
-     grant?.idempotencyKey!==idempotencyKey)deny('ACCOUNT_COORDINATOR_AUTHORITY_MISMATCH');
+  const {accountParams,appClientId,redirectUri,authorize}=prepareCoordinatedSignupGrant({ctx,api,env});
+  const grant=await authorize();
 
   // After this RPC is submitted, a lost acknowledgment could mean a
   // PostgreSQL reservation and signing fence have already committed.
@@ -181,4 +194,4 @@ async function coordinatedDisposableSignup({
   // No 201, replay token, or completed reservation may be fabricated.
   deny('ACCOUNT_COMPLETION_ATTESTATION_PENDING');
 }
-module.exports={coordinatedDisposableSignup,rejectUntrustedInput,fingerprint};
+module.exports={coordinatedDisposableSignup,prepareCoordinatedSignupGrant,rejectUntrustedInput,fingerprint};

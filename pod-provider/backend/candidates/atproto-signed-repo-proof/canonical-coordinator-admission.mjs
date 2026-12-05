@@ -1,8 +1,12 @@
+import releaseMode from '../../utils/paper-release-mode.js';
+import deploymentScopeModule from '../../utils/paper-deployment-scope.js';
+const { isHostedStaging } = releaseMode;
+const { deploymentScope } = deploymentScopeModule;
 import crypto from 'node:crypto';
 import lifecycle from '../postgres-account-lifecycle.js';
 import { assertRestrictedV4BridgeLogin } from './pg-v4-bridge-role-admission.mjs';
 
-const PROVIDER = 'https://paper.example.org';
+const providerOrigin = () => deploymentScope().providerOrigin;
 const ROLE = 'paper_account_signup_reserver';
 const POLICY = {
   accounts: {
@@ -21,6 +25,7 @@ function deny() {
   throw error;
 }
 function gate() {
+  if (isHostedStaging()) return;
   if (process.env.NODE_ENV !== 'test' || process.env.PAPER_ACCOUNTS_DISPOSABLE !== 'confirmed' ||
       process.env.APODS_ACCOUNT_RESERVATION_DISPOSABLE !== 'confirmed' ||
       process.env.ATPROTO_REPO_PROOF_DISPOSABLE !== 'confirmed') deny();
@@ -97,7 +102,7 @@ export function createCanonicalCoordinatorAdmission({ reserverPool, binderPool, 
     if (requestedApp !== appScope || !/^[a-z][a-z0-9_-]{1,31}$/u.test(username || '') ||
         !/^[A-Za-z0-9._:-]{8,128}$/u.test(idempotencyKey || '') || !/^[a-f0-9]{64}$/u.test(requestFingerprint || '') ||
         !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u.test(reservationId || '')) deny();
-    const scope = { providerId: PROVIDER, appClientId, hmacKeyVersion,
+    const scope = { providerId: providerOrigin(), appClientId, hmacKeyVersion,
       idempotencyHmac: digest('account-signup-idempotency-v1', idempotencyKey),
       requestHmac: digest('account-signup-request-v1', requestFingerprint),
       accountId: crypto.randomUUID(), operationId: crypto.randomUUID(), username };
@@ -109,10 +114,10 @@ export function createCanonicalCoordinatorAdmission({ reserverPool, binderPool, 
       try {
         await assertRestrictedV4BridgeLogin(client, 'binder');
         const keyHash = crypto.createHash('sha256').update('activitypods:account-reservation:key:v1\0')
-          .update(PROVIDER + '/provider').update('\0').update(appScope).update('\0').update(idempotencyKey).digest();
+          .update(providerOrigin() + '/provider').update('\0').update(appScope).update('\0').update(idempotencyKey).digest();
         const bound = await client.query('SELECT paper_account_reservation_proof.bind_v4_signup($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) AS bound',
-          [reservationId, PROVIDER + '/provider', appScope, keyHash, Buffer.from(requestFingerprint, 'hex'),
-            PROVIDER, appClientId, scope.accountId, scope.operationId, hmacKeyVersion, scope.idempotencyHmac, scope.requestHmac]);
+          [reservationId, providerOrigin() + '/provider', appScope, keyHash, Buffer.from(requestFingerprint, 'hex'),
+            providerOrigin(), appClientId, scope.accountId, scope.operationId, hmacKeyVersion, scope.idempotencyHmac, scope.requestHmac]);
         if (bound.rows[0]?.bound !== true) deny();
       } catch (error) { discard = true; throw error; }
       finally { client.release(discard); }

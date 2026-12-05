@@ -1,0 +1,95 @@
+name: Paper hosted staging release mode
+on:
+  pull_request:
+    paths:
+      - 'pod-provider/backend/utils/paper-release-mode.js'
+      - 'pod-provider/backend/utils/paper-hosted-helper-config.js'
+      - 'pod-provider/backend/utils/paper-hosted-helper-transport.js'
+      - 'pod-provider/backend/utils/paper-hosted-peer-channel.js'
+      - 'pod-provider/backend/tests/paper-hosted-peer-channel.test.cjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-issuer-https.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-peer-https*.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-helper-runtime*.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-start-*.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-provider-precompletion*.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-provider-https.mjs'
+      - 'pod-provider/backend/services/utils/atproto-hosted-precompletion.js'
+      - 'pod-provider/backend/services/utils/atproto-account-coordinated-signup.js'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-reconcile-once.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-private-resolver*.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-rpc-codec.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-coordinator-protocol*.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-dataset-protocol*.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-creation-evidence*.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-claim-issuer-protocol.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-fuseki-provisioning*.mjs'
+      - 'pod-provider/backend/utils/paper-postgres-tls.js'
+      - 'pod-provider/backend/scripts/sign-staging-authorization.cjs'
+      - 'pod-provider/backend/scripts/paper-hosted-railway-launch*.py'
+      - 'pod-provider/backend/tests/paper-release-mode-node.test.cjs'
+      - 'pod-provider/backend/tests/paper-hosted-reconciler-node.test.cjs'
+      - 'pod-provider/backend/tests/paper-hosted-staging-gates-node.test.cjs'
+      - 'pod-provider/backend/tests/paper-hosted-staging-durable-grant-node.test.cjs'
+      - 'pod-provider/backend/services/provider-capabilities.service.js'
+      - 'pod-provider/backend/candidates/browser-signup-transaction.js'
+      - 'pod-provider/backend/candidates/journal-bound-consent-issuer.js'
+      - 'pod-provider/backend/candidates/local-browser-signup-verifier.js'
+      - 'pod-provider/backend/candidates/postgres-account-lifecycle.js'
+      - 'pod-provider/backend/candidates/provider-browser-enrollment.js'
+      - 'pod-provider/backend/candidates/provider-enrollment-handoff.js'
+      - 'pod-provider/backend/services/unified-account-api.service.js'
+      - 'pod-provider/backend/utils/paper-deployment-scope.js'
+      - 'pod-provider/backend/services/utils/disposable-provider-identity.js'
+      - 'pod-provider/backend/services/utils/atproto-account-coordinator-client.js'
+      - 'pod-provider/backend/services/utils/atproto-dataset-admin-delegation.js'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/account-reservation-*.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/canonical-coordinator-admission.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/pg-v4-bridge-role-admission.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-admin-claim-service.mjs'
+      - '.github/workflows/paper-hosted-staging-release-mode.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: paper-hosted-staging-release-mode-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  release-mode:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      # The release-mode module and its tests use only Node built-ins.
+      - name: Signed authorization, environment binding and fail-closed checks
+        run: node --test pod-provider/backend/tests/paper-release-mode-node.test.cjs
+      - name: Install locked backend dependencies
+        run: npm ci --prefix pod-provider/backend --ignore-scripts --no-audit --no-fund
+      - name: Signup gates open only under a verified hosted-staging authorization
+        run: node --test pod-provider/backend/tests/paper-hosted-staging-gates-node.test.cjs
+      - name: Durable account grants require a signed, fully bound challenge
+        run: node --test pod-provider/backend/tests/paper-hosted-staging-durable-grant-node.test.cjs
+      - name: Hosted dataset one-dispatch and pinned request regression
+        run: node --test pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-fuseki-provisioning.test.mjs
+      - name: Hosted coordinator authenticated message contract
+        run: node --test pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-coordinator-protocol.test.mjs
+      - name: Bounded private DNS and address selection
+        run: node --test pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-private-resolver.test.mjs
+      - name: Hosted dataset administrator authenticated message contract
+        run: node --test pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-dataset-protocol.test.mjs
+      - name: Fixed hosted peer RPC routes and role isolation
+        run: node --test pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-peer-https.test.mjs
+      - name: Independently signed peer channel admission
+        run: node --test pod-provider/backend/tests/paper-hosted-peer-channel.test.cjs
+      - name: Independent historical dataset receipt verification
+        run: node --test pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-creation-evidence.test.mjs
+      - name: Signed exact-scope reconciliation admission and offline signer
+        run: node --test pod-provider/backend/tests/paper-hosted-reconciler-node.test.cjs
+      - name: Isolated helper runtime and shutdown regression
+        run: node --test pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-helper-runtime.test.mjs
+      - name: Railway private-file bootstrap regression
+        run: python3 -I -S pod-provider/backend/scripts/paper-hosted-railway-launch-test.py
+      - name: Paired provider peer identity separation
+        run: node --test pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-provider-precompletion.test.mjs

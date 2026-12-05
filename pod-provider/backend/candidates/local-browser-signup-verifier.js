@@ -1,4 +1,5 @@
 'use strict';
+const { isHostedStaging } = require('../utils/paper-release-mode');
 
 const crypto = require('node:crypto');
 const api = require('../services/unified-account-api.service').methods;
@@ -11,6 +12,7 @@ function refuse() {
   throw Object.assign(new Error('Local signup verification refused'), { retryable: false });
 }
 function gate(env) {
+  if (env === process.env && isHostedStaging()) return;
   if (
     env.NODE_ENV !== 'test' ||
     env.APODS_ACCOUNT_COORDINATOR_DISPOSABLE !== 'confirmed' ||

@@ -19,9 +19,10 @@ import { verifyScopedDatasetClaim } from './dataset-claim-codec.mjs';
 import { issueBoundDatasetClaim } from './account-reservation-issuer.mjs';
 import { proveHostedIssuerNetwork } from './hosted-issuer-network-proof.mjs';
 import { proveHostedFusekiRecovery } from './hosted-fuseki-recovery-proof.mjs';
+import {proveHostedProviderChannel} from './hosted-provider-peer-proof.mjs';
 import {
   openHostedPrecompletionAuthority, openHostedClaimLeaseAuthority,
-  makeAccountReservationAuthority, openHostedDatasetClaimIssuer, openHostedDatasetClaimAuthority, openHostedCoordinatorProtocol
+  makeAccountReservationAuthority, openHostedDatasetClaimIssuer, openHostedDatasetClaimAuthority, openHostedCoordinatorProtocol, openHostedCoordinatorServer
 } from './account-reservation-authority.mjs';
 
 const DB = 'atproto_signed_repo_proof_test';
@@ -618,6 +619,23 @@ try {
         assert.equal(ledger.rowCount,1);assert.equal(ledger.rows[0].state,'side_effects_started');
         assert(ledger.rows[0].signup_claimed_at instanceof Date);
         assert.equal(ledger.rows[0].lease_expires_at.getTime(),receipt.ticket.claim.expiresAtMs);
+        await root.query('UPDATE '+SCHEMA+'.hosted_reservation_scopes SET daily_limit=6');
+        await proveHostedProviderChannel({channel:'coordinator',directory,operator,publicKey:claim.publicKey,secret,
+          openServer:openHostedCoordinatorServer,exercise:async({client,wrongPeer,withdraw,restore})=>{
+            const remoteGrant={...grant,username:'claimtest-'+crypto.randomBytes(5).toString('hex'),
+              idempotencyKey:crypto.randomUUID(),requestFingerprint:digest('real provider mTLS'),dailyLimit:6};
+            const input={grant:remoteGrant,username:remoteGrant.username,appClientId:CLIENT_ID};
+            await assert.rejects(wrongPeer.call('reserve',input));
+            const count=await root.query('SELECT count(*)::int AS n FROM '+SCHEMA+'.reservations WHERE username=$1',[remoteGrant.username]);
+            assert.equal(count.rows[0].n,0);
+            const remote=await client.call('reserve',input);assert.equal(remote.admission.fenceToken,undefined);
+            await assert.rejects(client.call('reserve',input));
+            assert.deepEqual(await client.call('consume',remote),{admitted:true});
+            await assert.rejects(client.call('consume',remote));
+            await withdraw();await assert.rejects(client.call('reserve',input));await restore();
+            const found=await root.query('SELECT state,signup_claimed_at FROM '+SCHEMA+'.reservations WHERE reservation_id=$1',[remote.admission.reservationId]);
+            assert.equal(found.rowCount,1);assert.equal(found.rows[0].state,'side_effects_started');assert(found.rows[0].signup_claimed_at instanceof Date);
+          }});
         await fs.unlink(process.env.PAPER_HELPER_TRANSPORT_FILE);
         await assert.rejects(first.reserve(request()));
         await assert.rejects(second.consume(consumes[accepted]));
@@ -625,7 +643,8 @@ try {
       }finally{await Promise.allSettled([first.close(),second?.close()]);}
       console.log('HOSTED_COORDINATOR_COMPOSED '+JSON.stringify({realPg18:true,verifiedTls:true,independentIssuerProcess:true,
         oneReservationAcrossPools:true,oneSignupClaimAcrossPools:true,exactResponseBinding:true,noFenceExposed:true,
-        transportWithdrawalDenied:true,productionReleased:false}));
+        transportWithdrawalDenied:true,providerCoordinatorMutualTls:true,alternateProviderDenied:true,
+        peerWithdrawalDenied:true,productionReleased:false}));
     }});
   console.log('HOSTED_RESERVATION_TLS_PROOF ' + JSON.stringify({
     realPg18: true, verifiedTls: true, wrongHostnameDenied: true,

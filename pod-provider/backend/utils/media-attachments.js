@@ -131,6 +131,24 @@ const copyOptionalFields = (src, dst, type = dst.type ?? src.type) => {
   for (const key of PRESENTATION_KEYS) {
     if (src[key] === GIF_PRESENTATION && type === 'Video') dst[key] = GIF_PRESENTATION;
   }
+  // A video's poster frame (Mastodon reads `icon` as the thumbnail): one
+  // https image, as a URL or an Image with an image/* type.
+  const icon = toPoster(src.icon);
+  if (icon != null) dst.icon = icon;
+};
+
+const toPoster = value => {
+  const candidate = Array.isArray(value) ? value[0] : value;
+  if (typeof candidate === 'string') return /^https:\/\/\S+$/.test(candidate) ? candidate : null;
+  if (!candidate || typeof candidate !== 'object') return null;
+  if (candidate.type !== undefined && candidate.type !== 'Image') return null;
+  const url = typeof candidate.url === 'string' ? candidate.url : null;
+  if (!url || !/^https:\/\/\S+$/.test(url)) return null;
+  const poster = { type: 'Image', url };
+  if (typeof candidate.mediaType === 'string' && /^image\/[\w.+-]+$/.test(candidate.mediaType)) {
+    poster.mediaType = candidate.mediaType;
+  }
+  return poster;
 };
 
 const GIF_PRESENTATION = 'gif';
@@ -186,6 +204,7 @@ const OPTIONAL_FIELDS = [
   'digestMultibase',
   'focalPoint',
   'blurhash',
+  'icon',
   ...PRESENTATION_KEYS
 ];
 

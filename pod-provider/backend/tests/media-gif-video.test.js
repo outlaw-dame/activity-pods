@@ -287,6 +287,17 @@ describe('posts attaching the file', () => {
     }
   });
 
+  test('an attachment written with href keeps the poster when it is rebuilt with url', async () => {
+    const { attachment } = await post(
+      create([PUBLIC], { type: 'Image', href: FILE, mediaType: 'image/gif', name: 'dancing cat' }),
+      {
+        file: publicResult()
+      }
+    );
+    expect(attachment).toMatchObject({ ...asVideo });
+    expect(attachment.href).toBeUndefined();
+  });
+
   test('a public post made while the file is still in the private tier (before promotion) is a Video too', async () => {
     // holdPublic makes the file public before the post is delivered, and its
     // readers are sent to the private-tier MP4 through a signed link until
@@ -363,6 +374,24 @@ describe('FEP-1311 normalisation keeps the GIF presentation', () => {
       url: 'https://remote.example/a.mp4',
       mediaType: 'video/mp4',
       'apods:presentation': 'gif'
+    });
+  });
+
+  test('a poster is kept only as one https image', () => {
+    const base = { type: 'Video', href: 'https://pod.example/alice/files/a', mediaType: 'video/mp4' };
+    const poster = icon => normalizeMediaAttachment({ ...base, icon }).icon;
+    expect(poster({ type: 'Image', url: 'https://media.example/p.webp', mediaType: 'image/webp' })).toEqual({
+      type: 'Image',
+      url: 'https://media.example/p.webp',
+      mediaType: 'image/webp'
+    });
+    expect(poster('https://media.example/p.webp')).toBe('https://media.example/p.webp');
+    expect(poster('http://media.example/p.webp')).toBeUndefined();
+    expect(poster({ type: 'Link', url: 'https://media.example/p.webp' })).toBeUndefined();
+    expect(poster({ type: 'Image', url: 'javascript:alert(1)' })).toBeUndefined();
+    expect(poster({ type: 'Image', url: 'https://media.example/p.webp', mediaType: 'text/html' })).toEqual({
+      type: 'Image',
+      url: 'https://media.example/p.webp'
     });
   });
 

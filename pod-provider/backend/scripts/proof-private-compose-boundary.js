@@ -27,7 +27,7 @@ assert(Array.isArray(redisCommand) && redisCommand.includes('noeviction') &&
        redisCommand.includes('--appendonly') && redisCommand.includes('yes'),
   'Redis persistence and work-queue non-eviction defaults must be explicit');
 const secret = services.fuseki.environment.ADMIN_PASSWORD;
-assert(secret && secret === process.env.SEMAPPS_JENA_PASSWORD &&
+assert(secret && secret === (process.env.SEMAPPS_TRIPLESTORE_PASSWORD || process.env.SEMAPPS_JENA_PASSWORD) &&
        secret !== 'admin' && Buffer.byteLength(secret, 'utf8') >= 24,
   'Fuseki admin password must be supplied and sufficiently strong');
 assert((services.arena.profiles || []).includes('admin'));

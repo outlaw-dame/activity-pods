@@ -168,7 +168,8 @@ Startup checks, on by default with no off switch:
 
 `NODE_ENV=production`, `SEMAPPS_HOME_URL` and `SEMAPPS_FRONTEND_URL` (the two
 public domains, with a trailing slash), `SEMAPPS_SPARQL_ENDPOINT=http://fuseki.railway.internal:3030/`,
-`SEMAPPS_JENA_USER=admin`, `SEMAPPS_REDIS_CACHE_URL` / `SEMAPPS_QUEUE_SERVICE_URL` /
+`SEMAPPS_JENA_USER=admin` (or the store-neutral `SEMAPPS_TRIPLESTORE_URL`, `SEMAPPS_TRIPLESTORE_USER` and
+`SEMAPPS_TRIPLESTORE_PASSWORD`, which mean the same; set one name of each pair, not both), `SEMAPPS_REDIS_CACHE_URL` / `SEMAPPS_QUEUE_SERVICE_URL` /
 `SEMAPPS_REDIS_OIDC_PROVIDER_URL` / `REDIS_URL` on Valkey databases 0, 1, 2 and 3,
 `SEMAPPS_SHAPE_REPOSITORY_URL=https://shapes.activitypods.org/`, mail off,
 `SIDECAR_DELIVERY_HANDOFF_URL=http://fedify-sidecar.railway.internal:8080/webhook/outbox`,

@@ -3,6 +3,7 @@ const urlJoin = require('url-join');
 const fetch = require('node-fetch');
 const CONFIG = require('../../config/config');
 const { createDelegatedDisposableDataset } = require('../utils/atproto-dataset-admin-delegation');
+const { podDatasetNameProblem } = require('../../utils/pod-dataset-name');
 
 const WEBACL_GRAPH = 'http://semapps.org/webacl';
 const MIRROR_GRAPH = 'http://semapps.org/mirror';
@@ -20,6 +21,19 @@ module.exports = {
       },
       async handler(ctx) {
         const { dataset } = ctx.params;
+
+        // Only names both Fuseki and Oxigraph accept, so that every Pod can move between them. Checked before the
+        // existence check on purpose: that check puts the name in an admin URL, and before launch no Pod has an
+        // invalid name to re-provision (the audit script lists any).
+        const problem = podDatasetNameProblem(dataset);
+        if (problem) {
+          throw new MoleculerError(
+            `Dataset name "${dataset}" is invalid for provisioning: it ${problem}`,
+            400,
+            'INVALID_DATASET_NAME',
+            { dataset, problem }
+          );
+        }
 
         if (dataset.endsWith('Acl') || dataset.endsWith('Mirror')) {
           throw new MoleculerError(

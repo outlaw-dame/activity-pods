@@ -50,6 +50,7 @@ const FORBIDDEN_HOSTS = Object.freeze(['plc.directory', 'bsky.social', 'bsky.app
 // a nonempty privileged credential is an immediate release refusal.
 const HOSTED_PROVIDER_PRIVILEGED_ENV = Object.freeze([
   'SEMAPPS_JENA_PASSWORD',
+  'SEMAPPS_TRIPLESTORE_PASSWORD',
   'ATPROTO_REPO_PROOF_DSN',
   'PGPASSWORD',
   'PGUSER',

@@ -108,7 +108,8 @@ test('the environment must be production hosted-staging with no test fuses', () 
 test('hosted provider authorization refuses inherited administrator or issuer credentials', () => {
   const signed = sign(payload());
   for (const key of [
-    'SEMAPPS_JENA_PASSWORD', 'ATPROTO_REPO_PROOF_DSN', 'PGPASSWORD', 'PGUSER',
+    'SEMAPPS_JENA_PASSWORD', 'SEMAPPS_TRIPLESTORE_PASSWORD',
+    'ATPROTO_REPO_PROOF_DSN', 'PGPASSWORD', 'PGUSER',
     'DATASET_ADMIN_AGENT_DSN', 'DATASET_ADMIN_FUSEKI_PASSWORD',
     'DATASET_ADMIN_SIGNER_PRIVATE_KEY', 'ACCOUNT_COORDINATOR_WORKER_DSN',
     'ACCOUNT_COORDINATOR_ISSUER_KEY', 'ACCOUNT_ISSUER_DSN',

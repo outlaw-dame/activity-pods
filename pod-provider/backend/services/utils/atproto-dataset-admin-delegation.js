@@ -17,7 +17,7 @@ const { ownerWebId } = require('./disposable-provider-identity');
 const ENDPOINT = 'http://127.0.0.1:3042/v1/provision';
 const DATASET = /^claimtest-[a-z0-9]{8,24}$/u;
 const FORBIDDEN_ENV = Object.freeze([
-  'SEMAPPS_JENA_PASSWORD',
+  'SEMAPPS_JENA_PASSWORD','SEMAPPS_TRIPLESTORE_PASSWORD',
   'ATPROTO_REPO_PROOF_DSN',
   'PGPASSWORD',
   'PGUSER',

@@ -14,6 +14,7 @@ import mode from '../../utils/paper-release-mode.js';
 import wire from '../../services/utils/atproto-account-coordinator-client.js';
 import { createHostedIssuerRequest, verifyHostedIssuerResponse } from './hosted-claim-issuer-protocol.mjs';
 import { verifyScopedDatasetClaim } from './dataset-claim-codec.mjs';
+import { issueBoundDatasetClaim } from './account-reservation-issuer.mjs';
 import {
   openHostedPrecompletionAuthority, openHostedClaimLeaseAuthority,
   makeAccountReservationAuthority, openHostedDatasetClaimIssuer
@@ -129,6 +130,27 @@ const hashKey = (app, key) => crypto.createHash('sha256')
   .update(PROVIDER).update('\0').update(app).update('\0').update(key).digest();
 
 try {
+  // The pure codec refactor must not broaden the older fixture issuer gate.
+  // Refuse a redirected Fuseki scope before touching the lease authority.
+  try {
+    Object.assign(process.env, {
+      ATPROTO_REPO_PROOF_DISPOSABLE: 'confirmed',
+      ATPROTO_FUSEKI_ISOLATION_DISPOSABLE: 'confirmed',
+      APODS_ACCOUNT_RESERVATION_DISPOSABLE: 'confirmed',
+      APODS_DATASET_CLAIM_ISSUER_DISPOSABLE: 'confirmed',
+      FUSEKI_ISOLATION_URL: 'http://127.0.0.1:3049'
+    });
+    let leaseReads=0;
+    await assert.rejects(issueBoundDatasetClaim({
+      authority: {async getDatasetClaimLease(){leaseReads++;return new Date(Date.now()+60000);}},
+      privateKey:claim.privateKey, fence:{reservationId:crypto.randomUUID()},
+      dataset:'claimtest-fixture01'
+    }), e=>e?.code==='ACCOUNT_CLAIM_ISSUER_DENIED');
+    assert.equal(leaseReads,0);
+  } finally {
+    for(const key of Object.keys(process.env))delete process.env[key];
+    Object.assign(process.env,savedEnv);
+  }
   const initial = await root.query("SELECT current_database() AS db, to_regnamespace($1) AS schema", [SCHEMA]);
   assert.equal(initial.rows[0].db, DB);
   assert.equal(initial.rows[0].schema, null, 'Fresh dedicated proof database required');

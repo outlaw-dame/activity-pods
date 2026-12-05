@@ -210,19 +210,24 @@ describe('posts attaching the file', () => {
    * in the order moleculer.config.js gives them, and returns what the outbox
    * would store and deliver.
    */
-  const post = async (activity, { file, filePublic = false, privacy = settings(), bindingSecret = BINDING_SECRET }) => {
+  const post = async (
+    activity,
+    { file, filePublic = false, privacy = settings(), bindingSecret = BINDING_SECRET, extraHandlers = {} }
+  ) => {
     const calls = [];
     const handlers = {
       'ldp.resource.getTypes': ({ resourceUri }) => (resourceUri === FILE ? [FILE_TYPE] : []),
       'ldp.resource.get': ({ resourceUri }) => {
-        if (resourceUri !== FILE || !file) throw Object.assign(new Error('not found'), { code: 404 });
-        return file;
+        const current = typeof file === 'function' ? file() : file;
+        if (resourceUri !== FILE || !current) throw Object.assign(new Error('not found'), { code: 404 });
+        return current;
       },
       'webacl.resource.isPublic': () => filePublic,
       'webacl.resource.addRights': () => {},
       'webacl.resource.removeRights': () => {},
       'media-pipeline-emitter.promote': () => ({ queued: true }),
-      'activitypub.activity.getRecipients': () => []
+      'activitypub.activity.getRecipients': () => [],
+      ...extraHandlers
     };
     const ctx = {
       params: { collectionUri: `${ALICE}/outbox`, ...activity },
@@ -236,6 +241,7 @@ describe('posts attaching the file', () => {
     };
     let stored;
     const outbox = async c => {
+      calls.push('outbox.deliver');
       stored = c.params;
       return c.params;
     };
@@ -425,5 +431,139 @@ describe('FEP-1311 normalisation keeps the GIF presentation', () => {
     ).toBe('Image');
     const audio = { type: 'Audio', url: 'https://remote.example/a.m4a', mediaType: 'video/mp4' };
     expect(normalizeMediaAttachment(audio)).toBe(audio);
+  });
+});
+
+describe('a post waits for its GIF to be processed', () => {
+  const holding = (overrides = {}) => ({
+    ...readMediaPrivacySettings({}),
+    mediaUrlSigningSecret: MEDIA_SECRET,
+    gifHoldMs: 2000,
+    gifHoldPollMs: 10,
+    ...overrides
+  });
+  const create = (to, attachment = { type: 'Image', url: FILE, mediaType: 'image/gif' }) => ({
+    type: 'Create',
+    actor: ALICE,
+    to,
+    object: { type: 'Note', attributedTo: ALICE, content: 'look', attachment: [attachment] }
+  });
+
+  // The post helper of the block above, reached through a fresh describe.
+  const postWith = async (activity, options) => {
+    const calls = [];
+    let file = options.initial;
+    let polls = 0;
+    const handlers = {
+      'ldp.resource.getTypes': ({ resourceUri }) => (resourceUri === FILE ? [FILE_TYPE] : []),
+      'ldp.resource.get': ({ resourceUri }) => {
+        if (resourceUri !== FILE) throw Object.assign(new Error('not found'), { code: 404 });
+        polls += 1;
+        if (options.arriveAfterPolls != null && polls > options.arriveAfterPolls && options.arrives) {
+          file = options.arrives();
+        }
+        return file;
+      },
+      'webacl.resource.isPublic': () => false,
+      'webacl.resource.addRights': () => {},
+      'webacl.resource.removeRights': () => {},
+      'media-pipeline-emitter.isActive': () => options.active !== false,
+      'media-pipeline-emitter.promote': () => ({ queued: true }),
+      'activitypub.activity.getRecipients': () => []
+    };
+    const warnings = [];
+    const ctx = {
+      params: { collectionUri: `${ALICE}/outbox`, ...activity },
+      meta: {},
+      service: { logger: { warn: message => warnings.push(message), error: () => {}, info: () => {} } },
+      call: async (action, params) => {
+        calls.push(action);
+        if (!handlers[action]) throw new Error(`unexpected call ${action}`);
+        return handlers[action](params);
+      }
+    };
+    let stored;
+    const outbox = async c => {
+      calls.push('outbox.deliver');
+      stored = c.params;
+      return c.params;
+    };
+    const normalize = MediaAttachmentsMiddleware().localAction(outbox, { name: 'activitypub.outbox.post' });
+    const audience = MediaAudienceMiddleware({
+      baseUrl: BASE,
+      settings: options.privacy || holding(),
+      origins: ORIGINS,
+      bindingSecret: BINDING_SECRET
+    }).localAction(normalize, { name: 'activitypub.outbox.post' });
+    const started = Date.now();
+    await audience(ctx);
+    const object = stored.object || stored;
+    return { attachment: [].concat(object.attachment)[0], calls, warnings, elapsed: Date.now() - started };
+  };
+
+  test('a public post is promoted first and goes out once the MP4 is ready, already a GIF-presented Video', async () => {
+    const { attachment, calls } = await postWith(create([PUBLIC]), {
+      initial: uploadedGif(),
+      arrives: publicResult,
+      arriveAfterPolls: 3
+    });
+    expect(attachment).toMatchObject({ type: 'Video', mediaType: 'video/mp4', presentation: 'gif' });
+    const promotes = calls.filter(call => call === 'media-pipeline-emitter.promote');
+    expect(promotes).toHaveLength(1);
+    expect(calls.indexOf('media-pipeline-emitter.promote')).toBeLessThan(calls.indexOf('outbox.deliver'));
+  });
+
+  test('a followers-only post waits for the upload-time result, without promoting', async () => {
+    const { attachment, calls } = await postWith(create([`${ALICE}/followers`]), {
+      initial: uploadedGif(),
+      arrives: privateResult,
+      arriveAfterPolls: 3
+    });
+    expect(attachment).toMatchObject({ type: 'Video', mediaType: 'video/mp4', presentation: 'gif' });
+    expect(calls).not.toContain('media-pipeline-emitter.promote');
+  });
+
+  test('a GIF already processed for this audience is not held or promoted again', async () => {
+    const { calls } = await postWith(create([PUBLIC]), { initial: publicResult() });
+    expect(calls.filter(call => call === 'media-pipeline-emitter.promote')).toHaveLength(1); // after delivery, as before
+    expect(calls.indexOf('media-pipeline-emitter.promote')).toBeGreaterThan(calls.indexOf('outbox.deliver'));
+    expect(calls).not.toContain('media-pipeline-emitter.isActive');
+  });
+
+  test('without a media pipeline the post goes out at once, as written', async () => {
+    const { attachment, elapsed } = await postWith(create([`${ALICE}/followers`]), {
+      initial: uploadedGif(),
+      active: false
+    });
+    expect(attachment).toMatchObject({ type: 'Image', mediaType: 'image/gif' });
+    expect(attachment.presentation).toBeUndefined();
+    expect(elapsed).toBeLessThan(500);
+  });
+
+  test('past the limit the post goes out as written, with a warning', async () => {
+    const { attachment, warnings, elapsed } = await postWith(create([`${ALICE}/followers`]), {
+      initial: uploadedGif(),
+      privacy: holding({ gifHoldMs: 100 })
+    });
+    expect(attachment).toMatchObject({ type: 'Image', mediaType: 'image/gif' });
+    expect(elapsed).toBeGreaterThanOrEqual(100);
+    expect(warnings.some(message => /before the media pipeline finished 1 GIF/.test(message))).toBe(true);
+  });
+
+  test('other uploads are never held', async () => {
+    const png = { ...uploadedGif(), 'semapps:mimeType': 'image/png' };
+    const { calls } = await postWith(
+      create([`${ALICE}/followers`], { type: 'Image', url: FILE, mediaType: 'image/png' }),
+      {
+        initial: png
+      }
+    );
+    expect(calls).not.toContain('media-pipeline-emitter.isActive');
+  });
+
+  test('the hold is on by default, 20 s at most, and POD_MEDIA_GIF_HOLD_MS=0 turns it off', () => {
+    expect(readMediaPrivacySettings({}).gifHoldMs).toBe(20_000);
+    expect(readMediaPrivacySettings({ POD_MEDIA_GIF_HOLD_MS: '0' }).gifHoldMs).toBe(0);
+    expect(readMediaPrivacySettings({ POD_MEDIA_GIF_HOLD_MS: '999999' }).gifHoldMs).toBe(120_000);
   });
 });

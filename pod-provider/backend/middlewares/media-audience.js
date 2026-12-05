@@ -40,6 +40,15 @@
  * post waits for it at most POD_MEDIA_PROMOTE_WAIT_MS (3 s); slower
  * promotions finish in the background.
  *
+ * A post attaching an uploaded GIF is held until the pipeline's result for it
+ * is on the file (POD_MEDIA_GIF_HOLD_MS, 20 s at most), so it goes out already
+ * describing what readers get: the pipeline publishes an opaque animated GIF
+ * as a silent MP4, and a post sent before that would call it an image/gif
+ * while its URL serves video. For a public post the file is promoted first and
+ * the post waits for the public result. Mastodon and Bluesky's app wait for
+ * processed media in the same way. Without a pipeline, or past the limit, the
+ * post goes out as written.
+ *
  * Failures to grant are logged and never fail the post.
  */
 
@@ -368,6 +377,69 @@ const MediaAudienceMiddleware = ({
     }
   };
 
+  /**
+   * Holds the post until every attached upload that was a GIF has the
+   * pipeline's result: any result for a non-public post, the public-tier one
+   * for a public post (asked for here, before delivery). Returns the files
+   * promoted here, so they are not promoted a second time after delivery.
+   */
+  const holdForGifResults = async (ctx, files, { isPublic, settings, logger }) => {
+    const promoted = new Set();
+    if (!(settings.gifHoldMs > 0)) return promoted;
+    const readFile = async resourceUri => {
+      try {
+        return await ctx.call('ldp.resource.get', { resourceUri, accept: 'application/ld+json', webId: 'system' });
+      } catch {
+        return null;
+      }
+    };
+    const pipelineVisibility = file => file?.['apods:mediaPipelineVisibility'] ?? file?.mediaPipelineVisibility;
+    const isReady = file => (isPublic ? pipelineVisibility(file) === 'public' : Boolean(pipelineVisibility(file)));
+
+    const waiting = new Set();
+    for (const resourceUri of files) {
+      const file = await readFile(resourceUri);
+      if (!file || baseMimeType(file['semapps:mimeType'] ?? file.mimeType) !== 'image/gif' || isReady(file)) continue;
+      waiting.add(resourceUri);
+    }
+    if (waiting.size === 0) return promoted;
+
+    let active = false;
+    try {
+      active = Boolean(await ctx.call('media-pipeline-emitter.isActive'));
+    } catch {
+      active = false;
+    }
+    if (!active) return promoted;
+
+    if (isPublic) {
+      for (const resourceUri of [...waiting]) {
+        try {
+          const { queued } = (await ctx.call('media-pipeline-emitter.promote', { resourceUri })) || {};
+          if (queued) promoted.add(resourceUri);
+          else waiting.delete(resourceUri);
+        } catch (error) {
+          waiting.delete(resourceUri);
+          logger.warn(`[MediaAudience] Could not promote ${resourceUri} to the public tier: ${error.message}`);
+        }
+      }
+    }
+
+    const deadline = Date.now() + settings.gifHoldMs;
+    while (waiting.size > 0 && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, Math.max(10, settings.gifHoldPollMs ?? 250)));
+      for (const resourceUri of [...waiting]) {
+        if (isReady(await readFile(resourceUri))) waiting.delete(resourceUri);
+      }
+    }
+    if (waiting.size > 0) {
+      logger.warn(
+        `[MediaAudience] Sending a post before the media pipeline finished ${waiting.size} GIF(s); held ${settings.gifHoldMs} ms`
+      );
+    }
+    return promoted;
+  };
+
   /** Asks the pipeline to promote files, all at once; waits at most promoteWaitMs. */
   const promoteAll = async (ctx, files, settings, logger) => {
     if (files.length === 0) return;
@@ -557,6 +629,15 @@ const MediaAudienceMiddleware = ({
         // another post relies on them; files already public stay as they were.
         const held = isPublic ? await holdPublic(ctx, files, logger) : [];
 
+        // An uploaded GIF may become a video: wait for the pipeline's result so
+        // the post goes out describing what its readers will get.
+        let promotedEarly = new Set();
+        try {
+          promotedEarly = await holdForGifResults(ctx, files, { isPublic, settings, logger });
+        } catch (error) {
+          logger.warn(`[MediaAudience] Could not wait for the media pipeline: ${error.message}`);
+        }
+
         // Size, duration and placeholder for every post; for a public post,
         // readers other than the owner are sent to the processed public copy
         // (MediaFileAccessMiddleware), so it can also describe those bytes:
@@ -578,7 +659,12 @@ const MediaAudienceMiddleware = ({
 
         try {
           if (isPublic) {
-            await promoteAll(ctx, [...files], settings, logger);
+            await promoteAll(
+              ctx,
+              [...files].filter(resourceUri => !promotedEarly.has(resourceUri)),
+              settings,
+              logger
+            );
           } else {
             const visibleRecipients = await ctx.call('activitypub.activity.getRecipients', {
               activity: result && typeof result === 'object' ? result : { ...activity, actor: actorUri }

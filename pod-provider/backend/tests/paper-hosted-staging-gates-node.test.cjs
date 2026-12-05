@@ -186,6 +186,27 @@ test('privileged dataset-admin HTTP listener can never bind a public interface',
   // PostgreSQL/Fuseki readback; this test has no external dependencies.
 });
 
+test('disposable coordinator and dataset client both reject inherited triplestore credentials', () => {
+  const safeFixture = {
+    NODE_ENV: 'test',
+    APODS_ACCOUNT_COORDINATOR_DISPOSABLE: 'confirmed',
+    APODS_ACCOUNT_RESERVATION_DISPOSABLE: 'confirmed',
+    ATPROTO_REPO_PROOF_DISPOSABLE: 'confirmed',
+    APODS_ATPROTO_DATASET_ADMIN_DELEGATION_DISPOSABLE: 'confirmed',
+    ATPROTO_FUSEKI_ISOLATION_DISPOSABLE: 'confirmed',
+    FUSEKI_ISOLATION_URL: 'http://127.0.0.1:3041'
+  };
+  setEnv(safeFixture);
+  assert.doesNotThrow(() => coordinatorClient.assertDisposable());
+  assert.doesNotThrow(() => datasetDelegation.assertDisposableProvider());
+
+  setEnv({ ...safeFixture, SEMAPPS_TRIPLESTORE_PASSWORD: 'privileged-only' });
+  assert.throws(() => coordinatorClient.assertDisposable(),
+    error => error.code === 'ACCOUNT_COORDINATOR_NOT_RELEASED');
+  assert.throws(() => datasetDelegation.assertDisposableProvider(),
+    error => error.code === 'DATASET_ADMIN_DELEGATION_PRIVILEGE_LEAK');
+});
+
 test('test mode keeps the fixed local scope; production has none', () => {
   setEnv({ NODE_ENV: 'test' });
   assert.equal(scope.deploymentScope(), scope.FIXTURE_SCOPE);

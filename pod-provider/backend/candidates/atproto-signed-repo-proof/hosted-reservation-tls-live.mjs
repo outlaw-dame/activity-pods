@@ -1,0 +1,265 @@
+/**
+ * Real disposable PostgreSQL 18/TLS acceptance of the hosted reservation
+ * adapters. No service listener, production credential, or actual identity.
+ * The CI runner maps two synthetic Railway-shaped DNS names to loopback.
+ */
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import dns from 'node:dns/promises';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { Pool } from 'pg';
+import mode from '../../utils/paper-release-mode.js';
+import {
+  openHostedPrecompletionAuthority, openHostedClaimLeaseAuthority,
+  makeAccountReservationAuthority
+} from './account-reservation-authority.mjs';
+
+const DB = 'atproto_signed_repo_proof_test';
+const HOST = 'postgres.railway.internal';
+const WRONG_HOST = 'wrong-postgres.railway.internal';
+const COORDINATOR = 'paper_account_hosted_coordinator_login';
+const ISSUER = 'paper_account_hosted_issuer_login';
+const SCHEMA = 'paper_account_reservation_proof';
+const ORIGIN = 'https://paper-hosted-fixture.up.railway.app';
+const PROVIDER = ORIGIN + '/provider';
+const APP = 'paper-approved-app';
+const PROJECT = crypto.randomUUID();
+const ENVIRONMENT = crypto.randomUUID();
+const savedEnv = { ...process.env };
+
+if (process.env.NODE_ENV !== 'test' ||
+    process.env.PAPER_HOSTED_RESERVATION_TLS_FIXTURE !== 'confirmed' ||
+    !process.env.RUNNER_TEMP?.startsWith('/') ||
+    !process.env.PAPER_HOSTED_TLS_CA_FILE?.startsWith(process.env.RUNNER_TEMP + '/')) {
+  throw Error('Hosted reservation TLS proof must remain strictly disposable');
+}
+for (const host of [HOST, WRONG_HOST]) {
+  const records = await dns.lookup(host, { all: true });
+  assert(records.length > 0 && records.every(r => r.address === '127.0.0.1'),
+    'Synthetic test database hosts must resolve exclusively to loopback');
+}
+const ca = await fs.readFile(process.env.PAPER_HOSTED_TLS_CA_FILE, 'utf8');
+const digest = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
+const caPin = digest(new crypto.X509Certificate(ca).raw);
+const operator = crypto.generateKeyPairSync('ed25519');
+const claim = crypto.generateKeyPairSync('ed25519');
+const trust = operator.publicKey.export({ type: 'spki', format: 'der' }).toString('base64');
+const claimPin = digest(claim.publicKey.export({ type: 'spki', format: 'der' }));
+const mac = () => crypto.randomBytes(32).toString('base64url');
+const coordinatorPassword = mac();
+const issuerPassword = mac();
+const issuerMacKey = mac();
+const directory = await fs.mkdtemp(path.join(process.env.RUNNER_TEMP, 'paper-hosted-pg-'));
+const authFile = path.join(directory, 'authorization.json');
+const configFile = path.join(directory, 'config.json');
+const root = new Pool({ host: '127.0.0.1', port: 5432, database: DB, user: 'paper_probe',
+  password: 'probe_local_only', ssl: false, max: 2, connectionTimeoutMillis: 3000,
+  statement_timeout: 5000, query_timeout: 6000, allowExitOnIdle: true });
+root.on('error', () => {});
+const resources = [];
+const write = async (file, content) => {
+  await fs.writeFile(file, content, { mode: 0o600 });
+  await fs.chmod(file, 0o600);
+};
+const configFor = async (role, host = HOST) => {
+  const coordinator = role === 'coordinator';
+  const now = Math.floor(Date.now() / 1000);
+  const service = crypto.randomUUID();
+  const privateDomain = 'paper-' + role + '.railway.internal';
+  const payload = Buffer.from(JSON.stringify({
+    v: 1, mode: 'hosted-staging-helper', role,
+    railwayProjectId: PROJECT, railwayEnvironmentId: ENVIRONMENT, railwayServiceId: service,
+    privateDomain, origins: { provider: ORIGIN,
+      frontend: 'https://paper-frontend-fixture.up.railway.app',
+      callback: 'https://paper-callback-fixture.up.railway.app',
+      plc: 'https://paper-plc-fixture.up.railway.app' },
+    postgres: { host, database: DB }, fuseki: 'http://fuseki.railway.internal:3030',
+    postgresCaSha256: caPin, claimIssuerKeySha256: claimPin,
+    notBefore: now - 1, expiresAt: now + 600
+  }));
+  const authorization = JSON.stringify({ payload: payload.toString('base64url'),
+    signature: crypto.sign(null, payload, operator.privateKey).toString('base64url') });
+  const config = JSON.stringify({
+    postgresDsn: 'postgres://' + (coordinator ? COORDINATOR : ISSUER) + ':' +
+      (coordinator ? coordinatorPassword : issuerPassword) + '@' + host + ':5432/' + DB,
+    postgresCaPem: ca, issuerMacKey,
+    ...(coordinator ? { providerMacKey: mac(),
+      claimIssuerPublicKeyPem: claim.publicKey.export({ type: 'spki', format: 'pem' }) } :
+      { claimSigningPrivateKeyPem: claim.privateKey.export({ type: 'pkcs8', format: 'pem' }) })
+  });
+  await write(authFile, authorization);
+  await write(configFile, config);
+  for (const key of Object.keys(process.env)) delete process.env[key];
+  Object.assign(process.env, {
+    NODE_ENV: 'production', PAPER_RELEASE_MODE: 'hosted-staging-helper',
+    PAPER_HELPER_AUTHORIZATION_FILE: authFile, PAPER_HELPER_CONFIG_FILE: configFile,
+    RAILWAY_PROJECT_ID: PROJECT, RAILWAY_ENVIRONMENT_ID: ENVIRONMENT,
+    RAILWAY_SERVICE_ID: service, RAILWAY_PRIVATE_DOMAIN: privateDomain
+  });
+  mode._resetForTests({ trustedKeys: [trust] });
+  return { authorization, config };
+};
+function restricted(login, password, host = HOST) {
+  const pool = new Pool({ host, port: 5432, database: DB, user: login, password,
+    ssl: { ca, rejectUnauthorized: true }, max: 1, connectionTimeoutMillis: 3000,
+    statement_timeout: 5000, query_timeout: 6000, allowExitOnIdle: true });
+  pool.on('error', () => {});
+  resources.push(() => pool.end());
+  return pool;
+}
+async function open(factory) {
+  const authority = await factory();
+  resources.push(() => authority.close());
+  return authority;
+}
+const unavailable = error => error?.code === 'HOSTED_RESERVATION_UNAVAILABLE';
+const unsafe = error => error?.code === 'ACCOUNT_RESERVATION_SQL_PRIVILEGES_UNSAFE';
+const permission = error => error?.code === '42501';
+const hashKey = (app, key) => crypto.createHash('sha256')
+  .update('activitypods:account-reservation:key:v1\0', 'utf8')
+  .update(PROVIDER).update('\0').update(app).update('\0').update(key).digest();
+
+try {
+  const initial = await root.query("SELECT current_database() AS db, to_regnamespace($1) AS schema", [SCHEMA]);
+  assert.equal(initial.rows[0].db, DB);
+  assert.equal(initial.rows[0].schema, null, 'Fresh dedicated proof database required');
+  await root.query(await fs.readFile(new URL('./pg-preaccount-reservations.sql', import.meta.url), 'utf8'));
+  const migration = await fs.readFile(new URL('./pg-hosted-precompletion-role.sql', import.meta.url), 'utf8');
+
+  // The additive hosted migration must not silently share fixture credentials.
+  await root.query('CREATE ROLE paper_old_fixture_login LOGIN');
+  await root.query('GRANT paper_account_proof_worker TO paper_old_fixture_login');
+  await assert.rejects(root.query(migration), /Fixture reservation roles still have members/);
+  await root.query('ROLLBACK');
+  await root.query('DROP ROLE paper_old_fixture_login');
+  await root.query(migration);
+  for (const [login, password, role] of [
+    [COORDINATOR, coordinatorPassword, 'paper_account_precompletion_worker'],
+    [ISSUER, issuerPassword, 'paper_account_hosted_issuer']
+  ]) {
+    // Names are constants and generated passwords use only base64url characters.
+    await root.query('CREATE ROLE ' + login + " LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE " +
+      "NOREPLICATION NOBYPASSRLS PASSWORD '" + password + "'");
+    await root.query('GRANT ' + role + ' TO ' + login + ' WITH INHERIT TRUE, SET FALSE, ADMIN FALSE');
+    await root.query('INSERT INTO ' + SCHEMA + '.hosted_reservation_scopes ' +
+      '(login_name,provider_id,app_client_id,daily_limit) VALUES($1,$2,$3,$4)', [login, PROVIDER, APP, 2]);
+  }
+
+  const config = await configFor('coordinator');
+  const coordinator = await open(openHostedPrecompletionAuthority);
+  const otherCell = await open(openHostedPrecompletionAuthority);
+  assert.deepEqual(Object.keys(coordinator).sort(), ['claimSignup','close','reserve','startSideEffects']);
+  assert.throws(() => makeAccountReservationAuthority({ workerPool: root }), /not released/);
+  await assert.rejects(openHostedClaimLeaseAuthority(), e => e?.code === 'HOSTED_HELPER_CONFIG_REFUSED');
+  const raw = restricted(COORDINATOR, coordinatorPassword);
+  const tls = await raw.query('SELECT ssl,version FROM pg_catalog.pg_stat_ssl WHERE pid=pg_backend_pid()');
+  assert.equal(tls.rows[0].ssl, true);
+  assert.match(tls.rows[0].version, /^TLSv1\.[23]$/u);
+
+  const input = { appClientId: APP, username: 'claimtest-' + crypto.randomBytes(5).toString('hex'),
+    idempotencyKey: crypto.randomUUID(), requestFingerprint: digest('request one'), dailyLimit: 2 };
+  const results = await Promise.all(Array.from({ length: 6 }, (_, i) =>
+    (i % 2 ? otherCell : coordinator).reserve(input)));
+  const receipt = results.find(r => r.outcome === 'reserved');
+  assert(receipt?.reservationId && receipt?.fenceToken);
+  assert.equal(results.filter(r => r.outcome === 'reserved').length, 1);
+  assert.equal(results.filter(r => r.outcome === 'already_reserved' && r.fenceToken === null).length, 5);
+  const fence = { appClientId: APP, idempotencyKey: input.idempotencyKey,
+    reservationId: receipt.reservationId, fenceToken: receipt.fenceToken };
+  const key = hashKey(APP, input.idempotencyKey);
+  const fp = Buffer.from(input.requestFingerprint, 'hex');
+  const webid = ORIGIN + '/' + input.username;
+  const reserveSql = 'SELECT * FROM ' + SCHEMA + '.hosted_reserve($1,$2,$3,$4,$5,$6,$7,$8)';
+  const reserveArgs = [PROVIDER, APP, key, fp, input.username, webid, 2, 120];
+  await assert.rejects(raw.query(reserveSql, [...reserveArgs.slice(0, 1), 'unapproved-app', ...reserveArgs.slice(2)]), permission);
+  await assert.rejects(raw.query(reserveSql, ['https://other.up.railway.app/provider', ...reserveArgs.slice(1)]), permission);
+  await assert.rejects(raw.query(reserveSql, [...reserveArgs.slice(0, 6), 3, 120]), permission);
+  await assert.rejects(raw.query(reserveSql.replace('hosted_reserve', 'reserve'), reserveArgs), permission);
+  await assert.rejects(raw.query('SELECT * FROM ' + SCHEMA + '.reservations'), permission);
+  await assert.rejects(raw.query('SELECT * FROM ' + SCHEMA + '.hosted_reservation_scopes'), permission);
+  await assert.rejects(raw.query('SET ROLE paper_account_precompletion_worker'), permission);
+  await assert.rejects(raw.query('SELECT ' + SCHEMA + '.hosted_dataset_claim_lease($1,$2,$3,$4,$5,$6)',
+    [PROVIDER, APP, receipt.reservationId, receipt.fenceToken, input.username, webid]), permission);
+  await assert.rejects(coordinator.reserve({ ...input, appClientId: 'unapproved-app' }), unavailable);
+
+  // Effective-grant drift is checked on an already open adapter as well as at startup.
+  const completeSig = SCHEMA + '.complete(text,text,bytea,uuid,uuid,text,text,text,text,bytea)';
+  for (const grant of ['EXECUTE ON FUNCTION ' + completeSig,
+    'SELECT (provider_id) ON ' + SCHEMA + '.hosted_reservation_scopes',
+    'CREATE ON SCHEMA public', 'pg_monitor']) {
+    await root.query('GRANT ' + grant + ' TO ' + COORDINATOR);
+    try { await assert.rejects(coordinator.reserve(input), unsafe); }
+    finally { await root.query('REVOKE ' + grant + ' FROM ' + COORDINATOR); }
+  }
+  await root.query('CREATE TABLE public.unrelated_private (secret text)');
+  await root.query('GRANT SELECT ON public.unrelated_private TO ' + COORDINATOR);
+  try { await assert.rejects(coordinator.reserve(input), unsafe); }
+  finally { await root.query('DROP TABLE public.unrelated_private'); }
+
+  assert.equal(await coordinator.startSideEffects({ ...fence, fenceToken: crypto.randomUUID() }), false);
+  const starts = await Promise.all([coordinator.startSideEffects(fence), otherCell.startSideEffects(fence)]);
+  assert.equal(starts.filter(Boolean).length, 1);
+  const invocation = { ...input, reservationId: receipt.reservationId };
+  assert.equal(await coordinator.claimSignup({ ...invocation, requestFingerprint: digest('different owner request') }), false);
+  const claims = await Promise.all([coordinator.claimSignup(invocation), otherCell.claimSignup(invocation)]);
+  assert.equal(claims.filter(Boolean).length, 1);
+  // Even with a real fence and claimed signup, no supplied hash can mark the identity complete.
+  await assert.rejects(raw.query('SELECT ' + SCHEMA + '.complete($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)',
+    [PROVIDER, APP, key, receipt.reservationId, receipt.fenceToken, webid, webid,
+      'did:plc:aaaaaaaaaaaaaaaaaaaaaaaa', ORIGIN, Buffer.alloc(32, 1)]), permission);
+
+  const second = { ...input, username: 'claimtest-' + crypto.randomBytes(5).toString('hex'),
+    idempotencyKey: crypto.randomUUID(), requestFingerprint: digest('request two') };
+  const secondReceipt = await coordinator.reserve(second);
+  assert.equal(secondReceipt.outcome, 'reserved');
+  assert.equal(await coordinator.claimSignup({ ...second, reservationId: receipt.reservationId }), false);
+  assert.equal((await coordinator.reserve({ ...second, username: 'claimtest-' + crypto.randomBytes(5).toString('hex'),
+    idempotencyKey: crypto.randomUUID(), requestFingerprint: digest('request three') })).outcome, 'quota_exceeded');
+  await root.query('DELETE FROM ' + SCHEMA + '.hosted_reservation_scopes WHERE login_name=$1', [COORDINATOR]);
+  await assert.rejects(coordinator.reserve(input), unavailable);
+  await root.query('INSERT INTO ' + SCHEMA + '.hosted_reservation_scopes VALUES($1,$2,$3,2)', [COORDINATOR, PROVIDER, APP]);
+  await fs.unlink(authFile);
+  await assert.rejects(coordinator.reserve(input), e => e?.code === 'HOSTED_HELPER_CONFIG_REFUSED');
+  await write(authFile, config.authorization);
+  await coordinator.close();
+  await otherCell.close();
+
+  // Same trusted CA but wrong DNS identity must fail actual TLS negotiation.
+  await configFor('coordinator', WRONG_HOST);
+  await assert.rejects(openHostedPrecompletionAuthority(), unavailable);
+
+  await configFor('issuer');
+  const issuer = await open(openHostedClaimLeaseAuthority);
+  assert.deepEqual(Object.keys(issuer).sort(), ['assertDatasetBinding','close','getDatasetClaimLease']);
+  assert.equal(await issuer.assertDatasetBinding(fence, input.username, webid), true);
+  assert(await issuer.getDatasetClaimLease(fence, input.username, webid) instanceof Date);
+  assert.equal(await issuer.getDatasetClaimLease({ ...fence, fenceToken: crypto.randomUUID() },
+    input.username, webid), null);
+  assert.equal(await issuer.assertDatasetBinding(fence, second.username, ORIGIN + '/' + second.username), false);
+  const rawIssuer = restricted(ISSUER, issuerPassword);
+  const issueSql = 'SELECT ' + SCHEMA + '.hosted_dataset_claim_lease($1,$2,$3,$4,$5,$6)';
+  const issueArgs = [PROVIDER, APP, receipt.reservationId, receipt.fenceToken, input.username, webid];
+  await assert.rejects(rawIssuer.query(issueSql, [PROVIDER, 'unapproved-app', ...issueArgs.slice(2)]), permission);
+  await assert.rejects(rawIssuer.query(issueSql, ['https://other.up.railway.app/provider', ...issueArgs.slice(1)]), permission);
+  await assert.rejects(rawIssuer.query(issueSql.replace('hosted_dataset_claim_lease', 'dataset_claim_lease'), issueArgs), permission);
+  await assert.rejects(rawIssuer.query(reserveSql, reserveArgs), permission);
+  await root.query('DELETE FROM ' + SCHEMA + '.hosted_reservation_scopes WHERE login_name=$1', [ISSUER]);
+  await assert.rejects(issuer.getDatasetClaimLease(fence, input.username, webid), unavailable);
+
+  const final = await root.query('SELECT state,count(*)::int AS count FROM ' + SCHEMA + '.reservations GROUP BY state ORDER BY state');
+  assert.deepEqual(final.rows, [{ state: 'reserved', count: 1 }, { state: 'side_effects_started', count: 1 }]);
+  console.log('HOSTED_RESERVATION_TLS_PROOF ' + JSON.stringify({
+    realPg18: true, verifiedTls: true, wrongHostnameDenied: true,
+    exactRolePrivileges: true, scopeWithdrawalDenied: true, crossOwnerDenied: true,
+    oneReservationAcrossPools: true, oneSignupClaimAcrossPools: true,
+    completionPrivilegeDenied: true, productionReleased: false
+  }));
+} finally {
+  for (const key of Object.keys(process.env)) delete process.env[key];
+  Object.assign(process.env, savedEnv);
+  mode._resetForTests();
+  await Promise.allSettled(resources.map(close => close()));
+  await root.end();
+  await fs.rm(directory, { recursive: true, force: true });
+}

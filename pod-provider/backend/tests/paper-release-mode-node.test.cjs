@@ -105,6 +105,23 @@ test('the environment must be production hosted-staging with no test fuses', () 
   refused(() => verify(text, { env: env({ ANYTHING_DISPOSABLE: '' }) }));
 });
 
+test('hosted provider authorization refuses inherited administrator or issuer credentials', () => {
+  const signed = sign(payload());
+  for (const key of [
+    'SEMAPPS_JENA_PASSWORD', 'ATPROTO_REPO_PROOF_DSN', 'PGPASSWORD', 'PGUSER',
+    'DATASET_ADMIN_AGENT_DSN', 'DATASET_ADMIN_FUSEKI_PASSWORD',
+    'DATASET_ADMIN_SIGNER_PRIVATE_KEY', 'ACCOUNT_COORDINATOR_WORKER_DSN',
+    'ACCOUNT_COORDINATOR_ISSUER_KEY', 'ACCOUNT_ISSUER_DSN',
+    'ACCOUNT_ISSUER_SIGNING_PEM_B64'
+  ]) {
+    refused(() => verify(signed, { env: env({ [key]: 'privileged-secret' }) }));
+  }
+  // Empty unused fields do not grant a credential; the independent
+  // credentialed worker will use a separate role-specific admission.
+  assert.equal(verify(signed, { env: env({ SEMAPPS_JENA_PASSWORD: '' }) }).mode,
+    'hosted-staging');
+});
+
 test('the authorization is bound to one Railway project and environment', () => {
   const text = sign(payload());
   refused(() => verify(text, { env: env({ RAILWAY_ENVIRONMENT_ID: '00000000-0000-0000-0000-000000000000' }) }));

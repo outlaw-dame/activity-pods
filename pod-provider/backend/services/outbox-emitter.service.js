@@ -6,8 +6,8 @@
 const { ulid } = require('ulid');
 const { retryWithBackoff } = require('../utils/backoff.mts');
 const { validateDeliveryPlanV1 } = require('../utils/activitypub-delivery-plan');
-const { resolvePublicSearchConsent } = require('../utils/search-consent');
-const { extractHashtagsFromText } = require('../utils/hashtags');
+const { resolvePublicSearchConsent } = require('../utils/search-consent.mts');
+const { extractHashtagsFromText } = require('../utils/hashtags.mts');
 const { resolvePhase6ObservationConfig } = require('../lib/activitypub-phase6-observation-config');
 
 const observationConfig = resolvePhase6ObservationConfig({

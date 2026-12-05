@@ -3,7 +3,7 @@
 const fetch = require('node-fetch');
 const { Errors } = require('moleculer');
 const { retryWithBackoff, CircuitBreaker, CircuitOpenError } = require('../utils/backoff.mts');
-const { assertSafeTarget, guardedAgent } = require('../utils/oauth-http');
+const { assertSafeTarget, guardedAgent } = require('../utils/oauth-http.mts');
 
 const { MoleculerError } = Errors;
 

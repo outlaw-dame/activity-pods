@@ -5,7 +5,7 @@ const {
   annotateActorMetadataVerification,
   hasActorType,
   hasRelMeLinkMetadata
-} = require('../utils/actor-metadata');
+} = require('../utils/actor-metadata.mts');
 
 const OBJECT_BEARING_TYPES = new Set(['Create', 'Update']);
 

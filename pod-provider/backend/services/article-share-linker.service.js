@@ -8,7 +8,7 @@ const {
   hasArticleType,
   shouldBackfillArticleShareUrl,
   withPreferredArticleShareUrl
-} = require('../utils/article-share');
+} = require('../utils/article-share.mts');
 
 module.exports = {
   name: 'article-share-linker',

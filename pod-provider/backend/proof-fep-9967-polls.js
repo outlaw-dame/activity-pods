@@ -7,7 +7,7 @@
  */
 
 const assert = require('assert');
-const { isVoteNote, normalizePollObject, normalizePollActivity } = require('./utils/polls');
+const { isVoteNote, normalizePollObject, normalizePollActivity } = require('./utils/polls.mts');
 const PollsMiddleware = require('./middlewares/polls');
 
 let passed = 0;

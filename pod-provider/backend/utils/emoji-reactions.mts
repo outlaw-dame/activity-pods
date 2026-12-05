@@ -11,9 +11,11 @@ const LITEPUB_CONTEXT = {
 
 const EMOJI_TYPE = 'Emoji';
 
-const toArray = value => (Array.isArray(value) ? value : value ? [value] : []);
+type JsonRecord = Record<string, unknown>;
 
-const splitGraphemes = input => {
+const toArray = (value: unknown): unknown[] => (Array.isArray(value) ? value : value ? [value] : []);
+
+const splitGraphemes = (input: string): string[] => {
   if (!input) {
     return [];
   }
@@ -26,9 +28,9 @@ const splitGraphemes = input => {
   return Array.from(input);
 };
 
-const isEmojiGrapheme = grapheme => EMOJI_GRAPHEME_RE.test(grapheme);
+const isEmojiGrapheme = (grapheme: string): boolean => EMOJI_GRAPHEME_RE.test(grapheme);
 
-const normalizeShortcode = value => {
+const normalizeShortcode = (value: unknown): string | null => {
   if (typeof value !== 'string') {
     return null;
   }
@@ -50,7 +52,7 @@ const normalizeShortcode = value => {
   return null;
 };
 
-const normalizeUnicodeEmoji = value => {
+const normalizeUnicodeEmoji = (value: unknown): string | null => {
   if (typeof value !== 'string') {
     return null;
   }
@@ -65,10 +67,10 @@ const normalizeUnicodeEmoji = value => {
     return null;
   }
 
-  return isEmojiGrapheme(graphemes[0]) ? graphemes[0] : null;
+  return isEmojiGrapheme(graphemes[0] as string) ? (graphemes[0] as string) : null;
 };
 
-const normalizeEmojiReactionContent = value => {
+export const normalizeEmojiReactionContent = (value: unknown): string | null => {
   const shortcode = normalizeShortcode(value);
   if (shortcode) {
     return shortcode;
@@ -77,27 +79,27 @@ const normalizeEmojiReactionContent = value => {
   return normalizeUnicodeEmoji(value);
 };
 
-const isEmojiReactType = activity => {
+const isEmojiReactType = (activity: unknown): boolean => {
   if (!activity || typeof activity !== 'object') {
     return false;
   }
 
-  const types = toArray(activity.type || activity['@type']);
+  const types = toArray((activity as JsonRecord).type || (activity as JsonRecord)['@type']);
   return types.some(type => type === 'EmojiReact' || type === 'litepub:EmojiReact' || type === LITEPUB_EMOJI_REACT_IRI);
 };
 
-const isLikeType = activity => {
+const isLikeType = (activity: unknown): boolean => {
   if (!activity || typeof activity !== 'object') {
     return false;
   }
 
-  const types = toArray(activity.type || activity['@type']);
+  const types = toArray((activity as JsonRecord).type || (activity as JsonRecord)['@type']);
   return types.some(
     type => type === 'Like' || type === 'as:Like' || type === 'https://www.w3.org/ns/activitystreams#Like'
   );
 };
 
-const isEmojiReactionActivity = activity => {
+export const isEmojiReactionActivity = (activity: unknown): boolean => {
   if (!activity || typeof activity !== 'object') {
     return false;
   }
@@ -106,10 +108,11 @@ const isEmojiReactionActivity = activity => {
     return true;
   }
 
-  return isLikeType(activity) && typeof activity.content === 'string' && activity.content.trim().length > 0;
+  const record = activity as JsonRecord;
+  return isLikeType(activity) && typeof record.content === 'string' && record.content.trim().length > 0;
 };
 
-const ensureEmojiReactContext = activity => {
+const ensureEmojiReactContext = (activity: JsonRecord): JsonRecord => {
   if (!isEmojiReactType(activity)) {
     return activity;
   }
@@ -117,7 +120,7 @@ const ensureEmojiReactContext = activity => {
   const context = activity['@context'];
   const contexts = toArray(context);
   const hasAsContext = contexts.some(entry => entry === ACTIVITYSTREAMS_CONTEXT);
-  const hasLitepub = contexts.some(entry => entry && typeof entry === 'object' && entry.EmojiReact);
+  const hasLitepub = contexts.some(entry => entry && typeof entry === 'object' && (entry as JsonRecord).EmojiReact);
 
   if (hasAsContext && hasLitepub) {
     return activity;
@@ -137,10 +140,11 @@ const ensureEmojiReactContext = activity => {
   };
 };
 
-const normalizeCustomEmojiTag = (tag, shortcode) => {
-  if (!tag || typeof tag !== 'object') {
+const normalizeCustomEmojiTag = (value: unknown, shortcode: string): JsonRecord | null => {
+  if (!value || typeof value !== 'object') {
     return null;
   }
+  const tag = value as JsonRecord;
 
   const type = tag.type || tag['@type'];
   if (type !== EMOJI_TYPE) {
@@ -159,7 +163,7 @@ const normalizeCustomEmojiTag = (tag, shortcode) => {
   };
 };
 
-const normalizeEmojiReactionTags = (tags, shortcode) => {
+const normalizeEmojiReactionTags = (tags: unknown, shortcode: string | null): unknown => {
   if (!shortcode) {
     return tags;
   }
@@ -177,24 +181,26 @@ const normalizeEmojiReactionTags = (tags, shortcode) => {
   return [normalizedTag];
 };
 
-const normalizeEmojiReactionActivity = activity => {
+// Returns the activity unchanged, or a copy with its reaction content, tag and context normalized.
+export const normalizeEmojiReactionActivity = <T,>(activity: T): T | JsonRecord => {
   if (!isEmojiReactionActivity(activity)) {
     return activity;
   }
+  const record = activity as JsonRecord;
 
-  const normalizedContent = normalizeEmojiReactionContent(activity.content);
+  const normalizedContent = normalizeEmojiReactionContent(record.content);
   if (!normalizedContent) {
     return activity;
   }
 
   const shortcode = normalizeShortcode(normalizedContent);
-  const normalizedTags = normalizeEmojiReactionTags(activity.tag, shortcode);
+  const normalizedTags = normalizeEmojiReactionTags(record.tag, shortcode);
   if (shortcode && !normalizedTags) {
     return activity;
   }
 
-  let nextActivity = {
-    ...activity,
+  let nextActivity: JsonRecord = {
+    ...record,
     content: normalizedContent,
     tag: normalizedTags
   };
@@ -202,10 +208,4 @@ const normalizeEmojiReactionActivity = activity => {
   nextActivity = ensureEmojiReactContext(nextActivity);
 
   return nextActivity;
-};
-
-module.exports = {
-  normalizeEmojiReactionContent,
-  isEmojiReactionActivity,
-  normalizeEmojiReactionActivity
 };

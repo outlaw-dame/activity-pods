@@ -32,7 +32,7 @@
 
 const urlJoin = require('url-join');
 const { readMediaPrivacySettings } = require('../utils/media-privacy-settings.mts');
-const { readRemoteMediaSettings } = require('../utils/remote-media-links');
+const { readRemoteMediaSettings } = require('../utils/remote-media-links.mts');
 const { MediaTakedownStatus } = require('../utils/media-takedown-status.mts');
 const {
   bindingOf,

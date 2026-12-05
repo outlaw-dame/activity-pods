@@ -25,7 +25,7 @@
  */
 
 const { hasType } = require('@semapps/ldp');
-const { normalizeObjectMediaAttachments } = require('../utils/media-attachments');
+const { normalizeObjectMediaAttachments } = require('../utils/media-attachments.mts');
 
 // ---------------------------------------------------------------------------
 // Helpers

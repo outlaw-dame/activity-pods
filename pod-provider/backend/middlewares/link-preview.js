@@ -24,7 +24,7 @@
  */
 
 const { hasType } = require('@semapps/ldp');
-const { fetchOpenGraph } = require('../utils/opengraph');
+const { fetchOpenGraph } = require('../utils/opengraph.mts');
 const { CardImagePins } = require('../utils/card-image-pins');
 
 // ---------------------------------------------------------------------------

@@ -1,5 +1,3 @@
-'use strict';
-
 /**
  * FEP-dd4b: Quote Posts — AP-side normalization utilities.
  *
@@ -15,7 +13,17 @@
  *  - Announce SHOULD always appear in the shared object's `shares` collection
  */
 
-const sanitizeHtml = require('sanitize-html');
+import sanitizeHtml from 'sanitize-html';
+
+type JsonRecord = Record<string, unknown>;
+
+export interface QuoteTag {
+  type: 'Mention' | 'Hashtag' | 'Link';
+  href: string;
+  name?: string;
+  mediaType?: string;
+  rel?: string;
+}
 
 const FEP_E232_MEDIA_TYPE = 'application/ld+json; profile="https://www.w3.org/ns/activitystreams"';
 const ACTIVITY_JSON_MEDIA_TYPE = 'application/activity+json';
@@ -24,10 +32,10 @@ const ACTIVITY_JSON_MEDIA_TYPE = 'application/activity+json';
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-const isObject = v => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
-const asArray = v => (Array.isArray(v) ? v : v == null ? [] : [v]);
+const isObject = (v: unknown): v is JsonRecord => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+const asArray = (v: unknown): unknown[] => (Array.isArray(v) ? v : v == null ? [] : [v]);
 
-const normalizeUrl = value => {
+const normalizeUrl = (value: unknown): string | null => {
   if (typeof value !== 'string') return null;
   const raw = value.trim();
   if (!raw || raw.length > 4096) return null;
@@ -42,14 +50,14 @@ const normalizeUrl = value => {
   return null;
 };
 
-const normalizeToken = (value, maxLength = 512) => {
+const normalizeToken = (value: unknown, maxLength = 512): string | null => {
   if (typeof value !== 'string') return null;
   const trimmed = value.trim();
   if (!trimmed || trimmed.length > maxLength) return null;
   return trimmed;
 };
 
-const normalizeMediaType = value => {
+const normalizeMediaType = (value: unknown): string | null => {
   const token = normalizeToken(value, 256);
   if (!token) return null;
   const normalized = token.toLowerCase();
@@ -63,7 +71,7 @@ const normalizeMediaType = value => {
   return null;
 };
 
-const firstIri = value => {
+const firstIri = (value: unknown): string | null => {
   if (typeof value === 'string' && value.startsWith('http')) return value;
   if (isObject(value)) {
     const id = value.id || value['@id'];
@@ -72,13 +80,14 @@ const firstIri = value => {
   return null;
 };
 
-const isAnnounce = activity => activity && (activity.type === 'Announce' || activity['@type'] === 'Announce');
+const isAnnounce = (activity: JsonRecord): boolean =>
+  activity && (activity.type === 'Announce' || activity['@type'] === 'Announce');
 
 /**
  * Returns true when the activity has a non-empty `content` string — the
  * distinguishing signal for a quote post vs a plain boost/reshare.
  */
-const hasCommentary = activity => {
+const hasCommentary = (activity: JsonRecord): boolean => {
   const content = activity.content;
   if (typeof content !== 'string') return false;
   return content.trim().length > 0;
@@ -95,7 +104,7 @@ const hasCommentary = activity => {
  * @param {string} raw
  * @returns {string}
  */
-const sanitizeContent = raw =>
+export const sanitizeContent = (raw: string): string =>
   sanitizeHtml(raw, {
     allowedTags: ['a', 'br', 'strong', 'em', 'b', 'i', 'code', 'span', 'p'],
     allowedAttributes: { a: ['href', 'rel', 'class'], span: ['class'], '*': [] },
@@ -113,7 +122,7 @@ const sanitizeContent = raw =>
  * @param {unknown} tag
  * @returns {object|null}
  */
-const normalizeTag = tag => {
+export const normalizeTag = (tag: unknown): QuoteTag | null => {
   if (!isObject(tag)) return null;
 
   const type = tag.type || tag['@type'];
@@ -122,7 +131,7 @@ const normalizeTag = tag => {
   const href = normalizeUrl(tag.href);
   if (!href) return null;
 
-  const result = { type, href };
+  const result: QuoteTag = { type, href };
 
   const name = normalizeToken(tag.name);
   if (name) result.name = name;
@@ -148,11 +157,13 @@ const normalizeTag = tag => {
  * @param {unknown} tagValue
  * @returns {object|object[]|undefined}
  */
-const normalizeTags = tagValue => {
+const normalizeTags = (tagValue: unknown): QuoteTag | QuoteTag[] | undefined => {
   if (tagValue == null) return undefined;
-  const entries = asArray(tagValue).map(normalizeTag).filter(Boolean);
-  const deduped = [];
-  const seen = new Set();
+  const entries = asArray(tagValue)
+    .map(normalizeTag)
+    .filter((entry): entry is QuoteTag => Boolean(entry));
+  const deduped: QuoteTag[] = [];
+  const seen = new Set<string>();
   for (const entry of entries) {
     const key = `${entry.type}|${entry.href}|${entry.name || ''}|${entry.mediaType || ''}|${entry.rel || ''}`;
     if (!seen.has(key)) {
@@ -172,7 +183,7 @@ const normalizeTags = tagValue => {
  * @param {unknown} value
  * @returns {string|undefined}
  */
-const normalizeInReplyTo = value => {
+export const normalizeInReplyTo = (value: unknown): string | undefined => {
   if (typeof value === 'string' && value.startsWith('http')) return value;
   if (isObject(value)) {
     const iri = firstIri(value);
@@ -191,7 +202,8 @@ const normalizeInReplyTo = value => {
  * @param {unknown} activity
  * @returns {boolean}
  */
-const isQuotePost = activity => isObject(activity) && isAnnounce(activity) && hasCommentary(activity);
+export const isQuotePost = (activity: unknown): boolean =>
+  isObject(activity) && isAnnounce(activity) && hasCommentary(activity);
 
 /**
  * Validate that the Announce has a resolvable `object` reference.
@@ -200,7 +212,7 @@ const isQuotePost = activity => isObject(activity) && isAnnounce(activity) && ha
  * @param {unknown} activity
  * @returns {string|null}
  */
-const getQuoteObjectIri = activity => {
+export const getQuoteObjectIri = (activity: unknown): string | null => {
   if (!isObject(activity)) return null;
   return firstIri(activity.object);
 };
@@ -222,7 +234,7 @@ const getQuoteObjectIri = activity => {
  * @param {object} activity - Announce activity
  * @returns {object}
  */
-const normalizeQuotePost = activity => {
+export const normalizeQuotePost = <T,>(activity: T): T | JsonRecord => {
   if (!isObject(activity) || !isAnnounce(activity)) return activity;
   if (!hasCommentary(activity)) return activity;
 
@@ -230,10 +242,10 @@ const normalizeQuotePost = activity => {
   if (!firstIri(activity.object)) return activity;
 
   let changed = false;
-  const result = { ...activity };
+  const result: JsonRecord = { ...activity };
 
   // 1 — sanitize content
-  const cleanContent = sanitizeContent(activity.content);
+  const cleanContent = sanitizeContent(activity.content as string);
   if (cleanContent !== activity.content) {
     result.content = cleanContent;
     changed = true;
@@ -260,14 +272,4 @@ const normalizeQuotePost = activity => {
   }
 
   return changed ? result : activity;
-};
-
-module.exports = {
-  isQuotePost,
-  getQuoteObjectIri,
-  normalizeQuotePost,
-  // exported for testing only
-  sanitizeContent,
-  normalizeTag,
-  normalizeInReplyTo
 };

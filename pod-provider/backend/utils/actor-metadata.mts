@@ -1,5 +1,3 @@
-'use strict';
-
 /**
  * FEP-fb2a: Actor metadata normalization helpers.
  *
@@ -12,12 +10,27 @@
  *   - value: value / http://schema.org#value / https://schema.org/value
  */
 
+type JsonRecord = Record<string, unknown>;
+
+export interface NoteMetadata {
+  type: 'Note';
+  name: string;
+  content: string;
+}
+
+export interface LinkMetadata {
+  type: 'Link';
+  href: string;
+  name?: string;
+  rel?: string[];
+}
+
 const URL_RE = /^https?:\/\//i;
 const REL_ME_TOKEN = 'me';
 
-const ACTOR_TYPES = new Set(['Application', 'Group', 'Organization', 'Person', 'Service']);
+export const ACTOR_TYPES = new Set<unknown>(['Application', 'Group', 'Organization', 'Person', 'Service']);
 
-const LEGACY_PROPERTY_VALUE_TYPES = new Set([
+export const LEGACY_PROPERTY_VALUE_TYPES = new Set([
   'PropertyValue',
   'schema:PropertyValue',
   'http://schema.org#PropertyValue',
@@ -26,9 +39,9 @@ const LEGACY_PROPERTY_VALUE_TYPES = new Set([
 
 const LEGACY_VALUE_KEYS = ['value', 'http://schema.org#value', 'https://schema.org/value'];
 
-const toArray = value => (Array.isArray(value) ? value : value != null ? [value] : []);
+const toArray = (value: unknown): unknown[] => (Array.isArray(value) ? value : value != null ? [value] : []);
 
-const normalizeString = value => {
+const normalizeString = (value: unknown): string | null => {
   if (typeof value !== 'string') return null;
   const trimmed = value.trim();
   if (!trimmed) return null;
@@ -37,19 +50,19 @@ const normalizeString = value => {
   return trimmed.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x9F]/g, '');
 };
 
-const normalizeName = value => {
+const normalizeName = (value: unknown): string | null => {
   const normalized = normalizeString(value);
   if (!normalized) return null;
   return normalized.slice(0, 256);
 };
 
-const normalizeContent = value => {
+const normalizeContent = (value: unknown): string | null => {
   const normalized = normalizeString(value);
   if (!normalized) return null;
   return normalized.slice(0, 5000);
 };
 
-const normalizeHref = value => {
+const normalizeHref = (value: unknown): string | null => {
   const normalized = normalizeString(value);
   if (!normalized || !URL_RE.test(normalized)) return null;
   try {
@@ -61,19 +74,19 @@ const normalizeHref = value => {
   }
 };
 
-const normalizeRel = value => {
+const normalizeRel = (value: unknown): string[] | undefined => {
   const rel = toArray(value)
     .map(v => normalizeString(v))
-    .filter(Boolean)
+    .filter((v): v is string => Boolean(v))
     .map(v => v.toLowerCase())
     .slice(0, 16);
   if (rel.length === 0) return undefined;
   return [...new Set(rel)];
 };
 
-const hasRelMe = value => normalizeRel(value)?.includes(REL_ME_TOKEN) || false;
+const hasRelMe = (value: unknown): boolean => normalizeRel(value)?.includes(REL_ME_TOKEN) || false;
 
-const normalizeComparableHref = value => {
+const normalizeComparableHref = (value: unknown): string | null => {
   const href = normalizeHref(value);
   if (!href) return null;
 
@@ -89,25 +102,28 @@ const normalizeComparableHref = value => {
   }
 };
 
-const hasType = (item, type) => toArray(item?.type || item?.['@type']).includes(type);
+const hasType = (item: unknown, type: string): boolean =>
+  toArray((item as JsonRecord | null | undefined)?.type || (item as JsonRecord | null | undefined)?.['@type']).includes(
+    type
+  );
 
-const hasActorType = object => {
+export const hasActorType = (object: unknown): boolean => {
   if (!object || typeof object !== 'object') return false;
-  const types = toArray(object.type || object['@type']);
+  const types = toArray((object as JsonRecord).type || (object as JsonRecord)['@type']);
   return types.some(type => ACTOR_TYPES.has(type));
 };
 
-const isLegacyPropertyValue = item => {
+const isLegacyPropertyValue = (item: unknown): boolean => {
   if (!item || typeof item !== 'object') return false;
   return [...LEGACY_PROPERTY_VALUE_TYPES].some(type => hasType(item, type));
 };
 
-const normalizeNoteMetadata = item => {
+export const normalizeNoteMetadata = (item: unknown): NoteMetadata | null => {
   if (!item || typeof item !== 'object') return null;
   if (!hasType(item, 'Note')) return null;
 
-  const name = normalizeName(item.name);
-  const content = normalizeContent(item.content);
+  const name = normalizeName((item as JsonRecord).name);
+  const content = normalizeContent((item as JsonRecord).content);
   if (!name || !content) return null;
 
   return {
@@ -117,42 +133,46 @@ const normalizeNoteMetadata = item => {
   };
 };
 
-const normalizeLinkMetadata = item => {
+export const normalizeLinkMetadata = (item: unknown): LinkMetadata | null => {
   if (!item || typeof item !== 'object') return null;
   if (!hasType(item, 'Link')) return null;
+  const record = item as JsonRecord;
 
-  const href = normalizeHref(item.href || item.url);
+  const href = normalizeHref(record.href || record.url);
   if (!href) return null;
 
-  const normalized = {
+  const normalized: LinkMetadata = {
     type: 'Link',
     href
   };
 
-  const name = normalizeName(item.name);
+  const name = normalizeName(record.name);
   if (name) normalized.name = name;
 
-  const rel = normalizeRel(item.rel);
+  const rel = normalizeRel(record.rel);
   if (rel) normalized.rel = rel;
 
   return normalized;
 };
 
-const hasRelMeLinkMetadata = actorObject => {
+export const hasRelMeLinkMetadata = (actorObject: unknown): boolean => {
   if (!hasActorType(actorObject)) return false;
-  return toArray(actorObject.attachment).some(item => hasType(item, 'Link') && hasRelMe(item.rel));
+  return toArray((actorObject as JsonRecord).attachment).some(
+    item => hasType(item, 'Link') && hasRelMe((item as JsonRecord).rel)
+  );
 };
 
-const normalizeLegacyPropertyValue = item => {
+export const normalizeLegacyPropertyValue = (item: unknown): NoteMetadata | null => {
   if (!isLegacyPropertyValue(item)) return null;
+  const record = item as JsonRecord;
 
-  const name = normalizeName(item.name);
+  const name = normalizeName(record.name);
   if (!name) return null;
 
-  let legacyValue = null;
+  let legacyValue: string | null = null;
   for (const key of LEGACY_VALUE_KEYS) {
-    if (key in item) {
-      legacyValue = normalizeContent(item[key]);
+    if (key in record) {
+      legacyValue = normalizeContent(record[key]);
       if (legacyValue) break;
     }
   }
@@ -173,15 +193,15 @@ const normalizeLegacyPropertyValue = item => {
  * @param {object} actorObject
  * @returns {object}
  */
-const normalizeActorMetadataAttachments = actorObject => {
+export const normalizeActorMetadataAttachments = <T,>(actorObject: T): T | JsonRecord => {
   if (!hasActorType(actorObject)) return actorObject;
-  const raw = actorObject.attachment;
+  const raw = (actorObject as JsonRecord).attachment;
   if (raw == null) return actorObject;
 
-  const items = Array.isArray(raw) ? raw : [raw];
-  const passOne = [];
-  const leftovers = [];
-  const seenNames = new Set();
+  const items: unknown[] = Array.isArray(raw) ? raw : [raw];
+  const passOne: unknown[] = [];
+  const leftovers: unknown[] = [];
+  const seenNames = new Set<string>();
   let anyChanged = false;
 
   for (const item of items) {
@@ -228,32 +248,40 @@ const normalizeActorMetadataAttachments = actorObject => {
   if (!anyChanged && sameRefs) return actorObject;
 
   return {
-    ...actorObject,
+    ...(actorObject as JsonRecord),
     attachment: nextAttachment
   };
 };
 
-const annotateActorMetadataVerification = (actorObject, verification) => {
+// Returns the actor unchanged, or a copy whose rel="me" links carry the verification results.
+export const annotateActorMetadataVerification = <T,>(actorObject: T, verification: unknown): T | JsonRecord => {
   if (!hasActorType(actorObject)) return actorObject;
 
-  const raw = actorObject.attachment;
+  const raw = (actorObject as JsonRecord).attachment;
   if (raw == null) return actorObject;
 
-  const items = Array.isArray(raw) ? raw : [raw];
-  const verificationLinks = Array.isArray(verification?.links) ? verification.links : [];
+  const items: unknown[] = Array.isArray(raw) ? raw : [raw];
+  const links = (verification as JsonRecord | null | undefined)?.links;
+  const verificationLinks: unknown[] = Array.isArray(links) ? links : [];
   if (verificationLinks.length === 0) return actorObject;
 
   const resultsByHref = new Map(
-    verificationLinks.map(item => [normalizeComparableHref(item?.href), item]).filter(([href]) => Boolean(href))
+    verificationLinks
+      .map((item): [string | null, unknown] => [
+        normalizeComparableHref((item as JsonRecord | null | undefined)?.href),
+        item
+      ])
+      .filter(([href]) => Boolean(href))
   );
 
   let anyChanged = false;
-  const nextItems = items.map(item => {
-    if (!item || typeof item !== 'object') return item;
+  const nextItems = items.map(entry => {
+    if (!entry || typeof entry !== 'object') return entry;
+    const item = entry as JsonRecord;
     if (!hasType(item, 'Link') || !hasRelMe(item.rel)) return item;
 
     const href = normalizeComparableHref(item.href || item.url);
-    const result = href ? resultsByHref.get(href) : null;
+    const result = (href ? resultsByHref.get(href) : null) as JsonRecord | null | undefined;
     if (!result) return item;
 
     const verified = Boolean(result.verified);
@@ -280,19 +308,7 @@ const annotateActorMetadataVerification = (actorObject, verification) => {
   if (!anyChanged) return actorObject;
 
   return {
-    ...actorObject,
+    ...(actorObject as JsonRecord),
     attachment: Array.isArray(raw) ? nextItems : nextItems[0]
   };
-};
-
-module.exports = {
-  ACTOR_TYPES,
-  LEGACY_PROPERTY_VALUE_TYPES,
-  annotateActorMetadataVerification,
-  hasRelMeLinkMetadata,
-  normalizeActorMetadataAttachments,
-  normalizeLegacyPropertyValue,
-  normalizeLinkMetadata,
-  normalizeNoteMetadata,
-  hasActorType
 };

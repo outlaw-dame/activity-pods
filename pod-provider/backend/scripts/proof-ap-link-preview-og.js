@@ -18,7 +18,7 @@
 
 const assert = require('assert');
 const http = require('http');
-const { fetchOpenGraph } = require('../utils/opengraph');
+const { fetchOpenGraph } = require('../utils/opengraph.mts');
 const { normalizeActorAuthorAttributionForOutput } = require('../utils/author-attribution.mts');
 const {
   extractFirstPreviewUrl,

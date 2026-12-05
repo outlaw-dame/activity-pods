@@ -1,12 +1,92 @@
-'use strict';
+import { startBullAgeRetention } from './bull-age-retention.mts';
+import type {
+  BullAgeRetention,
+  BullAgeRetentionOptions,
+  RetentionLogger,
+  RetentionQueue
+} from './bull-age-retention.mts';
+import { MAX_AUTOMATIC_RECONCILIATION_LOOKBACK_MS } from './activitypub-delivery-reconciliation-policy.mts';
 
-const { startBullAgeRetention } = require('./bull-age-retention.mts');
-const { MAX_AUTOMATIC_RECONCILIATION_LOOKBACK_MS } = require('./activitypub-delivery-reconciliation-policy.mts');
+export interface DeliveryHandoffSettings {
+  remoteDeliveryMode?: unknown;
+  queueServiceUrl?: unknown;
+  deliveryHandoffUrl?: unknown;
+  deliveryHandoffToken?: unknown;
+  deliveryHandoffTimeoutMs?: unknown;
+}
 
-const DELIVERY_HANDOFF_QUEUE = 'deliveryHandoff';
-const DELIVERY_HANDOFF_JOB_NAME = 'apdm-delivery-handoff-v1';
+/** Settings once assertDurableHandoffConfigured() has accepted them. */
+interface CheckedHandoffSettings {
+  deliveryHandoffUrl: string;
+  deliveryHandoffToken: string;
+  deliveryHandoffTimeoutMs: number;
+}
 
-const DELIVERY_HANDOFF_QUEUE_OPTIONS =
+export interface DeliveryPlanTarget {
+  inboxUrl: unknown;
+  sharedInboxUrl?: unknown;
+  targetDomain: unknown;
+}
+
+export interface DeliveryPlan {
+  schema?: unknown;
+  intentId: string;
+  actorUri?: unknown;
+  activityId?: unknown;
+  activity?: unknown;
+  remoteRecipients: DeliveryPlanTarget[];
+  meta?: Record<string, unknown>;
+}
+
+export interface SidecarOutboxPayload {
+  actorUri: unknown;
+  activityId: unknown;
+  activity: unknown;
+  remoteTargets: (Record<string, unknown> & { apdmAuthority: { schema: unknown; intentId: string } })[];
+  meta: Record<string, unknown>;
+}
+
+export interface DeliveryHandoffQueueOptions {
+  attempts?: number;
+  backoff?: { type: string; delay: number };
+}
+
+export interface HandoffService {
+  settings?: DeliveryHandoffSettings | null;
+  createJob(
+    queue: string,
+    name: string,
+    data: { deliveryPlan: DeliveryPlan },
+    options: Record<string, unknown>
+  ): unknown;
+}
+
+export interface HandoffJob {
+  data?: { deliveryPlan?: DeliveryPlan | null } | null;
+  progress?: unknown;
+}
+
+export interface HandoffAcceptance {
+  status: 'accepted';
+  deliveryPlanIntentId: string;
+  sidecarIntentId: string;
+  jobCount: unknown;
+}
+
+type FetchLike = (
+  url: string,
+  init: { method: string; headers: Record<string, string>; body: string; signal: AbortSignal }
+) => Promise<{ status: number; json(): Promise<unknown> }>;
+
+export interface RetentionService {
+  getQueue(name: string): RetentionQueue;
+  logger?: RetentionLogger | null;
+}
+
+export const DELIVERY_HANDOFF_QUEUE = 'deliveryHandoff';
+export const DELIVERY_HANDOFF_JOB_NAME = 'apdm-delivery-handoff-v1';
+
+export const DELIVERY_HANDOFF_QUEUE_OPTIONS: DeliveryHandoffQueueOptions =
   process.env.NODE_ENV === 'test'
     ? {}
     : {
@@ -20,7 +100,7 @@ const DELIVERY_HANDOFF_QUEUE_OPTIONS =
         backoff: { type: 'exponential', delay: 30000 }
       };
 
-function parseConfiguredHandoffUrl(value) {
+export function parseConfiguredHandoffUrl(value: unknown): URL | null {
   if (typeof value !== 'string' || value.length === 0 || value !== value.trim() || value.includes('#')) return null;
   try {
     const parsed = new URL(value);
@@ -31,14 +111,18 @@ function parseConfiguredHandoffUrl(value) {
   }
 }
 
-function assertExternalHandoffAuthority(settings) {
-  const mode = String(settings?.remoteDeliveryMode || 'native').trim().toLowerCase();
+export function assertExternalHandoffAuthority(settings: DeliveryHandoffSettings | null | undefined): void {
+  const mode = String(settings?.remoteDeliveryMode || 'native')
+    .trim()
+    .toLowerCase();
   if (mode !== 'external') {
     throw new Error('APDM durable sidecar handoff requires external remote delivery authority');
   }
 }
 
-function assertDurableHandoffConfigured(settings) {
+export function assertDurableHandoffConfigured(
+  settings: DeliveryHandoffSettings | null | undefined
+): asserts settings is DeliveryHandoffSettings & CheckedHandoffSettings {
   assertExternalHandoffAuthority(settings);
   if (!settings || typeof settings.queueServiceUrl !== 'string' || settings.queueServiceUrl.trim().length === 0) {
     throw new Error('APDM external delivery requires SEMAPPS_QUEUE_SERVICE_URL for durable handoff');
@@ -53,18 +137,20 @@ function assertDurableHandoffConfigured(settings) {
     settings.deliveryHandoffToken.length === 0 ||
     settings.deliveryHandoffToken !== settings.deliveryHandoffToken.trim()
   ) {
-    throw new Error('APDM external delivery requires a nonblank unpadded SIDECAR_TOKEN for authenticated durable handoff');
+    throw new Error(
+      'APDM external delivery requires a nonblank unpadded SIDECAR_TOKEN for authenticated durable handoff'
+    );
   }
   if (
     !Number.isInteger(settings.deliveryHandoffTimeoutMs) ||
-    settings.deliveryHandoffTimeoutMs < 100 ||
-    settings.deliveryHandoffTimeoutMs > 60000
+    (settings.deliveryHandoffTimeoutMs as number) < 100 ||
+    (settings.deliveryHandoffTimeoutMs as number) > 60000
   ) {
     throw new Error('APDM durable handoff timeout must be an integer between 100 and 60000 milliseconds');
   }
 }
 
-function toSidecarOutboxPayload(deliveryPlan) {
+export function toSidecarOutboxPayload(deliveryPlan: DeliveryPlan): SidecarOutboxPayload {
   const apdmAuthority = {
     schema: deliveryPlan.schema,
     intentId: deliveryPlan.intentId
@@ -92,7 +178,7 @@ function toSidecarOutboxPayload(deliveryPlan) {
   };
 }
 
-async function enqueueDeliveryHandoff(service, deliveryPlan) {
+export async function enqueueDeliveryHandoff(service: HandoffService, deliveryPlan: DeliveryPlan): Promise<string> {
   assertDurableHandoffConfigured(service.settings);
   if (!deliveryPlan || typeof deliveryPlan.intentId !== 'string' || deliveryPlan.intentId.length === 0) {
     throw new Error('Durable ActivityPub handoff requires a Delivery Plan intentId');
@@ -105,17 +191,16 @@ async function enqueueDeliveryHandoff(service, deliveryPlan) {
     ...DELIVERY_HANDOFF_QUEUE_OPTIONS,
     jobId: deliveryPlan.intentId
   };
-  const result = service.createJob(
-    DELIVERY_HANDOFF_QUEUE,
-    DELIVERY_HANDOFF_JOB_NAME,
-    { deliveryPlan },
-    options
-  );
+  const result = service.createJob(DELIVERY_HANDOFF_QUEUE, DELIVERY_HANDOFF_JOB_NAME, { deliveryPlan }, options);
   await Promise.resolve(result);
   return deliveryPlan.intentId;
 }
 
-async function processDeliveryHandoffJob(service, job, fetchImpl = fetch) {
+export async function processDeliveryHandoffJob(
+  service: HandoffService,
+  job: HandoffJob | null | undefined,
+  fetchImpl: FetchLike = fetch
+): Promise<HandoffAcceptance> {
   // Recheck the authority on every execution, not only when the job was
   // created. A one-switch rollback to native must stop stale external queue
   // entries from producing sidecar federation while SemApps native delivery is
@@ -134,7 +219,7 @@ async function processDeliveryHandoffJob(service, job, fetchImpl = fetch) {
       Authorization: `Bearer ${service.settings.deliveryHandoffToken}`,
       'X-APDM-Intent-Id': intentId
     },
-    body: JSON.stringify(toSidecarOutboxPayload(deliveryPlan)),
+    body: JSON.stringify(toSidecarOutboxPayload(deliveryPlan as DeliveryPlan)),
     signal: AbortSignal.timeout(service.settings.deliveryHandoffTimeoutMs)
   });
 
@@ -142,9 +227,9 @@ async function processDeliveryHandoffJob(service, job, fetchImpl = fetch) {
     throw new Error(`Sidecar durable outbox handoff returned ${response.status}; expected durable 202 acceptance`);
   }
 
-  let acknowledgement;
+  let acknowledgement: { accepted?: unknown; intentId?: unknown; jobCount?: unknown } | null;
   try {
-    acknowledgement = await response.json();
+    acknowledgement = (await response.json()) as typeof acknowledgement;
   } catch {
     throw new Error('Sidecar durable outbox handoff returned an invalid acknowledgement body');
   }
@@ -153,10 +238,13 @@ async function processDeliveryHandoffJob(service, job, fetchImpl = fetch) {
     throw new Error('Sidecar durable outbox handoff acknowledgement did not confirm Redis acceptance');
   }
   if (acknowledgement.intentId !== intentId) {
-    throw new Error('Sidecar durable outbox handoff acknowledgement intentId does not match the Delivery Plan intentId');
+    throw new Error(
+      'Sidecar durable outbox handoff acknowledgement intentId does not match the Delivery Plan intentId'
+    );
   }
 
-  if (typeof job.progress === 'function') job.progress(100);
+  if (typeof (job as HandoffJob).progress === 'function')
+    (job as { progress: (value: number) => unknown }).progress(100);
   return {
     status: 'accepted',
     deliveryPlanIntentId: intentId,
@@ -167,15 +255,18 @@ async function processDeliveryHandoffJob(service, job, fetchImpl = fetch) {
 
 // Completed handoff jobs deduplicate reconciler re-enqueues by jobId, so they
 // must outlive the longest allowed reconciliation lookback (48 h) with margin.
-const DELIVERY_HANDOFF_COMPLETED_RETENTION_MS = 72 * 60 * 60 * 1000;
-const DELIVERY_HANDOFF_FAILED_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
-const DELIVERY_HANDOFF_RETENTION_INTERVAL_MS = 10 * 60 * 1000;
+export const DELIVERY_HANDOFF_COMPLETED_RETENTION_MS = 72 * 60 * 60 * 1000;
+export const DELIVERY_HANDOFF_FAILED_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+export const DELIVERY_HANDOFF_RETENTION_INTERVAL_MS = 10 * 60 * 1000;
 
 if (DELIVERY_HANDOFF_COMPLETED_RETENTION_MS <= MAX_AUTOMATIC_RECONCILIATION_LOOKBACK_MS) {
   throw new Error('Delivery handoff completed-job retention must exceed the maximum reconciliation lookback');
 }
 
-function startDeliveryHandoffRetention(service, options = {}) {
+export function startDeliveryHandoffRetention(
+  service: RetentionService,
+  options: Partial<BullAgeRetentionOptions> = {}
+): BullAgeRetention {
   return startBullAgeRetention({
     getQueue: () => service.getQueue(DELIVERY_HANDOFF_QUEUE),
     completedGraceMs: DELIVERY_HANDOFF_COMPLETED_RETENTION_MS,
@@ -185,19 +276,3 @@ function startDeliveryHandoffRetention(service, options = {}) {
     ...options
   });
 }
-
-module.exports = {
-  DELIVERY_HANDOFF_COMPLETED_RETENTION_MS,
-  DELIVERY_HANDOFF_FAILED_RETENTION_MS,
-  DELIVERY_HANDOFF_RETENTION_INTERVAL_MS,
-  startDeliveryHandoffRetention,
-  DELIVERY_HANDOFF_JOB_NAME,
-  DELIVERY_HANDOFF_QUEUE,
-  DELIVERY_HANDOFF_QUEUE_OPTIONS,
-  assertDurableHandoffConfigured,
-  assertExternalHandoffAuthority,
-  enqueueDeliveryHandoff,
-  parseConfiguredHandoffUrl,
-  processDeliveryHandoffJob,
-  toSidecarOutboxPayload
-};

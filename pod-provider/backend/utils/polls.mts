@@ -1,20 +1,37 @@
-'use strict';
+import { hasType } from '@semapps/ldp';
 
-const { hasType } = require('@semapps/ldp');
+type JsonRecord = Record<string, unknown>;
 
-const OBJECT_BEARING_TYPES = new Set(['Create', 'Update']);
+export interface PollOption {
+  type: 'Note';
+  name: string;
+  replies: {
+    type: 'Collection';
+    totalItems: number;
+  };
+}
 
-const isObject = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+export interface NormalizePollObjectOptions {
+  now?: (() => Date) | undefined;
+  ensureUpdated?: boolean;
+}
 
-const asArray = value => (Array.isArray(value) ? value : value == null ? [] : [value]);
+export interface NormalizePollActivityOptions {
+  now?: (() => Date) | undefined;
+}
 
-const normalizeText = value => {
+const OBJECT_BEARING_TYPES = new Set<unknown>(['Create', 'Update']);
+
+const isObject = (value: unknown): value is JsonRecord =>
+  Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+
+const normalizeText = (value: unknown): string | null => {
   if (typeof value !== 'string') return null;
   const normalized = value.trim();
   return normalized.length > 0 ? normalized : null;
 };
 
-const normalizeDateTime = value => {
+const normalizeDateTime = (value: unknown): string | null => {
   if (typeof value !== 'string') return null;
   const normalized = value.trim();
   if (!normalized) return null;
@@ -23,7 +40,7 @@ const normalizeDateTime = value => {
   return parsed.toISOString();
 };
 
-const normalizeCount = value => {
+const normalizeCount = (value: unknown): number => {
   if (typeof value === 'number' && Number.isFinite(value)) {
     return Math.max(0, Math.floor(value));
   }
@@ -34,26 +51,26 @@ const normalizeCount = value => {
   return 0;
 };
 
-const isQuestion = object => hasType(object, 'Question');
+export const isQuestion = (object: unknown): boolean => hasType(object, 'Question');
 
-const getActivityObject = activity => {
+export const getActivityObject = (activity: unknown): JsonRecord | null => {
   if (!isObject(activity)) return null;
   const isWrapped = OBJECT_BEARING_TYPES.has(activity.type) || OBJECT_BEARING_TYPES.has(activity['@type']);
   if (isWrapped && isObject(activity.object)) return activity.object;
   return activity;
 };
 
-const extractVoteOptionName = object =>
+const extractVoteOptionName = (object: JsonRecord): string | null =>
   normalizeText(object.name) || normalizeText(object.option) || normalizeText(object.choice) || null;
 
-const isVoteNote = object => {
+export const isVoteNote = (object: unknown): boolean => {
   if (!isObject(object) || !hasType(object, 'Note')) return false;
   const inReplyTo = normalizeText(object.inReplyTo);
   const optionName = extractVoteOptionName(object);
   return Boolean(inReplyTo && optionName);
 };
 
-const toNormalizedPollOption = option => {
+const toNormalizedPollOption = (option: unknown): PollOption | null => {
   if (typeof option === 'string') {
     const name = normalizeText(option);
     if (!name) return null;
@@ -72,8 +89,8 @@ const toNormalizedPollOption = option => {
   const name = normalizeText(option.name);
   if (!name) return null;
 
-  const repliesSource = isObject(option.replies) ? option.replies : {};
-  const normalized = {
+  const repliesSource: JsonRecord = isObject(option.replies) ? option.replies : {};
+  const normalized: PollOption = {
     type: 'Note',
     name,
     replies: {
@@ -85,11 +102,13 @@ const toNormalizedPollOption = option => {
   return normalized;
 };
 
-const normalizePollOptions = object => {
+const normalizePollOptions = (
+  object: JsonRecord
+): { options: PollOption[]; mode: 'anyOf' | 'oneOf' } | { options: null; mode: null } => {
   const sourceOptions = Array.isArray(object.oneOf) ? object.oneOf : Array.isArray(object.anyOf) ? object.anyOf : [];
 
-  const uniqueNames = new Set();
-  const options = [];
+  const uniqueNames = new Set<string>();
+  const options: PollOption[] = [];
 
   for (const sourceOption of sourceOptions) {
     const option = toNormalizedPollOption(sourceOption);
@@ -106,14 +125,17 @@ const normalizePollOptions = object => {
     };
   }
 
-  const mode = Array.isArray(object.anyOf) ? 'anyOf' : 'oneOf';
+  const mode: 'anyOf' | 'oneOf' = Array.isArray(object.anyOf) ? 'anyOf' : 'oneOf';
   return {
     options,
     mode
   };
 };
 
-const normalizeQuestionObject = (object, { now, ensureUpdated }) => {
+const normalizeQuestionObject = (
+  object: JsonRecord,
+  { now, ensureUpdated }: { now: () => Date; ensureUpdated: boolean }
+): JsonRecord => {
   if (!isQuestion(object)) return object;
 
   const { options, mode } = normalizePollOptions(object);
@@ -123,7 +145,7 @@ const normalizeQuestionObject = (object, { now, ensureUpdated }) => {
   const normalizedClosed = normalizeDateTime(object.closed);
   const effectiveEnd = normalizedEndTime || normalizedClosed;
 
-  const normalized = { ...object };
+  const normalized: JsonRecord = { ...object };
   delete normalized.oneOf;
   delete normalized.anyOf;
   normalized[mode] = options;
@@ -144,14 +166,14 @@ const normalizeQuestionObject = (object, { now, ensureUpdated }) => {
   return normalized;
 };
 
-const normalizeVoteObject = object => {
+const normalizeVoteObject = (object: JsonRecord): JsonRecord => {
   if (!isVoteNote(object)) return object;
 
   const inReplyTo = normalizeText(object.inReplyTo);
   const name = extractVoteOptionName(object);
   if (!inReplyTo || !name) return object;
 
-  const normalized = {
+  const normalized: JsonRecord = {
     ...object,
     type: 'Note',
     inReplyTo,
@@ -165,7 +187,8 @@ const normalizeVoteObject = object => {
   return normalized;
 };
 
-const normalizePollObject = (object, options = {}) => {
+// Returns non-objects unchanged, otherwise the poll (Question) or vote (Note) normalized.
+export const normalizePollObject = <T,>(object: T, options: NormalizePollObjectOptions = {}): T | JsonRecord => {
   if (!isObject(object)) return object;
 
   const normalizedQuestion = normalizeQuestionObject(object, {
@@ -176,7 +199,7 @@ const normalizePollObject = (object, options = {}) => {
   return normalizedVote;
 };
 
-const normalizePollActivity = (activity, options = {}) => {
+export const normalizePollActivity = <T,>(activity: T, options: NormalizePollActivityOptions = {}): T | JsonRecord => {
   if (!isObject(activity)) return activity;
 
   const isWrapped = OBJECT_BEARING_TYPES.has(activity.type) || OBJECT_BEARING_TYPES.has(activity['@type']);
@@ -196,12 +219,4 @@ const normalizePollActivity = (activity, options = {}) => {
   return normalizePollObject(activity, {
     now: options.now
   });
-};
-
-module.exports = {
-  isVoteNote,
-  isQuestion,
-  getActivityObject,
-  normalizePollObject,
-  normalizePollActivity
 };

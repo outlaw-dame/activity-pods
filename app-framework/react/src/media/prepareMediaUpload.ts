@@ -15,6 +15,8 @@
  * prepared, so apps that never call this pay nothing.
  */
 
+import { scanContainerTracks } from './containerTracks.ts';
+
 export interface PreparedMedia {
   /** The file to upload: the cleaned copy, or the original when it could not be cleaned. */
   file: File;
@@ -56,7 +58,10 @@ export async function prepareMediaUpload(file: File, options: PrepareMediaOption
     let extension: string;
     let container: 'mp4' | 'webm' | 'ogg';
     if (format === mb.MP4 || format === mb.QTFF) {
-      output = new mb.Output({ format: new mb.Mp4OutputFormat({ fastStart: 'in-memory' }), target: new mb.BufferTarget() });
+      output = new mb.Output({
+        format: new mb.Mp4OutputFormat({ fastStart: 'in-memory' }),
+        target: new mb.BufferTarget()
+      });
       extension = 'mp4';
       container = 'mp4';
     } else if (format === mb.WEBM || format === mb.MATROSKA) {
@@ -69,6 +74,21 @@ export async function prepareMediaUpload(file: File, options: PrepareMediaOption
       container = 'ogg';
     } else {
       return { file, cleaned: false, reason: 'unsupported-container', ...facts };
+    }
+
+    // Mediabunny doesn't expose subtitle tracks, so a copy would drop captions
+    // without telling us: keep the original when the file has any, or when
+    // its track table can't be read.
+    if (container !== 'ogg') {
+      const scan = await scanContainerTracks(file, container === 'mp4' ? 'mp4' : 'matroska');
+      if (!scan.ok || scan.textTracks > 0) return { file, cleaned: false, reason: 'not-copyable', ...facts };
+    }
+
+    // Track names (a device, a place, a person) are copied separately from the
+    // container's tags. Mediabunny keeps one track object per track, and the
+    // conversion reads each name from it, so the names are blanked there.
+    for (const track of await input.getTracks()) {
+      (track as { getName: () => string | null }).getName = () => null;
     }
 
     const conversion = await mb.Conversion.init({
@@ -90,7 +110,12 @@ export async function prepareMediaUpload(file: File, options: PrepareMediaOption
     const kind = facts.width ? 'video' : 'audio';
     const type = container === 'ogg' ? 'audio/ogg' : `${kind}/${container}`;
     const name = file.name.replace(/\.[^./\\]*$/, '') + `.${extension}`;
-    return { file: new File([buffer], name, { type }), cleaned: true, ...facts };
+    const cleanedFile = new File([buffer], name, { type });
+    // Read the copy back: it must hold the same tracks, none of them named.
+    if (!(await verifyCopy(mb, cleanedFile, await input.getTracks()))) {
+      return { file, cleaned: false, reason: 'not-copyable', ...facts };
+    }
+    return { file: cleanedFile, cleaned: true, ...facts };
   } catch {
     return { file, cleaned: false, reason: 'unreadable' };
   } finally {
@@ -98,7 +123,33 @@ export async function prepareMediaUpload(file: File, options: PrepareMediaOption
   }
 }
 
-async function readFacts(input: import('mediabunny').Input): Promise<Pick<PreparedMedia, 'durationSeconds' | 'width' | 'height'>> {
+async function verifyCopy(
+  mb: typeof import('mediabunny'),
+  copy: File,
+  sourceTracks: import('mediabunny').InputTrack[]
+): Promise<boolean> {
+  const output = new mb.Input({ source: new mb.BlobSource(copy), formats: mb.ALL_FORMATS });
+  try {
+    const tracks = await output.getTracks();
+    if (tracks.length !== sourceTracks.length) return false;
+    const types = (list: import('mediabunny').InputTrack[]) =>
+      list
+        .map(track => track.type)
+        .sort()
+        .join();
+    if (types(tracks) !== types(sourceTracks)) return false;
+    for (const track of tracks) if (await track.getName()) return false;
+    return true;
+  } catch {
+    return false;
+  } finally {
+    output.dispose?.();
+  }
+}
+
+async function readFacts(
+  input: import('mediabunny').Input
+): Promise<Pick<PreparedMedia, 'durationSeconds' | 'width' | 'height'>> {
   const facts: Pick<PreparedMedia, 'durationSeconds' | 'width' | 'height'> = {};
   try {
     const duration = await input.computeDuration();

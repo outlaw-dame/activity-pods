@@ -10,7 +10,8 @@ import { fileURLToPath } from 'node:url';
 import { prepareMediaUpload } from '../src/media/prepareMediaUpload.ts';
 
 const fixtures = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures');
-const load = async (name: string, type: string) => new File([await readFile(path.join(fixtures, name))], name, { type });
+const load = async (name: string, type: string) =>
+  new File([await readFile(path.join(fixtures, name))], name, { type });
 const bytesOf = async (file: File) => Buffer.from(await file.arrayBuffer());
 
 test('a phone video loses its GPS position and title, keeps its streams and rotation', async () => {
@@ -31,7 +32,7 @@ test('a phone video loses its GPS position and title, keeps its streams and rota
   const open = (file: File) => new mb.Input({ source: new mb.BlobSource(file), formats: mb.ALL_FORMATS });
   const before = open(original);
   const after = open(prepared.file);
-  assert.deepEqual((await after.getTracks()).map((track) => track.type).sort(), ['audio', 'video']);
+  assert.deepEqual((await after.getTracks()).map(track => track.type).sort(), ['audio', 'video']);
   const rotation = await (await before.getPrimaryVideoTrack())!.getRotation();
   assert.notEqual(rotation, 0, 'fixture is rotated');
   assert.equal(await (await after.getPrimaryVideoTrack())!.getRotation(), rotation, 'rotation kept');
@@ -65,4 +66,31 @@ test('images, damaged files and very large files are passed through untouched', 
 
   const big = await load('gps.mp4', 'video/mp4');
   assert.equal((await prepareMediaUpload(big, { maxBytes: 1000 })).reason, 'too-large');
+});
+
+test('files with subtitle tracks are kept as they are, since the copy would lose the captions', async () => {
+  for (const [name, type] of [
+    ['subtitled.mp4', 'video/mp4'],
+    ['subtitled.webm', 'video/webm']
+  ]) {
+    const original = await load(name, type);
+    const prepared = await prepareMediaUpload(original);
+    assert.deepEqual([prepared.cleaned, prepared.reason], [false, 'not-copyable'], name);
+    assert.equal(prepared.file, original, name);
+  }
+});
+
+test('track names are removed along with the container tags', async () => {
+  const original = await load('named.webm', 'video/webm');
+  assert.ok((await bytesOf(original)).includes('Alice voice memo'), 'fixture names its tracks');
+  const prepared = await prepareMediaUpload(original);
+  assert.equal(prepared.cleaned, true, prepared.reason);
+  const bytes = await bytesOf(prepared.file);
+  assert.ok(!bytes.includes('Alice'), 'track names removed');
+
+  const mb = await import('mediabunny');
+  const after = new mb.Input({ source: new mb.BlobSource(prepared.file), formats: mb.ALL_FORMATS });
+  for (const track of await after.getTracks()) assert.equal(await track.getName(), null);
+  assert.equal((await after.getTracks()).length, 2);
+  after.dispose();
 });

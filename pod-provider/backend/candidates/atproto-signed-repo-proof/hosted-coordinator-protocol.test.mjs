@@ -10,15 +10,15 @@ const secret=crypto.randomBytes(32).toString('base64url'), keys=crypto.generateK
 const grant={allowed:true,approvedApp:true,verifiedUser:true,capabilityId:'provider.account.provisioning',
   appClientId,username,idempotencyKey:crypto.randomUUID(),requestFingerprint:'a'.repeat(64),dailyLimit:2};
 const options={secret,publicKey:keys.publicKey,providerOrigin:origin};
-function setup({withdraw=false}={}){
+function setup({withdraw=false,onReserve=()=>{},onConsume=()=>{}}={}){
   let reserved=false,started=false,claimed=false,live=true,issues=0;
   const id=crypto.randomUUID(), fenceToken=crypto.randomUUID();
   const authority={
     async reserve(input){assert.equal(input.appClientId,wire.appScopeForClientId(appClientId));
       if(reserved)return {outcome:'already_reserved',reservationId:id,fenceToken:null};
-      reserved=true;if(withdraw)live=false;return {outcome:'reserved',reservationId:id,fenceToken};},
+      reserved=true;onReserve();if(withdraw)live=false;return {outcome:'reserved',reservationId:id,fenceToken};},
     async startSideEffects(f){assert.equal(f.fenceToken,fenceToken);if(started)return false;started=true;return true;},
-    async claimSignup(input){assert.equal(input.reservationId,id);if(claimed)return false;claimed=true;return true;}
+    async claimSignup(input){assert.equal(input.reservationId,id);if(claimed)return false;claimed=true;onConsume();return true;}
   };
   const api=makeHostedCoordinatorProtocol({...options,authority,admit(){if(!live)throw Error('withdrawn');},
     async issue(f,dataset){issues++;const now=Date.now();return signScopedDatasetClaim({
@@ -57,4 +57,15 @@ test('withdrawal after durable reserve stops before starting or issuing',async()
   const {api,counts}=setup({withdraw:true});
   await assert.rejects(api.reserve(request()));
   assert.deepEqual(counts(),{reserved:true,started:false,claimed:false,issues:0});
+});
+
+test('response digest remains bound to the admitted request across awaited effects',async()=>{
+  const original=request(),mutable={...original};
+  let consume;
+  const {api}=setup({onReserve(){mutable.raw='changed after reserve';},onConsume(){consume.raw='changed after consume';}});
+  const response=await api.reserve(mutable);
+  const result=verifyHostedReserveResponse({request:original,response,...options});
+  const initial=createHostedConsumeRequest({...result,...options});consume={...initial};
+  const ack=await api.consume(consume);
+  assert.deepEqual(verifyHostedConsumeResponse({request:initial,response:ack,...options}),{admitted:true});
 });

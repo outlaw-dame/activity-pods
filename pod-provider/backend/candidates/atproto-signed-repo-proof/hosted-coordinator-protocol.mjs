@@ -80,6 +80,7 @@ export function makeHostedCoordinatorProtocol({secret,publicKey,providerOrigin,a
     async reserve(request){
       admit();
       const m=validateReserve(decode(request,secret,'hosted-reserve'),Date.now());
+      const requestSha256=digest(request.raw);
       const first=await authority.reserve({appClientId:m.appScope,username:m.username,
         idempotencyKey:m.idempotencyKey,requestFingerprint:m.requestFingerprint,dailyLimit:m.dailyLimit});
       admit();validateReserve(m,Date.now());
@@ -93,16 +94,17 @@ export function makeHostedCoordinatorProtocol({secret,publicKey,providerOrigin,a
       const issued=await issue(fence,m.username);
       admit();validateReserve(m,Date.now());
       const ticket=bindTicket(issued,admission,publicKey,providerOrigin,Date.now());
-      return envelope({ticket,admission,requestSha256:digest(request.raw),nonce:m.nonce},secret,'hosted-reserve-response');
+      return envelope({ticket,admission,requestSha256,nonce:m.nonce},secret,'hosted-reserve-response');
     },
     async consume(request){
       admit();
       const m=validateConsume(decode(request,secret,'hosted-consume'),publicKey,providerOrigin,Date.now());
+      const requestSha256=digest(request.raw);
       const claimed=await authority.claimSignup({appClientId:m.appScope,username:m.username,
         idempotencyKey:m.idempotencyKey,requestFingerprint:m.requestFingerprint,reservationId:m.reservationId});
       admit();validateConsume(m,publicKey,providerOrigin,Date.now());
       if(claimed!==true)refuse();
-      return envelope({admitted:true,requestSha256:digest(request.raw),reservationId:m.reservationId,nonce:m.nonce},
+      return envelope({admitted:true,requestSha256,reservationId:m.reservationId,nonce:m.nonce},
         secret,'hosted-consume-response');
     }
   });

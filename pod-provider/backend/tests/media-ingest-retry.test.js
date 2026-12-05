@@ -25,6 +25,13 @@ const fakeRedis = () => {
     },
     async zcard() {
       return set.size;
+    },
+    // The claim script: take the member if still due, moving it a lease ahead.
+    async eval(_script, _keys, key, member, now, leaseUntil) {
+      expect(key).toBe(RETRY_KEY);
+      if (!set.has(member) || set.get(member) > Number(now)) return 0;
+      set.set(member, Number(leaseUntil));
+      return 1;
     }
   };
 };
@@ -75,6 +82,32 @@ describe('media ingest retry queue', () => {
     const sent = [];
     await Promise.all([queue.runDue(async b => sent.push(b)), queue.runDue(async b => sent.push(b))]);
     expect(sent).toEqual(['once']);
+  });
+
+  test('an entry survives a cell dying or Redis failing mid-retry, and comes back after the lease', async () => {
+    let now = 0;
+    const redis = fakeRedis();
+    const queue = new MediaIngestRetryQueue(redis, { now: () => now, baseDelayMs: 0, leaseMs: 1000 });
+    await queue.defer('body');
+    // Redis refuses the requeue after a failed send.
+    const failingZadd = redis.zadd;
+    redis.zadd = async () => {
+      throw new Error('redis down');
+    };
+    await expect(
+      queue.runDue(async () => {
+        throw Object.assign(new Error('503'), { retryable: true });
+      })
+    ).rejects.toThrow('redis down');
+    redis.zadd = failingZadd;
+    expect([...redis.set.keys()]).toHaveLength(1);
+    // Held by the lease, then due again.
+    expect(await queue.runDue(async () => {})).toEqual({ sent: 0, deferred: 0, dropped: 0 });
+    now = 1001;
+    const sent = [];
+    expect(await queue.runDue(async body => sent.push(body))).toEqual({ sent: 1, deferred: 0, dropped: 0 });
+    expect(sent).toEqual(['body']);
+    expect(redis.set.size).toBe(0);
   });
 
   test('the queue is bounded and the delay is capped', async () => {

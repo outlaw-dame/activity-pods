@@ -8,8 +8,11 @@
  * unprocessed (no re-encode, no metadata stripping, no CDN copy, no
  * blurhash) until someone uploaded it again. Now the request body waits in
  * a Redis sorted set (score = when to try next) and is tried again with
- * exponential backoff, from any pod cell: a cell claims an entry by removing
- * it, so two cells never send the same one at once.
+ * exponential backoff, from any pod cell. A cell claims a due entry by
+ * moving its score a lease ahead (atomically, so two cells never send the
+ * same one at once) and removes it only once the pipeline took it or refused
+ * it for good. If the cell dies or Redis fails mid-retry, the entry is still
+ * there and becomes due again when the lease runs out.
  *
  * A request the pipeline refuses for good (4xx other than 429) is dropped:
  * sending it again would not change the answer.
@@ -22,15 +25,27 @@ const DEFAULTS = Object.freeze({
   // ~30 s, 1, 2, 4 ... min, then hourly: about two days of attempts.
   maxAttempts: 60,
   batchSize: 50,
-  maxQueued: 100_000
+  maxQueued: 100_000,
+  // How long a claimed entry is held by the cell sending it.
+  leaseMs: 5 * 60 * 1000
 });
+
+// Claims a member if it is still due: moves its score to the lease end.
+const CLAIM_LUA = `
+local score = redis.call('ZSCORE', KEYS[1], ARGV[1])
+if score and tonumber(score) <= tonumber(ARGV[2]) then
+  redis.call('ZADD', KEYS[1], ARGV[3], ARGV[1])
+  return 1
+end
+return 0
+`;
 
 const retryDelayMs = (attempt, { baseDelayMs, maxDelayMs }) =>
   Math.min(maxDelayMs, baseDelayMs * 2 ** Math.max(0, attempt - 1));
 
 class MediaIngestRetryQueue {
   /**
-   * @param {{ zadd: Function, zrangebyscore: Function, zrem: Function, zcard: Function }} redis an ioredis-like client
+   * @param {{ zadd: Function, zrangebyscore: Function, zrem: Function, zcard: Function, eval: Function }} redis an ioredis-like client
    */
   constructor(redis, options = {}) {
     this.redis = redis;
@@ -56,20 +71,29 @@ class MediaIngestRetryQueue {
     const due = await this.redis.zrangebyscore(RETRY_KEY, '-inf', this.now(), 'LIMIT', 0, this.options.batchSize);
     const result = { sent: 0, deferred: 0, dropped: 0 };
     for (const member of due) {
-      // Claim: only the cell whose removal succeeds sends it.
-      if ((await this.redis.zrem(RETRY_KEY, member)) !== 1) continue;
+      const now = this.now();
+      // Claim: only the cell that moves the score sends it; the entry stays.
+      const claimed = await this.redis.eval(CLAIM_LUA, 1, RETRY_KEY, member, String(now), String(now + this.options.leaseMs));
+      if (Number(claimed) !== 1) continue;
       let entry;
       try {
         entry = JSON.parse(member);
       } catch {
+        await this.redis.zrem(RETRY_KEY, member);
         result.dropped += 1;
         continue;
       }
       try {
         await send(entry.body);
+        await this.redis.zrem(RETRY_KEY, member);
         result.sent += 1;
       } catch (error) {
-        if (error?.retryable === false || !(await this.defer(entry.body, entry.attempt + 1))) result.dropped += 1;
+        // Queue the next attempt before removing this one: a failure in
+        // between leaves a duplicate (the pipeline dedupes by content), never
+        // a lost upload. If Redis is down here, the leased entry comes back.
+        const terminal = error?.retryable === false || !(await this.defer(entry.body, entry.attempt + 1));
+        await this.redis.zrem(RETRY_KEY, member);
+        if (terminal) result.dropped += 1;
         else result.deferred += 1;
       }
     }

@@ -178,7 +178,7 @@ function writeAuthorization(text, perms = 0o600) {
   return file;
 }
 
-test('the cached authorization closes the moment it expires', () => {
+test('the signed authorization closes the moment it expires', () => {
   let clock = NOW * 1000;
   mode._resetForTests({ trustedKeys: [signer.spki] });
   const file = writeAuthorization(sign(payload({ expiresAt: NOW + 120 })));
@@ -188,6 +188,55 @@ test('the cached authorization closes the moment it expires', () => {
   clock = (NOW + 120) * 1000;
   refused(() => mode.hostedStagingAuthorization({ env: e, now: () => clock }));
   assert.equal(mode.isHostedStaging({ env: e, now: () => clock }), false);
+});
+
+test('a previously accepted staging authorization is revoked by file deletion or replacement', () => {
+  mode._resetForTests({ trustedKeys: [signer.spki] });
+  const valid = sign(payload());
+  const file = writeAuthorization(valid);
+  const currentEnv = env({ PAPER_STAGING_AUTHORIZATION_FILE: file });
+  const now = () => NOW * 1000;
+  const authorize = () => mode.hostedStagingAuthorization({ env: currentEnv, now });
+
+  try {
+    assert.equal(authorize().mode, 'hosted-staging');
+
+    // Operational revocation must take effect without a process restart.
+    fs.unlinkSync(file);
+    refused(authorize);
+    assert.equal(mode.isHostedStaging({ env: currentEnv, now }), false);
+
+    fs.writeFileSync(file, valid, { mode: 0o600 });
+    assert.equal(authorize().mode, 'hosted-staging');
+
+    // An otherwise valid signed replacement for another provider may not
+    // inherit the previous decision or bypass the environment binding.
+    const otherProvider = sign(payload({ origins: {
+      ...origins, provider: 'https://different-provider.up.railway.app'
+    } }));
+    fs.writeFileSync(file, otherProvider, { mode: 0o600 });
+    refused(authorize);
+    assert.equal(mode.isHostedStaging({ env: currentEnv, now }), false);
+
+    fs.writeFileSync(file, valid, { mode: 0o600 });
+    assert.equal(authorize().mode, 'hosted-staging');
+
+    // Neither changed deployment identity nor adding a disposable test fuse
+    // can reuse a previously verified decision.
+    refused(() => mode.hostedStagingAuthorization({
+      env: { ...currentEnv, RAILWAY_ENVIRONMENT_ID: crypto.randomUUID() }, now
+    }));
+    refused(() => mode.hostedStagingAuthorization({
+      env: { ...currentEnv, PAPER_ACCOUNTS_DISPOSABLE: 'confirmed' }, now
+    }));
+
+    fs.chmodSync(file, 0o644);
+    refused(authorize);
+    fs.chmodSync(file, 0o600);
+    assert.equal(authorize().mode, 'hosted-staging');
+  } finally {
+    fs.rmSync(path.dirname(file), { recursive: true, force: true });
+  }
 });
 
 test('the authorization file must be owner-only, regular and not a symlink', () => {

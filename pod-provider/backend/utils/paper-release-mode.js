@@ -81,7 +81,7 @@ function refuse() { throw new HostedStagingRefused(); }
 
 function exactKeys(value, keys) {
   return value !== null && typeof value === 'object' && !Array.isArray(value) &&
-    Object.keys(value).sort().join() === [...keys].sort().join();
+    Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
 }
 
 function railwayId(value) {
@@ -116,7 +116,7 @@ function canonicalBase64url(value, length) {
   return bytes;
 }
 
-function readAuthorizationFile(filename) {
+function readOwnerOnlyFile(filename) {
   if (typeof filename !== 'string' || !filename.startsWith('/')) refuse();
   let fd;
   try {
@@ -133,8 +133,116 @@ function readAuthorizationFile(filename) {
     if (length !== stat.size) refuse();
     return buffer.subarray(0, length).toString('utf8');
   } finally {
+    buffer.fill(0);
     fs.closeSync(fd);
   }
+}
+
+// Distinct signed role documents use exactly the same envelope, time and
+// deployment checks. A provider authorization is never a helper capability.
+function verifySignedPayload(text, trustedKeys) {
+  if (typeof text !== 'string' || Buffer.byteLength(text, 'utf8') > MAX_FILE_BYTES ||
+      !Array.isArray(trustedKeys) || trustedKeys.length === 0) refuse();
+
+  const envelope = JSON.parse(text);
+  if (!exactKeys(envelope, ['payload', 'signature'])) refuse();
+  const payloadBytes = canonicalBase64url(envelope.payload);
+  const signature = canonicalBase64url(envelope.signature, 64);
+  if (!payloadBytes || payloadBytes.length > 4096 || !signature) refuse();
+
+  const verified = trustedKeys.some(spki => {
+    try {
+      const key = crypto.createPublicKey({ key: Buffer.from(spki, 'base64'), format: 'der', type: 'spki' });
+      return key.asymmetricKeyType === 'ed25519' && crypto.verify(null, payloadBytes, key, signature);
+    } catch { return false; }
+  });
+  if (!verified) refuse();
+
+  return JSON.parse(payloadBytes.toString('utf8'));
+}
+
+function verifyDeploymentPayload(payload, env, now) {
+  if (!railwayId(payload.railwayProjectId) || !railwayId(payload.railwayEnvironmentId) ||
+      env.RAILWAY_PROJECT_ID !== payload.railwayProjectId ||
+      env.RAILWAY_ENVIRONMENT_ID !== payload.railwayEnvironmentId) refuse();
+
+  if (!exactKeys(payload.origins, ORIGIN_KEYS) ||
+      !ORIGIN_KEYS.every(name => stagingOrigin(payload.origins[name]))) refuse();
+
+  if (!exactKeys(payload.postgres, ['host', 'database']) ||
+      typeof payload.postgres.host !== 'string' ||
+      !/^[a-z0-9-]{1,63}\.railway\.internal$/.test(payload.postgres.host) ||
+      !payload.postgres.host.endsWith(PRIVATE_HOST_SUFFIX) ||
+      typeof payload.postgres.database !== 'string' ||
+      !/^[a-z_][a-z0-9_]{0,62}$/.test(payload.postgres.database)) refuse();
+
+  if (!privateServiceUrl(payload.fuseki)) refuse();
+
+  const { notBefore, expiresAt } = payload;
+  const nowSeconds = Math.floor(now() / 1000);
+  if (!Number.isSafeInteger(notBefore) || !Number.isSafeInteger(expiresAt) ||
+      expiresAt <= notBefore || expiresAt - notBefore > MAX_LIFETIME_SECONDS ||
+      nowSeconds + CLOCK_SKEW_SECONDS < notBefore || nowSeconds >= expiresAt) refuse();
+}
+
+const HELPER_ROLES = Object.freeze(['coordinator', 'issuer', 'dataset-admin']);
+const HELPER_PAYLOAD_KEYS = Object.freeze([...PAYLOAD_KEYS,
+  'role', 'railwayServiceId', 'privateDomain', 'postgresCaSha256', 'claimIssuerKeySha256']);
+const HELPER_ENV_KEYS = Object.freeze([
+  'NODE_ENV', 'PAPER_RELEASE_MODE', 'PAPER_HELPER_AUTHORIZATION_FILE', 'PAPER_HELPER_CONFIG_FILE',
+  'RAILWAY_PROJECT_ID', 'RAILWAY_ENVIRONMENT_ID', 'RAILWAY_SERVICE_ID', 'RAILWAY_PRIVATE_DOMAIN'
+]);
+
+/**
+ * Nonactivated helper admission contract. Each executable must supply its
+ * fixed expected role, never a role chosen by the environment or a request.
+ * Railway metadata is a deployment binding, not workload attestation.
+ * An explicit launcher allowlist and separately injected owner-only config
+ * are required; no ambient DB, provider, issuer or admin secrets enter
+ * this process. The deployment must still prove independent service custody.
+ */
+function verifyHostedHelperAuthorization(text, expectedRole, {
+  env = process.env, trustedKeys = TRUSTED_STAGING_AUTHORIZATION_KEYS, now = () => Date.now()
+} = {}) {
+  try {
+    if (!HELPER_ROLES.includes(expectedRole) || env.NODE_ENV !== 'production' ||
+        env.PAPER_RELEASE_MODE !== 'hosted-staging-helper' ||
+        Object.keys(env).some(name => !HELPER_ENV_KEYS.includes(name))) refuse();
+    const payload = verifySignedPayload(text, trustedKeys);
+    if (!exactKeys(payload, HELPER_PAYLOAD_KEYS) || payload.v !== 1 ||
+        payload.mode !== 'hosted-staging-helper' || payload.role !== expectedRole) refuse();
+    verifyDeploymentPayload(payload, env, now);
+    if (!railwayId(payload.railwayServiceId) || payload.railwayServiceId !== env.RAILWAY_SERVICE_ID ||
+        typeof payload.privateDomain !== 'string' ||
+        !/^[a-z0-9-]{1,63}\.railway\.internal$/.test(payload.privateDomain) ||
+        payload.privateDomain !== env.RAILWAY_PRIVATE_DOMAIN ||
+        payload.privateDomain === payload.postgres.host ||
+        payload.privateDomain === new URL(payload.fuseki).hostname ||
+        typeof payload.postgresCaSha256 !== 'string' ||
+        !/^[a-f0-9]{64}$/.test(payload.postgresCaSha256) ||
+        typeof payload.claimIssuerKeySha256 !== 'string' ||
+        !/^[a-f0-9]{64}$/.test(payload.claimIssuerKeySha256)) refuse();
+    return Object.freeze({
+      mode: payload.mode, role: payload.role,
+      railwayProjectId: payload.railwayProjectId, railwayEnvironmentId: payload.railwayEnvironmentId,
+      railwayServiceId: payload.railwayServiceId, privateDomain: payload.privateDomain,
+      origins: Object.freeze({ ...payload.origins }),
+      postgres: Object.freeze({ ...payload.postgres }), fuseki: payload.fuseki,
+      postgresCaSha256: payload.postgresCaSha256, claimIssuerKeySha256: payload.claimIssuerKeySha256,
+      notBefore: payload.notBefore, expiresAt: payload.expiresAt
+    });
+  } catch (error) {
+    if (error instanceof HostedStagingRefused) throw error;
+    refuse();
+  }
+}
+
+// Do not cache helper authorization, even across requests in the same process.
+function hostedHelperAuthorization(expectedRole, { env = process.env, now = () => Date.now() } = {}) {
+  const text = readOwnerOnlyFile(env.PAPER_HELPER_AUTHORIZATION_FILE);
+  return verifyHostedHelperAuthorization(text, expectedRole, {
+    env, now, trustedKeys: testTrustedKeys || TRUSTED_STAGING_AUTHORIZATION_KEYS
+  });
 }
 
 /**
@@ -148,54 +256,19 @@ function verifyHostedStagingAuthorization(text, {
   try {
     if (env.NODE_ENV !== 'production' || env.PAPER_RELEASE_MODE !== 'hosted-staging') refuse();
     // Never mix the test fuses with hosted staging.
-    if (Object.keys(env).some(name => name.endsWith('_DISPOSABLE'))) refuse();
+    if (Object.keys(env).some(name => name.endsWith('_DISPOSABLE') ||
+        name === 'PAPER_HELPER_AUTHORIZATION_FILE' || name === 'PAPER_HELPER_CONFIG_FILE')) refuse();
     if (HOSTED_PROVIDER_PRIVILEGED_ENV.some(name =>
       typeof env[name] === 'string' && env[name].length > 0)) refuse();
-    if (!Array.isArray(trustedKeys) || trustedKeys.length === 0) refuse();
-
-    const envelope = JSON.parse(text);
-    if (!exactKeys(envelope, ['payload', 'signature'])) refuse();
-    const payloadBytes = canonicalBase64url(envelope.payload);
-    const signature = canonicalBase64url(envelope.signature, 64);
-    if (!payloadBytes || payloadBytes.length > 4096 || !signature) refuse();
-
-    const verified = trustedKeys.some(spki => {
-      try {
-        const key = crypto.createPublicKey({ key: Buffer.from(spki, 'base64'), format: 'der', type: 'spki' });
-        return key.asymmetricKeyType === 'ed25519' && crypto.verify(null, payloadBytes, key, signature);
-      } catch { return false; }
-    });
-    if (!verified) refuse();
-
-    const payload = JSON.parse(payloadBytes.toString('utf8'));
+    const payload = verifySignedPayload(text, trustedKeys);
     if (!exactKeys(payload, PAYLOAD_KEYS) || payload.v !== 1 || payload.mode !== 'hosted-staging') refuse();
-    if (!railwayId(payload.railwayProjectId) || !railwayId(payload.railwayEnvironmentId) ||
-        env.RAILWAY_PROJECT_ID !== payload.railwayProjectId ||
-        env.RAILWAY_ENVIRONMENT_ID !== payload.railwayEnvironmentId) refuse();
-
-    if (!exactKeys(payload.origins, ORIGIN_KEYS) ||
-        !ORIGIN_KEYS.every(name => stagingOrigin(payload.origins[name]))) refuse();
+    verifyDeploymentPayload(payload, env, now);
     const { provider, frontend, plc } = payload.origins;
     if (env.SEMAPPS_HOME_URL !== provider + '/' || env.SEMAPPS_FRONTEND_URL !== frontend + '/') refuse();
     for (const name of ['APODS_ATPROTO_PLC_DIRECTORY_URL', 'ATPROTO_PLC_DIRECTORY_URL']) {
       if (env[name] !== undefined && env[name] !== plc && env[name] !== plc + '/') refuse();
     }
     if (env.APODS_ATPROTO_PLC_DIRECTORY_URL === undefined) refuse();
-
-    if (!exactKeys(payload.postgres, ['host', 'database']) ||
-        typeof payload.postgres.host !== 'string' ||
-        !/^[a-z0-9-]{1,63}\.railway\.internal$/.test(payload.postgres.host) ||
-        !payload.postgres.host.endsWith(PRIVATE_HOST_SUFFIX) ||
-        typeof payload.postgres.database !== 'string' ||
-        !/^[a-z_][a-z0-9_]{0,62}$/.test(payload.postgres.database)) refuse();
-
-    if (!privateServiceUrl(payload.fuseki)) refuse();
-
-    const { notBefore, expiresAt } = payload;
-    const nowSeconds = Math.floor(now() / 1000);
-    if (!Number.isSafeInteger(notBefore) || !Number.isSafeInteger(expiresAt) ||
-        expiresAt <= notBefore || expiresAt - notBefore > MAX_LIFETIME_SECONDS ||
-        nowSeconds + CLOCK_SKEW_SECONDS < notBefore || nowSeconds >= expiresAt) refuse();
 
     return Object.freeze({
       mode: 'hosted-staging',
@@ -204,8 +277,8 @@ function verifyHostedStagingAuthorization(text, {
       origins: Object.freeze({ ...payload.origins }),
       postgres: Object.freeze({ ...payload.postgres }),
       fuseki: payload.fuseki,
-      notBefore,
-      expiresAt
+      notBefore: payload.notBefore,
+      expiresAt: payload.expiresAt
     });
   } catch (error) {
     if (error instanceof HostedStagingRefused) throw error;
@@ -228,7 +301,7 @@ let testTrustedKeys;
 function hostedStagingAuthorization({ env = process.env, now = () => Date.now() } = {}) {
   if (env.PAPER_RELEASE_MODE === undefined) return null;
   if (env.PAPER_RELEASE_MODE !== 'hosted-staging') refuse();
-  const text = readAuthorizationFile(env.PAPER_STAGING_AUTHORIZATION_FILE);
+  const text = readOwnerOnlyFile(env.PAPER_STAGING_AUTHORIZATION_FILE);
   return verifyHostedStagingAuthorization(text, {
     env, now, trustedKeys: testTrustedKeys || TRUSTED_STAGING_AUTHORIZATION_KEYS
   });
@@ -252,6 +325,9 @@ module.exports = {
   TRUSTED_STAGING_AUTHORIZATION_KEYS,
   HostedStagingRefused,
   verifyHostedStagingAuthorization,
+  verifyHostedHelperAuthorization,
+  hostedHelperAuthorization,
+  readOwnerOnlyFile,
   hostedStagingAuthorization,
   isHostedStaging,
   releaseMode,

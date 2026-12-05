@@ -3,7 +3,7 @@
 /**
  * MediaAudienceMiddleware
  *
- * Uploads are private to the pod owner (services/files.js). When the owner
+ * Uploads are private to the pod owner (services/files.mts). When the owner
  * posts a Create or Update whose object attaches one of their own files, or a
  * bare object (Note, Article...) that the outbox wraps in a Create, this
  * middleware gives the file the post's audience:

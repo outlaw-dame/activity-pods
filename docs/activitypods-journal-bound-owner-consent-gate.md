@@ -201,7 +201,9 @@ a service. The helper exports algorithms, not a Moleculer service schema.
 It belongs at `backend/utils/oauth-refresh-atomic-policy.mts`, outside that
 loader namespace. Its imports are explicit in the three consuming modules.
 The Redis OAuth workflow now rejects any non-`*.service.js` JavaScript file
-under `backend/services/oauth/` before integration testing. This failure
+under `backend/services/oauth/` before integration testing. (The glob has since
+become `services/!(utils)/**/*.{js,mts}`, so the workflow also rejects any
+non-`*.service.mts` TypeScript file there.) This failure
 was **not** detected by isolated real-Redis tests; the full production-mode
 staging provider-startup test is an independent mandatory acceptance check.
 The private AES key stays required, and no signup/SAI/PDS release fuse changes.

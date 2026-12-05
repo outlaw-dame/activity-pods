@@ -36,7 +36,7 @@ on:
       - 'pod-provider/backend/services/core/auth.js'
       - 'pod-provider/backend/tests/auth-signup-durable-dataset-ticket.test.js'
       - 'pod-provider/backend/services/utils/atproto-dataset-admin-delegation.js'
-      - 'pod-provider/backend/services/solid/storage.js'
+      - 'pod-provider/backend/services/solid/storage.mts'
       - 'pod-provider/backend/services/identitybindings.service.js'
       - 'pod-provider/backend/services/sai/access-grants.js'
       - 'pod-provider/backend/services/sai/data-grants.js'

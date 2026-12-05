@@ -9,6 +9,9 @@ on:
       - 'pod-provider/backend/tests/paper-hosted-peer-channel.test.cjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-issuer-https.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-peer-https*.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-helper-runtime*.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-start-*.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-reconcile-once.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-private-resolver*.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-rpc-codec.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-coordinator-protocol*.mjs'
@@ -79,3 +82,5 @@ jobs:
         run: node --test pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-creation-evidence.test.mjs
       - name: Signed exact-scope reconciliation admission and offline signer
         run: node --test pod-provider/backend/tests/paper-hosted-reconciler-node.test.cjs
+      - name: Isolated helper runtime and shutdown regression
+        run: node --test pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-helper-runtime.test.mjs

@@ -26,6 +26,34 @@ function matchIdentity(cert, domain, pin) {
     cert.checkHost(domain, { subject: 'never', wildcards: false }) === domain;
 }
 
+// One certificate/key validation implementation for all private mTLS links.
+function validateMutualTls(value,{caPin,domain,localPin,peerDomain,peerPin}){
+    const ca = pinnedPostgresTls(value.caPem, caPin).ca;
+    const cert = exactCertificate(value.certPem);
+    if (typeof value.keyPem !== 'string' || Buffer.byteLength(value.keyPem) > 2048 ||
+        !value.keyPem.startsWith('-----BEGIN PRIVATE KEY-----\n') ||
+        !value.keyPem.trimEnd().endsWith('-----END PRIVATE KEY-----') ||
+        (value.keyPem.match(/-----BEGIN /g) || []).length !== 1) refuse();
+    const key = crypto.createPrivateKey(value.keyPem);
+    if (!cert.checkPrivateKey(key) || !cert.verify(new crypto.X509Certificate(ca).publicKey) ||
+        !matchIdentity(cert, domain, localPin)) refuse();
+
+  const caCert=new crypto.X509Certificate(ca);
+  const assertCertificatesCurrent=()=>{
+    if(!currentCertificate(cert)||!currentCertificate(caCert))refuse();
+  };
+  const assertPeer=peer=>{
+    try{
+      if(!peer?.raw)refuse();
+      const leaf=new crypto.X509Certificate(peer.raw);
+      if(!matchIdentity(leaf,peerDomain,peerPin)||!leaf.verify(caCert.publicKey))refuse();
+    }catch{refuse();}
+  };
+  assertCertificatesCurrent();
+  return Object.freeze({tls:Object.freeze({ca,cert:cert.toString(),key:value.keyPem,minVersion:'TLSv1.2',rejectUnauthorized:true}),
+    assertCertificatesCurrent,assertPeer});
+}
+
 // This consumes the very same role admission snapshot as the SQL authority.
 // The separately mounted transport file must contain no other service key.
 function loadHostedHelperTransport(config, env = process.env) {
@@ -41,35 +69,22 @@ function loadHostedHelperTransport(config, env = process.env) {
     if (!value || Object.getPrototypeOf(value) !== Object.prototype ||
         Object.keys(value).length !== fields.length ||
         !fields.every(k => Object.hasOwn(value, k))) refuse();
-    const ca = pinnedPostgresTls(value.caPem, transport.caSha256).ca;
-    const cert = exactCertificate(value.certPem);
-    if (typeof value.keyPem !== 'string' || Buffer.byteLength(value.keyPem) > 2048 ||
-        !value.keyPem.startsWith('-----BEGIN PRIVATE KEY-----\n') ||
-        !value.keyPem.trimEnd().endsWith('-----END PRIVATE KEY-----') ||
-        (value.keyPem.match(/-----BEGIN /g) || []).length !== 1) refuse();
-    const key = crypto.createPrivateKey(value.keyPem);
-    if (!cert.checkPrivateKey(key) || !cert.verify(new crypto.X509Certificate(ca).publicKey) ||
-        !matchIdentity(cert, transport[role + 'Domain'], transport[role + 'CertSha256'])) refuse();
+    const mutual=validateMutualTls(value,{caPin:transport.caSha256,
+      domain:transport[role+'Domain'],localPin:transport[role+'CertSha256'],
+      peerDomain:transport[peerRole+'Domain'],peerPin:transport[peerRole+'CertSha256']});
     const snapshot = hash(raw);
     const assertCurrent = () => {
       try {
         config.assertCurrent();
         if (env.PAPER_HELPER_TRANSPORT_FILE !== filename ||
-            hash(readOwnerOnlyFile(filename)) !== snapshot ||
-            !currentCertificate(cert) || !currentCertificate(new crypto.X509Certificate(ca))) refuse();
-      } catch { refuse(); }
-    };
-    const assertPeer = peer => {
-      try {
-        if (!peer?.raw || !matchIdentity(new crypto.X509Certificate(peer.raw),
-          transport[peerRole + 'Domain'], transport[peerRole + 'CertSha256'])) refuse();
+            hash(readOwnerOnlyFile(filename)) !== snapshot) refuse();
+        mutual.assertCertificatesCurrent();
       } catch { refuse(); }
     };
     assertCurrent();
     return Object.freeze({
       role, domain: transport[role + 'Domain'], peerDomain: transport[peerRole + 'Domain'],
-      tls: Object.freeze({ ca, cert: cert.toString(), key: value.keyPem, minVersion: 'TLSv1.2',
-        rejectUnauthorized: true }), assertCurrent, assertPeer
+      tls:mutual.tls,assertCurrent,assertPeer:mutual.assertPeer
     });
   } catch { refuse(); }
 }
@@ -124,4 +139,4 @@ function loadHostedFusekiTransport(config, env = process.env) {
   } catch { refuse(); }
 }
 
-module.exports = { loadHostedHelperTransport, loadHostedFusekiTransport };
+module.exports = { loadHostedHelperTransport, loadHostedFusekiTransport, validateMutualTls };

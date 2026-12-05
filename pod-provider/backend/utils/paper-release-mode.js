@@ -223,7 +223,7 @@ function verifyFusekiTransport(payload) {
 }
 const HELPER_ENV_KEYS = Object.freeze([
   'NODE_ENV', 'PAPER_RELEASE_MODE', 'PAPER_HELPER_AUTHORIZATION_FILE', 'PAPER_HELPER_CONFIG_FILE',
-  'PAPER_HELPER_TRANSPORT_FILE',
+  'PAPER_HELPER_TRANSPORT_FILE', 'PAPER_HOSTED_PEER_CHANNEL_FILE',
   'RAILWAY_PROJECT_ID', 'RAILWAY_ENVIRONMENT_ID', 'RAILWAY_SERVICE_ID', 'RAILWAY_PRIVATE_DOMAIN'
 ]);
 
@@ -241,7 +241,8 @@ function verifyHostedHelperAuthorization(text, expectedRole, {
   try {
     if (!HELPER_ROLES.includes(expectedRole) || env.NODE_ENV !== 'production' ||
         env.PAPER_RELEASE_MODE !== 'hosted-staging-helper' ||
-        Object.keys(env).some(name => !HELPER_ENV_KEYS.includes(name))) refuse();
+        Object.keys(env).some(name => !HELPER_ENV_KEYS.includes(name)) ||
+        (env.PAPER_HOSTED_PEER_CHANNEL_FILE !== undefined && expectedRole === 'issuer')) refuse();
     const payload = verifySignedPayload(text, trustedKeys);
     const network = payload.v === 2;
     const storage = payload.v === 3;
@@ -301,7 +302,7 @@ function verifyHostedStagingAuthorization(text, {
     // Never mix the test fuses with hosted staging.
     if (Object.keys(env).some(name => name.endsWith('_DISPOSABLE') ||
         name === 'PAPER_HELPER_AUTHORIZATION_FILE' || name === 'PAPER_HELPER_CONFIG_FILE' ||
-        name === 'PAPER_HELPER_TRANSPORT_FILE')) refuse();
+        name === 'PAPER_HELPER_TRANSPORT_FILE' || name === 'PAPER_HOSTED_PEER_CHANNEL_FILE')) refuse();
     if (HOSTED_PROVIDER_PRIVILEGED_ENV.some(name =>
       typeof env[name] === 'string' && env[name].length > 0)) refuse();
     const payload = verifySignedPayload(text, trustedKeys);
@@ -336,6 +337,65 @@ function verifyHostedStagingAuthorization(text, {
     if (error instanceof HostedStagingRefused) throw error;
     refuse();
   }
+}
+
+// Independent, signed link authorization. It never substitutes for either
+// endpoint's existing release authorization; the exact base document is
+// hashed, so replacing that document requires a freshly signed link.
+const PEER_CHANNELS=Object.freeze({coordinator:'coordinator',dataset:'dataset-admin'});
+function peerChannelFile(channel,role,env=process.env){
+  if(!Object.hasOwn(PEER_CHANNELS,channel))refuse();
+  if(role==='provider')return env[channel==='coordinator'?'PAPER_PROVIDER_COORDINATOR_CHANNEL_FILE':'PAPER_PROVIDER_DATASET_CHANNEL_FILE'];
+  if(role!==PEER_CHANNELS[channel])refuse();
+  return env.PAPER_HOSTED_PEER_CHANNEL_FILE;
+}
+function verifyHostedPeerAuthorization(text,baseText,channel,role,{
+  env=process.env,trustedKeys=TRUSTED_STAGING_AUTHORIZATION_KEYS,now=()=>Date.now()
+}={}){
+  try{
+    if(!Object.hasOwn(PEER_CHANNELS,channel)||
+       (role!=='provider'&&role!==PEER_CHANNELS[channel]))refuse();
+    const base=role==='provider'?verifyHostedStagingAuthorization(baseText,{env,trustedKeys,now}):
+      verifyHostedHelperAuthorization(baseText,role,{env,trustedKeys,now});
+    // Older policy-only documents cannot be promoted to a network role.
+    if(!base.postgresCaSha256||(role==='coordinator'&&!base.transport)||
+       (role==='dataset-admin'&&!base.fusekiTls))refuse();
+    const link=verifySignedPayload(text,trustedKeys);
+    if(!exactKeys(link,['v','mode','channel','projectId','environmentId','providerOrigin',
+      'provider','helper','caSha256','claimIssuerKeySha256','macSha256','notBefore','expiresAt'])||
+       link.v!==1||link.mode!=='hosted-staging-peer'||link.channel!==channel||
+       link.projectId!==base.railwayProjectId||link.environmentId!==base.railwayEnvironmentId||
+       link.providerOrigin!==base.origins.provider)refuse();
+    for(const [endpoint,expected] of [[link.provider,'provider'],[link.helper,PEER_CHANNELS[channel]]]){
+      if(!exactKeys(endpoint,['role','serviceId','domain','certSha256','baseSha256'])||endpoint.role!==expected||
+         !railwayId(endpoint.serviceId)||!privateDomain(endpoint.domain)||!digestHex(endpoint.certSha256)||
+         !digestHex(endpoint.baseSha256)||endpoint.domain===base.postgres.host||
+         endpoint.domain===new URL(base.fuseki).hostname)refuse();
+    }
+    if(link.provider.serviceId===link.helper.serviceId||link.provider.domain===link.helper.domain||
+       link.provider.certSha256===link.helper.certSha256||
+       !digestHex(link.caSha256)||!digestHex(link.claimIssuerKeySha256)||!digestHex(link.macSha256)||
+       [link.provider.certSha256,link.helper.certSha256,base.postgresCaSha256,
+         base.transport?.caSha256,base.fusekiTls?.caSha256].includes(link.caSha256)||
+       (base.claimIssuerKeySha256&&base.claimIssuerKeySha256!==link.claimIssuerKeySha256))refuse();
+    const own=role==='provider'?link.provider:link.helper;
+    const peer=role==='provider'?link.helper:link.provider;
+    if(own.serviceId!==env.RAILWAY_SERVICE_ID||own.domain!==env.RAILWAY_PRIVATE_DOMAIN||
+       own.baseSha256!==crypto.createHash('sha256').update(baseText,'utf8').digest('hex'))refuse();
+    // Do not reuse the issuer or storage leaf for another privilege boundary.
+    const otherPins=[base.transport?.coordinatorCertSha256,base.transport?.issuerCertSha256,base.fusekiTls?.certSha256];
+    if(otherPins.includes(own.certSha256)||otherPins.includes(peer.certSha256)||
+       peer.domain===base.transport?.issuerDomain)refuse();
+    const seconds=Math.floor(now()/1000);
+    if(!Number.isSafeInteger(link.notBefore)||!Number.isSafeInteger(link.expiresAt)||
+       link.notBefore<base.notBefore||link.expiresAt>base.expiresAt||link.expiresAt-link.notBefore>MAX_LIFETIME_SECONDS||
+       link.notBefore>seconds||link.expiresAt<=seconds)refuse();
+    return Object.freeze({...link,provider:Object.freeze({...link.provider}),helper:Object.freeze({...link.helper})});
+  }catch{refuse();}
+}
+function hostedPeerAuthorization(text,channel,role,{env=process.env,now=()=>Date.now()}={}){
+  const base=readOwnerOnlyFile(role==='provider'?env.PAPER_STAGING_AUTHORIZATION_FILE:env.PAPER_HELPER_AUTHORIZATION_FILE);
+  return verifyHostedPeerAuthorization(text,base,channel,role,{env,now,trustedKeys:testTrustedKeys||TRUSTED_STAGING_AUTHORIZATION_KEYS});
 }
 
 let testTrustedKeys;
@@ -378,6 +438,9 @@ module.exports = {
   HostedStagingRefused,
   verifyHostedStagingAuthorization,
   verifyHostedHelperAuthorization,
+  verifyHostedPeerAuthorization,
+  hostedPeerAuthorization,
+  peerChannelFile,
   hostedHelperAuthorization,
   readOwnerOnlyFile,
   hostedStagingAuthorization,

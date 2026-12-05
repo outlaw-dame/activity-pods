@@ -261,7 +261,14 @@ function verifyHostedStagingAuthorization(text, {
     if (HOSTED_PROVIDER_PRIVILEGED_ENV.some(name =>
       typeof env[name] === 'string' && env[name].length > 0)) refuse();
     const payload = verifySignedPayload(text, trustedKeys);
-    if (!exactKeys(payload, PAYLOAD_KEYS) || payload.v !== 1 || payload.mode !== 'hosted-staging') refuse();
+    // V1 remains a policy-only staging document. V2 additionally authorizes
+    // the exact PostgreSQL CA; the legacy document cannot open a DB transport.
+    const pinned = payload.v === 2;
+    if ((!pinned && payload.v !== 1) || payload.mode !== 'hosted-staging' ||
+        !exactKeys(payload, pinned ? [...PAYLOAD_KEYS, 'postgresCaSha256'] : PAYLOAD_KEYS) ||
+        (pinned && (typeof payload.postgresCaSha256 !== 'string' ||
+          !/^[a-f0-9]{64}$/.test(payload.postgresCaSha256)))) refuse();
+    if (env.NODE_TLS_REJECT_UNAUTHORIZED === '0') refuse();
     verifyDeploymentPayload(payload, env, now);
     const { provider, frontend, plc } = payload.origins;
     if (env.SEMAPPS_HOME_URL !== provider + '/' || env.SEMAPPS_FRONTEND_URL !== frontend + '/') refuse();
@@ -276,6 +283,7 @@ function verifyHostedStagingAuthorization(text, {
       railwayEnvironmentId: payload.railwayEnvironmentId,
       origins: Object.freeze({ ...payload.origins }),
       postgres: Object.freeze({ ...payload.postgres }),
+      ...(pinned ? { postgresCaSha256: payload.postgresCaSha256 } : {}),
       fuseki: payload.fuseki,
       notBefore: payload.notBefore,
       expiresAt: payload.expiresAt

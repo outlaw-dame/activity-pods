@@ -42,8 +42,11 @@ function macKey(value) {
   return value;
 }
 function secret(value) {
-  if (typeof value !== 'string' || value.length < 24 || value.length > 256 ||
-      /[\x00-\x1f\x7f]/.test(value)) refuse();
+  if (typeof value !== 'string' || value.length < 24 || value.length > 256) refuse();
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code < 32 || code === 127) refuse();
+  }
   return value;
 }
 function claimKey(pem, isPrivate, digest) {
@@ -102,11 +105,14 @@ function loadHostedHelperConfig(role, { env = process.env, now = () => Date.now(
     if (role === 'coordinator') {
       const providerMacKey = macKey(config.providerMacKey);
       const issuerMacKey = macKey(config.issuerMacKey);
-      if (providerMacKey === issuerMacKey) refuse();
+      if (providerMacKey === issuerMacKey || providerMacKey === postgres.password ||
+          issuerMacKey === postgres.password) refuse();
       credentials = { providerMacKey, issuerMacKey,
         claimIssuerPublicKey: claimKey(config.claimIssuerPublicKeyPem, false, authorization.claimIssuerKeySha256) };
     } else if (role === 'issuer') {
-      credentials = { issuerMacKey: macKey(config.issuerMacKey),
+      const issuerMacKey = macKey(config.issuerMacKey);
+      if (issuerMacKey === postgres.password) refuse();
+      credentials = { issuerMacKey,
         claimSigningPrivateKey: claimKey(config.claimSigningPrivateKeyPem, true, authorization.claimIssuerKeySha256) };
     } else {
       if (typeof config.fusekiAdminUsername !== 'string' ||

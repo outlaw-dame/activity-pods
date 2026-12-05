@@ -328,7 +328,7 @@ const idOf = value => {
  * image was pinned under a placeholder holder because the post has no id yet,
  * { holder, image } to move onto the post's id once it is stored.
  */
-const enrichActivity = async (activity, pins) => {
+const enrichActivity = async (activity, pins, collectionUri) => {
   if (!shouldEnrich(activity)) return { activity };
 
   const note = activity.object;
@@ -343,7 +343,9 @@ const enrichActivity = async (activity, pins) => {
   let pending;
   if (ogData.thumbUrl && pins?.enabled) {
     const noteId = idOf(note);
-    const holder = noteId || CardImagePins.pendingHolder(actorOf(activity));
+    // A Create may leave out its actor (the outbox fills it in): the outbox's
+    // own address then stands in, it only has to be unique to this post.
+    const holder = noteId || CardImagePins.pendingHolder(actorOf(activity) || collectionUri);
     const link = holder ? await pins.pin(ogData.thumbUrl, holder) : null;
     if (link) {
       if (!noteId) pending = { holder, image: ogData.thumbUrl };
@@ -364,8 +366,14 @@ const enrichActivity = async (activity, pins) => {
 const settlePendingPin = async (pins, pending, result) => {
   const objectId = idOf(result?.object);
   if (!objectId) return; // keep the placeholder pin rather than lose the image
-  await pins.pin(pending.image, objectId);
-  await pins.release(pending.holder);
+  // The placeholder is released only once the post id holds the image, so
+  // the stored card never names an image nobody holds.
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    if (await pins.pin(pending.image, objectId)) {
+      await pins.release(pending.holder);
+      return;
+    }
+  }
 };
 
 // ---------------------------------------------------------------------------
@@ -392,10 +400,20 @@ const LinkPreviewMiddleware = ({ pins: pinsOverride } = {}) => {
         }
 
         const { collectionUri, ...activity } = ctx.params;
-        const { activity: enriched, pending } = await enrichActivity(activity, cardPins());
+        const { activity: enriched, pending } = await enrichActivity(activity, cardPins(), collectionUri);
 
         ctx.params = collectionUri ? { collectionUri, ...enriched } : enriched;
-        const result = await next(ctx);
+        let result;
+        try {
+          result = await next(ctx);
+        } catch (error) {
+          // The post wasn't made: nothing should hold its card image.
+          if (pending)
+            cardPins()
+              .release(pending.holder)
+              .catch(() => {});
+          throw error;
+        }
 
         // Neither of these holds up the post; both log their own failures.
         if (pending) settlePendingPin(cardPins(), pending, result).catch(() => {});

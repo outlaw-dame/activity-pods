@@ -25,29 +25,31 @@ const LinkPreviewMiddleware = require('../middlewares/link-preview');
 const LINK = 'https://media.example/media/proxy/sig/aHR0cHM6Ly9uZXdzLmV4YW1wbGUvb2cuanBn';
 const settings = { enabled: true, pipelineOrigin: 'http://pipeline:8090', token: 't' };
 
-const fakePipeline = ({ fail = false } = {}) => {
+const fakePipeline = ({ fail = false, failPinFor } = {}) => {
   const calls = [];
   const fetchImpl = async (url, init) => {
     const body = JSON.parse(init.body);
     calls.push({ action: url.split('/').pop(), body, auth: init.headers.authorization });
-    if (fail) return { ok: false, status: 503, json: async () => ({}) };
+    if (fail || (failPinFor && body.holder === failPinFor)) return { ok: false, status: 503, json: async () => ({}) };
     if (url.endsWith('/pin')) return { ok: true, json: async () => ({ link: LINK, fetching: true }) };
     return { ok: true, json: async () => ({ released: 1 }) };
   };
   return { calls, pins: new CardImagePins({ settings, fetchImpl, logger: { warn: () => {} } }) };
 };
 
-const run = async (pins, activity, result) => {
+const run = async (pins, activity, result, { fails = false } = {}) => {
   const middleware = LinkPreviewMiddleware({ pins });
   let seen;
   const handler = middleware.localAction(
     async ctx => {
       seen = ctx.params;
+      if (fails) throw new Error('storage failed');
       return result ?? ctx.params;
     },
     { name: 'activitypub.outbox.post' }
   );
-  await handler({ params: activity });
+  if (fails) await expect(handler({ params: activity })).rejects.toThrow('storage failed');
+  else await handler({ params: activity });
   await new Promise(resolve => setImmediate(resolve));
   await new Promise(resolve => setImmediate(resolve));
   return seen;
@@ -120,4 +122,32 @@ test('with the proxy off nothing is pinned', async () => {
   const stored = await run(pins, create, { ...create, object: 'https://pod.example/alice/data/notes/4' });
   expect(stored.object.attachment.preview.image.url).toBe('https://news.example/og.jpg');
   expect(calls).toHaveLength(0);
+});
+
+test('the placeholder is kept when the post id could not take over the pin', async () => {
+  const { calls, pins } = fakePipeline({ failPinFor: 'https://pod.example/alice/data/notes/5' });
+  await run(pins, create, { ...create, object: 'https://pod.example/alice/data/notes/5' });
+  expect(calls.map(call => call.action)).toEqual(['pin', 'pin', 'pin']);
+});
+
+test('a post that fails to be made releases its placeholder pin', async () => {
+  const { calls, pins } = fakePipeline();
+  await run(pins, create, undefined, { fails: true });
+  expect(calls.map(call => call.action)).toEqual(['pin', 'unpin']);
+  expect(calls[1].body.holder).toBe(calls[0].body.holder);
+});
+
+test('a Create without an actor pins under the outbox address', async () => {
+  const { calls, pins } = fakePipeline();
+  const { actor, ...withoutActor } = create;
+  expect(actor).toBeDefined();
+  await run(
+    pins,
+    { collectionUri: 'https://pod.example/alice/outbox', ...withoutActor },
+    {
+      ...withoutActor,
+      object: 'https://pod.example/alice/data/notes/6'
+    }
+  );
+  expect(calls[0].body.holder).toMatch(/^https:\/\/pod\.example\/alice\/outbox\?card-pending=/);
 });

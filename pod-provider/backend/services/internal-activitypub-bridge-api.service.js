@@ -1,5 +1,7 @@
 const crypto = require('crypto');
 const net = require('net');
+const nodeFetch = require('node-fetch');
+const { guardedWebAgent, requestDeadline } = require('../utils/oauth-http');
 const { MoleculerError } = require('moleculer').Errors;
 const { Errors: WebErrors } = require('moleculer-web');
 
@@ -142,19 +144,57 @@ function sniffImageMimeType(buf) {
  * Fetch a remote media URL and return { mediaUrl, mimeType, bytesBase64, size }.
  * Throws with { code, statusCode } on failure.
  */
-async function fetchRemoteMedia({ mediaUrl, acceptHeader, maxBytes, sniffFn, chooseMimeFn, label }) {
+const MAX_MEDIA_REDIRECTS = 3;
+const MEDIA_FETCH_TIMEOUT_MS = 20_000;
+
+function clampMaxBytes(requested, limit) {
+  const value = Number(requested);
+  return Number.isFinite(value) && value > 0 ? Math.min(Math.floor(value), limit) : limit;
+}
+
+function isLocalDevelopmentUrl(mediaUrl) {
+  try {
+    const { protocol, hostname } = new URL(mediaUrl);
+    return protocol === 'http:' && (hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]');
+  } catch {
+    return false;
+  }
+}
+
+async function fetchRemoteMedia(options) {
+  // One deadline for headers and body; on every early exit the unread body's
+  // connection is closed instead of being left on the shared agent.
+  const deadline = requestDeadline(MEDIA_FETCH_TIMEOUT_MS);
+  const state = { response: undefined };
+  try {
+    return await fetchRemoteMediaWith(options, deadline.signal, state);
+  } finally {
+    deadline.release(state.response);
+  }
+}
+
+async function fetchRemoteMediaWith({ mediaUrl, acceptHeader, maxBytes, sniffFn, chooseMimeFn, label }, signal, state) {
   let response;
   try {
-    response = await fetch(mediaUrl, {
+    // Remote media: every address of every redirect hop must be public
+    // (guardedWebAgent is asked again for each hop), at most 3 hops, and the
+    // body is cut off at maxBytes while it streams in. Only the explicit
+    // localhost development URLs normalizeMediaUrl allows skip the guard.
+    response = await nodeFetch(mediaUrl, {
       method: 'GET',
       headers: { Accept: acceptHeader },
-      redirect: 'follow',
-      signal: AbortSignal.timeout(20_000)
+      follow: MAX_MEDIA_REDIRECTS,
+      timeout: MEDIA_FETCH_TIMEOUT_MS,
+      signal,
+      size: maxBytes + 1,
+      ...(isLocalDevelopmentUrl(mediaUrl) ? {} : { agent: guardedWebAgent })
     });
+    state.response = response;
   } catch (err) {
+    const blocked = err?.code === 'UNSAFE_TARGET' || err?.reason === 'private_address';
     const e = new Error(`Failed to fetch remote ${label}: ${err?.message || String(err)}`);
-    e.code = 'upstream_unavailable';
-    e.statusCode = 503;
+    e.code = blocked ? 'resolution_failed' : 'upstream_unavailable';
+    e.statusCode = blocked ? 422 : 503;
     throw e;
   }
 
@@ -181,8 +221,18 @@ async function fetchRemoteMedia({ mediaUrl, acceptHeader, maxBytes, sniffFn, cho
     throw e;
   }
 
-  const arrayBuffer = await response.arrayBuffer();
-  const bytes = Buffer.from(arrayBuffer);
+  let bytes;
+  try {
+    bytes = await response.buffer();
+  } catch (err) {
+    const tooLarge = err?.type === 'max-size';
+    const e = new Error(
+      tooLarge ? `Remote ${label} exceeded ${maxBytes} bytes.` : `Remote ${label} could not be read.`
+    );
+    e.code = tooLarge ? 'payload_too_large' : 'upstream_unavailable';
+    e.statusCode = tooLarge ? 422 : 503;
+    throw e;
+  }
 
   if (bytes.byteLength === 0) {
     const e = new Error(`Remote ${label} response was empty.`);
@@ -403,7 +453,8 @@ module.exports = {
           return { error: 'invalid_request', message: 'mediaUrl must be a valid https URL or localhost http URL' };
         }
 
-        const maxBytes = Number(ctx.params?.maxBytes) || 50 * 1024 * 1024;
+        // The caller may ask for less than the default, never more.
+        const maxBytes = clampMaxBytes(ctx.params?.maxBytes, 50 * 1024 * 1024);
 
         try {
           const result = await fetchRemoteMedia({
@@ -445,7 +496,7 @@ module.exports = {
           return { error: 'invalid_request', message: 'mediaUrl must be a valid https URL or localhost http URL' };
         }
 
-        const maxBytes = Number(ctx.params?.maxBytes) || 5 * 1024 * 1024;
+        const maxBytes = clampMaxBytes(ctx.params?.maxBytes, 5 * 1024 * 1024);
 
         try {
           const result = await fetchRemoteMedia({

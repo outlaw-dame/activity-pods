@@ -12,9 +12,26 @@ deployments use it by digest.
 - `patches/0002-require-admin-password.patch`: the server refuses to start without `ADMIN_PASSWORD`, or with one
   shorter than 16 characters (upstream then serves every endpoint without authentication), and compares the password
   in constant time.
+- `patches/0003-many-small-stores.patch`: RocksDB settings for many small stores in one process, none of which
+  changes the on-disk format (each has an environment variable to turn it back):
+  - one shared error logger instead of a LOG file per Pod (`ROCKSDB_SHARED_LOG`, `ROCKSDB_LOG_LEVEL`);
+  - LZ4 on every level, where Oxigraph's tuning left levels 0 and 1, all a Pod uses, uncompressed
+    (`ROCKSDB_COMPRESS_ALL_LEVELS`);
+  - at most 2 memtables per column family instead of 6 (`ROCKSDB_MAX_WRITE_BUFFERS`);
+  - 16 KiB file write buffers (`ROCKSDB_WRITABLE_FILE_BUFFER`) and 4 table-cache shards per store
+    (`ROCKSDB_TABLE_CACHE_SHARD_BITS`);
+  - the string-dictionary column family keeps its bloom filter and hash index but uses the shared block cache instead
+    of its own 128 MiB cache per store (`ROCKSDB_POINT_LOOKUP_SHARED_CACHE`), without a memtable bloom
+    (`ROCKSDB_MEMTABLE_BLOOM_RATIO`);
+  - in RocksDB itself, 8 and 16 lock stripes instead of 128 for each column family's blob and table caches;
+  - optional: bloom filters on every table (`ROCKSDB_BLOOM_BITS`) and one memtable budget for all stores
+    (`WRITE_BUFFER_MANAGER_SIZE`, bytes).
 - `prepare-source.sh DIR`: fetches the pinned source, vendors and checks the crate, applies the patches. Then
   `docker build DIR`.
 - `smoke-test.sh IMAGE`: what CI checks before publishing.
+- `compat-test.sh OLD_IMAGE NEW_IMAGE`: checks a new build reads every triple an older build wrote, and that the older
+  build reads what the new one wrote (a rollback). CI runs it against the last published image (`COMPAT_BASELINE` in
+  the workflow).
 
 Run it with an open-file limit of 1,048,576 (`--ulimit nofile=1048576:1048576`): each open Pod holds about 30 files.
 `MAX_OPEN_DATASETS` (how many Pods stay open, about 1.5 MB of memory each) and a container memory limit are set when it

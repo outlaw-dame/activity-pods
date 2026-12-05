@@ -9,11 +9,11 @@ const { hostedHelperAuthorization, readOwnerOnlyFile } = require('./paper-releas
 
 const ROLE_CONFIG = Object.freeze({
   coordinator: Object.freeze({
-    login: 'paper_account_worker_login',
+    login: 'paper_account_hosted_coordinator_login',
     fields: ['providerMacKey', 'issuerMacKey', 'claimIssuerPublicKeyPem']
   }),
   issuer: Object.freeze({
-    login: 'paper_account_issuer_login',
+    login: 'paper_account_hosted_issuer_login',
     fields: ['issuerMacKey', 'claimSigningPrivateKeyPem']
   }),
   'dataset-admin': Object.freeze({

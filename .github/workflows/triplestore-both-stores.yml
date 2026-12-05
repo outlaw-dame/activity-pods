@@ -22,6 +22,7 @@ on:
       - 'pod-provider/backend/package.json'
       - 'pod-provider/backend/yarn.lock'
       - 'pod-provider/scripts/fuseki-bootstrap.sh'
+      - 'pod-provider/oxigraph/**'
       - '.github/workflows/triplestore-both-stores.yml'
   workflow_dispatch:
 
@@ -45,9 +46,14 @@ jobs:
             image: semapps/jena-fuseki-webacl
             dataPath: /fuseki
           - store: oxigraph
-            # Upstream's image until our own build (phase 2 of the move) replaces it
+            # Upstream's image, for comparison while ours is new
             image: activitypods/oxigraph:1
             dataPath: /data
+          - store: our-oxigraph
+            # Our build (pod-provider/oxigraph), the one we deploy
+            image: activitypods-oxigraph:check
+            dataPath: /data
+            build: true
     env:
       STORE_URL: http://127.0.0.1:3040/
       STORE_PASSWORD: store-proof-local-only-${{ github.run_id }}
@@ -80,6 +86,26 @@ jobs:
             sleep $(( 7 * attempt * attempt ))
           done
 
+      - name: Prepare our Oxigraph source
+        if: matrix.build
+        working-directory: .
+        run: pod-provider/oxigraph/prepare-source.sh "$RUNNER_TEMP/oxigraph-src"
+
+      - if: matrix.build
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Build our Oxigraph image
+        if: matrix.build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: ${{ runner.temp }}/oxigraph-src
+          platforms: linux/amd64
+          load: true
+          push: false
+          provenance: false
+          tags: activitypods-oxigraph:check
+          cache-from: type=gha,scope=oxigraph
+
       - name: Start ${{ matrix.store }} on a data folder of the runner
         env:
           IMAGE: ${{ matrix.image }}
@@ -87,9 +113,9 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p /tmp/store-data
-          docker run --detach --name store -e ADMIN_PASSWORD="$STORE_PASSWORD" \
+          docker run --detach --name store --ulimit nofile=1048576:1048576 -e ADMIN_PASSWORD="$STORE_PASSWORD" \
             -v /tmp/store-data:"$DATA_PATH" --publish 127.0.0.1:3040:3030 "$IMAGE"
-          docker image inspect --format '{{index .RepoDigests 0}}' "$IMAGE"
+          docker image inspect --format '{{.Id}} {{.RepoDigests}}' "$IMAGE"
           FUSEKI_URL=http://127.0.0.1:3040 FUSEKI_PASSWORD="$STORE_PASSWORD" WAIT_SECONDS=120 ../scripts/fuseki-bootstrap.sh
 
       - name: LDP write checks
@@ -119,7 +145,7 @@ jobs:
             echo 'The store wrote no dataset to the data folder'; sudo find /tmp/store-data -maxdepth 2; exit 1
           fi
           docker rm -f store
-          docker run --detach --name store -e ADMIN_PASSWORD="$STORE_PASSWORD" \
+          docker run --detach --name store --ulimit nofile=1048576:1048576 -e ADMIN_PASSWORD="$STORE_PASSWORD" \
             -v /tmp/store-data:"$DATA_PATH" --publish 127.0.0.1:3040:3030 "$IMAGE"
           FUSEKI_URL=http://127.0.0.1:3040 FUSEKI_PASSWORD="$STORE_PASSWORD" WAIT_SECONDS=120 ../scripts/fuseki-bootstrap.sh
 

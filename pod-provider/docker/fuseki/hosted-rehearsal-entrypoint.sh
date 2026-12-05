@@ -10,7 +10,9 @@ fail() { printf '%s\n' 'Hosted Fuseki bootstrap refused' >&2; exit 64; }
 [ "${FUSEKI_BASE:-/fuseki}" = /fuseki ] || fail
 [ "${FUSEKI_HOME:-/jena-fuseki}" = /jena-fuseki ] || fail
 [ -z "${FUSEKI_IMAGE_ENTRYPOINT:-}${FUSEKI_INNER_ENTRYPOINT:-}" ] || fail
-[ -z "${JAVA_TOOL_OPTIONS:-}${JDK_JAVA_OPTIONS:-}${_JAVA_OPTIONS:-}" ] || fail
+[ -z "${JAVA_TOOL_OPTIONS:-}${JDK_JAVA_OPTIONS:-}${_JAVA_OPTIONS:-}${JAVA:-}${JVM_ARGS:-}${CLASSPATH:-}${LD_PRELOAD:-}${LD_LIBRARY_PATH:-}" ] || fail
+# Fixed container-aware heap budget; no caller-supplied JVM options.
+export JVM_ARGS="-XX:+UseContainerSupport -XX:InitialRAMPercentage=25.0 -XX:MaxRAMPercentage=65.0 -XX:+ExitOnOutOfMemoryError"
 # Exact fixed volume namespace and independent 256-bit credentials.
 valid_hex() {
   [ "${#1}" -eq 64 ] || return 1
@@ -101,6 +103,11 @@ if [ ! -e "$shiro" ] && [ ! -L "$shiro" ]; then
   ln -s "$private/shiro.ini" "$shiro" || fail
 fi
 [ -L "$shiro" ] && [ "$(readlink "$shiro")" = "$private/shiro.ini" ] || fail
+# Refuse unexpected top-level symlinks in the dedicated mount rather than
+# starting against redirected configuration/database/system paths.
+for item in /fuseki/* /fuseki/.[!.]* /fuseki/..?*; do
+  if [ -L "$item" ] && [ "$item" != "$shiro" ] && [ "$item" != /fuseki/extra ]; then fail; fi
+done
 # No secret is persisted in the data volume. No arbitrary rule interpolation.
 (set -C; cat > "$private/shiro.ini" <<EOF
 [main]

@@ -8,6 +8,8 @@ import os from 'node:os';
 import path from 'node:path';
 import {execFileSync} from 'node:child_process';
 import {setTimeout as sleep} from 'node:timers/promises';
+import transportLoader from '../utils/paper-hosted-helper-transport.js';
+import {makeHostedFusekiRequest} from '../candidates/atproto-signed-repo-proof/hosted-fuseki-provisioning.mjs';
 const image='paper-fuseki-hosted:ci',name='paper-hosted-role-proof',volume='paper-hosted-role-volume';
 const admin=crypto.randomBytes(32).toString('hex'),data=crypto.randomBytes(32).toString('hex');
 const generation=crypto.randomUUID(),dataset='claimtest-'+crypto.randomBytes(6).toString('hex');
@@ -28,7 +30,7 @@ openssl('pkcs12','-export','-inkey',file('server.key'),'-in',file('server.pem'),
 const ca=fs.readFileSync(file('ca.pem')),cert=fs.readFileSync(file('server.pem'));
 const pin=crypto.createHash('sha256').update(new crypto.X509Certificate(cert).raw).digest('hex');
 const bundle=fs.readFileSync(file('server.p12')).toString('base64');
-fs.unlinkSync(file('ca.key'));fs.unlinkSync(file('server.key'));
+fs.unlinkSync(file('ca.key'));fs.unlinkSync(file('server.key'));fs.chmodSync(file('ca.pem'),0o600);
 const {default:template}=await import('@semapps/triplestore/dist/templates/secure-dataset.ttl.js');
 const docker=(...args)=>execFileSync('docker',args,{encoding:'utf8',timeout:30000,stdio:['ignore','pipe','pipe']}).trim();
 const remove=()=>{try{docker('rm','-f',name);}catch{/* disposable cleanup */}};
@@ -47,7 +49,7 @@ async function ready(){
   const port=docker('port',name,'3443/tcp').split(':').pop();
   const url='https://127.0.0.1:'+port;
   for(let i=0;i<60;i++){
-    try{if((await req(url,'/$/ping')).status===200)return url;}catch{}
+    try{if((await req(url,'/$/ping')).status===200)return url;}catch{/* bounded readiness retry */}
     if(docker('inspect','-f','{{.State.Running}}',name)!=='true')throw Error('Storage stopped before ready');
     await sleep(500);
   }
@@ -106,8 +108,23 @@ try{
   // There is no additional plaintext listener, even inside the container.
   assert.throws(()=>docker('exec',name,'wget','-q','-T','2','-O','/dev/null','http://127.0.0.1:3030/$/ping'));
   assert.equal(docker('exec',name,'stat','-c','%a','/dev/shm/paper-fuseki/server.p12'),'600');
-  const created=await req(url,'/$/datasets',{credential:a,method:'POST',type:'text/turtle',body:template.replaceAll('{dataset}',dataset)});
-  assert([200,201,204].includes(created.status),'Dataset creation refused: '+created.status);
+  // Reuse the existing real storage transport and private resolver in the
+  // actual native TLS proof. Only the outer signed config and private DNS
+  // are synthetic fixture inputs; no replacement TLS or HTTP client.
+  const address=docker('inspect','-f','{{(index .NetworkSettings.Networks "bridge").IPAddress}}',name);
+  const config={authorization:{role:'dataset-admin',fuseki:'https://'+domain+':3443',
+    fusekiTls:{caSha256:crypto.createHash('sha256').update(new crypto.X509Certificate(ca).raw).digest('hex'),certSha256:pin}},
+    credentials:{fusekiAdminUsername:'hosted-provisioner',fusekiAdminPassword:admin},assertCurrent(){return true;}};
+  const transport=transportLoader.loadHostedFusekiTransport(config,{PAPER_HELPER_TRANSPORT_FILE:file('ca.pem')});
+  const lookup=async()=>[{address,family:4}];
+  const storage=makeHostedFusekiRequest({config,transport,lookup});
+  const assertClaimCurrent=async()=>true;
+  assert.equal(await storage({dataset,assertClaimCurrent}),'not_found');
+  assert.equal(await storage({dataset,assembler:template.replaceAll('{dataset}',dataset),assertClaimCurrent}),'acknowledged');
+  assert.equal(await storage({dataset,assertClaimCurrent}),'present_active');
+  const wrong={...config,authorization:{...config.authorization,fusekiTls:{...config.authorization.fusekiTls,certSha256:'0'.repeat(64)}}};
+  const wrongTransport=transportLoader.loadHostedFusekiTransport(wrong,{PAPER_HELPER_TRANSPORT_FILE:file('ca.pem')});
+  await assert.rejects(makeHostedFusekiRequest({config:wrong,transport:wrongTransport,lookup})({dataset,assertClaimCurrent}));
   const write=await req(url,'/'+dataset+'/update',{credential:d,method:'POST',type:'application/sparql-update',
     principal:'system',body:'INSERT DATA { '+marker+' }'});
   assert([200,204].includes(write.status));
@@ -124,11 +141,12 @@ try{
   remove();
   for(const overrides of [{PAPER_FUSEKI_GENERATION_ID:crypto.randomUUID()},
     {PAPER_FUSEKI_PROVISIONER_PASSWORD:data},{ADMIN_PASSWORD:admin},{PAPER_FUSEKI_DATA_PASSWORD:'bad, admins'},
-    {PAPER_FUSEKI_TLS_PKCS12_B64:'invalid'},{PAPER_FUSEKI_TLS_PASSWORD:data}]){
+    {PAPER_FUSEKI_TLS_PKCS12_B64:'invalid'},{PAPER_FUSEKI_TLS_PASSWORD:data},{JVM_ARGS:'-Xmx64m'},
+    {JAVA_TOOL_OPTIONS:'-Dtest=true'}]){
     start(overrides);
     assert.equal(docker('wait',name),'64');remove();
   }
-  console.log('HOSTED_FUSEKI_ROLE_IMAGE realJena=true separateAdminData=true ordinaryAdminDenied=true persistentRestart=true credentialRotation=true generationMismatchDenied=true nativeTls=true hostnameAndPinDenied=true plaintextDenied=true storageNativeCreationProvenance=false productionReleased=false');
+  console.log('HOSTED_FUSEKI_ROLE_IMAGE realJena=true separateAdminData=true ordinaryAdminDenied=true persistentRestart=true credentialRotation=true generationMismatchDenied=true nativeTls=true actualHostedTransport=true hostnameAndPinDenied=true plaintextDenied=true storageNativeCreationProvenance=false productionReleased=false');
 }finally{
   remove();try{docker('volume','rm',volume);}catch{/* runner cleanup */}
   fs.rmSync(tlsDir,{recursive:true,force:true});

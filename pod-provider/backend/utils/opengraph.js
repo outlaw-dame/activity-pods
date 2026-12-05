@@ -6,6 +6,7 @@ const { isIP } = require('node:net');
 const { guardedWebAgent, isPrivateIp, requestDeadline } = require('./oauth-http');
 const { cleanText, decodeHtmlEntities } = require('./text-sanitize');
 const { getAttributionDomains, isAuthorizedAttributionDomain } = require('./author-attribution');
+const { linkSafety } = require('./link-safety');
 
 const USER_AGENT = 'ActivityPods/1.0 (+https://activitypods.org; +bot)';
 const TIMEOUT_MS = 4_000;
@@ -123,6 +124,7 @@ const fetchJsonRecord = async (url, headers) => {
   }
 
   if (!isPreviewTargetAllowed(parsedUrl)) return null;
+  if (await linkSafety().isListed(parsedUrl.toString())) return null;
 
   const deadline = requestDeadline(AUTHOR_ATTRIBUTION_TIMEOUT_MS);
   let response;
@@ -418,6 +420,8 @@ const fetchOpenGraph = async url => {
   if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') return null;
   if (parsedUrl.username || parsedUrl.password) return null;
   if (!isPreviewTargetAllowed(parsedUrl)) return null;
+  // No card for (and no fetch of) a page Google lists as malware or phishing.
+  if (await linkSafety().isListed(parsedUrl.toString())) return null;
 
   const deadline = requestDeadline(TIMEOUT_MS);
   let response;
@@ -446,6 +450,8 @@ const fetchOpenGraph = async url => {
     } catch {
       // keep the requested URL
     }
+    // A redirect to another page must pass the same check as the link itself.
+    if (pageUrl.toString() !== parsedUrl.toString() && (await linkSafety().isListed(pageUrl.toString()))) return null;
     return parseOpenGraph(pageUrl, html);
   } catch {
     return null;

@@ -36,7 +36,8 @@ CREATE TABLE paper_account_reservation_proof.hosted_reservation_scopes (
   provider_id text NOT NULL CHECK (
     length(provider_id) BETWEEN 10 AND 256 AND provider_id ~ '^https://[a-z0-9.-]+/provider$'
   ),
-  app_client_id text NOT NULL CHECK (app_client_id ~ '^[a-zA-Z0-9._:-]{1,128}$'),
+  -- Exact existing approved-app SHA-256 scope, not a raw OAuth URL.
+  app_client_id text NOT NULL CHECK (app_client_id ~ '^[a-f0-9]{64}$'),
   daily_limit integer NOT NULL CHECK (daily_limit BETWEEN 1 AND 100000),
   PRIMARY KEY (login_name, provider_id, app_client_id)
 );

@@ -10,7 +10,6 @@ from pathlib import Path
 import re
 import shutil
 import sys
-import tempfile
 
 ROLES = {
     "issuer": ("authorization", "config", "transport"),
@@ -105,6 +104,14 @@ def require_tmpfs():
     require(Path("/dev/shm").resolve() == Path("/dev/shm"))
 
 
+def create_private_directory(parent):
+    # One helper per disposable container. Never recycle or delete stale
+    # credentials from a previous process; require a fresh container.
+    directory = parent / 'paper-helper'
+    directory.mkdir(mode=0o700)
+    return directory
+
+
 def materialize(directory, role, values, child):
     require(set(values) == set(ROLES[role]))
     info = directory.stat()
@@ -131,7 +138,7 @@ def main():
         values, child = documents(role, os.environ)
         require_tmpfs()
         os.umask(0o077)
-        directory = Path(tempfile.mkdtemp(prefix="paper-helper-", dir="/dev/shm"))
+        directory = create_private_directory(Path("/dev/shm"))
         args = materialize(directory, role, values, child)
         # Atomic process replacement: no shell or long-lived bootstrap parent.
         # Node gets only the narrow environment and owner-only file paths.

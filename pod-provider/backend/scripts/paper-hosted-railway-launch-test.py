@@ -62,14 +62,22 @@ class LaunchTests(unittest.TestCase):
 
     def test_bounded_canonical_documents(self):
         key = launcher.secret_name("config")
-        for raw in [b"[]", b"{}", b'{"a":1,"a":2}', b'{"x":NaN}', b" "*8193, b"\xff"]:
-            if raw == b"{}":
-                continue
+        for raw in [b"[]", b'{"a":1,"a":2}', b'{"x":NaN}', b" "*8193, b"\xff"]:
             with self.subTest(raw=raw[:20]), self.assertRaises(Exception):
                 launcher.documents("issuer", {**env_for("issuer"), key:base64.b64encode(raw).decode()})
         for text in ["", "!!", "e30", "e30=\n"]:
             with self.assertRaises(Exception):
                 launcher.documents("issuer", {**env_for("issuer"), key:text})
+
+    def test_stale_directory_refuses_without_deleting_or_reusing_material(self):
+        with tempfile.TemporaryDirectory() as d:
+            directory = launcher.create_private_directory(Path(d))
+            self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
+            sentinel = directory / 'previous.json'
+            sentinel.write_text('previous material')
+            with self.assertRaises(FileExistsError):
+                launcher.create_private_directory(Path(d))
+            self.assertEqual(sentinel.read_text(), 'previous material')
 
     def test_existing_symlink_not_followed(self):
         with tempfile.TemporaryDirectory() as d:

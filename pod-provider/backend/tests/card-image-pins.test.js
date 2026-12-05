@@ -151,3 +151,53 @@ test('a Create without an actor pins under the outbox address', async () => {
   );
   expect(calls[0].body.holder).toMatch(/^https:\/\/pod\.example\/alice\/outbox\?card-pending=/);
 });
+
+test('a post whose side effects fail after its object was stored moves the pin onto that object', async () => {
+  const { calls, pins } = fakePipeline();
+  const middleware = LinkPreviewMiddleware({ pins });
+  const objectId = 'https://pod.example/alice/data/notes/7';
+  const processObject = middleware.localAction(async ctx => ({ ...ctx.params.activity, object: objectId }), {
+    name: 'activitypub.object.process'
+  });
+  const outbox = middleware.localAction(
+    async ctx => {
+      // As SemApps does: a child call sees a shallow copy of the parent's meta.
+      await processObject({ params: { activity: ctx.params }, meta: { ...ctx.meta } });
+      throw new Error('side effects failed');
+    },
+    { name: 'activitypub.outbox.post' }
+  );
+  await expect(outbox({ params: create })).rejects.toThrow('side effects failed');
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  expect(calls.map(call => call.action)).toEqual(['pin', 'pin', 'unpin']);
+  expect(calls[1].body.holder).toBe(objectId);
+  expect(calls[2].body.holder).toBe(calls[0].body.holder);
+});
+
+test('a post that fails while its object is being stored keeps the placeholder pin', async () => {
+  const { calls, pins } = fakePipeline();
+  const middleware = LinkPreviewMiddleware({ pins });
+  const processObject = middleware.localAction(
+    async () => {
+      throw new Error('store failed midway');
+    },
+    { name: 'activitypub.object.process' }
+  );
+  const outbox = middleware.localAction(
+    async ctx => processObject({ params: { activity: ctx.params }, meta: { ...ctx.meta } }),
+    { name: 'activitypub.outbox.post' }
+  );
+  await expect(outbox({ params: create })).rejects.toThrow('store failed midway');
+  await new Promise(resolve => setImmediate(resolve));
+  expect(calls.map(call => call.action)).toEqual(['pin']);
+});
+
+test('object processing outside a post with a card passes straight through', async () => {
+  const { calls, pins } = fakePipeline();
+  const processObject = LinkPreviewMiddleware({ pins }).localAction(async ctx => ({ done: ctx.params }), {
+    name: 'activitypub.object.process'
+  });
+  expect(await processObject({ params: 1 })).toEqual({ done: 1 });
+  expect(calls).toHaveLength(0);
+});

@@ -362,9 +362,11 @@ const enrichActivity = async (activity, pins, collectionUri) => {
   };
 };
 
+const PENDING_META = 'linkPreviewPendingCardPin';
+
 /** After the post is stored: pin its card image under its id, drop the placeholder. */
 const settlePendingPin = async (pins, pending, result) => {
-  const objectId = idOf(result?.object);
+  const objectId = idOf(result?.object) || pending.storedObjectId;
   if (!objectId) return; // keep the placeholder pin rather than lose the image
   // The placeholder is released only once the post id holds the image, so
   // the stored card never names an image nobody holds.
@@ -389,6 +391,20 @@ const LinkPreviewMiddleware = ({ pins: pinsOverride } = {}) => {
   return {
     name: 'LinkPreviewMiddleware',
     localAction: (next, action) => {
+      // The outbox stores the post's object here, before its side effects run.
+      // Noting its id (and that storing began) tells a failed post apart from
+      // one whose object was stored anyway: SemApps rolls back only the
+      // activity, never the object, so that object still names our image.
+      if (action.name === 'activitypub.object.process') {
+        return async ctx => {
+          const pending = ctx.meta?.[PENDING_META];
+          if (!pending) return next(ctx);
+          pending.storing = true;
+          const processed = await next(ctx);
+          pending.storedObjectId = idOf(processed?.object) || pending.storedObjectId;
+          return processed;
+        };
+      }
       // Only intercept outbound: inbox posts are foreign content, not ours to enrich.
       if (action.name !== 'activitypub.outbox.post') {
         return next;
@@ -403,16 +419,33 @@ const LinkPreviewMiddleware = ({ pins: pinsOverride } = {}) => {
         const { activity: enriched, pending } = await enrichActivity(activity, cardPins(), collectionUri);
 
         ctx.params = collectionUri ? { collectionUri, ...enriched } : enriched;
+        // Shared (by reference) with the calls the outbox makes, see above;
+        // taken off again so it never reaches the caller's meta.
+        if (pending) {
+          ctx.meta ||= {};
+          ctx.meta[PENDING_META] = pending;
+        }
         let result;
         try {
           result = await next(ctx);
         } catch (error) {
-          // The post wasn't made: nothing should hold its card image.
-          if (pending)
-            cardPins()
-              .release(pending.holder)
-              .catch(() => {});
+          if (pending) {
+            if (pending.storedObjectId) {
+              // The object was stored before the failure and is still there:
+              // its id takes over the pin, as for a post that went out.
+              settlePendingPin(cardPins(), pending, null).catch(() => {});
+            } else if (!pending.storing) {
+              // Nothing was stored: nothing should hold its card image.
+              cardPins()
+                .release(pending.holder)
+                .catch(() => {});
+            }
+            // Storing began but its id is unknown: the placeholder keeps the
+            // image rather than risk a stored post naming one nobody holds.
+          }
           throw error;
+        } finally {
+          if (pending) delete ctx.meta[PENDING_META];
         }
 
         // Neither of these holds up the post; both log their own failures.

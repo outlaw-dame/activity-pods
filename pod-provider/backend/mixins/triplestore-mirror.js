@@ -1,0 +1,389 @@
+'use strict';
+
+// The triplestore mirror, for the move from Jena Fuseki to Oxigraph (phase 3 of the plan): with a second store
+// configured, the primary store keeps serving every request while
+// - every Pod is copied to the second store, checked quad for quad, and recorded in the log as a ledger line;
+// - every write to a copied Pod is sent to the second store too, in the same order, after the primary has answered;
+// - a sample of reads is run on both stores off the request path, and any difference is logged and counted;
+// - a Pod whose mirrored write fails, or whose copy does not match, is copied again by a periodic sweep.
+//
+// It is a mixin for the SemApps `triplestore` service: it wraps the service's `fetch` method, through which SemApps
+// sends every query and update to the store, and adds a `triplestore.mirror` service (copy, status, and the hooks for
+// Pod creation and deletion). Writes to one Pod run one at a time while it is on, so both stores apply them in the
+// same order and a copy never interleaves with a write. That lock lives in this process: run the mirror with the
+// triplestore service on one node only (the default deployment).
+//
+// Off unless settings.mirror.url is set (SEMAPPS_TRIPLESTORE_MIRROR_URL). It never changes what the primary store
+// returns: a mirror failure is logged, counted and repaired, never thrown to the caller.
+
+const {
+  createStoreClient,
+  createKeyedLock,
+  parseNQuads,
+  fingerprint,
+  sameFingerprint,
+  queryForm,
+  queryShape,
+  compareResults,
+  ORDER_ONLY,
+  hashOf,
+  ACCEPT
+} = require('../utils/triplestore-mirror');
+
+const DEFAULTS = Object.freeze({
+  readSample: 0.02,
+  copyOnStart: true,
+  copyConcurrency: 2,
+  sweepIntervalMs: 60000,
+  summaryIntervalMs: 300000,
+  timeoutMs: 15000,
+  maxConcurrentReadChecks: 4
+});
+
+const SYNCED = 'synced';
+// Known to the primary store but not copied yet: writes to it are not mirrored, the copy carries them over
+const PENDING = 'pending';
+// A mirrored write failed or a copy did not match: copied again by the sweep
+const RECOPY = 'recopy';
+
+const createMirror = ({ settings, primary, logger }) => {
+  const options = { ...DEFAULTS, ...settings };
+  const store = createStoreClient({
+    url: options.url,
+    user: options.user,
+    password: options.password,
+    timeoutMs: options.timeoutMs,
+    fetchImpl: options.fetchImpl
+  });
+  const lock = createKeyedLock();
+  const states = new Map();
+  const versions = new Map();
+  const retry = new Map();
+  const counters = {
+    writesMirrored: 0,
+    writesFailed: 0,
+    writesNotMirrored: 0,
+    readsCompared: 0,
+    readsSame: 0,
+    readsDifferent: 0,
+    readsOrderOnly: 0,
+    // Sampled reads not compared, by reason: the Pod not in sync, written to during the check, too many checks at
+    // once, or a store that did not answer
+    readsSkipped: { notSynced: 0, busy: 0, raced: 0, error: 0 },
+    copies: 0,
+    copiesFailed: 0,
+    differences: {}
+  };
+  let readChecks = 0;
+  let sweeping = null;
+
+  const bump = dataset => versions.set(dataset, (versions.get(dataset) || 0) + 1);
+  const setState = (dataset, state) => {
+    states.set(dataset, state);
+    if (state === SYNCED) retry.delete(dataset);
+  };
+  const markRecopy = (dataset, reason) => {
+    if (states.get(dataset) !== RECOPY) logger.warn(`triplestore mirror recopy ${JSON.stringify({ dataset, reason })}`);
+    setState(dataset, RECOPY);
+  };
+
+  // --- Writes -------------------------------------------------------------------------------------------------
+
+  // Runs the primary write under the Pod's lock, answers the caller as soon as the primary has, then applies the
+  // same update to the mirror before the next write to that Pod
+  const write = (dataset, body, contentType, primaryWrite) =>
+    new Promise((resolve, reject) => {
+      lock
+        .run(dataset, async () => {
+          let response;
+          try {
+            response = await primaryWrite();
+          } catch (error) {
+            reject(error);
+            return;
+          }
+          resolve(response);
+          bump(dataset);
+          const state = states.get(dataset);
+          if (state !== SYNCED) {
+            counters.writesNotMirrored += 1;
+            // A Pod this process has not seen yet (it existed before the mirror started, or another path created
+            // it): the sweep copies it
+            if (state === undefined) setState(dataset, PENDING);
+            return;
+          }
+          try {
+            await store.update(dataset, body, contentType);
+            counters.writesMirrored += 1;
+          } catch (error) {
+            counters.writesFailed += 1;
+            markRecopy(dataset, `mirrored write failed: ${error.message}`);
+          }
+        })
+        .catch(reject);
+    });
+
+  // --- Reads --------------------------------------------------------------------------------------------------
+
+  const checkRead = async (dataset, query) => {
+    const form = queryForm(query);
+    const skip = reason => {
+      counters.readsSkipped[reason] += 1;
+    };
+    if (!form) return;
+    if (states.get(dataset) !== SYNCED) return skip('notSynced');
+    if (lock.busy(dataset) || readChecks >= options.maxConcurrentReadChecks) return skip('busy');
+    readChecks += 1;
+    const version = versions.get(dataset) || 0;
+    try {
+      const [primaryText, mirrorText] = await Promise.all([
+        primary.query(dataset, query, ACCEPT[form]),
+        store.query(dataset, query, ACCEPT[form])
+      ]);
+      // A write to the Pod during the check makes the two answers incomparable
+      if (lock.busy(dataset) || (versions.get(dataset) || 0) !== version || states.get(dataset) !== SYNCED) {
+        skip('raced');
+        return;
+      }
+      const kind = compareResults(form, queryShape(query), primaryText, mirrorText);
+      counters.readsCompared += 1;
+      if (!kind) counters.readsSame += 1;
+      else if (ORDER_ONLY.has(kind)) counters.readsOrderOnly += 1;
+      else {
+        counters.readsDifferent += 1;
+        counters.differences[kind] = (counters.differences[kind] || 0) + 1;
+        // The query itself can hold a Pod's content: only its hash is logged
+        logger.warn(`triplestore mirror difference ${JSON.stringify({ kind, form, dataset, query: hashOf(query) })}`);
+      }
+    } catch (error) {
+      skip('error');
+      logger.debug(`triplestore mirror read check skipped: ${error.message}`);
+    } finally {
+      readChecks -= 1;
+    }
+  };
+
+  const maybeCheckRead = (dataset, query) => {
+    if (options.readSample <= 0 || typeof query !== 'string' || Math.random() >= options.readSample) return;
+    setImmediate(() => checkRead(dataset, query));
+  };
+
+  // --- Copies -------------------------------------------------------------------------------------------------
+
+  // Copies one Pod with no write to it in between, then reads both back and compares them
+  const copy = dataset =>
+    lock.run(dataset, async () => {
+      const started = Date.now();
+      try {
+        if (!(await primary.exists(dataset))) {
+          // Deleted since it was listed
+          await store.delete(dataset);
+          states.delete(dataset);
+          retry.delete(dataset);
+          return { dataset, result: 'gone' };
+        }
+        const source = await primary.dump(dataset);
+        const expected = fingerprint(parseNQuads(source));
+        await store.ensure(dataset);
+        // Already the same (a restart of a mirror that was in sync): nothing to load
+        let copied = fingerprint(parseNQuads(await store.dump(dataset)));
+        let loaded = false;
+        if (!sameFingerprint(expected, copied)) {
+          await store.replace(dataset, source);
+          copied = fingerprint(parseNQuads(await store.dump(dataset)));
+          loaded = true;
+        }
+        const same = sameFingerprint(expected, copied);
+        const line = { dataset, quads: expected.total, loaded, same, ms: Date.now() - started };
+        if (same) {
+          counters.copies += 1;
+          setState(dataset, SYNCED);
+          logger.info(`triplestore mirror copy ${JSON.stringify(line)}`);
+          return { ...line, result: 'synced' };
+        }
+        throw new Error(
+          expected.cyclic ? 'the Pod has a cycle of blank nodes, which the check cannot compare' : 'copy differs'
+        );
+      } catch (error) {
+        counters.copiesFailed += 1;
+        const attempts = (retry.get(dataset)?.attempts || 0) + 1;
+        // Back off: 1, 2, 4... minutes, at most 30
+        retry.set(dataset, { attempts, nextAt: Date.now() + Math.min(30, 2 ** (attempts - 1)) * 60000 });
+        setState(dataset, RECOPY);
+        logger.warn(`triplestore mirror copy failed ${JSON.stringify({ dataset, attempts, reason: error.message })}`);
+        return { dataset, result: 'failed', reason: error.message };
+      }
+    });
+
+  const runPool = async (items, concurrency, fn) => {
+    const results = [];
+    let next = 0;
+    const worker = async () => {
+      while (next < items.length) {
+        const item = items[next];
+        next += 1;
+        results.push(await fn(item));
+      }
+    };
+    await Promise.all(Array.from({ length: Math.max(1, Math.min(concurrency, items.length)) }, worker));
+    return results;
+  };
+
+  // Copies every Pod not in sync (all of them with force), with a few at a time
+  const copyAll = async ({ force = false, due = false } = {}) => {
+    const listed = await primary.list();
+    for (const dataset of listed) if (!states.has(dataset)) setState(dataset, PENDING);
+    const now = Date.now();
+    const todo = listed.filter(
+      dataset =>
+        force || (states.get(dataset) !== SYNCED && (!due || !retry.has(dataset) || retry.get(dataset).nextAt <= now))
+    );
+    const results = await runPool(todo, options.copyConcurrency, copy);
+    return {
+      listed: listed.length,
+      copied: results.filter(r => r.result === 'synced').length,
+      failed: results.filter(r => r.result === 'failed').length,
+      gone: results.filter(r => r.result === 'gone').length
+    };
+  };
+
+  const sweep = () => {
+    if (!sweeping) {
+      sweeping = copyAll({ due: true })
+        .catch(error => logger.warn(`triplestore mirror sweep failed: ${error.message}`))
+        .finally(() => {
+          sweeping = null;
+        });
+    }
+    return sweeping;
+  };
+
+  // --- Pod creation and deletion ------------------------------------------------------------------------------
+
+  // A new Pod starts empty on both stores, so it is in sync from its first write
+  const created = dataset =>
+    lock.run(dataset, async () => {
+      try {
+        await store.ensure(dataset);
+        await store.replace(dataset, '');
+        setState(dataset, SYNCED);
+      } catch (error) {
+        markRecopy(dataset, `creation failed: ${error.message}`);
+      }
+    });
+
+  const deleted = dataset =>
+    lock.run(dataset, async () => {
+      states.delete(dataset);
+      retry.delete(dataset);
+      try {
+        await store.delete(dataset);
+      } catch (error) {
+        logger.warn(`triplestore mirror delete failed ${JSON.stringify({ dataset, reason: error.message })}`);
+      }
+    });
+
+  const status = () => {
+    const byState = {};
+    for (const state of states.values()) byState[state] = (byState[state] || 0) + 1;
+    return {
+      pods: states.size,
+      byState,
+      notSynced: [...states]
+        .filter(([, s]) => s !== SYNCED)
+        .map(([d, s]) => ({ dataset: d, state: s }))
+        .slice(0, 50),
+      ...counters,
+      differences: { ...counters.differences },
+      readsSkipped: { ...counters.readsSkipped },
+      busyPods: lock.size()
+    };
+  };
+
+  // Resolves once every write to the Pod queued so far, mirrored write included, has finished
+  const settle = dataset => lock.run(dataset, async () => {});
+
+  return { options, write, maybeCheckRead, copy, copyAll, sweep, created, deleted, status, settle, store };
+};
+
+// The dataset and operation a SemApps store URL points at (<base>/<dataset>/<update|query>), or null
+const parseStoreUrl = (base, url) => {
+  const root = String(base).replace(/\/+$/, '');
+  if (!String(url).startsWith(`${root}/`)) return null;
+  const m = /^([^/?#]+)\/(update|query)$/.exec(String(url).slice(root.length + 1));
+  return m ? { dataset: decodeURIComponent(m[1]), operation: m[2] } : null;
+};
+
+const contentTypeOf = headers => {
+  if (!headers) return undefined;
+  const entry = Object.entries(headers).find(([name]) => name.toLowerCase() === 'content-type');
+  return entry && entry[1];
+};
+
+const TriplestoreMirrorMixin = {
+  created() {
+    const settings = this.settings.mirror;
+    if (!settings || !settings.url) return;
+
+    const { url, user, password } = this.settings;
+    const primary = createStoreClient({ url, user, password, timeoutMs: settings.timeoutMs || DEFAULTS.timeoutMs });
+    const mirror = createMirror({ settings, primary, logger: this.logger });
+    this.mirror = mirror;
+
+    // SemApps sends every query and update through this method (actions/update.ts, insert.ts, dropAll.ts, query.ts)
+    const primaryFetch = this.fetch;
+    this.fetch = (target, init = {}) => {
+      const parsed = parseStoreUrl(url, target);
+      if (!parsed) return primaryFetch(target, init);
+      if (parsed.operation === 'update') {
+        return mirror.write(parsed.dataset, init.body, contentTypeOf(init.headers), () => primaryFetch(target, init));
+      }
+      const response = primaryFetch(target, init);
+      response.then(() => mirror.maybeCheckRead(parsed.dataset, init.body)).catch(() => {});
+      return response;
+    };
+
+    this.broker.createService({
+      name: 'triplestore.mirror',
+      actions: {
+        datasetCreated: { params: { dataset: 'string' }, handler: ctx => mirror.created(ctx.params.dataset) },
+        datasetDeleted: { params: { dataset: 'string' }, handler: ctx => mirror.deleted(ctx.params.dataset) },
+        copy: { params: { dataset: 'string' }, handler: ctx => mirror.copy(ctx.params.dataset) },
+        copyAll: {
+          params: { force: { type: 'boolean', optional: true } },
+          timeout: 0,
+          handler: ctx => mirror.copyAll({ force: ctx.params.force })
+        },
+        sweep: { timeout: 0, handler: () => mirror.sweep() },
+        settle: { params: { dataset: 'string' }, handler: ctx => mirror.settle(ctx.params.dataset) },
+        status: { handler: () => mirror.status() }
+      }
+    });
+  },
+
+  started() {
+    if (!this.mirror) return;
+    const { options } = this.mirror;
+    this.logger.info(
+      `triplestore mirror on ${JSON.stringify({ readSample: options.readSample, copyOnStart: options.copyOnStart })}`
+    );
+    if (options.copyOnStart) {
+      // In the background, after the services have started: the primary keeps serving meanwhile
+      this.mirrorCopyOnStart = setTimeout(() => this.mirror.sweep(), 1000);
+    }
+    this.mirrorSweep = setInterval(() => this.mirror.sweep(), options.sweepIntervalMs);
+    this.mirrorSummary = setInterval(
+      () => this.logger.info(`triplestore mirror summary ${JSON.stringify(this.mirror.status())}`),
+      options.summaryIntervalMs
+    );
+    for (const timer of [this.mirrorSweep, this.mirrorSummary]) timer.unref?.();
+  },
+
+  stopped() {
+    clearTimeout(this.mirrorCopyOnStart);
+    clearInterval(this.mirrorSweep);
+    clearInterval(this.mirrorSummary);
+  }
+};
+
+module.exports = { TriplestoreMirrorMixin, createMirror, parseStoreUrl, DEFAULTS };

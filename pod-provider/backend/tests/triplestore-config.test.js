@@ -83,8 +83,12 @@ describe('store-neutral triplestore settings', () => {
     }
   });
 
-  test('the password check list names both variables', () => {
-    expect(TRIPLESTORE_PASSWORD_ENV).toEqual(['SEMAPPS_TRIPLESTORE_PASSWORD', 'SEMAPPS_JENA_PASSWORD']);
+  test('the password check list names every store password variable', () => {
+    expect(TRIPLESTORE_PASSWORD_ENV).toEqual([
+      'SEMAPPS_TRIPLESTORE_PASSWORD',
+      'SEMAPPS_JENA_PASSWORD',
+      'SEMAPPS_TRIPLESTORE_MIRROR_PASSWORD'
+    ]);
   });
 
   test('the disposable dataset delegation refuses a store password under either name', () => {

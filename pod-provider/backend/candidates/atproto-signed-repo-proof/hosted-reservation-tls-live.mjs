@@ -187,7 +187,7 @@ try {
     " LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '"+providerPassword+"'");
   const providerCaFile=path.join(directory,'provider-ca.pem');
   await write(providerCaFile,ca);
-  async function providerAuthorization(host,version=2) {
+  const providerAuthorization=async (host,version=2)=> {
     const seconds=Math.floor(Date.now()/1000);
     const origins={provider:ORIGIN,frontend:'https://paper-frontend-fixture.up.railway.app',
       callback:'https://paper-callback-fixture.up.railway.app',plc:'https://paper-plc-fixture.up.railway.app'};
@@ -204,8 +204,8 @@ try {
       RAILWAY_PROJECT_ID:PROJECT,RAILWAY_ENVIRONMENT_ID:ENVIRONMENT,
       SEMAPPS_HOME_URL:origins.provider+'/',SEMAPPS_FRONTEND_URL:origins.frontend+'/',
       APODS_ATPROTO_PLC_DIRECTORY_URL:origins.plc};
-  }
-  async function providerProbe(host,env) {
+  };
+  const providerProbe=async (host,env)=> {
     const pg=providerScope.deploymentScope(env).postgres;
     assert.equal(pg.host,host);
     const ssl=providerScope.postgresTls(env);
@@ -216,7 +216,7 @@ try {
     try {
       return await pool.query("SELECT current_user AS login, (SELECT ssl FROM pg_catalog.pg_stat_ssl WHERE pid=pg_backend_pid()) AS tls");
     } finally { await pool.end(); }
-  }
+  };
   const policyOnly=await providerAuthorization(HOST,1);
   assert.throws(()=>providerScope.postgresTls(policyOnly),e=>e?.code==='DEPLOYMENT_SCOPE_UNAVAILABLE');
   const providerEnv=await providerAuthorization(HOST);

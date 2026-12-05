@@ -315,6 +315,24 @@ describe('MediaAudienceMiddleware', () => {
     });
   });
 
+  test("a public video served as its playback MP4 advertises that type even without a digest", async () => {
+    const { posted } = await run(
+      {
+        type: 'Create',
+        actor: ALICE,
+        to: [PUBLIC],
+        object: { type: 'Note', attachment: [{ type: 'Video', url: FILE, mediaType: 'video/quicktime' }] }
+      },
+      {
+        typesByUri: { [FILE]: [FILE_TYPE] },
+        processed: {
+          [FILE]: { id: FILE, url: CDN_URL, mediaType: 'video/mp4', 'apods:mediaPipelineVisibility': 'public' }
+        }
+      }
+    );
+    expect(posted.object.attachment[0]).toEqual({ type: 'Video', url: FILE, mediaType: 'video/mp4' });
+  });
+
   test('a malformed blurhash or duration on the file is not passed on', async () => {
     const { posted } = await run(
       { type: 'Create', actor: ALICE, to: [PUBLIC], object: { type: 'Note', attachment: [{ url: FILE }] } },

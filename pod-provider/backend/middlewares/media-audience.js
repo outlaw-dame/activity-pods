@@ -170,9 +170,9 @@ const actorOf = (activity, collectionUri) => {
  *  - width, height, duration and blurhash describe the media itself, whatever
  *    copy a reader gets, so every post carries them (Mastodon sizes the
  *    preview box and paints the placeholder from them);
- *  - digestMultibase and mediaType describe the processed public bytes, so
- *    only a public post whose file is already served from the public tier
- *    carries them.
+ *  - mediaType (and digestMultibase, when recorded for exactly those bytes)
+ *    describe the processed public copy, so only a public post whose file is
+ *    already served from the public tier carries them.
  */
 const describeProcessedFiles = async (ctx, files, { includeDigest }) => {
   const described = new Map();
@@ -189,10 +189,13 @@ const describeProcessedFiles = async (ctx, files, { includeDigest }) => {
       if (/^[0-9A-Za-z#$%*+,\-.:;=?@[\]^_{|}~]{6,}$/.test(blurhash)) info.blurhash = blurhash;
       if (includeDigest) {
         const deliveryUrl = toArray(file?.url).find(value => typeof value === 'string');
-        const digest = typeof file?.digestMultibase === 'string' ? file.digestMultibase.trim() : '';
-        if (digest && isProcessedPublicUrl(file, deliveryUrl, resourceUri)) {
-          info.digestMultibase = digest;
+        if (isProcessedPublicUrl(file, deliveryUrl, resourceUri)) {
+          // Readers get the processed copy: its type always, its digest when
+          // the pipeline recorded one for exactly those bytes (not for a
+          // video's playback rendition).
           if (typeof file.mediaType === 'string') info.mediaType = file.mediaType;
+          const digest = typeof file?.digestMultibase === 'string' ? file.digestMultibase.trim() : '';
+          if (digest) info.digestMultibase = digest;
         }
       }
       if (Object.keys(info).length > 0) described.set(resourceUri, info);
@@ -216,12 +219,10 @@ const addMediaDescriptions = (object, described) => {
     for (const [key, fieldValue] of Object.entries(facts)) {
       if (next[key] === undefined || next[key] === null || next[key] === '') next[key] = fieldValue;
     }
-    // The digest and the type go together: both describe the processed bytes
-    // readers are sent to, so the type the poster wrote (the upload's) yields.
-    if (digestMultibase && !value.digestMultibase) {
-      next.digestMultibase = digestMultibase;
-      if (mediaType) next.mediaType = mediaType;
-    }
+    // Both describe the processed bytes readers are sent to, so the type the
+    // poster wrote (the upload's, say video/quicktime) yields to the served one.
+    if (mediaType) next.mediaType = mediaType;
+    if (digestMultibase && !value.digestMultibase) next.digestMultibase = digestMultibase;
     return next;
   };
   const next = { ...object };

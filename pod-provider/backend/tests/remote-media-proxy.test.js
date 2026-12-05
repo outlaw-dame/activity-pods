@@ -229,6 +229,21 @@ describe('RemoteMediaProxyMiddleware: what counts as media', () => {
     expect(links.calls.flat().map(entry => entry.url)).not.toContain(HLS);
   });
 
+  test('a manifest is removed even when nothing else in the response needs a proxy link', async () => {
+    const HLS = 'https://peertube.example/static/streaming-playlists/hls/only/master.m3u8';
+    const result = { type: 'Video', attributedTo: BOB, url: [{ type: 'Link', mediaType: 'application/x-mpegURL', href: HLS }] };
+    const links = fakeLinks();
+    const { output } = await run({ result, webId: ALICE, links });
+    expect(output.url).toBeUndefined();
+    expect(links.calls).toEqual([]);
+    const asString = await run({
+      result: JSON.stringify(result),
+      webId: ALICE,
+      headers: { 'content-type': 'application/activity+json' }
+    });
+    expect(JSON.parse(asString.output).url).toBeUndefined();
+  });
+
   test('a Note keeps its own url (its page) untouched', async () => {
     const result = { type: 'Note', attributedTo: BOB, url: 'https://mastodon.example/@bob/1', attachment: [] };
     const { output } = await run({ result, webId: ALICE });

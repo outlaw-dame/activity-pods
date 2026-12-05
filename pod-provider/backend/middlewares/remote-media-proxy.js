@@ -114,7 +114,12 @@ const stripMedia = (value, depth = 0) => {
 };
 
 /** Calls visit(url, owner) for each media URL under a media key; its return value replaces the URL. */
-const walkMedia = (root, visit, onTruncated = () => {}) => {
+/**
+ * onRemoved: called when a link is removed by policy alone (a streaming
+ * manifest), so a caller knows the response changed even with nothing to ask
+ * the pipeline about.
+ */
+const walkMedia = (root, visit, onTruncated = () => {}, onRemoved = () => {}) => {
   const tooDeep = depth => {
     if (depth <= MAX_DEPTH) return false;
     onTruncated();
@@ -153,7 +158,10 @@ const walkMedia = (root, visit, onTruncated = () => {}) => {
       return value.map(entry => visitLinks(entry, depth + 1, owner)).filter(entry => entry !== undefined);
     }
     if (value && typeof value === 'object') {
-      if (isStreamManifest(value)) return undefined;
+      if (isStreamManifest(value)) {
+        onRemoved();
+        return undefined;
+      }
       return classify(value) === 'other' ? walkObject(value, depth + 1, owner) : visitMediaObject(value, depth, owner);
     }
     return value;
@@ -171,7 +179,10 @@ const walkMedia = (root, visit, onTruncated = () => {}) => {
       return value.map(entry => visitTopLevelUrls(entry, depth + 1, owner)).filter(entry => entry !== undefined);
     }
     if (value && typeof value === 'object') {
-      if (isStreamManifest(value)) return undefined;
+      if (isStreamManifest(value)) {
+        onRemoved();
+        return undefined;
+      }
       return classify(value) === 'media' ? visitMediaObject(value, depth, owner) : walkObject(value, depth + 1, owner);
     }
     return value;
@@ -250,6 +261,7 @@ const RemoteMediaProxyMiddleware = ({ baseUrl, settings: settingsOverride, links
   const rewrite = async (body, logger) => {
     const remote = new Map();
     let truncated = false;
+    let removed = false;
     const scanned = walkMedia(
       body,
       (url, owner) => {
@@ -259,11 +271,14 @@ const RemoteMediaProxyMiddleware = ({ baseUrl, settings: settingsOverride, links
       },
       () => {
         truncated = true;
+      },
+      () => {
+        removed = true;
       }
     );
     // Nothing remote to link: hand back the body as is, unless media past the
-    // depth limit had to be removed (never pass unchecked media through).
-    if (remote.size === 0) return truncated ? { body: scanned, changed: true } : { body, changed: false };
+    // depth limit or a manifest had to be removed (never pass those through).
+    if (remote.size === 0) return truncated || removed ? { body: scanned, changed: true } : { body, changed: false };
     let map;
     // null: the pipeline answered for every URL. A Set: it could not answer
     // (down, or no links endpoint); URLs outside it pass through unchanged.
@@ -275,7 +290,7 @@ const RemoteMediaProxyMiddleware = ({ baseUrl, settings: settingsOverride, links
       map = error?.links instanceof Map ? error.links : new Map();
       answered = error?.answered instanceof Set ? error.answered : new Set();
       if (map.size === 0 && answered.size === 0)
-        return truncated ? { body: scanned, changed: true } : { body, changed: false };
+        return truncated || removed ? { body: scanned, changed: true } : { body, changed: false };
     }
     const next = walkMedia(body, (url, owner) => {
       if (!isHttpUrl(url) || !isRemote(url)) return url;

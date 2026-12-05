@@ -11,6 +11,7 @@ import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { Pool } from 'pg';
 import mode from '../../utils/paper-release-mode.js';
+import providerScope from '../../utils/paper-deployment-scope.js';
 import wire from '../../services/utils/atproto-account-coordinator-client.js';
 import { createHostedIssuerRequest, verifyHostedIssuerResponse } from './hosted-claim-issuer-protocol.mjs';
 import { verifyScopedDatasetClaim } from './dataset-claim-codec.mjs';
@@ -177,6 +178,53 @@ try {
   }
 
   await assert.rejects(root.query('INSERT INTO ' + SCHEMA + '.hosted_reservation_scopes VALUES($1,$2,$3,2)', [COORDINATOR,PROVIDER,CLIENT_ID]), e=>e?.code==='23514');
+  // Exercise the legacy provider TLS boundary with a real, separate login
+  // carrying no reservation-schema authority. This is a handshake proof,
+  // not authorization to provision accounts from the provider.
+  const providerLogin='paper_hosted_tls_probe_login';
+  const providerPassword=mac();
+  await root.query('CREATE ROLE '+providerLogin+
+    " LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '"+providerPassword+"'");
+  const providerCaFile=path.join(directory,'provider-ca.pem');
+  await write(providerCaFile,ca);
+  const providerAuthorization=async (host,version=2)=> {
+    const seconds=Math.floor(Date.now()/1000);
+    const origins={provider:ORIGIN,frontend:'https://paper-frontend-fixture.up.railway.app',
+      callback:'https://paper-callback-fixture.up.railway.app',plc:'https://paper-plc-fixture.up.railway.app'};
+    const payload=Buffer.from(JSON.stringify({
+      v:version,mode:'hosted-staging',railwayProjectId:PROJECT,railwayEnvironmentId:ENVIRONMENT,
+      origins,postgres:{host,database:DB},fuseki:'http://fuseki.railway.internal:3030',
+      notBefore:seconds-1,expiresAt:seconds+300,...(version===2?{postgresCaSha256:caPin}:{})
+    }));
+    await write(authFile,JSON.stringify({payload:payload.toString('base64url'),
+      signature:crypto.sign(null,payload,operator.privateKey).toString('base64url')}));
+    mode._resetForTests({trustedKeys:[trust]});
+    return {NODE_ENV:'production',PAPER_RELEASE_MODE:'hosted-staging',
+      PAPER_STAGING_AUTHORIZATION_FILE:authFile,PAPER_PROVIDER_POSTGRES_CA_FILE:providerCaFile,
+      RAILWAY_PROJECT_ID:PROJECT,RAILWAY_ENVIRONMENT_ID:ENVIRONMENT,
+      SEMAPPS_HOME_URL:origins.provider+'/',SEMAPPS_FRONTEND_URL:origins.frontend+'/',
+      APODS_ATPROTO_PLC_DIRECTORY_URL:origins.plc};
+  };
+  const providerProbe=async (host,env)=> {
+    const pg=providerScope.deploymentScope(env).postgres;
+    assert.equal(pg.host,host);
+    const ssl=providerScope.postgresTls(env);
+    const pool=new Pool({host:pg.host,port:Number(pg.port),database:pg.database,
+      user:providerLogin,password:providerPassword,ssl,max:1,
+      connectionTimeoutMillis:2500,query_timeout:3000});
+    pool.on('error',()=>{});
+    try {
+      return await pool.query("SELECT current_user AS login, (SELECT ssl FROM pg_catalog.pg_stat_ssl WHERE pid=pg_backend_pid()) AS tls");
+    } finally { await pool.end(); }
+  };
+  const policyOnly=await providerAuthorization(HOST,1);
+  assert.throws(()=>providerScope.postgresTls(policyOnly),e=>e?.code==='DEPLOYMENT_SCOPE_UNAVAILABLE');
+  const providerEnv=await providerAuthorization(HOST);
+  const providerResult=await providerProbe(HOST,providerEnv);
+  assert.equal(providerResult.rows[0].login,providerLogin);
+  assert.equal(providerResult.rows[0].tls,true);
+  const wrongProviderEnv=await providerAuthorization(WRONG_HOST);
+  await assert.rejects(providerProbe(WRONG_HOST,wrongProviderEnv),e=>e?.code==='ERR_TLS_CERT_ALTNAME_INVALID');
   const config = await configFor('coordinator');
   const coordinator = await open(openHostedPrecompletionAuthority);
   await assert.rejects(openHostedDatasetClaimIssuer(), e => e?.code === 'HOSTED_HELPER_CONFIG_REFUSED');
@@ -374,7 +422,9 @@ try {
     oneReservationAcrossPools: true, oneSignupClaimAcrossPools: true,
     completionPrivilegeDenied: true, dispatchedRevocationReconciled: true,
     signedHostedClaim: true, exactAppScope: true, responseReplayDenied: true,
-    issuerWithdrawalDenied: true, issuerExpiryBound: true, productionReleased: false
+    issuerWithdrawalDenied: true, issuerExpiryBound: true,
+    providerVerifiedTls: true, providerWrongHostnameDenied: true, providerLegacyTlsDenied: true,
+    productionReleased: false
   }));
 } finally {
   for (const key of Object.keys(process.env)) delete process.env[key];

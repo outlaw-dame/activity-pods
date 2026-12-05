@@ -66,6 +66,72 @@ test('a valid authorization is accepted and frozen', () => {
   assert.ok(Object.isFrozen(result) && Object.isFrozen(result.origins));
 });
 
+test('provider CA authorization is versioned, signed and strictly typed', () => {
+  const pin = 'a'.repeat(64);
+  const result = verify(sign(payload({ v: 2, postgresCaSha256: pin })));
+  assert.equal(result.postgresCaSha256, pin);
+  assert.equal(verify(sign(payload())).postgresCaSha256, undefined);
+  for (const invalid of [null, [pin], pin.toUpperCase(), 'bad']) {
+    refused(() => verify(sign(payload({ v: 2, postgresCaSha256: invalid }))));
+  }
+  refused(() => verify(sign(payload({ postgresCaSha256: pin }))));
+  refused(() => verify(sign(payload({ v: 3, postgresCaSha256: pin }))));
+  refused(() => verify(sign(payload()), { env: env({ NODE_TLS_REJECT_UNAUTHORIZED: '0' }) }));
+});
+
+test('provider PostgreSQL TLS refuses policy-only, mismatched, missing and exposed CA files', () => {
+  const scope = require('../utils/paper-deployment-scope');
+  const { pinnedPostgresTls } = require('../utils/paper-postgres-tls');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'paper-provider-ca-'));
+  const caFile = path.join(dir, 'ca.pem');
+  const authFile = path.join(dir, 'authorization.json');
+  try {
+    execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes',
+      '-keyout', path.join(dir, 'ca.key'), '-out', caFile, '-days', '1',
+      '-subj', '/CN=Disposable provider CA',
+      '-addext', 'basicConstraints=critical,CA:TRUE'], { stdio: 'ignore' });
+    fs.chmodSync(caFile, 0o600);
+    const pem = fs.readFileSync(caFile, 'utf8');
+    const cert = new crypto.X509Certificate(pem);
+    const pin = crypto.createHash('sha256').update(cert.raw).digest('hex');
+    const seconds = Math.floor(Date.now() / 1000);
+    const current = { notBefore: seconds - 1, expiresAt: seconds + 300 };
+    const write = value => fs.writeFileSync(authFile, sign(payload(value)), { mode: 0o600 });
+    const configured = env({ PAPER_STAGING_AUTHORIZATION_FILE: authFile,
+      PAPER_PROVIDER_POSTGRES_CA_FILE: caFile });
+    const denied = fn => assert.throws(fn, e => e.code === 'DEPLOYMENT_SCOPE_UNAVAILABLE');
+    mode._resetForTests({ trustedKeys: [signer.spki] });
+    write(current);
+    denied(() => scope.postgresTls(configured));
+    write({ ...current, v: 2, postgresCaSha256: pin });
+    const tls = scope.postgresTls(configured);
+    assert.equal(tls.rejectUnauthorized, true);
+    assert.equal(tls.ca.trim(), pem.trim());
+    assert.ok(Object.isFrozen(tls));
+    assert.equal(tls.checkServerIdentity, undefined);
+    assert.throws(() => pinnedPostgresTls(pem + pem, pin));
+    assert.throws(() => pinnedPostgresTls(pem, pin, Date.parse(cert.validTo)));
+    denied(() => scope.postgresTls({ ...configured, PAPER_PROVIDER_POSTGRES_CA_FILE: undefined }));
+    denied(() => scope.postgresTls({ ...configured, NODE_TLS_REJECT_UNAUTHORIZED: '0' }));
+    fs.chmodSync(caFile, 0o644);
+    denied(() => scope.postgresTls(configured));
+    fs.chmodSync(caFile, 0o600);
+    const link = path.join(dir, 'link.pem');
+    fs.symlinkSync(caFile, link);
+    denied(() => scope.postgresTls({ ...configured, PAPER_PROVIDER_POSTGRES_CA_FILE: link }));
+    write({ ...current, v: 2, postgresCaSha256: 'b'.repeat(64) });
+    denied(() => scope.postgresTls(configured));
+    write({ ...current, v: 2, postgresCaSha256: pin });
+    fs.unlinkSync(authFile);
+    denied(() => scope.postgresTls(configured));
+    assert.equal(scope.postgresTls({ NODE_ENV: 'test' }), false);
+    denied(() => scope.postgresTls({ NODE_ENV: 'production' }));
+  } finally {
+    mode._resetForTests();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('only the reviewed operator key is trusted by default', () => {
   assert.deepEqual(mode.TRUSTED_STAGING_AUTHORIZATION_KEYS.map(mode.stagingKeyFingerprint),
     ['sha256:d29b8ec9c8f23da813ce8f8af2fd9c93a6b7c2a8769a13d6fa5a055248d76051']);
@@ -295,6 +361,14 @@ test('operator script signs an authorization the provider verifier accepts', () 
   ], { input: pem, stdio: ['pipe', 'pipe', 'pipe'] }).toString();
   const result = mode.verifyHostedStagingAuthorization(output, { env: env(), trustedKeys: [signer.spki] });
   assert.equal(result.expiresAt - result.notBefore, 2 * 86400);
+  const pinnedOutput = execFileSync(process.execPath, [script, 'sign',
+    '--project', PROJECT, '--environment', ENVIRONMENT,
+    '--provider', origins.provider, '--frontend', origins.frontend, '--callback', origins.callback,
+    '--plc', origins.plc, '--pg-host', 'postgres.railway.internal', '--pg-database', 'paper',
+    '--fuseki', 'http://fuseki.railway.internal:3030', '--pg-ca-sha256', 'c'.repeat(64)
+  ], { input: pem, stdio: ['pipe', 'pipe', 'pipe'] }).toString();
+  assert.equal(mode.verifyHostedStagingAuthorization(pinnedOutput,
+    { env: env(), trustedKeys: [signer.spki] }).postgresCaSha256, 'c'.repeat(64));
   assert.throws(() => execFileSync(process.execPath, [script, 'sign',
     '--project', PROJECT, '--environment', ENVIRONMENT,
     '--provider', origins.provider, '--frontend', origins.frontend, '--callback', origins.callback,

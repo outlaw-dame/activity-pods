@@ -4,6 +4,7 @@ on:
     paths:
       - 'pod-provider/backend/utils/paper-release-mode.js'
       - 'pod-provider/backend/utils/paper-hosted-helper-config.js'
+      - 'pod-provider/backend/utils/paper-postgres-tls.js'
       - 'pod-provider/backend/scripts/sign-staging-authorization.cjs'
       - 'pod-provider/backend/tests/paper-release-mode-node.test.cjs'
       - 'pod-provider/backend/tests/paper-hosted-staging-gates-node.test.cjs'

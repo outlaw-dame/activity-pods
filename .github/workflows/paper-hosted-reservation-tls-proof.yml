@@ -15,6 +15,8 @@ on:
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/package*.json'
       - 'pod-provider/backend/utils/paper-release-mode.js'
       - 'pod-provider/backend/utils/paper-hosted-helper-config.js'
+      - 'pod-provider/backend/utils/paper-deployment-scope.js'
+      - 'pod-provider/backend/utils/paper-postgres-tls.js'
   workflow_dispatch:
 permissions:
   contents: read

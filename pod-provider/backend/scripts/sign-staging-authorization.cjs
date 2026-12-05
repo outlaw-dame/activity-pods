@@ -19,6 +19,11 @@
  *               --fuseki http://fuseki.railway.internal:3030 \
  *               --days 7 > authorization.json
  *
+ *   For provider PostgreSQL access, include --pg-ca-sha256 <CA DER digest>.
+ *   Without it, sign creates a legacy policy-only document; database TLS
+ *   admission refuses. Mount the matching CA separately as an owner-only
+ *   file, PAPER_PROVIDER_POSTGRES_CA_FILE.
+ *
  *   sign-helper uses the same required arguments as sign, plus:
  *     --role coordinator|issuer|dataset-admin --service <Railway service UUID>
  *     --private-domain <service>.railway.internal
@@ -80,7 +85,7 @@ async function main() {
   const a = args(rest);
   const required = ['project', 'environment', 'provider', 'frontend', 'callback', 'plc', 'pg-host', 'pg-database', 'fuseki'];
   if (helper) required.push('role', 'service', 'private-domain', 'pg-ca-sha256', 'claim-key-sha256');
-  const allowed = [...required, 'days'];
+  const allowed = [...required, 'days', ...(!helper ? ['pg-ca-sha256'] : [])];
   if (required.some(name => a[name] === undefined) || Object.keys(a).some(name => !allowed.includes(name))) {
     fail('Missing or unknown argument');
   }
@@ -95,7 +100,7 @@ async function main() {
 
   const notBefore = Math.floor(Date.now() / 1000);
   const payload = {
-    v: 1,
+    v: !helper && a['pg-ca-sha256'] !== undefined ? 2 : 1,
     mode: helper ? 'hosted-staging-helper' : 'hosted-staging',
     railwayProjectId: a.project,
     railwayEnvironmentId: a.environment,
@@ -105,7 +110,8 @@ async function main() {
     notBefore,
     expiresAt: notBefore + days * 24 * 60 * 60,
     ...(helper ? { role: a.role, railwayServiceId: a.service, privateDomain: a['private-domain'],
-      postgresCaSha256: a['pg-ca-sha256'], claimIssuerKeySha256: a['claim-key-sha256'] } : {})
+      postgresCaSha256: a['pg-ca-sha256'], claimIssuerKeySha256: a['claim-key-sha256'] } :
+      (a['pg-ca-sha256'] !== undefined ? { postgresCaSha256: a['pg-ca-sha256'] } : {}))
   };
   const payloadBytes = Buffer.from(JSON.stringify(payload), 'utf8');
   const envelope = JSON.stringify({

@@ -18,13 +18,15 @@
  *        MIRROR_PASSWORD=... [PODS=60] [SECONDS=60] [WORKERS=16] [MIRROR_CONTAINER=name] [OUT=file.json]
  *        node scripts/proof-triplestore-mirror.js
  */
-const { execFileSync } = require('child_process');
+const { execFile } = require('child_process');
+const { promisify } = require('util');
 const fs = require('fs');
 const { ServiceBroker } = require('moleculer');
 const { TripleStoreService } = require('@semapps/triplestore');
 const { TriplestoreMirrorMixin } = require('../mixins/triplestore-mirror');
 const { createStoreClient, parseNQuads, fingerprint, sameFingerprint } = require('../utils/triplestore-mirror');
 
+const docker = (...args) => promisify(execFile)('docker', args);
 const env = name => {
   if (!process.env[name]) throw new Error(`${name} is required`);
   return process.env[name];
@@ -281,8 +283,14 @@ const main = async () => {
     onTick: async () => {
       if (MIRROR_CONTAINER && !restarted && Date.now() > restartAt) {
         restarted = true;
-        console.log(`restarting ${MIRROR_CONTAINER} mid-run`);
-        execFileSync('docker', ['restart', '--time', '1', MIRROR_CONTAINER], { stdio: 'inherit' });
+        // Without blocking: traffic keeps running while the mirror is down for a few seconds
+        (async () => {
+          console.log(`stopping ${MIRROR_CONTAINER} for 5 s mid-run`);
+          await docker('stop', '--timeout', '1', MIRROR_CONTAINER);
+          await sleep(5000);
+          await docker('start', MIRROR_CONTAINER);
+          console.log(`${MIRROR_CONTAINER} started again`);
+        })().catch(error => console.error(`restart failed: ${error.message}`));
       }
     }
   });
@@ -292,7 +300,8 @@ const main = async () => {
   for (const name of live) await broker.call('triplestore.mirror.settle', { dataset: name });
   let status;
   for (let i = 0; i < 90; i++) {
-    await broker.call('triplestore.mirror.sweep');
+    // Every Pod not in sync now, without waiting out the back-off of copies that failed while the mirror was down
+    await broker.call('triplestore.mirror.copyAll');
     status = await broker.call('triplestore.mirror.status');
     if (!status.notSynced.length) break;
     await sleep(1000);
@@ -326,6 +335,8 @@ const main = async () => {
   if (!report.withMirror.created || !report.withMirror.deleted) failures.push('no Pod was created or deleted mid-run');
   if (report.withMirror.errors || report.withoutMirror.errors) failures.push('requests to the primary failed');
   if (MIRROR_CONTAINER && !restarted) failures.push('the mirror was not restarted');
+  // The restart must have made mirrored writes fail, or the repair path went untested
+  if (MIRROR_CONTAINER && !status.writesFailed) failures.push('no mirrored write failed while the mirror was down');
   if (failures.length) {
     console.error(`FAILED: ${failures.join('; ')}`);
     process.exit(1);

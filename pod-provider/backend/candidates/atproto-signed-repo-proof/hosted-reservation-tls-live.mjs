@@ -17,6 +17,7 @@ import { createHostedIssuerRequest, verifyHostedIssuerResponse } from './hosted-
 import { verifyScopedDatasetClaim } from './dataset-claim-codec.mjs';
 import { issueBoundDatasetClaim } from './account-reservation-issuer.mjs';
 import { proveHostedIssuerNetwork } from './hosted-issuer-network-proof.mjs';
+import { proveHostedFusekiRecovery } from './hosted-fuseki-recovery-proof.mjs';
 import {
   openHostedPrecompletionAuthority, openHostedClaimLeaseAuthority,
   makeAccountReservationAuthority, openHostedDatasetClaimIssuer, openHostedDatasetClaimAuthority
@@ -471,6 +472,30 @@ try {
 
   const final = await root.query('SELECT state,count(*)::int AS count FROM ' + SCHEMA + '.reservations GROUP BY state ORDER BY state');
   assert.deepEqual(final.rows, [{ state: 'reserved', count: 1 }, { state: 'side_effects_started', count: 1 }]);
+  // Keep the prior quota/denial assertions intact; create a fresh third
+  // reservation only after the independent operator explicitly raises the
+  // disposable quota. Never recover the lost second fence.
+  if(savedEnv.PAPER_HOSTED_FUSEKI_FIXTURE==='confirmed'){
+    await root.query('INSERT INTO '+SCHEMA+'.hosted_reservation_scopes VALUES($1,$2,$3,3)',[ISSUER,PROVIDER,APP]);
+    await root.query('UPDATE '+SCHEMA+'.hosted_reservation_scopes SET daily_limit=3');
+    await configFor('coordinator');
+    const cell=await open(openHostedPrecompletionAuthority);
+    const third={...input,username:'claimtest-'+crypto.randomBytes(5).toString('hex'),
+      idempotencyKey:crypto.randomUUID(),requestFingerprint:digest('real Jena recovery'),dailyLimit:3};
+    const reserved=await cell.reserve(third);
+    assert.equal(reserved.outcome,'reserved');
+    const thirdFence={appClientId:APP,idempotencyKey:third.idempotencyKey,reservationId:reserved.reservationId,fenceToken:reserved.fenceToken};
+    assert.equal(await cell.startSideEffects(thirdFence),true);
+    assert.equal(await cell.claimSignup({...third,reservationId:reserved.reservationId}),true);
+    await cell.close();
+    await configFor('issuer');
+    const thirdIssuer=await open(openHostedDatasetClaimIssuer);
+    const req=requestFor({fence:thirdFence,dataset:third.username});
+    const thirdTicket=verify(req,await thirdIssuer.handleRequest(req));
+    await thirdIssuer.close();
+    await proveHostedFusekiRecovery({savedEnv,directory,operator,configFor,ticket:thirdTicket,root,
+      proof:verifyScopedDatasetClaim(thirdTicket,claim.publicKey,ORIGIN)});
+  }
   console.log('HOSTED_RESERVATION_TLS_PROOF ' + JSON.stringify({
     realPg18: true, verifiedTls: true, wrongHostnameDenied: true,
     exactRolePrivileges: true, scopeWithdrawalDenied: true, crossOwnerDenied: true,

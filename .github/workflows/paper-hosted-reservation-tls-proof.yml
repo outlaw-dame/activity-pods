@@ -17,6 +17,9 @@ on:
       - 'pod-provider/backend/utils/paper-hosted-helper-transport.js'
       - 'pod-provider/backend/services/utils/atproto-account-coordinator-client.js'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-reservation-tls-live.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-fuseki-*.mjs'
+      - 'pod-provider/docker-compose-fuseki-isolation.yml'
+      - 'pod-provider/scripts/fixtures/fuseki-isolation-shiro.ini'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/package*.json'
       - 'pod-provider/backend/utils/paper-release-mode.js'
       - 'pod-provider/backend/utils/paper-hosted-helper-config.js'
@@ -31,7 +34,7 @@ concurrency:
 jobs:
   hosted-reservation-tls:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     services:
       postgres:
         image: postgres:18
@@ -55,6 +58,26 @@ jobs:
           node-version: '22'
       - name: Install locked proof dependencies
         run: npm ci --prefix pod-provider/backend/candidates/atproto-signed-repo-proof --ignore-scripts --no-audit --no-fund
+      - name: Install locked SemApps assembler dependencies
+        run: npm ci --prefix pod-provider/backend --ignore-scripts --no-audit --no-fund
+      - name: Prepare persistent disposable Jena with isolated credentials
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p pod-provider/data/fuseki_isolation
+          admin_secret="$(openssl rand -hex 32)"
+          data_secret="$(openssl rand -hex 32)"
+          printf '{"admin":"%s","data":"%s"}\n' "$admin_secret" "$data_secret" > "$RUNNER_TEMP/paper-hosted-fuseki-secrets.json"
+          sed -e "s/^fixture-provisioner = fixture-admin-only, admins$/hosted-provisioner = $admin_secret, admins/" \
+              -e "s/^admin = fixture-ordinary-only, ordinary, claim-pod-data$/admin = $data_secret, ordinary, claim-pod-data/" \
+              pod-provider/scripts/fixtures/fuseki-isolation-shiro.ini > pod-provider/data/fuseki_isolation/shiro.ini
+          chmod 0644 pod-provider/data/fuseki_isolation/shiro.ini
+          docker compose -p paper-hosted-fuseki -f pod-provider/docker-compose-fuseki-isolation.yml up -d
+          for i in $(seq 1 30); do
+            if curl --silent --fail --max-time 2 'http://127.0.0.1:3041/$/ping' >/dev/null; then break; fi
+            sleep 1
+          done
+          curl --silent --fail --max-time 2 'http://127.0.0.1:3041/$/ping' >/dev/null
       - name: Install an ephemeral CA and hostname-verified PostgreSQL certificate
         env:
           PG_CONTAINER: ${{ job.services.postgres.id }}
@@ -111,13 +134,21 @@ jobs:
           rm -f "$dir/transport-ca.key"
           private_ip="$(ip -4 -o addr show scope global | awk '{split($4,a,"/"); if(a[1] ~ /^(10\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.)/){print a[1];exit}}')"
           test -n "$private_ip"
-          printf '%s\n' "$private_ip paper-issuer.railway.internal paper-coordinator.railway.internal" | sudo tee -a /etc/hosts >/dev/null
+          printf '%s\n' "$private_ip paper-issuer.railway.internal paper-coordinator.railway.internal paper-fuseki.railway.internal" | sudo tee -a /etc/hosts >/dev/null
       - name: Real PG18 scoped coordinator and issuer, TLS and denial tests
         env:
           NODE_ENV: test
           PAPER_HOSTED_RESERVATION_TLS_FIXTURE: confirmed
+          PAPER_HOSTED_FUSEKI_FIXTURE: confirmed
+          PAPER_HOSTED_FUSEKI_SECRET_FILE: ${{ runner.temp }}/paper-hosted-fuseki-secrets.json
           PAPER_HOSTED_TLS_CA_FILE: ${{ runner.temp }}/paper-hosted-tls/ca.pem
         run: node pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-reservation-tls-live.mjs
       - name: Remove ephemeral test certificates
         if: always()
         run: rm -rf "$RUNNER_TEMP/paper-hosted-tls"
+      - name: Destroy disposable persistent Jena and secrets
+        if: always()
+        run: |
+          docker compose -p paper-hosted-fuseki -f pod-provider/docker-compose-fuseki-isolation.yml down -v --remove-orphans
+          sudo rm -rf pod-provider/data/fuseki_isolation
+          rm -f "$RUNNER_TEMP/paper-hosted-fuseki-secrets.json"

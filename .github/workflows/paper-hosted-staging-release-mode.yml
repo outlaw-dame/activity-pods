@@ -21,6 +21,7 @@ on:
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-fuseki-provisioning*.mjs'
       - 'pod-provider/backend/utils/paper-postgres-tls.js'
       - 'pod-provider/backend/scripts/sign-staging-authorization.cjs'
+      - 'pod-provider/backend/scripts/paper-hosted-railway-launch*.py'
       - 'pod-provider/backend/tests/paper-release-mode-node.test.cjs'
       - 'pod-provider/backend/tests/paper-hosted-reconciler-node.test.cjs'
       - 'pod-provider/backend/tests/paper-hosted-staging-gates-node.test.cjs'
@@ -84,3 +85,5 @@ jobs:
         run: node --test pod-provider/backend/tests/paper-hosted-reconciler-node.test.cjs
       - name: Isolated helper runtime and shutdown regression
         run: node --test pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-helper-runtime.test.mjs
+      - name: Railway private-file bootstrap regression
+        run: python3 -I -S pod-provider/backend/scripts/paper-hosted-railway-launch-test.py

@@ -124,6 +124,26 @@ describe('pod link-preview connections', () => {
   });
 });
 
+describe('preview image check and agents', () => {
+  test('a stalled DNS answer for the card image drops the image instead of holding up the post', async () => {
+    const dns = require('dns');
+    const spy = jest.spyOn(dns.promises, 'lookup').mockImplementation(() => new Promise(() => {}));
+    const started = Date.now();
+    await expect(isPublicUrl('https://slow-dns.org/x.png')).resolves.toBe(false);
+    expect(Date.now() - started).toBeLessThan(5000);
+    spy.mockRestore();
+  });
+
+  test('page and image fetches keep no idle connections and never share the OAuth pool', () => {
+    const { guardedAgent, guardedWebAgent } = require('../utils/oauth-http');
+    const web = guardedWebAgent(new URL('https://news.example/a'));
+    const plain = guardedWebAgent(new URL('http://news.example/a'));
+    expect(web.keepAlive).toBe(false);
+    expect(plain.keepAlive).toBe(false);
+    expect(web).not.toBe(guardedAgent(new URL('https://news.example/a')));
+  });
+});
+
 describe('text cleaner', () => {
   test('removes control and bidi characters and cuts on grapheme boundaries', () => {
     expect(cleanText('a‮b\u0007 \n c', 100)).toBe('ab c');

@@ -57,6 +57,8 @@ const isPreviewTargetAllowed = url => {
   return host.includes('.');
 };
 
+const IMAGE_DNS_TIMEOUT_MS = 2000;
+
 /** node-fetch options that keep every hop on public addresses. */
 const guardedFetchOptions = timeout => ({
   timeout,
@@ -73,11 +75,20 @@ const isPublicUrl = async value => {
   if (isPrivatePreviewAllowed()) return true;
   const host = parsed.hostname.replace(/^\[(.*)\]$/, '$1');
   if (isIP(host)) return !isPrivateIp(host);
+  // The card is optional: a slow or stalled resolver drops the image instead
+  // of holding up the post (dns.lookup itself has no deadline).
+  let timer;
+  const timedOut = new Promise(resolve => {
+    timer = setTimeout(() => resolve(null), IMAGE_DNS_TIMEOUT_MS);
+    timer.unref?.();
+  });
   try {
-    const answers = await dns.promises.lookup(host, { all: true, verbatim: true });
-    return answers.length > 0 && answers.every(answer => !isPrivateIp(answer.address));
+    const answers = await Promise.race([dns.promises.lookup(host, { all: true, verbatim: true }), timedOut]);
+    return Array.isArray(answers) && answers.length > 0 && answers.every(answer => !isPrivateIp(answer.address));
   } catch {
     return false;
+  } finally {
+    clearTimeout(timer);
   }
 };
 

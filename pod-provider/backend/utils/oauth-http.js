@@ -175,12 +175,13 @@ function guardedAgent(parsedUrl) {
   return guardedHttpsAgent;
 }
 
-const guardedHttpAgent = new http.Agent({
-  keepAlive: true,
-  maxSockets: 16,
-  maxTotalSockets: 64,
-  lookup: guardedLookup
-});
+// Pages and images that posts link to are on arbitrary, mostly one-off hosts:
+// these agents keep no idle connections, so many hosts can't fill a shared
+// pool and hold up new ones, and they never share a pool with the OAuth
+// fetches above. A stalled request is ended by its requestDeadline().
+const webAgentOptions = { keepAlive: false, maxSockets: 16, lookup: guardedLookup };
+const guardedWebHttpsAgent = new https.Agent(webAgentOptions);
+const guardedWebHttpAgent = new http.Agent(webAgentOptions);
 
 /**
  * node-fetch `agent` option for fetches of pages and images that posts link
@@ -198,7 +199,7 @@ function guardedWebAgent(parsedUrl) {
   if (isIpLiteralHost(parsedUrl.hostname) && isPrivateIp(parsedUrl.hostname)) {
     throw new UnsafeTargetError('target resolves to private network address', 'private_address');
   }
-  return parsedUrl.protocol === 'https:' ? guardedHttpsAgent : guardedHttpAgent;
+  return parsedUrl.protocol === 'https:' ? guardedWebHttpsAgent : guardedWebHttpAgent;
 }
 
 /**

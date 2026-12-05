@@ -14,6 +14,8 @@ import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { openHostedDatasetProvisioner } from './account-reservation-authority.mjs';
+import helperConfig from '../../utils/paper-hosted-helper-config.js';
+import {createHostedDatasetRequest,verifyHostedDatasetResponse,makeHostedDatasetProtocol} from './hosted-dataset-protocol.mjs';
 import { isPrivateFusekiAddress } from './hosted-fuseki-provisioning.mjs';
 
 const DOMAIN='paper-fuseki.railway.internal';
@@ -147,10 +149,27 @@ export async function proveHostedFusekiRecovery({savedEnv,directory,operator,con
     process.env.PAPER_HELPER_TRANSPORT_FILE=file('ca.pem');
     const a=await openHostedDatasetProvisioner();adapters.push(a);
     const b=await openHostedDatasetProvisioner();adapters.push(b);
-    const outcomes=await Promise.allSettled([a.provision(ticket),b.provision(ticket)]);
+    // Disposable message authentication only. No deployed peer key or
+    // network listener is inferred from this test. Real scoped SQL and
+    // Fuseki transports still independently enforce the mutation authority.
+    const admitted=helperConfig.loadHostedHelperConfig('dataset-admin');
+    const options={secret:crypto.randomBytes(32).toString('base64url'),
+      publicKey:admitted.credentials.claimIssuerPublicKey,providerOrigin:admitted.authorization.origins.provider};
+    const handlers=[a,b].map(provisioner=>makeHostedDatasetProtocol({...options,provisioner,admit:admitted.assertCurrent}));
+    const requests=[0,1].map(()=>createHostedDatasetRequest({...options,ticket}));
+    const beforeInvalid=reads;
+    await assert.rejects(handlers[0]({...requests[0],mac:'A'.repeat(43)}));
+    assert.equal(reads,beforeInvalid);assert.equal(posts,0);
+    const outcomes=await Promise.allSettled(handlers.map((handler,i)=>handler(requests[i])));
     assert.equal(posts,1);assert.equal(successfulPosts,1);assert.equal(upstreamFailure,false);
-    assert(outcomes.some(x=>x.status==='rejected'&&x.reason?.code==='HOSTED_DATASET_RECONCILIATION_REQUIRED'));
-    assert(outcomes.every(x=>x.status==='rejected'||x.value.outcome==='reconcile_required'));
+    assert(outcomes.some(x=>x.status==='rejected'&&x.reason?.code==='HOSTED_DATASET_RPC_RECONCILIATION_REQUIRED'));
+    for(let i=0;i<outcomes.length;i++){
+      const result=outcomes[i];
+      if(result.status==='fulfilled'){
+        assert.equal(verifyHostedDatasetResponse({...options,request:requests[i],response:result.value}).outcome,'reconcile_required');
+        assert.throws(()=>verifyHostedDatasetResponse({...options,request:requests[1-i],response:result.value}));
+      }
+    }
     await verifyLedger();
     const written=await query('system','update','INSERT DATA { '+marker+' }');
     assert([200,204].includes(written.status));
@@ -180,8 +199,16 @@ export async function proveHostedFusekiRecovery({savedEnv,directory,operator,con
     assert.deepEqual(await freshProcess.provision(ticket),{outcome:'reconcile_required',observation:'present_active'});
     assert.equal(posts,1);assert.equal(successfulPosts,1);
     await verifyLedger();
+    const recoveredHandler=makeHostedDatasetProtocol({...options,provisioner:freshProcess,admit:admitted.assertCurrent});
+    const recoveredRequest=createHostedDatasetRequest({...options,ticket});
+    const recoveredResponse=await recoveredHandler(recoveredRequest);
+    assert.deepEqual(verifyHostedDatasetResponse({...options,request:recoveredRequest,response:recoveredResponse}),
+      {outcome:'reconcile_required',observation:'present_active'});
+    assert.throws(()=>verifyHostedDatasetResponse({...options,request:requests[0],response:recoveredResponse}));
+    assert.equal(posts,1);
     const before=reads;
     await fs.unlink(process.env.PAPER_HELPER_AUTHORIZATION_FILE);
+    await assert.rejects(recoveredHandler(recoveredRequest));
     await assert.rejects(freshProcess.provision(ticket));
     assert.equal(reads,before);assert.equal(posts,1);
     // Restore the fixture's signed file for the enclosing proof cleanup.
@@ -189,7 +216,8 @@ export async function proveHostedFusekiRecovery({savedEnv,directory,operator,con
     console.log('HOSTED_FUSEKI_RECOVERY '+JSON.stringify({realPg18:true,realJena:true,privatePinnedHttps:true,
       committedAckLost:true,onePostAcrossPools:true,persistentRestart:true,webAclReadDenied:true,
       ordinaryAdminDenied:true,pendingLedgerPreserved:true,authorizationWithdrawalDenied:true,
-      independentAdministratorProcessRestart:true,independentCreationProvenance:false,productionReleased:false}));
+      independentAdministratorProcessRestart:true,authenticatedDatasetMessageContract:true,
+      responseReplayDenied:true,invalidMacNoStorageRead:true,independentCreationProvenance:false,productionReleased:false}));
   }finally{
     await Promise.allSettled(children.map(stop=>stop()));
     await Promise.allSettled(adapters.map(x=>x.close()));

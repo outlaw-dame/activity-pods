@@ -166,7 +166,16 @@ const isBlank = t => t.startsWith('_:');
 // isomorphic data. Refinement can't prove that for cycles of blank nodes, so data with such a cycle never compares
 // equal (fails closed).
 const fingerprint = quads => {
-  const norm = quads.map(q => ({ s: q.s, p: q.p, o: normLiteral(q.o), g: q.g || '' }));
+  // A graph is a set: the same quad written twice (as a CONSTRUCT answer may be) counts once. Blank nodes keep their
+  // own labels here, so two distinct blank nodes are never merged.
+  const norm = [
+    ...new Map(
+      quads.map(q => {
+        const n = { s: q.s, p: q.p, o: normLiteral(q.o), g: q.g || '' };
+        return [`${n.s} ${n.p} ${n.o} ${n.g}`, n];
+      })
+    ).values()
+  ];
   const incident = new Map();
   const parent = new Map();
   const root = b => {
@@ -207,10 +216,8 @@ const fingerprint = quads => {
     label = next;
     if (stable) break;
   }
-  // As sets: a store keeps one copy of a quad
-  const lines = [
-    ...new Set(norm.map(q => [q.s, q.p, q.o, q.g].map(t => (isBlank(t) ? `_:${label.get(t)}` : t)).join(' ')))
-  ];
+  // As a multiset: two blank nodes with the same surroundings get the same label, so their quads must each count
+  const lines = norm.map(q => [q.s, q.p, q.o, q.g].map(t => (isBlank(t) ? `_:${label.get(t)}` : t)).join(' '));
   lines.sort();
   return { total: lines.length, cyclic, digest: hashOf(lines.join('\n')) };
 };

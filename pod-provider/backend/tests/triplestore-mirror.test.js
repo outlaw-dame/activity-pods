@@ -96,6 +96,19 @@ describe('dataset fingerprints', () => {
     expect(sameFingerprint(nested, flat)).toBe(false);
   });
 
+  test('count two blank nodes with the same surroundings twice', () => {
+    const one = fp('<urn:note> <urn:tag> _:a .\n_:a <urn:name> "same" .\n');
+    const two = fp(
+      '<urn:note> <urn:tag> _:a .\n_:a <urn:name> "same" .\n<urn:note> <urn:tag> _:b .\n_:b <urn:name> "same" .\n'
+    );
+    expect(two.total).toBe(4);
+    expect(sameFingerprint(one, two)).toBe(false);
+    // The same quad twice, as a CONSTRUCT answer may list it, is one quad
+    expect(
+      sameFingerprint(one, fp('<urn:note> <urn:tag> _:a .\n_:a <urn:name> "same" .\n_:a <urn:name> "same" .\n'))
+    ).toBe(true);
+  });
+
   test('fail closed on a cycle of blank nodes', () => {
     const cyclic = '_:1 <http://x/p> _:2 .\n_:2 <http://x/p> _:1 .\n';
     expect(sameFingerprint(fp(cyclic), fp(cyclic))).toBe(false);

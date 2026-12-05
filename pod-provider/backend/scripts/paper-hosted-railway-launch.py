@@ -15,7 +15,7 @@ ROLES = {
     "issuer": ("authorization", "config", "transport"),
     "coordinator": ("authorization", "config", "transport", "peer"),
     "dataset-admin": ("authorization", "config", "transport", "peer"),
-    "dataset-reconciler": ("authorization", "config", "ticket"),
+    "dataset-reconciler": ("authorization", "config"),
 }
 FILES = {
     "authorization": "PAPER_HELPER_AUTHORIZATION_FILE",
@@ -124,7 +124,7 @@ def materialize(directory, role, values, child):
         if name in FILES:
             child[FILES[name]] = str(target)
     if role == "dataset-reconciler":
-        return [str(CANDIDATE / "hosted-reconcile-once.mjs"), str(directory / "ticket.json")]
+        return [str(CANDIDATE / "hosted-reconcile-once.mjs")]
     return [str(CANDIDATE / ("hosted-start-" + role + ".mjs"))]
 
 

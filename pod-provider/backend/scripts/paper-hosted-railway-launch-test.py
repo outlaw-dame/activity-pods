@@ -42,13 +42,13 @@ class LaunchTests(unittest.TestCase):
                     self.assertEqual(file.stat().st_uid, os.getuid())
                 self.assertTrue(args[0].endswith("hosted-reconcile-once.mjs" if role == "dataset-reconciler"
                                                  else "hosted-start-"+role+".mjs"))
-                self.assertEqual(len(args), 2 if role == "dataset-reconciler" else 1)
+                self.assertEqual(len(args), 1)
                 with self.assertRaises(OSError):
                     launcher.materialize(directory, role, values, child)
 
     def test_reject_ambient_privileges_public_exposure_and_unknown_metadata(self):
         for name in ["PGPASSWORD", "DATABASE_URL", "NODE_OPTIONS", "LD_PRELOAD", "PYTHONPATH",
-                     "PAPER_HELPER_CONFIG_FILE", "PAPER_BOOTSTRAP_PEER_B64", "RAILWAY_PUBLIC_DOMAIN",
+                     "PAPER_HELPER_CONFIG_FILE", "PAPER_BOOTSTRAP_PEER_B64", "PAPER_BOOTSTRAP_TICKET_B64", "RAILWAY_PUBLIC_DOMAIN",
                      "RAILWAY_TCP_PROXY_DOMAIN", "RAILWAY_VOLUME_MOUNT_PATH", "RAILWAY_UNKNOWN",
                      "APODS_ACCOUNT_COORDINATOR_DISPOSABLE"]:
             env = env_for("issuer")
@@ -59,6 +59,11 @@ class LaunchTests(unittest.TestCase):
                             ("RAILWAY_SERVICE_NAME", "paper-coordinator"), ("RAILWAY_PRIVATE_DOMAIN", "public.example")]:
             with self.assertRaises(launcher.Refused):
                 launcher.documents("issuer", {**env_for("issuer"), name:value})
+
+    def test_reconciler_never_accepts_externally_supplied_ticket_or_transport(self):
+        for name in ["PAPER_BOOTSTRAP_TICKET_B64", "PAPER_BOOTSTRAP_TRANSPORT_B64", "PAPER_BOOTSTRAP_PEER_B64"]:
+            with self.assertRaises(launcher.Refused):
+                launcher.documents("dataset-reconciler", {**env_for("dataset-reconciler"), name:"e30="})
 
     def test_bounded_canonical_documents(self):
         key = launcher.secret_name("config")

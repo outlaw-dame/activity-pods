@@ -6,6 +6,7 @@ const { isIP } = require('node:net');
 const { guardedWebAgent, isPrivateIp, requestDeadline } = require('./oauth-http');
 const { cleanText, decodeHtmlEntities } = require('./text-sanitize');
 const { getAttributionDomains, isAuthorizedAttributionDomain } = require('./author-attribution');
+const { linkSafety } = require('./link-safety');
 
 const USER_AGENT = 'ActivityPods/1.0 (+https://activitypods.org; +bot)';
 const TIMEOUT_MS = 4_000;
@@ -114,6 +115,48 @@ const readBodyLimited = async (stream, maxBytes) => {
   return Buffer.concat(chunks, Math.min(totalBytes, maxBytes)).toString('utf8');
 };
 
+/**
+ * GET with redirects followed one hop at a time, each target checked before
+ * it is requested: a public address (the agent checks again at connect) and
+ * not a page Google lists. Returns the final response, its URL and release()
+ * (call it once the body is read or dropped), or null.
+ *
+ * budgetMs bounds the page's own requests, the final body read included.
+ * Safety lookups have their own timeout and don't count against it, so a
+ * slow lookup that fails open doesn't leave the page too little time.
+ */
+const fetchCheckedHops = async (startUrl, init, budgetMs) => {
+  let current = startUrl;
+  let remainingMs = budgetMs;
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
+    if (current.protocol !== 'http:' && current.protocol !== 'https:') return null;
+    if (current.username || current.password) return null;
+    if (!isPreviewTargetAllowed(current)) return null;
+    if (await linkSafety().isListed(current.toString())) return null;
+    if (remainingMs <= 0) return null;
+    const deadline = requestDeadline(remainingMs);
+    const startedAt = Date.now();
+    let response;
+    try {
+      response = await fetch(current.toString(), { ...init, redirect: 'manual', signal: deadline.signal });
+    } catch (error) {
+      deadline.release();
+      throw error;
+    }
+    const location = response.status >= 300 && response.status < 400 ? response.headers.get('location') : null;
+    if (!location) return { response, url: current, release: () => deadline.release(response) };
+    // Not read: aborting frees the socket.
+    deadline.release(response);
+    remainingMs -= Date.now() - startedAt;
+    try {
+      current = new URL(location, current);
+    } catch {
+      return null;
+    }
+  }
+  return null;
+};
+
 const fetchJsonRecord = async (url, headers) => {
   let parsedUrl;
   try {
@@ -122,20 +165,22 @@ const fetchJsonRecord = async (url, headers) => {
     return null;
   }
 
-  if (!isPreviewTargetAllowed(parsedUrl)) return null;
-
-  const deadline = requestDeadline(AUTHOR_ATTRIBUTION_TIMEOUT_MS);
-  let response;
+  let fetched;
   try {
-    response = await fetch(parsedUrl.toString(), {
-      method: 'GET',
-      ...guardedFetchOptions(AUTHOR_ATTRIBUTION_TIMEOUT_MS),
-      signal: deadline.signal,
-      headers: {
-        'User-Agent': USER_AGENT,
-        ...headers
-      }
-    });
+    fetched = await fetchCheckedHops(
+      parsedUrl,
+      {
+        method: 'GET',
+        ...guardedFetchOptions(AUTHOR_ATTRIBUTION_TIMEOUT_MS),
+        headers: {
+          'User-Agent': USER_AGENT,
+          ...headers
+        }
+      },
+      AUTHOR_ATTRIBUTION_TIMEOUT_MS
+    );
+    if (!fetched) return null;
+    const { response } = fetched;
 
     if (!response.ok) return null;
 
@@ -145,7 +190,7 @@ const fetchJsonRecord = async (url, headers) => {
   } catch {
     return null;
   } finally {
-    deadline.release(response);
+    fetched?.release();
   }
 };
 
@@ -415,22 +460,24 @@ const fetchOpenGraph = async url => {
     return null;
   }
 
-  if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') return null;
-  if (parsedUrl.username || parsedUrl.password) return null;
-  if (!isPreviewTargetAllowed(parsedUrl)) return null;
-
-  const deadline = requestDeadline(TIMEOUT_MS);
-  let response;
+  // No card for (and no fetch of) a page Google lists as malware or phishing,
+  // whether linked or reached by a redirect: each hop is checked first.
+  let fetched;
   try {
-    response = await fetch(parsedUrl.toString(), {
-      method: 'GET',
-      ...guardedFetchOptions(TIMEOUT_MS),
-      signal: deadline.signal,
-      headers: {
-        'User-Agent': USER_AGENT,
-        Accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.5'
-      }
-    });
+    fetched = await fetchCheckedHops(
+      parsedUrl,
+      {
+        method: 'GET',
+        ...guardedFetchOptions(TIMEOUT_MS),
+        headers: {
+          'User-Agent': USER_AGENT,
+          Accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.5'
+        }
+      },
+      TIMEOUT_MS
+    );
+    if (!fetched) return null;
+    const { response, url: pageUrl } = fetched;
 
     if (!response.ok) return null;
 
@@ -440,17 +487,11 @@ const fetchOpenGraph = async url => {
     }
 
     const html = await readBodyLimited(response.body, MAX_READ_BYTES);
-    let pageUrl = parsedUrl;
-    try {
-      pageUrl = new URL(response.url || parsedUrl.toString());
-    } catch {
-      // keep the requested URL
-    }
     return parseOpenGraph(pageUrl, html);
   } catch {
     return null;
   } finally {
-    deadline.release(response);
+    fetched?.release();
   }
 };
 

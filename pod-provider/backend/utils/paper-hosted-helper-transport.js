@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto = require('node:crypto');
+const tls = require('node:tls');
 const { readOwnerOnlyFile } = require('./paper-release-mode');
 const { pinnedPostgresTls } = require('./paper-postgres-tls');
 
@@ -72,4 +73,55 @@ function loadHostedHelperTransport(config, env = process.env) {
     });
   } catch { refuse(); }
 }
-module.exports = { loadHostedHelperTransport };
+// The signed V3 storage origin and trust anchor are separate from the
+// coordinator/issuer peer credentials. No HTTP fallback, ambient trust,
+// alternate CA bundle or caller-supplied origin is admitted here.
+function loadHostedFusekiTransport(config, env = process.env) {
+  try {
+    config.assertCurrent();
+    const { role, fuseki, fusekiTls } = config.authorization;
+    if (role !== 'dataset-admin' || !fusekiTls) refuse();
+    const url = new URL(fuseki);
+    if (url.protocol !== 'https:' || url.origin !== fuseki || !url.port ||
+        !/^[a-z0-9-]{1,63}\.railway\.internal$/.test(url.hostname)) refuse();
+    const filename = env.PAPER_HELPER_TRANSPORT_FILE;
+    const raw = readOwnerOnlyFile(filename);
+    const ca = pinnedPostgresTls(raw, fusekiTls.caSha256).ca;
+    const caCert = new crypto.X509Certificate(ca);
+    const snapshot = hash(raw);
+    const assertCurrent = () => {
+      try {
+        config.assertCurrent();
+        if (env.PAPER_HELPER_TRANSPORT_FILE !== filename ||
+            hash(readOwnerOnlyFile(filename)) !== snapshot || !currentCertificate(caCert)) refuse();
+      } catch { refuse(); }
+    };
+    const assertPeer = peer => {
+      try {
+        if (!peer?.raw) refuse();
+        const cert = new crypto.X509Certificate(peer.raw);
+        if (!matchIdentity(cert, url.hostname, fusekiTls.certSha256) ||
+            !cert.verify(caCert.publicKey)) refuse();
+      } catch { refuse(); }
+    };
+    const checkServerIdentity = (hostname, peer) => {
+      try {
+        assertCurrent();
+        if (hostname !== url.hostname) refuse();
+        const error = tls.checkServerIdentity(url.hostname, peer);
+        if (error) return error;
+        assertPeer(peer);
+        return undefined;
+      } catch (error) { return error; }
+    };
+    assertCurrent();
+    return Object.freeze({
+      origin: fuseki, domain: url.hostname, port: Number(url.port),
+      tls: Object.freeze({ ca, minVersion: 'TLSv1.2', servername: url.hostname,
+        rejectUnauthorized: true, checkServerIdentity }),
+      assertCurrent, assertPeer
+    });
+  } catch { refuse(); }
+}
+
+module.exports = { loadHostedHelperTransport, loadHostedFusekiTransport };

@@ -101,11 +101,11 @@ function stagingOrigin(value) {
 
 // Private Railway services are reached over Railway's encrypted private
 // network by plain HTTP with an explicit port, e.g. http://fuseki.railway.internal:3030
-function privateServiceUrl(value) {
+function privateServiceUrl(value, protocol = 'http:') {
   if (typeof value !== 'string' || value.length > 200) return false;
   let url;
   try { url = new URL(value); } catch { return false; }
-  return url.protocol === 'http:' && url.origin === value && url.port !== '' &&
+  return url.protocol === protocol && url.origin === value && url.port !== '' &&
     /^[a-z0-9-]{1,63}\.railway\.internal$/.test(url.hostname);
 }
 
@@ -161,7 +161,7 @@ function verifySignedPayload(text, trustedKeys) {
   return JSON.parse(payloadBytes.toString('utf8'));
 }
 
-function verifyDeploymentPayload(payload, env, now) {
+function verifyDeploymentPayload(payload, env, now, fusekiProtocol = 'http:') {
   if (!railwayId(payload.railwayProjectId) || !railwayId(payload.railwayEnvironmentId) ||
       env.RAILWAY_PROJECT_ID !== payload.railwayProjectId ||
       env.RAILWAY_ENVIRONMENT_ID !== payload.railwayEnvironmentId) refuse();
@@ -176,7 +176,7 @@ function verifyDeploymentPayload(payload, env, now) {
       typeof payload.postgres.database !== 'string' ||
       !/^[a-z_][a-z0-9_]{0,62}$/.test(payload.postgres.database)) refuse();
 
-  if (!privateServiceUrl(payload.fuseki)) refuse();
+  if (!privateServiceUrl(payload.fuseki, fusekiProtocol)) refuse();
 
   const { notBefore, expiresAt } = payload;
   const nowSeconds = Math.floor(now() / 1000);
@@ -212,6 +212,15 @@ function verifyHelperTransport(payload) {
       !digestHex(transport.issuerCertSha256) ||
       transport.coordinatorCertSha256 === transport.issuerCertSha256) refuse();
 }
+// V3 is a dataset-admin-only storage identity. It does not authorize a
+// coordinator/admin RPC listener or extend the legacy HTTP origin.
+function verifyFusekiTransport(payload) {
+  const trust = payload.fusekiTls;
+  if (payload.role !== 'dataset-admin' || !exactKeys(trust, ['caSha256', 'certSha256']) ||
+      !digestHex(trust.caSha256) || !digestHex(trust.certSha256) ||
+      trust.caSha256 === trust.certSha256 ||
+      new URL(payload.fuseki).hostname === payload.postgres.host) refuse();
+}
 const HELPER_ENV_KEYS = Object.freeze([
   'NODE_ENV', 'PAPER_RELEASE_MODE', 'PAPER_HELPER_AUTHORIZATION_FILE', 'PAPER_HELPER_CONFIG_FILE',
   'PAPER_HELPER_TRANSPORT_FILE',
@@ -235,11 +244,13 @@ function verifyHostedHelperAuthorization(text, expectedRole, {
         Object.keys(env).some(name => !HELPER_ENV_KEYS.includes(name))) refuse();
     const payload = verifySignedPayload(text, trustedKeys);
     const network = payload.v === 2;
-    if ((!network && payload.v !== 1) ||
-        !exactKeys(payload, network ? [...HELPER_PAYLOAD_KEYS, 'transport'] : HELPER_PAYLOAD_KEYS) ||
+    const storage = payload.v === 3;
+    const extraKeys = network ? ['transport'] : storage ? ['fusekiTls'] : [];
+    if ((!network && !storage && payload.v !== 1) ||
+        !exactKeys(payload, [...HELPER_PAYLOAD_KEYS, ...extraKeys]) ||
         payload.mode !== 'hosted-staging-helper' || payload.role !== expectedRole ||
-        (!network && env.PAPER_HELPER_TRANSPORT_FILE !== undefined)) refuse();
-    verifyDeploymentPayload(payload, env, now);
+        (!network && !storage && env.PAPER_HELPER_TRANSPORT_FILE !== undefined)) refuse();
+    verifyDeploymentPayload(payload, env, now, storage ? 'https:' : 'http:');
     if (!railwayId(payload.railwayServiceId) || payload.railwayServiceId !== env.RAILWAY_SERVICE_ID ||
         typeof payload.privateDomain !== 'string' ||
         !/^[a-z0-9-]{1,63}\.railway\.internal$/.test(payload.privateDomain) ||
@@ -251,9 +262,11 @@ function verifyHostedHelperAuthorization(text, expectedRole, {
         typeof payload.claimIssuerKeySha256 !== 'string' ||
         !/^[a-f0-9]{64}$/.test(payload.claimIssuerKeySha256)) refuse();
     if (network) verifyHelperTransport(payload);
+    if (storage) verifyFusekiTransport(payload);
     return Object.freeze({
       mode: payload.mode, role: payload.role,
       ...(network ? { transport: Object.freeze({ ...payload.transport }) } : {}),
+      ...(storage ? { fusekiTls: Object.freeze({ ...payload.fusekiTls }) } : {}),
       railwayProjectId: payload.railwayProjectId, railwayEnvironmentId: payload.railwayEnvironmentId,
       railwayServiceId: payload.railwayServiceId, privateDomain: payload.privateDomain,
       origins: Object.freeze({ ...payload.origins }),

@@ -37,11 +37,11 @@ const TIMESTAMP_PREDICATES = new Set([
 const MINTED_IRI = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/iu;
 
 function fusekiConfig() {
-  const url = process.env.SEMAPPS_SPARQL_ENDPOINT;
-  const user = process.env.SEMAPPS_JENA_USER;
-  const password = process.env.SEMAPPS_JENA_PASSWORD;
+  const { url, user, password } = require('../utils/triplestore-config').resolveTriplestoreSettings();
   if (!url || !user || !password)
-    throw new Error('SEMAPPS_SPARQL_ENDPOINT, SEMAPPS_JENA_USER and SEMAPPS_JENA_PASSWORD are required');
+    throw new Error(
+      'SEMAPPS_TRIPLESTORE_URL, SEMAPPS_TRIPLESTORE_USER and SEMAPPS_TRIPLESTORE_PASSWORD (or their older names) are required'
+    );
   return {
     url: url.endsWith('/') ? url : `${url}/`,
     auth: `Basic ${Buffer.from(`${user}:${password}`).toString('base64')}`

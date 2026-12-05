@@ -6,7 +6,7 @@ on:
       - 'pod-provider/backend/services/core/atproto-plc-*.js'
       - 'pod-provider/backend/services/signing.service.js'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/**'
-      - 'pod-provider/backend/utils/atproto-plc-*.js'
+      - 'pod-provider/backend/utils/atproto-plc-*.mts'
       - 'pod-provider/backend/scripts/proof-local-plc-signup.mjs'
       - 'pod-provider/backend/tests/atproto-plc-submission-node.test.cjs'
       - '.github/workflows/local-plc-signup.yml'

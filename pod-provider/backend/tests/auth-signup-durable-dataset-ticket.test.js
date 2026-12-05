@@ -31,7 +31,7 @@ function loadSignup(){
     if(name==='../utils/atproto-account-coordinator-client')return{
       consumeCoordinatedSignup:consumeOnce
     };
-    if(name==='../../utils/account-signup-rollback-policy')return{
+    if(name==='../../utils/account-signup-rollback-policy.mts')return{
       mustPreserveFailedSignup:()=>false
     };
     throw Error('Unexpected signup module: '+name);

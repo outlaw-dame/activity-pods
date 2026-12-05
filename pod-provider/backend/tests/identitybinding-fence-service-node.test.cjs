@@ -11,8 +11,8 @@ const vm = require('node:vm');
 const { test } = require('node:test');
 
 const servicePath = path.join(__dirname, '..', 'services', 'identitybindings.service.js');
-const policy = require('../utils/identitybinding-fence-policy');
-const indexQueries = require('../utils/identitybinding-index-query');
+const policy = require('../utils/identitybinding-fence-policy.mts');
+const indexQueries = require('../utils/identitybinding-index-query.mts');
 class MoleculerError extends Error {
   constructor(message, code, type) {
     super(message);
@@ -35,8 +35,8 @@ function loadService() {
     module, exports: module.exports, URL, Buffer, console, process,
     require: name => {
       if (name === 'crypto') return require('node:crypto');
-      if (name === '../utils/identitybinding-fence-policy') return policy;
-      if (name === '../utils/identitybinding-index-query') return indexQueries;
+      if (name === '../utils/identitybinding-fence-policy.mts') return policy;
+      if (name === '../utils/identitybinding-index-query.mts') return indexQueries;
       if (Object.hasOwn(modules, name)) return modules[name];
       throw new Error('Unexpected runtime dependency: ' + name);
     }

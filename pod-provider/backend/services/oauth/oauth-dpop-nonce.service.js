@@ -7,7 +7,7 @@ const {
   nowEpochSec,
   parseIntWithBounds,
   parseBoolean
-} = require('../../utils/oauth-security');
+} = require('../../utils/oauth-security.mts');
 
 module.exports = {
   name: 'oauth-dpop-nonce',

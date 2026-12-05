@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+# Checks an image of our Oxigraph build does what our patches promise, before it is published:
+#   - it refuses to start without an admin password, or with one shorter than 16 characters;
+#   - everything but the ping needs the password, and a wrong one is refused;
+#   - a Pod dataset can be created, written, queried and deleted, and its data survives a new container;
+#   - with QUERY_TIMEOUT set, queries no longer leave a sleeping thread each (upstream had one per query).
+#
+# Usage: pod-provider/oxigraph/smoke-test.sh IMAGE
+set -euo pipefail
+
+image="${1:?Usage: smoke-test.sh IMAGE}"
+password="smoke-test-password-$RANDOM$RANDOM"
+port=3061
+url="http://127.0.0.1:$port"
+data="$(mktemp -d)"
+failures=0
+check() {
+  if [ "$2" = "$3" ]; then echo "ok   $1"; else echo "FAIL $1 (expected $3, got $2)"; failures=$((failures + 1)); fi
+}
+cleanup() { docker rm -f oxigraph-smoke >/dev/null 2>&1 || true; sudo rm -rf "$data" 2>/dev/null || rm -rf "$data"; }
+trap cleanup EXIT
+
+start() {
+  docker rm -f oxigraph-smoke >/dev/null 2>&1 || true
+  docker run --detach --name oxigraph-smoke --ulimit nofile=1048576:1048576 -v "$data:/data" \
+    --publish "127.0.0.1:$port:3030" "$@" "$image" >/dev/null
+}
+wait_ready() {
+  for _ in $(seq 1 60); do
+    curl -fs "$url/\$/ping" >/dev/null 2>&1 && return 0
+    sleep 1
+  done
+  docker logs oxigraph-smoke
+  return 1
+}
+exits_with_error() {
+  start "$@"
+  for _ in $(seq 1 20); do
+    [ "$(docker inspect -f '{{.State.Running}}' oxigraph-smoke)" = false ] && break
+    sleep 0.5
+  done
+  echo "$(docker inspect -f '{{.State.Running}} {{.State.ExitCode}}' oxigraph-smoke)"
+}
+status() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
+auth=(-u "admin:$password")
+
+check 'refuses to start without ADMIN_PASSWORD' "$(exits_with_error)" 'false 1'
+check 'refuses to start with a short ADMIN_PASSWORD' "$(exits_with_error -e ADMIN_PASSWORD=short)" 'false 1'
+
+start -e ADMIN_PASSWORD="$password" -e QUERY_TIMEOUT=60
+wait_ready
+check 'the ping needs no password' "$(status "$url/\$/ping")" 200
+check 'the dataset list needs the password' "$(status "$url/\$/datasets")" 401
+check 'a wrong password is refused' "$(status -u "admin:${password}x" "$url/\$/datasets")" 401
+check 'a prefix of the password is refused' "$(status -u "admin:${password:0:10}" "$url/\$/datasets")" 401
+check 'a query without the password is refused' \
+  "$(status -X POST -H 'Content-Type: application/sparql-query' --data 'ASK {}' "$url/alice/query")" 401
+check 'creates a Pod dataset' \
+  "$(status "${auth[@]}" -X POST "$url/\$/datasets" --data-urlencode dbName=alice -d dbType=tdb2)" 200
+check 'writes to it' "$(status "${auth[@]}" -X POST -H 'Content-Type: application/sparql-update' \
+  --data 'INSERT DATA { <http://a/s> <http://a/p> "smoke" . GRAPH <http://semapps.org/webacl> { <http://a/acl> <http://a/p> "acl" } }' \
+  "$url/alice/update")" 204
+
+ask() {
+  curl -s "${auth[@]}" -X POST -H 'Content-Type: application/sparql-query' -H 'Accept: application/sparql-results+json' \
+    --data 'ASK { <http://a/s> <http://a/p> "smoke" }' "$url/alice/query" | tr -d ' \n'
+}
+check 'reads it back' "$(ask)" '{"head":{},"boolean":true}'
+
+pid="$(docker inspect -f '{{.State.Pid}}' oxigraph-smoke)"
+threads_before="$(sudo awk '/^Threads:/ {print $2}' "/proc/$pid/status")"
+for _ in $(seq 1 300); do ask >/dev/null; done
+threads_after="$(sudo awk '/^Threads:/ {print $2}' "/proc/$pid/status")"
+echo "     threads with QUERY_TIMEOUT=60: $threads_before before 300 queries, $threads_after after"
+check 'queries leave no sleeping thread each' "$([ "$threads_after" -lt $((threads_before + 20)) ] && echo yes || echo no)" yes
+
+# A new container on the same data, as a redeploy does
+start -e ADMIN_PASSWORD="$password"
+wait_ready
+check 'the data survives a new container' "$(ask)" '{"head":{},"boolean":true}'
+check 'deletes the Pod dataset' "$(status "${auth[@]}" -X DELETE "$url/\$/datasets/alice")" 200
+check 'and its folder' "$(sudo test -e "$data/databases/alice" && echo present || echo gone)" gone
+check 'the healthcheck passes' "$(docker exec oxigraph-smoke /usr/local/bin/oxigraph-server healthcheck && echo ok)" ok
+
+if [ "$failures" -gt 0 ]; then
+  echo "$failures check(s) failed"
+  docker logs --tail 50 oxigraph-smoke
+  exit 1
+fi
+echo 'All checks passed'

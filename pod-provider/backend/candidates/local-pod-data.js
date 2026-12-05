@@ -7,6 +7,7 @@ function localPodData(env = process.env) {
   if (env.PAPER_LOCAL_POD_DATA_PASSWORD === undefined) return undefined;
   assertDisposableProvider(env);
   if (env.SEMAPPS_SPARQL_ENDPOINT !== origin || env.SEMAPPS_JENA_USER ||
+      (env.SEMAPPS_TRIPLESTORE_URL && env.SEMAPPS_TRIPLESTORE_URL !== origin) || env.SEMAPPS_TRIPLESTORE_USER ||
       env.PAPER_LOCAL_POD_DATA_PASSWORD !== 'fixture-ordinary-only') {
     throw new Error('Invalid disposable Pod data configuration');
   }

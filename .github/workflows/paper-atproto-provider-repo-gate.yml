@@ -6,7 +6,7 @@ on:
       - '.github/workflows/paper-atproto-provider-repo-gate.yml'
       - 'pod-provider/backend/services/core/atproto-provisioning.js'
       - 'pod-provider/backend/services/unified-account-api.service.js'
-      - 'pod-provider/backend/utils/atproto-managed-repo-proof-policy.js'
+      - 'pod-provider/backend/utils/atproto-managed-repo-proof-policy.mts'
       - 'pod-provider/backend/tests/atproto-managed-repo-boundary.test.cjs'
   push:
     branches: [master]
@@ -14,7 +14,7 @@ on:
       - '.github/workflows/paper-atproto-provider-repo-gate.yml'
       - 'pod-provider/backend/services/core/atproto-provisioning.js'
       - 'pod-provider/backend/services/unified-account-api.service.js'
-      - 'pod-provider/backend/utils/atproto-managed-repo-proof-policy.js'
+      - 'pod-provider/backend/utils/atproto-managed-repo-proof-policy.mts'
       - 'pod-provider/backend/tests/atproto-managed-repo-boundary.test.cjs'
   workflow_dispatch:
 
@@ -39,7 +39,7 @@ jobs:
           set -euo pipefail
           node --check pod-provider/backend/services/core/atproto-provisioning.js
           node --check pod-provider/backend/services/unified-account-api.service.js
-          node --check pod-provider/backend/utils/atproto-managed-repo-proof-policy.js
+          node -e "require('./pod-provider/backend/utils/atproto-managed-repo-proof-policy.mts')"
           node --check pod-provider/backend/tests/atproto-managed-repo-boundary.test.cjs
       - name: Prove provider capability and release-fuse invariants
         run: |

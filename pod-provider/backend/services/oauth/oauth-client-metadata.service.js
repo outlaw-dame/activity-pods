@@ -7,7 +7,7 @@ const {
   parseBoolean,
   parseIntWithBounds,
   assertHttpsUrl
-} = require('../../utils/oauth-security');
+} = require('../../utils/oauth-security.mts');
 
 module.exports = {
   name: 'oauth-client-metadata',

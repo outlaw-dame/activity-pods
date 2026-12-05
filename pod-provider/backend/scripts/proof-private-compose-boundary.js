@@ -17,7 +17,7 @@ function assertLocal(name) {
       name + ' must not publish a service port outside the local host');
   }
 }
-for (const service of ['fuseki', 'redis', 'mailcatcher', 'arena', 'tripleadmin']) {
+for (const service of ['fuseki', 'oxigraph', 'redis', 'mailcatcher', 'arena', 'tripleadmin']) {
   assertLocal(service);
 }
 assert.equal(services.redis.image, 'valkey/valkey:9.1.4-alpine',
@@ -27,9 +27,14 @@ assert(Array.isArray(redisCommand) && redisCommand.includes('noeviction') &&
        redisCommand.includes('--appendonly') && redisCommand.includes('yes'),
   'Redis persistence and work-queue non-eviction defaults must be explicit');
 const secret = services.fuseki.environment.ADMIN_PASSWORD;
-assert(secret && secret === process.env.SEMAPPS_JENA_PASSWORD &&
+assert(secret && secret === (process.env.SEMAPPS_TRIPLESTORE_PASSWORD || process.env.SEMAPPS_JENA_PASSWORD) &&
        secret !== 'admin' && Buffer.byteLength(secret, 'utf8') >= 24,
   'Fuseki admin password must be supplied and sufficiently strong');
+assert.equal(services.oxigraph.environment.ADMIN_PASSWORD, secret,
+  'Oxigraph must use the same supplied admin password as Fuseki');
+assert((services.oxigraph.profiles || []).includes('oxigraph'), 'Oxigraph stays opt-in until the move');
+assert(/^ghcr\.io\/outlaw-dame\/activitypods-oxigraph@sha256:[0-9a-f]{64}$/.test(services.oxigraph.image),
+  'Oxigraph must run our image, pinned by digest');
 assert((services.arena.profiles || []).includes('admin'));
 assert((services.tripleadmin.profiles || []).includes('admin'));
 assert.equal(services.tripleadmin.environment.TRIPLEADMIN_HOST,
@@ -37,6 +42,6 @@ assert.equal(services.tripleadmin.environment.TRIPLEADMIN_HOST,
 console.log(JSON.stringify({
   success: true,
   policy: 'private-compose-service-ports-and-explicit-fuseki-secret',
-  checkedServiceCount: 5,
+  checkedServiceCount: 6,
   adminDashboardsDisabledByDefault: true
 }));

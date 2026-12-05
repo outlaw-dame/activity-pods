@@ -7,8 +7,8 @@
 // pre-transition denial-intent protocol and is deliberately NOT supported.
 const crypto=require('node:crypto');
 const {KEY_PREFIX,digest,sessionKey,SESSION_ID,
-  UPSERT_CONSENT_IF_SESSION_LIVE}=require('../utils/oauth-browser-session-policy');
-const {consentKey}=require('../utils/oauth-refresh-atomic-policy');
+  UPSERT_CONSENT_IF_SESSION_LIVE}=require('../utils/oauth-browser-session-policy.mts');
+const {consentKey}=require('../utils/oauth-refresh-atomic-policy.mts');
 const {SCOPE}=require('./oauth-initial-owner-epoch-issuer.cjs');
 const GRANT=/^[A-Za-z0-9_-]{32}$/u;
 const REVISION='1';

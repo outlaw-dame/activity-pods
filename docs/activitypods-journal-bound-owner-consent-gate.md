@@ -198,7 +198,7 @@ because the new Redis Lua refresh-policy helper was stored under
 `backend/services/oauth/`. Moleculer's configured recursive service glob
 `services/!(utils)/**/*.js` tries to register any JavaScript file there as
 a service. The helper exports algorithms, not a Moleculer service schema.
-It belongs at `backend/utils/oauth-refresh-atomic-policy.js`, outside that
+It belongs at `backend/utils/oauth-refresh-atomic-policy.mts`, outside that
 loader namespace. Its imports are explicit in the three consuming modules.
 The Redis OAuth workflow now rejects any non-`*.service.js` JavaScript file
 under `backend/services/oauth/` before integration testing. This failure
@@ -339,7 +339,7 @@ The browser never supplies or chooses the SAI application URI.
 
 The actual oauth-code-store, oauth-token and oauth-refresh-session
 handlers now have a disposable test-only PG admission boundary in
-backend/utils/oauth-pg-epoch-policy.js:
+backend/utils/oauth-pg-epoch-policy.mts:
 - Fresh authorization codes carry the PG revision; old/missing-epoch
   codes cannot exchange for signed credentials while the candidate is on.
 - Signed access JWTs include oauth_pg_revision; introspection checks

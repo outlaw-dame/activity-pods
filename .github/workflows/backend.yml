@@ -120,6 +120,34 @@ jobs:
               --roots=pod-provider/backend/tests \
               --testPathIgnorePatterns='hashtag-conformance-matrix.test.js|create-unified-account.test.js'
 
+      - name: Audit dataset names against the production Fuseki image and Oxigraph
+        # The audit must read both stores' dataset listing and flag a name Oxigraph refuses (here one with +, which
+        # Fuseki accepts) without flagging valid ones.
+        run: |
+          set -euo pipefail
+          docker run --detach --rm --name name-audit-fuseki -e ADMIN_PASSWORD=name-audit-local-only \
+            --publish 127.0.0.1:3048:3030 semapps/jena-fuseki-webacl
+          docker run --detach --rm --name name-audit-oxigraph -e ADMIN_PASSWORD=name-audit-local-only \
+            --publish 127.0.0.1:3049:3030 activitypods/oxigraph:1
+          for port in 3048 3049; do
+            for i in $(seq 1 60); do curl -fs "http://127.0.0.1:$port/\$/ping" >/dev/null && break; sleep 2; done
+          done
+          create() { curl -fsS -u admin:name-audit-local-only -X POST "http://127.0.0.1:$1/\$/datasets" --data-urlencode "dbName=$2" -d dbType=tdb2 >/dev/null; }
+          create 3048 alice; create 3048 'a+b'; create 3049 alice; create 3049 bob.smith
+          status=0
+          STORE_URL=http://127.0.0.1:3048/ STORE_PASSWORD=name-audit-local-only node scripts/audit-pod-dataset-names.js --json > /tmp/audit-fuseki.json || status=$?
+          cat /tmp/audit-fuseki.json
+          test "$status" = 1
+          node -e "const r=require('/tmp/audit-fuseki.json'); if (r.total<2 || r.invalid.map(i=>i.name).join()!=='a+b') process.exit(1)"
+          # Oxigraph refuses "a+b" at creation, so its audit must see the two valid datasets and flag nothing
+          STORE_URL=http://127.0.0.1:3049/ STORE_PASSWORD=name-audit-local-only node scripts/audit-pod-dataset-names.js --json > /tmp/audit-oxigraph.json
+          cat /tmp/audit-oxigraph.json
+          node -e "const r=require('/tmp/audit-oxigraph.json'); if (r.total<2 || r.invalid.length) process.exit(1)"
+
+      - name: Remove dataset name audit containers
+        if: always()
+        run: docker rm -f name-audit-fuseki name-audit-oxigraph || true
+
       - name: Prove LDP write permissions against the production Fuseki image
         # Real SemApps LDP and WebACL services, a Pod dataset created like production (plain TDB2). Fails if the
         # attacks do not go through with the middleware off (control) or are not refused with it on.
@@ -133,6 +161,29 @@ jobs:
       - name: Remove LDP write proof Fuseki container
         if: always()
         run: docker rm -f ldp-write-proof-fuseki || true
+
+      - name: Prove Pod deletion against the production Fuseki image and Oxigraph
+        # Deleting a Pod through the store's admin API must remove it from the store and from disk (the store does
+        # that itself; the backend touches no files), and a new Pod with the same name must start empty.
+        run: |
+          set -euo pipefail
+          sudo rm -rf /tmp/delete-proof-fuseki /tmp/delete-proof-oxigraph
+          mkdir -p /tmp/delete-proof-fuseki /tmp/delete-proof-oxigraph
+          docker run --detach --rm --name delete-proof-fuseki -e ADMIN_PASSWORD=delete-proof-local-only \
+            -v /tmp/delete-proof-fuseki:/fuseki --publish 127.0.0.1:3046:3030 semapps/jena-fuseki-webacl
+          docker run --detach --rm --name delete-proof-oxigraph -e ADMIN_PASSWORD=delete-proof-local-only \
+            -v /tmp/delete-proof-oxigraph:/data --publish 127.0.0.1:3047:3030 activitypods/oxigraph:1
+          for port in 3046 3047; do
+            for i in $(seq 1 60); do curl -fs "http://127.0.0.1:$port/\$/ping" >/dev/null && break; sleep 2; done
+          done
+          STORE_URL=http://127.0.0.1:3046/ STORE_PASSWORD=delete-proof-local-only STORE_KIND=fuseki \
+            DATA_DIR=/tmp/delete-proof-fuseki node scripts/proof-triplestore-dataset-delete.js
+          STORE_URL=http://127.0.0.1:3047/ STORE_PASSWORD=delete-proof-local-only STORE_KIND=oxigraph \
+            DATA_DIR=/tmp/delete-proof-oxigraph node scripts/proof-triplestore-dataset-delete.js
+
+      - name: Remove Pod deletion proof containers
+        if: always()
+        run: docker rm -f delete-proof-fuseki delete-proof-oxigraph || true
 
       - name: Start isolated pinned Valkey 9.1.4 DPoP replay ledger
         run: |

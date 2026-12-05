@@ -9,7 +9,7 @@ on:
       - 'pod-provider/backend/sql/paper-atproto-canonical-authority-v4-oauth-generations.sql'
       - 'pod-provider/backend/sql/paper-atproto-canonical-authority-v5-oauth-current.sql'
       - 'pod-provider/backend/candidates/oauth-pg-epoch-reader.js'
-      - 'pod-provider/backend/utils/oauth-pg-epoch-policy.js'
+      - 'pod-provider/backend/utils/oauth-pg-epoch-policy.mts'
       - 'pod-provider/backend/services/oauth/oauth-token.service.js'
       - 'pod-provider/backend/services/oauth/oauth-authorization.service.js'
       - 'pod-provider/backend/services/oauth/oauth-consent.service.js'
@@ -37,7 +37,7 @@ on:
       - 'pod-provider/backend/sql/paper-atproto-canonical-authority-v4-oauth-generations.sql'
       - 'pod-provider/backend/sql/paper-atproto-canonical-authority-v5-oauth-current.sql'
       - 'pod-provider/backend/candidates/oauth-pg-epoch-reader.js'
-      - 'pod-provider/backend/utils/oauth-pg-epoch-policy.js'
+      - 'pod-provider/backend/utils/oauth-pg-epoch-policy.mts'
       - 'pod-provider/backend/services/oauth/oauth-token.service.js'
       - 'pod-provider/backend/services/oauth/oauth-authorization.service.js'
       - 'pod-provider/backend/services/oauth/oauth-consent.service.js'
@@ -135,7 +135,6 @@ jobs:
           node --check pod-provider/backend/candidates/oauth-external-witness-reader.js
           grep -q 'NONACTIVATED' pod-provider/backend/sql/paper-oauth-external-restore-witness-v6-immutable-highwater-read.sql
           node --check pod-provider/backend/candidates/oauth-pg-epoch-reader.js
-          node --check pod-provider/backend/utils/oauth-pg-epoch-policy.js
           node --check pod-provider/backend/candidates/oauth-initial-owner-epoch-issuer.cjs
           node --check pod-provider/backend/candidates/oauth-initial-owner-consent-coordinator.cjs
           node --check pod-provider/backend/tests/oauth-initial-owner-consent-bridge-node.test.cjs
@@ -157,6 +156,8 @@ jobs:
         run: |
           set -euo pipefail
           npm ci --prefix pod-provider/backend --ignore-scripts --no-audit --no-fund
+          # Loads moleculer, so it is checked once the dependencies are installed.
+          node -e "require('./pod-provider/backend/utils/oauth-pg-epoch-policy.mts')"
       - name: Reject production PDS OAuth issuance and restored Redis JWT reuse
         env:
           NODE_ENV: production

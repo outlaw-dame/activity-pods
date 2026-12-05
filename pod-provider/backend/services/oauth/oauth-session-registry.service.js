@@ -6,7 +6,7 @@ const { MoleculerError } = require('moleculer').Errors;
 // A valid browser HMAC without a live registry record grants no authority.
 const {
   KEY_PREFIX, REVOKE_IF_OWNER, digest, sessionKey, inputValid
-} = require('../../utils/oauth-browser-session-policy');
+} = require('../../utils/oauth-browser-session-policy.mts');
 function refuse() {
   throw new MoleculerError('Browser session cannot be established', 503, 'SESSION_AUTHORITY_UNAVAILABLE');
 }

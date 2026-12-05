@@ -1,5 +1,5 @@
 const { MoleculerError } = require('moleculer').Errors;
-const pgEpoch = require('../../utils/oauth-pg-epoch-policy');
+const pgEpoch = require('../../utils/oauth-pg-epoch-policy.mts');
 
 module.exports = {
   name: 'oauth-authorization',

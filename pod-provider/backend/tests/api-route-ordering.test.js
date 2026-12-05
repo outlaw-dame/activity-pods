@@ -1,6 +1,6 @@
 'use strict';
 
-const { optimizeApiRouteOrder } = require('../utils/api-route-ordering');
+const { optimizeApiRouteOrder } = require('../utils/api-route-ordering.mts');
 
 const route = (name, catchAll = false) => ({ name, opts: { catchAll } });
 const alias = (name, routeRef) => ({ name, route: routeRef });

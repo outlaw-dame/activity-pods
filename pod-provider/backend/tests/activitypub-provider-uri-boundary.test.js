@@ -5,7 +5,7 @@ const {
   isProviderOwnedUri,
   parseProviderBaseUrl,
   partitionProviderUris
-} = require('../utils/activitypub-provider-uri');
+} = require('../utils/activitypub-provider-uri.mts');
 
 test.each([
   'https://pods.example/users/alice',

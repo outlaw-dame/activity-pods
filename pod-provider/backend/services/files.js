@@ -1,7 +1,7 @@
 const urlJoin = require('url-join');
 const { ControlledContainerMixin, MimeTypesMixin } = require('@semapps/ldp');
 const CONFIG = require('../config/config');
-const { readMediaPrivacySettings } = require('../utils/media-privacy-settings');
+const { readMediaPrivacySettings } = require('../utils/media-privacy-settings.mts');
 
 /**
  * Uploads are private to the pod owner until a post shares them. When a post

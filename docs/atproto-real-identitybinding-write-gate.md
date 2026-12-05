@@ -26,7 +26,7 @@ Keep the recovery ledger's per-account row plus selective due-job/expired-lease 
 
 ## Current guarantee
 
-The helper in 'utils/identitybinding-fence-policy.js' rejects legacy writes/deletes *after a previously fenced binding is observed*. Its dedicated Node tests cover absent bindings, malformed/duplicate RDF fence values, and unknown operations. It is intentionally not a replacement for durable PostgreSQL/Jena fencing and remains unrelated to passkey authentication.
+The helper in 'utils/identitybinding-fence-policy.mts' rejects legacy writes/deletes *after a previously fenced binding is observed*. Its dedicated Node tests cover absent bindings, malformed/duplicate RDF fence values, and unknown operations. It is intentionally not a replacement for durable PostgreSQL/Jena fencing and remains unrelated to passkey authentication.
 
 
 ## Scalability audit and remediation (additional to write fencing)

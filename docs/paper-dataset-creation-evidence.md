@@ -18,3 +18,7 @@ This codec is not an attestor. The synthetic signatures in tests are not live cr
 - Run real storage crash/restart/restore tests covering all receipt/commit boundaries, and independent live custody/PITR certification before activation.
 
 Production signup remains CLOSED. No live credentials, witness signer, storage generation, immutable archive, or completion authority is configured by this candidate.
+
+## Durable original ticket retention
+
+The hosted disposable claim migration now retains the exact canonical signed payload and Ed25519 signature atomically with the first-dispatch row. SQL binds the payload's scope and digest to the existing lease and reservation, while the isolated administrator checks the actual signature. Replays must match both exact byte strings; an old fixture row without material is never backfilled or adopted. The existing short-lived signed reconciliation authorization and operator SQL permit gate an exact expired-ticket lookup, with no list or live ticket retrieval. The reader independently reconstructs and verifies the expired ticket and exact digest. This is recovery material in the same PostgreSQL trust boundary, NOT independent immutable creation provenance or WORM custody. The draft disposable schema is changed before any hosted migration; any previously initialized test database requires a reviewed migration or disposable rebuild, not silent reuse.

@@ -54,4 +54,39 @@ REVOKE ALL ON FUNCTION paper_account_reservation_proof.hosted_expired_dataset_cl
   text,text,uuid,text,text,bigint,bytea) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION paper_account_reservation_proof.hosted_expired_dataset_claim_is_pending(
   text,text,uuid,text,text,bigint,bytea) TO paper_dataset_reconcile_reader;
+-- Exact historical ticket lookup; no list, renew, write or live ticket
+-- retrieval capability. The existing permit check takes its share lock.
+CREATE FUNCTION paper_account_reservation_proof.hosted_read_expired_dataset_ticket(
+  p_provider text,p_app text,p_reservation uuid,p_digest bytea
+) RETURNS TABLE(payload bytea,signature bytea)
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $
+DECLARE d text; w text; expiry bigint; material bytea; sig bytea;
+BEGIN
+  IF p_provider IS NULL OR length(p_provider)>256 OR p_app IS NULL OR
+    p_app !~ '^[a-f0-9]{64} OR p_reservation IS NULL OR p_digest IS NULL OR octet_length(p_digest)<>32
+  THEN RETURN; END IF;
+  SELECT r.username,r.expected_webid,floor(extract(epoch FROM r.lease_expires_at)*1000)::bigint
+  INTO d,w,expiry FROM paper_account_reservation_proof.reservations r
+  WHERE r.provider_id=p_provider AND r.app_client_id=p_app AND r.reservation_id=p_reservation;
+  IF NOT FOUND OR NOT paper_account_reservation_proof.hosted_expired_dataset_claim_is_pending(
+    p_provider,p_app,p_reservation,d,w,expiry,p_digest) THEN RETURN; END IF;
+  SELECT c.signed_ticket_payload,c.signed_ticket_signature INTO material,sig
+  FROM paper_account_reservation_proof.reservations r
+  JOIN paper_dataset_admin_proof.claims c USING(reservation_id)
+  WHERE r.provider_id=p_provider AND r.app_client_id=p_app AND r.reservation_id=p_reservation
+    AND r.state='side_effects_started' AND r.signup_claimed_at IS NOT NULL
+    AND r.lease_expires_at<=clock_timestamp() AND r.username=d AND r.expected_webid=w
+    AND floor(extract(epoch FROM r.lease_expires_at)*1000)::bigint=expiry
+    AND c.state='pending' AND c.dataset=d AND c.owner_webid=w AND c.signed_ticket_sha256=p_digest
+    AND c.signed_ticket_payload IS NOT NULL AND c.signed_ticket_signature IS NOT NULL
+  FOR SHARE OF r,c;
+  IF NOT FOUND OR NOT paper_account_reservation_proof.hosted_expired_dataset_claim_is_pending(
+    p_provider,p_app,p_reservation,d,w,expiry,p_digest) THEN RETURN; END IF;
+  RETURN QUERY SELECT material,sig;
+END;
+$;
+REVOKE ALL ON FUNCTION paper_account_reservation_proof.hosted_read_expired_dataset_ticket(
+  text,text,uuid,bytea) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION paper_account_reservation_proof.hosted_read_expired_dataset_ticket(
+  text,text,uuid,bytea) TO paper_dataset_reconcile_reader;
 COMMIT;

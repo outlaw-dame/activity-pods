@@ -9,7 +9,7 @@
 import helperConfig from '../../utils/paper-hosted-helper-config.js';
 import { Pool } from 'pg';
 import { deriveBoundDatasetClaim } from './account-reservation-issuer.mjs';
-import { verifyScopedDatasetClaim, verifyExpiredScopedDatasetClaim } from './dataset-claim-codec.mjs';
+import { verifyScopedDatasetClaimMaterial, verifyExpiredScopedDatasetClaim, recoverExpiredScopedDatasetClaim } from './dataset-claim-codec.mjs';
 import { makeHostedIssuerProtocol } from './hosted-claim-issuer-protocol.mjs';
 import transportLoader from '../../utils/paper-hosted-helper-transport.js';
 import { listenHostedIssuer, makeHostedIssuerClient } from './hosted-issuer-https.mjs';
@@ -299,10 +299,11 @@ async function assertHostedConnection(client, config, kind) {
     'hosted_start_side_effects(text,text,bytea,uuid,uuid)',
     'hosted_claim_signup_once(text,text,bytea,bytea,uuid,text,text)'
   ] : kind === 'dataset-admin' ? [
-    'hosted_consume_dataset_claim(text,uuid,text,text,bigint,bytea)',
+    'hosted_consume_dataset_claim(text,uuid,text,text,bigint,bytea,bytea,bytea)',
     'hosted_assert_dataset_claim(text,uuid,text,text,bigint,bytea)'
   ] : kind === 'dataset-reconciler' ? [
-    'hosted_expired_dataset_claim_is_pending(text,text,uuid,text,text,bigint,bytea)'
+    'hosted_expired_dataset_claim_is_pending(text,text,uuid,text,text,bigint,bytea)',
+    'hosted_read_expired_dataset_ticket(text,text,uuid,bytea)'
   ] : [
     'hosted_dataset_binding_is_live(text,text,uuid,uuid,text,text)',
     'hosted_dataset_claim_lease(text,text,uuid,uuid,text,text)'
@@ -414,6 +415,20 @@ async function openHostedReservation(role, signClaims = false, config = helperCo
       const scope=config.authorization.reconciliation;
       let active=0;
       return Object.freeze({
+        async recoverExpiredClaim() {
+          admit();
+          if(active>=2)throw hostedUnavailable();
+          active++;
+          try {
+            const result=await checkedQuery('SELECT * FROM paper_account_reservation_proof.hosted_read_expired_dataset_ticket($1,$2,$3,$4)',
+              [origin+'/provider',scope.appScope,scope.reservationId,Buffer.from(scope.ticketSha256,'hex')]);
+            if(result.rowCount!==1)deny();
+            const {ticket,proof}=recoverExpiredScopedDatasetClaim(result.rows[0].payload,result.rows[0].signature,
+              config.credentials.claimIssuerPublicKey,origin);
+            if(proof.reservationId!==scope.reservationId||proof.sha256.toString('hex')!==scope.ticketSha256)deny();
+            admit();return ticket;
+          }finally{active--;}
+        },
         async observeExpiredClaim(ticket) {
           admit();
           if(active>=2)throw hostedUnavailable();
@@ -436,23 +451,23 @@ async function openHostedReservation(role, signClaims = false, config = helperCo
       const origin = config.authorization.origins.provider;
       const verify = ticket => {
         admit();
-        const proof = verifyScopedDatasetClaim(ticket,config.credentials.claimIssuerPublicKey,origin);
+        const {proof,payload,signature} = verifyScopedDatasetClaimMaterial(ticket,config.credentials.claimIssuerPublicKey,origin);
         const expiry = ticket.claim.expiresAtMs;
         if (ticket.claim.nonce !== proof.reservationId ||
             expiry > config.authorization.expiresAt * 1000) deny();
-        return [origin+'/provider',proof.reservationId,proof.dataset,proof.ownerWebid,expiry,proof.sha256];
+        return {values:[origin+'/provider',proof.reservationId,proof.dataset,proof.ownerWebid,expiry,proof.sha256],payload,signature};
       };
       return Object.freeze({
         async consume(ticket) {
-          const values=verify(ticket);
+          const {values,payload,signature}=verify(ticket);
           const result=await checkedQuery(
-            'SELECT paper_account_reservation_proof.hosted_consume_dataset_claim($1,$2,$3,$4,$5,$6) AS outcome',values);
+            'SELECT paper_account_reservation_proof.hosted_consume_dataset_claim($1,$2,$3,$4,$5,$6,$7,$8) AS outcome',[...values,payload,signature]);
           if (result.rowCount!==1 ||
               !['admitted','reconcile_required'].includes(result.rows[0].outcome)) deny();
           return result.rows[0].outcome;
         },
         async assertClaimCurrent(ticket) {
-          const values=verify(ticket);
+          const {values}=verify(ticket);
           const result=await checkedQuery(
             'SELECT paper_account_reservation_proof.hosted_assert_dataset_claim($1,$2,$3,$4,$5,$6) AS current',values);
           if (result.rowCount!==1 || result.rows[0].current!==true) deny();

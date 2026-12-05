@@ -48,6 +48,11 @@ export function signScopedDatasetClaim(claim,privateKey,providerOrigin,now=Date.
   return Object.freeze({claim:Object.freeze({...claim}),signature});
 }
 export function verifyScopedDatasetClaim(ticket,publicKey,providerOrigin,now=Date.now()){
+  return verifyScopedDatasetClaimMaterial(ticket,publicKey,providerOrigin,now).proof;
+}
+
+// Exact canonical signed bytes, not a second serialization of the envelope.
+export function verifyScopedDatasetClaimMaterial(ticket,publicKey,providerOrigin,now=Date.now()){
   if (!(publicKey instanceof crypto.KeyObject) || publicKey.type !== 'public' ||
       publicKey.asymmetricKeyType !== 'ed25519') fail('DATASET_ADMIN_ISSUER_INVALID');
   object(ticket,['claim','signature']);
@@ -57,11 +62,12 @@ export function verifyScopedDatasetClaim(ticket,publicKey,providerOrigin,now=Dat
   const sig=Buffer.from(ticket.signature,'base64url');
   if(sig.length!==64||sig.toString('base64url')!==ticket.signature||
      !crypto.verify(null,bytes,publicKey,sig))fail('DATASET_ADMIN_SIGNATURE_INVALID');
-  return Object.freeze({
+  const proof=Object.freeze({
     dataset:ticket.claim.dataset,ownerWebid:ticket.claim.ownerWebid,
     reservationId:ticket.claim.reservationId,
     sha256:crypto.createHash('sha256').update(bytes).update(sig).digest()
   });
+  return Object.freeze({proof,payload:bytes,signature:sig});
 }
 
 // Historical signature verification ONLY. No mutation path may use this
@@ -75,4 +81,21 @@ export function verifyExpiredScopedDatasetClaim(ticket,publicKey,providerOrigin,
   const proof=verifyScopedDatasetClaim(ticket,publicKey,providerOrigin,expiry-1);
   if(ticket.claim.nonce!==proof.reservationId)fail();
   return proof;
+}
+
+// Reconstruct only a retained, historically valid expired ticket. Reject
+// alternate encodings, malformed bytes and any mismatch with signed scope.
+export function recoverExpiredScopedDatasetClaim(payload,signature,publicKey,providerOrigin,now=Date.now()){
+  if(!Buffer.isBuffer(payload)||payload.length<=DOMAIN.length||payload.length>2048||
+    !payload.subarray(0,DOMAIN.length).equals(DOMAIN)||!Buffer.isBuffer(signature)||signature.length!==64)fail();
+  const bytes=payload.subarray(DOMAIN.length),text=bytes.toString('utf8');
+  if(!Buffer.from(text).equals(bytes))fail();
+  let fields;
+  try{fields=JSON.parse(text);}catch{fail();}
+  if(!Array.isArray(fields)||fields.length!==KEYS.length)fail();
+  const claim=Object.freeze(Object.fromEntries(KEYS.map((k,i)=>[k,fields[i]])));
+  const ticket=Object.freeze({claim,signature:signature.toString('base64url')});
+  const proof=verifyExpiredScopedDatasetClaim(ticket,publicKey,providerOrigin,now);
+  if(!canonical(claim,claim.expiresAtMs-1,providerOrigin).equals(payload))fail();
+  return Object.freeze({ticket,proof});
 }

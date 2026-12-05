@@ -3,7 +3,7 @@
 const dns = require('node:dns');
 const fetch = require('node-fetch');
 const { isIP } = require('node:net');
-const { guardedWebAgent, isPrivateIp } = require('./oauth-http');
+const { guardedWebAgent, isPrivateIp, requestDeadline } = require('./oauth-http');
 const { cleanText, decodeHtmlEntities } = require('./text-sanitize');
 const { getAttributionDomains, isAuthorizedAttributionDomain } = require('./author-attribution');
 
@@ -113,10 +113,13 @@ const fetchJsonRecord = async (url, headers) => {
 
   if (!isPreviewTargetAllowed(parsedUrl)) return null;
 
+  const deadline = requestDeadline(AUTHOR_ATTRIBUTION_TIMEOUT_MS);
+  let response;
   try {
-    const response = await fetch(parsedUrl.toString(), {
+    response = await fetch(parsedUrl.toString(), {
       method: 'GET',
       ...guardedFetchOptions(AUTHOR_ATTRIBUTION_TIMEOUT_MS),
+      signal: deadline.signal,
       headers: {
         'User-Agent': USER_AGENT,
         ...headers
@@ -130,6 +133,8 @@ const fetchJsonRecord = async (url, headers) => {
     return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
   } catch {
     return null;
+  } finally {
+    deadline.release(response);
   }
 };
 
@@ -403,10 +408,13 @@ const fetchOpenGraph = async url => {
   if (parsedUrl.username || parsedUrl.password) return null;
   if (!isPreviewTargetAllowed(parsedUrl)) return null;
 
+  const deadline = requestDeadline(TIMEOUT_MS);
+  let response;
   try {
-    const response = await fetch(parsedUrl.toString(), {
+    response = await fetch(parsedUrl.toString(), {
       method: 'GET',
       ...guardedFetchOptions(TIMEOUT_MS),
+      signal: deadline.signal,
       headers: {
         'User-Agent': USER_AGENT,
         Accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.5'
@@ -430,6 +438,8 @@ const fetchOpenGraph = async url => {
     return parseOpenGraph(pageUrl, html);
   } catch {
     return null;
+  } finally {
+    deadline.release(response);
   }
 };
 

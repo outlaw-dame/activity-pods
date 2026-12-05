@@ -37,10 +37,18 @@ const { cleanText, decodeHtmlEntities } = require('../utils/text-sanitize');
 let server;
 let port;
 let hits = 0;
+const closed = [];
 
 beforeAll(async () => {
   server = http.createServer((request, response) => {
     hits += 1;
+    if (request.url === '/stall-pdf' || request.url === '/stall-500') {
+      // Rejected by content type or status, and the body never ends.
+      response.writeHead(request.url === '/stall-500' ? 500 : 200, { 'content-type': 'application/pdf' });
+      response.write('%PDF-1.7');
+      request.socket.once('close', () => closed.push(request.url));
+      return;
+    }
     if (request.url === '/redirect') {
       response.writeHead(302, { location: `http://127.0.0.1:${port}/page` }).end();
       return;
@@ -103,6 +111,16 @@ describe('pod link-preview fetches', () => {
       title: 'Pay at moc.knab—now',
       description: 'a\n\nb �'
     });
+  });
+});
+
+describe('pod link-preview connections', () => {
+  test('a rejected response whose body never ends does not keep its connection', async () => {
+    process.env.ALLOW_PRIVATE_PREVIEW_FETCHES = '1';
+    await expect(fetchOpenGraph(`http://127.0.0.1:${port}/stall-pdf`)).resolves.toBeNull();
+    await expect(fetchOpenGraph(`http://127.0.0.1:${port}/stall-500`)).resolves.toBeNull();
+    for (let i = 0; i < 50 && closed.length < 2; i += 1) await new Promise(resolve => setTimeout(resolve, 20));
+    expect(closed.sort()).toEqual(['/stall-500', '/stall-pdf']);
   });
 });
 

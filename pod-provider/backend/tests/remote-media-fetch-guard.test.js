@@ -31,9 +31,19 @@ const PNG = Buffer.from(
 let server;
 let port;
 let hits = 0;
+const closed = [];
 beforeAll(async () => {
   server = http.createServer((request, response) => {
     hits += 1;
+    if (request.url === '/stall-404' || request.url === '/stall-huge') {
+      // Headers, a first chunk, then nothing: the body never ends.
+      const status = request.url === '/stall-404' ? 404 : 200;
+      const headers = request.url === '/stall-huge' ? { 'content-length': String(10 * 1024 * 1024) } : {};
+      response.writeHead(status, { 'content-type': 'image/png', ...headers });
+      response.write(PNG);
+      request.socket.once('close', () => closed.push(request.url));
+      return;
+    }
     if (request.url === '/big.png') {
       response.writeHead(200, { 'content-type': 'image/png' });
       response.end(Buffer.concat([PNG, Buffer.alloc(10_000)]));
@@ -85,4 +95,13 @@ test('reading stops at the size limit, and a caller cannot raise the limit', asy
   const big = await resolveMedia({ mediaUrl: `http://localhost:${port}/big.png`, maxBytes: 1000 });
   expect(big.status).toBe(422);
   expect(big.result.error).toBe('payload_too_large');
+});
+
+test('a rejected response whose body never ends does not keep its connection', async () => {
+  const notFound = await resolveMedia({ mediaUrl: `http://localhost:${port}/stall-404` });
+  expect(notFound.status).toBe(404);
+  const tooBig = await resolveMedia({ mediaUrl: `http://localhost:${port}/stall-huge`, maxBytes: 1000 });
+  expect(tooBig.status).toBe(422);
+  for (let i = 0; i < 50 && closed.length < 2; i += 1) await new Promise(resolve => setTimeout(resolve, 20));
+  expect(closed.sort()).toEqual(['/stall-404', '/stall-huge']);
 });

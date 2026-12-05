@@ -1,7 +1,7 @@
 const crypto = require('crypto');
 const net = require('net');
 const nodeFetch = require('node-fetch');
-const { guardedWebAgent } = require('../utils/oauth-http');
+const { guardedWebAgent, requestDeadline } = require('../utils/oauth-http');
 const { MoleculerError } = require('moleculer').Errors;
 const { Errors: WebErrors } = require('moleculer-web');
 
@@ -145,6 +145,7 @@ function sniffImageMimeType(buf) {
  * Throws with { code, statusCode } on failure.
  */
 const MAX_MEDIA_REDIRECTS = 3;
+const MEDIA_FETCH_TIMEOUT_MS = 20_000;
 
 function clampMaxBytes(requested, limit) {
   const value = Number(requested);
@@ -160,7 +161,19 @@ function isLocalDevelopmentUrl(mediaUrl) {
   }
 }
 
-async function fetchRemoteMedia({ mediaUrl, acceptHeader, maxBytes, sniffFn, chooseMimeFn, label }) {
+async function fetchRemoteMedia(options) {
+  // One deadline for headers and body; on every early exit the unread body's
+  // connection is closed instead of being left on the shared agent.
+  const deadline = requestDeadline(MEDIA_FETCH_TIMEOUT_MS);
+  const state = { response: undefined };
+  try {
+    return await fetchRemoteMediaWith(options, deadline.signal, state);
+  } finally {
+    deadline.release(state.response);
+  }
+}
+
+async function fetchRemoteMediaWith({ mediaUrl, acceptHeader, maxBytes, sniffFn, chooseMimeFn, label }, signal, state) {
   let response;
   try {
     // Remote media: every address of every redirect hop must be public
@@ -171,10 +184,12 @@ async function fetchRemoteMedia({ mediaUrl, acceptHeader, maxBytes, sniffFn, cho
       method: 'GET',
       headers: { Accept: acceptHeader },
       follow: MAX_MEDIA_REDIRECTS,
-      timeout: 20_000,
+      timeout: MEDIA_FETCH_TIMEOUT_MS,
+      signal,
       size: maxBytes + 1,
       ...(isLocalDevelopmentUrl(mediaUrl) ? {} : { agent: guardedWebAgent })
     });
+    state.response = response;
   } catch (err) {
     const blocked = err?.code === 'UNSAFE_TARGET' || err?.reason === 'private_address';
     const e = new Error(`Failed to fetch remote ${label}: ${err?.message || String(err)}`);

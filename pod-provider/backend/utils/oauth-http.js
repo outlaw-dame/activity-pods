@@ -202,6 +202,30 @@ function guardedWebAgent(parsedUrl) {
 }
 
 /**
+ * A deadline for a whole node-fetch request, body included, and a way to free
+ * its connection when the body is not (or not fully) read. node-fetch 2's
+ * `timeout` stops at the headers for a body read from response.body, and an
+ * unread body keeps its keep-alive socket busy. Aborting after the headers
+ * makes node-fetch abort the request, which closes that socket; after a body
+ * was read to its end the abort is a no-op. Call release(response) in a
+ * finally block.
+ */
+function requestDeadline(timeoutMs) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  timer.unref?.();
+  return {
+    signal: controller.signal,
+    release(response) {
+      clearTimeout(timer);
+      // node-fetch reports the abort as an error on the body; nobody may be listening.
+      response?.body?.on?.('error', () => {});
+      controller.abort();
+    }
+  };
+}
+
+/**
  * Validates a URL before a request: https only (http only for localhost when
  * allowLocalhostHttp), and every address the host resolves to must be public.
  * With { rejectIpLiteral: true } the host must be a DNS name, which is what
@@ -325,5 +349,6 @@ module.exports = {
   guardedLookup,
   guardedAgent,
   guardedWebAgent,
+  requestDeadline,
   UnsafeTargetError
 };

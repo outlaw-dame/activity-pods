@@ -15,6 +15,10 @@ const { cleanText } = require('./text-sanitize');
  *   - focalPoint, blurhash (Mastodon extensions) are preserved when present;
  *     the camel-case `blurHash` some software sends is read as `blurhash`
  *   - Multiple media versions: url as array of Link objects is valid and preserved
+ *   - presentation "gif" (utils/media-jsonld-terms.js) is kept on a Video only:
+ *     an animated GIF published as a silent MP4, shown like a GIF
+ *   - an Image whose mediaType is video/* (or a Video whose mediaType is
+ *     image/*) is re-typed to match the bytes its mediaType names
  *
  * Non-media attachments (e.g. FEP-0ea0 payment Links, OG-preview Links from
  * LinkPreviewMiddleware) are passed through unchanged.
@@ -31,6 +35,8 @@ const MIME_MAIN_TO_AP_TYPE = Object.freeze({
 
 // AP types that are valid FEP-1311 media attachment types
 const MEDIA_AP_TYPES = new Set(['Image', 'Video', 'Audio']);
+
+const IMAGE_OR_VIDEO = new Set(['Image', 'Video']);
 
 // AP types that MAY represent media if their MIME type indicates it
 const CONVERTIBLE_AP_TYPES = new Set(['Document', 'Link']);
@@ -99,7 +105,7 @@ const resolveSingleUrl = item => {
  * @param {object} src
  * @param {object} dst
  */
-const copyOptionalFields = (src, dst) => {
+const copyOptionalFields = (src, dst, type = dst.type ?? src.type) => {
   const normalizedAlt = resolveAttachmentAltText(src);
   if (normalizedAlt != null) dst.name = normalizedAlt;
   // Values from other servers are only kept when they are what they claim:
@@ -120,7 +126,15 @@ const copyOptionalFields = (src, dst) => {
   // Mastodon, Pleroma/Akkoma and Misskey write `blurhash`; accept `blurHash` too.
   const blurhash = src.blurhash ?? src.blurHash;
   if (typeof blurhash === 'string' && BLURHASH_RE.test(blurhash)) dst.blurhash = blurhash;
+  // Only "gif", and only on a Video: anything else is not ours to pass on. The
+  // key keeps its spelling, which the object's own @context gives a meaning.
+  for (const key of PRESENTATION_KEYS) {
+    if (src[key] === GIF_PRESENTATION && type === 'Video') dst[key] = GIF_PRESENTATION;
+  }
 };
+
+const GIF_PRESENTATION = 'gif';
+const PRESENTATION_KEYS = ['presentation', 'apods:presentation'];
 
 // Mastodon allows 1,500 characters of alt text.
 const MAX_ALT_TEXT = 1500;
@@ -163,7 +177,17 @@ const toFocalPoint = value => {
  * @param {object} src
  * @returns {string | null}
  */
-const OPTIONAL_FIELDS = ['name', 'width', 'height', 'duration', 'size', 'digestMultibase', 'focalPoint', 'blurhash'];
+const OPTIONAL_FIELDS = [
+  'name',
+  'width',
+  'height',
+  'duration',
+  'size',
+  'digestMultibase',
+  'focalPoint',
+  'blurhash',
+  ...PRESENTATION_KEYS
+];
 
 /**
  * The item itself when its optional fields are already clean, otherwise a copy
@@ -233,6 +257,14 @@ const normalizeMediaAttachment = item => {
 
   // ── Already a FEP-1311 media type (Image / Video / Audio) ─────────────────
   if (MEDIA_AP_TYPES.has(existingType)) {
+    // An Image that names video bytes (a GIF the media pipeline published as
+    // an MP4, say), or a Video that names image bytes: the type follows the
+    // bytes. Audio is left alone (audio is often labelled video/mp4).
+    const typeOfBytes = inferApTypeFromMime(item.mediaType);
+    if (IMAGE_OR_VIDEO.has(existingType) && IMAGE_OR_VIDEO.has(typeOfBytes) && typeOfBytes !== existingType) {
+      return normalizeMediaAttachment({ ...item, type: typeOfBytes });
+    }
+
     // Multi-version url array is valid FEP-1311: keep its versions as they
     // are, but its alt text and sizes are checked like any other.
     if (Array.isArray(item.url)) return withCleanOptionalFields(item);

@@ -69,6 +69,27 @@ const isProcessedPublicUrl = (file, deliveryUrl, resourceUri) => {
   }
 };
 
+/** The file's delivery URL, if the pipeline reported it for this file (pod-signed binding) and it is on `allowed` origins. */
+const verifiedDeliveryUrl = (file, resourceUri, allowed, bindingSecret) => {
+  const deliveryUrl = firstString(file?.url);
+  if (!deliveryUrl || !allowed.has(originOf(deliveryUrl))) return null;
+  return verifyDeliveryBinding(resourceUri, deliveryUrl, bindingOf(file), bindingSecret) ? deliveryUrl : null;
+};
+
+/**
+ * Where a reader other than the owner is sent for this file's bytes, as the
+ * middleware below decides it: the private tier through a signed link, or,
+ * for a publicly readable file, the processed public copy. null when the pod
+ * serves the uploaded bytes itself. Used to describe a post's attachments by
+ * the bytes their readers will get (middlewares/media-audience.js).
+ */
+const readerDeliveryUrl = (file, resourceUri, { isPublic, origins, bindingSecret, mediaUrlSigningSecret }) => {
+  const privateUrl = verifiedDeliveryUrl(file, resourceUri, origins.privateOrigins, bindingSecret);
+  if (privateUrl && isPrivateMediaUrl(privateUrl) && hasUsableSecret(mediaUrlSigningSecret)) return privateUrl;
+  const publicUrl = isPublic ? verifiedDeliveryUrl(file, resourceUri, origins.publicOrigins, bindingSecret) : null;
+  return publicUrl && isProcessedPublicUrl(file, publicUrl, resourceUri) ? publicUrl : null;
+};
+
 // Every way a caller can identify itself to the pod.
 const CALLER_VARY = 'Accept, Authorization, Signature, Cookie';
 
@@ -82,13 +103,6 @@ const MediaFileAccessMiddleware = ({
   const pipeline = readRemoteMediaSettings();
   const { publicOrigins, privateOrigins } = originsOverride || readMediaOrigins();
   const bindingSecret = bindingSecretOverride ?? readBindingSecret();
-
-  /** The file's delivery URL, if the pipeline reported it for this file and it is on `allowed` origins. */
-  const verifiedDeliveryUrl = (file, resourceUri, allowed) => {
-    const deliveryUrl = firstString(file?.url);
-    if (!deliveryUrl || !allowed.has(originOf(deliveryUrl))) return null;
-    return verifyDeliveryBinding(resourceUri, deliveryUrl, bindingOf(file), bindingSecret) ? deliveryUrl : null;
-  };
 
   const takedowns =
     takedownsOverride === undefined
@@ -181,7 +195,7 @@ const MediaFileAccessMiddleware = ({
           ? Math.min(settings.signedUrlTtlSeconds, capability.exp - nowSeconds)
           : settings.signedUrlTtlSeconds;
 
-        const privateUrl = verifiedDeliveryUrl(file, resourceUri, privateOrigins);
+        const privateUrl = verifiedDeliveryUrl(file, resourceUri, privateOrigins, bindingSecret);
         if (privateUrl && isPrivateMediaUrl(privateUrl) && hasUsableSecret(settings.mediaUrlSigningSecret)) {
           const exp = alignedExpiry(nowSeconds, Math.max(1, linkLifetime), Math.min(300, Math.max(1, linkLifetime)));
           ctx.meta.$statusCode = 302;
@@ -202,7 +216,7 @@ const MediaFileAccessMiddleware = ({
         // That makes the answer depend on who asks, so both answers vary on the
         // credentials and the owner's is never stored by a shared cache.
         const ownerWebId = urlJoin(baseUrl, username);
-        const publicUrl = isPublic ? verifiedDeliveryUrl(file, resourceUri, publicOrigins) : null;
+        const publicUrl = isPublic ? verifiedDeliveryUrl(file, resourceUri, publicOrigins, bindingSecret) : null;
         const answerDependsOnCaller = Boolean(publicUrl) && isProcessedPublicUrl(file, publicUrl, resourceUri);
         if (answerDependsOnCaller && callerWebId !== ownerWebId) {
           ctx.meta.$statusCode = 302;
@@ -263,3 +277,4 @@ const MediaFileAccessMiddleware = ({
 
 module.exports = MediaFileAccessMiddleware;
 module.exports.isProcessedPublicUrl = isProcessedPublicUrl;
+module.exports.readerDeliveryUrl = readerDeliveryUrl;

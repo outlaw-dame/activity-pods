@@ -44,10 +44,12 @@
  */
 
 const { readMediaPrivacySettings } = require('../utils/media-privacy-settings');
-const { isProcessedPublicUrl } = require('./media-file-access');
+const { isProcessedPublicUrl, readerDeliveryUrl } = require('./media-file-access');
+const { originOf, readBindingSecret, readMediaOrigins } = require('../utils/media-delivery-binding');
 const {
   alignedExpiry,
   hasUsableSecret,
+  isPrivateMediaUrl,
   signFileCapability,
   splitCapability,
   withCapability
@@ -165,6 +167,26 @@ const actorOf = (activity, collectionUri) => {
   return null;
 };
 
+const baseMimeType = value => (typeof value === 'string' ? value.split(';')[0].trim().toLowerCase() : '');
+
+/**
+ * A file the media pipeline turned from an animated GIF into a short silent
+ * MP4, to be shown like a GIF (services/internal-media-pipeline-api.service.js).
+ */
+const isGifVideoFile = file =>
+  ['presentation', 'apods:presentation'].some(key => toArray(file?.[key]).includes('gif')) &&
+  baseMimeType(file?.mediaType) === 'video/mp4';
+
+/** The poster frame the pipeline put on the file, when it is on a public media origin. */
+const posterOf = (file, publicOrigins) => {
+  const icon = toArray(file?.icon)[0];
+  const url = typeof icon === 'string' ? icon : typeof icon?.url === 'string' ? icon.url : null;
+  if (!url || !url.startsWith('https://') || isPrivateMediaUrl(url) || !publicOrigins.has(originOf(url))) return null;
+  const poster = { type: 'Image', url };
+  if (typeof icon?.mediaType === 'string' && icon.mediaType.startsWith('image/')) poster.mediaType = icon.mediaType;
+  return poster;
+};
+
 /**
  * What the pipeline recorded about each attached file, for the attachment:
  *  - width, height, duration and blurhash describe the media itself, whatever
@@ -172,9 +194,18 @@ const actorOf = (activity, collectionUri) => {
  *    preview box and paints the placeholder from them);
  *  - mediaType (and digestMultibase, when recorded for exactly those bytes)
  *    describe the processed public copy, so only a public post whose file is
- *    already served from the public tier carries them.
+ *    already served from the public tier carries them, and only when the pod
+ *    does send readers there (MediaFileAccessMiddleware: a delivery URL the
+ *    pipeline reported for this file, on a media origin); otherwise readers
+ *    get the upload and the poster's type stands;
+ *  - a GIF the pipeline published as an MP4 is described as what its readers
+ *    are sent to (MediaFileAccessMiddleware), on any post: a Video, its MP4
+ *    type, presentation "gif" and the poster. A post that called it an
+ *    image/gif Image would otherwise point at a URL that serves video. While
+ *    the pod still serves the GIF itself (not processed yet, or no copy it
+ *    can send readers to), the attachment stays as written.
  */
-const describeProcessedFiles = async (ctx, files, { includeDigest }) => {
+const describeProcessedFiles = async (ctx, files, { includeDigest, delivery }) => {
   const described = new Map();
   for (const resourceUri of files) {
     try {
@@ -188,14 +219,34 @@ const describeProcessedFiles = async (ctx, files, { includeDigest }) => {
       const blurhash = typeof file?.blurhash === 'string' ? file.blurhash.trim() : '';
       if (/^[0-9A-Za-z#$%*+,\-.:;=?@[\]^_{|}~]{6,}$/.test(blurhash)) info.blurhash = blurhash;
       if (includeDigest) {
-        const deliveryUrl = toArray(file?.url).find(value => typeof value === 'string');
-        if (isProcessedPublicUrl(file, deliveryUrl, resourceUri)) {
+        // Only a copy the pod really sends readers to: one the pipeline
+        // reported for this file (pod-signed binding), on a media origin.
+        const deliveryUrl = readerDeliveryUrl(file, resourceUri, { isPublic: true, ...delivery });
+        if (deliveryUrl && isProcessedPublicUrl(file, deliveryUrl, resourceUri)) {
           // Readers get the processed copy: its type always, its digest when
           // the pipeline recorded one for exactly those bytes (not for a
           // video's playback rendition).
           if (typeof file.mediaType === 'string') info.mediaType = file.mediaType;
           const digest = typeof file?.digestMultibase === 'string' ? file.digestMultibase.trim() : '';
           if (digest) info.digestMultibase = digest;
+        }
+      }
+      if (isGifVideoFile(file)) {
+        // A public post made the file public before this (holdPublic).
+        let fileIsPublic = includeDigest;
+        if (!fileIsPublic) {
+          try {
+            fileIsPublic = Boolean(await ctx.call('webacl.resource.isPublic', { resourceUri }));
+          } catch {
+            fileIsPublic = false;
+          }
+        }
+        if (readerDeliveryUrl(file, resourceUri, { isPublic: fileIsPublic, ...delivery })) {
+          info.type = 'Video';
+          info.mediaType = file.mediaType;
+          info.presentation = 'gif';
+          const poster = posterOf(file, delivery.origins.publicOrigins);
+          if (poster) info.icon = poster;
         }
       }
       if (Object.keys(info).length > 0) described.set(resourceUri, info);
@@ -214,7 +265,7 @@ const addMediaDescriptions = (object, described) => {
     const url = typeof value.url === 'string' ? value.url : typeof value.href === 'string' ? value.href : null;
     const info = url ? described.get(splitCapability(url).uri) : null;
     if (!info) return value;
-    const { digestMultibase, mediaType, ...facts } = info;
+    const { digestMultibase, mediaType, type, presentation, icon, ...facts } = info;
     const next = { ...value };
     for (const [key, fieldValue] of Object.entries(facts)) {
       if (next[key] === undefined || next[key] === null || next[key] === '') next[key] = fieldValue;
@@ -222,6 +273,14 @@ const addMediaDescriptions = (object, described) => {
     // Both describe the processed bytes readers are sent to, so the type the
     // poster wrote (the upload's, say video/quicktime) yields to the served one.
     if (mediaType) next.mediaType = mediaType;
+    // A GIF served as an MP4: the AS type and the presentation follow the
+    // bytes too, whatever the poster wrote (Image, Document, no type).
+    if (type) next.type = type;
+    if (presentation) {
+      delete next['apods:presentation'];
+      next.presentation = presentation;
+    }
+    if (icon && (next.icon === undefined || next.icon === null)) next.icon = icon;
     if (digestMultibase && !value.digestMultibase) next.digestMultibase = digestMultibase;
     return next;
   };
@@ -232,7 +291,16 @@ const addMediaDescriptions = (object, described) => {
   return next;
 };
 
-const MediaAudienceMiddleware = ({ baseUrl, settings: settingsOverride } = {}) => {
+const MediaAudienceMiddleware = ({
+  baseUrl,
+  settings: settingsOverride,
+  origins: originsOverride,
+  bindingSecret: bindingSecretOverride
+} = {}) => {
+  // The same origins and binding key MediaFileAccessMiddleware redirects with.
+  const origins = originsOverride || readMediaOrigins();
+  const bindingSecret = bindingSecretOverride ?? readBindingSecret();
+
   const baseOrigin = (() => {
     try {
       return baseUrl ? new URL(baseUrl).origin : null;
@@ -493,7 +561,10 @@ const MediaAudienceMiddleware = ({ baseUrl, settings: settingsOverride } = {}) =
         // readers other than the owner are sent to the processed public copy
         // (MediaFileAccessMiddleware), so it can also describe those bytes:
         // digestMultibase (FEP-1311 / Data Integrity) and their type.
-        const described = await describeProcessedFiles(ctx, files, { includeDigest: isPublic });
+        const described = await describeProcessedFiles(ctx, files, {
+          includeDigest: isPublic,
+          delivery: { origins, bindingSecret, mediaUrlSigningSecret: settings.mediaUrlSigningSecret }
+        });
         if (described.size > 0) setPostedObject(addMediaDescriptions(postedObject(), described));
 
         let result;

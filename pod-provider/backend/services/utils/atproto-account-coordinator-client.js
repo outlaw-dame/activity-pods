@@ -87,7 +87,8 @@ function appScopeForClientId(appClientId) {
 function computeMac(secret, domain, raw) {
   if (!['client','issuer','issuer-response','worker-response',
       'consume','consume-response','hosted-issuer','hosted-issuer-response',
-      'hosted-reserve','hosted-reserve-response','hosted-consume','hosted-consume-response'].includes(domain) || typeof raw !== 'string')
+      'hosted-reserve','hosted-reserve-response','hosted-consume','hosted-consume-response',
+      'hosted-dataset-provision','hosted-dataset-provision-response'].includes(domain) || typeof raw !== 'string')
     reject('ACCOUNT_COORDINATOR_REQUEST_INVALID');
   return crypto.createHmac('sha256', parseSecret(secret))
     .update(DOMAIN + domain + '\0', 'utf8')

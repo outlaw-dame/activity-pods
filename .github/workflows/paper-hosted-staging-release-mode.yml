@@ -8,6 +8,7 @@ on:
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-issuer-https.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-rpc-codec.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-coordinator-protocol*.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-dataset-protocol*.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-claim-issuer-protocol.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-fuseki-provisioning*.mjs'
       - 'pod-provider/backend/utils/paper-postgres-tls.js'
@@ -60,3 +61,5 @@ jobs:
         run: node --test pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-fuseki-provisioning.test.mjs
       - name: Hosted coordinator authenticated message contract
         run: node --test pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-coordinator-protocol.test.mjs
+      - name: Hosted dataset administrator authenticated message contract
+        run: node --test pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-dataset-protocol.test.mjs

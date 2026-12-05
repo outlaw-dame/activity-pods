@@ -302,3 +302,184 @@ test('operator script signs an authorization the provider verifier accepts', () 
     '--fuseki', 'http://fuseki.railway.internal:3030'
   ], { input: pem, stdio: ['pipe', 'pipe', 'pipe'] }));
 });
+
+
+const SERVICE = '0db27130-3985-4e4e-905a-46ed587d201a';
+const PRIVATE_DOMAIN = 'paper-coordinator.railway.internal';
+const DIGEST = 'a'.repeat(64);
+function helperPayload(role = 'coordinator', overrides = {}) {
+  return payload({
+    mode: 'hosted-staging-helper', role, railwayServiceId: SERVICE,
+    privateDomain: PRIVATE_DOMAIN, postgresCaSha256: DIGEST,
+    claimIssuerKeySha256: DIGEST, ...overrides
+  });
+}
+function helperEnv(overrides = {}) {
+  return {
+    NODE_ENV: 'production', PAPER_RELEASE_MODE: 'hosted-staging-helper',
+    RAILWAY_PROJECT_ID: PROJECT, RAILWAY_ENVIRONMENT_ID: ENVIRONMENT,
+    RAILWAY_SERVICE_ID: SERVICE, RAILWAY_PRIVATE_DOMAIN: PRIVATE_DOMAIN,
+    ...overrides
+  };
+}
+function verifyHelper(text, role = 'coordinator', options = {}) {
+  return mode.verifyHostedHelperAuthorization(text, role, {
+    env: helperEnv(), trustedKeys: [signer.spki], now: () => NOW * 1000, ...options
+  });
+}
+
+test('hosted helpers are admitted only for their separately signed role and service', () => {
+  for (const role of ['coordinator', 'issuer', 'dataset-admin']) {
+    const signed = sign(helperPayload(role));
+    const result = verifyHelper(signed, role);
+    assert.equal(result.role, role);
+    assert.equal(result.railwayServiceId, SERVICE);
+    assert.equal(result.privateDomain, PRIVATE_DOMAIN);
+    assert.ok(Object.isFrozen(result) && Object.isFrozen(result.postgres));
+    for (const other of ['coordinator', 'issuer', 'dataset-admin'].filter(x => x !== role)) {
+      refused(() => verifyHelper(signed, other));
+    }
+    refused(() => verify(signed));
+  }
+  refused(() => verifyHelper(sign(payload())));
+  refused(() => verifyHelper(sign(helperPayload()), 'provider'));
+  const signed = sign(helperPayload());
+  for (const changed of [
+    { RAILWAY_PROJECT_ID: crypto.randomUUID() },
+    { RAILWAY_ENVIRONMENT_ID: crypto.randomUUID() },
+    { RAILWAY_SERVICE_ID: crypto.randomUUID() },
+    { RAILWAY_PRIVATE_DOMAIN: 'different.railway.internal' },
+    { RAILWAY_PUBLIC_DOMAIN: 'public.up.railway.app' },
+    { PAPER_STAGING_AUTHORIZATION_FILE: '/provider.json' },
+    { PAPER_ACCOUNTS_DISPOSABLE: 'confirmed' },
+    { NODE_OPTIONS: '--require /tmp/injected.js' },
+    { PGPASSWORD: 'secret' },
+    { DATABASE_URL: 'unexpected' },
+    { UNKNOWN_SECRET: '' },
+    { SEMAPPS_JENA_PASSWORD: 'unexpected' },
+    { ACCOUNT_ISSUER_SIGNING_PEM_B64: 'unexpected' }
+  ]) refused(() => verifyHelper(signed, 'coordinator', { env: helperEnv(changed) }));
+  for (const changed of [
+    { privateDomain: 'public.up.railway.app' },
+    { privateDomain: 'postgres.railway.internal' },
+    { privateDomain: 'fuseki.railway.internal' },
+    { postgresCaSha256: [DIGEST] },
+    { claimIssuerKeySha256: 'invalid' },
+    { expiresAt: NOW },
+    { extra: true }
+  ]) refused(() => verifyHelper(sign(helperPayload('coordinator', changed)), 'coordinator', {
+    env: helperEnv({ RAILWAY_PRIVATE_DOMAIN: changed.privateDomain || PRIVATE_DOMAIN })
+  }));
+});
+
+test('offline signer can issue a role-specific authorization without accepting it as provider scope', () => {
+  const script = path.join(__dirname, '..', 'scripts', 'sign-staging-authorization.cjs');
+  const pem = signer.privateKey.export({ type: 'pkcs8', format: 'pem' });
+  const args = [script, 'sign-helper',
+    '--project', PROJECT, '--environment', ENVIRONMENT,
+    '--provider', origins.provider, '--frontend', origins.frontend, '--callback', origins.callback,
+    '--plc', origins.plc, '--pg-host', 'postgres.railway.internal', '--pg-database', 'paper',
+    '--fuseki', 'http://fuseki.railway.internal:3030', '--days', '1',
+    '--role', 'coordinator', '--service', SERVICE, '--private-domain', PRIVATE_DOMAIN,
+    '--pg-ca-sha256', DIGEST, '--claim-key-sha256', DIGEST];
+  const output = execFileSync(process.execPath, args, { input: pem, stdio: ['pipe', 'pipe', 'pipe'] }).toString();
+  assert.equal(verifyHelper(output, 'coordinator', { now: Date.now }).role, 'coordinator');
+  refused(() => verify(output, { now: Date.now }));
+});
+
+test('isolated helper config pins database TLS and claim keys, rejects scope drift and secret mixing', () => {
+  const { loadHostedHelperConfig } = require('../utils/paper-hosted-helper-config');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'paper-helper-config-'));
+  const authPath = path.join(dir, 'auth.json');
+  const configPath = path.join(dir, 'config.json');
+  const caPath = path.join(dir, 'ca.pem');
+  const caKeyPath = path.join(dir, 'ca-key.pem');
+  const hash = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
+  const reject = fn => assert.throws(fn, e => e.code === 'HOSTED_HELPER_CONFIG_REFUSED' &&
+    e.message === 'Hosted helper configuration refused');
+  try {
+    execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes',
+      '-keyout', caKeyPath, '-out', caPath, '-days', '1', '-subj', '/CN=Ephemeral test CA',
+      '-addext', 'basicConstraints=critical,CA:TRUE'], { stdio: 'ignore' });
+    const ca = fs.readFileSync(caPath, 'utf8');
+    const claim = crypto.generateKeyPairSync('ed25519');
+    const publicPem = claim.publicKey.export({ type: 'spki', format: 'pem' });
+    const privatePem = claim.privateKey.export({ type: 'pkcs8', format: 'pem' });
+    const pin = hash(claim.publicKey.export({ type: 'spki', format: 'der' }));
+    const caPin = hash(new crypto.X509Certificate(ca).raw);
+    const mac = () => crypto.randomBytes(32).toString('base64url');
+    const write = (filename, value) => {
+      fs.writeFileSync(filename, value, { mode: 0o600 });
+      fs.chmodSync(filename, 0o600);
+    };
+    const env = helperEnv({ PAPER_HELPER_AUTHORIZATION_FILE: authPath, PAPER_HELPER_CONFIG_FILE: configPath });
+    mode._resetForTests({ trustedKeys: [signer.spki] });
+    const seconds = Math.floor(Date.now() / 1000);
+    const signedRole = role => sign(helperPayload(role, { notBefore: seconds - 1,
+      expiresAt: seconds + 300, postgresCaSha256: caPin, claimIssuerKeySha256: pin }));
+    const base = login => ({
+      postgresDsn: 'postgres://' + login + ':' + mac() + '@postgres.railway.internal:5432/paper',
+      postgresCaPem: ca
+    });
+    const configs = {
+      coordinator: { ...base('paper_account_worker_login'), providerMacKey: mac(),
+        issuerMacKey: mac(), claimIssuerPublicKeyPem: publicPem },
+      issuer: { ...base('paper_account_issuer_login'), issuerMacKey: mac(), claimSigningPrivateKeyPem: privatePem },
+      'dataset-admin': { ...base('paper_dataset_admin_login'), claimIssuerPublicKeyPem: publicPem,
+        fusekiAdminUsername: 'staging-provisioner', fusekiAdminPassword: mac(), podDataPassword: mac() }
+    };
+    for (const role of Object.keys(configs)) {
+      write(authPath, signedRole(role));
+      write(configPath, JSON.stringify(configs[role]));
+      const admitted = loadHostedHelperConfig(role, { env });
+      assert.equal(admitted.assertCurrent(), true);
+      assert.equal(admitted.postgres.ssl.rejectUnauthorized, true);
+      assert.equal(admitted.postgres.host, 'postgres.railway.internal');
+      assert.equal(admitted.postgres.database, 'paper');
+      assert.ok(Object.isFrozen(admitted.postgres.ssl));
+      for (const other of Object.keys(configs).filter(x => x !== role)) {
+        write(configPath, JSON.stringify(configs[other]));
+        reject(() => loadHostedHelperConfig(role, { env }));
+        reject(admitted.assertCurrent);
+      }
+      write(configPath, JSON.stringify(configs[role]));
+      assert.equal(admitted.assertCurrent(), true);
+      for (const changed of [
+        { postgresDsn: configs[role].postgresDsn + '?sslmode=disable' },
+        { postgresDsn: configs[role].postgresDsn.replace('postgres.railway.internal', 'evil.example') },
+        { postgresDsn: configs[role].postgresDsn.replace(':5432/paper', ':5432/other') },
+        { postgresCaPem: ca + ca },
+        { arbitrarySecret: 'unexpected' }
+      ]) {
+        write(configPath, JSON.stringify({ ...configs[role], ...changed }));
+        reject(() => loadHostedHelperConfig(role, { env }));
+      }
+      write(configPath, JSON.stringify(configs[role]));
+      fs.chmodSync(configPath, 0o644);
+      reject(admitted.assertCurrent);
+      reject(() => loadHostedHelperConfig(role, { env }));
+      fs.chmodSync(configPath, 0o600);
+      fs.unlinkSync(authPath);
+      reject(admitted.assertCurrent);
+    }
+    write(authPath, signedRole('coordinator'));
+    const coordinator = configs.coordinator;
+    for (const changed of [
+      { providerMacKey: coordinator.issuerMacKey },
+      { claimIssuerPublicKeyPem: privatePem },
+      { claimIssuerPublicKeyPem: crypto.generateKeyPairSync('ed25519').publicKey.export({ type: 'spki', format: 'pem' }) }
+    ]) {
+      write(configPath, JSON.stringify({ ...coordinator, ...changed }));
+      reject(() => loadHostedHelperConfig('coordinator', { env }));
+    }
+    write(configPath, JSON.stringify(coordinator));
+    write(authPath, sign(helperPayload('coordinator', { notBefore: seconds - 1,
+      expiresAt: seconds + 300, postgresCaSha256: DIGEST, claimIssuerKeySha256: pin })));
+    reject(() => loadHostedHelperConfig('coordinator', { env }));
+    write(authPath, signedRole('dataset-admin'));
+    write(configPath, JSON.stringify({ ...configs['dataset-admin'], fusekiAdminPassword: 'fixture-admin-only' }));
+    reject(() => loadHostedHelperConfig('dataset-admin', { env }));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

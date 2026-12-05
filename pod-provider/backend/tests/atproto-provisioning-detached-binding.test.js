@@ -132,7 +132,9 @@ describe('atproto-provisioning with a detached (unprovisioned) binding', () => {
 
 describe('identity projection of a detached binding', () => {
   test('reads as an account with no ATProto identity yet', () => {
-    const projection = require('../services/internal-identity-projection.service');
+    const {
+      InternalIdentityProjectionService: projection
+    } = require('../services/internal-identity-projection.service.mts');
     const changes = require('../services/internal-identity-changes.service');
     for (const normalize of [projection.methods.normalize, changes.methods.normalize]) {
       const out = normalize.call(

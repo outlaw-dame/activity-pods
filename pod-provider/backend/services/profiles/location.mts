@@ -1,9 +1,31 @@
-const urlJoin = require('url-join');
-const { ControlledContainerMixin } = require('@semapps/ldp');
-const { MIME_TYPES } = require('@semapps/mime-types');
-const CONFIG = require('../../config/config');
+import { createRequire } from 'node:module';
+import urlJoin from 'url-join';
+import { ControlledContainerMixin } from '@semapps/ldp';
+import { MIME_TYPES } from '@semapps/mime-types';
 
-module.exports = {
+// config/config.js is still CommonJS.
+const require = createRequire(import.meta.url);
+const CONFIG = require('../../config/config.js') as { SHAPE_REPOSITORY_URL: string };
+
+/** The parts of a Moleculer Context the actions and the hook use. */
+interface LocationContext {
+  params: { webId: string };
+  call: (action: string, params: Record<string, unknown>) => Promise<unknown>;
+}
+/** What the LDP delete action answers, as the after hook reads it. */
+interface DeleteResult {
+  webId: string;
+  resourceUri: string;
+}
+/** The parts of the service the hook uses. */
+interface LocationServiceThis {
+  actions: {
+    getHomeLocation: (params: { webId: string }, opts: { parentCtx: LocationContext }) => Promise<string | null>;
+    clearHomeLocation: (params: { webId: string }, opts: { parentCtx: LocationContext }) => Promise<void>;
+  };
+}
+
+export const LocationService = {
   name: 'profiles.location',
   mixins: [ControlledContainerMixin],
   settings: {
@@ -15,10 +37,10 @@ module.exports = {
     typeIndex: 'public'
   },
   actions: {
-    async getHomeLocation(ctx) {
+    async getHomeLocation(ctx: LocationContext) {
       const { webId } = ctx.params;
 
-      const results = await ctx.call('triplestore.query', {
+      const results = (await ctx.call('triplestore.query', {
         query: `
           PREFIX vcard: <http://www.w3.org/2006/vcard/ns#>
           PREFIX as: <https://www.w3.org/ns/activitystreams#>
@@ -30,11 +52,11 @@ module.exports = {
         `,
         accept: MIME_TYPES.JSON,
         webId
-      });
+      })) as { homeLocation: { value: string } }[];
 
-      return results.length > 0 ? results[0].homeLocation.value : null;
+      return results.length > 0 ? results[0]!.homeLocation.value : null;
     },
-    async clearHomeLocation(ctx) {
+    async clearHomeLocation(ctx: LocationContext) {
       const { webId } = ctx.params;
       await ctx.call('triplestore.update', {
         query: `
@@ -60,7 +82,7 @@ module.exports = {
   },
   hooks: {
     after: {
-      async delete(ctx, res) {
+      async delete(this: LocationServiceThis, ctx: LocationContext, res: DeleteResult) {
         // If the deleted location is the home location of the current user, clear it from profile
         const homeLocation = await this.actions.getHomeLocation({ webId: res.webId }, { parentCtx: ctx });
         if (homeLocation === res.resourceUri) {
@@ -71,3 +93,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default LocationService;

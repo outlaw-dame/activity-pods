@@ -1,8 +1,25 @@
-'use strict';
+import moleculer from 'moleculer';
 
-const { Errors } = require('moleculer');
+const { MoleculerError } = moleculer.Errors;
 
-const { MoleculerError } = Errors;
+/** The fields of an error from reply-policies that toApiError reads. */
+interface ReplyPoliciesError {
+  code?: unknown;
+  type?: unknown;
+  message?: string;
+}
+/** The parts of a Moleculer Context the actions use. */
+interface ReplyPoliciesApiContext {
+  params: { objectUri: string; content: string; isPublic?: boolean };
+  meta: { webId?: string; $statusCode?: number };
+  call: (action: string, params: Record<string, unknown>) => Promise<unknown>;
+}
+/** The parts of the service the actions and started() use. */
+interface ReplyPoliciesApiServiceThis {
+  broker: { call: (action: string, params: Record<string, unknown>) => Promise<unknown> };
+  logger: { info: (message: string) => void };
+  toApiError: (error: unknown) => InstanceType<typeof MoleculerError>;
+}
 
 /** Maximum allowed byte length for reply content (synced with the Elysia client validator). */
 const CONTENT_MAX_LENGTH = 5000;
@@ -16,11 +33,11 @@ const CONTENT_MAX_LENGTH = 5000;
  *   - URLs with userinfo (potential SSRF confusion)
  *   - private/loopback addresses that could enable SSRF
  */
-const validateObjectUri = value => {
+const validateObjectUri = (value: unknown) => {
   if (typeof value !== 'string') return null;
   const trimmed = value.trim();
   if (trimmed.length === 0 || trimmed.length > 2048) return null;
-  let parsed;
+  let parsed: URL;
   try {
     parsed = new URL(trimmed);
   } catch {
@@ -52,18 +69,18 @@ const validateObjectUri = value => {
  * from user-supplied content strings to prevent log-injection and downstream
  * storage issues. Does NOT strip HTML — that is the pod's responsibility.
  */
-const sanitizeContent = raw => {
+const sanitizeContent = (raw: unknown) => {
   if (typeof raw !== 'string') return '';
   // Remove null bytes and all C0 controls except \t \n \r, plus C1 block
   // eslint-disable-next-line no-control-regex
   return raw.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x9F]/g, '').trim();
 };
 
-module.exports = {
+export const ReplyPoliciesApiService = {
   name: 'reply-policies-api',
   dependencies: ['api', 'reply-policies'],
 
-  async started() {
+  async started(this: ReplyPoliciesApiServiceThis) {
     await this.broker.call('api.addRoute', {
       route: {
         path: '/api/reply-policies',
@@ -90,7 +107,7 @@ module.exports = {
         // non-string inputs before we can return a meaningful 400.
         objectUri: { type: 'string', trim: true, max: 2048 }
       },
-      async handler(ctx) {
+      async handler(this: ReplyPoliciesApiServiceThis, ctx: ReplyPoliciesApiContext) {
         const replierActorUri = ctx.meta.webId;
         if (!replierActorUri || replierActorUri === 'anon') {
           throw new MoleculerError('Authentication required to resolve reply policy', 401, 'UNAUTHORIZED');
@@ -119,7 +136,7 @@ module.exports = {
         content: { type: 'string', trim: true, min: 1, max: CONTENT_MAX_LENGTH },
         isPublic: { type: 'boolean', optional: true }
       },
-      async handler(ctx) {
+      async handler(this: ReplyPoliciesApiServiceThis, ctx: ReplyPoliciesApiContext) {
         const replierActorUri = ctx.meta.webId;
         if (!replierActorUri || replierActorUri === 'anon') {
           throw new MoleculerError('Authentication required to submit replies', 401, 'UNAUTHORIZED');
@@ -143,13 +160,13 @@ module.exports = {
         }
 
         try {
-          const result = await ctx.call('reply-policies.submitReply', {
+          const result = (await ctx.call('reply-policies.submitReply', {
             objectUri,
             content,
             isPublic: ctx.params.isPublic,
             replierActorUri,
             webId: replierActorUri
-          });
+          })) as { pendingApproval?: unknown };
           ctx.meta.$statusCode = result.pendingApproval ? 202 : 200;
           return result;
         } catch (error) {
@@ -160,7 +177,7 @@ module.exports = {
   },
 
   methods: {
-    toApiError(error) {
+    toApiError(error: ReplyPoliciesError | null | undefined) {
       // Preserve explicit HTTP status codes set by the domain layer (404, 403,
       // etc.).  Clamp anything unexpected into 500 to avoid leaking internals.
       const raw = Number(error?.code);
@@ -170,3 +187,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default ReplyPoliciesApiService;

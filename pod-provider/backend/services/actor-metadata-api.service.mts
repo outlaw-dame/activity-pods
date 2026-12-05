@@ -1,10 +1,27 @@
-'use strict';
+import moleculer from 'moleculer';
 
-const { Errors } = require('moleculer');
+const { MoleculerError } = moleculer.Errors;
 
-const { MoleculerError } = Errors;
+/** The fields of an error from actor-metadata-verification that toApiError reads. */
+interface VerificationError {
+  code?: unknown;
+  type?: unknown;
+  message?: string;
+}
+/** The parts of a Moleculer Context the actions use. */
+interface ActorMetadataApiContext {
+  params: { actorUri?: string; href?: string };
+  meta: { webId?: unknown; $statusCode?: number };
+  call: (action: string, params: Record<string, unknown>) => Promise<unknown>;
+}
+/** The parts of the service the actions and started() use. */
+interface ActorMetadataApiServiceThis {
+  broker: { call: (action: string, params: Record<string, unknown>) => Promise<unknown> };
+  logger: { info: (message: string) => void };
+  toApiError: (error: unknown) => InstanceType<typeof MoleculerError>;
+}
 
-const normalizeHttpsUri = value => {
+const normalizeHttpsUri = (value: unknown) => {
   if (typeof value !== 'string') return null;
   const trimmed = value.trim();
   if (!trimmed || trimmed.length > 2048) return null;
@@ -19,11 +36,11 @@ const normalizeHttpsUri = value => {
   }
 };
 
-module.exports = {
+export const ActorMetadataApiService = {
   name: 'actor-metadata-api',
   dependencies: ['api', 'actor-metadata-verification'],
 
-  async started() {
+  async started(this: ActorMetadataApiServiceThis) {
     await this.broker.call('api.addRoute', {
       route: {
         path: '/api/actor-metadata',
@@ -46,7 +63,7 @@ module.exports = {
       params: {
         actorUri: { type: 'string', optional: true, trim: true, max: 2048 }
       },
-      async handler(ctx) {
+      async handler(this: ActorMetadataApiServiceThis, ctx: ActorMetadataApiContext) {
         const requester = normalizeHttpsUri(ctx.meta.webId);
         if (!requester || requester === 'anon') {
           throw new MoleculerError('Authentication required', 401, 'UNAUTHORIZED');
@@ -79,7 +96,7 @@ module.exports = {
         actorUri: { type: 'string', optional: true, trim: true, max: 2048 },
         href: { type: 'string', trim: true, max: 2048 }
       },
-      async handler(ctx) {
+      async handler(this: ActorMetadataApiServiceThis, ctx: ActorMetadataApiContext) {
         const requester = normalizeHttpsUri(ctx.meta.webId);
         if (!requester || requester === 'anon') {
           throw new MoleculerError('Authentication required', 401, 'UNAUTHORIZED');
@@ -114,7 +131,7 @@ module.exports = {
   },
 
   methods: {
-    toApiError(error) {
+    toApiError(error: VerificationError | null | undefined) {
       const raw = Number(error?.code);
       const statusCode = Number.isFinite(raw) && raw >= 400 && raw < 600 ? raw : 500;
       const type = typeof error?.type === 'string' ? error.type : 'ACTOR_METADATA_API_ERROR';
@@ -126,3 +143,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default ActorMetadataApiService;

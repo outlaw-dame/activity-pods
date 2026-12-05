@@ -1,4 +1,45 @@
-module.exports = {
+/** An identity binding, as the identitybindings lookups answer. */
+interface IdentityBinding {
+  canonicalAccountId?: string;
+  webId?: string;
+  activityPubActorId?: string;
+  activityPubHandle?: string;
+  atprotoDid?: string;
+  atprotoHandle?: string;
+  atprotoSource?: string;
+  atprotoManaged?: unknown;
+  atprotoPdsUrl?: string;
+  atSigningKeyRef?: string;
+  atRotationKeyRef?: string;
+  status?: string;
+  repoInitialized?: unknown;
+  repoRootCid?: string;
+  repoRev?: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+/** The fields of a lookup error that lookupBinding reads. */
+interface LookupError {
+  code?: unknown;
+  type?: string;
+}
+/** The parts of a Moleculer Context the actions and lookupBinding use. */
+interface ProjectionContext {
+  params: { canonicalAccountId: string; atprotoDid: string; atprotoHandle: string };
+  call: (action: string, params: Record<string, unknown>) => Promise<unknown>;
+}
+/** The parts of the service the actions and normalize use. */
+interface ProjectionServiceThis {
+  lookupBinding: (
+    ctx: ProjectionContext,
+    actionName: string,
+    params: Record<string, unknown>
+  ) => Promise<IdentityBinding | null>;
+  normalize: (binding: IdentityBinding | null) => unknown;
+  normalizeStatus: (status: string | undefined) => string;
+}
+
+export const InternalIdentityProjectionService = {
   name: 'internal-identity-projection',
 
   dependencies: ['identitybindings'],
@@ -8,7 +49,7 @@ module.exports = {
       params: {
         canonicalAccountId: 'string|min:1'
       },
-      async handler(ctx) {
+      async handler(this: ProjectionServiceThis, ctx: ProjectionContext) {
         const binding = await this.lookupBinding(
           ctx,
           'identitybindings.getByCanonicalAccountId',
@@ -25,7 +66,7 @@ module.exports = {
       params: {
         atprotoDid: 'string|min:1'
       },
-      async handler(ctx) {
+      async handler(this: ProjectionServiceThis, ctx: ProjectionContext) {
         const binding = await this.lookupBinding(ctx, 'identitybindings.getByDid', {
           atprotoDid: String(ctx.params.atprotoDid).trim()
         });
@@ -38,7 +79,7 @@ module.exports = {
       params: {
         atprotoHandle: 'string|min:1'
       },
-      async handler(ctx) {
+      async handler(this: ProjectionServiceThis, ctx: ProjectionContext) {
         const binding = await this.lookupBinding(ctx, 'identitybindings.getByHandle', {
           atprotoHandle: String(ctx.params.atprotoHandle).trim().toLowerCase()
         });
@@ -49,17 +90,17 @@ module.exports = {
   },
 
   methods: {
-    async lookupBinding(ctx, actionName, params) {
+    async lookupBinding(ctx: ProjectionContext, actionName: string, params: Record<string, unknown>) {
       try {
         return await ctx.call(actionName, params);
       } catch (error) {
-        if (error && Number(error.code) === 404) {
+        if (error && Number((error as LookupError).code) === 404) {
           return null;
         }
-        if (error && error.code !== undefined && error.code !== null) {
+        if (error && (error as LookupError).code !== undefined && (error as LookupError).code !== null) {
           throw error;
         }
-        if (error && ['NOT_FOUND', 'IDENTITY_BINDING_NOT_FOUND'].includes(error.type)) {
+        if (error && ['NOT_FOUND', 'IDENTITY_BINDING_NOT_FOUND'].includes((error as LookupError).type as string)) {
           return null;
         }
 
@@ -67,7 +108,7 @@ module.exports = {
       }
     },
 
-    normalize(binding) {
+    normalize(this: ProjectionServiceThis, binding: IdentityBinding | null) {
       if (!binding) return null;
 
       return {
@@ -98,7 +139,7 @@ module.exports = {
       };
     },
 
-    normalizeStatus(status) {
+    normalizeStatus(status: string | undefined) {
       if (status === 'active') return 'active';
       if (status === 'suspended') return 'disabled';
       if (status === 'deactivated') return 'disabled';
@@ -106,3 +147,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default InternalIdentityProjectionService;

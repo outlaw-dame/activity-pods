@@ -1,15 +1,40 @@
-'use strict';
+import crypto from 'crypto';
+import moleculerWeb from 'moleculer-web';
 
-const crypto = require('crypto');
-const { Errors: WebErrors } = require('moleculer-web');
+/**
+ * moleculer-web's errors, as the route hook uses them. Its declarations give UnAuthorizedError two parameters;
+ * the hook passes a third, which the constructor ignores.
+ */
+interface WebErrorsUsed {
+  UnAuthorizedError: new (type: string, data: unknown, message: string) => Error;
+  ERR_INVALID_TOKEN: string;
+}
+/** The parts of a Moleculer Context the route hook and the actions use. */
+interface ModerationCaseApiContext {
+  params: Record<string, unknown> & { id?: unknown };
+  meta: { $responseHeaders?: Record<string, string> };
+  call: (action: string, params: Record<string, unknown>) => Promise<unknown>;
+}
+/** The parts of the HTTP request the route hook reads. */
+interface ModerationCaseApiRequest {
+  headers: { authorization?: string; Authorization?: string };
+}
+/** The parts of the service started() uses. */
+interface ModerationCaseApiServiceThis {
+  settings: { auth: { bearerToken: string }; routePath: string };
+  broker: { call: (action: string, params: Record<string, unknown>) => Promise<unknown> };
+  logger: { info: (message: string) => void; warn: (message: string) => void };
+}
 
-function parseBearerToken(authHeader) {
+const { Errors: WebErrors } = moleculerWeb as unknown as { Errors: WebErrorsUsed };
+
+function parseBearerToken(authHeader: unknown) {
   if (!authHeader || typeof authHeader !== 'string') return null;
   const match = /^Bearer\s+(\S+)$/i.exec(authHeader.trim());
   return match ? match[1] : null;
 }
 
-function safeTokenEquals(expected, provided) {
+function safeTokenEquals(expected: unknown, provided: unknown) {
   if (!expected || !provided) return false;
   const exp = Buffer.from(String(expected), 'utf8');
   const got = Buffer.from(String(provided), 'utf8');
@@ -21,7 +46,7 @@ function safeTokenEquals(expected, provided) {
   return crypto.timingSafeEqual(expPadded, gotPadded) && exp.length === got.length;
 }
 
-module.exports = {
+export const InternalModerationCaseApiService = {
   name: 'internal-moderation-case-api',
 
   dependencies: ['api', 'user-settings-api'],
@@ -33,7 +58,7 @@ module.exports = {
     routePath: '/api/internal/moderation'
   },
 
-  async started() {
+  async started(this: ModerationCaseApiServiceThis) {
     const bearerToken = this.settings.auth.bearerToken;
 
     if (!bearerToken) {
@@ -49,7 +74,7 @@ module.exports = {
         authorization: false,
         authentication: false,
         bodyParsers: { json: { strict: false, limit: '256kb' } },
-        onBeforeCall: (ctx, route, req) => {
+        onBeforeCall: (ctx: ModerationCaseApiContext, route: unknown, req: ModerationCaseApiRequest) => {
           const authHeader = (req.headers.authorization || req.headers.Authorization || '').trim();
           const token = parseBearerToken(authHeader);
           if (!safeTokenEquals(bearerToken, token)) {
@@ -81,19 +106,19 @@ module.exports = {
   },
 
   actions: {
-    async ingestCase(ctx) {
+    async ingestCase(ctx: ModerationCaseApiContext) {
       return ctx.call('user-settings-api.ingestModerationCaseInternal', ctx.params);
     },
 
-    async listCases(ctx) {
+    async listCases(ctx: ModerationCaseApiContext) {
       return ctx.call('user-settings-api.listModerationCasesInternal', { query: ctx.params || {} });
     },
 
-    async getCase(ctx) {
+    async getCase(ctx: ModerationCaseApiContext) {
       return ctx.call('user-settings-api.getModerationCaseInternal', ctx.params);
     },
 
-    async patchCase(ctx) {
+    async patchCase(ctx: ModerationCaseApiContext) {
       const patch = { ...(ctx.params || {}) };
       delete patch.id;
       return ctx.call('user-settings-api.patchModerationCaseInternal', {
@@ -102,20 +127,23 @@ module.exports = {
       });
     },
 
-    async findCaseByDedupe(ctx) {
+    async findCaseByDedupe(ctx: ModerationCaseApiContext) {
       return ctx.call('user-settings-api.findModerationCaseByDedupeInternal', ctx.params);
     },
 
-    async prepareAtprotoForwarding(ctx) {
+    async prepareAtprotoForwarding(ctx: ModerationCaseApiContext) {
       return ctx.call('user-settings-api.prepareModerationCaseAtprotoForwardingInternal', ctx.params);
     },
 
-    async ingestProviderInboxEvent(ctx) {
+    async ingestProviderInboxEvent(ctx: ModerationCaseApiContext) {
       return ctx.call('user-settings-api.ingestProviderInboxEventInternal', ctx.params);
     },
 
-    async listProviderInboxEvents(ctx) {
+    async listProviderInboxEvents(ctx: ModerationCaseApiContext) {
       return ctx.call('user-settings-api.listProviderInboxEventsInternal', ctx.params || {});
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default InternalModerationCaseApiService;

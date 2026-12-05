@@ -1,10 +1,35 @@
-const dataModel = require('@rdfjs/data-model').default || require('@rdfjs/data-model');
-const namedNode = value => dataModel.namedNode(value);
-const triple = (subject, predicate, object) =>
-  dataModel.triple ? dataModel.triple(subject, predicate, object) : dataModel.quad(subject, predicate, object);
-const { SingleResourceContainerMixin, arrayOf, delay } = require('@semapps/ldp');
+import { createRequire } from 'node:module';
+import { SingleResourceContainerMixin, arrayOf, delay } from '@semapps/ldp';
 
-module.exports = {
+/** The parts of the @rdfjs/data-model factory the actions and the hook use. */
+interface RdfDataModel {
+  namedNode: (value: string) => unknown;
+  triple?: (subject: unknown, predicate: unknown, object: unknown) => unknown;
+  quad: (subject: unknown, predicate: unknown, object: unknown) => unknown;
+}
+/** The parts of a Moleculer Context the actions and the hook use. */
+interface DataRegistryContext {
+  params: { podOwner: string; dataRegistrationUri: string; webId: string };
+  call: (action: string, params?: Record<string, unknown>) => Promise<unknown>;
+}
+/** The parts of the service the actions use. */
+interface DataRegistryServiceThis {
+  actions: {
+    waitForResourceCreation: (params: { webId: string }, opts: { parentCtx: DataRegistryContext }) => Promise<string>;
+    patch: (params: Record<string, unknown>, opts: { parentCtx: DataRegistryContext }) => Promise<unknown>;
+    get: (params: { webId: string }, opts: { parentCtx: DataRegistryContext }) => Promise<Record<string, unknown>>;
+  };
+}
+
+// @rdfjs/data-model is read with require(), as before: under Jest, an .mts file's default import of an ES module
+// package gets the whole module instead of its default export.
+const require = createRequire(import.meta.url);
+const dataModel = (require('@rdfjs/data-model').default || require('@rdfjs/data-model')) as RdfDataModel;
+const namedNode = (value: string) => dataModel.namedNode(value);
+const triple = (subject: unknown, predicate: unknown, object: unknown) =>
+  dataModel.triple ? dataModel.triple(subject, predicate, object) : dataModel.quad(subject, predicate, object);
+
+export const DataRegistryService = {
   name: 'data-registry',
   mixins: [SingleResourceContainerMixin],
   settings: {
@@ -13,7 +38,7 @@ module.exports = {
   },
   dependencies: ['registry-set'],
   actions: {
-    async add(ctx) {
+    async add(this: DataRegistryServiceThis, ctx: DataRegistryContext) {
       const { podOwner, dataRegistrationUri } = ctx.params;
 
       const dataRegistryUri = await this.actions.waitForResourceCreation({ webId: podOwner }, { parentCtx: ctx });
@@ -33,7 +58,7 @@ module.exports = {
         { parentCtx: ctx }
       );
     },
-    async remove(ctx) {
+    async remove(this: DataRegistryServiceThis, ctx: DataRegistryContext) {
       const { podOwner, dataRegistrationUri } = ctx.params;
 
       const dataRegistryUri = await this.actions.waitForResourceCreation({ webId: podOwner }, { parentCtx: ctx });
@@ -56,10 +81,10 @@ module.exports = {
     /**
      * Wait until all data registrations have been created for the newly-created user
      */
-    async awaitCreateComplete(ctx) {
+    async awaitCreateComplete(this: DataRegistryServiceThis, ctx: DataRegistryContext) {
       const { webId } = ctx.params;
 
-      const containers = await ctx.call('ldp.registry.list');
+      const containers = (await ctx.call('ldp.registry.list')) as Record<string, { shapeTreeUri?: string }>;
       const numContainersWithShapeTree = Object.values(containers).filter(container => container.shapeTreeUri).length;
 
       let numDataRegistrations;
@@ -78,9 +103,9 @@ module.exports = {
   },
   hooks: {
     after: {
-      async post(ctx, res) {
+      async post(ctx: DataRegistryContext, res: string) {
         // Attach the registry to the registry set
-        const registrySetUri = await ctx.call('registry-set.getResourceUri', { webId: ctx.params.webId });
+        const registrySetUri = (await ctx.call('registry-set.getResourceUri', { webId: ctx.params.webId })) as string;
         await ctx.call('registry-set.patch', {
           resourceUri: registrySetUri,
           triplesToAdd: [
@@ -97,3 +122,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default DataRegistryService;

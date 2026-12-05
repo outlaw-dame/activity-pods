@@ -1,14 +1,51 @@
-const urlJoin = require('url-join');
-const dataModel = require('@rdfjs/data-model').default || require('@rdfjs/data-model');
-const namedNode = value => dataModel.namedNode(value);
-const triple = (subject, predicate, object) =>
-  dataModel.triple ? dataModel.triple(subject, predicate, object) : dataModel.quad(subject, predicate, object);
-const { ControlledContainerMixin } = require('@semapps/ldp');
-const { OBJECT_TYPES, AS_PREFIX } = require('@semapps/activitypub');
-const { MIME_TYPES } = require('@semapps/mime-types');
-const CONFIG = require('../../config/config');
+import { createRequire } from 'node:module';
+import urlJoin from 'url-join';
+import { ControlledContainerMixin } from '@semapps/ldp';
+import { OBJECT_TYPES, AS_PREFIX } from '@semapps/activitypub';
+import { MIME_TYPES } from '@semapps/mime-types';
 
-module.exports = {
+/** The parts of the @rdfjs/data-model factory the event handler uses. */
+interface RdfDataModel {
+  namedNode: (value: string) => unknown;
+  triple?: (subject: unknown, predicate: unknown, object: unknown) => unknown;
+  quad: (subject: unknown, predicate: unknown, object: unknown) => unknown;
+}
+/** A profile resource, as the put hook reads and changes it. */
+type ProfileResource = Record<string, unknown>;
+/** The parts of a Moleculer Context the event handler and the hook use. */
+interface ProfileContext {
+  params: {
+    webId: string;
+    profileData: { name: string; familyName?: string };
+    resource: ProfileResource;
+  };
+  call: (action: string, params: Record<string, unknown>) => Promise<unknown>;
+}
+/** Call options of the service's own actions. */
+interface ActionOpts {
+  parentCtx: ProfileContext;
+  meta?: Record<string, unknown>;
+}
+/** The parts of the service the event handler and the hook use. */
+interface ProfileServiceThis {
+  actions: {
+    getContainerUri: (params: { webId: string }, opts: ActionOpts) => Promise<string>;
+    waitForContainerCreation: (params: { containerUri: string }, opts: ActionOpts) => Promise<unknown>;
+    post: (params: Record<string, unknown>, opts: ActionOpts) => Promise<string>;
+  };
+  logger: { warn: (message: string) => void };
+}
+
+// @rdfjs/data-model is read with require(), as before: under Jest, an .mts file's default import of an ES module
+// package gets the whole module instead of its default export. config/config.js is still CommonJS.
+const require = createRequire(import.meta.url);
+const dataModel = (require('@rdfjs/data-model').default || require('@rdfjs/data-model')) as RdfDataModel;
+const namedNode = (value: string) => dataModel.namedNode(value);
+const triple = (subject: unknown, predicate: unknown, object: unknown) =>
+  dataModel.triple ? dataModel.triple(subject, predicate, object) : dataModel.quad(subject, predicate, object);
+const CONFIG = require('../../config/config.js') as { SHAPE_REPOSITORY_URL: string };
+
+export const ProfileService = {
   name: 'profiles.profile',
   mixins: [ControlledContainerMixin],
   settings: {
@@ -22,7 +59,7 @@ module.exports = {
   },
   dependencies: ['activitypub', 'webacl'],
   events: {
-    async 'auth.registered'(ctx) {
+    async 'auth.registered'(this: ProfileServiceThis, ctx: ProfileContext) {
       const { webId, profileData } = ctx.params;
       const containerUri = await this.actions.getContainerUri({ webId }, { parentCtx: ctx });
 
@@ -59,10 +96,10 @@ module.exports = {
 
       // TODO put this on the contacts app
       // Create a WebACL group for the user's contact
-      const { groupUri: contactsGroupUri } = await ctx.call('webacl.group.create', {
+      const { groupUri: contactsGroupUri } = (await ctx.call('webacl.group.create', {
         groupSlug: new URL(webId).pathname + '/contacts',
         webId
-      });
+      })) as { groupUri: string };
 
       // Authorize this group to view the user's profile
       await ctx.call('webacl.resource.addRights', {
@@ -79,13 +116,13 @@ module.exports = {
   },
   hooks: {
     before: {
-      async put(ctx) {
+      async put(this: ProfileServiceThis, ctx: ProfileContext) {
         // Update vcard:hasGeo if vcard:hasAddress is set
         if (ctx.params.resource['vcard:hasAddress']) {
-          const location = await ctx.call('profiles.location.get', {
+          const location = (await ctx.call('profiles.location.get', {
             resourceUri: ctx.params.resource['vcard:hasAddress'],
             webId: ctx.params.webId
-          });
+          })) as { 'vcard:hasAddress'?: { 'vcard:hasGeo'?: unknown } } | null | undefined;
           if (location && location['vcard:hasAddress'] && location['vcard:hasAddress']['vcard:hasGeo']) {
             ctx.params.resource['vcard:hasGeo'] = location['vcard:hasAddress']['vcard:hasGeo'];
           } else {
@@ -137,3 +174,6 @@ module.exports = {
     //   }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default ProfileService;

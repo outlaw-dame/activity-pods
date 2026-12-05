@@ -1,9 +1,23 @@
-const urlJoin = require('url-join');
-const { ControlledContainerMixin, arrayOf } = require('@semapps/ldp');
-const { ACTIVITY_TYPES, OBJECT_TYPES, ActivitiesHandlerMixin } = require('@semapps/activitypub');
-const CONFIG = require('../../config/config');
+import { createRequire } from 'node:module';
+import urlJoin from 'url-join';
+import { ControlledContainerMixin, arrayOf } from '@semapps/ldp';
+import { ACTIVITY_TYPES, OBJECT_TYPES, ActivitiesHandlerMixin } from '@semapps/activitypub';
 
-module.exports = {
+// config/config.js is still CommonJS.
+const require = createRequire(import.meta.url);
+const CONFIG = require('../../config/config.js') as { SHAPE_REPOSITORY_URL: string };
+
+/** The parts of a Moleculer Context the activity handlers use. */
+interface MessageContext {
+  call: (action: string, params: Record<string, unknown>) => Promise<unknown>;
+}
+/** The parts of a Create activity of a Note the handlers read. */
+interface NoteActivity {
+  to?: unknown;
+  object: { id?: string };
+}
+
+export const ContactsMessageService = {
   name: 'contacts.message',
   mixins: [ControlledContainerMixin, ActivitiesHandlerMixin],
   settings: {
@@ -21,9 +35,9 @@ module.exports = {
           type: OBJECT_TYPES.NOTE
         }
       },
-      async onEmit(ctx, activity, emitterUri) {
+      async onEmit(ctx: MessageContext, activity: NoteActivity, emitterUri: string) {
         // Ensure the recipients are in the contacts WebACL group of the emitter so they can see his profile (and respond him)
-        for (let targetUri of arrayOf(activity.to)) {
+        for (const targetUri of arrayOf(activity.to)) {
           await ctx.call('webacl.group.addMember', {
             groupSlug: new URL(emitterUri).pathname + '/contacts',
             memberUri: targetUri,
@@ -31,7 +45,7 @@ module.exports = {
           });
         }
       },
-      async onReceive(ctx, activity, recipientUri) {
+      async onReceive(ctx: MessageContext, activity: NoteActivity, recipientUri: string) {
         // For now, only send notification for direct messages (not sent through followers list, nor CCed)
         // Otherwise we may get dozens of messages from Mastodon actors, which should be read on Mastopod feed
         if (arrayOf(activity.to).includes(recipientUri)) {
@@ -61,3 +75,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default ContactsMessageService;

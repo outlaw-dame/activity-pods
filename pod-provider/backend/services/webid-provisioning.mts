@@ -1,7 +1,15 @@
-const urlJoin = require('url-join');
-const { MoleculerError } = require('moleculer').Errors;
+import urlJoin from 'url-join';
+import moleculer from 'moleculer';
 
-module.exports = {
+const { MoleculerError } = moleculer.Errors;
+
+/** The parts of a Moleculer Context the action uses. */
+interface WebIdProvisioningContext {
+  params: { canonicalAccountId: string; username: string; profile?: Record<string, unknown> };
+  call: (action: string, params: Record<string, unknown>) => Promise<unknown>;
+}
+
+export const WebIdProvisioningService = {
   name: 'webid-provisioning',
   dependencies: ['auth', 'solid-storage'],
   actions: {
@@ -11,10 +19,13 @@ module.exports = {
         username: 'string|min:1',
         profile: { type: 'object', optional: true }
       },
-      async handler(ctx) {
+      async handler(ctx: WebIdProvisioningContext) {
         const { canonicalAccountId, username } = ctx.params;
 
-        const account = await ctx.call('auth.account.findByUsername', { username });
+        const account = (await ctx.call('auth.account.findByUsername', { username })) as
+          | { webId?: string }
+          | null
+          | undefined;
         if (!account?.webId) {
           throw new MoleculerError('Account not found during WebID provisioning', 404, 'ACCOUNT_NOT_FOUND');
         }
@@ -42,3 +53,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default WebIdProvisioningService;

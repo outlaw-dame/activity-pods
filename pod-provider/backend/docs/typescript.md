@@ -22,6 +22,12 @@ runs in production is the code in the repository.
   refused by the compiler (`erasableSyntaxOnly`). Use union types and plain objects.
 - **No `__dirname`, `__filename` or `require`** in an ES module. Use
   `import.meta.dirname`, `import.meta.filename`, or `createRequire(import.meta.url)`.
+- **Default exports of ES module packages:** Jest's transformer turns both the package
+  and the `.mts` file into CommonJS, and there a default import
+  (`import dataModel from '@rdfjs/data-model'`) gets the whole module instead of its
+  default export. Read such a package with `createRequire` and take `.default`, as
+  `services/sai/registry-set.mts` does. Named imports (`@semapps/*`) and default
+  imports of CommonJS packages (`moleculer`, `url-join`) are not affected.
 - **Callers:** change each `require('./name')` to `require('./name.mts')`; Node does
   not add the extension for TypeScript files.
 - **Syntax checks:** `node --check name.mts` exits 0 without parsing the file, so it

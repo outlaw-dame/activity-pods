@@ -3,7 +3,7 @@ const { MoleculerError } = require('moleculer').Errors;
 const { SignJWT, importJWK, jwtVerify } = require('jose');
 const { nowEpochSec, parseIntWithBounds, parseBoolean } = require('../../utils/oauth-security.mts');
 const CONFIG = require('../../config/config');
-const pgEpoch = require('../../utils/oauth-pg-epoch-policy');
+const pgEpoch = require('../../utils/oauth-pg-epoch-policy.mts');
 
 const baseUrl = process.env.SEMAPPS_HOME_URL || CONFIG.BASE_URL || '';
 const CONSENT_GRANT=/^[A-Za-z0-9_-]{32}$/u;

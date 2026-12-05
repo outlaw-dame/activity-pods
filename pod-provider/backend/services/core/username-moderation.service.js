@@ -13,7 +13,7 @@
  * Security:
  *   - RFC 9457 Problem Details for all HTTP error responses
  *   - Redis sliding-window rate limiting (via rate-limiter service)
- *   - Input sanitization at the boundary (sanitize.js)
+ *   - Input sanitization at the boundary (sanitize.mts)
  *   - Privacy-minimized audit log (log-privacy.mts) — no raw PII in logs
  *   - Enumeration resistance: all block/review reasons are mapped to generic codes
  *   - Retry-After header on 429 responses
@@ -24,7 +24,7 @@
 
 const { MoleculerClientError } = require('moleculer').Errors;
 const { checkUsername, POLICY_VERSION } = require('../../utils/username-checker');
-const { sanitizeUsername, sanitizeIp } = require('../../utils/sanitize');
+const { sanitizeUsername, sanitizeIp } = require('../../utils/sanitize.mts');
 const { generateSuggestions } = require('../../utils/username-suggestions');
 const { hashForLog } = require('../../utils/log-privacy.mts');
 

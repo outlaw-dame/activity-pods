@@ -7,8 +7,8 @@ const {createDisposableInitialOwnerEpochIssuer,SCOPE}=
 const {createDisposableInitialConsentCoordinator}=
   require('../candidates/oauth-initial-owner-consent-coordinator.cjs');
 const {KEY_PREFIX,sessionKey,digest,UPSERT_CONSENT_IF_SESSION_LIVE}=
-  require('../utils/oauth-browser-session-policy');
-const {consentKey}=require('../utils/oauth-refresh-atomic-policy');
+  require('../utils/oauth-browser-session-policy.mts');
+const {consentKey}=require('../utils/oauth-refresh-atomic-policy.mts');
 
 const FLAGS=['NODE_ENV','PAPER_ACCOUNTS_DISPOSABLE',
   'PAPER_JOURNAL_BOUND_SAI_DISPOSABLE','PAPER_OAUTH_PG_EPOCH_DISPOSABLE',

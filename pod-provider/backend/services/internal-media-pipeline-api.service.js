@@ -11,8 +11,8 @@ const {
   BINDING_PROPERTY,
   readBindingSecret,
   signDeliveryBinding
-} = require('../utils/media-delivery-binding');
-const { isPrivateMediaUrl } = require('../utils/media-signing');
+} = require('../utils/media-delivery-binding.mts');
+const { isPrivateMediaUrl } = require('../utils/media-signing.mts');
 const { inferMimeFromUrl } = require('../utils/media-attachments');
 
 const JSON_LD = 'application/ld+json';
@@ -576,7 +576,7 @@ module.exports = {
         }
         // The pod redirects readers to this URL only while this pod-signed
         // binding matches it: the file's own properties are writable by its
-        // owner through LDP (utils/media-delivery-binding.js).
+        // owner through LDP (utils/media-delivery-binding.mts).
         for (const key of BINDING_KEYS) delete next[key];
         const binding = signDeliveryBinding(existing?.id || existing?.['@id'], preferredUrl, readBindingSecret());
         if (binding) next[BINDING_PROPERTY] = binding;

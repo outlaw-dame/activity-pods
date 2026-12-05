@@ -8,7 +8,7 @@ const {
   isActorType,
   normalizeRecursionLimit,
   resolveFollowDeliveryTarget
-} = require('../utils/followable');
+} = require('../utils/followable.mts');
 
 const normalizeIri = value => {
   if (typeof value !== 'string') return null;

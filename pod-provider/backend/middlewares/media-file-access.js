@@ -22,7 +22,7 @@
  *    promotion or takedown reaches shared caches within minutes.
  *
  * Steps 2 and 3 only use a delivery URL the pipeline reported for this very
- * file (pod-signed binding, utils/media-delivery-binding.js) on one of the
+ * file (pod-signed binding, utils/media-delivery-binding.mts) on one of the
  * configured media origins. The file's `url` is writable by its owner, so an
  * unverified one is never redirected to or signed; the file is served as is.
  *
@@ -40,14 +40,14 @@ const {
   readBindingSecret,
   readMediaOrigins,
   verifyDeliveryBinding
-} = require('../utils/media-delivery-binding');
+} = require('../utils/media-delivery-binding.mts');
 const {
   alignedExpiry,
   hasUsableSecret,
   isPrivateMediaUrl,
   signPrivateMediaUrl,
   verifyFileCapability
-} = require('../utils/media-signing');
+} = require('../utils/media-signing.mts');
 
 const SEMAPPS_FILE_TYPE = 'http://semapps.org/ns/core#File';
 const FILE_TYPE_NAMES = new Set(['semapps:File', SEMAPPS_FILE_TYPE]);

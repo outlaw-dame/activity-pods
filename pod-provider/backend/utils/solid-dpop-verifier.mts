@@ -1,20 +1,45 @@
-'use strict';
-
-const crypto = require('node:crypto');
-const {
-  decodeProtectedHeader, importJWK, jwtVerify, calculateJwkThumbprint
-} = require('jose');
+import crypto from 'node:crypto';
+import { decodeProtectedHeader, importJWK, jwtVerify, calculateJwkThumbprint } from 'jose';
+import type { JWK, JWTPayload, ProtectedHeaderParameters } from 'jose';
 
 const JTI = /^[\x21-\x7e]{16,256}$/u;
 const JKT = /^[A-Za-z0-9_-]{43}$/u;
 
-function deny() {
-  const e = new Error('Invalid or replayed DPoP proof');
-  e.code = 'SOLID_DPOP_INVALID';
-  throw e;
+export interface SolidDpopRequest {
+  proof?: unknown;
+  idToken?: unknown;
+  verifiedToken?: unknown;
+  method?: unknown;
+  targetUrl?: unknown;
+  reserveReplay?: unknown;
+  now?: () => number;
+  expectedIssuer?: unknown;
+  expectedNonce?: unknown;
 }
 
-function publicKey(header) {
+export interface SolidDpopResult {
+  readonly webId: string;
+  readonly appUri: string;
+  readonly keyThumbprint: string;
+}
+
+interface VerifiedSolidToken {
+  iss?: unknown;
+  webid: string;
+  azp: string;
+  aud: unknown[];
+  cnf: { jkt: string };
+  iat?: unknown;
+  exp: number;
+}
+
+type ReserveReplay = (key: string, ttlSeconds: number) => Promise<unknown>;
+
+function deny(): never {
+  throw Object.assign(new Error('Invalid or replayed DPoP proof'), { code: 'SOLID_DPOP_INVALID' });
+}
+
+function publicKey(header: ProtectedHeaderParameters | undefined): JWK {
   if (header?.typ !== 'dpop+jwt' || header?.alg !== 'ES256') deny();
   const jwk = header.jwk;
   // Keep the supported DPoP key profile intentionally narrow until client
@@ -25,15 +50,15 @@ function publicKey(header) {
       ['d', 'p', 'q', 'dp', 'dq', 'qi', 'k', 'oth'].some(k => k in jwk)) deny();
   return jwk;
 }
-function expectedTarget(method, targetUrl) {
-  if (!['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'].includes(method)) deny();
-  let u;
-  try { u = new URL(targetUrl); } catch { deny(); }
+function expectedTarget(method: unknown, targetUrl: unknown): string {
+  if (!['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'].includes(method as string)) deny();
+  let u: URL;
+  try { u = new URL(targetUrl as string); } catch { deny(); }
   if (u.protocol !== 'https:' || u.username || u.password || !u.hostname ||
-      !u.pathname || u.href !== targetUrl || targetUrl.length > 4096) deny();
+      !u.pathname || u.href !== targetUrl || (targetUrl as string).length > 4096) deny();
   return u.origin + u.pathname;
 }
-function sha256base64(value) {
+function sha256base64(value: string): string {
   return crypto.createHash('sha256').update(value, 'ascii').digest('base64url');
 }
 
@@ -44,10 +69,10 @@ function sha256base64(value) {
  * A process-local Set is not sufficient when Moleculer has multiple workers.
  * The token payload must already have passed issuer signature verification.
  */
-async function verifySolidDpop({
-  proof, idToken, verifiedToken, method, targetUrl,
+export async function verifySolidDpop({
+  proof, idToken, verifiedToken: token, method, targetUrl,
   reserveReplay, now = Date.now, expectedIssuer, expectedNonce = null
-} = {}) {
+}: SolidDpopRequest = {}): Promise<SolidDpopResult> {
   if (typeof proof !== 'string' || proof.length < 50 || proof.length > 8192 ||
       typeof idToken !== 'string' || !idToken || idToken.length > 8192 ||
       typeof reserveReplay !== 'function' ||
@@ -55,6 +80,8 @@ async function verifySolidDpop({
 
   const htu = expectedTarget(method, targetUrl);
   const time = Math.floor(now() / 1000);
+  // The token has passed the issuer's signature check; its claims are checked here.
+  const verifiedToken = token as VerifiedSolidToken | null | undefined;
   if (!verifiedToken || verifiedToken.iss !== expectedIssuer ||
       typeof verifiedToken.webid !== 'string' ||
       typeof verifiedToken.azp !== 'string' ||
@@ -66,7 +93,8 @@ async function verifySolidDpop({
       !Number.isInteger(verifiedToken.exp) ||
       verifiedToken.exp <= time) deny();
 
-  let header, verified;
+  let header: ProtectedHeaderParameters | undefined;
+  let verified: { payload: JWTPayload } | undefined;
   try {
     header = decodeProtectedHeader(proof);
     const jwk = publicKey(header);
@@ -77,26 +105,26 @@ async function verifySolidDpop({
   } catch {
     deny();
   }
-  const claims = verified.payload;
+  const claims = (verified as { payload: JWTPayload }).payload as JWTPayload & Record<string, unknown>;
   const target = claims?.htu;
-  let actual;
+  let actual: string | undefined;
   try {
-    const u = new URL(target);
+    const u = new URL(target as string);
     actual = u.origin + u.pathname;
     if (u.href !== target || u.search || u.hash) deny();
   } catch { deny(); }
 
   if (actual !== htu || claims.htm !== method ||
       !Number.isSafeInteger(claims.iat) ||
-      claims.iat < time - 120 || claims.iat > time + 5 ||
+      (claims.iat as number) < time - 120 || (claims.iat as number) > time + 5 ||
       typeof claims.jti !== 'string' || !JTI.test(claims.jti) ||
       claims.ath !== sha256base64(idToken) ||
       (expectedNonce !== null && claims.nonce !== expectedNonce)) {
     deny();
   }
 
-  let thumbprint;
-  try { thumbprint = await calculateJwkThumbprint(header.jwk); }
+  let thumbprint: string | undefined;
+  try { thumbprint = await calculateJwkThumbprint((header as ProtectedHeaderParameters).jwk as JWK); }
   catch { deny(); }
   if (thumbprint !== verifiedToken.cnf.jkt) deny();
 
@@ -107,7 +135,7 @@ async function verifySolidDpop({
     .update(JSON.stringify([thumbprint, claims.jti, claims.htm, htu]))
     .digest('hex');
   try {
-    const reserved = await reserveReplay(replayKey, 130);
+    const reserved = await (reserveReplay as ReserveReplay)(replayKey, 130);
     if (reserved !== true) deny();
   } catch { deny(); }
   return Object.freeze({
@@ -115,4 +143,3 @@ async function verifySolidDpop({
     keyThumbprint: thumbprint
   });
 }
-module.exports = { verifySolidDpop };

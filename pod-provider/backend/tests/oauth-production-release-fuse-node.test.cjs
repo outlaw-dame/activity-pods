@@ -7,7 +7,7 @@ const test = require('node:test');
 process.env.SEMAPPS_AVAILABLE_LOCALES ||= 'en';
 process.env.SEMAPPS_AUTH_RESERVED_USER_NAMES ||= 'admin,root';
 
-const pgEpoch = require('../utils/oauth-pg-epoch-policy');
+const pgEpoch = require('../utils/oauth-pg-epoch-policy.mts');
 const oauthToken = require('../services/oauth/oauth-token.service');
 const oauthAuthorization = require('../services/oauth/oauth-authorization.service');
 const oauthConsent = require('../services/oauth/oauth-consent.service');

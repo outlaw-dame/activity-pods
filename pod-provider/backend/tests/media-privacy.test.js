@@ -23,9 +23,9 @@ jest.mock('@semapps/ldp', () => ({
 
 const MediaAudienceMiddleware = require('../middlewares/media-audience');
 const MediaFileAccessMiddleware = require('../middlewares/media-file-access');
-const signing = require('../utils/media-signing');
+const signing = require('../utils/media-signing.mts');
 const { readMediaPrivacySettings } = require('../utils/media-privacy-settings.mts');
-const { signDeliveryBinding, verifyDeliveryBinding, bindingOf } = require('../utils/media-delivery-binding');
+const { signDeliveryBinding, verifyDeliveryBinding, bindingOf } = require('../utils/media-delivery-binding.mts');
 
 const BASE = 'https://pod.example/';
 const ALICE = 'https://pod.example/alice';

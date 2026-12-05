@@ -24,7 +24,7 @@ Every Fuseki conditional write and owner-scoped read simultaneously checks the p
 - `mutateQuery`: one TDB2 `DELETE/INSERT WHERE` update compares expected epoch, validates persisted Group ownership and active account, changes one deterministic member subject and increments the epoch. Each invocation writes a fresh random receipt to prevent a losing concurrent request from claiming success based on another request's identical desired state.
 - `readMutationQuery`: confirms committed epoch, member role/status and **exact receipt**, not merely a matching postcondition.
 - `listQuery`: active-only members, owner-authorized, keyset cursor, `LIMIT pageSize+1`, no `OFFSET` or provider-wide account scan. Revisions are returned for each row to detect in-query ambiguity.
-- `collective-membership-cursor.js` (merged in PR #118) separately rejects cross-page revision changes, overlapping/unsorted actor keys and missing terminal cursors. It does not authenticate source pages.
+- `collective-membership-cursor.mts` (merged in PR #118) separately rejects cross-page revision changes, overlapping/unsorted actor keys and missing terminal cursors. It does not authenticate source pages.
 - All writes remain provider-authoritative and never create a per-Group Pod.
 
 ## Evidence and performance limitations

@@ -1,7 +1,7 @@
 'use strict';
 const fs = require('node:fs');
 const path = require('node:path');
-const { mustPreserveFailedSignup } = require('../utils/account-signup-rollback-policy');
+const { mustPreserveFailedSignup } = require('../utils/account-signup-rollback-policy.mts');
 
 const signupSource = () => fs.readFileSync(
   path.join(__dirname, '../services/core/auth.js'), 'utf8'

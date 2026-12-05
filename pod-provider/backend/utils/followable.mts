@@ -1,24 +1,40 @@
-'use strict';
-
-const FOLLOWABLE_ERRORS = Object.freeze({
+export const FOLLOWABLE_ERRORS = Object.freeze({
   OBJECT_HAS_UNKNOWN_FOLLOWERS_COLLECTION: 'OBJECT_HAS_UNKNOWN_FOLLOWERS_COLLECTION',
   MAX_RECURSION_LIMIT: 'MAX_RECURSION_LIMIT',
   TARGET_NOT_RESOLVABLE: 'TARGET_NOT_RESOLVABLE'
 });
 
-const ACTOR_TYPES = new Set(['Person', 'Group', 'Organization', 'Application', 'Service']);
+const ACTOR_TYPES: ReadonlySet<string> = new Set(['Person', 'Group', 'Organization', 'Application', 'Service']);
 const DEFAULT_RECURSION_LIMIT = 1;
 const MAX_RECURSION_LIMIT = 1;
 
-const isObject = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+type JsonRecord = Record<string, unknown>;
 
-const normalizeIri = value => {
+export type FollowableErrorCode = (typeof FOLLOWABLE_ERRORS)[keyof typeof FOLLOWABLE_ERRORS];
+
+export interface FollowDeliveryTarget {
+  inboxUri: string;
+  recipientUri: string;
+  recursionDepthUsed: number;
+  objectId: string | null;
+  followersUri: string | null;
+}
+
+export interface FollowResolutionOptions {
+  recursionLimit?: unknown;
+  requireFollowersCollection?: unknown;
+}
+
+const isObject = (value: unknown): value is JsonRecord =>
+  Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+
+const normalizeIri = (value: unknown): string | null => {
   if (typeof value !== 'string') return null;
   const trimmed = value.trim();
   return trimmed.length > 0 ? trimmed : null;
 };
 
-const firstIri = value => {
+export const firstIri = (value: unknown): string | null => {
   if (typeof value === 'string') return normalizeIri(value);
   if (Array.isArray(value)) {
     for (const item of value) {
@@ -33,12 +49,7 @@ const firstIri = value => {
   return null;
 };
 
-const hasFollowersCollection = object => {
-  if (!isObject(object)) return false;
-  return Boolean(firstIri(object.followers));
-};
-
-const getObjectType = object => {
+export const getObjectType = (object: unknown): string | null => {
   if (!isObject(object)) return null;
   const type = object.type || object['@type'];
   if (typeof type === 'string') return type;
@@ -52,49 +63,44 @@ const getObjectType = object => {
   return null;
 };
 
-const isActorType = value => typeof value === 'string' && ACTOR_TYPES.has(value.trim());
+export const isActorType = (value: unknown): boolean => typeof value === 'string' && ACTOR_TYPES.has(value.trim());
 
-const normalizeRecursionLimit = value => {
+export const normalizeRecursionLimit = (value: unknown): number => {
   if (!Number.isInteger(value)) return DEFAULT_RECURSION_LIMIT;
-  if (value < 0) return 0;
-  return Math.min(value, MAX_RECURSION_LIMIT);
+  if ((value as number) < 0) return 0;
+  return Math.min(value as number, MAX_RECURSION_LIMIT);
 };
 
-const findInboxOnObject = object => {
+const findInboxOnObject = (object: unknown): string | null => {
   if (!isObject(object)) return null;
   return firstIri(object.inbox) || null;
 };
 
-const resolveAttributedToRef = object => {
+const resolveAttributedToRef = (object: unknown): string | null => {
   if (!isObject(object)) return null;
   return firstIri(object.attributedTo);
 };
 
 /**
  * Resolve follow delivery target from a potentially followable object.
- *
- * @param {object} objectToFollow
- * @param {(uri: string) => Promise<object | null>} dereferenceByUri
- * @param {{ recursionLimit?: number, requireFollowersCollection?: boolean }} options
- * @returns {Promise<{ inboxUri: string, recipientUri: string, recursionDepthUsed: number, objectId: string | null, followersUri: string | null }>}
  */
-const resolveFollowDeliveryTarget = async (objectToFollow, dereferenceByUri, options = {}) => {
+export const resolveFollowDeliveryTarget = async (
+  objectToFollow: unknown,
+  dereferenceByUri: (uri: string) => Promise<unknown>,
+  options: FollowResolutionOptions = {}
+): Promise<FollowDeliveryTarget> => {
   const recursionLimit = normalizeRecursionLimit(options.recursionLimit);
   const requireFollowersCollection = options.requireFollowersCollection !== false;
 
   if (!isObject(objectToFollow)) {
-    const error = new Error('Target object is not resolvable');
-    error.code = FOLLOWABLE_ERRORS.TARGET_NOT_RESOLVABLE;
-    throw error;
+    throw Object.assign(new Error('Target object is not resolvable'), { code: FOLLOWABLE_ERRORS.TARGET_NOT_RESOLVABLE });
   }
 
   const objectId = firstIri(objectToFollow.id) || firstIri(objectToFollow['@id']) || null;
   const followersUri = firstIri(objectToFollow.followers) || null;
 
   if (requireFollowersCollection && !followersUri) {
-    const error = new Error('Target object has unknown followers collection');
-    error.code = FOLLOWABLE_ERRORS.OBJECT_HAS_UNKNOWN_FOLLOWERS_COLLECTION;
-    throw error;
+    throw Object.assign(new Error('Target object has unknown followers collection'), { code: FOLLOWABLE_ERRORS.OBJECT_HAS_UNKNOWN_FOLLOWERS_COLLECTION });
   }
 
   const directInbox = findInboxOnObject(objectToFollow);
@@ -110,27 +116,21 @@ const resolveFollowDeliveryTarget = async (objectToFollow, dereferenceByUri, opt
 
   let depthRemaining = recursionLimit;
   let depthUsed = 0;
-  let current = objectToFollow;
+  let current: JsonRecord = objectToFollow;
 
   while (!findInboxOnObject(current)) {
     if (depthRemaining <= 0) {
-      const error = new Error('Maximum recursion limit reached while resolving follow inbox');
-      error.code = FOLLOWABLE_ERRORS.MAX_RECURSION_LIMIT;
-      throw error;
+      throw Object.assign(new Error('Maximum recursion limit reached while resolving follow inbox'), { code: FOLLOWABLE_ERRORS.MAX_RECURSION_LIMIT });
     }
 
     const attributedToUri = resolveAttributedToRef(current);
     if (!attributedToUri) {
-      const error = new Error('Target object is not resolvable');
-      error.code = FOLLOWABLE_ERRORS.TARGET_NOT_RESOLVABLE;
-      throw error;
+      throw Object.assign(new Error('Target object is not resolvable'), { code: FOLLOWABLE_ERRORS.TARGET_NOT_RESOLVABLE });
     }
 
     const resolved = await dereferenceByUri(attributedToUri);
     if (!isObject(resolved)) {
-      const error = new Error('Target object is not resolvable');
-      error.code = FOLLOWABLE_ERRORS.TARGET_NOT_RESOLVABLE;
-      throw error;
+      throw Object.assign(new Error('Target object is not resolvable'), { code: FOLLOWABLE_ERRORS.TARGET_NOT_RESOLVABLE });
     }
 
     current = resolved;
@@ -138,7 +138,7 @@ const resolveFollowDeliveryTarget = async (objectToFollow, dereferenceByUri, opt
     depthUsed += 1;
   }
 
-  const resolvedInbox = findInboxOnObject(current);
+  const resolvedInbox = findInboxOnObject(current) as string;
   const recipientUri =
     firstIri(current.id) || firstIri(current['@id']) || resolveAttributedToRef(objectToFollow) || resolvedInbox;
 
@@ -149,13 +149,4 @@ const resolveFollowDeliveryTarget = async (objectToFollow, dereferenceByUri, opt
     objectId,
     followersUri
   };
-};
-
-module.exports = {
-  FOLLOWABLE_ERRORS,
-  firstIri,
-  getObjectType,
-  isActorType,
-  normalizeRecursionLimit,
-  resolveFollowDeliveryTarget
 };

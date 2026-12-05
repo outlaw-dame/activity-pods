@@ -45,7 +45,7 @@
 
 const { readMediaPrivacySettings } = require('../utils/media-privacy-settings.mts');
 const { isProcessedPublicUrl, readerDeliveryUrl } = require('./media-file-access');
-const { originOf, readBindingSecret, readMediaOrigins } = require('../utils/media-delivery-binding');
+const { originOf, readBindingSecret, readMediaOrigins } = require('../utils/media-delivery-binding.mts');
 const {
   alignedExpiry,
   hasUsableSecret,
@@ -53,7 +53,7 @@ const {
   signFileCapability,
   splitCapability,
   withCapability
-} = require('../utils/media-signing');
+} = require('../utils/media-signing.mts');
 
 const PUBLIC_AUDIENCE = new Set(['https://www.w3.org/ns/activitystreams#Public', 'as:Public', 'Public']);
 const OBJECT_BEARING_TYPES = new Set(['Create', 'Update']);

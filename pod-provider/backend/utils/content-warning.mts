@@ -1,20 +1,21 @@
-'use strict';
-
-const sanitizeHtml = require('sanitize-html');
+import sanitizeHtml from 'sanitize-html';
 
 const NORMALIZABLE_TYPES = new Set(['Note', 'Article', 'Page']);
-const TRUE_RE = /^(1|true|yes)$/i;
 
-const toArray = value => (Array.isArray(value) ? value : value ? [value] : []);
+type JsonRecord = Record<string, unknown>;
 
-const hasType = (value, type) => toArray(value).includes(type);
+const toArray = (value: unknown): unknown[] => (Array.isArray(value) ? value : value ? [value] : []);
 
-const supportsContentWarning = object => {
+const hasType = (value: unknown, type: string): boolean => toArray(value).includes(type);
+
+export const supportsContentWarning = (object: unknown): boolean => {
   if (!object || typeof object !== 'object') return false;
-  return [...NORMALIZABLE_TYPES].some(type => hasType(object.type || object['@type'], type));
+  return [...NORMALIZABLE_TYPES].some(type =>
+    hasType((object as JsonRecord).type || (object as JsonRecord)['@type'], type)
+  );
 };
 
-const sanitizeWarningText = value => {
+export const sanitizeWarningText = (value: unknown): string | undefined => {
   if (typeof value !== 'string') return undefined;
 
   // CW / spoiler text should be plain text for broad compatibility.
@@ -24,7 +25,7 @@ const sanitizeWarningText = value => {
   return plain.length > 500 ? `${plain.slice(0, 497)}...` : plain;
 };
 
-const readExplicitWarningAlias = object => {
+const readExplicitWarningAlias = (object: JsonRecord): string | undefined => {
   const candidates = [
     object.spoiler_text,
     object.spoilerText,
@@ -41,15 +42,20 @@ const readExplicitWarningAlias = object => {
   return undefined;
 };
 
-const readSummaryWarning = object => sanitizeWarningText(object.summary);
+const readSummaryWarning = (object: JsonRecord): string | undefined => sanitizeWarningText(object.summary);
 
-const readExplicitSensitive = object => {
+const readExplicitSensitive = (object: JsonRecord): boolean | undefined => {
   if (typeof object.sensitive === 'boolean') return object.sensitive;
   if (typeof object.nsfw === 'boolean') return object.nsfw;
   return undefined;
 };
 
-const deriveCanonicalWarningAndSensitive = object => {
+export interface CanonicalWarning {
+  summary: string | undefined;
+  sensitive: boolean | undefined;
+}
+
+export const deriveCanonicalWarningAndSensitive = (object: JsonRecord): CanonicalWarning => {
   const aliasWarning = readExplicitWarningAlias(object);
   const summaryWarning = readSummaryWarning(object);
   const explicitSensitive = readExplicitSensitive(object);
@@ -67,7 +73,7 @@ const deriveCanonicalWarningAndSensitive = object => {
   return { summary, sensitive };
 };
 
-const stripAliasFields = object => {
+const stripAliasFields = (object: JsonRecord): JsonRecord => {
   const next = { ...object };
   delete next.spoiler_text;
   delete next.spoilerText;
@@ -78,8 +84,9 @@ const stripAliasFields = object => {
   return next;
 };
 
-const normalizeObjectContentWarning = object => {
-  if (!supportsContentWarning(object)) return object;
+export const normalizeObjectContentWarning = <T,>(input: T): T => {
+  if (!supportsContentWarning(input)) return input;
+  const object = input as JsonRecord;
 
   const { summary, sensitive } = deriveCanonicalWarningAndSensitive(object);
 
@@ -94,7 +101,7 @@ const normalizeObjectContentWarning = object => {
     object.cw == null &&
     object.nsfw == null
   ) {
-    return object;
+    return input;
   }
 
   const next = stripAliasFields(object);
@@ -109,28 +116,21 @@ const normalizeObjectContentWarning = object => {
     next.sensitive = sensitive;
   }
 
-  return next;
+  return next as T;
 };
 
-const normalizeActivityContentWarning = activity => {
-  if (!activity || typeof activity !== 'object') return activity;
+export const normalizeActivityContentWarning = <T,>(input: T): T => {
+  if (!input || typeof input !== 'object') return input;
+  const activity = input as JsonRecord;
 
   const type = activity.type || activity['@type'];
   if (type === 'Create' || type === 'Update') {
-    if (!activity.object || typeof activity.object !== 'object') return activity;
+    if (!activity.object || typeof activity.object !== 'object') return input;
 
     const normalizedObject = normalizeObjectContentWarning(activity.object);
-    if (normalizedObject === activity.object) return activity;
-    return { ...activity, object: normalizedObject };
+    if (normalizedObject === activity.object) return input;
+    return { ...activity, object: normalizedObject } as T;
   }
 
-  return normalizeObjectContentWarning(activity);
-};
-
-module.exports = {
-  supportsContentWarning,
-  sanitizeWarningText,
-  deriveCanonicalWarningAndSensitive,
-  normalizeObjectContentWarning,
-  normalizeActivityContentWarning
+  return normalizeObjectContentWarning(input);
 };

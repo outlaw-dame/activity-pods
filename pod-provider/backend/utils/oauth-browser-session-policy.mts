@@ -1,17 +1,16 @@
-'use strict';
-const crypto = require('node:crypto');
+import crypto from 'node:crypto';
 
 // Stable shared format for the browser session registry and the atomic OAuth
 // consent grant writer. This module is a pure policy helper, not a service.
-const SESSION_ID = /^[A-Za-z0-9_-]{43}$/u;
+export const SESSION_ID = /^[A-Za-z0-9_-]{43}$/u;
 const WEBID = /^https:\/\/[^\s]+$/u;
-const KEY_PREFIX = 'oauth:browser-session:v1:';
-const REVOKE_IF_OWNER = [
+export const KEY_PREFIX = 'oauth:browser-session:v1:';
+export const REVOKE_IF_OWNER = [
   "local actual=redis.call('GET',KEYS[1])",
   "if not actual or actual~=ARGV[1] then return 0 end",
   "return redis.call('DEL',KEYS[1])"
 ].join('\n');
-const UPSERT_CONSENT_IF_SESSION_LIVE = [
+export const UPSERT_CONSENT_IF_SESSION_LIVE = [
   "local actual=redis.call('GET',KEYS[2])",
   "if not actual or actual~=ARGV[1] then return 0 end",
   "redis.call('SET',KEYS[1],ARGV[2],'EX',tonumber(ARGV[3]))",
@@ -20,7 +19,7 @@ const UPSERT_CONSENT_IF_SESSION_LIVE = [
 // The owner can revoke ONLY the grant generation shown to that same live
 // session. Re-approval, logout and revoke all serialize in one Redis history.
 // Never replace a later consent generation via a stale browser challenge.
-const REVOKE_CONSENT_IF_SESSION_AND_GENERATION = [
+export const REVOKE_CONSENT_IF_SESSION_AND_GENERATION = [
   "local live=redis.call('GET',KEYS[2])",
   "if not live or live~=ARGV[1] then return -1 end",
   "local raw=redis.call('GET',KEYS[1])",
@@ -36,18 +35,13 @@ const REVOKE_CONSENT_IF_SESSION_AND_GENERATION = [
   "redis.call('SET',KEYS[1],cjson.encode(record),'PX',ttl)",
   "return 1"
 ].join('\n');
-function digest(value) {
+export function digest(value: string): string {
   return crypto.createHash('sha256').update(value, 'utf8').digest('hex');
 }
-function sessionKey(prefix, sessionId) {
+export function sessionKey(prefix: string, sessionId: string): string {
   return prefix + digest(sessionId);
 }
-function inputValid(sessionId, webId) {
+export function inputValid(sessionId: unknown, webId: unknown): boolean {
   return typeof sessionId === 'string' && SESSION_ID.test(sessionId) &&
     typeof webId === 'string' && webId.length <= 2048 && WEBID.test(webId);
 }
-module.exports = {
-  SESSION_ID, KEY_PREFIX, REVOKE_IF_OWNER,
-  UPSERT_CONSENT_IF_SESSION_LIVE, REVOKE_CONSENT_IF_SESSION_AND_GENERATION,
-  digest, sessionKey, inputValid
-};

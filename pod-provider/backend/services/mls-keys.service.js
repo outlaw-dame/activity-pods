@@ -24,7 +24,7 @@
 
 const crypto = require('crypto');
 const { getDatasetFromUri } = require('@semapps/ldp');
-const { retryWithBackoff } = require('../utils/backoff');
+const { retryWithBackoff } = require('../utils/backoff.mts');
 
 const MLS_NS = 'https://purl.archive.org/socialweb/mls#';
 const DCTERMS_NS = 'http://purl.org/dc/terms/';

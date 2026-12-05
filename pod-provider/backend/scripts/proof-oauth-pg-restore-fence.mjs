@@ -12,7 +12,7 @@ import oauthToken from '../services/oauth/oauth-token.service.js';
 import oauthRefresh from '../services/oauth/oauth-refresh-session.service.js';
 import oauthCode from '../services/oauth/oauth-code-store.service.js';
 import oauthConsent from '../services/oauth/oauth-consent.service.js';
-import oauthPolicy from '../utils/oauth-refresh-atomic-policy.js';
+import * as oauthPolicy from '../utils/oauth-refresh-atomic-policy.mts';
 
 const dsn='postgres://paper_probe:probe_local_only@127.0.0.1:5549/atproto_signed_repo_proof_test';
 const redisUrl='redis://127.0.0.1:6398';

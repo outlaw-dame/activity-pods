@@ -10,6 +10,8 @@ import helperConfig from '../../utils/paper-hosted-helper-config.js';
 import { Pool } from 'pg';
 import { deriveBoundDatasetClaim } from './account-reservation-issuer.mjs';
 import { makeHostedIssuerProtocol } from './hosted-claim-issuer-protocol.mjs';
+import transportLoader from '../../utils/paper-hosted-helper-transport.js';
+import { listenHostedIssuer } from './hosted-issuer-https.mjs';
 import deploymentScopeModule from '../../utils/paper-deployment-scope.js';
 const { deploymentScope } = deploymentScopeModule;
 import crypto from 'node:crypto';
@@ -349,8 +351,8 @@ function hostedUnavailable() {
 
 // Nonactivated, service-local adapters. Neither returns a raw connection,
 // registers HTTP routes, completes an account, or accepts arbitrary SQL.
-async function openHostedReservation(role, signClaims = false) {
-  const config = helperConfig.loadHostedHelperConfig(role);
+async function openHostedReservation(role, signClaims = false, config = helperConfig.loadHostedHelperConfig(role)) {
+  config.assertCurrent();
   const kind = role === 'coordinator' ? 'precompletion' : 'hosted-issuer';
   const pool = new Pool(config.postgres);
   pool.on('error', () => {}); // Never log a connection string or credentials.
@@ -428,4 +430,23 @@ export function openHostedClaimLeaseAuthority() {
 
 export function openHostedDatasetClaimIssuer() {
   return openHostedReservation('issuer', true);
+}
+
+// Actual listener remains opt-in through a role-specific V2 signed transport
+// authorization. SQL and transport share one admitted credential snapshot.
+export async function openHostedDatasetClaimIssuerServer() {
+  const config = helperConfig.loadHostedHelperConfig('issuer');
+  const transport = transportLoader.loadHostedHelperTransport(config);
+  const authority = await openHostedReservation('issuer', true, config);
+  let listener;
+  try {
+    listener = await listenHostedIssuer(transport, authority);
+    config.assertCurrent();
+    return Object.freeze({ async close() {
+      try { await listener.close(); } finally { await authority.close(); }
+    } });
+  } catch (error) {
+    try { await listener?.close(); } finally { await authority.close(); }
+    throw error;
+  }
 }

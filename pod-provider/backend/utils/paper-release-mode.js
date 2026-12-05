@@ -188,8 +188,33 @@ function verifyDeploymentPayload(payload, env, now) {
 const HELPER_ROLES = Object.freeze(['coordinator', 'issuer', 'dataset-admin']);
 const HELPER_PAYLOAD_KEYS = Object.freeze([...PAYLOAD_KEYS,
   'role', 'railwayServiceId', 'privateDomain', 'postgresCaSha256', 'claimIssuerKeySha256']);
+// Network-capable helper authorizations bind both ends of the one allowed
+// coordinator-to-issuer channel. V1 remains service-local only.
+const TRANSPORT_KEYS = Object.freeze([
+  'coordinatorDomain', 'issuerDomain', 'coordinatorCertSha256', 'issuerCertSha256', 'caSha256'
+]);
+function privateDomain(value) {
+  return typeof value === 'string' && /^[a-z0-9-]{1,63}\.railway\.internal$/.test(value);
+}
+function digestHex(value) {
+  return typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+}
+function verifyHelperTransport(payload) {
+  const transport = payload.transport;
+  if (!['coordinator', 'issuer'].includes(payload.role) ||
+      !exactKeys(transport, TRANSPORT_KEYS) ||
+      !privateDomain(transport.coordinatorDomain) || !privateDomain(transport.issuerDomain) ||
+      transport.coordinatorDomain === transport.issuerDomain ||
+      transport[payload.role + 'Domain'] !== payload.privateDomain ||
+      [transport.coordinatorDomain, transport.issuerDomain].some(
+        domain => domain === payload.postgres.host || domain === new URL(payload.fuseki).hostname) ||
+      !digestHex(transport.caSha256) || !digestHex(transport.coordinatorCertSha256) ||
+      !digestHex(transport.issuerCertSha256) ||
+      transport.coordinatorCertSha256 === transport.issuerCertSha256) refuse();
+}
 const HELPER_ENV_KEYS = Object.freeze([
   'NODE_ENV', 'PAPER_RELEASE_MODE', 'PAPER_HELPER_AUTHORIZATION_FILE', 'PAPER_HELPER_CONFIG_FILE',
+  'PAPER_HELPER_TRANSPORT_FILE',
   'RAILWAY_PROJECT_ID', 'RAILWAY_ENVIRONMENT_ID', 'RAILWAY_SERVICE_ID', 'RAILWAY_PRIVATE_DOMAIN'
 ]);
 
@@ -209,8 +234,11 @@ function verifyHostedHelperAuthorization(text, expectedRole, {
         env.PAPER_RELEASE_MODE !== 'hosted-staging-helper' ||
         Object.keys(env).some(name => !HELPER_ENV_KEYS.includes(name))) refuse();
     const payload = verifySignedPayload(text, trustedKeys);
-    if (!exactKeys(payload, HELPER_PAYLOAD_KEYS) || payload.v !== 1 ||
-        payload.mode !== 'hosted-staging-helper' || payload.role !== expectedRole) refuse();
+    const network = payload.v === 2;
+    if ((!network && payload.v !== 1) ||
+        !exactKeys(payload, network ? [...HELPER_PAYLOAD_KEYS, 'transport'] : HELPER_PAYLOAD_KEYS) ||
+        payload.mode !== 'hosted-staging-helper' || payload.role !== expectedRole ||
+        (!network && env.PAPER_HELPER_TRANSPORT_FILE !== undefined)) refuse();
     verifyDeploymentPayload(payload, env, now);
     if (!railwayId(payload.railwayServiceId) || payload.railwayServiceId !== env.RAILWAY_SERVICE_ID ||
         typeof payload.privateDomain !== 'string' ||
@@ -222,8 +250,10 @@ function verifyHostedHelperAuthorization(text, expectedRole, {
         !/^[a-f0-9]{64}$/.test(payload.postgresCaSha256) ||
         typeof payload.claimIssuerKeySha256 !== 'string' ||
         !/^[a-f0-9]{64}$/.test(payload.claimIssuerKeySha256)) refuse();
+    if (network) verifyHelperTransport(payload);
     return Object.freeze({
       mode: payload.mode, role: payload.role,
+      ...(network ? { transport: Object.freeze({ ...payload.transport }) } : {}),
       railwayProjectId: payload.railwayProjectId, railwayEnvironmentId: payload.railwayEnvironmentId,
       railwayServiceId: payload.railwayServiceId, privateDomain: payload.privateDomain,
       origins: Object.freeze({ ...payload.origins }),
@@ -257,7 +287,8 @@ function verifyHostedStagingAuthorization(text, {
     if (env.NODE_ENV !== 'production' || env.PAPER_RELEASE_MODE !== 'hosted-staging') refuse();
     // Never mix the test fuses with hosted staging.
     if (Object.keys(env).some(name => name.endsWith('_DISPOSABLE') ||
-        name === 'PAPER_HELPER_AUTHORIZATION_FILE' || name === 'PAPER_HELPER_CONFIG_FILE')) refuse();
+        name === 'PAPER_HELPER_AUTHORIZATION_FILE' || name === 'PAPER_HELPER_CONFIG_FILE' ||
+        name === 'PAPER_HELPER_TRANSPORT_FILE')) refuse();
     if (HOSTED_PROVIDER_PRIVILEGED_ENV.some(name =>
       typeof env[name] === 'string' && env[name].length > 0)) refuse();
     const payload = verifySignedPayload(text, trustedKeys);

@@ -29,6 +29,10 @@
  *     --private-domain <service>.railway.internal
  *     --pg-ca-sha256 <lowercase SHA-256 of CA certificate DER>
  *     --claim-key-sha256 <lowercase SHA-256 of issuer public SPKI DER>
+ *   For network-capable coordinator/issuer V2, also supply both domains,
+ *   both leaf DER SHA-256 fingerprints, and the transport CA DER SHA-256:
+ *     --coordinator-domain --issuer-domain --coordinator-cert-sha256
+ *     --issuer-cert-sha256 --transport-ca-sha256 (each takes one value).
  *   Sign separately for each helper service. Never reuse a provider document.
  *
  * The private key never touches disk unencrypted when used this way. The
@@ -85,6 +89,10 @@ async function main() {
   const a = args(rest);
   const required = ['project', 'environment', 'provider', 'frontend', 'callback', 'plc', 'pg-host', 'pg-database', 'fuseki'];
   if (helper) required.push('role', 'service', 'private-domain', 'pg-ca-sha256', 'claim-key-sha256');
+  const transportArgs = ['coordinator-domain', 'issuer-domain', 'coordinator-cert-sha256',
+    'issuer-cert-sha256', 'transport-ca-sha256'];
+  const network = helper && transportArgs.some(name => a[name] !== undefined);
+  if (network) required.push(...transportArgs);
   const allowed = [...required, 'days', ...(!helper ? ['pg-ca-sha256'] : [])];
   if (required.some(name => a[name] === undefined) || Object.keys(a).some(name => !allowed.includes(name))) {
     fail('Missing or unknown argument');
@@ -100,7 +108,7 @@ async function main() {
 
   const notBefore = Math.floor(Date.now() / 1000);
   const payload = {
-    v: !helper && a['pg-ca-sha256'] !== undefined ? 2 : 1,
+    v: network || (!helper && a['pg-ca-sha256'] !== undefined) ? 2 : 1,
     mode: helper ? 'hosted-staging-helper' : 'hosted-staging',
     railwayProjectId: a.project,
     railwayEnvironmentId: a.environment,
@@ -111,7 +119,12 @@ async function main() {
     expiresAt: notBefore + days * 24 * 60 * 60,
     ...(helper ? { role: a.role, railwayServiceId: a.service, privateDomain: a['private-domain'],
       postgresCaSha256: a['pg-ca-sha256'], claimIssuerKeySha256: a['claim-key-sha256'] } :
-      (a['pg-ca-sha256'] !== undefined ? { postgresCaSha256: a['pg-ca-sha256'] } : {}))
+      (a['pg-ca-sha256'] !== undefined ? { postgresCaSha256: a['pg-ca-sha256'] } : {})),
+    ...(network ? { transport: {
+      coordinatorDomain: a['coordinator-domain'], issuerDomain: a['issuer-domain'],
+      coordinatorCertSha256: a['coordinator-cert-sha256'], issuerCertSha256: a['issuer-cert-sha256'],
+      caSha256: a['transport-ca-sha256']
+    } } : {})
   };
   const payloadBytes = Buffer.from(JSON.stringify(payload), 'utf8');
   const envelope = JSON.stringify({

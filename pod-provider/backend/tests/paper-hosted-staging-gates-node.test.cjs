@@ -198,6 +198,7 @@ test('test mode keeps the fixed local scope; production has none', () => {
 test('privileged ordinary-provider environment cannot activate partial hosted signup', async () => {
   for (const [key, secret] of [
     ['SEMAPPS_JENA_PASSWORD', 'unexpected-admin-credential'],
+    ['SEMAPPS_TRIPLESTORE_PASSWORD', 'unexpected-triplestore-credential'],
     ['ACCOUNT_ISSUER_SIGNING_PEM_B64', 'unexpected-signing-material']
   ]) {
     hosted({ [key]: secret });

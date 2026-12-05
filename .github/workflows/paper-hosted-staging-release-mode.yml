@@ -6,6 +6,9 @@ on:
       - 'pod-provider/backend/utils/paper-hosted-helper-config.js'
       - 'pod-provider/backend/utils/paper-hosted-helper-transport.js'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-issuer-https.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-rpc-codec.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-coordinator-protocol*.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-claim-issuer-protocol.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-fuseki-provisioning*.mjs'
       - 'pod-provider/backend/utils/paper-postgres-tls.js'
       - 'pod-provider/backend/scripts/sign-staging-authorization.cjs'
@@ -55,3 +58,5 @@ jobs:
         run: node --test pod-provider/backend/tests/paper-hosted-staging-durable-grant-node.test.cjs
       - name: Hosted dataset one-dispatch and pinned request regression
         run: node --test pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-fuseki-provisioning.test.mjs
+      - name: Hosted coordinator authenticated message contract
+        run: node --test pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-coordinator-protocol.test.mjs

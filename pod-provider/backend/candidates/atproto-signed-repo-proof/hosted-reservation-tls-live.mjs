@@ -8,6 +8,7 @@ import crypto from 'node:crypto';
 import dns from 'node:dns/promises';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { Pool } from 'pg';
 import mode from '../../utils/paper-release-mode.js';
 import {
@@ -182,6 +183,8 @@ try {
   await assert.rejects(raw.query('SELECT ' + SCHEMA + '.hosted_dataset_claim_lease($1,$2,$3,$4,$5,$6)',
     [PROVIDER, APP, receipt.reservationId, receipt.fenceToken, input.username, webid]), permission);
   await assert.rejects(coordinator.reserve({ ...input, appClientId: 'unapproved-app' }), unavailable);
+  await assert.rejects(coordinator.reserve({ ...input, appClientId: [APP] }),
+    e => e?.code === 'ACCOUNT_RESERVATION_INPUT_INVALID');
 
   // Effective-grant drift is checked on an already open adapter as well as at startup.
   const completeSig = SCHEMA + '.complete(text,text,bytea,uuid,uuid,text,text,text,text,bytea)';
@@ -211,8 +214,39 @@ try {
 
   const second = { ...input, username: 'claimtest-' + crypto.randomBytes(5).toString('hex'),
     idempotencyKey: crypto.randomUUID(), requestFingerprint: digest('request two') };
+  // Block the actual SQL mutation on the operator scope row. Remove the
+  // signed file only once PostgreSQL confirms that the request is in flight.
+  // The database may commit, but no fence may be returned to the caller.
+  const locker = await root.connect();
+  let pending;
+  try {
+    await locker.query('BEGIN');
+    await locker.query('SELECT 1 FROM ' + SCHEMA + '.hosted_reservation_scopes ' +
+      'WHERE login_name=$1 FOR UPDATE', [COORDINATOR]);
+    pending = coordinator.reserve(second).then(value => ({ value }), error => ({ error }));
+    let blocked = false;
+    for (let i = 0; i < 30; i++) {
+      const activity = await root.query(
+        "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_stat_activity WHERE usename=$1 " +
+        "AND wait_event_type='Lock' AND query LIKE '%hosted_reserve%') AS blocked", [COORDINATOR]);
+      if (activity.rows[0].blocked) { blocked = true; break; }
+      await sleep(50);
+    }
+    assert.equal(blocked, true, 'Must revoke during a real dispatched SQL operation');
+    await fs.unlink(authFile);
+    await locker.query('COMMIT');
+    const result = await pending;
+    assert(unavailable(result.error), 'Unknown dispatched outcome must require reconciliation');
+    assert.equal(result.value, undefined);
+  } finally {
+    await locker.query('ROLLBACK').catch(() => {});
+    locker.release();
+    await pending;
+    await write(authFile, config.authorization);
+  }
   const secondReceipt = await coordinator.reserve(second);
-  assert.equal(secondReceipt.outcome, 'reserved');
+  assert.equal(secondReceipt.outcome, 'already_reserved');
+  assert.equal(secondReceipt.fenceToken, null, 'Lost acknowledgment must never reissue the fence');
   assert.equal(await coordinator.claimSignup({ ...second, reservationId: receipt.reservationId }), false);
   assert.equal((await coordinator.reserve({ ...second, username: 'claimtest-' + crypto.randomBytes(5).toString('hex'),
     idempotencyKey: crypto.randomUUID(), requestFingerprint: digest('request three') })).outcome, 'quota_exceeded');
@@ -253,7 +287,7 @@ try {
     realPg18: true, verifiedTls: true, wrongHostnameDenied: true,
     exactRolePrivileges: true, scopeWithdrawalDenied: true, crossOwnerDenied: true,
     oneReservationAcrossPools: true, oneSignupClaimAcrossPools: true,
-    completionPrivilegeDenied: true, productionReleased: false
+    completionPrivilegeDenied: true, dispatchedRevocationReconciled: true, productionReleased: false
   }));
 } finally {
   for (const key of Object.keys(process.env)) delete process.env[key];

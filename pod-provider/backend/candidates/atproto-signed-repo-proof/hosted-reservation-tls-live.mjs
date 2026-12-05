@@ -19,7 +19,7 @@ import { issueBoundDatasetClaim } from './account-reservation-issuer.mjs';
 import { proveHostedIssuerNetwork } from './hosted-issuer-network-proof.mjs';
 import {
   openHostedPrecompletionAuthority, openHostedClaimLeaseAuthority,
-  makeAccountReservationAuthority, openHostedDatasetClaimIssuer
+  makeAccountReservationAuthority, openHostedDatasetClaimIssuer, openHostedDatasetClaimAuthority
 } from './account-reservation-authority.mjs';
 
 const DB = 'atproto_signed_repo_proof_test';
@@ -27,6 +27,7 @@ const HOST = 'postgres.railway.internal';
 const WRONG_HOST = 'wrong-postgres.railway.internal';
 const COORDINATOR = 'paper_account_hosted_coordinator_login';
 const ISSUER = 'paper_account_hosted_issuer_login';
+const DATASET_ADMIN = 'paper_dataset_hosted_admin_login';
 const SCHEMA = 'paper_account_reservation_proof';
 const ORIGIN = 'https://paper-hosted-fixture.up.railway.app';
 const PROVIDER = ORIGIN + '/provider';
@@ -60,6 +61,7 @@ const claimPin = digest(claim.publicKey.export({ type: 'spki', format: 'der' }))
 const mac = () => crypto.randomBytes(32).toString('base64url');
 const coordinatorPassword = mac();
 const issuerPassword = mac();
+const adminPassword = mac();
 const issuerMacKey = mac();
 const directory = await fs.mkdtemp(path.join(process.env.RUNNER_TEMP, 'paper-hosted-pg-'));
 const authFile = path.join(directory, 'authorization.json');
@@ -91,13 +93,16 @@ const configFor = async (role, host = HOST, lifetime = 600) => {
   }));
   const authorization = JSON.stringify({ payload: payload.toString('base64url'),
     signature: crypto.sign(null, payload, operator.privateKey).toString('base64url') });
+  const admin = role === 'dataset-admin';
   const config = JSON.stringify({
-    postgresDsn: 'postgres://' + (coordinator ? COORDINATOR : ISSUER) + ':' +
-      (coordinator ? coordinatorPassword : issuerPassword) + '@' + host + ':5432/' + DB,
-    postgresCaPem: ca, issuerMacKey,
-    ...(coordinator ? { providerMacKey: mac(),
+    postgresDsn: 'postgres://' + (admin ? DATASET_ADMIN : coordinator ? COORDINATOR : ISSUER) + ':' +
+      (admin ? adminPassword : coordinator ? coordinatorPassword : issuerPassword) + '@' + host + ':5432/' + DB,
+    postgresCaPem: ca,
+    ...(admin ? {fusekiAdminUsername:'hosted-provisioner',fusekiAdminPassword:mac(),podDataPassword:mac(),
+      claimIssuerPublicKeyPem:claim.publicKey.export({type:'spki',format:'pem'})} :
+      coordinator ? { issuerMacKey, providerMacKey: mac(),
       claimIssuerPublicKeyPem: claim.publicKey.export({ type: 'spki', format: 'pem' }) } :
-      { claimSigningPrivateKeyPem: claim.privateKey.export({ type: 'pkcs8', format: 'pem' }) })
+      { issuerMacKey, claimSigningPrivateKeyPem: claim.privateKey.export({ type: 'pkcs8', format: 'pem' }) })
   });
   await write(authFile, authorization);
   await write(configFile, config);
@@ -166,9 +171,18 @@ try {
   await root.query('ROLLBACK');
   await root.query('DROP ROLE paper_old_fixture_login');
   await root.query(migration);
+  await root.query(await fs.readFile(new URL('./pg-dataset-admin-claim.sql',import.meta.url),'utf8'));
+  const hostedAdminMigration=await fs.readFile(new URL('./pg-hosted-dataset-claim.sql',import.meta.url),'utf8');
+  await root.query('CREATE ROLE paper_old_admin_fixture LOGIN');
+  await root.query('GRANT paper_dataset_admin_agent TO paper_old_admin_fixture');
+  await assert.rejects(root.query(hostedAdminMigration),/Fixture dataset administrator still has members/);
+  await root.query('ROLLBACK');
+  await root.query('DROP ROLE paper_old_admin_fixture');
+  await root.query(hostedAdminMigration);
   for (const [login, password, role] of [
     [COORDINATOR, coordinatorPassword, 'paper_account_precompletion_worker'],
-    [ISSUER, issuerPassword, 'paper_account_hosted_issuer']
+    [ISSUER, issuerPassword, 'paper_account_hosted_issuer'],
+    [DATASET_ADMIN, adminPassword, 'paper_dataset_hosted_admin']
   ]) {
     // Names are constants and generated passwords use only base64url characters.
     await root.query('CREATE ROLE ' + login + " LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE " +
@@ -405,6 +419,42 @@ try {
   await proveHostedIssuerNetwork({directory,certificateDirectory:path.dirname(savedEnv.PAPER_HOSTED_TLS_CA_FILE),
     configFor,operator,trust,fence,dataset:input.username,ticket,secondDataset:second.username});
 
+  // Independently admitted administrator consumes only the exact currently
+  // claimed signup. Repeat, even across pools, yields reconciliation only.
+  await configFor('dataset-admin');
+  const admin=await open(openHostedDatasetClaimAuthority);
+  const adminReplica=await open(openHostedDatasetClaimAuthority);
+  assert.deepEqual(Object.keys(admin).sort(),['assertClaimCurrent','close','consume']);
+  await assert.rejects(admin.assertClaimCurrent(ticket));
+  await assert.rejects(admin.consume({...ticket,signature:mac()}));
+  const adminRaw=restricted(DATASET_ADMIN,adminPassword);
+  const consumeSql='SELECT '+SCHEMA+'.hosted_consume_dataset_claim($1,$2,$3,$4,$5,$6)';
+  const consumeArgs=[PROVIDER,receipt.reservationId,input.username,webid,ticket.claim.expiresAtMs,proof.sha256];
+  for(const invalid of [
+    ['https://other.up.railway.app/provider',...consumeArgs.slice(1)],
+    [PROVIDER,crypto.randomUUID(),...consumeArgs.slice(2)],
+    [PROVIDER,receipt.reservationId,second.username,ORIGIN+'/'+second.username,...consumeArgs.slice(4)],
+    [...consumeArgs.slice(0,4),ticket.claim.expiresAtMs+1,proof.sha256]
+  ]) await assert.rejects(adminRaw.query(consumeSql,invalid),permission);
+  await assert.rejects(adminRaw.query('SELECT * FROM paper_dataset_admin_proof.claims'),permission);
+  await assert.rejects(adminRaw.query('UPDATE paper_dataset_admin_proof.claims SET state=\'created\''),permission);
+  await assert.rejects(adminRaw.query('SELECT '+SCHEMA+'.complete($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)',
+    [PROVIDER,APP,key,receipt.reservationId,receipt.fenceToken,webid,webid,
+      'did:plc:aaaaaaaaaaaaaaaaaaaaaaaa',ORIGIN,proof.sha256]),permission);
+  const outcomes=await Promise.all([admin.consume(ticket),adminReplica.consume(ticket),admin.consume(ticket)]);
+  assert.equal(outcomes.filter(x=>x==='admitted').length,1);
+  assert.equal(outcomes.filter(x=>x==='reconcile_required').length,2);
+  assert.equal(await admin.assertClaimCurrent(ticket),true);
+  await assert.rejects(adminRaw.query(consumeSql,[...consumeArgs.slice(0,5),Buffer.alloc(32,9)]),permission);
+  await root.query('DELETE FROM '+SCHEMA+'.hosted_reservation_scopes WHERE login_name=$1',[ISSUER]);
+  await assert.rejects(admin.assertClaimCurrent(ticket),unavailable);
+  await assert.rejects(admin.consume(ticket),unavailable);
+  await root.query('INSERT INTO '+SCHEMA+'.hosted_reservation_scopes VALUES($1,$2,$3,2)',[ISSUER,PROVIDER,APP]);
+  assert.equal(await admin.consume(ticket),'reconcile_required');
+  const adminRows=await root.query('SELECT state,count(*)::int AS count FROM paper_dataset_admin_proof.claims GROUP BY state');
+  assert.deepEqual(adminRows.rows,[{state:'pending',count:1}]);
+  await admin.close();await adminReplica.close();
+
   // Do not sign a ticket whose database lease would outlive this operator authorization.
   await configFor('issuer',HOST,5);
   const shortSigner=await open(openHostedDatasetClaimIssuer);
@@ -430,7 +480,8 @@ try {
     issuerWithdrawalDenied: true, issuerExpiryBound: true,
     providerVerifiedTls: true, providerWrongHostnameDenied: true, providerLegacyTlsDenied: true,
     mutualTlsIssuerNetwork: true, alternatePeerDenied: true, networkAuthorizationWithdrawalDenied: true,
-    productionReleased: false
+    datasetClaimConsumedOnce: true, datasetClaimScopeWithdrawalDenied: true,
+    datasetCompletionNotGranted: true, productionReleased: false
   }));
 } finally {
   for (const key of Object.keys(process.env)) delete process.env[key];

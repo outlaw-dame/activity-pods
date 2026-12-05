@@ -9,6 +9,7 @@
 import helperConfig from '../../utils/paper-hosted-helper-config.js';
 import { Pool } from 'pg';
 import { deriveBoundDatasetClaim } from './account-reservation-issuer.mjs';
+import { verifyScopedDatasetClaim } from './dataset-claim-codec.mjs';
 import { makeHostedIssuerProtocol } from './hosted-claim-issuer-protocol.mjs';
 import transportLoader from '../../utils/paper-hosted-helper-transport.js';
 import { listenHostedIssuer } from './hosted-issuer-https.mjs';
@@ -202,7 +203,8 @@ async function assertReservationSqlPrivileges(pool, kind) {
   assertPool(pool);
   const expectedRole = kind === 'worker' ? 'paper_account_proof_worker' :
     kind === 'precompletion' ? 'paper_account_precompletion_worker' :
-    kind === 'hosted-issuer' ? 'paper_account_hosted_issuer' : 'paper_account_proof_issuer';
+    kind === 'hosted-issuer' ? 'paper_account_hosted_issuer' :
+    kind === 'dataset-admin' ? 'paper_dataset_hosted_admin' : 'paper_account_proof_issuer';
   const result = await pool.query(`
     SELECT current_user AS role_name,
       current_setting('server_version_num')::int AS version,
@@ -291,6 +293,9 @@ async function assertHostedConnection(client, config, kind) {
     'hosted_reserve(text,text,bytea,bytea,text,text,integer,integer)',
     'hosted_start_side_effects(text,text,bytea,uuid,uuid)',
     'hosted_claim_signup_once(text,text,bytea,bytea,uuid,text,text)'
+  ] : kind === 'dataset-admin' ? [
+    'hosted_consume_dataset_claim(text,uuid,text,text,bigint,bytea)',
+    'hosted_assert_dataset_claim(text,uuid,text,text,bigint,bytea)'
   ] : [
     'hosted_dataset_binding_is_live(text,text,uuid,uuid,text,text)',
     'hosted_dataset_claim_lease(text,text,uuid,uuid,text,text)'
@@ -332,7 +337,8 @@ async function assertHostedConnection(client, config, kind) {
       to_regclass('paper_account_reservation_proof.hosted_reservation_scopes') IS NOT NULL AS scope_installed,
       (SELECT count(*)::int FROM pg_catalog.pg_auth_members m
        JOIN pg_catalog.pg_roles r ON r.oid=m.roleid
-       WHERE r.rolname IN ('paper_account_proof_worker','paper_account_proof_issuer')) AS fixture_members
+       WHERE r.rolname IN ('paper_account_proof_worker','paper_account_proof_issuer',
+         'paper_dataset_admin_agent')) AS fixture_members
   `, [approved]);
   const row = result.rows[0];
   if (result.rowCount !== 1 || row.login !== config.postgres.user ||
@@ -353,7 +359,8 @@ function hostedUnavailable() {
 // registers HTTP routes, completes an account, or accepts arbitrary SQL.
 async function openHostedReservation(role, signClaims = false, config = helperConfig.loadHostedHelperConfig(role)) {
   config.assertCurrent();
-  const kind = role === 'coordinator' ? 'precompletion' : 'hosted-issuer';
+  const kind = role === 'coordinator' ? 'precompletion' :
+    role === 'dataset-admin' ? 'dataset-admin' : 'hosted-issuer';
   const pool = new Pool(config.postgres);
   pool.on('error', () => {}); // Never log a connection string or credentials.
   let closed = false;
@@ -391,14 +398,43 @@ async function openHostedReservation(role, signClaims = false, config = helperCo
   };
   try {
     await checkedQuery('SELECT 1');
+    const close = async () => {
+      if (!closed) { closed = true; await pool.end(); }
+    };
+    if (role === 'dataset-admin') {
+      const origin = config.authorization.origins.provider;
+      const verify = ticket => {
+        admit();
+        const proof = verifyScopedDatasetClaim(ticket,config.credentials.claimIssuerPublicKey,origin);
+        const expiry = ticket.claim.expiresAtMs;
+        if (ticket.claim.nonce !== proof.reservationId ||
+            expiry > config.authorization.expiresAt * 1000) deny();
+        return [origin+'/provider',proof.reservationId,proof.dataset,proof.ownerWebid,expiry,proof.sha256];
+      };
+      return Object.freeze({
+        async consume(ticket) {
+          const values=verify(ticket);
+          const result=await checkedQuery(
+            'SELECT paper_account_reservation_proof.hosted_consume_dataset_claim($1,$2,$3,$4,$5,$6) AS outcome',values);
+          if (result.rowCount!==1 ||
+              !['admitted','reconcile_required'].includes(result.rows[0].outcome)) deny();
+          return result.rows[0].outcome;
+        },
+        async assertClaimCurrent(ticket) {
+          const values=verify(ticket);
+          const result=await checkedQuery(
+            'SELECT paper_account_reservation_proof.hosted_assert_dataset_claim($1,$2,$3,$4,$5,$6) AS current',values);
+          if (result.rowCount!==1 || result.rows[0].current!==true) deny();
+          return true;
+        },
+        close
+      });
+    }
     const scopedPool = Object.freeze({ query: checkedQuery });
     const authority = makeReservationAuthority({
       ...(role === 'coordinator' ? { workerPool: scopedPool } : { issuerPool: scopedPool }),
       admit, providerOrigin: config.authorization.origins.provider, hosted: true
     });
-    const close = async () => {
-      if (!closed) { closed = true; await pool.end(); }
-    };
     if (signClaims) {
       if (role !== 'issuer') deny();
       // The lease authority, MAC and signing key all belong to the exact
@@ -449,4 +485,9 @@ export async function openHostedDatasetClaimIssuerServer() {
     try { await listener?.close(); } finally { await authority.close(); }
     throw error;
   }
+}
+
+// Nonactivated SQL-only boundary; no Fuseki request or completion authority.
+export function openHostedDatasetClaimAuthority() {
+  return openHostedReservation('dataset-admin');
 }

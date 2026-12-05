@@ -18,7 +18,7 @@ const ROLE_CONFIG = Object.freeze({
     fields: ['issuerMacKey', 'claimSigningPrivateKeyPem']
   }),
   'dataset-admin': Object.freeze({
-    login: 'paper_dataset_admin_login',
+    login: 'paper_dataset_hosted_admin_login',
     fields: ['claimIssuerPublicKeyPem', 'fusekiAdminUsername', 'fusekiAdminPassword', 'podDataPassword']
   })
 });

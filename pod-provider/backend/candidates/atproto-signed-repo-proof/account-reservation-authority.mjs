@@ -12,7 +12,8 @@ import { deriveBoundDatasetClaim } from './account-reservation-issuer.mjs';
 import { verifyScopedDatasetClaim } from './dataset-claim-codec.mjs';
 import { makeHostedIssuerProtocol } from './hosted-claim-issuer-protocol.mjs';
 import transportLoader from '../../utils/paper-hosted-helper-transport.js';
-import { listenHostedIssuer } from './hosted-issuer-https.mjs';
+import { listenHostedIssuer, makeHostedIssuerClient } from './hosted-issuer-https.mjs';
+import { makeHostedCoordinatorProtocol } from './hosted-coordinator-protocol.mjs';
 import deploymentScopeModule from '../../utils/paper-deployment-scope.js';
 const { deploymentScope } = deploymentScopeModule;
 import crypto from 'node:crypto';
@@ -505,4 +506,29 @@ export async function openHostedDatasetProvisioner() {
     return makeHostedDatasetProvisioner({ config, authority, template,
       request: makeHostedFusekiRequest({config,transport}), closeAuthority: authority.close });
   } catch (error) { await authority.close(); throw error; }
+}
+
+// Nonactivated application-level coordinator. All SQL and issuer operations
+// are bound to one admitted configuration; no raw connection, fence token,
+// listener or signing key escapes the service-local protocol.
+export async function openHostedCoordinatorProtocol() {
+  const config=helperConfig.loadHostedHelperConfig('coordinator');
+  const transport=transportLoader.loadHostedHelperTransport(config);
+  const authority=await openHostedReservation('coordinator',false,config);
+  let issuer,closed=false;
+  const admit=()=>{
+    if(closed)deny();
+    config.assertCurrent();transport.assertCurrent();
+  };
+  try {
+    issuer=makeHostedIssuerClient(config,transport);
+    admit();
+    const protocol=makeHostedCoordinatorProtocol({secret:config.credentials.providerMacKey,
+      publicKey:config.credentials.claimIssuerPublicKey,providerOrigin:config.authorization.origins.provider,
+      authority,issue:(fence,dataset)=>issuer.issue(fence,dataset),admit});
+    return Object.freeze({...protocol,async close(){
+      if(closed)return;closed=true;
+      try{issuer.close();}finally{await authority.close();}
+    }});
+  }catch(error){try{issuer?.close();}finally{await authority.close();}throw error;}
 }

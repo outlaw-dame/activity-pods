@@ -496,6 +496,92 @@ try {
     await proveHostedFusekiRecovery({savedEnv,directory,operator,configFor,ticket:thirdTicket,root,
       proof:verifyScopedDatasetClaim(thirdTicket,claim.publicKey,ORIGIN)});
   }
+  // A separate SQL reader observes only an explicitly approved, expired
+  // pending claim. It cannot replay provisioning or mark an account complete.
+  await root.query(await fs.readFile(new URL('./pg-hosted-dataset-reconciliation.sql',import.meta.url),'utf8'));
+  await root.query('INSERT INTO '+SCHEMA+'.hosted_reservation_scopes VALUES($1,$2,$3,4) ON CONFLICT DO NOTHING',[ISSUER,PROVIDER,APP]);
+  await root.query('UPDATE '+SCHEMA+'.hosted_reservation_scopes SET daily_limit=4');
+  const recoveryLogin='paper_dataset_reconcile_login', recoveryPassword=mac();
+  await root.query('CREATE ROLE '+recoveryLogin+' LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '+ "'"+recoveryPassword+"'");
+  await root.query('GRANT paper_dataset_reconcile_reader TO '+recoveryLogin+' WITH INHERIT TRUE,SET FALSE,ADMIN FALSE');
+  const reader=restricted(recoveryLogin,recoveryPassword);
+  const recoveryKey=crypto.randomUUID(), recoveryHash=hashKey(APP,recoveryKey);
+  const recoveryDataset='claimtest-'+crypto.randomBytes(5).toString('hex'), recoveryWebid=ORIGIN+'/'+recoveryDataset;
+  const recoveryFp=Buffer.from(digest('short real lease for read-only reconciliation'),'hex');
+  const short=await raw.query(reserveSql,[PROVIDER,APP,recoveryHash,recoveryFp,recoveryDataset,recoveryWebid,4,12]);
+  const row=short.rows[0];
+  assert.equal(row.outcome,'reserved');
+  assert.equal((await raw.query('SELECT '+SCHEMA+'.hosted_start_side_effects($1,$2,$3,$4,$5) AS ok',
+    [PROVIDER,APP,recoveryHash,row.reservation_id,row.fence_token])).rows[0].ok,true);
+  assert.equal((await raw.query('SELECT '+SCHEMA+'.hosted_claim_signup_once($1,$2,$3,$4,$5,$6,$7) AS ok',
+    [PROVIDER,APP,recoveryHash,recoveryFp,row.reservation_id,recoveryDataset,recoveryWebid])).rows[0].ok,true);
+  await configFor('issuer');
+  const recoveryIssuer=await open(openHostedDatasetClaimIssuer);
+  const recoveryRequest=requestFor({fence:{appClientId:APP,idempotencyKey:recoveryKey,
+    reservationId:row.reservation_id,fenceToken:row.fence_token},dataset:recoveryDataset});
+  const recoveryTicket=verify(recoveryRequest,await recoveryIssuer.handleRequest(recoveryRequest));
+  await recoveryIssuer.close();
+  await configFor('dataset-admin');
+  const recoveryAdmin=await open(openHostedDatasetClaimAuthority);
+  assert.equal(await recoveryAdmin.consume(recoveryTicket),'admitted');
+  const recoveryProof=verifyScopedDatasetClaim(recoveryTicket,claim.publicKey,ORIGIN);
+  const observationSql='SELECT '+SCHEMA+'.hosted_expired_dataset_claim_is_pending($1,$2,$3,$4,$5,$6,$7) AS pending';
+  const observationArgs=[PROVIDER,APP,row.reservation_id,recoveryDataset,recoveryWebid,recoveryTicket.claim.expiresAtMs,recoveryProof.sha256];
+  const observe=async(args=observationArgs)=>(await reader.query(observationSql,args)).rows[0].pending;
+  const permitTable=SCHEMA+'.dataset_reconciliation_permits';
+  const permit=()=>root.query('INSERT INTO '+permitTable+'(login_name,provider_id,app_client_id,reservation_id,signed_ticket_sha256,valid_until) VALUES($1,$2,$3,$4,$5,clock_timestamp()+interval \'5 minutes\')',
+    [recoveryLogin,PROVIDER,APP,row.reservation_id,recoveryProof.sha256]);
+  assert.equal(await observe(),false,'No operator permit');
+  await permit();
+  assert.equal(await observe(),false,'Active lease not recoverable through expired-claim reader');
+  const tlsReader=(await reader.query('SELECT current_user AS login,(SELECT ssl FROM pg_catalog.pg_stat_ssl WHERE pid=pg_backend_pid()) AS tls')).rows[0];
+  assert.equal(tlsReader.login,recoveryLogin);assert.equal(tlsReader.tls,true);
+  const privileges=(await reader.query("SELECT count(*)::int AS n FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname=$1 AND has_function_privilege(current_user,p.oid,'EXECUTE')",[SCHEMA])).rows[0].n;
+  assert.equal(privileges,1);
+  for(const client of [raw,rawIssuer,adminRaw])await assert.rejects(client.query(observationSql,observationArgs),permission);
+  for(const sql of ['SELECT * FROM '+permitTable,'SELECT * FROM '+SCHEMA+'.reservations',
+    'SELECT * FROM paper_dataset_admin_proof.claims','DELETE FROM '+permitTable,
+    'UPDATE paper_dataset_admin_proof.claims SET state=\'created\'','SET ROLE paper_dataset_reconcile_reader'])
+    await assert.rejects(reader.query(sql),permission);
+  await assert.rejects(reader.query(consumeSql,[PROVIDER,row.reservation_id,recoveryDataset,recoveryWebid,recoveryTicket.claim.expiresAtMs,recoveryProof.sha256]),permission);
+  await assert.rejects(reader.query(reserveSql,[PROVIDER,APP,recoveryHash,recoveryFp,recoveryDataset,recoveryWebid,4,120]),permission);
+  await assert.rejects(reader.query('SELECT '+SCHEMA+'.complete($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)',
+    [PROVIDER,APP,recoveryHash,row.reservation_id,row.fence_token,recoveryWebid,recoveryWebid,'did:plc:aaaaaaaaaaaaaaaaaaaaaaaa',ORIGIN,recoveryProof.sha256]),permission);
+  // Wait for actual database lease expiration, not a fabricated clock or
+  // an edited historical lease/digest.
+  let expired=false;
+  for(let i=0;i<80;i++){
+    expired=(await root.query('SELECT lease_expires_at<=clock_timestamp() AS expired FROM '+SCHEMA+'.reservations WHERE reservation_id=$1',[row.reservation_id])).rows[0].expired;
+    if(expired)break;
+    await sleep(200);
+  }
+  assert(expired,'Short real lease must expire');
+  await assert.rejects(recoveryAdmin.consume(recoveryTicket));
+  await assert.rejects(recoveryAdmin.assertClaimCurrent(recoveryTicket));
+  assert.equal(await observe(),true);
+  for(const [index,value] of [[0,'https://other.up.railway.app/provider'],[1,'b'.repeat(64)],
+    [2,crypto.randomUUID()],[3,input.username],[4,webid],[5,recoveryTicket.claim.expiresAtMs+1],[6,Buffer.alloc(32,9)]]){
+    const wrong=[...observationArgs];wrong[index]=value;assert.equal(await observe(wrong),false);
+  }
+  // No permit implies no observation even with the exact old digest.
+  await root.query('DELETE FROM '+permitTable+' WHERE login_name=$1 AND reservation_id=$2',[recoveryLogin,row.reservation_id]);
+  assert.equal(await observe(),false);
+  // The operator may issue a fresh read-only permit without changing the
+  // original lease or ticket. Expired permits fail closed.
+  await root.query('INSERT INTO '+permitTable+'(login_name,provider_id,app_client_id,reservation_id,signed_ticket_sha256,issued_at,valid_until) VALUES($1,$2,$3,$4,$5,clock_timestamp()-interval \'2 minutes\',clock_timestamp()-interval \'1 minute\')',
+    [recoveryLogin,PROVIDER,APP,row.reservation_id,recoveryProof.sha256]);
+  assert.equal(await observe(),false);
+  await root.query('DELETE FROM '+permitTable+' WHERE login_name=$1 AND reservation_id=$2',[recoveryLogin,row.reservation_id]);
+  await permit();assert.equal(await observe(),true);
+  const unchanged=await root.query('SELECT r.state AS account_state,r.lease_expires_at,c.state AS claim_state,c.signed_ticket_sha256 FROM '+SCHEMA+'.reservations r JOIN paper_dataset_admin_proof.claims c USING(reservation_id) WHERE r.reservation_id=$1',[row.reservation_id]);
+  assert.equal(unchanged.rows[0].account_state,'side_effects_started');
+  assert.equal(unchanged.rows[0].claim_state,'pending');
+  assert.equal(unchanged.rows[0].lease_expires_at.getTime(),recoveryTicket.claim.expiresAtMs);
+  assert.deepEqual(unchanged.rows[0].signed_ticket_sha256,recoveryProof.sha256);
+  await recoveryAdmin.close();
+  console.log('HOSTED_DATASET_EXPIRED_RECONCILIATION '+JSON.stringify({realPg18:true,verifiedTls:true,
+    actualLeaseExpiry:true,exactPermitAndDigest:true,wrongScopeDenied:true,withdrawalDenied:true,expiredPermitDenied:true,
+    noProvisionOrCompletion:true,originalLeaseUnchanged:true,productionReleased:false}));
   console.log('HOSTED_RESERVATION_TLS_PROOF ' + JSON.stringify({
     realPg18: true, verifiedTls: true, wrongHostnameDenied: true,
     exactRolePrivileges: true, scopeWithdrawalDenied: true, crossOwnerDenied: true,

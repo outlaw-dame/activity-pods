@@ -122,6 +122,33 @@ describe('link previews', () => {
     }
   });
 
+  test('slow safety lookups do not use up the page fetch budget', async () => {
+    const http = require('http');
+    const server = http.createServer((req, res) => {
+      if (req.url === '/start') {
+        res.writeHead(302, { location: '/clean' });
+        return res.end();
+      }
+      res.writeHead(200, { 'content-type': 'text/html' });
+      return res.end('<html><head><meta property="og:title" content="Clean"></head></html>');
+    });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    const base = `http://127.0.0.1:${server.address().port}`;
+    process.env.ALLOW_PRIVATE_PREVIEW_FETCHES = '1';
+    // Two lookups that each take most of the lookup timeout, then fail open:
+    // 5 s in all, more than the 4 s page budget.
+    jest.doMock('../utils/link-safety', () => ({
+      linkSafety: () => ({ isListed: () => new Promise(resolve => setTimeout(() => resolve(false), 2_500)) })
+    }));
+    try {
+      const { fetchOpenGraph } = require('../utils/opengraph');
+      const card = await fetchOpenGraph(`${base}/start`);
+      expect(card?.title).toBe('Clean');
+    } finally {
+      server.close();
+    }
+  }, 15_000);
+
   test('a listed link gets no card, and its page is never fetched', async () => {
     const pageFetch = jest.fn();
     jest.doMock('node-fetch', () => pageFetch);

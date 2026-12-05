@@ -491,3 +491,18 @@ export async function openHostedDatasetClaimIssuerServer() {
 export function openHostedDatasetClaimAuthority() {
   return openHostedReservation('dataset-admin');
 }
+
+// Nonactivated storage candidate: share the exact SQL and TLS admission
+// snapshot. No server registration, canonical completion or raw SQL.
+export async function openHostedDatasetProvisioner() {
+  const config = helperConfig.loadHostedHelperConfig('dataset-admin');
+  const transport = transportLoader.loadHostedFusekiTransport(config);
+  const { makeHostedFusekiRequest, makeHostedDatasetProvisioner } = await import('./hosted-fuseki-provisioning.mjs');
+  const { default: template } = await import('@semapps/triplestore/dist/templates/secure-dataset.ttl.js');
+  const authority = await openHostedReservation('dataset-admin', false, config);
+  try {
+    config.assertCurrent();
+    return makeHostedDatasetProvisioner({ config, authority, template,
+      request: makeHostedFusekiRequest({config,transport}), closeAuthority: authority.close });
+  } catch (error) { await authority.close(); throw error; }
+}

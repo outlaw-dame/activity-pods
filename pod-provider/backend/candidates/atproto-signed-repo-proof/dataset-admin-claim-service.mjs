@@ -25,7 +25,6 @@ function fail(code='DATASET_ADMIN_CLAIM_REFUSED',httpStatus=403){
   error.code=code;error.httpStatus=httpStatus;throw error;
 }
 function disposable(){
-  if(isHostedStaging())return true;
   return process.env.NODE_ENV==='test'&&
     process.env.ATPROTO_FUSEKI_ISOLATION_DISPOSABLE==='confirmed'&&
     process.env.ATPROTO_REPO_PROOF_DISPOSABLE==='confirmed'&&
@@ -259,6 +258,9 @@ export function makeDisposableDatasetAdminHttpServer({admin,port=3042}={}){
         'cache-control':'no-store','content-length':Buffer.byteLength(value)});
       res.end(value);
     };
+    if(!disposable()){
+      answer(403,{error:'Forbidden'});return;
+    }
     if(req.url!=='/v1/provision'||req.method!=='POST'){
       answer(404,{error:'NotFound'});return;
     }
@@ -277,6 +279,7 @@ export function makeDisposableDatasetAdminHttpServer({admin,port=3042}={}){
         chunks.push(chunk);
       }
       const body=JSON.parse(Buffer.concat(chunks,total).toString('utf8'));
+      if(!disposable())fail('DATASET_ADMIN_SERVER_NOT_RELEASED');
       object(body,['ticket']);
       const result=await admin.provision(body.ticket);
       answer(200,{created:result.created,idempotent:result.idempotent});
@@ -299,6 +302,7 @@ export function makeDisposableDatasetAdminHttpServer({admin,port=3042}={}){
   Object.defineProperty(server, 'listen', {
     configurable: false, writable: false,
     value(portNumber, hostname, callback) {
+      if (!disposable()) fail('DATASET_ADMIN_SERVER_NOT_RELEASED');
       if (arguments.length < 2 || arguments.length > 3 ||
           portNumber !== 3042 || hostname !== '127.0.0.1' ||
           (callback !== undefined && typeof callback !== 'function')) {

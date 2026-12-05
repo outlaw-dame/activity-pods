@@ -178,7 +178,7 @@ function writeAuthorization(text, perms = 0o600) {
   return file;
 }
 
-test('the cached authorization closes the moment it expires', () => {
+test('the signed authorization closes the moment it expires', () => {
   let clock = NOW * 1000;
   mode._resetForTests({ trustedKeys: [signer.spki] });
   const file = writeAuthorization(sign(payload({ expiresAt: NOW + 120 })));

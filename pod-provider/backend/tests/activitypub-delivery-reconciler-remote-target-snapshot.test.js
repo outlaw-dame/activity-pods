@@ -7,7 +7,7 @@ const service = require('../services/activitypub-delivery-reconciler.service');
 const {
   buildDeliveryPlanV1,
   resolveRemoteDeliveryTargetWithCache
-} = require('../utils/activitypub-delivery-planner');
+} = require('../utils/activitypub-delivery-planner.mts');
 
 const LOCAL_ACTOR = 'https://pods.example/alice';
 const REMOTE_ACTOR = 'https://remote.example/users/bob';

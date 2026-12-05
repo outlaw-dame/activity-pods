@@ -4,8 +4,8 @@ const urlJoin = require('url-join');
 const QueueMixin = require('moleculer-bull');
 const { as, sec } = require('@semapps/ontologies');
 const semappsActivityPubPackage = require('@semapps/activitypub/package.json');
-const { buildDeliveryPlanV1 } = require('../utils/activitypub-delivery-planner');
-const { sanitizeDeliveryActivity } = require('../utils/activitypub-delivery-plan');
+const { buildDeliveryPlanV1 } = require('../utils/activitypub-delivery-planner.mts');
+const { sanitizeDeliveryActivity } = require('../utils/activitypub-delivery-plan.mts');
 const {
   DELIVERY_HANDOFF_QUEUE,
   enqueueDeliveryHandoff,

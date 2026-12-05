@@ -35,7 +35,7 @@ const native = load(path.join(backend, 'services/utils/atproto-sai-native-fence.
   moleculer: { Errors: { MoleculerError } },
   '../../candidates/atproto-signed-repo-proof/pod-account-lookup.cjs': account,
   '../../candidates/atproto-signed-repo-proof/pod-consent-fence.cjs': consent,
-  '../../utils/atproto-canonical-pg-authority': {
+  '../../utils/atproto-canonical-pg-authority.mts': {
     getProviderAtprotoPgAuthority: (...args) => getPgAuthority(...args)
   }
 });

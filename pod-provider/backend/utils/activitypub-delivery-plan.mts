@@ -1,35 +1,73 @@
-'use strict';
+import crypto from 'crypto';
 
-const crypto = require('crypto');
+type JsonObject = Record<string, unknown>;
+export type DeliveryVisibility = 'public' | 'unlisted' | 'followers' | 'direct';
+export interface ContextState {
+  prefixes: Map<string, string>;
+  aliases: Map<string, string>;
+}
+export interface DeliveryPlanIntentInput {
+  activityId: unknown;
+  actorUri: unknown;
+  localRecipientUris?: unknown[];
+  remoteRecipientUris?: unknown[];
+}
+export interface LocalDeliveryTarget {
+  actorUri: string;
+  dataset: string;
+  inboxUri: string;
+}
+export interface RemoteDeliveryTarget {
+  actorUri: string;
+  inboxUrl: string;
+  sharedInboxUrl?: string;
+  targetDomain: string;
+}
+export interface DeliveryPlanMeta {
+  visibility: DeliveryVisibility;
+  isPublicActivity: boolean;
+  isPublicIndexable?: boolean;
+  searchConsent?: JsonObject | null;
+}
+export interface DeliveryPlanV1 {
+  schema: typeof DELIVERY_PLAN_SCHEMA;
+  intentId: string;
+  activityId: string;
+  actorUri: string;
+  activity: JsonObject;
+  localRecipients: LocalDeliveryTarget[];
+  remoteRecipients: RemoteDeliveryTarget[];
+  meta: DeliveryPlanMeta;
+}
 
-const DELIVERY_PLAN_SCHEMA = 'ap.delivery-plan.v1';
-const DELIVERY_PLAN_FIXTURE_SHA256 = '0d38040d212f781deb71fc8a62c9f4a6bef60ef977414369e9b8a41df0d1b09a';
-const DELIVERY_PLAN_JSON_SCHEMA_SHA256 = '36ca416cc862c895ca87ff00a85facdd9ad171d9e214e9d0685e4c46fef5d6af';
+export const DELIVERY_PLAN_SCHEMA = 'ap.delivery-plan.v1';
+export const DELIVERY_PLAN_FIXTURE_SHA256 = '0d38040d212f781deb71fc8a62c9f4a6bef60ef977414369e9b8a41df0d1b09a';
+export const DELIVERY_PLAN_JSON_SCHEMA_SHA256 = '36ca416cc862c895ca87ff00a85facdd9ad171d9e214e9d0685e4c46fef5d6af';
 const VISIBILITIES = new Set(['public', 'unlisted', 'followers', 'direct']);
 const PLAN_KEYS = new Set(['schema', 'intentId', 'activityId', 'actorUri', 'activity', 'localRecipients', 'remoteRecipients', 'meta']);
 const LOCAL_TARGET_KEYS = new Set(['actorUri', 'dataset', 'inboxUri']);
 const REMOTE_TARGET_KEYS = new Set(['actorUri', 'inboxUrl', 'sharedInboxUrl', 'targetDomain']);
 const META_KEYS = new Set(['visibility', 'isPublicActivity', 'isPublicIndexable', 'searchConsent']);
-const APDM_INTENT_ID_PATTERN = /^apdm-v1-[a-f0-9]{64}$/u;
+export const APDM_INTENT_ID_PATTERN = /^apdm-v1-[a-f0-9]{64}$/u;
 const ACTIVITYSTREAMS_NAMESPACE = 'https://www.w3.org/ns/activitystreams#';
 const ADDRESSING_TERMS = new Set(['to', 'bto', 'cc', 'bcc', 'audience']);
 const PUBLIC_ADDRESSES = new Set([`${ACTIVITYSTREAMS_NAMESPACE}Public`, 'as:Public', 'Public']);
 // eslint-disable-next-line no-control-regex -- Deliberately match individual control or ignorable code points at this input boundary.
 const UNSAFE_TOKEN_PATTERN = /[\s\u0000-\u001f\u007f]/u;
 
-function isNonEmptyString(value) {
+function isNonEmptyString(value: unknown): boolean {
   return typeof value === 'string' && value.length > 0;
 }
 
-function isCleanString(value) {
-  return isNonEmptyString(value) && !UNSAFE_TOKEN_PATTERN.test(value);
+function isCleanString(value: unknown): boolean {
+  return isNonEmptyString(value) && !UNSAFE_TOKEN_PATTERN.test(value as string);
 }
 
-function hasOnlyKeys(value, allowed) {
+function hasOnlyKeys(value: object, allowed: Set<string>): boolean {
   return Object.keys(value).every(key => allowed.has(key));
 }
 
-function assertDenseArray(value, label) {
+function assertDenseArray(value: unknown[], label: string): void {
   for (let index = 0; index < value.length; index += 1) {
     if (!Object.prototype.hasOwnProperty.call(value, index)) {
       throw new TypeError(`Cannot ${label} sparse array`);
@@ -37,10 +75,10 @@ function assertDenseArray(value, label) {
   }
 }
 
-function parseHttpUrl(value) {
+function parseHttpUrl(value: unknown): URL | null {
   if (!isCleanString(value)) return null;
   try {
-    const parsed = new URL(value);
+    const parsed = new URL(value as string);
     if (!['http:', 'https:'].includes(parsed.protocol)) return null;
     if (parsed.username || parsed.password) return null;
     return parsed;
@@ -49,38 +87,38 @@ function parseHttpUrl(value) {
   }
 }
 
-function parseDeliveryEndpointUrl(value) {
+export function parseDeliveryEndpointUrl(value: unknown): URL | null {
   const parsed = parseHttpUrl(value);
-  if (!parsed || value.includes('#')) return null;
+  if (!parsed || (value as string).includes('#')) return null;
   return normalizeDeliveryTargetDomain(parsed.hostname) ? parsed : null;
 }
 
-function normalizeDeliveryTargetDomain(value) {
+export function normalizeDeliveryTargetDomain(value: unknown): string | null {
   if (!isCleanString(value)) return null;
-  const normalized = value.toLowerCase().replace(/\.+$/u, '');
+  const normalized = (value as string).toLowerCase().replace(/\.+$/u, '');
   return normalized.length > 0 ? normalized : null;
 }
 
-function isHttpUrl(value) {
+function isHttpUrl(value: unknown): boolean {
   return Boolean(parseHttpUrl(value));
 }
 
-function normalizeId(value) {
+function normalizeId(value: unknown): unknown {
   if (typeof value === 'string') return value;
-  if (value && typeof value === 'object' && !Array.isArray(value)) return value.id || value['@id'] || null;
+  if (value && typeof value === 'object' && !Array.isArray(value)) return (value as JsonObject).id || (value as JsonObject)['@id'] || null;
   return null;
 }
 
-function normalizeAddresses(value) {
-  const values = Array.isArray(value) ? value : [value];
-  return values.map(normalizeId).filter(item => typeof item === 'string');
+function normalizeAddresses(value: unknown): string[] {
+  const values: unknown[] = Array.isArray(value) ? value : [value];
+  return values.map(normalizeId).filter((item): item is string => typeof item === 'string');
 }
 
-function resolveAddressingDefinition(definition, prefixes) {
+function resolveAddressingDefinition(definition: unknown, prefixes: Map<string, string>): string | null {
   const raw = typeof definition === 'string'
     ? definition
     : definition && typeof definition === 'object' && !Array.isArray(definition)
-      ? definition['@id']
+      ? (definition as JsonObject)['@id']
       : null;
   if (typeof raw !== 'string') return null;
   if (raw.startsWith(ACTIVITYSTREAMS_NAMESPACE)) {
@@ -96,10 +134,10 @@ function resolveAddressingDefinition(definition, prefixes) {
   return ADDRESSING_TERMS.has(raw) ? raw : null;
 }
 
-function buildContextState(context, inherited) {
-  const prefixes = new Map(inherited?.prefixes || [['as', ACTIVITYSTREAMS_NAMESPACE]]);
-  const aliases = new Map(inherited?.aliases || []);
-  const entries = Array.isArray(context) ? context : context === undefined ? [] : [context];
+function buildContextState(context: unknown, inherited?: ContextState): ContextState {
+  const prefixes = new Map<string, string>(inherited?.prefixes || [['as', ACTIVITYSTREAMS_NAMESPACE]]);
+  const aliases = new Map<string, string>(inherited?.aliases || []);
+  const entries: unknown[] = Array.isArray(context) ? context : context === undefined ? [] : [context];
 
   for (const entry of entries) {
     if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
@@ -107,7 +145,7 @@ function buildContextState(context, inherited) {
       const raw = typeof definition === 'string'
         ? definition
         : definition && typeof definition === 'object' && !Array.isArray(definition)
-          ? definition['@id']
+          ? (definition as JsonObject)['@id']
           : null;
       if (raw === ACTIVITYSTREAMS_NAMESPACE) prefixes.set(key, ACTIVITYSTREAMS_NAMESPACE);
     }
@@ -119,7 +157,7 @@ function buildContextState(context, inherited) {
   return { prefixes, aliases };
 }
 
-function canonicalAddressingTerm(key, state) {
+function canonicalAddressingTerm(key: string, state: ContextState): string | null {
   if (ADDRESSING_TERMS.has(key)) return key;
   if (key.startsWith(ACTIVITYSTREAMS_NAMESPACE)) {
     const term = key.slice(ACTIVITYSTREAMS_NAMESPACE.length);
@@ -134,17 +172,17 @@ function canonicalAddressingTerm(key, state) {
   return state.aliases.get(key) || null;
 }
 
-function addressingValues(activity, term) {
+export function addressingValues(activity: unknown, term: string): string[] {
   if (!activity || typeof activity !== 'object' || Array.isArray(activity)) return [];
-  const state = buildContextState(activity['@context']);
-  const values = [];
+  const state = buildContextState((activity as JsonObject)['@context']);
+  const values: string[] = [];
   for (const [key, value] of Object.entries(activity)) {
     if (canonicalAddressingTerm(key, state) === term) values.push(...normalizeAddresses(value));
   }
   return values;
 }
 
-function isActorFollowersAddress(value, actorUri) {
+export function isActorFollowersAddress(value: unknown, actorUri: unknown): boolean {
   if (typeof value !== 'string' || typeof actorUri !== 'string') return false;
   try {
     const address = new URL(value);
@@ -159,23 +197,23 @@ function isActorFollowersAddress(value, actorUri) {
   }
 }
 
-function determineActivityVisibility(activity) {
+export function determineActivityVisibility(activity: unknown): DeliveryVisibility {
   const to = addressingValues(activity, 'to');
   const cc = addressingValues(activity, 'cc');
   if (to.some(value => PUBLIC_ADDRESSES.has(value))) return 'public';
   if (cc.some(value => PUBLIC_ADDRESSES.has(value))) return 'unlisted';
-  const actorUri = normalizeId(activity?.actor);
+  const actorUri = normalizeId((activity as JsonObject | null | undefined)?.actor);
   if (actorUri && to.some(value => isActorFollowersAddress(value, actorUri))) return 'followers';
   return 'direct';
 }
 
-function hasSenderFollowersAudience(activity) {
-  const actorUri = normalizeId(activity?.actor);
+export function hasSenderFollowersAudience(activity: unknown): boolean {
+  const actorUri = normalizeId((activity as JsonObject | null | undefined)?.actor);
   return Boolean(actorUri && addressingValues(activity, 'audience').some(value => isActorFollowersAddress(value, actorUri)));
 }
 
-function getExplicitConcreteRecipientUris(activity) {
-  const actorUri = normalizeId(activity?.actor);
+export function getExplicitConcreteRecipientUris(activity: unknown): string[] {
+  const actorUri = normalizeId((activity as JsonObject | null | undefined)?.actor);
   const addresses = [...ADDRESSING_TERMS].flatMap(term => addressingValues(activity, term));
   return [...new Set(addresses.filter(value => {
     if (PUBLIC_ADDRESSES.has(value)) return false;
@@ -184,12 +222,12 @@ function getExplicitConcreteRecipientUris(activity) {
   }))];
 }
 
-function containsBlindAudienceFields(value, seen = new WeakSet(), inheritedContext) {
+export function containsBlindAudienceFields(value: unknown, seen = new WeakSet<object>(), inheritedContext?: ContextState): boolean {
   if (!value || typeof value !== 'object') return false;
   if (seen.has(value)) return false;
   seen.add(value);
   if (Array.isArray(value)) return value.some(item => containsBlindAudienceFields(item, seen, inheritedContext));
-  const state = buildContextState(value['@context'], inheritedContext);
+  const state = buildContextState((value as JsonObject)['@context'], inheritedContext);
   if (Object.keys(value).some(key => {
     const term = canonicalAddressingTerm(key, state);
     return term === 'bto' || term === 'bcc';
@@ -197,7 +235,7 @@ function containsBlindAudienceFields(value, seen = new WeakSet(), inheritedConte
   return Object.values(value).some(item => containsBlindAudienceFields(item, seen, state));
 }
 
-function sanitizeDeliveryActivity(value, seen = new WeakSet(), inheritedContext) {
+export function sanitizeDeliveryActivity(value: unknown, seen = new WeakSet<object>(), inheritedContext?: ContextState): unknown {
   if (value === null) return null;
   if (Array.isArray(value)) {
     assertDenseArray(value, 'sanitize');
@@ -222,8 +260,8 @@ function sanitizeDeliveryActivity(value, seen = new WeakSet(), inheritedContext)
       }
       if (seen.has(value)) throw new TypeError('Cannot sanitize cyclic ActivityPub delivery payload');
       seen.add(value);
-      const state = buildContextState(value['@context'], inheritedContext);
-      const output = {};
+      const state = buildContextState((value as JsonObject)['@context'], inheritedContext);
+      const output: JsonObject = {};
       for (const [key, item] of Object.entries(value)) {
         const term = canonicalAddressingTerm(key, state);
         if (term === 'bto' || term === 'bcc') continue;
@@ -243,37 +281,39 @@ function sanitizeDeliveryActivity(value, seen = new WeakSet(), inheritedContext)
   }
 }
 
-function validateLocalRecipient(target) {
+function validateLocalRecipient(target: unknown): boolean {
+  const t = target as JsonObject;
   return Boolean(
     target &&
       typeof target === 'object' &&
       !Array.isArray(target) &&
       hasOnlyKeys(target, LOCAL_TARGET_KEYS) &&
-      isHttpUrl(target.actorUri) &&
-      isCleanString(target.dataset) &&
-      parseDeliveryEndpointUrl(target.inboxUri)
+      isHttpUrl(t.actorUri) &&
+      isCleanString(t.dataset) &&
+      parseDeliveryEndpointUrl(t.inboxUri)
   );
 }
 
-function validateRemoteRecipient(target) {
+function validateRemoteRecipient(target: unknown): boolean {
+  const t = target as JsonObject;
   if (!(
     target &&
     typeof target === 'object' &&
     !Array.isArray(target) &&
     hasOnlyKeys(target, REMOTE_TARGET_KEYS) &&
-    isHttpUrl(target.actorUri) &&
-    parseDeliveryEndpointUrl(target.inboxUrl) &&
-    (target.sharedInboxUrl === undefined || parseDeliveryEndpointUrl(target.sharedInboxUrl)) &&
-    isCleanString(target.targetDomain)
+    isHttpUrl(t.actorUri) &&
+    parseDeliveryEndpointUrl(t.inboxUrl) &&
+    (t.sharedInboxUrl === undefined || parseDeliveryEndpointUrl(t.sharedInboxUrl)) &&
+    isCleanString(t.targetDomain)
   )) return false;
 
-  const deliveryUrl = target.sharedInboxUrl || target.inboxUrl;
+  const deliveryUrl = t.sharedInboxUrl || t.inboxUrl;
   const parsed = parseDeliveryEndpointUrl(deliveryUrl);
   const expectedDomain = parsed && normalizeDeliveryTargetDomain(parsed.hostname);
-  return Boolean(expectedDomain && target.targetDomain === expectedDomain);
+  return Boolean(expectedDomain && t.targetDomain === expectedDomain);
 }
 
-function canonicalize(value) {
+export function canonicalize(value: unknown): string {
   if (value === null) return 'null';
   if (Array.isArray(value)) {
     assertDenseArray(value, 'canonicalize');
@@ -294,7 +334,7 @@ function canonicalize(value) {
       }
       return `{${Object.keys(value)
         .sort()
-        .map(key => `${JSON.stringify(key)}:${canonicalize(value[key])}`)
+        .map(key => `${JSON.stringify(key)}:${canonicalize((value as JsonObject)[key])}`)
         .join(',')}}`;
     }
     default:
@@ -302,7 +342,7 @@ function canonicalize(value) {
   }
 }
 
-function computeDeliveryPlanIntentId({ activityId, actorUri, localRecipientUris = [], remoteRecipientUris = [] }) {
+export function computeDeliveryPlanIntentId({ activityId, actorUri, localRecipientUris = [], remoteRecipientUris = [] }: DeliveryPlanIntentInput): string {
   const material = canonicalize({
     schema: DELIVERY_PLAN_SCHEMA,
     activityId,
@@ -313,11 +353,11 @@ function computeDeliveryPlanIntentId({ activityId, actorUri, localRecipientUris 
   return `apdm-v1-${crypto.createHash('sha256').update(material).digest('hex')}`;
 }
 
-function hasDuplicate(values) {
+function hasDuplicate(values: unknown[]): boolean {
   return new Set(values).size !== values.length;
 }
 
-function validateSemanticInvariants(plan) {
+function validateSemanticInvariants(plan: DeliveryPlanV1): boolean {
   const embeddedActivityId = normalizeId(plan.activity.id || plan.activity['@id']);
   const embeddedActorUri = normalizeId(plan.activity.actor);
   if (embeddedActivityId !== plan.activityId || embeddedActorUri !== plan.actorUri) return false;
@@ -349,8 +389,9 @@ function validateSemanticInvariants(plan) {
   return plan.intentId === expectedIntentId;
 }
 
-function validateDeliveryPlanV1(plan) {
-  if (!plan || typeof plan !== 'object' || Array.isArray(plan)) return false;
+export function validateDeliveryPlanV1(input: unknown): boolean {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return false;
+  const plan = input as DeliveryPlanV1;
   if (!hasOnlyKeys(plan, PLAN_KEYS)) return false;
   if (plan.schema !== DELIVERY_PLAN_SCHEMA) return false;
   if (!APDM_INTENT_ID_PATTERN.test(plan.intentId || '')) return false;
@@ -373,26 +414,6 @@ function validateDeliveryPlanV1(plan) {
   return validateSemanticInvariants(plan);
 }
 
-function deliveryPlanFingerprint(value) {
+export function deliveryPlanFingerprint(value: unknown): string {
   return crypto.createHash('sha256').update(canonicalize(value)).digest('hex');
 }
-
-module.exports = {
-  APDM_INTENT_ID_PATTERN,
-  DELIVERY_PLAN_SCHEMA,
-  DELIVERY_PLAN_FIXTURE_SHA256,
-  DELIVERY_PLAN_JSON_SCHEMA_SHA256,
-  addressingValues,
-  canonicalize,
-  computeDeliveryPlanIntentId,
-  containsBlindAudienceFields,
-  deliveryPlanFingerprint,
-  determineActivityVisibility,
-  getExplicitConcreteRecipientUris,
-  hasSenderFollowersAudience,
-  isActorFollowersAddress,
-  normalizeDeliveryTargetDomain,
-  parseDeliveryEndpointUrl,
-  sanitizeDeliveryActivity,
-  validateDeliveryPlanV1
-};

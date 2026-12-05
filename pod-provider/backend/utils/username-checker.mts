@@ -1,5 +1,3 @@
-'use strict';
-
 /**
  * Username moderation pipeline — Phase 1 deterministic core
  *
@@ -13,15 +11,72 @@
  *   G  Protected namespaces — exact + canonical exact match
  */
 
-const { isConfusing, rectifyConfusion } = require('unicode-confusables');
-const { Profanity, ProfanityOptions } = require('@2toad/profanity');
-const { distance } = require('fastest-levenshtein');
-const blockedConfig = require('../config/moderation/blocked-terms.json');
-const reservedConfig = require('../config/moderation/reserved-names.json');
+import { createRequire } from 'node:module';
+import { isConfusing, rectifyConfusion } from 'unicode-confusables';
+import { Profanity, ProfanityOptions } from '@2toad/profanity';
+import { distance } from 'fastest-levenshtein';
+
+interface BlockedTerm {
+  term: string;
+  category: string;
+  severity: 'block' | 'review';
+  matchModes: string[];
+}
+interface BlockedTermsConfig {
+  version: string;
+  terms: BlockedTerm[];
+}
+interface ReservedNamesConfig {
+  version: string;
+  reserved: string[];
+}
+export type UsernameDecision = 'allow' | 'block' | 'review';
+export interface UsernameScores {
+  confusableDetected?: boolean;
+  fuzzyScore?: number;
+  fuzzyMatchedTerm?: string | null;
+}
+export interface UsernameArtifacts {
+  raw: unknown;
+  normalized: string | null;
+  canonical: string | null;
+  skeleton: string | null;
+}
+export interface UsernameCheckResult {
+  decision: UsernameDecision;
+  reasons: string[];
+  message: string | null;
+  scores: UsernameScores;
+  artifacts: UsernameArtifacts;
+  policyVersion: string;
+}
+type ShapeResult = { ok: true } | { ok: false; reason: string; message: string };
+interface LexicalResult {
+  blocked: boolean;
+  severity: 'block' | 'review' | null;
+  matchedTerm: string | null;
+  reason: string | null;
+}
+interface FuzzyResult {
+  blocked: boolean;
+  severity: 'block' | 'review' | null;
+  matchedTerm: string | null;
+  score: number;
+}
+interface NamespaceResult {
+  blocked: boolean;
+  severity?: 'block';
+  reason: string | null;
+}
+
+// JSON is loaded with require so that it stays synchronous and is shared with CommonJS callers.
+const require = createRequire(import.meta.url);
+const blockedConfig = require('../config/moderation/blocked-terms.json') as BlockedTermsConfig;
+const reservedConfig = require('../config/moderation/reserved-names.json') as ReservedNamesConfig;
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
-const POLICY_VERSION = blockedConfig.version;
+export const POLICY_VERSION = blockedConfig.version;
 
 // Username shape constraints
 const MIN_LEN = 3;
@@ -39,7 +94,7 @@ const ALL_NUMERIC = /^\d+$/;
 const EMAIL_LIKE = /^[^@]+@[^@]+$/;
 
 // Leet-speak map for canonicalization
-const LEET_MAP = {
+const LEET_MAP: Record<string, string> = {
   0: 'o',
   1: 'i',
   3: 'e',
@@ -80,7 +135,7 @@ const reservedList = reservedConfig.reserved.map(s => s.toLowerCase());
 const HARD_BLOCK_TOLERANCE = 0.1; // >= 90% similar → block
 const REVIEW_TOLERANCE = 0.15; // >= 85% similar → review
 
-function similarityScore(a, b) {
+function similarityScore(a: string, b: string): number {
   // Normalized similarity: 0..100 (100 = identical)
   if (a === b) return 100;
   const maxLen = Math.max(a.length, b.length);
@@ -90,7 +145,7 @@ function similarityScore(a, b) {
 
 // ─── Stage A: shape validation ────────────────────────────────────────────────
 
-function validateShape(username) {
+function validateShape(username: unknown): ShapeResult {
   if (typeof username !== 'string' || username.length === 0) {
     return { ok: false, reason: 'invalid_empty', message: 'Username is required' };
   }
@@ -133,7 +188,7 @@ function validateShape(username) {
 
 // ─── Stage B: Unicode normalization ──────────────────────────────────────────
 
-function normalizeUnicode(raw) {
+function normalizeUnicode(raw: string): string {
   let s = raw;
   // NFKC: decompose + compose, maps ﬁ→fi, ² →2, etc.
   s = s.normalize('NFKC');
@@ -152,7 +207,9 @@ function normalizeUnicode(raw) {
 
 // ─── Stage C: Unicode security ────────────────────────────────────────────────
 
-function analyzeUnicodeSecurity(normalized) {
+function analyzeUnicodeSecurity(normalized: string): {
+  hasInvisible: boolean; hasMixedScript: boolean; isConfusableChar: boolean; skeleton: string;
+} {
   const hasInvisible = normalized.length === 0 || /[\u200B-\u200F\uFEFF]/.test(normalized);
   const hasMixedScript = detectMixedScript(normalized);
   const isConfusableChar = isConfusing(normalized);
@@ -165,7 +222,7 @@ function analyzeUnicodeSecurity(normalized) {
  * Rough mixed-script detector: if the string contains both Latin (a-z0-9)
  * and non-Latin non-ASCII characters (Cyrillic, Greek, etc.), flag it.
  */
-function detectMixedScript(s) {
+function detectMixedScript(s: string): boolean {
   const hasLatin = /[a-z0-9._-]/.test(s);
   // eslint-disable-next-line no-control-regex -- Deliberately match individual control or ignorable code points at this input boundary.
   const hasNonLatin = /[^\x00-\x7F]/.test(s);
@@ -180,7 +237,7 @@ function detectMixedScript(s) {
  * ASCII chars like 'm'→'rn', corrupting the leet-decode result.
  * Confusable-skeleton logic lives exclusively in Stage C (analyzeUnicodeSecurity).
  */
-function canonicalize(normalized) {
+function canonicalize(normalized: string): string {
   let s = normalized;
   // 1. Remove separators
   s = s.replace(/[._-]/g, '');
@@ -199,7 +256,7 @@ function canonicalize(normalized) {
  * Run @2toad/profanity and custom blocklist against multiple forms.
  * Returns { blocked: bool, severity: 'block'|'review'|null, matchedTerm: string|null }
  */
-function checkLexical(forms) {
+function checkLexical(forms: string[]): LexicalResult {
   for (const form of forms) {
     // @2toad/profanity (covers standard English profanity)
     if (profanityFilter.exists(form)) {
@@ -233,14 +290,13 @@ function checkLexical(forms) {
 
 // ─── Stage F: fuzzy matching ──────────────────────────────────────────────────
 
-function checkFuzzy(canonical) {
+function checkFuzzy(canonical: string): FuzzyResult {
   const len = canonical.length;
   // Very short strings get strict exact-only treatment to avoid false positives
   if (len < 4) return { blocked: false, severity: null, matchedTerm: null, score: 0 };
 
   let bestScore = 0;
-  let bestTerm = null;
-  let bestSeverity = null;
+  let bestTerm: string | null = null;
 
   for (const term of allBlockedTermStrings) {
     // Only fuzzy-check terms where matchModes includes 'fuzzy'
@@ -251,7 +307,6 @@ function checkFuzzy(canonical) {
     if (score > bestScore) {
       bestScore = score;
       bestTerm = term;
-      bestSeverity = entry.severity;
     }
   }
 
@@ -261,7 +316,6 @@ function checkFuzzy(canonical) {
     if (score > bestScore) {
       bestScore = score;
       bestTerm = reserved;
-      bestSeverity = 'block';
     }
   }
 
@@ -279,7 +333,7 @@ function checkFuzzy(canonical) {
 
 // ─── Stage G: protected namespace check ──────────────────────────────────────
 
-function checkProtectedNamespace(normalized, canonical) {
+function checkProtectedNamespace(normalized: string, canonical: string): NamespaceResult {
   if (reservedSet.has(normalized)) {
     return { blocked: true, severity: 'block', reason: 'reserved_exact' };
   }
@@ -302,9 +356,9 @@ function checkProtectedNamespace(normalized, canonical) {
  * @param {string} rawUsername
  * @returns {{ decision: 'allow'|'block'|'review', reasons: string[], scores: object, artifacts: object, policyVersion: string }}
  */
-function checkUsername(rawUsername) {
-  const reasons = [];
-  const scores = {};
+export function checkUsername(rawUsername: unknown): UsernameCheckResult {
+  const reasons: string[] = [];
+  const scores: UsernameScores = {};
 
   // Stage A: shape
   const shapeResult = validateShape(rawUsername);
@@ -320,7 +374,7 @@ function checkUsername(rawUsername) {
   }
 
   // Stage B: normalize
-  const normalized = normalizeUnicode(rawUsername);
+  const normalized = normalizeUnicode(rawUsername as string);
   if (!normalized) {
     return {
       decision: 'block',
@@ -374,14 +428,14 @@ function checkUsername(rawUsername) {
     if (lexResult.severity === 'block') {
       return {
         decision: 'block',
-        reasons: [lexResult.reason],
+        reasons: [lexResult.reason as string],
         message: 'Username not allowed',
         scores,
         artifacts: { raw: rawUsername, normalized, canonical, skeleton },
         policyVersion: POLICY_VERSION
       };
     }
-    reasons.push(lexResult.reason);
+    reasons.push(lexResult.reason as string);
   }
 
   // Stage F: fuzzy
@@ -424,7 +478,7 @@ function checkUsername(rawUsername) {
   if (nsResult.blocked) {
     return {
       decision: 'block',
-      reasons: [nsResult.reason],
+      reasons: [nsResult.reason as string],
       message: 'This username is reserved',
       scores,
       artifacts: { raw: rawUsername, normalized, canonical, skeleton },
@@ -444,5 +498,3 @@ function checkUsername(rawUsername) {
     policyVersion: POLICY_VERSION
   };
 }
-
-module.exports = { checkUsername, POLICY_VERSION };

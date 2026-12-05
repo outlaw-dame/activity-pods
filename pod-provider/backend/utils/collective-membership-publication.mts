@@ -1,5 +1,3 @@
-'use strict';
-
 /**
  * Non-activated, provider-only two-step manifest publication contract.
  *
@@ -12,14 +10,30 @@
  * collection. Do not use it to activate Groups until multi-writer tests
  * prove the actual integration and publication receipt behavior.
  */
-const rdf = require('./collective-membership-rdf');
-const { MAX_BASE_PAGES } = require('./collective-membership-stream-compactor');
+import * as rdf from './collective-membership-rdf.mts';
+import { MAX_BASE_PAGES } from './collective-membership-stream-compactor.mts';
+import type { GroupScope } from './collective-membership-rdf.mts';
+
+export interface PublicationManifest {
+  schema: 'paper.groups.compaction-manifest.v1';
+  groupId: string;
+  baseRevision: number;
+  membershipRevision: number;
+  pageCount: number;
+  memberCount: number;
+  baseMemberCount: number;
+  digest: string;
+}
+export interface ManifestQueryInput extends GroupScope {
+  manifest: unknown;
+}
 
 const NS = 'http://activitypods.org/ns/core#';
 const XSD = 'http://www.w3.org/2001/XMLSchema#';
-function fail(code) { throw new TypeError(code); }
-function verifyManifest(manifest, expectedGroupId) {
+function fail(code: string): never { throw new TypeError(code); }
+export function verifyManifest(manifestInput: unknown, expectedGroupId: unknown): PublicationManifest {
   rdf.validateId(expectedGroupId);
+  const manifest = manifestInput as PublicationManifest | null | undefined;
   if (!manifest || manifest.schema !== 'paper.groups.compaction-manifest.v1' ||
       manifest.groupId !== expectedGroupId ||
       !Number.isSafeInteger(manifest.baseRevision) || manifest.baseRevision < 1 ||
@@ -35,20 +49,20 @@ function verifyManifest(manifest, expectedGroupId) {
   }
   return manifest;
 }
-function subject(groupId, epoch) {
+export function subject(groupId: unknown, epoch: unknown): string {
   rdf.validateId(groupId);
-  if (!Number.isSafeInteger(epoch) || epoch < 1) fail('GROUP_MANIFEST_EPOCH');
+  if (!Number.isSafeInteger(epoch) || (epoch as number) < 1) fail('GROUP_MANIFEST_EPOCH');
   // The manifest has a stable subject for one group/epoch. Conflicting
   // publishers cannot create alternate committed manifests for that epoch.
-  return '<urn:apods:collective-index-manifest:' + groupId + ':' + epoch + '>';
+  return '<urn:apods:collective-index-manifest:' + (groupId as string) + ':' + (epoch as number) + '>';
 }
-function authorizedWhere(groupId, owner, app) {
+function authorizedWhere(groupId: unknown, owner: unknown, app: unknown): string {
   const base = rdf.readEpochQuery({ groupId, owner, app });
   const start = base.indexOf('WHERE {');
   if (start === -1 || !base.endsWith('} LIMIT 2')) fail('GROUP_AUTHORITY_TEMPLATE_DRIFT');
   return base.slice(start + 7, -9);
 }
-function sealManifestQuery({ groupId, owner, app, manifest }) {
+export function sealManifestQuery({ groupId, owner, app, manifest }: ManifestQueryInput): string {
   const m = verifyManifest(manifest, groupId);
   const g = rdf.groupSubject(groupId);
   const s = subject(groupId, m.membershipRevision);
@@ -65,7 +79,7 @@ function sealManifestQuery({ groupId, owner, app, manifest }) {
       'FILTER(xsd:integer(?activeBase) = ' + m.baseRevision + ') ' +
       'FILTER NOT EXISTS { ' + s + ' ?existingPredicate ?existingValue . } }';
 }
-function publishSealedManifestQuery({ groupId, owner, app, manifest }) {
+export function publishSealedManifestQuery({ groupId, owner, app, manifest }: ManifestQueryInput): string {
   const m = verifyManifest(manifest, groupId);
   const g = rdf.groupSubject(groupId);
   const s = subject(groupId, m.membershipRevision);
@@ -97,7 +111,7 @@ function publishSealedManifestQuery({ groupId, owner, app, manifest }) {
         '?changedMember apods:collectiveMemberGroup ' + JSON.stringify(groupId) +
         ' ; apods:collectiveChangedSinceIndex true . } }';
 }
-function readPublicationQuery({ groupId, owner, app, manifest }) {
+export function readPublicationQuery({ groupId, owner, app, manifest }: ManifestQueryInput): string {
   const m = verifyManifest(manifest, groupId);
   const g = rdf.groupSubject(groupId);
   const s = subject(groupId, m.membershipRevision);
@@ -110,7 +124,3 @@ function readPublicationQuery({ groupId, owner, app, manifest }) {
     s + ' apods:collectiveManifestDigest ' + JSON.stringify(m.digest) + ' ; ' +
     'apods:collectiveManifestPublished true . } LIMIT 2';
 }
-module.exports = Object.freeze({
-  verifyManifest, subject, sealManifestQuery,
-  publishSealedManifestQuery, readPublicationQuery
-});

@@ -4,7 +4,7 @@
 // No synthetic "production capacity" claims are inferred from CI hardware.
 const assert = require('node:assert/strict');
 const { performance } = require('node:perf_hooks');
-const { planGroupFanout } = require('../utils/collective-fanout-plan');
+const { planGroupFanout } = require('../utils/collective-fanout-plan.mts');
 
 function recipients(n, kind) {
   return Array.from({ length: n }, (_, i) => kind === 'local'

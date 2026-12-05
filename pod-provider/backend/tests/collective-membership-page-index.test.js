@@ -1,6 +1,6 @@
 'use strict';
 const crypto = require('node:crypto');
-const index = require('../utils/collective-membership-page-index');
+const index = require('../utils/collective-membership-page-index.mts');
 
 const groupId = 'cg_' + 'f'.repeat(32);
 const owner = 'https://paper.example/users/alice#me';

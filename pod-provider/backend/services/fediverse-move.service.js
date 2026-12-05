@@ -54,7 +54,7 @@ const {
   buildMoveLookupQuery,
   buildBlockLookupQuery,
   buildFollowLookupQuery
-} = require('../utils/fediverse-move');
+} = require('../utils/fediverse-move.mts');
 
 const AS_PUBLIC = 'https://www.w3.org/ns/activitystreams#Public';
 const ACTIVITY_ACCEPT =

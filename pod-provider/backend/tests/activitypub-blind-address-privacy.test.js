@@ -8,7 +8,7 @@ const {
 const {
   containsBlindAudienceFields,
   sanitizeDeliveryActivity
-} = require('../utils/activitypub-delivery-plan');
+} = require('../utils/activitypub-delivery-plan.mts');
 
 function recipientsFrom(activity) {
   const output = [];

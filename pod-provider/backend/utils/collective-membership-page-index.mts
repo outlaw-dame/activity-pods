@@ -1,5 +1,3 @@
-'use strict';
-
 /**
  * G2 read-only, revision-fenced materialized membership pages.
  *
@@ -11,51 +9,112 @@
  * after complete authoritative snapshot verification. Incomplete staging
  * records cannot be read: readers require an epoch-bound publish marker.
  */
-const crypto = require('node:crypto');
-const rdf = require('./collective-membership-rdf');
+import crypto from 'node:crypto';
+import * as rdf from './collective-membership-rdf.mts';
+import type { GroupScope } from './collective-membership-rdf.mts';
 
-const PAGE_LIMIT = 100;
-const MAX_PAGE_BYTES = 32768;
+export interface IndexMember {
+  actorUri: string;
+  role: unknown;
+}
+export interface IndexPagePayload {
+  version: 1;
+  groupId: unknown;
+  revision: unknown;
+  cursor: unknown;
+  members: IndexMember[];
+  hasMore: boolean;
+  nextCursor: string | null;
+}
+export interface IndexPage extends Readonly<IndexPagePayload> {
+  readonly json: string;
+  readonly digest: string;
+  readonly subject: string;
+}
+export interface EncodePageInput {
+  groupId: unknown;
+  revision: unknown;
+  cursor?: unknown;
+  members: unknown;
+  hasMore: unknown;
+}
+export interface PackPageInput {
+  groupId: unknown;
+  revision: unknown;
+  cursor?: unknown;
+  members: unknown;
+  sourceHasMore?: unknown;
+}
+export interface PackedPage {
+  readonly page: IndexPage;
+  readonly consumedCount: number;
+}
+export interface ReadPageQueryInput extends GroupScope {
+  revision: unknown;
+  cursor?: unknown;
+}
+export interface PublishQueryInput extends GroupScope {
+  revision: unknown;
+}
+export interface DecodeReadScope {
+  groupId: unknown;
+  revision: unknown;
+  cursor?: unknown;
+}
+export interface DecodedIndexPage {
+  readonly groupId: unknown;
+  readonly membershipRevision: unknown;
+  readonly members: IndexMember[];
+  readonly nextCursor: string | null;
+  readonly hasMore: boolean;
+}
+interface MemberInput {
+  actorUri?: unknown;
+  role?: unknown;
+}
+
+export const PAGE_LIMIT = 100;
+export const MAX_PAGE_BYTES = 32768;
 const NS = 'http://activitypods.org/ns/core#';
-function reject(code) { throw new TypeError(code); }
-function hash(data) {
+function reject(code: string): never { throw new TypeError(code); }
+function hash(data: string): string {
   return crypto.createHash('sha256').update(data).digest('hex');
 }
-function validateRevision(revision) {
-  if (!Number.isSafeInteger(revision) || revision < 1) reject('INVALID_MEMBERSHIP_REVISION');
-  return revision;
+function validateRevision(revision: unknown): number {
+  if (!Number.isSafeInteger(revision) || (revision as number) < 1) reject('INVALID_MEMBERSHIP_REVISION');
+  return revision as number;
 }
-function pageSubject(groupId, revision, cursor) {
+export function pageSubject(groupId: unknown, revision: unknown, cursor: unknown): string {
   rdf.validateId(groupId);
   validateRevision(revision);
   if (cursor !== null) rdf.validateActor(cursor);
   const key = hash(JSON.stringify([groupId, revision, cursor]));
   return '<urn:apods:collective-membership-index-page:' + key + '>';
 }
-function normalizeMembers(input) {
+function normalizeMembers(input: unknown): IndexMember[] {
   if (!Array.isArray(input) || input.length === 0 || input.length > PAGE_LIMIT) {
     reject('INVALID_MEMBERSHIP_INDEX_PAGE_SIZE');
   }
   let previous = '';
-  return input.map(item => {
+  return input.map((item: MemberInput | null | undefined): IndexMember => {
     const actorUri = rdf.validateActor(item?.actorUri);
     if (actorUri <= previous) reject('INVALID_MEMBERSHIP_INDEX_ORDER');
     previous = actorUri;
-    if (item.role !== 'owner' && !rdf.ROLES.has(item.role)) {
+    if (item!.role !== 'owner' && !rdf.ROLES.has(item!.role as string)) {
       reject('INVALID_MEMBERSHIP_INDEX_ROLE');
     }
-    return { actorUri, role: item.role };
+    return { actorUri, role: item!.role };
   });
 }
-function encodePage({ groupId, revision, cursor = null, members, hasMore }) {
+export function encodePage({ groupId, revision, cursor = null, members, hasMore }: EncodePageInput): IndexPage {
   rdf.validateId(groupId);
   validateRevision(revision);
   if (cursor !== null) rdf.validateActor(cursor);
   const items = normalizeMembers(members);
-  if (cursor !== null && items[0].actorUri <= cursor) reject('INVALID_MEMBERSHIP_INDEX_CURSOR');
+  if (cursor !== null && items[0]!.actorUri <= (cursor as string)) reject('INVALID_MEMBERSHIP_INDEX_CURSOR');
   if (typeof hasMore !== 'boolean') reject('INVALID_MEMBERSHIP_INDEX_TERMINAL');
-  const nextCursor = hasMore ? items[items.length - 1].actorUri : null;
-  const payload = { version: 1, groupId, revision, cursor, members: items,
+  const nextCursor = hasMore ? items[items.length - 1]!.actorUri : null;
+  const payload: IndexPagePayload = { version: 1, groupId, revision, cursor, members: items,
     hasMore, nextCursor };
   const json = JSON.stringify(payload);
   if (Buffer.byteLength(json, 'utf8') > MAX_PAGE_BYTES) reject('MEMBERSHIP_INDEX_PAGE_TOO_LARGE');
@@ -70,44 +129,46 @@ function encodePage({ groupId, revision, cursor = null, members, hasMore }) {
  * The caller must resume from returned nextCursor and verify the same
  * membership revision throughout the complete index construction.
  */
-function packPage({ groupId, revision, cursor = null, members, sourceHasMore = false }) {
+export function packPage({ groupId, revision, cursor = null, members, sourceHasMore = false }: PackPageInput): PackedPage {
   if (!Array.isArray(members) || members.length < 1 ||
       members.length > PAGE_LIMIT + 1 || typeof sourceHasMore !== 'boolean') {
     reject('INVALID_MEMBERSHIP_INDEX_WINDOW');
   }
   // This checks actor/order/role without requiring <=100 entries.
-  let prior = cursor ?? '';
-  for (const m of members) {
+  let prior = (cursor ?? '') as string;
+  for (const m of members as (MemberInput | null | undefined)[]) {
     const actorUri = rdf.validateActor(m?.actorUri);
     if (actorUri <= prior) reject('INVALID_MEMBERSHIP_INDEX_ORDER');
     prior = actorUri;
-    if (m.role !== 'owner' && !rdf.ROLES.has(m.role)) {
+    if (m!.role !== 'owner' && !rdf.ROLES.has(m!.role as string)) {
       reject('INVALID_MEMBERSHIP_INDEX_ROLE');
     }
   }
+  const windowMembers = members as unknown[];
   let lo = 1;
-  let hi = Math.min(members.length, PAGE_LIMIT);
-  let best = null;
+  let hi = Math.min(windowMembers.length, PAGE_LIMIT);
+  let best: IndexPage | null = null;
   let count = 0;
   while (lo <= hi) {
     const mid = Math.floor((lo + hi) / 2);
     try {
       const candidate = encodePage({
-        groupId, revision, cursor, members: members.slice(0, mid),
-        hasMore: sourceHasMore || members.length > mid
+        groupId, revision, cursor, members: windowMembers.slice(0, mid),
+        hasMore: sourceHasMore || windowMembers.length > mid
       });
       best = candidate;
       count = mid;
       lo = mid + 1;
     } catch (error) {
-      if (error?.message !== 'MEMBERSHIP_INDEX_PAGE_TOO_LARGE') throw error;
+      if ((error as Error | null | undefined)?.message !== 'MEMBERSHIP_INDEX_PAGE_TOO_LARGE') throw error;
       hi = mid - 1;
     }
   }
   if (best === null) reject('MEMBERSHIP_INDEX_ACTOR_TOO_LARGE');
   return Object.freeze({ page: best, consumedCount: count });
 }
-function stagePageQuery(page) {
+export function stagePageQuery(stagedPage: unknown): string {
+  const page = stagedPage as IndexPage | null | undefined;
   if (!page || page.digest !== hash(page.json) ||
       page.subject !== pageSubject(page.groupId, page.revision, page.cursor)) {
     reject('INVALID_MEMBERSHIP_INDEX_STAGE');
@@ -118,7 +179,7 @@ function stagePageQuery(page) {
     page.subject + ' apods:collectiveIndexPageJson ' + JSON.stringify(page.json) +
     ' ; apods:collectiveIndexPageDigest ' + JSON.stringify(page.digest) + ' . }';
 }
-function readPageQuery({ groupId, owner, app, revision, cursor = null }) {
+export function readPageQuery({ groupId, owner, app, revision, cursor = null }: ReadPageQueryInput): string {
   const page = pageSubject(groupId, revision, cursor);
   const g = rdf.groupSubject(groupId);
   const base = rdf.readEpochQuery({ groupId, owner, app });
@@ -130,7 +191,7 @@ function readPageQuery({ groupId, owner, app, revision, cursor = null }) {
     page + ' apods:collectiveIndexPageJson ?pageJson ; ' +
     'apods:collectiveIndexPageDigest ?pageDigest . } LIMIT 2');
 }
-function publishQuery({ groupId, owner, app, revision }) {
+export function publishQuery({ groupId, owner, app, revision }: PublishQueryInput): string {
   validateRevision(revision);
   const g = rdf.groupSubject(groupId);
   const base = rdf.readEpochQuery({ groupId, owner, app });
@@ -147,7 +208,7 @@ function publishQuery({ groupId, owner, app, revision }) {
     'INSERT { ' + g + ' apods:collectiveIndexedMembershipEpoch ?epoch ; ' +
     'apods:collectiveIndexDeltaCount "0"^^xsd:integer . } ' +
     'WHERE { ' + authorizedWhere +
-    ' FILTER(xsd:integer(?epoch) = ' + revision + ') ' +
+    ' FILTER(xsd:integer(?epoch) = ' + (revision as number) + ') ' +
     'OPTIONAL { ' + g +
     ' apods:collectiveIndexedMembershipEpoch ?oldIndexEpoch . } ' +
     'OPTIONAL { ' + g + ' apods:collectiveIndexDeltaCount ?oldDeltaCount . } ' +
@@ -155,11 +216,11 @@ function publishQuery({ groupId, owner, app, revision }) {
       '?changedMember apods:collectiveMemberGroup ' +
       JSON.stringify(groupId) + ' ; apods:collectiveChangedSinceIndex true . } }';
 }
-function value(row, key) {
-  const v = row?.[key];
-  return typeof v === 'string' ? v : v?.value;
+function value(row: unknown, key: string): unknown {
+  const v = (row as Record<string, unknown> | null | undefined)?.[key];
+  return typeof v === 'string' ? v : (v as { value?: unknown } | null | undefined)?.value;
 }
-function decodeRead(rows, { groupId, revision, cursor = null }) {
+export function decodeRead(rows: unknown, { groupId, revision, cursor = null }: DecodeReadScope): DecodedIndexPage {
   if (!Array.isArray(rows) || rows.length !== 1 ||
       Number(value(rows[0], 'epoch')) !== revision) {
     reject('MEMBERSHIP_INDEX_UNAVAILABLE');
@@ -170,7 +231,7 @@ function decodeRead(rows, { groupId, revision, cursor = null }) {
       typeof digest !== 'string' || digest !== hash(json)) {
     reject('MEMBERSHIP_INDEX_CORRUPT');
   }
-  let page;
+  let page: Record<string, unknown> & EncodePageInput;
   try { page = JSON.parse(json); } catch { reject('MEMBERSHIP_INDEX_CORRUPT'); }
   try {
     const checked = encodePage(page);
@@ -188,7 +249,3 @@ function decodeRead(rows, { groupId, revision, cursor = null }) {
     reject('MEMBERSHIP_INDEX_CORRUPT');
   }
 }
-module.exports = Object.freeze({
-  PAGE_LIMIT, MAX_PAGE_BYTES, pageSubject, encodePage, packPage, stagePageQuery,
-  readPageQuery, publishQuery, decodeRead
-});

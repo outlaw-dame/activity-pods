@@ -4,7 +4,7 @@ process.env.SEMAPPS_AUTH_RESERVED_USER_NAMES = process.env.SEMAPPS_AUTH_RESERVED
 
 const { ServiceBroker } = require('moleculer');
 const { podDatasetNameProblem, isValidPodDatasetName } = require('../utils/pod-dataset-name');
-const { checkUsername } = require('../utils/username-checker');
+const { checkUsername } = require('../utils/username-checker.mts');
 const { audit, datasetNames } = require('../scripts/audit-pod-dataset-names');
 
 describe('Pod dataset names both Fuseki and Oxigraph accept', () => {

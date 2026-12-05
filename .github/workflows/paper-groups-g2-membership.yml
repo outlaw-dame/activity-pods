@@ -3,7 +3,7 @@ name: Paper Groups G2 — TDB2 Membership Authority Proof
 on:
   pull_request:
     paths:
-      - 'pod-provider/backend/utils/collective-membership-rdf.js'
+      - 'pod-provider/backend/utils/collective-membership-rdf.mts'
       - 'pod-provider/backend/scripts/proof-collective-membership-fuseki.js'
       - '.github/workflows/paper-groups-g2-membership.yml'
   workflow_dispatch:
@@ -25,7 +25,7 @@ jobs:
           node-version: '22'
       - name: Syntax-check membership templates and real Fuseki proof
         run: |
-          node --check backend/utils/collective-membership-rdf.js
+          node -e "require('./backend/utils/collective-membership-rdf.mts')"
           node --check backend/scripts/proof-collective-membership-fuseki.js
       - name: Start disposable TDB2 settings dataset
         run: |

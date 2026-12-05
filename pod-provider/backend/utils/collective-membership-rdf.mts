@@ -1,5 +1,3 @@
-'use strict';
-
 /**
  * Provider-owned G2 membership RDF templates. The G1 settings TDB2 dataset
  * remains authoritative; this code does not create Group Pods or AP actors.
@@ -9,51 +7,88 @@
  * operation capability. These templates ALSO bind the persisted G1 owner and
  * reservation in the SAME atomic settings-dataset transaction.
  */
-const crypto = require('node:crypto');
+import crypto from 'node:crypto';
+
 const NS = 'http://activitypods.org/ns/core#';
 const PREFIX = 'urn:apods:collective:';
 const MEMBER_PREFIX = 'urn:apods:collective-member:';
 const ID = /^cg_[0-9a-f]{32}$/u;
-const ROLES = new Set(['member', 'moderator', 'admin']);
-const STATUSES = new Set(['active', 'banned', 'left']);
-const MAX_LIMIT = 1000;
-const MAX_INDEX_DELTA = 512;
+export const ROLES = new Set<string>(['member', 'moderator', 'admin']);
+export const STATUSES = new Set<string>(['active', 'banned', 'left']);
+export const MAX_LIMIT = 1000;
+export const MAX_INDEX_DELTA = 512;
 
-function fail(message) { throw new TypeError('Invalid Group membership operation: ' + message); }
-function validateId(id) {
+export interface ConsentScope {
+  owner: unknown;
+  app: unknown;
+}
+export interface GroupScope extends ConsentScope {
+  groupId: unknown;
+}
+export interface InitializeQueryInput extends GroupScope {
+  consentRevision: unknown;
+}
+export interface MutationInput {
+  groupId: unknown;
+  owner: unknown;
+  member: unknown;
+  role: unknown;
+  status: unknown;
+  expectedEpoch: unknown;
+  receipt: unknown;
+  indexDelta?: unknown;
+}
+export interface MutationActors {
+  memberUri: string;
+  ownerUri: string;
+}
+export interface MutateQueryInput extends MutationInput {
+  app: unknown;
+  consentRevision: unknown;
+}
+export interface ReadMutationQueryInput extends GroupScope {
+  member: unknown;
+}
+export interface ListQueryInput extends GroupScope {
+  cursor?: unknown;
+  limit?: unknown;
+}
+
+function fail(message: string): never { throw new TypeError('Invalid Group membership operation: ' + message); }
+export function validateId(id: unknown): string {
   if (typeof id !== 'string' || !ID.test(id)) fail('invalid canonical Group ID');
   return id;
 }
-function validateActor(value) {
+export function validateActor(value: unknown): string {
   if (typeof value !== 'string' || value.length > 2048 ||
       // eslint-disable-next-line no-control-regex -- Deliberately match individual control or ignorable code points at this input boundary.
       /[\u0000-\u0020\u007f\\]/u.test(value)) fail('invalid actor URI');
-  let u;
+  let u: URL;
   try { u = new URL(value); } catch { fail('invalid actor URI'); }
   if (u.protocol !== 'https:' || u.href !== value || u.username ||
       u.password || u.search) fail('invalid actor URI');
   return value;
 }
-function literal(value) { return JSON.stringify(value); }
-function groupSubject(id) { return '<' + PREFIX + validateId(id) + '>'; }
+function literal(value: unknown): string { return JSON.stringify(value); }
+export function groupSubject(id: unknown): string { return '<' + PREFIX + validateId(id) + '>'; }
 // The G1 deny-first SAI fence hashes (owner, app, CreateGroup) as one
 // provider application consent boundary. ManageMembers is an independent
 // special right, but its mutations share the same begin/finish barrier.
-function consentSubject(owner, app) {
+export function consentSubject(owner: unknown, app: unknown): string {
   const value = JSON.stringify([validateActor(owner), validateActor(app), 'apods:CreateGroup']);
   return '<urn:apods:collective-consent:' +
     crypto.createHash('sha256').update(value).digest('hex') + '>';
 }
-function validateConsentRevision(value) {
-  if (!Number.isSafeInteger(value) || value < 1) fail('invalid consent revision');
-  return value;
+function validateConsentRevision(value: unknown): number {
+  if (!Number.isSafeInteger(value) || (value as number) < 1) fail('invalid consent revision');
+  return value as number;
 }
 // Writes pass the consent ledger revision the caller read BEFORE its live SAI
 // check. Every SAI mutation (including a revocation) advances the revision in
 // beginQuery, and completeQuery restores "stable" without changing it back, so
 // requiring the exact checked revision stops a write from committing after a
 // revocation completed between the check and the write. Reads omit it.
-function consentCondition(owner, app, revision = null) {
+function consentCondition(owner: unknown, app: unknown, revision: unknown = null): string {
   const ledger = consentSubject(owner, app);
   return ledger + ' apods:collectiveConsentStatus "stable" ; ' +
     'apods:collectiveConsentRevision ?membershipConsentRevision . ' +
@@ -61,7 +96,7 @@ function consentCondition(owner, app, revision = null) {
       : 'FILTER(xsd:integer(?membershipConsentRevision) = ' + validateConsentRevision(revision) + ') ') +
     'FILTER NOT EXISTS { ' + ledger + ' apods:collectivePendingMutation ?membershipPending . } ';
 }
-function readConsentRevisionQuery({ owner, app }) {
+export function readConsentRevisionQuery({ owner, app }: ConsentScope): string {
   const ledger = consentSubject(owner, app);
   return 'PREFIX apods: <' + NS + '>\n' +
     'SELECT ?consentRevision WHERE { ' + ledger + ' apods:collectiveConsentStatus "stable" ; ' +
@@ -72,7 +107,7 @@ function readConsentRevisionQuery({ owner, app }) {
 // SemApps AuthAccount and Group revision live in the SAME Fuseki settings
 // dataset, so a membership update must join current account authority in the
 // same atomic conditional write rather than trust an earlier service lookup.
-function activeOwnerCondition(owner) {
+function activeOwnerCondition(owner: unknown): string {
   const webId = literal(validateActor(owner));
   const accountNs = 'http://semapps.org/ns/core#';
   const account = '?groupMembershipOwnerAccount';
@@ -90,11 +125,11 @@ function activeOwnerCondition(owner) {
       '<' + accountNs + 'webId> ' + webId +
       ' . FILTER(?otherOwnerAccount != ' + account + ') } ';
 }
-function memberSubject(id, actorUri) {
+export function memberSubject(id: unknown, actorUri: unknown): string {
   const seed = JSON.stringify([validateId(id), validateActor(actorUri)]);
   return '<' + MEMBER_PREFIX + crypto.createHash('sha256').update(seed).digest('hex') + '>';
 }
-function initializeQuery({ groupId, owner, app, consentRevision }) {
+export function initializeQuery({ groupId, owner, app, consentRevision }: InitializeQueryInput): string {
   const g = groupSubject(groupId);
   const ownerUri = validateActor(owner);
   validateConsentRevision(consentRevision);
@@ -116,14 +151,14 @@ function initializeQuery({ groupId, owner, app, consentRevision }) {
 }
 // Validates everything a mutation needs except the consent revision, so a
 // caller can refuse bad input before any storage or SAI lookup.
-function assertMutationInput({ groupId, owner, member, role, status, expectedEpoch, receipt,
-  indexDelta = false }) {
+export function assertMutationInput({ groupId, owner, member, role, status, expectedEpoch, receipt,
+  indexDelta = false }: MutationInput): MutationActors {
   validateId(groupId);
   const memberUri = validateActor(member);
   const ownerUri = validateActor(owner);
   if (memberUri === ownerUri) fail('cannot modify Group owner membership');
-  if (!ROLES.has(role) || !STATUSES.has(status)) fail('invalid role/status');
-  if (!Number.isSafeInteger(expectedEpoch) || expectedEpoch < 1) fail('invalid expected epoch');
+  if (!ROLES.has(role as string) || !STATUSES.has(status as string)) fail('invalid role/status');
+  if (!Number.isSafeInteger(expectedEpoch) || (expectedEpoch as number) < 1) fail('invalid expected epoch');
   if (typeof receipt !== 'string' ||
       !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(receipt)) {
     fail('invalid mutation receipt');
@@ -131,8 +166,8 @@ function assertMutationInput({ groupId, owner, member, role, status, expectedEpo
   if (typeof indexDelta !== 'boolean') fail('invalid index delta flag');
   return { memberUri, ownerUri };
 }
-function mutateQuery({ groupId, owner, app, member, role, status, expectedEpoch, receipt,
-  indexDelta = false, consentRevision }) {
+export function mutateQuery({ groupId, owner, app, member, role, status, expectedEpoch, receipt,
+  indexDelta = false, consentRevision }: MutateQueryInput): string {
   const g = groupSubject(groupId);
   const { memberUri, ownerUri } = assertMutationInput({
     groupId, owner, member, role, status, expectedEpoch, receipt, indexDelta
@@ -187,7 +222,7 @@ function mutateQuery({ groupId, owner, app, member, role, status, expectedEpoch,
       'apods:collectiveMembershipEpoch ?oldEpoch . ' +
       activeOwnerCondition(ownerUri) +
       consentCondition(ownerUri, app, consentRevision) +
-      'FILTER(xsd:integer(?oldEpoch) = ' + expectedEpoch + ') ' +
+      'FILTER(xsd:integer(?oldEpoch) = ' + (expectedEpoch as number) + ') ' +
       'BIND(xsd:integer(?oldEpoch) + 1 AS ?nextEpoch) ' +
       deltaWhere +
       'OPTIONAL { ' + m + ' apods:collectiveMemberRole ?oldRole . } ' +
@@ -199,7 +234,7 @@ function mutateQuery({ groupId, owner, app, member, role, status, expectedEpoch,
       'FILTER NOT EXISTS { ' + m + ' apods:collectiveMemberGroup ?otherGroup . ' +
       'FILTER(?otherGroup != ' + literal(groupId) + ') } }';
 }
-function readEpochQuery({ groupId, owner, app }) {
+export function readEpochQuery({ groupId, owner, app }: GroupScope): string {
   const g = groupSubject(groupId);
   return 'PREFIX apods: <' + NS + '>\n' +
     'SELECT ?epoch WHERE { ' + g + ' a apods:CollectiveReservationV1 ; ' +
@@ -209,7 +244,7 @@ function readEpochQuery({ groupId, owner, app }) {
     activeOwnerCondition(owner) +
       consentCondition(owner, app) + '} LIMIT 2';
 }
-function readMutationQuery({ groupId, owner, app, member }) {
+export function readMutationQuery({ groupId, owner, app, member }: ReadMutationQueryInput): string {
   const g = groupSubject(groupId);
   const m = memberSubject(groupId, member);
   return 'PREFIX apods: <' + NS + '>\n' +
@@ -227,10 +262,10 @@ function readMutationQuery({ groupId, owner, app, member }) {
       'apods:collectiveMemberMutationReceipt ?receipt ; ' +
       'apods:collectiveMemberMutationRevision ?mutationRevision . } LIMIT 2';
 }
-function listQuery({ groupId, owner, app, cursor = null, limit = 100 }) {
+export function listQuery({ groupId, owner, app, cursor = null, limit = 100 }: ListQueryInput): string {
   const g = groupSubject(groupId);
   validateActor(owner);
-  if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_LIMIT) {
+  if (!Number.isSafeInteger(limit) || (limit as number) < 1 || (limit as number) > MAX_LIMIT) {
     fail('invalid keyset page limit');
   }
   if (cursor !== null) validateActor(cursor);
@@ -246,11 +281,5 @@ function listQuery({ groupId, owner, app, cursor = null, limit = 100 }) {
       'apods:collectiveMemberActor ?actor ; apods:collectiveMemberRole ?role ; ' +
       'apods:collectiveMemberStatus "active" . ' +
       (cursor === null ? '' : 'FILTER(STR(?actor) > ' + literal(cursor) + ') ') +
-    '} ORDER BY STR(?actor) LIMIT ' + (limit + 1);
+    '} ORDER BY STR(?actor) LIMIT ' + ((limit as number) + 1);
 }
-module.exports = Object.freeze({
-  MAX_LIMIT, MAX_INDEX_DELTA, ROLES, STATUSES,
-  validateId, validateActor, groupSubject, memberSubject, consentSubject,
-  assertMutationInput, readConsentRevisionQuery,
-  initializeQuery, mutateQuery, readEpochQuery, readMutationQuery, listQuery
-});

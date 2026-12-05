@@ -1,6 +1,6 @@
 'use strict';
-const rdf = require('../utils/collective-membership-rdf');
-const delta = require('../utils/collective-membership-delta-snapshot');
+const rdf = require('../utils/collective-membership-rdf.mts');
+const delta = require('../utils/collective-membership-delta-snapshot.mts');
 const groupId = 'cg_' + 'f'.repeat(32);
 const anotherGroup = 'cg_' + 'e'.repeat(32);
 const owner = 'https://provider.example/users/owner';

@@ -40,14 +40,14 @@ const {
   buildBlockLookupQuery,
   buildOutboxBlockLookupQuery,
   buildFollowLookupQuery
-} = require('../utils/fediverse-move');
+} = require('../utils/fediverse-move.mts');
 const {
   IMPORT_TYPES,
   MAX_IMPORT_ROWS,
   MAX_IMPORT_CHARS,
   parseMastodonCsv,
   mapWithConcurrency
-} = require('../utils/mastodon-csv');
+} = require('../utils/mastodon-csv.mts');
 
 const AP_PROTOCOL = 'ap';
 

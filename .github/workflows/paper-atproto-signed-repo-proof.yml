@@ -89,7 +89,7 @@ jobs:
           node --check pod-provider/backend/candidates/atproto-signed-repo-proof/pg-projection-worker-role.mjs
           node --check pod-provider/backend/candidates/atproto-signed-repo-proof/pg-restricted-projection-ops.mjs
           node --check pod-provider/backend/candidates/atproto-signed-repo-proof/pg-restricted-projection-worker-live.test.mjs
-          node --check pod-provider/backend/utils/atproto-canonical-pg-authority.js
+          node -e "require('./pod-provider/backend/utils/atproto-canonical-pg-authority.mts')"
           node --check pod-provider/backend/services/utils/atproto-sai-native-fence.js
           node --check pod-provider/backend/candidates/atproto-signed-repo-proof/new-signup-cross-authority.mjs
           node --check pod-provider/backend/candidates/atproto-signed-repo-proof/new-signup-cross-authority.test.mjs

@@ -2,7 +2,7 @@
 
 const {
   planGroupFanout, MAX_RECIPIENTS, MAX_LOCAL_BATCH, MAX_REMOTE_BATCH
-} = require('../utils/collective-fanout-plan');
+} = require('../utils/collective-fanout-plan.mts');
 
 const groupActorUri = 'https://paper.example/groups/cg_0123456789abcdef0123456789abcdef';
 const intentId = 'paper-g2-test-intent-00001';
@@ -135,7 +135,7 @@ describe('Paper G2 local and remote bounded fan-out planning', () => {
   test('contains no broker, network, queue or redis I/O per recipient', () => {
     const fs = require('node:fs');
     const path = require('node:path');
-    const source = fs.readFileSync(path.join(__dirname, '../utils/collective-fanout-plan.js'), 'utf8');
+    const source = fs.readFileSync(path.join(__dirname, '../utils/collective-fanout-plan.mts'), 'utf8');
     expect(source).not.toMatch(/ctx\.call\(|broker\.call\(|fetch\(|axios\(|new Redis\(|\.createJob\(/u);
     expect(plan([local(1)], [remote(1)]).recipientCount).toBe(2);
   });

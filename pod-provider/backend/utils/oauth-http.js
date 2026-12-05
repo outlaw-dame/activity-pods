@@ -1,5 +1,6 @@
 const dns = require('dns');
 const net = require('net');
+const http = require('http');
 const https = require('https');
 const fetch = require('node-fetch');
 const { assertHttpsUrl } = require('./oauth-security.mts');
@@ -174,6 +175,57 @@ function guardedAgent(parsedUrl) {
   return guardedHttpsAgent;
 }
 
+// Pages and images that posts link to are on arbitrary, mostly one-off hosts:
+// these agents keep no idle connections, so many hosts can't fill a shared
+// pool and hold up new ones, and they never share a pool with the OAuth
+// fetches above. A stalled request is ended by its requestDeadline().
+const webAgentOptions = { keepAlive: false, maxSockets: 16, lookup: guardedLookup };
+const guardedWebHttpsAgent = new https.Agent(webAgentOptions);
+const guardedWebHttpAgent = new http.Agent(webAgentOptions);
+
+/**
+ * node-fetch `agent` option for fetches of pages and images that posts link
+ * to (link previews, their images): like guardedAgent, but plain http is
+ * allowed too, since many linked pages and images are still served over
+ * http. Called again for every redirect hop, so each hop is checked.
+ */
+function guardedWebAgent(parsedUrl) {
+  if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') {
+    throw new UnsafeTargetError('target url must use http(s)', 'not_http');
+  }
+  if (parsedUrl.username || parsedUrl.password) {
+    throw new UnsafeTargetError('target url must not contain credentials', 'credentials');
+  }
+  if (isIpLiteralHost(parsedUrl.hostname) && isPrivateIp(parsedUrl.hostname)) {
+    throw new UnsafeTargetError('target resolves to private network address', 'private_address');
+  }
+  return parsedUrl.protocol === 'https:' ? guardedWebHttpsAgent : guardedWebHttpAgent;
+}
+
+/**
+ * A deadline for a whole node-fetch request, body included, and a way to free
+ * its connection when the body is not (or not fully) read. node-fetch 2's
+ * `timeout` stops at the headers for a body read from response.body, and an
+ * unread body keeps its keep-alive socket busy. Aborting after the headers
+ * makes node-fetch abort the request, which closes that socket; after a body
+ * was read to its end the abort is a no-op. Call release(response) in a
+ * finally block.
+ */
+function requestDeadline(timeoutMs) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  timer.unref?.();
+  return {
+    signal: controller.signal,
+    release(response) {
+      clearTimeout(timer);
+      // node-fetch reports the abort as an error on the body; nobody may be listening.
+      response?.body?.on?.('error', () => {});
+      controller.abort();
+    }
+  };
+}
+
 /**
  * Validates a URL before a request: https only (http only for localhost when
  * allowLocalhostHttp), and every address the host resolves to must be public.
@@ -297,5 +349,7 @@ module.exports = {
   canonicalIp,
   guardedLookup,
   guardedAgent,
+  guardedWebAgent,
+  requestDeadline,
   UnsafeTargetError
 };

@@ -3,6 +3,7 @@ const { MoleculerError } = require('moleculer').Errors;
 const CONFIG = require('../../config/config');
 const { assertNativeProtectedStorageReleased } = require('../utils/atproto-production-release-gate');
 const { datasetDeleteAction } = require('../../utils/triplestore-dataset-delete');
+const { TriplestoreMirrorMixin } = require('../../mixins/triplestore-mirror');
 
 // Verify the release boundary before the generic RDF update service exists.
 assertNativeProtectedStorageReleased();
@@ -12,12 +13,14 @@ const podData = localPodData();
 
 module.exports = {
   // Don't specify name/dependencies - the mixin provides them
-  mixins: [TripleStoreService],
+  mixins: [TripleStoreService, TriplestoreMirrorMixin],
   settings: {
     url: CONFIG.SPARQL_ENDPOINT,
     user: CONFIG.JENA_USER,
     password: CONFIG.JENA_PASSWORD,
     fusekiBase: CONFIG.FUSEKI_BASE,
+    // Off in local Pod data mode, where this process has no admin access to copy Pods with
+    mirror: podData ? null : CONFIG.TRIPLESTORE_MIRROR,
     ...(podData && podData.settings),
     // The dataset subservice is created below, so that Pod deletion goes through the store's admin API
     dataset: false
@@ -46,10 +49,21 @@ module.exports = {
       return;
     }
     const { url, user, password } = this.settings;
+    const deleteAction = datasetDeleteAction();
+    const mirror = () => this.mirror;
     this.subservices.dataset = this.broker.createService({
       mixins: [DatasetService],
       settings: { url, user, password },
-      actions: { delete: datasetDeleteAction() }
+      actions: {
+        delete: {
+          ...deleteAction,
+          handler(ctx) {
+            const primaryDelete = () => deleteAction.handler.call(this, ctx);
+            // With the mirror on, the Pod goes from the mirror too, and under its lock (mixins/triplestore-mirror.js)
+            return mirror() ? mirror().deleted(ctx.params.dataset, primaryDelete) : primaryDelete();
+          }
+        }
+      }
     });
   }
 };

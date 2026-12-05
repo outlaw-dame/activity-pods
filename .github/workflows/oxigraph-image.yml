@@ -23,6 +23,11 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  # The last image published from master. compat-test.sh checks the new build reads what this one wrote and the other
+  # way round, so a deployment can move to the new image and back. Update it after each publish.
+  COMPAT_BASELINE: ghcr.io/outlaw-dame/activitypods-oxigraph@sha256:4f63fd215c7c07211e47988297aa4265fd85c1fee3c190f5ec04cbca7a9e99ea
+
 jobs:
   image:
     name: Build, check and publish
@@ -56,12 +61,16 @@ jobs:
       - name: Smoke test
         run: pod-provider/oxigraph/smoke-test.sh activitypods-oxigraph:check
 
-      - if: github.event_name != 'pull_request'
-        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Data compatibility with the last published image, both ways
+        run: |
+          docker pull --quiet "$COMPAT_BASELINE"
+          pod-provider/oxigraph/compat-test.sh "$COMPAT_BASELINE" activitypods-oxigraph:check
 
       - id: publish
         if: github.event_name != 'pull_request'

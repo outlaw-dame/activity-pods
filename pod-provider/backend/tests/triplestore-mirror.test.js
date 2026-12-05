@@ -1,0 +1,355 @@
+const {
+  createKeyedLock,
+  parseNQuads,
+  fingerprint,
+  sameFingerprint,
+  queryForm,
+  queryShape,
+  compareResults
+} = require('../utils/triplestore-mirror');
+const { createMirror, parseStoreUrl } = require('../mixins/triplestore-mirror');
+const { resolveTriplestoreMirrorSettings } = require('../utils/triplestore-config');
+
+const fp = text => fingerprint(parseNQuads(text));
+const tick = () => new Promise(resolve => setImmediate(resolve));
+
+// An in-memory stand-in for a store's HTTP API: datasets hold N-Quads text, updates are recorded
+const fakeStore = () => {
+  const store = { failUpdates: false };
+  const datasets = new Map();
+  const updates = [];
+  const respond = (status, body = '') => ({ ok: status < 300, status, text: async () => body });
+  const fetchImpl = async (url, { method, body }) => {
+    if (store.down) throw Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' });
+    const path = new URL(url).pathname.replace(/^\/+/, '');
+    if (path === '$/datasets' && method === 'GET') {
+      return respond(200, JSON.stringify({ datasets: [...datasets.keys()].map(d => ({ 'ds.name': `/${d}` })) }));
+    }
+    if (path === '$/datasets' && method === 'POST') {
+      const name = new URLSearchParams(body).get('dbName');
+      if (datasets.has(name)) return respond(409);
+      datasets.set(name, '');
+      return respond(200);
+    }
+    const admin = /^\$\/datasets\/(.+)$/.exec(path);
+    if (admin) {
+      if (!datasets.has(admin[1])) return respond(404);
+      if (method === 'DELETE') datasets.delete(admin[1]);
+      return respond(200);
+    }
+    const [dataset, operation] = path.split('/');
+    if (!datasets.has(dataset)) return respond(404);
+    if (operation === 'update') {
+      if (store.failUpdates) return respond(503, 'down');
+      if (body === 'DROP SILENT ALL') datasets.set(dataset, '');
+      else updates.push({ dataset, body });
+      return respond(200);
+    }
+    if (operation === 'data' && method === 'GET') return respond(200, datasets.get(dataset));
+    if (operation === 'data') {
+      datasets.set(dataset, body);
+      return respond(200);
+    }
+    if (operation === 'query')
+      return respond(200, JSON.stringify({ head: { vars: ['s'] }, results: { bindings: [] } }));
+    return respond(400);
+  };
+  return Object.assign(store, { datasets, updates, fetchImpl });
+};
+
+const logger = { info: jest.fn(), warn: jest.fn(), debug: jest.fn() };
+
+const setup = ({ primaryData = {}, readSample = 0, primaryQuery, sameStore = false } = {}) => {
+  const mirrorStore = fakeStore();
+  const primary = {
+    exists: async d => sameStore || d in primaryData,
+    dump: async d => primaryData[d],
+    list: async () => Object.keys(primaryData),
+    query: primaryQuery || (async () => JSON.stringify({ head: { vars: ['s'] }, results: { bindings: [] } }))
+  };
+  const mirror = createMirror({
+    settings: { url: 'http://mirror.test/', password: 'x', readSample, fetchImpl: mirrorStore.fetchImpl },
+    primary,
+    logger
+  });
+  return { mirror, mirrorStore, primaryData };
+};
+
+describe('dataset fingerprints', () => {
+  test('ignore blank node labels, xsd:string and language tag case, but not the data', () => {
+    const a = fp(
+      '<http://x/a> <http://x/p> _:b1 <http://g> .\n_:b1 <http://x/q> "Hi"@EN-gb <http://g> .\n<http://x/a> <http://x/n> "x"^^<http://www.w3.org/2001/XMLSchema#string> .\n'
+    );
+    const b = fp(
+      '<http://x/a> <http://x/n> "x" .\n<http://x/a> <http://x/p> _:zz <http://g> .\n_:zz <http://x/q> "Hi"@en-gb <http://g> .\n'
+    );
+    expect(sameFingerprint(a, b)).toBe(true);
+    const c = fp(
+      '<http://x/a> <http://x/p> _:zz <http://g> .\n_:zz <http://x/q> "Ho"@en-gb <http://g> .\n<http://x/a> <http://x/n> "x" .\n'
+    );
+    expect(sameFingerprint(a, c)).toBe(false);
+  });
+
+  test('keep how blank nodes connect', () => {
+    const nested = fp('<http://x/a> <http://x/p> _:1 .\n_:1 <http://x/p> _:2 .\n_:2 <http://x/v> "1" .\n');
+    const flat = fp('<http://x/a> <http://x/p> _:1 .\n<http://x/a> <http://x/p> _:2 .\n_:2 <http://x/v> "1" .\n');
+    expect(sameFingerprint(nested, flat)).toBe(false);
+  });
+
+  test('count two blank nodes with the same surroundings twice', () => {
+    const one = fp('<urn:note> <urn:tag> _:a .\n_:a <urn:name> "same" .\n');
+    const two = fp(
+      '<urn:note> <urn:tag> _:a .\n_:a <urn:name> "same" .\n<urn:note> <urn:tag> _:b .\n_:b <urn:name> "same" .\n'
+    );
+    expect(two.total).toBe(4);
+    expect(sameFingerprint(one, two)).toBe(false);
+    // The same quad twice, as a CONSTRUCT answer may list it, is one quad
+    expect(
+      sameFingerprint(one, fp('<urn:note> <urn:tag> _:a .\n_:a <urn:name> "same" .\n_:a <urn:name> "same" .\n'))
+    ).toBe(true);
+  });
+
+  test('fail closed on a cycle of blank nodes', () => {
+    const cyclic = '_:1 <http://x/p> _:2 .\n_:2 <http://x/p> _:1 .\n';
+    expect(sameFingerprint(fp(cyclic), fp(cyclic))).toBe(false);
+  });
+});
+
+describe('query results', () => {
+  const rows = (...values) =>
+    JSON.stringify({
+      head: { vars: ['s'] },
+      results: { bindings: values.map(v => ({ s: { type: 'uri', value: v } })) }
+    });
+
+  test('the query form skips prefixes, comments and IRIs', () => {
+    expect(queryForm('PREFIX ex: <http://select.example/ask#>\n# CONSTRUCT\nSELECT ?s WHERE { ?s ?p ?o }')).toBe(
+      'SELECT'
+    );
+    expect(queryForm('PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> SELECT ?s WHERE { ?s ?p "#ASK" }')).toBe(
+      'SELECT'
+    );
+    expect(queryForm('ASK { ?s ?p ?o }')).toBe('ASK');
+    expect(queryForm('CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }')).toBe('CONSTRUCT');
+  });
+
+  test('unordered rows compare as a bag, ordered rows in order', () => {
+    const unordered = queryShape('SELECT ?s WHERE { ?s ?p ?o }');
+    expect(compareResults('SELECT', unordered, rows('a', 'b'), rows('b', 'a'))).toBeNull();
+    expect(compareResults('SELECT', unordered, rows('a', 'b'), rows('a', 'c'))).toBe('rows');
+    const ordered = queryShape('SELECT ?s WHERE { ?s ?p ?o } ORDER BY ?s');
+    expect(compareResults('SELECT', ordered, rows('a', 'b'), rows('a', 'b'))).toBeNull();
+    expect(compareResults('SELECT', ordered, rows('a', 'b'), rows('b', 'a'))).toBe('order');
+    const page = queryShape('SELECT ?s WHERE { ?s ?p ?o } ORDER BY ?d LIMIT 2');
+    expect(compareResults('SELECT', page, rows('a', 'b'), rows('a', 'c'))).toBe('page');
+    const slice = queryShape('SELECT ?s WHERE { ?s ?p ?o } LIMIT 2');
+    expect(compareResults('SELECT', slice, rows('a', 'b'), rows('c', 'd'))).toBeNull();
+    expect(compareResults('SELECT', slice, rows('a', 'b'), rows('c'))).toBe('row-count');
+  });
+
+  test('blank nodes in rows and ASK and CONSTRUCT answers', () => {
+    const bnode = label =>
+      JSON.stringify({ head: { vars: ['s'] }, results: { bindings: [{ s: { type: 'bnode', value: label } }] } });
+    expect(compareResults('SELECT', queryShape('SELECT ?s {}'), bnode('b0'), bnode('x9'))).toBeNull();
+    expect(compareResults('ASK', {}, '{"boolean":true}', '{"boolean":false}')).toBe('ask');
+    expect(compareResults('CONSTRUCT', {}, '_:a <http://x/p> "1" .\n', '_:z <http://x/p> "1" .\n')).toBeNull();
+    expect(compareResults('CONSTRUCT', {}, '_:a <http://x/p> "1" .\n', '_:z <http://x/p> "2" .\n')).toBe('graph');
+  });
+});
+
+describe('keyed lock', () => {
+  test('runs work for one key in order and other keys in parallel', async () => {
+    const lock = createKeyedLock();
+    const order = [];
+    let releaseFirst;
+    const first = lock.run('a', () => new Promise(resolve => (releaseFirst = resolve)).then(() => order.push('a1')));
+    const second = lock.run('a', async () => order.push('a2'));
+    const other = lock.run('b', async () => order.push('b1'));
+    await other;
+    expect(order).toEqual(['b1']);
+    expect(lock.busy('a')).toBe(true);
+    releaseFirst();
+    await Promise.all([first, second]);
+    expect(order).toEqual(['b1', 'a1', 'a2']);
+    expect(lock.busy('a')).toBe(false);
+  });
+});
+
+describe('the mirror', () => {
+  const ok = { ok: true, status: 200 };
+
+  test('mirrors writes to a Pod in sync, in order, after the primary answered', async () => {
+    const { mirror, mirrorStore } = setup();
+    await mirror.created('alice');
+    const responses = await Promise.all([
+      mirror.write('alice', 'INSERT DATA { <a> <b> "1" }', 'application/sparql-update', async () => ok),
+      mirror.write('alice', 'INSERT DATA { <a> <b> "2" }', 'application/sparql-update', async () => ok)
+    ]);
+    expect(responses).toEqual([ok, ok]);
+    await mirror.settle('alice');
+    expect(mirrorStore.updates.map(u => u.body)).toEqual([
+      'INSERT DATA { <a> <b> "1" }',
+      'INSERT DATA { <a> <b> "2" }'
+    ]);
+  });
+
+  test('does not mirror a Pod it has not copied, and copies it', async () => {
+    const { mirror, mirrorStore } = setup({
+      primaryData: { bob: '<http://x/a> <http://x/p> _:b .\n_:b <http://x/v> "1" <http://semapps.org/webacl> .\n' }
+    });
+    await mirror.write('bob', 'INSERT DATA { <a> <b> "1" }', 'application/sparql-update', async () => ok);
+    expect(mirrorStore.updates).toEqual([]);
+    expect(mirror.status().byState).toEqual({ pending: 1 });
+    expect(await mirror.copyAll()).toEqual({ listed: 1, copied: 1, failed: 0, gone: 0, orphansRemoved: 0 });
+    expect(mirrorStore.datasets.get('bob')).toContain('_:b <http://x/v> "1" <http://semapps.org/webacl>');
+    expect(mirror.status().byState).toEqual({ synced: 1 });
+    // A restart of a mirror in sync loads nothing
+    const again = await mirror.copy('bob');
+    expect(again).toMatchObject({ result: 'synced', loaded: false });
+  });
+
+  test('marks a Pod for a new copy when a mirrored write fails, without failing the request', async () => {
+    const { mirror, mirrorStore } = setup();
+    await mirror.created('carol');
+    mirrorStore.failUpdates = true;
+    const response = await mirror.write('carol', 'INSERT DATA { <a> <b> "1" }', undefined, async () => ok);
+    expect(response).toBe(ok);
+    await mirror.settle('carol');
+    expect(mirror.status()).toMatchObject({ writesFailed: 1, byState: { recopy: 1 } });
+  });
+
+  test('passes a primary failure on and mirrors nothing', async () => {
+    const { mirror, mirrorStore } = setup();
+    await mirror.created('dave');
+    await expect(
+      mirror.write('dave', 'INSERT DATA {}', undefined, async () => {
+        throw new Error('primary down');
+      })
+    ).rejects.toThrow('primary down');
+    expect(mirrorStore.updates).toEqual([]);
+  });
+
+  test('compares sampled reads and counts differences', async () => {
+    let answer = JSON.stringify({ head: { vars: ['s'] }, results: { bindings: [] } });
+    const { mirror } = setup({ readSample: 1, primaryQuery: async () => answer });
+    await mirror.created('erin');
+    mirror.maybeCheckRead('erin', 'SELECT ?s WHERE { ?s ?p ?o }');
+    await tick();
+    await tick();
+    expect(mirror.status()).toMatchObject({ readsCompared: 1, readsSame: 1 });
+    answer = JSON.stringify({ head: { vars: ['s'] }, results: { bindings: [{ s: { type: 'uri', value: 'x' } }] } });
+    mirror.maybeCheckRead('erin', 'SELECT ?s WHERE { ?s ?p ?o }');
+    await tick();
+    await tick();
+    expect(mirror.status()).toMatchObject({ readsCompared: 2, readsDifferent: 1, differences: { rows: 1 } });
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('triplestore mirror difference'));
+    // The query text never reaches the log, only its hash
+    expect(JSON.stringify(logger.warn.mock.calls)).not.toContain('?s ?p ?o');
+  });
+
+  test('removes a deleted Pod from the mirror', async () => {
+    const { mirror, mirrorStore } = setup();
+    await mirror.created('fred');
+    expect(mirrorStore.datasets.has('fred')).toBe(true);
+    await mirror.deleted('fred');
+    expect(mirrorStore.datasets.has('fred')).toBe(false);
+    expect(mirror.status().pods).toBe(0);
+  });
+
+  test('keeps a Pod on the mirror when the primary refuses to delete it', async () => {
+    const { mirror, mirrorStore } = setup();
+    await mirror.created('gina');
+    await expect(
+      mirror.deleted('gina', async () => {
+        throw new Error("Can't expel: Active transactions");
+      })
+    ).rejects.toThrow(/expel/);
+    expect(mirrorStore.datasets.has('gina')).toBe(true);
+    expect(mirror.status().byState).toEqual({ synced: 1 });
+    expect(await mirror.deleted('gina', async () => 'deleted')).toBe('deleted');
+    expect(mirrorStore.datasets.has('gina')).toBe(false);
+  });
+
+  test('refuses to mirror to the primary store under another name', async () => {
+    const { mirror, mirrorStore } = setup({ sameStore: true });
+    await expect(mirror.copyAll()).rejects.toThrow(/leads to the primary store/);
+    await mirror.created('ines');
+    expect(mirror.status().byState).toEqual({ recopy: 1 });
+    await mirror.write('ines', 'INSERT DATA { <a> <b> "1" }', undefined, async () => ({ ok: true }));
+    await mirror.settle('ines');
+    expect(mirrorStore.updates).toEqual([]);
+    // The probe dataset is gone again
+    expect([...mirrorStore.datasets.keys()].filter(d => d.startsWith('mirror-probe-'))).toEqual([]);
+  });
+
+  test('removes a Pod from the mirror that the primary no longer has', async () => {
+    const { mirror, mirrorStore } = setup({ primaryData: { kept: '' } });
+    mirrorStore.datasets.set('gone', '<http://x/a> <http://x/p> "1" .\n');
+    expect(await mirror.copyAll()).toMatchObject({ orphansRemoved: 1, copied: 1 });
+    expect([...mirrorStore.datasets.keys()]).toEqual(['kept']);
+  });
+
+  test('copies again at the next sweep once a mirror that was down answers, without backing off', async () => {
+    const { mirror, mirrorStore } = setup({ primaryData: { hana: '<http://x/a> <http://x/p> "1" .\n' } });
+    expect(await mirror.copyAll()).toMatchObject({ copied: 1 });
+    // The mirror goes down; a mirrored write fails and the Pod is due for a new copy, which fails too
+    mirrorStore.down = true;
+    await mirror.write('hana', 'INSERT DATA { <a> <b> "2" }', undefined, async () => ({ ok: true }));
+    await mirror.settle('hana');
+    expect(await mirror.copy('hana')).toMatchObject({ result: 'failed' });
+    mirrorStore.down = false;
+    // The sweep only copies Pods whose retry time has come
+    expect(await mirror.sweep()).toMatchObject({ copied: 1, failed: 0 });
+    expect(mirror.status().byState).toEqual({ synced: 1 });
+  });
+});
+
+describe('settings', () => {
+  test('off unless a URL is set, and refuses unsafe settings', () => {
+    expect(resolveTriplestoreMirrorSettings({})).toBeNull();
+    expect(() => resolveTriplestoreMirrorSettings({ SEMAPPS_TRIPLESTORE_MIRROR_URL: 'http://m:3030' })).toThrow(
+      /PASSWORD/
+    );
+    expect(() =>
+      resolveTriplestoreMirrorSettings(
+        { SEMAPPS_TRIPLESTORE_MIRROR_URL: 'http://f:3030/', SEMAPPS_TRIPLESTORE_MIRROR_PASSWORD: 'p' },
+        'http://f:3030'
+      )
+    ).toThrow(/primary store/);
+    expect(() =>
+      resolveTriplestoreMirrorSettings({
+        SEMAPPS_TRIPLESTORE_MIRROR_URL: 'http://m:3030',
+        SEMAPPS_TRIPLESTORE_MIRROR_PASSWORD: 'p',
+        SEMAPPS_TRIPLESTORE_MIRROR_READ_SAMPLE: '2'
+      })
+    ).toThrow(/READ_SAMPLE/);
+    expect(
+      resolveTriplestoreMirrorSettings({
+        SEMAPPS_TRIPLESTORE_MIRROR_URL: 'http://m:3030',
+        SEMAPPS_TRIPLESTORE_MIRROR_PASSWORD: 'p',
+        SEMAPPS_TRIPLESTORE_MIRROR_COPY_ON_START: 'false'
+      })
+    ).toEqual({
+      url: 'http://m:3030',
+      user: 'admin',
+      password: 'p',
+      readSample: 0.02,
+      copyOnStart: false,
+      copyConcurrency: 2,
+      timeoutMs: 15000
+    });
+  });
+
+  test('store URLs map to a dataset and an operation', () => {
+    expect(parseStoreUrl('http://f:3030/', 'http://f:3030/alice/update')).toEqual({
+      dataset: 'alice',
+      operation: 'update'
+    });
+    expect(parseStoreUrl('http://f:3030', 'http://f:3030/alice/query')).toEqual({
+      dataset: 'alice',
+      operation: 'query'
+    });
+    expect(parseStoreUrl('http://f:3030/', 'http://f:3030/$/datasets')).toBeNull();
+    expect(parseStoreUrl('http://f:3030/', 'http://other/alice/update')).toBeNull();
+  });
+});

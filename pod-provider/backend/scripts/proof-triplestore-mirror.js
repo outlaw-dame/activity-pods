@@ -221,8 +221,18 @@ const traffic = async (broker, { seconds, live, lifecycle, onTick }) => {
             // A Pod deleted, as services/core/triplestore.js deletes one
             const name = live.splice(rand(live.length), 1)[0];
             deleted.push(name);
-            await primaryStore.delete(name);
-            await broker.call('triplestore.mirror.datasetDeleted', { dataset: name });
+            // As services/core/triplestore.js deletes a Pod: on the primary and the mirror, under the Pod's lock.
+            // Fuseki refuses while a read of the Pod is open, so retry as the deletion job does.
+            const { mirror } = broker.getLocalService('triplestore');
+            for (let attempt = 1; ; attempt++) {
+              try {
+                await mirror.deleted(name, () => primaryStore.delete(name));
+                break;
+              } catch (error) {
+                if (attempt === 5) throw error;
+                await sleep(1000);
+              }
+            }
             counts.deleted += 1;
           } else if (Math.random() < 0.5) {
             const t = performance.now();

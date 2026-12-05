@@ -20,6 +20,7 @@ const fakeStore = () => {
   const updates = [];
   const respond = (status, body = '') => ({ ok: status < 300, status, text: async () => body });
   const fetchImpl = async (url, { method, body }) => {
+    if (store.down) throw Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' });
     const path = new URL(url).pathname.replace(/^\/+/, '');
     if (path === '$/datasets' && method === 'GET') {
       return respond(200, JSON.stringify({ datasets: [...datasets.keys()].map(d => ({ 'ds.name': `/${d}` })) }));
@@ -240,6 +241,30 @@ describe('the mirror', () => {
     await mirror.deleted('fred');
     expect(mirrorStore.datasets.has('fred')).toBe(false);
     expect(mirror.status().pods).toBe(0);
+  });
+
+  test('keeps a Pod on the mirror when the primary refuses to delete it', async () => {
+    const { mirror, mirrorStore } = setup();
+    await mirror.created('gina');
+    await expect(
+      mirror.deleted('gina', async () => {
+        throw new Error("Can't expel: Active transactions");
+      })
+    ).rejects.toThrow(/expel/);
+    expect(mirrorStore.datasets.has('gina')).toBe(true);
+    expect(mirror.status().byState).toEqual({ synced: 1 });
+    expect(await mirror.deleted('gina', async () => 'deleted')).toBe('deleted');
+    expect(mirrorStore.datasets.has('gina')).toBe(false);
+  });
+
+  test('copies again at the next sweep once a mirror that was down answers, without backing off', async () => {
+    const { mirror, mirrorStore } = setup({ primaryData: { hana: '<http://x/a> <http://x/p> "1" .\n' } });
+    mirrorStore.down = true;
+    expect(await mirror.copyAll()).toMatchObject({ copied: 0, failed: 1 });
+    mirrorStore.down = false;
+    // The sweep only copies Pods whose retry time has come
+    expect(await mirror.sweep()).toMatchObject({ copied: 1, failed: 0 });
+    expect(mirror.status().byState).toEqual({ synced: 1 });
   });
 });
 

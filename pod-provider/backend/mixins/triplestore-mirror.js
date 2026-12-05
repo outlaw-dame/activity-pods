@@ -207,8 +207,12 @@ const createMirror = ({ settings, primary, logger }) => {
       } catch (error) {
         counters.copiesFailed += 1;
         const attempts = (retry.get(dataset)?.attempts || 0) + 1;
-        // Back off: 1, 2, 4... minutes, at most 30
-        retry.set(dataset, { attempts, nextAt: Date.now() + Math.min(30, 2 ** (attempts - 1)) * 60000 });
+        // A store that did not answer (down, restarting, unreachable) is no reason to wait longer for this Pod: the
+        // next sweep tries again. A copy the store refused or that did not match backs off: 1, 2, 4... minutes, at
+        // most 30.
+        const unreachable = error.name === 'MirrorStoreError' && error.status === undefined;
+        const delayMs = unreachable ? 0 : Math.min(30, 2 ** (attempts - 1)) * 60000;
+        retry.set(dataset, { attempts, nextAt: Date.now() + delayMs });
         setState(dataset, RECOPY);
         logger.warn(`triplestore mirror copy failed ${JSON.stringify({ dataset, attempts, reason: error.message })}`);
         return { dataset, result: 'failed', reason: error.message };
@@ -272,8 +276,11 @@ const createMirror = ({ settings, primary, logger }) => {
       }
     });
 
-  const deleted = dataset =>
+  // Pass the primary store's deletion to run it under the Pod's lock too, so that no copy or mirrored write of the
+  // Pod is in flight meanwhile (Fuseki refuses to delete a dataset with an open transaction)
+  const deleted = (dataset, primaryDelete) =>
     lock.run(dataset, async () => {
+      const result = primaryDelete ? await primaryDelete() : undefined;
       states.delete(dataset);
       retry.delete(dataset);
       try {
@@ -281,6 +288,7 @@ const createMirror = ({ settings, primary, logger }) => {
       } catch (error) {
         logger.warn(`triplestore mirror delete failed ${JSON.stringify({ dataset, reason: error.message })}`);
       }
+      return result;
     });
 
   const status = () => {

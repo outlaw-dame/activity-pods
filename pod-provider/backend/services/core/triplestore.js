@@ -57,11 +57,10 @@ module.exports = {
       actions: {
         delete: {
           ...deleteAction,
-          async handler(ctx) {
-            const result = await deleteAction.handler.call(this, ctx);
-            // The Pod goes from the mirror too (mixins/triplestore-mirror.js)
-            if (mirror()) await mirror().deleted(ctx.params.dataset);
-            return result;
+          handler(ctx) {
+            const primaryDelete = () => deleteAction.handler.call(this, ctx);
+            // With the mirror on, the Pod goes from the mirror too, and under its lock (mixins/triplestore-mirror.js)
+            return mirror() ? mirror().deleted(ctx.params.dataset, primaryDelete) : primaryDelete();
           }
         }
       }

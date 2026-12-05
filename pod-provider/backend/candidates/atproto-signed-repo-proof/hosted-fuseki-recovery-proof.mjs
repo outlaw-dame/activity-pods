@@ -13,7 +13,8 @@ import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { openHostedDatasetProvisioner } from './account-reservation-authority.mjs';
+import { openHostedDatasetProvisioner,openHostedDatasetAdminServer } from './account-reservation-authority.mjs';
+import {proveHostedProviderChannel} from './hosted-provider-peer-proof.mjs';
 import helperConfig from '../../utils/paper-hosted-helper-config.js';
 import {createHostedDatasetRequest,verifyHostedDatasetResponse,makeHostedDatasetProtocol} from './hosted-dataset-protocol.mjs';
 import { isPrivateFusekiAddress } from './hosted-fuseki-provisioning.mjs';
@@ -206,6 +207,18 @@ export async function proveHostedFusekiRecovery({savedEnv,directory,operator,con
       {outcome:'reconcile_required',observation:'present_active'});
     assert.throws(()=>verifyHostedDatasetResponse({...options,request:requests[0],response:recoveredResponse}));
     assert.equal(posts,1);
+    await proveHostedProviderChannel({channel:'dataset',directory,operator,publicKey:options.publicKey,secret:options.secret,
+      openServer:openHostedDatasetAdminServer,exercise:async({client,wrongPeer,withdraw,restore})=>{
+        const prior=reads;
+        await assert.rejects(wrongPeer.call('provision',ticket));assert.equal(reads,prior);
+        assert.deepEqual(await client.call('provision',ticket),{outcome:'reconcile_required',observation:'present_active'});
+        assert.equal(posts,1);await verifyLedger();
+        await withdraw();const count=reads;
+        await assert.rejects(client.call('provision',ticket));assert.equal(reads,count);
+        await restore();
+        assert.deepEqual(await client.call('provision',ticket),{outcome:'reconcile_required',observation:'present_active'});
+        assert.equal(posts,1);
+      }});
     const before=reads;
     await fs.unlink(process.env.PAPER_HELPER_AUTHORIZATION_FILE);
     await assert.rejects(recoveredHandler(recoveredRequest));
@@ -217,7 +230,8 @@ export async function proveHostedFusekiRecovery({savedEnv,directory,operator,con
       committedAckLost:true,onePostAcrossPools:true,persistentRestart:true,webAclReadDenied:true,
       ordinaryAdminDenied:true,pendingLedgerPreserved:true,authorizationWithdrawalDenied:true,
       independentAdministratorProcessRestart:true,authenticatedDatasetMessageContract:true,
-      responseReplayDenied:true,invalidMacNoStorageRead:true,independentCreationProvenance:false,productionReleased:false}));
+      responseReplayDenied:true,invalidMacNoStorageRead:true,providerAdminMutualTls:true,alternateProviderDenied:true,
+      peerWithdrawalDenied:true,independentCreationProvenance:false,productionReleased:false}));
   }finally{
     await Promise.allSettled(children.map(stop=>stop()));
     await Promise.allSettled(adapters.map(x=>x.close()));

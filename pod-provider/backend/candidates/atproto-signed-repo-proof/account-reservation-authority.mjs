@@ -14,6 +14,9 @@ import { makeHostedIssuerProtocol } from './hosted-claim-issuer-protocol.mjs';
 import transportLoader from '../../utils/paper-hosted-helper-transport.js';
 import { listenHostedIssuer, makeHostedIssuerClient } from './hosted-issuer-https.mjs';
 import { makeHostedCoordinatorProtocol } from './hosted-coordinator-protocol.mjs';
+import {makeHostedDatasetProtocol} from './hosted-dataset-protocol.mjs';
+import peerChannel from '../../utils/paper-hosted-peer-channel.js';
+import {listenHostedPeer} from './hosted-peer-https.mjs';
 import deploymentScopeModule from '../../utils/paper-deployment-scope.js';
 const { deploymentScope } = deploymentScopeModule;
 import crypto from 'node:crypto';
@@ -496,7 +499,9 @@ export function openHostedDatasetClaimAuthority() {
 // Nonactivated storage candidate: share the exact SQL and TLS admission
 // snapshot. No server registration, canonical completion or raw SQL.
 export async function openHostedDatasetProvisioner() {
-  const config = helperConfig.loadHostedHelperConfig('dataset-admin');
+  return makeHostedProvisioner(helperConfig.loadHostedHelperConfig('dataset-admin'));
+}
+async function makeHostedProvisioner(config) {
   const transport = transportLoader.loadHostedFusekiTransport(config);
   const { makeHostedFusekiRequest, makeHostedDatasetProvisioner } = await import('./hosted-fuseki-provisioning.mjs');
   const { default: template } = await import('@semapps/triplestore/dist/templates/secure-dataset.ttl.js');
@@ -512,7 +517,9 @@ export async function openHostedDatasetProvisioner() {
 // are bound to one admitted configuration; no raw connection, fence token,
 // listener or signing key escapes the service-local protocol.
 export async function openHostedCoordinatorProtocol() {
-  const config=helperConfig.loadHostedHelperConfig('coordinator');
+  return makeHostedCoordinatorService(helperConfig.loadHostedHelperConfig('coordinator'));
+}
+async function makeHostedCoordinatorService(config) {
   const transport=transportLoader.loadHostedHelperTransport(config);
   const authority=await openHostedReservation('coordinator',false,config);
   let issuer,closed=false;
@@ -531,4 +538,37 @@ export async function openHostedCoordinatorProtocol() {
       try{issuer.close();}finally{await authority.close();}
     }});
   }catch(error){try{issuer?.close();}finally{await authority.close();}throw error;}
+}
+
+// Service-local listener factories. Link withdrawal must also reach the
+// underlying SQL and storage admission, not only the network wrapper.
+function guardedConfig(config,link){
+  return Object.freeze({...config,assertCurrent(){
+    // link.assertCurrent already checks the original helper config snapshot.
+    link.assertCurrent();return true;
+  }});
+}
+async function openPeerServer(channel,role,makeService,handlers){
+  const base=helperConfig.loadHostedHelperConfig(role);
+  const link=peerChannel.loadHostedPeerChannel(channel,role,{config:base});
+  const service=await makeService(guardedConfig(base,link));
+  let listener,closing;
+  try{
+    listener=await listenHostedPeer(channel,link.transport,handlers(service,link));
+    link.assertCurrent();
+    return Object.freeze({close(){
+      if(!closing)closing=(async()=>{try{await listener.close();}finally{await service.close();}})();
+      return closing;
+    }});
+  }catch(error){try{await listener?.close();}finally{await service.close();}throw error;}
+}
+export function openHostedCoordinatorServer(){
+  return openPeerServer('coordinator','coordinator',makeHostedCoordinatorService,
+    service=>({reserve:service.reserve,consume:service.consume}));
+}
+export function openHostedDatasetAdminServer(){
+  return openPeerServer('dataset','dataset-admin',makeHostedProvisioner,(provisioner,link)=>({
+    provision:makeHostedDatasetProtocol({secret:link.macKey,publicKey:link.publicKey,providerOrigin:link.providerOrigin,
+      provisioner,admit:link.assertCurrent})
+  }));
 }

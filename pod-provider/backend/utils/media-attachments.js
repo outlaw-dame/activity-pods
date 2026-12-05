@@ -150,7 +150,9 @@ const toDuration = value => {
 // Mastodon's focal point: [x, y], each from -1 to 1.
 const toFocalPoint = value => {
   if (!Array.isArray(value) || value.length !== 2) return null;
-  const [x, y] = value.map(Number);
+  const [x, y] = value;
+  // Numbers only: coercing an object could run (or throw from) its toString.
+  if (typeof x !== 'number' || typeof y !== 'number') return null;
   return Number.isFinite(x) && Number.isFinite(y) && Math.abs(x) <= 1 && Math.abs(y) <= 1 ? [x, y] : null;
 };
 

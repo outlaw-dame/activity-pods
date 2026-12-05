@@ -69,4 +69,17 @@ describe('attachment fields from other servers', () => {
     const dirty = { type: 'Note', attachment: [{ ...base, width: 0 }] };
     expect(normalizeObjectMediaAttachments(dirty).attachment).not.toHaveProperty('width');
   });
+
+  test('a focal point made of objects is dropped without throwing', () => {
+    // eslint-disable-next-line no-new-wrappers -- a non-primitive coordinate is the point
+    for (const focalPoint of [
+      [{ toString: null }, 0],
+      [{ valueOf: () => 0 }, 0],
+      ['0.5', 0],
+      [new Number(0.5), 0]
+    ]) {
+      const out = normalizeMediaAttachment({ ...base, name: 'x', focalPoint });
+      expect(out).not.toHaveProperty('focalPoint');
+    }
+  });
 });

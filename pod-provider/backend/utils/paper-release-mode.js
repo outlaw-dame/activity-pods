@@ -317,7 +317,7 @@ function verifyHostedArchiveAuthorization(text,baseText,{
       if(!railwayId(payload[name])||!/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(payload[name]))refuse();
     if(payload.storageServiceId===base.railwayServiceId||payload.storageGenerationId===payload.storageServiceId||
        payload.witnessKeySha256===base.claimIssuerKeySha256||
-       trustedKeys.some(key=>stagingKeyFingerprint(key)===payload.witnessKeySha256))refuse();
+       trustedKeys.some(key=>stagingKeyFingerprint(key)==='sha256:'+payload.witnessKeySha256))refuse();
     const a=payload.archive;
     if(!exactKeys(a,['provider','endpoint','bucket','versionId','minRetentionDays','minRemainingDays'])||
        !['storj','backblaze-b2','custom-s3'].includes(a.provider)||

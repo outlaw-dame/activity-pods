@@ -47,6 +47,9 @@
  *     fingerprints, MAC digest, exact base-document digests and a validity interval.
  *     Both base files and the payload must be owner-only; the signer validates
  *     both independently before output. Never include actual channel secrets.
+ *   sign-archive --payload-file /absolute/archive.json --reconciler-base /absolute/v4.json
+ *     signs independently obtained exact receipt/event/version pins for one current
+ *     reconciliation scope. No archive credentials or live archive calls.
  *
  * The private key never touches disk unencrypted when used this way. The
  * output contains no secret; it is still mounted owner-only (0600) because
@@ -160,7 +163,7 @@ async function main() {
     process.stderr.write(`public key (SPKI, base64): ${spki}\nfingerprint: ${stagingKeyFingerprint(spki)}\n`);
     return;
   }
-  if (!['sign', 'sign-helper'].includes(command)) fail('Usage: sign-staging-authorization.cjs keygen | sign | sign-helper | sign-peer (see header)');
+  if (!['sign', 'sign-helper'].includes(command)) fail('Usage: sign-staging-authorization.cjs keygen | sign | sign-helper | sign-peer | sign-archive (see header)');
   const helper = command === 'sign-helper';
 
   const a = args(rest);

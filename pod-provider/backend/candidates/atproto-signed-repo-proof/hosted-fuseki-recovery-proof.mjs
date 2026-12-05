@@ -9,7 +9,9 @@ import dns from 'node:dns/promises';
 import os from 'node:os';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { openHostedDatasetProvisioner } from './account-reservation-authority.mjs';
 import { isPrivateFusekiAddress } from './hosted-fuseki-provisioning.mjs';
@@ -77,6 +79,37 @@ export async function proveHostedFusekiRecovery({savedEnv,directory,operator,con
   server.maxConnections=16;
   server.on('tlsClientError',()=>{});
   const adapters=[];
+  const children=[];
+  const trust=operator.publicKey.export({type:'spki',format:'der'}).toString('base64');
+  const openChild=async()=>{
+    const child=spawn(process.execPath,[fileURLToPath(new URL('./hosted-fuseki-recovery-child.mjs',import.meta.url)),trust],
+      {env:{...process.env},stdio:['ignore','ignore','ignore','ipc']});
+    const exited=once(child,'exit');
+    // Attach error handling immediately. A failed spawn must not leave an
+    // unhandled error or unresolved IPC request.
+    exited.catch(()=>{});
+    const awaitMessage=async type=>{
+      let timer;
+      try {
+        const value=await Promise.race([once(child,'message').then(([msg])=>msg),
+          exited.then(()=>{throw Error('Proof child exited');}),
+          new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('Proof child deadline')),20000);})]);
+        assert.equal(value.type,type);return value;
+      } finally {clearTimeout(timer);}
+    };
+    const stop=async()=>{
+      if(child.exitCode===null && child.signalCode===null){child.kill('SIGKILL');await exited;}
+    };
+    children.push(stop);
+    assert.equal((await awaitMessage('ready')).ok,true);
+    return {pid:child.pid,stop,async provision(ticket){
+      const pending=awaitMessage('result');
+      child.send({type:'provision',ticket});
+      const reply=await pending;
+      if(!reply.ok){const error=Error('Proof child refused');error.code=reply.code;throw error;}
+      return reply.value;
+    }};
+  };
   const query=async (principal,verb,body)=> {
     const response=await fetch(UPSTREAM+'/'+dataset+'/'+verb,{method:'POST',redirect:'manual',
       headers:{authorization:basic('admin',secrets.data),'X-SemappsUser':principal,
@@ -137,21 +170,28 @@ export async function proveHostedFusekiRecovery({savedEnv,directory,operator,con
     }
     assert(ready,'Persistent Jena restart did not become ready');
     await readMarker();
-    const restarted=await openHostedDatasetProvisioner();adapters.push(restarted);
+    const restarted=await openChild();
     assert.deepEqual(await restarted.provision(ticket),{outcome:'reconcile_required',observation:'present_active'});
+    const previousPid=restarted.pid;
+    // Kill the actual administrator process, not merely its SQL pool.
+    await restarted.stop();
+    const freshProcess=await openChild();
+    assert.notEqual(freshProcess.pid,previousPid);
+    assert.deepEqual(await freshProcess.provision(ticket),{outcome:'reconcile_required',observation:'present_active'});
     assert.equal(posts,1);assert.equal(successfulPosts,1);
     await verifyLedger();
     const before=reads;
     await fs.unlink(process.env.PAPER_HELPER_AUTHORIZATION_FILE);
-    await assert.rejects(restarted.provision(ticket));
+    await assert.rejects(freshProcess.provision(ticket));
     assert.equal(reads,before);assert.equal(posts,1);
     // Restore the fixture's signed file for the enclosing proof cleanup.
     await fs.writeFile(process.env.PAPER_HELPER_AUTHORIZATION_FILE,envelope,{mode:0o600});
     console.log('HOSTED_FUSEKI_RECOVERY '+JSON.stringify({realPg18:true,realJena:true,privatePinnedHttps:true,
       committedAckLost:true,onePostAcrossPools:true,persistentRestart:true,webAclReadDenied:true,
       ordinaryAdminDenied:true,pendingLedgerPreserved:true,authorizationWithdrawalDenied:true,
-      independentCreationProvenance:false,productionReleased:false}));
+      independentAdministratorProcessRestart:true,independentCreationProvenance:false,productionReleased:false}));
   }finally{
+    await Promise.allSettled(children.map(stop=>stop()));
     await Promise.allSettled(adapters.map(x=>x.close()));
     server.closeAllConnections();
     await new Promise(resolve=>server.close(resolve));

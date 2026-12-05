@@ -134,6 +134,28 @@ test('hosted staging moves only the dependencies named in the authorization', ()
   assert.equal(scope.deploymentScope().fusekiOrigin, 'http://fuseki.railway.internal:3030');
 });
 
+test('hosted signup must not initialize an administrator with public fixture credentials', async () => {
+  hosted();
+  const { createDisposableDatasetAdmin } = await import(
+    '../candidates/atproto-signed-repo-proof/dataset-admin-claim-service.mjs'
+  );
+  let dbCalls = 0;
+  const neverUseDb = {
+    connect() { dbCalls += 1; throw new Error('unexpected SQL connection'); },
+    query() { dbCalls += 1; throw new Error('unexpected SQL query'); }
+  };
+  const publicKeyPem = publicKey.export({ type: 'spki', format: 'pem' });
+  await assert.rejects(createDisposableDatasetAdmin({
+    pool: neverUseDb,
+    origin: 'http://fuseki.railway.internal:3030',
+    adminUsername: 'fixture-provisioner',
+    adminPassword: 'fixture-admin-only',
+    podDataPassword: 'fixture-ordinary-only',
+    publicKeyPem
+  }), error => error.code === 'DATASET_ADMIN_CONFIG_UNSAFE');
+  assert.equal(dbCalls, 0, 'public fixture credentials must be rejected before SQL admission');
+});
+
 test('test mode keeps the fixed local scope; production has none', () => {
   setEnv({ NODE_ENV: 'test' });
   assert.equal(scope.deploymentScope(), scope.FIXTURE_SCOPE);

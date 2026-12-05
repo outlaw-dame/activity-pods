@@ -1,11 +1,10 @@
 /** One-shot operator-only SQL observation. No HTTP endpoint or storage IO. */
-import mode from '../../utils/paper-release-mode.js';
 import {openHostedDatasetReconciliationReader} from './account-reservation-authority.mjs';
 let reader;
 try{
-  if(process.argv.length!==3)throw Error('Ticket file required');
-  const ticket=JSON.parse(mode.readOwnerOnlyFile(process.argv[2]));
+  if(process.argv.length!==2)throw Error('Reconciler arguments refused');
   reader=await openHostedDatasetReconciliationReader();
+  const ticket=await reader.recoverExpiredClaim();
   const result=await reader.observeExpiredClaim(ticket);
   if(result.outcome!=='pending_claim_observed')throw Error('Observation refused');
   process.stdout.write('Historical pending claim observed; no completion authorized\n');

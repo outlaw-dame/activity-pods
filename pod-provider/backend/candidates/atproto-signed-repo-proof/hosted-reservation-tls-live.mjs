@@ -10,6 +10,8 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { Pool } from 'pg';
+import {execFile} from 'node:child_process';
+import {promisify} from 'node:util';
 import mode from '../../utils/paper-release-mode.js';
 import providerScope from '../../utils/paper-deployment-scope.js';
 import wire from '../../services/utils/atproto-account-coordinator-client.js';
@@ -619,6 +621,18 @@ try {
   // The original bytes survive closing the first pool and reopening the reader.
   const freshReader=await open(openHostedDatasetReconciliationReader);
   assert.deepEqual(await freshReader.recoverExpiredClaim(),recoveryTicket);await freshReader.close();
+  // Independent executable process, no supplied historical ticket or
+  // operator private key. Only synthetic public test trust is injected by
+  // this explicitly disposable CI harness, never by the real entrypoint.
+  const modeUrl=new URL('../../utils/paper-release-mode.js',import.meta.url).href;
+  const runtimeUrl=new URL('./hosted-reconcile-once.mjs',import.meta.url).href;
+  const runtimeSource='import mode from '+JSON.stringify(modeUrl)+';mode._resetForTests({trustedKeys:[process.argv[1]]});'+
+    'process.argv=[process.execPath,'+JSON.stringify(runtimeUrl)+'];await import('+JSON.stringify(runtimeUrl)+');';
+  const runReader=()=>promisify(execFile)(process.execPath,['--input-type=module','-e',runtimeSource,trust],
+    {env:{...process.env},timeout:15000,maxBuffer:4096});
+  const firstProcess=await runReader();assert.equal(firstProcess.stdout,'Historical pending claim observed; no completion authorized\n');
+  assert.equal(firstProcess.stderr,'');
+  const secondProcess=await runReader();assert.equal(secondProcess.stdout,firstProcess.stdout);
   assert.deepEqual(await reconciler.observeExpiredClaim(recoveryTicket),{outcome:'pending_claim_observed'});
   await assert.rejects(reconciler.observeExpiredClaim({...recoveryTicket,signature:mac()}));
   await assert.rejects(openHostedDatasetClaimAuthority());
@@ -628,6 +642,7 @@ try {
   await root.query('DELETE FROM '+permitTable+' WHERE login_name=$1 AND reservation_id=$2',[recoveryLogin,row.reservation_id]);
   await assert.rejects(reconciler.observeExpiredClaim(recoveryTicket));
   await assert.rejects(reconciler.recoverExpiredClaim());
+  await assert.rejects(runReader(),error=>error.code===1&&error.stdout===''&&error.stderr==='Hosted reconciliation observation refused\n');
   await permit();
   await write(configFile,JSON.stringify({...JSON.parse(readerConfig),podDataPassword:mac()}));
   await assert.rejects(reconciler.observeExpiredClaim(recoveryTicket));
@@ -636,9 +651,10 @@ try {
   assert.deepEqual(await reconciler.observeExpiredClaim(recoveryTicket),{outcome:'pending_claim_observed'});
   await fs.unlink(authFile);await assert.rejects(reconciler.observeExpiredClaim(recoveryTicket));
   await assert.rejects(reconciler.recoverExpiredClaim());
+  await assert.rejects(runReader(),error=>error.code===1&&error.stdout===''&&error.stderr==='Hosted reconciliation observation refused\n');
   await reconciler.close();
   console.log('HOSTED_ORIGINAL_TICKET_RETENTION '+JSON.stringify({realPg18:true,exactSignedBytes:true,atomicFirstDispatch:true,expiredOnly:true,
-    separatePoolRecovery:true,permitWithdrawalDenied:true,otherRolesDenied:true,noStorageOrCompletion:true}));
+    separatePoolRecovery:true,independentReconcilerExecutable:true,noExternalTicket:true,permitWithdrawalDenied:true,otherRolesDenied:true,noStorageOrCompletion:true}));
   console.log('HOSTED_SIGNED_RECONCILER '+JSON.stringify({signedExactScope:true,realPg18:true,privilegeDriftDenied:true,permitWithdrawalDenied:true,secretMixingDenied:true,authorizationWithdrawalDenied:true,noStorageOrCompletion:true}));
   console.log('HOSTED_DATASET_EXPIRED_RECONCILIATION '+JSON.stringify({realPg18:true,verifiedTls:true,
     actualLeaseExpiry:true,exactPermitAndDigest:true,wrongScopeDenied:true,withdrawalDenied:true,expiredPermitDenied:true,

@@ -112,6 +112,14 @@ module.exports = {
   },
 
   actions: {
+    /** Whether this pod sends media to the pipeline at all (enabled, with a token). */
+    isActive: {
+      visibility: 'public',
+      handler() {
+        return Boolean(this.settings.enabled && this.settings.mediaPipelineToken);
+      }
+    },
+
     /**
      * Re-submits a file with visibility "public" once a public post attaches
      * it, so the sidecar stores it in the public tier (CDN, immutable cache).

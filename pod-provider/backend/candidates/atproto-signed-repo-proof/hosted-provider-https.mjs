@@ -61,9 +61,14 @@ export function openHostedProviderPrecompletionClient(){
     assertDistinctPeerLinks(coordinatorLink.authorization,datasetLink.authorization);
   };
   admit();
-  const coordinator=coordinatorClient(open('coordinator',coordinatorLink));
+  // Recheck the full pair at the transport's pre-transmission TLS boundary,
+  // not only around awaits in the outer orchestration. A later withdrawal
+  // cannot undo a request already dispatched.
+  const guard=link=>Object.freeze({...link,assertCurrent:admit,
+    transport:Object.freeze({...link.transport,assertCurrent:admit})});
+  const coordinator=coordinatorClient(open('coordinator',guard(coordinatorLink)));
   try{
-    const dataset=datasetClient(open('dataset',datasetLink));
+    const dataset=datasetClient(open('dataset',guard(datasetLink)));
     try{return makeHostedProviderPrecompletion({coordinator,dataset,admit});}
     catch(error){dataset.close();throw error;}
   }catch(error){coordinator.close();throw error;}

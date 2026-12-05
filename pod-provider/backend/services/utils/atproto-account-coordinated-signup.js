@@ -48,7 +48,7 @@ function fingerprint({api,appClientId,redirectUri,accountParams,protocols,env}){
 // Shared provider-authenticated scope; do not let a caller inject a grant.
 // Snapshot the exact challenge/origin/request binding before awaited work.
 function prepareCoordinatedSignupGrant({ctx,api,env=process.env}){
-  const accountParams=api.normalizeAccountCreateParams(ctx.params || {});
+  const accountParams=structuredClone(api.normalizeAccountCreateParams(ctx.params || {}));
   rejectUntrustedInput(ctx.params,accountParams);
   const headers=ctx.meta?.$headers || {};
   const appClientId=ctx.params?.appClientId;
@@ -85,14 +85,14 @@ function prepareCoordinatedSignupGrant({ctx,api,env=process.env}){
     });
   const broker=ctx.broker;
   const authorize=async()=>{
-  const grant=await broker.call('provider-capabilities.authorizeDurableAccountProvisioning',structuredClone(scope),
-    {timeout:5000,retries:0,meta:{}});
-  if(grant?.allowed!==true || grant?.approvedApp!==true ||
-     grant?.verifiedUser!==true || grant?.appClientId!==appClientId ||
-     grant?.username!==accountParams.username ||
-     grant?.requestFingerprint!==requestFingerprint ||
-     grant?.idempotencyKey!==idempotencyKey)deny('ACCOUNT_COORDINATOR_AUTHORITY_MISMATCH');
-  return grant;
+    const grant=await broker.call('provider-capabilities.authorizeDurableAccountProvisioning',structuredClone(scope),
+      {timeout:5000,retries:0,meta:{}});
+    if(grant?.allowed!==true || grant?.approvedApp!==true ||
+       grant?.verifiedUser!==true || grant?.appClientId!==appClientId ||
+       grant?.username!==scope.username ||
+       grant?.requestFingerprint!==requestFingerprint ||
+       grant?.idempotencyKey!==idempotencyKey)deny('ACCOUNT_COORDINATOR_AUTHORITY_MISMATCH');
+    return grant;
   };
   return {accountParams,appClientId,redirectUri,authorize};
 }

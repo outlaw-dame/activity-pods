@@ -1,3 +1,26 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index a8376f4..846da3d 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -703,8 +703,6 @@ dependencies = [
+ [[package]]
+ name = "oxrocksdb-sys"
+ version = "0.5.13"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "b3ab00e254d81066a73af8f26dcfd1acb76c9b4cc51d7d239e3ab37c3065fb4f"
+ dependencies = [
+  "bindgen",
+  "cc",
+diff --git a/Cargo.toml b/Cargo.toml
+index 23cd846..a1ba5e5 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -25,3 +25,5 @@ lto = "thin"
+ # Adds write buffer, arena block size and info log files options
+ [patch.crates-io]
+ oxigraph = { path = "vendor/oxigraph" }
++# Skips RocksDB's read-back check of each OPTIONS file it writes (most of the CPU of opening a small store)
++oxrocksdb-sys = { path = "vendor/oxrocksdb-sys" }
 diff --git a/src/backup.rs b/src/backup.rs
 index 5f81d86..4768409 100644
 --- a/src/backup.rs
@@ -434,3 +457,28 @@ index abad683..6206669 100644
              rocksdb_options_set_info_log_level(options, 2); // We only log warnings
              rocksdb_options_set_max_log_file_size(options, 1024 * 1024); // Only 1MB log size
              rocksdb_options_set_recycle_log_file_num(options, 10); // We do not keep more than 10 log files
+diff --git a/vendor/oxrocksdb-sys/rocksdb/options/options_parser.cc b/vendor/oxrocksdb-sys/rocksdb/options/options_parser.cc
+--- a/vendor/oxrocksdb-sys/rocksdb/options/options_parser.cc
++++ b/vendor/oxrocksdb-sys/rocksdb/options/options_parser.cc
+@@ -6,6 +6,8 @@
+ #include "options/options_parser.h"
+ 
+ #include <cmath>
++#include <cstdlib>
++#include <cstring>
+ #include <map>
+ #include <string>
+ #include <utility>
+@@ -148,7 +150,11 @@
+     s = writable->Close(opts);
+   }
+   TEST_SYNC_POINT("PersistRocksDBOptions:written");
+-  if (s.ok()) {
++  // Reading back and re-parsing the file just written (a self-check of this serializer) was most of the CPU of
++  // opening a small store: it builds a table factory, with its own block cache, for each column family. Pod
++  // providers open stores constantly, so it is skipped unless ROCKSDB_VERIFY_OPTIONS_FILE=true.
++  const char* verify = std::getenv("ROCKSDB_VERIFY_OPTIONS_FILE");
++  if (s.ok() && verify != nullptr && std::strcmp(verify, "true") == 0) {
+     return RocksDBOptionsParser::VerifyRocksDBOptionsFromFile(
+         config_options, db_opt, cf_names, cf_opts, file_name, fs);
+   }

@@ -270,6 +270,11 @@ jobs:
           git clone -q https://github.com/activitypods/oxigraph-docker /tmp/oxigraph-docker
           cd /tmp/oxigraph-docker
           git checkout -q 5fb0af40bbb56c591bf3cb814daf0a0596b00a8f
+          # The patch changes one RocksDB source file, so the RocksDB crate is vendored first (checksum from the
+          # repository's Cargo.lock)
+          curl -fsSL https://crates.io/api/v1/crates/oxrocksdb-sys/0.5.13/download -o /tmp/oxrocksdb-sys.crate
+          echo "b3ab00e254d81066a73af8f26dcfd1acb76c9b4cc51d7d239e3ab37c3065fb4f  /tmp/oxrocksdb-sys.crate" | sha256sum -c -
+          tar xzf /tmp/oxrocksdb-sys.crate -C vendor && mv vendor/oxrocksdb-sys-0.5.13 vendor/oxrocksdb-sys
           git apply "$GITHUB_WORKSPACE/pod-provider/scripts/triplestore-migration/oxigraph-fast-reopen.patch"
           git diff --stat
           docker build -q -t oxigraph-fast-reopen:local .
@@ -430,3 +435,79 @@ jobs:
             echo "== $cache: $(docker exec kv sh -c 'redis-cli info memory 2>/dev/null || valkey-cli info memory' | grep -E '^used_memory:')"
           done
           for f in /tmp/cache-*.json; do echo "::group::$f"; cat "$f"; echo '::endgroup::'; done
+
+  reopen-same-runner:
+    # Upstream image vs the patched one on ONE runner (runners differ up to ~1.5x in speed), alternating, each with a
+    # fresh store: 10,000 Pods through the backend, 600 open, 2 backend processes.
+    name: Reopen cost, upstream vs patched, same runner
+    if: github.event_name == 'workflow_dispatch' && contains(github.event.inputs.only, 'samereopen')
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      STORE_PASSWORD: bench-local-only-${{ github.run_id }}
+    defaults:
+      run:
+        working-directory: pod-provider/backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: yarn
+          cache-dependency-path: pod-provider/backend/yarn.lock
+      - name: Install backend dependencies (as backend.yml does)
+        env:
+          SHARP_FORCE_GLOBAL_LIBVIPS: '1'
+          npm_config_build_from_source: 'true'
+        run: |
+          set -euo pipefail
+          git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+          sed -i 's#ssh://git@github.com/#https://github.com/#g; s#git+ssh://git@github.com/#git+https://github.com/#g; s#git@github.com:#https://github.com/#g' yarn.lock
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libvips-dev pkg-config build-essential python3
+          for attempt in 1 2 3; do
+            yarn install && exit 0
+            [ "$attempt" -eq 3 ] && exit 1
+            sleep $(( 7 * attempt * attempt ))
+          done
+      - name: Build the patched Oxigraph image
+        working-directory: .
+        run: |
+          set -euo pipefail
+          git clone -q https://github.com/activitypods/oxigraph-docker /tmp/oxigraph-docker
+          cd /tmp/oxigraph-docker
+          git checkout -q 5fb0af40bbb56c591bf3cb814daf0a0596b00a8f
+          # The patch changes one RocksDB source file, so the RocksDB crate is vendored first (checksum from the
+          # repository's Cargo.lock)
+          curl -fsSL https://crates.io/api/v1/crates/oxrocksdb-sys/0.5.13/download -o /tmp/oxrocksdb-sys.crate
+          echo "b3ab00e254d81066a73af8f26dcfd1acb76c9b4cc51d7d239e3ab37c3065fb4f  /tmp/oxrocksdb-sys.crate" | sha256sum -c -
+          tar xzf /tmp/oxrocksdb-sys.crate -C vendor && mv vendor/oxrocksdb-sys-0.5.13 vendor/oxrocksdb-sys
+          git apply "$GITHUB_WORKSPACE/pod-provider/scripts/triplestore-migration/oxigraph-fast-reopen.patch"
+          git diff --stat
+          docker build -q -t oxigraph-fast-reopen:local .
+          docker pull -q activitypods/oxigraph:1
+      - name: Four runs, alternating
+        run: |
+          set -uo pipefail
+          redis_run() {
+            docker rm -f kv >/dev/null 2>&1 || true
+            docker run -d --name kv -p 127.0.0.1:6379:6379 redis:8.2.11-alpine redis-server --appendonly yes --appendfsync everysec --maxmemory-policy noeviction >/dev/null
+          }
+          for cfg in upstream patched-rw patched-ro upstream; do
+            docker rm -f store >/dev/null 2>&1 || true
+            sudo rm -rf /tmp/store-data && mkdir -p /tmp/store-data
+            redis_run
+            image=oxigraph-fast-reopen:local; extra="-e READ_ONLY_REOPEN=false"
+            [ "$cfg" = upstream ] && image=activitypods/oxigraph:1 && extra=""
+            [ "$cfg" = patched-ro ] && extra="-e READ_ONLY_REOPEN=true"
+            docker run -d --name store --memory 4g --memory-swap 4g --cpus 2 --ulimit nofile=1048576:1048576 $extra \
+              -e ADMIN_PASSWORD="$STORE_PASSWORD" -e MAX_OPEN_DATASETS=600 -v /tmp/store-data:/data -p 127.0.0.1:3030:3030 "$image" >/dev/null
+            for i in $(seq 1 90); do curl -fs 'http://127.0.0.1:3030/$/ping' >/dev/null && break; sleep 2; done
+            n=$(find /tmp -maxdepth 1 -name 'reopen-*.json' | wc -l)
+            echo "== $cfg"
+            node scripts/triplestore-backend-bench.js --kind oxigraph --url http://127.0.0.1:3030/ --password "$STORE_PASSWORD" \
+              --redis redis://127.0.0.1:6379/0 --pods 10000 --resources 100 --container store --data-dir /tmp/store-data \
+              --workers 2 --spreads 500,2000,5000 --out "/tmp/reopen-$n-$cfg.json" 2>&1 | grep -E '^\{"phase"|permission check' | cut -c1-400
+          done
+          for f in /tmp/reopen-*.json; do echo "::group::$f"; cat "$f"; echo '::endgroup::'; done

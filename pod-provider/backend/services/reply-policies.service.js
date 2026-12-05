@@ -20,7 +20,7 @@ const {
   isReplyObject,
   isMentionedActor,
   isValidApproveReply
-} = require('../utils/reply-policies');
+} = require('../utils/reply-policies.mts');
 
 const normalizeIri = value => {
   if (typeof value !== 'string') return null;

@@ -1,8 +1,22 @@
-'use strict';
+import sanitizeHtml from 'sanitize-html';
+import { getAttributionDomains, isAuthorizedAttributionDomain } from './author-attribution.mts';
+import { sanitizeLongFormContent } from './long-form-text.mts';
 
-const sanitizeHtml = require('sanitize-html');
-const { getAttributionDomains, isAuthorizedAttributionDomain } = require('./author-attribution.mts');
-const { sanitizeLongFormContent } = require('./long-form-text');
+type JsonRecord = Record<string, unknown>;
+
+interface UrlEntry {
+  href: string;
+  mediaType: string | null;
+  original: unknown;
+}
+
+export interface ArticleShareHtmlInput {
+  shareUrl: unknown;
+  objectUri: unknown;
+  article: unknown;
+  actor: unknown;
+  instanceName: unknown;
+}
 
 const SUMMARY_ALLOWED_TAGS = [
   'p',
@@ -20,18 +34,19 @@ const SUMMARY_ALLOWED_TAGS = [
   'blockquote',
   'code'
 ];
-const SUMMARY_ALLOWED_ATTRIBUTES = {
+const SUMMARY_ALLOWED_ATTRIBUTES: Record<string, string[]> = {
   span: ['class'],
   a: ['href', 'rel', 'class'],
   ol: ['start', 'reversed'],
   li: ['value']
 };
 
-const asArray = value => (Array.isArray(value) ? value : value == null ? [] : [value]);
+const asArray = (value: unknown): unknown[] => (Array.isArray(value) ? value : value == null ? [] : [value]);
 
-const asRecord = value => (value && typeof value === 'object' && !Array.isArray(value) ? value : null);
+const asRecord = (value: unknown): JsonRecord | null =>
+  value && typeof value === 'object' && !Array.isArray(value) ? (value as JsonRecord) : null;
 
-const sanitizeHttpUrl = value => {
+const sanitizeHttpUrl = (value: unknown): string | null => {
   if (typeof value !== 'string' || !value.trim()) return null;
 
   try {
@@ -45,7 +60,7 @@ const sanitizeHttpUrl = value => {
   }
 };
 
-const escapeHtml = value =>
+const escapeHtml = (value: unknown): string =>
   String(value ?? '')
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
@@ -53,7 +68,7 @@ const escapeHtml = value =>
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
 
-const stripHtml = value =>
+const stripHtml = (value: unknown): string =>
   sanitizeHtml(typeof value === 'string' ? value : '', {
     allowedTags: [],
     allowedAttributes: {}
@@ -61,7 +76,7 @@ const stripHtml = value =>
     .replace(/\s+/g, ' ')
     .trim();
 
-const sanitizeSummaryHtml = value => {
+const sanitizeSummaryHtml = (value: unknown): string => {
   if (typeof value !== 'string') return '';
   return sanitizeHtml(value, {
     allowedTags: SUMMARY_ALLOWED_TAGS,
@@ -71,7 +86,7 @@ const sanitizeSummaryHtml = value => {
   });
 };
 
-const hasArticleType = value => {
+export const hasArticleType = (value: unknown): boolean => {
   const record = asRecord(value);
   if (!record) return false;
 
@@ -79,7 +94,7 @@ const hasArticleType = value => {
   return rawTypes.some(type => type === 'Article' || type === 'https://www.w3.org/ns/activitystreams#Article');
 };
 
-const extractPrimaryActorUri = article => {
+export const extractPrimaryActorUri = (article: unknown): string | null => {
   const record = asRecord(article);
   if (!record) return null;
 
@@ -99,7 +114,7 @@ const extractPrimaryActorUri = article => {
   return null;
 };
 
-const extractFirstHttpUrl = value => {
+export const extractFirstHttpUrl = (value: unknown): string | null => {
   if (typeof value === 'string') {
     return sanitizeHttpUrl(value);
   }
@@ -122,7 +137,7 @@ const extractFirstHttpUrl = value => {
   );
 };
 
-const extractFirstImageUrl = article => {
+export const extractFirstImageUrl = (article: unknown): string | null => {
   const record = asRecord(article);
   if (!record) return null;
 
@@ -133,7 +148,7 @@ const extractFirstImageUrl = article => {
   );
 };
 
-const extractPostIdFromObjectUri = objectUri => {
+export const extractPostIdFromObjectUri = (objectUri: unknown): string | null => {
   const normalized = sanitizeHttpUrl(objectUri);
   if (!normalized) return null;
 
@@ -146,7 +161,7 @@ const extractPostIdFromObjectUri = objectUri => {
   }
 };
 
-const buildArticleShareUrl = (baseUrl, objectUri) => {
+export const buildArticleShareUrl = (baseUrl: unknown, objectUri: unknown): string | null => {
   const normalizedBase = sanitizeHttpUrl(baseUrl);
   const normalizedObject = sanitizeHttpUrl(objectUri);
   if (!normalizedBase || !normalizedObject) return null;
@@ -164,7 +179,7 @@ const buildArticleShareUrl = (baseUrl, objectUri) => {
   }
 };
 
-const normalizeUrlEntries = value => {
+const normalizeUrlEntries = (value: unknown): UrlEntry[] => {
   if (typeof value === 'string') {
     const href = sanitizeHttpUrl(value);
     return href ? [{ href, mediaType: null, original: value }] : [];
@@ -189,9 +204,9 @@ const normalizeUrlEntries = value => {
   ];
 };
 
-const isHtmlEntry = entry => !entry.mediaType || entry.mediaType === 'text/html';
+const isHtmlEntry = (entry: UrlEntry): boolean => !entry.mediaType || entry.mediaType === 'text/html';
 
-const shouldBackfillArticleShareUrl = (article, objectUri, shareUrl) => {
+export const shouldBackfillArticleShareUrl = (article: unknown, objectUri: unknown, shareUrl: unknown): boolean => {
   const normalizedObject = sanitizeHttpUrl(objectUri);
   const normalizedShare = sanitizeHttpUrl(shareUrl);
   if (!normalizedObject || !normalizedShare || !hasArticleType(article)) return false;
@@ -206,7 +221,8 @@ const shouldBackfillArticleShareUrl = (article, objectUri, shareUrl) => {
   return htmlEntries.every(entry => entry.href === normalizedObject);
 };
 
-const withPreferredArticleShareUrl = (article, objectUri, shareUrl) => {
+// Returns the article unchanged, or a copy whose url leads with the share page.
+export const withPreferredArticleShareUrl = <T,>(article: T, objectUri: unknown, shareUrl: unknown): T | JsonRecord => {
   if (!hasArticleType(article)) return article;
 
   const normalizedObject = sanitizeHttpUrl(objectUri);
@@ -231,12 +247,12 @@ const withPreferredArticleShareUrl = (article, objectUri, shareUrl) => {
   };
 
   return {
-    ...article,
+    ...(article as JsonRecord),
     url: preserved.length > 0 ? [preferredLink, ...preserved] : preferredLink
   };
 };
 
-const buildFediverseCreatorHandle = actor => {
+export const buildFediverseCreatorHandle = (actor: unknown): string | null => {
   const record = asRecord(actor);
   if (!record) return null;
 
@@ -255,14 +271,20 @@ const buildFediverseCreatorHandle = actor => {
   }
 };
 
-const formatIsoDate = value => {
+const formatIsoDate = (value: unknown): string | null => {
   if (typeof value !== 'string') return null;
   const parsed = new Date(value);
   if (Number.isNaN(parsed.getTime())) return null;
   return parsed.toISOString();
 };
 
-const renderArticleShareHtml = ({ shareUrl, objectUri, article, actor, instanceName }) => {
+export const renderArticleShareHtml = ({
+  shareUrl,
+  objectUri,
+  article,
+  actor,
+  instanceName
+}: ArticleShareHtmlInput): string => {
   const normalizedShareUrl = sanitizeHttpUrl(shareUrl);
   const normalizedObjectUri = sanitizeHttpUrl(objectUri);
   if (!normalizedShareUrl || !normalizedObjectUri || !hasArticleType(article)) {
@@ -270,7 +292,7 @@ const renderArticleShareHtml = ({ shareUrl, objectUri, article, actor, instanceN
   }
 
   const shareLocation = new URL(normalizedShareUrl);
-  const normalizedArticle = asRecord(article) || {};
+  const normalizedArticle: JsonRecord = asRecord(article) || {};
   const normalizedActor = asRecord(actor);
 
   const title =
@@ -282,7 +304,7 @@ const renderArticleShareHtml = ({ shareUrl, objectUri, article, actor, instanceN
 
   const summaryHtml = sanitizeSummaryHtml(normalizedArticle.summary);
   const previewHtml = sanitizeSummaryHtml(asRecord(normalizedArticle.preview)?.content);
-  const bodyHtml = sanitizeLongFormContent(
+  const bodyHtml: string = sanitizeLongFormContent(
     typeof normalizedArticle.content === 'string' ? normalizedArticle.content : ''
   );
   const description =
@@ -388,17 +410,4 @@ const renderArticleShareHtml = ({ shareUrl, objectUri, article, actor, instanceN
   </main>
 </body>
 </html>`;
-};
-
-module.exports = {
-  buildArticleShareUrl,
-  buildFediverseCreatorHandle,
-  extractFirstHttpUrl,
-  extractFirstImageUrl,
-  extractPostIdFromObjectUri,
-  extractPrimaryActorUri,
-  hasArticleType,
-  renderArticleShareHtml,
-  shouldBackfillArticleShareUrl,
-  withPreferredArticleShareUrl
 };

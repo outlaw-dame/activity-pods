@@ -15,7 +15,7 @@
  * completely untouched — this middleware only handles quote posts.
  */
 
-const { isQuotePost, normalizeQuotePost, getQuoteObjectIri } = require('../utils/quote-posts');
+const { isQuotePost, normalizeQuotePost, getQuoteObjectIri } = require('../utils/quote-posts.mts');
 
 const QuotePostsMiddleware = () => ({
   name: 'QuotePostsMiddleware',

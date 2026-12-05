@@ -14,7 +14,7 @@ const {
   sanitizeContent,
   normalizeTag,
   normalizeInReplyTo
-} = require('./utils/quote-posts');
+} = require('./utils/quote-posts.mts');
 const QuotePostsMiddleware = require('./middlewares/quote-posts');
 
 let passed = 0;

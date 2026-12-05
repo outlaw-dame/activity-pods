@@ -14,7 +14,7 @@ const {
   normalizeLegacyPropertyValue,
   normalizeLinkMetadata,
   normalizeNoteMetadata
-} = require('./utils/actor-metadata');
+} = require('./utils/actor-metadata.mts');
 const ActorMetadataMiddleware = require('./middlewares/actor-metadata');
 
 let passed = 0;

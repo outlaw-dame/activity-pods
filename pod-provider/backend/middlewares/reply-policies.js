@@ -1,6 +1,6 @@
 'use strict';
 
-const { isReplyActivity, normalizeReplyPolicyActivity } = require('../utils/reply-policies');
+const { isReplyActivity, normalizeReplyPolicyActivity } = require('../utils/reply-policies.mts');
 
 const ReplyPoliciesMiddleware = () => ({
   name: 'ReplyPoliciesMiddleware',

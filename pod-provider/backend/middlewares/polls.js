@@ -1,6 +1,6 @@
 'use strict';
 
-const { normalizePollActivity, getActivityObject, isQuestion, isVoteNote } = require('../utils/polls');
+const { normalizePollActivity, getActivityObject, isQuestion, isVoteNote } = require('../utils/polls.mts');
 
 const isCreateOrUpdate = activity => {
   if (!activity || typeof activity !== 'object') return false;

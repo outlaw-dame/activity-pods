@@ -22,7 +22,7 @@ const {
   getSearchableBy,
   normalizeActorSearchConsentForOutput,
   resolvePublicSearchConsent
-} = require('../utils/search-consent');
+} = require('../utils/search-consent.mts');
 
 const OBJECT_BEARING_TYPES = new Set(['Create', 'Update']);
 const SEARCHABLE_OBJECT_TYPES = new Set(['Note', 'Article', 'Page']);

@@ -1,7 +1,7 @@
 'use strict';
 
 const { hasType } = require('@semapps/ldp');
-const { normalizeLongFormActivity } = require('../utils/long-form-text');
+const { normalizeLongFormActivity } = require('../utils/long-form-text.mts');
 
 const shouldNormalize = activity => {
   if (!activity || typeof activity !== 'object') {

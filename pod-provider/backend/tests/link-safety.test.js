@@ -106,7 +106,7 @@ describe('link previews', () => {
       })
     }));
     try {
-      const { fetchOpenGraph } = require('../utils/opengraph');
+      const { fetchOpenGraph } = require('../utils/opengraph.mts');
       expect(await fetchOpenGraph(`${base}/start`)).toBeNull();
       expect(requested).toEqual(['/start']);
       expect(asked).toEqual([`${base}/start`, `${base}/listed`]);
@@ -141,7 +141,7 @@ describe('link previews', () => {
       linkSafety: () => ({ isListed: () => new Promise(resolve => setTimeout(() => resolve(false), 2_500)) })
     }));
     try {
-      const { fetchOpenGraph } = require('../utils/opengraph');
+      const { fetchOpenGraph } = require('../utils/opengraph.mts');
       const card = await fetchOpenGraph(`${base}/start`);
       expect(card?.title).toBe('Clean');
     } finally {
@@ -153,7 +153,7 @@ describe('link previews', () => {
     const pageFetch = jest.fn();
     jest.doMock('node-fetch', () => pageFetch);
     jest.doMock('../utils/link-safety', () => ({ linkSafety: () => ({ isListed: async () => true }) }));
-    const { fetchOpenGraph } = require('../utils/opengraph');
+    const { fetchOpenGraph } = require('../utils/opengraph.mts');
     expect(await fetchOpenGraph('https://evil.example/login')).toBeNull();
     expect(pageFetch).not.toHaveBeenCalled();
   });

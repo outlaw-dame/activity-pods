@@ -1,5 +1,3 @@
-'use strict';
-
 /**
  * Proxy links for remote media, from the media pipeline.
  *
@@ -25,20 +23,62 @@
  *   POD_REMOTE_MEDIA_PROXY       "false" turns the rewrite off
  */
 
-const { readMediaOrigins } = require('./media-delivery-binding.mts');
+import { readMediaOrigins } from './media-delivery-binding.mts';
+
+export interface RemoteMediaSettings {
+  enabled: boolean;
+  pipelineOrigin: string | null;
+  token: string;
+  localOrigins: string[];
+  timeoutMs: number;
+}
+
+export interface RemoteMediaEntry {
+  url: string;
+  account?: string;
+}
+
+interface FetchResponseLike {
+  ok: boolean;
+  status: number;
+  json(): Promise<unknown>;
+}
+
+type FetchLike = (
+  url: string,
+  init: { method: string; headers: Record<string, string>; body: string; signal: AbortSignal }
+) => Promise<FetchResponseLike>;
+
+interface WarnLogger {
+  warn(message: string): void;
+}
+
+export interface RemoteMediaLinksOptions {
+  pipelineOrigin: string | null;
+  token: string;
+  timeoutMs?: number;
+  cacheSize?: number;
+  failureTtlMs?: number;
+  fetchImpl?: FetchLike;
+  logger?: WarnLogger;
+}
 
 const DEFAULT_CACHE_SIZE = 10000;
 
-const originOf = value => {
+export const originOf = (value: unknown): string | null => {
   try {
-    return new URL(value).origin;
+    return new URL(value as string).origin;
   } catch {
     return null;
   }
 };
 
-class LinksUnavailableError extends Error {
-  constructor(message, { links, answered }) {
+export class LinksUnavailableError extends Error {
+  // Declared only: the constructor sets them after `name`, which keeps their order.
+  declare links: Map<string, string>;
+  declare answered: Set<string>;
+
+  constructor(message: string, { links, answered }: { links: Map<string, string>; answered: Set<string> }) {
     super(message);
     this.name = 'LinksUnavailableError';
     this.links = links; // links obtained before the failure
@@ -46,19 +86,33 @@ class LinksUnavailableError extends Error {
   }
 }
 
-const readRemoteMediaSettings = (env = process.env) => {
+export const readRemoteMediaSettings = (env: NodeJS.ProcessEnv = process.env): RemoteMediaSettings => {
   const ingress = env.MEDIA_PIPELINE_INGRESS_URL || '';
   const { publicOrigins, privateOrigins } = readMediaOrigins(env);
   return {
     enabled: env.POD_REMOTE_MEDIA_PROXY !== 'false' && Boolean(ingress) && Boolean(env.MEDIA_PIPELINE_TOKEN),
     pipelineOrigin: originOf(ingress),
     token: env.MEDIA_PIPELINE_TOKEN || '',
-    localOrigins: [...new Set([...publicOrigins, ...privateOrigins, originOf(ingress)].filter(Boolean))],
+    localOrigins: [
+      ...new Set(
+        [...publicOrigins, ...privateOrigins, originOf(ingress)].filter((origin): origin is string => Boolean(origin))
+      )
+    ],
     timeoutMs: Number(env.POD_REMOTE_MEDIA_LINK_TIMEOUT_MS) || 2000
   };
 };
 
-class RemoteMediaLinks {
+export class RemoteMediaLinks {
+  pipelineOrigin: string | null;
+  token: string;
+  timeoutMs: number;
+  cacheSize: number;
+  fetchImpl: FetchLike;
+  logger: WarnLogger;
+  cache: Map<string, string>;
+  failureTtlMs: number;
+  unavailableUntil: number;
+
   constructor({
     pipelineOrigin,
     token,
@@ -67,7 +121,7 @@ class RemoteMediaLinks {
     failureTtlMs = 30000,
     fetchImpl = fetch,
     logger = console
-  }) {
+  }: RemoteMediaLinksOptions) {
     this.pipelineOrigin = pipelineOrigin;
     this.token = token;
     this.timeoutMs = timeoutMs;
@@ -86,9 +140,9 @@ class RemoteMediaLinks {
    * link: the pipeline refused that URL; callers leave that media out.
    * Throws LinksUnavailableError when the pipeline could not answer.
    */
-  async linksFor(entries) {
-    const result = new Map();
-    const missing = new Map();
+  async linksFor(entries: Iterable<RemoteMediaEntry>): Promise<Map<string, string>> {
+    const result = new Map<string, string>();
+    const missing = new Map<string, RemoteMediaEntry>();
     for (const entry of entries) {
       const key = linkKey(entry.url, entry.account);
       const cached = this.cache.get(key);
@@ -96,8 +150,8 @@ class RemoteMediaLinks {
       else missing.set(key, entry.account ? { url: entry.url, account: entry.account } : { url: entry.url });
     }
     const pending = [...missing.values()];
-    const answered = new Set();
-    const unavailable = reason => {
+    const answered = new Set<string>();
+    const unavailable = (reason: string): LinksUnavailableError => {
       this.unavailableUntil = Date.now() + this.failureTtlMs;
       this.logger.warn(`[RemoteMedia] Proxy links unavailable (${reason}); remote media passed through`);
       return new LinksUnavailableError(`proxy links unavailable (${reason})`, { links: result, answered });
@@ -107,7 +161,7 @@ class RemoteMediaLinks {
     }
     for (let start = 0; start < pending.length; start += 100) {
       const batch = pending.slice(start, start + 100);
-      let body;
+      let body: { items: unknown[] };
       try {
         const response = await this.fetchImpl(`${this.pipelineOrigin}/internal/remote-media/links`, {
           method: 'POST',
@@ -116,14 +170,16 @@ class RemoteMediaLinks {
           signal: AbortSignal.timeout(this.timeoutMs)
         });
         if (!response.ok) throw unavailable(`status ${response.status}`);
-        body = await response.json();
-        if (!body || !Array.isArray(body.items)) throw unavailable('unexpected answer');
+        const answer = (await response.json()) as { items?: unknown } | null;
+        if (!answer || !Array.isArray(answer.items)) throw unavailable('unexpected answer');
+        body = answer as { items: unknown[] };
       } catch (error) {
         if (error instanceof LinksUnavailableError) throw error;
-        throw unavailable(error.message);
+        throw unavailable((error as Error).message);
       }
       for (const entry of batch) answered.add(linkKey(entry.url, entry.account));
-      for (const item of body.items) {
+      for (const entry of body.items) {
+        const item = entry as { url?: unknown; link?: unknown; account?: unknown } | null | undefined;
         if (typeof item?.url !== 'string' || typeof item?.link !== 'string' || !item.link.startsWith('https://'))
           continue;
         const key = linkKey(item.url, typeof item.account === 'string' ? item.account : undefined);
@@ -135,7 +191,7 @@ class RemoteMediaLinks {
     return result;
   }
 
-  remember(url, link) {
+  remember(url: string, link: string): void {
     if (this.cache.size >= this.cacheSize) {
       const oldest = this.cache.keys().next().value;
       if (oldest !== undefined) this.cache.delete(oldest);
@@ -144,6 +200,4 @@ class RemoteMediaLinks {
   }
 }
 
-const linkKey = (url, account) => (account ? `${url}\n${account}` : url);
-
-module.exports = { RemoteMediaLinks, LinksUnavailableError, readRemoteMediaSettings, originOf, linkKey };
+export const linkKey = (url: unknown, account: unknown): string => (account ? `${url}\n${account}` : (url as string));

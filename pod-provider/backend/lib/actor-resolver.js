@@ -4,11 +4,11 @@
 // own `id`, for blocks made in Settings (see services/activitypub-block-enforcement.service.js).
 //
 // Every request goes out over https only, to a host that does not resolve to a private address
-// (utils/oauth-http.js assertSafeTarget, checked again on each redirect), with one deadline for the whole
+// (utils/oauth-http.mts assertSafeTarget, checked again on each redirect), with one deadline for the whole
 // resolution (default 8 s) and a size cap on each answer. Upstream webfinger.getRemoteUri is not used: it
 // fetches over plain http, with no address check and no timeout.
 const fetch = require('node-fetch');
-const { assertSafeTarget } = require('../utils/oauth-http');
+const { assertSafeTarget } = require('../utils/oauth-http.mts');
 const { ACTOR_TYPES, idOf, isHttpUri, normalizeUri, sameOrigin, typesOf } = require('./block-enforcement');
 
 const DEFAULT_TIMEOUT_MS = 8000;

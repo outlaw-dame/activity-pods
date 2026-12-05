@@ -11,7 +11,7 @@ const {
   isValidApproveReply,
   normalizeReplyDecisionActivity,
   normalizeReplyPolicyActivity
-} = require('./utils/reply-policies');
+} = require('./utils/reply-policies.mts');
 
 let passed = 0;
 let failed = 0;

@@ -4,6 +4,8 @@ declare module 'sanitize-html' {
   interface SanitizeHtmlOptions {
     allowedTags?: string[] | false;
     allowedAttributes?: Record<string, string[]> | false;
+    allowedSchemes?: string[];
+    disallowedTagsMode?: 'discard' | 'escape' | 'recursiveEscape' | 'completelyDiscard';
   }
 
   function sanitizeHtml(dirty: string, options?: SanitizeHtmlOptions): string;

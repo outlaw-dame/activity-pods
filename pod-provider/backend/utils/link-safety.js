@@ -1,7 +1,7 @@
 'use strict';
 
 const fetch = require('node-fetch');
-const { requestDeadline } = require('./oauth-http');
+const { requestDeadline } = require('./oauth-http.mts');
 
 /**
  * Is a link one Google lists (malware, phishing, unwanted software)?

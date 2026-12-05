@@ -15,25 +15,48 @@
  *   normalizeActorSearchConsentForOutput(actor) → actor with normalized fields
  */
 
-'use strict';
+type JsonRecord = Record<string, unknown>;
 
-const AS_PUBLIC = 'https://www.w3.org/ns/activitystreams#Public';
+export type SearchConsentSource = 'object_searchableBy' | 'actor_searchableBy' | 'actor_indexable' | 'none';
+
+export interface PublicSearchConsent {
+  raw: string[];
+  isPublic: boolean;
+  explicitlySet: boolean;
+  source: SearchConsentSource;
+  objectSearchableBy: string[];
+  actorSearchableBy: string[];
+  actorIndexable: boolean | null;
+  actorIndexableExplicit: boolean;
+}
+
+export interface PublicSearchConsentOptions {
+  attributedToActor?: unknown;
+}
+
+export interface IsSearchableByOptions {
+  searchingActorFollowersUri?: string | null;
+  attributedToActor?: unknown;
+}
+
+export const AS_PUBLIC = 'https://www.w3.org/ns/activitystreams#Public';
 const AS_PUBLIC_ALIASES = new Set([AS_PUBLIC, 'as:Public', 'Public']);
-const FEP_268D_CONTEXT = 'https://w3id.org/fep/268d';
+export const FEP_268D_CONTEXT = 'https://w3id.org/fep/268d';
 const FEDIBIRD_NS = 'http://fedibird.com/ns#';
-const SEARCHABLE_BY_IRI = `${FEDIBIRD_NS}searchableBy`;
-const TOOT_INDEXABLE_IRI = 'http://joinmastodon.org/ns#indexable';
-const TOOT_INDEXABLE_SHORT = 'toot:indexable';
-const TOOT_CONTEXT = {
+export const SEARCHABLE_BY_IRI = `${FEDIBIRD_NS}searchableBy`;
+export const TOOT_INDEXABLE_IRI = 'http://joinmastodon.org/ns#indexable';
+export const TOOT_INDEXABLE_SHORT = 'toot:indexable';
+export const TOOT_CONTEXT = {
   toot: 'http://joinmastodon.org/ns#',
   indexable: TOOT_INDEXABLE_SHORT
 };
 
-const toArray = value => (Array.isArray(value) ? value : value != null ? [value] : []);
+export const toArray = (value: unknown): unknown[] => (Array.isArray(value) ? value : value != null ? [value] : []);
 
-const asRecord = value => (value && typeof value === 'object' && !Array.isArray(value) ? value : null);
+const asRecord = (value: unknown): JsonRecord | null =>
+  value && typeof value === 'object' && !Array.isArray(value) ? (value as JsonRecord) : null;
 
-const expandIri = iri => {
+const expandIri = (iri: unknown): string | null => {
   if (!iri || typeof iri !== 'string') return null;
   const trimmed = iri.trim();
   if (!trimmed) return null;
@@ -41,9 +64,9 @@ const expandIri = iri => {
   return trimmed;
 };
 
-const unique = values => [...new Set(values)];
+const unique = <V,>(values: V[]): V[] => [...new Set(values)];
 
-const resolveSearchableBy = rawValue => {
+export const resolveSearchableBy = (rawValue: unknown): string[] => {
   if (rawValue == null || (Array.isArray(rawValue) && rawValue.length === 0)) {
     return [];
   }
@@ -59,11 +82,11 @@ const resolveSearchableBy = rawValue => {
         if (!record) return null;
         return expandIri(record.id || record['@id'] || record.href);
       })
-      .filter(Boolean)
+      .filter((uri): uri is string => Boolean(uri))
   );
 };
 
-const extractSearchableByRaw = object => {
+const extractSearchableByRaw = (object: unknown): unknown => {
   const record = asRecord(object);
   if (!record) return undefined;
   if (Object.prototype.hasOwnProperty.call(record, 'searchableBy')) return record.searchableBy;
@@ -71,9 +94,9 @@ const extractSearchableByRaw = object => {
   return undefined;
 };
 
-const getSearchableBy = object => resolveSearchableBy(extractSearchableByRaw(object));
+export const getSearchableBy = (object: unknown): string[] => resolveSearchableBy(extractSearchableByRaw(object));
 
-const getIndexableValue = actor => {
+export const getIndexableValue = (actor: unknown): boolean | null => {
   const record = asRecord(actor);
   if (!record) return null;
 
@@ -85,7 +108,7 @@ const getIndexableValue = actor => {
   return null;
 };
 
-const isActorIncludedIn = (searchableByUris, actorUri, actorFollowersUri) => {
+const isActorIncludedIn = (searchableByUris: string[], actorUri: unknown, actorFollowersUri: unknown): boolean => {
   for (const uri of searchableByUris) {
     if (uri === AS_PUBLIC) return true;
     if (uri === actorUri) return true;
@@ -94,7 +117,7 @@ const isActorIncludedIn = (searchableByUris, actorUri, actorFollowersUri) => {
   return false;
 };
 
-const isPublicAddressed = object => {
+export const isPublicAddressed = (object: unknown): boolean => {
   const record = asRecord(object);
   if (!record) return false;
 
@@ -110,9 +133,12 @@ const isPublicAddressed = object => {
   );
 };
 
-const includesPublic = searchableBy => searchableBy.includes(AS_PUBLIC);
+const includesPublic = (searchableBy: string[]): boolean => searchableBy.includes(AS_PUBLIC);
 
-const resolvePublicSearchConsent = (object, opts = {}) => {
+export const resolvePublicSearchConsent = (
+  object: unknown,
+  opts: PublicSearchConsentOptions = {}
+): PublicSearchConsent => {
   const objectSearchableBy = getSearchableBy(object);
   if (objectSearchableBy.length > 0) {
     return {
@@ -167,14 +193,21 @@ const resolvePublicSearchConsent = (object, opts = {}) => {
   };
 };
 
-const isSearchableBy = (object, searchingActorUri, opts = {}) => {
+export const isSearchableBy = (
+  object: unknown,
+  searchingActorUri: unknown,
+  opts: IsSearchableByOptions = {}
+): boolean => {
   const { searchingActorFollowersUri = null, attributedToActor = null } = opts;
 
   const objectSearchableBy = getSearchableBy(object);
   if (objectSearchableBy.length > 0) {
-    const attributedTo = object?.attributedTo;
+    const attributedTo = (object as JsonRecord | null | undefined)?.attributedTo;
     if (attributedTo) {
-      const attributedToId = typeof attributedTo === 'string' ? attributedTo : attributedTo.id || attributedTo['@id'];
+      const attributedToId =
+        typeof attributedTo === 'string'
+          ? attributedTo
+          : (attributedTo as JsonRecord).id || (attributedTo as JsonRecord)['@id'];
       if (attributedToId && attributedToId === searchingActorUri) {
         return true;
       }
@@ -189,7 +222,7 @@ const isSearchableBy = (object, searchingActorUri, opts = {}) => {
       const actorId =
         typeof attributedToActor === 'string'
           ? attributedToActor
-          : attributedToActor.id || attributedToActor['@id'] || null;
+          : (attributedToActor as JsonRecord).id || (attributedToActor as JsonRecord)['@id'] || null;
       if (actorId && actorId === searchingActorUri) {
         return true;
       }
@@ -203,7 +236,7 @@ const isSearchableBy = (object, searchingActorUri, opts = {}) => {
       const actorId =
         typeof attributedToActor === 'string'
           ? attributedToActor
-          : attributedToActor.id || attributedToActor['@id'] || null;
+          : (attributedToActor as JsonRecord).id || (attributedToActor as JsonRecord)['@id'] || null;
       return actorId != null && actorId === searchingActorUri;
     }
   }
@@ -211,7 +244,7 @@ const isSearchableBy = (object, searchingActorUri, opts = {}) => {
   return isPublicAddressed(object);
 };
 
-const withContextEntry = (record, entry) => {
+const withContextEntry = (record: JsonRecord, entry: unknown): JsonRecord => {
   const existingContext = record['@context'];
   if (Array.isArray(existingContext)) {
     return { ...record, '@context': [...existingContext, entry] };
@@ -225,7 +258,7 @@ const withContextEntry = (record, entry) => {
   };
 };
 
-const contextIncludesFep268d = value => {
+const contextIncludesFep268d = (value: unknown): boolean => {
   if (Array.isArray(value)) {
     return value.some(entry => contextIncludesFep268d(entry));
   }
@@ -239,7 +272,7 @@ const contextIncludesFep268d = value => {
   return record.searchableBy === SEARCHABLE_BY_IRI;
 };
 
-const contextIncludesTootIndexable = value => {
+const contextIncludesTootIndexable = (value: unknown): boolean => {
   if (Array.isArray(value)) {
     return value.some(entry => contextIncludesTootIndexable(entry));
   }
@@ -253,33 +286,34 @@ const contextIncludesTootIndexable = value => {
   );
 };
 
-const injectSearchableBy = (object, searchableBy) => {
+// Returns the object unchanged, or a copy carrying searchableBy and the FEP-268d context.
+export const injectSearchableBy = <T,>(object: T, searchableBy: unknown): T | JsonRecord => {
   const record = asRecord(object);
   if (!record) return object;
 
   const normalized = normalizeSearchableByForOutput(searchableBy);
   if (normalized === undefined) return object;
 
-  let enriched = { ...record, searchableBy: normalized };
+  let enriched: JsonRecord = { ...record, searchableBy: normalized };
   if (!contextIncludesFep268d(enriched['@context'])) {
     enriched = withContextEntry(enriched, FEP_268D_CONTEXT);
   }
   return enriched;
 };
 
-const normalizeSearchableByForOutput = value => {
+export const normalizeSearchableByForOutput = (value: unknown): string | string[] | undefined => {
   const normalized = resolveSearchableBy(value);
   if (normalized.length === 0) return undefined;
   return normalized.length === 1 ? normalized[0] : normalized;
 };
 
-const normalizeActorSearchConsentForOutput = actor => {
+export const normalizeActorSearchConsentForOutput = <T,>(actor: T): T | JsonRecord => {
   const record = asRecord(actor);
   if (!record) return actor;
 
   const searchableBy = getSearchableBy(record);
   const indexable = getIndexableValue(record);
-  const nextRecord = { ...record };
+  const nextRecord: JsonRecord = { ...record };
 
   delete nextRecord[SEARCHABLE_BY_IRI];
   delete nextRecord[TOOT_INDEXABLE_IRI];
@@ -310,33 +344,13 @@ const normalizeActorSearchConsentForOutput = actor => {
   return enriched;
 };
 
-const deriveDefaultSearchableBy = object => {
+export const deriveDefaultSearchableBy = (object: unknown): unknown => {
   if (!asRecord(object)) return undefined;
   if (isPublicAddressed(object)) return AS_PUBLIC;
 
-  const attributedTo = object.attributedTo;
+  const attributedTo = (object as JsonRecord).attributedTo;
   if (!attributedTo) return undefined;
 
   if (typeof attributedTo === 'string') return attributedTo;
-  return attributedTo.id || attributedTo['@id'] || undefined;
-};
-
-module.exports = {
-  AS_PUBLIC,
-  FEP_268D_CONTEXT,
-  SEARCHABLE_BY_IRI,
-  TOOT_INDEXABLE_IRI,
-  TOOT_INDEXABLE_SHORT,
-  TOOT_CONTEXT,
-  toArray,
-  resolveSearchableBy,
-  getSearchableBy,
-  getIndexableValue,
-  isPublicAddressed,
-  resolvePublicSearchConsent,
-  isSearchableBy,
-  injectSearchableBy,
-  normalizeSearchableByForOutput,
-  normalizeActorSearchConsentForOutput,
-  deriveDefaultSearchableBy
+  return (attributedTo as JsonRecord).id || (attributedTo as JsonRecord)['@id'] || undefined;
 };

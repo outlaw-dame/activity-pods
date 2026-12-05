@@ -9,7 +9,7 @@ const { sanitizeSparqlQuery } = require('@semapps/triplestore');
 const { ulid } = require('ulid');
 const { retryWithBackoff, CircuitBreaker, CircuitOpenError } = require('../../utils/backoff.mts');
 const { prepareForContainer, prepareAppConsent } = require('../../lib/user-settings-validators');
-const { normalizeHashtag } = require('../../utils/hashtags');
+const { normalizeHashtag } = require('../../utils/hashtags.mts');
 const { isEnabled: isBlockEnforcementEnabled, normalizeBlockSubject } = require('../../lib/block-enforcement');
 const {
   WRITE_BLOCKS,

@@ -11,9 +11,12 @@ import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { Pool } from 'pg';
 import mode from '../../utils/paper-release-mode.js';
+import wire from '../../services/utils/atproto-account-coordinator-client.js';
+import { createHostedIssuerRequest, verifyHostedIssuerResponse } from './hosted-claim-issuer-protocol.mjs';
+import { verifyScopedDatasetClaim } from './dataset-claim-codec.mjs';
 import {
   openHostedPrecompletionAuthority, openHostedClaimLeaseAuthority,
-  makeAccountReservationAuthority
+  makeAccountReservationAuthority, openHostedDatasetClaimIssuer
 } from './account-reservation-authority.mjs';
 
 const DB = 'atproto_signed_repo_proof_test';
@@ -24,7 +27,11 @@ const ISSUER = 'paper_account_hosted_issuer_login';
 const SCHEMA = 'paper_account_reservation_proof';
 const ORIGIN = 'https://paper-hosted-fixture.up.railway.app';
 const PROVIDER = ORIGIN + '/provider';
-const APP = 'paper-approved-app';
+const CLIENT_ID = 'https://paper-callback-fixture.up.railway.app/oauth/client.json';
+const APP = wire.appScopeForClientId(CLIENT_ID);
+assert.match(APP, /^[a-f0-9]{64}$/u);
+assert.notEqual(APP, wire.appScopeForClientId(CLIENT_ID + '/'));
+assert.equal(APP, crypto.createHash('sha256').update('activitypods:approved-app:v1\0').update(CLIENT_ID).digest('hex'));
 const PROJECT = crypto.randomUUID();
 const ENVIRONMENT = crypto.randomUUID();
 const savedEnv = { ...process.env };
@@ -63,7 +70,7 @@ const write = async (file, content) => {
   await fs.writeFile(file, content, { mode: 0o600 });
   await fs.chmod(file, 0o600);
 };
-const configFor = async (role, host = HOST) => {
+const configFor = async (role, host = HOST, lifetime = 600) => {
   const coordinator = role === 'coordinator';
   const now = Math.floor(Date.now() / 1000);
   const service = crypto.randomUUID();
@@ -77,7 +84,7 @@ const configFor = async (role, host = HOST) => {
       plc: 'https://paper-plc-fixture.up.railway.app' },
     postgres: { host, database: DB }, fuseki: 'http://fuseki.railway.internal:3030',
     postgresCaSha256: caPin, claimIssuerKeySha256: claimPin,
-    notBefore: now - 1, expiresAt: now + 600
+    notBefore: now - 1, expiresAt: now + lifetime
   }));
   const authorization = JSON.stringify({ payload: payload.toString('base64url'),
     signature: crypto.sign(null, payload, operator.privateKey).toString('base64url') });
@@ -149,6 +156,7 @@ try {
 
   const config = await configFor('coordinator');
   const coordinator = await open(openHostedPrecompletionAuthority);
+  await assert.rejects(openHostedDatasetClaimIssuer(), e => e?.code === 'HOSTED_HELPER_CONFIG_REFUSED');
   const otherCell = await open(openHostedPrecompletionAuthority);
   assert.deepEqual(Object.keys(coordinator).sort(), ['claimSignup','close','reserve','startSideEffects']);
   assert.throws(() => makeAccountReservationAuthority({ workerPool: root }), /not released/);
@@ -263,7 +271,7 @@ try {
   await configFor('coordinator', WRONG_HOST);
   await assert.rejects(openHostedPrecompletionAuthority(), unavailable);
 
-  await configFor('issuer');
+  const issuerConfig = await configFor('issuer');
   const issuer = await open(openHostedClaimLeaseAuthority);
   assert.deepEqual(Object.keys(issuer).sort(), ['assertDatasetBinding','close','getDatasetClaimLease']);
   assert.equal(await issuer.assertDatasetBinding(fence, input.username, webid), true);
@@ -278,8 +286,62 @@ try {
   await assert.rejects(rawIssuer.query(issueSql, ['https://other.up.railway.app/provider', ...issueArgs.slice(1)]), permission);
   await assert.rejects(rawIssuer.query(issueSql.replace('hosted_dataset_claim_lease', 'dataset_claim_lease'), issueArgs), permission);
   await assert.rejects(rawIssuer.query(reserveSql, reserveArgs), permission);
+  const signer = await open(openHostedDatasetClaimIssuer);
+  assert.deepEqual(Object.keys(signer).sort(), ['close','handleRequest']);
+  const requestFor = (overrides = {}) => createHostedIssuerRequest({
+    fence, dataset: input.username, secret: issuerMacKey, ...overrides
+  });
+  const verify = (request, response, overrides = {}) => verifyHostedIssuerResponse({
+    request, response, secret: issuerMacKey, publicKey: claim.publicKey, providerOrigin: ORIGIN, ...overrides
+  });
+  const firstRequest = requestFor();
+  const response = await signer.handleRequest(firstRequest);
+  const ticket = verify(firstRequest,response);
+  const proof = verifyScopedDatasetClaim(ticket,claim.publicKey,ORIGIN);
+  assert.equal(proof.ownerWebid,webid);
+  assert.equal(proof.reservationId,receipt.reservationId);
+  assert.equal(ticket.claim.expiresAtMs,receipt.leaseExpiresAt.getTime());
+  assert.equal(ticket.claim.nonce,receipt.reservationId);
+  const retryRequest = requestFor();
+  const retryResponse = await signer.handleRequest(retryRequest);
+  assert.deepEqual(verify(retryRequest,retryResponse),ticket,'Retries use the same signed claim, not a new lease');
+  assert.throws(()=>verify(retryRequest,response),'A valid old MAC cannot authorize a different request');
+  assert.throws(()=>verify(firstRequest,response,{providerOrigin:'https://different.up.railway.app'}));
+  assert.throws(()=>verify(firstRequest,response,{publicKey:crypto.generateKeyPairSync('ed25519').publicKey}));
+  assert.throws(()=>verify(firstRequest,{...response,mac:mac()}));
+  const altered=JSON.parse(response.raw);
+  altered.ticket.claim.ownerWebid=ORIGIN+'/'+second.username;
+  const raw=JSON.stringify(altered);
+  assert.throws(()=>verify(firstRequest,{raw,mac:wire.computeMac(issuerMacKey,'hosted-issuer-response',raw)}));
+  for (const bad of [
+    {...firstRequest,mac:mac()},
+    {...firstRequest,mac:wire.computeMac(issuerMacKey,'issuer',firstRequest.raw)},
+    requestFor({now:Date.now()-31000}),
+    requestFor({fence:{...fence,fenceToken:crypto.randomUUID()}}),
+    requestFor({fence:{...fence,appClientId:wire.appScopeForClientId(CLIENT_ID+'/')}}),
+    requestFor({dataset:second.username}),
+    requestFor({fence:{...fence,reservationId:secondReceipt.reservationId},dataset:second.username})
+  ]) await assert.rejects(signer.handleRequest(bad));
+  await fs.unlink(authFile);
+  await assert.rejects(signer.handleRequest(firstRequest), e=>e?.code==='HOSTED_HELPER_CONFIG_REFUSED');
+  await write(authFile,issuerConfig.authorization);
+  assert.deepEqual(verify(firstRequest,await signer.handleRequest(firstRequest)),ticket);
+  await signer.close();
+  await assert.rejects(signer.handleRequest(firstRequest));
+
+  // Do not sign a ticket whose database lease would outlive this operator authorization.
+  await configFor('issuer',HOST,5);
+  const shortSigner=await open(openHostedDatasetClaimIssuer);
+  await assert.rejects(shortSigner.handleRequest(requestFor()));
+  await shortSigner.close();
+  await write(authFile,issuerConfig.authorization);
+  await write(configFile,issuerConfig.config);
+  const oldAuthorization=JSON.parse(Buffer.from(JSON.parse(issuerConfig.authorization).payload,'base64url').toString());
+  process.env.RAILWAY_SERVICE_ID=oldAuthorization.railwayServiceId;
+  const revokedSigner=await open(openHostedDatasetClaimIssuer);
   await root.query('DELETE FROM ' + SCHEMA + '.hosted_reservation_scopes WHERE login_name=$1', [ISSUER]);
   await assert.rejects(issuer.getDatasetClaimLease(fence, input.username, webid), unavailable);
+  await assert.rejects(revokedSigner.handleRequest(requestFor()), unavailable);
 
   const final = await root.query('SELECT state,count(*)::int AS count FROM ' + SCHEMA + '.reservations GROUP BY state ORDER BY state');
   assert.deepEqual(final.rows, [{ state: 'reserved', count: 1 }, { state: 'side_effects_started', count: 1 }]);
@@ -287,7 +349,9 @@ try {
     realPg18: true, verifiedTls: true, wrongHostnameDenied: true,
     exactRolePrivileges: true, scopeWithdrawalDenied: true, crossOwnerDenied: true,
     oneReservationAcrossPools: true, oneSignupClaimAcrossPools: true,
-    completionPrivilegeDenied: true, dispatchedRevocationReconciled: true, productionReleased: false
+    completionPrivilegeDenied: true, dispatchedRevocationReconciled: true,
+    signedHostedClaim: true, exactAppScope: true, responseReplayDenied: true,
+    issuerWithdrawalDenied: true, issuerExpiryBound: true, productionReleased: false
   }));
 } finally {
   for (const key of Object.keys(process.env)) delete process.env[key];

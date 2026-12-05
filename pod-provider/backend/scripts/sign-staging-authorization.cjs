@@ -38,6 +38,12 @@
  *   PEM owner-only at PAPER_HELPER_TRANSPORT_FILE in that service. This
  *   authorizes storage identity only, not a listener or signup activation.
  *   Sign separately for each helper service. Never reuse a provider document.
+ *   sign-peer --payload-file /absolute/peer.json --provider-base /absolute/provider.json
+ *     --helper-base /absolute/helper.json reads the offline Ed25519 key from stdin.
+ *     The unsigned payload contains only service IDs, domains, public-key/CA/leaf
+ *     fingerprints, MAC digest, exact base-document digests and a validity interval.
+ *     Both base files and the payload must be owner-only; the signer validates
+ *     both independently before output. Never include actual channel secrets.
  *
  * The private key never touches disk unencrypted when used this way. The
  * output contains no secret; it is still mounted owner-only (0600) because
@@ -45,7 +51,8 @@
  */
 
 const crypto = require('node:crypto');
-const { stagingKeyFingerprint, verifyHostedStagingAuthorization, verifyHostedHelperAuthorization } = require('../utils/paper-release-mode');
+const { stagingKeyFingerprint, verifyHostedStagingAuthorization, verifyHostedHelperAuthorization,
+  verifyHostedPeerAuthorization, readOwnerOnlyFile } = require('../utils/paper-release-mode');
 
 function fail(message) {
   process.stderr.write(message + '\n');
@@ -78,8 +85,44 @@ function readStdin() {
   });
 }
 
+async function signPeer(rest) {
+  const a=args(rest);
+  const names=['payload-file','provider-base','helper-base'];
+  if(Object.keys(a).length!==names.length||names.some(k=>a[k]===undefined))fail('Missing or unknown peer argument');
+  try{
+    const payload=JSON.parse(readOwnerOnlyFile(a['payload-file']));
+    const bases={provider:readOwnerOnlyFile(a['provider-base']),helper:readOwnerOnlyFile(a['helper-base'])};
+    const key=crypto.createPrivateKey(await readStdin());
+    if(key.asymmetricKeyType!=='ed25519')fail('Signing key must be Ed25519');
+    const spki=crypto.createPublicKey(key).export({type:'spki',format:'der'}).toString('base64');
+    const bytes=Buffer.from(JSON.stringify(payload));
+    const envelope=JSON.stringify({payload:bytes.toString('base64url'),signature:crypto.sign(null,bytes,key).toString('base64url')});
+    const options={trustedKeys:[spki]};
+    const baseEnv={NODE_ENV:'production',RAILWAY_PROJECT_ID:payload.projectId,RAILWAY_ENVIRONMENT_ID:payload.environmentId};
+    // The base documents are verified below. Their untrusted contents are
+    // used only to construct the synthetic environment for this self-check.
+    const providerPayload=JSON.parse(Buffer.from(JSON.parse(bases.provider).payload,'base64url').toString('utf8'));
+    const providerEnv={...baseEnv,PAPER_RELEASE_MODE:'hosted-staging',
+      RAILWAY_SERVICE_ID:payload.provider.serviceId,RAILWAY_PRIVATE_DOMAIN:payload.provider.domain,
+      SEMAPPS_HOME_URL:providerPayload.origins.provider+'/',SEMAPPS_FRONTEND_URL:providerPayload.origins.frontend+'/',
+      APODS_ATPROTO_PLC_DIRECTORY_URL:providerPayload.origins.plc};
+    const helperEnv={...baseEnv,PAPER_RELEASE_MODE:'hosted-staging-helper',
+      RAILWAY_SERVICE_ID:payload.helper.serviceId,RAILWAY_PRIVATE_DOMAIN:payload.helper.domain};
+    const provider=verifyHostedStagingAuthorization(bases.provider,{...options,env:providerEnv});
+    const helper=verifyHostedHelperAuthorization(bases.helper,payload.helper.role,{...options,env:helperEnv});
+    for(const field of ['provider','frontend','callback','plc'])if(provider.origins[field]!==helper.origins[field])throw Error('Scope mismatch');
+    for(const field of ['host','database'])if(provider.postgres[field]!==helper.postgres[field])throw Error('Database mismatch');
+    if(provider.postgresCaSha256!==helper.postgresCaSha256)throw Error('CA mismatch');
+    verifyHostedPeerAuthorization(envelope,bases.provider,payload.channel,'provider',{...options,env:providerEnv});
+    verifyHostedPeerAuthorization(envelope,bases.helper,payload.channel,payload.helper.role,{...options,env:helperEnv});
+    process.stdout.write(envelope+'\n');
+    process.stderr.write('signed peer by '+stagingKeyFingerprint(spki)+'; expires '+new Date(payload.expiresAt*1000).toISOString()+'\n');
+  }catch{fail('Peer authorization refused; check both base documents, identities, scope and public fingerprints');}
+}
+
 async function main() {
   const [command, ...rest] = process.argv.slice(2);
+  if(command==='sign-peer')return signPeer(rest);
   if (command === 'keygen') {
     const { privateKey, publicKey } = crypto.generateKeyPairSync('ed25519');
     const spki = publicKey.export({ type: 'spki', format: 'der' }).toString('base64');
@@ -87,7 +130,7 @@ async function main() {
     process.stderr.write(`public key (SPKI, base64): ${spki}\nfingerprint: ${stagingKeyFingerprint(spki)}\n`);
     return;
   }
-  if (!['sign', 'sign-helper'].includes(command)) fail('Usage: sign-staging-authorization.cjs keygen | sign | sign-helper --project ... (see header)');
+  if (!['sign', 'sign-helper'].includes(command)) fail('Usage: sign-staging-authorization.cjs keygen | sign | sign-helper | sign-peer (see header)');
   const helper = command === 'sign-helper';
 
   const a = args(rest);

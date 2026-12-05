@@ -21,6 +21,8 @@ on:
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-coordinator-protocol*.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-issuer-network-proof.mjs'
       - 'pod-provider/backend/utils/paper-hosted-helper-transport.js'
+      - 'pod-provider/backend/utils/paper-hosted-peer-channel.js'
+      - 'pod-provider/backend/tests/paper-hosted-peer-channel.test.cjs'
       - 'pod-provider/backend/services/utils/atproto-account-coordinator-client.js'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-reservation-tls-live.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-fuseki-*.mjs'

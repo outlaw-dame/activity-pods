@@ -5,6 +5,8 @@ on:
       - 'pod-provider/backend/utils/paper-release-mode.js'
       - 'pod-provider/backend/utils/paper-hosted-helper-config.js'
       - 'pod-provider/backend/utils/paper-hosted-helper-transport.js'
+      - 'pod-provider/backend/utils/paper-hosted-peer-channel.js'
+      - 'pod-provider/backend/tests/paper-hosted-peer-channel.test.cjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-issuer-https.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-peer-https*.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-private-resolver*.mjs'
@@ -69,3 +71,5 @@ jobs:
         run: node --test pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-dataset-protocol.test.mjs
       - name: Fixed hosted peer RPC routes and role isolation
         run: node --test pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-peer-https.test.mjs
+      - name: Independently signed peer channel admission
+        run: node --test pod-provider/backend/tests/paper-hosted-peer-channel.test.cjs

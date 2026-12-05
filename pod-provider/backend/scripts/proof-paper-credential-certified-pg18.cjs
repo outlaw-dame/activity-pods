@@ -11,7 +11,7 @@ const { createDisposableCredentialHeadAuthority, subjectHash } =
 const { createDisposableCertifiedCredentialReader } =
   require('../candidates/credential-pg-certified-reader');
 const { createDisposableCredentialEpochMiddleware } =
-  require('../middlewares/credential-epoch');
+  require('../middlewares/credential-epoch.mts');
 
 if (process.env.CI !== 'true' || process.env.NODE_ENV !== 'test' ||
     process.env.PAPER_CREDENTIAL_HEAD_DISPOSABLE !== 'confirmed' ||

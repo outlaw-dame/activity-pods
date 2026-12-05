@@ -1,5 +1,3 @@
-'use strict';
-
 /**
  * QuotePostsMiddleware — FEP-dd4b
  *
@@ -15,28 +13,37 @@
  * completely untouched — this middleware only handles quote posts.
  */
 
-const { isQuotePost, normalizeQuotePost, getQuoteObjectIri } = require('../utils/quote-posts.mts');
+import { isQuotePost, normalizeQuotePost, getQuoteObjectIri } from '../utils/quote-posts.mts';
 
-const QuotePostsMiddleware = () => ({
+type JsonRecord = Record<string, unknown>;
+
+/** The parts of a Moleculer Context the middleware reads. */
+interface QuotePostsContext {
+  params: unknown;
+  call: (action: string, params: JsonRecord) => Promise<unknown>;
+}
+type ActionHandler = (ctx: QuotePostsContext) => unknown;
+
+export const QuotePostsMiddleware = () => ({
   name: 'QuotePostsMiddleware',
-  localAction: (next, action) => {
+  localAction: (next: ActionHandler, action: { name: string }) => {
     if (action.name !== 'activitypub.outbox.post' && action.name !== 'activitypub.inbox.post') {
       return next;
     }
 
-    return async ctx => {
+    return async (ctx: QuotePostsContext) => {
       if (!ctx.params || typeof ctx.params !== 'object') {
         return next(ctx);
       }
 
-      const { collectionUri, ...activity } = ctx.params;
+      const { collectionUri, ...activity } = ctx.params as JsonRecord;
 
       if (!isQuotePost(activity)) {
         return next(ctx);
       }
 
       // Normalize: sanitize content, validate tags, resolve inReplyTo
-      const normalized = normalizeQuotePost(activity);
+      const normalized: JsonRecord = normalizeQuotePost(activity);
       if (normalized !== activity) {
         ctx.params = collectionUri ? { collectionUri, ...normalized } : normalized;
       }
@@ -64,5 +71,3 @@ const QuotePostsMiddleware = () => ({
     };
   }
 });
-
-module.exports = QuotePostsMiddleware;

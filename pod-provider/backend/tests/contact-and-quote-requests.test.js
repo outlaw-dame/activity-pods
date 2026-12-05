@@ -636,7 +636,7 @@ describe('quote authorization stamps: stored once per quote, readable by anyone,
   });
 
   test('the LDP write checks leave the stamps service alone and keep everyone else out', async () => {
-    const LdpWritePermissionsMiddleware = require('../middlewares/ldp-write-permissions');
+    const { LdpWritePermissionsMiddleware } = require('../middlewares/ldp-write-permissions.mts');
     const middleware = LdpWritePermissionsMiddleware({ enabled: true });
     // What the service calls internally (as 'system', or with Alice's WebID to create her container) is not the
     // LDP HTTP API, so it is not checked there.

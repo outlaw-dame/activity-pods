@@ -6,7 +6,7 @@ Status: application queries are fixed, and Fuseki's admin credential and port ex
 
 ### 1. Applications' SPARQL queries ran as `system`
 
-`middlewares/app-control.js` let a registered application holding `apods:QuerySparqlEndpoint` (shown to users as "Search on my data") query `/{user}/sparql`. To get past the SemApps endpoint's owner-only check, the middleware set `ctx.meta.webId` to the Pod owner, with the comment *"Temporarily disable WAC permissions check on public SPARQL endpoint to see how it impacts performances"*. The WebACL middleware then turns a Pod owner's triplestore call into a `system` call. The application's query therefore ran unfiltered over the whole Pod dataset.
+`middlewares/app-control.mts` let a registered application holding `apods:QuerySparqlEndpoint` (shown to users as "Search on my data") query `/{user}/sparql`. To get past the SemApps endpoint's owner-only check, the middleware set `ctx.meta.webId` to the Pod owner, with the comment *"Temporarily disable WAC permissions check on public SPARQL endpoint to see how it impacts performances"*. The WebACL middleware then turns a Pod owner's triplestore call into a `system` call. The application's query therefore ran unfiltered over the whole Pod dataset.
 
 ### 2. Fuseki enforces no WebACL on Pod datasets
 
@@ -16,13 +16,13 @@ So access control exists only in the Node backend (the WebACL middleware on `ldp
 
 ### 3. Unregistered Solid-OIDC clients
 
-A Solid-OIDC token sets `ctx.meta.webId` to the client (`azp`) and `ctx.meta.impersonatedUser` to the user. The SemApps endpoint accepts a query when `impersonatedUser` is the Pod owner. For a client that is not a registered application, `app-control.js` passed the call through without any check, and the query reached the plain dataset as the client: again unfiltered. Whether a token can be obtained for a client the owner never registered was not tested. A token held by an application after it was uninstalled is one plausible route.
+A Solid-OIDC token sets `ctx.meta.webId` to the client (`azp`) and `ctx.meta.impersonatedUser` to the user. The SemApps endpoint accepts a query when `impersonatedUser` is the Pod owner. For a client that is not a registered application, `app-control.mts` passed the call through without any check, and the query reached the plain dataset as the client: again unfiltered. Whether a token can be obtained for a client the owner never registered was not tested. A token held by an application after it was uninstalled is one plausible route.
 
 ## Reproductions
 
 | Finding | How | Result before the fix |
 |---|---|---|
-| 1 | Real `app-control.js` and SemApps 1.1.4 `sparqlEndpoint.query` and `WebAclMiddleware`, with stubbed services | Triplestore called with `webId: "system"` for an app with the right |
+| 1 | Real `app-control.mts` and SemApps 1.1.4 `sparqlEndpoint.query` and `WebAclMiddleware`, with stubbed services | Triplestore called with `webId: "system"` for an app with the right |
 | 2 | `scripts/proof-sparql-access-enforcement.js` against `semapps/jena-fuseki-webacl` (Fuseki 3.17.0) | Plain dataset gave an app the private key row and all 3 WebACL rows. A secured-assembler control dataset hid the key, showed the granted event and denied the WebACL graph |
 | 3 | Same harness as 1, client WebID with `impersonatedUser` = owner | Triplestore called as the unregistered client, which a plain dataset does not filter |
 

@@ -2,8 +2,8 @@
 
 const fs = require('fs');
 const path = require('path');
-const createMiddleware = require('../middlewares/apdm-dataset-exist-guard-cache');
-const { GUARD_CALLERS } = require('../middlewares/apdm-dataset-exist-guard-cache');
+const { ApdmDatasetExistGuardCacheMiddleware: createMiddleware } = require('../middlewares/apdm-dataset-exist-guard-cache.mts');
+const { GUARD_CALLERS } = require('../middlewares/apdm-dataset-exist-guard-cache.mts');
 
 const EXIST = { name: 'triplestore.dataset.exist' };
 

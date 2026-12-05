@@ -1,15 +1,22 @@
-'use strict';
-
-const {
+import {
   normalizeActorMetadataAttachments,
   annotateActorMetadataVerification,
   hasActorType,
   hasRelMeLinkMetadata
-} = require('../utils/actor-metadata.mts');
+} from '../utils/actor-metadata.mts';
 
-const OBJECT_BEARING_TYPES = new Set(['Create', 'Update']);
+type JsonRecord = Record<string, unknown>;
 
-const normalizeActivityObject = activity => {
+/** The parts of a Moleculer Context the middleware reads. */
+interface ActorMetadataContext {
+  params: JsonRecord;
+  call: (action: string, params: JsonRecord) => unknown;
+}
+type ActionHandler = (ctx: ActorMetadataContext) => unknown;
+
+const OBJECT_BEARING_TYPES = new Set<unknown>(['Create', 'Update']);
+
+const normalizeActivityObject = (activity: JsonRecord) => {
   if (!activity || typeof activity !== 'object') return activity;
 
   const isWrapped = OBJECT_BEARING_TYPES.has(activity.type) || OBJECT_BEARING_TYPES.has(activity['@type']);
@@ -26,7 +33,7 @@ const normalizeActivityObject = activity => {
   return activity;
 };
 
-const maybeAnnotateVerification = async (ctx, actor) => {
+const maybeAnnotateVerification = async (ctx: ActorMetadataContext | undefined, actor: JsonRecord) => {
   if (!actor || typeof actor !== 'object') return actor;
   if (!hasActorType(actor) || !hasRelMeLinkMetadata(actor)) return actor;
   if (typeof ctx?.call !== 'function') return actor;
@@ -38,7 +45,9 @@ const maybeAnnotateVerification = async (ctx, actor) => {
     null;
   if (!actorUri) return actor;
 
-  const account = await Promise.resolve(ctx.call('auth.account.findByWebId', { webId: actorUri })).catch(() => null);
+  const account = (await Promise.resolve(ctx.call('auth.account.findByWebId', { webId: actorUri })).catch(
+    () => null
+  )) as { webId?: unknown } | null;
   if (!account?.webId) return actor;
 
   const verification = await Promise.resolve(
@@ -60,10 +69,10 @@ const maybeAnnotateVerification = async (ctx, actor) => {
  *   - inbound actor-bearing activities (activitypub.inbox.post)
  *   - direct actor reads (activitypub.actor.get, activitypub.actor.getProfile)
  */
-const ActorMetadataMiddleware = () => ({
+export const ActorMetadataMiddleware = () => ({
   name: 'ActorMetadataMiddleware',
 
-  localAction: (next, action) => {
+  localAction: (next: ActionHandler, action: { name: string }) => {
     const shouldNormalizeParams = action.name === 'activitypub.outbox.post' || action.name === 'activitypub.inbox.post';
 
     const shouldNormalizeResult =
@@ -73,7 +82,7 @@ const ActorMetadataMiddleware = () => ({
       return next;
     }
 
-    return async ctx => {
+    return async (ctx: ActorMetadataContext) => {
       if (shouldNormalizeParams && ctx.params && typeof ctx.params === 'object') {
         const { collectionUri, ...activity } = ctx.params;
         const normalized = normalizeActivityObject(activity);
@@ -86,12 +95,10 @@ const ActorMetadataMiddleware = () => ({
 
       if (shouldNormalizeResult && result && typeof result === 'object') {
         const normalized = normalizeActorMetadataAttachments(result);
-        return maybeAnnotateVerification(ctx, normalized);
+        return maybeAnnotateVerification(ctx, normalized as JsonRecord);
       }
 
       return result;
     };
   }
 });
-
-module.exports = ActorMetadataMiddleware;

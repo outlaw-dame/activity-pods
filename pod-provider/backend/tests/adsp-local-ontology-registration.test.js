@@ -5,13 +5,13 @@
 // requiring an unrelated deployed server's environment variables.
 jest.mock('../config/config', () => ({ AUTH_ACCOUNTS_DATASET: 'settings' }));
 
-const AdspLocalOntologyRegistrationMiddleware = require('../middlewares/adsp-local-ontology-registration');
+const { AdspLocalOntologyRegistrationMiddleware } = require('../middlewares/adsp-local-ontology-registration.mts');
 const {
   DEFAULT_READINESS_ACTIONS,
   baselinePrefixes,
   isLocalOntologyBaselineReady,
   waitForBrokerStarted
-} = require('../middlewares/adsp-local-ontology-registration');
+} = require('../middlewares/adsp-local-ontology-registration.mts');
 
 function createService({ configured = ['rdfs', 'semapps'], present = ['rdfs', 'semapps'], register } = {}) {
   return {

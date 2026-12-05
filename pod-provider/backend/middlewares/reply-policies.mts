@@ -1,33 +1,51 @@
-'use strict';
+import { isReplyActivity, normalizeReplyPolicyActivity } from '../utils/reply-policies.mts';
 
-const { isReplyActivity, normalizeReplyPolicyActivity } = require('../utils/reply-policies.mts');
+type JsonRecord = Record<string, unknown>;
 
-const ReplyPoliciesMiddleware = () => ({
+/** What reply-policies.precheckInboundReply answers. */
+interface ReplyVerdict {
+  accepted?: boolean;
+  authorityLocal?: boolean;
+  authorityUri?: string;
+  parentObjectUri?: string;
+  replyActorUri?: string;
+  requiresApproval?: boolean;
+}
+
+/** The parts of a Moleculer Context the middleware reads. */
+interface ReplyPoliciesContext {
+  params: unknown;
+  meta?: { webId?: unknown };
+  call: (action: string, params: JsonRecord) => Promise<unknown>;
+}
+type ActionHandler = (ctx: ReplyPoliciesContext) => unknown;
+
+export const ReplyPoliciesMiddleware = () => ({
   name: 'ReplyPoliciesMiddleware',
-  localAction: (next, action) => {
+  localAction: (next: ActionHandler, action: { name: string }) => {
     if (action.name !== 'activitypub.outbox.post' && action.name !== 'activitypub.inbox.post') {
       return next;
     }
 
-    return async ctx => {
+    return async (ctx: ReplyPoliciesContext) => {
       if (!ctx.params || typeof ctx.params !== 'object') {
         return next(ctx);
       }
 
-      const { collectionUri, ...activity } = ctx.params;
+      const { collectionUri, ...activity } = ctx.params as JsonRecord;
       const normalized = normalizeReplyPolicyActivity(activity);
       if (normalized !== activity) {
         ctx.params = collectionUri ? { collectionUri, ...normalized } : normalized;
       }
 
       const canCallServices = typeof ctx.call === 'function';
-      let replyVerdict = null;
+      let replyVerdict: ReplyVerdict | null = null;
 
       if (canCallServices && action.name === 'activitypub.inbox.post' && isReplyActivity(normalized)) {
-        replyVerdict = await ctx.call('reply-policies.precheckInboundReply', {
+        replyVerdict = (await ctx.call('reply-policies.precheckInboundReply', {
           activity: normalized,
           replyActorUri: typeof ctx.meta?.webId === 'string' ? ctx.meta.webId : undefined
-        });
+        })) as ReplyVerdict;
 
         if (!replyVerdict.accepted) {
           if (replyVerdict.authorityLocal && replyVerdict.authorityUri) {
@@ -62,5 +80,3 @@ const ReplyPoliciesMiddleware = () => ({
     };
   }
 });
-
-module.exports = ReplyPoliciesMiddleware;

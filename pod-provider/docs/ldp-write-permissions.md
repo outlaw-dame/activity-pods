@@ -1,6 +1,6 @@
 # LDP write permissions
 
-Status: fixed by `backend/middlewares/ldp-write-permissions.js`, on by default.
+Status: fixed by `backend/middlewares/ldp-write-permissions.mts`, on by default.
 
 ## What was wrong
 

@@ -5,7 +5,7 @@ const crypto = require('node:crypto');
 const {
   createDisposableCredentialEpochMiddleware,
   runDisposableCredentialChange
-} = require('../middlewares/credential-epoch');
+} = require('../middlewares/credential-epoch.mts');
 
 process.env.NODE_ENV = 'test';
 process.env.PAPER_CREDENTIAL_EPOCH_DISPOSABLE = 'confirmed';

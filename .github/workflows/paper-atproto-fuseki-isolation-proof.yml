@@ -9,7 +9,7 @@ on:
       - 'pod-provider/backend/candidates/local-native-account-store.js'
       - 'pod-provider/backend/sql/paper-local-native-auth.sql'
       - 'pod-provider/backend/tests/local-native-auth-node.test.cjs'
-      - 'pod-provider/backend/middlewares/account-enrollment.js'
+      - 'pod-provider/backend/middlewares/account-enrollment.mts'
       - 'pod-provider/backend/sql/paper-credential-epoch-authority-v1.sql'
       - 'pod-provider/backend/sql/paper-credential-epoch-authority-v2-certified-head.sql'
       - 'pod-provider/backend/sql/paper-credential-epoch-authority-v3-native-bcrypt.sql'

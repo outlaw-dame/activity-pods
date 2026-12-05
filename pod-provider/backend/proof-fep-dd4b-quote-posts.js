@@ -15,7 +15,7 @@ const {
   normalizeTag,
   normalizeInReplyTo
 } = require('./utils/quote-posts.mts');
-const QuotePostsMiddleware = require('./middlewares/quote-posts');
+const { QuotePostsMiddleware } = require('./middlewares/quote-posts.mts');
 
 let passed = 0;
 let failed = 0;

@@ -1,5 +1,3 @@
-'use strict';
-
 /**
  * BlockEnforcementMiddleware
  *
@@ -32,8 +30,8 @@
  * most once a minute; at debug level for signed fetches).
  * Off switch: POD_BLOCK_ENFORCEMENT=false (read on every call).
  */
-const { getWebIdFromUri } = require('@semapps/ldp');
-const {
+import { getWebIdFromUri } from '@semapps/ldp';
+import {
   errorMessage,
   filterOutboundRecipients,
   idOf,
@@ -43,7 +41,46 @@ const {
   sameUri,
   splitRecipients,
   SERVICE
-} = require('../lib/block-enforcement.mts');
+} from '../lib/block-enforcement.mts';
+import type { Caller, WarnLogger } from '../lib/block-enforcement.mts';
+
+type JsonRecord = Record<string, unknown>;
+
+/** The parts of a Moleculer logger the middleware uses. */
+interface MiddlewareLogger extends WarnLogger {
+  info: (message: string, data?: unknown) => void;
+  debug?: (message: string, data?: unknown) => void;
+}
+/** The parts of a Moleculer broker the middleware uses. */
+interface BlockBroker extends Caller {
+  logger?: MiddlewareLogger;
+}
+/** The parts of a Moleculer Context the middleware reads. */
+interface BlockContext {
+  params: JsonRecord;
+  meta: {
+    webId?: unknown;
+    skipSignatureValidation?: unknown;
+    rawBody?: unknown;
+    originalHeaders?: unknown;
+    httpSignatureActor?: unknown;
+    $statusCode?: number;
+    $statusMessage?: string;
+  };
+  broker: BlockBroker;
+}
+type ActionHandler = (ctx: BlockContext) => unknown;
+type MethodHandler = (...args: unknown[]) => unknown;
+/** The parts of a Moleculer action (an action of the SemApps ldp.api service) the middleware reads. */
+interface LdpApiAction {
+  name: string;
+  service: { getUriFromSlugParts(slugParts: unknown, username: unknown): string };
+}
+/** The parts of a Moleculer service method the middleware reads. */
+interface ServiceMethod {
+  name: string;
+  service: { name: string; broker: BlockBroker; logger?: MiddlewareLogger };
+}
 
 const INBOX_POST = 'activitypub.inbox.post';
 const INBOUND_BATCH = 'apdm.inbound-batch.deliver';
@@ -52,7 +89,7 @@ const LDP_GET = 'ldp.api.get';
 const LDP_HEAD = 'ldp.api.head';
 const OUTBOX_SERVICE = 'activitypub.outbox';
 
-function ownerOf(uri) {
+function ownerOf(uri: unknown) {
   try {
     const owner = getWebIdFromUri(uri);
     return isHttpUri(owner) ? owner : null;
@@ -61,7 +98,7 @@ function ownerOf(uri) {
   }
 }
 
-function loggerOf(target) {
+function loggerOf(target: { logger?: MiddlewareLogger; broker?: { logger?: MiddlewareLogger } } | null | undefined) {
   return (target && target.logger) || (target && target.broker && target.broker.logger) || null;
 }
 
@@ -70,7 +107,7 @@ function loggerOf(target) {
  * one that was signed. inbox.post checks the digest itself, after this middleware: here it is checked first,
  * and only on the blocked path. A request whose digest does not verify goes on to inbox.post, which refuses it.
  */
-async function bodyVerified(ctx) {
+async function bodyVerified(ctx: BlockContext) {
   const meta = ctx.meta || {};
   if (meta.skipSignatureValidation) return true;
   if (!meta.rawBody || !meta.originalHeaders) return false;
@@ -83,8 +120,8 @@ async function bodyVerified(ctx) {
   }
 }
 
-function wrapInboxPost(next) {
-  return async ctx => {
+function wrapInboxPost(next: ActionHandler) {
+  return async (ctx: BlockContext) => {
     const params = ctx.params || {};
     const { collectionUri, ...activity } = params;
     const actorUri = idOf(activity.actor);
@@ -112,17 +149,17 @@ function wrapInboxPost(next) {
   };
 }
 
-function wrapInboundBatch(next) {
-  return async ctx => {
+function wrapInboundBatch(next: ActionHandler) {
+  return async (ctx: BlockContext) => {
     const params = ctx.params || {};
-    const activity = params.activity || {};
+    const activity = (params.activity || {}) as JsonRecord;
     const actorUri = idOf(activity.actor);
-    const collectionUris = Array.isArray(params.collectionUris) ? [...new Set(params.collectionUris)] : [];
+    const collectionUris: unknown[] = Array.isArray(params.collectionUris) ? [...new Set(params.collectionUris)] : [];
     if (!isEnabled() || !actorUri || actorUri !== ctx.meta?.webId || collectionUris.length === 0) {
       return next(ctx);
     }
 
-    const ownerByInbox = new Map();
+    const ownerByInbox = new Map<unknown, string>();
     for (const collectionUri of collectionUris) {
       const ownerUri = ownerOf(collectionUri);
       if (ownerUri) ownerByInbox.set(collectionUri, ownerUri);
@@ -136,7 +173,7 @@ function wrapInboundBatch(next) {
     // A batch only comes from the verifying sidecar; anything else is refused by the batch action itself.
     if (!(await bodyVerified(ctx))) return next(ctx);
 
-    const blockedOwners = new Set(blocked);
+    const blockedOwners = new Set<unknown>(blocked);
     const droppedInboxes = collectionUris.filter(uri => blockedOwners.has(ownerByInbox.get(uri)));
     const keptInboxes = collectionUris.filter(uri => !blockedOwners.has(ownerByInbox.get(uri)));
     if (logger) {
@@ -156,7 +193,7 @@ function wrapInboundBatch(next) {
     const droppedResults = droppedInboxes.map(targetInbox => ({ targetInbox, status: 202 }));
     if (keptInboxes.length === 0) return { batched: true, results: droppedResults };
     ctx.params = { ...params, collectionUris: keptInboxes };
-    const delivered = await next(ctx);
+    const delivered = (await next(ctx)) as { results?: unknown[] } | null | undefined;
     return {
       ...(delivered || {}),
       results: [...((delivered && delivered.results) || []), ...droppedResults]
@@ -164,8 +201,8 @@ function wrapInboundBatch(next) {
   };
 }
 
-function wrapGetRecipients(next) {
-  return async ctx => {
+function wrapGetRecipients(next: ActionHandler) {
+  return async (ctx: BlockContext) => {
     const recipients = await next(ctx);
     if (!isEnabled() || !Array.isArray(recipients) || recipients.length === 0) return recipients;
     const activity = ctx.params && ctx.params.activity;
@@ -173,20 +210,20 @@ function wrapGetRecipients(next) {
   };
 }
 
-function signedFetchActor(ctx) {
+function signedFetchActor(ctx: BlockContext) {
   const signer = ctx.meta && ctx.meta.httpSignatureActor;
   // Only a request whose identity came from its HTTP signature, and only that same identity.
   return isHttpUri(signer) && signer === ctx.meta.webId ? signer : null;
 }
 
-function wrapLdpRead(next, action) {
-  return async ctx => {
+function wrapLdpRead(next: ActionHandler, action: LdpApiAction) {
+  return async (ctx: BlockContext) => {
     if (!isEnabled()) return next(ctx);
     const signer = signedFetchActor(ctx);
     if (!signer) return next(ctx);
 
     const { service } = action;
-    let uri;
+    let uri: string;
     try {
       uri = service.getUriFromSlugParts(ctx.params.slugParts, ctx.params.username);
     } catch {
@@ -195,7 +232,7 @@ function wrapLdpRead(next, action) {
     const ownerUri = ownerOf(uri);
     if (!ownerUri || sameUri(ownerUri, signer)) return next(ctx);
 
-    let blocked = false;
+    let blocked: unknown = false;
     try {
       // A path that is no Pod (no such account) is answered "not blocked" from the cache.
       blocked = await ctx.broker.call(
@@ -223,8 +260,8 @@ function wrapLdpRead(next, action) {
   };
 }
 
-function wrapLocalPost(next, method) {
-  return async (recipients, activity, ...rest) => {
+function wrapLocalPost(next: MethodHandler, method: ServiceMethod) {
+  return async (recipients: unknown, activity: JsonRecord, ...rest: unknown[]) => {
     if (!isEnabled() || !Array.isArray(recipients)) return next(recipients, activity, ...rest);
     const logger = loggerOf(method.service);
     const { allowed, blocked } = await splitRecipients(method.service.broker, logger, { activity, recipients });
@@ -242,8 +279,8 @@ function wrapLocalPost(next, method) {
   };
 }
 
-function wrapLocalPostToRecipient(next, method) {
-  return async (recipientUri, activity, ...rest) => {
+function wrapLocalPostToRecipient(next: MethodHandler, method: ServiceMethod) {
+  return async (recipientUri: unknown, activity: JsonRecord, ...rest: unknown[]) => {
     if (!isEnabled() || typeof recipientUri !== 'string') return next(recipientUri, activity, ...rest);
     const logger = loggerOf(method.service);
     const { blocked } = await splitRecipients(method.service.broker, logger, {
@@ -264,10 +301,10 @@ function wrapLocalPostToRecipient(next, method) {
   };
 }
 
-const BlockEnforcementMiddleware = () => ({
+export const BlockEnforcementMiddleware = () => ({
   name: 'BlockEnforcementMiddleware',
 
-  localAction(next, action) {
+  localAction(next: ActionHandler, action: LdpApiAction) {
     switch (action.name) {
       case INBOX_POST:
         return wrapInboxPost(next);
@@ -283,12 +320,10 @@ const BlockEnforcementMiddleware = () => ({
     }
   },
 
-  localMethod(next, method) {
+  localMethod(next: MethodHandler, method: ServiceMethod | null | undefined) {
     if (!method || !method.service || method.service.name !== OUTBOX_SERVICE) return next;
     if (method.name === 'localPost') return wrapLocalPost(next, method);
     if (method.name === 'localPostToRecipient') return wrapLocalPostToRecipient(next, method);
     return next;
   }
 });
-
-module.exports = BlockEnforcementMiddleware;

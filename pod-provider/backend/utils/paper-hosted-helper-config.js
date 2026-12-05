@@ -69,7 +69,7 @@ function postgresConfig(config, authorization, login, now) {
   const password = secret(decodeURIComponent(url.password));
   const cert = new crypto.X509Certificate(config.postgresCaPem);
   if (cert.ca !== true || sha256(cert.raw) !== authorization.postgresCaSha256 ||
-      (config.postgresCaPem.match(/-----BEGIN CERTIFICATE-----/g) || []).length !== 1 ||
+      config.postgresCaPem.trim() !== cert.toString().trim() ||
       now < Date.parse(cert.validFrom) || now >= Date.parse(cert.validTo)) refuse();
   // Construct explicit node-postgres options. No connection-string query
   // option can disable TLS verification or redirect connections.
@@ -128,6 +128,7 @@ function loadHostedHelperConfig(role, { env = process.env, now = () => Date.now(
       } catch { refuse(); }
       return true;
     };
+    assertCurrent();
     return Object.freeze({ authorization, postgres, credentials: Object.freeze(credentials), assertCurrent });
   } catch { refuse(); }
 }

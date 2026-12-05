@@ -53,10 +53,19 @@ class MediaIngestRetryQueue {
     this.now = options.now || Date.now;
   }
 
-  /** Queues a request body for another try. Returns false when the queue is full. */
+  /** Queues a new request body for another try. Returns false when the queue is full. */
   async defer(body, attempt = 1) {
-    if (attempt > this.options.maxAttempts) return false;
     if ((await this.redis.zcard(RETRY_KEY)) >= this.options.maxQueued) return false;
+    return this.schedule(body, attempt);
+  }
+
+  /**
+   * Schedules the next attempt of an entry already in the queue. It takes no
+   * new slot (the old entry is removed right after), so a full queue never
+   * drops an upload that still has attempts left.
+   */
+  async schedule(body, attempt) {
+    if (attempt > this.options.maxAttempts) return false;
     const member = JSON.stringify({ body, attempt });
     await this.redis.zadd(RETRY_KEY, this.now() + retryDelayMs(attempt, this.options), member);
     return true;
@@ -91,7 +100,7 @@ class MediaIngestRetryQueue {
         // Queue the next attempt before removing this one: a failure in
         // between leaves a duplicate (the pipeline dedupes by content), never
         // a lost upload. If Redis is down here, the leased entry comes back.
-        const terminal = error?.retryable === false || !(await this.defer(entry.body, entry.attempt + 1));
+        const terminal = error?.retryable === false || !(await this.schedule(entry.body, entry.attempt + 1));
         await this.redis.zrem(RETRY_KEY, member);
         if (terminal) result.dropped += 1;
         else result.deferred += 1;

@@ -116,4 +116,16 @@ describe('media ingest retry queue', () => {
     expect(await queue.defer('b')).toBe(false);
     expect(retryDelayMs(50, { baseDelayMs: 30_000, maxDelayMs: 3_600_000 })).toBe(3_600_000);
   });
+
+  test('a full queue still keeps the uploads already in it when they fail again', async () => {
+    let now = 0;
+    const redis = fakeRedis();
+    const queue = new MediaIngestRetryQueue(redis, { maxQueued: 1, now: () => now });
+    expect(await queue.defer('queued')).toBe(true);
+    now = 60_000;
+    const unavailable = Object.assign(new Error('503'), { retryable: true });
+    expect(await queue.runDue(async () => { throw unavailable; })).toEqual({ sent: 0, deferred: 1, dropped: 0 });
+    expect([...redis.set.keys()].map((member) => JSON.parse(member))).toEqual([{ body: 'queued', attempt: 2 }]);
+    expect(await queue.defer('new')).toBe(false);
+  });
 });

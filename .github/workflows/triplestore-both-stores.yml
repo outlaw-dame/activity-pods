@@ -1,8 +1,10 @@
 name: Store proofs on Fuseki and Oxigraph
 
-# The backend proofs that depend on how the store answers, run unchanged against the production Fuseki image and
-# against Oxigraph, so the move off Fuseki cannot change their outcome unnoticed: LDP write checks, the queries the
-# application SPARQL sandbox sends, and the collective and identity compare-and-swap writes across a store restart.
+# The backend proofs that depend on how the store answers, run unchanged against the Fuseki image production uses
+# (without production's entrypoint and compaction wrappers, which change start-up, not query answers) and against
+# Oxigraph, so the move off Fuseki cannot change their outcome unnoticed: LDP write checks, the queries the
+# application SPARQL sandbox sends, and the collective and identity compare-and-swap writes across a new store
+# container on the same data folder.
 
 on:
   pull_request:
@@ -15,6 +17,8 @@ on:
       - 'pod-provider/backend/scripts/proof-app-sparql-store-queries.js'
       - 'pod-provider/backend/scripts/proof-collective-fuseki.js'
       - 'pod-provider/backend/scripts/proof-collective-consent-fence.js'
+      # postinstall runs these, and they change the SemApps code the proofs exercise
+      - 'pod-provider/backend/scripts/patch-semapps-*.js'
       - 'pod-provider/backend/package.json'
       - 'pod-provider/backend/yarn.lock'
       - 'pod-provider/scripts/fuseki-bootstrap.sh'
@@ -76,13 +80,16 @@ jobs:
             sleep $(( 7 * attempt * attempt ))
           done
 
-      - name: Start ${{ matrix.store }} with a persistent volume
+      - name: Start ${{ matrix.store }} on a data folder of the runner
+        env:
+          IMAGE: ${{ matrix.image }}
+          DATA_PATH: ${{ matrix.dataPath }}
         run: |
           set -euo pipefail
           mkdir -p /tmp/store-data
           docker run --detach --name store -e ADMIN_PASSWORD="$STORE_PASSWORD" \
-            -v /tmp/store-data:${{ matrix.dataPath }} --publish 127.0.0.1:3040:3030 ${{ matrix.image }}
-          docker image inspect --format '{{index .RepoDigests 0}}' ${{ matrix.image }}
+            -v /tmp/store-data:"$DATA_PATH" --publish 127.0.0.1:3040:3030 "$IMAGE"
+          docker image inspect --format '{{index .RepoDigests 0}}' "$IMAGE"
           FUSEKI_URL=http://127.0.0.1:3040 FUSEKI_PASSWORD="$STORE_PASSWORD" WAIT_SECONDS=120 ../scripts/fuseki-bootstrap.sh
 
       - name: LDP write checks
@@ -100,13 +107,23 @@ jobs:
           node scripts/proof-collective-fuseki.js prepare
           node scripts/proof-collective-consent-fence.js prepare
 
-      - name: Restart the store without discarding its volume
+      - name: Replace the store container, keeping only the data folder
+        # A new container, not a restart: a restart would keep the old container's own layer and the image's
+        # anonymous volume, so the writes could survive without ever reaching the data folder.
+        env:
+          IMAGE: ${{ matrix.image }}
+          DATA_PATH: ${{ matrix.dataPath }}
         run: |
           set -euo pipefail
-          docker restart store
+          if [ -z "$(sudo find /tmp/store-data/databases -mindepth 1 -maxdepth 1 2>/dev/null)" ]; then
+            echo 'The store wrote no dataset to the data folder'; sudo find /tmp/store-data -maxdepth 2; exit 1
+          fi
+          docker rm -f store
+          docker run --detach --name store -e ADMIN_PASSWORD="$STORE_PASSWORD" \
+            -v /tmp/store-data:"$DATA_PATH" --publish 127.0.0.1:3040:3030 "$IMAGE"
           FUSEKI_URL=http://127.0.0.1:3040 FUSEKI_PASSWORD="$STORE_PASSWORD" WAIT_SECONDS=120 ../scripts/fuseki-bootstrap.sh
 
-      - name: The collective writes survived the restart
+      - name: The collective writes survived in the data folder
         env:
           FUSEKI_URL: http://127.0.0.1:3040
           FUSEKI_PASSWORD: ${{ env.STORE_PASSWORD }}

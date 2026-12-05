@@ -9,7 +9,7 @@ const {
   DELIVERY_PLAN_JSON_SCHEMA_SHA256,
   deliveryPlanFingerprint,
   validateDeliveryPlanV1
-} = require('../utils/activitypub-delivery-plan');
+} = require('../utils/activitypub-delivery-plan.mts');
 
 const FOLLOWERS_ONLY_FIXTURE_SHA256 = '833658699fad1a73a688591789adfadcadf62e324607ed8fdf75a04b4227310d';
 

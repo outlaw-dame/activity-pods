@@ -15,7 +15,7 @@ import { Client } from 'pg';
 
 const require = createRequire(import.meta.url);
 const { createCanonicalAtprotoPgAuthority, assertRestrictedPgAuthorityLogin } =
-  require('../../utils/atproto-canonical-pg-authority.js');
+  require('../../utils/atproto-canonical-pg-authority.mts');
 
 const dsn = process.env.ATPROTO_REPO_PROOF_DSN || '';
 if (process.env.NODE_ENV !== 'test' ||
@@ -144,7 +144,7 @@ async function probeFuseki({ owner, app, grant, did, pgAuthority }) {
       module:m,exports:m.exports,process,Buffer,URL,BigInt,Set,
       require(name) {
         if(name==='moleculer') return {Errors:{MoleculerError}};
-        if(name==='../../utils/atproto-canonical-pg-authority') {
+        if(name==='../../utils/atproto-canonical-pg-authority.mts') {
           return {getProviderAtprotoPgAuthority: async()=>pgAuthority};
         }
         if(name==='../../candidates/atproto-signed-repo-proof/pod-consent-fence.cjs') {

@@ -1,6 +1,6 @@
 'use strict';
-const index = require('../utils/collective-membership-page-index');
-const deltaIndex = require('../utils/collective-membership-delta-merge');
+const index = require('../utils/collective-membership-page-index.mts');
+const deltaIndex = require('../utils/collective-membership-delta-merge.mts');
 
 const groupId = 'cg_' + 'b'.repeat(32);
 const actor = i => 'https://members.example/u' + String(i).padStart(7, '0');

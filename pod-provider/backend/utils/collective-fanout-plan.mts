@@ -1,5 +1,3 @@
-'use strict';
-
 /**
  * G2 internal planning kernel. Consumes an already authorized, complete
  * membership/recipient snapshot; it neither grants authority nor resolves
@@ -11,26 +9,71 @@
  *
  * NOT an ActivityPub Delivery Plan v1 and never a second delivery authority.
  */
-const crypto = require('node:crypto');
-const {
+import crypto from 'node:crypto';
+import {
   parseDeliveryEndpointUrl,
   normalizeDeliveryTargetDomain
-} = require('./activitypub-delivery-plan');
+} from './activitypub-delivery-plan.mts';
 
-const MAX_RECIPIENTS = 1000;
-const MAX_LOCAL_BATCH = 32;
+export interface FanoutLocalRecipient {
+  readonly actorUri: string;
+  readonly dataset: string;
+  readonly inboxUri: string;
+}
+export interface FanoutRemoteRecipient {
+  readonly actorUri: string;
+  readonly inboxUrl: string;
+  readonly sharedInboxUrl: string | null;
+  readonly targetDomain: string;
+}
+export interface FanoutLocalBatch {
+  readonly dataset: string;
+  readonly recipients: readonly FanoutLocalRecipient[];
+}
+export interface FanoutRemoteBatch {
+  readonly destination: string;
+  readonly mode: 'sharedInbox' | 'actorInbox';
+  readonly recipientActors: readonly string[];
+  readonly targetDomain: string;
+}
+export interface GroupFanoutInput {
+  intentId: unknown;
+  groupActorUri: unknown;
+  membershipRevision: unknown;
+  visibility: unknown;
+  localRecipients: unknown;
+  remoteRecipients: unknown;
+}
+export interface GroupFanoutPlan {
+  readonly version: 'paper.groups.fanout-plan.v1';
+  readonly dispatchable: false;
+  readonly intentId: string;
+  readonly groupActorUri: string;
+  readonly membershipRevision: number;
+  readonly visibility: 'public' | 'unlisted' | 'members';
+  readonly fingerprint: string;
+  readonly recipientCount: number;
+  readonly localRecipientCount: number;
+  readonly remoteRecipientCount: number;
+  readonly localBatches: readonly FanoutLocalBatch[];
+  readonly remoteBatches: readonly FanoutRemoteBatch[];
+}
+type RecipientRow = Record<string, unknown>;
+
+export const MAX_RECIPIENTS = 1000;
+export const MAX_LOCAL_BATCH = 32;
 // Remote sharedInbox is one delivery destination, NEVER one POST per N actors.
 // A single bounded page (<=1000) may reference one destination. The actual
 // Fedify sidecar is responsible for the eventual one-destination delivery.
-const MAX_REMOTE_BATCH = MAX_RECIPIENTS;
+export const MAX_REMOTE_BATCH = MAX_RECIPIENTS;
 const DATASET = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/u;
 const INTENT = /^[a-zA-Z0-9_-]{16,128}$/u;
 const HEX = /^[0-9a-f]{64}$/u;
 
-function invalid(message) {
+function invalid(message: string): never {
   throw new TypeError('Invalid Group fan-out input: ' + message);
 }
-function exactHttps(value) {
+function exactHttps(value: unknown): URL | null {
   if (typeof value !== 'string' || value.length > 2048 ||
       // eslint-disable-next-line no-control-regex -- Deliberately match individual control or ignorable code points at this input boundary.
       /[\u0000-\u0020\u007f\\]/u.test(value)) return null;
@@ -40,16 +83,18 @@ function exactHttps(value) {
       !u.username && !u.password && !u.hash && !u.search ? u : null;
   } catch { return null; }
 }
-function cleanLocal(row) {
+function cleanLocal(input: unknown): FanoutLocalRecipient {
+  const row = input as RecipientRow;
   if (!row || typeof row !== 'object' || Array.isArray(row) ||
       !exactHttps(row.actorUri) || !exactHttps(row.inboxUri) ||
-      !DATASET.test(row.dataset || '') ||
+      !DATASET.test((row.dataset || '') as string) ||
       Object.keys(row).some(k => !['actorUri', 'inboxUri', 'dataset'].includes(k))) {
     invalid('local recipient requires exact actorUri, inboxUri and dataset');
   }
-  return Object.freeze({ actorUri: row.actorUri, dataset: row.dataset, inboxUri: row.inboxUri });
+  return Object.freeze({ actorUri: row.actorUri as string, dataset: row.dataset as string, inboxUri: row.inboxUri as string });
 }
-function cleanRemote(row) {
+function cleanRemote(input: unknown): FanoutRemoteRecipient {
+  const row = input as RecipientRow;
   if (!row || typeof row !== 'object' || Array.isArray(row) ||
       !exactHttps(row.actorUri) ||
       Object.keys(row).some(k => !['actorUri', 'inboxUrl', 'sharedInboxUrl', 'targetDomain'].includes(k))) {
@@ -68,13 +113,14 @@ function cleanRemote(row) {
     invalid('remote delivery endpoint/domain mismatch');
   }
   return Object.freeze({
-    actorUri: row.actorUri, inboxUrl: inbox.href,
+    actorUri: row.actorUri as string, inboxUrl: inbox.href,
     sharedInboxUrl: shared ? shared.href : null,
     targetDomain: domain
   });
 }
-function groupBatches(rows, key, capacity, make) {
-  const buckets = new Map();
+function groupBatches<Row extends { actorUri: string }, Batch>(rows: Row[], key: (row: Row) => string, capacity: number,
+  make: (id: string, rows: Row[]) => Batch): Batch[] {
+  const buckets = new Map<string, Row[]>();
   for (const row of rows) {
     const id = key(row);
     let bucket = buckets.get(id);
@@ -84,11 +130,11 @@ function groupBatches(rows, key, capacity, make) {
     }
     bucket.push(row);
   }
-  const result = [];
+  const result: Batch[] = [];
   for (const id of [...buckets.keys()].sort()) {
     // Do not use localeCompare: locale/collation settings may differ across
     // Pod cells and change snapshot fingerprints on otherwise identical data.
-    const items = buckets.get(id).sort((a, b) =>
+    const items = buckets.get(id)!.sort((a, b) =>
       a.actorUri < b.actorUri ? -1 : a.actorUri > b.actorUri ? 1 : 0);
     for (let start = 0; start < items.length; start += capacity) {
       result.push(make(id, items.slice(start, start + capacity)));
@@ -96,17 +142,20 @@ function groupBatches(rows, key, capacity, make) {
   }
   return result;
 }
-function normalizedRecipients(localRecipients, remoteRecipients) {
+function normalizedRecipients(localRecipients: unknown, remoteRecipients: unknown): {
+  local: FanoutLocalRecipient[]; remote: FanoutRemoteRecipient[];
+} {
   if (!Array.isArray(localRecipients) || !Array.isArray(remoteRecipients) ||
       localRecipients.length + remoteRecipients.length > MAX_RECIPIENTS) {
     invalid('recipient snapshot must be an array with at most 1000 entries');
   }
-  const seen = new Set();
-  const local = [], remote = [];
+  const seen = new Set<string>();
+  const local: FanoutLocalRecipient[] = [], remote: FanoutRemoteRecipient[] = [];
   for (const [rows, map, out] of [
     [localRecipients, cleanLocal, local],
     [remoteRecipients, cleanRemote, remote]
-  ]) {
+  ] as [unknown[], (row: unknown) => FanoutLocalRecipient | FanoutRemoteRecipient,
+    (FanoutLocalRecipient | FanoutRemoteRecipient)[]][]) {
     for (let index = 0; index < rows.length; index += 1) {
       if (!Object.hasOwn(rows, index)) invalid('sparse recipient array');
       const item = map(rows[index]);
@@ -124,13 +173,13 @@ function normalizedRecipients(localRecipients, remoteRecipients) {
  * decisions must already be proven by the Group authority before calling it.
  * Output is internal only; never return recipient enumerations through an API.
  */
-function planGroupFanout({
+export function planGroupFanout({
   intentId, groupActorUri, membershipRevision, visibility,
   localRecipients, remoteRecipients
-}) {
-  if (!INTENT.test(intentId || '') || !exactHttps(groupActorUri) ||
-      !Number.isSafeInteger(membershipRevision) || membershipRevision < 1 ||
-      !['public', 'unlisted', 'members'].includes(visibility)) {
+}: GroupFanoutInput): GroupFanoutPlan {
+  if (!INTENT.test((intentId || '') as string) || !exactHttps(groupActorUri) ||
+      !Number.isSafeInteger(membershipRevision) || (membershipRevision as number) < 1 ||
+      !['public', 'unlisted', 'members'].includes(visibility as string)) {
     invalid('canonical intent, Group actor, membership revision and visibility required');
   }
   const { local, remote } = normalizedRecipients(localRecipients, remoteRecipients);
@@ -149,10 +198,10 @@ function planGroupFanout({
     MAX_REMOTE_BATCH,
     (key, rows) => Object.freeze({
       destination: key.startsWith('shared:')
-        ? key.slice('shared:'.length) : rows[0].inboxUrl,
+        ? key.slice('shared:'.length) : rows[0]!.inboxUrl,
       mode: key.startsWith('shared:') ? 'sharedInbox' : 'actorInbox',
       recipientActors: Object.freeze(rows.map(row => row.actorUri)),
-      targetDomain: rows[0].targetDomain
+      targetDomain: rows[0]!.targetDomain
     }));
   // Deterministic fixed-size digest: not a bearer credential or identity.
   // Includes target routing and revision so a replan after membership change
@@ -167,7 +216,9 @@ function planGroupFanout({
     // authoritative cross-page snapshot and consent transaction do not yet
     // exist, therefore no caller may directly dispatch these candidate routes.
     dispatchable: false,
-    intentId, groupActorUri, membershipRevision, visibility, fingerprint,
+    intentId: intentId as string, groupActorUri: groupActorUri as string,
+    membershipRevision: membershipRevision as number,
+    visibility: visibility as GroupFanoutPlan['visibility'], fingerprint,
     recipientCount: local.length + remote.length,
     localRecipientCount: local.length,
     remoteRecipientCount: remote.length,
@@ -175,7 +226,3 @@ function planGroupFanout({
     remoteBatches: Object.freeze(remotes)
   });
 }
-module.exports = Object.freeze({
-  planGroupFanout,
-  MAX_RECIPIENTS, MAX_LOCAL_BATCH, MAX_REMOTE_BATCH
-});

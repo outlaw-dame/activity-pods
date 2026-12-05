@@ -1,5 +1,3 @@
-'use strict';
-
 /**
  * Parsers for the CSV files produced by Mastodon's "Export" page
  * (Settings > Import and export > Data export) and accepted by its importer.
@@ -13,15 +11,51 @@
  * the header row is optional for every type.
  */
 
-const { parseAccountHandle } = require('./fediverse-move');
+import { parseAccountHandle } from './fediverse-move.mts';
 
-const IMPORT_TYPES = Object.freeze(['following', 'blocks', 'mutes', 'domain_blocks']);
-const MAX_IMPORT_ROWS = 2000;
-const MAX_IMPORT_CHARS = 1024 * 1024;
+export type ImportType = 'following' | 'blocks' | 'mutes' | 'domain_blocks';
+export interface CsvRecord {
+  line: number;
+  cells: string[];
+}
+export interface ImportRow {
+  line: number;
+  domain?: string;
+  account?: string;
+  key?: string;
+  showBoosts?: boolean;
+  notify?: boolean;
+  languages?: string[];
+  hideNotifications?: boolean;
+}
+export interface InvalidImportRow {
+  line: number;
+  reason: 'invalid_domain' | 'invalid_account_address';
+}
+export interface ParsedMastodonCsv {
+  type: ImportType;
+  rows: ImportRow[];
+  invalid: InvalidImportRow[];
+  duplicates: number;
+  truncated: boolean;
+  totalRecords: number;
+}
+export interface ParseMastodonCsvOptions {
+  maxRows?: number;
+  maxChars?: number;
+}
+export interface FailedItem {
+  status: 'failed';
+  error: unknown;
+}
+
+export const IMPORT_TYPES: readonly ImportType[] = Object.freeze(['following', 'blocks', 'mutes', 'domain_blocks'] as const);
+export const MAX_IMPORT_ROWS = 2000;
+export const MAX_IMPORT_CHARS = 1024 * 1024;
 
 const HEADER_FIRST_CELLS = new Set(['account address', '#domain', 'domain']);
 
-const parseBoolean = (value, fallback) => {
+const parseBoolean = (value: unknown, fallback: boolean): boolean => {
   if (value === undefined || value === null) return fallback;
   const normalized = String(value).trim().toLowerCase();
   if (normalized === '') return fallback;
@@ -35,16 +69,16 @@ const parseBoolean = (value, fallback) => {
  * Returns [{ line, cells }] where `line` is the 1-based physical line on which
  * the record starts. Blank lines are skipped. Throws on an unterminated quote.
  */
-const readCsvRecords = text => {
-  const records = [];
-  let cells = [];
+export const readCsvRecords = (text: string): CsvRecord[] => {
+  const records: CsvRecord[] = [];
+  let cells: string[] = [];
   let cell = '';
   let inQuotes = false;
   let line = 1;
   let recordLine = 1;
   let sawContent = false;
 
-  const pushRecord = () => {
+  const pushRecord = (): void => {
     cells.push(cell);
     if (sawContent || cells.some(value => value.trim() !== '')) {
       records.push({ line: recordLine, cells });
@@ -97,15 +131,15 @@ const readCsvRecords = text => {
   }
 
   if (inQuotes) {
-    const error = new Error(`Unterminated quoted field starting on line ${recordLine}`);
-    error.code = 'CSV_UNTERMINATED_QUOTE';
-    throw error;
+    throw Object.assign(new Error(`Unterminated quoted field starting on line ${recordLine}`), {
+      code: 'CSV_UNTERMINATED_QUOTE'
+    });
   }
   if (cell !== '' || cells.length > 0) pushRecord();
   return records;
 };
 
-const normalizeDomain = raw => {
+export const normalizeDomain = (raw: unknown): string | null => {
   if (typeof raw !== 'string') return null;
   let value = raw.trim().toLowerCase();
   if (value.startsWith('*.')) value = value.slice(2);
@@ -115,7 +149,7 @@ const normalizeDomain = raw => {
   return value;
 };
 
-const isHeaderRow = cells =>
+const isHeaderRow = (cells: string[]): boolean =>
   HEADER_FIRST_CELLS.has(
     String(cells[0] || '')
       .trim()
@@ -134,27 +168,25 @@ const isHeaderRow = cells =>
  *   totalRecords: number
  * }
  */
-const parseMastodonCsv = (type, text, { maxRows = MAX_IMPORT_ROWS, maxChars = MAX_IMPORT_CHARS } = {}) => {
-  if (!IMPORT_TYPES.includes(type)) {
-    const error = new Error(`Unsupported import type: ${type}`);
-    error.code = 'UNSUPPORTED_IMPORT_TYPE';
-    throw error;
+export const parseMastodonCsv = (
+  type: unknown,
+  text: unknown,
+  { maxRows = MAX_IMPORT_ROWS, maxChars = MAX_IMPORT_CHARS }: ParseMastodonCsvOptions = {}
+): ParsedMastodonCsv => {
+  if (!IMPORT_TYPES.includes(type as ImportType)) {
+    throw Object.assign(new Error(`Unsupported import type: ${type}`), { code: 'UNSUPPORTED_IMPORT_TYPE' });
   }
   if (typeof text !== 'string') {
-    const error = new Error('CSV content must be a string');
-    error.code = 'INVALID_CSV';
-    throw error;
+    throw Object.assign(new Error('CSV content must be a string'), { code: 'INVALID_CSV' });
   }
   if (text.length > maxChars) {
-    const error = new Error(`CSV content exceeds ${maxChars} characters`);
-    error.code = 'CSV_TOO_LARGE';
-    throw error;
+    throw Object.assign(new Error(`CSV content exceeds ${maxChars} characters`), { code: 'CSV_TOO_LARGE' });
   }
 
   const records = readCsvRecords(text.replace(/^\uFEFF/u, ''));
-  const rows = [];
-  const invalid = [];
-  const seen = new Set();
+  const rows: ImportRow[] = [];
+  const invalid: InvalidImportRow[] = [];
+  const seen = new Set<string>();
   let duplicates = 0;
   let truncated = false;
 
@@ -164,7 +196,7 @@ const parseMastodonCsv = (type, text, { maxRows = MAX_IMPORT_ROWS, maxChars = MA
     const first = String(cells[0] || '').trim();
     if (first.startsWith('#')) return; // comment lines in hand-written domain lists
 
-    let row;
+    let row: ImportRow;
     if (type === 'domain_blocks') {
       const domain = normalizeDomain(first);
       if (!domain) {
@@ -193,7 +225,7 @@ const parseMastodonCsv = (type, text, { maxRows = MAX_IMPORT_ROWS, maxChars = MA
       }
     }
 
-    if (seen.has(row.key)) {
+    if (seen.has(row.key!)) {
       duplicates += 1;
       return;
     }
@@ -201,20 +233,24 @@ const parseMastodonCsv = (type, text, { maxRows = MAX_IMPORT_ROWS, maxChars = MA
       truncated = true;
       return;
     }
-    seen.add(row.key);
+    seen.add(row.key!);
     delete row.key;
     rows.push(row);
   });
 
-  return { type, rows, invalid, duplicates, truncated, totalRecords: records.length };
+  return { type: type as ImportType, rows, invalid, duplicates, truncated, totalRecords: records.length };
 };
 
 /**
  * Runs `worker` over `items` with at most `limit` in flight. Results keep the
  * input order. A worker failure is captured per item instead of aborting.
  */
-const mapWithConcurrency = async (items, limit, worker) => {
-  const results = new Array(items.length);
+export const mapWithConcurrency = async <Item, Result>(
+  items: readonly Item[],
+  limit: number,
+  worker: (item: Item, index: number) => Promise<Result> | Result
+): Promise<(Result | FailedItem)[]> => {
+  const results = new Array<Result | FailedItem>(items.length);
   let next = 0;
   const width = Math.max(1, Math.min(limit, items.length));
 
@@ -223,7 +259,7 @@ const mapWithConcurrency = async (items, limit, worker) => {
       const index = next;
       next += 1;
       try {
-        results[index] = await worker(items[index], index);
+        results[index] = await worker(items[index]!, index);
       } catch (error) {
         results[index] = { status: 'failed', error };
       }
@@ -232,14 +268,4 @@ const mapWithConcurrency = async (items, limit, worker) => {
 
   await Promise.all(runners);
   return results;
-};
-
-module.exports = {
-  IMPORT_TYPES,
-  MAX_IMPORT_ROWS,
-  MAX_IMPORT_CHARS,
-  readCsvRecords,
-  normalizeDomain,
-  parseMastodonCsv,
-  mapWithConcurrency
 };

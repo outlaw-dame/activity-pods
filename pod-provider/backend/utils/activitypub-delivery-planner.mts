@@ -1,8 +1,6 @@
-'use strict';
-
-const { MIME_TYPES } = require('@semapps/mime-types');
-const { sanitizeSparqlQuery } = require('@semapps/triplestore');
-const {
+import { MIME_TYPES } from '@semapps/mime-types';
+import { sanitizeSparqlQuery } from '@semapps/triplestore';
+import {
   DELIVERY_PLAN_SCHEMA,
   computeDeliveryPlanIntentId,
   determineActivityVisibility,
@@ -13,11 +11,49 @@ const {
   parseDeliveryEndpointUrl,
   sanitizeDeliveryActivity,
   validateDeliveryPlanV1
-} = require('./activitypub-delivery-plan');
+} from './activitypub-delivery-plan.mts';
+import type {
+  DeliveryPlanV1,
+  DeliveryVisibility,
+  LocalDeliveryTarget,
+  RemoteDeliveryTarget
+} from './activitypub-delivery-plan.mts';
 
-const DEFAULT_TARGET_RESOLUTION_CONCURRENCY = 10;
-const DEFAULT_LOCAL_TARGET_CACHE_MAX_ENTRIES = 4096;
-const DEFAULT_REMOTE_TARGET_CACHE_MAX_ENTRIES = 4096;
+type JsonObject = Record<string, unknown>;
+/** The part of a Moleculer context the planner uses. */
+export interface PlannerContext {
+  call(action: string, params?: object): Promise<unknown> | unknown;
+}
+export type LocalCollection = 'followers' | 'inbox' | 'outbox';
+export interface LocalCollectionInput {
+  actorUri: unknown;
+  dataset: unknown;
+  collection: unknown;
+}
+export interface DeliveryIntentInput {
+  activityId: unknown;
+  actorUri: unknown;
+  localRecipientUris?: unknown[];
+  remoteRecipientUris?: unknown[];
+}
+export interface BuildDeliveryPlanOptions {
+  activity: unknown;
+  localRecipientUris?: unknown[];
+  remoteRecipientUris?: unknown[];
+  localRecipientAccounts?: unknown;
+  localDeliveryTargets?: unknown;
+  remoteDeliveryTargets?: unknown;
+  podProvider?: unknown;
+  concurrency?: number;
+}
+interface LocalAccount {
+  username?: unknown;
+  dataset?: unknown;
+}
+
+export const DEFAULT_TARGET_RESOLUTION_CONCURRENCY = 10;
+export const DEFAULT_LOCAL_TARGET_CACHE_MAX_ENTRIES = 4096;
+export const DEFAULT_REMOTE_TARGET_CACHE_MAX_ENTRIES = 4096;
 const LOCAL_COLLECTION_QUERIES = Object.freeze({
   followers: Object.freeze({
     prefix: 'PREFIX as: <https://www.w3.org/ns/activitystreams#>',
@@ -33,24 +69,24 @@ const LOCAL_COLLECTION_QUERIES = Object.freeze({
   })
 });
 
-function normalizeActorUri(value) {
+export function normalizeActorUri(value: unknown): unknown {
   if (typeof value === 'string' && value.length > 0) return value;
-  if (value && typeof value === 'object') return value.id || value['@id'] || null;
+  if (value && typeof value === 'object') return (value as JsonObject).id || (value as JsonObject)['@id'] || null;
   return null;
 }
 
-function normalizeAddress(value) {
+function normalizeAddress(value: unknown): unknown {
   if (typeof value === 'string') return value;
-  if (value && typeof value === 'object' && !Array.isArray(value)) return value.id || value['@id'] || null;
+  if (value && typeof value === 'object' && !Array.isArray(value)) return (value as JsonObject).id || (value as JsonObject)['@id'] || null;
   return null;
 }
 
-function addressValues(value) {
-  const values = Array.isArray(value) ? value : [value];
-  return values.map(normalizeAddress).filter(item => typeof item === 'string');
+export function addressValues(value: unknown): string[] {
+  const values: unknown[] = Array.isArray(value) ? value : [value];
+  return values.map(normalizeAddress).filter((item): item is string => typeof item === 'string');
 }
 
-function isFollowersCollectionUri(value) {
+export function isFollowersCollectionUri(value: unknown): boolean {
   if (typeof value !== 'string' || value.length === 0) return false;
   try {
     return new URL(value).pathname.replace(/\/+$/u, '').endsWith('/followers');
@@ -59,21 +95,22 @@ function isFollowersCollectionUri(value) {
   }
 }
 
-function determineVisibility(activity) {
+export function determineVisibility(activity: unknown): DeliveryVisibility {
   return determineActivityVisibility(activity);
 }
 
-async function mapWithConcurrency(items, concurrency, mapper) {
+export async function mapWithConcurrency<Item, Result>(items: readonly Item[], concurrency: number | undefined,
+  mapper: (item: Item, index: number) => Promise<Result> | Result): Promise<Result[]> {
   const normalizedConcurrency = Math.max(1, Math.floor(concurrency || 1));
-  const output = new Array(items.length);
+  const output = new Array<Result>(items.length);
   let nextIndex = 0;
 
-  async function worker() {
+  async function worker(): Promise<void> {
     while (true) {
       const index = nextIndex;
       nextIndex += 1;
       if (index >= items.length) return;
-      output[index] = await mapper(items[index], index);
+      output[index] = await mapper(items[index]!, index);
     }
   }
 
@@ -82,24 +119,24 @@ async function mapWithConcurrency(items, concurrency, mapper) {
   return output;
 }
 
-function createDeliveryIntentId({ activityId, actorUri, localRecipientUris, remoteRecipientUris }) {
+export function createDeliveryIntentId({ activityId, actorUri, localRecipientUris, remoteRecipientUris }: DeliveryIntentInput): string {
   return computeDeliveryPlanIntentId({ activityId, actorUri, localRecipientUris, remoteRecipientUris });
 }
 
-async function resolveLocalActorCollectionUri(ctx, { actorUri, dataset, collection }) {
+export async function resolveLocalActorCollectionUri(ctx: PlannerContext, { actorUri, dataset, collection }: LocalCollectionInput): Promise<string> {
   if (typeof actorUri !== 'string' || actorUri.length === 0) {
     throw new Error(`Local ${collection || 'collection'} resolution requires an actor URI`);
   }
   if (typeof dataset !== 'string' || dataset.length === 0) {
     throw new Error(`Local ${collection || 'collection'} resolution requires a dataset for ${actorUri}`);
   }
-  if (!Object.prototype.hasOwnProperty.call(LOCAL_COLLECTION_QUERIES, collection)) {
+  if (!Object.prototype.hasOwnProperty.call(LOCAL_COLLECTION_QUERIES, collection as PropertyKey)) {
     throw new Error(`Unsupported local ActivityPub collection predicate ${collection}`);
   }
-  const querySpec = LOCAL_COLLECTION_QUERIES[collection];
+  const querySpec = LOCAL_COLLECTION_QUERIES[collection as LocalCollection];
 
-  const bindingName = `${collection}Uri`;
-  const actorIri = sanitizeSparqlQuery`<${actorUri}>`;
+  const bindingName = `${collection as LocalCollection}Uri`;
+  const actorIri: unknown = sanitizeSparqlQuery`<${actorUri}>`;
   const query = `
     ${querySpec.prefix}
     SELECT DISTINCT ?${bindingName}
@@ -115,8 +152,8 @@ async function resolveLocalActorCollectionUri(ctx, { actorUri, dataset, collecti
     webId: 'system'
   });
   const collectionUris = (Array.isArray(rows) ? rows : [])
-    .map(row => row?.[bindingName]?.value)
-    .filter(value => typeof value === 'string' && value.length > 0);
+    .map((row: Record<string, { value?: unknown } | undefined> | null | undefined) => row?.[bindingName]?.value)
+    .filter((value): value is string => typeof value === 'string' && value.length > 0);
 
   if (collectionUris.length !== 1) {
     throw new Error(
@@ -126,26 +163,27 @@ async function resolveLocalActorCollectionUri(ctx, { actorUri, dataset, collecti
     );
   }
 
-  const collectionUri = collectionUris[0];
+  const collectionUri = collectionUris[0]!;
   if (!parseDeliveryEndpointUrl(collectionUri)) {
     throw new Error(`Unable to resolve safe local ${collection} for ${actorUri}`);
   }
   return collectionUri;
 }
 
-async function resolveLocalFollowersUri(ctx, actorUri, dataset) {
+export async function resolveLocalFollowersUri(ctx: PlannerContext, actorUri: unknown, dataset: unknown): Promise<string> {
   return resolveLocalActorCollectionUri(ctx, { actorUri, dataset, collection: 'followers' });
 }
 
-async function resolveLocalInboxUri(ctx, actorUri, dataset) {
+export async function resolveLocalInboxUri(ctx: PlannerContext, actorUri: unknown, dataset: unknown): Promise<string> {
   return resolveLocalActorCollectionUri(ctx, { actorUri, dataset, collection: 'inbox' });
 }
 
-async function resolveLocalOutboxUri(ctx, actorUri, dataset) {
+export async function resolveLocalOutboxUri(ctx: PlannerContext, actorUri: unknown, dataset: unknown): Promise<string> {
   return resolveLocalActorCollectionUri(ctx, { actorUri, dataset, collection: 'outbox' });
 }
 
-function localDatasetForAccount(actorUri, podProvider, account) {
+export function localDatasetForAccount(actorUri: unknown, podProvider: unknown, accountInput: unknown): string {
+  const account = accountInput as LocalAccount | null | undefined;
   if (!account) throw new Error(`Unable to resolve local ActivityPub account for ${actorUri}`);
   const dataset = podProvider ? account.username : account.username || account.dataset;
   if (typeof dataset !== 'string' || dataset.length === 0) {
@@ -154,7 +192,8 @@ function localDatasetForAccount(actorUri, podProvider, account) {
   return dataset;
 }
 
-function normalizeLocalDeliveryTarget(actorUri, dataset, target) {
+export function normalizeLocalDeliveryTarget(actorUri: string, dataset: string, targetInput: unknown): LocalDeliveryTarget {
+  const target = targetInput as JsonObject | null | undefined;
   if (
     !target ||
     typeof target !== 'object' ||
@@ -170,7 +209,7 @@ function normalizeLocalDeliveryTarget(actorUri, dataset, target) {
   return { actorUri, dataset, inboxUri: target.inboxUri };
 }
 
-async function resolveLocalDeliveryTarget(ctx, actorUri, podProvider, preResolvedAccount) {
+export async function resolveLocalDeliveryTarget(ctx: PlannerContext, actorUri: string, podProvider: unknown, preResolvedAccount?: unknown): Promise<LocalDeliveryTarget> {
   const account =
     preResolvedAccount === undefined
       ? await ctx.call('auth.account.findByWebId', { webId: actorUri })
@@ -180,14 +219,14 @@ async function resolveLocalDeliveryTarget(ctx, actorUri, podProvider, preResolve
   return { actorUri, dataset, inboxUri };
 }
 
-async function resolveLocalDeliveryTargetWithCache(
-  ctx,
-  actorUri,
-  podProvider,
-  preResolvedAccount,
-  localDeliveryTargets,
-  maxEntries = DEFAULT_LOCAL_TARGET_CACHE_MAX_ENTRIES
-) {
+export async function resolveLocalDeliveryTargetWithCache(
+  ctx: PlannerContext,
+  actorUri: string,
+  podProvider: unknown,
+  preResolvedAccount: unknown,
+  localDeliveryTargets: unknown,
+  maxEntries: unknown = DEFAULT_LOCAL_TARGET_CACHE_MAX_ENTRIES
+): Promise<LocalDeliveryTarget> {
   const account =
     preResolvedAccount === undefined
       ? await ctx.call('auth.account.findByWebId', { webId: actorUri })
@@ -213,7 +252,7 @@ async function resolveLocalDeliveryTargetWithCache(
   return target;
 }
 
-function parseRemoteDeliveryUrl(value, actorUri, label) {
+function parseRemoteDeliveryUrl(value: unknown, actorUri: string, label: string): URL {
   if (typeof value !== 'string' || value.length === 0) {
     throw new Error(`Unable to resolve remote ${label} for ${actorUri}`);
   }
@@ -224,14 +263,15 @@ function parseRemoteDeliveryUrl(value, actorUri, label) {
   return parsed;
 }
 
-function normalizeRemoteDeliveryTarget(actorUri, target) {
+export function normalizeRemoteDeliveryTarget(actorUri: string, targetInput: unknown): RemoteDeliveryTarget {
+  const target = targetInput as JsonObject | null | undefined;
   if (!target || typeof target !== 'object' || Array.isArray(target) || target.actorUri !== actorUri) {
     throw new Error(`Cached remote delivery target does not match ${actorUri}`);
   }
 
   const inbox = parseRemoteDeliveryUrl(target.inboxUrl, actorUri, 'inbox');
   const rawSharedInboxUrl = target.sharedInboxUrl;
-  let sharedInboxUrl;
+  let sharedInboxUrl: string | undefined;
   let deliveryUrl = inbox;
   if (rawSharedInboxUrl !== undefined && rawSharedInboxUrl !== null && rawSharedInboxUrl !== '') {
     const sharedInbox = parseRemoteDeliveryUrl(rawSharedInboxUrl, actorUri, 'shared inbox');
@@ -252,8 +292,9 @@ function normalizeRemoteDeliveryTarget(actorUri, target) {
   };
 }
 
-async function resolveRemoteDeliveryTarget(ctx, actorUri) {
-  const actor = await ctx.call('activitypub.actor.get', { actorUri, webId: 'system' });
+export async function resolveRemoteDeliveryTarget(ctx: PlannerContext, actorUri: string): Promise<RemoteDeliveryTarget> {
+  const actor = await ctx.call('activitypub.actor.get', { actorUri, webId: 'system' }) as
+    { inbox?: unknown; endpoints?: { sharedInbox?: unknown } } | null | undefined;
   return normalizeRemoteDeliveryTarget(actorUri, {
     actorUri,
     inboxUrl: actor && actor.inbox,
@@ -261,12 +302,12 @@ async function resolveRemoteDeliveryTarget(ctx, actorUri) {
   });
 }
 
-async function resolveRemoteDeliveryTargetWithCache(
-  ctx,
-  actorUri,
-  remoteDeliveryTargets,
-  maxEntries = DEFAULT_REMOTE_TARGET_CACHE_MAX_ENTRIES
-) {
+export async function resolveRemoteDeliveryTargetWithCache(
+  ctx: PlannerContext,
+  actorUri: string,
+  remoteDeliveryTargets: unknown,
+  maxEntries: unknown = DEFAULT_REMOTE_TARGET_CACHE_MAX_ENTRIES
+): Promise<RemoteDeliveryTarget> {
   if (!(remoteDeliveryTargets instanceof Map)) return resolveRemoteDeliveryTarget(ctx, actorUri);
 
   if (remoteDeliveryTargets.has(actorUri)) {
@@ -285,7 +326,7 @@ async function resolveRemoteDeliveryTargetWithCache(
   return target;
 }
 
-function assertConcreteRecipientUris(recipientUris, classification, actorUri) {
+export function assertConcreteRecipientUris(recipientUris: readonly unknown[], classification: string, actorUri: unknown): void {
   const followersCollection = recipientUris.find(uri => isActorFollowersAddress(uri, actorUri));
   if (followersCollection) {
     throw new Error(
@@ -294,7 +335,7 @@ function assertConcreteRecipientUris(recipientUris, classification, actorUri) {
   }
 }
 
-function assertSourceRecipientCoverage(activity, localRecipientUris, remoteRecipientUris) {
+export function assertSourceRecipientCoverage(activity: unknown, localRecipientUris: readonly unknown[], remoteRecipientUris: readonly unknown[]): void {
   if (hasSenderFollowersAudience(activity)) {
     throw new Error(
       'ActivityPub Delivery Plan cannot safely infer sender followers from the audience field; authoritative audience expansion is required before external delivery'
@@ -308,8 +349,8 @@ function assertSourceRecipientCoverage(activity, localRecipientUris, remoteRecip
   }
 }
 
-async function buildDeliveryPlanV1(
-  ctx,
+export async function buildDeliveryPlanV1(
+  ctx: PlannerContext,
   {
     activity,
     localRecipientUris = [],
@@ -319,16 +360,16 @@ async function buildDeliveryPlanV1(
     remoteDeliveryTargets,
     podProvider = true,
     concurrency = DEFAULT_TARGET_RESOLUTION_CONCURRENCY
-  }
-) {
-  const actorUri = normalizeActorUri(activity?.actor);
-  const activityId = activity?.id || activity?.['@id'];
+  }: BuildDeliveryPlanOptions
+): Promise<DeliveryPlanV1> {
+  const actorUri = normalizeActorUri((activity as JsonObject | null | undefined)?.actor);
+  const activityId = (activity as JsonObject | null | undefined)?.id || (activity as JsonObject | null | undefined)?.['@id'];
   if (!actorUri || typeof activityId !== 'string' || activityId.length === 0) {
     throw new Error('ActivityPub Delivery Plan requires concrete actorUri and activityId');
   }
 
-  const uniqueLocalUris = [...new Set(localRecipientUris.filter(value => typeof value === 'string'))];
-  const uniqueRemoteUris = [...new Set(remoteRecipientUris.filter(value => typeof value === 'string'))];
+  const uniqueLocalUris = [...new Set(localRecipientUris.filter((value): value is string => typeof value === 'string'))];
+  const uniqueRemoteUris = [...new Set(remoteRecipientUris.filter((value): value is string => typeof value === 'string'))];
   assertConcreteRecipientUris(uniqueLocalUris, 'local', actorUri);
   assertConcreteRecipientUris(uniqueRemoteUris, 'remote', actorUri);
 
@@ -340,10 +381,12 @@ async function buildDeliveryPlanV1(
   assertSourceRecipientCoverage(activity, uniqueLocalUris, uniqueRemoteUris);
 
   const taggedTargets = [
-    ...uniqueLocalUris.map(actor => ({ classification: 'local', actor })),
-    ...uniqueRemoteUris.map(actor => ({ classification: 'remote', actor }))
+    ...uniqueLocalUris.map(actor => ({ classification: 'local' as const, actor })),
+    ...uniqueRemoteUris.map(actor => ({ classification: 'remote' as const, actor }))
   ];
-  const resolvedTargets = await mapWithConcurrency(taggedTargets, concurrency, async target => ({
+  const resolvedTargets = await mapWithConcurrency(taggedTargets, concurrency, async (target): Promise<{
+    classification: 'local' | 'remote'; value: LocalDeliveryTarget | RemoteDeliveryTarget;
+  }> => ({
     classification: target.classification,
     value:
       target.classification === 'local'
@@ -360,14 +403,14 @@ async function buildDeliveryPlanV1(
   }));
   const localRecipients = resolvedTargets
     .filter(target => target.classification === 'local')
-    .map(target => target.value);
+    .map(target => target.value as LocalDeliveryTarget);
   const remoteRecipients = resolvedTargets
     .filter(target => target.classification === 'remote')
-    .map(target => target.value);
+    .map(target => target.value as RemoteDeliveryTarget);
 
   const visibility = determineVisibility(activity);
   const deliveryActivity = sanitizeDeliveryActivity(activity);
-  const plan = {
+  const plan: DeliveryPlanV1 = {
     schema: DELIVERY_PLAN_SCHEMA,
     intentId: createDeliveryIntentId({
       activityId,
@@ -376,8 +419,8 @@ async function buildDeliveryPlanV1(
       remoteRecipientUris: uniqueRemoteUris
     }),
     activityId,
-    actorUri,
-    activity: deliveryActivity,
+    actorUri: actorUri as string,
+    activity: deliveryActivity as JsonObject,
     localRecipients,
     remoteRecipients,
     meta: {
@@ -392,29 +435,3 @@ async function buildDeliveryPlanV1(
 
   return plan;
 }
-
-module.exports = {
-  DEFAULT_LOCAL_TARGET_CACHE_MAX_ENTRIES,
-  DEFAULT_REMOTE_TARGET_CACHE_MAX_ENTRIES,
-  DEFAULT_TARGET_RESOLUTION_CONCURRENCY,
-  addressValues,
-  assertConcreteRecipientUris,
-  assertSourceRecipientCoverage,
-  buildDeliveryPlanV1,
-  createDeliveryIntentId,
-  determineVisibility,
-  isFollowersCollectionUri,
-  localDatasetForAccount,
-  mapWithConcurrency,
-  normalizeActorUri,
-  normalizeLocalDeliveryTarget,
-  normalizeRemoteDeliveryTarget,
-  resolveLocalActorCollectionUri,
-  resolveLocalDeliveryTarget,
-  resolveLocalDeliveryTargetWithCache,
-  resolveLocalFollowersUri,
-  resolveLocalInboxUri,
-  resolveLocalOutboxUri,
-  resolveRemoteDeliveryTarget,
-  resolveRemoteDeliveryTargetWithCache
-};

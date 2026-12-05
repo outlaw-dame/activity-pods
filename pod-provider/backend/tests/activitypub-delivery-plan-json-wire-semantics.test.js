@@ -3,8 +3,8 @@
 const {
   sanitizeDeliveryActivity,
   validateDeliveryPlanV1
-} = require('../utils/activitypub-delivery-plan');
-const { buildDeliveryPlanV1 } = require('../utils/activitypub-delivery-planner');
+} = require('../utils/activitypub-delivery-plan.mts');
+const { buildDeliveryPlanV1 } = require('../utils/activitypub-delivery-planner.mts');
 
 const ACTOR = 'https://pods.example/alice';
 const REMOTE = 'https://remote.example/users/bob';

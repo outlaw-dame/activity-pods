@@ -18,7 +18,7 @@ import {createDisposableNativeSaiReader,createDisposableNativeSaiPgAttestor,
   verifyNativeSaiEvidence} from './native-sai-pg-consent-attestor.mjs';
 
 const require=createRequire(import.meta.url);
-const {createCanonicalAtprotoPgAuthority}=require('../../utils/atproto-canonical-pg-authority.js');
+const {createCanonicalAtprotoPgAuthority}=require('../../utils/atproto-canonical-pg-authority.mts');
 const ORIGIN='http://127.0.0.1:3041';
 const DSN='postgres://paper_probe:probe_local_only@127.0.0.1:5548/atproto_signed_repo_proof_test';
 const stage=process.argv[2];

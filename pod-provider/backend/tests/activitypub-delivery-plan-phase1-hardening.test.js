@@ -4,12 +4,12 @@ const fixture = require('../contracts/ap.delivery-plan.v1.fixture.json');
 const {
   canonicalize,
   validateDeliveryPlanV1
-} = require('../utils/activitypub-delivery-plan');
+} = require('../utils/activitypub-delivery-plan.mts');
 const {
   buildDeliveryPlanV1,
   determineVisibility,
   resolveRemoteDeliveryTarget
-} = require('../utils/activitypub-delivery-planner');
+} = require('../utils/activitypub-delivery-planner.mts');
 
 function clone(value) {
   return JSON.parse(JSON.stringify(value));

@@ -1,5 +1,3 @@
-'use strict';
-
 /**
  * Release-disabled, provider-authorized and bounded revision delta snapshot.
  *
@@ -7,15 +5,36 @@
  * SAME TDB2 settings query snapshot, using only the indexed Group subject.
  * This is not an HTTP API, Group authority, or executable delivery plan.
  */
-const rdf = require('./collective-membership-rdf');
-const MAX_DELTA = rdf.MAX_INDEX_DELTA;
-const NS = 'http://activitypods.org/ns/core#';
-function fail(code) { throw new TypeError(code); }
-function value(row, name) {
-  const v = row?.[name];
-  return typeof v === 'string' ? v : v?.value;
+import * as rdf from './collective-membership-rdf.mts';
+import type { GroupScope } from './collective-membership-rdf.mts';
+
+export interface DeltaSnapshotScope {
+  groupId: unknown;
+  owner: unknown;
+  maxDelta?: unknown;
 }
-function exactEpoch(valueString) {
+export interface DeltaChange {
+  readonly actorUri: string;
+  readonly kind: 'upsert' | 'remove';
+  readonly role?: string;
+}
+export interface DeltaSnapshot {
+  readonly groupId: string;
+  readonly baseRevision: number;
+  readonly membershipRevision: number;
+  readonly deltaCount: number;
+  readonly changes: readonly DeltaChange[];
+}
+type Row = Record<string, unknown> | null | undefined;
+
+export const MAX_DELTA = rdf.MAX_INDEX_DELTA;
+const NS = 'http://activitypods.org/ns/core#';
+function fail(code: string): never { throw new TypeError(code); }
+function value(row: unknown, name: string): unknown {
+  const v = (row as Row)?.[name];
+  return typeof v === 'string' ? v : (v as { value?: unknown } | null | undefined)?.value;
+}
+function exactEpoch(valueString: unknown): number {
   if (typeof valueString !== 'string' || !/^[0-9]+$/u.test(valueString)) {
     fail('INDEX_DELTA_INVALID_REVISION');
   }
@@ -23,7 +42,7 @@ function exactEpoch(valueString) {
   if (!Number.isSafeInteger(n) || n < 0) fail('INDEX_DELTA_INVALID_REVISION');
   return n;
 }
-function readDeltaSnapshotQuery({ groupId, owner, app }) {
+export function readDeltaSnapshotQuery({ groupId, owner, app }: GroupScope): string {
   const g = rdf.groupSubject(groupId);
   const base = rdf.readEpochQuery({ groupId, owner, app });
   const replaced = base.replace('SELECT ?epoch WHERE {',
@@ -46,26 +65,26 @@ function readDeltaSnapshotQuery({ groupId, owner, app }) {
     .replace('PREFIX apods: <' + NS + '>',
       'PREFIX apods: <' + NS + '> PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>');
 }
-function decodeDeltaSnapshot(rows, { groupId, owner, maxDelta = MAX_DELTA }) {
+export function decodeDeltaSnapshot(rows: unknown, { groupId, owner, maxDelta = MAX_DELTA }: DeltaSnapshotScope): DeltaSnapshot {
   rdf.validateId(groupId);
   const ownerUri = rdf.validateActor(owner);
-  if (!Number.isSafeInteger(maxDelta) || maxDelta < 0 || maxDelta > MAX_DELTA ||
-      !Array.isArray(rows) || rows.length < 1 || rows.length > maxDelta + 1) {
+  if (!Number.isSafeInteger(maxDelta) || (maxDelta as number) < 0 || (maxDelta as number) > MAX_DELTA ||
+      !Array.isArray(rows) || rows.length < 1 || rows.length > (maxDelta as number) + 1) {
     fail('INDEX_DELTA_UNVERIFIED');
   }
   const first = rows[0];
   const epoch = exactEpoch(value(first, 'epoch'));
   const baseEpoch = exactEpoch(value(first, 'baseEpoch'));
   const count = exactEpoch(value(first, 'deltaCount'));
-  if (epoch < 1 || baseEpoch < 1 || baseEpoch > epoch || count > maxDelta ||
+  if (epoch < 1 || baseEpoch < 1 || baseEpoch > epoch || count > (maxDelta as number) ||
       rows.some(row => value(row, 'epoch') !== String(epoch) ||
         value(row, 'baseEpoch') !== String(baseEpoch) ||
         value(row, 'deltaCount') !== String(count))) {
     fail('INDEX_DELTA_UNVERIFIED');
   }
-  const changes = [];
-  const seenActors = new Set();
-  const seenSubjects = new Set();
+  const changes: DeltaChange[] = [];
+  const seenActors = new Set<string>();
+  const seenSubjects = new Set<string>();
   for (const row of rows) {
     const subject = value(row, 'member');
     if (subject === undefined) {
@@ -77,8 +96,8 @@ function decodeDeltaSnapshot(rows, { groupId, owner, maxDelta = MAX_DELTA }) {
     const status = value(row, 'status');
     if (typeof subject !== 'string' ||
         !subject.startsWith('urn:apods:collective-member:') ||
-        uri === ownerUri || !rdf.ROLES.has(role) ||
-        !rdf.STATUSES.has(status) ||
+        uri === ownerUri || !rdf.ROLES.has(role as string) ||
+        !rdf.STATUSES.has(status as string) ||
         seenActors.has(uri) || seenSubjects.has(subject) ||
         subject !== rdf.memberSubject(groupId, uri).slice(1, -1)) {
       fail('INDEX_DELTA_CORRUPT');
@@ -86,17 +105,14 @@ function decodeDeltaSnapshot(rows, { groupId, owner, maxDelta = MAX_DELTA }) {
     seenActors.add(uri);
     seenSubjects.add(subject);
     changes.push(status === 'active'
-      ? { actorUri: uri, kind: 'upsert', role }
+      ? { actorUri: uri, kind: 'upsert', role: role as string }
       : { actorUri: uri, kind: 'remove' });
   }
   if (changes.length !== count) fail('INDEX_DELTA_INCOMPLETE');
   changes.sort((a, b) => a.actorUri < b.actorUri ? -1 : 1);
   return Object.freeze({
-    groupId, baseRevision: baseEpoch, membershipRevision: epoch,
+    groupId: groupId as string, baseRevision: baseEpoch, membershipRevision: epoch,
     deltaCount: count,
     changes: Object.freeze(changes.map(change => Object.freeze(change)))
   });
 }
-module.exports = Object.freeze({
-  MAX_DELTA, readDeltaSnapshotQuery, decodeDeltaSnapshot
-});

@@ -1,7 +1,7 @@
 'use strict';
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { planGroupFanout } = require('../utils/collective-fanout-plan');
+const { planGroupFanout } = require('../utils/collective-fanout-plan.mts');
 
 const groupActorUri = 'https://paper.example/groups/cg_0123456789abcdef0123456789abcdef';
 function local(i) {

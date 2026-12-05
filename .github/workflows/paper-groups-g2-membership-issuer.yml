@@ -49,7 +49,8 @@ jobs:
       - name: Execute issuer, authority, and existing G1 provider gateway unit regression
         run: |
           set -euo pipefail
-          NODE_ENV=test npm exec --yes --package=jest@29.7.0 -- jest \
+          NODE_ENV=test npm exec --yes --package=jest@29.7.0 --package=esbuild@0.25.4 \
+            --package=esbuild-jest@0.5.0 -- jest \
             --runInBand --testEnvironment=node \
             --runTestsByPath \
             pod-provider/backend/tests/collective-membership-issuer.test.js \

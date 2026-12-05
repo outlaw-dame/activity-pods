@@ -14,7 +14,7 @@ const crypto = require('node:crypto');
 const { MoleculerError } = require('moleculer').Errors;
 const { CONSENT_BRIDGE_RELEASED } = require('./utils/collective-release-gate');
 const { parseApprovedApps, assertLiveCollectiveConsent } = require('./utils/collective-access-policy');
-const rdf = require('../utils/collective-membership-rdf');
+const rdf = require('../utils/collective-membership-rdf.mts');
 const membershipGrant = require('./utils/collective-membership-grant');
 
 const PURPOSE = membershipGrant.PURPOSE;

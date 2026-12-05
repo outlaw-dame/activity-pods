@@ -7,7 +7,7 @@ const service = require('../services/activitypub-delivery-reconciler.service');
 const {
   buildDeliveryPlanV1,
   resolveLocalDeliveryTargetWithCache
-} = require('../utils/activitypub-delivery-planner');
+} = require('../utils/activitypub-delivery-planner.mts');
 
 const SENDER = 'https://pods.example/alice';
 const LOCAL_RECIPIENT = 'https://pods.example/bob';

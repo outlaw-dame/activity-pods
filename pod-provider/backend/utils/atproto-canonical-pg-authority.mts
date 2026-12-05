@@ -1,49 +1,95 @@
-'use strict';
-
 /**
  * Provider-managed canonical identity and consent authority. Never trust
  * mutable Pod RDF to decide whether a repository grant remains active.
  * The supplied pool must connect with a PG reader+revoker LOGIN distinct
  * from the general Fuseki, LDP and migration-owner credentials.
  */
-const { safeIri, safeEpoch } = require('../candidates/atproto-signed-repo-proof/pod-consent-fence.cjs');
+import { createRequire } from 'node:module';
+import { safeIri, safeEpoch } from '../candidates/atproto-signed-repo-proof/pod-consent-fence.cjs';
+
+/** The part of a pg Pool (or client) the authority uses. */
+export interface PgQueryable {
+  query(text: string, values?: unknown[]): Promise<PgResult>;
+}
+export interface PgPool extends PgQueryable {
+  end(): Promise<void>;
+}
+export interface PgResult {
+  rowCount: number | null;
+  rows: Record<string, unknown>[];
+}
+export interface AtprotoIdentity {
+  readonly owner: string;
+  readonly did: string;
+  readonly state: 'active' | 'blocked';
+  readonly revision: string;
+}
+export interface AtprotoConsent {
+  readonly owner: string;
+  readonly app: string;
+  readonly grantUri: string;
+  readonly state: 'pending' | 'active' | 'blocked';
+  readonly revision: string;
+  readonly did: string;
+}
+export interface AtprotoRevocation {
+  readonly state: 'blocked';
+  readonly revision: string;
+}
+export interface CanonicalAtprotoPgAuthority {
+  getIdentity(input: { owner: unknown }): Promise<AtprotoIdentity | null>;
+  getConsent(input: { owner: unknown; app: unknown }): Promise<AtprotoConsent | null>;
+  verifyActiveGrant(input: {
+    owner: unknown; app: unknown; grantUri: unknown; did: unknown; consentRevision: unknown;
+  }): Promise<true>;
+  revoke(input: {
+    owner: unknown; app: unknown; grantUri: unknown; expectedRevision: unknown;
+  }): Promise<AtprotoRevocation>;
+}
+interface PgModule {
+  Pool: new (config: Record<string, unknown>) => PgPool;
+}
+
+// pg is loaded with require, on first use, as it was before this module was converted.
+const require = createRequire(import.meta.url);
 const SCHEMA = 'paper_atproto_authority';
 const MAX_EPOCH = 9223372036854775807n;
-function refused(code) {
-  const error=new Error('Protected ATProto authority unavailable');
-  error.code=code;
-  throw error;
+function refused(code: string): never {
+  throw Object.assign(new Error('Protected ATProto authority unavailable'), { code });
 }
-function canonicalHttps(value) {
+function canonicalHttps(value: unknown): string {
   try {
     safeIri(value,{httpsOnly:true});
-    const u = new URL(value);
+    const u = new URL(value as string);
     if (u.search || u.hash || u.username || u.password || u.href !== value) throw Error();
     return value;
   } catch { refused('ATPROTO_PG_AUTHORITY_INPUT'); }
 }
-function revision(value) {
+function revision(value: unknown): string {
   try { safeEpoch(String(value)); }
   catch { refused('ATPROTO_PG_AUTHORITY_EPOCH'); }
   return String(value);
 }
-function createCanonicalAtprotoPgAuthority({pool}={}) {
-  if(!pool?.query) refused('ATPROTO_PG_AUTHORITY_POOL');
-  return Object.freeze({
+export function createCanonicalAtprotoPgAuthority(
+  {pool: poolInput}: {pool?: unknown}={}): Readonly<CanonicalAtprotoPgAuthority> {
+  if(!(poolInput as Partial<PgQueryable> | null | undefined)?.query) refused('ATPROTO_PG_AUTHORITY_POOL');
+  const pool = poolInput as PgQueryable;
+  return Object.freeze<CanonicalAtprotoPgAuthority>({
     async getIdentity({owner}) {
       canonicalHttps(owner);
       const r=await pool.query(
         'SELECT owner_webid,did,state,managed,revision::text AS revision '+
         'FROM '+SCHEMA+'.identities WHERE owner_webid=$1 LIMIT 2',[owner]);
       if(r.rowCount===0)return null;
-      if(r.rowCount!==1 || r.rows[0].owner_webid!==owner ||
-        r.rows[0].managed!==true || !['active','blocked'].includes(r.rows[0].state)) {
+      if(r.rowCount!==1 || r.rows[0]!.owner_webid!==owner ||
+        r.rows[0]!.managed!==true || !['active','blocked'].includes(r.rows[0]!.state as string)) {
         refused('ATPROTO_PG_AUTHORITY_AMBIGUOUS');
       }
-      revision(r.rows[0].revision);
+      revision(r.rows[0]!.revision);
+      const row = r.rows[0]!;
       return Object.freeze({
-        owner:r.rows[0].owner_webid,did:r.rows[0].did,
-        state:r.rows[0].state,revision:r.rows[0].revision
+        owner:row.owner_webid as string,did:row.did as string,
+        state:row.state as AtprotoIdentity['state'],revision:row.revision as string
       });
     },
     async getConsent({owner,app}) {
@@ -55,16 +101,17 @@ function createCanonicalAtprotoPgAuthority({pool}={}) {
         'ON i.owner_webid=c.owner_webid '+
         'WHERE c.owner_webid=$1 AND c.app_uri=$2 LIMIT 2',[owner,app]);
       if(r.rowCount===0)return null;
-      if(r.rowCount!==1 || r.rows[0].owner_webid!==owner ||
-        r.rows[0].app_uri!==app || r.rows[0].identity_state!=='active' ||
-        !['pending','active','blocked'].includes(r.rows[0].state)) {
+      if(r.rowCount!==1 || r.rows[0]!.owner_webid!==owner ||
+        r.rows[0]!.app_uri!==app || r.rows[0]!.identity_state!=='active' ||
+        !['pending','active','blocked'].includes(r.rows[0]!.state as string)) {
         refused('ATPROTO_PG_AUTHORITY_AMBIGUOUS');
       }
-      canonicalHttps(r.rows[0].grant_uri);revision(r.rows[0].revision);
+      canonicalHttps(r.rows[0]!.grant_uri);revision(r.rows[0]!.revision);
+      const row = r.rows[0]!;
       return Object.freeze({
-        owner,app,grantUri:r.rows[0].grant_uri,
-        state:r.rows[0].state,revision:r.rows[0].revision,
-        did:r.rows[0].did
+        owner:owner as string,app:app as string,grantUri:row.grant_uri as string,
+        state:row.state as AtprotoConsent['state'],revision:row.revision as string,
+        did:row.did as string
       });
     },
     async verifyActiveGrant({owner,app,grantUri,did,consentRevision}) {
@@ -99,11 +146,11 @@ function createCanonicalAtprotoPgAuthority({pool}={}) {
         'SELECT new_revision::text AS revision,new_state AS state FROM '+
         SCHEMA+'.block_consent($1::text,$2::text,$3::text,$4::bigint)',
         [owner,app,grantUri,before]);
-      if(r.rowCount!==1 || r.rows[0].state!=='blocked' ||
-        BigInt(r.rows[0].revision)!==BigInt(before)+1n) {
+      if(r.rowCount!==1 || r.rows[0]!.state!=='blocked' ||
+        BigInt(r.rows[0]!.revision as string)!==BigInt(before)+1n) {
         refused('ATPROTO_PG_AUTHORITY_STALE');
       }
-      return Object.freeze({state:'blocked',revision:r.rows[0].revision});
+      return Object.freeze({state:'blocked',revision:r.rows[0]!.revision as string});
     }
   });
 }
@@ -114,9 +161,10 @@ function createCanonicalAtprotoPgAuthority({pool}={}) {
  * administrator or migration-importer login is rejected before any SAI
  * operation is permitted.
  */
-async function assertRestrictedPgAuthorityLogin(pool) {
-  if (!pool?.query) refused('ATPROTO_PG_AUTHORITY_POOL');
-  let result;
+export async function assertRestrictedPgAuthorityLogin(poolInput: unknown): Promise<true> {
+  if (!(poolInput as Partial<PgQueryable> | null | undefined)?.query) refused('ATPROTO_PG_AUTHORITY_POOL');
+  const pool = poolInput as PgQueryable;
+  let result: PgResult;
   try {
     result = await pool.query(
     'SELECT r.rolsuper,r.rolcreatedb,r.rolcreaterole,r.rolreplication,' +
@@ -152,7 +200,7 @@ async function assertRestrictedPgAuthorityLogin(pool) {
     // Treat that as a privilege refusal, not a raw database exception.
     refused('ATPROTO_PG_AUTHORITY_PRIVILEGES_UNSAFE');
   }
-  const row = result.rows?.[0];
+  const row = (result.rows as PgResult['rows'] | undefined)?.[0];
   const blocked = ['rolsuper','rolcreatedb','rolcreaterole','rolreplication',
     'rolbypassrls','schema_create','importer_member','owner_member',
     'identity_insert','identity_update',
@@ -171,10 +219,10 @@ async function assertRestrictedPgAuthorityLogin(pool) {
 // One bounded pool per provider process, not per Pod or service call.
 // This is NOT a public Moleculer action. Owner authentication is enforced
 // by beforeSaiMutation before calling into this private adapter.
-let singleton;
-let initializing = null;
+let singleton: { pool: PgPool; authority: Readonly<CanonicalAtprotoPgAuthority> } | null | undefined;
+let initializing: Promise<Readonly<CanonicalAtprotoPgAuthority>> | null = null;
 let closing = false;
-async function getProviderAtprotoPgAuthority() {
+export async function getProviderAtprotoPgAuthority(): Promise<Readonly<CanonicalAtprotoPgAuthority>> {
   if (process.env.APODS_ATPROTO_CANONICAL_PG_AUTHORITY_ENABLED !== 'true') {
     refused('ATPROTO_PG_AUTHORITY_NOT_ENABLED');
   }
@@ -192,7 +240,7 @@ async function getProviderAtprotoPgAuthority() {
       // Only exact disposable loopback PG18 is permitted in unreleased
       // mode. Production connection TLS and certificate pins require a
       // separate reviewed release before accepting an external DB host.
-      let uri;
+      let uri: URL;
       try { uri = new URL(dsn); }
       catch { refused('ATPROTO_PG_AUTHORITY_DSN_UNTRUSTED'); }
       if (!['postgres:','postgresql:'].includes(uri.protocol) ||
@@ -201,7 +249,7 @@ async function getProviderAtprotoPgAuthority() {
           !uri.username || !uri.password || uri.hash) {
         refused('ATPROTO_PG_AUTHORITY_DSN_UNTRUSTED');
       }
-      const { Pool } = require('pg');
+      const { Pool } = require('pg') as PgModule;
       const pool = new Pool({
         connectionString: dsn, max: 2,
         connectionTimeoutMillis: 3000, idleTimeoutMillis: 10000,
@@ -213,19 +261,19 @@ async function getProviderAtprotoPgAuthority() {
         singleton = { pool, authority };
         return authority;
       } catch {
-        await pool.end().catch(() => {});
+        await pool.end().catch(() => undefined);
         refused('ATPROTO_PG_AUTHORITY_UNAVAILABLE');
       }
     })().finally(() => { initializing = null; });
   }
   return initializing;
 }
-async function closeProviderAtprotoPgAuthority() {
+export async function closeProviderAtprotoPgAuthority(): Promise<void> {
   if (closing) return;
   closing = true;
   try {
     const pending = initializing;
-    if (pending) await pending.catch(() => {});
+    if (pending) await pending.catch(() => undefined);
     const current = singleton;
     singleton = null;
     if (current) await current.pool.end();
@@ -233,8 +281,3 @@ async function closeProviderAtprotoPgAuthority() {
     closing = false;
   }
 }
-module.exports={
-  createCanonicalAtprotoPgAuthority,
-  assertRestrictedPgAuthorityLogin,
-  getProviderAtprotoPgAuthority,closeProviderAtprotoPgAuthority
-};

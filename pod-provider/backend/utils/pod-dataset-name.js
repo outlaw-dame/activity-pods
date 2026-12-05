@@ -4,7 +4,7 @@
 // src/datasets.rs is_valid_name) takes 1 to 128 ASCII letters, digits, `_`, `-` and `.`, not starting with `.`;
 // Fuseki takes all of those. SemApps 1.3.6 usernames may also hold `+` and start with `.`, which Oxigraph refuses,
 // so a Pod with such a name could not move to Oxigraph. Signup already keeps user-chosen names to
-// [a-z0-9._-] without leading punctuation (utils/username-checker.js); this check covers every path that creates
+// [a-z0-9._-] without leading punctuation (utils/username-checker.mts); this check covers every path that creates
 // a Pod dataset.
 
 const MAX_LENGTH = 128;

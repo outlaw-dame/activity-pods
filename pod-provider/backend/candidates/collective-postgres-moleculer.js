@@ -14,7 +14,7 @@
  * prototype; production migration must remove the duplicate prototype.
  */
 const { MoleculerError } = require('moleculer').Errors;
-const rdf = require('../utils/collective-membership-rdf');
+const rdf = require('../utils/collective-membership-rdf.mts');
 
 const SCHEMA = 'paper_groups_candidate';
 const LIMIT = 100;

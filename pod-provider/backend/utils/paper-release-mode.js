@@ -190,29 +190,26 @@ function verifyHostedStagingAuthorization(text, {
   }
 }
 
-let cached;
 let testTrustedKeys;
 
 /**
  * Returns the verified hosted-staging authorization, or null when the
- * deployment is not in hosted-staging mode. The file is verified once per
- * process; expiry is re-checked on every call so signup closes the moment the
- * authorization lapses. A deployment that asks for hosted-staging but fails
- * verification throws, so startup fails instead of silently running closed.
+ * deployment is not in hosted-staging mode. Removal/replacement of the signed
+ * owner-only file must revoke staging admission immediately; never cache a
+ * previously valid authorization across requests.
+ *
+ * Re-check signature, deployment binding, and expiry on each admission.
+ * The bounded local file read and Ed25519 check only run on this opt-in
+ * staging path; invalid/missing files fail closed.
  */
 function hostedStagingAuthorization({ env = process.env, now = () => Date.now() } = {}) {
   if (env.PAPER_RELEASE_MODE === undefined) return null;
   if (env.PAPER_RELEASE_MODE !== 'hosted-staging') refuse();
-  if (!cached) {
-    const text = readAuthorizationFile(env.PAPER_STAGING_AUTHORIZATION_FILE);
-    cached = verifyHostedStagingAuthorization(text, {
-      env, now, trustedKeys: testTrustedKeys || TRUSTED_STAGING_AUTHORIZATION_KEYS
-    });
-  }
-  if (Math.floor(now() / 1000) >= cached.expiresAt) refuse();
-  return cached;
+  const text = readAuthorizationFile(env.PAPER_STAGING_AUTHORIZATION_FILE);
+  return verifyHostedStagingAuthorization(text, {
+    env, now, trustedKeys: testTrustedKeys || TRUSTED_STAGING_AUTHORIZATION_KEYS
+  });
 }
-
 /** True only for a verified, unexpired hosted-staging deployment. Never throws. */
 function isHostedStaging(options) {
   try { return hostedStagingAuthorization(options) !== null; } catch { return false; }
@@ -236,11 +233,10 @@ module.exports = {
   isHostedStaging,
   releaseMode,
   stagingKeyFingerprint,
-  // Test-only: clears the cached verification and optionally trusts a
+  // Test-only: optionally trusts a
   // throwaway key generated inside the test process. Code running in the same
   // process is already trusted; nothing outside the process can reach this.
   _resetForTests({ trustedKeys } = {}) {
-    cached = undefined;
     testTrustedKeys = trustedKeys ? Object.freeze([...trustedKeys]) : undefined;
   }
 };

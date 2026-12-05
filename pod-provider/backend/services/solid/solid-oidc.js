@@ -7,7 +7,7 @@ const RedisAdapter = require('../../config/oidc-adapter');
 const baseConfig = require('../../config/oidc');
 const fetch = require('node-fetch');
 const CONFIG = require('../../config/config');
-const { verifySolidDpop } = require('../../utils/solid-dpop-verifier');
+const { verifySolidDpop } = require('../../utils/solid-dpop-verifier.mts');
 const { allowedOrigin } = require('../../config/oidc-cors-policy');
 
 const { paperAppAccess, installPaperOidcAdmission } = require('../../candidates/local-paper-app-access');

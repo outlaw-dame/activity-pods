@@ -1,17 +1,30 @@
-'use strict';
+import { isDeepStrictEqual } from 'node:util';
 
-const { isDeepStrictEqual } = require('node:util');
 const MAX_OPERATION_BYTES = 16384;
 const DID = /^did:plc:[a-z2-7]{24}$/u;
 
-async function cancel(response) {
+export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
+
+export interface PlcGenesisSubmission {
+  directory: string;
+  did: unknown;
+  signedOp: unknown;
+  timeoutMs: number;
+  fetchImpl?: FetchLike;
+}
+
+export type PlcSubmissionResult =
+  | { kind: 'confirmed' }
+  | { kind: 'failed' | 'retry'; error: string };
+
+async function cancel(response: Response | null | undefined): Promise<void> {
   try { await response?.body?.cancel(); } catch { /* Already consumed or disconnected. */ }
 }
 
-async function readOperation(response) {
+async function readOperation(response: Response): Promise<unknown> {
   const reader = response.body?.getReader();
   if (!reader) throw new Error('PLC_OPERATION_BODY_MISSING');
-  const chunks = [];
+  const chunks: Buffer[] = [];
   let size = 0;
   try {
     for (;;) {
@@ -23,15 +36,18 @@ async function readOperation(response) {
     }
     return JSON.parse(Buffer.concat(chunks, size).toString('utf8'));
   } finally {
-    await reader.cancel().catch(() => {});
+    await reader.cancel().catch(() => { /* Already released or disconnected. */ });
     reader.releaseLock();
   }
 }
 
 /** One bounded attempt. The durable submitter owns scheduling and retry limits. */
-async function submitPlcGenesis({ directory, did, signedOp, timeoutMs, fetchImpl = globalThis.fetch }) {
-  if (!DID.test(did || '') || signedOp?.type !== 'plc_operation' || signedOp.prev !== null ||
-      typeof signedOp.sig !== 'string' || signedOp.sig.length === 0) {
+export async function submitPlcGenesis(
+  { directory, did, signedOp, timeoutMs, fetchImpl = globalThis.fetch }: PlcGenesisSubmission
+): Promise<PlcSubmissionResult> {
+  const op = signedOp as { type?: unknown; prev?: unknown; sig?: unknown } | null | undefined;
+  if (!DID.test((did || '') as string) || op?.type !== 'plc_operation' || op.prev !== null ||
+      typeof op.sig !== 'string' || op.sig.length === 0) {
     return { kind: 'failed', error: 'PLC_GENESIS_INVALID' };
   }
   const raw = JSON.stringify(signedOp);
@@ -39,7 +55,7 @@ async function submitPlcGenesis({ directory, did, signedOp, timeoutMs, fetchImpl
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   timer.unref?.();
-  const url = `${directory}/${did}`;
+  const url = `${directory}/${did as string}`;
   try {
     const response = await fetchImpl(url, {
       method: 'POST', redirect: 'error', signal: controller.signal,
@@ -76,5 +92,3 @@ async function submitPlcGenesis({ directory, did, signedOp, timeoutMs, fetchImpl
     clearTimeout(timer);
   }
 }
-
-module.exports = { submitPlcGenesis };

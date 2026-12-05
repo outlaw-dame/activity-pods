@@ -74,8 +74,8 @@ test('raw signup input cannot hide an existing identity behind protocol override
         throw Error('Coordinator must not execute in normalization-only test');
       } };
     }
-    if (name === '../utils/unified-identity-policy') {
-      return require('../utils/unified-identity-policy');
+    if (name === '../utils/unified-identity-policy.mts') {
+      return require('../utils/unified-identity-policy.mts');
     }
     throw Error('Unexpected API dependency ' + name);
   }, moduleMock);

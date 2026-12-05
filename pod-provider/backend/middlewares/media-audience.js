@@ -51,7 +51,7 @@ const {
   signFileCapability,
   splitCapability,
   withCapability
-} = require('../utils/media-signing');
+} = require('../utils/media-signing.mts');
 
 const PUBLIC_AUDIENCE = new Set(['https://www.w3.org/ns/activitystreams#Public', 'as:Public', 'Public']);
 const OBJECT_BEARING_TYPES = new Set(['Create', 'Update']);

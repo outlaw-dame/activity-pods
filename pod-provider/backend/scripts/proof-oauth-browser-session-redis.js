@@ -5,7 +5,7 @@ const crypto = require('node:crypto');
 const registrySchema = require('../services/oauth/oauth-session-registry.service');
 const consentSchema = require('../services/oauth/oauth-consent.service');
 const challengeSchema = require('../services/oauth/oauth-consent-challenge.service');
-const { consentKey } = require('../utils/oauth-refresh-atomic-policy');
+const { consentKey } = require('../utils/oauth-refresh-atomic-policy.mts');
 const apiSchema = require('../services/oauth/oauth-api.service');
 
 if (process.env.NODE_ENV !== 'test' ||

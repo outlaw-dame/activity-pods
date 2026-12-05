@@ -1,26 +1,38 @@
-'use strict';
-
 /**
  * Canonical NEW-account provisioning policy for Paper/ActivityPods.
  * A profile may expose optional protocols, but a created account may NOT
  * silently omit any of these three mandatory identity components.
  */
-const IDENTITY_PROTOCOLS = Object.freeze({
+export const IDENTITY_PROTOCOLS = Object.freeze({
   solid: true,
   activitypub: true,
   atproto: true
 });
-function hasExplicitDisable(input) {
+
+export interface UnifiedIdentityProtocols {
+  solid: true;
+  activitypub: true;
+  atproto: true;
+  didMethod: 'plc';
+}
+
+// Untrusted request bodies are read field by field; nothing is assumed about
+// their shape until it has been checked.
+type LooseRecord = Readonly<Record<string, unknown>>;
+
+const field = (value: unknown, key: string): unknown => (value as LooseRecord | null | undefined)?.[key];
+
+function hasExplicitDisable(input: unknown): boolean {
   // The internal service may be called directly, bypassing the HTTP adapter's
   // normalization. Enforce the same opt-out restriction on either shape.
   return ['solid', 'activitypub', 'atproto'].some(kind =>
-    input?.[kind] === false ||
-    input?.[kind]?.enabled === false ||
-    input?.protocols?.[kind] === false ||
-    input?.protocols?.[kind]?.enabled === false
+    field(input, kind) === false ||
+    field(field(input, kind), 'enabled') === false ||
+    field(field(input, 'protocols'), kind) === false ||
+    field(field(field(input, 'protocols'), kind), 'enabled') === false
   );
 }
-function isCanonicalHttpsWebId(value) {
+export function isCanonicalHttpsWebId(value: unknown): value is string {
   if (typeof value !== 'string') return false;
   try {
     const uri = new URL(value);
@@ -48,47 +60,50 @@ const EXISTING_IDENTITY_FIELDS = Object.freeze([
   'importDid', 'migration', 'migrate', 'import',
   'linkExisting', 'fromAccountId', 'fromDid'
 ]);
-function requestsExistingIdentity(input) {
+function requestsExistingIdentity(input: unknown): boolean {
   if (!input || typeof input !== 'object') return false;
   const scopes = [
     input,
-    input.atproto,
-    input.protocols?.atproto,
-    input.activitypub,
-    input.protocols?.activitypub,
-    input.solid,
-    input.protocols?.solid
+    field(input, 'atproto'),
+    field(field(input, 'protocols'), 'atproto'),
+    field(input, 'activitypub'),
+    field(field(input, 'protocols'), 'activitypub'),
+    field(input, 'solid'),
+    field(field(input, 'protocols'), 'solid')
   ];
   return scopes.some(value => value && typeof value === 'object' &&
     (EXISTING_IDENTITY_FIELDS.some(key => Object.prototype.hasOwnProperty.call(value, key)) ||
-     value.force === true || value.recover === true || value.repair === true));
+     field(value, 'force') === true || field(value, 'recover') === true || field(value, 'repair') === true));
 }
-function assertUnifiedRequest(input) {
+export function assertUnifiedRequest(input: unknown): UnifiedIdentityProtocols {
   if (requestsExistingIdentity(input)) {
-    const error = new Error('UNIFIED_ACCOUNT_NEW_ONLY: use a separate consented migration/linking flow for existing identities');
-    error.code = 'UNIFIED_ACCOUNT_NEW_ONLY';
-    throw error;
+    throw Object.assign(
+      new Error('UNIFIED_ACCOUNT_NEW_ONLY: use a separate consented migration/linking flow for existing identities'),
+      { code: 'UNIFIED_ACCOUNT_NEW_ONLY' }
+    );
   }
   if (!input || typeof input !== 'object' || Array.isArray(input) || hasExplicitDisable(input) ||
-      input?.atproto?.didMethod && !['plc','did:plc'].includes(input.atproto.didMethod)) {
-    const error = new Error('UNIFIED_IDENTITY_REQUIRED: WebID, ActivityPub and did:plc are mandatory');
-    error.code = 'UNIFIED_IDENTITY_REQUIRED';
-    throw error;
+      field(field(input, 'atproto'), 'didMethod') &&
+      !['plc','did:plc'].includes(field(field(input, 'atproto'), 'didMethod') as string)) {
+    throw Object.assign(
+      new Error('UNIFIED_IDENTITY_REQUIRED: WebID, ActivityPub and did:plc are mandatory'),
+      { code: 'UNIFIED_IDENTITY_REQUIRED' }
+    );
   }
   return { ...IDENTITY_PROTOCOLS, didMethod: 'plc' };
 }
-function assertUnifiedResult(input) {
+export function assertUnifiedResult(input: unknown): true {
   const { webId, actorId, did, repoInitialized, identityWebId } =
-    input && typeof input === 'object' && !Array.isArray(input) ? input : {};
+    (input && typeof input === 'object' && !Array.isArray(input) ? input : {}) as LooseRecord;
   if (!isCanonicalHttpsWebId(webId) ||
       typeof actorId !== 'string' || actorId !== webId ||
       typeof did !== 'string' || !/^did:plc:[a-z2-7]{24}$/.test(did) ||
       repoInitialized !== true ||
       identityWebId != null && identityWebId !== webId) {
-    const error = new Error('UNIFIED_IDENTITY_INCOMPLETE: account has not completed AP/WebID and ATProto provisioning');
-    error.code = 'UNIFIED_IDENTITY_INCOMPLETE';
-    throw error;
+    throw Object.assign(
+      new Error('UNIFIED_IDENTITY_INCOMPLETE: account has not completed AP/WebID and ATProto provisioning'),
+      { code: 'UNIFIED_IDENTITY_INCOMPLETE' }
+    );
   }
   return true;
 }
-module.exports = Object.freeze({ IDENTITY_PROTOCOLS, assertUnifiedRequest, assertUnifiedResult, isCanonicalHttpsWebId });

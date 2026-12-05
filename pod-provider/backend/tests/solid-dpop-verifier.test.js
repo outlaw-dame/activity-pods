@@ -1,6 +1,6 @@
 const crypto = require('node:crypto');
 const { generateKeyPair, exportJWK, calculateJwkThumbprint, SignJWT } = require('jose');
-const { verifySolidDpop } = require('../utils/solid-dpop-verifier');
+const { verifySolidDpop } = require('../utils/solid-dpop-verifier.mts');
 // The token middleware is tested directly, outside a running provider.
 jest.mock('../config/config', () => ({
   BASE_URL: 'https://paper.example.org/',

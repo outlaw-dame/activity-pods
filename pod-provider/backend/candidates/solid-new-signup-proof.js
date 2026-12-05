@@ -1,6 +1,6 @@
 'use strict';
 
-const { isCanonicalHttpsWebId } = require('../utils/unified-identity-policy');
+const { isCanonicalHttpsWebId } = require('../utils/unified-identity-policy.mts');
 const PLC_DID = /^did:plc:[a-z2-7]{24}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 

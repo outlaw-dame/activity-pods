@@ -2,7 +2,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { startBullAgeRetention } = require('../utils/bull-age-retention');
+const { startBullAgeRetention } = require('../utils/bull-age-retention.mts');
 const {
   DELIVERY_HANDOFF_COMPLETED_RETENTION_MS,
   DELIVERY_HANDOFF_FAILED_RETENTION_MS,

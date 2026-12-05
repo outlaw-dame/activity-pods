@@ -2,11 +2,11 @@ const Redis = require('ioredis');
 const { MoleculerError } = require('moleculer').Errors;
 const { KEY_PREFIX, digest, sessionKey, UPSERT_CONSENT_IF_SESSION_LIVE,
   REVOKE_CONSENT_IF_SESSION_AND_GENERATION } =
-  require('../../utils/oauth-browser-session-policy');
+  require('../../utils/oauth-browser-session-policy.mts');
 const crypto = require('node:crypto');
 const { parseIntWithBounds, nowEpochSec } = require('../../utils/oauth-security.mts');
-const { consentKey } = require('../../utils/oauth-refresh-atomic-policy');
-const pgEpoch = require('../../utils/oauth-pg-epoch-policy');
+const { consentKey } = require('../../utils/oauth-refresh-atomic-policy.mts');
+const pgEpoch = require('../../utils/oauth-pg-epoch-policy.mts');
 
 // Every owner-approved OAuth consent has an independently unpredictable
 // generation. Reapproval can never make an old access/refresh token current.

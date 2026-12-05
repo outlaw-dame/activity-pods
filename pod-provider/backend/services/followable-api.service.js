@@ -1,7 +1,7 @@
 'use strict';
 
 const { Errors } = require('moleculer');
-const { FOLLOWABLE_ERRORS } = require('../utils/followable');
+const { FOLLOWABLE_ERRORS } = require('../utils/followable.mts');
 
 const { MoleculerError } = Errors;
 

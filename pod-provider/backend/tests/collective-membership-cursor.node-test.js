@@ -3,7 +3,7 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const {
   initialGroupSnapshot, acceptGroupSnapshotPage, MAX_PAGE
-} = require('../utils/collective-membership-cursor');
+} = require('../utils/collective-membership-cursor.mts');
 
 const groupActorUri = 'https://paper.example/groups/cg_0123456789abcdef0123456789abcdef';
 const start = () => initialGroupSnapshot({ groupActorUri, membershipRevision: 7 });

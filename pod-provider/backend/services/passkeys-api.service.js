@@ -6,7 +6,7 @@ const {
   verifyRegistrationResponse
 } = require('@simplewebauthn/server');
 const { sanitizeSparqlQuery } = require('@semapps/triplestore');
-const { retryWithBackoff } = require('../utils/backoff');
+const { retryWithBackoff } = require('../utils/backoff.mts');
 const { Errors } = require('moleculer');
 const CONFIG = require('../config/config');
 

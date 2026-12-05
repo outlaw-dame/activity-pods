@@ -1,4 +1,4 @@
-const { assertUnifiedRequest } = require('../utils/unified-identity-policy');
+const { assertUnifiedRequest } = require('../utils/unified-identity-policy.mts');
 const { Errors } = require('moleculer');
 const { MoleculerError } = Errors;
 const crypto = require('crypto');

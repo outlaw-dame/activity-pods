@@ -4,7 +4,7 @@ on:
   pull_request:
     paths:
       - 'pod-provider/backend/utils/collective-fanout-plan.js'
-      - 'pod-provider/backend/utils/collective-membership-cursor.js'
+      - 'pod-provider/backend/utils/collective-membership-cursor.mts'
       - 'pod-provider/backend/tests/collective-membership-cursor.node-test.js'
       - 'pod-provider/backend/tests/collective-fanout-plan.test.js'
       - 'pod-provider/backend/tests/collective-fanout-plan.node-test.js'
@@ -29,7 +29,7 @@ jobs:
       - name: Syntax-check bounded planning implementation and tests
         run: |
           node --check pod-provider/backend/utils/collective-fanout-plan.js
-          node --check pod-provider/backend/utils/collective-membership-cursor.js
+          node -e "require('./pod-provider/backend/utils/collective-membership-cursor.mts')"
           node --check pod-provider/backend/tests/collective-membership-cursor.node-test.js
           node --check pod-provider/backend/tests/collective-fanout-plan.test.js
           node --check pod-provider/backend/tests/collective-fanout-plan.node-test.js

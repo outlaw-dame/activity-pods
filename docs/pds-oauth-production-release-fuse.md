@@ -7,7 +7,7 @@ activate the PostgreSQL or immutable-witness candidates.**
 
 The provider still contains a Redis-backed OAuth grant, code, access-token and
 refresh-family implementation. The opt-in PostgreSQL generation + witness
-verification in `utils/oauth-pg-epoch-policy.js` is only qualified in
+verification in `utils/oauth-pg-epoch-policy.mts` is only qualified in
 explicitly disposable Node test fixtures. Previously, with these variables
 unset, production could call `enabled()` and silently choose the Redis-only
 path. A restored Redis snapshot could then make a revoked credential appear

@@ -1,5 +1,3 @@
-'use strict';
-
 /**
  * Exponential backoff with full jitter + lightweight circuit breaker.
  *
@@ -19,44 +17,49 @@ const DEFAULT_MAX_RETRIES = 3;
 
 // ─── Backoff ──────────────────────────────────────────────────────────────────
 
-function sleep(ms) {
+function sleep(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
 /**
  * Full jitter delay for the given attempt index.
  *
- * @param {number} attempt - Zero-based attempt index
- * @param {number} [base]  - Base delay in ms
- * @param {number} [cap]   - Maximum delay cap in ms
- * @returns {number} Delay in ms
+ * @param attempt - Zero-based attempt index
+ * @param base    - Base delay in ms
+ * @param cap     - Maximum delay cap in ms
+ * @returns Delay in ms
  */
-function jitteredDelay(attempt, base = DEFAULT_BASE_DELAY_MS, cap = DEFAULT_MAX_DELAY_MS) {
+export function jitteredDelay(attempt: number, base: number = DEFAULT_BASE_DELAY_MS, cap: number = DEFAULT_MAX_DELAY_MS): number {
   const exponential = Math.min(cap, base * Math.pow(2, attempt));
   return Math.floor(Math.random() * exponential);
+}
+
+export interface RetryOptions {
+  /** Maximum retry attempts (0 = no retries). Default 3. */
+  maxRetries?: number | null;
+  /** Base delay for backoff calculation. Default 50. */
+  baseDelayMs?: number | null;
+  /** Upper cap on any single delay. Default 2000. */
+  maxDelayMs?: number | null;
+  /** Hard deadline from now; aborts if exceeded. */
+  deadlineMs?: number | null;
+  /** Return false to stop retrying immediately. */
+  retryIf?: ((error: unknown) => boolean) | null;
 }
 
 /**
  * Execute an async function with exponential backoff and full jitter.
  *
- * @template T
- * @param {() => Promise<T>} fn - The operation to retry
- * @param {object}  [opts]
- * @param {number}  [opts.maxRetries=3]             - Maximum retry attempts (0 = no retries)
- * @param {number}  [opts.baseDelayMs=50]            - Base delay for backoff calculation
- * @param {number}  [opts.maxDelayMs=2000]           - Upper cap on any single delay
- * @param {number}  [opts.deadlineMs]                - Hard deadline from now; aborts if exceeded
- * @param {(e: Error) => boolean} [opts.retryIf]    - Return false to stop retrying immediately
- * @returns {Promise<T>}
+ * @param fn - The operation to retry
  */
-async function retryWithBackoff(fn, opts = {}) {
+export async function retryWithBackoff<T>(fn: () => Promise<T>, opts: RetryOptions = {}): Promise<T> {
   const maxRetries = opts.maxRetries ?? DEFAULT_MAX_RETRIES;
   const baseDelayMs = opts.baseDelayMs ?? DEFAULT_BASE_DELAY_MS;
   const maxDelayMs = opts.maxDelayMs ?? DEFAULT_MAX_DELAY_MS;
   const retryIf = opts.retryIf ?? (() => true);
   const deadlineMs = opts.deadlineMs != null ? Date.now() + opts.deadlineMs : Infinity;
 
-  let lastErr;
+  let lastErr: unknown;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     if (Date.now() > deadlineMs) {
       const deadlineError = new DeadlineExceededError('Retry deadline exceeded');
@@ -79,16 +82,28 @@ async function retryWithBackoff(fn, opts = {}) {
 
 // ─── Circuit breaker ─────────────────────────────────────────────────────────
 
-const CB_STATE = Object.freeze({ CLOSED: 'CLOSED', OPEN: 'OPEN', HALF_OPEN: 'HALF_OPEN' });
+export const CB_STATE = Object.freeze({ CLOSED: 'CLOSED', OPEN: 'OPEN', HALF_OPEN: 'HALF_OPEN' });
 
-class CircuitBreaker {
-  /**
-   * @param {object} [opts]
-   * @param {number} [opts.failureThreshold=5]  - Consecutive failures before opening
-   * @param {number} [opts.resetTimeoutMs=30000] - Time in OPEN state before probing
-   * @param {string} [opts.name='circuit']       - Identifier for logging
-   */
-  constructor(opts = {}) {
+export type CircuitState = (typeof CB_STATE)[keyof typeof CB_STATE];
+
+export interface CircuitBreakerOptions {
+  /** Consecutive failures before opening. Default 5. */
+  failureThreshold?: number | null;
+  /** Time in OPEN state before probing. Default 30000. */
+  resetTimeoutMs?: number | null;
+  /** Identifier for logging. Default 'circuit'. */
+  name?: string | null;
+}
+
+export class CircuitBreaker {
+  failureThreshold: number;
+  resetTimeoutMs: number;
+  name: string;
+  _state: CircuitState;
+  _failures: number;
+  _openedAt: number | null;
+
+  constructor(opts: CircuitBreakerOptions = {}) {
     this.failureThreshold = opts.failureThreshold ?? 5;
     this.resetTimeoutMs = opts.resetTimeoutMs ?? 30_000;
     this.name = opts.name ?? 'circuit';
@@ -97,14 +112,14 @@ class CircuitBreaker {
     this._openedAt = null;
   }
 
-  get state() {
+  get state(): CircuitState {
     return this._state;
   }
 
   /** Returns true if the circuit is OPEN and the reset timeout has not elapsed. */
-  isOpen() {
+  isOpen(): boolean {
     if (this._state === CB_STATE.OPEN) {
-      if (Date.now() - this._openedAt >= this.resetTimeoutMs) {
+      if (Date.now() - (this._openedAt as number) >= this.resetTimeoutMs) {
         this._state = CB_STATE.HALF_OPEN; // allow one probe
         return false;
       }
@@ -113,12 +128,12 @@ class CircuitBreaker {
     return false;
   }
 
-  _onSuccess() {
+  _onSuccess(): void {
     this._failures = 0;
     this._state = CB_STATE.CLOSED;
   }
 
-  _onFailure() {
+  _onFailure(): void {
     this._failures++;
     if (this._state === CB_STATE.HALF_OPEN || this._failures >= this.failureThreshold) {
       this._state = CB_STATE.OPEN;
@@ -129,12 +144,8 @@ class CircuitBreaker {
   /**
    * Execute a function through the circuit breaker.
    * Throws CircuitOpenError immediately when the circuit is OPEN.
-   *
-   * @template T
-   * @param {() => Promise<T>} fn
-   * @returns {Promise<T>}
    */
-  async execute(fn) {
+  async execute<T>(fn: () => Promise<T>): Promise<T> {
     if (this.isOpen()) {
       throw new CircuitOpenError(`Circuit breaker '${this.name}' is OPEN — dependency unavailable`);
     }
@@ -152,25 +163,16 @@ class CircuitBreaker {
 
 // ─── Custom error types ───────────────────────────────────────────────────────
 
-class CircuitOpenError extends Error {
-  constructor(message) {
+export class CircuitOpenError extends Error {
+  constructor(message?: string) {
     super(message);
     this.name = 'CircuitOpenError';
   }
 }
 
-class DeadlineExceededError extends Error {
-  constructor(message) {
+export class DeadlineExceededError extends Error {
+  constructor(message?: string) {
     super(message);
     this.name = 'DeadlineExceededError';
   }
 }
-
-module.exports = {
-  retryWithBackoff,
-  jitteredDelay,
-  CircuitBreaker,
-  CircuitOpenError,
-  DeadlineExceededError,
-  CB_STATE
-};

@@ -1,27 +1,28 @@
-'use strict';
-
-const TOOT_NS = 'http://joinmastodon.org/ns#';
-const TOOT_ATTRIBUTION_DOMAINS_IRI = `${TOOT_NS}attributionDomains`;
-const TOOT_ATTRIBUTION_DOMAINS_SHORT = 'toot:attributionDomains';
-const TOOT_AUTHOR_ATTRIBUTION_CONTEXT = {
+export const TOOT_NS = 'http://joinmastodon.org/ns#';
+export const TOOT_ATTRIBUTION_DOMAINS_IRI = `${TOOT_NS}attributionDomains`;
+export const TOOT_ATTRIBUTION_DOMAINS_SHORT = 'toot:attributionDomains';
+export const TOOT_AUTHOR_ATTRIBUTION_CONTEXT = {
   toot: TOOT_NS,
   attributionDomains: TOOT_ATTRIBUTION_DOMAINS_SHORT
 };
 
-const ACTOR_TYPES = new Set(['Application', 'Group', 'Organization', 'Person', 'Service']);
+const ACTOR_TYPES: ReadonlySet<unknown> = new Set(['Application', 'Group', 'Organization', 'Person', 'Service']);
 
-const toArray = value => (Array.isArray(value) ? value : value != null ? [value] : []);
+type JsonRecord = Record<string, unknown>;
 
-const asRecord = value => (value && typeof value === 'object' && !Array.isArray(value) ? value : null);
+const toArray = (value: unknown): unknown[] => (Array.isArray(value) ? value : value != null ? [value] : []);
 
-const hasActorType = object => {
+const asRecord = (value: unknown): JsonRecord | null =>
+  value && typeof value === 'object' && !Array.isArray(value) ? (value as JsonRecord) : null;
+
+export const hasActorType = (object: unknown): boolean => {
   const record = asRecord(object);
   if (!record) return false;
   const rawTypes = toArray(record.type || record['@type']);
   return rawTypes.some(type => ACTOR_TYPES.has(type));
 };
 
-const normalizeDomain = value => {
+export const normalizeDomain = (value: unknown): string | null => {
   if (typeof value !== 'string') return null;
 
   const trimmed = value.trim();
@@ -38,24 +39,24 @@ const normalizeDomain = value => {
   }
 };
 
-const getAttributionDomains = actor => {
+export const getAttributionDomains = (actor: unknown): string[] => {
   const record = asRecord(actor);
   if (!record) return [];
 
   const raw =
     record.attributionDomains ?? record[TOOT_ATTRIBUTION_DOMAINS_IRI] ?? record[TOOT_ATTRIBUTION_DOMAINS_SHORT];
 
-  return [...new Set(toArray(raw).map(normalizeDomain).filter(Boolean))];
+  return [...new Set(toArray(raw).map(normalizeDomain).filter(Boolean) as string[])];
 };
 
-const isAuthorizedAttributionDomain = (hostname, attributionDomains) => {
+export const isAuthorizedAttributionDomain = (hostname: unknown, attributionDomains: readonly string[]): boolean => {
   const normalizedHost = normalizeDomain(hostname);
   if (!normalizedHost) return false;
 
   return attributionDomains.some(domain => normalizedHost === domain || normalizedHost.endsWith(`.${domain}`));
 };
 
-const contextIncludesAuthorAttributionTerms = value => {
+const contextIncludesAuthorAttributionTerms = (value: unknown): boolean => {
   if (Array.isArray(value)) {
     return value.some(entry => contextIncludesAuthorAttributionTerms(entry));
   }
@@ -69,7 +70,7 @@ const contextIncludesAuthorAttributionTerms = value => {
   );
 };
 
-const withContextEntry = (record, entry) => {
+const withContextEntry = (record: JsonRecord, entry: unknown): JsonRecord => {
   const existingContext = record['@context'];
   if (Array.isArray(existingContext)) {
     return { ...record, '@context': [...existingContext, entry] };
@@ -83,11 +84,12 @@ const withContextEntry = (record, entry) => {
   };
 };
 
-const normalizeActorAuthorAttributionForOutput = actorObject => {
-  if (!hasActorType(actorObject)) return actorObject;
+export const normalizeActorAuthorAttributionForOutput = <T,>(input: T): T => {
+  if (!hasActorType(input)) return input;
+  const actorObject = input as JsonRecord;
 
   const domains = getAttributionDomains(actorObject);
-  const nextActor = { ...actorObject };
+  const nextActor: JsonRecord = { ...actorObject };
 
   delete nextActor[TOOT_ATTRIBUTION_DOMAINS_IRI];
   delete nextActor[TOOT_ATTRIBUTION_DOMAINS_SHORT];
@@ -116,20 +118,8 @@ const normalizeActorAuthorAttributionForOutput = actorObject => {
     currentDomains.length === domains.length && currentDomains.every((value, index) => value === domains[index]);
 
   if (!hadAlternativeKeys && !hadCanonicalKey && unchangedDomains && enriched['@context'] === actorObject['@context']) {
-    return actorObject;
+    return input;
   }
 
-  return enriched;
-};
-
-module.exports = {
-  TOOT_NS,
-  TOOT_ATTRIBUTION_DOMAINS_IRI,
-  TOOT_ATTRIBUTION_DOMAINS_SHORT,
-  TOOT_AUTHOR_ATTRIBUTION_CONTEXT,
-  hasActorType,
-  normalizeDomain,
-  getAttributionDomains,
-  isAuthorizedAttributionDomain,
-  normalizeActorAuthorAttributionForOutput
+  return enriched as T;
 };

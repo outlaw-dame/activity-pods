@@ -6,7 +6,7 @@ const {
 const { AuthLocalService } = require('@semapps/auth');
 const CONFIG = require('../../config/config');
 const transport = require('../../config/transport');
-const { mustPreserveFailedSignup } = require('../../utils/account-signup-rollback-policy');
+const { mustPreserveFailedSignup } = require('../../utils/account-signup-rollback-policy.mts');
 const { consumeCoordinatedSignup } = require('../utils/atproto-account-coordinator-client');
 
 module.exports = {

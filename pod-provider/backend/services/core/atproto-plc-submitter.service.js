@@ -17,7 +17,7 @@ const Redis = require('ioredis');
 const { MoleculerError } = require('moleculer').Errors;
 
 const { resolvePlcDirectory } = require('../../utils/atproto-plc-directory-policy.mts');
-const { submitPlcGenesis } = require('../../utils/atproto-plc-submission');
+const { submitPlcGenesis } = require('../../utils/atproto-plc-submission.mts');
 const DEFAULT_REDIS_URL = process.env.SEMAPPS_REDIS_CACHE_URL || process.env.REDIS_URL || 'redis://localhost:6379';
 const TRUNCATED_ERROR_BODY_BYTES = 256;
 

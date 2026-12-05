@@ -13,7 +13,7 @@
  *   - Bare string URLs with a recognisable media extension are promoted to
  *     typed objects.
  *   - Optional FEP-1311 fields (width, height, duration, size, digestMultibase,
- *     focalPoint, blurHash) are preserved when present.
+ *     focalPoint, blurhash) are preserved when present.
  *   - Non-media attachments (e.g. OG-preview `Link`s added by
  *     LinkPreviewMiddleware, FEP-0ea0 payment links) are passed through
  *     unchanged.

@@ -11,7 +11,9 @@
  * "pod owns canonical blob, sidecar owns derivatives and analysis" boundary.
  */
 
+const Redis = require('ioredis');
 const { readMediaPrivacySettings } = require('../utils/media-privacy-settings');
+const { MediaIngestRetryQueue } = require('../utils/media-ingest-retry');
 
 const SEMAPPS_FILE_TYPES = new Set([
   'semapps:File',
@@ -29,7 +31,11 @@ module.exports = {
       process.env.MEDIA_PIPELINE_INGRESS_URL || 'http://media-pipeline-sidecar:8090/internal/media/ingest',
     mediaPipelineToken: process.env.MEDIA_PIPELINE_TOKEN || '',
     requestTimeoutMs: Number(process.env.MEDIA_PIPELINE_TIMEOUT_MS) || 5000,
-    retries: Number(process.env.MEDIA_PIPELINE_RETRIES) || 3
+    retries: Number(process.env.MEDIA_PIPELINE_RETRIES) || 3,
+    // Where ingests that failed wait for another try (utils/media-ingest-retry.js).
+    // Without Redis, a failed ingest is only logged, as before.
+    retryRedisUrl: process.env.MEDIA_PIPELINE_RETRY_REDIS_URL || process.env.SEMAPPS_REDIS_CACHE_URL || '',
+    retryIntervalMs: Number(process.env.MEDIA_PIPELINE_RETRY_INTERVAL_MS) || 30_000
   },
 
   async started() {
@@ -42,10 +48,33 @@ module.exports = {
       this.logger.warn('[MediaPipelineEmitter] MEDIA_PIPELINE_TOKEN is not set; media ingest calls will be skipped');
     }
 
+    if (this.settings.retryRedisUrl && this.settings.mediaPipelineToken) {
+      try {
+        this.retryRedis = new Redis(this.settings.retryRedisUrl, { lazyConnect: true, maxRetriesPerRequest: 2 });
+        this.retryRedis.on('error', () => {});
+        await this.retryRedis.connect();
+        this.retryQueue = new MediaIngestRetryQueue(this.retryRedis);
+        this.retryTimer = setInterval(() => this.retryDeferredIngests(), this.settings.retryIntervalMs);
+        this.retryTimer.unref?.();
+      } catch (error) {
+        this.logger.warn('[MediaPipelineEmitter] Retry queue unavailable; failed ingests will only be logged', {
+          error: error?.message || String(error)
+        });
+        this.retryRedis?.disconnect();
+        this.retryRedis = null;
+        this.retryQueue = null;
+      }
+    }
+
     this.logger.info('[MediaPipelineEmitter] Ready', {
       includeUpdates: this.settings.includeUpdates,
       mediaPipelineIngressUrl: this.settings.mediaPipelineIngressUrl
     });
+  },
+
+  async stopped() {
+    if (this.retryTimer) clearInterval(this.retryTimer);
+    if (this.retryRedis) await this.retryRedis.quit().catch(() => this.retryRedis.disconnect());
   },
 
   events: {
@@ -144,41 +173,58 @@ module.exports = {
       });
 
       try {
-        await this.retryWithBackoff(async () => {
-          const response = await fetch(this.settings.mediaPipelineIngressUrl, {
-            method: 'POST',
-            headers: {
-              'content-type': 'application/json',
-              authorization: `Bearer ${this.settings.mediaPipelineToken}`
-            },
-            body,
-            signal: AbortSignal.timeout(this.settings.requestTimeoutMs)
-          });
-
-          if (response.ok) {
-            this.logger.debug('[MediaPipelineEmitter] Queued media ingest', {
-              eventName,
-              resourceUri: normalizedResourceUri,
-              ownerId,
-              visibility: effectiveVisibility
-            });
-            return;
-          }
-
-          const error = new Error(`Media pipeline ingress returned HTTP ${response.status}`);
-          error.retryable = response.status === 429 || response.status >= 500;
-          throw error;
+        await this.retryWithBackoff(() => this.sendIngest(body));
+        this.logger.debug('[MediaPipelineEmitter] Queued media ingest', {
+          eventName,
+          resourceUri: normalizedResourceUri,
+          ownerId,
+          visibility: effectiveVisibility
         });
       } catch (error) {
+        const deferred =
+          error?.retryable !== false && this.retryQueue
+            ? await this.retryQueue.defer(body).catch(() => false)
+            : false;
         this.logger.error('[MediaPipelineEmitter] Failed to enqueue media resource', {
           eventName,
           resourceUri: normalizedResourceUri,
           ownerId,
+          willRetry: deferred,
           error: error?.message || String(error)
         });
         return false;
       }
       return true;
+    },
+
+    /** One POST to the pipeline's ingress; throws with `retryable` on failure. */
+    async sendIngest(body) {
+      const response = await fetch(this.settings.mediaPipelineIngressUrl, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${this.settings.mediaPipelineToken}`
+        },
+        body,
+        signal: AbortSignal.timeout(this.settings.requestTimeoutMs)
+      });
+      if (response.ok) return;
+      const error = new Error(`Media pipeline ingress returned HTTP ${response.status}`);
+      error.retryable = response.status === 429 || response.status >= 500;
+      throw error;
+    },
+
+    async retryDeferredIngests() {
+      if (!this.retryQueue || this.retryRunning) return;
+      this.retryRunning = true;
+      try {
+        const result = await this.retryQueue.runDue(body => this.sendIngest(body));
+        if (result.sent || result.dropped) this.logger.info('[MediaPipelineEmitter] Retried deferred ingests', result);
+      } catch (error) {
+        this.logger.warn('[MediaPipelineEmitter] Deferred ingest retry failed', { error: error?.message || String(error) });
+      } finally {
+        this.retryRunning = false;
+      }
     },
 
     async retryWithBackoff(fn) {
@@ -238,7 +284,7 @@ function extractMimeType(resource) {
 }
 
 function isSupportedMediaMime(mimeType) {
-  return mimeType.startsWith('image/') || mimeType.startsWith('video/');
+  return mimeType.startsWith('image/') || mimeType.startsWith('video/') || mimeType.startsWith('audio/');
 }
 
 function normalizeTypes(resource) {

@@ -11,7 +11,8 @@
  *   - mediaType SHOULD be present
  *   - width, height (images/video), duration (audio/video) SHOULD be included when known
  *   - size (bytes), digestMultibase SHOULD be included when known
- *   - focalPoint, blurHash (Mastodon extensions) are preserved when present
+ *   - focalPoint, blurhash (Mastodon extensions) are preserved when present;
+ *     the camel-case `blurHash` some software sends is read as `blurhash`
  *   - Multiple media versions: url as array of Link objects is valid and preserved
  *
  * Non-media attachments (e.g. FEP-0ea0 payment Links, OG-preview Links from
@@ -106,7 +107,9 @@ const copyOptionalFields = (src, dst) => {
   if (src.size != null) dst.size = src.size;
   if (src.digestMultibase != null) dst.digestMultibase = src.digestMultibase;
   if (src.focalPoint != null) dst.focalPoint = src.focalPoint;
-  if (src.blurHash != null) dst.blurHash = src.blurHash;
+  // Mastodon, Pleroma/Akkoma and Misskey write `blurhash`; accept `blurHash` too.
+  const blurhash = src.blurhash ?? src.blurHash;
+  if (typeof blurhash === 'string' && blurhash.length > 0) dst.blurhash = blurhash;
 };
 
 /**

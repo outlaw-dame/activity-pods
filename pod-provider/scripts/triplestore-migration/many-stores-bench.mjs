@@ -32,7 +32,7 @@ const start = async extra => {
     '--ulimit', 'nofile=1048576:1048576', ...env.flatMap(e => ['-e', e]), '-v', `${DATA}:/data`,
     '-p', '127.0.0.1:3070:3030', args.image], { stdio: 'ignore' });
   for (let i = 0; i < 300; i++) {
-    try { if ((await fetch(`${URL_}/$/ping`)).ok) return; } catch {}
+    try { if ((await fetch(`${URL_}/$/ping`)).ok) return; } catch { /* not listening yet */ }
     await new Promise(r => setTimeout(r, 200));
   }
   throw new Error('store did not start');

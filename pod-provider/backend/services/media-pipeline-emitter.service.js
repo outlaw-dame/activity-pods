@@ -238,7 +238,7 @@ function extractMimeType(resource) {
 }
 
 function isSupportedMediaMime(mimeType) {
-  return mimeType.startsWith('image/') || mimeType.startsWith('video/');
+  return mimeType.startsWith('image/') || mimeType.startsWith('video/') || mimeType.startsWith('audio/');
 }
 
 function normalizeTypes(resource) {

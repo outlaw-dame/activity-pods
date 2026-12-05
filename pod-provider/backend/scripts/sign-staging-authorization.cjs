@@ -33,6 +33,10 @@
  *   both leaf DER SHA-256 fingerprints, and the transport CA DER SHA-256:
  *     --coordinator-domain --issuer-domain --coordinator-cert-sha256
  *     --issuer-cert-sha256 --transport-ca-sha256 (each takes one value).
+ *   For dataset-admin V3, use --fuseki https://<service>.railway.internal:<port>
+ *   and --fuseki-ca-sha256 plus --fuseki-cert-sha256. Mount the matching CA
+ *   PEM owner-only at PAPER_HELPER_TRANSPORT_FILE in that service. This
+ *   authorizes storage identity only, not a listener or signup activation.
  *   Sign separately for each helper service. Never reuse a provider document.
  *
  * The private key never touches disk unencrypted when used this way. The
@@ -93,6 +97,10 @@ async function main() {
     'issuer-cert-sha256', 'transport-ca-sha256'];
   const network = helper && transportArgs.some(name => a[name] !== undefined);
   if (network) required.push(...transportArgs);
+  const storageArgs = ['fuseki-ca-sha256', 'fuseki-cert-sha256'];
+  const storage = helper && storageArgs.some(name => a[name] !== undefined);
+  if (storage) required.push(...storageArgs);
+  if (network && storage) fail('Cannot mix helper network and storage authorization versions');
   const allowed = [...required, 'days', ...(!helper ? ['pg-ca-sha256'] : [])];
   if (required.some(name => a[name] === undefined) || Object.keys(a).some(name => !allowed.includes(name))) {
     fail('Missing or unknown argument');
@@ -108,7 +116,7 @@ async function main() {
 
   const notBefore = Math.floor(Date.now() / 1000);
   const payload = {
-    v: network || (!helper && a['pg-ca-sha256'] !== undefined) ? 2 : 1,
+    v: storage ? 3 : (network || (!helper && a['pg-ca-sha256'] !== undefined) ? 2 : 1),
     mode: helper ? 'hosted-staging-helper' : 'hosted-staging',
     railwayProjectId: a.project,
     railwayEnvironmentId: a.environment,
@@ -124,6 +132,9 @@ async function main() {
       coordinatorDomain: a['coordinator-domain'], issuerDomain: a['issuer-domain'],
       coordinatorCertSha256: a['coordinator-cert-sha256'], issuerCertSha256: a['issuer-cert-sha256'],
       caSha256: a['transport-ca-sha256']
+    } } : {}),
+    ...(storage ? { fusekiTls: {
+      caSha256: a['fuseki-ca-sha256'], certSha256: a['fuseki-cert-sha256']
     } } : {})
   };
   const payloadBytes = Buffer.from(JSON.stringify(payload), 'utf8');

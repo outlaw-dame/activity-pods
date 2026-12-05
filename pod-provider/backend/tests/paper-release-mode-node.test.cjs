@@ -602,3 +602,138 @@ test('isolated helper config pins database TLS and claim keys, rejects scope dri
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('signed V3 Fuseki identity is HTTPS-only and exclusively dataset-admin scoped', () => {
+  const policy = { caSha256: 'b'.repeat(64), certSha256: 'c'.repeat(64) };
+  const storage = { v: 3, fuseki: 'https://fuseki.railway.internal:3443', fusekiTls: policy };
+  const result = verifyHelper(sign(helperPayload('dataset-admin', storage)), 'dataset-admin');
+  assert.equal(result.fuseki, storage.fuseki);
+  assert.deepEqual(result.fusekiTls, policy);
+  assert.ok(Object.isFrozen(result.fusekiTls));
+  for (const role of ['coordinator', 'issuer'])
+    refused(() => verifyHelper(sign(helperPayload(role, storage)), role));
+  refused(() => verify(sign(helperPayload('dataset-admin', storage))));
+  for (const fuseki of [
+    'http://fuseki.railway.internal:3030', 'https://fuseki.railway.internal',
+    'https://fuseki.railway.internal:3443/path', 'https://fuseki.railway.internal:3443/?q=1',
+    'https://user@fuseki.railway.internal:3443', 'https://external.example:3443',
+    'https://postgres.railway.internal:3443', 'https://' + PRIVATE_DOMAIN + ':3443'
+  ]) refused(() => verifyHelper(sign(helperPayload('dataset-admin', { ...storage, fuseki })), 'dataset-admin'));
+  for (const fusekiTls of [
+    { ...policy, certSha256: policy.caSha256 }, { ...policy, certSha256: 'bad' },
+    { ...policy, extra: true }, { caSha256: policy.caSha256 }
+  ]) refused(() => verifyHelper(sign(helperPayload('dataset-admin', { ...storage, fusekiTls })), 'dataset-admin'));
+  refused(() => verifyHelper(sign(helperPayload('dataset-admin', { ...storage, v: 1 })), 'dataset-admin'));
+  refused(() => verifyHelper(sign(helperPayload('dataset-admin', { ...storage, v: 2 })), 'dataset-admin'));
+  assert.equal(verifyHelper(sign(helperPayload('dataset-admin')), 'dataset-admin').fusekiTls, undefined);
+});
+
+test('offline signer emits only a valid role-specific Fuseki HTTPS authorization', () => {
+  const script = path.join(__dirname, '..', 'scripts', 'sign-staging-authorization.cjs');
+  const pem = signer.privateKey.export({ type: 'pkcs8', format: 'pem' });
+  const args = [script, 'sign-helper', '--project', PROJECT, '--environment', ENVIRONMENT,
+    '--provider', origins.provider, '--frontend', origins.frontend, '--callback', origins.callback,
+    '--plc', origins.plc, '--pg-host', 'postgres.railway.internal', '--pg-database', 'paper',
+    '--fuseki', 'https://fuseki.railway.internal:3443', '--role', 'dataset-admin',
+    '--service', SERVICE, '--private-domain', PRIVATE_DOMAIN,
+    '--pg-ca-sha256', DIGEST, '--claim-key-sha256', DIGEST,
+    '--fuseki-ca-sha256', 'b'.repeat(64), '--fuseki-cert-sha256', 'c'.repeat(64)];
+  const run = values => execFileSync(process.execPath, values, {
+    input: pem, stdio: ['pipe', 'pipe', 'pipe']
+  }).toString();
+  const result = verifyHelper(run(args), 'dataset-admin', { now: Date.now });
+  assert.equal(result.fusekiTls.certSha256, 'c'.repeat(64));
+  assert.throws(() => run(args.slice(0, -2)));
+  assert.throws(() => run(args.map(x => x === 'dataset-admin' ? 'issuer' : x)));
+  assert.throws(() => run(args.map(x => x === 'https://fuseki.railway.internal:3443'
+    ? 'http://fuseki.railway.internal:3030' : x)));
+});
+
+test('Fuseki transport enforces real TLS hostname and leaf pin, refuses stale CA admission', async () => {
+  const tls = require('node:tls');
+  const { once } = require('node:events');
+  const { loadHostedFusekiTransport } = require('../utils/paper-hosted-helper-transport');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'paper-fuseki-tls-'));
+  const file = name => path.join(dir, name);
+  const domain = 'fuseki.railway.internal';
+  const hash = pem => crypto.createHash('sha256').update(new crypto.X509Certificate(pem).raw).digest('hex');
+  const run = args => execFileSync('openssl', args, { stdio: 'ignore' });
+  const certPair = (name, host, serial) => {
+    run(['req', '-new', '-newkey', 'rsa:2048', '-nodes', '-subj', '/CN=' + host,
+      '-keyout', file(name + '.key'), '-out', file(name + '.csr')]);
+    fs.writeFileSync(file(name + '.ext'), 'basicConstraints=critical,CA:FALSE\n' +
+      'subjectAltName=DNS:' + host + '\nextendedKeyUsage=serverAuth\n');
+    run(['x509', '-req', '-in', file(name + '.csr'), '-CA', file('ca.pem'),
+      '-CAkey', file('ca.key'), '-set_serial', String(serial), '-days', '1',
+      '-extfile', file(name + '.ext'), '-out', file(name + '.pem')]);
+    return { key: fs.readFileSync(file(name + '.key')), cert: fs.readFileSync(file(name + '.pem')) };
+  };
+  let active = true;
+  try {
+    run(['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+      '-subj', '/CN=Ephemeral Fuseki CA', '-addext', 'basicConstraints=critical,CA:TRUE',
+      '-keyout', file('ca.key'), '-out', file('ca.pem')]);
+    const ca = fs.readFileSync(file('ca.pem'), 'utf8');
+    fs.chmodSync(file('ca.pem'), 0o600);
+    const expected = certPair('expected', domain, 1);
+    const alternative = certPair('alternative', domain, 2);
+    const wrongHost = certPair('wrong', 'other.railway.internal', 3);
+    const authorization = verifyHelper(sign(helperPayload('dataset-admin', {
+      v: 3, fuseki: 'https://' + domain + ':3443',
+      fusekiTls: { caSha256: hash(ca), certSha256: hash(expected.cert) }
+    })), 'dataset-admin');
+    const config = { authorization, assertCurrent() { if (!active) throw Error('withdrawn'); } };
+    const storageEnv = { PAPER_HELPER_TRANSPORT_FILE: file('ca.pem') };
+    const transport = loadHostedFusekiTransport(config, storageEnv);
+    assert.equal(transport.origin, 'https://' + domain + ':3443');
+    assert.equal(transport.tls.rejectUnauthorized, true);
+    assert.equal(transport.tls.servername, domain);
+    assert.ok(Object.isFrozen(transport.tls));
+    const connect = async (pair, clientTransport = transport) => {
+      const server = tls.createServer(pair, socket => socket.end());
+      server.on('tlsClientError', () => {});
+      server.listen(0, '127.0.0.1');
+      await once(server, 'listening');
+      let socket;
+      try {
+        await new Promise((resolve, reject) => {
+          socket = tls.connect({ host: '127.0.0.1', port: server.address().port,
+            ...clientTransport.tls }, () => {
+            try {
+              assert.equal(socket.authorized, true);
+              clientTransport.assertPeer(socket.getPeerCertificate());
+              resolve();
+            } catch (error) { reject(error); }
+          });
+          socket.once('error', reject);
+          socket.setTimeout(3000, () => socket.destroy(Error('TLS proof timeout')));
+        });
+      } finally {
+        socket?.destroy();
+        await new Promise(resolve => server.close(resolve));
+      }
+    };
+    await connect(expected);
+    await assert.rejects(connect(alternative));
+    const wrongPinConfig = { ...config, authorization: { ...authorization,
+      fusekiTls: { ...authorization.fusekiTls, certSha256: hash(wrongHost.cert) } } };
+    await assert.rejects(connect(wrongHost, loadHostedFusekiTransport(wrongPinConfig, storageEnv)));
+    const reject = fn => assert.throws(fn, error => error.code === 'HOSTED_HELPER_TRANSPORT_REFUSED');
+    reject(() => loadHostedFusekiTransport({ ...config, authorization: { ...authorization,
+      role: 'coordinator' } }, storageEnv));
+    reject(() => loadHostedFusekiTransport({ ...config, authorization: { ...authorization,
+      fuseki: 'http://' + domain + ':3030' } }, storageEnv));
+    fs.chmodSync(file('ca.pem'), 0o644);
+    reject(transport.assertCurrent);
+    reject(() => loadHostedFusekiTransport(config, storageEnv));
+    fs.chmodSync(file('ca.pem'), 0o600);
+    fs.writeFileSync(file('ca.pem'), ca + ca);
+    reject(transport.assertCurrent);
+    reject(() => loadHostedFusekiTransport(config, storageEnv));
+    fs.writeFileSync(file('ca.pem'), ca);
+    transport.assertCurrent();
+    active = false;
+    reject(transport.assertCurrent);
+    await assert.rejects(connect(expected));
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});

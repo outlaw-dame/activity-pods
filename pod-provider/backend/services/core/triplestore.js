@@ -39,11 +39,11 @@ module.exports = {
       });
       return;
     }
-    const { url, user, password, fusekiBase } = this.settings;
+    const { url, user, password } = this.settings;
     this.subservices.dataset = this.broker.createService({
       mixins: [DatasetService],
-      settings: { url, user, password, fusekiBase },
-      actions: { delete: datasetDeleteAction({ kind: CONFIG.TRIPLESTORE_KIND }) }
+      settings: { url, user, password },
+      actions: { delete: datasetDeleteAction() }
     });
   }
 };

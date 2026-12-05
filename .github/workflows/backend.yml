@@ -135,9 +135,8 @@ jobs:
         run: docker rm -f ldp-write-proof-fuseki || true
 
       - name: Prove Pod deletion against the production Fuseki image and Oxigraph
-        # A deleted Pod must be gone from the store and from disk, and a new Pod with the same name must start empty.
-        # The Fuseki run needs root to remove the folders the container wrote, as the backend does in production
-        # where both share the volume.
+        # Deleting a Pod through the store's admin API must remove it from the store and from disk (the store does
+        # that itself; the backend touches no files), and a new Pod with the same name must start empty.
         run: |
           set -euo pipefail
           sudo rm -rf /tmp/delete-proof-fuseki /tmp/delete-proof-oxigraph
@@ -149,9 +148,9 @@ jobs:
           for port in 3046 3047; do
             for i in $(seq 1 60); do curl -fs "http://127.0.0.1:$port/\$/ping" >/dev/null && break; sleep 2; done
           done
-          sudo -E env "PATH=$PATH" STORE_URL=http://127.0.0.1:3046/ STORE_PASSWORD=delete-proof-local-only STORE_KIND=fuseki \
+          STORE_URL=http://127.0.0.1:3046/ STORE_PASSWORD=delete-proof-local-only STORE_KIND=fuseki \
             DATA_DIR=/tmp/delete-proof-fuseki node scripts/proof-triplestore-dataset-delete.js
-          sudo -E env "PATH=$PATH" STORE_URL=http://127.0.0.1:3047/ STORE_PASSWORD=delete-proof-local-only STORE_KIND=oxigraph \
+          STORE_URL=http://127.0.0.1:3047/ STORE_PASSWORD=delete-proof-local-only STORE_KIND=oxigraph \
             DATA_DIR=/tmp/delete-proof-oxigraph node scripts/proof-triplestore-dataset-delete.js
 
       - name: Remove Pod deletion proof containers

@@ -7,7 +7,6 @@ if (!(process.env.NODE_ENV === 'test' && process.env.PAPER_LOCAL_POD_DATA_PASSWO
 }
 
 const { parseAutomaticReconciliationLookbackMs } = require('../utils/activitypub-delivery-reconciliation-policy');
-const { resolveStoreKind } = require('../utils/triplestore-dataset-delete');
 
 module.exports = {
   INSTANCE_NAME: process.env.SEMAPPS_INSTANCE_NAME,
@@ -32,9 +31,6 @@ module.exports = {
   JENA_USER: process.env.SEMAPPS_JENA_USER,
   JENA_PASSWORD: process.env.SEMAPPS_JENA_PASSWORD,
   FUSEKI_BASE: process.env.SEMAPPS_FUSEKI_BASE,
-  // Which store SPARQL_ENDPOINT points at: 'fuseki' (default) or 'oxigraph'. Decides whether deleting a Pod also
-  // removes Fuseki's leftover folders under FUSEKI_BASE (never on Oxigraph, which deletes its own store).
-  TRIPLESTORE_KIND: resolveStoreKind(process.env.SEMAPPS_TRIPLESTORE_KIND),
   SKIP_ORPHAN_BLANK_NODE_CLEANUP: process.env.SEMAPPS_SKIP_ORPHAN_BLANK_NODE_CLEANUP === 'true',
   // ActivityPub delivery migration (APDM)
   ACTIVITYPUB_REMOTE_DELIVERY_MODE: process.env.SEMAPPS_ACTIVITYPUB_REMOTE_DELIVERY_MODE || 'native',

@@ -5,11 +5,10 @@
  * deleted through the backend's dataset service. Then a new Pod with the SAME name must start empty: the old Pod's
  * data must not come back.
  *
- * Fuseki is run twice when DATA_DIR is given: once with the backend pointed at Fuseki's data folder (folders must be
- * gone), once without (Railway's setup: must delete without throwing). Oxigraph must never have its files touched by
- * the backend, and its own delete must leave no store folder.
+ * The backend touches no files: with DATA_DIR (the host path of the store's data) the proof also checks that the
+ * store removed the Pod's folder itself.
  *
- * Usage: STORE_URL=http://127.0.0.1:3030/ STORE_PASSWORD=pw STORE_KIND=fuseki|oxigraph [DATA_DIR=/host/path/of/store/data]
+ * Usage: STORE_URL=http://127.0.0.1:3030/ STORE_PASSWORD=pw [STORE_KIND=fuseki|oxigraph] [DATA_DIR=/host/path/of/store/data]
  *        node scripts/proof-triplestore-dataset-delete.js
  */
 const fs = require('fs');
@@ -58,12 +57,12 @@ const holdsSecret = async name => {
 
 const folderExists = name => (DATA_DIR ? fs.existsSync(path.join(DATA_DIR, 'databases', name)) : null);
 
-const deleteThroughBackend = async (name, fusekiBase) => {
+const deleteThroughBackend = async name => {
   const broker = new ServiceBroker({ nodeID: `delete-proof-${process.pid}`, logger: false });
   broker.createService({
     mixins: [DatasetService],
-    settings: { url: STORE_URL, user: STORE_USER, password: STORE_PASSWORD, fusekiBase },
-    actions: { delete: datasetDeleteAction({ kind: KIND }) }
+    settings: { url: STORE_URL, user: STORE_USER, password: STORE_PASSWORD },
+    actions: { delete: datasetDeleteAction() }
   });
   await broker.start();
   try {
@@ -79,7 +78,7 @@ const check = (label, ok, detail = '') => {
   if (!ok) failures.push(label);
 };
 
-const runCase = async ({ label, fusekiBase, mustNotResurrect }) => {
+const runCase = async ({ label }) => {
   const name = `deleteproof${Math.random().toString(36).slice(2, 10)}`;
   await createDataset(name);
   await update(
@@ -92,7 +91,7 @@ const runCase = async ({ label, fusekiBase, mustNotResurrect }) => {
 
   let result;
   try {
-    result = await deleteThroughBackend(name, fusekiBase);
+    result = await deleteThroughBackend(name);
     check(`${label}: deleting through the backend succeeds`, true, JSON.stringify(result));
   } catch (error) {
     check(`${label}: deleting through the backend succeeds`, false, error.message);
@@ -102,25 +101,17 @@ const runCase = async ({ label, fusekiBase, mustNotResurrect }) => {
   if (folderBefore !== null) {
     const after = folderExists(name);
     console.log(`     store folder on disk: before ${folderBefore}, after ${after}`);
-    if (KIND === 'oxigraph' || fusekiBase) check(`${label}: no store folder is left on disk`, !after);
+    check(`${label}: the store removed the Pod's folder itself`, !after);
   }
 
   await createDataset(name);
-  const resurrected = await holdsSecret(name);
-  if (mustNotResurrect) check(`${label}: a new Pod with the same name starts empty`, !resurrected);
-  else console.log(`     a new Pod with the same name ${resurrected ? 'BRINGS BACK the old data' : 'starts empty'}`);
+  check(`${label}: a new Pod with the same name starts empty`, !(await holdsSecret(name)));
   await storeFetch(`$/datasets/${name}`, { method: 'DELETE' });
 };
 
 (async () => {
   console.log(`Store: ${KIND} at ${STORE_URL}${DATA_DIR ? `, data in ${DATA_DIR}` : ''}`);
-  if (KIND === 'fuseki') {
-    if (DATA_DIR) await runCase({ label: 'Fuseki, backend sees its data folder', fusekiBase: DATA_DIR, mustNotResurrect: true });
-    await runCase({ label: 'Fuseki, no data folder (Railway)', fusekiBase: undefined, mustNotResurrect: false });
-  } else {
-    // A data folder is passed on purpose: the backend must still leave Oxigraph's files to Oxigraph
-    await runCase({ label: 'Oxigraph', fusekiBase: DATA_DIR, mustNotResurrect: true });
-  }
+  await runCase({ label: KIND === 'oxigraph' ? 'Oxigraph' : 'Fuseki' });
   if (failures.length) {
     console.error(`${failures.length} check(s) failed`);
     process.exit(1);

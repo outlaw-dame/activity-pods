@@ -41,6 +41,26 @@ const TRUSTED_STAGING_AUTHORIZATION_KEYS = Object.freeze([
 const PUBLIC_HOST_SUFFIX = '.up.railway.app';
 const PRIVATE_HOST_SUFFIX = '.railway.internal';
 const FORBIDDEN_HOSTS = Object.freeze(['plc.directory', 'bsky.social', 'bsky.app', 'bsky.network']);
+ 
+// A hosted provider is NOT an administrator or claim issuer. These names
+// identify privileges that belong only in independently restricted workers.
+// Checking them once here prevents partial signup gates from opening before
+// downstream coordinator/delegation code has a chance to reject the process.
+// Do not infer safety from empty values: an empty credential cannot work, but
+// a nonempty privileged credential is an immediate release refusal.
+const HOSTED_PROVIDER_PRIVILEGED_ENV = Object.freeze([
+  'SEMAPPS_JENA_PASSWORD',
+  'ATPROTO_REPO_PROOF_DSN',
+  'PGPASSWORD',
+  'PGUSER',
+  'DATASET_ADMIN_AGENT_DSN',
+  'DATASET_ADMIN_FUSEKI_PASSWORD',
+  'DATASET_ADMIN_SIGNER_PRIVATE_KEY',
+  'ACCOUNT_COORDINATOR_WORKER_DSN',
+  'ACCOUNT_COORDINATOR_ISSUER_KEY',
+  'ACCOUNT_ISSUER_DSN',
+  'ACCOUNT_ISSUER_SIGNING_PEM_B64'
+]);
 
 const MAX_LIFETIME_SECONDS = 7 * 24 * 60 * 60;
 const CLOCK_SKEW_SECONDS = 60;
@@ -128,6 +148,8 @@ function verifyHostedStagingAuthorization(text, {
     if (env.NODE_ENV !== 'production' || env.PAPER_RELEASE_MODE !== 'hosted-staging') refuse();
     // Never mix the test fuses with hosted staging.
     if (Object.keys(env).some(name => name.endsWith('_DISPOSABLE'))) refuse();
+    if (HOSTED_PROVIDER_PRIVILEGED_ENV.some(name =>
+      typeof env[name] === 'string' && env[name].length > 0)) refuse();
     if (!Array.isArray(trustedKeys) || trustedKeys.length === 0) refuse();
 
     const envelope = JSON.parse(text);

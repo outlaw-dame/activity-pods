@@ -49,7 +49,7 @@ function loadHostedPeerChannel(channel,role,{config,env=process.env,now=()=>Date
     assertCurrent();
     const transport=Object.freeze({role,channel,domain:own.domain,peerDomain:peer.domain,tls:mutual.tls,
       assertCurrent,assertPeer:mutual.assertPeer});
-    return Object.freeze({transport,macKey:value.macKey,publicKey,providerOrigin:link.providerOrigin,assertCurrent});
+    return Object.freeze({transport,macKey:value.macKey,publicKey,providerOrigin:link.providerOrigin,authorization:link,assertCurrent});
   }catch{refuse();}
 }
 module.exports={loadHostedPeerChannel};

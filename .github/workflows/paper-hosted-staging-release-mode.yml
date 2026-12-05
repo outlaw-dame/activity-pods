@@ -11,6 +11,10 @@ on:
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-peer-https*.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-helper-runtime*.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-start-*.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-provider-precompletion*.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-provider-https.mjs'
+      - 'pod-provider/backend/services/utils/atproto-hosted-precompletion.js'
+      - 'pod-provider/backend/services/utils/atproto-account-coordinated-signup.js'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-reconcile-once.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-private-resolver*.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-rpc-codec.mjs'
@@ -87,3 +91,5 @@ jobs:
         run: node --test pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-helper-runtime.test.mjs
       - name: Railway private-file bootstrap regression
         run: python3 -I -S pod-provider/backend/scripts/paper-hosted-railway-launch-test.py
+      - name: Paired provider peer identity separation
+        run: node --test pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-provider-precompletion.test.mjs

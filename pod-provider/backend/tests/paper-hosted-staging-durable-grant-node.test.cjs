@@ -194,3 +194,53 @@ test('privileged ordinary provider or wrong Railway environment cannot issue a d
   process.env.RAILWAY_ENVIRONMENT_ID = crypto.randomUUID();
   assert.equal(authorize().reasonCode, 'durable_account_coordinator_not_released');
 });
+
+// Exercise the same provider grant preparation used by the existing signup
+// action, including its actual signed user challenge. Mock only transport
+// here; the fixed mTLS peer transports have separate real database proofs.
+test('hosted precompletion uses actual provider policy at each boundary and returns observation only',async()=>{
+  hosted();
+  process.env.APODS_ACCOUNT_REQUEST_FINGERPRINT_KEY=crypto.randomBytes(32).toString('base64url');
+  const api=require('../services/unified-account-api.service').methods;
+  const {prepareCoordinatedSignupGrant,fingerprint:fp}=require('../services/utils/atproto-account-coordinated-signup');
+  const {makeHostedProviderPrecompletion}=await import('../candidates/atproto-signed-repo-proof/hosted-provider-precompletion.mjs');
+  const wire=require('../services/utils/atproto-account-coordinator-client');
+  const params={username,email:input().email,password:'synthetic-password-only',appClientId,
+    redirectUri:input().redirectUri,idempotencyKey:input().idempotencyKey};
+  const account=api.normalizeAccountCreateParams(params);
+  const requestFingerprint=fp({api,appClientId,redirectUri:params.redirectUri,accountParams:account,
+    protocols:api.requestedProtocolsFromAccountParams(account),env:process.env});
+  params.verification={method:'provider-signed',challengeToken:signedChallenge({...input(),requestFingerprint})};
+  const stages=[];let policy=service(),withdraw=false,failAt;
+  const ctx={params,meta:{$headers:{authorization:'Bearer '+bearer,origin:input().origin},untrusted:'not forwarded'},
+    broker:{async call(action,data,opts){
+      stages.push('authorize');assert.equal(action,'provider-capabilities.authorizeDurableAccountProvisioning');
+      assert.deepEqual(opts.meta,{});assert.equal(opts.retries,0);assert.equal(data.password,undefined);
+      return policy.authorizeDurableAccountProvisioning(data);
+    }}};
+  const scope=prepareCoordinatedSignupGrant({ctx,api});
+  const reservationId=crypto.randomUUID(),ticket={claim:{reservationId,dataset:username}};
+  const receipt={ticket,admission:{appScope:wire.appScopeForClientId(appClientId),username,
+    reservationId,idempotencyKey:params.idempotencyKey,requestFingerprint}};
+  const make=()=>makeHostedProviderPrecompletion({admit(){if(withdraw)throw Error('withdrawn');},
+    coordinator:{async reserve({grant}){stages.push('reserve');assert.equal(grant.email,undefined);assert.equal(grant.password,undefined);
+      if(failAt==='reserve')throw Error('uncertain reserve');if(failAt==='policy')policy=service({accountProvisioningEnabled:false});
+      return receipt;},async consume(){stages.push('consume');if(failAt==='withdraw')withdraw=true;return {admitted:true};},close(){}},
+    dataset:{async provision(value){stages.push('provision');assert.equal(value,ticket);return {outcome:'reconcile_required',observation:'present_active'};},close(){}}});
+  const run=async()=>{const client=make();try{return await client.prepare({username,appClientId,authorize:scope.authorize});}finally{client.close();}};
+  assert.deepEqual(await run(),{outcome:'reconcile_required',observation:'present_active',reservationId});
+  assert.deepEqual(stages,['authorize','reserve','authorize','consume','authorize','provision','authorize']);
+  for(const [failure,expected] of [['reserve',['authorize','reserve']],['policy',['authorize','reserve','authorize']],
+    ['withdraw',['authorize','reserve','authorize','consume']]]){
+    stages.length=0;policy=service();withdraw=false;failAt=failure;
+    await assert.rejects(run(),e=>e?.code==='HOSTED_PRECOMPLETION_RECONCILIATION_REQUIRED');
+    assert.deepEqual(stages,expected);
+  }
+  // Reusing the already prepared scope must not read mutated browser input.
+  stages.length=0;policy=service();withdraw=false;failAt=undefined;
+  ctx.params.username='claimtest-eviluser';ctx.meta.$headers.authorization='Bearer wrong';
+  assert.deepEqual(await run(),{outcome:'reconcile_required',observation:'present_active',reservationId});
+  stages.length=0;
+  assert.throws(()=>prepareCoordinatedSignupGrant({ctx:{...ctx,params:{...params,datasetAdminTicket:{}}},api}));
+  assert.equal(stages.length,0);
+});

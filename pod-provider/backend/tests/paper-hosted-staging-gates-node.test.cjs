@@ -156,6 +156,36 @@ test('hosted signup must not initialize an administrator with public fixture cre
   assert.equal(dbCalls, 0, 'public fixture credentials must be rejected before SQL admission');
 });
 
+test('privileged dataset-admin HTTP listener can never bind a public interface', async () => {
+  setEnv({
+    NODE_ENV: 'test',
+    ATPROTO_FUSEKI_ISOLATION_DISPOSABLE: 'confirmed',
+    ATPROTO_REPO_PROOF_DISPOSABLE: 'confirmed',
+    FUSEKI_ISOLATION_URL: 'http://127.0.0.1:3041'
+  });
+  const { makeDisposableDatasetAdminHttpServer } = await import(
+    '../candidates/atproto-signed-repo-proof/dataset-admin-claim-service.mjs'
+  );
+  const server = makeDisposableDatasetAdminHttpServer({
+    admin: { provision() { throw new Error('No real administration in this test'); } }
+  });
+  // Node binds all interfaces when listen() omits the hostname. None of
+  // these malformed or public configurations may open a privileged listener.
+  for (const args of [
+    [3042], [3042, undefined], [3042, '0.0.0.0'], [3042, '::'],
+    [3042, 'localhost'], [3042, '::1'], [3043, '127.0.0.1'],
+    [{ port: 3042, host: '0.0.0.0' }],
+    [3042, '127.0.0.1', null],
+    [3042, '127.0.0.1', () => {}, 'extra']
+  ]) {
+    assert.throws(() => server.listen(...args),
+      error => error.code === 'DATASET_ADMIN_BIND_UNSAFE');
+    assert.equal(server.listening, false);
+  }
+  // The dedicated fixture child exercises a real fixed loopback bind and
+  // PostgreSQL/Fuseki readback; this test has no external dependencies.
+});
+
 test('test mode keeps the fixed local scope; production has none', () => {
   setEnv({ NODE_ENV: 'test' });
   assert.equal(scope.deploymentScope(), scope.FIXTURE_SCOPE);

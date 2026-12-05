@@ -331,5 +331,21 @@ export function makeDisposableDatasetAdminHttpServer({admin,port=3042}={}){
   server.requestTimeout=10000;
   server.headersTimeout=8000;
   server.keepAliveTimeout=2000;
+  // The administrator handles privileged dataset creation. Do not trust each
+  // caller to remember a safe listen() host: Node otherwise binds all
+  // interfaces when the hostname is omitted. Only the explicitly reviewed
+  // loopback/port combination may be used, with no alternate overloads.
+  const bindLoopback = server.listen.bind(server);
+  Object.defineProperty(server, 'listen', {
+    configurable: false, writable: false,
+    value(portNumber, hostname, callback) {
+      if (arguments.length < 2 || arguments.length > 3 ||
+          portNumber !== 3042 || hostname !== '127.0.0.1' ||
+          (callback !== undefined && typeof callback !== 'function')) {
+        fail('DATASET_ADMIN_BIND_UNSAFE');
+      }
+      return bindLoopback(3042, '127.0.0.1', callback);
+    }
+  });
   return server;
 }

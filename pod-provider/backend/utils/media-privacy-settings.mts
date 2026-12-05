@@ -11,6 +11,7 @@
  * POD_MEDIA_PRIVATE_MAX_CACHE_SECONDS=3600 browser cache cap for non-public files
  * POD_MEDIA_PUBLIC_ORIGINAL_CACHE_SECONDS=300 cache lifetime of a public file's original bytes served by the pod
  * POD_MEDIA_PROMOTE_WAIT_MS=3000          longest a public post waits for its media to be promoted
+ * POD_MEDIA_GIF_HOLD_MS=20000            longest a post waits for its GIFs' pipeline result (0: no wait)
  */
 
 const DAY = 24 * 60 * 60;
@@ -25,6 +26,8 @@ export interface MediaPrivacySettings {
   privateMaxCacheSeconds: number;
   publicOriginalMaxCacheSeconds: number;
   promoteWaitMs: number;
+  gifHoldMs: number;
+  gifHoldPollMs: number;
 }
 
 const parsePositiveInt = (value: string | undefined, fallback: number): number => {
@@ -41,5 +44,7 @@ export const readMediaPrivacySettings = (env: NodeJS.ProcessEnv = process.env): 
   capabilityMaxTtlSeconds: parsePositiveInt(env.POD_MEDIA_CAPABILITY_MAX_TTL_SECONDS, 90 * DAY),
   privateMaxCacheSeconds: parsePositiveInt(env.POD_MEDIA_PRIVATE_MAX_CACHE_SECONDS, 3600),
   publicOriginalMaxCacheSeconds: Math.min(3600, parsePositiveInt(env.POD_MEDIA_PUBLIC_ORIGINAL_CACHE_SECONDS, 300)),
-  promoteWaitMs: parsePositiveInt(env.POD_MEDIA_PROMOTE_WAIT_MS, 3000)
+  promoteWaitMs: parsePositiveInt(env.POD_MEDIA_PROMOTE_WAIT_MS, 3000),
+  gifHoldMs: Math.min(120_000, parsePositiveInt(env.POD_MEDIA_GIF_HOLD_MS, 20_000)),
+  gifHoldPollMs: 250
 });

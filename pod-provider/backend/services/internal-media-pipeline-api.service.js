@@ -12,6 +12,8 @@ const {
   readBindingSecret,
   signDeliveryBinding
 } = require('../utils/media-delivery-binding.mts');
+const { isPrivateMediaUrl } = require('../utils/media-signing.mts');
+const { inferMimeFromUrl } = require('../utils/media-attachments.mts');
 
 const JSON_LD = 'application/ld+json';
 const AS = 'https://www.w3.org/ns/activitystreams#';
@@ -32,8 +34,13 @@ const MEDIA_PIPELINE_CONTEXT = {
   xsd: 'http://www.w3.org/2001/XMLSchema#',
   'apods:mediaPipelineSignalsUpdatedAt': { '@type': 'xsd:dateTime' },
   'apods:mediaPipelineModerationUpdatedAt': { '@type': 'xsd:dateTime' },
-  'apods:mediaPipelineModerationConfidence': { '@type': 'xsd:double' }
+  'apods:mediaPipelineModerationConfidence': { '@type': 'xsd:double' },
+  // Also in the pod's own context (utils/media-jsonld-terms.js); repeated here
+  // so a file read back with any other context still stores it.
+  presentation: { '@id': `${APODS}presentation` }
 };
+// Every spelling a file read back from the store may carry the term under.
+const PRESENTATION_KEYS = ['presentation', 'apods:presentation', `${APODS}presentation`];
 const MEDIA_PIPELINE_PREDICATES = [
   `${AS}summary`,
   `${AS}sensitive`,
@@ -547,9 +554,26 @@ module.exports = {
       const keepCurrentDelivery = currentVisibility === 'public' && incomingVisibility === 'private';
 
       if (!keepCurrentDelivery) {
+        const fileUri = existing?.id || existing?.['@id'];
+        const uploadMimeType = this.normalizeMimeType(existing?.['semapps:mimeType']);
         next.url = preferredUrl;
-        next.mediaType = preferredMimeType;
+        // When the pipeline keeps the file on the pod (no private store), the
+        // pod serves the upload's own bytes at that URL, whatever the
+        // pipeline made of them, so the type stays the upload's.
+        next.mediaType = preferredUrl === fileUri && uploadMimeType ? uploadMimeType : preferredMimeType;
         next['apods:mediaPipelineVisibility'] = incomingVisibility;
+        // An animated GIF the pipeline published as a short silent MP4: the
+        // file now serves video, to be shown like a GIF. Its posts go out as a
+        // Video with presentation "gif" (middlewares/media-audience.js). The
+        // poster (`icon`) is the pipeline's too, so it goes with it.
+        const wasGifVideo = PRESENTATION_KEYS.some(key => existing?.[key] !== undefined);
+        for (const key of PRESENTATION_KEYS) delete next[key];
+        if (wasGifVideo) delete next.icon;
+        if (preferredUrl !== fileUri && this.isGifVideoAsset(asset, preferredMimeType)) {
+          next.presentation = 'gif';
+          const poster = this.selectPublicPoster(asset);
+          if (poster) next.icon = poster;
+        }
         // The pod redirects readers to this URL only while this pod-signed
         // binding matches it: the file's own properties are writable by its
         // owner through LDP (utils/media-delivery-binding.mts).
@@ -667,6 +691,35 @@ module.exports = {
       }
 
       return next;
+    },
+
+    /** An asset that says it is a GIF shown as video, and is delivered as an MP4. */
+    isGifVideoAsset(asset, deliveredMimeType) {
+      return (
+        asset?.presentation === 'gif' &&
+        this.normalizeMimeType(asset.mimeType) === 'video/mp4' &&
+        this.normalizeMimeType(deliveredMimeType) === 'video/mp4'
+      );
+    },
+
+    /**
+     * The asset's poster frame, as an AS Image for the attachment's `icon`
+     * (Mastodon shows it before the video loads). Only a public-tier URL: a
+     * private-tier one opens only with a short-lived signature, so it would
+     * not load for anyone a post is delivered to.
+     */
+    selectPublicPoster(asset) {
+      if (asset?.visibility === 'private') return null;
+      const variants = asset?.variants && typeof asset.variants === 'object' ? asset.variants : {};
+      for (const candidate of [variants.preview, variants.thumbnail]) {
+        const url = typeof candidate === 'string' ? this.normalizeHttpUrl(candidate) : null;
+        if (!url || !url.startsWith('https:') || isPrivateMediaUrl(url)) continue;
+        const mediaType = inferMimeFromUrl(url);
+        const poster = { type: 'Image', url };
+        if (mediaType && mediaType.startsWith('image/')) poster.mediaType = mediaType;
+        return poster;
+      }
+      return null;
     },
 
     async persistMediaPipelineMetadata(ctx, resourceUri, asset, mediaPipelineSignals, moderation) {

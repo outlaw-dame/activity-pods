@@ -192,7 +192,12 @@ describe('MediaAudienceMiddleware', () => {
       if (failPost) throw new Error('outbox failed');
       return { ...c.params, id: 'https://pod.example/alice/data/as/activity/a1' };
     };
-    const handler = MediaAudienceMiddleware({ baseUrl: BASE, settings: settings() }).localAction(next, {
+    const handler = MediaAudienceMiddleware({
+      baseUrl: BASE,
+      settings: settings(),
+      origins: MEDIA_ORIGINS,
+      bindingSecret: BINDING_SECRET
+    }).localAction(next, {
       name: 'activitypub.outbox.post'
     });
     let result;
@@ -249,13 +254,13 @@ describe('MediaAudienceMiddleware', () => {
       {
         typesByUri: { [FILE]: [FILE_TYPE] },
         processed: {
-          [FILE]: {
+          [FILE]: bound({
             id: FILE,
             url: cdn,
             mediaType: 'image/webp',
             digestMultibase: digest,
             'apods:mediaPipelineVisibility': 'public'
-          }
+          })
         }
       }
     );
@@ -269,7 +274,7 @@ describe('MediaAudienceMiddleware', () => {
 
   test('every post carries the size, duration and blurhash the pipeline found; only a public one the digest', async () => {
     const processed = {
-      [FILE]: {
+      [FILE]: bound({
         id: FILE,
         url: CDN_URL,
         mediaType: 'image/webp',
@@ -279,7 +284,7 @@ describe('MediaAudienceMiddleware', () => {
         blurhash: 'LEHV6nWB2yk8pyo0adR*.7kCMdnj',
         duration: 'PT2.5S',
         'apods:mediaPipelineVisibility': 'public'
-      }
+      })
     };
     const facts = { width: 640, height: 480, blurhash: 'LEHV6nWB2yk8pyo0adR*.7kCMdnj', duration: 'PT2.5S' };
 
@@ -326,11 +331,37 @@ describe('MediaAudienceMiddleware', () => {
       {
         typesByUri: { [FILE]: [FILE_TYPE] },
         processed: {
-          [FILE]: { id: FILE, url: CDN_URL, mediaType: 'video/mp4', 'apods:mediaPipelineVisibility': 'public' }
+          [FILE]: bound({ id: FILE, url: CDN_URL, mediaType: 'video/mp4', 'apods:mediaPipelineVisibility': 'public' })
         }
       }
     );
     expect(posted.object.attachment[0]).toEqual({ type: 'Video', url: FILE, mediaType: 'video/mp4' });
+  });
+
+  test("a processed URL the pod won't send readers to describes nothing about the bytes", async () => {
+    // Owner-written (no binding from the pipeline callback): the pod serves
+    // the original, so the type the poster wrote stands.
+    const { posted } = await run(
+      {
+        type: 'Create',
+        actor: ALICE,
+        to: [PUBLIC],
+        object: { type: 'Note', attachment: [{ type: 'Image', url: FILE, mediaType: 'image/png' }] }
+      },
+      {
+        typesByUri: { [FILE]: [FILE_TYPE] },
+        processed: {
+          [FILE]: {
+            id: FILE,
+            url: CDN_URL,
+            mediaType: 'image/webp',
+            digestMultibase: 'zQmYbWjGCcHg9fDBJrkn9ns5JuyhWt8Z6CzK2wT8dFYWfuP',
+            'apods:mediaPipelineVisibility': 'public'
+          }
+        }
+      }
+    );
+    expect(posted.object.attachment[0]).toEqual({ type: 'Image', url: FILE, mediaType: 'image/png' });
   });
 
   test('a malformed blurhash or duration on the file is not passed on', async () => {

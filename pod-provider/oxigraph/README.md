@@ -29,6 +29,9 @@ deployments use it by digest.
 - `prepare-source.sh DIR`: fetches the pinned source, vendors and checks the crate, applies the patches. Then
   `docker build DIR`.
 - `smoke-test.sh IMAGE`: what CI checks before publishing.
+- `compat-test.sh OLD_IMAGE NEW_IMAGE`: checks a new build reads every triple an older build wrote, and that the older
+  build reads what the new one wrote (a rollback). CI runs it against the last published image (`COMPAT_BASELINE` in
+  the workflow).
 
 Run it with an open-file limit of 1,048,576 (`--ulimit nofile=1048576:1048576`): each open Pod holds about 30 files.
 `MAX_OPEN_DATASETS` (how many Pods stay open, about 1.5 MB of memory each) and a container memory limit are set when it

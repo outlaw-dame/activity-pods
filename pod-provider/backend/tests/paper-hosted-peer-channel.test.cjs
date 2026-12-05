@@ -2,12 +2,16 @@
 const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const crypto=require('node:crypto');
+const fs=require('node:fs');
+const os=require('node:os');
+const path=require('node:path');
+const {execFileSync}=require('node:child_process');
 const mode=require('../utils/paper-release-mode');
 const {privateKey,publicKey}=crypto.generateKeyPairSync('ed25519');
 const trust=[publicKey.export({type:'spki',format:'der'}).toString('base64')];
 const hash=x=>crypto.createHash('sha256').update(x).digest('hex');
 const sign=value=>{const bytes=Buffer.from(JSON.stringify(value));return JSON.stringify({payload:bytes.toString('base64url'),signature:crypto.sign(null,bytes,privateKey).toString('base64url')});};
-const now=()=>1800000000000, seconds=now()/1000;
+const seconds=Math.floor(Date.now()/1000),now=()=>seconds*1000;
 const projectId=crypto.randomUUID(),environmentId=crypto.randomUUID();
 const origins={provider:'https://paper-provider.up.railway.app',frontend:'https://paper-frontend.up.railway.app',callback:'https://paper-callback.up.railway.app',plc:'https://paper-plc.up.railway.app'};
 const provider={role:'provider',serviceId:crypto.randomUUID(),domain:'paper-provider.railway.internal',certSha256:'a'.repeat(64)};
@@ -48,4 +52,24 @@ for(const channel of ['coordinator','dataset'])test(channel+' signed peer author
   assert.throws(()=>verify({...link,helper:{...link.helper,baseSha256:'0'.repeat(64)}},role),denied);
   assert.throws(()=>verify({...link,claimIssuerKeySha256:'9'.repeat(64)},role),denied);
   assert.throws(()=>verify(link,'issuer'),denied);
+});
+
+test('offline peer signer validates both signed base documents before producing an authorization',()=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'paper-peer-signer-'));
+  try{
+    const {role,helperEnv,helperAuth,link}=fixture('coordinator');
+    const write=(name,content)=>{const file=path.join(dir,name);fs.writeFileSync(file,content,{mode:0o600});return file;};
+    const payloadFile=write('peer.json',JSON.stringify(link)),providerFile=write('provider.json',providerAuth),helperFile=write('helper.json',helperAuth);
+    const args=[path.join(__dirname,'../scripts/sign-staging-authorization.cjs'),'sign-peer',
+      '--payload-file',payloadFile,'--provider-base',providerFile,'--helper-base',helperFile];
+    const run=()=>execFileSync(process.execPath,args,{input:privateKey.export({type:'pkcs8',format:'pem'}),stdio:['pipe','pipe','pipe']}).toString().trim();
+    const signed=run();
+    assert.deepEqual(mode.verifyHostedPeerAuthorization(signed,providerAuth,'coordinator','provider',{env:providerEnv,trustedKeys:trust,now}),link);
+    assert.deepEqual(mode.verifyHostedPeerAuthorization(signed,helperAuth,'coordinator',role,{env:helperEnv,trustedKeys:trust,now}),link);
+    fs.writeFileSync(helperFile,helperAuth+'\n');
+    assert.throws(run);
+    fs.writeFileSync(helperFile,helperAuth);
+    fs.chmodSync(payloadFile,0o644);
+    assert.throws(run);
+  }finally{fs.rmSync(dir,{recursive:true,force:true});}
 });

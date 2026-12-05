@@ -1,0 +1,37 @@
+name: Hosted Fuseki role isolation candidate
+on:
+  pull_request:
+    paths:
+      - 'pod-provider/docker/fuseki/hosted-rehearsal*'
+      - 'pod-provider/backend/scripts/proof-hosted-fuseki-role-image.mjs'
+      - 'pod-provider/fuseki/jetty-small-output-buffer.xml'
+      - 'pod-provider/backend/package-lock.json'
+      - '.github/workflows/paper-hosted-fuseki-role-image.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: paper-hosted-fuseki-role-image-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install exact existing template dependencies
+        run: npm ci --prefix pod-provider/backend --ignore-scripts --no-audit --no-fund
+      - name: Build dedicated rehearsal image from resolved upstream digest
+        run: |
+          set -euo pipefail
+          docker pull semapps/jena-fuseki-webacl
+          base="$(docker image inspect semapps/jena-fuseki-webacl --format '{{index .RepoDigests 0}}')"
+          printf 'Candidate upstream: %s\n' "$base"
+          docker build --build-arg FUSEKI_IMAGE="$base" -f pod-provider/docker/fuseki/hosted-rehearsal.dockerfile -t paper-fuseki-hosted:ci pod-provider
+      - name: Actual persistent Jena role isolation and rotation
+        run: node pod-provider/backend/scripts/proof-hosted-fuseki-role-image.mjs

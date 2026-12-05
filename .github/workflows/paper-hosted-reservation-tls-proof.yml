@@ -5,6 +5,8 @@ on:
       - '.github/workflows/paper-hosted-reservation-tls-proof.yml'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/pg-preaccount-reservations.sql'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/pg-hosted-precompletion-role.sql'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/pg-dataset-admin-claim.sql'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/pg-hosted-dataset-claim.sql'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/account-reservation-authority.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/account-reservation-issuer.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-claim-codec.mjs'

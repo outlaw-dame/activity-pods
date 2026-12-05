@@ -14,13 +14,16 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
-const dotenv = require('dotenv');
-const glob = require('glob').sync;
+const dotenvFlow = require('dotenv-flow');
 const { ServiceBroker } = require('moleculer');
 const { GROUP_POD_CELL, resolveServicePatterns } = require('../config/moleculer-fabric');
 
+// The same glob Moleculer's runner uses to expand the service patterns (resolved from Moleculer's own directory, not
+// whichever glob happens to be hoisted).
+const glob = require(require.resolve('glob', { paths: [path.dirname(require.resolve('moleculer'))] })).sync;
+
 const backendDir = path.resolve(__dirname, '..');
-const example = dotenv.parse(fs.readFileSync(path.join(backendDir, '.env.example')));
+const example = dotenvFlow.parse(path.join(backendDir, '.env.example'));
 for (const [key, value] of Object.entries(example)) {
   if (process.env[key] === undefined) process.env[key] = value;
 }
@@ -40,7 +43,10 @@ for (const file of files) {
     broker.loadService(file);
     if (file.endsWith('.mts')) typescript += 1;
   } catch (error) {
-    failures.push({ file: path.relative(backendDir, file), error: error && (error.code || error.message) });
+    failures.push({
+      file: path.relative(backendDir, file),
+      error: error && [error.code, error.message].filter(Boolean).join(': ')
+    });
   }
 }
 

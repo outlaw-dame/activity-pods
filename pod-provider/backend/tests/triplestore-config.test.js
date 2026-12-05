@@ -1,4 +1,4 @@
-const { resolveTriplestoreSettings, TRIPLESTORE_PASSWORD_ENV } = require('../utils/triplestore-config');
+const { resolveTriplestoreSettings, TRIPLESTORE_PASSWORD_ENV } = require('../utils/triplestore-config.mts');
 
 describe('store-neutral triplestore settings', () => {
   test('the older Fuseki names keep working', () => {

@@ -3,12 +3,9 @@ import { isIP } from 'node:net';
 import fetch from 'node-fetch';
 import type { RequestInit, Response } from 'node-fetch';
 import { guardedWebAgent, isPrivateIp, requestDeadline } from './oauth-http.mts';
-import textSanitize from './text-sanitize.js';
+import { cleanText, decodeHtmlEntities } from './text-sanitize.mts';
 import { getAttributionDomains, isAuthorizedAttributionDomain } from './author-attribution.mts';
-import linkSafetyModule from './link-safety.js';
-
-const { cleanText, decodeHtmlEntities } = textSanitize;
-const { linkSafety } = linkSafetyModule;
+import { linkSafety } from './link-safety.mts';
 
 type JsonRecord = Record<string, unknown>;
 

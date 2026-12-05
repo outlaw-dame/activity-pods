@@ -4,7 +4,7 @@ const EXPLICIT_ENV = new Set(Object.keys(process.env));
 require('dotenv-flow').config();
 
 // The store-neutral SEMAPPS_TRIPLESTORE_* names, with the older Fuseki names as aliases
-const TRIPLESTORE = require('../pod-provider/backend/utils/triplestore-config').resolveTriplestoreSettings(process.env, {
+const TRIPLESTORE = require('../pod-provider/backend/utils/triplestore-config.mts').resolveTriplestoreSettings(process.env, {
   explicit: EXPLICIT_ENV
 });
 

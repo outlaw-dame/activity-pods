@@ -24,7 +24,7 @@ const fs = require('fs');
 const { ServiceBroker } = require('moleculer');
 const { TripleStoreService } = require('@semapps/triplestore');
 const { TriplestoreMirrorMixin } = require('../mixins/triplestore-mirror');
-const { createStoreClient, parseNQuads, fingerprint, sameFingerprint } = require('../utils/triplestore-mirror');
+const { createStoreClient, parseNQuads, fingerprint, sameFingerprint } = require('../utils/triplestore-mirror.mts');
 
 const docker = (...args) => promisify(execFile)('docker', args);
 const env = name => {

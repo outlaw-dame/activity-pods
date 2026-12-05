@@ -1,7 +1,7 @@
 const http = require('http');
 const { ServiceBroker } = require('moleculer');
 const { DatasetService } = require('@semapps/triplestore');
-const { datasetDeleteAction } = require('../utils/triplestore-dataset-delete');
+const { datasetDeleteAction } = require('../utils/triplestore-dataset-delete.mts');
 
 // A stand-in for the store's admin API that records each request and answers DELETE with a chosen status, the
 // dataset list with another, and can hang instead of answering

@@ -32,7 +32,7 @@ jest.mock('dns', () => {
 jest.mock('node:dns', () => jest.requireMock('dns'));
 
 const { fetchOpenGraph, isPreviewTargetAllowed, isPublicUrl } = require('../utils/opengraph.mts');
-const { cleanText, decodeHtmlEntities } = require('../utils/text-sanitize');
+const { cleanText, decodeHtmlEntities } = require('../utils/text-sanitize.mts');
 
 let server;
 let port;

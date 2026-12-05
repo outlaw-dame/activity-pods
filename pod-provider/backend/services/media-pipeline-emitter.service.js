@@ -13,7 +13,7 @@
 
 const Redis = require('ioredis');
 const { readMediaPrivacySettings } = require('../utils/media-privacy-settings.mts');
-const { MediaIngestRetryQueue } = require('../utils/media-ingest-retry');
+const { MediaIngestRetryQueue } = require('../utils/media-ingest-retry.mts');
 
 const SEMAPPS_FILE_TYPES = new Set([
   'semapps:File',
@@ -32,7 +32,7 @@ module.exports = {
     mediaPipelineToken: process.env.MEDIA_PIPELINE_TOKEN || '',
     requestTimeoutMs: Number(process.env.MEDIA_PIPELINE_TIMEOUT_MS) || 5000,
     retries: Number(process.env.MEDIA_PIPELINE_RETRIES) || 3,
-    // Where ingests that failed wait for another try (utils/media-ingest-retry.js).
+    // Where ingests that failed wait for another try (utils/media-ingest-retry.mts).
     // Without Redis, a failed ingest is only logged, as before.
     retryRedisUrl: process.env.MEDIA_PIPELINE_RETRY_REDIS_URL || process.env.SEMAPPS_REDIS_CACHE_URL || '',
     retryIntervalMs: Number(process.env.MEDIA_PIPELINE_RETRY_INTERVAL_MS) || 30_000

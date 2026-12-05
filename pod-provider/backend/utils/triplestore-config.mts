@@ -1,5 +1,3 @@
-'use strict';
-
 // Store-neutral names for the triplestore settings, as upstream ActivityPods uses since it moved to Oxigraph. The
 // older Fuseki-specific names keep working as aliases, so existing deployments need no change:
 //   SEMAPPS_TRIPLESTORE_URL       (alias SEMAPPS_SPARQL_ENDPOINT)
@@ -10,16 +8,37 @@
 // .env* file (as dotenv-flow itself lets the environment win), so setting only the new name works next to a copied
 // .env.example or the tracked .env.test. Pass `explicit`, the names set before the .env* files were loaded.
 
-const TRIPLESTORE_SETTINGS = Object.freeze([
+export interface TriplestoreSettings {
+  url: string | undefined;
+  user: string | undefined;
+  password: string | undefined;
+}
+
+export interface TriplestoreMirrorSettings {
+  url: string;
+  user: string;
+  password: string | undefined;
+  readSample: number;
+  copyOnStart: boolean;
+  copyConcurrency: number;
+  timeoutMs: number;
+}
+
+type Env = Readonly<Record<string, string | undefined>>;
+
+export const TRIPLESTORE_SETTINGS = Object.freeze([
   Object.freeze({ key: 'url', name: 'SEMAPPS_TRIPLESTORE_URL', alias: 'SEMAPPS_SPARQL_ENDPOINT' }),
   Object.freeze({ key: 'user', name: 'SEMAPPS_TRIPLESTORE_USER', alias: 'SEMAPPS_JENA_USER' }),
   Object.freeze({ key: 'password', name: 'SEMAPPS_TRIPLESTORE_PASSWORD', alias: 'SEMAPPS_JENA_PASSWORD' })
 ]);
 
-const isSet = value => value !== undefined && value !== '';
+const isSet = (value: unknown): boolean => value !== undefined && value !== '';
 
-const resolveTriplestoreSettings = (env = process.env, { explicit } = {}) => {
-  const settings = {};
+export const resolveTriplestoreSettings = (
+  env: Env = process.env,
+  { explicit }: { explicit?: { has(name: string): boolean } } = {}
+): TriplestoreSettings => {
+  const settings = {} as TriplestoreSettings;
   for (const { key, name, alias } of TRIPLESTORE_SETTINGS) {
     let chosen = isSet(env[name]) ? name : alias;
     if (isSet(env[name]) && isSet(env[alias]) && env[name] !== env[alias]) {
@@ -38,7 +57,7 @@ const resolveTriplestoreSettings = (env = process.env, { explicit } = {}) => {
 };
 
 // Every environment variable that may hold a store's admin password (for checks that must keep it out of a process)
-const TRIPLESTORE_PASSWORD_ENV = Object.freeze([
+export const TRIPLESTORE_PASSWORD_ENV: readonly string[] = Object.freeze([
   'SEMAPPS_TRIPLESTORE_PASSWORD',
   'SEMAPPS_JENA_PASSWORD',
   'SEMAPPS_TRIPLESTORE_MIRROR_PASSWORD'
@@ -51,18 +70,25 @@ const TRIPLESTORE_PASSWORD_ENV = Object.freeze([
 //   SEMAPPS_TRIPLESTORE_MIRROR_COPY_ON_START     copy every Pod not in sync when the backend starts (default true)
 //   SEMAPPS_TRIPLESTORE_MIRROR_COPY_CONCURRENCY  Pods copied at once (default 2)
 //   SEMAPPS_TRIPLESTORE_MIRROR_TIMEOUT_MS        per request to the mirror (default 15000)
-const resolveTriplestoreMirrorSettings = (env = process.env, primaryUrl) => {
+export const resolveTriplestoreMirrorSettings = (
+  env: Env = process.env,
+  primaryUrl?: unknown
+): TriplestoreMirrorSettings | null => {
   const url = env.SEMAPPS_TRIPLESTORE_MIRROR_URL;
-  if (!isSet(url)) return null;
+  if (url === undefined || !isSet(url)) return null;
   if (!/^https?:\/\//.test(url)) throw new Error('SEMAPPS_TRIPLESTORE_MIRROR_URL must be an http(s) URL');
-  const normalise = u => String(u || '').replace(/\/+$/, '');
+  const normalise = (u: unknown): string => String(u || '').replace(/\/+$/, '');
   if (primaryUrl && normalise(url) === normalise(primaryUrl)) {
     throw new Error('SEMAPPS_TRIPLESTORE_MIRROR_URL points at the primary store: the mirror would overwrite it');
   }
   if (!isSet(env.SEMAPPS_TRIPLESTORE_MIRROR_PASSWORD)) {
     throw new Error('SEMAPPS_TRIPLESTORE_MIRROR_URL is set without SEMAPPS_TRIPLESTORE_MIRROR_PASSWORD');
   }
-  const number = (name, fallback, { min, max, integer = false }) => {
+  const number = (
+    name: string,
+    fallback: number,
+    { min, max, integer = false }: { min: number; max: number; integer?: boolean }
+  ): number => {
     if (!isSet(env[name])) return fallback;
     const value = Number(env[name]);
     if (!Number.isFinite(value) || value < min || value > max || (integer && !Number.isInteger(value))) {
@@ -72,18 +98,11 @@ const resolveTriplestoreMirrorSettings = (env = process.env, primaryUrl) => {
   };
   return {
     url,
-    user: isSet(env.SEMAPPS_TRIPLESTORE_MIRROR_USER) ? env.SEMAPPS_TRIPLESTORE_MIRROR_USER : 'admin',
+    user: isSet(env.SEMAPPS_TRIPLESTORE_MIRROR_USER) ? (env.SEMAPPS_TRIPLESTORE_MIRROR_USER as string) : 'admin',
     password: env.SEMAPPS_TRIPLESTORE_MIRROR_PASSWORD,
     readSample: number('SEMAPPS_TRIPLESTORE_MIRROR_READ_SAMPLE', 0.02, { min: 0, max: 1 }),
     copyOnStart: env.SEMAPPS_TRIPLESTORE_MIRROR_COPY_ON_START !== 'false',
     copyConcurrency: number('SEMAPPS_TRIPLESTORE_MIRROR_COPY_CONCURRENCY', 2, { min: 1, max: 32, integer: true }),
     timeoutMs: number('SEMAPPS_TRIPLESTORE_MIRROR_TIMEOUT_MS', 15000, { min: 1000, max: 600000, integer: true })
   };
-};
-
-module.exports = {
-  resolveTriplestoreSettings,
-  resolveTriplestoreMirrorSettings,
-  TRIPLESTORE_SETTINGS,
-  TRIPLESTORE_PASSWORD_ENV
 };

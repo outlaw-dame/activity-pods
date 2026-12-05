@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 /**
- * Lists the store's datasets whose names Oxigraph would refuse (see utils/pod-dataset-name.js), so they can be
+ * Lists the store's datasets whose names Oxigraph would refuse (see utils/pod-dataset-name.mts), so they can be
  * renamed before a move from Fuseki. Read-only: it only calls GET $/datasets.
  *
  * Usage: STORE_URL=http://127.0.0.1:3030/ STORE_USER=admin STORE_PASSWORD=... node scripts/audit-pod-dataset-names.js [--json]
  * Exit code: 0 when every name is valid, 1 when some are not, 2 when the store could not be read.
  */
-const { podDatasetNameProblem } = require('../utils/pod-dataset-name');
+const { podDatasetNameProblem } = require('../utils/pod-dataset-name.mts');
 
 // Fuseki and Oxigraph both answer GET $/datasets with { datasets: [{ "ds.name": "/<name>", ... }] }
 const datasetNames = body =>

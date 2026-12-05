@@ -195,6 +195,26 @@ test('test mode keeps the fixed local scope; production has none', () => {
   assert.throws(() => ownerWebId('claimtest-abcdefgh'));
 });
 
+test('privileged ordinary-provider environment cannot activate partial hosted signup', async () => {
+  for (const [key, secret] of [
+    ['SEMAPPS_JENA_PASSWORD', 'unexpected-admin-credential'],
+    ['ACCOUNT_ISSUER_SIGNING_PEM_B64', 'unexpected-signing-material']
+  ]) {
+    hosted({ [key]: secret });
+    assert.equal(mode.releaseMode(), 'closed');
+    assert.throws(transaction, /Signup transaction unavailable/);
+    assert.throws(handoff, /Enrollment handoff is unavailable/);
+    assert.throws(issuer,
+      error => error.code === 'OWNER_CONSENT_ISSUER_NOT_RELEASED');
+    assert.equal(await sealEvidence(), 'ACCOUNT_SIGNUP_EVIDENCE_NOT_RELEASED');
+    assert.equal(await unifiedCreate(), 'UNIFIED_ACCOUNT_RELEASE_GATE_CLOSED');
+    assert.throws(() => coordinatorClient.assertDisposable(),
+      error => error.code === 'ACCOUNT_COORDINATOR_NOT_RELEASED');
+    assert.throws(() => datasetDelegation.assertDisposableProvider(),
+      error => error.code === 'DATASET_ADMIN_DELEGATION_NOT_RELEASED');
+  }
+});
+
 test('the consent issuer still requires its explicit opt-in under hosted staging', () => {
   hosted();
   assert.throws(() => createDisposableJournalBoundConsentIssuer({

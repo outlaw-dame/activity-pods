@@ -13,7 +13,7 @@ const {
   signDeliveryBinding
 } = require('../utils/media-delivery-binding.mts');
 const { isPrivateMediaUrl } = require('../utils/media-signing.mts');
-const { inferMimeFromUrl } = require('../utils/media-attachments');
+const { inferMimeFromUrl } = require('../utils/media-attachments.mts');
 
 const JSON_LD = 'application/ld+json';
 const AS = 'https://www.w3.org/ns/activitystreams#';

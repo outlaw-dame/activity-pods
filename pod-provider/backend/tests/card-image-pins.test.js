@@ -11,7 +11,7 @@ jest.mock('@semapps/ldp', () => ({
     return Array.isArray(types) ? types.includes(type) : types === type;
   }
 }));
-jest.mock('../utils/opengraph', () => ({
+jest.mock('../utils/opengraph.mts', () => ({
   fetchOpenGraph: jest.fn(async () => ({
     uri: 'https://news.example/story',
     title: 'Story',

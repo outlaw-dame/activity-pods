@@ -1,7 +1,7 @@
 const crypto = require('crypto');
 const net = require('net');
 const nodeFetch = require('node-fetch');
-const { guardedWebAgent, requestDeadline } = require('../utils/oauth-http');
+const { guardedWebAgent, requestDeadline } = require('../utils/oauth-http.mts');
 const { MoleculerError } = require('moleculer').Errors;
 const { Errors: WebErrors } = require('moleculer-web');
 

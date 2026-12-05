@@ -1,13 +1,33 @@
-'use strict';
+import MarkdownIt from 'markdown-it';
+import sanitizeHtml from 'sanitize-html';
+import { deriveHashtagBaseUrl, linkifyHashtagsInHtml } from './hashtags.mts';
 
-const MarkdownIt = require('markdown-it');
-const sanitizeHtml = require('sanitize-html');
-const { deriveHashtagBaseUrl, linkifyHashtagsInHtml } = require('./hashtags');
+export const ARTICLE_TYPE = 'Article';
+export const NOTE_TYPE = 'Note';
 
-const ARTICLE_TYPE = 'Article';
-const NOTE_TYPE = 'Note';
+type JsonRecord = Record<string, unknown>;
 
-const FEP_B2B8_ALLOWED_TAGS = [
+type ContentKind = 'html' | 'markdown' | 'mfm';
+
+interface LinkObject extends JsonRecord {
+  type: unknown;
+  href: string;
+}
+
+interface AttachmentLink extends JsonRecord {
+  type: unknown;
+  href?: unknown;
+  id?: unknown;
+  mediaType: unknown;
+}
+
+export interface MediaAttachmentLink {
+  type: 'Image' | 'Video' | 'Audio';
+  href: string;
+  mediaType: string | undefined;
+}
+
+export const FEP_B2B8_ALLOWED_TAGS = [
   'p',
   'span',
   'h2',
@@ -38,7 +58,7 @@ const FEP_B2B8_ALLOWED_TAGS = [
   'rp'
 ];
 
-const FEP_B2B8_ALLOWED_ATTRIBUTES = {
+export const FEP_B2B8_ALLOWED_ATTRIBUTES: Record<string, string[]> = {
   span: ['class'],
   a: ['href', 'rel', 'class'],
   ol: ['start', 'reversed'],
@@ -66,7 +86,7 @@ const SUMMARY_ALLOWED_TAGS = [
   'code'
 ];
 
-const SUMMARY_ALLOWED_ATTRIBUTES = {
+const SUMMARY_ALLOWED_ATTRIBUTES: Record<string, string[]> = {
   span: ['class'],
   a: ['href', 'rel', 'class'],
   ol: ['start', 'reversed'],
@@ -75,7 +95,7 @@ const SUMMARY_ALLOWED_ATTRIBUTES = {
 
 const PREVIEW_ALLOWED_TAGS = ['p', 'span', 'br', 'em', 'strong', 'b', 'i', 'u', 'ul', 'ol', 'li', 'blockquote', 'code'];
 
-const PREVIEW_ALLOWED_ATTRIBUTES = {
+const PREVIEW_ALLOWED_ATTRIBUTES: Record<string, string[]> = {
   span: ['class'],
   ol: ['start', 'reversed'],
   li: ['value']
@@ -94,20 +114,22 @@ const markdownRenderer = new MarkdownIt({
   breaks: true
 });
 
-const toArray = value => (Array.isArray(value) ? value : value ? [value] : []);
+const toArray = (value: unknown): unknown[] => (Array.isArray(value) ? value : value ? [value] : []);
 
-const safeType = value => (typeof value === 'string' ? value : '');
+const safeType = (value: unknown): string => (typeof value === 'string' ? value : '');
 
-const normalizeMediaType = value => (typeof value === 'string' ? value.split(';')[0].trim().toLowerCase() : '');
+const normalizeMediaType = (value: unknown): string =>
+  typeof value === 'string' ? (value.split(';')[0] as string).trim().toLowerCase() : '';
 
-const detectContentFormat = object => {
+const detectContentFormat = (object: unknown): { kind: ContentKind; value: unknown } => {
   if (!object || typeof object !== 'object') {
-    return { kind: 'html', value: object?.content };
+    return { kind: 'html', value: (object as JsonRecord | null | undefined)?.content };
   }
+  const record = object as JsonRecord;
 
-  const source = object.source && typeof object.source === 'object' ? object.source : null;
+  const source = record.source && typeof record.source === 'object' ? (record.source as JsonRecord) : null;
   const sourceType = normalizeMediaType(source?.mediaType);
-  const objectType = normalizeMediaType(object.mediaType);
+  const objectType = normalizeMediaType(record.mediaType);
 
   if (source && typeof source.content === 'string') {
     if (MFM_MEDIA_TYPES.has(sourceType)) {
@@ -118,19 +140,19 @@ const detectContentFormat = object => {
     }
   }
 
-  if (typeof object.content === 'string') {
+  if (typeof record.content === 'string') {
     if (MFM_MEDIA_TYPES.has(objectType)) {
-      return { kind: 'mfm', value: object.content };
+      return { kind: 'mfm', value: record.content };
     }
     if (MARKDOWN_MEDIA_TYPES.has(objectType)) {
-      return { kind: 'markdown', value: object.content };
+      return { kind: 'markdown', value: record.content };
     }
   }
 
-  return { kind: 'html', value: object.content };
+  return { kind: 'html', value: record.content };
 };
 
-const preprocessMisskeyFlavoredMarkdown = input => {
+const preprocessMisskeyFlavoredMarkdown = (input: string): string => {
   if (typeof input !== 'string') {
     return input;
   }
@@ -138,7 +160,7 @@ const preprocessMisskeyFlavoredMarkdown = input => {
   // Minimal but useful MFM support (styling operators) while staying safe.
   // $[x2 text] -> <span class="mfm-x2">text</span>
   // $[center text] -> <span class="mfm-center">text</span>
-  return input.replace(/\$\[([A-Za-z0-9_-]+)\s+([^\]]+)]/g, (_all, op, text) => {
+  return input.replace(/\$\[([A-Za-z0-9_-]+)\s+([^\]]+)]/g, (_all: string, op: string, text: string) => {
     const opClass = String(op)
       .toLowerCase()
       .replace(/[^a-z0-9_-]/g, '');
@@ -146,7 +168,7 @@ const preprocessMisskeyFlavoredMarkdown = input => {
   });
 };
 
-const renderRichTextToHtml = (object, raw, kind) => {
+const renderRichTextToHtml = (object: JsonRecord, raw: string, kind: ContentKind): string => {
   if (typeof raw !== 'string') {
     return raw;
   }
@@ -161,7 +183,7 @@ const renderRichTextToHtml = (object, raw, kind) => {
   return linkifyHashtagsInHtml(html, { baseUrl });
 };
 
-const normalizeName = value => {
+const normalizeName = (value: string): string | undefined => {
   if (typeof value !== 'string') return value;
 
   const noMarkup = sanitizeHtml(value, { allowedTags: [], allowedAttributes: {} }).trim();
@@ -171,7 +193,7 @@ const normalizeName = value => {
   return noMarkup.length > 160 ? `${noMarkup.slice(0, 157)}...` : noMarkup;
 };
 
-const sanitizeSummary = value => {
+const sanitizeSummary = (value: string): string => {
   if (typeof value !== 'string') return value;
   return sanitizeHtml(value, {
     allowedTags: SUMMARY_ALLOWED_TAGS,
@@ -181,7 +203,8 @@ const sanitizeSummary = value => {
   });
 };
 
-const sanitizeLongFormContent = value => {
+// Sanitizes a string to the FEP-b2b8 allow-list; any other value is returned as it is.
+export const sanitizeLongFormContent = <T,>(value: T): T | string => {
   if (typeof value !== 'string') return value;
 
   return sanitizeHtml(value, {
@@ -192,7 +215,7 @@ const sanitizeLongFormContent = value => {
   });
 };
 
-const sanitizePreviewContent = value => {
+const sanitizePreviewContent = (value: string): string => {
   if (typeof value !== 'string') return value;
   return sanitizeHtml(value, {
     allowedTags: PREVIEW_ALLOWED_TAGS,
@@ -202,27 +225,30 @@ const sanitizePreviewContent = value => {
   });
 };
 
-const normalizeLinkValue = item => {
+const normalizeLinkValue = (item: unknown): string | LinkObject | null => {
   if (typeof item === 'string') {
     if (!URL_RE.test(item)) return null;
     return item;
   }
 
   if (!item || typeof item !== 'object') return null;
+  const record = item as JsonRecord;
 
-  if (item.type === 'Link' || item.href || item.mediaType) {
-    const href = typeof item.href === 'string' && URL_RE.test(item.href) ? item.href : null;
+  if (record.type === 'Link' || record.href || record.mediaType) {
+    const href = typeof record.href === 'string' && URL_RE.test(record.href) ? record.href : null;
     if (!href) return null;
 
-    const normalized = { ...item, type: item.type || 'Link', href };
+    const normalized: LinkObject = { ...record, type: record.type || 'Link', href };
     return normalized;
   }
 
   return null;
 };
 
-const hasHtmlRepresentation = url => {
-  const links = toArray(url).map(normalizeLinkValue).filter(Boolean);
+const isLinkValue = (value: string | LinkObject | null): value is string | LinkObject => Boolean(value);
+
+const hasHtmlRepresentation = (url: unknown): boolean => {
+  const links = toArray(url).map(normalizeLinkValue).filter(isLinkValue);
   if (links.length === 0) return false;
 
   return links.some(link => {
@@ -233,8 +259,8 @@ const hasHtmlRepresentation = url => {
   });
 };
 
-const normalizeArticleUrl = (url, fallbackId) => {
-  const normalized = toArray(url).map(normalizeLinkValue).filter(Boolean);
+export const normalizeArticleUrl = (url: unknown, fallbackId: unknown): unknown => {
+  const normalized: (string | LinkObject)[] = toArray(url).map(normalizeLinkValue).filter(isLinkValue);
 
   if (normalized.length === 0 && typeof fallbackId === 'string' && HTTPS_RE.test(fallbackId)) {
     return fallbackId;
@@ -251,7 +277,7 @@ const normalizeArticleUrl = (url, fallbackId) => {
   return normalized.length === 1 ? normalized[0] : normalized;
 };
 
-const inferMediaType = src => {
+const inferMediaType = (src: unknown): string | undefined => {
   if (typeof src !== 'string') return undefined;
 
   const lower = src.toLowerCase();
@@ -267,13 +293,13 @@ const inferMediaType = src => {
   return undefined;
 };
 
-const extractMediaAttachmentLinks = html => {
+export const extractMediaAttachmentLinks = (html: unknown): MediaAttachmentLink[] => {
   if (typeof html !== 'string' || html.length === 0) return [];
 
-  const found = new Map();
+  const found = new Map<string, MediaAttachmentLink>();
   const mediaRe = /<(img|video|audio|source)\b[^>]*\s(?:src)=['"]([^'"]+)['"][^>]*>/gi;
 
-  let match;
+  let match: RegExpExecArray | null;
   while ((match = mediaRe.exec(html)) !== null) {
     const tagName = match[1]?.toLowerCase();
     const src = match[2];
@@ -291,28 +317,34 @@ const extractMediaAttachmentLinks = html => {
   return Array.from(found.values());
 };
 
-const normalizeAttachment = item => {
+const normalizeAttachment = (item: unknown): AttachmentLink | null => {
   if (typeof item === 'string') {
     if (!URL_RE.test(item)) return null;
     return { type: 'Link', href: item, mediaType: inferMediaType(item) };
   }
 
   if (!item || typeof item !== 'object') return null;
+  const record = item as JsonRecord;
 
-  if (typeof item.href === 'string' && URL_RE.test(item.href)) {
-    return { ...item, type: item.type || 'Link', mediaType: item.mediaType || inferMediaType(item.href) };
+  if (typeof record.href === 'string' && URL_RE.test(record.href)) {
+    return { ...record, type: record.type || 'Link', mediaType: record.mediaType || inferMediaType(record.href) };
   }
 
-  if (typeof item.id === 'string' && URL_RE.test(item.id)) {
-    return { ...item, id: item.id, type: item.type || 'Link', mediaType: item.mediaType || inferMediaType(item.id) };
+  if (typeof record.id === 'string' && URL_RE.test(record.id)) {
+    return {
+      ...record,
+      id: record.id,
+      type: record.type || 'Link',
+      mediaType: record.mediaType || inferMediaType(record.id)
+    };
   }
 
   return null;
 };
 
-const mergeAttachments = (existing, fromContent) => {
-  const merged = [];
-  const seen = new Set();
+const mergeAttachments = (existing: unknown, fromContent: unknown): unknown => {
+  const merged: AttachmentLink[] = [];
+  const seen = new Set<unknown>();
 
   for (const item of [...toArray(existing), ...toArray(fromContent)]) {
     const normalized = normalizeAttachment(item);
@@ -329,27 +361,14 @@ const mergeAttachments = (existing, fromContent) => {
   return merged.length === 1 ? merged[0] : merged;
 };
 
-const toText = value => {
+const toText = (value: unknown): string => {
   if (typeof value !== 'string') return '';
   return sanitizeHtml(value, { allowedTags: [], allowedAttributes: {} }).replace(/\s+/g, ' ').trim();
 };
 
-const normalizeUrlForPreview = url => {
-  const links = toArray(url).map(normalizeLinkValue).filter(Boolean);
-  if (links.length === 0) return null;
-
-  const preferred = links.find(link => {
-    if (typeof link === 'string') return HTTPS_RE.test(link);
-    return HTTPS_RE.test(link.href) && (link.mediaType === 'text/html' || !link.mediaType);
-  });
-
-  if (!preferred) return null;
-  return typeof preferred === 'string' ? preferred : preferred.href;
-};
-
-const buildArticlePreview = article => {
+export const buildArticlePreview = (article: JsonRecord): JsonRecord | undefined => {
   if (article.preview && typeof article.preview === 'object') {
-    const preview = {
+    const preview: JsonRecord = {
       ...article.preview,
       type: NOTE_TYPE
     };
@@ -371,11 +390,11 @@ const buildArticlePreview = article => {
     return undefined;
   }
 
-  const parts = [];
+  const parts: string[] = [];
   if (nameText) parts.push(`<p><strong>${nameText}</strong></p>`);
   if (summaryText) parts.push(`<p>${summaryText}</p>`);
 
-  const preview = {
+  const preview: JsonRecord = {
     type: NOTE_TYPE,
     content: parts.join('')
   };
@@ -391,19 +410,20 @@ const buildArticlePreview = article => {
   return preview;
 };
 
-const isArticleType = object => {
+const isArticleType = (object: JsonRecord): boolean => {
   const type = object?.type || object?.['@type'];
   if (type === ARTICLE_TYPE) return true;
   if (Array.isArray(type)) return type.includes(ARTICLE_TYPE);
   return false;
 };
 
-const normalizeArticleObject = object => {
-  if (!object || typeof object !== 'object' || !isArticleType(object)) {
+// Returns non-Article values unchanged, otherwise a normalized copy of the Article.
+export const normalizeArticleObject = <T,>(object: T): T | JsonRecord => {
+  if (!object || typeof object !== 'object' || !isArticleType(object as JsonRecord)) {
     return object;
   }
 
-  const next = { ...object };
+  const next: JsonRecord = { ...(object as JsonRecord) };
   const { kind, value } = detectContentFormat(next);
 
   if (typeof next.name === 'string') {
@@ -435,30 +455,18 @@ const normalizeArticleObject = object => {
   return next;
 };
 
-const normalizeLongFormActivity = activity => {
+export const normalizeLongFormActivity = <T,>(activity: T): T | JsonRecord => {
   if (!activity || typeof activity !== 'object') return activity;
+  const record = activity as JsonRecord;
 
-  const type = activity.type || activity['@type'];
+  const type = record.type || record['@type'];
   if (type === 'Create' || type === 'Update') {
-    if (!activity.object || typeof activity.object !== 'object') return activity;
+    if (!record.object || typeof record.object !== 'object') return activity;
     return {
-      ...activity,
-      object: normalizeArticleObject(activity.object)
+      ...record,
+      object: normalizeArticleObject(record.object)
     };
   }
 
   return normalizeArticleObject(activity);
-};
-
-module.exports = {
-  ARTICLE_TYPE,
-  NOTE_TYPE,
-  FEP_B2B8_ALLOWED_TAGS,
-  FEP_B2B8_ALLOWED_ATTRIBUTES,
-  normalizeArticleObject,
-  normalizeLongFormActivity,
-  sanitizeLongFormContent,
-  normalizeArticleUrl,
-  buildArticlePreview,
-  extractMediaAttachmentLinks
 };

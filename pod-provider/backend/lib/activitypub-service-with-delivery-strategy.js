@@ -11,7 +11,7 @@ const {
   enqueueDeliveryHandoff,
   processDeliveryHandoffJob,
   startDeliveryHandoffRetention
-} = require('../utils/activitypub-delivery-handoff');
+} = require('../utils/activitypub-delivery-handoff.mts');
 
 const SUPPORTED_SEMAPPS_ACTIVITYPUB_VERSION = '1.3.6';
 const REMOTE_DELIVERY_MODES = new Set(['native', 'external']);

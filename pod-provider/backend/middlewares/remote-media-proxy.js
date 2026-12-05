@@ -39,7 +39,7 @@
  * is passed through unchanged, as before this middleware existed.
  */
 
-const { RemoteMediaLinks, readRemoteMediaSettings, originOf, linkKey } = require('../utils/remote-media-links');
+const { RemoteMediaLinks, readRemoteMediaSettings, originOf, linkKey } = require('../utils/remote-media-links.mts');
 
 const MEDIA_KEYS = new Set(['attachment', 'image', 'icon', 'preview']);
 // Keys whose untyped values are images (ActivityStreams range: Image | Link).

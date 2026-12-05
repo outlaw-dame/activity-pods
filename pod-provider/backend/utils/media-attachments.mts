@@ -1,5 +1,6 @@
-'use strict';
-const { cleanText } = require('./text-sanitize');
+import textSanitize from './text-sanitize.js';
+
+const { cleanText } = textSanitize;
 
 /**
  * FEP-1311: Media Attachments normalization for AP-side objects.
@@ -24,22 +25,26 @@ const { cleanText } = require('./text-sanitize');
  * LinkPreviewMiddleware) are passed through unchanged.
  */
 
+type JsonRecord = Record<string, unknown>;
+
+export type MediaApType = 'Image' | 'Video' | 'Audio';
+
 const URL_RE = /^https?:\/\//i;
 
 // MIME main type → ActivityStreams object type per FEP-1311
-const MIME_MAIN_TO_AP_TYPE = Object.freeze({
+const MIME_MAIN_TO_AP_TYPE: Readonly<Record<string, MediaApType>> = Object.freeze({
   image: 'Image',
   video: 'Video',
   audio: 'Audio'
 });
 
 // AP types that are valid FEP-1311 media attachment types
-const MEDIA_AP_TYPES = new Set(['Image', 'Video', 'Audio']);
+const MEDIA_AP_TYPES = new Set<unknown>(['Image', 'Video', 'Audio']);
 
-const IMAGE_OR_VIDEO = new Set(['Image', 'Video']);
+const IMAGE_OR_VIDEO: ReadonlySet<string> = new Set(['Image', 'Video']);
 
 // AP types that MAY represent media if their MIME type indicates it
-const CONVERTIBLE_AP_TYPES = new Set(['Document', 'Link']);
+const CONVERTIBLE_AP_TYPES = new Set<unknown>(['Document', 'Link']);
 
 // ---------------------------------------------------------------------------
 // Internal helpers
@@ -52,9 +57,9 @@ const CONVERTIBLE_AP_TYPES = new Set(['Document', 'Link']);
  * @param {string} url
  * @returns {string | undefined}
  */
-const inferMimeFromUrl = url => {
+export const inferMimeFromUrl = (url: unknown): string | undefined => {
   if (typeof url !== 'string') return undefined;
-  const path = url.split('?')[0].toLowerCase();
+  const path = (url.split('?')[0] as string).toLowerCase();
   if (path.endsWith('.jpg') || path.endsWith('.jpeg')) return 'image/jpeg';
   if (path.endsWith('.png')) return 'image/png';
   if (path.endsWith('.gif')) return 'image/gif';
@@ -79,9 +84,9 @@ const inferMimeFromUrl = url => {
  * @param {string | undefined} mimeType
  * @returns {'Image' | 'Video' | 'Audio' | null}
  */
-const inferApTypeFromMime = mimeType => {
+export const inferApTypeFromMime = (mimeType: unknown): MediaApType | null => {
   if (typeof mimeType !== 'string') return null;
-  const main = mimeType.split('/')[0].toLowerCase();
+  const main = (mimeType.split('/')[0] as string).toLowerCase();
   return MIME_MAIN_TO_AP_TYPE[main] ?? null;
 };
 
@@ -92,7 +97,7 @@ const inferApTypeFromMime = mimeType => {
  * @param {object} item
  * @returns {string | null}
  */
-const resolveSingleUrl = item => {
+const resolveSingleUrl = (item: JsonRecord): string | null => {
   if (Array.isArray(item.url)) return null; // multi-version array — keep as-is
   if (typeof item.url === 'string' && URL_RE.test(item.url)) return item.url;
   if (typeof item.href === 'string' && URL_RE.test(item.href)) return item.href;
@@ -105,7 +110,7 @@ const resolveSingleUrl = item => {
  * @param {object} src
  * @param {object} dst
  */
-const copyOptionalFields = (src, dst, type = dst.type ?? src.type) => {
+const copyOptionalFields = (src: JsonRecord, dst: JsonRecord, type: unknown = dst.type ?? src.type): void => {
   const normalizedAlt = resolveAttachmentAltText(src);
   if (normalizedAlt != null) dst.name = normalizedAlt;
   // Values from other servers are only kept when they are what they claim:
@@ -117,7 +122,7 @@ const copyOptionalFields = (src, dst, type = dst.type ?? src.type) => {
   if (height != null) dst.height = height;
   const duration = toDuration(src.duration);
   if (duration != null) dst.duration = duration;
-  if (Number.isSafeInteger(src.size) && src.size >= 0) dst.size = src.size;
+  if (Number.isSafeInteger(src.size) && (src.size as number) >= 0) dst.size = src.size;
   if (typeof src.digestMultibase === 'string' && DIGEST_MULTIBASE_RE.test(src.digestMultibase)) {
     dst.digestMultibase = src.digestMultibase;
   }
@@ -137,16 +142,17 @@ const copyOptionalFields = (src, dst, type = dst.type ?? src.type) => {
   if (icon != null) dst.icon = icon;
 };
 
-const toPoster = value => {
-  const candidate = Array.isArray(value) ? value[0] : value;
+const toPoster = (value: unknown): string | JsonRecord | null => {
+  const candidate: unknown = Array.isArray(value) ? value[0] : value;
   if (typeof candidate === 'string') return /^https:\/\/\S+$/.test(candidate) ? candidate : null;
   if (!candidate || typeof candidate !== 'object') return null;
-  if (candidate.type !== undefined && candidate.type !== 'Image') return null;
-  const url = typeof candidate.url === 'string' ? candidate.url : null;
+  const item = candidate as JsonRecord;
+  if (item.type !== undefined && item.type !== 'Image') return null;
+  const url = typeof item.url === 'string' ? item.url : null;
   if (!url || !/^https:\/\/\S+$/.test(url)) return null;
-  const poster = { type: 'Image', url };
-  if (typeof candidate.mediaType === 'string' && /^image\/[\w.+-]+$/.test(candidate.mediaType)) {
-    poster.mediaType = candidate.mediaType;
+  const poster: JsonRecord = { type: 'Image', url };
+  if (typeof item.mediaType === 'string' && /^image\/[\w.+-]+$/.test(item.mediaType)) {
+    poster.mediaType = item.mediaType;
   }
   return poster;
 };
@@ -161,13 +167,15 @@ const MAX_DIMENSION = 20_000;
 const BLURHASH_RE = /^[0-9A-Za-z#$%*+,\-.:;=?@[\]^_{|}~]{6,166}$/;
 const DIGEST_MULTIBASE_RE = /^[zuUmMfF][0-9A-Za-z+/=_-]{8,200}$/;
 
-const toDimension = value => {
+const toDimension = (value: unknown): number | null => {
   const number = typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : value;
-  return Number.isInteger(number) && number > 0 && number <= MAX_DIMENSION ? number : null;
+  return Number.isInteger(number) && (number as number) > 0 && (number as number) <= MAX_DIMENSION
+    ? (number as number)
+    : null;
 };
 
 // xsd:duration (ActivityStreams) or seconds.
-const toDuration = value => {
+const toDuration = (value: unknown): number | string | null => {
   if (typeof value === 'number') return Number.isFinite(value) && value >= 0 && value <= 86_400 * 7 ? value : null;
   if (
     typeof value === 'string' &&
@@ -180,7 +188,7 @@ const toDuration = value => {
 };
 
 // Mastodon's focal point: [x, y], each from -1 to 1.
-const toFocalPoint = value => {
+const toFocalPoint = (value: unknown): [number, number] | null => {
   if (!Array.isArray(value) || value.length !== 2) return null;
   const [x, y] = value;
   // Numbers only: coercing an object could run (or throw from) its toString.
@@ -213,8 +221,8 @@ const OPTIONAL_FIELDS = [
  * with every other property kept and the optional fields checked as in
  * copyOptionalFields (anything that fails is dropped).
  */
-const withCleanOptionalFields = item => {
-  const clean = {};
+const withCleanOptionalFields = (item: JsonRecord): JsonRecord => {
+  const clean: JsonRecord = {};
   copyOptionalFields(item, clean);
   const hasCamelBlurhash = Object.prototype.hasOwnProperty.call(item, 'blurHash');
   const unchanged =
@@ -226,7 +234,7 @@ const withCleanOptionalFields = item => {
   return Object.assign(next, clean);
 };
 
-const resolveAttachmentAltText = src => {
+const resolveAttachmentAltText = (src: JsonRecord): string | null => {
   const candidates = [src?.name, src?.description, src?.alt, src?.altText, src?.alt_text, src?.summary];
 
   for (const value of candidates) {
@@ -258,72 +266,79 @@ const resolveAttachmentAltText = src => {
  * @param {unknown} item
  * @returns {unknown} normalized item (same reference when nothing needs changing)
  */
-const normalizeMediaAttachment = item => {
+export const normalizeMediaAttachment = (item: unknown): unknown => {
   // ── Bare string URL ───────────────────────────────────────────────────────
   if (typeof item === 'string') {
     if (!URL_RE.test(item)) return item;
     const mime = inferMimeFromUrl(item);
     const apType = inferApTypeFromMime(mime);
     if (!apType) return item; // not a recognizable media URL, leave as-is
-    const normalized = { type: apType, url: item };
+    const normalized: JsonRecord = { type: apType, url: item };
     if (mime) normalized.mediaType = mime;
     return normalized;
   }
 
   if (!item || typeof item !== 'object') return item;
+  const record = item as JsonRecord;
 
-  const existingType = item.type;
+  const existingType = record.type;
 
   // ── Already a FEP-1311 media type (Image / Video / Audio) ─────────────────
   if (MEDIA_AP_TYPES.has(existingType)) {
     // An Image that names video bytes (a GIF the media pipeline published as
     // an MP4, say), or a Video that names image bytes: the type follows the
     // bytes. Audio is left alone (audio is often labelled video/mp4).
-    const typeOfBytes = inferApTypeFromMime(item.mediaType);
-    if (IMAGE_OR_VIDEO.has(existingType) && IMAGE_OR_VIDEO.has(typeOfBytes) && typeOfBytes !== existingType) {
-      return normalizeMediaAttachment({ ...item, type: typeOfBytes });
+    const typeOfBytes = inferApTypeFromMime(record.mediaType);
+    if (
+      typeof existingType === 'string' &&
+      typeOfBytes != null &&
+      IMAGE_OR_VIDEO.has(existingType) &&
+      IMAGE_OR_VIDEO.has(typeOfBytes) &&
+      typeOfBytes !== existingType
+    ) {
+      return normalizeMediaAttachment({ ...record, type: typeOfBytes });
     }
 
     // Multi-version url array is valid FEP-1311: keep its versions as they
     // are, but its alt text and sizes are checked like any other.
-    if (Array.isArray(item.url)) return withCleanOptionalFields(item);
+    if (Array.isArray(record.url)) return withCleanOptionalFields(record);
 
-    const url = resolveSingleUrl(item);
-    if (!url) return withCleanOptionalFields(item); // no resolvable URL — pass through
+    const url = resolveSingleUrl(record);
+    if (!url) return withCleanOptionalFields(record); // no resolvable URL — pass through
 
-    const mime = item.mediaType || inferMimeFromUrl(url);
-    const needsUrlFix = !item.url && item.href; // only href present
-    const needsMimeFix = !item.mediaType && mime;
+    const mime = record.mediaType || inferMimeFromUrl(url);
+    const needsUrlFix = !record.url && record.href; // only href present
+    const needsMimeFix = !record.mediaType && mime;
 
-    if (!needsUrlFix && !needsMimeFix) return withCleanOptionalFields(item); // already conformant
+    if (!needsUrlFix && !needsMimeFix) return withCleanOptionalFields(record); // already conformant
 
-    const normalized = { type: existingType, url };
+    const normalized: JsonRecord = { type: existingType, url };
     if (mime) normalized.mediaType = mime;
-    copyOptionalFields(item, normalized);
+    copyOptionalFields(record, normalized);
     return normalized;
   }
 
   // ── Convertible types: Document, Link ─────────────────────────────────────
   if (CONVERTIBLE_AP_TYPES.has(existingType)) {
     // Try to determine AP media type from existing MIME first
-    let apType = inferApTypeFromMime(item.mediaType);
+    let apType = inferApTypeFromMime(record.mediaType);
 
     // Fall back to inferring from the URL extension
     if (!apType) {
-      const url = resolveSingleUrl(item);
-      if (!url) return item; // no URL, can't determine — pass through
+      const url = resolveSingleUrl(record);
+      if (!url) return record; // no URL, can't determine — pass through
       apType = inferApTypeFromMime(inferMimeFromUrl(url));
     }
 
-    if (!apType) return item; // not a media attachment — pass through unchanged
+    if (!apType) return record; // not a media attachment — pass through unchanged
 
-    const url = resolveSingleUrl(item);
-    if (!url) return item;
+    const url = resolveSingleUrl(record);
+    if (!url) return record;
 
-    const mime = item.mediaType || inferMimeFromUrl(url);
-    const normalized = { type: apType, url };
+    const mime = record.mediaType || inferMimeFromUrl(url);
+    const normalized: JsonRecord = { type: apType, url };
     if (mime) normalized.mediaType = mime;
-    copyOptionalFields(item, normalized);
+    copyOptionalFields(record, normalized);
     return normalized;
   }
 
@@ -341,10 +356,10 @@ const normalizeMediaAttachment = item => {
  * @param {object} apObject - ActivityPub object with optional `attachment` field
  * @returns {object}
  */
-const normalizeObjectMediaAttachments = apObject => {
+export const normalizeObjectMediaAttachments = <T,>(apObject: T): T | JsonRecord => {
   if (!apObject || typeof apObject !== 'object') return apObject;
 
-  const raw = apObject.attachment;
+  const raw = (apObject as JsonRecord).attachment;
   if (raw == null) return apObject;
 
   const items = Array.isArray(raw) ? raw : [raw];
@@ -359,14 +374,7 @@ const normalizeObjectMediaAttachments = apObject => {
   if (!anyChanged) return apObject;
 
   return {
-    ...apObject,
+    ...(apObject as JsonRecord),
     attachment: normalized.length === 1 ? normalized[0] : normalized
   };
-};
-
-module.exports = {
-  inferMimeFromUrl,
-  inferApTypeFromMime,
-  normalizeMediaAttachment,
-  normalizeObjectMediaAttachments
 };

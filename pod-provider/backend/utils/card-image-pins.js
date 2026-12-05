@@ -16,12 +16,12 @@
  * the page's own image URL, as before; readers of our apps still get it
  * through the remote-media proxy.
  *
- * Settings: those of utils/remote-media-links.js (MEDIA_PIPELINE_INGRESS_URL,
+ * Settings: those of utils/remote-media-links.mts (MEDIA_PIPELINE_INGRESS_URL,
  * MEDIA_PIPELINE_TOKEN, POD_REMOTE_MEDIA_PROXY=false turns this off too).
  */
 
 const { randomUUID } = require('crypto');
-const { readRemoteMediaSettings } = require('./remote-media-links');
+const { readRemoteMediaSettings } = require('./remote-media-links.mts');
 
 const PIN_TIMEOUT_MS = 3000;
 

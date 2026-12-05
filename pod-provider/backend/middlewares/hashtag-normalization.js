@@ -1,6 +1,6 @@
 const { hasType } = require('@semapps/ldp');
-const { normalizeActivityPubObjectHashtags } = require('../utils/hashtags');
-const { normalizeEmojiReactionActivity } = require('../utils/emoji-reactions');
+const { normalizeActivityPubObjectHashtags } = require('../utils/hashtags.mts');
+const { normalizeEmojiReactionActivity } = require('../utils/emoji-reactions.mts');
 
 const shouldNormalizeActivityObject = activity => {
   if (!activity || typeof activity !== 'object') {

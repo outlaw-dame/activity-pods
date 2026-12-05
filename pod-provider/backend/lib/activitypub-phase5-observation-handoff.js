@@ -1,7 +1,7 @@
 'use strict';
 
-const { enqueueDeliveryHandoff } = require('../utils/activitypub-delivery-handoff');
-const { resolvePublicSearchConsent } = require('../utils/search-consent');
+const { enqueueDeliveryHandoff } = require('../utils/activitypub-delivery-handoff.mts');
+const { resolvePublicSearchConsent } = require('../utils/search-consent.mts');
 
 function activityObject(deliveryPlan) {
   const activity = deliveryPlan?.activity;

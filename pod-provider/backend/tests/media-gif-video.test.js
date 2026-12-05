@@ -29,7 +29,7 @@ jest.mock('@semapps/ldp', () => ({
 const MediaAudienceMiddleware = require('../middlewares/media-audience');
 const MediaAttachmentsMiddleware = require('../middlewares/media-attachments');
 const { readMediaPrivacySettings } = require('../utils/media-privacy-settings.mts');
-const { normalizeMediaAttachment } = require('../utils/media-attachments');
+const { normalizeMediaAttachment } = require('../utils/media-attachments.mts');
 
 const BASE = 'https://pod.example/';
 const ALICE = 'https://pod.example/alice';

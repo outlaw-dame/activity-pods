@@ -1,7 +1,7 @@
 const Redis = require('ioredis');
 const crypto = require('node:crypto');
 const { MoleculerError } = require('moleculer').Errors;
-const { randomToken, nowEpochSec, parseIntWithBounds } = require('../../utils/oauth-security');
+const { randomToken, nowEpochSec, parseIntWithBounds } = require('../../utils/oauth-security.mts');
 const {
   ISSUE_REFRESH, ROTATE_REFRESH, FAMILY_MAX_TOKENS,
   REVOKE_TTL_EXTRA_SECONDS, ID, CONSENT_ID, consentKey

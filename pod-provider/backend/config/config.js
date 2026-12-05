@@ -8,11 +8,12 @@ if (!(process.env.NODE_ENV === 'test' && process.env.PAPER_LOCAL_POD_DATA_PASSWO
   require('dotenv-flow').config();
 }
 
-const { parseAutomaticReconciliationLookbackMs } = require('../utils/activitypub-delivery-reconciliation-policy');
+const { parseAutomaticReconciliationLookbackMs } = require('../utils/activitypub-delivery-reconciliation-policy.mts');
 
-const { resolveTriplestoreSettings } = require('../utils/triplestore-config');
+const { resolveTriplestoreSettings, resolveTriplestoreMirrorSettings } = require('../utils/triplestore-config');
 
 const TRIPLESTORE = resolveTriplestoreSettings(process.env, { explicit: EXPLICIT_ENV });
+const TRIPLESTORE_MIRROR = resolveTriplestoreMirrorSettings(process.env, TRIPLESTORE.url);
 
 module.exports = {
   INSTANCE_NAME: process.env.SEMAPPS_INSTANCE_NAME,
@@ -38,6 +39,9 @@ module.exports = {
   SPARQL_ENDPOINT: TRIPLESTORE.url,
   JENA_USER: TRIPLESTORE.user,
   JENA_PASSWORD: TRIPLESTORE.password,
+  // Second store every Pod is copied and every write mirrored to while Pods move to Oxigraph; null when off
+  // (SEMAPPS_TRIPLESTORE_MIRROR_*, utils/triplestore-config.js and mixins/triplestore-mirror.js)
+  TRIPLESTORE_MIRROR,
   FUSEKI_BASE: process.env.SEMAPPS_FUSEKI_BASE,
   SKIP_ORPHAN_BLANK_NODE_CLEANUP: process.env.SEMAPPS_SKIP_ORPHAN_BLANK_NODE_CLEANUP === 'true',
   // ActivityPub delivery migration (APDM)

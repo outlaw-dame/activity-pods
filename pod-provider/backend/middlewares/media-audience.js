@@ -43,7 +43,7 @@
  * Failures to grant are logged and never fail the post.
  */
 
-const { readMediaPrivacySettings } = require('../utils/media-privacy-settings');
+const { readMediaPrivacySettings } = require('../utils/media-privacy-settings.mts');
 const { isProcessedPublicUrl, readerDeliveryUrl } = require('./media-file-access');
 const { originOf, readBindingSecret, readMediaOrigins } = require('../utils/media-delivery-binding');
 const {

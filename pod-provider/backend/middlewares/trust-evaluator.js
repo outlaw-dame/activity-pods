@@ -16,7 +16,7 @@
  *
  * Only domain-blocklist sources with a domain pattern are evaluated against
  * the activity here: they apply when the actor's host is that domain or one
- * of its subdomains (utils/domain-blocks.js). Other source types (relays,
+ * of its subdomains (utils/domain-blocks.mts). Other source types (relays,
  * lists, labelers, Fediseer, remote blocklist URLs) publish data this
  * middleware does not read, so they are logged as scope-only matches and
  * never block on their own.
@@ -25,7 +25,7 @@
 const { Errors } = require('moleculer');
 const { getDatasetFromUri } = require('@semapps/ldp');
 const { sanitizeSparqlQuery } = require('@semapps/triplestore');
-const { parseDomainPattern, hostOf, domainPatternMatchesHost } = require('../utils/domain-blocks');
+const { parseDomainPattern, hostOf, domainPatternMatchesHost } = require('../utils/domain-blocks.mts');
 
 const TRUST_SOURCE_CLASS = 'https://activitypods.org/ns/core#TrustSource';
 

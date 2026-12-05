@@ -5,6 +5,10 @@ name: Staging remote fetch shadow report
 # fetch. The summary shows domains and outcomes only, never fetched URLs,
 # because this repository's run pages are public.
 #
+# It also sums up the triplestore mirror (phase 3 of the move from Fuseki to
+# Oxigraph): Pods in sync, writes mirrored, reads compared and any difference,
+# as counts only (a Pod's name is its user's name).
+#
 # It uses the `staging` GitHub environment for its token, so that environment
 # must stay without required reviewers or these scheduled runs would wait.
 
@@ -44,6 +48,26 @@ jobs:
           node scripts/deploy/shadow-report.mjs "${RUNNER_TEMP}/logs.json"
         env:
           SHADOW_LOG_LIMIT: '5000'
+          HAS_TOKEN: ${{ secrets.RAILWAY_TOKEN != '' }}
+          RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
+          VAR_ENVIRONMENT_ID: ${{ vars.RAILWAY_ENVIRONMENT_ID }}
+          VAR_SERVICE_BACKEND: ${{ vars.RAILWAY_SERVICE_POD_BACKEND }}
+      - name: Read the triplestore mirror's lines from the backend's logs
+        run: |
+          set -euo pipefail
+          file=scripts/deploy/environments/staging.json
+          environment_id="${VAR_ENVIRONMENT_ID:-$(jq -r '.RAILWAY_ENVIRONMENT_ID // ""' "${file}")}"
+          service_id="${VAR_SERVICE_BACKEND:-$(jq -r '.RAILWAY_SERVICE_POD_BACKEND // ""' "${file}")}"
+          if [ "${HAS_TOKEN}" != true ] || [ -z "${environment_id}" ] || [ -z "${service_id}" ]; then
+            echo "::notice::Staging is not configured yet; no report."
+            exit 0
+          fi
+          node scripts/deploy/railway.mjs logs \
+            --service "${service_id}" --environment "${environment_id}" \
+            --filter "triplestore mirror" --limit "${MIRROR_LOG_LIMIT}" --out "${RUNNER_TEMP}/mirror-logs.json"
+          node scripts/deploy/mirror-report.mjs "${RUNNER_TEMP}/mirror-logs.json"
+        env:
+          MIRROR_LOG_LIMIT: '5000'
           HAS_TOKEN: ${{ secrets.RAILWAY_TOKEN != '' }}
           RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
           VAR_ENVIRONMENT_ID: ${{ vars.RAILWAY_ENVIRONMENT_ID }}

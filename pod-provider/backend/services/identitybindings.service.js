@@ -3,8 +3,8 @@ const urlJoin = require('url-join');
 const { ControlledContainerMixin } = require('@semapps/ldp');
 const { MIME_TYPES } = require('@semapps/mime-types');
 const { MoleculerError } = require('moleculer').Errors;
-const { assertUnfencedIdentityBindingMutation } = require('../utils/identitybinding-fence-policy');
-const { buildIndexPageQuery, validCursor } = require('../utils/identitybinding-index-query');
+const { assertUnfencedIdentityBindingMutation } = require('../utils/identitybinding-fence-policy.mts');
+const { buildIndexPageQuery, validCursor } = require('../utils/identitybinding-index-query.mts');
 
 const APODS = 'http://activitypods.org/ns/core#';
 

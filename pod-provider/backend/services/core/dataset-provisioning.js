@@ -79,6 +79,7 @@ module.exports = {
           // Prefer Fuseki admin creation to avoid known hangs in secure assembler creation.
           await this.createDatasetViaFusekiAdmin(dataset);
           await ctx.call('triplestore.dataset.waitForCreation', { dataset });
+          await this.mirrorNewDataset(ctx, dataset);
           await this.ensureSemappsNamedGraphs(ctx, dataset);
 
           return { dataset, created: true, strategy: 'fuseki_admin_tdb2' };
@@ -124,6 +125,17 @@ module.exports = {
           'DATASET_ADMIN_CREATE_FAILED',
           { dataset, status: response.status, details }
         );
+      }
+    },
+
+    // With the triplestore mirror on, a new Pod starts empty on the mirror too, so its writes are mirrored from the
+    // first one (mixins/triplestore-mirror.js). The mirror never fails a Pod's creation: it repairs itself.
+    async mirrorNewDataset(ctx, dataset) {
+      if (!CONFIG.TRIPLESTORE_MIRROR) return;
+      try {
+        await ctx.call('triplestore.mirror.datasetCreated', { dataset });
+      } catch (error) {
+        this.logger.warn(`triplestore mirror: could not register new dataset ${dataset}: ${error.message}`);
       }
     },
 

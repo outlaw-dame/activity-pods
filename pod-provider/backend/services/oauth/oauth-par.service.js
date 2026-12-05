@@ -1,6 +1,6 @@
 const Redis = require('ioredis');
 const { MoleculerError } = require('moleculer').Errors;
-const { randomToken, nowEpochSec, parseIntWithBounds } = require('../../utils/oauth-security');
+const { randomToken, nowEpochSec, parseIntWithBounds } = require('../../utils/oauth-security.mts');
 
 module.exports = {
   name: 'oauth-par',

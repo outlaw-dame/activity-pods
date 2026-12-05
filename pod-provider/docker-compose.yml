@@ -90,7 +90,7 @@ services:
   # here. Pinned by the digest the "Oxigraph image" workflow published from master.
   oxigraph:
     profiles: ['oxigraph']
-    image: ghcr.io/outlaw-dame/activitypods-oxigraph@sha256:a26fa4cfe59c39929efd6dea00bcf5c5b58244c143c0f81024174391b401331d
+    image: ghcr.io/outlaw-dame/activitypods-oxigraph@sha256:4f63fd215c7c07211e47988297aa4265fd85c1fee3c190f5ec04cbca7a9e99ea
     container_name: oxigraph
     volumes:
       - ./data/oxigraph:/data:z
@@ -108,7 +108,7 @@ services:
     environment:
       # The same secret as Fuseki's; the image refuses to start without one of at least 16 characters.
       ADMIN_PASSWORD: ${SEMAPPS_TRIPLESTORE_PASSWORD:-${SEMAPPS_JENA_PASSWORD:?Set a unique triplestore admin password in deployment secrets}}
-      # Pods kept open (about 1.5 MB each); the rest reopen on their next request. Tuned in phase 3 of the move.
+      # Pods kept open (about 0.8 MB each, measured); the rest reopen on their next request. Tuned in phase 3 of the move.
       MAX_OPEN_DATASETS: '${OXIGRAPH_MAX_OPEN_DATASETS:-200}'
     mem_limit: ${OXIGRAPH_MEMORY_LIMIT:-1g}
     healthcheck:

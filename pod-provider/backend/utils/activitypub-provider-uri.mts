@@ -1,19 +1,24 @@
-'use strict';
+export interface ProviderBase {
+  origin: string;
+  path: string;
+}
 
-let cachedBaseUri;
-let cachedMatcher;
+export type ProviderUriMatcher = (value: unknown) => boolean;
 
-function normalizeProviderPath(pathname) {
+let cachedBaseUri: unknown;
+let cachedMatcher: ProviderUriMatcher | undefined;
+
+export function normalizeProviderPath(pathname: string): string {
   const normalized = pathname.replace(/\/+$/u, '');
   return normalized.length > 0 ? normalized : '/';
 }
 
-function parseProviderBaseUrl(baseUri) {
+export function parseProviderBaseUrl(baseUri: unknown): ProviderBase {
   if (typeof baseUri !== 'string' || baseUri.length === 0) {
     throw new Error('ActivityPub provider URI matcher requires a configured base URI');
   }
 
-  let parsed;
+  let parsed: URL;
   try {
     parsed = new URL(baseUri);
   } catch {
@@ -33,13 +38,13 @@ function parseProviderBaseUrl(baseUri) {
   };
 }
 
-function createProviderUriMatcher(baseUri) {
+export function createProviderUriMatcher(baseUri: unknown): ProviderUriMatcher {
   const provider = parseProviderBaseUrl(baseUri);
 
   return value => {
     if (typeof value !== 'string' || value.length === 0) return false;
 
-    let candidate;
+    let candidate: URL;
     try {
       candidate = new URL(value);
     } catch {
@@ -55,23 +60,27 @@ function createProviderUriMatcher(baseUri) {
   };
 }
 
-function cachedProviderMatcher(baseUri) {
+function cachedProviderMatcher(baseUri: unknown): ProviderUriMatcher {
   if (baseUri !== cachedBaseUri || typeof cachedMatcher !== 'function') {
     const matcher = createProviderUriMatcher(baseUri);
     cachedBaseUri = baseUri;
     cachedMatcher = matcher;
+    return matcher;
   }
   return cachedMatcher;
 }
 
-function isProviderOwnedUri(value, baseUri) {
+export function isProviderOwnedUri(value: unknown, baseUri: unknown): boolean {
   return cachedProviderMatcher(baseUri)(value);
 }
 
-function partitionProviderUris(values, baseUri) {
+export function partitionProviderUris<T>(
+  values: Iterable<T> | null | undefined,
+  baseUri: unknown
+): { localUris: T[]; remoteUris: T[] } {
   const matcher = cachedProviderMatcher(baseUri);
-  const localUris = [];
-  const remoteUris = [];
+  const localUris: T[] = [];
+  const remoteUris: T[] = [];
 
   for (const value of values || []) {
     if (matcher(value)) localUris.push(value);
@@ -80,11 +89,3 @@ function partitionProviderUris(values, baseUri) {
 
   return { localUris, remoteUris };
 }
-
-module.exports = {
-  createProviderUriMatcher,
-  isProviderOwnedUri,
-  normalizeProviderPath,
-  parseProviderBaseUrl,
-  partitionProviderUris
-};

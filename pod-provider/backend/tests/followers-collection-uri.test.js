@@ -1,6 +1,6 @@
 'use strict';
 
-const { isPossibleFollowersCollectionUri } = require('../utils/followers-collection-uri');
+const { isPossibleFollowersCollectionUri } = require('../utils/followers-collection-uri.mts');
 
 describe('isPossibleFollowersCollectionUri', () => {
   test.each([

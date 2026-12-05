@@ -1,6 +1,6 @@
 'use strict';
 
-const { activityFingerprint } = require('../utils/apdm-activity-fingerprint');
+const { activityFingerprint } = require('../utils/apdm-activity-fingerprint.mts');
 const { FINGERPRINT_FN } = require('../scripts/patch-semapps-activitypub-combined-local-write');
 
 // The fingerprint the patched SemApps outbox, inbox and synchronizer compute.

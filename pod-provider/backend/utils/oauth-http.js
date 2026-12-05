@@ -3,7 +3,7 @@ const net = require('net');
 const http = require('http');
 const https = require('https');
 const fetch = require('node-fetch');
-const { assertHttpsUrl } = require('./oauth-security');
+const { assertHttpsUrl } = require('./oauth-security.mts');
 
 /**
  * SSRF guard for server-side fetches of user- or remote-supplied URLs.

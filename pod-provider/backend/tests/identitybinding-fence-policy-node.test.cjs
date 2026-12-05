@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const {
   FENCE_IRI, readFenceMarkers, assertUnfencedIdentityBindingMutation
-} = require('../utils/identitybinding-fence-policy');
+} = require('../utils/identitybinding-fence-policy.mts');
 
 const fenceValues = [
   '1', '9223372036854775807', '0', '', null, false, [],

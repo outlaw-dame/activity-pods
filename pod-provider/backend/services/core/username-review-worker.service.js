@@ -15,7 +15,7 @@
 
 const QueueService = require('moleculer-bull');
 const CONFIG = require('../../config/config');
-const { hashForLog } = require('../../utils/log-privacy');
+const { hashForLog } = require('../../utils/log-privacy.mts');
 
 const QUEUE_NAME = 'username.review';
 

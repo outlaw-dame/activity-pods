@@ -16,11 +16,15 @@ const fetch = require('node-fetch');
 const urlJoin = require('url-join');
 const { MoleculerError } = require('moleculer').Errors;
 
+// A store that stops answering must fail the deletion job, not hold it forever: Bull keeps renewing the lock of a job
+// whose worker is alive, so a hung request would leave the Pod's data in place with the job "active".
+const DEFAULT_TIMEOUT_MS = 30000;
+
 /**
  * The `delete` action for a SemApps DatasetService. Uses the service's own `settings.url`, `headers` and
  * `existingDatasets` (set up by DatasetService's `started`).
  */
-const datasetDeleteAction = () => ({
+const datasetDeleteAction = ({ timeoutMs = DEFAULT_TIMEOUT_MS } = {}) => ({
   params: {
     dataset: { type: 'string', min: 1 },
     iKnowWhatImDoing: { type: 'boolean' }
@@ -36,22 +40,38 @@ const datasetDeleteAction = () => ({
       throw new MoleculerError(`Invalid dataset name "${dataset}"`, 400, 'INVALID_DATASET_NAME', { dataset });
     }
 
-    const response = await fetch(urlJoin(this.settings.url, '$/datasets', encodeURIComponent(dataset)), {
-      method: 'DELETE',
-      headers: this.headers
-    });
-    // 404: already gone (a retried job, or deleted by hand)
-    if (!response.ok && response.status !== 404) {
-      throw new MoleculerError(
-        `Failed to delete dataset ${dataset}: ${response.status} ${response.statusText}`,
-        500,
-        'DATASET_DELETE_FAILED',
-        { dataset, status: response.status }
-      );
+    const failed = (reason, status) =>
+      new MoleculerError(`Failed to delete dataset ${dataset}: ${reason}`, 500, 'DATASET_DELETE_FAILED', {
+        dataset,
+        status
+      });
+    const request = async (method, ...path) => {
+      try {
+        return await fetch(urlJoin(this.settings.url, '$/datasets', ...path), {
+          method,
+          headers: this.headers,
+          timeout: timeoutMs
+        });
+      } catch (error) {
+        throw failed(
+          `${method} ${error.type === 'request-timeout' ? `timed out after ${timeoutMs} ms` : error.message}`
+        );
+      }
+    };
+
+    const response = await request('DELETE', encodeURIComponent(dataset));
+    if (response.status === 404) {
+      // Already gone (a retried job, or deleted by hand), unless the URL is wrong (a mis-set endpoint path, a proxy):
+      // a 404 counts as deleted only when the store's dataset list answers at the same base URL.
+      const list = await request('GET');
+      if (!list.ok) throw failed(`DELETE answered 404 and the dataset list answered ${list.status}`, 404);
+      this.logger?.warn(`Dataset ${dataset} was already deleted`);
+    } else if (!response.ok) {
+      throw failed(`${response.status} ${response.statusText}`, response.status);
     }
     this.existingDatasets?.delete(dataset);
     return { dataset, deleted: response.ok };
   }
 });
 
-module.exports = { datasetDeleteAction };
+module.exports = { datasetDeleteAction, DEFAULT_TIMEOUT_MS };

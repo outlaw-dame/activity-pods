@@ -1,4 +1,5 @@
 const { TripleStoreService, DatasetService } = require('@semapps/triplestore');
+const { MoleculerError } = require('moleculer').Errors;
 const CONFIG = require('../../config/config');
 const { assertNativeProtectedStorageReleased } = require('../utils/atproto-production-release-gate');
 const { datasetDeleteAction } = require('../../utils/triplestore-dataset-delete');
@@ -33,6 +34,11 @@ module.exports = {
           async waitForCreation(ctx) {
             // The separate administrator verified the signed dataset before acknowledging.
             if (!(await podData.exists(ctx.params.dataset))) throw new Error('Signed Pod dataset missing');
+          },
+          async delete() {
+            // This process has no admin access to the store in this mode (assertIsolated checks it), and SemApps'
+            // own delete would try to remove folders on disk: deleting a Pod belongs to the separate administrator.
+            throw new MoleculerError('Pod deletion is not available in local Pod data mode', 501, 'NOT_SUPPORTED');
           }
         },
         started: podData.assertIsolated

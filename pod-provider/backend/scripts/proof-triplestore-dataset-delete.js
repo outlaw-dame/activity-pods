@@ -88,6 +88,8 @@ const runCase = async ({ label }) => {
   );
   check(`${label}: the Pod holds its data before deletion`, await holdsSecret(name));
   const folderBefore = folderExists(name);
+  // Without this, a wrong DATA_DIR would make "the store removed the folder" pass without proving anything
+  if (folderBefore !== null) check(`${label}: the Pod's folder is where the proof looks for it`, folderBefore);
 
   let result;
   try {
@@ -98,10 +100,16 @@ const runCase = async ({ label }) => {
     return;
   }
   check(`${label}: the store no longer lists the Pod`, (await storeFetch(`$/datasets/${name}`)).status === 404);
+  try {
+    const again = await deleteThroughBackend(name);
+    check(`${label}: deleting it again (a retried job) is accepted as already done`, again.deleted === false);
+  } catch (error) {
+    check(`${label}: deleting it again (a retried job) is accepted as already done`, false, error.message);
+  }
   if (folderBefore !== null) {
     const after = folderExists(name);
     console.log(`     store folder on disk: before ${folderBefore}, after ${after}`);
-    check(`${label}: the store removed the Pod's folder itself`, !after);
+    check(`${label}: the store removed the Pod's folder itself`, folderBefore && !after);
   }
 
   await createDataset(name);

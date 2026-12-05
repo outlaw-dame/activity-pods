@@ -3,25 +3,34 @@ const { ServiceBroker } = require('moleculer');
 const { DatasetService } = require('@semapps/triplestore');
 const { datasetDeleteAction } = require('../utils/triplestore-dataset-delete');
 
-// A stand-in for the store's admin API that records each request and answers with a chosen status
-const startStore = async status => {
+// A stand-in for the store's admin API that records each request and answers DELETE with a chosen status, the
+// dataset list with another, and can hang instead of answering
+const startStore = async ({ status, listStatus = 200, hang = false }) => {
   const requests = [];
   const server = http.createServer((req, res) => {
     requests.push({ method: req.method, url: req.url, auth: req.headers.authorization });
-    res.statusCode = status;
+    if (hang) return;
+    res.statusCode = req.method === 'GET' ? listStatus : status;
     res.end();
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  return { url: `http://127.0.0.1:${server.address().port}/`, requests, close: () => server.close() };
+  return {
+    url: `http://127.0.0.1:${server.address().port}/`,
+    requests,
+    close: () => {
+      server.closeAllConnections();
+      server.close();
+    }
+  };
 };
 
-const run = async ({ status = 200, dataset = 'alice', confirm = true, fusekiBase }) => {
-  const store = await startStore(status);
+const run = async ({ status = 200, listStatus, hang, timeoutMs, dataset = 'alice', confirm = true, fusekiBase }) => {
+  const store = await startStore({ status, listStatus, hang });
   const broker = new ServiceBroker({ logger: false });
   broker.createService({
     mixins: [DatasetService],
     settings: { url: store.url, user: 'admin', password: 'pw', fusekiBase },
-    actions: { delete: datasetDeleteAction() }
+    actions: { delete: datasetDeleteAction({ timeoutMs }) }
   });
   await broker.start();
   try {
@@ -50,10 +59,22 @@ describe('Pod dataset deletion through the store admin API', () => {
     expect(result.deleted).toBe(true);
   });
 
-  test('an already deleted dataset (404) counts as deleted', async () => {
-    const { result, error } = await run({ status: 404 });
+  test('an already deleted dataset (404) is accepted once the dataset list answers at the same URL', async () => {
+    const { result, error, requests } = await run({ status: 404 });
     expect(error).toBeUndefined();
-    expect(result.deleted).toBe(false);
+    expect(result).toEqual({ dataset: 'alice', deleted: false });
+    expect(requests.map(r => `${r.method} ${r.url}`)).toEqual(['DELETE /$/datasets/alice', 'GET /$/datasets']);
+  });
+
+  test('a 404 from a wrong URL (no dataset list there) fails, so the Pod is not taken as deleted', async () => {
+    const { error } = await run({ status: 404, listStatus: 404 });
+    expect(error.type).toBe('DATASET_DELETE_FAILED');
+  });
+
+  test('a store that does not answer fails the deletion instead of holding it', async () => {
+    const { error } = await run({ hang: true, timeoutMs: 200 });
+    expect(error.type).toBe('DATASET_DELETE_FAILED');
+    expect(error.message).toMatch(/timed out after 200 ms/);
   });
 
   test('a store error is reported', async () => {
@@ -81,22 +102,31 @@ describe('Pod dataset deletion through the store admin API', () => {
     expect(requests).toHaveLength(0);
   });
 
-  test('the backend triplestore service installs this delete action', () => {
-    const saved = { ...process.env };
-    Object.assign(process.env, {
-      SEMAPPS_AVAILABLE_LOCALES: process.env.SEMAPPS_AVAILABLE_LOCALES || 'en',
-      SEMAPPS_AUTH_RESERVED_USER_NAMES: process.env.SEMAPPS_AUTH_RESERVED_USER_NAMES || 'admin',
-      SEMAPPS_SPARQL_ENDPOINT: 'http://127.0.0.1:1/'
-    });
+  test('the backend triplestore service installs this delete action', async () => {
+    const store = await startStore({ status: 200 });
+    const keys = ['SEMAPPS_AVAILABLE_LOCALES', 'SEMAPPS_AUTH_RESERVED_USER_NAMES', 'SEMAPPS_SPARQL_ENDPOINT'];
+    const saved = Object.fromEntries(keys.map(key => [key, process.env[key]]));
+    process.env.SEMAPPS_AVAILABLE_LOCALES = saved.SEMAPPS_AVAILABLE_LOCALES || 'en';
+    process.env.SEMAPPS_AUTH_RESERVED_USER_NAMES = saved.SEMAPPS_AUTH_RESERVED_USER_NAMES || 'admin';
+    process.env.SEMAPPS_SPARQL_ENDPOINT = store.url;
     try {
+      let schema;
       jest.isolateModules(() => {
-        const broker = new ServiceBroker({ logger: false });
-        broker.createService(require('../services/core/triplestore'));
-        const dataset = broker.getLocalService('triplestore.dataset');
-        expect(dataset.schema.actions.delete.handler.toString()).toContain('INVALID_DATASET_NAME');
+        schema = require('../services/core/triplestore');
       });
+      const broker = new ServiceBroker({ logger: false });
+      broker.createService(schema);
+      // Only the dataset subservice is started: the main service would wait for the store's other endpoints
+      await broker.getLocalService('triplestore.dataset')._start();
+      const result = await broker.call('triplestore.dataset.delete', { dataset: 'alice', iKnowWhatImDoing: true });
+      expect(result).toEqual({ dataset: 'alice', deleted: true });
+      expect(store.requests.map(r => `${r.method} ${r.url}`)).toEqual(['DELETE /$/datasets/alice']);
     } finally {
-      process.env = saved;
+      for (const [key, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+      store.close();
     }
   });
 });

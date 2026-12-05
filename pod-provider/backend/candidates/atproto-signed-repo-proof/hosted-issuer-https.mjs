@@ -172,7 +172,14 @@ async function send(transport, address, request) {
 // destinations, redirects, caller-provided MAC key, or automatic retries.
 export function openHostedIssuerClient() {
   const config = configLoader.loadHostedHelperConfig('coordinator');
-  const transport = transportLoader.loadHostedHelperTransport(config);
+  return makeHostedIssuerClient(config);
+}
+
+// Service-local composition with one verified configuration snapshot.
+export function makeHostedIssuerClient(config, transport = transportLoader.loadHostedHelperTransport(config)) {
+  if (config.authorization.role !== 'coordinator' || transport.role !== 'coordinator') throw unavailable();
+  config.assertCurrent();
+  transport.assertCurrent();
   let active = 0;
   let closed = false;
   return Object.freeze({

@@ -14,13 +14,14 @@ import mode from '../../utils/paper-release-mode.js';
 import providerScope from '../../utils/paper-deployment-scope.js';
 import wire from '../../services/utils/atproto-account-coordinator-client.js';
 import { createHostedIssuerRequest, verifyHostedIssuerResponse } from './hosted-claim-issuer-protocol.mjs';
+import { createHostedReserveRequest,verifyHostedReserveResponse,createHostedConsumeRequest,verifyHostedConsumeResponse } from './hosted-coordinator-protocol.mjs';
 import { verifyScopedDatasetClaim } from './dataset-claim-codec.mjs';
 import { issueBoundDatasetClaim } from './account-reservation-issuer.mjs';
 import { proveHostedIssuerNetwork } from './hosted-issuer-network-proof.mjs';
 import { proveHostedFusekiRecovery } from './hosted-fuseki-recovery-proof.mjs';
 import {
   openHostedPrecompletionAuthority, openHostedClaimLeaseAuthority,
-  makeAccountReservationAuthority, openHostedDatasetClaimIssuer, openHostedDatasetClaimAuthority
+  makeAccountReservationAuthority, openHostedDatasetClaimIssuer, openHostedDatasetClaimAuthority, openHostedCoordinatorProtocol
 } from './account-reservation-authority.mjs';
 
 const DB = 'atproto_signed_repo_proof_test';
@@ -582,6 +583,50 @@ try {
   console.log('HOSTED_DATASET_EXPIRED_RECONCILIATION '+JSON.stringify({realPg18:true,verifiedTls:true,
     actualLeaseExpiry:true,exactPermitAndDigest:true,wrongScopeDenied:true,withdrawalDenied:true,expiredPermitDenied:true,
     noProvisionOrCompletion:true,originalLeaseUnchanged:true,productionReleased:false}));
+  // Real protocol composition uses the same scoped TLS SQL adapter and
+  // independent issuer process. No production provider or ingress listener.
+  await root.query('UPDATE '+SCHEMA+'.hosted_reservation_scopes SET daily_limit=5');
+  await proveHostedIssuerNetwork({directory,certificateDirectory:path.dirname(savedEnv.PAPER_HOSTED_TLS_CA_FILE),
+    configFor,operator,trust,coordinatorExercise:async secret=>{
+      const grant={allowed:true,approvedApp:true,verifiedUser:true,capabilityId:'provider.account.provisioning',
+        appClientId:CLIENT_ID,username:'claimtest-'+crypto.randomBytes(5).toString('hex'),
+        idempotencyKey:crypto.randomUUID(),requestFingerprint:digest('hosted coordinator composed proof'),dailyLimit:5};
+      const options={secret,publicKey:claim.publicKey,providerOrigin:ORIGIN};
+      const request=()=>createHostedReserveRequest({grant,username:grant.username,appClientId:CLIENT_ID,secret});
+      const first=await openHostedCoordinatorProtocol();
+      let second;
+      try{
+        second=await openHostedCoordinatorProtocol();
+        assert.deepEqual(Object.keys(first).sort(),['close','consume','reserve']);
+        const requests=[request(),request()];
+        const results=await Promise.allSettled([first.reserve(requests[0]),second.reserve(requests[1])]);
+        assert.equal(results.filter(r=>r.status==='fulfilled').length,1);
+        const index=results.findIndex(r=>r.status==='fulfilled');
+        const response=results[index].value;
+        const receipt=verifyHostedReserveResponse({request:requests[index],response,...options});
+        assert.equal(receipt.admission.fenceToken,undefined);
+        assert.throws(()=>verifyHostedReserveResponse({request:requests[1-index],response,...options}));
+        await assert.rejects(first.reserve(request()));
+        const consumes=[createHostedConsumeRequest({...receipt,...options}),createHostedConsumeRequest({...receipt,...options})];
+        const consumed=await Promise.allSettled([first.consume(consumes[0]),second.consume(consumes[1])]);
+        assert.equal(consumed.filter(r=>r.status==='fulfilled').length,1);
+        const accepted=consumed.findIndex(r=>r.status==='fulfilled');
+        assert.deepEqual(verifyHostedConsumeResponse({request:consumes[accepted],response:consumed[accepted].value,...options}),{admitted:true});
+        assert.throws(()=>verifyHostedConsumeResponse({request:consumes[1-accepted],response:consumed[accepted].value,...options}));
+        await assert.rejects(second.consume(consumes[accepted]));
+        const ledger=await root.query('SELECT state,signup_claimed_at,lease_expires_at FROM '+SCHEMA+'.reservations WHERE reservation_id=$1',[receipt.admission.reservationId]);
+        assert.equal(ledger.rowCount,1);assert.equal(ledger.rows[0].state,'side_effects_started');
+        assert(ledger.rows[0].signup_claimed_at instanceof Date);
+        assert.equal(ledger.rows[0].lease_expires_at.getTime(),receipt.ticket.claim.expiresAtMs);
+        await fs.unlink(process.env.PAPER_HELPER_TRANSPORT_FILE);
+        await assert.rejects(first.reserve(request()));
+        await assert.rejects(second.consume(consumes[accepted]));
+        await assert.rejects(openHostedCoordinatorProtocol());
+      }finally{await Promise.allSettled([first.close(),second?.close()]);}
+      console.log('HOSTED_COORDINATOR_COMPOSED '+JSON.stringify({realPg18:true,verifiedTls:true,independentIssuerProcess:true,
+        oneReservationAcrossPools:true,oneSignupClaimAcrossPools:true,exactResponseBinding:true,noFenceExposed:true,
+        transportWithdrawalDenied:true,productionReleased:false}));
+    }});
   console.log('HOSTED_RESERVATION_TLS_PROOF ' + JSON.stringify({
     realPg18: true, verifiedTls: true, wrongHostnameDenied: true,
     exactRolePrivileges: true, scopeWithdrawalDenied: true, crossOwnerDenied: true,

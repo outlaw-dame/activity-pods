@@ -14,7 +14,7 @@ import { openHostedIssuerClient } from './hosted-issuer-https.mjs';
 const digest = cert => crypto.createHash('sha256').update(new crypto.X509Certificate(cert).raw).digest('hex');
 const denied = error => error?.code === 'HOSTED_ISSUER_TRANSPORT_UNAVAILABLE';
 export async function proveHostedIssuerNetwork({directory, certificateDirectory, configFor, operator, trust,
-  fence, dataset, ticket, secondDataset}){
+  fence, dataset, ticket, secondDataset, coordinatorExercise}){
   const before = {...process.env};
   const write = (file,value) => fs.writeFile(file,value,{mode:0o600});
   const caPem = await fs.readFile(path.join(certificateDirectory,'transport-ca.pem'),'utf8');
@@ -75,6 +75,13 @@ export async function proveHostedIssuerNetwork({directory, certificateDirectory,
     assert.equal(ready,true,'Independent issuer must start with its scoped login and private interface');
 
     apply(coordinator.env);
+    if(coordinatorExercise){
+      // Synthetic provider MAC is shared only by this disposable proof and
+      // the coordinator fixture. It never enters the issuer subprocess.
+      const fixture=JSON.parse(await fs.readFile(coordinator.env.PAPER_HELPER_CONFIG_FILE,'utf8'));
+      await coordinatorExercise(fixture.providerMacKey);
+      return;
+    }
     const client=openHostedIssuerClient();
     assert.deepEqual(await client.issue(fence,dataset),ticket);
     await assert.rejects(client.issue({...fence,fenceToken:crypto.randomUUID()},dataset),denied);

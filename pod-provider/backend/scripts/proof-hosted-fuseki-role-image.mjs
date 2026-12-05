@@ -1,40 +1,81 @@
 // Disposable actual container acceptance. Never uses operator secrets.
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import https from 'node:https';
+import tls from 'node:tls';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import {execFileSync} from 'node:child_process';
 import {setTimeout as sleep} from 'node:timers/promises';
 const image='paper-fuseki-hosted:ci',name='paper-hosted-role-proof',volume='paper-hosted-role-volume';
 const admin=crypto.randomBytes(32).toString('hex'),data=crypto.randomBytes(32).toString('hex');
 const generation=crypto.randomUUID(),dataset='claimtest-'+crypto.randomBytes(6).toString('hex');
+const domain='paper-fuseki.railway.internal';
+const tlsPassword=crypto.randomBytes(32).toString('hex');
+const tlsDir=fs.mkdtempSync(path.join(os.tmpdir(),'paper-fuseki-tls-'));
+const file=n=>path.join(tlsDir,n);
+const openssl=(...args)=>execFileSync('openssl',args,{stdio:'ignore',timeout:15000,
+  env:{...process.env,PAPER_FIXTURE_P12_PASSWORD:tlsPassword}});
+openssl('req','-x509','-newkey','rsa:2048','-nodes','-days','1','-keyout',file('ca.key'),'-out',file('ca.pem'),
+  '-subj','/CN=Disposable Fuseki TLS CA','-addext','basicConstraints=critical,CA:TRUE','-addext','keyUsage=critical,keyCertSign,cRLSign');
+openssl('req','-new','-newkey','rsa:2048','-nodes','-keyout',file('server.key'),'-out',file('server.csr'),'-subj','/CN='+domain);
+fs.writeFileSync(file('server.ext'),'basicConstraints=critical,CA:FALSE\nsubjectAltName=DNS:'+domain+'\nextendedKeyUsage=serverAuth\n');
+openssl('x509','-req','-in',file('server.csr'),'-CA',file('ca.pem'),'-CAkey',file('ca.key'),'-set_serial','1',
+  '-days','1','-extfile',file('server.ext'),'-out',file('server.pem'));
+openssl('pkcs12','-export','-inkey',file('server.key'),'-in',file('server.pem'),'-certfile',file('ca.pem'),
+  '-out',file('server.p12'),'-passout','env:PAPER_FIXTURE_P12_PASSWORD');
+const ca=fs.readFileSync(file('ca.pem')),cert=fs.readFileSync(file('server.pem'));
+const pin=crypto.createHash('sha256').update(new crypto.X509Certificate(cert).raw).digest('hex');
+const bundle=fs.readFileSync(file('server.p12')).toString('base64');
+fs.unlinkSync(file('ca.key'));fs.unlinkSync(file('server.key'));
 const {default:template}=await import('@semapps/triplestore/dist/templates/secure-dataset.ttl.js');
 const docker=(...args)=>execFileSync('docker',args,{encoding:'utf8',timeout:30000,stdio:['ignore','pipe','pipe']}).trim();
 const remove=()=>{try{docker('rm','-f',name);}catch{/* disposable cleanup */}};
 const baseEnv={PAPER_FUSEKI_MODE:'hosted-rehearsal',PAPER_FUSEKI_GENERATION_ID:generation,
-  PAPER_FUSEKI_PROVISIONER_PASSWORD:admin,PAPER_FUSEKI_DATA_PASSWORD:data};
+  PAPER_FUSEKI_PROVISIONER_PASSWORD:admin,PAPER_FUSEKI_DATA_PASSWORD:data,
+  PAPER_FUSEKI_TLS_PASSWORD:tlsPassword,PAPER_FUSEKI_TLS_PKCS12_B64:bundle};
 function start(overrides={}){
   const env={...baseEnv,...overrides};
-  docker('run','-d','--name',name,'--network','bridge','-p','127.0.0.1::3030',
+  docker('run','-d','--name',name,'--network','bridge','-p','127.0.0.1::3443',
     '--mount','type=volume,src='+volume+',dst=/fuseki,volume-nocopy',
     '--tmpfs','/dev/shm:rw,nosuid,nodev,noexec,size=1m,mode=1777',
     '--memory','1536m','--pids-limit','512',
     ...Object.entries(env).flatMap(([k,v])=>['-e',k+'='+v]),image);
 }
 async function ready(){
-  const port=docker('port',name,'3030/tcp').split(':').pop();
-  const url='http://127.0.0.1:'+port;
+  const port=docker('port',name,'3443/tcp').split(':').pop();
+  const url='https://127.0.0.1:'+port;
   for(let i=0;i<60;i++){
-    try{if((await fetch(url+'/$/ping',{signal:AbortSignal.timeout(1000)})).ok)return url;}catch{}
+    try{if((await req(url,'/$/ping')).status===200)return url;}catch{}
     if(docker('inspect','-f','{{.State.Running}}',name)!=='true')throw Error('Storage stopped before ready');
     await sleep(500);
   }
   throw Error('Storage readiness deadline');
 }
 const basic=(u,p)=>'Basic '+Buffer.from(u+':'+p).toString('base64');
-async function req(url,path,{credential,method='GET',type,body,principal}={}){
-  const r=await fetch(url+path,{method,redirect:'manual',signal:AbortSignal.timeout(5000),
-    headers:{...(credential?{authorization:credential}:{}),...(type?{'content-type':type}:{}),
-      ...(principal?{'X-SemappsUser':principal}:{}),accept:'application/sparql-results+json, application/json'},body});
-  return {status:r.status,body:await r.text()};
+async function req(url,route,{credential,method='GET',type,body,principal,tlsOverrides={}}={}){
+  const target=new URL(url);
+  return new Promise((resolve,reject)=>{
+    const request=https.request({host:target.hostname,port:Number(target.port),path:route,method,agent:false,
+      ca,servername:domain,minVersion:'TLSv1.2',rejectUnauthorized:true,
+      checkServerIdentity(host,peer){
+        const error=tls.checkServerIdentity(domain,peer);
+        if(error)return error;
+        if(host!==domain||crypto.createHash('sha256').update(peer.raw).digest('hex')!==pin)
+          return Error('Pinned peer mismatch');
+      },...tlsOverrides,
+      headers:{...(credential?{authorization:credential}:{}),...(type?{'content-type':type}:{}),
+        ...(principal?{'X-SemappsUser':principal}:{}),accept:'application/sparql-results+json, application/json'}},res=>{
+      const parts=[];let size=0;
+      res.on('data',chunk=>{size+=chunk.length;if(size>16384){request.destroy(Error('Oversized proof response'));return;}parts.push(chunk);});
+      res.once('error',reject);
+      res.once('end',()=>resolve({status:res.statusCode,body:Buffer.concat(parts).toString('utf8')}));
+    });
+    request.once('error',reject);
+    request.setTimeout(5000,()=>request.destroy(Error('Proof request deadline')));
+    request.end(body);
+  });
 }
 const a=basic('hosted-provisioner',admin),d=basic('admin',data);
 const denied=r=>assert([401,403,404].includes(r.status),'Expected access denial: '+r.status);
@@ -58,6 +99,13 @@ async function verify(url,credential=d){
 try{
   docker('volume','create',volume);
   start();let url=await ready();
+  await assert.rejects(req(url,'/$/ping',{tlsOverrides:{ca:undefined}}));
+  await assert.rejects(req(url,'/$/ping',{tlsOverrides:{servername:'wrong.railway.internal'}}));
+  await assert.rejects(req(url,'/$/ping',{tlsOverrides:{checkServerIdentity:()=>Error('Wrong certificate pin')}}));
+  await assert.rejects(fetch(url.replace('https:','http:')+'/$/ping',{signal:AbortSignal.timeout(2000)}));
+  // There is no additional plaintext listener, even inside the container.
+  assert.throws(()=>docker('exec',name,'wget','-q','-T','2','-O','/dev/null','http://127.0.0.1:3030/$/ping'));
+  assert.equal(docker('exec',name,'stat','-c','%a','/dev/shm/paper-fuseki/server.p12'),'600');
   const created=await req(url,'/$/datasets',{credential:a,method:'POST',type:'text/turtle',body:template.replaceAll('{dataset}',dataset)});
   assert([200,201,204].includes(created.status),'Dataset creation refused: '+created.status);
   const write=await req(url,'/'+dataset+'/update',{credential:d,method:'POST',type:'application/sparql-update',
@@ -75,11 +123,13 @@ try{
   await verify(url,basic('admin',replacement));
   remove();
   for(const overrides of [{PAPER_FUSEKI_GENERATION_ID:crypto.randomUUID()},
-    {PAPER_FUSEKI_PROVISIONER_PASSWORD:data},{ADMIN_PASSWORD:admin},{PAPER_FUSEKI_DATA_PASSWORD:'bad, admins'}]){
+    {PAPER_FUSEKI_PROVISIONER_PASSWORD:data},{ADMIN_PASSWORD:admin},{PAPER_FUSEKI_DATA_PASSWORD:'bad, admins'},
+    {PAPER_FUSEKI_TLS_PKCS12_B64:'invalid'},{PAPER_FUSEKI_TLS_PASSWORD:data}]){
     start(overrides);
     assert.equal(docker('wait',name),'64');remove();
   }
-  console.log('HOSTED_FUSEKI_ROLE_IMAGE realJena=true separateAdminData=true ordinaryAdminDenied=true persistentRestart=true credentialRotation=true generationMismatchDenied=true storageNativeCreationProvenance=false productionReleased=false');
+  console.log('HOSTED_FUSEKI_ROLE_IMAGE realJena=true separateAdminData=true ordinaryAdminDenied=true persistentRestart=true credentialRotation=true generationMismatchDenied=true nativeTls=true hostnameAndPinDenied=true plaintextDenied=true storageNativeCreationProvenance=false productionReleased=false');
 }finally{
   remove();try{docker('volume','rm',volume);}catch{/* runner cleanup */}
+  fs.rmSync(tlsDir,{recursive:true,force:true});
 }

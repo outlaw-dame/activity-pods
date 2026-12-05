@@ -37,6 +37,52 @@ describe('store-neutral triplestore settings', () => {
     expect(() => resolveTriplestoreSettings({ [name]: 'one', [alias]: 'two' })).toThrow(`set only ${name}`);
   });
 
+  test('a name set in the environment outranks the other name from a .env* file (the tracked .env.test)', () => {
+    const env = { SEMAPPS_TRIPLESTORE_URL: 'http://localhost:3050/', SEMAPPS_SPARQL_ENDPOINT: 'http://localhost:3040/' };
+    const explicit = new Set(['SEMAPPS_TRIPLESTORE_URL']);
+    expect(resolveTriplestoreSettings(env, { explicit }).url).toBe('http://localhost:3050/');
+  });
+
+  test('an old name set in the environment outranks a new name from a .env* file', () => {
+    const env = { SEMAPPS_TRIPLESTORE_PASSWORD: 'from-file', SEMAPPS_JENA_PASSWORD: 'from-env' };
+    expect(resolveTriplestoreSettings(env, { explicit: new Set(['SEMAPPS_JENA_PASSWORD']) }).password).toBe('from-env');
+  });
+
+  test.each([
+    ['both in the environment', new Set(['SEMAPPS_TRIPLESTORE_USER', 'SEMAPPS_JENA_USER'])],
+    ['both from .env* files', new Set()]
+  ])('different values %s still stop the backend', (_, explicit) => {
+    const env = { SEMAPPS_TRIPLESTORE_USER: 'one', SEMAPPS_JENA_USER: 'two' };
+    expect(() => resolveTriplestoreSettings(env, { explicit })).toThrow('set only SEMAPPS_TRIPLESTORE_USER');
+  });
+
+  test('config.js resolves the new URL name next to the tracked .env.test', () => {
+    const keys = ['NODE_ENV', 'SEMAPPS_TRIPLESTORE_URL', 'SEMAPPS_SPARQL_ENDPOINT', 'SEMAPPS_AVAILABLE_LOCALES', 'SEMAPPS_AUTH_RESERVED_USER_NAMES'];
+    const saved = Object.fromEntries(keys.map(key => [key, process.env[key]]));
+    delete process.env.SEMAPPS_SPARQL_ENDPOINT;
+    process.env.NODE_ENV = 'test';
+    process.env.SEMAPPS_TRIPLESTORE_URL = 'http://localhost:3050/';
+    process.env.SEMAPPS_AVAILABLE_LOCALES = saved.SEMAPPS_AVAILABLE_LOCALES || 'en';
+    process.env.SEMAPPS_AUTH_RESERVED_USER_NAMES = saved.SEMAPPS_AUTH_RESERVED_USER_NAMES || 'admin';
+    const cwd = process.cwd();
+    try {
+      // dotenv-flow reads the .env* files of the working directory: the backend's, where .env.test sets the old name
+      process.chdir(require('path').resolve(__dirname, '..'));
+      let config;
+      jest.isolateModules(() => {
+        config = require('../config/config');
+      });
+      expect(process.env.SEMAPPS_SPARQL_ENDPOINT).toBe('http://localhost:3040/');
+      expect(config.SPARQL_ENDPOINT).toBe('http://localhost:3050/');
+    } finally {
+      process.chdir(cwd);
+      for (const [key, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  });
+
   test('the password check list names both variables', () => {
     expect(TRIPLESTORE_PASSWORD_ENV).toEqual(['SEMAPPS_TRIPLESTORE_PASSWORD', 'SEMAPPS_JENA_PASSWORD']);
   });

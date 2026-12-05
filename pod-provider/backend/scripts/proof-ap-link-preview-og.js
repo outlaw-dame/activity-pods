@@ -98,7 +98,8 @@ async function run() {
       assert.strictEqual(og.title, 'My Page Title', 'og:title extracted');
       assert.strictEqual(og.description, 'A page description.', 'og:description extracted');
       assert.strictEqual(og.thumbUrl, 'https://example.com/thumb.png', 'og:image extracted');
-      assert.strictEqual(og.uri, 'https://example.com/canonical', 'og:url used as canonical uri');
+      // og:url on another host than the page is ignored: a page can't pass itself off as another site.
+      assert.strictEqual(og.uri, serverUrl(server), 'og:url on another host is not used as the card uri');
       console.log('  [ok] fetchOpenGraph success path');
     } finally {
       await stopServer(server);

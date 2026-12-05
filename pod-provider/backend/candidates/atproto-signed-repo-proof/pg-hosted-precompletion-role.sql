@@ -103,25 +103,25 @@ CREATE FUNCTION paper_account_reservation_proof.hosted_dataset_binding_is_live(
   p_provider text, p_app text, p_reservation uuid, p_fence uuid,
   p_dataset text, p_webid text
 ) RETURNS boolean
-LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
   PERFORM paper_account_reservation_proof.hosted_scope_quota(p_provider, p_app);
   RETURN paper_account_reservation_proof.dataset_binding_is_live(
     p_provider, p_app, p_reservation, p_fence, p_dataset, p_webid);
 END;
-$;
+$$;
 
 CREATE FUNCTION paper_account_reservation_proof.hosted_dataset_claim_lease(
   p_provider text, p_app text, p_reservation uuid, p_fence uuid,
   p_dataset text, p_webid text
 ) RETURNS timestamptz
-LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
   PERFORM paper_account_reservation_proof.hosted_scope_quota(p_provider, p_app);
   RETURN paper_account_reservation_proof.dataset_claim_lease(
     p_provider, p_app, p_reservation, p_fence, p_dataset, p_webid);
 END;
-$;
+$$;
 
 REVOKE ALL ON ALL FUNCTIONS IN SCHEMA paper_account_reservation_proof FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION paper_account_reservation_proof.hosted_reserve(

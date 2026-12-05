@@ -133,6 +133,7 @@ function readOwnerOnlyFile(filename) {
     if (length !== stat.size) refuse();
     return buffer.subarray(0, length).toString('utf8');
   } finally {
+    buffer.fill(0);
     fs.closeSync(fd);
   }
 }
@@ -255,7 +256,8 @@ function verifyHostedStagingAuthorization(text, {
   try {
     if (env.NODE_ENV !== 'production' || env.PAPER_RELEASE_MODE !== 'hosted-staging') refuse();
     // Never mix the test fuses with hosted staging.
-    if (Object.keys(env).some(name => name.endsWith('_DISPOSABLE'))) refuse();
+    if (Object.keys(env).some(name => name.endsWith('_DISPOSABLE') ||
+        name === 'PAPER_HELPER_AUTHORIZATION_FILE' || name === 'PAPER_HELPER_CONFIG_FILE')) refuse();
     if (HOSTED_PROVIDER_PRIVILEGED_ENV.some(name =>
       typeof env[name] === 'string' && env[name].length > 0)) refuse();
     const payload = verifySignedPayload(text, trustedKeys);

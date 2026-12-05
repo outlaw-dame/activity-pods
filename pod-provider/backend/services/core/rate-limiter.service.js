@@ -29,8 +29,8 @@
  */
 
 const Redis = require('ioredis');
-const { retryWithBackoff, CircuitBreaker, CircuitOpenError } = require('../../utils/backoff');
-const { sanitizeIp } = require('../../utils/sanitize');
+const { retryWithBackoff, CircuitBreaker, CircuitOpenError } = require('../../utils/backoff.mts');
+const { sanitizeIp } = require('../../utils/sanitize.mts');
 
 // ─── Bucket definitions ───────────────────────────────────────────────────────
 // windowSec: rolling window length in seconds

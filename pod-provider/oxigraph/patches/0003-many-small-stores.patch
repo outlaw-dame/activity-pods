@@ -1,0 +1,180 @@
+--- a/vendor/oxigraph/src/storage/rocksdb_wrapper.rs
++++ b/vendor/oxigraph/src/storage/rocksdb_wrapper.rs
+@@ -16,7 +16,7 @@
+ use std::cmp::min;
+ use std::collections::HashMap;
+ use std::error::Error;
+-use std::ffi::CString;
++use std::ffi::{c_int, CString};
+ use std::ops::Deref;
+ use std::path::{Path, PathBuf};
+ use std::ptr::NonNull;
+@@ -347,6 +347,15 @@
+             );
+             rocksdb_block_based_options_set_format_version(options, 5);
+             rocksdb_block_based_options_set_index_block_restart_interval(options, 16);
++            // Bloom filters in the table files (off unless ROCKSDB_BLOOM_BITS is set): an existence check on a
++            // key a table doesn't hold skips reading it. Older files without filters stay readable.
++            let bloom_bits = env_number("ROCKSDB_BLOOM_BITS", 0.0);
++            if bloom_bits > 0.0 {
++                rocksdb_block_based_options_set_filter_policy(
++                    options,
++                    rocksdb_filterpolicy_create_bloom_full(bloom_bits),
++                );
++            }
+             let cache = CACHE.get_or_init(|| {
+                 let size = std::env::var("BLOCK_CACHE_SIZE")
+                     .ok()
+@@ -402,6 +411,7 @@
+             rocksdb_options_set_info_log_level(options, 2); // We only log warnings
+             rocksdb_options_set_max_log_file_size(options, 1024 * 1024); // Only 1MB log size
+             rocksdb_options_set_recycle_log_file_num(options, 10); // We do not keep more than 10 log files
++            Self::scale_options(options);
+             if let Some(write_buffer_size) = db_options.write_buffer_size {
+                 rocksdb_options_set_write_buffer_size(options, write_buffer_size);
+             }
+@@ -425,6 +435,71 @@
+         }
+     }
+ 
++    /// Options for many small stores in one process (one per Pod). Each can be turned back to RocksDB's or
++    /// Oxigraph's previous behaviour through its environment variable; none changes the on-disk format.
++    unsafe fn scale_options(options: *mut rocksdb_options_t) {
++        struct SharedLogger(*mut rocksdb_logger_t);
++        unsafe impl Send for SharedLogger {}
++        unsafe impl Sync for SharedLogger {}
++        static LOGGER: OnceLock<SharedLogger> = OnceLock::new();
++        struct SharedWriteBufferManager(*mut rocksdb_write_buffer_manager_t);
++        unsafe impl Send for SharedWriteBufferManager {}
++        unsafe impl Sync for SharedWriteBufferManager {}
++        static WRITE_BUFFER_MANAGER: OnceLock<Option<SharedWriteBufferManager>> = OnceLock::new();
++        unsafe {
++            // One logger for every store, to the server's standard error, instead of a LOG file per store that
++            // opens with a full dump of the options (about 120 KB per Pod on disk, plus an open file and its
++            // buffer per open Pod). Errors only by default: RocksDB logs routine table reads as warnings.
++            if env_flag("ROCKSDB_SHARED_LOG", true) {
++                let logger = LOGGER.get_or_init(|| {
++                    let prefix = CString::new("rocksdb").unwrap();
++                    let level = env_number("ROCKSDB_LOG_LEVEL", 3.0) as c_int;
++                    let logger = rocksdb_logger_create_stderr_logger(level, prefix.as_ptr());
++                    assert!(!logger.is_null(), "rocksdb_logger_create_stderr_logger returned null");
++                    SharedLogger(logger)
++                });
++                rocksdb_options_set_info_log(options, logger.0);
++            }
++            // Compress every level. Oxigraph's level-style tuning leaves levels 0 and 1 uncompressed, and a Pod's
++            // whole store fits in them, so Pods were stored uncompressed. Files already written stay readable.
++            if env_flag("ROCKSDB_COMPRESS_ALL_LEVELS", true) {
++                let mut levels = [rocksdb_lz4_compression as c_int; 7];
++                rocksdb_options_set_compression_per_level(options, levels.as_mut_ptr(), levels.len());
++            }
++            // At most this many memtables per column family (Oxigraph's tuning allowed 6 and only flushed 2
++            // together: up to 24 MiB per column family, 12 column families per Pod). 0 keeps that.
++            let max_write_buffers = env_number("ROCKSDB_MAX_WRITE_BUFFERS", 2.0) as c_int;
++            if max_write_buffers > 0 {
++                rocksdb_options_set_max_write_buffer_number(options, max_write_buffers);
++                rocksdb_options_set_min_write_buffer_number_to_merge(options, 1);
++            }
++            // The write buffer of each store's log and manifest files (RocksDB starts each at 64 KiB and lets it
++            // grow to 1 MiB; a Pod's writes are a few KB)
++            let file_buffer = env_number("ROCKSDB_WRITABLE_FILE_BUFFER", f64::from(16 << 10)) as u64;
++            if file_buffer > 0 {
++                rocksdb_options_set_writable_file_max_buffer_size(options, file_buffer);
++            }
++            // Shards of each store's own table-file cache (RocksDB's default is 64 per store)
++            let shard_bits = env_number("ROCKSDB_TABLE_CACHE_SHARD_BITS", 2.0) as c_int;
++            if shard_bits >= 0 {
++                rocksdb_options_set_table_cache_numshardbits(options, shard_bits);
++            }
++            // One budget for the memtables of every open store (bytes; 0 = none, as before): past it, the
++            // largest memtables are flushed, so memory doesn't grow with the number of Pods written to at once
++            let manager = WRITE_BUFFER_MANAGER.get_or_init(|| {
++                let size = env_number("WRITE_BUFFER_MANAGER_SIZE", 0.0) as usize;
++                (size > 0).then(|| {
++                    let manager = rocksdb_write_buffer_manager_create(size, false);
++                    assert!(!manager.is_null(), "rocksdb_write_buffer_manager_create returned null");
++                    SharedWriteBufferManager(manager)
++                })
++            });
++            if let Some(manager) = manager {
++                rocksdb_options_set_write_buffer_manager(options, manager.0);
++            }
++        }
++    }
++
+     fn max_open_files_from_fd_limit(available_fd: u64, fd_reserve: u32) -> io::Result<i32> {
+         let fd_reserve = u64::from(fd_reserve);
+         let minimum_fd = fd_reserve + Self::MINIMUM_MAX_OPEN_FILES;
+@@ -465,6 +540,28 @@
+                 let options = rocksdb_options_create_copy(base_options);
+                 if !cf.use_iter {
+                     rocksdb_options_optimize_for_point_lookup(options, 128);
++                    // optimize_for_point_lookup gives the column family its own 128 MiB block cache, per store,
++                    // outside the shared one. Keep its table settings (bloom filter, hash index) on the shared cache.
++                    if env_flag("ROCKSDB_POINT_LOOKUP_SHARED_CACHE", true) {
++                        let table_options = Self::block_based_table_options();
++                        rocksdb_block_based_options_set_filter_policy(
++                            table_options,
++                            rocksdb_filterpolicy_create_bloom_full(10.0),
++                        );
++                        rocksdb_block_based_options_set_data_block_index_type(
++                            table_options,
++                            rocksdb_block_based_table_data_block_index_type_binary_search_and_hash as c_int,
++                        );
++                        rocksdb_block_based_options_set_data_block_hash_ratio(table_options, 0.75);
++                        rocksdb_options_set_block_based_table_factory(options, table_options);
++                        rocksdb_block_based_options_destroy(table_options);
++                    }
++                    // It also gives each memtable a bloom filter of 2% of the write buffer (about 84 KB per store
++                    // written to); a Pod's memtables are small enough to search without one
++                    let ratio = env_number("ROCKSDB_MEMTABLE_BLOOM_RATIO", 0.0);
++                    if ratio >= 0.0 {
++                        rocksdb_options_set_memtable_prefix_bloom_size_ratio(options, ratio);
++                    }
+                 }
+                 if cf.min_prefix_size > 0 {
+                     rocksdb_options_set_prefix_extractor(
+@@ -1350,6 +1447,17 @@
+ 
+ struct UnsafeEnv(*mut rocksdb_env_t);
+ 
++fn env_flag(name: &str, default: bool) -> bool {
++    std::env::var(name).map_or(default, |v| v != "false" && v != "0")
++}
++
++fn env_number(name: &str, default: f64) -> f64 {
++    std::env::var(name)
++        .ok()
++        .and_then(|v| v.parse().ok())
++        .unwrap_or(default)
++}
++
+ // Hack for OnceCell. OK because only written in OnceCell and used in a thread-safe way by RocksDB
+ unsafe impl Send for UnsafeEnv {}
+ unsafe impl Sync for UnsafeEnv {}
+--- a/vendor/oxrocksdb-sys/rocksdb/db/blob/blob_file_cache.h
++++ b/vendor/oxrocksdb-sys/rocksdb/db/blob/blob_file_cache.h
+@@ -59,7 +59,9 @@
+   HistogramImpl* blob_file_read_hist_;
+   std::shared_ptr<IOTracer> io_tracer_;
+ 
+-  static constexpr size_t kNumberOfMutexStripes = 1 << 7;
++  // 8 rather than 128 cache-line-sized mutexes: every column family of every open store has one of these caches
++  // (about 8 KB each, 12 per Oxigraph store), and blob files are never used
++  static constexpr size_t kNumberOfMutexStripes = 1 << 3;
+ };
+ 
+ }  // namespace ROCKSDB_NAMESPACE
+--- a/vendor/oxrocksdb-sys/rocksdb/db/table_cache.cc
++++ b/vendor/oxrocksdb-sys/rocksdb/db/table_cache.cc
+@@ -61,7 +61,9 @@
+ 
+ }  // anonymous namespace
+ 
+-const int kLoadConcurency = 128;
++// 16 rather than 128 cache-line-sized mutexes: every column family of every open store has a table cache (about
++// 8 KB each with 128, 12 per Oxigraph store), and a small store opens few table files at once
++const int kLoadConcurency = 16;
+ 
+ TableCache::TableCache(const ImmutableOptions& ioptions,
+                        const FileOptions* file_options, Cache* const cache,

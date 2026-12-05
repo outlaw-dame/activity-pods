@@ -2,7 +2,7 @@
 
 const { MIME_TYPES } = require('@semapps/mime-types');
 const { namedNode, triple } = require('@rdfjs/data-model');
-const { retryWithBackoff } = require('../utils/backoff');
+const { retryWithBackoff } = require('../utils/backoff.mts');
 
 const AS_CONTEXT_PREDICATE = 'https://www.w3.org/ns/activitystreams#context';
 const AS_ATTRIBUTED_TO_PREDICATE = 'https://www.w3.org/ns/activitystreams#attributedTo';

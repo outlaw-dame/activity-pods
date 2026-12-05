@@ -49,6 +49,8 @@ function loadRealService(client) {
       SPARQL_ENDPOINT: 'http://127.0.0.1:3041/',
       JENA_USER: 'admin', JENA_PASSWORD: 'fixture-admin-only'
     };
+    // The pure dataset name rule shared by every Pod creation path
+    if (name === '../../utils/pod-dataset-name') return require('../utils/pod-dataset-name');
     if (name === '../utils/atproto-dataset-admin-delegation') {
       return {createDelegatedDisposableDataset: client};
     }

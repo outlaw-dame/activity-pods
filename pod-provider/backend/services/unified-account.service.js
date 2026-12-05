@@ -1,4 +1,4 @@
-const { assertUnifiedRequest, assertUnifiedResult } = require('../utils/unified-identity-policy');
+const { assertUnifiedRequest, assertUnifiedResult } = require('../utils/unified-identity-policy.mts');
 const { MoleculerError } = require('moleculer').Errors;
 
 module.exports = {

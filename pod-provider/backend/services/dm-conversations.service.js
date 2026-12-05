@@ -15,7 +15,7 @@
 
 const crypto = require('crypto');
 const { getDatasetFromUri } = require('@semapps/ldp');
-const { retryWithBackoff } = require('../utils/backoff');
+const { retryWithBackoff } = require('../utils/backoff.mts');
 
 const DM_NS = 'https://activitypods.org/ns/dm#';
 const DCTERMS_NS = 'http://purl.org/dc/terms/';

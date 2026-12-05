@@ -4,8 +4,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const { test } = require('node:test');
-const index = require('../utils/identitybinding-index-query');
-const policy = require('../utils/identitybinding-fence-policy');
+const index = require('../utils/identitybinding-index-query.mts');
+const policy = require('../utils/identitybinding-fence-policy.mts');
 
 class MoleculerError extends Error {
   constructor(message, code, type) {
@@ -24,8 +24,8 @@ function serviceModule() {
     '@semapps/mime-types': { MIME_TYPES: { JSON: 'application/json' } },
     '@semapps/triplestore': { sanitizeSparqlQuery: x => x },
     moleculer: { Errors: { MoleculerError } },
-    '../utils/identitybinding-fence-policy': policy,
-    '../utils/identitybinding-index-query': index
+    '../utils/identitybinding-fence-policy.mts': policy,
+    '../utils/identitybinding-index-query.mts': index
   };
   vm.runInNewContext(fs.readFileSync(file, 'utf8'), {
     module, exports: module.exports, URL, Buffer, console, process,

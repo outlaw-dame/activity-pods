@@ -15,13 +15,23 @@
  * unchanged, so federation and signatures are untouched. Stored objects are
  * never modified; only the response is.
  *
- * Fields: media under `attachment`, `image` and `icon`, at any depth. Under
+ * Fields: media under `attachment`, `image`, `icon` and `preview`, at any depth. Under
  * `attachment` only items that are media are rewritten: type Image, Video,
  * Audio or Document, or a mediaType image/*, video/* or audio/*. Link
  * previews and other links (`{type: 'Link', mediaType: 'text/html'}`,
- * FEP-0ea0) are left as they are. Under `icon` and `image` an untyped value
- * is taken as an image. A media item's link may be `url`, `href`, or only
- * its `id`. Media of our own origins (this pod, the media CDN) is left alone.
+ * FEP-0ea0) are left as they are. Under `icon`, `image` and `preview` an
+ * untyped value is taken as an image. A media item's link may be `url`,
+ * `href`, or only its `id`. Media of our own origins (this pod, the media
+ * CDN) is left alone.
+ *
+ * A media object that is itself the post (PeerTube's top-level Video, an
+ * Audio from Funkwhale or Castopod) has its media links in its own `url`:
+ * those are proxied too, and its page links (text/html) left alone.
+ *
+ * Streaming manifests (HLS .m3u8, DASH .mpd) can't be proxied: they name
+ * their segments on the remote server, so a player would fetch those
+ * directly. They are removed, like media the pipeline refuses; the file
+ * links next to them (PeerTube lists MP4s too) stay, proxied.
  *
  * When the pipeline refuses a URL (blocked, taken down), that media is
  * removed from the response rather than handed to the app. When the
@@ -31,9 +41,12 @@
 
 const { RemoteMediaLinks, readRemoteMediaSettings, originOf, linkKey } = require('../utils/remote-media-links');
 
-const MEDIA_KEYS = new Set(['attachment', 'image', 'icon']);
+const MEDIA_KEYS = new Set(['attachment', 'image', 'icon', 'preview']);
 // Keys whose untyped values are images (ActivityStreams range: Image | Link).
-const IMAGE_KEYS = new Set(['image', 'icon']);
+const IMAGE_KEYS = new Set(['image', 'icon', 'preview']);
+// Types of objects that are media themselves when they are the post.
+const TOP_LEVEL_MEDIA_TYPES = new Set(['Video', 'Audio', 'Image']);
+const STREAM_MANIFEST_MIME = /^application\/(x-mpegurl|vnd\.apple\.mpegurl|dash\+xml)$/i;
 const MEDIA_OBJECT_TYPES = new Set(['Image', 'Video', 'Audio', 'Document']);
 const MEDIA_MIME = /^(image|video|audio)\//i;
 const READ_ACTIONS = new Set(['ldp.api.get', 'signature.proxy.api_query']);
@@ -71,6 +84,9 @@ const ownerOf = (value, inherited) => {
  * else (a typed Link to a page, a PropertyValue...), 'unknown' when it says
  * neither.
  */
+const isStreamManifest = value =>
+  Boolean(value) && typeof value === 'object' && typeof value.mediaType === 'string' && STREAM_MANIFEST_MIME.test(value.mediaType);
+
 const classify = value => {
   const types = typesOf(value);
   const mediaType = typeof value.mediaType === 'string' ? value.mediaType : '';
@@ -98,7 +114,12 @@ const stripMedia = (value, depth = 0) => {
 };
 
 /** Calls visit(url, owner) for each media URL under a media key; its return value replaces the URL. */
-const walkMedia = (root, visit, onTruncated = () => {}) => {
+/**
+ * onRemoved: called when a link is removed by policy alone (a streaming
+ * manifest), so a caller knows the response changed even with nothing to ask
+ * the pipeline about.
+ */
+const walkMedia = (root, visit, onTruncated = () => {}, onRemoved = () => {}) => {
   const tooDeep = depth => {
     if (depth <= MAX_DEPTH) return false;
     onTruncated();
@@ -125,7 +146,8 @@ const walkMedia = (root, visit, onTruncated = () => {}) => {
       if (rewritten === undefined) return undefined;
       next.id = rewritten;
     }
-    return walkObject(next, depth + 1, owner);
+    // Its links are done; walk the rest (nested media, an embedded author).
+    return walkObject(next, depth + 1, owner, true);
   };
 
   /** The url/href value of a media item: strings and untyped or media links are media. */
@@ -136,7 +158,32 @@ const walkMedia = (root, visit, onTruncated = () => {}) => {
       return value.map(entry => visitLinks(entry, depth + 1, owner)).filter(entry => entry !== undefined);
     }
     if (value && typeof value === 'object') {
+      if (isStreamManifest(value)) {
+        onRemoved();
+        return undefined;
+      }
       return classify(value) === 'other' ? walkObject(value, depth + 1, owner) : visitMediaObject(value, depth, owner);
+    }
+    return value;
+  };
+
+  /**
+   * The own `url` of a media object that is the post: media links are
+   * proxied, page links walked as they are, manifests removed. A bare string
+   * says nothing about what it is, so it is left alone.
+   */
+  const visitTopLevelUrls = (value, depth, owner) => {
+    if (tooDeep(depth)) return undefined;
+    if (typeof value === 'string') return value;
+    if (Array.isArray(value)) {
+      return value.map(entry => visitTopLevelUrls(entry, depth + 1, owner)).filter(entry => entry !== undefined);
+    }
+    if (value && typeof value === 'object') {
+      if (isStreamManifest(value)) {
+        onRemoved();
+        return undefined;
+      }
+      return classify(value) === 'media' ? visitMediaObject(value, depth, owner) : walkObject(value, depth + 1, owner);
     }
     return value;
   };
@@ -157,7 +204,7 @@ const walkMedia = (root, visit, onTruncated = () => {}) => {
     }
     return value;
   };
-  const walkObject = (value, depth, inheritedOwner) => {
+  const walkObject = (value, depth, inheritedOwner, linksDone = false) => {
     if (!value || typeof value !== 'object') return value;
     if (depth > MAX_DEPTH) {
       onTruncated();
@@ -166,8 +213,12 @@ const walkMedia = (root, visit, onTruncated = () => {}) => {
     if (Array.isArray(value)) return value.map(entry => walkObject(entry, depth + 1, inheritedOwner));
     const owner = ownerOf(value, inheritedOwner);
     const next = {};
+    const mediaPost = !linksDone && typesOf(value).some(type => TOP_LEVEL_MEDIA_TYPES.has(type));
     for (const [key, child] of Object.entries(value)) {
-      if (MEDIA_KEYS.has(key)) {
+      if (mediaPost && key === 'url') {
+        const rewritten = visitTopLevelUrls(child, depth + 1, owner);
+        if (rewritten !== undefined && !(Array.isArray(rewritten) && rewritten.length === 0)) next[key] = rewritten;
+      } else if (MEDIA_KEYS.has(key)) {
         const rewritten = visitMediaValue(child, depth + 1, owner, IMAGE_KEYS.has(key));
         if (rewritten !== undefined) next[key] = rewritten;
       } else if (child && typeof child === 'object') {
@@ -210,6 +261,7 @@ const RemoteMediaProxyMiddleware = ({ baseUrl, settings: settingsOverride, links
   const rewrite = async (body, logger) => {
     const remote = new Map();
     let truncated = false;
+    let removed = false;
     const scanned = walkMedia(
       body,
       (url, owner) => {
@@ -219,11 +271,14 @@ const RemoteMediaProxyMiddleware = ({ baseUrl, settings: settingsOverride, links
       },
       () => {
         truncated = true;
+      },
+      () => {
+        removed = true;
       }
     );
     // Nothing remote to link: hand back the body as is, unless media past the
-    // depth limit had to be removed (never pass unchecked media through).
-    if (remote.size === 0) return truncated ? { body: scanned, changed: true } : { body, changed: false };
+    // depth limit or a manifest had to be removed (never pass those through).
+    if (remote.size === 0) return truncated || removed ? { body: scanned, changed: true } : { body, changed: false };
     let map;
     // null: the pipeline answered for every URL. A Set: it could not answer
     // (down, or no links endpoint); URLs outside it pass through unchanged.
@@ -235,7 +290,7 @@ const RemoteMediaProxyMiddleware = ({ baseUrl, settings: settingsOverride, links
       map = error?.links instanceof Map ? error.links : new Map();
       answered = error?.answered instanceof Set ? error.answered : new Set();
       if (map.size === 0 && answered.size === 0)
-        return truncated ? { body: scanned, changed: true } : { body, changed: false };
+        return truncated || removed ? { body: scanned, changed: true } : { body, changed: false };
     }
     const next = walkMedia(body, (url, owner) => {
       if (!isHttpUrl(url) || !isRemote(url)) return url;

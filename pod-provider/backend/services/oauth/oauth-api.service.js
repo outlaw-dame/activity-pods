@@ -1,7 +1,7 @@
 const { MoleculerError } = require('moleculer').Errors;
 const { internalTokenMatches } = require('../../lib/internal-bearer-token');
 const { resolveOauthSessionSecret } = require('../../lib/oauth-session-secret');
-const { sanitizeErrorMessage, parseBoolean } = require('../../utils/oauth-security');
+const { sanitizeErrorMessage, parseBoolean } = require('../../utils/oauth-security.mts');
 const CONFIG = require('../../config/config');
 const crypto = require('crypto');
 

@@ -4,7 +4,7 @@ jest.mock('@semapps/ldp', () => ({
 }));
 
 const TrustEvaluatorMiddleware = require('../middlewares/trust-evaluator');
-const { parseDomainPattern, hostOf, domainPatternMatchesHost } = require('../utils/domain-blocks');
+const { parseDomainPattern, hostOf, domainPatternMatchesHost } = require('../utils/domain-blocks.mts');
 
 const { evaluateActivity, findActorDomainBlock, loadEnabledTrustSources, resolveTrustEvalMode } =
   TrustEvaluatorMiddleware;

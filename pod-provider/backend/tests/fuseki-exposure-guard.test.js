@@ -34,8 +34,24 @@ describe('compose port exposure', () => {
     // fuseki-server, optionally with Jetty settings (fuseki-runtime-contract.test.js pins those).
     expect(fuseki).toContain("command: ['/jena-fuseki/fuseki-server'");
     expect(fuseki).toContain('./docker/fuseki/hardened-entrypoint.sh:/opt/apods/hardened-entrypoint.sh:ro');
-    expect(fuseki).toMatch(/ADMIN_PASSWORD: \$\{SEMAPPS_JENA_PASSWORD:\?/);
+    expect(fuseki).toMatch(/ADMIN_PASSWORD: \$\{SEMAPPS_TRIPLESTORE_PASSWORD:-\$\{SEMAPPS_JENA_PASSWORD:\?/);
     expect(fuseki).toContain("'127.0.0.1:3030:3030'");
+  });
+});
+
+describe('Oxigraph service', () => {
+  const { text } = composeFiles.find(f => f.name === 'docker-compose.yml');
+  const start = text.indexOf('\n  oxigraph:');
+  const oxigraph = text.slice(start, text.indexOf('\n  mailcatcher:'));
+
+  test('is opt-in, pinned by digest, on loopback, with a required password and an open-file limit', () => {
+    expect(start).toBeGreaterThan(0);
+    expect(oxigraph).toContain("profiles: ['oxigraph']");
+    expect(oxigraph).toMatch(/image: ghcr\.io\/outlaw-dame\/activitypods-oxigraph@sha256:[0-9a-f]{64}\n/);
+    expect(oxigraph).toContain("'127.0.0.1:3031:3030'");
+    expect(oxigraph).toMatch(/ADMIN_PASSWORD: \$\{SEMAPPS_TRIPLESTORE_PASSWORD:-\$\{SEMAPPS_JENA_PASSWORD:\?/);
+    expect(oxigraph).toContain('soft: ${OXIGRAPH_NOFILE:-1048576}');
+    expect(oxigraph).toContain('mem_limit:');
   });
 });
 

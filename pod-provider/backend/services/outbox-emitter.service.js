@@ -4,7 +4,7 @@
 'use strict';
 
 const { ulid } = require('ulid');
-const { retryWithBackoff } = require('../utils/backoff');
+const { retryWithBackoff } = require('../utils/backoff.mts');
 const { validateDeliveryPlanV1 } = require('../utils/activitypub-delivery-plan');
 const { resolvePublicSearchConsent } = require('../utils/search-consent');
 const { extractHashtagsFromText } = require('../utils/hashtags');

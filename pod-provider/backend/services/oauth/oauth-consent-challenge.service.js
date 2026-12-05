@@ -1,7 +1,7 @@
 const Redis = require('ioredis');
 const crypto = require('crypto');
 const { MoleculerError } = require('moleculer').Errors;
-const { randomToken, nowEpochSec, parseIntWithBounds } = require('../../utils/oauth-security');
+const { randomToken, nowEpochSec, parseIntWithBounds } = require('../../utils/oauth-security.mts');
 
 function sha256(input) {
   return crypto.createHash('sha256').update(String(input), 'utf8').digest('hex');

@@ -1,7 +1,7 @@
 'use strict';
 
-const { startBullAgeRetention } = require('./bull-age-retention');
-const { MAX_AUTOMATIC_RECONCILIATION_LOOKBACK_MS } = require('./activitypub-delivery-reconciliation-policy');
+const { startBullAgeRetention } = require('./bull-age-retention.mts');
+const { MAX_AUTOMATIC_RECONCILIATION_LOOKBACK_MS } = require('./activitypub-delivery-reconciliation-policy.mts');
 
 const DELIVERY_HANDOFF_QUEUE = 'deliveryHandoff';
 const DELIVERY_HANDOFF_JOB_NAME = 'apdm-delivery-handoff-v1';

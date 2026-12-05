@@ -1,6 +1,8 @@
 const { StorageService } = require('@semapps/solid');
 const CONFIG = require('../../config/config');
 const urlJoin = require('url-join');
+const { MoleculerError } = require('moleculer').Errors;
+const { podDatasetNameProblem } = require('../../utils/pod-dataset-name');
 
 module.exports = {
   mixins: [StorageService],
@@ -19,6 +21,13 @@ module.exports = {
       if (shouldUseSecureDataset) {
         await ctx.call('dataset-provisioning.ensureSecureDataset', { dataset: username });
       } else {
+        const problem = podDatasetNameProblem(username);
+        if (problem) {
+          throw new MoleculerError(`Dataset name "${username}" is invalid: it ${problem}`, 400, 'INVALID_DATASET_NAME', {
+            dataset: username,
+            problem
+          });
+        }
         await ctx.call('triplestore.dataset.create', {
           dataset: username,
           secure: false

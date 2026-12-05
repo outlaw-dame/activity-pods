@@ -43,7 +43,7 @@
  * Failures to grant are logged and never fail the post.
  */
 
-const { readMediaPrivacySettings } = require('../utils/media-privacy-settings');
+const { readMediaPrivacySettings } = require('../utils/media-privacy-settings.mts');
 const { isProcessedPublicUrl } = require('./media-file-access');
 const {
   alignedExpiry,
@@ -51,7 +51,7 @@ const {
   signFileCapability,
   splitCapability,
   withCapability
-} = require('../utils/media-signing');
+} = require('../utils/media-signing.mts');
 
 const PUBLIC_AUDIENCE = new Set(['https://www.w3.org/ns/activitystreams#Public', 'as:Public', 'Public']);
 const OBJECT_BEARING_TYPES = new Set(['Create', 'Update']);
@@ -165,19 +165,40 @@ const actorOf = (activity, collectionUri) => {
   return null;
 };
 
-/** digestMultibase and media type of files the pipeline has processed for public delivery. */
-const describeProcessedFiles = async (ctx, files) => {
+/**
+ * What the pipeline recorded about each attached file, for the attachment:
+ *  - width, height, duration and blurhash describe the media itself, whatever
+ *    copy a reader gets, so every post carries them (Mastodon sizes the
+ *    preview box and paints the placeholder from them);
+ *  - mediaType (and digestMultibase, when recorded for exactly those bytes)
+ *    describe the processed public copy, so only a public post whose file is
+ *    already served from the public tier carries them.
+ */
+const describeProcessedFiles = async (ctx, files, { includeDigest }) => {
   const described = new Map();
   for (const resourceUri of files) {
     try {
       const file = await ctx.call('ldp.resource.get', { resourceUri, accept: 'application/ld+json', webId: 'system' });
-      const deliveryUrl = toArray(file?.url).find(value => typeof value === 'string');
-      const digest = typeof file?.digestMultibase === 'string' ? file.digestMultibase.trim() : '';
-      if (!digest || !isProcessedPublicUrl(file, deliveryUrl, resourceUri)) continue;
-      described.set(resourceUri, {
-        digestMultibase: digest,
-        mediaType: typeof file.mediaType === 'string' ? file.mediaType : undefined
-      });
+      const info = {};
+      for (const key of ['width', 'height']) {
+        const value = Number(file?.[key]);
+        if (Number.isInteger(value) && value > 0) info[key] = value;
+      }
+      if (typeof file?.duration === 'string' && /^P/.test(file.duration)) info.duration = file.duration;
+      const blurhash = typeof file?.blurhash === 'string' ? file.blurhash.trim() : '';
+      if (/^[0-9A-Za-z#$%*+,\-.:;=?@[\]^_{|}~]{6,}$/.test(blurhash)) info.blurhash = blurhash;
+      if (includeDigest) {
+        const deliveryUrl = toArray(file?.url).find(value => typeof value === 'string');
+        if (isProcessedPublicUrl(file, deliveryUrl, resourceUri)) {
+          // Readers get the processed copy: its type always, its digest when
+          // the pipeline recorded one for exactly those bytes (not for a
+          // video's playback rendition).
+          if (typeof file.mediaType === 'string') info.mediaType = file.mediaType;
+          const digest = typeof file?.digestMultibase === 'string' ? file.digestMultibase.trim() : '';
+          if (digest) info.digestMultibase = digest;
+        }
+      }
+      if (Object.keys(info).length > 0) described.set(resourceUri, info);
     } catch {
       // Not processed yet or unreadable: the attachment stays as written.
     }
@@ -185,19 +206,24 @@ const describeProcessedFiles = async (ctx, files) => {
   return described;
 };
 
-/** Adds digestMultibase and mediaType to attachment/image objects that point at a described file. */
+/** Adds what is known about each file to the attachment/image objects that point at it; the poster's own values win. */
 const addMediaDescriptions = (object, described) => {
   const describe = value => {
     if (Array.isArray(value)) return value.map(describe);
     if (!value || typeof value !== 'object') return value;
     const url = typeof value.url === 'string' ? value.url : typeof value.href === 'string' ? value.href : null;
-    const info = url ? described.get(url) : null;
-    if (!info || value.digestMultibase) return value;
-    return {
-      ...value,
-      digestMultibase: info.digestMultibase,
-      ...(info.mediaType ? { mediaType: info.mediaType } : {})
-    };
+    const info = url ? described.get(splitCapability(url).uri) : null;
+    if (!info) return value;
+    const { digestMultibase, mediaType, ...facts } = info;
+    const next = { ...value };
+    for (const [key, fieldValue] of Object.entries(facts)) {
+      if (next[key] === undefined || next[key] === null || next[key] === '') next[key] = fieldValue;
+    }
+    // Both describe the processed bytes readers are sent to, so the type the
+    // poster wrote (the upload's, say video/quicktime) yields to the served one.
+    if (mediaType) next.mediaType = mediaType;
+    if (digestMultibase && !value.digestMultibase) next.digestMultibase = digestMultibase;
+    return next;
   };
   const next = { ...object };
   for (const field of MEDIA_FIELDS) {
@@ -463,13 +489,12 @@ const MediaAudienceMiddleware = ({ baseUrl, settings: settingsOverride } = {}) =
         // another post relies on them; files already public stay as they were.
         const held = isPublic ? await holdPublic(ctx, files, logger) : [];
 
-        // Readers other than the owner are sent to the processed public copy
-        // (MediaFileAccessMiddleware), so a public post can describe those
-        // bytes: digestMultibase (FEP-1311 / Data Integrity) and their type.
-        if (isPublic) {
-          const described = await describeProcessedFiles(ctx, files);
-          if (described.size > 0) setPostedObject(addMediaDescriptions(postedObject(), described));
-        }
+        // Size, duration and placeholder for every post; for a public post,
+        // readers other than the owner are sent to the processed public copy
+        // (MediaFileAccessMiddleware), so it can also describe those bytes:
+        // digestMultibase (FEP-1311 / Data Integrity) and their type.
+        const described = await describeProcessedFiles(ctx, files, { includeDigest: isPublic });
+        if (described.size > 0) setPostedObject(addMediaDescriptions(postedObject(), described));
 
         let result;
         try {

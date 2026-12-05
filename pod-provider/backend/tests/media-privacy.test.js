@@ -23,9 +23,9 @@ jest.mock('@semapps/ldp', () => ({
 
 const MediaAudienceMiddleware = require('../middlewares/media-audience');
 const MediaFileAccessMiddleware = require('../middlewares/media-file-access');
-const signing = require('../utils/media-signing');
-const { readMediaPrivacySettings } = require('../utils/media-privacy-settings');
-const { signDeliveryBinding, verifyDeliveryBinding, bindingOf } = require('../utils/media-delivery-binding');
+const signing = require('../utils/media-signing.mts');
+const { readMediaPrivacySettings } = require('../utils/media-privacy-settings.mts');
+const { signDeliveryBinding, verifyDeliveryBinding, bindingOf } = require('../utils/media-delivery-binding.mts');
 
 const BASE = 'https://pod.example/';
 const ALICE = 'https://pod.example/alice';
@@ -265,6 +265,83 @@ describe('MediaAudienceMiddleware', () => {
       mediaType: 'image/webp',
       digestMultibase: digest
     });
+  });
+
+  test('every post carries the size, duration and blurhash the pipeline found; only a public one the digest', async () => {
+    const processed = {
+      [FILE]: {
+        id: FILE,
+        url: CDN_URL,
+        mediaType: 'image/webp',
+        digestMultibase: 'zQmYbWjGCcHg9fDBJrkn9ns5JuyhWt8Z6CzK2wT8dFYWfuP',
+        width: 640,
+        height: '480',
+        blurhash: 'LEHV6nWB2yk8pyo0adR*.7kCMdnj',
+        duration: 'PT2.5S',
+        'apods:mediaPipelineVisibility': 'public'
+      }
+    };
+    const facts = { width: 640, height: 480, blurhash: 'LEHV6nWB2yk8pyo0adR*.7kCMdnj', duration: 'PT2.5S' };
+
+    const followersOnly = await run(
+      {
+        type: 'Create',
+        actor: ALICE,
+        to: [`${ALICE}/followers`],
+        object: { type: 'Note', attachment: [{ type: 'Image', url: FILE, mediaType: 'image/png', name: 'alt' }] }
+      },
+      { typesByUri: { [FILE]: [FILE_TYPE] }, processed }
+    );
+    const shared = followersOnly.posted.object.attachment[0];
+    expect(shared).toMatchObject({ type: 'Image', mediaType: 'image/png', name: 'alt', ...facts });
+    expect(shared.digestMultibase).toBeUndefined();
+
+    const publicPost = await run(
+      {
+        type: 'Create',
+        actor: ALICE,
+        to: [PUBLIC],
+        object: { type: 'Note', attachment: [{ type: 'Image', url: FILE, mediaType: 'image/png', width: 100 }] }
+      },
+      { typesByUri: { [FILE]: [FILE_TYPE] }, processed }
+    );
+    expect(publicPost.posted.object.attachment[0]).toEqual({
+      type: 'Image',
+      url: FILE,
+      mediaType: 'image/webp',
+      digestMultibase: processed[FILE].digestMultibase,
+      ...facts,
+      width: 100 // what the poster wrote wins
+    });
+  });
+
+  test("a public video served as its playback MP4 advertises that type even without a digest", async () => {
+    const { posted } = await run(
+      {
+        type: 'Create',
+        actor: ALICE,
+        to: [PUBLIC],
+        object: { type: 'Note', attachment: [{ type: 'Video', url: FILE, mediaType: 'video/quicktime' }] }
+      },
+      {
+        typesByUri: { [FILE]: [FILE_TYPE] },
+        processed: {
+          [FILE]: { id: FILE, url: CDN_URL, mediaType: 'video/mp4', 'apods:mediaPipelineVisibility': 'public' }
+        }
+      }
+    );
+    expect(posted.object.attachment[0]).toEqual({ type: 'Video', url: FILE, mediaType: 'video/mp4' });
+  });
+
+  test('a malformed blurhash or duration on the file is not passed on', async () => {
+    const { posted } = await run(
+      { type: 'Create', actor: ALICE, to: [PUBLIC], object: { type: 'Note', attachment: [{ url: FILE }] } },
+      {
+        typesByUri: { [FILE]: [FILE_TYPE] },
+        processed: { [FILE]: { id: FILE, url: FILE, blurhash: '<script>', duration: '12', width: -3 } }
+      }
+    );
+    expect(posted.object.attachment[0]).toEqual({ url: FILE });
   });
 
   test('public read is in place before the post is delivered', async () => {
@@ -1043,6 +1120,45 @@ describe('media pipeline asset callback', () => {
     }
   });
 
+  test('the blurhash is stored as Mastodon spells it, and the digest only when the URL is the original', () => {
+    const image = methods.mergeMediaAsset(
+      { id: FILE, url: FILE, blurHash: 'old' },
+      {
+        assetId: 'abc',
+        ownerId: ALICE,
+        canonicalUrl: CDN_URL,
+        mimeType: 'image/webp',
+        visibility: 'public',
+        blurhash: 'LEHV6nWB2yk8pyo0adR*.7kCMdnj',
+        digestMultibase: 'zImage'
+      },
+      null,
+      [],
+      null
+    );
+    expect(image.blurhash).toBe('LEHV6nWB2yk8pyo0adR*.7kCMdnj');
+    expect(image.blurHash).toBeUndefined();
+    expect(image.digestMultibase).toBe('zImage');
+
+    // Video: readers get the playback rendition, other bytes than the digest describes.
+    const video = methods.mergeMediaAsset(
+      { id: FILE, url: FILE, digestMultibase: 'zStale' },
+      {
+        assetId: 'def',
+        ownerId: ALICE,
+        canonicalUrl: 'https://cdn.example/def.mp4',
+        mimeType: 'video/mp4',
+        visibility: 'public',
+        digestMultibase: 'zOriginal'
+      },
+      { url: 'https://cdn.example/def-720p.mp4', mediaType: 'video/mp4' },
+      [],
+      null
+    );
+    expect(video.url).toBe('https://cdn.example/def-720p.mp4');
+    expect(video.digestMultibase).toBeUndefined();
+  });
+
   test('a public result replaces a private one', () => {
     const existing = { id: FILE, url: FILE, 'apods:mediaPipelineVisibility': 'private' };
     const asset = {
@@ -1059,7 +1175,7 @@ describe('media pipeline asset callback', () => {
 });
 
 describe('MediaTakedownStatus', () => {
-  const { MediaTakedownStatus, sha256FromUrl } = require('../utils/media-takedown-status');
+  const { MediaTakedownStatus, sha256FromUrl } = require('../utils/media-takedown-status.mts');
   const SHA = '9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08';
 
   test('asks the pipeline by file URL and the content hash in the CDN URL, and caches the answer', async () => {

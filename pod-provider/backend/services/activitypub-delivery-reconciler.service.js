@@ -5,7 +5,7 @@ const Redis = require('ioredis');
 const { MIME_TYPES } = require('@semapps/mime-types');
 const { sanitizeSparqlQuery } = require('@semapps/triplestore');
 const CONFIG = require('../config/config');
-const { isProviderOwnedUri, partitionProviderUris } = require('../utils/activitypub-provider-uri');
+const { isProviderOwnedUri, partitionProviderUris } = require('../utils/activitypub-provider-uri.mts');
 const {
   buildDeliveryPlanV1,
   mapWithConcurrency,

@@ -7,7 +7,7 @@ const { createCandidate } = require('./postgres-account-lifecycle');
 const { createLocalSignupApp } = require('./local-signup-app');
 const { localNativeAccountStore } = require('./local-native-account-store');
 
-const { resolvePlcDirectory } = require('../utils/atproto-plc-directory-policy');
+const { resolvePlcDirectory } = require('../utils/atproto-plc-directory-policy.mts');
 
 const roles = {
   verifierPool: 'paper_browser_signup_verifier',

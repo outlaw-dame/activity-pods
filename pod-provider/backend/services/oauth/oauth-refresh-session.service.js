@@ -1,12 +1,12 @@
 const Redis = require('ioredis');
 const crypto = require('node:crypto');
 const { MoleculerError } = require('moleculer').Errors;
-const { randomToken, nowEpochSec, parseIntWithBounds } = require('../../utils/oauth-security');
+const { randomToken, nowEpochSec, parseIntWithBounds } = require('../../utils/oauth-security.mts');
 const {
   ISSUE_REFRESH, ROTATE_REFRESH, FAMILY_MAX_TOKENS,
   REVOKE_TTL_EXTRA_SECONDS, ID, CONSENT_ID, consentKey
-} = require('../../utils/oauth-refresh-atomic-policy');
-const pgEpoch = require('../../utils/oauth-pg-epoch-policy');
+} = require('../../utils/oauth-refresh-atomic-policy.mts');
+const pgEpoch = require('../../utils/oauth-pg-epoch-policy.mts');
 
 function invalid(code='INVALID_GRANT'){
   throw new MoleculerError('Refresh token is invalid or no longer authorized',

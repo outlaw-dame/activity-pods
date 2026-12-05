@@ -40,7 +40,7 @@ the same media had a permanent public URL. Rotating `POD_MEDIA_CAPABILITY_SECRET
 The pod and the media pipeline sidecar share `MEDIA_URL_SIGNING_SECRET` (32+ characters). A link is
 `<base>/_s/<exp>/<sig>/private/<name>/<role>` with
 `sig = base64url(HMAC-SHA256(secret, "apods-media-v1\n" + exp + "\n" + "private/<name>/"))`. One signature covers all
-renditions of an asset, including HLS/DASH segments. The algorithm lives in `pod-provider/backend/utils/media-signing.js`
+renditions of an asset, including HLS/DASH segments. The algorithm lives in `pod-provider/backend/utils/media-signing.mts`
 and in `media-pipeline-sidecar/src/storage/mediaSigning.ts` (mastopod-federation-architecture); both test suites pin
 the same vector. Expiries are rounded up to 5-minute windows so readers in one window share a URL and caches stay useful.
 

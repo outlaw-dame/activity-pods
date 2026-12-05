@@ -2,7 +2,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { startBullAgeRetention } = require('../utils/bull-age-retention');
+const { startBullAgeRetention } = require('../utils/bull-age-retention.mts');
 const {
   DELIVERY_HANDOFF_COMPLETED_RETENTION_MS,
   DELIVERY_HANDOFF_FAILED_RETENTION_MS,
@@ -10,7 +10,7 @@ const {
   DELIVERY_HANDOFF_QUEUE_OPTIONS,
   startDeliveryHandoffRetention
 } = require('../utils/activitypub-delivery-handoff');
-const { MAX_AUTOMATIC_RECONCILIATION_LOOKBACK_MS } = require('../utils/activitypub-delivery-reconciliation-policy');
+const { MAX_AUTOMATIC_RECONCILIATION_LOOKBACK_MS } = require('../utils/activitypub-delivery-reconciliation-policy.mts');
 
 function fakeTimers() {
   const intervals = [];

@@ -11,7 +11,7 @@ const {
   BINDING_PROPERTY,
   readBindingSecret,
   signDeliveryBinding
-} = require('../utils/media-delivery-binding');
+} = require('../utils/media-delivery-binding.mts');
 
 const JSON_LD = 'application/ld+json';
 const AS = 'https://www.w3.org/ns/activitystreams#';
@@ -552,7 +552,7 @@ module.exports = {
         next['apods:mediaPipelineVisibility'] = incomingVisibility;
         // The pod redirects readers to this URL only while this pod-signed
         // binding matches it: the file's own properties are writable by its
-        // owner through LDP (utils/media-delivery-binding.js).
+        // owner through LDP (utils/media-delivery-binding.mts).
         for (const key of BINDING_KEYS) delete next[key];
         const binding = signDeliveryBinding(existing?.id || existing?.['@id'], preferredUrl, readBindingSecret());
         if (binding) next[BINDING_PROPERTY] = binding;
@@ -578,14 +578,27 @@ module.exports = {
       if (typeof asset.size === 'number' && Number.isFinite(asset.size)) {
         next.size = asset.size;
       }
-      if (typeof asset.digestMultibase === 'string' && asset.digestMultibase.trim()) {
+      // digestMultibase describes the pipeline's original. Readers are sent to
+      // `url`, which for video is the playback rendition (other bytes), so the
+      // digest is only kept when `url` is that original.
+      if (keepCurrentDelivery) {
+        // url stays as it was; so does its digest
+      } else if (
+        typeof asset.digestMultibase === 'string' &&
+        asset.digestMultibase.trim() &&
+        preferredUrl === asset.canonicalUrl
+      ) {
         next.digestMultibase = asset.digestMultibase.trim();
+      } else {
+        delete next.digestMultibase;
       }
       if (Array.isArray(asset.focalPoint) && asset.focalPoint.length === 2) {
         next.focalPoint = asset.focalPoint;
       }
       if (typeof asset.blurhash === 'string' && asset.blurhash.trim()) {
-        next.blurHash = asset.blurhash.trim();
+        // Mastodon's spelling, a defined term (utils/media-jsonld-terms.js).
+        next.blurhash = asset.blurhash.trim();
+        delete next.blurHash;
       }
 
       const normalizedDuration = this.normalizeDuration(asset.duration);

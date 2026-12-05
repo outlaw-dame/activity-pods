@@ -27,8 +27,8 @@ const { MoleculerError } = require('moleculer').Errors;
 const QueueService = require('moleculer-bull');
 const { ActivitiesHandlerMixin } = require('@semapps/activitypub');
 const { assertSafeTarget, guardedAgent } = require('../utils/oauth-http');
-const { retryWithBackoff } = require('../utils/backoff');
-const { enforceUserRateLimit } = require('../utils/user-rate-limit');
+const { retryWithBackoff } = require('../utils/backoff.mts');
+const { enforceUserRateLimit } = require('../utils/user-rate-limit.mts');
 const { findActorDomainBlock } = require('../middlewares/trust-evaluator');
 const {
   AS_ALSO_KNOWN_AS,

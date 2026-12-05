@@ -191,6 +191,75 @@ describe('RemoteMediaProxyMiddleware: what counts as media', () => {
     expect(output.attachment.url[1].href).toBe(proxied('https://mastodon.example/v.mp4', BOB));
   });
 
+  test('preview images are proxied like other media', async () => {
+    const result = {
+      type: 'Note',
+      attributedTo: BOB,
+      attachment: [{ type: 'Video', url: 'https://mastodon.example/v.mp4', preview: { type: 'Image', url: REMOTE_IMG } }],
+      preview: REMOTE_AVATAR
+    };
+    const { output } = await run({ result, webId: ALICE });
+    expect(output.attachment[0].url).toBe(proxied('https://mastodon.example/v.mp4', BOB));
+    expect(output.attachment[0].preview.url).toBe(proxied(REMOTE_IMG, BOB));
+    expect(output.preview).toBe(proxied(REMOTE_AVATAR, BOB));
+  });
+
+  test("a PeerTube video: its page link stays, its MP4s are proxied, its HLS manifest is removed", async () => {
+    const MP4 = 'https://peertube.example/static/web-videos/abc-720.mp4';
+    const HLS = 'https://peertube.example/static/streaming-playlists/hls/abc/master.m3u8';
+    const PAGE = 'https://peertube.example/w/abc';
+    const result = {
+      id: 'https://peertube.example/videos/watch/abc',
+      type: 'Video',
+      attributedTo: BOB,
+      url: [
+        { type: 'Link', mediaType: 'text/html', href: PAGE },
+        { type: 'Link', mediaType: 'video/mp4', href: MP4, height: 720 },
+        { type: 'Link', mediaType: 'application/x-mpegURL', href: HLS, tag: [{ type: 'Link', mediaType: 'video/mp4', href: MP4 }] }
+      ],
+      icon: [{ type: 'Image', url: 'https://peertube.example/lazy-static/thumbnails/abc.jpg' }]
+    };
+    const { output, links } = await run({ result, webId: ALICE });
+    expect(output.id).toBe(result.id);
+    expect(output.url).toEqual([
+      { type: 'Link', mediaType: 'text/html', href: PAGE },
+      { type: 'Link', mediaType: 'video/mp4', href: proxied(MP4, BOB), height: 720 }
+    ]);
+    expect(output.icon[0].url).toBe(proxied('https://peertube.example/lazy-static/thumbnails/abc.jpg', BOB));
+    expect(links.calls.flat().map(entry => entry.url)).not.toContain(HLS);
+  });
+
+  test('a manifest is removed even when nothing else in the response needs a proxy link', async () => {
+    const HLS = 'https://peertube.example/static/streaming-playlists/hls/only/master.m3u8';
+    const result = { type: 'Video', attributedTo: BOB, url: [{ type: 'Link', mediaType: 'application/x-mpegURL', href: HLS }] };
+    const links = fakeLinks();
+    const { output } = await run({ result, webId: ALICE, links });
+    expect(output.url).toBeUndefined();
+    expect(links.calls).toEqual([]);
+    const asString = await run({
+      result: JSON.stringify(result),
+      webId: ALICE,
+      headers: { 'content-type': 'application/activity+json' }
+    });
+    expect(JSON.parse(asString.output).url).toBeUndefined();
+  });
+
+  test('a Note keeps its own url (its page) untouched', async () => {
+    const result = { type: 'Note', attributedTo: BOB, url: 'https://mastodon.example/@bob/1', attachment: [] };
+    const { output } = await run({ result, webId: ALICE });
+    expect(output.url).toBe('https://mastodon.example/@bob/1');
+  });
+
+  test('an audio post from Funkwhale or Castopod has its file proxied', async () => {
+    const result = {
+      type: 'Audio',
+      attributedTo: BOB,
+      url: [{ type: 'Link', mediaType: 'audio/mpeg', href: 'https://audio.example/listen/1.mp3' }]
+    };
+    const { output } = await run({ result, webId: ALICE });
+    expect(output.url[0].href).toBe(proxied('https://audio.example/listen/1.mp3', BOB));
+  });
+
   test('media given only by id is proxied (or removed if refused) like url and href', async () => {
     const result = {
       type: 'Note',

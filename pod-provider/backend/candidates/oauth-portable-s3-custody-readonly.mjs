@@ -296,7 +296,7 @@ export async function inspectPortableDatasetCreationReceipt({ticket,issuerPublic
   if(digestKey(witnessPublicKey)!==pinned.witnessKeySha256||digestKey(issuerPublicKey)===pinned.witnessKeySha256)
     deny('PORTABLE_WORM_SAMPLE_INVALID');
   const boundTicket=Object.freeze({claim:Object.freeze({...ticket.claim}),signature:ticket.signature});
-  const scope=createHash('sha256').update('paper:dataset-archive:provider:v1\\0').update(pinned.providerOrigin,'utf8').digest('hex');
+  const scope=createHash('sha256').update('paper:dataset-archive:provider:v1\0').update(pinned.providerOrigin,'utf8').digest('hex');
   const key='paper/dataset-witness/creation/v1/'+scope+'/'+pinned.storageServiceId+'/'+pinned.storageGenerationId+'/'+claim.reservationId;
   const sample=Object.freeze({key,versionId,sha256:pinned.receiptSha256});
   return inspectPortable({provider,endpoint,approvedEndpoint,reader,commands,bucket,sample,minRetentionDays,minRemainingDays,clock},

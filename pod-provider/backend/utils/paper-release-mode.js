@@ -81,7 +81,7 @@ function refuse() { throw new HostedStagingRefused(); }
 
 function exactKeys(value, keys) {
   return value !== null && typeof value === 'object' && !Array.isArray(value) &&
-    Object.keys(value).sort().join() === [...keys].sort().join();
+    Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
 }
 
 function railwayId(value) {
@@ -116,7 +116,7 @@ function canonicalBase64url(value, length) {
   return bytes;
 }
 
-function readAuthorizationFile(filename) {
+function readOwnerOnlyFile(filename) {
   if (typeof filename !== 'string' || !filename.startsWith('/')) refuse();
   let fd;
   try {
@@ -140,7 +140,8 @@ function readAuthorizationFile(filename) {
 // Distinct signed role documents use exactly the same envelope, time and
 // deployment checks. A provider authorization is never a helper capability.
 function verifySignedPayload(text, trustedKeys) {
-  if (!Array.isArray(trustedKeys) || trustedKeys.length === 0) refuse();
+  if (typeof text !== 'string' || Buffer.byteLength(text, 'utf8') > MAX_FILE_BYTES ||
+      !Array.isArray(trustedKeys) || trustedKeys.length === 0) refuse();
 
   const envelope = JSON.parse(text);
   if (!exactKeys(envelope, ['payload', 'signature'])) refuse();
@@ -216,8 +217,10 @@ function verifyHostedHelperAuthorization(text, expectedRole, {
         payload.privateDomain !== env.RAILWAY_PRIVATE_DOMAIN ||
         payload.privateDomain === payload.postgres.host ||
         payload.privateDomain === new URL(payload.fuseki).hostname ||
-        !/^[a-f0-9]{64}$/.test(payload.postgresCaSha256 || '') ||
-        !/^[a-f0-9]{64}$/.test(payload.claimIssuerKeySha256 || '')) refuse();
+        typeof payload.postgresCaSha256 !== 'string' ||
+        !/^[a-f0-9]{64}$/.test(payload.postgresCaSha256) ||
+        typeof payload.claimIssuerKeySha256 !== 'string' ||
+        !/^[a-f0-9]{64}$/.test(payload.claimIssuerKeySha256)) refuse();
     return Object.freeze({
       mode: payload.mode, role: payload.role,
       railwayProjectId: payload.railwayProjectId, railwayEnvironmentId: payload.railwayEnvironmentId,
@@ -235,7 +238,7 @@ function verifyHostedHelperAuthorization(text, expectedRole, {
 
 // Do not cache helper authorization, even across requests in the same process.
 function hostedHelperAuthorization(expectedRole, { env = process.env, now = () => Date.now() } = {}) {
-  const text = readAuthorizationFile(env.PAPER_HELPER_AUTHORIZATION_FILE);
+  const text = readOwnerOnlyFile(env.PAPER_HELPER_AUTHORIZATION_FILE);
   return verifyHostedHelperAuthorization(text, expectedRole, {
     env, now, trustedKeys: testTrustedKeys || TRUSTED_STAGING_AUTHORIZATION_KEYS
   });
@@ -296,7 +299,7 @@ let testTrustedKeys;
 function hostedStagingAuthorization({ env = process.env, now = () => Date.now() } = {}) {
   if (env.PAPER_RELEASE_MODE === undefined) return null;
   if (env.PAPER_RELEASE_MODE !== 'hosted-staging') refuse();
-  const text = readAuthorizationFile(env.PAPER_STAGING_AUTHORIZATION_FILE);
+  const text = readOwnerOnlyFile(env.PAPER_STAGING_AUTHORIZATION_FILE);
   return verifyHostedStagingAuthorization(text, {
     env, now, trustedKeys: testTrustedKeys || TRUSTED_STAGING_AUTHORIZATION_KEYS
   });
@@ -322,6 +325,7 @@ module.exports = {
   verifyHostedStagingAuthorization,
   verifyHostedHelperAuthorization,
   hostedHelperAuthorization,
+  readOwnerOnlyFile,
   hostedStagingAuthorization,
   isHostedStaging,
   releaseMode,

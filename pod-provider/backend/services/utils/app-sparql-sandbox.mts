@@ -1,5 +1,3 @@
-'use strict';
-
 /**
  * Access-controlled SPARQL for applications.
  *
@@ -24,26 +22,81 @@
  * Anything this module cannot classify is refused, never passed through.
  */
 
-const path = require('path');
-const { Worker } = require('worker_threads');
-const { MoleculerError } = require('moleculer').Errors;
+import path from 'path';
+import { Worker } from 'worker_threads';
+import moleculer from 'moleculer';
+
+const { MoleculerError } = moleculer.Errors;
 
 const LDP_CONTAINS = 'http://www.w3.org/ns/ldp#contains';
 const WEBACL_GRAPH = 'http://semapps.org/webacl';
-const MIME = {
+export const MIME = {
   JSON: 'application/ld+json',
   SPARQL_JSON: 'application/sparql-results+json',
   TURTLE: 'text/turtle',
   TRIPLE: 'application/n-triples'
 };
-const WORKER_PATH = path.join(__dirname, 'app-sparql-sandbox-worker.js');
+const WORKER_PATH = path.join(import.meta.dirname, 'app-sparql-sandbox-worker.mts');
 // An IRI we are willing to interpolate into a query: absolute, and free of
 // every character N-Triples/SPARQL forbid inside <...>.
 const SAFE_IRI = /^[a-z][a-z0-9+.-]*:[^\s<>"{}|\\^`]+$/i;
 
 const MODES = ['filtered', 'deny'];
 
-function readInt(env, name, fallback, min, max) {
+type Env = Record<string, string | undefined>;
+/** The parts of a Moleculer Context the sandbox uses. */
+export interface SandboxContext {
+  call: (action: string, params?: Record<string, unknown>, opts?: Record<string, unknown>) => Promise<unknown>;
+}
+export interface SandboxConfig {
+  mode: string;
+  maxQueryBytes: number;
+  maxResources: number;
+  maxTriples: number;
+  maxResultRows: number;
+  maxResultBytes: number;
+  timeoutMs: number;
+  workerHeapMb: number;
+  workerWasmMb: number;
+  aclConcurrency: number;
+  fetchChunkSize: number;
+}
+interface ScopeInput {
+  appUri: string;
+  podOwner: string;
+  dataset: unknown;
+  config: SandboxConfig;
+}
+export interface ReadableResources {
+  resources: string[];
+  containerOf: Map<string, string>;
+}
+/** What the worker answers on success. */
+type WorkerResult =
+  | { kind: 'boolean'; value: boolean }
+  | { kind: 'bindings'; rows: unknown[] }
+  | { kind: 'graph'; body: string };
+interface WorkerMessage {
+  ok: boolean;
+  result: WorkerResult;
+  code: string;
+  message: string;
+}
+export interface ShapedResult {
+  body: unknown;
+  responseType: string;
+}
+export interface AppSparqlQueryInput {
+  appUri: string;
+  podOwner: string;
+  dataset: unknown;
+  query: unknown;
+  accept: string;
+  config?: SandboxConfig;
+}
+type Authorization = Record<string, unknown>;
+
+function readInt(env: Env, name: string, fallback: number, min: number, max: number): number {
   const raw = env[name];
   if (raw === undefined || raw === '') return fallback;
   const value = Number(raw);
@@ -57,7 +110,7 @@ function readInt(env, name, fallback, min, max) {
  * Limits come from the environment so operators can tune them, but every one
  * has a bounded default and an invalid value fails closed.
  */
-function readSandboxConfig(env = process.env) {
+export function readSandboxConfig(env: Env = process.env): SandboxConfig {
   const mode = (env.APODS_APP_SPARQL_MODE || 'filtered').trim();
   if (!MODES.includes(mode)) throw new Error(`APODS_APP_SPARQL_MODE must be one of ${MODES.join(', ')}`);
   return {
@@ -77,18 +130,20 @@ function readSandboxConfig(env = process.env) {
   };
 }
 
-const forbidden = message => new MoleculerError(message, 403, 'FORBIDDEN');
+const forbidden = (message: string) => new MoleculerError(message, 403, 'FORBIDDEN');
 
-const asArray = value => (value === undefined || value === null ? [] : [].concat(value));
-const asUri = value => (value && typeof value === 'object' ? value.id || value['@id'] : value);
+const asArray = (value: unknown): unknown[] =>
+  value === undefined || value === null ? [] : ([] as unknown[]).concat(value);
+const asUri = (value: unknown): unknown =>
+  value && typeof value === 'object' ? (value as Authorization).id || (value as Authorization)['@id'] : value;
 
-async function mapWithConcurrency(items, concurrency, fn) {
+async function mapWithConcurrency<T>(items: T[], concurrency: number, fn: (item: T) => Promise<void>): Promise<void> {
   let next = 0;
   const runners = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
     while (next < items.length) {
       const index = next;
       next += 1;
-      await fn(items[index]);
+      await fn(items[index]!);
     }
   });
   await Promise.all(runners);
@@ -99,17 +154,21 @@ async function mapWithConcurrency(items, concurrency, fn) {
  * from. Containers are scoped by the app's own acl:Read data authorizations
  * for this Pod, then every resource is checked against WebACL as the app.
  */
-async function listReadableResources(ctx, { appUri, podOwner, dataset, config }) {
+export async function listReadableResources(
+  ctx: SandboxContext,
+  { appUri, podOwner, dataset, config }: ScopeInput
+): Promise<ReadableResources> {
   const ownerPrefix = podOwner.endsWith('/') ? podOwner : `${podOwner}/`;
   const opts = { meta: { dataset } };
-  const isLocal = uri => typeof uri === 'string' && uri.startsWith(ownerPrefix) && SAFE_IRI.test(uri);
+  const isLocal = (uri: unknown): uri is string =>
+    typeof uri === 'string' && uri.startsWith(ownerPrefix) && SAFE_IRI.test(uri);
 
   if (!SAFE_IRI.test(appUri)) throw forbidden('Invalid application identifier');
 
   const authorizations = asArray(await ctx.call('data-authorizations.getForApp', { appUri, podOwner }, opts));
 
-  const containers = new Set();
-  for (const authorization of authorizations) {
+  const containers = new Set<string>();
+  for (const authorization of authorizations as Authorization[]) {
     // getForApp already filters on these; re-check so a wrong row cannot widen scope.
     if (asUri(authorization['interop:grantee']) !== appUri) continue;
     if (asUri(authorization['interop:dataOwner']) !== podOwner) continue;
@@ -126,7 +185,7 @@ async function listReadableResources(ctx, { appUri, podOwner, dataset, config })
     if (isLocal(containerUri)) containers.add(containerUri);
   }
 
-  const containerOf = new Map();
+  const containerOf = new Map<string, string>();
   for (const containerUri of containers) {
     for (const uri of asArray(await ctx.call('ldp.container.getUris', { containerUri }, opts))) {
       // Remote and mirrored resources are out of scope: default deny.
@@ -148,23 +207,23 @@ async function listReadableResources(ctx, { appUri, podOwner, dataset, config })
   // the container's default ACL names the application directly with acl:Read,
   // every resource it contains is readable and one ASK replaces N checks.
   // Otherwise each resource goes through webacl.resource.hasRights as the app.
-  const inheritsRead = new Set();
+  const inheritsRead = new Set<string>();
   for (const containerUri of containers) {
     if (await containerDefaultGrantsRead(ctx, { containerUri, appUri, dataset })) inheritsRead.add(containerUri);
   }
 
-  const readable = [];
-  const toCheck = [];
+  const readable: string[] = [];
+  const toCheck: string[] = [];
   for (const [uri, containerUri] of containerOf) {
     if (inheritsRead.has(containerUri)) readable.push(uri);
     else toCheck.push(uri);
   }
   await mapWithConcurrency(toCheck, config.aclConcurrency, async resourceUri => {
-    const rights = await ctx.call(
+    const rights = (await ctx.call(
       'webacl.resource.hasRights',
       { resourceUri, rights: { read: true }, webId: appUri },
       opts
-    );
+    )) as { read?: unknown } | null | undefined;
     if (rights && rights.read === true) readable.push(resourceUri);
   });
   readable.sort();
@@ -172,7 +231,10 @@ async function listReadableResources(ctx, { appUri, podOwner, dataset, config })
   return { resources: readable, containerOf };
 }
 
-async function containerDefaultGrantsRead(ctx, { containerUri, appUri, dataset }) {
+async function containerDefaultGrantsRead(
+  ctx: SandboxContext,
+  { containerUri, appUri, dataset }: { containerUri: string; appUri: string; dataset: unknown }
+): Promise<boolean> {
   // Same pattern webacl.resource.hasRights matches for an inherited default
   // (AUTHORIZATION_NODE_QUERY with acl:default), restricted to a direct agent.
   const granted = await ctx.call('triplestore.query', {
@@ -193,7 +255,7 @@ async function containerDefaultGrantsRead(ctx, { containerUri, appUri, dataset }
   return granted === true;
 }
 
-function constructQuery(resourceUris) {
+export function constructQuery(resourceUris: string[]): string {
   // Mirrors ldp.resource.get: the resource's own triples and the blank-node
   // trees hanging off them, from the default graph only (never GRAPH ?g).
   return `
@@ -213,10 +275,13 @@ function constructQuery(resourceUris) {
     }`;
 }
 
-async function copyReadableTriples(ctx, { dataset, resources, containerOf, config }) {
-  const chunks = [];
+async function copyReadableTriples(
+  ctx: SandboxContext,
+  { dataset, resources, containerOf, config }: { dataset: unknown; config: SandboxConfig } & ReadableResources
+): Promise<string[]> {
+  const chunks: string[] = [];
   let triples = 0;
-  const count = text => {
+  const count = (text: string) => {
     triples += text.split('\n').filter(line => line.trim() !== '').length;
     if (triples > config.maxTriples) {
       throw new MoleculerError(
@@ -253,8 +318,18 @@ async function copyReadableTriples(ctx, { dataset, resources, containerOf, confi
   return chunks;
 }
 
-function evaluateInWorker({ query, chunks, rdfFormat, config }) {
-  return new Promise((resolve, reject) => {
+function evaluateInWorker({
+  query,
+  chunks,
+  rdfFormat,
+  config
+}: {
+  query: string;
+  chunks: string[];
+  rdfFormat: string;
+  config: SandboxConfig;
+}): Promise<WorkerResult> {
+  return new Promise<WorkerResult>((resolve, reject) => {
     const worker = new Worker(WORKER_PATH, {
       workerData: {
         query,
@@ -267,10 +342,11 @@ function evaluateInWorker({ query, chunks, rdfFormat, config }) {
       resourceLimits: { maxOldGenerationSizeMb: config.workerHeapMb, maxYoungGenerationSizeMb: 32 }
     });
     let settled = false;
-    const settle = (fn, value) => {
+    const settle = <V,>(fn: (value: V) => void, value: V) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      // eslint-disable-next-line @typescript-eslint/no-empty-function -- the worker is being discarded either way
       worker.terminate().catch(() => {});
       fn(value);
     };
@@ -282,7 +358,7 @@ function evaluateInWorker({ query, chunks, rdfFormat, config }) {
         ),
       config.timeoutMs
     );
-    worker.once('message', message => {
+    worker.once('message', (message: WorkerMessage) => {
       if (message.ok) return settle(resolve, message.result);
       const status =
         message.code === 'INVALID_QUERY'
@@ -294,7 +370,7 @@ function evaluateInWorker({ query, chunks, rdfFormat, config }) {
               : 500;
       return settle(reject, new MoleculerError(message.message, status, message.code));
     });
-    worker.once('error', error =>
+    worker.once('error', (error: Error) =>
       settle(
         reject,
         new MoleculerError(`The SPARQL query could not be evaluated: ${error.message}`, 503, 'SPARQL_SANDBOX_FAILED')
@@ -308,7 +384,7 @@ function evaluateInWorker({ query, chunks, rdfFormat, config }) {
   });
 }
 
-function shapeResult(result, accept) {
+function shapeResult(result: WorkerResult, accept: string): ShapedResult {
   const jsonAccept = accept === MIME.JSON || accept === MIME.SPARQL_JSON;
   if (result.kind === 'boolean') {
     if (!jsonAccept) {
@@ -334,7 +410,10 @@ function shapeResult(result, accept) {
  * Run an application's query against the Pod `dataset` owned by `podOwner`.
  * Returns what @semapps/triplestore would return for the same accept type.
  */
-async function executeAppSparqlQuery(ctx, { appUri, podOwner, dataset, query, accept, config = readSandboxConfig() }) {
+export async function executeAppSparqlQuery(
+  ctx: SandboxContext,
+  { appUri, podOwner, dataset, query, accept, config = readSandboxConfig() }: AppSparqlQueryInput
+): Promise<ShapedResult> {
   if (config.mode === 'deny') {
     throw forbidden('SPARQL queries by applications are disabled on this Pod provider (APODS_APP_SPARQL_MODE=deny)');
   }
@@ -354,11 +433,3 @@ async function executeAppSparqlQuery(ctx, { appUri, podOwner, dataset, query, ac
   const result = await evaluateInWorker({ query, chunks, rdfFormat, config });
   return shapeResult(result, accept);
 }
-
-module.exports = {
-  executeAppSparqlQuery,
-  readSandboxConfig,
-  listReadableResources,
-  constructQuery,
-  MIME
-};

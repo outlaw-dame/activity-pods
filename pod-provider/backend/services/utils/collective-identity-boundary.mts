@@ -1,5 +1,3 @@
-'use strict';
-
 /**
  * G1 collective identity boundary: validation of a provider-sourced *public
  * projection*, not an identity issuer, DID resolver or permission checker.
@@ -11,8 +9,45 @@
  * Keep this module separate from legacy groups.js and account identitybindings.
  */
 
-class CollectiveIdentityError extends Error {
-  constructor(code) {
+/** A provider-sourced Group record; every field is validated before use. */
+export interface CollectiveRecord {
+  canonicalGroupId?: unknown;
+  actorType?: unknown;
+  status?: unknown;
+  identityRevision?: unknown;
+  policyRevision?: unknown;
+  actorUri?: unknown;
+  inboxUri?: unknown;
+  outboxUri?: unknown;
+  followersUri?: unknown;
+  publicKeyId?: unknown;
+  displayName?: unknown;
+  preferredUsername?: unknown;
+}
+export interface PublicActorOptions {
+  providerOrigin?: unknown;
+  expectedActorUri?: unknown;
+}
+/** The approved public fields of a Group projection. */
+export interface PublicCollectiveActor {
+  readonly canonicalGroupId: string;
+  readonly actorType: 'Group';
+  readonly actorUri: string;
+  readonly displayName: string;
+  readonly preferredUsername: string;
+  readonly inboxUri: string;
+  readonly outboxUri: string;
+  readonly followersUri: string;
+  readonly publicKeyId: string;
+  readonly identityRevision: number;
+  readonly policyRevision: number;
+}
+
+export class CollectiveIdentityError extends Error {
+  // Declared only: the constructor sets it after `name`, which keeps their order.
+  declare code: string;
+
+  constructor(code: string) {
     super(code);
     this.name = 'CollectiveIdentityError';
     this.code = code;
@@ -22,7 +57,7 @@ class CollectiveIdentityError extends Error {
 const ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{11,127}$/;
 const DID_PLC_PATTERN = /^did:plc:[a-z2-7]{24}$/;
 
-function fail(code) {
+function fail(code: string): never {
   throw new CollectiveIdentityError(code);
 }
 
@@ -31,11 +66,11 @@ function fail(code) {
  * query, fragments, encoding ambiguity, path backslashes and normalization.
  * Reject even syntactically valid URLs that differ from their serialized form.
  */
-function publicUrl(value, code) {
+function publicUrl(value: unknown, code: string): URL {
   if (typeof value !== 'string' || value.length < 9 || value.length > 2048 ||
       // eslint-disable-next-line no-control-regex -- Deliberately match individual control or ignorable code points at this input boundary.
       /[\u0000-\u0020\u007f\\]/.test(value)) fail(code);
-  let url;
+  let url: URL;
   try {
     url = new URL(value);
   } catch {
@@ -47,11 +82,11 @@ function publicUrl(value, code) {
   return url;
 }
 
-function assertSameProvider(url, provider) {
+function assertSameProvider(url: URL, provider: URL): void {
   if (url.origin !== provider.origin) fail('GROUP_CROSS_PROVIDER_URI');
 }
 
-function nonEmpty(value, code, max = 256) {
+function nonEmpty(value: unknown, code: string, max = 256): string {
   if (typeof value !== 'string' || value.length === 0 || value.length > max ||
       // eslint-disable-next-line no-control-regex -- Deliberately match individual control or ignorable code points at this input boundary.
       value !== value.trim() || /[\u0000-\u001f\u007f]/.test(value)) fail(code);
@@ -64,12 +99,13 @@ function nonEmpty(value, code, max = 256) {
  * properties are copied to the output. This MUST NOT be used to turn untrusted
  * app-supplied JSON into a group identity.
  */
-function validatePublicCollectiveActor(record, { providerOrigin, expectedActorUri } = {}) {
+export function validatePublicCollectiveActor(record: CollectiveRecord | null | undefined,
+  { providerOrigin, expectedActorUri }: PublicActorOptions = {}): PublicCollectiveActor {
   if (!record || typeof record !== 'object' || Array.isArray(record)) fail('GROUP_NOT_FOUND');
   if (typeof providerOrigin !== 'string' || providerOrigin.length > 256 ||
       // eslint-disable-next-line no-control-regex -- Deliberately match individual control or ignorable code points at this input boundary.
       /[\u0000-\u0020\u007f\\]/.test(providerOrigin)) fail('GROUP_INVALID_PROVIDER');
-  let provider;
+  let provider: URL;
   try {
     provider = new URL(providerOrigin);
   } catch {
@@ -82,8 +118,8 @@ function validatePublicCollectiveActor(record, { providerOrigin, expectedActorUr
   if (!ID_PATTERN.test(canonicalGroupId)) fail('GROUP_INVALID_ID');
   if (record.actorType !== 'Group') fail('GROUP_TYPE_MISMATCH');
   if (record.status !== 'active') fail('GROUP_NOT_ACTIVE');
-  if (!Number.isSafeInteger(record.identityRevision) || record.identityRevision < 1 ||
-      !Number.isSafeInteger(record.policyRevision) || record.policyRevision < 1) {
+  if (!Number.isSafeInteger(record.identityRevision) || (record.identityRevision as number) < 1 ||
+      !Number.isSafeInteger(record.policyRevision) || (record.policyRevision as number) < 1) {
     fail('GROUP_INVALID_REVISION');
   }
 
@@ -118,9 +154,9 @@ function validatePublicCollectiveActor(record, { providerOrigin, expectedActorUr
     inboxUri: inbox.href,
     outboxUri: outbox.href,
     followersUri: followers.href,
-    publicKeyId: record.publicKeyId,
-    identityRevision: record.identityRevision,
-    policyRevision: record.policyRevision
+    publicKeyId: record.publicKeyId as string,
+    identityRevision: record.identityRevision as number,
+    policyRevision: record.policyRevision as number
   });
 }
 
@@ -129,13 +165,7 @@ function validatePublicCollectiveActor(record, { providerOrigin, expectedActorUr
  * A hosted group DID MUST be independently verified with DID resolution and
  * signed PLC genesis or equivalent method-specific control proof.
  */
-function validateManagedGroupDidSyntax(did) {
+export function validateManagedGroupDidSyntax(did: unknown): string {
   if (typeof did !== 'string' || !DID_PLC_PATTERN.test(did)) fail('GROUP_INVALID_DID');
   return did;
 }
-
-module.exports = {
-  CollectiveIdentityError,
-  validatePublicCollectiveActor,
-  validateManagedGroupDidSyntax
-};

@@ -12,7 +12,7 @@
  */
 const crypto = require('node:crypto');
 const { MoleculerError } = require('moleculer').Errors;
-const { assertLiveCollectiveConsent, parseApprovedApps } = require('./utils/collective-access-policy');
+const { assertLiveCollectiveConsent, parseApprovedApps } = require('./utils/collective-access-policy.mts');
 
 const NS = 'http://activitypods.org/ns/core#';
 const PREFIX = 'urn:apods:collective-consent:';

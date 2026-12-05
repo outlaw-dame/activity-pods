@@ -1,5 +1,3 @@
-'use strict';
-
 /**
  * IO-free, app-neutral admission policy. Inputs MUST be snapshots obtained
  * from the authoritative provider; this module cannot authenticate users,
@@ -8,22 +6,42 @@
  * No operation can force an unconsenting actor into active membership.
  * Following a Group is explicitly NOT a membership transition.
  */
-const ACTIONS = new Set([
+export const ACTIONS = new Set<string>([
   'request', 'invite', 'accept', 'approve', 'withdraw', 'decline',
   'leave', 'remove', 'ban', 'unban'
 ]);
-const STATES = new Set(['requested', 'invited', 'active', 'banned', 'left']);
-const ROLES = new Set(['owner', 'admin', 'moderator', 'member']);
-const VISIBILITIES = new Set(['public', 'restricted', 'private']);
-class AdmissionPolicyError extends Error {
-  constructor(code) {
+export const STATES = new Set<string>(['requested', 'invited', 'active', 'banned', 'left']);
+export const ROLES = new Set<string>(['owner', 'admin', 'moderator', 'member']);
+export const VISIBILITIES = new Set<string>(['public', 'restricted', 'private']);
+/** A persisted membership snapshot, or the state a transition yields. */
+export interface Membership {
+  readonly status: string;
+  readonly role: string;
+}
+export interface TransitionInput {
+  action: string;
+  actor: string;
+  subject: string;
+  owner: string;
+  actorRole: string;
+  visibility: string;
+  current?: Membership | null;
+}
+interface AuthorityInput extends Omit<TransitionInput, 'current'> {
+  current: Membership | null;
+}
+export class AdmissionPolicyError extends Error {
+  // Declared only: the constructor sets it after `name`, which keeps their order.
+  declare code: string;
+
+  constructor(code: string) {
     super(code);
     this.name = 'AdmissionPolicyError';
     this.code = code;
   }
 }
-function fail(code) { throw new AdmissionPolicyError(code); }
-function validActorUri(value) {
+function fail(code: string): never { throw new AdmissionPolicyError(code); }
+function validActorUri(value: unknown): boolean {
   if (typeof value !== 'string' || value.length < 9 || value.length > 2048) return false;
   for (let i = 0; i < value.length; i++) {
     const code = value.charCodeAt(i);
@@ -35,7 +53,7 @@ function validActorUri(value) {
       !u.username && !u.password && !u.search;
   } catch { return false; }
 }
-function assertAuthority({ actor, subject, owner, actorRole, current, visibility, action }) {
+function assertAuthority({ actor, subject, owner, actorRole, current, visibility, action }: AuthorityInput): void {
   if (!ACTIONS.has(action) || !VISIBILITIES.has(visibility) ||
       !ROLES.has(actorRole) ||
       !validActorUri(actor) || !validActorUri(subject) || !validActorUri(owner)) {
@@ -54,24 +72,24 @@ function assertAuthority({ actor, subject, owner, actorRole, current, visibility
     fail('GROUP_ADMISSION_INVALID_STATE');
   }
 }
-function assertMayModerate(actorRole, currentRole) {
-  const tier = { owner: 4, admin: 3, moderator: 2, member: 1 };
-  if (tier[actorRole] <= 1 || tier[actorRole] <= tier[currentRole || 'member']) {
+function assertMayModerate(actorRole: string, currentRole: string | undefined): void {
+  const tier: Record<string, number> = { owner: 4, admin: 3, moderator: 2, member: 1 };
+  if (tier[actorRole]! <= 1 || tier[actorRole]! <= tier[currentRole || 'member']!) {
     fail('GROUP_ADMISSION_INSUFFICIENT_ROLE');
   }
 }
-function transition(input) {
+export function transition(input: unknown): Membership {
   if (!input || typeof input !== 'object' || Array.isArray(input)) {
     fail('GROUP_ADMISSION_INVALID_INPUT');
   }
-  const { action, actor, subject, owner, actorRole, visibility } = input;
-  const current = input.current ?? null;
+  const { action, actor, subject, owner, actorRole, visibility } = input as TransitionInput;
+  const current = (input as TransitionInput).current ?? null;
   assertAuthority({ action, actor, subject, owner, actorRole,
     current, visibility });
   const self = actor === subject;
   const state = current?.status ?? 'absent';
   const role = current?.role ?? 'member';
-  function next(status, nextRole = role) {
+  function next(status: string, nextRole: string = role): Membership {
     return Object.freeze({ status, role: nextRole });
   }
 
@@ -141,5 +159,3 @@ function transition(input) {
       fail('GROUP_ADMISSION_INVALID_INPUT');
   }
 }
-module.exports = Object.freeze({ ACTIONS, STATES, ROLES, VISIBILITIES,
-  AdmissionPolicyError, transition });

@@ -13,11 +13,11 @@
  * revoke-versus-write transaction fencing.
  */
 const crypto = require('node:crypto');
-const { CONSENT_BRIDGE_RELEASED } = require('./utils/collective-release-gate');
+const { CONSENT_BRIDGE_RELEASED } = require('./utils/collective-release-gate.mts');
 const { MoleculerError } = require('moleculer').Errors;
-const { approvedBrowserOrigins, canonicalOrigin } = require('./utils/collective-endpoint-policy');
-const { reserveFingerprint } = require('./utils/collective-grant-claims');
-const membershipGrant = require('./utils/collective-membership-grant');
+const { approvedBrowserOrigins, canonicalOrigin } = require('./utils/collective-endpoint-policy.mts');
+const { reserveFingerprint } = require('./utils/collective-grant-claims.mts');
+const membershipGrant = require('./utils/collective-membership-grant.mts');
 
 const PURPOSE = 'provider.collective.reservation.v1';
 

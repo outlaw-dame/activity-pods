@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Proof that the store queries the application SPARQL sandbox depends on (services/utils/app-sparql-sandbox.js)
+ * Proof that the store queries the application SPARQL sandbox depends on (services/utils/app-sparql-sandbox.mts)
  * answer the same way on a real store, through SemApps 1.3.6's real triplestore service, with data shaped like a
  * Pod (plain dataset, WebACL as a named graph):
  *   - the CONSTRUCT that copies a batch of readable resources (constructQuery, as the sandbox builds it) returns each
@@ -18,7 +18,7 @@ const { ServiceBroker } = require('moleculer');
 const { TripleStoreService } = require('@semapps/triplestore');
 const { JsonLdService } = require('@semapps/jsonld');
 const { OntologiesService, as, dc } = require('@semapps/ontologies');
-const { constructQuery, listReadableResources, MIME } = require('../services/utils/app-sparql-sandbox');
+const { constructQuery, listReadableResources, MIME } = require('../services/utils/app-sparql-sandbox.mts');
 
 const STORE_URL = process.env.STORE_URL || 'http://127.0.0.1:3030/';
 const STORE_USER = process.env.STORE_USER || 'admin';

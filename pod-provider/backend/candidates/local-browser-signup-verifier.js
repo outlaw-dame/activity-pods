@@ -3,7 +3,7 @@
 const crypto = require('node:crypto');
 const api = require('../services/unified-account-api.service').methods;
 const { fingerprint } = require('../services/utils/atproto-account-coordinated-signup');
-const { MAX_SIGNUP_CHALLENGE_BYTES } = require('../services/utils/signup-challenge');
+const { MAX_SIGNUP_CHALLENGE_BYTES } = require('../services/utils/signup-challenge.mts');
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const purpose = 'activitypods:local-browser-signup-invitation:v1';
 

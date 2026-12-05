@@ -1,5 +1,3 @@
-'use strict';
-
 /**
  * Provider G1 deployment fuse. Environment variables alone MUST NOT turn on
  * a partially integrated SAI-to-Fuseki consent bridge. The flag is a code
@@ -13,6 +11,4 @@
  *
  * A synthetic Fuseki consent row is NOT equivalent to SAI consent.
  */
-const CONSENT_BRIDGE_RELEASED = false;
-
-module.exports = Object.freeze({ CONSENT_BRIDGE_RELEASED });
+export const CONSENT_BRIDGE_RELEASED = false;

@@ -12,12 +12,12 @@
  * service does not issue grants itself. Disabled unless explicitly configured.
  */
 const crypto = require('node:crypto');
-const { CONSENT_BRIDGE_RELEASED } = require('./utils/collective-release-gate');
+const { CONSENT_BRIDGE_RELEASED } = require('./utils/collective-release-gate.mts');
 const { consentSubject } = require('./collective-consent-fence.service');
 const { MoleculerError } = require('moleculer').Errors;
-const { parseApprovedApps, assertLiveCollectiveConsent } = require('./utils/collective-access-policy');
-const { reserveFingerprint } = require('./utils/collective-grant-claims');
-const { leaseReference } = require('./utils/collective-worker-lease');
+const { parseApprovedApps, assertLiveCollectiveConsent } = require('./utils/collective-access-policy.mts');
+const { reserveFingerprint } = require('./utils/collective-grant-claims.mts');
+const { leaseReference } = require('./utils/collective-worker-lease.mts');
 
 const NS = 'http://activitypods.org/ns/core#';
 const ACCOUNT_NS = 'http://semapps.org/ns/core#';

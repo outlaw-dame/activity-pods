@@ -11,9 +11,9 @@
  * MUST sign lease requests and must never expose its signing key to applications.
  */
 const crypto = require('node:crypto');
-const { CONSENT_BRIDGE_RELEASED } = require('./utils/collective-release-gate');
+const { CONSENT_BRIDGE_RELEASED } = require('./utils/collective-release-gate.mts');
 const { MoleculerError } = require('moleculer').Errors;
-const { WORKER_ID_PATTERN, hashLeaseToken } = require('./utils/collective-worker-lease');
+const { WORKER_ID_PATTERN, hashLeaseToken } = require('./utils/collective-worker-lease.mts');
 
 const NS = 'http://activitypods.org/ns/core#';
 const PREFIX = 'urn:apods:collective:';

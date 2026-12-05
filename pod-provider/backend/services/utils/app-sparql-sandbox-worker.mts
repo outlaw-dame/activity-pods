@@ -1,5 +1,3 @@
-'use strict';
-
 /**
  * Worker thread that evaluates one application SPARQL query.
  *
@@ -13,14 +11,51 @@
  * bound, so its module is compiled with a maximum memory size: past it the
  * engine refuses to grow and the query stops with an error.
  */
-const { parentPort, workerData } = require('worker_threads');
-const { loadWithCappedWasmMemory } = require('../../utils/wasm-memory-cap.mts');
+import { createRequire } from 'node:module';
+import { parentPort, workerData } from 'worker_threads';
+import { loadWithCappedWasmMemory } from '../../utils/wasm-memory-cap.mts';
+
+// Oxigraph is CommonJS and compiles its WebAssembly module synchronously while it loads, inside
+// loadWithCappedWasmMemory; require() keeps that load synchronous.
+const require = createRequire(import.meta.url);
 
 const XSD_STRING = 'http://www.w3.org/2001/XMLSchema#string';
 const RDF_LANG_STRING = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#langString';
 
+/** One term of a SPARQL JSON result binding. */
+interface RawTerm {
+  type: string;
+  value: string;
+  'xml:lang'?: string;
+  datatype?: string;
+}
+/** The parts of an Oxigraph store the worker uses. */
+interface OxigraphStore {
+  load: (data: string, options: { format: string }) => void;
+  query: (query: string, options: { results_format: string }) => string;
+}
+interface Oxigraph {
+  Store: new () => OxigraphStore;
+}
+/** What the main thread sends (see evaluateInWorker in app-sparql-sandbox.mts). */
+interface SandboxJob {
+  query: string;
+  chunks: string[];
+  rdfFormat: string;
+  maxResultRows: number;
+  maxResultBytes: number;
+  maxWasmMb: number;
+}
+type SandboxResult =
+  | { kind: 'graph'; body: string }
+  | { kind: 'boolean'; value: boolean }
+  | { kind: 'bindings'; rows: Record<string, unknown>[] };
+
 class SandboxError extends Error {
-  constructor(message, code) {
+  // Declared only: the constructor sets it, as before.
+  declare code: string;
+
+  constructor(message: string, code: string) {
     super(message);
     this.code = code;
   }
@@ -28,7 +63,7 @@ class SandboxError extends Error {
 
 // Same JSON shape the Pod owner gets from @semapps/triplestore, which parses
 // Fuseki's SPARQL JSON with sparqljson-parse into rdf-data-factory terms.
-function toTermJson(raw) {
+function toTermJson(raw: RawTerm): Record<string, unknown> {
   switch (raw.type) {
     case 'uri':
       return { termType: 'NamedNode', value: raw.value };
@@ -44,23 +79,23 @@ function toTermJson(raw) {
   }
 }
 
-function memoryLimitError(maxWasmMb) {
+function memoryLimitError(maxWasmMb: number): SandboxError {
   return new SandboxError(
     `The SPARQL query needed more than the sandbox's ${maxWasmMb} MB of query memory`,
     'SPARQL_MEMORY_LIMIT'
   );
 }
 
-function evaluate(store, query, format) {
+function evaluate(store: OxigraphStore, query: string, format: string): string | Error {
   try {
     return store.query(query, { results_format: format });
   } catch (e) {
-    return e;
+    return e as Error;
   }
 }
 
-function run({ query, chunks, rdfFormat, maxResultRows, maxResultBytes, maxWasmMb }) {
-  const oxigraph = loadWithCappedWasmMemory(() => require('oxigraph'), maxWasmMb * 1024 * 1024);
+function run({ query, chunks, rdfFormat, maxResultRows, maxResultBytes, maxWasmMb }: SandboxJob): SandboxResult {
+  const oxigraph = loadWithCappedWasmMemory(() => require('oxigraph') as Oxigraph, maxWasmMb * 1024 * 1024);
   const store = new oxigraph.Store();
   // Each chunk is a separate Fuseki response, so blank node labels are only
   // unique within a chunk. Oxigraph scopes labels to each load() call.
@@ -94,7 +129,10 @@ function run({ query, chunks, rdfFormat, maxResultRows, maxResultBytes, maxWasmM
 
   if (form === 'graph') return { kind: 'graph', body };
 
-  const json = JSON.parse(body);
+  const json = JSON.parse(body) as {
+    boolean?: unknown;
+    results: { bindings: Record<string, RawTerm>[] };
+  };
   if (typeof json.boolean === 'boolean') return { kind: 'boolean', value: json.boolean };
 
   const bindings = json.results.bindings;
@@ -102,7 +140,7 @@ function run({ query, chunks, rdfFormat, maxResultRows, maxResultBytes, maxWasmM
     throw new SandboxError(`The query returned more than ${maxResultRows} results`, 'RESULT_TOO_LARGE');
   }
   const rows = bindings.map(binding => {
-    const row = {};
+    const row: Record<string, unknown> = {};
     for (const [name, raw] of Object.entries(binding)) row[name] = toTermJson(raw);
     return row;
   });
@@ -110,7 +148,11 @@ function run({ query, chunks, rdfFormat, maxResultRows, maxResultBytes, maxWasmM
 }
 
 try {
-  parentPort.postMessage({ ok: true, result: run(workerData) });
+  parentPort!.postMessage({ ok: true, result: run(workerData as SandboxJob) });
 } catch (e) {
-  parentPort.postMessage({ ok: false, code: e.code || 'SANDBOX_FAILED', message: e.message });
+  parentPort!.postMessage({
+    ok: false,
+    code: (e as SandboxError).code || 'SANDBOX_FAILED',
+    message: (e as Error).message
+  });
 }

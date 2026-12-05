@@ -1,6 +1,6 @@
 const { ControlledContainerMixin, arrayOf } = require('@semapps/ldp');
 const { MIME_TYPES } = require('@semapps/mime-types');
-const { parseApprovedApps } = require('../utils/collective-access-policy');
+const { parseApprovedApps } = require('../utils/collective-access-policy.mts');
 
 // Do not add a Group consent barrier to every unrelated local SAI app install,
 // upgrade or removal. Only apps explicitly eligible to create Groups require

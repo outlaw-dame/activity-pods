@@ -23,7 +23,7 @@ jest.mock('../config/config', () => ({
 const solidOidc = require('../services/solid/solid-oidc');
 const groupApi = require('../services/collective-reservations-api.service');
 const membershipAuthority = require('../services/collective-memberships.service');
-const { assertLiveCollectiveConsent } = require('../services/utils/collective-access-policy');
+const { assertLiveCollectiveConsent } = require('../services/utils/collective-access-policy.mts');
 
 const ORIGIN = 'https://provider.example';
 const APP = 'https://paper.example/app';

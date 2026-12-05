@@ -8,6 +8,8 @@
  */
 import helperConfig from '../../utils/paper-hosted-helper-config.js';
 import { Pool } from 'pg';
+import { deriveBoundDatasetClaim } from './account-reservation-issuer.mjs';
+import { makeHostedIssuerProtocol } from './hosted-claim-issuer-protocol.mjs';
 import deploymentScopeModule from '../../utils/paper-deployment-scope.js';
 const { deploymentScope } = deploymentScopeModule;
 import crypto from 'node:crypto';
@@ -347,7 +349,7 @@ function hostedUnavailable() {
 
 // Nonactivated, service-local adapters. Neither returns a raw connection,
 // registers HTTP routes, completes an account, or accepts arbitrary SQL.
-async function openHostedReservation(role) {
+async function openHostedReservation(role, signClaims = false) {
   const config = helperConfig.loadHostedHelperConfig(role);
   const kind = role === 'coordinator' ? 'precompletion' : 'hosted-issuer';
   const pool = new Pool(config.postgres);
@@ -392,9 +394,24 @@ async function openHostedReservation(role) {
       ...(role === 'coordinator' ? { workerPool: scopedPool } : { issuerPool: scopedPool }),
       admit, providerOrigin: config.authorization.origins.provider, hosted: true
     });
-    return Object.freeze({ ...authority, async close() {
+    const close = async () => {
       if (!closed) { closed = true; await pool.end(); }
-    } });
+    };
+    if (signClaims) {
+      if (role !== 'issuer') deny();
+      // The lease authority, MAC and signing key all belong to the exact
+      // same verified configuration snapshot. No key or pool escapes.
+      const handleRequest = makeHostedIssuerProtocol({
+        secret: config.credentials.issuerMacKey, admit,
+        issue: (fence, dataset) => deriveBoundDatasetClaim({
+          authority, privateKey: config.credentials.claimSigningPrivateKey,
+          fence, dataset, providerOrigin: config.authorization.origins.provider,
+          admit, authorizationExpiresAtMs: config.authorization.expiresAt * 1000
+        })
+      });
+      return Object.freeze({ handleRequest, close });
+    }
+    return Object.freeze({ ...authority, close });
   } catch (error) {
     closed = true;
     await pool.end();
@@ -407,4 +424,8 @@ export function openHostedPrecompletionAuthority() {
 }
 export function openHostedClaimLeaseAuthority() {
   return openHostedReservation('issuer');
+}
+
+export function openHostedDatasetClaimIssuer() {
+  return openHostedReservation('issuer', true);
 }

@@ -6,6 +6,7 @@ on:
       - 'pod-provider/backend/utils/paper-hosted-helper-config.js'
       - 'pod-provider/backend/utils/paper-hosted-helper-transport.js'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-issuer-https.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-private-resolver*.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-rpc-codec.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-coordinator-protocol*.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-claim-issuer-protocol.mjs'
@@ -60,3 +61,5 @@ jobs:
         run: node --test pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-fuseki-provisioning.test.mjs
       - name: Hosted coordinator authenticated message contract
         run: node --test pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-coordinator-protocol.test.mjs
+      - name: Bounded private DNS and address selection
+        run: node --test pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-private-resolver.test.mjs

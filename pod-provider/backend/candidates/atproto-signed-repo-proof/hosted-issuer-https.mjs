@@ -4,9 +4,7 @@
  */
 import https from 'node:https';
 import tls from 'node:tls';
-import net from 'node:net';
-import os from 'node:os';
-import dns from 'node:dns/promises';
+import { makePrivateResolver } from './hosted-private-resolver.mjs';
 import configLoader from '../../utils/paper-hosted-helper-config.js';
 import transportLoader from '../../utils/paper-hosted-helper-transport.js';
 import { createHostedIssuerRequest, verifyHostedIssuerResponse } from './hosted-claim-issuer-protocol.mjs';
@@ -22,23 +20,7 @@ function unavailable() {
   error.code = 'HOSTED_ISSUER_TRANSPORT_UNAVAILABLE';
   return error;
 }
-function privateAddress(address) {
-  if (net.isIPv6(address)) return /^f[cd][a-f0-9]{2}:/i.test(address);
-  if (!net.isIPv4(address)) return false;
-  const [a,b] = address.split('.').map(Number);
-  return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
-}
-async function resolvePrivate(domain, local = false) {
-  const records = await dns.lookup(domain, { all: true });
-  if (!records.length || records.some(r => !privateAddress(r.address))) throw unavailable();
-  // A service may advertise multiple private addresses. Bind only a local
-  // private interface, never wildcard, localhost, or a public address.
-  const interfaces = new Set(Object.values(os.networkInterfaces()).flat()
-    .filter(x => x && !x.internal).map(x => x.address));
-  const selected = local ? records.find(r => interfaces.has(r.address)) : records[0];
-  if (!selected) throw unavailable();
-  return selected.address;
-}
+const resolvePrivate = makePrivateResolver({unavailable});
 function decode(raw) {
   const value = JSON.parse(raw);
   if (JSON.stringify(value) !== raw) throw unavailable();
@@ -60,6 +42,7 @@ async function readBody(stream) {
   const raw = Buffer.concat(chunks, bytes);
   const text = raw.toString('utf8');
   if (!Buffer.from(text).equals(raw)) throw unavailable();
+  if (!stream.complete) throw unavailable();
   return decode(text);
 }
 function validHeaders(headers) {
@@ -139,8 +122,10 @@ export async function listenHostedIssuer(transport, authority) {
 async function send(transport, address, request) {
   const raw = encode(request);
   return new Promise((resolve,reject)=>{
-    let timer;
+    let timer, settled = false;
     const done = (error,value) => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
       if (error) reject(unavailable()); else resolve(value);
     };
@@ -150,7 +135,7 @@ async function send(transport, address, request) {
       checkServerIdentity(_host,certificate) {
         const hostnameError = tls.checkServerIdentity(transport.peerDomain,certificate);
         if (hostnameError) return hostnameError;
-        try { transport.assertPeer(certificate); } catch { return unavailable(); }
+        try { transport.assertCurrent(); transport.assertPeer(certificate); } catch { return unavailable(); }
         return undefined;
       },
       headers:{host:transport.peerDomain+':'+PORT,'content-type':'application/json',
@@ -159,12 +144,23 @@ async function send(transport, address, request) {
       try {
         if (!res.socket.authorized || res.statusCode !== 200 || !validHeaders(res.headers)) throw unavailable();
         transport.assertPeer(res.socket.getPeerCertificate());
-        done(null,await readBody(res));
+        const value = await readBody(res);
+        transport.assertCurrent();
+        done(null,value);
       } catch { res.destroy(); done(unavailable()); }
     });
     req.once('error',error=>done(error));
-    timer = setTimeout(()=>req.destroy(unavailable()),DEADLINE_MS);
-    req.end(raw);
+    timer = setTimeout(()=>{req.destroy(unavailable());done(unavailable());},DEADLINE_MS);
+    // Never send the authenticated envelope before the exact pinned peer
+    // and the current role authorization have both been rechecked.
+    req.once('socket',socket=>socket.once('secureConnect',()=>{
+      try {
+        if(settled||req.destroyed||socket.destroyed||!socket.authorized)throw unavailable();
+        transport.assertPeer(socket.getPeerCertificate());
+        transport.assertCurrent();
+        req.end(raw);
+      }catch{req.destroy();done(unavailable());}
+    }));
   });
 }
 

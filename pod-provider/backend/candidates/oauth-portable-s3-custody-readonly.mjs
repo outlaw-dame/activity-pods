@@ -6,7 +6,7 @@
  * The provider's immutable S3 object versions are not, by themselves,
  * an independently operated monotonically advancing head.
  */
-import {createHash,timingSafeEqual} from 'node:crypto';
+import {createHash,timingSafeEqual,KeyObject} from 'node:crypto';
 import {Buffer} from 'node:buffer';
 import {isIP} from 'node:net';
 import {assertReceipt} from './oauth-s3-compliance-archive.mjs';
@@ -88,8 +88,11 @@ function makeClock(clock){
 function retentionDuration(retention){
   const r=retention?.ObjectLockConfiguration?.Rule?.DefaultRetention;
   if(r?.Mode!=='COMPLIANCE')return 0;
-  const days=(r.Days??0)+365*(r.Years??0);
-  return Number.isSafeInteger(days)&&days>0?days:0;
+  const one=Number(r.Days!==undefined)+Number(r.Years!==undefined);
+  const value=r.Days??r.Years;
+  if(one!==1||!Number.isSafeInteger(value)||value<=0)return 0;
+  const days=r.Days!==undefined?value:365*value;
+  return Number.isSafeInteger(days)?days:0;
 }
 // Bound even an injected reader that ignores its abort signal. The actual
 // pinned SDK is expected to honor cancellation and close the HTTP stream.
@@ -159,12 +162,26 @@ async function inspectPortable({
      !Number.isSafeInteger(minRemainingDays)||minRemainingDays<1||
      minRemainingDays>minRetentionDays)
     deny('PORTABLE_WORM_CONFIGURATION_UNSAFE');
+  // Snapshot the exact independent pin before any remote work, for both
+  // namespaces. A mutated caller object cannot change the expected digest.
+  if(sample!==null){
+    if(typeof sample!=='object'||Array.isArray(sample)||
+       typeof sample.key!=='string'||typeof sample.sha256!=='string'||
+       (datasetEvidence===null?!(KEY.test(sample.key)||GENERATION_KEY.test(sample.key)):
+         sample.key!==datasetEvidence.key)||!HEX.test(sample.sha256)||!validVersion(sample.versionId))
+      deny('PORTABLE_WORM_SAMPLE_INVALID');
+    sample=Object.freeze({key:sample.key,sha256:sample.sha256,versionId:sample.versionId});
+  }
   const now=makeClock(clock),overall=AbortSignal.timeout(OVERALL_MS);
   const maxRead=datasetEvidence===null?MAX_READ:MAX_DATASET_READ;
   const call=async(name,args={},signal=AbortSignal.any([overall,AbortSignal.timeout(CALL_MS)]))=>{
     try {
       if(signal.aborted)deny('PORTABLE_WORM_REMOTE_UNAVAILABLE');
-      return await waitFor(reader.send(new commands[name]({Bucket:bucket,...args}),{abortSignal:signal}),signal);
+      const pending=Promise.resolve(reader.send(new commands[name]({Bucket:bucket,...args}),{abortSignal:signal}));
+      // If an adapter resolves late despite cancellation, do not leave its
+      // body hanging open. Real SDK clients also receive the abort signal.
+      if(name==='GetObjectCommand')pending.then(value=>{if(signal.aborted)discardBody(value?.Body);},()=>{});
+      return await waitFor(pending,signal);
     }catch{deny('PORTABLE_WORM_REMOTE_UNAVAILABLE')}
   };
   async function policy(){
@@ -184,12 +201,6 @@ async function inspectPortable({
     operatorIndependenceVerified:false,conditionalCreateOnlyVerified:false,
     latestHeadVerified:false,releaseAccepted:false,retentionDays:days
   });
-  if(typeof sample!=='object'||Array.isArray(sample)||!sample||
-     (datasetEvidence===null?!(KEY.test(sample.key||'')||GENERATION_KEY.test(sample.key||'')):
-       sample.key!==datasetEvidence.key)||
-     !HEX.test(sample.sha256||'')||
-     !validVersion(sample.versionId))
-    deny('PORTABLE_WORM_SAMPLE_INVALID');
   const history=await call('ListObjectVersionsCommand',{
     Prefix:sample.key,MaxKeys:10
   });
@@ -199,6 +210,7 @@ async function inspectPortable({
      history.Versions.length!==1||
      !Array.isArray(history.DeleteMarkers??[])||
      (history.DeleteMarkers??[]).length!==0||
+     !Array.isArray(history.CommonPrefixes??[])||(history.CommonPrefixes??[]).length!==0||
      history.Versions[0]?.Key!==sample.key||
      history.Versions[0]?.VersionId!==sample.versionId||
      history.Versions[0]?.IsLatest!==true||
@@ -222,7 +234,8 @@ async function inspectPortable({
   const content=await call('GetObjectCommand',{
     Key:sample.key,VersionId:sample.versionId
   },readSignal);
-  if(content?.VersionId!==sample.versionId||content?.DeleteMarker===true){
+  if(content?.VersionId!==sample.versionId||content?.DeleteMarker===true||
+     (content?.ContentLength!==undefined&&content.ContentLength!==head.ContentLength)){
     discardBody(content?.Body);deny('PORTABLE_WORM_VERSION_CHANGED');
   }
   const bytes=await readBytes(content.Body,maxRead,readSignal);
@@ -277,7 +290,7 @@ export async function inspectPortableDatasetCreationReceipt({ticket,issuerPublic
   const pinned=Object.freeze({...expected});
   const claim=verifyExpiredScopedDatasetClaim(ticket,issuerPublicKey,pinned.providerOrigin,now);
   const digestKey=key=>{
-    if(key?.type!=='public'||key.asymmetricKeyType!=='ed25519')deny('PORTABLE_WORM_SAMPLE_INVALID');
+    if(!(key instanceof KeyObject)||key.type!=='public'||key.asymmetricKeyType!=='ed25519')deny('PORTABLE_WORM_SAMPLE_INVALID');
     return createHash('sha256').update(key.export({type:'spki',format:'der'})).digest('hex');
   };
   if(digestKey(witnessPublicKey)!==pinned.witnessKeySha256||digestKey(issuerPublicKey)===pinned.witnessKeySha256)

@@ -71,10 +71,14 @@ test('reject hidden/replaced versions, weak retention, digest substitution and f
     v=>{v.ListObjectVersionsCommand.DeleteMarkers=[{Key:key}]},
     v=>{v.ListObjectVersionsCommand.Versions[0].IsLatest=false},
     v=>{v.ListObjectVersionsCommand.IsTruncated=true},
+    v=>{v.ListObjectVersionsCommand.CommonPrefixes=[{Prefix:key}]},
+    v=>{v.GetObjectLockConfigurationCommand.ObjectLockConfiguration.Rule.DefaultRetention={Mode:'COMPLIANCE',Years:'2'}},
+    v=>{v.GetObjectLockConfigurationCommand.ObjectLockConfiguration.Rule.DefaultRetention={Mode:'COMPLIANCE',Days:400,Years:2}},
     v=>{v.GetObjectRetentionCommand.Retention.Mode='GOVERNANCE'},
     v=>{v.GetObjectRetentionCommand.Retention.RetainUntilDate=new Date(now+day)},
     v=>{v.GetObjectCommand.VersionId='different'},
     v=>{v.GetObjectCommand.DeleteMarker=true},
+    v=>{v.GetObjectCommand.ContentLength=1},
     v=>{v.HeadObjectCommand.ContentLength++}
   ])await assert.rejects(inspectPortableDatasetCreationReceipt(fixture(bytes,mutate).options));
   await assert.rejects(inspectPortableDatasetCreationReceipt({...fixture().options,expected:{...expected,receiptSha256:'c'.repeat(64)}}));
@@ -104,4 +108,18 @@ test('readback stream shares the bounded SDK deadline and rejects a stalled body
   try{await assert.rejects(inspectPortableDatasetCreationReceipt(options),{code:'PORTABLE_WORM_REMOTE_UNAVAILABLE'});}
   finally{clearInterval(timer);}
   assert(destroyed);
+});
+
+test('caller mutations during readback cannot substitute the independent digest or claim',async()=>{
+  const {options}=fixture();
+  const original=options.reader.send;
+  const mutableTicket={claim:{...ticket.claim},signature:ticket.signature};
+  options.ticket=mutableTicket;
+  let first=true;
+  options.reader.send=async function(command,opts){
+    if(first){first=false;options.expected.receiptSha256='0'.repeat(64);mutableTicket.claim.dataset='claimtest-substituted';}
+    return original.call(this,command,opts);
+  };
+  const result=await inspectPortableDatasetCreationReceipt(options);
+  assert.equal(result.evidence.reservationId,id);assert.equal(result.payloadSha256,expected.receiptSha256);
 });

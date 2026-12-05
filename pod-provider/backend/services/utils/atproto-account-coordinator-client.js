@@ -77,9 +77,17 @@ function validateMessage(message, now = Date.now()) {
     reject('ACCOUNT_COORDINATOR_REQUEST_INVALID');
   }
 }
+// Preserve the established domain-separated mapping of the *exact* registered
+// client ID, including URL-shaped IDs. Never normalize, truncate or alias it.
+function appScopeForClientId(appClientId) {
+  if (typeof appClientId !== 'string' || appClientId.length < 1 || appClientId.length > 256)
+    reject('ACCOUNT_COORDINATOR_REQUEST_INVALID');
+  return crypto.createHash('sha256')
+    .update('activitypods:approved-app:v1\0').update(appClientId).digest('hex');
+}
 function computeMac(secret, domain, raw) {
   if (!['client','issuer','issuer-response','worker-response',
-      'consume','consume-response'].includes(domain) || typeof raw !== 'string')
+      'consume','consume-response','hosted-issuer','hosted-issuer-response'].includes(domain) || typeof raw !== 'string')
     reject('ACCOUNT_COORDINATOR_REQUEST_INVALID');
   return crypto.createHmac('sha256', parseSecret(secret))
     .update(DOMAIN + domain + '\0', 'utf8')
@@ -126,8 +134,7 @@ async function reserveCoordinatedDataset({
       typeof fetchImpl !== 'function') reject('ACCOUNT_COORDINATOR_REQUEST_INVALID');
   const message = {
     version: 1,
-    appScope: crypto.createHash('sha256')
-      .update('activitypods:approved-app:v1\0').update(appClientId).digest('hex'),
+    appScope: appScopeForClientId(appClientId),
     username,
     idempotencyKey: grant.idempotencyKey,
     requestFingerprint: grant.requestFingerprint,
@@ -255,7 +262,7 @@ async function consumeCoordinatedSignup({
 }
 
 module.exports={
-  assertDisposable,parseSecret,validateMessage,
+  assertDisposable,parseSecret,validateMessage,appScopeForClientId,
   computeMac,verifyMac,reserveCoordinatedDataset,
   consumeCoordinatedSignup
 };

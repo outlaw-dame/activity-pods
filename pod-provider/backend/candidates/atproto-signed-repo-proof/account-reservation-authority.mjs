@@ -33,8 +33,10 @@ function deny() {
 }
 function validateInput(input) {
   if (!input || typeof input !== 'object' || Array.isArray(input) ||
-      !APP.test(input.appClientId) || !USERNAME.test(input.username) ||
-      !KEY.test(input.idempotencyKey) || !FP.test(input.requestFingerprint) ||
+      typeof input.appClientId !== 'string' || !APP.test(input.appClientId) ||
+      typeof input.username !== 'string' || !USERNAME.test(input.username) ||
+      typeof input.idempotencyKey !== 'string' || !KEY.test(input.idempotencyKey) ||
+      typeof input.requestFingerprint !== 'string' || !FP.test(input.requestFingerprint) ||
       !Number.isInteger(input.dailyLimit) || input.dailyLimit < 1 ||
       input.dailyLimit > 100000) deny();
 }
@@ -47,8 +49,10 @@ function hashKey(scope, app, key) {
 }
 function assertFence(value) {
   if (!value || typeof value !== 'object' ||
-      !APP.test(value.appClientId) || !KEY.test(value.idempotencyKey) ||
-      !UUID.test(value.reservationId) || !UUID.test(value.fenceToken)) deny();
+      typeof value.appClientId !== 'string' || !APP.test(value.appClientId) ||
+      typeof value.idempotencyKey !== 'string' || !KEY.test(value.idempotencyKey) ||
+      typeof value.reservationId !== 'string' || !UUID.test(value.reservationId) ||
+      typeof value.fenceToken !== 'string' || !UUID.test(value.fenceToken)) deny();
 }
 function assertPool(pool) {
   if (!pool || typeof pool.query !== 'function') deny();
@@ -102,11 +106,11 @@ function makeReservationAuthority({workerPool, issuerPool, admit, providerOrigin
     async claimSignup(input) {
       admit();
       if (!input || typeof input !== 'object' ||
-          !APP.test(input.appClientId) ||
-          !KEY.test(input.idempotencyKey) ||
-          !FP.test(input.requestFingerprint) ||
-          !USERNAME.test(input.username) ||
-          !UUID.test(input.reservationId)) deny();
+          typeof input.appClientId !== 'string' || !APP.test(input.appClientId) ||
+          typeof input.idempotencyKey !== 'string' || !KEY.test(input.idempotencyKey) ||
+          typeof input.requestFingerprint !== 'string' || !FP.test(input.requestFingerprint) ||
+          typeof input.username !== 'string' || !USERNAME.test(input.username) ||
+          typeof input.reservationId !== 'string' || !UUID.test(input.reservationId)) deny();
       const result=await workerPool.query(
         'SELECT ' + operation('claim_signup_once') + '($1,$2,$3,$4,$5,$6,$7) AS claimed',
         [providerScope,input.appClientId,
@@ -355,6 +359,8 @@ async function openHostedReservation(role) {
   };
   const checkedQuery = async (sql, params) => {
     let client;
+    let dispatched = false;
+    let failed = false;
     try {
       admit();
       client = await pool.connect();
@@ -362,14 +368,22 @@ async function openHostedReservation(role) {
       await assertHostedConnection(client, config, kind);
       admit();
       // No automatic retry of a mutation or of an uncertain acknowledgment.
+      dispatched = true;
       const result = await client.query(sql, params);
       admit();
       return result;
     } catch (error) {
-      if (error?.code === 'HOSTED_HELPER_CONFIG_REFUSED' ||
-          error?.code === 'ACCOUNT_RESERVATION_SQL_PRIVILEGES_UNSAFE') throw error;
+      failed = true;
+      // Once dispatched, even a later authorization refusal cannot prove
+      // that SQL did not commit. Return a reconciliation-only outcome.
+      if (!dispatched && (error?.code === 'HOSTED_HELPER_CONFIG_REFUSED' ||
+          error?.code === 'ACCOUNT_RESERVATION_SQL_PRIVILEGES_UNSAFE')) throw error;
       throw hostedUnavailable();
-    } finally { client?.release(); }
+    } finally {
+      // A timed-out query or failed connection must never return to the pool
+      // as a healthy connection with an uncertain operation still in flight.
+      client?.release(failed);
+    }
   };
   try {
     await checkedQuery('SELECT 1');

@@ -14,21 +14,12 @@ import releaseMode from '../../utils/paper-release-mode.js';
 import deploymentScopeModule from '../../utils/paper-deployment-scope.js';
 const { isHostedStaging } = releaseMode;
 const { deploymentScope } = deploymentScopeModule;
-import { ownerWebId } from '../../services/utils/disposable-provider-identity.js';
+import { signScopedDatasetClaim, verifyScopedDatasetClaim } from './dataset-claim-codec.mjs';
 import crypto from 'node:crypto';
 import http from 'node:http';
 
 // Fuseki origin and claim issuer come from the deployment scope.
 const fusekiOrigin=()=>deploymentScope().fusekiOrigin;
-const issuerScope=()=>deploymentScope().providerOrigin+'/provider';
-const AUDIENCE='urn:activitypods:dataset-admin:v1';
-const DOMAIN=Buffer.from('activitypods:dataset-admin:claim:v1\0','utf8');
-const DATASET=/^claimtest-[a-z0-9]{8,24}$/u;
-const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
-const KEYS=Object.freeze([
-  'version','issuer','audience','dataset','ownerWebid',
-  'reservationId','nonce','issuedAtMs','expiresAtMs'
-]);
 function fail(code='DATASET_ADMIN_CLAIM_REFUSED',httpStatus=403){
   const error=new Error('Pre-account dataset provisioning refused');
   error.code=code;error.httpStatus=httpStatus;throw error;
@@ -46,44 +37,13 @@ function object(x,keys){
      Object.keys(x).length!==keys.length||
      keys.some(k=>!Object.hasOwn(x,k)))fail();
 }
-function canonical(c,now){
-  object(c,KEYS);
-  if(c.version!==1||c.issuer!==issuerScope()||c.audience!==AUDIENCE||
-     typeof c.dataset!=='string'||!DATASET.test(c.dataset)||
-     c.ownerWebid!==ownerWebId(c.dataset)||
-     typeof c.reservationId!=='string'||!UUID.test(c.reservationId)||
-     typeof c.nonce!=='string'||!UUID.test(c.nonce)||
-     !Number.isSafeInteger(c.issuedAtMs)||
-     !Number.isSafeInteger(c.expiresAtMs)||
-     c.expiresAtMs-c.issuedAtMs<1000||
-     c.expiresAtMs-c.issuedAtMs>120000||
-     c.issuedAtMs-now>30000||now-c.issuedAtMs>120000||
-     now>=c.expiresAtMs)fail();
-  // Deterministic field ordering; signed bytes do not depend on JSON
-  // property order, whitespace, escaping choices or duplicate JSON keys.
-  return Buffer.concat([DOMAIN,Buffer.from(
-    JSON.stringify(KEYS.map(k=>c[k])),'utf8')]);
-}
 export function signDisposableDatasetClaim(claim,privateKey,now=Date.now()){
-  if(!disposable()||!privateKey)fail('DATASET_ADMIN_SIGNER_NOT_RELEASED');
-  const bytes=canonical(claim,now);
-  const signature=crypto.sign(null,bytes,privateKey).toString('base64url');
-  return Object.freeze({claim,signature});
+  if(isHostedStaging()||!disposable())fail('DATASET_ADMIN_SIGNER_NOT_RELEASED');
+  return signScopedDatasetClaim(claim,privateKey,deploymentScope().providerOrigin,now);
 }
 export function verifyDisposableDatasetClaim(ticket,publicKey,now=Date.now()){
   if(!disposable())fail('DATASET_ADMIN_NOT_RELEASED');
-  object(ticket,['claim','signature']);
-  const bytes=canonical(ticket.claim,now);
-  if(typeof ticket.signature!=='string'||
-     !/^[A-Za-z0-9_-]{86}$/u.test(ticket.signature))fail();
-  const sig=Buffer.from(ticket.signature,'base64url');
-  if(sig.length!==64||sig.toString('base64url')!==ticket.signature||
-     !crypto.verify(null,bytes,publicKey,sig))fail('DATASET_ADMIN_SIGNATURE_INVALID');
-  return Object.freeze({
-    dataset:ticket.claim.dataset,ownerWebid:ticket.claim.ownerWebid,
-    reservationId:ticket.claim.reservationId,
-    sha256:crypto.createHash('sha256').update(bytes).update(sig).digest()
-  });
+  return verifyScopedDatasetClaim(ticket,publicKey,deploymentScope().providerOrigin,now);
 }
 export async function assertRestrictedDatasetAdminLogin(pool){
   if(!disposable()||typeof pool?.query!=='function')fail('DATASET_ADMIN_SQL_NOT_RELEASED');

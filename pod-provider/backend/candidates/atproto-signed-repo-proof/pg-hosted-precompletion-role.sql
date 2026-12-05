@@ -9,27 +9,29 @@ BEGIN
   IF EXISTS (
     SELECT 1 FROM pg_catalog.pg_auth_members m
     JOIN pg_catalog.pg_roles r ON r.oid = m.roleid
-    WHERE r.rolname = 'paper_account_proof_worker'
+    WHERE r.rolname IN ('paper_account_proof_worker', 'paper_account_proof_issuer')
   ) THEN
-    RAISE EXCEPTION 'Fixture reservation worker still has members';
+    RAISE EXCEPTION 'Fixture reservation roles still have members';
   END IF;
 END;
 $$;
 
 CREATE ROLE paper_account_precompletion_worker NOLOGIN
   NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+CREATE ROLE paper_account_hosted_issuer NOLOGIN
+  NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
 
--- The old fixture worker cannot be used to mark hosted identities complete.
+-- The old fixture roles cannot access hosted reservation state.
 -- Leave the existing function installed for future reviewed evidence-bound
 -- admission, but delegate its execution to NO hosted runtime role.
-REVOKE ALL ON SCHEMA paper_account_reservation_proof FROM paper_account_proof_worker;
+REVOKE ALL ON SCHEMA paper_account_reservation_proof FROM paper_account_proof_worker, paper_account_proof_issuer;
 REVOKE ALL ON ALL FUNCTIONS IN SCHEMA paper_account_reservation_proof
-  FROM paper_account_proof_worker;
+  FROM paper_account_proof_worker, paper_account_proof_issuer;
 REVOKE ALL ON ALL FUNCTIONS IN SCHEMA paper_account_reservation_proof FROM PUBLIC;
 
--- Operator-owned scope, not another account ledger. A coordinator cannot
+-- Operator-owned scope, not another account ledger. A helper cannot
 -- add an app, choose a different provider, or increase its approved quota.
-CREATE TABLE paper_account_reservation_proof.hosted_coordinator_scopes (
+CREATE TABLE paper_account_reservation_proof.hosted_reservation_scopes (
   login_name name NOT NULL,
   provider_id text NOT NULL CHECK (
     length(provider_id) BETWEEN 10 AND 256 AND provider_id ~ '^https://[a-z0-9.-]+/provider$'
@@ -38,8 +40,8 @@ CREATE TABLE paper_account_reservation_proof.hosted_coordinator_scopes (
   daily_limit integer NOT NULL CHECK (daily_limit BETWEEN 1 AND 100000),
   PRIMARY KEY (login_name, provider_id, app_client_id)
 );
-REVOKE ALL ON TABLE paper_account_reservation_proof.hosted_coordinator_scopes FROM PUBLIC;
-GRANT USAGE ON SCHEMA paper_account_reservation_proof TO paper_account_precompletion_worker;
+REVOKE ALL ON TABLE paper_account_reservation_proof.hosted_reservation_scopes FROM PUBLIC;
+GRANT USAGE ON SCHEMA paper_account_reservation_proof TO paper_account_precompletion_worker, paper_account_hosted_issuer;
 
 CREATE FUNCTION paper_account_reservation_proof.hosted_scope_quota(p_provider text, p_app text)
 RETURNS integer
@@ -47,7 +49,7 @@ LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
 DECLARE approved integer;
 BEGIN
   SELECT s.daily_limit INTO approved
-  FROM paper_account_reservation_proof.hosted_coordinator_scopes s
+  FROM paper_account_reservation_proof.hosted_reservation_scopes s
   WHERE s.login_name = session_user AND s.provider_id = p_provider AND s.app_client_id = p_app
   FOR SHARE;
   IF NOT FOUND THEN
@@ -97,6 +99,30 @@ BEGIN
 END;
 $$;
 
+CREATE FUNCTION paper_account_reservation_proof.hosted_dataset_binding_is_live(
+  p_provider text, p_app text, p_reservation uuid, p_fence uuid,
+  p_dataset text, p_webid text
+) RETURNS boolean
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $
+BEGIN
+  PERFORM paper_account_reservation_proof.hosted_scope_quota(p_provider, p_app);
+  RETURN paper_account_reservation_proof.dataset_binding_is_live(
+    p_provider, p_app, p_reservation, p_fence, p_dataset, p_webid);
+END;
+$;
+
+CREATE FUNCTION paper_account_reservation_proof.hosted_dataset_claim_lease(
+  p_provider text, p_app text, p_reservation uuid, p_fence uuid,
+  p_dataset text, p_webid text
+) RETURNS timestamptz
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $
+BEGIN
+  PERFORM paper_account_reservation_proof.hosted_scope_quota(p_provider, p_app);
+  RETURN paper_account_reservation_proof.dataset_claim_lease(
+    p_provider, p_app, p_reservation, p_fence, p_dataset, p_webid);
+END;
+$;
+
 REVOKE ALL ON ALL FUNCTIONS IN SCHEMA paper_account_reservation_proof FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION paper_account_reservation_proof.hosted_reserve(
   text,text,bytea,bytea,text,text,integer,integer) TO paper_account_precompletion_worker;
@@ -104,4 +130,8 @@ GRANT EXECUTE ON FUNCTION paper_account_reservation_proof.hosted_start_side_effe
   text,text,bytea,uuid,uuid) TO paper_account_precompletion_worker;
 GRANT EXECUTE ON FUNCTION paper_account_reservation_proof.hosted_claim_signup_once(
   text,text,bytea,bytea,uuid,text,text) TO paper_account_precompletion_worker;
+GRANT EXECUTE ON FUNCTION paper_account_reservation_proof.hosted_dataset_binding_is_live(
+  text,text,uuid,uuid,text,text) TO paper_account_hosted_issuer;
+GRANT EXECUTE ON FUNCTION paper_account_reservation_proof.hosted_dataset_claim_lease(
+  text,text,uuid,uuid,text,text) TO paper_account_hosted_issuer;
 COMMIT;

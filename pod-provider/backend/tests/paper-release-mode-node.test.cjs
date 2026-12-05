@@ -449,6 +449,40 @@ test('hosted helpers are admitted only for their separately signed role and serv
   }));
 });
 
+test('network helper requires the signed pair of distinct private peer identities', () => {
+  const transport = {
+    coordinatorDomain: PRIVATE_DOMAIN, issuerDomain: 'paper-issuer.railway.internal',
+    coordinatorCertSha256: 'a'.repeat(64), issuerCertSha256: 'b'.repeat(64), caSha256: 'c'.repeat(64)
+  };
+  const signed = sign(helperPayload('coordinator', { v: 2, transport }));
+  const result = verifyHelper(signed);
+  assert.deepEqual(result.transport, transport);
+  assert.ok(Object.isFrozen(result.transport));
+  const issuerEnv = helperEnv({ RAILWAY_PRIVATE_DOMAIN: transport.issuerDomain });
+  assert.equal(verifyHelper(sign(helperPayload('issuer', {
+    v: 2, privateDomain: transport.issuerDomain, transport
+  })), 'issuer', { env: issuerEnv }).role, 'issuer');
+  refused(() => verifyHelper(sign(helperPayload('dataset-admin', { v: 2, transport })), 'dataset-admin'));
+  refused(() => verifyHelper(sign(helperPayload('coordinator', { transport }))));
+  refused(() => verifyHelper(sign(helperPayload('coordinator', { v: 2 }))));
+  for (const invalid of [
+    { issuerDomain: PRIVATE_DOMAIN },
+    { issuerDomain: 'issuer.up.railway.app' },
+    { issuerDomain: 'postgres.railway.internal' },
+    { coordinatorDomain: 'different.railway.internal' },
+    { issuerCertSha256: transport.coordinatorCertSha256 },
+    { caSha256: [transport.caSha256] },
+    { issuerCertSha256: 'invalid' },
+    { extra: true }
+  ]) refused(() => verifyHelper(sign(helperPayload('coordinator', {
+    v: 2, transport: { ...transport, ...invalid }
+  }))));
+  refused(() => verifyHelper(sign(helperPayload()), 'coordinator',
+    { env: helperEnv({ PAPER_HELPER_TRANSPORT_FILE: '/transport.json' }) }));
+  refused(() => verify(sign(payload()),
+    { env: env({ PAPER_HELPER_TRANSPORT_FILE: '/transport.json' }) }));
+});
+
 test('offline signer can issue a role-specific authorization without accepting it as provider scope', () => {
   const script = path.join(__dirname, '..', 'scripts', 'sign-staging-authorization.cjs');
   const pem = signer.privateKey.export({ type: 'pkcs8', format: 'pem' });

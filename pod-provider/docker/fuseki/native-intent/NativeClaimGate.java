@@ -18,6 +18,7 @@ import java.util.HexFormat;
 import java.util.Base64;
 import java.util.Enumeration;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 import javax.servlet.http.HttpServletRequest;
 import org.apache.shiro.SecurityUtils;
 import org.apache.jena.fuseki.server.FusekiVocab;
@@ -153,8 +154,19 @@ public final class NativeClaimGate {
         String payload = single(req,"X-Paper-Claim-Payload",true);
         String signature = single(req,"X-Paper-Claim-Signature",true);
         if (payload.length() > 2731 || signature.length() != 86) throw refused();
-        byte[] bytes = req.getInputStream().readNBytes(n+1);
-        if (bytes.length != n) throw refused();
+        // Bound elapsed body admission, not just the connector idle timeout.
+        // A blocked read still relies on Jetty's configured idle timeout.
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        byte[] bytes = new byte[n];
+        var input = req.getInputStream();
+        int offset=0;
+        while(offset<n){
+            if(System.nanoTime()-deadline>=0)throw refused();
+            int count=input.read(bytes,offset,n-offset);
+            if(count<=0)throw refused();
+            offset+=count;
+        }
+        if(System.nanoTime()-deadline>=0 || input.read()!=-1)throw refused();
         var intent = journal.admitCanonical(payload,signature,bytes);
         assertLive(intent);
         return new Prepared(intent,bytes);
@@ -175,9 +187,15 @@ public final class NativeClaimGate {
         assertLive(intent);
     }
     private static byte[] readPrivate(Path path,int max) throws IOException {
+        return readPrivate(path,max,1);
+    }
+    private static byte[] readPrivate(Path path,int max,int links) throws IOException {
         if (!path.getParent().toRealPath().equals(path.getParent())) throw refused();
         var a = Files.readAttributes(path,PosixFileAttributes.class,LinkOption.NOFOLLOW_LINKS);
-        if (!a.isRegularFile() || !a.owner().equals(Files.getOwner(JOURNAL,LinkOption.NOFOLLOW_LINKS)) ||
+        if (!Files.getAttribute(path,"unix:dev",LinkOption.NOFOLLOW_LINKS).equals(
+             Files.getAttribute(JOURNAL,"unix:dev",LinkOption.NOFOLLOW_LINKS)) ||
+            ((Number)Files.getAttribute(path,"unix:nlink",LinkOption.NOFOLLOW_LINKS)).intValue()!=links ||
+            !a.isRegularFile() || !a.owner().equals(Files.getOwner(JOURNAL,LinkOption.NOFOLLOW_LINKS)) ||
             !a.permissions().equals(PosixFilePermissions.fromString("rw-------")) ||
             a.size() < 1 || a.size() > max || a.fileKey() == null) throw refused();
         try (FileChannel ch = FileChannel.open(path,StandardOpenOption.READ,LinkOption.NOFOLLOW_LINKS)) {
@@ -185,15 +203,17 @@ public final class NativeClaimGate {
             while (b.hasRemaining() && ch.read(b)>0) { /* bounded */ }
             var after = Files.readAttributes(path,PosixFileAttributes.class,LinkOption.NOFOLLOW_LINKS);
             if (b.position()!=a.size() || !a.fileKey().equals(after.fileKey()) || a.size()!=after.size() ||
-                !a.permissions().equals(after.permissions()) || !a.owner().equals(after.owner())) throw refused();
+                !a.permissions().equals(after.permissions()) || !a.owner().equals(after.owner()) ||
+                !a.lastModifiedTime().equals(after.lastModifiedTime()) ||
+                ((Number)Files.getAttribute(path,"unix:nlink",LinkOption.NOFOLLOW_LINKS)).intValue()!=links) throw refused();
             return Arrays.copyOf(b.array(),b.position());
         }
     }
     private static byte[] readPublished(NativeCreationIntent.Intent intent,Path config) throws IOException {
         if (!config.equals(ROOT.resolve("configuration").resolve(intent.dataset()+".ttl"))) throw refused();
         Path staged = JOURNAL.resolve("configuration-"+intent.reservationId());
-        byte[] bytes = readPrivate(config,65536);
-        if (!Arrays.equals(bytes,readPrivate(staged,65536)) || !Files.isSameFile(config,staged)) throw refused();
+        byte[] bytes = readPrivate(config,65536,2);
+        if (!Arrays.equals(bytes,readPrivate(staged,65536,2)) || !Files.isSameFile(config,staged)) throw refused();
         return bytes;
     }
     private static byte[] registrationRecord(NativeCreationIntent.Intent intent,byte[] config,byte[] layout) throws IOException {
@@ -296,6 +316,18 @@ public final class NativeClaimGate {
                 byte[] config=readPublished(intent,configs.resolve(dataset+".ttl"));
                 byte[] layout=readPrivate(JOURNAL.resolve("layout-"+intent.reservationId()),65536);
                 if(!Arrays.equals(raw,registrationRecord(intent,config,layout)))throw refused();
+            }
+        }
+        // A published configuration and its acknowledgement can both be lost.
+        // Independently retained staged/layout entries still make that state
+        // ambiguous. Refuse startup rather than silently forgetting a service.
+        for(String prefix : new String[]{"configuration-","layout-"}){
+            try(var records=Files.newDirectoryStream(JOURNAL,prefix+"*")){
+                for(Path record:records){
+                    String suffix=record.getFileName().toString().substring(prefix.length());
+                    if(!suffix.matches("[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}"))throw refused();
+                    readPrivate(JOURNAL.resolve("registered-"+suffix),4096);
+                }
             }
         }
     }

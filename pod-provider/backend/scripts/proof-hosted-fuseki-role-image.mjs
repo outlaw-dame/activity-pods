@@ -199,8 +199,14 @@ async function proveRestartRefusal(replacement){
   }finally{remove();volumeCommand('mv "$2" "$1"',config,hidden);}
   // Missing or replaced internal component: nonempty directory is not enough.
   const component=physical+'/Data-0001/SPO.dat';
-  refusedMissing(component);
-  const copy=component+'.proof-original';
+  const missing='/fuseki/native-intent/proof-hidden-component';
+  volumeCommand('mv "$1" "$2"',component,missing);
+  try{
+    start({PAPER_FUSEKI_DATA_PASSWORD:replacement});
+    assert.equal(docker('wait',name),'64');remove();
+    volumeCommand('test ! -e "$1"',component);
+  }finally{remove();volumeCommand('mv "$2" "$1"',component,missing);}
+  const copy='/fuseki/native-intent/proof-original-component';
   volumeCommand('mv "$1" "$2"; cp "$2" "$1"; chmod 600 "$1"',component,copy);
   try{
     start({PAPER_FUSEKI_DATA_PASSWORD:replacement});

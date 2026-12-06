@@ -61,7 +61,15 @@ def main():
             require(value[field] == original[field])
         # Exact refusal from Java's native gate, not generic container
         # startup or inability to read files. No bypass or new gate.
-        require(native.returncode == 64 and native.stderr.strip() == b"Native gate bootstrap refused" and not native.stdout)
+        # Java/Jena may also emit bootstrap diagnostics. Require the exact
+        # refusal line (once), the correct exit, no launcher refusal, and
+        # no native success record on either stream. Never accept merely
+        # a nonzero exit or an incidental substring in a log message.
+        require(native.returncode == 64 and
+                native.stderr.splitlines().count(b"Native gate bootstrap refused") == 1 and
+                b"Native evidence inspection refused" not in native.stderr.splitlines() and
+                not any(line.startswith((b"PAPER_LOCAL_EVENT", b"PAPER_SCOPED_SNAPSHOT"))
+                        for line in (native.stdout + b"\n" + native.stderr).splitlines()))
         print("NATIVE_DEVICE_REATTACHMENT actualJena=true sameBackingDevice=true changedKernelDevice=true "
               "exactScopedBytes=true sameInodesModesOwners=true nativeInspectorRefused=true "
               "generationTransitionAuthorized=false independentCustody=false")

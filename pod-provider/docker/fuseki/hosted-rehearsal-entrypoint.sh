@@ -36,6 +36,17 @@ awk '$5=="/fuseki" {n++} END {exit n!=1}' /proc/self/mountinfo || fail
 awk '$5=="/dev/shm" {n++; for(i=1;i<=NF;i++) if($i=="-" && $(i+1)=="tmpfs") t++} END {exit !(n==1 && t==1)}' /proc/self/mountinfo || fail
 [ ! -L /dev/shm ] || fail
 umask 077
+native=0
+if [ -d /opt/paper/native-classes ]; then
+  [ "${PAPER_NATIVE_GATE_MODE:-}" = hosted-native-claim-candidate ] || fail
+  [ -x /opt/java/openjdk/bin/java ] || fail
+  native=1
+else
+  [ -z "${PAPER_NATIVE_GATE_MODE:-}" ] || fail
+  # Refuse native journal volumes in the broad admin launcher.
+  [ ! -e /fuseki/native-intent ] && [ ! -L /fuseki/native-intent ] || fail
+fi
+fresh=existing
 marker=/fuseki/.paper-hosted-rehearsal-generation
 private=/dev/shm/paper-fuseki
 shiro=/fuseki/shiro.ini
@@ -44,6 +55,7 @@ shiro=/fuseki/shiro.ini
 if [ ! -e "$marker" ] && [ ! -L "$marker" ]; then
   [ -z "$(find /fuseki -mindepth 1 -maxdepth 1 -print -quit)" ] || fail
   (set -C; printf '%s\n' "$generation" > "$marker") || fail
+  fresh=fresh
 else
   [ -f "$marker" ] && [ ! -L "$marker" ] || fail
   [ "$(wc -c < "$marker")" -eq 37 ] || fail
@@ -119,12 +131,17 @@ hosted-provisioner = $provisioner, admins
 admin = $data, claim-pod-data
 [urls]
 /\$/ping = anon
-/\$/** = authcBasic,roles[admins]
+/\$/datasets = authcBasic,roles[admins]
+/\$/datasets/* = authcBasic,roles[admins]
 /claimtest-*/query = authcBasic,roles[claim-pod-data]
 /claimtest-*/update = authcBasic,roles[claim-pod-data]
-/** = authcBasic,roles[admins]
 EOF
 ) || fail
+if [ "$native" -eq 1 ]; then
+  printf '%s\n' '/** = authcBasic,roles[paper-disabled]' >> "$private/shiro.ini" || fail
+else
+  printf '%s\n' '/** = authcBasic,roles[admins]' >> "$private/shiro.ini" || fail
+fi
 chmod 600 "$private/shiro.ini" || fail
 unset PAPER_FUSEKI_PROVISIONER_PASSWORD PAPER_FUSEKI_DATA_PASSWORD provisioner data
 unset PAPER_FUSEKI_TLS_PKCS12_B64 PAPER_FUSEKI_TLS_PASSWORD tls_bundle tls_password
@@ -132,4 +149,17 @@ unset PAPER_FUSEKI_TLS_PKCS12_B64 PAPER_FUSEKI_TLS_PASSWORD tls_bundle tls_passw
 # automatic startup compaction before generation/restore qualification.
 # Native TLS is mandatory; no default HTTP or proxy fallback.
 export FUSEKI_BASE=/fuseki FUSEKI_HOME=/jena-fuseki
+if [ "$native" -eq 1 ]; then
+  # Fixed classpath ordering is necessary: the restricted action must load
+  # ahead of the upstream action. Never use a caller-supplied classpath.
+  jar=/jena-fuseki/fuseki-server.jar
+  if [ ! -f "$jar" ]; then
+    set -- /jena-fuseki/jena-fuseki-server-*.jar
+    [ "$#" -eq 1 ] && [ -f "$1" ] || fail
+    jar="$1"
+  fi
+  cp="/opt/paper/native-classes:$jar:/jena-fuseki/extra/*"
+  /opt/java/openjdk/bin/java -cp "$cp" org.activitypods.paper.storage.NativeClaimGate "$fresh" || fail
+  exec /opt/java/openjdk/bin/java $JVM_ARGS -cp "$cp" org.apache.jena.fuseki.cmd.FusekiCmd --jetty-config="$private/jetty.xml"
+fi
 exec /jena-fuseki/fuseki-server --jetty-config="$private/jetty.xml"

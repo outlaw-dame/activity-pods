@@ -50,7 +50,8 @@ public final class NativeCreationIntent {
     public record Claim(String dataset, String ownerWebid, String reservationId, String nonce,
                         long issuedAtMs, long expiresAtMs, String signature) {}
     public record Intent(String dataset, String reservationId, String ticketSha256,
-                         String assemblerSha256, String storageServiceId, String storageGenerationId) {}
+                         String assemblerSha256, String storageServiceId, String storageGenerationId,
+                         long expiresAtMs) {}
 
     public NativeCreationIntent(Path journal, String origin, String service, String generation,
                                 byte[] issuerSpki, String issuerPin, byte[] templateBytes,
@@ -215,7 +216,7 @@ public final class NativeCreationIntent {
             checkTime(c);
             reserve("dataset-" + c.dataset(), intent);
             checkTime(c);
-            return new Intent(c.dataset(), c.reservationId(), ticketHash, assemblerHash, service, generation);
+            return new Intent(c.dataset(), c.reservationId(), ticketHash, assemblerHash, service, generation, c.expiresAtMs());
         } catch (Exception ex) {
             // Do not unlink or retry: even a failed force/close is ambiguous.
             throw refused();

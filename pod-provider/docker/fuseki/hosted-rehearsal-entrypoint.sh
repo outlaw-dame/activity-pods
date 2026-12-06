@@ -43,6 +43,8 @@ if [ -d /opt/paper/native-classes ]; then
   native=1
 else
   [ -z "${PAPER_NATIVE_GATE_MODE:-}" ] || fail
+  # Refuse native journal volumes in the broad admin launcher.
+  [ ! -e /fuseki/native-intent ] && [ ! -L /fuseki/native-intent ] || fail
 fi
 fresh=existing
 marker=/fuseki/.paper-hosted-rehearsal-generation

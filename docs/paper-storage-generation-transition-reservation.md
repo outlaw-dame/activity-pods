@@ -62,3 +62,31 @@ independent nonrewindable high-water. A separately administered pinned
 current-state authority, live custody qualification, provider attachment
 lineage and exclusive writer fence remain necessary. No production grants,
 transition activation, signup or new runtime dependency.
+
+## Current checkpoint reconciliation — fixture only
+
+The candidate read-only reconciler requires an exact independently pinned
+transition receipt, exact archive identity/version, and a separate
+Ed25519 current-checkpoint public key distinct from the operator and
+historical witness. It reads the actual baseline and reservation join
+by service, verifies the immutable receipt through the existing archive
+reader, generates a fresh 256-bit nonce, requests current state by subject
+and nonce only, and verifies the signed canonical response. The response
+binds the reserved first-transition sequence, all reservation pins, archive
+provider/endpoint/bucket/key/version, receipt digest and issue time. No
+caller-supplied proposed state is sent to the authority. The second SQL
+read must still match. Bound both SQL reads and authority request; reject
+stale, future, replayed or inconsistent responses and do not retry.
+
+The real disposable PG18 fixture deletes and substitutes committed owner
+rows to emulate a restored or divergent reservation, then restores the
+original test reservation. It also withdraws the row during the challenge
+request to exercise the final SQL check. These destructive fixture actions
+never appear in the reconciler. The authority and S3 responses are simulated,
+with actual distinct Ed25519 keys. The reconciler is explicitly test-gated
+and does not activate a new generation or grant writer permission. It is
+not an independent current-state server; the independent authority must
+consult its own nonrewindable state and enforce writer exclusion. SQL reads
+are not atomic with external observations and a change after the last read
+is possible. No physical cross-host fence, trusted clock or provider custody
+is certified. No live database change, new schema or runtime dependency.

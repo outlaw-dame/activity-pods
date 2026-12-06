@@ -512,7 +512,18 @@ try {
   // A separate SQL reader observes only an explicitly approved, expired
   // pending claim. It cannot replay provisioning or mark an account complete.
   await root.query(await fs.readFile(new URL('./pg-hosted-dataset-reconciliation.sql',import.meta.url),'utf8'));
-  await proveStorageTransition({root,provider:PROVIDER});
+  // The preceding helper rehearsals deliberately run under production
+  // mode. Restore the original disposable test environment for this
+  // operator-only fixture, then restore the exact helper environment.
+  const helperEnv={...process.env};
+  try{
+    for(const k of Object.keys(process.env))delete process.env[k];
+    Object.assign(process.env,savedEnv);
+    await proveStorageTransition({root,provider:PROVIDER});
+  }finally{
+    for(const k of Object.keys(process.env))delete process.env[k];
+    Object.assign(process.env,helperEnv);
+  }
   await root.query('INSERT INTO '+SCHEMA+'.hosted_reservation_scopes VALUES($1,$2,$3,4) ON CONFLICT DO NOTHING',[ISSUER,PROVIDER,APP]);
   await root.query('UPDATE '+SCHEMA+'.hosted_reservation_scopes SET daily_limit=4');
   const recoveryLogin='paper_dataset_reconcile_login', recoveryPassword=mac();

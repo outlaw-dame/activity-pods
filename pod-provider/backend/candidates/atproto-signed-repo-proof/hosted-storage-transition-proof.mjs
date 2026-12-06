@@ -50,7 +50,7 @@ export async function proveStorageTransition({root,provider}){
     // The preexisting baseline remains immutable through this API.
     const pinned=await first.query('SELECT generation_id,checkpoint_sha256 FROM '+baseline+' WHERE provider_id=$1 AND storage_service_id=$2',[provider,service]);
     assert.deepEqual(Object.values(pinned.rows[0]),[previous,checkpoint]);
-    await proveStorageTransitionArchive(winner);
+    await proveStorageTransitionArchive(winner,{client:first,mutator:second,restore:()=>invoke(winner,second)});
     const roles=['paper_account_proof_worker','paper_account_proof_issuer','paper_account_precompletion_worker',
       'paper_account_hosted_issuer','paper_dataset_hosted_admin','paper_dataset_reconcile_reader'];
     for(const role of roles){

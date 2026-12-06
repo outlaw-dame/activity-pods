@@ -1,0 +1,5 @@
+**
+!docker/
+!docker/fuseki/
+!docker/fuseki/native-classes/
+!docker/fuseki/native-classes/**

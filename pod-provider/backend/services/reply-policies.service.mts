@@ -1,12 +1,6 @@
-'use strict';
-
-const { MIME_TYPES } = require('@semapps/mime-types');
-const CONFIG = require('../config/config');
-
-const REPLIES_PREDICATE = 'https://www.w3.org/ns/activitystreams#replies';
-const PUBLISHED_PREDICATE = 'https://www.w3.org/ns/activitystreams#published';
-const DESC_ORDER = 'http://semapps.org/ns/core#DescOrder';
-const {
+import { createRequire } from 'node:module';
+import { MIME_TYPES } from '@semapps/mime-types';
+import {
   AS_PUBLIC,
   getActivityObject,
   getAuthorityActorUri,
@@ -20,16 +14,88 @@ const {
   isReplyObject,
   isMentionedActor,
   isValidApproveReply
-} = require('../utils/reply-policies.mts');
+} from '../utils/reply-policies.mts';
 
-const normalizeIri = value => {
+/** An activity, an object or an actor, as the handlers read it. */
+type ApObject = Record<string, unknown>;
+/** An Error carrying the status code and type the API answers with. */
+interface ReplyPolicyError extends Error {
+  code?: number;
+  type?: string;
+}
+/** A decision on whether a reply is allowed. */
+interface ReplyVerdict {
+  accepted: boolean;
+  reason: string;
+}
+/** The reply a permission check looks at. */
+interface PermissionInput {
+  parentObject: ApObject;
+  replyObject: ApObject | null;
+  replyActorUri: string;
+  authorityUri: string | null;
+}
+/** What approveReply and rejectReply take. */
+interface ReplyDecisionInput {
+  activity: unknown;
+  authorityUri?: string;
+  parentObjectUri?: string | null;
+  replyActorUri?: string;
+}
+/** The answer of resolveOutboundReplyPolicy. */
+interface OutboundReplyPolicy {
+  mayReply: boolean;
+  requiresApproval: boolean;
+  policyLabel: string;
+  authorityUri: string | null;
+}
+/** The parameters of the actions. */
+interface ReplyPoliciesParams extends ReplyDecisionInput {
+  replyActorUri?: string;
+  objectUri: string;
+  replierActorUri: string;
+  webId?: string;
+  content: string;
+  isPublic?: boolean;
+}
+/** The parts of a Moleculer Context the actions and the methods use. */
+interface ReplyPoliciesContext {
+  params: ReplyPoliciesParams;
+  call: <T = unknown>(action: string, params: object) => Promise<T>;
+}
+/** The parts of the service the actions and the methods use. */
+interface ReplyPoliciesServiceThis {
+  settings: { replyCollectionOptions: Record<string, unknown> };
+  logger: { debug: (message: string, detail: Record<string, unknown>) => void };
+  isAuthorityLocal: (authorityUri: string) => boolean;
+  loadObject: (ctx: ReplyPoliciesContext, resourceUri: unknown, webId?: string) => Promise<ApObject | null>;
+  evaluateLocalAuthorityPermission: (ctx: ReplyPoliciesContext, input: PermissionInput) => Promise<ReplyVerdict>;
+  validateThirdPartyReply: (ctx: ReplyPoliciesContext, input: PermissionInput) => Promise<ReplyVerdict>;
+  ensureRepliesCollection: (
+    ctx: ReplyPoliciesContext,
+    parentObject: ApObject,
+    parentObjectUri: string | null | undefined
+  ) => Promise<string | null>;
+  emitApproveReply: (ctx: ReplyPoliciesContext, input: ReplyDecisionInput) => Promise<unknown>;
+  emitRejectReply: (ctx: ReplyPoliciesContext, input: ReplyDecisionInput) => Promise<unknown>;
+  getRepliesCollectionUri: (object: ApObject | null | undefined) => string | null;
+}
+
+// config/config.js is still CommonJS.
+const require = createRequire(import.meta.url);
+const CONFIG = require('../config/config.js') as { BASE_URL?: string };
+
+const REPLIES_PREDICATE = 'https://www.w3.org/ns/activitystreams#replies';
+const PUBLISHED_PREDICATE = 'https://www.w3.org/ns/activitystreams#published';
+const DESC_ORDER = 'http://semapps.org/ns/core#DescOrder';
+
+const normalizeIri = (value: unknown) => {
   if (typeof value !== 'string') return null;
   const trimmed = value.trim();
   return trimmed.length > 0 ? trimmed : null;
 };
 
-/** @type {import('moleculer').ServiceSchema} */
-module.exports = {
+export const ReplyPoliciesService = {
   name: 'reply-policies',
 
   settings: {
@@ -51,8 +117,8 @@ module.exports = {
         activity: { type: 'object' },
         replyActorUri: { type: 'string', optional: true }
       },
-      async handler(ctx) {
-        const activity = ctx.params.activity;
+      async handler(this: ReplyPoliciesServiceThis, ctx: ReplyPoliciesContext) {
+        const activity = ctx.params.activity as ApObject;
         const replyObject = getActivityObject(activity);
         if (!isReplyObject(replyObject)) {
           return { accepted: true, isReply: false, requiresApproval: false, reason: 'not_reply' };
@@ -61,7 +127,7 @@ module.exports = {
         const replyActorUri =
           normalizeIri(ctx.params.replyActorUri) ||
           normalizeIri(activity.actor) ||
-          normalizeIri(replyObject.attributedTo);
+          normalizeIri(replyObject!.attributedTo);
         if (!replyActorUri) {
           return { accepted: false, isReply: true, requiresApproval: false, reason: 'missing_reply_actor' };
         }
@@ -131,14 +197,14 @@ module.exports = {
         replierActorUri: { type: 'string' },
         webId: { type: 'string', optional: true }
       },
-      async handler(ctx) {
+      async handler(this: ReplyPoliciesServiceThis, ctx: ReplyPoliciesContext) {
         const parentObject = await this.loadObject(
           ctx,
           ctx.params.objectUri,
           ctx.params.webId || ctx.params.replierActorUri
         );
         if (!parentObject) {
-          const error = new Error('Reply target could not be resolved');
+          const error: ReplyPolicyError = new Error('Reply target could not be resolved');
           error.code = 404;
           error.type = 'REPLY_TARGET_NOT_FOUND';
           throw error;
@@ -148,7 +214,7 @@ module.exports = {
         const authorityUri = getAuthorityActorUri(parentObject);
         let mayReply = base.mayReply;
         let requiresApproval = base.requiresApproval;
-        let reason = base.reason;
+        let reason: string = base.reason;
 
         if (base.canReplyIsSet && requiresApproval) {
           const verdict = await this.evaluateLocalAuthorityPermission(ctx, {
@@ -182,24 +248,24 @@ module.exports = {
         replierActorUri: { type: 'string' },
         webId: { type: 'string', optional: true }
       },
-      async handler(ctx) {
+      async handler(this: ReplyPoliciesServiceThis, ctx: ReplyPoliciesContext) {
         const { objectUri, content, isPublic = true, replierActorUri } = ctx.params;
-        const policy = await ctx.call('reply-policies.resolveOutboundReplyPolicy', {
+        const policy = await ctx.call<OutboundReplyPolicy>('reply-policies.resolveOutboundReplyPolicy', {
           objectUri,
           replierActorUri,
           webId: ctx.params.webId || replierActorUri
         });
 
         if (!policy.mayReply) {
-          const error = new Error(policy.policyLabel || 'Reply not allowed');
+          const error: ReplyPolicyError = new Error(policy.policyLabel || 'Reply not allowed');
           error.code = 403;
           error.type = 'REPLY_NOT_ALLOWED';
           throw error;
         }
 
-        const actor = await ctx.call('activitypub.actor.get', { actorUri: replierActorUri });
+        const actor = await ctx.call<ApObject | null>('activitypub.actor.get', { actorUri: replierActorUri });
         if (!actor || !normalizeIri(actor.outbox)) {
-          const error = new Error(`Replier actor outbox is not available for ${replierActorUri}`);
+          const error: ReplyPolicyError = new Error(`Replier actor outbox is not available for ${replierActorUri}`);
           error.code = 404;
           error.type = 'REPLIER_OUTBOX_NOT_FOUND';
           throw error;
@@ -253,7 +319,7 @@ module.exports = {
         parentObjectUri: { type: 'string' },
         replyActorUri: { type: 'string' }
       },
-      async handler(ctx) {
+      async handler(this: ReplyPoliciesServiceThis, ctx: ReplyPoliciesContext) {
         return this.emitApproveReply(ctx, ctx.params);
       }
     },
@@ -265,54 +331,68 @@ module.exports = {
         parentObjectUri: { type: 'string', optional: true },
         replyActorUri: { type: 'string', optional: true }
       },
-      async handler(ctx) {
+      async handler(this: ReplyPoliciesServiceThis, ctx: ReplyPoliciesContext) {
         return this.emitRejectReply(ctx, ctx.params);
       }
     }
   },
 
   methods: {
-    isAuthorityLocal(authorityUri) {
+    isAuthorityLocal(authorityUri: string) {
       if (!authorityUri || !CONFIG.BASE_URL) return false;
       return authorityUri.startsWith(CONFIG.BASE_URL);
     },
 
-    async loadObject(ctx, resourceUri, webId) {
+    async loadObject(this: ReplyPoliciesServiceThis, ctx: ReplyPoliciesContext, resourceUri: unknown, webId?: string) {
       const uri = normalizeIri(resourceUri);
       if (!uri) return null;
 
       try {
-        const storedResource = await ctx.call('ldp.remote.store', {
+        const storedResource = await ctx.call<ApObject | null>('ldp.remote.store', {
           resourceUri: uri,
           webId: webId || 'system'
         });
         if (storedResource && typeof storedResource === 'object') return storedResource;
       } catch (error) {
-        this.logger.debug('[reply-policies] remote store skipped', { resourceUri: uri, error: error.message });
+        this.logger.debug('[reply-policies] remote store skipped', {
+          resourceUri: uri,
+          error: (error as Error).message
+        });
       }
 
       try {
-        const resource = await ctx.call('ldp.resource.get', {
+        const resource = await ctx.call<ApObject | null>('ldp.resource.get', {
           resourceUri: uri,
           accept: MIME_TYPES.JSON,
           webId: webId || 'system'
         });
         if (resource && typeof resource === 'object') return resource;
       } catch (error) {
-        this.logger.debug('[reply-policies] ldp.resource.get failed', { resourceUri: uri, error: error.message });
+        this.logger.debug('[reply-policies] ldp.resource.get failed', {
+          resourceUri: uri,
+          error: (error as Error).message
+        });
       }
 
       try {
-        const actor = await ctx.call('activitypub.actor.get', { actorUri: uri });
+        const actor = await ctx.call<ApObject | null>('activitypub.actor.get', { actorUri: uri });
         if (actor && typeof actor === 'object') return actor;
       } catch (error) {
-        this.logger.debug('[reply-policies] activitypub.actor.get failed', { resourceUri: uri, error: error.message });
+        this.logger.debug('[reply-policies] activitypub.actor.get failed', {
+          resourceUri: uri,
+          error: (error as Error).message
+        });
       }
 
       return null;
     },
 
-    async evaluateLocalAuthorityPermission(ctx, { parentObject, replyObject, replyActorUri, authorityUri }) {
+    async evaluateLocalAuthorityPermission(
+      this: ReplyPoliciesServiceThis,
+      ctx: ReplyPoliciesContext,
+      // eslint-disable-next-line @typescript-eslint/no-unused-vars -- replyObject is passed though unused here
+      { parentObject, replyObject, replyActorUri, authorityUri }: PermissionInput
+    ) {
       if (isMentionedActor(parentObject, replyActorUri)) {
         return { accepted: true, reason: 'mentioned_actor' };
       }
@@ -344,7 +424,7 @@ module.exports = {
           this.logger.debug('[reply-policies] collection.includes failed', {
             collectionUri,
             itemUri: replyActorUri,
-            error: error.message
+            error: (error as Error).message
           });
         }
       }
@@ -356,7 +436,11 @@ module.exports = {
       return { accepted: false, reason: canReplyState.values.length === 0 ? 'replies_disabled' : 'permission_denied' };
     },
 
-    async validateThirdPartyReply(ctx, { parentObject, replyObject, replyActorUri, authorityUri }) {
+    async validateThirdPartyReply(
+      this: ReplyPoliciesServiceThis,
+      ctx: ReplyPoliciesContext,
+      { parentObject, replyObject, replyActorUri, authorityUri }: PermissionInput
+    ) {
       const canReplyState = extractCanReplyState(parentObject);
       if (!canReplyState.isSet) {
         return { accepted: true, reason: 'no_policy' };
@@ -389,39 +473,48 @@ module.exports = {
       return { accepted: true, reason: 'valid_reply_approval' };
     },
 
-    async ensureRepliesCollection(ctx, parentObject, parentObjectUri) {
+    async ensureRepliesCollection(
+      this: ReplyPoliciesServiceThis,
+      ctx: ReplyPoliciesContext,
+      parentObject: ApObject,
+      parentObjectUri: string | null | undefined
+    ) {
       const existingCollectionUri = this.getRepliesCollectionUri(parentObject);
       if (existingCollectionUri) {
         return existingCollectionUri;
       }
 
-      if (!parentObjectUri || !parentObjectUri.startsWith(CONFIG.BASE_URL)) {
+      if (!parentObjectUri || !parentObjectUri.startsWith(CONFIG.BASE_URL!)) {
         return null;
       }
 
       try {
-        return await ctx.call('activitypub.collections-registry.createAndAttachCollection', {
+        return await ctx.call<string | null>('activitypub.collections-registry.createAndAttachCollection', {
           objectUri: parentObjectUri,
           collection: this.settings.replyCollectionOptions
         });
       } catch (error) {
         this.logger.debug('[reply-policies] createAndAttachCollection failed', {
           parentObjectUri,
-          error: error.message
+          error: (error as Error).message
         });
         return null;
       }
     },
 
-    async emitApproveReply(ctx, { activity, authorityUri, parentObjectUri, replyActorUri }) {
+    async emitApproveReply(
+      this: ReplyPoliciesServiceThis,
+      ctx: ReplyPoliciesContext,
+      { activity, authorityUri, parentObjectUri, replyActorUri }: ReplyDecisionInput
+    ) {
       const replyObject = getActivityObject(activity);
       const replyObjectUri = getReplyObjectUri(replyObject);
       if (!authorityUri || !replyActorUri || !replyObjectUri || !parentObjectUri) return null;
 
-      const authority = await ctx.call('activitypub.actor.get', { actorUri: authorityUri });
+      const authority = await ctx.call<ApObject | null>('activitypub.actor.get', { actorUri: authorityUri });
       if (!authority || !normalizeIri(authority.outbox)) return null;
 
-      const parentObject = (await this.loadObject(ctx, parentObjectUri, 'system')) || {};
+      const parentObject: ApObject = (await this.loadObject(ctx, parentObjectUri, 'system')) || {};
       const repliesCollectionUri = await this.ensureRepliesCollection(ctx, parentObject, parentObjectUri);
       if (!repliesCollectionUri) return null;
 
@@ -446,16 +539,24 @@ module.exports = {
       });
     },
 
-    async emitRejectReply(ctx, { activity, authorityUri, replyActorUri }) {
+    async emitRejectReply(
+      this: ReplyPoliciesServiceThis,
+      ctx: ReplyPoliciesContext,
+      { activity, authorityUri, replyActorUri }: ReplyDecisionInput
+    ) {
       const replyObject = getActivityObject(activity);
       const replyObjectUri = getReplyObjectUri(replyObject);
       const parentObjectUri = getInReplyToUri(replyObject);
       if (!authorityUri || !replyObjectUri) return null;
 
-      const authority = await ctx.call('activitypub.actor.get', { actorUri: authorityUri }).catch(() => null);
+      const authority = await ctx
+        .call<ApObject | null>('activitypub.actor.get', { actorUri: authorityUri })
+        .catch(() => null);
       if (!authority || !normalizeIri(authority.outbox)) return null;
 
-      const parentObject = parentObjectUri ? (await this.loadObject(ctx, parentObjectUri, 'system')) || {} : {};
+      const parentObject: ApObject = parentObjectUri
+        ? (await this.loadObject(ctx, parentObjectUri, 'system')) || {}
+        : {};
       const repliesCollectionUri = await this.ensureRepliesCollection(ctx, parentObject, parentObjectUri);
       if (repliesCollectionUri) {
         await ctx
@@ -481,8 +582,11 @@ module.exports = {
       });
     },
 
-    getRepliesCollectionUri(object) {
+    getRepliesCollectionUri(object: ApObject | null | undefined) {
       return normalizeIri(object?.replies || object?.['as:replies'] || object?.[REPLIES_PREDICATE]);
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default ReplyPoliciesService;

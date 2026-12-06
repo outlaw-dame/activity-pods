@@ -37,6 +37,20 @@ for (const pattern of resolveServicePatterns(GROUP_POD_CELL)) {
 
 const broker = new ServiceBroker({ logger: false });
 const failures = [];
+
+// A service left behind as .js next to its .mts conversion would be started twice.
+const byStem = new Map();
+for (const file of files) {
+  const stem = file.replace(/\.(js|mts)$/u, '');
+  if (byStem.has(stem)) {
+    failures.push({
+      file: path.relative(backendDir, file),
+      error: `duplicate of ${path.relative(backendDir, byStem.get(stem))}`
+    });
+  } else {
+    byStem.set(stem, file);
+  }
+}
 let typescript = 0;
 for (const file of files) {
   try {

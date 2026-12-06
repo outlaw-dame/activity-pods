@@ -1,21 +1,131 @@
-const crypto = require('crypto');
+import { createRequire } from 'node:module';
+import crypto from 'crypto';
+import { sanitizeSparqlQuery } from '@semapps/triplestore';
+import moleculer from 'moleculer';
+import { retryWithBackoff } from '../utils/backoff.mts';
+
+/** A stored passkey credential, as the methods read and write it. */
+interface PasskeyRecord {
+  id?: string | boolean | null;
+  credentialId: string;
+  webId: string;
+  userHandle: string;
+  publicKey: string;
+  counter: number;
+  transports: string[];
+  deviceType: string | null;
+  backedUp: boolean | null;
+  createdAt?: string;
+  updatedAt?: string;
+  lastUsedAt: string | null;
+}
+/** A signed ticket's payload. */
+interface TicketPayload {
+  kind: string;
+  challenge: string;
+  webId?: string | null;
+  exp?: number;
+  rpId?: string;
+  origin?: string;
+}
+/** A WebAuthn response, as the client sends it. */
+interface WebauthnResponse {
+  id?: unknown;
+  rawId?: unknown;
+  response?: { userHandle?: unknown };
+}
+/** A row of a SPARQL SELECT answer. */
+type SparqlRow = Record<string, unknown> | null | undefined;
+/** The parts of @simplewebauthn/server the actions use. */
+interface SimpleWebAuthnServer {
+  generateAuthenticationOptions: (options: Record<string, unknown>) => Promise<{ challenge: string }>;
+  generateRegistrationOptions: (options: Record<string, unknown>) => Promise<{ challenge: string }>;
+  verifyAuthenticationResponse: (options: Record<string, unknown>) => Promise<{
+    verified: boolean;
+    authenticationInfo?: { newCounter: number };
+  }>;
+  verifyRegistrationResponse: (options: Record<string, unknown>) => Promise<{
+    verified: boolean;
+    registrationInfo?: {
+      credential: { id: string; publicKey: Uint8Array; counter?: number; transports?: string[] };
+      credentialBackedUp?: unknown;
+      credentialDeviceType?: string;
+    };
+  }>;
+}
+/** The parts of a Moleculer Context the actions, the route hook and the methods use. */
+interface PasskeysApiContext {
+  params: { ticket?: unknown; response?: WebauthnResponse; credentialId?: unknown };
+  meta: { webId?: string; $headers?: Record<string, unknown>; $statusCode?: number };
+  call: <T = unknown>(action: string, params: object) => Promise<T>;
+}
+/** The parts of the service the lifecycle handler, the actions and the methods use. */
+interface PasskeysApiServiceThis {
+  settings: {
+    routePath: string;
+    rpName: string;
+    ticketTtlSec: number;
+    challengeTimeoutMs: number;
+    userVerification: string;
+  };
+  broker: { call: (action: string, params: object) => Promise<unknown> };
+  logger: { info: (message: string) => void; warn: (message: string) => void; error: (message: string) => void };
+  passkeysDisabledReason?: string;
+  registerUnavailableRoute: (origin: string, reason: string | undefined) => Promise<void>;
+  getExpectedOrigin: () => string;
+  validateSecurityConfiguration: (origin: string) => { ok: boolean; reason?: string };
+  buildUnavailableResponse: (ctx: PasskeysApiContext) => { ok: boolean; code: string; message: string };
+  getRpId: () => string;
+  resolveAuthenticatedWebId: (ctx: PasskeysApiContext, options?: { required?: boolean }) => Promise<string | null>;
+  readBearerToken: (ctx: PasskeysApiContext) => string | null;
+  userHandleForWebId: (webId: unknown) => Buffer;
+  ticketSecret: () => string | undefined;
+  signTicket: (payload: TicketPayload) => string;
+  readTicket: (ticket: unknown, expectedKind: string) => TicketPayload;
+  credentialUri: (credentialId: unknown) => string;
+  sparqlLiteral: (value: unknown) => string | null;
+  normalizeCredentialId: (response: WebauthnResponse) => string;
+  requireWebauthnResponse: (response: unknown) => WebauthnResponse;
+  upsertCredential: (ctx: PasskeysApiContext, credential: PasskeyRecord) => Promise<PasskeyRecord>;
+  touchCredential: (
+    ctx: PasskeysApiContext,
+    credentialId: string,
+    updates: { counter?: unknown; lastUsedAt?: string | null }
+  ) => Promise<PasskeyRecord | null>;
+  getCredentialByCredentialId: (ctx: PasskeysApiContext, credentialId: unknown) => Promise<PasskeyRecord | null>;
+  listCredentialsByWebId: (ctx: PasskeysApiContext, webId: string) => Promise<PasskeyRecord[]>;
+  queryCredentials: (ctx: PasskeysApiContext, whereClause: string) => Promise<PasskeyRecord[]>;
+  readQueryBinding: (row: SparqlRow, key: string) => string | boolean | null;
+  readJsonBinding: (row: SparqlRow, key: string) => string[];
+  readBooleanBinding: (row: SparqlRow, key: string) => boolean | null;
+  triplestoreRetryPolicy: (error: unknown) => boolean;
+  triplestoreQueryWithBackoff: (ctx: PasskeysApiContext, payload: Record<string, unknown>) => Promise<unknown>;
+  triplestoreUpdateWithBackoff: (ctx: PasskeysApiContext, payload: Record<string, unknown>) => Promise<unknown>;
+}
+/** An error, as the retry policy reads it. */
+interface RetryableError {
+  code?: unknown;
+  name?: string;
+  message?: string;
+}
+
+// @simplewebauthn/server is read with require(), as before, so the same (CommonJS) build is loaded.
+// config/config.js is still CommonJS.
+const require = createRequire(import.meta.url);
 const {
   generateAuthenticationOptions,
   generateRegistrationOptions,
   verifyAuthenticationResponse,
   verifyRegistrationResponse
-} = require('@simplewebauthn/server');
-const { sanitizeSparqlQuery } = require('@semapps/triplestore');
-const { retryWithBackoff } = require('../utils/backoff.mts');
-const { Errors } = require('moleculer');
-const CONFIG = require('../config/config');
+} = require('@simplewebauthn/server') as SimpleWebAuthnServer;
+const CONFIG = require('../config/config.js') as Record<string, string | undefined>;
 
-const { MoleculerError } = Errors;
+const { MoleculerError } = moleculer.Errors;
 
 const APODS = 'http://activitypods.org/ns/core#';
 const PASSKEY_TYPE = 'apods:PasskeyCredential';
 
-module.exports = {
+export const PasskeysApiService = {
   name: 'passkeys-api',
   dependencies: ['api', 'auth.account', 'auth.jwt'],
 
@@ -27,7 +137,7 @@ module.exports = {
     userVerification: 'required'
   },
 
-  async started() {
+  async started(this: PasskeysApiServiceThis) {
     const origin = this.getExpectedOrigin();
     const securityValidation = this.validateSecurityConfiguration(origin);
 
@@ -44,7 +154,12 @@ module.exports = {
         authorization: false,
         authentication: false,
         bodyParsers: { json: { strict: false } },
-        onBeforeCall(ctx, route, req, res) {
+        onBeforeCall(
+          ctx: PasskeysApiContext,
+          route: unknown,
+          req: { headers: Record<string, unknown> },
+          res: { setHeader: (name: string, value: string) => void }
+        ) {
           ctx.meta.$headers = req.headers;
           res.setHeader('Cache-Control', 'no-store');
         },
@@ -69,10 +184,10 @@ module.exports = {
   },
 
   actions: {
-    async registrationOptions(ctx) {
+    async registrationOptions(this: PasskeysApiServiceThis, ctx: PasskeysApiContext) {
       const webId = await this.resolveAuthenticatedWebId(ctx, { required: true });
-      const account = await ctx.call('auth.account.findByWebId', { webId });
-      const credentials = await this.listCredentialsByWebId(ctx, webId);
+      const account = await ctx.call<{ username?: string } | null>('auth.account.findByWebId', { webId });
+      const credentials = await this.listCredentialsByWebId(ctx, webId!);
       const options = await generateRegistrationOptions({
         rpName: this.settings.rpName,
         rpID: this.getRpId(),
@@ -102,7 +217,7 @@ module.exports = {
       };
     },
 
-    async registrationVerify(ctx) {
+    async registrationVerify(this: PasskeysApiServiceThis, ctx: PasskeysApiContext) {
       const webId = await this.resolveAuthenticatedWebId(ctx, { required: true });
       const ticket = this.readTicket(ctx.params.ticket, 'registration');
 
@@ -134,7 +249,7 @@ module.exports = {
       const { credential, credentialBackedUp, credentialDeviceType } = verification.registrationInfo;
       const record = await this.upsertCredential(ctx, {
         credentialId: credential.id,
-        webId,
+        webId: webId!,
         userHandle: this.userHandleForWebId(webId).toString('base64url'),
         publicKey: Buffer.from(credential.publicKey).toString('base64url'),
         counter: credential.counter || 0,
@@ -152,7 +267,8 @@ module.exports = {
       };
     },
 
-    async authenticationOptions(ctx) {
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars -- an action handler is passed its context
+    async authenticationOptions(this: PasskeysApiServiceThis, ctx: PasskeysApiContext) {
       const options = await generateAuthenticationOptions({
         rpID: this.getRpId(),
         timeout: this.settings.challengeTimeoutMs,
@@ -168,7 +284,7 @@ module.exports = {
       };
     },
 
-    async authenticationVerify(ctx) {
+    async authenticationVerify(this: PasskeysApiServiceThis, ctx: PasskeysApiContext) {
       const ticket = this.readTicket(ctx.params.ticket, 'authentication');
       const credentialId = this.normalizeCredentialId(this.requireWebauthnResponse(ctx.params.response));
       const storedCredential = await this.getCredentialByCredentialId(ctx, credentialId);
@@ -221,9 +337,9 @@ module.exports = {
       };
     },
 
-    async listCredentials(ctx) {
+    async listCredentials(this: PasskeysApiServiceThis, ctx: PasskeysApiContext) {
       const webId = await this.resolveAuthenticatedWebId(ctx, { required: true });
-      const credentials = await this.listCredentialsByWebId(ctx, webId);
+      const credentials = await this.listCredentialsByWebId(ctx, webId!);
       return credentials.map(credential => ({
         credentialId: credential.credentialId,
         createdAt: credential.createdAt,
@@ -235,7 +351,7 @@ module.exports = {
       }));
     },
 
-    async deleteCredential(ctx) {
+    async deleteCredential(this: PasskeysApiServiceThis, ctx: PasskeysApiContext) {
       const webId = await this.resolveAuthenticatedWebId(ctx, { required: true });
       const credentialId = String(ctx.params.credentialId || '').trim();
       const credential = await this.getCredentialByCredentialId(ctx, credentialId);
@@ -260,13 +376,13 @@ module.exports = {
       return { ok: true };
     },
 
-    unavailable(ctx) {
+    unavailable(this: PasskeysApiServiceThis, ctx: PasskeysApiContext) {
       return this.buildUnavailableResponse(ctx);
     }
   },
 
   methods: {
-    async registerUnavailableRoute(origin, reason) {
+    async registerUnavailableRoute(this: PasskeysApiServiceThis, origin: string, reason: string | undefined) {
       await this.broker.call('api.addRoute', {
         route: {
           name: 'passkeys-api-unavailable',
@@ -300,7 +416,7 @@ module.exports = {
       return String(configuredOrigin).replace(/\/$/, '');
     },
 
-    validateSecurityConfiguration(origin) {
+    validateSecurityConfiguration(this: PasskeysApiServiceThis, origin: string) {
       let parsedOrigin;
       try {
         parsedOrigin = new URL(origin);
@@ -322,7 +438,7 @@ module.exports = {
       return { ok: true };
     },
 
-    buildUnavailableResponse(ctx) {
+    buildUnavailableResponse(this: PasskeysApiServiceThis, ctx: PasskeysApiContext) {
       ctx.meta.$statusCode = 503;
       return {
         ok: false,
@@ -331,12 +447,16 @@ module.exports = {
       };
     },
 
-    getRpId() {
+    getRpId(this: PasskeysApiServiceThis) {
       if (process.env.WEBAUTHN_RP_ID) return String(process.env.WEBAUTHN_RP_ID).trim();
       return new URL(this.getExpectedOrigin()).hostname;
     },
 
-    async resolveAuthenticatedWebId(ctx, { required = false } = {}) {
+    async resolveAuthenticatedWebId(
+      this: PasskeysApiServiceThis,
+      ctx: PasskeysApiContext,
+      { required = false }: { required?: boolean } = {}
+    ) {
       const explicitWebId = ctx.meta?.webId;
       if (explicitWebId && explicitWebId !== 'anon') return explicitWebId;
 
@@ -348,34 +468,37 @@ module.exports = {
 
       let payload;
       try {
-        payload = await ctx.call('auth.jwt.decodeToken', { token });
+        payload = await ctx.call<{ webId?: unknown } | null>('auth.jwt.decodeToken', { token });
       } catch (_error) {
         throw new MoleculerError('Authentication required', 401, 'AUTH_REQUIRED');
       }
 
-      const webId = typeof payload?.webId === 'string' && payload.webId.trim().length > 0 ? payload.webId : null;
+      const webId =
+        typeof payload?.webId === 'string' && (payload.webId as string).trim().length > 0
+          ? (payload.webId as string)
+          : null;
       if (!webId && required) {
         throw new MoleculerError('Authentication required', 401, 'AUTH_REQUIRED');
       }
       return webId;
     },
 
-    readBearerToken(ctx) {
+    readBearerToken(ctx: PasskeysApiContext) {
       const authHeader = ctx.meta?.$headers?.authorization || ctx.meta?.$headers?.Authorization;
       if (!authHeader || typeof authHeader !== 'string') return null;
       const match = authHeader.match(/^Bearer\s+(.+)$/i);
       return match?.[1]?.trim() || null;
     },
 
-    userHandleForWebId(webId) {
-      return crypto.createHmac('sha256', this.ticketSecret()).update(String(webId)).digest().subarray(0, 32);
+    userHandleForWebId(this: PasskeysApiServiceThis, webId: unknown) {
+      return crypto.createHmac('sha256', this.ticketSecret()!).update(String(webId)).digest().subarray(0, 32);
     },
 
     ticketSecret() {
       return process.env.WEBAUTHN_TICKET_SECRET || process.env.SEMAPPS_COOKIE_SECRET || CONFIG.COOKIE_SECRET;
     },
 
-    signTicket(payload) {
+    signTicket(this: PasskeysApiServiceThis, payload: TicketPayload) {
       const body = Buffer.from(
         JSON.stringify({
           ...payload,
@@ -385,17 +508,17 @@ module.exports = {
         }),
         'utf8'
       ).toString('base64url');
-      const signature = crypto.createHmac('sha256', this.ticketSecret()).update(body).digest('base64url');
+      const signature = crypto.createHmac('sha256', this.ticketSecret()!).update(body).digest('base64url');
       return `${body}.${signature}`;
     },
 
-    readTicket(ticket, expectedKind) {
+    readTicket(this: PasskeysApiServiceThis, ticket: unknown, expectedKind: string) {
       if (typeof ticket !== 'string' || !ticket.includes('.')) {
         throw new MoleculerError('Missing passkey ticket', 400, 'PASSKEY_TICKET_MISSING');
       }
 
-      const [body, providedSignature] = ticket.split('.');
-      const expectedSignature = crypto.createHmac('sha256', this.ticketSecret()).update(body).digest('base64url');
+      const [body, providedSignature] = ticket.split('.') as [string, string];
+      const expectedSignature = crypto.createHmac('sha256', this.ticketSecret()!).update(body).digest('base64url');
       const provided = Buffer.from(providedSignature, 'utf8');
       const expected = Buffer.from(expectedSignature, 'utf8');
 
@@ -403,8 +526,8 @@ module.exports = {
         throw new MoleculerError('Invalid passkey ticket', 400, 'PASSKEY_TICKET_INVALID');
       }
 
-      const payload = JSON.parse(Buffer.from(body, 'base64url').toString('utf8'));
-      if (payload.kind !== expectedKind || payload.exp < Date.now()) {
+      const payload = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')) as TicketPayload;
+      if (payload.kind !== expectedKind || payload.exp! < Date.now()) {
         throw new MoleculerError('Expired passkey ticket', 400, 'PASSKEY_TICKET_EXPIRED');
       }
       if (payload.origin !== this.getExpectedOrigin() || payload.rpId !== this.getRpId()) {
@@ -413,17 +536,17 @@ module.exports = {
       return payload;
     },
 
-    credentialUri(credentialId) {
+    credentialUri(this: PasskeysApiServiceThis, credentialId: unknown) {
       const digest = crypto.createHash('sha256').update(String(credentialId)).digest('hex');
       return `${String(CONFIG.BASE_URL || this.getExpectedOrigin()).replace(/\/$/, '')}/_passkeys/${digest}`;
     },
 
-    sparqlLiteral(value) {
+    sparqlLiteral(value: unknown) {
       if (value === null || value === undefined) return null;
       return JSON.stringify(String(value));
     },
 
-    normalizeCredentialId(response) {
+    normalizeCredentialId(response: WebauthnResponse) {
       const credentialId = response?.id || response?.rawId;
       if (
         !credentialId ||
@@ -436,18 +559,18 @@ module.exports = {
       return credentialId;
     },
 
-    requireWebauthnResponse(response) {
+    requireWebauthnResponse(response: unknown) {
       if (!response || typeof response !== 'object' || Array.isArray(response)) {
         throw new MoleculerError('Invalid passkey response payload', 400, 'PASSKEY_INVALID_RESPONSE');
       }
-      return response;
+      return response as WebauthnResponse;
     },
 
-    async upsertCredential(ctx, credential) {
+    async upsertCredential(this: PasskeysApiServiceThis, ctx: PasskeysApiContext, credential: PasskeyRecord) {
       const now = new Date().toISOString();
       const existing = await this.getCredentialByCredentialId(ctx, credential.credentialId);
       const createdAt = existing?.createdAt || now;
-      const record = {
+      const record: PasskeyRecord = {
         credentialId: credential.credentialId,
         webId: credential.webId,
         userHandle: credential.userHandle,
@@ -502,7 +625,12 @@ ${triples.join('\n')}
       return record;
     },
 
-    async touchCredential(ctx, credentialId, updates) {
+    async touchCredential(
+      this: PasskeysApiServiceThis,
+      ctx: PasskeysApiContext,
+      credentialId: string,
+      updates: { counter?: unknown; lastUsedAt?: string | null }
+    ) {
       const existing = await this.getCredentialByCredentialId(ctx, credentialId);
       if (!existing) return null;
       return this.upsertCredential(ctx, {
@@ -512,7 +640,7 @@ ${triples.join('\n')}
       });
     },
 
-    async getCredentialByCredentialId(ctx, credentialId) {
+    async getCredentialByCredentialId(this: PasskeysApiServiceThis, ctx: PasskeysApiContext, credentialId: unknown) {
       const records = await this.queryCredentials(
         ctx,
         sanitizeSparqlQuery`
@@ -523,7 +651,7 @@ ${triples.join('\n')}
       return records[0] || null;
     },
 
-    async listCredentialsByWebId(ctx, webId) {
+    async listCredentialsByWebId(this: PasskeysApiServiceThis, ctx: PasskeysApiContext, webId: string) {
       return this.queryCredentials(
         ctx,
         sanitizeSparqlQuery`
@@ -533,8 +661,8 @@ ${triples.join('\n')}
       );
     },
 
-    async queryCredentials(ctx, whereClause) {
-      const rows = await this.triplestoreQueryWithBackoff(ctx, {
+    async queryCredentials(this: PasskeysApiServiceThis, ctx: PasskeysApiContext, whereClause: string) {
+      const rows = (await this.triplestoreQueryWithBackoff(ctx, {
         query: `
           PREFIX apods: <${APODS}>
           SELECT ?credential ?credentialId ?webId ?userHandle ?publicKey ?counter ?transportsJson ?deviceType ?backedUp ?createdAt ?updatedAt ?lastUsedAt
@@ -556,7 +684,7 @@ ${triples.join('\n')}
         `,
         dataset: 'settings',
         webId: 'system'
-      });
+      })) as SparqlRow[] | null;
 
       return (rows || []).map(row => ({
         id: this.readQueryBinding(row, 'credential'),
@@ -574,56 +702,67 @@ ${triples.join('\n')}
       }));
     },
 
-    readQueryBinding(row, key) {
+    readQueryBinding(row: SparqlRow, key: string) {
       const value = row?.[key];
       if (typeof value === 'string' || typeof value === 'boolean') return value;
-      if (value && typeof value === 'object' && typeof value.value === 'string') {
-        return value.value;
+      if (value && typeof value === 'object' && typeof (value as { value?: unknown }).value === 'string') {
+        return (value as { value: string }).value;
       }
       return null;
     },
 
-    readJsonBinding(row, key) {
+    readJsonBinding(this: PasskeysApiServiceThis, row: SparqlRow, key: string) {
       const value = this.readQueryBinding(row, key);
       if (!value) return [];
       try {
-        const parsed = JSON.parse(value);
+        const parsed = JSON.parse(value as string);
         return Array.isArray(parsed) ? parsed : [];
       } catch (_error) {
         return [];
       }
     },
 
-    readBooleanBinding(row, key) {
+    readBooleanBinding(this: PasskeysApiServiceThis, row: SparqlRow, key: string) {
       const value = this.readQueryBinding(row, key);
       if (value === null || value === undefined) return null;
       if (typeof value === 'boolean') return value;
       return String(value).toLowerCase() === 'true';
     },
 
-    triplestoreRetryPolicy(error) {
-      const code = Number(error?.code);
-      if (error?.name === 'TimeoutError') return true;
+    triplestoreRetryPolicy(error: unknown) {
+      const code = Number((error as RetryableError)?.code);
+      if ((error as RetryableError)?.name === 'TimeoutError') return true;
       if (Number.isFinite(code) && (code === 408 || code === 425 || code === 429 || code >= 500)) return true;
-      return /timeout|temporar|unavailable|econn|socket/i.test(String(error?.message || ''));
+      return /timeout|temporar|unavailable|econn|socket/i.test(String((error as RetryableError)?.message || ''));
     },
 
-    async triplestoreQueryWithBackoff(ctx, payload) {
+    async triplestoreQueryWithBackoff(
+      this: PasskeysApiServiceThis,
+      ctx: PasskeysApiContext,
+      payload: Record<string, unknown>
+    ) {
       return retryWithBackoff(() => ctx.call('triplestore.query', payload), {
         maxRetries: 3,
         baseDelayMs: 60,
         maxDelayMs: 1200,
-        retryIf: err => this.triplestoreRetryPolicy(err)
+        retryIf: (err: unknown) => this.triplestoreRetryPolicy(err)
       });
     },
 
-    async triplestoreUpdateWithBackoff(ctx, payload) {
+    async triplestoreUpdateWithBackoff(
+      this: PasskeysApiServiceThis,
+      ctx: PasskeysApiContext,
+      payload: Record<string, unknown>
+    ) {
       return retryWithBackoff(() => ctx.call('triplestore.update', payload), {
         maxRetries: 3,
         baseDelayMs: 60,
         maxDelayMs: 1200,
-        retryIf: err => this.triplestoreRetryPolicy(err)
+        retryIf: (err: unknown) => this.triplestoreRetryPolicy(err)
       });
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default PasskeysApiService;

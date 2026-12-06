@@ -1,5 +1,3 @@
-'use strict';
-
 /**
  * Import of Mastodon export files (follows, blocks, mutes, blocked domains).
  *
@@ -25,13 +23,13 @@
  * Row failures carry a short reason code, never an upstream error text.
  */
 
-const { MoleculerError } = require('moleculer').Errors;
-const { jitteredDelay } = require('../utils/backoff.mts');
-const { enforceUserRateLimit } = require('../utils/user-rate-limit.mts');
-const { isEnabled: isBlockEnforcementEnabled, normalizeBlockSubject } = require('../lib/block-enforcement.mts');
-const { domainPatternMatchesHost, hostOf } = require('../utils/domain-blocks.mts');
-const { loadEnabledTrustSources, resolveTrustEvalMode } = require('../middlewares/trust-evaluator');
-const {
+import { createRequire } from 'node:module';
+import moleculer from 'moleculer';
+import { jitteredDelay } from '../utils/backoff.mts';
+import { enforceUserRateLimit } from '../utils/user-rate-limit.mts';
+import { isEnabled as isBlockEnforcementEnabled, normalizeBlockSubject } from '../lib/block-enforcement.mts';
+import { domainPatternMatchesHost, hostOf } from '../utils/domain-blocks.mts';
+import {
   idOf,
   normalizeHttpIri,
   blockedCollectionOf,
@@ -39,19 +37,115 @@ const {
   isTransientError,
   buildBlockLookupQuery,
   buildOutboxBlockLookupQuery,
-  buildFollowLookupQuery
-} = require('../utils/fediverse-move.mts');
-const {
+  buildFollowLookupQuery,
+  type FollowLookupOptions
+} from '../utils/fediverse-move.mts';
+import {
   IMPORT_TYPES,
   MAX_IMPORT_ROWS,
   MAX_IMPORT_CHARS,
   parseMastodonCsv,
-  mapWithConcurrency
-} = require('../utils/mastodon-csv.mts');
+  mapWithConcurrency,
+  type ImportRow,
+  type ImportType,
+  type ParsedMastodonCsv
+} from '../utils/mastodon-csv.mts';
+
+/** A record of the user's settings (a block, a mute, a trust source), as user-settings-api.list answers it. */
+type SettingsItem = Record<string, unknown> | null | undefined;
+/** An ActivityPub actor, as activitypub.actor.get answers it. */
+interface Actor {
+  outbox?: unknown;
+  [key: string]: unknown;
+}
+/** What loadExistingState reads once per import. */
+interface ImportState {
+  dataset: string;
+  actor: Actor;
+  existing: Set<string>;
+  domainBlocks: string[] | null;
+}
+/** The result of importing one row. */
+interface RowResult {
+  status: string;
+  reason?: string;
+  actorUri?: string;
+  note?: string;
+}
+/** An error carrying a reason code that may be shown to the owner. */
+interface ReasonError {
+  message?: string;
+  data?: { reason?: string };
+  publicReason?: string;
+}
+/** A query builder of utils/fediverse-move.mts. */
+type LookupQueryBuilder = (collectionUri: string, objectUri: string, options?: FollowLookupOptions) => string;
+/** The parts of a Moleculer Context the action and the methods use. */
+interface MastodonImportContext {
+  params: { type: ImportType; csv: string };
+  meta: { webId?: string };
+  call: <T = unknown>(action: string, params: Record<string, unknown>, opts?: object) => Promise<T>;
+}
+/** The parts of the service the lifecycle handler, the action and the methods use. */
+interface MastodonImportServiceThis {
+  settings: { maxRows: number; concurrency: number; retries: number };
+  broker: { call: (action: string, params: object) => Promise<unknown> };
+  logger: {
+    info: (message: string, detail: Record<string, unknown>) => void;
+    warn: (message: string, detail?: Record<string, unknown>) => void;
+  };
+  runImport: (ctx: MastodonImportContext, webId: string, parsed: ParsedMastodonCsv) => Promise<unknown>;
+  loadExistingState: (ctx: MastodonImportContext, webId: string, type: ImportType) => Promise<ImportState>;
+  loadDomainBlocks: (ctx: MastodonImportContext, webId: string) => Promise<string[] | null>;
+  writeWithRetry: <T>(
+    fn: () => Promise<T>,
+    options?: { confirm?: () => Promise<boolean> }
+  ) => Promise<T | { confirmed: true }>;
+  hasSettingsEntry: (ctx: MastodonImportContext, container: string, actorUri: string) => Promise<boolean>;
+  hasDomainBlockSource: (ctx: MastodonImportContext, domain: string) => Promise<boolean>;
+  importRow: (
+    ctx: MastodonImportContext,
+    webId: string,
+    type: ImportType,
+    row: ImportRow,
+    state: ImportState,
+    claimed: Set<string | undefined>
+  ) => Promise<RowResult>;
+  importFollow: (ctx: MastodonImportContext, webId: string, actorUri: string, state: ImportState) => Promise<RowResult>;
+  blockStateFor: (ctx: MastodonImportContext, state: ImportState, actorUri: string) => Promise<string | null>;
+  importBlock: (ctx: MastodonImportContext, webId: string, actorUri: string, state: ImportState) => Promise<RowResult>;
+  ensureBlockActivity: (
+    ctx: MastodonImportContext,
+    webId: string,
+    actorUri: string,
+    state: ImportState
+  ) => Promise<boolean>;
+  importMute: (ctx: MastodonImportContext, actorUri: string, row: ImportRow) => Promise<RowResult>;
+  hasRow: (
+    ctx: MastodonImportContext,
+    dataset: string,
+    buildQuery: LookupQueryBuilder,
+    collectionUri: unknown,
+    objectUri: unknown,
+    options?: FollowLookupOptions
+  ) => Promise<boolean>;
+}
+
+// middlewares/trust-evaluator.js is still CommonJS.
+const require = createRequire(import.meta.url);
+const { loadEnabledTrustSources, resolveTrustEvalMode } = require('../middlewares/trust-evaluator.js') as {
+  loadEnabledTrustSources: (
+    ctx: MastodonImportContext,
+    webId: string,
+    options: { strict: boolean }
+  ) => Promise<SettingsItem[]>;
+  resolveTrustEvalMode: () => 'enforce' | 'observe';
+};
+const { MoleculerError } = moleculer.Errors;
 
 const AP_PROTOCOL = 'ap';
 
-const SUCCESS_STATUS = {
+const SUCCESS_STATUS: Record<ImportType, string> = {
   following: 'followed',
   blocks: 'blocked',
   mutes: 'muted',
@@ -63,24 +157,25 @@ const MAX_INVALID_ROWS_REPORTED = 100;
 
 const PUBLIC_REASONS = new Set(['invalid_target', 'target_unreachable', 'not_an_actor', 'timeout']);
 
-const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
 // Reason codes returned to the owner: never an upstream error text or body.
-const publicReason = error => {
-  const reason = error?.data?.reason || error?.publicReason;
-  if (PUBLIC_REASONS.has(reason)) return reason;
+const publicReason = (error: unknown) => {
+  const reason = (error as ReasonError)?.data?.reason || (error as ReasonError)?.publicReason;
+  if (PUBLIC_REASONS.has(reason!)) return reason;
   if (isRequestTimeout(error)) return 'timeout';
   return 'failed';
 };
 
-const scalar = value => (value && typeof value === 'object' && '@value' in value ? value['@value'] : value);
-const scopesOf = value => {
+const scalar = (value: unknown): unknown =>
+  value && typeof value === 'object' && '@value' in value ? value['@value'] : value;
+const scopesOf = (value: unknown) => {
   const raw = scalar(value);
   const list = Array.isArray(raw) ? raw : raw ? [raw] : [];
   return list.map(item => String(scalar(item)));
 };
 
-module.exports = {
+export const MastodonImportService = {
   name: 'mastodon-import',
   dependencies: ['api', 'fediverse-move', 'user-settings-api'],
 
@@ -90,7 +185,7 @@ module.exports = {
     retries: 2
   },
 
-  async started() {
+  async started(this: MastodonImportServiceThis) {
     await this.broker.call('api.addRoute', {
       route: {
         path: '/api/mastodon-import',
@@ -112,7 +207,7 @@ module.exports = {
         type: { type: 'enum', values: IMPORT_TYPES },
         csv: { type: 'string', max: MAX_IMPORT_CHARS }
       },
-      async handler(ctx) {
+      async handler(this: MastodonImportServiceThis, ctx: MastodonImportContext) {
         const webId = ctx.meta.webId;
         if (!webId || webId === 'anon' || webId === 'system') {
           throw new MoleculerError('Authentication required', 401, 'UNAUTHORIZED');
@@ -123,7 +218,11 @@ module.exports = {
         try {
           parsed = parseMastodonCsv(ctx.params.type, ctx.params.csv, { maxRows: this.settings.maxRows });
         } catch (error) {
-          throw new MoleculerError(error.message, 400, error.code || 'INVALID_CSV');
+          throw new MoleculerError(
+            (error as Error).message,
+            400,
+            (error as Error & { code?: string }).code || 'INVALID_CSV'
+          );
         }
 
         return this.runImport(ctx, webId, parsed);
@@ -132,31 +231,45 @@ module.exports = {
   },
 
   methods: {
-    async runImport(ctx, webId, parsed) {
+    async runImport(
+      this: MastodonImportServiceThis,
+      ctx: MastodonImportContext,
+      webId: string,
+      parsed: ParsedMastodonCsv
+    ) {
       const { type } = parsed;
       const state = await this.loadExistingState(ctx, webId, type);
-      const claimed = new Set();
+      const claimed = new Set<string | undefined>();
 
-      const results = await mapWithConcurrency(parsed.rows, this.settings.concurrency, async row => {
-        try {
-          return await this.importRow(ctx, webId, type, row, state, claimed);
-        } catch (error) {
-          const reason = publicReason(error);
-          this.logger.info('[mastodon-import] row failed', { type, line: row.line, reason, error: error?.message });
-          return { status: 'failed', reason };
+      const results = await mapWithConcurrency(
+        parsed.rows,
+        this.settings.concurrency,
+        async (row): Promise<RowResult> => {
+          try {
+            return await this.importRow(ctx, webId, type, row, state, claimed);
+          } catch (error) {
+            const reason = publicReason(error);
+            this.logger.info('[mastodon-import] row failed', {
+              type,
+              line: row.line,
+              reason,
+              error: (error as Error)?.message
+            });
+            return { status: 'failed', reason };
+          }
         }
-      });
+      );
 
-      const rows = parsed.rows.map((row, index) => ({
+      const rows: { line: number; status: string }[] = parsed.rows.map((row, index) => ({
         line: row.line,
         value: row.account || row.domain,
-        ...results[index]
+        ...(results[index] as RowResult)
       }));
       const invalidRows = parsed.invalid
         .slice(0, MAX_INVALID_ROWS_REPORTED)
         .map(item => ({ line: item.line, status: 'invalid', reason: item.reason }));
 
-      const counts = {};
+      const counts: Record<string, number> = {};
       for (const row of rows) counts[row.status] = (counts[row.status] || 0) + 1;
       if (parsed.invalid.length > 0) counts.invalid = parsed.invalid.length;
 
@@ -187,21 +300,26 @@ module.exports = {
      * Reads what already exists once per import so rows can be skipped without
      * re-following, re-blocking or duplicating dashboard entries.
      */
-    async loadExistingState(ctx, webId, type) {
-      const account = await ctx.call('auth.account.findByWebId', { webId });
+    async loadExistingState(
+      this: MastodonImportServiceThis,
+      ctx: MastodonImportContext,
+      webId: string,
+      type: ImportType
+    ) {
+      const account = await ctx.call<{ username?: string } | null>('auth.account.findByWebId', { webId });
       const dataset = account?.username;
       if (!dataset) throw new MoleculerError('No local account', 404, 'ACCOUNT_NOT_FOUND');
-      const actor = await ctx.call(
+      const actor = await ctx.call<Actor | null>(
         'activitypub.actor.get',
         { actorUri: webId, webId: 'system' },
         { meta: { dataset } }
       );
       if (!actor) throw new MoleculerError('Actor not found', 404, 'ACTOR_NOT_FOUND');
 
-      const state = { dataset, actor, existing: new Set(), domainBlocks: [] };
+      const state: ImportState = { dataset, actor, existing: new Set(), domainBlocks: [] };
 
       if (type === 'blocks' || type === 'mutes') {
-        const listed = await ctx.call('user-settings-api.list', { container: type });
+        const listed = await ctx.call<{ data?: SettingsItem[] } | null>('user-settings-api.list', { container: type });
         for (const item of listed?.data || []) {
           if (String(item?.subjectProtocol || '').toLowerCase() !== AP_PROTOCOL) continue;
           // Entries added by hand or by the dashboard CSV import may be @user@host handles. Handles and hosts
@@ -214,7 +332,9 @@ module.exports = {
         // Imported follows skip accounts on domains this person blocked.
         state.domainBlocks = await this.loadDomainBlocks(ctx, webId);
       } else if (type === 'domain_blocks') {
-        const listed = await ctx.call('user-settings-api.list', { container: 'trust-sources' });
+        const listed = await ctx.call<{ data?: SettingsItem[] } | null>('user-settings-api.list', {
+          container: 'trust-sources'
+        });
         for (const item of listed?.data || []) {
           if (item?.sourceType !== 'domain-blocklist') continue;
           const key = String(item?.source || '')
@@ -234,7 +354,7 @@ module.exports = {
      * shorter; follow rows then fail closed with 'block_check_failed'. Reads are
      * retried with backoff first.
      */
-    async loadDomainBlocks(ctx, webId) {
+    async loadDomainBlocks(this: MastodonImportServiceThis, ctx: MastodonImportContext, webId: string) {
       for (let attempt = 0; ; attempt += 1) {
         try {
           const sources = await loadEnabledTrustSources(ctx, webId, { strict: true });
@@ -246,7 +366,7 @@ module.exports = {
         } catch (error) {
           if (attempt >= this.settings.retries) {
             this.logger.warn('[mastodon-import] domain blocks could not be read; not following anyone', {
-              error: error.message
+              error: (error as Error).message
             });
             return null;
           }
@@ -264,7 +384,11 @@ module.exports = {
      * repeated, because it may still complete: unless `confirm` finds the
      * result, the row fails with the reason `timeout`.
      */
-    async writeWithRetry(fn, { confirm } = {}) {
+    async writeWithRetry<T>(
+      this: MastodonImportServiceThis,
+      fn: () => Promise<T>,
+      { confirm }: { confirm?: () => Promise<boolean> } = {}
+    ) {
       for (let attempt = 0; ; attempt += 1) {
         try {
           return await fn();
@@ -281,15 +405,17 @@ module.exports = {
       }
     },
 
-    async hasSettingsEntry(ctx, container, actorUri) {
-      const listed = await ctx.call('user-settings-api.list', { container });
+    async hasSettingsEntry(ctx: MastodonImportContext, container: string, actorUri: string) {
+      const listed = await ctx.call<{ data?: SettingsItem[] } | null>('user-settings-api.list', { container });
       return (listed?.data || []).some(
         item => normalizeBlockSubject(String(item?.subjectCanonicalId || '')) === normalizeBlockSubject(actorUri)
       );
     },
 
-    async hasDomainBlockSource(ctx, domain) {
-      const listed = await ctx.call('user-settings-api.list', { container: 'trust-sources' });
+    async hasDomainBlockSource(ctx: MastodonImportContext, domain: string) {
+      const listed = await ctx.call<{ data?: SettingsItem[] } | null>('user-settings-api.list', {
+        container: 'trust-sources'
+      });
       return (listed?.data || []).some(
         item =>
           item?.sourceType === 'domain-blocklist' &&
@@ -299,9 +425,17 @@ module.exports = {
       );
     },
 
-    async importRow(ctx, webId, type, row, state, claimed) {
+    async importRow(
+      this: MastodonImportServiceThis,
+      ctx: MastodonImportContext,
+      webId: string,
+      type: ImportType,
+      row: ImportRow,
+      state: ImportState,
+      claimed: Set<string | undefined>
+    ) {
       if (type === 'domain_blocks') {
-        if (state.existing.has(row.domain) || claimed.has(row.domain)) return { status: 'already_present' };
+        if (state.existing.has(row.domain!) || claimed.has(row.domain)) return { status: 'already_present' };
         claimed.add(row.domain);
         await this.writeWithRetry(
           () =>
@@ -317,7 +451,7 @@ module.exports = {
                 scopes: ['label:actor', 'filter:actor']
               }
             }),
-          { confirm: () => this.hasDomainBlockSource(ctx, row.domain) }
+          { confirm: () => this.hasDomainBlockSource(ctx, row.domain!) }
         );
         return { status: SUCCESS_STATUS.domain_blocks };
       }
@@ -329,7 +463,10 @@ module.exports = {
       if (type !== 'blocks' && state.existing.has(handleKey)) return { status: 'already_present' };
 
       // Resolution retries transient network errors itself (fediverse-move.safeFetchJson).
-      const { actorUri } = await ctx.call('fediverse-move.resolveActor', { identifier: row.account, signAs: webId });
+      const { actorUri } = await ctx.call<{ actorUri: string }>('fediverse-move.resolveActor', {
+        identifier: row.account,
+        signAs: webId
+      });
       if (actorUri === webId) return { status: 'skipped', reason: 'self' };
 
       const actorKey = normalizeBlockSubject(actorUri);
@@ -347,7 +484,13 @@ module.exports = {
       return this.importMute(ctx, actorUri, row);
     },
 
-    async importFollow(ctx, webId, actorUri, state) {
+    async importFollow(
+      this: MastodonImportServiceThis,
+      ctx: MastodonImportContext,
+      webId: string,
+      actorUri: string,
+      state: ImportState
+    ) {
       const { actor, dataset } = state;
       const following = await ctx.call(
         'activitypub.follow.isFollowing',
@@ -385,7 +528,12 @@ module.exports = {
      * domain block), 'block_check_failed' when the blocks cannot be read (fail
      * closed), or null.
      */
-    async blockStateFor(ctx, state, actorUri) {
+    async blockStateFor(
+      this: MastodonImportServiceThis,
+      ctx: MastodonImportContext,
+      state: ImportState,
+      actorUri: string
+    ) {
       if (!Array.isArray(state.domainBlocks)) return 'block_check_failed';
       const host = hostOf(actorUri);
       if (host && state.domainBlocks.some(source => domainPatternMatchesHost(source, host))) return 'blocked';
@@ -394,12 +542,18 @@ module.exports = {
       try {
         return (await this.hasRow(ctx, state.dataset, buildBlockLookupQuery, blocked, actorUri)) ? 'blocked' : null;
       } catch (error) {
-        this.logger.warn('[mastodon-import] block lookup failed', { error: error.message });
+        this.logger.warn('[mastodon-import] block lookup failed', { error: (error as Error).message });
         return 'block_check_failed';
       }
     },
 
-    async importBlock(ctx, webId, actorUri, state) {
+    async importBlock(
+      this: MastodonImportServiceThis,
+      ctx: MastodonImportContext,
+      webId: string,
+      actorUri: string,
+      state: ImportState
+    ) {
       await this.writeWithRetry(
         () =>
           ctx.call('user-settings-api.create', {
@@ -421,7 +575,13 @@ module.exports = {
      * collection (activitypub.blocked fills it when the Block goes out).
      * Returns true when it sent one.
      */
-    async ensureBlockActivity(ctx, webId, actorUri, state) {
+    async ensureBlockActivity(
+      this: MastodonImportServiceThis,
+      ctx: MastodonImportContext,
+      webId: string,
+      actorUri: string,
+      state: ImportState
+    ) {
       const { actor, dataset } = state;
       const blockedCollection = blockedCollectionOf(actor);
       const alreadyInCollection = await this.hasRow(ctx, dataset, buildBlockLookupQuery, blockedCollection, actorUri);
@@ -441,7 +601,7 @@ module.exports = {
       return true;
     },
 
-    async importMute(ctx, actorUri, row) {
+    async importMute(this: MastodonImportServiceThis, ctx: MastodonImportContext, actorUri: string, row: ImportRow) {
       await this.writeWithRetry(
         () =>
           ctx.call('user-settings-api.create', {
@@ -456,7 +616,14 @@ module.exports = {
         : { status: SUCCESS_STATUS.mutes, actorUri };
     },
 
-    async hasRow(ctx, dataset, buildQuery, collectionUri, objectUri, options) {
+    async hasRow(
+      ctx: MastodonImportContext,
+      dataset: string,
+      buildQuery: LookupQueryBuilder,
+      collectionUri: unknown,
+      objectUri: unknown,
+      options?: FollowLookupOptions
+    ) {
       const collection = normalizeHttpIri(collectionUri, { allowHttp: true });
       const object = normalizeHttpIri(objectUri, { allowHttp: true });
       if (!collection || !object) return false;
@@ -469,3 +636,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default MastodonImportService;

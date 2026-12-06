@@ -1,7 +1,7 @@
 'use strict';
 
 const { getDatasetFromUri } = require('@semapps/ldp');
-const schema = require('../services/activitypub-follower-server-base-index.service');
+const { ActivityPubFollowerServerBaseIndexService: schema } = require('../services/activitypub-follower-server-base-index.service.mts');
 
 function createService(overrides = {}) {
   return {

@@ -180,7 +180,7 @@ const baseMimeType = value => (typeof value === 'string' ? value.split(';')[0].t
 
 /**
  * A file the media pipeline turned from an animated GIF into a short silent
- * MP4, to be shown like a GIF (services/internal-media-pipeline-api.service.js).
+ * MP4, to be shown like a GIF (services/internal-media-pipeline-api.service.mts).
  */
 const isGifVideoFile = file =>
   ['presentation', 'apods:presentation'].some(key => toArray(file?.[key]).includes('gif')) &&

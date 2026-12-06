@@ -1,4 +1,4 @@
-// Shared helpers for pod-side block enforcement (see services/activitypub-block-enforcement.service.js and
+// Shared helpers for pod-side block enforcement (see services/activitypub-block-enforcement.service.mts and
 // middlewares/block-enforcement.mts).
 //
 // On by default. POD_BLOCK_ENFORCEMENT=false is an escape hatch that turns every part of it off:

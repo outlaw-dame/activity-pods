@@ -1,5 +1,3 @@
-'use strict';
-
 // ATProto block enforcement at the Pod, next to activitypub.block-enforcement (ActivityPub). Each protocol keeps
 // its own semantics: an ActivityPub Block severs follows; an ATProto block (an app.bsky.graph.block record in the
 // blocker's repo) leaves follows alone and stops interactions between the two accounts, whichever side blocked.
@@ -28,20 +26,137 @@
 //
 // On by default; POD_BLOCK_ENFORCEMENT=false turns enforcement, record writes and linking off. Fails open: when
 // a check cannot run, the interaction goes through and a warning is logged.
-const crypto = require('crypto');
-const { Errors: WebErrors } = require('moleculer-web');
-const { getDatasetFromUri } = require('@semapps/ldp');
-const { MIME_TYPES } = require('@semapps/mime-types');
-const { sanitizeSparqlQuery } = require('@semapps/triplestore');
-const { errorMessage, idOf, isEnabled, isHttpUri } = require('../lib/block-enforcement.mts');
-const {
+import crypto from 'crypto';
+import moleculerWeb from 'moleculer-web';
+import { getDatasetFromUri } from '@semapps/ldp';
+import { MIME_TYPES } from '@semapps/mime-types';
+import { sanitizeSparqlQuery } from '@semapps/triplestore';
+import { errorMessage, idOf, isEnabled, isHttpUri } from '../lib/block-enforcement.mts';
+import {
   INVALIDATE_EVENT,
   isAtprotoProtocol,
   isDid,
   listUriOf,
   normalizeAtSubject,
   protocolFamily
-} = require('../lib/atproto-block-enforcement.mts');
+} from '../lib/atproto-block-enforcement.mts';
+
+/**
+ * moleculer-web's errors, as the route hooks use them. Its declarations give UnAuthorizedError two parameters;
+ * the hooks pass a third, which the constructor ignores.
+ */
+interface WebErrorsUsed {
+  UnAuthorizedError: new (type: string, data: unknown, message: string) => Error;
+  ERR_INVALID_TOKEN: string;
+}
+/** A JSON answer of the sidecar. */
+type SidecarPayload = Record<string, unknown>;
+/** Whether the owner blocks a DID and whether the DID blocks the owner. */
+interface Relationship {
+  blocking: boolean;
+  blockedBy: boolean;
+}
+/** A cached value and when it expires. */
+interface CacheEntry<T> {
+  value: T;
+  expiresAt: number;
+}
+/** The same person's account on the other protocol. */
+interface LinkedSubject {
+  protocol: string;
+  subjectCanonicalId: string;
+  did: string;
+  actorUri: string;
+}
+/** A Settings entry, as blockFromSettingsEntry and unblockFromSettingsEntry read it. */
+interface SettingsEntryInput {
+  ownerUri: string;
+  subjectCanonicalId: string;
+  subjectProtocol?: string;
+}
+/** What findLinkedSubject takes. */
+interface LinkInput {
+  subjectCanonicalId: string;
+  subjectProtocol: string;
+  subjectActorUri?: string;
+  fresh?: boolean;
+}
+/** A sidecar notice, as the notice handlers read it. */
+type NoticeParams = Record<string, unknown>;
+/** The parts of the HTTP request the route hooks read. */
+interface RouteRequest {
+  headers: { authorization?: string; Authorization?: string };
+}
+/** The parameters of the actions and of the event. */
+interface AtprotoBlockEnforcementParams extends Record<string, unknown> {
+  ownerUri: string;
+  did: string;
+  fresh?: boolean;
+  recipients: string[];
+  subject: string;
+  subjectCanonicalId: string;
+  subjectProtocol: string;
+  subjectActorUri?: string;
+  list: string;
+  labelers: string[];
+  canonicalAccountId?: unknown;
+}
+/** The parts of a Moleculer Context the route hooks, the actions, the event handler and the methods use. */
+interface AtprotoBlockEnforcementContext {
+  params: AtprotoBlockEnforcementParams;
+  meta: { $statusCode?: number; $responseHeaders?: Record<string, string> };
+  call: <T = unknown>(action: string, params?: object, opts?: object) => Promise<T>;
+  broadcast: (event: string, payload: object) => Promise<unknown>;
+}
+/** The parts of the service the lifecycle handlers, the actions, the event handler and the methods use. */
+interface AtprotoBlockEnforcementServiceThis {
+  settings: {
+    sidecarBaseUrl: string;
+    token: string;
+    timeoutMs: number;
+    cacheTtlMs: number;
+    linkCacheTtlMs: number;
+    routePath: string;
+    moderationRoutePath: string;
+  };
+  broker: { call: (action: string, params: object) => Promise<unknown> };
+  logger: { warn: (message: string, detail?: Record<string, unknown>) => void };
+  relationCache: Map<string, Map<string, CacheEntry<Relationship>>>;
+  relationCacheGeneration: number;
+  linkCache: Map<string, CacheEntry<LinkedSubject | null>>;
+  fetchImpl: typeof fetch;
+  requireOwnerParam: (ctx: AtprotoBlockEnforcementContext) => string | null;
+  parseBearerToken: (authHeader: unknown) => string | null | undefined;
+  safeTokenEquals: (expected: unknown, provided: unknown) => boolean;
+  sidecarRequest: (method: string, path: string, body?: object) => Promise<SidecarPayload>;
+  cacheGet: (ownerUri: string, did: string) => Relationship | undefined;
+  cacheSet: (ownerUri: string, did: string, value: Relationship) => void;
+  dropCachedOwner: (ownerUri: string) => void;
+  invalidateOwner: (ctx: AtprotoBlockEnforcementContext, ownerUri: unknown) => Promise<void>;
+  settingsListsDid: (ctx: AtprotoBlockEnforcementContext, ownerUri: string, did: string) => Promise<boolean>;
+  relationshipOf: (
+    ctx: AtprotoBlockEnforcementContext,
+    ownerUri: string,
+    did: string,
+    options?: { fresh?: boolean }
+  ) => Promise<Relationship>;
+  blockFromSettingsEntry: (ctx: AtprotoBlockEnforcementContext, input: SettingsEntryInput) => Promise<unknown>;
+  unblockFromSettingsEntry: (ctx: AtprotoBlockEnforcementContext, input: SettingsEntryInput) => Promise<unknown>;
+  resolveActorUri: (ctx: AtprotoBlockEnforcementContext, subject: unknown) => Promise<string | null>;
+  fetchActor: (ctx: AtprotoBlockEnforcementContext, actorUri: string) => Promise<Record<string, unknown> | null>;
+  actorClaimsDid: (ctx: AtprotoBlockEnforcementContext, actorUri: string, did: string) => Promise<boolean>;
+  linkCacheGet: (key: string) => LinkedSubject | null | undefined;
+  linkCacheSet: (key: string, value: LinkedSubject | null) => void;
+  findLinkedSubject: (ctx: AtprotoBlockEnforcementContext, input: LinkInput) => Promise<LinkedSubject | null>;
+  receiveNotification: (ctx: AtprotoBlockEnforcementContext, params: NoticeParams) => Promise<unknown>;
+  dropCachedOwners: (ctx: AtprotoBlockEnforcementContext, owners: unknown[]) => Promise<void>;
+  receiveBlockNotice: (ctx: AtprotoBlockEnforcementContext, params: NoticeParams) => Promise<unknown>;
+  receiveListBlockNotice: (ctx: AtprotoBlockEnforcementContext, params: NoticeParams) => Promise<unknown>;
+  receiveListMembersNotice: (ctx: AtprotoBlockEnforcementContext, params: NoticeParams) => Promise<unknown>;
+  receivePreferencesNotice: (ctx: AtprotoBlockEnforcementContext, params: NoticeParams) => Promise<unknown>;
+}
+
+const { Errors: WebErrors } = moleculerWeb as unknown as { Errors: WebErrorsUsed };
 
 const DEFAULT_CACHE_TTL_MS = 60 * 1000;
 const DEFAULT_LINK_CACHE_TTL_MS = 10 * 60 * 1000;
@@ -52,19 +167,22 @@ const BLOCK_EVENTS = new Set(['block.created', 'block.deleted']);
 const LIST_BLOCK_EVENTS = new Set(['listblock.created', 'listblock.deleted']);
 const MAX_NOTICE_OWNERS = 500;
 
-function positiveInteger(raw, fallback) {
+function positiveInteger(raw: string | undefined, fallback: number) {
   return /^[1-9]\d*$/u.test(String(raw || '')) ? Number(raw) : fallback;
 }
 
-function toStringList(value) {
+function toStringList(value: unknown) {
   const list = Array.isArray(value) ? value : [value];
   return list
     .map(entry => (typeof entry === 'string' ? entry : idOf(entry)))
-    .filter(entry => typeof entry === 'string' && entry.length > 0);
+    .filter(entry => typeof entry === 'string' && entry.length > 0) as string[];
 }
 
 class SidecarError extends Error {
-  constructor(status, code, message) {
+  declare status: number;
+  declare code: string;
+
+  constructor(status: number, code: string, message: string) {
     super(message);
     this.name = 'SidecarError';
     this.status = status;
@@ -72,7 +190,7 @@ class SidecarError extends Error {
   }
 }
 
-module.exports = {
+export const AtprotoBlockEnforcementService = {
   name: 'atproto.block-enforcement',
   settings: {
     sidecarBaseUrl: (
@@ -88,16 +206,16 @@ module.exports = {
     routePath: '/api/internal/atproto-blocks',
     moderationRoutePath: '/api/internal/atproto-moderation'
   },
-  created() {
+  created(this: AtprotoBlockEnforcementServiceThis) {
     // ownerUri -> Map(did -> { value, expiresAt })
     this.relationCache = new Map();
     this.relationCacheGeneration = 0;
     // `${family}:${subject}` -> { value, expiresAt }
     this.linkCache = new Map();
-    this.fetchImpl = (...args) => fetch(...args);
+    this.fetchImpl = (...args: Parameters<typeof fetch>) => fetch(...args);
   },
   dependencies: ['api'],
-  async started() {
+  async started(this: AtprotoBlockEnforcementServiceThis) {
     const bearerToken = this.settings.token;
     if (!bearerToken) {
       this.logger.warn('[atproto-block-enforcement] No internal bearer token configured; block notices are refused');
@@ -109,7 +227,7 @@ module.exports = {
         authorization: false,
         authentication: false,
         bodyParsers: { json: { strict: false, limit: '32kb' } },
-        onBeforeCall: (ctx, route, req) => {
+        onBeforeCall: (ctx: AtprotoBlockEnforcementContext, route: unknown, req: RouteRequest) => {
           const authHeader = (req.headers.authorization || req.headers.Authorization || '').trim();
           if (!this.safeTokenEquals(bearerToken, this.parseBearerToken(authHeader))) {
             throw new WebErrors.UnAuthorizedError(WebErrors.ERR_INVALID_TOKEN, null, 'Unauthorized');
@@ -130,7 +248,7 @@ module.exports = {
         authorization: false,
         authentication: false,
         bodyParsers: { json: { strict: true, limit: '16kb' } },
-        onBeforeCall: (ctx, route, req) => {
+        onBeforeCall: (ctx: AtprotoBlockEnforcementContext, route: unknown, req: RouteRequest) => {
           const authHeader = (req.headers.authorization || req.headers.Authorization || '').trim();
           if (!this.safeTokenEquals(bearerToken, this.parseBearerToken(authHeader))) {
             throw new WebErrors.UnAuthorizedError(WebErrors.ERR_INVALID_TOKEN, null, 'Unauthorized');
@@ -154,7 +272,7 @@ module.exports = {
         did: { type: 'string', min: 1 },
         fresh: { type: 'boolean', optional: true }
       },
-      async handler(ctx) {
+      async handler(this: AtprotoBlockEnforcementServiceThis, ctx: AtprotoBlockEnforcementContext) {
         const { ownerUri, did, fresh } = ctx.params;
         return this.relationshipOf(ctx, ownerUri, did, { fresh: fresh === true });
       }
@@ -165,9 +283,9 @@ module.exports = {
         did: { type: 'string', min: 1 },
         recipients: { type: 'array', items: 'string' }
       },
-      async handler(ctx) {
+      async handler(this: AtprotoBlockEnforcementServiceThis, ctx: AtprotoBlockEnforcementContext) {
         const { did, recipients } = ctx.params;
-        const blocked = [];
+        const blocked: string[] = [];
         for (const ownerUri of [...new Set(recipients)]) {
           try {
             const relationship = await this.relationshipOf(ctx, ownerUri, did);
@@ -191,7 +309,7 @@ module.exports = {
         subjectCanonicalId: { type: 'string', min: 1 },
         subjectProtocol: { type: 'string', optional: true }
       },
-      async handler(ctx) {
+      async handler(this: AtprotoBlockEnforcementServiceThis, ctx: AtprotoBlockEnforcementContext) {
         return this.blockFromSettingsEntry(ctx, ctx.params);
       }
     },
@@ -202,14 +320,14 @@ module.exports = {
         subjectCanonicalId: { type: 'string', min: 1 },
         subjectProtocol: { type: 'string', optional: true }
       },
-      async handler(ctx) {
+      async handler(this: AtprotoBlockEnforcementServiceThis, ctx: AtprotoBlockEnforcementContext) {
         return this.unblockFromSettingsEntry(ctx, ctx.params);
       }
     },
     describeSubject: {
       visibility: 'public',
       params: { subject: { type: 'string', min: 1 } },
-      async handler(ctx) {
+      async handler(this: AtprotoBlockEnforcementServiceThis, ctx: AtprotoBlockEnforcementContext) {
         return this.sidecarRequest('POST', '/api/internal/atproto/identity/describe', {
           subject: normalizeAtSubject(ctx.params.subject)
         });
@@ -218,7 +336,7 @@ module.exports = {
     listRepoBlocks: {
       visibility: 'public',
       params: { ownerUri: { type: 'string', min: 1 } },
-      async handler(ctx) {
+      async handler(this: AtprotoBlockEnforcementServiceThis, ctx: AtprotoBlockEnforcementContext) {
         return this.sidecarRequest(
           'GET',
           `/api/internal/atproto/blocks?canonicalAccountId=${encodeURIComponent(ctx.params.ownerUri)}`
@@ -234,7 +352,7 @@ module.exports = {
         subjectActorUri: { type: 'string', optional: true },
         fresh: { type: 'boolean', optional: true }
       },
-      async handler(ctx) {
+      async handler(this: AtprotoBlockEnforcementServiceThis, ctx: AtprotoBlockEnforcementContext) {
         return this.findLinkedSubject(ctx, ctx.params);
       }
     },
@@ -244,7 +362,7 @@ module.exports = {
         ownerUri: { type: 'string', min: 1 },
         list: { type: 'string', min: 1, max: 2048 }
       },
-      async handler(ctx) {
+      async handler(this: AtprotoBlockEnforcementServiceThis, ctx: AtprotoBlockEnforcementContext) {
         const { ownerUri, list } = ctx.params;
         if (!isEnabled()) return { written: false, reason: 'disabled' };
         const result = await this.sidecarRequest('POST', '/api/internal/atproto/blocks/lists', {
@@ -267,7 +385,7 @@ module.exports = {
         ownerUri: { type: 'string', min: 1 },
         list: { type: 'string', min: 1, max: 2048 }
       },
-      async handler(ctx) {
+      async handler(this: AtprotoBlockEnforcementServiceThis, ctx: AtprotoBlockEnforcementContext) {
         const { ownerUri, list } = ctx.params;
         if (!isEnabled()) return { deleted: 0, reason: 'disabled' };
         const result = await this.sidecarRequest('POST', '/api/internal/atproto/blocks/lists/remove', {
@@ -281,7 +399,7 @@ module.exports = {
     listRepoListBlocks: {
       visibility: 'public',
       params: { ownerUri: { type: 'string', min: 1 } },
-      async handler(ctx) {
+      async handler(this: AtprotoBlockEnforcementServiceThis, ctx: AtprotoBlockEnforcementContext) {
         return this.sidecarRequest(
           'GET',
           `/api/internal/atproto/blocks/lists?canonicalAccountId=${encodeURIComponent(ctx.params.ownerUri)}`
@@ -291,7 +409,7 @@ module.exports = {
     getPreferences: {
       visibility: 'public',
       params: { ownerUri: { type: 'string', min: 1 } },
-      async handler(ctx) {
+      async handler(this: AtprotoBlockEnforcementServiceThis, ctx: AtprotoBlockEnforcementContext) {
         return this.sidecarRequest(
           'GET',
           `/api/internal/atproto/preferences?canonicalAccountId=${encodeURIComponent(ctx.params.ownerUri)}`
@@ -304,7 +422,7 @@ module.exports = {
         ownerUri: { type: 'string', min: 1 },
         labelers: { type: 'array', items: 'string', max: 100 }
       },
-      async handler(ctx) {
+      async handler(this: AtprotoBlockEnforcementServiceThis, ctx: AtprotoBlockEnforcementContext) {
         return this.sidecarRequest('POST', '/api/internal/atproto/preferences/labelers', {
           canonicalAccountId: ctx.params.ownerUri,
           labelers: ctx.params.labelers
@@ -312,14 +430,14 @@ module.exports = {
       }
     },
     sidecarListMutes: {
-      async handler(ctx) {
+      async handler(this: AtprotoBlockEnforcementServiceThis, ctx: AtprotoBlockEnforcementContext) {
         const webId = this.requireOwnerParam(ctx);
         if (!webId) return { error: 'invalid_request', message: 'canonicalAccountId is required' };
         return ctx.call('user-settings-api.listAtprotoMuteDids', { webId });
       }
     },
     sidecarAddMute: {
-      async handler(ctx) {
+      async handler(this: AtprotoBlockEnforcementServiceThis, ctx: AtprotoBlockEnforcementContext) {
         const webId = this.requireOwnerParam(ctx);
         const did = ctx.params && ctx.params.did;
         if (!webId || !isDid(did)) {
@@ -330,7 +448,7 @@ module.exports = {
       }
     },
     sidecarRemoveMute: {
-      async handler(ctx) {
+      async handler(this: AtprotoBlockEnforcementServiceThis, ctx: AtprotoBlockEnforcementContext) {
         const webId = this.requireOwnerParam(ctx);
         const did = ctx.params && ctx.params.did;
         if (!webId || !isDid(did)) {
@@ -341,9 +459,9 @@ module.exports = {
           return await ctx.call('user-settings-api.removeAtprotoMute', { webId, did });
         } catch (error) {
           // An entry naming a handle could not be resolved: nothing was removed. Retryable, never { deleted: 0 }.
-          if (error?.type === 'ATPROTO_MUTE_UNRESOLVED') {
+          if ((error as { type?: string })?.type === 'ATPROTO_MUTE_UNRESOLVED') {
             ctx.meta.$statusCode = 503;
-            return { error: 'TemporarilyUnavailable', message: error.message, retryable: true };
+            return { error: 'TemporarilyUnavailable', message: (error as Error).message, retryable: true };
           }
           throw error;
         }
@@ -352,34 +470,34 @@ module.exports = {
     invalidate: {
       visibility: 'public',
       params: { ownerUri: { type: 'string', min: 1 } },
-      async handler(ctx) {
+      async handler(this: AtprotoBlockEnforcementServiceThis, ctx: AtprotoBlockEnforcementContext) {
         await this.invalidateOwner(ctx, ctx.params.ownerUri);
       }
     },
     receiveNotification: {
-      async handler(ctx) {
+      async handler(this: AtprotoBlockEnforcementServiceThis, ctx: AtprotoBlockEnforcementContext) {
         return this.receiveNotification(ctx, ctx.params || {});
       }
     }
   },
   events: {
-    [INVALIDATE_EVENT](ctx) {
+    [INVALIDATE_EVENT](this: AtprotoBlockEnforcementServiceThis, ctx: AtprotoBlockEnforcementContext) {
       const ownerUri = ctx.params && ctx.params.ownerUri;
       if (typeof ownerUri === 'string') this.dropCachedOwner(ownerUri);
     }
   },
   methods: {
-    requireOwnerParam(ctx) {
+    requireOwnerParam(ctx: AtprotoBlockEnforcementContext) {
       const webId = ctx.params && ctx.params.canonicalAccountId;
       if (isHttpUri(webId)) return webId;
       ctx.meta.$statusCode = 400;
       return null;
     },
-    parseBearerToken(authHeader) {
+    parseBearerToken(authHeader: unknown) {
       const match = /^Bearer\s+(\S+)$/iu.exec(String(authHeader || '').trim());
       return match ? match[1] : null;
     },
-    safeTokenEquals(expected, provided) {
+    safeTokenEquals(expected: unknown, provided: unknown) {
       if (!expected || !provided) return false;
       const a = Buffer.from(String(expected), 'utf8');
       const b = Buffer.from(String(provided), 'utf8');
@@ -388,7 +506,7 @@ module.exports = {
 
     // ----------------------------------------------------------------------------------------------- sidecar
 
-    async sidecarRequest(method, path, body) {
+    async sidecarRequest(this: AtprotoBlockEnforcementServiceThis, method: string, path: string, body?: object) {
       if (!this.settings.token) throw new SidecarError(503, 'NotConfigured', 'No internal token for the sidecar');
       const response = await this.fetchImpl(`${this.settings.sidecarBaseUrl}${path}`, {
         method,
@@ -401,7 +519,7 @@ module.exports = {
         signal: AbortSignal.timeout(this.settings.timeoutMs)
       });
       const text = await response.text();
-      let payload = {};
+      let payload: SidecarPayload = {};
       try {
         payload = text ? JSON.parse(text) : {};
       } catch {
@@ -410,8 +528,8 @@ module.exports = {
       if (!response.ok) {
         throw new SidecarError(
           response.status,
-          payload.error || 'SidecarError',
-          payload.message || `The sidecar answered ${response.status}`
+          (payload.error || 'SidecarError') as string,
+          (payload.message || `The sidecar answered ${response.status}`) as string
         );
       }
       return payload;
@@ -419,33 +537,37 @@ module.exports = {
 
     // ------------------------------------------------------------------------------------------ relationships
 
-    cacheGet(ownerUri, did) {
+    cacheGet(this: AtprotoBlockEnforcementServiceThis, ownerUri: string, did: string) {
       const byDid = this.relationCache.get(ownerUri);
       const entry = byDid && byDid.get(did);
       if (!entry) return undefined;
       if (entry.expiresAt <= Date.now()) {
-        byDid.delete(did);
+        byDid!.delete(did);
         return undefined;
       }
       return entry.value;
     },
-    cacheSet(ownerUri, did, value) {
+    cacheSet(this: AtprotoBlockEnforcementServiceThis, ownerUri: string, did: string, value: Relationship) {
       let byDid = this.relationCache.get(ownerUri);
       if (!byDid) {
         if (this.relationCache.size >= CACHE_MAX_OWNERS) {
-          this.relationCache.delete(this.relationCache.keys().next().value);
+          this.relationCache.delete(this.relationCache.keys().next().value!);
         }
         byDid = new Map();
         this.relationCache.set(ownerUri, byDid);
       }
-      if (byDid.size >= CACHE_MAX_DIDS_PER_OWNER) byDid.delete(byDid.keys().next().value);
+      if (byDid.size >= CACHE_MAX_DIDS_PER_OWNER) byDid.delete(byDid.keys().next().value!);
       byDid.set(did, { value, expiresAt: Date.now() + this.settings.cacheTtlMs });
     },
-    dropCachedOwner(ownerUri) {
+    dropCachedOwner(this: AtprotoBlockEnforcementServiceThis, ownerUri: string) {
       this.relationCacheGeneration += 1;
       this.relationCache.delete(ownerUri);
     },
-    async invalidateOwner(ctx, ownerUri) {
+    async invalidateOwner(
+      this: AtprotoBlockEnforcementServiceThis,
+      ctx: AtprotoBlockEnforcementContext,
+      ownerUri: unknown
+    ) {
       if (typeof ownerUri !== 'string') return;
       this.dropCachedOwner(ownerUri);
       await ctx.broadcast(INVALIDATE_EVENT, { ownerUri });
@@ -455,11 +577,11 @@ module.exports = {
      * Is there an ATProto entry for this DID in the owner's Settings "blocks" list? One ASK in the owner's pod.
      * An app's settings-only entry does not count: as on ActivityPub, it is recorded in Settings only.
      */
-    async settingsListsDid(ctx, ownerUri, did) {
+    async settingsListsDid(ctx: AtprotoBlockEnforcementContext, ownerUri: string, did: string) {
       const base = new URL(ownerUri);
       base.hash = '';
       const dataContainer = `${base.toString().replace(/\/?$/u, '/')}data/`;
-      const result = await ctx.call('triplestore.query', {
+      const result = await ctx.call<boolean | string | { boolean?: unknown } | null>('triplestore.query', {
         query: sanitizeSparqlQuery`
           PREFIX apods: <https://activitypods.org/ns/core#>
           ASK WHERE {
@@ -479,15 +601,21 @@ module.exports = {
         dataset: getDatasetFromUri(ownerUri),
         webId: 'system'
       });
-      return result === true || result === 'true' || result?.boolean === true;
+      return result === true || result === 'true' || (result as { boolean?: unknown })?.boolean === true;
     },
 
     /**
      * { blocking, blockedBy } between the local owner and a DID. Throws only when nothing could be checked (the
      * caller fails open); a partial answer (Settings only, the sidecar unreachable) is used but not cached.
      */
-    async relationshipOf(ctx, ownerUri, did, { fresh = false } = {}) {
-      const none = { blocking: false, blockedBy: false };
+    async relationshipOf(
+      this: AtprotoBlockEnforcementServiceThis,
+      ctx: AtprotoBlockEnforcementContext,
+      ownerUri: string,
+      did: string,
+      { fresh = false }: { fresh?: boolean } = {}
+    ) {
+      const none: Relationship = { blocking: false, blockedBy: false };
       if (!isHttpUri(ownerUri) || !isDid(did)) return none;
       if (!fresh) {
         const cached = this.cacheGet(ownerUri, did);
@@ -497,8 +625,8 @@ module.exports = {
 
       let listed = false;
       let listedKnown = false;
-      let remote = null;
-      let failure = null;
+      let remote: Relationship | null = null;
+      let failure: unknown = null;
       try {
         listed = await this.settingsListsDid(ctx, ownerUri, did);
         listedKnown = true;
@@ -510,10 +638,12 @@ module.exports = {
           canonicalAccountId: ownerUri,
           dids: [did]
         });
-        remote = (answer.relationships && answer.relationships[did]) || none;
+        remote = ((answer.relationships && (answer.relationships as Record<string, Relationship>)[did]) ||
+          none) as Relationship;
       } catch (error) {
         // An owner with no ATProto account has no ATProto blocks but their Settings entries.
-        if (error && error.status === 404 && error.code === 'AccountNotFound') remote = none;
+        if (error && (error as SidecarError).status === 404 && (error as SidecarError).code === 'AccountNotFound')
+          remote = none;
         else failure = error;
       }
       if (!remote && !listedKnown) throw failure;
@@ -535,12 +665,16 @@ module.exports = {
 
     // --------------------------------------------------------------------------------------- Settings entries
 
-    async blockFromSettingsEntry(ctx, { ownerUri, subjectCanonicalId, subjectProtocol }) {
+    async blockFromSettingsEntry(
+      this: AtprotoBlockEnforcementServiceThis,
+      ctx: AtprotoBlockEnforcementContext,
+      { ownerUri, subjectCanonicalId, subjectProtocol }: SettingsEntryInput
+    ) {
       if (!isEnabled()) return { written: false, reason: 'disabled' };
       if (!isAtprotoProtocol(subjectProtocol)) return { written: false, reason: 'not-atproto' };
       const subject = normalizeAtSubject(subjectCanonicalId);
       if (!subject) return { written: false, reason: 'unresolved' };
-      let result;
+      let result: SidecarPayload;
       try {
         result = await this.sidecarRequest('POST', '/api/internal/atproto/blocks', {
           canonicalAccountId: ownerUri,
@@ -558,12 +692,16 @@ module.exports = {
       };
     },
 
-    async unblockFromSettingsEntry(ctx, { ownerUri, subjectCanonicalId, subjectProtocol }) {
+    async unblockFromSettingsEntry(
+      this: AtprotoBlockEnforcementServiceThis,
+      ctx: AtprotoBlockEnforcementContext,
+      { ownerUri, subjectCanonicalId, subjectProtocol }: SettingsEntryInput
+    ) {
       if (!isEnabled()) return { deleted: 0, reason: 'disabled' };
       if (!isAtprotoProtocol(subjectProtocol)) return { deleted: 0, reason: 'not-atproto' };
       const subject = normalizeAtSubject(subjectCanonicalId);
       if (!subject) return { deleted: 0, reason: 'unresolved' };
-      let result;
+      let result: SidecarPayload;
       try {
         result = await this.sidecarRequest('POST', '/api/internal/atproto/blocks/remove', {
           canonicalAccountId: ownerUri,
@@ -583,12 +721,18 @@ module.exports = {
      * private addresses, one deadline). A URI that could not be read is kept as typed: the link check reads the
      * actor document again and links nothing unless it is that actor.
      */
-    async resolveActorUri(ctx, subject) {
+    async resolveActorUri(
+      this: AtprotoBlockEnforcementServiceThis,
+      ctx: AtprotoBlockEnforcementContext,
+      subject: unknown
+    ) {
       const value = String(subject || '').trim();
       if (!value) return null;
       try {
-        const resolved = await ctx.call('activitypub.block-enforcement.resolveSubject', { subject: value });
-        if (resolved && isHttpUri(resolved.actorUri)) return resolved.actorUri;
+        const resolved = await ctx.call<{ actorUri?: unknown } | null>('activitypub.block-enforcement.resolveSubject', {
+          subject: value
+        });
+        if (resolved && isHttpUri(resolved.actorUri)) return resolved.actorUri as string;
       } catch (error) {
         this.logger.warn('[atproto-block-enforcement] could not resolve an ActivityPub subject for a link check', {
           error: errorMessage(error)
@@ -597,9 +741,9 @@ module.exports = {
       return null;
     },
 
-    async fetchActor(ctx, actorUri) {
+    async fetchActor(this: AtprotoBlockEnforcementServiceThis, ctx: AtprotoBlockEnforcementContext, actorUri: string) {
       try {
-        const actor = await ctx.call(
+        const actor = await ctx.call<Record<string, unknown> | null>(
           'activitypub.actor.get',
           { actorUri },
           { meta: { dataset: undefined, webId: 'system' } }
@@ -615,13 +759,18 @@ module.exports = {
     },
 
     /** The actor document at actorUri, only when it is that actor and it lists at://<did> in alsoKnownAs. */
-    async actorClaimsDid(ctx, actorUri, did) {
+    async actorClaimsDid(
+      this: AtprotoBlockEnforcementServiceThis,
+      ctx: AtprotoBlockEnforcementContext,
+      actorUri: string,
+      did: string
+    ) {
       const actor = await this.fetchActor(ctx, actorUri);
       if (!actor || idOf(actor) !== actorUri) return false;
       return toStringList(actor.alsoKnownAs).includes(`at://${did}`);
     },
 
-    linkCacheGet(key) {
+    linkCacheGet(this: AtprotoBlockEnforcementServiceThis, key: string) {
       const entry = this.linkCache.get(key);
       if (!entry) return undefined;
       if (entry.expiresAt <= Date.now()) {
@@ -630,8 +779,8 @@ module.exports = {
       }
       return entry.value;
     },
-    linkCacheSet(key, value) {
-      if (this.linkCache.size >= LINK_CACHE_MAX) this.linkCache.delete(this.linkCache.keys().next().value);
+    linkCacheSet(this: AtprotoBlockEnforcementServiceThis, key: string, value: LinkedSubject | null) {
+      if (this.linkCache.size >= LINK_CACHE_MAX) this.linkCache.delete(this.linkCache.keys().next().value!);
       this.linkCache.set(key, { value, expiresAt: Date.now() + this.settings.linkCacheTtlMs });
     },
 
@@ -640,7 +789,11 @@ module.exports = {
      * alsoKnownAs must list at://<did> AND the DID document's alsoKnownAs must list the actor URL. A one-sided
      * claim never links (anyone can claim to be someone else). Cached; `fresh` checks again.
      */
-    async findLinkedSubject(ctx, { subjectCanonicalId, subjectProtocol, subjectActorUri, fresh = false }) {
+    async findLinkedSubject(
+      this: AtprotoBlockEnforcementServiceThis,
+      ctx: AtprotoBlockEnforcementContext,
+      { subjectCanonicalId, subjectProtocol, subjectActorUri, fresh = false }: LinkInput
+    ) {
       if (!isEnabled()) return null;
       const family = protocolFamily(subjectProtocol);
       if (!family) return null;
@@ -652,7 +805,7 @@ module.exports = {
         if (cached !== undefined) return cached;
       }
 
-      let link = null;
+      let link: LinkedSubject | null = null;
       if (family === 'ap') {
         const actorUri = isHttpUri(subjectActorUri) ? subjectActorUri : await this.resolveActorUri(ctx, subject);
         const actor = actorUri ? await this.fetchActor(ctx, actorUri) : null;
@@ -665,8 +818,8 @@ module.exports = {
             const described = await this.sidecarRequest('POST', '/api/internal/atproto/identity/describe', {
               subject: did
             }).catch(() => null);
-            if (described && described.did === did && toStringList(described.alsoKnownAs).includes(actorUri)) {
-              link = { protocol: 'atproto', subjectCanonicalId: did, did, actorUri };
+            if (described && described.did === did && toStringList(described.alsoKnownAs).includes(actorUri!)) {
+              link = { protocol: 'atproto', subjectCanonicalId: did, did, actorUri: actorUri! };
               break;
             }
           }
@@ -691,19 +844,27 @@ module.exports = {
 
     // --------------------------------------------------------------------------------------- sidecar notices
 
-    async receiveNotification(ctx, params) {
+    async receiveNotification(
+      this: AtprotoBlockEnforcementServiceThis,
+      ctx: AtprotoBlockEnforcementContext,
+      params: NoticeParams
+    ) {
       const event = params && params.event;
-      if (BLOCK_EVENTS.has(event)) return this.receiveBlockNotice(ctx, params);
-      if (LIST_BLOCK_EVENTS.has(event)) return this.receiveListBlockNotice(ctx, params);
+      if (BLOCK_EVENTS.has(event as string)) return this.receiveBlockNotice(ctx, params);
+      if (LIST_BLOCK_EVENTS.has(event as string)) return this.receiveListBlockNotice(ctx, params);
       if (event === 'list.members.changed') return this.receiveListMembersNotice(ctx, params);
       if (event === 'preferences.updated') return this.receivePreferencesNotice(ctx, params);
       ctx.meta.$statusCode = 400;
       return { error: 'invalid_request', message: 'Unknown event' };
     },
 
-    async dropCachedOwners(ctx, owners) {
+    async dropCachedOwners(
+      this: AtprotoBlockEnforcementServiceThis,
+      ctx: AtprotoBlockEnforcementContext,
+      owners: unknown[]
+    ) {
       for (const ownerUri of [...new Set(owners.filter(isHttpUri))].slice(0, MAX_NOTICE_OWNERS)) {
-        await this.invalidateOwner(ctx, ownerUri).catch(error => {
+        await this.invalidateOwner(ctx, ownerUri).catch((error: unknown) => {
           this.logger.warn('[atproto-block-enforcement] could not drop cached block state', {
             ownerUri,
             error: errorMessage(error)
@@ -712,7 +873,11 @@ module.exports = {
       }
     },
 
-    async receiveBlockNotice(ctx, params) {
+    async receiveBlockNotice(
+      this: AtprotoBlockEnforcementServiceThis,
+      ctx: AtprotoBlockEnforcementContext,
+      params: NoticeParams
+    ) {
       const { event, blockerDid, subjectDid, blockerCanonicalAccountId, subjectCanonicalAccountId } = params;
       if (!isDid(blockerDid) || !isDid(subjectDid)) {
         ctx.meta.$statusCode = 400;
@@ -721,7 +886,7 @@ module.exports = {
       await this.dropCachedOwners(ctx, [blockerCanonicalAccountId, subjectCanonicalAccountId]);
       // A block record in one of our users' own repos (for instance written by an ATProto app): the Settings
       // list follows it.
-      let settings = null;
+      let settings: unknown = null;
       if (isHttpUri(blockerCanonicalAccountId)) {
         try {
           settings = await ctx.call('user-settings-api.applyRepoBlockChange', {
@@ -747,7 +912,11 @@ module.exports = {
     },
 
     /** One of our users subscribed to (or left) a block list in their repo: Settings follows. */
-    async receiveListBlockNotice(ctx, params) {
+    async receiveListBlockNotice(
+      this: AtprotoBlockEnforcementServiceThis,
+      ctx: AtprotoBlockEnforcementContext,
+      params: NoticeParams
+    ) {
       const { event, subscriberDid, subscriberCanonicalAccountId } = params;
       const listUri = listUriOf(params.listUri);
       if (!isDid(subscriberDid) || !listUri) {
@@ -755,7 +924,7 @@ module.exports = {
         return { error: 'invalid_request', message: 'event, subscriberDid and listUri are required' };
       }
       await this.dropCachedOwners(ctx, [subscriberCanonicalAccountId]);
-      let settings = null;
+      let settings: unknown = null;
       if (isHttpUri(subscriberCanonicalAccountId)) {
         try {
           settings = await ctx.call('user-settings-api.applyRepoListBlockChange', {
@@ -782,7 +951,11 @@ module.exports = {
      * in Settings changes here (the members are the sidecar's), so one drop is enough: it moves the generation, so
      * a check already in flight with the old membership does not cache its answer.
      */
-    async receiveListMembersNotice(ctx, params) {
+    async receiveListMembersNotice(
+      this: AtprotoBlockEnforcementServiceThis,
+      ctx: AtprotoBlockEnforcementContext,
+      params: NoticeParams
+    ) {
       if (!listUriOf(params.listUri)) {
         ctx.meta.$statusCode = 400;
         return { error: 'invalid_request', message: 'listUri is required' };
@@ -797,13 +970,17 @@ module.exports = {
     },
 
     /** The owner changed their ATProto preferences in an ATProto app: Settings follows (labelers). */
-    async receivePreferencesNotice(ctx, params) {
+    async receivePreferencesNotice(
+      this: AtprotoBlockEnforcementServiceThis,
+      ctx: AtprotoBlockEnforcementContext,
+      params: NoticeParams
+    ) {
       const webId = params.canonicalAccountId;
       if (!isHttpUri(webId) || !isDid(params.did)) {
         ctx.meta.$statusCode = 400;
         return { error: 'invalid_request', message: 'canonicalAccountId and did are required' };
       }
-      let settings = null;
+      let settings: unknown = null;
       try {
         settings = await ctx.call('user-settings-api.applyAtprotoPreferencesChange', { webId });
       } catch (error) {
@@ -817,3 +994,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default AtprotoBlockEnforcementService;

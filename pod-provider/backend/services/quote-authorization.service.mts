@@ -1,5 +1,3 @@
-'use strict';
-
 /**
  * FEP-044f: Consent-respecting quote posts — answering QuoteRequests.
  *
@@ -43,11 +41,12 @@
  * authority), and our users cannot revoke a stamp yet (deleting it and sending Delete is future work).
  */
 
-const { ActivitiesHandlerMixin } = require('@semapps/activitypub');
-const { getDatasetFromUri } = require('@semapps/ldp');
-const { MIME_TYPES } = require('@semapps/mime-types');
-const {
-  isEnabled: isActorBindingEnabled,
+import { createRequire } from 'node:module';
+import { ActivitiesHandlerMixin } from '@semapps/activitypub';
+import { getDatasetFromUri } from '@semapps/ldp';
+import { MIME_TYPES } from '@semapps/mime-types';
+import {
+  isEnabled as isActorBindingEnabled,
   idOf,
   isObject,
   isOnActorPod,
@@ -55,8 +54,8 @@ const {
   names,
   sameIri,
   sameOrigin
-} = require('../lib/actor-binding.mts');
-const {
+} from '../lib/actor-binding.mts';
+import {
   STAMPS_SERVICE,
   authorsOf,
   automaticQuoteApprovalOf,
@@ -66,36 +65,100 @@ const {
   namesOfPost,
   quoteAuthorizationContext,
   quotedIrisOf
-} = require('../lib/quote-authorization.mts');
-const { findActorDomainBlock } = require('../middlewares/trust-evaluator');
+} from '../lib/quote-authorization.mts';
+
+/** An activity, a post or an actor, as the handlers read them. */
+type ApDocument = Record<string, unknown>;
+/** Why a QuoteRequest is not accepted: `final` ones are answered with a Reject, the others with nothing. */
+interface Refusal {
+  reason: string;
+  final: boolean;
+}
+/** The parts of a Moleculer Context the activity handler and the methods use. */
+interface QuoteAuthorizationContext {
+  call: <T = unknown>(action: string, params: object, opts?: object) => Promise<T>;
+}
+/** What the Reject names. */
+interface RejectInput {
+  recipient: ApDocument;
+  recipientUri: string;
+  requestorUri: string;
+  requestId: string;
+}
+/** The request automaticApprovalRefusalReason checks. */
+interface ApprovalInput {
+  recipientUri: string;
+  requestorUri: string;
+  quotePostUri: string;
+  quotedObjectUri: string | null;
+  embeddedQuotePost?: ApDocument | null;
+}
+/** The parts of the service the activity handler and the methods use. */
+interface QuoteAuthorizationServiceThis {
+  logger: {
+    info: (message: string, detail: Record<string, unknown>) => void;
+    warn: (message: string, detail: Record<string, unknown>) => void;
+  };
+  automaticApprovalRefusalReason: (ctx: QuoteAuthorizationContext, input: ApprovalInput) => Promise<Refusal | null>;
+  sendReject: (ctx: QuoteAuthorizationContext, input: RejectInput) => Promise<void>;
+  policyRefusalReason: (
+    ctx: QuoteAuthorizationContext,
+    input: { recipientUri: string; requestorUri: string; quoted: ApDocument }
+  ) => Promise<Refusal | null>;
+  quotePostRefusalReason: (
+    ctx: QuoteAuthorizationContext,
+    input: {
+      recipientUri: string;
+      requestorUri: string;
+      quotePostUri: string;
+      quotedObjectUri: string;
+      quoted: ApDocument;
+      embeddedQuotePost: ApDocument | null;
+    }
+  ) => Promise<Refusal | null>;
+  fetchQuotePost: (ctx: QuoteAuthorizationContext, quotePostUri: string, recipientUri: string) => Promise<unknown>;
+  isBlockedBy: (ctx: QuoteAuthorizationContext, ownerUri: string, actorUri: string) => Promise<boolean>;
+  isDomainBlockedBy: (ctx: QuoteAuthorizationContext, recipientUri: string, actorUri: string) => Promise<boolean>;
+}
+
+// middlewares/trust-evaluator.js is still CommonJS.
+const require = createRequire(import.meta.url);
+const { findActorDomainBlock } = require('../middlewares/trust-evaluator.js') as {
+  findActorDomainBlock: (
+    ctx: QuoteAuthorizationContext,
+    webId: string,
+    actorUri: string,
+    options: { strict: boolean }
+  ) => Promise<unknown>;
+};
 
 const AS_CONTEXT = 'https://www.w3.org/ns/activitystreams';
 const FETCH_TIMEOUT_MS = 10000;
 
-const normalizeIri = value => {
+const normalizeIri = (value: unknown) => {
   if (typeof value !== 'string') return null;
   const trimmed = value.trim();
   return trimmed.length > 0 ? trimmed : null;
 };
 
-const errorMessage = error => (error && error.message) || String(error);
+const errorMessage = (error: unknown) => (error && (error as Error).message) || String(error);
 
 /** A refusal: `final` ones are answered with a Reject, the others with nothing. */
-const final = reason => ({ reason, final: true });
-const silent = reason => ({ reason, final: false });
+const final = (reason: string): Refusal => ({ reason, final: true });
+const silent = (reason: string): Refusal => ({ reason, final: false });
 
-function withTimeout(promise, ms, label) {
-  let timer;
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string) {
+  let timer: NodeJS.Timeout | undefined;
   return Promise.race([
     promise,
-    new Promise((resolve, reject) => {
+    new Promise<never>((resolve, reject) => {
       timer = setTimeout(() => reject(new Error(`${label} timed out`)), ms);
       if (typeof timer.unref === 'function') timer.unref();
     })
   ]).finally(() => clearTimeout(timer));
 }
 
-module.exports = {
+export const QuoteAuthorizationService = {
   name: 'activitypub.quote-authorization',
   mixins: [ActivitiesHandlerMixin],
 
@@ -104,13 +167,20 @@ module.exports = {
      * Inbound QuoteRequest → Accept with a QuoteAuthorization stamp, Reject, or nothing (see above).
      */
     quoteRequest: {
-      async match(activity) {
+      async match(activity: ApDocument | null | undefined) {
         const type = activity?.type || activity?.['@type'];
         return { match: isQuoteRequestType(type), dereferencedActivity: activity };
       },
 
-      async onReceive(ctx, activity, recipientUri) {
-        const recipient = await ctx.call('activitypub.actor.get', { actorUri: recipientUri }).catch(() => null);
+      async onReceive(
+        this: QuoteAuthorizationServiceThis,
+        ctx: QuoteAuthorizationContext,
+        activity: ApDocument,
+        recipientUri: string
+      ) {
+        const recipient = await ctx
+          .call<ApDocument | null>('activitypub.actor.get', { actorUri: recipientUri })
+          .catch(() => null);
         if (!recipient || !normalizeIri(recipient.outbox)) return;
 
         const requestorUri = normalizeIri(idOf(activity.actor));
@@ -152,7 +222,7 @@ module.exports = {
           return;
         }
 
-        let stampUri;
+        let stampUri: unknown;
         try {
           stampUri = await ctx.call(`${STAMPS_SERVICE}.issue`, {
             authorUri: recipientUri,
@@ -182,7 +252,10 @@ module.exports = {
   },
 
   methods: {
-    async sendReject(ctx, { recipient, recipientUri, requestorUri, requestId }) {
+    async sendReject(
+      ctx: QuoteAuthorizationContext,
+      { recipient, recipientUri, requestorUri, requestId }: RejectInput
+    ) {
       await ctx.call('activitypub.outbox.post', {
         collectionUri: recipient.outbox,
         '@context': AS_CONTEXT,
@@ -199,8 +272,9 @@ module.exports = {
      * a request that is not the recipient's to answer) gets no answer. Nothing is accepted on a doubt.
      */
     async automaticApprovalRefusalReason(
-      ctx,
-      { recipientUri, requestorUri, quotePostUri, quotedObjectUri, embeddedQuotePost = null }
+      this: QuoteAuthorizationServiceThis,
+      ctx: QuoteAuthorizationContext,
+      { recipientUri, requestorUri, quotePostUri, quotedObjectUri, embeddedQuotePost = null }: ApprovalInput
     ) {
       if (!quotedObjectUri) return silent('the request names no quoted post');
       if (!isOnActorPod(quotedObjectUri, recipientUri)) return silent("the quoted post is not on the recipient's Pod");
@@ -208,7 +282,7 @@ module.exports = {
         if (!isSparqlSafeIri(iri)) return final(`not a usable IRI: ${iri}`);
       }
 
-      let quoted;
+      let quoted: unknown;
       try {
         quoted = await ctx.call('ldp.resource.get', {
           resourceUri: quotedObjectUri,
@@ -248,7 +322,11 @@ module.exports = {
     },
 
     /** Blocks, audience and quote policy of the quoted post, for a requester who is not its author. */
-    async policyRefusalReason(ctx, { recipientUri, requestorUri, quoted }) {
+    async policyRefusalReason(
+      this: QuoteAuthorizationServiceThis,
+      ctx: QuoteAuthorizationContext,
+      { recipientUri, requestorUri, quoted }: { recipientUri: string; requestorUri: string; quoted: ApDocument }
+    ) {
       try {
         if (await this.isBlockedBy(ctx, recipientUri, requestorUri)) return final('the requester is blocked');
       } catch (error) {
@@ -292,10 +370,25 @@ module.exports = {
 
     /** The quoting post must be the requester's and quote the quoted post. */
     async quotePostRefusalReason(
-      ctx,
-      { recipientUri, requestorUri, quotePostUri, quotedObjectUri, quoted, embeddedQuotePost }
+      this: QuoteAuthorizationServiceThis,
+      ctx: QuoteAuthorizationContext,
+      {
+        recipientUri,
+        requestorUri,
+        quotePostUri,
+        quotedObjectUri,
+        quoted,
+        embeddedQuotePost
+      }: {
+        recipientUri: string;
+        requestorUri: string;
+        quotePostUri: string;
+        quotedObjectUri: string;
+        quoted: ApDocument;
+        embeddedQuotePost: ApDocument | null;
+      }
     ) {
-      let quotePost;
+      let quotePost: unknown;
       try {
         quotePost = await withTimeout(
           this.fetchQuotePost(ctx, quotePostUri, recipientUri),
@@ -337,7 +430,7 @@ module.exports = {
      * triple stored under that id counts as a copy, and an inbound activity stores the nodes it embeds under the
      * ids it gives them, so anyone could decide what the quoting post says.
      */
-    async fetchQuotePost(ctx, quotePostUri, recipientUri) {
+    async fetchQuotePost(ctx: QuoteAuthorizationContext, quotePostUri: string, recipientUri: string) {
       if (sameOrigin(quotePostUri, recipientUri)) {
         return ctx.call(
           'ldp.resource.get',
@@ -353,13 +446,16 @@ module.exports = {
     },
 
     /** True when the recipient has blocked the actor (activitypub.block-enforcement: their blocked collection). */
-    async isBlockedBy(ctx, ownerUri, actorUri) {
+    async isBlockedBy(ctx: QuoteAuthorizationContext, ownerUri: string, actorUri: string) {
       return Boolean(await ctx.call('activitypub.block-enforcement.isBlocked', { ownerUri, actorUri, fresh: true }));
     },
 
     /** True when one of the recipient's domain-blocklist trust sources covers the actor's host. */
-    async isDomainBlockedBy(ctx, recipientUri, actorUri) {
+    async isDomainBlockedBy(ctx: QuoteAuthorizationContext, recipientUri: string, actorUri: string) {
       return Boolean(await findActorDomainBlock(ctx, recipientUri, actorUri, { strict: true }));
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default QuoteAuthorizationService;

@@ -1,7 +1,7 @@
 'use strict';
 
 const crypto = require('node:crypto');
-const service = require('../services/collective-reservations.service');
+const { CollectiveReservationsService: service } = require('../services/collective-reservations.service.mts');
 
 const SECRET = 'z'.repeat(48);
 const WORKER_SECRET = 'w'.repeat(48);

@@ -1,5 +1,3 @@
-'use strict';
-
 /**
  * FEP-7628 "Move actor" — account migration compatible with Mastodon and GoToSocial.
  *
@@ -21,16 +19,16 @@
  *   to list the moved actor, then Follow the target and Undo the old Follow.
  */
 
-const crypto = require('crypto');
-const fetch = require('node-fetch');
-const { MoleculerError } = require('moleculer').Errors;
-const QueueService = require('moleculer-bull');
-const { ActivitiesHandlerMixin } = require('@semapps/activitypub');
-const { assertSafeTarget, guardedAgent } = require('../utils/oauth-http.mts');
-const { retryWithBackoff } = require('../utils/backoff.mts');
-const { enforceUserRateLimit } = require('../utils/user-rate-limit.mts');
-const { findActorDomainBlock } = require('../middlewares/trust-evaluator');
-const {
+import crypto from 'node:crypto';
+import { createRequire } from 'node:module';
+import fetch from 'node-fetch';
+import moleculer from 'moleculer';
+import QueueService from 'moleculer-bull';
+import { ActivitiesHandlerMixin } from '@semapps/activitypub';
+import { assertSafeTarget, guardedAgent } from '../utils/oauth-http.mts';
+import { retryWithBackoff } from '../utils/backoff.mts';
+import { enforceUserRateLimit } from '../utils/user-rate-limit.mts';
+import {
   AS_ALSO_KNOWN_AS,
   AS_MOVED_TO,
   FEP_7628_NAMESPACE,
@@ -53,8 +51,214 @@ const {
   buildLastMoveQuery,
   buildMoveLookupQuery,
   buildBlockLookupQuery,
-  buildFollowLookupQuery
-} = require('../utils/fediverse-move.mts');
+  buildFollowLookupQuery,
+  type AccountHandle
+} from '../utils/fediverse-move.mts';
+
+const { MoleculerError } = moleculer.Errors;
+
+/** A JSON-LD document (an actor, an activity), as read from the network or a local action. */
+type JsonDocument = Record<string, unknown>;
+/** A SPARQL SELECT answer row, as triplestore.query answers it. */
+type SparqlRow = Record<string, { value: string } | undefined>;
+/** The parts of a Moleculer Context, or of the broker (retries), that the methods use. */
+interface FediverseMoveCaller {
+  call: <T = unknown>(action: string, params?: object, opts?: object) => Promise<T>;
+}
+/** The parts of a Moleculer Context the actions use. */
+interface FediverseMoveContext extends FediverseMoveCaller {
+  params: { alias: string; target: string; identifier: string; signAs?: string };
+  meta: { webId?: string };
+}
+interface FediverseMoveLogger {
+  info: (message: string, details?: Record<string, unknown>) => void;
+  warn: (message: string, details?: Record<string, unknown>) => void;
+  error: (message: string, details?: Record<string, unknown>) => void;
+  debug: (message: string, details?: Record<string, unknown>) => void;
+}
+interface FediverseMoveSettings {
+  baseUrl: string;
+  allowInsecureTargets: boolean;
+  requestTimeoutMs: number;
+  maxResponseBytes: number;
+  maxRedirects: number;
+  fetchRetries: number;
+  verificationCacheTtlMs: number;
+  failedVerificationTtlMs: number;
+  inboundRateLimit: { windowMs: number; max: number };
+  inboundRetry: { maxAttempts: number; baseDelayMs: number; maxDelayMs: number; maxPending: number };
+  processedTtlMs: number;
+  maxTrackedEntries: number;
+}
+/** An error from resolving or fetching a remote account, or any other error, as publicCodeOf reads it. */
+interface ResolveErrorLike {
+  publicCode?: ResolveErrorCode;
+  code?: unknown;
+  reason?: unknown;
+  message?: string;
+}
+type ResolveErrorCode = 'invalid_target' | 'target_unreachable' | 'not_an_actor';
+/** A Move activity, as received or as rebuilt for a retry. */
+interface InboundActivity {
+  id?: unknown;
+  '@id'?: unknown;
+  [key: string]: unknown;
+}
+/** The Move a retry applies again (built by handleInboundMove). */
+interface RetryMove extends InboundActivity {
+  id: string | null;
+  type: 'Move';
+  actor: string;
+  object: string;
+  target: string;
+}
+interface RetryPayload {
+  recipientUri: string;
+  attempt: number;
+  move: RetryMove;
+}
+/** What handleInboundMove answers, for tests and logs. */
+interface InboundMoveResult {
+  status: string;
+  reason?: string;
+  followed?: boolean;
+  transient?: boolean;
+  retryInMs?: number | null;
+}
+/** The verdict on a Move target: verifyTargetAliases's, or a fetch failure or the rate limit. */
+interface TargetVerdict {
+  ok: boolean;
+  reason?: string;
+  transient?: boolean;
+}
+/** See getBlockState. */
+interface BlockState {
+  blocked?: boolean;
+  reason?: string;
+  unknown?: boolean;
+  transient?: boolean;
+}
+interface OutboundOperation {
+  kind: 'move' | 'cancel';
+  target?: string;
+}
+interface FetchJsonOptions {
+  accept?: string;
+  signAs?: string;
+}
+/** Local RDF/JS terms (see namedNode and triple). */
+interface RdfTerm {
+  termType: string;
+  value: string;
+  equals(other: RdfTerm | null | undefined): boolean;
+}
+interface RdfQuad extends RdfTerm {
+  subject: RdfTerm;
+  predicate: RdfTerm;
+  object: RdfTerm;
+  graph: RdfTerm;
+}
+type Quad = ReturnType<typeof triple>;
+/** The service: its settings, the state created() sets up, the mixins' members and the methods. */
+interface FediverseMoveServiceThis {
+  settings: FediverseMoveSettings;
+  logger: FediverseMoveLogger;
+  broker: FediverseMoveCaller;
+  verifiedTargets: BoundedTtlMap<TargetVerdict>;
+  verificationAttempts: BoundedTtlMap<number>;
+  processedMoves: BoundedTtlMap<{ targetUri: string; status: string }>;
+  inFlight: Map<string, Promise<unknown>>;
+  serialLocks: Map<string, Promise<undefined>>;
+  outboundInFlight: Map<string, OutboundOperation & { promise: Promise<unknown> }>;
+  pendingRetries: Map<string, ReturnType<typeof setTimeout>>;
+  /** From the Bull mixin, when a queue is configured. */
+  createJob?: (queueName: string, jobName: string, payload: RetryPayload, opts: object) => Promise<unknown>;
+  requireWebId(ctx: FediverseMoveContext): string;
+  isLocalUri(uri: unknown): boolean;
+  withLock<R>(key: string, fn: () => R | Promise<R>): Promise<R>;
+  withSerialLock<R>(key: string, fn: () => R | Promise<R>): Promise<R>;
+  runOutbound<R>(webId: string, operation: OutboundOperation, fn: () => R | Promise<R>): Promise<R>;
+  publicResolveError(error: unknown, identifier: unknown, type: string): InstanceType<typeof MoleculerError>;
+  getLocalActor(ctx: FediverseMoveCaller, actorUri: string): Promise<{ actor: JsonDocument; dataset: string }>;
+  patchActor(
+    ctx: FediverseMoveCaller,
+    actorUri: string,
+    dataset: string,
+    triples: { add?: Quad[]; remove?: Quad[] }
+  ): Promise<void>;
+  announceActorUpdate(ctx: FediverseMoveCaller, actor: JsonDocument): Promise<void>;
+  getLastMoveAt(ctx: FediverseMoveCaller, actor: JsonDocument, dataset: string): Promise<string | null>;
+  performOutboundMove(
+    ctx: FediverseMoveCaller,
+    webId: string,
+    targetInput: string
+  ): Promise<{ movedTo: string; moveActivity: string | null }>;
+  removeStoredMoves(
+    ctx: FediverseMoveCaller,
+    actor: JsonDocument,
+    targetUri: string,
+    dataset: string,
+    sinceMs: number
+  ): Promise<void>;
+  handleInboundMove(
+    ctx: FediverseMoveCaller,
+    activity: InboundActivity,
+    recipientUri: string,
+    options?: { attempt?: number }
+  ): Promise<InboundMoveResult>;
+  attachRetry(result: InboundMoveResult, move: RetryMove, recipientUri: string, attempt: number): InboundMoveResult;
+  retryDelayMs(attempt: number): number;
+  scheduleInboundRetry(move: RetryMove, recipientUri: string, attempt: number): { delayMs: number | null } | null;
+  runInboundRetry(payload: RetryPayload): Promise<InboundMoveResult>;
+  verifyInboundTarget(
+    ctx: FediverseMoveCaller,
+    oldActor: string,
+    targetUri: string,
+    signAs: string
+  ): Promise<TargetVerdict>;
+  migrateFollow(
+    ctx: FediverseMoveCaller,
+    recipientUri: string,
+    oldActor: string,
+    targetUri: string
+  ): Promise<InboundMoveResult>;
+  hasPendingFollow(ctx: FediverseMoveCaller, outbox: unknown, followedUri: unknown, dataset: string): Promise<boolean>;
+  isFollowing(ctx: FediverseMoveCaller, follower: string, following: string, dataset: string): Promise<boolean>;
+  getBlockState(
+    ctx: FediverseMoveCaller,
+    recipient: JsonDocument,
+    recipientUri: string,
+    targetUri: string,
+    dataset: string
+  ): Promise<BlockState>;
+  findFollowActivity(
+    ctx: FediverseMoveCaller,
+    outbox: unknown,
+    followedUri: unknown,
+    dataset: string
+  ): Promise<string | null>;
+  resolveActorIdentifier(
+    ctx: FediverseMoveCaller,
+    identifier: unknown,
+    signAs?: string
+  ): Promise<{ actorUri: string; actor: JsonDocument }>;
+  webfinger(ctx: FediverseMoveCaller, handle: AccountHandle): Promise<string>;
+  fetchActorDocument(ctx: FediverseMoveCaller, actorUri: string, signAs?: string): Promise<JsonDocument>;
+  safeFetchJson(ctx: FediverseMoveCaller, url: string, options?: FetchJsonOptions): Promise<unknown>;
+  safeFetchJsonOnce(ctx: FediverseMoveCaller, url: string, options: FetchJsonOptions): Promise<unknown>;
+  assertFetchable(url: string): Promise<void>;
+}
+
+// middlewares/trust-evaluator.js is still CommonJS.
+const require = createRequire(import.meta.url);
+const { findActorDomainBlock } = require('../middlewares/trust-evaluator.js') as {
+  findActorDomainBlock: (
+    ctx: FediverseMoveCaller,
+    webId: string,
+    actorUri: string,
+    options: { strict: boolean }
+  ) => Promise<unknown>;
+};
 
 const AS_PUBLIC = 'https://www.w3.org/ns/activitystreams#Public';
 const ACTIVITY_ACCEPT =
@@ -66,38 +270,38 @@ const RETRY_QUEUE = 'fediverseMoveRetry';
 // this module loads without the full configuration.
 const QUEUE_SERVICE_URL = process.env.SEMAPPS_QUEUE_SERVICE_URL;
 
-// Local RDF/JS terms, as in activitypub-blocked-collection.service.js.
+// Local RDF/JS terms, as in activitypub-blocked-collection.service.mts.
 const DEFAULT_GRAPH = {
   termType: 'DefaultGraph',
   value: '',
-  equals(other) {
-    return Boolean(other) && other.termType === 'DefaultGraph';
+  equals(other: RdfTerm | null | undefined) {
+    return Boolean(other) && other!.termType === 'DefaultGraph';
   }
 };
 
-const namedNode = value => ({
+const namedNode = (value: string): RdfTerm => ({
   termType: 'NamedNode',
   value,
-  equals(other) {
-    return Boolean(other) && other.termType === 'NamedNode' && other.value === value;
+  equals(other: RdfTerm | null | undefined) {
+    return Boolean(other) && other!.termType === 'NamedNode' && other!.value === value;
   }
 });
 
-const triple = (subject, predicate, object) => ({
+const triple = (subject: string, predicate: string, object: string) => ({
   termType: 'Quad',
   subject: namedNode(subject),
   predicate: namedNode(predicate),
   object: namedNode(object),
   graph: DEFAULT_GRAPH,
   value: '',
-  equals(other) {
+  equals(other: RdfQuad | null | undefined) {
     return (
       Boolean(other) &&
-      other.termType === 'Quad' &&
-      this.subject.equals(other.subject) &&
-      this.predicate.equals(other.predicate) &&
-      this.object.equals(other.object) &&
-      this.graph.equals(other.graph)
+      other!.termType === 'Quad' &&
+      this.subject.equals(other!.subject) &&
+      this.predicate.equals(other!.predicate) &&
+      this.object.equals(other!.object) &&
+      this.graph.equals(other!.graph)
     );
   }
 });
@@ -109,15 +313,16 @@ const triple = (subject, predicate, object) => ({
  *   target_unreachable  DNS, connection, HTTP or private-network failure
  *   not_an_actor        the document is not an ActivityPub actor for that URI
  */
-const RESOLVE_ERROR_MESSAGES = {
+const RESOLVE_ERROR_MESSAGES: Record<ResolveErrorCode, string> = {
   invalid_target: 'Enter an https:// profile address or an @user@server account address',
   target_unreachable: 'Could not reach an ActivityPub account at that address',
   not_an_actor: 'That address is not an ActivityPub account'
 };
 
-const resolveError = (publicCode, message) => Object.assign(new Error(message), { publicCode });
+const resolveError = (publicCode: ResolveErrorCode, message: string) =>
+  Object.assign(new Error(message), { publicCode });
 
-const publicCodeOf = error => {
+const publicCodeOf = (error: ResolveErrorLike | null | undefined): ResolveErrorCode => {
   if (error?.publicCode && RESOLVE_ERROR_MESSAGES[error.publicCode]) return error.publicCode;
   if (error?.code === 'UNSAFE_TARGET') {
     // A name that resolves to a private address looks like any unreachable
@@ -127,7 +332,7 @@ const publicCodeOf = error => {
   return 'target_unreachable';
 };
 
-const hostForLog = value => {
+const hostForLog = (value: unknown) => {
   try {
     return new URL(String(value)).host;
   } catch {
@@ -136,19 +341,22 @@ const hostForLog = value => {
   }
 };
 
-const hashKey = value => crypto.createHash('sha256').update(value).digest('hex').slice(0, 32);
+const hashKey = (value: string) => crypto.createHash('sha256').update(value).digest('hex').slice(0, 32);
 
 /**
  * Small insertion-ordered map with per-entry expiry and a hard size cap, used
  * for dedupe markers and rate-limit windows so memory stays bounded.
  */
-class BoundedTtlMap {
-  constructor(maxEntries) {
+class BoundedTtlMap<V> {
+  declare maxEntries: number;
+  declare entries: Map<string, { value: V; expiresAt: number }>;
+
+  constructor(maxEntries: number) {
     this.maxEntries = maxEntries;
     this.entries = new Map();
   }
 
-  get(key, now = Date.now()) {
+  get(key: string, now: number = Date.now()) {
     const entry = this.entries.get(key);
     if (!entry) return undefined;
     if (entry.expiresAt <= now) {
@@ -158,16 +366,16 @@ class BoundedTtlMap {
     return entry.value;
   }
 
-  set(key, value, ttlMs, now = Date.now()) {
+  set(key: string, value: V, ttlMs: number, now: number = Date.now()) {
     this.entries.delete(key);
     this.entries.set(key, { value, expiresAt: now + ttlMs });
     while (this.entries.size > this.maxEntries) {
-      this.entries.delete(this.entries.keys().next().value);
+      this.entries.delete(this.entries.keys().next().value as string);
     }
   }
 
   /** Adds one to a counter whose window starts with its first increment. */
-  increment(key, ttlMs, now = Date.now()) {
+  increment(this: BoundedTtlMap<number>, key: string, ttlMs: number, now: number = Date.now()) {
     const entry = this.entries.get(key);
     if (entry && entry.expiresAt > now) {
       entry.value += 1;
@@ -177,12 +385,12 @@ class BoundedTtlMap {
     return 1;
   }
 
-  delete(key) {
+  delete(key: string) {
     this.entries.delete(key);
   }
 }
 
-module.exports = {
+export const FediverseMoveService = {
   name: 'fediverse-move',
   // The Bull queue (when configured) carries delayed retries of inbound Moves
   // across restarts; without it they are kept in memory (see scheduleInboundRetry).
@@ -213,7 +421,7 @@ module.exports = {
     maxTrackedEntries: 10000
   },
 
-  created() {
+  created(this: FediverseMoveServiceThis) {
     this.verifiedTargets = new BoundedTtlMap(this.settings.maxTrackedEntries);
     this.verificationAttempts = new BoundedTtlMap(this.settings.maxTrackedEntries);
     this.processedMoves = new BoundedTtlMap(this.settings.maxTrackedEntries);
@@ -223,12 +431,12 @@ module.exports = {
     this.pendingRetries = new Map();
   },
 
-  stopped() {
+  stopped(this: FediverseMoveServiceThis) {
     for (const timer of this.pendingRetries.values()) clearTimeout(timer);
     this.pendingRetries.clear();
   },
 
-  async started() {
+  async started(this: FediverseMoveServiceThis) {
     // Mastodon reads `movedTo` as a plain compact term, and the cached
     // ActivityStreams context does not define it. Registering it in the local
     // context makes as:movedTo compact to `movedTo` with an IRI value.
@@ -241,7 +449,9 @@ module.exports = {
         }
       });
     } catch (error) {
-      this.logger.warn('[fediverse-move] unable to register the movedTo JSON-LD term', { error: error.message });
+      this.logger.warn('[fediverse-move] unable to register the movedTo JSON-LD term', {
+        error: (error as Error).message
+      });
     }
 
     await this.broker.call('api.addRoute', {
@@ -264,7 +474,7 @@ module.exports = {
 
   actions: {
     getStatus: {
-      async handler(ctx) {
+      async handler(this: FediverseMoveServiceThis, ctx: FediverseMoveContext) {
         const webId = this.requireWebId(ctx);
         const { actor, dataset } = await this.getLocalActor(ctx, webId);
         const lastMoveAt = await this.getLastMoveAt(ctx, actor, dataset);
@@ -283,7 +493,7 @@ module.exports = {
       params: {
         alias: { type: 'string', min: 3, max: 2048, trim: true }
       },
-      async handler(ctx) {
+      async handler(this: FediverseMoveServiceThis, ctx: FediverseMoveContext) {
         const webId = this.requireWebId(ctx);
         await enforceUserRateLimit(ctx, 'fediverse_move_alias', webId, this.logger);
         const { actor, dataset } = await this.getLocalActor(ctx, webId);
@@ -314,7 +524,7 @@ module.exports = {
       params: {
         alias: { type: 'string', min: 3, max: 2048, trim: true }
       },
-      async handler(ctx) {
+      async handler(this: FediverseMoveServiceThis, ctx: FediverseMoveContext) {
         const webId = this.requireWebId(ctx);
         await enforceUserRateLimit(ctx, 'fediverse_move_alias', webId, this.logger);
         const { actor, dataset } = await this.getLocalActor(ctx, webId);
@@ -340,7 +550,7 @@ module.exports = {
       params: {
         target: { type: 'string', min: 3, max: 2048, trim: true }
       },
-      async handler(ctx) {
+      async handler(this: FediverseMoveServiceThis, ctx: FediverseMoveContext) {
         const webId = this.requireWebId(ctx);
         await enforceUserRateLimit(ctx, 'fediverse_move', webId, this.logger);
         return this.runOutbound(webId, { kind: 'move', target: ctx.params.target }, () =>
@@ -350,7 +560,7 @@ module.exports = {
     },
 
     cancelMove: {
-      async handler(ctx) {
+      async handler(this: FediverseMoveServiceThis, ctx: FediverseMoveContext) {
         const webId = this.requireWebId(ctx);
         return this.runOutbound(webId, { kind: 'cancel' }, async () => {
           const { actor, dataset } = await this.getLocalActor(ctx, webId);
@@ -374,7 +584,7 @@ module.exports = {
         identifier: { type: 'string', min: 3, max: 2048, trim: true },
         signAs: { type: 'string', optional: true }
       },
-      async handler(ctx) {
+      async handler(this: FediverseMoveServiceThis, ctx: FediverseMoveContext) {
         return this.resolveActorIdentifier(ctx, ctx.params.identifier, ctx.params.signAs).catch(error => {
           throw this.publicResolveError(error, ctx.params.identifier, 'ACTOR_NOT_RESOLVABLE');
         });
@@ -384,17 +594,22 @@ module.exports = {
 
   activities: {
     move: {
-      async match(activity) {
+      async match(activity: InboundActivity) {
         return { match: isMoveActivity(activity), dereferencedActivity: activity };
       },
-      async onReceive(ctx, activity, recipientUri) {
+      async onReceive(
+        this: FediverseMoveServiceThis,
+        ctx: FediverseMoveCaller,
+        activity: InboundActivity,
+        recipientUri: string
+      ) {
         try {
           return await this.handleInboundMove(ctx, activity, recipientUri);
         } catch (error) {
           this.logger.warn('[fediverse-move] inbound Move processing failed', {
             recipientUri,
             activityId: idOf(activity?.id || activity?.['@id']),
-            error: error.message
+            error: (error as Error).message
           });
           return { status: 'error' };
         }
@@ -407,14 +622,14 @@ module.exports = {
     [RETRY_QUEUE]: {
       name: '*',
       concurrency: 2,
-      async process(job) {
+      async process(this: FediverseMoveServiceThis, job: { data: RetryPayload }) {
         return this.runInboundRetry(job.data);
       }
     }
   },
 
   methods: {
-    requireWebId(ctx) {
+    requireWebId(this: FediverseMoveServiceThis, ctx: FediverseMoveContext) {
       const webId = ctx.meta.webId;
       if (!webId || webId === 'anon' || webId === 'system') {
         throw new MoleculerError('Authentication required', 401, 'UNAUTHORIZED');
@@ -422,7 +637,7 @@ module.exports = {
       return webId;
     },
 
-    isLocalUri(uri) {
+    isLocalUri(this: FediverseMoveServiceThis, uri: unknown) {
       const base = this.settings.baseUrl;
       if (!base || typeof uri !== 'string') return false;
       try {
@@ -433,9 +648,9 @@ module.exports = {
     },
 
     /** Concurrent callers with the same key share one run and its result. */
-    async withLock(key, fn) {
+    async withLock<R>(this: FediverseMoveServiceThis, key: string, fn: () => R | Promise<R>) {
       if (this.inFlight.has(key)) {
-        return this.inFlight.get(key);
+        return this.inFlight.get(key) as Promise<R>;
       }
       const promise = Promise.resolve()
         .then(fn)
@@ -445,7 +660,7 @@ module.exports = {
     },
 
     /** Callers with the same key run one after the other, each with its own result. */
-    withSerialLock(key, fn) {
+    withSerialLock<R>(this: FediverseMoveServiceThis, key: string, fn: () => R | Promise<R>) {
       const previous = this.serialLocks.get(key) || Promise.resolve();
       const run = previous.then(fn);
       const tail = run.then(
@@ -465,10 +680,16 @@ module.exports = {
      * cancel during a move) is refused instead of silently getting the first
      * request's result.
      */
-    runOutbound(webId, operation, fn) {
+    runOutbound<R>(
+      this: FediverseMoveServiceThis,
+      webId: string,
+      operation: OutboundOperation,
+      fn: () => R | Promise<R>
+    ) {
       const current = this.outboundInFlight.get(webId);
       if (current) {
-        if (current.kind === operation.kind && current.target === operation.target) return current.promise;
+        if (current.kind === operation.kind && current.target === operation.target)
+          return current.promise as Promise<R>;
         throw new MoleculerError(
           'Another move operation is already in progress for this account',
           409,
@@ -483,28 +704,38 @@ module.exports = {
     },
 
     /** Turns a resolution failure into a client error with a fixed message and code. */
-    publicResolveError(error, identifier, type) {
-      const reason = publicCodeOf(error);
+    publicResolveError(this: FediverseMoveServiceThis, error: unknown, identifier: unknown, type: string) {
+      const reason = publicCodeOf(error as ResolveErrorLike | null | undefined);
       this.logger.info('[fediverse-move] could not resolve account', {
         host: hostForLog(identifier),
         reason,
-        error: error?.message
+        error: (error as ResolveErrorLike | null | undefined)?.message
       });
       return new MoleculerError(RESOLVE_ERROR_MESSAGES[reason], 422, type, { reason });
     },
 
-    async getLocalActor(ctx, actorUri) {
-      const account = await ctx.call('auth.account.findByWebId', { webId: actorUri });
+    async getLocalActor(this: FediverseMoveServiceThis, ctx: FediverseMoveCaller, actorUri: string) {
+      const account = await ctx.call<{ username?: string } | null>('auth.account.findByWebId', { webId: actorUri });
       const dataset = account?.username;
       if (!dataset) {
         throw new MoleculerError(`No local account for ${actorUri}`, 404, 'ACCOUNT_NOT_FOUND');
       }
-      const actor = await ctx.call('activitypub.actor.get', { actorUri, webId: 'system' }, { meta: { dataset } });
+      const actor = await ctx.call<JsonDocument | null>(
+        'activitypub.actor.get',
+        { actorUri, webId: 'system' },
+        { meta: { dataset } }
+      );
       if (!actor) throw new MoleculerError(`Actor not found: ${actorUri}`, 404, 'ACTOR_NOT_FOUND');
       return { actor, dataset };
     },
 
-    async patchActor(ctx, actorUri, dataset, { add = [], remove = [] }) {
+    async patchActor(
+      this: FediverseMoveServiceThis,
+      ctx: FediverseMoveCaller,
+      actorUri: string,
+      dataset: string,
+      { add = [], remove = [] }: { add?: Quad[]; remove?: Quad[] }
+    ) {
       await ctx.call(
         'ldp.resource.patch',
         {
@@ -523,7 +754,7 @@ module.exports = {
      * The object is the actor URI (not an embedded copy): SemApps then does not
      * rewrite the local actor, and receivers such as Mastodon dereference it.
      */
-    async announceActorUpdate(ctx, actor) {
+    async announceActorUpdate(this: FediverseMoveServiceThis, ctx: FediverseMoveCaller, actor: JsonDocument) {
       const actorUri = idOf(actor?.id || actor?.['@id']);
       const outbox = idOf(actor?.outbox);
       const followers = idOf(actor?.followers);
@@ -538,15 +769,20 @@ module.exports = {
           to: followers ? [followers, AS_PUBLIC] : [AS_PUBLIC]
         });
       } catch (error) {
-        this.logger.warn('[fediverse-move] could not send actor Update', { actorUri, error: error.message });
+        this.logger.warn('[fediverse-move] could not send actor Update', { actorUri, error: (error as Error).message });
       }
     },
 
-    async getLastMoveAt(ctx, actor, dataset) {
+    async getLastMoveAt(
+      this: FediverseMoveServiceThis,
+      ctx: FediverseMoveCaller,
+      actor: JsonDocument,
+      dataset: string
+    ) {
       const actorUri = idOf(actor?.id || actor?.['@id']);
       const outbox = normalizeHttpIri(actor?.outbox, { allowHttp: true });
       if (!actorUri || !outbox) return null;
-      const result = await ctx.call('triplestore.query', {
+      const result = await ctx.call<SparqlRow[] | null>('triplestore.query', {
         query: buildLastMoveQuery(outbox, actorUri),
         webId: 'system',
         dataset
@@ -554,7 +790,12 @@ module.exports = {
       return result?.[0]?.published?.value || null;
     },
 
-    async performOutboundMove(ctx, webId, targetInput) {
+    async performOutboundMove(
+      this: FediverseMoveServiceThis,
+      ctx: FediverseMoveCaller,
+      webId: string,
+      targetInput: string
+    ) {
       const { actor, dataset } = await this.getLocalActor(ctx, webId);
 
       const currentMovedTo = extractMovedTo(actor);
@@ -600,9 +841,9 @@ module.exports = {
       await this.patchActor(ctx, webId, dataset, { add: [triple(webId, AS_MOVED_TO, targetUri)] });
 
       const startedAt = Date.now();
-      let moveActivity;
+      let moveActivity: JsonDocument | null | undefined;
       try {
-        moveActivity = await ctx.call('activitypub.outbox.post', {
+        moveActivity = await ctx.call<JsonDocument | null>('activitypub.outbox.post', {
           collectionUri: idOf(actor.outbox),
           '@context': 'https://www.w3.org/ns/activitystreams',
           type: 'Move',
@@ -623,7 +864,10 @@ module.exports = {
             'MOVE_PENDING'
           );
         }
-        this.logger.error('[fediverse-move] Move could not be posted; rolling back', { webId, error: error.message });
+        this.logger.error('[fediverse-move] Move could not be posted; rolling back', {
+          webId,
+          error: (error as Error).message
+        });
         // Do not leave a redirect in place when no Move went out, nor a stored
         // Move that would start the 30-day cooldown.
         await this.patchActor(ctx, webId, dataset, { remove: [triple(webId, AS_MOVED_TO, targetUri)] }).catch(
@@ -646,13 +890,20 @@ module.exports = {
      * Removes Moves to `targetUri` stored since `sinceMs` from the outbox (and
      * deletes them), after a failed send. Best effort: failures are logged.
      */
-    async removeStoredMoves(ctx, actor, targetUri, dataset, sinceMs) {
+    async removeStoredMoves(
+      this: FediverseMoveServiceThis,
+      ctx: FediverseMoveCaller,
+      actor: JsonDocument,
+      targetUri: string,
+      dataset: string,
+      sinceMs: number
+    ) {
       const actorUri = idOf(actor?.id || actor?.['@id']);
       const outbox = normalizeHttpIri(actor?.outbox, { allowHttp: true });
       const target = normalizeHttpIri(targetUri, { allowHttp: true });
       if (!actorUri || !outbox || !target) return;
       try {
-        const rows = await ctx.call('triplestore.query', {
+        const rows = await ctx.call<SparqlRow[] | null>('triplestore.query', {
           query: buildMoveLookupQuery(outbox, actorUri, target),
           webId: 'system',
           dataset
@@ -665,7 +916,7 @@ module.exports = {
             return !Number.isFinite(published) || published >= since;
           })
           .map(row => row?.move?.value)
-          .filter(Boolean);
+          .filter(Boolean) as string[];
         for (const moveUri of moves) {
           await ctx.call(
             'activitypub.collection.remove',
@@ -680,7 +931,10 @@ module.exports = {
           this.logger.info('[fediverse-move] removed a Move that was not sent', { moveUri });
         }
       } catch (error) {
-        this.logger.error('[fediverse-move] could not clean up a failed Move', { actorUri, error: error.message });
+        this.logger.error('[fediverse-move] could not clean up a failed Move', {
+          actorUri,
+          error: (error as Error).message
+        });
       }
     },
 
@@ -693,7 +947,13 @@ module.exports = {
      * processed marker leave the target out, so two Moves of the same account
      * to different targets cannot both apply.
      */
-    async handleInboundMove(ctx, activity, recipientUri, { attempt = 0 } = {}) {
+    async handleInboundMove(
+      this: FediverseMoveServiceThis,
+      ctx: FediverseMoveCaller,
+      activity: InboundActivity,
+      recipientUri: string,
+      { attempt = 0 }: { attempt?: number } = {}
+    ): Promise<InboundMoveResult> {
       const check = validateInboundMove(activity);
       if (!check.ok) {
         this.logger.info('[fediverse-move] ignoring invalid Move', { reason: check.reason, recipientUri });
@@ -708,7 +968,7 @@ module.exports = {
         return { status: 'ignored', reason: 'recipient_is_party' };
       }
 
-      const retryMove = {
+      const retryMove: RetryMove = {
         id: idOf(activity.id || activity['@id']),
         type: 'Move',
         actor: check.actorUri,
@@ -735,7 +995,7 @@ module.exports = {
             targetUri,
             reason: verification.reason
           });
-          const result = { status: 'ignored', reason: verification.reason };
+          const result: InboundMoveResult = { status: 'ignored', reason: verification.reason };
           const retriable =
             verification.reason === 'rate_limited' ||
             (verification.reason === 'target_unreachable' && verification.transient);
@@ -743,7 +1003,7 @@ module.exports = {
           return result;
         }
 
-        let result;
+        let result: InboundMoveResult;
         try {
           result = await this.migrateFollow(ctx, recipientUri, oldActor, targetUri);
         } catch (error) {
@@ -758,9 +1018,9 @@ module.exports = {
             targetUri,
             attempt,
             transient,
-            error: error.message
+            error: (error as Error).message
           });
-          const failed = { status: 'error', reason: 'migration_failed' };
+          const failed: InboundMoveResult = { status: 'error', reason: 'migration_failed' };
           if (transient) this.attachRetry(failed, retryMove, recipientUri, attempt);
           return failed;
         }
@@ -775,14 +1035,20 @@ module.exports = {
       });
     },
 
-    attachRetry(result, move, recipientUri, attempt) {
+    attachRetry(
+      this: FediverseMoveServiceThis,
+      result: InboundMoveResult,
+      move: RetryMove,
+      recipientUri: string,
+      attempt: number
+    ) {
       const scheduled = this.scheduleInboundRetry(move, recipientUri, attempt);
       if (scheduled) result.retryInMs = scheduled.delayMs;
       return result;
     },
 
     /** Delay before retry number `attempt + 1`: exponential, capped, half jittered. */
-    retryDelayMs(attempt) {
+    retryDelayMs(this: FediverseMoveServiceThis, attempt: number) {
       const { baseDelayMs, maxDelayMs } = this.settings.inboundRetry;
       const ceiling = Math.min(maxDelayMs, baseDelayMs * 2 ** attempt);
       return Math.floor(ceiling / 2 + Math.random() * (ceiling / 2));
@@ -796,7 +1062,7 @@ module.exports = {
      * bounded in-memory timer.
      * Returns { delayMs } or null when no retry was scheduled.
      */
-    scheduleInboundRetry(move, recipientUri, attempt) {
+    scheduleInboundRetry(this: FediverseMoveServiceThis, move: RetryMove, recipientUri: string, attempt: number) {
       const { maxAttempts, maxPending } = this.settings.inboundRetry;
       const logContext = { recipientUri, oldActor: move.object, targetUri: move.target, attempt: attempt + 1 };
       if (attempt >= maxAttempts) {
@@ -805,12 +1071,12 @@ module.exports = {
       }
       const key = `${recipientUri}\n${move.object}\n${move.target}`;
       const delayMs = this.retryDelayMs(attempt);
-      const payload = { recipientUri, attempt: attempt + 1, move };
+      const payload: RetryPayload = { recipientUri, attempt: attempt + 1, move };
 
       if (typeof this.createJob === 'function') {
         Promise.resolve()
           .then(() =>
-            this.createJob(RETRY_QUEUE, 'retry', payload, {
+            this.createJob!(RETRY_QUEUE, 'retry', payload, {
               delay: delayMs,
               jobId: `fediverse-move:${hashKey(key)}:${attempt + 1}`,
               attempts: 1,
@@ -848,7 +1114,7 @@ module.exports = {
       return { delayMs };
     },
 
-    async runInboundRetry({ recipientUri, attempt, move }) {
+    async runInboundRetry(this: FediverseMoveServiceThis, { recipientUri, attempt, move }: RetryPayload) {
       const result = await this.handleInboundMove(this.broker, move, recipientUri, { attempt });
       this.logger.info('[fediverse-move] inbound Move retry result', {
         recipientUri,
@@ -866,7 +1132,13 @@ module.exports = {
      * definitive fetches are limited per (moved actor, target) and window, so a
      * remote cannot make us refetch in a loop; transient failures do not count.
      */
-    async verifyInboundTarget(ctx, oldActor, targetUri, signAs) {
+    async verifyInboundTarget(
+      this: FediverseMoveServiceThis,
+      ctx: FediverseMoveCaller,
+      oldActor: string,
+      targetUri: string,
+      signAs: string
+    ): Promise<TargetVerdict> {
       const cacheKey = `${oldActor}\n${targetUri}`;
       const cached = this.verifiedTargets.get(cacheKey);
       if (cached) return cached;
@@ -892,7 +1164,7 @@ module.exports = {
           this.logger.info('[fediverse-move] could not fetch Move target', {
             targetUri,
             transient,
-            error: error.message
+            error: (error as Error).message
           });
           if (!transient) this.verificationAttempts.increment(cacheKey, windowMs);
           const verdict = { ok: false, reason: 'target_unreachable', transient };
@@ -911,7 +1183,13 @@ module.exports = {
       });
     },
 
-    async migrateFollow(ctx, recipientUri, oldActor, targetUri) {
+    async migrateFollow(
+      this: FediverseMoveServiceThis,
+      ctx: FediverseMoveCaller,
+      recipientUri: string,
+      oldActor: string,
+      targetUri: string
+    ) {
       const { actor: recipient, dataset } = await this.getLocalActor(ctx, recipientUri);
 
       const followsOld = await this.isFollowing(ctx, recipientUri, oldActor, dataset);
@@ -974,7 +1252,13 @@ module.exports = {
      * (buildFollowLookupQuery pendingOnly). Errors propagate: a failed lookup
      * must not read as "no Follow", or a retry could follow twice.
      */
-    async hasPendingFollow(ctx, outbox, followedUri, dataset) {
+    async hasPendingFollow(
+      this: FediverseMoveServiceThis,
+      ctx: FediverseMoveCaller,
+      outbox: unknown,
+      followedUri: unknown,
+      dataset: string
+    ) {
       const outboxUri = normalizeHttpIri(outbox, { allowHttp: true });
       const followed = normalizeHttpIri(followedUri, { allowHttp: true });
       if (!outboxUri || !followed) return false;
@@ -986,7 +1270,13 @@ module.exports = {
       return Array.isArray(rows) && rows.length > 0;
     },
 
-    async isFollowing(ctx, follower, following, dataset) {
+    async isFollowing(
+      this: FediverseMoveServiceThis,
+      ctx: FediverseMoveCaller,
+      follower: string,
+      following: string,
+      dataset: string
+    ) {
       return Boolean(await ctx.call('activitypub.follow.isFollowing', { follower, following }, { meta: { dataset } }));
     },
 
@@ -997,7 +1287,14 @@ module.exports = {
      *   { unknown: true, transient }     could not be determined (callers fail closed)
      *   {}                               not blocked
      */
-    async getBlockState(ctx, recipient, recipientUri, targetUri, dataset) {
+    async getBlockState(
+      this: FediverseMoveServiceThis,
+      ctx: FediverseMoveCaller,
+      recipient: JsonDocument,
+      recipientUri: string,
+      targetUri: string,
+      dataset: string
+    ): Promise<BlockState> {
       const blocked = normalizeHttpIri(blockedCollectionOf(recipient), { allowHttp: true });
       const target = normalizeHttpIri(targetUri, { allowHttp: true });
       if (!blocked || !target) {
@@ -1014,7 +1311,7 @@ module.exports = {
         });
         if (Array.isArray(rows) && rows.length > 0) return { blocked: true, reason: 'blocked_actor' };
       } catch (error) {
-        this.logger.warn('[fediverse-move] block lookup failed', { error: error.message });
+        this.logger.warn('[fediverse-move] block lookup failed', { error: (error as Error).message });
         return { unknown: true, transient: true };
       }
       try {
@@ -1023,25 +1320,31 @@ module.exports = {
         const domainBlock = await findActorDomainBlock(ctx, recipientUri, target, { strict: true });
         if (domainBlock) return { blocked: true, reason: 'blocked_domain' };
       } catch (error) {
-        this.logger.warn('[fediverse-move] domain block lookup failed', { error: error.message });
+        this.logger.warn('[fediverse-move] domain block lookup failed', { error: (error as Error).message });
         return { unknown: true, transient: true };
       }
       return {};
     },
 
-    async findFollowActivity(ctx, outbox, followedUri, dataset) {
+    async findFollowActivity(
+      this: FediverseMoveServiceThis,
+      ctx: FediverseMoveCaller,
+      outbox: unknown,
+      followedUri: unknown,
+      dataset: string
+    ) {
       const outboxUri = normalizeHttpIri(outbox, { allowHttp: true });
       const followed = normalizeHttpIri(followedUri, { allowHttp: true });
       if (!outboxUri || !followed) return null;
       try {
-        const rows = await ctx.call('triplestore.query', {
+        const rows = await ctx.call<SparqlRow[] | null>('triplestore.query', {
           query: buildFollowLookupQuery(outboxUri, followed),
           webId: 'system',
           dataset
         });
         return rows?.[0]?.follow?.value || null;
       } catch (error) {
-        this.logger.warn('[fediverse-move] Follow lookup failed', { error: error.message });
+        this.logger.warn('[fediverse-move] Follow lookup failed', { error: (error as Error).message });
         return null;
       }
     },
@@ -1050,9 +1353,14 @@ module.exports = {
      * identifier: actor URI or @user@host. Returns { actorUri, actor } where the
      * actor document was fetched fresh and is a valid ActivityPub actor.
      */
-    async resolveActorIdentifier(ctx, identifier, signAs) {
+    async resolveActorIdentifier(
+      this: FediverseMoveServiceThis,
+      ctx: FediverseMoveCaller,
+      identifier: unknown,
+      signAs?: string
+    ) {
       const value = String(identifier || '').trim();
-      let actorUri;
+      let actorUri: string;
 
       const isUrl = value.startsWith('http://') || value.startsWith('https://');
       const handle = isUrl ? null : parseAccountHandle(value);
@@ -1082,11 +1390,11 @@ module.exports = {
       return { actorUri: safeUri, actor };
     },
 
-    async webfinger(ctx, handle) {
+    async webfinger(this: FediverseMoveServiceThis, ctx: FediverseMoveCaller, handle: AccountHandle) {
       const localHost = this.settings.baseUrl ? new URL(this.settings.baseUrl).host.toLowerCase() : null;
       const resource = `acct:${handle.acct}`;
 
-      let jrd;
+      let jrd: unknown;
       if (localHost && handle.domain === localHost) {
         jrd = await ctx.call('webfinger.get', { resource });
       } else {
@@ -1099,15 +1407,22 @@ module.exports = {
       return href;
     },
 
-    async fetchActorDocument(ctx, actorUri, signAs) {
+    async fetchActorDocument(
+      this: FediverseMoveServiceThis,
+      ctx: FediverseMoveCaller,
+      actorUri: string,
+      signAs?: string
+    ): Promise<JsonDocument> {
       if (this.isLocalUri(actorUri)) {
-        const account = await ctx.call('auth.account.findByWebId', { webId: actorUri }).catch(() => null);
+        const account = await ctx
+          .call<{ username?: string } | null>('auth.account.findByWebId', { webId: actorUri })
+          .catch(() => null);
         if (account?.username) {
           const { actor } = await this.getLocalActor(ctx, actorUri);
           return actor;
         }
       }
-      return this.safeFetchJson(ctx, actorUri, { accept: ACTIVITY_ACCEPT, signAs });
+      return this.safeFetchJson(ctx, actorUri, { accept: ACTIVITY_ACCEPT, signAs }) as Promise<JsonDocument>;
     },
 
     /**
@@ -1119,7 +1434,12 @@ module.exports = {
      * transient retries. When signAs is a local actor the request carries an
      * HTTP signature so servers in authorized-fetch mode answer.
      */
-    async safeFetchJson(ctx, url, { accept, signAs } = {}) {
+    async safeFetchJson(
+      this: FediverseMoveServiceThis,
+      ctx: FediverseMoveCaller,
+      url: string,
+      { accept, signAs }: FetchJsonOptions = {}
+    ) {
       return retryWithBackoff(() => this.safeFetchJsonOnce(ctx, url, { accept, signAs }), {
         maxRetries: this.settings.fetchRetries,
         baseDelayMs: 250,
@@ -1128,22 +1448,29 @@ module.exports = {
       });
     },
 
-    async safeFetchJsonOnce(ctx, url, { accept, signAs }) {
+    async safeFetchJsonOnce(
+      this: FediverseMoveServiceThis,
+      ctx: FediverseMoveCaller,
+      url: string,
+      { accept, signAs }: FetchJsonOptions
+    ) {
       let currentUrl = url;
       for (let hop = 0; hop <= this.settings.maxRedirects; hop += 1) {
         await this.assertFetchable(currentUrl);
 
-        const headers = { Accept: accept || 'application/json', 'User-Agent': USER_AGENT };
+        const headers: Record<string, string> = { Accept: accept || 'application/json', 'User-Agent': USER_AGENT };
         if (signAs && this.isLocalUri(signAs)) {
           try {
-            const signatureHeaders = await ctx.call('signature.generateSignatureHeaders', {
+            const signatureHeaders = await ctx.call<Record<string, string>>('signature.generateSignatureHeaders', {
               url: currentUrl,
               method: 'GET',
               actorUri: signAs
             });
             Object.assign(headers, signatureHeaders);
           } catch (error) {
-            this.logger.debug('[fediverse-move] unsigned fetch (signature unavailable)', { error: error.message });
+            this.logger.debug('[fediverse-move] unsigned fetch (signature unavailable)', {
+              error: (error as Error).message
+            });
           }
         }
 
@@ -1170,7 +1497,7 @@ module.exports = {
       throw new Error('too many redirects');
     },
 
-    async assertFetchable(url) {
+    async assertFetchable(this: FediverseMoveServiceThis, url: string) {
       if (this.settings.allowInsecureTargets) return;
       const safe = normalizeHttpIri(url);
       if (!safe) throw resolveError('invalid_target', 'only https:// URLs can be fetched');
@@ -1178,3 +1505,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default FediverseMoveService;

@@ -118,7 +118,7 @@ export const dashboardApi = {
       body: JSON.stringify({ public: isPublic })
     }),
 
-  // FEP-7628 account move (backend: services/fediverse-move.service.js)
+  // FEP-7628 account move (backend: services/fediverse-move.service.mts)
   getAccountMoveStatus: () => apiReq('/api/fediverse-move/status'),
 
   addAccountAlias: (alias: string) =>
@@ -133,7 +133,7 @@ export const dashboardApi = {
       body: JSON.stringify({ alias })
     }),
 
-  // Mastodon CSV import (backend: services/mastodon-import.service.js)
+  // Mastodon CSV import (backend: services/mastodon-import.service.mts)
   importMastodonCsv: (type: 'following' | 'blocks' | 'mutes' | 'domain_blocks', csv: string) =>
     apiReq('/api/mastodon-import', {
       method: 'POST',

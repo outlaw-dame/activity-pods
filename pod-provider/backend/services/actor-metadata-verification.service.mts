@@ -1,11 +1,39 @@
-'use strict';
+import fetch, { type Response } from 'node-fetch';
+import moleculer from 'moleculer';
+import { retryWithBackoff, CircuitBreaker, CircuitOpenError } from '../utils/backoff.mts';
+import { assertSafeTarget, guardedAgent } from '../utils/oauth-http.mts';
 
-const fetch = require('node-fetch');
-const { Errors } = require('moleculer');
-const { retryWithBackoff, CircuitBreaker, CircuitOpenError } = require('../utils/backoff.mts');
-const { assertSafeTarget, guardedAgent } = require('../utils/oauth-http.mts');
+/** An Error that says whether the verification may be retried. */
+interface RetryableError extends Error {
+  retryable?: boolean;
+  code?: string;
+}
+/** The result of checking one rel=me link. */
+interface RelMeResult {
+  actorUri: string;
+  href: string;
+  verified: boolean;
+  reason: string;
+  checkedAt: string;
+  cacheHit?: boolean;
+}
+/** An actor's attachment, as verifyActorMetadata reads it. */
+type Attachment = Record<string, unknown>;
+/** The parts of a Moleculer Context the actions use. */
+interface ActorMetadataVerificationContext {
+  params: { actorUri: string; href: string; actor?: Record<string, unknown> };
+  call: <T = unknown>(action: string, params: object) => Promise<T>;
+}
+/** The parts of the service the lifecycle handler, the actions and the methods use. */
+interface ActorMetadataVerificationServiceThis {
+  _relMeCache: Map<string, { expiresAt: number; payload: RelMeResult }>;
+  _breakersByHost: Map<string, CircuitBreaker>;
+  getBreakerForHost: (hostname: string) => CircuitBreaker;
+  verifyRelMeWithFetch: (input: { actorUri: string; href: string }) => Promise<RelMeResult>;
+  readResponseTextWithLimit: (response: Response, maxBytes: number) => Promise<string>;
+}
 
-const { MoleculerError } = Errors;
+const { MoleculerError } = moleculer.Errors;
 
 const REL_ME_CACHE_TTL_MS = Number(process.env.REL_ME_CACHE_TTL_MS || 10 * 60 * 1000);
 const REL_ME_FETCH_TIMEOUT_MS = Number(process.env.REL_ME_FETCH_TIMEOUT_MS || 4000);
@@ -13,9 +41,9 @@ const REL_ME_FETCH_MAX_BYTES = Number(process.env.REL_ME_FETCH_MAX_BYTES || 1024
 
 const REL_TOKENS_ME = new Set(['me']);
 
-const toArray = value => (Array.isArray(value) ? value : value != null ? [value] : []);
+const toArray = (value: unknown): unknown[] => (Array.isArray(value) ? value : value != null ? [value] : []);
 
-const normalizeAbsUrl = value => {
+const normalizeAbsUrl = (value: unknown) => {
   if (typeof value !== 'string') return null;
   const trimmed = value.trim();
   if (!trimmed) return null;
@@ -29,7 +57,7 @@ const normalizeAbsUrl = value => {
   }
 };
 
-const normalizeUrlAgainstBase = (base, href) => {
+const normalizeUrlAgainstBase = (base: string, href: unknown) => {
   if (typeof href !== 'string' || !href.trim()) return null;
   try {
     const parsed = new URL(href, base);
@@ -41,16 +69,16 @@ const normalizeUrlAgainstBase = (base, href) => {
   }
 };
 
-const splitRel = rel =>
+const splitRel = (rel: unknown) =>
   toArray(rel)
     .flatMap(value => (typeof value === 'string' ? value.split(/\s+/) : []))
     .map(v => v.trim().toLowerCase())
     .filter(Boolean);
 
-const hasRelMe = rel => splitRel(rel).some(token => REL_TOKENS_ME.has(token));
+const hasRelMe = (rel: unknown) => splitRel(rel).some(token => REL_TOKENS_ME.has(token));
 
-const parseAttributes = raw => {
-  const attrs = Object.create(null);
+const parseAttributes = (raw: string | undefined) => {
+  const attrs: Record<string, string> = Object.create(null);
   if (typeof raw !== 'string' || raw.length === 0) return attrs;
 
   const re = /([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/g;
@@ -63,10 +91,10 @@ const parseAttributes = raw => {
   return attrs;
 };
 
-const extractRelMeLinks = (html, baseUrl) => {
+const extractRelMeLinks = (html: unknown, baseUrl: string) => {
   if (typeof html !== 'string' || html.length === 0) return [];
 
-  const results = [];
+  const results: string[] = [];
 
   const anchorRe = /<a\b([^>]*)>/gi;
   let match;
@@ -88,9 +116,9 @@ const extractRelMeLinks = (html, baseUrl) => {
   return [...new Set(results)];
 };
 
-const canonicalVariants = urlString => {
+const canonicalVariants = (urlString: string) => {
   const normalized = normalizeAbsUrl(urlString);
-  if (!normalized) return new Set();
+  if (!normalized) return new Set<string>();
 
   const variants = new Set([normalized]);
   try {
@@ -109,12 +137,12 @@ const canonicalVariants = urlString => {
   return variants;
 };
 
-const isRetryableHttpStatus = status => status === 429 || status >= 500;
+const isRetryableHttpStatus = (status: number) => status === 429 || status >= 500;
 
-module.exports = {
+export const ActorMetadataVerificationService = {
   name: 'actor-metadata-verification',
 
-  created() {
+  created(this: ActorMetadataVerificationServiceThis) {
     this._relMeCache = new Map();
     this._breakersByHost = new Map();
   },
@@ -125,7 +153,7 @@ module.exports = {
         actorUri: { type: 'string' },
         href: { type: 'string' }
       },
-      async handler(ctx) {
+      async handler(this: ActorMetadataVerificationServiceThis, ctx: ActorMetadataVerificationContext) {
         const actorUri = normalizeAbsUrl(ctx.params.actorUri);
         const href = normalizeAbsUrl(ctx.params.href);
 
@@ -153,7 +181,10 @@ module.exports = {
               baseDelayMs: 120,
               maxDelayMs: 900,
               deadlineMs: 3000,
-              retryIf: err => Boolean(err && (err.retryable === true || err.code === 'ECONNRESET'))
+              retryIf: (err: unknown) =>
+                Boolean(
+                  err && ((err as RetryableError).retryable === true || (err as RetryableError).code === 'ECONNRESET')
+                )
             })
           );
 
@@ -193,13 +224,15 @@ module.exports = {
         actorUri: { type: 'string' },
         actor: { type: 'object', optional: true }
       },
-      async handler(ctx) {
+      async handler(this: ActorMetadataVerificationServiceThis, ctx: ActorMetadataVerificationContext) {
         const actorUri = normalizeAbsUrl(ctx.params.actorUri);
         if (!actorUri) {
           throw new MoleculerError('actorUri must be an absolute http(s) URL', 400, 'INVALID_ACTOR_URI');
         }
 
-        const actor = ctx.params.actor || (await ctx.call('activitypub.actor.get', { actorUri }).catch(() => null));
+        const actor =
+          ctx.params.actor ||
+          (await ctx.call<Record<string, unknown> | null>('activitypub.actor.get', { actorUri }).catch(() => null));
         if (!actor || typeof actor !== 'object') {
           return {
             actorUri,
@@ -209,14 +242,13 @@ module.exports = {
           };
         }
 
-        const attachments = Array.isArray(actor.attachment)
+        const attachments: unknown[] = Array.isArray(actor.attachment)
           ? actor.attachment
           : actor.attachment != null
             ? [actor.attachment]
             : [];
 
-        const relMeLinks = attachments
-          .filter(item => item && typeof item === 'object')
+        const relMeLinks = (attachments.filter(item => item && typeof item === 'object') as Attachment[])
           .filter(item => {
             const types = toArray(item.type || item['@type']);
             return types.includes('Link') && hasRelMe(item.rel);
@@ -226,10 +258,10 @@ module.exports = {
           .filter(Boolean);
 
         const uniqueLinks = [...new Set(relMeLinks)];
-        const results = [];
+        const results: RelMeResult[] = [];
 
         for (const href of uniqueLinks) {
-          const result = await ctx.call('actor-metadata-verification.verifyRelMeLink', {
+          const result = await ctx.call<RelMeResult>('actor-metadata-verification.verifyRelMeLink', {
             actorUri,
             href
           });
@@ -250,7 +282,7 @@ module.exports = {
   },
 
   methods: {
-    getBreakerForHost(hostname) {
+    getBreakerForHost(this: ActorMetadataVerificationServiceThis, hostname: string) {
       const key = String(hostname || '').toLowerCase();
       if (!this._breakersByHost.has(key)) {
         this._breakersByHost.set(
@@ -265,7 +297,10 @@ module.exports = {
       return this._breakersByHost.get(key);
     },
 
-    async verifyRelMeWithFetch({ actorUri, href }) {
+    async verifyRelMeWithFetch(
+      this: ActorMetadataVerificationServiceThis,
+      { actorUri, href }: { actorUri: string; href: string }
+    ) {
       await assertSafeTarget(href, false);
 
       const controller = new AbortController();
@@ -286,7 +321,7 @@ module.exports = {
         });
 
         if (!response.ok) {
-          const error = new Error(`rel-me source returned HTTP ${response.status}`);
+          const error: RetryableError = new Error(`rel-me source returned HTTP ${response.status}`);
           error.retryable = isRetryableHttpStatus(response.status);
           throw error;
         }
@@ -327,10 +362,10 @@ module.exports = {
           checkedAt: new Date().toISOString()
         };
       } catch (error) {
-        if (error && typeof error.message === 'string') {
-          const lower = error.message.toLowerCase();
+        if (error && typeof (error as RetryableError).message === 'string') {
+          const lower = (error as RetryableError).message.toLowerCase();
           if (lower.includes('abort') || lower.includes('timeout') || lower.includes('network')) {
-            error.retryable = true;
+            (error as RetryableError).retryable = true;
           }
         }
         throw error;
@@ -339,12 +374,12 @@ module.exports = {
       }
     },
 
-    async readResponseTextWithLimit(response, maxBytes) {
-      const chunks = [];
+    async readResponseTextWithLimit(response: Response, maxBytes: number) {
+      const chunks: Buffer[] = [];
       let total = 0;
 
       for await (const chunk of response.body) {
-        const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as string);
         total += buffer.length;
         if (total > maxBytes) {
           throw new Error('response body exceeds configured maximum size');
@@ -356,3 +391,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default ActorMetadataVerificationService;

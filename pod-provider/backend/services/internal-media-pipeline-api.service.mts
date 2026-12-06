@@ -1,19 +1,156 @@
-'use strict';
-
-const crypto = require('crypto');
-const fs = require('fs');
-const path = require('path');
-const { getDatasetFromUri } = require('@semapps/ldp');
-const { Errors: WebErrors } = require('moleculer-web');
-const { MoleculerError } = require('moleculer').Errors;
-const {
+import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
+import { getDatasetFromUri } from '@semapps/ldp';
+import moleculerWeb from 'moleculer-web';
+import moleculer from 'moleculer';
+import {
   BINDING_KEYS,
   BINDING_PROPERTY,
   readBindingSecret,
   signDeliveryBinding
-} = require('../utils/media-delivery-binding.mts');
-const { isPrivateMediaUrl } = require('../utils/media-signing.mts');
-const { inferMimeFromUrl } = require('../utils/media-attachments.mts');
+} from '../utils/media-delivery-binding.mts';
+import { isPrivateMediaUrl } from '../utils/media-signing.mts';
+import { inferMimeFromUrl } from '../utils/media-attachments.mts';
+
+/**
+ * moleculer-web's errors, as the route hook uses them. Its declarations give UnAuthorizedError two parameters;
+ * the hook passes a third, which the constructor ignores.
+ */
+interface WebErrorsUsed {
+  UnAuthorizedError: new (type: string, data: unknown, message: string) => Error;
+  ERR_INVALID_TOKEN: string;
+}
+/** A JSON-LD document: a file resource, or the metadata written for it. */
+type JsonLdDocument = Record<string, unknown>;
+/** A media asset the pipeline sends, once normalizeAssetPayload has checked it. */
+interface MediaAsset {
+  assetId: string;
+  ownerId: string;
+  canonicalUrl: string;
+  mimeType: string;
+  [key: string]: unknown;
+}
+/** The ActivityPub delivery the pipeline chose for an asset. */
+interface ActivityPubBinding {
+  url: string;
+  mediaType: string;
+}
+/** A safety signal, as normalizeSignals keeps it. */
+interface SafetySignal {
+  source: string;
+  labels: string[];
+  confidence?: number;
+  raw?: unknown;
+}
+/** A moderation decision, as normalizeModerationDecision keeps it. */
+interface ModerationDecision {
+  moduleId: string;
+  traceId: string;
+  mode: string;
+  desiredAction: string;
+  appliedAction: string;
+  matchedLabels: string[];
+  matchedSources: string[];
+  markSensitive: boolean;
+  confidence?: number;
+  reason?: string;
+  contentWarning?: string;
+}
+/** An RDF/JS term, as jsonld.parser.toQuads answers it. */
+interface RdfTerm {
+  termType: string;
+  value: string;
+  language?: string;
+  datatype: { value: string };
+}
+/** An RDF/JS quad, as jsonld.parser.toQuads answers it. */
+interface RdfQuad {
+  subject: RdfTerm;
+  predicate: RdfTerm;
+  object: RdfTerm;
+}
+/** The parameters of the actions. */
+interface InternalMediaPipelineApiParams {
+  sourceUrl?: unknown;
+  asset?: Record<string, unknown> | null;
+  bindings?: { activitypub?: Record<string, unknown> | null };
+  signals?: unknown;
+  moderation?: Record<string, unknown> | null;
+}
+/** The parts of a Moleculer Context the route hook, the actions and the methods use. */
+interface InternalMediaPipelineApiContext {
+  params?: InternalMediaPipelineApiParams;
+  meta: {
+    $statusCode?: number;
+    $responseType?: string;
+    $responseHeaders?: Record<string, string>;
+  };
+  call: <T = unknown>(action: string, params: object) => Promise<T>;
+}
+/** The parts of the HTTP request the route hook reads. */
+interface InternalMediaPipelineApiRequest {
+  headers: { authorization?: string; Authorization?: string };
+}
+/** The parts of the service the lifecycle handler, the actions and the methods use. */
+interface InternalMediaPipelineApiServiceThis {
+  settings: {
+    auth: { bearerToken: string };
+    routePath: string;
+    baseUrl: string;
+    allowedSourceOrigins: string[];
+    uploadsRoot: string;
+    maxSourceBytes: number;
+  };
+  broker: { call: (action: string, params: object) => Promise<unknown> };
+  logger: { info: (message: string) => void; warn: (message: string) => void };
+  parseBearerToken: (authHeader: unknown) => string | null | undefined;
+  safeTokenEquals: (expected: unknown, provided: unknown) => boolean;
+  normalizeHttpUrl: (value: unknown) => string | null;
+  isAllowedSourceOrigin: (sourceUrl: string) => boolean;
+  getFileResource: (ctx: InternalMediaPipelineApiContext, resourceUri: string) => Promise<JsonLdDocument>;
+  resolveLocalPath: (resource: JsonLdDocument) => string;
+  readSniffBytes: (filePath: string, maxBytes: number) => Promise<Buffer>;
+  normalizeMimeType: (value: unknown) => string | null | undefined;
+  sniffMediaMimeType: (buffer: Buffer) => string | null;
+  chooseMediaMimeType: (headerMime: string | null | undefined, sniffedMime: string | null) => string | null;
+  normalizeAssetPayload: (asset: Record<string, unknown> | null | undefined) => MediaAsset | null;
+  normalizeActivityPubBinding: (binding: Record<string, unknown> | null | undefined) => ActivityPubBinding | null;
+  normalizeSignals: (signals: unknown) => SafetySignal[];
+  normalizeModerationDecision: (value: Record<string, unknown> | null | undefined) => ModerationDecision | null;
+  normalizeSignalLabel: (value: unknown) => string | undefined;
+  normalizeSignalRaw: (value: unknown) => unknown;
+  resolveCandidateSourceUrls: (asset: MediaAsset) => string[];
+  ensureMediaPipelineContext: (resource: JsonLdDocument) => void;
+  mergeMediaAsset: (
+    existing: JsonLdDocument,
+    asset: MediaAsset,
+    activityPubBinding: ActivityPubBinding | null,
+    mediaPipelineSignals: SafetySignal[],
+    moderation: ModerationDecision | null
+  ) => JsonLdDocument;
+  isGifVideoAsset: (asset: MediaAsset, deliveredMimeType: unknown) => boolean;
+  selectPublicPoster: (asset: MediaAsset) => { type: string; url: string; mediaType?: string } | null;
+  persistMediaPipelineMetadata: (
+    ctx: InternalMediaPipelineApiContext,
+    resourceUri: string,
+    asset: MediaAsset,
+    mediaPipelineSignals: SafetySignal[],
+    moderation: ModerationDecision | null
+  ) => Promise<void>;
+  buildMediaPipelineMetadata: (
+    resourceUri: string,
+    asset: MediaAsset,
+    mediaPipelineSignals: SafetySignal[],
+    moderation: ModerationDecision | null
+  ) => JsonLdDocument;
+  quadToSparql: (quad: RdfQuad) => string;
+  rdfTermToSparql: (term: RdfTerm) => string;
+  normalizeDuration: (value: unknown) => string | undefined;
+}
+
+const { Errors: WebErrors } = moleculerWeb as unknown as { Errors: WebErrorsUsed };
+const { MoleculerError } = moleculer.Errors;
 
 const JSON_LD = 'application/ld+json';
 const AS = 'https://www.w3.org/ns/activitystreams#';
@@ -61,7 +198,7 @@ const MEDIA_PIPELINE_PREDICATES = [
   `${APODS}mediaPipelineModerationContentWarning`
 ];
 
-module.exports = {
+export const InternalMediaPipelineApiService = {
   name: 'internal-media-pipeline-api',
 
   dependencies: ['api'],
@@ -80,7 +217,7 @@ module.exports = {
     maxSourceBytes: Number(process.env.MEDIA_PIPELINE_MAX_SOURCE_BYTES || 100 * 1024 * 1024)
   },
 
-  async started() {
+  async started(this: InternalMediaPipelineApiServiceThis) {
     const bearerToken = this.settings.auth.bearerToken;
 
     if (!bearerToken) {
@@ -94,7 +231,7 @@ module.exports = {
         authorization: false,
         authentication: false,
         bodyParsers: { json: { strict: false, limit: '512kb' } },
-        onBeforeCall: (ctx, _route, req) => {
+        onBeforeCall: (ctx: InternalMediaPipelineApiContext, _route: unknown, req: InternalMediaPipelineApiRequest) => {
           const authHeader = (req.headers.authorization || req.headers.Authorization || '').trim();
           const token = this.parseBearerToken(authHeader);
           if (!this.safeTokenEquals(bearerToken, token)) {
@@ -119,7 +256,7 @@ module.exports = {
   },
 
   actions: {
-    async resolveSource(ctx) {
+    async resolveSource(this: InternalMediaPipelineApiServiceThis, ctx: InternalMediaPipelineApiContext) {
       const sourceUrl = this.normalizeHttpUrl(ctx.params?.sourceUrl);
       if (!sourceUrl) {
         throw new MoleculerError('sourceUrl must be a valid http(s) URL', 400, 'INVALID_INPUT');
@@ -159,7 +296,7 @@ module.exports = {
       return fs.createReadStream(localPath);
     },
 
-    async ingestAsset(ctx) {
+    async ingestAsset(this: InternalMediaPipelineApiServiceThis, ctx: InternalMediaPipelineApiContext) {
       const asset = this.normalizeAssetPayload(ctx.params?.asset);
       if (!asset) {
         throw new MoleculerError('asset payload is required', 400, 'INVALID_INPUT');
@@ -169,8 +306,8 @@ module.exports = {
       const mediaPipelineSignals = this.normalizeSignals(ctx.params?.signals);
       const moderation = this.normalizeModerationDecision(ctx.params?.moderation);
       const candidateSourceUrls = this.resolveCandidateSourceUrls(asset);
-      const updatedResources = [];
-      const skippedResources = [];
+      const updatedResources: string[] = [];
+      const skippedResources: { sourceUrl: string; reason: string }[] = [];
 
       for (const sourceUrl of candidateSourceUrls) {
         if (!this.isAllowedSourceOrigin(sourceUrl)) {
@@ -182,7 +319,7 @@ module.exports = {
         try {
           existing = await this.getFileResource(ctx, sourceUrl);
         } catch (error) {
-          if (error && typeof error === 'object' && error.code === 404) {
+          if (error && typeof error === 'object' && (error as { code?: unknown }).code === 404) {
             skippedResources.push({ sourceUrl, reason: 'not_found' });
             continue;
           }
@@ -216,13 +353,13 @@ module.exports = {
   },
 
   methods: {
-    parseBearerToken(authHeader) {
+    parseBearerToken(authHeader: unknown) {
       if (!authHeader || typeof authHeader !== 'string') return null;
       const match = /^Bearer\s+(\S+)$/i.exec(authHeader.trim());
       return match ? match[1] : null;
     },
 
-    safeTokenEquals(expected, provided) {
+    safeTokenEquals(expected: unknown, provided: unknown) {
       if (!expected || !provided) return false;
       const exp = Buffer.from(String(expected), 'utf8');
       const got = Buffer.from(String(provided), 'utf8');
@@ -234,7 +371,7 @@ module.exports = {
       return exp.length === got.length && crypto.timingSafeEqual(expPadded, gotPadded);
     },
 
-    normalizeHttpUrl(value) {
+    normalizeHttpUrl(value: unknown) {
       if (!value || typeof value !== 'string') return null;
       try {
         const parsed = new URL(value);
@@ -247,7 +384,7 @@ module.exports = {
       }
     },
 
-    isAllowedSourceOrigin(sourceUrl) {
+    isAllowedSourceOrigin(this: InternalMediaPipelineApiServiceThis, sourceUrl: string) {
       const parsed = new URL(sourceUrl);
       const allowedOrigins = new Set(this.settings.allowedSourceOrigins);
       if (this.settings.baseUrl) {
@@ -256,14 +393,14 @@ module.exports = {
       return allowedOrigins.has(parsed.origin);
     },
 
-    async getFileResource(ctx, resourceUri) {
-      const resource = await ctx.call('ldp.resource.get', {
+    async getFileResource(ctx: InternalMediaPipelineApiContext, resourceUri: string) {
+      const resource = await ctx.call<JsonLdDocument>('ldp.resource.get', {
         resourceUri,
         accept: JSON_LD,
         webId: 'system'
       });
 
-      const rawTypes = Array.isArray(resource?.type)
+      const rawTypes: unknown[] = Array.isArray(resource?.type)
         ? resource.type
         : Array.isArray(resource?.['@type'])
           ? resource['@type']
@@ -280,8 +417,9 @@ module.exports = {
       return resource;
     },
 
-    resolveLocalPath(resource) {
-      const localPath = typeof resource?.['semapps:localPath'] === 'string' ? resource['semapps:localPath'] : null;
+    resolveLocalPath(this: InternalMediaPipelineApiServiceThis, resource: JsonLdDocument) {
+      const localPath =
+        typeof resource?.['semapps:localPath'] === 'string' ? (resource['semapps:localPath'] as string) : null;
       if (!localPath) {
         throw new MoleculerError('Resolved file resource is missing semapps:localPath', 422, 'INVALID_RESOURCE');
       }
@@ -295,7 +433,7 @@ module.exports = {
       return resolvedPath;
     },
 
-    async readSniffBytes(filePath, maxBytes) {
+    async readSniffBytes(filePath: string, maxBytes: number) {
       const handle = await fs.promises.open(filePath, 'r');
       try {
         const buffer = Buffer.alloc(maxBytes);
@@ -306,12 +444,12 @@ module.exports = {
       }
     },
 
-    normalizeMimeType(value) {
+    normalizeMimeType(value: unknown) {
       if (typeof value !== 'string' || !value.trim()) return null;
-      return value.split(';')[0].trim().toLowerCase();
+      return value.split(';')[0]!.trim().toLowerCase();
     },
 
-    sniffMediaMimeType(buffer) {
+    sniffMediaMimeType(buffer: Buffer) {
       const b = buffer;
       if (b.length >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return 'image/jpeg';
       if (
@@ -344,7 +482,7 @@ module.exports = {
       return null;
     },
 
-    chooseMediaMimeType(headerMime, sniffedMime) {
+    chooseMediaMimeType(headerMime: string | null | undefined, sniffedMime: string | null) {
       if (sniffedMime && headerMime && headerMime !== 'application/octet-stream' && sniffedMime !== headerMime) {
         return null;
       }
@@ -354,16 +492,22 @@ module.exports = {
       return /^(image|video)\//.test(candidate) ? candidate : null;
     },
 
-    normalizeAssetPayload(asset) {
+    normalizeAssetPayload(
+      this: InternalMediaPipelineApiServiceThis,
+      asset: Record<string, unknown> | null | undefined
+    ) {
       if (!asset || typeof asset !== 'object' || Array.isArray(asset)) return null;
       if (typeof asset.assetId !== 'string' || !asset.assetId.trim()) return null;
       if (typeof asset.ownerId !== 'string' || !asset.ownerId.trim()) return null;
       if (typeof asset.canonicalUrl !== 'string' || !this.normalizeHttpUrl(asset.canonicalUrl)) return null;
       if (typeof asset.mimeType !== 'string' || !asset.mimeType.trim()) return null;
-      return asset;
+      return asset as MediaAsset;
     },
 
-    normalizeActivityPubBinding(binding) {
+    normalizeActivityPubBinding(
+      this: InternalMediaPipelineApiServiceThis,
+      binding: Record<string, unknown> | null | undefined
+    ) {
       if (!binding || typeof binding !== 'object' || Array.isArray(binding)) return null;
       const url = this.normalizeHttpUrl(binding.url);
       if (!url || typeof binding.mediaType !== 'string' || !binding.mediaType.trim()) {
@@ -376,12 +520,12 @@ module.exports = {
       };
     },
 
-    normalizeSignals(signals) {
+    normalizeSignals(this: InternalMediaPipelineApiServiceThis, signals: unknown) {
       if (!Array.isArray(signals)) {
         return [];
       }
 
-      const normalized = [];
+      const normalized: SafetySignal[] = [];
 
       for (const signal of signals) {
         if (!signal || typeof signal !== 'object' || Array.isArray(signal)) {
@@ -396,12 +540,12 @@ module.exports = {
         const labels = [
           ...new Set(
             (Array.isArray(signal.labels) ? signal.labels : [])
-              .map(label => this.normalizeSignalLabel(label))
-              .filter(Boolean)
+              .map((label: unknown) => this.normalizeSignalLabel(label))
+              .filter(Boolean) as string[]
           )
         ].slice(0, MAX_SIGNAL_LABELS);
 
-        const next = {
+        const next: SafetySignal = {
           source,
           labels
         };
@@ -424,7 +568,10 @@ module.exports = {
       return normalized;
     },
 
-    normalizeModerationDecision(value) {
+    normalizeModerationDecision(
+      this: InternalMediaPipelineApiServiceThis,
+      value: Record<string, unknown> | null | undefined
+    ) {
       if (!value || typeof value !== 'object' || Array.isArray(value)) {
         return null;
       }
@@ -440,7 +587,7 @@ module.exports = {
         return null;
       }
 
-      const moderation = {
+      const moderation: ModerationDecision = {
         moduleId,
         traceId,
         mode: typeof value.mode === 'string' ? value.mode.trim().toLowerCase() : 'dry-run',
@@ -449,14 +596,14 @@ module.exports = {
         matchedLabels: [
           ...new Set(
             (Array.isArray(value.matchedLabels) ? value.matchedLabels : [])
-              .map(label => this.normalizeSignalLabel(label))
-              .filter(Boolean)
+              .map((label: unknown) => this.normalizeSignalLabel(label))
+              .filter(Boolean) as string[]
           )
         ],
         matchedSources: [
           ...new Set(
             (Array.isArray(value.matchedSources) ? value.matchedSources : [])
-              .map(source => (typeof source === 'string' ? source.trim().toLowerCase() : ''))
+              .map((source: unknown) => (typeof source === 'string' ? source.trim().toLowerCase() : ''))
               .filter(Boolean)
           )
         ],
@@ -476,7 +623,7 @@ module.exports = {
       return moderation;
     },
 
-    normalizeSignalLabel(value) {
+    normalizeSignalLabel(value: unknown) {
       if (typeof value !== 'string') {
         return undefined;
       }
@@ -494,7 +641,7 @@ module.exports = {
       return normalized.slice(0, MAX_SIGNAL_LABEL_LENGTH);
     },
 
-    normalizeSignalRaw(value) {
+    normalizeSignalRaw(value: unknown) {
       if (value === undefined) {
         return undefined;
       }
@@ -515,13 +662,13 @@ module.exports = {
       return { truncated: true };
     },
 
-    resolveCandidateSourceUrls(asset) {
+    resolveCandidateSourceUrls(this: InternalMediaPipelineApiServiceThis, asset: MediaAsset) {
       const values = Array.isArray(asset.sourceUrls) ? asset.sourceUrls : [];
-      return [...new Set(values.map(value => this.normalizeHttpUrl(value)).filter(Boolean))];
+      return [...new Set(values.map((value: unknown) => this.normalizeHttpUrl(value)).filter(Boolean))] as string[];
     },
 
-    ensureMediaPipelineContext(resource) {
-      const existing = Array.isArray(resource['@context'])
+    ensureMediaPipelineContext(resource: JsonLdDocument) {
+      const existing: unknown[] = Array.isArray(resource['@context'])
         ? [...resource['@context']]
         : resource['@context']
           ? [resource['@context']]
@@ -529,7 +676,7 @@ module.exports = {
 
       const hasContext = existing.some(value => {
         if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-        return value.apods === APODS;
+        return (value as Record<string, unknown>).apods === APODS;
       });
 
       if (!hasContext) {
@@ -539,8 +686,15 @@ module.exports = {
       resource['@context'] = existing;
     },
 
-    mergeMediaAsset(existing, asset, activityPubBinding, mediaPipelineSignals, moderation) {
-      const next = { ...existing };
+    mergeMediaAsset(
+      this: InternalMediaPipelineApiServiceThis,
+      existing: JsonLdDocument,
+      asset: MediaAsset,
+      activityPubBinding: ActivityPubBinding | null,
+      mediaPipelineSignals: SafetySignal[],
+      moderation: ModerationDecision | null
+    ) {
+      const next: JsonLdDocument = { ...existing };
       const preferredUrl = activityPubBinding?.url || asset.canonicalUrl;
       const preferredMimeType = activityPubBinding?.mediaType || asset.mimeType;
 
@@ -694,7 +848,7 @@ module.exports = {
     },
 
     /** An asset that says it is a GIF shown as video, and is delivered as an MP4. */
-    isGifVideoAsset(asset, deliveredMimeType) {
+    isGifVideoAsset(this: InternalMediaPipelineApiServiceThis, asset: MediaAsset, deliveredMimeType: unknown) {
       return (
         asset?.presentation === 'gif' &&
         this.normalizeMimeType(asset.mimeType) === 'video/mp4' &&
@@ -708,23 +862,33 @@ module.exports = {
      * private-tier one opens only with a short-lived signature, so it would
      * not load for anyone a post is delivered to.
      */
-    selectPublicPoster(asset) {
+    selectPublicPoster(this: InternalMediaPipelineApiServiceThis, asset: MediaAsset) {
       if (asset?.visibility === 'private') return null;
-      const variants = asset?.variants && typeof asset.variants === 'object' ? asset.variants : {};
+      const variants = (asset?.variants && typeof asset.variants === 'object' ? asset.variants : {}) as Record<
+        string,
+        unknown
+      >;
       for (const candidate of [variants.preview, variants.thumbnail]) {
         const url = typeof candidate === 'string' ? this.normalizeHttpUrl(candidate) : null;
         if (!url || !url.startsWith('https:') || isPrivateMediaUrl(url)) continue;
         const mediaType = inferMimeFromUrl(url);
-        const poster = { type: 'Image', url };
+        const poster: { type: string; url: string; mediaType?: string } = { type: 'Image', url };
         if (mediaType && mediaType.startsWith('image/')) poster.mediaType = mediaType;
         return poster;
       }
       return null;
     },
 
-    async persistMediaPipelineMetadata(ctx, resourceUri, asset, mediaPipelineSignals, moderation) {
+    async persistMediaPipelineMetadata(
+      this: InternalMediaPipelineApiServiceThis,
+      ctx: InternalMediaPipelineApiContext,
+      resourceUri: string,
+      asset: MediaAsset,
+      mediaPipelineSignals: SafetySignal[],
+      moderation: ModerationDecision | null
+    ) {
       const metadata = this.buildMediaPipelineMetadata(resourceUri, asset, mediaPipelineSignals, moderation);
-      const quads = await ctx.call('jsonld.parser.toQuads', { input: metadata });
+      const quads = await ctx.call<RdfQuad[]>('jsonld.parser.toQuads', { input: metadata });
       const insertQuads = quads.filter(
         quad =>
           quad.subject.termType === 'NamedNode' &&
@@ -750,8 +914,13 @@ module.exports = {
       });
     },
 
-    buildMediaPipelineMetadata(resourceUri, asset, mediaPipelineSignals, moderation) {
-      const metadata = {
+    buildMediaPipelineMetadata(
+      resourceUri: string,
+      asset: MediaAsset,
+      mediaPipelineSignals: SafetySignal[],
+      moderation: ModerationDecision | null
+    ) {
+      const metadata: JsonLdDocument = {
         '@context': ['https://www.w3.org/ns/activitystreams', MEDIA_PIPELINE_CONTEXT],
         id: resourceUri
       };
@@ -806,11 +975,11 @@ module.exports = {
       return metadata;
     },
 
-    quadToSparql(quad) {
+    quadToSparql(this: InternalMediaPipelineApiServiceThis, quad: RdfQuad) {
       return `<${quad.subject.value}> <${quad.predicate.value}> ${this.rdfTermToSparql(quad.object)} .`;
     },
 
-    rdfTermToSparql(term) {
+    rdfTermToSparql(term: RdfTerm) {
       if (term.termType === 'NamedNode') {
         return `<${term.value}>`;
       }
@@ -826,7 +995,7 @@ module.exports = {
       throw new Error(`Unsupported RDF term type: ${term.termType}`);
     },
 
-    normalizeDuration(value) {
+    normalizeDuration(value: unknown) {
       if (typeof value === 'string' && value.trim()) {
         return value.trim();
       }
@@ -840,3 +1009,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default InternalMediaPipelineApiService;

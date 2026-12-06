@@ -12,8 +12,8 @@ jest.mock('@semapps/activitypub', () => ({
   }
 }));
 
-const blockedService = require('../services/activitypub-blocked-collection.service');
-const mutedService = require('../services/activitypub-muted-collection.service');
+const { ActivityPubBlockedCollectionService: blockedService } = require('../services/activitypub-blocked-collection.service.mts');
+const { ActivityPubMutedCollectionService: mutedService } = require('../services/activitypub-muted-collection.service.mts');
 
 const ACTOR_URI = 'https://pod.example/users/alice';
 const DATASET = 'alice';

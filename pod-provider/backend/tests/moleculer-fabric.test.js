@@ -34,8 +34,8 @@ describe('ADSP P1 Moleculer fabric configuration', () => {
     const loaded = new Set(config.servicePatterns.flatMap(pattern =>
       glob.sync(pattern, { cwd, nodir: true })));
     expect(loaded.size).toBeGreaterThan(40);
-    expect(loaded.has('services/collective-consent-fence.service.js')).toBe(true);
-    expect(loaded.has('services/collective-reservations.service.js')).toBe(true);
+    expect(loaded.has('services/collective-consent-fence.service.mts')).toBe(true);
+    expect(loaded.has('services/collective-reservations.service.mts')).toBe(true);
     expect(loaded.has('services/sai/access-authorizations.js')).toBe(true);
     expect(loaded.has('services/core/auth.js')).toBe(true);
     expect(loaded.has('services/utils/collective-release-gate.mts')).toBe(false);
@@ -49,11 +49,12 @@ describe('ADSP P1 Moleculer fabric configuration', () => {
     // services into Jest (some contain ESM/native startup dependencies).
     // The Moleculer runner itself uses glob.sync from the same dependency.
     expect([...loaded].every(x => x.endsWith('.js') || x.endsWith('.mts'))).toBe(true);
-    for (const file of ['services/collective-consent-fence.service.js',
-      'services/collective-reservations.service.js',
-      'services/collective-reservations-api.service.js',
-      'services/collective-provisioning-leases.service.js']) {
-      const schema = require(path.join(cwd, file));
+    for (const file of ['services/collective-consent-fence.service.mts',
+      'services/collective-reservations.service.mts',
+      'services/collective-reservations-api.service.mts',
+      'services/collective-provisioning-leases.service.mts']) {
+      // TypeScript services: Moleculer's loader reads the default export.
+      const schema = require(path.join(cwd, file)).default;
       expect(typeof schema.name).toBe('string');
       expect(schema.name.length).toBeGreaterThan(0);
     }

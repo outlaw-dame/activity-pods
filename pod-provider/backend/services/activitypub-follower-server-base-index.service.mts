@@ -1,14 +1,72 @@
-'use strict';
+import crypto from 'crypto';
+import { getDatasetFromUri } from '@semapps/ldp';
+import { MIME_TYPES } from '@semapps/mime-types';
+import { retryWithBackoff } from '../utils/backoff.mts';
+import { isPossibleFollowersCollectionUri } from '../utils/followers-collection-uri.mts';
 
-const crypto = require('crypto');
-const { getDatasetFromUri } = require('@semapps/ldp');
-const { MIME_TYPES } = require('@semapps/mime-types');
-const { retryWithBackoff } = require('../utils/backoff.mts');
-const { isPossibleFollowersCollectionUri } = require('../utils/followers-collection-uri.mts');
+/** A row of a SPARQL SELECT answer. */
+type SparqlRow = Record<string, unknown> | null | undefined;
+/** A projection change waiting for a rebuild to finish. */
+interface Mutation {
+  operation: string;
+  itemUri: string;
+}
+/** An error, as the retry checks read it. */
+interface CodedError {
+  code?: unknown;
+}
+/** Something that can call Moleculer actions: a Context or the broker. */
+interface Caller {
+  call: <T = unknown>(action: string, params: object) => Promise<T>;
+}
+/** The parts of a Moleculer Context the event handlers and the actions use. */
+interface FollowerServerBaseIndexContext extends Caller {
+  params: { collectionUri: string; itemUri?: unknown; serverBaseUri: string };
+}
+/** The parts of the service the lifecycle handlers, the event handlers, the actions and the methods use. */
+interface FollowerServerBaseIndexServiceThis {
+  broker: Caller;
+  logger: {
+    debug: (message: string, detail: Record<string, unknown>) => void;
+    warn: (message: string, detail: Record<string, unknown>) => void;
+  };
+  rebuilds: Map<string, Promise<number>>;
+  pendingMutations: Map<string, Mutation[]>;
+  dirtyCollections: Set<string>;
+  readyCollections: Set<string>;
+  stateUri: (collectionUri: string) => string;
+  entryUri: (collectionUri: string, followerUri: string) => string;
+  readBinding: (row: SparqlRow, key: string) => string | boolean | null;
+  triQuery: (ctx: Caller, query: string) => Promise<unknown>;
+  triUpdate: (ctx: Caller, query: string) => Promise<unknown>;
+  queryAuthoritativeMembers: (ctx: Caller, collectionUri: string, followerUris: string[]) => Promise<Set<string>>;
+  isReady: (ctx: Caller, collectionUri: string) => Promise<boolean>;
+  ensureReady: (ctx: Caller, collectionUri: string) => Promise<number | undefined>;
+  queryFollowerPage: (
+    ctx: Caller,
+    collectionUri: string,
+    dataset: string | undefined,
+    cursor: string | null
+  ) => Promise<unknown>;
+  renderProjectionEntry: (collectionUri: string, followerUri: string) => string | null;
+  clearCollectionProjection: (ctx: Caller, collectionUri: string) => Promise<void>;
+  insertProjectionEntries: (ctx: Caller, collectionUri: string, followerUris: string[]) => Promise<number>;
+  rebuildCollection: (ctx: Caller, collectionUri: string) => Promise<number>;
+  queueMutation: (collectionUri: string, mutation: Mutation) => void;
+  drainPendingMutations: (ctx: Caller, collectionUri: string) => Promise<void>;
+  handleCollectionMutation: (
+    ctx: Caller,
+    operation: string,
+    collectionUriValue: unknown,
+    itemUriValue: unknown
+  ) => Promise<void>;
+  applyMutation: (ctx: Caller, operation: string, collectionUri: string, followerUri: string) => Promise<void>;
+  deleteEntries: (ctx: Caller, entries: string[]) => Promise<void>;
+}
 
 const APODS = 'http://activitypods.org/ns/core#';
-const ENTRY_TYPE = 'apods:FollowerDomainIndexEntry';
-const STATE_TYPE = 'apods:FollowerDomainIndexState';
+const ENTRY_TYPE = 'apods:FollowerServerBaseIndexEntry';
+const STATE_TYPE = 'apods:FollowerServerBaseIndexState';
 const MEMBERSHIP_QUERY_MAX_ITEMS = 500;
 const MEMBERSHIP_VALUES_MAX_CHARS = 64 * 1024;
 const REBUILD_PAGE_SIZE = 500;
@@ -16,11 +74,11 @@ const REBUILD_INSERT_MAX_ITEMS = 250;
 const REBUILD_INSERT_MAX_CHARS = 64 * 1024;
 const MAX_HTTP_URI_LENGTH = 4096;
 
-function sparqlLiteral(value) {
+function sparqlLiteral(value: unknown) {
   return JSON.stringify(String(value));
 }
 
-function normalizeHttpUri(value) {
+function normalizeHttpUri(value: unknown) {
   if (typeof value !== 'string') return null;
   const trimmed = value.trim();
   if (!trimmed || trimmed.length > MAX_HTTP_URI_LENGTH) return null;
@@ -34,27 +92,28 @@ function normalizeHttpUri(value) {
   }
 }
 
-function normalizeDomain(value) {
-  if (typeof value !== 'string') return null;
-  const trimmed = value.trim().toLowerCase();
-  if (!trimmed || trimmed.length > 253 || trimmed.includes('/') || trimmed.includes(':')) return null;
+function normalizeServerBaseUri(value: unknown) {
+  if (typeof value !== 'string' || !value || value.length > MAX_HTTP_URI_LENGTH) return null;
   try {
-    const parsed = new URL(`https://${trimmed}/`);
-    return parsed.hostname === trimmed ? trimmed : null;
+    const parsed = new URL(value);
+    if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password) return null;
+    if (parsed.search || parsed.hash || parsed.pathname !== '/') return null;
+    return `${parsed.origin}/`;
   } catch {
     return null;
   }
 }
 
-function domainForFollower(followerUri) {
+function serverBaseUriForFollower(followerUri: unknown) {
   const normalized = normalizeHttpUri(followerUri);
   if (!normalized) return null;
-  return new URL(normalized).hostname.toLowerCase();
+  const parsed = new URL(normalized);
+  return `${parsed.origin}/`;
 }
 
-function chunkByRenderedSize(items, render, maxItems, maxChars) {
-  const batches = [];
-  let batch = [];
+function chunkByRenderedSize<T>(items: T[], render: (item: T) => string, maxItems: number, maxChars: number) {
+  const batches: T[][] = [];
+  let batch: T[] = [];
   let chars = 0;
 
   for (const item of items) {
@@ -72,29 +131,23 @@ function chunkByRenderedSize(items, render, maxItems, maxChars) {
   return batches;
 }
 
-function chunkSparqlIris(items) {
-  return chunkByRenderedSize(
-    items,
-    item => `<${item}>`,
-    MEMBERSHIP_QUERY_MAX_ITEMS,
-    MEMBERSHIP_VALUES_MAX_CHARS
-  );
+function chunkSparqlIris(items: string[]) {
+  return chunkByRenderedSize(items, item => `<${item}>`, MEMBERSHIP_QUERY_MAX_ITEMS, MEMBERSHIP_VALUES_MAX_CHARS);
 }
 
-module.exports = {
-  name: 'activitypub.follower-domain-index',
+export const ActivityPubFollowerServerBaseIndexService = {
+  name: 'activitypub.follower-server-base-index',
   dependencies: ['activitypub.collection', 'triplestore'],
 
-  created() {
+  created(this: FollowerServerBaseIndexServiceThis) {
     this.rebuilds = new Map();
     this.pendingMutations = new Map();
     this.dirtyCollections = new Set();
+    this.readyCollections = new Set();
   },
 
-  async started() {
-    // A projection may have missed a collection mutation while this process was
-    // down. Invalidate only readiness markers; each collection is reconciled
-    // lazily on its first domain lookup instead of scanning every account.
+  async started(this: FollowerServerBaseIndexServiceThis) {
+    this.readyCollections.clear();
     await this.triUpdate(
       this.broker,
       `
@@ -110,27 +163,27 @@ module.exports = {
 
   events: {
     'activitypub.collection.added': {
-      async handler(ctx) {
+      async handler(this: FollowerServerBaseIndexServiceThis, ctx: FollowerServerBaseIndexContext) {
         await this.handleCollectionMutation(ctx, 'add', ctx.params?.collectionUri, ctx.params?.itemUri);
       }
     },
     'activitypub.collection.removed': {
-      async handler(ctx) {
+      async handler(this: FollowerServerBaseIndexServiceThis, ctx: FollowerServerBaseIndexContext) {
         await this.handleCollectionMutation(ctx, 'remove', ctx.params?.collectionUri, ctx.params?.itemUri);
       }
     }
   },
 
   actions: {
-    getForDomain: {
+    getForServerBaseUri: {
       params: {
         collectionUri: { type: 'string', min: 1 },
-        domain: { type: 'string', min: 1 }
+        serverBaseUri: { type: 'string', min: 1 }
       },
-      async handler(ctx) {
+      async handler(this: FollowerServerBaseIndexServiceThis, ctx: FollowerServerBaseIndexContext) {
         const collectionUri = normalizeHttpUri(ctx.params.collectionUri);
-        const domain = normalizeDomain(ctx.params.domain);
-        if (!collectionUri || !domain) return [];
+        const serverBaseUri = normalizeServerBaseUri(ctx.params.serverBaseUri);
+        if (!collectionUri || !serverBaseUri) return [];
 
         await this.ensureReady(ctx, collectionUri);
 
@@ -142,37 +195,38 @@ module.exports = {
             WHERE {
               ?entry a ${ENTRY_TYPE} ;
                      apods:collectionUri ${sparqlLiteral(collectionUri)} ;
-                     apods:domain ${sparqlLiteral(domain)} ;
+                     apods:serverBaseUri ${sparqlLiteral(serverBaseUri)} ;
                      apods:followerUri ?followerUri .
             }
           `
         );
 
         const candidates = (Array.isArray(rows) ? rows : [])
-          .map(row => ({
+          .map((row: SparqlRow) => ({
             entry: this.readBinding(row, 'entry'),
             followerUri: normalizeHttpUri(this.readBinding(row, 'followerUri'))
           }))
-          .filter(row => row.entry && row.followerUri);
+          .filter(row => row.entry && row.followerUri) as { entry: string; followerUri: string }[];
 
-        // The projection is acceleration only. Revalidate its exact candidate
-        // subset against authoritative collection membership in bounded query
-        // batches instead of one collection.includes round trip per follower.
-        const authoritativeMembers = await this.queryAuthoritativeMembers(
-          ctx,
-          collectionUri,
-          [...new Set(candidates.map(candidate => candidate.followerUri))]
-        );
-        const valid = [];
-        const staleEntries = [];
+        const authoritativeMembers = await this.queryAuthoritativeMembers(ctx, collectionUri, [
+          ...new Set(candidates.map(candidate => candidate.followerUri))
+        ]);
+        const valid: string[] = [];
+        const staleEntries: string[] = [];
         for (const candidate of candidates) {
-          if (authoritativeMembers.has(candidate.followerUri)) valid.push(candidate.followerUri);
-          else staleEntries.push(candidate.entry);
+          if (
+            authoritativeMembers.has(candidate.followerUri) &&
+            serverBaseUriForFollower(candidate.followerUri) === serverBaseUri
+          ) {
+            valid.push(candidate.followerUri);
+          } else {
+            staleEntries.push(candidate.entry);
+          }
         }
 
         if (staleEntries.length > 0) {
-          await this.deleteEntries(ctx, staleEntries).catch(error => {
-            this.logger.debug('[FollowerDomainIndex] stale-entry cleanup deferred', {
+          await this.deleteEntries(ctx, staleEntries).catch((error: unknown) => {
+            this.logger.debug('[FollowerServerBaseIndex] stale-entry cleanup deferred', {
               collectionUri,
               error: error instanceof Error ? error.message : String(error)
             });
@@ -185,7 +239,7 @@ module.exports = {
 
     rebuild: {
       params: { collectionUri: { type: 'string', min: 1 } },
-      async handler(ctx) {
+      async handler(this: FollowerServerBaseIndexServiceThis, ctx: FollowerServerBaseIndexContext) {
         const collectionUri = normalizeHttpUri(ctx.params.collectionUri);
         if (!collectionUri) return { rebuilt: false, count: 0 };
         const count = await this.rebuildCollection(ctx, collectionUri);
@@ -195,56 +249,61 @@ module.exports = {
   },
 
   methods: {
-    stateUri(collectionUri) {
+    stateUri(collectionUri: string) {
       const digest = crypto.createHash('sha256').update(collectionUri).digest('hex').slice(0, 32);
-      return `urn:activitypods:follower-domain-state:${digest}`;
+      return `urn:activitypods:follower-server-base-state:${digest}`;
     },
 
-    entryUri(collectionUri, followerUri) {
+    entryUri(collectionUri: string, followerUri: string) {
       const digest = crypto
         .createHash('sha256')
         .update(collectionUri)
         .update('\u0000')
         .update(followerUri)
         .digest('hex');
-      return `urn:activitypods:follower-domain-entry:${digest}`;
+      return `urn:activitypods:follower-server-base-entry:${digest}`;
     },
 
-    readBinding(row, key) {
+    readBinding(row: SparqlRow, key: string) {
       const value = row?.[key];
       if (typeof value === 'string' || typeof value === 'boolean') return value;
-      if (value && typeof value === 'object' && typeof value.value === 'string') return value.value;
+      if (value && typeof value === 'object' && typeof (value as { value?: unknown }).value === 'string')
+        return (value as { value: string }).value;
       return null;
     },
 
-    async triQuery(ctx, query) {
+    async triQuery(ctx: Caller, query: string) {
       return retryWithBackoff(
         () => ctx.call('triplestore.query', { query, dataset: 'settings', webId: 'system', accept: MIME_TYPES.JSON }),
         {
           maxRetries: 2,
           baseDelayMs: 50,
           maxDelayMs: 500,
-          retryIf: error => Number(error?.code) === 429 || Number(error?.code) >= 500
+          retryIf: (error: unknown) =>
+            Number((error as CodedError)?.code) === 429 || Number((error as CodedError)?.code) >= 500
         }
       );
     },
 
-    async triUpdate(ctx, query) {
-      return retryWithBackoff(
-        () => ctx.call('triplestore.update', { query, dataset: 'settings', webId: 'system' }),
-        {
-          maxRetries: 2,
-          baseDelayMs: 50,
-          maxDelayMs: 500,
-          retryIf: error => Number(error?.code) === 429 || Number(error?.code) >= 500
-        }
-      );
+    async triUpdate(ctx: Caller, query: string) {
+      return retryWithBackoff(() => ctx.call('triplestore.update', { query, dataset: 'settings', webId: 'system' }), {
+        maxRetries: 2,
+        baseDelayMs: 50,
+        maxDelayMs: 500,
+        retryIf: (error: unknown) =>
+          Number((error as CodedError)?.code) === 429 || Number((error as CodedError)?.code) >= 500
+      });
     },
 
-    async queryAuthoritativeMembers(ctx, collectionUri, followerUris) {
-      if (followerUris.length === 0) return new Set();
+    async queryAuthoritativeMembers(
+      this: FollowerServerBaseIndexServiceThis,
+      ctx: Caller,
+      collectionUri: string,
+      followerUris: string[]
+    ) {
+      if (followerUris.length === 0) return new Set<string>();
       const dataset = getDatasetFromUri(collectionUri);
-      const authoritativeMembers = new Set();
+      const authoritativeMembers = new Set<string>();
 
       for (const batch of chunkSparqlIris(followerUris)) {
         const values = batch.map(followerUri => `<${followerUri}>`).join(' ');
@@ -267,10 +326,11 @@ module.exports = {
             maxRetries: 2,
             baseDelayMs: 50,
             maxDelayMs: 500,
-            retryIf: error => Number(error?.code) === 429 || Number(error?.code) >= 500
+            retryIf: (error: unknown) =>
+              Number((error as CodedError)?.code) === 429 || Number((error as CodedError)?.code) >= 500
           }
         );
-        for (const row of Array.isArray(rows) ? rows : []) {
+        for (const row of (Array.isArray(rows) ? rows : []) as SparqlRow[]) {
           const followerUri = normalizeHttpUri(this.readBinding(row, 'followerUri'));
           if (followerUri) authoritativeMembers.add(followerUri);
         }
@@ -278,8 +338,9 @@ module.exports = {
       return authoritativeMembers;
     },
 
-    async isReady(ctx, collectionUri) {
+    async isReady(this: FollowerServerBaseIndexServiceThis, ctx: Caller, collectionUri: string) {
       if (this.dirtyCollections.has(collectionUri)) return false;
+      if (this.readyCollections.has(collectionUri)) return true;
       const rows = await this.triQuery(
         ctx,
         `
@@ -293,20 +354,20 @@ module.exports = {
           LIMIT 1
         `
       );
-      return Array.isArray(rows) && rows.length > 0;
+      const ready = Array.isArray(rows) && rows.length > 0;
+      if (ready) this.readyCollections.add(collectionUri);
+      return ready;
     },
 
-    async ensureReady(ctx, collectionUri) {
+    async ensureReady(this: FollowerServerBaseIndexServiceThis, ctx: Caller, collectionUri: string) {
       const active = this.rebuilds.get(collectionUri);
       if (active) return active;
       if (await this.isReady(ctx, collectionUri)) return;
       return this.rebuildCollection(ctx, collectionUri);
     },
 
-    async queryFollowerPage(ctx, collectionUri, dataset, cursor) {
-      const cursorFilter = cursor
-        ? `FILTER(STR(?followerUri) > ${sparqlLiteral(cursor)})`
-        : '';
+    async queryFollowerPage(ctx: Caller, collectionUri: string, dataset: string | undefined, cursor: string | null) {
+      const cursorFilter = cursor ? `FILTER(STR(?followerUri) > ${sparqlLiteral(cursor)})` : '';
       return retryWithBackoff(
         () =>
           ctx.call('triplestore.query', {
@@ -329,22 +390,25 @@ module.exports = {
           maxRetries: 2,
           baseDelayMs: 50,
           maxDelayMs: 500,
-          retryIf: error => Number(error?.code) === 429 || Number(error?.code) >= 500
+          retryIf: (error: unknown) =>
+            Number((error as CodedError)?.code) === 429 || Number((error as CodedError)?.code) >= 500
         }
       );
     },
 
-    renderProjectionEntry(collectionUri, followerUri) {
-      const domain = domainForFollower(followerUri);
-      if (!domain) return null;
+    renderProjectionEntry(this: FollowerServerBaseIndexServiceThis, collectionUri: string, followerUri: string) {
+      const serverBaseUri = serverBaseUriForFollower(followerUri);
+      if (!serverBaseUri) return null;
       const entryUri = this.entryUri(collectionUri, followerUri);
-      return `<${entryUri}> a ${ENTRY_TYPE} ;\n` +
+      return (
+        `<${entryUri}> a ${ENTRY_TYPE} ;\n` +
         `  apods:collectionUri ${sparqlLiteral(collectionUri)} ;\n` +
-        `  apods:domain ${sparqlLiteral(domain)} ;\n` +
-        `  apods:followerUri ${sparqlLiteral(followerUri)} .`;
+        `  apods:serverBaseUri ${sparqlLiteral(serverBaseUri)} ;\n` +
+        `  apods:followerUri ${sparqlLiteral(followerUri)} .`
+      );
     },
 
-    async clearCollectionProjection(ctx, collectionUri) {
+    async clearCollectionProjection(this: FollowerServerBaseIndexServiceThis, ctx: Caller, collectionUri: string) {
       const stateUri = this.stateUri(collectionUri);
       await this.triUpdate(
         ctx,
@@ -366,10 +430,15 @@ module.exports = {
       );
     },
 
-    async insertProjectionEntries(ctx, collectionUri, followerUris) {
+    async insertProjectionEntries(
+      this: FollowerServerBaseIndexServiceThis,
+      ctx: Caller,
+      collectionUri: string,
+      followerUris: string[]
+    ) {
       const entries = followerUris
         .map(followerUri => ({ followerUri, block: this.renderProjectionEntry(collectionUri, followerUri) }))
-        .filter(entry => entry.block);
+        .filter(entry => entry.block) as { followerUri: string; block: string }[];
 
       const batches = chunkByRenderedSize(
         entries,
@@ -392,19 +461,17 @@ module.exports = {
       return entries.length;
     },
 
-    async rebuildCollection(ctx, collectionUri) {
+    async rebuildCollection(this: FollowerServerBaseIndexServiceThis, ctx: Caller, collectionUri: string) {
       const active = this.rebuilds.get(collectionUri);
       if (active) return active;
 
       const promise = (async () => {
         const dataset = getDatasetFromUri(collectionUri);
         const stateUri = this.stateUri(collectionUri);
-        let cursor = null;
+        let cursor: string | null = null;
         let projectedCount = 0;
 
-        // Always clear old/partially-written projection data first. A failed
-        // rebuild remains dirty and the next attempt restarts from authority,
-        // so partial batches can never be treated as a ready projection.
+        this.readyCollections.delete(collectionUri);
         await this.clearCollectionProjection(ctx, collectionUri);
 
         for (;;) {
@@ -412,27 +479,27 @@ module.exports = {
           const pageRows = Array.isArray(rows) ? rows : [];
           if (pageRows.length === 0) break;
 
-          const rawUris = pageRows.map(row => this.readBinding(row, 'followerUri')).filter(Boolean);
+          const rawUris = pageRows
+            .map((row: SparqlRow) => this.readBinding(row, 'followerUri'))
+            .filter(Boolean) as string[];
           if (rawUris.length === 0) {
-            throw new Error(`Follower projection page for ${collectionUri} contained no usable cursor binding`);
+            throw new Error(
+              `Follower server-base projection page for ${collectionUri} contained no usable cursor binding`
+            );
           }
 
-          const nextCursor = rawUris[rawUris.length - 1];
+          const nextCursor = rawUris[rawUris.length - 1]!;
           if (cursor && nextCursor <= cursor) {
-            throw new Error(`Follower projection cursor did not advance for ${collectionUri}`);
+            throw new Error(`Follower server-base projection cursor did not advance for ${collectionUri}`);
           }
 
-          const followers = rawUris.map(normalizeHttpUri).filter(Boolean);
+          const followers = rawUris.map(normalizeHttpUri).filter(Boolean) as string[];
           projectedCount += await this.insertProjectionEntries(ctx, collectionUri, followers);
           cursor = nextCursor;
 
           if (pageRows.length < REBUILD_PAGE_SIZE) break;
         }
 
-        // Mutations that arrived after their keyset position was scanned are
-        // queued while the rebuild is registered. Reconcile them before and
-        // immediately after publishing readiness, preserving the projection's
-        // acceleration-only contract.
         await this.drainPendingMutations(ctx, collectionUri);
         await this.triUpdate(
           ctx,
@@ -449,6 +516,7 @@ module.exports = {
         );
         await this.drainPendingMutations(ctx, collectionUri);
         this.dirtyCollections.delete(collectionUri);
+        this.readyCollections.add(collectionUri);
         return projectedCount;
       })();
 
@@ -457,19 +525,20 @@ module.exports = {
         return await promise;
       } catch (error) {
         this.dirtyCollections.add(collectionUri);
+        this.readyCollections.delete(collectionUri);
         throw error;
       } finally {
         this.rebuilds.delete(collectionUri);
       }
     },
 
-    queueMutation(collectionUri, mutation) {
+    queueMutation(this: FollowerServerBaseIndexServiceThis, collectionUri: string, mutation: Mutation) {
       const queue = this.pendingMutations.get(collectionUri) || [];
       queue.push(mutation);
       this.pendingMutations.set(collectionUri, queue);
     },
 
-    async drainPendingMutations(ctx, collectionUri) {
+    async drainPendingMutations(this: FollowerServerBaseIndexServiceThis, ctx: Caller, collectionUri: string) {
       while (true) {
         const queue = this.pendingMutations.get(collectionUri) || [];
         if (queue.length === 0) {
@@ -483,12 +552,29 @@ module.exports = {
       }
     },
 
-    async handleCollectionMutation(ctx, operation, collectionUriValue, itemUriValue) {
+    async handleCollectionMutation(
+      this: FollowerServerBaseIndexServiceThis,
+      ctx: Caller,
+      operation: string,
+      collectionUriValue: unknown,
+      itemUriValue: unknown
+    ) {
       const collectionUri = normalizeHttpUri(collectionUriValue);
       const itemUri = normalizeHttpUri(itemUriValue);
       if (!collectionUri || !itemUri) return;
       // Inbox, outbox, likes, ... can never have a followers owner: skip the per-item owner query.
       if (!isPossibleFollowersCollectionUri(collectionUri)) return;
+
+      if (this.rebuilds.has(collectionUri)) {
+        this.queueMutation(collectionUri, { operation, itemUri });
+        return;
+      }
+
+      // Stay completely dormant for collections whose exact FEP index has never
+      // been requested in this process. The first v2 query will rebuild from the
+      // authoritative collection, so unsupported/non-FEP peers create no steady
+      // mutation overhead here.
+      if (!this.readyCollections.has(collectionUri)) return;
 
       let owner;
       try {
@@ -498,15 +584,12 @@ module.exports = {
       }
       if (!owner) return;
 
-      if (this.rebuilds.has(collectionUri)) {
-        this.queueMutation(collectionUri, { operation, itemUri });
-        return;
-      }
       try {
         await this.applyMutation(ctx, operation, collectionUri, itemUri);
       } catch (error) {
         this.dirtyCollections.add(collectionUri);
-        this.logger.warn('[FollowerDomainIndex] projection mutation failed; collection marked dirty', {
+        this.readyCollections.delete(collectionUri);
+        this.logger.warn('[FollowerServerBaseIndex] projection mutation failed; collection marked dirty', {
           collectionUri,
           operation,
           error: error instanceof Error ? error.message : String(error)
@@ -514,14 +597,20 @@ module.exports = {
       }
     },
 
-    async applyMutation(ctx, operation, collectionUri, followerUri) {
+    async applyMutation(
+      this: FollowerServerBaseIndexServiceThis,
+      ctx: Caller,
+      operation: string,
+      collectionUri: string,
+      followerUri: string
+    ) {
       const entryUri = this.entryUri(collectionUri, followerUri);
       if (operation === 'remove') {
         await this.triUpdate(ctx, `DELETE WHERE { <${entryUri}> ?p ?o . }`);
         return;
       }
-      const domain = domainForFollower(followerUri);
-      if (!domain) return;
+      const serverBaseUri = serverBaseUriForFollower(followerUri);
+      if (!serverBaseUri) return;
       await this.triUpdate(
         ctx,
         `
@@ -530,7 +619,7 @@ module.exports = {
           INSERT {
             <${entryUri}> a ${ENTRY_TYPE} ;
               apods:collectionUri ${sparqlLiteral(collectionUri)} ;
-              apods:domain ${sparqlLiteral(domain)} ;
+              apods:serverBaseUri ${sparqlLiteral(serverBaseUri)} ;
               apods:followerUri ${sparqlLiteral(followerUri)} .
           }
           WHERE { OPTIONAL { <${entryUri}> ?p ?o . } }
@@ -538,7 +627,7 @@ module.exports = {
       );
     },
 
-    async deleteEntries(ctx, entries) {
+    async deleteEntries(this: FollowerServerBaseIndexServiceThis, ctx: Caller, entries: string[]) {
       if (!entries.length) return;
       for (const batch of chunkSparqlIris(entries)) {
         const values = batch.map(entry => `<${entry}>`).join(' ');
@@ -556,3 +645,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default ActivityPubFollowerServerBaseIndexService;

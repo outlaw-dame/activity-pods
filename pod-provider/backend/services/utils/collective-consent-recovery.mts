@@ -2,14 +2,9 @@
 // MUST NOT be exposed as an HTTP or Moleculer action. Administrators must first
 // stop *all* Pod provider writers and keep the G1 release fuse closed.
 import crypto from 'node:crypto';
-import { createRequire } from 'node:module';
+import { CollectiveConsentFenceService } from '../collective-consent-fence.service.mts';
 
-// collective-consent-fence.service is still CommonJS. require() reads its exports however they are written; a named
-// ESM import would depend on Node spotting them in its `module.exports.x = ...` assignments.
-const require = createRequire(import.meta.url);
-const { consentSubject } = require('../collective-consent-fence.service.js') as {
-  consentSubject: (principal: unknown, app: unknown) => string;
-};
+const { consentSubject } = CollectiveConsentFenceService;
 
 const NS = 'http://activitypods.org/ns/core#';
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;

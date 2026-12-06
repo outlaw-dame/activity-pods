@@ -1,5 +1,3 @@
-'use strict';
-
 /**
  * MLS Key Package Service
  *
@@ -22,9 +20,71 @@
  *   mls.keys.delete    ({ actorUri, keyPackageId }) → void
  */
 
-const crypto = require('crypto');
-const { getDatasetFromUri } = require('@semapps/ldp');
-const { retryWithBackoff } = require('../utils/backoff.mts');
+import crypto from 'crypto';
+import { getDatasetFromUri } from '@semapps/ldp';
+import { retryWithBackoff } from '../utils/backoff.mts';
+
+/** The parts of ts-mls the methods and actions use. */
+interface TsMls {
+  getCiphersuiteFromName: (name: string) => unknown;
+  getCiphersuiteImpl: (description: unknown) => Promise<unknown>;
+  generateKeyPackage: (
+    credential: { credentialType: string; identity: Uint8Array },
+    capabilities: unknown,
+    lifetime: unknown,
+    extensions: unknown[],
+    cs: unknown
+  ) => Promise<{
+    publicPackage: unknown;
+    privatePackage: { initPrivateKey: Uint8Array; hpkePrivateKey: Uint8Array; signaturePrivateKey: Uint8Array };
+  }>;
+  defaultCapabilities: () => unknown;
+  defaultLifetime: unknown;
+  encodeMlsMessage: (message: Record<string, unknown>) => Uint8Array;
+}
+/** An error, as isRetryable reads it. */
+interface RetryableError {
+  code?: unknown;
+  name?: string;
+  message?: string;
+}
+/** A row of a SPARQL SELECT answer. */
+type SparqlRow = Record<string, unknown> | null | undefined;
+/** The parameters of the actions. */
+interface MlsKeysParams {
+  actorUri: string;
+  keyPackageId: string;
+  cipherSuite?: unknown;
+  publicBytes?: unknown;
+  minCount?: unknown;
+  ttlDays?: unknown;
+}
+/** The parts of a Moleculer Context the actions and the methods use. */
+interface MlsKeysContext {
+  params: MlsKeysParams;
+  call: <T = unknown>(action: string, params: object) => Promise<T>;
+}
+/** The parts of the service the lifecycle handlers, the methods and the actions use. */
+interface MlsKeysServiceThis {
+  settings: { minPoolSize: number; ttlDays: number };
+  broker: { call: (action: string, params: object) => Promise<unknown> };
+  logger: {
+    debug: (message: string, detail: Record<string, unknown>) => void;
+    info: (message: string, detail?: Record<string, unknown>) => void;
+    warn: (message: string, detail: Record<string, unknown>) => void;
+  };
+  _mlsModule: Promise<TsMls> | null;
+  _csImpl: Promise<unknown> | null;
+  _sweepIntervalId: NodeJS.Timeout | null;
+  _sweepTimeoutId: NodeJS.Timeout | null;
+  getMlsModule: () => Promise<TsMls>;
+  getCsImpl: () => Promise<unknown>;
+  triQuery: (ctx: MlsKeysContext, query: string, dataset: string | undefined) => Promise<unknown>;
+  triUpdate: (ctx: MlsKeysContext, query: string, dataset: string | undefined) => Promise<unknown>;
+  requireActorUri: (actorUri: unknown) => void;
+  requireKeyPackageId: (keyPackageId: unknown) => void;
+  runSweep: () => Promise<void>;
+}
 
 const MLS_NS = 'https://purl.archive.org/socialweb/mls#';
 const DCTERMS_NS = 'http://purl.org/dc/terms/';
@@ -33,27 +93,27 @@ const DEFAULT_CIPHERSUITE = 'MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519';
 // UUID v4 — only accepted format for externally supplied keyPackageId
 const UUID_V4_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
-function isRetryable(err) {
-  const code = Number(err?.code);
-  if (err?.name === 'TimeoutError') return true;
+function isRetryable(err: unknown) {
+  const code = Number((err as RetryableError)?.code);
+  if ((err as RetryableError)?.name === 'TimeoutError') return true;
   if (Number.isFinite(code) && (code === 408 || code === 425 || code === 429 || code >= 500)) return true;
-  return /timeout|temporar|unavailable|econn|socket/i.test(String(err?.message || ''));
+  return /timeout|temporar|unavailable|econn|socket/i.test(String((err as RetryableError)?.message || ''));
 }
 
 // JSON.stringify handles all SPARQL-unsafe characters: backslash, quote, control chars
-function sparqlStr(value) {
+function sparqlStr(value: unknown) {
   return JSON.stringify(String(value));
 }
 
-function keyPackageGraph(actorUri) {
+function keyPackageGraph(actorUri: string) {
   return `${actorUri.replace(/\/$/, '')}/mls-key-packages`;
 }
 
-function keyPackageNodeUri(actorUri, id) {
+function keyPackageNodeUri(actorUri: string, id: string) {
   return `${actorUri.replace(/\/$/, '')}/mls-key-packages/${id}`;
 }
 
-function sweepQuery(cutoff) {
+function sweepQuery(cutoff: string) {
   return `
     PREFIX mls: <${MLS_NS}>
     PREFIX dcterms: <${DCTERMS_NS}>
@@ -71,10 +131,11 @@ function sweepQuery(cutoff) {
   `;
 }
 
-function readBinding(row, key) {
+function readBinding(row: SparqlRow, key: string) {
   const v = row?.[key];
   if (typeof v === 'string') return v;
-  if (v && typeof v === 'object' && typeof v.value === 'string') return v.value;
+  if (v && typeof v === 'object' && typeof (v as { value?: unknown }).value === 'string')
+    return (v as { value: string }).value;
   return null;
 }
 
@@ -85,7 +146,7 @@ const DEFAULT_TTL_DAYS = 28;
 const SWEEP_WARMUP_MS = 5 * 60 * 1000;
 const SWEEP_INTERVAL_MS = 24 * 60 * 60 * 1000;
 
-module.exports = {
+export const MlsKeysService = {
   name: 'mls.keys',
 
   dependencies: ['triplestore', 'auth.account', 'activitypub.actor'],
@@ -95,7 +156,7 @@ module.exports = {
     ttlDays: (n => (n > 0 ? n : DEFAULT_TTL_DAYS))(Number(process.env.MLS_KEYPACKAGE_TTL_DAYS))
   },
 
-  created() {
+  created(this: MlsKeysServiceThis) {
     // Module-level cache: ESM dynamic import is expensive; reuse across calls
     this._mlsModule = null;
     this._csImpl = null;
@@ -103,7 +164,7 @@ module.exports = {
     this._sweepTimeoutId = null;
   },
 
-  async started() {
+  async started(this: MlsKeysServiceThis) {
     try {
       await this.getCsImpl();
       this.logger.info('[mls.keys] ts-mls ciphersuite impl loaded');
@@ -121,7 +182,7 @@ module.exports = {
     }, SWEEP_WARMUP_MS);
   },
 
-  async stopped() {
+  async stopped(this: MlsKeysServiceThis) {
     if (this._sweepTimeoutId) {
       clearTimeout(this._sweepTimeoutId);
       this._sweepTimeoutId = null;
@@ -133,15 +194,15 @@ module.exports = {
   },
 
   methods: {
-    getMlsModule() {
+    getMlsModule(this: MlsKeysServiceThis) {
       // Store the promise itself so concurrent callers share a single import().
       if (!this._mlsModule) {
-        this._mlsModule = import('ts-mls');
+        this._mlsModule = import('ts-mls') as unknown as Promise<TsMls>;
       }
       return this._mlsModule;
     },
 
-    getCsImpl() {
+    getCsImpl(this: MlsKeysServiceThis) {
       // Store the promise itself to prevent concurrent callers from racing.
       if (!this._csImpl) {
         this._csImpl = this.getMlsModule().then(({ getCiphersuiteFromName, getCiphersuiteImpl }) => {
@@ -152,7 +213,7 @@ module.exports = {
       return this._csImpl;
     },
 
-    async triQuery(ctx, query, dataset) {
+    async triQuery(ctx: MlsKeysContext, query: string, dataset: string | undefined) {
       return retryWithBackoff(() => ctx.call('triplestore.query', { query, dataset, webId: 'system' }), {
         maxRetries: 3,
         baseDelayMs: 60,
@@ -161,7 +222,7 @@ module.exports = {
       });
     },
 
-    async triUpdate(ctx, query, dataset) {
+    async triUpdate(ctx: MlsKeysContext, query: string, dataset: string | undefined) {
       return retryWithBackoff(() => ctx.call('triplestore.update', { query, dataset, webId: 'system' }), {
         maxRetries: 3,
         baseDelayMs: 60,
@@ -170,7 +231,7 @@ module.exports = {
       });
     },
 
-    requireActorUri(actorUri) {
+    requireActorUri(actorUri: unknown) {
       if (!actorUri || typeof actorUri !== 'string') {
         throw new Error('actorUri is required');
       }
@@ -182,7 +243,7 @@ module.exports = {
       }
     },
 
-    requireKeyPackageId(keyPackageId) {
+    requireKeyPackageId(keyPackageId: unknown) {
       if (!keyPackageId || typeof keyPackageId !== 'string') {
         throw new Error('keyPackageId is required');
       }
@@ -191,7 +252,7 @@ module.exports = {
       }
     },
 
-    async runSweep() {
+    async runSweep(this: MlsKeysServiceThis) {
       try {
         const ttlDays = this.settings.ttlDays || DEFAULT_TTL_DAYS;
         const cutoff = new Date(Date.now() - ttlDays * 24 * 60 * 60 * 1000).toISOString();
@@ -219,7 +280,7 @@ module.exports = {
      * Stores public + private key material in the actor's named graph.
      * Returns only public data.
      */
-    async generate(ctx) {
+    async generate(this: MlsKeysServiceThis, ctx: MlsKeysContext) {
       const { actorUri } = ctx.params;
       this.requireActorUri(actorUri);
 
@@ -279,7 +340,7 @@ module.exports = {
      * Store a client-submitted public KeyPackage (true E2EE: no server-side private key).
      * The actor generated this KeyPackage on their device; we store only the public bytes.
      */
-    async submit(ctx) {
+    async submit(this: MlsKeysServiceThis, ctx: MlsKeysContext) {
       const { actorUri, cipherSuite, publicBytes } = ctx.params;
       this.requireActorUri(actorUri);
 
@@ -334,7 +395,7 @@ module.exports = {
      * List all active public KeyPackages for the actor.
      * Never returns private key material.
      */
-    async list(ctx) {
+    async list(this: MlsKeysServiceThis, ctx: MlsKeysContext) {
       const { actorUri } = ctx.params;
       this.requireActorUri(actorUri);
 
@@ -362,7 +423,7 @@ module.exports = {
       );
 
       return (Array.isArray(rows) ? rows : [])
-        .map(row => ({
+        .map((row: SparqlRow) => ({
           id: readBinding(row, 'id'),
           cipherSuite: readBinding(row, 'cipherSuite'),
           publicBytes: readBinding(row, 'publicBytes'),
@@ -375,7 +436,7 @@ module.exports = {
      * Retrieve private key material for a specific KeyPackage.
      * Only callable from within the service mesh — no public API exposure.
      */
-    async getPrivate(ctx) {
+    async getPrivate(this: MlsKeysServiceThis, ctx: MlsKeysContext) {
       const { actorUri, keyPackageId } = ctx.params;
       this.requireActorUri(actorUri);
       this.requireKeyPackageId(keyPackageId);
@@ -402,7 +463,7 @@ module.exports = {
       );
 
       if (!Array.isArray(rows) || rows.length === 0) return null;
-      const row = rows[0];
+      const row = rows[0] as SparqlRow;
       return {
         initPrivateKey: readBinding(row, 'initPrivateKey'),
         hpkePrivateKey: readBinding(row, 'hpkePrivateKey'),
@@ -414,7 +475,7 @@ module.exports = {
      * Ensure an actor's active KeyPackage pool is at least minCount deep.
      * Generates as many packages as needed to reach the threshold in parallel.
      */
-    async replenish(ctx) {
+    async replenish(this: MlsKeysServiceThis, ctx: MlsKeysContext) {
       const { actorUri } = ctx.params;
       this.requireActorUri(actorUri);
       const minCount =
@@ -466,7 +527,7 @@ module.exports = {
      * Hard-delete all KeyPackages older than ttlDays across every actor.
      * Runs on a daily schedule; also callable on demand.
      */
-    async sweepExpired(ctx) {
+    async sweepExpired(this: MlsKeysServiceThis, ctx: MlsKeysContext) {
       const ttlDays =
         typeof ctx.params?.ttlDays === 'number' ? ctx.params.ttlDays : this.settings.ttlDays || DEFAULT_TTL_DAYS;
       const cutoff = new Date(Date.now() - ttlDays * 24 * 60 * 60 * 1000).toISOString();
@@ -485,7 +546,7 @@ module.exports = {
      * Record is retained for audit; package will not appear in the public collection.
      * Triggers async pool replenishment so the actor's pool stays healthy.
      */
-    async consume(ctx) {
+    async consume(this: MlsKeysServiceThis, ctx: MlsKeysContext) {
       const { actorUri, keyPackageId } = ctx.params;
       this.requireActorUri(actorUri);
       this.requireKeyPackageId(keyPackageId);
@@ -514,7 +575,7 @@ module.exports = {
           actorUri,
           minCount: this.settings.minPoolSize || DEFAULT_MIN_POOL_SIZE
         })
-        .catch(err => {
+        .catch((err: unknown) => {
           this.logger.warn('[mls.keys] replenishment after consume failed', {
             actorUri,
             error: err instanceof Error ? err.message : String(err)
@@ -525,7 +586,7 @@ module.exports = {
     /**
      * Hard-delete a KeyPackage and all its triples from the named graph.
      */
-    async delete(ctx) {
+    async delete(this: MlsKeysServiceThis, ctx: MlsKeysContext) {
       const { actorUri, keyPackageId } = ctx.params;
       this.requireActorUri(actorUri);
       this.requireKeyPackageId(keyPackageId);
@@ -549,3 +610,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default MlsKeysService;

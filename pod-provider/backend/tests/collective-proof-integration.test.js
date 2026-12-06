@@ -8,7 +8,7 @@
  */
 const { generateKeyPair, exportJWK, SignJWT } = require('jose');
 const jwkService = require('../services/core/jwk');
-const groupApi = require('../services/collective-reservations-api.service');
+const { CollectiveReservationsApiService: groupApi } = require('../services/collective-reservations-api.service.mts');
 const { assertLiveCollectiveConsent } = require('../services/utils/collective-access-policy.mts');
 
 const ISSUER = 'https://provider.example';

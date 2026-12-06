@@ -84,8 +84,11 @@ public class ActionDatasets extends ActionContainerItem {
     @Override protected void execDeleteItem(HttpAction action) { deny(); }
 
     @Override protected JsonValue execGetItem(HttpAction action) {
-        try { NativeClaimGate.assertProvisioner(action.getRequest()); }
-        catch (IOException ex) { deny(); return null; }
+        try {
+            NativeClaimGate.assertProvisioner(action.getRequest());
+            NativeClaimGate.assertStorageScope(action.getRequest());
+            NativeClaimGate.tagResponse(action.getResponse());
+        } catch (IOException ex) { deny(); return null; }
         String item = getItemDatasetName(action);
         if (item == null || action.getRequest().getQueryString() != null ||
             !action.getRequest().getRequestURI().matches("/\\$/datasets/claimtest-[a-z0-9]{8,24}") ||
@@ -106,6 +109,7 @@ public class ActionDatasets extends ActionContainerItem {
         NativeClaimGate.Prepared prepared;
         try { prepared = NativeClaimGate.instance().admit(action.getRequest()); }
         catch (IOException ex) { deny(); return null; }
+        NativeClaimGate.tagResponse(action.getResponse());
         var intent = prepared.intent();
         String name = intent.dataset();
         String datasetPath = "/" + name;

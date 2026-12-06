@@ -9,7 +9,7 @@ import path from 'node:path';
 import {execFileSync} from 'node:child_process';
 import {setTimeout as sleep} from 'node:timers/promises';
 import transportLoader from '../utils/paper-hosted-helper-transport.js';
-import {makeHostedFusekiRequest} from '../candidates/atproto-signed-repo-proof/hosted-fuseki-provisioning.mjs';
+import {makeHostedFusekiRequest,makeHostedDatasetProvisioner} from '../candidates/atproto-signed-repo-proof/hosted-fuseki-provisioning.mjs';
 import {signScopedDatasetClaim} from '../candidates/atproto-signed-repo-proof/dataset-claim-codec.mjs';
 import {encodeNativeDatasetClaim} from '../candidates/atproto-signed-repo-proof/dataset-native-claim-wire.mjs';
 const native=process.env.PAPER_NATIVE_GATE_PROOF==='confirmed';
@@ -46,9 +46,11 @@ function nativeWire(ds,{issuedAtMs=Date.now()-1000,nonce,signer=issuer.privateKe
     dataset:ds,ownerWebid:providerOrigin+'/'+ds,reservationId,nonce:nonce??reservationId,
     issuedAtMs,expiresAtMs:issuedAtMs+120000};
   const ticket=signScopedDatasetClaim(claim,signer,providerOrigin,issuedAtMs);
-  return encodeNativeDatasetClaim({ticket,issuerPublicKey:crypto.createPublicKey(signer),
+  const wire=encodeNativeDatasetClaim({ticket,issuerPublicKey:crypto.createPublicKey(signer),
     providerOrigin,issuerKeySha256:sha(crypto.createPublicKey(signer).export({type:'spki',format:'der'})),
     template,templateSha256:sha(template),now:issuedAtMs});
+  return {...wire,ticket,headers:{...wire.headers,'x-paper-storage-service':service,
+    'x-paper-storage-generation':generation}};
 }
 const docker=(...args)=>execFileSync('docker',args,{encoding:'utf8',timeout:30000,stdio:['ignore','pipe','pipe']}).trim();
 const remove=()=>{try{docker('rm','-f',name);}catch{/* disposable cleanup */}};
@@ -90,7 +92,8 @@ async function req(url,route,{credential,method='GET',type,body,principal,tlsOve
           return Error('Pinned peer mismatch');
       },...tlsOverrides,
       headers:{...(credential?{authorization:credential}:{}),...(type?{'content-type':type}:{}),
-        ...(principal?{'X-SemappsUser':principal}:{}),accept:'application/sparql-results+json, application/json',...extraHeaders}},res=>{
+        ...(principal?{'X-SemappsUser':principal}:{}),accept:'application/sparql-results+json, application/json',
+        ...(native?{'x-paper-storage-service':service,'x-paper-storage-generation':generation}:{}),...extraHeaders}},res=>{
       const parts=[];let size=0;
       res.on('data',chunk=>{size+=chunk.length;if(size>16384){request.destroy(Error('Oversized proof response'));return;}parts.push(chunk);});
       res.once('error',reject);
@@ -111,6 +114,7 @@ const nativeConfig=ds=>'/fuseki/configuration/'+ds+'.ttl';
 function assertAbsent(p){docker('exec',name,'sh','-ec','test ! -e "$1" && test ! -L "$1"','check',p);}
 async function nativeAcceptance(url,storage,assertClaimCurrent){
   const before=nativeJournal();
+  rejected(await req(url,'/$/datasets/'+dataset,{credential:a,extraHeaders:{'x-paper-storage-generation':crypto.randomUUID()}}));
   await assert.rejects(storage({dataset,assembler:template.replaceAll('{dataset}',dataset),assertClaimCurrent}));
   const wire=nativeWire(dataset);
   for(const opts of [
@@ -120,6 +124,8 @@ async function nativeAcceptance(url,storage,assertClaimCurrent){
     {extraHeaders:{...wire.headers,'x-paper-claim-signature':[wire.headers['x-paper-claim-signature'],wire.headers['x-paper-claim-signature']]}},
     {extraHeaders:{...wire.headers,'content-type':'application/x-www-form-urlencoded'}},
     {extraHeaders:{...wire.headers,'content-encoding':'gzip'}},
+    {extraHeaders:{...wire.headers,'x-paper-storage-service':crypto.randomUUID()}},
+    {extraHeaders:{...wire.headers,'x-paper-storage-generation':crypto.randomUUID()}},
     {body:wire.body+' ',extraHeaders:{...wire.headers,'content-length':String(Buffer.byteLength(wire.body)+1)}}
   ]) rejected(await postNative(url,wire,opts));
   rejected(await postNative(url,nativeWire(freshDataset(),{issuedAtMs:Date.now()-180000})));
@@ -159,7 +165,10 @@ function volumeCommand(script,...args){
     '--entrypoint','/bin/sh',image,'-ec',script,'proof',...args);
 }
 async function proveRestartRefusal(replacement){
-  const id=volumeCommand('for f in /fuseki/native-intent/registered-*; do test -f "$f"; basename "$f"; done');
+  const intent=JSON.parse(volumeCommand('cat "$1"','/fuseki/native-intent/dataset-'+dataset));
+  const payload=Buffer.from(intent[6],'base64url').toString('utf8');
+  const fields=JSON.parse(payload.slice(payload.indexOf('[')));
+  const id='registered-'+fields[5];
   assert.match(id,/^registered-[a-f0-9-]{36}$/u);
   const registered='/fuseki/native-intent/'+id;
   const config=nativeConfig(dataset),physical='/fuseki/databases/'+dataset;
@@ -234,22 +243,58 @@ try{
   // are synthetic fixture inputs; no replacement TLS or HTTP client.
   const address=docker('inspect','-f','{{(index .NetworkSettings.Networks "bridge").IPAddress}}',name);
   const config={authorization:{role:'dataset-admin',fuseki:'https://'+domain+':3443',
-    fusekiTls:{caSha256:crypto.createHash('sha256').update(new crypto.X509Certificate(ca).raw).digest('hex'),certSha256:pin}},
-    credentials:{fusekiAdminUsername:'hosted-provisioner',fusekiAdminPassword:admin},assertCurrent(){return true;}};
+    fusekiTls:{caSha256:crypto.createHash('sha256').update(new crypto.X509Certificate(ca).raw).digest('hex'),certSha256:pin},
+    ...(native?{origins:{provider:providerOrigin},expiresAt:Math.floor(Date.now()/1000)+300,
+      claimIssuerKeySha256:sha(spki),nativeStorage:{serviceId:service,generationId:generation,templateSha256:sha(template)}}:{})},
+    credentials:{fusekiAdminUsername:'hosted-provisioner',fusekiAdminPassword:admin,
+      ...(native?{claimIssuerPublicKey:issuer.publicKey}:{})},assertCurrent(){return true;}};
   const transport=transportLoader.loadHostedFusekiTransport(config,{PAPER_HELPER_TRANSPORT_FILE:file('ca.pem')});
   const lookup=async()=>[{address,family:4}];
-  const storage=makeHostedFusekiRequest({config,transport,lookup});
+  const storage=makeHostedFusekiRequest({config,transport,lookup,template});
   const assertClaimCurrent=async()=>true;
   assert.equal(await storage({dataset,assertClaimCurrent}),'not_found');
   let nativeTicket;
-  if(native) nativeTicket=await nativeAcceptance(url,storage,assertClaimCurrent);
+  if(native) {
+    nativeTicket=await nativeAcceptance(url,storage,assertClaimCurrent);
+    // Reuse actual transport and orchestrator with synthetic SQL seam here.
+    // Separate PG18 workflow qualifies the real SQL authority.
+    const ds=freshDataset(),w=nativeWire(ds);
+    let consumed=false, posts=0, current=true;
+    const authority={async consume(){if(consumed)return 'reconcile_required';consumed=true;return 'admitted';},
+      async assertClaimCurrent(){return current&&consumed;}};
+    const open=()=>makeHostedDatasetProvisioner({config,authority,template,closeAuthority:async()=>{},
+      request:async input=>{if(input.assembler!==undefined)posts++;return storage(input);}});
+    const first=open(),second=open();
+    const results=await Promise.all([first.provision(w.ticket),second.provision(w.ticket)]);
+    assert(results.every(r=>r.outcome==='reconcile_required'));
+    assert.equal(posts,1);
+    assert.deepEqual(await open().provision(w.ticket),{outcome:'reconcile_required',observation:'present_active'});
+    current=false;await assert.rejects(open().provision(w.ticket));assert.equal(posts,1);
+    await first.close();await second.close();
+    console.log('NATIVE_TRANSPORT_ORCHESTRATION actualJena=true signedWire=true syntheticSql=true oneDispatch=true replayReadOnly=true');
+  }
   else {
+    // A legacy server may ignore unknown request headers. Require positive
+    // native protocol response identity before a V5 orchestrator can POST.
+    const nativeConfig={...config,authorization:{...config.authorization,origins:{provider:providerOrigin},
+      expiresAt:Math.floor(Date.now()/1000)+300,claimIssuerKeySha256:sha(spki),
+      nativeStorage:{serviceId:service,generationId:generation,templateSha256:sha(template)}},
+      credentials:{...config.credentials,claimIssuerPublicKey:issuer.publicKey}};
+    const attempted=makeHostedFusekiRequest({config:nativeConfig,transport,lookup,template});
+    let posts=0;
+    const candidate=makeHostedDatasetProvisioner({config:nativeConfig,template,
+      authority:{async consume(){return 'admitted';},async assertClaimCurrent(){return true;}},
+      closeAuthority:async()=>{},request:async input=>{if(input.assembler!==undefined)posts++;return attempted(input);}});
+    await assert.rejects(candidate.provision(nativeWire(dataset).ticket));
+    assert.equal(posts,0);
+    assert.equal(await storage({dataset,assertClaimCurrent}),'not_found');
+    await candidate.close();
     assert.equal(await storage({dataset,assembler:template.replaceAll('{dataset}',dataset),assertClaimCurrent}),'acknowledged');
     assert.equal(await storage({dataset,assertClaimCurrent}),'present_active');
   }
   const wrong={...config,authorization:{...config.authorization,fusekiTls:{...config.authorization.fusekiTls,certSha256:'0'.repeat(64)}}};
   const wrongTransport=transportLoader.loadHostedFusekiTransport(wrong,{PAPER_HELPER_TRANSPORT_FILE:file('ca.pem')});
-  await assert.rejects(makeHostedFusekiRequest({config:wrong,transport:wrongTransport,lookup})({dataset,assertClaimCurrent}));
+  await assert.rejects(makeHostedFusekiRequest({config:wrong,transport:wrongTransport,lookup,template})({dataset,assertClaimCurrent}));
   const write=await req(url,'/'+dataset+'/update',{credential:d,method:'POST',type:'application/sparql-update',
     principal:'system',body:'INSERT DATA { '+marker+' }'});
   assert([200,204].includes(write.status));

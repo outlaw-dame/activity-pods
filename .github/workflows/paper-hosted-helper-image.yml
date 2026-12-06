@@ -12,6 +12,7 @@ on:
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-*.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/account-reservation-*.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-claim-codec.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-native-claim-wire.mjs'
       - 'pod-provider/backend/utils/paper-*.js'
       - 'pod-provider/backend/services/utils/atproto-account-coordinator-client.js'
       - 'pod-provider/backend/services/utils/atproto-dataset-admin-delegation.js'

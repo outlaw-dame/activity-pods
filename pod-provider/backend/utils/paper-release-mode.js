@@ -250,9 +250,11 @@ function verifyHostedHelperAuthorization(text, expectedRole, {
         (env.PAPER_HOSTED_PEER_CHANNEL_FILE !== undefined && ['issuer','dataset-reconciler'].includes(expectedRole))) refuse();
     const payload = verifySignedPayload(text, trustedKeys);
     const network = payload.v === 2;
-    const storage = payload.v === 3;
+    const native = payload.v === 5;
+    const storage = payload.v === 3 || native;
     const recovery = payload.v === 4;
-    const extraKeys = network ? ['transport'] : storage ? ['fusekiTls'] : recovery ? ['reconciliation'] : [];
+    const extraKeys = network ? ['transport'] : native ? ['fusekiTls','nativeStorage'] :
+      storage ? ['fusekiTls'] : recovery ? ['reconciliation'] : [];
     if ((!network && !storage && !recovery && payload.v !== 1) ||
         recovery !== (expectedRole === 'dataset-reconciler') ||
         !exactKeys(payload, [...HELPER_PAYLOAD_KEYS, ...extraKeys]) ||
@@ -271,6 +273,14 @@ function verifyHostedHelperAuthorization(text, expectedRole, {
         !/^[a-f0-9]{64}$/.test(payload.claimIssuerKeySha256)) refuse();
     if (network) verifyHelperTransport(payload);
     if (storage) verifyFusekiTransport(payload);
+    if (native) {
+      const n = payload.nativeStorage;
+      const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
+      if (!exactKeys(n,['serviceId','generationId','templateSha256']) ||
+          ![n.serviceId,n.generationId].every(id => typeof id === 'string' && uuid.test(id)) ||
+          n.serviceId === n.generationId || [n.serviceId,n.generationId].includes(payload.railwayServiceId) ||
+          !digestHex(n.templateSha256) || Math.floor(now()/1000) < payload.notBefore) refuse();
+    }
     if (recovery) {
       const scope = payload.reconciliation;
       if (payload.expiresAt - payload.notBefore > 900 || Math.floor(now()/1000) < payload.notBefore ||
@@ -281,6 +291,7 @@ function verifyHostedHelperAuthorization(text, expectedRole, {
       mode: payload.mode, role: payload.role,
       ...(network ? { transport: Object.freeze({ ...payload.transport }) } : {}),
       ...(storage ? { fusekiTls: Object.freeze({ ...payload.fusekiTls }) } : {}),
+      ...(native ? { nativeStorage: Object.freeze({ ...payload.nativeStorage }) } : {}),
       ...(recovery ? { reconciliation: Object.freeze({ ...payload.reconciliation }) } : {}),
       railwayProjectId: payload.railwayProjectId, railwayEnvironmentId: payload.railwayEnvironmentId,
       railwayServiceId: payload.railwayServiceId, privateDomain: payload.privateDomain,

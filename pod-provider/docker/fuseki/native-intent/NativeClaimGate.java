@@ -124,6 +124,15 @@ public final class NativeClaimGate {
                 !"hosted-provisioner".equals(subject.getPrincipal())) throw refused();
         } catch (Exception ex) { throw refused(); }
     }
+    public static void tagResponse(javax.servlet.http.HttpServletResponse res) {
+        res.setHeader("X-Paper-Native-Protocol","1");
+        res.setHeader("X-Paper-Storage-Service",System.getenv("PAPER_NATIVE_STORAGE_SERVICE_ID"));
+        res.setHeader("X-Paper-Storage-Generation",System.getenv("PAPER_FUSEKI_GENERATION_ID"));
+    }
+    public static void assertStorageScope(HttpServletRequest req) throws IOException {
+        if (!env("PAPER_NATIVE_STORAGE_SERVICE_ID").equals(single(req,"X-Paper-Storage-Service",true)) ||
+            !env("PAPER_FUSEKI_GENERATION_ID").equals(single(req,"X-Paper-Storage-Generation",true))) throw refused();
+    }
     public static void assertLive(NativeCreationIntent.Intent intent) throws IOException {
         if (System.currentTimeMillis() >= intent.expiresAtMs()) throw refused();
     }
@@ -140,6 +149,7 @@ public final class NativeClaimGate {
         if (!length.matches("[1-9][0-9]{0,4}")) throw refused();
         int n = Integer.parseInt(length);
         if (n > MAX_BODY || req.getContentLengthLong() != n) throw refused();
+        assertStorageScope(req);
         String payload = single(req,"X-Paper-Claim-Payload",true);
         String signature = single(req,"X-Paper-Claim-Signature",true);
         if (payload.length() > 2731 || signature.length() != 86) throw refused();

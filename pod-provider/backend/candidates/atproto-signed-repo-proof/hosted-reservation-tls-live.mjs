@@ -21,6 +21,7 @@ import { verifyScopedDatasetClaim,verifyScopedDatasetClaimMaterial } from './dat
 import { issueBoundDatasetClaim } from './account-reservation-issuer.mjs';
 import { proveHostedIssuerNetwork } from './hosted-issuer-network-proof.mjs';
 import { proveHostedFusekiRecovery } from './hosted-fuseki-recovery-proof.mjs';
+import {proveHostedNativeSql} from './hosted-native-sql-proof.mjs';
 import {proveHostedArchiveReconciliation} from './hosted-archive-reconciliation-proof.mjs';
 import {proveHostedProviderChannel} from './hosted-provider-peer-proof.mjs';
 import {
@@ -725,6 +726,27 @@ try {
         transportWithdrawalDenied:true,providerCoordinatorMutualTls:true,alternateProviderDenied:true,
         peerWithdrawalDenied:true,productionReleased:false}));
     }});
+  if(savedEnv.PAPER_HOSTED_NATIVE_SQL_FIXTURE==='confirmed'){
+    // Preserve every existing legacy and expired-claim test above. Use a
+    // separate fresh reservation only after explicitly raising fixture quota.
+    await root.query('UPDATE '+SCHEMA+'.hosted_reservation_scopes SET daily_limit=7');
+    await configFor('coordinator');
+    const cell=await open(openHostedPrecompletionAuthority);
+    const native={...input,username:'claimtest-'+crypto.randomBytes(5).toString('hex'),
+      idempotencyKey:crypto.randomUUID(),requestFingerprint:digest('native SQL dispatch'),dailyLimit:7};
+    const reserved=await cell.reserve(native);assert.equal(reserved.outcome,'reserved');
+    const nativeFence={appClientId:APP,idempotencyKey:native.idempotencyKey,
+      reservationId:reserved.reservationId,fenceToken:reserved.fenceToken};
+    assert.equal(await cell.startSideEffects(nativeFence),true);
+    assert.equal(await cell.claimSignup({...native,reservationId:reserved.reservationId}),true);
+    await cell.close();
+    await configFor('issuer');
+    const signer=await open(openHostedDatasetClaimIssuer);
+    const request=requestFor({fence:nativeFence,dataset:native.username});
+    const nativeTicket=verify(request,await signer.handleRequest(request));
+    await signer.close();
+    await proveHostedNativeSql({savedEnv,directory,operator,configFor,ticket:nativeTicket,publicKey:claim.publicKey,root});
+  }
   console.log('HOSTED_RESERVATION_TLS_PROOF ' + JSON.stringify({
     realPg18: true, verifiedTls: true, wrongHostnameDenied: true,
     exactRolePrivileges: true, scopeWithdrawalDenied: true, crossOwnerDenied: true,

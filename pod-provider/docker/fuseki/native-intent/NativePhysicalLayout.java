@@ -73,6 +73,8 @@ final class NativePhysicalLayout {
                 !root.getFileName().toString().matches("claimtest-[a-z0-9]{8,24}(Acl|Mirror)?")) throw refused();
             String prefix=root.getFileName().toString()+"/";
             var rootId=identity(root,true);
+            sameBoundary(identity(root.getParent(),true),rootId);
+            sameBoundary(identity(Path.of("/fuseki/native-intent"),true),rootId);
             if(!Files.getOwner(root,LinkOption.NOFOLLOW_LINKS).equals(
                 Files.getOwner(Path.of("/fuseki/native-intent"),LinkOption.NOFOLLOW_LINKS)))throw refused();
             entries.put(prefix,line(rootId));
@@ -100,6 +102,9 @@ final class NativePhysicalLayout {
                     String name=p.getFileName().toString();
                     if(!name.matches("[A-Za-z0-9_-]{1,64}\\.[A-Za-z0-9]{1,8}")||!seen.add(name))throw refused();
                     var id=identity(p,false);sameBoundary(rootId,id);
+                    // B+tree state and initialized root index blocks cannot
+                    // be empty. Mutable journal/node-data files can be.
+                    if (REQUIRED.contains(name) && (name.endsWith(".bpt") || name.endsWith(".idn") || name.endsWith(".dat")) && Files.size(p)==0) throw refused();
                     if(sync)force(p,id);
                     entries.put(prefix+"Data-0001/"+name,line(id));
                 }

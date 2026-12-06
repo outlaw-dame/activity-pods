@@ -8,5 +8,6 @@ RUN chmod 0555 /opt/paper/hosted-native-gate-inspect.sh
 RUN test -f /opt/paper/native-classes/org/apache/jena/fuseki/mgt/ActionDatasets.class && \
     test -f /opt/paper/native-classes/org/activitypods/paper/storage/NativeClaimGate.class && \
     test -f /opt/paper/native-classes/org/activitypods/paper/storage/NativePhysicalLayout.class && \
+    test -f /opt/paper/native-classes/org/activitypods/paper/storage/NativeSnapshotCapture.class && \
     test ! -f /opt/paper/native-classes/org/activitypods/paper/storage/NativeCreationIntentProof.class && \
     chmod -R a-w /opt/paper/native-classes

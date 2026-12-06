@@ -68,3 +68,23 @@ provider lineage or distinguish a byte-identical clone. No authorized
 transition, restart, current generation high-water or completion is
 issued by this change. Existing signed authorization and current SQL
 pending-permit checks remain mandatory.
+
+## Whole-volume checkpoint qualification
+
+The separate whole-device SHA-256 rehearsal runs on the same disposable
+3 GiB source loop, after orderly unmount and kernel read-only protection.
+It verifies the exact backing path, sole loop attachment, size, block
+read-only state and absence of a mount for that device before and after
+each bounded streaming read. It must reject writable or mounted source
+states. Store the baseline digest only in owner-private runner scratch
+outside the inspected filesystem. After reattachment to a new device,
+require identical whole-device bytes before mounting it for the existing
+scoped verification. Unlike the scoped manifest this includes filesystem
+metadata and unallocated space; no raw bytes or hashes are uploaded.
+The 120s per-read timeout and 3 GiB size are disposable fixture limits,
+not a production capacity policy. Do not run full-volume scans in any
+serving or account request path. A successful test qualifies exact
+checkpoint measurement, not an independent immutable checkpoint or a
+proof against a privileged host or byte-identical clone. Do not use the
+local digest as a new generation admission token. Independent custody
+and exclusive writer ownership remain mandatory.

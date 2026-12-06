@@ -24,6 +24,7 @@ import { proveHostedFusekiRecovery } from './hosted-fuseki-recovery-proof.mjs';
 import {proveHostedNativeSql} from './hosted-native-sql-proof.mjs';
 import {proveHostedArchiveReconciliation} from './hosted-archive-reconciliation-proof.mjs';
 import {proveHostedLocalObservation} from './hosted-local-observation-proof.mjs';
+import {proveStorageTransition} from './hosted-storage-transition-proof.mjs';
 import {proveHostedProviderChannel} from './hosted-provider-peer-proof.mjs';
 import {
   openHostedPrecompletionAuthority, openHostedClaimLeaseAuthority,
@@ -511,6 +512,7 @@ try {
   // A separate SQL reader observes only an explicitly approved, expired
   // pending claim. It cannot replay provisioning or mark an account complete.
   await root.query(await fs.readFile(new URL('./pg-hosted-dataset-reconciliation.sql',import.meta.url),'utf8'));
+  await proveStorageTransition({root,provider:PROVIDER});
   await root.query('INSERT INTO '+SCHEMA+'.hosted_reservation_scopes VALUES($1,$2,$3,4) ON CONFLICT DO NOTHING',[ISSUER,PROVIDER,APP]);
   await root.query('UPDATE '+SCHEMA+'.hosted_reservation_scopes SET daily_limit=4');
   const recoveryLogin='paper_dataset_reconcile_login', recoveryPassword=mac();

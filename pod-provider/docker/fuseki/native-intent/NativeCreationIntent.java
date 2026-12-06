@@ -137,6 +137,50 @@ public final class NativeCreationIntent {
         checkRoot();
     }
 
+    private byte[] claimPayload(Claim c) {
+        // All interpolated strings are restricted ASCII without JSON
+        // escape characters. The fixed order matches dataset-claim-codec.
+        String json = "[1,\"" + origin + "/provider\",\"urn:activitypods:dataset-admin:v1\",\""
+            + c.dataset() + "\",\"" + c.ownerWebid() + "\",\"" + c.reservationId() + "\",\""
+            + c.nonce() + "\"," + c.issuedAtMs() + "," + c.expiresAtMs() + "]";
+        byte[] jsonBytes = utf8(json);
+        return ByteBuffer.allocate(DOMAIN.length + jsonBytes.length).put(DOMAIN).put(jsonBytes).array();
+    }
+    private static String quoted(String value) throws IOException {
+        if (value.length() < 2 || value.charAt(0) != '"' || value.charAt(value.length()-1) != '"')
+            throw refused();
+        return value.substring(1,value.length()-1);
+    }
+
+    /**
+     * Canonical transport boundary for a future fixed storage-only endpoint.
+     * Accept only the exact Node codec's signed bytes, not independently
+     * parsed JSON fields, a mutable object, or an arbitrary assembler.
+     * Transport authentication, duplicate header rejection, SQL permit and
+     * Jena endpoint registration remain outside this nonactivated primitive.
+     */
+    public Intent admitCanonical(String payloadBase64url, String signature, byte[] assembler) throws IOException {
+        try {
+            if (payloadBase64url == null || payloadBase64url.length() > 2731
+                || !payloadBase64url.matches("[A-Za-z0-9_-]+")) throw refused();
+            byte[] payload = Base64.getUrlDecoder().decode(payloadBase64url);
+            if (payload.length <= DOMAIN.length || payload.length > 2048
+                || !Base64.getUrlEncoder().withoutPadding().encodeToString(payload).equals(payloadBase64url)
+                || !Arrays.equals(DOMAIN, Arrays.copyOf(payload, DOMAIN.length))) throw refused();
+            byte[] jsonBytes = Arrays.copyOfRange(payload, DOMAIN.length, payload.length);
+            String json = new String(jsonBytes, StandardCharsets.UTF_8);
+            if (!Arrays.equals(utf8(json), jsonBytes) || !json.startsWith("[") || !json.endsWith("]"))
+                throw refused();
+            String[] f = json.substring(1, json.length()-1).split(",",-1);
+            if (f.length != 9 || !f[0].equals("1") || !quoted(f[1]).equals(origin + "/provider")
+                || !quoted(f[2]).equals("urn:activitypods:dataset-admin:v1")) throw refused();
+            Claim claim = new Claim(quoted(f[3]),quoted(f[4]),quoted(f[5]),quoted(f[6]),
+                Long.parseLong(f[7]),Long.parseLong(f[8]),signature);
+            if (!Arrays.equals(payload, claimPayload(claim))) throw refused();
+            return admit(claim,assembler);
+        } catch (Exception ex) { throw refused(); }
+    }
+
     /**
      * Verify the exact existing Node issuer codec, then exclusively reserve
      * the reservation and dataset names, in that order. Success is returned
@@ -144,20 +188,14 @@ public final class NativeCreationIntent {
      * may obtain another success, including after a partial failure.
      * The generation marker is a mount guard, NOT independent lineage proof.
      */
-    public Intent admit(Claim c, byte[] suppliedAssembler) throws IOException {
+    Intent admit(Claim c, byte[] suppliedAssembler) throws IOException {
         try {
             if (c == null || !match(DATASET, c.dataset()) || !match(UUID, c.reservationId())
                 || !c.reservationId().equals(c.nonce()) || !(origin + "/" + c.dataset()).equals(c.ownerWebid())
                 || c.signature() == null || !c.signature().matches("[A-Za-z0-9_-]{86}")
                 || suppliedAssembler == null || suppliedAssembler.length > 16384) throw refused();
             checkTime(c);
-            // All interpolated strings are restricted ASCII without JSON
-            // escape characters. The fixed order matches dataset-claim-codec.
-            String json = "[1,\"" + origin + "/provider\",\"urn:activitypods:dataset-admin:v1\",\""
-                + c.dataset() + "\",\"" + c.ownerWebid() + "\",\"" + c.reservationId() + "\",\""
-                + c.nonce() + "\"," + c.issuedAtMs() + "," + c.expiresAtMs() + "]";
-            byte[] jsonBytes = utf8(json);
-            byte[] payload = ByteBuffer.allocate(DOMAIN.length + jsonBytes.length).put(DOMAIN).put(jsonBytes).array();
+            byte[] payload = claimPayload(c);
             byte[] sig = Base64.getUrlDecoder().decode(c.signature());
             if (sig.length != 64 || !Base64.getUrlEncoder().withoutPadding().encodeToString(sig).equals(c.signature()))
                 throw refused();

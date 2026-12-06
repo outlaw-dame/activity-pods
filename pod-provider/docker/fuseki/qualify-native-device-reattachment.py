@@ -199,7 +199,8 @@ def main():
         print("Native relocation assessment refused", file=sys.stderr)
         if os.environ.get("PAPER_REATTACH_DISPOSABLE_DIAGNOSTICS") == "confirmed":
             _, error, tb = sys.exc_info()
-            while tb.tb_next and tb.tb_next.tb_frame.f_code.co_filename == __file__:
+            while (tb.tb_next and tb.tb_next.tb_frame.f_code.co_filename == __file__
+                   and tb.tb_next.tb_frame.f_code.co_name != "require"):
                 tb = tb.tb_next
             # Only exception class and source line; no path, record or key.
             print(f"REATTACH_DIAGNOSTIC {type(error).__name__} line={tb.tb_lineno}", file=sys.stderr)

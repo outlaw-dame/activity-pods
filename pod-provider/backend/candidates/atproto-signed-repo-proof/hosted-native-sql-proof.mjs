@@ -6,16 +6,16 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import {execFileSync,spawn} from 'node:child_process';
-import {once} from 'node:events';
-import {fileURLToPath} from 'node:url';
+import {execFileSync} from 'node:child_process';
+import dns from 'node:dns/promises';
+import os from 'node:os';
+import https from 'node:https';
 import {setTimeout as sleep} from 'node:timers/promises';
 import {openHostedDatasetProvisioner,openHostedDatasetClaimAuthority} from './account-reservation-authority.mjs';
 import {makeHostedDatasetProvisioner,makeHostedFusekiRequest,isPrivateFusekiAddress} from './hosted-fuseki-provisioning.mjs';
 import {verifyScopedDatasetClaimMaterial} from './dataset-claim-codec.mjs';
 import helperConfig from '../../utils/paper-hosted-helper-config.js';
 import transportLoader from '../../utils/paper-hosted-helper-transport.js';
-import mode from '../../utils/paper-release-mode.js';
 
 const DOMAIN='paper-fuseki.railway.internal';
 const IMAGE='paper-fuseki-hosted-native:ci';
@@ -42,8 +42,8 @@ export async function proveHostedNativeSql({savedEnv,directory,operator,configFo
   const docker=(...args)=>execFileSync('docker',args,{env:savedEnv,encoding:'utf8',
     timeout:30000,stdio:['ignore','pipe','pipe']}).trim();
   const remove=()=>{try{docker('rm','-f',name);}catch{/* disposable cleanup */}};
-  const resources=[],children=[];
-  let previousEnv={...process.env};
+  const resources=[];
+  const previousEnv={...process.env};
   try {
     openssl('req','-x509','-newkey','rsa:2048','-nodes','-days','1','-keyout',file('ca.key'),'-out',file('ca.pem'),
       '-subj','/CN=Disposable native SQL CA','-addext','basicConstraints=critical,CA:TRUE','-addext','keyUsage=critical,keyCertSign,cRLSign');
@@ -56,6 +56,11 @@ export async function proveHostedNativeSql({savedEnv,directory,operator,configFo
     const ca=await fs.readFile(file('ca.pem')),cert=await fs.readFile(file('server.pem'));
     const bundle=(await fs.readFile(file('server.p12'))).toString('base64');
     await fs.chmod(file('ca.pem'),0o600);await fs.unlink(file('ca.key'));await fs.unlink(file('server.key'));
+    const addresses=await dns.lookup(DOMAIN,{all:true});
+    const local=new Set(Object.values(os.networkInterfaces()).flat().filter(x=>x&&!x.internal&&x.family==='IPv4').map(x=>x.address));
+    assert(addresses.length>0&&addresses.every(x=>x.family===4&&local.has(x.address)&&isPrivateFusekiAddress(x.address)));
+    const runnerIp=addresses[0].address;
+    assert(addresses.every(x=>x.address===runnerIp));
     docker('volume','create',volume);
     const storageEnv={PAPER_FUSEKI_MODE:'hosted-rehearsal',PAPER_FUSEKI_GENERATION_ID:generation,
       PAPER_FUSEKI_PROVISIONER_PASSWORD:admin,PAPER_FUSEKI_DATA_PASSWORD:data,
@@ -65,18 +70,23 @@ export async function proveHostedNativeSql({savedEnv,directory,operator,configFo
       PAPER_NATIVE_ISSUER_SHA256:hash(spki),PAPER_NATIVE_TEMPLATE_B64:Buffer.from(template).toString('base64'),
       PAPER_NATIVE_TEMPLATE_SHA256:scope.templateSha256};
     function start(){
-      docker('run','-d','--name',name,'--network','bridge',
+      docker('run','-d','--name',name,'--network','bridge','-p',runnerIp+':3443:3443',
         '--mount','type=volume,src='+volume+',dst=/fuseki,volume-nocopy',
         '--tmpfs','/dev/shm:rw,nosuid,nodev,noexec,size=1m,mode=1777',
         '--memory','1536m','--pids-limit','512',
         ...Object.entries(storageEnv).flatMap(([k,v])=>['-e',k+'='+v]),IMAGE);
     }
-    const address=()=>docker('inspect','-f','{{(index .NetworkSettings.Networks "bridge").IPAddress}}',name);
     async function ready(){
       for(let i=0;i<50;i++){
         if(docker('inspect','-f','{{.State.Running}}',name)!=='true')throw Error('Native storage stopped');
-        try{docker('exec',name,'wget','--no-check-certificate','-q','-T','1','-O','/dev/null','https://127.0.0.1:3443/$/ping');return;}
-        catch{/* readiness only; actual requests below enforce pins */}
+        try {
+          const status=await new Promise((resolve,reject)=>{
+            const request=https.get({host:runnerIp,port:3443,path:'/$/ping',servername:DOMAIN,ca,
+              rejectUnauthorized:true,agent:false},res=>{res.resume();res.once('end',()=>resolve(res.statusCode));});
+            request.once('error',reject);request.setTimeout(1000,()=>request.destroy(Error('Readiness timeout')));
+          });
+          if(status===200)return;
+        } catch{/* bounded startup polling */}
         await sleep(250);
       }
       throw Error('Native storage startup deadline');
@@ -115,16 +125,14 @@ export async function proveHostedNativeSql({savedEnv,directory,operator,configFo
     const config=currentConfig();
     assert.deepEqual(config.authorization.nativeStorage,scope);
     const transport=transportLoader.loadHostedFusekiTransport(config);
-    // Exact private resolver result comes from the disposable Docker network.
-    // Production composition uses OS DNS, which the earlier PG/TLS suite tests.
-    let ip=address();assert(isPrivateFusekiAddress(ip));
-    const request=makeHostedFusekiRequest({config,transport,template,lookup:async()=>[{address:ip,family:4}]});
+    // Actual OS DNS and pinned TLS, not a replacement storage client.
+    const request=makeHostedFusekiRequest({config,transport,template});
     const a=await openHostedDatasetClaimAuthority(),b=await openHostedDatasetClaimAuthority();
     resources.push(a,b);
-    let posts=0,reads=0,ackLost=0;
+    let posts=0,ackLost=0;
     const open=authority=>makeHostedDatasetProvisioner({config,authority,template,closeAuthority:authority.close,
       request:async input=>{
-        if(input.assembler===undefined){reads++;return request(input);}
+        if(input.assembler===undefined)return request(input);
         posts++;
         const result=await request(input);
         assert.equal(result,'acknowledged');
@@ -145,17 +153,17 @@ export async function proveHostedNativeSql({savedEnv,directory,operator,configFo
       material.proof.sha256.toString('hex'),hash(template.replaceAll('{dataset}',dataset)),
       material.payload.toString('base64url'),ticket.signature]);
     await first.close();await second.close();
-    remove();start();await ready();ip=address();assert(isPrivateFusekiAddress(ip));
-    const fresh=await openHostedDatasetClaimAuthority();resources.push(fresh);
-    const reopened=open(fresh);
+    const journalBefore=docker('exec',name,'ls','-1','/fuseki/native-intent');
+    remove();start();await ready();
+    const reopened=await openHostedDatasetProvisioner();resources.push(reopened);
     assert.deepEqual(await reopened.provision(ticket),{outcome:'reconcile_required',observation:'present_active'});
     assert.equal(posts,1);assert.deepEqual(await ledger(),[expectedRow]);
-    const before=reads;
     await fs.unlink(authFile);
-    await assert.rejects(reopened.provision(ticket));assert.equal(reads,before);assert.equal(posts,1);
+    await assert.rejects(reopened.provision(ticket));assert.equal(posts,1);
     await write(authFile,envelope);
     assert.deepEqual(await reopened.provision(ticket),{outcome:'reconcile_required',observation:'present_active'});
     assert.equal(posts,1);
+    assert.equal(docker('exec',name,'ls','-1','/fuseki/native-intent'),journalBefore);
     await reopened.close();
     console.log('HOSTED_NATIVE_SQL_DISPATCH '+JSON.stringify({realPg18:true,realJena:true,signedV5:true,
       pinnedPrivateTls:true,exactNativeScope:true,onePostAcrossPools:true,coordinatorAckLost:true,

@@ -311,6 +311,15 @@ async function proveAuthorizedCapture(intent,fields){
     assert.throws(()=>readback(false));
     assert.throws(()=>readback(true,source));
     assert.throws(()=>readback(true,[],false));
+    const holder='paper-readback-lock-'+tag;
+    try{
+      docker('run','-d','--name',holder,'--network','none',...mount(dest,'/snapshot',false),
+        '--entrypoint','/bin/sh',image,'-ec','exec 8</snapshot; flock -n 8; echo held; exec sleep 120');
+      let held=false;
+      for(let i=0;i<20;i++){if(docker('logs',holder)==='held'){held=true;break;}await sleep(100);}
+      assert(held);
+      assert.throws(()=>readback());
+    }finally{try{docker('rm','-f',holder);}catch{/* fixture cleanup */}}
     const forged=JSON.parse(capture);forged.capture[9]='0'.repeat(64);
     put(input,'capture.json',JSON.stringify(forged));assert.throws(()=>readback());put(input,'capture.json',capture);
     const component=snapshot+'/databases/'+dataset+'/Data-0001/SPO.dat';
@@ -349,7 +358,7 @@ async function proveAuthorizedCapture(intent,fields){
       assert.equal(verified.canonicalCompletionAuthorized,false);
       assert.equal(verified.independentCustodyCertified,false);
     }finally{releaseMode._resetForTests();}
-    console.log('SIGNED_NATIVE_READBACK actualJena=true actualExpiredTicket=true sourceMountDenied=true writableDestinationDenied=true tamperedCaptureDenied=true tamperedSnapshotDenied=true exactAcquisitionSignature=true existingVerifierAccepted=true independentCustody=false');
+    console.log('SIGNED_NATIVE_READBACK actualJena=true actualExpiredTicket=true sourceMountDenied=true writableDestinationDenied=true tamperedCaptureDenied=true tamperedSnapshotDenied=true activeDestinationWriterDenied=true exactAcquisitionSignature=true existingVerifierAccepted=true independentCustody=false');
     console.log('AUTHORIZED_NATIVE_SNAPSHOT actualJena=true actualExpiredTicket=true defaultTrustRefused=true wrongMountRefused=true wrongKeyRefused=true overlappingPrivateMountsRefused=true writableSourceRefused=true noPreAdmissionSideEffects=true signedGrantBeforeCopy=true readbackPassed=true replayRefused=true providerIdentityVerified=false');
   }finally{for(const v of [dest,input,keys])try{docker('volume','rm',v);}catch{/* disposable cleanup */}}
 }

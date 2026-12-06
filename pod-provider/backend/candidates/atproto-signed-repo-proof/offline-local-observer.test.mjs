@@ -1,0 +1,90 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import {spawnSync} from 'node:child_process';
+import mode from '../../utils/paper-release-mode.js';
+import {signScopedDatasetClaim,verifyScopedDatasetClaimMaterial} from './dataset-claim-codec.mjs';
+import {verifySignedLocalObservation} from './dataset-signed-local-observation.mjs';
+import {verifyOfflineScope,signOfflineLocalObservation} from './offline-local-observer.mjs';
+const sha=b=>crypto.createHash('sha256').update(b).digest('hex');
+const pin=k=>sha(k.export({type:'spki',format:'der'}));
+const operator=crypto.generateKeyPairSync('ed25519'),issuer=crypto.generateKeyPairSync('ed25519'),observer=crypto.generateKeyPairSync('ed25519');
+const trust=operator.publicKey.export({type:'spki',format:'der'}).toString('base64');
+mode._resetForTests({trustedKeys:[trust]});
+function fixture(){
+  const now=Date.now(),seconds=Math.floor(now/1000),provider='https://paper-provider.up.railway.app';
+  const reservationId=crypto.randomUUID(),dataset='claimtest-abcdefgh';
+  const claim={version:1,issuer:provider+'/provider',audience:'urn:activitypods:dataset-admin:v1',dataset,
+    ownerWebid:provider+'/'+dataset,reservationId,nonce:reservationId,issuedAtMs:now-6000,expiresAtMs:now-4000};
+  const ticket=signScopedDatasetClaim(claim,issuer.privateKey,provider,claim.issuedAtMs);
+  const m=verifyScopedDatasetClaimMaterial(ticket,issuer.publicKey,provider,claim.issuedAtMs);
+  const sign=value=>{const bytes=Buffer.from(JSON.stringify(value));return JSON.stringify({
+    payload:bytes.toString('base64url'),signature:crypto.sign(null,bytes,operator.privateKey).toString('base64url')});};
+  const base={v:4,mode:'hosted-staging-helper',role:'dataset-reconciler',railwayProjectId:crypto.randomUUID(),
+    railwayEnvironmentId:crypto.randomUUID(),railwayServiceId:crypto.randomUUID(),privateDomain:'reconcile.railway.internal',
+    origins:{provider,frontend:'https://paper-front.up.railway.app',callback:'https://paper-callback.up.railway.app',plc:'https://paper-plc.up.railway.app'},
+    postgres:{host:'postgres.railway.internal',database:'paper'},fuseki:'http://fuseki.railway.internal:3030',
+    postgresCaSha256:sha('ca'),claimIssuerKeySha256:pin(issuer.publicKey),notBefore:seconds-5,expiresAt:seconds+120,
+    reconciliation:{appScope:sha('app'),reservationId,ticketSha256:m.proof.sha256.toString('hex')}};
+  const baseText=sign(base),a={v:1,mode:'hosted-dataset-local-observation',reconcilerBaseSha256:sha(baseText),
+    reservationId,ticketSha256:base.reconciliation.ticketSha256,storageServiceId:crypto.randomUUID(),
+    storageGenerationId:crypto.randomUUID(),snapshotId:crypto.randomUUID(),challenge:crypto.randomBytes(32).toString('hex'),
+    assemblerSha256:sha('assembler'),observerKeySha256:pin(observer.publicKey),notBefore:seconds-4,expiresAt:seconds+90};
+  const registration=Buffer.from(JSON.stringify([1,'paper.dataset.local-registration.v1',a.storageServiceId,
+    a.storageGenerationId,dataset,reservationId,a.ticketSha256,a.assemblerSha256,sha('config'),sha('layout')]));
+  const event=Buffer.from(JSON.stringify([1,'paper.dataset.local-creation-event.v1',provider,dataset,reservationId,
+    a.ticketSha256,a.assemblerSha256,a.storageServiceId,a.storageGenerationId,crypto.randomUUID(),now-5999,sha(registration)]));
+  const seal=Buffer.from(JSON.stringify([1,'paper.dataset.local-event-seal.v1',sha(event),now-5998]));
+  const inspectorLine='PAPER_LOCAL_EVENT '+[event,seal,registration].map(b=>b.toString('base64')).join(' ');
+  return {baseText,observationText:sign(a),payload:m.payload,signature:m.signature,inspectorLine,
+    issuerPublicKey:issuer.publicKey,observerPrivateKey:observer.privateKey,ticket,a,sign};
+}
+test('offline signer accepts only original expired ticket and exact operator scope',()=>{
+  const f=fixture(),raw=signOfflineLocalObservation(f),authorization=verifyOfflineScope(f.baseText,f.observationText);
+  const result=verifySignedLocalObservation({raw,ticket:f.ticket,issuerPublicKey:issuer.publicKey,
+    observerPublicKey:observer.publicKey,authorization});
+  assert.equal(result.independentCustodyCertified,false);assert.equal(result.canonicalCompletionAuthorized,false);
+  for(const change of [{observerPrivateKey:issuer.privateKey},{issuerPublicKey:observer.publicKey},
+    {signature:Buffer.alloc(64)},{inspectorLine:f.inspectorLine+' '},{inspectorLine:'PAPER_LOCAL_EVENT x x x'},
+    {observationText:f.sign({...f.a,observerKeySha256:pin(operator.publicKey)})},
+    {observationText:f.sign({...f.a,storageGenerationId:crypto.randomUUID()})},
+    {observationText:f.sign({...f.a,expiresAt:Math.floor(Date.now()/1000)})}])
+    assert.throws(()=>signOfflineLocalObservation({...f,...change}),{code:'OFFLINE_LOCAL_OBSERVATION_REFUSED'});
+  const changed=verifyOfflineScope(f.baseText,f.sign({...f.a,expiresAt:f.a.expiresAt-1}));
+  assert.throws(()=>verifySignedLocalObservation({raw,ticket:f.ticket,issuerPublicKey:issuer.publicKey,
+    observerPublicKey:observer.publicKey,authorization:changed}));
+});
+test('actual one-shot process refuses unsafe files, secret env and wrong keys',{skip:process.getuid()===0},()=>{
+  const f=fixture(),root=fs.mkdtempSync(path.join(os.tmpdir(),'paper-offline-'));
+  const input=path.join(root,'input'),keys=path.join(root,'keys');fs.mkdirSync(input,{mode:0o700});fs.mkdirSync(keys,{mode:0o700});
+  const put=(dir,name,value)=>fs.writeFileSync(path.join(dir,name),value,{mode:0o600});
+  const key=observer.privateKey.export({type:'pkcs8',format:'pem'});
+  put(input,'base.json',f.baseText);put(input,'observation.json',f.observationText);
+  put(input,'ticket.payload',f.payload);put(input,'ticket.signature',f.signature);
+  put(input,'inspector.txt',f.inspectorLine+'\n');put(input,'issuer.pem',issuer.publicKey.export({type:'spki',format:'pem'}));
+  put(keys,'observer.pem',key);
+  const modeUrl=new URL('../../utils/paper-release-mode.js',import.meta.url).href;
+  const runtimeUrl=new URL('./offline-local-observer-once.mjs',import.meta.url).href;
+  // Only the disposable test process injects ephemeral operator trust.
+  const source='import mode from '+JSON.stringify(modeUrl)+';mode._resetForTests({trustedKeys:[process.argv[1]]});'+
+    'process.argv=[process.execPath,'+JSON.stringify(runtimeUrl)+',...process.argv.slice(2)];process.execArgv=[];await import('+JSON.stringify(runtimeUrl)+');';
+  const run=(env={},dirs=[input,keys])=>spawnSync(process.execPath,['--input-type=module','-e',source,trust,...dirs],
+    {env:{NODE_ENV:'production',...env},encoding:'utf8',timeout:10000,maxBuffer:25000});
+  const denied=r=>{assert.equal(r.status,1,r.stderr);assert.equal(r.stdout,'');assert.equal(r.stderr,'Offline local observation refused\n');};
+  try{
+    const r=run();assert.equal(r.status,0,r.stderr);
+    const authorization=verifyOfflineScope(f.baseText,f.observationText);
+    assert.equal(verifySignedLocalObservation({raw:Buffer.from(r.stdout.trimEnd()),ticket:f.ticket,
+      issuerPublicKey:issuer.publicKey,observerPublicKey:observer.publicKey,authorization}).canonicalCompletionAuthorized,false);
+    denied(run({PGPASSWORD:'forbidden'}));denied(run({},[input,input]));
+    const keyPath=path.join(keys,'observer.pem');fs.chmodSync(keyPath,0o644);denied(run());fs.chmodSync(keyPath,0o600);
+    const alias=path.join(keys,'alias');fs.linkSync(keyPath,alias);denied(run());fs.unlinkSync(alias);
+    fs.renameSync(keyPath,alias);fs.symlinkSync(alias,keyPath);denied(run());fs.unlinkSync(keyPath);fs.renameSync(alias,keyPath);
+    put(keys,'observer.pem',issuer.privateKey.export({type:'pkcs8',format:'pem'}));denied(run());put(keys,'observer.pem',key);
+    put(input,'inspector.txt',f.inspectorLine+'\n\n');denied(run());put(input,'inspector.txt',f.inspectorLine+'\n');
+    fs.unlinkSync(path.join(input,'observation.json'));denied(run());
+  }finally{fs.rmSync(root,{recursive:true,force:true});}
+});

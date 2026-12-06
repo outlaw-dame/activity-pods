@@ -33,3 +33,32 @@ external high-water CAS and immutable evidence, exclusive old writer
 fencing, qualified new-generation admission and preservation of original
 native events and layout. The existing strict native gate is unchanged.
 Do not activate signup or apply this migration to a live database.
+
+## Independently pinned first-transition archive receipt
+
+The nonactivated storage transition verifier reuses the existing portable
+S3 exact-version compliance reader. A distinct Ed25519 witness signs the
+exact provider, service, previous generation and whole-volume checkpoint,
+candidate generation, operation and proposal digest, with pinned operator
+and witness key identities and historical observation time. The expected
+fields, receipt hash, exact object version and witness key must be obtained
+outside the inspected SQL database and archive, from independent custody.
+The archive key is fixed per provider and storage service for the first
+transition, not derived from a candidate or operation ID. A competing
+proposal cannot select a different object key within that namespace.
+The reader checks one current version, no delete marker, COMPLIANCE lock,
+retention, bounded body and exact signature and digest, then rechecks the
+current object version and bucket policy. The existing OAuth and dataset
+entrypoints cannot select this namespace. The real PG18 reservation test
+feeds its winning row into a disposable signature and synthetic S3 reader,
+including fork, changed-version, delete marker, governance, altered bytes
+and freshly signed substituted-field refusal. No cloud request or object
+write is made by the test.
+
+This is historical receipt verification only. A provider can return a
+coherent stale view, and an administrator can replace locally configured
+pins. Neither a signature nor retention on an individual object proves
+independent nonrewindable high-water. A separately administered pinned
+current-state authority, live custody qualification, provider attachment
+lineage and exclusive writer fence remain necessary. No production grants,
+transition activation, signup or new runtime dependency.

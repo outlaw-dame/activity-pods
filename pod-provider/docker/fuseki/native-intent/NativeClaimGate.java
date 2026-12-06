@@ -88,7 +88,7 @@ public final class NativeClaimGate {
                 syncDirectory(ROOT);
             } else if (!args[0].equals("existing")) throw refused();
             instance();
-        } catch (Exception ex) {
+        } catch (Exception | LinkageError ex) {
             System.err.println("Native gate bootstrap refused");
             System.exit(64);
         }

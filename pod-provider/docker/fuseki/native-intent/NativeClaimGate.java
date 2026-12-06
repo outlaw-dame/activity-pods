@@ -124,6 +124,11 @@ public final class NativeClaimGate {
                 !"hosted-provisioner".equals(subject.getPrincipal())) throw refused();
         } catch (Exception ex) { throw refused(); }
     }
+    public static void tagResponse(javax.servlet.http.HttpServletResponse res) {
+        res.setHeader("X-Paper-Native-Protocol","1");
+        res.setHeader("X-Paper-Storage-Service",System.getenv("PAPER_NATIVE_STORAGE_SERVICE_ID"));
+        res.setHeader("X-Paper-Storage-Generation",System.getenv("PAPER_FUSEKI_GENERATION_ID"));
+    }
     public static void assertStorageScope(HttpServletRequest req) throws IOException {
         if (!env("PAPER_NATIVE_STORAGE_SERVICE_ID").equals(single(req,"X-Paper-Storage-Service",true)) ||
             !env("PAPER_FUSEKI_GENERATION_ID").equals(single(req,"X-Paper-Storage-Generation",true))) throw refused();

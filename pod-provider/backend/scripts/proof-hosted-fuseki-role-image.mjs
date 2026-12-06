@@ -233,6 +233,74 @@ function proveSnapshotCapture(reservation,expectedIntent){
     console.log('NATIVE_SCOPED_SNAPSHOT actualJena=true stoppedSource=true scopedCopy=true separateDestination=true exactContentReadback=true replayRefused=true tamperRefused=true sameLengthTamperRefused=true rehashedWrongGenerationRefused=true missingFileRefused=true extraFileRefused=true sourceAliasRefused=true independentCustody=false physicalCommitProvenance=false');
   }finally{try{docker('volume','rm',dest);}catch{/* disposable cleanup */}}
 }
+async function proveAuthorizedCapture(intent,fields){
+  if(process.env.PAPER_AUTHORIZED_SNAPSHOT_PROOF!=='confirmed')return;
+  const image='paper-authorized-snapshot:ci',tag=crypto.randomBytes(6).toString('hex');
+  const dest='paper-authorized-dest-'+tag,input='paper-authorized-input-'+tag,keys='paper-authorized-keys-'+tag;
+  const snapshot=crypto.randomUUID(),operator=crypto.generateKeyPairSync('ed25519'),
+    observer=crypto.generateKeyPairSync('ed25519'),acquirer=crypto.generateKeyPairSync('ed25519');
+  const keyPin=k=>sha(k.export({type:'spki',format:'der'}));
+  const sign=p=>{const b=Buffer.from(JSON.stringify(p));return JSON.stringify({payload:b.toString('base64url'),
+    signature:crypto.sign(null,b,operator.privateKey).toString('base64url')});};
+  const sandbox=['run','--rm','--network','none','--read-only','--cap-drop','ALL',
+    '--security-opt','no-new-privileges','--tmpfs','/tmp:rw,nosuid,nodev,size=16m'];
+  const mount=(v,p,ro=true)=>['--mount','type=volume,src='+v+',dst='+p+','+(ro?'readonly,':'')+'volume-nocopy'];
+  const source=mount(volume,'/fuseki'),target=mount(dest,'/snapshot',false);
+  const change=(v,script,...args)=>docker('run','--rm','--network','none',...mount(v,'/private',false),
+    '--entrypoint','/bin/sh',image,'-ec',script,'fixture',...args);
+  const put=(v,n,b)=>change(v,'umask 077; chmod 700 /private; printf %s "$2" | base64 -d > "/private/$1"',''+n,Buffer.from(b).toString('base64'));
+  const runtime='/app/backend/candidates/atproto-signed-repo-proof/authorized-snapshot-execution.mjs';
+  const modePath='/app/backend/utils/paper-release-mode.js';
+  const trust=operator.publicKey.export({type:'spki',format:'der'}).toString('base64');
+  const run=(fixture=false,sourceArgs=source,keyArgs=mount(keys,'/keys'))=>docker(...sandbox,...sourceArgs,...target,...mount(input,'/input'),...keyArgs,
+    ...(fixture?['--entrypoint','/usr/bin/env',image,'-i','NODE_ENV=production','LD_LIBRARY_PATH=/opt/paper/node-lib','/usr/local/bin/node','--input-type=module','-e',
+      'import mode from '+JSON.stringify(modePath)+';mode._resetForTests({trustedKeys:[process.argv[1]]});process.execArgv=[];'+
+      'const {executeAuthorizedSnapshot}=await import('+JSON.stringify(runtime)+');console.log(JSON.stringify(executeAuthorizedSnapshot()));',trust]:[image]));
+  try{
+    for(const v of [dest,input,keys]){docker('volume','create',v);change(v,'chmod 700 /private');}
+    const identities=JSON.parse(docker(...sandbox,...source,...target,'--entrypoint','/usr/bin/env',image,'-i','LD_LIBRARY_PATH=/opt/paper/node-lib','/usr/local/bin/node',
+      '--input-type=module','-e','import {localMountIdentity as id} from '+JSON.stringify(runtime)+';console.log(JSON.stringify([id("/fuseki"),id("/snapshot")]))'));
+    // Wait for actual original ticket expiry. No injected clock.
+    const remaining=fields[8]-Date.now();assert(remaining<120000);
+    if(remaining>=0)await sleep(remaining+50);
+    const seconds=Math.floor(Date.now()/1000),r=fields[5];
+    const base={v:4,mode:'hosted-staging-helper',role:'dataset-reconciler',railwayProjectId:crypto.randomUUID(),
+      railwayEnvironmentId:crypto.randomUUID(),railwayServiceId:crypto.randomUUID(),privateDomain:'reconcile.railway.internal',
+      origins:{provider:providerOrigin,frontend:'https://paper-front.up.railway.app',callback:'https://paper-callback.up.railway.app',plc:'https://paper-plc.up.railway.app'},
+      postgres:{host:'postgres.railway.internal',database:'paper'},fuseki:'http://fuseki.railway.internal:3030',
+      postgresCaSha256:sha('ca'),claimIssuerKeySha256:keyPin(issuer.publicKey),notBefore:seconds-5,expiresAt:seconds+300,
+      reconciliation:{appScope:sha('app'),reservationId:r,ticketSha256:intent[4]}};
+    const baseText=sign(base),observation={v:1,mode:'hosted-dataset-local-observation',reconcilerBaseSha256:sha(baseText),
+      reservationId:r,ticketSha256:intent[4],storageServiceId:service,storageGenerationId:generation,snapshotId:snapshot,
+      challenge:crypto.randomBytes(32).toString('hex'),assemblerSha256:intent[5],observerKeySha256:keyPin(observer.publicKey),
+      notBefore:seconds-4,expiresAt:seconds+240};
+    const observationText=sign(observation),grant={v:1,mode:'hosted-dataset-snapshot-acquisition',
+      observationAuthorizationSha256:sha(observationText),sourceVolumeIdentitySha256:identities[0],
+      destinationIdentitySha256:identities[1],acquirerKeySha256:keyPin(acquirer.publicKey),notBefore:seconds-3,expiresAt:seconds+180};
+    const grantText=sign(grant);
+    for(const [n,b] of Object.entries({'base.json':baseText,'observation.json':observationText,'acquisition.json':grantText,
+      'ticket.payload':Buffer.from(intent[6],'base64url'),'ticket.signature':Buffer.from(intent[7],'base64url'),
+      'issuer.pem':issuer.publicKey.export({type:'spki',format:'pem'}),'template.ttl':template}))put(input,n,b);
+    const key=acquirer.privateKey.export({type:'pkcs8',format:'pem'});put(keys,'acquirer.pem',key);
+    assert.throws(()=>run()); // source-pinned trust must refuse disposable operator
+    put(input,'acquisition.json',sign({...grant,sourceVolumeIdentitySha256:sha('wrong mount')}));
+    assert.throws(()=>run(true));put(input,'acquisition.json',grantText);
+    put(keys,'acquirer.pem',observer.privateKey.export({type:'pkcs8',format:'pem'}));
+    assert.throws(()=>run(true));put(keys,'acquirer.pem',key);
+    assert.throws(()=>run(true,mount(volume,'/fuseki',false)));
+    assert.throws(()=>run(true,source,mount(input,'/keys')));
+    assert.throws(()=>run(true,source,mount(dest,'/keys')));
+    assert.equal(change(dest,'find /private -mindepth 1 -maxdepth 1 | wc -l'),'0');
+    const result=JSON.parse(run(true));
+    assert.equal(result.snapshotId,snapshot);assert.equal(result.acquisitionAuthorizationSha256,sha(grantText));
+    assert.equal(result.providerVolumeIdentityVerified,false);assert.equal(result.canonicalCompletionAuthorized,false);
+    assert.equal(docker(...sandbox,...mount(dest,'/snapshot'),'--entrypoint','/bin/sh',image,
+      '/opt/paper/hosted-native-snapshot-verify.sh',snapshot,result.manifestSha256),
+      'PAPER_SCOPED_SNAPSHOT_VERIFIED '+result.manifestSha256);
+    assert.throws(()=>run(true));
+    console.log('AUTHORIZED_NATIVE_SNAPSHOT actualJena=true actualExpiredTicket=true defaultTrustRefused=true wrongMountRefused=true wrongKeyRefused=true overlappingPrivateMountsRefused=true writableSourceRefused=true noPreAdmissionSideEffects=true signedGrantBeforeCopy=true readbackPassed=true replayRefused=true providerIdentityVerified=false');
+  }finally{for(const v of [dest,input,keys])try{docker('volume','rm',v);}catch{/* disposable cleanup */}}
+}
 async function proveRestartRefusal(replacement,nativeTicket){
   const intent=JSON.parse(volumeCommand('cat "$1"','/fuseki/native-intent/dataset-'+dataset));
   const payload=Buffer.from(intent[6],'base64url').toString('utf8');
@@ -244,6 +312,7 @@ async function proveRestartRefusal(replacement,nativeTicket){
   const config=nativeConfig(dataset),physical='/fuseki/databases/'+dataset;
   const slot='/fuseki/native-intent/dataset-'+dataset;
   proveSnapshotCapture(fields[5],intent);
+  await proveAuthorizedCapture(intent,fields);
   function refusedMissing(file){
     const saved=file+'.proof-hidden';
     volumeCommand('mv "$1" "$2"',file,saved);

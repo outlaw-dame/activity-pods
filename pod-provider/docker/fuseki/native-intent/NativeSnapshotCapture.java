@@ -39,7 +39,10 @@ final class NativeSnapshotCapture {
         if(!root.attrs().get("dev").equals(file.attrs().get("dev")) ||
            !root.attrs().get("uid").equals(file.attrs().get("uid")))throw refused();
     }
-    private static void deadline(long end)throws IOException{if(System.nanoTime()-end>=0)throw refused();}
+    private static void deadline(long end)throws IOException{
+        String expires=System.getenv("PAPER_NATIVE_ACQUISITION_EXPIRES_AT_MS");
+        if(System.nanoTime()-end>=0 || (expires!=null && System.currentTimeMillis()>=Long.parseLong(expires)))throw refused();
+    }
     private static MessageDigest digest()throws IOException{
         try{return MessageDigest.getInstance("SHA-256");}catch(Exception ex){throw refused();}
     }

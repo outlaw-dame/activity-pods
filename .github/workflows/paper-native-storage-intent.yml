@@ -6,6 +6,9 @@ on:
       - 'pod-provider/docker/fuseki/native-intent/**'
       - 'pod-provider/docker/fuseki/hosted-native-java17*'
       - 'pod-provider/docker/fuseki/hosted-native-gate*'
+      - 'pod-provider/docker/fuseki/hosted-authorized-snapshot*'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/authorized-snapshot-*.mjs'
+      - 'pod-provider/backend/utils/paper-release-mode.js'
       - 'pod-provider/docker/fuseki/build-hosted-native-gate.sh'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-fuseki-provisioning.mjs'
       - 'pod-provider/docker/fuseki/hosted-rehearsal-entrypoint.sh'
@@ -98,7 +101,15 @@ jobs:
         run: node pod-provider/backend/scripts/proof-hosted-fuseki-role-image.mjs
       - name: Compile native gate against exact candidate Jena distribution
         run: bash pod-provider/docker/fuseki/build-hosted-native-gate.sh overlay
+      - name: Build dedicated authorized acquisition candidate
+        run: |
+          set -euo pipefail
+          base='node@sha256:4e5e4d771c83a7427bf92fa7706b43a3bb0e0374ff2583319a4af2e46e05e694'
+          docker pull "$base"
+          printf 'Resolved acquisition Node base: %s\n' "$base"
+          docker build --build-arg NODE_IMAGE="$base" -f pod-provider/docker/fuseki/hosted-authorized-snapshot.dockerfile -t paper-authorized-snapshot:ci pod-provider
       - name: Actual signed native Jena creation and broad admin refusal
         env:
           PAPER_NATIVE_GATE_PROOF: confirmed
+          PAPER_AUTHORIZED_SNAPSHOT_PROOF: confirmed
         run: node pod-provider/backend/scripts/proof-hosted-fuseki-role-image.mjs

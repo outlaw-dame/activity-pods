@@ -81,3 +81,68 @@ The exact qualified Java 17 base is eclipse-temurin@sha256:2b4113ae80e31f103b284
 The restart guard re-verifies both exact durable intent slots against the original issuer signature and pinned assembler even when the claim has expired. It requires the published configuration to be the same private inode as the staged file, an exact local post-registration acknowledgement binding the ticket, assembler, generation and config digest, and all configured physical directories to exist and be nonempty. Startup refuses an ambiguous config instead of letting stock Jena reconstruct missing directories. Orphan physical paths without a published config are not adopted or removed. A newly built broad-admin launcher refuses a native journal volume. The old previously built image must also be operationally prohibited from accessing this volume.
 
 The local acknowledgement is not independent native commit evidence. The restart check does not establish completeness or durability of every TDB2 file, independence of the generation marker, power-loss/restore fencing, historical issuer-key rotation, or archive custody. A missing or partial acknowledgement causes startup refusal and requires restricted operator reconciliation. These are separate gates; signup remains CLOSED.
+
+## Initial TDB2 physical layout and restart inventory
+
+For the exact pinned disposable Jena image, source review of
+jena-db/jena-tdb2 DatabaseOps, StoreParamsConst, TDB2StorageBuilder,
+jena-dboe Names and BPlusTreeFactory at
+b7771659567e75cb6fcbc8666bad5250a78ac22e shows that an existing nonempty
+directory can still lead to new Data-0001 storage or missing index
+components being created. The native candidate now checks the expected
+initial generation and required B+tree, node, prefix, lock and journal
+files before publishing configuration. The bounded inventory binds local
+filesystem device/inode, owner and mode; checks all initial entries, refuses
+symlinks, cross-device changes, nonregular files, hard-linked components
+and unexpected generations; forces each file and its parent directories.
+The local private layout record is linked to the registration digest and
+rechecked read-only before startup. Registration stays offline until the
+local record is written. Reverse registration scan refuses a vanished
+published configuration. Streaming startup verification is proportional
+to registered services, with bounded per-service component inventory.
+
+This is a local initial-layout guard, not a hash of mutable data files,
+an independent storage observation, a proof that every mmap/cache write
+was flushed, or a certified physical commit timestamp. Local inode
+identity is meaningful only inside the qualified mount/filesystem; it
+cannot establish independent lineage or prevent privileged rollback.
+This initial-generation-only candidate deliberately refuses compaction,
+component replacement, unqualified relocation or old layoutless
+volumes. A maintenance and generation transition contract is required
+before operational use. No automatic repair/adoption and no issuance of
+a native creation receipt. The signed V5 response protocol detects an
+ordinary legacy endpoint before POST, but it relies on exclusive custody
+of the pinned native TLS identity; a legacy process reusing that identity
+between requests is not independently ruled out by headers alone.
+
+### Additional pre-release hardening
+
+Both current rehearsal launchers take a nonblocking exclusive advisory
+lock on the mounted directory before reading or writing generation state,
+including before a native journal exists. The lock must survive JVM exec;
+concurrent native startup against the same volume and fresh-volume
+contention across launcher modes are explicitly exercised in CI. Nested
+mountpoints below /fuseki are rejected even on the same backing device. This is a qualified Linux local filesystem
+lock, not distributed fencing or protection against older images or a
+privileged process ignoring the lock. Mount assignment and exclusion of
+legacy images remain operator requirements.
+
+Creation has a four-slot nonqueued admission bound and a five-second
+monotonic body-read budget checked between reads (a blocked read remains
+subject to Jetty idle timeout). The temporary RDF assembler model is
+closed. The service-local provisioner rejects accessor-based or extended
+ticket envelopes and uses the same immutable snapshot for proof, SQL and
+wire construction. No POST retry is introduced.
+
+Restart verifies exact hard-link counts (two for published/staged
+configuration, one for private journal records), stable file identity and
+metadata across reads, same-device physical directories, and nonempty
+required initialized B+tree files. A staged configuration or layout with
+no registration is now a startup refusal, even when both outward records
+are missing. This trades availability for fail-closed recovery; no
+automatic repair or deletion of incomplete state. In-place zero-length
+state truncation is detected, not arbitrary nonzero corruption or
+privileged rollback. The real fault tests restore the original records
+and contents before restarting. Independent physical commit, power-loss,
+maintenance/generation transition, custody and completion are not
+certified by this work.

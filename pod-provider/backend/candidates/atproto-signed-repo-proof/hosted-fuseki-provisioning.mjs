@@ -141,6 +141,23 @@ export function makeHostedFusekiRequest({ config, transport, lookup, template })
 
 // Pure orchestration seam for regression tests. Production callers receive
 // only provision(ticket) and close(), never the underlying storage client.
+function snapshotTicket(input) {
+  const copy = value => {
+    if (!value || Object.getPrototypeOf(value) !== Object.prototype) throw refused();
+    const fields = Object.getOwnPropertyDescriptors(value);
+    const result = {};
+    for (const key of Reflect.ownKeys(fields)) {
+      const field = fields[key];
+      if (typeof key !== 'string' || !field.enumerable || !Object.hasOwn(field,'value') ||
+          key === '__proto__' || key === 'constructor' || key === 'prototype') throw refused();
+      result[key] = field.value;
+    }
+    return result;
+  };
+  const envelope = copy(input);
+  envelope.claim = Object.freeze(copy(envelope.claim));
+  return Object.freeze(envelope);
+}
 export function makeHostedDatasetProvisioner({ config, authority, request, template, closeAuthority }) {
   if (typeof template !== 'string' || !template.includes('{dataset}') ||
       Buffer.byteLength(template) > MAX_BODY) throw refused();
@@ -162,10 +179,11 @@ export function makeHostedDatasetProvisioner({ config, authority, request, templ
       if (closed || active >= MAX_ACTIVE) throw refused();
       active++;
       try {
-        const proof = verify(input);
-        // Snapshot primitive, verified ticket fields before any await.
-        const ticket = Object.freeze({ claim:Object.freeze({...input.claim}),signature:input.signature });
-        verify(ticket);
+        // Use one immutable snapshot for verification, SQL, GET scope and
+        // signed native POST. Do not derive scope from a different read of
+        // a mutable envelope or a property accessor.
+        const ticket = snapshotTicket(input);
+        const proof = verify(ticket);
         const assertClaimCurrent = async () => {
           verify(ticket);
           if (await authority.assertClaimCurrent(ticket) !== true) throw refused();

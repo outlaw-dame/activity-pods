@@ -28,6 +28,7 @@ import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.HashSet;
 import java.util.Set;
+import java.util.concurrent.Semaphore;
 import org.activitypods.paper.storage.NativeClaimGate;
 import org.apache.jena.atlas.json.JsonBuilder;
 import org.apache.jena.atlas.json.JsonValue;
@@ -62,6 +63,7 @@ public class ActionDatasets extends ActionContainerItem {
     private static final Dataset SYSTEM = SystemState.getDataset();
     private static final Path DATABASES = Path.of("/fuseki/databases");
     private static final Path CONFIG = Path.of("/fuseki/configuration");
+    private static final Semaphore CREATION_SLOTS = new Semaphore(4);
 
     public ActionDatasets() {
         super();
@@ -106,6 +108,12 @@ public class ActionDatasets extends ActionContainerItem {
     }
 
     @Override protected JsonValue execPostContainer(HttpAction action) {
+        if (!CREATION_SLOTS.tryAcquire()) { ServletOps.error(503,"Native creation busy"); return null; }
+        try { return create(action); }
+        finally { CREATION_SLOTS.release(); }
+    }
+
+    private JsonValue create(HttpAction action) {
         NativeClaimGate.Prepared prepared;
         try { prepared = NativeClaimGate.instance().admit(action.getRequest()); }
         catch (IOException ex) { deny(); return null; }
@@ -113,7 +121,9 @@ public class ActionDatasets extends ActionContainerItem {
         var intent = prepared.intent();
         String name = intent.dataset();
         String datasetPath = "/" + name;
-        boolean committed = false;
+        boolean committed = false, activated = false;
+        DataAccessPoint published = null;
+        Model model = null;
         SYSTEM.begin(ReadWrite.WRITE);
         try {
             NativeClaimGate.assertLive(intent);
@@ -125,7 +135,7 @@ public class ActionDatasets extends ActionContainerItem {
             Path data = DATABASES.resolve(name), acl = DATABASES.resolve(name+"Acl"), mirror = DATABASES.resolve(name+"Mirror");
             absent(config); absent(data); absent(acl); absent(mirror);
 
-            Model model = ModelFactory.createDefaultModel();
+            model = ModelFactory.createDefaultModel();
             RDFDataMgr.read(model,new ByteArrayInputStream(prepared.assembler()),ActionLib.wholeRequestURL(action.getRequest()),Lang.TURTLE);
             var services = model.listStatements(null,FusekiVocab.pServiceName,(RDFNode)null).toList();
             if (services.size() != 1) throw new IOException("Wrong service scope");
@@ -159,15 +169,22 @@ public class ActionDatasets extends ActionContainerItem {
             // of full TDB2 durability and must not be treated as such.
             ByteArrayOutputStream serialized = new ByteArrayOutputStream();
             RDFDataMgr.write(serialized,model,Lang.TURTLE);
-            NativeClaimGate.publishConfiguration(intent,config,serialized.toByteArray());
+            byte[] configBytes=serialized.toByteArray();
+            NativeClaimGate.instance().markPhysicalLayout(intent,configBytes);
+            NativeClaimGate.publishConfiguration(intent,config,configBytes);
             dap.getDataService().setEndpointProcessors(action.getOperationRegistry());
             NativeClaimGate.assertLive(intent);
-            dap.getDataService().goActive();
+            // Keep the registered endpoint offline until the protected local
+            // layout and registration acknowledgement are both durable.
+            dap.getDataService().goOffline();
             action.getDataAccessPointRegistry().register(dap);
+            published=dap;
             SYSTEM.commit();
             committed = true;
             NativeClaimGate.instance().markRegistered(intent,config);
             NativeClaimGate.assertLive(intent);
+            dap.getDataService().goActive();
+            activated=true;
             action.getResponse().setContentType("text/plain");
             ServletOps.success(action);
         } catch (IOException ex) {
@@ -176,8 +193,12 @@ public class ActionDatasets extends ActionContainerItem {
             // is required even if no configuration was published.
             deny();
         } finally {
+            if (!activated && published!=null) published.getDataService().goOffline();
             try { if (!committed) SYSTEM.abort(); }
-            finally { SYSTEM.end(); }
+            finally {
+                try { SYSTEM.end(); }
+                finally { if (model!=null) model.close(); }
+            }
         }
         return null;
     }

@@ -32,7 +32,14 @@ printf '%s\n' "$generation" | grep -Eq '^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[8
 # The generation label is an operator-selected mount guard, NOT
 # independently observed generation identity or creation provenance.
 [ -d /fuseki ] && [ ! -L /fuseki ] || fail
-awk '$5=="/fuseki" {n++} END {exit n!=1}' /proc/self/mountinfo || fail
+# No nested mounts, including same-device bind mounts, may redirect a
+# database, journal or configuration subtree.
+awk '$5=="/fuseki" {n++} $5 ~ /^\/fuseki\// {bad=1} END {exit !(n==1 && !bad)}' /proc/self/mountinfo || fail
+# Both current launchers share the same advisory mount lock, even before
+# the native journal exists. Never proceed without this primitive.
+command -v flock >/dev/null 2>&1 || fail
+exec 9</fuseki
+flock -n 9 || fail
 awk '$5=="/dev/shm" {n++; for(i=1;i<=NF;i++) if($i=="-" && $(i+1)=="tmpfs") t++} END {exit !(n==1 && t==1)}' /proc/self/mountinfo || fail
 [ ! -L /dev/shm ] || fail
 umask 077

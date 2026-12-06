@@ -5,5 +5,6 @@ FROM paper-fuseki-hosted:ci
 COPY docker/fuseki/native-classes/ /opt/paper/native-classes/
 RUN test -f /opt/paper/native-classes/org/apache/jena/fuseki/mgt/ActionDatasets.class && \
     test -f /opt/paper/native-classes/org/activitypods/paper/storage/NativeClaimGate.class && \
+    test -f /opt/paper/native-classes/org/activitypods/paper/storage/NativePhysicalLayout.class && \
     test ! -f /opt/paper/native-classes/org/activitypods/paper/storage/NativeCreationIntentProof.class && \
     chmod -R a-w /opt/paper/native-classes

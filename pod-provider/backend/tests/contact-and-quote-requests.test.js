@@ -13,7 +13,7 @@ jest.mock('@semapps/ldp', () => ({
   ControlledContainerMixin: {}
 }));
 
-const contactRequests = require('../services/contacts/request');
+const { ContactRequestService: contactRequests } = require('../services/contacts/request.mts');
 const quoteAuthorization = require('../services/quote-authorization.service');
 const {
   QuoteAuthorizationStampsService: quoteAuthorizationStamps

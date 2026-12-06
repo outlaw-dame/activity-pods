@@ -121,7 +121,9 @@ describe('services use the resolved secret', () => {
     let streaming;
     jest.isolateModules(() => {
       oauth = require('../services/oauth/oauth-api.service');
-      streaming = require('../services/internal-streaming-principal-api.service');
+      ({
+        InternalStreamingPrincipalApiService: streaming
+      } = require('../services/internal-streaming-principal-api.service.mts'));
     });
     return { oauth, streaming };
   }

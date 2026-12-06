@@ -1,33 +1,60 @@
-const urlJoin = require('url-join');
-const { MIME_TYPES } = require('@semapps/mime-types');
-const { getDatasetFromUri, hasType, isURL } = require('@semapps/ldp');
+import urlJoin from 'url-join';
+import { MIME_TYPES } from '@semapps/mime-types';
+import { getDatasetFromUri, hasType, isURL } from '@semapps/ldp';
 
-module.exports = {
+/** The parameters the actions and the event handler read. */
+interface DataRegistrationsParams {
+  shapeTreeUri: string;
+  podOwner: string;
+  containerUri: string;
+  registeredClass: string;
+  options?: { shapeTreeUri?: string };
+  webId: string;
+}
+/** The parts of a Moleculer Context the actions and the event handler use. */
+interface DataRegistrationsContext {
+  params: DataRegistrationsParams;
+  call: <T = unknown>(action: string, params: Record<string, unknown>) => Promise<T>;
+}
+/** A SPARQL SELECT result row, as triplestore.query answers. */
+type SparqlRow = Record<string, { value: string } | undefined>;
+/** An ontology, as ontologies.get answers or as registerOntologyFromClass builds it. */
+type Ontology = Record<string, unknown>;
+/** The parts of the service the actions and the event handler use. */
+interface DataRegistrationsServiceThis {
+  broker: { cacher?: unknown };
+  actions: Record<
+    'getByShapeTree' | 'registerOntologyFromClass' | 'attachToContainer',
+    (params: Record<string, unknown>, opts?: { parentCtx: DataRegistrationsContext }) => Promise<unknown>
+  >;
+}
+
+export const DataRegistrationsService = {
   name: 'data-registrations',
   actions: {
     /**
      * Create a DataRegistration AND a LDP container in a given storage
      */
-    async generateFromShapeTree(ctx) {
+    async generateFromShapeTree(this: DataRegistrationsServiceThis, ctx: DataRegistrationsContext) {
       const { shapeTreeUri, podOwner } = ctx.params;
 
       const existingDataRegistration = await this.actions.getByShapeTree({ shapeTreeUri, podOwner });
       if (existingDataRegistration) return existingDataRegistration;
 
       // Get registered class from shapeTree
-      const shapeUri = await ctx.call('shape-trees.getShapeUri', { resourceUri: shapeTreeUri });
+      const shapeUri = await ctx.call<string | undefined>('shape-trees.getShapeUri', { resourceUri: shapeTreeUri });
       if (!shapeUri) throw new Error(`Could not find shape from shape tree ${shapeTreeUri}`);
-      const [registeredClass] = await ctx.call('shacl.getTypes', { resourceUri: shapeUri });
+      const [registeredClass] = await ctx.call<string[]>('shacl.getTypes', { resourceUri: shapeUri });
       if (!registeredClass) throw new Error(`Could not find class required by shape ${shapeUri}`);
 
       // Register ontology, otherwise the ldp.container.getPath action will fail
       await this.actions.registerOntologyFromClass({ registeredClass }, { parentCtx: ctx });
 
       // Generate a path for the new container
-      const containerPath = await ctx.call('ldp.container.getPath', { resourceType: registeredClass });
+      const containerPath = await ctx.call<string>('ldp.container.getPath', { resourceType: registeredClass });
 
       // Create the container and attach it to its parent(s)
-      const podUrl = await ctx.call('solid-storage.getUrl', { webId: podOwner });
+      const podUrl = await ctx.call<string>('solid-storage.getUrl', { webId: podOwner });
       const containerUri = urlJoin(podUrl, containerPath);
       await ctx.call('ldp.container.createAndAttach', { containerUri, webId: podOwner });
 
@@ -46,10 +73,10 @@ module.exports = {
     /**
      * Attach the DataRegistration predicates to an existing LDP container
      */
-    async attachToContainer(ctx) {
+    async attachToContainer(this: DataRegistrationsServiceThis, ctx: DataRegistrationsContext) {
       const { shapeTreeUri, containerUri, podOwner } = ctx.params;
 
-      const container = await ctx.call('ldp.container.get', {
+      const container = await ctx.call<Record<string, unknown>>('ldp.container.get', {
         containerUri,
         accept: MIME_TYPES.JSON,
         webId: 'system',
@@ -119,10 +146,10 @@ module.exports = {
     /**
      * Get the DataRegistration linked with a shape tree
      */
-    async getByShapeTree(ctx) {
+    async getByShapeTree(this: DataRegistrationsServiceThis, ctx: DataRegistrationsContext) {
       const { shapeTreeUri, podOwner } = ctx.params;
 
-      const results = await ctx.call('triplestore.query', {
+      const results = await ctx.call<SparqlRow[]>('triplestore.query', {
         query: `
           PREFIX interop: <http://www.w3.org/ns/solid/interop#>
           SELECT ?dataRegistrationUri
@@ -139,25 +166,25 @@ module.exports = {
 
       return results[0]?.dataRegistrationUri?.value;
     },
-    async registerOntologyFromClass(ctx) {
+    async registerOntologyFromClass(this: DataRegistrationsServiceThis, ctx: DataRegistrationsContext) {
       const { registeredClass } = ctx.params;
 
       // Match a string of type ldp:Container
       const regex = /^([^:]+):([^:]+)$/gm;
 
       // Find if the ontology is already registered
-      let ontology;
+      let ontology: Ontology | undefined;
       if (isURL(registeredClass)) {
-        ontology = await ctx.call('ontologies.get', { uri: registeredClass });
+        ontology = await ctx.call<Ontology | undefined>('ontologies.get', { uri: registeredClass });
       } else if (registeredClass.match(regex)) {
-        const matchResults = regex.exec(registeredClass);
-        ontology = await ctx.call('ontologies.get', { prefix: matchResults[1] });
+        const matchResults = regex.exec(registeredClass) as RegExpExecArray;
+        ontology = await ctx.call<Ontology | undefined>('ontologies.get', { prefix: matchResults[1] });
       } else {
         throw new Error(`Registered class must be an URI or prefixed. Received ${registeredClass}`);
       }
 
       if (!ontology) {
-        const prefix = await ctx.call('ontologies.findPrefix', { uri: registeredClass });
+        const prefix = await ctx.call<string | undefined>('ontologies.findPrefix', { uri: registeredClass });
 
         if (prefix) {
           const namespace = await ctx.call('ontologies.findNamespace', { prefix });
@@ -175,7 +202,7 @@ module.exports = {
     }
   },
   events: {
-    async 'ldp.container.created'(ctx) {
+    async 'ldp.container.created'(this: DataRegistrationsServiceThis, ctx: DataRegistrationsContext) {
       const { containerUri, options, webId } = ctx.params;
 
       // If a shape tree is in the container option of the newly-created container, attach
@@ -192,3 +219,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default DataRegistrationsService;

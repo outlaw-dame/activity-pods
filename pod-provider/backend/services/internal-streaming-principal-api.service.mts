@@ -1,17 +1,76 @@
-'use strict';
+import crypto from 'crypto';
+import moleculerWeb from 'moleculer-web';
+import moleculer from 'moleculer';
+import { resolveOauthSessionSecret } from '../lib/oauth-session-secret.mts';
 
-const crypto = require('crypto');
-const { Errors: WebErrors } = require('moleculer-web');
-const { MoleculerError } = require('moleculer').Errors;
-const { resolveOauthSessionSecret } = require('../lib/oauth-session-secret.mts');
+/**
+ * moleculer-web's errors, as the route hook uses them. Its declarations give UnAuthorizedError two parameters;
+ * the hook passes a third, which the constructor ignores.
+ */
+interface WebErrorsUsed {
+  UnAuthorizedError: new (type: string, data: unknown, message: string) => Error;
+  ERR_INVALID_TOKEN: string;
+}
+/** The fields of a decoded token or a resolver answer that can name the principal. */
+interface PrincipalCandidate {
+  principal?: unknown;
+  webId?: unknown;
+  webid?: unknown;
+  id?: unknown;
+}
+/** The parts of a Moleculer Context the action and the methods use. */
+interface StreamingPrincipalContext {
+  params?: {
+    authorization?: unknown;
+    cookie?: unknown;
+    origin?: unknown;
+    userAgent?: unknown;
+    xForwardedFor?: unknown;
+  };
+  meta: { $responseHeaders?: Record<string, string> };
+  call: <T = unknown>(action: string, params: Record<string, unknown>) => Promise<T>;
+}
+/** The parts of the HTTP request the route hook reads. */
+interface StreamingPrincipalRequest {
+  headers: { authorization?: string; Authorization?: string };
+}
+/** The parts of the service the lifecycle handlers, the action and the methods use. */
+interface StreamingPrincipalServiceThis {
+  settings: {
+    auth: {
+      bearerToken: string;
+      oauthSessionCookieName: string;
+      oauthSessionSecret: string;
+      cookieResolverAction: string;
+      tokenCookieNames: string[];
+    };
+    routePath: string;
+  };
+  broker: { call: (action: string, params: Record<string, unknown>) => Promise<unknown> };
+  logger: {
+    info: (message: string) => void;
+    warn: (message: string, detail?: Record<string, unknown>) => void;
+  };
+  applyResponseHeaders: (ctx: StreamingPrincipalContext) => void;
+  resolvePrincipalFromBearerToken: (
+    ctx: StreamingPrincipalContext,
+    forwardedAuthorization: string
+  ) => Promise<string | null>;
+  resolvePrincipalFromCookieAction: (ctx: StreamingPrincipalContext, forwardedCookie: string) => Promise<string | null>;
+  resolvePrincipalFromTokenCookie: (ctx: StreamingPrincipalContext, forwardedCookie: string) => Promise<string | null>;
+  resolvePrincipalFromOauthSessionCookie: (forwardedCookie: string) => string | null;
+}
 
-function parseBearerToken(value) {
+const { Errors: WebErrors } = moleculerWeb as unknown as { Errors: WebErrorsUsed };
+const { MoleculerError } = moleculer.Errors;
+
+function parseBearerToken(value: unknown) {
   if (!value || typeof value !== 'string') return null;
   const match = /^Bearer\s+(\S+)$/i.exec(value.trim());
   return match ? match[1] : null;
 }
 
-function safeTokenEquals(expected, provided) {
+function safeTokenEquals(expected: unknown, provided: unknown) {
   if (!expected || !provided) return false;
   const left = Buffer.from(String(expected), 'utf8');
   const right = Buffer.from(String(provided), 'utf8');
@@ -23,7 +82,7 @@ function safeTokenEquals(expected, provided) {
   return left.length === right.length && crypto.timingSafeEqual(leftPadded, rightPadded);
 }
 
-function normalizePrincipal(value) {
+function normalizePrincipal(value: unknown) {
   if (typeof value !== 'string') return null;
   const trimmed = value.trim();
   if (!trimmed || trimmed.length > 4096) return null;
@@ -39,12 +98,12 @@ function normalizePrincipal(value) {
   }
 }
 
-function parseCookieHeader(value) {
+function parseCookieHeader(value: unknown) {
   if (!value || typeof value !== 'string' || value.length > 16384) {
     return {};
   }
 
-  const cookies = {};
+  const cookies: Record<string, string> = {};
   for (const segment of value.split(';')) {
     const index = segment.indexOf('=');
     if (index <= 0) continue;
@@ -56,7 +115,7 @@ function parseCookieHeader(value) {
   return cookies;
 }
 
-function normalizeResolvedPrincipal(candidate) {
+function normalizeResolvedPrincipal(candidate: PrincipalCandidate | null | undefined) {
   if (!candidate || typeof candidate !== 'object') {
     return null;
   }
@@ -64,7 +123,7 @@ function normalizeResolvedPrincipal(candidate) {
   return normalizePrincipal(String(candidate.principal || candidate.webId || candidate.webid || candidate.id || ''));
 }
 
-module.exports = {
+export const InternalStreamingPrincipalApiService = {
   name: 'internal-streaming-principal-api',
 
   dependencies: ['api', 'auth.jwt'],
@@ -86,14 +145,14 @@ module.exports = {
     routePath: '/api/internal/streaming'
   },
 
-  created() {
+  created(this: StreamingPrincipalServiceThis) {
     // Must match the key oauth-api signs session cookies with.
     const { secret, warnings } = resolveOauthSessionSecret({ secret: this.settings.auth.oauthSessionSecret });
     this.settings.auth.oauthSessionSecret = secret;
     for (const warning of warnings) this.logger?.warn(`[InternalStreamingPrincipalApi] ${warning}`);
   },
 
-  async started() {
+  async started(this: StreamingPrincipalServiceThis) {
     const bearerToken = this.settings.auth.bearerToken;
 
     if (!bearerToken) {
@@ -109,7 +168,7 @@ module.exports = {
         authorization: false,
         authentication: false,
         bodyParsers: { json: { strict: false, limit: '64kb' } },
-        onBeforeCall: (_ctx, _route, req) => {
+        onBeforeCall: (_ctx: unknown, _route: unknown, req: StreamingPrincipalRequest) => {
           const token = parseBearerToken(req.headers.authorization || req.headers.Authorization);
           if (!safeTokenEquals(bearerToken, token)) {
             throw new WebErrors.UnAuthorizedError(WebErrors.ERR_INVALID_TOKEN, null, 'Unauthorized');
@@ -128,7 +187,7 @@ module.exports = {
   },
 
   actions: {
-    async resolvePrincipal(ctx) {
+    async resolvePrincipal(this: StreamingPrincipalServiceThis, ctx: StreamingPrincipalContext) {
       this.applyResponseHeaders(ctx);
 
       const forwardedAuthorization =
@@ -157,7 +216,7 @@ module.exports = {
   },
 
   methods: {
-    applyResponseHeaders(ctx) {
+    applyResponseHeaders(ctx: StreamingPrincipalContext) {
       ctx.meta.$responseHeaders = {
         ...(ctx.meta.$responseHeaders || {}),
         'Cache-Control': 'no-store',
@@ -166,27 +225,31 @@ module.exports = {
       };
     },
 
-    async resolvePrincipalFromBearerToken(ctx, forwardedAuthorization) {
+    async resolvePrincipalFromBearerToken(ctx: StreamingPrincipalContext, forwardedAuthorization: string) {
       const userToken = parseBearerToken(forwardedAuthorization);
       if (!userToken) {
         return null;
       }
 
       try {
-        const payload = await ctx.call('auth.jwt.decodeToken', { token: userToken });
+        const payload = await ctx.call<PrincipalCandidate>('auth.jwt.decodeToken', { token: userToken });
         return normalizeResolvedPrincipal(payload);
       } catch {
         throw new MoleculerError('Unable to decode forwarded bearer token', 401, 'LOGIN_REQUIRED');
       }
     },
 
-    async resolvePrincipalFromCookieAction(ctx, forwardedCookie) {
+    async resolvePrincipalFromCookieAction(
+      this: StreamingPrincipalServiceThis,
+      ctx: StreamingPrincipalContext,
+      forwardedCookie: string
+    ) {
       if (!forwardedCookie || !this.settings.auth.cookieResolverAction) {
         return null;
       }
 
       try {
-        const resolved = await ctx.call(this.settings.auth.cookieResolverAction, {
+        const resolved = await ctx.call<PrincipalCandidate>(this.settings.auth.cookieResolverAction, {
           cookie: forwardedCookie,
           origin: typeof ctx.params?.origin === 'string' ? ctx.params.origin.trim() : undefined,
           userAgent: typeof ctx.params?.userAgent === 'string' ? ctx.params.userAgent.trim() : undefined,
@@ -202,7 +265,11 @@ module.exports = {
       }
     },
 
-    async resolvePrincipalFromTokenCookie(ctx, forwardedCookie) {
+    async resolvePrincipalFromTokenCookie(
+      this: StreamingPrincipalServiceThis,
+      ctx: StreamingPrincipalContext,
+      forwardedCookie: string
+    ) {
       if (!forwardedCookie) {
         return null;
       }
@@ -216,7 +283,7 @@ module.exports = {
 
         const candidateToken = parseBearerToken(tokenValue) || tokenValue;
         try {
-          const payload = await ctx.call('auth.jwt.decodeToken', { token: candidateToken });
+          const payload = await ctx.call<PrincipalCandidate>('auth.jwt.decodeToken', { token: candidateToken });
           const principal = normalizeResolvedPrincipal(payload);
           if (principal) {
             return principal;
@@ -229,7 +296,7 @@ module.exports = {
       return null;
     },
 
-    resolvePrincipalFromOauthSessionCookie(forwardedCookie) {
+    resolvePrincipalFromOauthSessionCookie(this: StreamingPrincipalServiceThis, forwardedCookie: string) {
       if (!forwardedCookie) {
         return null;
       }
@@ -241,7 +308,8 @@ module.exports = {
       }
 
       const cookies = parseCookieHeader(forwardedCookie);
-      const raw = typeof cookies[sessionCookieName] === 'string' ? decodeURIComponent(cookies[sessionCookieName]) : '';
+      const raw =
+        typeof cookies[sessionCookieName] === 'string' ? decodeURIComponent(cookies[sessionCookieName] as string) : '';
       if (!raw) {
         return null;
       }
@@ -256,7 +324,7 @@ module.exports = {
         return null;
       }
 
-      let decoded;
+      let decoded: { exp?: unknown; webId?: unknown } | null | undefined;
       try {
         decoded = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
       } catch {
@@ -272,3 +340,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default InternalStreamingPrincipalApiService;

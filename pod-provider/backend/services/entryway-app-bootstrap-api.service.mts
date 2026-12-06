@@ -1,7 +1,58 @@
-const { MoleculerError } = require('moleculer').Errors;
-const crypto = require('crypto');
+import moleculer from 'moleculer';
+import crypto from 'crypto';
 
-function parseBoolean(value, fallback = false) {
+/** An app approved for Entryway bootstrap, as parseApprovedApps reads it. */
+interface ApprovedApp {
+  appClientId: string;
+  appUri: string;
+  acceptedAccessNeeds: string[];
+  acceptedSpecialRights: string[];
+}
+/** An SAI resource or account record, as the actions it calls answer. */
+type SaiRecord = Record<string, unknown>;
+/** What provider-capabilities.assertCompletedAccountBootstrap answers. */
+interface BootstrapProof {
+  verified?: unknown;
+  consentRevision?: unknown;
+  grantUri?: unknown;
+  accountId?: unknown;
+  accountGeneration?: unknown;
+}
+/** The parameters of the bootstrap action. */
+interface BootstrapParams {
+  accountId?: string;
+  idempotencyKey: string;
+  canonicalAccountId: string;
+  username: string;
+  webId: string;
+  actorId: string;
+  podStorageUrl: string;
+  providerId?: string;
+  appClientId: string;
+  redirectUri?: string;
+  atprotoDid?: string;
+  atprotoHandle?: string;
+}
+/** The parts of a Moleculer Context the route hook, the action and the methods use. */
+interface BootstrapContext {
+  params: BootstrapParams;
+  meta: { $headers?: Record<string, unknown> };
+  call: <T = unknown>(action: string, params: Record<string, unknown>, opts?: Record<string, unknown>) => Promise<T>;
+}
+/** The parts of the service the lifecycle handler, the action and the methods use. */
+interface BootstrapServiceThis {
+  settings: { enabled: boolean; internalBearerToken: string; approvedApps: ApprovedApp[] };
+  broker: { call: (action: string, params: Record<string, unknown>) => Promise<unknown> };
+  logger: { info: (message: string) => void };
+  sameUniqueUris: (left: unknown[], right: unknown[]) => boolean;
+  assertInternalBearer: (ctx: BootstrapContext) => void;
+  findApprovedApp: (appClientId: unknown) => ApprovedApp | undefined;
+  assertAbsoluteHttpUrl: (value: unknown, field: string) => string;
+}
+
+const { MoleculerError } = moleculer.Errors;
+
+function parseBoolean(value: unknown, fallback = false) {
   if (value === undefined || value === null || value === '') return fallback;
   const normalized = String(value).trim().toLowerCase();
   if (['1', 'true', 'yes', 'on'].includes(normalized)) return true;
@@ -9,29 +60,29 @@ function parseBoolean(value, fallback = false) {
   return fallback;
 }
 
-function asArray(value) {
+function asArray(value: unknown): unknown[] {
   if (Array.isArray(value)) return value;
   if (value === undefined || value === null || value === '') return [];
   return [value];
 }
 
-function normalizeString(value) {
+function normalizeString(value: unknown) {
   return typeof value === 'string' ? value.trim() : '';
 }
 
-function normalizeStringArray(value) {
+function normalizeStringArray(value: unknown) {
   return asArray(value)
     .flatMap(item => (typeof item === 'string' && item.includes(',') ? item.split(',') : [item]))
     .map(normalizeString)
     .filter(Boolean);
 }
 
-function parseApprovedApps(value) {
+function parseApprovedApps(value: unknown): ApprovedApp[] {
   const raw = String(value || '').trim();
   if (!raw) return [];
 
   const parsed = JSON.parse(raw);
-  const entries = Array.isArray(parsed)
+  const entries: Record<string, unknown>[] = Array.isArray(parsed)
     ? parsed
     : Array.isArray(parsed.apps)
       ? parsed.apps
@@ -55,7 +106,7 @@ function parseApprovedApps(value) {
     .filter(app => app.appClientId && app.appUri);
 }
 
-function timingSafeEquals(a, b) {
+function timingSafeEquals(a: unknown, b: unknown) {
   if (!a || !b) return false;
   const left = Buffer.from(String(a), 'utf8');
   const right = Buffer.from(String(b), 'utf8');
@@ -63,12 +114,16 @@ function timingSafeEquals(a, b) {
   return crypto.timingSafeEqual(left, right);
 }
 
-module.exports = {
+export const EntrywayAppBootstrapApiService = {
   name: 'entryway-app-bootstrap-api',
   dependencies: [
-    'api', 'app-registrations', 'access-grants',
-    'access-authorizations', 'data-authorizations',
-    'provider-capabilities', 'auth.account'
+    'api',
+    'app-registrations',
+    'access-grants',
+    'access-authorizations',
+    'data-authorizations',
+    'provider-capabilities',
+    'auth.account'
   ],
 
   settings: {
@@ -77,7 +132,7 @@ module.exports = {
     approvedApps: parseApprovedApps(process.env.ENTRYWAY_APP_BOOTSTRAP_APPS_JSON || '[]')
   },
 
-  async started() {
+  async started(this: BootstrapServiceThis) {
     if (!this.settings.enabled) {
       this.logger.info('[EntrywayAppBootstrap] Provider bootstrap endpoint disabled');
       return;
@@ -90,7 +145,7 @@ module.exports = {
         authorization: false,
         authentication: false,
         bodyParsers: { json: { strict: false } },
-        onBeforeCall(ctx, route, req) {
+        onBeforeCall(ctx: BootstrapContext, route: unknown, req: { headers: Record<string, unknown> }) {
           ctx.meta.$headers = req.headers;
         },
         aliases: {
@@ -121,7 +176,7 @@ module.exports = {
         atprotoDid: { type: 'string', optional: true },
         atprotoHandle: { type: 'string', optional: true }
       },
-      async handler(ctx) {
+      async handler(this: BootstrapServiceThis, ctx: BootstrapContext) {
         if (!this.settings.enabled) {
           throw new MoleculerError('Entryway app bootstrap is disabled', 404, 'ENTRYWAY_APP_BOOTSTRAP_DISABLED');
         }
@@ -158,18 +213,21 @@ module.exports = {
           atprotoDid: ctx.params.atprotoDid,
           atprotoHandle: ctx.params.atprotoHandle
         };
-        const durableProof = await ctx.call(
-          'provider-capabilities.assertCompletedAccountBootstrap', readinessScope
+        const durableProof = await ctx.call<BootstrapProof | null | undefined>(
+          'provider-capabilities.assertCompletedAccountBootstrap',
+          readinessScope
         );
         if (durableProof?.verified !== true) {
-          throw new MoleculerError('Durable account authority could not be confirmed',
-            503, 'BOOTSTRAP_DURABLE_AUTHORITY_REQUIRED', { retryable: false });
+          throw new MoleculerError(
+            'Durable account authority could not be confirmed',
+            503,
+            'BOOTSTRAP_DURABLE_AUTHORITY_REQUIRED',
+            { retryable: false }
+          );
         }
-        const account = await ctx.call('auth.account.findByWebId', { webId });
-        if (!account || account.disabled === true ||
-            account.username !== ctx.params.username) {
-          throw new MoleculerError('Bootstrap owner is not an active local account',
-            403, 'BOOTSTRAP_OWNER_UNVERIFIED');
+        const account = await ctx.call<SaiRecord | null | undefined>('auth.account.findByWebId', { webId });
+        if (!account || account.disabled === true || account.username !== ctx.params.username) {
+          throw new MoleculerError('Bootstrap owner is not an active local account', 403, 'BOOTSTRAP_OWNER_UNVERIFIED');
         }
 
         if (durableProof.consentRevision) {
@@ -179,37 +237,53 @@ module.exports = {
           // client-supplied storage URL must never be marked ready.
           let actualStorageUrl;
           try {
-            actualStorageUrl = await ctx.call(
-              'solid-storage.getUrl', { webId }, { timeout: 3000 }
-            );
+            actualStorageUrl = await ctx.call('solid-storage.getUrl', { webId }, { timeout: 3000 });
           } catch {
-            throw new MoleculerError('Current Pod storage authority is unavailable',
-              503, 'BOOTSTRAP_STORAGE_UNVERIFIED', { retryable: true });
+            throw new MoleculerError(
+              'Current Pod storage authority is unavailable',
+              503,
+              'BOOTSTRAP_STORAGE_UNVERIFIED',
+              { retryable: true }
+            );
           }
-          if (typeof actualStorageUrl !== 'string' ||
-              this.assertAbsoluteHttpUrl(actualStorageUrl, 'podStorageUrl') !==
-              this.assertAbsoluteHttpUrl(ctx.params.podStorageUrl, 'podStorageUrl')) {
-            throw new MoleculerError('Bootstrap storage URL differs from Pod owner',
-              409, 'BOOTSTRAP_STORAGE_MISMATCH', { retryable: false });
+          if (
+            typeof actualStorageUrl !== 'string' ||
+            this.assertAbsoluteHttpUrl(actualStorageUrl, 'podStorageUrl') !==
+              this.assertAbsoluteHttpUrl(ctx.params.podStorageUrl, 'podStorageUrl')
+          ) {
+            throw new MoleculerError(
+              'Bootstrap storage URL differs from Pod owner',
+              409,
+              'BOOTSTRAP_STORAGE_MISMATCH',
+              { retryable: false }
+            );
           }
         }
 
         // Provider approval is NOT consent from the Pod owner. Only the
         // existing authenticated SAI authorization-agent flow may create
         // grants. Entryway confirms the owner's already persisted decision.
-        const appRegistration = await ctx.call('app-registrations.getForApp', {
+        const appRegistration = await ctx.call<SaiRecord | null | undefined>('app-registrations.getForApp', {
           appUri: appConfig.appUri,
           podOwner: webId
         });
-        if (!appRegistration ||
-            appRegistration['interop:registeredBy'] !== webId ||
-            appRegistration['interop:registeredAgent'] !== appConfig.appUri) {
-          throw new MoleculerError('Pod owner application authorization is required',
-            428, 'BOOTSTRAP_OWNER_CONSENT_REQUIRED', { retryable: false });
+        if (
+          !appRegistration ||
+          appRegistration['interop:registeredBy'] !== webId ||
+          appRegistration['interop:registeredAgent'] !== appConfig.appUri
+        ) {
+          throw new MoleculerError(
+            'Pod owner application authorization is required',
+            428,
+            'BOOTSTRAP_OWNER_CONSENT_REQUIRED',
+            { retryable: false }
+          );
         }
 
         const appRegistrationUri = this.assertAbsoluteHttpUrl(
-          appRegistration.id || appRegistration['@id'], 'appRegistrationUri');
+          appRegistration.id || appRegistration['@id'],
+          'appRegistrationUri'
+        );
 
         // Read persisted SAI resources rather than deriving access from a
         // caller body, app allowlist, or unverified bootstrap claim.
@@ -219,51 +293,72 @@ module.exports = {
           ctx.call('data-authorizations.getForApp', { appUri: appConfig.appUri, podOwner: webId })
         ]);
 
-        const grantUris = asArray(accessGrants).map(grant => {
-          if (!grant || grant['interop:grantedBy'] !== webId ||
-              grant['interop:grantee'] !== appConfig.appUri) {
-            throw new MoleculerError('SAI access grant ownership is inconsistent',
-              409, 'BOOTSTRAP_CONSENT_SCOPE_MISMATCH');
+        const grantUris = (asArray(accessGrants) as (SaiRecord | null | undefined)[]).map(grant => {
+          if (!grant || grant['interop:grantedBy'] !== webId || grant['interop:grantee'] !== appConfig.appUri) {
+            throw new MoleculerError(
+              'SAI access grant ownership is inconsistent',
+              409,
+              'BOOTSTRAP_CONSENT_SCOPE_MISMATCH'
+            );
           }
           return this.assertAbsoluteHttpUrl(grant.id || grant['@id'], 'accessGrantUri');
         });
-        if (durableProof.grantUri && !grantUris.includes(durableProof.grantUri)) {
-          throw new MoleculerError('The canonical PostgreSQL grant differs from Pod SAI',
-            409, 'BOOTSTRAP_CANONICAL_SAI_MISMATCH', { retryable: false });
+        if (durableProof.grantUri && !grantUris.includes(durableProof.grantUri as string)) {
+          throw new MoleculerError(
+            'The canonical PostgreSQL grant differs from Pod SAI',
+            409,
+            'BOOTSTRAP_CANONICAL_SAI_MISMATCH',
+            { retryable: false }
+          );
         }
 
         // Linked access-grant IDs must match the live grant set exactly.
         // A revoked grant must never be acknowledged by stale registration.
-        const linkedGrants = asArray(appRegistration['interop:hasAccessGrant'])
-          .map(uri => this.assertAbsoluteHttpUrl(uri, 'linkedAccessGrantUri'));
-        if (!this.sameUniqueUris(grantUris, linkedGrants) ||
-            (appConfig.acceptedAccessNeeds.length + appConfig.acceptedSpecialRights.length > 0 &&
-             grantUris.length === 0)) {
-          throw new MoleculerError('Pod owner application authorization must be refreshed',
-            428, 'BOOTSTRAP_OWNER_CONSENT_REQUIRED', { retryable: false });
+        const linkedGrants = asArray(appRegistration['interop:hasAccessGrant']).map(uri =>
+          this.assertAbsoluteHttpUrl(uri, 'linkedAccessGrantUri')
+        );
+        if (
+          !this.sameUniqueUris(grantUris, linkedGrants) ||
+          (appConfig.acceptedAccessNeeds.length + appConfig.acceptedSpecialRights.length > 0 && grantUris.length === 0)
+        ) {
+          throw new MoleculerError(
+            'Pod owner application authorization must be refreshed',
+            428,
+            'BOOTSTRAP_OWNER_CONSENT_REQUIRED',
+            { retryable: false }
+          );
         }
 
         // Persisted owner-approved rights must remain within provider policy,
         // but policy cannot silently authorize rights the owner did not grant.
-        for (const authorization of asArray(accessAuthorizations)) {
-          if (!authorization ||
-              authorization['interop:grantedBy'] !== webId ||
-              authorization['interop:grantee'] !== appConfig.appUri ||
-              asArray(authorization['apods:hasSpecialRights'])
-                .some(right => typeof right !== 'string' ||
-                  !appConfig.acceptedSpecialRights.includes(right))) {
-            throw new MoleculerError('SAI authorization exceeds approved application policy',
-              409, 'BOOTSTRAP_CONSENT_SCOPE_MISMATCH');
+        for (const authorization of asArray(accessAuthorizations) as (SaiRecord | null | undefined)[]) {
+          if (
+            !authorization ||
+            authorization['interop:grantedBy'] !== webId ||
+            authorization['interop:grantee'] !== appConfig.appUri ||
+            asArray(authorization['apods:hasSpecialRights']).some(
+              right => typeof right !== 'string' || !appConfig.acceptedSpecialRights.includes(right)
+            )
+          ) {
+            throw new MoleculerError(
+              'SAI authorization exceeds approved application policy',
+              409,
+              'BOOTSTRAP_CONSENT_SCOPE_MISMATCH'
+            );
           }
         }
-        for (const authorization of asArray(dataAuthorizations)) {
-          if (!authorization ||
-              authorization['interop:dataOwner'] !== webId ||
-              authorization['interop:grantee'] !== appConfig.appUri ||
-              !appConfig.acceptedAccessNeeds.includes(
-                normalizeString(authorization['interop:satisfiesAccessNeed']))) {
-            throw new MoleculerError('SAI data authorization exceeds approved application policy',
-              409, 'BOOTSTRAP_CONSENT_SCOPE_MISMATCH');
+        for (const authorization of asArray(dataAuthorizations) as (SaiRecord | null | undefined)[]) {
+          if (
+            !authorization ||
+            authorization['interop:dataOwner'] !== webId ||
+            authorization['interop:grantee'] !== appConfig.appUri ||
+            !appConfig.acceptedAccessNeeds.includes(normalizeString(authorization['interop:satisfiesAccessNeed']))
+          ) {
+            throw new MoleculerError(
+              'SAI data authorization exceeds approved application policy',
+              409,
+              'BOOTSTRAP_CONSENT_SCOPE_MISMATCH'
+            );
           }
         }
 
@@ -271,17 +366,25 @@ module.exports = {
         // permission. Recheck the exact same account and consent revision
         // after the Pod RDF read; the final response creates no new rights.
         if (durableProof.consentRevision) {
-          const finalProof = await ctx.call(
-            'provider-capabilities.assertCompletedAccountBootstrap', readinessScope
+          const finalProof = await ctx.call<BootstrapProof | null | undefined>(
+            'provider-capabilities.assertCompletedAccountBootstrap',
+            readinessScope
           );
-          if (!finalProof || finalProof.verified !== true ||
-              finalProof.accountId !== durableProof.accountId ||
-              finalProof.accountGeneration !== durableProof.accountGeneration ||
-              finalProof.consentRevision !== durableProof.consentRevision ||
-              finalProof.grantUri !== durableProof.grantUri ||
-              !grantUris.includes(finalProof.grantUri)) {
-            throw new MoleculerError('Canonical account consent changed during bootstrap',
-              409, 'BOOTSTRAP_CANONICAL_SAI_MISMATCH', { retryable: false });
+          if (
+            !finalProof ||
+            finalProof.verified !== true ||
+            finalProof.accountId !== durableProof.accountId ||
+            finalProof.accountGeneration !== durableProof.accountGeneration ||
+            finalProof.consentRevision !== durableProof.consentRevision ||
+            finalProof.grantUri !== durableProof.grantUri ||
+            !grantUris.includes(finalProof.grantUri as string)
+          ) {
+            throw new MoleculerError(
+              'Canonical account consent changed during bootstrap',
+              409,
+              'BOOTSTRAP_CANONICAL_SAI_MISMATCH',
+              { retryable: false }
+            );
           }
         }
 
@@ -298,14 +401,13 @@ module.exports = {
   },
 
   methods: {
-    sameUniqueUris(left, right) {
+    sameUniqueUris(left: unknown[], right: unknown[]) {
       const a = new Set(left);
       const b = new Set(right);
-      return a.size === left.length && b.size === right.length &&
-        a.size === b.size && [...a].every(uri => b.has(uri));
+      return a.size === left.length && b.size === right.length && a.size === b.size && [...a].every(uri => b.has(uri));
     },
 
-    assertInternalBearer(ctx) {
+    assertInternalBearer(this: BootstrapServiceThis, ctx: BootstrapContext) {
       const expected = String(this.settings.internalBearerToken || '').trim();
       if (!expected) {
         throw new MoleculerError('Internal bootstrap token is not configured', 503, 'BOOTSTRAP_AUTH_NOT_CONFIGURED');
@@ -318,14 +420,14 @@ module.exports = {
       }
     },
 
-    findApprovedApp(appClientId) {
+    findApprovedApp(this: BootstrapServiceThis, appClientId: unknown) {
       const normalized = normalizeString(appClientId);
       return this.settings.approvedApps.find(app => app.appClientId === normalized || app.appUri === normalized);
     },
 
-    assertAbsoluteHttpUrl(value, field) {
+    assertAbsoluteHttpUrl(value: unknown, field: string) {
       const normalized = normalizeString(value);
-      let parsed;
+      let parsed: URL;
       try {
         parsed = new URL(normalized);
       } catch (_error) {
@@ -340,3 +442,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default EntrywayAppBootstrapApiService;

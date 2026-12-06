@@ -1,10 +1,46 @@
-const CONFIG = require('../config/config');
+import { createRequire } from 'node:module';
+
+/** A feed entry. */
+interface FeedEntry {
+  id: string;
+  url: string;
+  title: string;
+  summary?: string;
+  publishedAt?: string;
+}
+/** The fields of an ActivityStreams object or collection the feed reads. */
+interface FeedSource {
+  id?: unknown;
+  url?: unknown;
+  name?: unknown;
+  summary?: unknown;
+  content?: unknown;
+  published?: unknown;
+  updated?: unknown;
+  orderedItems?: unknown;
+  items?: unknown;
+}
+/** The parts of a Moleculer Context the actions and renderFeed use. */
+interface SyndicationContext {
+  params: { identifier?: unknown; postId?: unknown; domain?: unknown };
+  meta: { $responseType?: string; $responseHeaders?: Record<string, string> };
+}
+/** The parts of the service started(), the actions and the methods use. */
+interface SyndicationServiceThis {
+  broker: { call: (action: string, params: Record<string, unknown>) => Promise<unknown> };
+  fetchApDocument: (basePath: string) => Promise<{ payload: FeedSource | null; targetUrl: string }>;
+  renderFeed: (ctx: SyndicationContext, format: string, basePath: string) => Promise<string>;
+}
+
+// config/config.js is still CommonJS.
+const require = createRequire(import.meta.url);
+const CONFIG = require('../config/config.js') as { BASE_URL?: string };
 
 const AP_ACCEPT = 'application/activity+json, application/ld+json, application/json';
 
 const buildBaseOrigin = () => String(CONFIG.BASE_URL || '').replace(/\/$/, '');
 
-const xmlEscape = value =>
+const xmlEscape = (value: unknown) =>
   String(value)
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
@@ -12,7 +48,7 @@ const xmlEscape = value =>
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&apos;');
 
-const extractFirstUrl = value => {
+const extractFirstUrl = (value: unknown): string | null => {
   if (typeof value === 'string' && value.length > 0) return value;
 
   if (Array.isArray(value)) {
@@ -24,18 +60,18 @@ const extractFirstUrl = value => {
   }
 
   if (value && typeof value === 'object') {
-    const fromId = extractFirstUrl(value.id);
+    const fromId = extractFirstUrl((value as FeedSource).id);
     if (fromId) return fromId;
-    return extractFirstUrl(value.url);
+    return extractFirstUrl((value as FeedSource).url);
   }
 
   return null;
 };
 
-const toEntries = (payload, fallbackUrl) => {
-  const entries = [];
+const toEntries = (payload: FeedSource | null, fallbackUrl: string) => {
+  const entries: FeedEntry[] = [];
 
-  const pushEntry = value => {
+  const pushEntry = (value: FeedSource | string | null | undefined) => {
     if (typeof value === 'string') {
       entries.push({ id: value, url: value, title: value });
       return;
@@ -91,7 +127,7 @@ const toEntries = (payload, fallbackUrl) => {
   return entries;
 };
 
-const toRss = (feedUrl, entries) => {
+const toRss = (feedUrl: string, entries: FeedEntry[]) => {
   const now = new Date().toUTCString();
   const itemsXml = entries
     .map(entry => {
@@ -120,7 +156,7 @@ ${itemsXml}
 </rss>`;
 };
 
-const toAtom = (feedUrl, entries) => {
+const toAtom = (feedUrl: string, entries: FeedEntry[]) => {
   const updated = entries[0]?.publishedAt || new Date().toISOString();
   const entriesXml = entries
     .map(entry => {
@@ -146,11 +182,11 @@ ${entriesXml}
 </feed>`;
 };
 
-module.exports = {
+export const SyndicationApiService = {
   name: 'syndication-api',
   dependencies: ['api'],
 
-  async started() {
+  async started(this: SyndicationServiceThis) {
     await this.broker.call('api.addRoute', {
       route: {
         name: 'syndication-users',
@@ -190,36 +226,36 @@ module.exports = {
   },
 
   actions: {
-    async userRss(ctx) {
+    async userRss(this: SyndicationServiceThis, ctx: SyndicationContext) {
       return this.renderFeed(ctx, 'rss', `/users/${encodeURIComponent(String(ctx.params.identifier))}`);
     },
-    async userAtom(ctx) {
+    async userAtom(this: SyndicationServiceThis, ctx: SyndicationContext) {
       return this.renderFeed(ctx, 'atom', `/users/${encodeURIComponent(String(ctx.params.identifier))}`);
     },
-    async userOutboxRss(ctx) {
+    async userOutboxRss(this: SyndicationServiceThis, ctx: SyndicationContext) {
       return this.renderFeed(ctx, 'rss', `/users/${encodeURIComponent(String(ctx.params.identifier))}/outbox`);
     },
-    async userOutboxAtom(ctx) {
+    async userOutboxAtom(this: SyndicationServiceThis, ctx: SyndicationContext) {
       return this.renderFeed(ctx, 'atom', `/users/${encodeURIComponent(String(ctx.params.identifier))}/outbox`);
     },
-    async postRss(ctx) {
+    async postRss(this: SyndicationServiceThis, ctx: SyndicationContext) {
       return this.renderFeed(ctx, 'rss', `/posts/${encodeURIComponent(String(ctx.params.postId))}`);
     },
-    async postAtom(ctx) {
+    async postAtom(this: SyndicationServiceThis, ctx: SyndicationContext) {
       return this.renderFeed(ctx, 'atom', `/posts/${encodeURIComponent(String(ctx.params.postId))}`);
     },
-    async handleRss(ctx) {
+    async handleRss(this: SyndicationServiceThis, ctx: SyndicationContext) {
       return this.renderFeed(ctx, 'rss', `/@${encodeURIComponent(String(ctx.params.identifier))}`);
     },
-    async handleAtom(ctx) {
+    async handleAtom(this: SyndicationServiceThis, ctx: SyndicationContext) {
       return this.renderFeed(ctx, 'atom', `/@${encodeURIComponent(String(ctx.params.identifier))}`);
     },
-    async mirroredHandleRss(ctx) {
+    async mirroredHandleRss(this: SyndicationServiceThis, ctx: SyndicationContext) {
       const identifier = encodeURIComponent(String(ctx.params.identifier));
       const domain = encodeURIComponent(String(ctx.params.domain));
       return this.renderFeed(ctx, 'rss', `/@${identifier}@${domain}`);
     },
-    async mirroredHandleAtom(ctx) {
+    async mirroredHandleAtom(this: SyndicationServiceThis, ctx: SyndicationContext) {
       const identifier = encodeURIComponent(String(ctx.params.identifier));
       const domain = encodeURIComponent(String(ctx.params.domain));
       return this.renderFeed(ctx, 'atom', `/@${identifier}@${domain}`);
@@ -227,7 +263,7 @@ module.exports = {
   },
 
   methods: {
-    async fetchApDocument(basePath) {
+    async fetchApDocument(basePath: string) {
       const targetUrl = `${buildBaseOrigin()}${basePath}`;
       try {
         const response = await fetch(targetUrl, {
@@ -248,7 +284,7 @@ module.exports = {
       }
     },
 
-    async renderFeed(ctx, format, basePath) {
+    async renderFeed(this: SyndicationServiceThis, ctx: SyndicationContext, format: string, basePath: string) {
       const { payload, targetUrl } = await this.fetchApDocument(basePath);
       const entries = toEntries(payload, targetUrl);
       const xml = format === 'rss' ? toRss(targetUrl, entries) : toAtom(targetUrl, entries);
@@ -263,3 +299,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default SyndicationApiService;

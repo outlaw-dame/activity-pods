@@ -1,23 +1,53 @@
-const crypto = require('crypto');
-const { MoleculerError } = require('moleculer').Errors;
-const { Errors: WebErrors } = require('moleculer-web');
+import crypto from 'crypto';
+import moleculer from 'moleculer';
+import moleculerWeb from 'moleculer-web';
 
-module.exports = {
+/**
+ * moleculer-web's errors, as the route hook uses them. Its declarations give UnAuthorizedError two parameters;
+ * the hook passes a third, which the constructor ignores.
+ */
+interface WebErrorsUsed {
+  UnAuthorizedError: new (type: string, data: unknown, message: string) => Error;
+  ERR_INVALID_TOKEN: string;
+}
+/** The parts of a Moleculer Context the route hook, the actions and the methods use. */
+interface IdentityProjectionApiContext {
+  params?: Record<string, unknown>;
+  meta: { $statusCode?: number; $responseHeaders?: Record<string, string> };
+  call: (action: string, params: Record<string, unknown>) => Promise<unknown>;
+}
+/** The parts of the HTTP request the route hook reads. */
+interface IdentityProjectionApiRequest {
+  headers: { authorization?: string; Authorization?: string };
+}
+/** The parts of the service the lifecycle handler, the actions and the methods use. */
+interface IdentityProjectionApiServiceThis {
+  settings: { auth: { bearerToken: string }; routePath: string };
+  broker: { call: (action: string, params: Record<string, unknown>) => Promise<unknown> };
+  logger: { info: (message: string) => void; warn: (message: string) => void };
+  parseBearerToken: (authHeader: unknown) => string | null;
+  safeTokenEquals: (expected: unknown, provided: unknown) => boolean;
+  setNoStoreHeaders: (ctx: IdentityProjectionApiContext) => void;
+  getOptionalQueryValue: (ctx: IdentityProjectionApiContext, key: string, maxLength: number) => string;
+  getQueryValue: (ctx: IdentityProjectionApiContext, key: string, maxLength: number) => string;
+  respondWithProjectionOr404: (ctx: IdentityProjectionApiContext, projection: unknown) => unknown;
+}
+
+const { MoleculerError } = moleculer.Errors;
+const { Errors: WebErrors } = moleculerWeb as unknown as { Errors: WebErrorsUsed };
+
+export const InternalIdentityProjectionApiService = {
   name: 'internal-identity-projection-api',
   dependencies: ['api', 'internal-identity-projection', 'internal-identity-changes'],
 
   settings: {
     auth: {
-      bearerToken:
-        process.env.ACTIVITYPODS_TOKEN ||
-        process.env.INTERNAL_API_TOKEN ||
-        process.env.SIDECAR_TOKEN ||
-        ''
+      bearerToken: process.env.ACTIVITYPODS_TOKEN || process.env.INTERNAL_API_TOKEN || process.env.SIDECAR_TOKEN || ''
     },
     routePath: '/api/internal/identity'
   },
 
-  async started() {
+  async started(this: IdentityProjectionApiServiceThis) {
     const bearerToken = this.settings.auth.bearerToken;
 
     if (!bearerToken) {
@@ -31,15 +61,11 @@ module.exports = {
         authorization: false,
         authentication: false,
         bodyParsers: { json: false },
-        onBeforeCall: (ctx, route, req) => {
+        onBeforeCall: (ctx: IdentityProjectionApiContext, route: unknown, req: IdentityProjectionApiRequest) => {
           const authHeader = req.headers.authorization || req.headers.Authorization || '';
           const token = this.parseBearerToken(authHeader);
           if (!this.safeTokenEquals(bearerToken, token)) {
-            throw new WebErrors.UnAuthorizedError(
-              WebErrors.ERR_INVALID_TOKEN,
-              null,
-              'Unauthorized'
-            );
+            throw new WebErrors.UnAuthorizedError(WebErrors.ERR_INVALID_TOKEN, null, 'Unauthorized');
           }
         },
         aliases: {
@@ -57,7 +83,7 @@ module.exports = {
 
   actions: {
     getByCanonicalAccountId: {
-      async handler(ctx) {
+      async handler(this: IdentityProjectionApiServiceThis, ctx: IdentityProjectionApiContext) {
         this.setNoStoreHeaders(ctx);
 
         const canonicalAccountId = this.getQueryValue(ctx, 'canonicalAccountId', 4096);
@@ -74,7 +100,7 @@ module.exports = {
     },
 
     getByDid: {
-      async handler(ctx) {
+      async handler(this: IdentityProjectionApiServiceThis, ctx: IdentityProjectionApiContext) {
         this.setNoStoreHeaders(ctx);
 
         const atprotoDid = this.getQueryValue(ctx, 'did', 512);
@@ -91,7 +117,7 @@ module.exports = {
     },
 
     getByHandle: {
-      async handler(ctx) {
+      async handler(this: IdentityProjectionApiServiceThis, ctx: IdentityProjectionApiContext) {
         this.setNoStoreHeaders(ctx);
 
         const atprotoHandle = this.getQueryValue(ctx, 'handle', 253);
@@ -108,7 +134,7 @@ module.exports = {
     },
 
     getChanges: {
-      async handler(ctx) {
+      async handler(this: IdentityProjectionApiServiceThis, ctx: IdentityProjectionApiContext) {
         this.setNoStoreHeaders(ctx);
 
         const since = this.getOptionalQueryValue(ctx, 'since', 2048);
@@ -128,14 +154,14 @@ module.exports = {
   },
 
   methods: {
-    parseBearerToken(authHeader) {
+    parseBearerToken(authHeader: unknown) {
       if (!authHeader || typeof authHeader !== 'string') return null;
       const [scheme, token] = authHeader.split(' ');
       if (scheme !== 'Bearer' || !token) return null;
       return token.trim();
     },
 
-    safeTokenEquals(expected, provided) {
+    safeTokenEquals(expected: unknown, provided: unknown) {
       if (!expected || !provided) return false;
       const expectedBuffer = Buffer.from(String(expected), 'utf8');
       const providedBuffer = Buffer.from(String(provided), 'utf8');
@@ -143,7 +169,7 @@ module.exports = {
       return crypto.timingSafeEqual(expectedBuffer, providedBuffer);
     },
 
-    setNoStoreHeaders(ctx) {
+    setNoStoreHeaders(ctx: IdentityProjectionApiContext) {
       ctx.meta.$responseHeaders = {
         ...(ctx.meta.$responseHeaders || {}),
         'Cache-Control': 'no-store',
@@ -152,7 +178,7 @@ module.exports = {
       };
     },
 
-    getOptionalQueryValue(ctx, key, maxLength) {
+    getOptionalQueryValue(ctx: IdentityProjectionApiContext, key: string, maxLength: number) {
       const value = ctx.params?.[key];
       const normalized = Array.isArray(value)
         ? String(value[0] || '').trim()
@@ -168,11 +194,16 @@ module.exports = {
       return normalized;
     },
 
-    getQueryValue(ctx, key, maxLength) {
+    getQueryValue(
+      this: IdentityProjectionApiServiceThis,
+      ctx: IdentityProjectionApiContext,
+      key: string,
+      maxLength: number
+    ) {
       return this.getOptionalQueryValue(ctx, key, maxLength);
     },
 
-    respondWithProjectionOr404(ctx, projection) {
+    respondWithProjectionOr404(ctx: IdentityProjectionApiContext, projection: unknown) {
       if (projection) {
         return projection;
       }
@@ -185,3 +216,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default InternalIdentityProjectionApiService;

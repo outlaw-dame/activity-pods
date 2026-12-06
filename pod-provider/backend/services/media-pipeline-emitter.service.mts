@@ -1,5 +1,3 @@
-'use strict';
-
 /**
  * ActivityPods Media Pipeline Emitter
  *
@@ -11,9 +9,57 @@
  * "pod owns canonical blob, sidecar owns derivatives and analysis" boundary.
  */
 
-const Redis = require('ioredis');
-const { readMediaPrivacySettings } = require('../utils/media-privacy-settings.mts');
-const { MediaIngestRetryQueue } = require('../utils/media-ingest-retry.mts');
+import Redis from 'ioredis';
+import { readMediaPrivacySettings } from '../utils/media-privacy-settings.mts';
+import { MediaIngestRetryQueue } from '../utils/media-ingest-retry.mts';
+import type { RetryRedis } from '../utils/media-ingest-retry.mts';
+
+/** A JSON-LD resource, as the LDP events and ldp.resource.get give it. */
+type MediaResource = Record<string, unknown>;
+/** An error, with the retryable flag sendIngest sets. */
+type IngestError = (Error & { retryable?: boolean }) | null | undefined;
+/** What forwardIfEligible takes. */
+interface ForwardRequest {
+  eventName: string;
+  resourceUri: unknown;
+  resource: unknown;
+  webId?: unknown;
+  dataset?: unknown;
+  visibility?: string;
+}
+/** The parts of a Moleculer Context the event handlers and the actions use. */
+interface MediaPipelineContext {
+  params: { resourceUri: string; newData?: unknown; webId?: unknown; dataset?: unknown };
+  meta?: { webId?: unknown; dataset?: unknown };
+  call: (action: string, params: Record<string, unknown>) => Promise<unknown>;
+}
+/** The parts of the service the lifecycle handlers, the event handlers, the actions and the methods use. */
+interface MediaPipelineEmitterServiceThis {
+  settings: {
+    enabled: boolean;
+    includeUpdates: boolean;
+    mediaPipelineIngressUrl: string;
+    mediaPipelineToken: string;
+    requestTimeoutMs: number;
+    retries: number;
+    retryRedisUrl: string;
+    retryIntervalMs: number;
+  };
+  logger: {
+    info: (message: string, detail?: unknown) => void;
+    warn: (message: string, detail?: Record<string, unknown>) => void;
+    error: (message: string, detail: Record<string, unknown>) => void;
+    debug: (message: string, detail: Record<string, unknown>) => void;
+  };
+  retryRedis?: Redis | null;
+  retryQueue?: MediaIngestRetryQueue | null;
+  retryTimer?: ReturnType<typeof setInterval>;
+  retryRunning?: boolean;
+  forwardIfEligible: (request: ForwardRequest) => Promise<boolean>;
+  sendIngest: (body: string) => Promise<void>;
+  retryDeferredIngests: () => Promise<void>;
+  retryWithBackoff: (fn: () => Promise<unknown>) => Promise<void>;
+}
 
 const SEMAPPS_FILE_TYPES = new Set([
   'semapps:File',
@@ -21,7 +67,7 @@ const SEMAPPS_FILE_TYPES = new Set([
   'https://semapps.org/ns/core#File'
 ]);
 
-module.exports = {
+export const MediaPipelineEmitterService = {
   name: 'media-pipeline-emitter',
 
   settings: {
@@ -38,7 +84,7 @@ module.exports = {
     retryIntervalMs: Number(process.env.MEDIA_PIPELINE_RETRY_INTERVAL_MS) || 30_000
   },
 
-  async started() {
+  async started(this: MediaPipelineEmitterServiceThis) {
     if (!this.settings.enabled) {
       this.logger.info('[MediaPipelineEmitter] Disabled by MEDIA_PIPELINE_ENABLED=false');
       return;
@@ -51,14 +97,15 @@ module.exports = {
     if (this.settings.retryRedisUrl && this.settings.mediaPipelineToken) {
       try {
         this.retryRedis = new Redis(this.settings.retryRedisUrl, { lazyConnect: true, maxRetriesPerRequest: 2 });
+        // eslint-disable-next-line @typescript-eslint/no-empty-function -- connection errors surface through connect()
         this.retryRedis.on('error', () => {});
         await this.retryRedis.connect();
-        this.retryQueue = new MediaIngestRetryQueue(this.retryRedis);
+        this.retryQueue = new MediaIngestRetryQueue(this.retryRedis as unknown as RetryRedis);
         this.retryTimer = setInterval(() => this.retryDeferredIngests(), this.settings.retryIntervalMs);
         this.retryTimer.unref?.();
       } catch (error) {
         this.logger.warn('[MediaPipelineEmitter] Retry queue unavailable; failed ingests will only be logged', {
-          error: error?.message || String(error)
+          error: (error as IngestError)?.message || String(error)
         });
         this.retryRedis?.disconnect();
         this.retryRedis = null;
@@ -72,14 +119,14 @@ module.exports = {
     });
   },
 
-  async stopped() {
+  async stopped(this: MediaPipelineEmitterServiceThis) {
     if (this.retryTimer) clearInterval(this.retryTimer);
-    if (this.retryRedis) await this.retryRedis.quit().catch(() => this.retryRedis.disconnect());
+    if (this.retryRedis) await this.retryRedis.quit().catch(() => (this.retryRedis as Redis).disconnect());
   },
 
   events: {
     'ldp.resource.created': {
-      async handler(ctx) {
+      async handler(this: MediaPipelineEmitterServiceThis, ctx: MediaPipelineContext) {
         if (!this.settings.enabled) {
           return;
         }
@@ -95,7 +142,7 @@ module.exports = {
     },
 
     'ldp.resource.updated': {
-      async handler(ctx) {
+      async handler(this: MediaPipelineEmitterServiceThis, ctx: MediaPipelineContext) {
         if (!this.settings.enabled || !this.settings.includeUpdates) {
           return;
         }
@@ -115,7 +162,7 @@ module.exports = {
     /** Whether this pod sends media to the pipeline at all (enabled, with a token). */
     isActive: {
       visibility: 'public',
-      handler() {
+      handler(this: MediaPipelineEmitterServiceThis) {
         return Boolean(this.settings.enabled && this.settings.mediaPipelineToken);
       }
     },
@@ -130,7 +177,7 @@ module.exports = {
       params: {
         resourceUri: { type: 'string' }
       },
-      async handler(ctx) {
+      async handler(this: MediaPipelineEmitterServiceThis, ctx: MediaPipelineContext) {
         if (!this.settings.enabled) return { queued: false, reason: 'disabled' };
         const resourceUri = ctx.params.resourceUri;
         const resource = await ctx.call('ldp.resource.get', {
@@ -150,7 +197,10 @@ module.exports = {
   },
 
   methods: {
-    async forwardIfEligible({ eventName, resourceUri, resource, webId, dataset, visibility }) {
+    async forwardIfEligible(
+      this: MediaPipelineEmitterServiceThis,
+      { eventName, resourceUri, resource, webId, dataset, visibility }: ForwardRequest
+    ) {
       const normalizedResourceUri = normalizeAbsoluteUrl(resourceUri);
       if (!normalizedResourceUri || !isEligibleMediaResource(normalizedResourceUri, resource)) {
         return false;
@@ -190,7 +240,7 @@ module.exports = {
         });
       } catch (error) {
         const deferred =
-          error?.retryable !== false && this.retryQueue
+          (error as IngestError)?.retryable !== false && this.retryQueue
             ? await this.retryQueue.defer(body).catch(() => false)
             : false;
         this.logger.error('[MediaPipelineEmitter] Failed to enqueue media resource', {
@@ -198,7 +248,7 @@ module.exports = {
           resourceUri: normalizedResourceUri,
           ownerId,
           willRetry: deferred,
-          error: error?.message || String(error)
+          error: (error as IngestError)?.message || String(error)
         });
         return false;
       }
@@ -206,7 +256,7 @@ module.exports = {
     },
 
     /** One POST to the pipeline's ingress; throws with `retryable` on failure. */
-    async sendIngest(body) {
+    async sendIngest(this: MediaPipelineEmitterServiceThis, body: string) {
       const response = await fetch(this.settings.mediaPipelineIngressUrl, {
         method: 'POST',
         headers: {
@@ -217,25 +267,29 @@ module.exports = {
         signal: AbortSignal.timeout(this.settings.requestTimeoutMs)
       });
       if (response.ok) return;
-      const error = new Error(`Media pipeline ingress returned HTTP ${response.status}`);
+      const error: Error & { retryable?: boolean } = new Error(
+        `Media pipeline ingress returned HTTP ${response.status}`
+      );
       error.retryable = response.status === 429 || response.status >= 500;
       throw error;
     },
 
-    async retryDeferredIngests() {
+    async retryDeferredIngests(this: MediaPipelineEmitterServiceThis) {
       if (!this.retryQueue || this.retryRunning) return;
       this.retryRunning = true;
       try {
-        const result = await this.retryQueue.runDue(body => this.sendIngest(body));
+        const result = await this.retryQueue.runDue(body => this.sendIngest(body as string));
         if (result.sent || result.dropped) this.logger.info('[MediaPipelineEmitter] Retried deferred ingests', result);
       } catch (error) {
-        this.logger.warn('[MediaPipelineEmitter] Deferred ingest retry failed', { error: error?.message || String(error) });
+        this.logger.warn('[MediaPipelineEmitter] Deferred ingest retry failed', {
+          error: (error as IngestError)?.message || String(error)
+        });
       } finally {
         this.retryRunning = false;
       }
     },
 
-    async retryWithBackoff(fn) {
+    async retryWithBackoff(this: MediaPipelineEmitterServiceThis, fn: () => Promise<unknown>) {
       const maxRetries = Math.max(0, this.settings.retries - 1);
 
       for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
@@ -243,7 +297,7 @@ module.exports = {
           await fn();
           return;
         } catch (error) {
-          const retryable = error?.retryable !== false;
+          const retryable = (error as IngestError)?.retryable !== false;
           if (!retryable || attempt >= maxRetries) {
             throw error;
           }
@@ -259,17 +313,17 @@ module.exports = {
   }
 };
 
-function isEligibleMediaResource(resourceUri, resource) {
+function isEligibleMediaResource(resourceUri: string, resource: unknown) {
   if (!resource || typeof resource !== 'object' || Array.isArray(resource)) {
     return false;
   }
 
-  const mimeType = extractMimeType(resource);
+  const mimeType = extractMimeType(resource as MediaResource);
   if (mimeType && !isSupportedMediaMime(mimeType)) {
     return false;
   }
 
-  const types = normalizeTypes(resource);
+  const types = normalizeTypes(resource as MediaResource);
   if (types.some(type => SEMAPPS_FILE_TYPES.has(type))) {
     return true;
   }
@@ -282,28 +336,38 @@ function isEligibleMediaResource(resourceUri, resource) {
   }
 }
 
-function extractOwnerId({ resource, webId, dataset, resourceUri }) {
+function extractOwnerId({
+  resource,
+  webId,
+  dataset,
+  resourceUri
+}: {
+  resource: unknown;
+  webId: unknown;
+  dataset: unknown;
+  resourceUri: string;
+}) {
   const attributedTo = extractFirstString(resource, ['attributedTo', 'owner', 'creator']);
   return attributedTo || webId || dataset || resourceUri;
 }
 
-function extractMimeType(resource) {
+function extractMimeType(resource: unknown) {
   return normalizeMimeType(extractFirstString(resource, ['mediaType', 'dcat:mediaType', 'dc:format', 'mimeType']));
 }
 
-function isSupportedMediaMime(mimeType) {
+function isSupportedMediaMime(mimeType: string) {
   return mimeType.startsWith('image/') || mimeType.startsWith('video/') || mimeType.startsWith('audio/');
 }
 
-function normalizeTypes(resource) {
+function normalizeTypes(resource: MediaResource | null | undefined) {
   const raw = resource?.type ?? resource?.['@type'];
   const values = Array.isArray(raw) ? raw : raw ? [raw] : [];
   return values.map(value => (typeof value === 'string' ? value.trim() : '')).filter(Boolean);
 }
 
-function extractFirstString(resource, keys) {
+function extractFirstString(resource: unknown, keys: string[]) {
   for (const key of keys) {
-    const raw = resource?.[key];
+    const raw = (resource as MediaResource | null | undefined)?.[key];
     const value = extractStringValue(raw);
     if (value) {
       return value;
@@ -312,7 +376,7 @@ function extractFirstString(resource, keys) {
   return '';
 }
 
-function extractStringValue(value) {
+function extractStringValue(value: unknown): string {
   if (typeof value === 'string') {
     const trimmed = value.trim();
     return trimmed || '';
@@ -330,9 +394,9 @@ function extractStringValue(value) {
   return '';
 }
 
-function extractBoolean(resource, keys) {
+function extractBoolean(resource: unknown, keys: string[]) {
   for (const key of keys) {
-    const raw = resource?.[key];
+    const raw = (resource as MediaResource | null | undefined)?.[key];
     if (typeof raw === 'boolean') {
       return raw;
     }
@@ -345,7 +409,7 @@ function extractBoolean(resource, keys) {
   return undefined;
 }
 
-function normalizeAbsoluteUrl(value) {
+function normalizeAbsoluteUrl(value: unknown) {
   if (typeof value !== 'string' || !value.trim()) {
     return null;
   }
@@ -361,13 +425,16 @@ function normalizeAbsoluteUrl(value) {
   }
 }
 
-function normalizeMimeType(value) {
+function normalizeMimeType(value: string) {
   if (!value) {
     return '';
   }
-  return value.split(';')[0].trim().toLowerCase();
+  return (value.split(';')[0] as string).trim().toLowerCase();
 }
 
-function sleep(ms) {
+function sleep(ms: number) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
+
+// Moleculer's service loader reads the default export.
+export default MediaPipelineEmitterService;

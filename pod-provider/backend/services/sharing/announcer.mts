@@ -1,23 +1,58 @@
-const path = require('path');
-const urlJoin = require('url-join');
-const { arrayOf } = require('@semapps/ldp');
-const { ACTIVITY_TYPES, ActivitiesHandlerMixin } = require('@semapps/activitypub');
-const { MIME_TYPES } = require('@semapps/mime-types');
-const { matchActivity } = require('@semapps/activitypub');
+import path from 'path';
+import urlJoin from 'url-join';
+import { arrayOf } from '@semapps/ldp';
+import { ACTIVITY_TYPES, ActivitiesHandlerMixin } from '@semapps/activitypub';
+import { MIME_TYPES } from '@semapps/mime-types';
+import { matchActivity } from '@semapps/activitypub';
 
-const getAnnouncesGroupUri = eventUri => {
+/** A resource, as LDP or ActivityPub actions answer it. */
+interface ResourceDocument {
+  id: string;
+  [key: string]: unknown;
+}
+/** The parts of an Announce activity the handlers read. */
+interface AnnounceActivity {
+  object: string | ResourceDocument;
+  target?: unknown;
+}
+/** The parts of an Offer of an Announce activity the handlers read. */
+interface OfferAnnounceActivity {
+  actor?: unknown;
+  target?: unknown;
+  object: { object: string | ResourceDocument; target?: unknown };
+}
+/** The parts of a Moleculer Context the actions and the activity handlers use. */
+interface AnnouncerContext {
+  params: { objectUri: string; dataset?: unknown };
+  call: <T = unknown>(action: string, params: Record<string, unknown>) => Promise<T>;
+}
+/** The parts of the service the actions and the activity handlers use. */
+interface AnnouncerServiceThis {
+  settings: {
+    announcesCollectionOptions: Record<string, unknown>;
+    announcersCollectionOptions: Record<string, unknown>;
+  };
+  broker: { call: (action: string, params: Record<string, unknown>) => Promise<unknown> };
+  logger: { warn: (message: string) => void; debug: (message: string) => void };
+  actions: Record<
+    'giveRightsAfterAnnouncesCollectionCreate' | 'giveRightsAfterAnnouncersCollectionCreate',
+    (params: Record<string, unknown>, opts: { parentCtx: AnnouncerContext }) => Promise<unknown>
+  >;
+}
+
+const getAnnouncesGroupUri = (eventUri: string) => {
   const uri = new URL(eventUri);
   uri.pathname = path.join('/_groups', uri.pathname, '/announces');
   return uri.toString();
 };
 
-const getAnnouncersGroupUri = eventUri => {
+const getAnnouncersGroupUri = (eventUri: string) => {
   const uri = new URL(eventUri);
   uri.pathname = path.join('/_groups', uri.pathname, '/announcers');
   return uri.toString();
 };
 
-module.exports = {
+export const AnnouncerService = {
   name: 'announcer',
   mixins: [ActivitiesHandlerMixin],
   settings: {
@@ -38,15 +73,15 @@ module.exports = {
   },
   dependencies: ['activitypub.collections-registry'],
   actions: {
-    async giveRightsAfterAnnouncesCollectionCreate(ctx) {
+    async giveRightsAfterAnnouncesCollectionCreate(this: AnnouncerServiceThis, ctx: AnnouncerContext) {
       const { objectUri } = ctx.params;
 
-      const object = await ctx.call('ldp.resource.awaitCreateComplete', {
+      const object = await ctx.call<ResourceDocument>('ldp.resource.awaitCreateComplete', {
         resourceUri: objectUri,
         predicates: ['apods:announces']
       });
 
-      const creator = await ctx.call('activitypub.actor.get', { actorUri: object['dc:creator'] });
+      const creator = await ctx.call<ResourceDocument>('activitypub.actor.get', { actorUri: object['dc:creator'] });
 
       const announcesGroupUri = getAnnouncesGroupUri(objectUri);
       const groupExist = await ctx.call('webacl.group.exist', { groupUri: announcesGroupUri, webId: 'system' });
@@ -80,10 +115,10 @@ module.exports = {
         });
       }
     },
-    async giveRightsAfterAnnouncersCollectionCreate(ctx) {
+    async giveRightsAfterAnnouncersCollectionCreate(this: AnnouncerServiceThis, ctx: AnnouncerContext) {
       const { objectUri } = ctx.params;
 
-      const object = await ctx.call('ldp.resource.awaitCreateComplete', {
+      const object = await ctx.call<ResourceDocument>('ldp.resource.awaitCreateComplete', {
         resourceUri: objectUri,
         predicates: ['apods:announcers', 'apods:announces']
       });
@@ -112,7 +147,7 @@ module.exports = {
         webId: object['dc:creator']
       });
     },
-    async updateCollectionsOptions(ctx) {
+    async updateCollectionsOptions(this: AnnouncerServiceThis, ctx: AnnouncerContext) {
       const { dataset } = ctx.params;
       await ctx.call('activitypub.collections-registry.updateCollectionsOptions', {
         collection: this.settings.announcesCollectionOptions,
@@ -126,7 +161,7 @@ module.exports = {
   },
   activities: {
     announce: {
-      async match(activity, fetcher) {
+      async match(this: AnnouncerServiceThis, activity: unknown, fetcher: unknown) {
         const { match, dereferencedActivity } = await matchActivity(
           {
             type: ACTIVITY_TYPES.ANNOUNCE
@@ -140,10 +175,10 @@ module.exports = {
         };
       },
       /** Add read rights to announced (reposted) object, if announcer is owner. */
-      async onEmit(ctx, activity, emitterUri) {
+      async onEmit(this: AnnouncerServiceThis, ctx: AnnouncerContext, activity: AnnounceActivity, emitterUri: string) {
         const resourceUri = typeof activity.object === 'string' ? activity.object : activity.object.id;
 
-        const resource = await ctx.call('ldp.resource.get', {
+        const resource = await ctx.call<ResourceDocument>('ldp.resource.get', {
           resourceUri,
           accept: MIME_TYPES.JSON,
           webId: emitterUri
@@ -162,7 +197,7 @@ module.exports = {
 
         // Add all targeted actors to the collection and WebACL group
         // TODO check if we could not use activity.to instead of activity.target (and change this everywhere)
-        for (let actorUri of arrayOf(activity.target)) {
+        for (const actorUri of arrayOf(activity.target)) {
           await ctx.call('activitypub.collection.add', {
             collectionUri: announcesCollectionUri,
             item: actorUri
@@ -180,13 +215,18 @@ module.exports = {
        * On receipt of an announce activity (repost), cache it in the remote store,
        *  and attach it to type-index registered containers..
        */
-      async onReceive(ctx, activity, recipientUri) {
+      async onReceive(
+        this: AnnouncerServiceThis,
+        ctx: AnnouncerContext,
+        activity: AnnounceActivity,
+        recipientUri: string
+      ) {
         const resourceUri = typeof activity.object === 'string' ? activity.object : activity.object.id;
 
         // Sometimes, when reposting, a recipient may be the original announcer
         // So ensure this is a remote resource before storing it locally
         if (!resourceUri.startsWith(urlJoin(recipientUri, '/'))) {
-          const resource = await ctx.call('ldp.resource.get', {
+          const resource = await ctx.call<ResourceDocument>('ldp.resource.get', {
             resourceUri,
             accept: MIME_TYPES.JSON,
             webId: recipientUri
@@ -200,17 +240,17 @@ module.exports = {
             });
           } catch (e) {
             this.logger.warn(
-              `Unable to cache remote object ${resourceUri} for actor ${recipientUri}. Message: ${e.message}`
+              `Unable to cache remote object ${resourceUri} for actor ${recipientUri}. Message: ${(e as Error).message}`
             );
           }
 
-          const expandedTypes = await ctx.call('jsonld.parser.expandTypes', {
+          const expandedTypes = await ctx.call<string[]>('jsonld.parser.expandTypes', {
             types: resource['@type'] || resource.type
           });
 
           // Go through all the resource's types and attach it to the corresponding container
           for (const expandedType of expandedTypes) {
-            let containersUris = await ctx.call('type-registrations.findContainersUris', {
+            const containersUris = await ctx.call<string[]>('type-registrations.findContainersUris', {
               type: expandedType,
               webId: recipientUri
             });
@@ -218,11 +258,11 @@ module.exports = {
             // If no container exist yet for this type, create it and register it in the TypeIndex
             if (containersUris.length === 0) {
               // Generate a path for the new container
-              const containerPath = await ctx.call('ldp.container.getPath', { resourceType: expandedType });
+              const containerPath = await ctx.call<string>('ldp.container.getPath', { resourceType: expandedType });
               this.logger.debug(`Automatically generated the path ${containerPath} for resource type ${expandedType}`);
 
               // Create the container and attach it to its parent(s)
-              const podUrl = await ctx.call('solid-storage.getUrl', { webId: recipientUri });
+              const podUrl = await ctx.call<string>('solid-storage.getUrl', { webId: recipientUri });
               containersUris[0] = urlJoin(podUrl, containerPath);
               await ctx.call('ldp.container.createAndAttach', { containerUri: containersUris[0], webId: recipientUri });
 
@@ -246,7 +286,7 @@ module.exports = {
       }
     },
     offerAnnounce: {
-      async match(activity, fetcher) {
+      async match(this: AnnouncerServiceThis, activity: unknown, fetcher: unknown) {
         const { match, dereferencedActivity } = await matchActivity(
           {
             type: ACTIVITY_TYPES.OFFER,
@@ -262,8 +302,8 @@ module.exports = {
           dereferencedActivity
         };
       },
-      async onEmit(ctx, activity) {
-        const object = await ctx.call('ldp.resource.get', {
+      async onEmit(this: AnnouncerServiceThis, ctx: AnnouncerContext, activity: OfferAnnounceActivity) {
+        const object = await ctx.call<ResourceDocument>('ldp.resource.get', {
           resourceUri: typeof activity.object.object === 'string' ? activity.object.object : activity.object.object.id,
           accept: MIME_TYPES.JSON
         });
@@ -278,7 +318,7 @@ module.exports = {
           await this.actions.giveRightsAfterAnnouncersCollectionCreate({ objectUri: object.id }, { parentCtx: ctx });
 
           // Add all announcers to the collection and WebACL group
-          for (let actorUri of arrayOf(activity.target)) {
+          for (const actorUri of arrayOf(activity.target)) {
             await ctx.call('activitypub.collection.add', {
               collectionUri: announcersCollectionUri,
               item: actorUri
@@ -287,13 +327,13 @@ module.exports = {
             await ctx.call('webacl.group.addMember', {
               groupUri: getAnnouncersGroupUri(object.id),
               memberUri: actorUri,
-              webId: activity.object.object['dc:creator']
+              webId: (activity.object.object as ResourceDocument)['dc:creator']
             });
           }
         }
       },
-      async onReceive(ctx, activity) {
-        const object = await ctx.call('ldp.resource.get', {
+      async onReceive(this: AnnouncerServiceThis, ctx: AnnouncerContext, activity: OfferAnnounceActivity) {
+        const object = await ctx.call<ResourceDocument>('ldp.resource.get', {
           resourceUri: typeof activity.object.object === 'string' ? activity.object.object : activity.object.object.id,
           accept: MIME_TYPES.JSON
         });
@@ -305,7 +345,7 @@ module.exports = {
             return;
           }
 
-          const creator = await ctx.call('activitypub.actor.get', { actorUri: object['dc:creator'] });
+          const creator = await ctx.call<ResourceDocument>('activitypub.actor.get', { actorUri: object['dc:creator'] });
 
           const isAnnouncer = await ctx.call('activitypub.collection.includes', {
             collectionUri: object['apods:announcers'],
@@ -329,3 +369,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default AnnouncerService;

@@ -1,4 +1,36 @@
-const { MoleculerError } = require('moleculer').Errors;
+import moleculer from 'moleculer';
+
+/** An identity binding, as identitybindings.list or the index query gives it. */
+type IdentityBinding = Record<string, unknown>;
+/** A decoded change cursor. */
+interface ChangeCursor {
+  version: number;
+  updatedAt: string;
+  canonicalAccountId: string;
+}
+/** The parts of a Moleculer Context the action and selectChangePage use. */
+interface IdentityChangesContext {
+  params: { since?: string; limit?: number };
+  call: (action: string, params: Record<string, unknown>, opts?: Record<string, unknown>) => Promise<unknown>;
+}
+/** The parts of the service the action and the methods use. */
+interface IdentityChangesServiceThis {
+  parseCursor: (value: unknown) => ChangeCursor | null;
+  legacyCheckpoint: (nextCursor: unknown, items: IdentityBinding[], since: unknown) => unknown;
+  encodeCursor: (entry: IdentityBinding) => string;
+  sparqlLiteral: (value: unknown) => string;
+  readBinding: (row: unknown, key: string) => string | boolean | null;
+  coerceBoolean: (value: unknown) => boolean | null;
+  selectChangePage: (
+    ctx: IdentityChangesContext,
+    cursor: ChangeCursor | null,
+    limit: number
+  ) => Promise<IdentityBinding[]>;
+  normalize: (binding: IdentityBinding | null | undefined) => Record<string, unknown> | null;
+  normalizeStatus: (status: unknown) => string;
+}
+
+const { MoleculerError } = moleculer.Errors;
 
 const APODS = 'http://activitypods.org/ns/core#';
 const DEFAULT_LIMIT = 100;
@@ -6,7 +38,7 @@ const MAX_LIMIT = 500;
 const CURSOR_VERSION = 2;
 const MAX_CURSOR_LENGTH = 4096;
 
-module.exports = {
+export const InternalIdentityChangesService = {
   name: 'internal-identity-changes',
 
   dependencies: ['identitybindings', 'triplestore'],
@@ -17,7 +49,7 @@ module.exports = {
         since: { type: 'string', optional: true },
         limit: { type: 'number', integer: true, positive: true, optional: true, convert: true }
       },
-      async handler(ctx) {
+      async handler(this: IdentityChangesServiceThis, ctx: IdentityChangesContext) {
         const limit = Math.max(1, Math.min(Number(ctx.params.limit) || DEFAULT_LIMIT, MAX_LIMIT));
         const cursor = this.parseCursor(ctx.params.since || null);
 
@@ -26,12 +58,12 @@ module.exports = {
         // all valid account IDs, so legacy cursors must remain on the old path.
         // New drains (no cursor) and v2 cursors use the bounded SPARQL page.
         if (cursor && cursor.version !== CURSOR_VERSION) {
-          const legacy = await ctx.call(
+          const legacy = (await ctx.call(
             'identitybindings.list',
             { since: ctx.params.since || null, limit },
             { parentCtx: ctx }
-          );
-          const legacyItems = Array.isArray(legacy?.items) ? legacy.items : [];
+          )) as { items?: unknown; nextCursor?: unknown } | null | undefined;
+          const legacyItems: IdentityBinding[] = Array.isArray(legacy?.items) ? legacy.items : [];
           return {
             items: legacyItems.map(binding => this.normalize(binding)),
             nextCursor: this.legacyCheckpoint(legacy?.nextCursor, legacyItems, ctx.params.since)
@@ -51,7 +83,7 @@ module.exports = {
   },
 
   methods: {
-    parseCursor(value) {
+    parseCursor(value: unknown) {
       if (!value) return null;
       try {
         // Buffer.from(..., 'base64url') silently skips characters outside the
@@ -87,7 +119,7 @@ module.exports = {
     // down the cursorless v2 path and replay the whole index. The checkpoint
     // stays in the unversioned legacy encoding so the consumer stays on the
     // ordering its earlier cursors came from.
-    legacyCheckpoint(nextCursor, items, since) {
+    legacyCheckpoint(nextCursor: unknown, items: IdentityBinding[], since: unknown) {
       if (typeof nextCursor === 'string' && nextCursor) return nextCursor;
       const last = items[items.length - 1];
       if (last?.updatedAt && last?.canonicalAccountId) {
@@ -99,7 +131,7 @@ module.exports = {
       return since || null;
     },
 
-    encodeCursor(entry) {
+    encodeCursor(entry: IdentityBinding) {
       return Buffer.from(
         JSON.stringify({
           v: CURSOR_VERSION,
@@ -110,26 +142,34 @@ module.exports = {
       ).toString('base64url');
     },
 
-    sparqlLiteral(value) {
+    sparqlLiteral(value: unknown) {
       return JSON.stringify(String(value));
     },
 
-    readBinding(row, key) {
-      const value = row?.[key];
+    readBinding(row: unknown, key: string) {
+      const value = (row as Record<string, unknown> | null | undefined)?.[key];
       if (typeof value === 'string' || typeof value === 'boolean') return value;
-      if (value && typeof value === 'object' && typeof value.value === 'string') return value.value;
+      if (value && typeof value === 'object' && typeof (value as { value?: unknown }).value === 'string')
+        return (value as { value: string }).value;
       return null;
     },
 
-    coerceBoolean(value) {
+    coerceBoolean(value: unknown) {
       if (typeof value === 'boolean') return value;
-      const normalized = String(value ?? '').trim().toLowerCase();
+      const normalized = String(value ?? '')
+        .trim()
+        .toLowerCase();
       if (normalized === 'true' || normalized === '1') return true;
       if (normalized === 'false' || normalized === '0') return false;
       return null;
     },
 
-    async selectChangePage(ctx, cursor, limit) {
+    async selectChangePage(
+      this: IdentityChangesServiceThis,
+      ctx: IdentityChangesContext,
+      cursor: ChangeCursor | null,
+      limit: number
+    ) {
       const cursorFilter = cursor
         ? `FILTER(\n              ?updatedAt > ${this.sparqlLiteral(cursor.updatedAt)} ||\n              (?updatedAt = ${this.sparqlLiteral(cursor.updatedAt)} &&\n               ?canonicalAccountId > ${this.sparqlLiteral(cursor.canonicalAccountId)})\n            )`
         : '';
@@ -206,7 +246,7 @@ module.exports = {
         .filter(entry => entry.canonicalAccountId && entry.updatedAt);
     },
 
-    normalize(binding) {
+    normalize(this: IdentityChangesServiceThis, binding: IdentityBinding | null | undefined) {
       if (!binding) return null;
 
       return {
@@ -217,8 +257,7 @@ module.exports = {
         atprotoDid: binding.atprotoDid,
         atprotoHandle: binding.atprotoHandle,
         atprotoSource: binding.atprotoSource || 'local',
-        atprotoManaged:
-          typeof binding.atprotoManaged === 'boolean' ? binding.atprotoManaged : true,
+        atprotoManaged: typeof binding.atprotoManaged === 'boolean' ? binding.atprotoManaged : true,
         atprotoPdsUrl: binding.atprotoPdsUrl || null,
         atSigningKeyRef: binding.atSigningKeyRef,
         atRotationKeyRef: binding.atRotationKeyRef,
@@ -233,7 +272,7 @@ module.exports = {
       };
     },
 
-    normalizeStatus(status) {
+    normalizeStatus(status: unknown) {
       if (status === 'active') return 'active';
       if (status === 'suspended') return 'disabled';
       if (status === 'deactivated') return 'disabled';
@@ -241,3 +280,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default InternalIdentityChangesService;

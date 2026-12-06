@@ -1,8 +1,45 @@
-'use strict';
+import crypto from 'crypto';
+import moleculerWeb from 'moleculer-web';
+import moleculer from 'moleculer';
 
-const crypto = require('crypto');
-const { Errors: WebErrors } = require('moleculer-web');
-const { MoleculerError } = require('moleculer').Errors;
+/**
+ * moleculer-web's errors, as the route hook uses them. Its declarations give UnAuthorizedError two parameters;
+ * the hook passes a third, which the constructor ignores.
+ */
+interface WebErrorsUsed {
+  UnAuthorizedError: new (type: string, data: unknown, message: string) => Error;
+  ERR_INVALID_TOKEN: string;
+}
+/** Why a topic was refused. */
+interface TopicDenial {
+  topic: string;
+  reasonCode: string;
+  message: string;
+}
+/** The decision on one topic. */
+interface TopicDecision {
+  allowed: boolean;
+  denied?: TopicDenial;
+}
+/** The parts of a Moleculer Context the action and the method use. */
+interface TopicAuthorizationContext {
+  params?: { principal?: unknown; topics?: unknown };
+  meta: { $responseHeaders?: Record<string, string> };
+}
+/** The parts of the HTTP request the route hook reads. */
+interface TopicAuthorizationRequest {
+  headers: { authorization?: string; Authorization?: string };
+}
+/** The parts of the service the lifecycle handler and the action use. */
+interface TopicAuthorizationServiceThis {
+  settings: { auth: { bearerToken: string }; routePath: string };
+  broker: { call: (action: string, params: Record<string, unknown>) => Promise<unknown> };
+  logger: { info: (message: string) => void; warn: (message: string) => void };
+  applyResponseHeaders: (ctx: TopicAuthorizationContext) => void;
+}
+
+const { Errors: WebErrors } = moleculerWeb as unknown as { Errors: WebErrorsUsed };
+const { MoleculerError } = moleculer.Errors;
 
 const PHASE1_TOPIC_NOTIFICATIONS = 'notifications';
 const PHASE1_TOPIC_PERSONAL_FEED = 'feeds/personal';
@@ -20,13 +57,13 @@ const PHASE1_TOPICS = new Set([
   PHASE1_TOPIC_GLOBAL_FEED
 ]);
 
-function parseBearerToken(value) {
+function parseBearerToken(value: unknown) {
   if (!value || typeof value !== 'string') return null;
   const match = /^Bearer\s+(\S+)$/i.exec(value.trim());
   return match ? match[1] : null;
 }
 
-function safeTokenEquals(expected, provided) {
+function safeTokenEquals(expected: unknown, provided: unknown) {
   if (!expected || !provided) return false;
   const left = Buffer.from(String(expected), 'utf8');
   const right = Buffer.from(String(provided), 'utf8');
@@ -38,7 +75,7 @@ function safeTokenEquals(expected, provided) {
   return left.length === right.length && crypto.timingSafeEqual(leftPadded, rightPadded);
 }
 
-function normalizePrincipal(value) {
+function normalizePrincipal(value: unknown) {
   if (typeof value !== 'string') return null;
   const trimmed = value.trim();
   if (!trimmed || trimmed.length > 4096) return null;
@@ -54,7 +91,7 @@ function normalizePrincipal(value) {
   }
 }
 
-function normalizeTopics(value) {
+function normalizeTopics(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
   return Array.from(
     new Set(
@@ -67,7 +104,7 @@ function normalizeTopics(value) {
   ).sort();
 }
 
-function authorizeTopic(topic) {
+function authorizeTopic(topic: string): TopicDecision {
   if (PHASE1_TOPICS.has(topic)) {
     return { allowed: true };
   }
@@ -78,9 +115,9 @@ function authorizeTopic(topic) {
 
   if (isBoundedWildcardTopic(topic)) {
     const segments = splitTopicSegments(topic);
-    const wildcardIndex = firstWildcardIndex(segments);
+    const wildcardIndex = firstWildcardIndex(segments as string[]);
 
-    if (!looksLikeAuthoritySegment(segments[0])) {
+    if (!looksLikeAuthoritySegment((segments as string[])[0])) {
       return deny(
         topic,
         'wildcard_namespace_forbidden',
@@ -102,7 +139,7 @@ function authorizeTopic(topic) {
   return deny(topic, 'unsupported_topic', 'The requested topic is not part of the supported streaming surface');
 }
 
-function deny(topic, reasonCode, message) {
+function deny(topic: string, reasonCode: string, message: string) {
   return {
     allowed: false,
     denied: {
@@ -113,7 +150,7 @@ function deny(topic, reasonCode, message) {
   };
 }
 
-function isExactUriTopic(topic) {
+function isExactUriTopic(topic: unknown) {
   if (typeof topic !== 'string' || !topic || PHASE1_TOPICS.has(topic) || hasWildcardSegments(topic)) {
     return false;
   }
@@ -127,7 +164,7 @@ function isExactUriTopic(topic) {
   return looksLikeAuthoritySegment(authority) && rest.every(isValidExactTopicSegment);
 }
 
-function isBoundedWildcardTopic(topic) {
+function isBoundedWildcardTopic(topic: unknown) {
   if (typeof topic !== 'string' || !topic || !hasWildcardSegments(topic)) {
     return false;
   }
@@ -159,7 +196,7 @@ function isBoundedWildcardTopic(topic) {
   return wildcardCount > 0 && wildcardCount <= 4;
 }
 
-function splitTopicSegments(topic) {
+function splitTopicSegments(topic: unknown) {
   if (typeof topic !== 'string') return null;
   const trimmed = topic.trim();
   if (!trimmed || trimmed.length > 4096) return null;
@@ -169,16 +206,16 @@ function splitTopicSegments(topic) {
   return segments;
 }
 
-function firstWildcardIndex(segments) {
+function firstWildcardIndex(segments: string[]) {
   return segments.findIndex(segment => segment === '+' || segment === '#');
 }
 
-function hasWildcardSegments(topic) {
+function hasWildcardSegments(topic: unknown) {
   const segments = splitTopicSegments(topic);
   return !!segments && segments.some(segment => segment === '+' || segment === '#');
 }
 
-function looksLikeAuthoritySegment(segment) {
+function looksLikeAuthoritySegment(segment: string | undefined) {
   if (!segment || segment.length > 255 || /[+#]/.test(segment) || containsControlOrWhitespace(segment)) {
     return false;
   }
@@ -186,7 +223,7 @@ function looksLikeAuthoritySegment(segment) {
   return /^(localhost|(\d{1,3}\.){3}\d{1,3}|[a-z0-9.-]+)(:\d{1,5})?$/i.test(segment);
 }
 
-function isValidExactTopicSegment(segment) {
+function isValidExactTopicSegment(segment: string | undefined) {
   if (!segment || segment.length > 255 || segment === '+' || segment === '#') {
     return false;
   }
@@ -196,12 +233,12 @@ function isValidExactTopicSegment(segment) {
   return !containsControlOrWhitespace(segment);
 }
 
-function containsControlOrWhitespace(value) {
+function containsControlOrWhitespace(value: string) {
   // eslint-disable-next-line no-control-regex -- Deliberately match individual control or ignorable code points at this input boundary.
   return /[\u0000-\u001f\u007f\s]/u.test(value);
 }
 
-module.exports = {
+export const StreamingTopicAuthorizationService = {
   name: 'streaming-topic-authorization',
 
   dependencies: ['api'],
@@ -213,7 +250,7 @@ module.exports = {
     routePath: '/api/internal/streaming'
   },
 
-  async started() {
+  async started(this: TopicAuthorizationServiceThis) {
     const bearerToken = this.settings.auth.bearerToken;
 
     if (!bearerToken) {
@@ -229,7 +266,7 @@ module.exports = {
         authorization: false,
         authentication: false,
         bodyParsers: { json: { strict: false, limit: '64kb' } },
-        onBeforeCall: (_ctx, _route, req) => {
+        onBeforeCall: (_ctx: unknown, _route: unknown, req: TopicAuthorizationRequest) => {
           const token = parseBearerToken(req.headers.authorization || req.headers.Authorization);
           if (!safeTokenEquals(bearerToken, token)) {
             throw new WebErrors.UnAuthorizedError(WebErrors.ERR_INVALID_TOKEN, null, 'Unauthorized');
@@ -248,7 +285,7 @@ module.exports = {
   },
 
   actions: {
-    async authorizeTopics(ctx) {
+    async authorizeTopics(this: TopicAuthorizationServiceThis, ctx: TopicAuthorizationContext) {
       this.applyResponseHeaders(ctx);
 
       const principal = normalizePrincipal(ctx.params?.principal);
@@ -261,8 +298,8 @@ module.exports = {
         throw new MoleculerError('topics must contain at least one supported streaming topic', 400, 'INVALID_TOPICS');
       }
 
-      const allowedTopics = [];
-      const deniedTopics = [];
+      const allowedTopics: string[] = [];
+      const deniedTopics: (TopicDenial | undefined)[] = [];
 
       for (const topic of requestedTopics) {
         const decision = authorizeTopic(topic);
@@ -281,7 +318,7 @@ module.exports = {
   },
 
   methods: {
-    applyResponseHeaders(ctx) {
+    applyResponseHeaders(ctx: TopicAuthorizationContext) {
       ctx.meta.$responseHeaders = {
         ...(ctx.meta.$responseHeaders || {}),
         'Cache-Control': 'no-store',
@@ -291,3 +328,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default StreamingTopicAuthorizationService;

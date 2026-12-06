@@ -1,7 +1,41 @@
-const fs = require('fs');
-const path = require('path');
+import fs from 'fs';
+import path from 'path';
 
-module.exports = {
+/** What the scheduler keeps in its state file. */
+interface SchedulerState {
+  lastRunPeriod: string | null;
+  lastRunAt: string | null;
+  deliveredCount: number;
+  skippedCount: number;
+  failedCount: number;
+}
+/** The parts of the service the lifecycle handlers, the actions and the methods use. */
+interface ModerationSummarySchedulerServiceThis {
+  settings: {
+    enabled: boolean;
+    checkIntervalMs: number;
+    scheduleDayOfMonthUtc: number;
+    scheduleHourUtc: number;
+    stateDir: string;
+    stateFileName: string;
+  };
+  broker: { call: <T = unknown>(action: string, params?: Record<string, unknown>) => Promise<T> };
+  logger: {
+    info: (message: string, detail?: Record<string, unknown>) => void;
+    warn: (message: string, detail: Record<string, unknown>) => void;
+  };
+  _timer: ReturnType<typeof setInterval> | null;
+  _running: boolean;
+  _state: SchedulerState;
+  stateFilePath: () => string;
+  currentPeriodKey: (now?: Date) => string;
+  isInScheduleWindow: (now?: Date) => boolean;
+  loadState: () => Promise<SchedulerState>;
+  saveState: () => Promise<void>;
+  runScheduledDispatch: (options?: { force?: boolean }) => Promise<Record<string, unknown>>;
+}
+
+export const ModerationSummarySchedulerService = {
   name: 'moderation-summary-scheduler',
   dependencies: ['user-settings-api', 'auth.account'],
 
@@ -14,7 +48,7 @@ module.exports = {
     stateFileName: 'moderation-summary-schedule-state.json'
   },
 
-  created() {
+  created(this: ModerationSummarySchedulerServiceThis) {
     this._timer = null;
     this._running = false;
     this._state = {
@@ -26,7 +60,7 @@ module.exports = {
     };
   },
 
-  async started() {
+  async started(this: ModerationSummarySchedulerServiceThis) {
     if (!this.settings.enabled) {
       this.logger.info('[ModerationSummaryScheduler] Disabled by configuration');
       return;
@@ -36,7 +70,7 @@ module.exports = {
 
     this._timer = setInterval(
       () => {
-        this.runScheduledDispatch().catch(error => {
+        this.runScheduledDispatch().catch((error: Error | undefined) => {
           this.logger.warn('[ModerationSummaryScheduler] Scheduled dispatch failed', {
             error: error?.message
           });
@@ -45,14 +79,14 @@ module.exports = {
       Math.max(60 * 1000, this.settings.checkIntervalMs)
     );
 
-    this.runScheduledDispatch().catch(error => {
+    this.runScheduledDispatch().catch((error: Error | undefined) => {
       this.logger.warn('[ModerationSummaryScheduler] Initial dispatch check failed', {
         error: error?.message
       });
     });
   },
 
-  async stopped() {
+  async stopped(this: ModerationSummarySchedulerServiceThis) {
     if (this._timer) {
       clearInterval(this._timer);
       this._timer = null;
@@ -60,12 +94,12 @@ module.exports = {
   },
 
   actions: {
-    async runNow(ctx) {
+    async runNow(this: ModerationSummarySchedulerServiceThis, ctx: { params?: { force?: unknown } }) {
       const force = Boolean(ctx.params?.force);
       return this.runScheduledDispatch({ force });
     },
 
-    async status() {
+    async status(this: ModerationSummarySchedulerServiceThis) {
       return {
         enabled: this.settings.enabled,
         running: this._running,
@@ -79,7 +113,7 @@ module.exports = {
   },
 
   methods: {
-    stateFilePath() {
+    stateFilePath(this: ModerationSummarySchedulerServiceThis) {
       return path.join(this.settings.stateDir, this.settings.stateFileName);
     },
 
@@ -89,13 +123,13 @@ module.exports = {
       return `${year}-${month}`;
     },
 
-    isInScheduleWindow(now = new Date()) {
+    isInScheduleWindow(this: ModerationSummarySchedulerServiceThis, now = new Date()) {
       return (
         now.getUTCDate() === this.settings.scheduleDayOfMonthUtc && now.getUTCHours() === this.settings.scheduleHourUtc
       );
     },
 
-    async loadState() {
+    async loadState(this: ModerationSummarySchedulerServiceThis) {
       try {
         const content = await fs.promises.readFile(this.stateFilePath(), 'utf8');
         const parsed = JSON.parse(content);
@@ -112,12 +146,12 @@ module.exports = {
       return { ...this._state };
     },
 
-    async saveState() {
+    async saveState(this: ModerationSummarySchedulerServiceThis) {
       await fs.promises.mkdir(this.settings.stateDir, { recursive: true });
       await fs.promises.writeFile(this.stateFilePath(), JSON.stringify(this._state, null, 2), 'utf8');
     },
 
-    async runScheduledDispatch({ force = false } = {}) {
+    async runScheduledDispatch(this: ModerationSummarySchedulerServiceThis, { force = false } = {}) {
       if (!this.settings.enabled) {
         return { skipped: true, reason: 'disabled' };
       }
@@ -144,18 +178,21 @@ module.exports = {
       let failedCount = 0;
 
       try {
-        const accounts = await this.broker.call('auth.account.find');
+        const accounts = await this.broker.call<({ webId?: string } | null | undefined)[]>('auth.account.find');
 
         for (const account of accounts) {
           const webId = account?.webId;
           if (!webId) continue;
 
           try {
-            const result = await this.broker.call('user-settings-api.dispatchMonthlyModerationSummary', {
-              webId,
-              force,
-              reason: force ? 'manual-scheduler' : 'scheduled'
-            });
+            const result = await this.broker.call<{ delivered?: unknown; skipped?: unknown } | null | undefined>(
+              'user-settings-api.dispatchMonthlyModerationSummary',
+              {
+                webId,
+                force,
+                reason: force ? 'manual-scheduler' : 'scheduled'
+              }
+            );
 
             if (result?.delivered) deliveredCount += 1;
             else if (result?.skipped) skippedCount += 1;
@@ -164,7 +201,7 @@ module.exports = {
             failedCount += 1;
             this.logger.warn('[ModerationSummaryScheduler] Per-user delivery failed', {
               webId,
-              error: error?.message
+              error: (error as Error | undefined)?.message
             });
           }
         }
@@ -200,3 +237,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default ModerationSummarySchedulerService;

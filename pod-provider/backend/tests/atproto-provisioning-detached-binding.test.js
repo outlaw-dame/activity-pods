@@ -135,7 +135,7 @@ describe('identity projection of a detached binding', () => {
     const {
       InternalIdentityProjectionService: projection
     } = require('../services/internal-identity-projection.service.mts');
-    const changes = require('../services/internal-identity-changes.service');
+    const { InternalIdentityChangesService: changes } = require('../services/internal-identity-changes.service.mts');
     for (const normalize of [projection.methods.normalize, changes.methods.normalize]) {
       const out = normalize.call(
         { normalizeStatus: projection.methods.normalizeStatus },

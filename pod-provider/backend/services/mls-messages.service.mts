@@ -1,5 +1,3 @@
-'use strict';
-
 /**
  * MLS Messages Service
  *
@@ -25,9 +23,38 @@
  *     → void
  */
 
-const crypto = require('crypto');
-const { getDatasetFromUri } = require('@semapps/ldp');
-const { retryWithBackoff } = require('../utils/backoff.mts');
+import crypto from 'crypto';
+import { getDatasetFromUri } from '@semapps/ldp';
+import { retryWithBackoff } from '../utils/backoff.mts';
+
+/** The parts of an error isRetryable reads. */
+interface RetryableError {
+  code?: unknown;
+  name?: unknown;
+  message?: unknown;
+}
+/** The parameters the actions read. */
+interface MlsMessagesParams {
+  actorUri: string;
+  senderUri: string;
+  type: string;
+  content: string;
+  externalId?: unknown;
+  messageId: string;
+}
+/** The parts of a Moleculer Context the actions and the methods use. */
+interface MlsMessagesContext {
+  params: MlsMessagesParams;
+  call: (action: string, params: Record<string, unknown>) => Promise<unknown>;
+}
+/** The parts of the service the actions and the methods use. */
+interface MlsMessagesServiceThis {
+  logger: { debug: (message: string, detail: Record<string, unknown>) => void };
+  triQuery: (ctx: MlsMessagesContext, query: string, dataset: string | undefined) => Promise<unknown>;
+  triUpdate: (ctx: MlsMessagesContext, query: string, dataset: string | undefined) => Promise<unknown>;
+  requireActorUri: (actorUri: unknown) => void;
+  requireSenderUri: (senderUri: unknown) => void;
+}
 
 const MLS_NS = 'https://purl.archive.org/socialweb/mls#';
 const DCTERMS_NS = 'http://purl.org/dc/terms/';
@@ -42,57 +69,58 @@ const VALID_MLS_TYPES = new Set(['PublicMessage', 'PrivateMessage', 'Welcome', '
 // Base64 alphabet validation (strict — only characters in RFC 4648)
 const BASE64_RE = /^[A-Za-z0-9+/]+=*$/;
 
-function isRetryable(err) {
+function isRetryable(err: RetryableError | null | undefined) {
   const code = Number(err?.code);
   if (err?.name === 'TimeoutError') return true;
   if (Number.isFinite(code) && (code === 408 || code === 425 || code === 429 || code >= 500)) return true;
   return /timeout|temporar|unavailable|econn|socket/i.test(String(err?.message || ''));
 }
 
-function sparqlStr(value) {
+function sparqlStr(value: unknown) {
   return JSON.stringify(String(value));
 }
 
-function messagesGraph(actorUri) {
+function messagesGraph(actorUri: string) {
   return `${actorUri.replace(/\/$/, '')}/mls-messages`;
 }
 
-function messageNodeUri(actorUri, id) {
+function messageNodeUri(actorUri: string, id: string) {
   return `${actorUri.replace(/\/$/, '')}/mls-messages/${id}`;
 }
 
-function readBinding(row, key) {
-  const v = row?.[key];
+function readBinding(row: unknown, key: string) {
+  const v = (row as Record<string, unknown> | null | undefined)?.[key];
   if (typeof v === 'string') return v;
-  if (v && typeof v === 'object' && typeof v.value === 'string') return v.value;
+  if (v && typeof v === 'object' && typeof (v as { value?: unknown }).value === 'string')
+    return (v as { value: string }).value;
   return null;
 }
 
-module.exports = {
+export const MlsMessagesService = {
   name: 'mls.messages',
 
   dependencies: ['triplestore', 'auth.account', 'activitypub.actor'],
 
   methods: {
-    async triQuery(ctx, query, dataset) {
+    async triQuery(ctx: MlsMessagesContext, query: string, dataset: string | undefined) {
       return retryWithBackoff(() => ctx.call('triplestore.query', { query, dataset, webId: 'system' }), {
         maxRetries: 3,
         baseDelayMs: 60,
         maxDelayMs: 1200,
-        retryIf: isRetryable
+        retryIf: isRetryable as (error: unknown) => boolean
       });
     },
 
-    async triUpdate(ctx, query, dataset) {
+    async triUpdate(ctx: MlsMessagesContext, query: string, dataset: string | undefined) {
       return retryWithBackoff(() => ctx.call('triplestore.update', { query, dataset, webId: 'system' }), {
         maxRetries: 3,
         baseDelayMs: 60,
         maxDelayMs: 1200,
-        retryIf: isRetryable
+        retryIf: isRetryable as (error: unknown) => boolean
       });
     },
 
-    requireActorUri(actorUri) {
+    requireActorUri(actorUri: unknown) {
       if (!actorUri || typeof actorUri !== 'string') throw new Error('actorUri is required');
       try {
         const p = new URL(actorUri);
@@ -102,7 +130,7 @@ module.exports = {
       }
     },
 
-    requireSenderUri(senderUri) {
+    requireSenderUri(senderUri: unknown) {
       if (!senderUri || typeof senderUri !== 'string') throw new Error('senderUri is required');
       try {
         const p = new URL(senderUri);
@@ -118,7 +146,7 @@ module.exports = {
      * Store an incoming encrypted MLS message delivered to an actor.
      * The service stores the ciphertext; it never decrypts.
      */
-    async deliver(ctx) {
+    async deliver(this: MlsMessagesServiceThis, ctx: MlsMessagesContext) {
       const { actorUri, senderUri, type, content, externalId } = ctx.params;
 
       this.requireActorUri(actorUri);
@@ -176,7 +204,7 @@ module.exports = {
      * List all stored messages for an actor, newest first.
      * Returns public metadata + ciphertext; private keys never stored here.
      */
-    async list(ctx) {
+    async list(this: MlsMessagesServiceThis, ctx: MlsMessagesContext) {
       const { actorUri } = ctx.params;
       this.requireActorUri(actorUri);
 
@@ -217,7 +245,7 @@ module.exports = {
     /**
      * Hard-delete a specific message from an actor's message store.
      */
-    async delete(ctx) {
+    async delete(this: MlsMessagesServiceThis, ctx: MlsMessagesContext) {
       const { actorUri, messageId } = ctx.params;
       this.requireActorUri(actorUri);
 
@@ -243,3 +271,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default MlsMessagesService;

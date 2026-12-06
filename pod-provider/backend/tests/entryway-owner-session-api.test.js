@@ -1,7 +1,7 @@
 const crypto = require('node:crypto');
 const { calculateJwkThumbprint, exportJWK, generateKeyPair, importJWK, jwtVerify } = require('jose');
 
-const service = require('../services/entryway-owner-session-api.service');
+const { EntrywayOwnerSessionApiService: service } = require('../services/entryway-owner-session-api.service.mts');
 
 describe('Entryway Solid-OIDC owner-session proof', () => {
   let privateJwk;

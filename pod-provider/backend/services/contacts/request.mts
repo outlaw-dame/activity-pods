@@ -1,35 +1,66 @@
-const {
-  ACTIVITY_TYPES,
-  ACTOR_TYPES,
-  ActivitiesHandlerMixin,
-  OBJECT_TYPES,
-  matchActivity
-} = require('@semapps/activitypub');
-const { arrayOf } = require('@semapps/ldp');
-const {
-  CONTACT_REQUEST,
-  ACCEPT_CONTACT_REQUEST,
-  REJECT_CONTACT_REQUEST,
-  IGNORE_CONTACT_REQUEST
-} = require('../../config/patterns');
-const {
-  CONTACT_REQUEST_MAPPING,
-  ACCEPT_CONTACT_REQUEST_MAPPING,
-  AUTO_ACCEPTED_CONTACT_REQUEST_MAPPING
-} = require('../../config/mappings');
-const { MIME_TYPES } = require('@semapps/mime-types');
-const { MoleculerError } = require('moleculer').Errors;
-const {
-  isEnabled: isActorBindingEnabled,
+import { createRequire } from 'node:module';
+import { ACTIVITY_TYPES, ACTOR_TYPES, ActivitiesHandlerMixin, OBJECT_TYPES, matchActivity } from '@semapps/activitypub';
+import { arrayOf } from '@semapps/ldp';
+// eslint-disable-next-line @typescript-eslint/no-unused-vars -- imported as before, though unused
+import { MIME_TYPES } from '@semapps/mime-types';
+import moleculer from 'moleculer';
+import {
+  isEnabled as isActorBindingEnabled,
   idOf,
   isOnActorPod,
   inboundIdRefusalReason,
   names,
   namesOnly
-} = require('../../lib/actor-binding.mts');
+} from '../../lib/actor-binding.mts';
 
-/** @type {import('moleculer').ServiceSchema} */
-module.exports = {
+/** The parts of a contact request activity, or of an activity about one, the handlers read. */
+interface ContactActivity {
+  id?: string;
+  actor?: unknown;
+  to?: unknown;
+  target?: unknown;
+  capability?: unknown;
+  context?: unknown;
+  object: ContactActivity;
+}
+/** An ActivityPub actor or a stored activity, as the actions the handlers call answer it. */
+type ApDocument = Record<string, unknown>;
+/** The parts of a Moleculer Context the action, the activity handlers and the methods use. */
+interface ContactRequestContext {
+  params: { dataset?: unknown };
+  call: <T = unknown>(action: string, params: Record<string, unknown>) => Promise<T>;
+}
+/** The parts of the service the lifecycle handler, the action, the activity handlers and the methods use. */
+interface ContactRequestServiceThis {
+  settings: {
+    contactsCollectionOptions: Record<string, unknown>;
+    contactRequestsCollectionOptions: Record<string, unknown>;
+    rejectedContactsCollectionOptions: Record<string, unknown>;
+  };
+  broker: { call: (action: string, params: Record<string, unknown>) => Promise<unknown> };
+  logger: { warn: (message: string, detail: Record<string, unknown>) => void };
+  acceptedRequestRefusalReason: (
+    ctx: ContactRequestContext,
+    activity: ContactActivity,
+    emitter: ApDocument,
+    emitterUri: string
+  ) => Promise<string | null>;
+  answeredRequestRefusalReason: (
+    ctx: ContactRequestContext,
+    activity: ContactActivity,
+    recipientUri: string
+  ) => Promise<string | null>;
+}
+
+// config/patterns.js and config/mappings.js are still CommonJS.
+const require = createRequire(import.meta.url);
+const { CONTACT_REQUEST, ACCEPT_CONTACT_REQUEST, REJECT_CONTACT_REQUEST, IGNORE_CONTACT_REQUEST } =
+  require('../../config/patterns.js') as Record<string, Record<string, unknown>>;
+const { CONTACT_REQUEST_MAPPING, ACCEPT_CONTACT_REQUEST_MAPPING, AUTO_ACCEPTED_CONTACT_REQUEST_MAPPING } =
+  require('../../config/mappings.js') as Record<string, Record<string, unknown>>;
+const { MoleculerError } = moleculer.Errors;
+
+export const ContactRequestService = {
   name: 'contacts.request',
   mixins: [ActivitiesHandlerMixin],
   settings: {
@@ -59,7 +90,7 @@ module.exports = {
     }
   },
   dependencies: ['activitypub.collections-registry', 'webacl'],
-  async started() {
+  async started(this: ContactRequestServiceThis) {
     await this.broker.call('activitypub.collections-registry.register', this.settings.contactsCollectionOptions);
     await this.broker.call('activitypub.collections-registry.register', this.settings.contactRequestsCollectionOptions);
     await this.broker.call(
@@ -68,7 +99,7 @@ module.exports = {
     );
   },
   actions: {
-    async updateCollectionsOptions(ctx) {
+    async updateCollectionsOptions(this: ContactRequestServiceThis, ctx: ContactRequestContext) {
       const { dataset } = ctx.params;
       await ctx.call('activitypub.collections-registry.updateCollectionsOptions', {
         collection: this.settings.contactsCollectionOptions,
@@ -88,9 +119,14 @@ module.exports = {
     contactRequest: {
       match: CONTACT_REQUEST,
 
-      async onEmit(ctx, activity, emitterUri) {
+      async onEmit(
+        this: ContactRequestServiceThis,
+        ctx: ContactRequestContext,
+        activity: ContactActivity,
+        emitterUri: string
+      ) {
         // Add the user to the contacts WebACL group so he can see my profile
-        for (let targetUri of arrayOf(activity.target)) {
+        for (const targetUri of arrayOf(activity.target)) {
           await ctx.call('webacl.group.addMember', {
             groupSlug: `${new URL(emitterUri).pathname}/contacts`,
             memberUri: targetUri,
@@ -98,7 +134,12 @@ module.exports = {
           });
         }
       },
-      async onReceive(ctx, activity, recipientUri) {
+      async onReceive(
+        this: ContactRequestServiceThis,
+        ctx: ContactRequestContext,
+        activity: ContactActivity,
+        recipientUri: string
+      ) {
         // Contact requests with capabilities are assumed to be coming from invite links. Those are handled separately below.
         if (activity.capability) return;
 
@@ -111,7 +152,7 @@ module.exports = {
           return;
         }
 
-        const recipient = await ctx.call('activitypub.actor.get', { actorUri: recipientUri });
+        const recipient = await ctx.call<ApDocument>('activitypub.actor.get', { actorUri: recipientUri });
 
         // If the actor is already in my contacts, ignore this request (may happen for automatic post-event requests)
         if (
@@ -141,14 +182,14 @@ module.exports = {
         }
 
         // Check that a request by the same actor is not already waiting (if so, ignore it)
-        const collection = await ctx.call('activitypub.collection.get', {
+        const collection = await ctx.call<ApDocument | null | undefined>('activitypub.collection.get', {
           resourceUri: recipient['apods:contactRequests'],
           webId: recipientUri
         });
         if (
           collection &&
           arrayOf(collection.items).length > 0 &&
-          arrayOf(collection.items).find(a => a.actor === activity.actor)
+          arrayOf(collection.items).find((a: ApDocument) => a.actor === activity.actor)
         ) {
           return;
         }
@@ -168,10 +209,11 @@ module.exports = {
     },
     inviteLinkContactRequest: {
       match: CONTACT_REQUEST,
-      async capabilityGrantMatchFnGenerator({ recipientUri, activity }) {
+      // eslint-disable-next-line @typescript-eslint/no-unused-vars -- the generator is passed the activity too
+      async capabilityGrantMatchFnGenerator({ recipientUri, activity }: { recipientUri: string; activity: unknown }) {
         // Generate a function that is called on each ActivityGrant of the activity's capability.
 
-        return async grant => {
+        return async (grant: unknown) => {
           // Verify that the recipient issued the grant with the following structure.
           const { match } = await matchActivity(
             {
@@ -186,14 +228,19 @@ module.exports = {
               }
             },
             grant,
-            uri => ({ id: uri }) // The URIs here are not resolved further.
+            (uri: string) => ({ id: uri }) // The URIs here are not resolved further.
           );
           return match;
         };
       },
 
-      async onReceive(ctx, activity, recipientUri) {
-        const recipient = await ctx.call('activitypub.actor.get', { actorUri: recipientUri });
+      async onReceive(
+        this: ContactRequestServiceThis,
+        ctx: ContactRequestContext,
+        activity: ContactActivity,
+        recipientUri: string
+      ) {
+        const recipient = await ctx.call<ApDocument>('activitypub.actor.get', { actorUri: recipientUri });
 
         // If the actor is already in my contacts, ignore this request (may happen for automatic post-event requests)
         if (
@@ -251,8 +298,13 @@ module.exports = {
     },
     acceptContactRequest: {
       match: ACCEPT_CONTACT_REQUEST,
-      async onEmit(ctx, activity, emitterUri) {
-        const emitter = await ctx.call('activitypub.actor.get', { actorUri: emitterUri });
+      async onEmit(
+        this: ContactRequestServiceThis,
+        ctx: ContactRequestContext,
+        activity: ContactActivity,
+        emitterUri: string
+      ) {
+        const emitter = await ctx.call<ApDocument>('activitypub.actor.get', { actorUri: emitterUri });
 
         if (isActorBindingEnabled()) {
           const reason = await this.acceptedRequestRefusalReason(ctx, activity, emitter, emitterUri);
@@ -301,7 +353,12 @@ module.exports = {
           item: activity.object.id
         });
       },
-      async onReceive(ctx, activity, recipientUri) {
+      async onReceive(
+        this: ContactRequestServiceThis,
+        ctx: ContactRequestContext,
+        activity: ContactActivity,
+        recipientUri: string
+      ) {
         if (isActorBindingEnabled()) {
           const reason = await this.answeredRequestRefusalReason(ctx, activity, recipientUri);
           if (reason) {
@@ -315,8 +372,8 @@ module.exports = {
           }
         }
 
-        const emitter = await ctx.call('activitypub.actor.get', { actorUri: activity.actor });
-        const recipient = await ctx.call('activitypub.actor.get', { actorUri: recipientUri });
+        const emitter = await ctx.call<ApDocument>('activitypub.actor.get', { actorUri: activity.actor });
+        const recipient = await ctx.call<ApDocument>('activitypub.actor.get', { actorUri: recipientUri });
 
         // Cache the other actor's profile (it should be visible now)
         await ctx.call('ldp.remote.store', {
@@ -350,8 +407,13 @@ module.exports = {
     },
     ignoreContactRequest: {
       match: IGNORE_CONTACT_REQUEST,
-      async onEmit(ctx, activity, emitterUri) {
-        const emitter = await ctx.call('activitypub.actor.get', { actorUri: emitterUri });
+      async onEmit(
+        this: ContactRequestServiceThis,
+        ctx: ContactRequestContext,
+        activity: ContactActivity,
+        emitterUri: string
+      ) {
+        const emitter = await ctx.call<ApDocument>('activitypub.actor.get', { actorUri: emitterUri });
 
         // Remove the activity from my contact requests
         await ctx.call('activitypub.collection.remove', {
@@ -359,7 +421,12 @@ module.exports = {
           item: activity.object.id
         });
       },
-      async onReceive(ctx, activity, recipientUri) {
+      async onReceive(
+        this: ContactRequestServiceThis,
+        ctx: ContactRequestContext,
+        activity: ContactActivity,
+        recipientUri: string
+      ) {
         // Remove the user from the contacts WebACL group so he can't see my profile anymore
         await ctx.call('webacl.group.removeMember', {
           groupSlug: `${new URL(recipientUri).pathname}/contacts`,
@@ -370,8 +437,13 @@ module.exports = {
     },
     rejectContactRequest: {
       match: REJECT_CONTACT_REQUEST,
-      async onEmit(ctx, activity, emitterUri) {
-        const emitter = await ctx.call('activitypub.actor.get', { actorUri: emitterUri });
+      async onEmit(
+        this: ContactRequestServiceThis,
+        ctx: ContactRequestContext,
+        activity: ContactActivity,
+        emitterUri: string
+      ) {
+        const emitter = await ctx.call<ApDocument>('activitypub.actor.get', { actorUri: emitterUri });
 
         // Add the actor to my rejected contacts list
         await ctx.call('activitypub.collection.add', {
@@ -385,7 +457,12 @@ module.exports = {
           item: activity.object.id
         });
       },
-      async onReceive(ctx, activity, recipientUri) {
+      async onReceive(
+        this: ContactRequestServiceThis,
+        ctx: ContactRequestContext,
+        activity: ContactActivity,
+        recipientUri: string
+      ) {
         // Remove the emitter from the contacts WebACL group so he can't see the recipient's profile anymore
         await ctx.call('webacl.group.removeMember', {
           groupSlug: `${new URL(recipientUri).pathname}/contacts`,
@@ -402,14 +479,19 @@ module.exports = {
      * to them, and the Accept must go to the actor who made it (who is then added to the emitter's contacts).
      * The request is read as the emitter's Pod stored it, never as the Accept describes it.
      */
-    async acceptedRequestRefusalReason(ctx, activity, emitter, emitterUri) {
+    async acceptedRequestRefusalReason(
+      ctx: ContactRequestContext,
+      activity: ContactActivity,
+      emitter: ApDocument,
+      emitterUri: string
+    ) {
       const requestId = idOf(activity.object);
       if (!requestId) return 'the accepted request has no id';
       const contactRequestsUri = emitter && emitter['apods:contactRequests'];
       if (!contactRequestsUri) return 'the emitter has no contact requests';
 
-      let received;
-      let stored;
+      let received: unknown;
+      let stored: ApDocument | null | undefined;
       try {
         received = await ctx.call('activitypub.collection.includes', {
           collectionUri: contactRequestsUri,
@@ -417,9 +499,14 @@ module.exports = {
         });
         // The copy the emitter's inbox stored, or, for an invite-link request accepted while it is being received
         // (before the inbox stores it), the request as its own server serves it.
-        stored = received ? await ctx.call('ldp.remote.get', { resourceUri: requestId, webId: emitterUri }) : null;
+        stored = received
+          ? await ctx.call<ApDocument | null | undefined>('ldp.remote.get', {
+              resourceUri: requestId,
+              webId: emitterUri
+            })
+          : null;
       } catch (error) {
-        return `the request could not be looked up (${error && error.message})`;
+        return `the request could not be looked up (${error && (error as Error).message})`;
       }
       if (!received) return 'the request was not received by the emitter';
       if (!stored || typeof stored !== 'object') return 'the request is not stored on the emitter Pod';
@@ -441,18 +528,21 @@ module.exports = {
      * Why an Accept of a contact request, received by `recipientUri`, must be ignored, or null when it may be
      * honoured: the request must be one the recipient sent (stored on their Pod, by them) to the Accept's sender.
      */
-    async answeredRequestRefusalReason(ctx, activity, recipientUri) {
+    async answeredRequestRefusalReason(ctx: ContactRequestContext, activity: ContactActivity, recipientUri: string) {
       const senderUri = idOf(activity.actor);
       const requestId = idOf(activity.object);
       if (!senderUri) return 'the Accept has no actor';
       if (!requestId) return 'the accepted request has no id';
       if (!isOnActorPod(requestId, recipientUri)) return 'the accepted request was not sent from the recipient Pod';
 
-      let stored;
+      let stored: ApDocument | null | undefined;
       try {
-        stored = await ctx.call('activitypub.activity.get', { resourceUri: requestId, webId: 'system' });
+        stored = await ctx.call<ApDocument | null | undefined>('activitypub.activity.get', {
+          resourceUri: requestId,
+          webId: 'system'
+        });
       } catch (error) {
-        return `the request could not be read on the recipient Pod (${error && error.message})`;
+        return `the request could not be read on the recipient Pod (${error && (error as Error).message})`;
       }
       if (!stored || typeof stored !== 'object') return 'the request is not stored on the recipient Pod';
       if (!namesOnly(stored.actor, recipientUri)) return 'the request was not sent by the recipient';
@@ -461,3 +551,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default ContactRequestService;

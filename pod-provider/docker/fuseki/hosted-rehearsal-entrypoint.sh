@@ -41,6 +41,13 @@ if [ -d /opt/paper/native-classes ]; then
   [ "${PAPER_NATIVE_GATE_MODE:-}" = hosted-native-claim-candidate ] || fail
   [ -x /opt/java/openjdk/bin/java ] || fail
   native=1
+  # Hold an exclusive advisory lock on the mounted directory itself, before
+  # reading/writing the generation marker or validating restart state.
+  # FD 9 must remain inherited by the exec'd JVM; real container proof
+  # checks a second launcher cannot open the same volume while it runs.
+  command -v flock >/dev/null 2>&1 || fail
+  exec 9</fuseki
+  flock -n 9 || fail
 else
   [ -z "${PAPER_NATIVE_GATE_MODE:-}" ] || fail
   # Refuse native journal volumes in the broad admin launcher.

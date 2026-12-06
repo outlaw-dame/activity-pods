@@ -49,3 +49,22 @@ registration, event or seal or weaken the strict restart check.
 A new-generation authorization must not treat an old creation event
 as a new native commit. Live independent infrastructure remains
 unavailable. No production deployment or signup activation.
+
+## Stable historical lineage evidence
+
+The existing signed acquisition verifier now independently reconstructs
+both native intent-slot digests from the original issuer-verified ticket,
+checks the exact generation marker, and binds both configuration entries
+and the layout entry to the authenticated registration. A newly signed
+acquisition manifest cannot contradict those historical records. The
+verifier returns originalLayoutSha256 and scopedContentSha256, the latter
+computed from [dataset,reservation,originalLayoutSha256,sorted file
+path/length/hash tuples] with canonical compact JSON. This matches the
+relocation diagnostic's scoped digest without requiring a new signature
+format, database authority or trusting a newly supplied layout pin.
+The baseline is useful only if independently retained and measured at
+the correct stopped-storage boundary. A matching digest cannot certify
+provider lineage or distinguish a byte-identical clone. No authorized
+transition, restart, current generation high-water or completion is
+issued by this change. Existing signed authorization and current SQL
+pending-permit checks remain mandatory.

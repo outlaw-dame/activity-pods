@@ -8,7 +8,7 @@ export function fixtureSignedLocalObservation({event,seal,registration,ticket,au
   const a=authorization;
   const observation=[1,'paper.dataset.local-observation.v1',a.reconcilerBaseSha256,a.providerOrigin,
     ticket.claim.dataset,a.reservationId,a.ticketSha256,a.assemblerSha256,a.storageServiceId,a.storageGenerationId,
-    a.snapshotId,a.challenge,a.observerKeySha256,sha(event),sha(seal),sha(registration),observedAtMs];
+    a.snapshotId,a.challenge,a.observerKeySha256,sha(event),sha(seal),sha(registration),a.observationAuthorizationSha256,observedAtMs];
   const signature=crypto.sign(null,Buffer.concat([Buffer.from('paper:dataset-local-observation:v1\0'),
     Buffer.from(JSON.stringify(observation))]),observerPrivateKey).toString('base64url');
   return Buffer.from(JSON.stringify({observation,signature,event:event.toString('base64url'),

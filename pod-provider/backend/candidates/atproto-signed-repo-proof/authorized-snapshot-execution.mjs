@@ -50,7 +50,8 @@ export function executeAuthorizedSnapshot(){
   let key;
   try{
     if(process.env.NODE_ENV!=='production'||process.execArgv.length!==0||
-       Object.keys(process.env).some(k=>!['NODE_ENV','PATH','LANG','LC_ALL','TZ'].includes(k)))deny();
+       Object.keys(process.env).some(k=>!['NODE_ENV','PATH','LANG','LC_ALL','TZ','LD_LIBRARY_PATH'].includes(k))||
+       (process.env.LD_LIBRARY_PATH!==undefined&&process.env.LD_LIBRARY_PATH!=='/opt/paper/node-lib'))deny();
     const inputMount=assertReadOnlyMount('/input'),keyMount=assertReadOnlyMount('/keys');
     if(inputMount===keyMount)deny();
     const files=inputs.map(([n,max])=>readPrivate('/input',n,max));

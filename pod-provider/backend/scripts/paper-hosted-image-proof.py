@@ -37,6 +37,7 @@ def main():
           const {default:template}=await import('@semapps/triplestore/dist/templates/secure-dataset.ttl.js');
           assert.equal(typeof template,'string');assert(template.includes('{dataset}'));
           await import('./candidates/atproto-signed-repo-proof/account-reservation-authority.mjs');
+          await import('./candidates/atproto-signed-repo-proof/hosted-fuseki-provisioning.mjs');
           """ ])
     rejected=b"Hosted Railway bootstrap refused\n"
     run([IMAGE],1,b"",rejected)

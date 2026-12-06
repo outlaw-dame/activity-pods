@@ -1,10 +1,21 @@
 name: APDM Phase 11 durable evidence driver
 
 on:
+  # This driver is exclusively for PR 78, which targets master. Do not
+  # instantiate a privileged workflow on unrelated feature-branch PRs.
   pull_request_target:
+    branches: [master]
     types: [edited, reopened, synchronize]
+    paths:
+      - '.github/workflows/apdm-phase11-query-attribution.yml'
+      - '.github/workflows/apdm-phase11-run-locator.yml'
+      - 'pod-provider/backend/lib/apdm-phase11-query-attribution.js'
+      - 'pod-provider/backend/scripts/apdm-phase11-*.js'
+      - 'pod-provider/backend/tests/apdm-phase11-*.test.js'
+      - 'pod-provider/backend/docs/apdm-phase11-query-attribution.md'
   workflow_run:
     workflows: ['APDM Phase 11 query attribution']
+    branches: ['evidence/apdm-phase11-*']
     types: [completed]
 
 permissions: {}
@@ -14,6 +25,7 @@ jobs:
     if: >-
       github.event_name == 'pull_request_target' &&
       github.event.pull_request.number == 78 &&
+      github.event.pull_request.base.ref == 'master' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.pull_request.head.ref == 'agent/apdm-phase11-query-attribution'
     runs-on: ubuntu-latest
@@ -86,6 +98,8 @@ jobs:
   advance:
     if: >-
       github.event_name == 'workflow_run' &&
+      github.event.workflow_run.event == 'workflow_dispatch' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
       startsWith(github.event.workflow_run.head_branch, 'evidence/apdm-phase11-')
     runs-on: ubuntu-latest
     timeout-minutes: 15

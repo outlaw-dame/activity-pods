@@ -45,7 +45,9 @@ wrong="$(mktemp /dev/shm/paper-ci-wrong.XXXXXXXX)"
 head -c 32 /dev/urandom > "$key"
 head -c 32 /dev/urandom > "$wrong"
 mkdir "$mountdir"
-truncate -s 256M "$backing"
+# Native copies materialize sparse Jena indexes. Cover the full 2 GiB
+# admitted logical limit plus encryption/filesystem and metadata slack.
+truncate -s 3G "$backing"
 loop="$(sudo losetup --find --show "$backing")"
 [[ "$loop" =~ ^/dev/loop[0-9]+$ ]]
 [[ "$(sudo losetup -n -O BACK-FILE "$loop")" == "$backing" ]]
@@ -57,6 +59,7 @@ sudo cryptsetup open --key-file "$key" "$loop" "$mapper"
 sudo mkfs.ext4 -q -m 0 "/dev/mapper/$mapper"
 sudo mount -o nodev,nosuid,noexec "/dev/mapper/$mapper" "$mountdir"
 sudo mkdir -m 700 "$mountdir/evidence"
+[[ "$(df -B1 --output=avail "$mountdir" | tail -1 | tr -d ' ')" -ge 2200000000 ]]
 export PAPER_ENCRYPTED_SNAPSHOT_DIR="$mountdir/evidence"
 export PAPER_ENCRYPTED_SNAPSHOT_RECEIPT="$work/receipt"
 node pod-provider/backend/scripts/proof-hosted-fuseki-role-image.mjs

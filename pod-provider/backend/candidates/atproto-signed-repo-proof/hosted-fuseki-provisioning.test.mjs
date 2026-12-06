@@ -63,6 +63,21 @@ test('preexisting active or inactive datasets never adopted, forged and withdraw
     assert.equal(s.counts().posts,0);
   }
 });
+test('rejects accessors and extra fields before SQL or network side effects',async()=>{
+  const s=setup(),t=ticket();
+  let invoked=0;
+  const getter={claim:t.claim,get signature(){invoked++;return t.signature;}};
+  const claim={...t.claim};
+  Object.defineProperty(claim,'dataset',{enumerable:true,get(){invoked++;return dataset;}});
+  for(const bad of [getter,{...t,claim},{...t,extra:true},
+    {...t,claim:{...t.claim,extra:true}},{...t,[Symbol('extra')]:true}]){
+    await assert.rejects(s.open().provision(bad),{code:'HOSTED_DATASET_RECONCILIATION_REQUIRED'});
+    assert.deepEqual(s.counts(),{posts:0,reads:0});
+  }
+  assert.equal(invoked,0);
+  assert.equal((await s.open().provision(t)).outcome,'reconcile_required');
+  assert.equal(s.counts().posts,1);
+});
 test('private destination address classification denies loopback, mapped, link-local and public addresses',()=>{
   for(const ip of ['10.1.2.3','172.16.0.1','192.168.1.2','fd12::1','fc00::1'])assert.equal(isPrivateFusekiAddress(ip),true);
   for(const ip of ['127.0.0.1','::1','::ffff:10.1.2.3','169.254.169.254','fe80::1','172.32.0.1','8.8.8.8','0.0.0.0','::'])assert.equal(isPrivateFusekiAddress(ip),false);

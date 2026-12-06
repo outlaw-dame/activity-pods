@@ -138,6 +138,7 @@ final class NativeSnapshotCapture {
             ByteBuffer b=ByteBuffer.wrap(bytes);while(b.hasRemaining())if(ch.write(b)<=0)throw refused();ch.force(true);
         }
         NativeClaimGate.syncDirectory(out);NativeClaimGate.syncDirectory(DEST);
+        deadline(end);
         return bytes;
     }
     /** Independent execution of readback, not independent custody. */
@@ -172,6 +173,7 @@ final class NativeSnapshotCapture {
         var expectedFiles=new java.util.HashSet<Path>();expectedFiles.add(manifest);
         var expectedDirs=new java.util.HashSet<Path>();expectedDirs.add(root);
         var stamps=new TreeMap<String,Stamp>();
+        var physical=new java.util.TreeSet<String>();
         long total=0;String last="";
         ByteBuffer buf=ByteBuffer.allocate(128*1024);
         for(int i=2;i<lines.length-1;i++){
@@ -193,9 +195,29 @@ final class NativeSnapshotCapture {
             }
             if(!hex(hash.digest()).equals(fields[2])||!before.equals(stamp(file,false)))throw refused();
             stamps.put(name,before);expectedFiles.add(file);
+            if(name.startsWith("databases/"))physical.add(name);
             for(Path p=file.getParent();!p.equals(root);p=p.getParent())expectedDirs.add(p);
         }
         if(!required.isEmpty())throw refused();
+        // The transferred protected layout must enumerate precisely the
+        // physical file set in the manifest, not just a subset of it.
+        Path layoutPath=root.resolve("native-intent/layout-"+r);
+        if(stamps.get("native-intent/layout-"+r).size()>65536)throw refused();
+        byte[] layoutBytes;
+        try(var in=Files.newInputStream(layoutPath,StandardOpenOption.READ,LinkOption.NOFOLLOW_LINKS)){
+            layoutBytes=in.readNBytes(65537);
+        }
+        if(layoutBytes.length!=stamps.get("native-intent/layout-"+r).size())throw refused();
+        String[] layoutLines=new String(layoutBytes,StandardCharsets.UTF_8).split("\n",-1);
+        if(layoutLines.length<2||!layoutLines[0].equals("paper.dataset.local-physical-layout.v1")||
+           !layoutLines[layoutLines.length-1].isEmpty())throw refused();
+        var layoutFiles=new java.util.TreeSet<String>();
+        for(int i=1;i<layoutLines.length-1;i++){
+            String[] fields=layoutLines[i].split(" ",-1);
+            if(fields.length!=2||!fields[0].matches(ds+"(Acl|Mirror)?/(Data-0001/)?([A-Za-z0-9_-]{1,64}\\.[A-Za-z0-9]{1,8})?"))throw refused();
+            if(!fields[0].endsWith("/")&&!layoutFiles.add("databases/"+fields[0]))throw refused();
+        }
+        if(!physical.equals(layoutFiles))throw refused();
         // Exact scoped inventory: no hidden data, extra files or symlink dirs.
         try(var paths=Files.walk(root,5)){
             var iter=paths.iterator();int seen=0;

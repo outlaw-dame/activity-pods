@@ -1,0 +1,30 @@
+name: Storage JVM native intent — NONACTIVATED
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/paper-native-storage-intent.yml'
+      - 'pod-provider/docker/fuseki/native-intent/**'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-claim-codec.mjs'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: paper-native-storage-intent-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+jobs:
+  native-intent:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Real JVM and filesystem claim admission (no Jena mutation)
+        run: node --test pod-provider/docker/fuseki/native-intent/native-creation-intent.test.mjs

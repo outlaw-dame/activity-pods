@@ -27,3 +27,12 @@ A privileged host/entrypoint override or key custodian can bypass the
 controller. Provider-authenticated volume identity, independently
 administered storage, encrypted retention, clock/durability qualification
 and immutable custody remain required. No live data or production signup.
+
+Readback hardening: retain a shared destination directory lock in the
+controller itself through the native readback, signature and final grant
+checks. The child obtains a compatible shared lock. A competing current
+writer with an exclusive lock refuses readback. Reject regression between
+successive wall-clock samples, not only relative to process admission.
+Lock release precedes output transport; the statement describes the
+verified historical readback, not continuous immutability. Privileged
+noncooperating writers remain outside this advisory boundary.

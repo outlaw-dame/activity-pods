@@ -5,7 +5,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import {signOfflineLocalObservation} from './offline-local-observer.mjs';
+import {signOfflineLocalObservation,verifyOfflineScope} from './offline-local-observer.mjs';
 function deny(){throw Error('Offline local observation refused');}
 function directory(p){
   if(typeof p!=='string'||!path.isAbsolute(p)||path.resolve(p)!==p||fs.realpathSync(p)!==p)deny();
@@ -54,6 +54,8 @@ try{
   for(let i=0;i<files.length;i++)if(!captured[i].equals(read(input,...files[i])))deny();
   const finalKey=read(keys,'observer.pem',1024);
   try{if(!keyBytes.equals(finalKey))deny();}finally{finalKey.fill(0);}
+  // Recheck the live authorization after the last potentially slow file read.
+  verifyOfflineScope(base.toString('utf8'),observation.toString('utf8'));
   process.stdout.write(Buffer.concat([raw,Buffer.from('\n')]));
 }catch{
   process.stderr.write('Offline local observation refused\n');

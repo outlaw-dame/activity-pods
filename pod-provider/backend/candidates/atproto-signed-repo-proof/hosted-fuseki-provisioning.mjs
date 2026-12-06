@@ -39,15 +39,17 @@ export function makeHostedFusekiRequest({ config, transport, lookup, template })
         (assembler !== undefined && (typeof assembler !== 'string' ||
           Buffer.byteLength(assembler) > MAX_BODY))) throw refused();
     const write = assembler !== undefined;
-    let nativeHeaders;
+    const scopeHeaders = native ? {'x-paper-storage-service':native.serviceId,
+      'x-paper-storage-generation':native.generationId} : {};
+    let nativeHeaders, ticketExpiry;
     if (native && write) {
       const encoded = encodeNativeDatasetClaim({ticket,issuerPublicKey:config.credentials.claimIssuerPublicKey,
         providerOrigin:config.authorization.origins.provider,issuerKeySha256:config.authorization.claimIssuerKeySha256,
         template,templateSha256:native.templateSha256});
       if (encoded.dataset !== dataset || encoded.body !== assembler ||
           ticket.claim.expiresAtMs > config.authorization.expiresAt * 1000) throw refused();
-      nativeHeaders = {...encoded.headers,'x-paper-storage-service':native.serviceId,
-        'x-paper-storage-generation':native.generationId};
+      nativeHeaders = encoded.headers;
+      ticketExpiry = ticket.claim.expiresAtMs;
     } else if (ticket !== undefined) throw refused();
     transport.assertCurrent();
     const address = await resolve(transport.domain);
@@ -68,6 +70,7 @@ export function makeHostedFusekiRequest({ config, transport, lookup, template })
           host:transport.domain + ':' + transport.port, authorization,
           accept:'application/json', 'accept-encoding':'identity',
           'cache-control':'no-store', connection:'close',
+          ...scopeHeaders,
           ...(write ? (nativeHeaders ?? {'content-type':'text/turtle','content-length':Buffer.byteLength(assembler)}) : {})
         }
       }, async res => {
@@ -120,7 +123,7 @@ export function makeHostedFusekiRequest({ config, transport, lookup, template })
             if (settled || req.destroyed || socket.destroyed) throw refused();
             // Do not send headers or body before the pinned TLS handshake
             // and latest SQL scope check. No automatic retry or redirect.
-            if (native && write && Date.now() >= ticket.claim.expiresAtMs) throw refused();
+            if (native && write && Date.now() >= ticketExpiry) throw refused();
             req.end(write ? assembler : undefined);
           } catch { req.destroy(); finish(refused()); }
         });

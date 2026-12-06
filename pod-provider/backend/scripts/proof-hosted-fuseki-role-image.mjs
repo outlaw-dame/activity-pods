@@ -114,6 +114,7 @@ const nativeConfig=ds=>'/fuseki/configuration/'+ds+'.ttl';
 function assertAbsent(p){docker('exec',name,'sh','-ec','test ! -e "$1" && test ! -L "$1"','check',p);}
 async function nativeAcceptance(url,storage,assertClaimCurrent){
   const before=nativeJournal();
+  rejected(await req(url,'/$/datasets/'+dataset,{credential:a,extraHeaders:{'x-paper-storage-generation':crypto.randomUUID()}}));
   await assert.rejects(storage({dataset,assembler:template.replaceAll('{dataset}',dataset),assertClaimCurrent}));
   const wire=nativeWire(dataset);
   for(const opts of [
@@ -273,6 +274,21 @@ try{
     console.log('NATIVE_TRANSPORT_ORCHESTRATION actualJena=true signedWire=true syntheticSql=true oneDispatch=true replayReadOnly=true');
   }
   else {
+    // A legacy server may ignore unknown request headers. Require positive
+    // native protocol response identity before a V5 orchestrator can POST.
+    const nativeConfig={...config,authorization:{...config.authorization,origins:{provider:providerOrigin},
+      expiresAt:Math.floor(Date.now()/1000)+300,claimIssuerKeySha256:sha(spki),
+      nativeStorage:{serviceId:service,generationId:generation,templateSha256:sha(template)}},
+      credentials:{...config.credentials,claimIssuerPublicKey:issuer.publicKey}};
+    const attempted=makeHostedFusekiRequest({config:nativeConfig,transport,lookup,template});
+    let posts=0;
+    const candidate=makeHostedDatasetProvisioner({config:nativeConfig,template,
+      authority:{async consume(){return 'admitted';},async assertClaimCurrent(){return true;}},
+      closeAuthority:async()=>{},request:async input=>{if(input.assembler!==undefined)posts++;return attempted(input);}});
+    await assert.rejects(candidate.provision(nativeWire(dataset).ticket));
+    assert.equal(posts,0);
+    assert.equal(await storage({dataset,assertClaimCurrent}),'not_found');
+    await candidate.close();
     assert.equal(await storage({dataset,assembler:template.replaceAll('{dataset}',dataset),assertClaimCurrent}),'acknowledged');
     assert.equal(await storage({dataset,assertClaimCurrent}),'present_active');
   }

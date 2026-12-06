@@ -252,7 +252,7 @@ async function proveAuthorizedCapture(intent,fields){
   const runtime='/app/backend/candidates/atproto-signed-repo-proof/authorized-snapshot-execution.mjs';
   const modePath='/app/backend/utils/paper-release-mode.js';
   const trust=operator.publicKey.export({type:'spki',format:'der'}).toString('base64');
-  const run=(fixture=false,sourceArgs=source)=>docker(...sandbox,...sourceArgs,...target,...mount(input,'/input'),...mount(keys,'/keys'),
+  const run=(fixture=false,sourceArgs=source,keyArgs=mount(keys,'/keys'))=>docker(...sandbox,...sourceArgs,...target,...mount(input,'/input'),...keyArgs,
     ...(fixture?['--entrypoint','/usr/bin/env',image,'-i','NODE_ENV=production','LD_LIBRARY_PATH=/opt/paper/node-lib','/usr/local/bin/node','--input-type=module','-e',
       'import mode from '+JSON.stringify(modePath)+';mode._resetForTests({trustedKeys:[process.argv[1]]});process.execArgv=[];'+
       'const {executeAuthorizedSnapshot}=await import('+JSON.stringify(runtime)+');console.log(JSON.stringify(executeAuthorizedSnapshot()));',trust]:[image]));
@@ -288,6 +288,8 @@ async function proveAuthorizedCapture(intent,fields){
     put(keys,'acquirer.pem',observer.privateKey.export({type:'pkcs8',format:'pem'}));
     assert.throws(()=>run(true));put(keys,'acquirer.pem',key);
     assert.throws(()=>run(true,mount(volume,'/fuseki',false)));
+    assert.throws(()=>run(true,source,mount(input,'/keys')));
+    assert.throws(()=>run(true,source,mount(dest,'/keys')));
     assert.equal(change(dest,'find /private -mindepth 1 -maxdepth 1 | wc -l'),'0');
     const result=JSON.parse(run(true));
     assert.equal(result.snapshotId,snapshot);assert.equal(result.acquisitionAuthorizationSha256,sha(grantText));
@@ -296,7 +298,7 @@ async function proveAuthorizedCapture(intent,fields){
       '/opt/paper/hosted-native-snapshot-verify.sh',snapshot,result.manifestSha256),
       'PAPER_SCOPED_SNAPSHOT_VERIFIED '+result.manifestSha256);
     assert.throws(()=>run(true));
-    console.log('AUTHORIZED_NATIVE_SNAPSHOT actualJena=true actualExpiredTicket=true defaultTrustRefused=true wrongMountRefused=true wrongKeyRefused=true writableSourceRefused=true noPreAdmissionSideEffects=true signedGrantBeforeCopy=true readbackPassed=true replayRefused=true providerIdentityVerified=false');
+    console.log('AUTHORIZED_NATIVE_SNAPSHOT actualJena=true actualExpiredTicket=true defaultTrustRefused=true wrongMountRefused=true wrongKeyRefused=true overlappingPrivateMountsRefused=true writableSourceRefused=true noPreAdmissionSideEffects=true signedGrantBeforeCopy=true readbackPassed=true replayRefused=true providerIdentityVerified=false');
   }finally{for(const v of [dest,input,keys])try{docker('volume','rm',v);}catch{/* disposable cleanup */}}
 }
 async function proveRestartRefusal(replacement,nativeTicket){

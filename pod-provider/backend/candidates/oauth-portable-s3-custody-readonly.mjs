@@ -13,6 +13,7 @@ import {assertReceipt} from './oauth-s3-compliance-archive.mjs';
 import {verifyExpiredScopedDatasetClaim} from './atproto-signed-repo-proof/dataset-claim-codec.mjs';
 import {verifyDatasetCreationReceipt} from './atproto-signed-repo-proof/dataset-creation-evidence.mjs';
 import releaseMode from '../utils/paper-release-mode.js';
+import {pinStorageTransition,verifyStorageTransitionReceipt} from './atproto-signed-repo-proof/storage-transition-receipt.mjs';
 
 const BUCKET=/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/u;
 const HEX=/^[a-f0-9]{64}$/u;
@@ -252,9 +253,12 @@ async function inspectPortable({
   if(datasetEvidence!==null){
     const raw=bytes.toString('utf8');
     if(!Buffer.from(raw,'utf8').equals(bytes))deny('PORTABLE_WORM_BODY_UNSAFE');
-    evidence=verifyDatasetCreationReceipt({raw,ticket:datasetEvidence.ticket,
-      issuerPublicKey:datasetEvidence.issuerPublicKey,witnessPublicKey:datasetEvidence.witnessPublicKey,
-      expected:datasetEvidence.expected,now});
+    evidence=datasetEvidence.kind==='storage-transition'?
+      verifyStorageTransitionReceipt({raw:bytes,expected:datasetEvidence.expected,
+        witnessPublicKey:datasetEvidence.witnessPublicKey,now}):
+      verifyDatasetCreationReceipt({raw,ticket:datasetEvidence.ticket,
+        issuerPublicKey:datasetEvidence.issuerPublicKey,witnessPublicKey:datasetEvidence.witnessPublicKey,
+        expected:datasetEvidence.expected,now});
   }
   const latest=await call('HeadObjectCommand',{Key:sample.key});
   if(latest?.VersionId!==sample.versionId||latest?.DeleteMarker===true||latest?.ContentLength!==bytes.length)
@@ -302,6 +306,18 @@ export async function inspectPortableDatasetCreationReceipt({ticket,issuerPublic
   const sample=Object.freeze({key,versionId,sha256:pinned.receiptSha256});
   return inspectPortable({provider,endpoint,approvedEndpoint,reader,commands,bucket,sample,minRetentionDays,minRemainingDays,clock},
     Object.freeze({key,ticket:boundTicket,issuerPublicKey,witnessPublicKey,expected:pinned}));
+}
+// Fixed first-transition namespace. Expected exact version, receipt digest,
+// key and proposal pins must be retained independently of the inspected DB
+// and archive. A historical receipt is not a fresh high-water response.
+export async function inspectPortableStorageTransitionReceipt({expected,witnessPublicKey,versionId,
+  provider,endpoint,approvedEndpoint=null,reader,commands,bucket,minRetentionDays=400,minRemainingDays=30,
+  clock=()=>Date.now()}={}){
+  const pinned=pinStorageTransition(expected,witnessPublicKey);
+  if(!validVersion(versionId))deny('PORTABLE_WORM_SAMPLE_INVALID');
+  const sample=Object.freeze({key:pinned.key,versionId,sha256:pinned.expected.receiptSha256});
+  return inspectPortable({provider,endpoint,approvedEndpoint,reader,commands,bucket,sample,minRetentionDays,minRemainingDays,clock},
+    Object.freeze({kind:'storage-transition',key:pinned.key,expected:pinned.expected,witnessPublicKey}));
 }
 // Operator-only candidate: every read is bounded by the exact separately
 // signed V4 reconciliation authorization and current owner-private files.

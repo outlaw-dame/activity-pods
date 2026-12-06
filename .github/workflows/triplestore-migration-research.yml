@@ -1,0 +1,598 @@
+name: Triplestore migration research (Fuseki vs Oxigraph)
+
+# Research only: measures what moving Pod datasets from Jena Fuseki (semapps/jena-fuseki-webacl, production
+# settings) to Oxigraph (activitypods/oxigraph, what upstream ActivityPods `next` uses) would change, and rehearses the
+# data migration. Nothing here is used by the running Pod provider. Scripts: pod-provider/scripts/triplestore-migration.
+
+on:
+  pull_request:
+    paths:
+      - 'pod-provider/scripts/triplestore-migration/**'
+      - 'pod-provider/backend/scripts/triplestore-backend-bench.js'
+      - '.github/workflows/triplestore-migration-research.yml'
+  workflow_dispatch:
+    inputs:
+      large:
+        description: 'Also run the 10,000-Pod scale runs'
+        type: boolean
+        default: true
+      jobs:
+        description: 'Which jobs: all, or backend-path only (the store-only runs are already measured)'
+        type: choice
+        options: ['all', 'backend-path']
+        default: 'all'
+      only:
+        description: 'Backend path: run only the entries whose label contains this text (empty = all)'
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+env:
+  FUSEKI_IMAGE: semapps/jena-fuseki-webacl
+  OXIGRAPH_IMAGE: activitypods/oxigraph:1
+
+jobs:
+  compat:
+    name: Migration rehearsal + query compatibility
+    if: github.event.inputs.jobs != 'backend-path'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: pod-provider
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Start Fuseki (production settings) and Oxigraph
+        run: |
+          docker pull -q "$FUSEKI_IMAGE"; docker pull -q "$OXIGRAPH_IMAGE"
+          docker run -d --name fuseki --ulimit nofile=1048576:1048576 -e ADMIN_PASSWORD=admin -e JVM_ARGS=-Xmx1200M \
+            -v "$PWD/fuseki/jetty-small-output-buffer.xml:/fuseki-jetty/jetty-small-output-buffer.xml:ro" \
+            -p 3030:3030 "$FUSEKI_IMAGE" /jena-fuseki/fuseki-server --jetty-config=/fuseki-jetty/jetty-small-output-buffer.xml
+          docker run -d --name oxigraph -e ADMIN_PASSWORD=admin -p 3031:3030 "$OXIGRAPH_IMAGE"
+          for port in 3030 3031; do
+            for i in $(seq 1 90); do curl -fs "http://localhost:$port/\$/ping" >/dev/null && break; sleep 2; done
+            curl -fs "http://localhost:$port/\$/ping" >/dev/null || { docker logs fuseki | tail -50; docker logs oxigraph | tail -50; exit 1; }
+          done
+          docker image inspect --format '{{index .RepoDigests 0}}' "$FUSEKI_IMAGE" "$OXIGRAPH_IMAGE"
+      - name: Rehearse the migration and compare query results
+        run: node scripts/triplestore-migration/compat-migrate.mjs --pods 20 --out /tmp/compat.json
+      - name: Summary
+        if: always()
+        run: node scripts/triplestore-migration/summarize.mjs /tmp/compat.json >> "$GITHUB_STEP_SUMMARY"
+      - name: Store logs on failure
+        if: failure()
+        run: docker logs --tail 100 fuseki; docker logs --tail 100 oxigraph
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: compat
+          path: /tmp/compat.json
+
+  scale:
+    name: Scale ${{ matrix.kind }} ${{ matrix.datasets }} Pods ${{ matrix.heap || '' }}
+    if: github.event.inputs.jobs != 'backend-path'
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    continue-on-error: ${{ matrix.datasets == '10000' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { kind: fuseki, datasets: '1000', resources: '300', loadTimeout: '7200' }
+          # Same, with a 4 GiB heap instead of production's 1200 MiB, to separate heap pressure from the store itself
+          - { kind: fuseki, datasets: '1000', resources: '300', loadTimeout: '7200', heap: '4g' }
+          - { kind: oxigraph, datasets: '1000', resources: '300', loadTimeout: '7200' }
+          - { kind: fuseki, datasets: '10000', resources: '100', loadTimeout: '14400' }
+          - { kind: oxigraph, datasets: '10000', resources: '100', loadTimeout: '14400' }
+    defaults:
+      run:
+        working-directory: pod-provider
+    steps:
+      - name: Skip large runs unless asked
+        id: gate
+        working-directory: .
+        run: |
+          # 10,000-Pod runs take up to hours: only when dispatched with large=true (first results: run 47380175032)
+          if [ "${{ matrix.datasets }}" = "10000" ] && { [ "${{ github.event_name }}" != "workflow_dispatch" ] || [ "${{ github.event.inputs.large }}" != "true" ]; }; then
+            echo run=false >> "$GITHUB_OUTPUT"
+          else
+            echo run=true >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v4
+        if: steps.gate.outputs.run == 'true'
+      - uses: actions/setup-node@v4
+        if: steps.gate.outputs.run == 'true'
+        with:
+          node-version: '22'
+      - name: Start the store
+        if: steps.gate.outputs.run == 'true'
+        run: |
+          mkdir -p /tmp/store-data
+          if [ "${{ matrix.kind }}" = fuseki ]; then
+            docker pull -q "$FUSEKI_IMAGE"
+            # Same as production docker-compose.yml: 1200 MiB heap, 32 KB Jetty buffer, open-file limit
+            docker run -d --name store --ulimit nofile=1048576:1048576 -e ADMIN_PASSWORD=admin -e JVM_ARGS=-Xmx${{ matrix.heap || '1200M' }} \
+              -v /tmp/store-data:/fuseki \
+              -v "$PWD/fuseki/jetty-small-output-buffer.xml:/fuseki-jetty/jetty-small-output-buffer.xml:ro" \
+              -p 3030:3030 "$FUSEKI_IMAGE" /jena-fuseki/fuseki-server --jetty-config=/fuseki-jetty/jetty-small-output-buffer.xml
+          else
+            docker pull -q "$OXIGRAPH_IMAGE"
+            # Image defaults (MAX_OPEN_DATASETS=100, CLOSE_AFTER=300 s), as upstream ships it
+            docker run -d --name store -e ADMIN_PASSWORD=admin -v /tmp/store-data:/data -p 3030:3030 "$OXIGRAPH_IMAGE"
+          fi
+          for i in $(seq 1 90); do curl -fs 'http://localhost:3030/$/ping' >/dev/null && break; sleep 2; done
+          curl -fs 'http://localhost:3030/$/ping' >/dev/null || { docker logs store | tail -50; exit 1; }
+          docker image inspect --format '{{index .RepoDigests 0}}' "$(docker inspect -f '{{.Config.Image}}' store)"
+          nproc; free -m; df -h /tmp
+      - name: Benchmark
+        if: steps.gate.outputs.run == 'true'
+        run: |
+          node scripts/triplestore-migration/scale-bench.mjs --kind ${{ matrix.kind }} --container store \
+            --data-dir /tmp/store-data --datasets ${{ matrix.datasets }} --resources ${{ matrix.resources }} \
+            --load-timeout ${{ matrix.loadTimeout }} --out /tmp/scale.json
+      - name: Restart cost (time until the store answers again, memory after restart)
+        if: steps.gate.outputs.run == 'true' && always()
+        run: |
+          start=$(date +%s.%N)
+          docker restart store >/dev/null
+          for i in $(seq 1 1800); do curl -fs 'http://localhost:3030/$/ping' >/dev/null && break; sleep 1; done
+          end=$(date +%s.%N)
+          echo "restart_seconds=$(echo "$end - $start" | bc)" | tee /tmp/restart.txt
+          curl -fs -u admin:admin -X POST -H 'Content-Type: application/sparql-query' -H 'Accept: application/sparql-results+json' \
+            --data 'SELECT (COUNT(*) AS ?c) WHERE { ?s ?p ?o }' http://localhost:3030/bench0/query | tee -a /tmp/restart.txt || true
+          sleep 20
+          docker stats --no-stream --format 'memory_after_restart={{.MemUsage}}' store | tee -a /tmp/restart.txt
+          echo "disk=$(sudo du -sh /tmp/store-data | cut -f1)"
+          docker exec redis sh -c 'redis-cli info memory 2>/dev/null || valkey-cli info memory' | grep -E '^used_memory(_rss)?:' || true
+          docker exec redis sh -c 'redis-cli info server 2>/dev/null || valkey-cli info server' | grep -E '_version:' || true | tee -a /tmp/restart.txt
+          sudo find /tmp/store-data -maxdepth 2 -type d | head -5
+      - name: Summary
+        if: steps.gate.outputs.run == 'true' && always()
+        run: |
+          node scripts/triplestore-migration/summarize.mjs /tmp/scale.json >> "$GITHUB_STEP_SUMMARY"
+          { echo '```'; cat /tmp/restart.txt 2>/dev/null; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Store log
+        if: steps.gate.outputs.run == 'true' && always()
+        run: docker logs --tail 60 store 2>&1 | tail -60
+      - uses: actions/upload-artifact@v4
+        if: steps.gate.outputs.run == 'true' && always()
+        with:
+          name: scale-${{ matrix.kind }}-${{ matrix.datasets }}${{ matrix.heap && format('-{0}', matrix.heap) || '' }}
+          path: |
+            /tmp/scale.json
+            /tmp/restart.txt
+
+  # Same comparison through the backend's own request path: real SemApps LDP + WebACL services with the production
+  # middleware chain (Redis cacher, WebACL in Pod-provider mode, #360 write checks), Pods written by those services,
+  # both stores in containers with the same memory and CPU limits. Script: pod-provider/backend/scripts/triplestore-backend-bench.js
+  backend-path:
+    name: Backend path ${{ matrix.tune || '' }}${{ matrix.cache && format(' {0}', matrix.cache) || '' }} ${{ matrix.kind }} ${{ matrix.pods }} Pods ${{ matrix.queryTimeout && format('QUERY_TIMEOUT={0}', matrix.queryTimeout) || '' }}${{ matrix.maxOpen && format('MAX_OPEN_DATASETS={0}', matrix.maxOpen) || '' }}${{ matrix.workers && format(' workers={0}', matrix.workers) || '' }}${{ matrix.writeBuffer && format(' WRITE_BUFFER_SIZE={0}', matrix.writeBuffer) || '' }}${{ matrix.storeMemory && format(' memory={0}', matrix.storeMemory) || '' }}${{ matrix.arena && format(' ARENA_BLOCK_SIZE={0}', matrix.arena) || '' }}${{ matrix.maxFiles && format(' MAX_OPEN_FILES_PER_DATASET={0}', matrix.maxFiles) || '' }}${{ matrix.readOnlyReopen && format(' READ_ONLY_REOPEN={0}', matrix.readOnlyReopen) || '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { kind: fuseki, pods: '1000', resources: '300' }
+          - { kind: oxigraph, pods: '1000', resources: '300' }
+          # The image's QUERY_TIMEOUT option starts one thread per query that sleeps for the whole timeout
+          - { kind: oxigraph, pods: '1000', resources: '300', queryTimeout: '60' }
+          # More Pods open at once than requests spread over (wide: 500), instead of the image's default 100
+          - { kind: oxigraph, pods: '1000', resources: '300', maxOpen: '600' }
+          # Tuning at 10,000 Pods (label prefix "tune"): open-Pod limit, backend processes, RocksDB write buffer
+          - { kind: oxigraph, pods: '10000', resources: '100', maxOpen: '600', workers: '1', spreads: '50,500,2000', tune: 'tune' }
+          - { kind: oxigraph, pods: '10000', resources: '100', maxOpen: '2500', workers: '1', spreads: '50,500,2000', tune: 'tune' }
+          - { kind: oxigraph, pods: '10000', resources: '100', maxOpen: '2500', workers: '2', spreads: '50,500,2000', tune: 'tune' }
+          - { kind: oxigraph, pods: '10000', resources: '100', maxOpen: '2500', workers: '3', spreads: '50,500,2000', tune: 'tune' }
+          - { kind: oxigraph, pods: '10000', resources: '100', maxOpen: '2500', workers: '2', spreads: '50,500,2000', writeBuffer: '1048576', tune: 'tune' }
+          # 2,500 open Pods did not fit in 4 GiB (run 47442494082: OOM at ~8,000 Pods loaded): 6 GiB, and 1,500 open in 4 GiB
+          - { kind: oxigraph, pods: '10000', resources: '100', maxOpen: '2500', storeMemory: '6g', workers: '1', spreads: '50,500,2000', tune: 'tune2' }
+          - { kind: oxigraph, pods: '10000', resources: '100', maxOpen: '2500', storeMemory: '6g', workers: '2', spreads: '50,500,2000', tune: 'tune2' }
+          - { kind: oxigraph, pods: '10000', resources: '100', maxOpen: '2500', storeMemory: '6g', workers: '3', spreads: '50,500,2000', tune: 'tune2' }
+          - { kind: oxigraph, pods: '10000', resources: '100', maxOpen: '1500', workers: '2', spreads: '50,500,1500', tune: 'tune2' }
+          # Cost of each open Pod without code changes: 12 column families each keep a memtable arena block (64 KiB
+          # default) and RocksDB files; smaller arena blocks, write buffers and per-Pod file limits, 2,500 open in 4 GiB
+          - { kind: oxigraph, pods: '10000', resources: '100', maxOpen: '2500', workers: '2', spreads: '50,500,2000', arena: '16384', tune: 'openpods' }
+          - { kind: oxigraph, pods: '10000', resources: '100', maxOpen: '2500', workers: '2', spreads: '50,500,2000', arena: '16384', writeBuffer: '1048576', maxFiles: '16', tune: 'openpods' }
+          - { kind: oxigraph, pods: '10000', resources: '100', maxOpen: '4000', workers: '2', spreads: '50,500,2000,3500', arena: '16384', writeBuffer: '1048576', maxFiles: '16', tune: 'openpods' }
+          # Cheaper reopening (scripts/triplestore-migration/oxigraph-fast-reopen.patch on activitypods/oxigraph-docker
+          # 5fb0af4): RocksDB opens table files on the calling thread instead of starting up to 16 threads per column
+          # family, and a Pod reopened only to be read is opened read-only. Upstream image in the same run for comparison.
+          - { kind: oxigraph, pods: '10000', resources: '100', maxOpen: '600', workers: '2', spreads: '50,500,2000,5000', tune: 'fastreopen upstream' }
+          - { kind: oxigraph, pods: '10000', resources: '100', maxOpen: '600', workers: '2', spreads: '50,500,2000,5000', patched: 'true', tune: 'fastreopen patched' }
+          - { kind: oxigraph, pods: '10000', resources: '100', maxOpen: '100', workers: '2', spreads: '50,500,2000,5000', patched: 'true', tune: 'fastreopen patched' }
+          - { kind: oxigraph, pods: '10000', resources: '100', maxOpen: '600', workers: '2', spreads: '50,500,2000,5000', patched: 'true', readOnlyReopen: 'false', tune: 'fastreopen patched threads-only' }
+          # Patch v2: read-only Pods use the same memtable sizes (was ~2 MB more each), dirty Pods are flushed before
+          # closing, one shared block cache, and QUERY_TIMEOUT no longer starts a thread per query
+          - { kind: oxigraph, pods: '10000', resources: '100', maxOpen: '100', workers: '2', spreads: '50,500,2000,5000', patched: 'true', tune: 'fastreopen2 patched' }
+          - { kind: oxigraph, pods: '10000', resources: '100', maxOpen: '300', workers: '2', spreads: '50,500,2000,5000', patched: 'true', tune: 'fastreopen2 patched' }
+          - { kind: oxigraph, pods: '10000', resources: '100', maxOpen: '300', workers: '2', spreads: '50,500,2000,5000', patched: 'true', queryTimeout: '60', tune: 'fastreopen2 patched' }
+          - { kind: fuseki, pods: '10000', resources: '100' }
+          - { kind: oxigraph, pods: '10000', resources: '100' }
+    env:
+      # Same limits for both stores. Production's docker-compose.yml sets none, so this is an assumed share of a host.
+      STORE_MEMORY: ${{ matrix.storeMemory || '4g' }}
+      STORE_CPUS: '2'
+      STORE_PASSWORD: bench-local-only-${{ github.run_id }}
+    defaults:
+      run:
+        working-directory: pod-provider/backend
+    steps:
+      - name: Skip large runs unless asked
+        id: gate
+        working-directory: .
+        run: |
+          label="${{ matrix.tune || '' }}${{ matrix.cache && format(' {0}', matrix.cache) || '' }} ${{ matrix.kind }} ${{ matrix.pods }} Pods ${{ matrix.queryTimeout && format('QUERY_TIMEOUT={0}', matrix.queryTimeout) || '' }}${{ matrix.maxOpen && format('MAX_OPEN_DATASETS={0}', matrix.maxOpen) || '' }}${{ matrix.workers && format(' workers={0}', matrix.workers) || '' }}${{ matrix.writeBuffer && format(' WRITE_BUFFER_SIZE={0}', matrix.writeBuffer) || '' }}${{ matrix.storeMemory && format(' memory={0}', matrix.storeMemory) || '' }}${{ matrix.arena && format(' ARENA_BLOCK_SIZE={0}', matrix.arena) || '' }}${{ matrix.maxFiles && format(' MAX_OPEN_FILES_PER_DATASET={0}', matrix.maxFiles) || '' }}${{ matrix.readOnlyReopen && format(' READ_ONLY_REOPEN={0}', matrix.readOnlyReopen) || '' }}"
+          only="${{ github.event.inputs.only }}"
+          if [ "${{ matrix.pods }}" = "10000" ] && { [ "${{ github.event_name }}" != "workflow_dispatch" ] || [ "${{ github.event.inputs.large }}" != "true" ]; }; then
+            echo run=false >> "$GITHUB_OUTPUT"
+          elif [ -n "$only" ] && [[ "$label" != *"$only"* ]]; then
+            echo run=false >> "$GITHUB_OUTPUT"
+          else
+            echo run=true >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v4
+        if: steps.gate.outputs.run == 'true'
+      - uses: actions/setup-node@v4
+        if: steps.gate.outputs.run == 'true'
+        with:
+          node-version: 22
+          cache: yarn
+          cache-dependency-path: pod-provider/backend/yarn.lock
+      - name: Install backend dependencies (as backend.yml does)
+        if: steps.gate.outputs.run == 'true'
+        env:
+          SHARP_FORCE_GLOBAL_LIBVIPS: '1'
+          npm_config_build_from_source: 'true'
+        run: |
+          set -euo pipefail
+          git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+          sed -i 's#ssh://git@github.com/#https://github.com/#g; s#git+ssh://git@github.com/#git+https://github.com/#g; s#git@github.com:#https://github.com/#g' yarn.lock
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libvips-dev pkg-config build-essential python3
+          for attempt in 1 2 3; do
+            yarn install && exit 0
+            [ "$attempt" -eq 3 ] && exit 1
+            sleep $(( 7 * attempt * attempt ))
+          done
+      - name: Build the patched Oxigraph image
+        if: steps.gate.outputs.run == 'true' && matrix.patched
+        working-directory: .
+        run: |
+          set -euo pipefail
+          git clone -q https://github.com/activitypods/oxigraph-docker /tmp/oxigraph-docker
+          cd /tmp/oxigraph-docker
+          git checkout -q 5fb0af40bbb56c591bf3cb814daf0a0596b00a8f
+          # The patch changes one RocksDB source file, so the RocksDB crate is vendored first (checksum from the
+          # repository's Cargo.lock)
+          curl -fsSL https://crates.io/api/v1/crates/oxrocksdb-sys/0.5.13/download -o /tmp/oxrocksdb-sys.crate
+          echo "b3ab00e254d81066a73af8f26dcfd1acb76c9b4cc51d7d239e3ab37c3065fb4f  /tmp/oxrocksdb-sys.crate" | sha256sum -c -
+          tar xzf /tmp/oxrocksdb-sys.crate -C vendor && mv vendor/oxrocksdb-sys-0.5.13 vendor/oxrocksdb-sys
+          git apply "$GITHUB_WORKSPACE/pod-provider/scripts/triplestore-migration/oxigraph-fast-reopen.patch"
+          git diff --stat
+          docker build -q -t oxigraph-fast-reopen:local .
+          echo "OXIGRAPH_IMAGE=oxigraph-fast-reopen:local" >> "$GITHUB_ENV"
+      - name: Start Redis (production image and settings) and the store
+        if: steps.gate.outputs.run == 'true'
+        run: |
+          set -euo pipefail
+          if [ "${{ matrix.cache }}" = valkey ]; then
+            docker run -d --name redis -p 127.0.0.1:6379:6379 valkey/valkey:9.1.4-alpine \
+              valkey-server --appendonly yes --appendfsync everysec --maxmemory-policy noeviction
+          else
+            docker run -d --name redis -p 127.0.0.1:6379:6379 redis:8.2.11-alpine \
+              redis-server --appendonly yes --appendfsync everysec --maxmemory-policy noeviction
+          fi
+          mkdir -p /tmp/store-data
+          limits="--memory $STORE_MEMORY --memory-swap $STORE_MEMORY --cpus $STORE_CPUS"
+          if [ "${{ matrix.kind }}" = fuseki ]; then
+            # Production docker-compose.yml: 1200 MiB heap, 32 KB Jetty response buffer, open-file limit, admin password
+            docker run -d --name store $limits --ulimit nofile=1048576:1048576 \
+              -e ADMIN_PASSWORD="$STORE_PASSWORD" -e JVM_ARGS=-Xmx1200M -v /tmp/store-data:/fuseki \
+              -v "$PWD/../fuseki/jetty-small-output-buffer.xml:/fuseki-jetty/jetty-small-output-buffer.xml:ro" \
+              -p 127.0.0.1:3030:3030 "$FUSEKI_IMAGE" /jena-fuseki/fuseki-server --jetty-config=/fuseki-jetty/jetty-small-output-buffer.xml
+          else
+            # Upstream's image as shipped (password on, MAX_OPEN_DATASETS=100, CLOSE_AFTER=300 s), optionally QUERY_TIMEOUT
+            # Same open-file limit as Fuseki gets: each open Pod keeps ~30 RocksDB files open, and the runner's
+            # default container limit stopped Oxigraph at ~2,250 open Pods ("Too many open files", run 47440520265)
+            docker run -d --name store $limits --ulimit nofile=1048576:1048576 -e ADMIN_PASSWORD="$STORE_PASSWORD" \
+              ${{ matrix.queryTimeout && format('-e QUERY_TIMEOUT={0}', matrix.queryTimeout) || '' }} \
+              ${{ matrix.maxOpen && format('-e MAX_OPEN_DATASETS={0}', matrix.maxOpen) || '' }} \
+              ${{ matrix.writeBuffer && format('-e WRITE_BUFFER_SIZE={0}', matrix.writeBuffer) || '' }} \
+              ${{ matrix.arena && format('-e ARENA_BLOCK_SIZE={0}', matrix.arena) || '' }} \
+              ${{ matrix.maxFiles && format('-e MAX_OPEN_FILES_PER_DATASET={0}', matrix.maxFiles) || '' }} \
+              ${{ matrix.readOnlyReopen && format('-e READ_ONLY_REOPEN={0}', matrix.readOnlyReopen) || '' }} \
+              -v /tmp/store-data:/data -p 127.0.0.1:3030:3030 "$OXIGRAPH_IMAGE"
+          fi
+          for i in $(seq 1 90); do curl -fs 'http://127.0.0.1:3030/$/ping' >/dev/null && break; sleep 2; done
+          curl -fs 'http://127.0.0.1:3030/$/ping' >/dev/null || { docker logs store | tail -50; exit 1; }
+          docker image inspect --format '{{index .RepoDigests 0}}' "$(docker inspect -f '{{.Config.Image}}' store)"
+          docker inspect -f 'memory={{.HostConfig.Memory}} nanoCpus={{.HostConfig.NanoCpus}}' store
+          nproc; free -m
+      - name: Benchmark through the backend
+        if: steps.gate.outputs.run == 'true'
+        run: |
+          node scripts/triplestore-backend-bench.js --kind ${{ matrix.kind }} --url http://127.0.0.1:3030/ \
+            --password "$STORE_PASSWORD" --redis redis://127.0.0.1:6379/0 --pods ${{ matrix.pods }} \
+            --resources ${{ matrix.resources }} --container store --data-dir /tmp/store-data --out /tmp/backend-path.json \
+            --workers ${{ matrix.workers || '1' }} ${{ matrix.spreads && format('--spreads {0}', matrix.spreads) || '' }} \
+            2>&1 | grep -v '^\s*at ' | tail -400
+      - name: Store state, threads and log
+        if: steps.gate.outputs.run == 'true' && always()
+        run: |
+          docker inspect -f 'running={{.State.Running}} oomKilled={{.State.OOMKilled}} exit={{.State.ExitCode}}' store || true
+          docker exec store sh -c 'grep -E "Threads|VmRSS" /proc/1/status' 2>/dev/null || true
+          echo "disk=$(sudo du -sh /tmp/store-data | cut -f1)"
+          docker exec redis sh -c 'redis-cli info memory 2>/dev/null || valkey-cli info memory' | grep -E '^used_memory(_rss)?:' || true
+          docker exec redis sh -c 'redis-cli info server 2>/dev/null || valkey-cli info server' | grep -E '_version:' || true
+          docker logs --tail 60 store 2>&1 | tail -60
+      - name: Result
+        if: steps.gate.outputs.run == 'true' && always()
+        working-directory: .
+        run: |
+          echo '::group::backend-path.json'
+          cat /tmp/backend-path.json 2>/dev/null || echo 'no result file'
+          echo '::endgroup::'
+      - uses: actions/upload-artifact@v4
+        if: steps.gate.outputs.run == 'true' && always()
+        with:
+          name: backend-path-${{ strategy.job-index }}-${{ matrix.kind }}-${{ matrix.pods }}
+          path: /tmp/backend-path.json
+
+  # The stream pattern the sidecar uses (XADD with XLEN admission, XREADGROUP, delete-on-ack) on Redis 8.2 vs Valkey 9.1
+  streams:
+    name: Streams ${{ matrix.server }}
+    if: github.event.inputs.jobs != 'backend-path' || contains(github.event.inputs.only, 'streams')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { server: redis, image: 'redis:8.2.11-alpine', bin: redis-server }
+          - { server: valkey, image: 'valkey/valkey:9.1.4-alpine', bin: valkey-server }
+    defaults:
+      run:
+        working-directory: pod-provider/backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Start the server (production settings)
+        run: |
+          docker run -d --name kv --cpus 2 -p 127.0.0.1:6379:6379 ${{ matrix.image }} \
+            ${{ matrix.bin }} --appendonly yes --appendfsync everysec --maxmemory-policy noeviction
+          for i in $(seq 1 30); do docker exec kv sh -c 'redis-cli ping 2>/dev/null || valkey-cli ping' | grep -q PONG && break; sleep 1; done
+      - name: Install ioredis only
+        run: mkdir -p /tmp/sb && cd /tmp/sb && npm init -y >/dev/null && npm install --no-audit --no-fund ioredis@5
+      - name: Benchmark
+        run: |
+          NODE_PATH=/tmp/sb/node_modules node scripts/stream-bench.js --url redis://127.0.0.1:6379/0 \
+            --messages 200000 --size 1024 --producers 4 --consumers 4 --duration 60 --out /tmp/streams.json
+          docker stats --no-stream --format 'container memory={{.MemUsage}}' kv
+
+  # Shared backend cache on Redis 8.2 vs Valkey 9.1 on the SAME runner (separate runners differed ~1.5x in CPU speed),
+  # alternating redis, valkey, valkey, redis; a fresh store and cache each time; 10,000 Pods, 600 open, 2 backend processes
+  cache-same-runner:
+    name: Cache Redis vs Valkey, same runner
+    if: github.event_name == 'workflow_dispatch' && contains(github.event.inputs.only, 'samerunner')
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      STORE_PASSWORD: bench-local-only-${{ github.run_id }}
+    defaults:
+      run:
+        working-directory: pod-provider/backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: yarn
+          cache-dependency-path: pod-provider/backend/yarn.lock
+      - name: Install backend dependencies (as backend.yml does)
+        env:
+          SHARP_FORCE_GLOBAL_LIBVIPS: '1'
+          npm_config_build_from_source: 'true'
+        run: |
+          set -euo pipefail
+          git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+          sed -i 's#ssh://git@github.com/#https://github.com/#g; s#git+ssh://git@github.com/#git+https://github.com/#g; s#git@github.com:#https://github.com/#g' yarn.lock
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libvips-dev pkg-config build-essential python3
+          for attempt in 1 2 3; do
+            yarn install && exit 0
+            [ "$attempt" -eq 3 ] && exit 1
+            sleep $(( 7 * attempt * attempt ))
+          done
+      - name: Four runs, alternating
+        run: |
+          set -uo pipefail
+          for cache in redis valkey valkey redis; do
+            docker rm -f store kv >/dev/null 2>&1 || true
+            sudo rm -rf /tmp/store-data && mkdir -p /tmp/store-data
+            if [ "$cache" = valkey ]; then
+              docker run -d --name kv -p 127.0.0.1:6379:6379 valkey/valkey:9.1.4-alpine valkey-server --appendonly yes --appendfsync everysec --maxmemory-policy noeviction
+            else
+              docker run -d --name kv -p 127.0.0.1:6379:6379 redis:8.2.11-alpine redis-server --appendonly yes --appendfsync everysec --maxmemory-policy noeviction
+            fi
+            docker run -d --name store --memory 4g --memory-swap 4g --cpus 2 --ulimit nofile=1048576:1048576 \
+              -e ADMIN_PASSWORD="$STORE_PASSWORD" -e MAX_OPEN_DATASETS=600 -v /tmp/store-data:/data -p 127.0.0.1:3030:3030 "$OXIGRAPH_IMAGE"
+            for i in $(seq 1 90); do curl -fs 'http://127.0.0.1:3030/$/ping' >/dev/null && break; sleep 2; done
+            n=$(find /tmp -maxdepth 1 -name 'cache-*.json' | wc -l)
+            node scripts/triplestore-backend-bench.js --kind oxigraph --url http://127.0.0.1:3030/ --password "$STORE_PASSWORD" \
+              --redis redis://127.0.0.1:6379/0 --pods 10000 --resources 100 --container store --data-dir /tmp/store-data \
+              --workers 2 --spreads 50,500 --out "/tmp/cache-$n-$cache.json" 2>&1 | grep -E '^\{"phase"|permission check' | cut -c1-400
+            echo "== $cache: $(docker exec kv sh -c 'redis-cli info memory 2>/dev/null || valkey-cli info memory' | grep -E '^used_memory:')"
+          done
+          for f in /tmp/cache-*.json; do echo "::group::$f"; cat "$f"; echo '::endgroup::'; done
+
+  reopen-same-runner:
+    # Upstream image vs the patched one on ONE runner (runners differ up to ~1.5x in speed), alternating, each with a
+    # fresh store: 10,000 Pods through the backend, 600 open, 2 backend processes.
+    name: Reopen cost, upstream vs patched, same runner
+    if: github.event_name == 'workflow_dispatch' && contains(github.event.inputs.only, 'samereopen')
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      STORE_PASSWORD: bench-local-only-${{ github.run_id }}
+    defaults:
+      run:
+        working-directory: pod-provider/backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: yarn
+          cache-dependency-path: pod-provider/backend/yarn.lock
+      - name: Install backend dependencies (as backend.yml does)
+        env:
+          SHARP_FORCE_GLOBAL_LIBVIPS: '1'
+          npm_config_build_from_source: 'true'
+        run: |
+          set -euo pipefail
+          git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+          sed -i 's#ssh://git@github.com/#https://github.com/#g; s#git+ssh://git@github.com/#git+https://github.com/#g; s#git@github.com:#https://github.com/#g' yarn.lock
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libvips-dev pkg-config build-essential python3
+          for attempt in 1 2 3; do
+            yarn install && exit 0
+            [ "$attempt" -eq 3 ] && exit 1
+            sleep $(( 7 * attempt * attempt ))
+          done
+      - name: Build the patched Oxigraph image
+        working-directory: .
+        run: |
+          set -euo pipefail
+          git clone -q https://github.com/activitypods/oxigraph-docker /tmp/oxigraph-docker
+          cd /tmp/oxigraph-docker
+          git checkout -q 5fb0af40bbb56c591bf3cb814daf0a0596b00a8f
+          # The patch changes one RocksDB source file, so the RocksDB crate is vendored first (checksum from the
+          # repository's Cargo.lock)
+          curl -fsSL https://crates.io/api/v1/crates/oxrocksdb-sys/0.5.13/download -o /tmp/oxrocksdb-sys.crate
+          echo "b3ab00e254d81066a73af8f26dcfd1acb76c9b4cc51d7d239e3ab37c3065fb4f  /tmp/oxrocksdb-sys.crate" | sha256sum -c -
+          tar xzf /tmp/oxrocksdb-sys.crate -C vendor && mv vendor/oxrocksdb-sys-0.5.13 vendor/oxrocksdb-sys
+          git apply "$GITHUB_WORKSPACE/pod-provider/scripts/triplestore-migration/oxigraph-fast-reopen.patch"
+          git diff --stat
+          docker build -q -t oxigraph-fast-reopen:local .
+          docker pull -q activitypods/oxigraph:1
+      - name: Four runs, alternating
+        run: |
+          set -uo pipefail
+          redis_run() {
+            docker rm -f kv >/dev/null 2>&1 || true
+            docker run -d --name kv -p 127.0.0.1:6379:6379 redis:8.2.11-alpine redis-server --appendonly yes --appendfsync everysec --maxmemory-policy noeviction >/dev/null
+          }
+          for cfg in upstream patched-rw patched-ro upstream; do
+            docker rm -f store >/dev/null 2>&1 || true
+            sudo rm -rf /tmp/store-data && mkdir -p /tmp/store-data
+            redis_run
+            image=oxigraph-fast-reopen:local; extra="-e READ_ONLY_REOPEN=false"
+            [ "$cfg" = upstream ] && image=activitypods/oxigraph:1 && extra=""
+            [ "$cfg" = patched-ro ] && extra="-e READ_ONLY_REOPEN=true"
+            docker run -d --name store --memory 4g --memory-swap 4g --cpus 2 --ulimit nofile=1048576:1048576 $extra \
+              -e ADMIN_PASSWORD="$STORE_PASSWORD" -e MAX_OPEN_DATASETS=600 -v /tmp/store-data:/data -p 127.0.0.1:3030:3030 "$image" >/dev/null
+            for i in $(seq 1 90); do curl -fs 'http://127.0.0.1:3030/$/ping' >/dev/null && break; sleep 2; done
+            n=$(find /tmp -maxdepth 1 -name 'reopen-*.json' | wc -l)
+            echo "== $cfg"
+            node scripts/triplestore-backend-bench.js --kind oxigraph --url http://127.0.0.1:3030/ --password "$STORE_PASSWORD" \
+              --redis redis://127.0.0.1:6379/0 --pods 10000 --resources 100 --container store --data-dir /tmp/store-data \
+              --workers 2 --spreads 500,2000,5000 --out "/tmp/reopen-$n-$cfg.json" 2>&1 | grep -E '^\{"phase"|permission check' | cut -c1-400
+          done
+          for f in /tmp/reopen-*.json; do echo "::group::$f"; cat "$f"; echo '::endgroup::'; done
+
+  rocks-same-runner:
+    # Patch 0003 (RocksDB settings for many small stores, PR #371) against the published image's source without it, on
+    # ONE runner, alternating, each with fresh data. store: 2,000 Pods written through SPARQL updates, all open, then a
+    # third open; memory per open Pod, disk per Pod, write and read throughput. backend: 10,000 Pods through the backend,
+    # 600 open, 2 backend processes.
+    name: RocksDB settings, ${{ matrix.part }}, same runner
+    if: github.event_name == 'workflow_dispatch' && contains(github.event.inputs.only, 'samerocks')
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [store, backend]
+    env:
+      STORE_PASSWORD: bench-local-only-${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: yarn
+          cache-dependency-path: pod-provider/backend/yarn.lock
+      - name: Build both images (with and without patch 0003) from PR #371's pod-provider/oxigraph
+        run: |
+          set -euo pipefail
+          git fetch -q --depth 1 origin claude/project-thread-t82x2k-rocksdb-scale
+          mkdir -p /tmp/with && git --work-tree=/tmp/with checkout FETCH_HEAD -- pod-provider/oxigraph && git reset -q -- pod-provider/oxigraph
+          cp -r /tmp/with/pod-provider/oxigraph /tmp/without-oxigraph
+          rm /tmp/without-oxigraph/patches/0003-many-small-stores.patch
+          ls /tmp/with/pod-provider/oxigraph/patches /tmp/without-oxigraph/patches
+          /tmp/with/pod-provider/oxigraph/prepare-source.sh /tmp/src-with
+          /tmp/without-oxigraph/prepare-source.sh /tmp/src-without
+          docker build -q -t oxi:with /tmp/src-with
+          docker build -q -t oxi:without /tmp/src-without
+      - name: Store benchmark, alternating
+        if: matrix.part == 'store'
+        run: |
+          set -euo pipefail
+          b=pod-provider/scripts/triplestore-migration/many-stores-bench.mjs
+          node $b --image oxi:without --label 'without 0003' --pods 2000 --out /tmp/r1.json
+          node $b --image oxi:with --label 'with 0003' --pods 2000 --out /tmp/r2.json
+          node $b --image oxi:with --label 'with 0003 + 256 MB write buffer manager' --pods 2000 --env WRITE_BUFFER_MANAGER_SIZE=268435456 --out /tmp/r3.json
+          node $b --image oxi:without --label 'without 0003' --pods 2000 --out /tmp/r4.json
+          node $b --image oxi:with --label 'with 0003' --pods 2000 --out /tmp/r5.json
+          node $b --image oxi:with --label 'with 0003 + full bloom filters' --pods 2000 --env ROCKSDB_BLOOM_BITS=10 --out /tmp/r6.json
+          echo '### Store benchmark, 2,000 Pods, one runner' >> "$GITHUB_STEP_SUMMARY"
+          for f in /tmp/r*.json; do cat "$f" >> "$GITHUB_STEP_SUMMARY"; echo >> "$GITHUB_STEP_SUMMARY"; done
+      - name: Install backend dependencies (as backend.yml does)
+        if: matrix.part == 'backend'
+        working-directory: pod-provider/backend
+        env:
+          SHARP_FORCE_GLOBAL_LIBVIPS: '1'
+          npm_config_build_from_source: 'true'
+        run: |
+          set -euo pipefail
+          git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+          sed -i 's#ssh://git@github.com/#https://github.com/#g; s#git+ssh://git@github.com/#git+https://github.com/#g; s#git@github.com:#https://github.com/#g' yarn.lock
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libvips-dev pkg-config build-essential python3
+          for attempt in 1 2 3; do
+            yarn install && exit 0
+            [ "$attempt" -eq 3 ] && exit 1
+            sleep $(( 7 * attempt * attempt ))
+          done
+      - name: Backend benchmark, alternating
+        if: matrix.part == 'backend'
+        working-directory: pod-provider/backend
+        run: |
+          set -uo pipefail
+          for cfg in without with without with; do
+            docker rm -f store kv >/dev/null 2>&1 || true
+            sudo rm -rf /tmp/store-data && mkdir -p /tmp/store-data
+            docker run -d --name kv -p 127.0.0.1:6379:6379 redis:8.2.11-alpine redis-server --appendonly yes --appendfsync everysec --maxmemory-policy noeviction >/dev/null
+            docker run -d --name store --memory 4g --memory-swap 4g --cpus 2 --ulimit nofile=1048576:1048576 \
+              -e ADMIN_PASSWORD="$STORE_PASSWORD" -e MAX_OPEN_DATASETS=600 -v /tmp/store-data:/data -p 127.0.0.1:3030:3030 "oxi:$cfg" >/dev/null
+            for i in $(seq 1 90); do curl -fs 'http://127.0.0.1:3030/$/ping' >/dev/null && break; sleep 2; done
+            n=$(find /tmp -maxdepth 1 -name 'rocks-*.json' | wc -l)
+            echo "== $cfg"
+            node scripts/triplestore-backend-bench.js --kind oxigraph --url http://127.0.0.1:3030/ --password "$STORE_PASSWORD" \
+              --redis redis://127.0.0.1:6379/0 --pods 10000 --resources 100 --container store --data-dir /tmp/store-data \
+              --workers 2 --spreads 500,2000,5000 --out "/tmp/rocks-$n-$cfg.json" 2>&1 | grep -E '^\{"phase"|permission check' | cut -c1-400
+          done
+          for f in /tmp/rocks-*.json; do echo "::group::$f"; cat "$f"; echo '::endgroup::'; done

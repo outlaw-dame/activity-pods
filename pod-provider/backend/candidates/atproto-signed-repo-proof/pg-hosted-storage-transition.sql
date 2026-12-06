@@ -10,6 +10,7 @@ CREATE TABLE paper_account_reservation_proof.storage_generation_baselines (
   checkpoint_sha256 bytea NOT NULL CHECK (octet_length(checkpoint_sha256)=32 AND checkpoint_sha256<>decode(repeat('00',32),'hex')),
   registered_at timestamptz NOT NULL DEFAULT clock_timestamp(),
   PRIMARY KEY (provider_id,storage_service_id),
+  UNIQUE (storage_service_id),
   UNIQUE (provider_id,storage_service_id,generation_id,checkpoint_sha256),
   CHECK (generation_id<>storage_service_id)
 );
@@ -25,6 +26,7 @@ CREATE TABLE paper_account_reservation_proof.storage_generation_transition_reser
   proposal_sha256 bytea NOT NULL CHECK (octet_length(proposal_sha256)=32 AND proposal_sha256<>decode(repeat('00',32),'hex')),
   reserved_at timestamptz NOT NULL DEFAULT clock_timestamp(),
   PRIMARY KEY (provider_id,storage_service_id),
+  UNIQUE (candidate_generation_id),
   FOREIGN KEY (provider_id,storage_service_id,previous_generation_id,previous_checkpoint_sha256)
     REFERENCES paper_account_reservation_proof.storage_generation_baselines(provider_id,storage_service_id,generation_id,checkpoint_sha256),
   CHECK (candidate_generation_id<>storage_service_id AND candidate_generation_id<>previous_generation_id

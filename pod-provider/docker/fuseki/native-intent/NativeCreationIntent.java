@@ -1,0 +1,186 @@
+package org.activitypods.paper.storage;
+
+import java.io.IOException;
+import java.net.URI;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.PosixFileAttributes;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.security.KeyFactory;
+import java.security.MessageDigest;
+import java.security.PublicKey;
+import java.security.Signature;
+import java.security.spec.X509EncodedKeySpec;
+import java.util.Arrays;
+import java.util.Base64;
+import java.util.HexFormat;
+import java.util.Set;
+import java.util.regex.Pattern;
+
+/**
+ * Nonactivated Linux storage-side one-shot intent primitive. No Fuseki
+ * servlet, dataset mutation, recovery adoption or completion authority.
+ * Requires an independently initialized owner-private journal and a trusted
+ * storage process/filesystem namespace (no same-UID or root adversary).
+ * Never clean up an uncertain slot or retry a write after an IO failure.
+ */
+public final class NativeCreationIntent {
+    private static final Pattern UUID = Pattern.compile("[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}");
+    private static final Pattern DATASET = Pattern.compile("claimtest-[a-z0-9]{8,24}");
+    private static final Pattern ORIGIN = Pattern.compile("https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.up\\.railway\\.app");
+    private static final Pattern HEX = Pattern.compile("[a-f0-9]{64}");
+    private static final long MAX_SAFE = 9007199254740991L;
+    private static final byte[] DOMAIN = utf8("activitypods:dataset-admin:claim:v1\0");
+    private static final Set<java.nio.file.attribute.PosixFilePermission> PRIVATE_DIR =
+        PosixFilePermissions.fromString("rwx------");
+    private static final Set<java.nio.file.attribute.PosixFilePermission> PRIVATE_FILE =
+        PosixFilePermissions.fromString("rw-------");
+
+    private final Path root;
+    private final Object rootKey;
+    private final java.nio.file.attribute.UserPrincipal owner;
+    private final String origin, service, generation, template;
+    private final PublicKey issuer;
+
+    public record Claim(String dataset, String ownerWebid, String reservationId, String nonce,
+                        long issuedAtMs, long expiresAtMs, String signature) {}
+    public record Intent(String dataset, String reservationId, String ticketSha256,
+                         String assemblerSha256, String storageServiceId, String storageGenerationId) {}
+
+    public NativeCreationIntent(Path journal, String origin, String service, String generation,
+                                byte[] issuerSpki, String issuerPin, byte[] templateBytes,
+                                String templatePin) throws IOException {
+        try {
+            if (journal == null || !journal.isAbsolute() || !journal.normalize().equals(journal)
+                || !match(ORIGIN, origin) || !URI.create(origin).toString().equals(origin)
+                || !match(UUID, service) || !match(UUID, generation) || service.equals(generation)
+                || issuerSpki == null || issuerSpki.length > 128 || templateBytes == null
+                || templateBytes.length < 1 || templateBytes.length > 16384
+                || !match(HEX, issuerPin) || !match(HEX, templatePin)) throw refused();
+            byte[] keyBytes = issuerSpki.clone(), templateCopy = templateBytes.clone();
+            if (!digest(keyBytes).equals(issuerPin) || !digest(templateCopy).equals(templatePin)) throw refused();
+            this.issuer = KeyFactory.getInstance("Ed25519").generatePublic(new X509EncodedKeySpec(keyBytes));
+            if (!Arrays.equals(issuer.getEncoded(), keyBytes)) throw refused();
+            this.template = new String(templateCopy, StandardCharsets.UTF_8);
+            if (!Arrays.equals(utf8(template), templateCopy) || !template.contains("{dataset}")) throw refused();
+            this.root = journal;
+            this.origin = origin;
+            this.service = service;
+            this.generation = generation;
+            PosixFileAttributes a = attrs(root);
+            this.owner = a.owner();
+            this.rootKey = a.fileKey();
+            checkRoot();
+        } catch (Exception ex) { throw refused(); }
+    }
+
+    private static IOException refused() {
+        return new IOException("Native dataset creation intent refused");
+    }
+    private static boolean match(Pattern pattern, String value) {
+        return value != null && pattern.matcher(value).matches();
+    }
+    private static byte[] utf8(String s) { return s.getBytes(StandardCharsets.UTF_8); }
+    private static String digest(byte[] bytes) throws Exception {
+        return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
+    }
+    private static PosixFileAttributes attrs(Path path) throws IOException {
+        return Files.readAttributes(path, PosixFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+    }
+    private void checkRoot() throws IOException {
+        PosixFileAttributes a = attrs(root);
+        if (!a.isDirectory() || rootKey == null || !rootKey.equals(a.fileKey())
+            || !owner.equals(a.owner()) || !a.permissions().equals(PRIVATE_DIR)
+            || !root.toRealPath().equals(root)) throw refused();
+        Path marker = root.resolve("generation");
+        PosixFileAttributes m = attrs(marker);
+        byte[] expected = utf8(service + "\n" + generation + "\n");
+        if (!m.isRegularFile() || !owner.equals(m.owner()) || !m.permissions().equals(PRIVATE_FILE)
+            || m.size() != expected.length) throw refused();
+        try (FileChannel file = FileChannel.open(marker, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) {
+            ByteBuffer b = ByteBuffer.allocate(expected.length + 1);
+            while (b.hasRemaining() && file.read(b) > 0) { /* bounded regular file */ }
+            if (b.position() != expected.length || !Arrays.equals(expected, Arrays.copyOf(b.array(), b.position())))
+                throw refused();
+        }
+    }
+    private static void checkTime(Claim c) throws IOException {
+        long now = System.currentTimeMillis();
+        if (c.issuedAtMs() <= 0 || c.expiresAtMs() > MAX_SAFE || c.issuedAtMs() > MAX_SAFE
+            || c.expiresAtMs() - c.issuedAtMs() < 1000 || c.expiresAtMs() - c.issuedAtMs() > 120000
+            || c.issuedAtMs() > now || now >= c.expiresAtMs()) throw refused();
+    }
+    private void syncDirectory() throws IOException {
+        try (FileChannel dir = FileChannel.open(root, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) {
+            dir.force(true);
+        }
+    }
+    private void reserve(String name, byte[] bytes) throws IOException {
+        checkRoot();
+        // CREATE_NEW is atomic across independent processes on the same
+        // qualified filesystem. A partial or empty file is still a denial.
+        try (FileChannel file = FileChannel.open(root.resolve(name),
+                 Set.of(StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS),
+                 PosixFilePermissions.asFileAttribute(PRIVATE_FILE))) {
+            ByteBuffer b = ByteBuffer.wrap(bytes);
+            while (b.hasRemaining()) {
+                if (file.write(b) <= 0) throw refused();
+            }
+            file.force(true);
+        }
+        syncDirectory();
+        checkRoot();
+    }
+
+    /**
+     * Verify the exact existing Node issuer codec, then exclusively reserve
+     * the reservation and dataset names, in that order. Success is returned
+     * only after both files and their directory are synchronized. No replay
+     * may obtain another success, including after a partial failure.
+     * The generation marker is a mount guard, NOT independent lineage proof.
+     */
+    public Intent admit(Claim c, byte[] suppliedAssembler) throws IOException {
+        try {
+            if (c == null || !match(DATASET, c.dataset()) || !match(UUID, c.reservationId())
+                || !c.reservationId().equals(c.nonce()) || !(origin + "/" + c.dataset()).equals(c.ownerWebid())
+                || c.signature() == null || !c.signature().matches("[A-Za-z0-9_-]{86}")
+                || suppliedAssembler == null || suppliedAssembler.length > 16384) throw refused();
+            checkTime(c);
+            // All interpolated strings are restricted ASCII without JSON
+            // escape characters. The fixed order matches dataset-claim-codec.
+            String json = "[1,\"" + origin + "/provider\",\"urn:activitypods:dataset-admin:v1\",\""
+                + c.dataset() + "\",\"" + c.ownerWebid() + "\",\"" + c.reservationId() + "\",\""
+                + c.nonce() + "\"," + c.issuedAtMs() + "," + c.expiresAtMs() + "]";
+            byte[] jsonBytes = utf8(json);
+            byte[] payload = ByteBuffer.allocate(DOMAIN.length + jsonBytes.length).put(DOMAIN).put(jsonBytes).array();
+            byte[] sig = Base64.getUrlDecoder().decode(c.signature());
+            if (sig.length != 64 || !Base64.getUrlEncoder().withoutPadding().encodeToString(sig).equals(c.signature()))
+                throw refused();
+            Signature verifier = Signature.getInstance("Ed25519");
+            verifier.initVerify(issuer);
+            verifier.update(payload);
+            if (!verifier.verify(sig)) throw refused();
+            byte[] rendered = utf8(template.replace("{dataset}", c.dataset()));
+            if (rendered.length > 16384 || !Arrays.equals(rendered, suppliedAssembler)) throw refused();
+            String ticketHash = digest(ByteBuffer.allocate(payload.length + sig.length).put(payload).put(sig).array());
+            String assemblerHash = digest(rendered);
+            byte[] intent = utf8("[1,\"paper.dataset.creation-intent.v1\",\"" + service + "\",\"" + generation
+                + "\",\"" + ticketHash + "\",\"" + assemblerHash + "\",\""
+                + Base64.getUrlEncoder().withoutPadding().encodeToString(payload) + "\",\"" + c.signature() + "\"]");
+            checkTime(c);
+            reserve("reservation-" + c.reservationId(), intent);
+            checkTime(c);
+            reserve("dataset-" + c.dataset(), intent);
+            checkTime(c);
+            return new Intent(c.dataset(), c.reservationId(), ticketHash, assemblerHash, service, generation);
+        } catch (Exception ex) {
+            // Do not unlink or retry: even a failed force/close is ambiguous.
+            throw refused();
+        }
+    }
+}

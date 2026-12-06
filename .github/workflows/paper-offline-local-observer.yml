@@ -1,0 +1,31 @@
+name: Offline local observer — NONACTIVATED
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/paper-offline-local-observer.yml'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/offline-local-observer*.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-signed-local-observation.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-native-local-event.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-claim-codec.mjs'
+      - 'pod-provider/backend/utils/paper-release-mode.js'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: paper-offline-observer-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+jobs:
+  offline-observer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Non-root standalone offline observer and private-file refusal proof
+        run: |
+          test "$(id -u)" -ne 0
+          node --test pod-provider/backend/candidates/atproto-signed-repo-proof/offline-local-observer.test.mjs

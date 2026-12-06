@@ -165,6 +165,14 @@ function volumeCommand(script,...args){
     '--mount','type=volume,src='+volume+',dst=/fuseki,volume-nocopy',
     '--entrypoint','/bin/sh',image,'-ec',script,'proof',...args);
 }
+function inspectEvent(ds,reservation,{readOnly=true,extraEnv={}}={}){
+  return docker('run','--rm','--network','none','--read-only','--cap-drop','ALL',
+    '--security-opt','no-new-privileges','--tmpfs','/tmp:rw,nosuid,nodev,size=16m',
+    '--mount','type=volume,src='+volume+',dst=/fuseki,'+(readOnly?'readonly,':'')+'volume-nocopy',
+    ...Object.entries({...Object.fromEntries(Object.entries(baseEnv).filter(([k])=>k.startsWith('PAPER_NATIVE_')||k==='PAPER_FUSEKI_GENERATION_ID')), ...extraEnv})
+      .flatMap(([k,v])=>['-e',k+'='+v]),
+    '--entrypoint','/bin/sh',image,'/opt/paper/hosted-native-gate-inspect.sh',ds,reservation);
+}
 async function proveRestartRefusal(replacement,nativeTicket){
   const intent=JSON.parse(volumeCommand('cat "$1"','/fuseki/native-intent/dataset-'+dataset));
   const payload=Buffer.from(intent[6],'base64url').toString('utf8');
@@ -190,14 +198,9 @@ async function proveRestartRefusal(replacement,nativeTicket){
   }
   // An isolated reader with no provisioning/data/TLS secrets and a read-only
   // mount verifies exact local evidence without running Jena's server.
-  const inspect=(reservation=fields[5])=>docker('run','--rm','--network','none','--read-only','--cap-drop','ALL',
-    '--security-opt','no-new-privileges','--tmpfs','/tmp:rw,nosuid,nodev,size=16m',
-    '--mount','type=volume,src='+volume+',dst=/fuseki,readonly,volume-nocopy',
-    ...Object.entries(baseEnv).filter(([k])=>k.startsWith('PAPER_NATIVE_')||k==='PAPER_FUSEKI_GENERATION_ID')
-      .flatMap(([k,v])=>['-e',k+'='+v]),
-    '--entrypoint','/bin/sh',image,'-ec',
-    'ds="$1"; reservation="$2"; jar=/jena-fuseki/fuseki-server.jar; if test ! -f "$jar"; then set -- /jena-fuseki/jena-fuseki-server-*.jar; test "$#" -eq 1; jar="$1"; fi; exec java -XX:-UsePerfData -cp "/opt/paper/native-classes:$jar:/jena-fuseki/extra/*" org.activitypods.paper.storage.NativeClaimGate inspect-event "$ds" "$reservation"',
-    'inspect',dataset,reservation);
+  const inspect=(reservation=fields[5])=>inspectEvent(dataset,reservation);
+  assert.throws(()=>inspectEvent(dataset,fields[5],{readOnly:false}));
+  assert.throws(()=>inspectEvent(dataset,fields[5],{extraEnv:{PAPER_FUSEKI_DATA_PASSWORD:'fixture-forbidden'}}));
   const output=inspect().split('\n').find(l=>l.startsWith('PAPER_LOCAL_EVENT '));
   assert(output);
   const [eventB64,sealB64]=output.split(' ').slice(1);
@@ -235,7 +238,7 @@ async function proveRestartRefusal(replacement,nativeTicket){
     start({PAPER_FUSEKI_DATA_PASSWORD:replacement});assert.equal(docker('wait',name),'64');
   }finally{remove();volumeCommand('rm "$1"; mv "$2" "$1"',sealPath,savedSeal);}
   assert.equal(inspect().split('\n').find(l=>l.startsWith('PAPER_LOCAL_EVENT ')),output);
-  console.log('NATIVE_LOCAL_EVENT actualJena=true scopedReadOnlyProcess=true exactClaimBinding=true eventAndSealVerified=true missingEventDenied=true missingSealDenied=true tamperedSealDenied=true independentCommitProvenance=false productionReleased=false');
+  console.log('NATIVE_LOCAL_EVENT actualJena=true scopedReadOnlyProcess=true writableMountDenied=true credentialsDenied=true liveWriterDenied=true exactClaimBinding=true eventAndSealVerified=true missingEventDenied=true missingSealDenied=true tamperedSealDenied=true independentCommitProvenance=false productionReleased=false');
   refusedMissing(registered);
   refusedMissing(slot);
   refusedMissing('/fuseki/native-intent/layout-'+fields[5]);
@@ -454,6 +457,7 @@ try{
       start({PAPER_FUSEKI_DATA_PASSWORD:replacement},image,rival);
       assert.equal(docker('wait',rival),'64','Concurrent native launcher must refuse mounted volume');
       await verify(url,basic('admin',replacement));
+      assert.throws(()=>inspectEvent(dataset,nativeTicket.ticket.claim.reservationId));
     }finally{try{docker('rm','-f',rival);}catch{/* cleanup */}}
     const stable=nativeJournal();
     rejected(await postNative(url,nativeTicket));

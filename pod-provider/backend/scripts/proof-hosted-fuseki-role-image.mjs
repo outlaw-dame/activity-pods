@@ -171,6 +171,7 @@ async function proveRestartRefusal(replacement){
   const id='registered-'+fields[5];
   assert.match(id,/^registered-[a-f0-9-]{36}$/u);
   const registered='/fuseki/native-intent/'+id;
+  const eventPath='/fuseki/native-intent/event-'+fields[5],sealPath='/fuseki/native-intent/sealed-'+fields[5];
   const config=nativeConfig(dataset),physical='/fuseki/databases/'+dataset;
   const slot='/fuseki/native-intent/dataset-'+dataset;
   function refusedMissing(file){
@@ -186,6 +187,40 @@ async function proveRestartRefusal(replacement){
       volumeCommand('mv "$2" "$1"',file,saved);
     }
   }
+  // An isolated reader with no provisioning/data/TLS secrets and a read-only
+  // mount verifies exact local evidence without running Jena's server.
+  const inspect=(reservation=fields[5])=>docker('run','--rm','--network','none','--read-only','--cap-drop','ALL',
+    '--security-opt','no-new-privileges','--tmpfs','/tmp:rw,nosuid,nodev,size=16m',
+    '--mount','type=volume,src='+volume+',dst=/fuseki,readonly,volume-nocopy',
+    ...Object.entries(baseEnv).filter(([k])=>k.startsWith('PAPER_NATIVE_')||k==='PAPER_FUSEKI_GENERATION_ID')
+      .flatMap(([k,v])=>['-e',k+'='+v]),
+    '--entrypoint','/bin/sh',image,'-ec',
+    'ds="$1"; reservation="$2"; jar=/jena-fuseki/fuseki-server.jar; if test ! -f "$jar"; then set -- /jena-fuseki/jena-fuseki-server-*.jar; test "$#" -eq 1; jar="$1"; fi; exec java -XX:-UsePerfData -cp "/opt/paper/native-classes:$jar:/jena-fuseki/extra/*" org.activitypods.paper.storage.NativeClaimGate inspect-event "$ds" "$reservation"',
+    'inspect',dataset,reservation);
+  const output=inspect().split('\n').find(l=>l.startsWith('PAPER_LOCAL_EVENT '));
+  assert(output);
+  const [eventB64,sealB64]=output.split(' ').slice(1);
+  const event=Buffer.from(eventB64,'base64'),seal=Buffer.from(sealB64,'base64');
+  assert.equal(event.toString(),volumeCommand('cat "$1"',eventPath));
+  assert.equal(seal.toString(),volumeCommand('cat "$1"',sealPath));
+  const e=JSON.parse(event),z=JSON.parse(seal);
+  assert.deepEqual(e.slice(0,9),[1,'paper.dataset.local-creation-event.v1',providerOrigin,dataset,fields[5],intent[4],intent[5],service,generation]);
+  assert.match(e[9],/^[a-f0-9-]{36}$/u);
+  assert(e[10]>=fields[7]&&e[10]<fields[8]);
+  assert.equal(e[11],sha(volumeCommand('cat "$1"',registered)));
+  assert.deepEqual(z.slice(0,3),[1,'paper.dataset.local-event-seal.v1',sha(event)]);
+  assert(z[3]>=e[10]&&z[3]<fields[8]);
+  assert.throws(()=>inspect(crypto.randomUUID()));
+  refusedMissing(eventPath);
+  refusedMissing(sealPath);
+  const savedSeal='/fuseki/native-intent/proof-original-seal';
+  volumeCommand('mv "$1" "$2"; printf "[1]" > "$1"; chmod 600 "$1"',sealPath,savedSeal);
+  try{
+    assert.throws(()=>inspect());
+    start({PAPER_FUSEKI_DATA_PASSWORD:replacement});assert.equal(docker('wait',name),'64');
+  }finally{remove();volumeCommand('rm "$1"; mv "$2" "$1"',sealPath,savedSeal);}
+  assert.equal(inspect().split('\n').find(l=>l.startsWith('PAPER_LOCAL_EVENT ')),output);
+  console.log('NATIVE_LOCAL_EVENT actualJena=true scopedReadOnlyProcess=true exactClaimBinding=true eventAndSealVerified=true missingEventDenied=true missingSealDenied=true tamperedSealDenied=true independentCommitProvenance=false productionReleased=false');
   refusedMissing(registered);
   refusedMissing(slot);
   refusedMissing('/fuseki/native-intent/layout-'+fields[5]);

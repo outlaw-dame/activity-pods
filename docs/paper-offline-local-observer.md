@@ -32,3 +32,17 @@ could supply fabricated local evidence if its trusted handoff boundary
 is compromised. This is explicitly a local-observation signer, not a
 native physical commit witness. No production activation, canonical
 completion or archive writes. Signup stays CLOSED.
+
+The isolated image candidate copies only the five observation/claim modules
+and release verifier. No application dependency tree, package install or
+fixture signer. Its default entrypoint clears ambient environment and uses
+the source-pinned operator trust. CI runs the real default entrypoint with
+an untrusted disposable signature (must refuse), then a test-only trust
+wrapper in the same image under network=none, read-only root and input
+mounts, dropped capabilities and no-new-privileges. The test maps the
+non-root runner UID/GID to the private fixture mounts; the image defaults
+to UID/GID 1000. The official Node base is digest-resolved for rehearsal;
+lock the selected tested digest and scan before publication. A real
+operator must prohibit arbitrary entrypoint/loader overrides and enforce
+these container flags. This is runtime isolation, not independent key
+custody or snapshot provenance.

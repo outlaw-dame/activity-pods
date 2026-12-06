@@ -59,13 +59,13 @@ const baseEnv={PAPER_FUSEKI_MODE:'hosted-rehearsal',PAPER_FUSEKI_GENERATION_ID:g
     PAPER_NATIVE_STORAGE_SERVICE_ID:service,PAPER_NATIVE_PROVIDER_ORIGIN:providerOrigin,
     PAPER_NATIVE_ISSUER_SPKI_B64:spki.toString('base64'),PAPER_NATIVE_ISSUER_SHA256:sha(spki),
     PAPER_NATIVE_TEMPLATE_B64:Buffer.from(template).toString('base64'),PAPER_NATIVE_TEMPLATE_SHA256:sha(template)}:{})};
-function start(overrides={}){
+function start(overrides={},selectedImage=image){
   const env={...baseEnv,...overrides};
   docker('run','-d','--name',name,'--network','bridge','-p','127.0.0.1::3443',
     '--mount','type=volume,src='+volume+',dst=/fuseki,volume-nocopy',
     '--tmpfs','/dev/shm:rw,nosuid,nodev,noexec,size=1m,mode=1777',
     '--memory','1536m','--pids-limit','512',
-    ...Object.entries(env).flatMap(([k,v])=>['-e',k+'='+v]),image);
+    ...Object.entries(env).flatMap(([k,v])=>['-e',k+'='+v]),selectedImage);
 }
 async function ready(){
   const port=docker('port',name,'3443/tcp').split(':').pop();
@@ -152,6 +152,56 @@ async function nativeAcceptance(url,storage,assertClaimCurrent){
   assert.equal(await storage({dataset,assertClaimCurrent}),'present_active');
   return wire;
 }
+// All mutations below are against the disposable stopped CI volume only.
+function volumeCommand(script,...args){
+  return docker('run','--rm','--network','none',
+    '--mount','type=volume,src='+volume+',dst=/fuseki,volume-nocopy',
+    '--entrypoint','/bin/sh',image,'-ec',script,'proof',...args);
+}
+async function proveRestartRefusal(replacement){
+  const id=volumeCommand('for f in /fuseki/native-intent/registered-*; do test -f "$f"; basename "$f"; done');
+  assert.match(id,/^registered-[a-f0-9-]{36}$/u);
+  const registered='/fuseki/native-intent/'+id;
+  const config=nativeConfig(dataset),physical='/fuseki/databases/'+dataset;
+  const slot='/fuseki/native-intent/dataset-'+dataset;
+  function refusedMissing(file){
+    const saved=file+'.proof-hidden';
+    volumeCommand('mv "$1" "$2"',file,saved);
+    try{
+      start({PAPER_FUSEKI_DATA_PASSWORD:replacement});
+      assert.equal(docker('wait',name),'64');
+      remove();
+      volumeCommand('test ! -e "$1" && test ! -L "$1"',file);
+    }finally{
+      remove();
+      volumeCommand('mv "$2" "$1"',file,saved);
+    }
+  }
+  refusedMissing(registered);
+  refusedMissing(slot);
+  for(const suffix of ['', 'Acl','Mirror']){
+    if(suffix==='Mirror' && volumeCommand('if test -d "$1"; then echo present; else echo absent; fi',physical+suffix)==='absent')
+      continue;
+    refusedMissing(physical+suffix);
+  }
+  const saved=config+'.proof-original';
+  volumeCommand('mv "$1" "$2"; cp "$2" "$1"; chmod 600 "$1"',config,saved);
+  try{
+    start({PAPER_FUSEKI_DATA_PASSWORD:replacement});
+    assert.equal(docker('wait',name),'64');
+  }finally{
+    remove();volumeCommand('rm "$1"; mv "$2" "$1"',config,saved);
+  }
+  // A newly built broad-admin image cannot reopen the native journal volume.
+  start({PAPER_FUSEKI_DATA_PASSWORD:replacement,PAPER_NATIVE_GATE_MODE:''},'paper-fuseki-hosted:ci');
+  assert.equal(docker('wait',name),'64');remove();
+  start({PAPER_FUSEKI_DATA_PASSWORD:replacement});
+  const url=await ready();
+  await verify(url,basic('admin',replacement));
+  assert.equal((await req(url,'/$/datasets/'+dataset,{credential:a})).status,200);
+  console.log('NATIVE_RESTART_GUARD realJena=true missingRegistrationDenied=true missingIntentDenied=true missingPhysicalPathsDenied=true copiedConfigDenied=true legacyVolumeRefused=true restoredOriginalState=true nativeCommitProvenance=false productionReleased=false');
+  remove();
+}
 const marker='<urn:paper:isolated:'+crypto.randomUUID()+'> <urn:paper:proof> true';
 const query=(url,credential,principal)=>req(url,'/'+dataset+'/query',{credential,principal,method:'POST',
   type:'application/sparql-query',body:'ASK WHERE { '+marker+' }'});
@@ -221,6 +271,7 @@ try{
     console.log('NATIVE_JENA_GATE realJena=true signedClaimRequired=true preexistingPathsDenied=true concurrentReplayDenied=true restartReplayDenied=true broadAdminDenied=true storageNativeCreationProvenance=false productionReleased=false');
   }
   remove();
+  if(native) await proveRestartRefusal(replacement);
   for(const overrides of [{PAPER_FUSEKI_GENERATION_ID:crypto.randomUUID()},
     {PAPER_FUSEKI_PROVISIONER_PASSWORD:data},{ADMIN_PASSWORD:admin},{PAPER_FUSEKI_DATA_PASSWORD:'bad, admins'},
     {PAPER_FUSEKI_TLS_PKCS12_B64:'invalid'},{PAPER_FUSEKI_TLS_PASSWORD:data},{JVM_ARGS:'-Xmx64m'},

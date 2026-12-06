@@ -162,6 +162,7 @@ public class ActionDatasets extends ActionContainerItem {
             action.getDataAccessPointRegistry().register(dap);
             SYSTEM.commit();
             committed = true;
+            NativeClaimGate.instance().markRegistered(intent,config);
             NativeClaimGate.assertLive(intent);
             action.getResponse().setContentType("text/plain");
             ServletOps.success(action);

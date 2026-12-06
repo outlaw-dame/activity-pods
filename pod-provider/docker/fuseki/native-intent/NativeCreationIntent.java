@@ -110,11 +110,12 @@ public final class NativeCreationIntent {
                 throw refused();
         }
     }
-    private static void checkTime(Claim c) throws IOException {
+    private static void checkTime(Claim c) throws IOException { checkClaimTime(c,false); }
+    private static void checkClaimTime(Claim c, boolean historical) throws IOException {
         long now = System.currentTimeMillis();
         if (c.issuedAtMs() <= 0 || c.expiresAtMs() > MAX_SAFE || c.issuedAtMs() > MAX_SAFE
             || c.expiresAtMs() - c.issuedAtMs() < 1000 || c.expiresAtMs() - c.issuedAtMs() > 120000
-            || c.issuedAtMs() > now || now >= c.expiresAtMs()) throw refused();
+            || c.issuedAtMs() > now || (!historical && now >= c.expiresAtMs())) throw refused();
     }
     private void syncDirectory() throws IOException {
         try (FileChannel dir = FileChannel.open(root, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) {
@@ -161,6 +162,9 @@ public final class NativeCreationIntent {
      * Jena endpoint registration remain outside this nonactivated primitive.
      */
     public Intent admitCanonical(String payloadBase64url, String signature, byte[] assembler) throws IOException {
+        return admit(parseCanonical(payloadBase64url,signature),assembler);
+    }
+    private Claim parseCanonical(String payloadBase64url, String signature) throws IOException {
         try {
             if (payloadBase64url == null || payloadBase64url.length() > 2731
                 || !payloadBase64url.matches("[A-Za-z0-9_-]+")) throw refused();
@@ -178,7 +182,7 @@ public final class NativeCreationIntent {
             Claim claim = new Claim(quoted(f[3]),quoted(f[4]),quoted(f[5]),quoted(f[6]),
                 Long.parseLong(f[7]),Long.parseLong(f[8]),signature);
             if (!Arrays.equals(payload, claimPayload(claim))) throw refused();
-            return admit(claim,assembler);
+            return claim;
         } catch (Exception ex) { throw refused(); }
     }
 
@@ -189,13 +193,14 @@ public final class NativeCreationIntent {
      * may obtain another success, including after a partial failure.
      * The generation marker is a mount guard, NOT independent lineage proof.
      */
-    Intent admit(Claim c, byte[] suppliedAssembler) throws IOException {
+    private record Material(Intent intent, byte[] bytes) {}
+    private Material verify(Claim c, byte[] suppliedAssembler, boolean historical) throws IOException {
         try {
             if (c == null || !match(DATASET, c.dataset()) || !match(UUID, c.reservationId())
                 || !c.reservationId().equals(c.nonce()) || !(origin + "/" + c.dataset()).equals(c.ownerWebid())
                 || c.signature() == null || !c.signature().matches("[A-Za-z0-9_-]{86}")
                 || suppliedAssembler == null || suppliedAssembler.length > 16384) throw refused();
-            checkTime(c);
+            checkClaimTime(c,historical);
             byte[] payload = claimPayload(c);
             byte[] sig = Base64.getUrlDecoder().decode(c.signature());
             if (sig.length != 64 || !Base64.getUrlEncoder().withoutPadding().encodeToString(sig).equals(c.signature()))
@@ -211,15 +216,59 @@ public final class NativeCreationIntent {
             byte[] intent = utf8("[1,\"paper.dataset.creation-intent.v1\",\"" + service + "\",\"" + generation
                 + "\",\"" + ticketHash + "\",\"" + assemblerHash + "\",\""
                 + Base64.getUrlEncoder().withoutPadding().encodeToString(payload) + "\",\"" + c.signature() + "\"]");
+            return new Material(new Intent(c.dataset(),c.reservationId(),ticketHash,assemblerHash,
+                service,generation,c.expiresAtMs()),intent);
+        } catch (Exception ex) { throw refused(); }
+    }
+    Intent admit(Claim c, byte[] suppliedAssembler) throws IOException {
+        try {
+            Material material = verify(c,suppliedAssembler,false);
             checkTime(c);
-            reserve("reservation-" + c.reservationId(), intent);
+            reserve("reservation-" + c.reservationId(),material.bytes());
             checkTime(c);
-            reserve("dataset-" + c.dataset(), intent);
+            reserve("dataset-" + c.dataset(),material.bytes());
             checkTime(c);
-            return new Intent(c.dataset(), c.reservationId(), ticketHash, assemblerHash, service, generation, c.expiresAtMs());
+            return material.intent();
         } catch (Exception ex) {
-            // Do not unlink or retry: even a failed force/close is ambiguous.
+            // An ambiguous force/close must never release or retry a slot.
             throw refused();
         }
+    }
+    private byte[] readSlot(String name) throws IOException {
+        checkRoot();
+        Path file = root.resolve(name);
+        PosixFileAttributes a = attrs(file);
+        if (!a.isRegularFile() || !owner.equals(a.owner()) || !a.permissions().equals(PRIVATE_FILE) ||
+            a.size() < 1 || a.size() > 4096) throw refused();
+        try (FileChannel ch = FileChannel.open(file,StandardOpenOption.READ,LinkOption.NOFOLLOW_LINKS)) {
+            ByteBuffer b = ByteBuffer.allocate((int)a.size()+1);
+            while (b.hasRemaining() && ch.read(b) > 0) { /* bounded */ }
+            if (b.position() != a.size()) throw refused();
+            checkRoot();
+            return Arrays.copyOf(b.array(),b.position());
+        }
+    }
+
+    /**
+     * Historical read-only restart check. It verifies both exact durable slots
+     * against the original issuer signature and current pinned template, even
+     * after expiry. It never calls reserve(), renews a lease or permits creation.
+     */
+    public Intent recorded(String dataset) throws IOException {
+        try {
+            if (!match(DATASET,dataset)) throw refused();
+            byte[] raw = readSlot("dataset-"+dataset);
+            String text = new String(raw,StandardCharsets.UTF_8);
+            if (!Arrays.equals(raw,utf8(text)) || !text.startsWith("[") || !text.endsWith("]")) throw refused();
+            String[] fields = text.substring(1,text.length()-1).split(",",-1);
+            if (fields.length != 8 || !fields[0].equals("1") ||
+                !quoted(fields[1]).equals("paper.dataset.creation-intent.v1")) throw refused();
+            Claim claim = parseCanonical(quoted(fields[6]),quoted(fields[7]));
+            if (!dataset.equals(claim.dataset())) throw refused();
+            Material verified = verify(claim,utf8(template.replace("{dataset}",dataset)),true);
+            if (!Arrays.equals(raw,verified.bytes()) ||
+                !Arrays.equals(raw,readSlot("reservation-"+claim.reservationId()))) throw refused();
+            return verified.intent();
+        } catch (Exception ex) { throw refused(); }
     }
 }

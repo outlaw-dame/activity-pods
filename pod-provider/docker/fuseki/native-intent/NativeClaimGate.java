@@ -1,6 +1,7 @@
 package org.activitypods.paper.storage;
 
 import java.io.IOException;
+import java.io.ByteArrayInputStream;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
@@ -9,11 +10,21 @@ import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.nio.file.attribute.PosixFileAttributes;
+import java.security.MessageDigest;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.HexFormat;
 import java.util.Base64;
 import java.util.Enumeration;
 import java.util.Set;
 import javax.servlet.http.HttpServletRequest;
 import org.apache.shiro.SecurityUtils;
+import org.apache.jena.fuseki.server.FusekiVocab;
+import org.apache.jena.rdf.model.ModelFactory;
+import org.apache.jena.rdf.model.RDFNode;
+import org.apache.jena.riot.Lang;
+import org.apache.jena.riot.RDFDataMgr;
 
 /** Disposable native gate only. No receipt, SQL admission or completion. */
 public final class NativeClaimGate {
@@ -87,7 +98,8 @@ public final class NativeClaimGate {
                 exclusiveFile(JOURNAL.resolve("generation"), (service+"\n"+generation+"\n").getBytes(StandardCharsets.UTF_8));
                 syncDirectory(ROOT);
             } else if (!args[0].equals("existing")) throw refused();
-            instance();
+            NativeClaimGate gate = instance();
+            if (args[0].equals("existing")) gate.validateRestart();
         } catch (Exception | LinkageError ex) {
             System.err.println("Native gate bootstrap refused");
             System.exit(64);
@@ -152,4 +164,98 @@ public final class NativeClaimGate {
         syncDirectory(target.getParent());
         assertLive(intent);
     }
+    private static byte[] readPrivate(Path path,int max) throws IOException {
+        if (!path.getParent().toRealPath().equals(path.getParent())) throw refused();
+        var a = Files.readAttributes(path,PosixFileAttributes.class,LinkOption.NOFOLLOW_LINKS);
+        if (!a.isRegularFile() || !a.owner().equals(Files.getOwner(JOURNAL,LinkOption.NOFOLLOW_LINKS)) ||
+            !a.permissions().equals(PosixFilePermissions.fromString("rw-------")) ||
+            a.size() < 1 || a.size() > max || a.fileKey() == null) throw refused();
+        try (FileChannel ch = FileChannel.open(path,StandardOpenOption.READ,LinkOption.NOFOLLOW_LINKS)) {
+            ByteBuffer b = ByteBuffer.allocate((int)a.size()+1);
+            while (b.hasRemaining() && ch.read(b)>0) { /* bounded */ }
+            var after = Files.readAttributes(path,PosixFileAttributes.class,LinkOption.NOFOLLOW_LINKS);
+            if (b.position()!=a.size() || !a.fileKey().equals(after.fileKey()) || a.size()!=after.size() ||
+                !a.permissions().equals(after.permissions()) || !a.owner().equals(after.owner())) throw refused();
+            return Arrays.copyOf(b.array(),b.position());
+        }
+    }
+    private static byte[] readPublished(NativeCreationIntent.Intent intent,Path config) throws IOException {
+        if (!config.equals(ROOT.resolve("configuration").resolve(intent.dataset()+".ttl"))) throw refused();
+        Path staged = JOURNAL.resolve("configuration-"+intent.reservationId());
+        byte[] bytes = readPrivate(config,65536);
+        if (!Arrays.equals(bytes,readPrivate(staged,65536)) || !Files.isSameFile(config,staged)) throw refused();
+        return bytes;
+    }
+    private static byte[] registrationRecord(NativeCreationIntent.Intent intent,byte[] config) throws IOException {
+        try {
+            String hash = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(config));
+            // This is a LOCAL post-registration acknowledgement, never a
+            // storage-native commit event or independent witness receipt.
+            return ("[1,\"paper.dataset.local-registration.v1\",\""+intent.storageServiceId()+"\",\""+
+                intent.storageGenerationId()+"\",\""+intent.dataset()+"\",\""+intent.reservationId()+"\",\""+
+                intent.ticketSha256()+"\",\""+intent.assemblerSha256()+"\",\""+hash+"\"]").getBytes(StandardCharsets.UTF_8);
+        } catch (Exception ex) { throw refused(); }
+    }
+    private static void checkPhysical(NativeCreationIntent.Intent intent,byte[] bytes) throws IOException {
+        Path db = ROOT.resolve("databases");
+        if (!db.toRealPath().equals(db)) throw refused();
+        String data = db.resolve(intent.dataset()).toString();
+        Set<String> actual = new HashSet<>();
+        var model = ModelFactory.createDefaultModel();
+        try {
+            RDFDataMgr.read(model,new ByteArrayInputStream(bytes),Lang.TURTLE);
+            var services = model.listStatements(null,FusekiVocab.pServiceName,(RDFNode)null).toList();
+            if (services.size()!=1 || !services.get(0).getObject().isLiteral() ||
+                !intent.dataset().equals(services.get(0).getObject().asLiteral().getLexicalForm())) throw refused();
+            for (RDFNode node : model.listObjectsOfProperty(model.createProperty("http://jena.apache.org/2016/tdb#location")).toList()) {
+                if (!node.isLiteral() || !actual.add(node.asLiteral().getLexicalForm())) throw refused();
+            }
+            if (!actual.equals(Set.of(data,data+"Acl")) && !actual.equals(Set.of(data,data+"Acl",data+"Mirror")))
+                throw refused();
+            for (String location : actual) {
+                Path physical = Path.of(location);
+                if (!Files.isDirectory(physical,LinkOption.NOFOLLOW_LINKS) || !physical.toRealPath().equals(physical))
+                    throw refused();
+                try (var entries = Files.newDirectoryStream(physical)) {
+                    if (!entries.iterator().hasNext()) throw refused();
+                }
+            }
+        } catch (RuntimeException ex) { throw refused(); }
+        finally { model.close(); }
+    }
+
+    public void markRegistered(NativeCreationIntent.Intent intent,Path config) throws IOException {
+        assertLive(intent);
+        if (!intent.equals(journal.recorded(intent.dataset()))) throw refused();
+        byte[] bytes = readPublished(intent,config);
+        checkPhysical(intent,bytes);
+        assertLive(intent);
+        exclusiveFile(JOURNAL.resolve("registered-"+intent.reservationId()),registrationRecord(intent,bytes));
+        assertLive(intent);
+    }
+
+    /**
+     * Before Fuseki can read its configuration directory on a restart, check
+     * each published service against the original two intent slots, exact
+     * staged bytes, and a post-registration acknowledgement. Refuse the
+     * entire startup on an ambiguous service; never create missing dirs or
+     * repair a journal. This checks namespace/record integrity, NOT the
+     * completeness of every TDB2 file or independent storage durability.
+     */
+    private void validateRestart() throws IOException {
+        Path configs = ROOT.resolve("configuration");
+        if (!Files.isDirectory(configs,LinkOption.NOFOLLOW_LINKS) || !configs.toRealPath().equals(configs)) throw refused();
+        try (var entries = Files.newDirectoryStream(configs)) {
+            for (Path config : entries) {
+                String name = config.getFileName().toString();
+                if (!name.matches("claimtest-[a-z0-9]{8,24}\\.ttl")) throw refused();
+                var intent = journal.recorded(name.substring(0,name.length()-4));
+                byte[] bytes = readPublished(intent,config);
+                if (!Arrays.equals(registrationRecord(intent,bytes),
+                    readPrivate(JOURNAL.resolve("registered-"+intent.reservationId()),4096))) throw refused();
+                checkPhysical(intent,bytes);
+            }
+        }
+    }
+
 }

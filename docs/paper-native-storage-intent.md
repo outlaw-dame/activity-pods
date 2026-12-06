@@ -73,3 +73,11 @@ credential-rotation proof. The legacy negative test remains explicit.
 The selected Java base digest must be locked after qualification, before
 publishing an image. No actual Jena native endpoint or image deployment is
 authorized here. This is not a Jena-version upgrade or a vulnerability scan.
+
+## Restricted native endpoint and restart candidate
+
+The exact qualified Java 17 base is eclipse-temurin@sha256:2b4113ae80e31f103b284dd3bc3e008add670cf8555417b5b289fa1128f2f0a3; the Jena/WebACL distribution remains the previously pinned digest. The separate native classpath overlay compiles against the actual image jars and replaces the broad dataset administration action with fixed signed POST and exact item GET. Shiro denies other administrative routes. The candidate checks the authenticated TLS provisioning principal, canonical wire headers/body, lease, exclusive intent, and absence of all data/ACL/mirror/configuration paths before assembler construction. Configuration is staged outside the scan directory, forced, and exclusively published via hard link only after physical paths appear. No production launch or native SQL dispatch is wired.
+
+The restart guard re-verifies both exact durable intent slots against the original issuer signature and pinned assembler even when the claim has expired. It requires the published configuration to be the same private inode as the staged file, an exact local post-registration acknowledgement binding the ticket, assembler, generation and config digest, and all configured physical directories to exist and be nonempty. Startup refuses an ambiguous config instead of letting stock Jena reconstruct missing directories. Orphan physical paths without a published config are not adopted or removed. A newly built broad-admin launcher refuses a native journal volume. The old previously built image must also be operationally prohibited from accessing this volume.
+
+The local acknowledgement is not independent native commit evidence. The restart check does not establish completeness or durability of every TDB2 file, independence of the generation marker, power-loss/restore fencing, historical issuer-key rotation, or archive custody. A missing or partial acknowledgement causes startup refusal and requires restricted operator reconciliation. These are separate gates; signup remains CLOSED.

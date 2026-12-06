@@ -87,6 +87,7 @@ public class ActionDatasets extends ActionContainerItem {
         try {
             NativeClaimGate.assertProvisioner(action.getRequest());
             NativeClaimGate.assertStorageScope(action.getRequest());
+            NativeClaimGate.tagResponse(action.getResponse());
         } catch (IOException ex) { deny(); return null; }
         String item = getItemDatasetName(action);
         if (item == null || action.getRequest().getQueryString() != null ||
@@ -108,6 +109,7 @@ public class ActionDatasets extends ActionContainerItem {
         NativeClaimGate.Prepared prepared;
         try { prepared = NativeClaimGate.instance().admit(action.getRequest()); }
         catch (IOException ex) { deny(); return null; }
+        NativeClaimGate.tagResponse(action.getResponse());
         var intent = prepared.intent();
         String name = intent.dataset();
         String datasetPath = "/" + name;

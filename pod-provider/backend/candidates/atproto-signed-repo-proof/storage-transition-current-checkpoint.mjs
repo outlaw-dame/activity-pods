@@ -35,6 +35,8 @@ export async function reconcileStorageTransitionCurrent({client,archive,authorit
        typeof requestCheckpoint!=='function'||keyPin(authorityPublicKey)!==authorityKeySha256||
        [p.operatorKeySha256,p.witnessKeySha256].includes(authorityKeySha256))deny();
     const scope=Object.freeze({...archive,expected:p,versionId:version});
+    const archiveIdentity=[scope.provider,scope.endpoint,scope.bucket];
+    if(!archiveIdentity.every(v=>typeof v==='string'&&v.length>0&&Buffer.byteLength(v)<=512))deny();
     const exact=[p.providerOrigin,p.storageServiceId,p.previousGenerationId,p.previousCheckpointSha256,
       p.candidateGenerationId,p.operationId,p.proposalSha256];
     const read=async()=>{
@@ -62,9 +64,9 @@ export async function reconcileStorageTransitionCurrent({client,archive,authorit
        !Buffer.isBuffer(reply.signature)||reply.signature.length!==64)deny();
     const body=Buffer.from(reply.body),signature=Buffer.from(reply.signature);
     const r=JSON.parse(body.toString('utf8'));
-    if(!Buffer.from(JSON.stringify(r)).equals(body)||!Array.isArray(r)||r.length!==18)deny();
-    const issued=r[17],canonical=[1,'paper.storage.transition-current.v1','1','reserved',
-      ...exact,p.operatorKeySha256,p.witnessKeySha256,p.receiptSha256,key,version,nonce,issued];
+    if(!Buffer.from(JSON.stringify(r)).equals(body)||!Array.isArray(r)||r.length!==21)deny();
+    const issued=r[20],canonical=[1,'paper.storage.transition-current.v1','1','reserved',
+      ...exact,p.operatorKeySha256,p.witnessKeySha256,p.receiptSha256,key,version,...archiveIdentity,nonce,issued];
     if(!Number.isSafeInteger(issued)||issued<started||issued>Date.now()||
        JSON.stringify(r)!==JSON.stringify(canonical)||
        !crypto.verify(null,Buffer.concat([DOMAIN,body]),authorityPublicKey,signature))deny();

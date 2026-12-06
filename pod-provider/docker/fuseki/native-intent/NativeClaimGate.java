@@ -367,6 +367,17 @@ public final class NativeClaimGate {
         byte[] datasetSlot=readPrivate(JOURNAL.resolve("dataset-"+dataset),4096);
         byte[] reservationSlot=readPrivate(JOURNAL.resolve("reservation-"+reservation),4096);
         if(!Arrays.equals(datasetSlot,reservationSlot)||!intent.equals(journal.recorded(dataset)))throw refused();
+        // The authorized controller passes the verified exact SQL ticket,
+        // assembler and remaining grant lease; compare again inside Jena.
+        // Absent values are allowed only by the nonactivated raw fixture.
+        String ticketPin=System.getenv("PAPER_NATIVE_ACQUISITION_TICKET_SHA256");
+        String assemblerPin=System.getenv("PAPER_NATIVE_ACQUISITION_ASSEMBLER_SHA256");
+        String expires=System.getenv("PAPER_NATIVE_ACQUISITION_EXPIRES_AT_MS");
+        if(ticketPin!=null||assemblerPin!=null||expires!=null){
+            if(!intent.ticketSha256().equals(ticketPin)||!intent.assemblerSha256().equals(assemblerPin)||
+               expires==null||!expires.matches("[1-9][0-9]{0,15}")||
+               Long.parseLong(expires)<=System.currentTimeMillis())throw refused();
+        }
         return NativeSnapshotCapture.capture(intent,snapshot,layout,java.util.Map.of(
           "configuration/"+dataset+".ttl",config,"native-intent/configuration-"+reservation,config,
           "native-intent/generation",generation,"native-intent/dataset-"+dataset,datasetSlot,

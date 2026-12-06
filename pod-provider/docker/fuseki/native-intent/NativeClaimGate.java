@@ -140,6 +140,8 @@ public final class NativeClaimGate {
         if (!length.matches("[1-9][0-9]{0,4}")) throw refused();
         int n = Integer.parseInt(length);
         if (n > MAX_BODY || req.getContentLengthLong() != n) throw refused();
+        if (!env("PAPER_NATIVE_STORAGE_SERVICE_ID").equals(single(req,"X-Paper-Storage-Service",true)) ||
+            !env("PAPER_FUSEKI_GENERATION_ID").equals(single(req,"X-Paper-Storage-Generation",true))) throw refused();
         String payload = single(req,"X-Paper-Claim-Payload",true);
         String signature = single(req,"X-Paper-Claim-Signature",true);
         if (payload.length() > 2731 || signature.length() != 86) throw refused();

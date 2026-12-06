@@ -90,3 +90,30 @@ consult its own nonrewindable state and enforce writer exclusion. SQL reads
 are not atomic with external observations and a change after the last read
 is possible. No physical cross-host fence, trusted clock or provider custody
 is certified. No live database change, new schema or runtime dependency.
+
+## Read-only checkpoint authority responder — fixture only
+
+The existing independent-authority directory now contains a distinct
+storage first-transition responder. It shares the existing canonical
+response codec with the SQL reconciler and follows the OAuth authority's
+read/verify/sign/recheck pattern without using an OAuth generation as a
+storage generation. The responder accepts only an exact subject and
+nonce. Its fixed operator configuration selects the service, archive,
+public witness and current signer. It reads the separately provisioned
+checkpoint bytes, validates canonical scope, checks the existing exact
+version COMPLIANCE receipt, rereads the checkpoint, asks an external
+signing adapter for a signature, verifies that signature, then checks
+both the archive and persisted bytes again before returning. Missing or
+changed state fails closed; no implicit genesis, repair, CAS from a
+caller-supplied proposal, automatic retry, writer permission or activation.
+The responder is test-gated and is not a listening service. Tests use an
+owner-private disposable checkpoint file outside SQL and real Ed25519
+signatures, reconstruct the responder, and refuse missing/changed state,
+wrong signer, alternate subjects, extra caller proposal and archive forks.
+The local fixture file is not a certified independent or nonrewindable
+store; reconstructing a JS object is not a cross-host restart proof.
+A real independently administered monotonic store, signer custody,
+transport, authenticated storage lineage and exclusive writer fence
+remain production gates. The responder cannot create or advance the
+checkpoint; that separate provisioning/advancement boundary must be
+qualified before use. No live infrastructure or new runtime dependency.

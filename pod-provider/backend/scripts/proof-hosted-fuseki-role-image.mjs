@@ -188,6 +188,28 @@ async function proveRestartRefusal(replacement){
   }
   refusedMissing(registered);
   refusedMissing(slot);
+  refusedMissing('/fuseki/native-intent/layout-'+fields[5]);
+  // Missing entire config (not a rename into the scanned config directory).
+  const hidden='/fuseki/native-intent/proof-hidden-config';
+  volumeCommand('mv "$1" "$2"',config,hidden);
+  try{
+    start({PAPER_FUSEKI_DATA_PASSWORD:replacement});
+    assert.equal(docker('wait',name),'64');remove();
+    volumeCommand('test ! -e "$1"',config);
+  }finally{remove();volumeCommand('mv "$2" "$1"',config,hidden);}
+  // Missing or replaced internal component: nonempty directory is not enough.
+  const component=physical+'/Data-0001/SPO.dat';
+  refusedMissing(component);
+  const copy=component+'.proof-original';
+  volumeCommand('mv "$1" "$2"; cp "$2" "$1"; chmod 600 "$1"',component,copy);
+  try{
+    start({PAPER_FUSEKI_DATA_PASSWORD:replacement});
+    assert.equal(docker('wait',name),'64');remove();
+  }finally{remove();volumeCommand('rm "$1"; mv "$2" "$1"',component,copy);}
+  const next=physical+'/Data-0002';
+  volumeCommand('mkdir "$1"',next);
+  try{start({PAPER_FUSEKI_DATA_PASSWORD:replacement});assert.equal(docker('wait',name),'64');}
+  finally{remove();volumeCommand('rmdir "$1"',next);}
   for(const suffix of ['', 'Acl','Mirror']){
     if(suffix==='Mirror' && volumeCommand('if test -d "$1"; then echo present; else echo absent; fi',physical+suffix)==='absent')
       continue;
@@ -208,7 +230,7 @@ async function proveRestartRefusal(replacement){
   const url=await ready();
   await verify(url,basic('admin',replacement));
   assert.equal((await req(url,'/$/datasets/'+dataset,{credential:a})).status,200);
-  console.log('NATIVE_RESTART_GUARD realJena=true missingRegistrationDenied=true missingIntentDenied=true missingPhysicalPathsDenied=true copiedConfigDenied=true legacyVolumeRefused=true restoredOriginalState=true nativeCommitProvenance=false productionReleased=false');
+  console.log('NATIVE_RESTART_GUARD realJena=true missingRegistrationDenied=true missingIntentDenied=true missingPhysicalPathsDenied=true copiedConfigDenied=true legacyVolumeRefused=true missingConfigDenied=true missingInternalComponentDenied=true replacedInternalComponentDenied=true unapprovedCompactionDenied=true restoredOriginalState=true nativeCommitProvenance=false productionReleased=false');
   remove();
 }
 const marker='<urn:paper:isolated:'+crypto.randomUUID()+'> <urn:paper:proof> true';

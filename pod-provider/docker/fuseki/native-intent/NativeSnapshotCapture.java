@@ -91,6 +91,12 @@ final class NativeSnapshotCapture {
             if(((Number)a.attrs().get("nlink")).intValue()!=links||a.size()<0||a.size()>MAX_BYTES-total)throw refused();
             total+=a.size();entry.setValue(a);
         }
+        // The stream does not preserve sparse allocation. Require space
+        // for all logical bytes plus bounded conservative metadata slack
+        // before allocating a snapshot. This is not a space reservation.
+        long minimum=total+16L*1024*1024+selected.size()*65536L;
+        if(Files.getFileStore(DEST).getUsableSpace()<minimum)
+            throw new IOException("Scoped snapshot destination capacity insufficient");
         // Reserve a fresh output namespace. Partial copies are never adopted
         // or overwritten. Manifest absence means ambiguous/failed capture.
         Path out=DEST.resolve(snapshot);mkdir(out);NativeClaimGate.syncDirectory(DEST);

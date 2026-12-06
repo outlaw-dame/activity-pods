@@ -234,6 +234,7 @@ async function proveRestartRefusal(replacement,nativeTicket){
   const authorization={v:1,mode:'hosted-dataset-local-observation',...expected,
     reservationId:fields[5],ticketSha256:intent[4],reconcilerBaseSha256:sha('disposable base'),
     snapshotId:crypto.randomUUID(),challenge:crypto.randomBytes(32).toString('hex'),
+    observationAuthorizationSha256:sha('disposable exact observation authorization'),
     observerKeySha256:sha(observer.publicKey.export({type:'spki',format:'der'})),
     claimIssuerKeySha256:sha(issuer.publicKey.export({type:'spki',format:'der'})),
     notBefore:Math.floor(observedAtMs/1000),expiresAt:Math.floor(observedAtMs/1000)+120};
@@ -248,6 +249,7 @@ async function proveRestartRefusal(replacement,nativeTicket){
   assert.throws(()=>verifySigned({authorization:{...authorization,challenge:crypto.randomBytes(32).toString('hex')}}));
   assert.throws(()=>verifySigned({authorization:{...authorization,snapshotId:crypto.randomUUID()}}));
   assert.throws(()=>verifySigned({observerPublicKey:issuer.publicKey}));
+  assert.throws(()=>verifySigned({authorization:{...authorization,observationAuthorizationSha256:sha('reissued scope')}}));
   assert.throws(()=>verifySigned({now:fields[8]-1}));
   console.log('NATIVE_SIGNED_LOCAL_OBSERVATION actualJenaBytes=true disposableObserverKey=true projectedHistoricalTime=true exactChallenge=true exactSnapshot=true independentCustody=false canonicalCompletion=false');
 

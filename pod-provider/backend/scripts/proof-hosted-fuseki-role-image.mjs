@@ -219,8 +219,18 @@ function proveSnapshotCapture(reservation,expectedIntent){
     assert.equal(verify(hash),'PAPER_SCOPED_SNAPSHOT_VERIFIED '+hash);
     change('mv "$1" "$2"',component,backup);assert.throws(()=>verify(hash));change('mv "$2" "$1"',component,backup);
     const extra='/snapshot/'+snapshot+'/unexpected';change('touch "$1"',extra);assert.throws(()=>verify(hash));change('rm "$1"',extra);
+    // A new digest of an internally inconsistent manifest must not make
+    // altered generation or configuration bytes into scoped evidence.
+    const root='/snapshot/'+snapshot,mp=root+'/manifest.tsv',gp=root+'/native-intent/generation';
+    const original=change('cat "$1"',gp)+'\n',badGeneration=service+'\n'+crypto.randomUUID()+'\n';
+    const rewritten=manifest.split('\n').map(l=>l.startsWith('native-intent/generation\t')?
+      ['native-intent/generation',Buffer.byteLength(badGeneration),sha(badGeneration)].join('\t'):l).join('\n');
+    change('printf "%s" "$2" > "$1"; printf "%s" "$4" > "$3"',gp,badGeneration,mp,rewritten);
+    assert.throws(()=>verify(sha(rewritten)));
+    change('printf "%s" "$2" > "$1"; printf "%s" "$4" > "$3"',gp,original,mp,manifest);
     assert.equal(verify(hash),'PAPER_SCOPED_SNAPSHOT_VERIFIED '+hash);
-    console.log('NATIVE_SCOPED_SNAPSHOT actualJena=true stoppedSource=true scopedCopy=true separateDestination=true exactContentReadback=true replayRefused=true tamperRefused=true sameLengthTamperRefused=true missingFileRefused=true extraFileRefused=true sourceAliasRefused=true independentCustody=false physicalCommitProvenance=false');
+    assert.equal(verify(hash),'PAPER_SCOPED_SNAPSHOT_VERIFIED '+hash);
+    console.log('NATIVE_SCOPED_SNAPSHOT actualJena=true stoppedSource=true scopedCopy=true separateDestination=true exactContentReadback=true replayRefused=true tamperRefused=true sameLengthTamperRefused=true rehashedWrongGenerationRefused=true missingFileRefused=true extraFileRefused=true sourceAliasRefused=true independentCustody=false physicalCommitProvenance=false');
   }finally{try{docker('volume','rm',dest);}catch{/* disposable cleanup */}}
 }
 async function proveRestartRefusal(replacement,nativeTicket){

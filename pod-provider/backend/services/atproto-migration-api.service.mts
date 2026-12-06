@@ -23,7 +23,7 @@ interface MigrationApiServiceThis {
   settings: { routePath: string; recentReauthWindowSec: number };
   broker: { call: (action: string, params: Record<string, unknown>) => Promise<unknown> };
   logger: { info: (message: string) => void };
-  actions: { cancel: { handler: (ctx: MigrationApiContext) => Promise<unknown> } };
+  actions: { cancel: (params: unknown, opts: { ctx: MigrationApiContext }) => Promise<unknown> };
   sanitizeCorrelationId: (value: unknown) => string;
   requireAuthenticatedWebId: (ctx: MigrationApiContext) => string;
   resolveCanonicalAccountId: (ctx: MigrationApiContext, ownerWebId: string) => string;
@@ -251,7 +251,9 @@ export const AtprotoMigrationApiService = {
 
     rollback: {
       async handler(this: MigrationApiServiceThis, ctx: MigrationApiContext) {
-        return this.actions.cancel.handler(ctx);
+        // Moleculer's this.actions.cancel is a function (it has no .handler); passing { ctx } runs cancel on this same
+        // context, so the caller's identity, query and response headers carry over.
+        return this.actions.cancel(ctx.params, { ctx });
       }
     }
   },

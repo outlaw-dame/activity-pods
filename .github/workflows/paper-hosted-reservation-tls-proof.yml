@@ -10,6 +10,8 @@ on:
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/pg-hosted-dataset-reconciliation.sql'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/pg-hosted-storage-transition.sql'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-storage-transition-proof.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-storage-transition-archive-proof.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/storage-transition-receipt.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/account-reservation-authority.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/account-reservation-issuer.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-claim-codec.mjs'

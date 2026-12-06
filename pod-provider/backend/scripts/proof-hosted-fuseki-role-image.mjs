@@ -12,6 +12,7 @@ import transportLoader from '../utils/paper-hosted-helper-transport.js';
 import {makeHostedFusekiRequest,makeHostedDatasetProvisioner} from '../candidates/atproto-signed-repo-proof/hosted-fuseki-provisioning.mjs';
 import {signScopedDatasetClaim} from '../candidates/atproto-signed-repo-proof/dataset-claim-codec.mjs';
 import {encodeNativeDatasetClaim} from '../candidates/atproto-signed-repo-proof/dataset-native-claim-wire.mjs';
+import {verifyNativeLocalEvent} from '../candidates/atproto-signed-repo-proof/dataset-native-local-event.mjs';
 const native=process.env.PAPER_NATIVE_GATE_PROOF==='confirmed';
 const image=native?'paper-fuseki-hosted-native:ci':'paper-fuseki-hosted:ci',name='paper-hosted-role-proof',volume='paper-hosted-role-volume';
 const admin=crypto.randomBytes(32).toString('hex'),data=crypto.randomBytes(32).toString('hex');
@@ -164,7 +165,7 @@ function volumeCommand(script,...args){
     '--mount','type=volume,src='+volume+',dst=/fuseki,volume-nocopy',
     '--entrypoint','/bin/sh',image,'-ec',script,'proof',...args);
 }
-async function proveRestartRefusal(replacement){
+async function proveRestartRefusal(replacement,nativeTicket){
   const intent=JSON.parse(volumeCommand('cat "$1"','/fuseki/native-intent/dataset-'+dataset));
   const payload=Buffer.from(intent[6],'base64url').toString('utf8');
   const fields=JSON.parse(payload.slice(payload.indexOf('[')));
@@ -210,6 +211,20 @@ async function proveRestartRefusal(replacement){
   assert.equal(e[11],sha(volumeCommand('cat "$1"',registered)));
   assert.deepEqual(z.slice(0,3),[1,'paper.dataset.local-event-seal.v1',sha(event)]);
   assert(z[3]>=e[10]&&z[3]<fields[8]);
+  const registration=Buffer.from(volumeCommand('cat "$1"',registered));
+  const expected={providerOrigin,storageServiceId:service,storageGenerationId:generation,
+    assemblerSha256:nativeTicket.assemblerSha256};
+  const verifyEvent=(overrides={})=>verifyNativeLocalEvent({event,seal,registration,ticket:nativeTicket.ticket,
+    issuerPublicKey:issuer.publicKey,expected,...overrides});
+  const verified=verifyEvent({now:fields[8]+1}); // historical verification without waiting for expiry
+  assert.equal(verified.localEventSha256,sha(event));
+  assert.equal(verified.storageCommitIndependentlyObserved,false);
+  assert.equal(verified.canonicalCompletionAuthorized,false);
+  assert.throws(()=>verifyEvent({expected:{...expected,storageGenerationId:crypto.randomUUID()}}));
+  assert.throws(()=>verifyEvent({now:e[10]-1}));
+  assert.throws(()=>verifyEvent({seal:Buffer.from(JSON.stringify([1,z[1],sha(event),fields[8]]))}));
+  assert.throws(()=>verifyEvent({event:Buffer.concat([event,Buffer.from('\n')])}));
+  assert.throws(()=>verifyEvent({registration:Buffer.from(JSON.stringify([...JSON.parse(registration).slice(0,9),'0'.repeat(64)]))}));
   assert.throws(()=>inspect(crypto.randomUUID()));
   refusedMissing(eventPath);
   refusedMissing(sealPath);
@@ -447,7 +462,7 @@ try{
     console.log('NATIVE_JENA_GATE realJena=true signedClaimRequired=true preexistingPathsDenied=true concurrentReplayDenied=true restartReplayDenied=true broadAdminDenied=true storageNativeCreationProvenance=false productionReleased=false');
   }
   remove();
-  if(native) await proveRestartRefusal(replacement);
+  if(native) await proveRestartRefusal(replacement,nativeTicket);
   for(const overrides of [{PAPER_FUSEKI_GENERATION_ID:crypto.randomUUID()},
     {PAPER_FUSEKI_PROVISIONER_PASSWORD:data},{ADMIN_PASSWORD:admin},{PAPER_FUSEKI_DATA_PASSWORD:'bad, admins'},
     {PAPER_FUSEKI_TLS_PKCS12_B64:'invalid'},{PAPER_FUSEKI_TLS_PASSWORD:data},{JVM_ARGS:'-Xmx64m'},

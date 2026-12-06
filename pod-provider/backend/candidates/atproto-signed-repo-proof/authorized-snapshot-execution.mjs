@@ -22,6 +22,23 @@ export function localMountIdentity(mount){
   // not necessarily do so. Host migration requires a newly signed grant.
   return sha(JSON.stringify([1,'paper.local-mount-identity.v1',row[2],row[3],s.dev.toString(),s.ino.toString()]));
 }
+// Mount roots are kernel-escaped strings; reject escapes rather than
+// attempting to normalize ambiguous path representations. Compare all
+// four roots, not only source and destination.
+function assertDisjointMounts(paths){
+  const rows=fs.readFileSync('/proc/self/mountinfo','utf8').split('\n').filter(Boolean).map(l=>l.split(' '));
+  const selected=paths.map(p=>{
+    const r=rows.filter(x=>x[4]===p);
+    if(r.length!==1||!r[0][3].startsWith('/')||r[0][3].includes('\\')||
+       rows.some(x=>x[4].startsWith(p+'/'))||fs.realpathSync(p)!==p)deny();
+    return r[0];
+  });
+  for(let i=0;i<selected.length;i++)for(let j=i+1;j<selected.length;j++){
+    const a=selected[i],b=selected[j];
+    if(a[2]===b[2]&&(a[3]===b[3]||a[3]==='/'||b[3]==='/'||
+       a[3].startsWith(b[3]+'/')||b[3].startsWith(a[3]+'/')))deny();
+  }
+}
 function assertReadOnlyMount(dir){
   const info=fs.readFileSync('/proc/self/mountinfo','utf8').split('\n').filter(Boolean).map(l=>l.split(' '));
   const rows=info.filter(r=>r[4]===dir);
@@ -52,6 +69,7 @@ export function executeAuthorizedSnapshot(){
     if(process.env.NODE_ENV!=='production'||process.execArgv.length!==0||
        Object.keys(process.env).some(k=>!['NODE_ENV','PATH','LANG','LC_ALL','TZ','LD_LIBRARY_PATH'].includes(k))||
        (process.env.LD_LIBRARY_PATH!==undefined&&process.env.LD_LIBRARY_PATH!=='/opt/paper/node-lib'))deny();
+    assertDisjointMounts(['/fuseki','/snapshot','/input','/keys']);
     const inputMount=assertReadOnlyMount('/input'),keyMount=assertReadOnlyMount('/keys');
     if(inputMount===keyMount)deny();
     const files=inputs.map(([n,max])=>readPrivate('/input',n,max));
@@ -73,6 +91,7 @@ export function executeAuthorizedSnapshot(){
     if(proof.reservationId!==a.reservationId||proof.sha256.toString('hex')!==a.ticketSha256||
        sha(Buffer.from(template.toString('utf8').replaceAll('{dataset}',proof.dataset)))!==a.assemblerSha256)deny();
     const assertCurrent=()=>{
+      assertDisjointMounts(['/fuseki','/snapshot','/input','/keys']);
       if(assertReadOnlyMount('/input')!==inputMount||assertReadOnlyMount('/keys')!==keyMount)deny();
       for(let i=0;i<inputs.length;i++)if(!files[i].equals(readPrivate('/input',...inputs[i])))deny();
       const k=readPrivate('/keys','acquirer.pem',1024);
@@ -82,7 +101,8 @@ export function executeAuthorizedSnapshot(){
       if(grant().acquisitionAuthorizationSha256!==g.acquisitionAuthorizationSha256)deny();
     };
     assertCurrent();
-    const budget=Math.min(95000,g.expiresAt*1000-Date.now());if(budget<=0)deny();
+    const started=Date.now(),monotonic=process.hrtime.bigint();
+    const budget=Math.min(95000,g.expiresAt*1000-started);if(budget<=0)deny();
     const result=spawnSync('/bin/sh',['/opt/paper/hosted-native-gate-inspect.sh',proof.dataset,a.reservationId,a.snapshotId],
       {env:{PATH:'/usr/bin:/bin',PAPER_NATIVE_GATE_MODE:'hosted-native-claim-candidate',
         PAPER_NATIVE_PROVIDER_ORIGIN:a.providerOrigin,PAPER_NATIVE_STORAGE_SERVICE_ID:a.storageServiceId,
@@ -96,6 +116,7 @@ export function executeAuthorizedSnapshot(){
     const match=/^PAPER_SCOPED_SNAPSHOT ([a-f0-9]{64})\n$/u.exec(result.stdout);
     if(!match)deny();
     assertCurrent();
+    if(Date.now()<started||process.hrtime.bigint()-monotonic>=BigInt(budget)*1000000n)deny();
     return Object.freeze({outcome:'authorized_local_capture',snapshotId:a.snapshotId,
       manifestSha256:match[1],acquisitionAuthorizationSha256:g.acquisitionAuthorizationSha256,
       providerVolumeIdentityVerified:false,independentCustodyCertified:false,canonicalCompletionAuthorized:false});

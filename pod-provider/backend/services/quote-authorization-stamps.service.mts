@@ -1,7 +1,7 @@
 /**
  * FEP-044f QuoteAuthorization stamps: where they are kept, and how they are served.
  *
- * When the author of a post approves a quote of it (services/quote-authorization.service.js), the stamp is
+ * When the author of a post approves a quote of it (services/quote-authorization.service.mts), the stamp is
  * stored in a container of their Pod, <pod>/data/quote-authorizations/, and its URI is the `result` of the
  * Accept. The quoting server dereferences it to check the quote, at once and again about weekly (Mastodon marks a
  * quote revoked when its stamp cannot be fetched), so each stamp:

@@ -1,9 +1,77 @@
-'use strict';
+import { getDatasetFromUri } from '@semapps/ldp';
+import { MIME_TYPES } from '@semapps/mime-types';
+import { AS_PUBLIC } from '../utils/search-consent.mts';
+import { normalizePollActivity, getActivityObject, isQuestion, isVoteNote } from '../utils/polls.mts';
 
-const { getDatasetFromUri } = require('@semapps/ldp');
-const { MIME_TYPES } = require('@semapps/mime-types');
-const { AS_PUBLIC } = require('../utils/search-consent.mts');
-const { normalizePollActivity, getActivityObject, isQuestion, isVoteNote } = require('../utils/polls.mts');
+/** An activity or an object, as the handlers read it. */
+type ApObject = Record<string, unknown>;
+/** An object whose id the handlers read. */
+interface IdHolder {
+  id: string;
+}
+/** A poll option, as a Question names it. */
+interface PollOptionObject {
+  name: string;
+  replies?: { totalItems: unknown };
+}
+/** A poll option and its vote count. */
+interface PollOptionState {
+  name: string;
+  totalItems: number;
+}
+/** What the service keeps about a poll. */
+interface PollState {
+  pollId: string;
+  author: string;
+  mode: 'anyOf' | 'oneOf';
+  options: PollOptionState[];
+  endTime: string | null;
+  audience: string[];
+  audiencePublic: boolean;
+  to: string[];
+  cc: string[];
+  voteIds: Set<string>;
+  voterChoices: Map<string, Set<string>>;
+  voters: Set<string>;
+  updatedAt: string;
+}
+/** A vote, as extractVote reads it from a Note. */
+interface Vote {
+  voteId: string;
+  pollId: string;
+  optionName: string;
+  attributedTo: string | null;
+}
+/** The parts of a Moleculer Context the event handler, the actions and the methods use. */
+interface PollsManagerContext {
+  params: { activity?: unknown; voterActorUri?: string };
+  call: <T = unknown>(action: string, params: object) => Promise<T>;
+}
+/** The parts of the service the lifecycle handler, the event handler, the actions and the methods use. */
+interface PollsManagerServiceThis {
+  pollStateById: Map<string, PollState>;
+  logger: { warn: (message: string, detail: Record<string, unknown>) => void };
+  registerPollFromActivity: (ctx: PollsManagerContext, activity: unknown) => Promise<Record<string, unknown>>;
+  extractVote: (activity: unknown) => Vote | null;
+  evaluateVote: (
+    ctx: PollsManagerContext,
+    poll: PollState,
+    vote: Vote,
+    voterActorUri: string
+  ) => Promise<{ accepted: boolean; reason: string | null }>;
+  isActorAllowedByAudience: (ctx: PollsManagerContext, poll: PollState, actorUri: string) => Promise<boolean>;
+  queryAudienceMembershipBatch: (
+    ctx: PollsManagerContext,
+    poll: PollState,
+    actorUri: string,
+    dataset: string | undefined,
+    collectionUris: string[]
+  ) => Promise<boolean>;
+  looksLikeCollectionUri: (value: unknown) => boolean;
+  extractAudience: (question: ApObject, activity: ApObject) => string[];
+  buildPollUpdateActivity: (poll: PollState) => ApObject;
+  publishPollUpdate: (ctx: PollsManagerContext, poll: PollState, activity: ApObject) => Promise<void>;
+}
 
 const AUDIENCE_MEMBERSHIP_MAX_ITEMS = 500;
 const AUDIENCE_MEMBERSHIP_VALUES_MAX_CHARS = 64 * 1024;
@@ -11,28 +79,29 @@ const MAX_HTTP_URI_LENGTH = 4096;
 // eslint-disable-next-line no-control-regex -- Deliberately match individual control or ignorable code points at this input boundary.
 const INVALID_SPARQL_IRIREF_CHARS = /[\u0000-\u0020<>"{}|^`\\]/u;
 
-const asArray = value => (Array.isArray(value) ? value : value == null ? [] : [value]);
+const asArray = (value: unknown): unknown[] => (Array.isArray(value) ? value : value == null ? [] : [value]);
 
-const normalizeActorUri = value => {
+const normalizeActorUri = (value: unknown) => {
   if (typeof value === 'string' && value.trim()) return value.trim();
-  if (value && typeof value === 'object' && typeof value.id === 'string' && value.id.trim()) return value.id.trim();
+  if (value && typeof value === 'object' && typeof (value as IdHolder).id === 'string' && (value as IdHolder).id.trim())
+    return (value as IdHolder).id.trim();
   return null;
 };
 
-const normalizeId = value => {
+const normalizeId = (value: unknown) => {
   if (typeof value !== 'string') return null;
   const normalized = value.trim();
   return normalized.length > 0 ? normalized : null;
 };
 
-const normalizeDate = value => {
+const normalizeDate = (value: unknown) => {
   if (typeof value !== 'string') return null;
   const parsed = new Date(value);
   if (Number.isNaN(parsed.getTime())) return null;
   return parsed.toISOString();
 };
 
-const validateHttpIriRef = value => {
+const validateHttpIriRef = (value: unknown) => {
   if (typeof value !== 'string') return null;
   const trimmed = value.trim();
   if (!trimmed || trimmed.length > MAX_HTTP_URI_LENGTH || INVALID_SPARQL_IRIREF_CHARS.test(trimmed)) return null;
@@ -48,16 +117,17 @@ const validateHttpIriRef = value => {
   }
 };
 
-const chunkAudienceCollections = collectionUris => {
-  const batches = [];
-  let batch = [];
+const chunkAudienceCollections = (collectionUris: string[]) => {
+  const batches: string[][] = [];
+  let batch: string[] = [];
   let renderedChars = 0;
 
   for (const collectionUri of collectionUris) {
     const renderedLength = collectionUri.length + 3;
     if (
       batch.length > 0 &&
-      (batch.length >= AUDIENCE_MEMBERSHIP_MAX_ITEMS || renderedChars + renderedLength > AUDIENCE_MEMBERSHIP_VALUES_MAX_CHARS)
+      (batch.length >= AUDIENCE_MEMBERSHIP_MAX_ITEMS ||
+        renderedChars + renderedLength > AUDIENCE_MEMBERSHIP_VALUES_MAX_CHARS)
     ) {
       batches.push(batch);
       batch = [];
@@ -70,17 +140,17 @@ const chunkAudienceCollections = collectionUris => {
   return batches;
 };
 
-module.exports = {
+export const PollsManagerService = {
   name: 'polls-manager',
   dependencies: ['triplestore'],
 
-  created() {
+  created(this: PollsManagerServiceThis) {
     this.pollStateById = new Map();
   },
 
   events: {
     'activitypub.outbox.posted': {
-      async handler(ctx) {
+      async handler(this: PollsManagerServiceThis, ctx: PollsManagerContext) {
         const { activity } = ctx.params || {};
         await this.registerPollFromActivity(ctx, activity);
       }
@@ -93,7 +163,7 @@ module.exports = {
         activity: { type: 'object' },
         voterActorUri: { type: 'string', optional: true }
       },
-      async handler(ctx) {
+      async handler(this: PollsManagerServiceThis, ctx: PollsManagerContext) {
         const normalizedActivity = normalizePollActivity(ctx.params.activity);
         const vote = this.extractVote(normalizedActivity);
         if (!vote) return { accepted: true, reason: null, isVote: false };
@@ -114,7 +184,7 @@ module.exports = {
         activity: { type: 'object' },
         voterActorUri: { type: 'string', optional: true }
       },
-      async handler(ctx) {
+      async handler(this: PollsManagerServiceThis, ctx: PollsManagerContext) {
         const normalizedActivity = normalizePollActivity(ctx.params.activity);
         const vote = this.extractVote(normalizedActivity);
         if (!vote) return { accepted: false, reason: 'not_vote', isVote: false };
@@ -134,7 +204,7 @@ module.exports = {
         option.totalItems += 1;
         poll.voteIds.add(vote.voteId);
         if (!poll.voterChoices.has(voterActorUri)) poll.voterChoices.set(voterActorUri, new Set());
-        poll.voterChoices.get(voterActorUri).add(vote.optionName);
+        poll.voterChoices.get(voterActorUri)!.add(vote.optionName);
         poll.voters.add(voterActorUri);
         poll.updatedAt = new Date().toISOString();
 
@@ -146,7 +216,7 @@ module.exports = {
 
     registerOutboundPoll: {
       params: { activity: { type: 'object' } },
-      async handler(ctx) {
+      async handler(this: PollsManagerServiceThis, ctx: PollsManagerContext) {
         const normalized = normalizePollActivity(ctx.params.activity);
         return this.registerPollFromActivity(ctx, normalized);
       }
@@ -154,11 +224,11 @@ module.exports = {
   },
 
   methods: {
-    async registerPollFromActivity(ctx, activity) {
+    async registerPollFromActivity(this: PollsManagerServiceThis, ctx: PollsManagerContext, activity: unknown) {
       if (!activity || typeof activity !== 'object') return { registered: false, reason: 'invalid_activity' };
 
-      const normalized = normalizePollActivity(activity);
-      const object = getActivityObject(normalized);
+      const normalized = normalizePollActivity(activity) as ApObject;
+      const object = getActivityObject(normalized) as ApObject | null;
       if (!object || !isQuestion(object)) return { registered: false, reason: 'not_question' };
 
       const pollId = normalizeId(object.id);
@@ -167,11 +237,14 @@ module.exports = {
 
       const mode = Array.isArray(object.anyOf) ? 'anyOf' : Array.isArray(object.oneOf) ? 'oneOf' : null;
       const optionsSource = mode === 'anyOf' ? object.anyOf : mode === 'oneOf' ? object.oneOf : [];
-      const options = asArray(optionsSource)
-        .filter(option => option && typeof option === 'object' && typeof option.name === 'string')
+      const options = (
+        asArray(optionsSource).filter(
+          option => option && typeof option === 'object' && typeof (option as PollOptionObject).name === 'string'
+        ) as PollOptionObject[]
+      )
         .map(option => ({
           name: option.name.trim(),
-          totalItems: Number(option.replies?.totalItems) >= 0 ? Math.floor(Number(option.replies.totalItems)) : 0
+          totalItems: Number(option.replies?.totalItems) >= 0 ? Math.floor(Number(option.replies!.totalItems)) : 0
         }))
         .filter(option => option.name.length > 0);
 
@@ -180,12 +253,14 @@ module.exports = {
       const previous = this.pollStateById.get(pollId);
       const nextOptionNames = options.map(option => option.name);
       const modeChanged = previous && previous.mode !== mode;
-      const optionNamesChanged = previous && JSON.stringify(previous.options.map(o => o.name)) !== JSON.stringify(nextOptionNames);
+      const optionNamesChanged =
+        previous &&
+        JSON.stringify(previous.options.map((o: PollOptionState) => o.name)) !== JSON.stringify(nextOptionNames);
       const shouldResetVotes = Boolean(modeChanged || optionNamesChanged);
       const audience = this.extractAudience(object, normalized);
       const endTime = normalizeDate(object.endTime || object.closed);
 
-      const state = {
+      const state: PollState = {
         pollId,
         author,
         mode,
@@ -193,8 +268,8 @@ module.exports = {
         endTime,
         audience,
         audiencePublic: audience.includes(AS_PUBLIC),
-        to: asArray(object.to).filter(value => typeof value === 'string'),
-        cc: asArray(object.cc).filter(value => typeof value === 'string'),
+        to: asArray(object.to).filter((value): value is string => typeof value === 'string'),
+        cc: asArray(object.cc).filter((value): value is string => typeof value === 'string'),
         voteIds: shouldResetVotes || !previous ? new Set() : previous.voteIds,
         voterChoices: shouldResetVotes || !previous ? new Map() : previous.voterChoices,
         voters: shouldResetVotes || !previous ? new Set() : previous.voters,
@@ -213,20 +288,26 @@ module.exports = {
       return { registered: true, pollId, resetVotes: shouldResetVotes };
     },
 
-    extractVote(activity) {
+    extractVote(activity: unknown) {
       if (!activity || typeof activity !== 'object') return null;
-      const object = getActivityObject(activity);
+      const object = getActivityObject(activity) as ApObject | null;
       if (!object || !isVoteNote(object)) return null;
 
       const voteId = normalizeId(object.id);
       const pollId = normalizeId(object.inReplyTo);
       const optionName = typeof object.name === 'string' ? object.name.trim() : '';
-      const attributedTo = normalizeActorUri(object.attributedTo || activity.actor);
+      const attributedTo = normalizeActorUri(object.attributedTo || (activity as ApObject).actor);
       if (!voteId || !pollId || !optionName) return null;
       return { voteId, pollId, optionName, attributedTo };
     },
 
-    async evaluateVote(ctx, poll, vote, voterActorUri) {
+    async evaluateVote(
+      this: PollsManagerServiceThis,
+      ctx: PollsManagerContext,
+      poll: PollState,
+      vote: Vote,
+      voterActorUri: string
+    ) {
       if (!poll || !vote) return { accepted: false, reason: 'invalid_vote' };
       if (poll.voteIds.has(vote.voteId)) return { accepted: false, reason: 'duplicate_vote_id' };
 
@@ -243,13 +324,19 @@ module.exports = {
       const option = poll.options.find(entry => entry.name === vote.optionName);
       if (!option) return { accepted: false, reason: 'option_not_found' };
 
-      const voterChoices = poll.voterChoices.get(voterActorUri) || new Set();
-      if (poll.mode === 'oneOf' && voterChoices.size > 0) return { accepted: false, reason: 'single_choice_already_voted' };
+      const voterChoices = poll.voterChoices.get(voterActorUri) || new Set<string>();
+      if (poll.mode === 'oneOf' && voterChoices.size > 0)
+        return { accepted: false, reason: 'single_choice_already_voted' };
       if (voterChoices.has(vote.optionName)) return { accepted: false, reason: 'duplicate_vote_name' };
       return { accepted: true, reason: null };
     },
 
-    async isActorAllowedByAudience(ctx, poll, actorUri) {
+    async isActorAllowedByAudience(
+      this: PollsManagerServiceThis,
+      ctx: PollsManagerContext,
+      poll: PollState,
+      actorUri: string
+    ) {
       if (poll.audience.includes(actorUri)) return true;
 
       const validatedActorUri = validateHttpIriRef(actorUri);
@@ -261,7 +348,7 @@ module.exports = {
         return false;
       }
 
-      const collectionsByDataset = new Map();
+      const collectionsByDataset = new Map<string | undefined, string[]>();
       for (const audienceEntry of poll.audience) {
         if (!this.looksLikeCollectionUri(audienceEntry)) continue;
         const collectionUri = validateHttpIriRef(audienceEntry);
@@ -287,7 +374,14 @@ module.exports = {
       return false;
     },
 
-    async queryAudienceMembershipBatch(ctx, poll, actorUri, dataset, collectionUris) {
+    async queryAudienceMembershipBatch(
+      this: PollsManagerServiceThis,
+      ctx: PollsManagerContext,
+      poll: PollState,
+      actorUri: string,
+      dataset: string | undefined,
+      collectionUris: string[]
+    ): Promise<boolean> {
       if (!Array.isArray(collectionUris) || collectionUris.length === 0) return false;
       const values = collectionUris.map(collectionUri => `<${collectionUri}>`).join(' ');
 
@@ -309,7 +403,8 @@ module.exports = {
       } catch (error) {
         if (collectionUris.length > 1) {
           const midpoint = Math.ceil(collectionUris.length / 2);
-          if (await this.queryAudienceMembershipBatch(ctx, poll, actorUri, dataset, collectionUris.slice(0, midpoint))) return true;
+          if (await this.queryAudienceMembershipBatch(ctx, poll, actorUri, dataset, collectionUris.slice(0, midpoint)))
+            return true;
           return this.queryAudienceMembershipBatch(ctx, poll, actorUri, dataset, collectionUris.slice(midpoint));
         }
 
@@ -317,13 +412,13 @@ module.exports = {
           pollId: poll.pollId,
           collectionUri: collectionUris[0],
           actorUri,
-          error: error.message
+          error: (error as Error).message
         });
         return false;
       }
     },
 
-    looksLikeCollectionUri(value) {
+    looksLikeCollectionUri(value: unknown) {
       return (
         typeof value === 'string' &&
         (value.includes('/followers') ||
@@ -334,8 +429,8 @@ module.exports = {
       );
     },
 
-    extractAudience(question, activity) {
-      const audience = new Set();
+    extractAudience(question: ApObject, activity: ApObject) {
+      const audience = new Set<string>();
       for (const field of ['to', 'cc', 'bto', 'bcc', 'audience']) {
         for (const value of asArray(question[field] ?? activity[field])) {
           if (typeof value === 'string' && value.trim()) audience.add(value.trim());
@@ -344,7 +439,7 @@ module.exports = {
       return [...audience];
     },
 
-    buildPollUpdateActivity(poll) {
+    buildPollUpdateActivity(poll: PollState) {
       const questionObject = {
         id: poll.pollId,
         type: 'Question',
@@ -369,8 +464,13 @@ module.exports = {
       };
     },
 
-    async publishPollUpdate(ctx, poll, activity) {
-      const authorActor = await ctx.call('activitypub.actor.get', { actorUri: poll.author });
+    async publishPollUpdate(
+      this: PollsManagerServiceThis,
+      ctx: PollsManagerContext,
+      poll: PollState,
+      activity: ApObject
+    ) {
+      const authorActor = await ctx.call<ApObject | null>('activitypub.actor.get', { actorUri: poll.author });
       const outbox = authorActor?.outbox;
       if (!outbox) {
         this.logger.warn('[polls-manager] Could not resolve author outbox for poll update', {
@@ -387,3 +487,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default PollsManagerService;

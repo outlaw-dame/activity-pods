@@ -105,13 +105,14 @@ jobs:
             git --no-pager diff -- yarn.lock | sed -n '1,240p'
           fi
 
-      - name: Load-check converted collective backend helpers
-        # node --check does not parse .mts files, and some of these helpers import
-        # npm packages, so they are loaded here, once dependencies are installed.
+      - name: Load-check converted collective backend services and helpers
+        # node --check does not parse .mts files, and some of these services and helpers
+        # import npm packages, so they are loaded here, once dependencies are installed.
         working-directory: .
         run: |
           set -euo pipefail
-          for file in pod-provider/backend/services/utils/collective-*.mts; do
+          for file in pod-provider/backend/services/collective-*.mts \
+                      pod-provider/backend/services/utils/collective-*.mts; do
             [ -f "$file" ] || continue
             node -e "require('./$file')"
           done

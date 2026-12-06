@@ -87,7 +87,7 @@ const uploadedGif = () => ({
 });
 
 const pipeline = (() => {
-  const service = require('../services/internal-media-pipeline-api.service');
+  const { InternalMediaPipelineApiService: service } = require('../services/internal-media-pipeline-api.service.mts');
   const methods = {};
   for (const [name, fn] of Object.entries(service.methods)) methods[name] = fn.bind(methods);
   return methods;

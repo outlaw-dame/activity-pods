@@ -1,5 +1,3 @@
-'use strict';
-
 /**
  * FEP-8fcf: Followers Collection Synchronization — ActivityPods Backend Endpoints
  *
@@ -62,11 +60,85 @@
  * Spec: https://codeberg.org/fediverse/fep/src/branch/main/fep/8fcf/fep-8fcf.md
  */
 
-const crypto = require('crypto');
-const { Errors: WebErrors } = require('moleculer-web');
-const { getDatasetFromUri } = require('@semapps/ldp');
-const { MIME_TYPES } = require('@semapps/mime-types');
-const { sanitizeSparqlQuery } = require('@semapps/triplestore');
+import crypto from 'crypto';
+import moleculerWeb from 'moleculer-web';
+import { getDatasetFromUri } from '@semapps/ldp';
+import { MIME_TYPES } from '@semapps/mime-types';
+import { sanitizeSparqlQuery } from '@semapps/triplestore';
+
+/**
+ * moleculer-web's errors, as the route hook uses them. Its declarations give UnAuthorizedError two parameters;
+ * the hook passes a third, which the constructor ignores.
+ */
+interface WebErrorsUsed {
+  UnAuthorizedError: new (type: string, data: unknown, message: string) => Error;
+  ERR_INVALID_TOKEN: string;
+}
+/** An ActivityPub actor, a collection or one of its items, as the handlers read them. */
+type ApObject = Record<string, unknown>;
+/** A row of a SPARQL SELECT answer. */
+type SparqlRow = Record<string, { value?: string } | undefined>;
+/** Whether a blocked or muted collection is public, and its followers collection. */
+interface SharingState {
+  public: boolean;
+  followersCollectionUri: string | null;
+}
+/** The query string and body parameters of the routes. */
+interface InternalFollowersSyncApiParams {
+  actorIdentifier?: unknown;
+  domain?: unknown;
+  remoteActorUri?: unknown;
+  localActorIdentifier?: unknown;
+}
+/** The parts of a Moleculer Context the route hook, the actions and the methods use. */
+interface InternalFollowersSyncApiContext {
+  params?: InternalFollowersSyncApiParams;
+  meta: {
+    $statusCode?: number;
+    $responseHeaders?: Record<string, string>;
+    queryString?: InternalFollowersSyncApiParams;
+  };
+  call: <T = unknown>(action: string, params: object) => Promise<T>;
+}
+/** The parts of the HTTP request the route hook reads. */
+interface InternalFollowersSyncApiRequest {
+  headers: { authorization?: string; Authorization?: string };
+}
+/** The parts of the service the lifecycle handler, the actions and the methods use. */
+interface InternalFollowersSyncApiServiceThis {
+  settings: { auth: { bearerToken: string }; routePath: string };
+  broker: { call: (action: string, params: object) => Promise<unknown> };
+  logger: {
+    debug: (message: string, detail: Record<string, unknown>) => void;
+    info: (message: string, detail?: Record<string, unknown>) => void;
+    warn: (message: string, detail?: Record<string, unknown>) => void;
+    error: (message: string, detail: Record<string, unknown>) => void;
+  };
+  findActorByIdentifier: (ctx: InternalFollowersSyncApiContext, identifier: string) => Promise<ApObject | null>;
+  resolveBlockedCollectionUriFromActor: (actor: ApObject | null | undefined) => string | null;
+  resolveBlocksCollectionUriFromActor: (actor: ApObject | null | undefined) => string | null;
+  resolveMutedCollectionUriFromActor: (actor: ApObject | null | undefined) => string | null;
+  getCollectionByUri: (ctx: InternalFollowersSyncApiContext, resourceUri: string) => Promise<unknown>;
+  getBlockedCollectionSharingState: (ctx: InternalFollowersSyncApiContext, actor: ApObject) => Promise<SharingState>;
+  getMutedCollectionSharingState: (ctx: InternalFollowersSyncApiContext, actor: ApObject) => Promise<SharingState>;
+  getCollectionItems: (collection: unknown) => unknown[];
+  extractCollectionActorUris: (collection: unknown) => string[];
+  extractBlockedActorUris: (collection: unknown) => string[];
+  extractBlockActivities: (collection: unknown) => Record<string, unknown>[];
+  extractBlockObjectUri: (item: unknown) => string | null;
+  normalizeBlockObject: (value: unknown) => string | Record<string, unknown> | null;
+  normalizeBlockActivity: (item: unknown) => Record<string, unknown> | null;
+  base: (webId: string) => string;
+  dataContainer: (webId: string) => string;
+  queryMuteSubjectRows: (ctx: InternalFollowersSyncApiContext, actorUri: unknown) => Promise<SparqlRow[]>;
+  isAbsoluteUri: (value: unknown) => boolean;
+  normalizeMutedSubjects: (rows: SparqlRow[]) => Record<string, unknown>[];
+  queryCollectionItems: (ctx: InternalFollowersSyncApiContext, collectionUri: string) => Promise<string[]>;
+  parseBearerToken: (authHeader: unknown) => string | null | undefined;
+  safeTokenEquals: (expected: unknown, provided: unknown) => boolean;
+}
+
+const { Errors: WebErrors } = moleculerWeb as unknown as { Errors: WebErrorsUsed };
 
 const BLOCKED_PREDICATE = 'https://purl.archive.org/socialweb/blocked#blocked';
 const BLOCKS_PREDICATE = 'https://purl.archive.org/socialweb/blocked#blocks';
@@ -80,7 +152,7 @@ const DCTERMS_MODIFIED = 'http://purl.org/dc/terms/modified';
 // Maximum concurrent actor lookups for getLocalFollowersOfRemote
 const MAX_CONCURRENT_LOOKUPS = 10;
 
-module.exports = {
+export const InternalFollowersSyncApiService = {
   name: 'internal-followers-sync-api',
 
   dependencies: [
@@ -101,7 +173,7 @@ module.exports = {
     routePath: '/api/internal/followers-sync'
   },
 
-  async started() {
+  async started(this: InternalFollowersSyncApiServiceThis) {
     const bearerToken = this.settings.auth.bearerToken;
 
     if (!bearerToken) {
@@ -115,7 +187,7 @@ module.exports = {
         authorization: false,
         authentication: false,
         bodyParsers: { json: { strict: false, limit: '64kb' } },
-        onBeforeCall: (ctx, route, req) => {
+        onBeforeCall: (ctx: InternalFollowersSyncApiContext, route: unknown, req: InternalFollowersSyncApiRequest) => {
           const authHeader = (req.headers.authorization || req.headers.Authorization || '').trim();
           const token = this.parseBearerToken(authHeader);
           if (!this.safeTokenEquals(bearerToken, token)) {
@@ -154,7 +226,7 @@ module.exports = {
     // =========================================================================
 
     getPartialCollection: {
-      async handler(ctx) {
+      async handler(this: InternalFollowersSyncApiServiceThis, ctx: InternalFollowersSyncApiContext) {
         // In moleculer-web, GET query string params arrive in ctx.params.
         // Fall back to ctx.meta.queryString for older moleculer-web versions.
         const actorIdentifier = String(
@@ -192,7 +264,7 @@ module.exports = {
 
         let partialFollowers;
         try {
-          partialFollowers = await ctx.call('activitypub.follower-domain-index.getForDomain', {
+          partialFollowers = await ctx.call<string[]>('activitypub.follower-domain-index.getForDomain', {
             collectionUri: actor.followers,
             domain
           });
@@ -200,7 +272,7 @@ module.exports = {
           this.logger.error('[FollowersSyncApi] getPartialCollection: domain projection failed', {
             actorIdentifier,
             domain,
-            error: err.message
+            error: (err as Error).message
           });
           ctx.meta.$statusCode = 500;
           return { error: 'internal_error', message: 'Failed to query follower domain projection' };
@@ -222,7 +294,7 @@ module.exports = {
     // =========================================================================
 
     getLocalFollowersOfRemote: {
-      async handler(ctx) {
+      async handler(this: InternalFollowersSyncApiServiceThis, ctx: InternalFollowersSyncApiContext) {
         const remoteActorUri = String(ctx.params?.remoteActorUri ?? ctx.meta.queryString?.remoteActorUri ?? '').trim();
 
         if (!remoteActorUri) {
@@ -248,9 +320,9 @@ module.exports = {
         //
         // This works in pod-provider mode because triplestore queries with
         // webId: 'system' have cross-dataset read access (same as collection.getOwner).
-        let actorUris = [];
+        let actorUris: string[] = [];
         try {
-          const rows = await ctx.call('triplestore.query', {
+          const rows = await ctx.call<SparqlRow[]>('triplestore.query', {
             query: sanitizeSparqlQuery`
               PREFIX as: <https://www.w3.org/ns/activitystreams#>
               SELECT DISTINCT ?actorUri
@@ -262,11 +334,11 @@ module.exports = {
             accept: MIME_TYPES.JSON,
             webId: 'system'
           });
-          actorUris = rows.filter(row => row.actorUri?.value).map(row => row.actorUri.value);
+          actorUris = rows.filter(row => row.actorUri?.value).map(row => row.actorUri!.value!);
         } catch (err) {
           this.logger.error('[FollowersSyncApi] getLocalFollowersOfRemote: SPARQL query failed', {
             remoteActorUri,
-            error: err.message
+            error: (err as Error).message
           });
           ctx.meta.$statusCode = 500;
           return { error: 'internal_error', message: 'Failed to query following collections' };
@@ -274,7 +346,7 @@ module.exports = {
 
         // Resolve each candidate actor URI to a local actor + identifier.
         // Process in bounded concurrent batches to avoid overwhelming the actor pool.
-        const localActors = [];
+        const localActors: { actorUri: string; identifier: string }[] = [];
 
         for (let i = 0; i < actorUris.length; i += MAX_CONCURRENT_LOOKUPS) {
           const batch = actorUris.slice(i, i + MAX_CONCURRENT_LOOKUPS);
@@ -286,7 +358,9 @@ module.exports = {
                 const isLocal = await ctx.call('activitypub.actor.isLocal', { actorUri });
                 if (!isLocal) return null;
 
-                const account = await ctx.call('auth.account.findByWebId', { webId: actorUri });
+                const account = await ctx.call<{ username?: string } | null>('auth.account.findByWebId', {
+                  webId: actorUri
+                });
                 if (!account?.username) return null;
 
                 return { actorUri, identifier: account.username };
@@ -317,7 +391,7 @@ module.exports = {
     // =========================================================================
 
     unfollow: {
-      async handler(ctx) {
+      async handler(this: InternalFollowersSyncApiServiceThis, ctx: InternalFollowersSyncApiContext) {
         const localActorIdentifier = String(ctx.params?.localActorIdentifier ?? '').trim();
         const remoteActorUri = String(ctx.params?.remoteActorUri ?? '').trim();
 
@@ -355,7 +429,7 @@ module.exports = {
 
         // Check whether the local actor is actually following the remote actor
         // before attempting removal (avoids spurious collection.remove errors).
-        let isFollowing;
+        let isFollowing: unknown;
         try {
           isFollowing = await ctx.call('activitypub.collection.includes', {
             collectionUri: actor.following,
@@ -365,7 +439,7 @@ module.exports = {
           this.logger.warn('[FollowersSyncApi] unfollow: could not check collection membership', {
             localActorIdentifier,
             remoteActorUri,
-            error: err.message
+            error: (err as Error).message
           });
           isFollowing = false;
         }
@@ -385,7 +459,7 @@ module.exports = {
           this.logger.error('[FollowersSyncApi] unfollow: failed to remove from following collection', {
             localActorIdentifier,
             remoteActorUri,
-            error: err.message
+            error: (err as Error).message
           });
           ctx.meta.$statusCode = 500;
           return { error: 'internal_error', message: 'Failed to remove follow' };
@@ -415,7 +489,7 @@ module.exports = {
      * Returns: { items: string[] }   — ordered array of blocked actor URIs.
      */
     getBlockedCollection: {
-      async handler(ctx) {
+      async handler(this: InternalFollowersSyncApiServiceThis, ctx: InternalFollowersSyncApiContext) {
         const actorIdentifier = String(
           ctx.params?.actorIdentifier ?? ctx.meta.queryString?.actorIdentifier ?? ''
         ).trim();
@@ -441,14 +515,14 @@ module.exports = {
 
         const sharingState = await this.getBlockedCollectionSharingState(ctx, actor);
 
-        let collection;
+        let collection: unknown;
         try {
           collection = await this.getCollectionByUri(ctx, blockedCollectionUri);
         } catch (err) {
           this.logger.error('[FollowersSyncApi] getBlockedCollection: failed to fetch collection', {
             actorIdentifier,
             blockedCollectionUri,
-            error: err.message
+            error: (err as Error).message
           });
           ctx.meta.$statusCode = 500;
           return { error: 'internal_error', message: 'Failed to fetch blocked collection' };
@@ -471,7 +545,7 @@ module.exports = {
     },
 
     getBlockedFollowersCollection: {
-      async handler(ctx) {
+      async handler(this: InternalFollowersSyncApiServiceThis, ctx: InternalFollowersSyncApiContext) {
         const actorIdentifier = String(
           ctx.params?.actorIdentifier ?? ctx.meta.queryString?.actorIdentifier ?? ''
         ).trim();
@@ -493,14 +567,14 @@ module.exports = {
           return { items: [], public: false, followersCollection: null };
         }
 
-        let collection;
+        let collection: unknown;
         try {
-          collection = await this.getCollectionByUri(ctx, sharingState.followersCollectionUri);
+          collection = await this.getCollectionByUri(ctx, sharingState.followersCollectionUri!);
         } catch (err) {
           this.logger.error('[FollowersSyncApi] getBlockedFollowersCollection: failed to fetch collection', {
             actorIdentifier,
             followersCollectionUri: sharingState.followersCollectionUri,
-            error: err.message
+            error: (err as Error).message
           });
           ctx.meta.$statusCode = 500;
           return { error: 'internal_error', message: 'Failed to fetch blocked followers collection' };
@@ -536,7 +610,7 @@ module.exports = {
      * Returns: { items: Array<{ id, type, object, published? }> }
      */
     getBlocksCollection: {
-      async handler(ctx) {
+      async handler(this: InternalFollowersSyncApiServiceThis, ctx: InternalFollowersSyncApiContext) {
         const actorIdentifier = String(
           ctx.params?.actorIdentifier ?? ctx.meta.queryString?.actorIdentifier ?? ''
         ).trim();
@@ -560,14 +634,14 @@ module.exports = {
           return { items: [] };
         }
 
-        let collection;
+        let collection: unknown;
         try {
           collection = await this.getCollectionByUri(ctx, blocksCollectionUri);
         } catch (err) {
           this.logger.error('[FollowersSyncApi] getBlocksCollection: failed to fetch collection', {
             actorIdentifier,
             blocksCollectionUri,
-            error: err.message
+            error: (err as Error).message
           });
           ctx.meta.$statusCode = 500;
           return { error: 'internal_error', message: 'Failed to fetch blocks collection' };
@@ -586,7 +660,7 @@ module.exports = {
     },
 
     getMutedCollection: {
-      async handler(ctx) {
+      async handler(this: InternalFollowersSyncApiServiceThis, ctx: InternalFollowersSyncApiContext) {
         const actorIdentifier = String(
           ctx.params?.actorIdentifier ?? ctx.meta.queryString?.actorIdentifier ?? ''
         ).trim();
@@ -625,7 +699,7 @@ module.exports = {
     },
 
     getMutedFollowersCollection: {
-      async handler(ctx) {
+      async handler(this: InternalFollowersSyncApiServiceThis, ctx: InternalFollowersSyncApiContext) {
         const actorIdentifier = String(
           ctx.params?.actorIdentifier ?? ctx.meta.queryString?.actorIdentifier ?? ''
         ).trim();
@@ -647,14 +721,14 @@ module.exports = {
           return { items: [], public: false, followersCollection: null };
         }
 
-        let collection;
+        let collection: unknown;
         try {
-          collection = await this.getCollectionByUri(ctx, sharingState.followersCollectionUri);
+          collection = await this.getCollectionByUri(ctx, sharingState.followersCollectionUri!);
         } catch (err) {
           this.logger.error('[FollowersSyncApi] getMutedFollowersCollection: failed to fetch collection', {
             actorIdentifier,
             followersCollectionUri: sharingState.followersCollectionUri,
-            error: err.message
+            error: (err as Error).message
           });
           ctx.meta.$statusCode = 500;
           return { error: 'internal_error', message: 'Failed to fetch muted followers collection' };
@@ -689,40 +763,46 @@ module.exports = {
      *
      * Flow: auth.account.findByUsername → webId → activitypub.actor.get
      */
-    async findActorByIdentifier(ctx, identifier) {
+    async findActorByIdentifier(ctx: InternalFollowersSyncApiContext, identifier: string) {
       try {
-        const account = await ctx.call('auth.account.findByUsername', { username: identifier });
+        const account = await ctx.call<{ webId?: string } | null>('auth.account.findByUsername', {
+          username: identifier
+        });
         if (!account?.webId) return null;
 
-        const actor = await ctx.call('activitypub.actor.get', { actorUri: account.webId });
+        const actor = await ctx.call<ApObject | null>('activitypub.actor.get', { actorUri: account.webId });
         return actor || null;
       } catch {
         return null;
       }
     },
 
-    resolveBlockedCollectionUriFromActor(actor) {
+    resolveBlockedCollectionUriFromActor(actor: ApObject | null | undefined) {
       if (!actor || typeof actor !== 'object') return null;
-      return actor.blocked || actor['bl:blocked'] || actor[BLOCKED_PREDICATE] || null;
+      return (actor.blocked || actor['bl:blocked'] || actor[BLOCKED_PREDICATE] || null) as string | null;
     },
 
-    resolveBlocksCollectionUriFromActor(actor) {
+    resolveBlocksCollectionUriFromActor(actor: ApObject | null | undefined) {
       if (!actor || typeof actor !== 'object') return null;
-      return actor.blocks || actor['bl:blocks'] || actor[BLOCKS_PREDICATE] || null;
+      return (actor.blocks || actor['bl:blocks'] || actor[BLOCKS_PREDICATE] || null) as string | null;
     },
 
-    resolveMutedCollectionUriFromActor(actor) {
+    resolveMutedCollectionUriFromActor(actor: ApObject | null | undefined) {
       if (!actor || typeof actor !== 'object') return null;
-      return actor.muted || actor['apods:muted'] || actor[MUTED_PREDICATE] || null;
+      return (actor.muted || actor['apods:muted'] || actor[MUTED_PREDICATE] || null) as string | null;
     },
 
-    async getCollectionByUri(ctx, resourceUri) {
+    async getCollectionByUri(ctx: InternalFollowersSyncApiContext, resourceUri: string) {
       return ctx.call('activitypub.collection.get', {
         resourceUri,
         webId: 'system'
       });
     },
-    async getBlockedCollectionSharingState(ctx, actor) {
+    async getBlockedCollectionSharingState(
+      this: InternalFollowersSyncApiServiceThis,
+      ctx: InternalFollowersSyncApiContext,
+      actor: ApObject
+    ) {
       const actorUri = actor?.id || actor?.['@id'];
       if (typeof actorUri !== 'string' || actorUri.length === 0) {
         return {
@@ -732,9 +812,12 @@ module.exports = {
       }
 
       try {
-        const state = await ctx.call('activitypub.blocked.getBlockedCollectionSharingState', {
-          actorUri
-        });
+        const state = await ctx.call<{ public?: unknown; followersCollectionUri?: string } | null>(
+          'activitypub.blocked.getBlockedCollectionSharingState',
+          {
+            actorUri
+          }
+        );
 
         return {
           public: state?.public === true,
@@ -743,7 +826,7 @@ module.exports = {
       } catch (err) {
         this.logger.warn('[FollowersSyncApi] failed to resolve blocked collection sharing state', {
           actorUri,
-          error: err.message
+          error: (err as Error).message
         });
         return {
           public: false,
@@ -751,7 +834,11 @@ module.exports = {
         };
       }
     },
-    async getMutedCollectionSharingState(ctx, actor) {
+    async getMutedCollectionSharingState(
+      this: InternalFollowersSyncApiServiceThis,
+      ctx: InternalFollowersSyncApiContext,
+      actor: ApObject
+    ) {
       const actorUri = actor?.id || actor?.['@id'];
       if (typeof actorUri !== 'string' || actorUri.length === 0) {
         return {
@@ -761,9 +848,12 @@ module.exports = {
       }
 
       try {
-        const state = await ctx.call('activitypub.muted.getMutedCollectionSharingState', {
-          actorUri
-        });
+        const state = await ctx.call<{ public?: unknown; followersCollectionUri?: string } | null>(
+          'activitypub.muted.getMutedCollectionSharingState',
+          {
+            actorUri
+          }
+        );
 
         return {
           public: state?.public === true,
@@ -772,7 +862,7 @@ module.exports = {
       } catch (err) {
         this.logger.warn('[FollowersSyncApi] failed to resolve muted collection sharing state', {
           actorUri,
-          error: err.message
+          error: (err as Error).message
         });
         return {
           public: false,
@@ -781,18 +871,19 @@ module.exports = {
       }
     },
 
-    getCollectionItems(collection) {
+    getCollectionItems(collection: unknown) {
       if (!collection || typeof collection !== 'object') return [];
-      const items = collection.orderedItems || collection.items || [];
+      const items = (collection as ApObject).orderedItems || (collection as ApObject).items || [];
       return Array.isArray(items) ? items : [];
     },
-    extractCollectionActorUris(collection) {
+    extractCollectionActorUris(this: InternalFollowersSyncApiServiceThis, collection: unknown) {
       const rawItems = this.getCollectionItems(collection);
-      const items = [];
-      const seen = new Set();
+      const items: string[] = [];
+      const seen = new Set<string>();
 
       for (const item of rawItems) {
-        const actorUri = typeof item === 'string' ? item : item?.id || item?.['@id'] || null;
+        const actorUri =
+          typeof item === 'string' ? item : (item as ApObject)?.id || (item as ApObject)?.['@id'] || null;
 
         if (typeof actorUri !== 'string' || seen.has(actorUri)) continue;
 
@@ -803,10 +894,10 @@ module.exports = {
       return items;
     },
 
-    extractBlockedActorUris(collection) {
+    extractBlockedActorUris(this: InternalFollowersSyncApiServiceThis, collection: unknown) {
       const rawItems = this.getCollectionItems(collection);
-      const items = [];
-      const seen = new Set();
+      const items: string[] = [];
+      const seen = new Set<string>();
 
       for (const item of rawItems) {
         const actorUri = this.extractBlockObjectUri(item);
@@ -819,10 +910,10 @@ module.exports = {
       return items;
     },
 
-    extractBlockActivities(collection) {
+    extractBlockActivities(this: InternalFollowersSyncApiServiceThis, collection: unknown) {
       const rawItems = this.getCollectionItems(collection);
-      const items = [];
-      const seen = new Set();
+      const items: Record<string, unknown>[] = [];
+      const seen = new Set<unknown>();
 
       for (const item of rawItems) {
         const normalized = this.normalizeBlockActivity(item);
@@ -835,12 +926,12 @@ module.exports = {
       return items;
     },
 
-    extractBlockObjectUri(item) {
+    extractBlockObjectUri(item: unknown) {
       if (!item || typeof item !== 'object') {
         return null;
       }
 
-      const obj = item.object;
+      const obj = (item as ApObject).object as ApObject | string | null | undefined;
       if (typeof obj === 'string') {
         return obj;
       }
@@ -853,7 +944,7 @@ module.exports = {
       return null;
     },
 
-    normalizeBlockObject(value) {
+    normalizeBlockObject(value: unknown) {
       if (typeof value === 'string') {
         return value;
       }
@@ -862,52 +953,52 @@ module.exports = {
         return null;
       }
 
-      const id = value.id || value['@id'];
+      const id = (value as ApObject).id || (value as ApObject)['@id'];
       if (typeof id !== 'string') {
         return null;
       }
 
-      const normalized = { id };
-      const type = value.type || value['@type'];
+      const normalized: Record<string, unknown> = { id };
+      const type = (value as ApObject).type || (value as ApObject)['@type'];
       if (typeof type === 'string' || Array.isArray(type)) {
         normalized.type = type;
       }
-      if (typeof value.name === 'string') {
-        normalized.name = value.name;
+      if (typeof (value as ApObject).name === 'string') {
+        normalized.name = (value as ApObject).name;
       }
 
       return normalized;
     },
 
-    normalizeBlockActivity(item) {
+    normalizeBlockActivity(this: InternalFollowersSyncApiServiceThis, item: unknown) {
       if (!item || typeof item !== 'object') {
         return null;
       }
 
-      const id = item.id || item['@id'];
+      const id = (item as ApObject).id || (item as ApObject)['@id'];
       if (typeof id !== 'string') {
         return null;
       }
 
-      const type = item.type || item['@type'] || 'Block';
+      const type = (item as ApObject).type || (item as ApObject)['@type'] || 'Block';
       const includesBlock = Array.isArray(type) ? type.includes('Block') : type === 'Block';
       if (!includesBlock) {
         return null;
       }
 
-      const object = this.normalizeBlockObject(item.object);
+      const object = this.normalizeBlockObject((item as ApObject).object);
       if (!object) {
         return null;
       }
 
-      const normalized = { id, type, object };
-      if (typeof item.published === 'string') {
-        normalized.published = item.published;
+      const normalized: Record<string, unknown> = { id, type, object };
+      if (typeof (item as ApObject).published === 'string') {
+        normalized.published = (item as ApObject).published;
       }
 
       return normalized;
     },
-    base(webId) {
+    base(webId: string) {
       const url = new URL(webId);
       url.hash = '';
       let baseUri = url.toString();
@@ -916,10 +1007,14 @@ module.exports = {
       }
       return baseUri;
     },
-    dataContainer(webId) {
+    dataContainer(this: InternalFollowersSyncApiServiceThis, webId: string) {
       return `${this.base(webId)}data/`;
     },
-    async queryMuteSubjectRows(ctx, actorUri) {
+    async queryMuteSubjectRows(
+      this: InternalFollowersSyncApiServiceThis,
+      ctx: InternalFollowersSyncApiContext,
+      actorUri: unknown
+    ) {
       if (typeof actorUri !== 'string' || actorUri.length === 0) {
         return [];
       }
@@ -928,7 +1023,7 @@ module.exports = {
       const dataBase = this.dataContainer(actorUri);
 
       try {
-        const rows = await ctx.call('triplestore.query', {
+        const rows = await ctx.call<SparqlRow[]>('triplestore.query', {
           query: sanitizeSparqlQuery`
             SELECT DISTINCT ?resource ?subjectCanonicalId ?subjectProtocol ?createdAt ?updatedAt
             WHERE {
@@ -949,17 +1044,17 @@ module.exports = {
       } catch (err) {
         this.logger.error('[FollowersSyncApi] failed to query mute subject rows', {
           actorUri,
-          error: err.message
+          error: (err as Error).message
         });
         return [];
       }
     },
-    isAbsoluteUri(value) {
+    isAbsoluteUri(value: unknown) {
       return typeof value === 'string' && /^[a-z][a-z0-9+.-]*:/i.test(value.trim());
     },
-    normalizeMutedSubjects(rows) {
-      const items = [];
-      const seen = new Set();
+    normalizeMutedSubjects(this: InternalFollowersSyncApiServiceThis, rows: SparqlRow[]) {
+      const items: Record<string, unknown>[] = [];
+      const seen = new Set<string>();
 
       for (const row of rows) {
         const subjectCanonicalId = String(row?.subjectCanonicalId?.value || '').trim();
@@ -976,7 +1071,7 @@ module.exports = {
         }
         seen.add(key);
 
-        const normalized = {
+        const normalized: Record<string, unknown> = {
           type: 'Object',
           subjectCanonicalId,
           subjectProtocol
@@ -1006,9 +1101,9 @@ module.exports = {
      * complete collection scan. FEP-8fcf partial-domain requests no longer use
      * this population path.
      */
-    async queryCollectionItems(ctx, collectionUri) {
+    async queryCollectionItems(ctx: InternalFollowersSyncApiContext, collectionUri: string) {
       try {
-        const rows = await ctx.call('triplestore.query', {
+        const rows = await ctx.call<SparqlRow[]>('triplestore.query', {
           query: sanitizeSparqlQuery`
             PREFIX as: <https://www.w3.org/ns/activitystreams#>
             SELECT DISTINCT ?itemUri
@@ -1020,7 +1115,7 @@ module.exports = {
           accept: MIME_TYPES.JSON,
           webId: 'system'
         });
-        return rows.filter(row => row.itemUri?.value).map(row => row.itemUri.value);
+        return rows.filter(row => row.itemUri?.value).map(row => row.itemUri!.value!);
       } catch {
         return [];
       }
@@ -1030,14 +1125,14 @@ module.exports = {
     // Auth helpers (same pattern as other internal API services)
     // -------------------------------------------------------------------------
 
-    parseBearerToken(authHeader) {
+    parseBearerToken(authHeader: unknown) {
       if (!authHeader || typeof authHeader !== 'string') return null;
       const match = /^Bearer\s+(\S+)$/i.exec(authHeader.trim());
       if (!match) return null;
       return match[1];
     },
 
-    safeTokenEquals(expected, provided) {
+    safeTokenEquals(expected: unknown, provided: unknown) {
       if (!expected || !provided) return false;
       const exp = Buffer.from(String(expected), 'utf8');
       const got = Buffer.from(String(provided), 'utf8');
@@ -1052,3 +1147,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default InternalFollowersSyncApiService;

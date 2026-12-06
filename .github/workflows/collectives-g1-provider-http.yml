@@ -10,7 +10,7 @@ on:
       - 'pod-provider/backend/scripts/proof-collective-provider-oidc.js'
       - 'pod-provider/docker-compose-collectives-e2e.yml'
       - 'pod-provider/backend/services/sai/access-authorizations.js'
-      - 'pod-provider/backend/services/sai/app-registrations.js'
+      - 'pod-provider/backend/services/sai/app-registrations.mts'
       - 'pod-provider/backend/services/sai/auth-agent.js'
       - 'pod-provider/backend/services/solid/solid-oidc.js'
       # The login flow this check proves depends on these; a change to either
@@ -19,7 +19,7 @@ on:
       - 'pod-provider/docker-compose-test.yml'
       - 'pod-provider/backend/config/oidc-cors-policy.js'
       - 'pod-provider/backend/tests/oidc-cors-policy.test.js'
-      - 'pod-provider/backend/services/collective-consent-fence.service.js'
+      - 'pod-provider/backend/services/collective-consent-fence.service.mts'
       - 'pod-provider/backend/services/utils/collective-access-policy.mts'
       - '.github/workflows/collectives-g1-provider-http.yml'
   workflow_dispatch:

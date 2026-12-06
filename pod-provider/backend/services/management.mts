@@ -1,27 +1,88 @@
-const path = require('node:path');
-const fs = require('fs');
-const dataModel = require('@rdfjs/data-model').default || require('@rdfjs/data-model');
-const namedNode = value => dataModel.namedNode(value);
-const quad = (subject, predicate, object, graph) => dataModel.quad(subject, predicate, object, graph);
-const archiver = require('archiver');
-const urlJoin = require('url-join');
-const QueueService = require('moleculer-bull');
-const { throw403, throw404, throw500 } = require('@semapps/middlewares');
-const { MIME_TYPES } = require('@semapps/mime-types');
-const { ACTIVITY_TYPES, PUBLIC_URI } = require('@semapps/activitypub');
-const { sanitizeSparqlQuery } = require('@semapps/triplestore');
-const { arrayOf } = require('@semapps/ldp');
-const CONFIG = require('../config/config');
+import { createRequire } from 'node:module';
+import path from 'node:path';
+import fs from 'fs';
+import archiver from 'archiver';
+import urlJoin from 'url-join';
+import QueueService from 'moleculer-bull';
+import { throw403, throw404, throw500 } from '@semapps/middlewares';
+import { MIME_TYPES } from '@semapps/mime-types';
+import { ACTIVITY_TYPES, PUBLIC_URI } from '@semapps/activitypub';
+import { sanitizeSparqlQuery } from '@semapps/triplestore';
+import { arrayOf } from '@semapps/ldp';
 
-let Readable, NTriplesSerializer;
+/** The parts of the @rdfjs/data-model factory the methods use. */
+interface RdfDataModel {
+  namedNode: (value: string) => unknown;
+  quad: (subject: unknown, predicate: unknown, object: unknown, graph: unknown) => unknown;
+}
+/** A row of a SPARQL SELECT answer, as triplestore.query gives it. */
+type SparqlRow = Record<string, unknown>;
+/** The parts of readable-stream's Readable the methods use. */
+interface ReadableClass {
+  from: (items: unknown[]) => unknown;
+}
+/** The parts of an @rdfjs/formats N-Triples serializer the methods use. */
+type NTriplesSerializerClass = new () => { import: (stream: unknown) => NodeJS.EventEmitter };
+/** An account, as auth.account.findByUsername answers it. */
+interface Account {
+  webId: string;
+  group?: unknown;
+  owner?: unknown;
+}
+/** An ActivityPub actor, as ldp.resource.get answers it. */
+interface Actor {
+  id: string;
+  outbox: string;
+  followers: string;
+  'apods:contacts': string;
+}
+/** The parts of a Moleculer Context the actions use. */
+interface ManagementContext {
+  params: { username: string; withBackups?: boolean; withSettings?: boolean };
+  meta: { webId?: string; $responseType?: string };
+  call: <T = unknown>(action: string, params: object, opts?: object) => Promise<T>;
+}
+/** A moleculer-bull job, as the queue handlers read it. */
+interface Job<Data> {
+  data: Data;
+  progress: (percent: number) => void;
+}
+/** The parts of the service the lifecycle handler, the actions, the methods and the queue handlers use. */
+interface ManagementServiceThis {
+  settings: { settingsDataset: string; exportDir: string; retainTmpExportsMs: number };
+  broker: {
+    call: <T = unknown>(action: string, params?: object) => Promise<T>;
+    registry: { hasService: (name: string) => boolean };
+  };
+  logger: { warn: (message: string) => void };
+  createJob?: (queueName: string, jobName: string, payload: object, opts?: object) => unknown;
+  findRecentExport: (dataset: string, offsetMs?: number) => Promise<string | undefined>;
+  deleteOutdatedExports: (offsetMs: number) => Promise<void>;
+  getFilesInDir: (originalDirPath: string, dirPath?: string, filesArr?: string[]) => Promise<string[]>;
+  deleteDataset: (dataset: string) => Promise<void>;
+  serializeQuads: (quads: unknown[]) => Promise<string>;
+  createRdfDump: (dataset: string, webId: string, withSettings?: boolean) => Promise<string>;
+}
+
+// @rdfjs/data-model is read with require(), as before: under Jest, an .mts file's default import of an ES module
+// package gets the whole module instead of its default export. config/config.js is still CommonJS.
+const require = createRequire(import.meta.url);
+const dataModel = (require('@rdfjs/data-model').default || require('@rdfjs/data-model')) as RdfDataModel;
+const namedNode = (value: string) => dataModel.namedNode(value);
+const quad = (subject: unknown, predicate: unknown, object: unknown, graph: unknown) =>
+  dataModel.quad(subject, predicate, object, graph);
+const CONFIG = require('../config/config.js') as Record<string, string>;
+
+let Readable: ReadableClass, NTriplesSerializer: NTriplesSerializerClass;
 const importAsync = async () => {
-  ({ Readable } = await import('readable-stream'));
-  ({ NTriplesSerializer } = await import('@rdfjs/formats'));
+  ({ Readable } = (await import('readable-stream')) as unknown as { Readable: ReadableClass });
+  ({ NTriplesSerializer } = (await import('@rdfjs/formats')) as unknown as {
+    NTriplesSerializer: NTriplesSerializerClass;
+  });
 };
 importAsync();
 
-/** @type {import('moleculer').ServiceSchema} */
-const ManagementService = {
+export const ManagementService = {
   name: 'management',
   mixins: [QueueService(CONFIG.QUEUE_SERVICE_URL)],
   dependencies: ['api', 'ldp'],
@@ -30,13 +91,13 @@ const ManagementService = {
     exportDir: './exports',
     retainTmpExportsMs: 5 * 60 * 1000
   },
-  async started() {
+  async started(this: ManagementServiceThis) {
     if (!this.createJob) {
       this.logger.warn(
         'The moleculer-bull scheduler is not available for the management service. Some feature might not work.'
       );
     }
-    const basePath = await this.broker.call('ldp.getBasePath');
+    const basePath = await this.broker.call<string>('ldp.getBasePath');
     this.broker.call('api.addRoute', {
       route: {
         name: 'management',
@@ -56,12 +117,12 @@ const ManagementService = {
       params: {
         username: { type: 'string' }
       },
-      async handler(ctx) {
+      async handler(this: ManagementServiceThis, ctx: ManagementContext) {
         const { username } = ctx.params;
         const webId = ctx.meta.webId;
 
         // Validate that the actor exists.
-        const account = await ctx.call('auth.account.findByUsername', { username });
+        const account = await ctx.call<Account | null>('auth.account.findByUsername', { username });
         if (!account) throw404('Actor not found');
 
         // Validate that the authenticated user has the right to delete
@@ -90,7 +151,10 @@ const ManagementService = {
         }
 
         // Send `Delete` activity to the outside world (so they delete cached data and contact info, etc.).
-        const actor = await ctx.call('ldp.resource.get', { resourceUri: account.webId, accept: MIME_TYPES.JSON });
+        const actor = await ctx.call<Actor>('ldp.resource.get', {
+          resourceUri: account.webId,
+          accept: MIME_TYPES.JSON
+        });
         let recipients;
 
         // Get recipients
@@ -100,7 +164,7 @@ const ManagementService = {
           // TODO get the whole list of members and add them as recipients
           recipients = [actor.followers, ...arrayOf(account.owner), PUBLIC_URI];
         } else {
-          const contactsCollection = await ctx.call('activitypub.collection.get', {
+          const contactsCollection = await ctx.call<{ items?: unknown }>('activitypub.collection.get', {
             resourceUri: actor['apods:contacts'],
             webId: 'system'
           });
@@ -152,12 +216,12 @@ const ManagementService = {
         withBackups: { type: 'boolean', default: false, convert: true },
         withSettings: { type: 'boolean', default: false, convert: true }
       },
-      async handler(ctx) {
+      async handler(this: ManagementServiceThis, ctx: ManagementContext) {
         const { username, withBackups, withSettings } = ctx.params;
         const webId = ctx.meta.webId;
 
         // Validate that the actor exists
-        const account = await ctx.call('auth.account.findByUsername', { username });
+        const account = await ctx.call<Account | null>('auth.account.findByUsername', { username });
         if (!account) throw404('Actor not found');
 
         // Validate that the authenticated user has the right to export
@@ -173,7 +237,7 @@ const ManagementService = {
           }
         }
 
-        const storageUrl = await ctx.call('solid-storage.getUrl', { webId: account.webId });
+        const storageUrl = await ctx.call<string>('solid-storage.getUrl', { webId: account.webId });
 
         // If there has been an export less than 5 minutes ago, we won't create a new one.
         // The last one might have stopped during download.
@@ -191,7 +255,7 @@ const ManagementService = {
 
         // Create zip archiver.
         const archive = archiver('zip', {});
-        archive.on('error', function (err) {
+        archive.on('error', function (this: { logger: { error: (message: string, error: Error) => void } }, err) {
           this.logger.error('Error while exporting pod data ', err);
           throw500(err?.message);
         });
@@ -205,7 +269,7 @@ const ManagementService = {
         // Add backup files, if desired and available.
         if (withBackups && this.broker.registry.hasService('backup')) {
           /** @type {string[]} */
-          const backupFilenames = await ctx.call('backup.listBackupsForDataset', { dataset: username });
+          const backupFilenames = await ctx.call<string[]>('backup.listBackupsForDataset', { dataset: username });
           for (const backupFilename of backupFilenames) {
             archive.file(backupFilename, { name: `backups/${path.basename(backupFilename)}` });
           }
@@ -243,19 +307,26 @@ const ManagementService = {
      * @param {string} offsetMs Offset in milliseconds
      * @returns {string} The most recent export filename, if within offset.
      */
-    async findRecentExport(dataset, offsetMs = this.settings.retainTmpExportsMs) {
+    async findRecentExport(
+      this: ManagementServiceThis,
+      dataset: string,
+      offsetMs: number = this.settings.retainTmpExportsMs
+    ) {
       const files = fs.readdirSync(this.settings.exportDir);
       files.sort();
       // Regex to grab the date and time part of a file name (colons replaced by hyphens)
       const regex = new RegExp(`${dataset}_([\\d\\-]+)T([\\d\\-.]+)Z?\\.zip`);
       const recentExportFilename = files
-        .map(file => [file, regex.exec(file)])
-        .filter(([file, matches]) => matches)
+        .map((file): [string, RegExpExecArray | null] => [file, regex.exec(file)])
+        .filter(([, matches]) => matches)
         // Reconstruct date objects from file name (hyphens are replaced back to colon in time string)
-        .map(([file, matches]) => [file, new Date(`${matches[1]}T${matches[2].replace(/-/g, ':')}Z`)])
+        .map(([file, matches]): [string, Date] => [
+          file,
+          new Date(`${matches![1]}T${matches![2]!.replace(/-/g, ':')}Z`)
+        ])
         // Only look for exports younger than offset
-        .filter(([file, created]) => Date.now() - created < offsetMs)
-        .map(([file, created]) => file)
+        .filter(([, created]) => Date.now() - (created as unknown as number) < offsetMs)
+        .map(([file]) => file)
         .at(-1);
 
       return recentExportFilename && path.join(this.settings.exportDir, recentExportFilename);
@@ -264,16 +335,19 @@ const ManagementService = {
      * Delete all exports in the export directory that are older than the given ms offset.
      * @param {number} offsetMs Offset in milliseconds
      */
-    async deleteOutdatedExports(offsetMs) {
+    async deleteOutdatedExports(this: ManagementServiceThis, offsetMs: number) {
       const files = fs.readdirSync(this.settings.exportDir);
       files.sort();
       const regex = /_([\d-]+)T([\d\-.]+)Z?\.zip/;
       files
-        .map(file => [file, regex.exec(file)])
-        .filter(([file, matches]) => matches)
-        .map(([file, matches]) => [file, new Date(`${matches[1]}T${matches[2].replace(/-/g, ':')}Z`)])
-        .filter(([file, created]) => Date.now() - created > offsetMs)
-        .forEach(([file, created]) => fs.rmSync(path.join(this.settings.exportDir, file), { force: true }));
+        .map((file): [string, RegExpExecArray | null] => [file, regex.exec(file)])
+        .filter(([, matches]) => matches)
+        .map(([file, matches]): [string, Date] => [
+          file,
+          new Date(`${matches![1]}T${matches![2]!.replace(/-/g, ':')}Z`)
+        ])
+        .filter(([, created]) => Date.now() - (created as unknown as number) > offsetMs)
+        .forEach(([file]) => fs.rmSync(path.join(this.settings.exportDir, file), { force: true }));
     },
     /**
      * Get all filenames of a directory and its subdirectories.
@@ -282,7 +356,12 @@ const ManagementService = {
      * @param {string[]} filesArr For recursion only, accumulator for files already found
      * @returns {string[]} Filenames relative to the queried directory
      */
-    async getFilesInDir(originalDirPath, dirPath = originalDirPath, filesArr = []) {
+    async getFilesInDir(
+      this: ManagementServiceThis,
+      originalDirPath: string,
+      dirPath: string = originalDirPath,
+      filesArr: string[] = []
+    ) {
       if (!fs.existsSync(dirPath)) return [];
       const files = fs.readdirSync(dirPath);
 
@@ -299,7 +378,7 @@ const ManagementService = {
 
       return filesArr;
     },
-    async deleteDataset(dataset) {
+    async deleteDataset(this: ManagementServiceThis, dataset: string) {
       // Delete dataset.
       await this.broker.call('triplestore.dataset.delete', { dataset, iKnowWhatImDoing: true });
     },
@@ -308,15 +387,15 @@ const ManagementService = {
      * @param {object[]} quads Array of quads to serialize
      * @returns {string} Serialized n-quads string
      */
-    async serializeQuads(quads) {
-      const quadStrings = [];
+    async serializeQuads(quads: unknown[]) {
+      const quadStrings: string[] = [];
       const serializer = new NTriplesSerializer();
       const nQuadStream = serializer.import(Readable.from(quads));
-      nQuadStream.on('data', quadString => {
+      nQuadStream.on('data', (quadString: string) => {
         quadStrings.push(quadString);
       });
       // Wait until reading stream finished
-      await new Promise(resolve => {
+      await new Promise<void>(resolve => {
         nQuadStream.on('end', () => {
           resolve();
         });
@@ -330,9 +409,9 @@ const ManagementService = {
      * @param withSettings
      * @returns {string} n-quads serialized dump of dataset and settings records.
      */
-    async createRdfDump(dataset, webId, withSettings = false) {
+    async createRdfDump(this: ManagementServiceThis, dataset: string, webId: string, withSettings = false) {
       /** @type {object[]} */
-      const datasetDump = await this.broker.call('triplestore.query', {
+      const datasetDump = await this.broker.call<SparqlRow[]>('triplestore.query', {
         query: `SELECT * { { ?s ?p ?o } UNION { GRAPH ?g { ?s ?p ?o } } }`,
         webId: 'system',
         dataset,
@@ -340,7 +419,7 @@ const ManagementService = {
       });
       const settingsDump = !withSettings
         ? []
-        : await this.broker.call('triplestore.query', {
+        : await this.broker.call<SparqlRow[]>('triplestore.query', {
             dataset: this.settings.settingsDataset,
             query: sanitizeSparqlQuery`
               SELECT * WHERE {
@@ -366,7 +445,7 @@ const ManagementService = {
   queues: {
     deleteDataset: {
       name: '*',
-      async process(job) {
+      async process(this: ManagementServiceThis, job: Job<{ dataset: string }>) {
         const { dataset } = job.data;
         job.progress(0);
         await this.deleteDataset(dataset);
@@ -375,7 +454,7 @@ const ManagementService = {
     },
     deleteAccountInfo: {
       name: '*',
-      async process(job) {
+      async process(this: ManagementServiceThis, job: Job<{ webId: string }>) {
         const { webId } = job.data;
         job.progress(0);
         await this.broker.call('auth.account.deleteByWebId', { webId });
@@ -384,7 +463,7 @@ const ManagementService = {
     },
     cleanUpExports: {
       name: '*',
-      async process(job) {
+      async process(this: ManagementServiceThis, job: Job<{ offsetMs?: number }>) {
         const { offsetMs } = job.data;
         await this.deleteOutdatedExports(offsetMs ?? this.settings.retainTmpExportsMs);
       }
@@ -392,4 +471,5 @@ const ManagementService = {
   }
 };
 
-module.exports = ManagementService;
+// Moleculer's service loader reads the default export.
+export default ManagementService;

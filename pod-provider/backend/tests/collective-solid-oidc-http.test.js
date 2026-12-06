@@ -21,8 +21,8 @@ jest.mock('../config/config', () => ({
   SEMAPPS_AVAILABLE_LOCALES: 'en'
 }));
 const solidOidc = require('../services/solid/solid-oidc');
-const groupApi = require('../services/collective-reservations-api.service');
-const membershipAuthority = require('../services/collective-memberships.service');
+const { CollectiveReservationsApiService: groupApi } = require('../services/collective-reservations-api.service.mts');
+const { CollectiveMembershipsService: membershipAuthority } = require('../services/collective-memberships.service.mts');
 const { assertLiveCollectiveConsent } = require('../services/utils/collective-access-policy.mts');
 
 const ORIGIN = 'https://provider.example';

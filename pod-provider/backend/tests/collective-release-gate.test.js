@@ -1,9 +1,11 @@
 'use strict';
 
 const gate = require('../services/utils/collective-release-gate.mts');
-const reservations = require('../services/collective-reservations.service');
-const api = require('../services/collective-reservations-api.service');
-const leases = require('../services/collective-provisioning-leases.service');
+const { CollectiveReservationsService: reservations } = require('../services/collective-reservations.service.mts');
+const { CollectiveReservationsApiService: api } = require('../services/collective-reservations-api.service.mts');
+const {
+  CollectiveProvisioningLeasesService: leases
+} = require('../services/collective-provisioning-leases.service.mts');
 
 describe('incomplete SAI bridge cannot be enabled with environment variables', () => {
   test('a code-reviewed release fuse stays closed', () => {

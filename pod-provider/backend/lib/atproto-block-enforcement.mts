@@ -1,4 +1,4 @@
-// Shared helpers for ATProto block enforcement at the Pod (see services/atproto-block-enforcement.service.js).
+// Shared helpers for ATProto block enforcement at the Pod (see services/atproto-block-enforcement.service.mts).
 //
 // ATProto blocks are app.bsky.graph.block records in the blocker's own repo. The fedify-sidecar keeps the
 // ATProto side (records in our users' repos, blocks of our users seen on the network) and answers "does the

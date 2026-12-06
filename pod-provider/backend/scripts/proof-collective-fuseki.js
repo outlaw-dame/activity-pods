@@ -12,8 +12,8 @@
  */
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
-const service = require('../services/collective-reservations.service');
-const leaseService = require('../services/collective-provisioning-leases.service');
+const { CollectiveReservationsService: service } = require('../services/collective-reservations.service.mts');
+const { CollectiveProvisioningLeasesService: leaseService } = require('../services/collective-provisioning-leases.service.mts');
 // The proof's lease lifetime: short, so that the verify phase can show an expired lease is reclaimable
 const LEASE_TTL_MS = 1500;
 

@@ -18,8 +18,8 @@ PR #117 does not meet this invariant. Its pre/post consent checks correctly fail
 - `pod-provider/backend/services/sai/access-grants.js`: derived `AccessGrant` resources, not an independent consent authority. A grant's existence must never override revoked `AccessAuthorization`.
 - `pod-provider/backend/services/sai/auth-registry.mts`: index/reference management, not a serialized consent ledger.
 - `pod-provider/backend/services/utils/collective-access-policy.mts`: validates provider app allowlist, local account, app registration, and current SAI special rights.
-- `pod-provider/backend/services/collective-reservations.service.js`: transactionally conditional Fuseki reservation and post-write consent check, but SAI consent reads and the settings dataset write are independent.
-- `pod-provider/backend/services/collective-reservations-api.service.js`: Solid-OIDC-facing route gated by `PROVIDER_COLLECTIVES_RESERVATIONS_ENABLED` and `PROVIDER_COLLECTIVES_API_ENABLED`.
+- `pod-provider/backend/services/collective-reservations.service.mts`: transactionally conditional Fuseki reservation and post-write consent check, but SAI consent reads and the settings dataset write are independent.
+- `pod-provider/backend/services/collective-reservations-api.service.mts`: Solid-OIDC-facing route gated by `PROVIDER_COLLECTIVES_RESERVATIONS_ENABLED` and `PROVIDER_COLLECTIVES_API_ENABLED`.
 
 This inventory is based on direct source inspection; **other mutation surfaces must still be enumerated** before the gate can be claimed complete. In particular inspect generic LDP delete/post, authorization registry patching, registration removal/disable, account disable/deletion, migrations, admin actions, and any direct RDF/SPARQL writes. It is insufficient to instrument only the consent UI.
 
@@ -122,7 +122,7 @@ Future provider-side policy changes (including app disapproval) require an expli
 
 ## Cross-dataset SAI lifecycle and replay hardening — 2026-11-09
 
-- Added a **revision-bound idempotency replay guard** in `collective-reservations.service.js`. An existing reservation only succeeds if its captured consent revision still equals the currently stable provider-ledger revision and no SAI mutation is pending. A revoked-and-regranted permission cannot make an old request ID valid again. This is checked independently of the initial conditional INSERT and the current live SAI check.
+- Added a **revision-bound idempotency replay guard** in `collective-reservations.service.mts`. An existing reservation only succeeds if its captured consent revision still equals the currently stable provider-ledger revision and no SAI mutation is pending. A revoked-and-regranted permission cannot make an old request ID valid again. This is checked independently of the initial conditional INSERT and the current live SAI check.
 - Extended the real Fuseki transaction proof to verify replay of the same key succeeds within a consent epoch but fails after a later grant revision; denial survives restart.
 - Added `backend/scripts/proof-collective-sai-persistence.js` and a separate GitHub Action `collectives-g1-sai-persistence.yml`. The integration uses **two actual persistent TDB2 datasets**, one for the provider settings ledger and one for SAI-shaped ApplicationRegistration/AccessAuthorization RDF. It invokes the real native SAI pre/post mutation hooks, the provider consent-fence actions and the reservation service. The fixture adapters implement only the LDP callbacks and SAI record reads using SPARQL; they do not pretend to be a deployed browser or a complete Pod provider.
 - The second scenario exercises registration, rights denial before grant, grant→reservation, pending revocation while rights remain persisted, deletion, regrant, stale idempotency rejection, and persistence across Fuseki restart.

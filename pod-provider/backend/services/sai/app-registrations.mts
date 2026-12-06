@@ -1,15 +1,62 @@
-const { ControlledContainerMixin, arrayOf } = require('@semapps/ldp');
-const { MIME_TYPES } = require('@semapps/mime-types');
-const { parseApprovedApps } = require('../utils/collective-access-policy.mts');
+import { ControlledContainerMixin, arrayOf } from '@semapps/ldp';
+import { MIME_TYPES } from '@semapps/mime-types';
+import { parseApprovedApps } from '../utils/collective-access-policy.mts';
+
+/** An ApplicationRegistration, an Application or an authorization, as the actions answer them. */
+type LdResource = Record<string, unknown>;
+/** The parameters of the actions and of the ControlledContainerMixin actions the hooks wrap. */
+interface AppRegistrationsParams {
+  appUri?: string;
+  podOwner?: string;
+  acceptedAccessNeeds?: unknown;
+  acceptedSpecialRights?: unknown;
+  resource?: LdResource;
+  resourceUri?: string;
+}
+/** The parts of a Moleculer Context the actions, the hooks and the helpers use. */
+interface AppRegistrationsContext {
+  params: AppRegistrationsParams;
+  call: <T = unknown>(action: string, params: object) => Promise<T>;
+}
+/** The answer of ldp.resource.delete, as the after hook reads it. */
+interface DeleteResult {
+  resourceUri: string;
+  oldData: LdResource;
+}
+/** The answer of collective-consent-fence.begin. */
+interface FenceBeginResult {
+  status?: unknown;
+  token?: unknown;
+}
+/** A registration held while its write is in flight. */
+interface HeldRegistration {
+  principal: unknown;
+  app: unknown;
+  token: string;
+}
+type LocalAction = <T = unknown>(
+  params: Record<string, unknown>,
+  opts: { parentCtx: AppRegistrationsContext }
+) => Promise<T>;
+/** The parts of the service the actions use. */
+interface AppRegistrationsServiceThis {
+  actions: {
+    getForApp: LocalAction;
+    getContainerUri: LocalAction;
+    list: LocalAction;
+    put: LocalAction;
+    post: LocalAction;
+  };
+}
 
 // Do not add a Group consent barrier to every unrelated local SAI app install,
 // upgrade or removal. Only apps explicitly eligible to create Groups require
 // this extra settings-dataset transaction. Runtime policy changes require the
 // documented quiescent allowlist rollout; never infer eligibility from a
 // client-provided rights document.
-let cachedPolicy = null;
-let cachedApprovedApps = new Set();
-function isCollectiveApproved(app) {
+let cachedPolicy: string | null = null;
+let cachedApprovedApps = new Set<string>();
+function isCollectiveApproved(app: unknown) {
   const policy = process.env.PROVIDER_COLLECTIVES_APPROVED_APPS || '';
   if (cachedPolicy !== policy) {
     cachedApprovedApps = new Set(parseApprovedApps(policy));
@@ -18,29 +65,32 @@ function isCollectiveApproved(app) {
   return typeof app === 'string' && cachedApprovedApps.has(app);
 }
 
-
 // Per-action, non-propagating context. Crashed/failed writes stay blocked.
-const inFlightRegistrations = new WeakMap();
-async function beginRegistrationMutation(ctx, resource) {
+const inFlightRegistrations = new WeakMap<AppRegistrationsContext, HeldRegistration>();
+async function beginRegistrationMutation(ctx: AppRegistrationsContext, resource: LdResource) {
   const principal = resource['interop:registeredBy'];
   const app = resource?.['interop:registeredAgent'];
   if (!isCollectiveApproved(app)) return;
-  const result = await ctx.call('collective-consent-fence.begin', { principal, app });
-  if (!result || result.status !== 'blocked' || typeof result.token !== 'string' ||
-      !/^[0-9a-f-]{36}$/u.test(result.token)) {
+  const result = await ctx.call<FenceBeginResult | null>('collective-consent-fence.begin', { principal, app });
+  if (
+    !result ||
+    result.status !== 'blocked' ||
+    typeof result.token !== 'string' ||
+    !/^[0-9a-f-]{36}$/u.test(result.token)
+  ) {
     throw new Error('COLLECTIVE_CONSENT_FENCE_UNVERIFIED');
   }
   const { token } = result;
   inFlightRegistrations.set(ctx, { principal, app, token });
 }
-async function finishRegistrationMutation(ctx) {
+async function finishRegistrationMutation(ctx: AppRegistrationsContext) {
   const held = inFlightRegistrations.get(ctx);
   if (!held) return;
   await ctx.call('collective-consent-fence.finish', held);
   inFlightRegistrations.delete(ctx);
 }
 
-module.exports = {
+export const AppRegistrationsService = {
   name: 'app-registrations',
   mixins: [ControlledContainerMixin],
   settings: {
@@ -55,7 +105,7 @@ module.exports = {
     typeIndex: 'private'
   },
   actions: {
-    async createOrUpdate(ctx) {
+    async createOrUpdate(this: AppRegistrationsServiceThis, ctx: AppRegistrationsContext) {
       const { appUri, podOwner, acceptedAccessNeeds, acceptedSpecialRights } = ctx.params;
 
       // First clean up orphans grants. This will remove all associated rights before they are added back below.
@@ -63,7 +113,7 @@ module.exports = {
       await ctx.call('access-authorizations.deleteOrphans', { appUri, podOwner });
 
       // Get the app from the remote server, not the local cache
-      const app = await ctx.call('ldp.remote.getNetwork', { resourceUri: appUri });
+      const app = await ctx.call<LdResource>('ldp.remote.getNetwork', { resourceUri: appUri });
 
       // Generate AccessAuthorizations, DataAuthorizations, AccessGrants and DataGrants, unless they already exists
       await ctx.call('access-authorizations.generateFromAccessNeedGroups', {
@@ -75,9 +125,12 @@ module.exports = {
       });
 
       // Retrieve the AccessGrants (which may, or may not, have changed)
-      const accessGrants = await ctx.call('access-grants.getForApp', { appUri, podOwner });
+      const accessGrants = await ctx.call<LdResource[]>('access-grants.getForApp', { appUri, podOwner });
 
-      const appRegistration = await this.actions.getForApp({ appUri, podOwner }, { parentCtx: ctx });
+      const appRegistration = await this.actions.getForApp<LdResource | undefined>(
+        { appUri, podOwner },
+        { parentCtx: ctx }
+      );
 
       if (appRegistration) {
         await this.actions.put(
@@ -113,12 +166,12 @@ module.exports = {
         return appRegistrationUri;
       }
     },
-    async getForApp(ctx) {
+    async getForApp(this: AppRegistrationsServiceThis, ctx: AppRegistrationsContext) {
       const { appUri, podOwner } = ctx.params;
 
       const containerUri = await this.actions.getContainerUri({ webId: podOwner }, { parentCtx: ctx });
 
-      const filteredContainer = await this.actions.list(
+      const filteredContainer = await this.actions.list<{ 'ldp:contains'?: LdResource[] }>(
         {
           containerUri,
           filters: {
@@ -132,46 +185,51 @@ module.exports = {
 
       return filteredContainer['ldp:contains']?.[0];
     },
-    async isRegistered(ctx) {
+    async isRegistered(this: AppRegistrationsServiceThis, ctx: AppRegistrationsContext) {
       const { appUri, podOwner } = ctx.params;
       return !!(await this.actions.getForApp({ appUri, podOwner }, { parentCtx: ctx }));
     }
   },
   hooks: {
     before: {
-      async post(ctx) {
+      async post(ctx: AppRegistrationsContext) {
         if (process.env.PROVIDER_COLLECTIVES_CONSENT_BRIDGE_ENABLED !== 'true') return;
         const resource = ctx.params.resource || {};
         // Registration creation must be fenced as well as updates/deletes:
         // a direct LDP POST may race with an already approved SAI grant.
         await beginRegistrationMutation(ctx, resource);
       },
-      async put(ctx) {
+      async put(ctx: AppRegistrationsContext) {
         if (process.env.PROVIDER_COLLECTIVES_CONSENT_BRIDGE_ENABLED !== 'true') return;
         const resource = ctx.params.resource || {};
         const resourceUri = ctx.params.resourceUri || resource.id || resource['@id'];
         // A client-supplied replacement body is not an authority for changing
         // the registration owner or app identifier. Read the persisted record.
         if (!resourceUri) throw new Error('SAI_REGISTRATION_URI_REQUIRED');
-        const stored = await ctx.call('app-registrations.get', {
-          resourceUri, webId: 'system'
+        const stored = await ctx.call<LdResource | null>('app-registrations.get', {
+          resourceUri,
+          webId: 'system'
         });
-        if (!stored || stored['interop:registeredBy'] !== resource['interop:registeredBy'] ||
-            stored['interop:registeredAgent'] !== resource['interop:registeredAgent']) {
+        if (
+          !stored ||
+          stored['interop:registeredBy'] !== resource['interop:registeredBy'] ||
+          stored['interop:registeredAgent'] !== resource['interop:registeredAgent']
+        ) {
           throw new Error('SAI_REGISTRATION_IDENTITY_IMMUTABLE');
         }
         await beginRegistrationMutation(ctx, stored);
       },
-      async delete(ctx) {
+      async delete(ctx: AppRegistrationsContext) {
         if (process.env.PROVIDER_COLLECTIVES_CONSENT_BRIDGE_ENABLED !== 'true') return;
-        const resource = await ctx.call('app-registrations.get', {
-          resourceUri: ctx.params.resourceUri, webId: 'system'
+        const resource = await ctx.call<LdResource>('app-registrations.get', {
+          resourceUri: ctx.params.resourceUri,
+          webId: 'system'
         });
         await beginRegistrationMutation(ctx, resource);
       }
     },
     after: {
-      async post(ctx, res) {
+      async post(ctx: AppRegistrationsContext & { params: { resource: LdResource } }, res: string) {
         const appUri = ctx.params.resource['interop:registeredAgent'];
         const webId = ctx.params.resource['interop:registeredBy'];
 
@@ -190,7 +248,7 @@ module.exports = {
         await finishRegistrationMutation(ctx);
         return res;
       },
-      async put(ctx, res) {
+      async put(ctx: AppRegistrationsContext & { params: { resource: LdResource } }, res: unknown) {
         // Update the Application resource kept in cache
         const appUri = ctx.params.resource['interop:registeredAgent'];
         const webId = ctx.params.resource['interop:registeredBy'];
@@ -199,14 +257,17 @@ module.exports = {
         await finishRegistrationMutation(ctx);
         return res;
       },
-      async delete(ctx, res) {
+      async delete(ctx: AppRegistrationsContext, res: DeleteResult) {
         const podOwner = res.oldData['interop:registeredBy'];
         const appUri = res.oldData['interop:registeredAgent'];
 
         // DELETE ALL RELATED AUTHORIZATIONS
         // The related grants will also be deleted as a side effect
 
-        const accessAuthorizations = await ctx.call('access-authorizations.getForApp', { appUri, podOwner });
+        const accessAuthorizations = await ctx.call<LdResource[]>('access-authorizations.getForApp', {
+          appUri,
+          podOwner
+        });
 
         for (const accessAuthorization of accessAuthorizations) {
           for (const dataAuthorizationUri of arrayOf(accessAuthorization['interop:hasDataAuthorization'])) {
@@ -241,3 +302,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default AppRegistrationsService;

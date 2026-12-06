@@ -1,7 +1,7 @@
 'use strict';
 
 const { getDatasetFromUri } = require('@semapps/ldp');
-const schema = require('../services/polls-manager.service');
+const { PollsManagerService: schema } = require('../services/polls-manager.service.mts');
 
 function createService(overrides = {}) {
   return {

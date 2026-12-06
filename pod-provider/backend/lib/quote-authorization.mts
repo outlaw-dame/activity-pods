@@ -1,4 +1,4 @@
-// FEP-044f quote authorizations: what the QuoteRequest handler (services/quote-authorization.service.js) and the
+// FEP-044f quote authorizations: what the QuoteRequest handler (services/quote-authorization.service.mts) and the
 // container that keeps the stamps (services/quote-authorization-stamps.service.mts) share.
 //
 // A stamp is the QuoteAuthorization the quoted post's author issues for one quote of one post. Mastodon (and the

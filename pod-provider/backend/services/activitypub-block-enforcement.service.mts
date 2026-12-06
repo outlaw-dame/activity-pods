@@ -1,5 +1,3 @@
-'use strict';
-
 // Pod-side block enforcement. A block used to be recorded only: activitypub.blocked adds the owner's Block
 // activities to the FEP-c648 blocked collection, and nothing else happened. This service makes it bite:
 //
@@ -20,16 +18,16 @@
 //    subject is resolved to the actor's own id (lib/actor-resolver.mts: https only, public hosts only, 8 s).
 //
 // On by default; POD_BLOCK_ENFORCEMENT=false turns it all off (the blocked collection is still recorded).
-const { ActivitiesHandlerMixin, ACTIVITY_TYPES } = require('@semapps/activitypub');
-const { getDatasetFromUri } = require('@semapps/ldp');
-const { MIME_TYPES } = require('@semapps/mime-types');
-const { sanitizeSparqlQuery, sanitizeSparqlUri } = require('@semapps/triplestore');
-const {
+import { ActivitiesHandlerMixin, ACTIVITY_TYPES } from '@semapps/activitypub';
+import { getDatasetFromUri } from '@semapps/ldp';
+import { MIME_TYPES } from '@semapps/mime-types';
+import { sanitizeSparqlQuery, sanitizeSparqlUri } from '@semapps/triplestore';
+import {
   INVALIDATE_EVENT,
   boundedMap,
   errorMessage,
   hasType,
-  authorsOfObject: authorsCarriedBy,
+  authorsOfObject as authorsCarriedBy,
   idOf,
   innerObjectToDereference,
   isEnabled,
@@ -41,8 +39,132 @@ const {
   uriVariants,
   warnThrottled,
   ACTOR_TYPES
-} = require('../lib/block-enforcement.mts');
-const { DEFAULT_TIMEOUT_MS, resolveActorUri } = require('../lib/actor-resolver.mts');
+} from '../lib/block-enforcement.mts';
+import { DEFAULT_TIMEOUT_MS, resolveActorUri, type ResolvedActor } from '../lib/actor-resolver.mts';
+
+/** An activity, an actor or an account, as the handlers read them. */
+type ApObject = Record<string, unknown>;
+/** A row of a SPARQL SELECT answer. */
+type SparqlRow = Record<string, { value?: string } | undefined> | null | undefined;
+/** Fetches a resource for an activity matcher. */
+type Fetcher = (resourceUri: string) => Promise<unknown>;
+/** What the cache keeps per owner (see ownerSummary). */
+interface OwnerSummary {
+  exists: boolean;
+  actors: Set<string> | null;
+}
+/** A cached answer. */
+interface CacheEntry {
+  value: unknown;
+  owner: string | null;
+  weight: number;
+  expiresAt: number;
+}
+/** What severFollows did. */
+interface SeverResult {
+  removedFollower: boolean;
+  undoneFollow: boolean;
+}
+/** A blocks entry of the owner's Settings, as the Settings actions take it. */
+interface SettingsEntryParams {
+  ownerUri: string;
+  subjectCanonicalId: string;
+  subjectProtocol?: string;
+  subjectActorUri?: string;
+}
+/** What filterRecipients takes. */
+interface FilterRecipientsParams {
+  actorUri?: string;
+  actorUris?: string[];
+  objectUri?: string;
+  recipients: string[];
+}
+/** Something that can call Moleculer actions: a Context or the broker. */
+interface Caller {
+  call: <T = unknown>(action: string, params?: object, opts?: object) => Promise<T>;
+}
+/** The parameters of the actions and of the event. */
+interface BlockEnforcementParams extends SettingsEntryParams, FilterRecipientsParams {
+  actorUri: string;
+  actorUris: string[];
+  fresh?: boolean;
+  activity: ApObject;
+  subject: string;
+  force?: boolean;
+}
+/** The parts of a Moleculer Context the actions, the event handler, the activity handlers and the methods use. */
+interface BlockEnforcementContext extends Caller {
+  params: BlockEnforcementParams;
+  broadcast: (event: string, payload: object) => Promise<unknown>;
+}
+/** The parts of the service the lifecycle handlers, the actions, the handlers and the methods use. */
+interface BlockEnforcementServiceThis {
+  settings: {
+    cacheTtlMs: number;
+    cacheMaxEntries: number;
+    summaryMaxActors: number;
+    filterConcurrency: number;
+    backfillMaxPerOwner: number;
+    resolveTimeoutMs: number;
+    baseUrl: string | null;
+  };
+  broker: Caller & { waitForServices: (names: string[], timeout: number) => Promise<unknown> };
+  logger: {
+    info: (message: string, detail?: unknown) => void;
+    warn: (message: string, detail?: unknown) => void;
+  };
+  blockCache: Map<string, CacheEntry>;
+  blockCacheWeight: number;
+  blockCacheGeneration: number;
+  recentRejects: Map<string, number>;
+  actorResolver: typeof resolveActorUri;
+  followBackfill: Promise<unknown> | null;
+  cacheGet: (key: string) => unknown;
+  cacheSet: (key: string, value: unknown, options?: { owner?: string | null; weight?: number }) => void;
+  dropCachedOwner: (ownerUri: string) => void;
+  invalidateOwner: (ctx: BlockEnforcementContext, ownerUri: unknown) => Promise<void>;
+  listBlockedActors: (ctx: Caller, ownerUri: string, options: { limit: number; offset?: number }) => Promise<string[]>;
+  ownerSummary: (ctx: Caller, ownerUri: string) => Promise<OwnerSummary>;
+  queryBlockedAmong: (ctx: Caller, ownerUri: string, candidates: string[]) => Promise<Set<string>>;
+  blockedAmong: (
+    ctx: Caller,
+    ownerUri: string,
+    candidates: string[] | null | undefined,
+    options?: { fresh?: boolean }
+  ) => Promise<Set<string>>;
+  isBlockedBy: (ctx: Caller, ownerUri: string, actorUri: string, options?: { fresh?: boolean }) => Promise<boolean>;
+  filterBlockingRecipients: (ctx: Caller, params: FilterRecipientsParams) => Promise<{ blocked: string[] }>;
+  authorsOfObject: (ctx: Caller, objectUri: string, ownerUri: string) => Promise<string[]>;
+  fetchedObjectAuthors: (object: ApObject, fetchedUri: string, depth: number) => string[];
+  innerObjectToDereference: (activity: unknown) => string | null;
+  fetchObject: (ctx: Caller, objectUri: string, ownerUri: string) => Promise<unknown>;
+  undoesBlock: (activity: ApObject, fetcher?: Fetcher) => Promise<boolean>;
+  getOwnerActor: (ctx: Caller, ownerUri: string) => Promise<ApObject | null>;
+  postToOutbox: (ctx: Caller, ownerUri: string, outboxUri: unknown, activity: ApObject) => Promise<unknown>;
+  collectionIncludes: (ctx: Caller, ownerUri: string, collectionUri: unknown, itemUri: string) => Promise<boolean>;
+  findPendingFollowId: (ctx: Caller, ownerUri: string, outboxUri: unknown, targetUri: string) => Promise<string | null>;
+  severFollows: (
+    ctx: Caller,
+    ownerUri: string,
+    blockedUri: string,
+    options?: { awaitUndo?: boolean }
+  ) => Promise<SeverResult>;
+  rejectFollowFrom: (ctx: Caller, ownerUri: string, followActivity: ApObject) => Promise<Record<string, unknown>>;
+  followBackfillDone: (ctx: Caller) => Promise<boolean>;
+  clearFollowBackfillMarker: (ctx: Caller) => Promise<void>;
+  runFollowBackfill: (caller: Caller, options?: { force?: boolean }) => Promise<Record<string, unknown>>;
+  isActivityPubSubject: (subjectProtocol: unknown) => boolean;
+  resolveSubject: (subject: unknown) => Promise<ResolvedActor | null>;
+  resolveSubjectActorUri: (
+    ctx: Caller,
+    subjectCanonicalId: string,
+    subjectActorUri: string | undefined
+  ) => Promise<string | null>;
+  resolveForSettings: (ctx: Caller, params: SettingsEntryParams) => Promise<string | null>;
+  findActiveBlockIds: (ctx: Caller, ownerUri: string, actorUri: string) => Promise<string[]>;
+  blockFromSettingsEntry: (ctx: Caller, params: SettingsEntryParams) => Promise<Record<string, unknown>>;
+  unblockFromSettingsEntry: (ctx: Caller, params: SettingsEntryParams) => Promise<Record<string, unknown>>;
+}
 
 const AS_CONTEXT = 'https://www.w3.org/ns/activitystreams';
 const BLOCKED_PREDICATE = 'https://purl.archive.org/socialweb/blocked#blocked';
@@ -65,37 +187,37 @@ const BACKFILL_PAGE_SIZE = 200;
 const DEFAULT_BACKFILL_MAX_PER_OWNER = 10000;
 const BACKFILL_WAIT_FOR_SERVICES_MS = 10 * 60 * 1000;
 
-function positiveInteger(raw, fallback) {
+function positiveInteger(raw: string | undefined, fallback: number) {
   return /^[1-9]\d*$/u.test(String(raw || '')) ? Number(raw) : fallback;
 }
 
 // The pod (dataset) a local actor URI belongs to.
-function datasetOf(actorUri) {
+function datasetOf(actorUri: string) {
   const dataset = getDatasetFromUri(actorUri);
   if (!dataset) throw new Error(`No pod dataset for ${actorUri}`);
   return dataset;
 }
 
-function iriList(uris) {
+function iriList(uris: string[]) {
   return uris.map(uri => `<${sanitizeSparqlUri(uri)}>`).join(' ');
 }
 
-function withTimeout(promise, ms, label) {
-  let timer;
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string) {
+  let timer: NodeJS.Timeout | undefined;
   return Promise.race([
     promise,
-    new Promise((resolve, reject) => {
+    new Promise<never>((resolve, reject) => {
       timer = setTimeout(() => reject(new Error(`${label} timed out`)), ms);
       if (typeof timer.unref === 'function') timer.unref();
     })
   ]).finally(() => clearTimeout(timer));
 }
 
-function rowValues(rows, name) {
-  return (Array.isArray(rows) ? rows : []).map(row => row?.[name]?.value).filter(Boolean);
+function rowValues(rows: unknown, name: string) {
+  return ((Array.isArray(rows) ? rows : []) as SparqlRow[]).map(row => row?.[name]?.value).filter(Boolean) as string[];
 }
 
-module.exports = {
+export const ActivityPubBlockEnforcementService = {
   name: 'activitypub.block-enforcement',
   mixins: [ActivitiesHandlerMixin],
   settings: {
@@ -111,7 +233,7 @@ module.exports = {
     baseUrl: process.env.SEMAPPS_HOME_URL || null
   },
   dependencies: ['activitypub.blocked', 'activitypub.follow', 'activitypub.outbox', 'triplestore'],
-  created() {
+  created(this: BlockEnforcementServiceThis) {
     // One LRU map for every cached answer, capped by weight (an owner's set weighs one per actor):
     //   o:<owner>          { exists, actors: Set | null }   (null: too many blocks to keep, ask per batch)
     //   p:<owner>\n<actor>  boolean                         (owners whose set is not kept)
@@ -124,14 +246,14 @@ module.exports = {
     this.recentRejects = new Map();
     this.actorResolver = resolveActorUri;
   },
-  started() {
+  started(this: BlockEnforcementServiceThis) {
     // Off the startup path: a large Pod cell may take a while, and nothing waits for it.
     // Every node runs it; it is idempotent, and the marker stops it once one run has completed.
     this.followBackfill = isEnabled()
       ? this.broker
           .waitForServices(['auth.account', 'activitypub.collection', 'ldp.resource'], BACKFILL_WAIT_FOR_SERVICES_MS)
           .then(() => this.runFollowBackfill(this.broker))
-          .catch(error => {
+          .catch((error: unknown) => {
             this.logger.warn('[block-enforcement] follow backfill stopped; it runs again at the next startup', {
               error: errorMessage(error)
             });
@@ -146,7 +268,7 @@ module.exports = {
         actorUri: { type: 'string', min: 1 },
         fresh: { type: 'boolean', optional: true }
       },
-      async handler(ctx) {
+      async handler(this: BlockEnforcementServiceThis, ctx: BlockEnforcementContext) {
         const { ownerUri, actorUri, fresh } = ctx.params;
         return this.isBlockedBy(ctx, ownerUri, actorUri, { fresh: fresh === true });
       }
@@ -163,7 +285,7 @@ module.exports = {
         objectUri: { type: 'string', min: 1, optional: true },
         recipients: { type: 'array', items: 'string' }
       },
-      async handler(ctx) {
+      async handler(this: BlockEnforcementServiceThis, ctx: BlockEnforcementContext) {
         return this.filterBlockingRecipients(ctx, ctx.params);
       }
     },
@@ -174,7 +296,7 @@ module.exports = {
         ownerUri: { type: 'string', min: 1 },
         actorUris: { type: 'array', items: 'string' }
       },
-      async handler(ctx) {
+      async handler(this: BlockEnforcementServiceThis, ctx: BlockEnforcementContext) {
         const { ownerUri, actorUris } = ctx.params;
         const blocked = await this.blockedAmong(ctx, ownerUri, actorUris);
         return { blocked: actorUris.filter(uri => blocked.has(uri)) };
@@ -186,14 +308,14 @@ module.exports = {
         ownerUri: { type: 'string', min: 1 },
         activity: 'object'
       },
-      async handler(ctx) {
+      async handler(this: BlockEnforcementServiceThis, ctx: BlockEnforcementContext) {
         return this.rejectFollowFrom(ctx, ctx.params.ownerUri, ctx.params.activity);
       }
     },
     invalidate: {
       visibility: 'public',
       params: { ownerUri: { type: 'string', min: 1 } },
-      async handler(ctx) {
+      async handler(this: BlockEnforcementServiceThis, ctx: BlockEnforcementContext) {
         await this.invalidateOwner(ctx, ctx.params.ownerUri);
       }
     },
@@ -201,7 +323,7 @@ module.exports = {
     resolveSubject: {
       visibility: 'public',
       params: { subject: { type: 'string', min: 1 } },
-      async handler(ctx) {
+      async handler(this: BlockEnforcementServiceThis, ctx: BlockEnforcementContext) {
         const result = await this.resolveSubject(ctx.params.subject);
         return result ? { actorUri: result.actorUri, verified: result.verified === true } : null;
       }
@@ -214,7 +336,7 @@ module.exports = {
         subjectProtocol: { type: 'string', optional: true },
         subjectActorUri: { type: 'string', optional: true }
       },
-      async handler(ctx) {
+      async handler(this: BlockEnforcementServiceThis, ctx: BlockEnforcementContext) {
         return this.blockFromSettingsEntry(ctx, ctx.params);
       }
     },
@@ -226,7 +348,7 @@ module.exports = {
         subjectProtocol: { type: 'string', optional: true },
         subjectActorUri: { type: 'string', optional: true }
       },
-      async handler(ctx) {
+      async handler(this: BlockEnforcementServiceThis, ctx: BlockEnforcementContext) {
         return this.unblockFromSettingsEntry(ctx, ctx.params);
       }
     },
@@ -234,13 +356,13 @@ module.exports = {
     backfillFollows: {
       visibility: 'public',
       params: { force: { type: 'boolean', optional: true } },
-      async handler(ctx) {
+      async handler(this: BlockEnforcementServiceThis, ctx: BlockEnforcementContext) {
         return this.runFollowBackfill(ctx, { force: ctx.params.force === true });
       }
     }
   },
   events: {
-    [INVALIDATE_EVENT](ctx) {
+    [INVALIDATE_EVENT](this: BlockEnforcementServiceThis, ctx: BlockEnforcementContext) {
       const ownerUri = ctx.params && ctx.params.ownerUri;
       if (typeof ownerUri === 'string') this.dropCachedOwner(ownerUri);
     }
@@ -249,10 +371,15 @@ module.exports = {
     // Runs after activitypub.blocked (priority 10) has added the Block to the blocked collection.
     enforceBlock: {
       priority: 20,
-      async match(activity) {
+      async match(activity: ApObject) {
         return { match: hasType(activity, ACTIVITY_TYPES.BLOCK), dereferencedActivity: activity };
       },
-      async onEmit(ctx, activity, emitterUri) {
+      async onEmit(
+        this: BlockEnforcementServiceThis,
+        ctx: BlockEnforcementContext,
+        activity: ApObject,
+        emitterUri: string
+      ) {
         // Never throw: an error here would make the outbox delete the Block it just stored.
         try {
           await this.invalidateOwner(ctx, emitterUri);
@@ -278,10 +405,15 @@ module.exports = {
     // Unblocking only drops the cached answers: nothing that the block removed is restored.
     invalidateOnUndoBlock: {
       priority: 20,
-      async match(activity, fetcher) {
+      async match(this: BlockEnforcementServiceThis, activity: ApObject, fetcher?: Fetcher) {
         return { match: await this.undoesBlock(activity, fetcher), dereferencedActivity: activity };
       },
-      async onEmit(ctx, activity, emitterUri) {
+      async onEmit(
+        this: BlockEnforcementServiceThis,
+        ctx: BlockEnforcementContext,
+        activity: ApObject,
+        emitterUri: string
+      ) {
         try {
           await this.invalidateOwner(ctx, emitterUri);
         } catch (error) {
@@ -295,7 +427,7 @@ module.exports = {
   },
   methods: {
     // ------------------------------------------------------------------------------------------------ cache
-    cacheGet(key) {
+    cacheGet(this: BlockEnforcementServiceThis, key: string) {
       const entry = this.blockCache.get(key);
       if (!entry) return undefined;
       this.blockCache.delete(key);
@@ -307,7 +439,12 @@ module.exports = {
       this.blockCache.set(key, entry);
       return entry.value;
     },
-    cacheSet(key, value, { owner = null, weight = 1 } = {}) {
+    cacheSet(
+      this: BlockEnforcementServiceThis,
+      key: string,
+      value: unknown,
+      { owner = null, weight = 1 }: { owner?: string | null; weight?: number } = {}
+    ) {
       const previous = this.blockCache.get(key);
       if (previous) {
         this.blockCache.delete(key);
@@ -319,12 +456,12 @@ module.exports = {
       this.blockCache.set(key, { value, owner, weight, expiresAt: Date.now() + this.settings.cacheTtlMs });
       this.blockCacheWeight += weight;
       while (this.blockCacheWeight > max && this.blockCache.size > 0) {
-        const [oldestKey, oldest] = this.blockCache.entries().next().value;
+        const [oldestKey, oldest] = this.blockCache.entries().next().value!;
         this.blockCache.delete(oldestKey);
         this.blockCacheWeight -= oldest.weight;
       }
     },
-    dropCachedOwner(ownerUri) {
+    dropCachedOwner(this: BlockEnforcementServiceThis, ownerUri: string) {
       this.blockCacheGeneration += 1;
       for (const [key, entry] of this.blockCache) {
         if (entry.owner === ownerUri) {
@@ -333,7 +470,7 @@ module.exports = {
         }
       }
     },
-    async invalidateOwner(ctx, ownerUri) {
+    async invalidateOwner(this: BlockEnforcementServiceThis, ctx: BlockEnforcementContext, ownerUri: unknown) {
       if (typeof ownerUri !== 'string') return;
       this.dropCachedOwner(ownerUri);
       // Every node keeps its own cache.
@@ -342,7 +479,7 @@ module.exports = {
 
     // ------------------------------------------------------------------------------------------- the check
     /** Actors in the owner's blocked collection, as stored (paged for the backfill). */
-    async listBlockedActors(ctx, ownerUri, { limit, offset = 0 }) {
+    async listBlockedActors(ctx: Caller, ownerUri: string, { limit, offset = 0 }: { limit: number; offset?: number }) {
       const rows = await ctx.call('triplestore.query', {
         query: sanitizeSparqlQuery`
           PREFIX as: <https://www.w3.org/ns/activitystreams#>
@@ -369,12 +506,12 @@ module.exports = {
      * that is no Pod costs one lookup per TTL), and the set of blocked actors (stored and normalised forms),
      * or null when there are too many to keep.
      */
-    async ownerSummary(ctx, ownerUri) {
+    async ownerSummary(this: BlockEnforcementServiceThis, ctx: Caller, ownerUri: string) {
       const key = `o:${ownerUri}`;
       const cached = this.cacheGet(key);
-      if (cached) return cached;
+      if (cached) return cached as OwnerSummary;
       const generation = this.blockCacheGeneration;
-      let summary = { exists: false, actors: new Set() };
+      let summary: OwnerSummary = { exists: false, actors: new Set() };
       if (isHttpUri(ownerUri)) {
         const account = await ctx.call('auth.account.findByWebId', { webId: ownerUri }, SYSTEM);
         if (account) {
@@ -383,7 +520,7 @@ module.exports = {
           if (stored.length > max) {
             summary = { exists: true, actors: null };
           } else {
-            const actors = new Set();
+            const actors = new Set<string>();
             for (const uri of stored) for (const variant of uriVariants(uri)) actors.add(variant);
             summary = { exists: true, actors };
           }
@@ -395,8 +532,8 @@ module.exports = {
       return summary;
     },
     /** Which of candidates are in the owner's blocked collection: one query per batch, no cache. */
-    async queryBlockedAmong(ctx, ownerUri, candidates) {
-      const blocked = new Set();
+    async queryBlockedAmong(ctx: Caller, ownerUri: string, candidates: string[]) {
+      const blocked = new Set<string>();
       for (let start = 0; start < candidates.length; start += QUERY_BATCH_SIZE) {
         const batch = candidates.slice(start, start + QUERY_BATCH_SIZE);
         const variants = [...new Set(batch.flatMap(uriVariants))];
@@ -429,20 +566,26 @@ module.exports = {
      * The subset of candidates the local actor ownerUri blocked (compared as stored and normalised).
      * Throws when the check cannot run (callers fail open).
      */
-    async blockedAmong(ctx, ownerUri, candidates, { fresh = false } = {}) {
+    async blockedAmong(
+      this: BlockEnforcementServiceThis,
+      ctx: Caller,
+      ownerUri: string,
+      candidates: string[] | null | undefined,
+      { fresh = false }: { fresh?: boolean } = {}
+    ) {
       const valid = [...new Set((candidates || []).filter(uri => isHttpUri(uri) && !sameUri(uri, ownerUri)))];
-      if (valid.length === 0 || !isHttpUri(ownerUri)) return new Set();
+      if (valid.length === 0 || !isHttpUri(ownerUri)) return new Set<string>();
       if (fresh) return this.queryBlockedAmong(ctx, ownerUri, valid);
 
       const summary = await this.ownerSummary(ctx, ownerUri);
-      if (!summary.exists) return new Set();
+      if (!summary.exists) return new Set<string>();
       if (summary.actors) {
-        return new Set(valid.filter(uri => uriVariants(uri).some(variant => summary.actors.has(variant))));
+        return new Set(valid.filter(uri => uriVariants(uri).some(variant => summary.actors!.has(variant))));
       }
 
       // Too many blocks to keep: per (owner, actor) answers, the misses in batches.
-      const blocked = new Set();
-      const misses = [];
+      const blocked = new Set<string>();
+      const misses: string[] = [];
       for (const uri of valid) {
         const cached = this.cacheGet(`p:${ownerUri}\n${uri}`);
         if (cached === undefined) misses.push(uri);
@@ -464,16 +607,26 @@ module.exports = {
      * Is actorUri in the blocked collection of the local actor ownerUri? Throws when the check cannot run
      * (the caller decides to fail open).
      */
-    async isBlockedBy(ctx, ownerUri, actorUri, { fresh = false } = {}) {
+    async isBlockedBy(
+      this: BlockEnforcementServiceThis,
+      ctx: Caller,
+      ownerUri: string,
+      actorUri: string,
+      { fresh = false }: { fresh?: boolean } = {}
+    ) {
       if (!isHttpUri(ownerUri) || !isHttpUri(actorUri) || sameUri(ownerUri, actorUri)) return false;
       return (await this.blockedAmong(ctx, ownerUri, [actorUri], { fresh })).size > 0;
     },
-    async filterBlockingRecipients(ctx, { actorUri, actorUris, objectUri, recipients }) {
+    async filterBlockingRecipients(
+      this: BlockEnforcementServiceThis,
+      ctx: Caller,
+      { actorUri, actorUris, objectUri, recipients }: FilterRecipientsParams
+    ) {
       const actors = [...new Set([actorUri, ...(actorUris || [])].filter(isHttpUri))];
       const owners = [...new Set(recipients || [])];
-      let objectAuthors = null;
-      const authorsOfObject = ownerUri => {
-        if (!objectAuthors) objectAuthors = this.authorsOfObject(ctx, objectUri, ownerUri);
+      let objectAuthors: Promise<string[]> | null = null;
+      const authorsOfObject = (ownerUri: string) => {
+        if (!objectAuthors) objectAuthors = this.authorsOfObject(ctx, objectUri!, ownerUri);
         return objectAuthors;
       };
       const flags = await boundedMap(owners, this.settings.filterConcurrency, async ownerUri => {
@@ -512,12 +665,12 @@ module.exports = {
      * a Note attributed to a blocked actor. Fail open: no author is known when a fetch fails, and a partial
      * answer (the inner fetch failed) is not cached.
      */
-    async authorsOfObject(ctx, objectUri, ownerUri) {
+    async authorsOfObject(this: BlockEnforcementServiceThis, ctx: Caller, objectUri: string, ownerUri: string) {
       const key = `a:${objectUri}`;
       const cached = this.cacheGet(key);
-      if (cached) return cached;
+      if (cached) return cached as string[];
       const deadline = Date.now() + OBJECT_FETCH_TIMEOUT_MS;
-      let authors = [];
+      let authors: string[] = [];
       try {
         const object = await withTimeout(
           this.fetchObject(ctx, objectUri, ownerUri),
@@ -561,16 +714,16 @@ module.exports = {
       return authors;
     },
     /** authorsOfObject (lib) for a fetched object, whose id may be missing: it is then the id it was fetched at. */
-    fetchedObjectAuthors(object, fetchedUri, depth) {
+    fetchedObjectAuthors(object: ApObject, fetchedUri: string, depth: number) {
       const authors = authorsCarriedBy(object, depth);
       if (!idOf(object) && typesOf(object).some(type => ACTOR_TYPES.has(type))) authors.push(fetchedUri);
       return authors;
     },
     /** The id of the object a fetched Create / Update names by reference only (lib innerObjectToDereference). */
-    innerObjectToDereference(activity) {
+    innerObjectToDereference(activity: unknown) {
       return innerObjectToDereference(activity);
     },
-    async fetchObject(ctx, objectUri, ownerUri) {
+    async fetchObject(this: BlockEnforcementServiceThis, ctx: Caller, objectUri: string, ownerUri: string) {
       if (this.settings.baseUrl && sameOrigin(objectUri, this.settings.baseUrl)) {
         return ctx.call(
           'ldp.resource.get',
@@ -586,14 +739,14 @@ module.exports = {
       );
     },
     /** An Undo of a Block: an embedded Block, or an id that resolves to one (or that cannot be resolved). */
-    async undoesBlock(activity, fetcher) {
+    async undoesBlock(activity: ApObject, fetcher?: Fetcher) {
       if (!hasType(activity, ACTIVITY_TYPES.UNDO)) return false;
       const object = activity && activity.object;
       if (object && typeof object === 'object' && !Array.isArray(object)) {
         return hasType(object, ACTIVITY_TYPES.BLOCK);
       }
       if (typeof object !== 'string') return false;
-      let resolved = null;
+      let resolved: unknown = null;
       if (typeof fetcher === 'function') {
         try {
           resolved = await fetcher(object);
@@ -607,21 +760,21 @@ module.exports = {
     },
 
     // --------------------------------------------------------------------------------------------- follows
-    async getOwnerActor(ctx, ownerUri) {
-      return ctx.call(
+    async getOwnerActor(ctx: Caller, ownerUri: string) {
+      return ctx.call<ApObject | null>(
         'activitypub.actor.get',
         { actorUri: ownerUri, webId: ownerUri },
         { meta: { dataset: datasetOf(ownerUri), webId: ownerUri } }
       );
     },
-    async postToOutbox(ctx, ownerUri, outboxUri, activity) {
+    async postToOutbox(ctx: Caller, ownerUri: string, outboxUri: unknown, activity: ApObject) {
       return ctx.call(
         'activitypub.outbox.post',
         { collectionUri: outboxUri, '@context': AS_CONTEXT, actor: ownerUri, ...activity },
         { meta: { webId: ownerUri, dataset: datasetOf(ownerUri) } }
       );
     },
-    async collectionIncludes(ctx, ownerUri, collectionUri, itemUri) {
+    async collectionIncludes(ctx: Caller, ownerUri: string, collectionUri: unknown, itemUri: string) {
       if (!collectionUri) return false;
       return Boolean(
         await ctx.call(
@@ -632,9 +785,9 @@ module.exports = {
       );
     },
     /** The latest Follow of targetUri in the outbox that has not been undone, if any. */
-    async findPendingFollowId(ctx, ownerUri, outboxUri, targetUri) {
+    async findPendingFollowId(ctx: Caller, ownerUri: string, outboxUri: unknown, targetUri: string) {
       if (!outboxUri) return null;
-      const rows = await ctx.call('triplestore.query', {
+      const rows = await ctx.call<SparqlRow[]>('triplestore.query', {
         query: sanitizeSparqlQuery`
           PREFIX as: <https://www.w3.org/ns/activitystreams#>
           SELECT ?follow
@@ -662,7 +815,13 @@ module.exports = {
      * Block both directions: the blocked actor stops following the owner, the owner stops following them.
      * Idempotent. With awaitUndo false the Undo(Follow) is sent without waiting (see enforceBlock).
      */
-    async severFollows(ctx, ownerUri, blockedUri, { awaitUndo = true } = {}) {
+    async severFollows(
+      this: BlockEnforcementServiceThis,
+      ctx: Caller,
+      ownerUri: string,
+      blockedUri: string,
+      { awaitUndo = true }: { awaitUndo?: boolean } = {}
+    ) {
       const owner = await this.getOwnerActor(ctx, ownerUri);
       if (!owner || typeof owner !== 'object') return { removedFollower: false, undoneFollow: false };
 
@@ -694,7 +853,7 @@ module.exports = {
       if (awaitUndo) {
         await undo;
       } else {
-        undo.catch(error => {
+        undo.catch((error: unknown) => {
           this.logger.warn('[block-enforcement] could not undo the follow of a blocked actor', {
             ownerUri,
             blockedUri,
@@ -704,7 +863,7 @@ module.exports = {
       }
       return { removedFollower, undoneFollow: true };
     },
-    async rejectFollowFrom(ctx, ownerUri, followActivity) {
+    async rejectFollowFrom(this: BlockEnforcementServiceThis, ctx: Caller, ownerUri: string, followActivity: ApObject) {
       if (!isEnabled() || !hasType(followActivity, ACTIVITY_TYPES.FOLLOW)) return { rejected: false };
       const followerUri = idOf(followActivity.actor);
       if (!isHttpUri(followerUri) || sameUri(followerUri, ownerUri)) return { rejected: false };
@@ -718,7 +877,7 @@ module.exports = {
       this.recentRejects.delete(key);
       this.recentRejects.set(key, now + REJECT_DEDUPE_TTL_MS);
       while (this.recentRejects.size > REJECT_DEDUPE_MAX) {
-        this.recentRejects.delete(this.recentRejects.keys().next().value);
+        this.recentRejects.delete(this.recentRejects.keys().next().value!);
       }
 
       try {
@@ -743,7 +902,7 @@ module.exports = {
     },
 
     // ---------------------------------------------------------------------------------------- the backfill
-    async followBackfillDone(ctx) {
+    async followBackfillDone(ctx: Caller) {
       const rows = await ctx.call('triplestore.query', {
         query: `
           SELECT ?completed
@@ -759,7 +918,7 @@ module.exports = {
       });
       return Array.isArray(rows) && rows.length > 0;
     },
-    async clearFollowBackfillMarker(ctx) {
+    async clearFollowBackfillMarker(this: BlockEnforcementServiceThis, ctx: Caller) {
       try {
         await ctx.call('triplestore.update', {
           query: `DELETE WHERE { <${FOLLOW_BACKFILL_MARKER}> <${COMPLETED_PREDICATE}> ?completed . }`,
@@ -777,17 +936,21 @@ module.exports = {
      * ran, or while it was off). Paged, sequential, idempotent; the marker is set once a run completes with
      * no failure, and cleared by a Block made while enforcement is off. `caller` is the broker at startup.
      */
-    async runFollowBackfill(caller, { force = false } = {}) {
+    async runFollowBackfill(
+      this: BlockEnforcementServiceThis,
+      caller: Caller,
+      { force = false }: { force?: boolean } = {}
+    ) {
       if (!isEnabled()) return { skipped: 'disabled' };
       if (!force && (await this.followBackfillDone(caller))) return { skipped: 'done' };
-      const accounts = await caller.call('auth.account.find', {}, SYSTEM);
+      const accounts = await caller.call<ApObject[]>('auth.account.find', {}, SYSTEM);
       const pageSize = BACKFILL_PAGE_SIZE;
       const maxPerOwner = this.settings.backfillMaxPerOwner;
       let failures = 0;
       let owners = 0;
       let severed = 0;
       for (const account of Array.isArray(accounts) ? accounts : []) {
-        const ownerUri = account?.webId;
+        const ownerUri = account?.webId as string;
         if (!isHttpUri(ownerUri) || account.deletedAt) continue;
         if (!isEnabled()) return { skipped: 'disabled', owners, severed, failures };
         owners += 1;
@@ -842,14 +1005,14 @@ module.exports = {
     },
 
     // ------------------------------------------------------------------------------------------- Settings
-    isActivityPubSubject(subjectProtocol) {
+    isActivityPubSubject(subjectProtocol: unknown) {
       return AP_SUBJECT_PROTOCOLS.has(
         String(subjectProtocol || '')
           .trim()
           .toLowerCase()
       );
     },
-    async resolveSubject(subject) {
+    async resolveSubject(this: BlockEnforcementServiceThis, subject: unknown) {
       return this.actorResolver(subject, {
         localOrigin: this.settings.baseUrl || undefined,
         timeoutMs: this.settings.resolveTimeoutMs
@@ -859,19 +1022,24 @@ module.exports = {
      * The actor URI of a dashboard entry: the one resolved when it was made (subjectActorUri), or the
      * subject resolved now (a handle through WebFinger, a URI through the actor's own document).
      */
-    async resolveSubjectActorUri(ctx, subjectCanonicalId, subjectActorUri) {
+    async resolveSubjectActorUri(
+      this: BlockEnforcementServiceThis,
+      ctx: Caller,
+      subjectCanonicalId: string,
+      subjectActorUri: string | undefined
+    ) {
       if (isHttpUri(subjectActorUri)) return subjectActorUri;
       const result = await this.resolveSubject(subjectCanonicalId);
       if (!result || !isHttpUri(result.actorUri)) return null;
       if (!result.verified) {
         this.logger.warn('[block-enforcement] could not read the actor of a blocks entry, using the URI as typed', {
           subject: result.actorUri,
-          error: errorMessage(result.error)
+          error: errorMessage((result as { error?: unknown }).error)
         });
       }
       return result.actorUri;
     },
-    async resolveForSettings(ctx, params) {
+    async resolveForSettings(this: BlockEnforcementServiceThis, ctx: Caller, params: SettingsEntryParams) {
       try {
         return await this.resolveSubjectActorUri(ctx, params.subjectCanonicalId, params.subjectActorUri);
       } catch (error) {
@@ -883,7 +1051,7 @@ module.exports = {
       }
     },
     /** Ids of the owner's Block activities against actorUri that are in the blocked collection now. */
-    async findActiveBlockIds(ctx, ownerUri, actorUri) {
+    async findActiveBlockIds(ctx: Caller, ownerUri: string, actorUri: string) {
       const rows = await ctx.call('triplestore.query', {
         query: sanitizeSparqlQuery`
           PREFIX as: <https://www.w3.org/ns/activitystreams#>
@@ -902,7 +1070,7 @@ module.exports = {
       });
       return rowValues(rows, 'block');
     },
-    async blockFromSettingsEntry(ctx, params) {
+    async blockFromSettingsEntry(this: BlockEnforcementServiceThis, ctx: Caller, params: SettingsEntryParams) {
       const { ownerUri, subjectProtocol } = params;
       if (!isEnabled()) return { sent: false, reason: 'disabled' };
       if (!this.isActivityPubSubject(subjectProtocol)) return { sent: false, reason: 'not-activitypub' };
@@ -922,7 +1090,7 @@ module.exports = {
       });
       return { sent: true, actorUri };
     },
-    async unblockFromSettingsEntry(ctx, params) {
+    async unblockFromSettingsEntry(this: BlockEnforcementServiceThis, ctx: Caller, params: SettingsEntryParams) {
       const { ownerUri, subjectProtocol } = params;
       if (!isEnabled()) return { sent: 0, reason: 'disabled' };
       if (!this.isActivityPubSubject(subjectProtocol)) return { sent: 0, reason: 'not-activitypub' };
@@ -945,3 +1113,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default ActivityPubBlockEnforcementService;

@@ -14,7 +14,7 @@ jest.mock('@semapps/ldp', () => ({
 }));
 
 const { ContactRequestService: contactRequests } = require('../services/contacts/request.mts');
-const quoteAuthorization = require('../services/quote-authorization.service');
+const { QuoteAuthorizationService: quoteAuthorization } = require('../services/quote-authorization.service.mts');
 const {
   QuoteAuthorizationStampsService: quoteAuthorizationStamps
 } = require('../services/quote-authorization-stamps.service.mts');

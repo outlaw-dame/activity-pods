@@ -3,7 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 const { getDatasetFromUri } = require('@semapps/ldp');
-const schema = require('../services/activitypub-follower-domain-index.service');
+const { ActivityPubFollowerDomainIndexService: schema } = require('../services/activitypub-follower-domain-index.service.mts');
 
 function createService(overrides = {}) {
   return {
@@ -19,7 +19,7 @@ function createService(overrides = {}) {
 
 describe('follower domain projection scalability', () => {
   test('followers-sync partial endpoint delegates to domain projection instead of scanning all followers', () => {
-    const source = fs.readFileSync(path.join(__dirname, '../services/internal-followers-sync-api.service.js'), 'utf8');
+    const source = fs.readFileSync(path.join(__dirname, '../services/internal-followers-sync-api.service.mts'), 'utf8');
     const section = source.slice(source.indexOf('getPartialCollection:'), source.indexOf('getLocalFollowersOfRemote:'));
 
     expect(source).toContain("'activitypub.follower-domain-index'");

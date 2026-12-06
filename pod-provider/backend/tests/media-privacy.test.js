@@ -1095,7 +1095,7 @@ describe('MediaFileAccessMiddleware', () => {
 });
 
 describe('media pipeline asset callback', () => {
-  const service = require('../services/internal-media-pipeline-api.service');
+  const { InternalMediaPipelineApiService: service } = require('../services/internal-media-pipeline-api.service.mts');
   const methods = Object.fromEntries(Object.entries(service.methods).map(([name, fn]) => [name, fn]));
   Object.keys(methods).forEach(name => {
     methods[name] = service.methods[name].bind(methods);

@@ -51,3 +51,16 @@ A separately administered acquisition service must authenticate the
 source mount/volume identity, bind the manifest digest to a signed
 independent acquisition statement and current observation authorization,
 and prove immutable custody. No production activation or archive writes.
+
+## Readback hardening
+
+Readback additionally checks that the copied generation equals the scoped
+service/generation, both intent slots agree, both configuration copies
+agree, and registration binds the exact configuration/layout hashes;
+local event and seal digests must link back to registration. It checks
+the layout file inventory, rechecks readback metadata and elapsed budget,
+and rejects a rehashed manifest with a contradictory generation. These
+cross-record checks supplement the trusted manifest digest, not replace
+historical issuer signature validation or independently authenticated
+source identity. A privileged party could fabricate a self-consistent
+bundle; the next signed acquisition boundary must address this trust.

@@ -298,6 +298,34 @@ async function proveAuthorizedCapture(intent,fields){
       '/opt/paper/hosted-native-snapshot-verify.sh',snapshot,result.manifestSha256),
       'PAPER_SCOPED_SNAPSHOT_VERIFIED '+result.manifestSha256);
     assert.throws(()=>run(true));
+    const capture=JSON.stringify(result.captureAttestation);
+    put(input,'capture.json',capture);
+    const readback=(fixture=true,extra=[],readOnly=true)=>docker(...sandbox,...extra,...mount(dest,'/snapshot',readOnly),
+      ...mount(input,'/input'),...mount(keys,'/keys'),
+      ...(fixture?['--entrypoint','/usr/bin/env',image,'-i','NODE_ENV=production','LD_LIBRARY_PATH=/opt/paper/node-lib',
+        '/usr/local/bin/node','--input-type=module','-e',
+        'import mode from '+JSON.stringify(modePath)+';mode._resetForTests({trustedKeys:[process.argv[1]]});process.execArgv=[];'+
+        'const {executeAuthorizedReadback}=await import('+JSON.stringify(runtime)+');console.log(JSON.stringify(executeAuthorizedReadback()));',trust]:[image,'readback']));
+    assert.throws(()=>readback(false));
+    assert.throws(()=>readback(true,source));
+    assert.throws(()=>readback(true,[],false));
+    const forged=JSON.parse(capture);forged.capture[9]='0'.repeat(64);
+    put(input,'capture.json',JSON.stringify(forged));assert.throws(()=>readback());put(input,'capture.json',capture);
+    const component=snapshot+'/databases/'+dataset+'/Data-0001/SPO.dat';
+    change(dest,'cp "/private/$1" /private/backup; printf x >> "/private/$1"',component);
+    assert.throws(()=>readback());
+    change(dest,'cat /private/backup > "/private/$1"; rm /private/backup',component);
+    const signed=JSON.parse(readback());
+    const statement=signed.statement,expected=[1,'paper.dataset.snapshot-acquisition.v1',sha(grantText),sha(observationText),
+      snapshot,observation.challenge,identities[0],identities[1],keyPin(acquirer.publicKey),result.manifestSha256,intent[4]];
+    assert.deepEqual(statement.acquisition.slice(0,11),expected);
+    assert.equal(statement.acquisition[11],result.captureAttestation.capture[11]);
+    assert(statement.acquisition[12]>=statement.acquisition[11]&&statement.acquisition[12]<grant.expiresAt*1000);
+    assert(crypto.verify(null,Buffer.concat([Buffer.from('paper:dataset-snapshot-acquisition:v1\0'),
+      Buffer.from(JSON.stringify(statement.acquisition))]),acquirer.publicKey,Buffer.from(statement.signature,'base64url')));
+    assert.equal(signed.independentCustodyCertified,false);
+    assert.equal(signed.canonicalCompletionAuthorized,false);
+    console.log('SIGNED_NATIVE_READBACK actualJena=true actualExpiredTicket=true sourceMountDenied=true writableDestinationDenied=true tamperedCaptureDenied=true tamperedSnapshotDenied=true exactAcquisitionSignature=true independentCustody=false');
     console.log('AUTHORIZED_NATIVE_SNAPSHOT actualJena=true actualExpiredTicket=true defaultTrustRefused=true wrongMountRefused=true wrongKeyRefused=true overlappingPrivateMountsRefused=true writableSourceRefused=true noPreAdmissionSideEffects=true signedGrantBeforeCopy=true readbackPassed=true replayRefused=true providerIdentityVerified=false');
   }finally{for(const v of [dest,input,keys])try{docker('volume','rm',v);}catch{/* disposable cleanup */}}
 }

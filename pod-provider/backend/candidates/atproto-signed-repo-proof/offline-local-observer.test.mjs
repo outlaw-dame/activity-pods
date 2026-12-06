@@ -134,8 +134,8 @@ test('signed acquisition binds exact operator grant, manifest and observer evide
   const files=new Map([
     ['configuration/'+ds+'.ttl',Buffer.from('config')],
     ['native-intent/generation',Buffer.from(a.storageServiceId+'\n'+a.storageGenerationId+'\n')],
-    ['native-intent/dataset-'+ds,Buffer.from('intent')],
-    ['native-intent/reservation-'+r,Buffer.from('intent')],
+    ['native-intent/dataset-'+ds,intent],
+    ['native-intent/reservation-'+r,intent],
     ['native-intent/configuration-'+r,Buffer.from('config')],
     ['native-intent/layout-'+r,Buffer.from('layout')],
     ['native-intent/registered-'+r,registration],['native-intent/event-'+r,event],['native-intent/sealed-'+r,seal],

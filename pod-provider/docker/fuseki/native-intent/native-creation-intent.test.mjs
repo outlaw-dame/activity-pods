@@ -162,25 +162,35 @@ test('storage wire refuses malformed or alternate canonical payloads even if sig
   denied(await runWire(root,{...w,body:w.body+'changed'}));
   assert.deepEqual(files(root),['generation']);
 });
-const image='semapps/jena-fuseki-webacl@sha256:e6098e796b8594353bd157ec9017976d65538e542884d3287390197208076561';
-test('pinned image runtime supports exact native claim and mounted intent journal',
-  {skip:process.env.PAPER_NATIVE_INTENT_IMAGE===undefined},async()=>{
-  assert.equal(process.env.PAPER_NATIVE_INTENT_IMAGE,image);
-  const root=journal(),w=wire(ticket());
-  // Actual image JVM, no network or Jena listener, disposable mount only.
-  const base=['run','--rm','--network','none','--read-only','--cap-drop','ALL',
+const legacyImage='semapps/jena-fuseki-webacl@sha256:e6098e796b8594353bd157ec9017976d65538e542884d3287390197208076561';
+const candidateImage='paper-fuseki-hosted:ci';
+const selectedImage=process.env.PAPER_NATIVE_INTENT_IMAGE;
+function imageArgs(image,root,w){
+  return ['run','--rm','--network','none','--read-only','--cap-drop','ALL',
     '--security-opt','no-new-privileges','--user',process.getuid()+':'+process.getgid(),
     '--mount','type=bind,src='+classes+',dst=/proof/classes,readonly',
     '--mount','type=bind,src='+root+',dst=/proof/journal',
-    '--tmpfs','/tmp:rw,nosuid,nodev,noexec,size=16m','--entrypoint','java',image];
-  const result=await runProcess('docker',[...base,'-XX:-UsePerfData','-cp','/proof/classes',
-    'org.activitypods.paper.storage.NativeCreationIntentProof',...wireArgs('/proof/journal',w)],30000);
+    '--tmpfs','/tmp:rw,nosuid,nodev,noexec,size=16m','--entrypoint','java',image,
+    '-XX:-UsePerfData','-cp','/proof/classes','org.activitypods.paper.storage.NativeCreationIntentProof',
+    ...wireArgs('/proof/journal',w)];
+}
+test('legacy pinned image is incompatible and creates no intent',
+  {skip:selectedImage!==legacyImage},async()=>{
+  const root=journal(),w=wire(ticket());
+  const result=await runProcess('docker',imageArgs(legacyImage,root,w),30000);
+  assert.notEqual(result.code,0);
+  assert.match(result.err,/UnsupportedClassVersionError/u);
+  assert.deepEqual(files(root),['generation']);
+});
+test('candidate image runtime supports exact native claim and mounted intent journal',
+  {skip:selectedImage!==candidateImage},async()=>{
+  const root=journal(),w=wire(ticket());
+  const result=await runProcess('docker',imageArgs(candidateImage,root,w),30000);
   assert.equal(result.code,0,result.err);
   assert.equal(result.out,w.ticketSha256+' '+w.assemblerSha256);
-  const replay=await runProcess('docker',[...base,'-XX:-UsePerfData','-cp','/proof/classes',
-    'org.activitypods.paper.storage.NativeCreationIntentProof',...wireArgs('/proof/journal',w)],30000);
-  denied(replay);
+  denied(await runProcess('docker',imageArgs(candidateImage,root,w),30000));
   assert.equal(files(root).length,3);
 });
+if(selectedImage!==undefined&&![legacyImage,candidateImage].includes(selectedImage))throw Error('Unexpected disposable proof image');
 
 test.after(()=>fs.rmSync(tmp,{recursive:true,force:true}));

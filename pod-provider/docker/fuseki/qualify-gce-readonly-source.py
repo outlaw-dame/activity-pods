@@ -113,7 +113,7 @@ def local_source(p):
     require(command(["blockdev", "--getro", str(actual)]).strip() == b"1")
     require(os.stat(mount).st_dev == info.st_rdev)
     mm = f"{os.major(info.st_rdev)}:{os.minor(info.st_rdev)}"
-    records = json.loads(command(["findmnt", "--json", "--mountpoint", mount, "-o",
+    records = json.loads(command(["findmnt", "--json", "--submounts", "--mountpoint", mount, "-o",
                                   "TARGET,SOURCE,FSTYPE,OPTIONS,MAJ:MIN"]))["filesystems"]
     require(len(records) == 1)
     validate_mount(records[0], mount, mm)

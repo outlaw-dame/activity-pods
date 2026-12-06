@@ -61,9 +61,9 @@ const baseEnv={PAPER_FUSEKI_MODE:'hosted-rehearsal',PAPER_FUSEKI_GENERATION_ID:g
     PAPER_NATIVE_STORAGE_SERVICE_ID:service,PAPER_NATIVE_PROVIDER_ORIGIN:providerOrigin,
     PAPER_NATIVE_ISSUER_SPKI_B64:spki.toString('base64'),PAPER_NATIVE_ISSUER_SHA256:sha(spki),
     PAPER_NATIVE_TEMPLATE_B64:Buffer.from(template).toString('base64'),PAPER_NATIVE_TEMPLATE_SHA256:sha(template)}:{})};
-function start(overrides={},selectedImage=image){
+function start(overrides={},selectedImage=image,containerName=name){
   const env={...baseEnv,...overrides};
-  docker('run','-d','--name',name,'--network','bridge','-p','127.0.0.1::3443',
+  docker('run','-d','--name',containerName,'--network','bridge','-p','127.0.0.1::3443',
     '--mount','type=volume,src='+volume+',dst=/fuseki,volume-nocopy',
     '--tmpfs','/dev/shm:rw,nosuid,nodev,noexec,size=1m,mode=1777',
     '--memory','1536m','--pids-limit','512',
@@ -189,6 +189,27 @@ async function proveRestartRefusal(replacement){
   refusedMissing(registered);
   refusedMissing(slot);
   refusedMissing('/fuseki/native-intent/layout-'+fields[5]);
+  // Both outward records disappear, but the retained layout/staged record
+  // still proves ambiguity; do not start with a silently forgotten dataset.
+  const hiddenReg='/fuseki/native-intent/proof-hidden-registration';
+  const hiddenCfg='/fuseki/native-intent/proof-hidden-config';
+  volumeCommand('mv "$1" "$2"; mv "$3" "$4"',registered,hiddenReg,config,hiddenCfg);
+  try{
+    start({PAPER_FUSEKI_DATA_PASSWORD:replacement});
+    assert.equal(docker('wait',name),'64');remove();
+    volumeCommand('test ! -e "$1" && test ! -e "$2"',registered,config);
+  }finally{remove();volumeCommand('mv "$2" "$1"; mv "$4" "$3"',registered,hiddenReg,config,hiddenCfg);}
+  // An additional hard link to a private journal record violates custody.
+  const alias='/fuseki/native-intent/proof-alias';
+  volumeCommand('ln "$1" "$2"',registered,alias);
+  try{start({PAPER_FUSEKI_DATA_PASSWORD:replacement});assert.equal(docker('wait',name),'64');}
+  finally{remove();volumeCommand('rm "$1"',alias);}
+  volumeCommand('ln "$1" "$2"',slot,alias);
+  try{start({PAPER_FUSEKI_DATA_PASSWORD:replacement});assert.equal(docker('wait',name),'64');}
+  finally{remove();volumeCommand('rm "$1"',alias);}
+  volumeCommand('ln "$1" "$2"',config,alias);
+  try{start({PAPER_FUSEKI_DATA_PASSWORD:replacement});assert.equal(docker('wait',name),'64');}
+  finally{remove();volumeCommand('rm "$1"',alias);}
   // Missing entire config (not a rename into the scanned config directory).
   const hidden='/fuseki/native-intent/proof-hidden-config';
   volumeCommand('mv "$1" "$2"',config,hidden);
@@ -212,6 +233,16 @@ async function proveRestartRefusal(replacement){
     start({PAPER_FUSEKI_DATA_PASSWORD:replacement});
     assert.equal(docker('wait',name),'64');remove();
   }finally{remove();volumeCommand('rm "$1"; mv "$2" "$1"',component,copy);}
+  // In-place truncation retains the inode. Test an initialized B+tree
+  // state file rather than a journal which can legitimately be empty.
+  const state=physical+'/Data-0001/SPO.bpt';
+  const stateBackup='/fuseki/native-intent/proof-state-backup';
+  volumeCommand('cp "$1" "$2"; : > "$1"',state,stateBackup);
+  try{
+    start({PAPER_FUSEKI_DATA_PASSWORD:replacement});
+    assert.equal(docker('wait',name),'64');remove();
+    volumeCommand('test ! -s "$1"',state);
+  }finally{remove();volumeCommand('cat "$2" > "$1"; rm "$2"',state,stateBackup);}
   const next=physical+'/Data-0002';
   volumeCommand('mkdir "$1"',next);
   try{start({PAPER_FUSEKI_DATA_PASSWORD:replacement});assert.equal(docker('wait',name),'64');}
@@ -236,7 +267,7 @@ async function proveRestartRefusal(replacement){
   const url=await ready();
   await verify(url,basic('admin',replacement));
   assert.equal((await req(url,'/$/datasets/'+dataset,{credential:a})).status,200);
-  console.log('NATIVE_RESTART_GUARD realJena=true missingRegistrationDenied=true missingIntentDenied=true missingPhysicalPathsDenied=true copiedConfigDenied=true legacyVolumeRefused=true missingConfigDenied=true missingInternalComponentDenied=true replacedInternalComponentDenied=true unapprovedCompactionDenied=true restoredOriginalState=true nativeCommitProvenance=false productionReleased=false');
+  console.log('NATIVE_RESTART_GUARD realJena=true missingRegistrationDenied=true missingIntentDenied=true missingPhysicalPathsDenied=true copiedConfigDenied=true legacyVolumeRefused=true missingConfigDenied=true missingInternalComponentDenied=true replacedInternalComponentDenied=true unapprovedCompactionDenied=true missingConfigAndRegistrationDenied=true journalAliasesDenied=true truncatedIndexStateDenied=true concurrentVolumeLauncherDenied=true restoredOriginalState=true nativeCommitProvenance=false productionReleased=false');
   remove();
 }
 const marker='<urn:paper:isolated:'+crypto.randomUUID()+'> <urn:paper:proof> true';
@@ -337,6 +368,12 @@ try{
   denied(await query(url,d,'system'));
   await verify(url,basic('admin',replacement));
   if(native){
+    const rival=name+'-rival';
+    try{
+      start({PAPER_FUSEKI_DATA_PASSWORD:replacement},image,rival);
+      assert.equal(docker('wait',rival),'64','Concurrent native launcher must refuse mounted volume');
+      await verify(url,basic('admin',replacement));
+    }finally{try{docker('rm','-f',rival);}catch{/* cleanup */}}
     const stable=nativeJournal();
     rejected(await postNative(url,nativeTicket));
     assert.deepEqual(nativeJournal(),stable);

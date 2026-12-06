@@ -46,9 +46,11 @@ function nativeWire(ds,{issuedAtMs=Date.now()-1000,nonce,signer=issuer.privateKe
     dataset:ds,ownerWebid:providerOrigin+'/'+ds,reservationId,nonce:nonce??reservationId,
     issuedAtMs,expiresAtMs:issuedAtMs+120000};
   const ticket=signScopedDatasetClaim(claim,signer,providerOrigin,issuedAtMs);
-  return encodeNativeDatasetClaim({ticket,issuerPublicKey:crypto.createPublicKey(signer),
+  const wire=encodeNativeDatasetClaim({ticket,issuerPublicKey:crypto.createPublicKey(signer),
     providerOrigin,issuerKeySha256:sha(crypto.createPublicKey(signer).export({type:'spki',format:'der'})),
     template,templateSha256:sha(template),now:issuedAtMs});
+  return {...wire,ticket,headers:{...wire.headers,'x-paper-storage-service':service,
+    'x-paper-storage-generation':generation}};
 }
 const docker=(...args)=>execFileSync('docker',args,{encoding:'utf8',timeout:30000,stdio:['ignore','pipe','pipe']}).trim();
 const remove=()=>{try{docker('rm','-f',name);}catch{/* disposable cleanup */}};
@@ -120,6 +122,8 @@ async function nativeAcceptance(url,storage,assertClaimCurrent){
     {extraHeaders:{...wire.headers,'x-paper-claim-signature':[wire.headers['x-paper-claim-signature'],wire.headers['x-paper-claim-signature']]}},
     {extraHeaders:{...wire.headers,'content-type':'application/x-www-form-urlencoded'}},
     {extraHeaders:{...wire.headers,'content-encoding':'gzip'}},
+    {extraHeaders:{...wire.headers,'x-paper-storage-service':crypto.randomUUID()}},
+    {extraHeaders:{...wire.headers,'x-paper-storage-generation':crypto.randomUUID()}},
     {body:wire.body+' ',extraHeaders:{...wire.headers,'content-length':String(Buffer.byteLength(wire.body)+1)}}
   ]) rejected(await postNative(url,wire,opts));
   rejected(await postNative(url,nativeWire(freshDataset(),{issuedAtMs:Date.now()-180000})));

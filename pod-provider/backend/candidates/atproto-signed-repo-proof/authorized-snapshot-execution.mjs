@@ -22,6 +22,13 @@ export function localMountIdentity(mount){
   // not necessarily do so. Host migration requires a newly signed grant.
   return sha(JSON.stringify([1,'paper.local-mount-identity.v1',row[2],row[3],s.dev.toString(),s.ino.toString()]));
 }
+function assertReadOnlyMount(dir){
+  const info=fs.readFileSync('/proc/self/mountinfo','utf8').split('\n').filter(Boolean).map(l=>l.split(' '));
+  const rows=info.filter(r=>r[4]===dir);
+  if(rows.length!==1||!rows[0][5].split(',').includes('ro')||info.some(r=>r[4].startsWith(dir+'/')))deny();
+  const identity=fs.statSync(dir,{bigint:true});
+  return identity.dev.toString()+':'+identity.ino.toString();
+}
 function readPrivate(dir,name,max){
   const root=fs.lstatSync(dir);
   if(fs.realpathSync(dir)!==dir||!root.isDirectory()||root.uid!==process.getuid()||(root.mode&0o777)!==0o700)deny();
@@ -44,10 +51,14 @@ export function executeAuthorizedSnapshot(){
   try{
     if(process.env.NODE_ENV!=='production'||process.execArgv.length!==0||
        Object.keys(process.env).some(k=>!['NODE_ENV','PATH','LANG','LC_ALL','TZ'].includes(k)))deny();
+    const inputMount=assertReadOnlyMount('/input'),keyMount=assertReadOnlyMount('/keys');
+    if(inputMount===keyMount)deny();
     const files=inputs.map(([n,max])=>readPrivate('/input',n,max));
     const [base,observation,acquisition,payload,signature,issuerPem,template]=files;
     key=readPrivate('/keys','acquirer.pem',1024);
     const baseText=base.toString('utf8'),observationText=observation.toString('utf8'),acquisitionText=acquisition.toString('utf8');
+    if(!Buffer.from(baseText).equals(base)||!Buffer.from(observationText).equals(observation)||
+       !Buffer.from(acquisitionText).equals(acquisition)||!Buffer.from(template.toString('utf8')).equals(template))deny();
     const b=JSON.parse(Buffer.from(JSON.parse(baseText).payload,'base64url').toString('utf8'));
     const env={NODE_ENV:'production',PAPER_RELEASE_MODE:'hosted-staging-helper',
       RAILWAY_PROJECT_ID:b.railwayProjectId,RAILWAY_ENVIRONMENT_ID:b.railwayEnvironmentId,
@@ -61,6 +72,7 @@ export function executeAuthorizedSnapshot(){
     if(proof.reservationId!==a.reservationId||proof.sha256.toString('hex')!==a.ticketSha256||
        sha(Buffer.from(template.toString('utf8').replaceAll('{dataset}',proof.dataset)))!==a.assemblerSha256)deny();
     const assertCurrent=()=>{
+      if(assertReadOnlyMount('/input')!==inputMount||assertReadOnlyMount('/keys')!==keyMount)deny();
       for(let i=0;i<inputs.length;i++)if(!files[i].equals(readPrivate('/input',...inputs[i])))deny();
       const k=readPrivate('/keys','acquirer.pem',1024);
       try{if(!key.equals(k))deny();}finally{k.fill(0);}

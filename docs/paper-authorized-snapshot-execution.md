@@ -52,3 +52,11 @@ is made. The selected Node base digest is locked; runtime compatibility and
 vulnerability scanning must pass before publication.
 No independent physical commit time, hardware durability, encryption,
 retention, immutable custody, production deployment or signup activation.
+
+Hardening: compare all four mount roots (including the input and key
+mounts), reject ambiguous escaped mount roots and ancestor/descendant
+aliases, and recheck them before dispatch and after return. Also check
+elapsed monotonic time and nonregression of wall clock after the final
+input recheck. Actual fixture exercises input/key and destination/key
+alias refusal. These are local checks, not protection from a privileged
+host or whole-device rollback.

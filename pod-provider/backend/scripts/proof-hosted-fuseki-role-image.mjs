@@ -606,8 +606,27 @@ async function proveMountRefusal(){
   volumeCommand('test ! -e /fuseki/.paper-hosted-rehearsal-generation && test ! -e /fuseki/native-intent; if test -d /fuseki/databases; then rmdir /fuseki/databases; fi; test -z "$(find /fuseki -mindepth 1 -maxdepth 1 -print -quit)"');
   console.log('HOSTED_MOUNT_BOUNDARY freshLockRefused=true nestedMountRefused=true noInitializationSideEffects=true');
 }
+const relocationSource=process.env.PAPER_REATTACH_SOURCE_DIR;
+const relocationReceipt=process.env.PAPER_REATTACH_SOURCE_RECEIPT;
+if(relocationSource!==undefined||relocationReceipt!==undefined){
+  assert(native&&process.env.GITHUB_ACTIONS==='true'&&process.env.RUNNER_ENVIRONMENT==='github-hosted'&&
+    process.env.PAPER_ENCRYPTED_SNAPSHOT_REHEARSAL==='confirmed');
+  assert(relocationSource&&relocationReceipt&&path.isAbsolute(relocationSource)&&path.isAbsolute(relocationReceipt));
+  assert.equal(fs.realpathSync(relocationSource),relocationSource);
+  assert(!fs.existsSync(relocationReceipt));
+}
+let createdRelocationVolume=false;
 try{
-  docker('volume','create',volume);
+  if(relocationSource){
+    // Bind a fresh externally prepared disposable filesystem, preserving
+    // the actual native source inode layout across a block reattachment.
+    assert(!docker('volume','ls','-q').split('\n').includes(volume));
+    docker('volume','create','--driver','local','--opt','type=none','--opt','o=bind','--opt','device='+relocationSource,volume);
+    createdRelocationVolume=true;
+    const v=JSON.parse(docker('volume','inspect',volume))[0];
+    assert.equal(v.Options.device,relocationSource);
+    assert.equal(v.Options.o,'bind');assert.equal(v.Options.type,'none');
+  }else docker('volume','create',volume);
   await proveMountRefusal();
   start();let url=await ready();
   await assert.rejects(req(url,'/$/ping',{tlsOverrides:{ca:undefined}}));
@@ -710,8 +729,21 @@ try{
     start(overrides);
     assert.equal(docker('wait',name),'64');remove();
   }
+  if(relocationSource){
+    const reservation=nativeTicket.ticket.claim.reservationId;
+    const exact=inspectEvent(dataset,reservation);
+    assert(exact.startsWith('PAPER_LOCAL_EVENT '));
+    const layout=Buffer.from(volumeCommand('base64 < "$1" | tr -d "\\n"','/fuseki/native-intent/layout-'+reservation),'base64');
+    const receipt={dataset,reservation,layoutSha256:sha(layout),environment:Object.fromEntries(
+      Object.entries(baseEnv).filter(([k])=>k.startsWith('PAPER_NATIVE_')||k==='PAPER_FUSEKI_GENERATION_ID'))};
+    // These are fixture public keys, template and identifiers, never TLS
+    // or data/provisioning credentials. No artifacts are uploaded.
+    fs.writeFileSync(relocationReceipt,JSON.stringify(receipt)+'\n',{flag:'wx',mode:0o600});
+  }
   if(!native) console.log('HOSTED_FUSEKI_ROLE_IMAGE realJena=true separateAdminData=true ordinaryAdminDenied=true persistentRestart=true credentialRotation=true generationMismatchDenied=true nativeTls=true actualHostedTransport=true hostnameAndPinDenied=true plaintextDenied=true storageNativeCreationProvenance=false productionReleased=false');
 }finally{
-  remove();try{docker('volume','rm',volume);}catch{/* runner cleanup */}
+  remove();
+  if(relocationSource){if(createdRelocationVolume)docker('volume','rm',volume);}
+  else try{docker('volume','rm',volume);}catch{/* runner cleanup */}
   fs.rmSync(tlsDir,{recursive:true,force:true});
 }

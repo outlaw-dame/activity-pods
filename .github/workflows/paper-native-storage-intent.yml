@@ -8,6 +8,8 @@ on:
       - 'pod-provider/docker/fuseki/hosted-native-gate*'
       - 'pod-provider/docker/fuseki/hosted-authorized-snapshot*'
       - 'pod-provider/docker/fuseki/prove-encrypted-snapshot.sh'
+      - 'pod-provider/docker/fuseki/qualify-native-device-reattachment.py'
+      - 'pod-provider/docker/fuseki/prove-native-reattachment.py'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-signed-snapshot-acquisition.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/authorized-snapshot-*.mjs'
       - 'pod-provider/backend/utils/paper-release-mode.js'
@@ -70,7 +72,7 @@ jobs:
 
   java17-runtime:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     env:
       FUSEKI_IMAGE: semapps/jena-fuseki-webacl@sha256:e6098e796b8594353bd157ec9017976d65538e542884d3287390197208076561
       PAPER_NATIVE_INTENT_IMAGE: paper-fuseki-hosted:ci
@@ -120,7 +122,7 @@ jobs:
           fi
           sudo modprobe dm_crypt
           sudo modprobe loop
-      - name: Actual signed native Jena acquisition, encrypted retention and recovery
+      - name: Actual native Jena acquisition, encrypted recovery and device reattachment
         env:
           PAPER_NATIVE_GATE_PROOF: confirmed
           PAPER_AUTHORIZED_SNAPSHOT_PROOF: confirmed

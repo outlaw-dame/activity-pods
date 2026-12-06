@@ -14,6 +14,9 @@ work="$(mktemp -d "$RUNNER_TEMP/paper-encrypted.XXXXXXXX")"
 key=""; wrong=""; loop=""; mapper_owned=false; mapper="paper-ci-${work##*.}"
 backing="$work/fixture.luks"
 mountdir="$work/mount"
+source_backing="$work/source.ext4"
+source_mount="$work/source-mount"
+source_loop=""; relocated_loop=""
 cleanup(){
   local rc=$?
   trap - EXIT
@@ -31,10 +34,24 @@ cleanup(){
       rc=1
     fi
   fi
+  if mountpoint -q "$source_mount"; then
+    sudo umount "$source_mount" || rc=1
+  fi
+  if ! mountpoint -q "$source_mount"; then
+    for device in "$source_loop" "$relocated_loop"; do
+      [[ -n "$device" ]] || continue
+      if [[ "$(sudo losetup -n -O BACK-FILE "$device")" == "$source_backing" ]]; then
+        sudo losetup -d "$device" || rc=1
+      else
+        rc=1
+      fi
+    done
+  fi
   [[ -z "$key" ]] || rm -f -- "$key"
   [[ -z "$wrong" ]] || rm -f -- "$wrong"
   # Never recursively delete a potentially still-mounted filesystem.
-  if ! mountpoint -q "$mountdir" && [[ ! -e "/dev/mapper/$mapper" ]] &&
+  if ! mountpoint -q "$mountdir" && ! mountpoint -q "$source_mount" &&
+     [[ ! -e "/dev/mapper/$mapper" && -z "$(sudo losetup -j "$source_backing")" ]] &&
      [[ -z "$loop" || -z "$(sudo losetup -j "$backing")" ]]; then
     rm -rf -- "$work"
   else
@@ -68,7 +85,20 @@ sudo mkdir -m 700 "$mountdir/evidence"
 [[ "$(df -B1 --output=avail "$mountdir" | tail -1 | tr -d ' ')" -ge 2200000000 ]]
 export PAPER_ENCRYPTED_SNAPSHOT_DIR="$mountdir/evidence"
 export PAPER_ENCRYPTED_SNAPSHOT_RECEIPT="$work/receipt"
+# Use a real block-backed source for the existing full Jena acceptance.
+# Keep the source distinct from the encrypted evidence destination.
+mkdir "$source_mount"
+truncate -s 3G "$source_backing"
+source_loop="$(sudo losetup --find --show "$source_backing")"
+[[ "$source_loop" =~ ^/dev/loop[0-9]+$ && "$source_loop" != "$loop" ]]
+[[ "$(sudo losetup -n -O BACK-FILE "$source_loop")" == "$source_backing" ]]
+sudo mkfs.ext4 -q -m 0 "$source_loop"
+sudo mount -o nodev,nosuid,noexec "$source_loop" "$source_mount"
+sudo mkdir -m 700 "$source_mount/storage"
+export PAPER_REATTACH_SOURCE_DIR="$source_mount/storage"
+export PAPER_REATTACH_SOURCE_RECEIPT="$work/source-receipt.json"
 node pod-provider/backend/scripts/proof-hosted-fuseki-role-image.mjs
+[[ -f "$PAPER_REATTACH_SOURCE_RECEIPT" ]]
 [[ -f "$PAPER_ENCRYPTED_SNAPSHOT_RECEIPT" ]]
 read -r snapshot digest extra < "$PAPER_ENCRYPTED_SNAPSHOT_RECEIPT"
 [[ "$snapshot" =~ ^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$ &&
@@ -91,3 +121,22 @@ output="$(docker run --rm --network none --read-only --cap-drop ALL \
   --entrypoint /bin/sh paper-authorized-snapshot:ci /opt/paper/hosted-native-snapshot-verify.sh "$snapshot" "$digest")"
 [[ "$output" == "PAPER_SCOPED_SNAPSHOT_VERIFIED $digest" ]]
 echo 'ENCRYPTED_NATIVE_SNAPSHOT actualJena=true luks2=true closedMapping=true wrongKeyRefused=true readOnlyBlockDevice=true exactManifestRecovered=true disposableKey=true independentCustody=false powerLossCertified=false'
+# First establish exact unchanged native evidence on the original device
+# with kernel readonly protection, after all writer containers exited.
+sudo umount "$source_mount"
+sudo blockdev --setro "$source_loop"
+[[ "$(sudo blockdev --getro "$source_loop")" == 1 ]]
+sudo mount -o ro,noload,nodev,nosuid,noexec "$source_loop" "$source_mount"
+python3 pod-provider/docker/fuseki/prove-native-reattachment.py before "$PAPER_REATTACH_SOURCE_DIR" "$PAPER_REATTACH_SOURCE_RECEIPT" "$work/source-before.json"
+sudo umount "$source_mount"
+# Allocate a different readonly loop while the original readonly handle
+# still exists. Detach the old one BEFORE mounting the same filesystem.
+relocated_loop="$(sudo losetup --find --show --read-only "$source_backing")"
+[[ "$relocated_loop" =~ ^/dev/loop[0-9]+$ && "$relocated_loop" != "$source_loop" && "$relocated_loop" != "$loop" ]]
+[[ "$(sudo losetup -n -O BACK-FILE "$relocated_loop")" == "$source_backing" &&
+   "$(sudo blockdev --getro "$relocated_loop")" == 1 ]]
+sudo losetup -d "$source_loop"
+source_loop=""
+[[ "$(sudo losetup -j "$source_backing" | wc -l)" == 1 ]]
+sudo mount -o ro,noload,nodev,nosuid,noexec "$relocated_loop" "$source_mount"
+python3 pod-provider/docker/fuseki/prove-native-reattachment.py after "$PAPER_REATTACH_SOURCE_DIR" "$PAPER_REATTACH_SOURCE_RECEIPT" "$work/source-before.json"

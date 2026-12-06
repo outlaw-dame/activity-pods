@@ -6,7 +6,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {fixtureSignedLocalObservation} from './dataset-local-observation-fixture.mjs';
-import {observeHostedLocalEvidence} from './hosted-local-observation.mjs';
+import {observeHostedLocalEvidence,observeHostedSnapshotEvidence} from './hosted-local-observation.mjs';
 const sha=b=>crypto.createHash('sha256').update(b).digest('hex');
 export async function proveHostedLocalObservation({directory,operator,baseText,ticket,ticketSha256,write,permit,revoke}){
   const observer=crypto.generateKeyPairSync('ed25519');
@@ -27,12 +27,40 @@ export async function proveHostedLocalObservation({directory,operator,baseText,t
     ticket.claim.dataset,a.reservationId,ticketSha256,a.assemblerSha256,a.storageServiceId,a.storageGenerationId,
     crypto.randomUUID(),ticket.claim.issuedAtMs+1,sha(registration)]));
   const seal=Buffer.from(JSON.stringify([1,'paper.dataset.local-event-seal.v1',sha(event),ticket.claim.issuedAtMs+2]));
+  const captured=Date.now();
   const raw=fixtureSignedLocalObservation({event,seal,registration,ticket,authorization:{...a,providerOrigin:base.origins.provider,observationAuthorizationSha256:sha(signAuth(a))},
     observerPrivateKey:observer.privateKey,observedAtMs:Date.now()});
   const observe=(overrides={})=>observeHostedLocalEvidence({authorizationFile:authFile,raw,
     observerPublicKey:observer.publicKey,...overrides});
+  const acquisitionFile=path.join(directory,'snapshot-acquisition.json'),acquirer=crypto.generateKeyPairSync('ed25519');
+  const grant={v:1,mode:'hosted-dataset-snapshot-acquisition',observationAuthorizationSha256:sha(signAuth(a)),
+    sourceVolumeIdentitySha256:sha('fixture source'),destinationIdentitySha256:sha('fixture destination'),
+    acquirerKeySha256:sha(acquirer.publicKey.export({type:'spki',format:'der'})),notBefore:a.notBefore,expiresAt:a.expiresAt};
+  const acquisitionText=signAuth(grant),ds=ticket.claim.dataset,r=a.reservationId;
+  const files=new Map([
+    ['configuration/'+ds+'.ttl',Buffer.from('synthetic config')],
+    ['native-intent/generation',Buffer.from(a.storageServiceId+'\n'+a.storageGenerationId+'\n')],
+    ['native-intent/dataset-'+ds,Buffer.from('intent')],['native-intent/reservation-'+r,Buffer.from('intent')],
+    ['native-intent/configuration-'+r,Buffer.from('synthetic config')],['native-intent/layout-'+r,Buffer.from('synthetic layout')],
+    ['native-intent/registered-'+r,registration],['native-intent/event-'+r,event],['native-intent/sealed-'+r,seal],
+    ['databases/'+ds+'/Data-0001/SPO.dat',Buffer.from('data')],['databases/'+ds+'Acl/Data-0001/SPO.dat',Buffer.from('acl')]
+  ]);
+  const manifest=Buffer.from('paper.dataset.scoped-snapshot.v1\n'+[a.snapshotId,a.storageServiceId,a.storageGenerationId,ds,r,
+    ticketSha256,a.assemblerSha256].join('\t')+'\n'+[...files.keys()].sort().map(n=>[n,files.get(n).length,sha(files.get(n))].join('\t')).join('\n')+'\n');
+  const acquisition=[1,'paper.dataset.snapshot-acquisition.v1',sha(acquisitionText),sha(signAuth(a)),a.snapshotId,a.challenge,
+    grant.sourceVolumeIdentitySha256,grant.destinationIdentitySha256,grant.acquirerKeySha256,sha(manifest),ticketSha256,captured,captured];
+  const signature=crypto.sign(null,Buffer.concat([Buffer.from('paper:dataset-snapshot-acquisition:v1\0'),
+    Buffer.from(JSON.stringify(acquisition))]),acquirer.privateKey).toString('base64url');
+  const statement=Buffer.from(JSON.stringify({acquisition,signature}));
+  const observeSnapshot=(overrides={})=>observeHostedSnapshotEvidence({authorizationFile:authFile,raw,observerPublicKey:observer.publicKey,
+    acquisitionAuthorizationFile:acquisitionFile,manifest,statement,acquirerPublicKey:acquirer.publicKey,...overrides});
   try{
-    await save();
+    await save();await write(acquisitionFile,acquisitionText);
+    const bound=await observeSnapshot();
+    assert.equal(bound.sqlPendingPermitVerified,true);assert.equal(bound.snapshotManifestSha256,sha(manifest));
+    assert.equal(bound.canonicalCompletionAuthorized,false);assert.equal(bound.providerVolumeIdentityVerified,false);
+    await assert.rejects(observeSnapshot({manifest:Buffer.concat([manifest,Buffer.from('\n')])}));
+    await fs.unlink(acquisitionFile);await assert.rejects(observeSnapshot());await write(acquisitionFile,acquisitionText);
     const result=await observe();
     assert.equal(result.sqlPendingPermitVerified,true);
     assert.equal(result.operatorObservationAuthorizationVerified,true);
@@ -57,10 +85,11 @@ export async function proveHostedLocalObservation({directory,operator,baseText,t
     const altered=JSON.parse(raw);altered.signature='A'.repeat(86);
     await assert.rejects(observe({raw:Buffer.from(JSON.stringify(altered))}));
     await revoke();
+    await assert.rejects(observeSnapshot(),{code:'HOSTED_LOCAL_OBSERVATION_REFUSED'});
     await assert.rejects(observe(),{code:'HOSTED_LOCAL_OBSERVATION_REFUSED'});
-    await permit();assert.deepEqual(await observe(),result);
+    await permit();assert.deepEqual(await observe(),result);assert.deepEqual(await observeSnapshot(),bound);
     await fs.unlink(authFile);
     await assert.rejects(observe(),{code:'HOSTED_LOCAL_OBSERVATION_REFUSED'});
-    console.log('HOSTED_SIGNED_LOCAL_OBSERVATION realPg18=true expiredOriginalTicket=true operatorScope=true distinctObserverKey=true challengeReplayRefused=true withdrawnPermitRefused=true syntheticLocalBytes=true independentCustody=false canonicalCompletion=false');
-  }finally{await fs.rm(authFile,{force:true});}
+    console.log('HOSTED_SIGNED_LOCAL_OBSERVATION realPg18=true expiredOriginalTicket=true operatorScope=true distinctObserverKey=true challengeReplayRefused=true withdrawnPermitRefused=true syntheticLocalBytes=true signedAcquisitionBound=true acquisitionPermitWithdrawalRefused=true independentCustody=false canonicalCompletion=false');
+  }finally{await fs.rm(authFile,{force:true});await fs.rm(acquisitionFile,{force:true});}
 }

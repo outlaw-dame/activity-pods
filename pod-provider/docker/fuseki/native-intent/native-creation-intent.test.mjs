@@ -8,6 +8,8 @@ import {spawn,execFileSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {signScopedDatasetClaim,verifyScopedDatasetClaimMaterial} from '../../../backend/candidates/atproto-signed-repo-proof/dataset-claim-codec.mjs';
 
+import {encodeNativeDatasetClaim} from '../../../backend/candidates/atproto-signed-repo-proof/dataset-native-claim-wire.mjs';
+
 const source=path.dirname(fileURLToPath(import.meta.url));
 const sha=x=>crypto.createHash('sha256').update(x).digest('hex');
 const origin='https://paper-provider.up.railway.app';
@@ -42,9 +44,9 @@ function args(root,t,changes={}){
   for(const [index,value] of Object.entries(changes))a[Number(index)]=value;
   return ['-cp',classes,'org.activitypods.paper.storage.NativeCreationIntentProof',...a];
 }
-function run(root,t,changes={}){
+function runProcess(command,argv,timeout=10000){
   return new Promise((resolve,reject)=>{
-    const child=spawn('java',args(root,t,changes),{stdio:['ignore','pipe','pipe'],timeout:10000});
+    const child=spawn(command,argv,{stdio:['ignore','pipe','pipe'],timeout});
     let out='',err='';
     child.stdout.on('data',x=>{out+=x;if(out.length>1024)child.kill('SIGKILL');});
     child.stderr.on('data',x=>{err+=x;if(err.length>1024)child.kill('SIGKILL');});
@@ -52,6 +54,7 @@ function run(root,t,changes={}){
     child.once('close',(code,signal)=>resolve({code,signal,out:out.trim(),err:err.trim()}));
   });
 }
+function run(root,t,changes={}){return runProcess('java',args(root,t,changes));}
 const denied=result=>{assert.equal(result.signal,null);assert.equal(result.code,64);assert.equal(result.out,'');};
 function files(root){return fs.readdirSync(root).sort();}
 test('Node Ed25519 ticket and exact assembler match Java durable slots; abrupt process exit cannot replay',async()=>{
@@ -119,4 +122,65 @@ test('partial reservation, symlink, unsafe directory and changed generation fail
   denied(await run(root4,ticket()));
   assert.deepEqual(files(root4),['generation']);
 });
+function wire(t,changes={}){
+  return encodeNativeDatasetClaim({ticket:t,issuerPublicKey:issuer.publicKey,providerOrigin:origin,
+    issuerKeySha256:sha(spki),template:template.toString(),templateSha256:sha(template),...changes});
+}
+function wireArgs(root,w){
+  return [root,origin,service,generation,spki.toString('base64'),sha(spki),
+    template.toString('base64'),sha(template),w.headers['x-paper-claim-payload'],
+    w.headers['x-paper-claim-signature'],Buffer.from(w.body).toString('base64')];
+}
+function runWire(root,w){
+  return runProcess('java',['-cp',classes,'org.activitypods.paper.storage.NativeCreationIntentProof',...wireArgs(root,w)]);
+}
+test('exact canonical Node wire header and body admit only once in Java',async()=>{
+  const root=journal(),t=ticket(),w=wire(t);
+  assert(Object.isFrozen(w));assert(Object.isFrozen(w.headers));
+  assert.equal(w.headers['content-length'],String(Buffer.byteLength(w.body)));
+  const result=await runWire(root,w);
+  assert.equal(result.code,0,result.err);
+  assert.equal(result.out,w.ticketSha256+' '+w.assemblerSha256);
+  denied(await runWire(root,w));
+  for(const change of [{issuerKeySha256:'0'.repeat(64)},{templateSha256:'0'.repeat(64)},
+    {providerOrigin:'https://wrong.example'},{template:'changed {dataset}'}])
+    assert.throws(()=>wire(t,change),{code:'DATASET_NATIVE_CLAIM_WIRE_REFUSED'});
+});
+test('storage wire refuses malformed or alternate canonical payloads even if signed',async()=>{
+  const root=journal(),w=wire(ticket()),payload=Buffer.from(w.headers['x-paper-claim-payload'],'base64url');
+  const text=payload.toString('utf8');
+  for(const bytes of [Buffer.from(text.replace('[1,','[1, ')),
+    Buffer.from(text.replace('urn:activitypods:dataset-admin:v1','urn:other')),
+    Buffer.from(text.replace(/,(\d+)\]$/u,',0$1]')),
+    Buffer.concat([payload,Buffer.from('\n')]),Buffer.alloc(2049,65)]){
+    const headers={...w.headers,'x-paper-claim-payload':bytes.toString('base64url'),
+      'x-paper-claim-signature':crypto.sign(null,bytes,issuer.privateKey).toString('base64url')};
+    denied(await runWire(root,{...w,headers}));
+  }
+  denied(await runWire(root,{...w,headers:{...w.headers,
+    'x-paper-claim-payload':w.headers['x-paper-claim-payload']+'='}}));
+  denied(await runWire(root,{...w,body:w.body+'changed'}));
+  assert.deepEqual(files(root),['generation']);
+});
+const image='semapps/jena-fuseki-webacl@sha256:e6098e796b8594353bd157ec9017976d65538e542884d3287390197208076561';
+test('pinned image runtime supports exact native claim and mounted intent journal',
+  {skip:process.env.PAPER_NATIVE_INTENT_IMAGE===undefined},async()=>{
+  assert.equal(process.env.PAPER_NATIVE_INTENT_IMAGE,image);
+  const root=journal(),w=wire(ticket());
+  // Actual image JVM, no network or Jena listener, disposable mount only.
+  const base=['run','--rm','--network','none','--read-only','--cap-drop','ALL',
+    '--security-opt','no-new-privileges','--user',process.getuid()+':'+process.getgid(),
+    '--mount','type=bind,src='+classes+',dst=/proof/classes,readonly',
+    '--mount','type=bind,src='+root+',dst=/proof/journal',
+    '--tmpfs','/tmp:rw,nosuid,nodev,noexec,size=16m','--entrypoint','java',image];
+  const result=await runProcess('docker',[...base,'-XX:-UsePerfData','-cp','/proof/classes',
+    'org.activitypods.paper.storage.NativeCreationIntentProof',...wireArgs('/proof/journal',w)],30000);
+  assert.equal(result.code,0,result.err);
+  assert.equal(result.out,w.ticketSha256+' '+w.assemblerSha256);
+  const replay=await runProcess('docker',[...base,'-XX:-UsePerfData','-cp','/proof/classes',
+    'org.activitypods.paper.storage.NativeCreationIntentProof',...wireArgs('/proof/journal',w)],30000);
+  denied(replay);
+  assert.equal(files(root).length,3);
+});
+
 test.after(()=>fs.rmSync(tmp,{recursive:true,force:true}));

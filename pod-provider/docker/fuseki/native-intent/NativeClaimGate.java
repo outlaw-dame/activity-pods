@@ -18,6 +18,7 @@ import java.util.HexFormat;
 import java.util.Base64;
 import java.util.Enumeration;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import javax.servlet.http.HttpServletRequest;
 import org.apache.shiro.SecurityUtils;
@@ -88,7 +89,13 @@ public final class NativeClaimGate {
     /** Called by the dedicated launcher before starting Jena; never repair a partial journal. */
     public static void main(String[] args) {
         try {
-            if (args.length != 1 || !MODE.equals(env("PAPER_NATIVE_GATE_MODE"))) throw refused();
+            if (!MODE.equals(env("PAPER_NATIVE_GATE_MODE"))) throw refused();
+            if(args.length==3 && args[0].equals("inspect-event")){
+                var evidence=instance().inspectEvent(args[1],args[2]);
+                System.out.println("PAPER_LOCAL_EVENT "+Base64.getEncoder().encodeToString(evidence[0])+" "+Base64.getEncoder().encodeToString(evidence[1]));
+                return;
+            }
+            if (args.length != 1) throw refused();
             if (args[0].equals("fresh")) {
                 if (!ROOT.toRealPath().equals(ROOT)) throw refused();
                 String service = env("PAPER_NATIVE_STORAGE_SERVICE_ID");
@@ -135,10 +142,11 @@ public final class NativeClaimGate {
             !env("PAPER_FUSEKI_GENERATION_ID").equals(single(req,"X-Paper-Storage-Generation",true))) throw refused();
     }
     public static void assertLive(NativeCreationIntent.Intent intent) throws IOException {
-        if (System.currentTimeMillis() >= intent.expiresAtMs()) throw refused();
+        long now=System.currentTimeMillis();
+        if (now<intent.issuedAtMs() || now>=intent.expiresAtMs()) throw refused();
     }
 
-    public record Prepared(NativeCreationIntent.Intent intent, byte[] assembler) {}
+    public record Prepared(NativeCreationIntent.Intent intent, byte[] assembler,long deadlineNanos) {}
     public Prepared admit(HttpServletRequest req) throws IOException {
         assertProvisioner(req);
         if (!"POST".equals(req.getMethod()) || !"/$/datasets".equals(req.getRequestURI()) ||
@@ -167,9 +175,12 @@ public final class NativeClaimGate {
             offset+=count;
         }
         if(System.nanoTime()-deadline>=0 || input.read()!=-1)throw refused();
+        long start=System.nanoTime(), wall=System.currentTimeMillis();
         var intent = journal.admitCanonical(payload,signature,bytes);
         assertLive(intent);
-        return new Prepared(intent,bytes);
+        long remaining=intent.expiresAtMs()-wall;
+        if(remaining<=0 || remaining>120000)throw refused();
+        return new Prepared(intent,bytes,start+TimeUnit.MILLISECONDS.toNanos(remaining));
     }
 
     /** No overwrite; staging file outside Jena configuration scan. Not a commit receipt. */
@@ -280,6 +291,75 @@ public final class NativeClaimGate {
         assertLive(intent);
     }
 
+    private static String sha(byte[] bytes) throws IOException {
+        try { return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes)); }
+        catch(Exception ex){throw refused();}
+    }
+    private static long leaseSample(NativeCreationIntent.Intent intent,long deadline,long floor) throws IOException {
+        long now=System.currentTimeMillis();
+        if(System.nanoTime()-deadline>=0 || now<floor || now<intent.issuedAtMs() || now>=intent.expiresAtMs())throw refused();
+        return now;
+    }
+    private static byte[] eventRecord(NativeCreationIntent.Intent intent,String eventId,long observed,
+                                      byte[] registration) throws IOException {
+        return ("[1,\"paper.dataset.local-creation-event.v1\",\""+env("PAPER_NATIVE_PROVIDER_ORIGIN")+"\",\""+
+            intent.dataset()+"\",\""+intent.reservationId()+"\",\""+intent.ticketSha256()+"\",\""+
+            intent.assemblerSha256()+"\",\""+intent.storageServiceId()+"\",\""+intent.storageGenerationId()+"\",\""+
+            eventId+"\","+observed+",\""+sha(registration)+"\"]").getBytes(StandardCharsets.UTF_8);
+    }
+    private static byte[] sealRecord(byte[] event,long afterForce) throws IOException {
+        return ("[1,\"paper.dataset.local-event-seal.v1\",\""+sha(event)+"\","+afterForce+"]").getBytes(StandardCharsets.UTF_8);
+    }
+    /**
+     * Called only after the actual Jena system commit and forced local
+     * registration record, while the endpoint remains offline. This is
+     * local evidence, not an independent physical commit timestamp.
+     * Sample again AFTER forcing event bytes and parent directory; an
+     * unsealed/expired event must not activate or be adopted at startup.
+     */
+    public void markCreationEvent(Prepared prepared,Path config) throws IOException {
+        var intent=prepared.intent();
+        if(!intent.equals(journal.recorded(intent.dataset())))throw refused();
+        byte[] bytes=readPublished(intent,config),layout=verifiedLayout(intent,bytes);
+        byte[] registration=readPrivate(JOURNAL.resolve("registered-"+intent.reservationId()),4096);
+        if(!Arrays.equals(registration,registrationRecord(intent,bytes,layout)))throw refused();
+        long observed=leaseSample(intent,prepared.deadlineNanos(),intent.issuedAtMs());
+        byte[] event=eventRecord(intent,UUID.randomUUID().toString(),observed,registration);
+        exclusiveFile(JOURNAL.resolve("event-"+intent.reservationId()),event);
+        long afterForce=leaseSample(intent,prepared.deadlineNanos(),observed);
+        exclusiveFile(JOURNAL.resolve("sealed-"+intent.reservationId()),sealRecord(event,afterForce));
+        leaseSample(intent,prepared.deadlineNanos(),afterForce);
+    }
+    private static long decimal(String raw) throws IOException {
+        if(!raw.matches("[1-9][0-9]{0,15}"))throw refused();
+        try { long n=Long.parseLong(raw); if(n>9007199254740991L)throw refused();return n; }
+        catch(NumberFormatException ex){throw refused();}
+    }
+    private static byte[][] verifiedEvent(NativeCreationIntent.Intent intent,byte[] registration) throws IOException {
+        byte[] event=readPrivate(JOURNAL.resolve("event-"+intent.reservationId()),4096);
+        byte[] seal=readPrivate(JOURNAL.resolve("sealed-"+intent.reservationId()),4096);
+        String[] fields=new String(event,StandardCharsets.UTF_8).split(",",-1);
+        String[] seals=new String(seal,StandardCharsets.UTF_8).split(",",-1);
+        if(fields.length!=12 || seals.length!=4 || !seals[3].endsWith("]") ||
+           !fields[9].matches("\"[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}\""))throw refused();
+        long observed=decimal(fields[10]),after=decimal(seals[3].substring(0,seals[3].length()-1));
+        if(observed<intent.issuedAtMs() || after<observed || after>=intent.expiresAtMs() ||
+           after>System.currentTimeMillis())throw refused();
+        if(!Arrays.equals(event,eventRecord(intent,fields[9].substring(1,fields[9].length()-1),observed,registration)) ||
+           !Arrays.equals(seal,sealRecord(event,after)))throw refused();
+        return new byte[][]{event,seal};
+    }
+    /** Read-only exact scoped inspection. No HTTP route, signer or mutation. */
+    private byte[][] inspectEvent(String dataset,String reservation) throws IOException {
+        var intent=journal.recorded(dataset);
+        if(!intent.reservationId().equals(reservation))throw refused();
+        byte[] config=readPublished(intent,ROOT.resolve("configuration").resolve(dataset+".ttl"));
+        byte[] layout=verifiedLayout(intent,config);
+        byte[] registration=readPrivate(JOURNAL.resolve("registered-"+reservation),4096);
+        if(!Arrays.equals(registration,registrationRecord(intent,config,layout)))throw refused();
+        return verifiedEvent(intent,registration);
+    }
+
     /**
      * Before Fuseki can read its configuration directory on a restart, check
      * each published service against the original two intent slots, exact
@@ -298,8 +378,9 @@ public final class NativeClaimGate {
                 var intent = journal.recorded(name.substring(0,name.length()-4));
                 byte[] bytes = readPublished(intent,config);
                 byte[] layout=verifiedLayout(intent,bytes);
-                if (!Arrays.equals(registrationRecord(intent,bytes,layout),
-                    readPrivate(JOURNAL.resolve("registered-"+intent.reservationId()),4096))) throw refused();
+                byte[] registration=readPrivate(JOURNAL.resolve("registered-"+intent.reservationId()),4096);
+                if (!Arrays.equals(registrationRecord(intent,bytes,layout),registration)) throw refused();
+                verifiedEvent(intent,registration);
             }
         }
         // Reverse check: loss of a published config cannot hide an acknowledged
@@ -321,7 +402,7 @@ public final class NativeClaimGate {
         // A published configuration and its acknowledgement can both be lost.
         // Independently retained staged/layout entries still make that state
         // ambiguous. Refuse startup rather than silently forgetting a service.
-        for(String prefix : new String[]{"configuration-","layout-"}){
+        for(String prefix : new String[]{"configuration-","layout-","event-","sealed-"}){
             try(var records=Files.newDirectoryStream(JOURNAL,prefix+"*")){
                 for(Path record:records){
                     String suffix=record.getFileName().toString().substring(prefix.length());

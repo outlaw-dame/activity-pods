@@ -18,6 +18,8 @@ export async function proveStorageTransition({root,provider}){
   assert.equal(await invoke(proposal()),false); // no implicit genesis
   await root.query('INSERT INTO '+baseline+'(provider_id,storage_service_id,generation_id,checkpoint_sha256) VALUES($1,$2,$3,$4)',
     [provider,service,previous,checkpoint]);
+  await assert.rejects(root.query('INSERT INTO '+baseline+'(provider_id,storage_service_id,generation_id,checkpoint_sha256) VALUES($1,$2,$3,$4)',
+    ['https://other.invalid/provider',service,crypto.randomUUID(),digest()]),{code:'23505'});
   const a=proposal(),b=proposal();
   for(const [index,value] of [[0,'https://other.invalid/provider'],[1,crypto.randomUUID()],
     [2,crypto.randomUUID()],[3,digest()],[4,previous],[5,service],[6,checkpoint],[6,Buffer.alloc(32)],[6,null]]){
@@ -39,6 +41,11 @@ export async function proveStorageTransition({root,provider}){
     const {rows}=await second.query('SELECT previous_generation_id,previous_checkpoint_sha256,candidate_generation_id,operation_id,proposal_sha256 FROM '+ledger+' WHERE provider_id=$1 AND storage_service_id=$2',[provider,service]);
     assert.equal(rows.length,1);
     assert.deepEqual(Object.values(rows[0]),winner.slice(2));
+    const otherService=crypto.randomUUID(),otherPrevious=crypto.randomUUID(),otherCheckpoint=digest();
+    await first.query('INSERT INTO '+baseline+'(provider_id,storage_service_id,generation_id,checkpoint_sha256) VALUES($1,$2,$3,$4)',
+      [provider,otherService,otherPrevious,otherCheckpoint]);
+    assert.equal(await invoke([provider,otherService,otherPrevious,otherCheckpoint,winner[4],crypto.randomUUID(),digest()],second),false);
+    assert.equal(await invoke([provider,otherService,otherPrevious,otherCheckpoint,crypto.randomUUID(),winner[5],digest()],second),false);
     // The preexisting baseline remains immutable through this API.
     const pinned=await first.query('SELECT generation_id,checkpoint_sha256 FROM '+baseline+' WHERE provider_id=$1 AND storage_service_id=$2',[provider,service]);
     assert.deepEqual(Object.values(pinned.rows[0]),[previous,checkpoint]);

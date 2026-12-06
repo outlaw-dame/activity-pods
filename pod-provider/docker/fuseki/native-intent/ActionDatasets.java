@@ -84,8 +84,12 @@ public class ActionDatasets extends ActionContainerItem {
     @Override protected void execDeleteItem(HttpAction action) { deny(); }
 
     @Override protected JsonValue execGetItem(HttpAction action) {
+        try { NativeClaimGate.assertProvisioner(action.getRequest()); }
+        catch (IOException ex) { deny(); return null; }
         String item = getItemDatasetName(action);
-        if (item == null || !action.getRequest().getRequestURI().equals("/$/datasets" + DataAccessPoint.canonical(item)))
+        if (item == null || action.getRequest().getQueryString() != null ||
+            !action.getRequest().getRequestURI().matches("/\\$/datasets/claimtest-[a-z0-9]{8,24}") ||
+            !action.getRequest().getRequestURI().equals("/$/datasets" + DataAccessPoint.canonical(item)))
             { deny(); return null; }
         DataAccessPoint dap = getItemDataAccessPoint(action,item);
         if (dap == null) ServletOps.errorNotFound("Dataset not found");

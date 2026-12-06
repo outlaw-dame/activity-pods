@@ -2,11 +2,12 @@
  * S3 responses and independent operator roles are simulated. */
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import {reconcileStorageTransitionCurrent} from './storage-transition-current-checkpoint.mjs';
 import {pinStorageTransition,verifyStorageTransitionReceipt} from './storage-transition-receipt.mjs';
 import {inspectPortableStorageTransitionReceipt,inspectPortableS3ObjectLock} from '../oauth-portable-s3-custody-readonly.mjs';
 const sha=b=>crypto.createHash('sha256').update(b).digest('hex');
 const keyPin=k=>sha(k.export({type:'spki',format:'der'}));
-export async function proveStorageTransitionArchive(winner){
+export async function proveStorageTransitionArchive(winner,{client,mutator,restore}){
   const [providerOrigin,storageServiceId,previousGenerationId,checkpoint,candidateGenerationId,operationId,proposal]=winner;
   const witness=crypto.generateKeyPairSync('ed25519'),operator=crypto.generateKeyPairSync('ed25519');
   const now=Date.now();
@@ -70,6 +71,64 @@ export async function proveStorageTransitionArchive(winner){
   for(const f of ['fork','deleted','changed','governance','tamper']){
     fault=f;headCalls=0;await assert.rejects(inspectPortableStorageTransitionReceipt(options));
   }
+  fault='';headCalls=0;
+  // The fixture authority owns its checkpoint independently of the SQL
+  // row being queried. Only synthetic custody is demonstrated here.
+  const authority=crypto.generateKeyPairSync('ed25519');
+  let lastReply,challengeCount=0;
+  const requestCheckpoint=async(challenge,signal)=>{
+    assert.equal(signal.aborted,false);
+    assert.deepEqual(Object.keys(challenge),['kind','providerOrigin','storageServiceId','nonce']);
+    assert.equal(challenge.providerOrigin,providerOrigin);
+    assert.equal(challenge.storageServiceId,storageServiceId);
+    assert.match(challenge.nonce,/^[A-Za-z0-9_-]{43}$/u);
+    challengeCount++;
+    const body=Buffer.from(JSON.stringify([1,'paper.storage.transition-current.v1','1','reserved',
+      ...Object.values(base),expected.receiptSha256,key,versionId,options.provider,options.endpoint,options.bucket,
+      challenge.nonce,Date.now()]));
+    lastReply={body,signature:crypto.sign(null,Buffer.concat([Buffer.from('paper:storage-transition-current-checkpoint:v1\0'),body]),authority.privateKey)};
+    return lastReply;
+  };
+  const current={client,archive:options,authorityPublicKey:authority.publicKey,authorityKeySha256:keyPin(authority.publicKey),requestCheckpoint};
+  const verified=await reconcileStorageTransitionCurrent(current);
+  assert.equal(verified.challengeResponseVerified,true);
+  assert.equal(verified.localReservationMatched,true);
+  assert.equal(verified.independentHighWaterVerified,false);
+  assert.equal(verified.generationActivated,false);
+  const old=lastReply;
+  await assert.rejects(reconcileStorageTransitionCurrent({...current,requestCheckpoint:async()=>old}),{code:'STORAGE_TRANSITION_CURRENT_REFUSED'});
+  await assert.rejects(reconcileStorageTransitionCurrent({...current,authorityPublicKey:witness.publicKey,
+    authorityKeySha256:keyPin(witness.publicKey)}),{code:'STORAGE_TRANSITION_CURRENT_REFUSED'});
+  for(const [index,value] of [[2,'2'],[3,'active'],[8,crypto.randomUUID()],[15,'other-version'],[18,'other-bucket'],[20,1]]){
+    await assert.rejects(reconcileStorageTransitionCurrent({...current,requestCheckpoint:async(challenge,signal)=>{
+      const reply=await requestCheckpoint(challenge,signal),r=JSON.parse(reply.body);
+      r[index]=value;const body=Buffer.from(JSON.stringify(r));
+      return {body,signature:crypto.sign(null,Buffer.concat([Buffer.from('paper:storage-transition-current-checkpoint:v1\0'),body]),authority.privateKey)};
+    }}),{code:'STORAGE_TRANSITION_CURRENT_REFUSED'});
+  }
+  const ledger='paper_account_reservation_proof.storage_generation_transition_reservations';
+  const clear=()=>mutator.query('DELETE FROM '+ledger+' WHERE storage_service_id=$1',[storageServiceId]);
+  // Simulate owner restore of a pre-reservation DB, then a competing
+  // proposal, with actual committed row changes in a disposable DB only.
+  try{
+    await clear();
+    const prior=challengeCount;
+    await assert.rejects(reconcileStorageTransitionCurrent(current),{code:'STORAGE_TRANSITION_CURRENT_REFUSED'});
+    assert.equal(challengeCount,prior);
+    await mutator.query('INSERT INTO '+ledger+'(provider_id,storage_service_id,previous_generation_id,previous_checkpoint_sha256,candidate_generation_id,operation_id,proposal_sha256) VALUES($1,$2,$3,$4,$5,$6,$7)',
+      [providerOrigin,storageServiceId,previousGenerationId,checkpoint,crypto.randomUUID(),crypto.randomUUID(),crypto.randomBytes(32)]);
+    await assert.rejects(reconcileStorageTransitionCurrent(current),{code:'STORAGE_TRANSITION_CURRENT_REFUSED'});
+    assert.equal(challengeCount,prior);
+  }finally{await clear();assert.equal(await restore(),true);}
+  // A change while the independent response is being obtained is refused
+  // by the second SQL read. No authorization is returned.
+  try{
+    await assert.rejects(reconcileStorageTransitionCurrent({...current,requestCheckpoint:async(challenge,signal)=>{
+      const reply=await requestCheckpoint(challenge,signal);await clear();return reply;
+    }}),{code:'STORAGE_TRANSITION_CURRENT_REFUSED'});
+  }finally{await clear();assert.equal(await restore(),true);}
+  assert.equal((await reconcileStorageTransitionCurrent(current)).localReservationMatched,true);
+  console.log('STORAGE_TRANSITION_CURRENT realPg18=true actualEd25519=true freshChallenge=true replayRefused=true restoredMissingRowRefused=true substitutedRowRefused=true concurrentWithdrawalRefused=true distinctAuthority=true syntheticAuthority=true independentHighWater=false generationActivated=false');
   // Existing OAuth path may never interpret this namespace.
   await assert.rejects(inspectPortableS3ObjectLock({...options,sample:{key,versionId,sha256:sha(raw)}}));
   console.log('STORAGE_TRANSITION_ARCHIVE realSqlReservation=true actualEd25519=true exactVersion=true alternateProposalRefused=true forkRefused=true deleteMarkerRefused=true changedVersionRefused=true governanceRefused=true tamperRefused=true syntheticS3=true independentHighWater=false generationActivated=false');

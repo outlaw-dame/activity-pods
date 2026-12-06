@@ -33,6 +33,12 @@ on:
       - 'pod-provider/backend/services/utils/atproto-account-coordinator-client.js'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-reservation-tls-live.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-fuseki-*.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-native-sql-proof.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-native-claim-wire.mjs'
+      - 'pod-provider/docker/fuseki/native-intent/**'
+      - 'pod-provider/docker/fuseki/hosted-native-*'
+      - 'pod-provider/docker/fuseki/hosted-rehearsal-entrypoint.sh'
+      - 'pod-provider/docker/fuseki/build-hosted-native-gate.sh'
       - 'pod-provider/docker-compose-fuseki-isolation.yml'
       - 'pod-provider/scripts/fixtures/fuseki-isolation-shiro.ini'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/package*.json'
@@ -150,11 +156,18 @@ jobs:
           private_ip="$(ip -4 -o addr show scope global | awk '{split($4,a,"/"); if(a[1] ~ /^(10\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.)/){print a[1];exit}}')"
           test -n "$private_ip"
           printf '%s\n' "$private_ip paper-issuer.railway.internal paper-coordinator.railway.internal paper-fuseki.railway.internal paper-provider.railway.internal paper-dataset-admin.railway.internal" | sudo tee -a /etc/hosts >/dev/null
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Build the exact isolated native Jena gate candidate
+        run: bash pod-provider/docker/fuseki/build-hosted-native-gate.sh all
       - name: Real PG18 scoped coordinator and issuer, TLS and denial tests
         env:
           NODE_ENV: test
           PAPER_HOSTED_RESERVATION_TLS_FIXTURE: confirmed
           PAPER_HOSTED_FUSEKI_FIXTURE: confirmed
+          PAPER_HOSTED_NATIVE_SQL_FIXTURE: confirmed
           PAPER_HOSTED_FUSEKI_SECRET_FILE: ${{ runner.temp }}/paper-hosted-fuseki-secrets.json
           PAPER_HOSTED_TLS_CA_FILE: ${{ runner.temp }}/paper-hosted-tls/ca.pem
         run: node pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-reservation-tls-live.mjs

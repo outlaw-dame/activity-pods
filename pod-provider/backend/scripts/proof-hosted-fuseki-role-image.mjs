@@ -13,6 +13,8 @@ import {makeHostedFusekiRequest,makeHostedDatasetProvisioner} from '../candidate
 import {signScopedDatasetClaim} from '../candidates/atproto-signed-repo-proof/dataset-claim-codec.mjs';
 import {encodeNativeDatasetClaim} from '../candidates/atproto-signed-repo-proof/dataset-native-claim-wire.mjs';
 import {verifyNativeLocalEvent} from '../candidates/atproto-signed-repo-proof/dataset-native-local-event.mjs';
+import {verifySignedLocalObservation} from '../candidates/atproto-signed-repo-proof/dataset-signed-local-observation.mjs';
+import {fixtureSignedLocalObservation} from '../candidates/atproto-signed-repo-proof/dataset-local-observation-fixture.mjs';
 const native=process.env.PAPER_NATIVE_GATE_PROOF==='confirmed';
 const image=native?'paper-fuseki-hosted-native:ci':'paper-fuseki-hosted:ci',name='paper-hosted-role-proof',volume='paper-hosted-role-volume';
 const admin=crypto.randomBytes(32).toString('hex'),data=crypto.randomBytes(32).toString('hex');
@@ -203,7 +205,8 @@ async function proveRestartRefusal(replacement,nativeTicket){
   assert.throws(()=>inspectEvent(dataset,fields[5],{extraEnv:{PAPER_FUSEKI_DATA_PASSWORD:'fixture-forbidden'}}));
   const output=inspect().split('\n').find(l=>l.startsWith('PAPER_LOCAL_EVENT '));
   assert(output);
-  const [eventB64,sealB64]=output.split(' ').slice(1);
+  const [eventB64,sealB64,registrationB64]=output.split(' ').slice(1);
+  assert.equal(output.split(' ').length,4);
   const event=Buffer.from(eventB64,'base64'),seal=Buffer.from(sealB64,'base64');
   assert.equal(event.toString(),volumeCommand('cat "$1"',eventPath));
   assert.equal(seal.toString(),volumeCommand('cat "$1"',sealPath));
@@ -214,7 +217,8 @@ async function proveRestartRefusal(replacement,nativeTicket){
   assert.equal(e[11],sha(volumeCommand('cat "$1"',registered)));
   assert.deepEqual(z.slice(0,3),[1,'paper.dataset.local-event-seal.v1',sha(event)]);
   assert(z[3]>=e[10]&&z[3]<fields[8]);
-  const registration=Buffer.from(volumeCommand('cat "$1"',registered));
+  const registration=Buffer.from(registrationB64,'base64');
+  assert.equal(registration.toString(),volumeCommand('cat "$1"',registered));
   const expected={providerOrigin,storageServiceId:service,storageGenerationId:generation,
     assemblerSha256:nativeTicket.assemblerSha256};
   const verifyEvent=(overrides={})=>verifyNativeLocalEvent({event,seal,registration,ticket:nativeTicket.ticket,
@@ -223,6 +227,32 @@ async function proveRestartRefusal(replacement,nativeTicket){
   assert.equal(verified.localEventSha256,sha(event));
   assert.equal(verified.storageCommitIndependentlyObserved,false);
   assert.equal(verified.canonicalCompletionAuthorized,false);
+  // Disposable clock projection exercises the historical verifier on actual
+  // Jena bytes without waiting for this fresh fixture's original lease.
+  const observer=crypto.generateKeyPairSync('ed25519');
+  const observedAtMs=fields[8]+1;
+  const authorization={v:1,mode:'hosted-dataset-local-observation',...expected,
+    reservationId:fields[5],ticketSha256:intent[4],reconcilerBaseSha256:sha('disposable base'),
+    snapshotId:crypto.randomUUID(),challenge:crypto.randomBytes(32).toString('hex'),
+    observationAuthorizationSha256:sha('disposable exact observation authorization'),
+    observerKeySha256:sha(observer.publicKey.export({type:'spki',format:'der'})),
+    claimIssuerKeySha256:sha(issuer.publicKey.export({type:'spki',format:'der'})),
+    notBefore:Math.floor(observedAtMs/1000),expiresAt:Math.floor(observedAtMs/1000)+120};
+  const raw=fixtureSignedLocalObservation({event,seal,registration,ticket:nativeTicket.ticket,authorization,
+    observerPrivateKey:observer.privateKey,observedAtMs});
+  const verifySigned=(overrides={})=>verifySignedLocalObservation({raw,ticket:nativeTicket.ticket,
+    issuerPublicKey:issuer.publicKey,observerPublicKey:observer.publicKey,authorization,now:observedAtMs,...overrides});
+  const signed=verifySigned();
+  assert.equal(signed.localEventSha256,sha(event));
+  assert.equal(signed.independentCustodyCertified,false);
+  assert.equal(signed.canonicalCompletionAuthorized,false);
+  assert.throws(()=>verifySigned({authorization:{...authorization,challenge:crypto.randomBytes(32).toString('hex')}}));
+  assert.throws(()=>verifySigned({authorization:{...authorization,snapshotId:crypto.randomUUID()}}));
+  assert.throws(()=>verifySigned({observerPublicKey:issuer.publicKey}));
+  assert.throws(()=>verifySigned({authorization:{...authorization,observationAuthorizationSha256:sha('reissued scope')}}));
+  assert.throws(()=>verifySigned({now:fields[8]-1}));
+  console.log('NATIVE_SIGNED_LOCAL_OBSERVATION actualJenaBytes=true disposableObserverKey=true projectedHistoricalTime=true exactChallenge=true exactSnapshot=true independentCustody=false canonicalCompletion=false');
+
   assert.throws(()=>verifyEvent({expected:{...expected,storageGenerationId:crypto.randomUUID()}}));
   assert.throws(()=>verifyEvent({now:e[10]-1}));
   assert.throws(()=>verifyEvent({seal:Buffer.from(JSON.stringify([1,z[1],sha(event),fields[8]]))}));

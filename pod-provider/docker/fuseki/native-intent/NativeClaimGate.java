@@ -92,7 +92,7 @@ public final class NativeClaimGate {
             if (!MODE.equals(env("PAPER_NATIVE_GATE_MODE"))) throw refused();
             if(args.length==3 && args[0].equals("inspect-event")){
                 var evidence=instance().inspectEvent(args[1],args[2]);
-                System.out.println("PAPER_LOCAL_EVENT "+Base64.getEncoder().encodeToString(evidence[0])+" "+Base64.getEncoder().encodeToString(evidence[1]));
+                System.out.println("PAPER_LOCAL_EVENT "+Base64.getEncoder().encodeToString(evidence[0])+" "+Base64.getEncoder().encodeToString(evidence[1])+" "+Base64.getEncoder().encodeToString(evidence[2]));
                 return;
             }
             if (args.length != 1) throw refused();
@@ -357,7 +357,8 @@ public final class NativeClaimGate {
         byte[] layout=verifiedLayout(intent,config);
         byte[] registration=readPrivate(JOURNAL.resolve("registered-"+reservation),4096);
         if(!Arrays.equals(registration,registrationRecord(intent,config,layout)))throw refused();
-        return verifiedEvent(intent,registration);
+        byte[][] event=verifiedEvent(intent,registration);
+        return new byte[][]{event[0],event[1],registration};
     }
 
     /**

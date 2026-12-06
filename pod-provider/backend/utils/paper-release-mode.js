@@ -295,6 +295,54 @@ function verifyHostedHelperAuthorization(text, expectedRole, {
   }
 }
 
+// A separate exact-version observation authorization, linked to a current
+// V4 reconciliation document. This does not grant storage or SQL writes,
+// qualify a storage-native event, or authorize completion.
+function verifyHostedArchiveAuthorization(text,baseText,{
+  env=process.env,trustedKeys=TRUSTED_STAGING_AUTHORIZATION_KEYS,now=()=>Date.now()
+}={}){
+  try{
+    const base=verifyHostedHelperAuthorization(baseText,'dataset-reconciler',{env,trustedKeys,now});
+    const payload=verifySignedPayload(text,trustedKeys);
+    const fields=['v','mode','reconcilerBaseSha256','reservationId','ticketSha256',
+      'storageServiceId','storageGenerationId','assemblerSha256','witnessKeySha256',
+      'receiptSha256','storageEventSha256','archive','notBefore','expiresAt'];
+    if(!exactKeys(payload,fields)||payload.v!==1||payload.mode!=='hosted-dataset-archive-observation'||
+       payload.reconcilerBaseSha256!==crypto.createHash('sha256').update(baseText,'utf8').digest('hex')||
+       payload.reservationId!==base.reconciliation.reservationId||
+       payload.ticketSha256!==base.reconciliation.ticketSha256)refuse();
+    for(const name of ['assemblerSha256','witnessKeySha256','receiptSha256','storageEventSha256'])
+      if(!digestHex(payload[name]))refuse();
+    for(const name of ['reservationId','storageServiceId','storageGenerationId'])
+      if(!railwayId(payload[name])||!/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(payload[name]))refuse();
+    if(payload.storageServiceId===base.railwayServiceId||payload.storageGenerationId===payload.storageServiceId||
+       payload.witnessKeySha256===base.claimIssuerKeySha256||
+       trustedKeys.some(key=>stagingKeyFingerprint(key)==='sha256:'+payload.witnessKeySha256))refuse();
+    const a=payload.archive;
+    if(!exactKeys(a,['provider','endpoint','bucket','versionId','minRetentionDays','minRemainingDays'])||
+       !['storj','backblaze-b2','custom-s3'].includes(a.provider)||
+       typeof a.endpoint!=='string'||a.endpoint.length>256||
+       typeof a.bucket!=='string'||!/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(a.bucket)||
+       typeof a.versionId!=='string'||a.versionId.length<1||a.versionId.length>512||a.versionId==='null'||
+       Array.from(a.versionId).some(c=>c.codePointAt(0)<=32||c.codePointAt(0)===127)||
+       !Number.isSafeInteger(a.minRetentionDays)||a.minRetentionDays<365||a.minRetentionDays>3000||
+       !Number.isSafeInteger(a.minRemainingDays)||a.minRemainingDays<1||a.minRemainingDays>a.minRetentionDays)refuse();
+    const url=new URL(a.endpoint);
+    if(url.href!==a.endpoint||url.protocol!=='https:'||url.username||url.password||url.port||
+       url.pathname!=='/'||url.search||url.hash)refuse();
+    const seconds=Math.floor(now()/1000);
+    if(!Number.isSafeInteger(payload.notBefore)||!Number.isSafeInteger(payload.expiresAt)||
+       payload.notBefore<base.notBefore||payload.expiresAt>base.expiresAt||
+       payload.notBefore>seconds||payload.expiresAt<=seconds||payload.expiresAt-payload.notBefore>900)refuse();
+    return Object.freeze({...payload,archive:Object.freeze({...a}),providerOrigin:base.origins.provider,
+      claimIssuerKeySha256:base.claimIssuerKeySha256});
+  }catch{refuse();}
+}
+function hostedArchiveAuthorization(text,baseText,{env=process.env,now=()=>Date.now()}={}){
+  return verifyHostedArchiveAuthorization(text,baseText,{env,now,
+    trustedKeys:testTrustedKeys||TRUSTED_STAGING_AUTHORIZATION_KEYS});
+}
+
 // Do not cache helper authorization, even across requests in the same process.
 function hostedHelperAuthorization(expectedRole, { env = process.env, now = () => Date.now() } = {}) {
   const text = readOwnerOnlyFile(env.PAPER_HELPER_AUTHORIZATION_FILE);
@@ -453,6 +501,8 @@ module.exports = {
   verifyHostedStagingAuthorization,
   verifyHostedHelperAuthorization,
   verifyHostedPeerAuthorization,
+  verifyHostedArchiveAuthorization,
+  hostedArchiveAuthorization,
   hostedPeerAuthorization,
   peerChannelFile,
   hostedHelperAuthorization,

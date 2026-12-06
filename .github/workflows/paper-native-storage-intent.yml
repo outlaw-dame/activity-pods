@@ -4,7 +4,12 @@ on:
     paths:
       - '.github/workflows/paper-native-storage-intent.yml'
       - 'pod-provider/docker/fuseki/native-intent/**'
+      - 'pod-provider/docker/fuseki/hosted-native-java17*'
+      - 'pod-provider/docker/fuseki/hosted-rehearsal-entrypoint.sh'
+      - 'pod-provider/backend/scripts/proof-hosted-fuseki-role-image.mjs'
+      - 'pod-provider/backend/package-lock.json'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-claim-codec.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-native-claim-wire.mjs'
   workflow_dispatch:
 permissions:
   contents: read
@@ -28,3 +33,60 @@ jobs:
           node-version: '22'
       - name: Real JVM and filesystem claim admission (no Jena mutation)
         run: node --test pod-provider/docker/fuseki/native-intent/native-creation-intent.test.mjs
+
+  legacy-runtime-refusal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      PAPER_NATIVE_INTENT_IMAGE: semapps/jena-fuseki-webacl@sha256:e6098e796b8594353bd157ec9017976d65538e542884d3287390197208076561
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Inspect exact previously tested storage image JVM
+        run: |
+          docker pull "$PAPER_NATIVE_INTENT_IMAGE"
+          docker run --rm --network none --entrypoint java "$PAPER_NATIVE_INTENT_IMAGE" -version
+      - name: Verify known legacy runtime refuses native admission without mutation
+        run: node --test --test-name-pattern='legacy pinned image' pod-provider/docker/fuseki/native-intent/native-creation-intent.test.mjs
+
+  java17-runtime:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      FUSEKI_IMAGE: semapps/jena-fuseki-webacl@sha256:e6098e796b8594353bd157ec9017976d65538e542884d3287390197208076561
+      PAPER_NATIVE_INTENT_IMAGE: paper-fuseki-hosted:ci
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Resolve reviewed Java 17 runtime candidate and build digest-bound image
+        run: |
+          set -euo pipefail
+          docker pull "$FUSEKI_IMAGE"
+          docker pull eclipse-temurin:17-jre-alpine
+          java_image="$(docker image inspect eclipse-temurin:17-jre-alpine --format '{{index .RepoDigests 0}}')"
+          printf 'Candidate Java runtime: %s\n' "$java_image"
+          docker build --build-arg FUSEKI_IMAGE="$FUSEKI_IMAGE" --build-arg JAVA_IMAGE="$java_image" \
+            -f pod-provider/docker/fuseki/hosted-native-java17.dockerfile -t "$PAPER_NATIVE_INTENT_IMAGE" pod-provider
+          docker run --rm --network none --entrypoint java "$PAPER_NATIVE_INTENT_IMAGE" -version
+      - name: Exact native claim and disposable mounted journal in candidate runtime
+        run: node --test --test-name-pattern='candidate image runtime' pod-provider/docker/fuseki/native-intent/native-creation-intent.test.mjs
+      - name: Install existing locked SemApps template dependencies
+        run: npm ci --prefix pod-provider/backend --ignore-scripts --no-audit --no-fund
+      - name: Reuse actual Jena native TLS, WebACL, restart and rotation acceptance
+        run: node pod-provider/backend/scripts/proof-hosted-fuseki-role-image.mjs

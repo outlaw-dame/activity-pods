@@ -37,3 +37,39 @@ account completion. No listener or storage image changes. No native commit
 time can be inferred from the intent timestamp. Do not wire it into the
 existing broad admin API before restricting bypass operations and qualifying
 physical path ownership and exact persistence. Signup remains CLOSED.
+
+## Canonical transport candidate
+
+The fixed future request carries the exact signed canonical payload in
+x-paper-claim-payload and the exact signature in x-paper-claim-signature,
+both unpadded base64url, with the rendered fixed assembler as bounded UTF-8
+text/turtle. The Node encoder checks pinned issuer/template and claim.
+The JVM independently checks canonical bytes, fixed audience and scope,
+signature, lease, exact assembler and durable slots. Reject duplicate
+headers, non-identity encodings, ambiguous content types and oversized
+bodies before invoking this method in the future restricted endpoint.
+No current HTTP client or servlet is modified. The wire material is a
+short-lived provisioning capability; never log header contents.
+
+A separate CI job inspects and executes the exact upstream image digest
+observed during PR #422 (sha256:e6098e796b8594353bd157ec9017976d65538e542884d3287390197208076561)
+with no network, a read-only root and a disposable mounted journal. The
+test exercises its Java runtime and restart across containers, not a
+Fuseki servlet, TDB transaction, production image or live Railway volume.
+If the existing image runtime is incompatible, do not silently substitute
+an unqualified base image or weaken Ed25519 verification. Qualify a pinned
+compatible runtime with WebACL, native TLS and real-storage tests first.
+
+The initial real pinned-image test (job 146095360243) found OpenJDK
+1.8.0_504 and an UnsupportedClassVersionError (61 vs 52). This is a
+confirmed compatibility failure, not a synthetic assumption. The legacy
+image must remain unable to admit native claims. The separate
+hosted-native-java17.dockerfile copies the exact existing SemApps application
+distribution into a digest-resolved Temurin 17 Alpine runtime, without
+copying its Java 8 JRE or installing more packages. It uses the existing
+native TLS entrypoint unchanged. CI must prove the real new JVM's mounted
+journal and repeat the actual Jena TLS/WebACL, persistent restart and
+credential-rotation proof. The legacy negative test remains explicit.
+The selected Java base digest must be locked after qualification, before
+publishing an image. No actual Jena native endpoint or image deployment is
+authorized here. This is not a Jena-version upgrade or a vulnerability scan.

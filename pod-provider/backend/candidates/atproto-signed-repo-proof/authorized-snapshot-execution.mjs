@@ -68,7 +68,7 @@ export function executeAuthorizedReadback(){return execute(true);}
 const CAPTURE_DOMAIN=Buffer.from('paper:dataset-snapshot-capture:v1\0');
 const STATEMENT_DOMAIN=Buffer.from('paper:dataset-snapshot-acquisition:v1\0');
 function execute(readback){
-  let key;
+  let key,readbackLock;
   try{
     if(process.env.NODE_ENV!=='production'||process.execArgv.length!==0||
        Object.keys(process.env).some(k=>!['NODE_ENV','PATH','LANG','LC_ALL','TZ','LD_LIBRARY_PATH'].includes(k))||
@@ -119,10 +119,12 @@ function execute(readback){
       a.observationAuthorizationSha256,a.snapshotId,a.challenge,g.sourceVolumeIdentitySha256,
       g.destinationIdentitySha256,g.acquirerKeySha256,hash,a.ticketSha256,time];
     const signed=(domain,fields)=>crypto.sign(null,Buffer.concat([domain,Buffer.from(JSON.stringify(fields))]),acquirer).toString('base64url');
+    let lastWall=started;
     const checkElapsed=()=>{
       assertCurrent();
       const now=Date.now();
-      if(now<started||now>=g.expiresAt*1000||process.hrtime.bigint()-monotonic>=BigInt(budget)*1000000n)deny();
+      if(now<lastWall||now>=g.expiresAt*1000||process.hrtime.bigint()-monotonic>=BigInt(budget)*1000000n)deny();
+      lastWall=now;
       return now;
     };
     if(readback){
@@ -137,6 +139,16 @@ function execute(readback){
       const signature=Buffer.from(sig,'base64url');
       if(signature.toString('base64url')!==sig||!crypto.verify(null,
          Buffer.concat([CAPTURE_DOMAIN,Buffer.from(JSON.stringify(envelope.capture))]),crypto.createPublicKey(acquirer),signature))deny();
+      // flock applies to the inherited open file description. Keep it
+      // open in this controller through verification, signing and final
+      // authorization checks, not just inside the Java child.
+      readbackLock=fs.openSync('/snapshot',fs.constants.O_RDONLY|fs.constants.O_DIRECTORY|fs.constants.O_NOFOLLOW);
+      const locked=spawnSync('/bin/sh',['-ec','flock -s -n 3'],
+        {env:{PATH:'/usr/bin:/bin'},stdio:['ignore','ignore','ignore',readbackLock],timeout:1000,killSignal:'SIGKILL'});
+      if(locked.error||locked.status!==0)deny();
+      const lockStat=fs.fstatSync(readbackLock,{bigint:true}),mountStat=fs.statSync('/snapshot',{bigint:true});
+      if(lockStat.dev!==mountStat.dev||lockStat.ino!==mountStat.ino)deny();
+      checkElapsed();
       const result=spawnSync('/bin/sh',['/opt/paper/hosted-native-snapshot-verify.sh',a.snapshotId,hash],
         {env:{PATH:'/usr/bin:/bin',PAPER_NATIVE_ACQUISITION_EXPIRES_AT_MS:String(g.expiresAt*1000)},
           encoding:'utf8',timeout:budget,killSignal:'SIGKILL',maxBuffer:32768});
@@ -170,5 +182,8 @@ function execute(readback){
     return Object.freeze({outcome:'authorized_local_capture',snapshotId:a.snapshotId,captureAttestation,
       manifestSha256:match[1],acquisitionAuthorizationSha256:g.acquisitionAuthorizationSha256,
       providerVolumeIdentityVerified:false,independentCustodyCertified:false,canonicalCompletionAuthorized:false});
-  }finally{key?.fill(0);}
+  }finally{
+    key?.fill(0);
+    if(readbackLock!==undefined)fs.closeSync(readbackLock);
+  }
 }

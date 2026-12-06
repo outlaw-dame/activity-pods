@@ -127,6 +127,8 @@ test('signed acquisition binds exact operator grant, manifest and observer evide
   const rawObservation=signOfflineLocalObservation(f);
   const [event,seal,registration]=f.inspectorLine.split(' ').slice(1).map(x=>Buffer.from(x,'base64'));
   const ds=f.ticket.claim.dataset,r=a.reservationId;
+  const intent=Buffer.from(JSON.stringify([1,'paper.dataset.creation-intent.v1',a.storageServiceId,a.storageGenerationId,
+    a.ticketSha256,a.assemblerSha256,f.payload.toString('base64url'),f.signature.toString('base64url')]));
   // Synthetic bounded manifest; the separate actual Jena suite qualifies
   // physical content acquisition and destination readback.
   const files=new Map([
@@ -170,6 +172,19 @@ test('signed acquisition binds exact operator grant, manifest and observer evide
     {statement:statementFor(manifest,{12:readback+60000})},
     {now:grant.expiresAt*1000}]){
     assert.throws(()=>verify(bad),{code:'DATASET_SNAPSHOT_ACQUISITION_REFUSED'});
+  }
+  assert.equal(result.originalLayoutSha256,sha('layout'));
+  const expected=sha(JSON.stringify([ds,r,sha('layout'),[...files.keys()].sort().map(n=>[n,files.get(n).length,sha(files.get(n))])]));
+  assert.equal(result.scopedContentSha256,expected);
+  // Even a freshly signed statement cannot authorize contradictory
+  // generation, exact historical slot, or registration-linked metadata.
+  for(const name of ['native-intent/generation','native-intent/dataset-'+ds,'native-intent/reservation-'+r,
+    'configuration/'+ds+'.ttl','native-intent/configuration-'+r,'native-intent/layout-'+r]){
+    const previous=files.get(name);
+    files.set(name,Buffer.concat([previous,Buffer.from('x')]));
+    const changed=manifestFor();
+    assert.throws(()=>verify({manifest:changed,statement:statementFor(changed)}),{code:'DATASET_SNAPSHOT_ACQUISITION_REFUSED'});
+    files.set(name,previous);
   }
   files.set('native-intent/event-'+r,Buffer.from('different event'));
   const substituted=manifestFor();

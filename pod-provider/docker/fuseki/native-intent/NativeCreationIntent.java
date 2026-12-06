@@ -93,6 +93,14 @@ public final class NativeCreationIntent {
     private static PosixFileAttributes attrs(Path path) throws IOException {
         return Files.readAttributes(path, PosixFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
     }
+    private static long links(Path file) throws IOException {
+        return ((Number)Files.getAttribute(file,"unix:nlink",LinkOption.NOFOLLOW_LINKS)).longValue();
+    }
+    private static boolean stable(PosixFileAttributes before,PosixFileAttributes after) {
+        return before.fileKey()!=null && before.fileKey().equals(after.fileKey()) && after.isRegularFile() &&
+            before.size()==after.size() && before.owner().equals(after.owner()) &&
+            before.permissions().equals(after.permissions()) && before.lastModifiedTime().equals(after.lastModifiedTime());
+    }
     private void checkRoot() throws IOException {
         PosixFileAttributes a = attrs(root);
         if (!a.isDirectory() || rootKey == null || !rootKey.equals(a.fileKey())
@@ -101,12 +109,13 @@ public final class NativeCreationIntent {
         Path marker = root.resolve("generation");
         PosixFileAttributes m = attrs(marker);
         byte[] expected = utf8(service + "\n" + generation + "\n");
-        if (!m.isRegularFile() || !owner.equals(m.owner()) || !m.permissions().equals(PRIVATE_FILE)
+        if (!m.isRegularFile() || m.fileKey()==null || links(marker)!=1 || !owner.equals(m.owner()) || !m.permissions().equals(PRIVATE_FILE)
             || m.size() != expected.length) throw refused();
         try (FileChannel file = FileChannel.open(marker, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) {
             ByteBuffer b = ByteBuffer.allocate(expected.length + 1);
             while (b.hasRemaining() && file.read(b) > 0) { /* bounded regular file */ }
-            if (b.position() != expected.length || !Arrays.equals(expected, Arrays.copyOf(b.array(), b.position())))
+            if (b.position() != expected.length || !stable(m,attrs(marker)) || links(marker)!=1 ||
+                !Arrays.equals(expected, Arrays.copyOf(b.array(), b.position())))
                 throw refused();
         }
     }
@@ -238,12 +247,12 @@ public final class NativeCreationIntent {
         checkRoot();
         Path file = root.resolve(name);
         PosixFileAttributes a = attrs(file);
-        if (!a.isRegularFile() || !owner.equals(a.owner()) || !a.permissions().equals(PRIVATE_FILE) ||
+        if (!a.isRegularFile() || a.fileKey()==null || links(file)!=1 || !owner.equals(a.owner()) || !a.permissions().equals(PRIVATE_FILE) ||
             a.size() < 1 || a.size() > 4096) throw refused();
         try (FileChannel ch = FileChannel.open(file,StandardOpenOption.READ,LinkOption.NOFOLLOW_LINKS)) {
             ByteBuffer b = ByteBuffer.allocate((int)a.size()+1);
             while (b.hasRemaining() && ch.read(b) > 0) { /* bounded */ }
-            if (b.position() != a.size()) throw refused();
+            if (b.position() != a.size() || !stable(a,attrs(file)) || links(file)!=1) throw refused();
             checkRoot();
             return Arrays.copyOf(b.array(),b.position());
         }

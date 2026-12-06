@@ -7,8 +7,9 @@
 import https from 'node:https';
 import {makePrivateResolver,isPrivateAddress} from './hosted-private-resolver.mjs';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { randomInt } from 'node:crypto';
+import { randomInt, createHash } from 'node:crypto';
 import { verifyScopedDatasetClaim } from './dataset-claim-codec.mjs';
+import { encodeNativeDatasetClaim } from './dataset-native-claim-wire.mjs';
 
 const DATASET = /^claimtest-[a-z0-9]{8,24}$/u;
 const MAX_BODY = 16384;
@@ -26,18 +27,31 @@ export {isPrivateAddress as isPrivateFusekiAddress};
 
 // Internal test seam: production composition supplies only the signed
 // configuration, pinned TLS loader and default OS resolver.
-export function makeHostedFusekiRequest({ config, transport, lookup }) {
+export function makeHostedFusekiRequest({ config, transport, lookup, template }) {
+  const native = config.authorization.nativeStorage;
+  if (native && (config.credentials.fusekiAdminUsername !== 'hosted-provisioner' ||
+      typeof template !== 'string' || createHash('sha256').update(template).digest('hex') !== native.templateSha256)) throw refused();
   const resolve = makePrivateResolver({lookup,unavailable:refused});
   const { fusekiAdminUsername, fusekiAdminPassword } = config.credentials;
   const authorization = 'Basic ' + Buffer.from(fusekiAdminUsername + ':' + fusekiAdminPassword).toString('base64');
-  return async function request({ dataset, assembler, assertClaimCurrent }) {
+  return async function request({ dataset, assembler, ticket, assertClaimCurrent }) {
     if (!DATASET.test(dataset) || typeof assertClaimCurrent !== 'function' ||
         (assembler !== undefined && (typeof assembler !== 'string' ||
           Buffer.byteLength(assembler) > MAX_BODY))) throw refused();
+    const write = assembler !== undefined;
+    let nativeHeaders;
+    if (native && write) {
+      const encoded = encodeNativeDatasetClaim({ticket,issuerPublicKey:config.credentials.claimIssuerPublicKey,
+        providerOrigin:config.authorization.origins.provider,issuerKeySha256:config.authorization.claimIssuerKeySha256,
+        template,templateSha256:native.templateSha256});
+      if (encoded.dataset !== dataset || encoded.body !== assembler ||
+          ticket.claim.expiresAtMs > config.authorization.expiresAt * 1000) throw refused();
+      nativeHeaders = {...encoded.headers,'x-paper-storage-service':native.serviceId,
+        'x-paper-storage-generation':native.generationId};
+    } else if (ticket !== undefined) throw refused();
     transport.assertCurrent();
     const address = await resolve(transport.domain);
     transport.assertCurrent();
-    const write = assembler !== undefined;
     return new Promise((resolveRequest,reject) => {
       let timer, settled = false;
       const finish = (error,value) => {
@@ -54,7 +68,7 @@ export function makeHostedFusekiRequest({ config, transport, lookup }) {
           host:transport.domain + ':' + transport.port, authorization,
           accept:'application/json', 'accept-encoding':'identity',
           'cache-control':'no-store', connection:'close',
-          ...(write ? {'content-type':'text/turtle','content-length':Buffer.byteLength(assembler)} : {})
+          ...(write ? (nativeHeaders ?? {'content-type':'text/turtle','content-length':Buffer.byteLength(assembler)}) : {})
         }
       }, async res => {
         try {
@@ -70,7 +84,7 @@ export function makeHostedFusekiRequest({ config, transport, lookup }) {
           }
           if (!res.complete) throw refused();
           transport.assertCurrent();
-          await assertClaimCurrent();
+          if (await assertClaimCurrent() !== true && native) throw refused();
           transport.assertCurrent();
           if (settled) throw refused();
           const status = res.statusCode;
@@ -101,11 +115,12 @@ export function makeHostedFusekiRequest({ config, transport, lookup }) {
             if (!socket.authorized) throw refused();
             transport.assertPeer(socket.getPeerCertificate());
             transport.assertCurrent();
-            await assertClaimCurrent();
+            if (await assertClaimCurrent() !== true && native) throw refused();
             transport.assertCurrent();
             if (settled || req.destroyed || socket.destroyed) throw refused();
             // Do not send headers or body before the pinned TLS handshake
             // and latest SQL scope check. No automatic retry or redirect.
+            if (native && write && Date.now() >= ticket.claim.expiresAtMs) throw refused();
             req.end(write ? assembler : undefined);
           } catch { req.destroy(); finish(refused()); }
         });
@@ -119,6 +134,8 @@ export function makeHostedFusekiRequest({ config, transport, lookup }) {
 export function makeHostedDatasetProvisioner({ config, authority, request, template, closeAuthority }) {
   if (typeof template !== 'string' || !template.includes('{dataset}') ||
       Buffer.byteLength(template) > MAX_BODY) throw refused();
+  const native = config.authorization.nativeStorage;
+  if (native && createHash('sha256').update(template).digest('hex') !== native.templateSha256) throw refused();
   let active = 0, closed = false;
   const verify = ticket => {
     if (closed) throw refused();
@@ -142,6 +159,7 @@ export function makeHostedDatasetProvisioner({ config, authority, request, templ
           verify(ticket);
           if (await authority.assertClaimCurrent(ticket) !== true) throw refused();
           verify(ticket);
+          return true;
         };
         const observe = async () => {
           for (let attempt=0; attempt<3; attempt++) {
@@ -166,7 +184,8 @@ export function makeHostedDatasetProvisioner({ config, authority, request, templ
         // Even a lost POST response must retain the durable pending row.
         // A subsequent request can observe but must never redispatch.
         const result = await request({dataset:proof.dataset,
-          assembler:template.replaceAll('{dataset}',proof.dataset),assertClaimCurrent});
+          assembler:template.replaceAll('{dataset}',proof.dataset),
+          ...(native ? {ticket} : {}),assertClaimCurrent});
         if (result !== 'acknowledged') throw refused();
         await assertClaimCurrent();
         const after = await observe();

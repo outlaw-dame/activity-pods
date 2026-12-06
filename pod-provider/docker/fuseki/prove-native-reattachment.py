@@ -24,9 +24,16 @@ def main():
             "PAPER_NATIVE_TEMPLATE_B64", "PAPER_NATIVE_TEMPLATE_SHA256"}
     require(set(receipt["environment"]) == keys)
     observed = subprocess.run(
-        ["sudo", "python3", str(Path(__file__).with_name("qualify-native-device-reattachment.py")),
+        ["sudo", "env", "PAPER_REATTACH_DISPOSABLE_DIAGNOSTICS=confirmed", "python3", str(Path(__file__).with_name("qualify-native-device-reattachment.py")),
          root, receipt["dataset"], receipt["reservation"], receipt["layoutSha256"]],
-        check=True, capture_output=True, timeout=95)
+        capture_output=True, timeout=95)
+    if observed.returncode != 0:
+        import re
+        for line in observed.stderr.decode("ascii", errors="replace").splitlines():
+            if re.fullmatch(r"REATTACH_DIAGNOSTIC [A-Za-z]+ line=[0-9]+", line):
+                print(line, file=sys.stderr)
+        raise RuntimeError("Read-only diagnostic failed")
+    print(f"REATTACH_PHASE {phase} diagnosticPassed=true", flush=True)
     value = json.loads(observed.stdout)
     require(value["generationTransitionAuthorized"] is False and value["restartAuthorized"] is False)
     native = subprocess.run(["docker", "run", "--rm", "--network", "none", "--read-only",
@@ -37,6 +44,9 @@ def main():
         "--entrypoint", "/bin/sh", "paper-fuseki-hosted-native:ci",
         "/opt/paper/hosted-native-gate-inspect.sh", receipt["dataset"], receipt["reservation"]],
         capture_output=True, timeout=30)
+    print(f"REATTACH_PHASE {phase} nativeExit={native.returncode} "
+          f"nativeRefusal={b'Native gate bootstrap refused' in native.stderr.splitlines()} "
+          f"launcherRefusal={b'Native evidence inspection refused' in native.stderr.splitlines()}", flush=True)
     if phase == "before":
         require(native.returncode == 0 and native.stdout.startswith(b"PAPER_LOCAL_EVENT "))
         require(value["deviceChanged"] is False and value["observedLayoutSha256"] == receipt["layoutSha256"])
@@ -60,5 +70,8 @@ if __name__ == "__main__":
     try:
         main()
     except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError):
-        print("Native reattachment proof refused", file=sys.stderr)
+        _, error, tb = sys.exc_info()
+        while tb.tb_next and tb.tb_next.tb_frame.f_code.co_filename == __file__:
+            tb = tb.tb_next
+        print(f"Native reattachment proof refused: {type(error).__name__} line={tb.tb_lineno}", file=sys.stderr)
         sys.exit(1)

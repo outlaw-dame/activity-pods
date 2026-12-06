@@ -627,7 +627,7 @@ try {
   await proveHostedArchiveReconciliation({directory,operator,baseText:recoveryEnvelope,ticket:recoveryTicket,
     ticketSha256:recoveryProof.sha256.toString('hex'),write,permit,
     revoke:()=>root.query('DELETE FROM '+permitTable+' WHERE login_name=$1 AND reservation_id=$2',[recoveryLogin,row.reservation_id])});
-  await proveHostedLocalObservation({directory,operator,baseText:recoveryEnvelope,ticket:recoveryTicket,
+  await proveHostedLocalObservation({directory,operator,baseText:recoveryEnvelope,ticket:recoveryTicket,issuerPublicKey:claim.publicKey,
     ticketSha256:recoveryProof.sha256.toString('hex'),write,permit,
     revoke:()=>root.query('DELETE FROM '+permitTable+' WHERE login_name=$1 AND reservation_id=$2',[recoveryLogin,row.reservation_id])});
   // Independent executable process, no supplied historical ticket or

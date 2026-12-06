@@ -557,7 +557,7 @@ async function makeHostedProvisioner(config) {
   try {
     config.assertCurrent();
     const service=makeHostedDatasetProvisioner({ config, authority, template,
-      request: makeHostedFusekiRequest({config,transport}), closeAuthority: authority.close });
+      request: makeHostedFusekiRequest({config,transport,template}), closeAuthority: authority.close });
     return Object.freeze({...service,assertCurrent(){config.assertCurrent();transport.assertCurrent();return true;}});
   } catch (error) { await authority.close(); throw error; }
 }

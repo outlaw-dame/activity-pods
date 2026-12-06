@@ -43,3 +43,11 @@ pending state. Next gate: independently controlled storage/clock
 observation with qualified physical durability and generation lineage;
 only then construct the existing native commit receipt and immutable
 custody contract. No live deployment or signup activation.
+
+The dedicated inspection launcher now enforces a read-only /fuseki mount,
+no nested mounts, no storage credentials or JVM injection variables, and a
+nonblocking shared lock on the exact same directory as the native/legacy
+writer's exclusive lock. The actual fixture rejects writable mounts,
+credential-bearing inspection and a concurrent current writer. These are
+local trust-boundary controls; exclusive custody and older-image exclusion
+remain independent operational requirements.

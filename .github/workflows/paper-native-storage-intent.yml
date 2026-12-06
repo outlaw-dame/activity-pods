@@ -5,6 +5,7 @@ on:
       - '.github/workflows/paper-native-storage-intent.yml'
       - 'pod-provider/docker/fuseki/native-intent/**'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-claim-codec.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-native-claim-wire.mjs'
   workflow_dispatch:
 permissions:
   contents: read
@@ -28,3 +29,26 @@ jobs:
           node-version: '22'
       - name: Real JVM and filesystem claim admission (no Jena mutation)
         run: node --test pod-provider/docker/fuseki/native-intent/native-creation-intent.test.mjs
+
+  pinned-runtime:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      PAPER_NATIVE_INTENT_IMAGE: semapps/jena-fuseki-webacl@sha256:e6098e796b8594353bd157ec9017976d65538e542884d3287390197208076561
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Inspect exact previously tested storage image JVM
+        run: |
+          docker pull "$PAPER_NATIVE_INTENT_IMAGE"
+          docker run --rm --network none --entrypoint java "$PAPER_NATIVE_INTENT_IMAGE" -version
+      - name: Exact native claim with real pinned image JVM and bind-mounted disposable journal
+        run: node --test --test-name-pattern='pinned image runtime' pod-provider/docker/fuseki/native-intent/native-creation-intent.test.mjs

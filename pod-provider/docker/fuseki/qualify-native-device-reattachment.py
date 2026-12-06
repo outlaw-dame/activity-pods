@@ -2,6 +2,7 @@
 """Read-only diagnostic for exact initial native Jena layout on a stopped disk.
 Never authorizes relocation, generation changes, restart or account completion.
 """
+import fcntl
 import hashlib
 import json
 import os
@@ -60,7 +61,44 @@ def read_hash(path, before, limit, deadline, keep=False):
     require(stamp(path.lstat()) == stamp(before))
     return h.hexdigest(), bytes(raw)
 
+def mount_boundary(root):
+    # The source is a subtree of the whole-device readonly ext4 mount.
+    # Require a unique deepest covering mount and readonly superblock.
+    rows = [line.split() for line in Path("/proc/self/mountinfo").read_text().splitlines()]
+    covering = []
+    for row in rows:
+        target = row[4]
+        require(not target.startswith(str(root) + "/"))
+        if target == "/" or str(root) == target or str(root).startswith(target + "/"):
+            covering.append(row)
+    require(covering)
+    depth = max(len(row[4]) for row in covering)
+    selected = [row for row in covering if len(row[4]) == depth]
+    require(len(selected) == 1)
+    row = selected[0]
+    sep = row.index("-")
+    require(row[sep+1] == "ext4" and "ro" in row[5].split(",") and
+            "ro" in row[sep+3].split(",") and
+            not set(row[5].split(",")) & {"rw"})
+    dev = root.stat().st_dev
+    require(row[2] == f"{os.major(dev)}:{os.minor(dev)}")
+    return tuple(row)
+
 def inspect(root, dataset, reservation, expected_layout):
+    require(root.is_absolute() and root.resolve(strict=True) == root and
+            not any(c.isspace() or c == chr(92) for c in str(root)))
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        require(identity(os.fstat(fd)) == identity(root.lstat()))
+        mount = mount_boundary(root)
+        result = inspect_locked(root, dataset, reservation, expected_layout)
+        require(mount_boundary(root) == mount and identity(os.fstat(fd)) == identity(root.lstat()))
+        return result
+    finally:
+        os.close(fd)
+
+def inspect_locked(root, dataset, reservation, expected_layout):
     require(DATASET.fullmatch(dataset) and UUID.fullmatch(reservation) and HEX.fullmatch(expected_layout))
     require(root.is_absolute() and root.resolve(strict=True) == root)
     deadline = time.monotonic() + 90

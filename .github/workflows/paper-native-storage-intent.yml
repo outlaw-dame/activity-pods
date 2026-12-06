@@ -5,6 +5,7 @@ on:
       - '.github/workflows/paper-native-storage-intent.yml'
       - 'pod-provider/docker/fuseki/native-intent/**'
       - 'pod-provider/docker/fuseki/hosted-native-java17*'
+      - 'pod-provider/docker/fuseki/hosted-native-gate*'
       - 'pod-provider/docker/fuseki/hosted-rehearsal-entrypoint.sh'
       - 'pod-provider/backend/scripts/proof-hosted-fuseki-role-image.mjs'
       - 'pod-provider/backend/package-lock.json'
@@ -89,4 +90,28 @@ jobs:
       - name: Install existing locked SemApps template dependencies
         run: npm ci --prefix pod-provider/backend --ignore-scripts --no-audit --no-fund
       - name: Reuse actual Jena native TLS, WebACL, restart and rotation acceptance
+        run: node pod-provider/backend/scripts/proof-hosted-fuseki-role-image.mjs
+      - name: Compile native gate against exact candidate Jena distribution
+        run: |
+          set -euo pipefail
+          source=pod-provider/docker/fuseki/native-intent
+          classes=pod-provider/docker/fuseki/native-classes
+          work="$(mktemp -d)"
+          cid="$(docker create "$PAPER_NATIVE_INTENT_IMAGE")"
+          trap 'docker rm -f "$cid" >/dev/null 2>&1 || true; rm -rf "$work" "$classes"' EXIT
+          docker cp "$cid:/jena-fuseki" "$work/jena"
+          mkdir -p "$classes"
+          jar="$work/jena/fuseki-server.jar"
+          if [ ! -f "$jar" ]; then
+            set -- "$work"/jena/jena-fuseki-server-*.jar
+            test "$#" -eq 1 && test -f "$1"
+            jar="$1"
+          fi
+          javac --release 17 -cp "$jar:$work/jena/extra/*" -d "$classes" \
+            "$source/NativeCreationIntent.java" "$source/NativeClaimGate.java" "$source/ActionDatasets.java"
+          docker build -f pod-provider/docker/fuseki/hosted-native-gate.dockerfile \
+            -t paper-fuseki-hosted-native:ci pod-provider
+      - name: Actual signed native Jena creation and broad admin refusal
+        env:
+          PAPER_NATIVE_GATE_PROOF: confirmed
         run: node pod-provider/backend/scripts/proof-hosted-fuseki-role-image.mjs

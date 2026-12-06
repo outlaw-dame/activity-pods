@@ -44,11 +44,12 @@ export async function proveHostedArchiveReconciliation({directory,operator,baseT
     GetObjectCommand:{VersionId:versionId,Body:raw}
   };
   const commands=Object.fromEntries(Object.keys(values).map(n=>[n,class{constructor(input){this.name=n;this.input=input;}}]));
-  let calls=[],withdraw=false;
+  let calls=[],withdraw=false,withdrawArchive=false;
   const reader={async send(command,{abortSignal}){
     assert.equal(abortSignal.aborted,false);assert.equal(command.input.Bucket,bucket);
     assert(Object.hasOwn(values,command.name));calls.push(command.name);
     if(withdraw&&command.name==='GetBucketVersioningCommand')await revoke();
+    if(withdrawArchive&&command.name==='GetObjectCommand')await fs.unlink(authorizationFile);
     return values[command.name];
   }};
   const observe=()=>observeHostedArchivedClaim({authorizationFile,witnessPublicKey:witness.publicKey,reader,commands});
@@ -65,10 +66,16 @@ export async function proveHostedArchiveReconciliation({directory,operator,baseT
     assert(calls.includes('GetBucketVersioningCommand'));assert(!calls.includes('GetObjectCommand'));
     await permit();withdraw=false;calls=[];
     assert.equal((await observe()).sqlPendingPermitVerified,true);
-    await fs.unlink(authorizationFile);calls=[];
+    withdrawArchive=true;calls=[];
+    await assert.rejects(observe(),{code:'HOSTED_ARCHIVE_RECONCILIATION_REFUSED'});
+    assert(calls.includes('GetObjectCommand'));
+    // A file withdrawal during the body read must not admit a later HEAD.
+    assert.equal(calls.filter(n=>n==='HeadObjectCommand').length,1);
+    calls=[];
     await assert.rejects(observe(),{code:'HOSTED_ARCHIVE_RECONCILIATION_REFUSED'});assert.equal(calls.length,0);
     console.log('HOSTED_ARCHIVE_SQL_OBSERVATION '+JSON.stringify({realPg18:true,exactRetainedTicket:true,
       permitBeforeAndAfterArchiveIO:true,permitWithdrawalDenied:true,authorizationWithdrawalDenied:true,
+      inFlightArchiveAuthorizationWithdrawalDenied:true,
       syntheticArchive:true,independentStorageCommit:false,canonicalCompletion:false,productionReleased:false}));
   }finally{await fs.rm(authorizationFile,{force:true});}
 }

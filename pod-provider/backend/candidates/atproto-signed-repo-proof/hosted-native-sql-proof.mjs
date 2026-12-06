@@ -1,0 +1,171 @@
+/** Disposable real PG18 + real pinned Jena native TLS proof.
+ * No live infrastructure. The test-only lost-ack seam is after the actual
+ * transport returns, not a claim that a packet was lost on the wire.
+ */
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import {execFileSync,spawn} from 'node:child_process';
+import {once} from 'node:events';
+import {fileURLToPath} from 'node:url';
+import {setTimeout as sleep} from 'node:timers/promises';
+import {openHostedDatasetProvisioner,openHostedDatasetClaimAuthority} from './account-reservation-authority.mjs';
+import {makeHostedDatasetProvisioner,makeHostedFusekiRequest,isPrivateFusekiAddress} from './hosted-fuseki-provisioning.mjs';
+import {verifyScopedDatasetClaimMaterial} from './dataset-claim-codec.mjs';
+import helperConfig from '../../utils/paper-hosted-helper-config.js';
+import transportLoader from '../../utils/paper-hosted-helper-transport.js';
+import mode from '../../utils/paper-release-mode.js';
+
+const DOMAIN='paper-fuseki.railway.internal';
+const IMAGE='paper-fuseki-hosted-native:ci';
+const hash=bytes=>crypto.createHash('sha256').update(bytes).digest('hex');
+const pin=pem=>hash(new crypto.X509Certificate(pem).raw);
+export async function proveHostedNativeSql({savedEnv,directory,operator,configFor,ticket,publicKey,root}) {
+  assert.equal(savedEnv.NODE_ENV,'test');
+  assert.equal(savedEnv.PAPER_HOSTED_NATIVE_SQL_FIXTURE,'confirmed');
+  assert(savedEnv.RUNNER_TEMP?.startsWith('/'));
+  assert(directory.startsWith(savedEnv.RUNNER_TEMP+'/'));
+  const id=crypto.randomBytes(8).toString('hex'),name='paper-native-sql-'+id,volume=name;
+  const dir=await fs.mkdtemp(path.join(directory,'native-sql-'));
+  const file=n=>path.join(dir,n);
+  const admin=crypto.randomBytes(32).toString('hex'),data=crypto.randomBytes(32).toString('hex');
+  const tlsPassword=crypto.randomBytes(32).toString('hex');
+  const generation=crypto.randomUUID(),service=crypto.randomUUID();
+  const {default:template}=await import('@semapps/triplestore/dist/templates/secure-dataset.ttl.js');
+  const origin=ticket.claim.ownerWebid.slice(0,-ticket.claim.dataset.length-1);
+  const material=verifyScopedDatasetClaimMaterial(ticket,publicKey,origin);
+  const spki=publicKey.export({type:'spki',format:'der'});
+  const scope={serviceId:service,generationId:generation,templateSha256:hash(template)};
+  const openssl=(...args)=>execFileSync('openssl',args,{env:{...savedEnv,PAPER_NATIVE_TEST_P12:tlsPassword},
+    stdio:'ignore',timeout:15000});
+  const docker=(...args)=>execFileSync('docker',args,{env:savedEnv,encoding:'utf8',
+    timeout:30000,stdio:['ignore','pipe','pipe']}).trim();
+  const remove=()=>{try{docker('rm','-f',name);}catch{/* disposable cleanup */}};
+  const resources=[],children=[];
+  let previousEnv={...process.env};
+  try {
+    openssl('req','-x509','-newkey','rsa:2048','-nodes','-days','1','-keyout',file('ca.key'),'-out',file('ca.pem'),
+      '-subj','/CN=Disposable native SQL CA','-addext','basicConstraints=critical,CA:TRUE','-addext','keyUsage=critical,keyCertSign,cRLSign');
+    openssl('req','-new','-newkey','rsa:2048','-nodes','-keyout',file('server.key'),'-out',file('server.csr'),'-subj','/CN='+DOMAIN);
+    await fs.writeFile(file('server.ext'),'basicConstraints=critical,CA:FALSE\nsubjectAltName=DNS:'+DOMAIN+'\nextendedKeyUsage=serverAuth\n');
+    openssl('x509','-req','-in',file('server.csr'),'-CA',file('ca.pem'),'-CAkey',file('ca.key'),'-set_serial','1',
+      '-days','1','-extfile',file('server.ext'),'-out',file('server.pem'));
+    openssl('pkcs12','-export','-inkey',file('server.key'),'-in',file('server.pem'),'-certfile',file('ca.pem'),
+      '-out',file('server.p12'),'-passout','env:PAPER_NATIVE_TEST_P12');
+    const ca=await fs.readFile(file('ca.pem')),cert=await fs.readFile(file('server.pem'));
+    const bundle=(await fs.readFile(file('server.p12'))).toString('base64');
+    await fs.chmod(file('ca.pem'),0o600);await fs.unlink(file('ca.key'));await fs.unlink(file('server.key'));
+    docker('volume','create',volume);
+    const storageEnv={PAPER_FUSEKI_MODE:'hosted-rehearsal',PAPER_FUSEKI_GENERATION_ID:generation,
+      PAPER_FUSEKI_PROVISIONER_PASSWORD:admin,PAPER_FUSEKI_DATA_PASSWORD:data,
+      PAPER_FUSEKI_TLS_PASSWORD:tlsPassword,PAPER_FUSEKI_TLS_PKCS12_B64:bundle,
+      PAPER_NATIVE_GATE_MODE:'hosted-native-claim-candidate',PAPER_NATIVE_PROVIDER_ORIGIN:origin,
+      PAPER_NATIVE_STORAGE_SERVICE_ID:service,PAPER_NATIVE_ISSUER_SPKI_B64:spki.toString('base64'),
+      PAPER_NATIVE_ISSUER_SHA256:hash(spki),PAPER_NATIVE_TEMPLATE_B64:Buffer.from(template).toString('base64'),
+      PAPER_NATIVE_TEMPLATE_SHA256:scope.templateSha256};
+    function start(){
+      docker('run','-d','--name',name,'--network','bridge',
+        '--mount','type=volume,src='+volume+',dst=/fuseki,volume-nocopy',
+        '--tmpfs','/dev/shm:rw,nosuid,nodev,noexec,size=1m,mode=1777',
+        '--memory','1536m','--pids-limit','512',
+        ...Object.entries(storageEnv).flatMap(([k,v])=>['-e',k+'='+v]),IMAGE);
+    }
+    const address=()=>docker('inspect','-f','{{(index .NetworkSettings.Networks "bridge").IPAddress}}',name);
+    async function ready(){
+      for(let i=0;i<50;i++){
+        if(docker('inspect','-f','{{.State.Running}}',name)!=='true')throw Error('Native storage stopped');
+        try{docker('exec',name,'wget','--no-check-certificate','-q','-T','1','-O','/dev/null','https://127.0.0.1:3443/$/ping');return;}
+        catch{/* readiness only; actual requests below enforce pins */}
+        await sleep(250);
+      }
+      throw Error('Native storage startup deadline');
+    }
+    start();await ready();
+    const base=await configFor('dataset-admin');
+    const payload=JSON.parse(Buffer.from(JSON.parse(base.authorization).payload,'base64url').toString());
+    Object.assign(payload,{v:5,fuseki:'https://'+DOMAIN+':3443',
+      fusekiTls:{caSha256:pin(ca),certSha256:pin(cert)},nativeStorage:scope});
+    const sign=value=>{const bytes=Buffer.from(JSON.stringify(value));return JSON.stringify({
+      payload:bytes.toString('base64url'),signature:crypto.sign(null,bytes,operator.privateKey).toString('base64url')});};
+    const authFile=process.env.PAPER_HELPER_AUTHORIZATION_FILE,configFile=process.env.PAPER_HELPER_CONFIG_FILE;
+    const write=(file,body)=>fs.writeFile(file,body,{mode:0o600});
+    const envelope=sign(payload);
+    const configRaw=JSON.stringify({...JSON.parse(base.config),fusekiAdminPassword:admin,podDataPassword:data});
+    await write(configFile,configRaw);process.env.PAPER_HELPER_TRANSPORT_FILE=file('ca.pem');
+    const currentConfig=()=>helperConfig.loadHostedHelperConfig('dataset-admin');
+    const dataset=material.proof.dataset;
+    const ledger=async()=>{
+      const result=await root.query('SELECT state,reservation_id,owner_webid,signed_ticket_sha256,signed_ticket_payload,signed_ticket_signature FROM paper_dataset_admin_proof.claims WHERE dataset=$1',[dataset]);
+      return result.rows;
+    };
+    // Refuse wrong role, identical IDs, bad digest, unsigned modification,
+    // and template drift before consuming the real reservation.
+    for(const patch of [{nativeStorage:{...scope,generationId:service}},
+      {nativeStorage:{...scope,serviceId:payload.railwayServiceId}},
+      {nativeStorage:{...scope,templateSha256:'not-a-digest'}},
+      {role:'coordinator'},{nativeStorage:{...scope,extra:true}}]){
+      await write(authFile,sign({...payload,...patch}));
+      assert.throws(currentConfig);
+    }
+    await write(authFile,sign({...payload,nativeStorage:{...scope,templateSha256:'0'.repeat(64)}}));
+    await assert.rejects(openHostedDatasetProvisioner());
+    assert.deepEqual(await ledger(),[]);
+    await write(authFile,envelope);
+    const config=currentConfig();
+    assert.deepEqual(config.authorization.nativeStorage,scope);
+    const transport=transportLoader.loadHostedFusekiTransport(config);
+    // Exact private resolver result comes from the disposable Docker network.
+    // Production composition uses OS DNS, which the earlier PG/TLS suite tests.
+    let ip=address();assert(isPrivateFusekiAddress(ip));
+    const request=makeHostedFusekiRequest({config,transport,template,lookup:async()=>[{address:ip,family:4}]});
+    const a=await openHostedDatasetClaimAuthority(),b=await openHostedDatasetClaimAuthority();
+    resources.push(a,b);
+    let posts=0,reads=0,ackLost=0;
+    const open=authority=>makeHostedDatasetProvisioner({config,authority,template,closeAuthority:authority.close,
+      request:async input=>{
+        if(input.assembler===undefined){reads++;return request(input);}
+        posts++;
+        const result=await request(input);
+        assert.equal(result,'acknowledged');
+        ackLost++;throw Error('Disposable coordinator acknowledgment loss');
+      }});
+    const first=open(a),second=open(b);
+    const results=await Promise.allSettled([first.provision(ticket),second.provision(ticket)]);
+    assert.equal(posts,1);assert.equal(ackLost,1);
+    assert(results.some(x=>x.status==='rejected'&&x.reason?.code==='HOSTED_DATASET_RECONCILIATION_REQUIRED'));
+    for(const x of results)if(x.status==='fulfilled')assert.equal(x.value.outcome,'reconcile_required');
+    const expectedRow={state:'pending',reservation_id:material.proof.reservationId,owner_webid:material.proof.ownerWebid,
+      signed_ticket_sha256:material.proof.sha256,signed_ticket_payload:material.payload,signed_ticket_signature:material.signature};
+    assert.deepEqual(await ledger(),[expectedRow]);
+    assert.equal(docker('exec',name,'test','-f','/fuseki/native-intent/registered-'+material.proof.reservationId),'');
+    const nativeSlot=docker('exec',name,'cat','/fuseki/native-intent/dataset-'+dataset);
+    const fields=JSON.parse(nativeSlot);
+    assert.deepEqual(fields,[1,'paper.dataset.creation-intent.v1',service,generation,
+      material.proof.sha256.toString('hex'),hash(template.replaceAll('{dataset}',dataset)),
+      material.payload.toString('base64url'),ticket.signature]);
+    await first.close();await second.close();
+    remove();start();await ready();ip=address();assert(isPrivateFusekiAddress(ip));
+    const fresh=await openHostedDatasetClaimAuthority();resources.push(fresh);
+    const reopened=open(fresh);
+    assert.deepEqual(await reopened.provision(ticket),{outcome:'reconcile_required',observation:'present_active'});
+    assert.equal(posts,1);assert.deepEqual(await ledger(),[expectedRow]);
+    const before=reads;
+    await fs.unlink(authFile);
+    await assert.rejects(reopened.provision(ticket));assert.equal(reads,before);assert.equal(posts,1);
+    await write(authFile,envelope);
+    assert.deepEqual(await reopened.provision(ticket),{outcome:'reconcile_required',observation:'present_active'});
+    assert.equal(posts,1);
+    await reopened.close();
+    console.log('HOSTED_NATIVE_SQL_DISPATCH '+JSON.stringify({realPg18:true,realJena:true,signedV5:true,
+      pinnedPrivateTls:true,exactNativeScope:true,onePostAcrossPools:true,coordinatorAckLost:true,
+      actualNativeIntentBound:true,persistentRestart:true,authorizationWithdrawalDenied:true,pendingLedger:true,
+      independentCreationProvenance:false,productionReleased:false}));
+  } finally {
+    await Promise.allSettled(resources.map(r=>r.close()));
+    remove();try{docker('volume','rm',volume);}catch{/* disposable cleanup */}
+    await fs.rm(dir,{recursive:true,force:true});
+    for(const key of Object.keys(process.env))delete process.env[key];
+    Object.assign(process.env,previousEnv);
+  }
+}

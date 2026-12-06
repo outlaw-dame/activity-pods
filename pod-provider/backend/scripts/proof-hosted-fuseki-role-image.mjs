@@ -196,6 +196,10 @@ function proveSnapshotCapture(reservation,expectedIntent){
     assert.throws(()=>capture(crypto.randomUUID(),volume,true,mounts(),crypto.randomUUID()));
     assert.throws(()=>capture(crypto.randomUUID(),volume,true,['--mount','type=volume,src='+volume+',dst=/snapshot,volume-nocopy']));
     assert.equal(change('find /snapshot -mindepth 1 -maxdepth 1 | wc -l'),'0');
+    assert.equal(docker(...sandbox,'--mount','type=volume,src='+volume+',dst=/fuseki,readonly,volume-nocopy',
+      '--tmpfs','/snapshot:rw,nosuid,nodev,size=1m,mode=0700',...sourceEnv,'--entrypoint','/bin/sh',image,'-ec',
+      'rc=0; /bin/sh /opt/paper/hosted-native-gate-inspect.sh "$1" "$2" "$3" >/dev/null 2>/tmp/refusal || rc=$?; test "$rc" = 65; grep -qx "Scoped snapshot destination capacity insufficient" /tmp/refusal; test -z "$(ls -A /snapshot)"; echo capacity-refused',
+      'fixture',dataset,reservation,crypto.randomUUID()),'capacity-refused');
     const output=capture().split('\n').find(l=>l.startsWith('PAPER_SCOPED_SNAPSHOT '));
     assert(output);const hash=output.split(' ')[1];assert.match(hash,/^[a-f0-9]{64}$/u);
     assert.equal(verify(hash),'PAPER_SCOPED_SNAPSHOT_VERIFIED '+hash);
@@ -232,7 +236,7 @@ function proveSnapshotCapture(reservation,expectedIntent){
     change('printf "%s" "$2" > "$1"; printf "%s" "$4" > "$3"',gp,original,mp,manifest);
     assert.equal(verify(hash),'PAPER_SCOPED_SNAPSHOT_VERIFIED '+hash);
     assert.equal(verify(hash),'PAPER_SCOPED_SNAPSHOT_VERIFIED '+hash);
-    console.log('NATIVE_SCOPED_SNAPSHOT actualJena=true stoppedSource=true scopedCopy=true separateDestination=true exactContentReadback=true replayRefused=true tamperRefused=true sameLengthTamperRefused=true rehashedWrongGenerationRefused=true missingFileRefused=true extraFileRefused=true sourceAliasRefused=true independentCustody=false physicalCommitProvenance=false');
+    console.log('NATIVE_SCOPED_SNAPSHOT actualJena=true stoppedSource=true scopedCopy=true separateDestination=true exactContentReadback=true replayRefused=true tamperRefused=true sameLengthTamperRefused=true rehashedWrongGenerationRefused=true missingFileRefused=true extraFileRefused=true sourceAliasRefused=true capacityRefusedBeforeAllocation=true independentCustody=false physicalCommitProvenance=false');
   }finally{try{docker('volume','rm',dest);}catch{/* disposable cleanup */}}
 }
 async function proveAuthorizedCapture(intent,fields){

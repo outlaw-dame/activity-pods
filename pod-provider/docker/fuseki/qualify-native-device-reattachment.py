@@ -197,6 +197,12 @@ def main():
         print(json.dumps(inspect(Path(sys.argv[1]), *sys.argv[2:]), separators=(",", ":")))
     except (OSError, ValueError, UnicodeError):
         print("Native relocation assessment refused", file=sys.stderr)
+        if os.environ.get("PAPER_REATTACH_DISPOSABLE_DIAGNOSTICS") == "confirmed":
+            _, error, tb = sys.exc_info()
+            while tb.tb_next and tb.tb_next.tb_frame.f_code.co_filename == __file__:
+                tb = tb.tb_next
+            # Only exception class and source line; no path, record or key.
+            print(f"REATTACH_DIAGNOSTIC {type(error).__name__} line={tb.tb_lineno}", file=sys.stderr)
         return 1
     return 0
 

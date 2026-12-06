@@ -10,7 +10,9 @@ import {execFileSync} from 'node:child_process';
 import {setTimeout as sleep} from 'node:timers/promises';
 import transportLoader from '../utils/paper-hosted-helper-transport.js';
 import {makeHostedFusekiRequest,makeHostedDatasetProvisioner} from '../candidates/atproto-signed-repo-proof/hosted-fuseki-provisioning.mjs';
-import {signScopedDatasetClaim} from '../candidates/atproto-signed-repo-proof/dataset-claim-codec.mjs';
+import {signScopedDatasetClaim,recoverExpiredScopedDatasetClaim} from '../candidates/atproto-signed-repo-proof/dataset-claim-codec.mjs';
+import {verifySignedSnapshotAcquisition} from '../candidates/atproto-signed-repo-proof/dataset-signed-snapshot-acquisition.mjs';
+import releaseMode from '../utils/paper-release-mode.js';
 import {encodeNativeDatasetClaim} from '../candidates/atproto-signed-repo-proof/dataset-native-claim-wire.mjs';
 import {verifyNativeLocalEvent} from '../candidates/atproto-signed-repo-proof/dataset-native-local-event.mjs';
 import {verifySignedLocalObservation} from '../candidates/atproto-signed-repo-proof/dataset-signed-local-observation.mjs';
@@ -298,6 +300,65 @@ async function proveAuthorizedCapture(intent,fields){
       '/opt/paper/hosted-native-snapshot-verify.sh',snapshot,result.manifestSha256),
       'PAPER_SCOPED_SNAPSHOT_VERIFIED '+result.manifestSha256);
     assert.throws(()=>run(true));
+    const capture=JSON.stringify(result.captureAttestation);
+    put(input,'capture.json',capture);
+    const readback=(fixture=true,extra=[],readOnly=true)=>docker(...sandbox,...extra,...mount(dest,'/snapshot',readOnly),
+      ...mount(input,'/input'),...mount(keys,'/keys'),
+      ...(fixture?['--entrypoint','/usr/bin/env',image,'-i','NODE_ENV=production','LD_LIBRARY_PATH=/opt/paper/node-lib',
+        '/usr/local/bin/node','--input-type=module','-e',
+        'import mode from '+JSON.stringify(modePath)+';mode._resetForTests({trustedKeys:[process.argv[1]]});process.execArgv=[];'+
+        'const {executeAuthorizedReadback}=await import('+JSON.stringify(runtime)+');console.log(JSON.stringify(executeAuthorizedReadback()));',trust]:[image,'readback']));
+    assert.throws(()=>readback(false));
+    assert.throws(()=>readback(true,source));
+    assert.throws(()=>readback(true,[],false));
+    const holder='paper-readback-lock-'+tag;
+    try{
+      docker('run','-d','--name',holder,'--network','none',...mount(dest,'/snapshot',false),
+        '--entrypoint','/bin/sh',image,'-ec','exec 8</snapshot; flock -n 8; echo held; exec sleep 120');
+      let held=false;
+      for(let i=0;i<20;i++){if(docker('logs',holder)==='held'){held=true;break;}await sleep(100);}
+      assert(held);
+      assert.throws(()=>readback());
+    }finally{try{docker('rm','-f',holder);}catch{/* fixture cleanup */}}
+    const forged=JSON.parse(capture);forged.capture[9]='0'.repeat(64);
+    put(input,'capture.json',JSON.stringify(forged));assert.throws(()=>readback());put(input,'capture.json',capture);
+    const component=snapshot+'/databases/'+dataset+'/Data-0001/SPO.dat';
+    change(dest,'cp "/private/$1" /private/backup; printf x >> "/private/$1"',component);
+    assert.throws(()=>readback());
+    change(dest,'cat /private/backup > "/private/$1"; rm /private/backup',component);
+    const signed=JSON.parse(readback());
+    const statement=signed.statement,expected=[1,'paper.dataset.snapshot-acquisition.v1',sha(grantText),sha(observationText),
+      snapshot,observation.challenge,identities[0],identities[1],keyPin(acquirer.publicKey),result.manifestSha256,intent[4]];
+    assert.deepEqual(statement.acquisition.slice(0,11),expected);
+    assert.equal(statement.acquisition[11],result.captureAttestation.capture[11]);
+    assert(statement.acquisition[12]>=statement.acquisition[11]&&statement.acquisition[12]<grant.expiresAt*1000);
+    assert(crypto.verify(null,Buffer.concat([Buffer.from('paper:dataset-snapshot-acquisition:v1\0'),
+      Buffer.from(JSON.stringify(statement.acquisition))]),acquirer.publicKey,Buffer.from(statement.signature,'base64url')));
+    assert.equal(signed.independentCustodyCertified,false);
+    assert.equal(signed.canonicalCompletionAuthorized,false);
+    // Cross the existing verifier boundary with the actual copied records.
+    // Disposable observer signature only; not separately administered custody.
+    const readFile=n=>Buffer.from(change(dest,'base64 < "/private/$1" | tr -d "\\n"',snapshot+'/'+n),'base64');
+    const manifest=readFile('manifest.tsv'),event=readFile('native-intent/event-'+r),
+      seal=readFile('native-intent/sealed-'+r),registration=readFile('native-intent/registered-'+r);
+    const {ticket}=recoverExpiredScopedDatasetClaim(Buffer.from(intent[6],'base64url'),
+      Buffer.from(intent[7],'base64url'),issuer.publicKey,providerOrigin);
+    const rawObservation=fixtureSignedLocalObservation({event,seal,registration,ticket,
+      authorization:{...observation,providerOrigin,observationAuthorizationSha256:sha(observationText)},
+      observerPrivateKey:observer.privateKey,observedAtMs:Date.now()});
+    const env={NODE_ENV:'production',PAPER_RELEASE_MODE:'hosted-staging-helper',
+      RAILWAY_PROJECT_ID:base.railwayProjectId,RAILWAY_ENVIRONMENT_ID:base.railwayEnvironmentId,
+      RAILWAY_SERVICE_ID:base.railwayServiceId,RAILWAY_PRIVATE_DOMAIN:base.privateDomain};
+    releaseMode._resetForTests({trustedKeys:[trust]});
+    try{
+      const verified=verifySignedSnapshotAcquisition({baseText,observationText,acquisitionText:grantText,manifest,
+        statement:Buffer.from(JSON.stringify(statement)),rawObservation,ticket,issuerPublicKey:issuer.publicKey,
+        observerPublicKey:observer.publicKey,acquirerPublicKey:acquirer.publicKey,env});
+      assert.equal(verified.snapshotManifestSha256,result.manifestSha256);
+      assert.equal(verified.canonicalCompletionAuthorized,false);
+      assert.equal(verified.independentCustodyCertified,false);
+    }finally{releaseMode._resetForTests();}
+    console.log('SIGNED_NATIVE_READBACK actualJena=true actualExpiredTicket=true sourceMountDenied=true writableDestinationDenied=true tamperedCaptureDenied=true tamperedSnapshotDenied=true activeDestinationWriterDenied=true exactAcquisitionSignature=true existingVerifierAccepted=true independentCustody=false');
     console.log('AUTHORIZED_NATIVE_SNAPSHOT actualJena=true actualExpiredTicket=true defaultTrustRefused=true wrongMountRefused=true wrongKeyRefused=true overlappingPrivateMountsRefused=true writableSourceRefused=true noPreAdmissionSideEffects=true signedGrantBeforeCopy=true readbackPassed=true replayRefused=true providerIdentityVerified=false');
   }finally{for(const v of [dest,input,keys])try{docker('volume','rm',v);}catch{/* disposable cleanup */}}
 }

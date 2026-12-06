@@ -69,14 +69,14 @@ export async function proveHostedNativeSql({savedEnv,directory,operator,configFo
       PAPER_NATIVE_STORAGE_SERVICE_ID:service,PAPER_NATIVE_ISSUER_SPKI_B64:spki.toString('base64'),
       PAPER_NATIVE_ISSUER_SHA256:hash(spki),PAPER_NATIVE_TEMPLATE_B64:Buffer.from(template).toString('base64'),
       PAPER_NATIVE_TEMPLATE_SHA256:scope.templateSha256};
-    function start(){
+    const start=()=>{
       docker('run','-d','--name',name,'--network','bridge','-p',runnerIp+':3443:3443',
         '--mount','type=volume,src='+volume+',dst=/fuseki,volume-nocopy',
         '--tmpfs','/dev/shm:rw,nosuid,nodev,noexec,size=1m,mode=1777',
         '--memory','1536m','--pids-limit','512',
         ...Object.entries(storageEnv).flatMap(([k,v])=>['-e',k+'='+v]),IMAGE);
-    }
-    async function ready(){
+    };
+    const ready=async()=>{
       for(let i=0;i<50;i++){
         if(docker('inspect','-f','{{.State.Running}}',name)!=='true')throw Error('Native storage stopped');
         try {
@@ -90,7 +90,7 @@ export async function proveHostedNativeSql({savedEnv,directory,operator,configFo
         await sleep(250);
       }
       throw Error('Native storage startup deadline');
-    }
+    };
     start();await ready();
     const base=await configFor('dataset-admin');
     const payload=JSON.parse(Buffer.from(JSON.parse(base.authorization).payload,'base64url').toString());

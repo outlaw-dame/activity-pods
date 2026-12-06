@@ -355,13 +355,15 @@ function hostedArchiveAuthorization(text,baseText,{env=process.env,now=()=>Date.
 }
 
 // Separate scoped observation authorization. This pins an observer identity,
- // not proof of independently administered custody or physical commit.
+// not proof of independently administered custody or physical commit.
 function verifyHostedLocalObservationAuthorization(text,baseText,{
   env=process.env,trustedKeys=TRUSTED_STAGING_AUTHORIZATION_KEYS,now=()=>Date.now()
 }={}){
   try{
     const base=verifyHostedHelperAuthorization(baseText,'dataset-reconciler',{env,trustedKeys,now});
     const p=verifySignedPayload(text,trustedKeys);
+    const envelope=JSON.parse(text);
+    if(JSON.stringify(envelope)!==text||Buffer.from(JSON.stringify(p)).toString('base64url')!==envelope.payload)refuse();
     if(!exactKeys(p,['v','mode','reconcilerBaseSha256','reservationId','ticketSha256',
       'storageServiceId','storageGenerationId','snapshotId','challenge','assemblerSha256',
       'observerKeySha256','notBefore','expiresAt'])||
@@ -380,7 +382,8 @@ function verifyHostedLocalObservationAuthorization(text,baseText,{
     if(!Number.isSafeInteger(p.notBefore)||!Number.isSafeInteger(p.expiresAt)||
        p.notBefore<base.notBefore||p.expiresAt>base.expiresAt||p.notBefore>seconds||
        p.expiresAt<=seconds||p.expiresAt-p.notBefore>900)refuse();
-    return Object.freeze({...p,providerOrigin:base.origins.provider,claimIssuerKeySha256:base.claimIssuerKeySha256});
+    return Object.freeze({...p,providerOrigin:base.origins.provider,claimIssuerKeySha256:base.claimIssuerKeySha256,
+      observationAuthorizationSha256:crypto.createHash('sha256').update(text,'utf8').digest('hex')});
   }catch{refuse();}
 }
 function hostedLocalObservationAuthorization(text,baseText,{env=process.env,now=()=>Date.now()}={}){

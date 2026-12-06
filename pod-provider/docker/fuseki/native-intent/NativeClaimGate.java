@@ -113,6 +113,9 @@ public final class NativeClaimGate {
             } else if (!args[0].equals("existing")) throw refused();
             NativeClaimGate gate = instance();
             if (args[0].equals("existing")) gate.validateRestart();
+        } catch (NativeSnapshotCapture.CapacityRefused ex) {
+            System.err.println("Scoped snapshot destination capacity insufficient");
+            System.exit(65);
         } catch (Exception | LinkageError ex) {
             System.err.println("Native gate bootstrap refused");
             System.exit(64);

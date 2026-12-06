@@ -196,6 +196,10 @@ function proveSnapshotCapture(reservation,expectedIntent){
     assert.throws(()=>capture(crypto.randomUUID(),volume,true,mounts(),crypto.randomUUID()));
     assert.throws(()=>capture(crypto.randomUUID(),volume,true,['--mount','type=volume,src='+volume+',dst=/snapshot,volume-nocopy']));
     assert.equal(change('find /snapshot -mindepth 1 -maxdepth 1 | wc -l'),'0');
+    assert.equal(docker(...sandbox,'--mount','type=volume,src='+volume+',dst=/fuseki,readonly,volume-nocopy',
+      '--tmpfs','/snapshot:rw,nosuid,nodev,size=1m,mode=0700',...sourceEnv,'--entrypoint','/bin/sh',image,'-ec',
+      'rc=0; /bin/sh /opt/paper/hosted-native-gate-inspect.sh "$1" "$2" "$3" >/dev/null 2>/tmp/refusal || rc=$?; test "$rc" = 65; grep -qx "Scoped snapshot destination capacity insufficient" /tmp/refusal; test -z "$(ls -A /snapshot)"; echo capacity-refused',
+      'fixture',dataset,reservation,crypto.randomUUID()),'capacity-refused');
     const output=capture().split('\n').find(l=>l.startsWith('PAPER_SCOPED_SNAPSHOT '));
     assert(output);const hash=output.split(' ')[1];assert.match(hash,/^[a-f0-9]{64}$/u);
     assert.equal(verify(hash),'PAPER_SCOPED_SNAPSHOT_VERIFIED '+hash);
@@ -232,13 +236,22 @@ function proveSnapshotCapture(reservation,expectedIntent){
     change('printf "%s" "$2" > "$1"; printf "%s" "$4" > "$3"',gp,original,mp,manifest);
     assert.equal(verify(hash),'PAPER_SCOPED_SNAPSHOT_VERIFIED '+hash);
     assert.equal(verify(hash),'PAPER_SCOPED_SNAPSHOT_VERIFIED '+hash);
-    console.log('NATIVE_SCOPED_SNAPSHOT actualJena=true stoppedSource=true scopedCopy=true separateDestination=true exactContentReadback=true replayRefused=true tamperRefused=true sameLengthTamperRefused=true rehashedWrongGenerationRefused=true missingFileRefused=true extraFileRefused=true sourceAliasRefused=true independentCustody=false physicalCommitProvenance=false');
+    console.log('NATIVE_SCOPED_SNAPSHOT actualJena=true stoppedSource=true scopedCopy=true separateDestination=true exactContentReadback=true replayRefused=true tamperRefused=true sameLengthTamperRefused=true rehashedWrongGenerationRefused=true missingFileRefused=true extraFileRefused=true sourceAliasRefused=true capacityRefusedBeforeAllocation=true independentCustody=false physicalCommitProvenance=false');
   }finally{try{docker('volume','rm',dest);}catch{/* disposable cleanup */}}
 }
 async function proveAuthorizedCapture(intent,fields){
   if(process.env.PAPER_AUTHORIZED_SNAPSHOT_PROOF!=='confirmed')return;
   const image='paper-authorized-snapshot:ci',tag=crypto.randomBytes(6).toString('hex');
   const dest='paper-authorized-dest-'+tag,input='paper-authorized-input-'+tag,keys='paper-authorized-keys-'+tag;
+  const encrypted=process.env.PAPER_ENCRYPTED_SNAPSHOT_DIR,receipt=process.env.PAPER_ENCRYPTED_SNAPSHOT_RECEIPT;
+  if(encrypted!==undefined||receipt!==undefined){
+    assert.equal(process.env.GITHUB_ACTIONS,'true');
+    assert.equal(process.env.PAPER_ENCRYPTED_SNAPSHOT_REHEARSAL,'confirmed');
+    assert(encrypted&&receipt&&path.isAbsolute(encrypted)&&path.isAbsolute(receipt));
+    assert.equal(fs.realpathSync(encrypted),encrypted);
+    assert(!fs.existsSync(receipt));
+  }
+  const disposableVolumes=encrypted?[input,keys]:[dest,input,keys];
   const snapshot=crypto.randomUUID(),operator=crypto.generateKeyPairSync('ed25519'),
     observer=crypto.generateKeyPairSync('ed25519'),acquirer=crypto.generateKeyPairSync('ed25519');
   const keyPin=k=>sha(k.export({type:'spki',format:'der'}));
@@ -246,7 +259,9 @@ async function proveAuthorizedCapture(intent,fields){
     signature:crypto.sign(null,b,operator.privateKey).toString('base64url')});};
   const sandbox=['run','--rm','--network','none','--read-only','--cap-drop','ALL',
     '--security-opt','no-new-privileges','--tmpfs','/tmp:rw,nosuid,nodev,size=16m'];
-  const mount=(v,p,ro=true)=>['--mount','type=volume,src='+v+',dst='+p+','+(ro?'readonly,':'')+'volume-nocopy'];
+  const mount=(v,p,ro=true)=>v===dest&&encrypted?
+    ['--mount','type=bind,src='+encrypted+',dst='+p+(ro?',readonly':'')]:
+    ['--mount','type=volume,src='+v+',dst='+p+','+(ro?'readonly,':'')+'volume-nocopy'];
   const source=mount(volume,'/fuseki'),target=mount(dest,'/snapshot',false);
   const change=(v,script,...args)=>docker('run','--rm','--network','none',...mount(v,'/private',false),
     '--entrypoint','/bin/sh',image,'-ec',script,'fixture',...args);
@@ -259,7 +274,8 @@ async function proveAuthorizedCapture(intent,fields){
       'import mode from '+JSON.stringify(modePath)+';mode._resetForTests({trustedKeys:[process.argv[1]]});process.execArgv=[];'+
       'const {executeAuthorizedSnapshot}=await import('+JSON.stringify(runtime)+');console.log(JSON.stringify(executeAuthorizedSnapshot()));',trust]:[image]));
   try{
-    for(const v of [dest,input,keys]){docker('volume','create',v);change(v,'chmod 700 /private');}
+    for(const v of disposableVolumes){docker('volume','create',v);change(v,'chmod 700 /private');}
+    if(encrypted)change(dest,'test "$(stat -c %a /private)" = 700');
     const identities=JSON.parse(docker(...sandbox,...source,...target,'--entrypoint','/usr/bin/env',image,'-i','LD_LIBRARY_PATH=/opt/paper/node-lib','/usr/local/bin/node',
       '--input-type=module','-e','import {localMountIdentity as id} from '+JSON.stringify(runtime)+';console.log(JSON.stringify([id("/fuseki"),id("/snapshot")]))'));
     // Wait for actual original ticket expiry. No injected clock.
@@ -358,9 +374,10 @@ async function proveAuthorizedCapture(intent,fields){
       assert.equal(verified.canonicalCompletionAuthorized,false);
       assert.equal(verified.independentCustodyCertified,false);
     }finally{releaseMode._resetForTests();}
+    if(encrypted)fs.writeFileSync(receipt,snapshot+' '+result.manifestSha256+'\n',{flag:'wx',mode:0o600});
     console.log('SIGNED_NATIVE_READBACK actualJena=true actualExpiredTicket=true sourceMountDenied=true writableDestinationDenied=true tamperedCaptureDenied=true tamperedSnapshotDenied=true activeDestinationWriterDenied=true exactAcquisitionSignature=true existingVerifierAccepted=true independentCustody=false');
     console.log('AUTHORIZED_NATIVE_SNAPSHOT actualJena=true actualExpiredTicket=true defaultTrustRefused=true wrongMountRefused=true wrongKeyRefused=true overlappingPrivateMountsRefused=true writableSourceRefused=true noPreAdmissionSideEffects=true signedGrantBeforeCopy=true readbackPassed=true replayRefused=true providerIdentityVerified=false');
-  }finally{for(const v of [dest,input,keys])try{docker('volume','rm',v);}catch{/* disposable cleanup */}}
+  }finally{for(const v of disposableVolumes)try{docker('volume','rm',v);}catch{/* disposable cleanup */}}
 }
 async function proveRestartRefusal(replacement,nativeTicket){
   const intent=JSON.parse(volumeCommand('cat "$1"','/fuseki/native-intent/dataset-'+dataset));

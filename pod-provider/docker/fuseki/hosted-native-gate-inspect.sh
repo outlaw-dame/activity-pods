@@ -20,6 +20,14 @@ if [ "$#" -eq 3 ]; then
   # Destination must be a separate writable mount, never a redirected
   # subtree of the source. Distinct mounts do not prove independent custody.
   awk '$5=="/snapshot" {n++; if ($6 ~ /(^|,)rw(,|$)/) rw++} $5 ~ /^\/snapshot\// {bad=1} END {exit !(n==1 && rw==1 && !bad)}' /proc/self/mountinfo || fail
+  # Same-device bind aliases and ancestor/descendant mount roots are
+  # forbidden, even if the visible mountpoints differ.
+  awk '
+    $5=="/fuseki" {sd=$3; sr=$4}
+    $5=="/snapshot" {dd=$3; dr=$4}
+    END {if (sd==dd && (sr==dr || sr=="/" || dr=="/" ||
+       index(sr,dr "/")==1 || index(dr,sr "/")==1)) exit 1}
+  ' /proc/self/mountinfo || fail
   exec 8</snapshot
   flock -n 8 || fail
 fi

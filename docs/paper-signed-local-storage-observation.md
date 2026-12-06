@@ -50,3 +50,14 @@ The existing local event/seal proves local observations, not a physical
 commit timestamp or activation after a crash. Do not transform it into
 the independently witnessed native creation record. No release or
 canonical completion. Production signup stays CLOSED.
+
+## Hardening
+
+The signed observation includes SHA-256 of the exact canonical signed
+operator observation envelope, in addition to the base-document digest
+and challenge. Reissuing the authorization with a different validity
+window (even if the challenge is unchanged) invalidates the old
+observation. Noncanonical operator envelopes or payload encodings are
+refused. Repeated verification under the identical current authorization
+remains intentionally read-only and idempotent, not a nonce consumption
+protocol. The first draft wire format is superseded before activation.

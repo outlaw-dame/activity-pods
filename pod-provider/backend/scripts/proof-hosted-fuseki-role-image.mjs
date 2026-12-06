@@ -212,10 +212,15 @@ function proveSnapshotCapture(reservation,expectedIntent){
     change('cp "$1" "$2"; printf x >> "$1"',component,backup);
     assert.throws(()=>verify(hash));change('cat "$2" > "$1"; rm "$2"',component,backup);
     assert.equal(verify(hash),'PAPER_SCOPED_SNAPSHOT_VERIFIED '+hash);
+    // Change a byte without changing the file's length; the digest, not
+    // only the manifest length check, must detect the alteration.
+    change('cp "$1" "$2"; byte=$(od -An -tu1 -N1 "$1" | tr -d " "); if test "$byte" = 0; then printf "\\001"; else printf "\\000"; fi | dd of="$1" bs=1 count=1 conv=notrunc 2>/dev/null; test "$(wc -c < "$1")" = "$(wc -c < "$2")"',component,backup);
+    assert.throws(()=>verify(hash));change('cat "$2" > "$1"; rm "$2"',component,backup);
+    assert.equal(verify(hash),'PAPER_SCOPED_SNAPSHOT_VERIFIED '+hash);
     change('mv "$1" "$2"',component,backup);assert.throws(()=>verify(hash));change('mv "$2" "$1"',component,backup);
     const extra='/snapshot/'+snapshot+'/unexpected';change('touch "$1"',extra);assert.throws(()=>verify(hash));change('rm "$1"',extra);
     assert.equal(verify(hash),'PAPER_SCOPED_SNAPSHOT_VERIFIED '+hash);
-    console.log('NATIVE_SCOPED_SNAPSHOT actualJena=true stoppedSource=true scopedCopy=true separateDestination=true exactContentReadback=true replayRefused=true tamperRefused=true missingFileRefused=true extraFileRefused=true sourceAliasRefused=true independentCustody=false physicalCommitProvenance=false');
+    console.log('NATIVE_SCOPED_SNAPSHOT actualJena=true stoppedSource=true scopedCopy=true separateDestination=true exactContentReadback=true replayRefused=true tamperRefused=true sameLengthTamperRefused=true missingFileRefused=true extraFileRefused=true sourceAliasRefused=true independentCustody=false physicalCommitProvenance=false');
   }finally{try{docker('volume','rm',dest);}catch{/* disposable cleanup */}}
 }
 async function proveRestartRefusal(replacement,nativeTicket){

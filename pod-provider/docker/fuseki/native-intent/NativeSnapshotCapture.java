@@ -1,0 +1,143 @@
+package org.activitypods.paper.storage;
+
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.security.MessageDigest;
+import java.util.HexFormat;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.concurrent.TimeUnit;
+
+/**
+ * Scoped, bounded copy from a stopped volume under the inspector's shared
+ * lock. Never open a Jena database, never copy another Pod or system store.
+ * A manifest is published only after copying and forcing all selected bytes.
+ * No independent administration, crash consistency or lineage is asserted.
+ */
+final class NativeSnapshotCapture {
+    private static final Path SOURCE=Path.of("/fuseki"), DEST=Path.of("/snapshot");
+    private static final long MAX_BYTES=2L*1024*1024*1024;
+    private static final int MAX_FILES=400;
+    private static final String UUID="[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}";
+    private static IOException refused(){return new IOException("Scoped snapshot capture refused");}
+    private record Stamp(Map<String,Object> attrs,long size) {}
+    private static Stamp stamp(Path file,boolean directory) throws IOException {
+        if(!file.toRealPath().equals(file))throw refused();
+        var a=Files.readAttributes(file,"unix:dev,ino,nlink,uid,mode,size,lastModifiedTime,ctime,isRegularFile,isDirectory",LinkOption.NOFOLLOW_LINKS);
+        if(!(Boolean)a.get(directory?"isDirectory":"isRegularFile") || (((Number)a.get("mode")).intValue()&0022)!=0)throw refused();
+        return new Stamp(a,((Number)a.get("size")).longValue());
+    }
+    private static void boundary(Stamp root,Stamp file)throws IOException{
+        if(!root.attrs().get("dev").equals(file.attrs().get("dev")) ||
+           !root.attrs().get("uid").equals(file.attrs().get("uid")))throw refused();
+    }
+    private static void deadline(long end)throws IOException{if(System.nanoTime()-end>=0)throw refused();}
+    private static MessageDigest digest()throws IOException{
+        try{return MessageDigest.getInstance("SHA-256");}catch(Exception ex){throw refused();}
+    }
+    private static String hex(byte[] bytes){return HexFormat.of().formatHex(bytes);}
+    private static void mkdir(Path p)throws IOException{
+        Files.createDirectory(p,PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
+    }
+    private static void parents(Path root,Path parent)throws IOException{
+        Path current=root;
+        for(Path part:root.relativize(parent)){
+            current=current.resolve(part);
+            if(Files.notExists(current,LinkOption.NOFOLLOW_LINKS))mkdir(current);
+            if(!current.toRealPath().equals(current)||!Files.isDirectory(current,LinkOption.NOFOLLOW_LINKS)||
+               !Files.getPosixFilePermissions(current,LinkOption.NOFOLLOW_LINKS).equals(PosixFilePermissions.fromString("rwx------")))throw refused();
+        }
+    }
+    static byte[] capture(NativeCreationIntent.Intent intent,String snapshot,byte[] layout,
+                          Map<String,byte[]> verified)throws IOException{
+        if(!snapshot.matches(UUID)||Set.of(intent.reservationId(),intent.storageServiceId(),intent.storageGenerationId()).contains(snapshot))throw refused();
+        long end=System.nanoTime()+TimeUnit.SECONDS.toNanos(90);
+        var source=stamp(SOURCE,true);var dest=stamp(DEST,true);
+        if(Files.isSameFile(SOURCE,DEST)||
+           !Files.getPosixFilePermissions(DEST,LinkOption.NOFOLLOW_LINKS).equals(PosixFilePermissions.fromString("rwx------")))throw refused();
+        var selected=new TreeMap<String,Stamp>();
+        String dataset=intent.dataset(),reservation=intent.reservationId();
+        String[] lines=new String(layout,StandardCharsets.UTF_8).split("\n",-1);
+        if(lines.length<2||!lines[0].equals("paper.dataset.local-physical-layout.v1")||!lines[lines.length-1].isEmpty())throw refused();
+        for(int i=1;i<lines.length-1;i++){
+            String[] fields=lines[i].split(" ",-1);
+            if(fields.length!=2)throw refused();
+            String name=fields[0];
+            if(!name.matches(dataset+"(Acl|Mirror)?/(Data-0001/)?([A-Za-z0-9_-]{1,64}\\.[A-Za-z0-9]{1,8})?"))throw refused();
+            if(!name.endsWith("/"))selected.put("databases/"+name,null);
+        }
+        for(String name:new String[]{"generation","dataset-"+dataset,"reservation-"+reservation,
+              "configuration-"+reservation,"layout-"+reservation,"registered-"+reservation,"event-"+reservation,"sealed-"+reservation})
+            selected.put("native-intent/"+name,null);
+        selected.put("configuration/"+dataset+".ttl",null);
+        if(selected.size()<10||selected.size()>MAX_FILES||!selected.keySet().containsAll(verified.keySet()))throw refused();
+        long total=0;
+        for(var entry:selected.entrySet()){
+            deadline(end);
+            var file=SOURCE.resolve(entry.getKey());var a=stamp(file,false);boundary(source,a);
+            int links=entry.getKey().equals("configuration/"+dataset+".ttl")||
+                entry.getKey().equals("native-intent/configuration-"+reservation)?2:1;
+            if(((Number)a.attrs().get("nlink")).intValue()!=links||a.size()<0||a.size()>MAX_BYTES-total)throw refused();
+            total+=a.size();entry.setValue(a);
+        }
+        // Reserve a fresh output namespace. Partial copies are never adopted
+        // or overwritten. Manifest absence means ambiguous/failed capture.
+        Path out=DEST.resolve(snapshot);mkdir(out);NativeClaimGate.syncDirectory(DEST);
+        StringBuilder manifest=new StringBuilder("paper.dataset.scoped-snapshot.v1\n")
+            .append(snapshot).append('\t').append(intent.storageServiceId()).append('\t')
+            .append(intent.storageGenerationId()).append('\t').append(dataset).append('\t').append(reservation).append('\t')
+            .append(intent.ticketSha256()).append('\t').append(intent.assemblerSha256()).append('\n');
+        ByteBuffer buf=ByteBuffer.allocate(128*1024);
+        for(var entry:selected.entrySet()){
+            deadline(end);
+            String name=entry.getKey();Path file=SOURCE.resolve(name),target=out.resolve(name);
+            Stamp before=entry.getValue();if(!before.equals(stamp(file,false)))throw refused();
+            parents(out,target.getParent());
+            var hash=digest();long count=0;
+            try(var in=FileChannel.open(file,StandardOpenOption.READ,LinkOption.NOFOLLOW_LINKS);
+                var to=FileChannel.open(target,Set.of(StandardOpenOption.CREATE_NEW,StandardOpenOption.WRITE,LinkOption.NOFOLLOW_LINKS),
+                    PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")))){
+                while(count<before.size()){
+                    deadline(end);buf.clear();buf.limit((int)Math.min(buf.capacity(),before.size()-count));
+                    int n=in.read(buf);if(n<=0)throw refused();count+=n;buf.flip();hash.update(buf.asReadOnlyBuffer());
+                    while(buf.hasRemaining())if(to.write(buf)<=0)throw refused();
+                }
+                buf.clear();buf.limit(1);if(in.read(buf)!=-1)throw refused();
+                to.force(true);
+            }
+            String actual=hex(hash.digest());
+            if(!before.equals(stamp(file,false))||
+                (verified.containsKey(name)&&!actual.equals(hex(digest().digest(verified.get(name))))))throw refused();
+            NativeClaimGate.syncDirectory(target.getParent());
+            manifest.append(name).append('\t').append(count).append('\t').append(actual).append('\n');
+        }
+        for(var entry:selected.entrySet()){
+            deadline(end);if(!entry.getValue().equals(stamp(SOURCE.resolve(entry.getKey()),false)))throw refused();
+        }
+        // Recheck the complete physical inventory, including directories and
+        // additions, against the protected layout after the content copy.
+        var locations=new java.util.HashSet<String>();
+        for(String name:selected.keySet())if(name.startsWith("databases/"))
+            locations.add(SOURCE.resolve(name.split("/")[0]).resolve(name.split("/")[1]).toString());
+        if(!java.util.Arrays.equals(layout,NativePhysicalLayout.capture(locations,false)))throw refused();
+        for(String name:new String[]{"configuration","native-intent","databases"})NativeClaimGate.syncDirectory(out.resolve(name));
+        for(String location:locations)NativeClaimGate.syncDirectory(out.resolve("databases").resolve(Path.of(location).getFileName()));
+        byte[] bytes=manifest.toString().getBytes(StandardCharsets.UTF_8);
+        if(bytes.length>65536)throw refused();
+        deadline(end);
+        try(var ch=FileChannel.open(out.resolve("manifest.tsv"),Set.of(StandardOpenOption.CREATE_NEW,StandardOpenOption.WRITE,LinkOption.NOFOLLOW_LINKS),
+             PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")))){
+            ByteBuffer b=ByteBuffer.wrap(bytes);while(b.hasRemaining())if(ch.write(b)<=0)throw refused();ch.force(true);
+        }
+        NativeClaimGate.syncDirectory(out);NativeClaimGate.syncDirectory(DEST);
+        return bytes;
+    }
+}

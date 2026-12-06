@@ -6,7 +6,7 @@ volume. The existing signed acquisition, mount identity, readback and
 reconciliation verifier remain unchanged. No new runtime dependencies,
 database roles, authorization formats or provider-specific control plane.
 
-A dedicated GitHub-hosted Linux fixture creates a fresh 256 MiB backing
+A dedicated GitHub-hosted Linux fixture creates a fresh sparse 3 GiB backing
 file and loop device, verifies its backing path, generates independent
 random 256-bit disposable key material in /dev/shm, formats LUKS2,
 and creates a fresh ext4 filesystem. The acquisition container uses a
@@ -43,3 +43,14 @@ destination isolation enforced by that host, independent clock and
 power-loss qualification, and the existing immutable witness receipt.
 The current Railway staging volume and services must not be moved or
 modified to perform this rehearsal. No deployment or signup activation.
+
+The first 256 MiB fixture failed inside native capture; the generic
+controller error did not expose the Java cause. The copy materializes
+sparse source files, so the revised fixture covers the complete 2 GiB
+admitted logical cap plus filesystem/encryption overhead. Native capture
+now preflights usable destination space with conservative metadata slack
+before exclusive allocation; an actual 1 MiB tmpfs test must return the
+specific capacity refusal with no output entries. This is not a quota
+reservation and later space exhaustion remains fail-closed. Cleanup only
+closes the claimed fresh mapping and detaches the verified loop backing
+when unmounted. No data-bearing volume is used.

@@ -77,6 +77,13 @@ export function makeHostedFusekiRequest({ config, transport, lookup, template })
         try {
           if (!res.socket.authorized) throw refused();
           transport.assertPeer(res.socket.getPeerCertificate());
+          if (native) {
+            for (const [key,expected] of Object.entries({
+              'x-paper-native-protocol':'1',...scopeHeaders})) {
+              const values=res.headersDistinct[key];
+              if (!Array.isArray(values)||values.length!==1||values[0]!==expected) throw refused();
+            }
+          }
           if (res.headers['content-encoding'] && res.headers['content-encoding'] !== 'identity') throw refused();
           let total = 0;
           const chunks = [];
@@ -146,6 +153,7 @@ export function makeHostedDatasetProvisioner({ config, authority, request, templ
     const proof = verifyScopedDatasetClaim(ticket,config.credentials.claimIssuerPublicKey,
       config.authorization.origins.provider);
     if (ticket.claim.nonce !== proof.reservationId ||
+        (native && ticket.claim.issuedAtMs > Date.now()) ||
         ticket.claim.expiresAtMs > config.authorization.expiresAt * 1000) throw refused();
     return proof;
   };

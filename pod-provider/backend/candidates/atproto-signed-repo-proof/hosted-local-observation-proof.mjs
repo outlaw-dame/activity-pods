@@ -27,7 +27,7 @@ export async function proveHostedLocalObservation({directory,operator,baseText,t
     ticket.claim.dataset,a.reservationId,ticketSha256,a.assemblerSha256,a.storageServiceId,a.storageGenerationId,
     crypto.randomUUID(),ticket.claim.issuedAtMs+1,sha(registration)]));
   const seal=Buffer.from(JSON.stringify([1,'paper.dataset.local-event-seal.v1',sha(event),ticket.claim.issuedAtMs+2]));
-  const raw=fixtureSignedLocalObservation({event,seal,registration,ticket,authorization:{...a,providerOrigin:base.origins.provider},
+  const raw=fixtureSignedLocalObservation({event,seal,registration,ticket,authorization:{...a,providerOrigin:base.origins.provider,observationAuthorizationSha256:sha(signAuth(a))},
     observerPrivateKey:observer.privateKey,observedAtMs:Date.now()});
   const observe=(overrides={})=>observeHostedLocalEvidence({authorizationFile:authFile,raw,
     observerPublicKey:observer.publicKey,...overrides});
@@ -45,10 +45,14 @@ export async function proveHostedLocalObservation({directory,operator,baseText,t
     for(const change of [{challenge:crypto.randomBytes(32).toString('hex')},{snapshotId:crypto.randomUUID()},
       {reconcilerBaseSha256:sha('different base')},{observerKeySha256:base.claimIssuerKeySha256},
       {observerKeySha256:sha(operator.publicKey.export({type:'spki',format:'der'}))},
-      {storageGenerationId:a.storageServiceId},{expiresAt:Math.floor(Date.now()/1000)}]){
+      {storageGenerationId:a.storageServiceId},{expiresAt:a.expiresAt-1},{expiresAt:Math.floor(Date.now()/1000)}]){
       await save({...a,...change});
       await assert.rejects(observe(),{code:'HOSTED_LOCAL_OBSERVATION_REFUSED'});
     }
+    await save();
+    // Re-encoding an otherwise valid operator envelope must fail closed.
+    await write(authFile,JSON.stringify(JSON.parse(signAuth(a)),null,2));
+    await assert.rejects(observe());
     await save();
     const altered=JSON.parse(raw);altered.signature='A'.repeat(86);
     await assert.rejects(observe({raw:Buffer.from(JSON.stringify(altered))}));

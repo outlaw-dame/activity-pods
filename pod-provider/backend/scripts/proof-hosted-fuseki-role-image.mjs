@@ -307,11 +307,14 @@ async function proveMountRefusal(){
       finally{remove();}
     }
   }finally{try{docker('rm','-f',holder);}catch{/* cleanup */}}
+  volumeCommand('test -z "$(find /fuseki -mindepth 1 -maxdepth 1 -print -quit)"');
   try{
     start({},image,name,['--tmpfs','/fuseki/databases:rw,nosuid,nodev,size=1m']);
     assert.equal(docker('wait',name),'64');
   }finally{remove();}
-  volumeCommand('test -z "$(find /fuseki -mindepth 1 -maxdepth 1 -print -quit)"');
+  // The container runtime may create an empty mountpoint before the
+  // entrypoint runs. Remove only that empty disposable fixture directory.
+  volumeCommand('test ! -e /fuseki/.paper-hosted-rehearsal-generation && test ! -e /fuseki/native-intent; if test -d /fuseki/databases; then rmdir /fuseki/databases; fi; test -z "$(find /fuseki -mindepth 1 -maxdepth 1 -print -quit)"');
   console.log('HOSTED_MOUNT_BOUNDARY freshLockRefused=true nestedMountRefused=true noInitializationSideEffects=true');
 }
 try{

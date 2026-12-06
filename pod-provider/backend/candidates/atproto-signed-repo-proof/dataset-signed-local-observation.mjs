@@ -30,8 +30,9 @@ export function verifySignedLocalObservation({raw,ticket,issuerPublicKey,observe
     const a=authorization;
     if(!a||a.mode!=='hosted-dataset-local-observation'||a.v!==1||!Number.isSafeInteger(now)||
        !Number.isSafeInteger(a.notBefore)||!Number.isSafeInteger(a.expiresAt)||
+       a.notBefore<=0||a.expiresAt<=a.notBefore||a.expiresAt>Math.floor(Number.MAX_SAFE_INTEGER/1000)||
        a.expiresAt-a.notBefore>900||now<a.notBefore*1000||now>=a.expiresAt*1000||
-       ![a.reconcilerBaseSha256,a.ticketSha256,a.challenge,a.assemblerSha256,a.observerKeySha256,a.claimIssuerKeySha256]
+       ![a.observationAuthorizationSha256,a.reconcilerBaseSha256,a.ticketSha256,a.challenge,a.assemblerSha256,a.observerKeySha256,a.claimIssuerKeySha256]
          .every(x=>typeof x==='string'&&HEX.test(x))||
        ![a.reservationId,a.storageServiceId,a.storageGenerationId,a.snapshotId].every(x=>typeof x==='string'&&UUID.test(x))||
        new Set([a.reservationId,a.storageServiceId,a.storageGenerationId,a.snapshotId]).size!==4)deny();
@@ -45,19 +46,20 @@ export function verifySignedLocalObservation({raw,ticket,issuerPublicKey,observe
        !bytes.equals(Buffer.from(JSON.stringify(envelope))))deny();
     const e=b64(envelope.event,4096),z=b64(envelope.seal,4096),r=b64(envelope.registration,4096);
     const fields=envelope.observation;
-    if(!Array.isArray(fields)||fields.length!==17)deny();
-    const observed=fields[16];
+    if(!Array.isArray(fields)||fields.length!==18)deny();
+    const observed=fields[17];
     if(!Number.isSafeInteger(observed)||observed<ticket.claim.expiresAtMs||
        observed<a.notBefore*1000||observed>=a.expiresAt*1000||observed>now)deny();
     const local=verifyNativeLocalEvent({event:e,seal:z,registration:r,ticket,issuerPublicKey,expected:a,now:observed});
     const expected=[1,'paper.dataset.local-observation.v1',a.reconcilerBaseSha256,a.providerOrigin,
       proof.dataset,a.reservationId,a.ticketSha256,a.assemblerSha256,a.storageServiceId,a.storageGenerationId,
-      a.snapshotId,a.challenge,observerPin,sha(e),sha(z),sha(r),observed];
+      a.snapshotId,a.challenge,observerPin,sha(e),sha(z),sha(r),a.observationAuthorizationSha256,observed];
     if(JSON.stringify(fields)!==JSON.stringify(expected))deny();
     const sig=b64(envelope.signature,64);
     if(sig.length!==64||!crypto.verify(null,Buffer.concat([DOMAIN,Buffer.from(JSON.stringify(expected))]),observerPublicKey,sig))deny();
     return Object.freeze({...local,outcome:'signed_local_observation_verified',observationSha256:sha(bytes),
       snapshotId:a.snapshotId,challenge:a.challenge,observerKeySha256:observerPin,observerObservedAtMs:observed,
+      observationAuthorizationSha256:a.observationAuthorizationSha256,
       independentCustodyCertified:false,storageCommitIndependentlyObserved:false,
       canonicalCompletionAuthorized:false,releaseAccepted:false});
   }catch{deny();}

@@ -28,6 +28,7 @@ import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.HashSet;
 import java.util.Set;
+import java.util.concurrent.Semaphore;
 import org.activitypods.paper.storage.NativeClaimGate;
 import org.apache.jena.atlas.json.JsonBuilder;
 import org.apache.jena.atlas.json.JsonValue;
@@ -62,6 +63,7 @@ public class ActionDatasets extends ActionContainerItem {
     private static final Dataset SYSTEM = SystemState.getDataset();
     private static final Path DATABASES = Path.of("/fuseki/databases");
     private static final Path CONFIG = Path.of("/fuseki/configuration");
+    private static final Semaphore CREATION_SLOTS = new Semaphore(4);
 
     public ActionDatasets() {
         super();
@@ -106,6 +108,12 @@ public class ActionDatasets extends ActionContainerItem {
     }
 
     @Override protected JsonValue execPostContainer(HttpAction action) {
+        if (!CREATION_SLOTS.tryAcquire()) { ServletOps.error(503,"Native creation busy"); return null; }
+        try { return create(action); }
+        finally { CREATION_SLOTS.release(); }
+    }
+
+    private JsonValue create(HttpAction action) {
         NativeClaimGate.Prepared prepared;
         try { prepared = NativeClaimGate.instance().admit(action.getRequest()); }
         catch (IOException ex) { deny(); return null; }
@@ -115,6 +123,7 @@ public class ActionDatasets extends ActionContainerItem {
         String datasetPath = "/" + name;
         boolean committed = false, activated = false;
         DataAccessPoint published = null;
+        Model model = null;
         SYSTEM.begin(ReadWrite.WRITE);
         try {
             NativeClaimGate.assertLive(intent);
@@ -126,7 +135,7 @@ public class ActionDatasets extends ActionContainerItem {
             Path data = DATABASES.resolve(name), acl = DATABASES.resolve(name+"Acl"), mirror = DATABASES.resolve(name+"Mirror");
             absent(config); absent(data); absent(acl); absent(mirror);
 
-            Model model = ModelFactory.createDefaultModel();
+            model = ModelFactory.createDefaultModel();
             RDFDataMgr.read(model,new ByteArrayInputStream(prepared.assembler()),ActionLib.wholeRequestURL(action.getRequest()),Lang.TURTLE);
             var services = model.listStatements(null,FusekiVocab.pServiceName,(RDFNode)null).toList();
             if (services.size() != 1) throw new IOException("Wrong service scope");
@@ -186,7 +195,10 @@ public class ActionDatasets extends ActionContainerItem {
         } finally {
             if (!activated && published!=null) published.getDataService().goOffline();
             try { if (!committed) SYSTEM.abort(); }
-            finally { SYSTEM.end(); }
+            finally {
+                try { SYSTEM.end(); }
+                finally { if (model!=null) model.close(); }
+            }
         }
         return null;
     }

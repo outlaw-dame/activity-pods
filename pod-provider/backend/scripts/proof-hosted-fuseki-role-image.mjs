@@ -10,7 +10,9 @@ import {execFileSync} from 'node:child_process';
 import {setTimeout as sleep} from 'node:timers/promises';
 import transportLoader from '../utils/paper-hosted-helper-transport.js';
 import {makeHostedFusekiRequest,makeHostedDatasetProvisioner} from '../candidates/atproto-signed-repo-proof/hosted-fuseki-provisioning.mjs';
-import {signScopedDatasetClaim} from '../candidates/atproto-signed-repo-proof/dataset-claim-codec.mjs';
+import {signScopedDatasetClaim,recoverExpiredScopedDatasetClaim} from '../candidates/atproto-signed-repo-proof/dataset-claim-codec.mjs';
+import {verifySignedSnapshotAcquisition} from '../candidates/atproto-signed-repo-proof/dataset-signed-snapshot-acquisition.mjs';
+import releaseMode from '../utils/paper-release-mode.js';
 import {encodeNativeDatasetClaim} from '../candidates/atproto-signed-repo-proof/dataset-native-claim-wire.mjs';
 import {verifyNativeLocalEvent} from '../candidates/atproto-signed-repo-proof/dataset-native-local-event.mjs';
 import {verifySignedLocalObservation} from '../candidates/atproto-signed-repo-proof/dataset-signed-local-observation.mjs';
@@ -325,7 +327,29 @@ async function proveAuthorizedCapture(intent,fields){
       Buffer.from(JSON.stringify(statement.acquisition))]),acquirer.publicKey,Buffer.from(statement.signature,'base64url')));
     assert.equal(signed.independentCustodyCertified,false);
     assert.equal(signed.canonicalCompletionAuthorized,false);
-    console.log('SIGNED_NATIVE_READBACK actualJena=true actualExpiredTicket=true sourceMountDenied=true writableDestinationDenied=true tamperedCaptureDenied=true tamperedSnapshotDenied=true exactAcquisitionSignature=true independentCustody=false');
+    // Cross the existing verifier boundary with the actual copied records.
+    // Disposable observer signature only; not separately administered custody.
+    const readFile=n=>Buffer.from(change(dest,'base64 < "/private/$1" | tr -d "\\n"',snapshot+'/'+n),'base64');
+    const manifest=readFile('manifest.tsv'),event=readFile('native-intent/event-'+r),
+      seal=readFile('native-intent/sealed-'+r),registration=readFile('native-intent/registered-'+r);
+    const {ticket}=recoverExpiredScopedDatasetClaim(Buffer.from(intent[6],'base64url'),
+      Buffer.from(intent[7],'base64url'),issuer.publicKey,providerOrigin);
+    const rawObservation=fixtureSignedLocalObservation({event,seal,registration,ticket,
+      authorization:{...observation,providerOrigin,observationAuthorizationSha256:sha(observationText)},
+      observerPrivateKey:observer.privateKey,observedAtMs:Date.now()});
+    const env={NODE_ENV:'production',PAPER_RELEASE_MODE:'hosted-staging-helper',
+      RAILWAY_PROJECT_ID:base.railwayProjectId,RAILWAY_ENVIRONMENT_ID:base.railwayEnvironmentId,
+      RAILWAY_SERVICE_ID:base.railwayServiceId,RAILWAY_PRIVATE_DOMAIN:base.privateDomain};
+    releaseMode._resetForTests({trustedKeys:[trust]});
+    try{
+      const verified=verifySignedSnapshotAcquisition({baseText,observationText,acquisitionText:grantText,manifest,
+        statement:Buffer.from(JSON.stringify(statement)),rawObservation,ticket,issuerPublicKey:issuer.publicKey,
+        observerPublicKey:observer.publicKey,acquirerPublicKey:acquirer.publicKey,env});
+      assert.equal(verified.snapshotManifestSha256,result.manifestSha256);
+      assert.equal(verified.canonicalCompletionAuthorized,false);
+      assert.equal(verified.independentCustodyCertified,false);
+    }finally{releaseMode._resetForTests();}
+    console.log('SIGNED_NATIVE_READBACK actualJena=true actualExpiredTicket=true sourceMountDenied=true writableDestinationDenied=true tamperedCaptureDenied=true tamperedSnapshotDenied=true exactAcquisitionSignature=true existingVerifierAccepted=true independentCustody=false');
     console.log('AUTHORIZED_NATIVE_SNAPSHOT actualJena=true actualExpiredTicket=true defaultTrustRefused=true wrongMountRefused=true wrongKeyRefused=true overlappingPrivateMountsRefused=true writableSourceRefused=true noPreAdmissionSideEffects=true signedGrantBeforeCopy=true readbackPassed=true replayRefused=true providerIdentityVerified=false');
   }finally{for(const v of [dest,input,keys])try{docker('volume','rm',v);}catch{/* disposable cleanup */}}
 }

@@ -59,3 +59,17 @@ Fuseki servlet, TDB transaction, production image or live Railway volume.
 If the existing image runtime is incompatible, do not silently substitute
 an unqualified base image or weaken Ed25519 verification. Qualify a pinned
 compatible runtime with WebACL, native TLS and real-storage tests first.
+
+The initial real pinned-image test (job 146095360243) found OpenJDK
+1.8.0_504 and an UnsupportedClassVersionError (61 vs 52). This is a
+confirmed compatibility failure, not a synthetic assumption. The legacy
+image must remain unable to admit native claims. The separate
+hosted-native-java17.dockerfile copies the exact existing SemApps application
+distribution into a digest-resolved Temurin 17 Alpine runtime, without
+copying its Java 8 JRE or installing more packages. It uses the existing
+native TLS entrypoint unchanged. CI must prove the real new JVM's mounted
+journal and repeat the actual Jena TLS/WebACL, persistent restart and
+credential-rotation proof. The legacy negative test remains explicit.
+The selected Java base digest must be locked after qualification, before
+publishing an image. No actual Jena native endpoint or image deployment is
+authorized here. This is not a Jena-version upgrade or a vulnerability scan.

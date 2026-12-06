@@ -61,12 +61,12 @@ const baseEnv={PAPER_FUSEKI_MODE:'hosted-rehearsal',PAPER_FUSEKI_GENERATION_ID:g
     PAPER_NATIVE_STORAGE_SERVICE_ID:service,PAPER_NATIVE_PROVIDER_ORIGIN:providerOrigin,
     PAPER_NATIVE_ISSUER_SPKI_B64:spki.toString('base64'),PAPER_NATIVE_ISSUER_SHA256:sha(spki),
     PAPER_NATIVE_TEMPLATE_B64:Buffer.from(template).toString('base64'),PAPER_NATIVE_TEMPLATE_SHA256:sha(template)}:{})};
-function start(overrides={},selectedImage=image,containerName=name){
+function start(overrides={},selectedImage=image,containerName=name,extraArgs=[]){
   const env={...baseEnv,...overrides};
   docker('run','-d','--name',containerName,'--network','bridge','-p','127.0.0.1::3443',
     '--mount','type=volume,src='+volume+',dst=/fuseki,volume-nocopy',
     '--tmpfs','/dev/shm:rw,nosuid,nodev,noexec,size=1m,mode=1777',
-    '--memory','1536m','--pids-limit','512',
+    '--memory','1536m','--pids-limit','512',...extraArgs,
     ...Object.entries(env).flatMap(([k,v])=>['-e',k+'='+v]),selectedImage);
 }
 async function ready(){
@@ -287,8 +287,36 @@ async function verify(url,credential=d){
   assert.equal(sys.status,200);assert.equal(JSON.parse(sys.body).boolean,true);
   assert.equal(anon.status,200);assert.equal(JSON.parse(anon.body).boolean,false);
 }
+async function proveMountRefusal(){
+  // No generation or journal exists yet. Both current launcher modes must
+  // respect a held lock before writing anything to the volume.
+  const holder=name+'-lock-holder';
+  try {
+    docker('run','-d','--name',holder,'--network','none',
+      '--mount','type=volume,src='+volume+',dst=/fuseki,volume-nocopy',
+      '--entrypoint','/bin/sh',image,'-ec','exec 9</fuseki; flock -n 9; echo held; exec sleep 120');
+    let locked=false;
+    for(let i=0;i<20;i++){
+      if(docker('logs',holder)==='held'){locked=true;break;}
+      await sleep(100);
+    }
+    assert(locked,'Disposable mount lock holder failed');
+    const modes=native?[[{},image],[{PAPER_NATIVE_GATE_MODE:''},'paper-fuseki-hosted:ci']]:[[{},image]];
+    for(const [overrides,selectedImage] of modes){
+      try{start(overrides,selectedImage);assert.equal(docker('wait',name),'64');}
+      finally{remove();}
+    }
+  }finally{try{docker('rm','-f',holder);}catch{/* cleanup */}}
+  try{
+    start({},image,name,['--tmpfs','/fuseki/databases:rw,nosuid,nodev,size=1m']);
+    assert.equal(docker('wait',name),'64');
+  }finally{remove();}
+  volumeCommand('test -z "$(find /fuseki -mindepth 1 -maxdepth 1 -print -quit)"');
+  console.log('HOSTED_MOUNT_BOUNDARY freshLockRefused=true nestedMountRefused=true noInitializationSideEffects=true');
+}
 try{
   docker('volume','create',volume);
+  await proveMountRefusal();
   start();let url=await ready();
   await assert.rejects(req(url,'/$/ping',{tlsOverrides:{ca:undefined}}));
   await assert.rejects(req(url,'/$/ping',{tlsOverrides:{servername:'wrong.railway.internal'}}));

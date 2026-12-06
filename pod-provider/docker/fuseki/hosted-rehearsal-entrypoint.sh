@@ -32,7 +32,14 @@ printf '%s\n' "$generation" | grep -Eq '^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[8
 # The generation label is an operator-selected mount guard, NOT
 # independently observed generation identity or creation provenance.
 [ -d /fuseki ] && [ ! -L /fuseki ] || fail
-awk '$5=="/fuseki" {n++} END {exit n!=1}' /proc/self/mountinfo || fail
+# No nested mounts, including same-device bind mounts, may redirect a
+# database, journal or configuration subtree.
+awk '$5=="/fuseki" {n++} $5 ~ /^\/fuseki\// {bad=1} END {exit !(n==1 && !bad)}' /proc/self/mountinfo || fail
+# Both current launchers share the same advisory mount lock, even before
+# the native journal exists. Never proceed without this primitive.
+command -v flock >/dev/null 2>&1 || fail
+exec 9</fuseki
+flock -n 9 || fail
 awk '$5=="/dev/shm" {n++; for(i=1;i<=NF;i++) if($i=="-" && $(i+1)=="tmpfs") t++} END {exit !(n==1 && t==1)}' /proc/self/mountinfo || fail
 [ ! -L /dev/shm ] || fail
 umask 077
@@ -41,13 +48,6 @@ if [ -d /opt/paper/native-classes ]; then
   [ "${PAPER_NATIVE_GATE_MODE:-}" = hosted-native-claim-candidate ] || fail
   [ -x /opt/java/openjdk/bin/java ] || fail
   native=1
-  # Hold an exclusive advisory lock on the mounted directory itself, before
-  # reading/writing the generation marker or validating restart state.
-  # FD 9 must remain inherited by the exec'd JVM; real container proof
-  # checks a second launcher cannot open the same volume while it runs.
-  command -v flock >/dev/null 2>&1 || fail
-  exec 9</fuseki
-  flock -n 9 || fail
 else
   [ -z "${PAPER_NATIVE_GATE_MODE:-}" ] || fail
   # Refuse native journal volumes in the broad admin launcher.

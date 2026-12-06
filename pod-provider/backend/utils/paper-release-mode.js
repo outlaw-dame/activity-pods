@@ -391,6 +391,36 @@ function hostedLocalObservationAuthorization(text,baseText,{env=process.env,now=
     trustedKeys:testTrustedKeys||TRUSTED_STAGING_AUTHORIZATION_KEYS});
 }
 
+// Separate operator grant for a scoped snapshot acquisition statement.
+// Volume identity is an operator pin, not a provider-authenticated fact.
+function verifyHostedSnapshotAcquisitionAuthorization(text,observationText,baseText,{
+  env=process.env,trustedKeys=TRUSTED_STAGING_AUTHORIZATION_KEYS,now=()=>Date.now()
+}={}){
+  try{
+    const observation=verifyHostedLocalObservationAuthorization(observationText,baseText,{env,trustedKeys,now});
+    const p=verifySignedPayload(text,trustedKeys),envelope=JSON.parse(text);
+    if(JSON.stringify(envelope)!==text||Buffer.from(JSON.stringify(p)).toString('base64url')!==envelope.payload||
+       !exactKeys(p,['v','mode','observationAuthorizationSha256','sourceVolumeIdentitySha256',
+         'destinationIdentitySha256','acquirerKeySha256','notBefore','expiresAt'])||
+       p.v!==1||p.mode!=='hosted-dataset-snapshot-acquisition'||
+       p.observationAuthorizationSha256!==observation.observationAuthorizationSha256||
+       !['sourceVolumeIdentitySha256','destinationIdentitySha256','acquirerKeySha256'].every(k=>digestHex(p[k]))||
+       p.sourceVolumeIdentitySha256===p.destinationIdentitySha256||
+       p.acquirerKeySha256===observation.observerKeySha256||p.acquirerKeySha256===observation.claimIssuerKeySha256||
+       trustedKeys.some(k=>stagingKeyFingerprint(k)==='sha256:'+p.acquirerKeySha256))refuse();
+    const seconds=Math.floor(now()/1000);
+    if(!Number.isSafeInteger(p.notBefore)||!Number.isSafeInteger(p.expiresAt)||
+       p.notBefore<observation.notBefore||p.expiresAt>observation.expiresAt||
+       p.notBefore<=0||p.expiresAt<=p.notBefore||seconds<p.notBefore||seconds>=p.expiresAt)refuse();
+    return Object.freeze({...p,acquisitionAuthorizationSha256:crypto.createHash('sha256').update(text,'utf8').digest('hex'),
+      observation});
+  }catch{refuse();}
+}
+function hostedSnapshotAcquisitionAuthorization(text,observationText,baseText,{env=process.env,now=()=>Date.now()}={}){
+  return verifyHostedSnapshotAcquisitionAuthorization(text,observationText,baseText,{env,now,
+    trustedKeys:testTrustedKeys||TRUSTED_STAGING_AUTHORIZATION_KEYS});
+}
+
 // Do not cache helper authorization, even across requests in the same process.
 function hostedHelperAuthorization(expectedRole, { env = process.env, now = () => Date.now() } = {}) {
   const text = readOwnerOnlyFile(env.PAPER_HELPER_AUTHORIZATION_FILE);
@@ -553,6 +583,8 @@ module.exports = {
   hostedArchiveAuthorization,
   verifyHostedLocalObservationAuthorization,
   hostedLocalObservationAuthorization,
+  verifyHostedSnapshotAcquisitionAuthorization,
+  hostedSnapshotAcquisitionAuthorization,
   hostedPeerAuthorization,
   peerChannelFile,
   hostedHelperAuthorization,

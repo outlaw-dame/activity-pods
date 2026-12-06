@@ -20,6 +20,7 @@ on:
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-reconcile-once.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-archive-reconciliation*.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-signed-local-observation.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-signed-snapshot-acquisition.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-local-observation-fixture.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-native-local-event.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-local-observation*.mjs'

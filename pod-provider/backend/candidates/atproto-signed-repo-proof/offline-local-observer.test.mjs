@@ -9,6 +9,7 @@ import mode from '../../utils/paper-release-mode.js';
 import {signScopedDatasetClaim,verifyScopedDatasetClaimMaterial} from './dataset-claim-codec.mjs';
 import {verifySignedLocalObservation} from './dataset-signed-local-observation.mjs';
 import {verifyOfflineScope,signOfflineLocalObservation} from './offline-local-observer.mjs';
+import {verifySignedSnapshotAcquisition} from './dataset-signed-snapshot-acquisition.mjs';
 const sha=b=>crypto.createHash('sha256').update(b).digest('hex');
 const pin=k=>sha(k.export({type:'spki',format:'der'}));
 const operator=crypto.generateKeyPairSync('ed25519'),issuer=crypto.generateKeyPairSync('ed25519'),observer=crypto.generateKeyPairSync('ed25519');
@@ -111,4 +112,69 @@ test('actual one-shot process refuses unsafe files, secret env and wrong keys',{
     put(input,'inspector.txt',f.inspectorLine+'\n\n');denied(run());put(input,'inspector.txt',f.inspectorLine+'\n');
     fs.unlinkSync(path.join(input,'observation.json'));denied(run());
   }finally{fs.rmSync(root,{recursive:true,force:true});}
+});
+
+test('signed acquisition binds exact operator grant, manifest and observer evidence',()=>{
+  const f=fixture(),a=verifyOfflineScope(f.baseText,f.observationText),acquirer=crypto.generateKeyPairSync('ed25519');
+  const base=JSON.parse(Buffer.from(JSON.parse(f.baseText).payload,'base64url').toString('utf8'));
+  const env={NODE_ENV:'production',PAPER_RELEASE_MODE:'hosted-staging-helper',
+    RAILWAY_PROJECT_ID:base.railwayProjectId,RAILWAY_ENVIRONMENT_ID:base.railwayEnvironmentId,
+    RAILWAY_SERVICE_ID:base.railwayServiceId,RAILWAY_PRIVATE_DOMAIN:base.privateDomain};
+  const grant={v:1,mode:'hosted-dataset-snapshot-acquisition',observationAuthorizationSha256:a.observationAuthorizationSha256,
+    sourceVolumeIdentitySha256:sha('disposable source'),destinationIdentitySha256:sha('disposable destination'),
+    acquirerKeySha256:pin(acquirer.publicKey),notBefore:a.notBefore,expiresAt:a.expiresAt};
+  const acquisitionText=f.sign(grant),captured=Date.now(),readback=captured;
+  const rawObservation=signOfflineLocalObservation(f);
+  const [event,seal,registration]=f.inspectorLine.split(' ').slice(1).map(x=>Buffer.from(x,'base64'));
+  const ds=f.ticket.claim.dataset,r=a.reservationId;
+  // Synthetic bounded manifest; the separate actual Jena suite qualifies
+  // physical content acquisition and destination readback.
+  const files=new Map([
+    ['configuration/'+ds+'.ttl',Buffer.from('config')],
+    ['native-intent/generation',Buffer.from(a.storageServiceId+'\n'+a.storageGenerationId+'\n')],
+    ['native-intent/dataset-'+ds,Buffer.from('intent')],
+    ['native-intent/reservation-'+r,Buffer.from('intent')],
+    ['native-intent/configuration-'+r,Buffer.from('config')],
+    ['native-intent/layout-'+r,Buffer.from('layout')],
+    ['native-intent/registered-'+r,registration],['native-intent/event-'+r,event],['native-intent/sealed-'+r,seal],
+    ['databases/'+ds+'/Data-0001/SPO.dat',Buffer.from('data')],
+    ['databases/'+ds+'Acl/Data-0001/SPO.dat',Buffer.from('acl')]
+  ]);
+  const manifestFor=()=>Buffer.from('paper.dataset.scoped-snapshot.v1\n'+[a.snapshotId,a.storageServiceId,
+    a.storageGenerationId,ds,r,a.ticketSha256,a.assemblerSha256].join('\t')+'\n'+
+    [...files.keys()].sort().map(name=>[name,files.get(name).length,sha(files.get(name))].join('\t')).join('\n')+'\n');
+  const manifest=manifestFor();
+  const statementFor=(m=manifest,changes={})=>{
+    const fields=[1,'paper.dataset.snapshot-acquisition.v1',sha(acquisitionText),a.observationAuthorizationSha256,
+      a.snapshotId,a.challenge,grant.sourceVolumeIdentitySha256,grant.destinationIdentitySha256,
+      grant.acquirerKeySha256,sha(m),a.ticketSha256,captured,readback];
+    for(const [i,value] of Object.entries(changes))fields[Number(i)]=value;
+    const signature=crypto.sign(null,Buffer.concat([Buffer.from('paper:dataset-snapshot-acquisition:v1\0'),
+      Buffer.from(JSON.stringify(fields))]),acquirer.privateKey).toString('base64url');
+    return Buffer.from(JSON.stringify({acquisition:fields,signature}));
+  };
+  const input={baseText:f.baseText,observationText:f.observationText,acquisitionText,manifest,
+    statement:statementFor(),rawObservation,ticket:f.ticket,issuerPublicKey:issuer.publicKey,
+    observerPublicKey:observer.publicKey,acquirerPublicKey:acquirer.publicKey,env};
+  const verify=(overrides={})=>verifySignedSnapshotAcquisition({...input,...overrides});
+  const result=verify();assert.equal(result.snapshotManifestSha256,sha(manifest));
+  assert.equal(result.providerVolumeIdentityVerified,false);assert.equal(result.canonicalCompletionAuthorized,false);
+  assert.equal(result.independentCustodyCertified,false);
+  for(const bad of [{acquirerPublicKey:observer.publicKey},{manifest:Buffer.concat([manifest,Buffer.from('\n')])},
+    {acquisitionText:f.sign({...grant,expiresAt:grant.expiresAt-1})},
+    {acquisitionText:f.sign({...grant,acquirerKeySha256:pin(operator.publicKey)})},
+    {acquisitionText:f.sign({...grant,acquirerKeySha256:pin(issuer.publicKey)})},
+    {acquisitionText:f.sign({...grant,acquirerKeySha256:pin(observer.publicKey)})},
+    {acquisitionText:f.sign({...grant,destinationIdentitySha256:grant.sourceVolumeIdentitySha256})},
+    {statement:statementFor(manifest,{6:sha('another volume')})},
+    {statement:statementFor(manifest,{12:readback+60000})},
+    {now:grant.expiresAt*1000}]){
+    assert.throws(()=>verify(bad),{code:'DATASET_SNAPSHOT_ACQUISITION_REFUSED'});
+  }
+  files.set('native-intent/event-'+r,Buffer.from('different event'));
+  const substituted=manifestFor();
+  assert.throws(()=>verify({manifest:substituted,statement:statementFor(substituted)}));
+  files.set('native-intent/event-'+r,event);files.set('databases/claimtest-unrelated/Data-0001/SPO.dat',Buffer.from('private'));
+  const unrelated=manifestFor();
+  assert.throws(()=>verify({manifest:unrelated,statement:statementFor(unrelated)}));
 });

@@ -4,6 +4,7 @@
 set -euo pipefail
 umask 077
 [[ "${GITHUB_ACTIONS:-}" == true && "${RUNNER_OS:-}" == Linux &&
+   "${RUNNER_ENVIRONMENT:-}" == github-hosted &&
    "${PAPER_ENCRYPTED_SNAPSHOT_REHEARSAL:-}" == confirmed &&
    "${PAPER_NATIVE_GATE_PROOF:-}" == confirmed &&
    "${PAPER_AUTHORIZED_SNAPSHOT_PROOF:-}" == confirmed ]]

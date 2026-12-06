@@ -1,0 +1,22 @@
+name: Provider source preflight — NONACTIVATED
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/paper-provider-readonly-qualification.yml'
+      - 'pod-provider/docker/fuseki/qualify-gce-readonly-source*.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: paper-provider-preflight-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+jobs:
+  provider-preflight:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate provider inventory and mount refusal rules with synthetic responses
+        run: python3 pod-provider/docker/fuseki/qualify-gce-readonly-source-test.py

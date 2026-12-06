@@ -354,6 +354,40 @@ function hostedArchiveAuthorization(text,baseText,{env=process.env,now=()=>Date.
     trustedKeys:testTrustedKeys||TRUSTED_STAGING_AUTHORIZATION_KEYS});
 }
 
+// Separate scoped observation authorization. This pins an observer identity,
+ // not proof of independently administered custody or physical commit.
+function verifyHostedLocalObservationAuthorization(text,baseText,{
+  env=process.env,trustedKeys=TRUSTED_STAGING_AUTHORIZATION_KEYS,now=()=>Date.now()
+}={}){
+  try{
+    const base=verifyHostedHelperAuthorization(baseText,'dataset-reconciler',{env,trustedKeys,now});
+    const p=verifySignedPayload(text,trustedKeys);
+    if(!exactKeys(p,['v','mode','reconcilerBaseSha256','reservationId','ticketSha256',
+      'storageServiceId','storageGenerationId','snapshotId','challenge','assemblerSha256',
+      'observerKeySha256','notBefore','expiresAt'])||
+      p.v!==1||p.mode!=='hosted-dataset-local-observation'||
+      p.reconcilerBaseSha256!==crypto.createHash('sha256').update(baseText,'utf8').digest('hex')||
+      p.reservationId!==base.reconciliation.reservationId||p.ticketSha256!==base.reconciliation.ticketSha256)refuse();
+    const uuid=/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
+    const identities=[p.storageServiceId,p.storageGenerationId,p.snapshotId,p.reservationId];
+    if(!identities.every(id=>typeof id==='string'&&uuid.test(id))||
+      new Set([...identities,base.railwayServiceId]).size!==5)refuse();
+    for(const key of ['challenge','assemblerSha256','observerKeySha256'])
+      if(!digestHex(p[key]))refuse();
+    if(p.observerKeySha256===base.claimIssuerKeySha256||
+       trustedKeys.some(k=>stagingKeyFingerprint(k)==='sha256:'+p.observerKeySha256))refuse();
+    const seconds=Math.floor(now()/1000);
+    if(!Number.isSafeInteger(p.notBefore)||!Number.isSafeInteger(p.expiresAt)||
+       p.notBefore<base.notBefore||p.expiresAt>base.expiresAt||p.notBefore>seconds||
+       p.expiresAt<=seconds||p.expiresAt-p.notBefore>900)refuse();
+    return Object.freeze({...p,providerOrigin:base.origins.provider,claimIssuerKeySha256:base.claimIssuerKeySha256});
+  }catch{refuse();}
+}
+function hostedLocalObservationAuthorization(text,baseText,{env=process.env,now=()=>Date.now()}={}){
+  return verifyHostedLocalObservationAuthorization(text,baseText,{env,now,
+    trustedKeys:testTrustedKeys||TRUSTED_STAGING_AUTHORIZATION_KEYS});
+}
+
 // Do not cache helper authorization, even across requests in the same process.
 function hostedHelperAuthorization(expectedRole, { env = process.env, now = () => Date.now() } = {}) {
   const text = readOwnerOnlyFile(env.PAPER_HELPER_AUTHORIZATION_FILE);
@@ -514,6 +548,8 @@ module.exports = {
   verifyHostedPeerAuthorization,
   verifyHostedArchiveAuthorization,
   hostedArchiveAuthorization,
+  verifyHostedLocalObservationAuthorization,
+  hostedLocalObservationAuthorization,
   hostedPeerAuthorization,
   peerChannelFile,
   hostedHelperAuthorization,

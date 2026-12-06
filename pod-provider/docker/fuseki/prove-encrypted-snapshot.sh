@@ -11,7 +11,7 @@ umask 077
 [[ -d "${RUNNER_TEMP:?}" && -d /dev/shm ]]
 for cmd in cryptsetup losetup mkfs.ext4 mount umount mountpoint blockdev docker; do command -v "$cmd" >/dev/null; done
 work="$(mktemp -d "$RUNNER_TEMP/paper-encrypted.XXXXXXXX")"
-key=""; wrong=""; loop=""; mapper="paper-ci-${work##*.}"
+key=""; wrong=""; loop=""; mapper_owned=false; mapper="paper-ci-${work##*.}"
 backing="$work/fixture.luks"
 mountdir="$work/mount"
 cleanup(){
@@ -21,16 +21,21 @@ cleanup(){
   if [[ -d "$mountdir" ]] && mountpoint -q "$mountdir"; then
     sudo umount "$mountdir" || rc=1
   fi
-  if [[ -e "/dev/mapper/$mapper" ]]; then
+  if [[ "$mapper_owned" == true && -e "/dev/mapper/$mapper" ]] && ! mountpoint -q "$mountdir"; then
     sudo cryptsetup close "$mapper" || rc=1
   fi
-  if [[ -n "$loop" ]]; then
-    sudo losetup -d "$loop" || rc=1
+  if [[ -n "$loop" ]] && ! mountpoint -q "$mountdir" && [[ ! -e "/dev/mapper/$mapper" ]]; then
+    if [[ "$(sudo losetup -n -O BACK-FILE "$loop")" == "$backing" ]]; then
+      sudo losetup -d "$loop" || rc=1
+    else
+      rc=1
+    fi
   fi
   [[ -z "$key" ]] || rm -f -- "$key"
   [[ -z "$wrong" ]] || rm -f -- "$wrong"
   # Never recursively delete a potentially still-mounted filesystem.
-  if ! mountpoint -q "$mountdir" && [[ ! -e "/dev/mapper/$mapper" ]]; then
+  if ! mountpoint -q "$mountdir" && [[ ! -e "/dev/mapper/$mapper" ]] &&
+     [[ -z "$loop" || -z "$(sudo losetup -j "$backing")" ]]; then
     rm -rf -- "$work"
   else
     rc=1
@@ -52,6 +57,7 @@ loop="$(sudo losetup --find --show "$backing")"
 [[ "$loop" =~ ^/dev/loop[0-9]+$ ]]
 [[ "$(sudo losetup -n -O BACK-FILE "$loop")" == "$backing" ]]
 [[ ! -e "/dev/mapper/$mapper" ]]
+mapper_owned=true
 sudo cryptsetup luksFormat --type luks2 --batch-mode --key-file "$key" \
   --pbkdf argon2id --pbkdf-memory 32768 --pbkdf-parallel 1 --iter-time 100 "$loop"
 sudo cryptsetup isLuks "$loop"

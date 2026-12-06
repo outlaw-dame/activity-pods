@@ -10,6 +10,7 @@ on:
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-fuseki-provisioning.mjs'
       - 'pod-provider/docker/fuseki/hosted-rehearsal-entrypoint.sh'
       - 'pod-provider/backend/scripts/proof-hosted-fuseki-role-image.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-native-local-event.mjs'
       - 'pod-provider/backend/package-lock.json'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-claim-codec.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-native-claim-wire.mjs'

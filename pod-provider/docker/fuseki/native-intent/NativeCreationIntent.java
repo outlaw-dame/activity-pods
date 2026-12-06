@@ -51,7 +51,7 @@ public final class NativeCreationIntent {
                         long issuedAtMs, long expiresAtMs, String signature) {}
     public record Intent(String dataset, String reservationId, String ticketSha256,
                          String assemblerSha256, String storageServiceId, String storageGenerationId,
-                         long expiresAtMs) {}
+                         long issuedAtMs, long expiresAtMs) {}
 
     public NativeCreationIntent(Path journal, String origin, String service, String generation,
                                 byte[] issuerSpki, String issuerPin, byte[] templateBytes,
@@ -226,7 +226,7 @@ public final class NativeCreationIntent {
                 + "\",\"" + ticketHash + "\",\"" + assemblerHash + "\",\""
                 + Base64.getUrlEncoder().withoutPadding().encodeToString(payload) + "\",\"" + c.signature() + "\"]");
             return new Material(new Intent(c.dataset(),c.reservationId(),ticketHash,assemblerHash,
-                service,generation,c.expiresAtMs()),intent);
+                service,generation,c.issuedAtMs(),c.expiresAtMs()),intent);
         } catch (Exception ex) { throw refused(); }
     }
     Intent admit(Claim c, byte[] suppliedAssembler) throws IOException {

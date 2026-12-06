@@ -55,8 +55,8 @@ import org.apache.jena.sparql.core.assembler.AssemblerUtils;
 
 /**
  * Only an exact authorized create and exact item observation are available.
- * This intentionally emits NO native commit event: the assembler's physical
- * TDB2 durability and crash boundary have not yet been independently proven.
+ * Emits a protected local event after system commit and forced registration.
+ * This is NOT independent TDB2 physical commit evidence.
  * A successful HTTP response is never account completion evidence.
  */
 public class ActionDatasets extends ActionContainerItem {
@@ -182,6 +182,7 @@ public class ActionDatasets extends ActionContainerItem {
             SYSTEM.commit();
             committed = true;
             NativeClaimGate.instance().markRegistered(intent,config);
+            NativeClaimGate.instance().markCreationEvent(prepared,config);
             NativeClaimGate.assertLive(intent);
             dap.getDataService().goActive();
             activated=true;

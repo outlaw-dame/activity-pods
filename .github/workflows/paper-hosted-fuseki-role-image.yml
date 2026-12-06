@@ -4,6 +4,7 @@ on:
     paths:
       - 'pod-provider/docker/fuseki/hosted-rehearsal*'
       - 'pod-provider/backend/scripts/proof-hosted-fuseki-role-image.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-native-local-event.mjs'
       - 'pod-provider/fuseki/jetty-small-output-buffer.xml'
       - 'pod-provider/backend/package-lock.json'
       - '.github/workflows/paper-hosted-fuseki-role-image.yml'

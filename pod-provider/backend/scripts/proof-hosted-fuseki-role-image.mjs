@@ -253,12 +253,12 @@ async function proveAuthorizedCapture(intent,fields){
   const modePath='/app/backend/utils/paper-release-mode.js';
   const trust=operator.publicKey.export({type:'spki',format:'der'}).toString('base64');
   const run=(fixture=false,sourceArgs=source)=>docker(...sandbox,...sourceArgs,...target,...mount(input,'/input'),...mount(keys,'/keys'),
-    ...(fixture?['--entrypoint','/usr/bin/env',image,'-i','NODE_ENV=production','/usr/local/bin/node','--input-type=module','-e',
+    ...(fixture?['--entrypoint','/usr/bin/env',image,'-i','NODE_ENV=production','LD_LIBRARY_PATH=/opt/paper/node-lib','/usr/local/bin/node','--input-type=module','-e',
       'import mode from '+JSON.stringify(modePath)+';mode._resetForTests({trustedKeys:[process.argv[1]]});process.execArgv=[];'+
       'const {executeAuthorizedSnapshot}=await import('+JSON.stringify(runtime)+');console.log(JSON.stringify(executeAuthorizedSnapshot()));',trust]:[image]));
   try{
     for(const v of [dest,input,keys]){docker('volume','create',v);change(v,'chmod 700 /private');}
-    const identities=JSON.parse(docker(...sandbox,...source,...target,'--entrypoint','/usr/local/bin/node',image,
+    const identities=JSON.parse(docker(...sandbox,...source,...target,'--entrypoint','/usr/bin/env',image,'-i','LD_LIBRARY_PATH=/opt/paper/node-lib','/usr/local/bin/node',
       '--input-type=module','-e','import {localMountIdentity as id} from '+JSON.stringify(runtime)+';console.log(JSON.stringify([id("/fuseki"),id("/snapshot")]))'));
     // Wait for actual original ticket expiry. No injected clock.
     const remaining=fields[8]-Date.now();assert(remaining<120000);

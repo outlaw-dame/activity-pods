@@ -5,7 +5,7 @@
 import crypto from 'node:crypto';
 import mode from '../../utils/paper-release-mode.js';
 import {verifySignedLocalObservation} from './dataset-signed-local-observation.mjs';
-import {verifyExpiredScopedDatasetClaim} from './dataset-claim-codec.mjs';
+import {verifyExpiredScopedDatasetClaim,verifyScopedDatasetClaimMaterial} from './dataset-claim-codec.mjs';
 const sha=b=>crypto.createHash('sha256').update(b).digest('hex');
 const DOMAIN=Buffer.from('paper:dataset-snapshot-acquisition:v1\0');
 const HEX=/^[a-f0-9]{64}$/u;
@@ -80,9 +80,36 @@ export function verifySignedSnapshotAcquisition({baseText,observationText,acquis
       const data=Buffer.from(local[field],'base64url'),entry=m.entries.get(prefix+name+a.reservationId);
       if(!entry||entry.length!==data.length||entry.hash!==sha(data))deny();
     }
+    // Registration is authenticated by the original event and independent
+    // observer signature. Reconstruct the exact historical slot bytes from
+    // the issuer-verified ticket, never trust a second caller-supplied pin.
+    const registration=JSON.parse(Buffer.from(local.registration,'base64url').toString('utf8'));
+    const configSha256=registration[8],originalLayoutSha256=registration[9];
+    const material=verifyScopedDatasetClaimMaterial(ticket,issuerPublicKey,a.providerOrigin,ticket.claim.expiresAtMs-1);
+    const intent=Buffer.from(JSON.stringify([1,'paper.dataset.creation-intent.v1',a.storageServiceId,
+      a.storageGenerationId,a.ticketSha256,a.assemblerSha256,material.payload.toString('base64url'),
+      material.signature.toString('base64url')]));
+    const exact=(name,raw)=>{
+      const entry=m.entries.get(name);
+      if(!entry||entry.length!==raw.length||entry.hash!==sha(raw))deny();
+    };
+    exact(prefix+'generation',Buffer.from(a.storageServiceId+'\n'+a.storageGenerationId+'\n'));
+    exact(prefix+'dataset-'+proof.dataset,intent);
+    exact(prefix+'reservation-'+a.reservationId,intent);
+    const config=m.entries.get('configuration/'+proof.dataset+'.ttl');
+    const staged=m.entries.get(prefix+'configuration-'+a.reservationId);
+    const layout=m.entries.get(prefix+'layout-'+a.reservationId);
+    if(!config||!staged||!layout||config.length<1||config.length>65536||
+       layout.length<1||layout.length>65536||config.hash!==configSha256||
+       staged.hash!==configSha256||staged.length!==config.length||layout.hash!==originalLayoutSha256)deny();
+    // Stable across snapshot IDs and mount device identities. Exact same
+    // canonical ordering as the read-only relocation diagnostic. This is
+    // a scoped manifest digest, not a whole-volume or anti-rollback proof.
+    const scopedContentSha256=sha(JSON.stringify([proof.dataset,a.reservationId,originalLayoutSha256,
+      [...m.entries].map(([name,e])=>[name,e.length,e.hash])]));
     return Object.freeze({...observation,outcome:'signed_snapshot_acquisition_bound',
       acquisitionAuthorizationSha256:grant.acquisitionAuthorizationSha256,acquisitionStatementSha256:sha(b),
-      snapshotManifestSha256:m.hash,sourceVolumeIdentitySha256:grant.sourceVolumeIdentitySha256,
+      snapshotManifestSha256:m.hash,scopedContentSha256,originalLayoutSha256,sourceVolumeIdentitySha256:grant.sourceVolumeIdentitySha256,
       destinationIdentitySha256:grant.destinationIdentitySha256,acquirerKeySha256:grant.acquirerKeySha256,
       capturedAtMs:captured,readbackAtMs:readback,manifestFileCount:m.entries.size,manifestLogicalBytes:m.total,
       providerVolumeIdentityVerified:false,independentCustodyCertified:false,

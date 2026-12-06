@@ -113,7 +113,8 @@ public class ActionDatasets extends ActionContainerItem {
         var intent = prepared.intent();
         String name = intent.dataset();
         String datasetPath = "/" + name;
-        boolean committed = false;
+        boolean committed = false, activated = false;
+        DataAccessPoint published = null;
         SYSTEM.begin(ReadWrite.WRITE);
         try {
             NativeClaimGate.assertLive(intent);
@@ -159,15 +160,22 @@ public class ActionDatasets extends ActionContainerItem {
             // of full TDB2 durability and must not be treated as such.
             ByteArrayOutputStream serialized = new ByteArrayOutputStream();
             RDFDataMgr.write(serialized,model,Lang.TURTLE);
-            NativeClaimGate.publishConfiguration(intent,config,serialized.toByteArray());
+            byte[] configBytes=serialized.toByteArray();
+            NativeClaimGate.instance().markPhysicalLayout(intent,configBytes);
+            NativeClaimGate.publishConfiguration(intent,config,configBytes);
             dap.getDataService().setEndpointProcessors(action.getOperationRegistry());
             NativeClaimGate.assertLive(intent);
-            dap.getDataService().goActive();
+            // Keep the registered endpoint offline until the protected local
+            // layout and registration acknowledgement are both durable.
+            dap.getDataService().goOffline();
             action.getDataAccessPointRegistry().register(dap);
+            published=dap;
             SYSTEM.commit();
             committed = true;
             NativeClaimGate.instance().markRegistered(intent,config);
             NativeClaimGate.assertLive(intent);
+            dap.getDataService().goActive();
+            activated=true;
             action.getResponse().setContentType("text/plain");
             ServletOps.success(action);
         } catch (IOException ex) {
@@ -176,6 +184,7 @@ public class ActionDatasets extends ActionContainerItem {
             // is required even if no configuration was published.
             deny();
         } finally {
+            if (!activated && published!=null) published.getDataService().goOffline();
             try { if (!committed) SYSTEM.abort(); }
             finally { SYSTEM.end(); }
         }

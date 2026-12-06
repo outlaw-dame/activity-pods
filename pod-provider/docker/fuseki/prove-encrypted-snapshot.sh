@@ -99,25 +99,6 @@ export PAPER_REATTACH_SOURCE_DIR="$source_mount/storage"
 export PAPER_REATTACH_SOURCE_RECEIPT="$work/source-receipt.json"
 node pod-provider/backend/scripts/proof-hosted-fuseki-role-image.mjs
 [[ -f "$PAPER_REATTACH_SOURCE_RECEIPT" ]]
-# First establish exact unchanged native evidence on the original device
-# with kernel readonly protection, after all writer containers exited.
-sudo umount "$source_mount"
-sudo blockdev --setro "$source_loop"
-[[ "$(sudo blockdev --getro "$source_loop")" == 1 ]]
-sudo mount -o ro,noload,nodev,nosuid,noexec "$source_loop" "$source_mount"
-python3 pod-provider/docker/fuseki/prove-native-reattachment.py before "$PAPER_REATTACH_SOURCE_DIR" "$PAPER_REATTACH_SOURCE_RECEIPT" "$work/source-before.json"
-sudo umount "$source_mount"
-# Allocate a different readonly loop while the original readonly handle
-# still exists. Detach the old one BEFORE mounting the same filesystem.
-relocated_loop="$(sudo losetup --find --show --read-only "$source_backing")"
-[[ "$relocated_loop" =~ ^/dev/loop[0-9]+$ && "$relocated_loop" != "$source_loop" && "$relocated_loop" != "$loop" ]]
-[[ "$(sudo losetup -n -O BACK-FILE "$relocated_loop")" == "$source_backing" &&
-   "$(sudo blockdev --getro "$relocated_loop")" == 1 ]]
-sudo losetup -d "$source_loop"
-source_loop=""
-[[ "$(sudo losetup -j "$source_backing" | wc -l)" == 1 ]]
-sudo mount -o ro,noload,nodev,nosuid,noexec "$relocated_loop" "$source_mount"
-python3 pod-provider/docker/fuseki/prove-native-reattachment.py after "$PAPER_REATTACH_SOURCE_DIR" "$PAPER_REATTACH_SOURCE_RECEIPT" "$work/source-before.json"
 [[ -f "$PAPER_ENCRYPTED_SNAPSHOT_RECEIPT" ]]
 read -r snapshot digest extra < "$PAPER_ENCRYPTED_SNAPSHOT_RECEIPT"
 [[ "$snapshot" =~ ^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$ &&
@@ -140,3 +121,22 @@ output="$(docker run --rm --network none --read-only --cap-drop ALL \
   --entrypoint /bin/sh paper-authorized-snapshot:ci /opt/paper/hosted-native-snapshot-verify.sh "$snapshot" "$digest")"
 [[ "$output" == "PAPER_SCOPED_SNAPSHOT_VERIFIED $digest" ]]
 echo 'ENCRYPTED_NATIVE_SNAPSHOT actualJena=true luks2=true closedMapping=true wrongKeyRefused=true readOnlyBlockDevice=true exactManifestRecovered=true disposableKey=true independentCustody=false powerLossCertified=false'
+# First establish exact unchanged native evidence on the original device
+# with kernel readonly protection, after all writer containers exited.
+sudo umount "$source_mount"
+sudo blockdev --setro "$source_loop"
+[[ "$(sudo blockdev --getro "$source_loop")" == 1 ]]
+sudo mount -o ro,noload,nodev,nosuid,noexec "$source_loop" "$source_mount"
+python3 pod-provider/docker/fuseki/prove-native-reattachment.py before "$PAPER_REATTACH_SOURCE_DIR" "$PAPER_REATTACH_SOURCE_RECEIPT" "$work/source-before.json"
+sudo umount "$source_mount"
+# Allocate a different readonly loop while the original readonly handle
+# still exists. Detach the old one BEFORE mounting the same filesystem.
+relocated_loop="$(sudo losetup --find --show --read-only "$source_backing")"
+[[ "$relocated_loop" =~ ^/dev/loop[0-9]+$ && "$relocated_loop" != "$source_loop" && "$relocated_loop" != "$loop" ]]
+[[ "$(sudo losetup -n -O BACK-FILE "$relocated_loop")" == "$source_backing" &&
+   "$(sudo blockdev --getro "$relocated_loop")" == 1 ]]
+sudo losetup -d "$source_loop"
+source_loop=""
+[[ "$(sudo losetup -j "$source_backing" | wc -l)" == 1 ]]
+sudo mount -o ro,noload,nodev,nosuid,noexec "$relocated_loop" "$source_mount"
+python3 pod-provider/docker/fuseki/prove-native-reattachment.py after "$PAPER_REATTACH_SOURCE_DIR" "$PAPER_REATTACH_SOURCE_RECEIPT" "$work/source-before.json"

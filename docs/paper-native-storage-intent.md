@@ -117,10 +117,12 @@ between requests is not independently ruled out by headers alone.
 
 ### Additional pre-release hardening
 
-The native launcher takes a nonblocking exclusive advisory lock on the
-mounted directory before reading or writing generation state. The lock
-must survive JVM exec; concurrent native startup against the same volume
-is explicitly exercised in CI. This is a qualified Linux local filesystem
+Both current rehearsal launchers take a nonblocking exclusive advisory
+lock on the mounted directory before reading or writing generation state,
+including before a native journal exists. The lock must survive JVM exec;
+concurrent native startup against the same volume and fresh-volume
+contention across launcher modes are explicitly exercised in CI. Nested
+mountpoints below /fuseki are rejected even on the same backing device. This is a qualified Linux local filesystem
 lock, not distributed fencing or protection against older images or a
 privileged process ignoring the lock. Mount assignment and exclusion of
 legacy images remain operator requirements.

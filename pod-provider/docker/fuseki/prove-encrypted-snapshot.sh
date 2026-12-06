@@ -121,11 +121,38 @@ output="$(docker run --rm --network none --read-only --cap-drop ALL \
   --entrypoint /bin/sh paper-authorized-snapshot:ci /opt/paper/hosted-native-snapshot-verify.sh "$snapshot" "$digest")"
 [[ "$output" == "PAPER_SCOPED_SNAPSHOT_VERIFIED $digest" ]]
 echo 'ENCRYPTED_NATIVE_SNAPSHOT actualJena=true luks2=true closedMapping=true wrongKeyRefused=true readOnlyBlockDevice=true exactManifestRecovered=true disposableKey=true independentCustody=false powerLossCertified=false'
+# Whole-volume checkpoint: include filesystem metadata and unallocated
+# blocks, unlike the scoped snapshot manifest. Only on the exact newly
+# created, unmounted, kernel-readonly 3 GiB loop device in this fixture.
+checkpoint_boundary(){
+  local device="$1" major_minor
+  [[ "$device" =~ ^/dev/loop[0-9]+$ && "$device" != "$loop" ]]
+  [[ -b "$device" && ! -L "$device" ]]
+  [[ "$(sudo losetup -n -O BACK-FILE "$device")" == "$source_backing" ]]
+  [[ "$(sudo losetup -j "$source_backing" | wc -l)" == 1 ]]
+  [[ "$(sudo blockdev --getro "$device")" == 1 ]]
+  [[ "$(sudo blockdev --getsize64 "$device")" == 3221225472 ]]
+  major_minor="$(lsblk -dn -o MAJ:MIN "$device" | tr -d ' ')"
+  [[ "$major_minor" =~ ^[0-9]+:[0-9]+$ ]]
+  awk -v dev="$major_minor" '$3==dev {found=1} END {exit found?1:0}' /proc/self/mountinfo
+}
+whole_checkpoint(){
+  local device="$1" result hash
+  checkpoint_boundary "$device" || return 1
+  # Bounded streaming read; no raw bytes, hash or filename logged.
+  result="$(sudo timeout --kill-after=5s 120s sha256sum -- "$device")" || return 1
+  hash="${result%% *}"
+  [[ "$hash" =~ ^[a-f0-9]{64}$ && "$hash" != "$(printf '%064d' 0)" ]] || return 1
+  checkpoint_boundary "$device" || return 1
+  printf '%s\n' "$hash"
+}
 # First establish exact unchanged native evidence on the original device
 # with kernel readonly protection, after all writer containers exited.
 sudo umount "$source_mount"
 sudo blockdev --setro "$source_loop"
 [[ "$(sudo blockdev --getro "$source_loop")" == 1 ]]
+original_checkpoint="$(whole_checkpoint "$source_loop")"
+printf '%s\n' "$original_checkpoint" > "$work/whole-volume-checkpoint"
 sudo mount -o ro,noload,nodev,nosuid,noexec "$source_loop" "$source_mount"
 python3 pod-provider/docker/fuseki/prove-native-reattachment.py before "$PAPER_REATTACH_SOURCE_DIR" "$PAPER_REATTACH_SOURCE_RECEIPT" "$work/source-before.json"
 sudo umount "$source_mount"
@@ -138,5 +165,8 @@ relocated_loop="$(sudo losetup --find --show --read-only "$source_backing")"
 sudo losetup -d "$source_loop"
 source_loop=""
 [[ "$(sudo losetup -j "$source_backing" | wc -l)" == 1 ]]
+relocated_checkpoint="$(whole_checkpoint "$relocated_loop")"
+[[ "$relocated_checkpoint" == "$(cat "$work/whole-volume-checkpoint")" ]]
+echo 'NATIVE_WHOLE_VOLUME_CHECKPOINT actualBlockDevice=true kernelReadonly=true unmounted=true exactWholeVolumeBytes=true sameBackingAfterReattachment=true independentHighWater=false generationActivated=false'
 sudo mount -o ro,noload,nodev,nosuid,noexec "$relocated_loop" "$source_mount"
 python3 pod-provider/docker/fuseki/prove-native-reattachment.py after "$PAPER_REATTACH_SOURCE_DIR" "$PAPER_REATTACH_SOURCE_RECEIPT" "$work/source-before.json"

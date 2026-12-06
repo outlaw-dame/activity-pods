@@ -114,3 +114,33 @@ a native creation receipt. The signed V5 response protocol detects an
 ordinary legacy endpoint before POST, but it relies on exclusive custody
 of the pinned native TLS identity; a legacy process reusing that identity
 between requests is not independently ruled out by headers alone.
+
+### Additional pre-release hardening
+
+The native launcher takes a nonblocking exclusive advisory lock on the
+mounted directory before reading or writing generation state. The lock
+must survive JVM exec; concurrent native startup against the same volume
+is explicitly exercised in CI. This is a qualified Linux local filesystem
+lock, not distributed fencing or protection against older images or a
+privileged process ignoring the lock. Mount assignment and exclusion of
+legacy images remain operator requirements.
+
+Creation has a four-slot nonqueued admission bound and a five-second
+monotonic body-read budget checked between reads (a blocked read remains
+subject to Jetty idle timeout). The temporary RDF assembler model is
+closed. The service-local provisioner rejects accessor-based or extended
+ticket envelopes and uses the same immutable snapshot for proof, SQL and
+wire construction. No POST retry is introduced.
+
+Restart verifies exact hard-link counts (two for published/staged
+configuration, one for private journal records), stable file identity and
+metadata across reads, same-device physical directories, and nonempty
+required initialized B+tree files. A staged configuration or layout with
+no registration is now a startup refusal, even when both outward records
+are missing. This trades availability for fail-closed recovery; no
+automatic repair or deletion of incomplete state. In-place zero-length
+state truncation is detected, not arbitrary nonzero corruption or
+privileged rollback. The real fault tests restore the original records
+and contents before restarting. Independent physical commit, power-loss,
+maintenance/generation transition, custody and completion are not
+certified by this work.

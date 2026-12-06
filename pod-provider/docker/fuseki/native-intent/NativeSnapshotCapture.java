@@ -173,6 +173,7 @@ final class NativeSnapshotCapture {
         var expectedFiles=new java.util.HashSet<Path>();expectedFiles.add(manifest);
         var expectedDirs=new java.util.HashSet<Path>();expectedDirs.add(root);
         var stamps=new TreeMap<String,Stamp>();
+        var hashes=new TreeMap<String,String>();
         var physical=new java.util.TreeSet<String>();
         long total=0;String last="";
         ByteBuffer buf=ByteBuffer.allocate(128*1024);
@@ -194,7 +195,7 @@ final class NativeSnapshotCapture {
                 buf.clear();buf.limit(1);if(in.read(buf)!=-1)throw refused();
             }
             if(!hex(hash.digest()).equals(fields[2])||!before.equals(stamp(file,false)))throw refused();
-            stamps.put(name,before);expectedFiles.add(file);
+            stamps.put(name,before);hashes.put(name,fields[2]);expectedFiles.add(file);
             if(name.startsWith("databases/"))physical.add(name);
             for(Path p=file.getParent();!p.equals(root);p=p.getParent())expectedDirs.add(p);
         }
@@ -218,6 +219,24 @@ final class NativeSnapshotCapture {
             if(!fields[0].endsWith("/")&&!layoutFiles.add("databases/"+fields[0]))throw refused();
         }
         if(!physical.equals(layoutFiles))throw refused();
+        // A self-consistent file list is not sufficient: bind the copied
+        // configuration, layout, generation and local event chain together.
+        String journal="native-intent/";
+        byte[] registration=readBound(root,journal+"registered-"+r,4096,stamps,hashes);
+        byte[] event=readBound(root,journal+"event-"+r,4096,stamps,hashes);
+        byte[] seal=readBound(root,journal+"sealed-"+r,4096,stamps,hashes);
+        byte[] generation=readBound(root,journal+"generation",128,stamps,hashes);
+        if(!java.util.Arrays.equals(generation,(scope[1]+"\n"+scope[2]+"\n").getBytes(StandardCharsets.UTF_8))||
+           !hashes.get("configuration/"+ds+".ttl").equals(hashes.get(journal+"configuration-"+r))||
+           !hashes.get(journal+"dataset-"+ds).equals(hashes.get(journal+"reservation-"+r)))throw refused();
+        String expectedRegistration="[1,\"paper.dataset.local-registration.v1\",\""+scope[1]+"\",\""+
+            scope[2]+"\",\""+ds+"\",\""+r+"\",\""+scope[5]+"\",\""+scope[6]+"\",\""+
+            hashes.get("configuration/"+ds+".ttl")+"\",\""+hashes.get(journal+"layout-"+r)+"\"]";
+        if(!java.util.Arrays.equals(registration,expectedRegistration.getBytes(StandardCharsets.UTF_8)))throw refused();
+        String[] e=new String(event,StandardCharsets.UTF_8).split(",",-1);
+        String[] z=new String(seal,StandardCharsets.UTF_8).split(",",-1);
+        if(e.length!=12||z.length!=4||!e[11].equals("\""+hex(digest().digest(registration))+"\"]")||
+           !z[2].equals("\""+hex(digest().digest(event))+"\""))throw refused();
         // Exact scoped inventory: no hidden data, extra files or symlink dirs.
         try(var paths=Files.walk(root,5)){
             var iter=paths.iterator();int seen=0;
@@ -233,7 +252,22 @@ final class NativeSnapshotCapture {
         for(var entry:stamps.entrySet()){
             deadline(end);if(!entry.getValue().equals(stamp(root.resolve(entry.getKey()),false)))throw refused();
         }
+        if(!ms.equals(stamp(manifest,false))||!rootStamp.equals(stamp(root,true)))throw refused();
+        deadline(end);
         System.out.println("PAPER_SCOPED_SNAPSHOT_VERIFIED "+expectedHash);
+    }
+    private static byte[] readBound(Path root,String name,int max,Map<String,Stamp> stamps,Map<String,String> hashes)throws IOException{
+        Stamp expected=stamps.get(name);
+        if(expected==null||expected.size()<1||expected.size()>max)throw refused();
+        Path file=root.resolve(name);
+        if(!expected.equals(stamp(file,false)))throw refused();
+        byte[] raw;
+        try(var in=Files.newInputStream(file,StandardOpenOption.READ,LinkOption.NOFOLLOW_LINKS)){
+            raw=in.readNBytes(max+1);
+        }
+        if(raw.length!=expected.size()||!expected.equals(stamp(file,false))||
+           !hex(digest().digest(raw)).equals(hashes.get(name)))throw refused();
+        return raw;
     }
     public static void main(String[] args){
         try{if(args.length!=2)throw refused();verify(args[0],args[1]);}

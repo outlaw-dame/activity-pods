@@ -90,6 +90,12 @@ export async function proveStorageTransitionArchive(winner,{client,mutator,resto
     return lastReply;
   };
   const current={client,archive:options,authorityPublicKey:authority.publicKey,authorityKeySha256:keyPin(authority.publicKey),requestCheckpoint};
+  const mode=process.env.NODE_ENV;
+  try{
+    process.env.NODE_ENV='production';
+    await assert.rejects(reconcileStorageTransitionCurrent(current),{code:'STORAGE_TRANSITION_CURRENT_REFUSED'});
+    assert.equal(challengeCount,0);
+  }finally{process.env.NODE_ENV=mode;}
   const verified=await reconcileStorageTransitionCurrent(current);
   assert.equal(verified.challengeResponseVerified,true);
   assert.equal(verified.localReservationMatched,true);

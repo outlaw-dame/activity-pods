@@ -23,8 +23,9 @@ It emits the manifest digest only on success. It does not sign a
 readback assertion or grant canonical completion. The existing separate
 readback launcher must run without the source mount.
 
-The candidate image includes only the Node executable (digest-resolved
-official image), the existing release/claim verifiers, controller and
+The candidate image includes the digest-locked official Node executable
+and its private C++ runtime libraries (not the JVM library directory),
+the existing release/claim verifiers, controller and
 qualified native image. No application dependencies, Docker socket,
 SQL client, provider credential, network listener or archive client.
 Actual CI uses network=none, read-only root, dropped capabilities and
@@ -47,6 +48,7 @@ security boundary against a privileged same-host actor. The source
 read-only lock is advisory. The controller does not read a live SQL
 permit; the existing later reconciliation still requires one. A signed
 grant's expiry is locally enforced but no distributed revocation guarantee
-is made. Node base digest must be locked and scanned before publication.
+is made. The selected Node base digest is locked; runtime compatibility and
+vulnerability scanning must pass before publication.
 No independent physical commit time, hardware durability, encryption,
 retention, immutable custody, production deployment or signup activation.

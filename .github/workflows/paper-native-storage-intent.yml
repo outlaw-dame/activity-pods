@@ -74,12 +74,12 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Resolve reviewed Java 17 runtime candidate and build digest-bound image
+      - name: Build exact qualified Java 17 runtime digest
         run: |
           set -euo pipefail
           docker pull "$FUSEKI_IMAGE"
-          docker pull eclipse-temurin:17-jre-alpine
-          java_image="$(docker image inspect eclipse-temurin:17-jre-alpine --format '{{index .RepoDigests 0}}')"
+          java_image="eclipse-temurin@sha256:2b4113ae80e31f103b284dd3bc3e008add670cf8555417b5b289fa1128f2f0a3"
+          docker pull "$java_image"
           printf 'Candidate Java runtime: %s\n' "$java_image"
           docker build --build-arg FUSEKI_IMAGE="$FUSEKI_IMAGE" --build-arg JAVA_IMAGE="$java_image" \
             -f pod-provider/docker/fuseki/hosted-native-java17.dockerfile -t "$PAPER_NATIVE_INTENT_IMAGE" pod-provider

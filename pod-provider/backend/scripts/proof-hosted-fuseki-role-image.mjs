@@ -615,12 +615,14 @@ if(relocationSource!==undefined||relocationReceipt!==undefined){
   assert.equal(fs.realpathSync(relocationSource),relocationSource);
   assert(!fs.existsSync(relocationReceipt));
 }
+let createdRelocationVolume=false;
 try{
   if(relocationSource){
     // Bind a fresh externally prepared disposable filesystem, preserving
     // the actual native source inode layout across a block reattachment.
     assert(!docker('volume','ls','-q').split('\n').includes(volume));
     docker('volume','create','--driver','local','--opt','type=none','--opt','o=bind','--opt','device='+relocationSource,volume);
+    createdRelocationVolume=true;
     const v=JSON.parse(docker('volume','inspect',volume))[0];
     assert.equal(v.Options.device,relocationSource);
     assert.equal(v.Options.o,'bind');assert.equal(v.Options.type,'none');
@@ -741,7 +743,7 @@ try{
   if(!native) console.log('HOSTED_FUSEKI_ROLE_IMAGE realJena=true separateAdminData=true ordinaryAdminDenied=true persistentRestart=true credentialRotation=true generationMismatchDenied=true nativeTls=true actualHostedTransport=true hostnameAndPinDenied=true plaintextDenied=true storageNativeCreationProvenance=false productionReleased=false');
 }finally{
   remove();
-  if(relocationSource)docker('volume','rm',volume);
+  if(relocationSource){if(createdRelocationVolume)docker('volume','rm',volume);}
   else try{docker('volume','rm',volume);}catch{/* runner cleanup */}
   fs.rmSync(tlsDir,{recursive:true,force:true});
 }

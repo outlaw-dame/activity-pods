@@ -175,6 +175,64 @@ function inspectEvent(ds,reservation,{readOnly=true,extraEnv={}}={}){
       .flatMap(([k,v])=>['-e',k+'='+v]),
     '--entrypoint','/bin/sh',image,'/opt/paper/hosted-native-gate-inspect.sh',ds,reservation);
 }
+function proveSnapshotCapture(reservation,expectedIntent){
+  const dest='paper-snapshot-'+crypto.randomBytes(8).toString('hex'),snapshot=crypto.randomUUID();
+  const mounts=(readOnly=false)=>['--mount','type=volume,src='+dest+',dst=/snapshot,'+(readOnly?'readonly,':'')+'volume-nocopy'];
+  const sandbox=['run','--rm','--network','none','--read-only','--cap-drop','ALL',
+    '--security-opt','no-new-privileges','--tmpfs','/tmp:rw,nosuid,nodev,size=16m'];
+  const sourceEnv=Object.entries(baseEnv).filter(([k])=>k.startsWith('PAPER_NATIVE_')||k==='PAPER_FUSEKI_GENERATION_ID').flatMap(([k,v])=>['-e',k+'='+v]);
+  const capture=(id=snapshot,sourceVolume=volume,readOnly=true,targetArgs=mounts(),claim=reservation)=>docker(
+    ...sandbox,'--mount','type=volume,src='+sourceVolume+',dst=/fuseki,'+(readOnly?'readonly,':'')+'volume-nocopy',
+    ...targetArgs,...sourceEnv,'--entrypoint','/bin/sh',image,'/opt/paper/hosted-native-gate-inspect.sh',dataset,claim,id);
+  const verify=(hash,id=snapshot,readOnly=true)=>docker(...sandbox,...mounts(readOnly),'--entrypoint','/bin/sh',
+    image,'/opt/paper/hosted-native-snapshot-verify.sh',id,hash);
+  const change=(script,...args)=>docker('run','--rm','--network','none',...mounts(),
+    '--entrypoint','/bin/sh',image,'-ec',script,'snapshot-fixture',...args);
+  try{
+    docker('volume','create',dest);change('chmod 700 /snapshot');
+    assert.throws(()=>capture(crypto.randomUUID(),volume,false));
+    assert.throws(()=>capture(crypto.randomUUID(),volume,true,mounts(),crypto.randomUUID()));
+    assert.throws(()=>capture(crypto.randomUUID(),volume,true,['--mount','type=volume,src='+volume+',dst=/snapshot,volume-nocopy']));
+    assert.equal(change('find /snapshot -mindepth 1 -maxdepth 1 | wc -l'),'0');
+    const output=capture().split('\n').find(l=>l.startsWith('PAPER_SCOPED_SNAPSHOT '));
+    assert(output);const hash=output.split(' ')[1];assert.match(hash,/^[a-f0-9]{64}$/u);
+    assert.equal(verify(hash),'PAPER_SCOPED_SNAPSHOT_VERIFIED '+hash);
+    assert.throws(()=>capture());assert.throws(()=>verify('0'.repeat(64)));assert.throws(()=>verify(hash,snapshot,false));
+    const manifest=change('cat "$1"','/snapshot/'+snapshot+'/manifest.tsv')+'\n';
+    assert.equal(sha(manifest),hash);
+    const lines=manifest.split('\n');
+    assert.equal(lines[0],'paper.dataset.scoped-snapshot.v1');
+    assert.deepEqual(lines[1].split('\t'),[snapshot,service,generation,dataset,reservation,expectedIntent[4],expectedIntent[5]]);
+    assert(lines.some(l=>l.startsWith('databases/'+dataset+'/Data-0001/SPO.dat\t')));
+    assert(lines.some(l=>l.startsWith('native-intent/event-'+reservation+'\t')));
+    assert(lines.slice(2,-1).every(l=>l.startsWith('native-intent/')||l.startsWith('configuration/'+dataset+'.ttl\t')||
+      new RegExp('^databases/'+dataset+'(?:Acl|Mirror)?/').test(l)));
+    const component='/snapshot/'+snapshot+'/databases/'+dataset+'/Data-0001/SPO.dat';
+    const backup='/snapshot/fixture-backup';
+    change('cp "$1" "$2"; printf x >> "$1"',component,backup);
+    assert.throws(()=>verify(hash));change('cat "$2" > "$1"; rm "$2"',component,backup);
+    assert.equal(verify(hash),'PAPER_SCOPED_SNAPSHOT_VERIFIED '+hash);
+    // Change a byte without changing the file's length; the digest, not
+    // only the manifest length check, must detect the alteration.
+    change('cp "$1" "$2"; byte=$(od -An -tu1 -N1 "$1" | tr -d " "); if test "$byte" = 0; then printf "\\001"; else printf "\\000"; fi | dd of="$1" bs=1 count=1 conv=notrunc 2>/dev/null; test "$(wc -c < "$1")" = "$(wc -c < "$2")"',component,backup);
+    assert.throws(()=>verify(hash));change('cat "$2" > "$1"; rm "$2"',component,backup);
+    assert.equal(verify(hash),'PAPER_SCOPED_SNAPSHOT_VERIFIED '+hash);
+    change('mv "$1" "$2"',component,backup);assert.throws(()=>verify(hash));change('mv "$2" "$1"',component,backup);
+    const extra='/snapshot/'+snapshot+'/unexpected';change('touch "$1"',extra);assert.throws(()=>verify(hash));change('rm "$1"',extra);
+    // A new digest of an internally inconsistent manifest must not make
+    // altered generation or configuration bytes into scoped evidence.
+    const root='/snapshot/'+snapshot,mp=root+'/manifest.tsv',gp=root+'/native-intent/generation';
+    const original=change('cat "$1"',gp)+'\n',badGeneration=service+'\n'+crypto.randomUUID()+'\n';
+    const rewritten=manifest.split('\n').map(l=>l.startsWith('native-intent/generation\t')?
+      ['native-intent/generation',Buffer.byteLength(badGeneration),sha(badGeneration)].join('\t'):l).join('\n');
+    change('printf "%s" "$2" > "$1"; printf "%s" "$4" > "$3"',gp,badGeneration,mp,rewritten);
+    assert.throws(()=>verify(sha(rewritten)));
+    change('printf "%s" "$2" > "$1"; printf "%s" "$4" > "$3"',gp,original,mp,manifest);
+    assert.equal(verify(hash),'PAPER_SCOPED_SNAPSHOT_VERIFIED '+hash);
+    assert.equal(verify(hash),'PAPER_SCOPED_SNAPSHOT_VERIFIED '+hash);
+    console.log('NATIVE_SCOPED_SNAPSHOT actualJena=true stoppedSource=true scopedCopy=true separateDestination=true exactContentReadback=true replayRefused=true tamperRefused=true sameLengthTamperRefused=true rehashedWrongGenerationRefused=true missingFileRefused=true extraFileRefused=true sourceAliasRefused=true independentCustody=false physicalCommitProvenance=false');
+  }finally{try{docker('volume','rm',dest);}catch{/* disposable cleanup */}}
+}
 async function proveRestartRefusal(replacement,nativeTicket){
   const intent=JSON.parse(volumeCommand('cat "$1"','/fuseki/native-intent/dataset-'+dataset));
   const payload=Buffer.from(intent[6],'base64url').toString('utf8');
@@ -185,6 +243,7 @@ async function proveRestartRefusal(replacement,nativeTicket){
   const eventPath='/fuseki/native-intent/event-'+fields[5],sealPath='/fuseki/native-intent/sealed-'+fields[5];
   const config=nativeConfig(dataset),physical='/fuseki/databases/'+dataset;
   const slot='/fuseki/native-intent/dataset-'+dataset;
+  proveSnapshotCapture(fields[5],intent);
   function refusedMissing(file){
     const saved=file+'.proof-hidden';
     volumeCommand('mv "$1" "$2"',file,saved);

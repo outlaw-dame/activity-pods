@@ -90,6 +90,11 @@ public final class NativeClaimGate {
     public static void main(String[] args) {
         try {
             if (!MODE.equals(env("PAPER_NATIVE_GATE_MODE"))) throw refused();
+            if(args.length==4 && args[0].equals("capture-snapshot")){
+                byte[] manifest=instance().captureSnapshot(args[1],args[2],args[3]);
+                System.out.println("PAPER_SCOPED_SNAPSHOT "+sha(manifest));
+                return;
+            }
             if(args.length==3 && args[0].equals("inspect-event")){
                 var evidence=instance().inspectEvent(args[1],args[2]);
                 System.out.println("PAPER_LOCAL_EVENT "+Base64.getEncoder().encodeToString(evidence[0])+" "+Base64.getEncoder().encodeToString(evidence[1])+" "+Base64.getEncoder().encodeToString(evidence[2]));
@@ -349,6 +354,27 @@ public final class NativeClaimGate {
            !Arrays.equals(seal,sealRecord(event,after)))throw refused();
         return new byte[][]{event,seal};
     }
+    private byte[] captureSnapshot(String dataset,String reservation,String snapshot)throws IOException{
+        var intent=journal.recorded(dataset);
+        if(!intent.reservationId().equals(reservation))throw refused();
+        byte[] config=readPublished(intent,ROOT.resolve("configuration").resolve(dataset+".ttl"));
+        byte[] layout=verifiedLayout(intent,config);
+        byte[] registration=readPrivate(JOURNAL.resolve("registered-"+reservation),4096);
+        if(!Arrays.equals(registration,registrationRecord(intent,config,layout)))throw refused();
+        byte[][] event=verifiedEvent(intent,registration);
+        byte[] generation=readPrivate(JOURNAL.resolve("generation"),128);
+        if(!Arrays.equals(generation,(intent.storageServiceId()+"\n"+intent.storageGenerationId()+"\n").getBytes(StandardCharsets.UTF_8)))throw refused();
+        byte[] datasetSlot=readPrivate(JOURNAL.resolve("dataset-"+dataset),4096);
+        byte[] reservationSlot=readPrivate(JOURNAL.resolve("reservation-"+reservation),4096);
+        if(!Arrays.equals(datasetSlot,reservationSlot)||!intent.equals(journal.recorded(dataset)))throw refused();
+        return NativeSnapshotCapture.capture(intent,snapshot,layout,java.util.Map.of(
+          "configuration/"+dataset+".ttl",config,"native-intent/configuration-"+reservation,config,
+          "native-intent/generation",generation,"native-intent/dataset-"+dataset,datasetSlot,
+          "native-intent/reservation-"+reservation,reservationSlot,"native-intent/layout-"+reservation,layout,
+          "native-intent/registered-"+reservation,registration,"native-intent/event-"+reservation,event[0],
+          "native-intent/sealed-"+reservation,event[1]));
+    }
+
     /** Read-only exact scoped inspection. No HTTP route, signer or mutation. */
     private byte[][] inspectEvent(String dataset,String reservation) throws IOException {
         var intent=journal.recorded(dataset);

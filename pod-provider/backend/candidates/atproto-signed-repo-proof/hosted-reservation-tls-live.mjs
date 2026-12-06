@@ -21,6 +21,7 @@ import { verifyScopedDatasetClaim,verifyScopedDatasetClaimMaterial } from './dat
 import { issueBoundDatasetClaim } from './account-reservation-issuer.mjs';
 import { proveHostedIssuerNetwork } from './hosted-issuer-network-proof.mjs';
 import { proveHostedFusekiRecovery } from './hosted-fuseki-recovery-proof.mjs';
+import {proveHostedArchiveReconciliation} from './hosted-archive-reconciliation-proof.mjs';
 import {proveHostedProviderChannel} from './hosted-provider-peer-proof.mjs';
 import {
   openHostedPrecompletionAuthority, openHostedClaimLeaseAuthority,
@@ -621,6 +622,9 @@ try {
   // The original bytes survive closing the first pool and reopening the reader.
   const freshReader=await open(openHostedDatasetReconciliationReader);
   assert.deepEqual(await freshReader.recoverExpiredClaim(),recoveryTicket);await freshReader.close();
+  await proveHostedArchiveReconciliation({directory,operator,baseText:recoveryEnvelope,ticket:recoveryTicket,
+    ticketSha256:recoveryProof.sha256.toString('hex'),write,permit,
+    revoke:()=>root.query('DELETE FROM '+permitTable+' WHERE login_name=$1 AND reservation_id=$2',[recoveryLogin,row.reservation_id])});
   // Independent executable process, no supplied historical ticket or
   // operator private key. Only synthetic public test trust is injected by
   // this explicitly disposable CI harness, never by the real entrypoint.

@@ -3,11 +3,27 @@
 // Nothing checks these against the package, so update them when the package changes.
 declare module 'ioredis' {
   class Redis {
-    constructor(url?: string);
+    constructor(url?: string, options?: Record<string, unknown>);
+    connect(): Promise<void>;
     on(event: 'error', listener: (error: Error) => void): this;
     publish(channel: string, message: string): Promise<number>;
     quit(): Promise<string>;
     disconnect(): void;
+    pipeline(): {
+      zadd(key: string, score: number, member: string): unknown;
+      zremrangebyscore(key: string, min: string | number, max: string | number): unknown;
+      zremrangebyrank(key: string, start: number, stop: number): unknown;
+      expire(key: string, seconds: number): unknown;
+      zscore(key: string, member: string): unknown;
+      exec(): Promise<[Error | null, unknown][]>;
+    };
+    zrevrangebyscore(
+      key: string,
+      max: string | number,
+      min: string | number,
+      ...args: (string | number)[]
+    ): Promise<string[]>;
+    zrevrange(key: string, start: number, stop: number): Promise<string[]>;
   }
 
   export = Redis;

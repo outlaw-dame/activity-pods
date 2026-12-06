@@ -1,5 +1,7 @@
 const crypto = require('crypto');
-const serviceDefinition = require('../services/internal-streaming-principal-api.service');
+const {
+  InternalStreamingPrincipalApiService: serviceDefinition
+} = require('../services/internal-streaming-principal-api.service.mts');
 
 function createService(overrides = {}) {
   return {

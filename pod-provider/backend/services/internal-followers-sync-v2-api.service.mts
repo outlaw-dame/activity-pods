@@ -1,14 +1,56 @@
-'use strict';
+import crypto from 'crypto';
+import moleculerWeb from 'moleculer-web';
 
-const crypto = require('crypto');
-const { Errors: WebErrors } = require('moleculer-web');
+/**
+ * moleculer-web's errors, as the route hook uses them. Its declarations give UnAuthorizedError two parameters;
+ * the hook passes a third, which the constructor ignores.
+ */
+interface WebErrorsUsed {
+  UnAuthorizedError: new (type: string, data: unknown, message: string) => Error;
+  ERR_INVALID_TOKEN: string;
+}
+/** The parts of a Moleculer Context the route hook, the action and the methods use. */
+interface FollowersSyncV2Context {
+  params?: { actorIdentifier?: unknown; baseUri?: unknown };
+  meta: {
+    queryString?: { actorIdentifier?: unknown; baseUri?: unknown };
+    $statusCode?: number;
+    $responseHeaders?: Record<string, string>;
+  };
+  call: (action: string, params: Record<string, unknown>) => Promise<unknown>;
+}
+/** The parts of the HTTP request the route hook reads. */
+interface FollowersSyncV2Request {
+  headers: { authorization?: string; Authorization?: string };
+}
+/** The parts of the service the lifecycle handler, the action and the methods use. */
+interface FollowersSyncV2ServiceThis {
+  settings: { auth: { bearerToken: string }; routePath: string };
+  broker: { call: (action: string, params: Record<string, unknown>) => Promise<unknown> };
+  logger: {
+    info: (message: string) => void;
+    warn: (message: string) => void;
+    error: (message: string, detail: Record<string, unknown>) => void;
+    debug: (message: string, detail: Record<string, unknown>) => void;
+  };
+  parseBearerToken: (header: unknown) => string;
+  safeTokenEquals: (expected: string, actual: string) => boolean;
+  normalizeServerBaseUri: (value: unknown) => string | null;
+  serverBaseUriForActor: (actorUri: unknown) => string | null;
+  findActorByIdentifier: (
+    ctx: FollowersSyncV2Context,
+    identifier: string
+  ) => Promise<{ followers?: string; [key: string]: unknown } | null>;
+}
+
+const { Errors: WebErrors } = moleculerWeb as unknown as { Errors: WebErrorsUsed };
 
 const MAX_PARTIAL_FOLLOWERS = 10_000;
 const MAX_PARTIAL_RESPONSE_BYTES = 2 * 1024 * 1024;
 const MAX_HTTP_URI_LENGTH = 4096;
 const EMPTY_RESPONSE_BYTES = Buffer.byteLength(JSON.stringify({ followers: [] }), 'utf8');
 
-module.exports = {
+export const InternalFollowersSyncV2ApiService = {
   name: 'internal-followers-sync-v2-api',
 
   dependencies: ['api', 'activitypub.actor', 'activitypub.follower-server-base-index', 'auth.account'],
@@ -20,7 +62,7 @@ module.exports = {
     routePath: '/api/internal/followers-sync-v2'
   },
 
-  async started() {
+  async started(this: FollowersSyncV2ServiceThis) {
     const bearerToken = this.settings.auth.bearerToken;
     if (!bearerToken) {
       this.logger.warn('[FollowersSyncV2Api] No internal bearer token configured; all requests will be rejected');
@@ -32,7 +74,7 @@ module.exports = {
         path: this.settings.routePath,
         authorization: false,
         authentication: false,
-        onBeforeCall: (ctx, route, req) => {
+        onBeforeCall: (ctx: FollowersSyncV2Context, route: unknown, req: FollowersSyncV2Request) => {
           const authHeader = (req.headers.authorization || req.headers.Authorization || '').trim();
           const token = this.parseBearerToken(authHeader);
           if (!this.safeTokenEquals(bearerToken, token)) {
@@ -52,12 +94,14 @@ module.exports = {
       toBottom: false
     });
 
-    this.logger.info('[FollowersSyncV2Api] Internal route registered: /api/internal/followers-sync-v2/partial-collection');
+    this.logger.info(
+      '[FollowersSyncV2Api] Internal route registered: /api/internal/followers-sync-v2/partial-collection'
+    );
   },
 
   actions: {
     getPartialCollection: {
-      async handler(ctx) {
+      async handler(this: FollowersSyncV2ServiceThis, ctx: FollowersSyncV2Context) {
         const actorIdentifier = String(
           ctx.params?.actorIdentifier ?? ctx.meta.queryString?.actorIdentifier ?? ''
         ).trim();
@@ -88,7 +132,7 @@ module.exports = {
           return { followers: [] };
         }
 
-        let serverBaseCandidates;
+        let serverBaseCandidates: unknown;
         try {
           serverBaseCandidates = await ctx.call('activitypub.follower-server-base-index.getForServerBaseUri', {
             collectionUri: actor.followers,
@@ -98,7 +142,7 @@ module.exports = {
           this.logger.error('[FollowersSyncV2Api] partial collection projection failed', {
             actorIdentifier,
             baseUri,
-            error: err.message
+            error: (err as Error).message
           });
           ctx.meta.$statusCode = 500;
           return { error: 'internal_error', message: 'Failed to query follower projection' };
@@ -109,14 +153,17 @@ module.exports = {
           return { error: 'internal_error', message: 'Follower projection returned invalid data' };
         }
 
-        const followers = [];
-        const seen = new Set();
+        const followers: unknown[] = [];
+        const seen = new Set<unknown>();
         let responseBytes = EMPTY_RESPONSE_BYTES;
         for (const candidate of serverBaseCandidates) {
           const candidateBaseUri = this.serverBaseUriForActor(candidate);
           if (candidateBaseUri === null || candidateBaseUri !== baseUri) {
             ctx.meta.$statusCode = 500;
-            return { error: 'internal_error', message: 'Follower projection returned an invalid server-base candidate' };
+            return {
+              error: 'internal_error',
+              message: 'Follower projection returned an invalid server-base candidate'
+            };
           }
           if (seen.has(candidate)) continue;
 
@@ -157,13 +204,13 @@ module.exports = {
   },
 
   methods: {
-    parseBearerToken(header) {
+    parseBearerToken(header: unknown) {
       if (typeof header !== 'string') return '';
       const match = header.match(/^Bearer\s+(.+)$/i);
-      return match ? match[1].trim() : '';
+      return match ? (match[1] as string).trim() : '';
     },
 
-    safeTokenEquals(expected, actual) {
+    safeTokenEquals(expected: string, actual: string) {
       if (!expected || !actual) return false;
       const expectedBytes = Buffer.from(expected);
       const actualBytes = Buffer.from(actual);
@@ -171,7 +218,7 @@ module.exports = {
       return crypto.timingSafeEqual(expectedBytes, actualBytes);
     },
 
-    normalizeServerBaseUri(value) {
+    normalizeServerBaseUri(value: unknown) {
       if (typeof value !== 'string' || !value || value.length > MAX_HTTP_URI_LENGTH) return null;
       try {
         const parsed = new URL(value);
@@ -183,7 +230,7 @@ module.exports = {
       }
     },
 
-    serverBaseUriForActor(actorUri) {
+    serverBaseUriForActor(actorUri: unknown) {
       if (typeof actorUri !== 'string' || !actorUri || actorUri.length > MAX_HTTP_URI_LENGTH) return null;
       try {
         const parsed = new URL(actorUri);
@@ -194,9 +241,12 @@ module.exports = {
       }
     },
 
-    async findActorByIdentifier(ctx, identifier) {
+    async findActorByIdentifier(ctx: FollowersSyncV2Context, identifier: string) {
       try {
-        const account = await ctx.call('auth.account.findByUsername', { username: identifier });
+        const account = (await ctx.call('auth.account.findByUsername', { username: identifier })) as
+          | { webId?: string }
+          | null
+          | undefined;
         if (!account?.webId) return null;
         const actor = await ctx.call('activitypub.actor.get', { actorUri: account.webId });
         return actor || null;
@@ -206,3 +256,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default InternalFollowersSyncV2ApiService;

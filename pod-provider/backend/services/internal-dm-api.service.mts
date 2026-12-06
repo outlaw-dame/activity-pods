@@ -1,5 +1,3 @@
-'use strict';
-
 /**
  * Internal DM API
  *
@@ -26,10 +24,55 @@
  * The bearer token must match ACTIVITYPODS_TOKEN (the shared sidecar secret).
  */
 
-const crypto = require('crypto');
-const { Errors: WebErrors } = require('moleculer-web');
+import crypto from 'crypto';
+import moleculerWeb from 'moleculer-web';
 
-module.exports = {
+/**
+ * moleculer-web's errors, as the route hook uses them. Its declarations give UnAuthorizedError two parameters;
+ * the hook passes a third, which the constructor ignores.
+ */
+interface WebErrorsUsed {
+  UnAuthorizedError: new (type: string, data: unknown, message: string) => Error;
+  ERR_INVALID_TOKEN: string;
+}
+/** An ActivityPub actor, as activitypub.actor.get answers. */
+interface ActorDocument {
+  id?: string;
+  '@id'?: string;
+  [key: string]: unknown;
+}
+/** The parts of a Moleculer Context the route hook, the actions and the methods use. */
+interface DmApiContext {
+  params?: Record<string, unknown>;
+  meta: {
+    queryString?: Record<string, unknown>;
+    $statusCode?: number;
+    $responseHeaders?: Record<string, string>;
+  };
+  call: <T = unknown>(action: string, params: Record<string, unknown>) => Promise<T>;
+}
+/** The parts of the HTTP request the route hook reads. */
+interface DmApiRequest {
+  headers: { authorization?: string; Authorization?: string };
+}
+/** The parts of the service the lifecycle handler, the actions and the methods use. */
+interface DmApiServiceThis {
+  settings: { auth: { bearerToken: string }; routePath: string };
+  broker: { call: (action: string, params: Record<string, unknown>) => Promise<unknown> };
+  logger: {
+    info: (message: string) => void;
+    warn: (message: string) => void;
+    error: (message: string, detail: Record<string, unknown>) => void;
+    debug: (message: string, detail: Record<string, unknown>) => void;
+  };
+  findActorByIdentifier: (ctx: DmApiContext, identifier: string) => Promise<ActorDocument | null>;
+  parseBearerToken: (authHeader: unknown) => string;
+  safeTokenEquals: (expected: unknown, provided: unknown) => boolean;
+}
+
+const { Errors: WebErrors } = moleculerWeb as unknown as { Errors: WebErrorsUsed };
+
+export const InternalDmApiService = {
   name: 'internal-dm-api',
 
   dependencies: ['api', 'dm.conversations', 'auth.account', 'activitypub.actor'],
@@ -41,7 +84,7 @@ module.exports = {
     routePath: '/api/internal/dm'
   },
 
-  async started() {
+  async started(this: DmApiServiceThis) {
     const bearerToken = this.settings.auth.bearerToken;
 
     if (!bearerToken) {
@@ -55,7 +98,7 @@ module.exports = {
         authorization: false,
         authentication: false,
         bodyParsers: { json: { strict: false, limit: '64kb' } },
-        onBeforeCall: (ctx, route, req) => {
+        onBeforeCall: (ctx: DmApiContext, route: unknown, req: DmApiRequest) => {
           const authHeader = (req.headers.authorization || req.headers.Authorization || '').trim();
           const token = this.parseBearerToken(authHeader);
           if (!this.safeTokenEquals(bearerToken, token)) {
@@ -86,8 +129,8 @@ module.exports = {
     // Body: { actorIdentifier, participantUris, timestamp? }
     // =========================================================================
     upsertConversation: {
-      async handler(ctx) {
-        const body = ctx.params ?? {};
+      async handler(this: DmApiServiceThis, ctx: DmApiContext) {
+        const body: Record<string, unknown> = ctx.params ?? {};
 
         const actorIdentifier = typeof body.actorIdentifier === 'string' ? body.actorIdentifier.trim() : '';
         const participantUris = Array.isArray(body.participantUris) ? body.participantUris : null;
@@ -120,7 +163,11 @@ module.exports = {
 
         let result;
         try {
-          result = await ctx.call('dm.conversations.upsert', { actorUri, participantUris, timestamp });
+          result = await ctx.call<{ isNew?: unknown; conversationId?: unknown }>('dm.conversations.upsert', {
+            actorUri,
+            participantUris,
+            timestamp
+          });
         } catch (err) {
           this.logger.error('[DmApi] upsertConversation failed', {
             actorIdentifier,
@@ -139,7 +186,7 @@ module.exports = {
     // GET /conversations?actorIdentifier={id}&limit={n}&offset={n}
     // =========================================================================
     listConversations: {
-      async handler(ctx) {
+      async handler(this: DmApiServiceThis, ctx: DmApiContext) {
         const actorIdentifier = String(
           ctx.params?.actorIdentifier ?? ctx.meta.queryString?.actorIdentifier ?? ''
         ).trim();
@@ -187,7 +234,7 @@ module.exports = {
     // participant-scoped mention behavior and prevents mention of unknown actors.
     // =========================================================================
     listParticipants: {
-      async handler(ctx) {
+      async handler(this: DmApiServiceThis, ctx: DmApiContext) {
         const actorIdentifier = String(
           ctx.params?.actorIdentifier ?? ctx.meta.queryString?.actorIdentifier ?? ''
         ).trim();
@@ -213,7 +260,7 @@ module.exports = {
 
         let items;
         try {
-          items = await ctx.call('dm.conversations.listParticipants', { actorUri, query, limit });
+          items = await ctx.call<unknown[]>('dm.conversations.listParticipants', { actorUri, query, limit });
         } catch (err) {
           this.logger.error('[DmApi] listParticipants failed', {
             actorIdentifier,
@@ -236,24 +283,28 @@ module.exports = {
   },
 
   methods: {
-    async findActorByIdentifier(ctx, identifier) {
+    async findActorByIdentifier(ctx: DmApiContext, identifier: string) {
       try {
-        const account = await ctx.call('auth.account.findByUsername', { username: identifier });
+        const account = await ctx.call<{ webId?: string } | null | undefined>('auth.account.findByUsername', {
+          username: identifier
+        });
         if (!account?.webId) return null;
-        const actor = await ctx.call('activitypub.actor.get', { actorUri: account.webId });
+        const actor = await ctx.call<ActorDocument | null | undefined>('activitypub.actor.get', {
+          actorUri: account.webId
+        });
         return actor || null;
       } catch {
         return null;
       }
     },
 
-    parseBearerToken(authHeader) {
+    parseBearerToken(authHeader: unknown) {
       if (!authHeader || typeof authHeader !== 'string') return '';
       if (!authHeader.toLowerCase().startsWith('bearer ')) return '';
       return authHeader.slice(7).trim();
     },
 
-    safeTokenEquals(expected, provided) {
+    safeTokenEquals(expected: unknown, provided: unknown) {
       if (!expected || !provided) return false;
       if (typeof expected !== 'string' || typeof provided !== 'string') return false;
       if (expected.length === 0 || provided.length === 0) return false;
@@ -264,3 +315,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default InternalDmApiService;

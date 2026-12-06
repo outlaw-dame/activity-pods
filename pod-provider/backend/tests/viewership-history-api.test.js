@@ -1,4 +1,4 @@
-const serviceDefinition = require('../services/viewership-history-api.service');
+const { ViewershipHistoryApiService: serviceDefinition } = require('../services/viewership-history-api.service.mts');
 
 function createPipeline(execResult = []) {
   return {

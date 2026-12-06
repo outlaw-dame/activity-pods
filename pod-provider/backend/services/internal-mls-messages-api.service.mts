@@ -1,5 +1,3 @@
-'use strict';
-
 /**
  * Internal MLS Messages API
  *
@@ -12,14 +10,59 @@
  * verified the remote actor's HTTP Signature before calling POST /deliver.
  */
 
-const crypto = require('crypto');
-const { Errors: WebErrors } = require('moleculer-web');
+import crypto from 'crypto';
+import moleculerWeb from 'moleculer-web';
+
+/**
+ * moleculer-web's errors, as the route hook uses them. Its declarations give UnAuthorizedError two parameters;
+ * the hook passes a third, which the constructor ignores.
+ */
+interface WebErrorsUsed {
+  UnAuthorizedError: new (type: string, data: unknown, message: string) => Error;
+  ERR_INVALID_TOKEN: string;
+}
+/** An ActivityPub actor, as activitypub.actor.get answers. */
+interface ActorDocument {
+  id?: string;
+  '@id'?: string;
+  [key: string]: unknown;
+}
+/** The parts of a Moleculer Context the route hook, the actions and the methods use. */
+interface MlsMessagesApiContext {
+  params?: Record<string, unknown> & { actorIdentifier?: unknown };
+  meta: {
+    queryString?: { actorIdentifier?: unknown };
+    $statusCode?: number;
+    $responseHeaders?: Record<string, string>;
+  };
+  call: <T = unknown>(action: string, params: Record<string, unknown>) => Promise<T>;
+}
+/** The parts of the HTTP request the route hook reads. */
+interface MlsMessagesApiRequest {
+  headers: { authorization?: string; Authorization?: string };
+}
+/** The parts of the service the lifecycle handler, the actions and the methods use. */
+interface MlsMessagesApiServiceThis {
+  settings: { auth: { bearerToken: string }; routePath: string };
+  broker: { call: (action: string, params: Record<string, unknown>) => Promise<unknown> };
+  logger: {
+    info: (message: string) => void;
+    warn: (message: string) => void;
+    error: (message: string, detail: Record<string, unknown>) => void;
+    debug: (message: string, detail: Record<string, unknown>) => void;
+  };
+  findActorByIdentifier: (ctx: MlsMessagesApiContext, identifier: string) => Promise<ActorDocument | null>;
+  parseBearerToken: (authHeader: unknown) => string;
+  safeTokenEquals: (expected: unknown, provided: unknown) => boolean;
+}
+
+const { Errors: WebErrors } = moleculerWeb as unknown as { Errors: WebErrorsUsed };
 
 // Accepted MLS message types per AP E2EE spec
 const VALID_MLS_TYPES = new Set(['PublicMessage', 'PrivateMessage', 'Welcome', 'GroupInfo']);
 const BASE64_RE = /^[A-Za-z0-9+/]+=*$/;
 
-module.exports = {
+export const InternalMlsMessagesApiService = {
   name: 'internal-mls-messages-api',
 
   dependencies: ['api', 'mls.messages', 'auth.account', 'activitypub.actor'],
@@ -31,7 +74,7 @@ module.exports = {
     routePath: '/api/internal/mls-messages'
   },
 
-  async started() {
+  async started(this: MlsMessagesApiServiceThis) {
     const bearerToken = this.settings.auth.bearerToken;
 
     if (!bearerToken) {
@@ -45,7 +88,7 @@ module.exports = {
         authorization: false,
         authentication: false,
         bodyParsers: { json: { strict: false, limit: '4mb' } },
-        onBeforeCall: (ctx, route, req) => {
+        onBeforeCall: (ctx: MlsMessagesApiContext, route: unknown, req: MlsMessagesApiRequest) => {
           const authHeader = (req.headers.authorization || req.headers.Authorization || '').trim();
           const token = this.parseBearerToken(authHeader);
           if (!this.safeTokenEquals(bearerToken, token)) {
@@ -75,7 +118,7 @@ module.exports = {
     // =========================================================================
 
     getMessages: {
-      async handler(ctx) {
+      async handler(this: MlsMessagesApiServiceThis, ctx: MlsMessagesApiContext) {
         const actorIdentifier = String(
           ctx.params?.actorIdentifier ?? ctx.meta.queryString?.actorIdentifier ?? ''
         ).trim();
@@ -99,7 +142,7 @@ module.exports = {
 
         let items;
         try {
-          items = await ctx.call('mls.messages.list', { actorUri });
+          items = await ctx.call<unknown>('mls.messages.list', { actorUri });
         } catch (err) {
           this.logger.error('[MlsMessagesApi] failed to list messages', {
             actorIdentifier,
@@ -120,8 +163,8 @@ module.exports = {
     // =========================================================================
 
     deliver: {
-      async handler(ctx) {
-        const body = ctx.params ?? {};
+      async handler(this: MlsMessagesApiServiceThis, ctx: MlsMessagesApiContext) {
+        const body: Record<string, unknown> = ctx.params ?? {};
 
         const actorIdentifier = typeof body.actorIdentifier === 'string' ? body.actorIdentifier.trim() : '';
         const senderUri = typeof body.senderUri === 'string' ? body.senderUri.trim() : '';
@@ -165,7 +208,7 @@ module.exports = {
 
         let result;
         try {
-          result = await ctx.call('mls.messages.deliver', {
+          result = await ctx.call<{ id: unknown; type: unknown; publishedAt: unknown }>('mls.messages.deliver', {
             actorUri,
             senderUri,
             type,
@@ -197,26 +240,28 @@ module.exports = {
   },
 
   methods: {
-    async findActorByIdentifier(ctx, identifier) {
+    async findActorByIdentifier(ctx: MlsMessagesApiContext, identifier: string) {
       try {
-        const account = await ctx.call('auth.account.findByUsername', {
+        const account = await ctx.call<{ webId?: string } | null | undefined>('auth.account.findByUsername', {
           username: identifier
         });
         if (!account?.webId) return null;
-        const actor = await ctx.call('activitypub.actor.get', { actorUri: account.webId });
+        const actor = await ctx.call<ActorDocument | null | undefined>('activitypub.actor.get', {
+          actorUri: account.webId
+        });
         return actor || null;
       } catch {
         return null;
       }
     },
 
-    parseBearerToken(authHeader) {
+    parseBearerToken(authHeader: unknown) {
       if (!authHeader || typeof authHeader !== 'string') return '';
       if (!authHeader.toLowerCase().startsWith('bearer ')) return '';
       return authHeader.slice(7).trim();
     },
 
-    safeTokenEquals(expected, provided) {
+    safeTokenEquals(expected: unknown, provided: unknown) {
       if (!expected || !provided) return false;
       if (typeof expected !== 'string' || typeof provided !== 'string') return false;
       if (expected.length === 0 || provided.length === 0) return false;
@@ -227,3 +272,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default InternalMlsMessagesApiService;

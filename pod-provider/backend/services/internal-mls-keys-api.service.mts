@@ -1,5 +1,3 @@
-'use strict';
-
 /**
  * Internal MLS Keys API
  *
@@ -17,10 +15,55 @@
  * internal sidecar → backend APIs).
  */
 
-const crypto = require('crypto');
-const { Errors: WebErrors } = require('moleculer-web');
+import crypto from 'crypto';
+import moleculerWeb from 'moleculer-web';
 
-module.exports = {
+/**
+ * moleculer-web's errors, as the route hook uses them. Its declarations give UnAuthorizedError two parameters;
+ * the hook passes a third, which the constructor ignores.
+ */
+interface WebErrorsUsed {
+  UnAuthorizedError: new (type: string, data: unknown, message: string) => Error;
+  ERR_INVALID_TOKEN: string;
+}
+/** An ActivityPub actor, as activitypub.actor.get answers. */
+interface ActorDocument {
+  id?: string;
+  '@id'?: string;
+  [key: string]: unknown;
+}
+/** The parts of a Moleculer Context the route hook, the actions and the methods use. */
+interface MlsKeysApiContext {
+  params?: Record<string, unknown> & { actorIdentifier?: unknown };
+  meta: {
+    queryString?: { actorIdentifier?: unknown };
+    $statusCode?: number;
+    $responseHeaders?: Record<string, string>;
+  };
+  call: <T = unknown>(action: string, params: Record<string, unknown>) => Promise<T>;
+}
+/** The parts of the HTTP request the route hook reads. */
+interface MlsKeysApiRequest {
+  headers: { authorization?: string; Authorization?: string };
+}
+/** The parts of the service the lifecycle handler, the actions and the methods use. */
+interface MlsKeysApiServiceThis {
+  settings: { auth: { bearerToken: string }; routePath: string };
+  broker: { call: (action: string, params: Record<string, unknown>) => Promise<unknown> };
+  logger: {
+    info: (message: string) => void;
+    warn: (message: string) => void;
+    error: (message: string, detail: Record<string, unknown>) => void;
+    debug: (message: string, detail: Record<string, unknown>) => void;
+  };
+  findActorByIdentifier: (ctx: MlsKeysApiContext, identifier: string) => Promise<ActorDocument | null>;
+  parseBearerToken: (authHeader: unknown) => string;
+  safeTokenEquals: (expected: unknown, provided: unknown) => boolean;
+}
+
+const { Errors: WebErrors } = moleculerWeb as unknown as { Errors: WebErrorsUsed };
+
+export const InternalMlsKeysApiService = {
   name: 'internal-mls-keys-api',
 
   dependencies: ['api', 'mls.keys', 'auth.account', 'activitypub.actor'],
@@ -32,7 +75,7 @@ module.exports = {
     routePath: '/api/internal/mls-keys'
   },
 
-  async started() {
+  async started(this: MlsKeysApiServiceThis) {
     const bearerToken = this.settings.auth.bearerToken;
 
     if (!bearerToken) {
@@ -46,7 +89,7 @@ module.exports = {
         authorization: false,
         authentication: false,
         bodyParsers: { json: { strict: false, limit: '16kb' } },
-        onBeforeCall: (ctx, route, req) => {
+        onBeforeCall: (ctx: MlsKeysApiContext, route: unknown, req: MlsKeysApiRequest) => {
           const authHeader = (req.headers.authorization || req.headers.Authorization || '').trim();
           const token = this.parseBearerToken(authHeader);
           if (!this.safeTokenEquals(bearerToken, token)) {
@@ -76,7 +119,7 @@ module.exports = {
     // =========================================================================
 
     getKeyPackages: {
-      async handler(ctx) {
+      async handler(this: MlsKeysApiServiceThis, ctx: MlsKeysApiContext) {
         const actorIdentifier = String(
           ctx.params?.actorIdentifier ?? ctx.meta.queryString?.actorIdentifier ?? ''
         ).trim();
@@ -100,7 +143,7 @@ module.exports = {
 
         let items;
         try {
-          items = await ctx.call('mls.keys.list', { actorUri });
+          items = await ctx.call<unknown[]>('mls.keys.list', { actorUri });
         } catch (err) {
           this.logger.error('[MlsKeysApi] failed to list key packages', {
             actorIdentifier,
@@ -128,8 +171,8 @@ module.exports = {
     // =========================================================================
 
     submitKeyPackage: {
-      async handler(ctx) {
-        const body = ctx.params ?? {};
+      async handler(this: MlsKeysApiServiceThis, ctx: MlsKeysApiContext) {
+        const body: Record<string, unknown> = ctx.params ?? {};
 
         const actorIdentifier = typeof body.actorIdentifier === 'string' ? body.actorIdentifier.trim() : '';
         const cipherSuite = typeof body.cipherSuite === 'string' ? body.cipherSuite.trim() : '';
@@ -162,7 +205,7 @@ module.exports = {
 
         let result;
         try {
-          result = await ctx.call('mls.keys.submit', {
+          result = await ctx.call<{ id: unknown; cipherSuite: unknown }>('mls.keys.submit', {
             actorUri,
             cipherSuite,
             publicBytes: content
@@ -195,13 +238,13 @@ module.exports = {
   },
 
   methods: {
-    async findActorByIdentifier(ctx, identifier) {
+    async findActorByIdentifier(ctx: MlsKeysApiContext, identifier: string) {
       try {
-        const account = await ctx.call('auth.account.findByUsername', {
+        const account = await ctx.call<{ webId?: string } | null | undefined>('auth.account.findByUsername', {
           username: identifier
         });
         if (!account?.webId) return null;
-        const actor = await ctx.call('activitypub.actor.get', {
+        const actor = await ctx.call<ActorDocument | null | undefined>('activitypub.actor.get', {
           actorUri: account.webId
         });
         return actor || null;
@@ -210,14 +253,14 @@ module.exports = {
       }
     },
 
-    parseBearerToken(authHeader) {
+    parseBearerToken(authHeader: unknown) {
       if (!authHeader || typeof authHeader !== 'string') return '';
       const lower = authHeader.toLowerCase();
       if (!lower.startsWith('bearer ')) return '';
       return authHeader.slice(7).trim();
     },
 
-    safeTokenEquals(expected, provided) {
+    safeTokenEquals(expected: unknown, provided: unknown) {
       if (!expected || !provided) return false;
       if (typeof expected !== 'string' || typeof provided !== 'string') return false;
       if (expected.length === 0 || provided.length === 0) return false;
@@ -228,3 +271,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default InternalMlsKeysApiService;

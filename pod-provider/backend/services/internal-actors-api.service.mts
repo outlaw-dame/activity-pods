@@ -1,9 +1,47 @@
-'use strict';
+import crypto from 'crypto';
+import moleculerWeb from 'moleculer-web';
 
-const crypto = require('crypto');
-const { Errors: WebErrors } = require('moleculer-web');
+/**
+ * moleculer-web's errors, as the route hook uses them. Its declarations give UnAuthorizedError two parameters;
+ * the hook passes a third, which the constructor ignores.
+ */
+interface WebErrorsUsed {
+  UnAuthorizedError: new (type: string, data: unknown, message: string) => Error;
+  ERR_INVALID_TOKEN: string;
+}
+/** An ActivityPub actor, as activitypub.actor.get answers. */
+interface ActorDocument {
+  statusHistory?: unknown;
+  [key: string]: unknown;
+}
+/** The parts of a Moleculer Context the route hook, the actions and the methods use. */
+interface InternalActorsApiContext {
+  params?: { identifier?: unknown };
+  meta: { $statusCode?: number; $responseHeaders?: Record<string, string> };
+  call: (action: string, params: Record<string, unknown>) => Promise<unknown>;
+}
+/** The parts of the HTTP request the route hook reads. */
+interface InternalActorsApiRequest {
+  headers: { authorization?: string; Authorization?: string };
+}
+/** The parts of the service the lifecycle handler, the actions and the methods use. */
+interface InternalActorsApiServiceThis {
+  settings: { auth: { bearerToken: string }; routePath: string };
+  broker: { call: (action: string, params: Record<string, unknown>) => Promise<unknown> };
+  logger: {
+    info: (message: string) => void;
+    warn: (message: string) => void;
+    error: (message: string, detail: Record<string, unknown>) => void;
+  };
+  getIdentifier: (ctx: InternalActorsApiContext) => string;
+  findActorByIdentifier: (ctx: InternalActorsApiContext, identifier: string) => Promise<ActorDocument | null>;
+  parseBearerToken: (authHeader: unknown) => string | null | undefined;
+  safeTokenEquals: (expected: unknown, provided: unknown) => boolean;
+}
 
-module.exports = {
+const { Errors: WebErrors } = moleculerWeb as unknown as { Errors: WebErrorsUsed };
+
+export const InternalActorsApiService = {
   name: 'internal-actors-api',
 
   dependencies: ['api', 'activitypub.actor', 'activitypub.collection', 'auth.account'],
@@ -15,7 +53,7 @@ module.exports = {
     routePath: '/api/internal/actors'
   },
 
-  async started() {
+  async started(this: InternalActorsApiServiceThis) {
     const bearerToken = this.settings.auth.bearerToken;
 
     if (!bearerToken) {
@@ -29,7 +67,7 @@ module.exports = {
         authorization: false,
         authentication: false,
         bodyParsers: { json: false },
-        onBeforeCall: (ctx, route, req) => {
+        onBeforeCall: (ctx: InternalActorsApiContext, route: unknown, req: InternalActorsApiRequest) => {
           const authHeader = (req.headers.authorization || req.headers.Authorization || '').trim();
           const token = this.parseBearerToken(authHeader);
           if (!this.safeTokenEquals(bearerToken, token)) {
@@ -56,7 +94,7 @@ module.exports = {
 
   actions: {
     getActorByIdentifier: {
-      async handler(ctx) {
+      async handler(this: InternalActorsApiServiceThis, ctx: InternalActorsApiContext) {
         const identifier = this.getIdentifier(ctx);
         if (!identifier) {
           ctx.meta.$statusCode = 400;
@@ -75,7 +113,7 @@ module.exports = {
     },
 
     getActorStatusHistory: {
-      async handler(ctx) {
+      async handler(this: InternalActorsApiServiceThis, ctx: InternalActorsApiContext) {
         const identifier = this.getIdentifier(ctx);
         if (!identifier) {
           ctx.meta.$statusCode = 400;
@@ -121,7 +159,7 @@ module.exports = {
           this.logger.error('[InternalActorsApi] Failed to resolve actor status history', {
             identifier,
             statusHistory: history,
-            error: error.message
+            error: (error as Error).message
           });
           ctx.meta.$statusCode = 500;
           return { error: 'internal_error', message: 'Failed to fetch status history' };
@@ -131,7 +169,7 @@ module.exports = {
   },
 
   methods: {
-    getIdentifier(ctx) {
+    getIdentifier(ctx: InternalActorsApiContext) {
       const value = ctx.params?.identifier;
       const normalized = Array.isArray(value)
         ? String(value[0] || '').trim()
@@ -147,29 +185,32 @@ module.exports = {
       return normalized;
     },
 
-    async findActorByIdentifier(ctx, identifier) {
+    async findActorByIdentifier(ctx: InternalActorsApiContext, identifier: string) {
       try {
-        const account = await ctx.call('auth.account.findByUsername', { username: identifier });
+        const account = (await ctx.call('auth.account.findByUsername', { username: identifier })) as
+          | { webId?: string }
+          | null
+          | undefined;
         if (!account?.webId) return null;
 
-        const actor = await ctx.call('activitypub.actor.get', {
+        const actor = (await ctx.call('activitypub.actor.get', {
           actorUri: account.webId,
           webId: 'system'
-        });
+        })) as ActorDocument | null | undefined;
         return actor || null;
       } catch {
         return null;
       }
     },
 
-    parseBearerToken(authHeader) {
+    parseBearerToken(authHeader: unknown) {
       if (!authHeader || typeof authHeader !== 'string') return null;
       const match = /^Bearer\s+(\S+)$/i.exec(authHeader.trim());
       if (!match) return null;
       return match[1];
     },
 
-    safeTokenEquals(expected, provided) {
+    safeTokenEquals(expected: unknown, provided: unknown) {
       if (!expected || !provided) return false;
       const exp = Buffer.from(String(expected), 'utf8');
       const got = Buffer.from(String(provided), 'utf8');
@@ -184,3 +225,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default InternalActorsApiService;

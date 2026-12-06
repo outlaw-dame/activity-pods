@@ -1,5 +1,3 @@
-'use strict';
-
 /**
  * DM Conversations Service
  *
@@ -13,42 +11,80 @@
  * updated rather than a new one being created.
  */
 
-const crypto = require('crypto');
-const { getDatasetFromUri } = require('@semapps/ldp');
-const { retryWithBackoff } = require('../utils/backoff.mts');
+import crypto from 'crypto';
+import { getDatasetFromUri } from '@semapps/ldp';
+import { retryWithBackoff } from '../utils/backoff.mts';
+
+/** The parts of an error isRetryable reads. */
+interface RetryableError {
+  code?: unknown;
+  name?: unknown;
+  message?: unknown;
+}
+/** The parameters the actions read. */
+interface DmConversationsParams {
+  actorUri: string;
+  participantUris: string[];
+  timestamp?: unknown;
+  limit?: unknown;
+  offset?: unknown;
+  query?: unknown;
+  conversationId: string;
+}
+/** The parts of a Moleculer Context the actions and the methods use. */
+interface DmConversationsContext {
+  params: DmConversationsParams;
+  call: (action: string, params: Record<string, unknown>) => Promise<unknown>;
+}
+/** A conversation, as the list action answers it. */
+interface ConversationSummary {
+  conversationId: string;
+  participantUris: string[];
+  lastMessageAt: string | null;
+  createdAt: string | null;
+}
+/** The parts of the service the actions and the methods use. */
+interface DmConversationsServiceThis {
+  logger: { debug: (message: string, detail: Record<string, unknown>) => void };
+  triQuery: (ctx: DmConversationsContext, query: string, dataset: string | undefined) => Promise<unknown>;
+  triUpdate: (ctx: DmConversationsContext, query: string, dataset: string | undefined) => Promise<unknown>;
+  requireActorUri: (actorUri: unknown) => void;
+  requireParticipantUris: (participantUris: unknown) => void;
+}
 
 const DM_NS = 'https://activitypods.org/ns/dm#';
 const DCTERMS_NS = 'http://purl.org/dc/terms/';
 
 const UUID_V4_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
-function isRetryable(err) {
+function isRetryable(err: RetryableError | null | undefined) {
   const code = Number(err?.code);
   if (err?.name === 'TimeoutError') return true;
   if (Number.isFinite(code) && (code === 408 || code === 425 || code === 429 || code >= 500)) return true;
   return /timeout|temporar|unavailable|econn|socket/i.test(String(err?.message || ''));
 }
 
-function sparqlStr(value) {
+function sparqlStr(value: unknown) {
   return JSON.stringify(String(value));
 }
 
-function conversationsGraph(actorUri) {
+function conversationsGraph(actorUri: string) {
   return `${actorUri.replace(/\/$/, '')}/dm-conversations`;
 }
 
-function conversationNodeUri(actorUri, convId) {
+function conversationNodeUri(actorUri: string, convId: string) {
   return `${actorUri.replace(/\/$/, '')}/dm-conversations/${convId}`;
 }
 
-function readBinding(row, key) {
-  const v = row?.[key];
+function readBinding(row: unknown, key: string) {
+  const v = (row as Record<string, unknown> | null | undefined)?.[key];
   if (typeof v === 'string') return v;
-  if (v && typeof v === 'object' && typeof v.value === 'string') return v.value;
+  if (v && typeof v === 'object' && typeof (v as { value?: unknown }).value === 'string')
+    return (v as { value: string }).value;
   return null;
 }
 
-function participantFingerprint(uris) {
+function participantFingerprint(uris: string[]) {
   const sorted = [...uris]
     .map(u => u.trim())
     .filter(Boolean)
@@ -56,31 +92,31 @@ function participantFingerprint(uris) {
   return crypto.createHash('sha256').update(sorted.join('\n')).digest('hex').slice(0, 32);
 }
 
-module.exports = {
+export const DmConversationsService = {
   name: 'dm.conversations',
 
   dependencies: ['triplestore', 'auth.account', 'activitypub.actor'],
 
   methods: {
-    async triQuery(ctx, query, dataset) {
+    async triQuery(ctx: DmConversationsContext, query: string, dataset: string | undefined) {
       return retryWithBackoff(() => ctx.call('triplestore.query', { query, dataset, webId: 'system' }), {
         maxRetries: 3,
         baseDelayMs: 60,
         maxDelayMs: 1200,
-        retryIf: isRetryable
+        retryIf: isRetryable as (error: unknown) => boolean
       });
     },
 
-    async triUpdate(ctx, query, dataset) {
+    async triUpdate(ctx: DmConversationsContext, query: string, dataset: string | undefined) {
       return retryWithBackoff(() => ctx.call('triplestore.update', { query, dataset, webId: 'system' }), {
         maxRetries: 3,
         baseDelayMs: 60,
         maxDelayMs: 1200,
-        retryIf: isRetryable
+        retryIf: isRetryable as (error: unknown) => boolean
       });
     },
 
-    requireActorUri(actorUri) {
+    requireActorUri(actorUri: unknown) {
       if (!actorUri || typeof actorUri !== 'string') throw new Error('actorUri is required');
       try {
         const p = new URL(actorUri);
@@ -90,7 +126,7 @@ module.exports = {
       }
     },
 
-    requireParticipantUris(participantUris) {
+    requireParticipantUris(participantUris: unknown) {
       if (!Array.isArray(participantUris) || participantUris.length < 2) {
         throw new Error('participantUris must be an array of at least 2 actor URIs');
       }
@@ -107,7 +143,7 @@ module.exports = {
   },
 
   actions: {
-    async upsert(ctx) {
+    async upsert(this: DmConversationsServiceThis, ctx: DmConversationsContext) {
       const { actorUri, participantUris, timestamp } = ctx.params;
 
       this.requireActorUri(actorUri);
@@ -185,7 +221,7 @@ module.exports = {
       return { conversationId: convId, isNew: true };
     },
 
-    async list(ctx) {
+    async list(this: DmConversationsServiceThis, ctx: DmConversationsContext) {
       const { actorUri, limit = 50, offset = 0 } = ctx.params;
       this.requireActorUri(actorUri);
 
@@ -226,7 +262,7 @@ module.exports = {
         dataset
       );
 
-      const convMap = new Map();
+      const convMap = new Map<string, ConversationSummary>();
       for (const row of Array.isArray(rows) ? rows : []) {
         const node = readBinding(row, 'node');
         const convId = readBinding(row, 'convId');
@@ -243,13 +279,13 @@ module.exports = {
             createdAt
           });
         }
-        convMap.get(node).participantUris.push(participant);
+        (convMap.get(node) as ConversationSummary).participantUris.push(participant);
       }
 
       return [...convMap.values()];
     },
 
-    async listParticipants(ctx) {
+    async listParticipants(this: DmConversationsServiceThis, ctx: DmConversationsContext) {
       const { actorUri, query = '', limit = 20 } = ctx.params;
       this.requireActorUri(actorUri);
 
@@ -281,12 +317,10 @@ module.exports = {
         dataset
       );
 
-      return (Array.isArray(rows) ? rows : [])
-        .map(row => readBinding(row, 'participant'))
-        .filter(Boolean);
+      return (Array.isArray(rows) ? rows : []).map(row => readBinding(row, 'participant')).filter(Boolean);
     },
 
-    async delete(ctx) {
+    async delete(this: DmConversationsServiceThis, ctx: DmConversationsContext) {
       const { actorUri, conversationId } = ctx.params;
       this.requireActorUri(actorUri);
 
@@ -316,3 +350,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default DmConversationsService;

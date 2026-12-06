@@ -1,6 +1,6 @@
 'use strict';
 
-const schema = require('../services/internal-followers-sync-v2-api.service');
+const { InternalFollowersSyncV2ApiService: schema } = require('../services/internal-followers-sync-v2-api.service.mts');
 
 function createService(overrides = {}) {
   return {

@@ -1,11 +1,46 @@
-const urlJoin = require('url-join');
-const { ActivitiesHandlerMixin, ACTIVITY_TYPES, ACTOR_TYPES } = require('@semapps/activitypub');
-const { sanitizeSparqlQuery } = require('@semapps/triplestore');
-const { arrayOf } = require('@semapps/ldp');
-const { MIME_TYPES } = require('@semapps/mime-types');
-const { ADD_CONTACT, REMOVE_CONTACT, IGNORE_CONTACT, UNDO_IGNORE_CONTACT } = require('../../config/patterns');
+import { createRequire } from 'node:module';
+import urlJoin from 'url-join';
+import { ActivitiesHandlerMixin, ACTIVITY_TYPES, ACTOR_TYPES } from '@semapps/activitypub';
+import { sanitizeSparqlQuery } from '@semapps/triplestore';
+import { arrayOf } from '@semapps/ldp';
+import { MIME_TYPES } from '@semapps/mime-types';
 
-module.exports = {
+/** The object of an activity the handlers read. */
+interface ContactActivityObject {
+  id: string;
+  url?: string;
+  type?: unknown;
+  object?: unknown;
+}
+/** The parts of an activity the handlers read. */
+interface ContactActivity {
+  id: string;
+  type?: unknown;
+  actor?: string;
+  origin?: string;
+  object: ContactActivityObject;
+}
+/** An ActivityPub actor, as activitypub.actor.get answers. */
+type ActorDocument = Record<string, unknown>;
+/** A SPARQL SELECT result row, as triplestore.query answers. */
+type SparqlRow = Record<string, { value: string }>;
+/** The parts of a Moleculer Context the action and the activity handlers use. */
+interface ContactsManagerContext {
+  params: { dataset?: unknown };
+  call: <T = unknown>(action: string, params: Record<string, unknown>, opts?: Record<string, unknown>) => Promise<T>;
+}
+/** The parts of the service started() and the action use. */
+interface ContactsManagerServiceThis {
+  settings: { ignoredContactsCollectionOptions: Record<string, unknown> };
+  broker: { call: (action: string, params: Record<string, unknown>) => Promise<unknown> };
+}
+
+// config/patterns.js is still CommonJS.
+const require = createRequire(import.meta.url);
+const { ADD_CONTACT, REMOVE_CONTACT, IGNORE_CONTACT, UNDO_IGNORE_CONTACT } =
+  require('../../config/patterns.js') as Record<string, Record<string, unknown>>;
+
+export const ContactsManagerService = {
   name: 'contacts.manager',
   mixins: [ActivitiesHandlerMixin],
   settings: {
@@ -19,11 +54,11 @@ module.exports = {
     }
   },
   dependencies: ['activitypub.collections-registry', 'webacl'],
-  async started() {
+  async started(this: ContactsManagerServiceThis) {
     await this.broker.call('activitypub.collections-registry.register', this.settings.ignoredContactsCollectionOptions);
   },
   actions: {
-    async updateCollectionsOptions(ctx) {
+    async updateCollectionsOptions(this: ContactsManagerServiceThis, ctx: ContactsManagerContext) {
       const { dataset } = ctx.params;
       await ctx.call('activitypub.collections-registry.updateCollectionsOptions', {
         collection: this.settings.ignoredContactsCollectionOptions,
@@ -34,7 +69,7 @@ module.exports = {
   activities: {
     addContact: {
       match: ADD_CONTACT,
-      async onEmit(ctx, activity, emitterUri) {
+      async onEmit(ctx: ContactsManagerContext, activity: ContactActivity, emitterUri: string) {
         if (!activity.origin) throw new Error('The origin property is missing from the Add activity');
 
         if (!activity.origin.startsWith(emitterUri))
@@ -59,7 +94,7 @@ module.exports = {
     },
     removeContact: {
       match: REMOVE_CONTACT,
-      async onEmit(ctx, activity, emitterUri) {
+      async onEmit(ctx: ContactsManagerContext, activity: ContactActivity, emitterUri: string) {
         if (!activity.origin) throw new Error('The origin property is missing from the Remove activity');
 
         if (!activity.origin.startsWith(emitterUri))
@@ -80,8 +115,8 @@ module.exports = {
     },
     ignoreContact: {
       match: IGNORE_CONTACT,
-      async onEmit(ctx, activity, emitterUri) {
-        const emitter = await ctx.call('activitypub.actor.get', { actorUri: emitterUri });
+      async onEmit(ctx: ContactsManagerContext, activity: ContactActivity, emitterUri: string) {
+        const emitter = await ctx.call<ActorDocument>('activitypub.actor.get', { actorUri: emitterUri });
 
         // Add the actor to the emitter's ignore contacts list.
         await ctx.call('activitypub.collection.add', {
@@ -92,8 +127,8 @@ module.exports = {
     },
     undoIgnoreContact: {
       match: UNDO_IGNORE_CONTACT,
-      async onEmit(ctx, activity, emitterUri) {
-        const emitter = await ctx.call('activitypub.actor.get', { actorUri: emitterUri });
+      async onEmit(ctx: ContactsManagerContext, activity: ContactActivity, emitterUri: string) {
+        const emitter = await ctx.call<ActorDocument>('activitypub.actor.get', { actorUri: emitterUri });
 
         // Remove the actor from the emitter's ignore contacts list.
         await ctx.call('activitypub.collection.remove', {
@@ -103,7 +138,7 @@ module.exports = {
       }
     },
     deleteActor: {
-      async match(activity, fetcher) {
+      async match(activity: ContactActivity, fetcher: (value: unknown) => Promise<{ type?: unknown }>) {
         if (activity.type === ACTIVITY_TYPES.DELETE) {
           const dereferencedObject = await fetcher(activity.object);
           if (Object.values(ACTOR_TYPES).some(t => arrayOf(dereferencedObject.type).includes(t))) {
@@ -112,7 +147,7 @@ module.exports = {
         }
         return { match: false, dereferencedActivity: activity };
       },
-      async onReceive(ctx, activity, recipientUri) {
+      async onReceive(ctx: ContactsManagerContext, activity: ContactActivity, recipientUri: string) {
         // See also https://swicg.github.io/activitypub-http-signature/#handling-deletes-of-actors for more sophisticated approaches.
         if (!(activity.actor === activity.object.id))
           throw new Error(`The actor ${activity.actor} cannot ask to remove actor ${activity.object.id}`);
@@ -124,11 +159,16 @@ module.exports = {
         }
 
         const actorToDelete = activity.object.id;
-        const storageUrl = await ctx.call('solid-storage.getUrl', { webId: actorToDelete });
+        const storageUrl = await ctx.call<string>('solid-storage.getUrl', { webId: actorToDelete });
 
-        const recipient = await ctx.call('activitypub.actor.get', { actorUri: recipientUri });
+        const recipient = await ctx.call<ActorDocument>('activitypub.actor.get', { actorUri: recipientUri });
 
-        const account = await ctx.call('auth.account.findByWebId', { webId: recipientUri });
+        const account = await ctx.call<{ username: string; owns?: unknown } | null | undefined>(
+          'auth.account.findByWebId',
+          {
+            webId: recipientUri
+          }
+        );
         if (!account) {
           return;
         }
@@ -156,7 +196,7 @@ module.exports = {
         });
 
         // Get all cached resources from this Pod
-        const result = await ctx.call('triplestore.query', {
+        const result = await ctx.call<SparqlRow[]>('triplestore.query', {
           query: `
             SELECT DISTINCT ?resourceUri 
             WHERE {
@@ -169,7 +209,7 @@ module.exports = {
           dataset
         });
 
-        for (let cachedResourceUri of result.map(node => node.resourceUri.value)) {
+        for (const cachedResourceUri of result.map(node => (node.resourceUri as { value: string }).value)) {
           await ctx.call('ldp.remote.delete', {
             resourceUri: cachedResourceUri,
             webId: recipientUri
@@ -223,7 +263,9 @@ module.exports = {
         });
 
         // Ensure the actor requesting deletion still exists before sending back an Accept activity
-        const emitter = await ctx.call('activitypub.actor.get', { actorUri: activity.actor });
+        const emitter = await ctx.call<ActorDocument | null | undefined>('activitypub.actor.get', {
+          actorUri: activity.actor
+        });
         if (emitter && emitter.inbox) {
           ctx.call('activitypub.outbox.post', {
             collectionUri: recipient.outbox,
@@ -236,3 +278,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default ContactsManagerService;

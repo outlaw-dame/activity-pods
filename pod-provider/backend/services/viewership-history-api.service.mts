@@ -1,9 +1,62 @@
-'use strict';
+import crypto from 'crypto';
+import Redis from 'ioredis';
+import moleculerWeb from 'moleculer-web';
+import moleculer from 'moleculer';
 
-const crypto = require('crypto');
-const Redis = require('ioredis');
-const { Errors: WebErrors } = require('moleculer-web');
-const { MoleculerError } = require('moleculer').Errors;
+/**
+ * moleculer-web's errors, as the route hook uses them. Its declarations give UnAuthorizedError two parameters;
+ * the hook passes a third, which the constructor ignores.
+ */
+interface WebErrorsUsed {
+  UnAuthorizedError: new (type: string, data: unknown, message: string) => Error;
+  ERR_INVALID_TOKEN: string;
+}
+/** The parameters the actions read. */
+interface ViewershipParams {
+  objectId?: unknown;
+  objectIds?: unknown;
+  viewedAt?: unknown;
+  limit?: unknown;
+  since?: unknown;
+  actorId?: unknown;
+}
+/** The parts of a Moleculer Context the actions and the methods use. */
+interface ViewershipContext {
+  params?: ViewershipParams;
+  meta: { webId?: unknown; $statusCode?: number; $responseHeaders?: Record<string, string> };
+}
+/** The parts of the HTTP request the route hook reads. */
+interface ViewershipRequest {
+  headers: Record<string, unknown> & { authorization?: string; Authorization?: string };
+}
+/** The parts of the service the lifecycle handlers, the actions and the methods use. */
+interface ViewershipServiceThis {
+  settings: {
+    routePath: string;
+    internalRoutePath: string;
+    redisUrl: string;
+    auth: { bearerToken: string };
+    retentionDays: number;
+    maxRecordsPerActor: number;
+    maxAttempts: number;
+    initialBackoffMs: number;
+  };
+  redis: Redis | null;
+  broker: { call: (action: string, params: Record<string, unknown>) => Promise<unknown> };
+  logger: {
+    info: (message: string) => void;
+    warn: (message: string) => void;
+    error: (message: string, detail: string) => void;
+  };
+  withRetry: <T>(operation: () => Promise<T>) => Promise<T>;
+  recordViews: (actorId: string, objectIds: string[], viewedAtMs: number) => Promise<void>;
+  resolveViewed: (actorId: string, objectIds: string[]) => Promise<string[]>;
+  listViewed: (actorId: string, limit: number, sinceMs: number | null) => Promise<string[]>;
+  setNoStoreHeaders: (ctx: ViewershipContext) => void;
+}
+
+const { Errors: WebErrors } = moleculerWeb as unknown as { Errors: WebErrorsUsed };
+const { MoleculerError } = moleculer.Errors;
 
 const KEY_PREFIX = 'fepc4ad:viewership';
 const MAX_ACTOR_LENGTH = 2048;
@@ -11,13 +64,13 @@ const MAX_OBJECT_ID_LENGTH = 2048;
 const MAX_OBJECT_IDS_PER_REQUEST = 100;
 const MAX_LIST_LIMIT = 500;
 
-function parseBearerToken(value) {
+function parseBearerToken(value: unknown) {
   if (!value || typeof value !== 'string') return null;
   const match = /^Bearer\s+(\S+)$/i.exec(value.trim());
   return match ? match[1] : null;
 }
 
-function safeTokenEquals(expected, provided) {
+function safeTokenEquals(expected: unknown, provided: unknown) {
   if (!expected || !provided) return false;
   const left = Buffer.from(String(expected), 'utf8');
   const right = Buffer.from(String(provided), 'utf8');
@@ -29,7 +82,7 @@ function safeTokenEquals(expected, provided) {
   return left.length === right.length && crypto.timingSafeEqual(leftPadded, rightPadded);
 }
 
-function sanitizeActorId(value) {
+function sanitizeActorId(value: unknown) {
   if (typeof value !== 'string') return null;
   const trimmed = value.trim();
   if (!trimmed || trimmed.length > MAX_ACTOR_LENGTH) return null;
@@ -50,7 +103,7 @@ function sanitizeActorId(value) {
   }
 }
 
-function sanitizeObjectId(value) {
+function sanitizeObjectId(value: unknown) {
   if (typeof value !== 'string') return null;
   const trimmed = value.trim();
   if (!trimmed || trimmed.length > MAX_OBJECT_ID_LENGTH) return null;
@@ -71,8 +124,8 @@ function sanitizeObjectId(value) {
   }
 }
 
-function normalizeObjectIds(params) {
-  const candidates = [];
+function normalizeObjectIds(params: ViewershipParams) {
+  const candidates: unknown[] = [];
   if (typeof params?.objectId === 'string') {
     candidates.push(params.objectId);
   }
@@ -92,8 +145,8 @@ function normalizeObjectIds(params) {
     );
   }
 
-  const deduped = [];
-  const seen = new Set();
+  const deduped: string[] = [];
+  const seen = new Set<string>();
   for (const candidate of candidates) {
     const normalized = sanitizeObjectId(candidate);
     if (!normalized) {
@@ -107,7 +160,7 @@ function normalizeObjectIds(params) {
   return deduped;
 }
 
-function normalizeViewedAt(value) {
+function normalizeViewedAt(value: unknown) {
   if (value == null || value === '') {
     return Date.now();
   }
@@ -124,7 +177,7 @@ function normalizeViewedAt(value) {
   return time;
 }
 
-function normalizeListLimit(value, fallback) {
+function normalizeListLimit(value: unknown, fallback: number) {
   if (value == null) return fallback;
   const asNumber = Number(value);
   if (!Number.isFinite(asNumber) || asNumber < 1 || asNumber > MAX_LIST_LIMIT) {
@@ -133,7 +186,7 @@ function normalizeListLimit(value, fallback) {
   return Math.floor(asNumber);
 }
 
-function normalizeSince(value) {
+function normalizeSince(value: unknown) {
   if (value == null || value === '') return null;
   if (typeof value !== 'string') {
     throw new MoleculerError('since must be an ISO-8601 string', 400, 'INVALID_SINCE');
@@ -145,16 +198,16 @@ function normalizeSince(value) {
   return parsed;
 }
 
-function buildActorKey(actorId) {
+function buildActorKey(actorId: string) {
   const actorHash = crypto.createHash('sha256').update(actorId).digest('hex');
   return `${KEY_PREFIX}:actor:${actorHash}`;
 }
 
-function sleep(ms) {
+function sleep(ms: number) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-module.exports = {
+export const ViewershipHistoryApiService = {
   name: 'viewership-history-api',
 
   dependencies: ['api'],
@@ -172,9 +225,9 @@ module.exports = {
     initialBackoffMs: Number.parseInt(process.env.FEP_C4AD_REDIS_BACKOFF_MS || '75', 10)
   },
 
-  async started() {
+  async started(this: ViewershipServiceThis) {
     this.redis = new Redis(this.settings.redisUrl);
-    this.redis.on('error', error => {
+    this.redis.on('error', (error: Error) => {
       this.logger.error('[ViewershipHistoryApi] Redis client error: %s', error.message);
     });
 
@@ -208,9 +261,10 @@ module.exports = {
         authorization: false,
         authentication: false,
         bodyParsers: { json: { strict: false, limit: '64kb' } },
-        onBeforeCall: (_ctx, _route, req) => {
+        onBeforeCall: (_ctx: unknown, _route: unknown, req: ViewershipRequest) => {
           const token = parseBearerToken(req.headers.authorization || req.headers.Authorization);
-          const apiKey = typeof req.headers['x-api-key'] === 'string' ? req.headers['x-api-key'].trim() : null;
+          const apiKey =
+            typeof req.headers['x-api-key'] === 'string' ? (req.headers['x-api-key'] as string).trim() : null;
           if (!safeTokenEquals(internalToken, token) && !safeTokenEquals(internalToken, apiKey)) {
             throw new WebErrors.UnAuthorizedError(WebErrors.ERR_INVALID_TOKEN, null, 'Unauthorized');
           }
@@ -229,19 +283,19 @@ module.exports = {
     );
   },
 
-  async stopped() {
+  async stopped(this: ViewershipServiceThis) {
     if (this.redis) {
       try {
         await this.redis.quit();
       } catch {
-        this.redis.disconnect();
+        (this.redis as Redis).disconnect();
       }
       this.redis = null;
     }
   },
 
   actions: {
-    async record(ctx) {
+    async record(this: ViewershipServiceThis, ctx: ViewershipContext) {
       const actorId = sanitizeActorId(ctx.meta?.webId);
       if (!actorId || actorId === 'anon') {
         throw new MoleculerError('Authentication required', 401, 'UNAUTHORIZED');
@@ -261,7 +315,7 @@ module.exports = {
       };
     },
 
-    async resolve(ctx) {
+    async resolve(this: ViewershipServiceThis, ctx: ViewershipContext) {
       const actorId = sanitizeActorId(ctx.meta?.webId);
       if (!actorId || actorId === 'anon') {
         throw new MoleculerError('Authentication required', 401, 'UNAUTHORIZED');
@@ -278,7 +332,7 @@ module.exports = {
       };
     },
 
-    async list(ctx) {
+    async list(this: ViewershipServiceThis, ctx: ViewershipContext) {
       const actorId = sanitizeActorId(ctx.meta?.webId);
       if (!actorId || actorId === 'anon') {
         throw new MoleculerError('Authentication required', 401, 'UNAUTHORIZED');
@@ -296,7 +350,7 @@ module.exports = {
       };
     },
 
-    async recordInternal(ctx) {
+    async recordInternal(this: ViewershipServiceThis, ctx: ViewershipContext) {
       const actorId = sanitizeActorId(ctx.params?.actorId);
       if (!actorId) {
         throw new MoleculerError('actorId must be a safe actor URI or DID', 400, 'INVALID_ACTOR_ID');
@@ -316,7 +370,7 @@ module.exports = {
       };
     },
 
-    async resolveInternal(ctx) {
+    async resolveInternal(this: ViewershipServiceThis, ctx: ViewershipContext) {
       const actorId = sanitizeActorId(ctx.params?.actorId);
       if (!actorId) {
         throw new MoleculerError('actorId must be a safe actor URI or DID', 400, 'INVALID_ACTOR_ID');
@@ -333,7 +387,7 @@ module.exports = {
       };
     },
 
-    async listInternal(ctx) {
+    async listInternal(this: ViewershipServiceThis, ctx: ViewershipContext) {
       const actorId = sanitizeActorId(ctx.params?.actorId);
       if (!actorId) {
         throw new MoleculerError('actorId must be a safe actor URI or DID', 400, 'INVALID_ACTOR_ID');
@@ -353,7 +407,7 @@ module.exports = {
   },
 
   methods: {
-    async withRetry(operation) {
+    async withRetry<T>(this: ViewershipServiceThis, operation: () => Promise<T>) {
       const maxAttempts = Math.max(1, Number(this.settings.maxAttempts) || 1);
       const initialBackoffMs = Math.max(1, Number(this.settings.initialBackoffMs) || 1);
       let attempt = 0;
@@ -373,14 +427,14 @@ module.exports = {
       }
     },
 
-    async recordViews(actorId, objectIds, viewedAtMs) {
+    async recordViews(this: ViewershipServiceThis, actorId: string, objectIds: string[], viewedAtMs: number) {
       const retentionDays = Math.max(1, Number(this.settings.retentionDays) || 1);
       const maxRecordsPerActor = Math.max(100, Number(this.settings.maxRecordsPerActor) || 100);
       const key = buildActorKey(actorId);
       const cutoffMs = Date.now() - retentionDays * 24 * 60 * 60 * 1000;
 
       await this.withRetry(async () => {
-        const pipeline = this.redis.pipeline();
+        const pipeline = (this.redis as Redis).pipeline();
         for (const objectId of objectIds) {
           pipeline.zadd(key, viewedAtMs, objectId);
         }
@@ -391,37 +445,37 @@ module.exports = {
       });
     },
 
-    async resolveViewed(actorId, objectIds) {
+    async resolveViewed(this: ViewershipServiceThis, actorId: string, objectIds: string[]) {
       const key = buildActorKey(actorId);
       return this.withRetry(async () => {
-        const pipeline = this.redis.pipeline();
+        const pipeline = (this.redis as Redis).pipeline();
         for (const objectId of objectIds) {
           pipeline.zscore(key, objectId);
         }
 
         const rows = await pipeline.exec();
-        const viewed = [];
+        const viewed: string[] = [];
         for (let index = 0; index < rows.length; index += 1) {
-          const [error, value] = rows[index];
+          const [error, value] = rows[index] as [Error | null, unknown];
           if (!error && value != null) {
-            viewed.push(objectIds[index]);
+            viewed.push(objectIds[index] as string);
           }
         }
         return viewed;
       });
     },
 
-    async listViewed(actorId, limit, sinceMs) {
+    async listViewed(this: ViewershipServiceThis, actorId: string, limit: number, sinceMs: number | null) {
       const key = buildActorKey(actorId);
       return this.withRetry(async () => {
         if (sinceMs != null) {
-          return this.redis.zrevrangebyscore(key, '+inf', sinceMs, 'LIMIT', 0, limit);
+          return (this.redis as Redis).zrevrangebyscore(key, '+inf', sinceMs, 'LIMIT', 0, limit);
         }
-        return this.redis.zrevrange(key, 0, limit - 1);
+        return (this.redis as Redis).zrevrange(key, 0, limit - 1);
       });
     },
 
-    setNoStoreHeaders(ctx) {
+    setNoStoreHeaders(ctx: ViewershipContext) {
       ctx.meta.$responseHeaders = {
         ...(ctx.meta.$responseHeaders || {}),
         'Cache-Control': 'no-store',
@@ -431,3 +485,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default ViewershipHistoryApiService;

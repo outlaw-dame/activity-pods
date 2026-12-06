@@ -71,7 +71,8 @@ if __name__ == "__main__":
         main()
     except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError):
         _, error, tb = sys.exc_info()
-        while tb.tb_next and tb.tb_next.tb_frame.f_code.co_filename == __file__:
+        while (tb.tb_next and tb.tb_next.tb_frame.f_code.co_filename == __file__
+                   and tb.tb_next.tb_frame.f_code.co_name != "require"):
             tb = tb.tb_next
         print(f"Native reattachment proof refused: {type(error).__name__} line={tb.tb_lineno}", file=sys.stderr)
         sys.exit(1)

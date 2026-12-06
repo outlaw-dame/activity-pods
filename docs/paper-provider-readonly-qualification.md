@@ -93,3 +93,38 @@ and completion. A successful live test still requires independent
 administration, trusted clock and durability certification, immutable
 custody, authorized generation transitions and canonical completion.
 Production remains closed.
+
+## Provider-signed instance identity
+
+The independent verifier now has a reference Node executable in
+`pod-provider/backend/scripts/qualify-gce-signed-instance.mjs`, using the
+existing locked JOSE dependency. It verifies RS256 against Google's fixed
+HTTPS JWKS endpoint. No untrusted token can choose the key source. Require
+the exact issuer, service-account subject/authorized party, verified email,
+project ID and number, zone, numeric instance ID (preserved as a string),
+instance name, and creation timestamp in the full Google Compute Engine
+identity claim. Refuse stale tokens, future issuance, untrusted or injected
+keys, malformed claims and substituted identities. Verification is deliberately
+outside the native acquisition and production application images.
+
+The independent operator chooses the existing acquisition challenge and exact
+signed acquisition authorization SHA-256 before obtaining the VM token; the
+expected audience is `urn:paper:acquisition-vm:v1:<challenge>:<authorizationSha256>`.
+Request a fresh metadata identity token with format=full on the selected VM,
+pass it only via a secure channel to the independent verifier (not logs or
+command-line arguments), and pipe its bytes to the executable. Positional
+arguments are project ID, project number, zone, instance name, instance ID,
+service account numeric ID, challenge, authorization SHA-256 and operator
+challenge-issued Unix seconds. The operator must independently pin all values;
+never derive them from the token or a host-supplied assertion. The 120-second
+local freshness bound is not a consumed nonce or a certified clock.
+
+Combine this check with the existing provider inventory and kernel readonly
+preflight; the token does not identify an attached volume or attest its content.
+A verified token proves the provider signed the selected instance claims, not
+that the application runs approved code or that its administrator is independent.
+The synthetic RSA fixture exercises actual signature checking and refusal,
+not live Google-issued token validation. Independent provider access, attachment
+fencing, key custody and actual acquisition remain prerequisites. See
+https://docs.cloud.google.com/compute/docs/instances/verifying-instance-identity
+and https://developers.google.com/identity/openid-connect/openid-connect.

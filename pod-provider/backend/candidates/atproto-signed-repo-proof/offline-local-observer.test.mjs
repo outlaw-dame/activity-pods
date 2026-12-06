@@ -79,6 +79,30 @@ test('actual one-shot process refuses unsafe files, secret env and wrong keys',{
     const authorization=verifyOfflineScope(f.baseText,f.observationText);
     assert.equal(verifySignedLocalObservation({raw:Buffer.from(r.stdout.trimEnd()),ticket:f.ticket,
       issuerPublicKey:issuer.publicKey,observerPublicKey:observer.publicKey,authorization}).canonicalCompletionAuthorized,false);
+    if(process.env.PAPER_OFFLINE_OBSERVER_IMAGE!==undefined){
+      const image='paper-offline-observer:ci';
+      assert.equal(process.env.PAPER_OFFLINE_OBSERVER_IMAGE,image);
+      const common=['run','--rm','--network','none','--read-only','--cap-drop','ALL',
+        '--security-opt','no-new-privileges','--pids-limit','32','--memory','128m',
+        '--user',process.getuid()+':'+process.getgid(),
+        '--mount','type=bind,src='+input+',dst=/input,readonly',
+        '--mount','type=bind,src='+keys+',dst=/keys,readonly'];
+      const containerRun=args=>spawnSync('docker',args,{encoding:'utf8',timeout:30000,maxBuffer:25000});
+      // Real default entrypoint has only the source-pinned trust. The
+      // disposable operator key must never be accepted there.
+      denied(containerRun([...common,image]));
+      const base='/app/backend/';
+      const runtime=base+'candidates/atproto-signed-repo-proof/offline-local-observer-once.mjs';
+      const source='import mode from '+JSON.stringify(base+'utils/paper-release-mode.js')+
+        ';mode._resetForTests({trustedKeys:[process.argv[1]]});process.argv=[process.execPath,'+
+        JSON.stringify(runtime)+',"/input","/keys"];process.execArgv=[];await import('+JSON.stringify(runtime)+');';
+      const result=containerRun([...common,'--entrypoint','/usr/bin/env',image,'-i','NODE_ENV=production',
+        '/usr/local/bin/node','--input-type=module','-e',source,trust]);
+      assert.equal(result.status,0,result.stderr);
+      assert.equal(verifySignedLocalObservation({raw:Buffer.from(result.stdout.trimEnd()),ticket:f.ticket,
+        issuerPublicKey:issuer.publicKey,observerPublicKey:observer.publicKey,authorization}).canonicalCompletionAuthorized,false);
+      console.log('OFFLINE_OBSERVER_CONTAINER nonRoot=true networkNone=true rootReadOnly=true inputMountsReadOnly=true productionTrustRefusesFixture=true disposableTrustProof=true independentCustody=false');
+    }
     denied(run({PGPASSWORD:'forbidden'}));denied(run({},[input,input]));
     const keyPath=path.join(keys,'observer.pem');fs.chmodSync(keyPath,0o644);denied(run());fs.chmodSync(keyPath,0o600);
     const alias=path.join(keys,'alias');fs.linkSync(keyPath,alias);denied(run());fs.unlinkSync(alias);

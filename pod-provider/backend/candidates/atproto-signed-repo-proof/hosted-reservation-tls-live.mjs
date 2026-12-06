@@ -23,6 +23,7 @@ import { proveHostedIssuerNetwork } from './hosted-issuer-network-proof.mjs';
 import { proveHostedFusekiRecovery } from './hosted-fuseki-recovery-proof.mjs';
 import {proveHostedNativeSql} from './hosted-native-sql-proof.mjs';
 import {proveHostedArchiveReconciliation} from './hosted-archive-reconciliation-proof.mjs';
+import {proveHostedLocalObservation} from './hosted-local-observation-proof.mjs';
 import {proveHostedProviderChannel} from './hosted-provider-peer-proof.mjs';
 import {
   openHostedPrecompletionAuthority, openHostedClaimLeaseAuthority,
@@ -624,6 +625,9 @@ try {
   const freshReader=await open(openHostedDatasetReconciliationReader);
   assert.deepEqual(await freshReader.recoverExpiredClaim(),recoveryTicket);await freshReader.close();
   await proveHostedArchiveReconciliation({directory,operator,baseText:recoveryEnvelope,ticket:recoveryTicket,
+    ticketSha256:recoveryProof.sha256.toString('hex'),write,permit,
+    revoke:()=>root.query('DELETE FROM '+permitTable+' WHERE login_name=$1 AND reservation_id=$2',[recoveryLogin,row.reservation_id])});
+  await proveHostedLocalObservation({directory,operator,baseText:recoveryEnvelope,ticket:recoveryTicket,
     ticketSha256:recoveryProof.sha256.toString('hex'),write,permit,
     revoke:()=>root.query('DELETE FROM '+permitTable+' WHERE login_name=$1 AND reservation_id=$2',[recoveryLogin,row.reservation_id])});
   // Independent executable process, no supplied historical ticket or

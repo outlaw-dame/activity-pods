@@ -60,6 +60,7 @@ export function makeImmutableClaimTransport({subject,kind,bytes,operator,notBefo
     retainedVersionId:versionId}),operator.privateKey);
   return {config,versionId,open:overrides=>createDisposableImmutableCheckpointClaim({...config,
     ...(overrides?.writer===null?{recoverySignature,attemptJournal:null}:{}),...overrides}),
+    recoveryConfig(){assert.ok(stored!==null);return {...config,writer:null,attemptJournal:null,retainedVersionId:versionId,recoverySignature};},
     setFault:v=>{fault=v;},puts:()=>puts,reads:()=>reads,cleanup:()=>fs.rmSync(directory,{recursive:true,force:true})};
 }
 // Exercise the actual O_EXCL/fsync boundary in independent Node processes.

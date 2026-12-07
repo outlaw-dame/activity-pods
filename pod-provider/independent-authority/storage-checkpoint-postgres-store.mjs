@@ -74,11 +74,8 @@ export function createDisposablePostgresCheckpointStore({subject,readClient,writ
         SELECT (current_database()=$4 AND current_user=$5 AND session_user=$5
         AND current_setting('synchronous_commit')='on' AND current_setting('fsync')='on'
         AND current_setting('full_page_writes')='on' AND NOT pg_is_in_recovery()) AS admitted
-      ), inserted AS (
-        INSERT INTO paper_checkpoint.first_transition(provider_origin,storage_service_id,checkpoint)
-        SELECT $1,$2,$3 FROM admission WHERE admitted
-        ON CONFLICT (provider_origin,storage_service_id) DO NOTHING RETURNING 1
-      ) SELECT admitted,EXISTS(SELECT 1 FROM inserted) AS created FROM admission`,
+      ) SELECT admitted,CASE WHEN admitted THEN paper_checkpoint.create_first_checkpoint($1,$2,$3)
+        ELSE false END AS created FROM admission`,
         [fixed.providerOrigin,fixed.storageServiceId,bytes],signal);
       return Object.freeze({created:result.created===true});
     }catch{fail();}

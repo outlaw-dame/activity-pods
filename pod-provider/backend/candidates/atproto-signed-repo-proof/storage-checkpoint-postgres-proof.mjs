@@ -76,12 +76,16 @@ if(mode==='create'){
       'SELECT checkpoint FROM paper_checkpoint.first_transition'
     ])await assert.rejects(writer.query(query),{code:'42501'});
     await assert.rejects(reader.query('DELETE FROM paper_checkpoint.first_transition'),{code:'42501'});
+    const direct='SELECT paper_checkpoint.create_first_checkpoint($1,$2,$3)';
     await assert.rejects(writer.query('INSERT INTO paper_checkpoint.first_transition(provider_origin,storage_service_id,checkpoint) VALUES($1,$2,$3)',
-      [subject.providerOrigin,'9a4806d3-dca8-4fb1-8b5e-96bc88809f13',winner]),{code:'23514'});
+      [subject.providerOrigin,subject.storageServiceId,winner]),{code:'42501'});
+    await assert.rejects(writer.query(direct,[subject.providerOrigin,'9a4806d3-dca8-4fb1-8b5e-96bc88809f13',winner]),{code:'42501'});
+    await assert.rejects(reader.query(direct,[subject.providerOrigin,subject.storageServiceId,winner]),{code:'42501'});
     await assert.rejects(reader.query('INSERT INTO paper_checkpoint.first_transition(provider_origin,storage_service_id,checkpoint) VALUES($1,$2,$3)',
       [subject.providerOrigin,subject.storageServiceId,winner]),{code:'42501'});
     await assert.rejects(store.createIfAbsent(subject,Buffer.from(JSON.stringify({wrong:true}))),{code:'STORAGE_CHECKPOINT_STORE_REFUSED'});
     await writer.query("SET synchronous_commit='off'");
+    await assert.rejects(writer.query(direct,[subject.providerOrigin,subject.storageServiceId,winner]),{code:'42501'});
     await assert.rejects(store.createIfAbsent(subject,winner),{code:'STORAGE_CHECKPOINT_STORE_REFUSED'});
     await writer.query("SET synchronous_commit='on'");
     await reader.query("SET synchronous_commit='off'");
@@ -91,6 +95,6 @@ if(mode==='create'){
     try{process.env.NODE_ENV='production';await assert.rejects(store.read(subject));}
     finally{process.env.NODE_ENV=before;}
     assert.deepEqual(await store.read(subject),winner);
-    console.log('INDEPENDENT_CHECKPOINT_STORE actualPg18=true separateProcesses=true oneWinner=true conflictingWriteRefused=true roleMutationDenied=true sqlCrossSubjectRefused=true malformedBytesRefused=true durabilitySettingRefused=true fixtureOnly=true independentCustody=false');
+    console.log('INDEPENDENT_CHECKPOINT_STORE actualPg18=true separateProcesses=true oneWinner=true conflictingWriteRefused=true roleMutationDenied=true sqlCrossSubjectRefused=true rawTableWriteDenied=true rawUnsafeFunctionDenied=true malformedBytesRefused=true durabilitySettingRefused=true fixtureOnly=true independentCustody=false');
   });
 }else throw Error('Unknown proof mode');

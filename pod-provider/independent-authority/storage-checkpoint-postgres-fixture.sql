@@ -25,8 +25,32 @@ REVOKE ALL ON SCHEMA paper_checkpoint FROM PUBLIC;
 REVOKE ALL ON paper_checkpoint.first_transition FROM PUBLIC;
 GRANT USAGE ON SCHEMA paper_checkpoint TO paper_checkpoint_reader,paper_checkpoint_writer;
 GRANT SELECT ON paper_checkpoint.first_transition TO paper_checkpoint_reader;
-GRANT INSERT (provider_origin,storage_service_id,checkpoint), SELECT (provider_origin,storage_service_id)
-  ON paper_checkpoint.first_transition TO paper_checkpoint_writer;
+-- The restricted writer has no table privileges. Enforce admission in
+-- the database as well as the adapter. The function owner is NOLOGIN.
+CREATE FUNCTION paper_checkpoint.create_first_checkpoint(p_provider text,p_service uuid,p_checkpoint bytea)
+RETURNS boolean
+LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS $body$
+DECLARE inserted integer;
+BEGIN
+  IF session_user <> 'paper_checkpoint_writer' OR current_database() <> 'paper_independent_checkpoint_test'
+    OR current_setting('synchronous_commit') <> 'on' OR current_setting('fsync') <> 'on'
+    OR current_setting('full_page_writes') <> 'on' OR pg_is_in_recovery()
+    OR p_provider IS DISTINCT FROM 'https://paper-checkpoint-fixture.example/provider'
+    OR p_service IS DISTINCT FROM '4a4806d3-dca8-4fb1-8b5e-96bc88809f13'::uuid
+    OR p_checkpoint IS NULL OR octet_length(p_checkpoint) NOT BETWEEN 32 AND 4096 THEN
+    RAISE EXCEPTION 'Checkpoint creation refused' USING ERRCODE='42501';
+  END IF;
+  INSERT INTO paper_checkpoint.first_transition(provider_origin,storage_service_id,checkpoint)
+    VALUES(p_provider,p_service,p_checkpoint)
+    ON CONFLICT (provider_origin,storage_service_id) DO NOTHING;
+  GET DIAGNOSTICS inserted = ROW_COUNT;
+  RETURN inserted=1;
+END;
+$body$;
+REVOKE ALL ON FUNCTION paper_checkpoint.create_first_checkpoint(text,uuid,bytea) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION paper_checkpoint.create_first_checkpoint(text,uuid,bytea) TO paper_checkpoint_writer;
 RESET ROLE;
 ALTER ROLE paper_checkpoint_reader SET statement_timeout='1s';
 ALTER ROLE paper_checkpoint_writer SET statement_timeout='1s';

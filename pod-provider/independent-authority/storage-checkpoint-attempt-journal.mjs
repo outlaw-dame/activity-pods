@@ -61,11 +61,12 @@ export function createDisposableCheckpointAttemptJournal({key,authorizationSha25
       }
       fs.fsyncSync(fd);fs.fsyncSync(dir);
       // If a path changes after open, never grant a winner.
-      const current=fs.statSync(directory,{bigint:true});
-      if(current.dev.toString()!==device||current.ino.toString()!==inode)fail();
+      const current=fs.lstatSync(directory,{bigint:true});
+      if(!current.isDirectory()||current.uid!==BigInt(process.getuid())||(current.mode&0o777n)!==0o700n||
+         current.dev.toString()!==device||current.ino.toString()!==inode||fs.realpathSync(directory)!==directory)fail();
       check();return true;
     }catch{fail();}
-    finally{if(fd!==undefined)fs.closeSync(fd);if(dir!==undefined)fs.closeSync(dir);}
+    finally{try{if(fd!==undefined)fs.closeSync(fd);}finally{if(dir!==undefined)fs.closeSync(dir);}}
   }
   return Object.freeze({consume});
 }

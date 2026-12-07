@@ -1,0 +1,67 @@
+name: Independent storage checkpoint store — NONACTIVATED
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/paper-independent-storage-checkpoint.yml'
+      - 'pod-provider/independent-authority/storage-checkpoint-postgres*'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/storage-checkpoint-postgres-proof.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/package*.json'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  independent-checkpoint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    services:
+      checkpoint:
+        image: postgres:18
+        env:
+          POSTGRES_DB: paper_independent_checkpoint_test
+          POSTGRES_USER: paper_checkpoint_fixture_admin
+          POSTGRES_PASSWORD: fixture_admin_local_only
+        ports:
+          - 55432:5432
+        options: >-
+          --health-cmd "pg_isready -U paper_checkpoint_fixture_admin -d paper_independent_checkpoint_test"
+          --health-interval 2s
+          --health-timeout 2s
+          --health-retries 30
+    env:
+      NODE_ENV: test
+      PAPER_INDEPENDENT_STORAGE_CHECKPOINT_FIXTURE: confirmed
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci --prefix pod-provider/backend/candidates/atproto-signed-repo-proof --ignore-scripts --no-audit --no-fund
+      - name: Set up separate disposable checkpoint roles
+        env:
+          PG_CONTAINER: ${{ job.services.checkpoint.id }}
+        run: |
+          set -euo pipefail
+          docker exec -i "$PG_CONTAINER" psql -X -v ON_ERROR_STOP=1 -U paper_checkpoint_fixture_admin -d paper_independent_checkpoint_test < pod-provider/independent-authority/storage-checkpoint-postgres-fixture.sql
+          reader="$(openssl rand -hex 32)"
+          writer="$(openssl rand -hex 32)"
+          echo "::add-mask::$reader"
+          echo "::add-mask::$writer"
+          printf "ALTER ROLE paper_checkpoint_reader PASSWORD '%s';\nALTER ROLE paper_checkpoint_writer PASSWORD '%s';\n" "$reader" "$writer" | docker exec -i "$PG_CONTAINER" psql -X -v ON_ERROR_STOP=1 -U paper_checkpoint_fixture_admin -d paper_independent_checkpoint_test
+          printf 'PAPER_CHECKPOINT_READER_PASSWORD=%s\nPAPER_CHECKPOINT_WRITER_PASSWORD=%s\n' "$reader" "$writer" >> "$GITHUB_ENV"
+      - name: Race actual separate client processes and refuse mutations
+        run: node pod-provider/backend/candidates/atproto-signed-repo-proof/storage-checkpoint-postgres-proof.mjs race
+      - name: Abrupt server stop and recovery
+        env:
+          PG_CONTAINER: ${{ job.services.checkpoint.id }}
+        run: |
+          set -euo pipefail
+          docker kill --signal=KILL "$PG_CONTAINER"
+          docker start "$PG_CONTAINER"
+          for i in $(seq 1 30); do
+            if docker exec "$PG_CONTAINER" pg_isready -U paper_checkpoint_fixture_admin -d paper_independent_checkpoint_test >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          docker exec "$PG_CONTAINER" pg_isready -U paper_checkpoint_fixture_admin -d paper_independent_checkpoint_test
+          node pod-provider/backend/candidates/atproto-signed-repo-proof/storage-checkpoint-postgres-proof.mjs recover

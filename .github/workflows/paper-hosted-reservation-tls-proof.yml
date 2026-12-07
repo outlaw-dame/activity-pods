@@ -14,6 +14,7 @@ on:
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/storage-transition-receipt.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/storage-transition-current-checkpoint.mjs'
       - 'pod-provider/independent-authority/storage-transition-current-authority.mjs'
+      - 'pod-provider/independent-authority/storage-transition-checkpoint-provisioning.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/account-reservation-authority.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/account-reservation-issuer.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-claim-codec.mjs'

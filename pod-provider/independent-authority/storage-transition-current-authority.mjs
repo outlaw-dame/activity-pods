@@ -34,7 +34,8 @@ export function createDisposableStorageCheckpointAuthority({providerOrigin,stora
     const raw=await limited(signal=>readCheckpoint(subject,signal),1500);
     if(!Buffer.isBuffer(raw)||raw.length<32||raw.length>4096)fail();
     const bytes=Buffer.from(raw),record=JSON.parse(bytes.toString('utf8'));
-    if(!Buffer.from(JSON.stringify(record)).equals(bytes)||Object.keys(record).join(',')!=='expected,versionId,provider,endpoint,bucket'||
+    if(!Buffer.from(JSON.stringify(record)).equals(bytes)||Object.keys(record).join(',')!=='expected,versionId,provider,endpoint,bucket,authorityKeySha256'||
+       record.authorityKeySha256!==authorityKeySha256||
        record.provider!==provider||record.endpoint!==endpoint||record.bucket!==bucket||
        typeof record.versionId!=='string'||!record.versionId.length||record.versionId==='null'||Buffer.byteLength(record.versionId)>512)fail();
     const {expected,key}=pinStorageTransition(record.expected,witnessPublicKey);

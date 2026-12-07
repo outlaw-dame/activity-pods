@@ -5,6 +5,7 @@
 import crypto from 'node:crypto';
 import {Buffer} from 'node:buffer';
 import {setTimeout,clearTimeout} from 'node:timers';
+import {storageCheckpointClaimBytes} from '../backend/candidates/atproto-signed-repo-proof/storage-checkpoint-claim-codec.mjs';
 import {pinStorageTransition} from '../backend/candidates/atproto-signed-repo-proof/storage-transition-receipt.mjs';
 import {inspectPortableStorageTransitionReceipt} from '../backend/candidates/oauth-portable-s3-custody-readonly.mjs';
 
@@ -34,8 +35,8 @@ export function storageCheckpointProvisionInput({checkpointBytes,authorityKeySha
 
 // Shared exact marker encoding; no storage or authorization side effects.
 export function storageCheckpointInitializationClaimBytes({subject,checkpointBytes,grantInput,grantSignature}){
-  return Buffer.from(JSON.stringify([1,'paper.storage.checkpoint-initialization-consumed.v1',
-    subject.providerOrigin,subject.storageServiceId,sha(checkpointBytes),sha(Buffer.concat([grantInput,grantSignature]))]));
+  return storageCheckpointClaimBytes({subject,kind:'initialization',payloadSha256:sha(checkpointBytes),
+    approvalSha256:sha(Buffer.concat([grantInput,grantSignature]))});
 }
 
 export async function provisionDisposableStorageCheckpoint({expected,witnessPublicKey,operatorPublicKey,

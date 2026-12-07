@@ -14,6 +14,7 @@ import {verifyExpiredScopedDatasetClaim} from './atproto-signed-repo-proof/datas
 import {verifyDatasetCreationReceipt} from './atproto-signed-repo-proof/dataset-creation-evidence.mjs';
 import releaseMode from '../utils/paper-release-mode.js';
 import {pinStorageTransition,verifyStorageTransitionReceipt} from './atproto-signed-repo-proof/storage-transition-receipt.mjs';
+import {pinStorageCheckpointClaim} from './atproto-signed-repo-proof/storage-checkpoint-claim-codec.mjs';
 import {pinStorageCheckpointCommitment,verifyStorageCheckpointCommitment} from './atproto-signed-repo-proof/storage-checkpoint-commitment.mjs';
 
 const BUCKET=/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/u;
@@ -150,7 +151,7 @@ async function readBytes(body,maxRead,signal){
  */
 async function inspectPortable({
   provider,endpoint,approvedEndpoint=null,reader,commands,bucket,sample=null,
-  minRetentionDays=400,minRemainingDays=30,clock=()=>Date.now()
+  minRetentionDays=400,minRemainingDays=30,clock=()=>Date.now(),abortSignal
 }={},datasetEvidence=null){
   validateEndpoint(provider,endpoint,approvedEndpoint);
   if(process.env.NODE_TLS_REJECT_UNAUTHORIZED==='0'||
@@ -175,7 +176,8 @@ async function inspectPortable({
       deny('PORTABLE_WORM_SAMPLE_INVALID');
     sample=Object.freeze({key:sample.key,sha256:sample.sha256,versionId:sample.versionId});
   }
-  const now=makeClock(clock),overall=AbortSignal.timeout(OVERALL_MS);
+  const now=makeClock(clock),deadline=AbortSignal.timeout(OVERALL_MS);
+  const overall=abortSignal===undefined?deadline:AbortSignal.any([deadline,abortSignal]);
   const maxRead=datasetEvidence===null?MAX_READ:MAX_DATASET_READ;
   const call=async(name,args={},signal=AbortSignal.any([overall,AbortSignal.timeout(CALL_MS)]))=>{
     try {
@@ -260,6 +262,8 @@ async function inspectPortable({
       datasetEvidence.kind==='storage-checkpoint-commitment'?
       verifyStorageCheckpointCommitment({raw:bytes,expected:datasetEvidence.expected,
         commitmentPublicKey:datasetEvidence.commitmentPublicKey,now}):
+      datasetEvidence.kind==='storage-checkpoint-claim'?
+      pinStorageCheckpointClaim({subject:datasetEvidence.subject,kind:datasetEvidence.claimKind,bytes}):
       verifyDatasetCreationReceipt({raw,ticket:datasetEvidence.ticket,
         issuerPublicKey:datasetEvidence.issuerPublicKey,witnessPublicKey:datasetEvidence.witnessPublicKey,
         expected:datasetEvidence.expected,now});
@@ -334,6 +338,15 @@ export async function inspectPortableStorageCheckpointCommitment({expected,commi
   const sample=Object.freeze({key:pinned.key,versionId,sha256:commitmentSha256});
   return inspectPortable({provider,endpoint,approvedEndpoint,reader,commands,bucket,sample,minRetentionDays,minRemainingDays,clock},
     Object.freeze({kind:'storage-checkpoint-commitment',key:pinned.key,expected:pinned.expected,commitmentPublicKey}));
+}
+// Fixed consumed-claim namespace; exact bytes are independently authorized.
+export async function inspectPortableStorageCheckpointClaim({subject,kind,bytes,versionId,
+  provider,endpoint,approvedEndpoint=null,reader,commands,bucket,abortSignal}={}){
+  const pinned=pinStorageCheckpointClaim({subject,kind,bytes});
+  if(!validVersion(versionId))deny('PORTABLE_WORM_SAMPLE_INVALID');
+  const sample=Object.freeze({key:pinned.key,versionId,sha256:pinned.sha256});
+  return inspectPortable({provider,endpoint,approvedEndpoint,reader,commands,bucket,sample,abortSignal},
+    Object.freeze({kind:'storage-checkpoint-claim',key:pinned.key,subject:pinned.subject,claimKind:pinned.kind}));
 }
 // Operator-only candidate: every read is bounded by the exact separately
 // signed V4 reconciliation authorization and current owner-private files.

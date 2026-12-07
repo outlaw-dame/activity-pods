@@ -5,6 +5,7 @@
 import crypto from 'node:crypto';
 import {Buffer} from 'node:buffer';
 import {setTimeout,clearTimeout} from 'node:timers';
+import {storageCheckpointClaimBytes} from '../backend/candidates/atproto-signed-repo-proof/storage-checkpoint-claim-codec.mjs';
 import {pinStorageTransition} from '../backend/candidates/atproto-signed-repo-proof/storage-transition-receipt.mjs';
 import {pinStorageCheckpointCommitment,verifyStorageCheckpointCommitment} from '../backend/candidates/atproto-signed-repo-proof/storage-checkpoint-commitment.mjs';
 import {inspectPortableS3ObjectLock,inspectPortableStorageTransitionReceipt,inspectPortableStorageCheckpointCommitment} from '../backend/candidates/oauth-portable-s3-custody-readonly.mjs';
@@ -67,8 +68,8 @@ export async function publishDisposableStorageCheckpointCommitment({expected,wit
     const commitmentSha256=sha(raw);
     const publicationInput=storageCheckpointPublicationInput({key,commitmentSha256,provider:a.provider,
       endpoint:a.endpoint,bucket:a.bucket,notBeforeMs,expiresAtMs});
-    const claimBytes=Buffer.from(JSON.stringify([1,'paper.storage.checkpoint-publication-consumed.v1',
-      subject.providerOrigin,subject.storageServiceId,commitmentSha256,sha(Buffer.concat([publicationInput,publishSig]))]));
+    const claimBytes=storageCheckpointClaimBytes({subject,kind:'publication',payloadSha256:commitmentSha256,
+      approvalSha256:sha(Buffer.concat([publicationInput,publishSig]))});
     const started=Date.now(),elapsed=process.hrtime.bigint();
     const admit=()=>{
       gate(fixtureOnly);

@@ -53,9 +53,9 @@ export function verifyStorageTransitionReceipt({raw,expected,witnessPublicKey,no
 
 /** Shared canonical first-transition challenge response. Scope is validated
  * by pinStorageTransition before use. Not an authorization or a signer. */
-export const STORAGE_TRANSITION_CURRENT_DOMAIN='paper:storage-transition-current-checkpoint:v1\0';
-export function storageTransitionCurrentBody({expected,key,versionId,provider,endpoint,bucket,nonce,issuedAtMs}){
-  return Buffer.from(JSON.stringify([1,'paper.storage.transition-current.v1','1','reserved',
+export const STORAGE_TRANSITION_CURRENT_DOMAIN='paper:storage-transition-current-checkpoint:v2\0';
+export function storageTransitionCurrentBody({expected,key,versionId,provider,endpoint,bucket,nonce,issuedAtMs,commitmentSha256}){
+  return Buffer.from(JSON.stringify([2,'paper.storage.transition-current.v2','1','reserved',
     ...fields.map(k=>expected[k]),expected.operatorKeySha256,expected.witnessKeySha256,expected.receiptSha256,
-    key,versionId,provider,endpoint,bucket,nonce,issuedAtMs]));
+    key,versionId,provider,endpoint,bucket,nonce,issuedAtMs,commitmentSha256]));
 }

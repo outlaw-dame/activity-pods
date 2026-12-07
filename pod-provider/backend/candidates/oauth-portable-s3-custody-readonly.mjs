@@ -14,6 +14,7 @@ import {verifyExpiredScopedDatasetClaim} from './atproto-signed-repo-proof/datas
 import {verifyDatasetCreationReceipt} from './atproto-signed-repo-proof/dataset-creation-evidence.mjs';
 import releaseMode from '../utils/paper-release-mode.js';
 import {pinStorageTransition,verifyStorageTransitionReceipt} from './atproto-signed-repo-proof/storage-transition-receipt.mjs';
+import {pinStorageCheckpointCommitment,verifyStorageCheckpointCommitment} from './atproto-signed-repo-proof/storage-checkpoint-commitment.mjs';
 
 const BUCKET=/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/u;
 const HEX=/^[a-f0-9]{64}$/u;
@@ -256,6 +257,9 @@ async function inspectPortable({
     evidence=datasetEvidence.kind==='storage-transition'?
       verifyStorageTransitionReceipt({raw:bytes,expected:datasetEvidence.expected,
         witnessPublicKey:datasetEvidence.witnessPublicKey,now}):
+      datasetEvidence.kind==='storage-checkpoint-commitment'?
+      verifyStorageCheckpointCommitment({raw:bytes,expected:datasetEvidence.expected,
+        commitmentPublicKey:datasetEvidence.commitmentPublicKey,now}):
       verifyDatasetCreationReceipt({raw,ticket:datasetEvidence.ticket,
         issuerPublicKey:datasetEvidence.issuerPublicKey,witnessPublicKey:datasetEvidence.witnessPublicKey,
         expected:datasetEvidence.expected,now});
@@ -318,6 +322,18 @@ export async function inspectPortableStorageTransitionReceipt({expected,witnessP
   const sample=Object.freeze({key:pinned.key,versionId,sha256:pinned.expected.receiptSha256});
   return inspectPortable({provider,endpoint,approvedEndpoint,reader,commands,bucket,sample,minRetentionDays,minRemainingDays,clock},
     Object.freeze({kind:'storage-transition',key:pinned.key,expected:pinned.expected,witnessPublicKey}));
+}
+// Fixed first-checkpoint commitment namespace, distinct from the reservation
+// receipt. Exact digest/version and fourth key are independently pinned.
+export async function inspectPortableStorageCheckpointCommitment({expected,commitmentPublicKey,commitmentSha256,versionId,
+  provider,endpoint,approvedEndpoint=null,reader,commands,bucket,minRetentionDays=400,minRemainingDays=30,
+  clock=()=>Date.now()}={}){
+  const pinned=pinStorageCheckpointCommitment(expected,commitmentPublicKey);
+  if(!validVersion(versionId)||typeof commitmentSha256!=='string'||!HEX.test(commitmentSha256)||commitmentSha256==='0'.repeat(64))
+    deny('PORTABLE_WORM_SAMPLE_INVALID');
+  const sample=Object.freeze({key:pinned.key,versionId,sha256:commitmentSha256});
+  return inspectPortable({provider,endpoint,approvedEndpoint,reader,commands,bucket,sample,minRetentionDays,minRemainingDays,clock},
+    Object.freeze({kind:'storage-checkpoint-commitment',key:pinned.key,expected:pinned.expected,commitmentPublicKey}));
 }
 // Operator-only candidate: every read is bounded by the exact separately
 // signed V4 reconciliation authorization and current owner-private files.

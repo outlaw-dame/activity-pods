@@ -3,11 +3,12 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import {Buffer} from 'node:buffer';
 import {provisionDisposableStorageCheckpoint,storageCheckpointProvisionInput} from '../../../independent-authority/storage-transition-checkpoint-provisioning.mjs';
+import {makeDisposableCheckpointCommitment} from './storage-checkpoint-commitment-fixture.mjs';
 import {createDisposableStorageCheckpointAuthority} from '../../../independent-authority/storage-transition-current-authority.mjs';
 import {pinStorageTransition,STORAGE_TRANSITION_CURRENT_DOMAIN} from './storage-transition-receipt.mjs';
 const sha=b=>crypto.createHash('sha256').update(b).digest('hex');
 const pin=k=>sha(k.export({type:'spki',format:'der'}));
-export async function proveSignedCheckpointPersistence({subject,store,readOnly}){
+export async function proveSignedCheckpointPersistence({subject,store,readOnly,mutateFixture}){
   const witness=crypto.generateKeyPairSync('ed25519'),operator=crypto.generateKeyPairSync('ed25519');
   const authority=crypto.generateKeyPairSync('ed25519');
   const authorityKeySha256=pin(authority.publicKey);
@@ -68,10 +69,11 @@ export async function proveSignedCheckpointPersistence({subject,store,readOnly})
   assert.deepEqual(await store.read(subject),checkpointBytes);
   assert.equal((await provisionDisposableStorageCheckpoint(provision)).attemptedCreate,false);assert.equal(attempts,1);
   assert.equal(readOnly.createIfAbsent,undefined);
+  const commitment=await makeDisposableCheckpointCommitment({readCheckpoint:readOnly.read,checkpointBytes,subject,options});
   let signCalls=0;
-  const config={...options,...subject,readCheckpoint:readOnly.read,
+  const config={...options,...subject,...commitment.config,readCheckpoint:readOnly.read,
     signBytes:async input=>{signCalls++;return crypto.sign(null,input,authority.privateKey);}};
-  const challenge=()=>Object.freeze({kind:'paper.storage.transition-current.challenge.v1',...subject,
+  const challenge=()=>Object.freeze({kind:'paper.storage.transition-current.challenge.v2',...subject,
     nonce:crypto.randomBytes(32).toString('base64url')});
   const responseRefused={code:'STORAGE_CHECKPOINT_AUTHORITY_REFUSED'};
   const otherBytes=Buffer.from(JSON.stringify({...JSON.parse(checkpointBytes.toString('utf8')),versionId:'other-version'}));
@@ -96,11 +98,27 @@ export async function proveSignedCheckpointPersistence({subject,store,readOnly})
     assert.equal(crypto.verify(null,Buffer.concat([Buffer.from(STORAGE_TRANSITION_CURRENT_DOMAIN),reply.body]),authority.publicKey,reply.signature),true);
     const body=JSON.parse(reply.body.toString('utf8'));
     assert.equal(body[19],request.nonce);assert.equal(body[9],expected.operationId);
+    assert.equal(body[21],commitment.config.commitmentSha256);
   };
   await respond(config);
-  await respond({...config,...old,grantSignature:historicalSignature});
+  await assert.rejects(createDisposableStorageCheckpointAuthority({...config,...old,grantSignature:historicalSignature}).respond(challenge()),responseRefused);
+  // Simulate wall-clock progression without waiting for the grant to expire.
+  const clock=Date.now;
+  try{Date.now=()=>expiresAtMs+1000;await respond(config);}finally{Date.now=clock;}
+  const beforeRollback=signCalls;
+  try{
+    await mutateFixture(null);
+    await assert.rejects(createDisposableStorageCheckpointAuthority(config).respond(challenge()),responseRefused);
+    await mutateFixture(otherBytes);
+    await assert.rejects(createDisposableStorageCheckpointAuthority(config).respond(challenge()),responseRefused);
+  }finally{await mutateFixture(checkpointBytes);}
+  assert.equal(signCalls,beforeRollback);
+  for(const f of ['missing','fork','deleted','rewound','governance','tampered']){
+    commitment.setFault(f);await assert.rejects(createDisposableStorageCheckpointAuthority(config).respond(challenge()),responseRefused);
+  }
+  commitment.setFault('');
   fault='fork';await assert.rejects(createDisposableStorageCheckpointAuthority(config).respond(challenge()),responseRefused);fault='';
   assert.equal(signCalls,2);
   assert.deepEqual(await readOnly.read(subject),checkpointBytes);
-  console.log('SIGNED_CHECKPOINT_PERSISTENCE actualPg18=true actualEd25519=true lostAckAfterCommit=true exactIdempotentReadback=true independentApprovalRequired=true otherApprovedValueRefused=true wrongOperatorRefused=true expiredWriteRefused=true historicalReadOnlyApproval=true futureApprovalRefused=true approvalPredatingReceiptRefused=true syntheticS3=true independentCustody=false generationActivated=false');
+  console.log('SIGNED_CHECKPOINT_PERSISTENCE actualPg18=true actualEd25519=true lostAckAfterCommit=true exactIdempotentReadback=true independentApprovalRequired=true otherApprovedValueRefused=true wrongOperatorRefused=true expiredWriteRefused=true historicalReadOnlyApproval=true exactRetainedGrantRequired=true actualMissingAndConflictingRowRefused=true commitmentHistoryRefused=true futureApprovalRefused=true approvalPredatingReceiptRefused=true syntheticS3=true independentCustody=false generationActivated=false');
 }

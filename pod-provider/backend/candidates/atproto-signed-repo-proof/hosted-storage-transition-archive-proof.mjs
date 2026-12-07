@@ -6,6 +6,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {provisionDisposableStorageCheckpoint,storageCheckpointProvisionInput} from '../../../independent-authority/storage-transition-checkpoint-provisioning.mjs';
+import {makeDisposableCheckpointCommitment} from './storage-checkpoint-commitment-fixture.mjs';
 import {createDisposableStorageCheckpointAuthority} from '../../../independent-authority/storage-transition-current-authority.mjs';
 import {reconcileStorageTransitionCurrent} from './storage-transition-current-checkpoint.mjs';
 import {pinStorageTransition,verifyStorageTransitionReceipt} from './storage-transition-receipt.mjs';
@@ -138,8 +139,10 @@ export async function proveStorageTransitionArchive(winner,{client,mutator,resto
   // Feed exact independently provisioned fixture bytes into the responder.
   await fs.writeFile(file,storedCheckpoint,{mode:0o600,flag:'wx'});
   console.log('STORAGE_CHECKPOINT_PROVISION actualEd25519=true exactOperatorGrant=true lostAckReconciled=true missingCommitRefused=true conflictingStateRefused=true concurrentExactReadback=true oneSimulatedCreation=true expiredGrantRefused=true substitutedAuthorityGrantRefused=true syntheticCAS=true independentCustody=false generationActivated=false');
+  const commitment=await makeDisposableCheckpointCommitment({readCheckpoint:async()=>fs.readFile(file),
+    checkpointBytes,subject:{providerOrigin,storageServiceId},options:provision});
   let signingFault='',signCalls=0;
-  const configuration={providerOrigin,storageServiceId,authorityPublicKey:authority.publicKey,
+  const configuration={...commitment.config,providerOrigin,storageServiceId,authorityPublicKey:authority.publicKey,
     authorityKeySha256:keyPin(authority.publicKey),witnessPublicKey:witness.publicKey,
     operatorPublicKey:operator.publicKey,grantSignature,notBeforeMs,expiresAtMs,
     provider:options.provider,endpoint:options.endpoint,bucket:options.bucket,reader,commands,fixtureOnly:true,
@@ -148,6 +151,7 @@ export async function proveStorageTransitionArchive(winner,{client,mutator,resto
       signCalls++;
       if(signingFault==='withdraw')await fs.unlink(file);
       if(signingFault==='mode-change')process.env.NODE_ENV='production';
+      if(signingFault==='commitment-withdraw')commitment.setFault('missing');
       return crypto.sign(null,input,signingFault==='wrong-key'?operator.privateKey:authority.privateKey);
     }};
   let responder=createDisposableStorageCheckpointAuthority(configuration);
@@ -162,7 +166,7 @@ export async function proveStorageTransitionArchive(winner,{client,mutator,resto
     lastReply=await responder.respond(challenge);
     return lastReply;
   };
-  const current={client,archive:options,authorityPublicKey:authority.publicKey,authorityKeySha256:keyPin(authority.publicKey),requestCheckpoint};
+  const current={client,archive:options,authorityPublicKey:authority.publicKey,authorityKeySha256:keyPin(authority.publicKey),commitmentSha256:commitment.config.commitmentSha256,requestCheckpoint};
   const mode=process.env.NODE_ENV;
   try{
     process.env.NODE_ENV='production';
@@ -178,11 +182,11 @@ export async function proveStorageTransitionArchive(winner,{client,mutator,resto
   await assert.rejects(reconcileStorageTransitionCurrent({...current,requestCheckpoint:async()=>old}),{code:'STORAGE_TRANSITION_CURRENT_REFUSED'});
   await assert.rejects(reconcileStorageTransitionCurrent({...current,authorityPublicKey:witness.publicKey,
     authorityKeySha256:keyPin(witness.publicKey)}),{code:'STORAGE_TRANSITION_CURRENT_REFUSED'});
-  for(const [index,value] of [[2,'2'],[3,'active'],[8,crypto.randomUUID()],[15,'other-version'],[18,'other-bucket'],[20,1]]){
+  for(const [index,value] of [[2,'2'],[3,'active'],[8,crypto.randomUUID()],[15,'other-version'],[18,'other-bucket'],[20,1],[21,'f'.repeat(64)],[0,1]]){
     await assert.rejects(reconcileStorageTransitionCurrent({...current,requestCheckpoint:async(challenge,signal)=>{
       const reply=await requestCheckpoint(challenge,signal),r=JSON.parse(reply.body);
       r[index]=value;const body=Buffer.from(JSON.stringify(r));
-      return {body,signature:crypto.sign(null,Buffer.concat([Buffer.from('paper:storage-transition-current-checkpoint:v1\0'),body]),authority.privateKey)};
+      return {body,signature:crypto.sign(null,Buffer.concat([Buffer.from('paper:storage-transition-current-checkpoint:v2\0'),body]),authority.privateKey)};
     }}),{code:'STORAGE_TRANSITION_CURRENT_REFUSED'});
   }
   const ledger='paper_account_reservation_proof.storage_generation_transition_reservations';
@@ -212,9 +216,13 @@ export async function proveStorageTransitionArchive(winner,{client,mutator,resto
   // never seeds itself from SQL or from a challenge.
   responder=createDisposableStorageCheckpointAuthority(configuration);
   assert.equal((await reconcileStorageTransitionCurrent(current)).localReservationMatched,true);
-  const probe=Object.freeze({kind:'paper.storage.transition-current.challenge.v1',
+  const probe=Object.freeze({kind:'paper.storage.transition-current.challenge.v2',
     providerOrigin,storageServiceId,nonce:crypto.randomBytes(32).toString('base64url')});
   const before=signCalls;
+  for(const f of ['missing','fork','deleted','rewound','governance','tampered']){
+    commitment.setFault(f);await assert.rejects(responder.respond(probe),{code:'STORAGE_CHECKPOINT_AUTHORITY_REFUSED'});
+  }
+  commitment.setFault('');assert.equal(signCalls,before);
   const wrongApproval=createDisposableStorageCheckpointAuthority({...configuration,grantSignature:Buffer.alloc(64)});
   await assert.rejects(wrongApproval.respond(probe),{code:'STORAGE_CHECKPOINT_AUTHORITY_REFUSED'});
   assert.throws(()=>createDisposableStorageCheckpointAuthority({...configuration,grantSignature:undefined}));
@@ -233,6 +241,8 @@ export async function proveStorageTransitionArchive(winner,{client,mutator,resto
   await assert.rejects(responder.respond(probe));
   assert.equal(signCalls,before);
   await fs.writeFile(file,checkpointBytes,{mode:0o600,flag:'wx'});
+  signingFault='commitment-withdraw';
+  await assert.rejects(responder.respond(probe));commitment.setFault('');
   signingFault='wrong-key';
   await assert.rejects(responder.respond(probe));
   signingFault='withdraw';

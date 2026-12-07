@@ -16,7 +16,7 @@ export async function proveSignedCheckpointPersistence({subject,store,reader}){
   const base={...subject,previousGenerationId:crypto.randomUUID(),previousCheckpointSha256:sha(Buffer.from('prior')),
     candidateGenerationId:crypto.randomUUID(),operationId:crypto.randomUUID(),proposalSha256:sha(Buffer.from('proposal')),
     operatorKeySha256:pin(operator.publicKey),witnessKeySha256:pin(witness.publicKey)};
-  const receipt=[1,'paper.storage.transition-reserved.v1',...Object.values(base),now];
+  const receipt=[1,'paper.storage.transition-reserved.v1',...Object.values(base),now-5000];
   const signature=crypto.sign(null,Buffer.concat([Buffer.from('paper:storage-transition-reservation:v1\0'),Buffer.from(JSON.stringify(receipt))]),witness.privateKey);
   const raw=Buffer.from(JSON.stringify({receipt,signature:signature.toString('base64url')}));
   const expected={...base,receiptSha256:sha(raw)};
@@ -49,11 +49,11 @@ export async function proveSignedCheckpointPersistence({subject,store,reader}){
     reader:archiveReader,commands,grantSignature,notBeforeMs,expiresAtMs,fixtureOnly:true};
   const refused={code:'STORAGE_CHECKPOINT_PROVISION_REFUSED'};
   assert.equal(await store.read(subject),null);
-  let attempts=0;
+  let attempts=0,actualCreated=false;
   const wrapped={read:store.read,async createIfAbsent(s,b,signal){
     attempts++;
     const result=await store.createIfAbsent(s,b,signal);
-    assert.equal(result.created,true);
+    actualCreated=result.created===true;
     throw Error('disposable lost acknowledgement after actual committed statement');
   }};
   const provision={...options,checkpointStore:wrapped};
@@ -65,6 +65,7 @@ export async function proveSignedCheckpointPersistence({subject,store,reader}){
   assert.equal(attempts,0);assert.equal(await store.read(subject),null);
   const result=await provisionDisposableStorageCheckpoint(provision);
   assert.equal(result.checkpointMatched,true);assert.equal(result.generationActivated,false);assert.equal(attempts,1);
+  assert.equal(actualCreated,true);
   assert.deepEqual(await store.read(subject),checkpointBytes);
   assert.equal((await provisionDisposableStorageCheckpoint(provision)).attemptedCreate,false);assert.equal(attempts,1);
   const readOnly=createDisposablePostgresCheckpointStore({subject,readClient:reader,fixtureOnly:true});
@@ -79,6 +80,14 @@ export async function proveSignedCheckpointPersistence({subject,store,reader}){
   const wrong=createDisposableStorageCheckpointAuthority({...config,grantSignature:signGrant(otherBytes)});
   await assert.rejects(wrong.respond(challenge()),responseRefused);
   assert.throws(()=>createDisposableStorageCheckpointAuthority({...config,grantSignature:undefined}));
+  const future={notBeforeMs:now+60000,expiresAtMs:now+120000};
+  const futureApproval=createDisposableStorageCheckpointAuthority({...config,...future,
+    grantSignature:signGrant(checkpointBytes,future.notBeforeMs,future.expiresAtMs)});
+  await assert.rejects(futureApproval.respond(challenge()),responseRefused);
+  const predatesReceipt={notBeforeMs:now-10000,expiresAtMs:now-6000};
+  const impossibleApproval=createDisposableStorageCheckpointAuthority({...config,...predatesReceipt,
+    grantSignature:signGrant(checkpointBytes,predatesReceipt.notBeforeMs,predatesReceipt.expiresAtMs)});
+  await assert.rejects(impossibleApproval.respond(challenge()),responseRefused);
   const wrongOperator=crypto.generateKeyPairSync('ed25519');
   const wrongKey=createDisposableStorageCheckpointAuthority({...config,operatorPublicKey:wrongOperator.publicKey});
   await assert.rejects(wrongKey.respond(challenge()),responseRefused);
@@ -95,5 +104,5 @@ export async function proveSignedCheckpointPersistence({subject,store,reader}){
   fault='fork';await assert.rejects(createDisposableStorageCheckpointAuthority(config).respond(challenge()),responseRefused);fault='';
   assert.equal(signCalls,2);
   assert.deepEqual(await readOnly.read(subject),checkpointBytes);
-  console.log('SIGNED_CHECKPOINT_PERSISTENCE actualPg18=true actualEd25519=true lostAckAfterCommit=true exactIdempotentReadback=true independentApprovalRequired=true otherApprovedValueRefused=true wrongOperatorRefused=true expiredWriteRefused=true historicalReadOnlyApproval=true syntheticS3=true independentCustody=false generationActivated=false');
+  console.log('SIGNED_CHECKPOINT_PERSISTENCE actualPg18=true actualEd25519=true lostAckAfterCommit=true exactIdempotentReadback=true independentApprovalRequired=true otherApprovedValueRefused=true wrongOperatorRefused=true expiredWriteRefused=true historicalReadOnlyApproval=true futureApprovalRefused=true approvalPredatingReceiptRefused=true syntheticS3=true independentCustody=false generationActivated=false');
 }

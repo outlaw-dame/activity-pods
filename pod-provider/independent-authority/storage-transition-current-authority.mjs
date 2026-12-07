@@ -61,7 +61,8 @@ export function createDisposableStorageCheckpointAuthority({providerOrigin,stora
     const result=await inspectPortableStorageTransitionReceipt({expected:c.expected,witnessPublicKey,versionId:c.versionId,
       provider,endpoint,bucket,reader,commands,approvedEndpoint});
     if(result.receiptVerified!==true||result.versionId!==c.versionId||result.payloadSha256!==c.expected.receiptSha256||
-      result.evidence.operationId!==c.expected.operationId)fail();
+      result.evidence.operationId!==c.expected.operationId||
+      !Number.isSafeInteger(result.evidence.observedAtMs)||result.evidence.observedAtMs>=expiresAtMs)fail();
   }
   async function respond(challenge){
     try{

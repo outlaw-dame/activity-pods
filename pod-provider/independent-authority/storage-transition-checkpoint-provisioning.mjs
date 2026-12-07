@@ -48,7 +48,7 @@ export async function provisionDisposableStorageCheckpoint({expected,witnessPubl
        !Buffer.isBuffer(grantSignature)||grantSignature.length!==64||
        !Number.isSafeInteger(notBeforeMs)||!Number.isSafeInteger(expiresAtMs)||
        notBeforeMs<=0||expiresAtMs<=notBeforeMs||expiresAtMs-notBeforeMs>300000)fail();
-    const bytes=Buffer.from(JSON.stringify({expected:pinned,versionId,provider,endpoint,bucket}));
+    const bytes=Buffer.from(JSON.stringify({expected:pinned,versionId,provider,endpoint,bucket,authorityKeySha256}));
     if(bytes.length>4096)fail();
     const signature=Buffer.from(grantSignature);
     const input=storageCheckpointProvisionInput({checkpointBytes:bytes,authorityKeySha256,notBeforeMs,expiresAtMs});

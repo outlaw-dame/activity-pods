@@ -83,12 +83,12 @@ export async function proveStorageTransitionArchive(winner,{client,mutator,resto
   const directory=await fs.mkdtemp(path.join(os.tmpdir(),'paper-transition-checkpoint-'));
   const file=path.join(directory,'first-transition.json');
   try{
+  const authorityKeySha256=keyPin(authority.publicKey);
   const checkpointBytes=Buffer.from(JSON.stringify({expected,versionId,provider:options.provider,
-    endpoint:options.endpoint,bucket:options.bucket}));
+    endpoint:options.endpoint,bucket:options.bucket,authorityKeySha256}));
   await fs.writeFile(file,checkpointBytes,{mode:0o600,flag:'wx'});
   // Independent CAS is simulated, not a durability or custody claim.
   const notBeforeMs=Date.now()-1000,expiresAtMs=notBeforeMs+120000;
-  const authorityKeySha256=keyPin(authority.publicKey);
   const grantSignature=crypto.sign(null,storageCheckpointProvisionInput({
     checkpointBytes,authorityKeySha256,notBeforeMs,expiresAtMs}),operator.privateKey);
   let checkpoint=null,createCalls=0,createFault='';
@@ -106,6 +106,12 @@ export async function proveStorageTransitionArchive(winner,{client,mutator,resto
   await assert.rejects(provisionDisposableStorageCheckpoint({...provision,grantSignature:Buffer.alloc(64)}),refused);
   await assert.rejects(provisionDisposableStorageCheckpoint({...provision,operatorPublicKey:witness.publicKey}),refused);
   await assert.rejects(provisionDisposableStorageCheckpoint({...provision,expiresAtMs:expiresAtMs+1}),refused);
+  const expired={notBeforeMs:notBeforeMs-3000,expiresAtMs:notBeforeMs-1000};
+  const expiredSignature=crypto.sign(null,storageCheckpointProvisionInput({checkpointBytes,authorityKeySha256,...expired}),operator.privateKey);
+  await assert.rejects(provisionDisposableStorageCheckpoint({...provision,...expired,grantSignature:expiredSignature}),refused);
+  const alternateAuthority=crypto.generateKeyPairSync('ed25519');
+  await assert.rejects(provisionDisposableStorageCheckpoint({...provision,authorityPublicKey:alternateAuthority.publicKey,
+    authorityKeySha256:keyPin(alternateAuthority.publicKey)}),refused);
   fault='fork';
   await assert.rejects(provisionDisposableStorageCheckpoint(provision),refused);
   fault='';
@@ -128,7 +134,7 @@ export async function proveStorageTransitionArchive(winner,{client,mutator,resto
   const concurrent=await Promise.all([provisionDisposableStorageCheckpoint(provision),provisionDisposableStorageCheckpoint(provision)]);
   assert.equal(concurrent.every(v=>v.checkpointMatched&&v.releaseAccepted===false),true);
   assert.deepEqual(checkpoint,checkpointBytes);
-  console.log('STORAGE_CHECKPOINT_PROVISION actualEd25519=true exactOperatorGrant=true lostAckReconciled=true missingCommitRefused=true conflictingStateRefused=true concurrentExactReadback=true syntheticCAS=true independentCustody=false generationActivated=false');
+  console.log('STORAGE_CHECKPOINT_PROVISION actualEd25519=true exactOperatorGrant=true lostAckReconciled=true missingCommitRefused=true conflictingStateRefused=true concurrentExactReadback=true expiredGrantRefused=true substitutedAuthorityGrantRefused=true syntheticCAS=true independentCustody=false generationActivated=false');
   let signingFault='',signCalls=0;
   const configuration={providerOrigin,storageServiceId,authorityPublicKey:authority.publicKey,
     authorityKeySha256:keyPin(authority.publicKey),witnessPublicKey:witness.publicKey,
@@ -205,6 +211,10 @@ export async function proveStorageTransitionArchive(winner,{client,mutator,resto
   const probe=Object.freeze({kind:'paper.storage.transition-current.challenge.v1',
     providerOrigin,storageServiceId,nonce:crypto.randomBytes(32).toString('base64url')});
   const before=signCalls;
+  const substitutedResponder=createDisposableStorageCheckpointAuthority({...configuration,
+    authorityPublicKey:alternateAuthority.publicKey,authorityKeySha256:keyPin(alternateAuthority.publicKey),
+    signBytes:async input=>{signCalls++;return crypto.sign(null,input,alternateAuthority.privateKey);}});
+  await assert.rejects(substitutedResponder.respond(probe),{code:'STORAGE_CHECKPOINT_AUTHORITY_REFUSED'});
   await assert.rejects(responder.respond({...probe,operationId}));
   await assert.rejects(responder.respond({...probe,storageServiceId:crypto.randomUUID()}));
   await fs.unlink(file);
@@ -231,7 +241,7 @@ export async function proveStorageTransitionArchive(winner,{client,mutator,resto
   await assert.rejects(responder.respond(probe));
   fault='';
   assert.equal((await reconcileStorageTransitionCurrent(current)).localReservationMatched,true);
-  console.log('STORAGE_CHECKPOINT_AUTHORITY actualEd25519=true persistentFixtureFile=true authorityRecreated=true missingStateRefused=true callerProposalRefused=true stateWithdrawalDuringSignRefused=true wrongSignerRefused=true fixtureGateWithdrawalRefused=true reconciliationGateWithdrawalRefused=true archiveForkRefused=true independentCustody=false nonrewindableStore=false');
+  console.log('STORAGE_CHECKPOINT_AUTHORITY actualEd25519=true persistentFixtureFile=true authorityRecreated=true missingStateRefused=true callerProposalRefused=true stateWithdrawalDuringSignRefused=true wrongSignerRefused=true fixtureGateWithdrawalRefused=true reconciliationGateWithdrawalRefused=true persistedAuthorityKeySubstitutionRefused=true archiveForkRefused=true independentCustody=false nonrewindableStore=false');
   }finally{await fs.rm(directory,{recursive:true,force:true});}
   console.log('STORAGE_TRANSITION_CURRENT realPg18=true actualEd25519=true freshChallenge=true replayRefused=true restoredMissingRowRefused=true substitutedRowRefused=true concurrentWithdrawalRefused=true distinctAuthority=true syntheticAuthority=true independentHighWater=false generationActivated=false');
   // Existing OAuth path may never interpret this namespace.

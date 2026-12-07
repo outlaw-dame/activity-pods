@@ -34,7 +34,7 @@ export function storageCheckpointProvisionInput({checkpointBytes,authorityKeySha
 
 export async function provisionDisposableStorageCheckpoint({expected,witnessPublicKey,operatorPublicKey,
   authorityPublicKey,authorityKeySha256,versionId,provider,endpoint,bucket,approvedEndpoint=null,
-  reader,commands,checkpointStore,grantSignature,notBeforeMs,expiresAtMs,fixtureOnly=false}={}){
+  reader,commands,checkpointStore,initializationClaim,grantSignature,notBeforeMs,expiresAtMs,fixtureOnly=false}={}){
   try{
     gate(fixtureOnly);
     const pinned=pinStorageTransition(expected,witnessPublicKey).expected;
@@ -45,6 +45,9 @@ export async function provisionDisposableStorageCheckpoint({expected,witnessPubl
        versionId==='null'||typeof checkpointStore?.read!=='function'||
        typeof checkpointStore?.createIfAbsent!=='function'||
        checkpointStore.read===checkpointStore.createIfAbsent||
+       !initializationClaim||initializationClaim===checkpointStore||
+       typeof initializationClaim.read!=='function'||typeof initializationClaim.consumeIfAbsent!=='function'||
+       initializationClaim.read===checkpointStore.read||initializationClaim.consumeIfAbsent===checkpointStore.createIfAbsent||
        !Buffer.isBuffer(grantSignature)||grantSignature.length!==64||
        !Number.isSafeInteger(notBeforeMs)||!Number.isSafeInteger(expiresAtMs)||
        notBeforeMs<=0||expiresAtMs<=notBeforeMs||expiresAtMs-notBeforeMs>300000)fail();
@@ -61,6 +64,15 @@ export async function provisionDisposableStorageCheckpoint({expected,witnessPubl
          !crypto.verify(null,input,operatorPublicKey,signature))fail();
     };
     const subject=Object.freeze({providerOrigin:pinned.providerOrigin,storageServiceId:pinned.storageServiceId});
+    const claimBytes=Buffer.from(JSON.stringify([1,'paper.storage.checkpoint-initialization-consumed.v1',
+      subject.providerOrigin,subject.storageServiceId,sha(bytes),sha(Buffer.concat([input,signature]))]));
+    const readClaim=async()=>{
+      const value=await limited(signal=>initializationClaim.read(subject,signal),1500);
+      admit();
+      if(value===null)return null;
+      if(!Buffer.isBuffer(value)||!claimBytes.equals(value))fail();
+      return true;
+    };
     const read=async()=>{
       const value=await limited(signal=>checkpointStore.read(subject,signal),1500);
       admit();
@@ -78,8 +90,17 @@ export async function provisionDisposableStorageCheckpoint({expected,witnessPubl
     admit();
     await inspect();
     const existing=await read();
+    const consumed=await readClaim();
     let attemptedCreate=false;
     if(existing===null){
+      // An absent database row with a consumed claim is ambiguous loss or
+      // rollback, NOT genesis. Never repair it automatically. A lost claim
+      // ACK is not permission to write, even if its bytes can be read back.
+      if(consumed!==null)fail();
+      admit();
+      const claim=await limited(signal=>initializationClaim.consumeIfAbsent(subject,Buffer.from(claimBytes),signal),1500);
+      admit();
+      if(claim?.created!==true||await readClaim()!==true||await read()!==null)fail();
       admit();
       attemptedCreate=true;
       try{
@@ -88,12 +109,12 @@ export async function provisionDisposableStorageCheckpoint({expected,witnessPubl
         // Lost ACK or conflict is ambiguous. Do not retry or overwrite.
         // Only exact independent readback can reconcile the outcome.
       }
-    }
-    if(await read()!==true)fail();
+    }else if(consumed!==true)fail();
+    if(await read()!==true||await readClaim()!==true)fail();
     await inspect();
-    if(await read()!==true)fail();
+    if(await readClaim()!==true||await read()!==true)fail();
     admit();
-    return Object.freeze({checkpointMatched:true,attemptedCreate,checkpointSha256:sha(bytes),
+    return Object.freeze({checkpointMatched:true,attemptedCreate,checkpointSha256:sha(bytes),initializationClaimMatched:true,
       independentCustodyVerified:false,nonrewindableStoreVerified:false,
       writerFenceEnforced:false,generationActivated:false,canonicalCompletionAuthorized:false,releaseAccepted:false});
   }catch{fail();}

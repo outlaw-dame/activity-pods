@@ -6,6 +6,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {provisionDisposableStorageCheckpoint,storageCheckpointProvisionInput} from '../../../independent-authority/storage-transition-checkpoint-provisioning.mjs';
+import {makeDisposableInitializationClaim} from './storage-checkpoint-initialization-fixture.mjs';
 import {makeDisposableCheckpointCommitment} from './storage-checkpoint-commitment-fixture.mjs';
 import {createDisposableStorageCheckpointAuthority} from '../../../independent-authority/storage-transition-current-authority.mjs';
 import {reconcileStorageTransitionCurrent} from './storage-transition-current-checkpoint.mjs';
@@ -100,7 +101,8 @@ export async function proveStorageTransitionArchive(winner,{client,mutator,resto
       if(storedCheckpoint===null){storedCheckpoint=Buffer.from(bytes);createdCount++;}
       if(createFault==='lost-ack')throw Error('lost after commit');
     }};
-  const provision={...options,operatorPublicKey:operator.publicKey,authorityPublicKey:authority.publicKey,
+  const initialization=makeDisposableInitializationClaim({providerOrigin,storageServiceId});
+  const provision={...options,initializationClaim:initialization.claim,operatorPublicKey:operator.publicKey,authorityPublicKey:authority.publicKey,
     authorityKeySha256,checkpointStore,grantSignature,notBeforeMs,expiresAtMs,fixtureOnly:true};
   const refused={code:'STORAGE_CHECKPOINT_PROVISION_REFUSED'};
   await assert.rejects(provisionDisposableStorageCheckpoint({...provision,grantSignature:Buffer.alloc(64)}),refused);
@@ -116,9 +118,18 @@ export async function proveStorageTransitionArchive(winner,{client,mutator,resto
   await assert.rejects(provisionDisposableStorageCheckpoint(provision),refused);
   fault='';
   assert.equal(createCalls,0);
+  const abandoned=makeDisposableInitializationClaim({providerOrigin,storageServiceId});
+  const abandonedProvision={...provision,initializationClaim:abandoned.claim};
   createFault='missing';
-  await assert.rejects(provisionDisposableStorageCheckpoint(provision),refused);
+  await assert.rejects(provisionDisposableStorageCheckpoint(abandonedProvision),refused);
   assert.equal(createCalls,1);
+  await assert.rejects(provisionDisposableStorageCheckpoint(abandonedProvision),refused);
+  assert.equal(createCalls,1);
+  assert.equal(abandoned.count(),1);
+  const lostClaim=makeDisposableInitializationClaim({providerOrigin,storageServiceId},{loseAck:true});
+  await assert.rejects(provisionDisposableStorageCheckpoint({...provision,initializationClaim:lostClaim.claim}),refused);
+  await assert.rejects(provisionDisposableStorageCheckpoint({...provision,initializationClaim:lostClaim.claim}),refused);
+  assert.equal(lostClaim.count(),1);assert.equal(createCalls,1);
   createFault='lost-ack';
   const provisioned=await provisionDisposableStorageCheckpoint(provision);
   assert.equal(provisioned.checkpointMatched,true);
@@ -131,14 +142,19 @@ export async function proveStorageTransitionArchive(winner,{client,mutator,resto
   await assert.rejects(provisionDisposableStorageCheckpoint(provision),refused);
   assert.equal(createCalls,2);
   storedCheckpoint=null;createFault='';
+  await assert.rejects(provisionDisposableStorageCheckpoint(provision),refused);
+  assert.equal(createCalls,2);assert.equal(initialization.count(),1);
+  // Separate isolated genesis fixture, not a recovery of the consumed claim.
+  const fresh=makeDisposableInitializationClaim({providerOrigin,storageServiceId});
+  const freshProvision={...provision,initializationClaim:fresh.claim};
   const previousCreatedCount=createdCount;
-  const concurrent=await Promise.all([provisionDisposableStorageCheckpoint(provision),provisionDisposableStorageCheckpoint(provision)]);
-  assert.equal(concurrent.every(v=>v.checkpointMatched&&v.releaseAccepted===false),true);
+  const concurrent=await Promise.allSettled([provisionDisposableStorageCheckpoint(freshProvision),provisionDisposableStorageCheckpoint(freshProvision)]);
+  assert.ok(concurrent.some(v=>v.status==='fulfilled'&&v.value.checkpointMatched&&v.value.releaseAccepted===false));
   assert.deepEqual(storedCheckpoint,checkpointBytes);
-  assert.equal(createdCount,previousCreatedCount+1);
+  assert.equal(createdCount,previousCreatedCount+1);assert.equal(fresh.count(),1);
   // Feed exact independently provisioned fixture bytes into the responder.
   await fs.writeFile(file,storedCheckpoint,{mode:0o600,flag:'wx'});
-  console.log('STORAGE_CHECKPOINT_PROVISION actualEd25519=true exactOperatorGrant=true lostAckReconciled=true missingCommitRefused=true conflictingStateRefused=true concurrentExactReadback=true oneSimulatedCreation=true expiredGrantRefused=true substitutedAuthorityGrantRefused=true syntheticCAS=true independentCustody=false generationActivated=false');
+  console.log('STORAGE_CHECKPOINT_PROVISION actualEd25519=true exactOperatorGrant=true lostAckReconciled=true missingCommitRefused=true conflictingStateRefused=true concurrentClaimOneWinner=true abandonedClaimRefused=true lostClaimAckRefused=true consumedClaimReseedRefused=true oneSimulatedCreation=true expiredGrantRefused=true substitutedAuthorityGrantRefused=true syntheticCAS=true independentCustody=false generationActivated=false');
   const commitment=await makeDisposableCheckpointCommitment({readCheckpoint:async()=>fs.readFile(file),
     checkpointBytes,subject:{providerOrigin,storageServiceId},options:provision});
   let signingFault='',signCalls=0;
@@ -244,6 +260,12 @@ export async function proveStorageTransitionArchive(winner,{client,mutator,resto
   await assert.rejects(responder.respond(probe));
   assert.equal(signCalls,before);
   await fs.writeFile(file,checkpointBytes,{mode:0o600,flag:'wx'});
+  const originalClock=Date.now,clockStart=originalClock();let clockReads=0;
+  try{
+    Date.now=()=>++clockReads===1?clockStart:clockStart+12001;
+    await assert.rejects(responder.respond(probe));
+  }finally{Date.now=originalClock;}
+  assert.equal(signCalls,before);
   signingFault='commitment-withdraw';
   await assert.rejects(responder.respond(probe));commitment.setFault('');
   signingFault='wrong-key';

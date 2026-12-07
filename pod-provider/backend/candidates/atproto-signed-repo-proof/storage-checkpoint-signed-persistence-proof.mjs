@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import {Buffer} from 'node:buffer';
 import {provisionDisposableStorageCheckpoint,storageCheckpointProvisionInput} from '../../../independent-authority/storage-transition-checkpoint-provisioning.mjs';
+import {makeDisposableInitializationClaim} from './storage-checkpoint-initialization-fixture.mjs';
 import {makeDisposableCheckpointCommitment} from './storage-checkpoint-commitment-fixture.mjs';
 import {createDisposableStorageCheckpointAuthority} from '../../../independent-authority/storage-transition-current-authority.mjs';
 import {pinStorageTransition,STORAGE_TRANSITION_CURRENT_DOMAIN} from './storage-transition-receipt.mjs';
@@ -56,7 +57,8 @@ export async function proveSignedCheckpointPersistence({subject,store,readOnly,m
     actualCreated=result.created===true;
     throw Error('disposable lost acknowledgement after actual committed statement');
   }};
-  const provision={...options,checkpointStore:wrapped};
+  const initialization=makeDisposableInitializationClaim(subject);
+  const provision={...options,checkpointStore:wrapped,initializationClaim:initialization.claim};
   await assert.rejects(provisionDisposableStorageCheckpoint({...provision,grantSignature:Buffer.alloc(64)}),refused);
   const old={notBeforeMs:now-3000,expiresAtMs:now-1000};
   const historicalSignature=signGrant(checkpointBytes,old.notBeforeMs,old.expiresAtMs);
@@ -114,6 +116,8 @@ export async function proveSignedCheckpointPersistence({subject,store,readOnly,m
   const beforeRollback=signCalls;
   try{
     await mutateFixture(null);
+    await assert.rejects(provisionDisposableStorageCheckpoint(provision),refused);
+    assert.equal(attempts,1);assert.equal(await store.read(subject),null);
     await assert.rejects(createDisposableStorageCheckpointAuthority(config).respond(challenge()),responseRefused);
     await mutateFixture(otherBytes);
     await assert.rejects(createDisposableStorageCheckpointAuthority(config).respond(challenge()),responseRefused);
@@ -126,5 +130,5 @@ export async function proveSignedCheckpointPersistence({subject,store,readOnly,m
   fault='fork';await assert.rejects(createDisposableStorageCheckpointAuthority(config).respond(challenge()),responseRefused);fault='';
   assert.equal(signCalls,2);
   assert.deepEqual(await readOnly.read(subject),checkpointBytes);
-  console.log('SIGNED_CHECKPOINT_PERSISTENCE actualPg18=true actualEd25519=true lostAckAfterCommit=true exactIdempotentReadback=true independentApprovalRequired=true otherApprovedValueRefused=true wrongOperatorRefused=true expiredWriteRefused=true historicalReadOnlyApproval=true exactRetainedGrantRequired=true actualMissingAndConflictingRowRefused=true commitmentHistoryRefused=true commitmentPredatingReceiptRefused=true distinctCommitmentKeyRequired=true futureApprovalRefused=true approvalPredatingReceiptRefused=true syntheticS3=true independentCustody=false generationActivated=false');
+  console.log('SIGNED_CHECKPOINT_PERSISTENCE actualPg18=true actualEd25519=true lostAckAfterCommit=true exactIdempotentReadback=true independentApprovalRequired=true otherApprovedValueRefused=true wrongOperatorRefused=true expiredWriteRefused=true historicalReadOnlyApproval=true exactRetainedGrantRequired=true actualMissingAndConflictingRowRefused=true consumedClaimReseedRefused=true commitmentHistoryRefused=true commitmentPredatingReceiptRefused=true distinctCommitmentKeyRequired=true futureApprovalRefused=true approvalPredatingReceiptRefused=true syntheticS3=true independentCustody=false generationActivated=false');
 }

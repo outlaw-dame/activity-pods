@@ -252,8 +252,30 @@ export async function proveSignedCheckpointPersistence({subject,store,readOnly,m
   try{await assert.rejects(removingManifest.respond(challenge()),responseRefused);assert.equal(withdrawals,2);}
   finally{if(!fs.existsSync(manifestFile))fs.writeFileSync(manifestFile,manifest,{mode:0o600,flag:'wx'});}
   await respond(config);assert.equal(signCalls,3);
+  // A competing request cannot enter the shared private database session
+  // while an admitted challenge is waiting at the signing boundary.
+  let entered,release,overlapReads=0,overlapSigns=0;
+  const signingEntered=new Promise(resolve=>{entered=resolve;});
+  const signingRelease=new Promise(resolve=>{release=resolve;});
+  const single=createDisposableStorageCheckpointAuthority({...config,readCheckpoint:async(s,signal)=>{
+    overlapReads++;return readOnly.read(s,signal);
+  },signBytes:async input=>{overlapSigns++;entered();await signingRelease;return crypto.sign(null,input,authority.privateKey);}});
+  const first=single.respond(challenge());
+  try{
+    await Promise.race([signingEntered,first.then(()=>assert.fail('first response escaped held signer'))]);
+    const before=overlapReads;
+    await assert.rejects(single.respond(challenge()),responseRefused);
+    assert.equal(overlapReads,before);assert.equal(overlapSigns,1);
+  }finally{release();}
+  assert.equal((await first).releaseAccepted,false);
+  assert.equal((await single.respond(challenge())).releaseAccepted,false);
+  assert.equal(overlapSigns,2);
+  const alreadyCancelled=new globalThis.AbortController();alreadyCancelled.abort();
+  const beforeCancelled=overlapReads;
+  await assert.rejects(single.respond(challenge(),alreadyCancelled.signal),responseRefused);
+  assert.equal(overlapReads,beforeCancelled);
   assert.deepEqual(await readOnly.read(subject),checkpointBytes);
-  console.log('SIGNED_CHECKPOINT_PERSISTENCE actualPg18=true actualEd25519=true lostAckAfterCommit=true exactIdempotentReadback=true independentApprovalRequired=true otherApprovedValueRefused=true wrongOperatorRefused=true expiredWriteRefused=true historicalReadOnlyApproval=true exactRetainedGrantRequired=true currentV3RecoveryRequired=true claimWithdrawalDuringSignRefused=true manifestWithdrawalDuringSignRefused=true actualMissingAndConflictingRowRefused=true consumedClaimReseedRefused=true commitmentHistoryRefused=true commitmentPredatingReceiptRefused=true distinctCommitmentKeyRequired=true futureApprovalRefused=true approvalPredatingReceiptRefused=true syntheticS3=true independentCustody=false generationActivated=false');
+  console.log('SIGNED_CHECKPOINT_PERSISTENCE actualPg18=true actualEd25519=true lostAckAfterCommit=true exactIdempotentReadback=true independentApprovalRequired=true otherApprovedValueRefused=true wrongOperatorRefused=true expiredWriteRefused=true historicalReadOnlyApproval=true exactRetainedGrantRequired=true currentV3RecoveryRequired=true claimWithdrawalDuringSignRefused=true manifestWithdrawalDuringSignRefused=true concurrentChallengeRefusedBeforeRead=true healthyAfterOverlap=true cancelledBeforeRead=true actualMissingAndConflictingRowRefused=true consumedClaimReseedRefused=true commitmentHistoryRefused=true commitmentPredatingReceiptRefused=true distinctCommitmentKeyRequired=true futureApprovalRefused=true approvalPredatingReceiptRefused=true syntheticS3=true independentCustody=false generationActivated=false');
   }finally{fs.rmSync(recoveryDir,{recursive:true,force:true});}
   }finally{publicationTransport.cleanup();}
   }finally{initTransport.cleanup();}

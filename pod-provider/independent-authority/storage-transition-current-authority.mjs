@@ -62,8 +62,15 @@ export function createDisposableStorageCheckpointAuthority({providerOrigin,stora
     publicationSignature:copy(recoveryManifest.publicationSignature),initialization:claim(recoveryManifest.initialization),publication:claim(recoveryManifest.publication)});
   const recoveryManifestSha256=recoveryConfig.manifestSha256;
   const subject=Object.freeze({providerOrigin,storageServiceId});
+  let inFlight=false;
   async function read(signal){
-    const raw=await limited(local=>readCheckpoint(subject,globalThis.AbortSignal.any([local,signal])),1500);
+    if(signal.aborted)fail();
+    const raw=await limited(local=>{
+      const combined=globalThis.AbortSignal.any([local,signal]);
+      if(combined.aborted)fail();
+      return readCheckpoint(subject,combined);
+    },1500);
+    if(signal.aborted)fail();
     if(!Buffer.isBuffer(raw)||raw.length<32||raw.length>4096)fail();
     const bytes=Buffer.from(raw),record=JSON.parse(bytes.toString('utf8'));
     if(!Buffer.from(JSON.stringify(record)).equals(bytes)||Object.keys(record).join(',')!=='expected,versionId,provider,endpoint,bucket,authorityKeySha256'||
@@ -100,6 +107,7 @@ export function createDisposableStorageCheckpointAuthority({providerOrigin,stora
        !Number.isSafeInteger(verified.commitmentObservedAtMs)||verified.commitmentObservedAtMs<receiptAt)fail();
   }
   async function respond(challenge,signal){
+    let ownsSlot=false;
     try{
       gate();
       if(!challenge||Object.getPrototypeOf(challenge)!==Object.prototype||
@@ -121,6 +129,10 @@ export function createDisposableStorageCheckpointAuthority({providerOrigin,stora
         if(boundedSignal.aborted||now<started||now-started>=5000||process.hrtime.bigint()-elapsed>=5000000000n)fail();
       };
       admit();
+      // One private session, one active challenge. A competing request
+      // must not queue unbounded work or disturb the admitted request.
+      if(inFlight)fail();
+      inFlight=true;ownsSlot=true;
       const c=await read(boundedSignal);
       const recovery=createDisposablePinnedCheckpointRecovery({...recoveryConfig,subject,checkpointBytes:c.bytes,
         witnessPublicKey,operatorPublicKey,grantSignature:approval,notBeforeMs,expiresAtMs,
@@ -143,6 +155,7 @@ export function createDisposableStorageCheckpointAuthority({providerOrigin,stora
       admit();
       return Object.freeze({body,signature,releaseAccepted:false});
     }catch{fail();}
+    finally{if(ownsSlot)inFlight=false;}
   }
   return Object.freeze({respond,releaseAccepted:false});
 }

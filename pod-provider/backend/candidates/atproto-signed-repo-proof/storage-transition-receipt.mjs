@@ -50,3 +50,12 @@ export function verifyStorageTransitionReceipt({raw,expected,witnessPublicKey,no
       writerFenceEnforced:false,generationActivated:false,canonicalCompletionAuthorized:false});
   }catch{deny();}
 }
+
+/** Shared canonical first-transition challenge response. Scope is validated
+ * by pinStorageTransition before use. Not an authorization or a signer. */
+export const STORAGE_TRANSITION_CURRENT_DOMAIN='paper:storage-transition-current-checkpoint:v1\0';
+export function storageTransitionCurrentBody({expected,key,versionId,provider,endpoint,bucket,nonce,issuedAtMs}){
+  return Buffer.from(JSON.stringify([1,'paper.storage.transition-current.v1','1','reserved',
+    ...fields.map(k=>expected[k]),expected.operatorKeySha256,expected.witnessKeySha256,expected.receiptSha256,
+    key,versionId,provider,endpoint,bucket,nonce,issuedAtMs]));
+}

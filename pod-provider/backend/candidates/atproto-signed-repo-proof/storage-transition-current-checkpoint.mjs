@@ -1,8 +1,8 @@
 /** Operator-only candidate; no writer admission, mutation or local fallback. */
 import crypto from 'node:crypto';
-import {pinStorageTransition} from './storage-transition-receipt.mjs';
+import {pinStorageTransition,storageTransitionCurrentBody,STORAGE_TRANSITION_CURRENT_DOMAIN} from './storage-transition-receipt.mjs';
 import {inspectPortableStorageTransitionReceipt} from '../oauth-portable-s3-custody-readonly.mjs';
-const DOMAIN=Buffer.from('paper:storage-transition-current-checkpoint:v1\0');
+const DOMAIN=Buffer.from(STORAGE_TRANSITION_CURRENT_DOMAIN);
 const sha=b=>crypto.createHash('sha256').update(b).digest('hex');
 function deny(){throw Object.assign(Error('Storage transition current checkpoint refused'),{code:'STORAGE_TRANSITION_CURRENT_REFUSED'});}
 const keyPin=k=>{
@@ -65,13 +65,14 @@ export async function reconcileStorageTransitionCurrent({client,archive,authorit
     const body=Buffer.from(reply.body),signature=Buffer.from(reply.signature);
     const r=JSON.parse(body.toString('utf8'));
     if(!Buffer.from(JSON.stringify(r)).equals(body)||!Array.isArray(r)||r.length!==21)deny();
-    const issued=r[20],canonical=[1,'paper.storage.transition-current.v1','1','reserved',
-      ...exact,p.operatorKeySha256,p.witnessKeySha256,p.receiptSha256,key,version,...archiveIdentity,nonce,issued];
+    const issued=r[20],canonical=storageTransitionCurrentBody({expected:p,key,versionId:version,
+      provider:archiveIdentity[0],endpoint:archiveIdentity[1],bucket:archiveIdentity[2],nonce,issuedAtMs:issued});
     if(!Number.isSafeInteger(issued)||issued<started||issued>Date.now()||
-       JSON.stringify(r)!==JSON.stringify(canonical)||
+       !body.equals(canonical)||
        !crypto.verify(null,Buffer.concat([DOMAIN,body]),authorityPublicKey,signature))deny();
     await read();
     const now=Date.now();
+    if(process.env.NODE_ENV!=='test'||process.env.PAPER_HOSTED_RESERVATION_TLS_FIXTURE!=='confirmed')deny();
     if(now<issued||now-started>15000||process.hrtime.bigint()-elapsed>15000000000n)deny();
     return Object.freeze({outcome:'current_transition_checkpoint_matched',operationId:p.operationId,
       receiptSha256:p.receiptSha256,versionId:version,challengeResponseVerified:true,

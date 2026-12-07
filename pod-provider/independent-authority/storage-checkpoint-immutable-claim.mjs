@@ -4,6 +4,7 @@
  */
 import crypto from 'node:crypto';
 import {Buffer} from 'node:buffer';
+import {createDisposableCheckpointAttemptJournal} from './storage-checkpoint-attempt-journal.mjs';
 import {pinCheckpointClaimSubject,pinStorageCheckpointClaim} from '../backend/candidates/atproto-signed-repo-proof/storage-checkpoint-claim-codec.mjs';
 import {inspectPortableS3ObjectLock,inspectPortableStorageCheckpointClaim,validatePortableS3Endpoint} from '../backend/candidates/oauth-portable-s3-custody-readonly.mjs';
 const fail=()=>{throw Object.assign(Error('Immutable checkpoint claim refused'),{code:'STORAGE_CHECKPOINT_IMMUTABLE_CLAIM_REFUSED'});};
@@ -39,7 +40,7 @@ async function bounded(action,signal,ms){
 }
 export function createDisposableImmutableCheckpointClaim({subject,kind,expectedBytes,operatorPublicKey,operatorKeySha256,
   authorizationSignature,notBeforeMs,expiresAtMs,provider,endpoint,approvedEndpoint=null,bucket,
-  reader,writer=null,commands,retainedVersionId=null,recoverySignature=null,fixtureOnly=false}={}){
+  reader,writer=null,commands,retainedVersionId=null,recoverySignature=null,attemptJournal=null,fixtureOnly=false}={}){
   gate(fixtureOnly);
   const bytes=Buffer.isBuffer(expectedBytes)?Buffer.from(expectedBytes):null;
   const p=pinStorageCheckpointClaim({subject,kind,bytes});
@@ -49,7 +50,7 @@ export function createDisposableImmutableCheckpointClaim({subject,kind,expectedB
      expiresAtMs<=notBeforeMs||expiresAtMs-notBeforeMs>300000||
      typeof bucket!=='string'||!/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/u.test(bucket)||
      typeof reader?.send!=='function'||(writer!==null&&(writer===reader||typeof writer.send!=='function'||retainedVersionId!==null))||
-     (writer===null?(!validVersion(retainedVersionId)||!Buffer.isBuffer(recoverySignature)||recoverySignature.length!==64):recoverySignature!==null)||
+     (writer===null?(!validVersion(retainedVersionId)||!Buffer.isBuffer(recoverySignature)||recoverySignature.length!==64||attemptJournal!==null):recoverySignature!==null||!attemptJournal)||
      ['GetBucketVersioningCommand','GetObjectLockConfigurationCommand','ListObjectVersionsCommand','HeadObjectCommand',
        'GetObjectRetentionCommand','GetObjectCommand',...(writer===null?[]:['PutObjectCommand'])].some(n=>typeof commands?.[n]!=='function'))fail();
   const signature=Buffer.from(authorizationSignature);
@@ -58,6 +59,9 @@ export function createDisposableImmutableCheckpointClaim({subject,kind,expectedB
   if(!crypto.verify(null,input,operatorPublicKey,signature))fail();
   if(writer===null&&!crypto.verify(null,storageCheckpointClaimRecoveryInput({authorizationInput:input,
     authorizationSignature:signature,retainedVersionId}),operatorPublicKey,Buffer.from(recoverySignature)))fail();
+  const journal=writer===null?null:createDisposableCheckpointAttemptJournal({key:p.key,
+    authorizationSha256:sha(Buffer.concat([input,signature])),operatorPublicKey,
+    directory:attemptJournal.directory,device:attemptJournal.device,inode:attemptJournal.inode,signature:attemptJournal.signature});
   const base=Object.freeze({provider,endpoint,approvedEndpoint,bucket,reader,commands});
   let observedVersion=retainedVersionId,attempted=false,writeBlocked=false;
   function admit(s,signal,writing=false){
@@ -119,6 +123,10 @@ export function createDisposableImmutableCheckpointClaim({subject,kind,expectedB
       if(await inspect(s,signal)!==null)return Object.freeze({created:false});
       await one(writer,signal);admit(s,signal,true);
       if(writeBlocked||observedVersion!==null)fail();
+      // Durable one-shot admission happens before the S3 transport. Any
+      // failure or ambiguous fsync leaves the slot unusable, never reset.
+      if(journal.consume()!==true)fail();
+      admit(s,signal,true);
       const ack=await bounded(abortSignal=>{
         admit(s,abortSignal,true);
         if(writeBlocked||observedVersion!==null)fail();

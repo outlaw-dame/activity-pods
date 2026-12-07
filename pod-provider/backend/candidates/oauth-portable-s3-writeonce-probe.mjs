@@ -34,6 +34,29 @@ function deny(code){
   error.code=code;
   throw error;
 }
+// Bound even an adapter which ignores abort; late results cannot authorize.
+async function bounded(action,ms=7000){
+  const signal=globalThis.AbortSignal.timeout(ms);
+  let abort;
+  try{
+    const deadline=new Promise((_,reject)=>{
+      abort=()=>reject(Error('qualification deadline'));
+      signal.addEventListener('abort',abort,{once:true});
+    });
+    const result=await Promise.race([deadline,Promise.resolve().then(()=>{
+      if(signal.aborted)deny('PORTABLE_WORM_WRITE_AMBIGUOUS');
+      return action(signal);
+    })]);
+    if(signal.aborted)deny('PORTABLE_WORM_WRITE_AMBIGUOUS');
+    return result;
+  }finally{if(abort)signal.removeEventListener('abort',abort);}
+}
+async function assertSingleAttempt(client){
+  try{
+    if(typeof client?.config?.maxAttempts!=='function'||await bounded(()=>client.config.maxAttempts(),1000)!==1)
+      deny('PORTABLE_WORM_WRITE_RETRY_UNSAFE');
+  }catch{deny('PORTABLE_WORM_WRITE_RETRY_UNSAFE');}
+}
 function denyResponse(e){
   return (e?.name==='PreconditionFailed'&&e?.$metadata?.httpStatusCode===412)||
     (e?.name==='ConditionalRequestConflict'&&e?.$metadata?.httpStatusCode===409);
@@ -73,6 +96,7 @@ export async function probeDisposableS3ConditionalCreate({
      typeof clock!=='function')
     deny('PORTABLE_WORM_WRITE_CONFIGURATION_UNSAFE');
   validatePortableS3Endpoint(provider,endpoint,approvedEndpoint);
+  await Promise.all([assertSingleAttempt(reader),assertSingleAttempt(writer)]);
   // No mutating commands are issued before independent restricted reader
   // positively verifies bucket versioning, COMPLIANCE and required duration.
   const config={
@@ -90,14 +114,26 @@ export async function probeDisposableS3ConditionalCreate({
   if(first.equals(second))deny('PORTABLE_WORM_WRITE_CONFIGURATION_UNSAFE');
   assertReceipt(key,first);
   assertReceipt(key,second);
+  // Prove the random key really is new before any irreversible operation.
+  // Do not silently select another key when a listing is ambiguous.
+  let history;
+  try{history=await bounded(signal=>reader.send(new commands.ListObjectVersionsCommand({
+    Bucket:bucket,Prefix:key,MaxKeys:10}),{abortSignal:signal}));}
+  catch{deny('PORTABLE_WORM_WRITE_INITIAL_HISTORY_UNSAFE');}
+  if(history?.IsTruncated!==false||!Array.isArray(history.Versions)||history.Versions.length!==0||
+     !Array.isArray(history.DeleteMarkers??[])||(history.DeleteMarkers??[]).length!==0||
+     !Array.isArray(history.CommonPrefixes??[])||(history.CommonPrefixes??[]).length!==0)
+    deny('PORTABLE_WORM_WRITE_INITIAL_HISTORY_UNSAFE');
+  await Promise.all([assertSingleAttempt(reader),assertSingleAttempt(writer)]);
+  if(process.env.PAPER_PORTABLE_WORM_WRITE_DISPOSABLE!=='confirmed')deny('PORTABLE_WORM_WRITE_CONFIGURATION_UNSAFE');
   async function attempt(bytes){
     try{
-      const result=await writer.send(new commands.PutObjectCommand({
+      const result=await bounded(signal=>writer.send(new commands.PutObjectCommand({
         Bucket:bucket,Key:key,Body:bytes,IfNoneMatch:'*',
         ContentType:'application/octet-stream',
         ContentMD5:crypto.createHash('md5').update(bytes).digest('base64'),
         ChecksumSHA256:crypto.createHash('sha256').update(bytes).digest('base64')
-      }),{abortSignal:AbortSignal.timeout(7000)});
+      }),{abortSignal:signal}));
       if(![200,201].includes(result?.$metadata?.httpStatusCode)||
          !validVersion(result?.VersionId))
         deny('PORTABLE_WORM_WRITE_ACK_UNVERIFIED');

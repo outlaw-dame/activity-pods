@@ -587,3 +587,7 @@ independent administration or real S3 COMPLIANCE custody. Until a
 real provider and external operator have completed this protocol
 and the monotonic signing authority, the production fuse stays
 CLOSED.**
+
+### Qualification probe hardening
+
+The conditional-create probe now verifies both SDK clients' `maxAttempts=1` before preflight and again immediately before mutation, requires a complete empty version listing at the randomly derived key, and rechecks operator admission before issuing either write. Unexpected, truncated or nonempty history refuses without picking another key. A bounded deadline races even an adapter that ignores cancellation; late ACKs cannot grant acceptance. The two-write limit is unchanged. This is a local transport boundary, not actual provider qualification; a timed-out request may still have committed and must not be repeated automatically. The operator must independently retain the exact resulting observation and conduct hostile retention/custody tests. No live credentials or writes are used in CI.

@@ -2,13 +2,12 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import {Buffer} from 'node:buffer';
-import {createDisposablePostgresCheckpointStore} from '../../../independent-authority/storage-checkpoint-postgres-store.mjs';
 import {provisionDisposableStorageCheckpoint,storageCheckpointProvisionInput} from '../../../independent-authority/storage-transition-checkpoint-provisioning.mjs';
 import {createDisposableStorageCheckpointAuthority} from '../../../independent-authority/storage-transition-current-authority.mjs';
 import {pinStorageTransition,STORAGE_TRANSITION_CURRENT_DOMAIN} from './storage-transition-receipt.mjs';
 const sha=b=>crypto.createHash('sha256').update(b).digest('hex');
 const pin=k=>sha(k.export({type:'spki',format:'der'}));
-export async function proveSignedCheckpointPersistence({subject,store,reader}){
+export async function proveSignedCheckpointPersistence({subject,store,readOnly}){
   const witness=crypto.generateKeyPairSync('ed25519'),operator=crypto.generateKeyPairSync('ed25519');
   const authority=crypto.generateKeyPairSync('ed25519');
   const authorityKeySha256=pin(authority.publicKey);
@@ -68,7 +67,6 @@ export async function proveSignedCheckpointPersistence({subject,store,reader}){
   assert.equal(actualCreated,true);
   assert.deepEqual(await store.read(subject),checkpointBytes);
   assert.equal((await provisionDisposableStorageCheckpoint(provision)).attemptedCreate,false);assert.equal(attempts,1);
-  const readOnly=createDisposablePostgresCheckpointStore({subject,readClient:reader,fixtureOnly:true});
   assert.equal(readOnly.createIfAbsent,undefined);
   let signCalls=0;
   const config={...options,...subject,readCheckpoint:readOnly.read,

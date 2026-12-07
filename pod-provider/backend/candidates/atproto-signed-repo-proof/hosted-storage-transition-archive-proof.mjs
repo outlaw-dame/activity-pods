@@ -90,13 +90,13 @@ export async function proveStorageTransitionArchive(winner,{client,mutator,resto
   const notBeforeMs=Date.now()-1000,expiresAtMs=notBeforeMs+120000;
   const grantSignature=crypto.sign(null,storageCheckpointProvisionInput({
     checkpointBytes,authorityKeySha256,notBeforeMs,expiresAtMs}),operator.privateKey);
-  let checkpoint=null,createCalls=0,createdCount=0,createFault='';
+  let storedCheckpoint=null,createCalls=0,createdCount=0,createFault='';
   const checkpointStore={
-    async read(subject){assert.deepEqual(subject,{providerOrigin,storageServiceId});return checkpoint===null?null:Buffer.from(checkpoint);},
+    async read(subject){assert.deepEqual(subject,{providerOrigin,storageServiceId});return storedCheckpoint===null?null:Buffer.from(storedCheckpoint);},
     async createIfAbsent(subject,bytes){
       assert.deepEqual(subject,{providerOrigin,storageServiceId});createCalls++;
       if(createFault==='missing')throw Error('lost before commit');
-      if(checkpoint===null){checkpoint=Buffer.from(bytes);createdCount++;}
+      if(storedCheckpoint===null){storedCheckpoint=Buffer.from(bytes);createdCount++;}
       if(createFault==='lost-ack')throw Error('lost after commit');
     }};
   const provision={...options,operatorPublicKey:operator.publicKey,authorityPublicKey:authority.publicKey,
@@ -126,17 +126,17 @@ export async function proveStorageTransitionArchive(winner,{client,mutator,resto
   assert.equal(createCalls,2);
   assert.equal((await provisionDisposableStorageCheckpoint(provision)).attemptedCreate,false);
   assert.equal(createCalls,2);
-  checkpoint=Buffer.from('competing checkpoint');
+  storedCheckpoint=Buffer.from('competing storedCheckpoint');
   await assert.rejects(provisionDisposableStorageCheckpoint(provision),refused);
   assert.equal(createCalls,2);
-  checkpoint=null;createFault='';
+  storedCheckpoint=null;createFault='';
   const previousCreatedCount=createdCount;
   const concurrent=await Promise.all([provisionDisposableStorageCheckpoint(provision),provisionDisposableStorageCheckpoint(provision)]);
   assert.equal(concurrent.every(v=>v.checkpointMatched&&v.releaseAccepted===false),true);
-  assert.deepEqual(checkpoint,checkpointBytes);
+  assert.deepEqual(storedCheckpoint,checkpointBytes);
   assert.equal(createdCount,previousCreatedCount+1);
   // Feed exact independently provisioned fixture bytes into the responder.
-  await fs.writeFile(file,checkpoint,{mode:0o600,flag:'wx'});
+  await fs.writeFile(file,storedCheckpoint,{mode:0o600,flag:'wx'});
   console.log('STORAGE_CHECKPOINT_PROVISION actualEd25519=true exactOperatorGrant=true lostAckReconciled=true missingCommitRefused=true conflictingStateRefused=true concurrentExactReadback=true oneSimulatedCreation=true expiredGrantRefused=true substitutedAuthorityGrantRefused=true syntheticCAS=true independentCustody=false generationActivated=false');
   let signingFault='',signCalls=0;
   const configuration={providerOrigin,storageServiceId,authorityPublicKey:authority.publicKey,

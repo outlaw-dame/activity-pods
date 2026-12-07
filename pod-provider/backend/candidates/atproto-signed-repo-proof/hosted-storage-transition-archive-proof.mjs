@@ -93,6 +93,7 @@ export async function proveStorageTransitionArchive(winner,{client,mutator,resto
     signBytes:async input=>{
       signCalls++;
       if(signingFault==='withdraw')await fs.unlink(file);
+      if(signingFault==='mode-change')process.env.NODE_ENV='production';
       return crypto.sign(null,input,signingFault==='wrong-key'?operator.privateKey:authority.privateKey);
     }};
   let responder=createDisposableStorageCheckpointAuthority(configuration);
@@ -171,12 +172,22 @@ export async function proveStorageTransitionArchive(winner,{client,mutator,resto
   signingFault='withdraw';
   await assert.rejects(responder.respond(probe));
   await fs.writeFile(file,checkpointBytes,{mode:0o600,flag:'wx'});
+  signingFault='mode-change';
+  try{
+    await assert.rejects(responder.respond(probe),{code:'STORAGE_CHECKPOINT_AUTHORITY_REFUSED'});
+  }finally{process.env.NODE_ENV=mode;}
   signingFault='';
+  try{
+    await assert.rejects(reconcileStorageTransitionCurrent({...current,requestCheckpoint:async(challenge,signal)=>{
+      const reply=await requestCheckpoint(challenge,signal);
+      process.env.NODE_ENV='production';return reply;
+    }}),{code:'STORAGE_TRANSITION_CURRENT_REFUSED'});
+  }finally{process.env.NODE_ENV=mode;}
   fault='fork';
   await assert.rejects(responder.respond(probe));
   fault='';
   assert.equal((await reconcileStorageTransitionCurrent(current)).localReservationMatched,true);
-  console.log('STORAGE_CHECKPOINT_AUTHORITY actualEd25519=true persistentFixtureFile=true authorityRecreated=true missingStateRefused=true callerProposalRefused=true stateWithdrawalDuringSignRefused=true wrongSignerRefused=true archiveForkRefused=true independentCustody=false nonrewindableStore=false');
+  console.log('STORAGE_CHECKPOINT_AUTHORITY actualEd25519=true persistentFixtureFile=true authorityRecreated=true missingStateRefused=true callerProposalRefused=true stateWithdrawalDuringSignRefused=true wrongSignerRefused=true fixtureGateWithdrawalRefused=true reconciliationGateWithdrawalRefused=true archiveForkRefused=true independentCustody=false nonrewindableStore=false');
   }finally{await fs.rm(directory,{recursive:true,force:true});}
   console.log('STORAGE_TRANSITION_CURRENT realPg18=true actualEd25519=true freshChallenge=true replayRefused=true restoredMissingRowRefused=true substitutedRowRefused=true concurrentWithdrawalRefused=true distinctAuthority=true syntheticAuthority=true independentHighWater=false generationActivated=false');
   // Existing OAuth path may never interpret this namespace.

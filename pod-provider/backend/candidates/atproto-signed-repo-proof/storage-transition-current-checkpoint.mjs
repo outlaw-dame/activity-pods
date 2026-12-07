@@ -72,6 +72,7 @@ export async function reconcileStorageTransitionCurrent({client,archive,authorit
        !crypto.verify(null,Buffer.concat([DOMAIN,body]),authorityPublicKey,signature))deny();
     await read();
     const now=Date.now();
+    if(process.env.NODE_ENV!=='test'||process.env.PAPER_HOSTED_RESERVATION_TLS_FIXTURE!=='confirmed')deny();
     if(now<issued||now-started>15000||process.hrtime.bigint()-elapsed>15000000000n)deny();
     return Object.freeze({outcome:'current_transition_checkpoint_matched',operationId:p.operationId,
       receiptSha256:p.receiptSha256,versionId:version,challengeResponseVerified:true,

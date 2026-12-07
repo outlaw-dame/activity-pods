@@ -3,6 +3,8 @@
  * seeds, repairs, advances or rewrites it from an incoming challenge.
  */
 import crypto from 'node:crypto';
+import {Buffer} from 'node:buffer';
+import {setTimeout,clearTimeout} from 'node:timers';
 import {pinStorageTransition,storageTransitionCurrentBody,STORAGE_TRANSITION_CURRENT_DOMAIN} from '../backend/candidates/atproto-signed-repo-proof/storage-transition-receipt.mjs';
 import {inspectPortableStorageTransitionReceipt} from '../backend/candidates/oauth-portable-s3-custody-readonly.mjs';
 const DOMAIN=Buffer.from(STORAGE_TRANSITION_CURRENT_DOMAIN);
@@ -13,7 +15,7 @@ const pin=k=>{
   return crypto.createHash('sha256').update(k.export({type:'spki',format:'der'})).digest('hex');
 };
 async function limited(action,ms){
-  const controller=new AbortController();let timer;
+  const controller=new globalThis.AbortController();let timer;
   try{return await Promise.race([Promise.resolve().then(()=>action(controller.signal)),
     new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('authority deadline')),ms);})]);}
   finally{clearTimeout(timer);controller.abort();}
@@ -68,6 +70,7 @@ export function createDisposableStorageCheckpointAuthority({providerOrigin,stora
       const body=storageTransitionCurrentBody({expected:c.expected,key:c.key,versionId:c.versionId,
         provider,endpoint,bucket,nonce:snapshot.nonce,issuedAtMs});
       const input=Buffer.concat([DOMAIN,body]);
+      gate();
       const signed=await limited(signal=>signBytes(Buffer.from(input),signal),1500);
       if(!Buffer.isBuffer(signed)||signed.length!==64)fail();
       const signature=Buffer.from(signed);
@@ -75,6 +78,7 @@ export function createDisposableStorageCheckpointAuthority({providerOrigin,stora
       await inspect(c);
       if(!c.bytes.equals((await read()).bytes)||Date.now()<issuedAtMs||
         Date.now()-started>12000||process.hrtime.bigint()-elapsed>12000000000n)fail();
+      gate();
       return Object.freeze({body,signature,releaseAccepted:false});
     }catch{fail();}
   }

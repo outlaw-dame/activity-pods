@@ -141,6 +141,7 @@ export async function proveStorageTransitionArchive(winner,{client,mutator,resto
   let signingFault='',signCalls=0;
   const configuration={providerOrigin,storageServiceId,authorityPublicKey:authority.publicKey,
     authorityKeySha256:keyPin(authority.publicKey),witnessPublicKey:witness.publicKey,
+    operatorPublicKey:operator.publicKey,grantSignature,notBeforeMs,expiresAtMs,
     provider:options.provider,endpoint:options.endpoint,bucket:options.bucket,reader,commands,fixtureOnly:true,
     readCheckpoint:async()=>fs.readFile(file),
     signBytes:async input=>{
@@ -214,6 +215,9 @@ export async function proveStorageTransitionArchive(winner,{client,mutator,resto
   const probe=Object.freeze({kind:'paper.storage.transition-current.challenge.v1',
     providerOrigin,storageServiceId,nonce:crypto.randomBytes(32).toString('base64url')});
   const before=signCalls;
+  const wrongApproval=createDisposableStorageCheckpointAuthority({...configuration,grantSignature:Buffer.alloc(64)});
+  await assert.rejects(wrongApproval.respond(probe),{code:'STORAGE_CHECKPOINT_AUTHORITY_REFUSED'});
+  assert.throws(()=>createDisposableStorageCheckpointAuthority({...configuration,grantSignature:undefined}));
   const substitutedResponder=createDisposableStorageCheckpointAuthority({...configuration,
     authorityPublicKey:alternateAuthority.publicKey,authorityKeySha256:keyPin(alternateAuthority.publicKey),
     signBytes:async input=>{signCalls++;return crypto.sign(null,input,alternateAuthority.privateKey);}});
@@ -249,7 +253,7 @@ export async function proveStorageTransitionArchive(winner,{client,mutator,resto
   await assert.rejects(responder.respond(probe));
   fault='';
   assert.equal((await reconcileStorageTransitionCurrent(current)).localReservationMatched,true);
-  console.log('STORAGE_CHECKPOINT_AUTHORITY actualEd25519=true persistentFixtureFile=true authorityRecreated=true missingStateRefused=true callerProposalRefused=true stateWithdrawalDuringSignRefused=true wrongSignerRefused=true fixtureGateWithdrawalRefused=true reconciliationGateWithdrawalRefused=true persistedAuthorityKeySubstitutionRefused=true legacyUnboundRecordRefused=true archiveForkRefused=true independentCustody=false nonrewindableStore=false');
+  console.log('STORAGE_CHECKPOINT_AUTHORITY actualEd25519=true persistentFixtureFile=true authorityRecreated=true missingStateRefused=true callerProposalRefused=true stateWithdrawalDuringSignRefused=true wrongSignerRefused=true fixtureGateWithdrawalRefused=true reconciliationGateWithdrawalRefused=true persistedAuthorityKeySubstitutionRefused=true legacyUnboundRecordRefused=true independentOperatorApprovalRefused=true archiveForkRefused=true independentCustody=false nonrewindableStore=false');
   }finally{await fs.rm(directory,{recursive:true,force:true});}
   console.log('STORAGE_TRANSITION_CURRENT realPg18=true actualEd25519=true freshChallenge=true replayRefused=true restoredMissingRowRefused=true substitutedRowRefused=true concurrentWithdrawalRefused=true distinctAuthority=true syntheticAuthority=true independentHighWater=false generationActivated=false');
   // Existing OAuth path may never interpret this namespace.

@@ -7,6 +7,7 @@ import {Buffer} from 'node:buffer';
 import {setTimeout,clearTimeout} from 'node:timers';
 import {pinStorageTransition,storageTransitionCurrentBody,STORAGE_TRANSITION_CURRENT_DOMAIN} from '../backend/candidates/atproto-signed-repo-proof/storage-transition-receipt.mjs';
 import {inspectPortableStorageTransitionReceipt} from '../backend/candidates/oauth-portable-s3-custody-readonly.mjs';
+import {storageCheckpointProvisionInput} from './storage-transition-checkpoint-provisioning.mjs';
 const DOMAIN=Buffer.from(STORAGE_TRANSITION_CURRENT_DOMAIN);
 const fail=()=>{throw Object.assign(Error('Storage checkpoint authority refused'),{code:'STORAGE_CHECKPOINT_AUTHORITY_REFUSED'});};
 const gate=()=>{if(process.env.NODE_ENV!=='test'||process.env.PAPER_HOSTED_RESERVATION_TLS_FIXTURE!=='confirmed')fail();};
@@ -22,13 +23,21 @@ async function limited(action,ms){
 }
 export function createDisposableStorageCheckpointAuthority({providerOrigin,storageServiceId,
   readCheckpoint,signBytes,authorityPublicKey,authorityKeySha256,witnessPublicKey,
+  operatorPublicKey,grantSignature,notBeforeMs,expiresAtMs,
   provider,endpoint,bucket,reader,commands,approvedEndpoint=null,fixtureOnly=false}={}){
   gate();
   if(fixtureOnly!==true||typeof readCheckpoint!=='function'||typeof signBytes!=='function'||
     pin(authorityPublicKey)!==authorityKeySha256||pin(witnessPublicKey)===authorityKeySha256||
+    [authorityKeySha256,pin(witnessPublicKey)].includes(pin(operatorPublicKey))||
+    !Buffer.isBuffer(grantSignature)||grantSignature.length!==64||
+    !Number.isSafeInteger(notBeforeMs)||!Number.isSafeInteger(expiresAtMs)||
+    notBeforeMs<=0||expiresAtMs<=notBeforeMs||expiresAtMs-notBeforeMs>300000||
     typeof providerOrigin!=='string'||!/^https:\/\/[a-z0-9.-]+\/provider$/u.test(providerOrigin)||
     typeof storageServiceId!=='string'||!/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u.test(storageServiceId)||
     ![provider,endpoint,bucket].every(v=>typeof v==='string'&&v.length>0&&Buffer.byteLength(v)<=512))fail();
+  // The approval comes from independent operator configuration, not the
+  // writable checkpoint row or the incoming challenge. Snapshot the bytes.
+  const operatorKeySha256=pin(operatorPublicKey),approval=Buffer.from(grantSignature);
   const subject=Object.freeze({providerOrigin,storageServiceId});
   async function read(){
     const raw=await limited(signal=>readCheckpoint(subject,signal),1500);
@@ -40,14 +49,20 @@ export function createDisposableStorageCheckpointAuthority({providerOrigin,stora
        typeof record.versionId!=='string'||!record.versionId.length||record.versionId==='null'||Buffer.byteLength(record.versionId)>512)fail();
     const {expected,key}=pinStorageTransition(record.expected,witnessPublicKey);
     if(expected.providerOrigin!==providerOrigin||expected.storageServiceId!==storageServiceId||
-      [expected.operatorKeySha256,expected.witnessKeySha256].includes(authorityKeySha256))fail();
+      [expected.operatorKeySha256,expected.witnessKeySha256].includes(authorityKeySha256)||
+      expected.operatorKeySha256!==operatorKeySha256||Date.now()<notBeforeMs||
+      !crypto.verify(null,storageCheckpointProvisionInput({checkpointBytes:bytes,authorityKeySha256,
+        notBeforeMs,expiresAtMs}),operatorPublicKey,approval))fail();
+    // Historical approval is evidence of an approved exact value, not
+    // proof of commit time or permission to create after grant expiry.
     return {bytes,expected,key,versionId:record.versionId};
   }
   async function inspect(c){
     const result=await inspectPortableStorageTransitionReceipt({expected:c.expected,witnessPublicKey,versionId:c.versionId,
       provider,endpoint,bucket,reader,commands,approvedEndpoint});
     if(result.receiptVerified!==true||result.versionId!==c.versionId||result.payloadSha256!==c.expected.receiptSha256||
-      result.evidence.operationId!==c.expected.operationId)fail();
+      result.evidence.operationId!==c.expected.operationId||
+      !Number.isSafeInteger(result.evidence.observedAtMs)||result.evidence.observedAtMs>=expiresAtMs)fail();
   }
   async function respond(challenge){
     try{

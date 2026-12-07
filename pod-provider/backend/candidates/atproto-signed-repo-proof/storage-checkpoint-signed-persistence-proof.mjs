@@ -1,0 +1,108 @@
+/** Actual separate PG18 persistence + real Ed25519; S3 is simulated. */
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import {Buffer} from 'node:buffer';
+import {createDisposablePostgresCheckpointStore} from '../../../independent-authority/storage-checkpoint-postgres-store.mjs';
+import {provisionDisposableStorageCheckpoint,storageCheckpointProvisionInput} from '../../../independent-authority/storage-transition-checkpoint-provisioning.mjs';
+import {createDisposableStorageCheckpointAuthority} from '../../../independent-authority/storage-transition-current-authority.mjs';
+import {pinStorageTransition,STORAGE_TRANSITION_CURRENT_DOMAIN} from './storage-transition-receipt.mjs';
+const sha=b=>crypto.createHash('sha256').update(b).digest('hex');
+const pin=k=>sha(k.export({type:'spki',format:'der'}));
+export async function proveSignedCheckpointPersistence({subject,store,reader}){
+  const witness=crypto.generateKeyPairSync('ed25519'),operator=crypto.generateKeyPairSync('ed25519');
+  const authority=crypto.generateKeyPairSync('ed25519');
+  const authorityKeySha256=pin(authority.publicKey);
+  const now=Date.now(),notBeforeMs=now-1000,expiresAtMs=now+120000;
+  const base={...subject,previousGenerationId:crypto.randomUUID(),previousCheckpointSha256:sha(Buffer.from('prior')),
+    candidateGenerationId:crypto.randomUUID(),operationId:crypto.randomUUID(),proposalSha256:sha(Buffer.from('proposal')),
+    operatorKeySha256:pin(operator.publicKey),witnessKeySha256:pin(witness.publicKey)};
+  const receipt=[1,'paper.storage.transition-reserved.v1',...Object.values(base),now-5000];
+  const signature=crypto.sign(null,Buffer.concat([Buffer.from('paper:storage-transition-reservation:v1\0'),Buffer.from(JSON.stringify(receipt))]),witness.privateKey);
+  const raw=Buffer.from(JSON.stringify({receipt,signature:signature.toString('base64url')}));
+  const expected={...base,receiptSha256:sha(raw)};
+  const {key}=pinStorageTransition(expected,witness.publicKey);
+  const versionId='disposable-version-1',provider='storj',endpoint='https://gateway.storjshare.io/',bucket='paper-worm-disposable';
+  const checkpointBytes=Buffer.from(JSON.stringify({expected,versionId,provider,endpoint,bucket,authorityKeySha256}));
+  const signGrant=(bytes,nb=notBeforeMs,ex=expiresAtMs)=>crypto.sign(null,
+    storageCheckpointProvisionInput({checkpointBytes:bytes,authorityKeySha256,notBeforeMs:nb,expiresAtMs:ex}),operator.privateKey);
+  const grantSignature=signGrant(checkpointBytes);
+  const names=['GetBucketVersioningCommand','GetObjectLockConfigurationCommand','ListObjectVersionsCommand','HeadObjectCommand','GetObjectRetentionCommand','GetObjectCommand'];
+  const commands=Object.fromEntries(names.map(name=>[name,class{constructor(input){this.input=input;this.name=name;}}]));
+  let fault='';
+  const archiveReader={async send(c,{abortSignal}){
+    assert.equal(abortSignal.aborted,false);assert.equal(c.input.Bucket,bucket);
+    if(c.name==='GetBucketVersioningCommand')return {Status:'Enabled'};
+    if(c.name==='GetObjectLockConfigurationCommand')return {ObjectLockConfiguration:{ObjectLockEnabled:'Enabled',Rule:{DefaultRetention:{Mode:'COMPLIANCE',Days:450}}}};
+    if(c.name==='ListObjectVersionsCommand'){
+      assert.equal(c.input.Prefix,key);const v={Key:key,VersionId:versionId,IsLatest:true,Size:raw.length};
+      return {IsTruncated:false,Versions:fault==='fork'?[v,{...v,VersionId:'other',IsLatest:false}]:[v]};
+    }
+    assert.equal(c.input.Key,key);
+    if(c.name==='HeadObjectCommand')return {VersionId:versionId,ContentLength:raw.length};
+    assert.equal(c.input.VersionId,versionId);
+    if(c.name==='GetObjectRetentionCommand')return {Retention:{Mode:'COMPLIANCE',RetainUntilDate:new Date(now+450*86400000)}};
+    if(c.name==='GetObjectCommand')return {VersionId:versionId,ContentLength:raw.length,Body:Buffer.from(raw)};
+    throw Error('Unexpected command');
+  }};
+  const options={expected,witnessPublicKey:witness.publicKey,operatorPublicKey:operator.publicKey,
+    authorityPublicKey:authority.publicKey,authorityKeySha256,versionId,provider,endpoint,bucket,
+    reader:archiveReader,commands,grantSignature,notBeforeMs,expiresAtMs,fixtureOnly:true};
+  const refused={code:'STORAGE_CHECKPOINT_PROVISION_REFUSED'};
+  assert.equal(await store.read(subject),null);
+  let attempts=0,actualCreated=false;
+  const wrapped={read:store.read,async createIfAbsent(s,b,signal){
+    attempts++;
+    const result=await store.createIfAbsent(s,b,signal);
+    actualCreated=result.created===true;
+    throw Error('disposable lost acknowledgement after actual committed statement');
+  }};
+  const provision={...options,checkpointStore:wrapped};
+  await assert.rejects(provisionDisposableStorageCheckpoint({...provision,grantSignature:Buffer.alloc(64)}),refused);
+  const old={notBeforeMs:now-3000,expiresAtMs:now-1000};
+  const historicalSignature=signGrant(checkpointBytes,old.notBeforeMs,old.expiresAtMs);
+  await assert.rejects(provisionDisposableStorageCheckpoint({...provision,...old,grantSignature:historicalSignature}),refused);
+  fault='fork';await assert.rejects(provisionDisposableStorageCheckpoint(provision),refused);fault='';
+  assert.equal(attempts,0);assert.equal(await store.read(subject),null);
+  const result=await provisionDisposableStorageCheckpoint(provision);
+  assert.equal(result.checkpointMatched,true);assert.equal(result.generationActivated,false);assert.equal(attempts,1);
+  assert.equal(actualCreated,true);
+  assert.deepEqual(await store.read(subject),checkpointBytes);
+  assert.equal((await provisionDisposableStorageCheckpoint(provision)).attemptedCreate,false);assert.equal(attempts,1);
+  const readOnly=createDisposablePostgresCheckpointStore({subject,readClient:reader,fixtureOnly:true});
+  assert.equal(readOnly.createIfAbsent,undefined);
+  let signCalls=0;
+  const config={...options,...subject,readCheckpoint:readOnly.read,
+    signBytes:async input=>{signCalls++;return crypto.sign(null,input,authority.privateKey);}};
+  const challenge=()=>Object.freeze({kind:'paper.storage.transition-current.challenge.v1',...subject,
+    nonce:crypto.randomBytes(32).toString('base64url')});
+  const responseRefused={code:'STORAGE_CHECKPOINT_AUTHORITY_REFUSED'};
+  const otherBytes=Buffer.from(JSON.stringify({...JSON.parse(checkpointBytes.toString('utf8')),versionId:'other-version'}));
+  const wrong=createDisposableStorageCheckpointAuthority({...config,grantSignature:signGrant(otherBytes)});
+  await assert.rejects(wrong.respond(challenge()),responseRefused);
+  assert.throws(()=>createDisposableStorageCheckpointAuthority({...config,grantSignature:undefined}));
+  const future={notBeforeMs:now+60000,expiresAtMs:now+120000};
+  const futureApproval=createDisposableStorageCheckpointAuthority({...config,...future,
+    grantSignature:signGrant(checkpointBytes,future.notBeforeMs,future.expiresAtMs)});
+  await assert.rejects(futureApproval.respond(challenge()),responseRefused);
+  const predatesReceipt={notBeforeMs:now-10000,expiresAtMs:now-6000};
+  const impossibleApproval=createDisposableStorageCheckpointAuthority({...config,...predatesReceipt,
+    grantSignature:signGrant(checkpointBytes,predatesReceipt.notBeforeMs,predatesReceipt.expiresAtMs)});
+  await assert.rejects(impossibleApproval.respond(challenge()),responseRefused);
+  const wrongOperator=crypto.generateKeyPairSync('ed25519');
+  const wrongKey=createDisposableStorageCheckpointAuthority({...config,operatorPublicKey:wrongOperator.publicKey});
+  await assert.rejects(wrongKey.respond(challenge()),responseRefused);
+  assert.equal(signCalls,0);
+  const respond=async cfg=>{
+    const request=challenge(),reply=await createDisposableStorageCheckpointAuthority(cfg).respond(request);
+    assert.equal(reply.releaseAccepted,false);
+    assert.equal(crypto.verify(null,Buffer.concat([Buffer.from(STORAGE_TRANSITION_CURRENT_DOMAIN),reply.body]),authority.publicKey,reply.signature),true);
+    const body=JSON.parse(reply.body.toString('utf8'));
+    assert.equal(body[19],request.nonce);assert.equal(body[9],expected.operationId);
+  };
+  await respond(config);
+  await respond({...config,...old,grantSignature:historicalSignature});
+  fault='fork';await assert.rejects(createDisposableStorageCheckpointAuthority(config).respond(challenge()),responseRefused);fault='';
+  assert.equal(signCalls,2);
+  assert.deepEqual(await readOnly.read(subject),checkpointBytes);
+  console.log('SIGNED_CHECKPOINT_PERSISTENCE actualPg18=true actualEd25519=true lostAckAfterCommit=true exactIdempotentReadback=true independentApprovalRequired=true otherApprovedValueRefused=true wrongOperatorRefused=true expiredWriteRefused=true historicalReadOnlyApproval=true futureApprovalRefused=true approvalPredatingReceiptRefused=true syntheticS3=true independentCustody=false generationActivated=false');
+}

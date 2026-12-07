@@ -5,6 +5,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import {provisionDisposableStorageCheckpoint,storageCheckpointProvisionInput} from '../../../independent-authority/storage-transition-checkpoint-provisioning.mjs';
 import {createDisposableStorageCheckpointAuthority} from '../../../independent-authority/storage-transition-current-authority.mjs';
 import {reconcileStorageTransitionCurrent} from './storage-transition-current-checkpoint.mjs';
 import {pinStorageTransition,verifyStorageTransitionReceipt} from './storage-transition-receipt.mjs';
@@ -85,6 +86,49 @@ export async function proveStorageTransitionArchive(winner,{client,mutator,resto
   const checkpointBytes=Buffer.from(JSON.stringify({expected,versionId,provider:options.provider,
     endpoint:options.endpoint,bucket:options.bucket}));
   await fs.writeFile(file,checkpointBytes,{mode:0o600,flag:'wx'});
+  // Independent CAS is simulated, not a durability or custody claim.
+  const notBeforeMs=Date.now()-1000,expiresAtMs=notBeforeMs+120000;
+  const authorityKeySha256=keyPin(authority.publicKey);
+  const grantSignature=crypto.sign(null,storageCheckpointProvisionInput({
+    checkpointBytes,authorityKeySha256,notBeforeMs,expiresAtMs}),operator.privateKey);
+  let checkpoint=null,createCalls=0,createFault='';
+  const checkpointStore={
+    async read(subject){assert.deepEqual(subject,{providerOrigin,storageServiceId});return checkpoint===null?null:Buffer.from(checkpoint);},
+    async createIfAbsent(subject,bytes){
+      assert.deepEqual(subject,{providerOrigin,storageServiceId});createCalls++;
+      if(createFault==='missing')throw Error('lost before commit');
+      if(checkpoint===null)checkpoint=Buffer.from(bytes);
+      if(createFault==='lost-ack')throw Error('lost after commit');
+    }};
+  const provision={...options,operatorPublicKey:operator.publicKey,authorityPublicKey:authority.publicKey,
+    authorityKeySha256,checkpointStore,grantSignature,notBeforeMs,expiresAtMs,fixtureOnly:true};
+  const refused={code:'STORAGE_CHECKPOINT_PROVISION_REFUSED'};
+  await assert.rejects(provisionDisposableStorageCheckpoint({...provision,grantSignature:Buffer.alloc(64)}),refused);
+  await assert.rejects(provisionDisposableStorageCheckpoint({...provision,operatorPublicKey:witness.publicKey}),refused);
+  await assert.rejects(provisionDisposableStorageCheckpoint({...provision,expiresAtMs:expiresAtMs+1}),refused);
+  fault='fork';
+  await assert.rejects(provisionDisposableStorageCheckpoint(provision),refused);
+  fault='';
+  assert.equal(createCalls,0);
+  createFault='missing';
+  await assert.rejects(provisionDisposableStorageCheckpoint(provision),refused);
+  assert.equal(createCalls,1);
+  createFault='lost-ack';
+  const provisioned=await provisionDisposableStorageCheckpoint(provision);
+  assert.equal(provisioned.checkpointMatched,true);
+  assert.equal(provisioned.generationActivated,false);
+  assert.equal(provisioned.nonrewindableStoreVerified,false);
+  assert.equal(createCalls,2);
+  assert.equal((await provisionDisposableStorageCheckpoint(provision)).attemptedCreate,false);
+  assert.equal(createCalls,2);
+  checkpoint=Buffer.from('competing checkpoint');
+  await assert.rejects(provisionDisposableStorageCheckpoint(provision),refused);
+  assert.equal(createCalls,2);
+  checkpoint=null;createFault='';
+  const concurrent=await Promise.all([provisionDisposableStorageCheckpoint(provision),provisionDisposableStorageCheckpoint(provision)]);
+  assert.equal(concurrent.every(v=>v.checkpointMatched&&v.releaseAccepted===false),true);
+  assert.deepEqual(checkpoint,checkpointBytes);
+  console.log('STORAGE_CHECKPOINT_PROVISION actualEd25519=true exactOperatorGrant=true lostAckReconciled=true missingCommitRefused=true conflictingStateRefused=true concurrentExactReadback=true syntheticCAS=true independentCustody=false generationActivated=false');
   let signingFault='',signCalls=0;
   const configuration={providerOrigin,storageServiceId,authorityPublicKey:authority.publicKey,
     authorityKeySha256:keyPin(authority.publicKey),witnessPublicKey:witness.publicKey,

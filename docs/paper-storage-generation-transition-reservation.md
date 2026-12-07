@@ -117,3 +117,7 @@ transport, authenticated storage lineage and exclusive writer fence
 remain production gates. The responder cannot create or advance the
 checkpoint; that separate provisioning/advancement boundary must be
 qualified before use. No live infrastructure or new runtime dependency.
+
+## Explicit first-checkpoint provisioning — fixture only
+
+A separate one-shot candidate accepts an operator Ed25519 approval binding the exact checkpoint bytes, distinct current-authority key and a maximum five-minute validity window. It verifies the existing immutable receipt, reads the independently configured store, attempts create-if-absent at most once, reconciles ambiguous acknowledgements using exact readback, and rechecks receipt and state before returning. An existing different checkpoint is refused and never overwritten. An exact existing checkpoint is idempotently reconciled without another write. The challenge responder remains read-only and cannot invoke provisioning. Adapter CAS is simulated in the PostgreSQL proof; it is not certified cross-host atomicity, durability, nonrewindability, independent custody or physical writer fencing. No live credentials, new schema or runtime dependencies. All outputs remain nonactivating.

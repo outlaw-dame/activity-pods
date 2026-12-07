@@ -132,7 +132,8 @@ export function createDisposablePinnedCheckpointRecovery({manifestFile,manifestS
              c.receiptVerified!==true||c.versionId!==p.c.versionId||c.payloadSha256!==p.commitmentSha256||
              c.evidence.commitmentSignatureVerified!==true)fail();
           await read();admit();if(boundedSignal.aborted)fail();
-          return Object.freeze({manifestSha256,checkpointMatched:true,claimsMatched:true,commitmentMatched:true,
+          return Object.freeze({manifestSha256,checkpointSha256:sha(p.bytes),commitmentSha256:p.commitmentSha256,
+            commitmentObservedAtMs:c.evidence.observedAtMs,checkpointMatched:true,claimsMatched:true,commitmentMatched:true,
             independentCustodyVerified:false,independentHighWaterVerified:false,generationActivated:false,releaseAccepted:false});
         };
         try{

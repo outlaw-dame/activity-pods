@@ -1,7 +1,7 @@
 'use strict';
 
 const { approvedBrowserOrigins, canonicalOrigin } = require(
-  '../services/utils/collective-endpoint-policy'
+  '../services/utils/collective-endpoint-policy.mts'
 );
 
 describe('Group-only browser CORS policy', () => {

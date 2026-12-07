@@ -1,9 +1,9 @@
 'use strict';
 
 const crypto = require('node:crypto');
-const fence = require('../services/collective-consent-fence.service');
+const { CollectiveConsentFenceService: fence } = require('../services/collective-consent-fence.service.mts');
 const authorizations = require('../services/sai/access-authorizations');
-const registrations = require('../services/sai/app-registrations');
+const { AppRegistrationsService: registrations } = require('../services/sai/app-registrations.mts');
 
 const principal = 'https://provider.example/users/alice#me';
 const app = 'https://paper.example/app';

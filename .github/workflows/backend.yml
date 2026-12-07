@@ -105,6 +105,27 @@ jobs:
             git --no-pager diff -- yarn.lock | sed -n '1,240p'
           fi
 
+      - name: Load-check converted collective backend services and helpers
+        # node --check does not parse .mts files, and some of these services and helpers
+        # import npm packages, so they are loaded here, once dependencies are installed.
+        working-directory: .
+        run: |
+          set -euo pipefail
+          for file in pod-provider/backend/services/collective-*.mts \
+                      pod-provider/backend/services/utils/collective-*.mts; do
+            [ -f "$file" ] || continue
+            node -e "require('./$file')"
+          done
+
+      - name: Load every pod-cell service in plain Node
+        # Jest runs TypeScript through esbuild, so only a real Node load catches an ES module problem (an import cycle
+        # through CommonJS, a named import from a CommonJS file) in a converted service. The two secrets are throwaway
+        # values that the services check for at load.
+        run: |
+          set -euo pipefail
+          SIDECAR_TOKEN="$(openssl rand -hex 24)" OAUTH_REFRESH_TOKEN_ENC_KEY_HEX="$(openssl rand -hex 32)" \
+            node scripts/check-service-loading.js
+
       - name: Type-check backend TypeScript
         run: sh scripts/typecheck.sh
 

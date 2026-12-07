@@ -5,7 +5,7 @@ jest.mock('../config/config', () => ({ BASE_URL:'https://paper.example.org/' }))
 jest.mock('@semapps/solid', () => ({ StorageService: { name: 'solid-storage' } }));
 jest.mock('@semapps/webid', () => ({ WebIdService: { name: 'webid' } }));
 jest.mock('@semapps/activitypub', () => ({ FULL_ACTOR_TYPES: {} }));
-const storage = require('../services/solid/storage');
+const { SolidStorageService: storage } = require('../services/solid/storage.mts');
 const webid = require('../services/core/webid');
 
 test('signup uses the prepared dataset exactly once and refuses stale and unrelated callers', async () => {

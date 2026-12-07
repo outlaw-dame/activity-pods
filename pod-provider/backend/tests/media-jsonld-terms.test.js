@@ -11,7 +11,7 @@ jest.mock('../config/config', () => ({ AUTH_ACCOUNTS_DATASET: 'settings' }));
 
 const jsonld = require('jsonld');
 const ontologies = require('../services/core/ontologies');
-const { mediaTerms } = require('../utils/media-jsonld-terms');
+const { mediaTerms } = require('../utils/media-jsonld-terms.mts');
 
 const AS = 'https://www.w3.org/ns/activitystreams';
 const asContext = require('../config/context-as.json');
@@ -23,7 +23,8 @@ const podContext = ontologyList => {
   for (const ontology of ontologyList) {
     if (ontology.preserveContextUri) continue;
     local[ontology.prefix] = ontology.namespace;
-    if (ontology.jsonldContext && typeof ontology.jsonldContext === 'object') Object.assign(local, ontology.jsonldContext);
+    if (ontology.jsonldContext && typeof ontology.jsonldContext === 'object')
+      Object.assign(local, ontology.jsonldContext);
   }
   return [AS, local];
 };
@@ -72,7 +73,9 @@ describe('media attachment terms', () => {
     const context = podContext(registered);
     const quads = await storedPredicates(context);
     expect(quads).toContain('<http://joinmastodon.org/ns#blurhash> "LEHV6nWB2yk8pyo0adR*.7kCMdnj"');
-    expect(quads).toContain('<https://w3id.org/security#digestMultibase> "zQmYbWjGCcHg9fDBJrkn9ns5JuyhWt8Z6CzK2wT8dFYWfuP"^^<https://w3id.org/security#multibase>');
+    expect(quads).toContain(
+      '<https://w3id.org/security#digestMultibase> "zQmYbWjGCcHg9fDBJrkn9ns5JuyhWt8Z6CzK2wT8dFYWfuP"^^<https://w3id.org/security#multibase>'
+    );
 
     const back = await jsonld.compact(await jsonld.fromRDF(quads, { format: 'application/n-quads' }), context, {
       documentLoader
@@ -82,8 +85,58 @@ describe('media attachment terms', () => {
     expect(attachment.digestMultibase).toBe('zQmYbWjGCcHg9fDBJrkn9ns5JuyhWt8Z6CzK2wT8dFYWfuP');
   });
 
+  // A GIF the media pipeline published as a silent MP4 goes out as a Video
+  // with presentation "gif"; the federation sidecar reads it for Bluesky.
+  const gifNote = context => ({
+    '@context': context,
+    id: 'https://pod.example/alice/data/as/note/n2',
+    type: 'Note',
+    attachment: [
+      {
+        type: 'Video',
+        url: 'https://pod.example/alice/data/semapps/file/dance.gif',
+        mediaType: 'video/mp4',
+        presentation: 'gif',
+        icon: { type: 'Image', url: 'https://media.example/media/abc/preview.webp' }
+      }
+    ]
+  });
+  const PRESENTATION = '<http://activitypods.org/ns/core#presentation>';
+
+  test('without the term, presentation is lost when stored', async () => {
+    const quads = await jsonld.toRDF(gifNote(podContext(registered.filter(o => o !== mediaTerms))), {
+      format: 'application/n-quads',
+      documentLoader
+    });
+    expect(quads).not.toContain('presentation');
+    expect(quads).not.toContain('"gif"');
+  });
+
+  test('presentation is stored as a plain string in the apods namespace and read back under its key', async () => {
+    const context = podContext(registered);
+    const quads = await jsonld.toRDF(gifNote(context), { format: 'application/n-quads', documentLoader });
+    expect(quads).toMatch(new RegExp(`${PRESENTATION} "gif" \\.`));
+    expect(quads).toContain(`<${AS}#icon>`);
+
+    const back = await jsonld.compact(await jsonld.fromRDF(quads, { format: 'application/n-quads' }), context, {
+      documentLoader
+    });
+    const video = (back['@graph'] || [back]).find(node => node.type === 'Video');
+    expect(video.presentation).toBe('gif');
+    expect(video.mediaType).toBe('video/mp4');
+  });
+
+  test("the sidecar's apods:presentation spelling means the same predicate", async () => {
+    const doc = gifNote(podContext(registered));
+    const [attachment] = doc.attachment;
+    delete attachment.presentation;
+    attachment['apods:presentation'] = 'gif';
+    const quads = await jsonld.toRDF(doc, { format: 'application/n-quads', documentLoader });
+    expect(quads).toMatch(new RegExp(`${PRESENTATION} "gif" \\.`));
+  });
+
   test('no other registered ontology already claims the toot prefix', () => {
     expect(registered.filter(o => o.prefix === 'toot')).toEqual([mediaTerms]);
-    expect(path.basename(require.resolve('../utils/media-jsonld-terms'))).toBe('media-jsonld-terms.js');
+    expect(path.basename(require.resolve('../utils/media-jsonld-terms.mts'))).toBe('media-jsonld-terms.mts');
   });
 });

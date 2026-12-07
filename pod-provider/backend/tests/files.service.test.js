@@ -2,7 +2,7 @@ jest.mock('../config/config', () => ({
   SHAPE_REPOSITORY_URL: 'https://shapes.example'
 }));
 
-const filesService = require('../services/files');
+const { FilesService: filesService } = require('../services/files.mts');
 
 describe('files service', () => {
   test('accepts image and video uploads for semapps:File resources', () => {

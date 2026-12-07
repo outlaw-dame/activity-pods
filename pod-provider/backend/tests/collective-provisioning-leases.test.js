@@ -1,7 +1,7 @@
 'use strict';
 
 const crypto = require('node:crypto');
-const service = require('../services/collective-provisioning-leases.service');
+const { CollectiveProvisioningLeasesService: service } = require('../services/collective-provisioning-leases.service.mts');
 
 const SECRET = 'w'.repeat(48);
 const ID = 'cg_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';

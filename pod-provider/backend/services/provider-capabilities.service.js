@@ -1,6 +1,6 @@
 const crypto = require('crypto');
 const { isHostedStaging } = require('../utils/paper-release-mode');
-const { MAX_SIGNUP_CHALLENGE_BYTES } = require('./utils/signup-challenge');
+const { MAX_SIGNUP_CHALLENGE_BYTES } = require('./utils/signup-challenge.mts');
 const { MoleculerError } = require('moleculer').Errors;
 
 const ACCOUNT_PROVISIONING_CAPABILITY = 'provider.account.provisioning';

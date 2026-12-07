@@ -15,7 +15,7 @@ on:
       - 'pod-provider/backend/scripts/adsp-p2-node-loss-redis-audit.js'
       - 'pod-provider/backend/scripts/adsp-p2-preload-bull-scripts.js'
       - 'pod-provider/backend/scripts/adsp-p2-semantic-probe.js'
-      - 'pod-provider/backend/services/adsp-p2-redis-script-preload.service.js'
+      - 'pod-provider/backend/services/adsp-p2-redis-script-preload.service.mts'
       - 'pod-provider/backend/scripts/patch-semapps-jsonld-distributed-context-cache.js'
       - 'pod-provider/backend/scripts/patch-semapps-jsonld-distributed-locality.js'
       - 'pod-provider/backend/scripts/patch-semapps-ldp-distributed-semantic-locality.js'
@@ -105,7 +105,7 @@ jobs:
           const persistence = require('./scripts/adsp-p2-node-loss-persistence-audit');
           const redis = require('./scripts/adsp-p2-node-loss-redis-audit');
           const bullPreload = require('./scripts/adsp-p2-preload-bull-scripts');
-          const bullPreloadService = require('./services/adsp-p2-redis-script-preload.service');
+          const { AdspP2RedisScriptPreloadService: bullPreloadService } = require('./services/adsp-p2-redis-script-preload.service.mts');
           const semanticProbe = require('./scripts/adsp-p2-semantic-probe');
           const contextCachePatch = require('./scripts/patch-semapps-jsonld-distributed-context-cache');
           const jsonldLocalityPatch = require('./scripts/patch-semapps-jsonld-distributed-locality');

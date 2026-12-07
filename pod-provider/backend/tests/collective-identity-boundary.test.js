@@ -4,7 +4,7 @@ const {
   CollectiveIdentityError,
   validatePublicCollectiveActor,
   validateManagedGroupDidSyntax
-} = require('../services/utils/collective-identity-boundary');
+} = require('../services/utils/collective-identity-boundary.mts');
 
 const ID = 'cg_KD82p9aL4vQ1';
 const ORIGIN = 'https://social.example';

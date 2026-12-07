@@ -153,7 +153,7 @@ export const extractMovedTo = (actor: unknown): string | null => {
 
 /**
  * The FEP-c648 blocked collection of a local actor, read with the same
- * fallbacks as activitypub-blocked-collection.service.js. Null when unknown.
+ * fallbacks as activitypub-blocked-collection.service.mts. Null when unknown.
  */
 export const blockedCollectionOf = (actor: unknown): string | null => {
   if (!actor || typeof actor !== 'object') return null;

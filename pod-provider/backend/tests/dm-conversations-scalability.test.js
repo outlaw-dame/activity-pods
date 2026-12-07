@@ -1,6 +1,6 @@
 'use strict';
 
-const schema = require('../services/dm-conversations.service');
+const { DmConversationsService: schema } = require('../services/dm-conversations.service.mts');
 
 function createService(overrides = {}) {
   return {

@@ -6,7 +6,7 @@ jest.mock('@semapps/ldp', () => ({
   getDatasetFromUri: uri => new URL(uri).pathname.split('/')[1]
 }));
 
-const serviceDefinition = require('../services/fediverse-move.service');
+const { FediverseMoveService: serviceDefinition } = require('../services/fediverse-move.service.mts');
 const { PENDING_FOLLOW_MAX_AGE_MS } = require('../utils/fediverse-move.mts');
 const { answerPendingFollowQuery } = require('./support/pending-follow-query');
 

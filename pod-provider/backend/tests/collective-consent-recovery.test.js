@@ -1,7 +1,7 @@
 'use strict';
 
 const { queryState, resetQuery, validateRequest } =
-  require('../services/utils/collective-consent-recovery');
+  require('../services/utils/collective-consent-recovery.mts');
 
 const principal = 'https://provider.example/users/alice#me';
 const app = 'https://paper.example/app';

@@ -1,5 +1,5 @@
 // Resolve what a person typed to name an ActivityPub account (a user@host handle or a URI) to that actor's
-// own `id`, for blocks made in Settings (see services/activitypub-block-enforcement.service.js).
+// own `id`, for blocks made in Settings (see services/activitypub-block-enforcement.service.mts).
 //
 // Every request goes out over https only, to a host that does not resolve to a private address
 // (utils/oauth-http.mts assertSafeTarget, checked again on each redirect), with one deadline for the whole

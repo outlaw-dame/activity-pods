@@ -2,7 +2,7 @@
 
 const assert = require('assert');
 const CONFIG = require('./config/config');
-const replyPolicies = require('./services/reply-policies.service');
+const { ReplyPoliciesService: replyPolicies } = require('./services/reply-policies.service.mts');
 const { ReplyPoliciesMiddleware } = require('./middlewares/reply-policies.mts');
 const {
   AS_PUBLIC,

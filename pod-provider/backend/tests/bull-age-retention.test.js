@@ -240,7 +240,7 @@ describe('Bull retention options in this repository', () => {
       if (skip.has(entry.name)) continue;
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) listJsFiles(full, out);
-      else if (/\.(c?js|ts)$/.test(entry.name)) out.push(full);
+      else if (/\.(c?js|[cm]?ts)$/.test(entry.name)) out.push(full);
     }
     return out;
   }

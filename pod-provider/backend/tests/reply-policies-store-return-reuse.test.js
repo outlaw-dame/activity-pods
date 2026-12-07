@@ -3,7 +3,7 @@
 jest.mock('../config/config', () => ({ BASE_URL: 'https://local.example' }));
 
 const { MIME_TYPES } = require('@semapps/mime-types');
-const schema = require('../services/reply-policies.service');
+const { ReplyPoliciesService: schema } = require('../services/reply-policies.service.mts');
 
 function createService() {
   return {

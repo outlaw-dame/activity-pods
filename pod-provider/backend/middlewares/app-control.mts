@@ -1,10 +1,10 @@
-import { createRequire } from 'node:module';
 import urlJoin from 'url-join';
 import moleculerWeb from 'moleculer-web';
 import moleculer from 'moleculer';
 import { arrayOf, hasType, getWebIdFromUri, getParentContainerUri } from '@semapps/ldp';
 import { FULL_ACTIVITY_TYPES, FULL_ACTOR_TYPES } from '@semapps/activitypub';
 import { MIME_TYPES, negotiateTypeMime } from '@semapps/mime-types';
+import { executeAppSparqlQuery } from '../services/utils/app-sparql-sandbox.mts';
 
 type JsonRecord = Record<string, unknown>;
 
@@ -42,16 +42,6 @@ const { Errors: E } = moleculerWeb as unknown as {
   Errors: { ForbiddenError: new (type: string, data?: unknown) => Error };
 };
 const { MoleculerError } = moleculer.Errors;
-
-// app-sparql-sandbox is still CommonJS. require() reads its exports however they are written; a named ESM import
-// would depend on Node spotting them in a `module.exports = { ... }` list.
-const require = createRequire(import.meta.url);
-const { executeAppSparqlQuery } = require('../services/utils/app-sparql-sandbox.js') as {
-  executeAppSparqlQuery: (
-    ctx: AppControlContext,
-    options: { appUri: unknown; podOwner: unknown; dataset: unknown; query: unknown; accept: string }
-  ) => Promise<{ body: unknown; responseType: string }>;
-};
 
 const DEFAULT_ALLOWED_TYPES: unknown[] = [
   ...Object.values(FULL_ACTOR_TYPES),

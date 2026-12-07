@@ -1,4 +1,6 @@
-const serviceDefinition = require('../services/realtime-private-emitter.service');
+const {
+  RealtimePrivateEmitterService: serviceDefinition
+} = require('../services/realtime-private-emitter.service.mts');
 
 function createService(overrides = {}) {
   return {

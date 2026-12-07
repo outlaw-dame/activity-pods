@@ -6,7 +6,7 @@ jest.mock('@semapps/activitypub', () => ({
   ACTOR_TYPES: { PERSON: 'Person', APPLICATION: 'Application' }
 }));
 
-const schema = require('../services/activitypub-muted-collection.service');
+const { ActivityPubMutedCollectionService: schema } = require('../services/activitypub-muted-collection.service.mts');
 
 function createService(broker, overrides = {}) {
   return {

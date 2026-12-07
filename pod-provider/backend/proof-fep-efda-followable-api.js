@@ -1,7 +1,7 @@
 'use strict';
 
 const assert = require('assert');
-const followableApi = require('./services/followable-api.service');
+const { FollowableApiService: followableApi } = require('./services/followable-api.service.mts');
 
 let passed = 0;
 let failed = 0;

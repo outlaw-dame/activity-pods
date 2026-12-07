@@ -15,25 +15,75 @@ runs in production is the code in the repository.
   (`import legacy from './legacy.js'`).
 - **Named exports only.** Unconverted CommonJS code loads a converted module with
   `require('./name.mts')` and gets its named exports. A default export would arrive
-  as `.default` instead, so do not use one.
+  as `.default` instead, so do not use one. Moleculer services are the one exception
+  (see below).
 - **Only erasable syntax.** Node removes types; it does not compile. Enums,
   namespaces with values, parameter properties and `import x = require()` are
   refused by the compiler (`erasableSyntaxOnly`). Use union types and plain objects.
 - **No `__dirname`, `__filename` or `require`** in an ES module. Use
   `import.meta.dirname`, `import.meta.filename`, or `createRequire(import.meta.url)`.
+- **Default exports of ES module packages:** Jest's transformer turns both the package
+  and the `.mts` file into CommonJS, and there a default import
+  (`import dataModel from '@rdfjs/data-model'`) gets the whole module instead of its
+  default export. Read such a package with `createRequire` and take `.default`, as
+  `services/sai/registry-set.mts` does. Named imports (`@semapps/*`) and default
+  imports of CommonJS packages (`moleculer`, `url-join`) are not affected.
 - **Callers:** change each `require('./name')` to `require('./name.mts')`; Node does
   not add the extension for TypeScript files.
 - **Syntax checks:** `node --check name.mts` exits 0 without parsing the file, so it
   proves nothing. To check that a converted module loads, require it:
   `node -e "require('./name.mts')"`.
 - **No hot reload:** a module loaded with `require(esm)` stays in memory even when its
-  `require.cache` entry is deleted, so Moleculer's `--hot` reload and scripts that
-  re-require a module to reset it keep the old code until the process restarts. Jest
-  is not affected; it has its own module registry.
+  `require.cache` entry is deleted, so Moleculer's `--hot` reload (`yarn dev`) and
+  scripts that re-require a module to reset it keep the old code until the process
+  restarts. That includes a converted service: `--hot` notices the change and
+  recreates the service, but from the schema it loaded first. Jest is not affected;
+  it has its own module registry.
 
-`utils/wasm-memory-cap.mts`, its caller `services/utils/app-sparql-sandbox-worker.js`
+`utils/wasm-memory-cap.mts`, its caller `services/utils/app-sparql-sandbox-worker.mts`
 and its test `tests/wasm-memory-cap.test.mts` are the first converted module and the
 reference for the pattern.
+
+## Moleculer services
+
+The service loader (`resolveServicePatterns` in `config/moleculer-fabric.js`) loads
+`services/*.{js,mts}` and `services/!(utils)/**/*.{js,mts}`, so a service converted
+to `name.mts` (or `name.service.mts`) in place keeps loading, in the same order.
+Helpers under `services/utils/` are never loaded as services, whatever their
+extension, and nothing else under `services/` may be a `.js` or `.mts` file that is
+not a service.
+
+Moleculer's `ServiceBroker.loadService` reads a module's `default` export when it has
+one, so a converted service exports its schema twice: as a named export, which
+CommonJS callers and tests destructure (`const { FilesService } =
+require('../services/files.mts')`), and as the default export, which the loader uses.
+Both are the same object:
+
+```ts
+export const FilesService = {
+  name: 'files'
+  // mixins, settings, ...
+};
+
+// Moleculer's service loader reads the default export.
+export default FilesService;
+```
+
+Keep the name the schema had, or give it a clear PascalCase name ending in `Service`.
+A service that is a SemApps service unchanged re-exports it under its own name
+(`export { PreferencesFileService }; export default PreferencesFileService;`).
+Mixins that services use follow the named-exports-only rule.
+
+Actions, methods, events, hooks and lifecycle handlers keep method syntax, because
+Moleculer binds `this` to the service. Type `this` with a `this:` parameter naming the
+parts of the service the handler uses (it is erased like any other annotation).
+`services/blocked-collection-sharing-api.service.mts` and
+`services/solid/storage.mts` show the pattern.
+
+A converted service must not be part of an import cycle with CommonJS project code:
+Node refuses to `require()` an ES module that is still loading
+(`ERR_REQUIRE_CYCLE_MODULE`). A service that imports, directly or through other
+modules, CommonJS code that requires it back stays JavaScript until the cycle is gone.
 
 ## Checking types
 
@@ -69,10 +119,12 @@ rules, without type information; the compiler is the type check.
 
 1. Leaf utilities under `utils/` and `services/utils/` that other code only calls.
 2. Shared helpers and mixins, once the utilities they use are converted.
-3. Moleculer services. The service loader (`config/moleculer-fabric.js`) loads
-   `services/*.js`; it needs `.mts` patterns, and each service must export its schema
-   as a named export the loader picks up. That change comes with the first converted
-   service.
+3. Moleculer services. The service loader (`config/moleculer-fabric.js`) loads `.mts`
+   services alongside `.js` ones. Each converted service exports its schema as a
+   named export and also as its default export, which Moleculer's loader reads (see
+   [Moleculer services](#moleculer-services)). Start with small services that few
+   modules require and that tests cover; the large and central ones (`services/core/`,
+   `services/api.js`, ActivityPub delivery, OAuth) come later.
 
 Each step keeps the full backend test suite and the type check green.
 

@@ -5,6 +5,11 @@ on:
       - '.github/workflows/paper-independent-storage-checkpoint.yml'
       - 'pod-provider/independent-authority/storage-checkpoint-postgres*'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/storage-checkpoint-postgres-proof.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/storage-checkpoint-signed-persistence-proof.mjs'
+      - 'pod-provider/independent-authority/storage-transition-checkpoint-provisioning.mjs'
+      - 'pod-provider/independent-authority/storage-transition-current-authority.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/storage-transition-receipt.mjs'
+      - 'pod-provider/backend/candidates/oauth-portable-s3-custody-readonly.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/package*.json'
   workflow_dispatch:
 permissions:
@@ -13,6 +18,10 @@ jobs:
   independent-checkpoint:
     runs-on: ubuntu-latest
     timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [race, signed]
     services:
       checkpoint:
         image: postgres:18
@@ -30,6 +39,7 @@ jobs:
     env:
       NODE_ENV: test
       PAPER_INDEPENDENT_STORAGE_CHECKPOINT_FIXTURE: confirmed
+      PAPER_HOSTED_RESERVATION_TLS_FIXTURE: confirmed
     steps:
       - uses: actions/checkout@v4
         with:
@@ -51,8 +61,13 @@ jobs:
           printf "ALTER ROLE paper_checkpoint_reader PASSWORD '%s';\nALTER ROLE paper_checkpoint_writer PASSWORD '%s';\n" "$reader" "$writer" | docker exec -i "$PG_CONTAINER" psql -X -v ON_ERROR_STOP=1 -U paper_checkpoint_fixture_admin -d paper_independent_checkpoint_test
           printf 'PAPER_CHECKPOINT_READER_PASSWORD=%s\nPAPER_CHECKPOINT_WRITER_PASSWORD=%s\n' "$reader" "$writer" >> "$GITHUB_ENV"
       - name: Race actual separate client processes and refuse mutations
+        if: matrix.mode == 'race'
         run: node pod-provider/backend/candidates/atproto-signed-repo-proof/storage-checkpoint-postgres-proof.mjs race
+      - name: Signed provisioning and read-only response on actual checkpoint database
+        if: matrix.mode == 'signed'
+        run: node pod-provider/backend/candidates/atproto-signed-repo-proof/storage-checkpoint-postgres-proof.mjs signed
       - name: Abrupt server stop and recovery
+        if: matrix.mode == 'race'
         env:
           PG_CONTAINER: ${{ job.services.checkpoint.id }}
         run: |

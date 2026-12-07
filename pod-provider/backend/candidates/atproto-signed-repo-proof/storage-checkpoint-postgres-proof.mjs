@@ -4,6 +4,7 @@
 import assert from 'node:assert/strict';
 import {Buffer} from 'node:buffer';
 import {spawn} from 'node:child_process';
+import {proveSignedCheckpointPersistence} from './storage-checkpoint-signed-persistence-proof.mjs';
 import pg from 'pg';
 import {createDisposablePostgresCheckpointStore} from '../../../independent-authority/storage-checkpoint-postgres-store.mjs';
 const subject=Object.freeze({providerOrigin:'https://paper-checkpoint-fixture.example/provider',
@@ -56,6 +57,8 @@ if(mode==='create'){
     assert.deepEqual(await store.read(subject),retained);
     console.log('INDEPENDENT_CHECKPOINT_RECOVERY actualPg18=true abruptServerRestart=true retainedWinner=true overwriteRefused=true rollbackResistance=false');
   });
+}else if(mode==='signed'){
+  await clients((store,reader)=>proveSignedCheckpointPersistence({subject,store,reader}));
 }else if(mode==='race'){
   await clients(async(store,reader,writer)=>{
     assert.equal(await store.read(subject),null);

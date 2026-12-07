@@ -2,7 +2,9 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import {Buffer} from 'node:buffer';
-import {provisionDisposableStorageCheckpoint,storageCheckpointProvisionInput} from '../../../independent-authority/storage-transition-checkpoint-provisioning.mjs';
+import {provisionDisposableStorageCheckpoint,storageCheckpointProvisionInput,storageCheckpointInitializationClaimBytes} from '../../../independent-authority/storage-transition-checkpoint-provisioning.mjs';
+import {makeImmutableClaimTransport,proveImmutableCheckpointClaims} from './storage-checkpoint-immutable-claim-proof.mjs';
+import {storageCheckpointClaimBytes} from './storage-checkpoint-claim-codec.mjs';
 import {makeDisposableInitializationClaim} from './storage-checkpoint-initialization-fixture.mjs';
 import {publishDisposableStorageCheckpointCommitment,storageCheckpointPublicationInput} from '../../../independent-authority/storage-checkpoint-commitment-publication.mjs';
 import {makeDisposableCheckpointCommitment} from './storage-checkpoint-commitment-fixture.mjs';
@@ -58,8 +60,12 @@ export async function proveSignedCheckpointPersistence({subject,store,readOnly,m
     actualCreated=result.created===true;
     throw Error('disposable lost acknowledgement after actual committed statement');
   }};
-  const initialization=makeDisposableInitializationClaim(subject);
-  const provision={...options,checkpointStore:wrapped,initializationClaim:initialization.claim};
+  await proveImmutableCheckpointClaims({subject,operator,notBeforeMs,expiresAtMs});
+  const initBytes=storageCheckpointInitializationClaimBytes({subject,checkpointBytes,
+    grantInput:storageCheckpointProvisionInput({checkpointBytes,authorityKeySha256,notBeforeMs,expiresAtMs}),grantSignature});
+  const initTransport=makeImmutableClaimTransport({subject,kind:'initialization',bytes:initBytes,operator,notBeforeMs,expiresAtMs});
+  const initializationClaim=initTransport.open();
+  const provision={...options,checkpointStore:wrapped,initializationClaim};
   await assert.rejects(provisionDisposableStorageCheckpoint({...provision,grantSignature:Buffer.alloc(64)}),refused);
   const old={notBeforeMs:now-3000,expiresAtMs:now-1000};
   const historicalSignature=signGrant(checkpointBytes,old.notBeforeMs,old.expiresAtMs);
@@ -73,17 +79,22 @@ export async function proveSignedCheckpointPersistence({subject,store,readOnly,m
   assert.equal((await provisionDisposableStorageCheckpoint(provision)).attemptedCreate,false);assert.equal(attempts,1);
   assert.equal(readOnly.createIfAbsent,undefined);
   const commitment=await makeDisposableCheckpointCommitment({readCheckpoint:readOnly.read,checkpointBytes,subject,options,unpublished:true});
-  const publication=makeDisposableInitializationClaim(subject);
   const publicationArchive={...commitment.config.commitmentArchive,writer:commitment.writer};
   const publicationSignature=crypto.sign(null,storageCheckpointPublicationInput({key:commitment.key,
     commitmentSha256:commitment.config.commitmentSha256,provider:publicationArchive.provider,
     endpoint:publicationArchive.endpoint,bucket:publicationArchive.bucket,notBeforeMs,expiresAtMs}),operator.privateKey);
-  const publish={...options,...commitment.config,readCheckpoint:readOnly.read,initializationClaim:initialization.claim,
-    publicationClaim:publication.claim,commitmentBytes:commitment.raw,publicationSignature,publicationArchive};
+  const publicationBytes=storageCheckpointClaimBytes({subject,kind:'publication',payloadSha256:commitment.config.commitmentSha256,
+    approvalSha256:sha(Buffer.concat([storageCheckpointPublicationInput({key:commitment.key,
+      commitmentSha256:commitment.config.commitmentSha256,provider:publicationArchive.provider,endpoint:publicationArchive.endpoint,
+      bucket:publicationArchive.bucket,notBeforeMs,expiresAtMs}),publicationSignature]))});
+  const publicationTransport=makeImmutableClaimTransport({subject,kind:'publication',bytes:publicationBytes,operator,notBeforeMs,expiresAtMs});
+  const publicationClaim=publicationTransport.open();
+  const publish={...options,...commitment.config,readCheckpoint:readOnly.read,initializationClaim: initTransport.open({writer:null,retainedVersionId:initTransport.versionId}),
+    publicationClaim,commitmentBytes:commitment.raw,publicationSignature,publicationArchive};
   const publicationRefused={code:'STORAGE_CHECKPOINT_PUBLICATION_REFUSED'};
   await assert.rejects(publishDisposableStorageCheckpointCommitment({...publish,publicationSignature:Buffer.alloc(64)}),publicationRefused);
   await assert.rejects(publishDisposableStorageCheckpointCommitment({...publish,publicationArchive:{...publicationArchive,bucket:'wrong-bucket'}}),publicationRefused);
-  assert.equal(commitment.getPuts(),0);assert.equal(publication.count(),0);
+  assert.equal(commitment.getPuts(),0);assert.equal(publicationTransport.puts(),0);
   const lostClaim=makeDisposableInitializationClaim(subject,{loseAck:true});
   const abandoned=makeDisposableInitializationClaim(subject);
   const isolated=await makeDisposableCheckpointCommitment({readCheckpoint:readOnly.read,checkpointBytes,subject,options,unpublished:true});
@@ -106,7 +117,7 @@ export async function proveSignedCheckpointPersistence({subject,store,readOnly,m
   assert.equal(published.commitmentMatched,true);assert.equal(published.attemptedPut,true);assert.equal(published.releaseAccepted,false);
   assert.equal(published.versionId,publicationArchive.versionId);assert.equal(commitment.getPuts(),1);
   assert.equal((await publishDisposableStorageCheckpointCommitment(publish)).attemptedPut,false);
-  assert.equal(commitment.getPuts(),1);assert.equal(publication.count(),1);
+  assert.equal(commitment.getPuts(),1);assert.equal(publicationTransport.puts(),1);
   commitment.setFault('missing');
   await assert.rejects(publishDisposableStorageCheckpointCommitment(publish),publicationRefused);
   commitment.setFault('');assert.equal(commitment.getPuts(),1);

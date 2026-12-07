@@ -8,7 +8,10 @@ import pg from 'pg';
 import {createDisposablePostgresCheckpointStore} from '../../../independent-authority/storage-checkpoint-postgres-store.mjs';
 const subject=Object.freeze({providerOrigin:'https://paper-checkpoint-fixture.example/provider',
   storageServiceId:'4a4806d3-dca8-4fb1-8b5e-96bc88809f13'});
-const makeBytes=marker=>Buffer.from(JSON.stringify({expected:{...subject,marker},versionId:'disposable-version',
+const makeBytes=marker=>Buffer.from(JSON.stringify({expected:{...subject,
+  previousGenerationId:'1a4806d3-dca8-4fb1-8b5e-96bc88809f13',previousCheckpointSha256:'1'.repeat(64),
+  candidateGenerationId:'2a4806d3-dca8-4fb1-8b5e-96bc88809f13',operationId:marker==='first'?'3a4806d3-dca8-4fb1-8b5e-96bc88809f13':'5a4806d3-dca8-4fb1-8b5e-96bc88809f13',
+  proposalSha256:'2'.repeat(64),operatorKeySha256:'3'.repeat(64),witnessKeySha256:'4'.repeat(64),receiptSha256:'5'.repeat(64)},versionId:'disposable-version',
   provider:'storj',endpoint:'https://gateway.storjshare.io/',bucket:'fixture-only',authorityKeySha256:'a'.repeat(64)}));
 const first=makeBytes('first'),second=makeBytes('second');
 function gate(){
@@ -73,6 +76,11 @@ if(mode==='create'){
       'SELECT checkpoint FROM paper_checkpoint.first_transition'
     ])await assert.rejects(writer.query(query),{code:'42501'});
     await assert.rejects(reader.query('DELETE FROM paper_checkpoint.first_transition'),{code:'42501'});
+    await assert.rejects(writer.query('INSERT INTO paper_checkpoint.first_transition(provider_origin,storage_service_id,checkpoint) VALUES($1,$2,$3)',
+      [subject.providerOrigin,'9a4806d3-dca8-4fb1-8b5e-96bc88809f13',winner]),{code:'23514'});
+    await assert.rejects(reader.query('INSERT INTO paper_checkpoint.first_transition(provider_origin,storage_service_id,checkpoint) VALUES($1,$2,$3)',
+      [subject.providerOrigin,subject.storageServiceId,winner]),{code:'42501'});
+    await assert.rejects(store.createIfAbsent(subject,Buffer.from(JSON.stringify({wrong:true}))),{code:'STORAGE_CHECKPOINT_STORE_REFUSED'});
     await writer.query("SET synchronous_commit='off'");
     await assert.rejects(store.createIfAbsent(subject,winner),{code:'STORAGE_CHECKPOINT_STORE_REFUSED'});
     await writer.query("SET synchronous_commit='on'");
@@ -83,6 +91,6 @@ if(mode==='create'){
     try{process.env.NODE_ENV='production';await assert.rejects(store.read(subject));}
     finally{process.env.NODE_ENV=before;}
     assert.deepEqual(await store.read(subject),winner);
-    console.log('INDEPENDENT_CHECKPOINT_STORE actualPg18=true separateProcesses=true oneWinner=true conflictingWriteRefused=true roleMutationDenied=true durabilitySettingRefused=true fixtureOnly=true independentCustody=false');
+    console.log('INDEPENDENT_CHECKPOINT_STORE actualPg18=true separateProcesses=true oneWinner=true conflictingWriteRefused=true roleMutationDenied=true sqlCrossSubjectRefused=true malformedBytesRefused=true durabilitySettingRefused=true fixtureOnly=true independentCustody=false');
   });
 }else throw Error('Unknown proof mode');

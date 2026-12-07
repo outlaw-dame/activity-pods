@@ -5,6 +5,7 @@
 import {Buffer} from 'node:buffer';
 const UUID=/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u;
 const HEX=/^[a-f0-9]{64}$/u;
+const PINS='providerOrigin,storageServiceId,previousGenerationId,previousCheckpointSha256,candidateGenerationId,operationId,proposalSha256,operatorKeySha256,witnessKeySha256,receiptSha256';
 const DB='paper_independent_checkpoint_test';
 const READER='paper_checkpoint_reader';
 const WRITER='paper_checkpoint_writer';
@@ -24,7 +25,13 @@ function bytesFor(value,subject){
   if(!r||Object.keys(r).join(',')!=='expected,versionId,provider,endpoint,bucket,authorityKeySha256'||
      !Buffer.from(JSON.stringify(r)).equals(bytes)||r.expected?.providerOrigin!==subject.providerOrigin||
      r.expected?.storageServiceId!==subject.storageServiceId||
-     typeof r.authorityKeySha256!=='string'||!HEX.test(r.authorityKeySha256))fail();
+     Object.keys(r.expected).join(',')!==PINS||
+     !['previousGenerationId','candidateGenerationId','operationId'].every(k=>typeof r.expected[k]==='string'&&UUID.test(r.expected[k]))||
+     new Set([subject.storageServiceId,r.expected.previousGenerationId,r.expected.candidateGenerationId,r.expected.operationId]).size!==4||
+     !['previousCheckpointSha256','proposalSha256','operatorKeySha256','witnessKeySha256','receiptSha256'].every(k=>typeof r.expected[k]==='string'&&HEX.test(r.expected[k])&&r.expected[k]!=='0'.repeat(64))||
+     ![r.versionId,r.provider,r.endpoint,r.bucket].every(v=>typeof v==='string'&&v.length>0&&Buffer.byteLength(v)<=512)||r.versionId==='null'||
+     typeof r.authorityKeySha256!=='string'||!HEX.test(r.authorityKeySha256)||r.authorityKeySha256==='0'.repeat(64)||
+     new Set([r.expected.operatorKeySha256,r.expected.witnessKeySha256,r.authorityKeySha256]).size!==3)fail();
   return bytes;
 }
 export function createDisposablePostgresCheckpointStore({subject,readClient,writeClient=null,fixtureOnly=false}={}){

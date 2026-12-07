@@ -17,6 +17,8 @@ CREATE TABLE paper_checkpoint.first_transition (
   provider_origin text NOT NULL CHECK (octet_length(provider_origin) BETWEEN 1 AND 256),
   storage_service_id uuid NOT NULL,
   checkpoint bytea NOT NULL CHECK (octet_length(checkpoint) BETWEEN 32 AND 4096),
+  CONSTRAINT fixture_subject_only CHECK (provider_origin='https://paper-checkpoint-fixture.example/provider'
+    AND storage_service_id='4a4806d3-dca8-4fb1-8b5e-96bc88809f13'::uuid),
   PRIMARY KEY (provider_origin,storage_service_id)
 );
 REVOKE ALL ON SCHEMA paper_checkpoint FROM PUBLIC;

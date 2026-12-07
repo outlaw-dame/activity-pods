@@ -25,7 +25,7 @@ describe('ADSP P1 Moleculer fabric configuration', () => {
     expect(config.registry).toEqual({ preferLocal: true });
     expect(config.serializer).toBeInstanceOf(RdfJSONSerializer);
     expect(config.serviceGroup).toBe('pod-cell');
-    expect(config.servicePatterns).toEqual(['services/*.js', 'services/!(utils)/**/*.js']);
+    expect(config.servicePatterns).toEqual(['services/*.{js,mts}', 'services/!(utils)/**/*.{js,mts}']);
   });
 
   test('production runner globs load real service schemas, never utility helpers', () => {
@@ -34,25 +34,36 @@ describe('ADSP P1 Moleculer fabric configuration', () => {
     const loaded = new Set(config.servicePatterns.flatMap(pattern =>
       glob.sync(pattern, { cwd, nodir: true })));
     expect(loaded.size).toBeGreaterThan(40);
-    expect(loaded.has('services/collective-consent-fence.service.js')).toBe(true);
-    expect(loaded.has('services/collective-reservations.service.js')).toBe(true);
+    expect(loaded.has('services/collective-consent-fence.service.mts')).toBe(true);
+    expect(loaded.has('services/collective-reservations.service.mts')).toBe(true);
     expect(loaded.has('services/sai/access-authorizations.js')).toBe(true);
     expect(loaded.has('services/core/auth.js')).toBe(true);
-    expect(loaded.has('services/utils/collective-release-gate.js')).toBe(false);
-    expect(loaded.has('services/utils/collective-consent-recovery.js')).toBe(false);
+    expect(loaded.has('services/utils/collective-release-gate.mts')).toBe(false);
+    expect(loaded.has('services/utils/collective-consent-recovery.mts')).toBe(false);
     expect([...loaded].some(x => x.startsWith('services/utils/'))).toBe(false);
+    // Services written in TypeScript (.mts) load alongside JavaScript ones, at the
+    // root and in subdirectories; nothing else under services/ is a service.
+    expect(loaded.has('services/blocked-collection-sharing-api.service.mts')).toBe(true);
+    expect(loaded.has('services/solid/storage.mts')).toBe(true);
     // Validate the exact glob selection without importing unrelated runtime
     // services into Jest (some contain ESM/native startup dependencies).
     // The Moleculer runner itself uses glob.sync from the same dependency.
-    expect([...loaded].every(x => x.endsWith('.js'))).toBe(true);
-    for (const file of ['services/collective-consent-fence.service.js',
-      'services/collective-reservations.service.js',
-      'services/collective-reservations-api.service.js',
-      'services/collective-provisioning-leases.service.js']) {
-      const schema = require(path.join(cwd, file));
+    expect([...loaded].every(x => x.endsWith('.js') || x.endsWith('.mts'))).toBe(true);
+    for (const file of ['services/collective-consent-fence.service.mts',
+      'services/collective-reservations.service.mts',
+      'services/collective-reservations-api.service.mts',
+      'services/collective-provisioning-leases.service.mts']) {
+      // TypeScript services: Moleculer's loader reads the default export.
+      const schema = require(path.join(cwd, file)).default;
       expect(typeof schema.name).toBe('string');
       expect(schema.name.length).toBeGreaterThan(0);
     }
+    // Moleculer's loader takes a module's default export when it has one
+    // (ServiceBroker.loadService); a TypeScript service's default export is the
+    // same schema as its named export.
+    const tsService = require(path.join(cwd, 'services/blocked-collection-sharing-api.service.mts'));
+    expect(tsService.default).toBe(tsService.BlockedCollectionSharingApiService);
+    expect(tsService.default.name).toBe('blocked-collection-sharing-api');
   });
 
   test('serializer and local-first registry policy are transport-independent', () => {

@@ -43,7 +43,7 @@ FUSEKI_URL=http://127.0.0.1:3399/ FUSEKI_ADMIN_PASSWORD=proof-admin node pod-pro
 - **a registered application holding `apods:QuerySparqlEndpoint`**, through the sandbox below;
 - **nobody else.** Anonymous callers, `system`, other users and Solid-OIDC clients that are not registered applications get 403 before any query runs.
 
-The application's query never reaches the Pod dataset. `services/utils/app-sparql-sandbox.js`:
+The application's query never reaches the Pod dataset. `services/utils/app-sparql-sandbox.mts`:
 
 1. takes the containers the application holds an `acl:Read` data authorization for in this Pod;
 2. keeps their local resources that WebACL lets the application read. When the container's default ACL names the application with `acl:Read`, one ASK covers all its resources, because SemApps WebACL inheritance is additive. Otherwise each resource goes through `webacl.resource.hasRights` as the application;

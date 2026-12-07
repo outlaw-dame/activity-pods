@@ -11,7 +11,9 @@ jest.mock('@semapps/activitypub', () => ({
   }
 }));
 
-const serviceDefinition = require('../services/activitypub-muted-collection.service');
+const {
+  ActivityPubMutedCollectionService: serviceDefinition
+} = require('../services/activitypub-muted-collection.service.mts');
 
 describe('activitypub-muted-collection service', () => {
   function createService(overrides = {}) {

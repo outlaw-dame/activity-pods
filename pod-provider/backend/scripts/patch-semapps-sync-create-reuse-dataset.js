@@ -1,7 +1,7 @@
 'use strict';
 
 // SemApps sync 1.3.6 (dist/services/synchronizer.js): the synchronizer's Create inbox handler
-// (ActivityPods services/sharing/synchronizer.js, podProvider mode) stores the post's object in every
+// (ActivityPods services/sharing/synchronizer.mts, podProvider mode) stores the post's object in every
 // local follower's Pod. For each follower it first calls isValid(), which runs
 // auth.account.findByWebId only to confirm the follower has a local account, then ldp.remote.store
 // without a dataset, which runs auth.account.findByWebId again to find the follower's dataset. Both are

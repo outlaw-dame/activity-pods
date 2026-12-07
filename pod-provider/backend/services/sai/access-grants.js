@@ -1,4 +1,4 @@
-const { findScopedRecord } = require('../utils/sai-scoped-lookup');
+const { findScopedRecord } = require('../utils/sai-scoped-lookup.mts');
 const { beforeSaiMutation } = require('../utils/atproto-sai-native-fence');
 const { ControlledContainerMixin, arrayOf } = require('@semapps/ldp');
 

@@ -1,4 +1,6 @@
-const serviceDefinition = require('../services/streaming-topic-authorization.service');
+const {
+  StreamingTopicAuthorizationService: serviceDefinition
+} = require('../services/streaming-topic-authorization.service.mts');
 
 function createService(overrides = {}) {
   return {

@@ -8,7 +8,9 @@ const {
   readBullScripts,
   resolveBullCommandsDir
 } = require('../scripts/adsp-p2-preload-bull-scripts');
-const preloadService = require('../services/adsp-p2-redis-script-preload.service');
+const {
+  AdspP2RedisScriptPreloadService: preloadService
+} = require('../services/adsp-p2-redis-script-preload.service.mts');
 
 describe('ADSP P2 Bull Redis script preload', () => {
   let tempDir;

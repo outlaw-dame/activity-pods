@@ -9,7 +9,7 @@
  * link to their private object.
  *
  * When the media pipeline reports a file's delivery URL through the internal
- * pipeline API (services/internal-media-pipeline-api.service.js), the pod
+ * pipeline API (services/internal-media-pipeline-api.service.mts), the pod
  * stores next to it an HMAC over the file URI and that URL, keyed by a
  * pod-only secret. A writer can change the URL but can't produce the HMAC for
  * the new one, and an HMAC copied from another file names that file. The pod

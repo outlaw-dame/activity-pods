@@ -1,7 +1,7 @@
 'use strict';
 
 const crypto = require('node:crypto');
-const api = require('../services/collective-reservations-api.service');
+const { CollectiveReservationsApiService: api } = require('../services/collective-reservations-api.service.mts');
 
 const principal = 'https://provider.example/users/alice#me';
 const app = 'https://client.example/app';

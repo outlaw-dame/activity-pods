@@ -15,10 +15,10 @@ assert.equal(process.env.PROVIDER_COLLECTIVES_CONSENT_BRIDGE_ENABLED, 'true',
   'SAI integration requires hooks enabled only inside disposable test process');
 const crypto = require('node:crypto');
 const access = require('../services/sai/access-authorizations');
-const registration = require('../services/sai/app-registrations');
-const fence = require('../services/collective-consent-fence.service');
-const reservation = require('../services/collective-reservations.service');
-const { reserveFingerprint } = require('../services/utils/collective-grant-claims');
+const { AppRegistrationsService: registration } = require('../services/sai/app-registrations.mts');
+const { CollectiveConsentFenceService: fence } = require('../services/collective-consent-fence.service.mts');
+const { CollectiveReservationsService: reservation } = require('../services/collective-reservations.service.mts');
+const { reserveFingerprint } = require('../services/utils/collective-grant-claims.mts');
 
 const origin = (process.env.FUSEKI_URL || 'http://127.0.0.1:3040').replace(/\/+$/u, '');
 const credentials = 'Basic ' + Buffer.from((process.env.FUSEKI_USER || 'admin') + ':' +

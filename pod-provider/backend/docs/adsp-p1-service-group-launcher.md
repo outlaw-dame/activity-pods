@@ -6,7 +6,7 @@ Phase 1 requires service groups to start independently rather than loading every
 
 ## Contract
 
-- `pod-cell` remains the production-preserving default and continues to resolve the existing `services/*.js services/**/*.js` globs.
+- `pod-cell` remains the production-preserving default and continues to resolve the full service globs (`services/*.{js,mts} services/!(utils)/**/*.{js,mts}`; helpers under `services/utils` are not services).
 - `p1-probe` resolves only `p1-fixtures/services/*.service.js`.
 - unknown groups fail closed in the fabric configuration.
 - selecting a non-default group changes only which service schemas the launcher passes to `moleculer-runner`; it does not change serializer, namespace, node identity or transporter semantics.

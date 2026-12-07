@@ -331,12 +331,12 @@ export async function inspectPortableStorageTransitionReceipt({expected,witnessP
 // receipt. Exact digest/version and fourth key are independently pinned.
 export async function inspectPortableStorageCheckpointCommitment({expected,commitmentPublicKey,commitmentSha256,versionId,
   provider,endpoint,approvedEndpoint=null,reader,commands,bucket,minRetentionDays=400,minRemainingDays=30,
-  clock=()=>Date.now()}={}){
+  clock=()=>Date.now(),abortSignal}={}){
   const pinned=pinStorageCheckpointCommitment(expected,commitmentPublicKey);
   if(!validVersion(versionId)||typeof commitmentSha256!=='string'||!HEX.test(commitmentSha256)||commitmentSha256==='0'.repeat(64))
     deny('PORTABLE_WORM_SAMPLE_INVALID');
   const sample=Object.freeze({key:pinned.key,versionId,sha256:commitmentSha256});
-  return inspectPortable({provider,endpoint,approvedEndpoint,reader,commands,bucket,sample,minRetentionDays,minRemainingDays,clock},
+  return inspectPortable({provider,endpoint,approvedEndpoint,reader,commands,bucket,sample,minRetentionDays,minRemainingDays,clock,abortSignal},
     Object.freeze({kind:'storage-checkpoint-commitment',key:pinned.key,expected:pinned.expected,commitmentPublicKey}));
 }
 // Fixed consumed-claim namespace; exact bytes are independently authorized.

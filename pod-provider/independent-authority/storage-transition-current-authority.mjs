@@ -6,7 +6,7 @@ import crypto from 'node:crypto';
 import {Buffer} from 'node:buffer';
 import {setTimeout,clearTimeout} from 'node:timers';
 import {pinStorageTransition,storageTransitionCurrentBody,STORAGE_TRANSITION_CURRENT_DOMAIN} from '../backend/candidates/atproto-signed-repo-proof/storage-transition-receipt.mjs';
-import {inspectPortableStorageTransitionReceipt} from '../backend/candidates/oauth-portable-s3-custody-readonly.mjs';
+import {inspectPortableStorageTransitionReceipt,inspectPortableStorageCheckpointCommitment} from '../backend/candidates/oauth-portable-s3-custody-readonly.mjs';
 import {storageCheckpointProvisionInput} from './storage-transition-checkpoint-provisioning.mjs';
 const DOMAIN=Buffer.from(STORAGE_TRANSITION_CURRENT_DOMAIN);
 const fail=()=>{throw Object.assign(Error('Storage checkpoint authority refused'),{code:'STORAGE_CHECKPOINT_AUTHORITY_REFUSED'});};
@@ -24,11 +24,16 @@ async function limited(action,ms){
 export function createDisposableStorageCheckpointAuthority({providerOrigin,storageServiceId,
   readCheckpoint,signBytes,authorityPublicKey,authorityKeySha256,witnessPublicKey,
   operatorPublicKey,grantSignature,notBeforeMs,expiresAtMs,
+  commitmentPublicKey,commitmentKeySha256,commitmentSha256,commitmentArchive,
   provider,endpoint,bucket,reader,commands,approvedEndpoint=null,fixtureOnly=false}={}){
   gate();
   if(fixtureOnly!==true||typeof readCheckpoint!=='function'||typeof signBytes!=='function'||
     pin(authorityPublicKey)!==authorityKeySha256||pin(witnessPublicKey)===authorityKeySha256||
     [authorityKeySha256,pin(witnessPublicKey)].includes(pin(operatorPublicKey))||
+    pin(commitmentPublicKey)!==commitmentKeySha256||
+    [authorityKeySha256,pin(witnessPublicKey),pin(operatorPublicKey)].includes(commitmentKeySha256)||
+    typeof commitmentSha256!=='string'||!/^[a-f0-9]{64}$/u.test(commitmentSha256)||commitmentSha256==='0'.repeat(64)||
+    !commitmentArchive||typeof commitmentArchive.reader?.send!=='function'||commitmentArchive.reader===reader||
     !Buffer.isBuffer(grantSignature)||grantSignature.length!==64||
     !Number.isSafeInteger(notBeforeMs)||!Number.isSafeInteger(expiresAtMs)||
     notBeforeMs<=0||expiresAtMs<=notBeforeMs||expiresAtMs-notBeforeMs>300000||
@@ -38,6 +43,10 @@ export function createDisposableStorageCheckpointAuthority({providerOrigin,stora
   // The approval comes from independent operator configuration, not the
   // writable checkpoint row or the incoming challenge. Snapshot the bytes.
   const operatorKeySha256=pin(operatorPublicKey),approval=Buffer.from(grantSignature);
+  const retainedArchive=Object.freeze({provider:commitmentArchive.provider,endpoint:commitmentArchive.endpoint,
+    approvedEndpoint:commitmentArchive.approvedEndpoint??null,bucket:commitmentArchive.bucket,
+    versionId:commitmentArchive.versionId,reader:commitmentArchive.reader,commands:commitmentArchive.commands});
+  const digest=b=>crypto.createHash('sha256').update(b).digest('hex');
   const subject=Object.freeze({providerOrigin,storageServiceId});
   async function read(){
     const raw=await limited(signal=>readCheckpoint(subject,signal),1500);
@@ -55,7 +64,11 @@ export function createDisposableStorageCheckpointAuthority({providerOrigin,stora
         notBeforeMs,expiresAtMs}),operatorPublicKey,approval))fail();
     // Historical approval is evidence of an approved exact value, not
     // proof of commit time or permission to create after grant expiry.
-    return {bytes,expected,key,versionId:record.versionId};
+    const input=storageCheckpointProvisionInput({checkpointBytes:bytes,authorityKeySha256,notBeforeMs,expiresAtMs});
+    const commitmentExpected=Object.freeze({providerOrigin,storageServiceId,checkpointSha256:digest(bytes),
+      approvalSha256:digest(Buffer.concat([input,approval])),operatorKeySha256,witnessKeySha256:expected.witnessKeySha256,
+      authorityKeySha256,commitmentKeySha256,notBeforeMs,expiresAtMs});
+    return {bytes,expected,key,versionId:record.versionId,commitmentExpected};
   }
   async function inspect(c){
     const result=await inspectPortableStorageTransitionReceipt({expected:c.expected,witnessPublicKey,versionId:c.versionId,
@@ -63,6 +76,20 @@ export function createDisposableStorageCheckpointAuthority({providerOrigin,stora
     if(result.receiptVerified!==true||result.versionId!==c.versionId||result.payloadSha256!==c.expected.receiptSha256||
       result.evidence.operationId!==c.expected.operationId||
       !Number.isSafeInteger(result.evidence.observedAtMs)||result.evidence.observedAtMs>=expiresAtMs)fail();
+    return result.evidence.observedAtMs;
+  }
+  async function inspectCommitment(c){
+    const result=await inspectPortableStorageCheckpointCommitment({...retainedArchive,expected:c.commitmentExpected,
+      commitmentPublicKey,commitmentSha256});
+    if(result.receiptVerified!==true||result.payloadSha256!==commitmentSha256||
+       result.versionId!==retainedArchive.versionId||result.evidence.commitmentSignatureVerified!==true||
+       result.evidence.checkpointSha256!==c.commitmentExpected.checkpointSha256||
+       result.evidence.approvalSha256!==c.commitmentExpected.approvalSha256)fail();
+    return result.evidence.observedAtMs;
+  }
+  async function inspectBoth(c){
+    const [receiptAt,commitmentAt]=await Promise.all([inspect(c),inspectCommitment(c)]);
+    if(!Number.isSafeInteger(commitmentAt)||commitmentAt<receiptAt)fail();
   }
   async function respond(challenge){
     try{
@@ -74,24 +101,24 @@ export function createDisposableStorageCheckpointAuthority({providerOrigin,stora
         if(!d||!d.enumerable||!Object.hasOwn(d,'value')||typeof d.value!=='string')fail();
         return [k,d.value];
       }));
-      if(snapshot.kind!=='paper.storage.transition-current.challenge.v1'||
+      if(snapshot.kind!=='paper.storage.transition-current.challenge.v2'||
          snapshot.providerOrigin!==providerOrigin||snapshot.storageServiceId!==storageServiceId||
          !/^[A-Za-z0-9_-]{43}$/u.test(snapshot.nonce)||Buffer.from(snapshot.nonce,'base64url').toString('base64url')!==snapshot.nonce)fail();
       const started=Date.now(),elapsed=process.hrtime.bigint();
       const c=await read();
-      await inspect(c);
+      await inspectBoth(c);
       if(!c.bytes.equals((await read()).bytes))fail();
       const issuedAtMs=Date.now();
       if(issuedAtMs<started)fail();
       const body=storageTransitionCurrentBody({expected:c.expected,key:c.key,versionId:c.versionId,
-        provider,endpoint,bucket,nonce:snapshot.nonce,issuedAtMs});
+        provider,endpoint,bucket,nonce:snapshot.nonce,issuedAtMs,commitmentSha256});
       const input=Buffer.concat([DOMAIN,body]);
       gate();
       const signed=await limited(signal=>signBytes(Buffer.from(input),signal),1500);
       if(!Buffer.isBuffer(signed)||signed.length!==64)fail();
       const signature=Buffer.from(signed);
       if(!crypto.verify(null,input,authorityPublicKey,signature))fail();
-      await inspect(c);
+      await inspectBoth(c);
       if(!c.bytes.equals((await read()).bytes)||Date.now()<issuedAtMs||
         Date.now()-started>12000||process.hrtime.bigint()-elapsed>12000000000n)fail();
       gate();

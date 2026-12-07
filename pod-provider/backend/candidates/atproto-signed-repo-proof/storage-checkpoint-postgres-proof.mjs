@@ -90,7 +90,17 @@ if(mode==='create'){
     readOnly=await openDisposableVerifiedCheckpointStore(config);
     assert.equal(store.query,undefined);assert.equal(readOnly.query,undefined);
     assert.equal(readOnly.createIfAbsent,undefined);
-    await proveSignedCheckpointPersistence({subject,store,readOnly});
+    const admin=connect('paper_checkpoint_fixture_admin','fixture_admin_local_only');
+    try{
+      await admin.connect();
+      const identity=await admin.query("SELECT current_database() AS db,current_user AS role");
+      assert.deepEqual(identity.rows,[{db:'paper_independent_checkpoint_test',role:'paper_checkpoint_fixture_admin'}]);
+      const mutateFixture=async bytes=>{
+        await admin.query('DELETE FROM paper_checkpoint.first_transition WHERE provider_origin=$1 AND storage_service_id=$2',[subject.providerOrigin,subject.storageServiceId]);
+        if(bytes!==null)await admin.query('INSERT INTO paper_checkpoint.first_transition(provider_origin,storage_service_id,checkpoint) VALUES($1,$2,$3)',[subject.providerOrigin,subject.storageServiceId,bytes]);
+      };
+      await proveSignedCheckpointPersistence({subject,store,readOnly,mutateFixture});
+    }finally{await admin.end();}
     const reads=await Promise.allSettled([store.read(subject),store.read(subject)]);
     assert.equal(reads.filter(x=>x.status==='fulfilled').length,1);
     assert.equal(reads.filter(x=>x.status==='rejected').length,1);

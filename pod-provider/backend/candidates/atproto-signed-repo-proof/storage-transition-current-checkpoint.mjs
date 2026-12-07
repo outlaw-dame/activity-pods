@@ -25,7 +25,7 @@ async function bounded(action,ms){
   finally{clearTimeout(timer);controller.abort();}
 }
 export async function reconcileStorageTransitionCurrent({client,archive,authorityPublicKey,
-  authorityKeySha256,requestCheckpoint}={}){
+  authorityKeySha256,commitmentSha256,requestCheckpoint}={}){
   try{
     // Explicit test-only gate until external custody and deployment qualify.
     if(process.env.NODE_ENV!=='test'||process.env.PAPER_HOSTED_RESERVATION_TLS_FIXTURE!=='confirmed')deny();
@@ -33,6 +33,7 @@ export async function reconcileStorageTransitionCurrent({client,archive,authorit
     const version=archive.versionId;
     if(typeof version!=='string'||!version.length||version==='null'||Buffer.byteLength(version)>512||
        typeof requestCheckpoint!=='function'||keyPin(authorityPublicKey)!==authorityKeySha256||
+       typeof commitmentSha256!=='string'||!/^[a-f0-9]{64}$/u.test(commitmentSha256)||commitmentSha256==='0'.repeat(64)||
        [p.operatorKeySha256,p.witnessKeySha256].includes(authorityKeySha256))deny();
     const scope=Object.freeze({...archive,expected:p,versionId:version});
     const archiveIdentity=[scope.provider,scope.endpoint,scope.bucket];
@@ -57,16 +58,16 @@ export async function reconcileStorageTransitionCurrent({client,archive,authorit
     // never sign a proposed checkpoint supplied by the caller. Only send a
     // subject and fresh nonce; compare the returned pins locally.
     const nonce=crypto.randomBytes(32).toString('base64url'),started=Date.now(),elapsed=process.hrtime.bigint();
-    const challenge=Object.freeze({kind:'paper.storage.transition-current.challenge.v1',
+    const challenge=Object.freeze({kind:'paper.storage.transition-current.challenge.v2',
       providerOrigin:p.providerOrigin,storageServiceId:p.storageServiceId,nonce});
     const reply=await bounded(signal=>requestCheckpoint(challenge,signal),5000);
     if(!reply||!Buffer.isBuffer(reply.body)||reply.body.length>4096||reply.body.length<32||
        !Buffer.isBuffer(reply.signature)||reply.signature.length!==64)deny();
     const body=Buffer.from(reply.body),signature=Buffer.from(reply.signature);
     const r=JSON.parse(body.toString('utf8'));
-    if(!Buffer.from(JSON.stringify(r)).equals(body)||!Array.isArray(r)||r.length!==21)deny();
+    if(!Buffer.from(JSON.stringify(r)).equals(body)||!Array.isArray(r)||r.length!==22)deny();
     const issued=r[20],canonical=storageTransitionCurrentBody({expected:p,key,versionId:version,
-      provider:archiveIdentity[0],endpoint:archiveIdentity[1],bucket:archiveIdentity[2],nonce,issuedAtMs:issued});
+      provider:archiveIdentity[0],endpoint:archiveIdentity[1],bucket:archiveIdentity[2],nonce,issuedAtMs:issued,commitmentSha256});
     if(!Number.isSafeInteger(issued)||issued<started||issued>Date.now()||
        !body.equals(canonical)||
        !crypto.verify(null,Buffer.concat([DOMAIN,body]),authorityPublicKey,signature))deny();
@@ -75,7 +76,7 @@ export async function reconcileStorageTransitionCurrent({client,archive,authorit
     if(process.env.NODE_ENV!=='test'||process.env.PAPER_HOSTED_RESERVATION_TLS_FIXTURE!=='confirmed')deny();
     if(now<issued||now-started>15000||process.hrtime.bigint()-elapsed>15000000000n)deny();
     return Object.freeze({outcome:'current_transition_checkpoint_matched',operationId:p.operationId,
-      receiptSha256:p.receiptSha256,versionId:version,challengeResponseVerified:true,
+      receiptSha256:p.receiptSha256,versionId:version,commitmentSha256,challengeResponseVerified:true,
       localReservationMatched:true,independentHighWaterVerified:false,writerFenceEnforced:false,
       generationActivated:false,canonicalCompletionAuthorized:false});
   }catch{deny();}

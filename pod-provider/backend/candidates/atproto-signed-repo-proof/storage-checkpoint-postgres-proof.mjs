@@ -70,6 +70,9 @@ if(mode==='create'){
   const refused={code:'STORAGE_CHECKPOINT_SESSION_REFUSED'};
   await assert.rejects(openDisposableVerifiedCheckpointStore({...config,caSha256:'0'.repeat(64)}),refused);
   await assert.rejects(openDisposableVerifiedCheckpointStore({...config,writerPassword:readerPassword}),refused);
+  const oldTls=process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+  try{process.env.NODE_TLS_REJECT_UNAUTHORIZED='0';await assert.rejects(openDisposableVerifiedCheckpointStore(config),refused);}
+  finally{if(oldTls===undefined)delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;else process.env.NODE_TLS_REJECT_UNAUTHORIZED=oldTls;}
   const unrelatedPem=await fs.readFile(process.env.PAPER_CHECKPOINT_WRONG_CA_FILE,'utf8');
   const unrelatedPin=crypto.createHash('sha256').update(new crypto.X509Certificate(unrelatedPem).raw).digest('hex');
   await assert.rejects(openDisposableVerifiedCheckpointStore({...config,caPem:unrelatedPem,caSha256:unrelatedPin}),refused);
@@ -88,12 +91,20 @@ if(mode==='create'){
     assert.equal(store.query,undefined);assert.equal(readOnly.query,undefined);
     assert.equal(readOnly.createIfAbsent,undefined);
     await proveSignedCheckpointPersistence({subject,store,readOnly});
+    const reads=await Promise.allSettled([store.read(subject),store.read(subject)]);
+    assert.equal(reads.filter(x=>x.status==='fulfilled').length,1);
+    assert.equal(reads.filter(x=>x.status==='rejected').length,1);
+    assert.ok((await store.read(subject)).length>32);
     const old=process.env.NODE_ENV;
     try{process.env.NODE_ENV='production';await assert.rejects(store.read(subject));}
     finally{process.env.NODE_ENV=old;}
-    await store.close();
+    const inFlight=store.read(subject);
+    const refusedAfterClose=assert.rejects(inFlight);
+    const closing=store.close();
+    assert.equal(store.close(),closing);
+    await Promise.all([refusedAfterClose,closing]);
     await assert.rejects(store.read(subject));
-    console.log('CHECKPOINT_VERIFIED_SESSIONS actualPg18=true pinnedCA=true tlsHostnameVerified=true wrongCARefused=true plaintextRefused=true privateAutocommitSessions=true rawQueryUnavailable=true closedSessionRefused=true independentCustody=false');
+    console.log('CHECKPOINT_VERIFIED_SESSIONS actualPg18=true pinnedCA=true tlsHostnameVerified=true wrongCARefused=true plaintextRefused=true privateAutocommitSessions=true rawQueryUnavailable=true unsafeTlsEnvironmentRefused=true concurrentReadRefused=true inFlightClosureRefused=true closedSessionRefused=true independentCustody=false');
   }finally{await Promise.allSettled([store.close(),readOnly?.close()]);}
 }else if(mode==='race'){
   await clients(async(store,reader,writer)=>{

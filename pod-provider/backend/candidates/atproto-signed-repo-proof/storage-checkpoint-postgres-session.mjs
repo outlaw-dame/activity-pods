@@ -16,11 +16,12 @@ function gate(fixtureOnly){
 const validPassword=p=>typeof p==='string'&&/^[a-f0-9]{64}$/u.test(p);
 export async function openDisposableVerifiedCheckpointStore({subject,caPem,caSha256,readerPassword,
   writerPassword=null,fixtureOnly=false}={}){
-  const sessions=[];let closed=false;
-  const close=async()=>{
-    if(closed)return;
+  const sessions=[];let closed=false,closing;
+  const close=()=>{
+    if(closing)return closing;
     closed=true;
-    await Promise.allSettled(sessions.map(client=>client.end()));
+    closing=Promise.allSettled(sessions.map(client=>client.end())).then(()=>undefined);
+    return closing;
   };
   try{
     gate(fixtureOnly);
@@ -48,8 +49,12 @@ export async function openDisposableVerifiedCheckpointStore({subject,caPem,caSha
         gate(fixtureOnly);
         if(closed||broken||pending)fail();
         pending=true;
-        try{return await client.query(query);}
-        catch{broken=true;fail();}
+        try{
+          const result=await client.query(query);
+          gate(fixtureOnly);
+          if(closed||broken)fail();
+          return result;
+        }catch{broken=true;fail();}
         finally{pending=false;}
       }});
     };

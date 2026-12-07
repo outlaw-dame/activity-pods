@@ -64,6 +64,7 @@ export async function proveSignedCheckpointPersistence({subject,store,readOnly,m
   const initBytes=storageCheckpointInitializationClaimBytes({subject,checkpointBytes,
     grantInput:storageCheckpointProvisionInput({checkpointBytes,authorityKeySha256,notBeforeMs,expiresAtMs}),grantSignature});
   const initTransport=makeImmutableClaimTransport({subject,kind:'initialization',bytes:initBytes,operator,notBeforeMs,expiresAtMs});
+  try{
   const initializationClaim=initTransport.open();
   const provision={...options,checkpointStore:wrapped,initializationClaim};
   await assert.rejects(provisionDisposableStorageCheckpoint({...provision,grantSignature:Buffer.alloc(64)}),refused);
@@ -88,6 +89,7 @@ export async function proveSignedCheckpointPersistence({subject,store,readOnly,m
       commitmentSha256:commitment.config.commitmentSha256,provider:publicationArchive.provider,endpoint:publicationArchive.endpoint,
       bucket:publicationArchive.bucket,notBeforeMs,expiresAtMs}),publicationSignature]))});
   const publicationTransport=makeImmutableClaimTransport({subject,kind:'publication',bytes:publicationBytes,operator,notBeforeMs,expiresAtMs});
+  try{
   const publicationClaim=publicationTransport.open();
   const publish={...options,...commitment.config,readCheckpoint:readOnly.read,initializationClaim: initTransport.open({writer:null,retainedVersionId:initTransport.versionId}),
     publicationClaim,commitmentBytes:commitment.raw,publicationSignature,publicationArchive};
@@ -181,4 +183,6 @@ export async function proveSignedCheckpointPersistence({subject,store,readOnly,m
   assert.equal(signCalls,2);
   assert.deepEqual(await readOnly.read(subject),checkpointBytes);
   console.log('SIGNED_CHECKPOINT_PERSISTENCE actualPg18=true actualEd25519=true lostAckAfterCommit=true exactIdempotentReadback=true independentApprovalRequired=true otherApprovedValueRefused=true wrongOperatorRefused=true expiredWriteRefused=true historicalReadOnlyApproval=true exactRetainedGrantRequired=true actualMissingAndConflictingRowRefused=true consumedClaimReseedRefused=true commitmentHistoryRefused=true commitmentPredatingReceiptRefused=true distinctCommitmentKeyRequired=true futureApprovalRefused=true approvalPredatingReceiptRefused=true syntheticS3=true independentCustody=false generationActivated=false');
+  }finally{publicationTransport.cleanup();}
+  }finally{initTransport.cleanup();}
 }

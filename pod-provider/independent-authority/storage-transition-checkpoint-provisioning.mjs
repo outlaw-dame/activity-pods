@@ -32,6 +32,12 @@ export function storageCheckpointProvisionInput({checkpointBytes,authorityKeySha
     authorityKeySha256,notBeforeMs,expiresAtMs]))]);
 }
 
+// Shared exact marker encoding; no storage or authorization side effects.
+export function storageCheckpointInitializationClaimBytes({subject,checkpointBytes,grantInput,grantSignature}){
+  return Buffer.from(JSON.stringify([1,'paper.storage.checkpoint-initialization-consumed.v1',
+    subject.providerOrigin,subject.storageServiceId,sha(checkpointBytes),sha(Buffer.concat([grantInput,grantSignature]))]));
+}
+
 export async function provisionDisposableStorageCheckpoint({expected,witnessPublicKey,operatorPublicKey,
   authorityPublicKey,authorityKeySha256,versionId,provider,endpoint,bucket,approvedEndpoint=null,
   reader,commands,checkpointStore,initializationClaim,grantSignature,notBeforeMs,expiresAtMs,fixtureOnly=false}={}){
@@ -64,8 +70,7 @@ export async function provisionDisposableStorageCheckpoint({expected,witnessPubl
          !crypto.verify(null,input,operatorPublicKey,signature))fail();
     };
     const subject=Object.freeze({providerOrigin:pinned.providerOrigin,storageServiceId:pinned.storageServiceId});
-    const claimBytes=Buffer.from(JSON.stringify([1,'paper.storage.checkpoint-initialization-consumed.v1',
-      subject.providerOrigin,subject.storageServiceId,sha(bytes),sha(Buffer.concat([input,signature]))]));
+    const claimBytes=storageCheckpointInitializationClaimBytes({subject,checkpointBytes:bytes,grantInput:input,grantSignature:signature});
     const readClaim=async()=>{
       const value=await limited(signal=>initializationClaim.read(subject,signal),1500);
       admit();

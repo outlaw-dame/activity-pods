@@ -264,3 +264,29 @@ test('withdrawn operator gate between preflight and PUT refuses',async()=>{
     assert.equal(writes.length,0);
   }finally{restore();}
 });
+
+test('a transport that ignores cancellation cannot return a winning late ACK', {timeout:12000}, async()=>{
+  const restore=withGate(true);
+  const {options,writes}=mock();
+  const original=options.writer.send;
+  let lateSignal;
+  const keepAlive=setTimeout(()=>{},10000);
+  try{
+    options.writer.send=async (command,opts)=>{
+      if(writes.length===0){
+        lateSignal=opts.abortSignal;
+        const value=await original(command,opts);
+        // The server-side simulated write succeeds but its transport never
+        // settles before cancellation. No third PUT or readback acceptance.
+        await new Promise(resolve=>{
+          if(lateSignal.aborted)resolve();
+          else lateSignal.addEventListener('abort',()=>setTimeout(resolve,10),{once:true});
+        });
+        return value;
+      }
+      return original(command,opts);
+    };
+    await refused(()=>probeDisposableS3ConditionalCreate(options),'PORTABLE_WORM_WRITE_AMBIGUOUS');
+    assert.equal(lateSignal.aborted,true);assert.equal(writes.length,2);
+  }finally{clearTimeout(keepAlive);restore();}
+});

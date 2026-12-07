@@ -126,14 +126,18 @@ export async function probeDisposableS3ConditionalCreate({
     deny('PORTABLE_WORM_WRITE_INITIAL_HISTORY_UNSAFE');
   await Promise.all([assertSingleAttempt(reader),assertSingleAttempt(writer)]);
   if(process.env.PAPER_PORTABLE_WORM_WRITE_DISPOSABLE!=='confirmed')deny('PORTABLE_WORM_WRITE_CONFIGURATION_UNSAFE');
+  const admitted=()=>process.env.PAPER_PORTABLE_WORM_WRITE_DISPOSABLE==='confirmed';
   async function attempt(bytes){
     try{
-      const result=await bounded(signal=>writer.send(new commands.PutObjectCommand({
+      const result=await bounded(signal=>{
+        if(!admitted())deny('PORTABLE_WORM_WRITE_CONFIGURATION_UNSAFE');
+        return writer.send(new commands.PutObjectCommand({
         Bucket:bucket,Key:key,Body:bytes,IfNoneMatch:'*',
         ContentType:'application/octet-stream',
         ContentMD5:crypto.createHash('md5').update(bytes).digest('base64'),
         ChecksumSHA256:crypto.createHash('sha256').update(bytes).digest('base64')
-      }),{abortSignal:signal}));
+      }),{abortSignal:signal});
+      });
       if(![200,201].includes(result?.$metadata?.httpStatusCode)||
          !validVersion(result?.VersionId))
         deny('PORTABLE_WORM_WRITE_ACK_UNVERIFIED');
@@ -160,7 +164,7 @@ export async function probeDisposableS3ConditionalCreate({
   const certified=await inspectPortableS3ObjectLock({
     ...config,sample:{key,versionId:approved.version,sha256}
   });
-  if(certified.receiptVerified!==true||certified.versionId!==approved.version||
+  if(!admitted()||certified.receiptVerified!==true||certified.versionId!==approved.version||
      certified.payloadSha256!==sha256||certified.retentionDays<400||
      certified.releaseAccepted!==false)
     deny('PORTABLE_WORM_WRITE_READBACK_UNVERIFIED');

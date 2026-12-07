@@ -79,6 +79,17 @@ export async function proveImmutableCheckpointClaims({subject,operator,notBefore
   const absent=make(),z=absent.open();absent.setFault('before-put');
   await assert.rejects(z.consumeIfAbsent(subject,bytes),denied);absent.setFault('');
   await assert.rejects(z.consumeIfAbsent(subject,bytes),denied);assert.equal(absent.puts(),1);
+  const corrupt=make(),poisoned=corrupt.open();
+  corrupt.setFault('truncated');await assert.rejects(poisoned.read(subject),denied);
+  corrupt.setFault('');assert.equal(await poisoned.read(subject),null);
+  await assert.rejects(poisoned.consumeIfAbsent(subject,bytes),denied);assert.equal(corrupt.puts(),0);
+  const interrupted=make(),controller=new globalThis.AbortController();
+  const slowReader={...interrupted.config.reader,async send(c,options){
+    if(c.name==='ListObjectVersionsCommand'){controller.abort();return {IsTruncated:false,Versions:[]};}
+    return interrupted.config.reader.send(c,options);
+  }};
+  await assert.rejects(interrupted.open({reader:slowReader}).consumeIfAbsent(subject,bytes,controller.signal),denied);
+  assert.equal(interrupted.puts(),0);
   const unsafe=make();unsafe.setFault('retry');await assert.rejects(unsafe.open().consumeIfAbsent(subject,bytes),denied);assert.equal(unsafe.puts(),0);
   const clock=Date.now;
   try{Date.now=()=>expiresAtMs+1000;assert.deepEqual(await recovery.read(subject),bytes);
@@ -86,5 +97,5 @@ export async function proveImmutableCheckpointClaims({subject,operator,notBefore
   }finally{Date.now=clock;}
   const aborted=new globalThis.AbortController();aborted.abort();
   await assert.rejects(unsafe.open().read(subject,aborted.signal),denied);
-  console.log('IMMUTABLE_CHECKPOINT_CLAIM actualAdapter=true exactSubject=true crossSubjectRefused=true exactBytes=true conditionalRaceOneWinner=true pinnedRecovery=true signedVersionPinRequired=true expiredReadOnlyRecovery=true expiredWriteRefused=true lostAckNoWinner=true noRetry=true archiveFaultsRefused=true syntheticS3=true independentCustody=false');
+  console.log('IMMUTABLE_CHECKPOINT_CLAIM actualAdapter=true exactSubject=true crossSubjectRefused=true exactBytes=true conditionalRaceOneWinner=true pinnedRecovery=true signedVersionPinRequired=true expiredReadOnlyRecovery=true expiredWriteRefused=true lostAckNoWinner=true noRetry=true archiveFaultsRefused=true ambiguousHistoryWriteBlocked=true inFlightAbortNoWrite=true syntheticS3=true independentCustody=false');
 }

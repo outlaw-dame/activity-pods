@@ -59,7 +59,7 @@ export function createDisposableImmutableCheckpointClaim({subject,kind,expectedB
   if(writer===null&&!crypto.verify(null,storageCheckpointClaimRecoveryInput({authorizationInput:input,
     authorizationSignature:signature,retainedVersionId}),operatorPublicKey,Buffer.from(recoverySignature)))fail();
   const base=Object.freeze({provider,endpoint,approvedEndpoint,bucket,reader,commands});
-  let observedVersion=retainedVersionId,attempted=false;
+  let observedVersion=retainedVersionId,attempted=false,writeBlocked=false;
   function admit(s,signal,writing=false){
     gate(fixtureOnly);
     const fixed=pinCheckpointClaimSubject(s),now=Date.now();
@@ -103,18 +103,25 @@ export function createDisposableImmutableCheckpointClaim({subject,kind,expectedB
     return version;
   }
   async function read(s,signal){
-    try{return await inspect(s,signal)===null?null:Buffer.from(bytes);}catch{fail();}
+    // Reject foreign subjects before changing local state. A failure of a
+    // validly scoped remote read is ambiguous; never turn it into a later
+    // write opportunity on this instance. Historical reads may still recover.
+    try{admit(s,signal);}catch{fail();}
+    try{return await inspect(s,signal)===null?null:Buffer.from(bytes);}
+    catch{writeBlocked=true;fail();}
   }
   async function consumeIfAbsent(s,value,signal){
     try{
       admit(s,signal,true);
-      if(writer===null||attempted||observedVersion!==null||!Buffer.isBuffer(value)||!bytes.equals(value))fail();
+      if(writer===null||attempted||writeBlocked||observedVersion!==null||!Buffer.isBuffer(value)||!bytes.equals(value))fail();
       // Reserve the attempt before asynchronous work; never reset it.
       attempted=true;
       if(await inspect(s,signal)!==null)return Object.freeze({created:false});
       await one(writer,signal);admit(s,signal,true);
+      if(writeBlocked||observedVersion!==null)fail();
       const ack=await bounded(abortSignal=>{
         admit(s,abortSignal,true);
+        if(writeBlocked||observedVersion!==null)fail();
         return writer.send(new commands.PutObjectCommand({Bucket:bucket,Key:p.key,Body:Buffer.from(bytes),
           IfNoneMatch:'*',ContentType:'application/octet-stream',ContentMD5:crypto.createHash('md5').update(bytes).digest('base64')}),
           {abortSignal});

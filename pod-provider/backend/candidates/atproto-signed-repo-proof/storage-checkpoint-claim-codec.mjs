@@ -26,7 +26,8 @@ export function storageCheckpointClaimBytes({subject,kind,payloadSha256,approval
 export function pinStorageCheckpointClaim({subject,kind,bytes}){
   const p=pinCheckpointClaimSubject(subject);
   if(!Buffer.isBuffer(bytes)||bytes.length<32||bytes.length>1024)fail();
-  const raw=Buffer.from(bytes),r=JSON.parse(raw.toString('utf8'));
+  const raw=Buffer.from(bytes);let r;
+  try{r=JSON.parse(raw.toString('utf8'));}catch{fail();}
   if(!Array.isArray(r)||r.length!==6||!raw.equals(storageCheckpointClaimBytes({subject:p,kind,payloadSha256:r[4],approvalSha256:r[5]})))fail();
   const scope=sha(Buffer.concat([Buffer.from('paper:storage-checkpoint-claim:provider:v1\0'),Buffer.from(p.providerOrigin)]));
   return Object.freeze({subject:p,kind,key:'paper/storage-witness/checkpoint-claim/v1/'+scope+'/'+p.storageServiceId+'/'+kind,sha256:sha(raw)});

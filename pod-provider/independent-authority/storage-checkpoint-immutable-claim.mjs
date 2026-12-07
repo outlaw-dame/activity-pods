@@ -19,19 +19,27 @@ export function storageCheckpointClaimAuthorizationInput({subject,kind,bytes,pro
   return Buffer.concat([Buffer.from('paper:storage-checkpoint-claim-archive:v1\0'),
     Buffer.from(JSON.stringify([1,p.key,p.sha256,provider,endpoint,bucket,operatorKeySha256,notBeforeMs,expiresAtMs]))]);
 }
+// A recovery pin cannot be substituted independently of the original archive authorization.
+export function storageCheckpointClaimRecoveryInput({authorizationInput,authorizationSignature,retainedVersionId}){
+  if(!Buffer.isBuffer(authorizationInput)||!Buffer.isBuffer(authorizationSignature)||authorizationSignature.length!==64||!validVersion(retainedVersionId))fail();
+  return Buffer.concat([Buffer.from('paper:storage-checkpoint-claim-recovery:v1\0'),
+    Buffer.from(JSON.stringify([1,sha(Buffer.concat([authorizationInput,authorizationSignature])),retainedVersionId]))]);
+}
 async function bounded(action,signal,ms){
   const deadline=globalThis.AbortSignal.timeout(ms);
   const combined=signal===undefined?deadline:globalThis.AbortSignal.any([signal,deadline]);
   if(combined.aborted)fail();
   let abort;
   try{
-    return await Promise.race([Promise.resolve().then(()=>{if(combined.aborted)fail();return action(combined);}),
+    const result=await Promise.race([Promise.resolve().then(()=>{if(combined.aborted)fail();return action(combined);}),
       new Promise((_,reject)=>{abort=()=>reject(Error('claim deadline'));combined.addEventListener('abort',abort,{once:true});})]);
+    if(combined.aborted)fail();
+    return result;
   }finally{if(abort)combined.removeEventListener('abort',abort);}
 }
 export function createDisposableImmutableCheckpointClaim({subject,kind,expectedBytes,operatorPublicKey,operatorKeySha256,
   authorizationSignature,notBeforeMs,expiresAtMs,provider,endpoint,approvedEndpoint=null,bucket,
-  reader,writer=null,commands,retainedVersionId=null,fixtureOnly=false}={}){
+  reader,writer=null,commands,retainedVersionId=null,recoverySignature=null,fixtureOnly=false}={}){
   gate(fixtureOnly);
   const bytes=Buffer.isBuffer(expectedBytes)?Buffer.from(expectedBytes):null;
   const p=pinStorageCheckpointClaim({subject,kind,bytes});
@@ -41,13 +49,15 @@ export function createDisposableImmutableCheckpointClaim({subject,kind,expectedB
      expiresAtMs<=notBeforeMs||expiresAtMs-notBeforeMs>300000||
      typeof bucket!=='string'||!/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/u.test(bucket)||
      typeof reader?.send!=='function'||(writer!==null&&(writer===reader||typeof writer.send!=='function'||retainedVersionId!==null))||
-     (retainedVersionId!==null&&!validVersion(retainedVersionId))||
+     (writer===null?(!validVersion(retainedVersionId)||!Buffer.isBuffer(recoverySignature)||recoverySignature.length!==64):recoverySignature!==null)||
      ['GetBucketVersioningCommand','GetObjectLockConfigurationCommand','ListObjectVersionsCommand','HeadObjectCommand',
        'GetObjectRetentionCommand','GetObjectCommand',...(writer===null?[]:['PutObjectCommand'])].some(n=>typeof commands?.[n]!=='function'))fail();
   const signature=Buffer.from(authorizationSignature);
   const input=storageCheckpointClaimAuthorizationInput({subject:p.subject,kind,bytes,provider,endpoint,bucket,
     operatorKeySha256,notBeforeMs,expiresAtMs});
   if(!crypto.verify(null,input,operatorPublicKey,signature))fail();
+  if(writer===null&&!crypto.verify(null,storageCheckpointClaimRecoveryInput({authorizationInput:input,
+    authorizationSignature:signature,retainedVersionId}),operatorPublicKey,Buffer.from(recoverySignature)))fail();
   const base=Object.freeze({provider,endpoint,approvedEndpoint,bucket,reader,commands});
   let observedVersion=retainedVersionId,attempted=false;
   function admit(s,signal,writing=false){

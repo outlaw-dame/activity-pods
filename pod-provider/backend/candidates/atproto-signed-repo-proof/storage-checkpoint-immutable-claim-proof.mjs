@@ -3,14 +3,15 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import {Buffer} from 'node:buffer';
 import {pinStorageCheckpointClaim,storageCheckpointClaimBytes} from './storage-checkpoint-claim-codec.mjs';
-import {createDisposableImmutableCheckpointClaim,storageCheckpointClaimAuthorizationInput} from '../../../independent-authority/storage-checkpoint-immutable-claim.mjs';
+import {createDisposableImmutableCheckpointClaim,storageCheckpointClaimAuthorizationInput,storageCheckpointClaimRecoveryInput} from '../../../independent-authority/storage-checkpoint-immutable-claim.mjs';
 const sha=b=>crypto.createHash('sha256').update(b).digest('hex');
 export function makeImmutableClaimTransport({subject,kind,bytes,operator,notBeforeMs,expiresAtMs}){
   const {key}=pinStorageCheckpointClaim({subject,kind,bytes});
   const bucket='paper-immutable-claim-fixture',provider='storj',endpoint='https://gateway.storjshare.io/';
   const operatorKeySha256=sha(operator.publicKey.export({type:'spki',format:'der'}));
-  const authorizationSignature=crypto.sign(null,storageCheckpointClaimAuthorizationInput({subject,kind,bytes,
-    provider,endpoint,bucket,operatorKeySha256,notBeforeMs,expiresAtMs}),operator.privateKey);
+  const authorizationInput=storageCheckpointClaimAuthorizationInput({subject,kind,bytes,
+    provider,endpoint,bucket,operatorKeySha256,notBeforeMs,expiresAtMs});
+  const authorizationSignature=crypto.sign(null,authorizationInput,operator.privateKey);
   const names=['GetBucketVersioningCommand','GetObjectLockConfigurationCommand','ListObjectVersionsCommand','HeadObjectCommand',
     'GetObjectRetentionCommand','GetObjectCommand','PutObjectCommand'];
   const commands=Object.fromEntries(names.map(name=>[name,class{constructor(input){this.input=input;this.name=name;}}]));
@@ -45,7 +46,10 @@ export function makeImmutableClaimTransport({subject,kind,bytes,operator,notBefo
   }};
   const config={subject,kind,expectedBytes:bytes,operatorPublicKey:operator.publicKey,operatorKeySha256,
     authorizationSignature,notBeforeMs,expiresAtMs,provider,endpoint,bucket,reader,writer,commands,fixtureOnly:true};
-  return {config,versionId,open:overrides=>createDisposableImmutableCheckpointClaim({...config,...overrides}),
+  const recoverySignature=crypto.sign(null,storageCheckpointClaimRecoveryInput({authorizationInput,authorizationSignature,
+    retainedVersionId:versionId}),operator.privateKey);
+  return {config,versionId,open:overrides=>createDisposableImmutableCheckpointClaim({...config,
+    ...(overrides?.writer===null?{recoverySignature}:{}),...overrides}),
     setFault:v=>{fault=v;},puts:()=>puts,reads:()=>reads};
 }
 export async function proveImmutableCheckpointClaims({subject,operator,notBeforeMs,expiresAtMs}){
@@ -60,6 +64,9 @@ export async function proveImmutableCheckpointClaims({subject,operator,notBefore
   const outcomes=await Promise.allSettled([a.consumeIfAbsent(subject,bytes),b.consumeIfAbsent(subject,bytes)]);
   assert.equal(outcomes.filter(v=>v.status==='fulfilled'&&v.value.created).length,1);
   assert.equal(x.puts(),2);assert.deepEqual(await a.read(subject),bytes);
+  assert.throws(()=>x.open({writer:null}));
+  assert.throws(()=>x.open({writer:null,retainedVersionId:x.versionId,recoverySignature:Buffer.alloc(64)}));
+  assert.throws(()=>x.open({writer:null,retainedVersionId:'substituted-version'}));
   const recovery=x.open({writer:null,retainedVersionId:x.versionId});
   assert.equal(recovery.consumeIfAbsent,undefined);assert.deepEqual(await recovery.read(subject),bytes);
   for(const f of ['missing','rewound','fork','deleted','truncated','other-key','governance','tamper','unsafe-policy']){
@@ -73,7 +80,11 @@ export async function proveImmutableCheckpointClaims({subject,operator,notBefore
   await assert.rejects(z.consumeIfAbsent(subject,bytes),denied);absent.setFault('');
   await assert.rejects(z.consumeIfAbsent(subject,bytes),denied);assert.equal(absent.puts(),1);
   const unsafe=make();unsafe.setFault('retry');await assert.rejects(unsafe.open().consumeIfAbsent(subject,bytes),denied);assert.equal(unsafe.puts(),0);
+  const clock=Date.now;
+  try{Date.now=()=>expiresAtMs+1000;assert.deepEqual(await recovery.read(subject),bytes);
+    const expired=make();await assert.rejects(expired.open().consumeIfAbsent(subject,bytes),denied);assert.equal(expired.puts(),0);
+  }finally{Date.now=clock;}
   const aborted=new globalThis.AbortController();aborted.abort();
   await assert.rejects(unsafe.open().read(subject,aborted.signal),denied);
-  console.log('IMMUTABLE_CHECKPOINT_CLAIM actualAdapter=true exactSubject=true crossSubjectRefused=true exactBytes=true conditionalRaceOneWinner=true pinnedRecovery=true lostAckNoWinner=true noRetry=true archiveFaultsRefused=true syntheticS3=true independentCustody=false');
+  console.log('IMMUTABLE_CHECKPOINT_CLAIM actualAdapter=true exactSubject=true crossSubjectRefused=true exactBytes=true conditionalRaceOneWinner=true pinnedRecovery=true signedVersionPinRequired=true expiredReadOnlyRecovery=true expiredWriteRefused=true lostAckNoWinner=true noRetry=true archiveFaultsRefused=true syntheticS3=true independentCustody=false');
 }

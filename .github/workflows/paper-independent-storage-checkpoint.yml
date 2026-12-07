@@ -12,6 +12,7 @@ on:
       - 'pod-provider/independent-authority/storage-transition-current-authority.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/storage-checkpoint-commitment.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/storage-checkpoint-commitment-fixture.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/storage-checkpoint-initialization-fixture.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/storage-transition-receipt.mjs'
       - 'pod-provider/backend/candidates/oauth-portable-s3-custody-readonly.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/package*.json'

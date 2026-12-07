@@ -12,7 +12,8 @@ import {inspectPortableStorageCheckpointCommitment,validatePortableS3Endpoint} f
 import {storageCheckpointProvisionInput,storageCheckpointInitializationClaimBytes} from './storage-transition-checkpoint-provisioning.mjs';
 import {storageCheckpointPublicationInput} from './storage-checkpoint-commitment-publication.mjs';
 import {createDisposableImmutableCheckpointClaim,storageCheckpointClaimAuthorizationInput} from './storage-checkpoint-immutable-claim.mjs';
-const DOMAIN=Buffer.from('paper:storage-checkpoint-recovery-manifest:v1\0');
+export const STORAGE_CHECKPOINT_RECOVERY_MANIFEST_DOMAIN='paper:storage-checkpoint-recovery-manifest:v1\0';
+const DOMAIN=Buffer.from(STORAGE_CHECKPOINT_RECOVERY_MANIFEST_DOMAIN);
 const sha=b=>crypto.createHash('sha256').update(b).digest('hex');
 const HEX=/^[a-f0-9]{64}$/u;
 const validVersion=v=>typeof v==='string'&&v!=='null'&&v.length>0&&Buffer.byteLength(v)<=512&&[...v].every(c=>c.codePointAt(0)>32&&c.codePointAt(0)!==127);
@@ -117,6 +118,7 @@ export function createDisposablePinnedCheckpointRecovery({manifestFile,manifestS
         const boundedSignal=signal===undefined?deadline:globalThis.AbortSignal.any([deadline,signal]);
         let abort;
         async function checked(){
+          if(boundedSignal.aborted)fail();
           admit();
           const read=async()=>{
             const row=await readCheckpoint(p.p,boundedSignal);
@@ -133,9 +135,16 @@ export function createDisposablePinnedCheckpointRecovery({manifestFile,manifestS
           return Object.freeze({manifestSha256,checkpointMatched:true,claimsMatched:true,commitmentMatched:true,
             independentCustodyVerified:false,independentHighWaterVerified:false,generationActivated:false,releaseAccepted:false});
         }
-        try{return await Promise.race([checked(),new Promise((_,reject)=>{
-          abort=()=>reject(Error('recovery deadline'));boundedSignal.addEventListener('abort',abort,{once:true});
-        })]);}finally{if(abort)boundedSignal.removeEventListener('abort',abort);}
+        try{
+          const cancellation=new Promise((_,reject)=>{
+            abort=()=>reject(Error('recovery deadline'));
+            boundedSignal.addEventListener('abort',abort,{once:true});
+            if(boundedSignal.aborted)abort();
+          });
+          const result=await Promise.race([cancellation,Promise.resolve().then(checked)]);
+          if(boundedSignal.aborted)fail();
+          return result;
+        }finally{if(abort)boundedSignal.removeEventListener('abort',abort);}
       }catch{fail();}
     }
     return Object.freeze({verify,releaseAccepted:false});

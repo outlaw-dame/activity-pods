@@ -125,14 +125,17 @@ export function createDisposablePinnedCheckpointRecovery({manifestFile,manifestS
             if(boundedSignal.aborted||!Buffer.isBuffer(row)||!p.bytes.equals(row))fail();
           };
           await read();
-          const [i,u,c]=await Promise.all([p.i.reader.read(p.p,boundedSignal),p.u.reader.read(p.p,boundedSignal),
+          const results=await Promise.allSettled([p.i.reader.read(p.p,boundedSignal),p.u.reader.read(p.p,boundedSignal),
             inspectPortableStorageCheckpointCommitment({...p.c,expected:p.commitmentExpected,commitmentPublicKey:p.commitmentPublicKey,
               commitmentSha256:p.commitmentSha256,abortSignal:boundedSignal})]);
+          if(results.some(v=>v.status!=='fulfilled'))fail();
+          const [i,u,c]=results.map(v=>v.value);
           if(!Buffer.isBuffer(i)||!p.i.expectedBytes.equals(i)||!Buffer.isBuffer(u)||!p.u.expectedBytes.equals(u)||
              c.receiptVerified!==true||c.versionId!==p.c.versionId||c.payloadSha256!==p.commitmentSha256||
              c.evidence.commitmentSignatureVerified!==true)fail();
           await read();admit();if(boundedSignal.aborted)fail();
-          return Object.freeze({manifestSha256,checkpointMatched:true,claimsMatched:true,commitmentMatched:true,
+          return Object.freeze({manifestSha256,checkpointSha256:sha(p.bytes),commitmentSha256:p.commitmentSha256,
+            commitmentObservedAtMs:c.evidence.observedAtMs,checkpointMatched:true,claimsMatched:true,commitmentMatched:true,
             independentCustodyVerified:false,independentHighWaterVerified:false,generationActivated:false,releaseAccepted:false});
         };
         try{

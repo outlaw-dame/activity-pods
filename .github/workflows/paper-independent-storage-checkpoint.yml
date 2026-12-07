@@ -16,6 +16,7 @@ on:
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/storage-checkpoint-initialization-fixture.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/storage-checkpoint-claim-codec.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/storage-checkpoint-immutable-claim-proof.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/storage-checkpoint-recovery-manifest-fixture.mjs'
       - 'pod-provider/independent-authority/storage-checkpoint-immutable-claim.mjs'
       - 'pod-provider/independent-authority/storage-checkpoint-attempt-journal.mjs'
       - 'pod-provider/independent-authority/storage-checkpoint-recovery-manifest.mjs'

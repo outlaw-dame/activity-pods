@@ -320,11 +320,11 @@ export async function inspectPortableDatasetCreationReceipt({ticket,issuerPublic
 // and archive. A historical receipt is not a fresh high-water response.
 export async function inspectPortableStorageTransitionReceipt({expected,witnessPublicKey,versionId,
   provider,endpoint,approvedEndpoint=null,reader,commands,bucket,minRetentionDays=400,minRemainingDays=30,
-  clock=()=>Date.now()}={}){
+  clock=()=>Date.now(),abortSignal}={}){
   const pinned=pinStorageTransition(expected,witnessPublicKey);
   if(!validVersion(versionId))deny('PORTABLE_WORM_SAMPLE_INVALID');
   const sample=Object.freeze({key:pinned.key,versionId,sha256:pinned.expected.receiptSha256});
-  return inspectPortable({provider,endpoint,approvedEndpoint,reader,commands,bucket,sample,minRetentionDays,minRemainingDays,clock},
+  return inspectPortable({provider,endpoint,approvedEndpoint,reader,commands,bucket,sample,minRetentionDays,minRemainingDays,clock,abortSignal},
     Object.freeze({kind:'storage-transition',key:pinned.key,expected:pinned.expected,witnessPublicKey}));
 }
 // Fixed first-checkpoint commitment namespace, distinct from the reservation

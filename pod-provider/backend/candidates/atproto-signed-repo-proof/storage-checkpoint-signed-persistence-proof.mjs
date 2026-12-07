@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
-import path from 'node:path';
 import {writeDisposableRecoveryManifest} from './storage-checkpoint-recovery-manifest-fixture.mjs';
 import {createDisposablePinnedCheckpointRecovery} from '../../../independent-authority/storage-checkpoint-recovery-manifest.mjs';
 import {Buffer} from 'node:buffer';
@@ -240,14 +239,18 @@ export async function proveSignedCheckpointPersistence({subject,store,readOnly,m
   commitment.setFault('');
   fault='fork';await assert.rejects(createDisposableStorageCheckpointAuthority(config).respond(challenge()),responseRefused);fault='';
   assert.equal(signCalls,2);
+  let withdrawals=0;
   const withdrawing=createDisposableStorageCheckpointAuthority({...config,signBytes:async input=>{
-    publicationTransport.setFault('missing');return crypto.sign(null,input,authority.privateKey);
+    withdrawals++;publicationTransport.setFault('missing');return crypto.sign(null,input,authority.privateKey);
   }});
-  try{await assert.rejects(withdrawing.respond(challenge()),responseRefused);}finally{publicationTransport.setFault('');}
+  try{await assert.rejects(withdrawing.respond(challenge()),responseRefused);assert.equal(withdrawals,1);}
+  finally{publicationTransport.setFault('');}
   const removingManifest=createDisposableStorageCheckpointAuthority({...config,signBytes:async input=>{
-    fs.unlinkSync(manifestFile);return crypto.sign(null,input,authority.privateKey);
+    withdrawals++;fs.unlinkSync(manifestFile);return crypto.sign(null,input,authority.privateKey);
   }});
-  try{await assert.rejects(removingManifest.respond(challenge()),responseRefused);}finally{fs.writeFileSync(manifestFile,manifest,{mode:0o600,flag:'wx'});}
+  try{await assert.rejects(removingManifest.respond(challenge()),responseRefused);assert.equal(withdrawals,2);}
+  finally{if(!fs.existsSync(manifestFile))fs.writeFileSync(manifestFile,manifest,{mode:0o600,flag:'wx'});}
+  await respond(config);assert.equal(signCalls,3);
   assert.deepEqual(await readOnly.read(subject),checkpointBytes);
   console.log('SIGNED_CHECKPOINT_PERSISTENCE actualPg18=true actualEd25519=true lostAckAfterCommit=true exactIdempotentReadback=true independentApprovalRequired=true otherApprovedValueRefused=true wrongOperatorRefused=true expiredWriteRefused=true historicalReadOnlyApproval=true exactRetainedGrantRequired=true currentV3RecoveryRequired=true claimWithdrawalDuringSignRefused=true manifestWithdrawalDuringSignRefused=true actualMissingAndConflictingRowRefused=true consumedClaimReseedRefused=true commitmentHistoryRefused=true commitmentPredatingReceiptRefused=true distinctCommitmentKeyRequired=true futureApprovalRefused=true approvalPredatingReceiptRefused=true syntheticS3=true independentCustody=false generationActivated=false');
   }finally{fs.rmSync(recoveryDir,{recursive:true,force:true});}

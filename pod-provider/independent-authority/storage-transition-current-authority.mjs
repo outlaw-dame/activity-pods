@@ -89,7 +89,11 @@ export function createDisposableStorageCheckpointAuthority({providerOrigin,stora
     return result.evidence.observedAtMs;
   }
   async function inspectBoth(c,recovery,signal){
-    const [receiptAt,verified]=await Promise.all([inspect(c,signal),recovery.verify(subject,signal)]);
+    // A rejected receipt must not abandon an in-flight private DB read.
+    // Both operations have the same bounded cancellation scope.
+    const results=await Promise.allSettled([inspect(c,signal),recovery.verify(subject,signal)]);
+    if(results.some(v=>v.status!=='fulfilled'))fail();
+    const [receiptAt,verified]=results.map(v=>v.value);
     if(verified.manifestSha256!==recoveryManifestSha256||verified.checkpointSha256!==digest(c.bytes)||
        verified.commitmentSha256!==commitmentSha256||verified.checkpointMatched!==true||
        verified.claimsMatched!==true||verified.commitmentMatched!==true||verified.releaseAccepted!==false||

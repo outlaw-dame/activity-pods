@@ -98,7 +98,7 @@ export function createDisposablePinnedCheckpointRecovery({manifestFile,manifestS
     const p=prepare(options);
     if(typeof readCheckpoint!=='function'||typeof manifestFile!=='string'||!manifestFile.startsWith('/')||
        typeof manifestSha256!=='string'||!HEX.test(manifestSha256)||manifestSha256==='0'.repeat(64))fail();
-    function admit(){
+    const admit=()=>{
       gate(options.fixtureOnly);
       const raw=Buffer.from(releaseMode.readOwnerOnlyFile(manifestFile),'utf8');
       if(raw.length>8192||sha(raw)!==manifestSha256)fail();
@@ -108,16 +108,16 @@ export function createDisposablePinnedCheckpointRecovery({manifestFile,manifestS
       const sig=Buffer.from(e.signature,'base64url');
       if(sig.length!==64||sig.toString('base64url')!==e.signature||
          !crypto.verify(null,Buffer.concat([DOMAIN,p.body]),p.recoveryPublicKey,sig))fail();
-    }
+    };
     admit();
-    async function verify(subject,signal){
+    const verify=async(subject,signal)=>{
       try{
         const s=pinCheckpointClaimSubject(subject);
         if(s.providerOrigin!==p.p.providerOrigin||s.storageServiceId!==p.p.storageServiceId||signal?.aborted)fail();
         const deadline=globalThis.AbortSignal.timeout(10000);
         const boundedSignal=signal===undefined?deadline:globalThis.AbortSignal.any([deadline,signal]);
         let abort;
-        async function checked(){
+        const checked=async()=>{
           if(boundedSignal.aborted)fail();
           admit();
           const read=async()=>{
@@ -134,7 +134,7 @@ export function createDisposablePinnedCheckpointRecovery({manifestFile,manifestS
           await read();admit();if(boundedSignal.aborted)fail();
           return Object.freeze({manifestSha256,checkpointMatched:true,claimsMatched:true,commitmentMatched:true,
             independentCustodyVerified:false,independentHighWaterVerified:false,generationActivated:false,releaseAccepted:false});
-        }
+        };
         try{
           const cancellation=new Promise((_,reject)=>{
             abort=()=>reject(Error('recovery deadline'));
@@ -146,7 +146,7 @@ export function createDisposablePinnedCheckpointRecovery({manifestFile,manifestS
           return result;
         }finally{if(abort)boundedSignal.removeEventListener('abort',abort);}
       }catch{fail();}
-    }
+    };
     return Object.freeze({verify,releaseAccepted:false});
   }catch{fail();}
 }

@@ -8,7 +8,7 @@ import {setTimeout,clearTimeout} from 'node:timers';
 import {pinStorageTransition} from '../backend/candidates/atproto-signed-repo-proof/storage-transition-receipt.mjs';
 import {pinStorageCheckpointCommitment,verifyStorageCheckpointCommitment} from '../backend/candidates/atproto-signed-repo-proof/storage-checkpoint-commitment.mjs';
 import {inspectPortableS3ObjectLock,inspectPortableStorageTransitionReceipt,inspectPortableStorageCheckpointCommitment} from '../backend/candidates/oauth-portable-s3-custody-readonly.mjs';
-import {storageCheckpointProvisionInput} from './storage-transition-checkpoint-provisioning.mjs';
+import {storageCheckpointProvisionInput,storageCheckpointInitializationClaimBytes} from './storage-transition-checkpoint-provisioning.mjs';
 const sha=b=>crypto.createHash('sha256').update(b).digest('hex');
 const fail=()=>{throw Object.assign(Error('Storage checkpoint publication refused'),{code:'STORAGE_CHECKPOINT_PUBLICATION_REFUSED'});};
 const gate=fixtureOnly=>{if(fixtureOnly!==true||process.env.NODE_ENV!=='test'||process.env.PAPER_HOSTED_RESERVATION_TLS_FIXTURE!=='confirmed')fail();};
@@ -46,7 +46,7 @@ export async function publishDisposableStorageCheckpointCommitment({expected,wit
        typeof readCheckpoint!=='function'||typeof initializationClaim?.read!=='function'||
        typeof publicationClaim?.read!=='function'||typeof publicationClaim?.consumeIfAbsent!=='function'||
        initializationClaim===publicationClaim||initializationClaim.read===publicationClaim.read||
-       !publicationArchive||publicationArchive.reader===reader||
+       !publicationArchive||publicationArchive.reader===reader||publicationArchive.writer===reader||
        publicationArchive.reader===publicationArchive.writer||
        typeof publicationArchive.reader?.send!=='function'||typeof publicationArchive.writer?.send!=='function')fail();
     const a=Object.freeze({provider:publicationArchive.provider,endpoint:publicationArchive.endpoint,
@@ -59,8 +59,7 @@ export async function publishDisposableStorageCheckpointCommitment({expected,wit
     const grantInput=storageCheckpointProvisionInput({checkpointBytes:bytes,authorityKeySha256,notBeforeMs,expiresAtMs});
     const subject=Object.freeze({providerOrigin:p.providerOrigin,storageServiceId:p.storageServiceId});
     const approvalSha256=sha(Buffer.concat([grantInput,approval]));
-    const initBytes=Buffer.from(JSON.stringify([1,'paper.storage.checkpoint-initialization-consumed.v1',
-      subject.providerOrigin,subject.storageServiceId,sha(bytes),approvalSha256]));
+    const initBytes=storageCheckpointInitializationClaimBytes({subject,checkpointBytes:bytes,grantInput,grantSignature:approval});
     const pins=Object.freeze({...subject,checkpointSha256:sha(bytes),approvalSha256,
       operatorKeySha256:p.operatorKeySha256,witnessKeySha256:p.witnessKeySha256,
       authorityKeySha256,commitmentKeySha256,notBeforeMs,expiresAtMs});
@@ -135,7 +134,10 @@ export async function publishDisposableStorageCheckpointCommitment({expected,wit
       const claim=await limited(signal=>publicationClaim.consumeIfAbsent(subject,Buffer.from(claimBytes),signal),1500);
       admit();
       if(claim?.created!==true||await readClaim()!==true||await manifest()!==null)fail();
-      await read();admit();
+      await read();
+      if(await readClaim()!==true)fail();
+      if(await limited(()=>writer.config.maxAttempts(),1000)!==1)fail();
+      admit();
       attemptedPut=true;
       try{
         ack=await limited(signal=>writer.send(new a.commands.PutObjectCommand({Bucket:a.bucket,Key:key,

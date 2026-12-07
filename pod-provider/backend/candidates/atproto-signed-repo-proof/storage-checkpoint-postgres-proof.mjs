@@ -4,6 +4,10 @@
 import assert from 'node:assert/strict';
 import {Buffer} from 'node:buffer';
 import {spawn} from 'node:child_process';
+import fs from 'node:fs/promises';
+import crypto from 'node:crypto';
+import tls from '../../utils/paper-postgres-tls.js';
+import {openDisposableVerifiedCheckpointStore} from './storage-checkpoint-postgres-session.mjs';
 import {proveSignedCheckpointPersistence} from './storage-checkpoint-signed-persistence-proof.mjs';
 import pg from 'pg';
 import {createDisposablePostgresCheckpointStore} from '../../../independent-authority/storage-checkpoint-postgres-store.mjs';
@@ -58,7 +62,39 @@ if(mode==='create'){
     console.log('INDEPENDENT_CHECKPOINT_RECOVERY actualPg18=true abruptServerRestart=true retainedWinner=true overwriteRefused=true rollbackResistance=false');
   });
 }else if(mode==='signed'){
-  await clients((store,reader)=>proveSignedCheckpointPersistence({subject,store,reader}));
+  const caPem=await fs.readFile(process.env.PAPER_CHECKPOINT_CA_FILE,'utf8');
+  const caSha256=crypto.createHash('sha256').update(new crypto.X509Certificate(caPem).raw).digest('hex');
+  const readerPassword=process.env.PAPER_CHECKPOINT_READER_PASSWORD;
+  const writerPassword=process.env.PAPER_CHECKPOINT_WRITER_PASSWORD;
+  const config={subject,caPem,caSha256,readerPassword,fixtureOnly:true};
+  const refused={code:'STORAGE_CHECKPOINT_SESSION_REFUSED'};
+  await assert.rejects(openDisposableVerifiedCheckpointStore({...config,caSha256:'0'.repeat(64)}),refused);
+  await assert.rejects(openDisposableVerifiedCheckpointStore({...config,writerPassword:readerPassword}),refused);
+  const unrelatedPem=await fs.readFile(process.env.PAPER_CHECKPOINT_WRONG_CA_FILE,'utf8');
+  const unrelatedPin=crypto.createHash('sha256').update(new crypto.X509Certificate(unrelatedPem).raw).digest('hex');
+  await assert.rejects(openDisposableVerifiedCheckpointStore({...config,caPem:unrelatedPem,caSha256:unrelatedPin}),refused);
+  const wrongHost=new pg.Client({host:'wrong-checkpoint.railway.internal',port:55432,database:'paper_independent_checkpoint_test',
+    user:'paper_checkpoint_reader',password:readerPassword,ssl:tls.pinnedPostgresTls(caPem,caSha256),connectionTimeoutMillis:3000});
+  wrongHost.on('error',()=>{});
+  try{await assert.rejects(wrongHost.connect(),e=>e.code==='ERR_TLS_CERT_ALTNAME_INVALID');}
+  finally{await wrongHost.end();}
+  const plaintext=connect('paper_checkpoint_reader',readerPassword);
+  plaintext.on('error',()=>{});
+  try{await assert.rejects(plaintext.connect(),e=>e.code==='28000');}finally{await plaintext.end();}
+  const store=await openDisposableVerifiedCheckpointStore({...config,writerPassword});
+  let readOnly;
+  try{
+    readOnly=await openDisposableVerifiedCheckpointStore(config);
+    assert.equal(store.query,undefined);assert.equal(readOnly.query,undefined);
+    assert.equal(readOnly.createIfAbsent,undefined);
+    await proveSignedCheckpointPersistence({subject,store,readOnly});
+    const old=process.env.NODE_ENV;
+    try{process.env.NODE_ENV='production';await assert.rejects(store.read(subject));}
+    finally{process.env.NODE_ENV=old;}
+    await store.close();
+    await assert.rejects(store.read(subject));
+    console.log('CHECKPOINT_VERIFIED_SESSIONS actualPg18=true pinnedCA=true tlsHostnameVerified=true wrongCARefused=true plaintextRefused=true privateAutocommitSessions=true rawQueryUnavailable=true closedSessionRefused=true independentCustody=false');
+  }finally{await Promise.allSettled([store.close(),readOnly?.close()]);}
 }else if(mode==='race'){
   await clients(async(store,reader,writer)=>{
     assert.equal(await store.read(subject),null);

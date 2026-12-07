@@ -16,9 +16,10 @@ const conflict=()=>Object.assign(new Error('already exists'),{
   name:'PreconditionFailed',$metadata:{httpStatusCode:412}
 });
 function mock({behavior='one',delMarker=false,wrongRetain=false,
-  versioning=true,bucket=BUCKET}={}){
+  versioning=true,bucket=BUCKET,initialHistory=null,writerAttempts=1,readerAttempts=1}={}){
   const writes=[],reads=[];let stored=null;
-  const writer={send:async command=>{
+  const writer={config:{maxAttempts:async()=>writerAttempts},send:async (command,{abortSignal})=>{
+    assert.equal(abortSignal.aborted,false);
     assert.equal(command.name,'PutObjectCommand');
     const a=command.input;
     writes.push(a);
@@ -39,7 +40,7 @@ function mock({behavior='one',delMarker=false,wrongRetain=false,
     stored={key:a.Key,bytes:Buffer.from(a.Body),version:'immutable-version-1'};
     return {VersionId:stored.version,$metadata:{httpStatusCode:200}};
   }};
-  const reader={send:async command=>{
+  const reader={config:{maxAttempts:async()=>readerAttempts},send:async command=>{
     reads.push(command.name);
     const args=command.input;
     assert.equal(args.Bucket,bucket);
@@ -50,9 +51,10 @@ function mock({behavior='one',delMarker=false,wrongRetain=false,
         return {ObjectLockConfiguration:{ObjectLockEnabled:'Enabled',
           Rule:{DefaultRetention:{Mode:'COMPLIANCE',Days:440}}}};
       case 'ListObjectVersionsCommand':
+        if(stored===null&&initialHistory!==null)return initialHistory;
         return {IsTruncated:false,Versions:stored?[{
           Key:stored.key,VersionId:stored.version,IsLatest:true,
-          Size:stored.bytes.length}]:[],DeleteMarkers:delMarker?[{
+          Size:stored.bytes.length}]:[],DeleteMarkers:delMarker&&stored?[{
           Key:stored.key,VersionId:'hidden'}]:[]};
       case 'HeadObjectCommand':
         return {VersionId:stored?.version,
@@ -218,4 +220,73 @@ test('a delete marker or non-COMPLIANCE exact version refuses acceptance',async(
       assert.equal(writes.length,2);
     }
   }finally{restore()}
+});
+
+test('SDK retry settings are enforced before any irreversible write',async()=>{
+  const restore=withGate(true);
+  try{
+    for(const variant of [{writerAttempts:2},{readerAttempts:3}]){
+      const {options,writes,reads}=mock(variant);
+      await refused(()=>probeDisposableS3ConditionalCreate(options),'PORTABLE_WORM_WRITE_RETRY_UNSAFE');
+      assert.equal(writes.length,0);assert.equal(reads.length,0);
+    }
+    const missing=mock();delete missing.options.writer.config;
+    await refused(()=>probeDisposableS3ConditionalCreate(missing.options),'PORTABLE_WORM_WRITE_RETRY_UNSAFE');
+    assert.equal(missing.writes.length,0);
+    const changed=mock();let checks=0;
+    changed.options.writer.config.maxAttempts=async()=>++checks===1?1:2;
+    await refused(()=>probeDisposableS3ConditionalCreate(changed.options),'PORTABLE_WORM_WRITE_RETRY_UNSAFE');
+    assert.equal(changed.writes.length,0);
+  }finally{restore();}
+});
+test('nonempty or ambiguous initial key history refuses without choosing a new key',async()=>{
+  const restore=withGate(true);
+  try{
+    for(const initialHistory of [{IsTruncated:true,Versions:[]},{IsTruncated:false,Versions:[{}]},
+      {IsTruncated:false,Versions:[],DeleteMarkers:[{}]},{IsTruncated:false,Versions:[],CommonPrefixes:[{}]},{}]){
+      const {options,writes}=mock({initialHistory});
+      await refused(()=>probeDisposableS3ConditionalCreate(options),'PORTABLE_WORM_WRITE_INITIAL_HISTORY_UNSAFE');
+      assert.equal(writes.length,0);
+    }
+  }finally{restore();}
+});
+test('withdrawn operator gate between preflight and PUT refuses',async()=>{
+  const restore=withGate(true);
+  try{
+    const {options,writes}=mock();
+    const send=options.reader.send;
+    options.reader.send=async (command,opts)=>{
+      const result=await send(command,opts);
+      if(command.name==='ListObjectVersionsCommand')delete process.env.PAPER_PORTABLE_WORM_WRITE_DISPOSABLE;
+      return result;
+    };
+    await refused(()=>probeDisposableS3ConditionalCreate(options),'PORTABLE_WORM_WRITE_CONFIGURATION_UNSAFE');
+    assert.equal(writes.length,0);
+  }finally{restore();}
+});
+
+test('a transport that ignores cancellation cannot return a winning late ACK', {timeout:12000}, async()=>{
+  const restore=withGate(true);
+  const {options,writes}=mock();
+  const original=options.writer.send;
+  let lateSignal;
+  const keepAlive=setTimeout(()=>{},10000);
+  try{
+    options.writer.send=async (command,opts)=>{
+      if(writes.length===0){
+        lateSignal=opts.abortSignal;
+        const value=await original(command,opts);
+        // The server-side simulated write succeeds but its transport never
+        // settles before cancellation. No third PUT or readback acceptance.
+        await new Promise(resolve=>{
+          if(lateSignal.aborted)resolve();
+          else lateSignal.addEventListener('abort',()=>setTimeout(resolve,10),{once:true});
+        });
+        return value;
+      }
+      return original(command,opts);
+    };
+    await refused(()=>probeDisposableS3ConditionalCreate(options),'PORTABLE_WORM_WRITE_AMBIGUOUS');
+    assert.equal(lateSignal.aborted,true);assert.equal(writes.length,2);
+  }finally{clearTimeout(keepAlive);restore();}
 });

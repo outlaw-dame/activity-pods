@@ -218,6 +218,9 @@ export async function proveStorageTransitionArchive(winner,{client,mutator,resto
   assert.equal((await reconcileStorageTransitionCurrent(current)).localReservationMatched,true);
   const probe=Object.freeze({kind:'paper.storage.transition-current.challenge.v2',
     providerOrigin,storageServiceId,nonce:crypto.randomBytes(32).toString('base64url')});
+  await assert.rejects(responder.respond({...probe,kind:'paper.storage.transition-current.challenge.v1'}));
+  await assert.rejects(reconcileStorageTransitionCurrent({...current,commitmentSha256:undefined}));
+  await assert.rejects(reconcileStorageTransitionCurrent({...current,commitmentSha256:'f'.repeat(64)}));
   const before=signCalls;
   for(const f of ['missing','fork','deleted','rewound','governance','tampered']){
     commitment.setFault(f);await assert.rejects(responder.respond(probe),{code:'STORAGE_CHECKPOINT_AUTHORITY_REFUSED'});

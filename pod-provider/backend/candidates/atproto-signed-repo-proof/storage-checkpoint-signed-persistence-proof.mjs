@@ -91,6 +91,12 @@ export async function proveSignedCheckpointPersistence({subject,store,readOnly,m
   const wrongOperator=crypto.generateKeyPairSync('ed25519');
   const wrongKey=createDisposableStorageCheckpointAuthority({...config,operatorPublicKey:wrongOperator.publicKey});
   await assert.rejects(wrongKey.respond(challenge()),responseRefused);
+  assert.throws(()=>createDisposableStorageCheckpointAuthority({...config,commitmentPublicKey:operator.publicKey,commitmentKeySha256:pin(operator.publicKey)}));
+  assert.throws(()=>createDisposableStorageCheckpointAuthority({...config,commitmentArchive:{...config.commitmentArchive,reader:archiveReader}}));
+  assert.throws(()=>createDisposableStorageCheckpointAuthority({...config,commitmentSha256:undefined}));
+  const earlyOptions={...options,notBeforeMs:now-10000,expiresAtMs,grantSignature:signGrant(checkpointBytes,now-10000,expiresAtMs)};
+  const early=await makeDisposableCheckpointCommitment({readCheckpoint:readOnly.read,checkpointBytes,subject,options:earlyOptions,observationTime:now-6000});
+  await assert.rejects(createDisposableStorageCheckpointAuthority({...config,...earlyOptions,...early.config}).respond(challenge()),responseRefused);
   assert.equal(signCalls,0);
   const respond=async cfg=>{
     const request=challenge(),reply=await createDisposableStorageCheckpointAuthority(cfg).respond(request);
@@ -120,5 +126,5 @@ export async function proveSignedCheckpointPersistence({subject,store,readOnly,m
   fault='fork';await assert.rejects(createDisposableStorageCheckpointAuthority(config).respond(challenge()),responseRefused);fault='';
   assert.equal(signCalls,2);
   assert.deepEqual(await readOnly.read(subject),checkpointBytes);
-  console.log('SIGNED_CHECKPOINT_PERSISTENCE actualPg18=true actualEd25519=true lostAckAfterCommit=true exactIdempotentReadback=true independentApprovalRequired=true otherApprovedValueRefused=true wrongOperatorRefused=true expiredWriteRefused=true historicalReadOnlyApproval=true exactRetainedGrantRequired=true actualMissingAndConflictingRowRefused=true commitmentHistoryRefused=true futureApprovalRefused=true approvalPredatingReceiptRefused=true syntheticS3=true independentCustody=false generationActivated=false');
+  console.log('SIGNED_CHECKPOINT_PERSISTENCE actualPg18=true actualEd25519=true lostAckAfterCommit=true exactIdempotentReadback=true independentApprovalRequired=true otherApprovedValueRefused=true wrongOperatorRefused=true expiredWriteRefused=true historicalReadOnlyApproval=true exactRetainedGrantRequired=true actualMissingAndConflictingRowRefused=true commitmentHistoryRefused=true commitmentPredatingReceiptRefused=true distinctCommitmentKeyRequired=true futureApprovalRefused=true approvalPredatingReceiptRefused=true syntheticS3=true independentCustody=false generationActivated=false');
 }

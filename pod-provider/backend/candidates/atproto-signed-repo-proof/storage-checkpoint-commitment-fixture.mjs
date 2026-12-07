@@ -7,7 +7,7 @@ import {Buffer} from 'node:buffer';
 import {storageCheckpointProvisionInput} from '../../../independent-authority/storage-transition-checkpoint-provisioning.mjs';
 import {pinStorageCheckpointCommitment,storageCheckpointCommitmentBody,STORAGE_CHECKPOINT_COMMITMENT_DOMAIN} from './storage-checkpoint-commitment.mjs';
 const sha=b=>crypto.createHash('sha256').update(b).digest('hex');
-export async function makeDisposableCheckpointCommitment({readCheckpoint,checkpointBytes,subject,options}){
+export async function makeDisposableCheckpointCommitment({readCheckpoint,checkpointBytes,subject,options,observationTime=null}){
   assert.equal(process.env.NODE_ENV,'test');
   assert.equal(process.env.PAPER_HOSTED_RESERVATION_TLS_FIXTURE,'confirmed');
   const retained=await readCheckpoint(subject);assert.deepEqual(retained,checkpointBytes);
@@ -20,7 +20,7 @@ export async function makeDisposableCheckpointCommitment({readCheckpoint,checkpo
     operatorKeySha256:expected.operatorKeySha256,witnessKeySha256:expected.witnessKeySha256,
     authorityKeySha256,commitmentKeySha256,notBeforeMs,expiresAtMs};
   const {key}=pinStorageCheckpointCommitment(pins,commitmentPublicKey);
-  const observedAtMs=Date.now();
+  const observedAtMs=observationTime??Date.now();
   const body=storageCheckpointCommitmentBody({expected:pins,commitmentPublicKey,observedAtMs});
   const raw=Buffer.from(JSON.stringify({commitment:JSON.parse(body.toString('utf8')),
     signature:crypto.sign(null,Buffer.concat([Buffer.from(STORAGE_CHECKPOINT_COMMITMENT_DOMAIN),body]),signer.privateKey).toString('base64url')}));

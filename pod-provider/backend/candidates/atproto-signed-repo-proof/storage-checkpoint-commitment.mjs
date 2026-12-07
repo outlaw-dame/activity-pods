@@ -39,12 +39,13 @@ export function verifyStorageCheckpointCommitment({raw,expected,commitmentPublic
     if(!e||Object.keys(e).join(',')!=='commitment,signature'||!Buffer.from(JSON.stringify(e)).equals(bytes)||
        !Array.isArray(e.commitment)||e.commitment.length!==13||typeof e.signature!=='string'||
        !/^[A-Za-z0-9_-]{86}$/u.test(e.signature))fail();
-    const observedAtMs=e.commitment[12],body=storageCheckpointCommitmentBody({expected,commitmentPublicKey,observedAtMs});
+    const {expected:p}=pinStorageCheckpointCommitment(expected,commitmentPublicKey);
+    const observedAtMs=e.commitment[12],body=storageCheckpointCommitmentBody({expected:p,commitmentPublicKey,observedAtMs});
     const signature=Buffer.from(e.signature,'base64url');
     if(observedAtMs>now||!body.equals(Buffer.from(JSON.stringify(e.commitment)))||
        signature.length!==64||signature.toString('base64url')!==e.signature||
        !crypto.verify(null,Buffer.concat([DOMAIN,body]),commitmentPublicKey,signature))fail();
-    return Object.freeze({commitmentSignatureVerified:true,observedAtMs,checkpointSha256:expected.checkpointSha256,
-      approvalSha256:expected.approvalSha256,independentHighWaterVerified:false,releaseAccepted:false});
+    return Object.freeze({commitmentSignatureVerified:true,observedAtMs,checkpointSha256:p.checkpointSha256,
+      approvalSha256:p.approvalSha256,independentHighWaterVerified:false,releaseAccepted:false});
   }catch{fail();}
 }

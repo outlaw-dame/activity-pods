@@ -76,6 +76,7 @@ export function createDisposableStorageCheckpointAuthority({providerOrigin,stora
     if(result.receiptVerified!==true||result.versionId!==c.versionId||result.payloadSha256!==c.expected.receiptSha256||
       result.evidence.operationId!==c.expected.operationId||
       !Number.isSafeInteger(result.evidence.observedAtMs)||result.evidence.observedAtMs>=expiresAtMs)fail();
+    return result.evidence.observedAtMs;
   }
   async function inspectCommitment(c){
     const result=await inspectPortableStorageCheckpointCommitment({...retainedArchive,expected:c.commitmentExpected,
@@ -84,6 +85,11 @@ export function createDisposableStorageCheckpointAuthority({providerOrigin,stora
        result.versionId!==retainedArchive.versionId||result.evidence.commitmentSignatureVerified!==true||
        result.evidence.checkpointSha256!==c.commitmentExpected.checkpointSha256||
        result.evidence.approvalSha256!==c.commitmentExpected.approvalSha256)fail();
+    return result.evidence.observedAtMs;
+  }
+  async function inspectBoth(c){
+    const [receiptAt,commitmentAt]=await Promise.all([inspect(c),inspectCommitment(c)]);
+    if(!Number.isSafeInteger(commitmentAt)||commitmentAt<receiptAt)fail();
   }
   async function respond(challenge){
     try{
@@ -100,7 +106,7 @@ export function createDisposableStorageCheckpointAuthority({providerOrigin,stora
          !/^[A-Za-z0-9_-]{43}$/u.test(snapshot.nonce)||Buffer.from(snapshot.nonce,'base64url').toString('base64url')!==snapshot.nonce)fail();
       const started=Date.now(),elapsed=process.hrtime.bigint();
       const c=await read();
-      await Promise.all([inspect(c),inspectCommitment(c)]);
+      await inspectBoth(c);
       if(!c.bytes.equals((await read()).bytes))fail();
       const issuedAtMs=Date.now();
       if(issuedAtMs<started)fail();
@@ -112,7 +118,7 @@ export function createDisposableStorageCheckpointAuthority({providerOrigin,stora
       if(!Buffer.isBuffer(signed)||signed.length!==64)fail();
       const signature=Buffer.from(signed);
       if(!crypto.verify(null,input,authorityPublicKey,signature))fail();
-      await Promise.all([inspect(c),inspectCommitment(c)]);
+      await inspectBoth(c);
       if(!c.bytes.equals((await read()).bytes)||Date.now()<issuedAtMs||
         Date.now()-started>12000||process.hrtime.bigint()-elapsed>12000000000n)fail();
       gate();

@@ -9,7 +9,7 @@ WORKDIR /app/backend
 RUN apk add --update --no-cache autoconf bash libtool automake python3 py3-pip alpine-sdk openssh-keygen yarn nano
 
 # Preserve the existing PM2 supervisor in the first runtime candidate.
-RUN yarn global add pm2 \
+RUN yarn global add pm2@7.1.4 \
     && mkdir -p /opt/pod-supervisor \
     && cp -a "$(yarn global dir)/node_modules" /opt/pod-supervisor/node_modules \
     && test -f /opt/pod-supervisor/node_modules/pm2/bin/pm2-runtime \

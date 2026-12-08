@@ -28,21 +28,11 @@ jobs:
           set -euo pipefail
           printf 'services:\n  backend:\n    image: pod-backend-minimized:proof\n' > "$RUNNER_TEMP/runtime-compose.yml"
           docker compose -p pod-runtime-proof -f docker-compose-test.yml -f docker-compose-phase8.yml -f "$RUNNER_TEMP/runtime-compose.yml" up -d --no-build fuseki_test redis mailcatcher backend
-          ready=false
-          for attempt in $(seq 1 90); do
-            if curl -fsS --max-time 3 http://127.0.0.1:3000/ >/dev/null; then ready=true; break; fi
-            sleep 2
-          done
-          test "$ready" = true
-          curl -fsS --max-time 10 http://127.0.0.1:3000/.well-known/nodeinfo > "$RUNNER_TEMP/runtime-nodeinfo.json"
-          node -e 'const d=require(process.argv[1]); if(!Array.isArray(d.links)||!d.links.length) throw Error("NodeInfo not available")' "$RUNNER_TEMP/runtime-nodeinfo.json"
+          # A gateway listening on / is not proof that dynamic routes and
+          # authentication services have registered. Reuse release smoke.
+          node --input-type=module -e 'import {smoke} from "../scripts/deploy/smoke-pod-provider.mjs"; await smoke({base:"http://localhost:3000",allowHttp:true,readyTimeoutMs:240000})' | tee "$RUNNER_TEMP/runtime-smoke-before.txt"
           docker compose -p pod-runtime-proof -f docker-compose-test.yml -f docker-compose-phase8.yml -f "$RUNNER_TEMP/runtime-compose.yml" restart backend
-          ready=false
-          for attempt in $(seq 1 90); do
-            if curl -fsS --max-time 3 http://127.0.0.1:3000/.well-known/nodeinfo >/dev/null; then ready=true; break; fi
-            sleep 2
-          done
-          test "$ready" = true
+          node --input-type=module -e 'import {smoke} from "../scripts/deploy/smoke-pod-provider.mjs"; await smoke({base:"http://localhost:3000",allowHttp:true,readyTimeoutMs:240000})' | tee "$RUNNER_TEMP/runtime-smoke-after.txt"
       - name: Capture disposable runtime diagnostics
         if: always()
         working-directory: pod-provider
@@ -57,7 +47,8 @@ jobs:
           name: backend-runtime-proof-${{ github.sha }}
           path: |
             ${{ runner.temp }}/runtime-size-bytes.txt
-            ${{ runner.temp }}/runtime-nodeinfo.json
+            ${{ runner.temp }}/runtime-smoke-before.txt
+            ${{ runner.temp }}/runtime-smoke-after.txt
             ${{ runner.temp }}/runtime-backend.log
           if-no-files-found: warn
           retention-days: 7

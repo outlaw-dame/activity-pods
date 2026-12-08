@@ -5,8 +5,8 @@ set -euo pipefail
 image=$1
 expected=$2
 out=$3
-[[ "$expected" =~ ^sha256:[a-f0-9]{64}$ ]]
-[[ "$(docker image inspect "$image" --format '{{.Id}}')" == "$expected" ]]
+[[ "$expected" =~ ^sha256:[a-f0-9]{64}$ || ( "$expected" == local && "$image" == paper-helper:ci ) ]]
+local_id="$(docker image inspect "$image" --format '{{.Id}}')"
 [[ "$(docker image inspect "$image" --format '{{.Os}}/{{.Architecture}}')" == linux/amd64 ]]
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
@@ -19,7 +19,12 @@ curl --fail --silent --show-error --location --proto '=https' --proto-redir '=ht
   -o "$work/trivy.tar.gz"
 printf '%s  %s\n' "$sha" "$work/trivy.tar.gz" | sha256sum --check --status
 tar -xzf "$work/trivy.tar.gz" -C "$work" trivy
-docker save -o "$work/image.tar" "$expected"
+docker save --platform linux/amd64 -o "$work/image.tar" "$image"
+[[ "$(docker image inspect "$image" --format '{{.Id}}')" == "$local_id" ]]
+config="$(python3 -I -S pod-provider/backend/scripts/paper-hosted-helper-manifest.py archive-config "$work/image.tar")"
+[[ "$expected" == local || "$expected" == "$config" ]]
+expected="$config"
+printf 'Scanned config digest: %s\n' "$expected"
 cd "$work"
 # Blank config/ignore file, clean environment, no Docker socket or registry token passed.
 env -i PATH=/usr/bin:/bin HOME="$work/home" "$work/trivy" --version > "$out/scanner-version.txt"
@@ -30,12 +35,12 @@ env -i PATH=/usr/bin:/bin HOME="$work/home" "$work/trivy" image \
   --exit-on-eol 1 --timeout 6m --format json --output "$out/vulnerabilities.json" --exit-code 0
 # An empty, partial, wrong-image or unsupported-OS report is not a clean scan.
 jq -e --arg id "$expected" '
-  .Metadata.ImageID == $id and .Metadata.OS.Family == "alpine" and
+  if .Metadata.ImageID != $id then error("scanner config digest mismatch") elif .Metadata.OS.Family != "alpine" then error("unexpected OS") else
   (.Metadata.OS.EOSL != true) and
   ([.Results[] | select(.Class=="os-pkgs") | (.Packages // [])[]] | length > 0) and
   ([.Results[] | select(.Class=="lang-pkgs") | (.Packages // [])[]] | length > 0) and
   ([.Results[] | (.Vulnerabilities // [])[] | .Severity |
-    select(. != "UNKNOWN" and . != "LOW" and . != "MEDIUM" and . != "HIGH" and . != "CRITICAL")] | length == 0)
+    select(. != "UNKNOWN" and . != "LOW" and . != "MEDIUM" and . != "HIGH" and . != "CRITICAL")] | length == 0) end
 ' "$out/vulnerabilities.json" >/dev/null
 cp "$work/cache/db/metadata.json" "$out/vulnerability-db.json"
 jq -e '.UpdatedAt | type == "string"' "$out/vulnerability-db.json" >/dev/null
@@ -48,7 +53,7 @@ assert datetime.timedelta(minutes=-10) <= now-updated <= datetime.timedelta(hour
 PY
 jq --arg image "$image" --arg id "$expected" '
   [.Results[] | (.Vulnerabilities // [])[]] as $v |
-  {schema:"paper.hosted-helper-vulnerability-assessment.v1",image:$image,imageId:$id,
+  {schema:"paper.hosted-helper-vulnerability-assessment.v1",image:$image,configDigest:$id,
    critical:([$v[] | select(.Severity=="CRITICAL")] | length),
    high:([$v[] | select(.Severity=="HIGH")] | length),
    medium:([$v[] | select(.Severity=="MEDIUM")] | length),

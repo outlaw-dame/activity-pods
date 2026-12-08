@@ -1,7 +1,7 @@
 name: Disposable legacy JSON-LD XML serializer compatibility
 on:
   push:
-    branches: [chore/backend-xmldom-compatibility-proof]
+    branches: [chore/backend-xmldom-strict-0912-proof]
     paths:
       - .github/workflows/backend-xmldom-compatibility.yml
       - pod-provider/backend/candidates/xmldom-compatibility.cjs
@@ -26,7 +26,7 @@ jobs:
           docker build -f pod-provider/docker/backend.dockerfile -t xml-baseline:proof pod-provider
           mkdir -p "$RUNNER_TEMP/xml-fixture"
           docker run --rm --network none --entrypoint node -v "$RUNNER_TEMP/xml-fixture:/proof" xml-baseline:proof candidates/xmldom-compatibility.cjs baseline /proof/old.json
-      - name: Resolve maintained LTS alias and install exact serializer patch
+      - name: Resolve maintained strict serializer alias and install exact serializer patch
         working-directory: pod-provider/backend
         run: |
           set -euo pipefail
@@ -34,7 +34,7 @@ jobs:
           const fs=require('node:fs'),assert=require('node:assert/strict');
           const p=JSON.parse(fs.readFileSync('package.json','utf8'));
           assert.ok(!p.overrides.xmldom && !p.resolutions['**/xmldom']);
-          const alias='npm:@xmldom/xmldom@0.8.15';
+          const alias='npm:@xmldom/xmldom@0.9.12';
           p.overrides.xmldom=alias;
           p.resolutions['**/xmldom']=alias;
           p.scripts.postinstall+=' && node scripts/patch-legacy-jsonld-rdfa-serializer.js';
@@ -46,10 +46,12 @@ jobs:
           npm ci --ignore-scripts --no-audit --no-fund --fetch-retries=2 --fetch-timeout=60000
           node scripts/patch-legacy-jsonld-rdfa-serializer.js
           node scripts/patch-legacy-jsonld-rdfa-serializer.js
+          node candidates/xmldom-compatibility.cjs candidate "$RUNNER_TEMP/xml-fixture/old.json"
           rm -rf node_modules
           corepack yarn@1.22.22 install --ignore-scripts --non-interactive --network-timeout 60000 --registry https://registry.npmjs.org
           corepack yarn@1.22.22 install --frozen-lockfile --ignore-scripts --non-interactive --network-timeout 60000 --registry https://registry.npmjs.org
           node scripts/patch-legacy-jsonld-rdfa-serializer.js
+          node candidates/xmldom-compatibility.cjs candidate "$RUNNER_TEMP/xml-fixture/old.json"
       - name: Test real migrated runtime and unchanged linked-data output
         run: |
           set -euo pipefail

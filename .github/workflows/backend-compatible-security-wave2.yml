@@ -25,7 +25,42 @@ jobs:
           npm ci --ignore-scripts --no-audit --no-fund --fetch-retries=2 --fetch-timeout=60000
           rm -rf node_modules
           corepack yarn@1.22.22 install --frozen-lockfile --ignore-scripts --non-interactive --network-timeout 60000 --registry https://registry.npmjs.org
-          git diff --exit-code -- package.json package-lock.json yarn.lock
+          # Yarn may canonicalize grouping/order of legacy selector aliases.
+          # That is not a waiver for changed package versions or integrity.
+          git diff --exit-code -- package.json package-lock.json
+          git show HEAD:pod-provider/backend/yarn.lock > "$RUNNER_TEMP/yarn-before.lock"
+          node <<'NODE'
+          const fs=require('node:fs'),assert=require('node:assert/strict');
+          function read(file){
+            const records=new Map();
+            for(const block of fs.readFileSync(file,'utf8').split(/\n\n+/)){
+              const version=block.match(/\n  version "([^"]+)"/)?.[1];
+              if(!version)continue;
+              const resolved=block.match(/\n  resolved "([^"]+)"/)?.[1];
+              const integrity=block.match(/\n  integrity (.+)/)?.[1];
+              const body={version,resolved,integrity};
+              for(const raw of block.split('\n')[0].slice(0,-1).split(/, (?=(?:[^"]*"[^"]*")*[^"]*$)/)){
+                const key=raw.replace(/^"|"$/g,'');
+                records.set(key,body);
+              }
+            }
+            return records;
+          }
+          const before=read(process.env.RUNNER_TEMP+'/yarn-before.lock'),after=read('yarn.lock');
+          const normalized=r=>({...r,resolved:r.resolved?.startsWith('https://registry.npmjs.org/')?r.resolved.replace(/#(?:[0-9a-f]{40})$/,''):r.resolved});
+          for(const [key,v] of after){
+            const old=before.get(key);
+            if(old)assert.deepEqual(normalized(v),normalized(old),'unexpected existing selector drift: '+key);
+            else {
+              const name=key.slice(0,key.lastIndexOf('@'));
+              assert.ok([...before].some(([k,x])=>k.slice(0,k.lastIndexOf('@'))===name&&JSON.stringify(normalized(x))===JSON.stringify(normalized(v))),'unexpected new resolution: '+key);
+            }
+          }
+          NODE
+          cp yarn.lock "$RUNNER_TEMP/yarn-canonical.lock"
+          rm -rf node_modules
+          corepack yarn@1.22.22 install --frozen-lockfile --ignore-scripts --non-interactive --network-timeout 60000 --registry https://registry.npmjs.org
+          cmp "$RUNNER_TEMP/yarn-canonical.lock" yarn.lock
           node <<'NODE'
           const assert=require('node:assert/strict');
           const {createRequire}=require('node:module');
@@ -47,3 +82,12 @@ jobs:
           NODE
       - name: Build actual provider runtime with lifecycle scripts
         run: docker build -f pod-provider/docker/backend.dockerfile -t pod-backend-wave2:proof pod-provider
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: backend-wave2-canonical-${{ github.sha }}
+          path: |
+            pod-provider/backend/package.json
+            pod-provider/backend/package-lock.json
+            pod-provider/backend/yarn.lock
+          if-no-files-found: error
+          retention-days: 7

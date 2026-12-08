@@ -45,7 +45,7 @@ async function main() {
   await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(0,'127.0.0.1',resolve)});
   const broker = new ServiceBroker({nodeID:'mail-proof',logger:false,transporter:null,requestTimeout:10000});
   try {
-    broker.createService(MailService,{name:'proof-mail',settings:{
+    broker.createService({name:'proof-mail',mixins:[MailService],settings:{
       from:'Papel Fixture <sender@example.invalid>',
       transport:{host:'127.0.0.1',port:server.address().port,secure:false,ignoreTLS:true,connectionTimeout:4000,greetingTimeout:4000,socketTimeout:4000,disableFileAccess:true,disableUrlAccess:true},
       templateFolder:path.resolve(__dirname,'../templates'),
@@ -53,11 +53,8 @@ async function main() {
     }});
     await broker.start();
     const fixture = {title:'Papel synthetic notice',content:'Synthetic notification',contentWithBr:'Synthetic notification',actions:[{caption:'View fixture',link:'https://example.invalid/view'}],color:'#112233'};
-    const rendered=await broker.call('proof-mail.render',{template:'single-mail',data:fixture});
-    assert.match(rendered.subject,/Papel synthetic notice/);
-    assert.match(rendered.html,/Synthetic notification/);
-    assert.match(rendered.html,/https:\/\/example\.invalid\/view/);
-    assert.match(rendered.text,/Synthetic notification/);
+    // The installed 1.x mixin exposes send, not the 2.x public render action.
+    // Verify actual rendered content on the SMTP wire instead.
     await broker.call('proof-mail.send',{to:'recipient@example.invalid',template:'single-mail',data:fixture});
     await broker.call('proof-mail.send',{to:'reset@example.invalid',subject:'Synthetic reset',text:'https://example.invalid/reset/fixture-only'});
     const delivered=sessions.filter(s=>s.data.length);
@@ -67,6 +64,10 @@ async function main() {
     assert.match(delivered[0].to[0],/recipient@example\.invalid/i);
     assert.match(delivered[1].to[0],/reset@example\.invalid/i);
     assert.match(delivered[0].data.join('\n'),/Subject: Papel synthetic notice/i);
+    const message=delivered[0].data.join('\n').replace(/=\n/g,'').replace(/=([0-9A-F]{2})/gi,(_,h)=>String.fromCharCode(parseInt(h,16)));
+    assert.match(message,/Synthetic notification/);
+    assert.match(message,/https:\/\/example\.invalid\/view/);
+    assert.match(message,/Content-Type: text\/html/i);
     assert.match(delivered[1].data.join('\n'),/Subject: Synthetic reset/i);
     console.log('Nodemailer '+expectedVersion+': actual Moleculer mail render and two loopback SMTP deliveries passed');
   } finally {

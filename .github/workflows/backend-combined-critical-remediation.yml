@@ -1,0 +1,122 @@
+name: Disposable combined backend critical remediation
+on:
+  push:
+    branches: [chore/backend-combined-critical-remediation]
+    paths:
+      - .github/workflows/backend-combined-critical-remediation.yml
+      - pod-provider/backend/candidates/**
+permissions:
+  contents: read
+  actions: read
+jobs:
+  proof:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - name: Retrieve the two independently tested lockfile candidates
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for spec in '48180224411 critical-utility-proof-ee95434275d053367373987c605c7cfed7f416cb utility' '48180648867 mail-transport-proof-4222f6b0af49daef75b26f8a974201bf96bbc769 mail'; do
+            read -r run name dir <<< "$spec"
+            gh run download "$run" --repo "$GITHUB_REPOSITORY" --name "$name" --dir "$RUNNER_TEMP/$dir"
+          done
+          cd "$RUNNER_TEMP"
+          sha256sum -c <<'HASHES'
+          a460d302ce4358b9240977fb4e5f943d83e1926ca5341874a57807303d738af1  utility/activity-pods/activity-pods/pod-provider/backend/package.json
+          d3a9340b79c04ecee693c5f451355bbeb5b4788ff3643988c1cb92b8119b964a  utility/activity-pods/activity-pods/pod-provider/backend/package-lock.json
+          3f3922e28f7a1db9145fdd796460366e87d7b839fa65114902fb518d48508233  utility/activity-pods/activity-pods/pod-provider/backend/yarn.lock
+          d425a7fe1bf1feb6e0b3a2d70ffe5af4fbdb2a964654785a8a2e2b7376bc90de  mail/activity-pods/activity-pods/pod-provider/backend/package.json
+          9c9f64cd3971596778e74d7f8a98af7636ff61b7d37ffabac4e80e1e5d37ffabac  mail/activity-pods/activity-pods/pod-provider/backend/package-lock.json
+          32c48ec41dcf0c4339271427d45cf374a6a3b81622190d9745ec4f05e03588c2  mail/activity-pods/activity-pods/pod-provider/backend/yarn.lock
+          HASHES
+      - name: Compose scoped dependency changes and verify both package managers
+        working-directory: pod-provider/backend
+        run: |
+          set -euo pipefail
+          node <<'NODE'
+          const fs=require('node:fs'),assert=require('node:assert/strict');
+          const prefix=dir=>process.env.RUNNER_TEMP+'/'+dir+'/activity-pods/activity-pods/pod-provider/backend/';
+          const read=(dir,name)=>JSON.parse(fs.readFileSync(prefix(dir)+name,'utf8'));
+          const p=read('utility','package.json'),m=read('mail','package.json');
+          assert.equal(p.overrides.juice['cross-spawn'],'6.0.8');
+          assert.equal(m.overrides['moleculer-mail'].nodemailer,'10.0.6');
+          p.overrides['moleculer-mail']=m.overrides['moleculer-mail'];
+          p.resolutions['**/moleculer-mail/nodemailer']=m.resolutions['**/moleculer-mail/nodemailer'];
+          fs.writeFileSync('package.json',JSON.stringify(p,null,2)+'\n');
+          const lock=read('utility','package-lock.json'),mail=read('mail','package-lock.json');
+          assert.equal(lock.packages['node_modules/nodemailer'].version,'4.7.0');
+          assert.equal(mail.packages['node_modules/nodemailer'].version,'10.0.6');
+          lock.packages['node_modules/nodemailer']=mail.packages['node_modules/nodemailer'];
+          // npm's resolver retained the old nested record despite the scoped
+          // override. Force resolution of only the stale record, not the tree.
+          assert.equal(lock.packages['node_modules/juice/node_modules/cross-spawn'].version,'5.1.0');
+          delete lock.packages['node_modules/juice/node_modules/cross-spawn'];
+          fs.writeFileSync('package-lock.json',JSON.stringify(lock,null,2)+'\n');
+          const u=fs.readFileSync(prefix('utility')+'yarn.lock','utf8'),y=fs.readFileSync(prefix('mail')+'yarn.lock','utf8');
+          const blocks=v=>v.trimEnd().split(/\n\n+/);
+          const old=blocks(u).filter(b=>/^nodemailer@/.test(b));
+          const next=blocks(y).filter(b=>/^nodemailer@/.test(b));
+          assert.equal(old.length,1);assert.equal(next.length,1);
+          assert.match(old[0],/version "4\.7\.0"/);assert.match(next[0],/version "10\.0\.6"/);
+          fs.writeFileSync('yarn.lock',u.replace(old[0],next[0]));
+          NODE
+          git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
+          git config --global --add url."https://github.com/".insteadOf "git@github.com:"
+          npm install --package-lock-only --ignore-scripts --no-audit --no-fund --fetch-retries=2 --fetch-timeout=60000
+          npm ci --ignore-scripts --no-audit --no-fund --fetch-retries=2 --fetch-timeout=60000
+          node <<'NODE'
+          const assert=require('node:assert/strict'),{createRequire}=require('node:module');
+          for(const [parent,name,version] of [['request','form-data','2.5.6'],['optimist','minimist','0.2.4'],['juice','cross-spawn','6.0.8'],['moleculer-mail','nodemailer','10.0.6']]){
+            const req=createRequire(require.resolve(parent+'/package.json'));
+            assert.equal(req(name+'/package.json').version,version,parent+'/'+name);
+          }
+          NODE
+          rm -rf node_modules
+          corepack yarn@1.22.22 install --frozen-lockfile --ignore-scripts --non-interactive --network-timeout 60000 --registry https://registry.npmjs.org
+          # Preserve only the reviewed CAS revision and transport spelling.
+          node <<'NODE'
+          const fs=require('node:fs'),assert=require('node:assert/strict');
+          const https='git+https://github.com/joshchan/node-cas.git#ea512be2afd7d0b63de512a974705883b7d7070a';
+          const ssh='git+ssh://git@github.com/joshchan/node-cas.git#ea512be2afd7d0b63de512a974705883b7d7070a';
+          const l=JSON.parse(fs.readFileSync('package-lock.json','utf8'));
+          assert.ok([https,ssh].includes(l.packages['node_modules/cas'].resolved));
+          l.packages['node_modules/cas'].resolved=https;
+          fs.writeFileSync('package-lock.json',JSON.stringify(l,null,2)+'\n');
+          const y=fs.readFileSync('yarn.lock','utf8').replace(ssh,https).replace('cas "https://github.com/joshchan/node-cas"','cas "git+https://github.com/joshchan/node-cas.git"');
+          assert.ok(y.includes(https));fs.writeFileSync('yarn.lock',y);
+          NODE
+      - name: Build exact combined candidate and exercise both compatibility contracts
+        run: |
+          set -euo pipefail
+          docker build -f pod-provider/docker/backend.dockerfile -t backend-critical:proof pod-provider
+          docker run --rm --network none --entrypoint node backend-critical:proof candidates/critical-utility-compatibility.cjs candidate
+          docker run --rm --network none --entrypoint node backend-critical:proof candidates/mail-transport-compatibility.cjs 10.0.6
+          docker run --rm --network none --entrypoint node backend-critical:proof candidates/bcrypt6-compatibility-proof.cjs new-create /tmp/bcrypt-fixtures.json
+      - name: Inventory actual combined image
+        uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439
+        with:
+          image: docker:backend-critical:proof
+          output-format: json
+          output-file: ${{ runner.temp }}/combined-scan.json
+          severity-cutoff: high
+          only-fixed: false
+          fail-build: false
+          cache-db: false
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: backend-combined-critical-${{ github.sha }}
+          path: |
+            pod-provider/backend/package.json
+            pod-provider/backend/package-lock.json
+            pod-provider/backend/yarn.lock
+            ${{ runner.temp }}/combined-scan.json
+          if-no-files-found: error
+          retention-days: 7

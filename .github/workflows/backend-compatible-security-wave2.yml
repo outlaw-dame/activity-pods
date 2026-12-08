@@ -1,101 +1,42 @@
-name: Validate reviewed backend security wave 2
+name: Import verified canonical backend wave 2 locks
 on:
   push:
     branches: [chore/backend-compatible-security-wave2]
-    paths: [pod-provider/backend/package.json, pod-provider/backend/package-lock.json, pod-provider/backend/yarn.lock, .github/workflows/backend-compatible-security-wave2.yml]
+    paths: [.github/workflows/backend-compatible-security-wave2.yml]
 permissions:
-  contents: read
+  contents: write
+  actions: read
 jobs:
-  verify:
+  import:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
-        with:
-          node-version: '22'
-      - name: Verify clean npm and frozen Yarn installation
-        working-directory: pod-provider/backend
+      - name: Verify exact candidate artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
-          git config --global --add url."https://github.com/".insteadOf "git@github.com:"
-          npm ci --ignore-scripts --no-audit --no-fund --fetch-retries=2 --fetch-timeout=60000
-          rm -rf node_modules
-          corepack yarn@1.22.22 install --frozen-lockfile --ignore-scripts --non-interactive --network-timeout 60000 --registry https://registry.npmjs.org
-          # Normalize only the reviewed CAS commit's transport spelling; do
-          # not rewrite any other Git URL or remove its immutable revision.
-          sed -i 's#git+ssh://git@github.com/joshchan/node-cas.git#git+https://github.com/joshchan/node-cas.git#g' yarn.lock
-          grep -Fq 'git+https://github.com/joshchan/node-cas.git#ea512be2afd7d0b63de512a974705883b7d7070a' yarn.lock
-          # Yarn may canonicalize grouping/order of legacy selector aliases.
-          # That is not a waiver for changed package versions or integrity.
-          git diff --exit-code -- package.json package-lock.json
-          git show HEAD:pod-provider/backend/yarn.lock > "$RUNNER_TEMP/yarn-before.lock"
-          node <<'NODE'
-          const fs=require('node:fs'),assert=require('node:assert/strict');
-          function read(file){
-            const records=new Map();
-            for(const block of fs.readFileSync(file,'utf8').split(/\n\n+/)){
-              const version=block.match(/\n  version "([^"]+)"/)?.[1];
-              if(!version)continue;
-              const resolved=block.match(/\n  resolved "([^"]+)"/)?.[1];
-              const integrity=block.match(/\n  integrity (.+)/)?.[1];
-              const body={version,resolved,integrity};
-              for(const raw of block.split('\n')[0].slice(0,-1).split(/, (?=(?:[^"]*"[^"]*")*[^"]*$)/)){
-                const key=raw.replace(/^"|"$/g,'');
-                records.set(key,body);
-              }
-            }
-            return records;
-          }
-          const before=read(process.env.RUNNER_TEMP+'/yarn-before.lock'),after=read('yarn.lock');
-          const normalized=r=>({...r,resolved:r.resolved?.startsWith('https://registry.npmjs.org/')?r.resolved.replace(/#(?:[0-9a-f]{40})$/,''):r.resolved});
-          for(const [key,v] of after){
-            const old=before.get(key);
-            if(old)assert.deepEqual(normalized(v),normalized(old),'unexpected existing selector drift: '+key);
-            else {
-              const name=key.slice(0,key.lastIndexOf('@'));
-              assert.ok([...before].some(([k,x])=>k.slice(0,k.lastIndexOf('@'))===name&&JSON.stringify(normalized(x))===JSON.stringify(normalized(v))),'unexpected new resolution: '+key);
-            }
-          }
-          NODE
-          cp yarn.lock "$RUNNER_TEMP/yarn-canonical.lock"
-          rm -rf node_modules
-          corepack yarn@1.22.22 install --frozen-lockfile --ignore-scripts --non-interactive --network-timeout 60000 --registry https://registry.npmjs.org
-          # Normalize only the reviewed CAS commit's transport spelling; do
-          # not rewrite any other Git URL or remove its immutable revision.
-          sed -i 's#git+ssh://git@github.com/joshchan/node-cas.git#git+https://github.com/joshchan/node-cas.git#g' yarn.lock
-          grep -Fq 'git+https://github.com/joshchan/node-cas.git#ea512be2afd7d0b63de512a974705883b7d7070a' yarn.lock
-          cmp "$RUNNER_TEMP/yarn-canonical.lock" yarn.lock
-          node <<'NODE'
-          const assert=require('node:assert/strict');
-          const {createRequire}=require('node:module');
-          const fs=require('node:fs'),path=require('node:path');
-          function manifest(req,name){
-            let start;
-            try { start=req.resolve(name+'/package.json'); } catch { start=req.resolve(name); }
-            let dir=path.dirname(start);
-            for(;;){const f=path.join(dir,'package.json');if(fs.existsSync(f)){const p=JSON.parse(fs.readFileSync(f,'utf8'));if(p.name===name)return {path:f,version:p.version};}const up=path.dirname(dir);if(up===dir)throw Error('cannot locate '+name);dir=up;}
-          }
-          const targets={'tar-fs':'2.1.4','immutable':'3.8.4','underscore':'1.13.8','body-parser':'1.20.9','postcss':'8.5.18','source-map-js':'1.2.2','linkify-it':'5.0.2','markdown-it':'14.3.3','lodash':'4.18.0'};
-          for(const [name,version] of Object.entries(targets)) assert.equal(manifest(require,name).version,version,name);
-          for(const [parent,name,version] of [['foreground-child','cross-spawn','7.1.1'],['cheerio','undici','7.30.1'],['oidc-provider','nanoid','5.1.16'],['postcss','nanoid','3.3.18'],['archiver-utils','glob','10.5.0'],['readdir-glob','minimatch','5.1.8'],['moleculer-web','path-to-regexp','3.3.0'],['@koa/router','path-to-regexp','6.3.0'],['@semapps/ldp','path-to-regexp','6.3.0']]){
-            const req=createRequire(manifest(require,parent).path);
-            // Some packages restrict package.json through exports; inspect
-            // the lock and runtime build as separate evidence if so.
-            assert.equal(manifest(req,name).version,version,parent+'/'+name);
-          }
-          NODE
-      - name: Build actual provider runtime with lifecycle scripts
-        run: docker build -f pod-provider/docker/backend.dockerfile -t pod-backend-wave2:proof pod-provider
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: backend-wave2-canonical-${{ github.sha }}
-          path: |
-            pod-provider/backend/package.json
-            pod-provider/backend/package-lock.json
-            pod-provider/backend/yarn.lock
-          if-no-files-found: error
-          retention-days: 7
+          test "$GITHUB_REF" = refs/heads/chore/backend-compatible-security-wave2
+          gh run download 48055408976 --repo "$GITHUB_REPOSITORY" --name backend-wave2-canonical-6fe0661aff5602e4f6cf1607269ccdc5148e7dce --dir "$RUNNER_TEMP/reviewed-locks"
+          cd "$RUNNER_TEMP/reviewed-locks"
+          sha256sum -c <<'HASHES'
+          1534440551dc116f18dba72aa31f46ed8714f9f2a610c326e680cb3f8eb949b0  package.json
+          a3722f69d4c7741e52bfd9c7d85bcc050bbae76eb29cd7c884f1056cd42da461  package-lock.json
+          e6efb64d094fe18f6331837c56813f8484e41dc6adad8209ef245d1d7e57c6ca  yarn.lock
+          HASHES
+      - name: Import only checksum-verified files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/chore/backend-compatible-security-wave2
+          for p in package.json package-lock.json yarn.lock; do
+            cp "$RUNNER_TEMP/reviewed-locks/$p" "pod-provider/backend/$p"
+            git add -- "pod-provider/backend/$p"
+          done
+          git -c user.name=github-actions -c user.email=41898282+github-actions[bot]@users.noreply.github.com commit -m "chore: import verified canonical backend locks"
+          gh auth setup-git
+          git push origin "HEAD:$GITHUB_REF"

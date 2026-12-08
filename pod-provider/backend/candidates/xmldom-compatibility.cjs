@@ -15,7 +15,7 @@ async function main(){
     const legacy=createRequire(manifest);
     const xmlPackage=legacy('xmldom/package.json');
     assert.equal(xmlPackage.name,baseline?'xmldom':'@xmldom/xmldom');
-    assert.equal(xmlPackage.version,baseline?'0.1.19':'0.8.15');
+    assert.equal(xmlPackage.version,baseline?'0.1.19':'0.9.12');
     const {DOMImplementation}=legacy('xmldom');
     const Rdfa=legacy('./lib/Rdfa.js');
     const parser=new Rdfa();
@@ -38,11 +38,30 @@ async function main(){
     assert.match(canonical,/Papel & data/);
     results.push({parent,version,rdf,canonical});
     if(!baseline){
-      assert.throws(()=>{
-        const invalid=new DOMImplementation().createDocument(null,'root',null);
-        invalid.documentElement.appendChild(invalid.createComment('invalid--comment'));
-        parser.parse(fixture(invalid.documentElement));
-      },'legacy RDFa serializer must reject malformed XML serialization');
+      const invalidFixtures = [
+        ['double hyphen comment', d => d.createComment('invalid--comment')],
+        ['trailing hyphen comment', d => d.createComment('invalid-')],
+        ['CDATA delimiter', d => {
+          const node = d.createCDATASection('valid');
+          node.data = 'invalid]]>data';
+          return node;
+        }],
+        ['illegal XML character', d => d.createTextNode('invalid\u0001text')],
+        ['invalid processing instruction target', d => {
+          const node = d.createProcessingInstruction('valid', 'data');
+          node.target = 'invalid target';
+          return node;
+        }]
+      ];
+      for (const [label, makeNode] of invalidFixtures) {
+        const invalid = new DOMImplementation().createDocument(null, 'root', null);
+        invalid.documentElement.appendChild(makeNode(invalid));
+        assert.throws(
+          () => parser.parse(fixture(invalid.documentElement)),
+          {name: 'InvalidStateError'},
+          parent + ': RDFa serializer must reject ' + label
+        );
+      }
     }
   }
   if(baseline)fs.writeFileSync(process.argv[3],JSON.stringify(results));

@@ -21,7 +21,8 @@ function refuse(code='PORTABLE_WORM_WRITE_CONFIGURATION_UNSAFE'){
   error.code=code;throw error;
 }
 function regionAndEndpoint(){
-  if(env.PAPER_PORTABLE_WORM_OPERATOR_CONFIRM!=='disposable-write-approved'||
+  const retentionProfile=env.PAPER_PORTABLE_WORM_RETENTION_PROFILE??'archive-400d';
+  if(!['archive-400d','disposable-30d'].includes(retentionProfile)||env.PAPER_PORTABLE_WORM_OPERATOR_CONFIRM!=='disposable-write-approved'||
      env.PAPER_PORTABLE_WORM_WRITE_DISPOSABLE!=='confirmed'||
      typeof env.PAPER_PORTABLE_WORM_ENDPOINT!=='string'||
      !path.isAbsolute(env.PAPER_WORM_SDK_ROOT||'')||
@@ -29,7 +30,7 @@ function regionAndEndpoint(){
      !/^[A-Za-z0-9_.-]{1,128}$/u.test(env.PAPER_PORTABLE_WORM_WRITER_PROFILE||'')||
      env.PAPER_PORTABLE_WORM_WRITER_PROFILE===env.PAPER_PORTABLE_WORM_READER_PROFILE||
      env.PAPER_PORTABLE_WORM_WRITE_ACK!==
-       'permanently-retain:'+env.PAPER_PORTABLE_WORM_BUCKET||
+       (retentionProfile==='disposable-30d'?'retain-disposable-30d:':'permanently-retain:')+env.PAPER_PORTABLE_WORM_BUCKET||
      env.AWS_ENDPOINT_URL||env.AWS_ENDPOINT_URL_S3||env.AWS_CA_BUNDLE||
      env.NODE_EXTRA_CA_CERTS||env.NODE_TLS_REJECT_UNAUTHORIZED==='0')
     refuse();
@@ -45,10 +46,10 @@ function regionAndEndpoint(){
       hostname.split('.')[1];
   if(typeof region!=='string'||!/^[a-z0-9-]{2,32}$/u.test(region))
     refuse();
-  return {region,approvedEndpoint,style};
+  return {region,approvedEndpoint,style,retentionProfile};
 }
 async function run(){
-  const {region,approvedEndpoint,style}=regionAndEndpoint();
+  const {region,approvedEndpoint,style,retentionProfile}=regionAndEndpoint();
   // No external connection occurs until all safety settings validate.
   let s3,profiles;
   try{
@@ -74,7 +75,7 @@ async function run(){
       provider:env.PAPER_PORTABLE_WORM_PROVIDER,
       endpoint:env.PAPER_PORTABLE_WORM_ENDPOINT,approvedEndpoint,
       bucket:env.PAPER_PORTABLE_WORM_BUCKET,writer,reader,
-      commands:s3,explicitBucketApproval:env.PAPER_PORTABLE_WORM_WRITE_ACK
+      commands:s3,retentionProfile,explicitBucketApproval:env.PAPER_PORTABLE_WORM_WRITE_ACK
     });
     // Only synthetic object metadata and nonactivating boolean flags.
     process.stdout.write(JSON.stringify(result)+'\n');

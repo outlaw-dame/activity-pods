@@ -3,14 +3,15 @@
  * Creates TWO competing attempts at ONE random synthetic receipt key.
  *
  * Irreversible retention: the winning version is expected to remain locked
- * for >=400 days. Use only an empty, deliberately disposable bucket, under
+ * for the explicitly selected profile (400-day archive-policy rehearsal
+ * or 30-day disposable capability test). Use only a disposable bucket, under
  * a separately approved operator profile; this is NEVER an auth service.
  *
  * This tests conditional creation, not external signer independence,
  * comprehensive WORM deletion enforcement, or fresh monotonic authority.
  */
 import crypto from 'node:crypto';
-import {inspectPortableS3ObjectLock,validatePortableS3Endpoint} from
+import {inspectPortableS3ObjectLock,inspectDisposableS3ObjectLock,validatePortableS3Endpoint} from
  './oauth-portable-s3-custody-readonly.mjs';
 import {assertReceipt} from './oauth-s3-compliance-archive.mjs';
 
@@ -29,10 +30,9 @@ const REQUIRED=['PutObjectCommand','GetBucketVersioningCommand',
 const BASE='paper/oauth-witness/epochs/v1/';
 const REVISION='0000000000000000001';
 const DAY=86400000;
-const MIN_FRESH_RETENTION_DAYS=400;
-function observedTime(clock){
+function observedTime(clock,minimumDays){
   const value=clock();
-  if(!Number.isSafeInteger(value)||value<0||value>Number.MAX_SAFE_INTEGER-MIN_FRESH_RETENTION_DAYS*DAY)
+  if(!Number.isSafeInteger(value)||value<0||value>Number.MAX_SAFE_INTEGER-minimumDays*DAY)
     deny('PORTABLE_WORM_WRITE_CLOCK_UNSAFE');
   return value;
 }
@@ -93,11 +93,15 @@ function validVersion(version){
  */
 export async function probeDisposableS3ConditionalCreate({
   provider,endpoint,approvedEndpoint=null,bucket,writer,reader,commands,
-  explicitBucketApproval,clock=()=>Date.now()
+  explicitBucketApproval,retentionProfile='archive-400d',clock=()=>Date.now()
 }={}){
-  if(process.env.PAPER_PORTABLE_WORM_WRITE_DISPOSABLE!=='confirmed'||
+  const short=retentionProfile==='disposable-30d';
+  const minimumDays=short?30:400;
+  const inspect=short?inspectDisposableS3ObjectLock:inspectPortableS3ObjectLock;
+  if(!['archive-400d','disposable-30d'].includes(retentionProfile)||
+     process.env.PAPER_PORTABLE_WORM_WRITE_DISPOSABLE!=='confirmed'||
      !disposableBucket(provider,bucket)||
-     explicitBucketApproval!=='permanently-retain:'+bucket||
+     explicitBucketApproval!==(short?'retain-disposable-30d:':'permanently-retain:')+bucket||
      !writer||!reader||writer===reader||
      typeof writer.send!=='function'||typeof reader.send!=='function'||
      !commands||REQUIRED.some(n=>typeof commands[n]!=='function')||
@@ -109,9 +113,9 @@ export async function probeDisposableS3ConditionalCreate({
   // positively verifies bucket versioning, COMPLIANCE and required duration.
   const config={
     provider,endpoint,approvedEndpoint,bucket,reader,commands,
-    clock,minRetentionDays:MIN_FRESH_RETENTION_DAYS,minRemainingDays:30
+    clock
   };
-  const before=await inspectPortableS3ObjectLock(config);
+  const before=await inspect(config);
   if(before.configurationObserved!==true||before.releaseAccepted!==false)
     deny('PORTABLE_WORM_WRITE_POLICY_UNVERIFIED');
 
@@ -157,11 +161,11 @@ export async function probeDisposableS3ConditionalCreate({
     }
   }
   // Measure from immediately before mutation, not from readback. A newly
-  // created version must actually retain 400 days; the historical 30-day
-  // remaining-life rule cannot qualify fresh writes. Floor to seconds for
+  // created version must actually retain the selected full duration; a
+  // historical remaining-life rule cannot qualify fresh writes. Floor to seconds for
   // S3 providers whose retention timestamps use second precision.
-  const writeStartedAtMs=observedTime(clock);
-  const requiredRetainUntilMs=Math.floor(writeStartedAtMs/1000)*1000+MIN_FRESH_RETENTION_DAYS*DAY;
+  const writeStartedAtMs=observedTime(clock,minimumDays);
+  const requiredRetainUntilMs=Math.floor(writeStartedAtMs/1000)*1000+minimumDays*DAY;
   // One random key and at most TWO PutObject invocations, no retries.
   // Promise.allSettled waits for both requests, even if one is ambiguous.
   const results=await Promise.allSettled([attempt(first),attempt(second)]);
@@ -175,26 +179,27 @@ export async function probeDisposableS3ConditionalCreate({
   if(!approved)deny('PORTABLE_WORM_WRITE_CONDITIONAL_NOT_PROVEN');
   const sha256=crypto.createHash('sha256').update(approved.bytes).digest('hex');
   if(!HEX.test(sha256))deny('PORTABLE_WORM_WRITE_BODY_UNVERIFIED');
-  const certified=await inspectPortableS3ObjectLock({
+  const certified=await inspect({
     ...config,sample:{key,versionId:approved.version,sha256}
   });
   if(!admitted()||certified.receiptVerified!==true||certified.versionId!==approved.version||
-     certified.payloadSha256!==sha256||certified.retentionDays<MIN_FRESH_RETENTION_DAYS||
+     certified.payloadSha256!==sha256||certified.retentionDays<minimumDays||
      certified.releaseAccepted!==false)
     deny('PORTABLE_WORM_WRITE_READBACK_UNVERIFIED');
-  const readbackAtMs=observedTime(clock);
+  const readbackAtMs=observedTime(clock,minimumDays);
   if(readbackAtMs<writeStartedAtMs)deny('PORTABLE_WORM_WRITE_CLOCK_UNSAFE');
   if(!Number.isSafeInteger(certified.retainUntilMs)||certified.retainUntilMs<requiredRetainUntilMs)
     deny('PORTABLE_WORM_WRITE_FRESH_RETENTION_UNSAFE');
 
   return Object.freeze({
-    schema:'paper.portable-s3.conditional-create-observation.v1',
+    schema:short?'paper.portable-s3.disposable-conditional-create-observation.v1':'paper.portable-s3.conditional-create-observation.v1',
+    ...(short?{qualificationScope:'disposable-capability-only',productionArchiveRetentionVerified:false}:{}),
     provider,bucket,key,versionId:approved.version,payloadSha256:sha256,
     observedConditionalConflict:true,
     observedOneVersionReadback:true,
     confirmedObjectRetention:true,
     writeStartedAtMs,readbackAtMs,retainUntilMs:certified.retainUntilMs,
-    freshRetentionMinimumDays:MIN_FRESH_RETENTION_DAYS,
+    freshRetentionMinimumDays:minimumDays,
     independentlyAdministered:false,
     hostileDeleteRetentionVerified:false,
     monotonicLatestHeadVerified:false,

@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {inspectPortableS3ObjectLock} from '../candidates/oauth-portable-s3-custody-readonly.mjs';
 import {probeDisposableS3ConditionalCreate} from
  '../candidates/oauth-portable-s3-writeonce-probe.mjs';
 
@@ -320,3 +321,26 @@ test('fresh receipt requires full retention from mutation admission, not histori
     assert.equal(exact.writes.length,2);
   }finally{restore();}
 });
+
+ test('explicit 30-day disposable profile proves full fresh duration without lowering the archive verifier',async()=>{
+  const restore=withGate(true);
+  try{
+    const fixture=mock({bucket:'paper-worm-disposable',defaultDays:30,retainedMs:NOW+30*DAY});
+    const options={...fixture.options,retentionProfile:'disposable-30d',explicitBucketApproval:'retain-disposable-30d:paper-worm-disposable'};
+    await refused(()=>probeDisposableS3ConditionalCreate({...options,explicitBucketApproval:fixture.options.explicitBucketApproval}),'PORTABLE_WORM_WRITE_CONFIGURATION_UNSAFE');
+    await refused(()=>probeDisposableS3ConditionalCreate({...options,retentionProfile:'arbitrary'}),'PORTABLE_WORM_WRITE_CONFIGURATION_UNSAFE');
+    assert.equal(fixture.writes.length,0);
+    await refused(()=>inspectPortableS3ObjectLock({...fixture.options,minRetentionDays:30,minRemainingDays:2}),'PORTABLE_WORM_CONFIGURATION_UNSAFE');
+    const result=await probeDisposableS3ConditionalCreate(options);
+    assert.equal(fixture.writes.length,2);
+    assert.equal(result.schema,'paper.portable-s3.disposable-conditional-create-observation.v1');
+    assert.equal(result.freshRetentionMinimumDays,30);assert.equal(result.retainUntilMs,NOW+30*DAY);
+    assert.equal(result.productionArchiveRetentionVerified,false);assert.equal(result.releaseAccepted,false);
+    const short=mock({defaultDays:30,retainedMs:NOW+29*DAY});
+    await refused(()=>probeDisposableS3ConditionalCreate({...short.options,retentionProfile:'disposable-30d',explicitBucketApproval:'retain-disposable-30d:'+BUCKET}),'PORTABLE_WORM_WRITE_FRESH_RETENTION_UNSAFE');
+    assert.equal(short.writes.length,2);
+    const unsafe=mock({bucket:'production-oauth-archive',defaultDays:30,retainedMs:NOW+30*DAY});
+    await refused(()=>probeDisposableS3ConditionalCreate({...unsafe.options,retentionProfile:'disposable-30d',explicitBucketApproval:'retain-disposable-30d:production-oauth-archive'}),'PORTABLE_WORM_WRITE_CONFIGURATION_UNSAFE');
+    assert.equal(unsafe.writes.length,0);
+  }finally{restore();}
+ });

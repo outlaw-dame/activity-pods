@@ -25,6 +25,10 @@ jobs:
           npm ci --ignore-scripts --no-audit --no-fund --fetch-retries=2 --fetch-timeout=60000
           rm -rf node_modules
           corepack yarn@1.22.22 install --frozen-lockfile --ignore-scripts --non-interactive --network-timeout 60000 --registry https://registry.npmjs.org
+          # Normalize only the reviewed CAS commit's transport spelling; do
+          # not rewrite any other Git URL or remove its immutable revision.
+          sed -i 's#git+ssh://git@github.com/joshchan/node-cas.git#git+https://github.com/joshchan/node-cas.git#g' yarn.lock
+          grep -Fq 'git+https://github.com/joshchan/node-cas.git#ea512be2afd7d0b63de512a974705883b7d7070a' yarn.lock
           # Yarn may canonicalize grouping/order of legacy selector aliases.
           # That is not a waiver for changed package versions or integrity.
           git diff --exit-code -- package.json package-lock.json
@@ -60,6 +64,10 @@ jobs:
           cp yarn.lock "$RUNNER_TEMP/yarn-canonical.lock"
           rm -rf node_modules
           corepack yarn@1.22.22 install --frozen-lockfile --ignore-scripts --non-interactive --network-timeout 60000 --registry https://registry.npmjs.org
+          # Normalize only the reviewed CAS commit's transport spelling; do
+          # not rewrite any other Git URL or remove its immutable revision.
+          sed -i 's#git+ssh://git@github.com/joshchan/node-cas.git#git+https://github.com/joshchan/node-cas.git#g' yarn.lock
+          grep -Fq 'git+https://github.com/joshchan/node-cas.git#ea512be2afd7d0b63de512a974705883b7d7070a' yarn.lock
           cmp "$RUNNER_TEMP/yarn-canonical.lock" yarn.lock
           node <<'NODE'
           const assert=require('node:assert/strict');

@@ -228,6 +228,10 @@ jobs:
           tags: activitypods-oxigraph:check
           cache-from: type=gha,scope=oxigraph
 
+      - name: Verify Oxigraph interrupted dataset creation and reopen
+        working-directory: .
+        run: pod-provider/oxigraph/smoke-test.sh activitypods-oxigraph:check
+
       - name: Start Fuseki (primary) and our Oxigraph (mirror)
         run: |
           set -euo pipefail

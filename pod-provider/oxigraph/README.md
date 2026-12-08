@@ -43,3 +43,7 @@ backend proofs (`.github/workflows/triplestore-both-stores.yml`) on the result.
 `pod-provider/docker-compose.yml` has an `oxigraph` service for it, opt-in with `--profile oxigraph`, on
 `127.0.0.1:3031`, pinned by digest, sharing Fuseki's admin password. After a new image is published, update the digest
 there from the workflow's job summary.
+
+### Crash-consistent dataset publication
+
+New dataset creation initializes and flushes a hidden per-name scratch directory before renaming it into the dataset namespace and syncing the parent. Retrying may discard only unpublished scratch data, which could not have accepted acknowledged dataset writes. This assumes the existing single server owner of the volume. Published datasets are never automatically deleted or repaired. Keep the primary authoritative and use reviewed recovery procedures for damage to an existing published dataset. The image smoke checks interrupted initialization, unrelated dataset preservation and read-only reopen after container replacement; the full mirror restart proof remains required.

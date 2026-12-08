@@ -1,0 +1,48 @@
+name: Read-only verified critical dependency transfer
+on:
+  push:
+    branches: [chore/backend-critical-artifact-transfer-proof]
+    paths: [.github/workflows/backend-critical-artifact-transfer.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  proof:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 8681fa50a48b89b9f8f4f524be4a34546ff89fac
+          persist-credentials: false
+      - name: Recover exact previously exercised dependency files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = '8681fa50a48b89b9f8f4f524be4a34546ff89fac'
+          gh run view 48183134702 --repo "$GITHUB_REPOSITORY" --json headSha,conclusion --jq '.headSha + " " + .conclusion' | grep -Fx 'c30323b88dbac5fa3fda044d4917988d6b2a9d88 success'
+          gh run download 48183134702 --repo "$GITHUB_REPOSITORY" --name backend-combined-critical-c30323b88dbac5fa3fda044d4917988d6b2a9d88 --dir "$RUNNER_TEMP/verified"
+          source="$RUNNER_TEMP/verified/activity-pods/activity-pods/pod-provider/backend"
+          (cd "$source"; sha256sum -c <<'HASHES'
+          aeeeeb4aa99429669cd9c4de8083903a0e60096029edd05ad8bec2f883fd5402  package.json
+          e145450d78582ea3c6deb99d131dce3bf5432a7d4b18669a24008465de62bc2b  package-lock.json
+          1230fa9f370ad82801a86d6cf516a27c41200b6ddc78546f859ea66442cb1584  yarn.lock
+          HASHES
+          )
+          for file in package.json package-lock.json yarn.lock; do
+            cp -- "$source/$file" "pod-provider/backend/$file"
+          done
+          test "$(git diff --name-only | LC_ALL=C sort)" = "$(printf '%s\n' pod-provider/backend/package-lock.json pod-provider/backend/package.json pod-provider/backend/yarn.lock | LC_ALL=C sort)"
+          git diff --stat
+          printf 'PAPEL_BASE_TREE %s\n' "$(git rev-parse HEAD^{tree})"
+          git diff --no-ext-diff --no-textconv --no-color --unified=0 -- pod-provider/backend/package.json pod-provider/backend/package-lock.json pod-provider/backend/yarn.lock > "$RUNNER_TEMP/verified.diff"
+          python3 - <<'PY'
+          import base64, hashlib, pathlib, os
+          p = pathlib.Path(os.environ['RUNNER_TEMP']) / 'verified.diff'
+          data = p.read_bytes()
+          print('PAPEL_PATCH_SHA256', hashlib.sha256(data).hexdigest())
+          encoded = base64.b64encode(data).decode('ascii')
+          for index, offset in enumerate(range(0, len(encoded), 3000)):
+              print('PAPEL_PATCH_CHUNK', index, encoded[offset:offset + 3000])
+          PY

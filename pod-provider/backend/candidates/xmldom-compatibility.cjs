@@ -26,6 +26,8 @@ async function main(){
     });
     const doc=new DOMImplementation().createDocument('urn:papel:xml','p:label',null);
     doc.documentElement.setAttribute('id','fixture');
+    // A valid namespace-bound literal is the byte-preservation contract.
+    doc.documentElement.setAttributeNS('http://www.w3.org/2000/xmlns/', 'xmlns:p', 'urn:papel:xml');
     doc.documentElement.appendChild(doc.createTextNode('Papel & data'));
     const rdf=parser.parse(fixture(doc.documentElement));
     const literal=rdf['@default'][0].object;
@@ -36,7 +38,23 @@ async function main(){
       '@context':{label:predicate},'@id':subject,label:'Papel & data'
     },{algorithm:'URDNA2015',format:'application/n-quads'});
     assert.match(canonical,/Papel & data/);
-    results.push({parent,version,rdf,canonical});
+    assert.match(literal.value, /xmlns:p="urn:papel:xml"/);
+    const canonicalXml = value => jsonld.normalize({
+      '@context':{label:predicate},'@id':subject,
+      label:{'@value':value,'@type':xmlType}
+    },{algorithm:'URDNA2015',format:'application/n-quads'});
+    const historical = '<p:label id="fixture">Papel &amp; data</p:label>';
+    const xmlCanonical = await canonicalXml(literal.value);
+    const historicalCanonical = await canonicalXml(historical);
+    // Existing RDF terms remain opaque lexical values, never rewritten.
+    results.push({parent,version,rdf,canonical,xmlCanonical,historicalCanonical});
+    const implicit = new DOMImplementation().createDocument('urn:papel:xml','p:label',null);
+    implicit.documentElement.setAttribute('id','fixture');
+    implicit.documentElement.appendChild(implicit.createTextNode('Papel & data'));
+    const implicitValue = parser.parse(fixture(implicit.documentElement))['@default'][0].object.value;
+    assert.equal(implicitValue, baseline ? historical :
+      '<p:label id="fixture" xmlns:p="urn:papel:xml">Papel &amp; data</p:label>',
+      parent + ': documented namespace behavior (legacy output is unbound)');
     if(!baseline){
       const invalidFixtures = [
         ['double hyphen comment', d => d.createComment('invalid--comment')],

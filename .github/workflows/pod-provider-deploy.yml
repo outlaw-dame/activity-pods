@@ -21,6 +21,7 @@ on:
       backend_image: { type: string, required: true }
       frontend_image: { type: string, required: true }
       rollback_on_failure: { type: boolean, required: true }
+      require_closed_signup: { type: boolean, required: false, default: false }
     outputs:
       deployed:
         description: "'true' when the images are live and the smoke test passed"
@@ -149,6 +150,7 @@ jobs:
         env:
           # The first boot on an empty triple store takes longer.
           READY_TIMEOUT_MS: ${{ vars.SMOKE_READY_TIMEOUT_MS || '600000' }}
+          REQUIRE_CLOSED_SIGNUP: ${{ inputs.require_closed_signup }}
 
       - name: Put the earlier images back after a failed smoke test
         # Also runs when the job is cancelled or times out during the smoke test.

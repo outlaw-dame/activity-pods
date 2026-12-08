@@ -42,6 +42,11 @@ on:
         description: 'Branch of this repository to put on staging (production only ever takes master)'
         required: false
         default: ''
+      publish_only:
+        description: 'Build and publish immutable candidates without deploying'
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -208,11 +213,27 @@ jobs:
           BACKEND_DIGEST: ${{ steps.backend.outputs.digest }}
           FRONTEND_DIGEST: ${{ steps.frontend.outputs.digest }}
 
+      - name: Write immutable candidate manifest
+        run: |
+          set -euo pipefail
+          jq -n --arg sha "$SHA" --arg backend "$BACKEND" --arg frontend "$FRONTEND" \
+            '{schemaVersion:1,sourceRevision:$sha,images:{podBackend:$backend,podFrontend:$frontend}}' > "$RUNNER_TEMP/candidate.json"
+        env:
+          SHA: ${{ steps.rev.outputs.sha }}
+          BACKEND: ${{ steps.out.outputs.backend }}
+          FRONTEND: ${{ steps.out.outputs.frontend }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pod-candidate-${{ steps.rev.outputs.sha }}
+          path: ${{ runner.temp }}/candidate.json
+          if-no-files-found: error
+          retention-days: 30
+
   staging:
     name: Staging
     needs: build
     # Candidate publication on the hosted integration branch is not a deploy.
-    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
+    if: (github.event_name == 'workflow_dispatch' && !inputs.publish_only) || (github.event_name == 'push' && github.ref == 'refs/heads/master')
     uses: ./.github/workflows/pod-provider-deploy.yml
     with:
       environment: staging
@@ -220,6 +241,7 @@ jobs:
       backend_image: ${{ needs.build.outputs.backend }}
       frontend_image: ${{ needs.build.outputs.frontend }}
       rollback_on_failure: false
+      require_closed_signup: ${{ github.ref == 'refs/heads/feat/paper-hosted-staging-release-mode' || inputs.ref == 'feat/paper-hosted-staging-release-mode' }}
     secrets: inherit
 
   production:

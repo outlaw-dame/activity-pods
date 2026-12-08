@@ -61,7 +61,7 @@ case "$2" in
  get-object-lock-configuration)
   [[ "$*" == *'ObjectLockConfiguration.ObjectLockEnabled'* ]] || exit 29
   [[ "$*" == *'Rule.DefaultRetention.Mode'* ]] || exit 30
-  if [[ "${PAPER_PORTABLE_WORM_RETENTION_PROFILE:-archive-400d}" == disposable-30d ]]; then
+  if [[ "$(printenv PAPER_PORTABLE_WORM_RETENTION_PROFILE || true)" == disposable-30d ]]; then
    [[ "$*" == *'Days>='*'30'* ]] || exit 31
    [[ "$*" == *'Years>='*'1'* ]] || exit 32
   else
@@ -69,7 +69,7 @@ case "$2" in
    [[ "$*" == *'Years>='*'2'* ]] || exit 32
   fi
   case "$MOCK_CASE" in
-   thirtyday) if [[ "${PAPER_PORTABLE_WORM_RETENTION_PROFILE:-archive-400d}" == disposable-30d ]]; then echo 'True'; else echo 'False'; fi;;
+   thirtyday) if [[ "$(printenv PAPER_PORTABLE_WORM_RETENTION_PROFILE || true)" == disposable-30d ]]; then echo 'True'; else echo 'False'; fi;;
    badlock|governance|noretention) echo 'False';;
    lockabsent) echo 'None';;
    faillock) exit 43;;

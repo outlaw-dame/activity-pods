@@ -121,6 +121,10 @@ jobs:
             sleep "$delay"
           done
           test "$passed" = true
+          # Inspect the real final filesystem and reject unsafe startup config.
+          docker exec "$cid" node -e 'const fs=require("node:fs"); if(process.getuid()===0 || ["/app/frontend/node_modules","/usr/local/lib/node_modules/npm","/usr/bin/gcc","/usr/bin/python3"].some(p=>fs.existsSync(p))) process.exit(1)'
+          if docker run --rm --network none -e REACT_APP_CONFIG_URL=javascript:alert pod-frontend-candidate:proof true; then exit 1; fi
+          if docker run --rm --network none -e REACT_APP_CONFIG_URL= pod-frontend-candidate:proof true; then exit 1; fi
 
       - name: Inventory backend candidate vulnerabilities
         if: success() || failure()

@@ -1,0 +1,63 @@
+name: Disposable backend runtime minimization proof
+on:
+  push:
+    branches: [chore/backend-runtime-minimization-candidate]
+    paths:
+      - pod-provider/docker/backend.dockerfile
+      - .github/workflows/backend-runtime-minimization-candidate.yml
+permissions:
+  contents: read
+jobs:
+  runtime:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Build candidate and inspect actual runtime
+        run: |
+          set -euo pipefail
+          docker build -f pod-provider/docker/backend.dockerfile -t pod-backend-minimized:proof pod-provider
+          docker image inspect --format '{{.Size}}' pod-backend-minimized:proof | tee "$RUNNER_TEMP/runtime-size-bytes.txt"
+          docker run --rm --network none --entrypoint node pod-backend-minimized:proof -e 'const fs=require("node:fs"); for(const p of ["/usr/local/lib/node_modules/npm","/usr/local/bin/npm","/usr/local/bin/yarn","/usr/bin/yarn","/usr/bin/gcc","/usr/bin/make","/usr/bin/ld","/usr/bin/pip3","/usr/bin/nano"]) if(fs.existsSync(p)) throw Error("unexpected runtime build tool: "+p); for(const p of ["/usr/local/bin/pm2-runtime","/app/backend/scripts/run-moleculer-fabric.js"]) if(!fs.statSync(p).isFile()) throw Error("missing runtime entrypoint: "+p); console.log("PM2",require("/opt/pod-supervisor/node_modules/pm2/package.json").version)'
+          docker run --rm --network none --entrypoint node pod-backend-minimized:proof -e 'const sharp=require("sharp"); (async()=>{const b=await sharp({create:{width:1,height:1,channels:3,background:"red"}}).png().toBuffer(); if((await sharp(b).metadata()).width!==1) throw Error("Sharp native probe failed"); const {Store}=require("oxigraph"); const s=new Store(); s.load("<urn:s> <urn:p> <urn:o> .",{format:"application/n-triples"}); if(s.query("ASK { <urn:s> <urn:p> <urn:o> }")!==true) throw Error("Oxigraph probe failed")})().catch(e=>{console.error(e);process.exitCode=1})'
+      - name: Start actual provider with disposable Compose storage
+        working-directory: pod-provider
+        run: |
+          set -euo pipefail
+          printf 'services:\n  backend:\n    image: pod-backend-minimized:proof\n' > "$RUNNER_TEMP/runtime-compose.yml"
+          docker compose -p pod-runtime-proof -f docker-compose-test.yml -f docker-compose-phase8.yml -f "$RUNNER_TEMP/runtime-compose.yml" up -d --no-build fuseki_test redis mailcatcher backend
+          ready=false
+          for attempt in $(seq 1 90); do
+            if curl -fsS --max-time 3 http://127.0.0.1:3000/ >/dev/null; then ready=true; break; fi
+            sleep 2
+          done
+          test "$ready" = true
+          curl -fsS --max-time 10 http://127.0.0.1:3000/.well-known/nodeinfo > "$RUNNER_TEMP/runtime-nodeinfo.json"
+          node -e 'const d=require(process.argv[1]); if(!Array.isArray(d.links)||!d.links.length) throw Error("NodeInfo not available")' "$RUNNER_TEMP/runtime-nodeinfo.json"
+          docker compose -p pod-runtime-proof -f docker-compose-test.yml -f docker-compose-phase8.yml -f "$RUNNER_TEMP/runtime-compose.yml" restart backend
+          ready=false
+          for attempt in $(seq 1 90); do
+            if curl -fsS --max-time 3 http://127.0.0.1:3000/.well-known/nodeinfo >/dev/null; then ready=true; break; fi
+            sleep 2
+          done
+          test "$ready" = true
+      - name: Capture disposable runtime diagnostics
+        if: always()
+        working-directory: pod-provider
+        run: |
+          if [ -f "$RUNNER_TEMP/runtime-compose.yml" ]; then
+            docker compose -p pod-runtime-proof -f docker-compose-test.yml -f docker-compose-phase8.yml -f "$RUNNER_TEMP/runtime-compose.yml" logs --no-color --tail=250 backend > "$RUNNER_TEMP/runtime-backend.log" || true
+            docker compose -p pod-runtime-proof -f docker-compose-test.yml -f docker-compose-phase8.yml -f "$RUNNER_TEMP/runtime-compose.yml" down -v
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: backend-runtime-proof-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/runtime-size-bytes.txt
+            ${{ runner.temp }}/runtime-nodeinfo.json
+            ${{ runner.temp }}/runtime-backend.log
+          if-no-files-found: warn
+          retention-days: 7

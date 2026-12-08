@@ -111,6 +111,10 @@ jobs:
           for image in pod-backend-candidate:proof pod-frontend-candidate:proof; do
             docker run --rm --network none --entrypoint node "$image" -e 'if (Number(process.versions.node.split(".")[0]) !== 22) process.exit(1); console.log(process.versions.node)'
           done
+          # Exercise the actual backend runtime, not the dependency builder.
+          docker image inspect --format '{{.Size}}' pod-backend-candidate:proof
+          docker run --rm --network none --entrypoint node pod-backend-candidate:proof -e 'const fs=require("node:fs"); for(const p of ["/usr/local/lib/node_modules/npm","/usr/local/bin/npm","/usr/local/bin/yarn","/usr/bin/yarn","/usr/bin/gcc","/usr/bin/make","/usr/bin/ld","/usr/bin/pip3","/usr/bin/nano"]) if(fs.existsSync(p)) throw Error("unexpected runtime build tool: "+p); for(const p of ["/usr/local/bin/pm2-runtime","/app/backend/scripts/run-moleculer-fabric.js"]) if(!fs.statSync(p).isFile()) throw Error("missing runtime entrypoint: "+p)'
+          docker run --rm --network none --entrypoint node pod-backend-candidate:proof -e 'const sharp=require("sharp"); (async()=>{const b=await sharp({create:{width:1,height:1,channels:3,background:"red"}}).png().toBuffer(); if((await sharp(b).metadata()).width!==1) throw Error("Sharp native probe failed"); const {Store}=require("oxigraph"); const s=new Store(); s.load("<urn:s> <urn:p> <urn:o> .",{format:"application/n-triples"}); if(s.query("ASK { <urn:s> <urn:p> <urn:o> }")!==true) throw Error("Oxigraph probe failed")})().catch(e=>{console.error(e);process.exitCode=1})'
           cid="$(docker run -d --network none -e PORT=18080 -e REACT_APP_CONFIG_URL=https://pods.example.invalid/.well-known/config.js pod-frontend-candidate:proof)"
           trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
           passed=false

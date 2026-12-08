@@ -72,10 +72,10 @@
     "archiver": "^7.0.1",
     "dotenv-flow": "^3.2.0",
     "fastest-levenshtein": "^1.0.16",
-    "handlebars": "^4.7.7",
+    "handlebars": "4.7.10",
     "ioredis": "^4.27.0",
     "jose": "^5.1.1",
-    "lodash": "4.17.21",
+    "lodash": "4.18.0",
     "markdown-it": "^14.1.1",
     "moleculer": "^0.14.19",
     "moleculer-bull": "0.2.8",
@@ -91,9 +91,13 @@
     "ulid": "^3.0.2",
     "unicode-confusables": "^0.1.1",
     "url-join": "^4.0.1",
-    "ws": "^8.17.0"
+    "ws": "8.23.0"
   },
   "engines": {
     "node": ">=22.18.0"
+  },
+  "resolutions": {
+    "**/fast-uri": "3.1.9",
+    "**/koa": "2.16.4"
   }
 }

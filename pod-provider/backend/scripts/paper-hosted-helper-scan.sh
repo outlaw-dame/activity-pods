@@ -76,5 +76,5 @@ cd "$source_root"
 python3 -I -S pod-provider/backend/scripts/paper-hosted-helper-alpine-coverage.py "$out/vulnerabilities.json" "$out/alpine-main.json" "$out/alpine-community.json" "$out/scanner.log" "$image" "$out/alpine-coverage.json"
 [[ "$(docker image inspect "$image" --format '{{.Id}}')" == "$local_id" ]]
 # Overall eligibility is intentionally stricter than a green scanner job.
-jq --slurpfile coverage "$out/alpine-coverage.json" '. + {vendorKnownFixGatePassed:$coverage[0].vendorKnownFixGatePassed,scannerLifecycleKnown:$coverage[0].scannerLifecycleKnown,completeVulnerabilityCoverage:false,securityEvidenceGatePassed:(.highCriticalGatePassed and $coverage[0].vendorKnownFixGatePassed and $coverage[0].scannerLifecycleKnown)}' "$out/assessment.json" > "$out/assessment-combined.json"
+jq --slurpfile coverage "$out/alpine-coverage.json" '. + {vendorKnownFixGatePassed:$coverage[0].vendorKnownFixGatePassed,scannerLifecycleKnown:$coverage[0].scannerLifecycleKnown,completeVulnerabilityCoverage:false,securityEvidenceGatePassed:(.highCriticalGatePassed and (.unknown == 0) and $coverage[0].vendorKnownFixGatePassed and $coverage[0].scannerLifecycleKnown)}' "$out/assessment.json" > "$out/assessment-combined.json"
 cat "$out/assessment-combined.json"

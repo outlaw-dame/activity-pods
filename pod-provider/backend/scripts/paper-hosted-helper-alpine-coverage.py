@@ -12,7 +12,7 @@ from pathlib import Path
 PACKAGE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.+~-]{0,127}\Z")
 VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.+~:-]{0,127}\Z")
 RELEASE = re.compile(r"3\.[0-9]{1,2}\.[0-9]{1,3}\Z")
-ADVISORY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\Z")
+ADVISORY = re.compile(r"[ -~]{1,512}\Z")
 MAX_FEED = 16 * 1024 * 1024
 MAX_REPORT = 8 * 1024 * 1024
 
@@ -68,7 +68,7 @@ def feed(document, branch, repository):
         if not isinstance(fixes, dict) or len(fixes) > 4096:
             raise ValueError("vendor fixes")
         for version, advisories in fixes.items():
-            if not VERSION.fullmatch(version) or not isinstance(advisories, list) or len(advisories) > 4096 or not all(isinstance(a,str) and ADVISORY.fullmatch(a) for a in advisories):
+            if not VERSION.fullmatch(version) or not isinstance(advisories, list) or len(advisories) > 4096 or not all(isinstance(a,str) and a.strip() and ADVISORY.fullmatch(a) for a in advisories):
                 raise ValueError("vendor advisory format")
         result[name] = fixes
     return result
@@ -164,6 +164,8 @@ def main():
         log=stream.read(1024*1024+1)
     if len(log)>1024*1024:
         raise ValueError("scanner log size")
+    if b"Detected OS" not in log or b"[alpine] Detecting vulnerabilities" not in log:
+        raise ValueError("scanner coverage log missing")
     lifecycle_known=b"This OS version is not on the EOL list" not in log
     result.update({"schema":"paper.hosted-helper-alpine-coverage.v1","image":image,
                    "configDigest":report["Metadata"]["ImageID"],"reportSha256":report_hash,

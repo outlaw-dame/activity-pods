@@ -152,7 +152,7 @@ async function readBytes(body,maxRead,signal){
 async function inspectPortable({
   provider,endpoint,approvedEndpoint=null,reader,commands,bucket,sample=null,
   minRetentionDays=400,minRemainingDays=30,clock=()=>Date.now(),abortSignal
-}={},datasetEvidence=null){
+}={},datasetEvidence=null,disposableCapability=false){
   validateEndpoint(provider,endpoint,approvedEndpoint);
   if(process.env.NODE_TLS_REJECT_UNAUTHORIZED==='0'||
      process.env.AWS_ENDPOINT_URL||process.env.AWS_ENDPOINT_URL_S3||
@@ -161,7 +161,7 @@ async function inspectPortable({
   if(!reader||typeof reader.send!=='function'||!commands||
      REQUIRED.some(n=>typeof commands[n]!=='function')||
      !BUCKET.test(bucket||'')||
-     !Number.isSafeInteger(minRetentionDays)||minRetentionDays<365||
+     !Number.isSafeInteger(minRetentionDays)||minRetentionDays<(disposableCapability?30:365)||
      minRetentionDays>3000||
      !Number.isSafeInteger(minRemainingDays)||minRemainingDays<1||
      minRemainingDays>minRetentionDays)
@@ -277,12 +277,25 @@ async function inspectPortable({
     provider,configurationObserved:true,receiptVerified:true,
     operatorIndependenceVerified:false,conditionalCreateOnlyVerified:false,
     latestHeadVerified:false,releaseAccepted:false,retentionDays:days,
-    versionId:sample.versionId,payloadSha256:sample.sha256,
+    versionId:sample.versionId,payloadSha256:sample.sha256,retainUntilMs:until,
     ...(evidence===undefined?{}:{evidence,storageCommitIndependentlyObserved:false,canonicalCompletionAuthorized:false})
   });
 }
 // The original OAuth entrypoint still accepts ONLY the existing OAuth keys.
 export function inspectPortableS3ObjectLock(options){return inspectPortable(options);}
+
+// A separate, fixed 30-day capability-test policy, never used by a
+// production evidence verifier. Limit to the same disposable bucket and
+// first synthetic epoch shape accepted by the operator race tools.
+export function inspectDisposableS3ObjectLock({provider,endpoint,approvedEndpoint=null,reader,commands,bucket,sample=null,clock,abortSignal}={}){
+  if(!((provider==='storj'&&bucket==='paper-worm-disposable')||
+     /^paper-worm-disposable-[a-z0-9](?:[a-z0-9-]{3,33}[a-z0-9])$/u.test(bucket||''))||
+     (sample!==null&&!/^paper\/oauth-witness\/epochs\/v1\/[a-f0-9]{64}\/0000000000000000001$/u.test(sample?.key||'')))
+    deny('PORTABLE_WORM_CONFIGURATION_UNSAFE');
+  return inspectPortable({provider,endpoint,approvedEndpoint,reader,commands,bucket,sample,clock,abortSignal,
+    minRetentionDays:30,minRemainingDays:2},null,true).then(result=>Object.freeze({...result,
+      qualificationScope:'disposable-capability-only',productionArchiveRetentionVerified:false}));
+}
 
 // Fixed dataset namespace: no caller-controlled prefix/key or generic body
 // verifier. This is an operator candidate, never an ordinary provider API.

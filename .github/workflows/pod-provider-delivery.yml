@@ -5,8 +5,8 @@ name: Pod provider delivery
 # and only after someone approves the `production` environment in GitHub.
 #
 # Setup (variables, secrets, environments): docs/deploy/staging-and-production.md
-# Until the `staging` environment is configured, the deploy steps are skipped
-# with a notice; the images are still built and published.
+# A requested deploy fails if staging is not configured. Hosted integration
+# pushes publish candidates only and do not request deployment.
 
 on:
   push:
@@ -83,6 +83,8 @@ jobs:
           context: pod-provider
           file: pod-provider/docker/backend.dockerfile
           platforms: linux/amd64
+          load: true
+          tags: pod-backend-candidate:proof
           push: false
           provenance: false
           cache-from: type=gha,scope=pod-backend
@@ -92,9 +94,28 @@ jobs:
           context: pod-provider
           file: pod-provider/docker/frontend.dockerfile
           platforms: linux/amd64
+          load: true
+          tags: pod-frontend-candidate:proof
           push: false
           provenance: false
           cache-from: type=gha,scope=pod-frontend
+
+      - name: Verify actual Node runtime and isolated frontend startup
+        run: |
+          set -euo pipefail
+          for image in pod-backend-candidate:proof pod-frontend-candidate:proof; do
+            docker run --rm --network none --entrypoint node "$image" -e 'if (Number(process.versions.node.split(".")[0]) !== 22) process.exit(1); console.log(process.versions.node)'
+          done
+          cid="$(docker run -d --network none -e PORT=18080 -e REACT_APP_CONFIG_URL=https://pods.example.invalid/.well-known/config.js pod-frontend-candidate:proof)"
+          trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
+          passed=false
+          for delay in 1 2 4 8 8; do
+            if docker exec "$cid" node -e 'fetch("http://127.0.0.1:18080/", {signal: AbortSignal.timeout(3000)}).then(async r => {const html=await r.text(); if(!r.ok || !html.includes("<div id=\"root\"></div>") || !html.includes("https://pods.example.invalid/.well-known/config.js")) process.exitCode=1}).catch(()=>{process.exitCode=1})'; then
+              passed=true; break
+            fi
+            sleep "$delay"
+          done
+          test "$passed" = true
 
   build:
     name: Build and publish images

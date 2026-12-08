@@ -1,4 +1,5 @@
-FROM node:20-alpine
+# Match the provider backend and federation Node 22 candidate runtime.
+FROM node:22-alpine@sha256:4e5e4d771c83a7427bf92fa7706b43a3bb0e0374ff2583319a4af2e46e05e694
 
 RUN node -v
 RUN npm -v
@@ -26,4 +27,4 @@ EXPOSE 5001
 
 ENTRYPOINT ["/app/frontend/docker-entrypoint.sh"]
 
-CMD /usr/local/bin/serve -s build -l 5001
+CMD ["sh", "-c", "exec /usr/local/bin/serve -s build -l \"${PORT:-5001}\""]

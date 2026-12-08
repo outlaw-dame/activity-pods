@@ -4,6 +4,8 @@ on:
     branches: [chore/backend-runtime-minimization-candidate]
     paths:
       - pod-provider/docker/backend.dockerfile
+      - scripts/deploy/smoke-pod-provider.mjs
+      - scripts/deploy/smoke-pod-provider.test.mjs
       - .github/workflows/backend-runtime-minimization-candidate.yml
 permissions:
   contents: read

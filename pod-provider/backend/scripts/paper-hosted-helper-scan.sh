@@ -19,7 +19,7 @@ curl --fail --silent --show-error --location --proto '=https' --proto-redir '=ht
   -o "$work/trivy.tar.gz"
 printf '%s  %s\n' "$sha" "$work/trivy.tar.gz" | sha256sum --check --status
 tar -xzf "$work/trivy.tar.gz" -C "$work" trivy
-docker save -o "$work/image.tar" "$image"
+docker save -o "$work/image.tar" "$expected"
 cd "$work"
 # Blank config/ignore file, clean environment, no Docker socket or registry token passed.
 env -i PATH=/usr/bin:/bin HOME="$work/home" "$work/trivy" --version > "$out/scanner-version.txt"
@@ -27,11 +27,11 @@ env -i PATH=/usr/bin:/bin HOME="$work/home" "$work/trivy" image \
   --input "$work/image.tar" --cache-dir "$work/cache" --scanners vuln \
   --pkg-types os,library --list-all-pkgs --ignorefile /dev/null \
   --disable-telemetry --skip-version-check --offline-scan --no-progress \
-  --timeout 6m --format json --output "$out/vulnerabilities.json" --exit-code 0
+  --exit-on-eol 1 --timeout 6m --format json --output "$out/vulnerabilities.json" --exit-code 0
 # An empty, partial, wrong-image or unsupported-OS report is not a clean scan.
 jq -e --arg id "$expected" '
   .Metadata.ImageID == $id and .Metadata.OS.Family == "alpine" and
-  (.Metadata.OS.Eosl != true) and
+  (.Metadata.OS.EOSL != true) and
   ([.Results[] | select(.Class=="os-pkgs") | (.Packages // [])[]] | length > 0) and
   ([.Results[] | select(.Class=="lang-pkgs") | (.Packages // [])[]] | length > 0) and
   ([.Results[] | (.Vulnerabilities // [])[] | .Severity |

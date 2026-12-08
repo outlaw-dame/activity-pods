@@ -36,7 +36,9 @@ class ManifestTest(unittest.TestCase):
 
     def test_invalid_structure(self):
         for override in [{"mediaType": "application/vnd.oci.image.index.v1+json"},
-                         {"layers": []}, {"schemaVersion": 1}, {"config": None}]:
+                         {"layers": []}, {"schemaVersion": 1}, {"config": None},
+                         {"layers": [{"digest": layer, "size": 10, "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip", "urls": ["https://external.example/layer"]}]},
+                         {"layers": [{"digest": layer, "size": 10, "mediaType": "application/vnd.docker.image.rootfs.foreign.diff.tar.gzip"}]}]:
             raw, digest = make(**override)
             with self.assertRaises(ValueError):
                 module.verify(raw, digest, config)

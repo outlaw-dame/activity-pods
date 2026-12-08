@@ -38,13 +38,20 @@ def verify(raw, digest, config):
     def descriptor(value):
         return (isinstance(value, dict) and isinstance(value.get("digest"), str)
                 and DIGEST.fullmatch(value["digest"]) and type(value.get("size")) is int
-                and value["size"] > 0 and isinstance(value.get("mediaType"), str))
+                and value["size"] > 0 and isinstance(value.get("mediaType"), str)
+                and not value.get("urls"))
     c = obj.get("config")
     layers = obj.get("layers")
     if not descriptor(c) or c["digest"] != config or c["mediaType"] not in {
         "application/vnd.oci.image.config.v1+json", "application/vnd.docker.container.image.v1+json"
     } or not isinstance(layers, list) or not 1 <= len(layers) <= 128 or not all(map(descriptor, layers)):
         raise ValueError("manifest config or layers invalid")
+    allowed_layers = {"application/vnd.oci.image.layer.v1.tar",
+                      "application/vnd.oci.image.layer.v1.tar+gzip",
+                      "application/vnd.oci.image.layer.v1.tar+zstd",
+                      "application/vnd.docker.image.rootfs.diff.tar.gzip"}
+    if any(layer["mediaType"] not in allowed_layers for layer in layers):
+        raise ValueError("unsupported or foreign layer")
     return exact
 
 

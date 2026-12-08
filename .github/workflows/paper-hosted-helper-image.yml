@@ -143,7 +143,7 @@ jobs:
     # Fresh runner, read-only registry access. Also assess the first observed
     # publication from #472 during the PR, without granting deployment.
     needs: [image, publish]
-    if: always() && github.repository == 'outlaw-dame/activity-pods' && ((github.event_name == 'push' && needs.publish.result == 'success') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.image.result == 'success'))
+    if: always() && github.repository == 'outlaw-dame/activity-pods' && ((github.event_name == 'push' && needs.publish.result == 'success') || (github.event_name == 'pull_request' && github.event.pull_request.number == 473 && github.event.pull_request.head.repo.full_name == github.repository && needs.image.result == 'success'))
     runs-on: ubuntu-latest
     timeout-minutes: 18
     permissions:

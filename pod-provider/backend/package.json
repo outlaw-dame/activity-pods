@@ -76,7 +76,7 @@
     "ioredis": "^4.27.0",
     "jose": "^5.1.1",
     "lodash": "4.18.0",
-    "markdown-it": "^14.1.1",
+    "markdown-it": "14.3.3",
     "moleculer": "^0.14.19",
     "moleculer-bull": "0.2.8",
     "moleculer-repl": "^0.6.6",
@@ -98,12 +98,63 @@
   },
   "resolutions": {
     "**/fast-uri": "3.1.9",
-    "**/koa": "2.16.4"
+    "**/koa": "2.16.4",
+    "**/tar-fs": "2.1.4",
+    "**/immutable": "3.8.4",
+    "**/underscore": "1.13.8",
+    "**/body-parser": "1.20.9",
+    "**/postcss": "8.5.18",
+    "**/source-map-js": "1.2.2",
+    "**/linkify-it": "5.0.2",
+    "**/foreground-child/cross-spawn": "7.1.1",
+    "**/cheerio/undici": "7.30.1",
+    "**/oidc-provider/nanoid": "5.1.16",
+    "**/postcss/nanoid": "3.3.18",
+    "**/archiver-utils/glob": "10.5.0",
+    "**/readdir-glob/minimatch": "5.1.8",
+    "**/moleculer-web/path-to-regexp": "3.3.0",
+    "**/@koa/router/path-to-regexp": "6.3.0",
+    "**/@semapps/ldp/path-to-regexp": "6.3.0",
+    "**/lodash": "4.18.0"
   },
   "overrides": {
     "handlebars": "$handlebars",
     "lodash": "$lodash",
     "koa": "2.16.4",
-    "fast-uri": "3.1.9"
+    "fast-uri": "3.1.9",
+    "tar-fs": "2.1.4",
+    "immutable": "3.8.4",
+    "underscore": "1.13.8",
+    "body-parser": "1.20.9",
+    "postcss": {
+      ".": "8.5.18",
+      "nanoid": "3.3.18"
+    },
+    "source-map-js": "1.2.2",
+    "linkify-it": "5.0.2",
+    "foreground-child": {
+      "cross-spawn": "7.1.1"
+    },
+    "cheerio": {
+      "undici": "7.30.1"
+    },
+    "oidc-provider": {
+      "nanoid": "5.1.16"
+    },
+    "archiver-utils": {
+      "glob": "10.5.0"
+    },
+    "readdir-glob": {
+      "minimatch": "5.1.8"
+    },
+    "moleculer-web": {
+      "path-to-regexp": "3.3.0"
+    },
+    "@koa/router": {
+      "path-to-regexp": "6.3.0"
+    },
+    "@semapps/ldp": {
+      "path-to-regexp": "6.3.0"
+    }
   }
 }

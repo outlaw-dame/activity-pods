@@ -28,6 +28,14 @@ const REQUIRED=['PutObjectCommand','GetBucketVersioningCommand',
  'HeadObjectCommand','GetObjectRetentionCommand','GetObjectCommand'];
 const BASE='paper/oauth-witness/epochs/v1/';
 const REVISION='0000000000000000001';
+const DAY=86400000;
+const MIN_FRESH_RETENTION_DAYS=400;
+function observedTime(clock){
+  const value=clock();
+  if(!Number.isSafeInteger(value)||value<0||value>Number.MAX_SAFE_INTEGER-MIN_FRESH_RETENTION_DAYS*DAY)
+    deny('PORTABLE_WORM_WRITE_CLOCK_UNSAFE');
+  return value;
+}
 
 function deny(code){
   const error=new Error('Disposable S3 write-once acceptance refused');
@@ -101,7 +109,7 @@ export async function probeDisposableS3ConditionalCreate({
   // positively verifies bucket versioning, COMPLIANCE and required duration.
   const config={
     provider,endpoint,approvedEndpoint,bucket,reader,commands,
-    clock,minRetentionDays:400,minRemainingDays:30
+    clock,minRetentionDays:MIN_FRESH_RETENTION_DAYS,minRemainingDays:30
   };
   const before=await inspectPortableS3ObjectLock(config);
   if(before.configurationObserved!==true||before.releaseAccepted!==false)
@@ -148,6 +156,12 @@ export async function probeDisposableS3ConditionalCreate({
       deny('PORTABLE_WORM_WRITE_AMBIGUOUS');
     }
   }
+  // Measure from immediately before mutation, not from readback. A newly
+  // created version must actually retain 400 days; the historical 30-day
+  // remaining-life rule cannot qualify fresh writes. Floor to seconds for
+  // S3 providers whose retention timestamps use second precision.
+  const writeStartedAtMs=observedTime(clock);
+  const requiredRetainUntilMs=Math.floor(writeStartedAtMs/1000)*1000+MIN_FRESH_RETENTION_DAYS*DAY;
   // One random key and at most TWO PutObject invocations, no retries.
   // Promise.allSettled waits for both requests, even if one is ambiguous.
   const results=await Promise.allSettled([attempt(first),attempt(second)]);
@@ -165,9 +179,13 @@ export async function probeDisposableS3ConditionalCreate({
     ...config,sample:{key,versionId:approved.version,sha256}
   });
   if(!admitted()||certified.receiptVerified!==true||certified.versionId!==approved.version||
-     certified.payloadSha256!==sha256||certified.retentionDays<400||
+     certified.payloadSha256!==sha256||certified.retentionDays<MIN_FRESH_RETENTION_DAYS||
      certified.releaseAccepted!==false)
     deny('PORTABLE_WORM_WRITE_READBACK_UNVERIFIED');
+  const readbackAtMs=observedTime(clock);
+  if(readbackAtMs<writeStartedAtMs)deny('PORTABLE_WORM_WRITE_CLOCK_UNSAFE');
+  if(!Number.isSafeInteger(certified.retainUntilMs)||certified.retainUntilMs<requiredRetainUntilMs)
+    deny('PORTABLE_WORM_WRITE_FRESH_RETENTION_UNSAFE');
 
   return Object.freeze({
     schema:'paper.portable-s3.conditional-create-observation.v1',
@@ -175,6 +193,8 @@ export async function probeDisposableS3ConditionalCreate({
     observedConditionalConflict:true,
     observedOneVersionReadback:true,
     confirmedObjectRetention:true,
+    writeStartedAtMs,readbackAtMs,retainUntilMs:certified.retainUntilMs,
+    freshRetentionMinimumDays:MIN_FRESH_RETENTION_DAYS,
     independentlyAdministered:false,
     hostileDeleteRetentionVerified:false,
     monotonicLatestHeadVerified:false,

@@ -277,7 +277,7 @@ async function inspectPortable({
     provider,configurationObserved:true,receiptVerified:true,
     operatorIndependenceVerified:false,conditionalCreateOnlyVerified:false,
     latestHeadVerified:false,releaseAccepted:false,retentionDays:days,
-    versionId:sample.versionId,payloadSha256:sample.sha256,
+    versionId:sample.versionId,payloadSha256:sample.sha256,retainUntilMs:until,
     ...(evidence===undefined?{}:{evidence,storageCommitIndependentlyObserved:false,canonicalCompletionAuthorized:false})
   });
 }

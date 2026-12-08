@@ -297,8 +297,10 @@ provider can still have other concurrency defects outside this run.
 After the race, the reader independently verifies that the exact
 version is current, the version listing has no competing versions or
 delete markers, the retained bytes match the winning SHA-256, the
-object has COMPLIANCE retention with >=30 days remaining, and bucket
-policy still has >=400 days configured. Failure is **not** automatically
+object has COMPLIANCE retention through at least 400 days from the
+fresh write admission timestamp (second precision), and bucket policy
+still has >=400 days configured. The general historical-read minimum
+of 30 days remaining is NOT the fresh-write acceptance requirement. Failure is **not** automatically
 retried. The synthetic key, version and digest may be kept for
 an independent auditor to perform separate hostile DELETE, retention
 shortening, delete-marker/overwrite and account-closure tests.
@@ -593,3 +595,9 @@ CLOSED.**
 The conditional-create probe now verifies both SDK clients' `maxAttempts=1` before preflight and again immediately before mutation, requires a complete empty version listing at the randomly derived key, and rechecks operator admission before issuing either write. Unexpected, truncated or nonempty history refuses without picking another key. A bounded deadline races even an adapter that ignores cancellation; late ACKs cannot grant acceptance. The two-write limit is unchanged. This is a local transport boundary, not actual provider qualification; a timed-out request may still have committed and must not be repeated automatically. The operator must independently retain the exact resulting observation and conduct hostile retention/custody tests. No live credentials or writes are used in CI.
 
 The probe also checks operator admission within each scheduled mutation and at final acceptance; an explicit regression holds a simulated successful PUT acknowledgement beyond the actual seven-second transport deadline and verifies refusal with exactly two write invocations. Cancellation cannot guarantee remote rollback, and no automatic repair or additional PUT is permitted.
+
+## Actual Storj dashboard observation — 2026-12-07 (NONACTIVATED)
+
+Authenticated browser inspection of the disposable project `APods_test` confirmed `paper-worm-disposable`, versioning On, lock On, Compliance default **30 days**, zero objects and 0 B usage shown (dashboard usage is not real-time), and 18 days remaining on a 25 GB trial. This is a console observation only, not an authenticated S3 API proof. Default retention fails the 400-day gate, and the account's trial/paid lifecycle must be independently qualified before relying on the service. Storj's own account closure and data retention policies describe frozen trial operations and eventual account/data removal: https://storj.dev/support/account-management-billing/closing-an-account and https://storj.dev/support/account-management-billing/data-retention-policy. Obtain explicit long-term paid custody commitment; do not change subscription or retention without the operator. Update the empty disposable bucket default to Compliance 400 days (or 2 years if necessary), as documented at https://storj.dev/dcs/buckets/object-lock. Confirm via the existing `probe-storj-cli-readonly.sh` with independently scoped `storj-custody-reader` credentials; the dashboard cannot grant S3 signing credentials. Do not paste secrets into chat. Do not run irreversible conditional-create test until read-only pass, independent account lifecycle and exact disposable-write approval are recorded.
+
+The fresh-write probe now records the actual version retention expiry, write admission and readback times; it requires at least 400 days from the pre-mutation timestamp (floored to seconds to accommodate S3 timestamp precision), rather than accepting a short newly created version based on the historical-read minimum. It refuses backward readback time, 30-day bucket policy before mutation, and short fresh retention after at most two PUTs; no retry or replacement-key generation on failure. These are local guardrails, not trusted-clock or live provider certification. No live storage mutation occurred.

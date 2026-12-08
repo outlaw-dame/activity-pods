@@ -16,7 +16,8 @@ const conflict=()=>Object.assign(new Error('already exists'),{
   name:'PreconditionFailed',$metadata:{httpStatusCode:412}
 });
 function mock({behavior='one',delMarker=false,wrongRetain=false,
-  versioning=true,bucket=BUCKET,initialHistory=null,writerAttempts=1,readerAttempts=1}={}){
+  versioning=true,bucket=BUCKET,initialHistory=null,writerAttempts=1,readerAttempts=1,
+  defaultDays=440,retainedMs=NOW+500*DAY}={}){
   const writes=[],reads=[];let stored=null;
   const writer={config:{maxAttempts:async()=>writerAttempts},send:async (command,{abortSignal})=>{
     assert.equal(abortSignal.aborted,false);
@@ -49,7 +50,7 @@ function mock({behavior='one',delMarker=false,wrongRetain=false,
         return {Status:versioning?'Enabled':'Suspended'};
       case 'GetObjectLockConfigurationCommand':
         return {ObjectLockConfiguration:{ObjectLockEnabled:'Enabled',
-          Rule:{DefaultRetention:{Mode:'COMPLIANCE',Days:440}}}};
+          Rule:{DefaultRetention:{Mode:'COMPLIANCE',Days:defaultDays}}}};
       case 'ListObjectVersionsCommand':
         if(stored===null&&initialHistory!==null)return initialHistory;
         return {IsTruncated:false,Versions:stored?[{
@@ -61,7 +62,7 @@ function mock({behavior='one',delMarker=false,wrongRetain=false,
           ContentLength:stored?.bytes?.length,DeleteMarker:false};
       case 'GetObjectRetentionCommand':
         return {Retention:{Mode:wrongRetain?'GOVERNANCE':'COMPLIANCE',
-          RetainUntilDate:new Date(NOW+500*DAY)}};
+          RetainUntilDate:new Date(retainedMs)}};
       case 'GetObjectCommand':
         return {VersionId:stored?.version,Body:stored?.bytes};
       default:throw Error('Unexpected read operation');
@@ -94,6 +95,10 @@ test('genuine single-winner conditional race and exact COMPLIANCE readback',asyn
     assert.equal(result.observedConditionalConflict,true);
     assert.equal(result.observedOneVersionReadback,true);
     assert.equal(result.confirmedObjectRetention,true);
+    assert.equal(result.freshRetentionMinimumDays,400);
+    assert.equal(result.retainUntilMs,NOW+500*DAY);
+    assert.equal(result.writeStartedAtMs,NOW);
+    assert.equal(result.readbackAtMs,NOW);
     assert.equal(result.independentlyAdministered,false);
     assert.equal(result.hostileDeleteRetentionVerified,false);
     assert.equal(result.monotonicLatestHeadVerified,false);
@@ -289,4 +294,29 @@ test('a transport that ignores cancellation cannot return a winning late ACK', {
     await refused(()=>probeDisposableS3ConditionalCreate(options),'PORTABLE_WORM_WRITE_AMBIGUOUS');
     assert.equal(lateSignal.aborted,true);assert.equal(writes.length,2);
   }finally{clearTimeout(keepAlive);restore();}
+});
+
+test('actual 30-day Storj policy refuses before either mutation',async()=>{
+  const restore=withGate(true);
+  try{
+    const {options,writes}=mock({defaultDays:30});
+    await refused(()=>probeDisposableS3ConditionalCreate(options),'PORTABLE_WORM_BUCKET_NOT_COMPLIANT');
+    assert.equal(writes.length,0);
+  }finally{restore();}
+});
+test('fresh receipt requires full retention from mutation admission, not historical 30 days',async()=>{
+  const restore=withGate(true);
+  try{
+    for(const retainedMs of [NOW+30*DAY,NOW+399*DAY,NOW+400*DAY-1]){
+      const {options,writes}=mock({defaultDays:400,retainedMs});
+      await refused(()=>probeDisposableS3ConditionalCreate(options),'PORTABLE_WORM_WRITE_FRESH_RETENTION_UNSAFE');
+      assert.equal(writes.length,2);
+    }
+    const exact=mock({defaultDays:400,retainedMs:NOW+400*DAY});
+    exact.options.clock=()=>NOW+999;
+    const result=await probeDisposableS3ConditionalCreate(exact.options);
+    assert.equal(result.retainUntilMs,NOW+400*DAY);
+    assert.equal(result.writeStartedAtMs,NOW+999);
+    assert.equal(exact.writes.length,2);
+  }finally{restore();}
 });

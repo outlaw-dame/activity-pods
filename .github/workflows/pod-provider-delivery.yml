@@ -114,6 +114,9 @@ jobs:
           # Exercise the actual backend runtime, not the dependency builder.
           # Native authentication regression with synthetic passwords only.
           docker run --rm --network none --entrypoint node pod-backend-candidate:proof candidates/bcrypt6-compatibility-proof.cjs new-create /tmp/bcrypt-fixtures.json
+          # Preserve the exercised scoped dependency and mail compatibility contracts.
+          docker run --rm --network none --entrypoint node pod-backend-candidate:proof candidates/critical-utility-compatibility.cjs candidate
+          docker run --rm --network none --entrypoint node pod-backend-candidate:proof candidates/mail-transport-compatibility.cjs 10.0.6
           docker run --rm --network none --entrypoint node pod-backend-candidate:proof -e 'const fs=require("node:fs");for(const p of ["node_modules/@mapbox/node-pre-gyp","node_modules/tar"])if(fs.existsSync(p))throw Error("obsolete bcrypt installation tooling: "+p)'
           docker image inspect --format '{{.Size}}' pod-backend-candidate:proof
           docker run --rm --network none --entrypoint node pod-backend-candidate:proof -e 'const fs=require("node:fs"); for(const p of ["/usr/local/lib/node_modules/npm","/usr/local/bin/npm","/usr/local/bin/yarn","/usr/bin/yarn","/usr/bin/gcc","/usr/bin/make","/usr/bin/ld","/usr/bin/pip3","/usr/bin/nano"]) if(fs.existsSync(p)) throw Error("unexpected runtime build tool: "+p); for(const p of ["/usr/local/bin/pm2-runtime","/app/backend/scripts/run-moleculer-fabric.js"]) if(!fs.statSync(p).isFile()) throw Error("missing runtime entrypoint: "+p)'

@@ -1,51 +1,42 @@
-name: Disposable backend npm lock reconciliation
+name: Import checksum-verified backend npm lock candidate
 on:
   push:
     branches: [chore/backend-npm-lock-candidate-dec-2026]
     paths: [.github/workflows/backend-npm-lock-candidate.yml]
 permissions:
-  contents: read
+  contents: write
+  actions: read
 jobs:
-  resolve:
+  import:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
-        with:
-          node-version: '22'
-          registry-url: https://registry.npmjs.org
-      - name: Reconcile npm with reviewed Yarn versions and validate clean install
-        working-directory: pod-provider/backend
+      - name: Retrieve reviewed artifact and verify bytes
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          node <<'NODE'
-          const fs = require('node:fs');
-          const p = JSON.parse(fs.readFileSync('package.json', 'utf8'));
-          if (p.dependencies.handlebars !== '4.7.10' || p.dependencies.lodash !== '4.18.0' || p.dependencies.ws !== '8.23.0') throw Error('unexpected direct dependencies');
-          if (p.resolutions['**/koa'] !== '2.16.4' || p.resolutions['**/fast-uri'] !== '3.1.9') throw Error('unexpected Yarn resolutions');
-          p.overrides = {...p.overrides, handlebars:'$handlebars', lodash:'$lodash', koa:'2.16.4', 'fast-uri':'3.1.9'};
-          fs.writeFileSync('package.json', JSON.stringify(p,null,2)+'\n');
-          NODE
-          npm install --package-lock-only --ignore-scripts --no-audit --no-fund --fetch-retries=2 --fetch-timeout=60000
-          npm ci --ignore-scripts --no-audit --no-fund --fetch-retries=2 --fetch-timeout=60000
-          node <<'NODE'
-          const fs = require('node:fs');
-          const lock = JSON.parse(fs.readFileSync('package-lock.json','utf8'));
-          const targets = {handlebars:'4.7.10',lodash:'4.18.0',ws:'8.23.0',koa:'2.16.4','fast-uri':'3.1.9'};
-          for (const [name,version] of Object.entries(targets)) {
-            const entries = Object.entries(lock.packages).filter(([k]) => k.endsWith('/node_modules/'+name) || k === 'node_modules/'+name);
-            if (!entries.length || entries.some(([,v]) => v.version !== version)) throw Error('unexpected locked version: '+name);
-            if (require(name+'/package.json').version !== version) throw Error('unexpected installed version: '+name);
-          }
-          NODE
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: backend-npm-lock-candidate-${{ github.sha }}
-          path: |
-            pod-provider/backend/package.json
-            pod-provider/backend/package-lock.json
-          if-no-files-found: error
-          retention-days: 7
+          test "$GITHUB_REF" = refs/heads/chore/backend-npm-lock-candidate-dec-2026
+          gh run download 48007784749 --repo "$GITHUB_REPOSITORY" --name backend-npm-lock-candidate-647dbb5912fa45f046bee4efe86a23c68e59d648 --dir "$RUNNER_TEMP/reviewed-locks"
+          cd "$RUNNER_TEMP/reviewed-locks"
+          sha256sum -c <<'HASHES'
+          711adcda6e5f35c1e9d24f8b1e6cc44d6630b5ae9de5c46bafb3b5a52dba4388  package.json
+          4ca16d0ed37a5451d77c90a770bed084ef33aef68ca9fc769da70c57fd394fe6  package-lock.json
+          HASHES
+      - name: Import only two reviewed files into isolated branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/chore/backend-npm-lock-candidate-dec-2026
+          for p in package.json package-lock.json; do
+            cp "$RUNNER_TEMP/reviewed-locks/$p" "pod-provider/backend/$p"
+            git add -- "pod-provider/backend/$p"
+          done
+          git diff --cached --stat
+          git -c user.name=github-actions -c user.email=41898282+github-actions[bot]@users.noreply.github.com commit -m "chore: import checksum-verified npm security locks"
+          gh auth setup-git
+          git push origin "HEAD:$GITHUB_REF"

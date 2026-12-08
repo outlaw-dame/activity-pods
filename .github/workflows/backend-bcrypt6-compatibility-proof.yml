@@ -1,0 +1,84 @@
+name: Disposable bcrypt native compatibility and security proof
+on:
+  push:
+    branches: [chore/backend-bcrypt6-compatibility-proof]
+    paths:
+      - .github/workflows/backend-bcrypt6-compatibility-proof.yml
+      - pod-provider/backend/candidates/bcrypt6-compatibility-proof.cjs
+permissions:
+  contents: read
+jobs:
+  proof:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - name: Build baseline backend with existing bcrypt
+        run: |
+          set -euo pipefail
+          docker build -f pod-provider/docker/backend.dockerfile -t bcrypt5-baseline:proof pod-provider
+          mkdir -p "$RUNNER_TEMP/bcrypt-fixtures"
+          docker run --rm --network none --entrypoint node -v "$RUNNER_TEMP/bcrypt-fixtures:/proof" bcrypt5-baseline:proof candidates/bcrypt6-compatibility-proof.cjs old-create /proof/old.json
+      - name: Resolve narrowly scoped bcrypt migration
+        working-directory: pod-provider/backend
+        run: |
+          set -euo pipefail
+          node <<'NODE'
+          const fs=require('node:fs');
+          const p=JSON.parse(fs.readFileSync('package.json','utf8'));
+          p.resolutions={...p.resolutions,'**/@semapps/auth/bcrypt':'6.0.0'};
+          if(p.overrides?.['@semapps/auth']) throw Error('review existing auth override');
+          p.overrides={...p.overrides,'@semapps/auth':{bcrypt:'6.0.0'}};
+          fs.writeFileSync('package.json',JSON.stringify(p,null,2)+'\n');
+          NODE
+          git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
+          git config --global --add url."https://github.com/".insteadOf "git@github.com:"
+          npm install --package-lock-only --ignore-scripts --no-audit --no-fund --fetch-retries=2 --fetch-timeout=60000
+          npm ci --ignore-scripts --no-audit --no-fund --fetch-retries=2 --fetch-timeout=60000
+          rm -rf node_modules
+          corepack yarn@1.22.22 install --ignore-scripts --non-interactive --network-timeout 60000 --registry https://registry.npmjs.org
+          corepack yarn@1.22.22 install --frozen-lockfile --ignore-scripts --non-interactive --network-timeout 60000 --registry https://registry.npmjs.org
+          node <<'NODE'
+          const fs=require('node:fs'),assert=require('node:assert/strict');
+          const p=JSON.parse(fs.readFileSync('package-lock.json','utf8'));
+          const entries=Object.entries(p.packages);
+          const bcrypt=entries.filter(([k])=>k.endsWith('/node_modules/bcrypt')||k==='node_modules/bcrypt');
+          assert.ok(bcrypt.length);
+          assert.ok(bcrypt.every(([,v])=>v.version==='6.0.0'));
+          for(const name of ['@mapbox/node-pre-gyp','tar']){
+            assert.ok(!entries.some(([k])=>k.endsWith('/node_modules/'+name)||k==='node_modules/'+name),'obsolete native dependency remains: '+name);
+          }
+          NODE
+      - name: Build migrated final runtime and verify forward and rollback password compatibility
+        run: |
+          set -euo pipefail
+          docker build -f pod-provider/docker/backend.dockerfile -t bcrypt6-candidate:proof pod-provider
+          docker run --rm --network none --entrypoint node -v "$RUNNER_TEMP/bcrypt-fixtures:/proof:ro" bcrypt6-candidate:proof candidates/bcrypt6-compatibility-proof.cjs new-verify /proof/old.json
+          docker run --rm --network none --entrypoint node -v "$RUNNER_TEMP/bcrypt-fixtures:/proof" bcrypt6-candidate:proof candidates/bcrypt6-compatibility-proof.cjs new-create /proof/new.json
+          docker run --rm --network none --entrypoint node -v "$RUNNER_TEMP/bcrypt-fixtures:/proof:ro" bcrypt5-baseline:proof candidates/bcrypt6-compatibility-proof.cjs old-verify /proof/new.json
+          docker run --rm --network none --entrypoint node bcrypt6-candidate:proof -e 'const fs=require("node:fs"); for(const p of ["node_modules/@mapbox/node-pre-gyp","node_modules/tar"])if(fs.existsSync(p))throw Error("obsolete install tooling: "+p)'
+      - name: Scan migrated runtime
+        uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439
+        with:
+          image: docker:bcrypt6-candidate:proof
+          output-format: json
+          output-file: ${{ runner.temp }}/bcrypt6-scan.json
+          severity-cutoff: high
+          only-fixed: false
+          fail-build: false
+          cache-db: false
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: bcrypt6-compatibility-${{ github.sha }}
+          path: |
+            pod-provider/backend/package.json
+            pod-provider/backend/package-lock.json
+            pod-provider/backend/yarn.lock
+            ${{ runner.temp }}/bcrypt6-scan.json
+          if-no-files-found: error
+          retention-days: 7

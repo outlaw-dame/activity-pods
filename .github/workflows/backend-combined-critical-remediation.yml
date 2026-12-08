@@ -34,7 +34,7 @@ jobs:
           d3a9340b79c04ecee693c5f451355bbeb5b4788ff3643988c1cb92b8119b964a  utility/activity-pods/activity-pods/pod-provider/backend/package-lock.json
           3f3922e28f7a1db9145fdd796460366e87d7b839fa65114902fb518d48508233  utility/activity-pods/activity-pods/pod-provider/backend/yarn.lock
           d425a7fe1bf1feb6e0b3a2d70ffe5af4fbdb2a964654785a8a2e2b7376bc90de  mail/activity-pods/activity-pods/pod-provider/backend/package.json
-          9c9f64cd3971596778e74d7f8a98af7636ff61b7d37ffabac4e80e1e5d37ffabac  mail/activity-pods/activity-pods/pod-provider/backend/package-lock.json
+          9c9f64cd3971596778e74d7f8a98af7636ff61b7d37ffabac5d966b462ac0e32  mail/activity-pods/activity-pods/pod-provider/backend/package-lock.json
           32c48ec41dcf0c4339271427d45cf374a6a3b81622190d9745ec4f05e03588c2  mail/activity-pods/activity-pods/pod-provider/backend/yarn.lock
           HASHES
       - name: Compose scoped dependency changes and verify both package managers

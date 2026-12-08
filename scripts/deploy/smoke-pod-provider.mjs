@@ -77,6 +77,9 @@ export async function smoke({ base, frontend, readyTimeoutMs = 300_000, log = co
       try {
         res = await get(url, { timeoutMs: Math.max(1, Math.min(10_000, deadline - Date.now())) });
       } catch (error) {
+        // Fetch/stream transport errors are transient; the explicit byte cap
+        // or another unexpected local failure is not.
+        if (!(error instanceof TypeError) && !["TimeoutError", "AbortError"].includes(error?.name)) throw error;
         reason = error.message;
       }
       if (res && ![404, 408, 429, 500, 502, 503, 504].includes(res.status)) return json(res, label);

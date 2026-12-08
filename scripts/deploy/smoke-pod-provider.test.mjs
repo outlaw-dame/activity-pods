@@ -36,7 +36,7 @@ function provider(overrides = {}) {
 const run = async (server, extra = {}) => {
   const base = `http://127.0.0.1:${server.address().port}`;
   try {
-    return await smoke({ base, frontend: base, allowHttp: true, readyTimeoutMs: 1, log: () => {}, ...extra });
+    return await smoke({ base, frontend: base, allowHttp: true, readyTimeoutMs: 2000, log: () => {}, ...extra });
   } finally {
     server.close();
   }
@@ -66,7 +66,7 @@ test('fails when WebFinger lookups break with a 5xx', async () => {
 
 test('fails when the backend never becomes ready', async () => {
   const server = await provider({ '/.well-known/nodeinfo': send => send(503, {}) });
-  await assert.rejects(run(server), /not ready/);
+  await assert.rejects(run(server, { readyTimeoutMs: 100 }), /not ready/);
 });
 
 test('refuses plain http outside tests', async () => {

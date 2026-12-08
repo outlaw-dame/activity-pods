@@ -33,6 +33,9 @@ def main():
           for(const p of ['services/unified-account.service.js','scripts/run-moleculer-fabric.js',
             'candidates/atproto-signed-repo-proof/hosted-reservation-tls-live.mjs','node_modules/@ipld/car'])
             assert.equal(fs.existsSync(p),false);
+          for(const p of ['/usr/local/lib/node_modules/npm','/usr/local/lib/node_modules/corepack',
+            '/usr/local/bin/npm','/usr/local/bin/npx','/usr/local/bin/corepack','/usr/local/bin/yarn','/usr/local/bin/yarnpkg'])
+            assert.equal(fs.existsSync(p),false);
           const {default:pg}=await import('pg');assert.equal(typeof pg.Pool,'function');
           const {default:template}=await import('@semapps/triplestore/dist/templates/secure-dataset.ttl.js');
           assert.equal(typeof template,'string');assert(template.includes('{dataset}'));

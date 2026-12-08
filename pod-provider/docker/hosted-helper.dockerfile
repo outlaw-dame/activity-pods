@@ -15,7 +15,10 @@ COPY backend/scripts/paper-hosted-image-dependencies.cjs ./prepare.cjs
 RUN node prepare.cjs
 
 FROM ${NODE_IMAGE} AS runtime
-RUN apk add --no-cache python3
+RUN apk add --no-cache python3 \
+    && rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack /opt/yarn* \
+    && rm -f /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack /usr/local/bin/yarn /usr/local/bin/yarnpkg \
+    && test ! -e /usr/local/lib/node_modules/npm
 WORKDIR /app/backend
 COPY --from=dependencies /build/runtime/node_modules ./node_modules
 COPY backend/utils/paper-release-mode.js backend/utils/paper-postgres-tls.js backend/utils/paper-deployment-scope.js backend/utils/paper-hosted-helper-config.js backend/utils/paper-hosted-helper-transport.js backend/utils/paper-hosted-peer-channel.js ./utils/

@@ -1,0 +1,81 @@
+name: Disposable legacy Node Forge compatibility
+on:
+  push:
+    branches: [chore/backend-node-forge-compatibility-proof]
+    paths:
+      - .github/workflows/backend-node-forge-compatibility.yml
+      - pod-provider/backend/candidates/node-forge-compatibility.cjs
+permissions:
+  contents: read
+jobs:
+  proof:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - name: Record baseline using disposable legacy credential keys
+        run: |
+          set -euo pipefail
+          docker build -f pod-provider/docker/backend.dockerfile -t forge-baseline:proof pod-provider
+          mkdir -p "$RUNNER_TEMP/forge-fixture"
+          docker run --rm --network none --entrypoint node -v "$RUNNER_TEMP/forge-fixture:/proof" forge-baseline:proof candidates/node-forge-compatibility.cjs baseline /proof
+      - name: Resolve patched Forge through npm and Yarn
+        working-directory: pod-provider/backend
+        run: |
+          set -euo pipefail
+          node <<'NODE'
+          const fs=require('node:fs'),assert=require('node:assert/strict');
+          const p=JSON.parse(fs.readFileSync('package.json','utf8'));
+          assert.ok(!p.overrides['node-forge'] && !p.resolutions['**/node-forge']);
+          p.overrides['node-forge']='1.4.4';
+          p.resolutions['**/node-forge']='1.4.4';
+          fs.writeFileSync('package.json',JSON.stringify(p,null,2)+'\n');
+          NODE
+          git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
+          git config --global --add url."https://github.com/".insteadOf "git@github.com:"
+          npm install --package-lock-only --ignore-scripts --no-audit --no-fund --fetch-retries=2 --fetch-timeout=60000
+          npm ci --ignore-scripts --no-audit --no-fund --fetch-retries=2 --fetch-timeout=60000
+          node <<'NODE'
+          const assert=require('node:assert/strict'),{createRequire}=require('node:module');
+          const vc=createRequire(require.resolve('vc-js/package.json'));
+          const sig=createRequire(vc.resolve('jsonld-signatures/package.json'));
+          const crypto=createRequire(sig.resolve('crypto-ld/package.json'));
+          const jsonld=createRequire(vc.resolve('jsonld/package.json'));
+          const rdf=createRequire(jsonld.resolve('rdf-canonize/package.json'));
+          for(const req of [sig,crypto,rdf]) assert.equal(req('node-forge/package.json').version,'1.4.4');
+          NODE
+          rm -rf node_modules
+          corepack yarn@1.22.22 install --ignore-scripts --non-interactive --network-timeout 60000 --registry https://registry.npmjs.org
+          corepack yarn@1.22.22 install --frozen-lockfile --ignore-scripts --non-interactive --network-timeout 60000 --registry https://registry.npmjs.org
+      - name: Cross-verify signatures in both actual runtime versions
+        run: |
+          set -euo pipefail
+          docker build -f pod-provider/docker/backend.dockerfile -t forge-candidate:proof pod-provider
+          docker run --rm --network none --entrypoint node -v "$RUNNER_TEMP/forge-fixture:/proof" forge-candidate:proof candidates/node-forge-compatibility.cjs candidate /proof
+          docker run --rm --network none --entrypoint node -v "$RUNNER_TEMP/forge-fixture:/proof:ro" forge-baseline:proof candidates/node-forge-compatibility.cjs backward /proof
+          docker run --rm --network none --entrypoint node forge-candidate:proof candidates/bcrypt6-compatibility-proof.cjs new-create /tmp/bcrypt-fixtures.json
+      - name: Inventory actual candidate without waiving release gate
+        uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439
+        with:
+          image: docker:forge-candidate:proof
+          output-format: json
+          output-file: ${{ runner.temp }}/forge-scan.json
+          severity-cutoff: high
+          only-fixed: false
+          fail-build: false
+          cache-db: false
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: forge-compatibility-proof-${{ github.sha }}
+          path: |
+            pod-provider/backend/package.json
+            pod-provider/backend/package-lock.json
+            pod-provider/backend/yarn.lock
+            ${{ runner.temp }}/forge-scan.json
+          if-no-files-found: error
+          retention-days: 7

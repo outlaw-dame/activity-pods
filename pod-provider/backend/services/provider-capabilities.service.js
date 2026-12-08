@@ -489,7 +489,11 @@ module.exports = {
     },
 
     buildAccountProvisioningCapability() {
-      const enabled = this.settings.accountProvisioningEnabled === true;
+      // Production signup completion remains unreleased, including signed
+      // hosted precompletion. A configuration flag must not advertise an
+      // account-creation capability that cannot return a complete account.
+      const released = process.env.NODE_ENV !== 'production';
+      const enabled = released && this.settings.accountProvisioningEnabled === true;
       return {
         id: ACCOUNT_PROVISIONING_CAPABILITY,
         version: '1.0.0',

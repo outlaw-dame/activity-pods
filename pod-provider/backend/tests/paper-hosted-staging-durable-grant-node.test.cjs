@@ -244,3 +244,14 @@ test('hosted precompletion uses actual provider policy at each boundary and retu
   assert.throws(()=>prepareCoordinatedSignupGrant({ctx:{...ctx,params:{...params,datasetAdminTicket:{}}},api}));
   assert.equal(stages.length,0);
 });
+
+test('production capability discovery never advertises completed signup before release', () => {
+  setEnvironment({ NODE_ENV: 'production' });
+  assert.equal(service().buildAccountProvisioningCapability().status, 'disabled');
+  hosted();
+  assert.equal(service().buildAccountProvisioningCapability().status, 'disabled');
+  assert.equal(authorize().allowed, true, 'precompletion grant is distinct from completed signup');
+  setEnvironment({ NODE_ENV: 'test' });
+  assert.equal(service().buildAccountProvisioningCapability().status, 'enabled');
+  assert.equal(service({ accountProvisioningEnabled: false }).buildAccountProvisioningCapability().status, 'disabled');
+});

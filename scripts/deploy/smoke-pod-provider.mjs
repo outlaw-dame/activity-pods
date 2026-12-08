@@ -55,7 +55,7 @@ const json = (res, label) => {
   }
 };
 
-export async function smoke({ base, frontend, readyTimeoutMs = 300_000, log = console.log, allowHttp = false }) {
+export async function smoke({ base, frontend, readyTimeoutMs = 300_000, log = console.log, allowHttp = false, requireClosedSignup = false }) {
   const origin = originOf(base, 'POD_BASE_URL', allowHttp);
   const results = [];
   const check = async (name, fn) => {
@@ -84,7 +84,20 @@ export async function smoke({ base, frontend, readyTimeoutMs = 300_000, log = co
     const doc = json(await get(link.href), 'NodeInfo document');
     assert.equal(typeof doc?.software?.name, 'string', 'NodeInfo has no software name');
     assert.ok(doc?.protocols?.includes?.('activitypub'), 'NodeInfo does not list activitypub');
+    if (requireClosedSignup) assert.equal(doc.openRegistrations, false, 'NodeInfo must advertise closed registrations');
   });
+
+  if (requireClosedSignup) {
+    await check('provider advertises closed account provisioning', async () => {
+      const res = await get(`${origin}/.well-known/provider-capabilities`);
+      const document = json(res, 'provider capabilities');
+      const capabilities = Array.isArray(document?.capabilities) ? document.capabilities.filter(c => c?.id === 'provider.account.provisioning') : [];
+      assert.equal(capabilities.length, 1, 'exactly one account provisioning capability required');
+      assert.equal(capabilities[0].status, 'disabled', 'account provisioning must be disabled');
+      assert.equal(document?.security?.failClosed, true, 'provider must advertise fail-closed security');
+      assert.match(res.headers.get('cache-control') || '', /(?:^|,)\s*no-store\s*(?:,|$)/i, 'capability response must not be cached');
+    });
+  }
 
   await check('OIDC discovery and public signing keys', async () => {
     const oidc = json(await get(`${origin}/.well-known/openid-configuration`), 'OIDC discovery');
@@ -129,7 +142,8 @@ if (import.meta.url === pathToFileURL(process.argv[1] || '').href) {
   smoke({
     base: process.env.POD_BASE_URL,
     frontend: process.env.FRONTEND_URL || '',
-    readyTimeoutMs: Number(process.env.READY_TIMEOUT_MS) || 300_000
+    readyTimeoutMs: Number(process.env.READY_TIMEOUT_MS) || 300_000,
+    requireClosedSignup: process.env.REQUIRE_CLOSED_SIGNUP === 'true'
   })
     .then(async results => {
       if (process.env.GITHUB_STEP_SUMMARY) {

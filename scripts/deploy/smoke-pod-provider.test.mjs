@@ -8,13 +8,14 @@ function provider(overrides = {}) {
   const server = createServer((req, res) => {
     const origin = `http://127.0.0.1:${server.address().port}`;
     const url = new URL(req.url, origin);
-    const send = (status, body, type = 'application/json') => {
-      res.writeHead(status, { 'content-type': type });
+    const send = (status, body, type = 'application/json', headers = {}) => {
+      res.writeHead(status, { 'content-type': type, ...headers });
       res.end(typeof body === 'string' ? body : JSON.stringify(body));
     };
     const routes = {
       '/.well-known/nodeinfo': () => send(200, { links: [{ rel: 'http://nodeinfo.diaspora.software/ns/schema/2.1', href: `${origin}/nodeinfo/2.1` }] }),
-      '/nodeinfo/2.1': () => send(200, { software: { name: 'activitypods' }, protocols: ['activitypub'] }),
+      '/nodeinfo/2.1': () => send(200, { software: { name: 'activitypods' }, protocols: ['activitypub'], openRegistrations: false }),
+      '/.well-known/provider-capabilities': () => send(200, { capabilities: [{ id: 'provider.account.provisioning', status: 'disabled' }], security: { failClosed: true } }, 'application/json', { 'cache-control': 'no-store' }),
       '/.well-known/openid-configuration': () =>
         send(200, {
           issuer: `${origin}/`,
@@ -70,4 +71,22 @@ test('fails when the backend never becomes ready', async () => {
 
 test('refuses plain http outside tests', async () => {
   await assert.rejects(smoke({ base: 'http://pods.example.org', log: () => {} }), /must use https/);
+});
+
+const closed = { requireClosedSignup: true };
+test('closed-signup read-only smoke includes both advertisements', async () => {
+  assert.equal((await run(await provider(), closed)).length, 6);
+});
+test('closed-signup smoke rejects open or missing NodeInfo registration policy', async () => {
+  for (const openRegistrations of [true, undefined]) {
+    await assert.rejects(run(await provider({ '/nodeinfo/2.1': send => send(200, { software: { name: 'activitypods' }, protocols: ['activitypub'], openRegistrations }) }), closed), /closed registrations/);
+  }
+});
+test('closed-signup smoke rejects misleading, missing or duplicate capability', async () => {
+  for (const capabilities of [[], [{ id: 'provider.account.provisioning', status: 'enabled' }], Array(2).fill({ id: 'provider.account.provisioning', status: 'disabled' })]) {
+    await assert.rejects(run(await provider({ '/.well-known/provider-capabilities': send => send(200, { capabilities, security: { failClosed: true } }, 'application/json', { 'cache-control': 'no-store' }) }), closed), /account provisioning/);
+  }
+});
+test('closed-signup smoke rejects stale-cacheable capability advertisement', async () => {
+  await assert.rejects(run(await provider({ '/.well-known/provider-capabilities': send => send(200, { capabilities: [{ id: 'provider.account.provisioning', status: 'disabled' }], security: { failClosed: true } }) }), closed), /must not be cached/);
 });

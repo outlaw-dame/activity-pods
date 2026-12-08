@@ -26,6 +26,9 @@ export const ProviderNodeinfoService = {
       homepage: packageDesc.homepage
     },
     protocols: ['activitypub'],
+    // The legacy auth.signup action refuses every production request. Do
+    // not inherit SemApps' optimistic openRegistrations default.
+    openRegistrations: process.env.NODE_ENV !== 'production',
     metadata: {
       frontend_url: CONFIG.FRONTEND_URL
     }

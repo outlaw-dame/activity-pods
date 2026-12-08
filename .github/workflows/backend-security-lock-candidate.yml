@@ -1,47 +1,44 @@
-name: Disposable backend security lock candidate
+name: Import verified disposable backend lock candidate
 on:
   push:
     branches: [chore/backend-security-lock-candidate-dec-2026]
     paths: [.github/workflows/backend-security-lock-candidate.yml]
 
 permissions:
-  contents: read
+  contents: write
+  actions: read
 
 jobs:
-  locks:
+  import:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
-        with:
-          node-version: '22'
-          registry-url: https://registry.npmjs.org
-      - name: Resolve scoped backend dependency updates without lifecycle scripts
-        working-directory: pod-provider/backend
+      - name: Retrieve exact backend candidate and verify checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          node <<'NODE'
-          const fs = require('node:fs');
-          const p = JSON.parse(fs.readFileSync('package.json', 'utf8'));
-          for (const [name, version] of Object.entries({handlebars:'4.7.10', ws:'8.23.0', lodash:'4.18.0'})) {
-            if (!Object.hasOwn(p.dependencies, name)) throw Error('missing direct dependency: '+name);
-            p.dependencies[name] = version;
-          }
-          if (p.resolutions && (p.resolutions['**/fast-uri'] || p.resolutions['**/koa'])) throw Error('resolution already exists');
-          p.resolutions = {...p.resolutions, '**/fast-uri':'3.1.9', '**/koa':'2.16.4'};
-          fs.writeFileSync('package.json', JSON.stringify(p,null,2)+'\n');
-          NODE
-          corepack yarn@1.22.22 install --ignore-scripts --non-interactive --network-timeout 60000 --registry https://registry.npmjs.org
-          corepack yarn@1.22.22 install --frozen-lockfile --ignore-scripts --non-interactive --network-timeout 60000 --registry https://registry.npmjs.org
-      - name: Retain candidate manifests for review
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: backend-security-lock-candidate-${{ github.sha }}
-          path: |
-            pod-provider/backend/package.json
-            pod-provider/backend/yarn.lock
-          if-no-files-found: error
-          retention-days: 7
+          test "$GITHUB_REF" = refs/heads/chore/backend-security-lock-candidate-dec-2026
+          gh run download 47981243990 --repo "$GITHUB_REPOSITORY" --name backend-security-lock-candidate-fc9a990bf662527dc02e4a9005c0286d32341ef5 --dir "$RUNNER_TEMP/reviewed-locks"
+          cd "$RUNNER_TEMP/reviewed-locks"
+          sha256sum -c <<'HASHES'
+          a6d655b3ab5e655754974de1ccd4206645bc3de76558d1b35f3a22cc0f7f0d00  package.json
+          1d7bb541a3a383992c0c86cfe339103a5905aa683a99127a921689e856844d18  yarn.lock
+          HASHES
+      - name: Commit only candidate files to isolated branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/chore/backend-security-lock-candidate-dec-2026
+          for p in package.json yarn.lock; do
+            cp "$RUNNER_TEMP/reviewed-locks/$p" "pod-provider/backend/$p"
+            git add -- "pod-provider/backend/$p"
+          done
+          git diff --cached --stat
+          git -c user.name=github-actions -c user.email=41898282+github-actions[bot]@users.noreply.github.com commit -m "chore: import checksum-verified backend security lock candidate"
+          gh auth setup-git
+          git push origin "HEAD:$GITHUB_REF"

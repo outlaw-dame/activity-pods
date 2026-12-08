@@ -75,6 +75,10 @@ cd "$source_root"
 [[ "$(docker image inspect "$image" --format '{{.Id}}')" == "$local_id" ]]
 python3 -I -S pod-provider/backend/scripts/paper-hosted-helper-alpine-coverage.py "$out/vulnerabilities.json" "$out/alpine-main.json" "$out/alpine-community.json" "$out/scanner.log" "$image" "$out/alpine-coverage.json"
 [[ "$(docker image inspect "$image" --format '{{.Id}}')" == "$local_id" ]]
+curl --fail --silent --show-error --proto '=https' --connect-timeout 10 --max-time 60 --retry 2 --max-filesize 4194304 \
+  https://nodejs.org/dist/index.json -o "$out/node-release-index.json"
+python3 -I -S pod-provider/backend/scripts/paper-hosted-helper-node-coverage.py "$image" "$expected" "$out/node-release-index.json" pod-provider/backend/scripts/paper-hosted-helper-node-review.json "$out/node-coverage.json"
+[[ "$(docker image inspect "$image" --format '{{.Id}}')" == "$local_id" ]]
 # Overall eligibility is intentionally stricter than a green scanner job.
-jq --slurpfile coverage "$out/alpine-coverage.json" '. + {vendorKnownFixGatePassed:$coverage[0].vendorKnownFixGatePassed,scannerLifecycleKnown:$coverage[0].scannerLifecycleKnown,completeVulnerabilityCoverage:false,securityEvidenceGatePassed:(.highCriticalGatePassed and (.unknown == 0) and $coverage[0].vendorKnownFixGatePassed and $coverage[0].scannerLifecycleKnown)}' "$out/assessment.json" > "$out/assessment-combined.json"
+jq --slurpfile coverage "$out/alpine-coverage.json" --slurpfile node "$out/node-coverage.json" '. + {nodeRuntimeSecurityGatePassed:$node[0].nodeRuntimeSecurityGatePassed,vendorKnownFixGatePassed:$coverage[0].vendorKnownFixGatePassed,scannerLifecycleKnown:$coverage[0].scannerLifecycleKnown,completeVulnerabilityCoverage:false,securityEvidenceGatePassed:(.highCriticalGatePassed and (.unknown == 0) and $coverage[0].vendorKnownFixGatePassed and $coverage[0].scannerLifecycleKnown and $node[0].nodeRuntimeSecurityGatePassed)}' "$out/assessment.json" > "$out/assessment-combined.json"
 cat "$out/assessment-combined.json"

@@ -114,7 +114,8 @@
     "**/readdir-glob/minimatch": "5.1.8",
     "**/moleculer-web/path-to-regexp": "3.3.0",
     "**/@koa/router/path-to-regexp": "6.3.0",
-    "**/@semapps/ldp/path-to-regexp": "6.3.0"
+    "**/@semapps/ldp/path-to-regexp": "6.3.0",
+    "**/lodash": "4.18.0"
   },
   "overrides": {
     "handlebars": "$handlebars",

@@ -1,6 +1,6 @@
 'use strict';
 // Keep the legacy JSON-LD contracts intact while replacing the abandoned
-// xmldom package with the reviewed maintained LTS implementation.
+// xmldom package with the reviewed maintained 0.9.x implementation.
 const fs = require('node:fs');
 const path = require('node:path');
 const { createRequire } = require('node:module');
@@ -8,7 +8,7 @@ const { replaceExactlyOnce, assertModuleSyntax, writeIfChanged } = require('./li
 
 const parents = [['@semapps/jsonld','3.3.2'],['@semapps/triplestore','3.3.2'],['vc-js','2.0.2']];
 const original = 'serializer.serializeToString(object.value[x])';
-const strict = 'serializer.serializeToString(object.value[x], false, undefined, { requireWellFormed: true })';
+const strict = 'serializer.serializeToString(object.value[x], { requireWellFormed: true, splitCDATASections: false })';
 const seen = new Set();
 for (const [parent, expected] of parents) {
   const parentRequire = createRequire(require.resolve(parent+'/package.json'));
@@ -17,7 +17,7 @@ for (const [parent, expected] of parents) {
   const manifest = JSON.parse(fs.readFileSync(manifestPath,'utf8'));
   if (manifest.name !== 'jsonld' || manifest.version !== expected) throw Error('review changed JSON-LD dependency: '+parent);
   const xml = jsonldRequire('xmldom/package.json');
-  if (xml.name !== '@xmldom/xmldom' || xml.version !== '0.8.15') throw Error('review changed XML serializer: '+parent);
+  if (xml.name !== '@xmldom/xmldom' || xml.version !== '0.9.12') throw Error('review changed XML serializer: '+parent);
   const file = fs.realpathSync(path.join(path.dirname(manifestPath),'lib/Rdfa.js'));
   if(seen.has(file)) continue;
   seen.add(file);

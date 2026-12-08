@@ -8,7 +8,7 @@ import { spawnSync } from 'node:child_process';
 // Execute the real reusable workflow preflight, with no Railway credentials
 // or network access. Do not substitute an independently implemented guard.
 const workflow = readFileSync(new URL('../../.github/workflows/pod-provider-deploy.yml', import.meta.url), 'utf8');
-const match = workflow.match(/      - id: cfg\n        name: Check the environment is configured\n        run: \|\n([\s\S]*?)\n        env:/);
+const match = workflow.match(/ {6}- id: cfg\n {8}name: Check the environment is configured\n {8}run: \|\n([\s\S]*?)\n {8}env:/);
 assert.ok(match, 'deployment preflight step must be present');
 const script = match[1].split('\n').map(line => line.replace(/^ {10}/, '')).join('\n');
 const settings = {

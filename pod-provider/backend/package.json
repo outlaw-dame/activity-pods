@@ -99,5 +99,11 @@
   "resolutions": {
     "**/fast-uri": "3.1.9",
     "**/koa": "2.16.4"
+  },
+  "overrides": {
+    "handlebars": "$handlebars",
+    "lodash": "$lodash",
+    "koa": "2.16.4",
+    "fast-uri": "3.1.9"
   }
 }

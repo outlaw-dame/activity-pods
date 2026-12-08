@@ -1,0 +1,51 @@
+name: Disposable backend npm lock reconciliation
+on:
+  push:
+    branches: [chore/backend-npm-lock-candidate-dec-2026]
+    paths: [.github/workflows/backend-npm-lock-candidate.yml]
+permissions:
+  contents: read
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+          registry-url: https://registry.npmjs.org
+      - name: Reconcile npm with reviewed Yarn versions and validate clean install
+        working-directory: pod-provider/backend
+        run: |
+          set -euo pipefail
+          node <<'NODE'
+          const fs = require('node:fs');
+          const p = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+          if (p.dependencies.handlebars !== '4.7.10' || p.dependencies.lodash !== '4.18.0' || p.dependencies.ws !== '8.23.0') throw Error('unexpected direct dependencies');
+          if (p.resolutions['**/koa'] !== '2.16.4' || p.resolutions['**/fast-uri'] !== '3.1.9') throw Error('unexpected Yarn resolutions');
+          p.overrides = {...p.overrides, handlebars:'$handlebars', lodash:'$lodash', koa:'2.16.4', 'fast-uri':'3.1.9'};
+          fs.writeFileSync('package.json', JSON.stringify(p,null,2)+'\n');
+          NODE
+          npm install --package-lock-only --ignore-scripts --no-audit --no-fund --fetch-retries=2 --fetch-timeout=60000
+          npm ci --ignore-scripts --no-audit --no-fund --fetch-retries=2 --fetch-timeout=60000
+          node <<'NODE'
+          const fs = require('node:fs');
+          const lock = JSON.parse(fs.readFileSync('package-lock.json','utf8'));
+          const targets = {handlebars:'4.7.10',lodash:'4.18.0',ws:'8.23.0',koa:'2.16.4','fast-uri':'3.1.9'};
+          for (const [name,version] of Object.entries(targets)) {
+            const entries = Object.entries(lock.packages).filter(([k]) => k.endsWith('/node_modules/'+name) || k === 'node_modules/'+name);
+            if (!entries.length || entries.some(([,v]) => v.version !== version)) throw Error('unexpected locked version: '+name);
+            if (require(name+'/package.json').version !== version) throw Error('unexpected installed version: '+name);
+          }
+          NODE
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: backend-npm-lock-candidate-${{ github.sha }}
+          path: |
+            pod-provider/backend/package.json
+            pod-provider/backend/package-lock.json
+          if-no-files-found: error
+          retention-days: 7

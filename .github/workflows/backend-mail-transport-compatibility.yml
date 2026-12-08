@@ -1,0 +1,68 @@
+name: Disposable legacy mail transport compatibility
+on:
+  push:
+    branches: [chore/backend-mail-transport-compatibility-proof]
+    paths:
+      - pod-provider/backend/candidates/mail-transport-compatibility.cjs
+      - .github/workflows/backend-mail-transport-compatibility.yml
+permissions:
+  contents: read
+jobs:
+  proof:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - name: Verify baseline actual image and mail contract
+        run: |
+          docker build -f pod-provider/docker/backend.dockerfile -t mail-baseline:proof pod-provider
+          docker run --rm --network none --entrypoint node mail-baseline:proof candidates/mail-transport-compatibility.cjs 4.7.0
+      - name: Resolve scoped mail transport update
+        working-directory: pod-provider/backend
+        run: |
+          set -euo pipefail
+          node <<'NODE'
+          const fs=require('node:fs'),assert=require('node:assert/strict');
+          const p=JSON.parse(fs.readFileSync('package.json','utf8'));
+          assert.equal(p.overrides['@semapps/auth'].bcrypt,'6.0.0');
+          assert.ok(!p.overrides['moleculer-mail']);
+          p.overrides['moleculer-mail']={nodemailer:'10.0.6'};
+          p.resolutions['**/moleculer-mail/nodemailer']='10.0.6';
+          fs.writeFileSync('package.json',JSON.stringify(p,null,2)+'\n');
+          NODE
+          git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
+          git config --global --add url."https://github.com/".insteadOf "git@github.com:"
+          npm install --package-lock-only --ignore-scripts --no-audit --no-fund --fetch-retries=2 --fetch-timeout=60000
+          npm ci --ignore-scripts --no-audit --no-fund --fetch-retries=2 --fetch-timeout=60000
+          rm -rf node_modules
+          corepack yarn@1.22.22 install --ignore-scripts --non-interactive --network-timeout 60000 --registry https://registry.npmjs.org
+          corepack yarn@1.22.22 install --frozen-lockfile --ignore-scripts --non-interactive --network-timeout 60000 --registry https://registry.npmjs.org
+      - name: Verify upgraded actual image and mail contract
+        run: |
+          docker build -f pod-provider/docker/backend.dockerfile -t mail-candidate:proof pod-provider
+          docker run --rm --network none --entrypoint node mail-candidate:proof candidates/mail-transport-compatibility.cjs 10.0.6
+      - name: Inventory candidate vulnerabilities
+        uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439
+        with:
+          image: docker:mail-candidate:proof
+          output-format: json
+          output-file: ${{ runner.temp }}/mail-scan.json
+          severity-cutoff: high
+          only-fixed: false
+          fail-build: false
+          cache-db: false
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: mail-transport-proof-${{ github.sha }}
+          path: |
+            pod-provider/backend/package.json
+            pod-provider/backend/package-lock.json
+            pod-provider/backend/yarn.lock
+            ${{ runner.temp }}/mail-scan.json
+          if-no-files-found: error
+          retention-days: 7

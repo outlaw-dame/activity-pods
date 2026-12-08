@@ -122,6 +122,37 @@ jobs:
           done
           test "$passed" = true
 
+      - name: Inventory backend candidate vulnerabilities
+        if: success() || failure()
+        uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439 # v7.4.2
+        with:
+          image: docker:pod-backend-candidate:proof
+          output-format: json
+          output-file: ${{ runner.temp }}/backend-scan.json
+          severity-cutoff: high
+          only-fixed: false
+          fail-build: false
+          cache-db: false
+      - name: Inventory frontend candidate vulnerabilities
+        if: success() || failure()
+        uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439 # v7.4.2
+        with:
+          image: docker:pod-frontend-candidate:proof
+          output-format: json
+          output-file: ${{ runner.temp }}/frontend-scan.json
+          severity-cutoff: high
+          only-fixed: false
+          fail-build: false
+          cache-db: false
+      - name: Retain candidate scan reports
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pod-pr-vulnerability-inventory
+          path: ${{ runner.temp }}/*-scan.json
+          if-no-files-found: error
+          retention-days: 30
+
   build:
     name: Build and publish images
     if: github.event_name != 'pull_request'
@@ -229,9 +260,57 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  qualify:
+    name: Qualify published ${{ matrix.component }} digest
+    needs: build
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      packages: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - component: backend
+            image: ${{ needs.build.outputs.backend }}
+          - component: frontend
+            image: ${{ needs.build.outputs.frontend }}
+    steps:
+      - name: Pull exact candidate digest
+        env:
+          IMAGE: ${{ matrix.image }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          [[ "$IMAGE" =~ ^ghcr\.io/outlaw-dame/[a-z0-9-]+@sha256:[0-9a-f]{64}$ ]]
+          trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker pull --platform linux/amd64 "$IMAGE"
+          docker image inspect --format '{{.Id}} {{.RepoDigests}}' "$IMAGE"
+      - name: Block high or critical findings on the published artifact
+        uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439 # v7.4.2
+        with:
+          image: docker:${{ matrix.image }}
+          output-format: json
+          output-file: ${{ runner.temp }}/qualified-scan.json
+          severity-cutoff: high
+          only-fixed: false
+          fail-build: true
+          cache-db: false
+      - name: Retain exact-digest vulnerability report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pod-qualification-${{ matrix.component }}-${{ needs.build.outputs.sha }}
+          path: ${{ runner.temp }}/qualified-scan.json
+          if-no-files-found: error
+          retention-days: 30
+
   staging:
     name: Staging
-    needs: build
+    needs: [build, qualify]
     # Candidate publication on the hosted integration branch is not a deploy.
     if: (github.event_name == 'workflow_dispatch' && !inputs.publish_only) || (github.event_name == 'push' && github.ref == 'refs/heads/master')
     uses: ./.github/workflows/pod-provider-deploy.yml

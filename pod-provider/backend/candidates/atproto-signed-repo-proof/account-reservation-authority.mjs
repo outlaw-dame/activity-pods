@@ -340,6 +340,8 @@ const NATIVE_LOGINS=Object.freeze({
 });
 const NATIVE_SQL=Object.freeze({
   'identity-importer':Object.freeze({
+    'hosted_read_managed_genesis(text,text,text,uuid)':
+      'SELECT * FROM paper_account_reservation_proof.hosted_read_managed_genesis($1,$2,$3,$4)',
     'hosted_import_managed_identity(text,text,text,uuid,text,text,text,text,text,text,bytea)':
       'SELECT paper_account_reservation_proof.hosted_import_managed_identity($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) AS ok'
   }),

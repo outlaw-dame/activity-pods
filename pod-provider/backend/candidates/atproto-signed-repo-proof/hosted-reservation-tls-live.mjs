@@ -900,7 +900,7 @@ try {
         await exercise({replaceConfig:edit=>write(providerConfig,JSON.stringify(edit(config))),restoreConfig});
       }finally{for(const key of Object.keys(process.env))delete process.env[key];Object.assign(process.env,previous);}
     };
-    await proveHostedNativeAccount({root,restricted,provider:PROVIDER,app:APP,grant:canonicalGrant,settlement,withProviderConfig,
+    await proveHostedNativeAccount({root,restricted,provider:PROVIDER,app:APP,grant:canonicalGrant,settlement,withProviderConfig,plcFixtureEnv:savedEnv,
       proveProtectedRdf:(scope,authority)=>proveHostedProtectedRdf({scope,authority,directory,operator,savedEnv})});
   }
   console.log('HOSTED_RESERVATION_TLS_PROOF ' + JSON.stringify({

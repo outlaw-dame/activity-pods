@@ -2,7 +2,15 @@ name: Integrated XML and Forge runtime qualification
 on:
   push:
     branches: [chore/backend-xml-forge-integrated-proof]
-    paths: [.github/workflows/backend-integrated-xml-forge.yml]
+    paths:
+      - .github/workflows/backend-integrated-xml-forge.yml
+      - pod-provider/backend/candidates/node-forge-compatibility.cjs
+      - pod-provider/backend/candidates/xmldom-compatibility.cjs
+      - pod-provider/backend/scripts/patch-legacy-jsonld-rdfa-serializer.js
+      - pod-provider/backend/package.json
+      - pod-provider/backend/package-lock.json
+      - pod-provider/backend/yarn.lock
+      - pod-provider/docker/backend.dockerfile
 permissions:
   contents: read
 jobs:
@@ -30,8 +38,8 @@ jobs:
           done
           docker build -f "legacy-baseline/pod-provider/docker/backend.dockerfile" -t legacy-base:proof "legacy-baseline/pod-provider"
           mkdir -p "$RUNNER_TEMP/fixture"
-          docker run --rm --network none --entrypoint node -v "$RUNNER_TEMP/fixture:/proof" legacy-base:proof candidates/xmldom-compatibility.cjs baseline /proof/xml.json
-          docker run --rm --network none --entrypoint node -v "$RUNNER_TEMP/fixture:/proof" legacy-base:proof candidates/node-forge-compatibility.cjs baseline /proof
+          docker run --rm --network none --user "$(id -u):$(id -g)" --entrypoint node -v "$RUNNER_TEMP/fixture:/proof" legacy-base:proof candidates/xmldom-compatibility.cjs baseline /proof/xml.json
+          docker run --rm --network none --user "$(id -u):$(id -g)" --entrypoint node -v "$RUNNER_TEMP/fixture:/proof" legacy-base:proof candidates/node-forge-compatibility.cjs baseline /proof
       - name: Verify exact frozen npm lock and strict serializer
         working-directory: pod-provider/backend
         run: |
@@ -49,8 +57,8 @@ jobs:
         run: |
           set -euo pipefail
           docker build -f pod-provider/docker/backend.dockerfile -t secure-backend:proof pod-provider
-          docker run --rm --network none --entrypoint node -v "$RUNNER_TEMP/fixture:/proof" secure-backend:proof candidates/xmldom-compatibility.cjs candidate /proof/xml.json
-          docker run --rm --network none --entrypoint node -v "$RUNNER_TEMP/fixture:/proof" secure-backend:proof candidates/node-forge-compatibility.cjs candidate /proof
+          docker run --rm --network none --user "$(id -u):$(id -g)" --entrypoint node -v "$RUNNER_TEMP/fixture:/proof" secure-backend:proof candidates/xmldom-compatibility.cjs candidate /proof/xml.json
+          docker run --rm --network none --user "$(id -u):$(id -g)" --entrypoint node -v "$RUNNER_TEMP/fixture:/proof" secure-backend:proof candidates/node-forge-compatibility.cjs candidate /proof
           docker run --rm --network none --entrypoint node -v "$RUNNER_TEMP/fixture:/proof:ro" legacy-base:proof candidates/node-forge-compatibility.cjs backward /proof
           docker run --rm --network none --entrypoint node secure-backend:proof candidates/critical-utility-compatibility.cjs candidate
           docker run --rm --network none --entrypoint node secure-backend:proof candidates/mail-transport-compatibility.cjs 10.0.6

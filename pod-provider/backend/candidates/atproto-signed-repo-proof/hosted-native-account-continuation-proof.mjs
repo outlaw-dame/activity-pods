@@ -7,6 +7,10 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import {createRequire} from 'node:module';
 import {createSignedRepoProofStore} from './store.mjs';
+import {carFromBlocks,verifySignedEmptyRepo} from './genesis.mjs';
+import {openHostedNativeSql} from './account-reservation-authority.mjs';
+import mode from '../../utils/paper-release-mode.js';
+import deployment from '../../utils/paper-deployment-scope.js';
 import {hashNativeSignupPassword} from './hosted-native-account-continuation.mjs';
 import {openHostedNativeProviderWriters,loadHostedNativeProviderConfig} from './hosted-native-provider-runtime.mjs';
 const require=createRequire(import.meta.url);
@@ -47,6 +51,10 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   await root.query('REVOKE paper_enrollment_identity_binder FROM paper_legacy_enrollment_binder_fixture');
   await root.query(binderMigration);
   await root.query(await fs.readFile(new URL('./pg-hosted-atomic-enrollment-issue.sql',import.meta.url),'utf8'));
+  for(const file of ['paper-atproto-canonical-authority-v2-owner-consent.sql',
+    'paper-atproto-canonical-authority-v3-bound-enrollment.sql','paper-provider-genesis-readback.sql','paper-provider-genesis-projection.sql'])
+    await root.query(await fs.readFile(new URL('../../sql/'+file,import.meta.url),'utf8'));
+  await root.query(await fs.readFile(new URL('./pg-hosted-postconsent-genesis.sql',import.meta.url),'utf8'));
   const identityLogin='paper_hosted_native_identity_login',identityPassword=crypto.randomBytes(32).toString('base64url');
   await root.query('CREATE ROLE '+identityLogin+" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '"+identityPassword+"'");
   await root.query('GRANT paper_hosted_native_identity_writer TO '+identityLogin+' WITH INHERIT TRUE,SET FALSE,ADMIN FALSE');
@@ -54,6 +62,7 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   await withProviderConfig({signupPassword:secret,identityPassword},async({replaceConfig,restoreConfig})=>{
   const runtime=await openHostedNativeProviderWriters();
   let replica;
+  const genesisConnections=[];
   try{
   replica=await openHostedNativeProviderWriters();
   const one=runtime.accountWriter,two=replica.accountWriter;
@@ -284,7 +293,8 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
     for(const key of Object.keys(process.env))delete process.env[key];
     Object.assign(process.env,savedEnv);
   }
-  const requirements={required:[],optional:[],revision:crypto.randomBytes(32).toString('hex')};
+  const mandatoryRights=['apods:CreateGroup','apods:ManageMembers','apods:ReadGroups'];
+  const requirements={required:mandatoryRights,optional:[],revision:crypto.randomBytes(32).toString('hex')};
   const identityInput={...pendingInput,did,handle,pds:origin,rootCid:signed.rootCid,rev:signed.rev};
   const bindInput={...identityInput,enrollment:{tokenHash:crypto.randomBytes(32),csrfHash:crypto.randomBytes(32),
     origin:appOrigin,returnUri,requirements}};
@@ -293,14 +303,11 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   await assert.rejects(identityOne.bindAndBeginEnrollment(bindInput),denied);
   await root.query('INSERT INTO paper_atproto_authority.identities(owner_webid,did,state,managed,revision,source_proof_sha256) VALUES($1,$2,\'active\',true,1,$3)',
     [pendingInput.webId,did,crypto.randomBytes(32)]);
+  // A pre-consent projected head would invert the established owner
+  // enrollment sequence. Reject it; the actual writer runs after consent.
+  await root.query("UPDATE paper_atproto_repo_proof.rdf_projection_jobs SET state='applied',lease_epoch=1,applied_at=clock_timestamp() WHERE account_id=$1",[pendingInput.webId]);
   await assert.rejects(identityTwo.bindAndBeginEnrollment(bindInput),denied);
-  // Replace the former synthetic RDF content with independently read
-  // real protected Jena terms. The following SQL ACK remains fixture-only
-  // until the hosted restricted projection lease/attestor role is wired.
-  const projected=await proveProtectedRdf({accountId:pendingInput.webId,did,commitCid:signed.commitCid,rootCid:signed.rootCid,rev:signed.rev});
-  assert.equal(projected.receipt.accountId,pendingInput.webId);
-  await root.query("UPDATE paper_atproto_repo_proof.rdf_projection_jobs SET state='applied',lease_epoch=$2,applied_at=clock_timestamp() WHERE account_id=$1",
-    [pendingInput.webId,projected.leaseEpoch]);
+  await root.query("UPDATE paper_atproto_repo_proof.rdf_projection_jobs SET state='pending',lease_epoch=0,applied_at=NULL WHERE account_id=$1",[pendingInput.webId]);
   for(const delta of [{did:'did:plc:'+'c'.repeat(24)},{rootCid:'bafya'},{rev:'2222222222222'},
     {pds:'https://other.invalid'},{reservationId:crypto.randomUUID()}])
     await assert.rejects(identityTwo.bindAndBeginEnrollment({...bindInput,...delta}),denied);
@@ -384,29 +391,113 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
     pendingInput.webId,pendingInput.webId,did,handle,origin,true,null])).digest('hex');
   assert.equal(transition[0].payload_digest,digest);
   console.log('HOSTED_ATOMIC_ENROLLMENT_ISSUE realPg18=true actualBrowserCookie=true atomicBindAndSession=true failedIssueRollback=true missingManifestDenied=true oneSession=true legacyIssueDenied=true noLogin=true productionReleased=false');
-  console.log('HOSTED_CANONICAL_ENROLLMENT_BINDER realPg18=true verifiedTls=true sameNativeAccount=true actualSignedGenesis=true syntheticDidAndProjectionAck=true realProtectedRdf=true oneTransition=true legacyRolesRetired=true missingEvidenceDenied=true wrongHeadDenied=true blockedOutboxDenied=true noReadyState=true productionReleased=false');
+  console.log('HOSTED_CANONICAL_ENROLLMENT_BINDER realPg18=true verifiedTls=true sameNativeAccount=true actualSignedGenesis=true syntheticDid=true pendingProjectionBeforeConsent=true oneTransition=true legacyRolesRetired=true missingEvidenceDenied=true wrongHeadDenied=true blockedOutboxDenied=true noReadyState=true productionReleased=false');
   const consentInput={webId:pendingInput.webId,username:grant.username,operationId:issuedOperation,tokenHash:token,origin:appOrigin};
   await assert.rejects(identityOne.lookupPendingOwner(consentInput),denied);
   const claim=await enrollmentPool.query('SELECT paper_account_candidate.claim_enrollment_consent($1,$2,$3,$4,$5,$6) AS ok',
-    [origin,token,csrf,appOrigin,true,{acceptedAccessNeeds:[],acceptedSpecialRights:[]}]);
+    [origin,token,csrf,appOrigin,true,{acceptedAccessNeeds:[],acceptedSpecialRights:mandatoryRights}]);
   assert.equal(claim.rows[0].ok,true);
   assert.deepEqual(await identityOne.lookupPendingOwner(consentInput),expected);
   for(const delta of [{operationId:crypto.randomUUID()},{tokenHash:crypto.randomBytes(32)},{origin:'https://other.invalid'},
     {webId:'https://other.invalid/'+grant.username}])
     await assert.rejects(identityTwo.lookupPendingOwner({...consentInput,...delta}),denied);
   await withdrawIdentity();await assert.rejects(identityOne.lookupPendingOwner(consentInput),denied);await identityScope();
+  // Real scoped SQL admission and separate PG18/TLS pools for the
+  // established post-consent genesis worker. No account/runtime role may
+  // claim a projection lease or write the independent receipt.
+  const auth=mode.hostedStagingAuthorization(),pg=deployment.deploymentScope().postgres;
+  const genesis={};
+  for(const role of ['projector','attestor']){
+    const group='paper_provider_genesis_'+role,login=group+'_login',password=crypto.randomBytes(32).toString('base64url');
+    await root.query('CREATE ROLE '+login+" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '"+password+"'");
+    await root.query('GRANT '+group+' TO '+login+' WITH INHERIT TRUE,SET FALSE,ADMIN FALSE');
+    await root.query('INSERT INTO '+schema+'.hosted_reservation_scopes VALUES($1,$2,$3,20)',[login,provider,app]);
+    const config={authorization:auth,assertCurrent:runtime.admit,postgres:{host:pg.host,port:Number(pg.port),database:pg.database,
+      user:login,password,ssl:deployment.postgresTls(),max:2,connectionTimeoutMillis:2500,statement_timeout:4000,
+      query_timeout:5000,idleTimeoutMillis:5000,allowExitOnIdle:true}};
+    const connection=await openHostedNativeSql(config,'genesis-'+role);genesisConnections.push(connection);genesis[role]=connection;
+    if(role==='projector'){genesis.replica=await openHostedNativeSql(config,'genesis-projector');genesisConnections.push(genesis.replica);}
+  }
+  const argsGenesis=[provider,app,grant.appClientId,settlement.reservationId,issuedOperation,did];
+  const readSql='SELECT * FROM paper_account_reservation_proof.hosted_read_provider_genesis($1,$2,$3,$4,$5,$6)';
+  const claimSql='SELECT * FROM paper_account_reservation_proof.hosted_claim_provider_genesis($1,$2,$3,$4,$5,$6,$7)';
+  const currentSql='SELECT paper_account_reservation_proof.hosted_provider_genesis_current($1,$2,$3,$4,$5,$6,$7,$8,$9) AS ok';
+  const ackSql='SELECT paper_account_reservation_proof.hosted_ack_provider_genesis($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) AS ok';
+  const claimArgs=[...argsGenesis,signed.commitCid];
+  assert.equal((await genesis.projector.query(claimSql,claimArgs)).rowCount,0);
+  assert.equal((await genesis.attestor.query(readSql,argsGenesis)).rowCount,0);
+  // Use the existing native consent issuer and attestor roles. The native
+  // SAI registration/digest below is deliberately a synthetic fixture;
+  // real SAI readback is NOT claimed by this projection qualification.
+  const consentPools={};
+  for(const role of ['paper_atproto_consent_issuer','paper_atproto_consent_attestor']){
+    const login=role+'_fixture_login',password=crypto.randomBytes(32).toString('base64url');
+    await root.query('CREATE ROLE '+login+" LOGIN PASSWORD '"+password+"'");
+    await root.query('GRANT '+role+' TO '+login+' WITH INHERIT TRUE,SET FALSE,ADMIN FALSE');
+    consentPools[role]=restricted(login,password);
+  }
+  const reservedConsent=await consentPools.paper_atproto_consent_issuer.query('SELECT paper_atproto_authority.begin_session_owner_consent($1,$2,$3) AS ok',[origin,appOrigin,token]);
+  assert.equal(reservedConsent.rows[0].ok,true);
+  const registration=pendingInput.webId+'/apps/fixture-registration',grantUri=pendingInput.webId+'/grants/fixture-grant';
+  const recorded=await enrollmentPool.query('SELECT paper_account_candidate.record_enrollment_consent($1,$2,$3,$4) AS ok',[origin,token,appOrigin,registration]);
+  assert.equal(recorded.rows[0].ok,true);
+  assert.equal((await genesis.projector.query(claimSql,claimArgs)).rowCount,0,'recorded receipt is not independently attested consent');
+  const nativeDigest=crypto.randomBytes(32);
+  const attested=await consentPools.paper_atproto_consent_attestor.query('SELECT paper_atproto_authority.attest_bound_owner_consent($1,$2,$3,$4,$5) AS ok',
+    [settlement.reservationId,issuedOperation,registration,grantUri,nativeDigest]);
+  assert.equal(attested.rows[0].ok,true);
+  const source=(await genesis.projector.query(readSql,argsGenesis)).rows[0];
+  assert.equal(source.webid,pendingInput.webId);assert.equal(source.head_cid,signed.commitCid);
+  const car=await carFromBlocks({commitCid:source.head_cid,rootCid:source.root_cid,commitBytes:source.commit_block,rootBytes:source.root_block});
+  const verified=await verifySignedEmptyRepo({did,carBytes:car,publicKeyPem:keys.publicKey.export({type:'spki',format:'pem'}).toString()});
+  assert.equal(verified.valid,true);assert.equal(verified.commitCid,signed.commitCid);
+  assert.equal((await genesis.projector.query(claimSql,[...argsGenesis,'bafyre'+'a'.repeat(53)])).rowCount,0);
+  const claimed=await Promise.all([genesis.projector.query(claimSql,claimArgs),genesis.replica.query(claimSql,claimArgs)]);
+  assert.equal(claimed.filter(x=>x.rowCount===1).length,1);
+  const lease=claimed.find(x=>x.rowCount===1).rows[0],epoch=String(lease.lease_epoch);
+  const leaseArgs=[...claimArgs,lease.lease_owner,epoch];
+  assert.equal((await genesis.attestor.query(currentSql,leaseArgs)).rows[0].ok,true);
+  assert.equal((await genesis.attestor.query(currentSql,[...claimArgs,crypto.randomUUID(),epoch])).rows[0].ok,false);
+  await assert.rejects(genesis.projector.query(ackSql,[...leaseArgs,crypto.randomBytes(32)]));
+  await assert.rejects(genesis.attestor.query(claimSql,claimArgs));
+  await root.query("DELETE FROM "+schema+".hosted_reservation_scopes WHERE login_name='paper_provider_genesis_attestor_login'");
+  try{await assert.rejects(genesis.attestor.query(currentSql,leaseArgs));}
+  finally{await root.query("INSERT INTO "+schema+".hosted_reservation_scopes VALUES('paper_provider_genesis_attestor_login',$1,$2,20)",[provider,app]);}
+  const current=role=>async p=>{
+    if(p.accountId!==pendingInput.webId||p.did!==did||p.commitCid!==signed.commitCid||p.rootCid!==signed.rootCid||
+      p.rev!==signed.rev||p.leaseEpoch!==epoch)return false;
+    const result=await genesis[role].query(currentSql,leaseArgs);
+    return result.rows[0]?.ok===true;
+  };
+  const projected=await proveProtectedRdf({accountId:pendingInput.webId,did,commitCid:signed.commitCid,rootCid:signed.rootCid,rev:signed.rev,leaseEpoch:epoch},{
+    projectorCurrent:current('projector'),attestorCurrent:current('attestor'),
+    async ack(receipt){
+      assert.equal(receipt.accountId,pendingInput.webId);assert.equal(receipt.leaseEpoch,epoch);
+      const result=await genesis.attestor.query(ackSql,[...leaseArgs,Buffer.from(receipt.rdfSha256,'hex')]);
+      return result.rows[0]?.ok===true;
+    }});
+  const acknowledged=(await root.query(`SELECT j.state,j.lease_epoch::text AS epoch,o.provider_genesis_rdf_digest
+    FROM paper_atproto_repo_proof.rdf_projection_jobs j JOIN paper_account_candidate.accounts a ON a.webid=j.account_id
+    JOIN paper_account_candidate.signup_operations o ON o.account_id=a.account_id WHERE j.account_id=$1`,[pendingInput.webId])).rows[0];
+  assert.equal(acknowledged.state,'applied');assert.equal(acknowledged.epoch,epoch);
+  assert.equal(acknowledged.provider_genesis_rdf_digest.toString('hex'),projected.receipt.rdfSha256);
+  assert.equal((await genesis.attestor.query(ackSql,[...leaseArgs,Buffer.from(projected.receipt.rdfSha256,'hex')])).rows[0].ok,false);
+  await root.query("SELECT * FROM paper_atproto_authority.block_consent($1,$2,$3,1)",[pendingInput.webId,grant.appClientId,grantUri]);
+  assert.equal((await genesis.projector.query(readSql,argsGenesis)).rowCount,0);
+  console.log('HOSTED_POSTCONSENT_GENESIS realPg18=true verifiedTls=true sameReservation=true pendingBeforeConsent=true recordedOnlyDenied=true separateClaimAndAckRoles=true actualSignedCar=true actualProtectedJena=true exactReceiptCommitted=true replayDenied=true consentRevocationDenied=true syntheticNativeSaiAndDid=true productionReleased=false');
   await root.query("UPDATE paper_account_candidate.signup_operations SET enrollment_expires_at=clock_timestamp()-interval '1 second' WHERE operation_id=$1",[issuedOperation]);
   await assert.rejects(identityOne.lookupPendingOwner(consentInput),denied);
   const final=(await root.query(`SELECT a.state AS account_state,o.state AS journal_state,o.enrollment_state,r.state AS reservation_state
     FROM paper_account_reservation_proof.reservations r JOIN paper_account_candidate.accounts a ON a.account_id=r.v4_account_id
     JOIN paper_account_candidate.signup_operations o ON o.operation_id=r.v4_operation_id WHERE r.reservation_id=$1`,[settlement.reservationId])).rows[0];
-  assert.deepEqual(final,{account_state:'provisioning',journal_state:'reconciliation_required',enrollment_state:'consent_claimed',reservation_state:'side_effects_started'});
+  assert.deepEqual(final,{account_state:'provisioning',journal_state:'reconciliation_required',enrollment_state:'consent_recorded',reservation_state:'side_effects_started'});
   assert.equal(await count(),1);
   console.log('HOSTED_PENDING_OWNER_LOOKUP realPg18=true sameNativeAccount=true minimalProjection=true actualEnrollmentHandoff=true exactClaimedSession=true wrongScopeDenied=true expiredConsentDenied=true syntheticIdentityBinding=true saiMutation=false productionReleased=false');
   await replaceConfig(value=>({...value,appClientId:value.appClientId+'/other'}));
   assert.throws(()=>runtime.admit());await restoreConfig();
   console.log('HOSTED_NATIVE_PROVIDER_RUNTIME signedProviderV2=true pinnedCa=true exactRole=true actualPgPools=true ambientPrivilegeDriftDenied=true configurationWithdrawalDenied=true separateRoleCredentials=true sameReservation=true noPublicRoute=true productionReleased=false');
-  }finally{try{await replica?.close();}finally{await runtime.close();}}
+  }finally{await Promise.allSettled(genesisConnections.map(connection=>connection.close()));
+    try{await replica?.close();}finally{await runtime.close();}}
   });
 
 

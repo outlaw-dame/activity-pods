@@ -263,7 +263,19 @@ async function consumeCoordinatedSignup({
   }finally{clearTimeout(timer);}
 }
 
+// Canonical journal digests are distinct from the peer MAC and request
+// fingerprint. Both coordinator runtimes use these exact bytes.
+function deriveCanonicalSignupHmacs(secret,idempotencyKey,requestFingerprint){
+  if(!Buffer.isBuffer(secret)||secret.length!==32||
+     typeof idempotencyKey!=='string'||!KEY.test(idempotencyKey)||
+     typeof requestFingerprint!=='string'||!HASH.test(requestFingerprint))
+    reject('ACCOUNT_COORDINATOR_INVOCATION_INVALID');
+  const digest=(purpose,value)=>crypto.createHmac('sha256',secret).update(purpose+'\0').update(value).digest();
+  return {idempotencyHmac:digest('account-signup-idempotency-v1',idempotencyKey),
+    requestHmac:digest('account-signup-request-v1',requestFingerprint)};
+}
 module.exports={
+  deriveCanonicalSignupHmacs,
   assertDisposable,parseSecret,validateMessage,appScopeForClientId,
   computeMac,verifyMac,reserveCoordinatedDataset,
   consumeCoordinatedSignup

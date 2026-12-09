@@ -310,3 +310,79 @@ test('native continuation reauthenticates the original normalized account and ne
   mutate=false;withdraw=true;stages=[];
   await assert.rejects(resume({ctx,api,settlement}),denied);assert.equal(stages.length,0);
 });
+
+
+test('hosted identity continuation reuses auth signup sequence, exact WebID, AP and managed ATProto without account recreation or tokens',async()=>{
+  hosted();
+  process.env.APODS_ACCOUNT_REQUEST_FINGERPRINT_KEY=crypto.randomBytes(32).toString('base64url');
+  const api=require('../services/unified-account-api.service').methods;
+  const {fingerprint:fp}=require('../services/utils/atproto-account-coordinated-signup');
+  const {makeHostedIdentityContinuation}=await import('../candidates/atproto-signed-repo-proof/hosted-native-account-continuation.mjs');
+  const params={username,email:input().email,password:'synthetic-native-password',profile:{displayName:'Pending Owner',summary:'Original profile'},
+    appClientId,redirectUri:input().redirectUri,idempotencyKey:input().idempotencyKey};
+  const account=api.normalizeAccountCreateParams(params);
+  const requestFingerprint=fp({api,appClientId,redirectUri:params.redirectUri,accountParams:account,
+    protocols:api.requestedProtocolsFromAccountParams(account),env:process.env});
+  params.verification={method:'provider-signed',challengeToken:signedChallenge({...input(),requestFingerprint})};
+  const native={outcome:'native_account_reserved',reservationId:crypto.randomUUID(),accountUri:'urn:AuthAccount:'+crypto.randomUUID()};
+  const webId=origins.provider+'/'+username,did='did:plc:'+'a'.repeat(24);
+  let stages=[],events=[],auth=service(),badWebid=false,badActor=false,badRepo=false,withdraw=false,failAt;
+  const ctx={params,meta:{$headers:{authorization:'Bearer '+bearer,origin:input().origin},webId:'untrusted',dataset:'untrusted'},
+    broker:{async call(action,data,opts){
+      assert.equal(action,'provider-capabilities.authorizeDurableAccountProvisioning');
+      assert.equal(data.requestFingerprint,requestFingerprint);assert.deepEqual(opts.meta,{});assert.equal(opts.retries,0);
+      return auth.authorizeDurableAccountProvisioning(data);
+    }}};
+  const authService={settings:{atproto:{autoProvisionOnSignup:true,didMethod:'plc'}},
+    logger:{error(){}},pickWebIdData(data){return data;},
+    async _waitForKeyContainerWithTimeout(_ctx,id){stages.push('keys');assert.equal(id,webId);},
+    broker:{async call(action,data,opts){
+      stages.push(action);assert.equal(opts.retries,0);assert.equal(opts.meta.webId,undefined);assert.equal(opts.meta.dataset,undefined);
+      if(action===failAt)throw Error('unknown remote outcome');
+      if(action==='username-moderation.assertSafe')return true;
+      if(action==='webid.createWebId'){
+        assert.equal(data.nick,username);assert.equal(data.name,'Pending Owner');
+        assert.equal(data.password,undefined);assert.equal(data.signupReservationId,undefined);
+        if(withdraw)auth=service({accountProvisioningEnabled:false});
+        return badWebid?'https://wrong.invalid/owner':webId;
+      }
+      if(action==='activitypub-provisioning.provisionForAccount'){
+        assert.equal(data.canonicalAccountId,webId);assert.equal(data.profile.displayName,'Pending Owner');
+        return {actorId:badActor?'https://wrong.invalid/owner':webId,handle:username+'@example.test'};
+      }
+      if(action==='atproto-provisioning.provisionForAccount'){
+        assert.equal(data.activityPubActorId,webId);assert.equal(data.didMethod,'plc');assert.equal(data.requestedHandle,username);
+        return {did,handle:username+'.example.test',repoInitialized:!badRepo,atprotoPdsUrl:origins.provider};
+      }
+      if(action==='auth.awaitBootstrapComplete')return {webId,complete:true};
+      throw Error('unexpected mutation '+action);
+    },async emit(name,payload,opts){stages.push('emit');events.push({name,payload,opts});}}};
+  let claimed=false;
+  const writer={async claim({grant,native:value}){
+    stages.push('claim');assert.equal(grant.requestFingerprint,requestFingerprint);assert.deepEqual(value,native);
+    if(claimed)throw Error('one-time claim consumed');claimed=true;
+    return {accountData:{'@id':native.accountUri,username,email:params.email},expectedWebId:webId,
+      async current(){},
+      async attachWebId(data){stages.push('attach');assert.deepEqual(data,{accountUri:native.accountUri,webId});return {'@id':native.accountUri,username,email:params.email,webId};}};
+  }};
+  const run=makeHostedIdentityContinuation({writer,admit(){},authService});
+  const denied={code:'HOSTED_NATIVE_ACCOUNT_RECONCILIATION_REQUIRED'};
+  const result=await run({ctx,api,native});
+  assert.equal(result.outcome,'identity_provisioned_pending_consent');assert.equal(result.webId,webId);
+  assert.equal(result.activityPubActorId,webId);assert.equal(result.atprotoDid,did);assert.equal(result.atprotoRepoInitialized,true);
+  assert.equal(result.token,undefined);assert.equal(result.completed,undefined);
+  assert.deepEqual(stages,['username-moderation.assertSafe','claim','webid.createWebId','attach','emit','keys',
+    'activitypub-provisioning.provisionForAccount','atproto-provisioning.provisionForAccount','auth.awaitBootstrapComplete']);
+  assert.equal(events.length,1);assert.deepEqual(events[0].opts.meta,{webId:null,dataset:null});
+  assert.equal(JSON.stringify(events).includes(params.password),false);
+  assert.equal(JSON.stringify(events).includes(native.reservationId),false);
+  stages=[];await assert.rejects(run({ctx,api,native}),denied);assert.deepEqual(stages,['username-moderation.assertSafe','claim']);
+  const reset=()=>{claimed=false;stages=[];auth=service();badWebid=false;badActor=false;badRepo=false;withdraw=false;failAt=undefined;};
+  reset();badWebid=true;await assert.rejects(run({ctx,api,native}),denied);assert.equal(stages.includes('attach'),false);
+  reset();badActor=true;await assert.rejects(run({ctx,api,native}),denied);assert.equal(stages.includes('atproto-provisioning.provisionForAccount'),false);
+  reset();badRepo=true;await assert.rejects(run({ctx,api,native}),denied);assert.equal(stages.includes('auth.awaitBootstrapComplete'),false);
+  reset();withdraw=true;await assert.rejects(run({ctx,api,native}),denied);assert.equal(stages.includes('attach'),false);
+  reset();failAt='atproto-provisioning.provisionForAccount';await assert.rejects(run({ctx,api,native}),denied);
+  assert.equal(stages.filter(s=>s===failAt).length,1);
+  assert.equal(stages.some(s=>/cleanup|remove|generateServerSignedToken/.test(s)),false);
+});

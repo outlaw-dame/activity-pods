@@ -243,6 +243,7 @@ async function assertReservationSqlPrivileges(pool, kind) {
     kind === 'dataset-reconciler' ? 'paper_dataset_reconcile_reader' :
     kind === 'native-signup' ? 'paper_hosted_native_signup_writer' :
     kind === 'native-identity' ? 'paper_hosted_native_identity_writer' :
+    kind === 'identity-importer' ? 'paper_atproto_authority_importer' :
     kind === 'genesis-projector' ? 'paper_provider_genesis_projector' :
     kind === 'genesis-attestor' ? 'paper_provider_genesis_attestor' : 'paper_account_proof_issuer';
   const result = await pool.query(`
@@ -333,10 +334,15 @@ const GENESIS_READ_SQL=Object.freeze({
     'SELECT paper_account_reservation_proof.hosted_provider_genesis_current($1,$2,$3,$4,$5,$6,$7,$8,$9) AS ok'
 });
 const NATIVE_LOGINS=Object.freeze({
+  'identity-importer':'paper_atproto_authority_importer_login',
   'native-signup':'paper_hosted_native_signup_login','native-identity':'paper_hosted_native_identity_login',
   'genesis-projector':'paper_provider_genesis_projector_login','genesis-attestor':'paper_provider_genesis_attestor_login'
 });
 const NATIVE_SQL=Object.freeze({
+  'identity-importer':Object.freeze({
+    'hosted_import_managed_identity(text,text,text,uuid,text,text,text,text,text,text,bytea)':
+      'SELECT paper_account_reservation_proof.hosted_import_managed_identity($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) AS ok'
+  }),
   'genesis-projector':Object.freeze({...GENESIS_READ_SQL,
     'hosted_claim_provider_genesis(text,text,text,uuid,uuid,text,text)':
       'SELECT * FROM paper_account_reservation_proof.hosted_claim_provider_genesis($1,$2,$3,$4,$5,$6,$7)'

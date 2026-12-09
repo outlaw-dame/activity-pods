@@ -327,7 +327,9 @@ function unsafePrivileges() {
 const NATIVE_SQL=Object.freeze({
   'native-signup':Object.freeze({
     'hosted_create_native_account(text,text,bytea,bytea,uuid,bytea,bytea,text,text,text)':
-      'SELECT paper_account_reservation_proof.hosted_create_native_account($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) AS id'
+      'SELECT paper_account_reservation_proof.hosted_create_native_account($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) AS id',
+    'hosted_recover_native_account(text,text,bytea,bytea,uuid,bytea,bytea,text,text)':
+      'SELECT paper_account_reservation_proof.hosted_recover_native_account($1,$2,$3,$4,$5,$6,$7,$8,$9) AS id'
   }),
   'native-identity':Object.freeze({
     'hosted_claim_native_identity(text,text,bytea,bytea,uuid,uuid)':

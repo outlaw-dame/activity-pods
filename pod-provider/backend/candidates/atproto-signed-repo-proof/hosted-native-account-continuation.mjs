@@ -43,23 +43,34 @@ export function makeHostedNativeAccountWriter({query,admit,providerOrigin,appCli
   if(origin.protocol!=='https:'||origin.origin!==providerOrigin||app.protocol!=='https:'||
      app.href!==appClientId||app.username||app.password||app.hash)deny();
   const provider=providerOrigin+'/provider',appScope=coordinator.appScopeForClientId(appClientId);
-  return Object.freeze({async create({grant,settlement,username,email,hashedPassword}={}){
+  function boundArgs({grant,settlement,username,email}={}){
+    admit();
+    if(!match(username,USER)||typeof email!=='string'||email.length>254||
+       email!==email.trim()||!/^[^\s@]+@[^\s@]+\.[^\s@]+$/u.test(email)||
+       !exact(settlement,['reservationId','receiptSha256','qualificationSha256'])||
+       !match(settlement.reservationId,UUID)||!match(settlement.receiptSha256,HEX)||!match(settlement.qualificationSha256,HEX))deny();
+    const [key,fp]=validateGrant(grant,appClientId,username);
+    return [provider,appScope,scopeHash(provider,appScope,key),Buffer.from(fp,'hex'),settlement.reservationId,
+      Buffer.from(settlement.receiptSha256,'hex'),Buffer.from(settlement.qualificationSha256,'hex'),username,email];
+  }
+  function outcome(result,reservationId){
+    admit();
+    if(result.rowCount!==1||!match(result.rows[0]?.id,UUID))deny();
+    return Object.freeze({outcome:'native_account_reserved',accountUri:'urn:AuthAccount:'+result.rows[0].id,reservationId});
+  }
+  return Object.freeze({async create(input){
     try{
-      admit();
-      if(!match(username,USER)||typeof email!=='string'||email.length>254||
-         email!==email.trim()||!/^[^\s@]+@[^\s@]+\.[^\s@]+$/u.test(email)||
-         !match(hashedPassword,/^\$2[aby]\$(10|11|12|13|14)\$[./A-Za-z0-9]{53}$/u)||
-         !exact(settlement,['reservationId','receiptSha256','qualificationSha256'])||
-         !match(settlement.reservationId,UUID)||!match(settlement.receiptSha256,HEX)||!match(settlement.qualificationSha256,HEX))deny();
-      const [key,fp]=validateGrant(grant,appClientId,username);
+      const args=boundArgs(input);
+      if(!match(input.hashedPassword,/^\$2[aby]\$(10|11|12|13|14)\$[./A-Za-z0-9]{53}$/u))deny();
       const result=await query('SELECT paper_account_reservation_proof.hosted_create_native_account($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) AS id',
-        [provider,appScope,scopeHash(provider,appScope,key),Buffer.from(fp,'hex'),settlement.reservationId,
-          Buffer.from(settlement.receiptSha256,'hex'),Buffer.from(settlement.qualificationSha256,'hex'),
-          username,email,hashedPassword]);
-      admit();
-      if(result.rowCount!==1||!match(result.rows[0]?.id,UUID))deny();
-      return Object.freeze({outcome:'native_account_reserved',accountUri:'urn:AuthAccount:'+result.rows[0].id,
-        reservationId:settlement.reservationId});
+        [...args,input.hashedPassword]);
+      return outcome(result,args[4]);
+    }catch{deny();}
+  },async recover(input){
+    try{
+      const args=boundArgs(input);
+      const result=await query('SELECT paper_account_reservation_proof.hosted_recover_native_account($1,$2,$3,$4,$5,$6,$7,$8,$9) AS id',args);
+      return outcome(result,args[4]);
     }catch{deny();}
   }});
 }
@@ -67,8 +78,8 @@ export function makeHostedNativeAccountWriter({query,admit,providerOrigin,appCli
 // authenticates a freshly supplied challenge at each asynchronous boundary.
 // The settlement must come from the service's trusted reconciliation
 // lookup, NOT an HTTP request. This is not registered as a Moleculer action.
-export function makeHostedNativeAccountContinuation({writer,admit}={}){
-  if(typeof writer?.create!=='function'||typeof admit!=='function')deny();
+export function makeHostedNativeAccountContinuation({writer,admit,recoveryOnly=false}={}){
+  if(typeof writer?.[recoveryOnly?'recover':'create']!=='function'||typeof admit!=='function')deny();
   return async function continueSignup({ctx,api,settlement}={}){
     try{
       if(!mode.isHostedStaging())deny();
@@ -78,12 +89,17 @@ export function makeHostedNativeAccountContinuation({writer,admit}={}){
       const {username,email,password}=accountParams;
       const initial=validateGrant(await authorize(),appClientId,username);
       admit();
-      const hashedPassword=await hashNativeSignupPassword(password);
+      // Recovery is explicitly selected by the trusted provider, never a
+      // fallback after an uncertain create or a client-controlled flag.
+      // Original request HMAC already binds the password; no bcrypt readback.
+      const hashedPassword=recoveryOnly?undefined:await hashNativeSignupPassword(password);
       admit();
       const grant=await authorize();
       if(JSON.stringify(validateGrant(grant,appClientId,username))!==JSON.stringify(initial))deny();
       admit();
-      const result=await writer.create({grant,settlement:trustedSettlement,username,email,hashedPassword});
+      const result=recoveryOnly
+        ? await writer.recover({grant,settlement:trustedSettlement,username,email})
+        : await writer.create({grant,settlement:trustedSettlement,username,email,hashedPassword});
       admit();
       if(JSON.stringify(validateGrant(await authorize(),appClientId,username))!==JSON.stringify(initial))deny();
       admit();

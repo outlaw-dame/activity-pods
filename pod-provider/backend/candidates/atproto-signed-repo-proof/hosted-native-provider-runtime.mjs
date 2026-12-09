@@ -83,9 +83,10 @@ export async function openHostedNativeProviderRuntime({authService}={}){
   const writers=await openHostedNativeProviderWriters();
   try{
     const create=makeHostedNativeAccountContinuation({writer:writers.accountWriter,admit:writers.admit});
+    const recover=makeHostedNativeAccountContinuation({writer:writers.accountWriter,admit:writers.admit,recoveryOnly:true});
     const provision=makeHostedIdentityContinuation({writer:writers.identityWriter,admit:writers.admit,authService});
     let active=0;
-    return Object.freeze({async continueSignup({ctx,api,settlement}={}){
+    const run=async(prepare,{ctx,api,settlement}={})=>{
       if(active>=4)deny();
       active++;
       try{
@@ -93,11 +94,15 @@ export async function openHostedNativeProviderRuntime({authService}={}){
         // Both phases share the exact authenticated original snapshot, not
         // caller-mutated profile, cookie, headers or idempotency parameters.
         const snapshot={broker:ctx.broker,params:structuredClone(ctx.params),meta:{$headers:structuredClone(ctx.meta?.$headers||{})}};
-        const native=await create({ctx:snapshot,api,settlement:structuredClone(settlement)});
+        const native=await prepare({ctx:snapshot,api,settlement:structuredClone(settlement)});
         writers.admit();
         return await provision({ctx:snapshot,api,native});
       }catch{deny();}
       finally{active--;}
-    },close:writers.close});
+    };
+    // Separate provider-owned methods: never automatically retry create on
+    // ambiguous outcomes, and never choose recovery from HTTP parameters.
+    return Object.freeze({continueSignup:input=>run(create,input),
+      recoverSignup:input=>run(recover,input),close:writers.close});
   }catch{await writers.close();deny();}
 }

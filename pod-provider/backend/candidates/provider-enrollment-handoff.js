@@ -4,7 +4,7 @@ const { isHostedStaging } = require('../utils/paper-release-mode');
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
 
 function createProviderEnrollmentHandoff({
-  broker, handoffPool, lifecycle, issue, providerId, appClientId, returnUri, lookupPendingOwner
+  broker, handoffPool, lifecycle, issue, providerId, appClientId, returnUri, lookupPendingOwner, bindEnrollmentIdentity
 }) {
   const gate = () => {
     if (!isHostedStaging() && (process.env.NODE_ENV !== 'test' ||
@@ -14,7 +14,7 @@ function createProviderEnrollmentHandoff({
     }
   };
   gate();
-  if (isHostedStaging() && typeof lookupPendingOwner !== 'function') throw new Error('Hosted pending-owner lookup required');
+  if (isHostedStaging() && (typeof lookupPendingOwner !== 'function' || typeof bindEnrollmentIdentity !== 'function')) throw new Error('Hosted pending-owner lookup and binder required');
   return async ({ reservationId, appClientId: client, redirectUri, username, webId, setCookie }) => {
     gate();
     if (!UUID.test(reservationId || '') || client !== appClientId || redirectUri !== returnUri ||
@@ -23,7 +23,7 @@ function createProviderEnrollmentHandoff({
       throw new Error('Enrollment scope mismatch');
     }
     const options = { meta: {}, timeout: 5000, retries: 0 };
-    if (isHostedStaging() && typeof lookupPendingOwner !== 'function') throw new Error('Hosted pending-owner lookup required');
+    if (isHostedStaging() && (typeof lookupPendingOwner !== 'function' || typeof bindEnrollmentIdentity !== 'function')) throw new Error('Hosted pending-owner lookup and binder required');
     const [account, binding] = await Promise.all([
       lookupPendingOwner ? lookupPendingOwner({ reservationId, webId, username }) : broker.call('auth.account.findByWebId', { webId }, options),
       broker.call('identitybindings.getByCanonicalAccountId', { canonicalAccountId: webId }, options)
@@ -35,6 +35,16 @@ function createProviderEnrollmentHandoff({
         !binding.atSigningKeyRef || !binding.atRotationKeyRef ||
         !binding.repoRootCid || !binding.repoRev || binding.repoInitialized !== true) {
       throw new Error('Protected provider identity mismatch');
+    }
+    if (isHostedStaging()) {
+      // The function-only binder derives the exact canonical operation and
+      // rechecks native ownership, scope, repository and projection in one
+      // SQL transaction. No generic lifecycle DML or raw pool in this path.
+      const row = await bindEnrollmentIdentity({ reservationId, webId, username,
+        did: binding.atprotoDid, handle: binding.atprotoHandle, pds: binding.atprotoPdsUrl,
+        rootCid: binding.repoRootCid, rev: binding.repoRev });
+      gate();
+      return issue({ ...row, setCookie });
     }
     const result = await handoffPool.query({
       text: 'SELECT * FROM paper_account_reservation_proof.enrollment_handoff($1,$2,$3,$4,$5)',

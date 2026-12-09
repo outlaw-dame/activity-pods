@@ -135,6 +135,26 @@ export function makeHostedNativeIdentityWriter({query,admit,providerOrigin,appCl
         (pre&&row.reservation_id!==reservationId))deny();
       return Object.freeze({signupReservationId:row.reservation_id,webId,username});
     }catch{deny();}
+  },async bindEnrollmentIdentity(input={}){
+    try{
+      admit();
+      const {reservationId,webId,username,did,handle,pds,rootCid,rev}=input;
+      if(!exact(input,['reservationId','webId','username','did','handle','pds','rootCid','rev'])||
+        !match(reservationId,UUID)||!match(username,USER)||webId!==providerOrigin+'/'+username||
+        !match(did,/^did:plc:[a-z2-7]{24}$/u)||typeof handle!=='string'||handle.length>253||
+        !/^[a-z0-9.-]+\.[a-z0-9]+$/u.test(handle)||
+        ![providerOrigin,providerOrigin+'/'].includes(pds)||!match(rootCid,/^bafy[a-z2-7]{1,124}$/u)||
+        !match(rev,/^[234567abcdefghij][234567abcdefghijklmnopqrstuvwxyz]{12}$/u))deny();
+      const result=await query('SELECT * FROM paper_account_reservation_proof.hosted_bind_enrollment_identity($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)',
+        [provider,appScope,appClientId,reservationId,webId,username,did,handle,pds,rootCid,rev]);
+      admit();
+      const row=result.rows[0];
+      if(result.rowCount!==1||!match(row?.account_id,UUID)||!match(row.operation_id,UUID)||
+        !Buffer.isBuffer(row.idempotency_hmac)||row.idempotency_hmac.length!==32||
+        !Buffer.isBuffer(row.request_hmac)||row.request_hmac.length!==32)deny();
+      return Object.freeze({operationId:row.operation_id,idempotencyHmac:Buffer.from(row.idempotency_hmac),
+        requestHmac:Buffer.from(row.request_hmac)});
+    }catch{deny();}
   },async claim({grant,native}={}){
     try{
       admit();

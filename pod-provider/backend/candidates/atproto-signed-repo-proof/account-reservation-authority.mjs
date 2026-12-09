@@ -339,7 +339,9 @@ const NATIVE_SQL=Object.freeze({
     'hosted_attach_native_webid(text,text,bytea,bytea,uuid,uuid,text)':
       'SELECT paper_account_reservation_proof.hosted_attach_native_webid($1,$2,$3,$4,$5,$6,$7) AS ok',
     'hosted_pending_native_owner(text,text,text,uuid,uuid,bytea,text,text,text)':
-      'SELECT * FROM paper_account_reservation_proof.hosted_pending_native_owner($1,$2,$3,$4,$5,$6,$7,$8,$9)'
+      'SELECT * FROM paper_account_reservation_proof.hosted_pending_native_owner($1,$2,$3,$4,$5,$6,$7,$8,$9)',
+    'hosted_bind_enrollment_identity(text,text,text,uuid,text,text,text,text,text,text,text)':
+      'SELECT * FROM paper_account_reservation_proof.hosted_bind_enrollment_identity($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)'
   })
 });
 async function assertHostedConnection(client, config, kind) {
@@ -425,7 +427,7 @@ async function assertHostedConnection(client, config, kind) {
   if((coordinator&&config.credentials.canonicalSignup)||Object.hasOwn(NATIVE_SQL,kind)){
     const retired=await client.query(`SELECT count(*)::int AS members FROM pg_catalog.pg_auth_members m
       JOIN pg_catalog.pg_roles r ON r.oid=m.roleid WHERE r.rolname IN
-      ('paper_account_signup_reserver','paper_account_bridge_binder') OR ($1::boolean AND r.rolname='paper_private_auth_runtime')`,[Object.hasOwn(NATIVE_SQL,kind)]);
+      ('paper_account_signup_reserver','paper_account_bridge_binder') OR ($1::boolean AND r.rolname IN ('paper_private_auth_runtime','paper_enrollment_handoff','paper_enrollment_identity_binder'))`,[Object.hasOwn(NATIVE_SQL,kind)]);
     if(retired.rowCount!==1||retired.rows[0].members!==0)unsafePrivileges();
   }
 }

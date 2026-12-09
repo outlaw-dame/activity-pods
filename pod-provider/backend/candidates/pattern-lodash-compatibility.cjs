@@ -5,7 +5,21 @@ const path = require('node:path');
 const os = require('node:os');
 const { createRequire } = require('node:module');
 
-const reqFrom = (req, name) => createRequire(req.resolve(name + '/package.json'));
+const reqFrom = (req, name) => {
+  // Some packages expose their entry point but not their package.json.
+  try { return createRequire(req.resolve(name + '/package.json')); }
+  catch (error) { if (error.code !== 'ERR_PACKAGE_PATH_NOT_EXPORTED') throw error; }
+  let dir = path.dirname(req.resolve(name));
+  for (let depth = 0; depth < 12; depth++) {
+    const manifest = path.join(dir, 'package.json');
+    if (fs.existsSync(manifest) && JSON.parse(fs.readFileSync(manifest,'utf8')).name === name)
+      return createRequire(manifest);
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  throw Error('Cannot resolve exact package manifest: ' + name);
+};
 const rootRequire = require;
 const expected = [
   ['email-templates', 'glob', '3.1.5', '1.1.21'],

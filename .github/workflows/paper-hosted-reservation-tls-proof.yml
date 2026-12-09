@@ -60,6 +60,8 @@ on:
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/pg-hosted-dataset-settlement.sql'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-native-account-continuation.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-native-account-continuation-proof.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/reference-plc-signing-fixture.mjs'
+      - '.github/actions/setup-local-plc-reference/**'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-protected-rdf-proof.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-protected-rdf-runtime.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/protected-rdf-attestor.mjs'
@@ -127,6 +129,17 @@ jobs:
           --health-interval 3s
           --health-timeout 3s
           --health-retries 30
+      plc-postgres:
+        image: postgres:18@sha256:2ea8630df176ad090ec92136dee850397c5af8781e4bcf2e4162593691c61bbc
+        env:
+          POSTGRES_USER: paper_local_plc
+          POSTGRES_PASSWORD: disposable_ci_only
+          POSTGRES_DB: paper_local_plc
+        ports:
+          - 5549:5432
+        options: >-
+          --health-cmd "pg_isready -U paper_local_plc -d paper_local_plc"
+          --health-interval 5s --health-timeout 5s --health-retries 20
     steps:
       - uses: actions/checkout@v4
         with:
@@ -219,18 +232,23 @@ jobs:
           java-version: '17'
       - name: Build the exact isolated native Jena gate candidate
         run: bash pod-provider/docker/fuseki/build-hosted-native-gate.sh all
+      - uses: ./.github/actions/setup-local-plc-reference
       - name: Real PG18 scoped coordinator and issuer, TLS and denial tests
         env:
           NODE_ENV: test
           PAPER_HOSTED_RESERVATION_TLS_FIXTURE: confirmed
           PAPER_HOSTED_FUSEKI_FIXTURE: confirmed
           PAPER_HOSTED_NATIVE_SQL_FIXTURE: confirmed
+          PAPER_LOCAL_PLC_DISPOSABLE: confirmed
+          ATPROTO_REPO_PROOF_DISPOSABLE: confirmed
+          PAPER_LOCAL_PLC_REFERENCE: ${{ github.workspace }}/.local-plc-reference
+          PAPER_LOCAL_PLC_CONFIG: ${{ runner.temp }}/local-plc.json
           PAPER_HOSTED_FUSEKI_SECRET_FILE: ${{ runner.temp }}/paper-hosted-fuseki-secrets.json
           PAPER_HOSTED_TLS_CA_FILE: ${{ runner.temp }}/paper-hosted-tls/ca.pem
         run: node pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-reservation-tls-live.mjs
       - name: Remove ephemeral test certificates
         if: always()
-        run: rm -rf "$RUNNER_TEMP/paper-hosted-tls"
+        run: rm -rf "$RUNNER_TEMP/paper-hosted-tls" "$RUNNER_TEMP/local-plc.json"
       - name: Destroy disposable persistent Jena and secrets
         if: always()
         run: |

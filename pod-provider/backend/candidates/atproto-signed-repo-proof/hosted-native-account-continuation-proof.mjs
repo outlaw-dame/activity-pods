@@ -47,6 +47,9 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   const identityOne=runtime.identityWriter,identityTwo=replica.identityWriter;
   // A role that acquires any ambient data privilege is refused before
   // dispatch. Restoring exact privilege allows fresh admission, not replay.
+  await root.query('ALTER TABLE paper_private_auth.accounts DISABLE TRIGGER paper_native_epoch_guard');
+  try{await assert.rejects(openHostedNativeProviderWriters());}
+  finally{await root.query('ALTER TABLE paper_private_auth.accounts ENABLE TRIGGER paper_native_epoch_guard');}
   const config=loadHostedNativeProviderConfig();
   assert.equal(config.appClientId,grant.appClientId);
   await replaceConfig(value=>({...value,identityPostgresDsn:value.signupPostgresDsn}));
@@ -71,6 +74,9 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   const count=async()=>(await root.query("SELECT count(*)::int AS n FROM paper_private_auth.accounts WHERE data->>'signupReservationId'=$1",[settlement.reservationId])).rows[0].n;
   assert.equal(await count(),0);await assert.rejects(one.create(args),denied);await add();
   await assert.rejects(one.recover(args),denied);
+  await root.query('ALTER TABLE paper_private_auth.accounts DISABLE TRIGGER paper_native_epoch_guard');
+  try{await assert.rejects(one.create(args),denied);assert.equal(await count(),0);}
+  finally{await root.query('ALTER TABLE paper_private_auth.accounts ENABLE TRIGGER paper_native_epoch_guard');}
   // Test live privilege drift on a previously admitted pool, not merely
   // startup refusal. It must not write a credential row.
   await root.query('GRANT USAGE ON SCHEMA paper_private_auth TO '+login);

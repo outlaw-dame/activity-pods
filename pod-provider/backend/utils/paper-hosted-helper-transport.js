@@ -91,15 +91,15 @@ function loadHostedHelperTransport(config, env = process.env) {
 // The signed V3 storage origin and trust anchor are separate from the
 // coordinator/issuer peer credentials. No HTTP fallback, ambient trust,
 // alternate CA bundle or caller-supplied origin is admitted here.
-function loadHostedFusekiTransport(config, env = process.env) {
+function loadPinnedPrivateStorageTransport(config, env, filenameKey) {
   try {
     config.assertCurrent();
     const { role, fuseki, fusekiTls } = config.authorization;
-    if (role !== 'dataset-admin' || !fusekiTls) refuse();
+    if (!['dataset-admin','projector','attestor'].includes(role) || !fusekiTls) refuse();
     const url = new URL(fuseki);
     if (url.protocol !== 'https:' || url.origin !== fuseki || !url.port ||
         !/^[a-z0-9-]{1,63}\.railway\.internal$/.test(url.hostname)) refuse();
-    const filename = env.PAPER_HELPER_TRANSPORT_FILE;
+    const filename = env[filenameKey];
     const raw = readOwnerOnlyFile(filename);
     const ca = pinnedPostgresTls(raw, fusekiTls.caSha256).ca;
     const caCert = new crypto.X509Certificate(ca);
@@ -107,7 +107,7 @@ function loadHostedFusekiTransport(config, env = process.env) {
     const assertCurrent = () => {
       try {
         config.assertCurrent();
-        if (env.PAPER_HELPER_TRANSPORT_FILE !== filename ||
+        if (env[filenameKey] !== filename ||
             hash(readOwnerOnlyFile(filename)) !== snapshot || !currentCertificate(caCert)) refuse();
       } catch { refuse(); }
     };
@@ -139,4 +139,13 @@ function loadHostedFusekiTransport(config, env = process.env) {
   } catch { refuse(); }
 }
 
-module.exports = { loadHostedHelperTransport, loadHostedFusekiTransport, validateMutualTls };
+function loadHostedFusekiTransport(config, env = process.env) {
+  if(config?.authorization?.role!=='dataset-admin')refuse();
+  return loadPinnedPrivateStorageTransport(config,env,'PAPER_HELPER_TRANSPORT_FILE');
+}
+function loadHostedProtectedRdfTransport(config, env = process.env) {
+  if(!['projector','attestor'].includes(config?.authorization?.role))refuse();
+  return loadPinnedPrivateStorageTransport(config,env,'PAPER_PROTECTED_RDF_CA_FILE');
+}
+
+module.exports = { loadHostedHelperTransport, loadHostedFusekiTransport, loadHostedProtectedRdfTransport, validateMutualTls };

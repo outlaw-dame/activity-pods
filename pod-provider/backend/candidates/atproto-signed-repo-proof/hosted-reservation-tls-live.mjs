@@ -901,7 +901,7 @@ try {
       }finally{for(const key of Object.keys(process.env))delete process.env[key];Object.assign(process.env,previous);}
     };
     await proveHostedNativeAccount({root,restricted,provider:PROVIDER,app:APP,grant:canonicalGrant,settlement,withProviderConfig,
-      proveProtectedRdf:scope=>proveHostedProtectedRdf({scope,root,directory,operator,savedEnv})});
+      proveProtectedRdf:(scope,authority)=>proveHostedProtectedRdf({scope,authority,directory,operator,savedEnv})});
   }
   console.log('HOSTED_RESERVATION_TLS_PROOF ' + JSON.stringify({
     realPg18: true, verifiedTls: true, wrongHostnameDenied: true,

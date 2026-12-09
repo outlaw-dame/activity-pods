@@ -103,6 +103,7 @@ export async function openHostedNativeProviderRuntime({authService}={}){
     // Separate provider-owned methods: never automatically retry create on
     // ambiguous outcomes, and never choose recovery from HTTP parameters.
     return Object.freeze({continueSignup:input=>run(create,input),
-      recoverSignup:input=>run(recover,input),lookupPendingOwner:writers.identityWriter.lookupPendingOwner,close:writers.close});
+      recoverSignup:input=>run(recover,input),lookupPendingOwner:writers.identityWriter.lookupPendingOwner,
+      bindEnrollmentIdentity:writers.identityWriter.bindEnrollmentIdentity,close:writers.close});
   }catch{await writers.close();deny();}
 }

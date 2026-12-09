@@ -1,6 +1,6 @@
 /** Disposable same-reservation protected Jena proof. Real signed genesis,
  * private TLS, separate role credentials, typed RDF and restart. The PG
- * lease/ACK and DID registration still use explicit fixture authority.
+ * lease/ACK use actual scoped SQL; native SAI evidence and DID are fixtures.
  */
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
@@ -17,9 +17,10 @@ import {isPrivateAddress} from './hosted-private-resolver.mjs';
 const domain='paper-protected-rdf.railway.internal',port=3444;
 const hash=v=>crypto.createHash('sha256').update(v).digest('hex');
 const pin=v=>hash(new crypto.X509Certificate(v).raw);
-export async function proveHostedProtectedRdf({directory,operator,savedEnv,scope,root}){
+export async function proveHostedProtectedRdf({directory,operator,savedEnv,scope,authority}){
   assert.equal(savedEnv.PAPER_HOSTED_NATIVE_SQL_FIXTURE,'confirmed');
   assert.equal(savedEnv.NODE_ENV,'test');
+  assert.equal(typeof authority?.projectorCurrent,'function');assert.equal(typeof authority?.attestorCurrent,'function');assert.equal(typeof authority?.ack,'function');
   assert(directory.startsWith(savedEnv.RUNNER_TEMP+'/'));
   const dir=await fs.mkdtemp(path.join(directory,'protected-rdf-')),file=n=>path.join(dir,n);
   const name='paper-protected-'+crypto.randomBytes(8).toString('hex'),volume=name;
@@ -92,28 +93,22 @@ export async function proveHostedProtectedRdf({directory,operator,savedEnv,scope
       roleEnv[role]={...process.env,PAPER_PROTECTED_RDF_AUTHORIZATION_FILE:authorizationFile,
         PAPER_PROTECTED_RDF_CREDENTIAL_FILE:credentialFile,PAPER_PROTECTED_RDF_CA_FILE:file('ca.pem')};
     }
-    // The scope predicate checks the actual pending signed genesis. In this
-    // test the root fixture still controls the lease, not a hosted role.
+    // Both principals recheck the actual restricted PG lease and current
+    // independently attested consent before and after every network call.
     let allowed=true;
-    const current=async p=>{
-      if(!allowed||p.accountId!==scope.accountId||p.did!==scope.did||p.commitCid!==scope.commitCid||
-        p.rootCid!==scope.rootCid||p.rev!==scope.rev)return false;
-      const r=await root.query('SELECT 1 FROM paper_atproto_repo_proof.rdf_projection_jobs WHERE account_id=$1 AND did=$2 AND head_cid=$3 AND root_cid=$4 AND rev=$5 AND generation=1 AND state=\'pending\'',
-        [p.accountId,p.did,p.commitCid,p.rootCid,p.rev]);
-      return r.rowCount===1;
-    };
-    const open=role=>openHostedProtectedRdf({role,assertScopeCurrent:current,env:roleEnv[role]});
+    const current=role=>async p=>allowed&&await authority[role+'Current'](p)===true;
+    const open=role=>openHostedProtectedRdf({role,assertScopeCurrent:current(role),env:roleEnv[role]});
     const writer=open('projector'),reader=open('attestor');resources.push(writer,reader);
-    assert.throws(()=>openHostedProtectedRdf({role:'projector',assertScopeCurrent:current,env:roleEnv.attestor}));
+    assert.throws(()=>openHostedProtectedRdf({role:'projector',assertScopeCurrent:current('projector'),env:roleEnv.attestor}));
     assert.equal(reader.projectGenesis,undefined);
-    const p={...scope,leaseEpoch:'2'};
+    const p={...scope};
     await assert.rejects(reader.verifyGenesis(p));
     assert.equal((await writer.projectGenesis(p)).outcome,'projection_dispatched');
     const receipt=await reader.verifyGenesis(p);assert.match(receipt.rdfSha256,/^[a-f0-9]{64}$/u);
-    // A stale writer receives a transport ACK but cannot change the
-    // monotone projection; typed independent readback rejects its epoch.
-    await writer.projectGenesis({...p,leaseEpoch:'1'});
-    await assert.rejects(reader.verifyGenesis({...p,leaseEpoch:'1'}));
+    // Wrong/stale epochs cannot reach Jena through the real SQL lease.
+    const stale={...p,leaseEpoch:String(BigInt(p.leaseEpoch)+1n)};
+    await assert.rejects(writer.projectGenesis(stale));
+    await assert.rejects(reader.verifyGenesis(stale));
     assert.deepEqual(await reader.verifyGenesis(p),receipt);
     const ask='ASK { ?s ?p ?o }',update='DELETE WHERE { ?s ?p ?o }';
     const denied=status=>assert([401,403,404,405].includes(status),'Unexpected protected storage access: '+status);
@@ -133,12 +128,14 @@ export async function proveHostedProtectedRdf({directory,operator,savedEnv,scope
     assert.deepEqual(await reader.verifyGenesis(p),receipt);
     remove();start();await ready();
     assert.deepEqual(await reader.verifyGenesis(p),receipt);
+    assert.equal(await authority.ack(await reader.verifyGenesis(p)),true);
+    await assert.rejects(writer.projectGenesis(p));await assert.rejects(reader.verifyGenesis(p));
     remove();start({PAPER_FUSEKI_GENERATION_ID:crypto.randomUUID()});assert.equal(docker('wait',name),'64');
     remove();
     docker('run','--rm','--network','none','--mount','type=volume,src='+volume+',dst=/fuseki,volume-nocopy',
       '--entrypoint','/bin/sh','paper-fuseki-hosted:ci','-ec','printf "# altered\\n" >> /fuseki/config.ttl');
     start();assert.equal(docker('wait',name),'64');remove();
-    console.log('HOSTED_PROTECTED_RDF_RUNTIME realJena=true pinnedTls=true actualSignedGenesis=true separateReaderWriter=true ordinaryAndAdminDenied=true staleFenceDenied=true persistentRestart=true authorizationWithdrawalDenied=true generationMismatchDenied=true fixtureLeaseAndAck=true productionReleased=false');
+    console.log('HOSTED_PROTECTED_RDF_RUNTIME realJena=true pinnedTls=true actualSignedGenesis=true separateReaderWriter=true ordinaryAndAdminDenied=true staleFenceDenied=true persistentRestart=true authorizationWithdrawalDenied=true generationMismatchDenied=true restrictedLeaseAndAck=true syntheticNativeSaiAndDid=true productionReleased=false');
     return {receipt,leaseEpoch:p.leaseEpoch};
   }finally{
     for(const resource of resources)await resource.close();

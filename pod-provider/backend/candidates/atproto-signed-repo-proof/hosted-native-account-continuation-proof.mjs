@@ -29,6 +29,7 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   const first=restricted(login,secret);
   const origin=provider.slice(0,-'/provider'.length);
   await root.query(await fs.readFile(new URL('./pg-hosted-native-identity.sql',import.meta.url),'utf8'));
+  await root.query(await fs.readFile(new URL('./pg-hosted-native-account-recovery.sql',import.meta.url),'utf8'));
   const identityLogin='paper_hosted_native_identity_login',identityPassword=crypto.randomBytes(32).toString('base64url');
   await root.query('CREATE ROLE '+identityLogin+" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '"+identityPassword+"'");
   await root.query('GRANT paper_hosted_native_identity_writer TO '+identityLogin+' WITH INHERIT TRUE,SET FALSE,ADMIN FALSE');
@@ -65,6 +66,7 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   const denied={code:'HOSTED_NATIVE_ACCOUNT_RECONCILIATION_REQUIRED'};
   const count=async()=>(await root.query("SELECT count(*)::int AS n FROM paper_private_auth.accounts WHERE data->>'signupReservationId'=$1",[settlement.reservationId])).rows[0].n;
   assert.equal(await count(),0);await assert.rejects(one.create(args),denied);await add();
+  await assert.rejects(one.recover(args),denied);
   // Test live privilege drift on a previously admitted pool, not merely
   // startup refusal. It must not write a credential row.
   await root.query('GRANT USAGE ON SCHEMA paper_private_auth TO '+login);
@@ -132,7 +134,21 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   // identity handoff. The WebID value below is a SQL contract fixture,
   // NOT a claim that the native LDP/ActivityPub/PLC services were called.
 
-  const input={grant,native:outcome};
+  // Simulate the lost credential-create ACK: a new admitted replica can
+  // recover exactly the persisted ID without writing or returning a hash.
+  const recovered=await two.recover(args);
+  assert.deepEqual(recovered,outcome);
+  for(const delta of [{grant:{...grant,requestFingerprint:crypto.randomBytes(32).toString('hex')}},
+    {grant:{...grant,idempotencyKey:crypto.randomUUID()}},{grant:{...grant,verifiedUser:false}},
+    {settlement:{...settlement,receiptSha256:crypto.randomBytes(32).toString('hex')}},
+    {settlement:{...settlement,qualificationSha256:crypto.randomBytes(32).toString('hex')}},
+    {settlement:{...settlement,reservationId:crypto.randomUUID()}},{email:'other@example.test'}])
+    await assert.rejects(two.recover({...args,...delta}),denied);
+  await revoke();await assert.rejects(two.recover(args),denied);await add();
+  const recoveredRow=await root.query('SELECT data FROM paper_private_auth.accounts WHERE id=$1',[row.id]);
+  assert.deepEqual(recoveredRow.rows[0].data,row.data);
+  assert.equal(await count(),1);
+  const input={grant,native:recovered};
   const identityScope=()=>root.query('INSERT INTO '+schema+'.hosted_reservation_scopes VALUES($1,$2,$3,20)',[identityLogin,provider,app]);
   const withdrawIdentity=()=>root.query('DELETE FROM '+schema+'.hosted_reservation_scopes WHERE login_name=$1',[identityLogin]);
   await assert.rejects(identityOne.claim(input),denied);await identityScope();
@@ -159,6 +175,7 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   assert.deepEqual(scoped.accountData,{'@id':outcome.accountUri,username:grant.username,email:args.email});
   assert.equal(scoped.expectedWebId,origin+'/'+grant.username);
   await assert.rejects(identityTwo.claim(input),denied);
+  await assert.rejects(one.recover(args),denied);
   await scoped.current();
   await withdrawIdentity();await assert.rejects(scoped.current());await identityScope();
   await assert.rejects(scoped.attachWebId({accountUri:outcome.accountUri,webId:'https://other.invalid/'+grant.username}),denied);
@@ -184,6 +201,8 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   assert.equal(boundRow.journal_state,'reconciliation_required');
   await assert.rejects(root.query("UPDATE paper_private_auth.accounts SET data=data-'webId' WHERE id=$1",[row.id]),{code:'42501'});
   await withdrawIdentity();await assert.rejects(scoped.current());
+  await assert.rejects(two.recover(args),denied);
+  console.log('HOSTED_NATIVE_ACCOUNT_RECOVERY realPg18=true verifiedTls=true exactCommittedRow=true wrongRequestDenied=true noHashReadback=true noRecreation=true consumedIdentityFenceDenied=true productionReleased=false');
   console.log('HOSTED_NATIVE_IDENTITY_ADMISSION realPg18=true verifiedTls=true sameNativeAccount=true oneIdentityDispatch=true exactWebIdBinding=true wrongOwnerDenied=true replayDenied=true scopeWithdrawalDenied=true syntheticWebIdAttachment=true noIdentityActivation=true productionReleased=false');
   await replaceConfig(value=>({...value,appClientId:value.appClientId+'/other'}));
   assert.throws(()=>runtime.admit());await restoreConfig();

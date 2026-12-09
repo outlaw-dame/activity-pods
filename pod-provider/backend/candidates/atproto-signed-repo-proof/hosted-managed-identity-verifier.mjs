@@ -108,14 +108,20 @@ export function makeHostedManagedIdentityVerifier({query,admit,readPlc,providerO
   }
   return Object.freeze({verifyAndImport});
 }
+// Shared fixed PLC endpoint/handle configuration; all roles use the same
+// deployment scope and reject mutable or caller-selected destinations.
+export function loadHostedManagedGenesisRoleConfig(filenameKey,roles){
+  return loadHostedProviderRoleConfig({filenameKey,roles,
+    extraKeys:['handleDomain','plcApprovedAddresses'],validateExtra(data){
+      if(!match(data.handleDomain,HOST)||data.handleDomain.length>210||data.handleDomain!==process.env.APODS_ATPROTO_HANDLE_DOMAIN||
+         !Array.isArray(data.plcApprovedAddresses)||data.plcApprovedAddresses.length<1||data.plcApprovedAddresses.length>16)deny();
+      return {handleDomain:data.handleDomain,plcApprovedAddresses:Object.freeze([...data.plcApprovedAddresses])};
+    }});
+}
 export function loadHostedManagedIdentityVerifierConfig(){
-  return loadHostedProviderRoleConfig({filenameKey:'PAPER_MANAGED_IDENTITY_VERIFIER_CONFIG_FILE',roles:{
+  return loadHostedManagedGenesisRoleConfig('PAPER_MANAGED_IDENTITY_VERIFIER_CONFIG_FILE',{
     'identity-importer':{login:'paper_atproto_authority_importer_login',field:'postgresDsn'}
-  },extraKeys:['handleDomain','plcApprovedAddresses'],validateExtra(data){
-    if(!match(data.handleDomain,HOST)||data.handleDomain.length>210||data.handleDomain!==process.env.APODS_ATPROTO_HANDLE_DOMAIN||
-       !Array.isArray(data.plcApprovedAddresses)||data.plcApprovedAddresses.length<1||data.plcApprovedAddresses.length>16)deny();
-    return {handleDomain:data.handleDomain,plcApprovedAddresses:Object.freeze([...data.plcApprovedAddresses])};
-  }});
+  });
 }
 export async function openHostedManagedIdentityVerifier(){
   const base=loadHostedManagedIdentityVerifierConfig();

@@ -14,6 +14,7 @@ import {setTimeout as sleep} from 'node:timers/promises';
 import {openHostedDatasetProvisioner,openHostedDatasetClaimAuthority} from './account-reservation-authority.mjs';
 import {makeHostedDatasetProvisioner,makeHostedFusekiRequest,isPrivateFusekiAddress} from './hosted-fuseki-provisioning.mjs';
 import {verifyScopedDatasetClaimMaterial} from './dataset-claim-codec.mjs';
+import {verifyNativeLocalEvent} from './dataset-native-local-event.mjs';
 import helperConfig from '../../utils/paper-hosted-helper-config.js';
 import transportLoader from '../../utils/paper-hosted-helper-transport.js';
 
@@ -165,10 +166,21 @@ export async function proveHostedNativeSql({savedEnv,directory,operator,configFo
     assert.equal(posts,1);
     assert.equal(docker('exec',name,'ls','-1','/fuseki/native-intent'),journalBefore);
     await reopened.close();
+    // Capture the original exact local records after restart. This verifies
+    // a native event/seal, not an independently administered storage commit.
+    const id=material.proof.reservationId;
+    const readRecord=prefix=>Buffer.from(docker('exec',name,'base64','/fuseki/native-intent/'+prefix+'-'+id),'base64');
+    const expected={providerOrigin:origin,storageServiceId:service,storageGenerationId:generation,
+      assemblerSha256:hash(template.replaceAll('{dataset}',dataset))};
+    const localEvidence=verifyNativeLocalEvent({event:readRecord('event'),seal:readRecord('sealed'),
+      registration:readRecord('registered'),ticket,issuerPublicKey:publicKey,expected});
+    assert.equal(localEvidence.storageCommitIndependentlyObserved,false);
+    assert.equal(localEvidence.canonicalCompletionAuthorized,false);
     console.log('HOSTED_NATIVE_SQL_DISPATCH '+JSON.stringify({realPg18:true,realJena:true,signedV5:true,
       pinnedPrivateTls:true,exactNativeScope:true,onePostAcrossPools:true,coordinatorAckLost:true,
       actualNativeIntentBound:true,persistentRestart:true,authorizationWithdrawalDenied:true,pendingLedger:true,
       independentCreationProvenance:false,productionReleased:false}));
+    return Object.freeze({localEvidence,expected:Object.freeze(expected)});
   } finally {
     await Promise.allSettled(resources.map(r=>r.close()));
     remove();try{docker('volume','rm',volume);}catch{/* disposable cleanup */}

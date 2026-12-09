@@ -6,10 +6,11 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import {createRequire} from 'node:module';
-import {makeHostedNativeAccountWriter,hashNativeSignupPassword,makeHostedNativeIdentityWriter} from './hosted-native-account-continuation.mjs';
+import {hashNativeSignupPassword} from './hosted-native-account-continuation.mjs';
+import {openHostedNativeProviderWriters,loadHostedNativeProviderConfig} from './hosted-native-provider-runtime.mjs';
 const require=createRequire(import.meta.url);
 const schema='paper_account_reservation_proof';
-export async function proveHostedNativeAccount({root,restricted,provider,app,grant,settlement}){
+export async function proveHostedNativeAccount({root,restricted,provider,app,grant,settlement,withProviderConfig}){
   await root.query(await fs.readFile(new URL('../../sql/paper-local-native-auth.sql',import.meta.url),'utf8'));
   const sql=await fs.readFile(new URL('./pg-hosted-native-signup.sql',import.meta.url),'utf8');
   // A preexisting fixture login must not inherit the hosted authority.
@@ -22,14 +23,37 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   }finally{try{await migration.query('ROLLBACK');}finally{migration.release();}}
   await root.query('REVOKE paper_private_auth_runtime FROM '+legacy);
   await root.query(sql);
-  const login='paper_hosted_native_signup_fixture_login',secret=crypto.randomBytes(32).toString('base64url');
+  const login='paper_hosted_native_signup_login',secret=crypto.randomBytes(32).toString('base64url');
   await root.query('CREATE ROLE '+login+" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '"+secret+"'");
   await root.query('GRANT paper_hosted_native_signup_writer TO '+login+' WITH INHERIT TRUE,SET FALSE,ADMIN FALSE');
-  const first=restricted(login,secret),second=restricted(login,secret);
+  const first=restricted(login,secret);
   const origin=provider.slice(0,-'/provider'.length);
-  const make=pool=>makeHostedNativeAccountWriter({query:(sql,params)=>pool.query(sql,params),admit(){},
-    providerOrigin:origin,appClientId:grant.appClientId});
-  const one=make(first),two=make(second);
+  await root.query(await fs.readFile(new URL('./pg-hosted-native-identity.sql',import.meta.url),'utf8'));
+  const identityLogin='paper_hosted_native_identity_login',identityPassword=crypto.randomBytes(32).toString('base64url');
+  await root.query('CREATE ROLE '+identityLogin+" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '"+identityPassword+"'");
+  await root.query('GRANT paper_hosted_native_identity_writer TO '+identityLogin+' WITH INHERIT TRUE,SET FALSE,ADMIN FALSE');
+  const identityFirst=restricted(identityLogin,identityPassword);
+  await withProviderConfig({signupPassword:secret,identityPassword},async({replaceConfig,restoreConfig})=>{
+  const runtime=await openHostedNativeProviderWriters();
+  let replica;
+  try{
+  replica=await openHostedNativeProviderWriters();
+  const one=runtime.accountWriter,two=replica.accountWriter;
+  const identityOne=runtime.identityWriter,identityTwo=replica.identityWriter;
+  // A role that acquires any ambient data privilege is refused before
+  // dispatch. Restoring exact privilege allows fresh admission, not replay.
+  const config=loadHostedNativeProviderConfig();
+  assert.equal(config.appClientId,grant.appClientId);
+  await replaceConfig(value=>({...value,identityPostgresDsn:value.signupPostgresDsn}));
+  await assert.rejects(openHostedNativeProviderWriters());assert.throws(()=>runtime.admit());await restoreConfig();
+  await replaceConfig(value=>({...value,signupPostgresDsn:value.signupPostgresDsn+'?sslmode=disable'}));
+  await assert.rejects(openHostedNativeProviderWriters());await restoreConfig();
+  await root.query('GRANT USAGE ON SCHEMA paper_private_auth TO '+login);
+  await root.query('GRANT SELECT(id) ON paper_private_auth.accounts TO '+login);
+  try{await assert.rejects(openHostedNativeProviderWriters());}
+  finally{await root.query('REVOKE SELECT(id) ON paper_private_auth.accounts FROM '+login);
+    await root.query('REVOKE USAGE ON SCHEMA paper_private_auth FROM '+login);}
+
   const plain=crypto.randomBytes(32).toString('base64url');
   const hashedPassword=await hashNativeSignupPassword(plain);
   const bcrypt=createRequire(require.resolve('@semapps/auth'))('bcrypt');
@@ -41,6 +65,14 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   const denied={code:'HOSTED_NATIVE_ACCOUNT_RECONCILIATION_REQUIRED'};
   const count=async()=>(await root.query("SELECT count(*)::int AS n FROM paper_private_auth.accounts WHERE data->>'signupReservationId'=$1",[settlement.reservationId])).rows[0].n;
   assert.equal(await count(),0);await assert.rejects(one.create(args),denied);await add();
+  // Test live privilege drift on a previously admitted pool, not merely
+  // startup refusal. It must not write a credential row.
+  await root.query('GRANT USAGE ON SCHEMA paper_private_auth TO '+login);
+  await root.query('GRANT SELECT(id) ON paper_private_auth.accounts TO '+login);
+  try{await assert.rejects(one.create(args),denied);assert.equal(await count(),0);}
+  finally{await root.query('REVOKE SELECT(id) ON paper_private_auth.accounts FROM '+login);
+    await root.query('REVOKE USAGE ON SCHEMA paper_private_auth FROM '+login);}
+
   for(const delta of [{grant:{...grant,requestFingerprint:crypto.randomBytes(32).toString('hex')}},
     {grant:{...grant,idempotencyKey:crypto.randomUUID()}},{grant:{...grant,verifiedUser:false}},
     {settlement:{...settlement,reservationId:crypto.randomUUID()}},
@@ -99,14 +131,7 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   // Carry the same reserved account through the exact one-shot native
   // identity handoff. The WebID value below is a SQL contract fixture,
   // NOT a claim that the native LDP/ActivityPub/PLC services were called.
-  await root.query(await fs.readFile(new URL('./pg-hosted-native-identity.sql',import.meta.url),'utf8'));
-  const identityLogin='paper_hosted_native_identity_fixture_login',identityPassword=crypto.randomBytes(32).toString('base64url');
-  await root.query('CREATE ROLE '+identityLogin+" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '"+identityPassword+"'");
-  await root.query('GRANT paper_hosted_native_identity_writer TO '+identityLogin+' WITH INHERIT TRUE,SET FALSE,ADMIN FALSE');
-  const identityFirst=restricted(identityLogin,identityPassword),identitySecond=restricted(identityLogin,identityPassword);
-  const makeIdentity=pool=>makeHostedNativeIdentityWriter({query:(sql,params)=>pool.query(sql,params),admit(){},
-    providerOrigin:origin,appClientId:grant.appClientId});
-  const identityOne=makeIdentity(identityFirst),identityTwo=makeIdentity(identitySecond);
+
   const input={grant,native:outcome};
   const identityScope=()=>root.query('INSERT INTO '+schema+'.hosted_reservation_scopes VALUES($1,$2,$3,20)',[identityLogin,provider,app]);
   const withdrawIdentity=()=>root.query('DELETE FROM '+schema+'.hosted_reservation_scopes WHERE login_name=$1',[identityLogin]);
@@ -160,5 +185,11 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   await assert.rejects(root.query("UPDATE paper_private_auth.accounts SET data=data-'webId' WHERE id=$1",[row.id]),{code:'42501'});
   await withdrawIdentity();await assert.rejects(scoped.current());
   console.log('HOSTED_NATIVE_IDENTITY_ADMISSION realPg18=true verifiedTls=true sameNativeAccount=true oneIdentityDispatch=true exactWebIdBinding=true wrongOwnerDenied=true replayDenied=true scopeWithdrawalDenied=true syntheticWebIdAttachment=true noIdentityActivation=true productionReleased=false');
+  await replaceConfig(value=>({...value,appClientId:value.appClientId+'/other'}));
+  assert.throws(()=>runtime.admit());await restoreConfig();
+  console.log('HOSTED_NATIVE_PROVIDER_RUNTIME signedProviderV2=true pinnedCa=true exactRole=true actualPgPools=true ambientPrivilegeDriftDenied=true configurationWithdrawalDenied=true separateRoleCredentials=true sameReservation=true noPublicRoute=true productionReleased=false');
+  }finally{try{await replica?.close();}finally{await runtime.close();}}
+  });
+
 
 }

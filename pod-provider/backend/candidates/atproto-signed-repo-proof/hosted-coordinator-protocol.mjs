@@ -74,8 +74,13 @@ export function verifyHostedConsumeResponse({request,response,secret,publicKey,p
 }
 // Internal composition only: authority and issue are service-owned capabilities,
 // never request parameters. Existing SQL fences are the replay protection.
-export function makeHostedCoordinatorProtocol({secret,publicKey,providerOrigin,authority,issue,admit}={}){
+export function makeHostedCoordinatorProtocol({secret,publicKey,providerOrigin,authority,issue,admit,canonicalAdmission}={}){
   wire.parseSecret(secret);
+  // The legacy observation-only fixture may omit canonicalAdmission. The
+  // integrated schema independently refuses an unfenced claim/lease. Only
+  // a service-owned instance of the existing journal admission may bind it.
+  if(canonicalAdmission!==undefined&&typeof canonicalAdmission?.admit!=='function')refuse();
+  const bindCanonical=canonicalAdmission?.admit?.bind(canonicalAdmission);
   return Object.freeze({
     async reserve(request){
       admit();
@@ -91,6 +96,14 @@ export function makeHostedCoordinatorProtocol({secret,publicKey,providerOrigin,a
       admit();validateReserve(m,Date.now());
       const admission={appScope:m.appScope,username:m.username,idempotencyKey:m.idempotencyKey,
         requestFingerprint:m.requestFingerprint,reservationId:first.reservationId};
+      // The issuer's canonical lease check requires the v4 journal to be
+      // bound and fenced BEFORE it can sign the first dataset ticket.
+      // Do not defer this until provider consume or create a second account.
+      if(bindCanonical){
+        const linked=await bindCanonical(Object.freeze({...admission}));
+        admit();validateReserve(m,Date.now());
+        if(!matches(linked?.accountId,UUID)||!matches(linked?.operationId,UUID))refuse();
+      }
       const issued=await issue(fence,m.username);
       admit();validateReserve(m,Date.now());
       const ticket=bindTicket(issued,admission,publicKey,providerOrigin,Date.now());

@@ -28,6 +28,7 @@ function loadSignup(){
       FROM_EMAIL:'noreply@example.org'
     };
     if(name==='../../config/transport')return{};
+    if(name==='../utils/signup-identity-provisioning')return require('../services/utils/signup-identity-provisioning');
     if(name==='../utils/atproto-account-coordinator-client')return{
       consumeCoordinatedSignup:consumeOnce
     };

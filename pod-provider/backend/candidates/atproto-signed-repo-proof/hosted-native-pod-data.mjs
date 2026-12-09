@@ -29,7 +29,7 @@ function checkedQuery(body,write){
     const node=stack.pop();
     if(++visited>50000)deny();
     if(!node||typeof node!=='object')continue;
-    if(node.type==='service'||['load','clear','drop','create','copy','move','add'].includes(node.type)||
+    if(node.type==='service'||node.from!==undefined||node.using!==undefined||['load','clear','drop','create','copy','move','add'].includes(node.type)||
        ['load','clear','drop','create','copy','move','add'].includes(node.updateType))deny();
     for(const value of Object.values(node))if(value&&typeof value==='object')stack.push(value);
   }

@@ -104,6 +104,6 @@ export async function openHostedNativeProviderRuntime({authService}={}){
     // ambiguous outcomes, and never choose recovery from HTTP parameters.
     return Object.freeze({continueSignup:input=>run(create,input),
       recoverSignup:input=>run(recover,input),lookupPendingOwner:writers.identityWriter.lookupPendingOwner,
-      bindEnrollmentIdentity:writers.identityWriter.bindEnrollmentIdentity,close:writers.close});
+      bindAndBeginEnrollment:writers.identityWriter.bindAndBeginEnrollment,close:writers.close});
   }catch{await writers.close();deny();}
 }

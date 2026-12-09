@@ -406,8 +406,8 @@ test('canonical coordinator: actual restricted SQL, durable fence and no duplica
       const login=(await pool.query('SELECT session_user AS login')).rows[0].login;
       await owner.query('INSERT INTO paper_account_reservation_proof.hosted_reservation_scopes VALUES($1,$2,$3,100)',[login,providerOrigin+'/provider',appScope]);
     }
-    const keyHash=key=>crypto.createHash('sha256').update('activitypods:account-reservation:key:v1\\0')
-      .update(providerOrigin+'/provider').update('\\0').update(appScope).update('\\0').update(key).digest();
+    const keyHash=key=>crypto.createHash('sha256').update('activitypods:account-reservation:key:v1\0')
+      .update(providerOrigin+'/provider').update('\0').update(appScope).update('\0').update(key).digest();
     const workerAuthority={
       async reserve(m){
         const r=await hostedWorker.query('SELECT * FROM paper_account_reservation_proof.hosted_reserve($1,$2,$3,$4,$5,$6,$7,$8)',

@@ -95,7 +95,7 @@ function loadPinnedPrivateStorageTransport(config, env, filenameKey) {
   try {
     config.assertCurrent();
     const { role, fuseki, fusekiTls } = config.authorization;
-    if (!['dataset-admin','projector','attestor'].includes(role) || !fusekiTls) refuse();
+    if (!['dataset-admin','projector','attestor','native-pod-data'].includes(role) || !fusekiTls) refuse();
     const url = new URL(fuseki);
     if (url.protocol !== 'https:' || url.origin !== fuseki || !url.port ||
         !/^[a-z0-9-]{1,63}\.railway\.internal$/.test(url.hostname)) refuse();
@@ -148,4 +148,9 @@ function loadHostedProtectedRdfTransport(config, env = process.env) {
   return loadPinnedPrivateStorageTransport(config,env,'PAPER_PROTECTED_RDF_CA_FILE');
 }
 
-module.exports = { loadHostedHelperTransport, loadHostedFusekiTransport, loadHostedProtectedRdfTransport, validateMutualTls };
+function loadHostedNativePodTransport(config, env = process.env) {
+  if(config?.authorization?.role!=='native-pod-data')refuse();
+  return loadPinnedPrivateStorageTransport(config,env,'PAPER_NATIVE_POD_CA_FILE');
+}
+
+module.exports = { loadHostedNativePodTransport, loadHostedHelperTransport, loadHostedFusekiTransport, loadHostedProtectedRdfTransport, validateMutualTls };

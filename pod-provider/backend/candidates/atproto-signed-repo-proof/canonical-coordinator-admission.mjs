@@ -3,6 +3,7 @@ import deploymentScopeModule from '../../utils/paper-deployment-scope.js';
 const { isHostedStaging } = releaseMode;
 const { deploymentScope } = deploymentScopeModule;
 import crypto from 'node:crypto';
+import wire from '../../services/utils/atproto-account-coordinator-client.js';
 import lifecycle from '../postgres-account-lifecycle.js';
 import { assertRestrictedV4BridgeLogin } from './pg-v4-bridge-role-admission.mjs';
 
@@ -79,16 +80,6 @@ async function assertReserver(client) {
   }
 }
 
-// Shared domain separation for both existing local and scoped hosted admission.
-export function deriveCanonicalSignupHmacs(secret,idempotencyKey,requestFingerprint){
-  if(!Buffer.isBuffer(secret)||secret.length!==32||
-     !/^[A-Za-z0-9._:-]{8,128}$/u.test(idempotencyKey||'')||
-     !/^[a-f0-9]{64}$/u.test(requestFingerprint||''))deny();
-  const digest=(purpose,value)=>crypto.createHmac('sha256',secret).update(purpose+'\0').update(value).digest();
-  return {idempotencyHmac:digest('account-signup-idempotency-v1',idempotencyKey),
-    requestHmac:digest('account-signup-request-v1',requestFingerprint)};
-}
-
 export function createCanonicalCoordinatorAdmission({ reserverPool, binderPool, appClientId, hmacKey, hmacKeyVersion = 1 } = {}) {
   gate();
   const fixedProviderOrigin=providerOrigin();
@@ -100,7 +91,7 @@ export function createCanonicalCoordinatorAdmission({ reserverPool, binderPool, 
       !Buffer.isBuffer(hmacKey) || hmacKey.length !== 32 ||
       !Number.isSafeInteger(hmacKeyVersion) || hmacKeyVersion < 1 || hmacKeyVersion > 255) deny();
   const secret = Buffer.from(hmacKey);
-  const appScope = crypto.createHash('sha256').update('activitypods:approved-app:v1\0').update(appClientId).digest('hex');
+  const appScope = wire.appScopeForClientId(appClientId);
   const canonical = lifecycle.createCandidate({ fixtureOnly: true, pool: {
     async connect() {
       assertCurrent();
@@ -115,7 +106,7 @@ export function createCanonicalCoordinatorAdmission({ reserverPool, binderPool, 
         !/^[A-Za-z0-9._:-]{8,128}$/u.test(idempotencyKey || '') || !/^[a-f0-9]{64}$/u.test(requestFingerprint || '') ||
         !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u.test(reservationId || '')) deny();
     const scope = { providerId: fixedProviderOrigin, appClientId, hmacKeyVersion,
-      ...deriveCanonicalSignupHmacs(secret,idempotencyKey,requestFingerprint),
+      ...wire.deriveCanonicalSignupHmacs(secret,idempotencyKey,requestFingerprint),
       accountId: crypto.randomUUID(), operationId: crypto.randomUUID(), username };
     try {
       const reserved = await canonical.reserveSignup(scope);

@@ -743,27 +743,6 @@ try {
         transportWithdrawalDenied:true,providerCoordinatorMutualTls:true,alternateProviderDenied:true,
         peerWithdrawalDenied:true,productionReleased:false}));
     }});
-  if(savedEnv.PAPER_HOSTED_NATIVE_SQL_FIXTURE==='confirmed'){
-    // Preserve every existing legacy and expired-claim test above. Use a
-    // separate fresh reservation only after explicitly raising fixture quota.
-    await root.query('UPDATE '+SCHEMA+'.hosted_reservation_scopes SET daily_limit=7');
-    await configFor('coordinator');
-    const cell=await open(openHostedPrecompletionAuthority);
-    const native={...input,username:'claimtest-'+crypto.randomBytes(5).toString('hex'),
-      idempotencyKey:crypto.randomUUID(),requestFingerprint:digest('native SQL dispatch'),dailyLimit:7};
-    const reserved=await cell.reserve(native);assert.equal(reserved.outcome,'reserved');
-    const nativeFence={appClientId:APP,idempotencyKey:native.idempotencyKey,
-      reservationId:reserved.reservationId,fenceToken:reserved.fenceToken};
-    assert.equal(await cell.startSideEffects(nativeFence),true);
-    assert.equal(await cell.claimSignup({...native,reservationId:reserved.reservationId}),true);
-    await cell.close();
-    await configFor('issuer');
-    const signer=await open(openHostedDatasetClaimIssuer);
-    const request=requestFor({fence:nativeFence,dataset:native.username});
-    const nativeTicket=verify(request,await signer.handleRequest(request));
-    await signer.close();
-    await proveHostedNativeSql({savedEnv,directory,operator,configFor,ticket:nativeTicket,publicKey:claim.publicKey,root});
-  }
   // Exercise the actual hosted coordinator runtime with the canonical
   // schema installed. Preserve earlier observation-only rehearsals and
   // never migrate a live database or adopt historical fixture reservations.
@@ -859,10 +838,20 @@ try {
   assert(canonicalReceipt&&canonicalGrant);
   // Continue the SAME remote reservation into the actual dataset admin
   // admission. This is one-dispatch authority, not a creation attestation.
-  await configFor('dataset-admin');
-  const canonicalAdmin=await open(openHostedDatasetClaimAuthority);
-  assert.equal(await canonicalAdmin.consume(canonicalReceipt.ticket),'admitted');
-  assert.equal(await canonicalAdmin.consume(canonicalReceipt.ticket),'reconcile_required');
+  if(savedEnv.PAPER_HOSTED_NATIVE_SQL_FIXTURE==='confirmed'){
+    // Reuse the existing real native Jena dispatch/restart/lost-ACK proof
+    // with the SAME canonical reservation, not an unrelated fixture ticket.
+    // The helper performs the first SQL consume itself; do not pre-consume.
+    await proveHostedNativeSql({savedEnv,directory,operator,configFor,
+      ticket:canonicalReceipt.ticket,publicKey:claim.publicKey,root});
+  }else{
+    await configFor('dataset-admin');
+    const canonicalAdmin=await open(openHostedDatasetClaimAuthority);
+    try{
+      assert.equal(await canonicalAdmin.consume(canonicalReceipt.ticket),'admitted');
+      assert.equal(await canonicalAdmin.consume(canonicalReceipt.ticket),'reconcile_required');
+    }finally{await canonicalAdmin.close();}
+  }
   const canonicalJoined=await root.query(`SELECT a.state AS account_state,o.state AS journal_state,r.state AS reservation_state,
     c.state AS dataset_state,r.signup_claimed_at,a.username_key,c.owner_webid
     FROM paper_account_reservation_proof.reservations r
@@ -875,8 +864,7 @@ try {
   assert.equal(joined.reservation_state,'side_effects_started');assert.equal(joined.dataset_state,'pending');
   assert(joined.signup_claimed_at instanceof Date);
   assert.equal(joined.username_key,canonicalGrant.username);assert.equal(joined.owner_webid,ORIGIN+'/'+canonicalGrant.username);
-  await canonicalAdmin.close();
-  console.log('HOSTED_CANONICAL_TLS_HANDOFF realPg18=true exactRole=true signedConfig=true pinnedTls=true independentIssuer=true providerMutualTls=true oneCanonicalJournal=true oneSignupClaim=true sameDatasetAdmission=true pendingOnly=true productionReleased=false');
+  console.log('HOSTED_CANONICAL_TLS_HANDOFF realPg18=true exactRole=true signedConfig=true pinnedTls=true independentIssuer=true providerMutualTls=true oneCanonicalJournal=true oneSignupClaim=true sameDatasetAdmission=true pendingOnly=true productionReleased=false nativeJena='+String(savedEnv.PAPER_HOSTED_NATIVE_SQL_FIXTURE==='confirmed'));
   console.log('HOSTED_RESERVATION_TLS_PROOF ' + JSON.stringify({
     realPg18: true, verifiedTls: true, wrongHostnameDenied: true,
     exactRolePrivileges: true, scopeWithdrawalDenied: true, crossOwnerDenied: true,

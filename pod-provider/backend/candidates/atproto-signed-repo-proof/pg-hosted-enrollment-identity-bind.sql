@@ -45,8 +45,9 @@ BEGIN
     p_provider,p_app,p_app_uri,p_reservation,NULL,NULL,NULL,p_webid,p_username);
   IF NOT FOUND THEN RETURN; END IF;
   -- Compare the provider's protected identity readback with the canonical
-  -- managed identity and the exact repository/projection/outbox rows.
-  -- The later signed CAR/native SAI completion verifier remains mandatory.
+  -- managed identity and the exact signed genesis/pending projection intent.
+  -- Do NOT apply protected RDF before owner consent. The established native
+  -- post-consent projector and independent attestor remain mandatory.
   PERFORM 1 FROM paper_atproto_authority.identities i
     WHERE i.owner_webid=p_webid AND i.did=p_did AND i.managed AND i.state='active' FOR SHARE;
   IF NOT FOUND THEN RETURN; END IF;
@@ -57,7 +58,8 @@ BEGIN
   PERFORM 1 FROM paper_atproto_repo_proof.rdf_projection_jobs j
     WHERE j.account_id=p_webid AND j.did=p_did AND j.root_cid=head.root_cid
       AND j.head_cid=head.head_cid AND j.rev=head.rev AND j.generation=head.generation
-      AND j.state='applied' AND j.applied_at IS NOT NULL AND j.lease_epoch>0 FOR SHARE;
+      AND j.state='pending' AND j.applied_at IS NULL AND j.lease_epoch=0
+      AND j.lease_owner IS NULL AND j.lease_until IS NULL FOR SHARE;
   IF NOT FOUND THEN RETURN; END IF;
   PERFORM 1 FROM paper_atproto_repo_proof.native_event_outbox e
     WHERE e.did=p_did AND e.commit_cid=head.head_cid AND e.rev=head.rev

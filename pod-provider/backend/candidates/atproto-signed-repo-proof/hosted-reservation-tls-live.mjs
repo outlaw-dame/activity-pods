@@ -841,35 +841,24 @@ try {
   assert(canonicalReceipt&&canonicalGrant);
   // Continue the SAME remote reservation into the actual dataset admin
   // admission. This is one-dispatch authority, not a creation attestation.
-  let nativeEvidence;
-  if(savedEnv.PAPER_HOSTED_NATIVE_SQL_FIXTURE==='confirmed'){
-    // Reuse the existing real native Jena dispatch/restart/lost-ACK proof
-    // with the SAME canonical reservation, not an unrelated fixture ticket.
-    // The helper performs the first SQL consume itself; do not pre-consume.
-    nativeEvidence=await proveHostedNativeSql({savedEnv,directory,operator,configFor,
-      ticket:canonicalReceipt.ticket,publicKey:claim.publicKey,root});
-  }else{
-    await configFor('dataset-admin');
-    const canonicalAdmin=await open(openHostedDatasetClaimAuthority);
-    try{
-      assert.equal(await canonicalAdmin.consume(canonicalReceipt.ticket),'admitted');
-      assert.equal(await canonicalAdmin.consume(canonicalReceipt.ticket),'reconcile_required');
-    }finally{await canonicalAdmin.close();}
-  }
-  const canonicalJoined=await root.query(`SELECT a.state AS account_state,o.state AS journal_state,r.state AS reservation_state,
-    c.state AS dataset_state,r.signup_claimed_at,a.username_key,c.owner_webid
-    FROM paper_account_reservation_proof.reservations r
-    JOIN paper_account_candidate.accounts a ON a.account_id=r.v4_account_id
-    JOIN paper_account_candidate.signup_operations o ON o.operation_id=r.v4_operation_id
-    JOIN paper_dataset_admin_proof.claims c USING(reservation_id) WHERE r.reservation_id=$1`,[canonicalReceipt.admission.reservationId]);
-  assert.equal(canonicalJoined.rowCount,1);
-  const joined=canonicalJoined.rows[0];
-  assert.equal(joined.account_state,'reserved');assert.equal(joined.journal_state,'reconciliation_required');
-  assert.equal(joined.reservation_state,'side_effects_started');assert.equal(joined.dataset_state,'pending');
-  assert(joined.signup_claimed_at instanceof Date);
-  assert.equal(joined.username_key,canonicalGrant.username);assert.equal(joined.owner_webid,ORIGIN+'/'+canonicalGrant.username);
-  console.log('HOSTED_CANONICAL_TLS_HANDOFF realPg18=true exactRole=true signedConfig=true pinnedTls=true independentIssuer=true providerMutualTls=true oneCanonicalJournal=true oneSignupClaim=true sameDatasetAdmission=true pendingOnly=true productionReleased=false nativeJena='+String(savedEnv.PAPER_HOSTED_NATIVE_SQL_FIXTURE==='confirmed'));
-  if(nativeEvidence){
+  const assertCanonicalPending=async()=>{
+    const canonicalJoined=await root.query(`SELECT a.state AS account_state,o.state AS journal_state,r.state AS reservation_state,
+      c.state AS dataset_state,r.signup_claimed_at,a.username_key,c.owner_webid
+      FROM paper_account_reservation_proof.reservations r
+      JOIN paper_account_candidate.accounts a ON a.account_id=r.v4_account_id
+      JOIN paper_account_candidate.signup_operations o ON o.operation_id=r.v4_operation_id
+      JOIN paper_dataset_admin_proof.claims c USING(reservation_id) WHERE r.reservation_id=$1`,[canonicalReceipt.admission.reservationId]);
+    assert.equal(canonicalJoined.rowCount,1);
+    const joined=canonicalJoined.rows[0];
+    assert.equal(joined.account_state,'reserved');assert.equal(joined.journal_state,'reconciliation_required');
+    assert.equal(joined.reservation_state,'side_effects_started');assert.equal(joined.dataset_state,'pending');
+    assert(joined.signup_claimed_at instanceof Date);
+    assert.equal(joined.username_key,canonicalGrant.username);assert.equal(joined.owner_webid,ORIGIN+'/'+canonicalGrant.username);
+    console.log('HOSTED_CANONICAL_TLS_HANDOFF realPg18=true exactRole=true signedConfig=true pinnedTls=true independentIssuer=true providerMutualTls=true oneCanonicalJournal=true oneSignupClaim=true sameDatasetAdmission=true pendingOnly=true productionReleased=false nativeJena='+String(savedEnv.PAPER_HOSTED_NATIVE_SQL_FIXTURE==='confirmed'));
+  };
+  const continueWithNativePod=async(nativeEvidence,nativePod)=>{
+    await assertCanonicalPending();
+    await nativePod.assertOriginalVolume();
     const settlement=await proveHostedQualifiedSettlement({root,restricted,provider:PROVIDER,app:APP,
       ticket:canonicalReceipt.ticket,publicKey:claim.publicKey,nativeEvidence});
     const withProviderConfig=async({signupPassword,identityPassword},exercise)=>{
@@ -900,8 +889,25 @@ try {
         await exercise({replaceConfig:edit=>write(providerConfig,JSON.stringify(edit(config))),restoreConfig});
       }finally{for(const key of Object.keys(process.env))delete process.env[key];Object.assign(process.env,previous);}
     };
-    await proveHostedNativeAccount({root,restricted,provider:PROVIDER,app:APP,grant:canonicalGrant,settlement,withProviderConfig,plcFixtureEnv:savedEnv,
+    await proveHostedNativeAccount({root,restricted,provider:PROVIDER,app:APP,grant:canonicalGrant,settlement,withProviderConfig,plcFixtureEnv:savedEnv,nativePod,
       proveProtectedRdf:(scope,authority)=>proveHostedProtectedRdf({scope,authority,directory,operator,savedEnv})});
+
+    await nativePod.assertOriginalVolume();
+  };
+  if(savedEnv.PAPER_HOSTED_NATIVE_SQL_FIXTURE==='confirmed'){
+    // Reuse the existing real native Jena dispatch/restart/lost-ACK proof
+    // with the SAME canonical reservation, not an unrelated fixture ticket.
+    // The helper performs the first SQL consume itself; do not pre-consume.
+    await proveHostedNativeSql({savedEnv,directory,operator,configFor,
+      ticket:canonicalReceipt.ticket,publicKey:claim.publicKey,root,continueWithNativePod});
+  }else{
+    await configFor('dataset-admin');
+    const canonicalAdmin=await open(openHostedDatasetClaimAuthority);
+    try{
+      assert.equal(await canonicalAdmin.consume(canonicalReceipt.ticket),'admitted');
+      assert.equal(await canonicalAdmin.consume(canonicalReceipt.ticket),'reconcile_required');
+    }finally{await canonicalAdmin.close();}
+    await assertCanonicalPending();
   }
   console.log('HOSTED_RESERVATION_TLS_PROOF ' + JSON.stringify({
     realPg18: true, verifiedTls: true, wrongHostnameDenied: true,

@@ -19,7 +19,7 @@ import {hashNativeSignupPassword} from './hosted-native-account-continuation.mjs
 import {openHostedNativeProviderWriters,loadHostedNativeProviderConfig} from './hosted-native-provider-runtime.mjs';
 const require=createRequire(import.meta.url);
 const schema='paper_account_reservation_proof';
-export async function proveHostedNativeAccount({root,restricted,provider,app,grant,settlement,withProviderConfig,proveProtectedRdf,plcFixtureEnv}){
+export async function proveHostedNativeAccount({root,restricted,provider,app,grant,settlement,withProviderConfig,proveProtectedRdf,plcFixtureEnv,nativePod}){
   await root.query(await fs.readFile(new URL('../../sql/paper-local-native-auth.sql',import.meta.url),'utf8'));
   const sql=await fs.readFile(new URL('./pg-hosted-native-signup.sql',import.meta.url),'utf8');
   // A preexisting fixture login must not inherit the hosted authority.
@@ -37,6 +37,16 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   await root.query('GRANT paper_hosted_native_signup_writer TO '+login+' WITH INHERIT TRUE,SET FALSE,ADMIN FALSE');
   const first=restricted(login,secret);
   const origin=provider.slice(0,-'/provider'.length);
+  assert.equal(nativePod.dataset,grant.username);
+  assert.equal(nativePod.ownerWebId,origin+'/'+grant.username);
+  const storedGeneration=(await root.query('SELECT creation_storage_service_id,creation_storage_generation_id FROM paper_dataset_admin_proof.claims WHERE reservation_id=$1 AND state=\'created\'',[settlement.reservationId])).rows[0];
+  assert.equal(storedGeneration.creation_storage_service_id,nativePod.storageServiceId);
+  assert.equal(storedGeneration.creation_storage_generation_id,nativePod.storageGenerationId);
+  const assertNativePod=async()=>{
+    await nativePod.assertOriginalVolume();
+    assert.equal(await nativePod.probeNativePod(nativePod.ownerWebId),true);
+  };
+  await assertNativePod();
   await root.query(await fs.readFile(new URL('./pg-hosted-native-identity.sql',import.meta.url),'utf8'));
   await root.query(await fs.readFile(new URL('./pg-hosted-native-account-recovery.sql',import.meta.url),'utf8'));
   for(const file of ['paper-credential-epoch-authority-v1.sql','paper-credential-epoch-authority-v2-certified-head.sql',
@@ -246,6 +256,7 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   await assert.rejects(root.query("UPDATE paper_private_auth.accounts SET data=jsonb_set(data,'{webId}',to_jsonb($2::text)) WHERE id=$1",
     [row.id,'https://wrong.invalid/'+grant.username]),{code:'42501'});
   await scoped.current();
+  await assertNativePod();
   const bound=await scoped.attachWebId({accountUri:outcome.accountUri,webId:scoped.expectedWebId});
   assert.equal(bound.webId,scoped.expectedWebId);await scoped.current();
   await assert.rejects(scoped.attachWebId({accountUri:outcome.accountUri,webId:scoped.expectedWebId}),denied);
@@ -492,6 +503,7 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
       assert.deepEqual(input,{webId:pendingInput.webId,username:grant.username,appUri:grant.appClientId,
         acceptedAccessNeeds:[],acceptedSpecialRights:mandatoryRights,pendingOwner:expected});
       await inspectClaimedOwner();
+      await assertNativePod();
       const c=await root.query('SELECT state,revision::int FROM paper_atproto_authority.consents WHERE owner_webid=$1',[pendingInput.webId]);
       assert.deepEqual(c.rows,[{state:'pending',revision:1}]);
       // Explicit native registration stand-in. The provider's actual
@@ -567,6 +579,7 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   await assert.rejects(secondEnrollment.consent(consentRequest));
   await assert.rejects(consentIssuer.reserve({providerId:origin,origin:appOrigin,tokenHash:token}));
   await assert.rejects(identityOne.lookupPendingOwner(consentInput),denied);
+  await assertNativePod();
   console.log('HOSTED_BROWSER_CONSENT realPg18=true pinnedTls=true exactSession=true actualBrowserHandler=true invalidCsrfAndSelectionDenied=true withdrawnScopeDenied=true oneApproval=true oneNativeRegistrationDispatch=true nativeRegistrationFixture=true recordedNotActive=true productionReleased=false');
   // Real scoped SQL admission and separate PG18/TLS pools for the
   // established post-consent genesis worker. No account/runtime role may
@@ -671,6 +684,7 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   assert.equal((await genesis.attestor.query(ackSql,[...leaseArgs,Buffer.from(projected.receipt.rdfSha256,'hex')])).rows[0].ok,false);
   await root.query("SELECT * FROM paper_atproto_authority.block_consent($1,$2,$3,1)",[pendingInput.webId,grant.appClientId,grantUri]);
   assert.equal((await genesis.projector.query(readSql,argsGenesis)).rowCount,0);
+  await assertNativePod();
   console.log('HOSTED_GENESIS_WORKER_RUNTIME realPg18=true actualReferencePlc=true scopedRoleConfig=true independentSignedCar=true separateProjectorAttestor=true realProtectedJena=true workerClaimAndAck=true staleLeaseDenied=true syntheticNativeSai=true productionReleased=false');
   console.log('HOSTED_POSTCONSENT_GENESIS realPg18=true verifiedTls=true sameReservation=true pendingBeforeConsent=true recordedOnlyDenied=true separateClaimAndAckRoles=true actualSignedCar=true actualProtectedJena=true exactReceiptCommitted=true replayDenied=true consentRevocationDenied=true syntheticNativeSai=true realReferenceDid=true restrictedAuthorityImport=true productionReleased=false');
   await root.query("UPDATE paper_account_candidate.signup_operations SET enrollment_expires_at=clock_timestamp()-interval '1 second' WHERE operation_id=$1",[issuedOperation]);

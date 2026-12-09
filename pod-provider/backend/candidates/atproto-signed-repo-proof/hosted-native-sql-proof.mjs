@@ -22,7 +22,7 @@ const DOMAIN='paper-fuseki.railway.internal';
 const IMAGE='paper-fuseki-hosted-native:ci';
 const hash=bytes=>crypto.createHash('sha256').update(bytes).digest('hex');
 const pin=pem=>hash(new crypto.X509Certificate(pem).raw);
-export async function proveHostedNativeSql({savedEnv,directory,operator,configFor,ticket,publicKey,root}) {
+export async function proveHostedNativeSql({savedEnv,directory,operator,configFor,ticket,publicKey,root,continueWithNativePod}) {
   assert.equal(savedEnv.NODE_ENV,'test');
   assert.equal(savedEnv.PAPER_HOSTED_NATIVE_SQL_FIXTURE,'confirmed');
   assert(savedEnv.RUNNER_TEMP?.startsWith('/'));
@@ -180,7 +180,28 @@ export async function proveHostedNativeSql({savedEnv,directory,operator,configFo
       pinnedPrivateTls:true,exactNativeScope:true,onePostAcrossPools:true,coordinatorAckLost:true,
       actualNativeIntentBound:true,persistentRestart:true,authorizationWithdrawalDenied:true,pendingLedger:true,
       independentCreationProvenance:false,productionReleased:false}));
-    return Object.freeze({localEvidence,expected:Object.freeze(expected)});
+    const evidence=Object.freeze({localEvidence,expected:Object.freeze(expected)});
+    if(typeof continueWithNativePod!=='function')throw Error('Same-reservation native continuation required');
+    // Retain the actual original Jena process and volume while the same
+    // reservation advances. Restore provider configuration before calling
+    // the continuation, never leak helper credentials into that role.
+    for(const key of Object.keys(process.env))delete process.env[key];
+    Object.assign(process.env,previousEnv);
+    const originalEvent=readRecord('event'),originalSeal=readRecord('sealed');
+    const nativePod=Object.freeze({dataset,ownerWebId:material.proof.ownerWebid,
+      storageServiceId:service,storageGenerationId:generation,storageOrigin:'https://'+DOMAIN+':3443',
+      caFile:file('ca.pem'),caSha256:pin(ca),certSha256:pin(cert),
+      async assertOriginalVolume(){
+        assert.equal(docker('inspect','-f','{{.State.Running}}',name),'true');
+        assert.equal(docker('exec',name,'ls','-1','/fuseki/native-intent'),journalBefore);
+        assert.deepEqual(readRecord('event'),originalEvent);
+        assert.deepEqual(readRecord('sealed'),originalSeal);
+      }});
+    await nativePod.assertOriginalVolume();
+    await continueWithNativePod(evidence,nativePod);
+    await nativePod.assertOriginalVolume();
+    console.log('HOSTED_NATIVE_POD_CONTINUITY originalVolume=true exactCreationEvent=true exactSeal=true sameReservation=true retainedThroughEnrollment=true productionReleased=false');
+    return evidence;
   } finally {
     await Promise.allSettled(resources.map(r=>r.close()));
     remove();try{docker('volume','rm',volume);}catch{/* disposable cleanup */}

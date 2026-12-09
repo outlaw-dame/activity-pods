@@ -17,6 +17,7 @@ import {verifyScopedDatasetClaimMaterial} from './dataset-claim-codec.mjs';
 import {verifyNativeLocalEvent} from './dataset-native-local-event.mjs';
 import helperConfig from '../../utils/paper-hosted-helper-config.js';
 import transportLoader from '../../utils/paper-hosted-helper-transport.js';
+import {openHostedNativePodData} from './hosted-native-pod-data.mjs';
 
 const DOMAIN='paper-fuseki.railway.internal';
 const IMAGE='paper-fuseki-hosted-native:ci';
@@ -231,6 +232,28 @@ export async function proveHostedNativeSql({savedEnv,directory,operator,configFo
       storageServiceId:service,storageGenerationId:generation,storageOrigin:'https://'+DOMAIN+':3443',
       caFile:file('ca.pem'),caSha256:pin(ca),certSha256:pin(cert),
       probeNativePod,
+      async withDataScope(claim,exercise,patch={}){
+        // Harness signs a data-only grant against the actual provider
+        // document. The password and operator key never leave this closure.
+        const baseText=await fs.readFile(process.env.PAPER_STAGING_AUTHORIZATION_FILE,'utf8');
+        const basePayload=JSON.parse(Buffer.from(JSON.parse(baseText).payload,'base64url'));
+        const now=Math.floor(Date.now()/1000);
+        const dataAuth=file('native-data-auth.json'),dataCredential=file('native-data-credential.json');
+        const rolePayload={v:1,mode:'hosted-native-pod-data',role:'native-pod-data',providerBaseSha256:hash(baseText),
+          storageOrigin:'https://'+DOMAIN+':3443',storageServiceId:service,storageGenerationId:generation,
+          caSha256:pin(ca),certSha256:pin(cert),credentialSha256:hash(data),notBefore:Math.max(basePayload.notBefore,now-1),
+          expiresAt:Math.min(basePayload.expiresAt,now+300),...patch};
+        const env={...process.env,PAPER_NATIVE_POD_AUTHORIZATION_FILE:dataAuth,
+          PAPER_NATIVE_POD_CREDENTIAL_FILE:dataCredential,PAPER_NATIVE_POD_CA_FILE:file('ca.pem')};
+        const authText=sign(rolePayload);
+        await write(dataAuth,authText);await write(dataCredential,JSON.stringify({password:data}));
+        let access;
+        try{
+          access=openHostedNativePodData({claim,env});
+          return await exercise(access,async()=>{await write(dataAuth,sign({...rolePayload,storageGenerationId:crypto.randomUUID()}));},
+            ()=>write(dataAuth,authText));
+        }finally{await access?.close();}
+      },
       async assertOriginalVolume(){
         assert.equal(docker('inspect','-f','{{.State.Running}}',name),'true');
         assert.equal(docker('exec',name,'ls','-1','/fuseki/native-intent'),journalBefore);

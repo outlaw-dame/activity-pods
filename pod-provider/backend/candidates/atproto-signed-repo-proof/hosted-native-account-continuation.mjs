@@ -8,6 +8,7 @@ import {createRequire} from 'node:module';
 import coordinator from '../../services/utils/atproto-account-coordinator-client.js';
 import signup from '../../services/utils/atproto-account-coordinated-signup.js';
 import mode from '../../utils/paper-release-mode.js';
+import identity from '../../services/utils/signup-identity-provisioning.js';
 const require=createRequire(import.meta.url);
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
 const HEX=/^[a-f0-9]{64}$/u;
@@ -88,5 +89,113 @@ export function makeHostedNativeAccountContinuation({writer,admit}={}){
       admit();
       return result;
     }catch{deny();}
+  };
+}
+
+// One-shot scope is private to this process, never an RPC parameter or
+// reusable browser token. Every SQL function independently rechecks scope.
+export function makeHostedNativeIdentityWriter({query,admit,providerOrigin,appClientId}={}){
+  if(typeof query!=='function'||typeof admit!=='function')deny();
+  const origin=new URL(providerOrigin),app=new URL(appClientId);
+  if(origin.protocol!=='https:'||origin.origin!==providerOrigin||app.protocol!=='https:'||
+     app.href!==appClientId||app.username||app.password||app.hash)deny();
+  const provider=providerOrigin+'/provider',appScope=coordinator.appScopeForClientId(appClientId);
+  return Object.freeze({async claim({grant,native}={}){
+    try{
+      admit();
+      if(!exact(native,['outcome','accountUri','reservationId'])||native.outcome!=='native_account_reserved'||
+        !match(native.reservationId,UUID)||typeof native.accountUri!=='string'||
+        !native.accountUri.startsWith('urn:AuthAccount:')||!match(native.accountUri.slice(16),UUID)||
+        !match(grant?.username,USER))deny();
+      const username=grant.username,expectedWebId=providerOrigin+'/'+username;
+      const [key,fp]=validateGrant(grant,appClientId,username);
+      const args=[provider,appScope,scopeHash(provider,appScope,key),Buffer.from(fp,'hex'),
+        native.reservationId,native.accountUri.slice(16)];
+      const result=await query('SELECT * FROM paper_account_reservation_proof.hosted_claim_native_identity($1,$2,$3,$4,$5,$6)',args);
+      admit();
+      const row=result.rows[0];
+      if(result.rowCount!==1||row.username!==username||row.expected_webid!==expectedWebId||
+         typeof row.email!=='string'||row.email.length>254)deny();
+      const accountData=Object.freeze({'@id':native.accountUri,username,email:row.email});
+      let attached=false;
+      return Object.freeze({accountData,expectedWebId,
+        async current(){
+          admit();
+          const res=await query('SELECT paper_account_reservation_proof.hosted_native_identity_current($1,$2,$3,$4,$5,$6) AS ok',args);
+          admit();if(res.rowCount!==1||res.rows[0]?.ok!==true)deny();
+        },
+        async attachWebId({accountUri,webId}={}){
+          admit();if(attached||accountUri!==accountData['@id']||webId!==expectedWebId)deny();
+          // Fence before dispatch, not after ACK. No retry on ambiguity.
+          attached=true;
+          const res=await query('SELECT paper_account_reservation_proof.hosted_attach_native_webid($1,$2,$3,$4,$5,$6,$7) AS ok',[...args,webId]);
+          admit();if(res.rowCount!==1||res.rows[0]?.ok!==true)deny();
+          return Object.freeze({...accountData,webId});
+        }
+      });
+    }catch{deny();}
+  }});
+}
+
+// Called only by an explicitly composed provider-local runtime, not by
+// auth.signup, the public API, or Moleculer message parameters. Reuse the
+// actual auth service methods/settings and original post-account sequence.
+export function makeHostedIdentityContinuation({writer,admit,authService}={}){
+  if(typeof writer?.claim!=='function'||typeof admit!=='function'||
+     typeof authService?.pickWebIdData!=='function'||typeof authService?._waitForKeyContainerWithTimeout!=='function'||
+     typeof authService?.broker?.call!=='function'||typeof authService.broker.emit!=='function')deny();
+  let active=0;
+  return async function continueIdentity({ctx,api,native}={}){
+    if(active>=4)deny();
+    active++;
+    try{
+      if(!mode.isHostedStaging())deny();
+      admit();
+      const nativeSnapshot=structuredClone(native);
+      const {accountParams,appClientId,authorize}=signup.prepareCoordinatedSignupGrant({ctx,api});
+      const {username,email,profile}=accountParams;
+      // Restrict profile fields to the same supported inputs as accounts.create.
+      if(!match(username,USER)||typeof email!=='string'||!profile||
+         typeof profile.displayName!=='string'||profile.displayName.length>256||
+         !Object.keys(profile).every(k=>['displayName','summary'].includes(k))||
+         (profile.summary!==undefined&&(typeof profile.summary!=='string'||profile.summary.length>4096))||
+         !authService.settings?.atproto?.autoProvisionOnSignup||authService.settings.atproto.didMethod!=='plc')deny();
+      const initial=await authorize();
+      const original=JSON.stringify(validateGrant(initial,appClientId,username));
+      const reauthorize=async()=>{
+        if(!mode.isHostedStaging())deny();
+        admit();
+        const current=await authorize();
+        if(JSON.stringify(validateGrant(current,appClientId,username))!==original||
+          ['solid','activitypub','atproto'].some(p=>current.requestedProtocols?.[p]!==true))deny();
+        admit();
+        return current;
+      };
+      // Broker context is deliberately new and contains no HTTP metadata.
+      // All calls disable transport retry. Profile/identity are derived from
+      // the normalized authenticated snapshot, not arbitrary caller metadata.
+      const isolated={
+        meta:{skipObjectsWatcher:true},
+        call:(action,params,opts)=>authService.broker.call(action,params,
+          {...opts,timeout:action==='auth.awaitBootstrapComplete'?120000:30000,retries:0,
+           meta:{skipObjectsWatcher:true,...opts?.meta}}),
+        emit:(name,payload,opts)=>authService.broker.emit(name,payload,opts)
+      };
+      await isolated.call('username-moderation.assertSafe',{username,flow:'signup',email});
+      const grant=await reauthorize();
+      const claimed=await writer.claim({grant,native:nativeSnapshot});
+      if(claimed.accountData.username!==username||claimed.accountData.email!==email)deny();
+      const checkpoint=async()=>{await reauthorize();await claimed.current();admit();};
+      const result=await identity.provisionSignupIdentity.call(authService,isolated,{
+        accountData:claimed.accountData,username,rest:{name:profile.displayName,...(profile.summary?{summary:profile.summary}:{})},
+        coordinated:true,expectedWebId:claimed.expectedWebId,attachWebId:claimed.attachWebId,checkpoint
+      });
+      await checkpoint();
+      return Object.freeze({outcome:'identity_provisioned_pending_consent',reservationId:nativeSnapshot.reservationId,
+        webId:result.webId,activityPubActorId:result.activityPubActorId,activityPubHandle:result.activityPubHandle,
+        atprotoDid:result.atprotoDid,atprotoHandle:result.atprotoHandle,atprotoPdsUrl:result.atprotoPdsUrl,
+        atprotoRepoInitialized:result.atprotoRepoInitialized});
+    }catch{deny();}
+    finally{active--;}
   };
 }

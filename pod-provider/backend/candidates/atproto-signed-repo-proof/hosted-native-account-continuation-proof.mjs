@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import {createRequire} from 'node:module';
-import {makeHostedNativeAccountWriter,hashNativeSignupPassword} from './hosted-native-account-continuation.mjs';
+import {makeHostedNativeAccountWriter,hashNativeSignupPassword,makeHostedNativeIdentityWriter} from './hosted-native-account-continuation.mjs';
 const require=createRequire(import.meta.url);
 const schema='paper_account_reservation_proof';
 export async function proveHostedNativeAccount({root,restricted,provider,app,grant,settlement}){
@@ -96,4 +96,69 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   assert.equal(row.reservation_state,'side_effects_started');assert.equal(row.account_state,'reserved');
   assert.equal(row.journal_state,'reconciliation_required');assert.equal(row.dataset_state,'created');
   console.log('HOSTED_NATIVE_ACCOUNT_CONTINUATION realPg18=true verifiedTls=true sameSettledReservation=true realBcrypt=true oneNativeAccount=true conflictRollback=true replayDenied=true noToken=true noIdentityActivation=true syntheticQualification=true productionReleased=false');
+  // Carry the same reserved account through the exact one-shot native
+  // identity handoff. The WebID value below is a SQL contract fixture,
+  // NOT a claim that the native LDP/ActivityPub/PLC services were called.
+  await root.query(await fs.readFile(new URL('./pg-hosted-native-identity.sql',import.meta.url),'utf8'));
+  const identityLogin='paper_hosted_native_identity_fixture_login',identityPassword=crypto.randomBytes(32).toString('base64url');
+  await root.query('CREATE ROLE '+identityLogin+" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '"+identityPassword+"'");
+  await root.query('GRANT paper_hosted_native_identity_writer TO '+identityLogin+' WITH INHERIT TRUE,SET FALSE,ADMIN FALSE');
+  const identityFirst=restricted(identityLogin,identityPassword),identitySecond=restricted(identityLogin,identityPassword);
+  const makeIdentity=pool=>makeHostedNativeIdentityWriter({query:(sql,params)=>pool.query(sql,params),admit(){},
+    providerOrigin:origin,appClientId:grant.appClientId});
+  const identityOne=makeIdentity(identityFirst),identityTwo=makeIdentity(identitySecond);
+  const input={grant,native:outcome};
+  const identityScope=()=>root.query('INSERT INTO '+schema+'.hosted_reservation_scopes VALUES($1,$2,$3,20)',[identityLogin,provider,app]);
+  const withdrawIdentity=()=>root.query('DELETE FROM '+schema+'.hosted_reservation_scopes WHERE login_name=$1',[identityLogin]);
+  await assert.rejects(identityOne.claim(input),denied);await identityScope();
+  for(const delta of [{grant:{...grant,idempotencyKey:crypto.randomUUID()}},
+    {grant:{...grant,requestFingerprint:crypto.randomBytes(32).toString('hex')}},
+    {native:{...outcome,accountUri:'urn:AuthAccount:'+crypto.randomUUID()}},
+    {native:{...outcome,reservationId:crypto.randomUUID()}}])
+    await assert.rejects(identityOne.claim({...input,...delta}),denied);
+  assert.equal((await root.query('SELECT native_identity_started_at FROM '+schema+'.reservations WHERE reservation_id=$1',[settlement.reservationId])).rows[0].native_identity_started_at,null);
+  for(const stmt of ['SELECT * FROM paper_private_auth.accounts','DELETE FROM paper_private_auth.accounts',
+    "UPDATE paper_private_auth.accounts SET data='{}'","UPDATE paper_account_candidate.accounts SET state='ready'",
+    'SELECT * FROM '+schema+'.reservations','SET ROLE paper_hosted_native_identity_writer'])
+    await assert.rejects(identityFirst.query(stmt),{code:'42501'});
+  for(const role of ['paper_hosted_native_signup_writer','paper_private_auth_runtime','paper_dataset_settlement_writer',
+    'paper_account_precompletion_worker','paper_account_hosted_issuer','paper_dataset_hosted_admin']){
+    for(const fn of ['hosted_claim_native_identity(text,text,bytea,bytea,uuid,uuid)',
+      'hosted_attach_native_webid(text,text,bytea,bytea,uuid,uuid,text)']){
+      assert.equal((await root.query('SELECT has_function_privilege($1,$2,\'EXECUTE\') AS ok',[role,schema+'.'+fn])).rows[0].ok,false);
+    }
+  }
+  const claims=await Promise.allSettled([identityOne.claim(input),identityTwo.claim(input)]);
+  assert.equal(claims.filter(x=>x.status==='fulfilled').length,1);
+  const scoped=claims.find(x=>x.status==='fulfilled').value;
+  assert.deepEqual(scoped.accountData,{'@id':outcome.accountUri,username:grant.username,email:args.email});
+  assert.equal(scoped.expectedWebId,origin+'/'+grant.username);
+  await assert.rejects(identityTwo.claim(input),denied);
+  await scoped.current();
+  await withdrawIdentity();await assert.rejects(scoped.current());await identityScope();
+  await assert.rejects(scoped.attachWebId({accountUri:outcome.accountUri,webId:'https://other.invalid/'+grant.username}),denied);
+  const wrongNative=await root.query("SELECT data->>'webId' AS webid FROM paper_private_auth.accounts WHERE id=$1",[row.id]);
+  assert.equal(wrongNative.rows[0].webid,null);
+  // Even privileged generic writes may not attach an unrelated WebID.
+  await assert.rejects(root.query("UPDATE paper_private_auth.accounts SET data=jsonb_set(data,'{webId}',to_jsonb($2::text)) WHERE id=$1",
+    [row.id,'https://wrong.invalid/'+grant.username]),{code:'42501'});
+  await scoped.current();
+  const bound=await scoped.attachWebId({accountUri:outcome.accountUri,webId:scoped.expectedWebId});
+  assert.equal(bound.webId,scoped.expectedWebId);await scoped.current();
+  await assert.rejects(scoped.attachWebId({accountUri:outcome.accountUri,webId:scoped.expectedWebId}),denied);
+  await assert.rejects(identityTwo.claim(input),denied);
+  const attached=await root.query(`SELECT n.data,r.native_identity_started_at,r.native_webid_attached_at,
+    r.state AS reservation_state,a.state AS account_state,o.state AS journal_state
+    FROM paper_private_auth.accounts n JOIN paper_account_reservation_proof.reservations r ON r.native_account_id=n.id
+    JOIN paper_account_candidate.accounts a ON a.account_id=r.v4_account_id
+    JOIN paper_account_candidate.signup_operations o ON o.operation_id=r.v4_operation_id WHERE r.reservation_id=$1`,[settlement.reservationId]);
+  assert.equal(attached.rowCount,1);const boundRow=attached.rows[0];
+  assert(boundRow.native_identity_started_at instanceof Date);assert(boundRow.native_webid_attached_at instanceof Date);
+  assert.equal(boundRow.data.webId,scoped.expectedWebId);assert.equal(boundRow.data.hashedPassword,hashedPassword);
+  assert.equal(boundRow.reservation_state,'side_effects_started');assert.equal(boundRow.account_state,'reserved');
+  assert.equal(boundRow.journal_state,'reconciliation_required');
+  await assert.rejects(root.query("UPDATE paper_private_auth.accounts SET data=data-'webId' WHERE id=$1",[row.id]),{code:'42501'});
+  await withdrawIdentity();await assert.rejects(scoped.current());
+  console.log('HOSTED_NATIVE_IDENTITY_ADMISSION realPg18=true verifiedTls=true sameNativeAccount=true oneIdentityDispatch=true exactWebIdBinding=true wrongOwnerDenied=true replayDenied=true scopeWithdrawalDenied=true syntheticWebIdAttachment=true noIdentityActivation=true productionReleased=false');
+
 }

@@ -8,6 +8,7 @@ const CONFIG = require('../../config/config');
 const transport = require('../../config/transport');
 const { mustPreserveFailedSignup } = require('../../utils/account-signup-rollback-policy.mts');
 const { consumeCoordinatedSignup } = require('../utils/atproto-account-coordinator-client');
+const { provisionSignupIdentity } = require('../utils/signup-identity-provisioning');
 
 module.exports = {
   mixins: [AuthLocalService],
@@ -153,122 +154,9 @@ module.exports = {
           ? { signupReservationId: accountCoordinatorAdmission.reservationId } : {})
       });
 
-      let webId = null;
-      let irreversibleIdentityStarted = false;
-      try {
-        const profileData = { nick: accountData.username, email: accountData.email, ...rest };
-        webId = await ctx.call('webid.createWebId', this.pickWebIdData(profileData), {
-          meta: { isSignup: true }
-        });
-
-        accountData = await ctx.call('auth.account.attachWebId', { accountUri: accountData['@id'], webId });
-        // Auth event handlers operate across the settings and per-Pod datasets.
-        // Do not propagate the caller's current user/dataset routing metadata:
-        // a nested signup call can have changed it (including on a remote cell).
-        // Match SemApps' SSO registration contract. The event consumers derive
-        // their storage authority from the actual WebID/accountData, not ctx.meta.
-        ctx.emit(
-          'auth.registered',
-          { webId, profileData, accountData: { username: accountData.username, webId } },
-          { meta: { webId: null, dataset: null } }
-        );
-
-        let activityPubProvisioning = null;
-        let atprotoProvisioning = null;
-        try {
-          await this._waitForKeyContainerWithTimeout(ctx, webId);
-
-          activityPubProvisioning = await ctx.call('activitypub-provisioning.provisionForAccount', {
-            canonicalAccountId: webId,
-            webId,
-            username: accountData.username || username,
-            profile: {
-              displayName: rest?.name || accountData?.username || username,
-              ...(rest?.summary ? { summary: rest.summary } : {})
-            }
-          });
-
-          if (this.settings.atproto.autoProvisionOnSignup) {
-            // This RPC may create keys, a DID genesis or a PDS record before
-            // the transport reports an error. Preserve recovery materials if
-            // the service is configured for real external side effects.
-            irreversibleIdentityStarted = mustPreserveFailedSignup();
-            atprotoProvisioning = await ctx.call('atproto-provisioning.provisionForAccount', {
-              canonicalAccountId: webId,
-              webId,
-              requestedHandle: accountData.username || username,
-              activityPubActorId: activityPubProvisioning?.actorId || webId,
-              activityPubHandle: activityPubProvisioning?.handle || null,
-              didMethod: this.settings.atproto.didMethod,
-              profile: {
-                displayName: rest?.name || accountData?.username || username,
-                ...(rest?.summary ? { summary: rest.summary } : {})
-              }
-            });
-          }
-        } catch (e) {
-          const provisioningStage = this.settings.atproto.autoProvisionOnSignup
-            ? 'ActivityPub/ATProto provisioning'
-            : 'ActivityPub provisioning';
-          this.logger.error(`[Auth] ${provisioningStage} failed for ${webId}: ${e.message}`);
-          // Cleanup is owned by the outer catch exactly once.
-          throw new MoleculerError(
-            `${provisioningStage} failed during signup: ${e.message}`,
-            Number.isFinite(Number(e.code)) ? Number(e.code) : 500,
-            e.type || 'ACCOUNT_PROVISIONING_FAILED'
-          );
-        }
-
-        // Canonical completion and explicit owner consent occur later. Even an
-        // internal caller must not receive (or transiently mint) a full JWT.
-        const token = delegatedDatasetProof ? undefined
-          : await ctx.call('auth.jwt.generateServerSignedToken', { payload: { webId } });
-
-        return {
-          ...(token === undefined ? {} : { token }),
-          webId,
-          newUser: true,
-          ...(activityPubProvisioning
-            ? { activityPubActorId: activityPubProvisioning.actorId, activityPubHandle: activityPubProvisioning.handle }
-            : {}),
-          ...(atprotoProvisioning
-            ? {
-                atprotoDid: atprotoProvisioning.did,
-                atprotoHandle: atprotoProvisioning.handle,
-                atprotoPdsUrl: atprotoProvisioning.atprotoPdsUrl || null,
-                atprotoRepoInitialized: !!atprotoProvisioning.repoInitialized
-              }
-            : {})
-        };
-      } catch (e) {
-        // Coordinated signup already consumed a durable reservation and created its signed
-        // dataset before the native account was stored. Preserve that recovery binding.
-        if (delegatedDatasetProof || irreversibleIdentityStarted) {
-          this.logger.error('[Auth] Preserving failed signup account and signing records for identity reconciliation');
-          throw new MoleculerError(
-            'Account identity outcome requires reconciliation before retry',
-            503,
-            'ACCOUNT_IDENTITY_RECONCILIATION_REQUIRED',
-            { retryable: false }
-          );
-        }
-        if (webId) {
-          try {
-            await this._cleanupPartialAtprotoArtifacts(ctx, webId);
-          } catch (_cleanupError) {
-            // An unknown cleanup outcome is not permission to release a
-            // username or mint an unrelated DID on a repeated request.
-            throw new MoleculerError(
-              'Account cleanup requires reconciliation before retry',
-              503,
-              'ACCOUNT_CLEANUP_UNCERTAIN',
-              { retryable: false }
-            );
-          }
-        }
-        await ctx.call('auth.account.remove', { id: accountData['@id'] });
-        throw e;
-      }
+      return provisionSignupIdentity.call(this, ctx, {
+        accountData, username, rest, coordinated: delegatedDatasetProof, mustPreserveFailedSignup
+      });
     },
 
     /**

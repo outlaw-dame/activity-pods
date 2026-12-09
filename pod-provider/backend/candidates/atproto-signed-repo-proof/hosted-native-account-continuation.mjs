@@ -116,7 +116,26 @@ export function makeHostedNativeIdentityWriter({query,admit,providerOrigin,appCl
   if(origin.protocol!=='https:'||origin.origin!==providerOrigin||app.protocol!=='https:'||
      app.href!==appClientId||app.username||app.password||app.hash)deny();
   const provider=providerOrigin+'/provider',appScope=coordinator.appScopeForClientId(appClientId);
-  return Object.freeze({async claim({grant,native}={}){
+  return Object.freeze({async lookupPendingOwner(input={}){
+    try{
+      admit();
+      const {webId,username,reservationId,operationId,tokenHash,origin}=input;
+      if(!match(username,USER)||webId!==providerOrigin+'/'+username)deny();
+      const pre=exact(input,['webId','username','reservationId'])&&match(reservationId,UUID);
+      const consent=exact(input,['webId','username','operationId','tokenHash','origin'])&&match(operationId,UUID)&&
+        Buffer.isBuffer(tokenHash)&&tokenHash.length===32&&typeof origin==='string'&&new URL(origin).origin===origin&&
+        new URL(origin).protocol==='https:';
+      if(!pre&&!consent)deny();
+      const result=await query('SELECT * FROM paper_account_reservation_proof.hosted_pending_native_owner($1,$2,$3,$4,$5,$6,$7,$8,$9)',
+        [provider,appScope,appClientId,pre?reservationId:null,consent?operationId:null,
+          consent?Buffer.from(tokenHash):null,consent?origin:null,webId,username]);
+      admit();
+      const row=result.rows[0];
+      if(result.rowCount!==1||!match(row?.reservation_id,UUID)||row.webid!==webId||row.username!==username||
+        (pre&&row.reservation_id!==reservationId))deny();
+      return Object.freeze({signupReservationId:row.reservation_id,webId,username});
+    }catch{deny();}
+  },async claim({grant,native}={}){
     try{
       admit();
       if(!exact(native,['outcome','accountUri','reservationId'])||native.outcome!=='native_account_reserved'||

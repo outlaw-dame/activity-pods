@@ -1,0 +1,91 @@
+name: Integrated XML and Forge runtime qualification
+on:
+  push:
+    branches: [chore/backend-xml-forge-integrated-proof]
+    paths: [.github/workflows/backend-integrated-xml-forge.yml]
+permissions:
+  contents: read
+jobs:
+  proof:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: a029cabc65739be69951843d733b39159b9e949b
+          path: legacy-baseline
+          persist-credentials: false
+      - name: Exercise baseline on exact previous release head
+        run: |
+          set -euo pipefail
+          test "$(git -C legacy-baseline rev-parse HEAD)" = 'a029cabc65739be69951843d733b39159b9e949b'
+          for name in xmldom-compatibility.cjs node-forge-compatibility.cjs; do
+            cp "pod-provider/backend/candidates/$name" "legacy-baseline/pod-provider/backend/candidates/$name"
+          done
+          docker build -f "legacy-baseline/pod-provider/docker/backend.dockerfile" -t legacy-base:proof "legacy-baseline/pod-provider"
+          mkdir -p "$RUNNER_TEMP/fixture"
+          docker run --rm --network none --entrypoint node -v "$RUNNER_TEMP/fixture:/proof" legacy-base:proof candidates/xmldom-compatibility.cjs baseline /proof/xml.json
+          docker run --rm --network none --entrypoint node -v "$RUNNER_TEMP/fixture:/proof" legacy-base:proof candidates/node-forge-compatibility.cjs baseline /proof
+      - name: Verify exact frozen npm lock and strict serializer
+        working-directory: pod-provider/backend
+        run: |
+          set -euo pipefail
+          git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
+          git config --global --add url."https://github.com/".insteadOf "git@github.com:"
+          npm ci --ignore-scripts --no-audit --no-fund --fetch-retries=2 --fetch-timeout=60000
+          node scripts/patch-legacy-jsonld-rdfa-serializer.js
+          node scripts/patch-legacy-jsonld-rdfa-serializer.js
+          node candidates/xmldom-compatibility.cjs candidate "$RUNNER_TEMP/fixture/xml.json"
+          node candidates/node-forge-compatibility.cjs candidate "$RUNNER_TEMP/fixture"
+          rm -rf node_modules
+          git diff --exit-code -- package.json package-lock.json yarn.lock
+      - name: Build actual frozen Yarn image and cross-verify
+        run: |
+          set -euo pipefail
+          docker build -f pod-provider/docker/backend.dockerfile -t secure-backend:proof pod-provider
+          docker run --rm --network none --entrypoint node -v "$RUNNER_TEMP/fixture:/proof" secure-backend:proof candidates/xmldom-compatibility.cjs candidate /proof/xml.json
+          docker run --rm --network none --entrypoint node -v "$RUNNER_TEMP/fixture:/proof" secure-backend:proof candidates/node-forge-compatibility.cjs candidate /proof
+          docker run --rm --network none --entrypoint node -v "$RUNNER_TEMP/fixture:/proof:ro" legacy-base:proof candidates/node-forge-compatibility.cjs backward /proof
+          docker run --rm --network none --entrypoint node secure-backend:proof candidates/critical-utility-compatibility.cjs candidate
+          docker run --rm --network none --entrypoint node secure-backend:proof candidates/mail-transport-compatibility.cjs 10.0.6
+          docker run --rm --network none --entrypoint node secure-backend:proof candidates/bcrypt6-compatibility-proof.cjs new-create /tmp/bcrypt-fixtures.json
+      - name: Inventory actual candidate
+        uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439
+        with:
+          image: docker:secure-backend:proof
+          output-format: json
+          output-file: ${{ runner.temp }}/combined-scan.json
+          severity-cutoff: high
+          only-fixed: false
+          fail-build: false
+          cache-db: false
+      - name: Require zero critical and no old XML or Forge package matches
+        run: |
+          set -euo pipefail
+          node <<'NODE'
+          const assert=require('node:assert/strict');
+          const m=require(process.env.RUNNER_TEMP+'/combined-scan.json').matches;
+          assert.ok(Array.isArray(m));
+          const critical=m.filter(x=>x.vulnerability.severity==='Critical');
+          const high=m.filter(x=>x.vulnerability.severity==='High');
+          assert.equal(critical.length,0);
+          assert.ok(!m.some(x=>(x.artifact.name==='xmldom'&&x.artifact.version==='0.1.19')||(x.artifact.name==='node-forge'&&x.artifact.version==='0.10.0')));
+          console.log({critical:critical.length,high:high.length});
+          NODE
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: xml-forge-integrated-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/combined-scan.json
+            pod-provider/backend/package.json
+            pod-provider/backend/package-lock.json
+            pod-provider/backend/yarn.lock
+          if-no-files-found: error
+          retention-days: 7

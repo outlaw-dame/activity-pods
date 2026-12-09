@@ -66,6 +66,7 @@ on:
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/pg-hosted-native-credential-epoch.sql'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/pg-hosted-pending-owner-lookup.sql'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/pg-hosted-enrollment-identity-bind.sql'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/pg-hosted-atomic-enrollment-issue.sql'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/store.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/genesis.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/pg-enrollment-handoff.sql'

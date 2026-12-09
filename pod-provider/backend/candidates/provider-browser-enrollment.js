@@ -57,7 +57,7 @@ async function bounded(work) {
 
 function createProviderBrowserEnrollment({ pool, providerId, appClientId, appUri,
   browserOrigin, returnUri, csrfKey, loadRequirements, registerApp,
-  reserveOwnerConsent, journalBoundConsent = false, fixtureOnly = false, lookupPendingOwner } = {}) {
+  reserveOwnerConsent, journalBoundConsent = false, fixtureOnly = false, lookupPendingOwner, bindAndBeginEnrollment } = {}) {
   url(providerId, true); url(appClientId); url(appUri); url(browserOrigin, true); url(returnUri);
   if (!pool?.connect || !Buffer.isBuffer(csrfKey) || csrfKey.length !== 32 ||
       typeof loadRequirements !== 'function' || typeof registerApp !== 'function' ||
@@ -68,7 +68,7 @@ function createProviderBrowserEnrollment({ pool, providerId, appClientId, appUri
   const gate = () => {
     // Hosted staging replaces the test fuses with a verified, unexpired
     // signed authorization; the caller must still opt in with fixtureOnly.
-    if ((isHostedStaging() && (typeof lookupPendingOwner !== 'function' || !journalBoundConsent)) || fixtureOnly !== true || (!isHostedStaging() && (process.env.NODE_ENV !== 'test' ||
+    if ((isHostedStaging() && (typeof lookupPendingOwner !== 'function' || typeof bindAndBeginEnrollment !== 'function' || !journalBoundConsent)) || fixtureOnly !== true || (!isHostedStaging() && (process.env.NODE_ENV !== 'test' ||
         process.env.PAPER_ACCOUNTS_DISPOSABLE !== 'confirmed' ||
         process.env.PAPER_BROWSER_ENROLLMENT_DISPOSABLE !== 'confirmed' ||
         (journalBoundConsent && process.env.PAPER_JOURNAL_BOUND_SAI_DISPOSABLE !== 'confirmed')))) {
@@ -140,6 +140,7 @@ function createProviderBrowserEnrollment({ pool, providerId, appClientId, appUri
   }
   async function issue({ operationId, idempotencyHmac, requestHmac, setCookie } = {}) {
     gate();
+    if (isHostedStaging()) deny('ENROLLMENT_NOT_RELEASED');
     if (!UUID.test(operationId || '') || !Buffer.isBuffer(idempotencyHmac) || idempotencyHmac.length !== 32 ||
         !Buffer.isBuffer(requestHmac) || requestHmac.length !== 32 || typeof setCookie !== 'function') deny();
     const needs = await currentRequirements();
@@ -151,6 +152,25 @@ function createProviderBrowserEnrollment({ pool, providerId, appClientId, appUri
     // No secret in the returned JSON. The HTTP adapter owns this header sink.
     setCookie(`${COOKIE}=${token}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=600`);
     return { state: 'awaiting_consent', csrfToken: csrf(token), appUri, requirements: needs };
+  }
+  async function issueHosted({ binding, setCookie } = {}) {
+    gate();
+    if (!isHostedStaging() || typeof bindAndBeginEnrollment !== 'function' ||
+        typeof setCookie !== 'function' || appUri !== appClientId) deny();
+    // Resolve permissions BEFORE binding; a failed manifest lookup leaves
+    // no new canonical transition. Only hashes enter the atomic SQL call.
+    const snapshot = structuredClone(binding);
+    const needs = await currentRequirements();
+    const token = crypto.randomBytes(32).toString('base64url');
+    const csrfToken = csrf(token);
+    gate();
+    if (await bindAndBeginEnrollment({ ...snapshot, enrollment: {
+      tokenHash: hash('session', token), csrfHash: hash('csrf', csrfToken),
+      origin: browserOrigin, returnUri, requirements: needs
+    } }) !== true) deny();
+    gate();
+    setCookie(`${COOKIE}=${token}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=600`);
+    return { state: 'awaiting_consent', csrfToken, appUri, requirements: needs };
   }
   async function view({ cookie, origin } = {}) {
     const session = browser(cookie, origin);
@@ -213,7 +233,7 @@ function createProviderBrowserEnrollment({ pool, providerId, appClientId, appUri
     if (recorded.rows[0]?.allowed !== true) deny('ENROLLMENT_CONSENT_RECONCILIATION_REQUIRED');
     return { state: 'consent_recorded', completionPending: true };
   }
-  return Object.freeze({ issue, view, consent, assertEnabled: gate });
+  return Object.freeze({ issue, issueHosted, view, consent, assertEnabled: gate });
 }
 
 module.exports = { createProviderBrowserEnrollment };

@@ -14,12 +14,13 @@ const { createProviderBrowserEnrollment } = require('./provider-browser-enrollme
  * loadRequirements must resolve and hash the approved app's permission semantics,
  * not trust a browser manifest, dc:modified label or a digest of identifiers alone.
  */
-function makeBrowserEnrollmentService({ broker, handoffPool, lifecycle, browserTransaction, verifyLocalSignup, lookupPendingOwner, bindEnrollmentIdentity, ...options } = {}) {
+function makeBrowserEnrollmentService({ broker, handoffPool, lifecycle, browserTransaction, verifyLocalSignup, lookupPendingOwner, bindAndBeginEnrollment, ...options } = {}) {
   if (!broker || typeof broker.call !== 'function') throw new Error('Enrollment broker required');
-  if (isHostedStaging() && (typeof lookupPendingOwner !== 'function' || typeof bindEnrollmentIdentity !== 'function')) throw new Error('Hosted pending-owner lookup and binder required');
+  if (isHostedStaging() && (typeof lookupPendingOwner !== 'function' || typeof bindAndBeginEnrollment !== 'function')) throw new Error('Hosted pending-owner lookup and binder required');
   const enrollment = createProviderBrowserEnrollment({
     ...options,
     ...(lookupPendingOwner ? { lookupPendingOwner } : {}),
+    ...(bindAndBeginEnrollment ? { bindAndBeginEnrollment } : {}),
     registerApp: async ({ webId, username, appUri, acceptedAccessNeeds, acceptedSpecialRights, pendingOwner }) => {
       if (isHostedStaging() && !lookupPendingOwner) throw new Error('Hosted pending-owner lookup required');
       const account = lookupPendingOwner ? pendingOwner : await broker.call('auth.account.findByWebId', { webId },
@@ -105,8 +106,8 @@ function makeBrowserEnrollmentService({ broker, handoffPool, lifecycle, browserT
   };
   // Keep issuance outside the HTTP/service action namespace. The coordinator
   // must bind the existing canonical operation before using this local method.
-  const beginEnrollment = (isHostedStaging() ? typeof bindEnrollmentIdentity === 'function' : handoffPool && lifecycle)
-    ? createProviderEnrollmentHandoff({ ...options, broker, handoffPool, lifecycle, issue: enrollment.issue, lookupPendingOwner, bindEnrollmentIdentity })
+  const beginEnrollment = (isHostedStaging() ? typeof bindAndBeginEnrollment === 'function' : handoffPool && lifecycle)
+    ? createProviderEnrollmentHandoff({ ...options, broker, handoffPool, lifecycle, issue: enrollment.issue, issueHosted: enrollment.issueHosted, lookupPendingOwner })
     : undefined;
   const signupApi = beginEnrollment ? {
     ...unifiedAccountApi,

@@ -74,6 +74,7 @@ on:
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/pg-hosted-enrollment-identity-bind.sql'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/pg-hosted-atomic-enrollment-issue.sql'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/pg-hosted-postconsent-genesis.sql'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/pg-hosted-managed-identity-import.sql'
       - 'pod-provider/backend/sql/paper-atproto-canonical-authority-v2-owner-consent.sql'
       - 'pod-provider/backend/sql/paper-atproto-canonical-authority-v3-bound-enrollment.sql'
       - 'pod-provider/backend/sql/paper-provider-genesis-readback.sql'

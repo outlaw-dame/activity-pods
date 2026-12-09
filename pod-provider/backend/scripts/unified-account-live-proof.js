@@ -13,10 +13,10 @@ function origin(value) {
   'disposable loopback origin required');
   return u.origin;
 }
-function sameOrigin(value, base) {
+function sameOrigin(value, base, allowFragment = false) {
   const u = new URL(value);
   assert.equal(u.origin, base, 'unexpected protocol endpoint origin');
-  assert.ok(!u.username && !u.password && !u.hash, 'invalid endpoint');
+  assert.ok(!u.username && !u.password && (allowFragment || !u.hash), 'invalid endpoint');
   return u;
 }
 async function request(base, path, { method = 'GET', body, headers = {}, timeout = 15000 } = {}) {
@@ -56,7 +56,7 @@ function validateIdentity(created, username, base) {
   assert.equal(created.canonicalAccountId, created.webId, 'canonical WebID mismatch');
   assert.equal(created.solid?.webId, created.webId, 'Solid WebID mismatch');
   assert.equal(created.activitypub?.actorId, created.webId, 'AP actor mismatch');
-  const webId = sameOrigin(created.webId, base);
+  const webId = sameOrigin(created.webId, base, true);
   assert.equal(webId.pathname.split('/').filter(Boolean)[0], username);
   assert.equal(created.activitypub.handle, '@' + username + '@' + webId.hostname);
   assert.match(created.atproto?.did || '', /^did:plc:[a-z2-7]{24}$/);
@@ -86,7 +86,7 @@ async function run({ base: rawBase, enrollment, password, username, email, confi
       solid: {enabled:true}, activitypub:{enabled:true}, atproto:{enabled:true,didMethod:'plc'} }
   });
   const identity = validateIdentity(created, username, base);
-  const actor = await request(base, identity.webId, {headers:{Accept:'application/activity+json'}});
+  const actor = await request(base, identity.webId.split('#')[0], {headers:{Accept:'application/activity+json'}});
   assert.equal(actor.id || actor['@id'], identity.webId);
   assert.equal(actor.preferredUsername, username);
   for (const field of ['inbox','outbox']) {

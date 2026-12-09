@@ -366,6 +366,8 @@ const NATIVE_SQL=Object.freeze({
       'SELECT paper_account_reservation_proof.hosted_recover_native_account($1,$2,$3,$4,$5,$6,$7,$8,$9) AS id'
   }),
   'native-identity':Object.freeze({
+    'hosted_native_identity_storage_current(text,text,bytea,bytea,uuid,uuid,uuid,uuid)':
+      'SELECT paper_account_reservation_proof.hosted_native_identity_storage_current($1,$2,$3,$4,$5,$6,$7,$8) AS ok',
     'hosted_claim_native_identity(text,text,bytea,bytea,uuid,uuid)':
       'SELECT * FROM paper_account_reservation_proof.hosted_claim_native_identity($1,$2,$3,$4,$5,$6)',
     'hosted_native_identity_current(text,text,bytea,bytea,uuid,uuid)':

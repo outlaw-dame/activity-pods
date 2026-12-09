@@ -13,6 +13,41 @@ REVOKE SELECT,INSERT ON paper_atproto_authority.identities,paper_atproto_authori
 REVOKE USAGE ON SCHEMA paper_atproto_authority FROM paper_atproto_authority_importer;
 GRANT USAGE ON SCHEMA paper_account_reservation_proof TO paper_atproto_authority_importer;
 
+-- Exact one-reservation readback, also reused by the import CAS. No
+-- identity enumeration, consent access or private credential material.
+CREATE FUNCTION paper_account_reservation_proof.hosted_read_managed_genesis(
+  p_provider text,p_app text,p_app_uri text,p_reservation uuid
+) RETURNS TABLE(webid text,username text,did text,head_cid text,root_cid text,rev text,commit_block bytea,root_block bytea)
+LANGUAGE plpgsql VOLATILE STRICT SECURITY DEFINER SET search_path=pg_catalog,pg_temp SET lock_timeout='2s' AS $$
+DECLARE r paper_account_reservation_proof.reservations%ROWTYPE;
+BEGIN
+  PERFORM paper_account_reservation_proof.hosted_scope_quota(p_provider,p_app);
+  SELECT * INTO r FROM paper_account_reservation_proof.reservations
+    WHERE reservation_id=p_reservation AND provider_id=p_provider AND app_client_id=p_app
+      AND v4_app_client_id=p_app_uri FOR UPDATE;
+  IF NOT FOUND THEN RETURN; END IF;
+  PERFORM 1 FROM paper_account_reservation_proof.hosted_pending_native_owner(
+    p_provider,p_app,p_app_uri,p_reservation,NULL,NULL,NULL,r.expected_webid,r.username);
+  IF NOT FOUND THEN RETURN; END IF;
+  PERFORM 1 FROM paper_account_reservation_proof.hosted_reservation_scopes
+    WHERE login_name='paper_hosted_native_identity_login' AND provider_id=p_provider AND app_client_id=p_app FOR SHARE;
+  IF NOT FOUND THEN RETURN; END IF;
+  RETURN QUERY SELECT r.expected_webid,r.username,h.did,h.head_cid,h.root_cid,h.rev,cb.block,rb.block
+    FROM paper_atproto_repo_proof.repos h
+    JOIN paper_atproto_repo_proof.rdf_projection_jobs j ON j.account_id=h.account_id AND j.did=h.did
+      AND j.head_cid=h.head_cid AND j.root_cid=h.root_cid AND j.rev=h.rev AND j.generation=h.generation
+    JOIN paper_atproto_repo_proof.blocks cb ON cb.did=h.did AND cb.cid=h.head_cid
+    JOIN paper_atproto_repo_proof.blocks rb ON rb.did=h.did AND rb.cid=h.root_cid
+    JOIN paper_atproto_repo_proof.native_event_outbox e ON e.did=h.did AND e.commit_cid=h.head_cid AND e.rev=h.rev
+    WHERE h.account_id=r.expected_webid AND h.generation=1 AND j.state='pending' AND j.lease_epoch=0
+      AND j.lease_owner IS NULL AND j.lease_until IS NULL AND j.applied_at IS NULL
+      AND e.status='pending' AND e.blocked_at IS NULL AND e.kind='at.commit.v1'
+      AND octet_length(cb.block)+octet_length(rb.block)<=126976
+    FOR SHARE OF h,j,cb,rb,e;
+END $$;
+REVOKE ALL ON FUNCTION paper_account_reservation_proof.hosted_read_managed_genesis(text,text,text,uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION paper_account_reservation_proof.hosted_read_managed_genesis(text,text,text,uuid) TO paper_atproto_authority_importer;
+
 -- The dedicated verifier role is trusted to obtain the actual directory
 -- operation and independently verify its signature and repository CAR.
 -- The digest is NOT a proof by itself. Check that its first 120 bits encode
@@ -22,7 +57,7 @@ CREATE FUNCTION paper_account_reservation_proof.hosted_import_managed_identity(
   p_did text,p_head text,p_root text,p_rev text,p_operation_sha bytea
 ) RETURNS boolean LANGUAGE plpgsql VOLATILE STRICT SECURITY DEFINER SET search_path=pg_catalog,pg_temp
 SET lock_timeout='2s' AS $$
-DECLARE r paper_account_reservation_proof.reservations%ROWTYPE; encoded text:='';
+DECLARE encoded text:='';
   alphabet constant text:='abcdefghijklmnopqrstuvwxyz234567'; word integer; bitpos integer; changed integer;
 BEGIN
   IF octet_length(p_operation_sha)<>32 OR p_operation_sha=decode(repeat('00',32),'hex')
@@ -35,32 +70,8 @@ BEGIN
     encoded:=encoded||substr(alphabet,(word&31)+1,1);
   END LOOP;
   IF p_did<>'did:plc:'||encoded THEN RETURN false; END IF;
-  PERFORM paper_account_reservation_proof.hosted_scope_quota(p_provider,p_app);
-  SELECT * INTO r FROM paper_account_reservation_proof.reservations
-    WHERE reservation_id=p_reservation AND provider_id=p_provider AND app_client_id=p_app
-      AND v4_app_client_id=p_app_uri FOR UPDATE;
-  IF NOT FOUND THEN RETURN false; END IF;
-  PERFORM 1 FROM paper_account_reservation_proof.hosted_pending_native_owner(
-    p_provider,p_app,p_app_uri,p_reservation,NULL,NULL,NULL,p_webid,p_username);
-  IF NOT FOUND THEN RETURN false; END IF;
-  -- The native identity writer must still be approved; this verifier cannot
-  -- reintroduce identity after withdrawal of either principal.
-  PERFORM 1 FROM paper_account_reservation_proof.hosted_reservation_scopes
-    WHERE login_name='paper_hosted_native_identity_login' AND provider_id=p_provider AND app_client_id=p_app FOR SHARE;
-  IF NOT FOUND THEN RETURN false; END IF;
-  PERFORM 1 FROM paper_atproto_repo_proof.repos h
-    JOIN paper_atproto_repo_proof.rdf_projection_jobs j ON j.account_id=h.account_id AND j.did=h.did
-      AND j.head_cid=h.head_cid AND j.root_cid=h.root_cid AND j.rev=h.rev AND j.generation=h.generation
-    WHERE h.account_id=p_webid AND h.did=p_did AND h.head_cid=p_head AND h.root_cid=p_root AND h.rev=p_rev
-      AND h.generation=1 AND j.state='pending' AND j.lease_epoch=0
-      AND j.lease_owner IS NULL AND j.lease_until IS NULL AND j.applied_at IS NULL FOR SHARE OF h,j;
-  IF NOT FOUND THEN RETURN false; END IF;
-  PERFORM 1 FROM paper_atproto_repo_proof.blocks WHERE did=p_did AND cid=p_head FOR SHARE;
-  IF NOT FOUND THEN RETURN false; END IF;
-  PERFORM 1 FROM paper_atproto_repo_proof.blocks WHERE did=p_did AND cid=p_root FOR SHARE;
-  IF NOT FOUND THEN RETURN false; END IF;
-  PERFORM 1 FROM paper_atproto_repo_proof.native_event_outbox WHERE did=p_did AND commit_cid=p_head
-    AND rev=p_rev AND status='pending' AND blocked_at IS NULL FOR SHARE;
+  PERFORM 1 FROM paper_account_reservation_proof.hosted_read_managed_genesis(p_provider,p_app,p_app_uri,p_reservation) g
+    WHERE g.webid=p_webid AND g.username=p_username AND g.did=p_did AND g.head_cid=p_head AND g.root_cid=p_root AND g.rev=p_rev;
   IF NOT FOUND THEN RETURN false; END IF;
   INSERT INTO paper_atproto_authority.identities(owner_webid,did,state,managed,revision,source_proof_sha256)
     VALUES(p_webid,p_did,'active',true,1,p_operation_sha)

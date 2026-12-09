@@ -3,54 +3,18 @@
  * Existing signed provider deployment, pinned PG TLS and scoped SQL roles
  * are authoritative. Config contains two independent role passwords.
  */
-import crypto from 'node:crypto';
-import mode from '../../utils/paper-release-mode.js';
-import scope from '../../utils/paper-deployment-scope.js';
+import {loadHostedProviderRoleConfig} from './hosted-provider-role-config.mjs';
 import {openHostedNativeSql} from './account-reservation-authority.mjs';
 import {makeHostedNativeAccountWriter,makeHostedNativeIdentityWriter,
   makeHostedNativeAccountContinuation,makeHostedIdentityContinuation} from './hosted-native-account-continuation.mjs';
-const LOGIN=Object.freeze({'native-signup':'paper_hosted_native_signup_login','native-identity':'paper_hosted_native_identity_login'});
-const digest=x=>crypto.createHash('sha256').update(x,'utf8').digest('hex');
 function deny(){throw Object.assign(Error('Hosted native provider runtime refused'),{code:'HOSTED_NATIVE_PROVIDER_RUNTIME_REFUSED',retryable:false});}
-function exact(o,keys){return o&&Object.getPrototypeOf(o)===Object.prototype&&Object.keys(o).length===keys.length&&keys.every(k=>Object.hasOwn(o,k));}
 
 export function loadHostedNativeProviderConfig(){
   try{
-    const authorization=mode.hostedStagingAuthorization();
-    if(!authorization?.postgresCaSha256)deny();
-    const files=[process.env.PAPER_STAGING_AUTHORIZATION_FILE,process.env.PAPER_PROVIDER_NATIVE_CONFIG_FILE,process.env.PAPER_PROVIDER_POSTGRES_CA_FILE];
-    const snapshots=files.map(f=>digest(mode.readOwnerOnlyFile(f)));
-    const raw=mode.readOwnerOnlyFile(files[1]),data=JSON.parse(raw);
-    if(!exact(data,['appClientId','signupPostgresDsn','identityPostgresDsn']))deny();
-    const app=new URL(data.appClientId);
-    if(app.href!==data.appClientId||app.origin!==authorization.origins.callback||
-       app.username||app.password||app.search||app.hash||data.appClientId.length>256)deny();
-    const ssl=scope.postgresTls();
-    const settings=Object.freeze(Object.fromEntries(Object.entries(LOGIN).map(([role,login])=>{
-      const dsn=data[role==='native-signup'?'signupPostgresDsn':'identityPostgresDsn'];
-      if(typeof dsn!=='string'||dsn.length>2048||!scope.isScopedPostgresUrl(dsn,login))deny();
-      const url=new URL(dsn),password=decodeURIComponent(url.password);
-      if(password.length<32||password.length>256)deny();
-      for(let i=0;i<password.length;i++){
-        const code=password.charCodeAt(i);
-        if(code<32||code===127)deny();
-      }
-      return [role,Object.freeze({host:authorization.postgres.host,port:5432,database:authorization.postgres.database,user:login,password,
-        ssl,max:2,connectionTimeoutMillis:2500,statement_timeout:4000,query_timeout:5000,idleTimeoutMillis:5000,allowExitOnIdle:true})];
-    })));
-    if(settings['native-signup'].password===settings['native-identity'].password)deny();
-    const bound=JSON.stringify(authorization);
-    const assertCurrent=()=>{
-      try{
-        if(JSON.stringify(mode.hostedStagingAuthorization())!==bound||
-           [process.env.PAPER_STAGING_AUTHORIZATION_FILE,process.env.PAPER_PROVIDER_NATIVE_CONFIG_FILE,process.env.PAPER_PROVIDER_POSTGRES_CA_FILE]
-             .some((f,i)=>f!==files[i]||digest(mode.readOwnerOnlyFile(f))!==snapshots[i]))deny();
-        if(scope.postgresTls().ca!==ssl.ca)deny();
-      }catch{deny();}
-      return true;
-    };
-    assertCurrent();
-    return Object.freeze({authorization,appClientId:data.appClientId,assertCurrent,settings});
+    return loadHostedProviderRoleConfig({filenameKey:'PAPER_PROVIDER_NATIVE_CONFIG_FILE',roles:{
+      'native-signup':{login:'paper_hosted_native_signup_login',field:'signupPostgresDsn'},
+      'native-identity':{login:'paper_hosted_native_identity_login',field:'identityPostgresDsn'}
+    }});
   }catch{deny();}
 }
 

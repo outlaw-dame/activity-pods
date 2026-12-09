@@ -184,7 +184,18 @@ EOF
 EOF
   ) || fail
   # Refuse unexpected persisted assemblers and foreign/native data.
-  [ ! -e /fuseki/config.ttl ] && [ ! -L /fuseki/config.ttl ] || fail
+  # Fuseki 3.17 copies its bundled config.ttl if absent. Install the
+  # exact reviewed assembler on FIRST boot and compare on EVERY restart.
+  # Never accept a changed config or silently rewrite a persisted one.
+  [ ! -L /fuseki/config.ttl ] || fail
+  if [ "$fresh" = fresh ]; then
+    (set -C; cat "$private/protected.ttl" > /fuseki/config.ttl) || fail
+  fi
+  [ -f /fuseki/config.ttl ] && cmp -s "$private/protected.ttl" /fuseki/config.ttl || fail
+  if [ -e /fuseki/system_files ]; then
+    [ -d /fuseki/system_files ] && [ ! -L /fuseki/system_files ] &&
+      [ -z "$(find /fuseki/system_files -mindepth 1 -print -quit)" ] || fail
+  fi
   if [ -e /fuseki/configuration ]; then
     [ -d /fuseki/configuration ] && [ ! -L /fuseki/configuration ] &&
       [ -z "$(find /fuseki/configuration -mindepth 1 -print -quit)" ] || fail
@@ -237,6 +248,6 @@ if [ "$native" -eq 1 ]; then
   exec /opt/java/openjdk/bin/java $JVM_ARGS -cp "$cp" org.apache.jena.fuseki.cmd.FusekiCmd --jetty-config="$private/jetty.xml"
 fi
 if [ "$protected" -eq 1 ]; then
-  exec /jena-fuseki/fuseki-server --config="$private/protected.ttl" --jetty-config="$private/jetty.xml"
+  exec /jena-fuseki/fuseki-server --config=/fuseki/config.ttl --jetty-config="$private/jetty.xml"
 fi
 exec /jena-fuseki/fuseki-server --jetty-config="$private/jetty.xml"

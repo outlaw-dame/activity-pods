@@ -470,8 +470,9 @@ test('canonical coordinator: actual restricted SQL, durable fence and no duplica
     // Retire the raw local canonical roles before activating the function-
     // only hosted adapter. The same ledger and v4 binder are used.
     const atomicMigration=await fs.readFile(path.join(__dirname,'../candidates/atproto-signed-repo-proof/pg-hosted-canonical-signup-admission.sql'),'utf8');
-    await assert.rejects(owner.query(atomicMigration), /Local canonical signup writer roles still have members/);
-    await owner.query('ROLLBACK'); // failed multi-statement migration must be rolled back
+    const migrationClient=await owner.connect();
+    try { await assert.rejects(migrationClient.query(atomicMigration), /Local canonical signup writer roles still have members/); }
+    finally { try { await migrationClient.query('ROLLBACK'); } finally { migrationClient.release(); } }
     await admin.query('REVOKE paper_account_signup_reserver FROM '+logins[2]);
     await admin.query('REVOKE paper_account_bridge_binder FROM '+logins[3]);
     await owner.query(atomicMigration);

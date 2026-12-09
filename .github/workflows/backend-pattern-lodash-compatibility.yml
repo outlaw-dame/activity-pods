@@ -1,0 +1,63 @@
+name: Disposable pattern engine and Lodash compatibility
+on:
+  push:
+    branches: [chore/backend-pattern-lodash-compatibility-proof]
+    paths:
+      - .github/workflows/backend-pattern-lodash-compatibility.yml
+      - pod-provider/backend/candidates/pattern-lodash-*.cjs
+permissions:
+  contents: read
+jobs:
+  proof:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - name: Prepare minimal targeted dependency records and verify npm
+        working-directory: pod-provider/backend
+        run: |
+          set -euo pipefail
+          node candidates/pattern-lodash-lock-candidate.cjs
+          git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
+          git config --global --add url."https://github.com/".insteadOf "git@github.com:"
+          npm ci --ignore-scripts --no-audit --no-fund --fetch-retries=2 --fetch-timeout=60000
+          node candidates/pattern-lodash-compatibility.cjs
+          rm -rf node_modules
+          git diff --stat
+      - name: Build and test actual frozen Yarn runtime
+        run: |
+          set -euo pipefail
+          docker build -f pod-provider/docker/backend.dockerfile -t pattern-candidate:proof pod-provider
+          docker run --rm --network none --entrypoint node pattern-candidate:proof candidates/pattern-lodash-compatibility.cjs
+          docker run --rm --network none --entrypoint node pattern-candidate:proof candidates/critical-utility-compatibility.cjs candidate
+          docker run --rm --network none --entrypoint node pattern-candidate:proof candidates/mail-transport-compatibility.cjs 10.0.6
+      - name: Inventory actual candidate
+        uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439
+        with:
+          image: docker:pattern-candidate:proof
+          output-format: json
+          output-file: ${{ runner.temp }}/pattern-scan.json
+          severity-cutoff: high
+          only-fixed: false
+          fail-build: false
+          cache-db: false
+      - name: Reject high or critical matches for targeted pattern engines
+        run: |
+          set -euo pipefail
+          node -e 'const m=require(process.env.RUNNER_TEMP+"/pattern-scan.json").matches;const hits=m.filter(x=>["minimatch","brace-expansion"].includes(x.artifact.name)&&["High","Critical"].includes(x.vulnerability.severity));console.log("Pattern engine high/critical matches:",hits.length);if(hits.length)process.exit(1)'
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: pattern-lodash-proof-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/pattern-scan.json
+            pod-provider/backend/package.json
+            pod-provider/backend/package-lock.json
+            pod-provider/backend/yarn.lock
+          if-no-files-found: error
+          retention-days: 7

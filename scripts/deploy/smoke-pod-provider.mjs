@@ -55,7 +55,7 @@ const json = (res, label) => {
   }
 };
 
-export async function smoke({ base, frontend, readyTimeoutMs = 300_000, log = console.log, allowHttp = false }) {
+export async function smoke({ base, frontend, readyTimeoutMs = 300_000, log = console.log, allowHttp = false, requireClosedSignup = false }) {
   const origin = originOf(base, 'POD_BASE_URL', allowHttp);
   const results = [];
   const check = async (name, fn) => {
@@ -64,35 +64,63 @@ export async function smoke({ base, frontend, readyTimeoutMs = 300_000, log = co
     log(`ok - ${name}`);
   };
 
-  // Readiness: the first deploy runs migrations and SemApps bootstrap.
+  // Dynamic routes can register before their backing services finish startup.
+  // Share one bounded budget across discovery and the document itself. Retry
+  // transport failures and transient startup statuses only; schema, origin
+  // and security assertions are never retried or converted into success.
   const deadline = Date.now() + readyTimeoutMs;
-  let discovery;
-  for (;;) {
-    try {
-      discovery = json(await get(`${origin}/.well-known/nodeinfo`), 'NodeInfo discovery');
-      break;
-    } catch (error) {
-      if (Date.now() > deadline) throw new Error(`backend not ready after ${readyTimeoutMs / 1000} s: ${error.message}`);
-      await sleep(5000);
+  const readinessJson = async (url, label) => {
+    let delay = 250;
+    for (;;) {
+      let res;
+      let reason;
+      try {
+        res = await get(url, { timeoutMs: Math.max(1, Math.min(10_000, deadline - Date.now())) });
+      } catch (error) {
+        // Fetch/stream transport errors are transient; the explicit byte cap
+        // or another unexpected local failure is not.
+        if (!(error instanceof TypeError) && !["TimeoutError", "AbortError"].includes(error?.name)) throw error;
+        reason = error.message;
+      }
+      if (res && ![404, 408, 429, 500, 502, 503, 504].includes(res.status)) return json(res, label);
+      if (res) reason = `${label}: HTTP ${res.status}`;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw new Error(`backend not ready: ${reason}`);
+      await sleep(Math.min(remaining, delay));
+      delay = Math.min(5000, delay * 2);
     }
-  }
+  };
+  const discovery = await readinessJson(`${origin}/.well-known/nodeinfo`, 'NodeInfo discovery');
 
   await check('NodeInfo discovery and document', async () => {
     const link = discovery?.links?.find(l => typeof l?.href === 'string' && /nodeinfo\.diaspora\.software\/ns\/schema\//.test(l.rel));
     assert.ok(link, 'NodeInfo discovery lists no schema link');
     assert.equal(new URL(link.href).origin, origin, 'NodeInfo document must be on this origin');
-    const doc = json(await get(link.href), 'NodeInfo document');
+    const doc = await readinessJson(link.href, 'NodeInfo document');
     assert.equal(typeof doc?.software?.name, 'string', 'NodeInfo has no software name');
     assert.ok(doc?.protocols?.includes?.('activitypub'), 'NodeInfo does not list activitypub');
+    if (requireClosedSignup) assert.equal(doc.openRegistrations, false, 'NodeInfo must advertise closed registrations');
   });
 
+  if (requireClosedSignup) {
+    await check('provider advertises closed account provisioning', async () => {
+      const res = await get(`${origin}/.well-known/provider-capabilities`);
+      const document = json(res, 'provider capabilities');
+      const capabilities = Array.isArray(document?.capabilities) ? document.capabilities.filter(c => c?.id === 'provider.account.provisioning') : [];
+      assert.equal(capabilities.length, 1, 'exactly one account provisioning capability required');
+      assert.equal(capabilities[0].status, 'disabled', 'account provisioning must be disabled');
+      assert.equal(document?.security?.failClosed, true, 'provider must advertise fail-closed security');
+      assert.match(res.headers.get('cache-control') || '', /(?:^|,)\s*no-store\s*(?:,|$)/i, 'capability response must not be cached');
+    });
+  }
+
   await check('OIDC discovery and public signing keys', async () => {
-    const oidc = json(await get(`${origin}/.well-known/openid-configuration`), 'OIDC discovery');
+    const oidc = await readinessJson(`${origin}/.well-known/openid-configuration`, 'OIDC discovery');
     assert.equal(oidc.issuer, `${origin}/`, 'OIDC issuer must be this origin');
     for (const key of ['authorization_endpoint', 'token_endpoint', 'jwks_uri']) {
       assert.equal(new URL(oidc[key]).origin, origin, `OIDC ${key} must stay on this origin`);
     }
-    const jwks = json(await get(oidc.jwks_uri), 'JWKS');
+    const jwks = await readinessJson(oidc.jwks_uri, 'JWKS');
     assert.ok(Array.isArray(jwks.keys) && jwks.keys.length > 0, 'JWKS has no keys');
     for (const key of jwks.keys) {
       for (const field of ['d', 'p', 'q', 'dp', 'dq', 'qi', 'k']) {
@@ -129,7 +157,8 @@ if (import.meta.url === pathToFileURL(process.argv[1] || '').href) {
   smoke({
     base: process.env.POD_BASE_URL,
     frontend: process.env.FRONTEND_URL || '',
-    readyTimeoutMs: Number(process.env.READY_TIMEOUT_MS) || 300_000
+    readyTimeoutMs: Number(process.env.READY_TIMEOUT_MS) || 300_000,
+    requireClosedSignup: process.env.REQUIRE_CLOSED_SIGNUP === 'true'
   })
     .then(async results => {
       if (process.env.GITHUB_STEP_SUMMARY) {

@@ -5,12 +5,12 @@ name: Pod provider delivery
 # and only after someone approves the `production` environment in GitHub.
 #
 # Setup (variables, secrets, environments): docs/deploy/staging-and-production.md
-# Until the `staging` environment is configured, the deploy steps are skipped
-# with a notice; the images are still built and published.
+# A requested deploy fails if staging is not configured. Hosted integration
+# pushes publish candidates only and do not request deployment.
 
 on:
   push:
-    branches: [master]
+    branches: [master, feat/paper-hosted-staging-release-mode]
     paths:
       - 'pod-provider/backend/**'
       - 'pod-provider/frontend/**'
@@ -18,11 +18,14 @@ on:
       - 'scripts/deploy/**'
       - '.github/workflows/pod-provider-delivery.yml'
       - '.github/workflows/pod-provider-deploy.yml'
+  # Hosted integration pushes publish candidates only; never auto-deploy them.
   # Pull requests build both images without publishing them, so a broken
   # Dockerfile shows up before merge. Nothing is deployed from a pull request.
   pull_request:
-    branches: [master]
+    branches: [master, feat/paper-hosted-staging-release-mode]
     paths:
+      - 'pod-provider/backend/services/nodeinfo.mts'
+      - 'pod-provider/backend/services/provider-capabilities.service.js'
       - 'pod-provider/docker/**'
       - 'pod-provider/backend/package.json'
       - 'pod-provider/backend/yarn.lock'
@@ -39,6 +42,11 @@ on:
         description: 'Branch of this repository to put on staging (production only ever takes master)'
         required: false
         default: ''
+      publish_only:
+        description: 'Build and publish immutable candidates without deploying'
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -59,8 +67,109 @@ jobs:
           node-version: 22
       - run: node --test scripts/deploy/*.test.mjs
 
+  # Untrusted PR builds must not receive package publication permission.
+  build-pr:
+    name: Build images (read-only PR)
+    if: github.event_name == 'pull_request'
+    needs: deploy-tooling
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - name: Build backend without publishing
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: pod-provider
+          file: pod-provider/docker/backend.dockerfile
+          platforms: linux/amd64
+          load: true
+          tags: pod-backend-candidate:proof
+          push: false
+          provenance: false
+          cache-from: type=gha,scope=pod-backend
+      - name: Build frontend without publishing
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: pod-provider
+          file: pod-provider/docker/frontend.dockerfile
+          platforms: linux/amd64
+          load: true
+          tags: pod-frontend-candidate:proof
+          push: false
+          provenance: false
+          cache-from: type=gha,scope=pod-frontend
+
+      - name: Verify actual Node runtime and isolated frontend startup
+        run: |
+          set -euo pipefail
+          for image in pod-backend-candidate:proof pod-frontend-candidate:proof; do
+            docker run --rm --network none --entrypoint node "$image" -e 'if (Number(process.versions.node.split(".")[0]) !== 22) process.exit(1); console.log(process.versions.node)'
+          done
+          # Exercise the actual backend runtime, not the dependency builder.
+          # Native authentication regression with synthetic passwords only.
+          docker run --rm --network none --entrypoint node pod-backend-candidate:proof candidates/bcrypt6-compatibility-proof.cjs new-create /tmp/bcrypt-fixtures.json
+          # Preserve the exercised scoped dependency and mail compatibility contracts.
+          docker run --rm --network none --entrypoint node pod-backend-candidate:proof candidates/critical-utility-compatibility.cjs candidate
+          docker run --rm --network none --entrypoint node pod-backend-candidate:proof candidates/mail-transport-compatibility.cjs 10.0.6
+          docker run --rm --network none --entrypoint node pod-backend-candidate:proof -e 'const fs=require("node:fs");for(const p of ["node_modules/@mapbox/node-pre-gyp","node_modules/tar"])if(fs.existsSync(p))throw Error("obsolete bcrypt installation tooling: "+p)'
+          docker image inspect --format '{{.Size}}' pod-backend-candidate:proof
+          docker run --rm --network none --entrypoint node pod-backend-candidate:proof -e 'const fs=require("node:fs"); for(const p of ["/usr/local/lib/node_modules/npm","/usr/local/bin/npm","/usr/local/bin/yarn","/usr/bin/yarn","/usr/bin/gcc","/usr/bin/make","/usr/bin/ld","/usr/bin/pip3","/usr/bin/nano"]) if(fs.existsSync(p)) throw Error("unexpected runtime build tool: "+p); for(const p of ["/usr/local/bin/pm2-runtime","/app/backend/scripts/run-moleculer-fabric.js"]) if(!fs.statSync(p).isFile()) throw Error("missing runtime entrypoint: "+p)'
+          docker run --rm --network none --entrypoint node pod-backend-candidate:proof -e 'const sharp=require("sharp"); (async()=>{const b=await sharp({create:{width:1,height:1,channels:3,background:"red"}}).png().toBuffer(); if((await sharp(b).metadata()).width!==1) throw Error("Sharp native probe failed"); const {Store}=require("oxigraph"); const s=new Store(); s.load("<urn:s> <urn:p> <urn:o> .",{format:"application/n-triples"}); if(s.query("ASK { <urn:s> <urn:p> <urn:o> }")!==true) throw Error("Oxigraph probe failed")})().catch(e=>{console.error(e);process.exitCode=1})'
+          cid="$(docker run -d --network none -e PORT=18080 -e REACT_APP_CONFIG_URL=https://pods.example.invalid/.well-known/config.js pod-frontend-candidate:proof)"
+          trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
+          passed=false
+          for delay in 1 2 4 8 8; do
+            if docker exec "$cid" node -e 'fetch("http://127.0.0.1:18080/", {signal: AbortSignal.timeout(3000)}).then(async r => {const html=await r.text(); if(!r.ok || !html.includes("<div id=\"root\"></div>") || !html.includes("https://pods.example.invalid/.well-known/config.js")) process.exitCode=1}).catch(()=>{process.exitCode=1})'; then
+              passed=true; break
+            fi
+            sleep "$delay"
+          done
+          test "$passed" = true
+          # Inspect the real final filesystem and reject unsafe startup config.
+          docker exec "$cid" node -e 'const fs=require("node:fs"); if(process.getuid()===0 || ["/app/frontend/node_modules","/usr/local/lib/node_modules/npm","/usr/bin/gcc","/usr/bin/python3"].some(p=>fs.existsSync(p))) process.exit(1)'
+          if docker run --rm --network none -e REACT_APP_CONFIG_URL=javascript:alert pod-frontend-candidate:proof true; then exit 1; fi
+          if docker run --rm --network none -e REACT_APP_CONFIG_URL= pod-frontend-candidate:proof true; then exit 1; fi
+
+      - name: Inventory backend candidate vulnerabilities
+        if: success() || failure()
+        uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439 # v7.4.2
+        with:
+          image: docker:pod-backend-candidate:proof
+          output-format: json
+          output-file: ${{ runner.temp }}/backend-scan.json
+          severity-cutoff: high
+          only-fixed: false
+          fail-build: false
+          cache-db: false
+      - name: Inventory frontend candidate vulnerabilities
+        if: success() || failure()
+        uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439 # v7.4.2
+        with:
+          image: docker:pod-frontend-candidate:proof
+          output-format: json
+          output-file: ${{ runner.temp }}/frontend-scan.json
+          severity-cutoff: high
+          only-fixed: false
+          fail-build: false
+          cache-db: false
+      - name: Retain candidate scan reports
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pod-pr-vulnerability-inventory
+          path: ${{ runner.temp }}/*-scan.json
+          if-no-files-found: error
+          retention-days: 30
+
   build:
-    name: Build images
+    name: Build and publish images
+    if: github.event_name != 'pull_request'
     needs: deploy-tooling
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -149,10 +258,75 @@ jobs:
           BACKEND_DIGEST: ${{ steps.backend.outputs.digest }}
           FRONTEND_DIGEST: ${{ steps.frontend.outputs.digest }}
 
-  staging:
-    name: Staging
+      - name: Write immutable candidate manifest
+        run: |
+          set -euo pipefail
+          jq -n --arg sha "$SHA" --arg backend "$BACKEND" --arg frontend "$FRONTEND" \
+            '{schemaVersion:1,sourceRevision:$sha,images:{podBackend:$backend,podFrontend:$frontend}}' > "$RUNNER_TEMP/candidate.json"
+        env:
+          SHA: ${{ steps.rev.outputs.sha }}
+          BACKEND: ${{ steps.out.outputs.backend }}
+          FRONTEND: ${{ steps.out.outputs.frontend }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pod-candidate-${{ steps.rev.outputs.sha }}
+          path: ${{ runner.temp }}/candidate.json
+          if-no-files-found: error
+          retention-days: 30
+
+  qualify:
+    name: Qualify published ${{ matrix.component }} digest
     needs: build
     if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      packages: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - component: backend
+            image: ${{ needs.build.outputs.backend }}
+          - component: frontend
+            image: ${{ needs.build.outputs.frontend }}
+    steps:
+      - name: Pull exact candidate digest
+        env:
+          IMAGE: ${{ matrix.image }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          [[ "$IMAGE" =~ ^ghcr\.io/outlaw-dame/[a-z0-9-]+@sha256:[0-9a-f]{64}$ ]]
+          trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker pull --platform linux/amd64 "$IMAGE"
+          docker image inspect --format '{{.Id}} {{.RepoDigests}}' "$IMAGE"
+      - name: Block high or critical findings on the published artifact
+        uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439 # v7.4.2
+        with:
+          image: docker:${{ matrix.image }}
+          output-format: json
+          output-file: ${{ runner.temp }}/qualified-scan.json
+          severity-cutoff: high
+          only-fixed: false
+          fail-build: true
+          cache-db: false
+      - name: Retain exact-digest vulnerability report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pod-qualification-${{ matrix.component }}-${{ needs.build.outputs.sha }}
+          path: ${{ runner.temp }}/qualified-scan.json
+          if-no-files-found: error
+          retention-days: 30
+
+  staging:
+    name: Staging
+    needs: [build, qualify]
+    # Candidate publication on the hosted integration branch is not a deploy.
+    if: (github.event_name == 'workflow_dispatch' && !inputs.publish_only) || (github.event_name == 'push' && github.ref == 'refs/heads/master')
     uses: ./.github/workflows/pod-provider-deploy.yml
     with:
       environment: staging
@@ -160,6 +334,7 @@ jobs:
       backend_image: ${{ needs.build.outputs.backend }}
       frontend_image: ${{ needs.build.outputs.frontend }}
       rollback_on_failure: false
+      require_closed_signup: ${{ github.ref == 'refs/heads/feat/paper-hosted-staging-release-mode' || inputs.ref == 'feat/paper-hosted-staging-release-mode' }}
     secrets: inherit
 
   production:

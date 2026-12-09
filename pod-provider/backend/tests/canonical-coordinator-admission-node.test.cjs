@@ -381,6 +381,92 @@ test('canonical coordinator: actual restricted SQL, durable fence and no duplica
     await assert.rejects(admission.admit(drift.request));
     await owner.query(`REVOKE EXECUTE ON FUNCTION paper_account_reservation_proof.canonical_signup_is_fenced(uuid) FROM ${logins[2]}`);
     assert.equal((await owner.query('SELECT count(*)::int AS n FROM paper_account_candidate.accounts')).rows[0].n, 3);
+    // Compose the authenticated hosted coordinator message protocol with the
+    // REAL existing restricted canonical admission and independent issuer
+    // lease. No synthetic ready flag or manual journal row creation.
+    const { makeHostedCoordinatorProtocol,createHostedReserveRequest,verifyHostedReserveResponse,
+      createHostedConsumeRequest,verifyHostedConsumeResponse } = await import('../candidates/atproto-signed-repo-proof/hosted-coordinator-protocol.mjs');
+    const { signScopedDatasetClaim } = await import('../candidates/atproto-signed-repo-proof/dataset-claim-codec.mjs');
+    const providerOrigin = 'https://paper.example.org';
+    const keys = crypto.generateKeyPairSync('ed25519');
+    const secret = crypto.randomBytes(32).toString('base64url');
+    const protoOptions = { secret,publicKey:keys.publicKey,providerOrigin };
+    // Switch to the hosted SQL scopes only after all prior local tests.
+    // The migration explicitly refuses any remaining fixture membership.
+    await admin.query('REVOKE paper_account_proof_worker FROM '+logins[0]);
+    await admin.query('REVOKE paper_account_proof_issuer FROM '+logins[1]);
+    const hostedMigration = await fs.readFile(path.join(__dirname,'../candidates/atproto-signed-repo-proof/pg-hosted-precompletion-role.sql'),'utf8');
+    for(const match of hostedMigration.matchAll(/CREATE ROLE ([a-z_]+)/g)){
+      if(!(await admin.query('SELECT 1 FROM pg_roles WHERE rolname=$1',[match[1]])).rowCount)createdRoles.push(match[1]);
+    }
+    await owner.query(hostedMigration);
+    const hostedWorker=await runtime('paper_account_precompletion_worker');
+    const hostedIssuer=await runtime('paper_account_hosted_issuer');
+    for(const pool of [hostedWorker,hostedIssuer]){
+      const login=(await pool.query('SELECT session_user AS login')).rows[0].login;
+      await owner.query('INSERT INTO paper_account_reservation_proof.hosted_reservation_scopes VALUES($1,$2,$3,100)',[login,providerOrigin+'/provider',appScope]);
+    }
+    const keyHash=key=>crypto.createHash('sha256').update('activitypods:account-reservation:key:v1\\0')
+      .update(providerOrigin+'/provider').update('\\0').update(appScope).update('\\0').update(key).digest();
+    const workerAuthority={
+      async reserve(m){
+        const r=await hostedWorker.query('SELECT * FROM paper_account_reservation_proof.hosted_reserve($1,$2,$3,$4,$5,$6,$7,$8)',
+          [providerOrigin+'/provider',m.appClientId,keyHash(m.idempotencyKey),Buffer.from(m.requestFingerprint,'hex'),
+            m.username,providerOrigin+'/'+m.username,m.dailyLimit,120]);
+        const row=r.rows[0];return {outcome:row.outcome,reservationId:row.reservation_id,fenceToken:row.fence_token};
+      },
+      async startSideEffects(f){
+        return (await hostedWorker.query('SELECT paper_account_reservation_proof.hosted_start_side_effects($1,$2,$3,$4,$5) AS ok',
+          [providerOrigin+'/provider',f.appClientId,keyHash(f.idempotencyKey),f.reservationId,f.fenceToken])).rows[0].ok;
+      },
+      async claimSignup(m){
+        return (await hostedWorker.query('SELECT paper_account_reservation_proof.hosted_claim_signup_once($1,$2,$3,$4,$5,$6,$7) AS ok',
+          [providerOrigin+'/provider',m.appClientId,keyHash(m.idempotencyKey),Buffer.from(m.requestFingerprint,'hex'),
+            m.reservationId,m.username,providerOrigin+'/'+m.username])).rows[0].ok;
+      }
+    };
+    let issued=0;
+    const issue=async(f,dataset)=>{
+      const lease=(await hostedIssuer.query('SELECT paper_account_reservation_proof.hosted_dataset_claim_lease($1,$2,$3,$4,$5,$6) AS lease',
+        [providerOrigin+'/provider',f.appClientId,f.reservationId,f.fenceToken,dataset,providerOrigin+'/'+dataset])).rows[0].lease;
+      assert(lease instanceof Date,'issuer MUST observe durable canonical fence before signing');
+      issued++;
+      const now=Date.now();
+      return signScopedDatasetClaim({version:1,issuer:providerOrigin+'/provider',audience:'urn:activitypods:dataset-admin:v1',
+        dataset,ownerWebid:providerOrigin+'/'+dataset,reservationId:f.reservationId,nonce:f.reservationId,issuedAtMs:now,
+        expiresAtMs:Math.min(now+60000,lease.getTime())},keys.privateKey,providerOrigin);
+    };
+    const freshGrant=()=>({allowed:true,approvedApp:true,verifiedUser:true,capabilityId:'provider.account.provisioning',
+      appClientId,username:'claimtest-'+crypto.randomBytes(6).toString('hex'),idempotencyKey:crypto.randomUUID(),
+      requestFingerprint:crypto.randomBytes(32).toString('hex'),dailyLimit:100});
+    const requestFor=grant=>createHostedReserveRequest({grant,username:grant.username,appClientId,secret});
+    const protocol=makeHostedCoordinatorProtocol({...protoOptions,authority:workerAuthority,issue,admit(){},canonicalAdmission:admission});
+    const grant=freshGrant(),request=requestFor(grant);
+    const concurrent=await Promise.allSettled([protocol.reserve(request),protocol.reserve(request)]);
+    assert.equal(concurrent.filter(x=>x.status==='fulfilled').length,1);
+    const receipt=verifyHostedReserveResponse({request,response:concurrent.find(x=>x.status==='fulfilled').value,...protoOptions});
+    assert.equal(issued,1);
+    const linked=await owner.query(`SELECT r.v4_account_id,r.v4_operation_id,o.state,o.may_have_side_effects,a.username_key
+      FROM paper_account_reservation_proof.reservations r JOIN paper_account_candidate.signup_operations o ON o.operation_id=r.v4_operation_id
+      JOIN paper_account_candidate.accounts a ON a.account_id=o.account_id WHERE r.reservation_id=$1`,[receipt.admission.reservationId]);
+    assert.equal(linked.rowCount,1);
+    assert.equal(linked.rows[0].state,'reconciliation_required');assert.equal(linked.rows[0].may_have_side_effects,true);
+    assert.equal(linked.rows[0].username_key,grant.username);
+    const consume=createHostedConsumeRequest({...receipt,...protoOptions});
+    assert.deepEqual(verifyHostedConsumeResponse({request:consume,response:await protocol.consume(consume),...protoOptions}),{admitted:true});
+    await assert.rejects(protocol.consume(consume));await assert.rejects(protocol.reserve(request));
+    // Observation-only compatibility cannot issue when the real canonical
+    // schema is installed, and a failed binder cannot be replayed.
+    const noBind=makeHostedCoordinatorProtocol({...protoOptions,authority:workerAuthority,issue,admit(){}});
+    await assert.rejects(noBind.reserve(requestFor(freshGrant())));
+    const failureGrant=freshGrant(),failureRequest=requestFor(failureGrant);
+    const failedBind=makeHostedCoordinatorProtocol({...protoOptions,authority:workerAuthority,issue,admit(){},canonicalAdmission:broken});
+    await assert.rejects(failedBind.reserve(failureRequest));await assert.rejects(protocol.reserve(failureRequest));
+    assert.equal(issued,1);
+    assert.equal((await owner.query('SELECT count(*)::int AS n FROM paper_account_candidate.accounts WHERE username_key=$1',[grant.username])).rows[0].n,1);
+    await assert.rejects(hostedWorker.query('SELECT * FROM paper_account_candidate.accounts'),{code:'42501'});
+    await assert.rejects(hostedIssuer.query('SELECT * FROM paper_account_candidate.signup_operations'),{code:'42501'});
+    console.log('HOSTED_CANONICAL_JOURNAL_HANDOFF: restricted PG18 scopes, journal-before-ticket, one claim, no replay or cross-role access');
     const saved = process.env.NODE_ENV; process.env.NODE_ENV = 'production';
     try { assert.throws(() => createCanonicalCoordinatorAdmission(settings)); await assert.rejects(admission.admit(drift.request)); }
     finally { process.env.NODE_ENV = saved; }

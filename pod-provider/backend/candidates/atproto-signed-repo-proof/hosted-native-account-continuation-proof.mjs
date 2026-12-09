@@ -46,6 +46,7 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   finally{try{await rejectedMigration.query('ROLLBACK');}finally{rejectedMigration.release();}}
   await root.query('REVOKE paper_enrollment_identity_binder FROM paper_legacy_enrollment_binder_fixture');
   await root.query(binderMigration);
+  await root.query(await fs.readFile(new URL('./pg-hosted-atomic-enrollment-issue.sql',import.meta.url),'utf8'));
   const identityLogin='paper_hosted_native_identity_login',identityPassword=crypto.randomBytes(32).toString('base64url');
   await root.query('CREATE ROLE '+identityLogin+" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '"+identityPassword+"'");
   await root.query('GRANT paper_hosted_native_identity_writer TO '+identityLogin+' WITH INHERIT TRUE,SET FALSE,ADMIN FALSE');
@@ -262,7 +263,7 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   await root.query('GRANT paper_enrollment_runtime TO '+enrollmentLogin+' WITH INHERIT TRUE,SET FALSE,ADMIN FALSE');
   const enrollmentPool=restricted(enrollmentLogin,enrollmentSecret);
   const {createProviderEnrollmentHandoff}=require('../provider-enrollment-handoff');
-  const token=crypto.randomBytes(32),csrf=crypto.randomBytes(32);
+  const {createProviderBrowserEnrollment}=require('../provider-browser-enrollment');
   const appOrigin=new URL(grant.appClientId).origin,returnUri=appOrigin+'/callback';
   const did='did:plc:'+'b'.repeat(24),handle=grant.username+'.example.test';
   // Existing disposable repository writer produces and independently reads
@@ -283,26 +284,60 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
     for(const key of Object.keys(process.env))delete process.env[key];
     Object.assign(process.env,savedEnv);
   }
-  const bindInput={...pendingInput,did,handle,pds:origin,rootCid:signed.rootCid,rev:signed.rev};
+  const requirements={required:[],optional:[],revision:crypto.randomBytes(32).toString('hex')};
+  const identityInput={...pendingInput,did,handle,pds:origin,rootCid:signed.rootCid,rev:signed.rev};
+  const bindInput={...identityInput,enrollment:{tokenHash:crypto.randomBytes(32),csrfHash:crypto.randomBytes(32),
+    origin:appOrigin,returnUri,requirements}};
   // Mere service assertions, absent authority or pending projection cannot
   // bind a canonical identity. No transition or generation advance.
-  await assert.rejects(identityOne.bindEnrollmentIdentity(bindInput),denied);
+  await assert.rejects(identityOne.bindAndBeginEnrollment(bindInput),denied);
   await root.query('INSERT INTO paper_atproto_authority.identities(owner_webid,did,state,managed,revision,source_proof_sha256) VALUES($1,$2,\'active\',true,1,$3)',
     [pendingInput.webId,did,crypto.randomBytes(32)]);
-  await assert.rejects(identityTwo.bindEnrollmentIdentity(bindInput),denied);
+  await assert.rejects(identityTwo.bindAndBeginEnrollment(bindInput),denied);
   await root.query("UPDATE paper_atproto_repo_proof.rdf_projection_jobs SET state='applied',lease_epoch=1,applied_at=clock_timestamp() WHERE account_id=$1",[pendingInput.webId]);
   for(const delta of [{did:'did:plc:'+'c'.repeat(24)},{rootCid:'bafya'},{rev:'2222222222222'},
     {pds:'https://other.invalid'},{reservationId:crypto.randomUUID()}])
-    await assert.rejects(identityTwo.bindEnrollmentIdentity({...bindInput,...delta}),denied);
+    await assert.rejects(identityTwo.bindAndBeginEnrollment({...bindInput,...delta}),denied);
   await root.query("UPDATE paper_atproto_repo_proof.native_event_outbox SET blocked_at=clock_timestamp() WHERE did=$1",[did]);
-  await assert.rejects(identityOne.bindEnrollmentIdentity(bindInput),denied);
+  await assert.rejects(identityOne.bindAndBeginEnrollment(bindInput),denied);
   await root.query('UPDATE paper_atproto_repo_proof.native_event_outbox SET blocked_at=NULL WHERE did=$1',[did]);
-  await withdrawIdentity();await assert.rejects(identityOne.bindEnrollmentIdentity(bindInput),denied);await identityScope();
+  await withdrawIdentity();await assert.rejects(identityOne.bindAndBeginEnrollment(bindInput),denied);await identityScope();
   await assert.rejects(identityFirst.query("UPDATE paper_account_candidate.accounts SET state='provisioning'"),{code:'42501'});
   await assert.rejects(identityFirst.query("INSERT INTO paper_account_candidate.transitions(account_id) VALUES(gen_random_uuid())"),{code:'42501'});
   const before=(await root.query('SELECT a.generation::int,a.state FROM paper_account_candidate.accounts a JOIN paper_account_reservation_proof.reservations r ON r.v4_account_id=a.account_id WHERE r.reservation_id=$1',[settlement.reservationId])).rows[0];
   assert.deepEqual(before,{generation:1,state:'reserved'});
-  let issuedOperation,lookups=0;
+  // The atomic transaction must roll back BOTH writes if the enrollment
+  // journal refuses its session update after the identity transition.
+  await root.query(`CREATE FUNCTION paper_account_candidate.fixture_reject_enrollment_issue() RETURNS trigger
+    LANGUAGE plpgsql SET search_path=pg_catalog AS $$BEGIN
+      IF NEW.enrollment_state='awaiting_consent' AND OLD.enrollment_state IS NULL
+        THEN RAISE EXCEPTION 'Disposable enrollment issue failure'; END IF; RETURN NEW;
+    END$$;
+    REVOKE ALL ON FUNCTION paper_account_candidate.fixture_reject_enrollment_issue() FROM PUBLIC;
+    CREATE TRIGGER fixture_reject_enrollment_issue BEFORE UPDATE ON paper_account_candidate.signup_operations
+    FOR EACH ROW EXECUTE FUNCTION paper_account_candidate.fixture_reject_enrollment_issue()`);
+  try{await assert.rejects(identityOne.bindAndBeginEnrollment(bindInput),denied);}
+  finally{await root.query('DROP TRIGGER fixture_reject_enrollment_issue ON paper_account_candidate.signup_operations; DROP FUNCTION paper_account_candidate.fixture_reject_enrollment_issue()');}
+  const rolledBack=(await root.query(`SELECT a.state,a.generation::int AS generation,o.enrollment_state,
+    (SELECT count(*)::int FROM paper_account_candidate.transitions t WHERE t.account_id=a.account_id) AS transitions
+    FROM paper_account_candidate.accounts a JOIN paper_account_candidate.signup_operations o ON o.account_id=a.account_id
+    JOIN paper_account_reservation_proof.reservations r ON r.v4_account_id=a.account_id WHERE r.reservation_id=$1`,[settlement.reservationId])).rows[0];
+  assert.deepEqual(rolledBack,{state:'reserved',generation:1,enrollment_state:null,transitions:0});
+  for(const [role,fn] of [['paper_hosted_native_identity_writer',schema+'.hosted_bind_enrollment_identity(text,text,text,uuid,text,text,text,text,text,text,text)'],
+    ['paper_enrollment_runtime','paper_account_candidate.begin_enrollment(text,text,uuid,bytea,bytea,bytea,bytea,text,text,text,jsonb)']]){
+    assert.equal((await root.query("SELECT has_function_privilege($1,$2,'EXECUTE') AS ok",[role,fn])).rows[0].ok,false);
+  }
+  let lookups=0,manifestUnavailable=false;
+  const csrfKey=crypto.randomBytes(32);
+  const makeEnrollment=writer=>createProviderBrowserEnrollment({pool:enrollmentPool,providerId:origin,
+    appClientId:grant.appClientId,appUri:grant.appClientId,browserOrigin:appOrigin,returnUri,csrfKey,
+    fixtureOnly:true,journalBoundConsent:true,lookupPendingOwner:writer.lookupPendingOwner,
+    bindAndBeginEnrollment:writer.bindAndBeginEnrollment,
+    async loadRequirements(){if(manifestUnavailable)throw Error('fixture manifest unavailable');return requirements;},
+    async reserveOwnerConsent(){throw Error('No SAI mutation in this test');},
+    async registerApp(){throw Error('No SAI mutation in this test');}});
+  const firstEnrollment=makeEnrollment(identityOne),secondEnrollment=makeEnrollment(identityTwo);
+  await assert.rejects(firstEnrollment.issue({}));
   const options={providerId:origin,appClientId:grant.appClientId,returnUri,
     broker:{async call(action,params){
       assert.equal(action,'identitybindings.getByCanonicalAccountId');
@@ -311,29 +346,38 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
         atprotoManaged:true,atSigningKeyRef:'fixture-signing',atRotationKeyRef:'fixture-rotation',
         repoRootCid:signed.rootCid,repoRev:signed.rev,repoInitialized:true,atprotoDid:did,
         atprotoHandle:handle,atprotoPdsUrl:origin};
-    }},
-    async issue({operationId,idempotencyHmac,requestHmac}){
-      issuedOperation=operationId;
-      const r=await enrollmentPool.query('SELECT paper_account_candidate.begin_enrollment($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) AS ok',
-        [origin,grant.appClientId,operationId,idempotencyHmac,requestHmac,token,csrf,appOrigin,grant.appClientId,returnUri,{}]);
-      assert.equal(r.rows[0].ok,true);return {state:'awaiting_consent'};
-    }};
-  assert.throws(()=>createProviderEnrollmentHandoff(options),/Hosted pending-owner lookup and binder required/);
-  const makeHandoff=writer=>createProviderEnrollmentHandoff({...options,async lookupPendingOwner(value){
+    }}};
+  assert.throws(()=>createProviderEnrollmentHandoff(options),/Hosted pending-owner lookup and atomic issuer required/);
+  const makeHandoff=(writer,enrollment)=>createProviderEnrollmentHandoff({...options,async lookupPendingOwner(value){
     lookups++;assert.deepEqual(value,pendingInput);return writer.lookupPendingOwner(value);
-  },bindEnrollmentIdentity:writer.bindEnrollmentIdentity});
-  const handoffInput={...pendingInput,appClientId:grant.appClientId,redirectUri:returnUri,setCookie(){}};
-  const attempts=await Promise.allSettled([makeHandoff(identityOne)(handoffInput),makeHandoff(identityTwo)(handoffInput)]);
-  assert.equal(attempts.filter(x=>x.status==='fulfilled').length,1);
-  assert.equal(attempts.find(x=>x.status==='fulfilled').value.state,'awaiting_consent');
-  assert.equal(lookups,2);
-  await assert.rejects(identityOne.bindEnrollmentIdentity(bindInput),denied);
+  },issueHosted:enrollment.issueHosted});
+  const handoffInput={...pendingInput,appClientId:grant.appClientId,redirectUri:returnUri};
+  manifestUnavailable=true;
+  await assert.rejects(makeHandoff(identityOne,firstEnrollment)({...handoffInput,setCookie(){throw Error('must not issue cookie');}}));
+  manifestUnavailable=false;
+  assert.deepEqual(await identityOne.lookupPendingOwner(pendingInput),expected);
+  const cookies=[];
+  const attempts=await Promise.allSettled([makeHandoff(identityOne,firstEnrollment)({...handoffInput,setCookie:value=>cookies.push(value)}),
+    makeHandoff(identityTwo,secondEnrollment)({...handoffInput,setCookie:value=>cookies.push(value)})]);
+  assert.equal(attempts.filter(x=>x.status==='fulfilled').length,1);assert.equal(cookies.length,1);
+  const issued=attempts.find(x=>x.status==='fulfilled').value;
+  assert.equal(issued.state,'awaiting_consent');assert.deepEqual(issued.requirements,requirements);
+  assert.equal(lookups,3);
+  assert.match(cookies[0],/^__Host-paper-enrollment=[A-Za-z0-9_-]{43}; Path=\/; Secure; HttpOnly; SameSite=Strict; Max-Age=600$/u);
+  const cookie=cookies[0].split(';')[0],rawToken=cookie.split('=')[1];
+  const token=crypto.createHash('sha256').update('paper:enrollment:v1:session\0').update(rawToken).digest();
+  const csrf=crypto.createHash('sha256').update('paper:enrollment:v1:csrf\0').update(issued.csrfToken).digest();
+  assert.deepEqual(await secondEnrollment.view({cookie,origin:appOrigin}),issued);
+  await assert.rejects(secondEnrollment.view({cookie,origin:'https://other.invalid'}));
+  const issuedOperation=(await root.query('SELECT v4_operation_id FROM '+schema+'.reservations WHERE reservation_id=$1',[settlement.reservationId])).rows[0].v4_operation_id;
+  await assert.rejects(identityOne.bindAndBeginEnrollment(bindInput),denied);
   await assert.rejects(identityOne.lookupPendingOwner(pendingInput),denied);
   const transition=(await root.query('SELECT t.* FROM paper_account_candidate.transitions t JOIN paper_account_reservation_proof.reservations r ON r.v4_account_id=t.account_id WHERE r.reservation_id=$1',[settlement.reservationId])).rows;
   assert.equal(transition.length,1);assert.equal(transition[0].operation_id,issuedOperation);
   const digest=crypto.createHash('sha256').update(JSON.stringify(['bind_unified_identity',origin,transition[0].account_id,
     pendingInput.webId,pendingInput.webId,did,handle,origin,true,null])).digest('hex');
   assert.equal(transition[0].payload_digest,digest);
+  console.log('HOSTED_ATOMIC_ENROLLMENT_ISSUE realPg18=true actualBrowserCookie=true atomicBindAndSession=true failedIssueRollback=true missingManifestDenied=true oneSession=true legacyIssueDenied=true noLogin=true productionReleased=false');
   console.log('HOSTED_CANONICAL_ENROLLMENT_BINDER realPg18=true verifiedTls=true sameNativeAccount=true actualSignedGenesis=true syntheticDidAndProjection=true oneTransition=true legacyRolesRetired=true missingEvidenceDenied=true wrongHeadDenied=true blockedOutboxDenied=true noReadyState=true productionReleased=false');
   const consentInput={webId:pendingInput.webId,username:grant.username,operationId:issuedOperation,tokenHash:token,origin:appOrigin};
   await assert.rejects(identityOne.lookupPendingOwner(consentInput),denied);

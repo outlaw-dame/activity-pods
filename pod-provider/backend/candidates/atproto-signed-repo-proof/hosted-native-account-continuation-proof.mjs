@@ -458,8 +458,8 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   const leaseArgs=[...claimArgs,lease.lease_owner,epoch];
   assert.equal((await genesis.attestor.query(currentSql,leaseArgs)).rows[0].ok,true);
   assert.equal((await genesis.attestor.query(currentSql,[...claimArgs,crypto.randomUUID(),epoch])).rows[0].ok,false);
-  await assert.rejects(genesis.projector.query(ackSql,[...leaseArgs,crypto.randomBytes(32)]));
-  await assert.rejects(genesis.attestor.query(claimSql,claimArgs));
+  assert.throws(()=>genesis.projector.query(ackSql,[...leaseArgs,crypto.randomBytes(32)]),{code:'HOSTED_RESERVATION_UNAVAILABLE'});
+  assert.throws(()=>genesis.attestor.query(claimSql,claimArgs),{code:'HOSTED_RESERVATION_UNAVAILABLE'});
   await root.query("DELETE FROM "+schema+".hosted_reservation_scopes WHERE login_name='paper_provider_genesis_attestor_login'");
   try{await assert.rejects(genesis.attestor.query(currentSql,leaseArgs));}
   finally{await root.query("INSERT INTO "+schema+".hosted_reservation_scopes VALUES('paper_provider_genesis_attestor_login',$1,$2,20)",[provider,app]);}

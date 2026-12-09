@@ -8,6 +8,8 @@ import {createFixedOriginPlcHttpsRequester} from './fixed-origin-pds-https.mjs';
 import {openHostedNativeSql} from './account-reservation-authority.mjs';
 import {openHostedProtectedRdf} from './hosted-protected-rdf-runtime.mjs';
 import coordinator from '../../services/utils/atproto-account-coordinator-client.js';
+import crypto from 'node:crypto';
+import mode from '../../utils/paper-release-mode.js';
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u,DID=/^did:plc:[a-z2-7]{24}$/u;
 const READ='SELECT * FROM paper_account_reservation_proof.hosted_read_provider_genesis($1,$2,$3,$4,$5,$6)';
 const CLAIM='SELECT * FROM paper_account_reservation_proof.hosted_claim_provider_genesis($1,$2,$3,$4,$5,$6,$7)';
@@ -99,13 +101,23 @@ export async function openHostedGenesisWorker(role){
   const base=loadHostedGenesisWorkerConfig(role);
   const transport=createFixedOriginPlcHttpsRequester({origin:base.authorization.origins.plc,approvedAddresses:base.extra.plcApprovedAddresses});
   let connection,closed=false;
-  const admit=()=>{if(closed||process.env.APODS_ATPROTO_HANDLE_DOMAIN!==base.extra.handleDomain)deny();base.assertCurrent();};
+  const storageKeys=['PAPER_PROTECTED_RDF_AUTHORIZATION_FILE','PAPER_PROTECTED_RDF_CREDENTIAL_FILE','PAPER_PROTECTED_RDF_CA_FILE'];
+  const storageFiles=storageKeys.map(k=>process.env[k]);
+  const digest=file=>crypto.createHash('sha256').update(mode.readOwnerOnlyFile(file)).digest('hex');
+  const storagePins=storageFiles.map(digest);
+  const admit=()=>{
+    if(closed||process.env.APODS_ATPROTO_HANDLE_DOMAIN!==base.extra.handleDomain)deny();
+    base.assertCurrent();
+    if(storageKeys.some((key,i)=>process.env[key]!==storageFiles[i]||digest(storageFiles[i])!==storagePins[i]))deny();
+  };
   // Validate signed storage role/transport at construction. Never read or
   // write until the worker owns a current exact reservation lease.
   const probe=openHostedProtectedRdf({role,assertScopeCurrent:async()=>false});
   await probe.close();
   try{
+    admit();
     connection=await openHostedNativeSql({authorization:base.authorization,postgres:base.settings['genesis-'+role],assertCurrent:admit},'genesis-'+role);
+    admit();
     const worker=makeHostedGenesisWorker({role,query:connection.query,admit,readPlc:transport.read,openRdf:openHostedProtectedRdf,
       providerOrigin:base.authorization.origins.provider,appClientId:base.appClientId,handleDomain:base.extra.handleDomain});
     return Object.freeze({...worker,async close(){if(!closed){closed=true;await connection.close();}}});

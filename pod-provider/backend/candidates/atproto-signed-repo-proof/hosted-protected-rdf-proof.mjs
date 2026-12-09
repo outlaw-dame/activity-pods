@@ -20,7 +20,7 @@ const pin=v=>hash(new crypto.X509Certificate(v).raw);
 export async function proveHostedProtectedRdf({directory,operator,savedEnv,scope,authority}){
   assert.equal(savedEnv.PAPER_HOSTED_NATIVE_SQL_FIXTURE,'confirmed');
   assert.equal(savedEnv.NODE_ENV,'test');
-  assert.equal(typeof authority?.projectorCurrent,'function');assert.equal(typeof authority?.attestorCurrent,'function');assert.equal(typeof authority?.ack,'function');
+  assert.equal(typeof authority?.projectorCurrent,'function');assert.equal(typeof authority?.attestorCurrent,'function');assert.equal(typeof authority?.project,'function');assert.equal(typeof authority?.attest,'function');
   assert(directory.startsWith(savedEnv.RUNNER_TEMP+'/'));
   const dir=await fs.mkdtemp(path.join(directory,'protected-rdf-')),file=n=>path.join(dir,n);
   const name='paper-protected-'+crypto.randomBytes(8).toString('hex'),volume=name;
@@ -103,7 +103,11 @@ export async function proveHostedProtectedRdf({directory,operator,savedEnv,scope
     assert.equal(reader.projectGenesis,undefined);
     const p={...scope};
     await assert.rejects(reader.verifyGenesis(p));
-    assert.equal((await writer.projectGenesis(p)).outcome,'projection_dispatched');
+    const openForWorker=role=>options=>{
+      assert.equal(options.role,role);
+      return openHostedProtectedRdf({...options,env:roleEnv[role]});
+    };
+    assert.equal((await authority.project(openForWorker('projector'))).outcome,'projection_dispatched');
     const receipt=await reader.verifyGenesis(p);assert.match(receipt.rdfSha256,/^[a-f0-9]{64}$/u);
     // Wrong/stale epochs cannot reach Jena through the real SQL lease.
     const stale={...p,leaseEpoch:String(BigInt(p.leaseEpoch)+1n)};
@@ -128,7 +132,9 @@ export async function proveHostedProtectedRdf({directory,operator,savedEnv,scope
     assert.deepEqual(await reader.verifyGenesis(p),receipt);
     remove();start();await ready();
     assert.deepEqual(await reader.verifyGenesis(p),receipt);
-    assert.equal(await authority.ack(await reader.verifyGenesis(p)),true);
+    const attested=await authority.attest(openForWorker('attestor'));
+    assert.equal(attested.outcome,'projection_attested');assert.equal(attested.rdfSha256,receipt.rdfSha256);
+    assert.equal(attested.leaseEpoch,p.leaseEpoch);
     await assert.rejects(writer.projectGenesis(p));await assert.rejects(reader.verifyGenesis(p));
     remove();start({PAPER_FUSEKI_GENERATION_ID:crypto.randomUUID()});assert.equal(docker('wait',name),'64');
     remove();

@@ -56,6 +56,14 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
     'paper-atproto-canonical-authority-v3-bound-enrollment.sql','paper-provider-genesis-readback.sql','paper-provider-genesis-projection.sql'])
     await root.query(await fs.readFile(new URL('../../sql/'+file,import.meta.url),'utf8'));
   await root.query(await fs.readFile(new URL('./pg-hosted-postconsent-genesis.sql',import.meta.url),'utf8'));
+  const importMigration=await fs.readFile(new URL('./pg-hosted-managed-identity-import.sql',import.meta.url),'utf8');
+  await root.query('CREATE ROLE paper_legacy_identity_import_fixture NOLOGIN');
+  await root.query('GRANT paper_atproto_authority_importer TO paper_legacy_identity_import_fixture');
+  const legacyImport=await root.connect();
+  try{await assert.rejects(legacyImport.query(importMigration),/Broad identity importer still has members/);}
+  finally{try{await legacyImport.query('ROLLBACK');}finally{legacyImport.release();}}
+  await root.query('REVOKE paper_atproto_authority_importer FROM paper_legacy_identity_import_fixture');
+  await root.query(importMigration);
   const identityLogin='paper_hosted_native_identity_login',identityPassword=crypto.randomBytes(32).toString('base64url');
   await root.query('CREATE ROLE '+identityLogin+" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '"+identityPassword+"'");
   await root.query('GRANT paper_hosted_native_identity_writer TO '+identityLogin+' WITH INHERIT TRUE,SET FALSE,ADMIN FALSE');
@@ -305,7 +313,7 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   referencePlc=await openReferencePlcFixture(plcFixtureEnv);
   assert.deepEqual(await identity.read(referencePlc),plcEvidence);
   assert.equal((await referencePlc.db.opsForDid(did)).length,1);
-  console.log('HOSTED_SAME_RESERVATION_PLC realReferenceDirectory=true actualProviderSigningHandlers=true actualDid=true sameNativeAccount=true actualSignedGenesis=true noDuplicateGenesis=true persistentDirectoryRestart=true fixtureKeyCustody=true fixtureAuthorityImport=true productionReleased=false');
+  console.log('HOSTED_SAME_RESERVATION_PLC realReferenceDirectory=true actualProviderSigningHandlers=true actualDid=true sameNativeAccount=true actualSignedGenesis=true noDuplicateGenesis=true persistentDirectoryRestart=true fixtureKeyCustody=true productionReleased=false');
   const mandatoryRights=['apods:CreateGroup','apods:ManageMembers','apods:ReadGroups'];
   const requirements={required:mandatoryRights,optional:[],revision:crypto.randomBytes(32).toString('hex')};
   const identityInput={...pendingInput,did,handle,pds:origin,rootCid:signed.rootCid,rev:signed.rev};
@@ -314,8 +322,45 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   // Mere service assertions, absent authority or pending projection cannot
   // bind a canonical identity. No transition or generation advance.
   await assert.rejects(identityOne.bindAndBeginEnrollment(bindInput),denied);
-  await root.query('INSERT INTO paper_atproto_authority.identities(owner_webid,did,state,managed,revision,source_proof_sha256) VALUES($1,$2,\'active\',true,1,$3)',
-    [pendingInput.webId,did,Buffer.from(plcEvidence.operationSha256,'hex')]);
+  // The same reference-directory evidence now reaches the canonical
+  // identity table through the dedicated restricted TLS importer, not root.
+  const importLogin='paper_atproto_authority_importer_login',importPassword=crypto.randomBytes(32).toString('base64url');
+  await root.query('CREATE ROLE '+importLogin+" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '"+importPassword+"'");
+  await root.query('GRANT paper_atproto_authority_importer TO '+importLogin+' WITH INHERIT TRUE,SET FALSE,ADMIN FALSE');
+  const importScope=()=>root.query('INSERT INTO '+schema+'.hosted_reservation_scopes VALUES($1,$2,$3,20)',[importLogin,provider,app]);
+  const withdrawImport=()=>root.query('DELETE FROM '+schema+'.hosted_reservation_scopes WHERE login_name=$1',[importLogin]);
+  await importScope();
+  const importAuth=mode.hostedStagingAuthorization(),importPg=deployment.deploymentScope().postgres;
+  const importConfig={authorization:importAuth,assertCurrent:runtime.admit,postgres:{host:importPg.host,port:Number(importPg.port),
+    database:importPg.database,user:importLogin,password:importPassword,ssl:deployment.postgresTls(),max:2,
+    connectionTimeoutMillis:2500,statement_timeout:4000,query_timeout:5000,idleTimeoutMillis:5000,allowExitOnIdle:true}};
+  const importer=await openHostedNativeSql(importConfig,'identity-importer');genesisConnections.push(importer);
+  const importerReplica=await openHostedNativeSql(importConfig,'identity-importer');genesisConnections.push(importerReplica);
+  const rawImporter=restricted(importLogin,importPassword);
+  const importSql='SELECT paper_account_reservation_proof.hosted_import_managed_identity($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) AS ok';
+  const importArgs=[provider,app,grant.appClientId,settlement.reservationId,pendingInput.webId,grant.username,did,
+    signed.commitCid,signed.rootCid,signed.rev,Buffer.from(plcEvidence.operationSha256,'hex')];
+  const importIdentity=async (connection,args)=>{const result=await connection.query(importSql,args);assert.equal(result.rowCount,1);return result.rows[0].ok;};
+  for(const [index,value] of [[3,crypto.randomUUID()],[4,origin+'/claimtest-otheruser'],[6,'did:plc:'+'c'.repeat(24)],
+    [7,'bafyre'+'a'.repeat(53)],[8,'bafyre'+'b'.repeat(53)],[9,'2222222222222'],[10,crypto.randomBytes(32)],[10,Buffer.alloc(32)]]){
+    const other=importArgs.slice();other[index]=value;assert.equal(await importIdentity(importer,other),false);
+  }
+  await assert.rejects(rawImporter.query('INSERT INTO paper_atproto_authority.identities(owner_webid) VALUES($1)',[pendingInput.webId]),{code:'42501'});
+  await assert.rejects(rawImporter.query('SELECT * FROM paper_atproto_authority.consents'),{code:'42501'});
+  await assert.rejects(identityFirst.query(importSql,importArgs),{code:'42501'});
+  await withdrawImport();try{await assert.rejects(importIdentity(importer,importArgs));}finally{await importScope();}
+  await withdrawIdentity();try{assert.equal(await importIdentity(importer,importArgs),false);}finally{await identityScope();}
+  await root.query("UPDATE paper_atproto_repo_proof.native_event_outbox SET blocked_at=clock_timestamp() WHERE did=$1",[did]);
+  try{assert.equal(await importIdentity(importer,importArgs),false);}
+  finally{await root.query('UPDATE paper_atproto_repo_proof.native_event_outbox SET blocked_at=NULL WHERE did=$1',[did]);}
+  assert.equal((await root.query('SELECT count(*)::int AS n FROM paper_atproto_authority.identities WHERE owner_webid=$1',[pendingInput.webId])).rows[0].n,0);
+  const imported=await Promise.all([importIdentity(importer,importArgs),importIdentity(importerReplica,importArgs)]);
+  assert.equal(imported.filter(Boolean).length,1);
+  assert.equal(await importIdentity(importerReplica,importArgs),false);
+  const importedIdentity=(await root.query('SELECT did,revision::int,state,source_proof_sha256 FROM paper_atproto_authority.identities WHERE owner_webid=$1',[pendingInput.webId])).rows[0];
+  assert.equal(importedIdentity.did,did);assert.equal(importedIdentity.revision,1);assert.equal(importedIdentity.state,'active');
+  assert.deepEqual(importedIdentity.source_proof_sha256,importArgs[10]);
+  console.log('HOSTED_MANAGED_IDENTITY_IMPORT realPg18=true verifiedTls=true actualReferencePlcDigest=true exactDidHash=true sameReservation=true restrictedImporter=true rawTableDenied=true wrongScopeAndHeadDenied=true scopeWithdrawalDenied=true blockedOutboxDenied=true oneImportAcrossReplicas=true noConsentOrActivation=true productionReleased=false');
   // A pre-consent projected head would invert the established owner
   // enrollment sequence. Reject it; the actual writer runs after consent.
   await root.query("UPDATE paper_atproto_repo_proof.rdf_projection_jobs SET state='applied',lease_epoch=1,applied_at=clock_timestamp() WHERE account_id=$1",[pendingInput.webId]);
@@ -404,7 +449,7 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
     pendingInput.webId,pendingInput.webId,did,handle,origin,true,null])).digest('hex');
   assert.equal(transition[0].payload_digest,digest);
   console.log('HOSTED_ATOMIC_ENROLLMENT_ISSUE realPg18=true actualBrowserCookie=true atomicBindAndSession=true failedIssueRollback=true missingManifestDenied=true oneSession=true legacyIssueDenied=true noLogin=true productionReleased=false');
-  console.log('HOSTED_CANONICAL_ENROLLMENT_BINDER realPg18=true verifiedTls=true sameNativeAccount=true actualSignedGenesis=true realReferenceDid=true fixtureAuthorityImport=true pendingProjectionBeforeConsent=true oneTransition=true legacyRolesRetired=true missingEvidenceDenied=true wrongHeadDenied=true blockedOutboxDenied=true noReadyState=true productionReleased=false');
+  console.log('HOSTED_CANONICAL_ENROLLMENT_BINDER realPg18=true verifiedTls=true sameNativeAccount=true actualSignedGenesis=true realReferenceDid=true restrictedAuthorityImport=true pendingProjectionBeforeConsent=true oneTransition=true legacyRolesRetired=true missingEvidenceDenied=true wrongHeadDenied=true blockedOutboxDenied=true noReadyState=true productionReleased=false');
   const consentInput={webId:pendingInput.webId,username:grant.username,operationId:issuedOperation,tokenHash:token,origin:appOrigin};
   await assert.rejects(identityOne.lookupPendingOwner(consentInput),denied);
   const claim=await enrollmentPool.query('SELECT paper_account_candidate.claim_enrollment_consent($1,$2,$3,$4,$5,$6) AS ok',
@@ -499,7 +544,7 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   assert.equal((await genesis.attestor.query(ackSql,[...leaseArgs,Buffer.from(projected.receipt.rdfSha256,'hex')])).rows[0].ok,false);
   await root.query("SELECT * FROM paper_atproto_authority.block_consent($1,$2,$3,1)",[pendingInput.webId,grant.appClientId,grantUri]);
   assert.equal((await genesis.projector.query(readSql,argsGenesis)).rowCount,0);
-  console.log('HOSTED_POSTCONSENT_GENESIS realPg18=true verifiedTls=true sameReservation=true pendingBeforeConsent=true recordedOnlyDenied=true separateClaimAndAckRoles=true actualSignedCar=true actualProtectedJena=true exactReceiptCommitted=true replayDenied=true consentRevocationDenied=true syntheticNativeSai=true realReferenceDid=true fixtureAuthorityImport=true productionReleased=false');
+  console.log('HOSTED_POSTCONSENT_GENESIS realPg18=true verifiedTls=true sameReservation=true pendingBeforeConsent=true recordedOnlyDenied=true separateClaimAndAckRoles=true actualSignedCar=true actualProtectedJena=true exactReceiptCommitted=true replayDenied=true consentRevocationDenied=true syntheticNativeSai=true realReferenceDid=true restrictedAuthorityImport=true productionReleased=false');
   await root.query("UPDATE paper_account_candidate.signup_operations SET enrollment_expires_at=clock_timestamp()-interval '1 second' WHERE operation_id=$1",[issuedOperation]);
   await assert.rejects(identityOne.lookupPendingOwner(consentInput),denied);
   const final=(await root.query(`SELECT a.state AS account_state,o.state AS journal_state,o.enrollment_state,r.state AS reservation_state

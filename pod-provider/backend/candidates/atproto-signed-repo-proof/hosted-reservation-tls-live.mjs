@@ -778,7 +778,7 @@ try {
     assert.throws(()=>configModule.loadHostedHelperConfig('coordinator'));
   }
   await write(configFile,validConfig);
-  const probe=await open(openHostedPrecompletionAuthority());
+  const probe=await open(openHostedPrecompletionAuthority);
   assert.equal(typeof probe.canonicalAdmission.admit,'function');
   await probe.close();
   let canonicalReceipt,canonicalGrant;

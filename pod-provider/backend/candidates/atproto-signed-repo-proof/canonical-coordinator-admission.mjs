@@ -79,6 +79,16 @@ async function assertReserver(client) {
   }
 }
 
+// Shared domain separation for both existing local and scoped hosted admission.
+export function deriveCanonicalSignupHmacs(secret,idempotencyKey,requestFingerprint){
+  if(!Buffer.isBuffer(secret)||secret.length!==32||
+     !/^[A-Za-z0-9._:-]{8,128}$/u.test(idempotencyKey||'')||
+     !/^[a-f0-9]{64}$/u.test(requestFingerprint||''))deny();
+  const digest=(purpose,value)=>crypto.createHmac('sha256',secret).update(purpose+'\0').update(value).digest();
+  return {idempotencyHmac:digest('account-signup-idempotency-v1',idempotencyKey),
+    requestHmac:digest('account-signup-request-v1',requestFingerprint)};
+}
+
 export function createCanonicalCoordinatorAdmission({ reserverPool, binderPool, appClientId, hmacKey, hmacKeyVersion = 1 } = {}) {
   gate();
   const fixedProviderOrigin=providerOrigin();
@@ -99,15 +109,13 @@ export function createCanonicalCoordinatorAdmission({ reserverPool, binderPool, 
       catch { client.release(true); deny(); }
     }
   } });
-  const digest = (purpose, value) => crypto.createHmac('sha256', secret).update(purpose + '\0').update(value).digest();
   async function admit({ appScope: requestedApp, username, idempotencyKey, requestFingerprint, reservationId } = {}) {
     assertCurrent();
     if (requestedApp !== appScope || !/^[a-z][a-z0-9_-]{1,31}$/u.test(username || '') ||
         !/^[A-Za-z0-9._:-]{8,128}$/u.test(idempotencyKey || '') || !/^[a-f0-9]{64}$/u.test(requestFingerprint || '') ||
         !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u.test(reservationId || '')) deny();
     const scope = { providerId: fixedProviderOrigin, appClientId, hmacKeyVersion,
-      idempotencyHmac: digest('account-signup-idempotency-v1', idempotencyKey),
-      requestHmac: digest('account-signup-request-v1', requestFingerprint),
+      ...deriveCanonicalSignupHmacs(secret,idempotencyKey,requestFingerprint),
       accountId: crypto.randomUUID(), operationId: crypto.randomUUID(), username };
     try {
       const reserved = await canonical.reserveSignup(scope);

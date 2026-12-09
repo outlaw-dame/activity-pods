@@ -65,8 +65,8 @@ const transaction = () => makeBrowserSignupTransaction({
   pool: fakePool, encryptionKey: crypto.randomBytes(32), providerId: origins.provider,
   appClientId: origins.callback + '/app', browserOrigin: origins.provider, returnUri: origins.callback + '/return'
 });
-const handoff = (lookupPendingOwner) => createProviderEnrollmentHandoff({
-  lookupPendingOwner,
+const handoff = (lookupPendingOwner, bindEnrollmentIdentity) => createProviderEnrollmentHandoff({
+  lookupPendingOwner, bindEnrollmentIdentity,
   broker: {}, handoffPool: fakePool, lifecycle: {}, issue() {},
   providerId: origins.provider, appClientId: origins.callback + '/app', returnUri: origins.callback + '/return'
 });
@@ -101,8 +101,10 @@ test('a verified hosted-staging authorization opens the in-process gates', async
   hosted();
   assert.equal(mode.releaseMode(), 'hosted-staging');
   assert.equal(typeof transaction().bindVerified, 'function');
-  assert.throws(handoff, /Hosted pending-owner lookup required/);
-  assert.equal(typeof handoff(async () => { throw new Error('must not dispatch at construction'); }), 'function');
+  const forbidden = async () => { throw new Error('must not dispatch at construction'); };
+  assert.throws(handoff, /Hosted pending-owner lookup and binder required/);
+  assert.throws(() => handoff(forbidden), /Hosted pending-owner lookup and binder required/);
+  assert.equal(typeof handoff(forbidden, forbidden), 'function');
   assert.equal(typeof issuer().reserve, 'function');
   // The evidence gate opens; the real signed-repo evidence check still runs.
   assert.notEqual(await sealEvidence(), 'ACCOUNT_SIGNUP_EVIDENCE_NOT_RELEASED');

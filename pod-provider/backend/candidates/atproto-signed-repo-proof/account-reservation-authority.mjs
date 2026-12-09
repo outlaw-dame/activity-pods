@@ -20,7 +20,7 @@ import {listenHostedPeer} from './hosted-peer-https.mjs';
 import deploymentScopeModule from '../../utils/paper-deployment-scope.js';
 const { deploymentScope } = deploymentScopeModule;
 import crypto from 'node:crypto';
-import {deriveCanonicalSignupHmacs} from './canonical-coordinator-admission.mjs';
+import wire from '../../services/utils/atproto-account-coordinator-client.js';
 
 // Provider scope bound into every reservation row and HMAC.
 const FP = /^[a-f0-9]{64}$/u;
@@ -76,14 +76,16 @@ export function createHostedCanonicalAdmission({query,admit,providerOrigin,appCl
   const app=new URL(appClientId),origin=new URL(providerOrigin);
   if(app.protocol!=='https:'||app.href!==appClientId||app.username||app.password||app.hash||
      origin.protocol!=='https:'||origin.origin!==providerOrigin)deny();
-  const appScope=crypto.createHash('sha256').update('activitypods:approved-app:v1\0').update(appClientId).digest('hex');
+  const appScope=wire.appScopeForClientId(appClientId);
   const provider=providerOrigin+'/provider';
   return Object.freeze({async admit(input){
     admit();
-    if(!input||input.appScope!==appScope||!UUID.test(input.reservationId||'')||
-       !KEY.test(input.idempotencyKey||'')||!FP.test(input.requestFingerprint||''))deny();
+    if(!input||input.appScope!==appScope||typeof input.reservationId!=='string'||!UUID.test(input.reservationId)||
+       typeof input.username!=='string'||!USERNAME.test(input.username)||
+       typeof input.idempotencyKey!=='string'||!KEY.test(input.idempotencyKey)||
+       typeof input.requestFingerprint!=='string'||!FP.test(input.requestFingerprint))deny();
     const accountId=crypto.randomUUID(),operationId=crypto.randomUUID();
-    const {idempotencyHmac,requestHmac}=deriveCanonicalSignupHmacs(key,input.idempotencyKey,input.requestFingerprint);
+    const {idempotencyHmac,requestHmac}=wire.deriveCanonicalSignupHmacs(key,input.idempotencyKey,input.requestFingerprint);
     const result=await query('SELECT * FROM paper_account_reservation_proof.hosted_admit_canonical_signup($1,$2,$3,$4,$5,$6,$7,$8,$9::smallint,$10,$11)',
       [provider,appScope,hashKey(provider,appScope,input.idempotencyKey),Buffer.from(input.requestFingerprint,'hex'),
         input.reservationId,appClientId,accountId,operationId,hmacKeyVersion,idempotencyHmac,requestHmac]);

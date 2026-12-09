@@ -25,7 +25,13 @@ jobs:
           node candidates/pattern-lodash-lock-candidate.cjs
           git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
           git config --global --add url."https://github.com/".insteadOf "git@github.com:"
+          mv yarn.lock "$RUNNER_TEMP/exact-pattern-yarn.lock"
+          trap 'mv -f "$RUNNER_TEMP/exact-pattern-yarn.lock" yarn.lock' EXIT
           npm ci --ignore-scripts --no-audit --no-fund --fetch-retries=2 --fetch-timeout=60000
+          test ! -e yarn.lock
+          mv "$RUNNER_TEMP/exact-pattern-yarn.lock" yarn.lock
+          trap - EXIT
+          grep -F 'git+https://github.com/joshchan/node-cas.git#ea512be2afd7d0b63de512a974705883b7d7070a' yarn.lock
           node candidates/pattern-lodash-compatibility.cjs
           rm -rf node_modules
           git diff --stat

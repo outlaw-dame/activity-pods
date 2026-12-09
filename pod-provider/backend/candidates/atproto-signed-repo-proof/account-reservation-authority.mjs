@@ -337,7 +337,9 @@ const NATIVE_SQL=Object.freeze({
     'hosted_native_identity_current(text,text,bytea,bytea,uuid,uuid)':
       'SELECT paper_account_reservation_proof.hosted_native_identity_current($1,$2,$3,$4,$5,$6) AS ok',
     'hosted_attach_native_webid(text,text,bytea,bytea,uuid,uuid,text)':
-      'SELECT paper_account_reservation_proof.hosted_attach_native_webid($1,$2,$3,$4,$5,$6,$7) AS ok'
+      'SELECT paper_account_reservation_proof.hosted_attach_native_webid($1,$2,$3,$4,$5,$6,$7) AS ok',
+    'hosted_pending_native_owner(text,text,text,uuid,uuid,bytea,text,text,text)':
+      'SELECT * FROM paper_account_reservation_proof.hosted_pending_native_owner($1,$2,$3,$4,$5,$6,$7,$8,$9)'
   })
 });
 async function assertHostedConnection(client, config, kind) {

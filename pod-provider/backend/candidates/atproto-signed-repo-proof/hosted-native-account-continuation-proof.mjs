@@ -34,6 +34,9 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
     'paper-credential-epoch-authority-v3-native-bcrypt.sql'])
     await root.query(await fs.readFile(new URL('../../sql/'+file,import.meta.url),'utf8'));
   await root.query(await fs.readFile(new URL('./pg-hosted-native-credential-epoch.sql',import.meta.url),'utf8'));
+  await root.query(await fs.readFile(new URL('../../sql/paper-account-postgres-candidate-v6-enrollment.sql',import.meta.url),'utf8'));
+  await root.query(await fs.readFile(new URL('./pg-enrollment-handoff.sql',import.meta.url),'utf8'));
+  await root.query(await fs.readFile(new URL('./pg-hosted-pending-owner-lookup.sql',import.meta.url),'utf8'));
   const identityLogin='paper_hosted_native_identity_login',identityPassword=crypto.randomBytes(32).toString('base64url');
   await root.query('CREATE ROLE '+identityLogin+" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '"+identityPassword+"'");
   await root.query('GRANT paper_hosted_native_identity_writer TO '+identityLogin+' WITH INHERIT TRUE,SET FALSE,ADMIN FALSE');
@@ -192,6 +195,8 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
       assert.equal((await root.query('SELECT has_function_privilege($1,$2,\'EXECUTE\') AS ok',[role,schema+'.'+fn])).rows[0].ok,false);
     }
   }
+  const pendingInput={reservationId:settlement.reservationId,webId:origin+'/'+grant.username,username:grant.username};
+  await assert.rejects(identityOne.lookupPendingOwner(pendingInput),denied);
   const claims=await Promise.allSettled([identityOne.claim(input),identityTwo.claim(input)]);
   assert.equal(claims.filter(x=>x.status==='fulfilled').length,1);
   const scoped=claims.find(x=>x.status==='fulfilled').value;
@@ -233,6 +238,70 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   await assert.rejects(two.recover(args),denied);
   console.log('HOSTED_NATIVE_ACCOUNT_RECOVERY realPg18=true verifiedTls=true exactCommittedRow=true wrongRequestDenied=true noHashReadback=true noRecreation=true consumedIdentityFenceDenied=true productionReleased=false');
   console.log('HOSTED_NATIVE_IDENTITY_ADMISSION realPg18=true verifiedTls=true sameNativeAccount=true oneIdentityDispatch=true exactWebIdBinding=true wrongOwnerDenied=true replayDenied=true scopeWithdrawalDenied=true syntheticWebIdAttachment=true noIdentityActivation=true productionReleased=false');
+  // Same reserved native account, actual hosted lookup. The identity
+  // binding below is synthetic, not an assertion that AP/PLC was executed.
+  await identityScope();
+  const expected={signupReservationId:settlement.reservationId,webId:pendingInput.webId,username:grant.username};
+  assert.deepEqual(await identityOne.lookupPendingOwner(pendingInput),expected);
+  for(const delta of [{reservationId:crypto.randomUUID()},{webId:'https://other.invalid/'+grant.username},
+    {username:'claimtest-otheruser'},{operationId:crypto.randomUUID()}])
+    await assert.rejects(identityTwo.lookupPendingOwner({...pendingInput,...delta}),denied);
+  await withdrawIdentity();await assert.rejects(identityOne.lookupPendingOwner(pendingInput),denied);await identityScope();
+  await revoke();await assert.rejects(identityTwo.lookupPendingOwner(pendingInput),denied);await add();
+  const rolePools={};
+  for(const role of ['paper_enrollment_handoff','paper_enrollment_identity_binder','paper_enrollment_runtime']){
+    const login=role+'_login',password=crypto.randomBytes(32).toString('base64url');
+    await root.query('CREATE ROLE '+login+" LOGIN PASSWORD '"+password+"'");
+    await root.query('GRANT '+role+' TO '+login+' WITH INHERIT TRUE,SET FALSE,ADMIN FALSE');
+    rolePools[role]=restricted(login,password);
+  }
+  const {createCandidate}=require('../postgres-account-lifecycle');
+  const {createProviderEnrollmentHandoff}=require('../provider-enrollment-handoff');
+  const token=crypto.randomBytes(32),csrf=crypto.randomBytes(32);
+  const appOrigin=new URL(grant.appClientId).origin,returnUri=appOrigin+'/callback';
+  const binder=createCandidate({pool:rolePools.paper_enrollment_identity_binder,fixtureOnly:true});
+  let issuedOperation,lookups=0;
+  const options={providerId:origin,appClientId:grant.appClientId,returnUri,
+    handoffPool:rolePools.paper_enrollment_handoff,lifecycle:binder,
+    broker:{async call(action,params){
+      assert.equal(action,'identitybindings.getByCanonicalAccountId');
+      assert.deepEqual(params,{canonicalAccountId:pendingInput.webId});
+      return {webId:pendingInput.webId,activityPubActorId:pendingInput.webId,atprotoSource:'managed',
+        atprotoManaged:true,atSigningKeyRef:'fixture-signing',atRotationKeyRef:'fixture-rotation',
+        repoRootCid:'fixture-root',repoRev:'fixture-rev',repoInitialized:true,atprotoDid:'did:plc:'+'a'.repeat(24),
+        atprotoHandle:grant.username+'.example.test',atprotoPdsUrl:origin};
+    }},
+    async issue({operationId,idempotencyHmac,requestHmac}){
+      issuedOperation=operationId;
+      const r=await rolePools.paper_enrollment_runtime.query('SELECT paper_account_candidate.begin_enrollment($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) AS ok',
+        [origin,grant.appClientId,operationId,idempotencyHmac,requestHmac,token,csrf,appOrigin,grant.appClientId,returnUri,{}]);
+      assert.equal(r.rows[0].ok,true);return {state:'awaiting_consent'};
+    }};
+  assert.throws(()=>createProviderEnrollmentHandoff(options),/Hosted pending-owner lookup required/);
+  const handoff=createProviderEnrollmentHandoff({...options,async lookupPendingOwner(value){
+    lookups++;assert.deepEqual(value,pendingInput);return identityTwo.lookupPendingOwner(value);
+  }});
+  const pending=await handoff({...pendingInput,appClientId:grant.appClientId,redirectUri:returnUri,setCookie(){}});
+  assert.equal(pending.state,'awaiting_consent');assert.equal(lookups,1);
+  await assert.rejects(identityOne.lookupPendingOwner(pendingInput),denied);
+  const consentInput={webId:pendingInput.webId,username:grant.username,operationId:issuedOperation,tokenHash:token,origin:appOrigin};
+  await assert.rejects(identityOne.lookupPendingOwner(consentInput),denied);
+  const claim=await rolePools.paper_enrollment_runtime.query('SELECT paper_account_candidate.claim_enrollment_consent($1,$2,$3,$4,$5,$6) AS ok',
+    [origin,token,csrf,appOrigin,true,{acceptedAccessNeeds:[],acceptedSpecialRights:[]}]);
+  assert.equal(claim.rows[0].ok,true);
+  assert.deepEqual(await identityOne.lookupPendingOwner(consentInput),expected);
+  for(const delta of [{operationId:crypto.randomUUID()},{tokenHash:crypto.randomBytes(32)},{origin:'https://other.invalid'},
+    {webId:'https://other.invalid/'+grant.username}])
+    await assert.rejects(identityTwo.lookupPendingOwner({...consentInput,...delta}),denied);
+  await withdrawIdentity();await assert.rejects(identityOne.lookupPendingOwner(consentInput),denied);await identityScope();
+  await root.query("UPDATE paper_account_candidate.signup_operations SET enrollment_expires_at=clock_timestamp()-interval '1 second' WHERE operation_id=$1",[issuedOperation]);
+  await assert.rejects(identityOne.lookupPendingOwner(consentInput),denied);
+  const final=(await root.query(`SELECT a.state AS account_state,o.state AS journal_state,o.enrollment_state,r.state AS reservation_state
+    FROM paper_account_reservation_proof.reservations r JOIN paper_account_candidate.accounts a ON a.account_id=r.v4_account_id
+    JOIN paper_account_candidate.signup_operations o ON o.operation_id=r.v4_operation_id WHERE r.reservation_id=$1`,[settlement.reservationId])).rows[0];
+  assert.deepEqual(final,{account_state:'provisioning',journal_state:'reconciliation_required',enrollment_state:'consent_claimed',reservation_state:'side_effects_started'});
+  assert.equal(await count(),1);
+  console.log('HOSTED_PENDING_OWNER_LOOKUP realPg18=true sameNativeAccount=true minimalProjection=true actualEnrollmentHandoff=true exactClaimedSession=true wrongScopeDenied=true expiredConsentDenied=true syntheticIdentityBinding=true saiMutation=false productionReleased=false');
   await replaceConfig(value=>({...value,appClientId:value.appClientId+'/other'}));
   assert.throws(()=>runtime.admit());await restoreConfig();
   console.log('HOSTED_NATIVE_PROVIDER_RUNTIME signedProviderV2=true pinnedCa=true exactRole=true actualPgPools=true ambientPrivilegeDriftDenied=true configurationWithdrawalDenied=true separateRoleCredentials=true sameReservation=true noPublicRoute=true productionReleased=false');

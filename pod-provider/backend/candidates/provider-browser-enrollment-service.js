@@ -1,6 +1,7 @@
 'use strict';
 
 const { Errors: { MoleculerError } } = require('moleculer');
+const { isHostedStaging } = require('../utils/paper-release-mode');
 const unifiedAccountApi = require('../services/unified-account-api.service');
 const { makeLocalSignupVerifier } = require('./local-browser-signup-verifier');
 const { makeBrowserSignupTransaction } = require('./browser-signup-transaction');
@@ -13,12 +14,15 @@ const { createProviderBrowserEnrollment } = require('./provider-browser-enrollme
  * loadRequirements must resolve and hash the approved app's permission semantics,
  * not trust a browser manifest, dc:modified label or a digest of identifiers alone.
  */
-function makeBrowserEnrollmentService({ broker, handoffPool, lifecycle, browserTransaction, verifyLocalSignup, ...options } = {}) {
+function makeBrowserEnrollmentService({ broker, handoffPool, lifecycle, browserTransaction, verifyLocalSignup, lookupPendingOwner, ...options } = {}) {
   if (!broker || typeof broker.call !== 'function') throw new Error('Enrollment broker required');
+  if (isHostedStaging() && typeof lookupPendingOwner !== 'function') throw new Error('Hosted pending-owner lookup required');
   const enrollment = createProviderBrowserEnrollment({
     ...options,
-    registerApp: async ({ webId, username, appUri, acceptedAccessNeeds, acceptedSpecialRights }) => {
-      const account = await broker.call('auth.account.findByWebId', { webId },
+    ...(lookupPendingOwner ? { lookupPendingOwner } : {}),
+    registerApp: async ({ webId, username, appUri, acceptedAccessNeeds, acceptedSpecialRights, pendingOwner }) => {
+      if (isHostedStaging() && !lookupPendingOwner) throw new Error('Hosted pending-owner lookup required');
+      const account = lookupPendingOwner ? pendingOwner : await broker.call('auth.account.findByWebId', { webId },
         { meta: {}, timeout: 5000, retries: 0 });
       if (!account || account.webId !== webId || account.username !== username ||
           typeof account.signupReservationId !== 'string' ||
@@ -102,7 +106,7 @@ function makeBrowserEnrollmentService({ broker, handoffPool, lifecycle, browserT
   // Keep issuance outside the HTTP/service action namespace. The coordinator
   // must bind the existing canonical operation before using this local method.
   const beginEnrollment = handoffPool && lifecycle
-    ? createProviderEnrollmentHandoff({ ...options, broker, handoffPool, lifecycle, issue: enrollment.issue })
+    ? createProviderEnrollmentHandoff({ ...options, broker, handoffPool, lifecycle, issue: enrollment.issue, lookupPendingOwner })
     : undefined;
   const signupApi = beginEnrollment ? {
     ...unifiedAccountApi,

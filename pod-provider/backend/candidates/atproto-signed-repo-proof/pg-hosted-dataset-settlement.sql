@@ -26,9 +26,19 @@ ALTER TABLE paper_dataset_admin_proof.claims
       AND creation_storage_service_id<>creation_storage_generation_id
       AND creation_receipt_sha256<>signed_ticket_sha256
       AND creation_qualification_sha256<>creation_receipt_sha256
-      AND creation_event_sha256<>creation_receipt_sha256));
+      AND creation_event_sha256<>creation_receipt_sha256
+      AND creation_event_sha256<>signed_ticket_sha256
+      AND creation_qualification_sha256 NOT IN (signed_ticket_sha256,creation_event_sha256)
+      AND creation_receipt_sha256<>decode(repeat('00',32),'hex')
+      AND creation_qualification_sha256<>decode(repeat('00',32),'hex')
+      AND creation_event_sha256<>decode(repeat('00',32),'hex')
+      AND creation_event_id NOT IN (creation_storage_service_id,creation_storage_generation_id)));
 CREATE UNIQUE INDEX hosted_creation_receipt_once ON paper_dataset_admin_proof.claims(creation_receipt_sha256)
   WHERE creation_receipt_sha256 IS NOT NULL;
+CREATE UNIQUE INDEX hosted_creation_qualification_once ON paper_dataset_admin_proof.claims(creation_qualification_sha256)
+  WHERE creation_qualification_sha256 IS NOT NULL;
+CREATE UNIQUE INDEX hosted_creation_event_digest_once ON paper_dataset_admin_proof.claims(creation_event_sha256)
+  WHERE creation_event_sha256 IS NOT NULL;
 CREATE UNIQUE INDEX hosted_creation_event_once ON paper_dataset_admin_proof.claims(creation_storage_service_id,creation_storage_generation_id,creation_event_id)
   WHERE creation_event_id IS NOT NULL;
 
@@ -56,7 +66,11 @@ CREATE TABLE paper_account_reservation_proof.dataset_settlement_permits (
   issued_at timestamptz NOT NULL DEFAULT clock_timestamp(),
   valid_until timestamptz NOT NULL,
   CHECK(storage_service_id<>storage_generation_id),
-  CHECK(receipt_sha256<>ticket_sha256 AND qualification_sha256<>receipt_sha256 AND event_sha256<>receipt_sha256),
+  CHECK(receipt_sha256<>ticket_sha256 AND qualification_sha256 NOT IN (receipt_sha256,ticket_sha256,event_sha256)
+    AND event_sha256 NOT IN (receipt_sha256,ticket_sha256)),
+  CHECK(receipt_sha256<>decode(repeat('00',32),'hex') AND qualification_sha256<>decode(repeat('00',32),'hex')
+    AND event_sha256<>decode(repeat('00',32),'hex')),
+  CHECK(storage_event_id NOT IN (storage_service_id,storage_generation_id)),
   CHECK(valid_until>issued_at AND valid_until<=issued_at+interval '15 minutes'),
   UNIQUE(storage_service_id,storage_generation_id,storage_event_id)
 );

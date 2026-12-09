@@ -541,20 +541,22 @@ function hostedPeerAuthorization(text,channel,role,{env=process.env,now=()=>Date
 // A separate, operator-signed protected RDF endpoint grant bound to the
 // exact provider deployment. Neither the ordinary Pod password nor a
 // dataset-admin/helper authorization can admit this storage channel.
-function verifyHostedProtectedRdfAuthorization(text,baseText,role,{
+function verifyHostedStorageRoleAuthorization(text,baseText,role,{
   env=process.env,trustedKeys=TRUSTED_STAGING_AUTHORIZATION_KEYS,now=()=>Date.now()
 }={}){
   try{
-    if(!['projector','attestor'].includes(role))refuse();
+    if(!['projector','attestor','native-pod-data'].includes(role))refuse();
+    const native=role==='native-pod-data';
     const base=verifyHostedStagingAuthorization(baseText,{env,trustedKeys,now});
     const p=verifySignedPayload(text,trustedKeys);
     if(!base.postgresCaSha256||!exactKeys(p,['v','mode','role','providerBaseSha256',
       'storageOrigin','storageServiceId','storageGenerationId','caSha256','certSha256',
       'credentialSha256','notBefore','expiresAt'])||
-      p.v!==1||p.mode!=='hosted-protected-rdf'||p.role!==role||
+      p.v!==1||p.mode!==(native?'hosted-native-pod-data':'hosted-protected-rdf')||p.role!==role||
       p.providerBaseSha256!==crypto.createHash('sha256').update(baseText,'utf8').digest('hex')||
       !privateServiceUrl(p.storageOrigin,'https:')||
-      new URL(p.storageOrigin).hostname===new URL(base.fuseki).hostname||
+      (native?new URL(p.storageOrigin).hostname!==new URL(base.fuseki).hostname:
+        new URL(p.storageOrigin).hostname===new URL(base.fuseki).hostname)||
       new URL(p.storageOrigin).hostname===base.postgres.host||
       !railwayId(p.storageServiceId)||!railwayId(p.storageGenerationId)||
       p.storageServiceId===p.storageGenerationId||
@@ -566,6 +568,14 @@ function verifyHostedProtectedRdfAuthorization(text,baseText,role,{
        p.expiresAt<=seconds||p.expiresAt-p.notBefore>MAX_LIFETIME_SECONDS)refuse();
     return Object.freeze({...p,providerOrigin:base.origins.provider});
   }catch{refuse();}
+}
+function verifyHostedProtectedRdfAuthorization(text,baseText,role,options){
+  if(!['projector','attestor'].includes(role))refuse();
+  return verifyHostedStorageRoleAuthorization(text,baseText,role,options);
+}
+function hostedNativePodAuthorization(text,baseText,{env=process.env,now=()=>Date.now()}={}){
+  return verifyHostedStorageRoleAuthorization(text,baseText,'native-pod-data',{env,now,
+    trustedKeys:testTrustedKeys||TRUSTED_STAGING_AUTHORIZATION_KEYS});
 }
 function hostedProtectedRdfAuthorization(text,baseText,role,{env=process.env,now=()=>Date.now()}={}){
   return verifyHostedProtectedRdfAuthorization(text,baseText,role,{env,now,
@@ -615,6 +625,7 @@ module.exports = {
   verifyHostedPeerAuthorization,
   verifyHostedProtectedRdfAuthorization,
   hostedProtectedRdfAuthorization,
+  hostedNativePodAuthorization,
   verifyHostedArchiveAuthorization,
   hostedArchiveAuthorization,
   verifyHostedLocalObservationAuthorization,

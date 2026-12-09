@@ -386,3 +386,40 @@ test('hosted identity continuation reuses auth signup sequence, exact WebID, AP 
   assert.equal(stages.filter(s=>s===failAt).length,1);
   assert.equal(stages.some(s=>/cleanup|remove|generateServerSignedToken/.test(s)),false);
 });
+
+test('explicit native recovery requires a fresh exact signed challenge and never reenters credential creation',async()=>{
+  hosted();
+  process.env.APODS_ACCOUNT_REQUEST_FINGERPRINT_KEY=crypto.randomBytes(32).toString('base64url');
+  const api=require('../services/unified-account-api.service').methods;
+  const {fingerprint:fp}=require('../services/utils/atproto-account-coordinated-signup');
+  const {makeHostedNativeAccountContinuation}=await import('../candidates/atproto-signed-repo-proof/hosted-native-account-continuation.mjs');
+  const params={username,email:input().email,password:'synthetic-native-password',appClientId,
+    redirectUri:input().redirectUri,idempotencyKey:input().idempotencyKey};
+  const account=api.normalizeAccountCreateParams(params);
+  const requestFingerprint=fp({api,appClientId,redirectUri:params.redirectUri,accountParams:account,
+    protocols:api.requestedProtocolsFromAccountParams(account),env:process.env});
+  const settlement={reservationId:crypto.randomUUID(),receiptSha256:crypto.randomBytes(32).toString('hex'),
+    qualificationSha256:crypto.randomBytes(32).toString('hex')};
+  const result={outcome:'native_account_reserved',reservationId:settlement.reservationId,accountUri:'urn:AuthAccount:'+crypto.randomUUID()};
+  let reads=0,writes=0,withdrawAfter=false,policy=service();
+  const fresh=()=>signedChallenge({...input(),requestFingerprint});
+  params.verification={method:'provider-signed',challengeToken:signedChallenge({...input(),requestFingerprint},{expiresAtMs:Date.now()-1})};
+  const ctx={params,meta:{$headers:{authorization:'Bearer '+bearer,origin:input().origin}},
+    broker:{async call(action,data,opts){assert.equal(action,'provider-capabilities.authorizeDurableAccountProvisioning');
+      assert.equal(opts.retries,0);return policy.authorizeDurableAccountProvisioning(data);}}};
+  const resume=makeHostedNativeAccountContinuation({recoveryOnly:true,admit(){},writer:{
+    async create(){writes++;throw Error('must not be called');},
+    async recover(value){reads++;assert.equal(value.grant.requestFingerprint,requestFingerprint);
+      assert.deepEqual(value.settlement,settlement);assert.equal(value.hashedPassword,undefined);
+      assert.equal(value.password,undefined);
+      if(withdrawAfter)policy=service({accountProvisioningEnabled:false});return result;}
+  }});
+  const denied={code:'HOSTED_NATIVE_ACCOUNT_RECONCILIATION_REQUIRED'};
+  await assert.rejects(resume({ctx,api,settlement}),denied);assert.equal(reads,0);
+  params.verification={method:'provider-signed',challengeToken:fresh()};
+  assert.deepEqual(await resume({ctx,api,settlement}),result);assert.equal(reads,1);
+  params.password='different-password';await assert.rejects(resume({ctx,api,settlement}),denied);assert.equal(reads,1);
+  params.password='synthetic-native-password';withdrawAfter=true;
+  await assert.rejects(resume({ctx,api,settlement}),denied);assert.equal(reads,2);
+  assert.equal(writes,0);
+});

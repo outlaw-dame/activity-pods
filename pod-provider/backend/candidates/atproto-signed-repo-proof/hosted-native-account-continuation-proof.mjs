@@ -403,10 +403,10 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   const invalidVerifier=makeVerifier(importer,async(value,kind)=>kind==='operation'?{...operation,sig:Buffer.alloc(64).toString('base64url')}:readPlc(value,kind));
   await assert.rejects(invalidVerifier.verifyAndImport(settlement.reservationId));
   assert.equal((await root.query('SELECT count(*)::int AS n FROM paper_atproto_authority.identities WHERE owner_webid=$1',[pendingInput.webId])).rows[0].n,0);
-  const results=await Promise.allSettled([makeVerifier(importer).verifyAndImport(settlement.reservationId),
+  const importResults=await Promise.allSettled([makeVerifier(importer).verifyAndImport(settlement.reservationId),
     makeVerifier(importerReplica).verifyAndImport(settlement.reservationId)]);
-  assert.equal(results.filter(x=>x.status==='fulfilled').length,1);
-  assert.equal(results.find(x=>x.status==='fulfilled').value.did,did);
+  assert.equal(importResults.filter(x=>x.status==='fulfilled').length,1);
+  assert.equal(importResults.find(x=>x.status==='fulfilled').value.did,did);
   console.log('HOSTED_MANAGED_IDENTITY_VERIFIER realPg18=true exactRoleConfig=true realReferenceOperation=true independentlyVerifiedSignature=true actualCarReadback=true currentDirectoryRecheck=true oneImportAcrossReplicas=true invalidEvidenceDenied=true liveHttpsDirectory=false productionReleased=false');
   assert.equal(await importIdentity(importerReplica,importArgs),false);
   const importedIdentity=(await root.query('SELECT did,revision::int,state,source_proof_sha256 FROM paper_atproto_authority.identities WHERE owner_webid=$1',[pendingInput.webId])).rows[0];

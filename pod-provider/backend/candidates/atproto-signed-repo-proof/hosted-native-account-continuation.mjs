@@ -179,10 +179,10 @@ export function makeHostedNativeIdentityWriter({query,admit,providerOrigin,appCl
          typeof row.email!=='string'||row.email.length>254)deny();
       const accountData=Object.freeze({'@id':native.accountUri,username,email:row.email});
       let attached=false;
-      return Object.freeze({accountData,expectedWebId,reservationId:native.reservationId,
+      return Object.freeze({accountData,expectedWebId,reservationId:args[4],
         async currentStorage({reservationId,ownerWebId,storageServiceId,storageGenerationId}={}){
           admit();
-          if(reservationId!==native.reservationId||ownerWebId!==expectedWebId||!match(storageServiceId,UUID)||
+          if(reservationId!==args[4]||ownerWebId!==expectedWebId||!match(storageServiceId,UUID)||
              !match(storageGenerationId,UUID)||storageServiceId===storageGenerationId)deny();
           const res=await query('SELECT paper_account_reservation_proof.hosted_native_identity_storage_current($1,$2,$3,$4,$5,$6,$7,$8) AS ok',
             [...args,storageServiceId,storageGenerationId]);

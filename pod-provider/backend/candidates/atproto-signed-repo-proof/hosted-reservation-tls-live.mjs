@@ -22,6 +22,7 @@ import { issueBoundDatasetClaim } from './account-reservation-issuer.mjs';
 import { proveHostedIssuerNetwork } from './hosted-issuer-network-proof.mjs';
 import { proveHostedFusekiRecovery } from './hosted-fuseki-recovery-proof.mjs';
 import {proveHostedNativeSql} from './hosted-native-sql-proof.mjs';
+import {proveHostedQualifiedSettlement} from './hosted-dataset-settlement-proof.mjs';
 import {proveHostedArchiveReconciliation} from './hosted-archive-reconciliation-proof.mjs';
 import {proveHostedLocalObservation} from './hosted-local-observation-proof.mjs';
 import {proveStorageTransition} from './hosted-storage-transition-proof.mjs';
@@ -838,11 +839,12 @@ try {
   assert(canonicalReceipt&&canonicalGrant);
   // Continue the SAME remote reservation into the actual dataset admin
   // admission. This is one-dispatch authority, not a creation attestation.
+  let nativeEvidence;
   if(savedEnv.PAPER_HOSTED_NATIVE_SQL_FIXTURE==='confirmed'){
     // Reuse the existing real native Jena dispatch/restart/lost-ACK proof
     // with the SAME canonical reservation, not an unrelated fixture ticket.
     // The helper performs the first SQL consume itself; do not pre-consume.
-    await proveHostedNativeSql({savedEnv,directory,operator,configFor,
+    nativeEvidence=await proveHostedNativeSql({savedEnv,directory,operator,configFor,
       ticket:canonicalReceipt.ticket,publicKey:claim.publicKey,root});
   }else{
     await configFor('dataset-admin');
@@ -865,6 +867,8 @@ try {
   assert(joined.signup_claimed_at instanceof Date);
   assert.equal(joined.username_key,canonicalGrant.username);assert.equal(joined.owner_webid,ORIGIN+'/'+canonicalGrant.username);
   console.log('HOSTED_CANONICAL_TLS_HANDOFF realPg18=true exactRole=true signedConfig=true pinnedTls=true independentIssuer=true providerMutualTls=true oneCanonicalJournal=true oneSignupClaim=true sameDatasetAdmission=true pendingOnly=true productionReleased=false nativeJena='+String(savedEnv.PAPER_HOSTED_NATIVE_SQL_FIXTURE==='confirmed'));
+  if(nativeEvidence)await proveHostedQualifiedSettlement({root,restricted,provider:PROVIDER,app:APP,
+    ticket:canonicalReceipt.ticket,publicKey:claim.publicKey,nativeEvidence});
   console.log('HOSTED_RESERVATION_TLS_PROOF ' + JSON.stringify({
     realPg18: true, verifiedTls: true, wrongHostnameDenied: true,
     exactRolePrivileges: true, scopeWithdrawalDenied: true, crossOwnerDenied: true,

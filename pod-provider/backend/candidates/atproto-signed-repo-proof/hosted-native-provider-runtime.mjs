@@ -86,7 +86,7 @@ export async function openHostedNativeProviderRuntime({authService}={}){
     const recover=makeHostedNativeAccountContinuation({writer:writers.accountWriter,admit:writers.admit,recoveryOnly:true});
     const provision=makeHostedIdentityContinuation({writer:writers.identityWriter,admit:writers.admit,authService});
     let active=0;
-    async function run(prepare,{ctx,api,settlement}={}){
+    const run=async(prepare,{ctx,api,settlement}={})=>{
       if(active>=4)deny();
       active++;
       try{
@@ -99,7 +99,7 @@ export async function openHostedNativeProviderRuntime({authService}={}){
         return await provision({ctx:snapshot,api,native});
       }catch{deny();}
       finally{active--;}
-    }
+    };
     // Separate provider-owned methods: never automatically retry create on
     // ambiguous outcomes, and never choose recovery from HTTP parameters.
     return Object.freeze({continueSignup:input=>run(create,input),

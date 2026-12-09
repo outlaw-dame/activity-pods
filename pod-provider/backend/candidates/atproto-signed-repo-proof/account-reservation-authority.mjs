@@ -405,6 +405,21 @@ async function assertHostedConnection(client, config, kind) {
       row.delegate_execute !== false || row.table_access !== false || row.scope_installed !== true ||
       row.schema_create_any !== false || row.database_create !== false || row.other_functions !== false ||
       row.fixture_members !== 0) unsafePrivileges();
+  if(Object.hasOwn(NATIVE_SQL,kind)){
+    // Fail closed if a restore or migration omitted/disabled either native
+    // guard. Catalog OIDs avoid granting private-auth/epoch schema USAGE.
+    const guards=await client.query(`SELECT count(*)::int AS installed
+      FROM pg_catalog.pg_trigger t JOIN pg_catalog.pg_class c ON c.oid=t.tgrelid
+      JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+      JOIN pg_catalog.pg_proc p ON p.oid=t.tgfoid
+      JOIN pg_catalog.pg_namespace pn ON pn.oid=p.pronamespace
+      WHERE n.nspname='paper_private_auth' AND c.relname='accounts'
+      AND NOT t.tgisinternal AND t.tgenabled IN ('O','A') AND p.prosecdef
+      AND ((t.tgname='guard_identity' AND pn.nspname='paper_private_auth' AND p.proname='guard_identity' AND t.tgtype=19)
+        OR (t.tgname='paper_native_epoch_guard' AND pn.nspname='paper_credential_epoch'
+          AND p.proname='guard_native_account' AND t.tgtype=31))`);
+    if(guards.rowCount!==1||guards.rows[0].installed!==2)unsafePrivileges();
+  }
   if((coordinator&&config.credentials.canonicalSignup)||Object.hasOwn(NATIVE_SQL,kind)){
     const retired=await client.query(`SELECT count(*)::int AS members FROM pg_catalog.pg_auth_members m
       JOIN pg_catalog.pg_roles r ON r.oid=m.roleid WHERE r.rolname IN

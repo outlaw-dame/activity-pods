@@ -18,7 +18,7 @@ GRANT USAGE ON SCHEMA paper_account_reservation_proof TO paper_atproto_authority
 CREATE FUNCTION paper_account_reservation_proof.hosted_read_managed_genesis(
   p_provider text,p_app text,p_app_uri text,p_reservation uuid
 ) RETURNS TABLE(webid text,username text,did text,head_cid text,root_cid text,rev text,commit_block bytea,root_block bytea)
-LANGUAGE plpgsql VOLATILE STRICT SECURITY DEFINER SET search_path=pg_catalog,pg_temp SET lock_timeout='2s' AS $
+LANGUAGE plpgsql VOLATILE STRICT SECURITY DEFINER SET search_path=pg_catalog,pg_temp SET lock_timeout='2s' AS $$
 DECLARE r paper_account_reservation_proof.reservations%ROWTYPE;
 BEGIN
   PERFORM paper_account_reservation_proof.hosted_scope_quota(p_provider,p_app);
@@ -44,7 +44,7 @@ BEGIN
       AND e.status='pending' AND e.blocked_at IS NULL AND e.kind='at.commit.v1'
       AND octet_length(cb.block)+octet_length(rb.block)<=126976
     FOR SHARE OF h,j,cb,rb,e;
-END $;
+END $$;
 REVOKE ALL ON FUNCTION paper_account_reservation_proof.hosted_read_managed_genesis(text,text,text,uuid) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION paper_account_reservation_proof.hosted_read_managed_genesis(text,text,text,uuid) TO paper_atproto_authority_importer;
 

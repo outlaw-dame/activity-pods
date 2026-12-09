@@ -467,10 +467,11 @@ async function openCheckedHostedSql(config,kind) {
 }
 export async function openHostedNativeSql(config,kind){
   if(!Object.hasOwn(NATIVE_SQL,kind)||config?.authorization?.mode!=='hosted-staging')throw hostedUnavailable();
-  const scope=deploymentScope();
+  const scope=deploymentScope(),tls=deploymentScopeModule.postgresTls();
   if(scope.mode!=='hosted-staging'||scope.providerOrigin!==config.authorization.origins.provider||
      config.postgres.host!==scope.postgres.host||config.postgres.port!==Number(scope.postgres.port)||
      config.postgres.database!==scope.postgres.database||config.postgres.ssl?.rejectUnauthorized!==true||
+     config.postgres.ssl.ca!==tls.ca||Object.keys(config.postgres.ssl).sort().join()!=='ca,rejectUnauthorized'||
      config.postgres.user!==(kind==='native-signup'?'paper_hosted_native_signup_login':'paper_hosted_native_identity_login'))throw hostedUnavailable();
   const connection=await openCheckedHostedSql(config,kind);
   const allowed=new Set(Object.values(NATIVE_SQL[kind]));

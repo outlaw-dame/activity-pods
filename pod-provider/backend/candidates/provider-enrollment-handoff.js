@@ -4,7 +4,7 @@ const { isHostedStaging } = require('../utils/paper-release-mode');
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
 
 function createProviderEnrollmentHandoff({
-  broker, handoffPool, lifecycle, issue, providerId, appClientId, returnUri
+  broker, handoffPool, lifecycle, issue, providerId, appClientId, returnUri, lookupPendingOwner
 }) {
   const gate = () => {
     if (!isHostedStaging() && (process.env.NODE_ENV !== 'test' ||
@@ -14,6 +14,7 @@ function createProviderEnrollmentHandoff({
     }
   };
   gate();
+  if (isHostedStaging() && typeof lookupPendingOwner !== 'function') throw new Error('Hosted pending-owner lookup required');
   return async ({ reservationId, appClientId: client, redirectUri, username, webId, setCookie }) => {
     gate();
     if (!UUID.test(reservationId || '') || client !== appClientId || redirectUri !== returnUri ||
@@ -22,8 +23,9 @@ function createProviderEnrollmentHandoff({
       throw new Error('Enrollment scope mismatch');
     }
     const options = { meta: {}, timeout: 5000, retries: 0 };
+    if (isHostedStaging() && typeof lookupPendingOwner !== 'function') throw new Error('Hosted pending-owner lookup required');
     const [account, binding] = await Promise.all([
-      broker.call('auth.account.findByWebId', { webId }, options),
+      lookupPendingOwner ? lookupPendingOwner({ reservationId, webId, username }) : broker.call('auth.account.findByWebId', { webId }, options),
       broker.call('identitybindings.getByCanonicalAccountId', { canonicalAccountId: webId }, options)
     ]);
     if (account?.webId !== webId || account.username !== username ||

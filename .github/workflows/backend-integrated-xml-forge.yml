@@ -46,7 +46,14 @@ jobs:
           set -euo pipefail
           git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
           git config --global --add url."https://github.com/".insteadOf "git@github.com:"
+          # npm imports and rewrites Yarn lockfiles when present. Keep the
+          # independently pinned deployment graph out of npm's write scope.
+          mv yarn.lock "$RUNNER_TEMP/exact-yarn.lock"
+          trap 'mv -f "$RUNNER_TEMP/exact-yarn.lock" yarn.lock' EXIT
           npm ci --ignore-scripts --no-audit --no-fund --fetch-retries=2 --fetch-timeout=60000
+          test ! -e yarn.lock
+          mv "$RUNNER_TEMP/exact-yarn.lock" yarn.lock
+          trap - EXIT
           node scripts/patch-legacy-jsonld-rdfa-serializer.js
           node scripts/patch-legacy-jsonld-rdfa-serializer.js
           node candidates/xmldom-compatibility.cjs candidate "$RUNNER_TEMP/fixture/xml.json"

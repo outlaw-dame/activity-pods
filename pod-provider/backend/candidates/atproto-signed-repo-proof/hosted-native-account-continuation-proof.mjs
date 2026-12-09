@@ -30,6 +30,10 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   const origin=provider.slice(0,-'/provider'.length);
   await root.query(await fs.readFile(new URL('./pg-hosted-native-identity.sql',import.meta.url),'utf8'));
   await root.query(await fs.readFile(new URL('./pg-hosted-native-account-recovery.sql',import.meta.url),'utf8'));
+  for(const file of ['paper-credential-epoch-authority-v1.sql','paper-credential-epoch-authority-v2-certified-head.sql',
+    'paper-credential-epoch-authority-v3-native-bcrypt.sql'])
+    await root.query(await fs.readFile(new URL('../../sql/'+file,import.meta.url),'utf8'));
+  await root.query(await fs.readFile(new URL('./pg-hosted-native-credential-epoch.sql',import.meta.url),'utf8'));
   const identityLogin='paper_hosted_native_identity_login',identityPassword=crypto.randomBytes(32).toString('base64url');
   await root.query('CREATE ROLE '+identityLogin+" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '"+identityPassword+"'");
   await root.query('GRANT paper_hosted_native_identity_writer TO '+identityLogin+' WITH INHERIT TRUE,SET FALSE,ADMIN FALSE');
@@ -136,6 +140,19 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
 
   // Simulate the lost credential-create ACK: a new admitted replica can
   // recover exactly the persisted ID without writing or returning a hash.
+  // The exact existing epoch trigger now guards pending native credentials
+  // before owner enrollment as well as after WebID attachment. Even the
+  // generic database-owner DML path cannot silently replace these fields.
+  const replacement=await hashNativeSignupPassword(crypto.randomBytes(24).toString('base64url'));
+  for(const change of [{hashedPassword:replacement},{resetPasswordToken:'not-authorized'},
+    {email:'different-owner@example.test'},{deletedAt:new Date().toISOString()}]){
+    await assert.rejects(root.query('UPDATE paper_private_auth.accounts SET data=data||$2::jsonb WHERE id=$1',
+      [row.id,JSON.stringify(change)]),{code:'42501'});
+  }
+  await assert.rejects(root.query('DELETE FROM paper_private_auth.accounts WHERE id=$1',[row.id]),{code:'42501'});
+  const untouched=await root.query('SELECT data FROM paper_private_auth.accounts WHERE id=$1',[row.id]);
+  assert.deepEqual(untouched.rows[0].data,row.data);
+  assert.equal((await root.query('SELECT count(*)::int AS n FROM paper_credential_epoch.owners')).rows[0].n,0);
   const recovered=await two.recover(args);
   assert.deepEqual(recovered,outcome);
   for(const delta of [{grant:{...grant,requestFingerprint:crypto.randomBytes(32).toString('hex')}},
@@ -200,6 +217,12 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   assert.equal(boundRow.reservation_state,'side_effects_started');assert.equal(boundRow.account_state,'reserved');
   assert.equal(boundRow.journal_state,'reconciliation_required');
   await assert.rejects(root.query("UPDATE paper_private_auth.accounts SET data=data-'webId' WHERE id=$1",[row.id]),{code:'42501'});
+  await assert.rejects(root.query('UPDATE paper_private_auth.accounts SET data=data||$2::jsonb WHERE id=$1',
+    [row.id,JSON.stringify({hashedPassword:replacement})]),{code:'42501'});
+  await assert.rejects(root.query('DELETE FROM paper_private_auth.accounts WHERE id=$1',[row.id]),{code:'42501'});
+  assert.equal((await root.query('SELECT count(*)::int AS n FROM paper_credential_epoch.owners')).rows[0].n,0);
+  assert.equal((await root.query('SELECT count(*)::int AS n FROM paper_credential_epoch.native_writes')).rows[0].n,0);
+  console.log('HOSTED_NATIVE_CREDENTIAL_EPOCH_GUARD realPg18=true existingGuard=true actualHostedOrigin=true preEnrollmentCredentialMutationDenied=true tombstoneDenied=true noEarlyEpochEnrollment=true independentHeadCertified=false productionReleased=false');
   await withdrawIdentity();await assert.rejects(scoped.current());
   await assert.rejects(two.recover(args),denied);
   console.log('HOSTED_NATIVE_ACCOUNT_RECOVERY realPg18=true verifiedTls=true exactCommittedRow=true wrongRequestDenied=true noHashReadback=true noRecreation=true consumedIdentityFenceDenied=true productionReleased=false');

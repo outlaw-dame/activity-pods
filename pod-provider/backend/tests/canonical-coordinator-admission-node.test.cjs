@@ -467,6 +467,58 @@ test('canonical coordinator: actual restricted SQL, durable fence and no duplica
     await assert.rejects(hostedWorker.query('SELECT * FROM paper_account_candidate.accounts'),{code:'42501'});
     await assert.rejects(hostedIssuer.query('SELECT * FROM paper_account_candidate.signup_operations'),{code:'42501'});
     console.log('HOSTED_CANONICAL_JOURNAL_HANDOFF: restricted PG18 scopes, journal-before-ticket, one claim, no replay or cross-role access');
+    // Retire the raw local canonical roles before activating the function-
+    // only hosted adapter. The same ledger and v4 binder are used.
+    const atomicMigration=await fs.readFile(path.join(__dirname,'../candidates/atproto-signed-repo-proof/pg-hosted-canonical-signup-admission.sql'),'utf8');
+    await assert.rejects(owner.query(atomicMigration), /Local canonical signup writer roles still have members/);
+    await owner.query('ROLLBACK'); // failed multi-statement migration must be rolled back
+    await admin.query('REVOKE paper_account_signup_reserver FROM '+logins[2]);
+    await admin.query('REVOKE paper_account_bridge_binder FROM '+logins[3]);
+    await owner.query(atomicMigration);
+    const {createHostedCanonicalAdmission}=await import('../candidates/atproto-signed-repo-proof/account-reservation-authority.mjs');
+    const hmacKey=crypto.randomBytes(32).toString('base64url');
+    const scopedAdmission=createHostedCanonicalAdmission({query:(sql,params)=>hostedWorker.query(sql,params),
+      admit(){},providerOrigin,appClientId,hmacKey,hmacKeyVersion:1});
+    const scopedProtocol=makeHostedCoordinatorProtocol({...protoOptions,authority:workerAuthority,issue,admit(){},canonicalAdmission:scopedAdmission});
+    const atomicGrant=freshGrant(),atomicRequest=requestFor(atomicGrant);
+    const atomicReply=await scopedProtocol.reserve(atomicRequest);
+    const atomicReceipt=verifyHostedReserveResponse({request:atomicRequest,response:atomicReply,...protoOptions});
+    const atomicRow=await owner.query(`SELECT r.v4_account_id,r.v4_operation_id,o.state,o.generation,o.may_have_side_effects,a.state AS account_state
+      FROM paper_account_reservation_proof.reservations r JOIN paper_account_candidate.signup_operations o ON o.operation_id=r.v4_operation_id
+      JOIN paper_account_candidate.accounts a ON a.account_id=o.account_id WHERE r.reservation_id=$1`,[atomicReceipt.admission.reservationId]);
+    assert.equal(atomicRow.rowCount,1);
+    assert.equal(atomicRow.rows[0].state,'reconciliation_required');
+    assert.equal(Number(atomicRow.rows[0].generation),2);
+    assert.equal(atomicRow.rows[0].account_state,'reserved');
+    assert.equal(atomicRow.rows[0].may_have_side_effects,true);
+    await assert.rejects(scopedAdmission.admit(atomicReceipt.admission));
+    const atomicConsume=createHostedConsumeRequest({...atomicReceipt,...protoOptions});
+    assert.equal(verifyHostedConsumeResponse({request:atomicConsume,response:await scopedProtocol.consume(atomicConsume),...protoOptions}).admitted,true);
+    await assert.rejects(scopedProtocol.consume(atomicConsume));
+    // A different approved-app hash or unscoped login cannot bind a journal.
+    await assert.rejects(scopedAdmission.admit({...atomicReceipt.admission,appScope:'a'.repeat(64)}));
+    const atomicSql='SELECT * FROM paper_account_reservation_proof.hosted_admit_canonical_signup($1,$2,$3,$4,$5,$6,$7,$8,$9::smallint,$10,$11)';
+    const collision=freshGrant();
+    const raw=await workerAuthority.reserve({...collision,appClientId:appScope});
+    assert.equal(await workerAuthority.startSideEffects({...raw,appClientId:appScope,idempotencyKey:collision.idempotencyKey}),true);
+    const canonicalArgs=[providerOrigin+'/provider',appScope,keyHash(collision.idempotencyKey),Buffer.from(collision.requestFingerprint,'hex'),
+      raw.reservationId,appClientId,crypto.randomUUID(),atomicRow.rows[0].v4_operation_id,1,crypto.randomBytes(32),crypto.randomBytes(32)];
+    await assert.rejects(hostedIssuer.query(atomicSql,canonicalArgs),{code:'42501'});
+    await assert.rejects(hostedWorker.query(atomicSql,[...canonicalArgs.slice(0,5),'https://other.example/app',...canonicalArgs.slice(6)]),{code:'42501'});
+    // Duplicate operation UUID after the account INSERT must roll the
+    // account and journal back, never leave a half-linked canonical row.
+    await assert.rejects(hostedWorker.query(atomicSql,canonicalArgs),{code:'23505'});
+    assert.equal((await owner.query('SELECT count(*)::int AS n FROM paper_account_candidate.accounts WHERE account_id=$1',[canonicalArgs[6]])).rows[0].n,0);
+    assert.equal((await owner.query('SELECT v4_bound_at IS NULL AS unbound FROM paper_account_reservation_proof.reservations WHERE reservation_id=$1',[raw.reservationId])).rows[0].unbound,true);
+    const collisionAdmission={appScope,username:collision.username,idempotencyKey:collision.idempotencyKey,requestFingerprint:collision.requestFingerprint,reservationId:raw.reservationId};
+    const workerLogin=(await hostedWorker.query('SELECT session_user AS login')).rows[0].login;
+    await owner.query('DELETE FROM paper_account_reservation_proof.hosted_reservation_scopes WHERE login_name=$1',[workerLogin]);
+    await assert.rejects(scopedAdmission.admit(collisionAdmission),{code:'42501'});
+    assert.equal((await owner.query('SELECT count(*)::int AS n FROM paper_account_candidate.accounts WHERE username_key=$1',[collision.username])).rows[0].n,0);
+    await assert.rejects(hostedWorker.query('SELECT * FROM paper_account_candidate.signup_operations'),{code:'42501'});
+    await assert.rejects(hostedWorker.query("UPDATE paper_account_candidate.accounts SET state='ready'"),{code:'42501'});
+    console.log('HOSTED_CANONICAL_ATOMIC_ADMISSION: scoped function-only role, exact v4 binder, atomic rollback, no fixture credentials, withdrawn scope denied');
+
     const saved = process.env.NODE_ENV; process.env.NODE_ENV = 'production';
     try { assert.throws(() => createCanonicalCoordinatorAdmission(settings)); await assert.rejects(admission.admit(drift.request)); }
     finally { process.env.NODE_ENV = saved; }

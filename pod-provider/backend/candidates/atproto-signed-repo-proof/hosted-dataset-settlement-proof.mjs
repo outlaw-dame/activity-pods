@@ -94,4 +94,5 @@ export async function proveHostedQualifiedSettlement({root,restricted,provider,a
   assert.deepEqual(after.creation_receipt_sha256,args[4]);assert.deepEqual(after.creation_qualification_sha256,args[5]);
   assert.deepEqual(after.creation_event_sha256,Buffer.from(receipt.storageEventSha256,'hex'));
   console.log('HOSTED_QUALIFIED_DATASET_SETTLEMENT realPg18=true realNativeLocalEvent=true syntheticQualification=true oneSettlement=true permitAndScopeWithdrawalDenied=true noLeaseRenewal=true noAccountActivation=true independentCustodyCertified=false productionReleased=false');
+  return Object.freeze({reservationId:id,receiptSha256:args[4].toString('hex'),qualificationSha256:args[5].toString('hex')});
 }

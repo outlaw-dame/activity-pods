@@ -255,3 +255,58 @@ test('production capability discovery never advertises completed signup before r
   assert.equal(service().buildAccountProvisioningCapability().status, 'enabled');
   assert.equal(service({ accountProvisioningEnabled: false }).buildAccountProvisioningCapability().status, 'disabled');
 });
+
+
+test('native continuation reauthenticates the original normalized account and never accepts historical receipt as owner proof',async()=>{
+  hosted();
+  process.env.APODS_ACCOUNT_REQUEST_FINGERPRINT_KEY=crypto.randomBytes(32).toString('base64url');
+  const api=require('../services/unified-account-api.service').methods;
+  const {fingerprint:fp}=require('../services/utils/atproto-account-coordinated-signup');
+  const {makeHostedNativeAccountContinuation}=await import('../candidates/atproto-signed-repo-proof/hosted-native-account-continuation.mjs');
+  const {createRequire}=require('node:module');
+  const bcrypt=createRequire(require.resolve('@semapps/auth'))('bcrypt');
+  const params={username,email:input().email,password:'synthetic-native-password',appClientId,
+    redirectUri:input().redirectUri,idempotencyKey:input().idempotencyKey};
+  const account=api.normalizeAccountCreateParams(params);
+  const requestFingerprint=fp({api,appClientId,redirectUri:params.redirectUri,accountParams:account,
+    protocols:api.requestedProtocolsFromAccountParams(account),env:process.env});
+  const challenge=signedChallenge({...input(),requestFingerprint});
+  params.verification={method:'provider-signed',challengeToken:challenge};
+  let policy=service(),stages=[],afterWrite=false,withdraw=false,mutate=false;
+  const settlement={reservationId:crypto.randomUUID(),receiptSha256:crypto.randomBytes(32).toString('hex'),
+    qualificationSha256:crypto.randomBytes(32).toString('hex')};
+  const originalPassword=params.password,originalSettlement={...settlement};
+  const ctx={params,meta:{$headers:{authorization:'Bearer '+bearer,origin:input().origin}},
+    broker:{async call(action,data,opts){
+      stages.push('authorize');assert.equal(action,'provider-capabilities.authorizeDurableAccountProvisioning');
+      assert.deepEqual(opts.meta,{});assert.equal(opts.retries,0);assert.equal(data.password,undefined);
+      const result=policy.authorizeDurableAccountProvisioning(data);
+      if(mutate){ctx.params.password='different-password';settlement.receiptSha256='0'.repeat(64);}
+      return result;
+    }}};
+  const resume=makeHostedNativeAccountContinuation({admit(){if(withdraw)throw Error('withdrawn');},
+    writer:{async create(value){
+      stages.push('write');assert.equal(value.grant.requestFingerprint,requestFingerprint);
+      assert.deepEqual(value.settlement,originalSettlement);assert.equal(value.username,username);
+      assert.equal(value.email,input().email);assert.equal(value.password,undefined);
+      assert(await bcrypt.compare(originalPassword,value.hashedPassword));
+      if(afterWrite)policy=service({accountProvisioningEnabled:false});
+      return {outcome:'native_account_reserved',reservationId:originalSettlement.reservationId};
+    }}});
+  const denied={code:'HOSTED_NATIVE_ACCOUNT_RECONCILIATION_REQUIRED'};
+  assert.deepEqual(await resume({ctx,api,settlement}),{outcome:'native_account_reserved',reservationId:settlement.reservationId});
+  assert.deepEqual(stages,['authorize','authorize','write','authorize']);
+  stages=[];ctx.params.password='wrong-original-password';
+  await assert.rejects(resume({ctx,api,settlement}),denied);assert.deepEqual(stages,['authorize']);
+  ctx.params.password=originalPassword;
+  stages=[];ctx.params.verification={method:'provider-signed',challengeToken:signedChallenge({...input(),requestFingerprint},{expiresAtMs:Date.now()-1})};
+  await assert.rejects(resume({ctx,api,settlement}),denied);assert.deepEqual(stages,['authorize']);
+  ctx.params.verification={method:'provider-signed',challengeToken:challenge};
+  stages=[];afterWrite=true;
+  await assert.rejects(resume({ctx,api,settlement}),denied);assert.deepEqual(stages,['authorize','authorize','write','authorize']);
+  policy=service();afterWrite=false;mutate=true;stages=[];
+  assert.equal((await resume({ctx,api,settlement})).outcome,'native_account_reserved');
+  assert.deepEqual(stages,['authorize','authorize','write','authorize']);
+  mutate=false;withdraw=true;stages=[];
+  await assert.rejects(resume({ctx,api,settlement}),denied);assert.equal(stages.length,0);
+});

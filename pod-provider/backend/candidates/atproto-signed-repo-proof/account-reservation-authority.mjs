@@ -242,7 +242,9 @@ async function assertReservationSqlPrivileges(pool, kind) {
     kind === 'dataset-admin' ? 'paper_dataset_hosted_admin' :
     kind === 'dataset-reconciler' ? 'paper_dataset_reconcile_reader' :
     kind === 'native-signup' ? 'paper_hosted_native_signup_writer' :
-    kind === 'native-identity' ? 'paper_hosted_native_identity_writer' : 'paper_account_proof_issuer';
+    kind === 'native-identity' ? 'paper_hosted_native_identity_writer' :
+    kind === 'genesis-projector' ? 'paper_provider_genesis_projector' :
+    kind === 'genesis-attestor' ? 'paper_provider_genesis_attestor' : 'paper_account_proof_issuer';
   const result = await pool.query(`
     SELECT current_user AS role_name,
       current_setting('server_version_num')::int AS version,
@@ -324,7 +326,25 @@ function unsafePrivileges() {
 // For a hosted login, reject all effective EXECUTE grants in this schema
 // except the exact allowlist, including newly added routines and grant options.
 // This also inspects the operator scope table, not just the original ledger.
+const GENESIS_READ_SQL=Object.freeze({
+  'hosted_read_provider_genesis(text,text,text,uuid,uuid,text)':
+    'SELECT * FROM paper_account_reservation_proof.hosted_read_provider_genesis($1,$2,$3,$4,$5,$6)',
+  'hosted_provider_genesis_current(text,text,text,uuid,uuid,text,text,uuid,bigint)':
+    'SELECT paper_account_reservation_proof.hosted_provider_genesis_current($1,$2,$3,$4,$5,$6,$7,$8,$9) AS ok'
+});
+const NATIVE_LOGINS=Object.freeze({
+  'native-signup':'paper_hosted_native_signup_login','native-identity':'paper_hosted_native_identity_login',
+  'genesis-projector':'paper_provider_genesis_projector_login','genesis-attestor':'paper_provider_genesis_attestor_login'
+});
 const NATIVE_SQL=Object.freeze({
+  'genesis-projector':Object.freeze({...GENESIS_READ_SQL,
+    'hosted_claim_provider_genesis(text,text,text,uuid,uuid,text,text)':
+      'SELECT * FROM paper_account_reservation_proof.hosted_claim_provider_genesis($1,$2,$3,$4,$5,$6,$7)'
+  }),
+  'genesis-attestor':Object.freeze({...GENESIS_READ_SQL,
+    'hosted_ack_provider_genesis(text,text,text,uuid,uuid,text,text,uuid,bigint,bytea)':
+      'SELECT paper_account_reservation_proof.hosted_ack_provider_genesis($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) AS ok'
+  }),
   'native-signup':Object.freeze({
     'hosted_create_native_account(text,text,bytea,bytea,uuid,bytea,bytea,text,text,text)':
       'SELECT paper_account_reservation_proof.hosted_create_native_account($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) AS id',
@@ -493,7 +513,7 @@ export async function openHostedNativeSql(config,kind){
      config.postgres.host!==scope.postgres.host||config.postgres.port!==Number(scope.postgres.port)||
      config.postgres.database!==scope.postgres.database||config.postgres.ssl?.rejectUnauthorized!==true||
      config.postgres.ssl.ca!==tls.ca||Object.keys(config.postgres.ssl).sort().join()!=='ca,rejectUnauthorized'||
-     config.postgres.user!==(kind==='native-signup'?'paper_hosted_native_signup_login':'paper_hosted_native_identity_login'))throw hostedUnavailable();
+     config.postgres.user!==NATIVE_LOGINS[kind])throw hostedUnavailable();
   const connection=await openCheckedHostedSql(config,kind);
   const allowed=new Set(Object.values(NATIVE_SQL[kind]));
   return Object.freeze({query(sql,params){

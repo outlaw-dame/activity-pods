@@ -10,6 +10,7 @@ import {createSignedRepoProofStore} from './store.mjs';
 import {carFromBlocks,verifySignedEmptyRepo,makeTid} from './genesis.mjs';
 import {openReferencePlcFixture,buildReferenceProviderIdentity} from './reference-plc-signing-fixture.mjs';
 import {openHostedNativeSql} from './account-reservation-authority.mjs';
+import {makeHostedGenesisWorker,loadHostedGenesisWorkerConfig} from './hosted-genesis-worker-runtime.mjs';
 import {makeHostedManagedIdentityVerifier,loadHostedManagedIdentityVerifierConfig,openHostedManagedIdentityVerifier,verifyManagedPlcGenesis} from './hosted-managed-identity-verifier.mjs';
 import mode from '../../utils/paper-release-mode.js';
 import deployment from '../../utils/paper-deployment-scope.js';
@@ -515,16 +516,27 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   // Real scoped SQL admission and separate PG18/TLS pools for the
   // established post-consent genesis worker. No account/runtime role may
   // claim a projection lease or write the independent receipt.
-  const auth=mode.hostedStagingAuthorization(),pg=deployment.deploymentScope().postgres;
+  const pg=deployment.deploymentScope().postgres;
   const genesis={};
   for(const role of ['projector','attestor']){
     const group='paper_provider_genesis_'+role,login=group+'_login',password=crypto.randomBytes(32).toString('base64url');
     await root.query('CREATE ROLE '+login+" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '"+password+"'");
     await root.query('GRANT '+group+' TO '+login+' WITH INHERIT TRUE,SET FALSE,ADMIN FALSE');
     await root.query('INSERT INTO '+schema+'.hosted_reservation_scopes VALUES($1,$2,$3,20)',[login,provider,app]);
-    const config={authorization:auth,assertCurrent:runtime.admit,postgres:{host:pg.host,port:Number(pg.port),database:pg.database,
-      user:login,password,ssl:deployment.postgresTls(),max:2,connectionTimeoutMillis:2500,statement_timeout:4000,
-      query_timeout:5000,idleTimeoutMillis:5000,allowExitOnIdle:true}};
+    // Each role loads only its own owner-only configuration, using the
+    // same signed provider/PG CA and handle domain as identity verification.
+    const configPath=process.env.PAPER_PROVIDER_NATIVE_CONFIG_FILE+'.genesis-'+role;
+    const workerConfig={appClientId:grant.appClientId,
+      postgresDsn:'postgres://'+login+':'+password+'@'+pg.host+':5432/'+pg.database,
+      handleDomain:'example.test',plcApprovedAddresses:['8.8.8.8']};
+    await fs.writeFile(configPath,JSON.stringify(workerConfig),{mode:0o600});
+    process.env.PAPER_GENESIS_WORKER_CONFIG_FILE=configPath;
+    const loadedWorker=loadHostedGenesisWorkerConfig(role);
+    assert.throws(()=>loadHostedGenesisWorkerConfig(role==='projector'?'attestor':'projector'));
+    // The production factory is process-owned. This two-role test harness
+    // changes the env path between role setup, so its scoped connections use
+    // the existing provider admission and the verified immutable settings.
+    const config={authorization:loadedWorker.authorization,assertCurrent:runtime.admit,postgres:loadedWorker.settings['genesis-'+role]};
     const connection=await openHostedNativeSql(config,'genesis-'+role);genesisConnections.push(connection);genesis[role]=connection;
     if(role==='projector'){genesis.replica=await openHostedNativeSql(config,'genesis-projector');genesisConnections.push(genesis.replica);}
   }
@@ -564,9 +576,19 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   const verified=await verifySignedEmptyRepo({did,carBytes:car,publicKeyPem:resolved.publicKeyPem});
   assert.equal(verified.valid,true);assert.equal(verified.commitCid,signed.commitCid);
   assert.equal((await genesis.projector.query(claimSql,[...argsGenesis,'bafyre'+'a'.repeat(53)])).rowCount,0);
-  const claimed=await Promise.all([genesis.projector.query(claimSql,claimArgs),genesis.replica.query(claimSql,claimArgs)]);
-  assert.equal(claimed.filter(x=>x.rowCount===1).length,1);
-  const lease=claimed.find(x=>x.rowCount===1).rows[0],epoch=String(lease.lease_epoch);
+  const workerScope={reservationId:settlement.reservationId,operationId:issuedOperation,did};
+  const makeWorker=(role,connection,openRdf,read=readPlc)=>makeHostedGenesisWorker({role,query:connection.query,admit:connection.admit,
+    readPlc:read,openRdf,providerOrigin:origin,appClientId:grant.appClientId,handleDomain:'example.test'});
+  const noRdf=()=>{throw Error('Claim must never open RDF');};
+  const workerOne=makeWorker('projector',genesis.projector,noRdf),workerTwo=makeWorker('projector',genesis.replica,noRdf);
+  assert.equal(workerOne.attest,undefined);
+  await assert.rejects(workerOne.claim({...workerScope,head:signed.commitCid}));
+  const badWorker=makeWorker('projector',genesis.projector,noRdf,async(value,kind)=>kind==='operation'?{...operation,sig:Buffer.alloc(64).toString('base64url')}:readPlc(value,kind));
+  await assert.rejects(badWorker.claim(workerScope));
+  const claimed=await Promise.allSettled([workerOne.claim(workerScope),workerTwo.claim(workerScope)]);
+  assert.equal(claimed.filter(x=>x.status==='fulfilled').length,1);
+  const workerLease=claimed.find(x=>x.status==='fulfilled').value;
+  const lease={lease_owner:workerLease.leaseOwner,lease_epoch:workerLease.leaseEpoch},epoch=workerLease.leaseEpoch;
   const leaseArgs=[...claimArgs,lease.lease_owner,epoch];
   assert.equal((await genesis.attestor.query(currentSql,leaseArgs)).rows[0].ok,true);
   assert.equal((await genesis.attestor.query(currentSql,[...claimArgs,crypto.randomUUID(),epoch])).rows[0].ok,false);
@@ -583,10 +605,16 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   };
   const projected=await proveProtectedRdf({accountId:pendingInput.webId,did,commitCid:signed.commitCid,rootCid:signed.rootCid,rev:signed.rev,leaseEpoch:epoch},{
     projectorCurrent:current('projector'),attestorCurrent:current('attestor'),
-    async ack(receipt){
-      assert.equal(receipt.accountId,pendingInput.webId);assert.equal(receipt.leaseEpoch,epoch);
-      const result=await genesis.attestor.query(ackSql,[...leaseArgs,Buffer.from(receipt.rdfSha256,'hex')]);
-      return result.rows[0]?.ok===true;
+    async project(openRdf){
+      const worker=makeWorker('projector',genesis.projector,openRdf);
+      await assert.rejects(worker.project(workerScope,{...workerLease,leaseOwner:crypto.randomUUID()}));
+      return worker.project(workerScope,workerLease);
+    },
+    async attest(openRdf){
+      const worker=makeWorker('attestor',genesis.attestor,openRdf);
+      assert.equal(worker.claim,undefined);assert.equal(worker.project,undefined);
+      await assert.rejects(worker.attest(workerScope,{...workerLease,leaseEpoch:String(BigInt(epoch)+1n)}));
+      return worker.attest(workerScope,workerLease);
     }});
   const acknowledged=(await root.query(`SELECT j.state,j.lease_epoch::text AS epoch,o.provider_genesis_rdf_digest
     FROM paper_atproto_repo_proof.rdf_projection_jobs j JOIN paper_account_candidate.accounts a ON a.webid=j.account_id
@@ -596,6 +624,7 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   assert.equal((await genesis.attestor.query(ackSql,[...leaseArgs,Buffer.from(projected.receipt.rdfSha256,'hex')])).rows[0].ok,false);
   await root.query("SELECT * FROM paper_atproto_authority.block_consent($1,$2,$3,1)",[pendingInput.webId,grant.appClientId,grantUri]);
   assert.equal((await genesis.projector.query(readSql,argsGenesis)).rowCount,0);
+  console.log('HOSTED_GENESIS_WORKER_RUNTIME realPg18=true actualReferencePlc=true scopedRoleConfig=true independentSignedCar=true separateProjectorAttestor=true realProtectedJena=true workerClaimAndAck=true staleLeaseDenied=true syntheticNativeSai=true productionReleased=false');
   console.log('HOSTED_POSTCONSENT_GENESIS realPg18=true verifiedTls=true sameReservation=true pendingBeforeConsent=true recordedOnlyDenied=true separateClaimAndAckRoles=true actualSignedCar=true actualProtectedJena=true exactReceiptCommitted=true replayDenied=true consentRevocationDenied=true syntheticNativeSai=true realReferenceDid=true restrictedAuthorityImport=true productionReleased=false');
   await root.query("UPDATE paper_account_candidate.signup_operations SET enrollment_expires_at=clock_timestamp()-interval '1 second' WHERE operation_id=$1",[issuedOperation]);
   await assert.rejects(identityOne.lookupPendingOwner(consentInput),denied);

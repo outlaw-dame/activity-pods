@@ -61,6 +61,26 @@ function checkRow(row,origin){
      row.commit_block.length+row.root_block.length>126976)deny();
   return row;
 }
+// Shared readback for identity import and post-consent workers. The
+// read closure owns exact SQL scope; network resolution cannot choose it.
+export async function verifyStableManagedGenesis({read,readPlc,admit,providerOrigin,handleDomain}){
+  const row=checkRow(await read(),providerOrigin),handle=row.username+'.'+handleDomain;
+  const resolve=async()=>{
+    admit();
+    const operation=await readPlc(row.did,'operation');admit();
+    const document=await readPlc(row.did,'document');admit();
+    return verifyManagedPlcGenesis({did:row.did,handle,pdsOrigin:providerOrigin,operation,document});
+  };
+  const first=await resolve();
+  const carBytes=await carFromBlocks({commitCid:row.head_cid,rootCid:row.root_cid,commitBytes:row.commit_block,rootBytes:row.root_block});
+  const verified=await verifySignedEmptyRepo({did:row.did,carBytes,publicKeyPem:first.publicKeyPem});
+  if(!verified.valid||verified.commitCid!==row.head_cid||verified.rootCid!==row.root_cid||verified.rev!==row.rev)deny();
+  const second=await resolve(),current=checkRow(await read(),providerOrigin);
+  if(first.operationSha256!==second.operationSha256||first.publicKeyPem!==second.publicKeyPem||
+    ['webid','username','did','head_cid','root_cid','rev'].some(k=>current[k]!==row[k])||
+    !current.commit_block.equals(row.commit_block)||!current.root_block.equals(row.root_block))deny();
+  return Object.freeze({row,operationSha256:first.operationSha256});
+}
 // Trusted provider-side composition only. The public factory below owns
 // SQL admission and fixed-origin HTTPS. Tests exercise this composition
 // against the pinned reference directory and the same actual restricted PG.
@@ -77,24 +97,10 @@ export function makeHostedManagedIdentityVerifier({query,admit,readPlc,providerO
         admit();const result=await query(READ,args);admit();
         if(result.rowCount!==1)deny();return checkRow(result.rows[0],providerOrigin);
       };
-      const row=await read(),handle=row.username+'.'+handleDomain;
-      const resolve=async()=>{
-        admit();
-        const operation=await readPlc(row.did,'operation');admit();
-        const document=await readPlc(row.did,'document');admit();
-        return verifyManagedPlcGenesis({did:row.did,handle,pdsOrigin:providerOrigin,operation,document});
-      };
-      const first=await resolve();
-      const carBytes=await carFromBlocks({commitCid:row.head_cid,rootCid:row.root_cid,commitBytes:row.commit_block,rootBytes:row.root_block});
-      const verified=await verifySignedEmptyRepo({did:row.did,carBytes,publicKeyPem:first.publicKeyPem});
-      if(!verified.valid||verified.commitCid!==row.head_cid||verified.rootCid!==row.root_cid||verified.rev!==row.rev)deny();
-      const second=await resolve(),current=await read();
-      if(first.operationSha256!==second.operationSha256||first.publicKeyPem!==second.publicKeyPem||
-        ['webid','username','did','head_cid','root_cid','rev'].some(k=>current[k]!==row[k])||
-        !current.commit_block.equals(row.commit_block)||!current.root_block.equals(row.root_block))deny();
+      const {row,operationSha256}=await verifyStableManagedGenesis({read,readPlc,admit,providerOrigin,handleDomain});
       admit();
       const result=await query(IMPORT,[...args,row.webid,row.username,row.did,row.head_cid,row.root_cid,row.rev,
-        Buffer.from(first.operationSha256,'hex')]);
+        Buffer.from(operationSha256,'hex')]);
       admit();
       if(result.rowCount!==1||result.rows[0]?.ok!==true)deny();
       return Object.freeze({outcome:'managed_identity_imported',reservationId,webId:row.webid,did:row.did});
@@ -102,14 +108,20 @@ export function makeHostedManagedIdentityVerifier({query,admit,readPlc,providerO
   }
   return Object.freeze({verifyAndImport});
 }
+// Shared fixed PLC endpoint/handle configuration; all roles use the same
+// deployment scope and reject mutable or caller-selected destinations.
+export function loadHostedManagedGenesisRoleConfig(filenameKey,roles){
+  return loadHostedProviderRoleConfig({filenameKey,roles,
+    extraKeys:['handleDomain','plcApprovedAddresses'],validateExtra(data){
+      if(!match(data.handleDomain,HOST)||data.handleDomain.length>210||data.handleDomain!==process.env.APODS_ATPROTO_HANDLE_DOMAIN||
+         !Array.isArray(data.plcApprovedAddresses)||data.plcApprovedAddresses.length<1||data.plcApprovedAddresses.length>16)deny();
+      return {handleDomain:data.handleDomain,plcApprovedAddresses:Object.freeze([...data.plcApprovedAddresses])};
+    }});
+}
 export function loadHostedManagedIdentityVerifierConfig(){
-  return loadHostedProviderRoleConfig({filenameKey:'PAPER_MANAGED_IDENTITY_VERIFIER_CONFIG_FILE',roles:{
+  return loadHostedManagedGenesisRoleConfig('PAPER_MANAGED_IDENTITY_VERIFIER_CONFIG_FILE',{
     'identity-importer':{login:'paper_atproto_authority_importer_login',field:'postgresDsn'}
-  },extraKeys:['handleDomain','plcApprovedAddresses'],validateExtra(data){
-    if(!match(data.handleDomain,HOST)||data.handleDomain.length>210||data.handleDomain!==process.env.APODS_ATPROTO_HANDLE_DOMAIN||
-       !Array.isArray(data.plcApprovedAddresses)||data.plcApprovedAddresses.length<1||data.plcApprovedAddresses.length>16)deny();
-    return {handleDomain:data.handleDomain,plcApprovedAddresses:Object.freeze([...data.plcApprovedAddresses])};
-  }});
+  });
 }
 export async function openHostedManagedIdentityVerifier(){
   const base=loadHostedManagedIdentityVerifierConfig();

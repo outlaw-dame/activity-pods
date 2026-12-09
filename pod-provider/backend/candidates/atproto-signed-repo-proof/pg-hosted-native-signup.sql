@@ -12,7 +12,9 @@ BEGIN
 END $$;
 -- The legacy fixture adapter may not insert initial credentials in the
 -- hosted schema. A separate function-only role uses the existing table.
-REVOKE INSERT(id,data) ON paper_private_auth.accounts FROM paper_private_auth_runtime;
+REVOKE ALL ON paper_private_auth.accounts FROM paper_private_auth_runtime;
+REVOKE SELECT(id,data), INSERT(id,data), UPDATE(data) ON paper_private_auth.accounts FROM paper_private_auth_runtime;
+REVOKE USAGE ON SCHEMA paper_private_auth FROM paper_private_auth_runtime;
 CREATE ROLE paper_hosted_native_signup_writer NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
 GRANT USAGE ON SCHEMA paper_account_reservation_proof TO paper_hosted_native_signup_writer;
 ALTER TABLE paper_account_reservation_proof.reservations

@@ -30,7 +30,11 @@ export function loadHostedNativeProviderConfig(){
       const dsn=data[role==='native-signup'?'signupPostgresDsn':'identityPostgresDsn'];
       if(typeof dsn!=='string'||dsn.length>2048||!scope.isScopedPostgresUrl(dsn,login))deny();
       const url=new URL(dsn),password=decodeURIComponent(url.password);
-      if(password.length<32||password.length>256||/[\x00-\x1f\x7f]/u.test(password))deny();
+      if(password.length<32||password.length>256)deny();
+      for(let i=0;i<password.length;i++){
+        const code=password.charCodeAt(i);
+        if(code<32||code===127)deny();
+      }
       return [role,Object.freeze({host:authorization.postgres.host,port:5432,database:authorization.postgres.database,user:login,password,
         ssl,max:2,connectionTimeoutMillis:2500,statement_timeout:4000,query_timeout:5000,idleTimeoutMillis:5000,allowExitOnIdle:true})];
     })));

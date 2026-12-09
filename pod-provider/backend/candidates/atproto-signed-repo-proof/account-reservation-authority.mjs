@@ -240,7 +240,9 @@ async function assertReservationSqlPrivileges(pool, kind) {
     kind === 'precompletion' ? 'paper_account_precompletion_worker' :
     kind === 'hosted-issuer' ? 'paper_account_hosted_issuer' :
     kind === 'dataset-admin' ? 'paper_dataset_hosted_admin' :
-    kind === 'dataset-reconciler' ? 'paper_dataset_reconcile_reader' : 'paper_account_proof_issuer';
+    kind === 'dataset-reconciler' ? 'paper_dataset_reconcile_reader' :
+    kind === 'native-signup' ? 'paper_hosted_native_signup_writer' :
+    kind === 'native-identity' ? 'paper_hosted_native_identity_writer' : 'paper_account_proof_issuer';
   const result = await pool.query(`
     SELECT current_user AS role_name,
       current_setting('server_version_num')::int AS version,
@@ -322,10 +324,24 @@ function unsafePrivileges() {
 // For a hosted login, reject all effective EXECUTE grants in this schema
 // except the exact allowlist, including newly added routines and grant options.
 // This also inspects the operator scope table, not just the original ledger.
+const NATIVE_SQL=Object.freeze({
+  'native-signup':Object.freeze({
+    'hosted_create_native_account(text,text,bytea,bytea,uuid,bytea,bytea,text,text,text)':
+      'SELECT paper_account_reservation_proof.hosted_create_native_account($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) AS id'
+  }),
+  'native-identity':Object.freeze({
+    'hosted_claim_native_identity(text,text,bytea,bytea,uuid,uuid)':
+      'SELECT * FROM paper_account_reservation_proof.hosted_claim_native_identity($1,$2,$3,$4,$5,$6)',
+    'hosted_native_identity_current(text,text,bytea,bytea,uuid,uuid)':
+      'SELECT paper_account_reservation_proof.hosted_native_identity_current($1,$2,$3,$4,$5,$6) AS ok',
+    'hosted_attach_native_webid(text,text,bytea,bytea,uuid,uuid,text)':
+      'SELECT paper_account_reservation_proof.hosted_attach_native_webid($1,$2,$3,$4,$5,$6,$7) AS ok'
+  })
+});
 async function assertHostedConnection(client, config, kind) {
   await assertReservationSqlPrivileges(client, kind);
   const coordinator = kind === 'precompletion';
-  const approved = coordinator ? [
+  const approved = Object.hasOwn(NATIVE_SQL,kind) ? Object.keys(NATIVE_SQL[kind]) : coordinator ? [
     'hosted_reserve(text,text,bytea,bytea,text,text,integer,integer)',
     'hosted_start_side_effects(text,text,bytea,uuid,uuid)',
     'hosted_claim_signup_once(text,text,bytea,bytea,uuid,text,text)',
@@ -387,10 +403,10 @@ async function assertHostedConnection(client, config, kind) {
       row.delegate_execute !== false || row.table_access !== false || row.scope_installed !== true ||
       row.schema_create_any !== false || row.database_create !== false || row.other_functions !== false ||
       row.fixture_members !== 0) unsafePrivileges();
-  if(coordinator&&config.credentials.canonicalSignup){
+  if((coordinator&&config.credentials.canonicalSignup)||Object.hasOwn(NATIVE_SQL,kind)){
     const retired=await client.query(`SELECT count(*)::int AS members FROM pg_catalog.pg_auth_members m
       JOIN pg_catalog.pg_roles r ON r.oid=m.roleid WHERE r.rolname IN
-      ('paper_account_signup_reserver','paper_account_bridge_binder')`);
+      ('paper_account_signup_reserver','paper_account_bridge_binder') OR ($1::boolean AND r.rolname='paper_private_auth_runtime')`,[Object.hasOwn(NATIVE_SQL,kind)]);
     if(retired.rowCount!==1||retired.rows[0].members!==0)unsafePrivileges();
   }
 }
@@ -403,11 +419,11 @@ function hostedUnavailable() {
 
 // Nonactivated, service-local adapters. Neither returns a raw connection,
 // registers HTTP routes, completes an account, or accepts arbitrary SQL.
-async function openHostedReservation(role, signClaims = false, config = helperConfig.loadHostedHelperConfig(role)) {
+// Shared exact-role and verified-TLS connection lifecycle. The native
+// provider gets only fixed statement capabilities; helpers retain their
+// existing protocol adapters. No pool or arbitrary SQL escapes a service.
+async function openCheckedHostedSql(config,kind) {
   config.assertCurrent();
-  const kind = role === 'coordinator' ? 'precompletion' :
-    role === 'dataset-admin' ? 'dataset-admin' :
-    role === 'dataset-reconciler' ? 'dataset-reconciler' : 'hosted-issuer';
   const pool = new Pool(config.postgres);
   pool.on('error', () => {}); // Never log a connection string or credentials.
   let closed = false;
@@ -443,11 +459,33 @@ async function openHostedReservation(role, signClaims = false, config = helperCo
       client?.release(failed);
     }
   };
-  try {
+  try{
     await checkedQuery('SELECT 1');
-    const close = async () => {
-      if (!closed) { closed = true; await pool.end(); }
-    };
+    const close=async()=>{if(!closed){closed=true;await pool.end();}};
+    return Object.freeze({checkedQuery,admit,close});
+  }catch(error){closed=true;await pool.end();throw error;}
+}
+export async function openHostedNativeSql(config,kind){
+  if(!Object.hasOwn(NATIVE_SQL,kind)||config?.authorization?.mode!=='hosted-staging')throw hostedUnavailable();
+  const scope=deploymentScope();
+  if(scope.mode!=='hosted-staging'||scope.providerOrigin!==config.authorization.origins.provider||
+     config.postgres.host!==scope.postgres.host||config.postgres.port!==Number(scope.postgres.port)||
+     config.postgres.database!==scope.postgres.database||config.postgres.ssl?.rejectUnauthorized!==true||
+     config.postgres.user!==(kind==='native-signup'?'paper_hosted_native_signup_login':'paper_hosted_native_identity_login'))throw hostedUnavailable();
+  const connection=await openCheckedHostedSql(config,kind);
+  const allowed=new Set(Object.values(NATIVE_SQL[kind]));
+  return Object.freeze({query(sql,params){
+    if(!allowed.has(sql))throw hostedUnavailable();
+    return connection.checkedQuery(sql,params);
+  },admit:connection.admit,close:connection.close});
+}
+async function openHostedReservation(role, signClaims = false, config = helperConfig.loadHostedHelperConfig(role)) {
+  config.assertCurrent();
+  const kind = role === 'coordinator' ? 'precompletion' :
+    role === 'dataset-admin' ? 'dataset-admin' :
+    role === 'dataset-reconciler' ? 'dataset-reconciler' : 'hosted-issuer';
+  const {checkedQuery,admit,close}=await openCheckedHostedSql(config,kind);
+  try {
     if (role === 'dataset-reconciler') {
       const origin=config.authorization.origins.provider;
       const scope=config.authorization.reconciliation;
@@ -539,8 +577,7 @@ async function openHostedReservation(role, signClaims = false, config = helperCo
     }):undefined;
     return Object.freeze({ ...authority,...(canonicalAdmission?{canonicalAdmission}:{}), close });
   } catch (error) {
-    closed = true;
-    await pool.end();
+    await close();
     throw error;
   }
 }

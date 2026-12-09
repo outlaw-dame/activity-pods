@@ -62,6 +62,7 @@ on:
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-native-account-continuation-proof.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/pg-hosted-native-signup.sql'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/pg-hosted-native-identity.sql'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/pg-hosted-native-account-recovery.sql'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-native-provider-runtime.mjs'
       - 'pod-provider/backend/services/utils/signup-identity-provisioning.js'
       - 'pod-provider/backend/sql/paper-local-native-auth.sql'

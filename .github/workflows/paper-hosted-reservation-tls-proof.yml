@@ -77,6 +77,8 @@ on:
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/pg-hosted-managed-identity-import.sql'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-managed-identity-verifier.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-genesis-worker-runtime.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/pg-hosted-journal-bound-consent.sql'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-consent-issuer.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-provider-role-config.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/fixed-origin-pds-https.mjs'
       - 'pod-provider/backend/sql/paper-atproto-canonical-authority-v2-owner-consent.sql'

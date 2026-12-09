@@ -60,6 +60,10 @@ on:
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/pg-hosted-dataset-settlement.sql'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-native-account-continuation.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-native-account-continuation-proof.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-protected-rdf-proof.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-protected-rdf-runtime.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/protected-rdf-attestor.mjs'
+      - 'pod-provider/backend/utils/paper-hosted-helper-transport.js'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/pg-hosted-native-signup.sql'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/pg-hosted-native-identity.sql'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/pg-hosted-native-account-recovery.sql'
@@ -203,7 +207,7 @@ jobs:
           rm -f "$dir/transport-ca.key"
           private_ip="$(ip -4 -o addr show scope global | awk '{split($4,a,"/"); if(a[1] ~ /^(10\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.)/){print a[1];exit}}')"
           test -n "$private_ip"
-          printf '%s\n' "$private_ip paper-issuer.railway.internal paper-coordinator.railway.internal paper-fuseki.railway.internal paper-provider.railway.internal paper-dataset-admin.railway.internal" | sudo tee -a /etc/hosts >/dev/null
+          printf '%s\n' "$private_ip paper-issuer.railway.internal paper-coordinator.railway.internal paper-fuseki.railway.internal paper-protected-rdf.railway.internal paper-provider.railway.internal paper-dataset-admin.railway.internal" | sudo tee -a /etc/hosts >/dev/null
       - uses: actions/setup-java@v4
         with:
           distribution: temurin

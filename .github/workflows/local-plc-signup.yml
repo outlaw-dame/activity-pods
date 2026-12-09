@@ -10,6 +10,7 @@ on:
       - 'pod-provider/backend/scripts/proof-local-plc-signup.mjs'
       - 'pod-provider/backend/tests/atproto-plc-submission-node.test.cjs'
       - '.github/workflows/local-plc-signup.yml'
+      - '.github/actions/setup-local-plc-reference/**'
   workflow_dispatch:
 
 permissions:
@@ -44,20 +45,7 @@ jobs:
           npm ci --prefix pod-provider/backend/candidates/atproto-signed-repo-proof --ignore-scripts --no-audit --no-fund
       - name: Test network failure and configuration cases
         run: node --test pod-provider/backend/tests/atproto-plc-submission-node.test.cjs
-      - name: Checkout pinned reference directory
-        uses: actions/checkout@v4
-        with:
-          repository: did-method-plc/did-method-plc
-          ref: 29f1a70ee9f6f80a25946cac103b2f745e371334
-          path: .local-plc-reference
-          persist-credentials: false
-      - name: Install pinned reference package manager outside upstream workspace
-        run: npm install --prefix "$RUNNER_TEMP/plc-tools" --ignore-scripts --no-audit --no-fund pnpm@11.11.0
-      - name: Build integrity-locked reference directory
-        working-directory: .local-plc-reference
-        run: |
-          "$RUNNER_TEMP/plc-tools/node_modules/.bin/pnpm" install --frozen-lockfile --ignore-scripts --filter @did-plc/server...
-          "$RUNNER_TEMP/plc-tools/node_modules/.bin/pnpm" exec tsc --build packages/server/tsconfig.build.json
+      - uses: ./.github/actions/setup-local-plc-reference
       - name: Verify real signed genesis, duplicate prevention and directory restart
         env:
           NODE_ENV: test
@@ -65,6 +53,4 @@ jobs:
           ATPROTO_REPO_PROOF_DISPOSABLE: confirmed
           PAPER_LOCAL_PLC_REFERENCE: ${{ github.workspace }}/.local-plc-reference
           PAPER_LOCAL_PLC_CONFIG: ${{ runner.temp }}/local-plc.json
-        run: |
-          node -e 'require("fs").writeFileSync(process.env.PAPER_LOCAL_PLC_CONFIG, JSON.stringify({databaseUrl:"postgres://paper_local_plc:disposable_ci_only@127.0.0.1:5549/paper_local_plc"}), {mode:0o600})'
-          node pod-provider/backend/scripts/proof-local-plc-signup.mjs
+        run: node pod-provider/backend/scripts/proof-local-plc-signup.mjs

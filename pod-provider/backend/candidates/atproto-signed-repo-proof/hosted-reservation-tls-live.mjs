@@ -871,7 +871,7 @@ try {
         callback:new URL(CLIENT_ID).origin,plc:'https://paper-plc-fixture.up.railway.app'};
       const payload=Buffer.from(JSON.stringify({v:2,mode:'hosted-staging',
         railwayProjectId:PROJECT,railwayEnvironmentId:ENVIRONMENT,origins,postgres:{host:HOST,database:DB},
-        postgresCaSha256:caPin,fuseki:'http://fuseki.railway.internal:3030',notBefore:now-1,expiresAt:now+600}));
+        postgresCaSha256:caPin,fuseki:'http://'+new URL(nativePod.storageOrigin).hostname+':3030',notBefore:now-1,expiresAt:now+600}));
       const signed=JSON.stringify({payload:payload.toString('base64url'),
         signature:crypto.sign(null,payload,operator.privateKey).toString('base64url')});
       const config={appClientId:CLIENT_ID,

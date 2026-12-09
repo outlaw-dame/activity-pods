@@ -187,10 +187,50 @@ export async function proveHostedNativeSql({savedEnv,directory,operator,configFo
     // the continuation, never leak helper credentials into that role.
     for(const key of Object.keys(process.env))delete process.env[key];
     Object.assign(process.env,previousEnv);
+    // Exact native data endpoint, using the ordinary Pod credential rather
+    // than the administrator. This harness-only readiness probe is not
+    // a provider-facing SPARQL capability and never accepts a query/URL.
+    const probeNativePod=async(owner)=>{
+      if(owner!==material.proof.ownerWebid)throw Error('Native Pod owner mismatch');
+      return new Promise((resolve,reject)=>{
+        let settled=false,timer;
+        const finish=(error,value)=>{if(settled)return;settled=true;clearTimeout(timer);if(error)reject(Error('Native Pod readiness refused'));else resolve(value);};
+        const req=https.request({host:runnerIp,port:3443,servername:DOMAIN,ca,rejectUnauthorized:true,agent:false,
+          // The helper's authorization has been removed; validate the
+          // pinned certificate directly with the fixture's retained CA.
+          checkServerIdentity:(hostname,peer)=>{
+            if(hostname!==DOMAIN||!peer.raw||pin(peer.raw)!==pin(cert))return Error('Native TLS peer mismatch');
+            return undefined;
+          },
+          path:'/'+dataset+'/query',method:'POST',maxHeaderSize:8192,
+          headers:{host:DOMAIN+':3443',authorization:'Basic '+Buffer.from('admin:'+data).toString('base64'),
+            'X-SemappsUser':'system','content-type':'application/sparql-query',accept:'application/sparql-results+json',
+            'accept-encoding':'identity','content-length':6,connection:'close'}},async res=>{
+          try{
+            if(!res.socket.authorized||pin(res.socket.getPeerCertificate().raw)!==pin(cert)||res.statusCode!==200||
+              !/^application\/sparql-results\+json(?:;|$)/iu.test(res.headers['content-type']||'')||
+              (res.headers['content-encoding']&&res.headers['content-encoding']!=='identity'))throw Error();
+            const chunks=[];let size=0;
+            for await(const chunk of res){size+=chunk.length;if(size>512)throw Error();chunks.push(chunk);}
+            if(!res.complete||JSON.parse(Buffer.concat(chunks,size).toString('utf8')).boolean!==true)throw Error();
+            finish(null,true);
+          }catch{res.destroy();finish(Error());}
+        });
+        timer=setTimeout(()=>{req.destroy();finish(Error());},3000);
+        req.once('error',()=>finish(Error()));
+        req.once('socket',socket=>socket.once('secureConnect',()=>{
+          try{
+            if(!socket.authorized||pin(socket.getPeerCertificate().raw)!==pin(cert)||settled)throw Error();
+            req.end('ASK {}');
+          }catch{req.destroy();finish(Error());}
+        }));
+      });
+    };
     const originalEvent=readRecord('event'),originalSeal=readRecord('sealed');
     const nativePod=Object.freeze({dataset,ownerWebId:material.proof.ownerWebid,
       storageServiceId:service,storageGenerationId:generation,storageOrigin:'https://'+DOMAIN+':3443',
       caFile:file('ca.pem'),caSha256:pin(ca),certSha256:pin(cert),
+      probeNativePod,
       async assertOriginalVolume(){
         assert.equal(docker('inspect','-f','{{.State.Running}}',name),'true');
         assert.equal(docker('exec',name,'ls','-1','/fuseki/native-intent'),journalBefore);
@@ -198,9 +238,11 @@ export async function proveHostedNativeSql({savedEnv,directory,operator,configFo
         assert.deepEqual(readRecord('sealed'),originalSeal);
       }});
     await nativePod.assertOriginalVolume();
+    assert.equal(await nativePod.probeNativePod(nativePod.ownerWebId),true);
+    await assert.rejects(nativePod.probeNativePod(origin+'/claimtest-otheruser'));
     await continueWithNativePod(evidence,nativePod);
     await nativePod.assertOriginalVolume();
-    console.log('HOSTED_NATIVE_POD_CONTINUITY originalVolume=true exactCreationEvent=true exactSeal=true sameReservation=true retainedThroughEnrollment=true productionReleased=false');
+    console.log('HOSTED_NATIVE_POD_CONTINUITY originalVolume=true exactCreationEvent=true exactSeal=true sameReservation=true retainedThroughEnrollment=true actualNativePodQuery=true productionReleased=false');
     return evidence;
   } finally {
     await Promise.allSettled(resources.map(r=>r.close()));

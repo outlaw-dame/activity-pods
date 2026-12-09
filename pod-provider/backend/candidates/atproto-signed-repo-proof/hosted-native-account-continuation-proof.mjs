@@ -10,6 +10,7 @@ import {createSignedRepoProofStore} from './store.mjs';
 import {carFromBlocks,verifySignedEmptyRepo,makeTid} from './genesis.mjs';
 import {openReferencePlcFixture,buildReferenceProviderIdentity} from './reference-plc-signing-fixture.mjs';
 import {openHostedNativeSql} from './account-reservation-authority.mjs';
+import {openHostedConsentIssuer} from './hosted-consent-issuer.mjs';
 import {makeHostedGenesisWorker,loadHostedGenesisWorkerConfig} from './hosted-genesis-worker-runtime.mjs';
 import {makeHostedManagedIdentityVerifier,loadHostedManagedIdentityVerifierConfig,openHostedManagedIdentityVerifier,verifyManagedPlcGenesis} from './hosted-managed-identity-verifier.mjs';
 import mode from '../../utils/paper-release-mode.js';
@@ -66,6 +67,7 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   finally{try{await legacyImport.query('ROLLBACK');}finally{legacyImport.release();}}
   await root.query('REVOKE paper_atproto_authority_importer FROM paper_legacy_identity_import_fixture');
   await root.query(importMigration);
+  await root.query(await fs.readFile(new URL('./pg-hosted-journal-bound-consent.sql',import.meta.url),'utf8'));
   const identityLogin='paper_hosted_native_identity_login',identityPassword=crypto.randomBytes(32).toString('base64url');
   await root.query('CREATE ROLE '+identityLogin+" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '"+identityPassword+"'");
   await root.query('GRANT paper_hosted_native_identity_writer TO '+identityLogin+' WITH INHERIT TRUE,SET FALSE,ADMIN FALSE');
@@ -451,15 +453,51 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
     ['paper_enrollment_runtime','paper_account_candidate.begin_enrollment(text,text,uuid,bytea,bytea,bytea,bytea,text,text,text,jsonb)']]){
     assert.equal((await root.query("SELECT has_function_privilege($1,$2,'EXECUTE') AS ok",[role,fn])).rows[0].ok,false);
   }
-  let lookups=0,manifestUnavailable=false;
+  const issuerLogin='paper_atproto_consent_issuer_login',issuerPassword=crypto.randomBytes(32).toString('base64url');
+  await root.query('CREATE ROLE '+issuerLogin+" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '"+issuerPassword+"'");
+  await root.query('GRANT paper_atproto_consent_issuer TO '+issuerLogin+' WITH INHERIT TRUE,SET FALSE,ADMIN FALSE');
+  const issuerScope=()=>root.query('INSERT INTO '+schema+'.hosted_reservation_scopes VALUES($1,$2,$3,20)',[issuerLogin,provider,app]);
+  const withdrawIssuer=()=>root.query('DELETE FROM '+schema+'.hosted_reservation_scopes WHERE login_name=$1',[issuerLogin]);
+  await issuerScope();
+  const issuerPath=process.env.PAPER_PROVIDER_NATIVE_CONFIG_FILE+'.consent-issuer';
+  const issuerConfig={appClientId:grant.appClientId,browserOrigin:appOrigin,
+    postgresDsn:'postgres://'+issuerLogin+':'+issuerPassword+'@'+importAuth.postgres.host+':5432/'+importAuth.postgres.database};
+  process.env.PAPER_CONSENT_ISSUER_CONFIG_FILE=issuerPath;
+  await fs.writeFile(issuerPath,JSON.stringify(issuerConfig),{mode:0o600});
+  const consentIssuer=await openHostedConsentIssuer();genesisConnections.push(consentIssuer);
+  const rawConsentIssuer=restricted(issuerLogin,issuerPassword);
+  await assert.rejects(rawConsentIssuer.query('SELECT paper_atproto_authority.begin_session_owner_consent($1,$2,$3)',[origin,appOrigin,crypto.randomBytes(32)]),{code:'42501'});
+  await assert.rejects(rawConsentIssuer.query('SELECT * FROM paper_atproto_authority.consents'),{code:'42501'});
+  let lookups=0,manifestUnavailable=false,reserveCalls=0,registerCalls=0;
+  let inspectClaimedOwner=async()=>{throw Error('Claim inspector not configured');};
+  const registration=pendingInput.webId+'/apps/fixture-registration',grantUri=pendingInput.webId+'/grants/fixture-grant';
   const csrfKey=crypto.randomBytes(32);
   const makeEnrollment=writer=>createProviderBrowserEnrollment({pool:enrollmentPool,providerId:origin,
     appClientId:grant.appClientId,appUri:grant.appClientId,browserOrigin:appOrigin,returnUri,csrfKey,
     fixtureOnly:true,journalBoundConsent:true,lookupPendingOwner:writer.lookupPendingOwner,
     bindAndBeginEnrollment:writer.bindAndBeginEnrollment,
     async loadRequirements(){if(manifestUnavailable)throw Error('fixture manifest unavailable');return requirements;},
-    async reserveOwnerConsent(){throw Error('No SAI mutation in this test');},
-    async registerApp(){throw Error('No SAI mutation in this test');}});
+    async reserveOwnerConsent(input){
+      reserveCalls++;
+      // Check the exact claimed cookie is now admitted, and that a
+      // withdrawn role cannot create the pending consent even at this point.
+      await withdrawIssuer();
+      try{await assert.rejects(consentIssuer.reserve(input));}finally{await issuerScope();}
+      await withdrawIdentity();
+      try{await assert.rejects(consentIssuer.reserve(input));}finally{await identityScope();}
+      return consentIssuer.reserve(input);
+    },
+    async registerApp(input){
+      registerCalls++;
+      assert.deepEqual(input,{webId:pendingInput.webId,username:grant.username,appUri:grant.appClientId,
+        acceptedAccessNeeds:[],acceptedSpecialRights:mandatoryRights,pendingOwner:expected});
+      await inspectClaimedOwner();
+      const c=await root.query('SELECT state,revision::int FROM paper_atproto_authority.consents WHERE owner_webid=$1',[pendingInput.webId]);
+      assert.deepEqual(c.rows,[{state:'pending',revision:1}]);
+      // Explicit native registration stand-in. The provider's actual
+      // auth-agent/Solid storage and readback still need qualification.
+      return registration;
+    }});
   const firstEnrollment=makeEnrollment(identityOne),secondEnrollment=makeEnrollment(identityTwo);
   await assert.rejects(firstEnrollment.issue({}));
   const options={providerId:origin,appClientId:grant.appClientId,returnUri,
@@ -490,7 +528,6 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   assert.match(cookies[0],/^__Host-paper-enrollment=[A-Za-z0-9_-]{43}; Path=\/; Secure; HttpOnly; SameSite=Strict; Max-Age=600$/u);
   const cookie=cookies[0].split(';')[0],rawToken=cookie.split('=')[1];
   const token=crypto.createHash('sha256').update('paper:enrollment:v1:session\0').update(rawToken).digest();
-  const csrf=crypto.createHash('sha256').update('paper:enrollment:v1:csrf\0').update(issued.csrfToken).digest();
   assert.deepEqual(await secondEnrollment.view({cookie,origin:appOrigin}),issued);
   await assert.rejects(secondEnrollment.view({cookie,origin:'https://other.invalid'}));
   const issuedOperation=(await root.query('SELECT v4_operation_id FROM '+schema+'.reservations WHERE reservation_id=$1',[settlement.reservationId])).rows[0].v4_operation_id;
@@ -505,14 +542,32 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   console.log('HOSTED_CANONICAL_ENROLLMENT_BINDER realPg18=true verifiedTls=true sameNativeAccount=true actualSignedGenesis=true realReferenceDid=true restrictedAuthorityImport=true pendingProjectionBeforeConsent=true oneTransition=true legacyRolesRetired=true missingEvidenceDenied=true wrongHeadDenied=true blockedOutboxDenied=true noReadyState=true productionReleased=false');
   const consentInput={webId:pendingInput.webId,username:grant.username,operationId:issuedOperation,tokenHash:token,origin:appOrigin};
   await assert.rejects(identityOne.lookupPendingOwner(consentInput),denied);
-  const claim=await enrollmentPool.query('SELECT paper_account_candidate.claim_enrollment_consent($1,$2,$3,$4,$5,$6) AS ok',
-    [origin,token,csrf,appOrigin,true,{acceptedAccessNeeds:[],acceptedSpecialRights:mandatoryRights}]);
-  assert.equal(claim.rows[0].ok,true);
-  assert.deepEqual(await identityOne.lookupPendingOwner(consentInput),expected);
-  for(const delta of [{operationId:crypto.randomUUID()},{tokenHash:crypto.randomBytes(32)},{origin:'https://other.invalid'},
-    {webId:'https://other.invalid/'+grant.username}])
-    await assert.rejects(identityTwo.lookupPendingOwner({...consentInput,...delta}),denied);
-  await withdrawIdentity();await assert.rejects(identityOne.lookupPendingOwner(consentInput),denied);await identityScope();
+  const consentRequest={cookie,origin:appOrigin,csrfToken:issued.csrfToken,approve:true,selected:mandatoryRights};
+  await assert.rejects(consentIssuer.reserve({providerId:origin,origin:appOrigin,tokenHash:token}));
+  await assert.rejects(secondEnrollment.consent({...consentRequest,csrfToken:crypto.randomBytes(32).toString('base64url')}));
+  await assert.rejects(secondEnrollment.consent({...consentRequest,origin:'https://other.invalid'}));
+  await assert.rejects(secondEnrollment.consent({...consentRequest,selected:mandatoryRights.slice(0,2)}));
+  await assert.rejects(secondEnrollment.consent({...consentRequest,selected:[...mandatoryRights,'apods:UpdateWebId']}));
+  manifestUnavailable=true;
+  try{await assert.rejects(secondEnrollment.consent(consentRequest));}finally{manifestUnavailable=false;}
+  assert.equal(reserveCalls,0);assert.equal(registerCalls,0);
+  inspectClaimedOwner=async()=>{
+    assert.deepEqual(await identityOne.lookupPendingOwner(consentInput),expected);
+    for(const delta of [{operationId:crypto.randomUUID()},{tokenHash:crypto.randomBytes(32)},{origin:'https://other.invalid'},
+      {webId:'https://other.invalid/'+grant.username}])
+      await assert.rejects(identityTwo.lookupPendingOwner({...consentInput,...delta}),denied);
+    await withdrawIdentity();try{await assert.rejects(identityOne.lookupPendingOwner(consentInput),denied);}finally{await identityScope();}
+  };
+  // The browser handler, not root or manual claim SQL, owns the immutable
+  // selection, pending canonical grant and registration receipt.
+  const approvals=await Promise.allSettled([firstEnrollment.consent(consentRequest),secondEnrollment.consent(consentRequest)]);
+  assert.equal(approvals.filter(x=>x.status==='fulfilled').length,1);
+  assert.deepEqual(approvals.find(x=>x.status==='fulfilled').value,{state:'consent_recorded',completionPending:true});
+  assert.equal(reserveCalls,1);assert.equal(registerCalls,1);
+  await assert.rejects(secondEnrollment.consent(consentRequest));
+  await assert.rejects(consentIssuer.reserve({providerId:origin,origin:appOrigin,tokenHash:token}));
+  await assert.rejects(identityOne.lookupPendingOwner(consentInput),denied);
+  console.log('HOSTED_BROWSER_CONSENT realPg18=true pinnedTls=true exactSession=true actualBrowserHandler=true invalidCsrfAndSelectionDenied=true withdrawnScopeDenied=true oneApproval=true oneNativeRegistrationDispatch=true nativeRegistrationFixture=true recordedNotActive=true productionReleased=false');
   // Real scoped SQL admission and separate PG18/TLS pools for the
   // established post-consent genesis worker. No account/runtime role may
   // claim a projection lease or write the independent receipt.
@@ -551,21 +606,13 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   // Use the existing native consent issuer and attestor roles. The native
   // SAI registration/digest below is deliberately a synthetic fixture;
   // real SAI readback is NOT claimed by this projection qualification.
-  const consentPools={};
-  for(const role of ['paper_atproto_consent_issuer','paper_atproto_consent_attestor']){
-    const login=role+'_fixture_login',password=crypto.randomBytes(32).toString('base64url');
-    await root.query('CREATE ROLE '+login+" LOGIN PASSWORD '"+password+"'");
-    await root.query('GRANT '+role+' TO '+login+' WITH INHERIT TRUE,SET FALSE,ADMIN FALSE');
-    consentPools[role]=restricted(login,password);
-  }
-  const reservedConsent=await consentPools.paper_atproto_consent_issuer.query('SELECT paper_atproto_authority.begin_session_owner_consent($1,$2,$3) AS ok',[origin,appOrigin,token]);
-  assert.equal(reservedConsent.rows[0].ok,true);
-  const registration=pendingInput.webId+'/apps/fixture-registration',grantUri=pendingInput.webId+'/grants/fixture-grant';
-  const recorded=await enrollmentPool.query('SELECT paper_account_candidate.record_enrollment_consent($1,$2,$3,$4) AS ok',[origin,token,appOrigin,registration]);
-  assert.equal(recorded.rows[0].ok,true);
+  const attestorLogin='paper_atproto_consent_attestor_fixture_login',attestorPassword=crypto.randomBytes(32).toString('base64url');
+  await root.query('CREATE ROLE '+attestorLogin+" LOGIN PASSWORD '"+attestorPassword+"'");
+  await root.query('GRANT paper_atproto_consent_attestor TO '+attestorLogin+' WITH INHERIT TRUE,SET FALSE,ADMIN FALSE');
+  const consentAttestor=restricted(attestorLogin,attestorPassword);
   assert.equal((await genesis.projector.query(claimSql,claimArgs)).rowCount,0,'recorded receipt is not independently attested consent');
   const nativeDigest=crypto.randomBytes(32);
-  const attested=await consentPools.paper_atproto_consent_attestor.query('SELECT paper_atproto_authority.attest_bound_owner_consent($1,$2,$3,$4,$5) AS ok',
+  const attested=await consentAttestor.query('SELECT paper_atproto_authority.attest_bound_owner_consent($1,$2,$3,$4,$5) AS ok',
     [settlement.reservationId,issuedOperation,registration,grantUri,nativeDigest]);
   assert.equal(attested.rows[0].ok,true);
   const source=(await genesis.projector.query(readSql,argsGenesis)).rows[0];

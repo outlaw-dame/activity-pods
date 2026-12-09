@@ -10,6 +10,7 @@ import {createSignedRepoProofStore} from './store.mjs';
 import {carFromBlocks,verifySignedEmptyRepo,makeTid} from './genesis.mjs';
 import {openReferencePlcFixture,buildReferenceProviderIdentity} from './reference-plc-signing-fixture.mjs';
 import {openHostedNativeSql} from './account-reservation-authority.mjs';
+import {makeHostedManagedIdentityVerifier,loadHostedManagedIdentityVerifierConfig,openHostedManagedIdentityVerifier,verifyManagedPlcGenesis} from './hosted-managed-identity-verifier.mjs';
 import mode from '../../utils/paper-release-mode.js';
 import deployment from '../../utils/paper-deployment-scope.js';
 import {hashNativeSignupPassword} from './hosted-native-account-continuation.mjs';
@@ -330,10 +331,30 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   const importScope=()=>root.query('INSERT INTO '+schema+'.hosted_reservation_scopes VALUES($1,$2,$3,20)',[importLogin,provider,app]);
   const withdrawImport=()=>root.query('DELETE FROM '+schema+'.hosted_reservation_scopes WHERE login_name=$1',[importLogin]);
   await importScope();
-  const importAuth=mode.hostedStagingAuthorization(),importPg=deployment.deploymentScope().postgres;
-  const importConfig={authorization:importAuth,assertCurrent:runtime.admit,postgres:{host:importPg.host,port:Number(importPg.port),
-    database:importPg.database,user:importLogin,password:importPassword,ssl:deployment.postgresTls(),max:2,
-    connectionTimeoutMillis:2500,statement_timeout:4000,query_timeout:5000,idleTimeoutMillis:5000,allowExitOnIdle:true}};
+  // Real role config is owner-only and bound to the existing signed
+  // provider/PG CA. The combined fixture exercises the verifier core
+  // against the real reference directory; hosted HTTPS is tested separately.
+  const verifierPath=process.env.PAPER_PROVIDER_NATIVE_CONFIG_FILE+'.importer';
+  const importAuth=mode.hostedStagingAuthorization();
+  const verifierConfig={appClientId:grant.appClientId,
+    postgresDsn:'postgres://'+importLogin+':'+importPassword+'@'+importAuth.postgres.host+':5432/'+importAuth.postgres.database,
+    handleDomain:'example.test',plcApprovedAddresses:['8.8.8.8']};
+  process.env.PAPER_MANAGED_IDENTITY_VERIFIER_CONFIG_FILE=verifierPath;
+  process.env.APODS_ATPROTO_HANDLE_DOMAIN=verifierConfig.handleDomain;
+  const writeVerifierConfig=async(value)=>fs.writeFile(verifierPath,JSON.stringify(value),{mode:0o600});
+  await writeVerifierConfig(verifierConfig);
+  const loaded=loadHostedManagedIdentityVerifierConfig();
+  const service=await openHostedManagedIdentityVerifier();genesisConnections.push(service);
+  await assert.rejects(service.verifyAndImport('invalid'));
+  await writeVerifierConfig({...verifierConfig,handleDomain:'other.example.test'});
+  assert.throws(()=>loaded.assertCurrent());await assert.rejects(openHostedManagedIdentityVerifier());
+  await writeVerifierConfig({...verifierConfig,postgresDsn:verifierConfig.postgresDsn.replace(importLogin,'paper_hosted_native_identity_login')});
+  await assert.rejects(openHostedManagedIdentityVerifier());
+  await writeVerifierConfig({...verifierConfig,plcApprovedAddresses:['127.0.0.1']});
+  await assert.rejects(openHostedManagedIdentityVerifier());
+  await writeVerifierConfig(verifierConfig);
+  loaded.assertCurrent();
+  const importConfig={authorization:loaded.authorization,assertCurrent:loaded.assertCurrent,postgres:loaded.settings['identity-importer']};
   const importer=await openHostedNativeSql(importConfig,'identity-importer');genesisConnections.push(importer);
   const importerReplica=await openHostedNativeSql(importConfig,'identity-importer');genesisConnections.push(importerReplica);
   const rawImporter=restricted(importLogin,importPassword);
@@ -354,8 +375,39 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   try{assert.equal(await importIdentity(importer,importArgs),false);}
   finally{await root.query('UPDATE paper_atproto_repo_proof.native_event_outbox SET blocked_at=NULL WHERE did=$1',[did]);}
   assert.equal((await root.query('SELECT count(*)::int AS n FROM paper_atproto_authority.identities WHERE owner_webid=$1',[pendingInput.webId])).rows[0].n,0);
-  const imported=await Promise.all([importIdentity(importer,importArgs),importIdentity(importerReplica,importArgs)]);
-  assert.equal(imported.filter(Boolean).length,1);
+  const readSqlGenesis='SELECT * FROM paper_account_reservation_proof.hosted_read_managed_genesis($1,$2,$3,$4)';
+  const readArgs=importArgs.slice(0,4);
+  const genesisRow=await importer.query(readSqlGenesis,readArgs);
+  assert.equal(genesisRow.rowCount,1);assert.equal(genesisRow.rows[0].did,did);
+  assert.equal((await importer.query(readSqlGenesis,[...readArgs.slice(0,3),crypto.randomUUID()])).rowCount,0);
+  // Reference loopback transport is confined to this disposable harness.
+  // The hosted factory never accepts the callback or a caller URL.
+  const readPlc=async(value,kind)=>{
+    assert.equal(value,did);assert(['document','operation'].includes(kind));
+    const response=await fetch(referencePlc.origin+'/'+value+(kind==='operation'?'/log/last':''),{redirect:'error',signal:AbortSignal.timeout(3500)});
+    assert.equal(response.status,200);const chunks=[];let size=0;
+    for await(const chunk of response.body){size+=chunk.length;assert(size<=16384);chunks.push(Buffer.from(chunk));}
+    return JSON.parse(Buffer.concat(chunks,size).toString('utf8'));
+  };
+  const operation=await readPlc(did,'operation'),document=await readPlc(did,'document');
+  const exactProof={did,handle,pdsOrigin:origin,operation,document};
+  const independent=verifyManagedPlcGenesis(exactProof);
+  assert.equal(independent.operationSha256,plcEvidence.operationSha256);
+  assert.equal(independent.publicKeyPem,plcEvidence.publicKeyPem);
+  for(const changed of [{operation:{...operation,sig:Buffer.alloc(64).toString('base64url')}},
+    {operation:{...operation,prev:'other'}},{document:{...document,alsoKnownAs:['at://other.example.test']}},
+    {document:{...document,verificationMethod:[...document.verificationMethod,...document.verificationMethod]}},
+    {handle:'other.example.test'}])assert.throws(()=>verifyManagedPlcGenesis({...exactProof,...changed}));
+  const makeVerifier=(connection,read=readPlc)=>makeHostedManagedIdentityVerifier({query:connection.query,admit:connection.admit,
+    readPlc:read,providerOrigin:origin,appClientId:grant.appClientId,handleDomain:'example.test'});
+  const invalidVerifier=makeVerifier(importer,async(value,kind)=>kind==='operation'?{...operation,sig:Buffer.alloc(64).toString('base64url')}:readPlc(value,kind));
+  await assert.rejects(invalidVerifier.verifyAndImport(settlement.reservationId));
+  assert.equal((await root.query('SELECT count(*)::int AS n FROM paper_atproto_authority.identities WHERE owner_webid=$1',[pendingInput.webId])).rows[0].n,0);
+  const results=await Promise.allSettled([makeVerifier(importer).verifyAndImport(settlement.reservationId),
+    makeVerifier(importerReplica).verifyAndImport(settlement.reservationId)]);
+  assert.equal(results.filter(x=>x.status==='fulfilled').length,1);
+  assert.equal(results.find(x=>x.status==='fulfilled').value.did,did);
+  console.log('HOSTED_MANAGED_IDENTITY_VERIFIER realPg18=true exactRoleConfig=true realReferenceOperation=true independentlyVerifiedSignature=true actualCarReadback=true currentDirectoryRecheck=true oneImportAcrossReplicas=true invalidEvidenceDenied=true liveHttpsDirectory=false productionReleased=false');
   assert.equal(await importIdentity(importerReplica,importArgs),false);
   const importedIdentity=(await root.query('SELECT did,revision::int,state,source_proof_sha256 FROM paper_atproto_authority.identities WHERE owner_webid=$1',[pendingInput.webId])).rows[0];
   assert.equal(importedIdentity.did,did);assert.equal(importedIdentity.revision,1);assert.equal(importedIdentity.state,'active');

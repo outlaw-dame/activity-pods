@@ -20,6 +20,7 @@ import {listenHostedPeer} from './hosted-peer-https.mjs';
 import deploymentScopeModule from '../../utils/paper-deployment-scope.js';
 const { deploymentScope } = deploymentScopeModule;
 import crypto from 'node:crypto';
+import wire from '../../services/utils/atproto-account-coordinator-client.js';
 
 // Provider scope bound into every reservation row and HMAC.
 const FP = /^[a-f0-9]{64}$/u;
@@ -62,6 +63,36 @@ function assertFence(value) {
       typeof value.idempotencyKey !== 'string' || !KEY.test(value.idempotencyKey) ||
       typeof value.reservationId !== 'string' || !UUID.test(value.reservationId) ||
       typeof value.fenceToken !== 'string' || !UUID.test(value.fenceToken)) deny();
+}
+// Scoped function-only adapter, shared by the live candidate and PG proof.
+// The app URL is fixed by service config; the network request carries only
+// its approved hash. SQL independently checks the session_user scope.
+export function createHostedCanonicalAdmission({query,admit,providerOrigin,appClientId,hmacKey,hmacKeyVersion}={}){
+  if(typeof query!=='function'||typeof admit!=='function'||typeof appClientId!=='string'||
+     typeof hmacKey!=='string'||!/^[A-Za-z0-9_-]{43}$/u.test(hmacKey)||
+     !Number.isInteger(hmacKeyVersion)||hmacKeyVersion<1||hmacKeyVersion>255)deny();
+  const key=Buffer.from(hmacKey,'base64url');
+  if(key.length!==32||key.toString('base64url')!==hmacKey)deny();
+  const app=new URL(appClientId),origin=new URL(providerOrigin);
+  if(app.protocol!=='https:'||app.href!==appClientId||app.username||app.password||app.hash||
+     origin.protocol!=='https:'||origin.origin!==providerOrigin)deny();
+  const appScope=wire.appScopeForClientId(appClientId);
+  const provider=providerOrigin+'/provider';
+  return Object.freeze({async admit(input){
+    admit();
+    if(!input||input.appScope!==appScope||typeof input.reservationId!=='string'||!UUID.test(input.reservationId)||
+       typeof input.username!=='string'||!USERNAME.test(input.username)||
+       typeof input.idempotencyKey!=='string'||!KEY.test(input.idempotencyKey)||
+       typeof input.requestFingerprint!=='string'||!FP.test(input.requestFingerprint))deny();
+    const accountId=crypto.randomUUID(),operationId=crypto.randomUUID();
+    const {idempotencyHmac,requestHmac}=wire.deriveCanonicalSignupHmacs(key,input.idempotencyKey,input.requestFingerprint);
+    const result=await query('SELECT * FROM paper_account_reservation_proof.hosted_admit_canonical_signup($1,$2,$3,$4,$5,$6,$7,$8,$9::smallint,$10,$11)',
+      [provider,appScope,hashKey(provider,appScope,input.idempotencyKey),Buffer.from(input.requestFingerprint,'hex'),
+        input.reservationId,appClientId,accountId,operationId,hmacKeyVersion,idempotencyHmac,requestHmac]);
+    admit();
+    if(result.rowCount!==1||result.rows[0].account_id!==accountId||result.rows[0].operation_id!==operationId)deny();
+    return Object.freeze({accountId,operationId});
+  }});
 }
 function assertPool(pool) {
   if (!pool || typeof pool.query !== 'function') deny();
@@ -297,7 +328,8 @@ async function assertHostedConnection(client, config, kind) {
   const approved = coordinator ? [
     'hosted_reserve(text,text,bytea,bytea,text,text,integer,integer)',
     'hosted_start_side_effects(text,text,bytea,uuid,uuid)',
-    'hosted_claim_signup_once(text,text,bytea,bytea,uuid,text,text)'
+    'hosted_claim_signup_once(text,text,bytea,bytea,uuid,text,text)',
+    ...(config.credentials.canonicalSignup?['hosted_admit_canonical_signup(text,text,bytea,bytea,uuid,text,uuid,uuid,smallint,bytea,bytea)']:[])
   ] : kind === 'dataset-admin' ? [
     'hosted_consume_dataset_claim(text,uuid,text,text,bigint,bytea,bytea,bytea)',
     'hosted_assert_dataset_claim(text,uuid,text,text,bigint,bytea)'
@@ -355,6 +387,12 @@ async function assertHostedConnection(client, config, kind) {
       row.delegate_execute !== false || row.table_access !== false || row.scope_installed !== true ||
       row.schema_create_any !== false || row.database_create !== false || row.other_functions !== false ||
       row.fixture_members !== 0) unsafePrivileges();
+  if(coordinator&&config.credentials.canonicalSignup){
+    const retired=await client.query(`SELECT count(*)::int AS members FROM pg_catalog.pg_auth_members m
+      JOIN pg_catalog.pg_roles r ON r.oid=m.roleid WHERE r.rolname IN
+      ('paper_account_signup_reserver','paper_account_bridge_binder')`);
+    if(retired.rowCount!==1||retired.rows[0].members!==0)unsafePrivileges();
+  }
 }
 
 function hostedUnavailable() {
@@ -495,7 +533,11 @@ async function openHostedReservation(role, signClaims = false, config = helperCo
       });
       return Object.freeze({ handleRequest, close });
     }
-    return Object.freeze({ ...authority, close });
+    const canonical=role==='coordinator'?config.credentials.canonicalSignup:undefined;
+    const canonicalAdmission=canonical?createHostedCanonicalAdmission({
+      query:checkedQuery,admit,providerOrigin:config.authorization.origins.provider,...canonical
+    }):undefined;
+    return Object.freeze({ ...authority,...(canonicalAdmission?{canonicalAdmission}:{}), close });
   } catch (error) {
     closed = true;
     await pool.end();
@@ -582,7 +624,7 @@ async function makeHostedCoordinatorService(config) {
     admit();
     const protocol=makeHostedCoordinatorProtocol({secret:config.credentials.providerMacKey,
       publicKey:config.credentials.claimIssuerPublicKey,providerOrigin:config.authorization.origins.provider,
-      authority,issue:(fence,dataset)=>issuer.issue(fence,dataset),admit});
+      authority,issue:(fence,dataset)=>issuer.issue(fence,dataset),admit,canonicalAdmission:authority.canonicalAdmission});
     return Object.freeze({...protocol,assertCurrent(){admit();return true;},async close(){
       if(closed)return;closed=true;
       try{issuer.close();}finally{await authority.close();}

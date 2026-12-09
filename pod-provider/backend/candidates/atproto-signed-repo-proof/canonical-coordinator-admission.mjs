@@ -3,6 +3,7 @@ import deploymentScopeModule from '../../utils/paper-deployment-scope.js';
 const { isHostedStaging } = releaseMode;
 const { deploymentScope } = deploymentScopeModule;
 import crypto from 'node:crypto';
+import wire from '../../services/utils/atproto-account-coordinator-client.js';
 import lifecycle from '../postgres-account-lifecycle.js';
 import { assertRestrictedV4BridgeLogin } from './pg-v4-bridge-role-admission.mjs';
 
@@ -90,7 +91,7 @@ export function createCanonicalCoordinatorAdmission({ reserverPool, binderPool, 
       !Buffer.isBuffer(hmacKey) || hmacKey.length !== 32 ||
       !Number.isSafeInteger(hmacKeyVersion) || hmacKeyVersion < 1 || hmacKeyVersion > 255) deny();
   const secret = Buffer.from(hmacKey);
-  const appScope = crypto.createHash('sha256').update('activitypods:approved-app:v1\0').update(appClientId).digest('hex');
+  const appScope = wire.appScopeForClientId(appClientId);
   const canonical = lifecycle.createCandidate({ fixtureOnly: true, pool: {
     async connect() {
       assertCurrent();
@@ -99,15 +100,13 @@ export function createCanonicalCoordinatorAdmission({ reserverPool, binderPool, 
       catch { client.release(true); deny(); }
     }
   } });
-  const digest = (purpose, value) => crypto.createHmac('sha256', secret).update(purpose + '\0').update(value).digest();
   async function admit({ appScope: requestedApp, username, idempotencyKey, requestFingerprint, reservationId } = {}) {
     assertCurrent();
     if (requestedApp !== appScope || !/^[a-z][a-z0-9_-]{1,31}$/u.test(username || '') ||
         !/^[A-Za-z0-9._:-]{8,128}$/u.test(idempotencyKey || '') || !/^[a-f0-9]{64}$/u.test(requestFingerprint || '') ||
         !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u.test(reservationId || '')) deny();
     const scope = { providerId: fixedProviderOrigin, appClientId, hmacKeyVersion,
-      idempotencyHmac: digest('account-signup-idempotency-v1', idempotencyKey),
-      requestHmac: digest('account-signup-request-v1', requestFingerprint),
+      ...wire.deriveCanonicalSignupHmacs(secret,idempotencyKey,requestFingerprint),
       accountId: crypto.randomUUID(), operationId: crypto.randomUUID(), username };
     try {
       const reserved = await canonical.reserveSignup(scope);

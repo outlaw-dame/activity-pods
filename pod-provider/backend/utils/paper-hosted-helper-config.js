@@ -101,7 +101,8 @@ function loadHostedHelperConfig(role, { env = process.env, now = () => Date.now(
     const raw = readOwnerOnlyFile(env.PAPER_HELPER_CONFIG_FILE);
     const config = JSON.parse(raw);
     const policy = ROLE_CONFIG[role];
-    if (!exact(config, [...COMMON, ...policy.fields])) refuse();
+    const canonicalEnabled=role==='coordinator'&&Object.hasOwn(config,'canonicalSignup');
+    if (!exact(config, [...COMMON, ...policy.fields,...(canonicalEnabled?['canonicalSignup']:[])])) refuse();
     const postgres = postgresConfig(config, authorization, policy.login, now());
     let credentials;
     if (role === 'coordinator') {
@@ -111,6 +112,17 @@ function loadHostedHelperConfig(role, { env = process.env, now = () => Date.now(
           issuerMacKey === postgres.password) refuse();
       credentials = { providerMacKey, issuerMacKey,
         claimIssuerPublicKey: claimKey(config.claimIssuerPublicKeyPem, false, authorization.claimIssuerKeySha256) };
+      if(canonicalEnabled){
+        const c=config.canonicalSignup;
+        if(!exact(c,['appClientId','hmacKey','hmacKeyVersion'])||
+           typeof c.appClientId!=='string'||c.appClientId.length>256||
+           !Number.isInteger(c.hmacKeyVersion)||c.hmacKeyVersion<1||c.hmacKeyVersion>255)refuse();
+        const app=new URL(c.appClientId);
+        if(app.protocol!=='https:'||app.href!==c.appClientId||app.username||app.password||app.hash)refuse();
+        const hmacKey=macKey(c.hmacKey);
+        if([providerMacKey,issuerMacKey,postgres.password].includes(hmacKey))refuse();
+        credentials.canonicalSignup=Object.freeze({appClientId:c.appClientId,hmacKey,hmacKeyVersion:c.hmacKeyVersion});
+      }
     } else if (role === 'issuer') {
       const issuerMacKey = macKey(config.issuerMacKey);
       if (issuerMacKey === postgres.password) refuse();

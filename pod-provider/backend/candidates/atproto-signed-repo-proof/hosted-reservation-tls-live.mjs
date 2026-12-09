@@ -743,27 +743,128 @@ try {
         transportWithdrawalDenied:true,providerCoordinatorMutualTls:true,alternateProviderDenied:true,
         peerWithdrawalDenied:true,productionReleased:false}));
     }});
-  if(savedEnv.PAPER_HOSTED_NATIVE_SQL_FIXTURE==='confirmed'){
-    // Preserve every existing legacy and expired-claim test above. Use a
-    // separate fresh reservation only after explicitly raising fixture quota.
-    await root.query('UPDATE '+SCHEMA+'.hosted_reservation_scopes SET daily_limit=7');
-    await configFor('coordinator');
-    const cell=await open(openHostedPrecompletionAuthority);
-    const native={...input,username:'claimtest-'+crypto.randomBytes(5).toString('hex'),
-      idempotencyKey:crypto.randomUUID(),requestFingerprint:digest('native SQL dispatch'),dailyLimit:7};
-    const reserved=await cell.reserve(native);assert.equal(reserved.outcome,'reserved');
-    const nativeFence={appClientId:APP,idempotencyKey:native.idempotencyKey,
-      reservationId:reserved.reservationId,fenceToken:reserved.fenceToken};
-    assert.equal(await cell.startSideEffects(nativeFence),true);
-    assert.equal(await cell.claimSignup({...native,reservationId:reserved.reservationId}),true);
-    await cell.close();
-    await configFor('issuer');
-    const signer=await open(openHostedDatasetClaimIssuer);
-    const request=requestFor({fence:nativeFence,dataset:native.username});
-    const nativeTicket=verify(request,await signer.handleRequest(request));
-    await signer.close();
-    await proveHostedNativeSql({savedEnv,directory,operator,configFor,ticket:nativeTicket,publicKey:claim.publicKey,root});
+  // Exercise the actual hosted coordinator runtime with the canonical
+  // schema installed. Preserve earlier observation-only rehearsals and
+  // never migrate a live database or adopt historical fixture reservations.
+  for(const file of [
+    ...['v1','v2-signup-ledger','v3-evidence-seal','v4-atomic-completion'].map(v=>'../../sql/paper-account-postgres-candidate-'+v+'.sql'),
+    './schema.sql','../../sql/paper-atproto-canonical-authority-v1.sql',
+    './pg-v4-reservation-completion-bridge.sql','./pg-canonical-signup-reserver.sql',
+    './pg-hosted-canonical-signup-admission.sql'
+  ])await root.query(await fs.readFile(new URL(file,import.meta.url),'utf8'));
+  await root.query('UPDATE '+SCHEMA+'.hosted_reservation_scopes SET daily_limit=20');
+  const canonicalKey=mac();
+  const canonicalConfigFor=async(role,...args)=>{
+    const original=await configFor(role,...args);
+    if(role!=='coordinator')return original;
+    const config=JSON.stringify({...JSON.parse(original.config),
+      canonicalSignup:{appClientId:CLIENT_ID,hmacKey:canonicalKey,hmacKeyVersion:1}});
+    await write(configFile,config);
+    return {...original,config};
+  };
+  await configFor('coordinator');
+  await assert.rejects(openHostedPrecompletionAuthority(),unsafe,'configured privilege set must match migration');
+  await canonicalConfigFor('coordinator');
+  const configModule=(await import('../../utils/paper-hosted-helper-config.js')).default;
+  const validConfig=await fs.readFile(configFile,'utf8');
+  const decoded=JSON.parse(validConfig);
+  for(const invalid of [
+    {...decoded.canonicalSignup,appClientId:'http://other.invalid/app'},
+    {...decoded.canonicalSignup,hmacKey:decoded.providerMacKey},
+    {...decoded.canonicalSignup,hmacKeyVersion:0},
+    {...decoded.canonicalSignup,extra:true}
+  ]){
+    await write(configFile,JSON.stringify({...decoded,canonicalSignup:invalid}));
+    assert.throws(()=>configModule.loadHostedHelperConfig('coordinator'));
   }
+  await write(configFile,validConfig);
+  const probe=await open(openHostedPrecompletionAuthority);
+  assert.equal(typeof probe.canonicalAdmission.admit,'function');
+  await probe.close();
+  let canonicalReceipt,canonicalGrant;
+  await proveHostedIssuerNetwork({directory,certificateDirectory:path.dirname(savedEnv.PAPER_HOSTED_TLS_CA_FILE),
+    configFor:canonicalConfigFor,operator,trust,coordinatorExercise:async secret=>{
+      const options={secret,publicKey:claim.publicKey,providerOrigin:ORIGIN};
+      const grant=()=>({allowed:true,approvedApp:true,verifiedUser:true,capabilityId:'provider.account.provisioning',
+        appClientId:CLIENT_ID,username:'claimtest-'+crypto.randomBytes(5).toString('hex'),
+        idempotencyKey:crypto.randomUUID(),requestFingerprint:digest(crypto.randomBytes(32)),dailyLimit:20});
+      const first=await openHostedCoordinatorProtocol(),second=await openHostedCoordinatorProtocol();
+      try{
+        const g=grant(),request=()=>createHostedReserveRequest({grant:g,username:g.username,appClientId:CLIENT_ID,secret});
+        const reqs=[request(),request()];
+        const results=await Promise.allSettled([first.reserve(reqs[0]),second.reserve(reqs[1])]);
+        assert.equal(results.filter(x=>x.status==='fulfilled').length,1);
+        const index=results.findIndex(x=>x.status==='fulfilled');
+        const receipt=verifyHostedReserveResponse({request:reqs[index],response:results[index].value,...options});
+        const row=await root.query(`SELECT r.v4_account_id,r.v4_operation_id,o.state,o.generation,o.may_have_side_effects,
+          a.username_key,a.state AS account_state,o.idempotency_hmac,o.request_hmac
+          FROM paper_account_reservation_proof.reservations r JOIN paper_account_candidate.signup_operations o ON o.operation_id=r.v4_operation_id
+          JOIN paper_account_candidate.accounts a ON a.account_id=o.account_id WHERE r.reservation_id=$1`,[receipt.admission.reservationId]);
+        assert.equal(row.rowCount,1);
+        assert.equal(row.rows[0].state,'reconciliation_required');
+        assert.equal(Number(row.rows[0].generation),2);
+        assert.equal(row.rows[0].may_have_side_effects,true);
+        assert.equal(row.rows[0].account_state,'reserved');assert.equal(row.rows[0].username_key,g.username);
+        const hmacs=wire.deriveCanonicalSignupHmacs(Buffer.from(canonicalKey,'base64url'),g.idempotencyKey,g.requestFingerprint);
+        assert.deepEqual(row.rows[0].idempotency_hmac,hmacs.idempotencyHmac);
+        assert.deepEqual(row.rows[0].request_hmac,hmacs.requestHmac);
+        const req=createHostedConsumeRequest({...receipt,...options});
+        const consumed=await Promise.allSettled([first.consume(req),second.consume(req)]);
+        assert.equal(consumed.filter(x=>x.status==='fulfilled').length,1);
+        assert.equal(verifyHostedConsumeResponse({request:req,response:consumed.find(x=>x.status==='fulfilled').value,...options}).admitted,true);
+        await assert.rejects(first.reserve(request()));
+        // Real separate provider process and pinned mTLS to coordinator;
+        // independent issuer process remains alive throughout.
+        await proveHostedProviderChannel({channel:'coordinator',directory,operator,publicKey:claim.publicKey,secret,
+          openServer:openHostedCoordinatorServer,exercise:async({client,wrongPeer,withdraw,restore})=>{
+            const g=grant(),input={grant:g,username:g.username,appClientId:CLIENT_ID};
+            await assert.rejects(wrongPeer.call('reserve',input));
+            assert.equal((await root.query('SELECT count(*)::int AS n FROM paper_account_candidate.accounts WHERE username_key=$1',[g.username])).rows[0].n,0);
+            canonicalReceipt=await client.call('reserve',input);canonicalGrant=g;
+            assert.equal((await client.call('consume',canonicalReceipt)).admitted,true);
+            await assert.rejects(client.call('consume',canonicalReceipt));
+            await withdraw();await assert.rejects(client.call('reserve',{...input,grant:{...g,idempotencyKey:crypto.randomUUID()}}));await restore();
+          }});
+        const forbidden=await root.query("SELECT has_function_privilege($1,'paper_account_reservation_proof.hosted_admit_canonical_signup(text,text,bytea,bytea,uuid,text,uuid,uuid,smallint,bytea,bytea)','EXECUTE') AS allowed",[ISSUER]);
+        assert.equal(forbidden.rows[0].allowed,false);
+        await root.query('DELETE FROM '+SCHEMA+'.hosted_reservation_scopes WHERE login_name=$1',[COORDINATOR]);
+        try{
+          const g=grant();
+          await assert.rejects(first.reserve(createHostedReserveRequest({grant:g,username:g.username,appClientId:CLIENT_ID,secret})));
+          assert.equal((await root.query('SELECT count(*)::int AS n FROM paper_account_candidate.accounts WHERE username_key=$1',[g.username])).rows[0].n,0);
+        }finally{await root.query('INSERT INTO '+SCHEMA+'.hosted_reservation_scopes VALUES($1,$2,$3,20)',[COORDINATOR,PROVIDER,APP]);}
+      }finally{await Promise.allSettled([first.close(),second.close()]);}
+    }});
+  assert(canonicalReceipt&&canonicalGrant);
+  // Continue the SAME remote reservation into the actual dataset admin
+  // admission. This is one-dispatch authority, not a creation attestation.
+  if(savedEnv.PAPER_HOSTED_NATIVE_SQL_FIXTURE==='confirmed'){
+    // Reuse the existing real native Jena dispatch/restart/lost-ACK proof
+    // with the SAME canonical reservation, not an unrelated fixture ticket.
+    // The helper performs the first SQL consume itself; do not pre-consume.
+    await proveHostedNativeSql({savedEnv,directory,operator,configFor,
+      ticket:canonicalReceipt.ticket,publicKey:claim.publicKey,root});
+  }else{
+    await configFor('dataset-admin');
+    const canonicalAdmin=await open(openHostedDatasetClaimAuthority);
+    try{
+      assert.equal(await canonicalAdmin.consume(canonicalReceipt.ticket),'admitted');
+      assert.equal(await canonicalAdmin.consume(canonicalReceipt.ticket),'reconcile_required');
+    }finally{await canonicalAdmin.close();}
+  }
+  const canonicalJoined=await root.query(`SELECT a.state AS account_state,o.state AS journal_state,r.state AS reservation_state,
+    c.state AS dataset_state,r.signup_claimed_at,a.username_key,c.owner_webid
+    FROM paper_account_reservation_proof.reservations r
+    JOIN paper_account_candidate.accounts a ON a.account_id=r.v4_account_id
+    JOIN paper_account_candidate.signup_operations o ON o.operation_id=r.v4_operation_id
+    JOIN paper_dataset_admin_proof.claims c USING(reservation_id) WHERE r.reservation_id=$1`,[canonicalReceipt.admission.reservationId]);
+  assert.equal(canonicalJoined.rowCount,1);
+  const joined=canonicalJoined.rows[0];
+  assert.equal(joined.account_state,'reserved');assert.equal(joined.journal_state,'reconciliation_required');
+  assert.equal(joined.reservation_state,'side_effects_started');assert.equal(joined.dataset_state,'pending');
+  assert(joined.signup_claimed_at instanceof Date);
+  assert.equal(joined.username_key,canonicalGrant.username);assert.equal(joined.owner_webid,ORIGIN+'/'+canonicalGrant.username);
+  console.log('HOSTED_CANONICAL_TLS_HANDOFF realPg18=true exactRole=true signedConfig=true pinnedTls=true independentIssuer=true providerMutualTls=true oneCanonicalJournal=true oneSignupClaim=true sameDatasetAdmission=true pendingOnly=true productionReleased=false nativeJena='+String(savedEnv.PAPER_HOSTED_NATIVE_SQL_FIXTURE==='confirmed'));
   console.log('HOSTED_RESERVATION_TLS_PROOF ' + JSON.stringify({
     realPg18: true, verifiedTls: true, wrongHostnameDenied: true,
     exactRolePrivileges: true, scopeWithdrawalDenied: true, crossOwnerDenied: true,

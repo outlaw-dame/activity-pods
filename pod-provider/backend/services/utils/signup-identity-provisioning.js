@@ -70,7 +70,7 @@ async function provisionSignupIdentity(ctx, {
         // This RPC may create keys, a DID genesis or a PDS record before
         // the transport reports an error. Preserve recovery materials if
         // the service is configured for real external side effects.
-        irreversibleIdentityStarted = coordinated || mustPreserveFailedSignup();
+        irreversibleIdentityStarted = mustPreserveFailedSignup ? mustPreserveFailedSignup() : coordinated;
         atprotoProvisioning = await ctx.call('atproto-provisioning.provisionForAccount', {
           canonicalAccountId: webId,
           webId,
@@ -88,7 +88,7 @@ async function provisionSignupIdentity(ctx, {
         await checkpoint();
         if (!/^did:plc:[a-z2-7]{24}$/u.test(atprotoProvisioning?.did || '') ||
             atprotoProvisioning?.repoInitialized !== true ||
-            typeof atprotoProvisioning.atprotoHandle !== 'string' ||
+            typeof atprotoProvisioning.handle !== 'string' ||
             typeof atprotoProvisioning.atprotoPdsUrl !== 'string')
           throw Error('Managed ATProto identity incomplete');
         const ready = await ctx.call('auth.awaitBootstrapComplete', { webId });

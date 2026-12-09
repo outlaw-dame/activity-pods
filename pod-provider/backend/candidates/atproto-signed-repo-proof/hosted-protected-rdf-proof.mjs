@@ -62,7 +62,12 @@ export async function proveHostedProtectedRdf({directory,operator,savedEnv,scope
     });
     const ready=async()=>{
       for(let i=0;i<50;i++){
-        if(docker('inspect','-f','{{.State.Running}}',name)!=='true')throw Error('Protected RDF storage stopped');
+        if(docker('inspect','-f','{{.State.Running}}',name)!=='true'){
+          const exit=docker('inspect','-f','{{.State.ExitCode}}',name);
+          let diagnostic=docker('logs','--tail','20',name);
+          for(const secret of [projector,attestor,password,env.PAPER_FUSEKI_TLS_PKCS12_B64])diagnostic=diagnostic.replaceAll(secret,'[redacted]');
+          throw Error('Protected RDF storage stopped ('+exit+'): '+diagnostic.slice(-2000));
+        }
         try{if(await raw('/$/ping')===200)return;}catch{/* bounded readiness polling */}
         await sleep(250);
       }throw Error('Protected RDF startup deadline');
@@ -130,6 +135,9 @@ export async function proveHostedProtectedRdf({directory,operator,savedEnv,scope
     assert.deepEqual(await reader.verifyGenesis(p),receipt);
     remove();start({PAPER_FUSEKI_GENERATION_ID:crypto.randomUUID()});assert.equal(docker('wait',name),'64');
     remove();
+    docker('run','--rm','--network','none','--mount','type=volume,src='+volume+',dst=/fuseki,volume-nocopy',
+      '--entrypoint','/bin/sh','paper-fuseki-hosted:ci','-ec','printf "# altered\\n" >> /fuseki/config.ttl');
+    start();assert.equal(docker('wait',name),'64');remove();
     console.log('HOSTED_PROTECTED_RDF_RUNTIME realJena=true pinnedTls=true actualSignedGenesis=true separateReaderWriter=true ordinaryAndAdminDenied=true staleFenceDenied=true persistentRestart=true authorizationWithdrawalDenied=true generationMismatchDenied=true fixtureLeaseAndAck=true productionReleased=false');
     return {receipt,leaseEpoch:p.leaseEpoch};
   }finally{

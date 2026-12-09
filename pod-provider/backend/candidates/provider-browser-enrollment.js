@@ -57,7 +57,7 @@ async function bounded(work) {
 
 function createProviderBrowserEnrollment({ pool, providerId, appClientId, appUri,
   browserOrigin, returnUri, csrfKey, loadRequirements, registerApp,
-  reserveOwnerConsent, journalBoundConsent = false, fixtureOnly = false } = {}) {
+  reserveOwnerConsent, journalBoundConsent = false, fixtureOnly = false, lookupPendingOwner } = {}) {
   url(providerId, true); url(appClientId); url(appUri); url(browserOrigin, true); url(returnUri);
   if (!pool?.connect || !Buffer.isBuffer(csrfKey) || csrfKey.length !== 32 ||
       typeof loadRequirements !== 'function' || typeof registerApp !== 'function' ||
@@ -68,7 +68,7 @@ function createProviderBrowserEnrollment({ pool, providerId, appClientId, appUri
   const gate = () => {
     // Hosted staging replaces the test fuses with a verified, unexpired
     // signed authorization; the caller must still opt in with fixtureOnly.
-    if (fixtureOnly !== true || (!isHostedStaging() && (process.env.NODE_ENV !== 'test' ||
+    if ((isHostedStaging() && (typeof lookupPendingOwner !== 'function' || !journalBoundConsent)) || fixtureOnly !== true || (!isHostedStaging() && (process.env.NODE_ENV !== 'test' ||
         process.env.PAPER_ACCOUNTS_DISPOSABLE !== 'confirmed' ||
         process.env.PAPER_BROWSER_ENROLLMENT_DISPOSABLE !== 'confirmed' ||
         (journalBoundConsent && process.env.PAPER_JOURNAL_BOUND_SAI_DISPOSABLE !== 'confirmed')))) {
@@ -198,7 +198,14 @@ function createProviderBrowserEnrollment({ pool, providerId, appClientId, appUri
     // claim fenced. No replay is allowed to create another native SAI grant.
     let registrationUri;
     try {
-      registrationUri = await bounded(() => registerApp({ webId: row.webid, username: row.username, appUri, ...selection }));
+      // The hosted provider must re-read the exact claimed consent against
+      // the same native reservation. The session hash never reaches SAI.
+      const pendingOwner = lookupPendingOwner ? await bounded(() => lookupPendingOwner({
+        webId: row.webid, username: row.username, operationId: row.operation_id,
+        tokenHash: Buffer.from(session.tokenHash), origin: browserOrigin
+      })) : undefined;
+      registrationUri = await bounded(() => registerApp({ webId: row.webid, username: row.username, appUri, ...selection,
+        ...(lookupPendingOwner ? { pendingOwner } : {}) }));
       url(registrationUri);
     } catch { deny('ENROLLMENT_CONSENT_RECONCILIATION_REQUIRED'); }
     const recorded = await query('SELECT paper_account_candidate.record_enrollment_consent($1,$2,$3,$4) AS allowed',

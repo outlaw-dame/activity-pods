@@ -11,7 +11,7 @@ import {hashNativeSignupPassword} from './hosted-native-account-continuation.mjs
 import {openHostedNativeProviderWriters,loadHostedNativeProviderConfig} from './hosted-native-provider-runtime.mjs';
 const require=createRequire(import.meta.url);
 const schema='paper_account_reservation_proof';
-export async function proveHostedNativeAccount({root,restricted,provider,app,grant,settlement,withProviderConfig}){
+export async function proveHostedNativeAccount({root,restricted,provider,app,grant,settlement,withProviderConfig,proveProtectedRdf}){
   await root.query(await fs.readFile(new URL('../../sql/paper-local-native-auth.sql',import.meta.url),'utf8'));
   const sql=await fs.readFile(new URL('./pg-hosted-native-signup.sql',import.meta.url),'utf8');
   // A preexisting fixture login must not inherit the hosted authority.
@@ -294,7 +294,13 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   await root.query('INSERT INTO paper_atproto_authority.identities(owner_webid,did,state,managed,revision,source_proof_sha256) VALUES($1,$2,\'active\',true,1,$3)',
     [pendingInput.webId,did,crypto.randomBytes(32)]);
   await assert.rejects(identityTwo.bindAndBeginEnrollment(bindInput),denied);
-  await root.query("UPDATE paper_atproto_repo_proof.rdf_projection_jobs SET state='applied',lease_epoch=1,applied_at=clock_timestamp() WHERE account_id=$1",[pendingInput.webId]);
+  // Replace the former synthetic RDF content with independently read
+  // real protected Jena terms. The following SQL ACK remains fixture-only
+  // until the hosted restricted projection lease/attestor role is wired.
+  const projected=await proveProtectedRdf({accountId:pendingInput.webId,did,commitCid:signed.commitCid,rootCid:signed.rootCid,rev:signed.rev});
+  assert.equal(projected.receipt.accountId,pendingInput.webId);
+  await root.query("UPDATE paper_atproto_repo_proof.rdf_projection_jobs SET state='applied',lease_epoch=$2,applied_at=clock_timestamp() WHERE account_id=$1",
+    [pendingInput.webId,projected.leaseEpoch]);
   for(const delta of [{did:'did:plc:'+'c'.repeat(24)},{rootCid:'bafya'},{rev:'2222222222222'},
     {pds:'https://other.invalid'},{reservationId:crypto.randomUUID()}])
     await assert.rejects(identityTwo.bindAndBeginEnrollment({...bindInput,...delta}),denied);
@@ -378,7 +384,7 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
     pendingInput.webId,pendingInput.webId,did,handle,origin,true,null])).digest('hex');
   assert.equal(transition[0].payload_digest,digest);
   console.log('HOSTED_ATOMIC_ENROLLMENT_ISSUE realPg18=true actualBrowserCookie=true atomicBindAndSession=true failedIssueRollback=true missingManifestDenied=true oneSession=true legacyIssueDenied=true noLogin=true productionReleased=false');
-  console.log('HOSTED_CANONICAL_ENROLLMENT_BINDER realPg18=true verifiedTls=true sameNativeAccount=true actualSignedGenesis=true syntheticDidAndProjection=true oneTransition=true legacyRolesRetired=true missingEvidenceDenied=true wrongHeadDenied=true blockedOutboxDenied=true noReadyState=true productionReleased=false');
+  console.log('HOSTED_CANONICAL_ENROLLMENT_BINDER realPg18=true verifiedTls=true sameNativeAccount=true actualSignedGenesis=true syntheticDidAndProjectionAck=true realProtectedRdf=true oneTransition=true legacyRolesRetired=true missingEvidenceDenied=true wrongHeadDenied=true blockedOutboxDenied=true noReadyState=true productionReleased=false');
   const consentInput={webId:pendingInput.webId,username:grant.username,operationId:issuedOperation,tokenHash:token,origin:appOrigin};
   await assert.rejects(identityOne.lookupPendingOwner(consentInput),denied);
   const claim=await enrollmentPool.query('SELECT paper_account_candidate.claim_enrollment_consent($1,$2,$3,$4,$5,$6) AS ok',

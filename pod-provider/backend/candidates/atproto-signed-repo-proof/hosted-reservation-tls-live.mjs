@@ -24,6 +24,7 @@ import { proveHostedFusekiRecovery } from './hosted-fuseki-recovery-proof.mjs';
 import {proveHostedNativeSql} from './hosted-native-sql-proof.mjs';
 import {proveHostedQualifiedSettlement} from './hosted-dataset-settlement-proof.mjs';
 import {proveHostedNativeAccount} from './hosted-native-account-continuation-proof.mjs';
+import {proveHostedProtectedRdf} from './hosted-protected-rdf-proof.mjs';
 import {proveHostedArchiveReconciliation} from './hosted-archive-reconciliation-proof.mjs';
 import {proveHostedLocalObservation} from './hosted-local-observation-proof.mjs';
 import {proveStorageTransition} from './hosted-storage-transition-proof.mjs';
@@ -899,7 +900,8 @@ try {
         await exercise({replaceConfig:edit=>write(providerConfig,JSON.stringify(edit(config))),restoreConfig});
       }finally{for(const key of Object.keys(process.env))delete process.env[key];Object.assign(process.env,previous);}
     };
-    await proveHostedNativeAccount({root,restricted,provider:PROVIDER,app:APP,grant:canonicalGrant,settlement,withProviderConfig});
+    await proveHostedNativeAccount({root,restricted,provider:PROVIDER,app:APP,grant:canonicalGrant,settlement,withProviderConfig,
+      proveProtectedRdf:scope=>proveHostedProtectedRdf({scope,root,directory,operator,savedEnv})});
   }
   console.log('HOSTED_RESERVATION_TLS_PROOF ' + JSON.stringify({
     realPg18: true, verifiedTls: true, wrongHostnameDenied: true,

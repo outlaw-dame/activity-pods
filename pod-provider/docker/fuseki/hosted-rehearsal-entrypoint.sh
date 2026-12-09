@@ -5,7 +5,12 @@
 set -eu
 fail() { printf '%s\n' 'Hosted Fuseki bootstrap refused' >&2; exit 64; }
 [ "$#" -eq 0 ] || fail
-[ "${PAPER_FUSEKI_MODE:-}" = hosted-rehearsal ] || fail
+protected=0
+case "${PAPER_FUSEKI_MODE:-}" in
+  hosted-rehearsal) ;;
+  hosted-protected-rdf-rehearsal) protected=1 ;;
+  *) fail ;;
+esac
 [ -z "${ADMIN_PASSWORD:-}" ] || fail
 [ "${FUSEKI_BASE:-/fuseki}" = /fuseki ] || fail
 [ "${FUSEKI_HOME:-/jena-fuseki}" = /jena-fuseki ] || fail
@@ -23,8 +28,18 @@ data="${PAPER_FUSEKI_DATA_PASSWORD:-}"
 generation="${PAPER_FUSEKI_GENERATION_ID:-}"
 tls_password="${PAPER_FUSEKI_TLS_PASSWORD:-}"
 tls_bundle="${PAPER_FUSEKI_TLS_PKCS12_B64:-}"
-valid_hex "$provisioner" && valid_hex "$data" && valid_hex "$tls_password" &&
-  [ "$provisioner" != "$data" ] && [ "$tls_password" != "$data" ] && [ "$tls_password" != "$provisioner" ] || fail
+projector="${PAPER_FUSEKI_PROJECTOR_PASSWORD:-}"
+attestor="${PAPER_FUSEKI_ATTESTOR_PASSWORD:-}"
+valid_hex "$tls_password" || fail
+if [ "$protected" -eq 1 ]; then
+  [ -z "$provisioner$data${PAPER_NATIVE_GATE_MODE:-}${PAPER_NATIVE_ISSUER_SPKI_B64:-}" ] || fail
+  valid_hex "$projector" && valid_hex "$attestor" &&
+    [ "$projector" != "$attestor" ] && [ "$tls_password" != "$projector" ] && [ "$tls_password" != "$attestor" ] || fail
+else
+  [ -z "$projector$attestor" ] || fail
+  valid_hex "$provisioner" && valid_hex "$data" &&
+    [ "$provisioner" != "$data" ] && [ "$tls_password" != "$data" ] && [ "$tls_password" != "$provisioner" ] || fail
+fi
 [ "${#tls_bundle}" -ge 128 ] && [ "${#tls_bundle}" -le 21848 ] || fail
 case "$tls_bundle" in *[!A-Za-z0-9+/=]*) fail;; esac
 printf '%s\n' "$generation" | grep -Eq '^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$' || fail
@@ -45,6 +60,7 @@ awk '$5=="/dev/shm" {n++; for(i=1;i<=NF;i++) if($i=="-" && $(i+1)=="tmpfs") t++}
 umask 077
 native=0
 if [ -d /opt/paper/native-classes ]; then
+  [ "$protected" -eq 0 ] || fail
   [ "${PAPER_NATIVE_GATE_MODE:-}" = hosted-native-claim-candidate ] || fail
   [ -x /opt/java/openjdk/bin/java ] || fail
   native=1
@@ -55,6 +71,12 @@ else
 fi
 fresh=existing
 marker=/fuseki/.paper-hosted-rehearsal-generation
+if [ "$protected" -eq 1 ]; then
+  marker=/fuseki/.paper-protected-rdf-generation
+  [ ! -e /fuseki/.paper-hosted-rehearsal-generation ] && [ ! -L /fuseki/.paper-hosted-rehearsal-generation ] || fail
+else
+  [ ! -e /fuseki/.paper-protected-rdf-generation ] && [ ! -L /fuseki/.paper-protected-rdf-generation ] || fail
+fi
 private=/dev/shm/paper-fuseki
 shiro=/fuseki/shiro.ini
 # Never adopt an existing ordinary Fuseki volume, nor overwrite a preexisting
@@ -128,6 +150,60 @@ for item in /fuseki/* /fuseki/.[!.]* /fuseki/..?*; do
   if [ -L "$item" ] && [ "$item" != "$shiro" ] && [ "$item" != /fuseki/extra ]; then fail; fi
 done
 # No secret is persisted in the data volume. No arbitrary rule interpolation.
+if [ "$protected" -eq 1 ]; then
+  # The independent store has no Pod, administration, upload or GSP route.
+  # Projector credentials are never installed in the ordinary Pod service.
+  (set -C; cat > "$private/shiro.ini" <<EOF
+[main]
+ssl.enabled = false
+plainMatcher=org.apache.shiro.authc.credential.SimpleCredentialsMatcher
+iniRealm.credentialsMatcher = \$plainMatcher
+[users]
+hosted-projector = $projector, projectors, protected-readers
+hosted-attestor = $attestor, protected-readers
+[urls]
+/\$/ping = anon
+/protected-proof/query = authcBasic,roles[protected-readers]
+/protected-proof/update = authcBasic,roles[projectors]
+/** = authcBasic,roles[paper-disabled]
+EOF
+  ) || fail
+  # Fixed assembler generated from reviewed source, never from caller input.
+  # Dedicated persistent TDB2 directory; no remote admin endpoint exists.
+  (set -C; cat > "$private/protected.ttl" <<'EOF'
+@prefix fuseki: <http://jena.apache.org/fuseki#> .
+@prefix tdb2: <http://jena.apache.org/2016/tdb#> .
+[] a fuseki:Server ; fuseki:services ( <#protected> ) .
+<#protected> a fuseki:Service ;
+  fuseki:name "protected-proof" ;
+  fuseki:serviceQuery "query" ;
+  fuseki:serviceUpdate "update" ;
+  fuseki:dataset <#store> .
+<#store> a tdb2:DatasetTDB2 ;
+  tdb2:location "/fuseki/protected-data" .
+EOF
+  ) || fail
+  # Refuse unexpected persisted assemblers and foreign/native data.
+  # Fuseki 3.17 copies its bundled config.ttl if absent. Install the
+  # exact reviewed assembler on FIRST boot and compare on EVERY restart.
+  # Never accept a changed config or silently rewrite a persisted one.
+  [ ! -L /fuseki/config.ttl ] || fail
+  if [ "$fresh" = fresh ]; then
+    (set -C; cat "$private/protected.ttl" > /fuseki/config.ttl) || fail
+  fi
+  [ -f /fuseki/config.ttl ] && cmp -s "$private/protected.ttl" /fuseki/config.ttl || fail
+  if [ -e /fuseki/system_files ]; then
+    [ -d /fuseki/system_files ] && [ ! -L /fuseki/system_files ] &&
+      [ -z "$(find /fuseki/system_files -mindepth 1 -print -quit)" ] || fail
+  fi
+  if [ -e /fuseki/configuration ]; then
+    [ -d /fuseki/configuration ] && [ ! -L /fuseki/configuration ] &&
+      [ -z "$(find /fuseki/configuration -mindepth 1 -print -quit)" ] || fail
+  fi
+  [ ! -e /fuseki/protected-data ] || [ -d /fuseki/protected-data ] || fail
+  [ ! -L /fuseki/protected-data ] || fail
+else
+# No secret is persisted in the data volume. No arbitrary rule interpolation.
 (set -C; cat > "$private/shiro.ini" <<EOF
 [main]
 ssl.enabled = false
@@ -149,8 +225,10 @@ if [ "$native" -eq 1 ]; then
 else
   printf '%s\n' '/** = authcBasic,roles[admins]' >> "$private/shiro.ini" || fail
 fi
+fi
 chmod 600 "$private/shiro.ini" || fail
 unset PAPER_FUSEKI_PROVISIONER_PASSWORD PAPER_FUSEKI_DATA_PASSWORD provisioner data
+unset PAPER_FUSEKI_PROJECTOR_PASSWORD PAPER_FUSEKI_ATTESTOR_PASSWORD projector attestor
 unset PAPER_FUSEKI_TLS_PKCS12_B64 PAPER_FUSEKI_TLS_PASSWORD tls_bundle tls_password
 # Explicit private rehearsal launcher; no inherited admin installer and no
 # automatic startup compaction before generation/restore qualification.
@@ -168,5 +246,8 @@ if [ "$native" -eq 1 ]; then
   cp="/opt/paper/native-classes:$jar:/jena-fuseki/extra/*"
   /opt/java/openjdk/bin/java -cp "$cp" org.activitypods.paper.storage.NativeClaimGate "$fresh" || fail
   exec /opt/java/openjdk/bin/java $JVM_ARGS -cp "$cp" org.apache.jena.fuseki.cmd.FusekiCmd --jetty-config="$private/jetty.xml"
+fi
+if [ "$protected" -eq 1 ]; then
+  exec /jena-fuseki/fuseki-server --config=/fuseki/config.ttl --jetty-config="$private/jetty.xml"
 fi
 exec /jena-fuseki/fuseki-server --jetty-config="$private/jetty.xml"

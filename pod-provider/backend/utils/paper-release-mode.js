@@ -538,6 +538,40 @@ function hostedPeerAuthorization(text,channel,role,{env=process.env,now=()=>Date
   return verifyHostedPeerAuthorization(text,base,channel,role,{env,now,trustedKeys:testTrustedKeys||TRUSTED_STAGING_AUTHORIZATION_KEYS});
 }
 
+// A separate, operator-signed protected RDF endpoint grant bound to the
+// exact provider deployment. Neither the ordinary Pod password nor a
+// dataset-admin/helper authorization can admit this storage channel.
+function verifyHostedProtectedRdfAuthorization(text,baseText,role,{
+  env=process.env,trustedKeys=TRUSTED_STAGING_AUTHORIZATION_KEYS,now=()=>Date.now()
+}={}){
+  try{
+    if(!['projector','attestor'].includes(role))refuse();
+    const base=verifyHostedStagingAuthorization(baseText,{env,trustedKeys,now});
+    const p=verifySignedPayload(text,trustedKeys);
+    if(!base.postgresCaSha256||!exactKeys(p,['v','mode','role','providerBaseSha256',
+      'storageOrigin','storageServiceId','storageGenerationId','caSha256','certSha256',
+      'credentialSha256','notBefore','expiresAt'])||
+      p.v!==1||p.mode!=='hosted-protected-rdf'||p.role!==role||
+      p.providerBaseSha256!==crypto.createHash('sha256').update(baseText,'utf8').digest('hex')||
+      !privateServiceUrl(p.storageOrigin,'https:')||
+      new URL(p.storageOrigin).hostname===new URL(base.fuseki).hostname||
+      new URL(p.storageOrigin).hostname===base.postgres.host||
+      !railwayId(p.storageServiceId)||!railwayId(p.storageGenerationId)||
+      p.storageServiceId===p.storageGenerationId||
+      !['caSha256','certSha256','credentialSha256'].every(k=>digestHex(p[k]))||
+      new Set([base.postgresCaSha256,p.caSha256,p.certSha256,p.credentialSha256]).size!==4)refuse();
+    const seconds=Math.floor(now()/1000);
+    if(!Number.isSafeInteger(p.notBefore)||!Number.isSafeInteger(p.expiresAt)||
+       p.notBefore<base.notBefore||p.expiresAt>base.expiresAt||p.notBefore>seconds||
+       p.expiresAt<=seconds||p.expiresAt-p.notBefore>MAX_LIFETIME_SECONDS)refuse();
+    return Object.freeze({...p,providerOrigin:base.origins.provider});
+  }catch{refuse();}
+}
+function hostedProtectedRdfAuthorization(text,baseText,role,{env=process.env,now=()=>Date.now()}={}){
+  return verifyHostedProtectedRdfAuthorization(text,baseText,role,{env,now,
+    trustedKeys:testTrustedKeys||TRUSTED_STAGING_AUTHORIZATION_KEYS});
+}
+
 let testTrustedKeys;
 
 /**
@@ -579,6 +613,8 @@ module.exports = {
   verifyHostedStagingAuthorization,
   verifyHostedHelperAuthorization,
   verifyHostedPeerAuthorization,
+  verifyHostedProtectedRdfAuthorization,
+  hostedProtectedRdfAuthorization,
   verifyHostedArchiveAuthorization,
   hostedArchiveAuthorization,
   verifyHostedLocalObservationAuthorization,

@@ -7,7 +7,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import {createRequire} from 'node:module';
 import {createSignedRepoProofStore} from './store.mjs';
-import {carFromBlocks,verifySignedEmptyRepo} from './genesis.mjs';
+import {carFromBlocks,verifySignedEmptyRepo,makeTid} from './genesis.mjs';
+import {openReferencePlcFixture,buildReferenceProviderIdentity} from './reference-plc-signing-fixture.mjs';
 import {openHostedNativeSql} from './account-reservation-authority.mjs';
 import mode from '../../utils/paper-release-mode.js';
 import deployment from '../../utils/paper-deployment-scope.js';
@@ -15,7 +16,7 @@ import {hashNativeSignupPassword} from './hosted-native-account-continuation.mjs
 import {openHostedNativeProviderWriters,loadHostedNativeProviderConfig} from './hosted-native-provider-runtime.mjs';
 const require=createRequire(import.meta.url);
 const schema='paper_account_reservation_proof';
-export async function proveHostedNativeAccount({root,restricted,provider,app,grant,settlement,withProviderConfig,proveProtectedRdf}){
+export async function proveHostedNativeAccount({root,restricted,provider,app,grant,settlement,withProviderConfig,proveProtectedRdf,plcFixtureEnv}){
   await root.query(await fs.readFile(new URL('../../sql/paper-local-native-auth.sql',import.meta.url),'utf8'));
   const sql=await fs.readFile(new URL('./pg-hosted-native-signup.sql',import.meta.url),'utf8');
   // A preexisting fixture login must not inherit the hosted authority.
@@ -63,6 +64,7 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   const runtime=await openHostedNativeProviderWriters();
   let replica;
   const genesisConnections=[];
+  let referencePlc;
   try{
   replica=await openHostedNativeProviderWriters();
   const one=runtime.accountWriter,two=replica.accountWriter;
@@ -274,25 +276,36 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   const {createProviderEnrollmentHandoff}=require('../provider-enrollment-handoff');
   const {createProviderBrowserEnrollment}=require('../provider-browser-enrollment');
   const appOrigin=new URL(grant.appClientId).origin,returnUri=appOrigin+'/callback';
-  const did='did:plc:'+'b'.repeat(24),handle=grant.username+'.example.test';
-  // Existing disposable repository writer produces and independently reads
-  // back real signed genesis blocks, outbox and recovery intent. The DID
-  // registration, RDF projection acknowledgement and authority import
-  // remain explicit fixtures, not proof of actual hosted PLC/Jena writes.
-  const keys=crypto.generateKeyPairSync('ec',{namedCurve:'secp256k1'});
+  // Register an actual signed PLC genesis through the same provider
+  // builder and signing actions used by the existing local reference proof.
+  // Key storage and the directory itself remain disposable, not live custody.
+  const handle=grant.username+'.example.test';
+  referencePlc=await openReferencePlcFixture(plcFixtureEnv);
+  const identity=await buildReferenceProviderIdentity({accountId:pendingInput.webId,handle,pdsEndpoint:origin});
+  const {did}=identity.operation;
+  assert.deepEqual(await identity.submit(referencePlc),{kind:'confirmed'});
+  assert.deepEqual(await identity.submit(referencePlc),{kind:'confirmed'});
+  assert.equal((await referencePlc.db.opsForDid(did)).length,1);
+  const plcEvidence=await identity.read(referencePlc);
   const savedEnv={...process.env};
   let signed;
   try{
     process.env.NODE_ENV='test';process.env.ATPROTO_REPO_PROOF_DISPOSABLE='confirmed';
     const repo=createSignedRepoProofStore({pool:root,fixtureOnly:true});
-    signed=await repo.bootstrap({accountId:pendingInput.webId,did,
-      publicKeyPem:keys.publicKey.export({type:'spki',format:'pem'}).toString(),
-      signer:async bytes=>crypto.sign('sha256',bytes,{key:keys.privateKey,dsaEncoding:'ieee-p1363'})});
-    assert.equal(signed.verified,true);
+    const rev=makeTid();
+    signed=await repo.bootstrap({accountId:pendingInput.webId,did,rev,
+      publicKeyPem:plcEvidence.publicKeyPem,signer:bytes=>identity.signCommit(bytes,rev)});
+    assert.equal(signed.verified,true);assert.equal(signed.did,did);
+    await identity.assertWrongDidDenied(rev);
   }finally{
     for(const key of Object.keys(process.env))delete process.env[key];
     Object.assign(process.env,savedEnv);
   }
+  await referencePlc.close();referencePlc=undefined;
+  referencePlc=await openReferencePlcFixture(plcFixtureEnv);
+  assert.deepEqual(await identity.read(referencePlc),plcEvidence);
+  assert.equal((await referencePlc.db.opsForDid(did)).length,1);
+  console.log('HOSTED_SAME_RESERVATION_PLC realReferenceDirectory=true actualProviderSigningHandlers=true actualDid=true sameNativeAccount=true actualSignedGenesis=true noDuplicateGenesis=true persistentDirectoryRestart=true fixtureKeyCustody=true fixtureAuthorityImport=true productionReleased=false');
   const mandatoryRights=['apods:CreateGroup','apods:ManageMembers','apods:ReadGroups'];
   const requirements={required:mandatoryRights,optional:[],revision:crypto.randomBytes(32).toString('hex')};
   const identityInput={...pendingInput,did,handle,pds:origin,rootCid:signed.rootCid,rev:signed.rev};
@@ -302,7 +315,7 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   // bind a canonical identity. No transition or generation advance.
   await assert.rejects(identityOne.bindAndBeginEnrollment(bindInput),denied);
   await root.query('INSERT INTO paper_atproto_authority.identities(owner_webid,did,state,managed,revision,source_proof_sha256) VALUES($1,$2,\'active\',true,1,$3)',
-    [pendingInput.webId,did,crypto.randomBytes(32)]);
+    [pendingInput.webId,did,Buffer.from(plcEvidence.operationSha256,'hex')]);
   // A pre-consent projected head would invert the established owner
   // enrollment sequence. Reject it; the actual writer runs after consent.
   await root.query("UPDATE paper_atproto_repo_proof.rdf_projection_jobs SET state='applied',lease_epoch=1,applied_at=clock_timestamp() WHERE account_id=$1",[pendingInput.webId]);
@@ -391,7 +404,7 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
     pendingInput.webId,pendingInput.webId,did,handle,origin,true,null])).digest('hex');
   assert.equal(transition[0].payload_digest,digest);
   console.log('HOSTED_ATOMIC_ENROLLMENT_ISSUE realPg18=true actualBrowserCookie=true atomicBindAndSession=true failedIssueRollback=true missingManifestDenied=true oneSession=true legacyIssueDenied=true noLogin=true productionReleased=false');
-  console.log('HOSTED_CANONICAL_ENROLLMENT_BINDER realPg18=true verifiedTls=true sameNativeAccount=true actualSignedGenesis=true syntheticDid=true pendingProjectionBeforeConsent=true oneTransition=true legacyRolesRetired=true missingEvidenceDenied=true wrongHeadDenied=true blockedOutboxDenied=true noReadyState=true productionReleased=false');
+  console.log('HOSTED_CANONICAL_ENROLLMENT_BINDER realPg18=true verifiedTls=true sameNativeAccount=true actualSignedGenesis=true realReferenceDid=true fixtureAuthorityImport=true pendingProjectionBeforeConsent=true oneTransition=true legacyRolesRetired=true missingEvidenceDenied=true wrongHeadDenied=true blockedOutboxDenied=true noReadyState=true productionReleased=false');
   const consentInput={webId:pendingInput.webId,username:grant.username,operationId:issuedOperation,tokenHash:token,origin:appOrigin};
   await assert.rejects(identityOne.lookupPendingOwner(consentInput),denied);
   const claim=await enrollmentPool.query('SELECT paper_account_candidate.claim_enrollment_consent($1,$2,$3,$4,$5,$6) AS ok',
@@ -449,7 +462,9 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   const source=(await genesis.projector.query(readSql,argsGenesis)).rows[0];
   assert.equal(source.webid,pendingInput.webId);assert.equal(source.head_cid,signed.commitCid);
   const car=await carFromBlocks({commitCid:source.head_cid,rootCid:source.root_cid,commitBytes:source.commit_block,rootBytes:source.root_block});
-  const verified=await verifySignedEmptyRepo({did,carBytes:car,publicKeyPem:keys.publicKey.export({type:'spki',format:'pem'}).toString()});
+  const resolved=await identity.read(referencePlc);
+  assert.deepEqual(resolved,plcEvidence);
+  const verified=await verifySignedEmptyRepo({did,carBytes:car,publicKeyPem:resolved.publicKeyPem});
   assert.equal(verified.valid,true);assert.equal(verified.commitCid,signed.commitCid);
   assert.equal((await genesis.projector.query(claimSql,[...argsGenesis,'bafyre'+'a'.repeat(53)])).rowCount,0);
   const claimed=await Promise.all([genesis.projector.query(claimSql,claimArgs),genesis.replica.query(claimSql,claimArgs)]);
@@ -484,7 +499,7 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   assert.equal((await genesis.attestor.query(ackSql,[...leaseArgs,Buffer.from(projected.receipt.rdfSha256,'hex')])).rows[0].ok,false);
   await root.query("SELECT * FROM paper_atproto_authority.block_consent($1,$2,$3,1)",[pendingInput.webId,grant.appClientId,grantUri]);
   assert.equal((await genesis.projector.query(readSql,argsGenesis)).rowCount,0);
-  console.log('HOSTED_POSTCONSENT_GENESIS realPg18=true verifiedTls=true sameReservation=true pendingBeforeConsent=true recordedOnlyDenied=true separateClaimAndAckRoles=true actualSignedCar=true actualProtectedJena=true exactReceiptCommitted=true replayDenied=true consentRevocationDenied=true syntheticNativeSaiAndDid=true productionReleased=false');
+  console.log('HOSTED_POSTCONSENT_GENESIS realPg18=true verifiedTls=true sameReservation=true pendingBeforeConsent=true recordedOnlyDenied=true separateClaimAndAckRoles=true actualSignedCar=true actualProtectedJena=true exactReceiptCommitted=true replayDenied=true consentRevocationDenied=true syntheticNativeSai=true realReferenceDid=true fixtureAuthorityImport=true productionReleased=false');
   await root.query("UPDATE paper_account_candidate.signup_operations SET enrollment_expires_at=clock_timestamp()-interval '1 second' WHERE operation_id=$1",[issuedOperation]);
   await assert.rejects(identityOne.lookupPendingOwner(consentInput),denied);
   const final=(await root.query(`SELECT a.state AS account_state,o.state AS journal_state,o.enrollment_state,r.state AS reservation_state
@@ -496,7 +511,7 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   await replaceConfig(value=>({...value,appClientId:value.appClientId+'/other'}));
   assert.throws(()=>runtime.admit());await restoreConfig();
   console.log('HOSTED_NATIVE_PROVIDER_RUNTIME signedProviderV2=true pinnedCa=true exactRole=true actualPgPools=true ambientPrivilegeDriftDenied=true configurationWithdrawalDenied=true separateRoleCredentials=true sameReservation=true noPublicRoute=true productionReleased=false');
-  }finally{await Promise.allSettled(genesisConnections.map(connection=>connection.close()));
+  }finally{await Promise.allSettled([...genesisConnections.map(connection=>connection.close()),referencePlc?.close()]);
     try{await replica?.close();}finally{await runtime.close();}}
   });
 

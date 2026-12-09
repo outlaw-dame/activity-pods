@@ -871,7 +871,35 @@ try {
   if(nativeEvidence){
     const settlement=await proveHostedQualifiedSettlement({root,restricted,provider:PROVIDER,app:APP,
       ticket:canonicalReceipt.ticket,publicKey:claim.publicKey,nativeEvidence});
-    await proveHostedNativeAccount({root,restricted,provider:PROVIDER,app:APP,grant:canonicalGrant,settlement});
+    const withProviderConfig=async({signupPassword,identityPassword},exercise)=>{
+      const previous={...process.env};
+      const providerAuth=path.join(directory,'native-provider-authorization.json');
+      const providerConfig=path.join(directory,'native-provider-config.json');
+      const providerCa=path.join(directory,'native-provider-ca.pem');
+      const now=Math.floor(Date.now()/1000);
+      const origins={provider:ORIGIN,frontend:'https://paper-frontend-fixture.up.railway.app',
+        callback:new URL(CLIENT_ID).origin,plc:'https://paper-plc-fixture.up.railway.app'};
+      const payload=Buffer.from(JSON.stringify({v:2,mode:'hosted-staging',
+        railwayProjectId:PROJECT,railwayEnvironmentId:ENVIRONMENT,origins,postgres:{host:HOST,database:DB},
+        postgresCaSha256:caPin,fuseki:'http://fuseki.railway.internal:3030',notBefore:now-1,expiresAt:now+600}));
+      const signed=JSON.stringify({payload:payload.toString('base64url'),
+        signature:crypto.sign(null,payload,operator.privateKey).toString('base64url')});
+      const config={appClientId:CLIENT_ID,
+        signupPostgresDsn:'postgres://paper_hosted_native_signup_login:'+signupPassword+'@'+HOST+':5432/'+DB,
+        identityPostgresDsn:'postgres://paper_hosted_native_identity_login:'+identityPassword+'@'+HOST+':5432/'+DB};
+      const restoreConfig=()=>write(providerConfig,JSON.stringify(config));
+      try{
+        await write(providerAuth,signed);await restoreConfig();await write(providerCa,ca);
+        for(const key of Object.keys(process.env))delete process.env[key];
+        Object.assign(process.env,{NODE_ENV:'production',PAPER_RELEASE_MODE:'hosted-staging',
+          PAPER_STAGING_AUTHORIZATION_FILE:providerAuth,PAPER_PROVIDER_NATIVE_CONFIG_FILE:providerConfig,
+          PAPER_PROVIDER_POSTGRES_CA_FILE:providerCa,RAILWAY_PROJECT_ID:PROJECT,RAILWAY_ENVIRONMENT_ID:ENVIRONMENT,
+          SEMAPPS_HOME_URL:origins.provider+'/',SEMAPPS_FRONTEND_URL:origins.frontend+'/',APODS_ATPROTO_PLC_DIRECTORY_URL:origins.plc});
+        assert.equal(mode.isHostedStaging(),true);
+        await exercise({replaceConfig:edit=>write(providerConfig,JSON.stringify(edit(config))),restoreConfig});
+      }finally{for(const key of Object.keys(process.env))delete process.env[key];Object.assign(process.env,previous);}
+    };
+    await proveHostedNativeAccount({root,restricted,provider:PROVIDER,app:APP,grant:canonicalGrant,settlement,withProviderConfig});
   }
   console.log('HOSTED_RESERVATION_TLS_PROOF ' + JSON.stringify({
     realPg18: true, verifiedTls: true, wrongHostnameDenied: true,

@@ -141,9 +141,9 @@ export function makeHostedNativeIdentityWriter({query,admit,providerOrigin,appCl
       const {reservationId,webId,username,did,handle,pds,rootCid,rev,enrollment}=input;
       if(!exact(input,['reservationId','webId','username','did','handle','pds','rootCid','rev','enrollment'])||
         !match(reservationId,UUID)||!match(username,USER)||webId!==providerOrigin+'/'+username||
-        !match(did,/^did:plc:[a-z2-7]{24}$/u)||typeof handle!=='string'||handle.length>253||
-        !/^[a-z0-9.-]+\.[a-z0-9]+$/u.test(handle)||
-        ![providerOrigin,providerOrigin+'/'].includes(pds)||!match(rootCid,/^bafy[a-z2-7]{1,124}$/u)||
+        !match(did,/^did:plc:[a-z2-7]{24}$/u)||typeof handle!=='string'||handle.length>244||
+        !/^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$/u.test(handle)||
+        pds!==providerOrigin||!match(rootCid,/^bafy[a-z2-7]{1,124}$/u)||
         !match(rev,/^[234567abcdefghij][234567abcdefghijklmnopqrstuvwxyz]{12}$/u)||
         !exact(enrollment,['tokenHash','csrfHash','origin','returnUri','requirements']))deny();
       const {tokenHash,csrfHash,origin,returnUri,requirements}=enrollment;

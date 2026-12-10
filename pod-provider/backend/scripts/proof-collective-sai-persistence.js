@@ -157,6 +157,7 @@ const scopeFor = (person, current = async () => true, onIo = () => {}) =>
 const scopedFence = scopeFor(principal);
 const interruptedPrincipal = 'https://provider-proof.example/profile/interrupted#me';
 const stalePrincipal = 'https://provider-proof.example/profile/stale-outer#me';
+const concurrentPrincipal = 'https://provider-proof.example/profile/concurrent-outer#me';
 const ctx = params => ({ params, meta: {}, call });
 // ControlledContainer mixin normally provides Moleculer action wrappers that
 // convert params into ctx.params. This isolated adapter must preserve that
@@ -255,7 +256,7 @@ async function proveScopedDenials() {
   const staleBinding = { principal: stalePrincipal, app };
   const outer = await stale.begin(staleBinding);
   const nested = await stale.begin(staleBinding);
-  // An outstanding nested token prevents strict finish even at the right revision.
+  // A competing mutation advances the ledger beyond the expected revision.
   const concurrentScope = scopeFor(stalePrincipal);
   const external = await concurrentScope.begin(staleBinding);
   const nestedResult = await stale.finish({ ...staleBinding, token: nested.token });
@@ -266,6 +267,26 @@ async function proveScopedDenials() {
   await assert.rejects(stale.finish({ ...staleBinding, token: outer.token, expectedRevision: 2 }), denied);
   stale.close(); concurrentScope.close();
   await verifyStaleOuter();
+  // Separate real-store control: even a matching revision is insufficient
+  // while another mutation remains pending. The strict finish may not
+  // consume either token.
+  const concurrent = scopeFor(concurrentPrincipal);
+  const concurrentBinding = { principal: concurrentPrincipal, app };
+  const firstToken = await concurrent.begin(concurrentBinding);
+  await concurrent.begin(concurrentBinding);
+  await assert.rejects(concurrent.finish({ ...concurrentBinding, token: firstToken.token, expectedRevision: 2 }), denied);
+  concurrent.close();
+  await verifyConcurrentOuter();
+}
+async function verifyConcurrentOuter() {
+  const rows = await sparql('settings', 'query', fence._test.stateQuery(concurrentPrincipal, app));
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].status.value, 'blocked');
+  assert.equal(Number(rows[0].revision.value), 2);
+  const pending = await sparql('settings', 'query',
+    'PREFIX apods: <http://activitypods.org/ns/core#> SELECT ?pending WHERE { ' +
+    fence.consentSubject(concurrentPrincipal, app) + ' apods:collectivePendingMutation ?pending } LIMIT 3');
+  assert.equal(pending.length, 2);
 }
 async function verifyStaleOuter() {
   const rows = await sparql('settings', 'query', fence._test.stateQuery(stalePrincipal, app));
@@ -315,12 +336,13 @@ async function prepare() {
     err => err.type === 'COLLECTIVE_STALE_CONSENT_REVISION');
   assert.equal((await stored(keyB)).consentRevision, '5');
   console.log(JSON.stringify({ ok: true, proof: 'persisted-sai-revoke-regrant',
-    phase: 'prepare', scopedSettingsFence: true, registrationWideFence: true, staleOuterBlocked: true, interruptedFenceBlocked: true,
+    phase: 'prepare', scopedSettingsFence: true, registrationWideFence: true, staleOuterBlocked: true, concurrentOuterBlocked: true, interruptedFenceBlocked: true,
     caveat: 'LDP, browser OAuth consent and settings storage credentials use fixture adapters' }));
 }
 async function verify() {
   await verifyInterruptedFence();
   await verifyStaleOuter();
+  await verifyConcurrentOuter();
   assert.deepEqual(await ledger(), { revision: 5, status: 'stable' });
   assert(await getRegistration());
   assert.deepEqual((await getAuthorization())['apods:hasSpecialRights'], ['apods:CreateGroup']);
@@ -331,7 +353,7 @@ async function verify() {
   const response = await reserve(keyB);
   assert.equal(response.stage, 'reserved');
   console.log(JSON.stringify({ ok: true, proof: 'persisted-sai-revoke-regrant',
-    phase: 'verify', staleOuterBlockedAfterRestart: true, interruptedFenceBlockedAfterRestart: true,
+    phase: 'verify', staleOuterBlockedAfterRestart: true, concurrentOuterBlockedAfterRestart: true, interruptedFenceBlockedAfterRestart: true,
     caveat: 'LDP and browser OAuth consent ceremony use fixture adapters' }));
 }
 (async () => {

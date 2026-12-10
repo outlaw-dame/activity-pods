@@ -3,7 +3,7 @@
 // Disposable loopback-only acceptance. No Redis/SQL writes, identity repair,
 // live credentials, automatic mutation retries, or production release override.
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
+const { readOwnerOnlyFile } = require('../utils/paper-release-mode');
 
 function origin(value) {
   const u = new URL(value);
@@ -119,14 +119,22 @@ async function run({ base: rawBase, enrollment, password, username, email, confi
   // This is a partial protocol usability proof, not hosted release certification.
   return { ok:true, scope:'disposable-loopback', accountCompletion:true, apActorAndWebFinger:true, atHandleSessionAndRecord:true, apWriteAndRemoteFederation:false };
 }
-module.exports = {run, validateIdentity, origin};
+// Reuse the bounded, owner-only, no-follow runtime file reader. The approved
+// synthetic challenge and bearer are credentials even in a disposable proof.
+function readEnrollmentFile(filename) {
+  const value = JSON.parse(readOwnerOnlyFile(filename));
+  assert.ok(value && Object.getPrototypeOf(value) === Object.prototype &&
+    Object.keys(value).sort().join(',') === 'email,enrollment,password,username', 'invalid enrollment file');
+  return value;
+}
+module.exports = {run, validateIdentity, origin, readEnrollmentFile};
 if (require.main === module) {
   (async () => {
     const env = process.env;
     assert.equal(env.UNIFIED_DISPOSABLE_CONFIRMATION, 'confirmed-disposable');
     assert.ok(!env.UNIFIED_SEED_REDIS || env.UNIFIED_SEED_REDIS === 'false', 'Redis seeding forbidden');
     assert.ok(env.UNIFIED_ENROLLMENT_FILE, 'approved synthetic enrollment file required');
-    const config = JSON.parse(fs.readFileSync(env.UNIFIED_ENROLLMENT_FILE, 'utf8'));
+    const config = readEnrollmentFile(env.UNIFIED_ENROLLMENT_FILE);
     // The challenge is request-bound; the operator must prepare a matching
     // disposable enrollment rather than silently minting a new identity.
     const result = await run({base:env.UNIFIED_BACKEND_BASE,confirmed:env.UNIFIED_DISPOSABLE_CONFIRMATION,

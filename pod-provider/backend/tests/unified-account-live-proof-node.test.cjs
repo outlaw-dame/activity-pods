@@ -2,7 +2,10 @@
 const {test} = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
-const {run, origin, validateIdentity} = require('../scripts/unified-account-live-proof');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const {run, origin, validateIdentity, readEnrollmentFile} = require('../scripts/unified-account-live-proof');
 
 const username='proof-abcdefgh1234';
 const did='did:plc:abcdefghijklmnopqrstuvwx';
@@ -61,4 +64,22 @@ for(const fault of ['uncertain','precompletion','wrong-did'])test('fails closed 
  await assert.rejects(run({...args,base:f.base}));
  assert.equal(f.calls.filter(([m,p])=>m==='POST'&&p==='/api/accounts/create').length,1);
  assert.ok(!f.calls.some(([,p])=>p.endsWith('/createRecord')));
+});
+
+
+test('approved enrollment file must be private, bounded, regular and not a symlink', t=>{
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'paper-enrollment-'));
+ t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+ const file=path.join(dir,'enrollment.json');
+ const {username,email,password,enrollment}=args;
+ const value={username,email,password,enrollment};
+ fs.writeFileSync(file,JSON.stringify(value),{mode:0o600});
+ assert.deepEqual(readEnrollmentFile(file),value);
+ fs.chmodSync(file,0o644);assert.throws(()=>readEnrollmentFile(file));
+ fs.chmodSync(file,0o600);
+ const link=path.join(dir,'link.json');fs.symlinkSync(file,link);assert.throws(()=>readEnrollmentFile(link));
+ assert.throws(()=>readEnrollmentFile(dir));
+ assert.throws(()=>readEnrollmentFile('relative.json'));
+ fs.writeFileSync(file,JSON.stringify({...value,unexpected:true}));assert.throws(()=>readEnrollmentFile(file));
+ fs.writeFileSync(file,' '.repeat(1024*1024));assert.throws(()=>readEnrollmentFile(file));
 });

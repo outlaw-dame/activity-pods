@@ -9,6 +9,7 @@ import coordinator from '../../services/utils/atproto-account-coordinator-client
 import signup from '../../services/utils/atproto-account-coordinated-signup.js';
 import mode from '../../utils/paper-release-mode.js';
 import identity from '../../services/utils/signup-identity-provisioning.js';
+import {openHostedNativePodData} from './hosted-native-pod-data.mjs';
 const require=createRequire(import.meta.url);
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
 const HEX=/^[a-f0-9]{64}$/u;
@@ -206,13 +207,76 @@ export function makeHostedNativeIdentityWriter({query,admit,providerOrigin,appCl
   }});
 }
 
+/** A service-local identity composition owns ALL nested native service
+ * dispatch, including settings-dataset policy and awaited registration
+ * listeners. This adapter is not the composition itself and exposes no
+ * broker/RPC API. A missing composition must never select ordinary signup.
+ */
+export async function withHostedNativeIdentityScope({claim,storage,compose,checkpoint},run){
+  let scope,closed=false;
+  try{
+    if(typeof compose!=='function'||typeof checkpoint!=='function'||typeof run!=='function'||
+       typeof storage?.assertCurrent!=='function'||typeof storage.close!=='function'||
+       !match(claim?.reservationId,UUID)||!match(claim?.accountData?.username,USER)||
+       storage.settings?.mainDataset!==claim.accountData.username||
+       typeof claim.expectedWebId!=='string')deny();
+    const {username,email}=claim.accountData,owner=claim.expectedWebId;
+    if(new URL(owner).pathname!=='/'+username)deny();
+    const current=async()=>{
+      if(closed)deny();await checkpoint();await storage.assertCurrent();if(closed)deny();
+    };
+    await current();
+    scope=await compose(Object.freeze({reservationId:claim.reservationId,ownerWebId:owner,dataset:username,storage}));
+    if(typeof scope?.call!=='function'||typeof scope?.emit!=='function'||typeof scope?.close!=='function')deny();
+    await current();
+    const allowed=new Set(['webid.createWebId','keys.container.waitForContainerCreation',
+      'activitypub-provisioning.provisionForAccount','atproto-provisioning.provisionForAccount','auth.awaitBootstrapComplete']);
+    const isolated=Object.freeze({
+      meta:{skipObjectsWatcher:true},
+      async call(action,params,opts){
+        if(!allowed.has(action)||!params||typeof params!=='object'||Object.hasOwn(params,'dataset'))deny();
+        if(action==='webid.createWebId'){
+          if(params.nick!==username||opts?.meta?.isSignup!==true)deny();
+        }else if(params.webId!==owner)deny();
+        if(action.endsWith('provisionForAccount')&&params.canonicalAccountId!==owner)deny();
+        if(action==='atproto-provisioning.provisionForAccount'&&params.activityPubActorId!==owner)deny();
+        await current();
+        // Never propagate browser metadata, caller timeouts, retries, node
+        // selectors, or a transferable claim through Moleculer messages.
+        const result=await scope.call(action,params,{
+          timeout:action==='auth.awaitBootstrapComplete'?120000:30000,retries:0,
+          meta:{skipObjectsWatcher:true,...(action==='webid.createWebId'?{isSignup:true}:{})}});
+        await current();return result;
+      },
+      async emit(name,payload,opts){
+        if(name!=='auth.registered'||payload?.webId!==owner||
+           payload.accountData?.webId!==owner||payload.accountData?.username!==username||
+           payload.profileData?.nick!==username||payload.profileData?.email!==email||
+           opts?.meta?.dataset!==null||opts?.meta?.webId!==null)deny();
+        await current();
+        // The composition must execute/drain the native handlers locally.
+        // A generic broker broadcast or a queue ACK is not sufficient.
+        await scope.emit(name,payload,{meta:{webId:null,dataset:null}});
+        await current();
+      }
+    });
+    const result=await run(isolated,current);
+    await current();return result;
+  }finally{
+    closed=true;
+    // Revoke the transport first, then dispose/drain the local scope. Never
+    // retry or undo ambiguous mutations; leave the SQL claim for reconciliation.
+    try{await storage?.close?.();}finally{await scope?.close?.();}
+  }
+}
+
 // Called only by an explicitly composed provider-local runtime, not by
 // auth.signup, the public API, or Moleculer message parameters. Reuse the
 // actual auth service methods/settings and original post-account sequence.
-export function makeHostedIdentityContinuation({writer,admit,authService}={}){
+export function makeHostedIdentityContinuation({writer,admit,authService,composeNativeIdentity}={}){
   if(typeof writer?.claim!=='function'||typeof admit!=='function'||
      typeof authService?.pickWebIdData!=='function'||typeof authService?._waitForKeyContainerWithTimeout!=='function'||
-     typeof authService?.broker?.call!=='function'||typeof authService.broker.emit!=='function')deny();
+     typeof authService?.broker?.call!=='function'||typeof composeNativeIdentity!=='function')deny();
   let active=0;
   return async function continueIdentity({ctx,api,native}={}){
     if(active>=4)deny();
@@ -240,26 +304,20 @@ export function makeHostedIdentityContinuation({writer,admit,authService}={}){
         admit();
         return current;
       };
-      // Broker context is deliberately new and contains no HTTP metadata.
-      // All calls disable transport retry. Profile/identity are derived from
-      // the normalized authenticated snapshot, not arbitrary caller metadata.
-      const isolated={
-        meta:{skipObjectsWatcher:true},
-        call:(action,params,opts)=>authService.broker.call(action,params,
-          {...opts,timeout:action==='auth.awaitBootstrapComplete'?120000:30000,retries:0,
-           meta:{skipObjectsWatcher:true,...opts?.meta}}),
-        emit:(name,payload,opts)=>authService.broker.emit(name,payload,opts)
-      };
-      await isolated.call('username-moderation.assertSafe',{username,flow:'signup',email});
+      // Moderation is a pre-claim policy check, not a native Pod write.
+      // Every post-claim identity action uses only the scoped composition.
+      await authService.broker.call('username-moderation.assertSafe',{username,flow:'signup',email},
+        {meta:{},timeout:5000,retries:0});
       const grant=await reauthorize();
       const claimed=await writer.claim({grant,native:nativeSnapshot});
       if(claimed.accountData.username!==username||claimed.accountData.email!==email)deny();
-      const checkpoint=async()=>{await reauthorize();await claimed.current();admit();};
-      const result=await identity.provisionSignupIdentity.call(authService,isolated,{
-        accountData:claimed.accountData,username,rest:{name:profile.displayName,...(profile.summary?{summary:profile.summary}:{})},
-        coordinated:true,expectedWebId:claimed.expectedWebId,attachWebId:claimed.attachWebId,checkpoint
-      });
-      await checkpoint();
+      const storage=openHostedNativePodData({claim:claimed});
+      const checkpoint=async()=>{await reauthorize();admit();};
+      const result=await withHostedNativeIdentityScope({claim:claimed,storage,compose:composeNativeIdentity,checkpoint},
+        (isolated,current)=>identity.provisionSignupIdentity.call(authService,isolated,{
+          accountData:claimed.accountData,username,rest:{name:profile.displayName,...(profile.summary?{summary:profile.summary}:{})},
+          coordinated:true,expectedWebId:claimed.expectedWebId,attachWebId:claimed.attachWebId,checkpoint:current
+        }));
       return Object.freeze({outcome:'identity_provisioned_pending_consent',reservationId:nativeSnapshot.reservationId,
         webId:result.webId,activityPubActorId:result.activityPubActorId,activityPubHandle:result.activityPubHandle,
         atprotoDid:result.atprotoDid,atprotoHandle:result.atprotoHandle,atprotoPdsUrl:result.atprotoPdsUrl,

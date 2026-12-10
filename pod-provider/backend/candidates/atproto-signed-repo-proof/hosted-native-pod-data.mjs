@@ -121,6 +121,7 @@ export function openHostedNativePodData({claim,env=process.env}={}){
   return Object.freeze({
     settings:Object.freeze({url:transport.origin,mainDataset:dataset,mirror:null,dataset:false}),
     fetch:request,
+    assertCurrent:current,
     async exists(value){
       if(value!==dataset)deny();
       const response=await request(transport.origin+'/'+dataset+'/query',{body:'ASK {}',headers:{

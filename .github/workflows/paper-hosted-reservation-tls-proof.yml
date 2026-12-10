@@ -99,6 +99,7 @@ on:
       - 'pod-provider/backend/sql/paper-credential-epoch-authority-v2-certified-head.sql'
       - 'pod-provider/backend/sql/paper-credential-epoch-authority-v3-native-bcrypt.sql'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-native-provider-runtime.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-native-identity-scope.test.mjs'
       - 'pod-provider/backend/services/utils/signup-identity-provisioning.js'
       - 'pod-provider/backend/sql/paper-local-native-auth.sql'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/pg-v4-reservation-completion-bridge.sql'
@@ -161,6 +162,8 @@ jobs:
         run: npm ci --prefix pod-provider/backend/candidates/atproto-signed-repo-proof --ignore-scripts --no-audit --no-fund
       - name: Install locked SemApps assembler dependencies
         run: npm ci --prefix pod-provider/backend --ignore-scripts --no-audit --no-fund
+      - name: Native identity composition admission and cleanup regression
+        run: node --test pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-native-identity-scope.test.mjs
       - name: Prepare persistent disposable Jena with isolated credentials
         run: |
           set -euo pipefail

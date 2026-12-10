@@ -43,12 +43,15 @@ export async function openHostedNativeProviderWriters(){
     deny();
   }
 }
-export async function openHostedNativeProviderRuntime({authService}={}){
+export async function openHostedNativeProviderRuntime({authService,composeNativeIdentity}={}){
+  // Do not claim credentials or identities before a provider-owned native
+  // service composition has been explicitly installed. No generic fallback.
+  if(typeof composeNativeIdentity!=='function')deny();
   const writers=await openHostedNativeProviderWriters();
   try{
     const create=makeHostedNativeAccountContinuation({writer:writers.accountWriter,admit:writers.admit});
     const recover=makeHostedNativeAccountContinuation({writer:writers.accountWriter,admit:writers.admit,recoveryOnly:true});
-    const provision=makeHostedIdentityContinuation({writer:writers.identityWriter,admit:writers.admit,authService});
+    const provision=makeHostedIdentityContinuation({writer:writers.identityWriter,admit:writers.admit,authService,composeNativeIdentity});
     let active=0;
     const run=async(prepare,{ctx,api,settlement}={})=>{
       if(active>=4)deny();

@@ -29,12 +29,14 @@ import org.apache.shiro.SecurityUtils;
 public final class NativeSaiReadFilter implements Filter {
     private static final int MAX_BODY=16384;
     private static final Semaphore SLOTS=new Semaphore(2);
-    private String dataset,reservation;
-    private byte[] digest;
-    private long expires;
+    private final String dataset,reservation;
+    private final byte[] digest;
+    private final long expires;
     private static IOException refused(){return new IOException("Native SAI read refused");}
     private static String env(String key){return System.getenv(key);}
-    @Override public void init(FilterConfig config) throws ServletException {
+    // Shiro may instantiate an INI-defined filter without Servlet FilterConfig.
+    // Validate at construction rather than depending on an optional init call.
+    public NativeSaiReadFilter() {
         try{
             dataset=env("PAPER_NATIVE_SAI_READ_DATASET");
             reservation=env("PAPER_NATIVE_SAI_READ_RESERVATION");
@@ -45,8 +47,9 @@ public final class NativeSaiReadFilter implements Filter {
                 !reservation.matches("[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}") ||
                 !hex.matches("[a-f0-9]{64}") || expires<=now || expires>now+600)throw refused();
             digest=HexFormat.of().parseHex(hex);
-        }catch(Exception ex){throw new ServletException("Native SAI read configuration refused");}
+        }catch(Exception ex){throw new IllegalStateException("Native SAI read configuration refused");}
     }
+    @Override public void init(FilterConfig config){}
     private void live() throws IOException {
         if(System.currentTimeMillis()/1000>=expires)throw refused();
     }

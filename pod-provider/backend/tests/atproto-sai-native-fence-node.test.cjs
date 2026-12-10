@@ -5,6 +5,7 @@ const { readFileSync } = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const { test } = require('node:test');
+const { requireWithStubs } = require('./support/require-with-stubs.cjs');
 
 class MoleculerError extends Error {
   constructor(message, code, type, data) {
@@ -39,6 +40,17 @@ const native = load(path.join(backend, 'services/utils/atproto-sai-native-fence.
     getProviderAtprotoPgAuthority: (...args) => getPgAuthority(...args)
   }
 });
+
+// The AccessGrant and DataGrant services are ES modules (.mts), loaded with
+// stand-ins for their imports instead of in a vm sandbox.
+const grantStubs = {
+  '../utils/sai-scoped-lookup.mts': require('../services/utils/sai-scoped-lookup.mts'),
+  '../utils/atproto-sai-native-fence.js': native,
+  '@semapps/ldp': { ControlledContainerMixin: {}, arrayOf: undefined }
+};
+function loadGrantService(serviceName) {
+  return requireWithStubs(path.join(backend, 'services/sai/' + serviceName + '.mts'), grantStubs).default;
+}
 
 const origin = 'https://paper.example.org';
 const owner = origin + '/alice';
@@ -324,13 +336,8 @@ test('missing owner, malformed app config and unauthorized grant-kind fail witho
 
 test('actual AccessGrant and DataGrant hooks use persisted pre-delete identity', async () => {
   env(true);
-  const stubLdp = { ControlledContainerMixin: {} };
   for (const serviceName of ['access-grants', 'data-grants']) {
-    const s = load(path.join(backend, 'services/sai/' + serviceName + '.js'), {
-      '../utils/sai-scoped-lookup.mts': require('../services/utils/sai-scoped-lookup.mts'),
-    '../utils/atproto-sai-native-fence': native,
-      '@semapps/ldp': stubLdp
-    });
+    const s = loadGrantService(serviceName);
     const { ctx, calls } = setup();
     ctx.params.resourceUri = owner + '/data/' + serviceName + '/r1';
     ctx.params.resource = {
@@ -459,7 +466,7 @@ test('native SAI grant and authorization lookups require a unique owner, applica
     const ownerProperty = group ? 'grantedBy' : 'dataOwner';
     const need = origin + '/needs/read-profile';
     for (const kind of ['grants', 'authorizations']) {
-      const schema = load(path.join(backend, 'services/sai/' + prefix + '-' + kind + '.js'), {
+      const schema = kind === 'grants' ? loadGrantService(prefix + '-grants') : load(path.join(backend, 'services/sai/' + prefix + '-' + kind + '.js'), {
         '../utils/sai-scoped-lookup.mts': { findScopedRecord },
         '../utils/atproto-sai-native-fence': native,
         '../utils/collective-special-rights.mts': {},

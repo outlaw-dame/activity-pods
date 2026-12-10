@@ -2,7 +2,7 @@
  * Application SPARQL queries must only see what the application may read.
  *
  * The fixture Pod is a real Oxigraph store standing in for Fuseki. Like a Pod
- * dataset created by dataset-provisioning.js, it applies no access control of
+ * dataset created by dataset-provisioning.mts, it applies no access control of
  * its own: it holds the owner's private key, the WebACL graph, data the app was
  * granted and data it was not. Every triplestore.query the code under test
  * sends is answered from it, so the tests exercise the real CONSTRUCT/ASK the

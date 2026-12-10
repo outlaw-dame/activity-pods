@@ -4,7 +4,7 @@
 
 ## Verified code structure
 
-The canonical RDF association lives in the actual per-WebID LDP ControlledContainerMixin of 'pod-provider/backend/services/identitybindings.service.js'. Its resource URI is computed by the service from the canonical account WebID's 'getContainerUri' and the existing SHA-256-based 'atproto-<24 hex chars>' slug. The global 'settings' SPARQL index is a lookup projection, **not** the canonical identitybinding.
+The canonical RDF association lives in the actual per-WebID LDP ControlledContainerMixin of 'pod-provider/backend/services/identitybindings.service.mts'. Its resource URI is computed by the service from the canonical account WebID's 'getContainerUri' and the existing SHA-256-based 'atproto-<24 hex chars>' slug. The global 'settings' SPARQL index is a lookup projection, **not** the canonical identitybinding.
 
 The legacy 'upsert' action constructs a complete LDP resource and calls PUT/POST, while 'remove' can delete it; both were written before the new 'repoProjectionFence' predicate. Such operations can destroy a fenced root/revision/epoch. In this PR, both actions fail closed when an existing protected LDP binding advertises *any* 'repoProjectionFence' representation (plain, prefixed or expanded IRI), even a malformed value. This is a defensive compatibility guard, not the actual atomic writer.
 

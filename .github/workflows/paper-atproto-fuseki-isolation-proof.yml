@@ -25,7 +25,7 @@ on:
       - 'pod-provider/backend/config/config.js'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/**'
       - 'pod-provider/backend/services/core/triplestore.js'
-      - 'pod-provider/backend/services/core/dataset-provisioning.js'
+      - 'pod-provider/backend/services/core/dataset-provisioning.mts'
       - 'pod-provider/backend/services/provider-capabilities.service.js'
       - 'pod-provider/backend/services/unified-account-api.service.js'
       - 'pod-provider/backend/services/unified-account.service.js'
@@ -37,9 +37,9 @@ on:
       - 'pod-provider/backend/tests/auth-signup-durable-dataset-ticket.test.js'
       - 'pod-provider/backend/services/utils/atproto-dataset-admin-delegation.js'
       - 'pod-provider/backend/services/solid/storage.mts'
-      - 'pod-provider/backend/services/identitybindings.service.js'
-      - 'pod-provider/backend/services/sai/access-grants.js'
-      - 'pod-provider/backend/services/sai/data-grants.js'
+      - 'pod-provider/backend/services/identitybindings.service.mts'
+      - 'pod-provider/backend/services/sai/access-grants.mts'
+      - 'pod-provider/backend/services/sai/data-grants.mts'
   workflow_dispatch:
 
 concurrency:
@@ -128,7 +128,10 @@ jobs:
           node --check backend/candidates/atproto-signed-repo-proof/dataset-admin-claim-live.mjs
           node --check backend/candidates/atproto-signed-repo-proof/dataset-admin-ordinary-client-child.mjs
           node --check backend/services/utils/atproto-dataset-admin-delegation.js
-          node --check backend/services/core/dataset-provisioning.js
+          # node --check does not parse TypeScript, and dependencies are not
+          # installed yet: check the service's syntax with its types removed.
+          node -e "const m=require('node:module');const fs=require('fs');const f=process.argv[1];fs.writeFileSync('/tmp/chk.mjs',m.stripTypeScriptTypes(fs.readFileSync(f,'utf8')))" backend/services/core/dataset-provisioning.mts
+          node --check /tmp/chk.mjs
 
       - name: Prepare fresh temporary Fuseki security configuration
         run: |

@@ -17,18 +17,46 @@
  * @see https://codeberg.org/fediverse/fep/src/branch/main/fep/612d/fep-612d.md
  */
 
-const dns = require('dns').promises;
+import dnsModule from 'dns';
+
+const dns = dnsModule.promises;
 
 // Regex for a "bare" domain name: no scheme, no path, no @-sign.
 // Matches things like "example.com", "sub.example.co.uk", etc.
 const BARE_DOMAIN_RE = /^(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,}$/;
 
 /** Return true if the string looks like a bare domain name. */
-function isBaredomain(str) {
+export function isBaredomain(str: unknown): boolean {
   return typeof str === 'string' && BARE_DOMAIN_RE.test(str);
 }
 
-module.exports = {
+/** An ActivityPub object, as activitypub.actor.get or a direct fetch answers. */
+type ApObject = Record<string, unknown> & { id?: string; '@id'?: string; alsoKnownAs?: unknown };
+/** The parts of a Moleculer Context the actions use. */
+interface Fep612dContext {
+  params: { domain?: string; actorId?: string };
+  call: <T = unknown>(action: string, params: Record<string, unknown>) => Promise<T>;
+}
+/** The settings of the service. */
+interface Fep612dSettings {
+  txtPrefix: string;
+  dnsTimeoutMs: number;
+  addToAlsoKnownAs: boolean;
+}
+/** The parts of the service the actions and the methods use. */
+interface Fep612dServiceThis {
+  settings: Fep612dSettings;
+  logger: {
+    info: (message: string) => void;
+    warn: (message: string) => void;
+    debug: (message: string) => void;
+  };
+  broker: { call: <T = unknown>(action: string, params: Record<string, unknown>) => Promise<T> };
+  lookupTxtRecord: (domain: string) => Promise<string | null>;
+  fetchActivityPubObject: (uri: string) => Promise<unknown>;
+}
+
+export const Fep612dDnsResolverService = {
   name: 'fep-612d-dns-resolver',
 
   settings: {
@@ -50,14 +78,14 @@ module.exports = {
      * @param {string} domain - Bare domain name, e.g. "mymath.rocks"
      * @returns {string|null} The ActivityPub object URI from DNS, or null
      */
-    async lookupDnsTxtRecord(ctx) {
+    async lookupDnsTxtRecord(this: Fep612dServiceThis, ctx: Fep612dContext) {
       const { domain } = ctx.params;
 
       if (!isBaredomain(domain)) {
         throw new Error(`Invalid domain: "${domain}"`);
       }
 
-      return this.lookupTxtRecord(domain);
+      return this.lookupTxtRecord(domain as string);
     },
 
     /**
@@ -70,14 +98,14 @@ module.exports = {
      * @param {string} domain - Bare domain name, e.g. "mymath.rocks"
      * @returns {object} The ActivityPub object
      */
-    async resolveByDomain(ctx) {
+    async resolveByDomain(this: Fep612dServiceThis, ctx: Fep612dContext) {
       const { domain } = ctx.params;
 
       if (!isBaredomain(domain)) {
         throw new Error(`"${domain}" is not a valid bare domain name`);
       }
 
-      const objectUri = await this.lookupTxtRecord(domain);
+      const objectUri = await this.lookupTxtRecord(domain as string);
 
       if (!objectUri) {
         throw new Error(`No ${this.settings.txtPrefix}.${domain} TXT record found`);
@@ -97,10 +125,10 @@ module.exports = {
      *                           id of the resolved object is used
      * @returns {object} { object, alsoKnownAsUpdated }
      */
-    async resolveAndLink(ctx) {
+    async resolveAndLink(this: Fep612dServiceThis, ctx: Fep612dContext) {
       const { domain, actorId } = ctx.params;
 
-      const object = await ctx.call('fep-612d-dns-resolver.resolveByDomain', {
+      const object = await ctx.call<ApObject>('fep-612d-dns-resolver.resolveByDomain', {
         domain
       });
 
@@ -115,7 +143,7 @@ module.exports = {
           });
           alsoKnownAsUpdated = true;
         } catch (err) {
-          this.logger.warn(`[FEP-612d] Could not add domain "${domain}" to alsoKnownAs of ${targetId}: ${err.message}`);
+          this.logger.warn(`[FEP-612d] Could not add domain "${domain}" to alsoKnownAs of ${targetId}: ${(err as Error).message}`);
         }
       }
 
@@ -133,16 +161,16 @@ module.exports = {
      * @param {string} domain  - The bare domain name to record
      * @returns {{ success: boolean, alsoKnownAs: string[] }}
      */
-    async addDomainToAlsoKnownAs(ctx) {
+    async addDomainToAlsoKnownAs(this: Fep612dServiceThis, ctx: Fep612dContext) {
       const { actorId, domain } = ctx.params;
 
       if (!actorId || !domain) {
         throw new Error('actorId and domain are required');
       }
 
-      const actor = await ctx.call('activitypub.actor.get', { id: actorId });
+      const actor = await ctx.call<ApObject>('activitypub.actor.get', { id: actorId });
 
-      let alsoKnownAs = actor.alsoKnownAs || [];
+      let alsoKnownAs = (actor.alsoKnownAs || []) as unknown[];
       if (!Array.isArray(alsoKnownAs)) {
         alsoKnownAs = [alsoKnownAs];
       }
@@ -167,16 +195,16 @@ module.exports = {
      * @param {string} actorId - The actor's HTTP(S) URI
      * @param {string} domain  - The bare domain name to remove
      */
-    async removeDomainFromAlsoKnownAs(ctx) {
+    async removeDomainFromAlsoKnownAs(ctx: Fep612dContext) {
       const { actorId, domain } = ctx.params;
 
       if (!actorId || !domain) {
         throw new Error('actorId and domain are required');
       }
 
-      const actor = await ctx.call('activitypub.actor.get', { id: actorId });
+      const actor = await ctx.call<ApObject>('activitypub.actor.get', { id: actorId });
 
-      let alsoKnownAs = actor.alsoKnownAs || [];
+      let alsoKnownAs = (actor.alsoKnownAs || []) as unknown[];
       if (!Array.isArray(alsoKnownAs)) {
         alsoKnownAs = [alsoKnownAs];
       }
@@ -200,22 +228,26 @@ module.exports = {
      *
      * @private
      */
-    async lookupTxtRecord(domain) {
+    async lookupTxtRecord(this: Fep612dServiceThis, domain: string) {
       const fqdn = `${this.settings.txtPrefix}.${domain}`;
 
-      let records;
+      let records: string[][];
       try {
         // dns.resolveTxt returns string[][] – each record is an array of
         // chunks that should be concatenated per RFC 4408 §3.1.3.
         records = await Promise.race([
           dns.resolveTxt(fqdn),
-          new Promise((_, reject) =>
+          new Promise<never>((_, reject) =>
             setTimeout(() => reject(new Error(`DNS timeout for ${fqdn}`)), this.settings.dnsTimeoutMs)
           )
         ]);
       } catch (err) {
-        if (err.code === 'ENOTFOUND' || err.code === 'ENODATA' || err.code === 'ESERVFAIL') {
-          this.logger.debug(`[FEP-612d] No TXT record at ${fqdn}: ${err.code}`);
+        if (
+          (err as NodeJS.ErrnoException).code === 'ENOTFOUND' ||
+          (err as NodeJS.ErrnoException).code === 'ENODATA' ||
+          (err as NodeJS.ErrnoException).code === 'ESERVFAIL'
+        ) {
+          this.logger.debug(`[FEP-612d] No TXT record at ${fqdn}: ${(err as NodeJS.ErrnoException).code}`);
           return null;
         }
         throw err;
@@ -240,7 +272,7 @@ module.exports = {
      *
      * @private
      */
-    async fetchActivityPubObject(uri) {
+    async fetchActivityPubObject(this: Fep612dServiceThis, uri: string) {
       // Prefer the broker's actor service so that caching/signing is applied.
       try {
         return await this.broker.call('activitypub.actor.get', { id: uri });
@@ -248,7 +280,7 @@ module.exports = {
         // If the actor service doesn't know about this URI (e.g. it's a
         // non-Actor object), fall back to a plain HTTP fetch.
         this.logger.debug(
-          `Broker activitypub.actor.get failed for ${uri}, falling back to direct fetch: ${err.message}`
+          `Broker activitypub.actor.get failed for ${uri}, falling back to direct fetch: ${(err as Error).message}`
         );
       }
 
@@ -264,8 +296,12 @@ module.exports = {
 
       return response.json();
     }
-  }
+  },
+
+  // Export the bare-domain predicate so other services can reuse it (the schema
+  // has always carried it too).
+  isBaredomain
 };
 
-// Export the bare-domain predicate so other services can reuse it.
-module.exports.isBaredomain = isBaredomain;
+// Moleculer's service loader reads the default export.
+export default Fep612dDnsResolverService;

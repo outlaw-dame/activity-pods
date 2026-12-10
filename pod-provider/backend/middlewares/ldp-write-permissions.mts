@@ -3,7 +3,7 @@
  *
  * SemApps 1.3.6 checks reads in Node (WebAclMiddleware) but leaves the write checks of ldp.resource.put/patch/delete
  * to Fuseki's WebACL plugin, which only runs on "secure" datasets. Our Pods are plain TDB2 datasets
- * (services/core/dataset-provisioning.js), so nothing refused a write: anyone could PATCH any resource, and anyone who
+ * (services/core/dataset-provisioning.mts), so nothing refused a write: anyone could PATCH any resource, and anyone who
  * could read a resource could replace or delete it. SemApps fixed the same gap upstream by checking permissions in
  * Node (assemblee-virtuelle/semapps#1453, SemApps next); this is the equivalent on our 1.3.6 line, and it keeps
  * working after the move from Fuseki to Oxigraph, which has no permission layer at all.

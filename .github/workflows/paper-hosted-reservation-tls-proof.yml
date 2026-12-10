@@ -185,7 +185,7 @@ jobs:
             if [ "$attempt" -eq 3 ]; then exit 1; fi
             sleep $(( 2 ** attempt ))
           done
-          node -e "const s=require('sharp'); if(s.versions.sharp!==require('./package-lock.json').packages['node_modules/sharp'].version) throw Error('Sharp version drift'); console.log('Native Sharp ready',s.versions.sharp)"
+          node -e "const s=require('sharp'),v=require('sharp/package.json').version; if(v!==require('./package-lock.json').packages['node_modules/sharp'].version) throw Error('Sharp package version drift'); s({create:{width:1,height:1,channels:3,background:'white'}}).raw().toBuffer().then(b=>{if(b.length!==3||!b.every(x=>x===255))throw Error('Native Sharp output mismatch'); console.log('Native Sharp ready',v,'libvips',s.versions.vips)}).catch(e=>{console.error(e.message);process.exitCode=1})"
           npm run postinstall
           node -e "for(const [pkg,exportName] of [['@semapps/webid','WebIdService'],['@semapps/ldp','LdpResourceService'],['@semapps/ldp','LdpContainerService'],['@semapps/ldp','ControlledContainerMixin'],['@semapps/jsonld','JsonLdParserService'],['@semapps/triplestore','TripleStoreService']]) {if(!require(pkg)[exportName]?.actions) throw Error('Missing actual native schema '+exportName)}"
           git diff --exit-code -- package.json package-lock.json

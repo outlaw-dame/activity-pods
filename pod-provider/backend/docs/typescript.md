@@ -132,7 +132,7 @@ rules, without type information; the compiler is the type check.
    named export and also as its default export, which Moleculer's loader reads (see
    [Moleculer services](#moleculer-services)). Start with small services that few
    modules require and that tests cover; the large and central ones (`services/core/`,
-   `services/api.js`, ActivityPub delivery, OAuth) come later.
+   `services/api.mts`, ActivityPub delivery, OAuth) come later.
 
 Each step keeps the full backend test suite and the type check green.
 

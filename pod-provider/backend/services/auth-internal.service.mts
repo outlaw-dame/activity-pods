@@ -1,9 +1,27 @@
-const { Errors } = require('moleculer');
-const { internalTokenMatches } = require('../lib/internal-bearer-token.mts');
+import moleculer from 'moleculer';
+import { internalTokenMatches } from '../lib/internal-bearer-token.mts';
 
+const { Errors } = moleculer;
 const { MoleculerError } = Errors;
 
-module.exports = {
+/** The parts of a Moleculer Context the action, the route hook and the method use. */
+interface AuthInternalContext {
+  params: { canonicalAccountId: string; password: string };
+  meta: {
+    $headers?: Record<string, unknown> & { authorization?: unknown; Authorization?: unknown };
+    $statusCode?: number;
+  };
+  call: <T = unknown>(action: string, params: Record<string, unknown>) => Promise<T>;
+}
+/** The parts of the service started(), the action and the method use. */
+interface AuthInternalServiceThis {
+  settings: { auth: { bearerToken: string } };
+  broker: { call: (action: string, params: Record<string, unknown>) => Promise<unknown> };
+  logger: { info: (message: string) => void };
+  _auth: (ctx: AuthInternalContext) => void;
+}
+
+export const AuthInternalService = {
   name: 'auth-internal',
   dependencies: ['api', 'auth.account'],
 
@@ -13,7 +31,7 @@ module.exports = {
     }
   },
 
-  async started() {
+  async started(this: AuthInternalServiceThis) {
     await this.broker.call('api.addRoute', {
       route: {
         name: 'auth-internal',
@@ -21,7 +39,7 @@ module.exports = {
         authorization: false,
         authentication: false,
         bodyParsers: { json: { strict: false } },
-        onBeforeCall(ctx, route, req) {
+        onBeforeCall(ctx: AuthInternalContext, route: unknown, req: { headers: Record<string, unknown> }) {
           ctx.meta.$headers = req.headers;
         },
         aliases: {
@@ -44,11 +62,13 @@ module.exports = {
         canonicalAccountId: { type: 'string', min: 1 },
         password: { type: 'string', min: 1 }
       },
-      async handler(ctx) {
+      async handler(this: AuthInternalServiceThis, ctx: AuthInternalContext) {
         this._auth(ctx);
 
         const { canonicalAccountId, password } = ctx.params;
-        const account = await ctx.call('auth.account.findByWebId', { webId: canonicalAccountId });
+        const account = await ctx.call<{ username: string } | null | undefined>('auth.account.findByWebId', {
+          webId: canonicalAccountId
+        });
 
         if (!account) {
           ctx.meta.$statusCode = 404;
@@ -74,7 +94,7 @@ module.exports = {
   },
 
   methods: {
-    _auth(ctx) {
+    _auth(this: AuthInternalServiceThis, ctx: AuthInternalContext) {
       const auth = ctx.meta?.$headers?.authorization || ctx.meta?.$headers?.Authorization;
       if (!auth || !String(auth).startsWith('Bearer ')) {
         throw new MoleculerError('Missing bearer token', 401, 'AUTH_FAILED');
@@ -87,3 +107,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default AuthInternalService;

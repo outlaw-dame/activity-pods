@@ -13,7 +13,7 @@
 | File                       | Lines | Purpose                        | Status      |
 | -------------------------- | ----- | ------------------------------ | ----------- |
 | `fep-4adb-dereferencer.mts` | 406   | Core identifier resolution     | ✅ Complete |
-| `fep-4adb-processor.js`    | 360   | Object processing & validation | ✅ Complete |
+| `fep-4adb-processor.mts`    | 360   | Object processing & validation | ✅ Complete |
 | `fep-4adb-outbound.mts`    | 340   | Outbound activity support      | ✅ Complete |
 | `fep-4adb-webfinger.mts`   | 134   | Webfinger integration          | ✅ Complete |
 
@@ -301,7 +301,7 @@ supportAlternativeSignatures: false
 ```
 /pod-provider/backend/services/core/
 ├─ fep-4adb-dereferencer.mts
-├─ fep-4adb-processor.js
+├─ fep-4adb-processor.mts
 ├─ fep-4adb-outbound.mts
 └─ fep-4adb-webfinger.mts
 ```

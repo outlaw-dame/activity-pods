@@ -1,9 +1,46 @@
-const { findScopedRecord } = require('../utils/sai-scoped-lookup.mts');
-const { ControlledContainerMixin, arrayOf } = require('@semapps/ldp');
-const { MIME_TYPES } = require('@semapps/mime-types');
-const { beforeSaiMutation } = require('../utils/atproto-sai-native-fence');
+import { findScopedRecord } from '../utils/sai-scoped-lookup.mts';
+import type { ScopedLookupService } from '../utils/sai-scoped-lookup.mts';
+import { ControlledContainerMixin, arrayOf } from '@semapps/ldp';
+import { MIME_TYPES } from '@semapps/mime-types';
+import { beforeSaiMutation } from '../utils/atproto-sai-native-fence.mts';
+import type { SaiMutationContext } from '../utils/atproto-sai-native-fence.mts';
 
-module.exports = {
+/** A DataAuthorization, an AccessNeed or a DataGrant, as JSON-LD. */
+type LdResource = Record<string, unknown> & { id?: string };
+/** The parameters of the actions and of the ControlledContainerMixin actions the hooks wrap. */
+interface DataAuthorizationsParams {
+  accessNeedUri?: string;
+  podOwner?: string;
+  appUri?: string;
+  resource?: LdResource;
+  resourceUri?: string;
+}
+/** The parts of a Moleculer Context the actions and the hooks use. */
+interface DataAuthorizationsContext extends SaiMutationContext {
+  params: DataAuthorizationsParams;
+  meta: { isMigration?: boolean; webId?: unknown; impersonatedUser?: unknown };
+  call: <T = unknown>(action: string, params: Record<string, unknown>, opts?: { timeout: number }) => Promise<T>;
+}
+/** The result of the LDP delete action, as the after-hook reads it. */
+interface DeleteResult {
+  oldData: LdResource;
+}
+type LocalAction = <T = unknown>(params: Record<string, unknown>, opts?: { parentCtx: DataAuthorizationsContext }) =>
+  Promise<T>;
+/** The parts of the service the actions and the hooks use. */
+interface DataAuthorizationsServiceThis {
+  actions: ScopedLookupService['actions'] & {
+    getByAccessNeed: LocalAction;
+    getContainerUri: LocalAction;
+    list: LocalAction;
+    getForApp: LocalAction;
+    delete: LocalAction;
+    get: LocalAction;
+  };
+  logger: { info: (message: string) => void };
+}
+
+export const DataAuthorizationsService = {
   name: 'data-authorizations',
   mixins: [ControlledContainerMixin],
   settings: {
@@ -22,11 +59,11 @@ module.exports = {
     /**
      * Generate a DataAuthorization based on a AccessNeed, unless it already exists
      */
-    async generateFromAccessNeed(ctx) {
+    async generateFromAccessNeed(this: DataAuthorizationsServiceThis, ctx: DataAuthorizationsContext) {
       const { accessNeedUri, podOwner, appUri } = ctx.params;
 
       // Check if a data authorization already exist for this access need
-      const dataAuthorization = await this.actions.getByAccessNeed(
+      const dataAuthorization = await this.actions.getByAccessNeed<LdResource | undefined>(
         { accessNeedUri, podOwner, appUri },
         { parentCtx: ctx }
       );
@@ -35,7 +72,7 @@ module.exports = {
         this.logger.info(`Found data authorization ${dataAuthorization.id} linked with access need ${accessNeedUri}`);
         return dataAuthorization.id;
       } else {
-        const accessNeed = await ctx.call('ldp.remote.get', { resourceUri: accessNeedUri });
+        const accessNeed = await ctx.call<LdResource>('ldp.remote.get', { resourceUri: accessNeedUri });
 
         const dataRegistrationUri = await ctx.call('data-registrations.generateFromShapeTree', {
           shapeTreeUri: accessNeed['interop:registeredShapeTree'],
@@ -60,16 +97,16 @@ module.exports = {
       }
     },
     // Get the DataAuthorization linked with an AccessNeed
-    async getByAccessNeed(ctx) {
+    async getByAccessNeed(this: DataAuthorizationsServiceThis, ctx: DataAuthorizationsContext) {
       return findScopedRecord(this, ctx, 'dataOwner', 'satisfiesAccessNeed', ctx.params.accessNeedUri);
     },
     // Get all the DataAuthorizations granted to an application
-    async getForApp(ctx) {
+    async getForApp(this: DataAuthorizationsServiceThis, ctx: DataAuthorizationsContext) {
       const { appUri, podOwner } = ctx.params;
 
       const containerUri = await this.actions.getContainerUri({ webId: podOwner }, { parentCtx: ctx });
 
-      const filteredContainer = await this.actions.list(
+      const filteredContainer = await this.actions.list<LdResource>(
         {
           containerUri,
           filters: {
@@ -84,14 +121,14 @@ module.exports = {
       return arrayOf(filteredContainer['ldp:contains']);
     },
     // Delete DataAuthorizations which are not linked anymore to an AccessNeed (may happen on app upgrade)
-    async deleteOrphans(ctx) {
+    async deleteOrphans(this: DataAuthorizationsServiceThis, ctx: DataAuthorizationsContext) {
       const { appUri, podOwner } = ctx.params;
-      const dataAuthorizations = await this.actions.getForApp({ appUri, podOwner }, { parentCtx: ctx });
+      const dataAuthorizations = await this.actions.getForApp<LdResource[]>({ appUri, podOwner }, { parentCtx: ctx });
       for (const dataAuthorization of dataAuthorizations) {
         try {
           await ctx.call('ldp.remote.get', { resourceUri: dataAuthorization['interop:satisfiesAccessNeed'] });
         } catch (e) {
-          if (e.code === 404) {
+          if ((e as { code?: unknown }).code === 404) {
             this.logger.info(
               `Deleting data authorization ${dataAuthorization.id} as it is not linked anymore with an existing access need...`
             );
@@ -105,18 +142,19 @@ module.exports = {
   },
   hooks: {
     before: {
-      async post(ctx) {
+      async post(ctx: DataAuthorizationsContext) {
         await beforeSaiMutation(ctx, 'data-authorizations', ctx.params.resource, 'post');
         // For migration, we don't want to handle the following side-effects
         if (ctx.meta.isMigration === true) return;
 
-        const { resource } = ctx.params;
+        // The LDP post action requires its resource.
+        const { resource } = ctx.params as { resource: LdResource };
         const podOwner = resource['interop:dataOwner'];
         const appUri = resource['interop:grantee'];
         const shapeTreeUri = resource['interop:registeredShapeTree'];
         const accessMode = arrayOf(resource['interop:accessMode']);
 
-        const containerUri = await ctx.call('data-registrations.generateFromShapeTree', { shapeTreeUri, podOwner });
+        const containerUri = await ctx.call<string>('data-registrations.generateFromShapeTree', { shapeTreeUri, podOwner });
 
         // await this.broker.call('type-registrations.bindApp', {
         //   containerUri,
@@ -157,13 +195,13 @@ module.exports = {
           resource: {
             ...ctx.params.resource,
             type: 'interop:DataGrant',
-            'interop:scopeOfGrant': ctx.params.resource['interop:scopeOfAuthorization'],
+            'interop:scopeOfGrant': (ctx.params.resource as LdResource)['interop:scopeOfAuthorization'],
             'interop:scopeOfAuthorization': undefined
           },
           contentType: MIME_TYPES.JSON
         });
       },
-      async delete(ctx) {
+      async delete(this: DataAuthorizationsServiceThis, ctx: DataAuthorizationsContext) {
         if (process.env.APODS_ATPROTO_SAI_NATIVE_FENCE_ENABLED !== 'true') return;
         const resource = await this.actions.get(
           { resourceUri: ctx.params.resourceUri, webId: 'system' },
@@ -173,13 +211,16 @@ module.exports = {
       }
     },
     after: {
-      async delete(ctx, res) {
+      async delete(ctx: DataAuthorizationsContext, res: DeleteResult) {
         const podOwner = res.oldData['interop:dataOwner'];
         const appUri = res.oldData['interop:grantee'];
         const shapeTreeUri = res.oldData['interop:registeredShapeTree'];
         const accessMode = arrayOf(res.oldData['interop:accessMode']);
 
-        const containerUri = await ctx.call('data-registrations.getByShapeTree', { shapeTreeUri, podOwner });
+        const containerUri = await ctx.call<string | null | undefined>('data-registrations.getByShapeTree', {
+          shapeTreeUri,
+          podOwner
+        });
 
         // In case of a migration, no container will be found so skip this part
         if (containerUri) {
@@ -214,7 +255,7 @@ module.exports = {
         }
 
         // Delete DataGrant that match the same AccessNeed
-        const dataGrant = await ctx.call('data-grants.getByAccessNeed', {
+        const dataGrant = await ctx.call<LdResource | undefined>('data-grants.getByAccessNeed', {
           accessNeedUri: res.oldData['interop:satisfiesAccessNeed'],
           appUri,
           podOwner: res.oldData['interop:dataOwner']
@@ -231,3 +272,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default DataAuthorizationsService;

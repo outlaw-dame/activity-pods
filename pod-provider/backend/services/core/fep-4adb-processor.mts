@@ -12,9 +12,44 @@
  * via DNS _apobjid TXT records and treated the same as any other identifier.
  */
 
-const { isBaredomain } = require('./fep-612d-dns-resolver.mts');
+import { isBaredomain } from './fep-612d-dns-resolver.mts';
 
-module.exports = {
+/** An ActivityPub object, or a value of one of its properties. */
+type ApObject = Record<string, unknown> & { id?: unknown; url?: unknown; attachment?: unknown };
+/** An object or actor, as the resolver and the dereferencer answer. */
+interface ResolvedObject {
+  id?: string;
+  '@id'?: string;
+}
+/** A VerifiableIdentityStatement attachment (FEP-c390). */
+interface VerifiableStatement {
+  type?: unknown;
+  subject?: unknown;
+  alsoKnownAs?: unknown;
+  proof?: { type?: unknown };
+}
+/** The parts of a Moleculer Context the actions and the methods use. */
+interface Fep4adbProcessorContext {
+  params: {
+    object?: ApObject | null;
+    contextDomain?: string | null;
+    identifier?: unknown;
+    expectedActorId?: string;
+  };
+  call: <T = unknown>(action: string, params: Record<string, unknown>) => Promise<T>;
+}
+/** The parts of the service the actions and the methods use. */
+interface Fep4adbProcessorServiceThis {
+  settings: { identifierProperties: string[] };
+  logger: { warn: (message: string) => void; debug: (message: string) => void };
+  extractDomainFromObject: (object: ApObject, fallbackDomain: string | null | undefined) => string | null | undefined;
+  dereferencePropertyValue: (ctx: Fep4adbProcessorContext, value: unknown,
+    contextDomain: string | null | undefined) => Promise<unknown>;
+  resolveIdentifierString: (ctx: Fep4adbProcessorContext, identifier: string,
+    contextDomain: string | null | undefined) => Promise<unknown>;
+}
+
+export const Fep4adbProcessorService = {
   name: 'fep-4adb-processor',
   dependencies: ['fep-4adb-dereferencer', 'fep-612d-dns-resolver'],
 
@@ -42,7 +77,7 @@ module.exports = {
      * @param {string} contextDomain - The domain context for relative identifier resolution
      * @returns {object} The processed object with dereferenced identifiers
      */
-    async processObject(ctx) {
+    async processObject(this: Fep4adbProcessorServiceThis, ctx: Fep4adbProcessorContext) {
       const { object, contextDomain } = ctx.params;
 
       if (!object) {
@@ -50,7 +85,7 @@ module.exports = {
       }
 
       // Use structuredClone for efficient deep copying (Node 17+)
-      const processed =
+      const processed: ApObject =
         typeof structuredClone === 'function' ? structuredClone(object) : JSON.parse(JSON.stringify(object));
       const docDomain = this.extractDomainFromObject(processed, contextDomain);
 
@@ -76,7 +111,7 @@ module.exports = {
      * @param {string} contextDomain - The domain context
      * @returns {string} The resolved HTTP(S) URI (or the original if unresolvable)
      */
-    async resolveIdentifier(ctx) {
+    async resolveIdentifier(this: Fep4adbProcessorServiceThis, ctx: Fep4adbProcessorContext) {
       const { identifier, contextDomain } = ctx.params;
 
       if (!identifier) {
@@ -91,12 +126,12 @@ module.exports = {
       // FEP-612d: bare domain → DNS _apobjid lookup
       if (typeof identifier === 'string' && isBaredomain(identifier)) {
         try {
-          const object = await ctx.call('fep-612d-dns-resolver.resolveByDomain', {
+          const object = await ctx.call<ResolvedObject | null>('fep-612d-dns-resolver.resolveByDomain', {
             domain: identifier
           });
           return object?.id || object?.['@id'] || identifier;
         } catch (err) {
-          this.logger.warn(`[FEP-612d] Failed to resolve domain ${identifier}: ${err.message}`);
+          this.logger.warn(`[FEP-612d] Failed to resolve domain ${identifier}: ${(err as Error).message}`);
           return identifier;
         }
       }
@@ -107,13 +142,13 @@ module.exports = {
         (identifier.startsWith('acct:') || identifier.startsWith('did:') || identifier.startsWith('mailto:'))
       ) {
         try {
-          const actor = await ctx.call('fep-4adb-dereferencer.dereferenceIdentifier', {
+          const actor = await ctx.call<ResolvedObject | null>('fep-4adb-dereferencer.dereferenceIdentifier', {
             identifier,
             contextDomain
           });
           return actor?.id || actor?.['@id'] || identifier;
         } catch (err) {
-          this.logger.warn(`Failed to dereference identifier ${identifier}: ${err.message}`);
+          this.logger.warn(`Failed to dereference identifier ${identifier}: ${(err as Error).message}`);
           return identifier; // Return original if dereferencing fails
         }
       }
@@ -136,7 +171,7 @@ module.exports = {
      * @param {string} contextDomain - The domain context
      * @returns {boolean} True if the identifier resolves to the expected actor
      */
-    async validateIdentifierOwnership(ctx) {
+    async validateIdentifierOwnership(this: Fep4adbProcessorServiceThis, ctx: Fep4adbProcessorContext) {
       const { identifier, expectedActorId, contextDomain } = ctx.params;
 
       if (!identifier || !expectedActorId) {
@@ -151,27 +186,27 @@ module.exports = {
       // FEP-612d: validate bare domain by DNS resolution
       if (typeof identifier === 'string' && isBaredomain(identifier)) {
         try {
-          const object = await ctx.call('fep-612d-dns-resolver.resolveByDomain', {
+          const object = await ctx.call<ResolvedObject | null>('fep-612d-dns-resolver.resolveByDomain', {
             domain: identifier
           });
           const resolvedId = object?.id || object?.['@id'];
           if (!resolvedId) return false;
-          const normalize = u => (u.endsWith('/') ? u.slice(0, -1) : u);
+          const normalize = (u: string) => (u.endsWith('/') ? u.slice(0, -1) : u);
           return normalize(resolvedId) === normalize(expectedActorId);
         } catch (err) {
-          this.logger.warn(`[FEP-612d] Domain validation failed for ${identifier}: ${err.message}`);
+          this.logger.warn(`[FEP-612d] Domain validation failed for ${identifier}: ${(err as Error).message}`);
           return false;
         }
       }
 
       try {
-        return await ctx.call('fep-4adb-dereferencer.verifyIdentifier', {
+        return await ctx.call<boolean>('fep-4adb-dereferencer.verifyIdentifier', {
           identifier,
           actorId: expectedActorId,
           contextDomain
         });
       } catch (err) {
-        this.logger.warn(`Identifier validation failed: ${err.message}`);
+        this.logger.warn(`Identifier validation failed: ${(err as Error).message}`);
         return false;
       }
     },
@@ -182,7 +217,7 @@ module.exports = {
      * @param {object} object - The object to check
      * @returns {object} Verification information
      */
-    async getVerificationInfo(ctx) {
+    async getVerificationInfo(ctx: Fep4adbProcessorContext) {
       const { object } = ctx.params;
 
       if (!object) {
@@ -190,13 +225,13 @@ module.exports = {
       }
 
       // Look for VerifiableIdentityStatement in attachment or directly
-      let verifiableStatement = null;
+      let verifiableStatement: VerifiableStatement | null | undefined = null;
 
       if (object.attachment) {
         if (Array.isArray(object.attachment)) {
-          verifiableStatement = object.attachment.find(att => att.type === 'VerifiableIdentityStatement');
-        } else if (object.attachment.type === 'VerifiableIdentityStatement') {
-          verifiableStatement = object.attachment;
+          verifiableStatement = (object.attachment as VerifiableStatement[]).find(att => att.type === 'VerifiableIdentityStatement');
+        } else if ((object.attachment as VerifiableStatement).type === 'VerifiableIdentityStatement') {
+          verifiableStatement = object.attachment as VerifiableStatement;
         }
       }
 
@@ -222,7 +257,7 @@ module.exports = {
      *
      * @private
      */
-    extractDomainFromObject(object, fallbackDomain) {
+    extractDomainFromObject(object: ApObject, fallbackDomain: string | null | undefined) {
       // Try to get domain from id/url properties
       const id = object.id || object.url;
 
@@ -243,7 +278,8 @@ module.exports = {
      *
      * @private
      */
-    async dereferencePropertyValue(ctx, value, contextDomain) {
+    async dereferencePropertyValue(this: Fep4adbProcessorServiceThis, ctx: Fep4adbProcessorContext, value: unknown,
+      contextDomain: string | null | undefined): Promise<unknown> {
       // Handle string identifiers
       if (typeof value === 'string') {
         return await this.resolveIdentifierString(ctx, value, contextDomain);
@@ -256,8 +292,8 @@ module.exports = {
 
       // Handle objects with id property
       if (typeof value === 'object' && value !== null) {
-        if (value.id) {
-          value.id = await this.resolveIdentifierString(ctx, value.id, contextDomain);
+        if ((value as ApObject).id) {
+          (value as ApObject).id = await this.resolveIdentifierString(ctx, (value as ApObject).id as string, contextDomain);
         }
         return value;
       }
@@ -272,7 +308,8 @@ module.exports = {
      *
      * @private
      */
-    async resolveIdentifierString(ctx, identifier, contextDomain) {
+    async resolveIdentifierString(this: Fep4adbProcessorServiceThis, ctx: Fep4adbProcessorContext, identifier: string,
+      contextDomain: string | null | undefined) {
       // Only attempt resolution for non-HTTP identifiers that look like
       // alternative identifiers or bare domain names.
       const isAlternativeId =
@@ -289,9 +326,12 @@ module.exports = {
         });
         return resolved;
       } catch (err) {
-        this.logger.debug(`Could not resolve identifier ${identifier}: ${err.message}`);
+        this.logger.debug(`Could not resolve identifier ${identifier}: ${(err as Error).message}`);
         return identifier;
       }
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default Fep4adbProcessorService;

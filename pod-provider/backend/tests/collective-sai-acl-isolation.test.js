@@ -1,6 +1,6 @@
 'use strict';
 
-const service = require('../services/sai/access-authorizations');
+const { AccessAuthorizationsService: service } = require('../services/sai/access-authorizations.mts');
 
 function audit(operation, rights) {
   const calls = [];

@@ -87,7 +87,7 @@ export const requiredMode = (actionName: string, ctx: WriteContext): Mode => {
 // "bob" out of "bobby"'s Pod.
 export const isOwnPod = (webId: string, uri: string) => uri === webId || uri.startsWith(`${webId}/`);
 
-// Data authorizations recorded before container Append was provisioned (services/sai/data-authorizations.js) gave an
+// Data authorizations recorded before container Append was provisioned (services/sai/data-authorizations.mts) gave an
 // append-only application Append only on the contained resources (acl:default). For a POST to the container such a
 // grant still counts: if one of the application's data authorizations in this Pod has acl:Append and registers this very
 // container, the POST is allowed and the missing container right is added, so the next POST passes the WebACL check.

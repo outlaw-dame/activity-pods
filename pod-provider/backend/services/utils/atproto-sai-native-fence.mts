@@ -1,21 +1,58 @@
-'use strict';
+import { createRequire } from 'node:module';
+import moleculer from 'moleculer';
+import { getProviderAtprotoPgAuthority } from '../../utils/atproto-canonical-pg-authority.mts';
+import type { CanonicalAtprotoPgAuthority } from '../../utils/atproto-canonical-pg-authority.mts';
 
-const { MoleculerError } = require('moleculer').Errors;
-const { getProviderAtprotoPgAuthority } = require('../../utils/atproto-canonical-pg-authority.mts');
+const { MoleculerError } = moleculer.Errors;
+// The candidates' Pod account lookup and consent fence are still CommonJS.
+const require = createRequire(import.meta.url);
 const {
   buildCanonicalPodAccountLookup, parseCanonicalPodAccount
-} = require('../../candidates/atproto-signed-repo-proof/pod-account-lookup.cjs');
+} = require('../../candidates/atproto-signed-repo-proof/pod-account-lookup.cjs') as {
+  buildCanonicalPodAccountLookup: (accountId: string) => string;
+  parseCanonicalPodAccount: (rows: unknown, accountId: string) => { username: string };
+};
 const {
   safeIri, safeEpoch, consentSubject, readConsentQuery,
   beginRevocationQuery, parseConsentRows
-} = require('../../candidates/atproto-signed-repo-proof/pod-consent-fence.cjs');
+} = require('../../candidates/atproto-signed-repo-proof/pod-consent-fence.cjs') as {
+  safeIri: (raw: unknown, options?: { httpsOnly?: boolean }) => unknown;
+  safeEpoch: (raw: unknown) => unknown;
+  consentSubject: (accountId: string, appUri: string) => string;
+  readConsentQuery: (input: { subjectUri: string }) => string;
+  beginRevocationQuery: (input: { subjectUri: string; grantUri: string; revision: string }) => string;
+  parseConsentRows: (rows: unknown, input: { grantUri: string }) => ConsentState;
+};
+
+/** A consent record, as the canonical PostgreSQL authority or the Pod's RDF consent rows answer it. */
+interface ConsentState {
+  grantUri?: string;
+  state?: string;
+  status?: string;
+  revision: string;
+}
+/** A SAI grant or authorization resource, as JSON-LD. */
+type SaiResource = Record<string, unknown>;
+/** The parts of a Moleculer Context the fence uses. */
+export interface SaiMutationContext {
+  meta?: { webId?: unknown; impersonatedUser?: unknown } | null;
+  params?: { resourceUri?: unknown; containerUri?: unknown } | null;
+  call: (action: string, params: Record<string, unknown>, opts: { timeout: number }) => Promise<unknown>;
+}
+/** What the fence did. */
+export interface SaiMutationResult {
+  checked: boolean;
+  present?: boolean;
+  blocked?: boolean;
+  pending?: boolean;
+}
 
 const INTEROP = 'http://www.w3.org/ns/solid/interop#';
 const ALLOWED_KINDS = new Set([
   'access-authorizations', 'data-authorizations', 'access-grants', 'data-grants'
 ]);
 
-function deny(type, cause) {
+function deny(type: string, cause?: unknown): never {
   throw new MoleculerError(
     'The ATProto consent change could not be safely recorded',
     503, type,
@@ -23,26 +60,27 @@ function deny(type, cause) {
   );
 }
 
-function scalar(value) {
+function scalar(value: unknown): string | null {
   if (Array.isArray(value)) return value.length === 1 ? scalar(value[0]) : null;
   if (typeof value === 'string') return value;
-  if (value && typeof value === 'object') return scalar(value['@id'] ?? value['@value'] ?? value.value);
+  if (value && typeof value === 'object') return scalar((value as SaiResource)['@id'] ??
+    (value as SaiResource)['@value'] ?? (value as SaiResource).value);
   return null;
 }
 
-function claim(resource, property) {
+export function claim(resource: unknown, property: string): string | null {
   if (!resource || typeof resource !== 'object') return null;
   const aliases = ['interop:' + property, INTEROP + property];
   const present = aliases.filter(key => Object.prototype.hasOwnProperty.call(resource, key));
   if (present.length !== 1) return null;
-  return scalar(resource[present[0]]);
+  return scalar((resource as SaiResource)[present[0] as string]);
 }
 
 // The approved-app configuration is small and rarely changes. Avoid parsing
 // it and allocating a new Set for every SAI grant action. Hold only the most
 // recent value so configuration reloads cannot accumulate cache entries.
-let cachedApprovedApps = null;
-function approvedApps() {
+let cachedApprovedApps: { raw: string; apps: Set<string> } | null = null;
+function approvedApps(): Set<string> {
   const raw = process.env.APODS_ATPROTO_SAI_FENCED_APPS || '';
   if (cachedApprovedApps?.raw === raw) return cachedApprovedApps.apps;
   if (raw.length > 8192) deny('ATPROTO_SAI_FENCE_CONFIG_INVALID');
@@ -69,14 +107,14 @@ function approvedApps() {
 // existing path, including http development apps and app IDs with a fragment
 // or query. An unreadable or ambiguous grantee cannot be classified, so it
 // still fails closed.
-function granteeOf(kind, resource) {
+function granteeOf(kind: string, resource: unknown): string {
   if (!ALLOWED_KINDS.has(kind)) deny('ATPROTO_SAI_FENCE_KIND_INVALID');
   const app = claim(resource, 'grantee');
   if (!app) deny('ATPROTO_SAI_FENCE_IDENTITY_INVALID');
   return app;
 }
 
-function bindingIdentity(kind, resource) {
+export function bindingIdentity(kind: string, resource: unknown): { owner: string; app: string } {
   const app = granteeOf(kind, resource);
   const ownerKey = kind.startsWith('access-') ? 'grantedBy' : 'dataOwner';
   const owner = claim(resource, ownerKey);
@@ -100,7 +138,8 @@ function bindingIdentity(kind, resource) {
  * The feature is off by default. Every app that can use the managed-repo
  * shape must appear in APODS_ATPROTO_SAI_FENCED_APPS before enabling it.
  */
-async function beforeSaiMutation(ctx, kind, resource, operation) {
+export async function beforeSaiMutation(ctx: SaiMutationContext, kind: string, resource: unknown,
+  operation: string): Promise<SaiMutationResult> {
   if (process.env.APODS_ATPROTO_SAI_NATIVE_FENCE_ENABLED !== 'true') {
     return { checked: false };
   }
@@ -132,14 +171,14 @@ async function beforeSaiMutation(ctx, kind, resource, operation) {
   // through a chain of independent 5-second timeouts. The entire fence has
   // one monotonic 12-second budget; exhausting it denies the SAI change.
   const deadline = process.hrtime.bigint() + 12_000_000_000n;
-  const call = (name, params) => {
+  const call = (name: string, params: Record<string, unknown>) => {
     const remainingMs = Number((deadline - process.hrtime.bigint()) / 1_000_000n);
     if (remainingMs < 1) deny('ATPROTO_SAI_FENCE_TIMEOUT');
     return ctx.call(name, params, { timeout: Math.min(5000, remainingMs) });
   };
 
   try {
-    const nativeContainer = await call(kind + '.getContainerUri', { webId: owner });
+    const nativeContainer = await call(kind + '.getContainerUri', { webId: owner }) as string;
     safeIri(nativeContainer, { httpsOnly: true });
     const prefix = nativeContainer.endsWith('/') ? nativeContainer : nativeContainer + '/';
     const target = operation === 'post' ? nativeContainer : ctx.params?.resourceUri;
@@ -162,7 +201,7 @@ async function beforeSaiMutation(ctx, kind, resource, operation) {
       resourceUri: target,
       rights: operation === 'post' ? { append: true, write: true } : { write: true },
       webId: owner
-    });
+    }) as { append?: unknown; write?: unknown } | null | undefined;
     if (operation === 'post' ? rights?.append !== true && rights?.write !== true
         : rights?.write !== true) {
       throw new MoleculerError(
@@ -182,8 +221,8 @@ async function beforeSaiMutation(ctx, kind, resource, operation) {
       dataset, webId: 'system',
       query: readConsentQuery({ subjectUri })
     });
-    let pgAuthority = null;
-    let state;
+    let pgAuthority: Readonly<CanonicalAtprotoPgAuthority> | null = null;
+    let state: ConsentState | null;
     if (canonicalMode) {
       // Privileged SPARQL is NOT a permission authority. Fail closed on a
       // missing, revoked or inaccessible canonical PG identity or consent.
@@ -202,7 +241,7 @@ async function beforeSaiMutation(ctx, kind, resource, operation) {
       if (!Array.isArray(rows) || rows.length !== 1) {
         deny('ATPROTO_SAI_FENCE_AMBIGUOUS');
       }
-      const grantUri = scalar(rows[0]?.grant);
+      const grantUri = scalar((rows[0] as { grant?: unknown } | undefined)?.grant);
       if (!grantUri) deny('ATPROTO_SAI_FENCE_AMBIGUOUS');
       safeIri(grantUri, { httpsOnly: true });
       state = parseConsentRows(rows, { grantUri });
@@ -222,7 +261,7 @@ async function beforeSaiMutation(ctx, kind, resource, operation) {
 
     // Only the approved application's existing access grant is a valid
     // consent pointer. Do not trust the mutation's submitted grant URI.
-    const grantContainer = await call('access-grants.getContainerUri', { webId: owner });
+    const grantContainer = await call('access-grants.getContainerUri', { webId: owner }) as string;
     safeIri(grantContainer, { httpsOnly: true });
     if (!pending && (!grantUri.startsWith(grantContainer.endsWith('/') ? grantContainer : grantContainer + '/') ||
         !grantUri.startsWith(new URL(owner).origin + '/'))) {
@@ -235,12 +274,13 @@ async function beforeSaiMutation(ctx, kind, resource, operation) {
     if (BigInt(state.revision) === 9223372036854775807n) {
       deny('ATPROTO_SAI_FENCE_EPOCH_EXHAUSTED');
     }
-    let readback;
+    let readback: ConsentState | null;
     if (canonicalMode) {
       // PostgreSQL owns the irreversible monotonic revocation. Never
       // attempt a fallback SPARQL write on PG failure.
-      await pgAuthority.revoke({ owner, app, grantUri, expectedRevision: state.revision });
-      readback = await pgAuthority.getConsent({ owner, app });
+      // pgAuthority is set in canonical mode.
+      await pgAuthority!.revoke({ owner, app, grantUri, expectedRevision: state.revision });
+      readback = await pgAuthority!.getConsent({ owner, app });
     } else {
       await call('triplestore.update', {
         dataset, webId: 'system',
@@ -262,5 +302,3 @@ async function beforeSaiMutation(ctx, kind, resource, operation) {
     deny('ATPROTO_SAI_FENCE_UNAVAILABLE');
   }
 }
-
-module.exports = { beforeSaiMutation, bindingIdentity, claim };

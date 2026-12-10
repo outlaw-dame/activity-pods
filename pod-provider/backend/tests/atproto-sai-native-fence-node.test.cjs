@@ -1,9 +1,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
-const { readFileSync } = require('node:fs');
 const path = require('node:path');
-const vm = require('node:vm');
 const { test } = require('node:test');
 const { requireWithStubs } = require('./support/require-with-stubs.cjs');
 
@@ -17,22 +15,13 @@ class MoleculerError extends Error {
 }
 
 const backend = path.join(__dirname, '..');
-function load(file, deps) {
-  const module = { exports: {} };
-  const source = readFileSync(file, 'utf8');
-  vm.runInNewContext(source, {
-    module, exports: module.exports, process, Buffer, URL, BigInt, Set,
-    require(name) {
-      if (Object.hasOwn(deps, name)) return deps[name];
-      throw new Error('Unexpected dependency ' + name + ' in ' + file);
-    }
-  }, { filename: file, timeout: 3000 });
-  return module.exports;
-}
 const account = require('../candidates/atproto-signed-repo-proof/pod-account-lookup.cjs');
 const consent = require('../candidates/atproto-signed-repo-proof/pod-consent-fence.cjs');
 let getPgAuthority = async () => { throw Error('Canonical PostgreSQL unavailable'); };
-const native = load(path.join(backend, 'services/utils/atproto-sai-native-fence.js'), {
+// The native fence and the SAI services are ES modules (.mts), loaded with
+// stand-ins for their imports instead of in a vm sandbox; any other import
+// throws.
+const native = requireWithStubs(path.join(backend, 'services/utils/atproto-sai-native-fence.mts'), {
   moleculer: { Errors: { MoleculerError } },
   '../../candidates/atproto-signed-repo-proof/pod-account-lookup.cjs': account,
   '../../candidates/atproto-signed-repo-proof/pod-consent-fence.cjs': consent,
@@ -41,15 +30,26 @@ const native = load(path.join(backend, 'services/utils/atproto-sai-native-fence.
   }
 });
 
-// The AccessGrant and DataGrant services are ES modules (.mts), loaded with
-// stand-ins for their imports instead of in a vm sandbox.
 const grantStubs = {
   '../utils/sai-scoped-lookup.mts': require('../services/utils/sai-scoped-lookup.mts'),
-  '../utils/atproto-sai-native-fence.js': native,
+  '../utils/atproto-sai-native-fence.mts': native,
   '@semapps/ldp': { ControlledContainerMixin: {}, arrayOf: undefined }
 };
 function loadGrantService(serviceName) {
   return requireWithStubs(path.join(backend, 'services/sai/' + serviceName + '.mts'), grantStubs).default;
+}
+// Node keeps a module for the whole process, so each authorization service is
+// loaded once, with the same stand-ins for every test.
+const authorizationStubs = {
+  '../utils/sai-scoped-lookup.mts': require('../services/utils/sai-scoped-lookup.mts'),
+  '../utils/atproto-sai-native-fence.mts': native,
+  '../utils/collective-special-rights.mts': { isGroupRight: () => false },
+  '../../lib/app-block-permissions.mts': require('../lib/app-block-permissions.mts'),
+  '@semapps/ldp': { ControlledContainerMixin: {}, arrayOf: x => Array.isArray(x) ? x : x ? [x] : [] },
+  '@semapps/mime-types': { MIME_TYPES: { JSON: 'application/json' } }
+};
+function loadAuthorizationService(serviceName) {
+  return requireWithStubs(path.join(backend, 'services/sai/' + serviceName + '.mts'), authorizationStubs).default;
 }
 
 const origin = 'https://paper.example.org';
@@ -356,14 +356,7 @@ test('actual AccessGrant and DataGrant hooks use persisted pre-delete identity',
 
 test('native AccessAuthorization post honors the ATProto fence even when Group bridge is off', async () => {
   env(true);
-  const s = load(path.join(backend, 'services/sai/access-authorizations.js'), {
-    '../utils/sai-scoped-lookup.mts': require('../services/utils/sai-scoped-lookup.mts'),
-    '../utils/atproto-sai-native-fence': native,
-    '../utils/collective-special-rights.mts': { isGroupRight: () => false, onlyGroupRights: () => false },
-    '../../lib/app-block-permissions.mts': require('../lib/app-block-permissions.mts'),
-    '@semapps/ldp': { ControlledContainerMixin: {}, arrayOf: x => Array.isArray(x) ? x : x ? [x] : [] },
-    '@semapps/mime-types': { MIME_TYPES: { JSON: 'application/json' } }
-  });
+  const s = loadAuthorizationService('access-authorizations');
   const { ctx, calls } = setup();
   delete process.env.PROVIDER_COLLECTIVES_CONSENT_BRIDGE_ENABLED;
   await s.hooks.before.post(ctx);
@@ -459,21 +452,14 @@ test('duplicate, unbounded and noncanonical app allowlists fail before any broke
 });
 
 test('native SAI grant and authorization lookups require a unique owner, application and need', async () => {
-  const { findScopedRecord } = require('../services/utils/sai-scoped-lookup.mts');
   for (const prefix of ['access', 'data']) {
     const group = prefix === 'access';
     const needProperty = group ? 'hasAccessNeedGroup' : 'satisfiesAccessNeed';
     const ownerProperty = group ? 'grantedBy' : 'dataOwner';
     const need = origin + '/needs/read-profile';
     for (const kind of ['grants', 'authorizations']) {
-      const schema = kind === 'grants' ? loadGrantService(prefix + '-grants') : load(path.join(backend, 'services/sai/' + prefix + '-' + kind + '.js'), {
-        '../utils/sai-scoped-lookup.mts': { findScopedRecord },
-        '../utils/atproto-sai-native-fence': native,
-        '../utils/collective-special-rights.mts': {},
-        '../../lib/app-block-permissions.mts': require('../lib/app-block-permissions.mts'),
-        '@semapps/mime-types': { MIME_TYPES: {} },
-        '@semapps/ldp': { ControlledContainerMixin: {} }
-      });
+      const schema = kind === 'grants' ? loadGrantService(prefix + '-grants')
+        : loadAuthorizationService(prefix + '-' + kind);
       const ctx = { params: { podOwner: owner, appUri: app, [group ? 'accessNeedGroupUri' : 'accessNeedUri']: need } };
       const base = { ['interop:' + needProperty]: need, ['interop:' + ownerProperty]: owner };
       const rows = ['https://other.example/app', app].map((grantee, i) => ({

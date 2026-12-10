@@ -1,0 +1,119 @@
+/** Provider-local SAI 2.3 admission policy. No network or mutation here.
+ * These checks run on trusted, freshly read native grant evidence and an
+ * independently authenticated principal. A caller-supplied RDF type is
+ * never proof that an agent is an application. No routes are enabled here.
+ */
+const MODES = new Set(['acl:Read','acl:Append','acl:Write','acl:Control']);
+type AccessMode = 'acl:Read' | 'acl:Append' | 'acl:Write' | 'acl:Control';
+type GrantScope = 'interop:All' | 'interop:SelectedFromRegistry';
+type AgentType = 'interop:Application' | 'interop:SocialAgent';
+type JsonRecord = Record<string, unknown>;
+function deny(): never {
+  throw Object.assign(new Error('SAI authorization scope refused'), { code: 'SAI_SCOPE_REFUSED', statusCode: 403 });
+}
+function exact(value: unknown, keys: string[]): JsonRecord {
+  if (!value || typeof value !== 'object' || Object.getPrototypeOf(value) !== Object.prototype ||
+      Object.keys(value).sort().join(',') !== [...keys].sort().join(',')) deny();
+  return value as JsonRecord;
+}
+function iri(value: unknown, fragment = false): string {
+  if (typeof value !== 'string' || value.length > 2048 || /[\s<>"{}|^`\\]/u.test(value)) deny();
+  let u: URL;
+  try { u = new URL(value); } catch { deny(); }
+  if (u.protocol !== 'https:' || u.href !== value || u.username || u.password ||
+      u.search || (!fragment && u.hash) || /%(?:2f|5c|25|2e)/iu.test(u.pathname)) deny();
+  return value;
+}
+function ownerResource(owner: string, resource: unknown): string {
+  const uri = iri(resource);
+  if (!uri.startsWith(owner + '/')) deny();
+  return uri;
+}
+function array<T>(value: unknown, max: number, parse: (entry: unknown) => T): readonly T[] {
+  if (!Array.isArray(value) || value.length > max) deny();
+  const items: T[] = [];
+  for (let i=0;i<value.length;i++) {
+    if (!Object.hasOwn(value,i)) deny();
+    items.push(parse(value[i]));
+  }
+  if (new Set(items).size !== items.length) deny();
+  return Object.freeze(items);
+}
+function modes(value: unknown): readonly AccessMode[] {
+  return array(value,4,v=>{ if (typeof v !== 'string' || !MODES.has(v)) deny(); return v as AccessMode; });
+}
+export function normalizeResourceAuthorizationBatch(owner: unknown, resource: unknown, input: unknown) {
+  const principal = iri(owner);
+  const resourceUri = ownerResource(principal,resource);
+  const entries = array(input,64,entry=>{
+    const row = exact(entry,['grantee','accessModes']);
+    const grantee = iri(row.grantee);
+    if (grantee === principal) deny();
+    return Object.freeze({grantee, accessModes:modes(row.accessModes)});
+  });
+  if (new Set(entries.map(r=>r.grantee)).size !== entries.length) deny();
+  // Validate the entire batch before the first mutation. Empty modes are
+  // an explicit removal; omission is not an implicit revocation.
+  return Object.freeze({owner:principal,resourceUri,authorizations:entries});
+}
+interface ParentEvidence {
+  id: string; dataOwner: string; grantedBy: string; grantee: string;
+  dataRegistration: string; shapeTree: string; scope: GrantScope;
+  instances: readonly string[]; accessModes: readonly AccessMode[];
+  delegationAllowed: boolean; delegationLimit: number;
+}
+interface DelegationContext {
+  authenticatedWebId: string;
+  verifiedGranteeType: AgentType;
+  parentCurrent: boolean;
+  // For application delegation, verified native registration and exact
+  // approved application permissions must already be independently read.
+  applicationConsentCurrent?: boolean;
+  applicationAccessModes?: readonly AccessMode[];
+}
+export function authorizeDelegatedGrant(parentEvidence: unknown, request: unknown, context: DelegationContext) {
+  const parent = exact(parentEvidence,['id','dataOwner','grantedBy','grantee','dataRegistration','shapeTree','scope',
+    'instances','accessModes','delegationAllowed','delegationLimit']);
+  const dataOwner=iri(parent.dataOwner), parentId=ownerResource(dataOwner,parent.id);
+  // This first implementation supports an original owner-issued parent
+  // only. Multi-hop grants need an independently verified complete chain.
+  if (parent.grantedBy !== dataOwner || context.parentCurrent !== true) deny();
+  const grantor=iri(context.authenticatedWebId);
+  if (parent.grantee !== grantor || grantor === dataOwner) deny();
+  const registration=ownerResource(dataOwner,parent.dataRegistration),shapeTree=iri(parent.shapeTree,true);
+  const scope=parent.scope;
+  if (scope !== 'interop:All' && scope !== 'interop:SelectedFromRegistry') deny();
+  const parentModes=modes(parent.accessModes), parentInstances=array(parent.instances,128,v=>ownerResource(dataOwner,v));
+  if (!parentModes.length || (scope === 'interop:All' ? parentInstances.length !== 0 : parentInstances.length === 0)) deny();
+  if (typeof parent.delegationAllowed !== 'boolean' || !Number.isSafeInteger(parent.delegationLimit) ||
+      (parent.delegationLimit as number)<0 || (parent.delegationLimit as number)>32) deny();
+  const row=exact(request,['parentGrant','dataOwner','grantedBy','grantee','granteeType','dataRegistration','shapeTree',
+    'scope','instances','accessModes']);
+  const grantee=iri(row.grantee);
+  if (grantee === dataOwner || grantee === grantor || row.parentGrant !== parentId ||
+      row.dataOwner !== dataOwner || row.grantedBy !== grantor || row.dataRegistration !== registration ||
+      row.shapeTree !== shapeTree || row.granteeType !== context.verifiedGranteeType) deny();
+  const requestedModes=modes(row.accessModes), requestedInstances=array(row.instances,128,v=>ownerResource(dataOwner,v));
+  if (!requestedModes.length || requestedModes.some(v=>!parentModes.includes(v))) deny();
+  // Only exact scope or a strict All -> Selected reduction is admitted.
+  if (row.scope !== 'interop:All' && row.scope !== 'interop:SelectedFromRegistry') deny();
+  if (row.scope === 'interop:All' && (scope !== 'interop:All' || requestedInstances.length)) deny();
+  if (row.scope === 'interop:SelectedFromRegistry' && (!requestedInstances.length ||
+      (scope === 'interop:SelectedFromRegistry' && requestedInstances.some(v=>!parentInstances.includes(v))))) deny();
+  if (context.verifiedGranteeType === 'interop:Application') {
+    if (context.applicationConsentCurrent !== true || !context.applicationAccessModes ||
+        requestedModes.some(v=>!context.applicationAccessModes!.includes(v))) deny();
+    // No downstream re-delegation from application exception.
+    return Object.freeze({parentGrant:parentId,dataOwner,grantedBy:grantor,grantee,granteeType:context.verifiedGranteeType,
+      dataRegistration:registration,shapeTree,scope:row.scope,instances:requestedInstances,accessModes:requestedModes,
+      delegationAllowed:false,delegationLimit:0});
+  }
+  // Fix upstream's !granteeType === 'interop:Application' precedence bug:
+  // social delegation requires an explicit positive remaining depth.
+  if (context.verifiedGranteeType !== 'interop:SocialAgent' || parent.delegationAllowed !== true ||
+      (parent.delegationLimit as number)<1) deny();
+  const remaining=(parent.delegationLimit as number)-1;
+  return Object.freeze({parentGrant:parentId,dataOwner,grantedBy:grantor,grantee,granteeType:context.verifiedGranteeType,
+    dataRegistration:registration,shapeTree,scope:row.scope,instances:requestedInstances,accessModes:requestedModes,
+    delegationAllowed:remaining>0,delegationLimit:remaining});
+}

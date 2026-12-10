@@ -4,7 +4,7 @@
 // malformed attacker-controlled cookie input.
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
-const schema = require('../services/oauth/oauth-api.service');
+const { OauthApiService: schema } = require('../services/oauth/oauth-api.service.mts');
 
 const service = {
   settings: { ...schema.settings,

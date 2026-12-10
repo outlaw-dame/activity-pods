@@ -1,9 +1,36 @@
-const Redis = require('ioredis');
-const { MoleculerError } = require('moleculer').Errors;
-const { randomToken, nowEpochSec, parseIntWithBounds } = require('../../utils/oauth-security.mts');
-const pgEpoch = require('../../utils/oauth-pg-epoch-policy.mts');
+import Redis from 'ioredis';
+import moleculer from 'moleculer';
+import { randomToken, nowEpochSec, parseIntWithBounds } from '../../utils/oauth-security.mts';
+import * as pgEpoch from '../../utils/oauth-pg-epoch-policy.mts';
 
-module.exports = {
+/** The parameters of the actions. */
+interface CodeStoreParams {
+  clientId: string;
+  redirectUri: string;
+  canonicalAccountId: string;
+  did: string;
+  scope: string;
+  consentGrantId: string;
+  dpopJkt: string;
+  codeChallenge: string;
+  codeChallengeMethod: string;
+  state?: string;
+  code: string;
+}
+/** The parts of a Moleculer Context the actions use. */
+interface CodeStoreContext {
+  params: CodeStoreParams;
+  call: (action: string, params: object) => Promise<unknown>;
+}
+/** The parts of the service the actions and the lifecycle handlers use. */
+interface CodeStoreServiceThis {
+  settings: { redisUrl: string; keyPrefix: string; usedPrefix: string; codeTtlSec: number };
+  redis: Redis;
+}
+
+const { MoleculerError } = moleculer.Errors;
+
+export const OauthCodeStoreService = {
   name: 'oauth-code-store',
 
   settings: {
@@ -13,7 +40,7 @@ module.exports = {
     codeTtlSec: parseIntWithBounds(process.env.OAUTH_CODE_TTL_SECONDS, 90, 30, 300, 'OAUTH_CODE_TTL_SECONDS')
   },
 
-  created() {
+  created(this: CodeStoreServiceThis) {
     this.redis = new Redis(this.settings.redisUrl, {
       lazyConnect: true, enableOfflineQueue: false,
       autoResendUnfulfilledCommands: false,
@@ -21,13 +48,13 @@ module.exports = {
     });
   },
 
-  async started() {
+  async started(this: CodeStoreServiceThis) {
     await this.redis.connect();
     if (await this.redis.ping() !== 'PONG') {
       throw new Error('OAuth Redis authority unavailable');
     }
   },
-  async stopped() {
+  async stopped(this: CodeStoreServiceThis) {
     if (!this.redis) return;
     if (this.redis.status !== 'ready') { this.redis.disconnect(); return; }
     await this.redis.quit().catch(() => this.redis.disconnect());
@@ -47,7 +74,7 @@ module.exports = {
         codeChallengeMethod: { type: 'string', min: 1 },
         state: { type: 'string', optional: true }
       },
-      async handler(ctx) {
+      async handler(this: CodeStoreServiceThis, ctx: CodeStoreContext) {
         // The actual coordinator must first have admitted the owner-approved
         // PG generation. A pre-fence code cannot be promoted on redemption.
         const oauthPgRevision=await pgEpoch.current(ctx,ctx.params);
@@ -79,7 +106,7 @@ module.exports = {
       params: {
         code: { type: 'string', min: 1 }
       },
-      async handler(ctx) {
+      async handler(this: CodeStoreServiceThis, ctx: CodeStoreContext) {
         const code = String(ctx.params.code).trim();
         const codeKey = `${this.settings.keyPrefix}:${code}`;
         const usedKey = `${this.settings.usedPrefix}:${code}`;
@@ -97,7 +124,7 @@ module.exports = {
         }
         const marker=await this.redis.set(usedKey,'1','EX',this.settings.codeTtlSec);
         if(marker!=='OK')throw new MoleculerError('Code consumption confirmation unavailable',503,'OAUTH_CODE_UNAVAILABLE');
-        let record;
+        let record: { consentGrantId?: string } | null;
         try{record=JSON.parse(payload);}catch{
           throw new MoleculerError('Invalid authorization code',400,'INVALID_AUTHORIZATION_CODE');
         }
@@ -109,3 +136,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default OauthCodeStoreService;

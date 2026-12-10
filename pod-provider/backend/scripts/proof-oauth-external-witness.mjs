@@ -17,7 +17,7 @@ import {createDisposableWormEpochAttestor} from
 import {createS3ComplianceReceiptArchive} from
  '../candidates/oauth-s3-compliance-archive.mjs';
 const require=createRequire(import.meta.url);
-const oauthToken=require('../services/oauth/oauth-token.service.js');
+const { OauthTokenService: oauthToken }=require('../services/oauth/oauth-token.service.mts');
 const {createDisposableOauthWitnessReader}=require('../candidates/oauth-external-witness-reader.js');
 const mainDsn='postgres://paper_probe:probe_local_only@127.0.0.1:5549/atproto_signed_repo_proof_test';
 const witnessDsn='postgres://witness_probe:fixture_witness_only@127.0.0.1:5550/oauth_witness_disposable';

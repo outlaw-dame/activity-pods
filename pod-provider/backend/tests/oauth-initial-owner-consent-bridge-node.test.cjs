@@ -392,8 +392,8 @@ if(process.env.PAPER_OWNER_OAUTH_REDIS_DISPOSABLE==='confirmed') {
     process.env.SEMAPPS_AUTH_RESERVED_USER_NAMES='admin,root';
     const Redis=require('ioredis');
     const {SignJWT,generateKeyPair,exportJWK}=require('jose');
-    const oauthToken=require('../services/oauth/oauth-token.service.js');
-    const oauthConsent=require('../services/oauth/oauth-consent.service.js');
+    const { OauthTokenService: oauthToken }=require('../services/oauth/oauth-token.service.mts');
+    const { OauthConsentService: oauthConsent }=require('../services/oauth/oauth-consent.service.mts');
     const redis=new Redis('redis://127.0.0.1:6398',{
       lazyConnect:true,enableOfflineQueue:false,
       autoResendUnfulfilledCommands:false,maxRetriesPerRequest:1,

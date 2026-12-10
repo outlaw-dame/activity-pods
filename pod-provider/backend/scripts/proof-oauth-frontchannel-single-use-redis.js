@@ -5,9 +5,9 @@
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const Redis = require('ioredis');
-const par = require('../services/oauth/oauth-par.service');
-const challenge = require('../services/oauth/oauth-consent-challenge.service');
-const dpop = require('../services/oauth/oauth-dpop-nonce.service');
+const { OauthParService: par } = require('../services/oauth/oauth-par.service.mts');
+const { OauthConsentChallengeService: challenge } = require('../services/oauth/oauth-consent-challenge.service.mts');
+const { OauthDpopNonceService: dpop } = require('../services/oauth/oauth-dpop-nonce.service.mts');
 
 const url = 'redis://127.0.0.1:6398';
 if (process.env.NODE_ENV !== 'test' ||

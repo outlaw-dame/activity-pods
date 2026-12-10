@@ -103,6 +103,29 @@ export async function proveHostedProtectedRdf({directory,operator,savedEnv,scope
     assert.equal(reader.projectGenesis,undefined);
     const p={...scope};
     await assert.rejects(reader.verifyGenesis(p));
+    // Withdraw admission at the post-handshake check. No initializer may
+    // have reached the store, even though DNS and initial admission passed.
+    let dispatchChecks=0;
+    const revokedWriter=openHostedProtectedRdf({role:'projector',env:roleEnv.projector,
+      assertScopeCurrent:async input=>++dispatchChecks<3&&await authority.projectorCurrent(input)===true});
+    resources.push(revokedWriter);
+    await assert.rejects(revokedWriter.projectGenesis(p));
+    assert.equal(dispatchChecks,3);
+    const absent=await new Promise((resolve,reject)=>{
+      const body='ASK { <urn:paper:bootstrap:'+p.did+'> ?p ?o }';
+      const request=https.request({host:ip,port,servername:domain,ca,rejectUnauthorized:true,agent:false,
+        path:'/protected-proof/query',method:'POST',headers:{authorization:basic('hosted-attestor',attestor),
+          'content-type':'application/sparql-query',accept:'application/sparql-results+json',
+          'content-length':Buffer.byteLength(body)}},res=>{
+        let data='';res.setEncoding('utf8');res.on('data',chunk=>{
+          data+=chunk;if(data.length>16384)res.destroy(Error('Oversized proof response'));
+        });res.once('error',reject);res.once('end',()=>{
+          try{assert.equal(res.statusCode,200);assert.equal(res.complete,true);resolve(JSON.parse(data).boolean);}
+          catch(error){reject(error);}
+        });
+      });request.once('error',reject);request.setTimeout(3000,()=>request.destroy(Error('Proof request timeout')));request.end(body);
+    });
+    assert.equal(absent,false);
     const openForWorker=role=>options=>{
       assert.equal(options.role,role);
       return openHostedProtectedRdf({...options,env:roleEnv[role]});
@@ -141,7 +164,7 @@ export async function proveHostedProtectedRdf({directory,operator,savedEnv,scope
     docker('run','--rm','--network','none','--mount','type=volume,src='+volume+',dst=/fuseki,volume-nocopy',
       '--entrypoint','/bin/sh','paper-fuseki-hosted:ci','-ec','printf "# altered\\n" >> /fuseki/config.ttl');
     start();assert.equal(docker('wait',name),'64');remove();
-    console.log('HOSTED_PROTECTED_RDF_RUNTIME realJena=true pinnedTls=true actualSignedGenesis=true separateReaderWriter=true ordinaryAndAdminDenied=true staleFenceDenied=true persistentRestart=true authorizationWithdrawalDenied=true generationMismatchDenied=true restrictedLeaseAndAck=true syntheticNativeSaiAndDid=true productionReleased=false');
+    console.log('HOSTED_PROTECTED_RDF_RUNTIME realJena=true pinnedTls=true actualSignedGenesis=true separateReaderWriter=true ordinaryAndAdminDenied=true staleFenceDenied=true persistentRestart=true authorizationWithdrawalDenied=true preDispatchWithdrawalNoWrite=true generationMismatchDenied=true restrictedLeaseAndAck=true syntheticNativeSaiAndDid=true productionReleased=false');
     return {receipt,leaseEpoch:p.leaseEpoch};
   }finally{
     for(const resource of resources)await resource.close();

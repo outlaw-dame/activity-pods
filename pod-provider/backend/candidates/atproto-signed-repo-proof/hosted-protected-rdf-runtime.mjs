@@ -58,7 +58,9 @@ export function openHostedProtectedRdf({role,assertScopeCurrent,env=process.env}
           if(!write&&!/^application\/sparql-results\+json(?:;|$)/iu.test(res.headers['content-type']||''))deny();
           let size=0;const chunks=[];
           for await(const chunk of res){size+=chunk.length;if(size>MAX)deny();chunks.push(chunk);}
+          if(!res.complete)deny();
           await current(p);
+          if(settled)deny();
           if(write){finish(null,true);return;}
           const data=JSON.parse(Buffer.concat(chunks,size).toString('utf8'));
           if(!Array.isArray(data?.results?.bindings))deny();
@@ -67,7 +69,16 @@ export function openHostedProtectedRdf({role,assertScopeCurrent,env=process.env}
       });
       timer=setTimeout(()=>{req.destroy();finish(refused());},6000);
       req.once('error',error=>finish(error));
-      req.end(body);
+      // As in the native Pod transport, withhold credentials and request
+      // bytes until the pinned peer and current SQL scope are verified.
+      req.once('socket',socket=>socket.once('secureConnect',async()=>{
+        try{
+          if(!socket.authorized)deny();transport.assertPeer(socket.getPeerCertificate());
+          await current(p);
+          if(settled||req.destroyed||socket.destroyed)deny();
+          req.end(body);
+        }catch{req.destroy();finish(refused());}
+      }));
     });
   }
   const run=async(input,work)=>{

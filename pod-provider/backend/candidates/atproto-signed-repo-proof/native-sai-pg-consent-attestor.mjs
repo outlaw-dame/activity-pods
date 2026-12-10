@@ -224,6 +224,7 @@ function verifyEvidence(bindings,s){
     .update(exact?'paper:protected-native-sai:readback:v3\0':'paper:protected-native-sai:readback:v1\0')
     .update(canonical).digest();
   return Object.freeze({owner:s.owner,app:s.app,registration,grant,
+    ...(exact?{authorization:[...authorizations][0],authorizationRegistry:[...authorizationRegistries][0]}:{}),
     rights:Object.freeze([...rights].sort()),digest});
 }
 export function createDisposableNativeSaiReader({

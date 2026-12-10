@@ -9,7 +9,6 @@ const assert = require('node:assert/strict');
 const { normalizeHostedManifest } = require('../candidates/hosted-sai-manifest');
 const RIGHTS = Object.freeze(['apods:CreateGroup', 'apods:ManageMembers', 'apods:ReadGroups']);
 const APODS = 'http://activitypods.org/ns/core#';
-const I = 'http://www.w3.org/ns/solid/interop#';
 const ACL = 'http://www.w3.org/ns/auth/acl#';
 async function prepareHostedSaiProof({ appUri, returnUri, owner, query }) {
   assert.equal(process.env.NODE_ENV, 'test');
@@ -60,27 +59,9 @@ async function prepareHostedSaiProof({ appUri, returnUri, owner, query }) {
     const nativeQuery = queryNativeSaiEvidence(scope);
     const evidence = verifyNativeSaiEvidence(await query(dataset, nativeQuery), scope);
     assert.deepEqual(evidence.rights, expected);
-    const rows = await query(dataset, 'PREFIX i: <' + I + '> PREFIX apods: <' + APODS + '> ' +
-      'SELECT ?authorization ?registry ?right ?need ?data WHERE { ' +
-      '?authorization a i:AccessAuthorization ; i:grantedBy <' + owner + '> ; i:grantee <' + appUri + '> . ' +
-      'OPTIONAL { <' + owner + '> i:hasRegistrySet/i:hasAuthorizationRegistry ?registry . ' +
-      '?registry i:hasAccessAuthorization ?authorization . } ' +
-      'OPTIONAL { ?authorization apods:hasSpecialRights ?right . } ' +
-      'OPTIONAL { ?authorization i:hasAccessNeedGroup ?need . } ' +
-      'OPTIONAL { ?authorization i:hasDataAuthorization ?data . } } LIMIT 65');
-    assert.equal(rows.length, expected.length, 'Unexpected native access authorization rows');
-    assert.equal(new Set(rows.map(r => r.authorization.value)).size, 1);
-    assert.equal(new Set(rows.map(r => r.registry?.value)).size, 1);
-    for (const row of rows) {
-      assert.equal(row.authorization.type, 'uri');
-      assert(row.authorization.value.startsWith(owner + '/'));
-      assert.equal(row.registry?.type, 'uri');
-      assert(row.registry.value.startsWith(owner + '/'));
-      assert.equal(row.right?.type, 'uri');
-      assert.equal(row.need?.value, scope.needGroup);
-      assert.equal(row.data, undefined, 'Group-only authorization unexpectedly links data authorization');
-    }
-    assert.deepEqual(rows.map(r => r.right.value).sort(), expected);
+    assert(evidence.authorization.startsWith(owner + '/'));
+    assert(evidence.authorizationRegistry.startsWith(owner + '/'));
+    assert.notEqual(evidence.authorization, evidence.grant);
     await assertNoDirectAcl();
     const second = verifyNativeSaiEvidence(await query(dataset, nativeQuery), scope);
     assert.deepEqual(second.digest, evidence.digest);

@@ -899,7 +899,7 @@ try {
     // with the SAME canonical reservation, not an unrelated fixture ticket.
     // The helper performs the first SQL consume itself; do not pre-consume.
     await proveHostedNativeSql({savedEnv,directory,operator,configFor,
-      ticket:canonicalReceipt.ticket,publicKey:claim.publicKey,root,continueWithNativePod});
+      ticket:canonicalReceipt.ticket,publicKey:claim.publicKey,root,continueWithNativePod,appUri:CLIENT_ID});
   }else{
     await configFor('dataset-admin');
     const canonicalAdmin=await open(openHostedDatasetClaimAuthority);

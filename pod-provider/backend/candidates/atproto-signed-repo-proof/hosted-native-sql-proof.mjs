@@ -18,12 +18,13 @@ import {verifyNativeLocalEvent} from './dataset-native-local-event.mjs';
 import helperConfig from '../../utils/paper-hosted-helper-config.js';
 import transportLoader from '../../utils/paper-hosted-helper-transport.js';
 import {openHostedNativePodData} from './hosted-native-pod-data.mjs';
+import {fixedNativeSaiReadQuery} from './native-sai-pg-consent-attestor.mjs';
 
 const DOMAIN='paper-fuseki.railway.internal';
 const IMAGE='paper-fuseki-hosted-native:ci';
 const hash=bytes=>crypto.createHash('sha256').update(bytes).digest('hex');
 const pin=pem=>hash(new crypto.X509Certificate(pem).raw);
-export async function proveHostedNativeSql({savedEnv,directory,operator,configFor,ticket,publicKey,root,continueWithNativePod}) {
+export async function proveHostedNativeSql({savedEnv,directory,operator,configFor,ticket,publicKey,root,continueWithNativePod,appUri}) {
   assert.equal(savedEnv.NODE_ENV,'test');
   assert.equal(savedEnv.PAPER_HOSTED_NATIVE_SQL_FIXTURE,'confirmed');
   assert(savedEnv.RUNNER_TEMP?.startsWith('/'));
@@ -32,12 +33,13 @@ export async function proveHostedNativeSql({savedEnv,directory,operator,configFo
   const dir=await fs.mkdtemp(path.join(directory,'native-sql-'));
   const file=n=>path.join(dir,n);
   const admin=crypto.randomBytes(32).toString('hex'),data=crypto.randomBytes(32).toString('hex');
-  const tlsPassword=crypto.randomBytes(32).toString('hex');
+  const tlsPassword=crypto.randomBytes(32).toString('hex'),saiReader=crypto.randomBytes(32).toString('hex');
   const generation=crypto.randomUUID(),service=crypto.randomUUID();
   const {default:template}=await import('@semapps/triplestore/dist/templates/secure-dataset.ttl.js');
   const origin=ticket.claim.ownerWebid.slice(0,-ticket.claim.dataset.length-1);
   const material=verifyScopedDatasetClaimMaterial(ticket,publicKey,origin);
   const spki=publicKey.export({type:'spki',format:'der'});
+  const saiQuery=fixedNativeSaiReadQuery(material.proof.ownerWebid,appUri);
   const scope={serviceId:service,generationId:generation,templateSha256:hash(template)};
   const openssl=(...args)=>execFileSync('openssl',args,{env:{...savedEnv,PAPER_NATIVE_TEST_P12:tlsPassword},
     stdio:'ignore',timeout:15000});
@@ -70,7 +72,10 @@ export async function proveHostedNativeSql({savedEnv,directory,operator,configFo
       PAPER_NATIVE_GATE_MODE:'hosted-native-claim-candidate',PAPER_NATIVE_PROVIDER_ORIGIN:origin,
       PAPER_NATIVE_STORAGE_SERVICE_ID:service,PAPER_NATIVE_ISSUER_SPKI_B64:spki.toString('base64'),
       PAPER_NATIVE_ISSUER_SHA256:hash(spki),PAPER_NATIVE_TEMPLATE_B64:Buffer.from(template).toString('base64'),
-      PAPER_NATIVE_TEMPLATE_SHA256:scope.templateSha256};
+      PAPER_NATIVE_TEMPLATE_SHA256:scope.templateSha256,
+      PAPER_NATIVE_SAI_READ_PASSWORD:saiReader,PAPER_NATIVE_SAI_READ_DATASET:material.proof.dataset,
+      PAPER_NATIVE_SAI_READ_RESERVATION:material.proof.reservationId,PAPER_NATIVE_SAI_READ_QUERY_SHA256:hash(saiQuery),
+      PAPER_NATIVE_SAI_READ_EXPIRES:String(Math.floor(Date.now()/1000)+590)};
     const start=()=>{
       docker('run','-d','--name',name,'--network','bridge','-p',runnerIp+':3443:3443',
         '--mount','type=volume,src='+volume+',dst=/fuseki,volume-nocopy',
@@ -227,11 +232,53 @@ export async function proveHostedNativeSql({savedEnv,directory,operator,configFo
         }));
       });
     };
+    // Separate credential, actual native store, no generic query capability.
+    const saiPath='/'+dataset+'/query';
+    const saiHeaders={authorization:'Basic '+Buffer.from('hosted-native-sai-reader:'+saiReader).toString('base64'),
+      'content-type':'application/sparql-query','accept':'application/sparql-results+json',
+      'X-SemappsUser':'system','X-Paper-Storage-Service':service,'X-Paper-Storage-Generation':generation,
+      'X-Paper-Reservation':material.proof.reservationId,'accept-encoding':'identity',connection:'close'};
+    const saiRequest=({route=saiPath,body=saiQuery,method='POST',headers={}}={})=>new Promise((resolve,reject)=>{
+      let settled=false,timer;
+      const finish=(error,value)=>{if(settled)return;settled=true;clearTimeout(timer);if(error)reject(Error('Scoped native SAI proof request failed'));else resolve(value);};
+      const req=https.request({host:runnerIp,port:3443,path:route,method,servername:DOMAIN,ca,rejectUnauthorized:true,agent:false,
+        headers:{...saiHeaders,'content-length':Buffer.byteLength(body),...headers}},async res=>{
+        try{
+          if(!res.socket.authorized||pin(res.socket.getPeerCertificate().raw)!==pin(cert))throw Error();
+          const chunks=[];let size=0;
+          for await(const chunk of res){size+=chunk.length;if(size>65536)throw Error();chunks.push(chunk);}
+          if(!res.complete)throw Error();
+          finish(null,{status:res.statusCode,headers:res.headers,body:Buffer.concat(chunks,size).toString('utf8')});
+        }catch{res.destroy();finish(Error());}
+      });
+      timer=setTimeout(()=>{req.destroy();finish(Error());},6000);
+      req.once('error',()=>finish(Error()));
+      req.once('socket',socket=>socket.once('secureConnect',()=>{
+        try{if(!socket.authorized||pin(socket.getPeerCertificate().raw)!==pin(cert)||settled)throw Error();req.end(body);}
+        catch{req.destroy();finish(Error());}
+      }));
+    });
+    const readSaiFixture=async()=>{
+      const res=await saiRequest();
+      assert.equal(res.status,200);
+      assert.equal(res.headers['x-paper-storage-service'],service);
+      assert.equal(res.headers['x-paper-storage-generation'],generation);
+      assert.match(res.headers['content-type'],/^application\/sparql-results\+json(?:;|$)/iu);
+      return JSON.parse(res.body).results.bindings;
+    };
+    for(const options of [{body:'ASK {}'},{body:saiQuery+' '},{route:'/claimtest-otheruser/query'},
+      {route:saiPath+'?query=ASK%20%7B%7D'},{route:'/'+dataset+'/update',body:'DELETE WHERE { ?s ?p ?o }'},
+      {route:'/$/datasets/'+dataset,method:'GET',body:''},{route:saiPath,method:'GET',body:''},
+      {headers:{'X-Paper-Reservation':crypto.randomUUID()}},{headers:{'X-Paper-Storage-Generation':crypto.randomUUID()}},
+      {headers:{'X-SemappsUser':material.proof.ownerWebid}},{headers:{'X-SemappsUser':['system','system']}}]){
+      assert([400,401,403,404,405].includes((await saiRequest(options)).status),'Unexpected native reader authority');
+    }
+    assert.deepEqual(await readSaiFixture(),[]);
     const originalEvent=readRecord('event'),originalSeal=readRecord('sealed');
     const nativePod=Object.freeze({dataset,ownerWebId:material.proof.ownerWebid,
       storageServiceId:service,storageGenerationId:generation,storageOrigin:'https://'+DOMAIN+':3443',
       caFile:file('ca.pem'),caSha256:pin(ca),certSha256:pin(cert),
-      probeNativePod,
+      probeNativePod,readSaiFixture,
       async withDataScope(claim,exercise,patch={}){
         // Harness signs a data-only grant against the actual provider
         // document. The password and operator key never leave this closure.

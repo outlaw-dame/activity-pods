@@ -1,7 +1,10 @@
-const crypto = require('crypto');
-const { resolvePlcDirectory, allowMockAtprotoIdentity } = require('../../utils/atproto-plc-directory-policy.mts');
-const { MoleculerError } = require('moleculer').Errors;
-const { requireVerifiedManagedRepoProof } = require('../../utils/atproto-managed-repo-proof-policy.mts');
+import crypto from 'crypto';
+import moleculer from 'moleculer';
+import { resolvePlcDirectory, allowMockAtprotoIdentity } from '../../utils/atproto-plc-directory-policy.mts';
+import { requireVerifiedManagedRepoProof } from '../../utils/atproto-managed-repo-proof-policy.mts';
+import type { VerifiedManagedRepoProof } from '../../utils/atproto-managed-repo-proof-policy.mts';
+
+const { MoleculerError } = moleculer.Errors;
 
 // ATProto handle syntax (RFC-1035 hostname, ≥2 labels, TLD does not start
 // with a digit). See https://atproto.com/specs/handle
@@ -14,7 +17,7 @@ const HANDLE_MAX_LENGTH = 244;
 
 // TLDs reserved for testing/development per RFC 6761 and the atproto handle
 // spec. Refused in production deployments to prevent unresolvable handles.
-const RESERVED_DEV_TLDS = new Set([
+const RESERVED_DEV_TLDS = new Set<string | undefined>([
   'test',
   'localhost',
   'local',
@@ -34,12 +37,13 @@ const BASE32_LOWER_ALPHABET = 'abcdefghijklmnopqrstuvwxyz234567';
  * @param {Buffer} bytes bytes to encode
  * @returns {string} base32-lower encoded value
  */
-function base32LowerEncode(bytes) {
+function base32LowerEncode(bytes: Buffer) {
   let bits = 0;
   let value = 0;
   let output = '';
+  // eslint-disable-next-line @typescript-eslint/prefer-for-of -- the loop is kept as it was before the conversion
   for (let index = 0; index < bytes.length; index += 1) {
-    value = (value << 8) | bytes[index];
+    value = (value << 8) | (bytes[index] as number);
     bits += 8;
     while (bits >= 5) {
       bits -= 5;
@@ -53,7 +57,149 @@ function base32LowerEncode(bytes) {
 }
 /* eslint-enable no-bitwise */
 
-module.exports = {
+/** A DID method provisioning can mint. */
+type DidMethod = 'plc' | 'web';
+/** An identity binding, as identitybindings.getByCanonicalAccountId answers it. */
+interface Binding {
+  webId?: string | null;
+  activityPubActorId?: string | null;
+  atprotoDid?: string | null;
+  atprotoHandle?: string | null;
+  atprotoSource?: string;
+  atprotoManaged?: unknown;
+  atprotoPdsUrl?: string | null;
+  atSigningKeyRef?: string | null;
+  atRotationKeyRef?: string | null;
+  repoInitialized?: unknown;
+  repoRootCid?: string | null;
+  repoRev?: string | null;
+  repoProjectionFence?: unknown;
+  status?: string | null;
+  createdAt?: string | null;
+}
+/** What keys.generateSecp256k1Key answers. */
+interface GeneratedKey {
+  keyRef?: string;
+}
+/** What atproto-plc-submitter.buildAndEnqueue answers. */
+interface PlcEnqueueResult {
+  did: string;
+}
+/** What atproto-plc-submitter.submit answers. */
+interface PlcSubmitResult {
+  status?: string;
+  attempts?: number;
+  state?: { attempts?: number };
+  nextAttemptAt?: string;
+  lastError?: string;
+}
+/** Options of a Moleculer call, as the service passes them. */
+interface CallOptions {
+  meta?: Record<string, unknown>;
+}
+/** The parameters of atproto-provisioning.provisionForAccount. */
+interface ProvisionParams {
+  canonicalAccountId: string;
+  webId: string;
+  requestedHandle?: string;
+  activityPubActorId?: string;
+  activityPubHandle?: string;
+  didMethod: DidMethod;
+  profile?: { displayName?: string; summary?: string };
+  force?: boolean;
+}
+/** The parts of a Moleculer Context the action and the methods use. */
+interface ProvisioningContext {
+  params: ProvisionParams;
+  call: <T = unknown>(action: string, params: Record<string, unknown>, opts?: CallOptions) => Promise<T>;
+}
+/** The parts of a Moleculer Context the methods use. */
+type CallContext = Pick<ProvisioningContext, 'call'>;
+/** The service's settings. */
+interface ProvisioningSettings {
+  internalBearerToken: string;
+  repoBootstrapRootCid: string;
+  repoBootstrapRev: string;
+  localPdsBaseUrl: string;
+  handleDomain: string;
+  plcDirectoryUrl: string;
+  allowMockAtprotoIdentity: boolean;
+  plcSubmissionEnabled: boolean;
+}
+/** The account and identity a repository is bootstrapped or verified for. */
+interface RepoIdentity {
+  canonicalAccountId: string;
+  did: string | null | undefined;
+  handle: string | null | undefined;
+}
+/** The identity a did:plc is created for. */
+interface PlcDidInput {
+  canonicalAccountId: string;
+  webId: string;
+  handle: string;
+  commitKeyRef: string;
+  rotationKeyRef: string;
+  pdsEndpoint: string;
+}
+/** A provisional binding, written before the PLC genesis operation is submitted. */
+interface ProvisionalBindingInput {
+  canonicalAccountId: string;
+  webId: string;
+  activityPubActorId?: string;
+  activityPubHandle?: string;
+  atprotoHandle: string;
+  localPdsUrl: string;
+  commitKeyRef: string;
+  rotationKeyRef: string;
+}
+/** What provisionForAccount and the pending PLC completion answer. */
+interface ProvisionResult {
+  did: string | null | undefined;
+  handle: string | null | undefined;
+  atSigningKeyRef: string | null | undefined;
+  atRotationKeyRef: string | null | undefined;
+  atprotoPdsUrl: string | null;
+  repoInitialized: boolean;
+  createdAt: string;
+}
+/** The parts of the service the action, the methods and started() use. */
+interface ProvisioningServiceThis {
+  settings: ProvisioningSettings;
+  logger: { info: (message: string) => void; warn: (message: string) => void };
+  _buildKeyMeta: (webId: string) => { dataset: string; webId: string };
+  _signingCallMeta: () => CallOptions;
+  _isUnprovisionedManagedBinding: (binding: Binding | null | undefined) => boolean;
+  _isRecoverablePlcProvisioningBinding: (binding: Binding | null | undefined, didMethod: DidMethod) => boolean;
+  _writeProvisionalAtprotoBinding: (ctx: CallContext, input: ProvisionalBindingInput) => Promise<void>;
+  _completePendingPlcProvisioning: (
+    ctx: CallContext,
+    input: { canonicalAccountId: string; webId: string; binding: Binding }
+  ) => Promise<ProvisionResult>;
+  _resolveLocalPdsUrl: (webId: string | null | undefined) => string;
+  resolveHandle: (input: { usernameHint?: string; canonicalAccountId: string; webId: string }) => Promise<string>;
+  _usernameFromWebId: (webId: string) => string;
+  _handleLabelFromUsername: (username: string) => string;
+  _effectiveHandleDomain: () => string;
+  _assertHandleSpecCompliant: (handle: unknown) => void;
+  _assertHandleSafeForEnvironment: (handle: string) => void;
+  _assertHandleSafeForPlcSubmission: (handle: string) => void;
+  _assertPdsSafeForPlcSubmission: (pdsEndpoint: string) => void;
+  createPlcDid: (ctx: CallContext, input: PlcDidInput) => Promise<string>;
+  createDidWeb: (ctx: CallContext, input: { canonicalAccountId: string; webId: string; handle: string }) => Promise<string>;
+  _requiresVerifiedManagedRepo: () => boolean;
+  _trustedManagedRepositoryProof: (
+    ctx: CallContext,
+    action: string,
+    identity: RepoIdentity
+  ) => Promise<VerifiedManagedRepoProof>;
+  initializeRepoState: (ctx: CallContext, identity: RepoIdentity) => Promise<unknown>;
+  verifyProvisionedState: (
+    ctx: CallContext,
+    input: { canonicalAccountId: string; binding: Binding; didMethod: DidMethod }
+  ) => Promise<void>;
+}
+
+export const AtprotoProvisioningService = {
   name: 'atproto-provisioning',
 
   dependencies: ['keys', 'identitybindings', 'signing', 'atproto-plc-submitter'],
@@ -96,7 +242,7 @@ module.exports = {
         },
         force: { type: 'boolean', optional: true, default: false }
       },
-      async handler(ctx) {
+      async handler(this: ProvisioningServiceThis, ctx: ProvisioningContext) {
         // This direct Moleculer action is also an identity-minting entry
         // point, even when neither HTTP signup facade is called. Apply the
         // current production release fuse BEFORE any binding lookup, key
@@ -120,7 +266,7 @@ module.exports = {
           );
         }
 
-        const existing = await ctx.call('identitybindings.getByCanonicalAccountId', {
+        const existing = await ctx.call<Binding | null | undefined>('identitybindings.getByCanonicalAccountId', {
           canonicalAccountId
         });
 
@@ -182,7 +328,7 @@ module.exports = {
             });
           }
 
-          const refreshed = await ctx.call('identitybindings.getByCanonicalAccountId', {
+          const refreshed = await ctx.call<Binding | null | undefined>('identitybindings.getByCanonicalAccountId', {
             canonicalAccountId
           });
 
@@ -205,7 +351,7 @@ module.exports = {
 
         const keyMeta = this._buildKeyMeta(webId);
 
-        const commitKey = await ctx.call(
+        const commitKey = await ctx.call<GeneratedKey | null | undefined>(
           'keys.generateSecp256k1Key',
           {
             webId,
@@ -215,7 +361,7 @@ module.exports = {
           { meta: keyMeta }
         );
 
-        const rotationKey = await ctx.call(
+        const rotationKey = await ctx.call<GeneratedKey | null | undefined>(
           'keys.generateSecp256k1Key',
           {
             webId,
@@ -302,7 +448,7 @@ module.exports = {
           handle: atprotoHandle
         });
 
-        const binding = await ctx.call('identitybindings.getByCanonicalAccountId', {
+        const binding = await ctx.call<Binding>('identitybindings.getByCanonicalAccountId', {
           canonicalAccountId
         });
 
@@ -326,7 +472,7 @@ module.exports = {
   },
 
   methods: {
-    _buildKeyMeta(webId) {
+    _buildKeyMeta(webId: string) {
       const parsed = new URL(webId);
       const dataset = parsed.pathname.split('/').filter(Boolean)[0] || 'default';
       return {
@@ -335,7 +481,7 @@ module.exports = {
       };
     },
 
-    _signingCallMeta() {
+    _signingCallMeta(this: ProvisioningServiceThis) {
       if (!this.settings.internalBearerToken) return {};
       return {
         meta: {
@@ -346,7 +492,7 @@ module.exports = {
       };
     },
 
-    _isUnprovisionedManagedBinding(binding) {
+    _isUnprovisionedManagedBinding(binding: Binding | null | undefined) {
       return Boolean(
         binding &&
           binding.atprotoSource !== 'external' &&
@@ -363,7 +509,11 @@ module.exports = {
       );
     },
 
-    _isRecoverablePlcProvisioningBinding(binding, didMethod) {
+    _isRecoverablePlcProvisioningBinding(
+      this: ProvisioningServiceThis,
+      binding: Binding | null | undefined,
+      didMethod: DidMethod
+    ) {
       return Boolean(
         didMethod === 'plc' &&
           this.settings.plcSubmissionEnabled &&
@@ -376,7 +526,7 @@ module.exports = {
     },
 
     async _writeProvisionalAtprotoBinding(
-      ctx,
+      ctx: CallContext,
       {
         canonicalAccountId,
         webId,
@@ -386,7 +536,7 @@ module.exports = {
         localPdsUrl,
         commitKeyRef,
         rotationKeyRef
-      }
+      }: ProvisionalBindingInput
     ) {
       await ctx.call('identitybindings.upsert', {
         canonicalAccountId,
@@ -403,7 +553,11 @@ module.exports = {
       });
     },
 
-    async _completePendingPlcProvisioning(ctx, { canonicalAccountId, webId, binding }) {
+    async _completePendingPlcProvisioning(
+      this: ProvisioningServiceThis,
+      ctx: CallContext,
+      { canonicalAccountId, webId, binding }: { canonicalAccountId: string; webId: string; binding: Binding }
+    ) {
       const localPdsUrl = binding.atprotoPdsUrl || this._resolveLocalPdsUrl(webId);
       if (!localPdsUrl) {
         throw new MoleculerError(
@@ -416,9 +570,9 @@ module.exports = {
       const atprotoDid = await this.createPlcDid(ctx, {
         canonicalAccountId,
         webId,
-        handle: binding.atprotoHandle,
-        commitKeyRef: binding.atSigningKeyRef,
-        rotationKeyRef: binding.atRotationKeyRef,
+        handle: binding.atprotoHandle as string,
+        commitKeyRef: binding.atSigningKeyRef as string,
+        rotationKeyRef: binding.atRotationKeyRef as string,
         pdsEndpoint: localPdsUrl
       });
 
@@ -441,7 +595,7 @@ module.exports = {
         handle: binding.atprotoHandle
       });
 
-      const refreshed = await ctx.call('identitybindings.getByCanonicalAccountId', {
+      const refreshed = await ctx.call<Binding>('identitybindings.getByCanonicalAccountId', {
         canonicalAccountId
       });
 
@@ -471,7 +625,7 @@ module.exports = {
      * APODS_ATPROTO_LOCAL_PDS_BASE_URL takes precedence (used when the
      * sidecar is exposed on a different public host).
      */
-    _resolveLocalPdsUrl(webId) {
+    _resolveLocalPdsUrl(this: ProvisioningServiceThis, webId: string | null | undefined) {
       const override = (this.settings.localPdsBaseUrl || '').trim();
       if (override) {
         try {
@@ -482,7 +636,7 @@ module.exports = {
         }
       }
       try {
-        const u = new URL(webId);
+        const u = new URL(webId as string);
         if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
         return `${u.protocol}//${u.host}`;
       } catch {
@@ -490,7 +644,10 @@ module.exports = {
       }
     },
 
-    async resolveHandle({ usernameHint, canonicalAccountId, webId }) {
+    async resolveHandle(
+      this: ProvisioningServiceThis,
+      { usernameHint, canonicalAccountId, webId }: { usernameHint?: string; canonicalAccountId: string; webId: string }
+    ) {
       const rawHint = String(usernameHint || '')
         .trim()
         .toLowerCase();
@@ -509,7 +666,7 @@ module.exports = {
       return handle;
     },
 
-    _usernameFromWebId(webId) {
+    _usernameFromWebId(webId: string) {
       try {
         const parsed = new URL(webId);
         return (parsed.pathname.split('/').filter(Boolean)[0] || '').toLowerCase();
@@ -523,7 +680,7 @@ module.exports = {
       }
     },
 
-    _handleLabelFromUsername(username) {
+    _handleLabelFromUsername(username: string) {
       const label = String(username || '')
         .trim()
         .toLowerCase()
@@ -540,7 +697,7 @@ module.exports = {
       return label;
     },
 
-    _effectiveHandleDomain() {
+    _effectiveHandleDomain(this: ProvisioningServiceThis) {
       const domain = String(this.settings.handleDomain || '')
         .trim()
         .toLowerCase()
@@ -564,7 +721,7 @@ module.exports = {
      *   • overall length ≤ 244 chars (DNS 253 minus `_atproto.` prefix
      *     so the handle remains resolvable via the DNS TXT method)
      */
-    _assertHandleSpecCompliant(handle) {
+    _assertHandleSpecCompliant(handle: unknown) {
       if (typeof handle !== 'string' || handle.length === 0) {
         throw new MoleculerError('Empty AT handle', 400, 'ATPROTO_HANDLE_INVALID_SYNTAX');
       }
@@ -584,7 +741,7 @@ module.exports = {
       }
     },
 
-    _assertHandleSafeForEnvironment(handle) {
+    _assertHandleSafeForEnvironment(this: ProvisioningServiceThis, handle: string) {
       if (this.settings.allowMockAtprotoIdentity) return;
       const tld = handle.split('.').pop();
       if (RESERVED_DEV_TLDS.has(tld)) {
@@ -596,7 +753,7 @@ module.exports = {
       }
     },
 
-    _assertHandleSafeForPlcSubmission(handle) {
+    _assertHandleSafeForPlcSubmission(this: ProvisioningServiceThis, handle: string) {
       const directoryUrl = String(this.settings.plcDirectoryUrl || '').replace(/\/+$/, '');
       if (directoryUrl !== 'https://plc.directory') return;
       const tld = handle.split('.').pop();
@@ -609,10 +766,10 @@ module.exports = {
       }
     },
 
-    _assertPdsSafeForPlcSubmission(pdsEndpoint) {
+    _assertPdsSafeForPlcSubmission(this: ProvisioningServiceThis, pdsEndpoint: string) {
       const directoryUrl = String(this.settings.plcDirectoryUrl || '').replace(/\/+$/, '');
       if (directoryUrl !== 'https://plc.directory') return;
-      let parsed;
+      let parsed: URL;
       try {
         parsed = new URL(pdsEndpoint);
       } catch (_) {
@@ -628,7 +785,11 @@ module.exports = {
       }
     },
 
-    async createPlcDid(ctx, { canonicalAccountId, webId, handle, commitKeyRef, rotationKeyRef, pdsEndpoint }) {
+    async createPlcDid(
+      this: ProvisioningServiceThis,
+      ctx: CallContext,
+      { canonicalAccountId, webId, handle, commitKeyRef, rotationKeyRef, pdsEndpoint }: PlcDidInput
+    ) {
       if (this.settings.plcSubmissionEnabled) {
         this._assertHandleSafeForPlcSubmission(handle);
         if (!pdsEndpoint) {
@@ -640,13 +801,13 @@ module.exports = {
         }
         this._assertPdsSafeForPlcSubmission(pdsEndpoint);
 
-        const enqueue = await ctx.call('atproto-plc-submitter.buildAndEnqueue', {
+        const enqueue = await ctx.call<PlcEnqueueResult>('atproto-plc-submitter.buildAndEnqueue', {
           canonicalAccountId,
           handle,
           pdsEndpoint
         });
 
-        const submitted = await ctx.call('atproto-plc-submitter.submit', {
+        const submitted = await ctx.call<PlcSubmitResult>('atproto-plc-submitter.submit', {
           canonicalAccountId
         });
 
@@ -688,7 +849,7 @@ module.exports = {
       return `did:plc:${base32LowerEncode(hash).slice(0, 24)}`;
     },
 
-    async createDidWeb(_ctx, { handle }) {
+    async createDidWeb(this: ProvisioningServiceThis, _ctx: CallContext, { handle }: { handle: string }) {
       // Per atproto did:web spec, the DID identifier is a hostname that
       // serves /.well-known/did.json over HTTPS. Refuse to construct one
       // for a non-hostname or reserved dev TLD in production.
@@ -707,7 +868,12 @@ module.exports = {
         process.env.APODS_ATPROTO_REQUIRE_VERIFIED_REPO === 'true';
     },
 
-    async _trustedManagedRepositoryProof(ctx, action, { canonicalAccountId, did, handle }) {
+    async _trustedManagedRepositoryProof(
+      this: ProvisioningServiceThis,
+      ctx: CallContext,
+      action: string,
+      { canonicalAccountId, did, handle }: RepoIdentity
+    ) {
       // The provider-owned service factory is intentionally fixture-only. A
       // production env toggle may NEVER register it or unlock a fake PDS.
       // Only the disposable integration suite can exercise this contract.
@@ -722,7 +888,7 @@ module.exports = {
           'ATPROTO_REPO_PROOF_UNAVAILABLE'
         );
       }
-      let evidence;
+      let evidence: unknown;
       try {
         // ctx.call preserves the atproto-provisioning service as caller.
         // Only this exact provider action receives the one-purpose secret.
@@ -753,7 +919,7 @@ module.exports = {
       }
     },
 
-    async initializeRepoState(ctx, { canonicalAccountId, did, handle }) {
+    async initializeRepoState(this: ProvisioningServiceThis, ctx: CallContext, { canonicalAccountId, did, handle }: RepoIdentity) {
       // Fail before any helper, provider RPC, RDF write or optional test flag.
       // A future production release must replace this barrier only after
       // the one-writer PG/Jena/SAI completion gate is fully accepted.
@@ -800,7 +966,11 @@ module.exports = {
       };
     },
 
-    async verifyProvisionedState(ctx, { canonicalAccountId, binding, didMethod }) {
+    async verifyProvisionedState(
+      this: ProvisioningServiceThis,
+      ctx: CallContext,
+      { canonicalAccountId, binding, didMethod }: { canonicalAccountId: string; binding: Binding; didMethod: DidMethod }
+    ) {
       // No production readiness may depend on a synthetic provider fixture.
       if (process.env.NODE_ENV === 'production') {
         throw new MoleculerError(
@@ -940,7 +1110,7 @@ module.exports = {
    *   • host with a reserved dev TLD (.test, .localhost, etc.)
    * so that ops finds out before the first signup, not after.
    */
-  async started() {
+  async started(this: ProvisioningServiceThis) {
     const sample = process.env.SEMAPPS_HOME_URL || 'http://localhost:3000';
     const effective = this._resolveLocalPdsUrl(sample);
     const isProd = process.env.NODE_ENV === 'production';
@@ -954,7 +1124,7 @@ module.exports = {
       return;
     }
 
-    let parsed;
+    let parsed: URL;
     try {
       parsed = new URL(effective);
     } catch (_) {
@@ -1002,3 +1172,6 @@ module.exports = {
     );
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default AtprotoProvisioningService;

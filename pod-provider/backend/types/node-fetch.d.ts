@@ -18,6 +18,7 @@ declare module 'node-fetch' {
     readonly body: Readable;
     json(): Promise<unknown>;
     text(): Promise<string>;
+    buffer(): Promise<Buffer>;
   }
 
   interface RequestInit {

@@ -1,6 +1,38 @@
-const { MoleculerError } = require('moleculer').Errors;
+import moleculer from 'moleculer';
 
-module.exports = {
+const { MoleculerError } = moleculer.Errors;
+
+/** The parameters of activitypub-provisioning.provisionForAccount. */
+interface ProvisionParams {
+  canonicalAccountId: string;
+  webId: string;
+  username: string;
+  profile?: object;
+}
+/** An account, as auth.account.findByWebId answers it. */
+interface Account {
+  username?: unknown;
+}
+/** An ActivityPub actor, as activitypub.actor.awaitCreateComplete answers it. */
+interface Actor {
+  id?: string;
+  inbox?: string;
+  outbox?: string;
+  followers?: string;
+  following?: string;
+  preferredUsername?: string;
+}
+/** The parts of a Moleculer Context the action reads. */
+interface ProvisioningContext {
+  params: ProvisionParams;
+  call: <T = unknown>(
+    action: string,
+    params: Record<string, unknown>,
+    opts?: { meta: Record<string, unknown> }
+  ) => Promise<T>;
+}
+
+export const ActivityPubProvisioningService = {
   name: 'activitypub-provisioning',
   dependencies: ['activitypub', 'auth.account'],
   actions: {
@@ -11,7 +43,7 @@ module.exports = {
         username: 'string|min:1',
         profile: { type: 'object', optional: true }
       },
-      async handler(ctx) {
+      async handler(ctx: ProvisioningContext) {
         const { canonicalAccountId, webId, username } = ctx.params;
 
         if (canonicalAccountId !== webId) {
@@ -28,7 +60,7 @@ module.exports = {
         // its authoritative dataset belongs to the local account. Resolve that
         // binding from auth.account rather than trusting caller-supplied routing
         // metadata, then make the local dataset explicit for the whole wait.
-        const account = await ctx.call('auth.account.findByWebId', { webId });
+        const account = await ctx.call<Account | null | undefined>('auth.account.findByWebId', { webId });
         const dataset = account?.username;
         if (typeof dataset !== 'string' || dataset.length === 0) {
           throw new MoleculerError(
@@ -45,7 +77,7 @@ module.exports = {
           );
         }
 
-        const actor = await ctx.call(
+        const actor = await ctx.call<Actor | null | undefined>(
           'activitypub.actor.awaitCreateComplete',
           {
             actorUri: webId,
@@ -73,3 +105,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default ActivityPubProvisioningService;

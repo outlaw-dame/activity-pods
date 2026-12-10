@@ -1,14 +1,29 @@
 /**
  * ActivityPods Outbox Event Emitter Service
  */
-'use strict';
+import { createRequire } from 'node:module';
+import { ulid } from 'ulid';
+import { retryWithBackoff } from '../utils/backoff.mts';
+import { validateDeliveryPlanV1 } from '../utils/activitypub-delivery-plan.mts';
+import type { DeliveryPlanV1, DeliveryVisibility } from '../utils/activitypub-delivery-plan.mts';
+import { resolvePublicSearchConsent } from '../utils/search-consent.mts';
+import type { PublicSearchConsent } from '../utils/search-consent.mts';
+import { extractHashtagsFromText } from '../utils/hashtags.mts';
 
-const { ulid } = require('ulid');
-const { retryWithBackoff } = require('../utils/backoff.mts');
-const { validateDeliveryPlanV1 } = require('../utils/activitypub-delivery-plan.mts');
-const { resolvePublicSearchConsent } = require('../utils/search-consent.mts');
-const { extractHashtagsFromText } = require('../utils/hashtags.mts');
-const { resolvePhase6ObservationConfig } = require('../lib/activitypub-phase6-observation-config');
+/** The observation settings, as resolvePhase6ObservationConfig answers them. */
+interface ObservationConfig {
+  remoteDeliveryMode: 'native' | 'external';
+  sidecarObservationWebhookUrl: string;
+  sidecarToken: string;
+  observationWebhookRetries: number;
+  observationWebhookTimeoutMs: number;
+}
+
+const require = createRequire(import.meta.url);
+// lib/activitypub-phase6-observation-config.js is still CommonJS.
+const { resolvePhase6ObservationConfig } = require('../lib/activitypub-phase6-observation-config.js') as {
+  resolvePhase6ObservationConfig: (input: Record<string, unknown>) => ObservationConfig;
+};
 
 const observationConfig = resolvePhase6ObservationConfig({
   remoteDeliveryMode: process.env.SEMAPPS_ACTIVITYPUB_REMOTE_DELIVERY_MODE || 'native',
@@ -22,13 +37,75 @@ const observationConfig = resolvePhase6ObservationConfig({
   observationWebhookTimeoutMs: process.env.OBSERVATION_WEBHOOK_TIMEOUT_MS
 });
 
-module.exports = {
+/** An activity or object, as the handlers and the methods read them (JSON-LD). */
+type Activity = Record<string, unknown> & {
+  id?: string;
+  '@id'?: string;
+  type?: string;
+  '@type'?: string;
+  actor?: string | { id?: string };
+  object?: unknown;
+  to?: unknown;
+  cc?: unknown;
+  content?: unknown;
+};
+/** An ap.outbox.committed.v1 event, as buildCommittedEvent builds it. */
+interface CommittedEvent {
+  schema: string;
+  eventId: string;
+  timestamp: string;
+  actorUri: string | null;
+  podDataset: unknown;
+  activityId: string | undefined;
+  objectId: unknown;
+  activityType: string | undefined;
+  activity: Activity;
+  deliveryTargets: { targetDomain: string; inboxUrl: string; sharedInboxUrl?: string }[];
+  meta: Record<string, unknown>;
+}
+/** What buildCommittedEvent builds an event from. */
+interface CommittedEventInput {
+  activity: Activity;
+  actorUri: string | null;
+  deliveryTargets: CommittedEvent['deliveryTargets'];
+  visibility: DeliveryVisibility | string;
+  isPublicActivity: boolean;
+  searchConsent: PublicSearchConsent;
+  deliveryPlanIntentId?: string;
+}
+/** An error of the observation webhook, with whether to retry it. */
+type WebhookError = Error & { retryable?: boolean };
+/** The parts of a Moleculer Context the handlers and the methods use. */
+interface EmitterContext {
+  params: { activity: Activity; deliveryPlan: DeliveryPlanV1 };
+  meta?: { podDataset?: unknown };
+  call: (action: string, params: Record<string, unknown>) => Promise<unknown>;
+  emit: (event: string, payload: CommittedEvent) => void;
+}
+/** The parts of the service the handlers and the methods use. */
+interface EmitterServiceThis {
+  settings: ObservationConfig;
+  logger: {
+    debug: (message: string) => void;
+    warn: (message: string, details: Record<string, unknown>) => void;
+    error: (message: string, details: Record<string, unknown>) => void;
+  };
+  buildCommittedEvent: (ctx: EmitterContext, input: CommittedEventInput) => Promise<CommittedEvent>;
+  deliverObservationToSidecar: (event: CommittedEvent) => Promise<void>;
+  extractObjectId: (activity: Activity) => unknown;
+  isDeleteOrTombstone: (activity: Activity) => boolean;
+  determineVisibility: (activity: Activity) => string;
+  buildSearchConsent: (ctx: EmitterContext, activity: Activity, actorUri: string | null) => Promise<PublicSearchConsent>;
+  extractMetadataHashtags: (activity: Activity) => string[];
+}
+
+export const OutboxEmitterService = {
   name: 'outbox-emitter',
   dependencies: ['activitypub.outbox'],
   settings: observationConfig,
   events: {
     'activitypub.outbox.posted': {
-      async handler(ctx) {
+      async handler(this: EmitterServiceThis, ctx: EmitterContext) {
         if (this.settings.remoteDeliveryMode === 'external') {
           this.logger.debug('Ignoring raw outbox.posted routing event in APDM external mode');
           return;
@@ -51,7 +128,7 @@ module.exports = {
       }
     },
     'activitypub.outbox.remote-delivery.handoff-queued': {
-      async handler(ctx) {
+      async handler(this: EmitterServiceThis, ctx: EmitterContext) {
         if (this.settings.remoteDeliveryMode !== 'external') return;
         const { activity, deliveryPlan } = ctx.params;
         if (!validateDeliveryPlanV1(deliveryPlan)) throw new Error('Refusing invalid ap.delivery-plan.v1 payload');
@@ -81,7 +158,11 @@ module.exports = {
     }
   },
   methods: {
-    async buildCommittedEvent(ctx, { activity, actorUri, deliveryTargets, visibility, isPublicActivity, searchConsent, deliveryPlanIntentId }) {
+    async buildCommittedEvent(
+      this: EmitterServiceThis,
+      ctx: EmitterContext,
+      { activity, actorUri, deliveryTargets, visibility, isPublicActivity, searchConsent, deliveryPlanIntentId }: CommittedEventInput
+    ): Promise<CommittedEvent> {
       return {
         schema: 'ap.outbox.committed.v1',
         eventId: ulid(),
@@ -104,7 +185,7 @@ module.exports = {
         }
       };
     },
-    async deliverObservationToSidecar(event) {
+    async deliverObservationToSidecar(this: EmitterServiceThis, event: CommittedEvent) {
       const payload = {
         actorUri: event.actorUri,
         activityId: event.activityId,
@@ -127,15 +208,15 @@ module.exports = {
             signal: AbortSignal.timeout(this.settings.observationWebhookTimeoutMs)
           });
           if (response.status !== 202) {
-            const error = new Error(`Sidecar observation webhook returned ${response.status}; expected durable 202 acceptance`);
+            const error: WebhookError = new Error(`Sidecar observation webhook returned ${response.status}; expected durable 202 acceptance`);
             error.retryable = response.status === 429 || response.status >= 500;
             throw error;
           }
-          let acknowledgement;
+          let acknowledgement: { accepted?: unknown; intentId?: unknown; jobCount?: unknown; observationOnly?: unknown } | null;
           try {
-            acknowledgement = await response.json();
+            acknowledgement = (await response.json()) as typeof acknowledgement;
           } catch {
-            const error = new Error('Sidecar observation webhook returned an invalid acknowledgement body');
+            const error: WebhookError = new Error('Sidecar observation webhook returned an invalid acknowledgement body');
             error.retryable = true;
             throw error;
           }
@@ -146,7 +227,7 @@ module.exports = {
             acknowledgement.jobCount !== 0 ||
             acknowledgement.observationOnly !== true
           ) {
-            const error = new Error('Sidecar observation webhook acknowledgement did not confirm the exact durable zero-target observation intent');
+            const error: WebhookError = new Error('Sidecar observation webhook acknowledgement did not confirm the exact durable zero-target observation intent');
             error.retryable = true;
             throw error;
           }
@@ -154,49 +235,52 @@ module.exports = {
           maxRetries: Math.max(0, this.settings.observationWebhookRetries - 1),
           baseDelayMs: 250,
           maxDelayMs: 5000,
-          retryIf: error => error.retryable !== false
+          retryIf: (error: unknown) => (error as WebhookError).retryable !== false
         });
       } catch (error) {
         this.logger.error('Failed to deliver native observation to sidecar after retries', {
           eventId: event.eventId,
           activityId: event.activityId,
-          error: error.message
+          error: (error as Error).message
         });
       }
     },
-    extractObjectId(activity) {
-      const object = activity.object;
+    extractObjectId(activity: Activity) {
+      const object = activity.object as string | Activity | null | undefined;
       if (!object) return null;
       if (typeof object === 'string') return object;
       return object.id || object['@id'] || null;
     },
-    isDeleteOrTombstone(activity) {
+    isDeleteOrTombstone(activity: Activity) {
       const type = activity.type || activity['@type'];
-      return type === 'Delete' || type === 'Tombstone' || (type === 'Undo' && activity.object?.type === 'Announce');
+      return type === 'Delete' || type === 'Tombstone' || (type === 'Undo' && (activity.object as Activity | undefined)?.type === 'Announce');
     },
-    determineVisibility(activity) {
+    determineVisibility(activity: Activity) {
       const publicAddress = 'https://www.w3.org/ns/activitystreams#Public';
       const to = Array.isArray(activity.to) ? activity.to : [activity.to];
       const cc = Array.isArray(activity.cc) ? activity.cc : [activity.cc];
       if (to.includes(publicAddress) || to.includes('as:Public')) return 'public';
       if (cc.includes(publicAddress) || cc.includes('as:Public')) return 'unlisted';
-      if (to.some(r => r?.endsWith('/followers'))) return 'followers';
+      if (to.some(r => (r as string | null | undefined)?.endsWith('/followers'))) return 'followers';
       return 'direct';
     },
-    async buildSearchConsent(ctx, activity, actorUri) {
+    async buildSearchConsent(this: EmitterServiceThis, ctx: EmitterContext, activity: Activity, actorUri: string | null) {
       const obj = activity.object && typeof activity.object === 'object' ? activity.object : activity;
-      let attributedToActor = null;
+      let attributedToActor: unknown = null;
       if (actorUri && typeof ctx.call === 'function') {
         attributedToActor = await Promise.resolve(ctx.call('activitypub.actor.get', { actorUri, webId: 'system' })).catch(error => {
-          this.logger.warn('Failed to resolve actor search consent for outbox event', { actorUri, error: error.message });
+          this.logger.warn('Failed to resolve actor search consent for outbox event', { actorUri, error: (error as Error).message });
           return null;
         });
       }
       return resolvePublicSearchConsent(obj, { attributedToActor });
     },
-    extractMetadataHashtags(activity) {
-      const obj = activity.object && typeof activity.object === 'object' ? activity.object : activity;
+    extractMetadataHashtags(activity: Activity) {
+      const obj = (activity.object && typeof activity.object === 'object' ? activity.object : activity) as Activity;
       return extractHashtagsFromText(obj.content || '');
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default OutboxEmitterService;

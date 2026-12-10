@@ -1,9 +1,22 @@
-const crypto = require('crypto');
-const net = require('net');
-const nodeFetch = require('node-fetch');
-const { guardedWebAgent, requestDeadline } = require('../utils/oauth-http.mts');
-const { MoleculerError } = require('moleculer').Errors;
-const { Errors: WebErrors } = require('moleculer-web');
+import crypto from 'crypto';
+import net from 'net';
+import nodeFetch from 'node-fetch';
+import type { Response } from 'node-fetch';
+import moleculer from 'moleculer';
+import moleculerWeb from 'moleculer-web';
+import { guardedWebAgent, requestDeadline } from '../utils/oauth-http.mts';
+
+/**
+ * moleculer-web's errors, as the route hook uses them. Its declarations give UnAuthorizedError two parameters;
+ * the hook passes a third, which the constructor ignores.
+ */
+interface WebErrorsUsed {
+  UnAuthorizedError: new (type: string, data: unknown, message: string) => Error;
+  ERR_INVALID_TOKEN: string;
+}
+
+const { MoleculerError } = moleculer.Errors;
+const { Errors: WebErrors } = moleculerWeb as unknown as { Errors: WebErrorsUsed };
 
 // Most inboxes one batched inbound delivery may name (apdm.inbound-batch accepts up to 2,000).
 const MAX_BATCH_INBOXES = 1000;
@@ -50,21 +63,42 @@ const ALLOWED_ATTACHMENT_MIME_TYPES = new Set([
 
 const ALLOWED_PROFILE_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/gif', 'image/webp']);
 
+/** An error of a media fetch, with the code and HTTP status the endpoints answer. */
+type MediaError = Error & { code?: string; statusCode?: number };
+/** Picks the MIME type of fetched media from its Content-Type header and its sniffed type. */
+type ChooseMimeType = (headerMime: string | null, sniffedMime: string | null) => string | null;
+/** What a media fetch is asked for. */
+interface MediaFetchOptions {
+  mediaUrl: string;
+  acceptHeader: string;
+  maxBytes: number;
+  sniffFn: (buf: Buffer) => string | null;
+  chooseMimeFn: ChooseMimeType;
+  label: string;
+}
+/** An error as node-fetch, the guarded agent or a Moleculer call throws it. */
+interface ErrorLike {
+  message?: string;
+  code?: unknown;
+  type?: unknown;
+  reason?: unknown;
+}
+
 /** Parse a Content-Length header value into a number, or null. */
-function parseContentLengthHeader(value) {
+function parseContentLengthHeader(value: string | null) {
   if (typeof value !== 'string' || !value.trim()) return null;
   const n = Number.parseInt(value, 10);
   return Number.isFinite(n) && n >= 0 ? n : null;
 }
 
 /** Normalise a Content-Type header to a bare MIME type string. */
-function normalizeMimeTypeHeader(value) {
+function normalizeMimeTypeHeader(value: string | null) {
   if (typeof value !== 'string' || !value.trim()) return null;
-  return value.split(';')[0].trim().toLowerCase();
+  return (value.split(';')[0] as string).trim().toLowerCase();
 }
 
 /** Choose the canonical MIME type from header + sniffed values. */
-function chooseAttachmentMimeType(headerMime, sniffedMime) {
+function chooseAttachmentMimeType(headerMime: string | null, sniffedMime: string | null) {
   if (sniffedMime && headerMime && headerMime !== 'application/octet-stream' && sniffedMime !== headerMime) {
     return null; // mismatch → reject
   }
@@ -73,7 +107,7 @@ function chooseAttachmentMimeType(headerMime, sniffedMime) {
   return candidate;
 }
 
-function chooseProfileMimeType(headerMime, sniffedMime) {
+function chooseProfileMimeType(headerMime: string | null, sniffedMime: string | null) {
   if (sniffedMime && headerMime && sniffedMime !== headerMime) return null;
   const candidate = sniffedMime || headerMime;
   if (!candidate || !ALLOWED_PROFILE_MIME_TYPES.has(candidate)) return null;
@@ -81,7 +115,7 @@ function chooseProfileMimeType(headerMime, sniffedMime) {
 }
 
 /** Magic-byte MIME sniffing for images and common video containers. */
-function sniffMediaMimeType(buf) {
+function sniffMediaMimeType(buf: Buffer) {
   const b = buf;
   // JPEG
   if (b.length >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return 'image/jpeg';
@@ -116,7 +150,7 @@ function sniffMediaMimeType(buf) {
   return null;
 }
 
-function sniffImageMimeType(buf) {
+function sniffImageMimeType(buf: Buffer) {
   const b = buf;
   if (b.length >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return 'image/jpeg';
   if (
@@ -147,12 +181,12 @@ function sniffImageMimeType(buf) {
 const MAX_MEDIA_REDIRECTS = 3;
 const MEDIA_FETCH_TIMEOUT_MS = 20_000;
 
-function clampMaxBytes(requested, limit) {
+function clampMaxBytes(requested: unknown, limit: number) {
   const value = Number(requested);
   return Number.isFinite(value) && value > 0 ? Math.min(Math.floor(value), limit) : limit;
 }
 
-function isLocalDevelopmentUrl(mediaUrl) {
+function isLocalDevelopmentUrl(mediaUrl: string) {
   try {
     const { protocol, hostname } = new URL(mediaUrl);
     return protocol === 'http:' && (hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]');
@@ -161,11 +195,11 @@ function isLocalDevelopmentUrl(mediaUrl) {
   }
 }
 
-async function fetchRemoteMedia(options) {
+async function fetchRemoteMedia(options: MediaFetchOptions) {
   // One deadline for headers and body; on every early exit the unread body's
   // connection is closed instead of being left on the shared agent.
   const deadline = requestDeadline(MEDIA_FETCH_TIMEOUT_MS);
-  const state = { response: undefined };
+  const state: { response: Response | undefined } = { response: undefined };
   try {
     return await fetchRemoteMediaWith(options, deadline.signal, state);
   } finally {
@@ -173,8 +207,12 @@ async function fetchRemoteMedia(options) {
   }
 }
 
-async function fetchRemoteMediaWith({ mediaUrl, acceptHeader, maxBytes, sniffFn, chooseMimeFn, label }, signal, state) {
-  let response;
+async function fetchRemoteMediaWith(
+  { mediaUrl, acceptHeader, maxBytes, sniffFn, chooseMimeFn, label }: MediaFetchOptions,
+  signal: AbortSignal,
+  state: { response: Response | undefined }
+) {
+  let response: Response;
   try {
     // Remote media: every address of every redirect hop must be public
     // (guardedWebAgent is asked again for each hop), at most 3 hops, and the
@@ -191,15 +229,15 @@ async function fetchRemoteMediaWith({ mediaUrl, acceptHeader, maxBytes, sniffFn,
     });
     state.response = response;
   } catch (err) {
-    const blocked = err?.code === 'UNSAFE_TARGET' || err?.reason === 'private_address';
-    const e = new Error(`Failed to fetch remote ${label}: ${err?.message || String(err)}`);
+    const blocked = (err as ErrorLike | null | undefined)?.code === 'UNSAFE_TARGET' || (err as ErrorLike | null | undefined)?.reason === 'private_address';
+    const e: MediaError = new Error(`Failed to fetch remote ${label}: ${(err as ErrorLike | null | undefined)?.message || String(err)}`);
     e.code = blocked ? 'resolution_failed' : 'upstream_unavailable';
     e.statusCode = blocked ? 422 : 503;
     throw e;
   }
 
   if (response.status === 404) {
-    const e = new Error(`Remote ${label} could not be resolved.`);
+    const e: MediaError = new Error(`Remote ${label} could not be resolved.`);
     e.code = 'not_found';
     e.statusCode = 404;
     throw e;
@@ -207,7 +245,7 @@ async function fetchRemoteMediaWith({ mediaUrl, acceptHeader, maxBytes, sniffFn,
 
   if (!response.ok) {
     const transient = response.status === 429 || response.status >= 500;
-    const e = new Error(`Remote ${label} lookup returned HTTP ${response.status}.`);
+    const e: MediaError = new Error(`Remote ${label} lookup returned HTTP ${response.status}.`);
     e.code = transient ? 'upstream_unavailable' : 'resolution_failed';
     e.statusCode = transient ? 503 : 502;
     throw e;
@@ -215,18 +253,18 @@ async function fetchRemoteMediaWith({ mediaUrl, acceptHeader, maxBytes, sniffFn,
 
   const declaredLength = parseContentLengthHeader(response.headers.get('content-length'));
   if (declaredLength != null && declaredLength > maxBytes) {
-    const e = new Error(`Remote ${label} exceeded ${maxBytes} bytes.`);
+    const e: MediaError = new Error(`Remote ${label} exceeded ${maxBytes} bytes.`);
     e.code = 'payload_too_large';
     e.statusCode = 422;
     throw e;
   }
 
-  let bytes;
+  let bytes: Buffer;
   try {
     bytes = await response.buffer();
   } catch (err) {
-    const tooLarge = err?.type === 'max-size';
-    const e = new Error(
+    const tooLarge = (err as ErrorLike | null | undefined)?.type === 'max-size';
+    const e: MediaError = new Error(
       tooLarge ? `Remote ${label} exceeded ${maxBytes} bytes.` : `Remote ${label} could not be read.`
     );
     e.code = tooLarge ? 'payload_too_large' : 'upstream_unavailable';
@@ -235,14 +273,14 @@ async function fetchRemoteMediaWith({ mediaUrl, acceptHeader, maxBytes, sniffFn,
   }
 
   if (bytes.byteLength === 0) {
-    const e = new Error(`Remote ${label} response was empty.`);
+    const e: MediaError = new Error(`Remote ${label} response was empty.`);
     e.code = 'invalid_media';
     e.statusCode = 422;
     throw e;
   }
 
   if (bytes.byteLength > maxBytes) {
-    const e = new Error(`Remote ${label} exceeded ${maxBytes} bytes.`);
+    const e: MediaError = new Error(`Remote ${label} exceeded ${maxBytes} bytes.`);
     e.code = 'payload_too_large';
     e.statusCode = 422;
     throw e;
@@ -253,7 +291,7 @@ async function fetchRemoteMediaWith({ mediaUrl, acceptHeader, maxBytes, sniffFn,
   const mimeType = chooseMimeFn(headerMime, sniffedMime);
 
   if (!mimeType) {
-    const e = new Error(`Remote ${label} has an unsupported or mismatched MIME type.`);
+    const e: MediaError = new Error(`Remote ${label} has an unsupported or mismatched MIME type.`);
     e.code = 'unsupported_media_type';
     e.statusCode = 415;
     throw e;
@@ -272,7 +310,99 @@ const RECIPIENT_FIELDS = ['to', 'cc', 'bto', 'bcc'];
 // Limit concurrent remote actor resolution to avoid overwhelming the remote-fetch pool
 const MAX_CONCURRENT_RESOLUTIONS = 10;
 
-module.exports = {
+/** An activity, as the actions and the methods read it. */
+type Activity = Record<string, unknown> & { id?: unknown; type?: unknown; actor?: unknown };
+/** A delivery to a remote server, as resolveOutbound answers it. */
+interface Delivery {
+  actor: string;
+  targetDomain: string;
+  recipients: string[];
+  sharedInbox?: string;
+}
+/** A remote actor, as activitypub.actor.get answers it. */
+interface ActorDocument {
+  inbox?: string;
+  endpoints?: { sharedInbox?: string };
+}
+/** The result of one inbox of a batched inbound delivery. */
+interface InboxResult {
+  targetInbox: string;
+  status: number;
+  error?: string;
+  benchmarkAccepted?: boolean;
+  reason?: string;
+}
+/** The parameters of the actions. */
+interface BridgeParams {
+  targetInbox?: unknown;
+  targetInboxes?: unknown;
+  activity?: Activity;
+  verifiedActorUri?: unknown;
+  receivedAt?: unknown;
+  remoteIp?: unknown;
+  benchmark?: unknown;
+  actorUri?: unknown;
+  mediaUrl?: unknown;
+  maxBytes?: unknown;
+}
+/** Options of a Moleculer call, as the service passes them. */
+interface CallOptions {
+  meta: Record<string, unknown>;
+}
+/** The parts of a Moleculer Context the actions and the methods use. */
+interface BridgeContext {
+  params?: BridgeParams;
+  meta: { $statusCode?: number; $responseHeaders?: Record<string, string> };
+  call: <T = unknown>(action: string, params: Record<string, unknown>, opts?: CallOptions) => Promise<T>;
+}
+/** An HTTP request, as the route hook reads it. */
+interface RouteRequest {
+  headers: Record<string, string | undefined>;
+}
+/** What receiveInboundBatch delivers. */
+interface BatchInput {
+  targetInboxes: unknown[];
+  activity: Activity;
+  verifiedActorUri: string;
+  remoteIp: string;
+  benchmarkMode: boolean;
+}
+/** The parts of the service the actions, the methods and started() use. */
+interface BridgeServiceThis {
+  settings: {
+    auth: { bearerToken: string };
+    routePath: string;
+    maxRecipientUris: number;
+    maxDeliveries: number;
+    maxActivityBytes: number;
+    localInboxOrigins: string;
+  };
+  broker: { call: (action: string, params: Record<string, unknown>) => Promise<unknown> };
+  logger: {
+    info: (message: string, details?: Record<string, unknown>) => void;
+    warn: (message: string, details?: Record<string, unknown>) => void;
+    error: (message: string, details?: Record<string, unknown>) => void;
+  };
+  isMissingInboxOwnerError: (err: ErrorLike | null | undefined) => boolean;
+  parseBooleanLike: (value: unknown) => boolean;
+  extractActivityActorUri: (activity: Activity) => string | null;
+  hashRemoteIp: (remoteIp: string) => string;
+  getAllowedInboxOrigins: () => Set<string>;
+  receiveInboundBatch: (ctx: BridgeContext, input: BatchInput) => Promise<unknown>;
+  normalizeTrustedInboxUrl: (value: unknown) => string | null;
+  parseBearerToken: (authHeader: string) => string | null;
+  safeTokenEquals: (expected: string, provided: string | null) => boolean;
+  normalizeMediaUrl: (value: unknown) => string | null;
+  normalizeAbsoluteUrl: (value: unknown, fieldName: string) => string;
+  extractRecipientUris: (activity: Activity) => string[];
+  resolveRemoteDeliveries: (ctx: BridgeContext, recipientUris: string[]) => Promise<Delivery[]>;
+  normalizeOptionalAbsoluteUrl: (value: unknown) => string | undefined;
+  isFollowActivity: (activity: Activity) => boolean;
+  resolveFollowDeliveries: (ctx: BridgeContext, actorUri: string, activity: Activity) => Promise<Delivery[]>;
+  isLikelyLocalDelivery: (actorUri: string, delivery: Delivery) => boolean;
+}
+
+export const InternalActivityPubBridgeApiService = {
   name: 'internal-activitypub-bridge-api',
 
   dependencies: ['api', 'activitypub.actor', 'followable'],
@@ -288,7 +418,7 @@ module.exports = {
     localInboxOrigins: String(process.env.AP_BRIDGE_LOCAL_INBOX_ORIGINS || '')
   },
 
-  async started() {
+  async started(this: BridgeServiceThis) {
     const bearerToken = this.settings.auth.bearerToken;
 
     if (!bearerToken) {
@@ -302,7 +432,7 @@ module.exports = {
         authorization: false,
         authentication: false,
         bodyParsers: { json: { strict: false, limit: '512kb' } },
-        onBeforeCall: (ctx, route, req) => {
+        onBeforeCall: (ctx: BridgeContext, route: unknown, req: RouteRequest) => {
           const authHeader = (req.headers.authorization || req.headers.Authorization || '').trim();
           const token = this.parseBearerToken(authHeader);
           if (!this.safeTokenEquals(bearerToken, token)) {
@@ -333,8 +463,8 @@ module.exports = {
 
   actions: {
     receiveInbound: {
-      async handler(ctx) {
-        const { targetInbox, targetInboxes, activity, verifiedActorUri, receivedAt, remoteIp, benchmark } =
+      async handler(this: BridgeServiceThis, ctx: BridgeContext) {
+        const { targetInbox, targetInboxes, activity, verifiedActorUri, receivedAt, remoteIp, benchmark }: BridgeParams =
           ctx.params || {};
         const benchmarkMode = this.parseBooleanLike(benchmark);
 
@@ -363,7 +493,7 @@ module.exports = {
           ctx.meta.$statusCode = 400;
           return { error: 'invalid_request', message: 'verifiedActorUri is required' };
         }
-        if (!Number.isFinite(receivedAt) || receivedAt <= 0) {
+        if (!Number.isFinite(receivedAt) || (receivedAt as number) <= 0) {
           ctx.meta.$statusCode = 400;
           return { error: 'invalid_request', message: 'receivedAt must be a number (timestamp)' };
         }
@@ -395,7 +525,7 @@ module.exports = {
           ctx.meta.$statusCode = 202;
           return { success: true };
         } catch (err) {
-          if (benchmarkMode && this.isMissingInboxOwnerError(err)) {
+          if (benchmarkMode && this.isMissingInboxOwnerError(err as ErrorLike)) {
             this.logger.warn('[ActivityPubBridgeApi] Benchmark inbound accepted despite missing inbox owner', {
               activityId: activity.id,
               targetInbox: normalizedTargetInbox
@@ -405,24 +535,24 @@ module.exports = {
           }
 
           this.logger.error('[ActivityPubBridgeApi] Failed to deliver inbound activity', {
-            error: err.message,
+            error: (err as ErrorLike).message,
             activityId: activity.id,
             targetInbox: normalizedTargetInbox
           });
 
-          if (err.code === 404 || err.type === 'NOT_FOUND') {
+          if ((err as ErrorLike).code === 404 || (err as ErrorLike).type === 'NOT_FOUND') {
             ctx.meta.$statusCode = 404;
-            return { success: false, error: 'not_found', message: err.message };
+            return { success: false, error: 'not_found', message: (err as ErrorLike).message };
           }
 
           ctx.meta.$statusCode = 500;
-          return { success: false, error: 'processing_error', message: err.message };
+          return { success: false, error: 'processing_error', message: (err as ErrorLike).message };
         }
       }
     },
 
     resolveOutbound: {
-      async handler(ctx) {
+      async handler(this: BridgeServiceThis, ctx: BridgeContext) {
         const actorUri = this.normalizeAbsoluteUrl(ctx.params?.actorUri, 'actorUri');
         const activity = ctx.params?.activity;
 
@@ -446,7 +576,7 @@ module.exports = {
     },
 
     resolveMedia: {
-      async handler(ctx) {
+      async handler(this: BridgeServiceThis, ctx: BridgeContext) {
         const mediaUrl = this.normalizeMediaUrl(ctx.params?.mediaUrl);
         if (!mediaUrl) {
           ctx.meta.$statusCode = 400;
@@ -468,28 +598,28 @@ module.exports = {
           ctx.meta.$statusCode = 200;
           return { ...result, resolvedAt: new Date().toISOString() };
         } catch (err) {
-          const code = err.code || 'processing_error';
-          const statusCode = err.statusCode || 500;
+          const code = (err as MediaError).code || 'processing_error';
+          const statusCode = (err as MediaError).statusCode || 500;
           if (statusCode < 500) {
             this.logger.warn('[ActivityPubBridgeApi] Attachment media resolution rejected', {
               mediaUrl,
               code,
-              error: err.message
+              error: (err as MediaError).message
             });
           } else {
             this.logger.error('[ActivityPubBridgeApi] Unexpected attachment media resolution failure', {
               mediaUrl,
-              error: err.message
+              error: (err as MediaError).message
             });
           }
           ctx.meta.$statusCode = statusCode;
-          return { error: code, message: err.message };
+          return { error: code, message: (err as MediaError).message };
         }
       }
     },
 
     resolveProfileMedia: {
-      async handler(ctx) {
+      async handler(this: BridgeServiceThis, ctx: BridgeContext) {
         const mediaUrl = this.normalizeMediaUrl(ctx.params?.mediaUrl);
         if (!mediaUrl) {
           ctx.meta.$statusCode = 400;
@@ -510,29 +640,29 @@ module.exports = {
           ctx.meta.$statusCode = 200;
           return { ...result, resolvedAt: new Date().toISOString() };
         } catch (err) {
-          const code = err.code || 'processing_error';
-          const statusCode = err.statusCode || 500;
+          const code = (err as MediaError).code || 'processing_error';
+          const statusCode = (err as MediaError).statusCode || 500;
           if (statusCode < 500) {
             this.logger.warn('[ActivityPubBridgeApi] Profile media resolution rejected', {
               mediaUrl,
               code,
-              error: err.message
+              error: (err as MediaError).message
             });
           } else {
             this.logger.error('[ActivityPubBridgeApi] Unexpected profile media resolution failure', {
               mediaUrl,
-              error: err.message
+              error: (err as MediaError).message
             });
           }
           ctx.meta.$statusCode = statusCode;
-          return { error: code, message: err.message };
+          return { error: code, message: (err as MediaError).message };
         }
       }
     }
   },
 
   methods: {
-    isMissingInboxOwnerError(err) {
+    isMissingInboxOwnerError(err: ErrorLike | null | undefined) {
       if (!err) return false;
       if (err.code === 404 || err.type === 'NOT_FOUND') return true;
       const message = String(err.message || '');
@@ -542,14 +672,14 @@ module.exports = {
       return false;
     },
 
-    parseBooleanLike(value) {
+    parseBooleanLike(value: unknown) {
       if (value === true || value === 1) return true;
       if (typeof value !== 'string') return false;
       const normalized = value.trim().toLowerCase();
       return normalized === '1' || normalized === 'true' || normalized === 'yes';
     },
 
-    extractActivityActorUri(activity) {
+    extractActivityActorUri(activity: Activity) {
       if (typeof activity?.actor === 'string' && activity.actor.length > 0) {
         return activity.actor;
       }
@@ -557,16 +687,16 @@ module.exports = {
       if (
         activity?.actor &&
         typeof activity.actor === 'object' &&
-        typeof activity.actor.id === 'string' &&
-        activity.actor.id.length > 0
+        typeof (activity.actor as { id?: unknown }).id === 'string' &&
+        (activity.actor as { id: string }).id.length > 0
       ) {
-        return activity.actor.id;
+        return (activity.actor as { id: string }).id;
       }
 
       return null;
     },
 
-    hashRemoteIp(remoteIp) {
+    hashRemoteIp(remoteIp: string) {
       return crypto
         .createHash('sha256')
         .update(String(remoteIp || ''), 'utf8')
@@ -574,7 +704,7 @@ module.exports = {
         .slice(0, 16);
     },
 
-    getAllowedInboxOrigins() {
+    getAllowedInboxOrigins(this: BridgeServiceThis) {
       const fromEnv = String(this.settings.localInboxOrigins || '')
         .split(',')
         .map(value => value.trim())
@@ -589,7 +719,7 @@ module.exports = {
         .map(value => String(value || '').trim())
         .filter(Boolean);
 
-      const allowed = new Set();
+      const allowed = new Set<string>();
       for (const origin of [...defaults, ...fromEnv]) {
         try {
           const parsed = new URL(origin);
@@ -610,9 +740,13 @@ module.exports = {
      * runs the side-effects job once, and still writes each recipient's Pod. Returns HTTP 200 with a
      * result per inbox, each with its own status, keyed by the URL exactly as the sidecar sent it.
      */
-    async receiveInboundBatch(ctx, { targetInboxes, activity, verifiedActorUri, remoteIp, benchmarkMode }) {
-      const results = [];
-      const trusted = [];
+    async receiveInboundBatch(
+      this: BridgeServiceThis,
+      ctx: BridgeContext,
+      { targetInboxes, activity, verifiedActorUri, remoteIp, benchmarkMode }: BatchInput
+    ) {
+      const results: InboxResult[] = [];
+      const trusted: { value: unknown; normalized: string }[] = [];
       for (const value of targetInboxes) {
         const normalized = this.normalizeTrustedInboxUrl(value);
         if (normalized) trusted.push({ value, normalized });
@@ -624,7 +758,7 @@ module.exports = {
       );
       if (trusted.length > 0) {
         try {
-          const delivered = await ctx.call(
+          const delivered = await ctx.call<{ results?: InboxResult[] } | null | undefined>(
             'apdm.inbound-batch.deliver',
             { collectionUris: trusted.map(item => item.normalized), activity },
             { meta: { webId: verifiedActorUri, skipSignatureValidation: true } }
@@ -635,29 +769,29 @@ module.exports = {
             const accepted = benchmarkMode && result.status === 404;
             results.push(
               accepted
-                ? { targetInbox: value, status: 202, benchmarkAccepted: true, reason: 'not_found' }
-                : { ...result, targetInbox: value }
+                ? { targetInbox: value as string, status: 202, benchmarkAccepted: true, reason: 'not_found' }
+                : { ...result, targetInbox: value as string }
             );
           }
         } catch (err) {
           this.logger.error('[ActivityPubBridgeApi] Failed to deliver inbound batch', {
-            error: err.message,
+            error: (err as ErrorLike).message,
             activityId: activity.id,
             inboxes: trusted.length
           });
-          const status = Number(err.code) >= 400 && Number(err.code) < 600 ? Number(err.code) : 500;
-          for (const { value } of trusted) results.push({ targetInbox: value, status, error: err.message });
+          const status = Number((err as ErrorLike).code) >= 400 && Number((err as ErrorLike).code) < 600 ? Number((err as ErrorLike).code) : 500;
+          for (const { value } of trusted) results.push({ targetInbox: value as string, status, error: (err as ErrorLike).message });
         }
       }
       ctx.meta.$statusCode = 200;
       return { success: results.every(result => result.status < 300), batch: true, results };
     },
 
-    normalizeTrustedInboxUrl(value) {
+    normalizeTrustedInboxUrl(this: BridgeServiceThis, value: unknown) {
       const normalized = String(value || '').trim();
       if (!normalized) return null;
 
-      let parsed;
+      let parsed: URL;
       try {
         parsed = new URL(normalized);
       } catch {
@@ -673,15 +807,15 @@ module.exports = {
       return parsed.toString();
     },
 
-    parseBearerToken(authHeader) {
+    parseBearerToken(authHeader: string) {
       if (!authHeader || typeof authHeader !== 'string') return null;
       // Case-insensitive scheme matching; single non-whitespace token value
       const match = /^Bearer\s+(\S+)$/i.exec(authHeader.trim());
       if (!match) return null;
-      return match[1];
+      return match[1] as string;
     },
 
-    safeTokenEquals(expected, provided) {
+    safeTokenEquals(expected: string, provided: string | null) {
       if (!expected || !provided) return false;
       const exp = Buffer.from(String(expected), 'utf8');
       const got = Buffer.from(String(provided), 'utf8');
@@ -695,10 +829,10 @@ module.exports = {
      * Normalise a media URL for resolve-media / resolve-profile-media.
      * Allows https:// anywhere and http:// only on localhost.
      */
-    normalizeMediaUrl(value) {
+    normalizeMediaUrl(value: unknown) {
       const normalized = String(value || '').trim();
       if (!normalized) return null;
-      let parsed;
+      let parsed: URL;
       try {
         parsed = new URL(normalized);
       } catch {
@@ -712,10 +846,10 @@ module.exports = {
       return null;
     },
 
-    normalizeAbsoluteUrl(value, fieldName) {
+    normalizeAbsoluteUrl(value: unknown, fieldName: string) {
       const normalized = String(value || '').trim();
       if (!normalized) return '';
-      let parsed;
+      let parsed: URL;
       try {
         parsed = new URL(normalized);
       } catch {
@@ -727,8 +861,8 @@ module.exports = {
       return parsed.toString();
     },
 
-    extractRecipientUris(activity) {
-      const values = new Set();
+    extractRecipientUris(this: BridgeServiceThis, activity: Activity) {
+      const values = new Set<string>();
 
       for (const field of RECIPIENT_FIELDS) {
         const raw = activity?.[field];
@@ -750,8 +884,11 @@ module.exports = {
       return [...values];
     },
 
-    async resolveRemoteDeliveries(ctx, recipientUris) {
-      const grouped = new Map();
+    async resolveRemoteDeliveries(this: BridgeServiceThis, ctx: BridgeContext, recipientUris: string[]) {
+      const grouped = new Map<
+        string,
+        { actor: string; targetDomain: string; recipients: Set<string>; sharedInbox: string | undefined }
+      >();
 
       // Process in bounded concurrent batches to avoid overwhelming the actor-fetch pool
       for (let i = 0; i < recipientUris.length; i += MAX_CONCURRENT_RESOLUTIONS) {
@@ -760,10 +897,12 @@ module.exports = {
         await Promise.all(
           batch.map(async recipientUri => {
             try {
-              const isLocal = await ctx.call('activitypub.actor.isLocal', { actorUri: recipientUri });
+              const isLocal = await ctx.call<boolean>('activitypub.actor.isLocal', { actorUri: recipientUri });
               if (isLocal) return;
 
-              const actorDoc = await ctx.call('activitypub.actor.get', { actorUri: recipientUri });
+              const actorDoc = await ctx.call<ActorDocument | null | undefined>('activitypub.actor.get', {
+                actorUri: recipientUri
+              });
               if (!actorDoc) return;
 
               const rawInbox = actorDoc.endpoints?.sharedInbox || actorDoc.inbox;
@@ -787,14 +926,14 @@ module.exports = {
             } catch (error) {
               this.logger.warn('[ActivityPubBridgeApi] Failed to resolve recipient', {
                 recipientUri,
-                error: error?.message || String(error)
+                error: (error as ErrorLike | null | undefined)?.message || String(error)
               });
             }
           })
         );
       }
 
-      const deliveries = [];
+      const deliveries: Delivery[] = [];
       for (const item of grouped.values()) {
         deliveries.push({
           actor: item.actor,
@@ -811,7 +950,7 @@ module.exports = {
       return deliveries;
     },
 
-    normalizeOptionalAbsoluteUrl(value) {
+    normalizeOptionalAbsoluteUrl(this: BridgeServiceThis, value: unknown) {
       if (!value) return undefined;
       try {
         return this.normalizeAbsoluteUrl(value, 'url');
@@ -820,13 +959,13 @@ module.exports = {
       }
     },
 
-    isFollowActivity(activity) {
+    isFollowActivity(activity: Activity) {
       const type = activity?.type || activity?.['@type'];
       return type === 'Follow';
     },
 
-    async resolveFollowDeliveries(ctx, actorUri, activity) {
-      const resolved = await ctx.call('followable.resolveFollowActivityDelivery', {
+    async resolveFollowDeliveries(this: BridgeServiceThis, ctx: BridgeContext, actorUri: string, activity: Activity) {
+      const resolved = await ctx.call<{ delivery: Delivery }>('followable.resolveFollowActivityDelivery', {
         activity,
         recursionLimit: 1,
         requireFollowersCollection: true,
@@ -840,10 +979,10 @@ module.exports = {
       return [resolved.delivery];
     },
 
-    isLikelyLocalDelivery(actorUri, delivery) {
+    isLikelyLocalDelivery(actorUri: string, delivery: Delivery) {
       try {
         const actorOrigin = new URL(actorUri).origin;
-        const inboxOrigin = new URL(delivery.recipients[0]).origin;
+        const inboxOrigin = new URL(delivery.recipients[0] as string).origin;
         return actorOrigin === inboxOrigin;
       } catch {
         return false;
@@ -851,3 +990,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default InternalActivityPubBridgeApiService;

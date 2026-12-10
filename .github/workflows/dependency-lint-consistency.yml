@@ -40,6 +40,8 @@ jobs:
         run: node pod-provider/backend/candidates/glob-brace-compatibility.cjs
       - name: Exercise legacy-rdfa-xml-compatibility
         run: node pod-provider/backend/candidates/legacy-rdfa-xml-compatibility.cjs
+      - name: Exercise scoped legacy Link parser and editor tempfile compatibility
+        run: node pod-provider/backend/candidates/legacy-link-tempfile-compatibility.cjs
       - name: Install Yarn workspaces and documentation
         run: |
           npx --yes yarn@1.22.22 --cwd app-framework install --frozen-lockfile --ignore-scripts --non-interactive

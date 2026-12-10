@@ -117,12 +117,12 @@ export const AccessAuthorizationsService = {
      */
     async generateFromAccessNeedGroups(this: AccessAuthorizationsServiceThis, ctx: AccessAuthorizationsContext) {
       const { accessNeedGroups, acceptedAccessNeeds, acceptedSpecialRights, podOwner, appUri } = ctx.params;
-      let accessAuthorizationsUris: unknown[] = [];
+      const accessAuthorizationsUris: unknown[] = [];
 
       for (const accessNeedGroupUri of arrayOf(accessNeedGroups)) {
         const accessNeedGroup = await ctx.call<LdResource>('ldp.remote.get', { resourceUri: accessNeedGroupUri });
-        let dataAuthorizationsUris: unknown[] = [];
-        let specialRightsUris: unknown[] = [];
+        const dataAuthorizationsUris: unknown[] = [];
+        const specialRightsUris: unknown[] = [];
 
         if (acceptedAccessNeeds) {
           for (const accessNeedUri of arrayOf(accessNeedGroup['interop:hasAccessNeed'])) {
@@ -457,7 +457,7 @@ export const AccessAuthorizationsService = {
         );
 
         // Get DataGrants corresponding to DataAuthorizations
-        let dataGrantsUris = [];
+        const dataGrantsUris = [];
         for (const dataAuthorizationUri of arrayOf(ctx.params.resource['interop:hasDataAuthorization'])) {
           const grant = await ctx.call<LdResource | null | undefined>('data-grants.getByDataAuthorization', {
             dataAuthorizationUri, podOwner, appUri: ctx.params.resource['interop:grantee']

@@ -14,8 +14,8 @@ const { ServiceBroker } = require('moleculer');
 const AS_CONTEXT_DOCUMENT = require('../config/context-as.json');
 const InboxService = require('@semapps/activitypub/dist/services/activitypub/subservices/inbox.js').default;
 const RemoteStoreAction = require('@semapps/ldp/dist/services/remote/actions/store.js').default;
-const InboundBatchService = require('../services/apdm-inbound-batch.service');
-const LocalWriteService = require('../services/apdm-local-write.service');
+const { ApdmInboundBatchService: InboundBatchService } = require('../services/apdm-inbound-batch.service.mts');
+const { ApdmLocalWriteService: LocalWriteService } = require('../services/apdm-local-write.service.mts');
 const { InboundEmbedCheckMiddleware } = require('../middlewares/inbound-embed-check.mts');
 const { ActorBindingMiddleware } = require('../middlewares/actor-binding.mts');
 const {

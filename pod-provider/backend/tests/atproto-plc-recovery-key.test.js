@@ -44,6 +44,14 @@ class MemoryRedis {
     }
     return removed;
   }
+  async incr(key) {
+    const value = Number(this.values.get(key) || 0) + 1;
+    this.values.set(key, String(value));
+    return value;
+  }
+  async pexpire(key) {
+    return this.values.has(key) ? 1 : 0;
+  }
   async exists(...keys) {
     return keys.filter(key => this.values.has(key)).length;
   }
@@ -518,6 +526,40 @@ describe('the mailed code', () => {
     await expect(provider.asSidecar('signPlcOperation', { ...body, token })).rejects.toMatchObject({
       type: 'InvalidToken'
     });
+  });
+
+  test('wrong tries made at the same time are each counted', async () => {
+    const provider = makeProvider();
+    await provider.createIdentity();
+    const user = await P256Keypair.create();
+    const body = { rotationKeys: [user.did(), provider.rotationDidKey()] };
+    const token = await provider.requestToken();
+    const tries = await Promise.allSettled(
+      Array.from({ length: 6 }, () => provider.asSidecar('signPlcOperation', { ...body, token: 'AAAAA-AAAAA' }))
+    );
+    expect(tries.every(item => item.status === 'rejected' && item.reason.type === 'InvalidToken')).toBe(true);
+    await expect(provider.asSidecar('signPlcOperation', { ...body, token })).rejects.toMatchObject({
+      type: 'InvalidToken'
+    });
+    expect(provider.calls.filter(action => action === 'signing.signAtprotoPlcUpdate')).toHaveLength(0);
+  });
+
+  test('a used code is not brought back by a wrong try made at the same time', async () => {
+    const provider = makeProvider();
+    await provider.createIdentity();
+    const user = await P256Keypair.create();
+    const body = { rotationKeys: [user.did(), provider.rotationDidKey()] };
+    const token = await provider.requestToken();
+    const [good, wrong] = await Promise.allSettled([
+      provider.asSidecar('signPlcOperation', { ...body, token }),
+      provider.asSidecar('signPlcOperation', { ...body, token: 'AAAAA-AAAAA' })
+    ]);
+    expect(good.status).toBe('fulfilled');
+    expect(wrong).toMatchObject({ status: 'rejected', reason: { type: 'InvalidToken' } });
+    await expect(provider.asSidecar('signPlcOperation', { ...body, token })).rejects.toMatchObject({
+      type: 'InvalidToken'
+    });
+    expect(provider.calls.filter(action => action === 'signing.signAtprotoPlcUpdate')).toHaveLength(1);
   });
 
   test('needs an address to mail it to, and is rate limited', async () => {

@@ -3,8 +3,8 @@
  * (packages/pds/src/account-manager/helpers/email-token.ts): ten random base32 characters shown as XXXXX-XXXXX,
  * compared case-insensitively, valid for 15 minutes and used once.
  *
- * Unlike the reference PDS, which keeps the token itself, only a keyed SHA-256 of it is stored: the token is never
- * written anywhere but the mail.
+ * Unlike the reference PDS, which keeps the token itself, only a SHA-256 of it (bound to the DID, not keyed) is
+ * stored: the token is never written anywhere but the mail.
  */
 import crypto from 'node:crypto';
 

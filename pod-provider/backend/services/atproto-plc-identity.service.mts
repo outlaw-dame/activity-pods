@@ -109,12 +109,11 @@ export interface PlcOperationEvent {
 }
 /** confirmed or failed in the directory, or signed at the user's request (and not submitted by us). */
 type NoticeStatus = 'confirmed' | 'failed' | 'signed';
-/** What the token store keeps: a hash of the token, never the token. */
+/** What the token store keeps: a hash of the token, never the token. Tries are counted under their own key. */
 interface StoredPlcToken {
   did: string;
   hash: string;
   issuedAt: number;
-  attempts: number;
 }
 /** One in-app notice. */
 export interface PlcNotice {
@@ -451,8 +450,7 @@ export const AtprotoPlcIdentityService = {
         const record: StoredPlcToken = {
           did,
           hash: hashPlcOperationToken(did, token),
-          issuedAt: Date.now(),
-          attempts: 0
+          issuedAt: Date.now()
         };
         // Kept past its expiry so a late try answers ExpiredToken rather than InvalidToken.
         await redis.set(
@@ -908,7 +906,11 @@ export const AtprotoPlcIdentityService = {
       return binding;
     },
 
-    /** Checks the mailed token and uses it up (atomically: of two requests with the same token, one gets it). */
+    /**
+     * Checks the mailed token and uses it up (atomically: of two requests with the same token, one gets it). Each try
+     * is counted with INCR before it is compared, on a counter of this token alone: tries made at the same time are
+     * each counted, and a try never writes the token record back (which could bring back a token just used up).
+     */
     async consumeOperationToken(this: IdentityServiceThis, canonicalAccountId: string, did: string, token: unknown) {
       const redis = this.requireRedis();
       const key = this.tokenKey(canonicalAccountId);
@@ -921,12 +923,16 @@ export const AtprotoPlcIdentityService = {
       }
       const invalid = () => new MoleculerError('Token is invalid', 400, 'InvalidToken');
       if (!record || record.did !== did || typeof record.hash !== 'string') throw invalid();
+      const attemptsKey = `${key}:tries:${Number(record.issuedAt) || 0}:${record.hash.slice(0, 16)}`;
+      const tries = await redis.incr(attemptsKey);
+      if (tries === 1) await redis.pexpire(attemptsKey, PLC_OPERATION_TOKEN_TTL_MS * 4);
+      if (tries > PLC_OPERATION_TOKEN_MAX_ATTEMPTS) {
+        await redis.del(key);
+        throw invalid();
+      }
       const normalized = normalizePlcOperationToken(token);
       if (!normalized || !sameTokenHash(record.hash, hashPlcOperationToken(did, normalized))) {
-        const attempts = (Number(record.attempts) || 0) + 1;
-        const keepMs = record.issuedAt + PLC_OPERATION_TOKEN_TTL_MS * 4 - Date.now();
-        if (attempts >= PLC_OPERATION_TOKEN_MAX_ATTEMPTS || keepMs <= 0) await redis.del(key);
-        else await redis.set(key, JSON.stringify({ ...record, attempts }), 'PX', keepMs);
+        if (tries >= PLC_OPERATION_TOKEN_MAX_ATTEMPTS) await redis.del(key);
         throw invalid();
       }
       if (Date.now() - record.issuedAt > PLC_OPERATION_TOKEN_TTL_MS) {

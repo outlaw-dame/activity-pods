@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
 """Disposable exact-head reconciliation; no remote write or application execution."""
-import difflib
 import json
 import pathlib
 import re
 import subprocess
 import sys
 
-HOSTED = "485817a1d92015b9e8f1a4fdf162f0c10a24fbb4"
+HOSTED = "12d3ecd870134968b6ed942b56d5afbc411d2b41"
 MASTER = "4b68d5d0663f2ec4691a24602edc64f671da84f6"
 REPORT = pathlib.Path(sys.argv[1])
 ROOT = pathlib.Path.cwd()
@@ -135,25 +134,33 @@ for change in changes:
         except subprocess.CalledProcessError:
             continue
         sources.append((ref, old_path, lines))
-    # Match actual output to both parents, preferring the longest slice.
-    # All offsets are zero-based line indices; literal fragments retain LF.
-    matches = {}
+    # Reuse moved lines from either parent as well as unchanged blocks.
+    # Bound lookup to lines actually present in the two exact parent blobs.
+    # Prefer the longest contiguous slice; avoid bulky literal lockfile blocks.
+    positions = {}
     for i, (_, _, lines) in enumerate(sources):
-        for a, b, n in difflib.SequenceMatcher(None, lines, target, autojunk=False).get_matching_blocks():
-            if n and (b not in matches or n > matches[b][2]):
-                matches[b] = (i, a, n)
+        for start, line in enumerate(lines):
+            positions.setdefault(line, []).append((i, start))
     ops = []
     pos = 0
     literal = []
     while pos < len(target):
-        match = matches.get(pos)
-        if match:
+        best = None
+        for index, start in positions.get(target[pos], []):
+            lines = sources[index][2]
+            count = 1
+            while pos+count < len(target) and start+count < len(lines) and lines[start+count] == target[pos+count]:
+                count += 1
+            if best is None or count > best[2]:
+                best = (index, start, count)
+            if count == len(target)-pos:
+                break
+        if best:
             if literal:
                 ops.append(["literal", "".join(literal)])
                 literal = []
-            index, start, count = match
-            ops.append([index, start, count])
-            pos += count
+            ops.append(list(best))
+            pos += best[2]
         else:
             literal.append(target[pos])
             pos += 1

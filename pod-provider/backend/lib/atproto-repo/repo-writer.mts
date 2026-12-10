@@ -757,7 +757,9 @@ export class RepoWriter {
         after = last.cid;
       }
     }
+    let started = false;
     async function* chunks() {
+      started = true;
       try {
         yield* writeCarStream(parseCid(opened.head.cid), blocks());
       } finally {
@@ -765,7 +767,27 @@ export class RepoWriter {
         release();
       }
     }
-    return { root: opened.head.cid, rev: opened.head.rev, chunks: chunks() };
+    const stream = chunks();
+    // return() on a generator that never started does not run its finally block: release here, or an export abandoned
+    // before its first chunk would hold its slot, its snapshot and the Pod's handle until streamMaxMs.
+    // (throw() likewise: a Node Readable destroyed with an error calls it.)
+    const releaseIfNotStarted = () => {
+      if (!started) {
+        clearTimeout(timer);
+        release();
+      }
+    };
+    const returnStream = stream.return.bind(stream);
+    const throwStream = stream.throw.bind(stream);
+    stream.return = value => {
+      releaseIfNotStarted();
+      return returnStream(value);
+    };
+    stream.throw = error => {
+      releaseIfNotStarted();
+      return throwStream(error);
+    };
+    return { root: opened.head.cid, rev: opened.head.rev, chunks: stream };
   }
 
   /**

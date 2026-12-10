@@ -888,6 +888,24 @@ describe('getRepo', () => {
     await expect(limited.openCarStream({ did })).resolves.toBeDefined();
     store.close();
   });
+
+  test('a stream abandoned before its first chunk frees its slot and the Pod at once', async () => {
+    const { store, writer, did } = await setup({ writerOptions: { maxConcurrentStreams: 1 } });
+    const unread = await writer.openCarStream({ did });
+    await unread.chunks.return(undefined);
+    // The slot is free again.
+    const next = await writer.openCarStream({ did });
+    // A Node Readable over it, destroyed with an error before it was read (what a failed transfer does).
+    const { Readable } = require('node:stream');
+    const readable = Readable.from(next.chunks);
+    readable.on('error', () => undefined);
+    readable.destroy(new Error('transfer failed'));
+    await new Promise(resolve => readable.once('close', resolve));
+    const last = await writer.openCarStream({ did });
+    await last.chunks.return(undefined);
+    await expect(writer.deleteRepo({ did })).resolves.toMatchObject({ deleted: true });
+    store.close();
+  });
 });
 
 describe('internal HTTP endpoint', () => {

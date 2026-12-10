@@ -5,7 +5,8 @@
  */
 import crypto from 'node:crypto';
 import manifest from '../hosted-sai-manifest.js';
-const {assertHostedSelection}=manifest;
+const {assertHostedGroupApproval}=manifest;
+import releaseMode from '../../utils/paper-release-mode.js';
 
 const INTEROP='http://www.w3.org/ns/solid/interop#';
 const APODS='http://activitypods.org/ns/core#';
@@ -66,14 +67,9 @@ function bindingUri(row,name){
  * evidence and SQL receipt schemas are qualified. No grant is created here.
  */
 export function hostedSpecialRightsEvidenceScope({owner,approval,acceptedAccessNeeds,acceptedSpecialRights}={}){
-  guard();
-  const snapshot=assertHostedSelection(approval,{appUri:approval?.manifest?.appUri,acceptedAccessNeeds,acceptedSpecialRights});
-  if(acceptedAccessNeeds.length!==0||acceptedSpecialRights.length===0)fail();
-  const groups=snapshot.manifest.groups.filter(g=>g.rights.some(r=>acceptedSpecialRights.includes(r)));
-  if(groups.length!==1||groups[0].needs.length!==0)fail();
-  const group=groups[0],expand=r=>APODS+r.slice('apods:'.length);
-  // Existing canonical SQL requires nonempty mandatory rights in one group.
-  if(group.necessity!=='required')fail();
+  if(!releaseMode.isHostedStaging())guard();
+  const snapshot=assertHostedGroupApproval(approval,{appUri:approval?.manifest?.appUri,acceptedAccessNeeds,acceptedSpecialRights});
+  const group=snapshot.manifest.groups[0],expand=r=>APODS+r.slice('apods:'.length);
   return scope({owner,app:snapshot.manifest.appUri,needGroup:group.uri,
     requiredRights:group.rights.map(expand),optionalRights:[],
     selectedRights:acceptedSpecialRights.map(expand),manifestRevision:snapshot.requirements.revision});
@@ -137,8 +133,21 @@ export function queryNativeSaiEvidence(config){
     '} LIMIT '+(MAX_ROWS+1)
   ].join('\n');
 }
-export function verifyNativeSaiEvidence(bindings,config){
-  guard();const s=scope(config);
+// Hosted mode may only use the strict manifest-derived readback. The old
+// disposable credential reader and v1 verification remain test-only.
+function hostedScope(config){
+  if(!releaseMode.isHostedStaging())fail('SAI_ACTIVATION_NOT_RELEASED');
+  const s=scope(config);
+  const required=manifest.HOSTED_GROUP_RIGHTS.map(r=>APODS+r.slice('apods:'.length));
+  if(!s.selectedRights||s.optionalRights.length!==0||
+     JSON.stringify(s.requiredRights)!==JSON.stringify(required)||
+     JSON.stringify(s.selectedRights)!==JSON.stringify(required))fail();
+  return s;
+}
+export function queryHostedNativeSaiEvidence(config){return exactRegistrationQuery(hostedScope(config));}
+export function verifyHostedNativeSaiEvidence(bindings,config){return verifyEvidence(bindings,hostedScope(config));}
+export function verifyNativeSaiEvidence(bindings,config){guard();return verifyEvidence(bindings,scope(config));}
+function verifyEvidence(bindings,s){
   if(!Array.isArray(bindings)||bindings.length<1||bindings.length>MAX_ROWS)fail();
   const registrations=new Set(),grants=new Set(),rights=new Set();
   const registrySets=new Set(),registries=new Set();

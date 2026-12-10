@@ -245,6 +245,7 @@ async function assertReservationSqlPrivileges(pool, kind) {
     kind === 'native-identity' ? 'paper_hosted_native_identity_writer' :
     kind === 'identity-importer' ? 'paper_atproto_authority_importer' :
     kind === 'consent-issuer' ? 'paper_atproto_consent_issuer' :
+    kind === 'sai-attestor' ? 'paper_atproto_consent_attestor' :
     kind === 'genesis-projector' ? 'paper_provider_genesis_projector' :
     kind === 'genesis-attestor' ? 'paper_provider_genesis_attestor' : 'paper_account_proof_issuer';
   const result = await pool.query(`
@@ -336,11 +337,18 @@ const GENESIS_READ_SQL=Object.freeze({
 });
 const NATIVE_LOGINS=Object.freeze({
   'consent-issuer':'paper_atproto_consent_issuer_login',
+  'sai-attestor':'paper_atproto_consent_attestor_login',
   'identity-importer':'paper_atproto_authority_importer_login',
   'native-signup':'paper_hosted_native_signup_login','native-identity':'paper_hosted_native_identity_login',
   'genesis-projector':'paper_provider_genesis_projector_login','genesis-attestor':'paper_provider_genesis_attestor_login'
 });
 const NATIVE_SQL=Object.freeze({
+  'sai-attestor':Object.freeze({
+    'hosted_attest_native_sai(text,text,text,uuid,uuid,text,text,text,text,bytea)':
+      'SELECT paper_account_reservation_proof.hosted_attest_native_sai($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) AS ok',
+    'hosted_confirm_native_sai(text,text,text,uuid,uuid,text,text,text,text,bytea)':
+      'SELECT paper_account_reservation_proof.hosted_confirm_native_sai($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) AS ok'
+  }),
   'consent-issuer':Object.freeze({
     'hosted_begin_session_owner_consent(text,text,text,text,bytea)':
       'SELECT paper_account_reservation_proof.hosted_begin_session_owner_consent($1,$2,$3,$4,$5) AS ok'

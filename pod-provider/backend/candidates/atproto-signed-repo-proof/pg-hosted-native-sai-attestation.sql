@@ -1,0 +1,99 @@
+-- NONACTIVATED hosted-staging exact SAI attestation. Apply after hosted
+-- journal-bound consent and v3 bound enrollment, before granting any
+-- attestor login membership. Preserve the existing consent CAS and ledger.
+BEGIN;
+DO $fn$
+BEGIN
+  IF EXISTS(SELECT 1 FROM pg_catalog.pg_auth_members m JOIN pg_catalog.pg_roles r ON r.oid=m.roleid
+    WHERE r.rolname='paper_atproto_consent_attestor') THEN
+    RAISE EXCEPTION 'Local consent attestor still has members';
+  END IF;
+END $fn$;
+REVOKE EXECUTE ON FUNCTION paper_atproto_authority.attest_bound_owner_consent(uuid,uuid,text,text,bytea),
+  paper_atproto_authority.confirm_bound_owner_consent(uuid,uuid,text,text,bytea)
+  FROM paper_atproto_consent_attestor;
+REVOKE USAGE ON SCHEMA paper_atproto_authority FROM paper_atproto_consent_attestor;
+GRANT USAGE ON SCHEMA paper_account_reservation_proof TO paper_atproto_consent_attestor;
+
+-- Canonical manifest bytes, not a caller-asserted digest or a JSONB
+-- reserialization, must hash to the revision actually recorded at consent.
+-- The receipt currently qualifies only the three Group special rights.
+CREATE FUNCTION paper_account_reservation_proof.hosted_exact_sai_scope(
+  p_provider text,p_app text,p_app_uri text,p_reservation uuid,p_operation uuid,
+  p_owner text,p_registration text,p_manifest text,p_phase text
+) RETURNS boolean LANGUAGE plpgsql VOLATILE STRICT SECURITY DEFINER
+SET search_path=pg_catalog,pg_temp SET lock_timeout='2s' AS $fn$
+DECLARE b record; approved jsonb; group_doc jsonb;
+  required CONSTANT jsonb:='["apods:CreateGroup","apods:ManageMembers","apods:ReadGroups"]'::jsonb;
+  revision text;
+BEGIN
+  IF session_user::text<>'paper_atproto_consent_attestor_login' OR
+    p_phase NOT IN ('attest','confirm') OR octet_length(p_manifest) NOT BETWEEN 1 AND 65536 OR
+    p_app<>encode(sha256(convert_to('activitypods:approved-app:v1','UTF8')||decode('00','hex')||convert_to(p_app_uri,'UTF8')),'hex')
+  THEN RETURN false; END IF;
+  PERFORM paper_account_reservation_proof.hosted_scope_quota(p_provider,p_app);
+  PERFORM 1 FROM paper_account_reservation_proof.hosted_reservation_scopes
+    WHERE login_name='paper_hosted_native_identity_login' AND provider_id=p_provider AND app_client_id=p_app FOR SHARE;
+  IF NOT FOUND THEN RETURN false; END IF;
+  PERFORM 1 FROM paper_account_reservation_proof.hosted_reservation_scopes
+    WHERE login_name='paper_atproto_consent_issuer_login' AND provider_id=p_provider AND app_client_id=p_app FOR SHARE;
+  IF NOT FOUND THEN RETURN false; END IF;
+  SELECT * INTO b FROM paper_atproto_authority.bound_signup_owner_scope(p_reservation,p_operation,p_phase);
+  IF NOT FOUND OR b.owner_webid IS DISTINCT FROM p_owner OR b.app_uri IS DISTINCT FROM p_app_uri OR
+    b.registration_uri IS DISTINCT FROM p_registration THEN RETURN false; END IF;
+  revision:=encode(sha256(convert_to('paper:hosted-sai-manifest:v1','UTF8')||decode('00','hex')||convert_to(p_manifest,'UTF8')),'hex');
+  BEGIN
+    approved:=p_manifest::jsonb;
+  EXCEPTION WHEN invalid_text_representation OR character_not_in_repertoire THEN RETURN false;
+  END;
+  IF jsonb_typeof(approved) IS DISTINCT FROM 'object' OR
+    approved->>'appUri' IS DISTINCT FROM p_app_uri OR approved->>'clientId' IS DISTINCT FROM p_app_uri OR
+    jsonb_typeof(approved->'groups') IS DISTINCT FROM 'array' THEN RETURN false; END IF;
+  IF jsonb_array_length(approved->'groups')<>1 THEN RETURN false; END IF;
+  group_doc:=approved->'groups'->0;
+  IF group_doc->>'necessity' IS DISTINCT FROM 'required' OR group_doc->'rights' IS DISTINCT FROM required OR
+    group_doc->'needs' IS DISTINCT FROM '[]'::jsonb THEN RETURN false; END IF;
+  PERFORM 1 FROM paper_account_candidate.signup_operations s
+    JOIN paper_account_reservation_proof.reservations r ON r.v4_operation_id=s.operation_id
+    WHERE s.operation_id=p_operation AND r.reservation_id=p_reservation
+      AND r.provider_id=p_provider AND r.app_client_id=p_app AND r.v4_app_client_id=p_app_uri
+      AND r.expected_webid=p_owner AND r.native_webid_attached_at IS NOT NULL
+      AND s.enrollment_requirements->>'revision'=revision
+      AND s.enrollment_requirements->'required'=required
+      AND s.enrollment_requirements->'optional'='[]'::jsonb
+      AND s.enrollment_selection->'acceptedAccessNeeds'='[]'::jsonb
+      AND s.enrollment_selection->'acceptedSpecialRights'=required
+      AND s.enrollment_return_uri=approved->>'callbackUri'
+      AND (approved->'redirectUris') ? s.enrollment_return_uri
+    FOR SHARE OF s,r;
+  RETURN FOUND;
+END $fn$;
+REVOKE ALL ON FUNCTION paper_account_reservation_proof.hosted_exact_sai_scope(text,text,text,uuid,uuid,text,text,text,text) FROM PUBLIC;
+
+CREATE FUNCTION paper_account_reservation_proof.hosted_attest_native_sai(
+  p_provider text,p_app text,p_app_uri text,p_reservation uuid,p_operation uuid,
+  p_owner text,p_registration text,p_grant text,p_manifest text,p_native_sha256 bytea
+) RETURNS boolean LANGUAGE plpgsql VOLATILE STRICT SECURITY DEFINER
+SET search_path=pg_catalog,pg_temp SET lock_timeout='2s' AS $fn$
+BEGIN
+  IF octet_length(p_native_sha256)<>32 OR p_native_sha256=decode(repeat('00',32),'hex') OR NOT
+    paper_account_reservation_proof.hosted_exact_sai_scope(p_provider,p_app,p_app_uri,p_reservation,p_operation,p_owner,p_registration,p_manifest,'attest')
+  THEN RETURN false; END IF;
+  RETURN paper_atproto_authority.attest_bound_owner_consent(p_reservation,p_operation,p_registration,p_grant,p_native_sha256);
+END $fn$;
+CREATE FUNCTION paper_account_reservation_proof.hosted_confirm_native_sai(
+  p_provider text,p_app text,p_app_uri text,p_reservation uuid,p_operation uuid,
+  p_owner text,p_registration text,p_grant text,p_manifest text,p_native_sha256 bytea
+) RETURNS boolean LANGUAGE plpgsql VOLATILE STRICT SECURITY DEFINER
+SET search_path=pg_catalog,pg_temp SET lock_timeout='2s' AS $fn$
+BEGIN
+  IF octet_length(p_native_sha256)<>32 OR p_native_sha256=decode(repeat('00',32),'hex') OR NOT
+    paper_account_reservation_proof.hosted_exact_sai_scope(p_provider,p_app,p_app_uri,p_reservation,p_operation,p_owner,p_registration,p_manifest,'confirm')
+  THEN RETURN false; END IF;
+  RETURN paper_atproto_authority.confirm_bound_owner_consent(p_reservation,p_operation,p_registration,p_grant,p_native_sha256);
+END $fn$;
+REVOKE ALL ON FUNCTION paper_account_reservation_proof.hosted_attest_native_sai(text,text,text,uuid,uuid,text,text,text,text,bytea),
+  paper_account_reservation_proof.hosted_confirm_native_sai(text,text,text,uuid,uuid,text,text,text,text,bytea) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION paper_account_reservation_proof.hosted_attest_native_sai(text,text,text,uuid,uuid,text,text,text,text,bytea),
+  paper_account_reservation_proof.hosted_confirm_native_sai(text,text,text,uuid,uuid,text,text,text,text,bytea) TO paper_atproto_consent_attestor;
+COMMIT;

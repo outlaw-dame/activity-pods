@@ -88,11 +88,11 @@ async function setClock(at) {
   });
 }
 
-async function failNext(status, count) {
+async function failNext(status, count, afterCommit = false) {
   await fetch(`${directoryUrl}/_test/fail-next`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ status, count })
+    body: JSON.stringify({ status, count, afterCommit })
   });
 }
 
@@ -800,6 +800,42 @@ describe('the submitter retries update operations', () => {
     await provider.deliverEvents();
     const { notices } = await provider.asUser('listNotices');
     expect(notices[0]).toMatchObject({ kind: 'add-recovery-key', status: 'confirmed', opCid: first.opCid });
+  });
+
+  test('an update the directory committed is confirmed, not failed, when its answers were lost and attempts ran out', async () => {
+    const provider = makeProvider();
+    const did = await provider.createIdentity();
+    provider.submitter.settings.maxAttempts = 1;
+    // Every answer to the POST is lost after the directory commits, and the read-back fails too at first.
+    await failNext(503, 1, true);
+    const user = await P256Keypair.create();
+    const first = await provider.asUser('setRecoveryKey', { recoveryKey: user.did(), password: PASSWORD });
+    expect(first).toMatchObject({ status: 'pending', attempts: 1, lastError: 'PLC_SUBMIT_HTTP_503' });
+    expect((await audit(did)).map(entry => entry.cid)).toContain(first.opCid);
+
+    await new Promise(resolve => setTimeout(resolve, 250));
+    const outcome = await provider.submitter._submitUpdate(did);
+    expect(outcome).toMatchObject({ status: 'confirmed', opCid: first.opCid });
+    await provider.deliverEvents();
+    const { notices } = await provider.asUser('listNotices');
+    expect(notices[0]).toMatchObject({ kind: 'add-recovery-key', status: 'confirmed', opCid: first.opCid });
+    expect(notices.some(notice => notice.status === 'failed')).toBe(false);
+  });
+
+  test('two submits of the same update at once announce it once', async () => {
+    const provider = makeProvider();
+    const did = await provider.createIdentity();
+    await failNext(503, 1);
+    const user = await P256Keypair.create();
+    const first = await provider.asUser('setRecoveryKey', { recoveryKey: user.did(), password: PASSWORD });
+    expect(first).toMatchObject({ status: 'pending' });
+    await new Promise(resolve => setTimeout(resolve, 250));
+    const outcomes = await Promise.all([provider.submitter._submitUpdate(did), provider.submitter._submitUpdate(did)]);
+    expect(outcomes.filter(outcome => outcome.status === 'confirmed')).toHaveLength(1);
+    expect(outcomes.filter(outcome => outcome.status === 'pending')).toHaveLength(1);
+    await provider.deliverEvents();
+    const { notices } = await provider.asUser('listNotices');
+    expect(notices.filter(notice => notice.opCid === first.opCid)).toHaveLength(1);
   });
 
   test('a refused update is a definitive failure, and the user is told', async () => {

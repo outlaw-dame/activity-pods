@@ -25,7 +25,7 @@ import Redis from 'ioredis';
 import moleculer from 'moleculer';
 import { resolvePlcDirectory } from '../../utils/atproto-plc-directory-policy.mts';
 import { plcSubmissionEnabled } from '../../utils/atproto-plc-directory-policy.mts';
-import { submitPlcGenesis, submitPlcUpdate } from '../../utils/atproto-plc-submission.mts';
+import { readPlcUpdateState, submitPlcGenesis, submitPlcUpdate } from '../../utils/atproto-plc-submission.mts';
 import { plcOperationCid } from '../../lib/atproto-plc-log.mts';
 import type { PlcSubmissionResult } from '../../utils/atproto-plc-submission.mts';
 
@@ -115,6 +115,7 @@ interface PlcSubmitterServiceThis {
   _updatePendingKey: (did: string) => string;
   _updateFailedKey: (did: string) => string;
   _submitUpdate: (did: string) => Promise<Record<string, unknown>>;
+  _submitUpdateLocked: (did: string) => Promise<Record<string, unknown>>;
   _announce: (event: string, payload: Record<string, unknown>) => void;
   broker: { emit: (event: string, payload: unknown) => unknown };
   _decorrelatedJitter: (previousDelayMs: number) => number;
@@ -472,7 +473,27 @@ export const AtprotoPlcSubmitterService = {
       }
     },
 
+    /**
+     * One submit per DID at a time (the immediate submit and the reconciler can meet): the loser answers pending and
+     * the winner's outcome is announced once.
+     */
     async _submitUpdate(this: EnabledPlcSubmitterServiceThis, did: string) {
+      const lockKey = `${this.settings.keyPrefix}update-lock:${did}`;
+      const token = `${process.pid}:${Date.now()}:${Math.random().toString(36).slice(2)}`;
+      const ttlMs = this.settings.httpTimeoutMs * 3 + 5000;
+      const locked = await this.redis.set(lockKey, token, 'PX', ttlMs, 'NX');
+      if (!locked) {
+        const pending = await this._loadJson(this._updatePendingKey(did));
+        return { status: 'pending', did, ...(pending ? { opCid: pending.opCid, attempts: pending.attempts } : {}) };
+      }
+      try {
+        return await this._submitUpdateLocked(did);
+      } finally {
+        if ((await this.redis.get(lockKey)) === token) await this.redis.del(lockKey);
+      }
+    },
+
+    async _submitUpdateLocked(this: EnabledPlcSubmitterServiceThis, did: string) {
       const state = await this._loadJson(this._updatePendingKey(did));
       if (!state) {
         const failed = await this._loadJson(this._updateFailedKey(did));
@@ -497,7 +518,24 @@ export const AtprotoPlcSubmitterService = {
         this._announce('atproto-plc.operation-failed', { ...summary, reason, failedAt: failed.failedAt });
         return { status: 'failed', did, opCid: state.opCid, attempts: state.attempts, lastError: reason };
       };
-      if (state.attempts >= this.settings.maxAttempts) return fail(`exhausted ${this.settings.maxAttempts} attempts`);
+      const confirm = async (attempts: number) => {
+        const confirmedAt = new Date().toISOString();
+        await this.redis.del(this._updatePendingKey(did));
+        this._announce('atproto-plc.operation-confirmed', { ...summary, confirmedAt });
+        return { status: 'confirmed', did, opCid: state.opCid, attempts, confirmedAt };
+      };
+      if (state.attempts >= this.settings.maxAttempts) {
+        // A POST whose answer was lost may still have committed: read the log once before giving up.
+        const seen = await readPlcUpdateState({
+          directory: this.settings.plcDirectoryUrl,
+          did,
+          signedOp: state.signedOp,
+          timeoutMs: this.settings.httpTimeoutMs
+        });
+        if (seen === 'confirmed') return confirm(state.attempts);
+        if (seen === 'nullified') return fail('PLC_UPDATE_NULLIFIED');
+        return fail(`exhausted ${this.settings.maxAttempts} attempts`);
+      }
 
       const nextState: PlcState = {
         ...state,
@@ -508,12 +546,7 @@ export const AtprotoPlcSubmitterService = {
       await this._saveJson(this._updatePendingKey(did), nextState);
 
       const result = await this._attemptUpdateSubmission(nextState);
-      if (result.kind === 'confirmed') {
-        const confirmedAt = new Date().toISOString();
-        await this.redis.del(this._updatePendingKey(did));
-        this._announce('atproto-plc.operation-confirmed', { ...summary, confirmedAt });
-        return { status: 'confirmed', did, opCid: state.opCid, attempts: nextState.attempts, confirmedAt };
-      }
+      if (result.kind === 'confirmed') return confirm(nextState.attempts);
       if (result.kind === 'failed') return fail(result.error);
 
       const delayMs = this._decorrelatedJitter(nextState.lastDelayMs || this.settings.baseDelayMs);

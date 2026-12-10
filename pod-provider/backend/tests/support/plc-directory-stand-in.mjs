@@ -21,7 +21,7 @@ const MAX_VERIFICATION_METHODS = 10;
 /** did -> [{ did, operation, cid (CID), nullified, createdAt (Date) }] in arrival order */
 const logs = new Map();
 let clockOffsetMs = 0;
-let failNext = { status: 0, count: 0 };
+let failNext = { status: 0, count: 0, afterCommit: false };
 const now = () => new Date(Date.now() + clockOffsetMs);
 
 async function cidFor(op) {
@@ -87,13 +87,13 @@ const server = http.createServer(async (req, res) => {
     if (parts[0] === '_test' && req.method === 'POST') {
       const body = await readBody(req);
       if (parts[1] === 'clock') clockOffsetMs = Date.parse(body.now) - Date.now();
-      else if (parts[1] === 'fail-next') failNext = { status: body.status, count: body.count };
+      else if (parts[1] === 'fail-next') failNext = { status: body.status, count: body.count, afterCommit: !!body.afterCommit };
       else return send(res, 404, { message: 'not found' });
       return send(res, 200, { ok: true });
     }
     const did = decodeURIComponent(parts[0] || '');
     if (req.method === 'POST' && parts.length === 1) {
-      if (failNext.count > 0) {
+      if (failNext.count > 0 && !failNext.afterCommit) {
         failNext.count -= 1;
         return send(res, failNext.status, { message: 'injected failure' });
       }
@@ -102,6 +102,11 @@ const server = http.createServer(async (req, res) => {
         await submit(did, op);
       } catch (error) {
         return send(res, 400, { message: error.message || String(error) });
+      }
+      // The directory committed the operation, but the answer is lost (a timeout or a proxy error on the way back).
+      if (failNext.count > 0) {
+        failNext.count -= 1;
+        return send(res, failNext.status, { message: 'injected failure after commit' });
       }
       return send(res, 200);
     }

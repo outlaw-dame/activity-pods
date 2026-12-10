@@ -208,3 +208,34 @@ export async function submitPlcUpdate(
     ? { kind: 'retry', error: 'PLC_READBACK_PENDING' }
     : { kind: 'failed', error: `PLC_UPDATE_REJECTED_HTTP_${status}` };
 }
+
+/**
+ * Whether the directory holds `signedOp` for `did`: 'confirmed' (in the audit log, not nullified), 'nullified',
+ * 'absent', or 'unknown' when the log could not be read. Used before an update is given up, since a POST whose answer
+ * was lost may still have committed.
+ */
+export async function readPlcUpdateState({
+  directory,
+  did,
+  signedOp,
+  timeoutMs,
+  fetchImpl = globalThis.fetch
+}: PlcUpdateSubmission): Promise<'confirmed' | 'nullified' | 'absent' | 'unknown'> {
+  let opCid: string;
+  try {
+    opCid = plcOperationCid(signedOp as Parameters<typeof plcOperationCid>[0]);
+  } catch {
+    return 'absent';
+  }
+  let log: unknown;
+  try {
+    log = await fetchPlcAuditLog({ directory, did: did as string, timeoutMs, fetchImpl });
+  } catch {
+    return 'unknown';
+  }
+  const entry = Array.isArray(log)
+    ? (log as { cid?: unknown; nullified?: unknown; operation?: unknown }[]).find(item => item?.cid === opCid)
+    : undefined;
+  if (!entry || !isDeepStrictEqual(entry.operation, signedOp)) return 'absent';
+  return entry.nullified === false ? 'confirmed' : 'nullified';
+}

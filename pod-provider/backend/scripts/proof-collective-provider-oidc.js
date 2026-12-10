@@ -119,6 +119,66 @@ async function providerDatasetQuery(dataset, query) {
   return (await res.json()).results.bindings;
 }
 
+// Run against real native HTTP routes with the very same issuer-signed app
+// credential and owner session. This disposable provider uses its existing
+// legacy Solid ID-token profile, not strict hosted DPoP admission.
+async function proveNativeApplicationAcl({ person, token, evidence, dataset }) {
+  assert.equal(process.env.NODE_ENV, 'test');
+  assert.equal(process.env.APODS_ATPROTO_TEST_STORAGE_DISPOSABLE, 'confirmed');
+  assert.equal(process.env.APODS_SOLID_OIDC_DPOP_ENFORCE_ENABLED, 'false');
+  assert.match(dataset, /^p8ms[0-9]{16}$/u);
+  assert.equal(person.webId, base + '/' + dataset);
+  const privateTargets = [evidence.authorization, evidence.authorizationRegistry];
+  const publicTarget = evidence.registration;
+  const targets = [...privateTargets, publicTarget];
+  assert.equal(new Set(targets).size, 3);
+  for (const target of targets) {
+    const u = new URL(target);
+    assert.equal(u.origin, base);
+    assert.equal(u.href, target);
+    assert(target.startsWith(person.webId + '/'));
+    assert(!u.hash && !u.search && !u.username && !u.password);
+  }
+  const request = async (uri, bearer, method = 'GET', body) => {
+    const res = await response(uri, {
+      method,
+      headers: { accept: 'application/ld+json',
+        ...(bearer ? { authorization: 'Bearer ' + bearer } : {}),
+        ...(body === undefined ? {} : { 'content-type': 'application/sparql-update' }) },
+      ...(body === undefined ? {} : { body })
+    });
+    // Never print tokens, resource bodies, or private RDF in diagnostics.
+    await res.body?.cancel();
+    return res.status;
+  };
+  // Public registration is intentionally readable. A valid app ID token
+  // must get through native authentication; an invalid signature must not.
+  assert.equal(await request(publicTarget, person.token), 200, 'Owner public registration read failed');
+  assert.equal(await request(publicTarget, token), 200, 'App public registration read failed');
+  const parts = token.split('.');
+  assert.equal(parts.length, 3);
+  // Corrupt the first signature character (not the base64url padding bits).
+  parts[2] = (parts[2][0] === 'A' ? 'B' : 'A') + parts[2].slice(1);
+  assert.equal(await request(publicTarget, parts.join('.')), 401, 'Forged signed ID token was not rejected');
+  const marker = 'urn:paper:disposable-acl-probe:' + crypto.randomUUID();
+  for (const target of privateTargets) {
+    assert.equal(await request(target, person.token), 200, 'Owner private native resource read failed');
+    const anonymous = await request(target, null);
+    assert([401, 403, 404].includes(anonymous), 'Anonymous private native resource was readable');
+    const denied = await request(target, token);
+    assert([403, 404].includes(denied), 'Authenticated app private native resource was readable or authentication failed');
+    // Both append-style and write-style PATCH require effective rights.
+    // Use a new harmless predicate only in the disposable Pod.
+    const add = 'INSERT DATA { <' + target + '> <' + marker + '> "probe" . }';
+    const remove = 'DELETE DATA { <' + target + '> <' + marker + '> "probe" . }';
+    for (const update of [add, remove]) {
+      const status = await request(target, token, 'PATCH', update);
+      assert.equal(status, 403, 'Application PATCH was not refused by the authorization boundary');
+    }
+    assert.equal((await providerDatasetQuery(dataset, 'SELECT ?value WHERE { { <' + target + '> <' + marker + '> ?value } UNION { GRAPH ?g { <' + target + '> <' + marker + '> ?value } } } LIMIT 1')).length, 0);
+  }
+  // Full effective ACL over every Pod resource is not claimed by this test.
+}
 async function main() {
   const discoveryRes = await response(base + '/.well-known/openid-configuration');
   const discovery = await json(discoveryRes);
@@ -291,7 +351,10 @@ async function main() {
   ensure(consent, await json(consent), [200, 201], 'Same-user SAI consent');
   const dataset = new URL(person.webId).pathname.split('/').filter(Boolean)[0];
   assert(/^p8ms[0-9]{16}$/u.test(dataset), 'Unexpected disposable Pod dataset');
-  await hostedProof.verifyPersisted();
+  const nativeEvidence = await hostedProof.verifyPersisted();
+  await proveNativeApplicationAcl({ person, token: tokens.id_token, evidence: nativeEvidence, dataset });
+  const afterAcl = await hostedProof.verifyPersisted();
+  assert.deepEqual(afterAcl.digest, nativeEvidence.digest, 'Native registration evidence changed during ACL probes');
   const authRows = await providerDatasetQuery(dataset,
     'SELECT ?right WHERE { ?authorization ' +
     '<http://www.w3.org/ns/solid/interop#grantedBy> ?principal ; ' +
@@ -329,6 +392,10 @@ async function main() {
     clientIdType: 'https-url',
     guardedHttpsManifestAndNativeGrantReadback: true,
     directOwnerPodAclAbsent: true,
+    actualNativePrivateAuthorizationReadsDenied: true,
+    actualNativePrivateAuthorizationPatchesDenied: true,
+    actualNativeOwnerAndPublicReadControls: true,
+    legacySolidIdTokenProfile: true,
     flow: 'native interaction cookie, PKCE, issuer JWKS verified, same-user SAI consent for exact client URI',
     caveat: 'This automates native HTTP browser interactions, not a rendered frontend/Playwright UI'
   }));

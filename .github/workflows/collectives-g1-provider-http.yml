@@ -17,6 +17,10 @@ on:
       - 'pod-provider/backend/services/sai/app-registrations.mts'
       - 'pod-provider/backend/services/sai/auth-agent.js'
       - 'pod-provider/backend/services/solid/solid-oidc.js'
+      - 'pod-provider/backend/services/api.js'
+      - 'pod-provider/backend/middlewares/ldp-write-permissions.mts'
+      - 'pod-provider/backend/services/core/webacl.mts'
+      - 'pod-provider/backend/services/sai/auth-registry.mts'
       # The login flow this check proves depends on these; a change to either
       # (or a missing cookie key in the test stack) must re-run it.
       - 'pod-provider/backend/config/oidc.js'

@@ -51,6 +51,24 @@ function loadRealService(client) {
   });
   return service;
 }
+// The mocks above stand in for every import of the service, as the vm sandbox
+// this test used before did; jest.doMock alone would let a new import load the
+// real module silently, so the service's import list is pinned here.
+test('dataset-provisioning imports only the modules this test stands in for', () => {
+  const source = require('node:fs').readFileSync(
+    require('node:path').join(__dirname, '../services/core/dataset-provisioning.mts'), 'utf8');
+  const specifiers = [...source.matchAll(/\bfrom\s+'([^']+)'|\brequire\(\s*'([^']+)'\s*\)/g)]
+    .map(match => match[1] || match[2]).sort();
+  expect(specifiers).toEqual([
+    '../../config/config.js',
+    '../../utils/pod-dataset-name.mts',
+    '../utils/atproto-dataset-admin-delegation.js',
+    'moleculer',
+    'node-fetch',
+    'node:module',
+    'url-join'
+  ]);
+});
 async function setting(value, fn) {
   const before = process.env.APODS_ATPROTO_DATASET_ADMIN_DELEGATION_DISPOSABLE;
   try {

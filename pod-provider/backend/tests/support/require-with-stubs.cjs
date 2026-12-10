@@ -64,7 +64,11 @@ function registerHooks() {
       return { url: SCHEME + (asCommonJs ? 'cjs:' : 'esm:') + encodeURIComponent(key), shortCircuit: true };
     },
     load(url, context, nextLoad) {
-      if (!url.startsWith(SCHEME)) return nextLoad(url, context);
+      if (!url.startsWith(SCHEME)) {
+        const target = registry.get(url);
+        if (target && target.file) target.loadedWithStubs = true;
+        return nextLoad(url, context);
+      }
       const kind = url.slice(SCHEME.length, SCHEME.length + 3);
       const key = decodeURIComponent(url.slice(SCHEME.length + 4));
       const asCommonJs = kind === 'cjs';
@@ -81,9 +85,19 @@ function requireWithStubs(file, stubs) {
   if (entry && entry.stubs !== stubs) {
     throw new Error('requireWithStubs: ' + absolute + ' is already loaded with other stand-ins');
   }
-  if (!entry) registry.set(url, { file: absolute, stubs });
+  if (entry) return require(absolute);
+  const created = { file: absolute, stubs, loadedWithStubs: false };
+  registry.set(url, created);
   registerHooks();
-  return require(absolute);
+  const loaded = require(absolute);
+  // A module that something in this process already required without
+  // stand-ins comes back from Node's cache with its real dependencies, and
+  // the hooks never see it load: refuse it rather than test the wrong thing.
+  if (!created.loadedWithStubs) {
+    registry.delete(url);
+    throw new Error('requireWithStubs: ' + absolute + ' was already loaded without stand-ins');
+  }
+  return loaded;
 }
 
 module.exports = { requireWithStubs };

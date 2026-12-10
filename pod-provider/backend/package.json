@@ -121,7 +121,8 @@
     "**/optimist/minimist": "0.2.4",
     "**/juice/cross-spawn": "6.0.8",
     "**/moleculer-mail/nodemailer": "10.0.6",
-    "**/@digitalbazaar/http-client/undici": "6.29.1"
+    "**/@digitalbazaar/http-client/undici": "6.29.1",
+    "**/node-forge": "1.4.1"
   },
   "overrides": {
     "handlebars": "$handlebars",
@@ -179,6 +180,7 @@
     },
     "@digitalbazaar/http-client": {
       "undici": "6.29.1"
-    }
+    },
+    "node-forge": "1.4.1"
   }
 }

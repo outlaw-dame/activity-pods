@@ -117,6 +117,7 @@ jobs:
           # Preserve the exercised scoped dependency and mail compatibility contracts.
           docker run --rm --network none --entrypoint node pod-backend-candidate:proof candidates/critical-utility-compatibility.cjs candidate
           docker run --rm --network none --entrypoint node pod-backend-candidate:proof candidates/rdf-http-client-compatibility.cjs
+          docker run --rm --network none --entrypoint node pod-backend-candidate:proof candidates/legacy-rdf-crypto-compatibility.cjs
           docker run --rm --network none --entrypoint node pod-backend-candidate:proof candidates/mail-transport-compatibility.cjs 10.0.6
           docker run --rm --network none --entrypoint node pod-backend-candidate:proof -e 'const fs=require("node:fs");for(const p of ["node_modules/@mapbox/node-pre-gyp","node_modules/tar"])if(fs.existsSync(p))throw Error("obsolete bcrypt installation tooling: "+p)'
           docker image inspect --format '{{.Size}}' pod-backend-candidate:proof

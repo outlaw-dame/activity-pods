@@ -10,15 +10,15 @@ on:
       - 'pod-provider/backend/sql/paper-atproto-canonical-authority-v5-oauth-current.sql'
       - 'pod-provider/backend/candidates/oauth-pg-epoch-reader.js'
       - 'pod-provider/backend/utils/oauth-pg-epoch-policy.mts'
-      - 'pod-provider/backend/services/oauth/oauth-token.service.js'
-      - 'pod-provider/backend/services/oauth/oauth-authorization.service.js'
-      - 'pod-provider/backend/services/oauth/oauth-consent.service.js'
+      - 'pod-provider/backend/services/oauth/oauth-token.service.mts'
+      - 'pod-provider/backend/services/oauth/oauth-authorization.service.mts'
+      - 'pod-provider/backend/services/oauth/oauth-consent.service.mts'
       - 'pod-provider/backend/tests/oauth-production-release-fuse-node.test.cjs'
       - 'pod-provider/backend/candidates/oauth-initial-owner-epoch-issuer.cjs'
       - 'pod-provider/backend/candidates/oauth-initial-owner-consent-coordinator.cjs'
       - 'pod-provider/backend/tests/oauth-initial-owner-consent-bridge-node.test.cjs'
-      - 'pod-provider/backend/services/oauth/oauth-refresh-session.service.js'
-      - 'pod-provider/backend/services/oauth/oauth-code-store.service.js'
+      - 'pod-provider/backend/services/oauth/oauth-refresh-session.service.mts'
+      - 'pod-provider/backend/services/oauth/oauth-code-store.service.mts'
       - 'pod-provider/backend/scripts/proof-oauth-pg-restore-fence.mjs'
       - 'pod-provider/backend/sql/paper-oauth-external-restore-witness-v1.sql'
       - 'pod-provider/backend/sql/paper-oauth-external-restore-witness-v2-writer-intents.sql'
@@ -38,15 +38,15 @@ on:
       - 'pod-provider/backend/sql/paper-atproto-canonical-authority-v5-oauth-current.sql'
       - 'pod-provider/backend/candidates/oauth-pg-epoch-reader.js'
       - 'pod-provider/backend/utils/oauth-pg-epoch-policy.mts'
-      - 'pod-provider/backend/services/oauth/oauth-token.service.js'
-      - 'pod-provider/backend/services/oauth/oauth-authorization.service.js'
-      - 'pod-provider/backend/services/oauth/oauth-consent.service.js'
+      - 'pod-provider/backend/services/oauth/oauth-token.service.mts'
+      - 'pod-provider/backend/services/oauth/oauth-authorization.service.mts'
+      - 'pod-provider/backend/services/oauth/oauth-consent.service.mts'
       - 'pod-provider/backend/tests/oauth-production-release-fuse-node.test.cjs'
       - 'pod-provider/backend/candidates/oauth-initial-owner-epoch-issuer.cjs'
       - 'pod-provider/backend/candidates/oauth-initial-owner-consent-coordinator.cjs'
       - 'pod-provider/backend/tests/oauth-initial-owner-consent-bridge-node.test.cjs'
-      - 'pod-provider/backend/services/oauth/oauth-refresh-session.service.js'
-      - 'pod-provider/backend/services/oauth/oauth-code-store.service.js'
+      - 'pod-provider/backend/services/oauth/oauth-refresh-session.service.mts'
+      - 'pod-provider/backend/services/oauth/oauth-code-store.service.mts'
       - 'pod-provider/backend/scripts/proof-oauth-pg-restore-fence.mjs'
       - 'pod-provider/backend/sql/paper-oauth-external-restore-witness-v1.sql'
       - 'pod-provider/backend/sql/paper-oauth-external-restore-witness-v2-writer-intents.sql'
@@ -142,9 +142,6 @@ jobs:
             echo '::error::Nonactivated enrollment OAuth bridge cannot be imported by runtime services'
             exit 1
           fi
-          node --check pod-provider/backend/services/oauth/oauth-token.service.js
-          node --check pod-provider/backend/services/oauth/oauth-refresh-session.service.js
-          node --check pod-provider/backend/services/oauth/oauth-code-store.service.js
           grep -q 'NONACTIVATED' pod-provider/backend/sql/paper-atproto-canonical-authority-v4-oauth-generations.sql
           grep -q 'FOR SHARE OF e,s,i' pod-provider/backend/sql/paper-atproto-canonical-authority-v4-oauth-generations.sql
           grep -q 'NONACTIVATED' pod-provider/backend/sql/paper-atproto-canonical-authority-v5-oauth-current.sql
@@ -156,8 +153,12 @@ jobs:
         run: |
           set -euo pipefail
           npm ci --prefix pod-provider/backend --ignore-scripts --no-audit --no-fund
-          # Loads moleculer, so it is checked once the dependencies are installed.
+          # These load moleculer (and the services ioredis and jose), so they are
+          # checked once the dependencies are installed.
           node -e "require('./pod-provider/backend/utils/oauth-pg-epoch-policy.mts')"
+          node -e "require('./pod-provider/backend/services/oauth/oauth-token.service.mts')"
+          node -e "require('./pod-provider/backend/services/oauth/oauth-refresh-session.service.mts')"
+          node -e "require('./pod-provider/backend/services/oauth/oauth-code-store.service.mts')"
       - name: Reject production PDS OAuth issuance and restored Redis JWT reuse
         env:
           NODE_ENV: production

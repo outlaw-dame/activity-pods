@@ -1,6 +1,6 @@
 jest.mock('ioredis', () => jest.fn(), { virtual: true });
 
-const serviceDefinition = require('../services/core/atproto-migration.service');
+const { AtprotoMigrationService: serviceDefinition } = require('../services/core/atproto-migration.service.mts');
 
 function service() {
   const saved = [];

@@ -2,14 +2,14 @@
 
 const path = require('path');
 
-const servicePath = path.resolve(__dirname, '../services/core/fep-3b86-activity-intents');
+const servicePath = path.resolve(__dirname, '../services/core/fep-3b86-activity-intents.mts');
 
 jest.mock('../config/config', () => ({
   BASE_URL: 'https://pod.example',
   FRONTEND_URL: 'https://app.example'
 }));
 
-const serviceDefinition = require(servicePath);
+const { Fep3b86ActivityIntentsService: serviceDefinition } = require(servicePath);
 
 function createInstance(overrides = {}) {
   return {

@@ -1,6 +1,6 @@
 /**
  * Per-user rate limit for owner-triggered endpoints, through the shared
- * Redis sliding-window limiter (services/core/rate-limiter.service.js).
+ * Redis sliding-window limiter (services/core/rate-limiter.service.mts).
  *
  * The identifier is a hash of the WebID, as the limiter expects. Like the
  * limiter itself, this fails open (with a warning) when the limiter cannot be

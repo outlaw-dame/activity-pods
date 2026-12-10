@@ -12,9 +12,9 @@ const Redis=require('ioredis');
 const {
   SignJWT,generateKeyPair,exportJWK
 }=require('jose');
-const oauthToken=require('../services/oauth/oauth-token.service.js');
-const oauthDpop=require('../services/oauth/oauth-dpop-nonce.service.js');
-const oauthConsent=require('../services/oauth/oauth-consent.service.js');
+const { OauthTokenService: oauthToken }=require('../services/oauth/oauth-token.service.mts');
+const { OauthDpopNonceService: oauthDpop }=require('../services/oauth/oauth-dpop-nonce.service.mts');
+const { OauthConsentService: oauthConsent }=require('../services/oauth/oauth-consent.service.mts');
 const {pathToFileURL}=require('node:url');
 const {resolve}=require('node:path');
 const repo=process.env.ATPROTO_PDS_OAUTH_REDIS_URL||'';

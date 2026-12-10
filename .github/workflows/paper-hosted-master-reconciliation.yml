@@ -1,0 +1,54 @@
+name: Hosted and master reconciliation inventory — read only
+on:
+  pull_request:
+    branches: [feat/paper-hosted-staging-release-mode]
+    paths:
+      - '.github/workflows/paper-hosted-master-reconciliation.yml'
+permissions:
+  contents: read
+concurrency:
+  group: paper-hosted-master-reconciliation-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  merge-inventory:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: '485817a1d92015b9e8f1a4fdf162f0c10a24fbb4'
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Inventory exact three-way merge without pushing or running application code
+        env:
+          HOSTED_HEAD: '485817a1d92015b9e8f1a4fdf162f0c10a24fbb4'
+          MASTER_HEAD: '4b68d5d0663f2ec4691a24602edc64f671da84f6'
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$HOSTED_HEAD"
+          git cat-file -e "$MASTER_HEAD^{commit}" || git fetch --no-tags origin "$MASTER_HEAD"
+          git cat-file -e "$MASTER_HEAD^{commit}"
+          report="$RUNNER_TEMP/paper-reconciliation"
+          mkdir -m 700 "$report"
+          printf 'hosted=%s\nmaster=%s\nbase=%s\n' "$HOSTED_HEAD" "$MASTER_HEAD" "$(git merge-base "$HOSTED_HEAD" "$MASTER_HEAD")" > "$report/revisions.txt"
+          trap 'git merge --abort >/dev/null 2>&1 || true' EXIT
+          status=0
+          git -c core.hooksPath=/dev/null -c user.name=paper-reconciliation -c user.email=paper-reconciliation@example.invalid merge --no-commit --no-ff "$MASTER_HEAD" > "$report/merge.txt" 2>&1 || status=$?
+          git diff --name-only --diff-filter=U > "$report/conflicts.txt"
+          git ls-files -u > "$report/stages.txt"
+          git diff --cc --no-ext-diff --no-textconv > "$report/combined-conflicts.diff"
+          git diff --cached --name-status > "$report/automatic-merges.txt"
+          if [ "$status" -ne 0 ] && { [ "$status" -ne 1 ] || [ ! -s "$report/conflicts.txt" ]; }; then
+            echo 'Merge inventory failed unexpectedly' >&2
+            exit 1
+          fi
+          printf 'mergeExit=%s\nunmergedPaths=%s\n' "$status" "$(wc -l < "$report/conflicts.txt")" | tee -a "$report/revisions.txt"
+          cat "$report/conflicts.txt"
+          echo 'Inventory only: this is not a successful merge or release qualification.'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hosted-master-reconciliation-inventory
+          path: ${{ runner.temp }}/paper-reconciliation
+          if-no-files-found: error
+          retention-days: 7

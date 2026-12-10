@@ -1,6 +1,7 @@
 const { findScopedRecord } = require('../utils/sai-scoped-lookup.mts');
 const { ControlledContainerMixin, arrayOf } = require('@semapps/ldp');
 const { MIME_TYPES } = require('@semapps/mime-types');
+const { accessAuthorizationRecord } = require('../utils/sai-native-records.mts');
 const { beforeSaiMutation } = require('../utils/atproto-sai-native-fence');
 
 // Provider-owned social Group capability grants are NOT WebACL permissions
@@ -122,16 +123,10 @@ module.exports = {
             accessAuthorizationsUris.push(
               await this.actions.post(
                 {
-                  resource: {
-                    type: 'interop:AccessAuthorization',
-                    'interop:grantedBy': podOwner,
-                    'interop:grantedWith': await ctx.call('auth-agent.getResourceUri', { webId: podOwner }),
-                    'interop:grantedAt': new Date().toISOString(),
-                    'interop:grantee': appUri,
-                    'interop:hasAccessNeedGroup': accessNeedGroupUri,
-                    'interop:hasDataAuthorization': dataAuthorizationsUris,
-                    'apods:hasSpecialRights': specialRightsUris
-                  },
+                  resource: accessAuthorizationRecord({
+                    podOwner, appUri, agentUri: await ctx.call('auth-agent.getResourceUri', { webId: podOwner }),
+                    groupUri: accessNeedGroupUri, dataAuthorizationUris: dataAuthorizationsUris, specialRightsUris
+                  }),
                   contentType: MIME_TYPES.JSON
                 },
                 { parentCtx: ctx }

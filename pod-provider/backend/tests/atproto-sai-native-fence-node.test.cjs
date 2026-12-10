@@ -352,6 +352,7 @@ test('native AccessAuthorization post honors the ATProto fence even when Group b
   const s = load(path.join(backend, 'services/sai/access-authorizations.js'), {
     '../utils/sai-scoped-lookup.mts': require('../services/utils/sai-scoped-lookup.mts'),
     '../utils/atproto-sai-native-fence': native,
+    '../utils/sai-native-records.mts': require('../services/utils/sai-native-records.mts'),
     '../utils/collective-special-rights.mts': { isGroupRight: () => false, onlyGroupRights: () => false },
     '../../lib/app-block-permissions.mts': require('../lib/app-block-permissions.mts'),
     '@semapps/ldp': { ControlledContainerMixin: {}, arrayOf: x => Array.isArray(x) ? x : x ? [x] : [] },
@@ -462,6 +463,7 @@ test('native SAI grant and authorization lookups require a unique owner, applica
       const schema = load(path.join(backend, 'services/sai/' + prefix + '-' + kind + '.js'), {
         '../utils/sai-scoped-lookup.mts': { findScopedRecord },
         '../utils/atproto-sai-native-fence': native,
+        '../utils/sai-native-records.mts': require('../services/utils/sai-native-records.mts'),
         '../utils/collective-special-rights.mts': {},
         '../../lib/app-block-permissions.mts': require('../lib/app-block-permissions.mts'),
         '@semapps/mime-types': { MIME_TYPES: {} },
@@ -486,4 +488,35 @@ test('native SAI grant and authorization lookups require a unique owner, applica
       await assert.rejects(lookup);
     }
   }
+});
+
+// Run the ordinary remote-document generator too: a constructor refactor
+// must preserve both data authorizations and selected special rights.
+test('native access authorization generator forwards actual data grant identifiers', async () => {
+  const s = load(path.join(backend, 'services/sai/access-authorizations.js'), {
+    '../utils/sai-scoped-lookup.mts': require('../services/utils/sai-scoped-lookup.mts'),
+    '../utils/sai-native-records.mts': require('../services/utils/sai-native-records.mts'),
+    '../utils/atproto-sai-native-fence': native,
+    '../utils/collective-special-rights.mts': {},
+    '../../lib/app-block-permissions.mts': require('../lib/app-block-permissions.mts'),
+    '@semapps/mime-types': { MIME_TYPES: { JSON: 'application/json' } },
+    '@semapps/ldp': { ControlledContainerMixin: {}, arrayOf: x => Array.isArray(x) ? x : x ? [x] : [] }
+  });
+  const group = app + '/group', need = app + '/need', agent = owner + '/agent', data = owner + '/data/authorization';
+  let written;
+  const ctx = { params: { accessNeedGroups: [group], acceptedAccessNeeds: [need],
+    acceptedSpecialRights: ['apods:ReadGroups'], podOwner: owner, appUri: app },
+    async call(action) {
+      if (action === 'ldp.remote.get') return { 'interop:hasAccessNeed': [need], 'apods:hasSpecialRights': ['apods:ReadGroups'] };
+      if (action === 'data-authorizations.generateFromAccessNeed') return data;
+      if (action === 'auth-agent.getResourceUri') return agent;
+      assert.fail('Unexpected call ' + action);
+    } };
+  await s.actions.generateFromAccessNeedGroups.call({ actions: {
+    async getByAccessNeedGroup() { return undefined; },
+    async post({ resource }) { written = resource; return owner + '/auth'; }
+  } }, ctx);
+  assert.deepEqual(written['interop:hasDataAuthorization'], [data]);
+  assert.deepEqual(written['apods:hasSpecialRights'], ['apods:ReadGroups']);
+  assert.equal(written['interop:grantedWith'], agent);
 });

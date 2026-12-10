@@ -2,7 +2,7 @@
 
 const { Errors: { MoleculerError } } = require('moleculer');
 const { isHostedStaging } = require('../utils/paper-release-mode');
-const { assertHostedSelection } = require('./hosted-sai-manifest');
+const { assertHostedGroupApproval } = require('./hosted-sai-manifest');
 const unifiedAccountApi = require('../services/unified-account-api.service');
 const { makeLocalSignupVerifier } = require('./local-browser-signup-verifier');
 const { makeBrowserSignupTransaction } = require('./browser-signup-transaction');
@@ -36,7 +36,7 @@ function makeNativeEnrollmentRegistration({ broker, lookupPendingOwner, register
       if (!isHostedStaging()) throw new Error('Hosted consent authorization withdrawn');
     };
     await checkpoint();
-    const approval = assertHostedSelection(approvedManifest, { appUri, acceptedAccessNeeds, acceptedSpecialRights });
+    const approval = assertHostedGroupApproval(approvedManifest, { appUri, acceptedAccessNeeds, acceptedSpecialRights });
     const result = await registerHostedApp(Object.freeze({
       ownerWebId: webId, dataset: username, reservationId: account.signupReservationId,
       appUri, acceptedAccessNeeds: Object.freeze([...acceptedAccessNeeds]),

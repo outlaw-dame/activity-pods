@@ -395,9 +395,34 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   console.log('HOSTED_SAME_RESERVATION_PLC realReferenceDirectory=true actualProviderSigningHandlers=true actualDid=true sameNativeAccount=true actualSignedGenesis=true noDuplicateGenesis=true persistentDirectoryRestart=true fixtureKeyCustody=true productionReleased=false');
   const mandatoryRights=['apods:CreateGroup','apods:ManageMembers','apods:ReadGroups'];
   const {normalizeHostedManifest}=require('../hosted-sai-manifest');
-  const resolvedManifest={appUri:grant.appClientId,clientId:grant.appClientId,callbackUri:returnUri,redirectUris:[returnUri],
-    groups:[{uri:grant.appClientId+'/required',necessity:'required',rights:mandatoryRights,needs:[]}]};
-  const approval=normalizeHostedManifest(resolvedManifest,{appUri:grant.appClientId,returnUri});
+  const {makeResolver}=require('../hosted-sai-document-resolver.mts');
+  let manifestUnavailable=false,manifestChanged=false;
+  const interop='http://www.w3.org/ns/solid/interop#',apods='http://activitypods.org/ns/core#';
+  const iri=id=>({'@id':id});
+  // Same actual JSON-LD document resolver as the candidate runtime. Only
+  // HTTP transport is a disposable fixture; native SAI persistence remains
+  // a separate proof. Every resolution observes the current document bytes.
+  const resolveRequirements=makeResolver({appUri:grant.appClientId,returnUri,
+    allowedShapeOrigins:[],allowedSpecialRights:mandatoryRights,trustedContexts:{}},
+    async(uri,format,signal)=>{
+      signal.throwIfAborted();
+      if(manifestUnavailable)throw Error('fixture manifest unavailable');
+      const group=grant.appClientId+'/required'+(manifestChanged?'/changed':'');
+      if(uri===grant.appClientId&&format==='oidc')return JSON.stringify({
+        '@context':'https://www.w3.org/ns/solid/oidc-context.jsonld',client_id:grant.appClientId,
+        redirect_uris:[returnUri],token_endpoint_auth_method:'none'});
+      if(uri===grant.appClientId&&format==='application')return JSON.stringify({
+        '@id':grant.appClientId,'@type':[interop+'Application'],
+        [interop+'hasAuthorizationCallbackEndpoint']:[iri(returnUri)],
+        [interop+'hasAccessNeedGroup']:[iri(group)]});
+      if(uri===group&&format==='application')return JSON.stringify({
+        '@id':group,'@type':[interop+'AccessNeedGroup'],
+        [interop+'accessNecessity']:[iri(interop+'AccessRequired')],
+        [apods+'hasSpecialRights']:mandatoryRights.map(right=>iri(apods+right.slice(6)))});
+      throw Error('unexpected disposable document request');
+    });
+  const approval=normalizeHostedManifest(await resolveRequirements(grant.appClientId),
+    {appUri:grant.appClientId,returnUri});
   const requirements=approval.requirements;
   const identityInput={...pendingInput,did,handle,pds:origin,rootCid:signed.rootCid,rev:signed.rev};
   const bindInput={...identityInput,enrollment:{tokenHash:crypto.randomBytes(32),csrfHash:crypto.randomBytes(32),
@@ -547,7 +572,7 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   const rawConsentIssuer=restricted(issuerLogin,issuerPassword);
   await assert.rejects(rawConsentIssuer.query('SELECT paper_atproto_authority.begin_session_owner_consent($1,$2,$3)',[origin,appOrigin,crypto.randomBytes(32)]),{code:'42501'});
   await assert.rejects(rawConsentIssuer.query('SELECT * FROM paper_atproto_authority.consents'),{code:'42501'});
-  let lookups=0,manifestUnavailable=false,manifestChanged=false,reserveCalls=0,registerCalls=0;
+  let lookups=0,reserveCalls=0,registerCalls=0;
   let inspectClaimedOwner=async()=>{throw Error('Claim inspector not configured');};
   const registration=pendingInput.webId+'/apps/fixture-registration',grantUri=pendingInput.webId+'/grants/fixture-grant';
   const csrfKey=crypto.randomBytes(32);
@@ -568,12 +593,7 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
     appClientId:grant.appClientId,appUri:grant.appClientId,browserOrigin:appOrigin,returnUri,csrfKey,
     fixtureOnly:true,journalBoundConsent:true,lookupPendingOwner:writer.lookupPendingOwner,
     bindAndBeginEnrollment:writer.bindAndBeginEnrollment,
-    async loadRequirements(){
-      if(manifestUnavailable)throw Error('fixture manifest unavailable');
-      const manifest=structuredClone(resolvedManifest);
-      if(manifestChanged)manifest.groups[0].uri+='/changed';
-      return manifest;
-    },
+    loadRequirements:resolveRequirements,
     async reserveOwnerConsent(input){
       reserveCalls++;
       // Check the exact claimed cookie is now admitted, and that a
@@ -676,7 +696,7 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   await assert.rejects(consentIssuer.reserve({providerId:origin,origin:appOrigin,tokenHash:token}));
   await assert.rejects(identityOne.lookupPendingOwner(consentInput),denied);
   await assertNativePod();
-  console.log('HOSTED_BROWSER_CONSENT realPg18=true pinnedTls=true exactSession=true actualBrowserHandler=true invalidCsrfAndSelectionDenied=true withdrawnScopeDenied=true oneApproval=true oneNativeRegistrationDispatch=true actualScopedRegistrationAdapter=true exactManifestRevision=true changedGroupDenied=true ordinaryBrokerDenied=true nativeRegistrationFixture=true recordedNotActive=true productionReleased=false');
+  console.log('HOSTED_BROWSER_CONSENT realPg18=true pinnedTls=true exactSession=true actualBrowserHandler=true invalidCsrfAndSelectionDenied=true withdrawnScopeDenied=true oneApproval=true oneNativeRegistrationDispatch=true actualScopedRegistrationAdapter=true actualJsonLdDocumentResolver=true fixtureDocumentTransport=true exactManifestRevision=true changedGroupDenied=true ordinaryBrokerDenied=true nativeRegistrationFixture=true recordedNotActive=true productionReleased=false');
   // Real scoped SQL admission and separate PG18/TLS pools for the
   // established post-consent genesis worker. No account/runtime role may
   // claim a projection lease or write the independent receipt.

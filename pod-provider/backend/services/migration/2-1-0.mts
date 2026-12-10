@@ -1,19 +1,56 @@
-const urlJoin = require('url-join');
-const { MigrationService } = require('@semapps/migration');
-const CONFIG = require('../../config/config');
+import { createRequire } from 'node:module';
+import urlJoin from 'url-join';
+import { MigrationService } from '@semapps/migration';
+
+/** An account, as auth.account.find returns it. */
+interface Account {
+  '@id'?: string;
+  webId: string;
+  username: string;
+  version?: string;
+  [key: string]: unknown;
+}
+/** The parts of a Moleculer Context the actions use. */
+interface MigrationContext {
+  params: { username: string; webId: string };
+  meta: { dataset?: string; webId?: string; skipObjectsWatcher?: boolean };
+  call: <T = unknown>(action: string, params?: Record<string, unknown>) => Promise<T>;
+}
+/** The parts of the service the actions use. */
+interface MigrationServiceThis {
+  logger: {
+    info: (message: string) => void;
+    warn: (message: string) => void;
+    error: (message: string) => void;
+  };
+  actions: {
+    generateTypeIndexes: (params: Record<string, unknown>, opts: { parentCtx: MigrationContext }) => Promise<unknown>;
+    generateDataRegistry: (params: Record<string, unknown>, opts: { parentCtx: MigrationContext }) => Promise<unknown>;
+    attachDataRegistrationToContainers: (
+      params: Record<string, unknown>,
+      opts: { parentCtx: MigrationContext }
+    ) => Promise<unknown>;
+  };
+}
+
+// config/config.js is still CommonJS.
+const require = createRequire(import.meta.url);
+const CONFIG = require('../../config/config.js') as { BASE_URL: string };
 
 const MIGRATION_VERSION = '2.1.0';
 
-module.exports = {
+export const Migration2_1_0Service = {
   name: 'migration-2-1-0',
   mixins: [MigrationService],
   settings: {
     baseUrl: CONFIG.BASE_URL
   },
   actions: {
-    async migrate(ctx) {
+    async migrate(this: MigrationServiceThis, ctx: MigrationContext) {
       const { username } = ctx.params;
-      const accounts = await ctx.call('auth.account.find', { query: username === '*' ? undefined : { username } });
+      const accounts = await ctx.call<Account[]>('auth.account.find', {
+        query: username === '*' ? undefined : { username }
+      });
 
       for (const { webId, username, version, ...rest } of accounts) {
         if (version === MIGRATION_VERSION) {
@@ -42,13 +79,15 @@ module.exports = {
               ...rest
             });
           } catch (e) {
-            this.logger.error(`Unable to migrate Pod of ${webId} to ${MIGRATION_VERSION}. Error: ${e.message}`);
+            this.logger.error(
+              `Unable to migrate Pod of ${webId} to ${MIGRATION_VERSION}. Error: ${(e as Error).message}`
+            );
             console.error(e);
           }
         }
       }
     },
-    async generateTypeIndexes(ctx) {
+    async generateTypeIndexes(this: MigrationServiceThis, ctx: MigrationContext) {
       const { webId } = ctx.params;
 
       const publicIndex = await ctx.call('type-indexes.getPublicIndex', { webId });
@@ -75,7 +114,7 @@ module.exports = {
         await ctx.call('type-indexes.createPrivateIndex', { webId });
       }
     },
-    async generateDataRegistry(ctx) {
+    async generateDataRegistry(this: MigrationServiceThis, ctx: MigrationContext) {
       const { webId } = ctx.params;
 
       const dataRegistryExist = await ctx.call('data-registry.exist', { webId });
@@ -86,11 +125,12 @@ module.exports = {
         await ctx.call('data-registry.initializeResource', { webId });
       }
     },
-    async attachDataRegistrationToContainers(ctx) {
+    async attachDataRegistrationToContainers(this: MigrationServiceThis, ctx: MigrationContext) {
       const { webId } = ctx.params;
 
-      const registeredContainers = await ctx.call('ldp.registry.list');
-      const podUrl = await ctx.call('solid-storage.getUrl', { webId });
+      const registeredContainers =
+        await ctx.call<Record<string, { shapeTreeUri?: string; path: string }>>('ldp.registry.list');
+      const podUrl = await ctx.call<string>('solid-storage.getUrl', { webId });
 
       for (const options of Object.values(registeredContainers)) {
         if (options.shapeTreeUri) {
@@ -108,3 +148,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default Migration2_1_0Service;

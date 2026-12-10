@@ -1,20 +1,57 @@
-const os = require('os');
-const fs = require('fs');
-const path = require('path');
-const crypto = require('crypto');
-const fetch = require('node-fetch');
-const { MoleculerError } = require('moleculer').Errors;
+import os from 'os';
+import fs from 'fs';
+import path from 'path';
+import crypto from 'crypto';
+import fetch from 'node-fetch';
+import moleculer from 'moleculer';
 
-function sleep(ms) {
+/** The parameters of the actions. */
+interface RepoTransferParams {
+  oldPdsUrl: string;
+  newPdsUrl: string;
+  did: string;
+  accessToken: string;
+  spoolPath: string;
+  expectedSha256?: string;
+  expectedBytes?: number;
+  canonicalAccountId: string;
+  handle: string;
+  serviceAuth: string;
+}
+/** The parts of a Moleculer Context the actions use. */
+interface RepoTransferContext {
+  params: RepoTransferParams;
+}
+/** The parts of the service the lifecycle handler, the actions and the methods use. */
+interface RepoTransferServiceThis {
+  settings: {
+    timeoutMs: number;
+    maxAttempts: number;
+    baseDelayMs: number;
+    backoffFactor: number;
+    maxDelayMs: number;
+    maxCarBytes: number;
+    tempDir: string;
+    allowHttpLocalhost: boolean;
+  };
+  normalizeDid: (did: unknown) => string;
+  normalizeHandle: (handle: unknown) => string;
+  normalizePdsUrl: (rawUrl: unknown) => string;
+  sha256File: (filePath: string) => Promise<string>;
+}
+
+const { MoleculerError } = moleculer.Errors;
+
+function sleep(ms: number) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-function isTransientStatus(status) {
+function isTransientStatus(status: number) {
   return status === 408 || status === 425 || status === 429 || status >= 500;
 }
 
-function isTransientNetworkError(error) {
-  const code = String(error?.code || '').toUpperCase();
+function isTransientNetworkError(error: unknown) {
+  const code = String((error as { code?: unknown } | null | undefined)?.code || '').toUpperCase();
   return (
     code === 'ECONNRESET' ||
     code === 'ECONNREFUSED' ||
@@ -25,18 +62,18 @@ function isTransientNetworkError(error) {
   );
 }
 
-function fullJitterDelayMs(baseMs, factor, attempt, capMs) {
+function fullJitterDelayMs(baseMs: number, factor: number, attempt: number, capMs: number) {
   const exp = Math.min(capMs, Math.floor(baseMs * Math.pow(factor, attempt - 1)));
   return Math.floor(Math.random() * Math.max(1, exp));
 }
 
-function sanitizeErrorMessage(message) {
+function sanitizeErrorMessage(message: unknown) {
   return String(message || 'Repo transfer failed')
     .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/g, 'Bearer [redacted]')
     .replace(/[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}/g, '[redacted-jwt]');
 }
 
-module.exports = {
+export const AtprotoRepoTransferService = {
   name: 'atproto-repo-transfer',
 
   settings: {
@@ -51,7 +88,7 @@ module.exports = {
       process.env.ATPROTO_MIGRATION_ALLOW_HTTP_LOCALHOST === 'true' || process.env.NODE_ENV !== 'production'
   },
 
-  created() {
+  created(this: RepoTransferServiceThis) {
     fs.mkdirSync(this.settings.tempDir, { recursive: true });
   },
 
@@ -62,13 +99,13 @@ module.exports = {
         did: { type: 'string', min: 1 },
         accessToken: { type: 'string', min: 20 }
       },
-      async handler(ctx) {
+      async handler(this: RepoTransferServiceThis, ctx: RepoTransferContext) {
         const oldPdsUrl = this.normalizePdsUrl(ctx.params.oldPdsUrl);
         const did = this.normalizeDid(ctx.params.did);
         const endpoint = new URL('/xrpc/com.atproto.sync.getRepo', oldPdsUrl);
         endpoint.searchParams.set('did', did);
 
-        let lastError = null;
+        let lastError: unknown = null;
 
         for (let attempt = 1; attempt <= this.settings.maxAttempts; attempt += 1) {
           const spoolPath = path.join(this.settings.tempDir, `${Date.now()}-${crypto.randomUUID()}.car`);
@@ -106,8 +143,8 @@ module.exports = {
             const revHeader = response.headers.get('atproto-repo-rev') || null;
             let bytes = 0;
 
-            await new Promise((resolve, reject) => {
-              response.body.on('data', chunk => {
+            await new Promise<void>((resolve, reject) => {
+              response.body.on('data', (chunk: Buffer) => {
                 bytes += chunk.length;
                 if (bytes > this.settings.maxCarBytes) {
                   reject(
@@ -144,7 +181,7 @@ module.exports = {
             };
           } catch (error) {
             lastError = error;
-            await fs.promises.rm(spoolPath, { force: true }).catch(() => {});
+            await fs.promises.rm(spoolPath, { force: true }).catch(() => undefined);
 
             const retryable =
               (error instanceof MoleculerError && Number(error.code) >= 500) ||
@@ -158,7 +195,7 @@ module.exports = {
               throw error;
             }
             throw new MoleculerError(
-              sanitizeErrorMessage(error?.message || 'Repo CAR fetch failed'),
+              sanitizeErrorMessage((error as Error | null | undefined)?.message || 'Repo CAR fetch failed'),
               502,
               'ATPROTO_MIGRATION_REPO_FETCH_FAILED'
             );
@@ -166,7 +203,9 @@ module.exports = {
         }
 
         throw new MoleculerError(
-          sanitizeErrorMessage(lastError?.message || 'Repo CAR fetch failed after retries'),
+          sanitizeErrorMessage(
+            (lastError as Error | null | undefined)?.message || 'Repo CAR fetch failed after retries'
+          ),
           502,
           'ATPROTO_MIGRATION_REPO_FETCH_FAILED'
         );
@@ -182,7 +221,7 @@ module.exports = {
         expectedSha256: { type: 'string', length: 64, optional: true },
         expectedBytes: { type: 'number', integer: true, positive: true, optional: true }
       },
-      async handler(ctx) {
+      async handler(this: RepoTransferServiceThis, ctx: RepoTransferContext) {
         const newPdsUrl = this.normalizePdsUrl(ctx.params.newPdsUrl);
         const did = this.normalizeDid(ctx.params.did);
         const endpoint = new URL('/xrpc/com.atproto.repo.importRepo', newPdsUrl).toString();
@@ -203,7 +242,7 @@ module.exports = {
           }
         }
 
-        let lastError = null;
+        let lastError: unknown = null;
 
         for (let attempt = 1; attempt <= this.settings.maxAttempts; attempt += 1) {
           try {
@@ -224,7 +263,7 @@ module.exports = {
             clearTimeout(timer);
 
             const text = await response.text();
-            let json = {};
+            let json: Record<string, unknown> = {};
             try {
               json = text ? JSON.parse(text) : {};
             } catch {
@@ -266,7 +305,7 @@ module.exports = {
             }
 
             throw new MoleculerError(
-              sanitizeErrorMessage(error?.message || 'Repo import failed'),
+              sanitizeErrorMessage((error as Error | null | undefined)?.message || 'Repo import failed'),
               502,
               'ATPROTO_MIGRATION_REPO_IMPORT_FAILED'
             );
@@ -274,7 +313,7 @@ module.exports = {
         }
 
         throw new MoleculerError(
-          sanitizeErrorMessage(lastError?.message || 'Repo import failed after retries'),
+          sanitizeErrorMessage((lastError as Error | null | undefined)?.message || 'Repo import failed after retries'),
           502,
           'ATPROTO_MIGRATION_REPO_IMPORT_FAILED'
         );
@@ -287,7 +326,7 @@ module.exports = {
         did: { type: 'string', min: 1 },
         accessToken: { type: 'string', min: 20 }
       },
-      async handler(ctx) {
+      async handler(this: RepoTransferServiceThis, ctx: RepoTransferContext) {
         const newPdsUrl = this.normalizePdsUrl(ctx.params.newPdsUrl);
         const did = this.normalizeDid(ctx.params.did);
 
@@ -304,7 +343,7 @@ module.exports = {
         });
 
         const text = await response.text();
-        let json = {};
+        let json: Record<string, unknown> = {};
         try {
           json = text ? JSON.parse(text) : {};
         } catch {
@@ -340,10 +379,10 @@ module.exports = {
         newPdsUrl: { type: 'string', min: 1 },
         serviceAuth: { type: 'string', min: 20 }
       },
-      async handler(ctx) {
+      async handler(this: RepoTransferServiceThis, ctx: RepoTransferContext) {
         const newPdsUrl = this.normalizePdsUrl(ctx.params.newPdsUrl);
         const endpoint = new URL('/xrpc/com.atproto.server.createAccount', newPdsUrl).toString();
-        let lastError = null;
+        let lastError: unknown = null;
 
         for (let attempt = 1; attempt <= this.settings.maxAttempts; attempt += 1) {
           const controller = new AbortController();
@@ -366,7 +405,7 @@ module.exports = {
             });
 
             const text = await response.text();
-            let json = {};
+            let json: Record<string, unknown> = {};
             try {
               json = text ? JSON.parse(text) : {};
             } catch {
@@ -421,7 +460,7 @@ module.exports = {
             }
 
             throw new MoleculerError(
-              sanitizeErrorMessage(error?.message || 'Managed account creation failed'),
+              sanitizeErrorMessage((error as Error | null | undefined)?.message || 'Managed account creation failed'),
               502,
               'ATPROTO_MIGRATION_MANAGED_ACCOUNT_CREATE_FAILED'
             );
@@ -431,7 +470,9 @@ module.exports = {
         }
 
         throw new MoleculerError(
-          sanitizeErrorMessage(lastError?.message || 'Managed account creation failed after retries'),
+          sanitizeErrorMessage(
+            (lastError as Error | null | undefined)?.message || 'Managed account creation failed after retries'
+          ),
           502,
           'ATPROTO_MIGRATION_MANAGED_ACCOUNT_CREATE_FAILED'
         );
@@ -442,16 +483,16 @@ module.exports = {
       params: {
         spoolPath: { type: 'string', min: 1 }
       },
-      async handler(ctx) {
+      async handler(this: RepoTransferServiceThis, ctx: RepoTransferContext) {
         const spoolPath = path.resolve(String(ctx.params.spoolPath));
-        await fs.promises.rm(spoolPath, { force: true }).catch(() => {});
+        await fs.promises.rm(spoolPath, { force: true }).catch(() => undefined);
         return { removed: true };
       }
     }
   },
 
   methods: {
-    normalizeDid(did) {
+    normalizeDid(did: unknown) {
       const normalized = String(did || '').trim();
       if (!/^did:(plc|web):[A-Za-z0-9._:%-]+$/.test(normalized)) {
         throw new MoleculerError('Invalid DID', 400, 'ATPROTO_MIGRATION_REPO_FETCH_FAILED');
@@ -459,7 +500,7 @@ module.exports = {
       return normalized;
     },
 
-    normalizeHandle(handle) {
+    normalizeHandle(handle: unknown) {
       const normalized = String(handle || '').trim().toLowerCase();
       if (
         !normalized ||
@@ -471,11 +512,11 @@ module.exports = {
       return normalized;
     },
 
-    normalizePdsUrl(rawUrl) {
-      let parsed;
+    normalizePdsUrl(this: RepoTransferServiceThis, rawUrl: unknown) {
+      let parsed: URL;
       try {
         parsed = new URL(String(rawUrl || '').trim());
-      } catch (_error) {
+      } catch {
         throw new MoleculerError('Invalid PDS URL', 400, 'ATPROTO_MIGRATION_REPO_FETCH_FAILED');
       }
 
@@ -499,9 +540,9 @@ module.exports = {
       return parsed.origin;
     },
 
-    async sha256File(filePath) {
+    async sha256File(filePath: string) {
       const hash = crypto.createHash('sha256');
-      await new Promise((resolve, reject) => {
+      await new Promise<void>((resolve, reject) => {
         const reader = fs.createReadStream(filePath);
         reader.on('error', reject);
         reader.on('data', chunk => hash.update(chunk));
@@ -511,3 +552,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default AtprotoRepoTransferService;

@@ -1,11 +1,115 @@
-const dns = require('node:dns').promises;
-const fetch = require('node-fetch');
-const { resolvePlcDirectory } = require('../../utils/atproto-plc-directory-policy.mts');
-const { MoleculerError } = require('moleculer').Errors;
+import { promises as dns } from 'node:dns';
+import fetch from 'node-fetch';
+import type { RequestInit, Response } from 'node-fetch';
+import moleculer from 'moleculer';
+import { resolvePlcDirectory } from '../../utils/atproto-plc-directory-policy.mts';
+
+/** A DID document, or a PLC directory answer normalizeDidDocument turns into one. */
+interface DidDocument {
+  id?: unknown;
+  did?: unknown;
+  alsoKnownAs?: unknown;
+  verificationMethod?: unknown;
+  service?: unknown;
+}
+/** A verification method entry of a DID document. */
+interface VerificationMethod {
+  id?: unknown;
+  controller?: unknown;
+  type?: unknown;
+  publicKeyMultibase?: unknown;
+}
+/** A service entry of a DID document. */
+interface DidService {
+  id?: unknown;
+  type?: unknown;
+  serviceEndpoint?: unknown;
+}
+/** A session on a PDS, as createSessionAgainstPds and getSessionFromAccessToken return it. */
+interface AtprotoSession {
+  did: string;
+  handle: string | null;
+}
+/** The options fetchWithRetry takes. */
+interface FetchRetryOptions {
+  responseLabel?: string;
+  allowStatuses?: number[];
+}
+/** The parameters of the actions. */
+interface VerificationParams {
+  did?: string;
+  pdsUrl: string;
+  identifier: string;
+  password: string;
+  handle?: string;
+  accessToken?: string;
+  subjectDid?: string;
+}
+/** The parts of a Moleculer Context the actions use. */
+interface VerificationContext {
+  params: VerificationParams;
+}
+/** The parts of the service the actions and the methods use. */
+interface VerificationServiceThis {
+  settings: {
+    plcDirectoryUrl: string;
+    requestTimeoutMs: number;
+    maxAttempts: number;
+    baseRetryDelayMs: number;
+    maxResponseBytes: number;
+    allowHttpLocalhost: boolean;
+  };
+  normalizeIdentifier: (identifier: unknown) => string;
+  normalizeDid: (did: unknown) => string;
+  normalizeHandle: (handle: unknown) => string;
+  normalizePdsUrl: (rawUrl: unknown) => string;
+  createSessionAgainstPds: (args: { identifier: string; password: string; pdsUrl: string }) => Promise<AtprotoSession>;
+  getSessionFromAccessToken: (args: { pdsUrl: string; accessToken: string }) => Promise<AtprotoSession>;
+  buildVerifiedIdentityFromSession: (args: {
+    session: { did: string; handle: string | null };
+    pdsUrl: string;
+    claimedDid: string | null;
+    claimedHandle: string | null;
+  }) => Promise<unknown>;
+  extractHandleFromDidDocument: (args: { didDocument: DidDocument; did: string }) => string;
+  resolveHandleToDid: (handle: unknown) => Promise<string>;
+  resolveHandleViaWellKnown: (handle: string) => Promise<string | null>;
+  buildWellKnownHandleUrl: (handle: string) => string;
+  resolveHandleViaDns: (handle: string) => Promise<string | null>;
+  resolveDidDocument: (did: unknown) => Promise<DidDocument>;
+  didWebDocumentUrl: (did: string) => string;
+  normalizeDidDocument: (payload: DidDocument | null | undefined, did: string) => DidDocument;
+  assertDidDocumentClaimsHandle: (args: { didDocument: DidDocument; did: string; handle: string }) => void;
+  extractAtprotoSigningKey: (args: { didDocument: DidDocument; did: string }) => {
+    id: unknown;
+    type: unknown;
+    publicKeyMultibase: unknown;
+  };
+  extractPdsEndpoint: (args: { didDocument: DidDocument; did: string }) => string;
+  fetchJsonWithRetry: (
+    url: string,
+    init: RequestInit,
+    options: FetchRetryOptions
+  ) => Promise<{ status: number; body: { did?: unknown; handle?: unknown } | null | undefined }>;
+  fetchTextWithRetry: (
+    url: string,
+    init: RequestInit,
+    options: FetchRetryOptions
+  ) => Promise<{ status: number; body: string }>;
+  fetchWithRetry: (url: string, init: RequestInit, options?: FetchRetryOptions) => Promise<Response>;
+  /** Called by resolveHandleViaDns, but no such method is defined on this service. */
+  withRetry: <T>(label: string, operation: () => Promise<T>) => Promise<T>;
+  isRetryableStatus: (status: number) => boolean;
+  isRetryableError: (error: unknown) => boolean;
+  computeFullJitterDelay: (attempt: number) => number;
+  sleep: (ms: number) => Promise<unknown>;
+}
+
+const { MoleculerError } = moleculer.Errors;
 
 const TRANSIENT_NETWORK_CODES = new Set(['ECONNRESET', 'ECONNREFUSED', 'EAI_AGAIN', 'ENOTFOUND', 'ETIMEDOUT']);
 
-module.exports = {
+export const AtprotoVerificationService = {
   name: 'atproto-verification',
 
   settings: {
@@ -29,7 +133,7 @@ module.exports = {
       params: {
         did: { type: 'string', min: 1, max: 2048 }
       },
-      async handler(ctx) {
+      async handler(this: VerificationServiceThis, ctx: VerificationContext) {
         const did = this.normalizeDid(ctx.params.did);
         const didDocument = await this.resolveDidDocument(did);
         return { did, pdsUrl: this.extractPdsEndpoint({ didDocument, did }) };
@@ -44,7 +148,7 @@ module.exports = {
         did: { type: 'string', optional: true },
         handle: { type: 'string', optional: true }
       },
-      async handler(ctx) {
+      async handler(this: VerificationServiceThis, ctx: VerificationContext) {
         const claimedDid = ctx.params.did ? this.normalizeDid(ctx.params.did) : null;
         const claimedHandle = ctx.params.handle ? this.normalizeHandle(ctx.params.handle) : null;
         const pdsUrl = this.normalizePdsUrl(ctx.params.pdsUrl);
@@ -108,7 +212,7 @@ module.exports = {
         did: { type: 'string', optional: true },
         handle: { type: 'string', optional: true }
       },
-      async handler(ctx) {
+      async handler(this: VerificationServiceThis, ctx: VerificationContext) {
         const claimedDid = ctx.params.did ? this.normalizeDid(ctx.params.did) : null;
         const claimedHandle = ctx.params.handle ? this.normalizeHandle(ctx.params.handle) : null;
         const pdsUrl = this.normalizePdsUrl(ctx.params.pdsUrl);
@@ -135,7 +239,7 @@ module.exports = {
   },
 
   methods: {
-    normalizeIdentifier(identifier) {
+    normalizeIdentifier(identifier: unknown) {
       const normalized = String(identifier || '').trim();
       if (!normalized) {
         throw new MoleculerError('Missing ATProto identifier', 400, 'ATPROTO_IDENTIFIER_INVALID');
@@ -143,7 +247,7 @@ module.exports = {
       return normalized;
     },
 
-    normalizeDid(did) {
+    normalizeDid(did: unknown) {
       const normalized = String(did || '').trim();
       if (!/^did:(plc|web):[A-Za-z0-9._:%-]+$/.test(normalized)) {
         throw new MoleculerError('Invalid ATProto DID', 400, 'ATPROTO_DID_INVALID');
@@ -151,7 +255,7 @@ module.exports = {
       return normalized;
     },
 
-    normalizeHandle(handle) {
+    normalizeHandle(handle: unknown) {
       const normalized = String(handle || '')
         .trim()
         .toLowerCase();
@@ -165,11 +269,11 @@ module.exports = {
       return normalized;
     },
 
-    normalizePdsUrl(rawUrl) {
-      let parsed;
+    normalizePdsUrl(this: VerificationServiceThis, rawUrl: unknown) {
+      let parsed: URL;
       try {
         parsed = new URL(String(rawUrl || '').trim());
-      } catch (_error) {
+      } catch {
         throw new MoleculerError('Invalid PDS URL', 400, 'ATPROTO_PDS_URL_INVALID');
       }
 
@@ -191,7 +295,10 @@ module.exports = {
       return parsed.origin;
     },
 
-    async createSessionAgainstPds({ identifier, password, pdsUrl }) {
+    async createSessionAgainstPds(
+      this: VerificationServiceThis,
+      { identifier, password, pdsUrl }: { identifier: string; password: string; pdsUrl: string }
+    ) {
       const response = await this.fetchJsonWithRetry(
         new URL('/xrpc/com.atproto.server.createSession', pdsUrl).toString(),
         {
@@ -240,7 +347,10 @@ module.exports = {
       };
     },
 
-    async getSessionFromAccessToken({ pdsUrl, accessToken }) {
+    async getSessionFromAccessToken(
+      this: VerificationServiceThis,
+      { pdsUrl, accessToken }: { pdsUrl: string; accessToken: string }
+    ) {
       const response = await this.fetchJsonWithRetry(
         new URL('/xrpc/com.atproto.server.getSession', pdsUrl).toString(),
         {
@@ -285,9 +395,22 @@ module.exports = {
       };
     },
 
-    async buildVerifiedIdentityFromSession({ session, pdsUrl, claimedDid, claimedHandle }) {
+    async buildVerifiedIdentityFromSession(
+      this: VerificationServiceThis,
+      {
+        session,
+        pdsUrl,
+        claimedDid,
+        claimedHandle
+      }: {
+        session: { did: string; handle: string | null };
+        pdsUrl: string;
+        claimedDid: string | null;
+        claimedHandle: string | null;
+      }
+    ) {
       const did = this.normalizeDid(session.did);
-      let didDocument;
+      let didDocument: DidDocument | undefined;
       let resolvedHandle = claimedHandle || (session.handle ? this.normalizeHandle(session.handle) : null);
 
       if (!resolvedHandle) {
@@ -337,9 +460,14 @@ module.exports = {
       };
     },
 
-    extractHandleFromDidDocument({ didDocument, did }) {
-      const alsoKnownAs = Array.isArray(didDocument?.alsoKnownAs) ? didDocument.alsoKnownAs : [];
-      const handleUri = alsoKnownAs.find(value => typeof value === 'string' && value.startsWith('at://'));
+    extractHandleFromDidDocument(
+      this: VerificationServiceThis,
+      { didDocument, did }: { didDocument: DidDocument; did: string }
+    ) {
+      const alsoKnownAs: unknown[] = Array.isArray(didDocument?.alsoKnownAs) ? didDocument.alsoKnownAs : [];
+      const handleUri = alsoKnownAs.find(
+        (value): value is string => typeof value === 'string' && value.startsWith('at://')
+      );
 
       if (!handleUri) {
         throw new MoleculerError(
@@ -352,7 +480,7 @@ module.exports = {
       return this.normalizeHandle(handleUri.slice('at://'.length));
     },
 
-    async resolveHandleToDid(handle) {
+    async resolveHandleToDid(this: VerificationServiceThis, handle: unknown) {
       const normalizedHandle = this.normalizeHandle(handle);
 
       const wellKnownDid = await this.resolveHandleViaWellKnown(normalizedHandle);
@@ -372,7 +500,7 @@ module.exports = {
       );
     },
 
-    async resolveHandleViaWellKnown(handle) {
+    async resolveHandleViaWellKnown(this: VerificationServiceThis, handle: string) {
       const response = await this.fetchTextWithRetry(
         this.buildWellKnownHandleUrl(handle),
         {
@@ -394,19 +522,23 @@ module.exports = {
       return this.normalizeDid(response.body.trim());
     },
 
-    buildWellKnownHandleUrl(handle) {
+    buildWellKnownHandleUrl(this: VerificationServiceThis, handle: string) {
       const isLocalhost = handle === 'localhost' || handle.endsWith('.localhost');
       const protocol = this.settings.allowHttpLocalhost && isLocalhost ? 'http:' : 'https:';
       return `${protocol}//${handle}/.well-known/atproto-did`;
     },
 
-    async resolveHandleViaDns(handle) {
+    async resolveHandleViaDns(this: VerificationServiceThis, handle: string) {
       const lookupName = `_atproto.${handle}`;
       const records = await this.withRetry('dns-resolve-txt', async () => {
         try {
           return await dns.resolveTxt(lookupName);
         } catch (error) {
-          if (['ENODATA', 'ENOTFOUND', 'ESERVFAIL', 'ENOTIMP', 'EREFUSED', 'NOTFOUND'].includes(error?.code)) {
+          if (
+            ['ENODATA', 'ENOTFOUND', 'ESERVFAIL', 'ENOTIMP', 'EREFUSED', 'NOTFOUND'].includes(
+              (error as { code?: string } | null | undefined)?.code as string
+            )
+          ) {
             return [];
           }
           throw error;
@@ -419,7 +551,7 @@ module.exports = {
       return this.normalizeDid(match.slice(4).trim());
     },
 
-    async resolveDidDocument(did) {
+    async resolveDidDocument(this: VerificationServiceThis, did: unknown) {
       const normalizedDid = this.normalizeDid(did);
       const url = normalizedDid.startsWith('did:plc:')
         ? `${this.settings.plcDirectoryUrl.replace(/\/$/, '')}/${encodeURIComponent(normalizedDid)}`
@@ -451,7 +583,7 @@ module.exports = {
       return didDocument;
     },
 
-    didWebDocumentUrl(did) {
+    didWebDocumentUrl(this: VerificationServiceThis, did: string) {
       const suffix = did.replace(/^did:web:/, '');
       const parts = suffix.split(':').map(part => decodeURIComponent(part));
       const hostname = parts.shift();
@@ -464,7 +596,7 @@ module.exports = {
       return `${protocol}//${hostname}${path}`;
     },
 
-    normalizeDidDocument(payload, did) {
+    normalizeDidDocument(payload: DidDocument | null | undefined, did: string) {
       if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
         throw new MoleculerError('Resolved DID document is invalid', 502, 'ATPROTO_DID_DOCUMENT_INVALID');
       }
@@ -485,7 +617,15 @@ module.exports = {
       throw new MoleculerError('Resolved DID document is invalid', 502, 'ATPROTO_DID_DOCUMENT_INVALID');
     },
 
-    assertDidDocumentClaimsHandle({ didDocument, did, handle }) {
+    assertDidDocumentClaimsHandle({
+      didDocument,
+      did,
+      handle
+    }: {
+      didDocument: DidDocument;
+      did: string;
+      handle: string;
+    }) {
       if (didDocument.id !== did) {
         throw new MoleculerError('Resolved DID document does not match DID', 400, 'ATPROTO_DID_DOCUMENT_MISMATCH');
       }
@@ -497,8 +637,12 @@ module.exports = {
       }
     },
 
-    extractAtprotoSigningKey({ didDocument, did }) {
-      const verificationMethods = Array.isArray(didDocument.verificationMethod) ? didDocument.verificationMethod : [];
+    extractAtprotoSigningKey({ didDocument, did }: { didDocument: DidDocument; did: string }) {
+      const verificationMethods: (VerificationMethod | null | undefined)[] = Array.isArray(
+        didDocument.verificationMethod
+      )
+        ? didDocument.verificationMethod
+        : [];
 
       const match = verificationMethods.find(
         item =>
@@ -521,8 +665,8 @@ module.exports = {
       };
     },
 
-    extractPdsEndpoint({ didDocument, did }) {
-      const services = Array.isArray(didDocument.service) ? didDocument.service : [];
+    extractPdsEndpoint(this: VerificationServiceThis, { didDocument, did }: { didDocument: DidDocument; did: string }) {
+      const services: (DidService | null | undefined)[] = Array.isArray(didDocument.service) ? didDocument.service : [];
       const service = services.find(
         item =>
           item &&
@@ -537,12 +681,17 @@ module.exports = {
       return this.normalizePdsUrl(service.serviceEndpoint);
     },
 
-    async fetchJsonWithRetry(url, init, options) {
+    async fetchJsonWithRetry(
+      this: VerificationServiceThis,
+      url: string,
+      init: RequestInit,
+      options: FetchRetryOptions
+    ) {
       const response = await this.fetchWithRetry(url, init, options);
-      let body;
+      let body: { did?: unknown; handle?: unknown } | null | undefined;
       try {
-        body = await response.json();
-      } catch (_error) {
+        body = (await response.json()) as { did?: unknown; handle?: unknown } | null | undefined;
+      } catch {
         throw new MoleculerError('Remote response was not valid JSON', 502, 'ATPROTO_REMOTE_RESPONSE_INVALID');
       }
       return {
@@ -551,7 +700,12 @@ module.exports = {
       };
     },
 
-    async fetchTextWithRetry(url, init, options) {
+    async fetchTextWithRetry(
+      this: VerificationServiceThis,
+      url: string,
+      init: RequestInit,
+      options: FetchRetryOptions
+    ) {
       const response = await this.fetchWithRetry(url, init, options);
       const body = await response.text();
       return {
@@ -560,8 +714,13 @@ module.exports = {
       };
     },
 
-    async fetchWithRetry(url, init, { responseLabel, allowStatuses = [] } = {}) {
-      let lastError = null;
+    async fetchWithRetry(
+      this: VerificationServiceThis,
+      url: string,
+      init: RequestInit,
+      { responseLabel, allowStatuses = [] }: FetchRetryOptions = {}
+    ) {
+      let lastError: unknown = null;
 
       for (let attempt = 1; attempt <= this.settings.maxAttempts; attempt += 1) {
         try {
@@ -605,25 +764,28 @@ module.exports = {
       throw new MoleculerError(`${responseLabel || 'remote'} request failed`, 503, 'ATPROTO_REMOTE_UNAVAILABLE');
     },
 
-    isRetryableStatus(status) {
+    isRetryableStatus(status: number) {
       return status === 408 || status === 425 || status === 429 || status >= 500;
     },
 
-    isRetryableError(error) {
+    isRetryableError(error: unknown) {
       if (!error) return false;
       if (error instanceof MoleculerError) {
         return error.code >= 500;
       }
-      return TRANSIENT_NETWORK_CODES.has(String(error.code || ''));
+      return TRANSIENT_NETWORK_CODES.has(String((error as { code?: unknown }).code || ''));
     },
 
-    computeFullJitterDelay(attempt) {
+    computeFullJitterDelay(this: VerificationServiceThis, attempt: number) {
       const cap = Math.min(this.settings.baseRetryDelayMs * Math.pow(2, attempt - 1), 5_000);
       return Math.floor(Math.random() * cap);
     },
 
-    sleep(ms) {
+    sleep(ms: number) {
       return new Promise(resolve => setTimeout(resolve, ms));
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default AtprotoVerificationService;

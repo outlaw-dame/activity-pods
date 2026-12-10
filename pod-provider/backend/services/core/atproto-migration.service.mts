@@ -1,6 +1,157 @@
-const Redis = require('ioredis');
-const crypto = require('crypto');
-const { MoleculerError } = require('moleculer').Errors;
+import Redis from 'ioredis';
+import crypto from 'crypto';
+import moleculer from 'moleculer';
+
+/** An identity binding, as identitybindings.getByCanonicalAccountId returns it. */
+interface IdentityBinding {
+  canonicalAccountId: string;
+  webId?: string;
+  activityPubActorId?: string;
+  activityPubHandle?: string;
+  atprotoDid: string;
+  atprotoHandle: string;
+  atprotoSource?: string;
+  atprotoManaged?: boolean;
+  atprotoPdsUrl: string;
+  atSigningKeyRef?: string;
+  atRotationKeyRef?: string;
+  status?: string;
+  repoRootCid?: string | null;
+  repoRev?: string | null;
+}
+/** What a blob transfer left behind, as the migration record keeps it. */
+interface BlobTransferSummary {
+  copiedCount: number;
+  missingCount: number;
+  sourceCount: number;
+  failedCids: string[];
+}
+/** What a preferences transfer left behind, as the migration record keeps it. */
+interface PreferencesTransferSummary {
+  migrated: boolean;
+  count: number;
+  warning: string | null;
+}
+/** A migration record, as it is kept in Redis. */
+interface MigrationState {
+  canonicalAccountId: string;
+  did?: string | null;
+  migrationState: string;
+  migrationOldPdsUrl?: string;
+  migrationNewPdsUrl?: string;
+  migrationStartedAt?: string;
+  migrationCompletedAt?: string | null;
+  migrationLastErrorCode?: string | null;
+  migrationLastErrorAt?: string | null;
+  migrationFailedFromState?: string | null;
+  migrationRolledBackFromState?: string | null;
+  migrationHighestStep?: string;
+  migrationDryRun?: boolean;
+  initiatedBy?: string | null;
+  confirmedAt?: string | null;
+  confirmedBy?: string | null;
+  blobTransfer?: BlobTransferSummary | null;
+  preferencesTransfer?: PreferencesTransferSummary | null;
+  secretRef?: string | null;
+  createdAt?: string;
+  updatedAt?: string;
+}
+/** The tokens a migration keeps, encrypted, while it runs. */
+interface SecretBundle {
+  sourceAccessToken?: string;
+  serviceAuth?: string;
+  targetAccessToken?: string;
+  targetRefreshToken?: string;
+}
+/** What executeMigration takes. */
+interface ExecuteMigrationArgs {
+  state: MigrationState;
+  binding: IdentityBinding;
+  dryRun: boolean;
+  migrateBlobs: boolean;
+  migratePreferences: boolean;
+  sourceAccessToken?: string;
+  correlationId: string;
+}
+/** What getOrCreateState takes. */
+interface CreateStateArgs {
+  canonicalAccountId: string;
+  binding: IdentityBinding;
+  dryRun: boolean;
+  oldPdsUrl?: string;
+  newPdsUrl?: string;
+  initiatedBy: string | null;
+}
+/** The parameters of the actions. */
+interface MigrationParams {
+  canonicalAccountId: string;
+  dryRun?: boolean;
+  migrateBlobs?: boolean;
+  migratePreferences?: boolean;
+  oldPdsUrl?: string;
+  newPdsUrl?: string;
+  sourceAccessToken?: string;
+  initiatedBy?: string;
+}
+/** The parts of a Moleculer Context the actions and the methods use. */
+interface MigrationContext {
+  params: MigrationParams;
+  meta: {
+    initiatedBy?: unknown;
+    correlationId?: string;
+    $headers?: Record<string, string | undefined>;
+    $responseHeaders?: Record<string, string>;
+  };
+  call: <T = unknown>(action: string, params?: object) => Promise<T>;
+}
+/** An error's message, code and type, as markFailed and wrapError read them. */
+type ErrorFields = { message?: string; type?: unknown; code?: unknown } | null | undefined;
+/** The parts of the service the lifecycle handlers, the actions and the methods use. */
+interface MigrationServiceThis {
+  settings: {
+    redisUrl: string;
+    statePrefix: string;
+    secretPrefix: string;
+    stateTtlSec: number;
+    secretTtlSec: number;
+    encKeyHex: string;
+    managedPdsUrl: string;
+    requiredBlobCompletionRatio: number;
+    allowHttpLocalhost: boolean;
+  };
+  logger: {
+    info: (message: string, detail?: Record<string, unknown>) => void;
+    warn: (message: string) => void;
+  };
+  redis: Redis;
+  encKey: Buffer;
+  executeMigration: (ctx: MigrationContext, args: ExecuteMigrationArgs) => Promise<MigrationState>;
+  assertMigrationAllowed: (binding: IdentityBinding | null | undefined) => asserts binding is IdentityBinding;
+  assertManagedPdsConfigured: (newPdsUrl: string) => void;
+  statusResponse: (
+    state: MigrationState,
+    correlationId: string,
+    extra?: Record<string, unknown>
+  ) => Record<string, unknown>;
+  hasReachedState: (state: MigrationState, targetState: string) => boolean;
+  updateState: (canonicalAccountId: string, state: MigrationState, migrationState: string) => Promise<MigrationState>;
+  markFailed: (state: MigrationState, error: unknown, correlationId: string) => Promise<MigrationState>;
+  wrapError: (error: unknown, correlationId: string, migrationState: string) => Error;
+  getOrCreateState: (args: CreateStateArgs) => Promise<MigrationState>;
+  getState: (canonicalAccountId: string) => Promise<MigrationState | null>;
+  setState: (canonicalAccountId: string, state: MigrationState) => Promise<void>;
+  setSecretBundle: (secretRef: string, secretPayload: SecretBundle) => Promise<void>;
+  getSecretBundle: (secretRef: string | null | undefined) => Promise<SecretBundle | null>;
+  deleteSecretBundle: (secretRef: string | null | undefined) => Promise<void>;
+  encrypt: (payload: SecretBundle) => string;
+  decrypt: (value: string) => SecretBundle;
+  hashCanonicalAccountId: (canonicalAccountId: string) => string;
+  requireCorrelationId: (ctx: MigrationContext) => string;
+  normalizePdsUrl: (rawUrl: unknown) => string;
+  audit: (event: string, payload: Record<string, unknown>) => void;
+}
+
+const { MoleculerError } = moleculer.Errors;
 
 const MIGRATION_STATES = [
   'none',
@@ -23,13 +174,13 @@ function nowIso() {
   return new Date().toISOString();
 }
 
-function sanitizeErrorMessage(message) {
+function sanitizeErrorMessage(message: unknown) {
   return String(message || 'ATProto migration failed')
     .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/g, 'Bearer [redacted]')
     .replace(/[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}/g, '[redacted-jwt]');
 }
 
-module.exports = {
+export const AtprotoMigrationService = {
   name: 'atproto-migration',
 
   dependencies: [
@@ -54,7 +205,7 @@ module.exports = {
       process.env.ATPROTO_MIGRATION_ALLOW_HTTP_LOCALHOST === 'true' || process.env.NODE_ENV !== 'production'
   },
 
-  created() {
+  created(this: MigrationServiceThis) {
     this.redis = new Redis(this.settings.redisUrl);
     if (this.settings.encKeyHex && !/^[0-9a-fA-F]{64}$/.test(this.settings.encKeyHex)) {
       throw new Error('ATPROTO_MIGRATION_SECRET_ENC_KEY_HEX must be 64 hex chars');
@@ -72,7 +223,7 @@ module.exports = {
     this.logger.warn('[AtprotoMigration] Using ephemeral in-memory encryption key for migration secrets');
   },
 
-  async stopped() {
+  async stopped(this: MigrationServiceThis) {
     if (this.redis) {
       await this.redis.quit().catch(() => this.redis.disconnect());
     }
@@ -90,12 +241,12 @@ module.exports = {
         sourceAccessToken: { type: 'string', optional: true },
         initiatedBy: { type: 'string', optional: true }
       },
-      async handler(ctx) {
+      async handler(this: MigrationServiceThis, ctx: MigrationContext) {
         const canonicalAccountId = String(ctx.params.canonicalAccountId).trim();
         const correlationId = this.requireCorrelationId(ctx);
         const initiatedBy = String(ctx.params.initiatedBy || '').trim() || null;
 
-        const binding = await ctx.call('identitybindings.getByCanonicalAccountId', {
+        const binding = await ctx.call<IdentityBinding | null | undefined>('identitybindings.getByCanonicalAccountId', {
           canonicalAccountId
         });
         this.assertMigrationAllowed(binding);
@@ -139,7 +290,7 @@ module.exports = {
         migrateBlobs: { type: 'boolean', optional: true, default: true },
         migratePreferences: { type: 'boolean', optional: true, default: true }
       },
-      async handler(ctx) {
+      async handler(this: MigrationServiceThis, ctx: MigrationContext) {
         const canonicalAccountId = String(ctx.params.canonicalAccountId).trim();
         const correlationId = this.requireCorrelationId(ctx);
 
@@ -151,7 +302,7 @@ module.exports = {
           return this.statusResponse(state, correlationId, { alreadyCompleted: true });
         }
 
-        const binding = await ctx.call('identitybindings.getByCanonicalAccountId', {
+        const binding = await ctx.call<IdentityBinding | null | undefined>('identitybindings.getByCanonicalAccountId', {
           canonicalAccountId
         });
         this.assertMigrationAllowed(binding);
@@ -178,7 +329,7 @@ module.exports = {
       params: {
         canonicalAccountId: { type: 'string', min: 1 }
       },
-      async handler(ctx) {
+      async handler(this: MigrationServiceThis, ctx: MigrationContext) {
         const canonicalAccountId = String(ctx.params.canonicalAccountId).trim();
         const correlationId = this.requireCorrelationId(ctx);
         const state = await this.getState(canonicalAccountId);
@@ -199,7 +350,7 @@ module.exports = {
       params: {
         canonicalAccountId: { type: 'string', min: 1 }
       },
-      async handler(ctx) {
+      async handler(this: MigrationServiceThis, ctx: MigrationContext) {
         const canonicalAccountId = String(ctx.params.canonicalAccountId).trim();
         const correlationId = this.requireCorrelationId(ctx);
         const state = await this.getState(canonicalAccountId);
@@ -214,7 +365,7 @@ module.exports = {
           await ctx.call('atproto-identity-transfer.deactivateAccount', {
             pdsUrl: state.migrationNewPdsUrl,
             accessToken: secrets.targetAccessToken
-          }).catch(() => {});
+          }).catch(() => undefined);
         }
 
         // Rollback only deactivates the account here; it does not undo a PLC
@@ -241,7 +392,7 @@ module.exports = {
       params: {
         canonicalAccountId: { type: 'string', min: 1 }
       },
-      async handler(ctx) {
+      async handler(this: MigrationServiceThis, ctx: MigrationContext) {
         const canonicalAccountId = String(ctx.params.canonicalAccountId).trim();
         const correlationId = this.requireCorrelationId(ctx);
         const state = await this.getState(canonicalAccountId);
@@ -260,7 +411,7 @@ module.exports = {
   },
 
   methods: {
-    async executeMigration(ctx, args) {
+    async executeMigration(this: MigrationServiceThis, ctx: MigrationContext, args: ExecuteMigrationArgs) {
       const {
         state,
         binding,
@@ -280,7 +431,7 @@ module.exports = {
 
       const secretRef = state.secretRef || crypto.randomUUID();
       state.secretRef = secretRef;
-      let secrets = (await this.getSecretBundle(secretRef)) || {};
+      const secrets: SecretBundle = (await this.getSecretBundle(secretRef)) || {};
 
       if (sourceAccessToken) {
         secrets.sourceAccessToken = String(sourceAccessToken);
@@ -325,7 +476,7 @@ module.exports = {
       }
 
       if (!this.hasReachedState(state, 'service_auth_ready')) {
-        const serviceAuth = await ctx.call('atproto-service-auth.getServiceAuth', {
+        const serviceAuth = await ctx.call<{ token: string }>('atproto-service-auth.getServiceAuth', {
           oldPdsUrl,
           sessionAccessToken: secrets.sourceAccessToken,
           aud: newPdsUrl,
@@ -337,13 +488,16 @@ module.exports = {
       }
 
       if (!this.hasReachedState(state, 'managed_account_created')) {
-        const managedAccount = await ctx.call('atproto-repo-transfer.createManagedHostingForExistingDid', {
-          canonicalAccountId,
-          did: binding.atprotoDid,
-          handle: binding.atprotoHandle,
-          newPdsUrl,
-          serviceAuth: secrets.serviceAuth
-        });
+        const managedAccount = await ctx.call<{ accessJwt: string; refreshJwt: string | null }>(
+          'atproto-repo-transfer.createManagedHostingForExistingDid',
+          {
+            canonicalAccountId,
+            did: binding.atprotoDid,
+            handle: binding.atprotoHandle,
+            newPdsUrl,
+            serviceAuth: secrets.serviceAuth
+          }
+        );
 
         secrets.targetAccessToken = managedAccount.accessJwt;
         if (managedAccount.refreshJwt) {
@@ -354,11 +508,14 @@ module.exports = {
       }
 
       if (!this.hasReachedState(state, 'repo_imported')) {
-        const repoCar = await ctx.call('atproto-repo-transfer.fetchRepoCar', {
-          oldPdsUrl,
-          did: binding.atprotoDid,
-          accessToken: secrets.sourceAccessToken
-        });
+        const repoCar = await ctx.call<{ spoolPath: string; sha256: string; bytes: number }>(
+          'atproto-repo-transfer.fetchRepoCar',
+          {
+            oldPdsUrl,
+            did: binding.atprotoDid,
+            accessToken: secrets.sourceAccessToken
+          }
+        );
 
         try {
           await ctx.call('atproto-repo-transfer.importRepoCar', {
@@ -378,21 +535,24 @@ module.exports = {
         } finally {
           await ctx.call('atproto-repo-transfer.cleanupTempCar', {
             spoolPath: repoCar.spoolPath
-          }).catch(() => {});
+          }).catch(() => undefined);
         }
 
         await this.updateState(canonicalAccountId, state, 'repo_imported');
       }
 
       if (migrateBlobs && !this.hasReachedState(state, 'blobs_migrated')) {
-        const blobResult = await ctx.call('atproto-blob-transfer.transferMissingBlobs', {
-          oldPdsUrl,
-          newPdsUrl,
-          did: binding.atprotoDid,
-          sourceAccessToken: secrets.sourceAccessToken,
-          targetAccessToken: secrets.targetAccessToken,
-          requiredCompletionRatio: this.settings.requiredBlobCompletionRatio
-        });
+        const blobResult = await ctx.call<BlobTransferSummary & { completionMet: boolean }>(
+          'atproto-blob-transfer.transferMissingBlobs',
+          {
+            oldPdsUrl,
+            newPdsUrl,
+            did: binding.atprotoDid,
+            sourceAccessToken: secrets.sourceAccessToken,
+            targetAccessToken: secrets.targetAccessToken,
+            requiredCompletionRatio: this.settings.requiredBlobCompletionRatio
+          }
+        );
 
         state.blobTransfer = {
           copiedCount: blobResult.copiedCount,
@@ -424,7 +584,7 @@ module.exports = {
 
       if (migratePreferences && !this.hasReachedState(state, 'preferences_migrated')) {
         try {
-          const exported = await ctx.call('atproto-preferences-transfer.exportPreferences', {
+          const exported = await ctx.call<{ preferences: unknown }>('atproto-preferences-transfer.exportPreferences', {
             oldPdsUrl,
             accessToken: secrets.sourceAccessToken
           });
@@ -442,7 +602,7 @@ module.exports = {
           state.preferencesTransfer = {
             migrated: false,
             count: 0,
-            warning: sanitizeErrorMessage(error?.message || 'preferences migration warning')
+            warning: sanitizeErrorMessage((error as ErrorFields)?.message || 'preferences migration warning')
           };
         }
         await this.updateState(canonicalAccountId, state, 'preferences_migrated');
@@ -479,10 +639,13 @@ module.exports = {
             accessToken: secrets.targetAccessToken
           });
 
-          const signature = await ctx.call('atproto-identity-transfer.requestPlcOperationSignature', {
-            oldPdsUrl,
-            accessToken: secrets.sourceAccessToken
-          });
+          const signature = await ctx.call<{ token?: unknown }>(
+            'atproto-identity-transfer.requestPlcOperationSignature',
+            {
+              oldPdsUrl,
+              accessToken: secrets.sourceAccessToken
+            }
+          );
 
           const signedOperation = await ctx.call('atproto-identity-transfer.signPlcOperation', {
             oldPdsUrl,
@@ -560,7 +723,7 @@ module.exports = {
       return state;
     },
 
-    assertMigrationAllowed(binding) {
+    assertMigrationAllowed(binding: IdentityBinding | null | undefined): asserts binding is IdentityBinding {
       if (!binding) {
         throw new MoleculerError('Identity binding not found', 404, 'ATPROTO_MIGRATION_NOT_EXTERNAL');
       }
@@ -580,7 +743,7 @@ module.exports = {
       }
     },
 
-    assertManagedPdsConfigured(newPdsUrl) {
+    assertManagedPdsConfigured(newPdsUrl: string) {
       if (!newPdsUrl) {
         throw new MoleculerError(
           'Managed PDS URL is not configured',
@@ -590,7 +753,7 @@ module.exports = {
       }
     },
 
-    statusResponse(state, correlationId, extra = {}) {
+    statusResponse(state: MigrationState, correlationId: string, extra: Record<string, unknown> = {}) {
       return {
         canonicalAccountId: state.canonicalAccountId,
         migrationState: state.migrationState,
@@ -613,13 +776,18 @@ module.exports = {
       };
     },
 
-    hasReachedState(state, targetState) {
+    hasReachedState(state: MigrationState, targetState: string) {
       const currentIndex = MIGRATION_STATES.indexOf(state.migrationState);
       const targetIndex = MIGRATION_STATES.indexOf(targetState);
       return currentIndex >= targetIndex;
     },
 
-    async updateState(canonicalAccountId, state, migrationState) {
+    async updateState(
+      this: MigrationServiceThis,
+      canonicalAccountId: string,
+      state: MigrationState,
+      migrationState: string
+    ) {
       if (!MIGRATION_STATES.includes(migrationState)) {
         throw new Error(`Invalid migration state: ${migrationState}`);
       }
@@ -640,14 +808,16 @@ module.exports = {
       return state;
     },
 
-    async markFailed(state, error, correlationId) {
+    async markFailed(this: MigrationServiceThis, state: MigrationState, error: unknown, correlationId: string) {
       // Keep the last step reached: it tells whether the move had already
       // changed anything outside this server (PLC operation, activation).
       if (state.migrationState !== 'failed') {
         state.migrationFailedFromState = state.migrationState || null;
       }
       state.migrationState = 'failed';
-      state.migrationLastErrorCode = String(error?.type || error?.code || 'ATPROTO_MIGRATION_VERIFICATION_FAILED');
+      state.migrationLastErrorCode = String(
+        (error as ErrorFields)?.type || (error as ErrorFields)?.code || 'ATPROTO_MIGRATION_VERIFICATION_FAILED'
+      );
       state.migrationLastErrorAt = nowIso();
       state.updatedAt = nowIso();
       await this.setState(state.canonicalAccountId, state);
@@ -665,7 +835,7 @@ module.exports = {
       return state;
     },
 
-    wrapError(error, correlationId, migrationState) {
+    wrapError(error: unknown, correlationId: string, migrationState: string) {
       if (error instanceof MoleculerError) {
         return new MoleculerError(
           sanitizeErrorMessage(error.message),
@@ -678,7 +848,7 @@ module.exports = {
         );
       }
       return new MoleculerError(
-        sanitizeErrorMessage(error?.message || 'ATProto migration failed'),
+        sanitizeErrorMessage((error as ErrorFields)?.message || 'ATProto migration failed'),
         500,
         'ATPROTO_MIGRATION_VERIFICATION_FAILED',
         {
@@ -688,13 +858,16 @@ module.exports = {
       );
     },
 
-    async getOrCreateState({ canonicalAccountId, binding, dryRun, oldPdsUrl, newPdsUrl, initiatedBy }) {
+    async getOrCreateState(
+      this: MigrationServiceThis,
+      { canonicalAccountId, binding, dryRun, oldPdsUrl, newPdsUrl, initiatedBy }: CreateStateArgs
+    ) {
       const existing = await this.getState(canonicalAccountId);
       if (existing && !TERMINAL_STATES.has(existing.migrationState)) {
         return existing;
       }
 
-      const state = {
+      const state: MigrationState = {
         canonicalAccountId,
         did: binding.atprotoDid,
         migrationState: 'none',
@@ -719,28 +892,28 @@ module.exports = {
       return state;
     },
 
-    async getState(canonicalAccountId) {
+    async getState(this: MigrationServiceThis, canonicalAccountId: string) {
       const key = `${this.settings.statePrefix}:${this.hashCanonicalAccountId(canonicalAccountId)}`;
       const raw = await this.redis.get(key);
       if (!raw) return null;
       try {
-        return JSON.parse(raw);
+        return JSON.parse(raw) as MigrationState;
       } catch {
         return null;
       }
     },
 
-    async setState(canonicalAccountId, state) {
+    async setState(this: MigrationServiceThis, canonicalAccountId: string, state: MigrationState) {
       const key = `${this.settings.statePrefix}:${this.hashCanonicalAccountId(canonicalAccountId)}`;
       await this.redis.set(key, JSON.stringify(state), 'EX', this.settings.stateTtlSec);
     },
 
-    async setSecretBundle(secretRef, secretPayload) {
+    async setSecretBundle(this: MigrationServiceThis, secretRef: string, secretPayload: SecretBundle) {
       const key = `${this.settings.secretPrefix}:${secretRef}`;
       await this.redis.set(key, this.encrypt(secretPayload), 'EX', this.settings.secretTtlSec);
     },
 
-    async getSecretBundle(secretRef) {
+    async getSecretBundle(this: MigrationServiceThis, secretRef: string | null | undefined) {
       if (!secretRef) return null;
       const key = `${this.settings.secretPrefix}:${secretRef}`;
       const raw = await this.redis.get(key);
@@ -752,12 +925,12 @@ module.exports = {
       }
     },
 
-    async deleteSecretBundle(secretRef) {
+    async deleteSecretBundle(this: MigrationServiceThis, secretRef: string | null | undefined) {
       if (!secretRef) return;
       await this.redis.del(`${this.settings.secretPrefix}:${secretRef}`);
     },
 
-    encrypt(payload) {
+    encrypt(this: MigrationServiceThis, payload: SecretBundle) {
       const iv = crypto.randomBytes(12);
       const cipher = crypto.createCipheriv('aes-256-gcm', this.encKey, iv);
       const body = Buffer.from(JSON.stringify(payload), 'utf8');
@@ -770,8 +943,8 @@ module.exports = {
       });
     },
 
-    decrypt(value) {
-      const parsed = JSON.parse(value);
+    decrypt(this: MigrationServiceThis, value: string) {
+      const parsed = JSON.parse(value) as { iv: string; tag: string; ciphertext: string };
       const decipher = crypto.createDecipheriv(
         'aes-256-gcm',
         this.encKey,
@@ -782,14 +955,14 @@ module.exports = {
         decipher.update(Buffer.from(parsed.ciphertext, 'base64url')),
         decipher.final()
       ]);
-      return JSON.parse(clear.toString('utf8'));
+      return JSON.parse(clear.toString('utf8')) as SecretBundle;
     },
 
-    hashCanonicalAccountId(canonicalAccountId) {
+    hashCanonicalAccountId(canonicalAccountId: string) {
       return crypto.createHash('sha256').update(String(canonicalAccountId), 'utf8').digest('hex');
     },
 
-    requireCorrelationId(ctx) {
+    requireCorrelationId(ctx: MigrationContext) {
       const headerValue =
         ctx?.meta?.$headers?.['x-request-id'] ||
         ctx?.meta?.$headers?.['X-Request-Id'] ||
@@ -806,11 +979,11 @@ module.exports = {
       return correlationId;
     },
 
-    normalizePdsUrl(rawUrl) {
-      let parsed;
+    normalizePdsUrl(this: MigrationServiceThis, rawUrl: unknown) {
+      let parsed: URL;
       try {
         parsed = new URL(String(rawUrl || '').trim());
-      } catch (_error) {
+      } catch {
         throw new MoleculerError('Invalid PDS URL', 400, 'ATPROTO_MIGRATION_VERIFICATION_FAILED');
       }
 
@@ -838,7 +1011,7 @@ module.exports = {
       return parsed.origin;
     },
 
-    audit(event, payload) {
+    audit(this: MigrationServiceThis, event: string, payload: Record<string, unknown>) {
       this.logger.info(`[AtprotoMigration] ${event}`, {
         event,
         at: nowIso(),
@@ -847,3 +1020,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default AtprotoMigrationService;

@@ -62,7 +62,7 @@ const { MoleculerError } = moleculer.Errors;
 const require = createRequire(import.meta.url);
 const CONFIG = require('../../config/config.js') as { BASE_URL?: string };
 
-// Mirrors the regex in atproto-provisioning.js / atproto-verification.service.js.
+// Mirrors the regex in atproto-provisioning.js / atproto-verification.service.mts.
 // Centralizing per-handle would require a shared util module — intentionally
 // duplicated here (small constant) to avoid a cross-service dependency cycle.
 const HANDLE_HOSTNAME_RE = /^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$/;

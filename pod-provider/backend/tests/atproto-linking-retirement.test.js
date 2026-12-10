@@ -30,7 +30,9 @@ jest.mock(
   { virtual: true }
 );
 
-const serviceDefinition = require('../services/core/atproto-linking-retirement.service');
+const {
+  AtprotoLinkingRetirementService: serviceDefinition
+} = require('../services/core/atproto-linking-retirement.service.mts');
 
 function binding(id, extra = {}) {
   return {
@@ -522,21 +524,24 @@ describe('atproto-linking-retirement route auth', () => {
       delete process.env.INTERNAL_API_TOKEN;
       process.env.SIDECAR_TOKEN = 'sidecar-token';
       jest.isolateModules(() => {
-        expect(require('../services/core/atproto-linking-retirement.service').settings.bearerToken).toBe(
-          'sidecar-token'
-        );
+        expect(
+          require('../services/core/atproto-linking-retirement.service.mts').AtprotoLinkingRetirementService.settings
+            .bearerToken
+        ).toBe('sidecar-token');
       });
       process.env.INTERNAL_API_TOKEN = 'internal-token';
       jest.isolateModules(() => {
-        expect(require('../services/core/atproto-linking-retirement.service').settings.bearerToken).toBe(
-          'internal-token'
-        );
+        expect(
+          require('../services/core/atproto-linking-retirement.service.mts').AtprotoLinkingRetirementService.settings
+            .bearerToken
+        ).toBe('internal-token');
       });
       process.env.ACTIVITYPODS_TOKEN = 'activitypods-token';
       jest.isolateModules(() => {
-        expect(require('../services/core/atproto-linking-retirement.service').settings.bearerToken).toBe(
-          'activitypods-token'
-        );
+        expect(
+          require('../services/core/atproto-linking-retirement.service.mts').AtprotoLinkingRetirementService.settings
+            .bearerToken
+        ).toBe('activitypods-token');
       });
     } finally {
       process.env = saved;

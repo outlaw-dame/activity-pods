@@ -30,6 +30,7 @@ const { AdspActionLocalityMiddleware } = require('./middlewares/adsp-action-loca
 const { AdspRootEntryEvidenceMiddleware } = require('./middlewares/adsp-root-entry-evidence.mts');
 const { AdspLocalOntologyRegistrationMiddleware } = require('./middlewares/adsp-local-ontology-registration.mts');
 const { ActorBindingMiddleware } = require('./middlewares/actor-binding.mts');
+const { InboundEmbedCheckMiddleware } = require('./middlewares/inbound-embed-check.mts');
 const { BlockEnforcementMiddleware } = require('./middlewares/block-enforcement.mts');
 const { createPhase8Tier1Instrumentation } = require('./lib/apdm-phase8-tier1-instrumentation');
 const { createPhase11QueryAttribution } = require('./lib/apdm-phase11-query-attribution');
@@ -178,6 +179,10 @@ const middlewares = fabric.serviceGroup === GROUP_POD_CELL ? createPodCellMiddle
 // Apply on every broker, innermost, so that it sees what SemApps itself will see: an activity is posted, received,
 // stored and signed only for the actor it comes from. Off switch: POD_ACTOR_BINDING_CHECK=false.
 middlewares.unshift(ActorBindingMiddleware());
+// Also on every broker, innermost: a remote copy stored in a Pod (an activity received or delivered locally, the
+// object of a Create, a fetched resource) only says something about what its sender owns; what it embeds about
+// anything else is stored as a reference. Off switch: POD_INBOUND_EMBED_CHECK=false.
+middlewares.unshift(InboundEmbedCheckMiddleware({ baseUrl: CONFIG.BASE_URL }));
 // Advertised in node metadata so indexed cachers can detect brokers that write unindexed keys.
 const actionCacheKind =
   fabric.serviceGroup === GROUP_POD_CELL && CONFIG.REDIS_CACHE_URL

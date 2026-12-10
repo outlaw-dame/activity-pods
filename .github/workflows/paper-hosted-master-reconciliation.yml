@@ -4,6 +4,7 @@ on:
     branches: [feat/paper-hosted-staging-release-mode]
     paths:
       - '.github/workflows/paper-hosted-master-reconciliation.yml'
+      - '.github/scripts/reconcile-hosted-master.py'
 permissions:
   contents: read
 concurrency:
@@ -17,10 +18,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: reconciliation-tool
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
           ref: '485817a1d92015b9e8f1a4fdf162f0c10a24fbb4'
           fetch-depth: 0
+          path: candidate
           persist-credentials: false
-      - name: Inventory exact three-way merge without pushing or running application code
+      - name: Inventory and resolve exact three-way merge without pushing or running application code
+        working-directory: candidate
         env:
           HOSTED_HEAD: '485817a1d92015b9e8f1a4fdf162f0c10a24fbb4'
           MASTER_HEAD: '4b68d5d0663f2ec4691a24602edc64f671da84f6'
@@ -45,8 +53,10 @@ jobs:
           fi
           printf 'mergeExit=%s\nunmergedPaths=%s\n' "$status" "$(wc -l < "$report/conflicts.txt")" | tee -a "$report/revisions.txt"
           cat "$report/conflicts.txt"
-          echo 'Inventory only: this is not a successful merge or release qualification.'
+          python3 "$GITHUB_WORKSPACE/reconciliation-tool/.github/scripts/reconcile-hosted-master.py" "$report"
+          echo 'Resolved candidate tree only: no remote branch was changed and no release qualification claimed.'
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: hosted-master-reconciliation-inventory
           path: ${{ runner.temp }}/paper-reconciliation

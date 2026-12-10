@@ -100,6 +100,20 @@ function query(url: URL, name: string, required = true): string | undefined {
   return value;
 }
 
+/** Wait until the response can take more data or is gone; leaves no listener behind. */
+function drained(res: ServerResponse): Promise<void> {
+  if (res.destroyed) return Promise.resolve();
+  return new Promise<void>(resolve => {
+    const done = () => {
+      res.off('drain', done);
+      res.off('close', done);
+      resolve();
+    };
+    res.on('drain', done);
+    res.on('close', done);
+  });
+}
+
 /** The request handler (exported for tests); `createRepoHttpServer` wraps it in a server. */
 export function repoHttpHandler(options: RepoHttpOptions) {
   const { writer, token } = options;
@@ -157,6 +171,11 @@ export function repoHttpHandler(options: RepoHttpOptions) {
           return;
         case 'getRepo': {
           const stream = await writer.openCarStream({ did, since: query(url, 'since', false) });
+          // Gone while the export was being opened: its 'close' has already fired, and no 'drain' would ever come.
+          if (res.destroyed) {
+            await stream.chunks.return(undefined);
+            return;
+          }
           res.writeHead(200, {
             'Content-Type': 'application/vnd.ipld.car',
             'Cache-Control': 'no-store',
@@ -168,15 +187,11 @@ export function repoHttpHandler(options: RepoHttpOptions) {
           });
           try {
             for await (const chunk of stream.chunks) {
-              if (!res.write(chunk)) {
-                await new Promise<void>(resolve => {
-                  res.once('drain', resolve);
-                  res.once('close', resolve);
-                });
-              }
+              if (res.destroyed) break;
+              if (!res.write(chunk)) await drained(res);
               if (res.destroyed) break;
             }
-            res.end();
+            if (!res.destroyed) res.end();
           } catch (error) {
             options.logger?.warn(`[atproto-repo] getRepo stream failed: ${(error as Error).message}`);
             res.destroy();

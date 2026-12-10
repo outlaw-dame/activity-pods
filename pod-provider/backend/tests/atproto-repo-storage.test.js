@@ -982,4 +982,47 @@ describe('internal HTTP endpoint', () => {
     const tooBig = await request('POST', `${base}/applyWrites`, { body: 'x'.repeat(70 * 1024), raw: true });
     expect(tooBig.status).toBe(413);
   });
+
+  test('getRepo releases its export when the client left before the stream started', async () => {
+    const one = await setup({ did: plcDid('http-gone'), writerOptions: { maxConcurrentStreams: 1 } });
+    let clientGone;
+    const gone = new Promise(resolve => {
+      clientGone = resolve;
+    });
+    let opening;
+    const asked = new Promise(resolve => {
+      opening = resolve;
+    });
+    // The export opens only once the client has hung up.
+    const slowWriter = {
+      openCarStream: async input => {
+        opening();
+        await gone;
+        return one.writer.openCarStream(input);
+      }
+    };
+    const slow = createRepoHttpServer({ writer: slowWriter, token: TOKEN });
+    slow.on('connection', socket => socket.on('close', () => clientGone()));
+    await new Promise(resolve => slow.listen(0, '127.0.0.1', resolve));
+    const req = http.request(
+      `http://127.0.0.1:${slow.address().port}/internal/atproto/repo/getRepo?did=${encodeURIComponent(one.did)}`,
+      { headers: { authorization: `Bearer ${TOKEN}` } }
+    );
+    req.on('error', () => undefined);
+    req.end();
+    await asked;
+    req.destroy();
+    await gone;
+    // The handler must give the export back: its only slot is free again soon after.
+    let reopened = null;
+    for (let i = 0; i < 50 && !reopened; i += 1) {
+      await new Promise(resolve => setTimeout(resolve, 20));
+      reopened = await one.writer.openCarStream({ did: one.did }).catch(() => null);
+    }
+    expect(reopened).not.toBeNull();
+    await reopened.chunks.return(undefined);
+    slow.closeAllConnections?.();
+    await new Promise(resolve => slow.close(resolve));
+    one.store.close();
+  });
 });

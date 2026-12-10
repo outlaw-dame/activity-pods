@@ -32,6 +32,7 @@ on:
       - 'pod-provider/backend/yarn.lock'
       - 'pod-provider/backend/scripts/patch-semapps-*.js'
       - 'pod-provider/backend/scripts/lib/semapps-dist-patch.js'
+      - 'pod-provider/backend/candidates/**'
       - 'pod-provider/frontend/package.json'
       - 'pod-provider/frontend/yarn.lock'
       - 'scripts/deploy/**'
@@ -118,6 +119,7 @@ jobs:
           # Preserve the exercised scoped dependency and mail compatibility contracts.
           docker run --rm --network none --entrypoint node pod-backend-candidate:proof candidates/critical-utility-compatibility.cjs candidate
           docker run --rm --network none --entrypoint node pod-backend-candidate:proof candidates/rdf-http-client-compatibility.cjs
+          docker run --rm --network none --entrypoint node pod-backend-candidate:proof candidates/legacy-link-tempfile-compatibility.cjs
           docker run --rm --network none --entrypoint node pod-backend-candidate:proof candidates/legacy-rdf-crypto-compatibility.cjs
           docker run --rm --network none --entrypoint node pod-backend-candidate:proof candidates/glob-brace-compatibility.cjs
           docker run --rm --network none --entrypoint node pod-backend-candidate:proof candidates/legacy-rdfa-xml-compatibility.cjs

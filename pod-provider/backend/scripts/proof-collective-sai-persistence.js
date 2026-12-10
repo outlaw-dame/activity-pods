@@ -17,6 +17,7 @@ const crypto = require('node:crypto');
 const access = require('../services/sai/access-authorizations');
 const { AppRegistrationsService: registration } = require('../services/sai/app-registrations.mts');
 const { CollectiveConsentFenceService: fence } = require('../services/collective-consent-fence.service.mts');
+const { makeScopedCollectiveConsentFence } = require('../candidates/scoped-collective-consent-fence.cjs');
 const { CollectiveReservationsService: reservation } = require('../services/collective-reservations.service.mts');
 const { reserveFingerprint } = require('../services/utils/collective-grant-claims.mts');
 
@@ -115,8 +116,7 @@ async function call(name, params) {
   }
   if (name === 'collective-consent-fence.begin' || name === 'collective-consent-fence.finish') {
     const method = name.slice('collective-consent-fence.'.length);
-    return fence.actions[method].handler.call({ settings: { enabled: true } },
-      { params, call });
+    return scopedFence[method](params);
   }
   if (name === 'auth.account.findByWebId') {
     const rows = await sparql('settings', 'query', 'SELECT ?webId WHERE { ' +
@@ -146,6 +146,16 @@ async function call(name, params) {
     'ldp.remote.store', 'applications.attach', 'access-grants.post'].includes(name)) return true;
   throw new Error('Unexpected SAI action ' + name);
 }
+const scopeFor = (person, current = async () => true, onIo = () => {}) =>
+  makeScopedCollectiveConsentFence({ principal: person, app, assertCurrent: current,
+    async executeSettings(request) {
+      assert.equal(request.principal, person); assert.equal(request.app, app);
+      assert.equal(request.subject, fence.consentSubject(person, app));
+      onIo();
+      return sparql('settings', request.kind, request.query);
+    } });
+const scopedFence = scopeFor(principal);
+const interruptedPrincipal = 'https://provider-proof.example/profile/interrupted#me';
 const ctx = params => ({ params, meta: {}, call });
 // ControlledContainer mixin normally provides Moleculer action wrappers that
 // convert params into ctx.params. This isolated adapter must preserve that
@@ -211,7 +221,38 @@ async function ledger() {
   assert.equal(rows.length, 1);
   return { revision: Number(rows[0].revision.value), status: rows[0].status.value };
 }
+async function verifyInterruptedFence() {
+  const rows = await sparql('settings', 'query', fence._test.stateQuery(interruptedPrincipal, app));
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].status.value, 'blocked');
+  assert.equal(Number(rows[0].revision.value), 1);
+}
+async function proveScopedDenials() {
+  let current = true, io = 0;
+  const scope = scopeFor(interruptedPrincipal, async () => current, () => { io++; });
+  const binding = { principal: interruptedPrincipal, app };
+  const denied = { code: 'SCOPED_COLLECTIVE_CONSENT_REFUSED', retryable: false };
+  await assert.rejects(scope.begin({ ...binding, principal }), denied);
+  await assert.rejects(scope.begin({ ...binding, app: app + '/other' }), denied);
+  await assert.rejects(scope.begin({ ...binding, query: 'CLEAR ALL' }), denied);
+  assert.equal(io, 0);
+  const first = await scope.begin(binding);
+  assert.equal(first.status, 'blocked'); assert.equal(io, 2);
+  // A token from this scope is not a transferable settings capability.
+  await assert.rejects(scopedFence.finish({ principal, app, token: first.token }), denied);
+  await assert.rejects(scope.finish({ ...binding, token: crypto.randomUUID() }), denied);
+  assert.equal(io, 2);
+  current = false;
+  await assert.rejects(scope.finish({ ...binding, token: first.token }), denied);
+  current = true;
+  await assert.rejects(scope.finish({ ...binding, token: first.token }), denied);
+  assert.equal(io, 2);
+  scope.close();
+  await assert.rejects(scope.begin(binding), denied);
+  await verifyInterruptedFence();
+}
 async function prepare() {
+  await proveScopedDenials();
   await sparql('settings', 'update', 'INSERT DATA { ' + account +
     ' a <' + accountNs + 'AuthAccount> ; <' + accountNs + 'webId> ' +
     literal(principal) + ' . }');
@@ -242,9 +283,11 @@ async function prepare() {
     err => err.type === 'COLLECTIVE_STALE_CONSENT_REVISION');
   assert.equal((await stored(keyB)).consentRevision, '4');
   console.log(JSON.stringify({ ok: true, proof: 'persisted-sai-revoke-regrant',
-    phase: 'prepare', caveat: 'LDP and browser OAuth consent ceremony use fixture adapters' }));
+    phase: 'prepare', scopedSettingsFence: true, interruptedFenceBlocked: true,
+    caveat: 'LDP, browser OAuth consent and settings storage credentials use fixture adapters' }));
 }
 async function verify() {
+  await verifyInterruptedFence();
   assert.deepEqual(await ledger(), { revision: 4, status: 'stable' });
   assert(await getRegistration());
   assert.deepEqual((await getAuthorization())['apods:hasSpecialRights'], ['apods:CreateGroup']);
@@ -255,7 +298,8 @@ async function verify() {
   const response = await reserve(keyB);
   assert.equal(response.stage, 'reserved');
   console.log(JSON.stringify({ ok: true, proof: 'persisted-sai-revoke-regrant',
-    phase: 'verify', caveat: 'LDP and browser OAuth consent ceremony use fixture adapters' }));
+    phase: 'verify', interruptedFenceBlockedAfterRestart: true,
+    caveat: 'LDP and browser OAuth consent ceremony use fixture adapters' }));
 }
 (async () => {
   if (process.argv[2] === 'prepare') await prepare();

@@ -547,6 +547,19 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   let inspectClaimedOwner=async()=>{throw Error('Claim inspector not configured');};
   const registration=pendingInput.webId+'/apps/fixture-registration',grantUri=pendingInput.webId+'/grants/fixture-grant';
   const csrfKey=crypto.randomBytes(32);
+  const {makeNativeEnrollmentRegistration}=require('../provider-browser-enrollment-service');
+  const deniedBroker={async call(){assert.fail('Hosted registration must never use ordinary broker');}};
+  assert.throws(()=>makeNativeEnrollmentRegistration({broker:deniedBroker,lookupPendingOwner:identityOne.lookupPendingOwner}),
+    /composition required/);
+  let unexpectedDispatch=0;
+  const isolatedRegistration=makeNativeEnrollmentRegistration({broker:deniedBroker,lookupPendingOwner:identityOne.lookupPendingOwner,
+    async registerHostedApp(){unexpectedDispatch++;return registration;}});
+  const registrationInput={webId:pendingInput.webId,username:grant.username,appUri:grant.appClientId,
+    acceptedAccessNeeds:[],acceptedSpecialRights:mandatoryRights,pendingOwner:expected};
+  await assert.rejects(isolatedRegistration(registrationInput),/checkpoint required/);
+  await assert.rejects(isolatedRegistration({...registrationInput,assertCurrent:async()=>{throw Error('withdrawn');}}),/withdrawn/);
+  await assert.rejects(isolatedRegistration({...registrationInput,webId:'https://other.invalid/user',assertCurrent:async()=>{}}),/owner account mismatch/);
+  assert.equal(unexpectedDispatch,0);
   const makeEnrollment=writer=>createProviderBrowserEnrollment({pool:enrollmentPool,providerId:origin,
     appClientId:grant.appClientId,appUri:grant.appClientId,browserOrigin:appOrigin,returnUri,csrfKey,
     fixtureOnly:true,journalBoundConsent:true,lookupPendingOwner:writer.lookupPendingOwner,
@@ -562,18 +575,22 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
       try{await assert.rejects(consentIssuer.reserve(input));}finally{await identityScope();}
       return consentIssuer.reserve(input);
     },
-    async registerApp(input){
-      registerCalls++;
-      assert.deepEqual(input,{webId:pendingInput.webId,username:grant.username,appUri:grant.appClientId,
-        acceptedAccessNeeds:[],acceptedSpecialRights:mandatoryRights,pendingOwner:expected});
-      await inspectClaimedOwner();
-      await assertNativePod();
-      const c=await root.query('SELECT state,revision::int FROM paper_atproto_authority.consents WHERE owner_webid=$1',[pendingInput.webId]);
-      assert.deepEqual(c.rows,[{state:'pending',revision:1}]);
-      // Explicit native registration stand-in. The provider's actual
-      // auth-agent/Solid storage and readback still need qualification.
-      return registration;
-    }});
+    registerApp:makeNativeEnrollmentRegistration({broker:deniedBroker,lookupPendingOwner:writer.lookupPendingOwner,
+      async registerHostedApp(input){
+        registerCalls++;
+        const {assertCurrent,...data}=input;
+        assert.deepEqual(data,{ownerWebId:pendingInput.webId,dataset:grant.username,reservationId:settlement.reservationId,
+          appUri:grant.appClientId,acceptedAccessNeeds:[],acceptedSpecialRights:mandatoryRights});
+        assert(Object.isFrozen(input));assert(Object.isFrozen(input.acceptedSpecialRights));
+        await assertCurrent();
+        await inspectClaimedOwner();
+        await assertNativePod();
+        const c=await root.query('SELECT state,revision::int FROM paper_atproto_authority.consents WHERE owner_webid=$1',[pendingInput.webId]);
+        assert.deepEqual(c.rows,[{state:'pending',revision:1}]);
+        // Native SAI service composition is still an explicit fixture. The
+        // actual hosted dispatch adapter and journal checkpoint are real.
+        return registration;
+      }})});
   const firstEnrollment=makeEnrollment(identityOne),secondEnrollment=makeEnrollment(identityTwo);
   await assert.rejects(firstEnrollment.issue({}));
   const options={providerId:origin,appClientId:grant.appClientId,returnUri,
@@ -644,7 +661,7 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   await assert.rejects(consentIssuer.reserve({providerId:origin,origin:appOrigin,tokenHash:token}));
   await assert.rejects(identityOne.lookupPendingOwner(consentInput),denied);
   await assertNativePod();
-  console.log('HOSTED_BROWSER_CONSENT realPg18=true pinnedTls=true exactSession=true actualBrowserHandler=true invalidCsrfAndSelectionDenied=true withdrawnScopeDenied=true oneApproval=true oneNativeRegistrationDispatch=true nativeRegistrationFixture=true recordedNotActive=true productionReleased=false');
+  console.log('HOSTED_BROWSER_CONSENT realPg18=true pinnedTls=true exactSession=true actualBrowserHandler=true invalidCsrfAndSelectionDenied=true withdrawnScopeDenied=true oneApproval=true oneNativeRegistrationDispatch=true actualScopedRegistrationAdapter=true ordinaryBrokerDenied=true nativeRegistrationFixture=true recordedNotActive=true productionReleased=false');
   // Real scoped SQL admission and separate PG18/TLS pools for the
   // established post-consent genesis worker. No account/runtime role may
   // claim a projection lease or write the independent receipt.

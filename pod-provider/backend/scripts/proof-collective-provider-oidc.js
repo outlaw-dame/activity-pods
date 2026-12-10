@@ -353,6 +353,19 @@ async function main() {
   assert(/^p8ms[0-9]{16}$/u.test(dataset), 'Unexpected disposable Pod dataset');
   const nativeEvidence = await hostedProof.verifyPersisted();
   await proveNativeApplicationAcl({ person, token: tokens.id_token, evidence: nativeEvidence, dataset });
+  // A valid registered application credential may read public registration
+  // metadata but can never create, upgrade, or revoke an owner's consent.
+  for (const route of ['register-app','upgrade-app','remove-app']) {
+    const res = await response(base + '/.auth-agent/' + route, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer ' + tokens.id_token },
+      body: JSON.stringify(route === 'remove-app' ? {appUri: canonicalClientId} :
+        {appUri: canonicalClientId, acceptedAccessNeeds: [], acceptedSpecialRights: hostedProof.requiredRights})
+    });
+    assert.equal(res.status, 403, 'Registered application reached owner-only lifecycle: ' + route);
+    assert.equal(res.headers.get('cache-control'), 'no-store');
+    await res.body?.cancel();
+  }
   const afterAcl = await hostedProof.verifyPersisted();
   assert.deepEqual(afterAcl.digest, nativeEvidence.digest, 'Native registration evidence changed during ACL probes');
   const authRows = await providerDatasetQuery(dataset,
@@ -394,6 +407,7 @@ async function main() {
     directOwnerPodAclAbsent: true,
     actualNativePrivateAuthorizationReadsDenied: true,
     actualNativePrivateAuthorizationPatchesDenied: true,
+    actualNativeApplicationLifecycleMutationDenied: true,
     actualNativeOwnerAndPublicReadControls: true,
     legacySolidIdTokenProfile: true,
     flow: 'native interaction cookie, PKCE, issuer JWKS verified, same-user SAI consent for exact client URI',

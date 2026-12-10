@@ -1,7 +1,7 @@
 'use strict';
 const {test}=require('node:test');
 const assert=require('node:assert/strict');
-const {normalizeResourceAuthorizationBatch,authorizeDelegatedGrant,exactNativeAppRegistration,readNativeAppRegistration,hasNativeAppLookupIdentity}=require('../services/utils/sai-v23-policy.mts');
+const {normalizeResourceAuthorizationBatch,authorizeDelegatedGrant,exactNativeAppRegistration,readNativeAppRegistration,resolveNativeRegistrationOwner,hasNativeAppLookupIdentity}=require('../services/utils/sai-v23-policy.mts');
 const owner='https://pod.example/alice',friend='https://other.example/bob',app='https://app.example/reader',other='https://third.example/charlie';
 const tree='https://shapes.example/tree#article',registration=owner+'/data/articles',resource=registration+'/one';
 function fixture(){
@@ -110,4 +110,30 @@ test('native system/bootstrap/anonymous identities have no application grant and
  }
  assert.equal(hasNativeAppLookupIdentity(owner,app),true);
  assert.equal(hasNativeAppLookupIdentity('http://localhost:3000/alice','http://localhost:3001/app#me'),true);
+});
+
+test('native lifecycle admission denies apps, mismatched accounts, and inactive owners before any mutation',async()=>{
+ const calls=[];
+ const ctx={meta:{webId:owner,dataset:'settings'},async call(name,params,opts){
+   calls.push({name,params,opts});return {webId:owner,username:'alice'};
+ }};
+ assert.equal(await resolveNativeRegistrationOwner(ctx),owner);
+ assert.equal(ctx.meta.dataset,'alice');
+ assert.deepEqual(calls,[{name:'auth.account.findByWebId',params:{webId:owner},opts:{timeout:5000,retries:0}}]);
+ calls.length=0;
+ for(const meta of [{webId:app,impersonatedUser:owner},{webId:'anon'},{webId:'system'},{webId:undefined}]){
+   await assert.rejects(resolveNativeRegistrationOwner({...ctx,meta}));
+ }
+ assert.equal(calls.length,0);
+ for(const row of [null,{webId:friend,username:'alice'},{webId:owner,username:'settings'},
+   {webId:owner,username:'alice',disabled:true},{webId:owner,username:'alice',deletedAt:'now'},
+   {webId:owner,username:'alice',suspendedAt:'now'},{webId:owner,username:'alice',status:'suspended'}]){
+   const meta={webId:owner,dataset:'untrusted'};
+   await assert.rejects(resolveNativeRegistrationOwner({...ctx,meta,async call(){return row;}}));
+   assert.equal(meta.dataset,'untrusted');
+ }
+ const local='http://localhost:3000/alice';
+ const legacy={meta:{webId:local},async call(){return {webId:local,username:'alice'};}};
+ assert.equal(await resolveNativeRegistrationOwner(legacy),local);
+ await assert.rejects(readNativeAppRegistration({...legacy,params:{agent:app}},true));
 });

@@ -8,7 +8,17 @@ const { MoleculerError } = require('moleculer').Errors;
 const { SingleResourceContainerMixin } = require('@semapps/ldp');
 const { ACTIVITY_TYPES } = require('@semapps/activitypub');
 const CONFIG = require('../../config/config');
-const { readNativeAppRegistration } = require('../utils/sai-v23-policy.mts');
+const { readNativeAppRegistration, resolveNativeRegistrationOwner } = require('../utils/sai-v23-policy.mts');
+
+async function lifecycleOwner(ctx) {
+  ctx.meta.$responseHeaders = { ...ctx.meta.$responseHeaders,
+    'Cache-Control': 'no-store', Vary: 'Authorization, DPoP' };
+  try {
+    return await resolveNativeRegistrationOwner(ctx);
+  } catch {
+    throw new MoleculerError('Application registration unavailable', 403, 'SAI_REGISTRATION_REFUSED');
+  }
+}
 
 module.exports = {
   name: 'auth-agent',
@@ -89,9 +99,7 @@ module.exports = {
     async registerApp(ctx) {
       let { appUri, acceptedAccessNeeds, acceptedSpecialRights, acceptAllRequirements = false } = ctx.params;
 
-      const webId = ctx.meta.webId;
-      const account = await ctx.call('auth.account.findByWebId', { webId });
-      ctx.meta.dataset = account.username;
+      const webId = await lifecycleOwner(ctx);
 
       // Force to get through network
       const app = await ctx.call('ldp.remote.getNetwork', { resourceUri: appUri });
@@ -145,9 +153,7 @@ module.exports = {
     async upgradeApp(ctx) {
       let { appUri, acceptedAccessNeeds, acceptedSpecialRights, acceptAllRequirements = false } = ctx.params;
 
-      const webId = ctx.meta.webId;
-      const account = await ctx.call('auth.account.findByWebId', { webId });
-      ctx.meta.dataset = account.username;
+      const webId = await lifecycleOwner(ctx);
 
       // Force to get through network
       const app = await ctx.call('ldp.remote.getNetwork', { resourceUri: appUri });
@@ -191,9 +197,7 @@ module.exports = {
     async removeApp(ctx) {
       const { appUri } = ctx.params;
 
-      const webId = ctx.meta.webId;
-      const account = await ctx.call('auth.account.findByWebId', { webId });
-      ctx.meta.dataset = account.username;
+      const webId = await lifecycleOwner(ctx);
 
       const app = await ctx.call('applications.get', { appUri, webId });
       const appRegistration = await ctx.call('app-registrations.getForApp', { appUri, podOwner: webId });

@@ -85,6 +85,7 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   await root.query('CREATE ROLE '+identityLogin+" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '"+identityPassword+"'");
   await root.query('GRANT paper_hosted_native_identity_writer TO '+identityLogin+' WITH INHERIT TRUE,SET FALSE,ADMIN FALSE');
   const identityFirst=restricted(identityLogin,identityPassword);
+  await assert.rejects(identityFirst.query('SELECT * FROM '+schema+'.hosted_pending_native_owner($1,$2,$3,$4,$5,$6,$7,$8,$9)',[provider,app,grant.appClientId,settlement.reservationId,null,null,null,nativePod.ownerWebId,grant.username]),{code:'42501'});
   await withProviderConfig({signupPassword:secret,identityPassword},async({replaceConfig,restoreConfig})=>{
   const runtime=await openHostedNativeProviderWriters();
   let replica;
@@ -604,6 +605,10 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
       try{await assert.rejects(consentIssuer.reserve(input));}finally{await issuerScope();}
       await withdrawIdentity();
       try{await assert.rejects(consentIssuer.reserve(input));}finally{await identityScope();}
+      // A browser claim is not itself canonical pending consent.
+      const row=(await root.query('SELECT v4_operation_id FROM '+schema+'.reservations WHERE reservation_id=$1',[settlement.reservationId])).rows[0];
+      await assert.rejects(writer.lookupPendingOwner({webId:pendingInput.webId,username:grant.username,
+        operationId:row.v4_operation_id,tokenHash:input.tokenHash,origin:input.origin}),denied);
       return consentIssuer.reserve(input);
     },
     registerApp:makeNativeEnrollmentRegistration({broker:deniedBroker,lookupPendingOwner:writer.lookupPendingOwner,
@@ -687,6 +692,17 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
       {webId:'https://other.invalid/'+grant.username}])
       await assert.rejects(identityTwo.lookupPendingOwner({...consentInput,...delta}),denied);
     await withdrawIdentity();try{await assert.rejects(identityOne.lookupPendingOwner(consentInput),denied);}finally{await identityScope();}
+    await withdrawIssuer();try{await assert.rejects(identityOne.lookupPendingOwner(consentInput),denied);}finally{await issuerScope();}
+    // Disposable transaction deliberately changes the authoritative row and
+    // restores it before continuing the same test ceremony. Never expose
+    // such repair to any runtime principal.
+    await root.query("UPDATE paper_atproto_authority.consents SET state='blocked',revision=2 WHERE owner_webid=$1",[pendingInput.webId]);
+    try{await assert.rejects(identityOne.lookupPendingOwner(consentInput),denied);}
+    finally{await root.query("UPDATE paper_atproto_authority.consents SET state='pending',revision=1 WHERE owner_webid=$1",[pendingInput.webId]);}
+    await root.query("UPDATE paper_atproto_authority.consents SET activation_request_sha256=decode(repeat('ab',32),'hex') WHERE owner_webid=$1",[pendingInput.webId]);
+    try{await assert.rejects(identityTwo.lookupPendingOwner(consentInput),denied);}
+    finally{await root.query("UPDATE paper_atproto_authority.consents c SET activation_request_sha256=b.request_sha256 FROM paper_atproto_authority.bound_signup_owner_scope($1,$2,'begin') b WHERE c.owner_webid=b.owner_webid AND c.app_uri=b.app_uri",[settlement.reservationId,issuedOperation]);}
+    assert.deepEqual(await identityOne.lookupPendingOwner(consentInput),expected);
   };
   // The browser handler, not root or manual claim SQL, owns the immutable
   // selection, pending canonical grant and registration receipt.

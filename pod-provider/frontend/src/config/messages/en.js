@@ -119,7 +119,7 @@ module.exports = {
       developer_mode: 'Developer mode',
       recovery_key: 'Recovery key',
       recovery_key_description:
-        'Strongly recommended: lets you move your ATProto identity to any provider, even without this one',
+        'Optional: your own key to move your ATProto identity to another provider, even without this one',
       move_account_here: 'Move an account here',
       move_account_here_description: 'Bring your followers from another Fediverse account',
       mastodon_import: 'Import from Mastodon',
@@ -318,11 +318,11 @@ module.exports = {
     recovery_key: {
       title: 'Recovery key',
       intro:
-        'Your ATProto identity (your DID) lists the keys allowed to change it. Today only this provider holds one. A recovery key is your own key, made here in your browser and ranked above the provider’s: with it you can move your identity to any other provider without our help, and undo within 72 hours any change this provider makes. Only its public part is sent to this provider.',
+        'Optional. Your ATProto identity (your DID) lists the keys allowed to change it. By default only this provider holds one, as on Bluesky. A recovery key is your own key, made here in your browser and ranked above the provider’s: with it you can move your identity to any other provider without our help, and undo within 72 hours any change this provider makes. Only its public part is sent to this provider.',
       loss_warning:
         'Keep the recovery kit safe and private. If you lose it while this provider is running, you can put a new key in place after signing in again. If you lose it AND this provider is gone, nobody can change your identity any more: it stays stuck where it is.',
       onboarding:
-        'Optional, but strongly recommended: set up your recovery key now. You can also do it later in Settings.',
+        'Optional: you can add your own recovery key for your identity. Most people don’t need one, as this provider keeps your identity working. It is for people who want to be able to move without this provider’s help and can keep a key safe. You can add one any time in Settings.',
       load_failed: 'Unable to load your identity: %{error}',
       no_identity: 'This account has no did:plc identity on this provider yet.',
       identity: 'Your identity',

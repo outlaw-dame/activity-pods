@@ -118,7 +118,7 @@ module.exports = {
       developer_mode: 'Mode développeur',
       recovery_key: 'Clé de récupération',
       recovery_key_description:
-        'Vivement recommandé : vous permet de déménager votre identité ATProto chez n’importe quel fournisseur, même sans celui-ci',
+        'Facultatif : votre propre clé pour déménager votre identité ATProto chez un autre fournisseur, même sans celui-ci',
       move_account_here: 'Déménager un compte ici',
       move_account_here_description: 'Récupérer vos abonné·es depuis un autre compte du Fédivers',
       mastodon_import: 'Importer depuis Mastodon',
@@ -324,11 +324,11 @@ module.exports = {
     recovery_key: {
       title: 'Clé de récupération',
       intro:
-        'Votre identité ATProto (votre DID) liste les clés autorisées à la modifier. Aujourd’hui, seul ce fournisseur en détient une. Une clé de récupération est votre propre clé, créée ici dans votre navigateur et placée au-dessus de celle du fournisseur : avec elle, vous pouvez déménager votre identité chez n’importe quel autre fournisseur sans notre aide, et annuler sous 72 heures toute modification faite par ce fournisseur. Seule sa partie publique est envoyée à ce fournisseur.',
+        'Facultatif. Votre identité ATProto (votre DID) liste les clés autorisées à la modifier. Par défaut, seul ce fournisseur en détient une, comme sur Bluesky. Une clé de récupération est votre propre clé, créée ici dans votre navigateur et placée au-dessus de celle du fournisseur : avec elle, vous pouvez déménager votre identité chez n’importe quel autre fournisseur sans notre aide, et annuler sous 72 heures toute modification faite par ce fournisseur. Seule sa partie publique est envoyée à ce fournisseur.',
       loss_warning:
         'Conservez le kit de récupération en lieu sûr et privé. Si vous le perdez pendant que ce fournisseur fonctionne, vous pourrez mettre une nouvelle clé en place après vous être reconnecté·e. Si vous le perdez ET que ce fournisseur a disparu, plus personne ne peut modifier votre identité : elle reste bloquée là où elle est.',
       onboarding:
-        'Facultatif, mais vivement recommandé : créez votre clé de récupération maintenant. Vous pourrez aussi le faire plus tard dans les Paramètres.',
+        'Facultatif : vous pouvez ajouter votre propre clé de récupération pour votre identité. La plupart des gens n’en ont pas besoin, car ce fournisseur fait fonctionner votre identité. Elle sert à ceux qui veulent pouvoir déménager sans l’aide de ce fournisseur et savent garder une clé en sécurité. Vous pouvez en ajouter une à tout moment dans les Paramètres.',
       load_failed: 'Impossible de charger votre identité : %{error}',
       no_identity: 'Ce compte n’a pas encore d’identité did:plc chez ce fournisseur.',
       identity: 'Votre identité',

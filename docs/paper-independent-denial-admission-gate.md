@@ -71,11 +71,11 @@ before a real release.
 
 | Surface | Existing code / necessary future enforcement |
 | --- | --- |
-| `authorization-code-issue` | `oauth-authorization.service.js` and `oauth-code-store.service.js` before any code/consent state |
-| `authorization-code-redeem` | `oauth-token.service.js` before consuming the code |
-| `access-token-sign` | `oauth-token.service.js` before accessing signing key and immediately before signature |
-| `access-token-introspect` | `oauth-token.service.js` on every access token verification, including restored tokens |
-| `refresh-token-issue` | `oauth-refresh-session.service.js` before inserting a refresh family |
+| `authorization-code-issue` | `oauth-authorization.service.mts` and `oauth-code-store.service.mts` before any code/consent state |
+| `authorization-code-redeem` | `oauth-token.service.mts` before consuming the code |
+| `access-token-sign` | `oauth-token.service.mts` before accessing signing key and immediately before signature |
+| `access-token-introspect` | `oauth-token.service.mts` on every access token verification, including restored tokens |
+| `refresh-token-issue` | `oauth-refresh-session.service.mts` before inserting a refresh family |
 | `refresh-token-rotate` | Same service before rotating family state |
 | `refresh-token-introspect` | Same service before reporting a refresh token as active |
 | `dpop-protected-resource` | DPoP verifier + protected resource adapter before repository access; proof `ath` and `jkt` must match |

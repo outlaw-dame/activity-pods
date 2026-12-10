@@ -2,11 +2,11 @@
 // Disposable live Redis8.2 proof. Never connects to a production authority.
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
-const registrySchema = require('../services/oauth/oauth-session-registry.service');
-const consentSchema = require('../services/oauth/oauth-consent.service');
-const challengeSchema = require('../services/oauth/oauth-consent-challenge.service');
+const { OauthSessionRegistryService: registrySchema } = require('../services/oauth/oauth-session-registry.service.mts');
+const { OauthConsentService: consentSchema } = require('../services/oauth/oauth-consent.service.mts');
+const { OauthConsentChallengeService: challengeSchema } = require('../services/oauth/oauth-consent-challenge.service.mts');
 const { consentKey } = require('../utils/oauth-refresh-atomic-policy.mts');
-const apiSchema = require('../services/oauth/oauth-api.service');
+const { OauthApiService: apiSchema } = require('../services/oauth/oauth-api.service.mts');
 
 if (process.env.NODE_ENV !== 'test' ||
     process.env.PAPER_OAUTH_EPOCH_REDIS_DISPOSABLE !== 'confirmed' ||

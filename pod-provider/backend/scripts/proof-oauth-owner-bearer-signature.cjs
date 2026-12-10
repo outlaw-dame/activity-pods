@@ -3,7 +3,7 @@
 // SemApps auth.jwt.decodeToken is UNVERIFIED and must NEVER establish WebID.
 const assert=require('node:assert/strict');
 const crypto=require('node:crypto');
-const schema=require('../services/oauth/oauth-api.service');
+const { OauthApiService: schema }=require('../services/oauth/oauth-api.service.mts');
 
 const keys=crypto.generateKeyPairSync('rsa',{modulusLength:2048});
 const attacker=crypto.generateKeyPairSync('rsa',{modulusLength:2048});

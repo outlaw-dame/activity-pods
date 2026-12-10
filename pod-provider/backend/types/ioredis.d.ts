@@ -4,7 +4,10 @@
 declare module 'ioredis' {
   class Redis {
     constructor(url?: string, options?: Record<string, unknown>);
+    /** The connection state, such as 'wait', 'connecting', 'ready' or 'end'. */
+    status: string;
     connect(): Promise<void>;
+    ping(): Promise<string>;
     on(event: 'error', listener: (error: Error) => void): this;
     publish(channel: string, message: string): Promise<number>;
     quit(): Promise<string>;
@@ -17,6 +20,21 @@ declare module 'ioredis' {
       zscore(key: string, member: string): unknown;
       exec(): Promise<[Error | null, unknown][]>;
     };
+    multi(): {
+      zadd(key: string, score: number, member: string): unknown;
+      zremrangebyscore(key: string, min: string | number, max: string | number): unknown;
+      zcard(key: string): unknown;
+      pexpire(key: string, milliseconds: number): unknown;
+      exec(): Promise<[Error | null, unknown][]>;
+    };
+    del(...keys: string[]): Promise<number>;
+    get(key: string): Promise<string | null>;
+    getdel(key: string): Promise<string | null>;
+    eval(script: string, numKeys: number, ...args: (string | number)[]): Promise<unknown>;
+    scard(key: string): Promise<number>;
+    set(key: string, value: string, ...args: (string | number)[]): Promise<string | null>;
+    exists(...keys: string[]): Promise<number>;
+    scan(cursor: string | number, ...args: (string | number)[]): Promise<[string, string[]]>;
     zrevrangebyscore(
       key: string,
       max: string | number,

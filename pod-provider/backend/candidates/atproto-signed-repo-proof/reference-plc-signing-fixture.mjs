@@ -13,7 +13,7 @@ import {execFileSync} from 'node:child_process';
 import {publicKeyPemFromMultibase} from './provider-authority.mjs';
 const require=createRequire(import.meta.url);
 const {submitPlcGenesis}=require('../../utils/atproto-plc-submission.mts');
-const builder=require('../../services/core/atproto-plc-builder.service');
+const {AtprotoPlcBuilderService:builder}=require('../../services/core/atproto-plc-builder.service.mts');
 const signingSchema=require('../../services/signing.service');
 export const referenceRevision='29f1a70ee9f6f80a25946cac103b2f745e371334';
 

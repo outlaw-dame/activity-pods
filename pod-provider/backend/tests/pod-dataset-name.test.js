@@ -48,7 +48,7 @@ describe('dataset provisioning refuses names Oxigraph refuses', () => {
       name: 'triplestore.dataset',
       actions: { exist: () => { calls.push('exist'); return true; } }
     });
-    broker.createService(require('../services/core/dataset-provisioning'));
+    broker.createService(require('../services/core/dataset-provisioning.mts').DatasetProvisioningService);
     await broker.start();
     try {
       return { result: await broker.call('dataset-provisioning.ensureSecureDataset', { dataset }), calls };

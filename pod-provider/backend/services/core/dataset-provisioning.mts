@@ -1,14 +1,46 @@
-const { MoleculerError } = require('moleculer').Errors;
-const urlJoin = require('url-join');
-const fetch = require('node-fetch');
-const CONFIG = require('../../config/config');
-const { createDelegatedDisposableDataset } = require('../utils/atproto-dataset-admin-delegation');
-const { podDatasetNameProblem } = require('../../utils/pod-dataset-name.mts');
+import { createRequire } from 'node:module';
+import moleculer from 'moleculer';
+import urlJoin from 'url-join';
+import fetch from 'node-fetch';
+import { podDatasetNameProblem } from '../../utils/pod-dataset-name.mts';
+
+const { MoleculerError } = moleculer.Errors;
+
+// config/config.js and services/utils/atproto-dataset-admin-delegation.js are still CommonJS.
+const require = createRequire(import.meta.url);
+const CONFIG = require('../../config/config.js') as {
+  SPARQL_ENDPOINT: string;
+  JENA_USER: string;
+  JENA_PASSWORD: string;
+  TRIPLESTORE_MIRROR: unknown;
+};
+const { createDelegatedDisposableDataset } = require('../utils/atproto-dataset-admin-delegation.js') as {
+  createDelegatedDisposableDataset: (args: {
+    dataset: string;
+    ticket: unknown;
+  }) => Promise<{ idempotent?: boolean; strategy?: string }>;
+};
 
 const WEBACL_GRAPH = 'http://semapps.org/webacl';
 const MIRROR_GRAPH = 'http://semapps.org/mirror';
 
-module.exports = {
+/** The parts of a Moleculer Context the action and the methods use. */
+interface DatasetProvisioningContext {
+  params: {
+    dataset: string;
+    datasetAdminTicket?: unknown;
+  };
+  call: <T = unknown>(action: string, params: Record<string, unknown>, opts?: { timeout?: number }) => Promise<T>;
+}
+/** The parts of the service the action and the methods use. */
+interface DatasetProvisioningServiceThis {
+  logger: { warn: (message: string) => void };
+  createDatasetViaFusekiAdmin: (dataset: string) => Promise<void>;
+  mirrorNewDataset: (ctx: DatasetProvisioningContext, dataset: string) => Promise<void>;
+  ensureSemappsNamedGraphs: (ctx: DatasetProvisioningContext, dataset: string) => Promise<void>;
+}
+
+export const DatasetProvisioningService = {
   name: 'dataset-provisioning',
   dependencies: ['triplestore'],
   actions: {
@@ -19,7 +51,7 @@ module.exports = {
         // Moleculer can propagate to downstream storage and other services.
         datasetAdminTicket: { type: 'object', optional: true }
       },
-      async handler(ctx) {
+      async handler(this: DatasetProvisioningServiceThis, ctx: DatasetProvisioningContext) {
         const { dataset } = ctx.params;
 
         // Only names both Fuseki and Oxigraph accept, so that every Pod can move between them. Checked before the
@@ -86,14 +118,14 @@ module.exports = {
         } catch (adminErr) {
           throw new MoleculerError(`Dataset creation failed for "${dataset}"`, 500, 'DATASET_CREATE_FAILED', {
             dataset,
-            reason: adminErr.message
+            reason: (adminErr as Error).message
           });
         }
       }
     }
   },
   methods: {
-    isAssemblerUploadCompatibilityError(err) {
+    isAssemblerUploadCompatibilityError(err: { message?: unknown } | null | undefined) {
       const message = String(err?.message || '').toLowerCase();
       return (
         message.includes('error when creating secure dataset') ||
@@ -103,7 +135,7 @@ module.exports = {
       );
     },
 
-    async createDatasetViaFusekiAdmin(dataset) {
+    async createDatasetViaFusekiAdmin(dataset: string) {
       const endpoint = urlJoin(CONFIG.SPARQL_ENDPOINT, '$/datasets');
       const auth = Buffer.from(`${CONFIG.JENA_USER}:${CONFIG.JENA_PASSWORD}`).toString('base64');
       const body = new URLSearchParams({ dbName: dataset, dbType: 'tdb2' }).toString();
@@ -130,16 +162,16 @@ module.exports = {
 
     // With the triplestore mirror on, a new Pod starts empty on the mirror too, so its writes are mirrored from the
     // first one (mixins/triplestore-mirror.js). The mirror never fails a Pod's creation: it repairs itself.
-    async mirrorNewDataset(ctx, dataset) {
+    async mirrorNewDataset(this: DatasetProvisioningServiceThis, ctx: DatasetProvisioningContext, dataset: string) {
       if (!CONFIG.TRIPLESTORE_MIRROR) return;
       try {
         await ctx.call('triplestore.mirror.datasetCreated', { dataset });
       } catch (error) {
-        this.logger.warn(`triplestore mirror: could not register new dataset ${dataset}: ${error.message}`);
+        this.logger.warn(`triplestore mirror: could not register new dataset ${dataset}: ${(error as Error).message}`);
       }
     },
 
-    async ensureSemappsNamedGraphs(ctx, dataset) {
+    async ensureSemappsNamedGraphs(ctx: DatasetProvisioningContext, dataset: string) {
       const marker = `urn:semapps:dataset-bootstrap:${dataset}`;
       await ctx.call('triplestore.update', {
         dataset,
@@ -158,3 +190,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default DatasetProvisioningService;

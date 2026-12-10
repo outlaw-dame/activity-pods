@@ -1,5 +1,5 @@
-const fetch = require('node-fetch');
-const { isBaredomain } = require('./fep-612d-dns-resolver');
+import fetch from 'node-fetch';
+import { isBaredomain } from './fep-612d-dns-resolver.mts';
 
 const JSON_LD = 'application/ld+json';
 const ACTIVITY_STREAMS_CONTEXT = 'https://www.w3.org/ns/activitystreams';
@@ -12,7 +12,49 @@ const XRD_CONTEXT = {
   }
 };
 
-module.exports = {
+/** An ActivityPub actor, as activitypub.actor.get answers. */
+type Actor = Record<string, unknown> & {
+  id?: string;
+  '@id'?: string;
+  '@context'?: unknown;
+  alsoKnownAs?: unknown;
+  aliases?: unknown;
+};
+/** A WebFinger resource (JRD), as webfinger.get or a remote server answers. */
+interface WebfingerResource {
+  links?: unknown;
+}
+/** A link of a WebFinger resource. */
+interface WebfingerLink {
+  type?: unknown;
+  rel?: unknown;
+  href?: unknown;
+}
+/** The parts of a Moleculer Context the actions and the methods use. */
+interface Fep4adbDereferencerContext {
+  params: {
+    identifier?: unknown;
+    contextDomain?: string | null;
+    actorId?: string;
+    alias?: string;
+  };
+  call: <T = unknown>(action: string, params: Record<string, unknown>, opts?: { meta: { dataset: string } }) => Promise<T>;
+}
+/** The parts of the service the actions and the methods use. */
+interface Fep4adbDereferencerServiceThis {
+  settings: { baseUrl: string; requestTimeoutMs: number };
+  logger: { warn: (message: string) => void };
+  normalizeUri: (uri: unknown) => string | null;
+  getAliases: (actor: Actor | null | undefined) => string[];
+  ensureXrdContext: (rawContext: unknown) => unknown[];
+  getActor: (ctx: Fep4adbDereferencerContext, actorId: string) => Promise<Actor>;
+  extractDomain: (identifier: string, contextDomain: string | null | undefined) => string | null;
+  webfingerLookup: (ctx: Fep4adbDereferencerContext, identifier: string, domain: string) => Promise<string | null>;
+  extractActivityPubHref: (resource: WebfingerResource | null | undefined) => string | null;
+  persistLocalActor: (ctx: Fep4adbDereferencerContext, actorId: string, actorData: Actor) => Promise<void>;
+}
+
+export const Fep4adbDereferencerService = {
   name: 'fep-4adb-dereferencer',
   dependencies: ['webfinger', 'activitypub.actor', 'auth.account', 'ldp.resource', 'fep-612d-dns-resolver'],
 
@@ -22,7 +64,7 @@ module.exports = {
   },
 
   actions: {
-    async dereferenceIdentifier(ctx) {
+    async dereferenceIdentifier(this: Fep4adbDereferencerServiceThis, ctx: Fep4adbDereferencerContext) {
       const { identifier, contextDomain } = ctx.params;
 
       if (!identifier || typeof identifier !== 'string') {
@@ -51,7 +93,7 @@ module.exports = {
       return ctx.call('activitypub.actor.get', { actorUri, webId: 'system' });
     },
 
-    async addAlias(ctx) {
+    async addAlias(this: Fep4adbDereferencerServiceThis, ctx: Fep4adbDereferencerContext) {
       const { actorId, alias } = ctx.params;
       if (!actorId || !alias) throw new Error('Actor ID and alias are required');
 
@@ -71,7 +113,7 @@ module.exports = {
       return { success: true, aliases: nextAliases };
     },
 
-    async removeAlias(ctx) {
+    async removeAlias(this: Fep4adbDereferencerServiceThis, ctx: Fep4adbDereferencerContext) {
       const { actorId, alias } = ctx.params;
       if (!actorId || !alias) throw new Error('Actor ID and alias are required');
 
@@ -88,7 +130,7 @@ module.exports = {
       return { success: true, aliases: nextAliases };
     },
 
-    async listAliases(ctx) {
+    async listAliases(this: Fep4adbDereferencerServiceThis, ctx: Fep4adbDereferencerContext) {
       const { actorId } = ctx.params;
       if (!actorId) throw new Error('Actor ID is required');
 
@@ -96,12 +138,12 @@ module.exports = {
       return this.getAliases(actor);
     },
 
-    async verifyIdentifier(ctx) {
+    async verifyIdentifier(this: Fep4adbDereferencerServiceThis, ctx: Fep4adbDereferencerContext) {
       const { identifier, actorId, contextDomain } = ctx.params;
       if (!identifier || !actorId) return false;
 
       try {
-        const dereferenced = await ctx.call('fep-4adb-dereferencer.dereferenceIdentifier', {
+        const dereferenced = await ctx.call<Actor | null>('fep-4adb-dereferencer.dereferenceIdentifier', {
           identifier,
           contextDomain
         });
@@ -109,32 +151,32 @@ module.exports = {
         const expected = this.normalizeUri(actorId);
         return Boolean(resolved && expected && resolved === expected);
       } catch (e) {
-        this.logger.warn(`FEP-4adb verification failed for ${identifier}: ${e.message}`);
+        this.logger.warn(`FEP-4adb verification failed for ${identifier}: ${(e as Error).message}`);
         return false;
       }
     }
   },
 
   methods: {
-    normalizeUri(uri) {
+    normalizeUri(uri: unknown) {
       if (!uri || typeof uri !== 'string') return null;
       return uri.endsWith('/') ? uri.slice(0, -1) : uri;
     },
 
-    getAliases(actor) {
+    getAliases(actor: Actor | null | undefined) {
       const alsoKnownAs = Array.isArray(actor?.alsoKnownAs) ? actor.alsoKnownAs : [];
       const aliases = Array.isArray(actor?.aliases) ? actor.aliases : [];
-      return [...new Set([...alsoKnownAs, ...aliases].filter(v => typeof v === 'string'))];
+      return [...new Set([...alsoKnownAs, ...aliases].filter((v): v is string => typeof v === 'string'))];
     },
 
-    ensureXrdContext(rawContext) {
-      const context = Array.isArray(rawContext) ? [...rawContext] : [rawContext || ACTIVITY_STREAMS_CONTEXT];
+    ensureXrdContext(rawContext: unknown) {
+      const context: unknown[] = Array.isArray(rawContext) ? [...rawContext] : [rawContext || ACTIVITY_STREAMS_CONTEXT];
 
       if (!context.includes(ACTIVITY_STREAMS_CONTEXT)) {
         context.unshift(ACTIVITY_STREAMS_CONTEXT);
       }
 
-      const hasXrdContext = context.some(c => typeof c === 'object' && c && c.xrd === XRD_CONTEXT.xrd);
+      const hasXrdContext = context.some(c => typeof c === 'object' && c && (c as { xrd?: unknown }).xrd === XRD_CONTEXT.xrd);
 
       if (!hasXrdContext) {
         context.push(XRD_CONTEXT);
@@ -143,13 +185,13 @@ module.exports = {
       return context;
     },
 
-    async getActor(ctx, actorId) {
-      const actor = await ctx.call('activitypub.actor.get', { actorUri: actorId, webId: 'system' });
+    async getActor(ctx: Fep4adbDereferencerContext, actorId: string) {
+      const actor = await ctx.call<Actor | null>('activitypub.actor.get', { actorUri: actorId, webId: 'system' });
       if (!actor) throw new Error(`Actor not found: ${actorId}`);
       return actor;
     },
 
-    extractDomain(identifier, contextDomain) {
+    extractDomain(identifier: string, contextDomain: string | null | undefined) {
       if (identifier.startsWith('acct:')) {
         const account = identifier.slice('acct:'.length);
         const parts = account.split('@');
@@ -182,12 +224,12 @@ module.exports = {
       return contextDomain || null;
     },
 
-    async webfingerLookup(ctx, identifier, domain) {
+    async webfingerLookup(this: Fep4adbDereferencerServiceThis, ctx: Fep4adbDereferencerContext, identifier: string, domain: string) {
       const localHost = this.settings.baseUrl ? new URL(this.settings.baseUrl).host : null;
       const accountMatch = identifier.match(/^acct:([^@]+)@(.+)$/);
 
       if (accountMatch && localHost && domain === localHost) {
-        const localResource = await ctx.call('webfinger.get', { resource: identifier }).catch(() => null);
+        const localResource = await ctx.call<WebfingerResource>('webfinger.get', { resource: identifier }).catch(() => null);
         const localHref = this.extractActivityPubHref(localResource);
         if (localHref) return localHref;
       }
@@ -197,7 +239,7 @@ module.exports = {
         `http://${domain}/.well-known/webfinger?resource=${encodeURIComponent(identifier)}`
       ];
 
-      const errors = [];
+      const errors: string[] = [];
       for (const url of candidates) {
         try {
           const response = await fetch(url, {
@@ -206,11 +248,11 @@ module.exports = {
           });
           if (!response.ok) continue;
 
-          const body = await response.json();
+          const body = (await response.json()) as WebfingerResource;
           const href = this.extractActivityPubHref(body);
           if (href) return href;
         } catch (e) {
-          errors.push(`${url}: ${e.message}`);
+          errors.push(`${url}: ${(e as Error).message}`);
         }
       }
       if (errors.length > 0) {
@@ -221,27 +263,27 @@ module.exports = {
 
       if (accountMatch) {
         const account = `${accountMatch[1]}@${accountMatch[2]}`;
-        const remoteUri = await ctx.call('webfinger.getRemoteUri', { account }).catch(() => null);
+        const remoteUri = await ctx.call<string | null>('webfinger.getRemoteUri', { account }).catch(() => null);
         if (remoteUri) return remoteUri;
       }
 
       return null;
     },
 
-    extractActivityPubHref(resource) {
-      const links = Array.isArray(resource?.links) ? resource.links : [];
+    extractActivityPubHref(resource: WebfingerResource | null | undefined) {
+      const links: (WebfingerLink | null | undefined)[] = Array.isArray(resource?.links) ? resource.links : [];
       const link =
         links.find(l => l?.type === 'application/activity+json' && typeof l?.href === 'string') ||
         links.find(l => l?.rel === 'self' && typeof l?.href === 'string');
-      return link?.href || null;
+      return (link?.href as string | undefined) || null;
     },
 
-    async persistLocalActor(ctx, actorId, actorData) {
+    async persistLocalActor(this: Fep4adbDereferencerServiceThis, ctx: Fep4adbDereferencerContext, actorId: string, actorData: Actor) {
       if (!this.settings.baseUrl || !actorId.startsWith(this.settings.baseUrl)) {
         throw new Error('Only local actors can be updated');
       }
 
-      const account = await ctx.call('auth.account.findByWebId', { webId: actorId }).catch(() => null);
+      const account = await ctx.call<{ username?: string } | null>('auth.account.findByWebId', { webId: actorId }).catch(() => null);
       const options = account?.username ? { meta: { dataset: account.username } } : undefined;
 
       await ctx.call(
@@ -257,3 +299,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default Fep4adbDereferencerService;

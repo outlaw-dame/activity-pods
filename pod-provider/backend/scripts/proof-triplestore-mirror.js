@@ -153,7 +153,7 @@ const createPrimaryPod = async name => {
   await primaryStore.create(name);
   for (let i = 0; i < 100 && !(await primaryStore.exists(name)); i++) await sleep(50);
 };
-// The marker every Pod gets at creation, after the mirror has registered it (services/core/dataset-provisioning.js)
+// The marker every Pod gets at creation, after the mirror has registered it (services/core/dataset-provisioning.mts)
 const bootstrap = (broker, name) =>
   broker.call('triplestore.update', {
     dataset: name,

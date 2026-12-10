@@ -12,7 +12,7 @@
  * via DNS _apobjid TXT records and treated the same as any other identifier.
  */
 
-const { isBaredomain } = require('./fep-612d-dns-resolver');
+const { isBaredomain } = require('./fep-612d-dns-resolver.mts');
 
 module.exports = {
   name: 'fep-4adb-processor',

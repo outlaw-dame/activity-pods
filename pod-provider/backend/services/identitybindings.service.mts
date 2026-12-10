@@ -1,16 +1,20 @@
-const crypto = require('crypto');
-const urlJoin = require('url-join');
-const { ControlledContainerMixin } = require('@semapps/ldp');
-const { MIME_TYPES } = require('@semapps/mime-types');
-const { MoleculerError } = require('moleculer').Errors;
-const { assertUnfencedIdentityBindingMutation } = require('../utils/identitybinding-fence-policy.mts');
-const { buildIndexPageQuery, validCursor } = require('../utils/identitybinding-index-query.mts');
+import crypto from 'crypto';
+import { createRequire } from 'node:module';
+import urlJoin from 'url-join';
+import { ControlledContainerMixin } from '@semapps/ldp';
+import { MIME_TYPES } from '@semapps/mime-types';
+import moleculer from 'moleculer';
+import { assertUnfencedIdentityBindingMutation } from '../utils/identitybinding-fence-policy.mts';
+import { buildIndexPageQuery, validCursor } from '../utils/identitybinding-index-query.mts';
+import type { IndexCursor } from '../utils/identitybinding-index-query.mts';
+
+const { MoleculerError } = moleculer.Errors;
 
 const APODS = 'http://activitypods.org/ns/core#';
 
 const BINDING_TYPE = 'apods:AtprotoIdentityBinding';
 const INDEX_TYPE = 'apods:AtprotoIdentityBindingIndex';
-const PREDICATES = {
+const PREDICATES: Record<BindingField, string> = {
   canonicalAccountId: `${APODS}canonicalAccountId`,
   webId: `${APODS}webId`,
   activityPubActorId: `${APODS}activityPubActorId`,
@@ -33,15 +37,169 @@ const PREDICATES = {
 
 // A suspended or deactivated account stays disabled when its linked
 // external ATProto account is detached.
-const DISABLED_STATUSES = new Set(['suspended', 'deactivated']);
+const DISABLED_STATUSES = new Set<unknown>(['suspended', 'deactivated']);
+
+/** A field of an identity binding, as PREDICATES names it. */
+type BindingField =
+  | 'canonicalAccountId'
+  | 'webId'
+  | 'activityPubActorId'
+  | 'activityPubHandle'
+  | 'atprotoDid'
+  | 'atprotoHandle'
+  | 'atprotoSource'
+  | 'atprotoManaged'
+  | 'atprotoPdsUrl'
+  | 'atSigningKeyRef'
+  | 'atRotationKeyRef'
+  | 'status'
+  | 'repoInitialized'
+  | 'repoRootCid'
+  | 'repoRev'
+  | 'repoProjectionFence'
+  | 'createdAt'
+  | 'updatedAt';
+/** An identity binding LDP resource (JSON-LD), as the LDP actions read and write it. */
+type BindingResource = Record<string, unknown>;
+/** An identity binding, as the actions answer it and as the index stores it. */
+interface BindingDto {
+  id?: unknown;
+  canonicalAccountId: string | null;
+  webId: string | null;
+  activityPubActorId: string | null;
+  activityPubHandle: string | null;
+  atprotoDid: string | null;
+  atprotoHandle: string | null;
+  atprotoSource: string;
+  atprotoManaged: boolean;
+  atprotoPdsUrl: string | null;
+  atSigningKeyRef: string | null;
+  atRotationKeyRef: string | null;
+  status: string | null;
+  repoInitialized: boolean;
+  repoRootCid: string | null;
+  repoRev: string | null;
+  repoProjectionFence?: string | null;
+  createdAt: string | null;
+  updatedAt: string | null;
+}
+/** An identity binding, as a row of the index gives it (list). */
+type IndexedBinding = Record<Exclude<keyof BindingDto, 'repoProjectionFence'>, string | boolean | null>;
+/** A SPARQL SELECT result row, as triplestore.query answers. */
+type QueryRow = Record<string, unknown> | null | undefined;
+/** A page of the index, as list answers. */
+interface BindingPage {
+  items: IndexedBinding[];
+  nextCursor: string | null;
+}
+/** An error as Moleculer, SemApps or the fence policy throws it. */
+interface ErrorLike {
+  message: string;
+  code?: unknown;
+  status?: unknown;
+  type?: unknown;
+}
+/** The parameters of the actions. */
+interface IdentityBindingsParams {
+  canonicalAccountId: string;
+  webId?: string;
+  activityPubActorId?: string;
+  activityPubHandle?: string;
+  atprotoDid?: string;
+  atprotoHandle?: string;
+  atprotoSource?: 'local' | 'external';
+  atprotoManaged?: boolean;
+  atprotoPdsUrl?: string;
+  atSigningKeyRef?: string;
+  atRotationKeyRef?: string;
+  status?: string;
+  repoInitialized?: boolean;
+  repoRootCid?: string;
+  repoRev?: string;
+  did?: string;
+  handle?: string;
+  rootCid?: string;
+  rev?: string;
+  since?: string;
+  limit?: number;
+}
+/** The parts of a Moleculer Context the actions and the methods use. */
+interface IdentityBindingsContext {
+  params: IdentityBindingsParams;
+  call: <T = unknown>(action: string, params: object, opts?: { parentCtx: IdentityBindingsContext }) => Promise<T>;
+}
+type LocalAction = <T = unknown>(params: Record<string, unknown>, opts: { parentCtx: IdentityBindingsContext }) => Promise<T>;
+/** The parts of the service the actions and the methods use. */
+interface IdentityBindingsServiceThis {
+  actions: {
+    get: LocalAction;
+    put: LocalAction;
+    post: LocalAction;
+    delete: LocalAction;
+    getContainerUri: LocalAction;
+  };
+  logger: { warn: (message: string, meta?: Record<string, unknown>) => void };
+  _assertUnfencedMutation: (resource: unknown, operation: string) => void;
+  _resolveBindingLocation: (
+    canonicalAccountId: string,
+    ctx: IdentityBindingsContext
+  ) => Promise<{ bindingWebId: string; containerUri: string; slug: string; resourceUri: string }>;
+  _getBindingResourceOrNull: (resourceUri: string, ctx: IdentityBindingsContext) => Promise<BindingResource | null>;
+  _isNotFoundError: (error: ErrorLike | null | undefined) => boolean;
+  _bindingSlug: (canonicalAccountId: string) => string;
+  _bindingIndexUri: (canonicalAccountId: string) => string;
+  _toDto: (resource: BindingResource | null | undefined) => BindingDto | null;
+  _readCanonicalRepoFence: (resource: BindingResource | null | undefined) => string | null;
+  _readField: (resource: BindingResource, key: BindingField) => unknown;
+  _unwrapFieldValue: (value: unknown) => unknown;
+  _coerceBoolean: (value: unknown) => boolean | null;
+  _findByDidWithSparql: (ctx: IdentityBindingsContext, atprotoDid: string) => Promise<BindingDto | null>;
+  _sparqlLiteral: (value: unknown) => string | null;
+  _findByIndexedFieldWithSparql: (
+    ctx: IdentityBindingsContext,
+    field: 'atprotoDid' | 'atprotoHandle',
+    expectedValue: string
+  ) => Promise<BindingDto | null>;
+  _syncBindingIndex: (ctx: IdentityBindingsContext, binding: BindingDto | null) => Promise<void>;
+  _removeBindingIndex: (ctx: IdentityBindingsContext, canonicalAccountId: string) => Promise<void>;
+  _findByHandleWithSparql: (ctx: IdentityBindingsContext, atprotoHandle: string) => Promise<BindingDto | null>;
+  _readQueryBinding: (row: QueryRow, key: string) => string | boolean | null;
+  _compactNulls: (objectValue: BindingResource) => BindingResource;
+  _parseCursor: (cursor: unknown) => IndexCursor | null;
+  _encodeCursor: (entry: IndexedBinding) => string;
+  _queryBindingsWithSparql: (
+    ctx: IdentityBindingsContext,
+    options?: { cursor?: IndexCursor | null; limit?: number }
+  ) => Promise<IndexedBinding[]>;
+  _listBindingsWithSparql: (
+    ctx: IdentityBindingsContext,
+    options: { since: string | null; limit: number }
+  ) => Promise<BindingPage>;
+}
+
+/** The index client of candidates/local-binding-index.js. */
+interface LocalBindingIndex {
+  request: (action: string, params: IndexRequestParams) => Promise<unknown>;
+  assertIsolated: () => Promise<void>;
+}
+/** The parameters of a triplestore.query or triplestore.update call on the index. */
+interface IndexRequestParams {
+  query: string;
+  dataset: string;
+  webId: string;
+}
 
 // Only these service-built index requests use the separate disposable index.
-const localIndex = require('../candidates/local-binding-index').createLocalBindingIndex();
-function indexCall(ctx, action, params) {
+// candidates/local-binding-index.js is still CommonJS.
+const require = createRequire(import.meta.url);
+const localIndex = (
+  require('../candidates/local-binding-index.js') as { createLocalBindingIndex: () => LocalBindingIndex | undefined }
+).createLocalBindingIndex();
+function indexCall(ctx: IdentityBindingsContext, action: string, params: IndexRequestParams) {
   return localIndex ? localIndex.request(action, params) : ctx.call(action, params);
 }
 
-module.exports = {
+export const IdentityBindingsService = {
   name: 'identitybindings',
   ...(localIndex && { started: () => localIndex.assertIsolated() }),
   mixins: [ControlledContainerMixin],
@@ -67,7 +225,7 @@ module.exports = {
       params: {
         canonicalAccountId: { type: 'string', min: 1 }
       },
-      async handler(ctx) {
+      async handler(this: IdentityBindingsServiceThis, ctx: IdentityBindingsContext) {
         const canonicalAccountId = String(ctx.params.canonicalAccountId).trim();
         const { resourceUri } = await this._resolveBindingLocation(canonicalAccountId, ctx);
         const resource = await this._getBindingResourceOrNull(resourceUri, ctx);
@@ -93,7 +251,7 @@ module.exports = {
         repoRootCid: { type: 'string', optional: true },
         repoRev: { type: 'string', optional: true }
       },
-      async handler(ctx) {
+      async handler(this: IdentityBindingsServiceThis, ctx: IdentityBindingsContext) {
         const {
           canonicalAccountId,
           webId,
@@ -129,8 +287,8 @@ module.exports = {
         // bindings through an unfenced method.
         this._assertUnfencedMutation(existing, 'upsert');
 
-        const existingValue = key => (existing ? this._readField(existing, key) : null);
-        const existingBoolean = key => this._coerceBoolean(existingValue(key));
+        const existingValue = (key: BindingField) => (existing ? this._readField(existing, key) : null);
+        const existingBoolean = (key: BindingField) => this._coerceBoolean(existingValue(key));
 
         const resolvedAtprotoSource = atprotoSource || existingValue('atprotoSource') || 'local';
 
@@ -186,7 +344,7 @@ module.exports = {
           );
         }
 
-        const saved = await this.actions.get(
+        const saved = await this.actions.get<BindingResource>(
           { resourceUri, webId: 'system', accept: MIME_TYPES.JSON },
           { parentCtx: ctx }
         );
@@ -213,7 +371,7 @@ module.exports = {
       params: {
         canonicalAccountId: { type: 'string', min: 1 }
       },
-      async handler(ctx) {
+      async handler(this: IdentityBindingsServiceThis, ctx: IdentityBindingsContext) {
         const canonicalAccountId = String(ctx.params.canonicalAccountId).trim();
         const { resourceUri } = await this._resolveBindingLocation(canonicalAccountId, ctx);
         const existing = await this._getBindingResourceOrNull(resourceUri, ctx);
@@ -221,7 +379,7 @@ module.exports = {
           return { detached: false, reason: 'not_found', canonicalAccountId };
         }
 
-        const before = this._toDto(existing);
+        const before = this._toDto(existing) as BindingDto;
         if (before.atprotoSource !== 'external' && before.atprotoManaged !== false) {
           // The scan reads the disposable index; if an earlier run saved the
           // LDP resource but failed before the index write, the index still
@@ -254,7 +412,7 @@ module.exports = {
           { resourceUri, resource, contentType: MIME_TYPES.JSON, webId: 'system' },
           { parentCtx: ctx }
         );
-        const saved = await this.actions.get(
+        const saved = await this.actions.get<BindingResource>(
           { resourceUri, webId: 'system', accept: MIME_TYPES.JSON },
           { parentCtx: ctx }
         );
@@ -278,8 +436,8 @@ module.exports = {
         rootCid: { type: 'string', min: 1 },
         rev: { type: 'string', min: 1 }
       },
-      async handler(ctx) {
-        const existing = await ctx.call('identitybindings.getByCanonicalAccountId', {
+      async handler(this: IdentityBindingsServiceThis, ctx: IdentityBindingsContext) {
+        const existing = await ctx.call<BindingDto | null>('identitybindings.getByCanonicalAccountId', {
           canonicalAccountId: ctx.params.canonicalAccountId
         });
 
@@ -327,7 +485,7 @@ module.exports = {
       params: {
         atprotoDid: { type: 'string', min: 1 }
       },
-      async handler(ctx) {
+      async handler(this: IdentityBindingsServiceThis, ctx: IdentityBindingsContext) {
         const atprotoDid = String(ctx.params.atprotoDid).trim();
         const binding = await this._findByDidWithSparql(ctx, atprotoDid);
         return binding;
@@ -338,7 +496,7 @@ module.exports = {
       params: {
         atprotoHandle: { type: 'string', min: 1 }
       },
-      async handler(ctx) {
+      async handler(this: IdentityBindingsServiceThis, ctx: IdentityBindingsContext) {
         const handle = String(ctx.params.atprotoHandle).trim().toLowerCase();
         const binding = await this._findByHandleWithSparql(ctx, handle);
         return binding;
@@ -350,7 +508,7 @@ module.exports = {
         since: { type: 'string', optional: true },
         limit: { type: 'number', integer: true, positive: true, optional: true, convert: true }
       },
-      async handler(ctx) {
+      async handler(this: IdentityBindingsServiceThis, ctx: IdentityBindingsContext) {
         return this._listBindingsWithSparql(ctx, {
           since: ctx.params.since || null,
           limit: ctx.params.limit || 100
@@ -367,7 +525,7 @@ module.exports = {
       params: {
         canonicalAccountId: { type: 'string', min: 1 }
       },
-      async handler(ctx) {
+      async handler(this: IdentityBindingsServiceThis, ctx: IdentityBindingsContext) {
         const canonicalAccountId = String(ctx.params.canonicalAccountId).trim();
         const { resourceUri } = await this._resolveBindingLocation(canonicalAccountId, ctx);
 
@@ -400,59 +558,59 @@ module.exports = {
     }
   },
   methods: {
-    _assertUnfencedMutation(resource, operation) {
+    _assertUnfencedMutation(resource: unknown, operation: string) {
       try {
         assertUnfencedIdentityBindingMutation(resource, operation);
       } catch (error) {
         throw new MoleculerError(
-          error.message,
-          Number(error.status) || 409,
-          error.code || 'IDENTITY_BINDING_MUTATION_INVALID'
+          (error as ErrorLike).message,
+          Number((error as ErrorLike).status) || 409,
+          ((error as ErrorLike).code as string | undefined) || 'IDENTITY_BINDING_MUTATION_INVALID'
         );
       }
     },
 
-    async _resolveBindingLocation(canonicalAccountId, ctx) {
+    async _resolveBindingLocation(this: IdentityBindingsServiceThis, canonicalAccountId: string, ctx: IdentityBindingsContext) {
       const bindingWebId = canonicalAccountId;
-      const containerUri = await this.actions.getContainerUri({ webId: bindingWebId }, { parentCtx: ctx });
+      const containerUri = await this.actions.getContainerUri<string>({ webId: bindingWebId }, { parentCtx: ctx });
       const slug = this._bindingSlug(canonicalAccountId);
       const resourceUri = urlJoin(containerUri, slug);
       return { bindingWebId, containerUri, slug, resourceUri };
     },
 
-    async _getBindingResourceOrNull(resourceUri, ctx) {
+    async _getBindingResourceOrNull(this: IdentityBindingsServiceThis, resourceUri: string, ctx: IdentityBindingsContext) {
       try {
-        return await this.actions.get(
+        return await this.actions.get<BindingResource>(
           { resourceUri, webId: 'system', accept: MIME_TYPES.JSON },
           { parentCtx: ctx }
         );
       } catch (error) {
-        if (this._isNotFoundError(error)) return null;
+        if (this._isNotFoundError(error as ErrorLike)) return null;
         throw error;
       }
     },
 
-    _isNotFoundError(error) {
+    _isNotFoundError(error: ErrorLike | null | undefined) {
       if (!error) return false;
       if (Number(error.code) === 404) return true;
       if (error.code !== undefined && error.code !== null) return false;
-      return ['NOT_FOUND', 'RESOURCE_NOT_FOUND', 'LDP_RESOURCE_NOT_FOUND'].includes(error.type);
+      return ['NOT_FOUND', 'RESOURCE_NOT_FOUND', 'LDP_RESOURCE_NOT_FOUND'].includes(error.type as string);
     },
 
-    _bindingSlug(canonicalAccountId) {
+    _bindingSlug(canonicalAccountId: string) {
       const digest = crypto.createHash('sha256').update(canonicalAccountId).digest('hex').slice(0, 24);
       return `atproto-${digest}`;
     },
 
-    _bindingIndexUri(canonicalAccountId) {
+    _bindingIndexUri(canonicalAccountId: string) {
       const digest = crypto.createHash('sha256').update(canonicalAccountId).digest('hex').slice(0, 24);
       return `urn:identitybindingindex:${digest}`;
     },
 
-    _toDto(resource) {
+    _toDto(this: IdentityBindingsServiceThis, resource: BindingResource | null | undefined): BindingDto | null {
       if (!resource) return null;
 
-      const get = key => this._readField(resource, key);
+      const get = (key: BindingField) => this._readField(resource, key) as string | null | undefined;
 
       return {
         id: resource.id || resource['@id'],
@@ -482,7 +640,7 @@ module.exports = {
      * an arbitrary first array member would let a stale/hostile graph appear
      * ready. The canonical LDP resource, never the settings index, is read.
      */
-    _readCanonicalRepoFence(resource) {
+    _readCanonicalRepoFence(resource: BindingResource | null | undefined) {
       if (!resource || typeof resource !== 'object') return null;
       const keys = [
         'repoProjectionFence',
@@ -494,7 +652,7 @@ module.exports = {
         throw new MoleculerError('Ambiguous RDF repository projection epoch', 409,
           'IDENTITY_BINDING_FENCE_INCONSISTENT');
       }
-      let value = resource[keys[0]];
+      let value = resource[keys[0] as string];
       if (Array.isArray(value)) {
         if (value.length !== 1) {
           throw new MoleculerError('Duplicate RDF projection epochs', 409,
@@ -503,13 +661,13 @@ module.exports = {
         value = value[0];
       }
       if (value && typeof value === 'object') {
-        const declaredType = value['@type'] || value.type;
+        const declaredType = (value as Record<string, unknown>)['@type'] || (value as Record<string, unknown>).type;
         if (declaredType && !['http://www.w3.org/2001/XMLSchema#integer',
-          'http://www.w3.org/2001/XMLSchema#long', 'xsd:integer', 'xsd:long'].includes(declaredType)) {
+          'http://www.w3.org/2001/XMLSchema#long', 'xsd:integer', 'xsd:long'].includes(declaredType as string)) {
           throw new MoleculerError('Unsupported RDF projection epoch datatype', 409,
             'IDENTITY_BINDING_FENCE_INCONSISTENT');
         }
-        value = value['@value'] ?? value.value;
+        value = (value as Record<string, unknown>)['@value'] ?? (value as Record<string, unknown>).value;
       }
       const epoch = typeof value === 'number' && Number.isSafeInteger(value)
         ? String(value) : value;
@@ -521,11 +679,11 @@ module.exports = {
       return epoch;
     },
 
-    _readField(resource, key) {
+    _readField(this: IdentityBindingsServiceThis, resource: BindingResource, key: BindingField) {
       return this._unwrapFieldValue(resource[key] ?? resource[`apods:${key}`] ?? resource[PREDICATES[key]]);
     },
 
-    _unwrapFieldValue(value) {
+    _unwrapFieldValue(this: IdentityBindingsServiceThis, value: unknown): unknown {
       if (Array.isArray(value)) {
         if (value.length === 0) return null;
         return this._unwrapFieldValue(value[0]);
@@ -533,20 +691,20 @@ module.exports = {
 
       if (value && typeof value === 'object') {
         if (Object.prototype.hasOwnProperty.call(value, '@value')) {
-          return this._unwrapFieldValue(value['@value']);
+          return this._unwrapFieldValue((value as Record<string, unknown>)['@value']);
         }
         if (Object.prototype.hasOwnProperty.call(value, 'value')) {
-          return this._unwrapFieldValue(value.value);
+          return this._unwrapFieldValue((value as Record<string, unknown>).value);
         }
         if (Object.prototype.hasOwnProperty.call(value, '@id')) {
-          return this._unwrapFieldValue(value['@id']);
+          return this._unwrapFieldValue((value as Record<string, unknown>)['@id']);
         }
       }
 
       return value;
     },
 
-    _coerceBoolean(value) {
+    _coerceBoolean(value: unknown) {
       if (typeof value === 'boolean') return value;
       if (typeof value === 'string') {
         const normalized = value.trim().toLowerCase();
@@ -558,24 +716,29 @@ module.exports = {
       return null;
     },
 
-    async _findByDidWithSparql(ctx, atprotoDid) {
+    async _findByDidWithSparql(this: IdentityBindingsServiceThis, ctx: IdentityBindingsContext, atprotoDid: string) {
       return this._findByIndexedFieldWithSparql(ctx, 'atprotoDid', String(atprotoDid).trim());
     },
 
-    _sparqlLiteral(value) {
+    _sparqlLiteral(value: unknown) {
       if (value === null || value === undefined) return null;
       return JSON.stringify(String(value));
     },
 
-    async _findByIndexedFieldWithSparql(ctx, field, expectedValue) {
-      const predicates = {
+    async _findByIndexedFieldWithSparql(
+      this: IdentityBindingsServiceThis,
+      ctx: IdentityBindingsContext,
+      field: 'atprotoDid' | 'atprotoHandle',
+      expectedValue: string
+    ) {
+      const predicates: Record<string, string | undefined> = {
         atprotoDid: 'atprotoDid',
         atprotoHandle: 'atprotoHandle'
       };
       const predicate = predicates[field];
       if (!predicate) throw new Error(`Unsupported identity index field: ${field}`);
 
-      let rows;
+      let rows: unknown;
       try {
         rows = await indexCall(ctx, 'triplestore.query', {
           query: `
@@ -620,14 +783,14 @@ module.exports = {
 
       // The LDP binding is authoritative. Do not downgrade an infrastructure or
       // authorization failure here into an expensive population fallback.
-      const binding = await ctx.call(
+      const binding = await ctx.call<BindingDto | null>(
         'identitybindings.getByCanonicalAccountId',
         { canonicalAccountId },
         { parentCtx: ctx }
       );
       if (!binding) return null;
 
-      const normalize = value => {
+      const normalize = (value: unknown) => {
         const normalized = String(value || '').trim();
         return field === 'atprotoHandle' ? normalized.toLowerCase() : normalized;
       };
@@ -635,7 +798,7 @@ module.exports = {
       return binding;
     },
 
-    async _syncBindingIndex(ctx, binding) {
+    async _syncBindingIndex(this: IdentityBindingsServiceThis, ctx: IdentityBindingsContext, binding: BindingDto | null) {
       if (!binding?.canonicalAccountId) return;
 
       const indexUri = this._bindingIndexUri(binding.canonicalAccountId);
@@ -690,7 +853,7 @@ ${insertBody}
       });
     },
 
-    async _removeBindingIndex(ctx, canonicalAccountId) {
+    async _removeBindingIndex(this: IdentityBindingsServiceThis, ctx: IdentityBindingsContext, canonicalAccountId: string) {
       if (!canonicalAccountId) return;
       const indexUri = this._bindingIndexUri(canonicalAccountId);
       await indexCall(ctx, 'triplestore.update', {
@@ -703,7 +866,7 @@ ${insertBody}
       });
     },
 
-    async _findByHandleWithSparql(ctx, atprotoHandle) {
+    async _findByHandleWithSparql(this: IdentityBindingsServiceThis, ctx: IdentityBindingsContext, atprotoHandle: string) {
       return this._findByIndexedFieldWithSparql(
         ctx,
         'atprotoHandle',
@@ -711,22 +874,22 @@ ${insertBody}
       );
     },
 
-    _readQueryBinding(row, key) {
+    _readQueryBinding(row: QueryRow, key: string) {
       const value = row?.[key];
       if (typeof value === 'string' || typeof value === 'boolean') return value;
-      if (value && typeof value === 'object' && typeof value.value === 'string') {
-        return value.value;
+      if (value && typeof value === 'object' && typeof (value as { value?: unknown }).value === 'string') {
+        return (value as { value: string }).value;
       }
       return null;
     },
 
-    _compactNulls(objectValue) {
+    _compactNulls(objectValue: BindingResource) {
       return Object.fromEntries(
         Object.entries(objectValue).filter(([, value]) => value !== null && value !== undefined)
       );
     },
 
-    _parseCursor(cursor) {
+    _parseCursor(cursor: unknown) {
       if (!cursor) return null;
 
       try {
@@ -739,7 +902,7 @@ ${insertBody}
       }
     },
 
-    _encodeCursor(entry) {
+    _encodeCursor(entry: IndexedBinding) {
       return Buffer.from(
         JSON.stringify({
           updatedAt: entry.updatedAt,
@@ -749,12 +912,16 @@ ${insertBody}
       ).toString('base64url');
     },
 
-    async _queryBindingsWithSparql(ctx, { cursor = null, limit = 101 } = {}) {
-      const results = await indexCall(ctx, 'triplestore.query', {
+    async _queryBindingsWithSparql(
+      this: IdentityBindingsServiceThis,
+      ctx: IdentityBindingsContext,
+      { cursor = null, limit = 101 }: { cursor?: IndexCursor | null; limit?: number } = {}
+    ): Promise<IndexedBinding[]> {
+      const results = (await indexCall(ctx, 'triplestore.query', {
         query: buildIndexPageQuery({ cursor, limit }),
         dataset: 'settings',
         webId: 'system'
-      });
+      })) as QueryRow[] | null | undefined;
 
       return (results || []).map(row => ({
         id: this._readQueryBinding(row, 'binding'),
@@ -779,10 +946,14 @@ ${insertBody}
       }));
     },
 
-    async _listBindingsWithSparql(ctx, { since, limit }) {
+    async _listBindingsWithSparql(
+      this: IdentityBindingsServiceThis,
+      ctx: IdentityBindingsContext,
+      { since, limit }: { since: string | null; limit: number }
+    ): Promise<BindingPage> {
       const safeLimit = Math.max(1, Math.min(Number(limit) || 100, 500));
       const cursor = this._parseCursor(since);
-      let rows;
+      let rows: IndexedBinding[];
       try {
         // The expensive ordering and keyset filter run in Fuseki, not in
         // Node.js. Only one bounded query is issued per page.
@@ -816,3 +987,6 @@ ${insertBody}
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default IdentityBindingsService;

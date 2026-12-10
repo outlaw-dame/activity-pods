@@ -1,8 +1,5 @@
 'use strict';
 
-const fs = require('node:fs');
-const path = require('node:path');
-const vm = require('node:vm');
 const crypto = require('node:crypto');
 const {
   assertDisposableProvider, validateTicket, createDelegatedDisposableDataset
@@ -33,30 +30,26 @@ class MoleculerError extends Error {
   }
 }
 function loadRealService(client) {
-  // Compile the actual provider service action with a narrow import map.
-  // This checks routing precedence and preservation of WebACL bootstrap
-  // without loading a broker, Redis, Fuseki or user-account data.
-  const source = fs.readFileSync(path.join(__dirname,
-    '../services/core/dataset-provisioning.js'), 'utf8');
-  const module = { exports: {} };
-  const factory = vm.runInNewContext('(function(require, module) {\n' +
-    source + '\n})', {process, Buffer, Date, URLSearchParams, console});
-  factory(name => {
-    if (name === 'moleculer') return {Errors: {MoleculerError}};
-    if (name === 'url-join') return (...parts) => parts.join('/');
-    if (name === 'node-fetch') return () => {throw Error('unexpected network')};
-    if (name === '../../config/config') return {
+  // Load the actual provider service module, a fresh instance each time, with
+  // its imports mocked: this checks routing precedence and preservation of
+  // WebACL bootstrap without loading a broker, Redis, Fuseki or user-account
+  // data. Only the pure dataset name rule shared by every Pod creation path
+  // (utils/pod-dataset-name.mts) is the real module.
+  let service;
+  jest.isolateModules(() => {
+    jest.doMock('moleculer', () => ({Errors: {MoleculerError}}));
+    jest.doMock('url-join', () => (...parts) => parts.join('/'));
+    jest.doMock('node-fetch', () => () => {throw Error('unexpected network')});
+    jest.doMock('../config/config.js', () => ({
       SPARQL_ENDPOINT: 'http://127.0.0.1:3041/',
       JENA_USER: 'admin', JENA_PASSWORD: 'fixture-admin-only'
-    };
-    // The pure dataset name rule shared by every Pod creation path
-    if (name === '../../utils/pod-dataset-name.mts') return require('../utils/pod-dataset-name.mts');
-    if (name === '../utils/atproto-dataset-admin-delegation') {
-      return {createDelegatedDisposableDataset: client};
-    }
-    throw Error('Unexpected provider import: ' + name);
-  }, module);
-  return module.exports;
+    }));
+    jest.doMock('../services/utils/atproto-dataset-admin-delegation.js', () => ({
+      createDelegatedDisposableDataset: client
+    }));
+    service = require('../services/core/dataset-provisioning.mts').DatasetProvisioningService;
+  });
+  return service;
 }
 async function setting(value, fn) {
   const before = process.env.APODS_ATPROTO_DATASET_ADMIN_DELEGATION_DISPOSABLE;

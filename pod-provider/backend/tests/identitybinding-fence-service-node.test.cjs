@@ -5,12 +5,11 @@
  * verifies guard placement BEFORE any put/post/delete side effect.
  */
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
 const path = require('node:path');
-const vm = require('node:vm');
 const { test } = require('node:test');
+const { requireWithStubs } = require('./support/require-with-stubs.cjs');
 
-const servicePath = path.join(__dirname, '..', 'services', 'identitybindings.service.js');
+const servicePath = path.join(__dirname, '..', 'services', 'identitybindings.service.mts');
 const policy = require('../utils/identitybinding-fence-policy.mts');
 const indexQueries = require('../utils/identitybinding-index-query.mts');
 class MoleculerError extends Error {
@@ -21,30 +20,20 @@ class MoleculerError extends Error {
   }
 }
 
+// The real service module, with small stand-ins for its external imports
+// (Node built-ins such as crypto load as usual; anything else is refused).
+const modules = {
+  '../candidates/local-binding-index.js': { createLocalBindingIndex: () => undefined },
+  'url-join': (...parts) => parts.join('/').replace(/\/{2,}/g, '/'),
+  '@semapps/ldp': { ControlledContainerMixin: {} },
+  '@semapps/mime-types': { MIME_TYPES: { JSON: 'application/json' } },
+  '@semapps/triplestore': { sanitizeSparqlQuery: text => text },
+  moleculer: { Errors: { MoleculerError } },
+  '../utils/identitybinding-fence-policy.mts': policy,
+  '../utils/identitybinding-index-query.mts': indexQueries
+};
 function loadService() {
-  const modules = {
-    '../candidates/local-binding-index': { createLocalBindingIndex: () => undefined },
-    'url-join': (...parts) => parts.join('/').replace(/\/{2,}/g, '/'),
-    '@semapps/ldp': { ControlledContainerMixin: {} },
-    '@semapps/mime-types': { MIME_TYPES: { JSON: 'application/json' } },
-    '@semapps/triplestore': { sanitizeSparqlQuery: text => text },
-    moleculer: { Errors: { MoleculerError } }
-  };
-  const module = { exports: {} };
-  const sandbox = {
-    module, exports: module.exports, URL, Buffer, console, process,
-    require: name => {
-      if (name === 'crypto') return require('node:crypto');
-      if (name === '../utils/identitybinding-fence-policy.mts') return policy;
-      if (name === '../utils/identitybinding-index-query.mts') return indexQueries;
-      if (Object.hasOwn(modules, name)) return modules[name];
-      throw new Error('Unexpected runtime dependency: ' + name);
-    }
-  };
-  vm.runInNewContext(fs.readFileSync(servicePath, 'utf8'), sandbox, {
-    filename: servicePath, timeout: 1000
-  });
-  return module.exports;
+  return requireWithStubs(servicePath, modules).IdentityBindingsService;
 }
 
 function simulate(binding) {
@@ -175,7 +164,7 @@ function linkedBinding(extra = {}) {
   };
 }
 
-// The handler runs in its own vm realm; compare its plain results by value.
+// Compare the handler's plain results by value.
 const plain = value => JSON.parse(JSON.stringify(value));
 
 function simulateDetach(initial) {

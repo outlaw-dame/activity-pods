@@ -14,6 +14,8 @@
 
 const assert = require('assert');
 const dns = require('dns').promises;
+const path = require('path');
+const { pathToFileURL } = require('url');
 
 // ─── helpers ────────────────────────────────────────────────────────────────
 
@@ -34,11 +36,24 @@ async function ok(label, fn) {
 
 // ─── module under test ──────────────────────────────────────────────────────
 
-// We require the module fresh for each test group so that mocks apply cleanly.
-function loadResolver() {
-  // Bust the require cache so we can swap dns/fetch mocks
-  delete require.cache[require.resolve('./services/core/fep-612d-dns-resolver')];
-  return require('./services/core/fep-612d-dns-resolver');
+// We load the modules fresh for each test so that mocks apply cleanly. The
+// resolver and the dereferencer are ES modules (.mts): deleting their
+// require.cache entry does not reload them, so each case imports a new module
+// instance instead (a query string gives a new instance).
+let loadCount = 0;
+function freshImport(relativePath) {
+  loadCount++;
+  return import(pathToFileURL(path.resolve(__dirname, relativePath)).href + '?case=' + loadCount);
+}
+async function loadResolverModule() {
+  return freshImport('services/core/fep-612d-dns-resolver.mts');
+}
+// The service schema (the module's default export)
+async function loadResolver() {
+  return (await loadResolverModule()).default;
+}
+async function loadDereferencer() {
+  return (await freshImport('services/core/fep-4adb-dereferencer.mts')).default;
 }
 
 // Build a minimal Moleculer-like service instance from a module definition.
@@ -79,7 +94,7 @@ function makeCtx(broker, params = {}) {
 (async () => {
   console.log('\n§ 1  isBaredomain predicate');
 
-  const { isBaredomain } = loadResolver();
+  const { isBaredomain } = await loadResolverModule();
 
   await ok('accepts a simple domain', () => {
     assert.strictEqual(isBaredomain('mymath.rocks'), true);
@@ -120,8 +135,7 @@ function makeCtx(broker, params = {}) {
     };
 
     try {
-      delete require.cache[require.resolve('./services/core/fep-612d-dns-resolver')];
-      const mod = require('./services/core/fep-612d-dns-resolver');
+      const mod = await loadResolver();
       const svc = instantiate(mod, {});
 
       const result = await svc.lookupTxtRecord('mymath.rocks');
@@ -140,8 +154,7 @@ function makeCtx(broker, params = {}) {
     };
 
     try {
-      delete require.cache[require.resolve('./services/core/fep-612d-dns-resolver')];
-      const mod = require('./services/core/fep-612d-dns-resolver');
+      const mod = await loadResolver();
       const svc = instantiate(mod, {});
 
       const result = await svc.lookupTxtRecord('no-record.example.com');
@@ -156,8 +169,7 @@ function makeCtx(broker, params = {}) {
     dns.resolveTxt = async () => [['https://example.com', '/actors/alice']];
 
     try {
-      delete require.cache[require.resolve('./services/core/fep-612d-dns-resolver')];
-      const mod = require('./services/core/fep-612d-dns-resolver');
+      const mod = await loadResolver();
       const svc = instantiate(mod, {});
 
       const result = await svc.lookupTxtRecord('example.com');
@@ -183,8 +195,7 @@ function makeCtx(broker, params = {}) {
     const origResolveTxt = dns.resolveTxt;
     dns.resolveTxt = async () => [[OBJECT_URI]];
 
-    delete require.cache[require.resolve('./services/core/fep-612d-dns-resolver')];
-    const mod = require('./services/core/fep-612d-dns-resolver');
+    const mod = await loadResolver();
 
     // Provide a broker whose activitypub.actor.get returns our fake actor
     const broker = {
@@ -215,8 +226,7 @@ function makeCtx(broker, params = {}) {
       throw err;
     };
 
-    delete require.cache[require.resolve('./services/core/fep-612d-dns-resolver')];
-    const mod = require('./services/core/fep-612d-dns-resolver');
+    const mod = await loadResolver();
     const svc = instantiate(mod, {});
 
     try {
@@ -230,8 +240,7 @@ function makeCtx(broker, params = {}) {
   });
 
   await ok('rejects non-domain input', async () => {
-    delete require.cache[require.resolve('./services/core/fep-612d-dns-resolver')];
-    const mod = require('./services/core/fep-612d-dns-resolver');
+    const mod = await loadResolver();
     const svc = instantiate(mod, {});
 
     let caught;
@@ -266,8 +275,7 @@ function makeCtx(broker, params = {}) {
       }
     };
 
-    delete require.cache[require.resolve('./services/core/fep-612d-dns-resolver')];
-    const mod = require('./services/core/fep-612d-dns-resolver');
+    const mod = await loadResolver();
     const svc = instantiate(mod, broker);
 
     const ctx = makeCtx(broker, { actorId: actor.id, domain: 'alice.example.com' });
@@ -297,8 +305,7 @@ function makeCtx(broker, params = {}) {
       }
     };
 
-    delete require.cache[require.resolve('./services/core/fep-612d-dns-resolver')];
-    const mod = require('./services/core/fep-612d-dns-resolver');
+    const mod = await loadResolver();
     const svc = instantiate(mod, broker);
 
     const ctx = makeCtx(broker, { actorId: actor.id, domain: 'alice.example.com' });
@@ -324,10 +331,8 @@ function makeCtx(broker, params = {}) {
       }
     };
 
-    // Reload the dereferencer (it will re-require fep-612d-dns-resolver too)
-    delete require.cache[require.resolve('./services/core/fep-612d-dns-resolver')];
-    delete require.cache[require.resolve('./services/core/fep-4adb-dereferencer')];
-    const derefMod = require('./services/core/fep-4adb-dereferencer');
+    // Load a fresh dereferencer
+    const derefMod = await loadDereferencer();
     const svc = instantiate(derefMod, broker);
 
     const ctx = makeCtx(broker, { identifier: 'mymath.rocks', contextDomain: null });
@@ -349,9 +354,7 @@ function makeCtx(broker, params = {}) {
       }
     };
 
-    delete require.cache[require.resolve('./services/core/fep-612d-dns-resolver')];
-    delete require.cache[require.resolve('./services/core/fep-4adb-dereferencer')];
-    const derefMod = require('./services/core/fep-4adb-dereferencer');
+    const derefMod = await loadDereferencer();
     const svc = instantiate(derefMod, broker);
 
     // Patch webfingerLookup to return a URI without network I/O
@@ -383,7 +386,6 @@ function makeCtx(broker, params = {}) {
       }
     };
 
-    delete require.cache[require.resolve('./services/core/fep-612d-dns-resolver')];
     delete require.cache[require.resolve('./services/core/fep-4adb-processor')];
     const procMod = require('./services/core/fep-4adb-processor');
     const svc = instantiate(procMod, broker);
@@ -395,7 +397,6 @@ function makeCtx(broker, params = {}) {
   });
 
   await ok('passes through HTTP URIs unchanged', async () => {
-    delete require.cache[require.resolve('./services/core/fep-612d-dns-resolver')];
     delete require.cache[require.resolve('./services/core/fep-4adb-processor')];
     const procMod = require('./services/core/fep-4adb-processor');
     const svc = instantiate(procMod, {});
@@ -419,7 +420,6 @@ function makeCtx(broker, params = {}) {
       }
     };
 
-    delete require.cache[require.resolve('./services/core/fep-612d-dns-resolver')];
     delete require.cache[require.resolve('./services/core/fep-4adb-processor')];
     const procMod = require('./services/core/fep-4adb-processor');
     const svc = instantiate(procMod, broker);
@@ -443,7 +443,6 @@ function makeCtx(broker, params = {}) {
       }
     };
 
-    delete require.cache[require.resolve('./services/core/fep-612d-dns-resolver')];
     delete require.cache[require.resolve('./services/core/fep-4adb-processor')];
     const procMod = require('./services/core/fep-4adb-processor');
     const svc = instantiate(procMod, broker);

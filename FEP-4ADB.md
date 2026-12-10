@@ -24,7 +24,7 @@ Located in `/pod-provider/backend/services/core/`:
 
 | File                       | Responsibility                   | Lines |
 | -------------------------- | -------------------------------- | ----- |
-| `fep-4adb-dereferencer.js` | Core identifier resolution logic | 406   |
+| `fep-4adb-dereferencer.mts` | Core identifier resolution logic | 406   |
 | `fep-4adb-webfinger.mts`   | Webfinger integration            | 134   |
 | `fep-4adb-processor.js`    | Incoming object processing       | 360   |
 | `fep-4adb-outbound.mts`    | Outbound activity support        | 340   |
@@ -378,7 +378,7 @@ For issues or questions about FEP-4adb implementation:
 
 ```
 Services Implemented:     4/4 ✅
-- fep-4adb-dereferencer.js
+- fep-4adb-dereferencer.mts
 - fep-4adb-webfinger.mts
 - fep-4adb-processor.js
 - fep-4adb-outbound.mts

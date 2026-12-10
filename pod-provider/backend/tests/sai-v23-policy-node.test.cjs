@@ -1,7 +1,7 @@
 'use strict';
 const {test}=require('node:test');
 const assert=require('node:assert/strict');
-const {normalizeResourceAuthorizationBatch,authorizeDelegatedGrant,exactNativeAppRegistration}=require('../services/utils/sai-v23-policy.mts');
+const {normalizeResourceAuthorizationBatch,authorizeDelegatedGrant,exactNativeAppRegistration,readNativeAppRegistration}=require('../services/utils/sai-v23-policy.mts');
 const owner='https://pod.example/alice',friend='https://other.example/bob',app='https://app.example/reader',other='https://third.example/charlie';
 const tree='https://shapes.example/tree#article',registration=owner+'/data/articles',resource=registration+'/one';
 function fixture(){
@@ -66,4 +66,25 @@ test('native registration lookup is exact, handles singular results, rejects dup
   [{...r,id:owner+'/data/%252fprivate'}]]) {
    assert.throws(()=>exactNativeAppRegistration(rows,owner,app));
  }
+});
+
+test('registration discovery is owner-only, uses exact native dataset, and fails before lookup on invalid identity',async()=>{
+ const calls=[],registration={id:owner+'/registration/1','interop:registeredBy':owner,'interop:registeredAgent':app};
+ const ctx={params:{agent:app},meta:{webId:owner,dataset:'settings'},async call(name,params,opts){
+   calls.push({name,params,opts});
+   if(name==='auth.account.findByWebId')return {webId:owner,username:'alice'};
+   assert.equal(name,'app-registrations.getForAgent');return registration;
+ }};
+ assert.deepEqual(await readNativeAppRegistration(ctx,true),registration);
+ assert.equal(ctx.meta.dataset,'alice');
+ assert.deepEqual(calls.map(c=>c.params),[{webId:owner},{agentUri:app,podOwner:owner}]);
+ assert(calls.every(c=>c.opts.retries===0));
+ calls.length=0;
+ await assert.rejects(readNativeAppRegistration(ctx,false));
+ for(const delta of [{meta:{webId:'anon'}},{meta:{webId:owner,impersonatedUser:friend}},
+   {params:{agent:app,podOwner:friend}},{params:{agent:'http://app.example/reader'}}]){
+   await assert.rejects(readNativeAppRegistration({...ctx,...delta},true));
+ }
+ assert.equal(calls.length,0);
+ await assert.rejects(readNativeAppRegistration({...ctx,async call(){return {webId:owner,username:'settings'};}},true));
 });

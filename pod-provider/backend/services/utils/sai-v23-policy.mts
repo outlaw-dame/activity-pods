@@ -138,3 +138,22 @@ export function exactNativeAppRegistration(value: unknown, owner: unknown, app: 
       uri.password || uri.search || uri.hash || /%(?:2f|5c|25|2e)/iu.test(uri.pathname)) deny();
   return row;
 }
+
+interface RegistrationReadContext {
+  params?: unknown;
+  meta?: { webId?: unknown; impersonatedUser?: unknown; dataset?: unknown };
+  call: (name:string, params:Record<string,unknown>, options:{timeout:number;retries:number})=>Promise<unknown>;
+}
+export async function readNativeAppRegistration(ctx: RegistrationReadContext, enabled: boolean) {
+  if (enabled !== true || !ctx.meta || ctx.meta.impersonatedUser) deny();
+  const params=exact(ctx.params,['agent']), owner=iri(ctx.meta.webId), agent=iri(params.agent);
+  const opts={timeout:5000,retries:0};
+  const account=await ctx.call('auth.account.findByWebId',{webId:owner},opts) as JsonRecord | null;
+  if (!account || account.webId!==owner || typeof account.username!=='string' ||
+      !/^[a-z0-9][a-z0-9._-]{0,127}$/u.test(account.username) || ['settings','system'].includes(account.username) ||
+      account.disabled===true || account.deleted===true || account.deletedAt!=null ||
+      account.suspendedAt!=null || ['suspended','deleted'].includes(account.status as string)) deny();
+  ctx.meta.dataset=account.username;
+  return exactNativeAppRegistration(await ctx.call('app-registrations.getForAgent',
+    {agentUri:agent,podOwner:owner},opts),owner,agent) || null;
+}

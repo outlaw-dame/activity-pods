@@ -8,7 +8,7 @@ const { MoleculerError } = require('moleculer').Errors;
 const { SingleResourceContainerMixin } = require('@semapps/ldp');
 const { ACTIVITY_TYPES } = require('@semapps/activitypub');
 const CONFIG = require('../../config/config');
-const { exactNativeAppRegistration } = require('../utils/sai-v23-policy.mts');
+const { readNativeAppRegistration } = require('../utils/sai-v23-policy.mts');
 
 module.exports = {
   name: 'auth-agent',
@@ -74,26 +74,11 @@ module.exports = {
     getAppRegistration: {
       params: { $strict: true, agent: { type: 'string', max: 2048 } },
       async handler(ctx) {
-        const refuse = () => { throw new MoleculerError('Application registration unavailable', 403, 'SAI_REGISTRATION_REFUSED'); };
-        const owner = ctx.meta?.webId, agent = ctx.params?.agent;
-        if (process.env.APODS_SAI_V23_REGISTRATION_READ_ENABLED !== 'true' || ctx.meta?.impersonatedUser ||
-            typeof owner !== 'string' || typeof agent !== 'string' ||
-            Object.keys(ctx.params).join(',') !== 'agent') refuse();
-        for (const value of [owner, agent]) {
-          let uri;
-          try { uri = new URL(value); } catch { refuse(); }
-          if (uri.protocol !== 'https:' || uri.href !== value || uri.username || uri.password ||
-              uri.hash || uri.search || value.length > 2048 || /[\\s<>"{}|^`\\\\]/u.test(value)) refuse();
+        try {
+          return await readNativeAppRegistration(ctx, process.env.APODS_SAI_V23_REGISTRATION_READ_ENABLED === 'true');
+        } catch {
+          throw new MoleculerError('Application registration unavailable', 403, 'SAI_REGISTRATION_REFUSED');
         }
-        const account = await ctx.call('auth.account.findByWebId', { webId: owner }, { timeout: 5000, retries: 0 });
-        if (!account || account.webId !== owner || typeof account.username !== 'string' ||
-            !/^[a-z0-9][a-z0-9._-]{0,127}$/u.test(account.username) || ['settings','system'].includes(account.username) ||
-            account.disabled === true || account.deleted === true || account.deletedAt != null ||
-            account.suspendedAt != null || ['suspended','deleted'].includes(account.status)) refuse();
-        ctx.meta.dataset = account.username;
-        const registration = await ctx.call('app-registrations.getForAgent', { agentUri: agent, podOwner: owner },
-          { timeout: 5000, retries: 0 });
-        return exactNativeAppRegistration(registration, owner, agent) || null;
       }
     },
     async registerApp(ctx) {

@@ -47,9 +47,34 @@ function uri(v: unknown, fragment = false): string {
       /%(?:2f|5c|25|2e)/iu.test(u.pathname)) refuse();
   return v;
 }
+// JSON.parse accepts duplicate member names (last wins). Reject ambiguity
+// before interpreting either OIDC metadata or RDF permission semantics.
+// JSON.parse validates grammar first; the scanner only tracks decoded keys
+// within their own object, including escaped spellings of the same key.
+function rejectDuplicateMembers(text: string): void {
+  const stack: (Set<string> | null)[] = [];
+  const tokens = /"(?:[^"\\]|\\.)*"|[{}\[\]]/gu;
+  for (const match of text.matchAll(tokens)) {
+    const token = match[0];
+    if (token === '{') stack.push(new Set());
+    else if (token === '[') stack.push(null);
+    else if (token === '}' || token === ']') stack.pop();
+    else {
+      let next = match.index! + token.length;
+      while (next < text.length && /[ \t\r\n]/u.test(text[next]!)) next++;
+      if (text[next] === ':') {
+        const keys = stack[stack.length - 1];
+        const key = JSON.parse(token) as string;
+        if (!keys || keys.has(key)) refuse();
+        keys.add(key);
+      }
+    }
+  }
+}
 function parseBounded(text: string): unknown {
   if (typeof text !== 'string' || Buffer.byteLength(text) > 65536) refuse();
   const root: unknown = JSON.parse(text);
+  rejectDuplicateMembers(text);
   let count = 0;
   const visit = (value: unknown, depth: number) => {
     if (++count > 4096 || depth > 16) refuse();

@@ -58,3 +58,22 @@ test('duplicate subject, ambiguous class or unsupported semantic fields refuse',
   f=>f.docs.get('application '+group)[I+'accessScenario']=[ref(I+'SharedAccess')]
  ]){const f=fixture();edit(f);await assert.rejects(f.resolve(app));}
 });
+
+// Raw bytes matter: a parsed fixture cannot represent duplicate object keys.
+test('ambiguous JSON members refuse before consent, including escaped aliases',async()=>{
+ const f=fixture();
+ const options={appUri:app,returnUri:callback,allowedShapeOrigins:['https://shapes.example'],
+   allowedSpecialRights:['apods:ReadInbox'],trustedContexts:{[contextUri]:{'@context':{
+     id:'@id',type:'@type',interop:I,groups:{'@id':'interop:hasAccessNeedGroup','@type':'@id'},
+     callback:{'@id':'interop:hasAuthorizationCallbackEndpoint','@type':'@id'}}}};
+ for(const [key,duplicate] of [
+   ['oidc '+app,JSON.stringify(f.docs.get('oidc '+app)).replace('"client_id":','"client_id":"https://evil.example/app","client_id":')],
+   ['application '+need,JSON.stringify(f.docs.get('application '+need)).replace('"@id":','"\\u0040id":"https://evil.example/need","@id":')],
+   ['application '+group,JSON.stringify(f.docs.get('application '+group)).replace('"@type":','"@type":[],"@type":')]
+ ]){
+   const resolve=makeResolver(options,async(uri,mode)=>mode+' '+uri===key?duplicate:JSON.stringify(f.docs.get(mode+' '+uri)));
+   await assert.rejects(resolve(app),{code:'ENROLLMENT_REQUIREMENTS_INVALID'});
+ }
+ const resolve=makeResolver(options,async(uri,mode)=>JSON.stringify(f.docs.get(mode+' '+uri)));
+ assert.equal((await resolve(app)).appUri,app);
+});

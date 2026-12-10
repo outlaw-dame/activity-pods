@@ -58,7 +58,7 @@ function fixture(t, options = {}) {
               assert.deepEqual(params.resource['interop:hasAccessGrant'], [grantUri]);
               registration = { ...params.resource, id: regUri }; return regUri;
             case 'collective-consent-fence.finish':
-              assert.deepEqual(params, { principal: owner, app, token: fenceToken });
+              assert.deepEqual(params, { principal: owner, app, token: fenceToken, expectedRevision: 3 });
               assert.equal(blocked, true);
               assert.equal(registration?.id, regUri);
               if (options.finishFails) throw Error('ambiguous finish');

@@ -132,6 +132,23 @@ describe('durable deny-first collective consent fence', () => {
     expect(f.calls[0].params.query).toContain('FILTER NOT EXISTS');
     expect(f.calls[1].params.query).toContain(token);
   });
+  test('strict finish uses atomic exact revision and sole-pending-token conditions', async () => {
+    const token = '11111111-1111-4111-8111-111111111111';
+    const f = fenceCtx({ rows: [] });
+    await expect(fence.actions.finish.handler.call({ settings: { enabled: true } }, {
+      ...f.ctx, params: { principal, app, token, expectedRevision: 3 }
+    })).rejects.toMatchObject({ type: 'COLLECTIVE_CONSENT_FENCE_UNVERIFIED' });
+    expect(f.calls[0].params.query).toContain('FILTER(?expected = 3)');
+    expect(f.calls[0].params.query).toContain('FILTER(!sameTerm(?otherToken,');
+    expect(f.calls[0].params.query).toContain('FILTER(!sameTerm(?expected, ?otherRevision))');
+    for (const invalid of [0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, '3']) {
+      const probe = fenceCtx();
+      await expect(fence.actions.finish.handler.call({ settings: { enabled: true } }, {
+        ...probe.ctx, params: { principal, app, token, expectedRevision: invalid }
+      })).rejects.toThrow();
+      expect(probe.calls).toHaveLength(0);
+    }
+  });
   test('finish cannot accept forged/non-UUID tokens', async () => {
     const f = fenceCtx();
     await expect(fence.actions.finish.handler.call({ settings: { enabled: true } }, {

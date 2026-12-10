@@ -1,5 +1,6 @@
 'use strict';
 const { isHostedStaging } = require('../utils/paper-release-mode');
+const { normalizeHostedManifest } = require('./hosted-sai-manifest');
 
 // Restricted enrollment only. No normal JWT, identity creation or completion.
 const crypto = require('node:crypto');
@@ -65,10 +66,11 @@ function createProviderBrowserEnrollment({ pool, providerId, appClientId, appUri
       (journalBoundConsent && typeof reserveOwnerConsent !== 'function') ||
       (!journalBoundConsent && reserveOwnerConsent !== undefined)) deny('ENROLLMENT_CONFIGURATION_INVALID');
   const key = Buffer.from(csrfKey);
+  const hostedMode = isHostedStaging();
   const gate = () => {
     // Hosted staging replaces the test fuses with a verified, unexpired
     // signed authorization; the caller must still opt in with fixtureOnly.
-    if ((isHostedStaging() && (typeof lookupPendingOwner !== 'function' || typeof bindAndBeginEnrollment !== 'function' || !journalBoundConsent)) || fixtureOnly !== true || (!isHostedStaging() && (process.env.NODE_ENV !== 'test' ||
+    if (isHostedStaging() !== hostedMode || (hostedMode && (typeof lookupPendingOwner !== 'function' || typeof bindAndBeginEnrollment !== 'function' || !journalBoundConsent)) || fixtureOnly !== true || (!isHostedStaging() && (process.env.NODE_ENV !== 'test' ||
         process.env.PAPER_ACCOUNTS_DISPOSABLE !== 'confirmed' ||
         process.env.PAPER_BROWSER_ENROLLMENT_DISPOSABLE !== 'confirmed' ||
         (journalBoundConsent && process.env.PAPER_JOURNAL_BOUND_SAI_DISPOSABLE !== 'confirmed')))) {
@@ -134,10 +136,22 @@ function createProviderBrowserEnrollment({ pool, providerId, appClientId, appUri
         result.rows[0].return_uri !== returnUri) deny();
     return result.rows[0];
   }
-  async function currentRequirements() {
-    try { return requirements(await bounded(() => loadRequirements(appUri))); }
-    catch { deny('ENROLLMENT_REQUIREMENTS_UNAVAILABLE'); }
+  async function currentApproval() {
+    try {
+      gate();
+      const resolved = await bounded(() => loadRequirements(appUri));
+      gate();
+      if (hostedMode) {
+        // Hosted revision is derived here from complete resolved semantics;
+        // a resolver-provided revision string is not an authority.
+        const approval = normalizeHostedManifest(resolved, { appUri, returnUri });
+        requirements(approval.requirements);
+        return approval;
+      }
+      return { requirements: requirements(resolved) };
+    } catch { deny('ENROLLMENT_REQUIREMENTS_UNAVAILABLE'); }
   }
+  async function currentRequirements() { return (await currentApproval()).requirements; }
   async function issue({ operationId, idempotencyHmac, requestHmac, setCookie } = {}) {
     gate();
     if (isHostedStaging()) deny('ENROLLMENT_NOT_RELEASED');
@@ -160,7 +174,8 @@ function createProviderBrowserEnrollment({ pool, providerId, appClientId, appUri
     // Resolve permissions BEFORE binding; a failed manifest lookup leaves
     // no new canonical transition. Only hashes enter the atomic SQL call.
     const snapshot = structuredClone(binding);
-    const needs = await currentRequirements();
+    const approval = await currentApproval();
+    const needs = approval.requirements;
     const token = crypto.randomBytes(32).toString('base64url');
     const csrfToken = csrf(token);
     gate();
@@ -170,13 +185,20 @@ function createProviderBrowserEnrollment({ pool, providerId, appClientId, appUri
     } }) !== true) deny();
     gate();
     setCookie(`${COOKIE}=${token}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=600`);
-    return { state: 'awaiting_consent', csrfToken, appUri, requirements: needs };
+    return { state: 'awaiting_consent', csrfToken, appUri, requirements: needs, manifest: approval.manifest };
   }
   async function view({ cookie, origin } = {}) {
     const session = browser(cookie, origin);
     const row = await read(session);
-    return { state: row.enrollment_state, appUri, requirements: requirements(row.requirements),
-      csrfToken: csrf(session.token) };
+    const needs = requirements(row.requirements);
+    let manifest;
+    if (hostedMode && row.enrollment_state === 'awaiting_consent') {
+      const approval = await currentApproval();
+      if (JSON.stringify(approval.requirements) !== JSON.stringify(needs)) deny('ENROLLMENT_REQUIREMENTS_CHANGED');
+      manifest = approval.manifest;
+    }
+    return { state: row.enrollment_state, appUri, requirements: needs,
+      csrfToken: csrf(session.token), ...(manifest ? { manifest } : {}) };
   }
   async function consent({ cookie, origin, csrfToken, approve, selected } = {}) {
     const session = browser(cookie, origin);
@@ -184,11 +206,13 @@ function createProviderBrowserEnrollment({ pool, providerId, appClientId, appUri
         typeof approve !== 'boolean') deny();
     const row = await read(session);
     if (row.enrollment_state !== 'awaiting_consent') deny('ENROLLMENT_ALREADY_CLAIMED');
-    let selection = null;
+    let selection = null, approvedManifest;
     if (approve) {
       const needs = requirements(row.requirements);
       // App changes require a new reviewed transaction, never silently wider consent.
-      if (JSON.stringify(await currentRequirements()) !== JSON.stringify(needs)) deny('ENROLLMENT_REQUIREMENTS_CHANGED');
+      const approval = await currentApproval();
+      if (JSON.stringify(approval.requirements) !== JSON.stringify(needs)) deny('ENROLLMENT_REQUIREMENTS_CHANGED');
+      if (hostedMode) approvedManifest = approval;
       const values = identifiers(selected);
       if (needs.required.some(v => !values.includes(v)) ||
           values.some(v => !needs.required.includes(v) && !needs.optional.includes(v))) deny('ENROLLMENT_SELECTION_INVALID');
@@ -236,9 +260,17 @@ function createProviderBrowserEnrollment({ pool, providerId, appClientId, appUri
         gate();
         if (!isHostedStaging()) deny();
       };
-      if (hosted) await assertCurrent();
+      if (hosted) {
+        await assertCurrent();
+        // A change during SQL claim/reservation is also terminal. The actual
+        // mutation receives the reviewed immutable snapshot, not this fresh
+        // network result. No repeated native mutation or consent replay.
+        const current = await currentApproval();
+        if (current.requirements.revision !== approvedManifest.requirements.revision) deny('ENROLLMENT_REQUIREMENTS_CHANGED');
+        await assertCurrent();
+      }
       registrationUri = await bounded(() => registerApp({ webId: row.webid, username: row.username, appUri, ...selection,
-        ...(lookupPendingOwner ? { pendingOwner } : {}), ...(hosted ? { assertCurrent } : {}) }));
+        ...(lookupPendingOwner ? { pendingOwner } : {}), ...(hosted ? { assertCurrent, approvedManifest } : {}) }));
       url(registrationUri);
       if (hosted) {
         const owner = new URL(row.webid), receipt = new URL(registrationUri);

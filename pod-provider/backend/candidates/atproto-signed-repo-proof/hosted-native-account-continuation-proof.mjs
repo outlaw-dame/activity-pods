@@ -394,7 +394,11 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   assert.equal((await referencePlc.db.opsForDid(did)).length,1);
   console.log('HOSTED_SAME_RESERVATION_PLC realReferenceDirectory=true actualProviderSigningHandlers=true actualDid=true sameNativeAccount=true actualSignedGenesis=true noDuplicateGenesis=true persistentDirectoryRestart=true fixtureKeyCustody=true productionReleased=false');
   const mandatoryRights=['apods:CreateGroup','apods:ManageMembers','apods:ReadGroups'];
-  const requirements={required:mandatoryRights,optional:[],revision:crypto.randomBytes(32).toString('hex')};
+  const {normalizeHostedManifest}=require('../hosted-sai-manifest');
+  const resolvedManifest={appUri:grant.appClientId,clientId:grant.appClientId,callbackUri:returnUri,redirectUris:[returnUri],
+    groups:[{uri:grant.appClientId+'/required',necessity:'required',rights:mandatoryRights,needs:[]}]};
+  const approval=normalizeHostedManifest(resolvedManifest,{appUri:grant.appClientId,returnUri});
+  const requirements=approval.requirements;
   const identityInput={...pendingInput,did,handle,pds:origin,rootCid:signed.rootCid,rev:signed.rev};
   const bindInput={...identityInput,enrollment:{tokenHash:crypto.randomBytes(32),csrfHash:crypto.randomBytes(32),
     origin:appOrigin,returnUri,requirements}};
@@ -543,7 +547,7 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   const rawConsentIssuer=restricted(issuerLogin,issuerPassword);
   await assert.rejects(rawConsentIssuer.query('SELECT paper_atproto_authority.begin_session_owner_consent($1,$2,$3)',[origin,appOrigin,crypto.randomBytes(32)]),{code:'42501'});
   await assert.rejects(rawConsentIssuer.query('SELECT * FROM paper_atproto_authority.consents'),{code:'42501'});
-  let lookups=0,manifestUnavailable=false,reserveCalls=0,registerCalls=0;
+  let lookups=0,manifestUnavailable=false,manifestChanged=false,reserveCalls=0,registerCalls=0;
   let inspectClaimedOwner=async()=>{throw Error('Claim inspector not configured');};
   const registration=pendingInput.webId+'/apps/fixture-registration',grantUri=pendingInput.webId+'/grants/fixture-grant';
   const csrfKey=crypto.randomBytes(32);
@@ -555,7 +559,7 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   const isolatedRegistration=makeNativeEnrollmentRegistration({broker:deniedBroker,lookupPendingOwner:identityOne.lookupPendingOwner,
     async registerHostedApp(){unexpectedDispatch++;return registration;}});
   const registrationInput={webId:pendingInput.webId,username:grant.username,appUri:grant.appClientId,
-    acceptedAccessNeeds:[],acceptedSpecialRights:mandatoryRights,pendingOwner:expected};
+    acceptedAccessNeeds:[],acceptedSpecialRights:mandatoryRights,pendingOwner:expected,approvedManifest:approval};
   await assert.rejects(isolatedRegistration(registrationInput),/checkpoint required/);
   await assert.rejects(isolatedRegistration({...registrationInput,assertCurrent:async()=>{throw Error('withdrawn');}}),/withdrawn/);
   await assert.rejects(isolatedRegistration({...registrationInput,webId:'https://other.invalid/user',assertCurrent:async()=>{}}),/owner account mismatch/);
@@ -564,7 +568,12 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
     appClientId:grant.appClientId,appUri:grant.appClientId,browserOrigin:appOrigin,returnUri,csrfKey,
     fixtureOnly:true,journalBoundConsent:true,lookupPendingOwner:writer.lookupPendingOwner,
     bindAndBeginEnrollment:writer.bindAndBeginEnrollment,
-    async loadRequirements(){if(manifestUnavailable)throw Error('fixture manifest unavailable');return requirements;},
+    async loadRequirements(){
+      if(manifestUnavailable)throw Error('fixture manifest unavailable');
+      const manifest=structuredClone(resolvedManifest);
+      if(manifestChanged)manifest.groups[0].uri+='/changed';
+      return manifest;
+    },
     async reserveOwnerConsent(input){
       reserveCalls++;
       // Check the exact claimed cookie is now admitted, and that a
@@ -580,7 +589,7 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
         registerCalls++;
         const {assertCurrent,...data}=input;
         assert.deepEqual(data,{ownerWebId:pendingInput.webId,dataset:grant.username,reservationId:settlement.reservationId,
-          appUri:grant.appClientId,acceptedAccessNeeds:[],acceptedSpecialRights:mandatoryRights});
+          appUri:grant.appClientId,acceptedAccessNeeds:[],acceptedSpecialRights:mandatoryRights,approvedManifest:approval});
         assert(Object.isFrozen(input));assert(Object.isFrozen(input.acceptedSpecialRights));
         await assertCurrent();
         await inspectClaimedOwner();
@@ -617,6 +626,7 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   assert.equal(attempts.filter(x=>x.status==='fulfilled').length,1);assert.equal(cookies.length,1);
   const issued=attempts.find(x=>x.status==='fulfilled').value;
   assert.equal(issued.state,'awaiting_consent');assert.deepEqual(issued.requirements,requirements);
+  assert.deepEqual(issued.manifest,approval.manifest);
   assert.equal(lookups,3);
   assert.match(cookies[0],/^__Host-paper-enrollment=[A-Za-z0-9_-]{43}; Path=\/; Secure; HttpOnly; SameSite=Strict; Max-Age=600$/u);
   const cookie=cookies[0].split(';')[0],rawToken=cookie.split('=')[1];
@@ -643,6 +653,11 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   await assert.rejects(secondEnrollment.consent({...consentRequest,selected:[...mandatoryRights,'apods:UpdateWebId']}));
   manifestUnavailable=true;
   try{await assert.rejects(secondEnrollment.consent(consentRequest));}finally{manifestUnavailable=false;}
+  manifestChanged=true;
+  try{
+    await assert.rejects(secondEnrollment.view({cookie,origin:appOrigin}),{code:'ENROLLMENT_REQUIREMENTS_CHANGED'});
+    await assert.rejects(secondEnrollment.consent(consentRequest),{code:'ENROLLMENT_REQUIREMENTS_CHANGED'});
+  }finally{manifestChanged=false;}
   assert.equal(reserveCalls,0);assert.equal(registerCalls,0);
   inspectClaimedOwner=async()=>{
     assert.deepEqual(await identityOne.lookupPendingOwner(consentInput),expected);
@@ -661,7 +676,7 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   await assert.rejects(consentIssuer.reserve({providerId:origin,origin:appOrigin,tokenHash:token}));
   await assert.rejects(identityOne.lookupPendingOwner(consentInput),denied);
   await assertNativePod();
-  console.log('HOSTED_BROWSER_CONSENT realPg18=true pinnedTls=true exactSession=true actualBrowserHandler=true invalidCsrfAndSelectionDenied=true withdrawnScopeDenied=true oneApproval=true oneNativeRegistrationDispatch=true actualScopedRegistrationAdapter=true ordinaryBrokerDenied=true nativeRegistrationFixture=true recordedNotActive=true productionReleased=false');
+  console.log('HOSTED_BROWSER_CONSENT realPg18=true pinnedTls=true exactSession=true actualBrowserHandler=true invalidCsrfAndSelectionDenied=true withdrawnScopeDenied=true oneApproval=true oneNativeRegistrationDispatch=true actualScopedRegistrationAdapter=true exactManifestRevision=true changedGroupDenied=true ordinaryBrokerDenied=true nativeRegistrationFixture=true recordedNotActive=true productionReleased=false');
   // Real scoped SQL admission and separate PG18/TLS pools for the
   // established post-consent genesis worker. No account/runtime role may
   // claim a projection lease or write the independent receipt.

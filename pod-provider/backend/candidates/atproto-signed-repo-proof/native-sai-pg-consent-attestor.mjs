@@ -4,6 +4,8 @@
  * This candidate requires an explicit disposable provider test marker.
  */
 import crypto from 'node:crypto';
+import manifest from '../hosted-sai-manifest.js';
+const {assertHostedSelection}=manifest;
 
 const INTEROP='http://www.w3.org/ns/solid/interop#';
 const APODS='http://activitypods.org/ns/core#';
@@ -43,17 +45,74 @@ function scope(value){
         !/^[A-Za-z][A-Za-z0-9]*$/u.test(v.slice(APODS.length)))){
     fail();
   }
+  const selected=value.selectedRights,revision=value.manifestRevision;
+  if((selected===undefined)!==(revision===undefined))fail();
+  if(selected!==undefined&&(!Array.isArray(selected)||selected.length>48||
+     new Set(selected).size!==selected.length||
+     required.some(r=>!selected.includes(r))||selected.some(r=>!rights.includes(r))||
+     typeof revision!=='string'||!/^[0-9a-f]{64}$/u.test(revision)))fail();
   return Object.freeze({owner,app,needGroup,
     requiredRights:Object.freeze([...required].sort()),
-    optionalRights:Object.freeze([...optional].sort())});
+    optionalRights:Object.freeze([...optional].sort()),
+    ...(selected===undefined?{}:{selectedRights:Object.freeze([...selected].sort()),manifestRevision:revision})});
 }
 function bindingUri(row,name){
   const entry=row?.[name];
   if(!entry||entry.type!=='uri'||typeof entry.value!=='string')fail();
   return entry.value;
 }
+/** The existing journal CAS supports one native special-rights grant.
+ * Refuse general data needs and multiple selected groups until their full
+ * evidence and SQL receipt schemas are qualified. No grant is created here.
+ */
+export function hostedSpecialRightsEvidenceScope({owner,approval,acceptedAccessNeeds,acceptedSpecialRights}={}){
+  guard();
+  const snapshot=assertHostedSelection(approval,{appUri:approval?.manifest?.appUri,acceptedAccessNeeds,acceptedSpecialRights});
+  if(acceptedAccessNeeds.length!==0||acceptedSpecialRights.length===0)fail();
+  const groups=snapshot.manifest.groups.filter(g=>g.rights.some(r=>acceptedSpecialRights.includes(r)));
+  if(groups.length!==1||groups[0].needs.length!==0)fail();
+  const group=groups[0],expand=r=>APODS+r.slice('apods:'.length);
+  // Existing canonical SQL requires nonempty mandatory rights in one group.
+  if(group.necessity!=='required')fail();
+  return scope({owner,app:snapshot.manifest.appUri,needGroup:group.uri,
+    requiredRights:group.rights.map(expand),optionalRights:[],
+    selectedRights:acceptedSpecialRights.map(expand),manifestRevision:snapshot.requirements.revision});
+}
+function exactRegistrationQuery(s){
+  // Find all links on this registration, not merely the expected matching
+  // group. OPTIONAL keeps missing identity/type/grant fields visible.
+  // Also expose orphaned typed application grants for this exact owner/app.
+  return [
+    'PREFIX i: <'+INTEROP+'>',
+    'PREFIX apods: <'+APODS+'>',
+    'SELECT ?registrySet ?registry ?registration ?registrationType ?grant ?grantType',
+    ' ?registeredBy ?registeredAgent ?grantedBy ?grantee ?need ?right ?dataGrant ?orphanGrant ?orphanDataGrant ?orphanRegistration WHERE {',
+    ' <'+s.owner+'> i:hasRegistrySet ?registrySet .',
+    ' ?registrySet i:hasAgentRegistry ?registry .',
+    ' ?registry i:hasApplicationRegistration ?registration .',
+    ' ?registration i:registeredAgent <'+s.app+'> .',
+    ' OPTIONAL { ?registration a i:ApplicationRegistration . BIND(i:ApplicationRegistration AS ?registrationType) }',
+    ' OPTIONAL { ?registration i:registeredBy ?registeredBy . }',
+    ' OPTIONAL { ?registration i:registeredAgent ?registeredAgent . }',
+    ' OPTIONAL { ?registration i:hasAccessGrant ?grant .',
+    '   OPTIONAL { ?grant a i:AccessGrant . BIND(i:AccessGrant AS ?grantType) }',
+    '   OPTIONAL { ?grant i:grantedBy ?grantedBy . }',
+    '   OPTIONAL { ?grant i:grantee ?grantee . }',
+    '   OPTIONAL { ?grant i:hasAccessNeedGroup ?need . }',
+    '   OPTIONAL { ?grant apods:hasSpecialRights ?right . }',
+    '   OPTIONAL { ?grant i:hasDataGrant ?dataGrant . }',
+    ' }',
+    ' OPTIONAL { ?orphanGrant a i:AccessGrant ; i:grantedBy <'+s.owner+'> ; i:grantee <'+s.app+'> .',
+    '   FILTER NOT EXISTS { ?registration i:hasAccessGrant ?orphanGrant } }',
+    ' OPTIONAL { ?orphanDataGrant a i:DataGrant ; i:dataOwner <'+s.owner+'> ; i:grantee <'+s.app+'> . }',
+    ' OPTIONAL { ?orphanRegistration a i:ApplicationRegistration ; i:registeredBy <'+s.owner+'> ; i:registeredAgent <'+s.app+'> .',
+    '   FILTER (?orphanRegistration != ?registration) }',
+    '} LIMIT '+(MAX_ROWS+1)
+  ].join('\n');
+}
 export function queryNativeSaiEvidence(config){
   guard();const s=scope(config);
+  if(s.selectedRights!==undefined)return exactRegistrationQuery(s);
   // Scope to the exact approved app AND need group: an owner can have
   // unrelated applications without breaking this admission. Keep separately
   // bound agent/owner/group variables to expose contradictory extra values
@@ -82,10 +141,19 @@ export function verifyNativeSaiEvidence(bindings,config){
   guard();const s=scope(config);
   if(!Array.isArray(bindings)||bindings.length<1||bindings.length>MAX_ROWS)fail();
   const registrations=new Set(),grants=new Set(),rights=new Set();
+  const registrySets=new Set(),registries=new Set();
   const allow=new Set([...s.requiredRights,...s.optionalRights]);
   for(const row of bindings){
     const registration=https(bindingUri(row,'registration'));
     const grant=https(bindingUri(row,'grant'));
+    if(s.selectedRights!==undefined){
+      const registrySet=https(bindingUri(row,'registrySet')),registry=https(bindingUri(row,'registry'));
+      if(!registrySet.startsWith(s.owner+'/')||!registry.startsWith(s.owner+'/')||
+         bindingUri(row,'registrationType')!==INTEROP+'ApplicationRegistration'||
+         bindingUri(row,'grantType')!==INTEROP+'AccessGrant'||
+         ['dataGrant','orphanGrant','orphanDataGrant','orphanRegistration'].some(k=>row[k]!==undefined))fail();
+      registrySets.add(registrySet);registries.add(registry);
+    }
     // Bound every row, not just one randomly selected matching grant.
     if(bindingUri(row,'registeredBy')!==s.owner ||
        bindingUri(row,'registeredAgent')!==s.app ||
@@ -104,10 +172,13 @@ export function verifyNativeSaiEvidence(bindings,config){
   if(registrations.size!==1||grants.size!==1||
      s.requiredRights.some(right=>!rights.has(right)))fail();
   const registration=[...registrations][0],grant=[...grants][0];
+  const exact=s.selectedRights!==undefined;
+  if(exact&&(registrySets.size!==1||registries.size!==1||
+     rights.size!==s.selectedRights.length||s.selectedRights.some(r=>!rights.has(r))))fail();
   const canonical=JSON.stringify([s.owner,s.app,s.needGroup,registration,
-    grant,[...rights].sort()]);
+    grant,[...rights].sort(),...(exact?[s.manifestRevision,[...registrySets][0],[...registries][0]]:[])]);
   const digest=crypto.createHash('sha256')
-    .update('paper:protected-native-sai:readback:v1\0')
+    .update(exact?'paper:protected-native-sai:readback:v2\0':'paper:protected-native-sai:readback:v1\0')
     .update(canonical).digest();
   return Object.freeze({owner:s.owner,app:s.app,registration,grant,
     rights:Object.freeze([...rights].sort()),digest});

@@ -791,6 +791,7 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
     assert.equal(request.storageServiceId,nativePod.storageServiceId);
     assert.equal(request.storageGenerationId,nativePod.storageGenerationId);
     assert.equal(await request.assertCurrent(),true);
+    if(lastReadAdmission)await assert.rejects(lastReadAdmission(),'Prior read scope must never revive');
     lastReadAdmission=request.assertCurrent;
     if(withdrawDuringRead)await withdrawIssuer();
     const rows=nativeRows();return badNative||(badSecondRead&&reads%2===0)?rows.slice(1):rows;

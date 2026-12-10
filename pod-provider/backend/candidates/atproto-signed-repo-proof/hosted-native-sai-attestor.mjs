@@ -56,19 +56,21 @@ export async function openHostedSaiAttestor({readNativeSai}={}){
               storageGenerationId:row.storage_generation_id});
           };
           const original=await readScope();
-          let activeRead=false;
-          const current=async()=>{
-            if(!activeRead)deny();
-            const next=await readScope();
-            if(!activeRead||next.registrationUri!==original.registrationUri||
-              next.storageServiceId!==original.storageServiceId||
-              next.storageGenerationId!==original.storageGenerationId)deny();
-            return true;
-          };
-          const request=Object.freeze({dataset,ownerWebId,reservationId,operationId,...original,
-            assertCurrent:current,query:queryHostedNativeSaiEvidence(evidenceScope)});
+          const query=queryHostedNativeSaiEvidence(evidenceScope);
           const inspect=async()=>{
-            activeRead=true;
+            // A callback retained from the first read must never become
+            // valid again when a second read starts.
+            let activeRead=true;
+            const current=async()=>{
+              if(!activeRead)deny();
+              const next=await readScope();
+              if(!activeRead||next.registrationUri!==original.registrationUri||
+                next.storageServiceId!==original.storageServiceId||
+                next.storageGenerationId!==original.storageGenerationId)deny();
+              return true;
+            };
+            const request=Object.freeze({dataset,ownerWebId,reservationId,operationId,...original,
+              assertCurrent:current,query});
             try{
               await current();
               const rows=await readNativeSai(request);

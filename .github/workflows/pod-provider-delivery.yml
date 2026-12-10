@@ -22,7 +22,8 @@ on:
   # Pull requests build both images without publishing them, so a broken
   # Dockerfile shows up before merge. Nothing is deployed from a pull request.
   pull_request:
-    branches: [master, feat/paper-hosted-staging-release-mode]
+    # Nested remediation PRs need the same read-only candidate qualification.
+    branches: [master, feat/paper-hosted-staging-release-mode, fix/hosted-delivery-combined-remediation]
     paths:
       - 'pod-provider/backend/services/nodeinfo.mts'
       - 'pod-provider/backend/services/provider-capabilities.service.js'
@@ -31,6 +32,7 @@ on:
       - 'pod-provider/backend/yarn.lock'
       - 'pod-provider/backend/scripts/patch-semapps-*.js'
       - 'pod-provider/backend/scripts/lib/semapps-dist-patch.js'
+      - 'pod-provider/backend/candidates/**'
       - 'pod-provider/frontend/package.json'
       - 'pod-provider/frontend/yarn.lock'
       - 'scripts/deploy/**'
@@ -116,6 +118,11 @@ jobs:
           docker run --rm --network none --entrypoint node pod-backend-candidate:proof candidates/bcrypt6-compatibility-proof.cjs new-create /tmp/bcrypt-fixtures.json
           # Preserve the exercised scoped dependency and mail compatibility contracts.
           docker run --rm --network none --entrypoint node pod-backend-candidate:proof candidates/critical-utility-compatibility.cjs candidate
+          docker run --rm --network none --entrypoint node pod-backend-candidate:proof candidates/rdf-http-client-compatibility.cjs
+          docker run --rm --network none --entrypoint node pod-backend-candidate:proof candidates/legacy-link-tempfile-compatibility.cjs
+          docker run --rm --network none --entrypoint node pod-backend-candidate:proof candidates/legacy-rdf-crypto-compatibility.cjs
+          docker run --rm --network none --entrypoint node pod-backend-candidate:proof candidates/glob-brace-compatibility.cjs
+          docker run --rm --network none --entrypoint node pod-backend-candidate:proof candidates/legacy-rdfa-xml-compatibility.cjs
           docker run --rm --network none --entrypoint node pod-backend-candidate:proof candidates/mail-transport-compatibility.cjs 10.0.6
           docker run --rm --network none --entrypoint node pod-backend-candidate:proof -e 'const fs=require("node:fs");for(const p of ["node_modules/@mapbox/node-pre-gyp","node_modules/tar"])if(fs.existsSync(p))throw Error("obsolete bcrypt installation tooling: "+p)'
           docker image inspect --format '{{.Size}}' pod-backend-candidate:proof

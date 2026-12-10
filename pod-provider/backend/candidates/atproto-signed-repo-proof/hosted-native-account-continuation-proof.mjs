@@ -781,12 +781,19 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
     authorizationApp:binding(grant.appClientId),authorizationNeed:binding(approval.manifest.groups[0].uri),
     authorizationRight:binding(apods+authorizationRight.slice(6))
   })));
-  let badNative=false,badSecondRead=false,reads=0;
+  let badNative=false,badSecondRead=false,withdrawDuringRead=false,reads=0,lastReadAdmission;
   const nativeAttestor=await openHostedSaiAttestor({async readNativeSai(request){
     reads++;
     assert.equal(request.ownerWebId,pendingInput.webId);assert.equal(request.dataset,grant.username);
     assert.equal(request.reservationId,settlement.reservationId);assert.equal(request.operationId,issuedOperation);
     assert.match(request.query,/LIMIT 65/);
+    assert.equal(request.registrationUri,registration);
+    assert.equal(request.storageServiceId,nativePod.storageServiceId);
+    assert.equal(request.storageGenerationId,nativePod.storageGenerationId);
+    assert.equal(await request.assertCurrent(),true);
+    if(lastReadAdmission)await assert.rejects(lastReadAdmission(),'Prior read scope must never revive');
+    lastReadAdmission=request.assertCurrent;
+    if(withdrawDuringRead)await withdrawIssuer();
     const rows=nativeRows();return badNative||(badSecondRead&&reads%2===0)?rows.slice(1):rows;
   }});
   genesisConnections.push(nativeAttestor);
@@ -794,13 +801,42 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
     operationId:issuedOperation,approval,acceptedAccessNeeds:[],acceptedSpecialRights:mandatoryRights};
   const forged=require('../hosted-sai-manifest').normalizeHostedManifest({...approval.manifest,
     groups:approval.manifest.groups.map(g=>({...g,uri:g.uri+'/forged'}))});
-  const rawAttest='SELECT paper_account_reservation_proof.hosted_prepare_native_sai($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) AS ok';
+  const rawAttest='SELECT paper_account_reservation_proof.hosted_prepare_native_sai($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) AS ok';
   const rawArgs=[provider,app,grant.appClientId,settlement.reservationId,issuedOperation,pendingInput.webId,registration,grantUri,
-    JSON.stringify(approval.manifest),crypto.randomBytes(32)];
-  assert.equal((await consentAttestor.query(rawAttest,[...rawArgs.slice(0,8),JSON.stringify(forged.manifest),rawArgs[9]])).rows[0].ok,false);
+    JSON.stringify(approval.manifest),crypto.randomBytes(32),nativePod.storageServiceId,nativePod.storageGenerationId];
+  assert.equal((await consentAttestor.query(rawAttest,[...rawArgs.slice(0,8),JSON.stringify(forged.manifest),...rawArgs.slice(9)])).rows[0].ok,false);
   assert.equal((await consentAttestor.query(rawAttest,[...rawArgs.slice(0,5),pendingInput.webId+'-other',...rawArgs.slice(6)])).rows[0].ok,false);
+  const scopeSql='SELECT * FROM paper_account_reservation_proof.hosted_read_native_sai_scope($1,$2,$3,$4,$5,$6,$7)';
+  const scopeArgs=[provider,app,grant.appClientId,settlement.reservationId,issuedOperation,pendingInput.webId,JSON.stringify(approval.manifest)];
+  const admittedScope=await consentAttestor.query(scopeSql,scopeArgs);
+  assert.equal(admittedScope.rowCount,1);
+  assert.deepEqual(admittedScope.rows[0],{registration_uri:registration,storage_service_id:nativePod.storageServiceId,
+    storage_generation_id:nativePod.storageGenerationId});
+  assert.equal((await root.query(scopeSql,scopeArgs)).rowCount,0,'Admin session cannot invoke attestor scope');
+  assert.equal((await consentAttestor.query(scopeSql,[...scopeArgs.slice(0,6),JSON.stringify(forged.manifest)])).rowCount,0);
+  const rawCommit='SELECT paper_account_reservation_proof.hosted_commit_native_sai($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) AS ok';
+  for(const statement of [rawAttest,rawCommit]){
+    for(const index of [10,11]){
+      const wrong=[...rawArgs];wrong[index]=crypto.randomUUID();
+      assert.equal((await consentAttestor.query(statement,wrong)).rows[0].ok,false);
+    }
+  }
+  assert.equal((await consentAttestor.query(rawAttest,rawArgs)).rows[0].ok,true);
+  assert.equal((await root.query('SELECT state FROM paper_atproto_authority.consents WHERE owner_webid=$1',[pendingInput.webId])).rows[0].state,'pending');
+  const preReadCount=reads;
+  await assert.rejects(nativeAttestor.attest({...evidenceInput,operationId:crypto.randomUUID()}));
+  await assert.rejects(nativeAttestor.attest({...evidenceInput,reservationId:crypto.randomUUID()}));
+  await assert.rejects(nativeAttestor.attest({...evidenceInput,approval:forged}));
+  const otherName='claimtest-'+crypto.randomBytes(6).toString('hex');
+  await assert.rejects(nativeAttestor.attest({...evidenceInput,dataset:otherName,ownerWebId:origin+'/'+otherName}));
   await withdrawAttestor();try{await assert.rejects(nativeAttestor.attest(evidenceInput));}finally{await attestorScope();}
   await withdrawIssuer();try{await assert.rejects(nativeAttestor.attest(evidenceInput));}finally{await issuerScope();}
+  assert.equal(reads,preReadCount,'Invalid owner, manifest, reservation, or withdrawn scope must not reach storage');
+  withdrawDuringRead=true;
+  try{await assert.rejects(nativeAttestor.attest(evidenceInput));assert.equal(reads,preReadCount+1);}
+  finally{withdrawDuringRead=false;await issuerScope();}
+  await assert.rejects(lastReadAdmission(),'Read admission must expire when its read exits');
+  assert.equal((await root.query('SELECT state FROM paper_atproto_authority.consents WHERE owner_webid=$1',[pendingInput.webId])).rows[0].state,'pending');
   badNative=true;try{await assert.rejects(nativeAttestor.attest(evidenceInput));}finally{badNative=false;}
   assert.equal((await root.query('SELECT state FROM paper_atproto_authority.consents WHERE owner_webid=$1',[pendingInput.webId])).rows[0].state,'pending');
   // A valid first read followed by incomplete evidence must NOT activate.
@@ -815,7 +851,7 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   assert.equal(attested.status,'evidence_only');assert.equal(attested.productionReady,false);
   assert.equal(attested.registrationUri,registration);assert.equal(attested.grantUri,grantUri);
   assert.equal(reads-beforeReads,2);
-  console.log('HOSTED_EXACT_SAI_ATTESTATION realPg18=true pinnedTls=true scopedRole=true legacyAttestationDenied=true exactManifestBytes=true wrongOwnerDenied=true scopeWithdrawalDenied=true doubleReadback=true nativeReadbackFixture=true productionReleased=false');
+  console.log('HOSTED_EXACT_SAI_ATTESTATION realPg18=true pinnedTls=true scopedRole=true legacyAttestationDenied=true exactManifestBytes=true wrongOwnerDenied=true scopeWithdrawalDenied=true preReadCanonicalAdmission=true originalStorageGenerationBound=true withdrawnDuringReadDenied=true expiredReadAdmissionDenied=true doubleReadback=true nativeReadbackFixture=true productionReleased=false');
   await withdrawAttestor();try{assert.equal((await genesis.projector.query(claimSql,claimArgs)).rowCount,0);}finally{await attestorScope();}
   await withdrawIssuer();try{assert.equal((await genesis.projector.query(claimSql,claimArgs)).rowCount,0);}finally{await issuerScope();}
   const source=(await genesis.projector.query(readSql,argsGenesis)).rows[0];

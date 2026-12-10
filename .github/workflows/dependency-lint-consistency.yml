@@ -32,6 +32,16 @@ jobs:
           npm ci --prefix tests --ignore-scripts --no-audit --no-fund
           npm ci --prefix tests/browser-enrollment --ignore-scripts --no-audit --no-fund
           npm ci --prefix pod-provider/backend/candidates/atproto-signed-repo-proof --ignore-scripts --no-audit --no-fund
+      - name: Exercise patched RDF HTTP client dependency
+        run: node pod-provider/backend/candidates/rdf-http-client-compatibility.cjs
+      - name: Exercise legacy-rdf-crypto-compatibility
+        run: node pod-provider/backend/candidates/legacy-rdf-crypto-compatibility.cjs
+      - name: Exercise glob-brace-compatibility
+        run: node pod-provider/backend/candidates/glob-brace-compatibility.cjs
+      - name: Exercise legacy-rdfa-xml-compatibility
+        run: node pod-provider/backend/candidates/legacy-rdfa-xml-compatibility.cjs
+      - name: Exercise scoped legacy Link parser and editor tempfile compatibility
+        run: node pod-provider/backend/candidates/legacy-link-tempfile-compatibility.cjs
       - name: Install Yarn workspaces and documentation
         run: |
           npx --yes yarn@1.22.22 --cwd app-framework install --frozen-lockfile --ignore-scripts --non-interactive

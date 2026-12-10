@@ -165,9 +165,13 @@ interface RegistrationReadContext {
   meta?: { webId?: unknown; impersonatedUser?: unknown; dataset?: unknown };
   call: (name:string, params:Record<string,unknown>, options:{timeout:number;retries:number})=>Promise<unknown>;
 }
-export async function readNativeAppRegistration(ctx: RegistrationReadContext, enabled: boolean) {
-  if (enabled !== true || !ctx.meta || ctx.meta.impersonatedUser) deny();
-  const params=exact(ctx.params,['agent']), owner=iri(ctx.meta.webId), agent=iri(params.agent);
+/** All native registration lifecycle operations require a direct owner.
+ * Legacy local development may use HTTP WebIDs; the opt-in v2.3 discovery
+ * route continues to require canonical HTTPS. Never trust a caller dataset.
+ */
+export async function resolveNativeRegistrationOwner(ctx: RegistrationReadContext): Promise<string> {
+  if (!ctx.meta || ctx.meta.impersonatedUser || !hasNativeAppLookupIdentity(ctx.meta.webId,ctx.meta.webId)) deny();
+  const owner=ctx.meta.webId as string;
   const opts={timeout:5000,retries:0};
   const account=await ctx.call('auth.account.findByWebId',{webId:owner},opts) as JsonRecord | null;
   if (!account || account.webId!==owner || typeof account.username!=='string' ||
@@ -175,6 +179,13 @@ export async function readNativeAppRegistration(ctx: RegistrationReadContext, en
       account.disabled===true || account.deleted===true || account.deletedAt!=null ||
       account.suspendedAt!=null || ['suspended','deleted'].includes(account.status as string)) deny();
   ctx.meta.dataset=account.username;
+  return owner;
+}
+export async function readNativeAppRegistration(ctx: RegistrationReadContext, enabled: boolean) {
+  if (enabled !== true || !ctx.meta || ctx.meta.impersonatedUser) deny();
+  const params=exact(ctx.params,['agent']), owner=iri(ctx.meta.webId), agent=iri(params.agent);
+  if (await resolveNativeRegistrationOwner(ctx)!==owner) deny();
+  const opts={timeout:5000,retries:0};
   return exactNativeAppRegistration(await ctx.call('app-registrations.getForAgent',
     {agentUri:agent,podOwner:owner},opts),owner,agent) || null;
 }

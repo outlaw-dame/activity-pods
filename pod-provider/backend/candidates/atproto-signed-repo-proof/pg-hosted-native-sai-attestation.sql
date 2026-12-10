@@ -70,14 +70,59 @@ BEGIN
 END $fn$;
 REVOKE ALL ON FUNCTION paper_account_reservation_proof.hosted_exact_sai_scope(text,text,text,uuid,uuid,text,text,text,text) FROM PUBLIC;
 
+-- Admit the exact owner, recorded registration and original storage generation
+-- BEFORE opening a native read. No raw credential, pool or graph is returned.
+-- This is read admission, not a storage lease or proof of physical provenance.
+CREATE FUNCTION paper_account_reservation_proof.hosted_read_native_sai_scope(
+  p_provider text,p_app text,p_app_uri text,p_reservation uuid,p_operation uuid,
+  p_owner text,p_manifest text
+) RETURNS TABLE(registration_uri text,storage_service_id uuid,storage_generation_id uuid)
+LANGUAGE plpgsql VOLATILE STRICT SECURITY DEFINER
+SET search_path=pg_catalog,pg_temp SET lock_timeout='2s' AS $fn$
+DECLARE b record;
+BEGIN
+  IF session_user::text<>'paper_atproto_consent_attestor_login' THEN RETURN; END IF;
+  SELECT * INTO b FROM paper_atproto_authority.bound_signup_owner_scope(p_reservation,p_operation,'attest');
+  IF NOT FOUND OR b.registration_uri IS NULL OR b.owner_webid IS DISTINCT FROM p_owner
+    OR b.app_uri IS DISTINCT FROM p_app_uri THEN RETURN; END IF;
+  IF NOT paper_account_reservation_proof.hosted_exact_sai_scope(
+    p_provider,p_app,p_app_uri,p_reservation,p_operation,p_owner,b.registration_uri,p_manifest,'attest')
+  THEN RETURN; END IF;
+  RETURN QUERY SELECT b.registration_uri,c.creation_storage_service_id,c.creation_storage_generation_id
+    FROM paper_account_reservation_proof.reservations r
+    JOIN paper_dataset_admin_proof.claims c ON c.reservation_id=r.reservation_id
+    JOIN paper_private_auth.accounts n ON n.id=r.native_account_id
+    JOIN paper_atproto_authority.consents a ON a.owner_webid=r.expected_webid AND a.app_uri=p_app_uri
+    WHERE r.reservation_id=p_reservation AND r.provider_id=p_provider AND r.app_client_id=p_app
+      AND r.v4_operation_id=p_operation AND r.v4_app_client_id=p_app_uri AND r.expected_webid=p_owner
+      AND r.state='side_effects_started' AND r.native_webid_attached_at IS NOT NULL
+      AND c.dataset=r.username AND c.owner_webid=p_owner AND c.state='created'
+      AND c.creation_receipt_sha256 IS NOT NULL AND c.creation_qualification_sha256 IS NOT NULL
+      AND c.creation_storage_service_id IS NOT NULL AND c.creation_storage_generation_id IS NOT NULL
+      AND c.creation_storage_service_id<>c.creation_storage_generation_id
+      AND n.data->>'signupReservationId'=r.reservation_id::text AND n.data->>'webId'=p_owner
+      AND n.data->>'username'=r.username AND coalesce(n.data->'disabled','false'::jsonb)='false'::jsonb
+      AND NOT(n.data ? 'deletedAt') AND NOT(n.data ? 'resetPasswordToken')
+      AND a.activation_operation=p_operation AND a.activation_request_sha256=b.request_sha256
+      AND a.revision=1 AND (a.state='pending' OR
+        (a.state='active' AND a.activation_native_readback_at IS NOT NULL))
+    FOR SHARE OF r,c,n,a;
+END $fn$;
+REVOKE ALL ON FUNCTION paper_account_reservation_proof.hosted_read_native_sai_scope(text,text,text,uuid,uuid,text,text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION paper_account_reservation_proof.hosted_read_native_sai_scope(text,text,text,uuid,uuid,text,text) TO paper_atproto_consent_attestor;
+
 CREATE FUNCTION paper_account_reservation_proof.hosted_prepare_native_sai(
   p_provider text,p_app text,p_app_uri text,p_reservation uuid,p_operation uuid,
-  p_owner text,p_registration text,p_grant text,p_manifest text,p_native_sha256 bytea
+  p_owner text,p_registration text,p_grant text,p_manifest text,p_native_sha256 bytea,
+  p_storage_service uuid,p_storage_generation uuid
 ) RETURNS boolean LANGUAGE plpgsql VOLATILE STRICT SECURITY DEFINER
 SET search_path=pg_catalog,pg_temp SET lock_timeout='2s' AS $fn$
 BEGIN
   IF octet_length(p_native_sha256)<>32 OR p_native_sha256=decode(repeat('00',32),'hex') OR NOT
-    paper_account_reservation_proof.hosted_exact_sai_scope(p_provider,p_app,p_app_uri,p_reservation,p_operation,p_owner,p_registration,p_manifest,'attest')
+    EXISTS (SELECT 1 FROM paper_account_reservation_proof.hosted_read_native_sai_scope(
+      p_provider,p_app,p_app_uri,p_reservation,p_operation,p_owner,p_manifest) scope
+    WHERE scope.registration_uri=p_registration AND scope.storage_service_id=p_storage_service
+      AND scope.storage_generation_id=p_storage_generation)
   THEN RETURN false; END IF;
   -- Preflight only: a failed/changed second native read must never leave
   -- active consent. Keep the original pending grant and journal untouched.
@@ -93,13 +138,20 @@ BEGIN
 END $fn$;
 CREATE FUNCTION paper_account_reservation_proof.hosted_commit_native_sai(
   p_provider text,p_app text,p_app_uri text,p_reservation uuid,p_operation uuid,
-  p_owner text,p_registration text,p_grant text,p_manifest text,p_native_sha256 bytea
+  p_owner text,p_registration text,p_grant text,p_manifest text,p_native_sha256 bytea,
+  p_storage_service uuid,p_storage_generation uuid
 ) RETURNS boolean LANGUAGE plpgsql VOLATILE STRICT SECURITY DEFINER
 SET search_path=pg_catalog,pg_temp SET lock_timeout='2s' AS $fn$
 BEGIN
   IF octet_length(p_native_sha256)<>32 OR p_native_sha256=decode(repeat('00',32),'hex') OR NOT
-    paper_account_reservation_proof.hosted_exact_sai_scope(p_provider,p_app,p_app_uri,p_reservation,p_operation,p_owner,p_registration,p_manifest,'attest')
+    EXISTS (SELECT 1 FROM paper_account_reservation_proof.hosted_read_native_sai_scope(
+      p_provider,p_app,p_app_uri,p_reservation,p_operation,p_owner,p_manifest) scope
+    WHERE scope.registration_uri=p_registration AND scope.storage_service_id=p_storage_service
+      AND scope.storage_generation_id=p_storage_generation)
   THEN RETURN false; END IF;
+  -- The full native scope (including storage generation, account state and
+  -- operator admission) has just been locked and rechecked in this transaction.
+  -- This does not fence mutations in the separate native RDF store.
   -- Only the final CAS may activate. Confirmation runs in the same
   -- transaction; raising on a failed confirm rolls back activation.
   IF NOT paper_atproto_authority.attest_bound_owner_consent(p_reservation,p_operation,p_registration,p_grant,p_native_sha256)
@@ -108,8 +160,8 @@ BEGIN
   THEN RAISE EXCEPTION 'Hosted consent confirmation failed' USING ERRCODE='40001'; END IF;
   RETURN true;
 END $fn$;
-REVOKE ALL ON FUNCTION paper_account_reservation_proof.hosted_prepare_native_sai(text,text,text,uuid,uuid,text,text,text,text,bytea),
-  paper_account_reservation_proof.hosted_commit_native_sai(text,text,text,uuid,uuid,text,text,text,text,bytea) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION paper_account_reservation_proof.hosted_prepare_native_sai(text,text,text,uuid,uuid,text,text,text,text,bytea),
-  paper_account_reservation_proof.hosted_commit_native_sai(text,text,text,uuid,uuid,text,text,text,text,bytea) TO paper_atproto_consent_attestor;
+REVOKE ALL ON FUNCTION paper_account_reservation_proof.hosted_prepare_native_sai(text,text,text,uuid,uuid,text,text,text,text,bytea,uuid,uuid),
+  paper_account_reservation_proof.hosted_commit_native_sai(text,text,text,uuid,uuid,text,text,text,text,bytea,uuid,uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION paper_account_reservation_proof.hosted_prepare_native_sai(text,text,text,uuid,uuid,text,text,text,text,bytea,uuid,uuid),
+  paper_account_reservation_proof.hosted_commit_native_sai(text,text,text,uuid,uuid,text,text,text,text,bytea,uuid,uuid) TO paper_atproto_consent_attestor;
 COMMIT;

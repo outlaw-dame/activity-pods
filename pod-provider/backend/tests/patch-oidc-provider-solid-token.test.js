@@ -12,17 +12,15 @@ const patch = require('../scripts/patch-oidc-provider-solid-token');
 const backend = path.resolve(__dirname, '..');
 const installed = path.join(backend, 'node_modules', 'oidc-provider');
 const issueScript = path.join(__dirname, 'support', 'oidc-provider-solid-token-issue.mjs');
-const anchors = [
-  [patch.ID_TOKEN_PATH, patch.ID_TOKEN_BEFORE, patch.ID_TOKEN_AFTER],
-  [patch.AUTHORIZATION_CODE_PATH, patch.AUTHORIZATION_CODE_BEFORE, patch.AUTHORIZATION_CODE_AFTER],
-  [patch.REFRESH_TOKEN_PATH, patch.REFRESH_TOKEN_BEFORE, patch.REFRESH_TOKEN_AFTER]
-];
+const files = [patch.ID_TOKEN_PATH, patch.AUTHORIZATION_CODE_PATH, patch.REFRESH_TOKEN_PATH];
+const [legacyMarker] = patch.LEGACY_MARKERS;
 const workspaces = [];
 
 jest.setTimeout(60000);
 
 // A private copy of the installed oidc-provider with the three patched files put back to upstream 8.5.1, so
-// the test never writes to the shared node_modules and gives the same result whether postinstall ran or not.
+// the test never writes to the shared node_modules and gives the same result whether postinstall ran or not
+// (or ran an earlier version of the patch).
 // Its node_modules link lets the copy resolve its dependencies (jose, koa, ...) from the backend's.
 function pristineCopy() {
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'oidc-provider-solid-token-'));
@@ -30,26 +28,28 @@ function pristineCopy() {
   fs.symlinkSync(path.join(backend, 'node_modules'), path.join(workspace, 'node_modules'), 'dir');
   const root = path.join(workspace, 'pkg', 'oidc-provider');
   fs.cpSync(installed, root, { recursive: true });
-  for (const [relative, before, after] of anchors) {
+  for (const relative of files) {
     const file = path.join(root, relative);
-    const source = fs.readFileSync(file, 'utf8');
-    if (source.includes(patch.MARKER)) fs.writeFileSync(file, source.replace(after, () => before));
+    fs.writeFileSync(file, patch.unpatchSource(relative, fs.readFileSync(file, 'utf8')));
     const restored = fs.readFileSync(file, 'utf8');
-    expect(restored).not.toContain(patch.MARKER);
-    expect(restored.split(before)).toHaveLength(2);
+    for (const marker of [patch.MARKER, ...patch.LEGACY_MARKERS]) expect(restored).not.toContain(marker);
+    for (const { before } of patch.EDITS[relative]) expect(restored.split(before)).toHaveLength(2);
   }
   return root;
 }
 
 function read(root) {
-  return Object.fromEntries(anchors.map(([relative]) => [relative, fs.readFileSync(path.join(root, relative), 'utf8')]));
+  return Object.fromEntries(files.map(relative => [relative, fs.readFileSync(path.join(root, relative), 'utf8')]));
 }
 
+// scenario: "dpop", "nodpop" or a plan ({ client, steps }) for the issue script; a step's own `enforce`
+// overrides the option for that request.
 function issue(root, scenario, { enforce = false } = {}) {
   const env = { ...process.env };
   delete env[patch.ENFORCE_ENV];
   if (enforce) env[patch.ENFORCE_ENV] = 'true';
-  const result = spawnSync(process.execPath, [issueScript, root, scenario], {
+  const arg = typeof scenario === 'string' ? scenario : JSON.stringify(scenario);
+  const result = spawnSync(process.execPath, [issueScript, root, arg], {
     cwd: backend, env, encoding: 'utf8', timeout: 45000
   });
   if (result.status !== 0) throw new Error(`token issuance failed:\n${result.stderr}`);
@@ -152,15 +152,147 @@ describe('oidc-provider DPoP-bound Solid-OIDC ID token patch', () => {
       expect(run.authorizationCode.body.id_token).toBeUndefined();
     });
 
+    test('with enforcement on, a refused code exchange does not burn the code: a retry with DPoP succeeds', async () => {
+      const run = issue(root, {
+        steps: [
+          { grant: 'code', dpop: false, enforce: true },
+          { grant: 'code', dpop: true, enforce: true },
+          { grant: 'refresh', dpop: true, enforce: true }
+        ]
+      });
+      const [refused, retried, refreshed] = run.steps;
+      expect(refused.status).toBe(400);
+      expect(refused.body.error).toBe('invalid_grant');
+      for (const response of [retried, refreshed]) {
+        expect(response.status).toBe(200);
+        expect(claims(response.body.id_token).cnf).toEqual({ jkt: run.dpopThumbprint });
+        await expect(verifyAtResource(run, response.body.id_token)).resolves.toMatchObject({ webId: run.webId });
+      }
+    });
+
+    test('with enforcement on, a replayed (consumed) code still revokes the grant', () => {
+      const run = issue(root, {
+        steps: [
+          { grant: 'code', dpop: true, enforce: true },
+          { grant: 'code', dpop: false, enforce: true },
+          { grant: 'refresh', dpop: true, enforce: true }
+        ]
+      });
+      const [issued, replayed, refreshed] = run.steps;
+      expect(issued.status).toBe(200);
+      expect(replayed.status).toBe(400);
+      expect(replayed.body.error).toBe('invalid_grant');
+      expect(refreshed.status).toBe(400);
+      expect(refreshed.body.error).toBe('invalid_grant');
+    });
+
+    test('with enforcement on, a refused refresh does not burn the refresh token or revoke the grant', () => {
+      // A public client's refresh token from a code exchange without DPoP (enforcement off at the time) is
+      // unbound, so oidc-provider rotates it on every use.
+      const run = issue(root, {
+        steps: [
+          { grant: 'code', dpop: false, enforce: false },
+          { grant: 'refresh', dpop: false, enforce: true },
+          { grant: 'refresh', dpop: false, enforce: false }
+        ]
+      });
+      const [issued, refused, retried] = run.steps;
+      expect(issued.status).toBe(200);
+      expect(refused.status).toBe(400);
+      expect(refused.body.error).toBe('invalid_grant');
+      expect(retried.status).toBe(200);
+      expect(retried.body.id_token).toEqual(expect.any(String));
+    });
+
+    test('with enforcement on, a public client cannot bind a webid ID token to a new key with an unbound refresh token', () => {
+      const run = issue(root, {
+        steps: [
+          { grant: 'code', dpop: false, enforce: false },
+          { grant: 'refresh', dpop: true, enforce: true },
+          { grant: 'refresh', dpop: false, enforce: false }
+        ]
+      });
+      const [issued, refused, retried] = run.steps;
+      expect(issued.status).toBe(200);
+      expect(refused.status).toBe(400);
+      expect(refused.body.error).toBe('invalid_grant');
+      expect(refused.body.id_token).toBeUndefined();
+      // Refused before rotation: the refresh token still works where enforcement allows unbound ID tokens.
+      expect(retried.status).toBe(200);
+      expect(claims(retried.body.id_token).cnf).toBeUndefined();
+    });
+
+    test('with enforcement on, a public client refreshes a DPoP-bound refresh token into a bound ID token', async () => {
+      const run = issue(root, 'dpop', { enforce: true });
+      for (const response of [run.authorizationCode, run.refresh]) {
+        expect(response.status).toBe(200);
+        expect(claims(response.body.id_token).cnf).toEqual({ jkt: run.dpopThumbprint });
+        await expect(verifyAtResource(run, response.body.id_token)).resolves.toMatchObject({ webId: run.webId });
+      }
+    });
+
+    test('with enforcement on, a confidential client refreshes with DPoP (its refresh tokens never carry jkt)', async () => {
+      const run = issue(root, {
+        client: 'confidential',
+        steps: [
+          { grant: 'code', dpop: true, enforce: true },
+          { grant: 'refresh', dpop: false, enforce: true },
+          { grant: 'refresh', dpop: true, enforce: true }
+        ]
+      });
+      const [issued, refused, refreshed] = run.steps;
+      expect(issued.status).toBe(200);
+      expect(refused.status).toBe(400);
+      expect(refused.body.error).toBe('invalid_grant');
+      expect(refreshed.status).toBe(200);
+      expect(claims(refreshed.body.id_token).cnf).toEqual({ jkt: run.dpopThumbprint });
+      await expect(verifyAtResource(run, refreshed.body.id_token)).resolves.toMatchObject({ webId: run.webId });
+    });
+
     test('is idempotent: a second run verifies and leaves every file byte-identical', () => {
       const before = read(root);
       const results = patch.applyPatch({ root });
       expect(results.map(r => r.changed)).toEqual([false, false, false]);
       expect(read(root)).toEqual(before);
-      for (const [relative, , after] of anchors) {
-        expect(before[relative].split(after)).toHaveLength(2);
-        expect(before[relative].split(patch.MARKER)).toHaveLength(2);
+      for (const relative of files) {
+        for (const { after } of patch.EDITS[relative]) expect(before[relative].split(after)).toHaveLength(2);
+        expect(before[relative].split(patch.MARKER)).toHaveLength(patch.EDITS[relative].length + 1);
       }
+    });
+  });
+
+  describe('a node_modules patched by an earlier version', () => {
+    function legacyPatched() {
+      const root = pristineCopy();
+      for (const relative of files) {
+        const file = path.join(root, relative);
+        let source = fs.readFileSync(file, 'utf8');
+        for (const { before, after } of patch.LEGACY_EDITS[legacyMarker][relative]) {
+          source = source.replace(before, () => after);
+        }
+        expect(source).toContain(legacyMarker);
+        fs.writeFileSync(file, source);
+      }
+      return root;
+    }
+
+    test('is upgraded to exactly the current patch on the next postinstall, then verified', () => {
+      const expected = pristineCopy();
+      patch.applyPatch({ root: expected });
+      const root = legacyPatched();
+      expect(patch.applyPatch({ root }).map(r => r.changed)).toEqual([true, true, true]);
+      expect(read(root)).toEqual(read(expected));
+      for (const source of Object.values(read(root))) expect(source).not.toContain(legacyMarker);
+      expect(patch.applyPatch({ root }).map(r => r.changed)).toEqual([false, false, false]);
+    });
+
+    test('refuses a drifted earlier patch without writing anything', () => {
+      const root = legacyPatched();
+      const file = path.join(root, patch.REFRESH_TOKEN_PATH);
+      fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace('token.set(\'cnf\'', 'token.set(\'cnf2\''));
+      const before = read(root);
+      expect(() => patch.applyPatch({ root })).toThrow(/refresh_token ID token binding patch drifted/);
+      expect(read(root)).toEqual(before);
     });
   });
 

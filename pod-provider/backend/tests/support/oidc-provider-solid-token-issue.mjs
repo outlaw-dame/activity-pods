@@ -2,12 +2,18 @@
 // tests/patch-oidc-provider-solid-token.test.js. Run as a separate Node process because oidc-provider is
 // ES-module-only and Jest cannot import it without --experimental-vm-modules.
 //
-//   node oidc-provider-solid-token-issue.mjs <oidc-provider package root> <dpop|nodpop>
+//   node oidc-provider-solid-token-issue.mjs <oidc-provider package root> <dpop|nodpop|plan JSON>
 //
-// The provider uses master's config/oidc.js with its built-in memory adapter and one static public client.
-// A grant and an authorization code are saved directly (the login interaction is not under test), then the
-// code is exchanged at /token, with a DPoP proof in the dpop scenario, and the refresh token is used once.
-// Prints one JSON line: the issuer, its public signing key, the DPoP key pair and both token responses.
+// The provider uses master's config/oidc.js with its built-in memory adapter and one static client (public,
+// or confidential with client_secret_post). A grant and an authorization code are saved directly (the login
+// interaction is not under test), then the steps run in order against /token:
+// - { grant: 'code', dpop } exchanges the (one) authorization code;
+// - { grant: 'refresh', dpop } uses the refresh token of the latest step that returned one.
+// A step's `enforce` (true/false) sets APODS_SOLID_OIDC_DPOP_ENFORCE_ENABLED for that request; omitted, the
+// variable stays as the parent set it. "dpop" and "nodpop" are the plans
+// [code, refresh] with and without DPoP proofs.
+// Prints one JSON line: the issuer, its public signing key, the DPoP key pair and every token response
+// (`steps`; `authorizationCode` and `refresh` are the first code and refresh responses).
 import crypto from 'node:crypto';
 import http from 'node:http';
 import path from 'node:path';
@@ -15,8 +21,13 @@ import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { generateKeyPair, exportJWK, SignJWT, calculateJwkThumbprint } from 'jose';
 
+const ENFORCE_ENV = 'APODS_SOLID_OIDC_DPOP_ENFORCE_ENABLED';
 const [root, scenario] = process.argv.slice(2);
-if (!root || !['dpop', 'nodpop'].includes(scenario)) throw new Error('usage: <oidc-provider root> <dpop|nodpop>');
+if (!root || !scenario) throw new Error('usage: <oidc-provider root> <dpop|nodpop|plan JSON>');
+const plan = ['dpop', 'nodpop'].includes(scenario)
+  ? { steps: [{ grant: 'code', dpop: scenario === 'dpop' }, { grant: 'refresh', dpop: scenario === 'dpop' }] }
+  : JSON.parse(scenario);
+const confidential = plan.client === 'confidential';
 
 const require = createRequire(import.meta.url);
 const backend = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -36,6 +47,7 @@ const issuer = `http://127.0.0.1:${server.address().port}`;
 const clientId = 'https://app.example/client.jsonld';
 const redirectUri = 'https://app.example/callback';
 const webId = 'https://pod.example/alice/profile/card#me';
+const clientSecret = crypto.randomBytes(32).toString('base64url');
 
 const config = baseConfig(
   { baseUrl: issuer, frontendUrl: 'https://pod.example', cookieSecret: crypto.randomBytes(32).toString('hex') },
@@ -43,7 +55,9 @@ const config = baseConfig(
 );
 config.clients = [{
   client_id: clientId,
-  token_endpoint_auth_method: 'none',
+  ...(confidential
+    ? { token_endpoint_auth_method: 'client_secret_post', client_secret: clientSecret }
+    : { token_endpoint_auth_method: 'none' }),
   redirect_uris: [redirectUri],
   grant_types: ['authorization_code', 'refresh_token'],
   response_types: ['code']
@@ -58,11 +72,14 @@ async function proof() {
     .sign(dpopPair.privateKey);
 }
 
-async function token(params) {
+async function token(params, { dpop, enforce }) {
+  if (enforce === true) process.env[ENFORCE_ENV] = 'true';
+  else if (enforce === false) delete process.env[ENFORCE_ENV];
   const headers = { 'content-type': 'application/x-www-form-urlencoded' };
-  if (scenario === 'dpop') headers.dpop = await proof();
+  if (dpop) headers.dpop = await proof();
+  const credentials = confidential ? { client_secret: clientSecret } : {};
   const response = await fetch(`${issuer}/token`, {
-    method: 'POST', headers, body: new URLSearchParams({ client_id: clientId, ...params })
+    method: 'POST', headers, body: new URLSearchParams({ client_id: clientId, ...credentials, ...params })
   });
   return { status: response.status, body: await response.json() };
 }
@@ -85,12 +102,25 @@ try {
     codeChallengeMethod: 'S256'
   }).save();
 
-  const authorizationCode = await token({
-    grant_type: 'authorization_code', code, redirect_uri: redirectUri, code_verifier: verifier
-  });
-  const refresh = authorizationCode.body.refresh_token
-    ? await token({ grant_type: 'refresh_token', refresh_token: authorizationCode.body.refresh_token })
-    : null;
+  const steps = [];
+  let refreshToken;
+  for (const step of plan.steps) {
+    let response = null;
+    if (step.grant === 'code') {
+      response = await token(
+        { grant_type: 'authorization_code', code, redirect_uri: redirectUri, code_verifier: verifier }, step
+      );
+    } else if (step.grant === 'refresh') {
+      if (refreshToken) response = await token({ grant_type: 'refresh_token', refresh_token: refreshToken }, step);
+    } else {
+      throw new Error(`unknown step ${JSON.stringify(step)}`);
+    }
+    if (response?.body.refresh_token) refreshToken = response.body.refresh_token;
+    steps.push(response);
+  }
+  const first = grantType => steps[plan.steps.findIndex(step => step.grant === grantType)] ?? null;
+  const authorizationCode = first('code');
+  const refresh = first('refresh');
 
   process.stdout.write(JSON.stringify({
     issuer,
@@ -101,7 +131,8 @@ try {
     dpopPrivateJwk,
     dpopThumbprint: await calculateJwkThumbprint(dpopPublicJwk),
     authorizationCode,
-    refresh
+    refresh,
+    steps
   }) + '\n');
 } finally {
   server.close();

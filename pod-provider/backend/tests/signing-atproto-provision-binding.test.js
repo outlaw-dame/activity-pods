@@ -38,6 +38,18 @@ function provision(ctx) {
 }
 
 describe('signing.provisionAtprotoIdentity account binding', () => {
+  test('is refused in production, where real accounts go through PLC provisioning', async () => {
+    const before = process.env.NODE_ENV;
+    process.env.NODE_ENV = 'production';
+    try {
+      const ctx = makeCtx({ canonicalAccountId: ACCOUNT });
+      await expect(provision(ctx)).rejects.toMatchObject({ code: 403, type: 'MOCK_IDENTITY_DISABLED' });
+      expect(ctx.calls).toEqual([]);
+    } finally {
+      process.env.NODE_ENV = before;
+    }
+  });
+
   test('refuses a webId that is not the canonical account', async () => {
     const ctx = makeCtx({ canonicalAccountId: ACCOUNT, webId: 'http://localhost:3000/mallory' });
     await expect(provision(ctx)).rejects.toMatchObject({ code: 403, type: 'ACCOUNT_BINDING_MISMATCH' });

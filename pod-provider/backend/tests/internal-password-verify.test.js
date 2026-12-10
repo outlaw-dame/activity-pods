@@ -97,6 +97,44 @@ describe.each(endpoints)('%s', (_name, schema, action) => {
   });
 });
 
+describe.each(endpoints)('%s under parallel requests', (_name, schema, action) => {
+  test('parallel guesses cannot all pass the limit check before a failure is recorded', async () => {
+    const service = makeService(schema);
+    let passwordChecks = 0;
+    const attempt = async () => {
+      const ctx = {
+        params: { canonicalAccountId: ALICE, password: 'guess' },
+        meta: { $headers: { authorization: `Bearer ${TOKEN}` } },
+        async call(name) {
+          if (name === 'auth.account.findByWebId') return { username: 'alice', webId: ALICE };
+          if (name === 'auth.account.verify') {
+            passwordChecks += 1;
+            throw new Error('Invalid password');
+          }
+          throw new Error(`unexpected call ${name}`);
+        }
+      };
+      await action.handler.call(service, ctx);
+      return ctx.meta.$statusCode;
+    };
+    const statuses = await Promise.all(Array.from({ length: 20 }, attempt));
+    expect(passwordChecks).toBe(3);
+    expect(statuses.filter(status => status === 401)).toHaveLength(3);
+    expect(statuses.filter(status => status === 429)).toHaveLength(17);
+  });
+});
+
+describe('failure timing', () => {
+  test('a failure takes at least as long as a recent real password check', async () => {
+    const { PasswordVerifyLimiter } = require('../lib/internal-password-verify.mts');
+    const limiter = new PasswordVerifyLimiter({ minFailureLatencyMs: 0 });
+    limiter.observeCheckDuration(150);
+    const startedAt = Date.now();
+    await limiter.padFailureLatency(startedAt);
+    expect(Date.now() - startedAt).toBeGreaterThanOrEqual(145);
+  });
+});
+
 describe('failure tracking memory', () => {
   test('never tracks more accounts than its bound, and never drops a blocked account', () => {
     const { PasswordVerifyLimiter } = require('../lib/internal-password-verify.mts');

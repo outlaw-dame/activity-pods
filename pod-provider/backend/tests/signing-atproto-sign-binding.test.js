@@ -133,6 +133,19 @@ describe('signing.signAtprotoCommit signs only a commit for the bound DID', () =
     expect(verifies(commitKey.publicKeyPem, bytes, result.signatureBase64Url)).toBe(true);
   });
 
+  test('refuses the mock JSON commit in production', async () => {
+    const before = process.env.NODE_ENV;
+    process.env.NODE_ENV = 'production';
+    try {
+      const bytes = Buffer.from(
+        JSON.stringify({ did: DID, version: 3, data: 'bafyreimockrootcid1', rev: '2', prev: null })
+      );
+      await expect(signCommit(bytes, { rev: '2' })).rejects.toMatchObject({ code: 400 });
+    } finally {
+      process.env.NODE_ENV = before;
+    }
+  });
+
   test.each([
     ['arbitrary bytes', crypto.randomBytes(48)],
     ['an arbitrary JSON document', Buffer.from(JSON.stringify({ did: DID, rev: REV, dataRoot: 'bafy' }))],

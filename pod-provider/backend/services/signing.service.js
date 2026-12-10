@@ -21,6 +21,7 @@ const {
   decodeCanonicalBase64
 } = require('../lib/atproto-signing-policy.mts');
 const { PasswordVerifyLimiter, verifyInternalPassword } = require('../lib/internal-password-verify.mts');
+const { allowMockAtprotoIdentity } = require('../utils/atproto-plc-directory-policy.mts');
 
 // The signing API accepts only ACTIVITYPODS_TOKEN, the sidecar -> ActivityPods
 // credential. SIDECAR_TOKEN authenticates the opposite direction (ActivityPods
@@ -486,6 +487,16 @@ module.exports = {
 
       async handler(ctx) {
         this._auth(ctx);
+
+        // This endpoint writes a mock identity (did:plc:<slug>, <slug>.test or a caller-chosen DID and
+        // handle); real accounts are provisioned through atproto-provisioning and the PLC directory.
+        if (!allowMockAtprotoIdentity()) {
+          throw new MoleculerError(
+            'Mock ATProto identity provisioning is disabled (production, or real PLC submission enabled)',
+            403,
+            'MOCK_IDENTITY_DISABLED'
+          );
+        }
 
         const canonicalAccountId = ctx.params.canonicalAccountId;
         const webId = ctx.params.webId || canonicalAccountId;

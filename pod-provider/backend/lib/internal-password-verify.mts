@@ -12,6 +12,14 @@
  *   and when every entry is blocked, every account is refused until the first
  *   block ends (so flooding the map cannot lift a real account's block).
  *
+ * - An attempt counts as a failure from the moment it starts (and is cleared
+ *   on success), so parallel requests cannot all pass the limit check before
+ *   any failure is recorded.
+ * - Every failure is held to at least the time a real password check has
+ *   recently taken (a decaying maximum), not only the fixed minimum, so an
+ *   unknown account, which runs no hash compare, answers no faster than a
+ *   wrong password for a real one.
+ *
  * Ported from auth-password-internal of PR #107. Tuning:
  * ATPROTO_PASSWORD_VERIFY_MAX_FAILURES (10), ATPROTO_PASSWORD_VERIFY_WINDOW_MS
  * (5 minutes), ATPROTO_PASSWORD_VERIFY_MIN_FAILURE_LATENCY_MS (120).
@@ -62,6 +70,7 @@ export class PasswordVerifyLimiter {
   now: () => number;
   buckets: Map<string, FailureBucket>;
   overflowBlockedUntil: number;
+  recentCheckMs: number;
 
   constructor(options: PasswordVerifyLimiterOptions = {}, env: NodeJS.ProcessEnv = process.env) {
     this.maxFailures = options.maxFailures ?? positiveNumber(env.ATPROTO_PASSWORD_VERIFY_MAX_FAILURES, 10);
@@ -72,6 +81,12 @@ export class PasswordVerifyLimiter {
     this.now = options.now ?? (() => Date.now());
     this.buckets = new Map();
     this.overflowBlockedUntil = 0;
+    this.recentCheckMs = 0;
+  }
+
+  /** Remember how long a real password check took; slowly forgets old maxima. */
+  observeCheckDuration(durationMs: number): void {
+    this.recentCheckMs = Math.max(durationMs, this.recentCheckMs * 0.95);
   }
 
   static keyFor(canonicalAccountId: string): string {
@@ -128,8 +143,9 @@ export class PasswordVerifyLimiter {
   }
 
   async padFailureLatency(startedAt: number): Promise<void> {
-    const remaining = this.minFailureLatencyMs + crypto.randomInt(0, 31) - (Date.now() - startedAt);
-    if (this.minFailureLatencyMs > 0 && remaining > 0) {
+    const floor = Math.max(this.minFailureLatencyMs, this.recentCheckMs);
+    const remaining = floor + crypto.randomInt(0, 31) - (Date.now() - startedAt);
+    if (floor > 0 && remaining > 0) {
       await new Promise(resolve => {
         setTimeout(resolve, remaining);
       });
@@ -157,6 +173,8 @@ export async function verifyInternalPassword(
     return { ok: false, reason: 'rate_limited' };
   }
 
+  // Count the attempt before any await; success clears it.
+  limiter.recordFailure(key);
   const startedAt = Date.now();
   const account = await ctx.call<{ webId?: string; username?: string } | null | undefined>('auth.account.findByWebId', {
     webId: canonicalAccountId
@@ -164,14 +182,15 @@ export async function verifyInternalPassword(
   if (account?.webId === canonicalAccountId && account.username) {
     try {
       await ctx.call('auth.account.verify', { username: account.username, password });
+      limiter.observeCheckDuration(Date.now() - startedAt);
       limiter.clear(key);
       return { ok: true, scope: 'full' };
     } catch {
       // A wrong password gets the same answer as an unknown account.
+      limiter.observeCheckDuration(Date.now() - startedAt);
     }
   }
 
-  limiter.recordFailure(key);
   await limiter.padFailureLatency(startedAt);
   ctx.meta.$statusCode = 401;
   return { ok: false, reason: 'invalid_credentials' };

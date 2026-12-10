@@ -17,6 +17,7 @@
  * signs (real DAG-CBOR v3 commits from the signed repository store).
  */
 import moleculer from 'moleculer';
+import { allowMockAtprotoIdentity } from '../utils/atproto-plc-directory-policy.mts';
 
 const { MoleculerError } = moleculer.Errors;
 
@@ -246,6 +247,8 @@ function decodeLegacyJsonCommit(bytes: Buffer): Record<string, unknown> {
 export function assertCommitForBinding({ bytes, did, rev }: { bytes: Buffer; did: string; rev: string }): void {
   let commit: Record<string, unknown>;
   if (bytes[0] === 0x7b /* '{' */) {
+    // The sidecar's mock JSON commit exists only for non-production test identities.
+    if (!allowMockAtprotoIdentity()) fail('JSON commits are only accepted for mock identities outside production');
     commit = decodeLegacyJsonCommit(bytes);
   } else {
     const decoded = decodeStrictDagCbor(bytes);

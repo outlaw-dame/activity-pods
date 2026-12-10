@@ -1,13 +1,31 @@
-const Redis = require('ioredis');
-const crypto = require('crypto');
-const { MoleculerError } = require('moleculer').Errors;
-const { randomToken, nowEpochSec, parseIntWithBounds } = require('../../utils/oauth-security.mts');
+import Redis from 'ioredis';
+import crypto from 'crypto';
+import { randomToken, nowEpochSec, parseIntWithBounds } from '../../utils/oauth-security.mts';
 
-function sha256(input) {
+/** The parameters of the actions. */
+interface ConsentChallengeParams {
+  requestUri: string;
+  fingerprint: string;
+  csrfToken: string;
+  expiresAt?: number;
+  challengeId: string;
+  expectedHash: string;
+}
+/** The parts of a Moleculer Context the actions use. */
+interface ConsentChallengeContext {
+  params: ConsentChallengeParams;
+}
+/** The parts of the service the actions and the lifecycle handlers use. */
+interface ConsentChallengeServiceThis {
+  settings: { redisUrl: string; keyPrefix: string; ttlSec: number };
+  redis: Redis;
+}
+
+function sha256(input: unknown) {
   return crypto.createHash('sha256').update(String(input), 'utf8').digest('hex');
 }
 
-module.exports = {
+export const OauthConsentChallengeService = {
   name: 'oauth-consent-challenge',
 
   settings: {
@@ -16,7 +34,7 @@ module.exports = {
     ttlSec: parseIntWithBounds(process.env.OAUTH_CONSENT_CHALLENGE_TTL_SECONDS, 300, 30, 900, 'OAUTH_CONSENT_CHALLENGE_TTL_SECONDS')
   },
 
-  created() {
+  created(this: ConsentChallengeServiceThis) {
     // Never queue or automatically replay a one-use Redis operation after
     // disconnect or an ambiguously acknowledged write.
     this.redis = new Redis(this.settings.redisUrl, {
@@ -26,14 +44,14 @@ module.exports = {
     });
   },
 
-  async started() {
+  async started(this: ConsentChallengeServiceThis) {
     await this.redis.connect();
     if (await this.redis.ping() !== 'PONG') {
       throw new Error('OAuth consent challenge Redis unavailable');
     }
   },
 
-  async stopped() {
+  async stopped(this: ConsentChallengeServiceThis) {
     if (!this.redis) return;
     if (this.redis.status !== 'ready') {
       this.redis.disconnect();
@@ -50,7 +68,7 @@ module.exports = {
         csrfToken: { type: 'string', min: 16 },
         expiresAt: { type: 'number', integer: true, positive: true, optional: true }
       },
-      async handler(ctx) {
+      async handler(this: ConsentChallengeServiceThis, ctx: ConsentChallengeContext) {
         const now = nowEpochSec();
         const challengeId = randomToken(24);
         const expiresAt = ctx.params.expiresAt || (now + this.settings.ttlSec);
@@ -76,7 +94,7 @@ module.exports = {
       params: {
         challengeId: { type: 'string', min: 8 }
       },
-      async handler(ctx) {
+      async handler(this: ConsentChallengeServiceThis, ctx: ConsentChallengeContext) {
         const key = `${this.settings.keyPrefix}:${ctx.params.challengeId}`;
         // Single-use challenge must have one winner across provider replicas.
         // Do not replay GETDEL when its acknowledgment is uncertain.
@@ -91,10 +109,13 @@ module.exports = {
         expectedHash: { type: 'string', min: 32 },
         csrfToken: { type: 'string', min: 16 }
       },
-      async handler(ctx) {
+      async handler(ctx: ConsentChallengeContext) {
         const actualHash = sha256(ctx.params.csrfToken);
         return crypto.timingSafeEqual(Buffer.from(actualHash, 'hex'), Buffer.from(ctx.params.expectedHash, 'hex'));
       }
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default OauthConsentChallengeService;

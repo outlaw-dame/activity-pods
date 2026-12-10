@@ -1,13 +1,140 @@
-const { MoleculerError } = require('moleculer').Errors;
-const { internalTokenMatches } = require('../../lib/internal-bearer-token.mts');
-const { resolveOauthSessionSecret } = require('../../lib/oauth-session-secret.mts');
-const { sanitizeErrorMessage, parseBoolean } = require('../../utils/oauth-security.mts');
-const CONFIG = require('../../config/config');
-const crypto = require('crypto');
+import { createRequire } from 'node:module';
+import moleculer from 'moleculer';
+import { internalTokenMatches } from '../../lib/internal-bearer-token.mts';
+import { resolveOauthSessionSecret } from '../../lib/oauth-session-secret.mts';
+import { sanitizeErrorMessage, parseBoolean } from '../../utils/oauth-security.mts';
+import crypto from 'crypto';
+
+/** The request details the route hooks copy into ctx.meta, and the response details the actions set there. */
+interface OauthApiMeta {
+  $headers?: Record<string, unknown>;
+  $query?: Record<string, unknown>;
+  $remoteIp?: unknown;
+  $statusCode?: number;
+  $location?: string;
+  $responseHeaders?: Record<string, string | string[]>;
+}
+/** The parts of a Moleculer Context the route hooks, the actions and the methods use. */
+interface OauthApiContext {
+  params: Record<string, unknown>;
+  meta: OauthApiMeta;
+  call: <T = unknown>(action: string, params?: object) => Promise<T>;
+}
+/** The parts of the HTTP request the route hooks read. */
+interface OauthApiRequest {
+  headers: Record<string, unknown>;
+  query?: Record<string, unknown>;
+  socket?: { remoteAddress?: string };
+  connection?: { remoteAddress?: string };
+}
+/** The parts of an account record the owner checks read. */
+interface OwnerAccount {
+  webId?: unknown;
+  hashedPassword?: unknown;
+  deletedAt?: unknown;
+}
+/** A verified browser session, as getSession returns it. */
+interface BrowserSession {
+  webId: string;
+  exp: number;
+  sessionId: string;
+  credentialSeal: string;
+}
+/** A consent challenge, as oauth-consent-challenge returns it. */
+interface ConsentChallenge {
+  challengeId: string;
+  requestUri: string;
+  fingerprint: string;
+  csrfHash: string;
+  expiresAt: number;
+}
+/** An owner consent grant, as oauth-consent.get returns it. */
+interface ConsentGrant {
+  grantId: string;
+  scope: string;
+  revoked: boolean;
+}
+/** A server-signed user token's payload, as auth.jwt.verifyServerSignedToken returns it. */
+interface ServerSignedTokenPayload {
+  webId?: unknown;
+  iat: number;
+}
+/** The properties normalizeError reads from an error that is not a MoleculerError. */
+interface ErrorLike {
+  code?: unknown;
+  type?: unknown;
+  message?: unknown;
+}
+/** What the authorize page shows besides the authorization context. */
+interface AuthorizePageState {
+  csrfCookieName: string;
+  hasSession: boolean;
+  webId: string;
+}
+/** The parts of the service the lifecycle handlers, the actions and the methods use. */
+interface OauthApiServiceThis {
+  settings: {
+    auth: { internalBearerToken: string };
+    issuer: string;
+    csrfCookieName: string;
+    sessionCookieName: string;
+    sessionTtlSec: number;
+    sessionSecret: string;
+    allowInternalAuthorizeFallback: boolean;
+  };
+  broker: { call: (action: string, params: object) => Promise<unknown> };
+  logger: { info: (message: string) => void; warn: (message: string) => void };
+  noStore: (ctx: OauthApiContext) => void;
+  oauthEndpoint: (pathname: unknown) => string;
+  body: (ctx: OauthApiContext) => Record<string, unknown>;
+  runSafely: <T>(fn: () => Promise<T>) => Promise<T>;
+  normalizeError: (error: ErrorLike | null | undefined) => Error;
+  requireInternalAuth: (ctx: OauthApiContext) => void;
+  ownerAccountUnsafe: (account: OwnerAccount | null | undefined, webId: unknown) => boolean;
+  credentialSealForAccount: (account: OwnerAccount | null | undefined) => string | null;
+  sessionCredentialMatches: (session: BrowserSession | null | undefined, account: OwnerAccount | null | undefined) => boolean;
+  isCurrentBrowserSessionAccount: (ctx: OauthApiContext, signedSession: BrowserSession) => Promise<boolean>;
+  isActiveBrowserSession: (ctx: OauthApiContext, signedSession: BrowserSession | null) => Promise<boolean>;
+  requireBrowserOwnerSession: (ctx: OauthApiContext) => Promise<BrowserSession>;
+  requireOwnerGrantClientId: (value: unknown) => string;
+  ownerGrantRevokeLabel: (session: BrowserSession, clientId: string, grantId: string) => string;
+  requireBrowserPostOrigin: (ctx: OauthApiContext, options?: { allowForm?: boolean; allowEmptyBody?: boolean }) => void;
+  requireUserWebId: (ctx: OauthApiContext) => Promise<string>;
+  tryUserBearerWebId: (ctx: OauthApiContext) => Promise<string | null>;
+  prefersHtml: (ctx: OauthApiContext) => boolean;
+  setHtmlResponse: (ctx: OauthApiContext) => void;
+  renderAuthorizePage: (context: Record<string, unknown>, state: AuthorizePageState) => string;
+  escapeHtml: (value: unknown) => string;
+  signSessionPayload: (payload: string) => string;
+  buildSessionToken: (webId: unknown, sessionId: unknown, credentialSeal: unknown) => string;
+  getSession: (ctx: OauthApiContext) => BrowserSession | null;
+  setSessionCookie: (ctx: OauthApiContext, token: string) => void;
+  clearSessionCookie: (ctx: OauthApiContext) => void;
+  appendSetCookie: (ctx: OauthApiContext, cookie: string) => void;
+  parseCanonicalAccountId: (value: unknown) => string;
+  authorizeDecision: (
+    ctx: OauthApiContext,
+    body: Record<string, unknown>,
+    csrfToken: string,
+    canonicalAccountId: string
+  ) => Promise<{ redirect_uri: string }>;
+  getDpopHeader: (ctx: OauthApiContext) => string;
+  getDpopNonceHeader: (ctx: OauthApiContext) => string | undefined;
+  parseCookies: (ctx: OauthApiContext) => Record<string, string>;
+  getCookie: (ctx: OauthApiContext, name: string) => string | undefined;
+  setCookie: (ctx: OauthApiContext, name: string, value: unknown) => void;
+  requestFingerprint: (ctx: OauthApiContext) => string;
+  randomToken: () => string;
+}
+
+const { MoleculerError } = moleculer.Errors;
+// config/config.js is still CommonJS. The modules imported above read no environment variable when they load.
+const require = createRequire(import.meta.url);
+const CONFIG = require('../../config/config.js') as { BASE_URL?: string };
 
 const baseUrl = process.env.SEMAPPS_HOME_URL || CONFIG.BASE_URL || '';
 
-module.exports = {
+export const OauthApiService = {
   name: 'oauth-api',
   dependencies: [
     'api',
@@ -43,7 +170,7 @@ module.exports = {
     )
   },
 
-  created() {
+  created(this: OauthApiServiceThis) {
     // A predictable or shared key would let an attacker forge an OAuth
     // browser session for any WebID, so production needs its own secret
     // and there is no fallback to ACTIVITYPODS_TOKEN or a built-in value.
@@ -52,14 +179,14 @@ module.exports = {
     for (const warning of warnings) this.logger?.warn(`[oauth-api] ${warning}`);
   },
 
-  async started() {
+  async started(this: OauthApiServiceThis) {
     await this.broker.call('api.addRoute', {
       route: {
         name: 'oauth-well-known',
         path: '/.well-known',
         authorization: false,
         authentication: false,
-        onBeforeCall: (ctx, route, req) => {
+        onBeforeCall: (ctx: OauthApiContext, route: unknown, req: OauthApiRequest) => {
           ctx.meta.$headers = req.headers;
           ctx.meta.$query = req.query;
           ctx.meta.$remoteIp = req.headers['x-forwarded-for'] || req.socket?.remoteAddress || req.connection?.remoteAddress || '';
@@ -82,7 +209,7 @@ module.exports = {
           json: { strict: false },
           urlencoded: { extended: false }
         },
-        onBeforeCall: (ctx, route, req) => {
+        onBeforeCall: (ctx: OauthApiContext, route: unknown, req: OauthApiRequest) => {
           ctx.meta.$headers = req.headers;
           ctx.meta.$query = req.query;
           ctx.meta.$remoteIp = req.headers['x-forwarded-for'] || req.socket?.remoteAddress || req.connection?.remoteAddress || '';
@@ -111,7 +238,7 @@ module.exports = {
         authorization: false,
         authentication: false,
         bodyParsers: { json: { strict: false } },
-        onBeforeCall: (ctx, route, req) => {
+        onBeforeCall: (ctx: OauthApiContext, route: unknown, req: OauthApiRequest) => {
           ctx.meta.$headers = req.headers;
           ctx.meta.$remoteIp = req.headers['x-forwarded-for'] || req.socket?.remoteAddress || req.connection?.remoteAddress || '';
         },
@@ -129,24 +256,24 @@ module.exports = {
   },
 
   actions: {
-    async getAuthorizationServerMetadata(ctx) {
+    async getAuthorizationServerMetadata(this: OauthApiServiceThis, ctx: OauthApiContext) {
       this.noStore(ctx);
       return this.runSafely(() => ctx.call('oauth-authorization-server-metadata.getMetadata'));
     },
 
-    async getProtectedResourceMetadata(ctx) {
+    async getProtectedResourceMetadata(this: OauthApiServiceThis, ctx: OauthApiContext) {
       this.noStore(ctx);
       return this.runSafely(() => ctx.call('oauth-protected-resource-metadata.getMetadata'));
     },
 
-    async createPar(ctx) {
+    async createPar(this: OauthApiServiceThis, ctx: OauthApiContext) {
       this.noStore(ctx);
       const body = this.body(ctx);
       const proof = this.getDpopHeader(ctx);
       const nonce = this.getDpopNonceHeader(ctx);
 
       const verified = await this.runSafely(() =>
-        ctx.call('oauth-dpop-nonce.verifyProof', {
+        ctx.call<{ jkt: string }>('oauth-dpop-nonce.verifyProof', {
           proofJwt: proof,
           htm: 'POST',
           htu: this.oauthEndpoint('/oauth/par'),
@@ -164,18 +291,18 @@ module.exports = {
       );
     },
 
-    async getAuthorize(ctx) {
+    async getAuthorize(this: OauthApiServiceThis, ctx: OauthApiContext) {
       this.noStore(ctx);
       const query = ctx.meta.$query || {};
       const context = await this.runSafely(() =>
-        ctx.call('oauth-authorization.getAuthorizationContext', {
+        ctx.call<Record<string, unknown>>('oauth-authorization.getAuthorizationContext', {
           request_uri: query.request_uri
         })
       );
 
       const csrfToken = this.randomToken();
       const challenge = await this.runSafely(() =>
-        ctx.call('oauth-consent-challenge.mint', {
+        ctx.call<ConsentChallenge>('oauth-consent-challenge.mint', {
           requestUri: context.request_uri,
           fingerprint: this.requestFingerprint(ctx),
           csrfToken,
@@ -207,7 +334,7 @@ module.exports = {
       return payload;
     },
 
-    async postAuthorizeUser(ctx) {
+    async postAuthorizeUser(this: OauthApiServiceThis, ctx: OauthApiContext) {
       this.noStore(ctx);
       this.requireBrowserPostOrigin(ctx, {allowForm:true});
       const body = this.body(ctx);
@@ -228,7 +355,7 @@ module.exports = {
       return { redirect: result.redirect_uri };
     },
 
-    async loginSession(ctx) {
+    async loginSession(this: OauthApiServiceThis, ctx: OauthApiContext) {
       this.noStore(ctx);
       this.requireBrowserPostOrigin(ctx, {allowForm:true});
       const body = this.body(ctx);
@@ -244,7 +371,7 @@ module.exports = {
         // email-login aliases. A separate findByUsername lookup can select
         // a different account or a tombstone after a concurrent mutation.
         account = await this.runSafely(() =>
-          ctx.call('auth.account.verify', { username, password })
+          ctx.call<OwnerAccount | null | undefined>('auth.account.verify', { username, password })
         );
       } catch {
         throw new MoleculerError('Invalid credentials', 401, 'LOGIN_REQUIRED');
@@ -289,14 +416,14 @@ module.exports = {
       };
     },
 
-    async logoutSession(ctx) {
+    async logoutSession(this: OauthApiServiceThis, ctx: OauthApiContext) {
       this.noStore(ctx);
       this.requireBrowserPostOrigin(ctx, {allowForm:true,allowEmptyBody:true});
       const signed = this.getSession(ctx);
       if (signed) {
         let result;
         try {
-          result = await ctx.call('oauth-session-registry.revoke', {
+          result = await ctx.call<{ revoked?: unknown } | null>('oauth-session-registry.revoke', {
             webId: signed.webId, sessionId: signed.sessionId
           });
         } catch {
@@ -312,7 +439,7 @@ module.exports = {
       return { ok: true };
     },
 
-    async postAuthorizeInternal(ctx) {
+    async postAuthorizeInternal(this: OauthApiServiceThis, ctx: OauthApiContext) {
       this.noStore(ctx);
       if (!this.settings.allowInternalAuthorizeFallback) {
         throw new MoleculerError('Internal authorize fallback is disabled', 403, 'LOGIN_REQUIRED');
@@ -331,7 +458,7 @@ module.exports = {
       return { redirect: result.redirect_uri };
     },
 
-    async exchangeToken(ctx) {
+    async exchangeToken(this: OauthApiServiceThis, ctx: OauthApiContext) {
       this.noStore(ctx);
       const body = this.body(ctx);
       const proof = this.getDpopHeader(ctx);
@@ -348,7 +475,7 @@ module.exports = {
       );
     },
 
-    async revoke(ctx) {
+    async revoke(this: OauthApiServiceThis, ctx: OauthApiContext) {
       this.noStore(ctx);
       const body = this.body(ctx);
       if (!body.refresh_token) {
@@ -356,7 +483,7 @@ module.exports = {
       }
 
       const info = await this.runSafely(() =>
-        ctx.call('oauth-refresh-session.introspectRefreshToken', {
+        ctx.call<{ familyId?: string } | null>('oauth-refresh-session.introspectRefreshToken', {
           refreshToken: body.refresh_token
         })
       );
@@ -373,11 +500,11 @@ module.exports = {
     // Post-enrollment owner consent management. This route is deliberately
     // browser-session-only: historic SemApps RS256 bearer credentials are
     // not yet bound to password-verifier or independent restore epochs.
-    async getOwnerGrant(ctx) {
+    async getOwnerGrant(this: OauthApiServiceThis, ctx: OauthApiContext) {
       this.noStore(ctx);
       const session = await this.requireBrowserOwnerSession(ctx);
       const clientId = this.requireOwnerGrantClientId(ctx.meta?.$query?.client_id);
-      const grant = await this.runSafely(() => ctx.call('oauth-consent.get', {
+      const grant = await this.runSafely(() => ctx.call<ConsentGrant | null>('oauth-consent.get', {
         canonicalAccountId:session.webId,clientId
       }));
       if (!grant || grant.revoked!==false) {
@@ -385,7 +512,7 @@ module.exports = {
       }
       const csrfToken=this.randomToken();
       const fingerprint=this.requestFingerprint(ctx);
-      const challenge=await this.runSafely(() => ctx.call('oauth-consent-challenge.mint',{
+      const challenge=await this.runSafely(() => ctx.call<ConsentChallenge>('oauth-consent-challenge.mint',{
         requestUri:this.ownerGrantRevokeLabel(session,clientId,grant.grantId),
         fingerprint,csrfToken
       }));
@@ -396,7 +523,7 @@ module.exports = {
       };
     },
 
-    async revokeOwnerGrant(ctx) {
+    async revokeOwnerGrant(this: OauthApiServiceThis, ctx: OauthApiContext) {
       this.noStore(ctx);
       this.requireBrowserPostOrigin(ctx);
       const session=await this.requireBrowserOwnerSession(ctx);
@@ -414,7 +541,7 @@ module.exports = {
       // Always consume a challenge exactly once, across every API replica.
       // Do not retry GETDEL when acknowledgement is uncertain.
       const challenge=await this.runSafely(() =>
-        ctx.call('oauth-consent-challenge.consume',{
+        ctx.call<ConsentChallenge | null>('oauth-consent-challenge.consume',{
           challengeId:body.challenge_id
         }));
       const now=Math.floor(Date.now()/1000);
@@ -433,7 +560,7 @@ module.exports = {
       if (validCsrf!==true) {
         throw new MoleculerError('Owner challenge invalid',403,'LOGIN_REQUIRED');
       }
-      const outcome=await this.runSafely(() => ctx.call(
+      const outcome=await this.runSafely(() => ctx.call<{ revoked?: boolean } | null>(
         'oauth-consent.revokeOwnerGeneration',{
           canonicalAccountId:session.webId,clientId,
           expectedGrantId,ownerSessionId:session.sessionId
@@ -447,7 +574,7 @@ module.exports = {
       return {revoked:true,client_id:clientId};
     },
 
-    async getClientMetadata(ctx) {
+    async getClientMetadata(this: OauthApiServiceThis, ctx: OauthApiContext) {
       this.noStore(ctx);
       const id = decodeURIComponent(String(ctx.params.id || '').trim());
       if (!id) {
@@ -470,7 +597,7 @@ module.exports = {
       return cached;
     },
 
-    async getDpopNonce(ctx) {
+    async getDpopNonce(this: OauthApiServiceThis, ctx: OauthApiContext) {
       this.noStore(ctx);
       return this.runSafely(() =>
         ctx.call('oauth-dpop-nonce.mintNonce', {
@@ -479,7 +606,7 @@ module.exports = {
       );
     },
 
-    async introspect(ctx) {
+    async introspect(this: OauthApiServiceThis, ctx: OauthApiContext) {
       this.requireInternalAuth(ctx);
       const body = this.body(ctx);
       return this.runSafely(() =>
@@ -489,7 +616,7 @@ module.exports = {
       );
     },
 
-    async revokeFamily(ctx) {
+    async revokeFamily(this: OauthApiServiceThis, ctx: OauthApiContext) {
       this.requireInternalAuth(ctx);
       const body = this.body(ctx);
       return this.runSafely(() =>
@@ -499,7 +626,7 @@ module.exports = {
       );
     },
 
-    async health(ctx) {
+    async health(this: OauthApiServiceThis, ctx: OauthApiContext) {
       this.requireInternalAuth(ctx);
       return {
         ok: true,
@@ -511,7 +638,7 @@ module.exports = {
   },
 
   methods: {
-    noStore(ctx) {
+    noStore(this: OauthApiServiceThis, ctx: OauthApiContext) {
       ctx.meta.$responseHeaders = {
         ...(ctx.meta.$responseHeaders || {}),
         'Cache-Control': 'no-store',
@@ -520,25 +647,25 @@ module.exports = {
       };
     },
 
-    oauthEndpoint(pathname) {
+    oauthEndpoint(this: OauthApiServiceThis, pathname: unknown) {
       const base = String(this.settings.issuer || '').replace(/\/+$/, '');
       const path = String(pathname || '').startsWith('/') ? String(pathname) : `/${String(pathname || '')}`;
       return `${base}${path}`;
     },
 
-    body(ctx) {
+    body(this: OauthApiServiceThis, ctx: OauthApiContext) {
       return (ctx.params && typeof ctx.params === 'object') ? ctx.params : {};
     },
 
-    async runSafely(fn) {
+    async runSafely<T>(this: OauthApiServiceThis, fn: () => Promise<T>): Promise<T> {
       try {
         return await fn();
       } catch (error) {
-        throw this.normalizeError(error);
+        throw this.normalizeError(error as ErrorLike | null | undefined);
       }
     },
 
-    normalizeError(error) {
+    normalizeError(error: ErrorLike | null | undefined) {
       if (error instanceof MoleculerError) {
         return new MoleculerError(
           sanitizeErrorMessage(error.message),
@@ -547,12 +674,12 @@ module.exports = {
           error.data
         );
       }
-      const status = Number.isFinite(Number(error && error.code)) ? Number(error.code) : 500;
-      const type = typeof (error && error.type) === 'string' ? error.type : 'OAUTH_REQUEST_FAILED';
+      const status = Number.isFinite(Number(error && error.code)) ? Number(error!.code) : 500;
+      const type = typeof (error && error.type) === 'string' ? error!.type as string : 'OAUTH_REQUEST_FAILED';
       return new MoleculerError(sanitizeErrorMessage(error && error.message), status, type);
     },
 
-    requireInternalAuth(ctx) {
+    requireInternalAuth(this: OauthApiServiceThis, ctx: OauthApiContext) {
       const header = ctx.meta?.$headers?.authorization || ctx.meta?.$headers?.Authorization;
       if (!header || !String(header).startsWith('Bearer ')) {
         throw new MoleculerError('Missing bearer token', 401, 'AUTH_FAILED');
@@ -563,7 +690,7 @@ module.exports = {
       }
     },
 
-    ownerAccountUnsafe(account, webId) {
+    ownerAccountUnsafe(account: OwnerAccount | null | undefined, webId: unknown) {
       if (!account || typeof account !== 'object' || Array.isArray(account) ||
           typeof webId !== 'string' || account.webId !== webId ||
           webId.length < 8 || webId.length > 2048 ||
@@ -579,7 +706,7 @@ module.exports = {
       }
     },
 
-    credentialSealForAccount(account) {
+    credentialSealForAccount(this: OauthApiServiceThis, account: OwnerAccount | null | undefined) {
       const hash = account?.hashedPassword;
       if (typeof account?.webId !== 'string' ||
           typeof hash !== 'string' || hash.length < 40 || hash.length > 512) {
@@ -593,7 +720,7 @@ module.exports = {
         .digest('base64url');
     },
 
-    sessionCredentialMatches(session, account) {
+    sessionCredentialMatches(this: OauthApiServiceThis, session: BrowserSession | null | undefined, account: OwnerAccount | null | undefined) {
       const expected = this.credentialSealForAccount(account);
       return !!expected && typeof session?.credentialSeal === 'string' &&
         /^[A-Za-z0-9_-]{43}$/u.test(session.credentialSeal) &&
@@ -601,9 +728,9 @@ module.exports = {
           Buffer.from(session.credentialSeal, 'ascii'));
     },
 
-    async isCurrentBrowserSessionAccount(ctx, signedSession) {
+    async isCurrentBrowserSessionAccount(this: OauthApiServiceThis, ctx: OauthApiContext, signedSession: BrowserSession) {
       try {
-        const account = await ctx.call('auth.account.findByWebId', {
+        const account = await ctx.call<OwnerAccount | null | undefined>('auth.account.findByWebId', {
           webId: signedSession.webId
         });
         return !this.ownerAccountUnsafe(account, signedSession.webId) &&
@@ -613,7 +740,7 @@ module.exports = {
       }
     },
 
-    async isActiveBrowserSession(ctx, signedSession) {
+    async isActiveBrowserSession(ctx: OauthApiContext, signedSession: BrowserSession | null) {
       if (!signedSession) return false;
       try {
         return await ctx.call('oauth-session-registry.verify', {
@@ -625,7 +752,7 @@ module.exports = {
       }
     },
 
-    async requireBrowserOwnerSession(ctx) {
+    async requireBrowserOwnerSession(this: OauthApiServiceThis, ctx: OauthApiContext) {
       const headers=ctx.meta?.$headers || {};
       if (headers.authorization!==undefined || headers.Authorization!==undefined) {
         throw new MoleculerError('Owner browser login required',401,'LOGIN_REQUIRED');
@@ -637,7 +764,7 @@ module.exports = {
       return session;
     },
 
-    requireOwnerGrantClientId(value) {
+    requireOwnerGrantClientId(value: unknown) {
       if (typeof value!=='string' || value.length<8 || value.length>2048) {
         throw new MoleculerError('Client id invalid',400,'INVALID_REQUEST');
       }
@@ -653,14 +780,14 @@ module.exports = {
       return value;
     },
 
-    ownerGrantRevokeLabel(session,clientId,grantId) {
+    ownerGrantRevokeLabel(this: OauthApiServiceThis, session: BrowserSession,clientId: string,grantId: string) {
       return 'paper:owner-consent-revoke:v1:'+
         crypto.createHmac('sha256',this.settings.sessionSecret)
           .update(JSON.stringify([session.webId,session.sessionId,clientId,grantId]))
           .digest('hex');
     },
 
-    requireBrowserPostOrigin(ctx, {allowForm=false,allowEmptyBody=false}={}) {
+    requireBrowserPostOrigin(this: OauthApiServiceThis, ctx: OauthApiContext, {allowForm=false,allowEmptyBody=false}: { allowForm?: boolean; allowEmptyBody?: boolean }={}) {
       // The authorization/login forms are hosted at this provider origin,
       // never at an attacker-controlled OAuth client redirect origin.
       // No Referer fallback or absent Origin bypass for legacy browsers.
@@ -675,7 +802,7 @@ module.exports = {
         throw new MoleculerError('Browser session origin unavailable',
           503,'SESSION_AUTHORITY_UNAVAILABLE');
       }
-      const both=(lower,upper)=>{
+      const both=(lower: string,upper: string)=>{
         if (headers[lower]!==undefined && headers[upper]!==undefined &&
             headers[lower]!==headers[upper]) return null;
         return headers[lower]===undefined ? headers[upper] : headers[lower];
@@ -695,7 +822,7 @@ module.exports = {
       }
     },
 
-    async requireUserWebId(ctx) {
+    async requireUserWebId(this: OauthApiServiceThis, ctx: OauthApiContext) {
       const fromBearer = await this.tryUserBearerWebId(ctx);
       const session = fromBearer ? null : this.getSession(ctx);
       const webId = fromBearer || session?.webId;
@@ -707,7 +834,7 @@ module.exports = {
       // findByWebId can return a tombstoned record. Never authorize it.
       let account;
       try {
-        account = await ctx.call('auth.account.findByWebId', { webId });
+        account = await ctx.call<OwnerAccount | null | undefined>('auth.account.findByWebId', { webId });
       } catch {
         throw new MoleculerError('Owner account is unavailable', 401, 'LOGIN_REQUIRED');
       }
@@ -718,7 +845,7 @@ module.exports = {
       return webId;
     },
 
-    async tryUserBearerWebId(ctx) {
+    async tryUserBearerWebId(this: OauthApiServiceThis, ctx: OauthApiContext) {
       const lower = ctx.meta?.$headers?.authorization;
       const upper = ctx.meta?.$headers?.Authorization;
       if (lower === undefined && upper === undefined) {
@@ -744,7 +871,7 @@ module.exports = {
       try {
         // SemApps auth.jwt.decodeToken is deliberately UNVERIFIED.
         // Only verifyServerSignedToken checks RS256 and expiry.
-        payload = await ctx.call('auth.jwt.verifyServerSignedToken', { token: match[1] });
+        payload = await ctx.call<ServerSignedTokenPayload | null>('auth.jwt.verifyServerSignedToken', { token: match[1] });
       } catch {
         return invalid();
       }
@@ -772,21 +899,21 @@ module.exports = {
       return payload.webId;
     },
 
-    prefersHtml(ctx) {
+    prefersHtml(this: OauthApiServiceThis, ctx: OauthApiContext) {
       const queryFormat = String(ctx.meta?.$query?.format || '').toLowerCase();
       if (queryFormat === 'html') return true;
       const accept = String(ctx.meta?.$headers?.accept || ctx.meta?.$headers?.Accept || '').toLowerCase();
       return accept.includes('text/html');
     },
 
-    setHtmlResponse(ctx) {
+    setHtmlResponse(this: OauthApiServiceThis, ctx: OauthApiContext) {
       ctx.meta.$responseHeaders = {
         ...(ctx.meta.$responseHeaders || {}),
         'Content-Type': 'text/html; charset=utf-8'
       };
     },
 
-    renderAuthorizePage(context, state) {
+    renderAuthorizePage(this: OauthApiServiceThis, context: Record<string, unknown>, state: AuthorizePageState) {
       const requestUri = this.escapeHtml(String(context.request_uri || ''));
       const challenge = this.escapeHtml(String(context.consent_challenge || ''));
       const clientId = this.escapeHtml(String(context.client_id || ''));
@@ -847,7 +974,7 @@ module.exports = {
 </html>`;
     },
 
-    escapeHtml(value) {
+    escapeHtml(value: unknown) {
       return String(value)
         .replace(/&/g, '&amp;')
         .replace(/</g, '&lt;')
@@ -856,14 +983,14 @@ module.exports = {
         .replace(/'/g, '&#39;');
     },
 
-    signSessionPayload(payload) {
+    signSessionPayload(this: OauthApiServiceThis, payload: string) {
       return crypto
         .createHmac('sha256', this.settings.sessionSecret)
         .update(payload, 'utf8')
         .digest('base64url');
     },
 
-    buildSessionToken(webId, sessionId, credentialSeal) {
+    buildSessionToken(this: OauthApiServiceThis, webId: unknown, sessionId: unknown, credentialSeal: unknown) {
       // Deliberately do not mint a legacy stateless cookie. Every new token
       // contains a CSPRNG nonce registered before the cookie is returned.
       if (typeof sessionId !== 'string' || !/^[A-Za-z0-9_-]{43}$/u.test(sessionId)) {
@@ -879,7 +1006,7 @@ module.exports = {
       return `${payload}.${sig}`;
     },
 
-    getSession(ctx) {
+    getSession(this: OauthApiServiceThis, ctx: OauthApiContext) {
       const raw = this.getCookie(ctx, this.settings.sessionCookieName);
       // Only the exact two-segment HMAC token format is valid. The SHA-256
       // base64url MAC has exactly 43 ASCII characters. A malformed or
@@ -889,10 +1016,10 @@ module.exports = {
       const segments = raw.split('.');
       if (segments.length !== 2) return null;
       const [payload, sig] = segments;
-      if (!payload || !/^[A-Za-z0-9_-]{43}$/u.test(sig)) return null;
+      if (!payload || !/^[A-Za-z0-9_-]{43}$/u.test(sig!)) return null;
       const expected = this.signSessionPayload(payload);
       if (!crypto.timingSafeEqual(
-        Buffer.from(sig, 'ascii'), Buffer.from(expected, 'ascii')
+        Buffer.from(sig!, 'ascii'), Buffer.from(expected, 'ascii')
       )) return null;
       let decoded;
       try {
@@ -916,7 +1043,7 @@ module.exports = {
       return { webId, exp, sessionId, credentialSeal };
     },
 
-    setSessionCookie(ctx, token) {
+    setSessionCookie(this: OauthApiServiceThis, ctx: OauthApiContext, token: string) {
       const secure = this.settings.issuer.startsWith('https://');
       const parts = [
         `${this.settings.sessionCookieName}=${encodeURIComponent(token)}`,
@@ -929,7 +1056,7 @@ module.exports = {
       this.appendSetCookie(ctx, parts.join('; '));
     },
 
-    clearSessionCookie(ctx) {
+    clearSessionCookie(this: OauthApiServiceThis, ctx: OauthApiContext) {
       const secure = this.settings.issuer.startsWith('https://');
       const parts = [
         `${this.settings.sessionCookieName}=`,
@@ -942,7 +1069,7 @@ module.exports = {
       this.appendSetCookie(ctx, parts.join('; '));
     },
 
-    appendSetCookie(ctx, cookie) {
+    appendSetCookie(ctx: OauthApiContext, cookie: string) {
       const existing = ctx.meta?.$responseHeaders?.['Set-Cookie'];
       if (!existing) {
         ctx.meta.$responseHeaders = {
@@ -960,7 +1087,7 @@ module.exports = {
       };
     },
 
-    parseCanonicalAccountId(value) {
+    parseCanonicalAccountId(value: unknown) {
       const canonicalAccountId = String(value || '').trim();
       if (!canonicalAccountId) {
         throw new MoleculerError('canonicalAccountId is required for internal authorization', 400, 'INVALID_REQUEST');
@@ -971,7 +1098,7 @@ module.exports = {
       return canonicalAccountId;
     },
 
-    async authorizeDecision(ctx, body, csrfToken, canonicalAccountId) {
+    async authorizeDecision(this: OauthApiServiceThis, ctx: OauthApiContext, body: Record<string, unknown>, csrfToken: string, canonicalAccountId: string) {
       const headers = ctx.meta?.$headers || {};
       // A browser approval carries its exact live nonce to the atomic
       // consent grant write, serializing logout against owner approval.
@@ -979,7 +1106,7 @@ module.exports = {
       const ownerSessionId = headers.authorization === undefined &&
         headers.Authorization === undefined ? this.getSession(ctx)?.sessionId : undefined;
       return this.runSafely(() =>
-        ctx.call('oauth-authorization.authorize', {
+        ctx.call<{ redirect_uri: string }>('oauth-authorization.authorize', {
           request_uri: body.request_uri,
           decision: body.decision,
           consentChallenge: body.consent_challenge,
@@ -991,7 +1118,7 @@ module.exports = {
       );
     },
 
-    getDpopHeader(ctx) {
+    getDpopHeader(this: OauthApiServiceThis, ctx: OauthApiContext) {
       const header = ctx.meta?.$headers?.dpop || ctx.meta?.$headers?.DPoP;
       if (!header || typeof header !== 'string') {
         throw new MoleculerError('DPoP proof header is required', 401, 'DPOP_PROOF_REQUIRED');
@@ -999,12 +1126,12 @@ module.exports = {
       return String(header).trim();
     },
 
-    getDpopNonceHeader(ctx) {
+    getDpopNonceHeader(this: OauthApiServiceThis, ctx: OauthApiContext) {
       const header = ctx.meta?.$headers?.['dpop-nonce'] || ctx.meta?.$headers?.['DPoP-Nonce'];
       return header ? String(header).trim() : undefined;
     },
 
-    parseCookies(ctx) {
+    parseCookies(this: OauthApiServiceThis, ctx: OauthApiContext) {
       const cookieHeader = ctx.meta?.$headers?.cookie || ctx.meta?.$headers?.Cookie;
       const cookies = Object.create(null);
       if (!cookieHeader || typeof cookieHeader !== 'string') return cookies;
@@ -1024,11 +1151,11 @@ module.exports = {
       return cookies;
     },
 
-    getCookie(ctx, name) {
+    getCookie(this: OauthApiServiceThis, ctx: OauthApiContext, name: string) {
       return this.parseCookies(ctx)[name];
     },
 
-    setCookie(ctx, name, value) {
+    setCookie(this: OauthApiServiceThis, ctx: OauthApiContext, name: string, value: unknown) {
       const secure = this.settings.issuer.startsWith('https://');
       const parts = [
         `${name}=${encodeURIComponent(String(value))}`,
@@ -1042,8 +1169,8 @@ module.exports = {
       this.appendSetCookie(ctx, parts.join('; '));
     },
 
-    requestFingerprint(ctx) {
-      const ip = String(ctx.meta?.$remoteIp || '').split(',')[0].trim();
+    requestFingerprint(this: OauthApiServiceThis, ctx: OauthApiContext) {
+      const ip = String(ctx.meta?.$remoteIp || '').split(',')[0]!.trim();
       const userAgent = String(ctx.meta?.$headers?.['user-agent'] || ctx.meta?.$headers?.['User-Agent'] || '');
       return crypto.createHash('sha256').update(`${ip}|${userAgent}`, 'utf8').digest('hex');
     },
@@ -1053,3 +1180,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default OauthApiService;

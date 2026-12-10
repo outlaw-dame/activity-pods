@@ -1,15 +1,42 @@
-const Redis = require('ioredis');
-const { MoleculerError } = require('moleculer').Errors;
-const { fetchJsonWithRetry } = require('../../utils/oauth-http.mts');
-const {
+import Redis from 'ioredis';
+import moleculer from 'moleculer';
+import { fetchJsonWithRetry } from '../../utils/oauth-http.mts';
+import {
   sha256,
   nowEpochSec,
   parseBoolean,
   parseIntWithBounds,
   assertHttpsUrl
-} = require('../../utils/oauth-security.mts');
+} from '../../utils/oauth-security.mts';
 
-module.exports = {
+/** A client metadata document, as fetched from the client. */
+type ClientMetadata = Record<string, unknown>;
+/** The parameters of the actions. */
+interface ClientMetadataParams {
+  clientId: string;
+  hash: string;
+}
+/** The parts of a Moleculer Context the actions use. */
+interface ClientMetadataContext {
+  params: ClientMetadataParams;
+}
+/** The parts of the service the actions, the methods and the lifecycle handlers use. */
+interface ClientMetadataServiceThis {
+  settings: {
+    redisUrl: string;
+    cachePrefix: string;
+    cacheTtlSec: number;
+    timeoutMs: number;
+    maxAttempts: number;
+    allowLocalhostHttp: boolean;
+  };
+  redis: Redis;
+  validateAndNormalizeMetadata: (metadata: ClientMetadata | null | undefined, clientId: string) => ClientMetadata;
+}
+
+const { MoleculerError } = moleculer.Errors;
+
+export const OauthClientMetadataService = {
   name: 'oauth-client-metadata',
 
   settings: {
@@ -21,11 +48,11 @@ module.exports = {
     allowLocalhostHttp: parseBoolean(process.env.OAUTH_ENABLE_LOCALHOST_DEV, false)
   },
 
-  created() {
+  created(this: ClientMetadataServiceThis) {
     this.redis = new Redis(this.settings.redisUrl);
   },
 
-  async stopped() {
+  async stopped(this: ClientMetadataServiceThis) {
     if (this.redis) {
       await this.redis.quit().catch(() => this.redis.disconnect());
     }
@@ -36,7 +63,7 @@ module.exports = {
       params: {
         clientId: { type: 'string', min: 1 }
       },
-      async handler(ctx) {
+      async handler(this: ClientMetadataServiceThis, ctx: ClientMetadataContext) {
         const clientId = String(ctx.params.clientId).trim();
         const parsedUrl = assertHttpsUrl(clientId, {
           allowLocalhostHttp: this.settings.allowLocalhostHttp,
@@ -52,7 +79,7 @@ module.exports = {
           }
         }
 
-        let metadata;
+        let metadata: unknown;
         try {
           metadata = await fetchJsonWithRetry(parsedUrl.toString(), {
             timeoutMs: this.settings.timeoutMs,
@@ -62,14 +89,15 @@ module.exports = {
             allowLocalhostHttp: this.settings.allowLocalhostHttp
           });
         } catch (error) {
-          const type = String(error && error.name ? error.name : 'Error').toLowerCase();
+          const named = error as { name?: unknown } | null | undefined;
+          const type = String(named && named.name ? named.name : 'Error').toLowerCase();
           if (type.includes('abort')) {
             throw new MoleculerError('Client metadata fetch timed out', 504, 'CLIENT_METADATA_TIMEOUT');
           }
           throw new MoleculerError('Client metadata fetch failed', 502, 'CLIENT_METADATA_FETCH_FAILED');
         }
 
-        const normalized = this.validateAndNormalizeMetadata(metadata, clientId);
+        const normalized = this.validateAndNormalizeMetadata(metadata as ClientMetadata | null | undefined, clientId);
 
         const now = nowEpochSec();
         const envelope = {
@@ -89,7 +117,7 @@ module.exports = {
       params: {
         hash: { type: 'string', min: 8 }
       },
-      async handler(ctx) {
+      async handler(this: ClientMetadataServiceThis, ctx: ClientMetadataContext) {
         const key = `${this.settings.cachePrefix}:${String(ctx.params.hash).trim()}`;
         const cached = await this.redis.get(key);
         if (!cached) return null;
@@ -100,7 +128,7 @@ module.exports = {
   },
 
   methods: {
-    validateAndNormalizeMetadata(metadata, clientId) {
+    validateAndNormalizeMetadata(this: ClientMetadataServiceThis, metadata: ClientMetadata | null | undefined, clientId: string) {
       if (!metadata || typeof metadata !== 'object') {
         throw new MoleculerError('Invalid client metadata payload', 400, 'INVALID_CLIENT_METADATA');
       }
@@ -158,3 +186,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default OauthClientMetadataService;

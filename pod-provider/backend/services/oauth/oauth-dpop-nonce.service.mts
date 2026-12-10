@@ -1,15 +1,46 @@
-const Redis = require('ioredis');
-const crypto = require('node:crypto');
-const { MoleculerError } = require('moleculer').Errors;
-const { importJWK, jwtVerify, calculateJwkThumbprint, decodeProtectedHeader } = require('jose');
-const {
+import Redis from 'ioredis';
+import crypto from 'node:crypto';
+import moleculer from 'moleculer';
+import { importJWK, jwtVerify, calculateJwkThumbprint, decodeProtectedHeader } from 'jose';
+import {
   randomToken,
   nowEpochSec,
   parseIntWithBounds,
   parseBoolean
-} = require('../../utils/oauth-security.mts');
+} from '../../utils/oauth-security.mts';
 
-module.exports = {
+/** The parameters of the actions. */
+interface DpopNonceParams {
+  audience: string;
+  proofJwt: string;
+  htm: string;
+  htu: string;
+  nonce?: string;
+  expectedJkt?: string;
+  accessToken?: string;
+  requireNonce?: boolean;
+}
+/** The parts of a Moleculer Context the actions use. */
+interface DpopNonceContext {
+  params: DpopNonceParams;
+}
+/** The parts of the service the actions, the method and the lifecycle handlers use. */
+interface DpopNonceServiceThis {
+  settings: {
+    redisUrl: string;
+    noncePrefix: string;
+    replayPrefix: string;
+    nonceTtlSec: number;
+    replayTtlSec: number;
+    allowLocalhostHttp: boolean;
+  };
+  redis: Redis;
+  consumeNonce: (nonce: { audience: string; nonce: string }) => Promise<void>;
+}
+
+const { MoleculerError } = moleculer.Errors;
+
+export const OauthDpopNonceService = {
   name: 'oauth-dpop-nonce',
 
   settings: {
@@ -27,7 +58,7 @@ module.exports = {
     allowLocalhostHttp: parseBoolean(process.env.OAUTH_ENABLE_LOCALHOST_DEV, false)
   },
 
-  created() {
+  created(this: DpopNonceServiceThis) {
     // Never queue or automatically replay a one-use Redis operation after
     // disconnect or an ambiguously acknowledged write.
     this.redis = new Redis(this.settings.redisUrl, {
@@ -37,14 +68,14 @@ module.exports = {
     });
   },
 
-  async started() {
+  async started(this: DpopNonceServiceThis) {
     await this.redis.connect();
     if (await this.redis.ping() !== 'PONG') {
       throw new Error('DPoP nonce Redis unavailable');
     }
   },
 
-  async stopped() {
+  async stopped(this: DpopNonceServiceThis) {
     if (!this.redis) return;
     if (this.redis.status !== 'ready') {
       this.redis.disconnect();
@@ -58,7 +89,7 @@ module.exports = {
       params: {
         audience: { type: 'string', min: 1 }
       },
-      async handler(ctx) {
+      async handler(this: DpopNonceServiceThis, ctx: DpopNonceContext) {
         const audience = String(ctx.params.audience).trim();
         const nonce = randomToken(24);
         const now = nowEpochSec();
@@ -92,7 +123,7 @@ module.exports = {
         accessToken: { type: 'string', min: 20, max: 8192, optional: true },
         requireNonce: { type: 'boolean', optional: true }
       },
-      async handler(ctx) {
+      async handler(this: DpopNonceServiceThis, ctx: DpopNonceContext) {
         const { proofJwt, htm, htu, audience, nonce, expectedJkt, accessToken, requireNonce } = ctx.params;
 
         const protectedHeader = decodeProtectedHeader(proofJwt);
@@ -181,7 +212,7 @@ module.exports = {
   },
 
   methods: {
-    async consumeNonce({ audience, nonce }) {
+    async consumeNonce(this: DpopNonceServiceThis, { audience, nonce }: { audience: string; nonce: string }) {
       const key = `${this.settings.noncePrefix}:${audience}:${nonce}`;
       // GET + DEL is vulnerable to a second replica observing the same
       // nonce before the deletion. Redis 8.2 GETDEL is one atomic operation.
@@ -192,3 +223,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default OauthDpopNonceService;

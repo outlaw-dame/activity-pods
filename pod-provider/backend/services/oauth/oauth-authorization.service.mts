@@ -1,7 +1,62 @@
-const { MoleculerError } = require('moleculer').Errors;
-const pgEpoch = require('../../utils/oauth-pg-epoch-policy.mts');
+import moleculer from 'moleculer';
+import * as pgEpoch from '../../utils/oauth-pg-epoch-policy.mts';
 
-module.exports = {
+/** A pushed authorization request, as oauth-par stores it. */
+interface ParRecord {
+  requestUri: string;
+  clientId: string;
+  redirectUri: string;
+  scope: string;
+  expiresAt: number;
+  loginHint?: string;
+  state?: string;
+  dpopJkt: string;
+  codeChallenge: string;
+  codeChallengeMethod: string;
+}
+/** A consent challenge, as oauth-consent-challenge stores it. */
+interface ConsentChallenge {
+  requestUri: string;
+  fingerprint: string;
+  csrfHash: string;
+}
+/** The parts of an identity binding the action reads. */
+interface IdentityBinding {
+  canonicalAccountId: string;
+  atprotoDid?: string;
+  atprotoManaged?: boolean;
+}
+/** An owner consent grant, as oauth-consent returns it. */
+interface ConsentGrant {
+  grantId?: string;
+  revoked?: boolean;
+  canonicalAccountId?: string;
+  clientId?: string;
+  scope?: string;
+}
+/** The parameters of the actions. */
+interface AuthorizationParams {
+  request_uri: string;
+  decision: 'approve' | 'deny';
+  consentChallenge: string;
+  requestFingerprint: string;
+  csrfToken: string;
+  canonicalAccountId: string;
+  ownerSessionId?: string;
+}
+/** The parts of a Moleculer Context the actions use. */
+interface AuthorizationContext {
+  params: AuthorizationParams;
+  call: <T = unknown>(action: string, params?: object) => Promise<T>;
+}
+/** The parts of the service the actions use. */
+interface AuthorizationServiceThis {
+  buildRedirect: (base: string, params: Record<string, unknown> | null | undefined) => string;
+}
+
+const { MoleculerError } = moleculer.Errors;
+
+export const OauthAuthorizationService = {
   name: 'oauth-authorization',
   dependencies: ['oauth-par', 'oauth-code-store', 'oauth-consent', 'oauth-consent-challenge', 'identitybindings'],
 
@@ -10,8 +65,8 @@ module.exports = {
       params: {
         request_uri: { type: 'string', min: 1 }
       },
-      async handler(ctx) {
-        const record = await ctx.call('oauth-par.get', {
+      async handler(ctx: AuthorizationContext) {
+        const record = await ctx.call<ParRecord | null>('oauth-par.get', {
           requestUri: ctx.params.request_uri
         });
 
@@ -40,13 +95,13 @@ module.exports = {
         canonicalAccountId: { type: 'string', min: 1 },
         ownerSessionId: { type: 'string', pattern: '^[A-Za-z0-9_-]{43}$', optional: true }
       },
-      async handler(ctx) {
+      async handler(this: AuthorizationServiceThis, ctx: AuthorizationContext) {
         // Never consume an approval challenge/PAR or persist owner consent
         // while the production PDS OAuth authorization authority is unreleased.
         // Denial remains available, but approval cannot fall back to Redis.
         if (ctx.params.decision === 'approve') pgEpoch.enabled();
         const requestUri = String(ctx.params.request_uri).trim();
-        const challenge = await ctx.call('oauth-consent-challenge.consume', {
+        const challenge = await ctx.call<ConsentChallenge | null>('oauth-consent-challenge.consume', {
           challengeId: ctx.params.consentChallenge
         });
 
@@ -62,7 +117,7 @@ module.exports = {
           throw new MoleculerError('Consent challenge fingerprint mismatch', 403, 'LOGIN_REQUIRED');
         }
 
-        const csrfValid = await ctx.call('oauth-consent-challenge.verifyCsrf', {
+        const csrfValid = await ctx.call<boolean>('oauth-consent-challenge.verifyCsrf', {
           expectedHash: challenge.csrfHash,
           csrfToken: ctx.params.csrfToken
         });
@@ -70,7 +125,7 @@ module.exports = {
           throw new MoleculerError('CSRF validation failed', 403, 'LOGIN_REQUIRED');
         }
 
-        const parRecord = await ctx.call('oauth-par.consume', { requestUri });
+        const parRecord = await ctx.call<ParRecord | null>('oauth-par.consume', { requestUri });
 
         if (!parRecord) {
           throw new MoleculerError('request_uri is invalid or expired', 400, 'INVALID_REQUEST_URI');
@@ -89,7 +144,7 @@ module.exports = {
           throw new MoleculerError('Login is required to approve authorization', 401, 'LOGIN_REQUIRED');
         }
 
-        const binding = await ctx.call('identitybindings.getByCanonicalAccountId', {
+        const binding = await ctx.call<IdentityBinding | null>('identitybindings.getByCanonicalAccountId', {
           canonicalAccountId: String(ctx.params.canonicalAccountId).trim()
         });
 
@@ -97,27 +152,27 @@ module.exports = {
           throw new MoleculerError('Managed local account is required for this authorization flow', 403, 'LOGIN_REQUIRED');
         }
 
-        const currentGrant = await ctx.call('oauth-consent.upsert', {
+        const currentGrant = await ctx.call<ConsentGrant | null | undefined>('oauth-consent.upsert', {
           canonicalAccountId: binding.canonicalAccountId,
           clientId: parRecord.clientId,
           scope: parRecord.scope,
           ownerSessionId: ctx.params.ownerSessionId
         });
         if(!/^[A-Za-z0-9_-]{32}$/u.test(currentGrant?.grantId||'')||
-           currentGrant.revoked!==false||
-           currentGrant.canonicalAccountId!==binding.canonicalAccountId||
-           currentGrant.clientId!==parRecord.clientId||
-           currentGrant.scope!==parRecord.scope){
+           currentGrant!.revoked!==false||
+           currentGrant!.canonicalAccountId!==binding.canonicalAccountId||
+           currentGrant!.clientId!==parRecord.clientId||
+           currentGrant!.scope!==parRecord.scope){
           throw new MoleculerError('Consent state unavailable',403,'ACCESS_DENIED');
         }
 
-        const code = await ctx.call('oauth-code-store.issueCode', {
+        const code = await ctx.call<{ code: string }>('oauth-code-store.issueCode', {
           clientId: parRecord.clientId,
           redirectUri: parRecord.redirectUri,
           canonicalAccountId: binding.canonicalAccountId,
           did: binding.atprotoDid,
           scope: parRecord.scope,
-          consentGrantId: currentGrant.grantId,
+          consentGrantId: currentGrant!.grantId,
           dpopJkt: parRecord.dpopJkt,
           codeChallenge: parRecord.codeChallenge,
           codeChallengeMethod: parRecord.codeChallengeMethod,
@@ -135,7 +190,7 @@ module.exports = {
   },
 
   methods: {
-    buildRedirect(base, params) {
+    buildRedirect(base: string, params: Record<string, unknown> | null | undefined) {
       const url = new URL(base);
       for (const [key, value] of Object.entries(params || {})) {
         if (value == null || value === '') continue;
@@ -145,3 +200,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default OauthAuthorizationService;

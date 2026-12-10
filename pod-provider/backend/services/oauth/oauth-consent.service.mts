@@ -1,12 +1,40 @@
-const Redis = require('ioredis');
-const { MoleculerError } = require('moleculer').Errors;
-const { KEY_PREFIX, digest, sessionKey, UPSERT_CONSENT_IF_SESSION_LIVE,
-  REVOKE_CONSENT_IF_SESSION_AND_GENERATION } =
-  require('../../utils/oauth-browser-session-policy.mts');
-const crypto = require('node:crypto');
-const { parseIntWithBounds, nowEpochSec } = require('../../utils/oauth-security.mts');
-const { consentKey } = require('../../utils/oauth-refresh-atomic-policy.mts');
-const pgEpoch = require('../../utils/oauth-pg-epoch-policy.mts');
+import Redis from 'ioredis';
+import moleculer from 'moleculer';
+import { KEY_PREFIX, digest, sessionKey, UPSERT_CONSENT_IF_SESSION_LIVE,
+  REVOKE_CONSENT_IF_SESSION_AND_GENERATION } from
+  '../../utils/oauth-browser-session-policy.mts';
+import crypto from 'node:crypto';
+import { parseIntWithBounds, nowEpochSec } from '../../utils/oauth-security.mts';
+import { consentKey } from '../../utils/oauth-refresh-atomic-policy.mts';
+import * as pgEpoch from '../../utils/oauth-pg-epoch-policy.mts';
+
+/** The parameters of the actions. */
+interface ConsentParams {
+  canonicalAccountId: string;
+  clientId: string;
+  scope: string;
+  ownerSessionId: string;
+  expectedGrantId: string;
+}
+/** The parts of a Moleculer Context the actions use. */
+interface ConsentContext {
+  params: ConsentParams;
+}
+/** The parts of the service the actions and the lifecycle handlers use. */
+interface ConsentServiceThis {
+  settings: { redisUrl: string; keyPrefix: string; sessionKeyPrefix: string; ttlSec: number };
+  redis: Redis;
+}
+/** A stored consent grant, as far as safeGrant checks it. */
+interface GrantRecord {
+  canonicalAccountId?: unknown;
+  clientId?: unknown;
+  scope?: unknown;
+  revoked?: unknown;
+  grantId?: string;
+}
+
+const { MoleculerError } = moleculer.Errors;
 
 // Every owner-approved OAuth consent has an independently unpredictable
 // generation. Reapproval can never make an old access/refresh token current.
@@ -24,13 +52,13 @@ const REVOKE_CURRENT = [
   "redis.call('SET',KEYS[1],cjson.encode(record),'EX',ttl)",
   "return 1"
 ].join('\n');
-function safeGrant(record,owner,clientId){
+function safeGrant(record: GrantRecord | null | undefined,owner: string,clientId: string){
   return record&&typeof record==='object'&&!Array.isArray(record)&&
     record.canonicalAccountId===owner&&record.clientId===clientId&&
     typeof record.scope==='string'&&record.scope.length<=8192&&
     typeof record.revoked==='boolean'&&GRANT_ID.test(record.grantId||'');
 }
-module.exports = {
+export const OauthConsentService = {
   name: 'oauth-consent',
   settings: {
     redisUrl: process.env.SEMAPPS_REDIS_CACHE_URL || 'redis://localhost:6379',
@@ -38,20 +66,20 @@ module.exports = {
     sessionKeyPrefix: KEY_PREFIX,
     ttlSec: parseIntWithBounds(process.env.OAUTH_GRANT_TTL_SECONDS, 60 * 60 * 24 * 30, 60, 60 * 60 * 24 * 180, 'OAUTH_GRANT_TTL_SECONDS')
   },
-  created() {
+  created(this: ConsentServiceThis) {
     this.redis = new Redis(this.settings.redisUrl, {
       lazyConnect: true, enableOfflineQueue: false,
       autoResendUnfulfilledCommands: false,
       connectTimeout: 2500, maxRetriesPerRequest: 1
     });
   },
-  async started() {
+  async started(this: ConsentServiceThis) {
     await this.redis.connect();
     if (await this.redis.ping() !== 'PONG') {
       throw new Error('OAuth Redis authority unavailable');
     }
   },
-  async stopped() {
+  async stopped(this: ConsentServiceThis) {
     if (!this.redis) return;
     if (this.redis.status !== 'ready') { this.redis.disconnect(); return; }
     await this.redis.quit().catch(() => this.redis.disconnect());
@@ -64,7 +92,7 @@ module.exports = {
         scope: { type: 'string', min: 1 },
         ownerSessionId: { type: 'string', pattern: '^[A-Za-z0-9_-]{43}$', optional: true }
       },
-      async handler(ctx) {
+      async handler(this: ConsentServiceThis, ctx: ConsentContext) {
         // Direct service calls must not persist a renewable Redis-only owner
         // grant before the independent production recovery gate is released.
         pgEpoch.enabled();
@@ -104,12 +132,12 @@ module.exports = {
         canonicalAccountId: { type: 'string', min: 1 },
         clientId: { type: 'string', min: 1 }
       },
-      async handler(ctx) {
+      async handler(this: ConsentServiceThis, ctx: ConsentContext) {
         const {canonicalAccountId,clientId}=ctx.params;
         const key = consentKey(this.settings.keyPrefix,canonicalAccountId,clientId);
         const raw = await this.redis.get(key);
         if(!raw)return null;
-        let record;
+        let record: GrantRecord | null | undefined;
         try{record=JSON.parse(raw);}catch{return null;}
         // Legacy grants without a generation cannot reauthorize a stale PDS
         // token: the owner must complete a fresh consent interaction.
@@ -123,7 +151,7 @@ module.exports = {
         expectedGrantId: { type: 'string', pattern: '^[A-Za-z0-9_-]{32}$' },
         ownerSessionId: { type: 'string', pattern: '^[A-Za-z0-9_-]{43}$' }
       },
-      async handler(ctx) {
+      async handler(this: ConsentServiceThis, ctx: ConsentContext) {
         const {canonicalAccountId,clientId,expectedGrantId,ownerSessionId}=ctx.params;
         // Redis serializes revocation against reapproval and logout.
         const result=await this.redis.eval(
@@ -147,7 +175,7 @@ module.exports = {
         canonicalAccountId: { type: 'string', min: 1 },
         clientId: { type: 'string', min: 1 }
       },
-      async handler(ctx) {
+      async handler(this: ConsentServiceThis, ctx: ConsentContext) {
         const key = consentKey(this.settings.keyPrefix,
           ctx.params.canonicalAccountId,ctx.params.clientId);
         // Read/modify/write on separate Redis commands could overwrite a
@@ -160,3 +188,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default OauthConsentService;

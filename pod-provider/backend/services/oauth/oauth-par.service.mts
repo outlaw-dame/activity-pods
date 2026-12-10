@@ -1,8 +1,39 @@
-const Redis = require('ioredis');
-const { MoleculerError } = require('moleculer').Errors;
-const { randomToken, nowEpochSec, parseIntWithBounds } = require('../../utils/oauth-security.mts');
+import Redis from 'ioredis';
+import moleculer from 'moleculer';
+import { randomToken, nowEpochSec, parseIntWithBounds } from '../../utils/oauth-security.mts';
 
-module.exports = {
+/** The parameters of the actions. */
+interface ParParams {
+  client_id: string;
+  redirect_uri: string;
+  response_type: string;
+  scope: string;
+  code_challenge: string;
+  code_challenge_method: string;
+  state?: string;
+  login_hint?: string;
+  dpop_jkt: string;
+  requestUri: string;
+}
+/** The parts of a client's metadata the create action reads. */
+interface ResolvedClientMetadata {
+  redirect_uris: string[];
+  scope?: string;
+}
+/** The parts of a Moleculer Context the actions use. */
+interface ParContext {
+  params: ParParams;
+  call: <T = unknown>(action: string, params?: object) => Promise<T>;
+}
+/** The parts of the service the actions and the lifecycle handlers use. */
+interface ParServiceThis {
+  settings: { redisUrl: string; keyPrefix: string; parTtlSec: number };
+  redis: Redis;
+}
+
+const { MoleculerError } = moleculer.Errors;
+
+export const OauthParService = {
   name: 'oauth-par',
   dependencies: ['oauth-client-metadata', 'oauth-dpop-nonce'],
 
@@ -12,7 +43,7 @@ module.exports = {
     parTtlSec: parseIntWithBounds(process.env.OAUTH_PAR_TTL_SECONDS, 90, 30, 300, 'OAUTH_PAR_TTL_SECONDS')
   },
 
-  created() {
+  created(this: ParServiceThis) {
     // Never queue or automatically replay a one-use Redis operation after
     // disconnect or an ambiguously acknowledged write.
     this.redis = new Redis(this.settings.redisUrl, {
@@ -22,14 +53,14 @@ module.exports = {
     });
   },
 
-  async started() {
+  async started(this: ParServiceThis) {
     await this.redis.connect();
     if (await this.redis.ping() !== 'PONG') {
       throw new Error('OAuth PAR Redis unavailable');
     }
   },
 
-  async stopped() {
+  async stopped(this: ParServiceThis) {
     if (!this.redis) return;
     if (this.redis.status !== 'ready') {
       this.redis.disconnect();
@@ -51,7 +82,7 @@ module.exports = {
         login_hint: { type: 'string', optional: true },
         dpop_jkt: { type: 'string', min: 8 }
       },
-      async handler(ctx) {
+      async handler(this: ParServiceThis, ctx: ParContext) {
         const body = ctx.params;
         if (body.response_type !== 'code') {
           throw new MoleculerError('response_type must be code', 400, 'INVALID_PAR_REQUEST');
@@ -60,7 +91,7 @@ module.exports = {
           throw new MoleculerError('code_challenge_method must be S256', 400, 'INVALID_PAR_REQUEST');
         }
 
-        const metadata = await ctx.call('oauth-client-metadata.resolveClientMetadata', {
+        const metadata = await ctx.call<ResolvedClientMetadata>('oauth-client-metadata.resolveClientMetadata', {
           clientId: body.client_id
         });
 
@@ -110,7 +141,7 @@ module.exports = {
       params: {
         requestUri: { type: 'string', min: 1 }
       },
-      async handler(ctx) {
+      async handler(this: ParServiceThis, ctx: ParContext) {
         const key = `${this.settings.keyPrefix}:${ctx.params.requestUri}`;
         const payload = await this.redis.get(key);
         if (!payload) return null;
@@ -122,7 +153,7 @@ module.exports = {
       params: {
         requestUri: { type: 'string', min: 1 }
       },
-      async handler(ctx) {
+      async handler(this: ParServiceThis, ctx: ParContext) {
         const key = `${this.settings.keyPrefix}:${ctx.params.requestUri}`;
         // GETDEL linearizes one-time acceptance across all provider replicas.
         // A lost acknowledgment burns the request; never retry the mutation.
@@ -133,3 +164,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default OauthParService;

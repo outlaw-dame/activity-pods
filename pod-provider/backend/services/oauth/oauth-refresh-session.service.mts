@@ -1,18 +1,75 @@
-const Redis = require('ioredis');
-const crypto = require('node:crypto');
-const { MoleculerError } = require('moleculer').Errors;
-const { randomToken, nowEpochSec, parseIntWithBounds } = require('../../utils/oauth-security.mts');
-const {
+import Redis from 'ioredis';
+import crypto from 'node:crypto';
+import moleculer from 'moleculer';
+import { randomToken, nowEpochSec, parseIntWithBounds } from '../../utils/oauth-security.mts';
+import {
   ISSUE_REFRESH, ROTATE_REFRESH, FAMILY_MAX_TOKENS,
   REVOKE_TTL_EXTRA_SECONDS, ID, CONSENT_ID, consentKey
-} = require('../../utils/oauth-refresh-atomic-policy.mts');
-const pgEpoch = require('../../utils/oauth-pg-epoch-policy.mts');
+} from '../../utils/oauth-refresh-atomic-policy.mts';
+import * as pgEpoch from '../../utils/oauth-pg-epoch-policy.mts';
 
-function invalid(code='INVALID_GRANT'){
+/** A refresh token's record, as the service encrypts it into Redis. */
+interface RefreshRecord {
+  tokenId: string;
+  familyId: string;
+  did: string;
+  canonicalAccountId: string;
+  clientId: string;
+  scope: string;
+  consentGrantId: string;
+  dpopJkt: string;
+  oauthPgRevision?: string;
+  active: boolean;
+  createdAt: number;
+  expiresAt: number;
+  rotatedAt?: number;
+}
+/** The parameters of the actions. */
+interface RefreshSessionParams {
+  did: string;
+  canonicalAccountId: string;
+  clientId: string;
+  scope: string;
+  consentGrantId: string;
+  dpopJkt: string;
+  familyId: string;
+  oauthPgRevision?: string;
+  refreshToken: string;
+}
+/** The parts of a Moleculer Context the actions use. */
+interface RefreshSessionContext {
+  params: RefreshSessionParams;
+  call: (action: string, params: object) => Promise<unknown>;
+}
+/** The parts of the service the actions, the methods and the lifecycle handlers use. */
+interface RefreshSessionServiceThis {
+  settings: {
+    redisUrl: string;
+    tokenPrefix: string;
+    familyPrefix: string;
+    revokedPrefix: string;
+    consentPrefix: string;
+    ttlSec: number;
+    encKeyHex: string;
+  };
+  encKey: Buffer;
+  redis: Redis;
+  actions: { revokeFamily: (params: { familyId: string }) => Promise<unknown> };
+  tokenKey: (id: string) => string;
+  familyKey: (id: string) => string;
+  revokedKey: (id: string) => string;
+  refreshTokenLookupKey: (token: unknown) => string;
+  encrypt: (payload: unknown) => string;
+  decrypt: (value: string) => RefreshRecord;
+}
+
+const { MoleculerError } = moleculer.Errors;
+
+function invalid(code='INVALID_GRANT'): never {
   throw new MoleculerError('Refresh token is invalid or no longer authorized',
     code==='REFRESH_TOKEN_REPLAY_DETECTED'?401:400,code);
 }
-module.exports = {
+export const OauthRefreshSessionService = {
   name: 'oauth-refresh-session',
   settings: {
     redisUrl: process.env.SEMAPPS_REDIS_CACHE_URL || 'redis://localhost:6379',
@@ -25,7 +82,7 @@ module.exports = {
       (process.env.NODE_ENV==='test'?
         '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef':'')
   },
-  created() {
+  created(this: RefreshSessionServiceThis) {
     if(!/^[0-9a-fA-F]{64}$/u.test(this.settings.encKeyHex)||
        (process.env.NODE_ENV==='production'&&
         this.settings.encKeyHex.toLowerCase()===
@@ -40,13 +97,13 @@ module.exports = {
       lazyConnect:true
     });
   },
-  async started(){
+  async started(this: RefreshSessionServiceThis){
     // The service may accept actions only after its no-offline-queue Redis
     // session is ready. Do not buffer potentially ambiguous writes.
     await this.redis.connect();
     if(await this.redis.ping()!=='PONG')throw Error('OAuth refresh Redis unavailable');
   },
-  async stopped() {
+  async stopped(this: RefreshSessionServiceThis) {
     if(!this.redis)return;
     if(this.redis.status!=='ready'){this.redis.disconnect();return;}
     await this.redis.quit().catch(()=>this.redis.disconnect());
@@ -63,7 +120,7 @@ module.exports = {
         familyId: { type: 'string', optional: true },
         oauthPgRevision: { type: 'string', optional: true }
       },
-      async handler(ctx) {
+      async handler(this: RefreshSessionServiceThis, ctx: RefreshSessionContext) {
         const p=ctx.params;
         if(!CONSENT_ID.test(p.consentGrantId||'')||
            (p.familyId!==undefined&&!ID.test(p.familyId))||
@@ -103,7 +160,7 @@ module.exports = {
         refreshToken: { type: 'string', min: 10 },
         dpopJkt: { type: 'string', min: 8 }
       },
-      async handler(ctx) {
+      async handler(this: RefreshSessionServiceThis, ctx: RefreshSessionContext) {
         const p=ctx.params;
         const tokenId=await this.redis.get(this.refreshTokenLookupKey(p.refreshToken));
         if(!tokenId||!ID.test(tokenId))invalid();
@@ -166,7 +223,7 @@ module.exports = {
     },
     revokeFamily: {
       params: {familyId:{type:'string',min:1}},
-      async handler(ctx) {
+      async handler(this: RefreshSessionServiceThis, ctx: RefreshSessionContext) {
         const familyId=ctx.params.familyId;
         if(!ID.test(familyId))invalid();
         // One durable marker immediately denies old AND successor tokens.
@@ -180,7 +237,7 @@ module.exports = {
     },
     introspectRefreshToken: {
       params: {refreshToken:{type:'string',min:10}},
-      async handler(ctx) {
+      async handler(this: RefreshSessionServiceThis, ctx: RefreshSessionContext) {
         const tokenId=await this.redis.get(
           this.refreshTokenLookupKey(ctx.params.refreshToken));
         if(!tokenId||!ID.test(tokenId))return null;
@@ -217,14 +274,14 @@ module.exports = {
     }
   },
   methods: {
-    tokenKey(id){return this.settings.tokenPrefix+':'+id;},
-    familyKey(id){return this.settings.familyPrefix+':'+id;},
-    revokedKey(id){return this.settings.revokedPrefix+':'+id;},
-    refreshTokenLookupKey(token){
+    tokenKey(this: RefreshSessionServiceThis, id: string){return this.settings.tokenPrefix+':'+id;},
+    familyKey(this: RefreshSessionServiceThis, id: string){return this.settings.familyPrefix+':'+id;},
+    revokedKey(this: RefreshSessionServiceThis, id: string){return this.settings.revokedPrefix+':'+id;},
+    refreshTokenLookupKey(this: RefreshSessionServiceThis, token: unknown){
       const hash=crypto.createHash('sha256').update(String(token),'utf8').digest('hex');
       return this.settings.tokenPrefix+':lookup:'+hash;
     },
-    encrypt(payload){
+    encrypt(this: RefreshSessionServiceThis, payload: unknown){
       const iv=crypto.randomBytes(12);
       const cipher=crypto.createCipheriv('aes-256-gcm',this.encKey,iv);
       const body=Buffer.from(JSON.stringify(payload),'utf8');
@@ -234,7 +291,7 @@ module.exports = {
         tag:tag.toString('base64url'),
         ciphertext:encrypted.toString('base64url')});
     },
-    decrypt(value){
+    decrypt(this: RefreshSessionServiceThis, value: string): RefreshRecord {
       const parsed=JSON.parse(value);
       const decipher=crypto.createDecipheriv('aes-256-gcm',this.encKey,
         Buffer.from(parsed.iv,'base64url'));
@@ -247,3 +304,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default OauthRefreshSessionService;

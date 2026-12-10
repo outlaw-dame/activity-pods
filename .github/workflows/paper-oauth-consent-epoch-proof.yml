@@ -4,17 +4,17 @@ on:
   pull_request:
     paths:
       - '.github/workflows/paper-oauth-consent-epoch-proof.yml'
-      - 'pod-provider/backend/services/oauth/oauth-api.service.js'
-      - 'pod-provider/backend/services/oauth/oauth-session-registry.service.js'
+      - 'pod-provider/backend/services/oauth/oauth-api.service.mts'
+      - 'pod-provider/backend/services/oauth/oauth-session-registry.service.mts'
       - 'pod-provider/backend/utils/oauth-browser-session-policy.mts'
-      - 'pod-provider/backend/services/oauth/oauth-consent.service.js'
-      - 'pod-provider/backend/services/oauth/oauth-consent-challenge.service.js'
-      - 'pod-provider/backend/services/oauth/oauth-par.service.js'
-      - 'pod-provider/backend/services/oauth/oauth-dpop-nonce.service.js'
-      - 'pod-provider/backend/services/oauth/oauth-code-store.service.js'
-      - 'pod-provider/backend/services/oauth/oauth-authorization.service.js'
-      - 'pod-provider/backend/services/oauth/oauth-token.service.js'
-      - 'pod-provider/backend/services/oauth/oauth-refresh-session.service.js'
+      - 'pod-provider/backend/services/oauth/oauth-consent.service.mts'
+      - 'pod-provider/backend/services/oauth/oauth-consent-challenge.service.mts'
+      - 'pod-provider/backend/services/oauth/oauth-par.service.mts'
+      - 'pod-provider/backend/services/oauth/oauth-dpop-nonce.service.mts'
+      - 'pod-provider/backend/services/oauth/oauth-code-store.service.mts'
+      - 'pod-provider/backend/services/oauth/oauth-authorization.service.mts'
+      - 'pod-provider/backend/services/oauth/oauth-token.service.mts'
+      - 'pod-provider/backend/services/oauth/oauth-refresh-session.service.mts'
       - 'pod-provider/backend/utils/oauth-refresh-atomic-policy.mts'
       - 'pod-provider/backend/scripts/proof-oauth-consent-refresh-redis.js'
       - 'pod-provider/backend/scripts/proof-oauth-frontchannel-single-use-redis.js'
@@ -80,17 +80,7 @@ jobs:
       - name: Syntax-check OAuth, replay and PDS authority
         run: |
           set -euo pipefail
-          node --check pod-provider/backend/services/oauth/oauth-api.service.js
-          node --check pod-provider/backend/services/oauth/oauth-session-registry.service.js
           node -e "require('./pod-provider/backend/utils/oauth-browser-session-policy.mts')"
-          node --check pod-provider/backend/services/oauth/oauth-consent.service.js
-          node --check pod-provider/backend/services/oauth/oauth-consent-challenge.service.js
-          node --check pod-provider/backend/services/oauth/oauth-par.service.js
-          node --check pod-provider/backend/services/oauth/oauth-dpop-nonce.service.js
-          node --check pod-provider/backend/services/oauth/oauth-code-store.service.js
-          node --check pod-provider/backend/services/oauth/oauth-authorization.service.js
-          node --check pod-provider/backend/services/oauth/oauth-token.service.js
-          node --check pod-provider/backend/services/oauth/oauth-refresh-session.service.js
           node -e "require('./pod-provider/backend/utils/oauth-refresh-atomic-policy.mts')"
           # Moleculer's fabric recursively loads every .js and .mts file in
           # services/!(utils)/**/*.{js,mts} as a service schema. Helpers must
@@ -118,6 +108,18 @@ jobs:
         run: |
           set -euo pipefail
           npm ci --prefix pod-provider/backend --ignore-scripts --no-audit --no-fund
+          # The OAuth services import moleculer, ioredis and jose, so they are
+          # loaded (node --check doesn't parse .mts) once the dependencies are installed.
+          node -e "require('./pod-provider/backend/services/oauth/oauth-api.service.mts')"
+          node -e "require('./pod-provider/backend/services/oauth/oauth-session-registry.service.mts')"
+          node -e "require('./pod-provider/backend/services/oauth/oauth-consent.service.mts')"
+          node -e "require('./pod-provider/backend/services/oauth/oauth-consent-challenge.service.mts')"
+          node -e "require('./pod-provider/backend/services/oauth/oauth-par.service.mts')"
+          node -e "require('./pod-provider/backend/services/oauth/oauth-dpop-nonce.service.mts')"
+          node -e "require('./pod-provider/backend/services/oauth/oauth-code-store.service.mts')"
+          node -e "require('./pod-provider/backend/services/oauth/oauth-authorization.service.mts')"
+          node -e "require('./pod-provider/backend/services/oauth/oauth-token.service.mts')"
+          node -e "require('./pod-provider/backend/services/oauth/oauth-refresh-session.service.mts')"
       - name: Verify production OAuth browser session signing and malformed cookie safety
         run: |
           set -euo pipefail

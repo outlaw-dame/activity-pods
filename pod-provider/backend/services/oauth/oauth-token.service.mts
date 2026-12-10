@@ -1,20 +1,112 @@
-const crypto = require('crypto');
-const { MoleculerError } = require('moleculer').Errors;
-const { SignJWT, importJWK, jwtVerify } = require('jose');
-const { nowEpochSec, parseIntWithBounds, parseBoolean } = require('../../utils/oauth-security.mts');
-const CONFIG = require('../../config/config');
-const pgEpoch = require('../../utils/oauth-pg-epoch-policy.mts');
+import { createRequire } from 'node:module';
+import crypto from 'crypto';
+import moleculer from 'moleculer';
+import { SignJWT, importJWK, jwtVerify } from 'jose';
+import type { JWK } from 'jose';
+import { nowEpochSec, parseIntWithBounds, parseBoolean } from '../../utils/oauth-security.mts';
+import * as pgEpoch from '../../utils/oauth-pg-epoch-policy.mts';
+
+/** The parameters of the actions. */
+interface TokenParams {
+  grant_type: string;
+  client_id: string;
+  redirect_uri?: string;
+  code?: string;
+  code_verifier?: string;
+  refresh_token?: string;
+  dpop_proof: string;
+  dpop_nonce?: string;
+  htm: string;
+  htu: string;
+  token: string;
+}
+/** The parts of a Moleculer Context the actions and the methods use. */
+interface TokenContext {
+  params: TokenParams;
+  call: <T = unknown>(action: string, params?: object) => Promise<T>;
+}
+/** The consent binding requireCurrentConsent checks. */
+interface ConsentBinding {
+  canonicalAccountId: unknown;
+  clientId: unknown;
+  scope: unknown;
+  consentGrantId: unknown;
+}
+/** An owner consent grant, as oauth-consent.get returns it. */
+interface ConsentGrant {
+  revoked?: boolean;
+  grantId?: string;
+  canonicalAccountId?: string;
+  clientId?: string;
+  scope?: string;
+}
+/** An authorization code's record, as oauth-code-store.consumeCode returns it. */
+interface CodeRecord {
+  clientId: string;
+  redirectUri: string;
+  canonicalAccountId: string;
+  did: string;
+  scope: string;
+  consentGrantId: string;
+  oauthPgRevision?: string;
+  dpopJkt: string;
+  codeChallenge: string;
+  codeChallengeMethod: string;
+}
+/** A rotated refresh token, as oauth-refresh-session.rotateRefreshToken returns it. */
+interface RotatedRefresh {
+  refreshToken: string;
+  did: string;
+  canonicalAccountId: string;
+  clientId: string;
+  scope: string;
+  consentGrantId: string;
+  oauthPgRevision?: string;
+}
+/** The session an access token is issued for. */
+interface AccessSession {
+  sub: string;
+  oauthPgRevision: string | null | undefined;
+  canonicalAccountId: string;
+  clientId: string;
+  scope: string;
+  consentGrantId: string;
+  dpopJkt: string;
+}
+/** The keys the jwk service returns. */
+interface JwkKeys {
+  publicJwk: JWK;
+  privateJwk: JWK;
+}
+/** The parts of the service the actions and the methods use. */
+interface TokenServiceThis {
+  settings: {
+    issuer: string;
+    resource: string;
+    audience: string;
+    accessTtlSec: number;
+    allowLocalhostHttp: boolean;
+  };
+  handleAuthorizationCode: (ctx: TokenContext, input: TokenParams, dpopJkt: string) => Promise<unknown>;
+  handleRefreshToken: (ctx: TokenContext, input: TokenParams, dpopJkt: string) => Promise<unknown>;
+  issueAccessToken: (session: AccessSession, ctx: TokenContext) => Promise<string>;
+}
+
+const { MoleculerError } = moleculer.Errors;
+// config/config.js is still CommonJS.
+const require = createRequire(import.meta.url);
+const CONFIG = require('../../config/config.js') as { BASE_URL?: string };
 
 const baseUrl = process.env.SEMAPPS_HOME_URL || CONFIG.BASE_URL || '';
 const CONSENT_GRANT=/^[A-Za-z0-9_-]{32}$/u;
-async function requireCurrentConsent(ctx,{canonicalAccountId,clientId,scope,consentGrantId}){
-  if(!CONSENT_GRANT.test(consentGrantId||'')){
+async function requireCurrentConsent(ctx: TokenContext,{canonicalAccountId,clientId,scope,consentGrantId}: ConsentBinding){
+  if(!CONSENT_GRANT.test((consentGrantId||'') as string)){
     throw new MoleculerError('Consent generation missing',400,'INVALID_GRANT');
   }
   // This is a READ of the owner-approved epoch, not cached session state.
   // Never issue a fresh token from an older consent that was revoked and
   // later reapproved under a new generation.
-  const grant=await ctx.call('oauth-consent.get',{canonicalAccountId,clientId});
+  const grant=await ctx.call<ConsentGrant | null>('oauth-consent.get',{canonicalAccountId,clientId});
   if(!grant||grant.revoked!==false||grant.grantId!==consentGrantId||
      grant.canonicalAccountId!==canonicalAccountId||
      grant.clientId!==clientId||grant.scope!==scope){
@@ -23,11 +115,11 @@ async function requireCurrentConsent(ctx,{canonicalAccountId,clientId,scope,cons
   return grant;
 }
 
-function base64UrlSha256(input) {
+function base64UrlSha256(input: unknown) {
   return crypto.createHash('sha256').update(String(input), 'utf8').digest('base64url');
 }
 
-module.exports = {
+export const OauthTokenService = {
   name: 'oauth-token',
   dependencies: ['oauth-code-store', 'oauth-refresh-session', 'oauth-dpop-nonce', 'oauth-consent', 'jwk'],
 
@@ -53,12 +145,12 @@ module.exports = {
         htm: { type: 'string', min: 1 },
         htu: { type: 'string', min: 1 }
       },
-      async handler(ctx) {
+      async handler(this: TokenServiceThis, ctx: TokenContext) {
         // Deny before spending an OAuth code, refresh family or DPoP nonce.
         // Only disposable PG/witness tests may exercise this unshipped issuer.
         pgEpoch.enabled();
         const input = ctx.params;
-        const proof = await ctx.call('oauth-dpop-nonce.verifyProof', {
+        const proof = await ctx.call<{ jkt: string }>('oauth-dpop-nonce.verifyProof', {
           proofJwt: input.dpop_proof,
           htm: input.htm,
           htu: input.htu,
@@ -82,9 +174,9 @@ module.exports = {
       params: {
         token: { type: 'string', min: 20 }
       },
-      async handler(ctx) {
+      async handler(this: TokenServiceThis, ctx: TokenContext) {
         const token = String(ctx.params.token).trim();
-        const { publicJwk } = await ctx.call('jwk.get');
+        const { publicJwk } = await ctx.call<JwkKeys>('jwk.get');
         const publicKey = await importJWK(publicJwk, String(publicJwk.alg || 'ES256'));
 
         try {
@@ -99,7 +191,7 @@ module.exports = {
           });
 
           const grantId=payload.consent_grant_id;
-          if(!CONSENT_GRANT.test(grantId||''))return {active:false};
+          if(!CONSENT_GRANT.test((grantId||'') as string))return {active:false};
           await requireCurrentConsent(ctx,{
             canonicalAccountId:payload.canonical_account_id,
             clientId:payload.client_id,scope:payload.scope,consentGrantId:grantId
@@ -128,12 +220,12 @@ module.exports = {
   },
 
   methods: {
-    async handleAuthorizationCode(ctx, input, dpopJkt) {
+    async handleAuthorizationCode(this: TokenServiceThis, ctx: TokenContext, input: TokenParams, dpopJkt: string) {
       if (!input.code || !input.code_verifier || !input.redirect_uri) {
         throw new MoleculerError('Missing authorization_code parameters', 400, 'INVALID_GRANT');
       }
 
-      const record = await ctx.call('oauth-code-store.consumeCode', { code: input.code });
+      const record = await ctx.call<CodeRecord>('oauth-code-store.consumeCode', { code: input.code });
       if (record.clientId !== input.client_id) {
         throw new MoleculerError('client_id mismatch for code', 400, 'INVALID_GRANT');
       }
@@ -168,7 +260,7 @@ module.exports = {
         dpopJkt
       }, ctx);
 
-      const refresh = await ctx.call('oauth-refresh-session.issueRefreshToken', {
+      const refresh = await ctx.call<{ refreshToken: string }>('oauth-refresh-session.issueRefreshToken', {
         did: record.did,
         canonicalAccountId: record.canonicalAccountId,
         clientId: record.clientId,
@@ -188,12 +280,12 @@ module.exports = {
       };
     },
 
-    async handleRefreshToken(ctx, input, dpopJkt) {
+    async handleRefreshToken(this: TokenServiceThis, ctx: TokenContext, input: TokenParams, dpopJkt: string) {
       if (!input.refresh_token) {
         throw new MoleculerError('Missing refresh_token', 400, 'INVALID_GRANT');
       }
 
-      const rotated = await ctx.call('oauth-refresh-session.rotateRefreshToken', {
+      const rotated = await ctx.call<RotatedRefresh>('oauth-refresh-session.rotateRefreshToken', {
         refreshToken: input.refresh_token,
         dpopJkt
       });
@@ -222,7 +314,7 @@ module.exports = {
       };
     },
 
-    async issueAccessToken(session, ctx) {
+    async issueAccessToken(this: TokenServiceThis, session: AccessSession, ctx: TokenContext) {
       // Internal callers cannot bypass the unreleased production issuer.
       pgEpoch.enabled();
       await requireCurrentConsent(ctx,session);
@@ -230,7 +322,7 @@ module.exports = {
       if(epoch!==null&&session.oauthPgRevision!==epoch){
         throw new MoleculerError('PostgreSQL OAuth epoch changed',400,'INVALID_GRANT');
       }
-      const { privateJwk } = await ctx.call('jwk.get');
+      const { privateJwk } = await ctx.call<JwkKeys>('jwk.get');
       const privateKey = await importJWK(privateJwk, String(privateJwk.alg || 'ES256'));
       const now = nowEpochSec();
 
@@ -253,3 +345,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default OauthTokenService;

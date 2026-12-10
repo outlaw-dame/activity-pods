@@ -74,6 +74,11 @@ export function hostedSpecialRightsEvidenceScope({owner,approval,acceptedAccessN
     requiredRights:group.rights.map(expand),optionalRights:[],
     selectedRights:acceptedSpecialRights.map(expand),manifestRevision:snapshot.requirements.revision});
 }
+// Shared fixed query generator for the storage-side permit and attestor.
+// No caller-provided SPARQL is accepted by the scope generator.
+export function fixedNativeSaiReadQuery(owner,app){
+  return exactRegistrationQuery({owner:https(owner),app:https(app)});
+}
 function exactRegistrationQuery(s){
   // Find all links on this registration, not merely the expected matching
   // group. OPTIONAL keeps missing identity/type/grant fields visible.

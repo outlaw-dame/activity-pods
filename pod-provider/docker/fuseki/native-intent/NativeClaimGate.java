@@ -122,7 +122,7 @@ public final class NativeClaimGate {
         }
     }
 
-    private static String single(HttpServletRequest req, String name, boolean required) throws IOException {
+    static String single(HttpServletRequest req, String name, boolean required) throws IOException {
         Enumeration<String> values = req.getHeaders(name);
         if (values == null || !values.hasMoreElements()) {
             if (required) throw refused();
@@ -148,6 +148,12 @@ public final class NativeClaimGate {
     public static void assertStorageScope(HttpServletRequest req) throws IOException {
         if (!env("PAPER_NATIVE_STORAGE_SERVICE_ID").equals(single(req,"X-Paper-Storage-Service",true)) ||
             !env("PAPER_FUSEKI_GENERATION_ID").equals(single(req,"X-Paper-Storage-Generation",true))) throw refused();
+    }
+    void assertReadClaim(String dataset,String reservation) throws IOException {
+        var intent=journal.recorded(dataset);
+        if (!intent.reservationId().equals(reservation) ||
+            !env("PAPER_NATIVE_STORAGE_SERVICE_ID").equals(intent.storageServiceId()) ||
+            !env("PAPER_FUSEKI_GENERATION_ID").equals(intent.storageGenerationId())) throw refused();
     }
     public static void assertLive(NativeCreationIntent.Intent intent) throws IOException {
         long now=System.currentTimeMillis();

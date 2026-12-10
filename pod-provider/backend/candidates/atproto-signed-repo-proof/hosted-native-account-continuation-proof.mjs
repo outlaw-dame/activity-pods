@@ -11,7 +11,7 @@ import {carFromBlocks,verifySignedEmptyRepo,makeTid} from './genesis.mjs';
 import {openReferencePlcFixture,buildReferenceProviderIdentity} from './reference-plc-signing-fixture.mjs';
 import {openHostedNativeSql} from './account-reservation-authority.mjs';
 import {openHostedConsentIssuer} from './hosted-consent-issuer.mjs';
-import {openHostedSaiAttestor} from './hosted-native-sai-attestor.mjs';
+import {openHostedSaiAttestor,openHostedSaiAttestorForProof} from './hosted-native-sai-attestor.mjs';
 import {makeHostedGenesisWorker,loadHostedGenesisWorkerConfig} from './hosted-genesis-worker-runtime.mjs';
 import {makeHostedManagedIdentityVerifier,loadHostedManagedIdentityVerifierConfig,openHostedManagedIdentityVerifier,verifyManagedPlcGenesis} from './hosted-managed-identity-verifier.mjs';
 import mode from '../../utils/paper-release-mode.js';
@@ -849,7 +849,13 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
     postgresDsn:'postgres://'+attestorLogin+':'+attestorPassword+'@'+importAuth.postgres.host+':5432/'+importAuth.postgres.database}),{mode:0o600});
   await nativePod.withSaiReader(scoped,async(reader)=>{
   let badNative=false,badSecondRead=false,withdrawDuringRead=false,reads=0,lastReadAdmission;
-  const nativeAttestor=await openHostedSaiAttestor({async readNativeSai(request){
+  let injected=0;
+  await assert.rejects(openHostedSaiAttestor({async readNativeSai(){injected++;return [];}}));
+  await assert.rejects(openHostedSaiAttestorForProof({async readNativeSai(){injected++;return [];}}));
+  assert.equal(injected,0);
+  const nativeAttestor=await openHostedSaiAttestorForProof({
+    fixtureOnly:plcFixtureEnv?.NODE_ENV==='test'&&plcFixtureEnv?.PAPER_HOSTED_NATIVE_SQL_FIXTURE==='confirmed',
+    async readNativeSai(request){
     reads++;
     assert.equal(request.ownerWebId,pendingInput.webId);assert.equal(request.dataset,grant.username);
     assert.equal(request.reservationId,settlement.reservationId);assert.equal(request.operationId,issuedOperation);
@@ -915,12 +921,16 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   finally{badSecondRead=false;}
   assert.equal((await root.query('SELECT state FROM paper_atproto_authority.consents WHERE owner_webid=$1',[pendingInput.webId])).rows[0].state,'pending');
   assert.equal((await genesis.projector.query(claimSql,claimArgs)).rowCount,0,'failed second read cannot enable genesis');
-  const beforeReads=reads;
-  const attested=await nativeAttestor.attest(evidenceInput);
+  // Successful activation must use the actual closed runtime factory,
+  // not the injected fault reader (which was used only for denials).
+  const runtimeAttestor=await openHostedSaiAttestor();
+  let attested;
+  try{attested=await runtimeAttestor.attest(evidenceInput);}finally{await runtimeAttestor.close();}
+  await assert.rejects(runtimeAttestor.attest(evidenceInput));
   assert.equal(attested.status,'evidence_only');assert.equal(attested.productionReady,false);
   assert.equal(attested.registrationUri,registration);assert.equal(attested.grantUri,grantUri);
-  assert.equal(reads-beforeReads,2);
-  console.log('HOSTED_EXACT_SAI_ATTESTATION realPg18=true pinnedTls=true scopedRole=true legacyAttestationDenied=true exactManifestBytes=true wrongOwnerDenied=true scopeWithdrawalDenied=true preReadCanonicalAdmission=true originalStorageGenerationBound=true withdrawnDuringReadDenied=true expiredReadAdmissionDenied=true doubleReadback=true actualOriginalJena=true signedIndependentReader=true nativeRegistrationFixture=true productionReleased=false');
+  assert.equal(injected,0);
+  console.log('HOSTED_EXACT_SAI_ATTESTATION realPg18=true pinnedTls=true scopedRole=true legacyAttestationDenied=true exactManifestBytes=true wrongOwnerDenied=true scopeWithdrawalDenied=true preReadCanonicalAdmission=true originalStorageGenerationBound=true withdrawnDuringReadDenied=true expiredReadAdmissionDenied=true doubleReadback=true actualOriginalJena=true signedIndependentReader=true closedRuntimeComposition=true injectedRuntimeReaderDenied=true nativeRegistrationFixture=true productionReleased=false');
   });
   await withdrawAttestor();try{assert.equal((await genesis.projector.query(claimSql,claimArgs)).rowCount,0);}finally{await attestorScope();}
   await withdrawIssuer();try{assert.equal((await genesis.projector.query(claimSql,claimArgs)).rowCount,0);}finally{await issuerScope();}

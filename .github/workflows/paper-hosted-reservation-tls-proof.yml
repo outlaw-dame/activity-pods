@@ -80,6 +80,9 @@ on:
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/pg-hosted-journal-bound-consent.sql'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-consent-issuer.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-native-pod-data.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-native-webid-proof.mjs'
+      - 'pod-provider/backend/services/utils/solid-storage-root.mts'
+      - 'pod-provider/backend/services/solid/storage.mts'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-storage-role-config.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-provider-role-config.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/fixed-origin-pds-https.mjs'
@@ -160,6 +163,32 @@ jobs:
         run: npm ci --prefix pod-provider/backend/candidates/atproto-signed-repo-proof --ignore-scripts --no-audit --no-fund
       - name: Install locked SemApps assembler dependencies
         run: npm ci --prefix pod-provider/backend --ignore-scripts --no-audit --no-fund
+      # The native WebID/LDP package imports the image processor, even
+      # though this proof does not process media. Keep the locked install,
+      # build only the required native addon, and fail before storage setup
+      # if the actual service modules cannot load.
+      - name: Install system libvips for the locked Sharp native addon
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends libvips-dev pkg-config build-essential python3
+          pkg-config --modversion vips-cpp
+      - name: Build locked Sharp and load-check actual native handlers
+        working-directory: pod-provider/backend
+        env:
+          SHARP_FORCE_GLOBAL_LIBVIPS: '1'
+          npm_config_build_from_source: 'true'
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            if npm rebuild sharp --ignore-scripts=false --foreground-scripts; then break; fi
+            if [ "$attempt" -eq 3 ]; then exit 1; fi
+            sleep $(( 2 ** attempt ))
+          done
+          node -e "const s=require('sharp'),v=require('sharp/package.json').version; if(v!==require('./package-lock.json').packages['node_modules/sharp'].version) throw Error('Sharp package version drift'); s({create:{width:1,height:1,channels:3,background:'white'}}).raw().toBuffer().then(b=>{if(b.length!==3||!b.every(x=>x===255))throw Error('Native Sharp output mismatch'); console.log('Native Sharp ready',v,'libvips',s.versions.vips)}).catch(e=>{console.error(e.message);process.exitCode=1})"
+          npm run postinstall
+          node -e "for(const [pkg,exportName] of [['@semapps/webid','WebIdService'],['@semapps/ldp','LdpResourceService'],['@semapps/ldp','LdpContainerService'],['@semapps/ldp','ControlledContainerMixin'],['@semapps/jsonld','JsonLdParserService'],['@semapps/triplestore','TripleStoreService']]) {if(!require(pkg)[exportName]?.actions) throw Error('Missing actual native schema '+exportName)}"
+          git diff --exit-code -- package.json package-lock.json
       - name: Prepare persistent disposable Jena with isolated credentials
         run: |
           set -euo pipefail

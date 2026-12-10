@@ -16,6 +16,7 @@ import {makeHostedManagedIdentityVerifier,loadHostedManagedIdentityVerifierConfi
 import mode from '../../utils/paper-release-mode.js';
 import deployment from '../../utils/paper-deployment-scope.js';
 import {hashNativeSignupPassword} from './hosted-native-account-continuation.mjs';
+import {proveHostedNativeWebId} from './hosted-native-webid-proof.mjs';
 import {openHostedNativeProviderWriters,loadHostedNativeProviderConfig} from './hosted-native-provider-runtime.mjs';
 const require=createRequire(import.meta.url);
 const schema='paper_account_reservation_proof';
@@ -313,8 +314,14 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   await nativePod.withDataScope(scoped,async(access)=>{
     await assert.rejects(access.exists(grant.username));
   },{storageGenerationId:crypto.randomUUID()});
-  console.log('HOSTED_NATIVE_SEMAPPS_TRANSPORT realPg18=true actualOriginalJena=true actualSemAppsQueryAndUpdate=true pinnedTls=true exactSettledGeneration=true wrongOwnerAndDatasetDenied=true externalSparqlDenied=true scopeAndAuthorizationWithdrawalDenied=true nativeWebIdAndSaiStillFixtures=true productionReleased=false');
-  const bound=await scoped.attachWebId({accountUri:outcome.accountUri,webId:scoped.expectedWebId});
+  console.log('HOSTED_NATIVE_SEMAPPS_TRANSPORT realPg18=true actualOriginalJena=true actualSemAppsQueryAndUpdate=true pinnedTls=true exactSettledGeneration=true wrongOwnerAndDatasetDenied=true externalSparqlDenied=true scopeAndAuthorizationWithdrawalDenied=true nativeWebIdNotYetExecuted=true nativeSaiStillFixture=true productionReleased=false');
+  // Continue the same original native account. Execute actual Solid/WebID/LDP
+  // handlers before attaching the WebID; no second dataset or handwritten RDF.
+  const nativeWebId=await nativePod.withDataScope(scoped,access=>proveHostedNativeWebId({claim:scoped,access,
+    fixtureOnly:plcFixtureEnv?.NODE_ENV==='test'&&plcFixtureEnv?.PAPER_HOSTED_NATIVE_SQL_FIXTURE==='confirmed'}));
+  await nativePod.assertOriginalVolume();
+  const bound=await scoped.attachWebId({accountUri:outcome.accountUri,webId:nativeWebId});
+  console.log('HOSTED_NATIVE_WEBID_HANDLERS actualSolidRoot=true actualWebIdAction=true actualLdpCreateGet=true actualOriginalJena=true exactNativeAccount=true registryAndEventDeliveryFixtures=true nativeSaiStillFixture=true productionReleased=false');
   assert.equal(bound.webId,scoped.expectedWebId);await scoped.current();
   await assert.rejects(scoped.attachWebId({accountUri:outcome.accountUri,webId:scoped.expectedWebId}),denied);
   await assert.rejects(identityTwo.claim(input),denied);
@@ -338,7 +345,7 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   await withdrawIdentity();await assert.rejects(scoped.current());
   await assert.rejects(two.recover(args),denied);
   console.log('HOSTED_NATIVE_ACCOUNT_RECOVERY realPg18=true verifiedTls=true exactCommittedRow=true wrongRequestDenied=true noHashReadback=true noRecreation=true consumedIdentityFenceDenied=true productionReleased=false');
-  console.log('HOSTED_NATIVE_IDENTITY_ADMISSION realPg18=true verifiedTls=true sameNativeAccount=true oneIdentityDispatch=true exactWebIdBinding=true wrongOwnerDenied=true replayDenied=true scopeWithdrawalDenied=true syntheticWebIdAttachment=true noIdentityActivation=true productionReleased=false');
+  console.log('HOSTED_NATIVE_IDENTITY_ADMISSION realPg18=true verifiedTls=true sameNativeAccount=true oneIdentityDispatch=true exactWebIdBinding=true wrongOwnerDenied=true replayDenied=true scopeWithdrawalDenied=true actualNativeWebIdHandlerAttachment=true registryAndEventDeliveryFixtures=true noIdentityActivation=true productionReleased=false');
   // Same reserved native account, actual hosted lookup. The identity
   // binding below is synthetic, not an assertion that AP/PLC was executed.
   await identityScope();

@@ -82,7 +82,8 @@ function exactRegistrationQuery(s){
     'PREFIX i: <'+INTEROP+'>',
     'PREFIX apods: <'+APODS+'>',
     'SELECT ?registrySet ?registry ?registration ?registrationType ?grant ?grantType',
-    ' ?registeredBy ?registeredAgent ?grantedBy ?grantee ?need ?right ?dataGrant ?orphanGrant ?orphanDataGrant ?orphanRegistration WHERE {',
+    ' ?registeredBy ?registeredAgent ?grantedBy ?grantee ?need ?right ?dataGrant ?orphanGrant ?orphanDataGrant ?orphanRegistration',
+    ' ?authorizationRegistry ?authorization ?authorizationType ?authorizationOwner ?authorizationApp ?authorizationNeed ?authorizationRight ?dataAuthorization ?orphanAuthorization ?orphanDataAuthorization WHERE {',
     ' <'+s.owner+'> i:hasRegistrySet ?registrySet .',
     ' ?registrySet i:hasAgentRegistry ?registry .',
     ' ?registry i:hasApplicationRegistration ?registration .',
@@ -98,6 +99,20 @@ function exactRegistrationQuery(s){
     '   OPTIONAL { ?grant apods:hasSpecialRights ?right . }',
     '   OPTIONAL { ?grant i:hasDataGrant ?dataGrant . }',
     ' }',
+    ' OPTIONAL { ?registrySet i:hasAuthorizationRegistry ?authorizationRegistry .',
+    '   OPTIONAL { ?authorizationRegistry i:hasAccessAuthorization ?authorization .',
+    '     ?authorization i:grantee <'+s.app+'> .',
+    '     OPTIONAL { ?authorization a i:AccessAuthorization . BIND(i:AccessAuthorization AS ?authorizationType) }',
+    '     OPTIONAL { ?authorization i:grantedBy ?authorizationOwner . }',
+    '     OPTIONAL { ?authorization i:grantee ?authorizationApp . }',
+    '     OPTIONAL { ?authorization i:hasAccessNeedGroup ?authorizationNeed . }',
+    '     OPTIONAL { ?authorization apods:hasSpecialRights ?authorizationRight . }',
+    '     OPTIONAL { ?authorization i:hasDataAuthorization ?dataAuthorization . }',
+    '   }',
+    ' }',
+    ' OPTIONAL { ?orphanAuthorization a i:AccessAuthorization ; i:grantedBy <'+s.owner+'> ; i:grantee <'+s.app+'> .',
+    '   FILTER (!BOUND(?authorization) || ?orphanAuthorization != ?authorization) }',
+    ' OPTIONAL { ?orphanDataAuthorization a i:DataAuthorization ; i:dataOwner <'+s.owner+'> ; i:grantee <'+s.app+'> . }',
     ' OPTIONAL { ?orphanGrant a i:AccessGrant ; i:grantedBy <'+s.owner+'> ; i:grantee <'+s.app+'> .',
     '   FILTER NOT EXISTS { ?registration i:hasAccessGrant ?orphanGrant } }',
     ' OPTIONAL { ?orphanDataGrant a i:DataGrant ; i:dataOwner <'+s.owner+'> ; i:grantee <'+s.app+'> . }',
@@ -150,7 +165,8 @@ export function verifyNativeSaiEvidence(bindings,config){guard();return verifyEv
 function verifyEvidence(bindings,s){
   if(!Array.isArray(bindings)||bindings.length<1||bindings.length>MAX_ROWS)fail();
   const registrations=new Set(),grants=new Set(),rights=new Set();
-  const registrySets=new Set(),registries=new Set();
+  const registrySets=new Set(),registries=new Set(),authorizationRegistries=new Set(),authorizations=new Set();
+  const authorizationRights=new Set(),pairs=new Set();
   const allow=new Set([...s.requiredRights,...s.optionalRights]);
   for(const row of bindings){
     const registration=https(bindingUri(row,'registration'));
@@ -161,6 +177,19 @@ function verifyEvidence(bindings,s){
          bindingUri(row,'registrationType')!==INTEROP+'ApplicationRegistration'||
          bindingUri(row,'grantType')!==INTEROP+'AccessGrant'||
          ['dataGrant','orphanGrant','orphanDataGrant','orphanRegistration'].some(k=>row[k]!==undefined))fail();
+      const authorizationRegistry=https(bindingUri(row,'authorizationRegistry'));
+      const authorization=https(bindingUri(row,'authorization'));
+      if(!authorizationRegistry.startsWith(s.owner+'/')||!authorization.startsWith(s.owner+'/')||
+         bindingUri(row,'authorizationType')!==INTEROP+'AccessAuthorization'||
+         bindingUri(row,'authorizationOwner')!==s.owner||bindingUri(row,'authorizationApp')!==s.app||
+         bindingUri(row,'authorizationNeed')!==s.needGroup||
+         ['dataAuthorization','orphanAuthorization','orphanDataAuthorization'].some(k=>row[k]!==undefined))fail();
+      const authorizationRight=bindingUri(row,'authorizationRight'),grantRight=bindingUri(row,'right');
+      if(!allow.has(authorizationRight)||!allow.has(grantRight))fail();
+      const pair=JSON.stringify([grantRight,authorizationRight]);
+      if(pairs.has(pair))fail();
+      pairs.add(pair);authorizationRights.add(authorizationRight);
+      authorizationRegistries.add(authorizationRegistry);authorizations.add(authorization);
       registrySets.add(registrySet);registries.add(registry);
     }
     // Bound every row, not just one randomly selected matching grant.
@@ -174,7 +203,7 @@ function verifyEvidence(bindings,s){
     registrations.add(registration);grants.add(grant);
     if(row.right!==undefined){
       const right=bindingUri(row,'right');
-      if(!allow.has(right)||rights.has(right))fail();
+      if(!allow.has(right)||(s.selectedRights===undefined&&rights.has(right)))fail();
       rights.add(right);
     }
   }
@@ -183,11 +212,16 @@ function verifyEvidence(bindings,s){
   const registration=[...registrations][0],grant=[...grants][0];
   const exact=s.selectedRights!==undefined;
   if(exact&&(registrySets.size!==1||registries.size!==1||
-     rights.size!==s.selectedRights.length||s.selectedRights.some(r=>!rights.has(r))))fail();
+     authorizationRegistries.size!==1||authorizations.size!==1||
+     new Set([registration,grant,[...authorizations][0]]).size!==3||
+     rights.size!==s.selectedRights.length||authorizationRights.size!==s.selectedRights.length||
+     s.selectedRights.some(r=>!rights.has(r)||!authorizationRights.has(r))||
+     pairs.size!==s.selectedRights.length*s.selectedRights.length))fail();
   const canonical=JSON.stringify([s.owner,s.app,s.needGroup,registration,
-    grant,[...rights].sort(),...(exact?[s.manifestRevision,[...registrySets][0],[...registries][0]]:[])]);
+    grant,[...rights].sort(),...(exact?[s.manifestRevision,[...registrySets][0],[...registries][0],
+      [...authorizationRegistries][0],[...authorizations][0],[...authorizationRights].sort()]:[])]);
   const digest=crypto.createHash('sha256')
-    .update(exact?'paper:protected-native-sai:readback:v2\0':'paper:protected-native-sai:readback:v1\0')
+    .update(exact?'paper:protected-native-sai:readback:v3\0':'paper:protected-native-sai:readback:v1\0')
     .update(canonical).digest();
   return Object.freeze({owner:s.owner,app:s.app,registration,grant,
     rights:Object.freeze([...rights].sort()),digest});

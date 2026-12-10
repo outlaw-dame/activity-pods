@@ -157,15 +157,35 @@ const approval=manifest.normalizeHostedManifest({appUri:app,clientId:app,callbac
 test('exact hosted readback consumes approved revision and refuses extra or hidden native rights',()=>{
  const exact=hostedSpecialRightsEvidenceScope({owner,approval,acceptedAccessNeeds:[],acceptedSpecialRights:compactRights});
  const I='http://www.w3.org/ns/solid/interop#';
- const rows=valid().map(r=>({...r,registrySet:uri(owner+'/registry-set'),registry:uri(owner+'/agent-registry'),
-   registrationType:uri(I+'ApplicationRegistration'),grantType:uri(I+'AccessGrant')}));
+ const rows=valid().flatMap(r=>required.map(authorizationRight=>({...r,
+   registrySet:uri(owner+'/registry-set'),registry:uri(owner+'/agent-registry'),
+   registrationType:uri(I+'ApplicationRegistration'),grantType:uri(I+'AccessGrant'),
+   authorizationRegistry:uri(owner+'/authorization-registry'),authorization:uri(owner+'/data/authorizations/a1'),
+   authorizationType:uri(I+'AccessAuthorization'),authorizationOwner:uri(owner),authorizationApp:uri(app),
+   authorizationNeed:uri(needGroup),authorizationRight:uri(authorizationRight)})));
  assert.equal(exact.manifestRevision,approval.requirements.revision);
  assert.equal(verifyNativeSaiEvidence(rows,exact).grant,grant);
  assert.notDeepEqual(verifyNativeSaiEvidence(rows,exact).digest,verifyNativeSaiEvidence(valid(),scope).digest);
  const query=queryNativeSaiEvidence(exact);
  assert(!query.includes('i:hasAccessNeedGroup <'+needGroup+'>'));
  assert.match(query,/orphanGrant/);
+ assert.match(query,/hasAuthorizationRegistry/);
+ assert.match(query,/orphanDataAuthorization/);
+ assert.deepEqual(verifyNativeSaiEvidence([...rows].reverse(),exact).digest,verifyNativeSaiEvidence(rows,exact).digest);
+ assert.notDeepEqual(verifyNativeSaiEvidence(rows.map(r=>({...r,authorization:uri(owner+'/data/authorizations/a2')})),exact).digest,verifyNativeSaiEvidence(rows,exact).digest);
  for(const bad of [
+  rows.slice(1),
+  [...rows,rows[0]],
+  rows.map(r=>({...r,authorization:undefined})),
+  rows.map(r=>({...r,authorizationRegistry:undefined})),
+  rows.map(r=>({...r,authorizationOwner:uri(owner+'/other')})),
+  rows.map(r=>({...r,authorizationApp:uri(app+'/other')})),
+  rows.map(r=>({...r,authorizationNeed:uri(app+'/other')})),
+  rows.map(r=>({...r,authorizationRight:uri(prefix+'UpdateWebId')})),
+  rows.map(r=>({...r,authorization:uri(grant)})),
+  [{...rows[0],dataAuthorization:uri(owner+'/data-auth')},...rows.slice(1)],
+  [{...rows[0],orphanAuthorization:uri(owner+'/orphan-auth')},...rows.slice(1)],
+  [{...rows[0],orphanDataAuthorization:uri(owner+'/orphan-data-auth')},...rows.slice(1)],
   [...rows,{...rows[0],grant:uri(owner+'/other-grant'),need:uri(app+'/other-group')}],
   [{...rows[0],grantType:undefined},...rows.slice(1)],
   [{...rows[0],dataGrant:uri(owner+'/data-grant')},...rows.slice(1)],

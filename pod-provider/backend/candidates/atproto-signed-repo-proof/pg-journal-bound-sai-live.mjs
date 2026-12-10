@@ -95,9 +95,17 @@ const needGroup='https://app-e2e.test:3443/access-need';
 function nativeGraph(actor){
  const registry=actor.owner+'/data/agent-registry';
  const set=actor.owner+'/data/registry-set';
+ const authorizationRegistry=actor.owner+'/data/authorization-registry',authorization=actor.owner+'/data/access-authorizations/native';
  return [
    iri(actor.owner)+' '+iri(INTEROP+'hasRegistrySet')+' '+iri(set)+' .',
    iri(set)+' '+iri(INTEROP+'hasAgentRegistry')+' '+iri(registry)+' .',
+   iri(set)+' '+iri(INTEROP+'hasAuthorizationRegistry')+' '+iri(authorizationRegistry)+' .',
+   iri(authorizationRegistry)+' '+iri(INTEROP+'hasAccessAuthorization')+' '+iri(authorization)+' .',
+   iri(authorization)+' a '+iri(INTEROP+'AccessAuthorization')+' ;',
+   ' '+iri(INTEROP+'grantedBy')+' '+iri(actor.owner)+' ;',
+   ' '+iri(INTEROP+'grantee')+' '+iri(app)+' ;',
+   ' '+iri(INTEROP+'hasAccessNeedGroup')+' '+iri(needGroup)+' ;',
+   ' '+iri(APODS+'hasSpecialRights')+' '+nativeRights.map(iri).join(', ')+' .',
    iri(registry)+' '+iri(INTEROP+'hasApplicationRegistration')+' '+iri(actor.registration)+' .',
    iri(actor.registration)+' a '+iri(INTEROP+'ApplicationRegistration')+' ;',
    ' '+iri(INTEROP+'registeredBy')+' '+iri(actor.owner)+' ;',
@@ -328,6 +336,20 @@ try{
   await projectJena('INSERT DATA { '+orphan+' }');
   try{await assert.rejects(trusted.inspect(),{code:'SAI_ACTIVATION_EVIDENCE_INVALID'});}
   finally{await projectJena('DELETE DATA { '+orphan+' }');}
+  const authorization=owner.owner+'/data/access-authorizations/native';
+  const authorizationRegistry=owner.owner+'/data/authorization-registry';
+  const attachment=iri(authorizationRegistry)+' '+iri(INTEROP+'hasAccessAuthorization')+' '+iri(authorization)+' .';
+  await projectJena('DELETE DATA { '+attachment+' }');
+  try{await assert.rejects(trusted.inspect(),{code:'SAI_ACTIVATION_EVIDENCE_INVALID'});}
+  finally{await projectJena('INSERT DATA { '+attachment+' }');}
+  const excess=iri(authorization)+' '+iri(APODS+'hasSpecialRights')+' '+iri(APODS+'UpdateWebId')+' .';
+  await projectJena('INSERT DATA { '+excess+' }');
+  try{await assert.rejects(trusted.inspect(),{code:'SAI_ACTIVATION_EVIDENCE_INVALID'});}
+  finally{await projectJena('DELETE DATA { '+excess+' }');}
+  const orphanAuthorization=iri(extra)+' a '+iri(INTEROP+'AccessAuthorization')+' ; '+iri(INTEROP+'grantedBy')+' '+iri(owner.owner)+' ; '+iri(INTEROP+'grantee')+' '+iri(app)+' .';
+  await projectJena('INSERT DATA { '+orphanAuthorization+' }');
+  try{await assert.rejects(trusted.inspect(),{code:'SAI_ACTIVATION_EVIDENCE_INVALID'});}
+  finally{await projectJena('DELETE DATA { '+orphanAuthorization+' }');}
   const independentlyRead=await trusted.inspect();
   assert.equal(independentlyRead.registration,owner.registration);
   assert.equal(independentlyRead.grant,owner.grant);

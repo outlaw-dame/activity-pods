@@ -768,14 +768,19 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   await fs.writeFile(attestorPath,JSON.stringify({appClientId:grant.appClientId,
     postgresDsn:'postgres://'+attestorLogin+':'+attestorPassword+'@'+importAuth.postgres.host+':5432/'+importAuth.postgres.database}),{mode:0o600});
   const binding=value=>({type:'uri',value});
-  const nativeRows=()=>mandatoryRights.map(right=>({
+  const nativeRows=()=>mandatoryRights.flatMap(right=>mandatoryRights.map(authorizationRight=>({
     registrySet:binding(pendingInput.webId+'/data/registry-set'),registry:binding(pendingInput.webId+'/data/agent-registry'),
     registration:binding(registration),registrationType:binding(interop+'ApplicationRegistration'),
     grant:binding(grantUri),grantType:binding(interop+'AccessGrant'),
     registeredBy:binding(pendingInput.webId),registeredAgent:binding(grant.appClientId),
     grantedBy:binding(pendingInput.webId),grantee:binding(grant.appClientId),
-    need:binding(approval.manifest.groups[0].uri),right:binding(apods+right.slice(6))
-  }));
+    need:binding(approval.manifest.groups[0].uri),right:binding(apods+right.slice(6)),
+    authorizationRegistry:binding(pendingInput.webId+'/data/authorization-registry'),
+    authorization:binding(pendingInput.webId+'/data/access-authorizations/native'),
+    authorizationType:binding(interop+'AccessAuthorization'),authorizationOwner:binding(pendingInput.webId),
+    authorizationApp:binding(grant.appClientId),authorizationNeed:binding(approval.manifest.groups[0].uri),
+    authorizationRight:binding(apods+authorizationRight.slice(6))
+  })));
   let badNative=false,badSecondRead=false,reads=0;
   const nativeAttestor=await openHostedSaiAttestor({async readNativeSai(request){
     reads++;

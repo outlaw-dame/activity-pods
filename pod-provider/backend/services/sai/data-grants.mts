@@ -1,13 +1,7 @@
-import { createRequire } from 'node:module';
 import { findScopedRecord } from '../utils/sai-scoped-lookup.mts';
 import type { ScopedLookupService } from '../utils/sai-scoped-lookup.mts';
 import { ControlledContainerMixin } from '@semapps/ldp';
-
-const require = createRequire(import.meta.url);
-// services/utils/atproto-sai-native-fence.js is still CommonJS.
-const { beforeSaiMutation } = require('../utils/atproto-sai-native-fence.js') as {
-  beforeSaiMutation: (ctx: DataGrantsContext, kind: string, resource: unknown, operation: string) => Promise<unknown>;
-};
+import { beforeSaiMutation } from '../utils/atproto-sai-native-fence.mts';
 
 /** The parameters of the actions and of the ControlledContainerMixin actions the hooks wrap. */
 interface DataGrantsParams {

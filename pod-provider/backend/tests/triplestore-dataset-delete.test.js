@@ -112,7 +112,7 @@ describe('Pod dataset deletion through the store admin API', () => {
     try {
       let schema;
       jest.isolateModules(() => {
-        schema = require('../services/core/triplestore');
+        ({ ProviderTripleStoreService: schema } = require('../services/core/triplestore.mts'));
       });
       const broker = new ServiceBroker({ logger: false });
       broker.createService(schema);

@@ -175,7 +175,7 @@ const scenario = async enabled => {
     await record('application with Append: PATCH that only adds', 'allowed', () =>
       patch(APP, `INSERT DATA { ${triple(uri, 'added by app')} }`)
     );
-    // The rights services/sai/data-authorizations.js provisions for an append-only data grant on a container
+    // The rights services/sai/data-authorizations.mts provisions for an append-only data grant on a container
     const APPEND_APP = 'https://append-app.example/app';
     await broker.call('webacl.resource.addRights', {
       resourceUri: `${BASE}notes`,

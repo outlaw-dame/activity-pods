@@ -37,7 +37,7 @@ async function ok(label, fn) {
 // ─── module under test ──────────────────────────────────────────────────────
 
 // We load the modules fresh for each test so that mocks apply cleanly. The
-// resolver and the dereferencer are ES modules (.mts): deleting their
+// resolver, the dereferencer and the processor are ES modules (.mts): deleting their
 // require.cache entry does not reload them, so each case imports a new module
 // instance instead (a query string gives a new instance).
 let loadCount = 0;
@@ -54,6 +54,9 @@ async function loadResolver() {
 }
 async function loadDereferencer() {
   return (await freshImport('services/core/fep-4adb-dereferencer.mts')).default;
+}
+async function loadProcessor() {
+  return (await freshImport('services/core/fep-4adb-processor.mts')).default;
 }
 
 // Build a minimal Moleculer-like service instance from a module definition.
@@ -386,8 +389,7 @@ function makeCtx(broker, params = {}) {
       }
     };
 
-    delete require.cache[require.resolve('./services/core/fep-4adb-processor')];
-    const procMod = require('./services/core/fep-4adb-processor');
+    const procMod = await loadProcessor();
     const svc = instantiate(procMod, broker);
 
     const ctx = makeCtx(broker, { identifier: 'mymath.rocks', contextDomain: null });
@@ -397,8 +399,7 @@ function makeCtx(broker, params = {}) {
   });
 
   await ok('passes through HTTP URIs unchanged', async () => {
-    delete require.cache[require.resolve('./services/core/fep-4adb-processor')];
-    const procMod = require('./services/core/fep-4adb-processor');
+    const procMod = await loadProcessor();
     const svc = instantiate(procMod, {});
 
     const ctx = makeCtx({}, { identifier: OBJECT_URI, contextDomain: null });
@@ -420,8 +421,7 @@ function makeCtx(broker, params = {}) {
       }
     };
 
-    delete require.cache[require.resolve('./services/core/fep-4adb-processor')];
-    const procMod = require('./services/core/fep-4adb-processor');
+    const procMod = await loadProcessor();
     const svc = instantiate(procMod, broker);
 
     const ctx = makeCtx(broker, {
@@ -443,8 +443,7 @@ function makeCtx(broker, params = {}) {
       }
     };
 
-    delete require.cache[require.resolve('./services/core/fep-4adb-processor')];
-    const procMod = require('./services/core/fep-4adb-processor');
+    const procMod = await loadProcessor();
     const svc = instantiate(procMod, broker);
 
     const ctx = makeCtx(broker, {

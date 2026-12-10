@@ -1,12 +1,48 @@
-const fs = require('fs');
-const path = require('path');
-const ApiGatewayService = require('moleculer-web');
-const { optimizeApiRouteOrder, prioritizeExplicitAliases } = require('../utils/api-route-ordering.mts');
-const { Errors: E } = require('moleculer-web');
-const WebSocketMixin = require('../mixins/websocket');
-const CONFIG = require('../config/config');
+import { createRequire } from 'node:module';
+import fs from 'fs';
+import path from 'path';
+import ApiGatewayService from 'moleculer-web';
+import { optimizeApiRouteOrder, prioritizeExplicitAliases } from '../utils/api-route-ordering.mts';
+import type { ApiGateway } from '../utils/api-route-ordering.mts';
 
-module.exports = {
+/**
+ * moleculer-web's errors and the gateway method the service overrides, as the service uses them. Its declarations
+ * give UnAuthorizedError a data parameter, which the service leaves out.
+ */
+interface ApiGatewayUsed {
+  Errors: {
+    UnAuthorizedError: new (type: string) => Error;
+    ERR_NO_TOKEN: string;
+  };
+  methods: { optimizeAliasesOrder: (this: ApiServiceThis) => void };
+}
+const { Errors: E } = ApiGatewayService as unknown as ApiGatewayUsed;
+// The WebSocket mixin and config/config.js are still CommonJS.
+const require = createRequire(import.meta.url);
+const WebSocketMixin = require('../mixins/websocket.js') as Record<string, unknown>;
+const CONFIG = require('../config/config.js') as { BASE_URL: string; PORT: unknown; FRONTEND_URL: string };
+
+/** The parts of a Moleculer Context the actions and the methods use. */
+interface ApiContext {
+  meta: {
+    $responseType?: string;
+    $statusCode?: number;
+    $location?: string;
+    webId?: unknown;
+    httpSignatureActor?: string;
+  };
+  call: <T = unknown>(action: string, params: Record<string, unknown>) => Promise<T>;
+}
+/** The parts of the HTTP request the methods read. */
+interface ApiRequest {
+  headers: { signature?: string; authorization?: string };
+}
+/** The parts of the service the methods use. */
+interface ApiServiceThis extends ApiGateway {
+  markSignedRequest: (ctx: ApiContext) => void;
+}
+
+export const ApiService = {
   mixins: [ApiGatewayService, WebSocketMixin],
   settings: {
     // Preserve the production default while allowing isolated benchmark runs
@@ -38,17 +74,17 @@ module.exports = {
     ]
   },
   actions: {
-    favicon(ctx) {
+    favicon(ctx: ApiContext) {
       ctx.meta.$responseType = 'image/x-icon';
-      return fs.readFileSync(path.resolve(__dirname, '../static/favicon.ico'));
+      return fs.readFileSync(path.resolve(import.meta.dirname, '../static/favicon.ico'));
     },
-    redirectToFront(ctx) {
+    redirectToFront(ctx: ApiContext) {
       ctx.meta.$statusCode = 302;
       ctx.meta.$location = CONFIG.FRONTEND_URL;
     }
   },
   methods: {
-    async authenticate(ctx, route, req, res) {
+    async authenticate(this: ApiServiceThis, ctx: ApiContext, route: unknown, req: ApiRequest, res: unknown) {
       if (req.headers.signature) {
         const result = await ctx.call('signature.authenticate', { route, req, res });
         this.markSignedRequest(ctx);
@@ -56,7 +92,7 @@ module.exports = {
       }
       const token = req.headers.authorization?.split(' ')[1];
       if (token) {
-        const payload = await ctx.call('auth.jwt.decodeToken', { token });
+        const payload = await ctx.call<{ azp?: unknown } | null | undefined>('auth.jwt.decodeToken', { token });
         if (payload?.azp) {
           // This is a OIDC provider-generated ID token
           return ctx.call('solid-oidc.authenticate', { route, req, res });
@@ -68,7 +104,7 @@ module.exports = {
       ctx.meta.webId = 'anon';
       return null;
     },
-    async authorize(ctx, route, req, res) {
+    async authorize(this: ApiServiceThis, ctx: ApiContext, route: unknown, req: ApiRequest, res: unknown) {
       if (req.headers.signature) {
         const result = await ctx.call('signature.authorize', { route, req, res });
         this.markSignedRequest(ctx);
@@ -76,7 +112,7 @@ module.exports = {
       }
       const token = req.headers.authorization?.split(' ')[1];
       if (token) {
-        const payload = await ctx.call('auth.jwt.decodeToken', { token });
+        const payload = await ctx.call<{ azp?: unknown } | null | undefined>('auth.jwt.decodeToken', { token });
         if (payload?.azp) {
           // This is a OIDC provider-generated ID token
           return ctx.call('solid-oidc.authorize', { route, req, res });
@@ -89,7 +125,7 @@ module.exports = {
     },
     // Remember which identity came from a verified HTTP signature (signed fetch), so that
     // middlewares/block-enforcement.mts can answer the pod owner's blocked actors with a 404.
-    markSignedRequest(ctx) {
+    markSignedRequest(ctx: ApiContext) {
       const { webId } = ctx.meta;
       if (typeof webId === 'string' && /^https?:\/\//u.test(webId)) {
         ctx.meta.httpSignatureActor = webId;
@@ -97,14 +133,17 @@ module.exports = {
     },
     // Overwrite optimization method to put catchAll routes at the end
     // See https://github.com/moleculerjs/moleculer-web/issues/335
-    optimizeAliasesOrder() {
-      ApiGatewayService.methods.optimizeAliasesOrder.call(this);
+    optimizeAliasesOrder(this: ApiServiceThis) {
+      (ApiGatewayService as unknown as ApiGatewayUsed).methods.optimizeAliasesOrder.call(this);
       // Auto-alias regeneration and route replacement can sort aliases
       // without invoking optimizeRouteOrder a second time.
       prioritizeExplicitAliases(this);
     },
-    optimizeRouteOrder() {
+    optimizeRouteOrder(this: ApiServiceThis) {
       optimizeApiRouteOrder(this);
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default ApiService;

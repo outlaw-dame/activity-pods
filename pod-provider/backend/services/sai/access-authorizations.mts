@@ -1,13 +1,59 @@
-const { findScopedRecord } = require('../utils/sai-scoped-lookup.mts');
-const { ControlledContainerMixin, arrayOf } = require('@semapps/ldp');
-const { MIME_TYPES } = require('@semapps/mime-types');
-const { beforeSaiMutation } = require('../utils/atproto-sai-native-fence');
+import { findScopedRecord } from '../utils/sai-scoped-lookup.mts';
+import type { ScopedLookupService } from '../utils/sai-scoped-lookup.mts';
+import { ControlledContainerMixin, arrayOf } from '@semapps/ldp';
+import { MIME_TYPES } from '@semapps/mime-types';
+import { beforeSaiMutation } from '../utils/atproto-sai-native-fence.mts';
+import type { SaiMutationContext } from '../utils/atproto-sai-native-fence.mts';
 
 // Provider-owned social Group capability grants are NOT WebACL permissions
 // on a person's Pod collections/files. These rights are enforced by the
 // provider's collective identity service only.
-const { isGroupRight } = require('../utils/collective-special-rights.mts');
-const { scopesFromSpecialRights } = require('../../lib/app-block-permissions.mts');
+import { isGroupRight } from '../utils/collective-special-rights.mts';
+import { scopesFromSpecialRights } from '../../lib/app-block-permissions.mts';
+
+/** An AccessAuthorization, an AccessNeedGroup or an AccessGrant, as JSON-LD. */
+type LdResource = Record<string, unknown> & { id?: string };
+/** The parameters of the actions and of the ControlledContainerMixin actions the hooks wrap. */
+interface AccessAuthorizationsParams {
+  accessNeedGroups?: unknown;
+  acceptedAccessNeeds?: string[];
+  acceptedSpecialRights?: string[];
+  accessNeedGroupUri?: string;
+  specialRightsUris?: string[];
+  podOwner?: string;
+  appUri?: string;
+  resource?: LdResource;
+  resourceUri?: string;
+}
+/** The parts of a Moleculer Context the actions and the hooks use. */
+interface AccessAuthorizationsContext extends SaiMutationContext {
+  params: AccessAuthorizationsParams;
+  meta: { isMigration?: boolean; webId?: unknown; impersonatedUser?: unknown };
+  call: <T = unknown>(action: string, params: Record<string, unknown>, opts?: { timeout: number }) => Promise<T>;
+}
+/** The result of the LDP delete action, as the after-hook reads it. */
+interface DeleteResult {
+  oldData: LdResource;
+  resourceUri: string;
+}
+/** The Group consent fence that a Group-capability mutation holds from its before-hook to its after-hook. */
+type HeldGroupMutation = Record<string, unknown> & { principal: unknown; app: unknown; token: string };
+type LocalAction = <T = unknown>(params: Record<string, unknown>, opts?: { parentCtx: AccessAuthorizationsContext }) =>
+  Promise<T>;
+/** The parts of the service the actions and the hooks use. */
+interface AccessAuthorizationsServiceThis {
+  actions: ScopedLookupService['actions'] & {
+    getByAccessNeedGroup: LocalAction;
+    getContainerUri: LocalAction;
+    list: LocalAction;
+    getForApp: LocalAction;
+    post: LocalAction;
+    delete: LocalAction;
+    addPermissionsFromSpecialRights: LocalAction;
+    removePermissionsFromSpecialRights: LocalAction;
+  };
+  logger: { info: (message: string) => void };
+}
 
 /**
  * Capability-only special rights (group rights, and apods:WriteBlocks / apods:WriteMutes) are enforced by their own
@@ -15,20 +61,21 @@ const { scopesFromSpecialRights } = require('../../lib/app-block-permissions.mts
  * An authorization that holds only such rights must not open the owner's files or collections: its consent screen
  * shows none of that. An authorization with no special rights at all keeps the legacy grants, as before.
  */
-function isCapabilityOnlyRight(right) {
+function isCapabilityOnlyRight(right: unknown) {
   return isGroupRight(right) || scopesFromSpecialRights([right]).length > 0;
 }
 
-function onlyCapabilityRights(rights) {
+function onlyCapabilityRights(rights: unknown) {
   return Array.isArray(rights) && rights.length > 0 && rights.every(isCapabilityOnlyRight);
 }
 
 // Never store internal mutation tokens in propagating ctx.meta or client data.
-const inFlightGroupMutations = new WeakMap();
-async function beginGroupMutation(ctx, resource) {
+const inFlightGroupMutations = new WeakMap<AccessAuthorizationsContext, HeldGroupMutation>();
+async function beginGroupMutation(ctx: AccessAuthorizationsContext, resource: LdResource) {
   const principal = resource['interop:grantedBy'];
   const app = resource['interop:grantee'];
-  const result = await ctx.call('collective-consent-fence.begin', { principal, app });
+  const result = await ctx.call<{ status?: unknown; token?: unknown } | null | undefined>(
+    'collective-consent-fence.begin', { principal, app });
   if (!result || result.status !== 'blocked' || typeof result.token !== 'string' ||
       !/^[0-9a-f-]{36}$/u.test(result.token)) {
     throw new Error('COLLECTIVE_CONSENT_FENCE_UNVERIFIED');
@@ -36,7 +83,7 @@ async function beginGroupMutation(ctx, resource) {
   const { token } = result;
   inFlightGroupMutations.set(ctx, { principal, app, token });
 }
-async function finishGroupMutation(ctx) {
+async function finishGroupMutation(ctx: AccessAuthorizationsContext) {
   const held = inFlightGroupMutations.get(ctx);
   if (!held) return;
   // A failed after-hook intentionally leaves durable pending state blocked.
@@ -45,11 +92,11 @@ async function finishGroupMutation(ctx) {
 }
 
 // Return true if all elements of a1 can be found on a2. Order does not matter.
-const arraysEqual = (a1, a2) =>
+const arraysEqual = (a1: unknown, a2: unknown) =>
   arrayOf(a1).length === arrayOf(a2).length && arrayOf(a1).every(i => arrayOf(a2).includes(i));
 
 // See https://solid.github.io/data-interoperability-panel/specification/#access-authorization
-module.exports = {
+export const AccessAuthorizationsService = {
   name: 'access-authorizations',
   mixins: [ControlledContainerMixin],
   settings: {
@@ -68,14 +115,14 @@ module.exports = {
     /**
      * Generate AccessAuthorizations based on a provided list of AccessNeedGroups
      */
-    async generateFromAccessNeedGroups(ctx) {
+    async generateFromAccessNeedGroups(this: AccessAuthorizationsServiceThis, ctx: AccessAuthorizationsContext) {
       const { accessNeedGroups, acceptedAccessNeeds, acceptedSpecialRights, podOwner, appUri } = ctx.params;
-      let accessAuthorizationsUris = [];
+      const accessAuthorizationsUris: unknown[] = [];
 
       for (const accessNeedGroupUri of arrayOf(accessNeedGroups)) {
-        const accessNeedGroup = await ctx.call('ldp.remote.get', { resourceUri: accessNeedGroupUri });
-        let dataAuthorizationsUris = [];
-        let specialRightsUris = [];
+        const accessNeedGroup = await ctx.call<LdResource>('ldp.remote.get', { resourceUri: accessNeedGroupUri });
+        const dataAuthorizationsUris: unknown[] = [];
+        const specialRightsUris: unknown[] = [];
 
         if (acceptedAccessNeeds) {
           for (const accessNeedUri of arrayOf(accessNeedGroup['interop:hasAccessNeed'])) {
@@ -96,7 +143,7 @@ module.exports = {
         }
 
         // Check if an access grant already exist for this AccessNeedGroup
-        const accessAuthorization = await this.actions.getByAccessNeedGroup(
+        const accessAuthorization = await this.actions.getByAccessNeedGroup<LdResource | undefined>(
           { accessNeedGroupUri, podOwner, appUri },
           { parentCtx: ctx }
         );
@@ -147,12 +194,12 @@ module.exports = {
       }
     },
     // Get all the AccessAuthorizations granted to an application
-    async getForApp(ctx) {
+    async getForApp(this: AccessAuthorizationsServiceThis, ctx: AccessAuthorizationsContext) {
       const { appUri, podOwner } = ctx.params;
 
       const containerUri = await this.actions.getContainerUri({ webId: podOwner }, { parentCtx: ctx });
 
-      const filteredContainer = await this.actions.list(
+      const filteredContainer = await this.actions.list<LdResource>(
         {
           containerUri,
           filters: {
@@ -167,22 +214,22 @@ module.exports = {
       return arrayOf(filteredContainer['ldp:contains']);
     },
     // Get the AccessAuthorization linked with an AccessNeedGroup
-    async getByAccessNeedGroup(ctx) {
+    async getByAccessNeedGroup(this: AccessAuthorizationsServiceThis, ctx: AccessAuthorizationsContext) {
       return findScopedRecord(this, ctx, 'grantedBy', 'hasAccessNeedGroup', ctx.params.accessNeedGroupUri);
     },
     // Get all the special rights granted to an application
-    async getSpecialRights(ctx) {
+    async getSpecialRights(this: AccessAuthorizationsServiceThis, ctx: AccessAuthorizationsContext) {
       const { appUri, podOwner } = ctx.params;
 
-      const accessAuthorizations = await this.actions.getForApp({ appUri, podOwner }, { parentCtx: ctx });
+      const accessAuthorizations = await this.actions.getForApp<LdResource[]>({ appUri, podOwner }, { parentCtx: ctx });
 
-      return accessAuthorizations.reduce((acc, cur) => {
+      return accessAuthorizations.reduce((acc: unknown[], cur) => {
         if (cur['apods:hasSpecialRights']) acc.push(...arrayOf(cur['apods:hasSpecialRights']));
         return acc;
       }, []);
     },
-    async addPermissionsFromSpecialRights(ctx) {
-      const { podOwner, appUri, specialRightsUris } = ctx.params;
+    async addPermissionsFromSpecialRights(ctx: AccessAuthorizationsContext) {
+      const { podOwner, appUri, specialRightsUris } = ctx.params as AccessAuthorizationsParams & { specialRightsUris: string[] };
       if (onlyCapabilityRights(specialRightsUris)) return;
 
       // Give read permissions on all activities, if requested
@@ -256,8 +303,8 @@ module.exports = {
         webId: 'system'
       });
     },
-    async removePermissionsFromSpecialRights(ctx) {
-      const { podOwner, appUri, specialRightsUris } = ctx.params;
+    async removePermissionsFromSpecialRights(ctx: AccessAuthorizationsContext) {
+      const { podOwner, appUri, specialRightsUris } = ctx.params as AccessAuthorizationsParams & { specialRightsUris: string[] };
       if (onlyCapabilityRights(specialRightsUris)) return;
 
       // Remove read permissions on all activities, if requested
@@ -328,14 +375,14 @@ module.exports = {
       });
     },
     // Delete AccessAuthorizations which are not linked to an AccessNeedGroup (may happen on app upgrade)
-    async deleteOrphans(ctx) {
+    async deleteOrphans(this: AccessAuthorizationsServiceThis, ctx: AccessAuthorizationsContext) {
       const { appUri, podOwner } = ctx.params;
-      const accessAuthorizations = await this.actions.getForApp({ appUri, podOwner }, { parentCtx: ctx });
+      const accessAuthorizations = await this.actions.getForApp<LdResource[]>({ appUri, podOwner }, { parentCtx: ctx });
       for (const accessAuthorization of accessAuthorizations) {
         try {
           await ctx.call('ldp.remote.get', { resourceUri: accessAuthorization['interop:hasAccessNeedGroup'] });
         } catch (e) {
-          if (e.code === 404) {
+          if ((e as { code?: unknown }).code === 404) {
             this.logger.info(
               `Deleting access authorization ${accessAuthorization.id} as it is not linked anymore with an existing access need group...`
             );
@@ -353,7 +400,7 @@ module.exports = {
       // blocked BEFORE the native SAI LDP post/delete is allowed to commit.
       // This is deny-first only. There is intentionally no unsafe automatic
       // regrant until all SAI and account mutation paths are serialized.
-      async post(ctx) {
+      async post(ctx: AccessAuthorizationsContext) {
         const resource = ctx.params.resource || {};
         await beforeSaiMutation(ctx, 'access-authorizations', resource, 'post');
         if (process.env.PROVIDER_COLLECTIVES_CONSENT_BRIDGE_ENABLED !== 'true') return;
@@ -361,14 +408,14 @@ module.exports = {
         if (!rights.some(isGroupRight)) return;
         await beginGroupMutation(ctx, resource);
       },
-      async delete(ctx) {
+      async delete(ctx: AccessAuthorizationsContext) {
         const groupFenceEnabled = process.env.PROVIDER_COLLECTIVES_CONSENT_BRIDGE_ENABLED === 'true';
         const repoFenceEnabled = process.env.APODS_ATPROTO_SAI_NATIVE_FENCE_ENABLED === 'true';
         if (!groupFenceEnabled && !repoFenceEnabled) return;
 
         // Read the persisted authorization once for both fences. The caller
         // cannot choose which existing permissions need revocation.
-        const resource = await ctx.call('access-authorizations.get', {
+        const resource = await ctx.call<LdResource | null | undefined>('access-authorizations.get', {
           resourceUri: ctx.params.resourceUri, webId: 'system'
         });
         if (repoFenceEnabled) {
@@ -376,12 +423,15 @@ module.exports = {
         }
         if (groupFenceEnabled &&
             arrayOf(resource?.['apods:hasSpecialRights']).some(isGroupRight)) {
-          await beginGroupMutation(ctx, resource);
+          await beginGroupMutation(ctx, resource as LdResource);
         }
       }
     },
     after: {
-      async post(ctx, res) {
+      // The LDP post action requires its resource.
+      async post(this: AccessAuthorizationsServiceThis, ctx: AccessAuthorizationsContext & {
+        params: { resource: LdResource };
+      }, res: unknown) {
         const podOwner = ctx.params.resource['interop:grantedBy'];
 
         // Attach the AccessAuthorization to the AuthorizationRegistry
@@ -407,9 +457,9 @@ module.exports = {
         );
 
         // Get DataGrants corresponding to DataAuthorizations
-        let dataGrantsUris = [];
+        const dataGrantsUris = [];
         for (const dataAuthorizationUri of arrayOf(ctx.params.resource['interop:hasDataAuthorization'])) {
-          const grant = await ctx.call('data-grants.getByDataAuthorization', {
+          const grant = await ctx.call<LdResource | null | undefined>('data-grants.getByDataAuthorization', {
             dataAuthorizationUri, podOwner, appUri: ctx.params.resource['interop:grantee']
           });
           if (!grant?.id) throw new Error('Missing scoped SAI data grant');
@@ -432,7 +482,7 @@ module.exports = {
         return res;
       },
       // Mirror of the above hook
-      async delete(ctx, res) {
+      async delete(this: AccessAuthorizationsServiceThis, ctx: AccessAuthorizationsContext, res: DeleteResult) {
         await this.actions.removePermissionsFromSpecialRights(
           {
             podOwner: res.oldData['interop:grantedBy'],
@@ -449,7 +499,7 @@ module.exports = {
         });
 
         // Delete AccessGrant that match the same AccessNeedGroup
-        const accessGrant = await ctx.call('access-grants.getByAccessNeedGroup', {
+        const accessGrant = await ctx.call<LdResource | null | undefined>('access-grants.getByAccessNeedGroup', {
           accessNeedGroupUri: res.oldData['interop:hasAccessNeedGroup'],
           appUri: res.oldData['interop:grantee'],
           podOwner: res.oldData['interop:grantedBy']
@@ -467,3 +517,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default AccessAuthorizationsService;

@@ -14,17 +14,17 @@ is introduced.
 
 | Operation | Real source path | Current storage/authority |
 | --- | --- | --- |
-| Generic SPARQL query/update, dataset actions | `backend/services/core/triplestore.js` | `@semapps/triplestore` with `CONFIG.SPARQL_ENDPOINT`, `CONFIG.JENA_USER` and `CONFIG.JENA_PASSWORD`; one privileged provider credential context |
+| Generic SPARQL query/update, dataset actions | `backend/services/core/triplestore.mts` | `@semapps/triplestore` with `CONFIG.SPARQL_ENDPOINT`, `CONFIG.JENA_USER` and `CONFIG.JENA_PASSWORD`; one privileged provider credential context |
 | New Solid user Pod dataset | `backend/services/solid/storage.mts` | `dataset-provisioning.ensureSecureDataset(username)`, then `ctx.meta.dataset=username`; ordinary SemApps LDP creates Pod storage root |
 | Dataset creation/bootstrap | `backend/services/core/dataset-provisioning.mts` | Direct Fuseki `/$/datasets` and named-graph `triplestore.update`, using the **same** Jena credential source as normal SPARQL |
 | Canonical user-facing binding | `backend/services/identitybindings.service.mts` | Per-WebID `ControlledContainerMixin` LDP resource in username dataset. Legacy upsert/remove use whole LDP resource mutation; the current fence guard refuses observed fenced entries but cannot eliminate a read/PUT race |
 | Binding lookup index | same service | `settings` SPARQL index for efficient DID/handle discovery, **not** canonical WebID/consent authority |
-| SAI grant and authorization records | `backend/services/sai/{access-grants,data-grants,app-registrations}.mts`, `backend/services/sai/{access-authorizations,data-authorizations}.js` | Per-Pod LDP `ControlledContainerMixin` paths, many with `webId: 'system'`; pre-hooks call `beforeSaiMutation` when enabled |
+| SAI grant and authorization records | `backend/services/sai/{access-grants,data-grants,app-registrations,access-authorizations,data-authorizations}.mts` | Per-Pod LDP `ControlledContainerMixin` paths, many with `webId: 'system'`; pre-hooks call `beforeSaiMutation` when enabled |
 | User account provisioning | `backend/services/unified-account.service.js` and `backend/services/core/atproto-provisioning.js` | ActivityPods account/WebID/ActivityPub and managed DID provider; no production release |
 | Provider canonical identity/consent control | `backend/utils/atproto-canonical-pg-authority.mts` and restricted PG18 migrations | PostgreSQL 18 exact owner/DID, grant/revision and revocation, no authority from user-controlled SPARQL |
 | Independent signed repository + projection | `backend/candidates/atproto-signed-repo-proof/` | Signed repo/blocks/intent in PG18, isolated per-head receipt plus a separately credentialed read-only RDF attestor; not registered on production services |
 
-The legacy `backend/services/core/ldp.js` hooks forbid general LDP
+The legacy `backend/services/core/ldp.mts` hooks forbid general LDP
 mutations to `identity-bindings` while the native SAI fence is enabled.
 **These hooks do not stop an existing SemApps triplestore login from
 directly issuing privileged SPARQL updates against the same dataset.**
@@ -129,7 +129,7 @@ test must **not** be interpreted as a successful production cutover.
   growth, RSS, resource limits and operating costs.
 - Only a later source-reviewed release may remove the
   `NATIVE_PROTECTED_STORAGE_RELEASED = false` fuse in
-  `backend/services/utils/atproto-production-release-gate.js`.
+  `backend/services/utils/atproto-production-release-gate.mts`.
   Do not use environment flags to override this release gate.
 
 ## Source-of-truth invariant

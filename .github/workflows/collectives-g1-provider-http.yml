@@ -9,7 +9,7 @@ on:
       - 'pod-provider/backend/scripts/proof-collective-provider-http.js'
       - 'pod-provider/backend/scripts/proof-collective-provider-oidc.js'
       - 'pod-provider/docker-compose-collectives-e2e.yml'
-      - 'pod-provider/backend/services/sai/access-authorizations.js'
+      - 'pod-provider/backend/services/sai/access-authorizations.mts'
       - 'pod-provider/backend/services/sai/app-registrations.mts'
       - 'pod-provider/backend/services/sai/auth-agent.js'
       - 'pod-provider/backend/services/solid/solid-oidc.js'

@@ -1,7 +1,7 @@
 'use strict';
 
 const { assertNativeProtectedStorageReleased } =
-  require('../services/utils/atproto-production-release-gate');
+  require('../services/utils/atproto-production-release-gate.mts');
 
 test('unreleased native storage enforcement is denied regardless of NODE_ENV', () => {
   for (const env of [
@@ -34,7 +34,7 @@ test('normal provider startup and explicitly disposable test providers remain av
 test('generic triplestore checks the release boundary before initialization', () => {
   const fs = require('node:fs');
   const path = require('node:path');
-  const source = fs.readFileSync(path.join(__dirname, '../services/core/triplestore.js'), 'utf8');
+  const source = fs.readFileSync(path.join(__dirname, '../services/core/triplestore.mts'), 'utf8');
   expect(source).toContain('assertNativeProtectedStorageReleased();');
   const launcher = fs.readFileSync(path.join(__dirname, '../scripts/run-moleculer-fabric.js'), 'utf8');
   expect(launcher).toContain('assertNativeProtectedStorageReleased();');
@@ -42,7 +42,7 @@ test('generic triplestore checks the release boundary before initialization', ()
 
 test('new canonical PostgreSQL authority cannot bypass the release fuse or native owner gate', () => {
   const { assertNativeProtectedStorageReleased } =
-    require('../services/utils/atproto-production-release-gate');
+    require('../services/utils/atproto-production-release-gate.mts');
   expect(() => assertNativeProtectedStorageReleased({
     NODE_ENV:'production',
     APODS_ATPROTO_CANONICAL_PG_AUTHORITY_ENABLED:'true',
@@ -62,7 +62,7 @@ test('new canonical PostgreSQL authority cannot bypass the release fuse or nativ
 
 test('distributed SAI owner authorization requires native gate and disposable test provider', () => {
   const { assertNativeProtectedStorageReleased } =
-    require('../services/utils/atproto-production-release-gate');
+    require('../services/utils/atproto-production-release-gate.mts');
   expect(() => assertNativeProtectedStorageReleased({
     NODE_ENV:'production',
     APODS_ATPROTO_SAI_NATIVE_FENCE_ENABLED:'true',

@@ -2,7 +2,7 @@
 
 // apods:WriteBlocks / apods:WriteMutes are capability rights checked by the moderation endpoints. On their own they
 // must never open the owner's collections, files, activities or WebID through the legacy WebACL grants.
-const service = require('../services/sai/access-authorizations');
+const { AccessAuthorizationsService: service } = require('../services/sai/access-authorizations.mts');
 
 function audit(operation, rights) {
   const calls = [];

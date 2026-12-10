@@ -36,7 +36,7 @@ describe('ADSP P1 Moleculer fabric configuration', () => {
     expect(loaded.size).toBeGreaterThan(40);
     expect(loaded.has('services/collective-consent-fence.service.mts')).toBe(true);
     expect(loaded.has('services/collective-reservations.service.mts')).toBe(true);
-    expect(loaded.has('services/sai/access-authorizations.js')).toBe(true);
+    expect(loaded.has('services/sai/access-authorizations.mts')).toBe(true);
     expect(loaded.has('services/core/auth.js')).toBe(true);
     expect(loaded.has('services/utils/collective-release-gate.mts')).toBe(false);
     expect(loaded.has('services/utils/collective-consent-recovery.mts')).toBe(false);

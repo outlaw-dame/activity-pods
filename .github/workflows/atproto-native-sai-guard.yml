@@ -4,13 +4,13 @@ on:
   pull_request:
     paths:
       - '.github/workflows/atproto-native-sai-guard.yml'
-      - 'pod-provider/backend/services/sai/access-authorizations.js'
-      - 'pod-provider/backend/services/sai/data-authorizations.js'
+      - 'pod-provider/backend/services/sai/access-authorizations.mts'
+      - 'pod-provider/backend/services/sai/data-authorizations.mts'
       - 'pod-provider/backend/services/sai/access-grants.mts'
       - 'pod-provider/backend/services/sai/data-grants.mts'
-      - 'pod-provider/backend/services/utils/atproto-sai-native-fence.js'
-      - 'pod-provider/backend/services/utils/atproto-ldp-write-barrier.js'
-      - 'pod-provider/backend/services/core/ldp.js'
+      - 'pod-provider/backend/services/utils/atproto-sai-native-fence.mts'
+      - 'pod-provider/backend/services/utils/atproto-ldp-write-barrier.mts'
+      - 'pod-provider/backend/services/core/ldp.mts'
       - 'pod-provider/backend/lib/app-block-permissions.mts'
       - 'pod-provider/backend/services/utils/sai-scoped-lookup.mts'
       - 'pod-provider/backend/services/utils/collective-special-rights.mts'
@@ -40,11 +40,6 @@ jobs:
         run: |
           set -euo pipefail
           for file in \
-            pod-provider/backend/services/sai/access-authorizations.js \
-            pod-provider/backend/services/sai/data-authorizations.js \
-            pod-provider/backend/services/utils/atproto-sai-native-fence.js \
-            pod-provider/backend/services/utils/atproto-ldp-write-barrier.js \
-            pod-provider/backend/services/core/ldp.js \
             pod-provider/backend/candidates/atproto-signed-repo-proof/pod-consent-fence.cjs \
             pod-provider/backend/candidates/atproto-signed-repo-proof/pod-account-lookup.cjs \
             pod-provider/backend/tests/atproto-sai-native-fence-node.test.cjs \
@@ -56,8 +51,13 @@ jobs:
           # dependencies to load the services with: check the syntax of the
           # .mts services with their types removed.
           for file in \
+            pod-provider/backend/services/sai/access-authorizations.mts \
+            pod-provider/backend/services/sai/data-authorizations.mts \
             pod-provider/backend/services/sai/access-grants.mts \
-            pod-provider/backend/services/sai/data-grants.mts; do
+            pod-provider/backend/services/sai/data-grants.mts \
+            pod-provider/backend/services/utils/atproto-sai-native-fence.mts \
+            pod-provider/backend/services/utils/atproto-ldp-write-barrier.mts \
+            pod-provider/backend/services/core/ldp.mts; do
               node -e "const m=require('node:module');const fs=require('fs');const f=process.argv[1];fs.writeFileSync('/tmp/chk.mjs',m.stripTypeScriptTypes(fs.readFileSync(f,'utf8')))" "$file"
               node --check /tmp/chk.mjs
           done

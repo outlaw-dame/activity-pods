@@ -1,15 +1,42 @@
-'use strict';
+import moleculer from 'moleculer';
 
-const { MoleculerError } = require('moleculer').Errors;
+const { MoleculerError } = moleculer.Errors;
+
+/** The provider origin and base path LDP URIs are checked against. */
+interface ProviderBase {
+  origin: string;
+  protocol: string;
+  path: string;
+}
+/** A URI's path below the provider base, split into segments, or marked unusable. */
+interface LocalPath {
+  invalid?: boolean;
+  segments?: string[];
+}
+/** The parts of a Moleculer Context the barrier reads. */
+interface LdpMutationContext {
+  params?: {
+    resourceUri?: unknown;
+    resource?: { '@id'?: unknown; id?: unknown } | null;
+    forcedResourceUri?: unknown;
+    containerUri?: unknown;
+  } | null;
+}
+/** Which of the mutation's URIs to check. */
+interface LdpMutationChecks {
+  checkResource?: boolean;
+  checkContainer?: boolean;
+  protectAncestors?: boolean;
+}
 
 // Only one parsed provider origin is retained per process. Normal LDP writes
 // return before reaching this cache when repository fencing is disabled.
-let cachedBaseUrl;
-let cachedBase;
+let cachedBaseUrl: unknown;
+let cachedBase: ProviderBase | null | undefined;
 
-function providerBase(baseUrl) {
+function providerBase(baseUrl: unknown): ProviderBase | null | undefined {
   if (baseUrl === cachedBaseUrl) return cachedBase;
-  let parsed;
+  let parsed: ProviderBase | undefined;
   try {
     if (typeof baseUrl === 'string' && baseUrl.length <= 2048) {
       const u = new URL(baseUrl);
@@ -32,7 +59,7 @@ function providerBase(baseUrl) {
   return cachedBase;
 }
 
-function localPath(uri, base) {
+function localPath(uri: unknown, base: ProviderBase): LocalPath | null {
   if (typeof uri !== 'string') return null;
   // Never interpret overlong, malformed paths as safe under enforcement.
   if (uri.length > 4096) return { invalid: true };
@@ -56,7 +83,7 @@ function localPath(uri, base) {
   return { invalid: /%[0-9a-f]{2}/iu.test(tail), segments: tail.split('/').filter(Boolean) };
 }
 
-function protectedPath(uri, baseUrl) {
+export function protectedPath(uri: unknown, baseUrl: unknown): boolean {
   const base = providerBase(baseUrl);
   if (!base) return false;
   const path = localPath(uri, base);
@@ -64,22 +91,23 @@ function protectedPath(uri, baseUrl) {
   return Boolean(path.invalid || path.segments?.includes('identity-bindings'));
 }
 
-function isPodStorageAncestor(uri, baseUrl) {
+export function isPodStorageAncestor(uri: unknown, baseUrl: unknown): boolean {
   const base = providerBase(baseUrl);
   if (!base) return false;
   const path = localPath(uri, base);
   if (!path) return false;
   if (path.invalid) return true;
-  const segments = path.segments;
+  // A path that is not invalid always has its segments.
+  const segments = path.segments as string[];
   // The provider root, Pod root and Pod data root can contain the protected
   // container. Guard bulk deletion before it enumerates any resources.
   return segments.length === 0 || segments.length === 1 ||
     (segments.length === 2 && segments[1] === 'data');
 }
 
-function assertNotManagedLdpMutation(ctx, baseUrl, {
+export function assertNotManagedLdpMutation(ctx: LdpMutationContext | null | undefined, baseUrl: unknown, {
   checkResource = true, checkContainer = true, protectAncestors = false
-} = {}) {
+}: LdpMutationChecks = {}): void {
   if (process.env.APODS_ATPROTO_SAI_NATIVE_FENCE_ENABLED !== 'true') return;
   if (!providerBase(baseUrl)) {
     throw new MoleculerError(
@@ -106,5 +134,3 @@ function assertNotManagedLdpMutation(ctx, baseUrl, {
     );
   }
 }
-
-module.exports = { protectedPath, isPodStorageAncestor, assertNotManagedLdpMutation };

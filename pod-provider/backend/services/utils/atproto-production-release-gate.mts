@@ -1,5 +1,3 @@
-'use strict';
-
 /**
  * A shared SemApps triplestore can still write into the same per-Pod dataset
  * as an ATProto identity binding. JavaScript LDP hooks cannot prevent direct
@@ -15,7 +13,7 @@
  */
 const NATIVE_PROTECTED_STORAGE_RELEASED = false;
 
-function assertNativeProtectedStorageReleased(env = process.env) {
+export function assertNativeProtectedStorageReleased(env: NodeJS.ProcessEnv = process.env): void {
   const disposableTest = env.NODE_ENV === 'test' &&
     env.APODS_ATPROTO_TEST_STORAGE_DISPOSABLE === 'confirmed';
   if (env.APODS_ATPROTO_SAI_OWNER_DISTRIBUTED_ENABLED === 'true' &&
@@ -37,5 +35,3 @@ function assertNativeProtectedStorageReleased(env = process.env) {
     );
   }
 }
-
-module.exports = { assertNativeProtectedStorageReleased };

@@ -543,7 +543,7 @@ describe('app endpoints (write:moderation) never federate a Block or its Undo', 
 });
 
 describe('API gateway: identities from an HTTP signature are marked', () => {
-  const api = require('../services/api');
+  const { ApiService: api } = require('../services/api.mts');
 
   function gateway() {
     return { ...api.methods };

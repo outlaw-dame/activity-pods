@@ -488,7 +488,10 @@ describe('write checks', () => {
       [
         { action: 'create', collection: POST, rkey: 'dup', value: post('x') },
         { action: 'create', collection: POST, rkey: 'dup', value: post('y') }
-      ]
+      ],
+      [null],
+      ['not a write'],
+      [[{ action: 'create', collection: POST, value: post('x') }]]
     ];
     for (const writes of bad) await expectType(writer.applyWrites({ did, writes }), 'InvalidRequest');
     await expectType(writer.applyWrites({ did, writes: [] }), 'InvalidRequest');

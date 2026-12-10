@@ -352,7 +352,8 @@ export class RepoWriter {
       });
     });
     const verified = await this.verifyRepo({ did });
-    if (verified.cid !== created.head.cid) {
+    // A write may land between the creation and this read-back: a later head is fine, an older or other one is not.
+    if (verified.cid !== created.head.cid && !(verified.rev > created.head.rev)) {
       throw repoError('Repository read-back does not match its head', 500, 'RepoVerificationFailed');
     }
     return { did, cid: created.head.cid, rev: created.head.rev, created: created.created };
@@ -362,6 +363,9 @@ export class RepoWriter {
   async applyWrites(input: ApplyWritesInput): Promise<ApplyWritesResult> {
     const did = this.checkDid(input?.did);
     if (!Array.isArray(input.writes) || input.writes.length === 0) invalid('writes must be a non-empty array');
+    if (input.writes.some(write => !write || typeof write !== 'object' || Array.isArray(write))) {
+      invalid('each write must be an object');
+    }
     if (input.writes.length > MAX_WRITES_PER_COMMIT) {
       throw repoError(`At most ${MAX_WRITES_PER_COMMIT} writes per commit`, 400, 'InvalidRequest');
     }

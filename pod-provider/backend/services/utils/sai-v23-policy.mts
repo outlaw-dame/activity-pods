@@ -117,3 +117,24 @@ export function authorizeDelegatedGrant(parentEvidence: unknown, request: unknow
     dataRegistration:registration,shapeTree,scope:row.scope,instances:requestedInstances,accessModes:requestedModes,
     delegationAllowed:remaining>0,delegationLimit:remaining});
 }
+
+/** Validate the native registration result without inventing a v2.3 grant.
+ * A duplicate or contradictory record is reconciliation, not "first wins".
+ */
+export function exactNativeAppRegistration(value: unknown, owner: unknown, app: unknown): JsonRecord | undefined {
+  if (typeof owner !== 'string' || typeof app !== 'string' || !owner || !app ||
+      owner.length>2048 || app.length>2048 || /[\s<>"{}|^`\\]/u.test(owner+app)) deny();
+  const rows=value===undefined ? [] : Array.isArray(value) ? value : [value];
+  if (!rows.length) return undefined;
+  if (rows.length!==1 || !rows[0] || typeof rows[0]!=='object') deny();
+  const row=rows[0] as JsonRecord;
+  const id=row.id ?? row['@id'];
+  if (typeof id!=='string' || id.length>2048 || !id.startsWith(owner.replace(/\/$/u,'')+'/') ||
+      (row.id!==undefined && row['@id']!==undefined && row.id!==row['@id']) ||
+      row['interop:registeredBy']!==owner || row['interop:registeredAgent']!==app) deny();
+  let uri: URL;
+  try { uri=new URL(id); } catch { deny(); }
+  if (!['http:','https:'].includes(uri.protocol) || uri.href!==id || uri.username ||
+      uri.password || uri.search || uri.hash || /%(?:2f|5c|25|2e)/iu.test(uri.pathname)) deny();
+  return row;
+}

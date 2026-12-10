@@ -1,7 +1,7 @@
 'use strict';
 const {test}=require('node:test');
 const assert=require('node:assert/strict');
-const {normalizeResourceAuthorizationBatch,authorizeDelegatedGrant}=require('../services/utils/sai-v23-policy.mts');
+const {normalizeResourceAuthorizationBatch,authorizeDelegatedGrant,exactNativeAppRegistration}=require('../services/utils/sai-v23-policy.mts');
 const owner='https://pod.example/alice',friend='https://other.example/bob',app='https://app.example/reader',other='https://third.example/charlie';
 const tree='https://shapes.example/tree#article',registration=owner+'/data/articles',resource=registration+'/one';
 function fixture(){
@@ -53,4 +53,17 @@ test('no widening modes, instances, scope, grantee or origin authority',()=>{
  assert.throws(()=>authorizeDelegatedGrant({...f.parent,grantedBy:other},f.request,f.context));
  const all={...f.parent,scope:'interop:All',instances:[]};
  assert.equal(authorizeDelegatedGrant(all,f.request,f.context).scope,'interop:SelectedFromRegistry');
+});
+
+test('native registration lookup is exact, handles singular results, rejects duplicate and contradictory records',()=>{
+ const r={id:owner+'/registrations/1','interop:registeredBy':owner,'interop:registeredAgent':app};
+ assert.equal(exactNativeAppRegistration(undefined,owner,app),undefined);
+ assert.equal(exactNativeAppRegistration([],owner,app),undefined);
+ assert.deepEqual(exactNativeAppRegistration(r,owner,app),r);
+ assert.deepEqual(exactNativeAppRegistration([r],owner,app),r);
+ for(const rows of [[r,r],[{...r,'interop:registeredBy':friend}],[{...r,'interop:registeredAgent':other}],
+  [{...r,id:friend+'/registrations/1'}],[{...r,'@id':owner+'/registrations/2'}],
+  [{...r,id:owner+'/data/%252fprivate'}]]) {
+   assert.throws(()=>exactNativeAppRegistration(rows,owner,app));
+ }
 });

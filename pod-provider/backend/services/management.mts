@@ -9,6 +9,8 @@ import { MIME_TYPES } from '@semapps/mime-types';
 import { ACTIVITY_TYPES, PUBLIC_URI } from '@semapps/activitypub';
 import { sanitizeSparqlQuery } from '@semapps/triplestore';
 import { arrayOf } from '@semapps/ldp';
+import { deleteAccountRepo } from '../lib/atproto-repo/repo-router.mts';
+import type { RouterBroker } from '../lib/atproto-repo/repo-router.mts';
 
 /** The parts of the @rdfjs/data-model factory the methods use. */
 interface RdfDataModel {
@@ -51,8 +53,8 @@ interface Job<Data> {
 interface ManagementServiceThis {
   settings: { settingsDataset: string; exportDir: string; retainTmpExportsMs: number };
   broker: {
-    call: <T = unknown>(action: string, params?: object) => Promise<T>;
-    registry: { hasService: (name: string) => boolean };
+    call: <T = unknown>(action: string, params?: object, opts?: object) => Promise<T>;
+    registry: { hasService: (name: string) => boolean } & RouterBroker['registry'];
   };
   logger: { warn: (message: string) => void; error: (message: string, error: Error) => void };
   createJob?: (queueName: string, jobName: string, payload: object, opts?: object) => unknown;
@@ -137,6 +139,10 @@ export const ManagementService = {
             throw403('You are not allowed to delete this actor.');
           }
         }
+
+        // Delete the Pod's ATProto repository first: if its shard is unavailable the deletion stops here, before
+        // anything else changed, and can be retried.
+        await deleteAccountRepo(this.broker, this.broker, account.webId);
 
         // Delete account information settings data.
         await ctx.call('auth.account.setTombstone', { webId: account.webId });

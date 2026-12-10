@@ -27,13 +27,16 @@ class MoleculerError extends Error {
 const provisioningStubs = {
   moleculer: { Errors: { MoleculerError } },
   '../../utils/atproto-managed-repo-proof-policy.mts': policy,
-  '../../utils/atproto-plc-directory-policy.mts': require('../utils/atproto-plc-directory-policy.mts')
+  '../../utils/atproto-plc-directory-policy.mts': require('../utils/atproto-plc-directory-policy.mts'),
+  // Routes repository calls to the owning atproto-repo shard; here it records them.
+  '../../lib/atproto-repo/repo-router.mts': {
+    callRepo: (broker, caller, action, params) => caller.call(`atproto-repo.${action}`, params, { nodeID: 'repo-0' })
+  }
 };
 function service() {
   const { AtprotoProvisioningService: schema } = requireWithStubs(
     path.resolve(__dirname, '../services/core/atproto-provisioning.mts'), provisioningStubs);
-  return { ...schema.methods, actions: schema.actions,
-    settings: { repoBootstrapRootCid: 'bafyreigenesisplaceholder', repoBootstrapRev: '0' },
+  return { ...schema.methods, actions: schema.actions, settings: {}, broker: {},
     _resolveLocalPdsUrl: () => pds, _signingCallMeta: () => ({}) };
 }
 async function env(values, fn) {
@@ -185,11 +188,25 @@ test('untrusted signed repository response does not write a ready binding', asyn
     }
   });
 });
-test('ordinary development bootstrap remains explicitly fixture-only', async () => {
+test('ordinary development bootstrap creates the real genesis repository, never a placeholder', async () => {
   await env({NODE_ENV:'test',APODS_ATPROTO_REQUIRE_VERIFIED_REPO:undefined},async()=>{
+    const calls=[];
     const state=await service().initializeRepoState({
-      call:async(action)=>assert.equal(action,'identitybindings.upsertRepoBootstrap')
+      call:async(action,params,options)=>{
+        calls.push(action);
+        if(action==='atproto-repo.createRepo'){
+          assert.equal(options.nodeID,'repo-0');
+          assert.deepEqual(params,{did,canonicalAccountId:webId,handle});
+          return {did,cid:rootCid,rev,created:true};
+        }
+        assert.equal(action,'identitybindings.upsertRepoBootstrap');
+        assert.equal(params.rootCid,rootCid);
+        assert.equal(params.rev,rev);
+        return {};
+      }
     },{canonicalAccountId:webId,did,handle});
-    assert.equal(state.fixtureOnly,true);
+    assert.deepEqual(calls,['atproto-repo.createRepo','identitybindings.upsertRepoBootstrap']);
+    assert.equal(state.fixtureOnly,undefined);
+    assert.equal(state.rootCid,rootCid);
   });
 });

@@ -8,34 +8,57 @@ const { makeBrowserSignupTransaction } = require('./browser-signup-transaction')
 const { createProviderEnrollmentHandoff } = require('./provider-enrollment-handoff');
 const { createProviderBrowserEnrollment } = require('./provider-browser-enrollment');
 
+// No ordinary broker fallback in hosted mode. The explicitly composed
+// provider-local SAI runtime must own nested storage and registration actions.
+// Never pass the enrollment cookie/hash or arbitrary browser metadata to it.
+function makeNativeEnrollmentRegistration({ broker, lookupPendingOwner, registerHostedApp } = {}) {
+  const hosted = isHostedStaging();
+  if (!broker || typeof broker.call !== 'function' ||
+      (hosted && (typeof lookupPendingOwner !== 'function' || typeof registerHostedApp !== 'function')) ||
+      (!hosted && registerHostedApp !== undefined)) throw new Error('Native enrollment registration composition required');
+  return async ({ webId, username, appUri, acceptedAccessNeeds, acceptedSpecialRights, pendingOwner, assertCurrent }) => {
+    if (isHostedStaging() !== hosted) throw new Error('Enrollment release mode changed');
+    const account = lookupPendingOwner ? pendingOwner : await broker.call('auth.account.findByWebId', { webId },
+      { meta: {}, timeout: 5000, retries: 0 });
+    if (!account || account.webId !== webId || account.username !== username ||
+        typeof account.signupReservationId !== 'string' ||
+        !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(account.signupReservationId)) {
+      throw new Error('Pending owner account mismatch');
+    }
+    if (!hosted) return broker.call('auth-agent.registerApp',
+      { appUri, acceptedAccessNeeds, acceptedSpecialRights },
+      { meta: { webId, dataset: username }, timeout: 30000, retries: 0 });
+    if (typeof assertCurrent !== 'function') throw new Error('Hosted consent checkpoint required');
+    const checkpoint = async () => {
+      if (!isHostedStaging()) throw new Error('Hosted consent authorization withdrawn');
+      await assertCurrent();
+      if (!isHostedStaging()) throw new Error('Hosted consent authorization withdrawn');
+    };
+    await checkpoint();
+    const result = await registerHostedApp(Object.freeze({
+      ownerWebId: webId, dataset: username, reservationId: account.signupReservationId,
+      appUri, acceptedAccessNeeds: Object.freeze([...acceptedAccessNeeds]),
+      acceptedSpecialRights: Object.freeze([...acceptedSpecialRights]), assertCurrent: checkpoint
+    }));
+    await checkpoint();
+    return result;
+  };
+}
+
 /**
  * Explicit local-runtime factory, never autoloaded. The same process's trusted
  * signup coordinator owns issue(); only view and consent get HTTP aliases.
  * loadRequirements must resolve and hash the approved app's permission semantics,
  * not trust a browser manifest, dc:modified label or a digest of identifiers alone.
  */
-function makeBrowserEnrollmentService({ broker, handoffPool, lifecycle, browserTransaction, verifyLocalSignup, lookupPendingOwner, bindAndBeginEnrollment, ...options } = {}) {
+function makeBrowserEnrollmentService({ broker, handoffPool, lifecycle, browserTransaction, verifyLocalSignup, lookupPendingOwner, bindAndBeginEnrollment, registerHostedApp, ...options } = {}) {
   if (!broker || typeof broker.call !== 'function') throw new Error('Enrollment broker required');
   if (isHostedStaging() && (typeof lookupPendingOwner !== 'function' || typeof bindAndBeginEnrollment !== 'function')) throw new Error('Hosted pending-owner lookup and binder required');
   const enrollment = createProviderBrowserEnrollment({
     ...options,
     ...(lookupPendingOwner ? { lookupPendingOwner } : {}),
     ...(bindAndBeginEnrollment ? { bindAndBeginEnrollment } : {}),
-    registerApp: async ({ webId, username, appUri, acceptedAccessNeeds, acceptedSpecialRights, pendingOwner }) => {
-      if (isHostedStaging() && !lookupPendingOwner) throw new Error('Hosted pending-owner lookup required');
-      const account = lookupPendingOwner ? pendingOwner : await broker.call('auth.account.findByWebId', { webId },
-        { meta: {}, timeout: 5000, retries: 0 });
-      if (!account || account.webId !== webId || account.username !== username ||
-          typeof account.signupReservationId !== 'string' ||
-          !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(account.signupReservationId)) {
-        throw new Error('Pending owner account mismatch');
-      }
-      // Caller-selected WebID, dataset, app and acceptAllRequirements never
-      // enter this call. The owner comes exclusively from the durable journal.
-      return broker.call('auth-agent.registerApp',
-        { appUri, acceptedAccessNeeds, acceptedSpecialRights },
-        { meta: { webId, dataset: username }, timeout: 30000, retries: 0 });
-    }
+    registerApp: makeNativeEnrollmentRegistration({ broker, lookupPendingOwner, registerHostedApp })
   });
   function responseHeaders(ctx) {
     ctx.meta.$responseHeaders = { ...ctx.meta.$responseHeaders,
@@ -146,4 +169,4 @@ function makeLocalBrowserSignupServices({ verifierPool, redeemerPool, invitation
   }), browserTransaction: { appClientId: scope.appClientId, redirectUri: scope.returnUri,
     bearer: appBearer, consume: redeemer.consume } });
 }
-module.exports = { makeBrowserEnrollmentService, makeLocalBrowserSignupServices };
+module.exports = { makeBrowserEnrollmentService, makeLocalBrowserSignupServices, makeNativeEnrollmentRegistration };

@@ -220,13 +220,32 @@ function createProviderBrowserEnrollment({ pool, providerId, appClientId, appUri
     try {
       // The hosted provider must re-read the exact claimed consent against
       // the same native reservation. The session hash never reaches SAI.
-      const pendingOwner = lookupPendingOwner ? await bounded(() => lookupPendingOwner({
+      const readPendingOwner = () => bounded(() => lookupPendingOwner({
         webId: row.webid, username: row.username, operationId: row.operation_id,
         tokenHash: Buffer.from(session.tokenHash), origin: browserOrigin
-      })) : undefined;
+      }));
+      const pendingOwner = lookupPendingOwner ? await readPendingOwner() : undefined;
+      const hosted = isHostedStaging();
+      const assertCurrent = async () => {
+        gate();
+        if (!isHostedStaging() || !pendingOwner || pendingOwner.webId !== row.webid ||
+            pendingOwner.username !== row.username || !UUID.test(pendingOwner.signupReservationId || '')) deny();
+        const current = await readPendingOwner();
+        if (!current || current.webId !== pendingOwner.webId || current.username !== pendingOwner.username ||
+            current.signupReservationId !== pendingOwner.signupReservationId) deny();
+        gate();
+        if (!isHostedStaging()) deny();
+      };
+      if (hosted) await assertCurrent();
       registrationUri = await bounded(() => registerApp({ webId: row.webid, username: row.username, appUri, ...selection,
-        ...(lookupPendingOwner ? { pendingOwner } : {}) }));
+        ...(lookupPendingOwner ? { pendingOwner } : {}), ...(hosted ? { assertCurrent } : {}) }));
       url(registrationUri);
+      if (hosted) {
+        const owner = new URL(row.webid), receipt = new URL(registrationUri);
+        if (receipt.origin !== owner.origin || !receipt.pathname.startsWith(owner.pathname + '/') ||
+            receipt.search || receipt.hash) deny();
+        await assertCurrent();
+      }
     } catch { deny('ENROLLMENT_CONSENT_RECONCILIATION_REQUIRED'); }
     const recorded = await query('SELECT paper_account_candidate.record_enrollment_consent($1,$2,$3,$4) AS allowed',
       [providerId, session.tokenHash, browserOrigin, registrationUri]);

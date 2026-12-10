@@ -5,6 +5,7 @@ on:
     paths:
       - 'pod-provider/backend/scripts/proof-collective-sai-persistence.js'
       - 'pod-provider/backend/candidates/scoped-collective-consent-fence.cjs'
+      - 'pod-provider/backend/candidates/hosted-native-sai-registration.cjs'
       - 'pod-provider/backend/services/sai/access-authorizations.js'
       - 'pod-provider/backend/services/sai/app-registrations.mts'
       - 'pod-provider/backend/services/collective-consent-fence.service.mts'

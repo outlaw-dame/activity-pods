@@ -102,6 +102,14 @@ function makeHostedNativeSaiRegistration({ providerOrigin, appClientId, composeN
         query: freshQuery(app) }) !== false) deny();
       if ((await dispatch('app-registrations.getForApp', identity)) !== undefined) deny();
       const agentUri = child(await dispatch('auth-agent.getResourceUri', { webId: ownerWebId }), ownerWebId);
+      // Hold the same durable Group ledger blocked across the entire native
+      // registration, not merely across each individual pre/post hook.
+      // The scoped composition must route this and nested hooks to the same
+      // owner/app settings authority. Never finish an ambiguous mutation.
+      const fenceIdentity = { principal: ownerWebId, app };
+      const outer = await dispatch('collective-consent-fence.begin', fenceIdentity);
+      if (!outer || outer.status !== 'blocked' || !Number.isSafeInteger(outer.revision) ||
+          outer.revision < 1 || outer.revision > Number.MAX_SAFE_INTEGER - 2 || typeof outer.token !== 'string' || !UUID.test(outer.token)) deny();
       const authorizationUri = child(await dispatch('access-authorizations.post', {
         resource: accessAuthorizationRecord({ podOwner: ownerWebId, appUri: app, agentUri,
           groupUri: group.uri, dataAuthorizationUris: [], specialRightsUris: rights }),
@@ -120,6 +128,11 @@ function makeHostedNativeSaiRegistration({ providerOrigin, appClientId, composeN
       const stored = await dispatch('app-registrations.getForApp', identity);
       if (id(stored, ownerWebId) !== receipt || stored['interop:registeredBy'] !== ownerWebId ||
           stored['interop:registeredAgent'] !== app || !same(stored['interop:hasAccessGrant'], [grantUri])) deny();
+      const finished = await dispatch('collective-consent-fence.finish', { ...fenceIdentity, token: outer.token, expectedRevision: outer.revision + 2 });
+      // Another outstanding mutation must never be mistaken for a complete
+      // initial registration. The SQL consent is still pending here.
+      if (!finished || finished.status !== 'stable' || !Number.isSafeInteger(finished.revision) ||
+          finished.revision !== outer.revision + 2) deny();
       await current();
       return receipt;
     } catch { failed = true; deny(); }

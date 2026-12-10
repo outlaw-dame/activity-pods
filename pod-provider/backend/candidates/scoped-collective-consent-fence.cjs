@@ -47,18 +47,22 @@ function makeScopedCollectiveConsentFence({ principal, app, assertCurrent, execu
   };
   async function run(method, params) {
     const begin = method === 'begin';
-    if (closed || poisoned || busy || !exact(params, begin ? ['principal', 'app'] : ['principal', 'app', 'token']) ||
+    const strict = !begin && params && Object.hasOwn(params, 'expectedRevision');
+    if (closed || poisoned || busy || !exact(params, begin ? ['principal', 'app'] :
+        strict ? ['principal', 'app', 'token', 'expectedRevision'] : ['principal', 'app', 'token']) ||
+        (strict && (!Number.isSafeInteger(params.expectedRevision) || params.expectedRevision < 1)) ||
         params.principal !== principal || params.app !== app ||
         (begin ? tokens.size >= 4 : typeof params.token !== 'string' || !tokens.has(params.token))) deny();
     busy = true;
     const token = begin ? undefined : params.token;
+    const expectedRevision = strict ? params.expectedRevision : undefined;
     // Consume the in-process capability BEFORE the mutation. A lost ACK
     // cannot trigger a second finish or an automatic cleanup.
     if (!begin) tokens.delete(token);
     try {
       await current();
       const result = await fence.actions[method].handler.call({ settings: { enabled: true } }, {
-        params: begin ? { principal, app } : { principal, app, token }, call
+        params: begin ? { principal, app } : { principal, app, token, ...(strict ? { expectedRevision } : {}) }, call
       });
       await current();
       if (!result || !Number.isSafeInteger(result.revision) || result.revision < 1 ||
@@ -69,6 +73,7 @@ function makeScopedCollectiveConsentFence({ principal, app, assertCurrent, execu
         tokens.add(result.token);
         return Object.freeze({ token: result.token, revision: result.revision, status: result.status });
       }
+      if (strict && (result.status !== 'stable' || result.revision !== expectedRevision)) deny();
       return Object.freeze({ revision: result.revision, status: result.status });
     } catch {
       // Preserve durable ambiguity for the existing reconciliation path.

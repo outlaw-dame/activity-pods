@@ -137,6 +137,28 @@ test('bounded full signed multi-record export with exact PG/Jena head + complete
         assert(raw,'CAR includes each referenced record');
         assert.equal(decodeCanonical(raw).$type,'app.bsky.feed.post');
       }
+      const externalReads=new Set();
+      let damagedCommit=null;
+      const externalExporter=createReferenceMstCarExporter({
+        pool,reference,fixtureOnly:true,
+        verifySignedHead:args=>writer.verify(args),
+        authorize:async()=>true,
+        readRepositoryBlock:async({accountId:owner,did:repoDid,cid:blockCid})=>{
+          assert.equal(owner,accountId);
+          assert.equal(repoDid,did);
+          externalReads.add(blockCid);
+          if(blockCid===head.commitCid && damagedCommit!==null)return damagedCommit.bytes;
+          return parsed.blocks.get(CID.parse(blockCid));
+        }
+      });
+      const input={accountId,did,publicKeyPem:keys.publicKeyPem};
+      const external=await externalExporter.exportSnapshot(input);
+      assert.deepEqual(external.carBytes,x.carBytes);
+      assert.equal(externalReads.size,x.blockCount);
+      damagedCommit={bytes:undefined};
+      await rejects(externalExporter.exportSnapshot(input),'REFERENCE_CAR_BLOCK_MISSING');
+      damagedCommit={bytes:Buffer.from('bad commit bytes')};
+      await rejects(externalExporter.exportSnapshot(input),'REFERENCE_CAR_BLOCK_INVALID');
       await rejects(exporter.exportSnapshot({
         accountId,did,publicKeyPem:keys.publicKeyPem,maxBytes:1024
       }),'REFERENCE_CAR_TOO_LARGE');

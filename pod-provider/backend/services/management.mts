@@ -265,6 +265,18 @@ export const ManagementService = {
         archiveFailed.catch(() => undefined);
         // Create a file to stream archive data to.
         const output = fs.createWriteStream(fileName);
+        // A write error (missing directory, full disk) fails the export instead of crashing the process,
+        // and the zip is read only once the file is fully written and closed.
+        const outputFailed = new Promise<never>((_resolve, reject) => {
+          output.on('error', err => {
+            this.logger.error('Error while writing pod export ', err);
+            reject(err);
+          });
+        });
+        outputFailed.catch(() => undefined);
+        const outputClosed = new Promise<void>(resolve => {
+          output.once('close', () => resolve());
+        });
         archive.pipe(output);
 
         // Add everything rdf into a joined file.
@@ -290,8 +302,9 @@ export const ManagementService = {
 
         // Finish archive creation (closes file).
         try {
-          await Promise.race([archive.finalize(), archiveFailed]);
+          await Promise.race([Promise.all([archive.finalize(), outputClosed]), archiveFailed, outputFailed]);
         } catch (err) {
+          archive.abort();
           // Leave no partial zip behind for findRecentExport to serve.
           if (!output.closed) await new Promise<void>(resolve => output.destroy().once('close', () => resolve()));
           await fs.promises.rm(fileName, { force: true });

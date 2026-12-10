@@ -28,6 +28,7 @@ const archiverStub = [
   '  archive.pipe = output => { archive.output = output; };',
   '  archive.append = () => undefined;',
   '  archive.file = () => undefined;',
+  '  archive.abort = () => undefined;',
   '  archive.finalize = () => globalThis.finalizeArchive(archive);',
   '  return archive;',
   '}'

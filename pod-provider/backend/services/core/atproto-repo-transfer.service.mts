@@ -147,12 +147,31 @@ export const AtprotoRepoTransferService = {
               // On a failure, stop the download and close the file; reject once it is closed, so that the
               // partial file can be removed.
               let failure: unknown = null;
+              // The request timer stops once the headers arrive: a body that stops sending fails after
+              // timeoutMs without a chunk.
+              let idleTimer: NodeJS.Timeout | null = null;
+              const clearIdle = () => {
+                if (idleTimer) clearTimeout(idleTimer);
+                idleTimer = null;
+              };
               const fail = (error: unknown) => {
                 if (failure) return;
                 failure = error;
+                clearIdle();
                 response.body.destroy();
                 writer.destroy();
               };
+              const armIdle = () => {
+                clearIdle();
+                idleTimer = setTimeout(
+                  () =>
+                    fail(
+                      new MoleculerError('Repo CAR download stalled', 504, 'ATPROTO_MIGRATION_REPO_FETCH_FAILED')
+                    ),
+                  this.settings.timeoutMs
+                );
+              };
+              armIdle();
               writer.on('close', () => {
                 if (failure) reject(failure);
               });
@@ -170,12 +189,17 @@ export const AtprotoRepoTransferService = {
                   );
                   return;
                 }
+                armIdle();
                 hasher.update(chunk);
-                writer.write(chunk);
+                if (!writer.write(chunk)) {
+                  response.body.pause();
+                  writer.once('drain', () => response.body.resume());
+                }
               });
 
               response.body.on('error', fail);
               response.body.on('end', () => {
+                clearIdle();
                 writer.end();
               });
               writer.on('error', fail);

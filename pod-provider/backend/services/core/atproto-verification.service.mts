@@ -106,7 +106,7 @@ interface VerificationServiceThis {
 
 const { MoleculerError } = moleculer.Errors;
 
-const TRANSIENT_NETWORK_CODES = new Set(['ECONNRESET', 'ECONNREFUSED', 'EAI_AGAIN', 'ENOTFOUND', 'ETIMEDOUT']);
+const TRANSIENT_NETWORK_CODES = new Set(['ECONNRESET', 'ECONNREFUSED', 'EAI_AGAIN', 'ENOTFOUND', 'ETIMEDOUT', 'ETIMEOUT']);
 
 export const AtprotoVerificationService = {
   name: 'atproto-verification',

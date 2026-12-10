@@ -1,33 +1,708 @@
-const fs = require('fs');
-const path = require('path');
-const crypto = require('crypto');
-const { decryptWithKey, encryptWithKey, resolveAtprotoSyncKeys } = require('../../lib/atproto-sync-secret.mts');
-const fetch = require('node-fetch');
-const { MoleculerError } = require('moleculer').Errors;
-const { getDatasetFromUri } = require('@semapps/ldp');
-const { sanitizeSparqlQuery } = require('@semapps/triplestore');
-const { ulid } = require('ulid');
-const { retryWithBackoff, CircuitBreaker, CircuitOpenError } = require('../../utils/backoff.mts');
-const { prepareForContainer, prepareAppConsent } = require('../../lib/user-settings-validators.mts');
-const { normalizeHashtag } = require('../../utils/hashtags.mts');
-const { isEnabled: isBlockEnforcementEnabled, normalizeBlockSubject } = require('../../lib/block-enforcement.mts');
-const {
+import fs from 'fs';
+import path from 'path';
+import crypto from 'crypto';
+import {
+  decryptWithKey,
+  encryptWithKey,
+  resolveAtprotoSyncKeys,
+  type AtprotoSyncKeys
+} from '../../lib/atproto-sync-secret.mts';
+import fetch from 'node-fetch';
+import moleculer from 'moleculer';
+import { getDatasetFromUri } from '@semapps/ldp';
+import { sanitizeSparqlQuery } from '@semapps/triplestore';
+import { ulid } from 'ulid';
+import { retryWithBackoff, CircuitBreaker, CircuitOpenError } from '../../utils/backoff.mts';
+import { prepareForContainer, prepareAppConsent } from '../../lib/user-settings-validators.mts';
+import { normalizeHashtag } from '../../utils/hashtags.mts';
+import { isEnabled as isBlockEnforcementEnabled, normalizeBlockSubject } from '../../lib/block-enforcement.mts';
+import {
   WRITE_BLOCKS,
   WRITE_MUTES,
   isOwnerGrantedScope,
   scopesFromSpecialRights
-} = require('../../lib/app-block-permissions.mts');
-const {
+} from '../../lib/app-block-permissions.mts';
+import {
   ATPROTO_LIST_PROTOCOL,
   didOf,
-  entryDid: atprotoEntryDid,
+  entryDid as atprotoEntryDid,
   isAtprotoListProtocol,
   isAtprotoProtocol,
   isDid,
   listUriOf,
   normalizeAtSubject,
   protocolFamily
-} = require('../../lib/atproto-block-enforcement.mts');
+} from '../../lib/atproto-block-enforcement.mts';
+
+const { MoleculerError } = moleculer.Errors;
+
+/** A JSON object: a request's data, or a document read from the Pod or the network, before its fields are checked. */
+type JsonObject = Record<string, unknown>;
+
+/** What ctx.call and broker.call answer: the type the caller expects of the action it names. */
+type CallAction = <T = unknown>(action: string, params?: object, opts?: object) => Promise<T>;
+
+/** The query string of an HTTP request, as the API gateway passes it on. */
+type QueryValues = Record<string, string | undefined>;
+
+interface UserSettingsMeta {
+  webId?: string;
+  $query?: QueryValues;
+  requestID?: string;
+  requestId?: string;
+  $requestID?: string;
+  impersonatedUser?: unknown;
+  tokenPayload?: TokenPayload | null;
+  [key: string]: unknown;
+}
+
+/** The claims of an app's access token that name its scopes. */
+interface TokenPayload {
+  scope?: unknown;
+  scp?: unknown;
+}
+
+/** The parts of a Moleculer Context (or of the stand-in the auto-sync sweep builds) that the methods use. */
+interface UserSettingsCaller {
+  call: CallAction;
+  meta: UserSettingsMeta;
+  id?: string;
+  broadcast?: (event: string, payload: unknown) => Promise<void> | void;
+}
+
+/** The parameters of an action: the route's path parameters and request body, or an internal caller's. */
+interface UserSettingsParams {
+  data?: JsonObject;
+  query?: JsonObject;
+  id?: string;
+  moduleId?: string;
+  traceId?: string;
+  jobId?: string;
+  container?: string;
+  resourceUri?: string;
+  delegatedContainer?: string;
+  url?: string;
+  webId?: string;
+  handle?: string;
+  pdsUrl?: string;
+  [key: string]: unknown;
+}
+
+/** The Moleculer Context of an action. */
+interface UserSettingsContext<P = UserSettingsParams> extends UserSettingsCaller {
+  params: P;
+}
+
+interface UserSettingsEventContext {
+  params: OwnRepoWriteNotice | null | undefined;
+}
+
+interface UserSettingsLogger {
+  debug: (...args: unknown[]) => void;
+  info: (...args: unknown[]) => void;
+  warn: (...args: unknown[]) => void;
+}
+
+/**
+ * A Settings entry (filters, blocks, mutes, preferences, app-consents, trust-sources), as ldp.resource.get answers
+ * it with CONTEXT. Its fields are what was stored; the code checks the ones it relies on.
+ */
+interface SettingsEntry {
+  '@id'?: string;
+  id?: string;
+  type?: unknown;
+  '@type'?: unknown;
+  subjectCanonicalId?: string;
+  subjectProtocol?: string;
+  subjectDid?: string;
+  subjectActorUri?: string;
+  enforcement?: string;
+  name?: string;
+  description?: string;
+  source?: string;
+  sourceType?: string;
+  syncOrigin?: string;
+  enabled?: boolean;
+  priority?: number;
+  weight?: number;
+  scopes?: unknown;
+  category?: string;
+  value?: JsonObject | string | number | boolean | null;
+  clientId?: string;
+  permissions?: unknown;
+  action?: string;
+  expiresAt?: string;
+  createdAt?: string;
+  updatedAt?: string;
+  [key: string]: unknown;
+}
+
+/** 'ap', 'atproto' or 'atproto-list' (see blockEntryFamily), or null. */
+type BlockFamily = string | null | undefined;
+type BlockDirection = 'block' | 'unblock';
+
+/** What activitypub.block-enforcement and atproto.block-enforcement answer when they (un)block or (un)subscribe. */
+interface BlockSyncResult {
+  actorUri?: string;
+  subjectDid?: string;
+  uri?: string;
+  listUri?: string;
+  name?: string;
+  sent?: number;
+  deleted?: number;
+  reason?: string;
+  [key: string]: unknown;
+}
+
+/** The parts of an error (a MoleculerError, a fetch failure) the code reads. */
+interface ErrorFields {
+  code?: unknown;
+  type?: unknown;
+  status?: unknown;
+  statusCode?: unknown;
+  message?: string;
+  retryable?: boolean;
+}
+
+/** The block (listblock) records of the owner's own repo, as atproto.block-enforcement lists them. */
+interface RepoBlockRecords {
+  blocks?: { subjectDid?: string; uri?: string; createdAt?: string }[];
+  lists?: { listUri?: string }[];
+  removed?: { subjectDid?: string; listUri?: string; deletedAt: string }[];
+}
+
+/** An app.bsky.actor.defs#labelersPref (or any object of a preferences answer, searched for one). */
+interface AtprotoLabelersPref {
+  labelers?: { did?: unknown }[];
+}
+
+/** The ATProto preferences the sidecar keeps for an account hosted here. */
+interface AtprotoPreferences {
+  labelers?: unknown[];
+}
+
+/** A subject of the Pod's own block-record writes: an account by DID, or a block list by URI. */
+interface OwnRepoSubject {
+  did?: string | null;
+  listUri?: string | null;
+}
+
+/** The note (and the event) of a block-record write or delete the Pod makes for a Settings entry. */
+interface OwnRepoWriteNotice extends OwnRepoSubject {
+  webId?: unknown;
+  kind?: string;
+  writeId?: unknown;
+  state?: string;
+  rkey?: string | null;
+}
+
+interface OwnRepoWrite {
+  kind: string;
+  done: boolean;
+  rkey: string | null;
+  until: number;
+}
+
+/** What atproto.block-enforcement.findLinkedSubject answers: the subject's verified account on the other protocol. */
+interface LinkedSubject {
+  subjectCanonicalId?: string;
+  protocol?: string;
+  actorUri?: unknown;
+  did?: unknown;
+}
+
+/** An ATProto account binding, as identitybindings answers it. */
+interface IdentityBinding {
+  canonicalAccountId?: string;
+  activityPubActorUri?: string;
+  atprotoDid?: string;
+  atprotoHandle?: string;
+  atprotoPdsUrl?: string;
+  atprotoManaged?: boolean;
+  atprotoSource?: string;
+}
+
+/** The ATProto moderation sync settings of an owner, kept in a "preferences" entry. */
+interface AtprotoSyncConfig {
+  resourceUri?: string | null;
+  enabled?: boolean;
+  replace?: boolean;
+  intervalHours?: unknown;
+  pdsUrl?: string | null;
+  identifier?: string | null;
+  encryptedSecret?: string | null;
+  lastSyncAt?: string | null;
+  lastSyncError?: string | null;
+  updatedAt?: string | null;
+}
+
+interface AtprotoSyncCredentials {
+  mode: 'external-credentials' | 'managed-internal';
+  identifier?: string;
+  password?: string;
+  pdsUrl: string;
+}
+
+/** The ATProto sign-in a request may carry (fetchAtprotoUserLists, syncAtprotoUserLists). */
+interface AtprotoSyncInput {
+  identifier?: unknown;
+  password?: unknown;
+  pdsUrl?: unknown;
+  replace?: unknown;
+  limit?: unknown;
+  maxPages?: unknown;
+}
+
+/** An answer of an ATProto XRPC endpoint (or of the PDQ hash service), as far as the code reads it. */
+interface XrpcPayload {
+  message?: string;
+  error?: string;
+  did?: unknown;
+  accessJwt?: unknown;
+  cursor?: unknown;
+  preferences?: unknown;
+  pdq_hash_binary?: unknown;
+  pdqHashBinary?: unknown;
+  quality?: unknown;
+  [key: string]: unknown;
+}
+
+/** An entry of app.bsky.graph.getMutes or getBlocks. */
+interface AtprotoListItem {
+  did?: unknown;
+  handle?: unknown;
+  actor?: { did?: unknown; handle?: unknown };
+}
+
+/** A JSON answer of the MRF control plane (or of the canonical report bridge or Fediseer). */
+interface MrfPayload {
+  error?: { code?: string; message?: string; details?: unknown };
+  message?: string;
+  canonicalIntentId?: string;
+  totals?: unknown;
+  decision?: ModerationDecision;
+  decisions?: ModerationDecision[];
+  cursor?: string;
+  case?: unknown;
+  results?: ForwardingRetryResultsInput;
+  data?: { config?: MrfModuleConfig; revision?: number; mode?: string };
+  [key: string]: unknown;
+}
+
+interface MrfModuleConfig {
+  revision?: unknown;
+  mode?: string;
+  config?: { rules?: MrfRule[] };
+}
+
+interface MrfRule {
+  id?: string;
+  [key: string]: unknown;
+}
+
+interface MrfRequest {
+  method: string;
+  path: string;
+  permission: string;
+  body?: object;
+}
+
+/** A moderation decision, as the MRF control plane answers it and the provider cache keeps it. */
+interface ModerationDecision {
+  id?: string;
+  action?: string;
+  targetWebId?: string;
+  targetActorUri?: string;
+  targetAtDid?: string;
+  targetHandle?: string;
+  sourceCaseId?: string;
+  reason?: string;
+  protocols?: unknown;
+  appliedAt?: string;
+  revoked?: boolean;
+  revokedAt?: string;
+  [key: string]: unknown;
+}
+
+interface ModerationActorRef {
+  canonicalAccountId?: string;
+  did?: string;
+  webId?: string;
+  activityPubActorUri?: string;
+  handle?: string;
+}
+
+interface ModerationObjectRef {
+  canonicalObjectId: string;
+  atUri?: string;
+  cid?: string;
+  activityPubObjectId?: string;
+  canonicalUrl?: string;
+}
+
+interface ModerationSubject {
+  kind: string;
+  actor?: ModerationActorRef | null;
+  object?: ModerationObjectRef;
+  owner?: ModerationActorRef | null;
+  authoritativeProtocol?: unknown;
+}
+
+interface ModerationCaseNote {
+  id: string;
+  timestamp: string;
+  source: string;
+  content: string;
+  actorUri?: string;
+  originalFlagId?: string;
+}
+
+interface ModerationForwardingState {
+  status?: string;
+  canonicalIntentId?: string;
+  [key: string]: unknown;
+}
+
+interface ModerationForwarding {
+  activityPub?: ModerationForwardingState | null;
+  atproto?: ModerationForwardingState | null;
+}
+
+/** A moderation case, as normalizeModerationCaseRecord makes it and the provider data keeps it. */
+interface ModerationCase {
+  id: string;
+  source: string;
+  protocol: string;
+  activityId?: string | null;
+  dedupeKey: string;
+  reporter?: ModerationActorRef | null;
+  inboxPath?: string | null;
+  recipient?: { webId?: string | null; activityPubActorUri?: string | null };
+  reasonType: string;
+  reason?: string;
+  requestedForwarding?: { remote: boolean };
+  clientContext?: { app?: string | null; surface?: string | null };
+  subject: ModerationSubject;
+  evidenceObjectRefs: ModerationObjectRef[];
+  createdAt?: string | null;
+  receivedAt: string;
+  status: string;
+  relatedDecisionIds: string[];
+  canonicalEvent: ModerationForwardingState & { sourceEventId?: unknown };
+  notes?: ModerationCaseNote[];
+  forwarding?: ModerationForwarding | null;
+  updatedAt?: string | null;
+  resolvedAt?: string | null;
+  resolvedBy?: string | null;
+}
+
+interface ModerationActorRefInput {
+  canonicalAccountId?: unknown;
+  did?: unknown;
+  webId?: unknown;
+  activityPubActorUri?: unknown;
+  handle?: unknown;
+}
+
+interface ModerationObjectRefInput {
+  canonicalObjectId?: unknown;
+  atUri?: unknown;
+  activityPubObjectId?: unknown;
+  canonicalUrl?: unknown;
+  cid?: unknown;
+}
+
+interface ModerationSubjectInput {
+  kind?: unknown;
+  actor?: ModerationActorRefInput | null;
+  object?: ModerationObjectRefInput | null;
+  owner?: ModerationActorRefInput | null;
+  authoritativeProtocol?: unknown;
+}
+
+/** The canonical-event or forwarding state of a moderation case, before its normalizer checks it. */
+interface ModerationForwardingStateInput {
+  status?: string;
+  canonicalIntentId?: unknown;
+  lastAttemptAt?: unknown;
+  publishedAt?: unknown;
+  lastError?: unknown;
+  moderationActorUri?: unknown;
+  activityId?: unknown;
+  outboxIntentId?: unknown;
+  targetActorUri?: unknown;
+  targetInbox?: unknown;
+  targetDomain?: unknown;
+  queuedAt?: unknown;
+  deliveredAt?: unknown;
+  skippedReason?: unknown;
+  lastStatusCode?: number;
+  serviceDid?: unknown;
+  pdsUrl?: unknown;
+  reporterDid?: unknown;
+  reporterHandle?: unknown;
+  subjectDid?: unknown;
+  subjectAtUri?: unknown;
+  reportId?: number;
+  [key: string]: unknown;
+}
+
+interface ModerationForwardingInput {
+  activityPub?: ModerationForwardingStateInput | null;
+  atproto?: ModerationForwardingStateInput | null;
+}
+
+/**
+ * A moderation case to store or merge, before normalizeModerationCaseRecord checks it: a stored case, one the
+ * sidecar sends, or a patch applied to one.
+ */
+interface ModerationCaseInput {
+  id?: unknown;
+  source?: unknown;
+  protocol?: unknown;
+  activityId?: unknown;
+  dedupeKey?: unknown;
+  reportedUris?: unknown;
+  reportedActorUris?: unknown;
+  subject?: ModerationSubjectInput | null;
+  reporter?: ModerationActorRefInput | null;
+  sourceActorUri?: unknown;
+  sourceActorWebId?: unknown;
+  recipient?: { webId?: unknown; activityPubActorUri?: unknown } | null;
+  recipientWebId?: unknown;
+  recipientActorUri?: unknown;
+  inboxPath?: unknown;
+  reasonType?: unknown;
+  reason?: unknown;
+  requestedForwarding?: { remote?: unknown } | null;
+  clientContext?: { app?: unknown; surface?: unknown } | null;
+  evidenceObjectRefs?: unknown;
+  notes?: unknown;
+  createdAt?: unknown;
+  receivedAt?: unknown;
+  status?: string;
+  relatedDecisionIds?: unknown;
+  canonicalEvent?: ModerationForwardingStateInput | null;
+  forwarding?: ModerationForwardingInput | null;
+  updatedAt?: unknown;
+  resolvedAt?: unknown;
+  resolvedBy?: unknown;
+}
+
+/** The fields of a moderation case its dedupe key is made of. */
+interface ModerationCaseDedupeInput {
+  source: unknown;
+  reporterWebId?: string | null;
+  subject: ModerationSubject;
+  reasonType: string;
+  reason?: string | null;
+  evidenceObjectRefs?: ModerationObjectRef[];
+  requestedForwarding?: { remote: boolean } | null;
+}
+
+interface ForwardingRetryResult {
+  status: string | null;
+  canonicalIntentId?: string | null;
+  reason?: string | null;
+}
+
+/** A forwarding retry result per protocol, as the MRF control plane answers it. */
+type ForwardingRetryResultsInput = Record<
+  string,
+  { status?: unknown; canonicalIntentId?: unknown; reason?: unknown } | undefined
+>;
+
+/** An event the sidecar forwarded to the provider inbox (see ingestStoredProviderInboxEvent). */
+interface ProviderInboxEvent {
+  id: string;
+  eventType: string;
+  activityId: string | null;
+  actorUri: string;
+  envelopePath: string | null;
+  receivedAt: string;
+  storedAt: string;
+  objectId: string | null;
+  activityType: string | null;
+  rawActivity: string | null;
+}
+
+interface Announcement {
+  id: string;
+  content: string;
+  startsAt: unknown;
+  endsAt: unknown;
+  allDay: boolean;
+  publishedAt: string;
+  createdAt: string;
+  createdBy: string;
+}
+
+interface Invitation {
+  id: string;
+  token: string;
+  maxUses: number | null;
+  uses: number;
+  expiresAt: unknown;
+  note: string | null;
+  revoked: boolean;
+  revokedAt?: string;
+  revokedBy?: string;
+  createdAt: string;
+  createdBy: string;
+}
+
+interface AuditEntry {
+  id: string;
+  timestamp: string;
+  actor: string;
+  action: string;
+  [key: string]: unknown;
+}
+
+/** A pod account, as auth.account.find answers it. */
+interface PodAccount {
+  webId?: string;
+  '@id'?: string;
+  username?: string;
+  preferredUsername?: string;
+  email?: string;
+  createdAt?: string;
+  'dc:created'?: string;
+  created_at?: string;
+  tombstone?: boolean;
+  suspended?: boolean;
+  deactivated?: boolean;
+}
+
+/** What the owner holds of requireDelegatedModerationAccess's answer. */
+interface DelegatedAccess {
+  ownerWebId: string;
+  clientId: string | null;
+  consent: SettingsEntry | null;
+  permissions?: string[];
+}
+
+interface FollowedHashtag {
+  tag?: string;
+  displayTag?: string;
+  notify?: unknown;
+  includeCrossProtocol?: unknown;
+  includeRelated?: unknown;
+  createdAt?: unknown;
+  [key: string]: unknown;
+}
+
+interface HashtagFollowOptions {
+  notify: boolean;
+  includeCrossProtocol: boolean;
+  includeRelated: boolean;
+}
+
+/** An entry of a Fediseer answer: a domain, or an object whose field names differ between endpoints. */
+type FediseerItemValue = string | FediseerItem | null | undefined;
+
+/** The instance a Fediseer entry names: its domain, or an object that gives it. A string has none of the fields. */
+type FediseerInstanceRef =
+  | { domain?: unknown; name?: unknown; host?: unknown }
+  | (string & { domain?: undefined; name?: undefined; host?: undefined });
+
+interface FediseerItem {
+  instance?: FediseerInstanceRef;
+  [key: string]: unknown;
+}
+
+/** A field of a previewed document that links to something (an icon, an image). */
+interface PreviewLink {
+  url?: unknown;
+}
+
+/** A domain a Fediseer source censured or hesitated about (see normalizeFediseerSignalEntries). */
+interface FediseerSignalEntry {
+  targetDomain: string;
+  signal: string;
+  sourceDomains: string[];
+  reasons: string[];
+  evidence: string[];
+  count: number;
+}
+
+/** A domain rule made of the Fediseer signals about one domain (see aggregateFediseerSignalEntries). */
+interface FediseerDomainRule {
+  targetDomain: string;
+  ruleId: string;
+  action: string;
+  signals: string[];
+  sourceDomains: string[];
+  reasons: string[];
+  evidence: string[];
+  censureCount: number;
+  hesitationCount: number;
+  reason?: string;
+}
+
+/** An ATProto labeler of the catalog (see buildAtprotoLabelerCatalog). */
+interface LabelerCatalogEntry {
+  resourceUri: string | null;
+  source: string;
+  sourceType: string;
+  name: string;
+  description: string | null;
+  scopes: unknown;
+  enabled: boolean;
+  installed: boolean;
+  recommended: boolean;
+  immutable: boolean;
+  handle: string | null;
+  did: string | null;
+  syncOrigin: string | null;
+  priority?: number;
+  weight?: number;
+  directorySource?: string | null;
+  directoryRank?: number;
+}
+
+/** An action of this service, called through this.actions (a new context with these parameters). */
+type LocalAction<R> = (params: object, opts?: object) => Promise<R>;
+type UserSettingsApiActions = (typeof UserSettingsApiService)['actions'];
+
+/** The parts of the service the lifecycle handlers, the actions and the methods use. */
+interface UserSettingsApiServiceThis extends UserSettingsApiMethods {
+  settings: (typeof UserSettingsApiService)['settings'];
+  logger: UserSettingsLogger;
+  broker: { call: CallAction; broadcast?: (event: string, payload: unknown) => Promise<void> | void };
+  actions: {
+    whoami: LocalAction<Awaited<ReturnType<UserSettingsApiActions['whoami']>>>;
+    listProviderInboxEventsInternal: LocalAction<
+      Awaited<ReturnType<UserSettingsApiActions['listProviderInboxEventsInternal']>>
+    >;
+    fetchAtprotoUserLists: LocalAction<Awaited<ReturnType<UserSettingsApiActions['fetchAtprotoUserLists']>>>;
+    syncAtprotoUserLists: LocalAction<Awaited<ReturnType<UserSettingsApiActions['syncAtprotoUserLists']>>>;
+    resolveAtprotoHandle: LocalAction<Awaited<ReturnType<UserSettingsApiActions['resolveAtprotoHandle']>>>;
+  };
+  providerActors: Set<string>;
+  mrfCircuit: CircuitBreaker;
+  reportBridgeCircuit: CircuitBreaker;
+  _announcements: Announcement[];
+  _invitations: Invitation[];
+  _auditLog: AuditEntry[];
+  _moderationDecisions: ModerationDecision[];
+  _moderationCases: ModerationCase[];
+  _providerInboxEvents: ProviderInboxEvent[];
+  _atprotoAutoSyncTimer: NodeJS.Timeout | null;
+  _atprotoAutoSyncInFlight: boolean;
+  _atprotoMirrorInFlightByWebId: Set<string>;
+  _atprotoMirrorLastRunByWebId: Map<string, number>;
+  _providerDataWriteChains: Map<string, Promise<unknown>>;
+  _moderationCaseOperationChains: Map<string, Promise<unknown>>;
+  _providerInboxEventOperationChain: Promise<unknown>;
+  _atprotoLabelerDirectoryCache: { expiresAt: number; entries: LabelerCatalogEntry[] };
+  _atprotoSyncKeys: AtprotoSyncKeys;
+  _blockSyncChains?: Map<string, Promise<unknown>>;
+  _queuedUnblocks?: Set<string>;
+  _ownRepoBlockWrites?: Map<string, Map<string, OwnRepoWrite>>;
+  _muteResolveAttempts?: Map<string, { at: number; status: string }>;
+}
+type UserSettingsApiMethods = (typeof UserSettingsApiService)['methods'];
 
 const JSON_LD = 'application/ld+json';
 
@@ -35,7 +710,7 @@ const ALLOWED = new Set(['filters', 'blocks', 'mutes', 'preferences', 'app-conse
 
 const IMMUTABLE_FIELDS = ['@context', '@id', 'id', 'type', '@type', 'createdAt', 'schemaVersion'];
 
-const IMMUTABLE_FIELDS_BY_CONTAINER = {
+const IMMUTABLE_FIELDS_BY_CONTAINER: Record<string, string[]> = {
   'app-consents': ['clientId'],
   // A block's subject is what was blocked: change it by removing the entry and adding another, so the Block
   // (or its Undo, the ATProto block record or list subscription) that went out always matches the entry.
@@ -65,7 +740,7 @@ const ATPROTO_OWN_WRITES_PER_SUBJECT_MAX = 32;
 const ATPROTO_OWN_WRITE_EVENT = 'user-settings-api.atproto-own-block-write';
 
 /** The record key of an at:// record URI (its last path segment), or null. */
-function rkeyOf(uri) {
+function rkeyOf(uri: unknown) {
   const match = /^at:\/\/[^/]+\/[^/]+\/([^/?#]+)$/u.exec(typeof uri === 'string' ? uri.trim() : '');
   return match ? match[1] : null;
 }
@@ -110,7 +785,7 @@ const CONTEXT = {
   createdAt: 'dc:created'
 };
 
-const RESOURCE_TYPE_BY_CONTAINER = {
+const RESOURCE_TYPE_BY_CONTAINER: Record<string, string> = {
   filters: 'apods:Filter',
   blocks: 'apods:Block',
   mutes: 'apods:Mute',
@@ -119,7 +794,7 @@ const RESOURCE_TYPE_BY_CONTAINER = {
   'trust-sources': 'apods:TrustSource'
 };
 
-const RESOURCE_CLASS_URI_BY_CONTAINER = {
+const RESOURCE_CLASS_URI_BY_CONTAINER: Record<string, string> = {
   filters: 'https://activitypods.org/ns/core#Filter',
   blocks: 'https://activitypods.org/ns/core#Block',
   mutes: 'https://activitypods.org/ns/core#Mute',
@@ -192,7 +867,7 @@ const PROVIDER_INBOX_EVENTS_MAX = 2000;
 const PROVIDER_INBOX_RAW_MAX_CHARS = 32 * 1024;
 const PROVIDER_INBOX_EVENT_TYPES = new Set(['UndoFlag', 'Accept', 'Reject', 'Generic']);
 
-module.exports = {
+export const UserSettingsApiService = {
   name: 'user-settings-api',
   dependencies: ['api', 'ldp.container', 'ldp.resource'],
 
@@ -232,7 +907,7 @@ module.exports = {
     fediseerApiKey: process.env.FEDISEER_API_KEY || ''
   },
 
-  created() {
+  created(this: UserSettingsApiServiceThis) {
     this.providerActors = this.parseProviderActors(this.settings.providerActorsRaw);
 
     this.mrfCircuit = new CircuitBreaker({
@@ -270,7 +945,7 @@ module.exports = {
     for (const warning of this._atprotoSyncKeys.warnings) this.logger.warn(`[ATProtoSync] ${warning}`);
   },
 
-  async started() {
+  async started(this: UserSettingsApiServiceThis) {
     if (!this.settings.mrfAdminToken) {
       this.logger.warn('[Dashboard/MRF] MRF_ADMIN_TOKEN is not set - MRF control endpoints will return 503');
     }
@@ -400,7 +1075,7 @@ module.exports = {
     );
   },
 
-  async stopped() {
+  async stopped(this: UserSettingsApiServiceThis) {
     // Give block syncs in flight a moment to finish (they are logged, never retried).
     await Promise.race([this.flushBlockSyncs(), new Promise(resolve => setTimeout(resolve, 10000).unref())]);
 
@@ -427,13 +1102,13 @@ module.exports = {
 
   events: {
     /** Another node writes (wrote) a block record for a Settings entry: see noteOwnRepoBlockWrite. */
-    [ATPROTO_OWN_WRITE_EVENT](ctx) {
+    [ATPROTO_OWN_WRITE_EVENT](this: UserSettingsApiServiceThis, ctx: UserSettingsEventContext) {
       this.noteOwnRepoBlockWrite(ctx.params || {});
     }
   },
 
   actions: {
-    async whoami(ctx) {
+    async whoami(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const webId = this.requireWebId(ctx);
       const isProvider = this.isProviderActor(webId);
 
@@ -447,11 +1122,11 @@ module.exports = {
       };
     },
 
-    async dashboardRole(ctx) {
+    async dashboardRole(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       return this.actions.whoami(ctx);
     },
 
-    async mrfRegistryList(ctx) {
+    async mrfRegistryList(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       return this.mrfProxy(ctx, {
         method: 'GET',
         path: '/internal/admin/mrf/registry',
@@ -459,7 +1134,7 @@ module.exports = {
       });
     },
 
-    async mrfRegistryItem(ctx) {
+    async mrfRegistryItem(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const moduleId = this.sanitizePathSegment(ctx.params.moduleId, 'moduleId');
       return this.mrfProxy(ctx, {
         method: 'GET',
@@ -468,7 +1143,7 @@ module.exports = {
       });
     },
 
-    async mrfModulesList(ctx) {
+    async mrfModulesList(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       return this.mrfProxy(ctx, {
         method: 'GET',
         path: '/internal/admin/mrf/modules',
@@ -476,7 +1151,7 @@ module.exports = {
       });
     },
 
-    async mrfModulesItem(ctx) {
+    async mrfModulesItem(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const moduleId = this.sanitizePathSegment(ctx.params.moduleId, 'moduleId');
       return this.mrfProxy(ctx, {
         method: 'GET',
@@ -485,7 +1160,7 @@ module.exports = {
       });
     },
 
-    async mrfModulesPatch(ctx) {
+    async mrfModulesPatch(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const moduleId = this.sanitizePathSegment(ctx.params.moduleId, 'moduleId');
       const body = this.requirePlainObject(ctx.params.data, 'data');
       return this.mrfProxy(ctx, {
@@ -496,7 +1171,7 @@ module.exports = {
       });
     },
 
-    async mrfChainGet(ctx) {
+    async mrfChainGet(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       return this.mrfProxy(ctx, {
         method: 'GET',
         path: '/internal/admin/mrf/chain',
@@ -504,7 +1179,7 @@ module.exports = {
       });
     },
 
-    async mrfChainPatch(ctx) {
+    async mrfChainPatch(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const body = this.requirePlainObject(ctx.params.data, 'data');
       return this.mrfProxy(ctx, {
         method: 'PATCH',
@@ -514,7 +1189,7 @@ module.exports = {
       });
     },
 
-    async mrfTracesList(ctx) {
+    async mrfTracesList(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const query = this.pickAllowedTraceQuery(ctx.meta.$query || {});
       const queryString = new URLSearchParams(query).toString();
       const path = queryString ? `/internal/admin/mrf/traces?${queryString}` : '/internal/admin/mrf/traces';
@@ -526,7 +1201,7 @@ module.exports = {
       });
     },
 
-    async mrfTraceItem(ctx) {
+    async mrfTraceItem(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const traceId = this.sanitizePathSegment(ctx.params.traceId, 'traceId');
       const includePrivate = String(ctx.meta.$query?.includePrivate || '').toLowerCase() === 'true';
       const path = includePrivate
@@ -540,7 +1215,7 @@ module.exports = {
       });
     },
 
-    async mrfTraceChain(ctx) {
+    async mrfTraceChain(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const traceId = this.sanitizePathSegment(ctx.params.traceId, 'traceId');
       const includePrivate = String(ctx.meta.$query?.includePrivate || '').toLowerCase() === 'true';
       const path = includePrivate
@@ -554,7 +1229,7 @@ module.exports = {
       });
     },
 
-    async mrfTraceSuggestions(ctx) {
+    async mrfTraceSuggestions(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const traceId = this.sanitizePathSegment(ctx.params.traceId, 'traceId');
       return this.mrfProxy(ctx, {
         method: 'GET',
@@ -563,7 +1238,7 @@ module.exports = {
       });
     },
 
-    async mrfSimulationCreate(ctx) {
+    async mrfSimulationCreate(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const body = this.requirePlainObject(ctx.params.data, 'data');
       return this.mrfProxy(ctx, {
         method: 'POST',
@@ -573,7 +1248,7 @@ module.exports = {
       });
     },
 
-    async mrfSimulationItem(ctx) {
+    async mrfSimulationItem(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const jobId = this.sanitizePathSegment(ctx.params.jobId, 'jobId');
       return this.mrfProxy(ctx, {
         method: 'GET',
@@ -582,7 +1257,7 @@ module.exports = {
       });
     },
 
-    async mrfMetrics(ctx) {
+    async mrfMetrics(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const query = this.pickAllowedMetricsQuery(ctx.meta.$query || {});
       const queryString = new URLSearchParams(query).toString();
       const path = queryString ? `/internal/admin/mrf/metrics?${queryString}` : '/internal/admin/mrf/metrics';
@@ -596,7 +1271,7 @@ module.exports = {
 
     // ─── Spam domain reputation blocklist ────────────────────────────────────
 
-    async spamDomainList(ctx) {
+    async spamDomainList(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       return this.mrfProxy(ctx, {
         method: 'GET',
         path: '/internal/admin/spam/domains',
@@ -604,7 +1279,7 @@ module.exports = {
       });
     },
 
-    async spamDomainAdd(ctx) {
+    async spamDomainAdd(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const data = ctx.params.data || ctx.params;
       const { domain, subdomainMatch } = data;
       return this.mrfProxy(ctx, {
@@ -615,7 +1290,7 @@ module.exports = {
       });
     },
 
-    async spamDomainRemove(ctx) {
+    async spamDomainRemove(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const data = ctx.params.data || ctx.params;
       const { domain, subdomainMatch } = data;
       return this.mrfProxy(ctx, {
@@ -628,20 +1303,20 @@ module.exports = {
 
     // ─── Provider platform management actions (Mastodon/Akkoma-inspired) ───
 
-    async providerStats(ctx) {
+    async providerStats(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const webId = this.requireWebId(ctx);
       this.requireProvider(webId);
 
       const now = new Date();
-      const oneWeekAgo = new Date(now - 7 * 24 * 60 * 60 * 1000).toISOString();
-      const oneMonthAgo = new Date(now - 30 * 24 * 60 * 60 * 1000).toISOString();
+      const oneWeekAgo = new Date((now as unknown as number) - 7 * 24 * 60 * 60 * 1000).toISOString();
+      const oneMonthAgo = new Date((now as unknown as number) - 30 * 24 * 60 * 60 * 1000).toISOString();
 
       let totalPods = 0;
       let newThisWeek = 0;
       let newThisMonth = 0;
 
       try {
-        const accounts = await ctx.call('auth.account.find');
+        const accounts = await ctx.call<PodAccount[]>('auth.account.find');
         totalPods = accounts.length;
 
         for (const account of accounts) {
@@ -652,7 +1327,7 @@ module.exports = {
           }
         }
       } catch (err) {
-        this.logger.warn('[Dashboard/Stats] Could not fetch account list:', err.message);
+        this.logger.warn('[Dashboard/Stats] Could not fetch account list:', (err as Error).message);
       }
 
       let mrfSummary = null;
@@ -677,15 +1352,15 @@ module.exports = {
       };
     },
 
-    async providerListPods(ctx) {
+    async providerListPods(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const webId = this.requireWebId(ctx);
       this.requireProvider(webId);
 
-      let accounts = [];
+      let accounts: PodAccount[] = [];
       try {
-        accounts = await ctx.call('auth.account.find');
+        accounts = await ctx.call<PodAccount[]>('auth.account.find');
       } catch (err) {
-        throw new MoleculerError(`Could not fetch pod list: ${err.message}`, 502, 'UPSTREAM_ERROR');
+        throw new MoleculerError(`Could not fetch pod list: ${(err as Error).message}`, 502, 'UPSTREAM_ERROR');
       }
 
       const pods = accounts
@@ -702,13 +1377,13 @@ module.exports = {
       return { data: pods, total: pods.length };
     },
 
-    async listAnnouncements(ctx) {
+    async listAnnouncements(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const webId = this.requireWebId(ctx);
       this.requireProvider(webId);
       return { data: [...this._announcements].reverse() };
     },
 
-    async createAnnouncement(ctx) {
+    async createAnnouncement(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const webId = this.requireWebId(ctx);
       this.requireProvider(webId);
 
@@ -739,7 +1414,7 @@ module.exports = {
       return { data: announcement };
     },
 
-    async deleteAnnouncement(ctx) {
+    async deleteAnnouncement(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const webId = this.requireWebId(ctx);
       this.requireProvider(webId);
 
@@ -757,13 +1432,13 @@ module.exports = {
       return { deleted: true };
     },
 
-    async listInvitations(ctx) {
+    async listInvitations(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const webId = this.requireWebId(ctx);
       this.requireProvider(webId);
       return { data: [...this._invitations].reverse() };
     },
 
-    async createInvitation(ctx) {
+    async createInvitation(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const webId = this.requireWebId(ctx);
       this.requireProvider(webId);
 
@@ -806,7 +1481,7 @@ module.exports = {
       return { data: invitation };
     },
 
-    async revokeInvitation(ctx) {
+    async revokeInvitation(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const webId = this.requireWebId(ctx);
       this.requireProvider(webId);
 
@@ -827,7 +1502,7 @@ module.exports = {
       return { data: inv };
     },
 
-    async listAuditLog(ctx) {
+    async listAuditLog(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const webId = this.requireWebId(ctx);
       this.requireProvider(webId);
 
@@ -837,7 +1512,7 @@ module.exports = {
       return { data: entries, total: this._auditLog.length };
     },
 
-    async applyModerationDecision(ctx) {
+    async applyModerationDecision(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const webId = this.requireWebId(ctx);
       this.requireProvider(webId);
 
@@ -949,7 +1624,7 @@ module.exports = {
       return upstream;
     },
 
-    async createModerationReport(ctx) {
+    async createModerationReport(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const webId = this.requireWebId(ctx);
       const input = this.requirePlainObject(ctx.params?.data || ctx.params || {}, 'data');
       const created = await this.createLocalModerationReport(ctx, webId, input);
@@ -971,13 +1646,13 @@ module.exports = {
       };
     },
 
-    async listOwnerModerationCases(ctx) {
+    async listOwnerModerationCases(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const webId = this.requireWebId(ctx);
       const query = this.pickModerationQuery(ctx.meta.$query || ctx.params?.query || ctx.params || {});
       return this.buildOwnerModerationCasePage(webId, query);
     },
 
-    async getOwnerModerationCase(ctx) {
+    async getOwnerModerationCase(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const webId = this.requireWebId(ctx);
       const id = this.sanitizePathSegment(ctx.params.id, 'id');
       const entry = this.findStoredModerationCaseById(id);
@@ -987,13 +1662,13 @@ module.exports = {
       return { data: entry };
     },
 
-    async listOwnerModerationDecisions(ctx) {
+    async listOwnerModerationDecisions(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const webId = this.requireWebId(ctx);
       const query = this.pickModerationQuery(ctx.meta.$query || ctx.params?.query || ctx.params || {});
       return await this.buildOwnerModerationDecisionPage(ctx, webId, query);
     },
 
-    async listModerationCases(ctx) {
+    async listModerationCases(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const webId = this.requireWebId(ctx);
       this.requireProvider(webId);
 
@@ -1001,7 +1676,7 @@ module.exports = {
       return this.buildModerationCaseCachePage(query);
     },
 
-    async updateModerationCaseStatus(ctx) {
+    async updateModerationCaseStatus(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const webId = this.requireWebId(ctx);
       this.requireProvider(webId);
 
@@ -1027,7 +1702,7 @@ module.exports = {
       return upstream;
     },
 
-    async retryModerationCaseForwarding(ctx) {
+    async retryModerationCaseForwarding(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const webId = this.requireWebId(ctx);
       this.requireProvider(webId);
 
@@ -1129,19 +1804,19 @@ module.exports = {
             caseId: id,
             protocols,
             enableRemoteForwarding,
-            error: error?.message || 'unknown_error'
+            error: (error as ErrorFields | null)?.message || 'unknown_error'
           });
           throw error;
         }
       });
     },
 
-    async ingestModerationCaseInternal(ctx) {
+    async ingestModerationCaseInternal(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const input = this.requirePlainObject(ctx.params || {}, 'case');
       return this.ingestStoredModerationCase(input);
     },
 
-    async getModerationCaseInternal(ctx) {
+    async getModerationCaseInternal(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const id = this.sanitizePathSegment(ctx.params.id, 'id');
       const entry = this.findStoredModerationCaseById(id);
       if (!entry) {
@@ -1150,7 +1825,7 @@ module.exports = {
       return { case: entry };
     },
 
-    async findModerationCaseByDedupeInternal(ctx) {
+    async findModerationCaseByDedupeInternal(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const dedupeKey = this.requireModerationCaseDedupeKey(ctx.params?.dedupeKey);
       const entry = this.findStoredModerationCaseByDedupe(dedupeKey);
       if (!entry) {
@@ -1159,7 +1834,7 @@ module.exports = {
       return { case: entry };
     },
 
-    async listModerationCasesInternal(ctx) {
+    async listModerationCasesInternal(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const query = this.pickModerationQuery(ctx.params?.query || ctx.params || {});
       const page = this.buildModerationCaseCachePage(query);
       return {
@@ -1168,7 +1843,7 @@ module.exports = {
       };
     },
 
-    async patchModerationCaseInternal(ctx) {
+    async patchModerationCaseInternal(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const id = this.sanitizePathSegment(ctx.params.id, 'id');
       const patch = this.requirePlainObject(ctx.params?.patch || {}, 'patch');
       const existing = this.findStoredModerationCaseById(id);
@@ -1180,7 +1855,7 @@ module.exports = {
       return { case: updated };
     },
 
-    async prepareModerationCaseAtprotoForwardingInternal(ctx) {
+    async prepareModerationCaseAtprotoForwardingInternal(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const id = this.sanitizePathSegment(ctx.params.id, 'id');
       const input = this.requirePlainObject(ctx.params || {}, 'params');
       const caseRecord = this.findStoredModerationCaseById(id);
@@ -1197,25 +1872,25 @@ module.exports = {
       };
     },
 
-    async ingestProviderInboxEventInternal(ctx) {
+    async ingestProviderInboxEventInternal(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const input = this.requirePlainObject(ctx.params || {}, 'event');
       return this.enqueueProviderInboxEventOperation(() => this.ingestStoredProviderInboxEvent(input));
     },
 
-    async listProviderInboxEventsInternal(ctx) {
+    async listProviderInboxEventsInternal(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const rawLimit = parseInt(String((ctx.params || {}).limit || (ctx.meta?.$query || {}).limit || 100), 10);
       const limit = Math.min(Math.max(1, isNaN(rawLimit) ? 100 : rawLimit), 500);
       const events = Array.isArray(this._providerInboxEvents) ? this._providerInboxEvents : [];
       return { events: events.slice(0, limit), total: events.length };
     },
 
-    async listProviderInboxEvents(ctx) {
+    async listProviderInboxEvents(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const webId = this.requireWebId(ctx);
       this.requireProvider(webId);
       return this.actions.listProviderInboxEventsInternal(ctx);
     },
 
-    async listModerationDecisions(ctx) {
+    async listModerationDecisions(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const webId = this.requireWebId(ctx);
       this.requireProvider(webId);
 
@@ -1235,12 +1910,12 @@ module.exports = {
           cursor: upstream?.cursor || null
         };
       } catch (err) {
-        this.logger.warn('[ModerationBridge] Falling back to local decision cache: %s', err.message);
+        this.logger.warn('[ModerationBridge] Falling back to local decision cache: %s', (err as Error).message);
         return this.buildModerationDecisionCachePage(query);
       }
     },
 
-    async revokeModerationDecision(ctx) {
+    async revokeModerationDecision(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const webId = this.requireWebId(ctx);
       this.requireProvider(webId);
 
@@ -1284,7 +1959,7 @@ module.exports = {
       return upstream;
     },
 
-    async listAtLabels(ctx) {
+    async listAtLabels(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const webId = this.requireWebId(ctx);
       this.requireProvider(webId);
 
@@ -1299,7 +1974,7 @@ module.exports = {
       });
     },
 
-    async listKnownAtLabels(ctx) {
+    async listKnownAtLabels(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       this.requireWebId(ctx);
 
       try {
@@ -1316,7 +1991,7 @@ module.exports = {
       }
     },
 
-    async providerDefaultModerationSourceStatus(ctx) {
+    async providerDefaultModerationSourceStatus(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const webId = this.requireWebId(ctx);
       this.requireProvider(webId);
 
@@ -1341,7 +2016,7 @@ module.exports = {
       };
     },
 
-    async getPdqHashStatus(ctx) {
+    async getPdqHashStatus(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const webId = this.requireWebId(ctx);
       this.requireProvider(webId);
 
@@ -1354,7 +2029,7 @@ module.exports = {
       };
     },
 
-    async lookupPdqHash(ctx) {
+    async lookupPdqHash(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const webId = this.requireWebId(ctx);
       this.requireProvider(webId);
 
@@ -1376,7 +2051,7 @@ module.exports = {
       };
     },
 
-    async getFediseerStatus(ctx) {
+    async getFediseerStatus(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const webId = this.requireWebId(ctx);
       this.requireProvider(webId);
 
@@ -1390,7 +2065,7 @@ module.exports = {
       };
     },
 
-    async syncFediseerDomainSignals(ctx) {
+    async syncFediseerDomainSignals(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const webId = this.requireWebId(ctx);
       this.requireProvider(webId);
 
@@ -1463,7 +2138,7 @@ module.exports = {
       };
     },
 
-    async resolveAtprotoHandle(ctx) {
+    async resolveAtprotoHandle(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       this.requireWebId(ctx);
 
       const resolved = await this.resolveAtprotoHandleValue(
@@ -1479,7 +2154,7 @@ module.exports = {
       };
     },
 
-    async fetchAtprotoUserLists(ctx) {
+    async fetchAtprotoUserLists(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const webId = this.requireWebId(ctx);
       const input = ctx.params?.data || ctx.params || {};
       const binding = await this.getAtprotoBindingForWebId(ctx, webId);
@@ -1542,7 +2217,7 @@ module.exports = {
       };
     },
 
-    async syncAtprotoUserLists(ctx) {
+    async syncAtprotoUserLists(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const webId = this.requireWebId(ctx);
       const input = ctx.params?.data || ctx.params || {};
       const replace = Boolean(input.replace);
@@ -1601,7 +2276,7 @@ module.exports = {
       };
     },
 
-    async getAtprotoSyncConfig(ctx) {
+    async getAtprotoSyncConfig(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const webId = this.requireWebId(ctx);
       const config = await this.getAtprotoSyncConfigValue(ctx, webId);
       return {
@@ -1609,14 +2284,14 @@ module.exports = {
       };
     },
 
-    async listAtprotoLabelerCatalog(ctx) {
+    async listAtprotoLabelerCatalog(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const webId = this.requireWebId(ctx);
       return {
         data: await this.buildAtprotoLabelerCatalog(ctx, webId)
       };
     },
 
-    async setAtprotoSyncConfig(ctx) {
+    async setAtprotoSyncConfig(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const webId = this.requireWebId(ctx);
       const input = ctx.params?.data || ctx.params || {};
       const existing = await this.getAtprotoSyncConfigValue(ctx, webId);
@@ -1666,7 +2341,7 @@ module.exports = {
       };
     },
 
-    async runAtprotoSyncNow(ctx) {
+    async runAtprotoSyncNow(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const webId = this.requireWebId(ctx);
       const input = ctx.params?.data || ctx.params || {};
 
@@ -1680,7 +2355,7 @@ module.exports = {
       };
     },
 
-    async monthlyModerationSummary(ctx) {
+    async monthlyModerationSummary(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const webId = this.requireWebId(ctx);
       const summary = await this.buildMonthlyModerationSummary(ctx, webId);
       return {
@@ -1691,7 +2366,7 @@ module.exports = {
       };
     },
 
-    async sendMonthlyModerationSummary(ctx) {
+    async sendMonthlyModerationSummary(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const webId = this.requireWebId(ctx);
       const force = Boolean(ctx.params?.force);
       const result = await this.dispatchMonthlyModerationSummaryInternal(ctx, webId, { force, reason: 'manual' });
@@ -1701,7 +2376,7 @@ module.exports = {
       };
     },
 
-    async dispatchMonthlyModerationSummary(ctx) {
+    async dispatchMonthlyModerationSummary(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const webId = this.requireWebIdParam(ctx.params?.webId);
       const force = Boolean(ctx.params?.force);
       const reason = this.normalizeStringOrDefault(ctx.params?.reason, 'scheduled');
@@ -1723,7 +2398,10 @@ module.exports = {
         // later record.
         rkey: { type: 'string', optional: true }
       },
-      async handler(ctx) {
+      async handler(
+        this: UserSettingsApiServiceThis,
+        ctx: UserSettingsContext<{ webId: string; did: string; change: string; rkey?: string }>
+      ) {
         const { webId, change } = ctx.params;
         const did = didOf(ctx.params.did);
         if (!did) throw new MoleculerError('did must be a DID', 400, 'VALIDATION_ERROR');
@@ -1773,7 +2451,10 @@ module.exports = {
         listUri: { type: 'string', min: 1 },
         change: { type: 'enum', values: ['created', 'deleted'] }
       },
-      async handler(ctx) {
+      async handler(
+        this: UserSettingsApiServiceThis,
+        ctx: UserSettingsContext<{ webId: string; listUri: string; change: string }>
+      ) {
         const { webId, change } = ctx.params;
         const listUri = listUriOf(ctx.params.listUri);
         if (!listUri) throw new MoleculerError('listUri must be an at:// list URI', 400, 'VALIDATION_ERROR');
@@ -1809,9 +2490,11 @@ module.exports = {
     applyAtprotoPreferencesChange: {
       visibility: 'public',
       params: { webId: { type: 'string', min: 1 } },
-      async handler(ctx) {
+      async handler(this: UserSettingsApiServiceThis, ctx: UserSettingsContext<{ webId: string }>) {
         const { webId } = ctx.params;
-        const preferences = await ctx.call('atproto.block-enforcement.getPreferences', { ownerUri: webId });
+        const preferences = await ctx.call<AtprotoPreferences | null>('atproto.block-enforcement.getPreferences', {
+          ownerUri: webId
+        });
         const labelers = Array.isArray(preferences?.labelers) ? preferences.labelers.filter(isDid) : [];
         await this.syncAtprotoLabelersIntoTrustSources(ctx, webId, labelers);
         return { labelers: labelers.length };
@@ -1825,12 +2508,12 @@ module.exports = {
     listAtprotoMuteDids: {
       visibility: 'public',
       params: { webId: { type: 'string', min: 1 } },
-      async handler(ctx) {
+      async handler(this: UserSettingsApiServiceThis, ctx: UserSettingsContext<{ webId: string }>) {
         const { webId } = ctx.params;
         const entries = await this.listByContainer(ctx, webId, 'mutes', { skipAtprotoMirror: true });
         const atEntries = entries.filter(entry => isAtprotoProtocol(entry?.subjectProtocol));
         const toResolve = this.muteEntriesToResolve(webId, atEntries);
-        const dids = [];
+        const dids: string[] = [];
         for (const entry of atEntries) {
           let did = atprotoEntryDid(entry);
           if (!did && toResolve.has(entry)) {
@@ -1848,7 +2531,7 @@ module.exports = {
     addAtprotoMute: {
       visibility: 'public',
       params: { webId: { type: 'string', min: 1 }, did: { type: 'string', min: 1 } },
-      async handler(ctx) {
+      async handler(this: UserSettingsApiServiceThis, ctx: UserSettingsContext<{ webId: string; did: string }>) {
         const { webId } = ctx.params;
         const did = didOf(ctx.params.did);
         if (!did) throw new MoleculerError('did must be a DID', 400, 'VALIDATION_ERROR');
@@ -1878,7 +2561,7 @@ module.exports = {
     removeAtprotoMute: {
       visibility: 'public',
       params: { webId: { type: 'string', min: 1 }, did: { type: 'string', min: 1 } },
-      async handler(ctx) {
+      async handler(this: UserSettingsApiServiceThis, ctx: UserSettingsContext<{ webId: string; did: string }>) {
         const { webId } = ctx.params;
         const did = didOf(ctx.params.did);
         if (!did) throw new MoleculerError('did must be a DID', 400, 'VALIDATION_ERROR');
@@ -1929,7 +2612,7 @@ module.exports = {
      * password) of the outside account it used. Called when a linked
      * external ATProto account is detached. Never returns the secret.
      */
-    async clearAtprotoSyncConfigInternal(ctx) {
+    async clearAtprotoSyncConfigInternal(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const webId = this.requireWebIdParam(ctx.params?.webId);
       const existing = await this.getAtprotoSyncConfigValue(ctx, webId);
       if (!existing.resourceUri) {
@@ -1950,16 +2633,19 @@ module.exports = {
       return { cleared: true };
     },
 
-    async list(ctx) {
+    async list(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const webId = this.requireWebId(ctx);
       const c = this.requireContainer(ctx.params.container);
       return { data: await this.listByContainer(ctx, webId, c) };
     },
 
-    async create(ctx) {
+    async create(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const webId = this.requireWebId(ctx);
       const c = this.requireContainer(ctx.params.container);
-      const { data, error: validationError } = prepareForContainer(c, ctx.params.data || {});
+      const { data, error: validationError } = prepareForContainer(c, ctx.params.data || {}) as {
+        data: SettingsEntry;
+        error: string | null;
+      };
 
       if (validationError) throw new MoleculerError(validationError, 400, 'VALIDATION_ERROR');
 
@@ -2006,14 +2692,14 @@ module.exports = {
         ...data
       };
 
-      const resourceUri = await ctx.call('ldp.container.post', {
+      const resourceUri = await ctx.call<string>('ldp.container.post', {
         containerUri: uri,
         resource,
         contentType: JSON_LD,
         webId
       });
 
-      const created = await ctx.call('ldp.resource.get', {
+      const created = await ctx.call<SettingsEntry>('ldp.resource.get', {
         resourceUri,
         webId,
         accept: JSON_LD,
@@ -2030,7 +2716,7 @@ module.exports = {
       return { data: created };
     },
 
-    async update(ctx) {
+    async update(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const webId = this.requireWebId(ctx);
       const { resourceUri, data } = ctx.params;
 
@@ -2038,7 +2724,7 @@ module.exports = {
         throw new MoleculerError('Forbidden', 403);
       }
 
-      const existing = await ctx.call('ldp.resource.get', {
+      const existing = await ctx.call<SettingsEntry>('ldp.resource.get', {
         resourceUri,
         webId,
         accept: JSON_LD,
@@ -2088,14 +2774,14 @@ module.exports = {
       return { data: next };
     },
 
-    async remove(ctx) {
+    async remove(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const webId = this.requireWebId(ctx);
       const resourceUri = ctx.params.resourceUri || ctx.meta.$query?.resourceUri;
       // delegatedContainer comes from the request too: it can only narrow what is removed (assertDelegatedTarget).
       return this.removeSettingsEntry(ctx, webId, resourceUri, { delegatedContainer: ctx.params.delegatedContainer });
     },
 
-    async preview(ctx) {
+    async preview(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       this.requireWebId(ctx);
       const url = ctx.params.url || ctx.meta.$query?.url;
       if (!url || typeof url !== 'string') throw new MoleculerError('url is required', 400);
@@ -2110,7 +2796,7 @@ module.exports = {
         throw new MoleculerError('Only http/https URLs are supported', 400);
       }
 
-      let body;
+      let body: JsonObject;
       try {
         const response = await fetch(url, {
           headers: { Accept: 'application/activity+json, application/ld+json;q=0.9, application/json;q=0.8' },
@@ -2118,16 +2804,17 @@ module.exports = {
           timeout: 5000
         });
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        body = await response.json();
+        body = (await response.json()) as JsonObject;
       } catch (err) {
-        throw new MoleculerError(`Preview fetch failed: ${err.message}`, 502);
+        throw new MoleculerError(`Preview fetch failed: ${(err as Error).message}`, 502);
       }
 
-      const get = (...keys) => {
+      const get = (...keys: string[]) => {
         for (const k of keys) {
           const v = body[k];
           if (v && typeof v === 'string') return v;
-          if (v?.url && typeof v.url === 'string') return v.url;
+          if ((v as PreviewLink | null)?.url && typeof (v as PreviewLink).url === 'string')
+            return (v as { url: string }).url;
         }
         return undefined;
       };
@@ -2139,12 +2826,12 @@ module.exports = {
       };
     },
 
-    async listAppConsents(ctx) {
+    async listAppConsents(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const webId = this.requireWebId(ctx);
       return { data: await this.listByContainer(ctx, webId, 'app-consents') };
     },
 
-    async createAppConsent(ctx) {
+    async createAppConsent(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const webId = this.requireWebId(ctx);
       const { data: consentData, error: validationError } = prepareAppConsent(ctx.params.data || {});
 
@@ -2161,14 +2848,14 @@ module.exports = {
         ...consentData
       };
 
-      const resourceUri = await ctx.call('ldp.container.post', {
+      const resourceUri = await ctx.call<string>('ldp.container.post', {
         containerUri: uri,
         resource,
         contentType: JSON_LD,
         webId
       });
 
-      const created = await ctx.call('ldp.resource.get', {
+      const created = await ctx.call<SettingsEntry>('ldp.resource.get', {
         resourceUri,
         webId,
         accept: JSON_LD,
@@ -2178,12 +2865,12 @@ module.exports = {
       return { data: created };
     },
 
-    async listAppModerationPreferences(ctx) {
+    async listAppModerationPreferences(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const delegated = await this.requireDelegatedModerationAccess(ctx, 'read:moderation');
       return { data: await this.listByContainer(ctx, delegated.ownerWebId, 'preferences') };
     },
 
-    async createAppModerationPreference(ctx) {
+    async createAppModerationPreference(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const delegated = await this.requireDelegatedModerationAccess(ctx, 'write:moderation');
 
       return ctx.call(
@@ -2200,7 +2887,7 @@ module.exports = {
       );
     },
 
-    async updateAppModerationPreference(ctx) {
+    async updateAppModerationPreference(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const delegated = await this.requireDelegatedModerationAccess(ctx, 'write:moderation');
 
       return ctx.call(
@@ -2218,7 +2905,7 @@ module.exports = {
       );
     },
 
-    async removeAppModerationPreference(ctx) {
+    async removeAppModerationPreference(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const delegated = await this.requireDelegatedModerationAccess(ctx, 'write:moderation');
 
       return ctx.call(
@@ -2235,7 +2922,7 @@ module.exports = {
       );
     },
 
-    async listAppTrustSources(ctx) {
+    async listAppTrustSources(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const delegated = await this.requireDelegatedModerationAccess(ctx, ['read:trust', 'read:moderation']);
       return {
         data: await this.listByContainer(ctx, delegated.ownerWebId, 'trust-sources', {
@@ -2245,7 +2932,7 @@ module.exports = {
       };
     },
 
-    async createAppTrustSource(ctx) {
+    async createAppTrustSource(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const delegated = await this.requireDelegatedModerationAccess(ctx, ['write:trust', 'write:moderation']);
 
       return ctx.call(
@@ -2262,7 +2949,7 @@ module.exports = {
       );
     },
 
-    async updateAppTrustSource(ctx) {
+    async updateAppTrustSource(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const delegated = await this.requireDelegatedModerationAccess(ctx, ['write:trust', 'write:moderation']);
 
       return ctx.call(
@@ -2280,7 +2967,7 @@ module.exports = {
       );
     },
 
-    async removeAppTrustSource(ctx) {
+    async removeAppTrustSource(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const delegated = await this.requireDelegatedModerationAccess(ctx, ['write:trust', 'write:moderation']);
 
       return ctx.call(
@@ -2297,13 +2984,13 @@ module.exports = {
       );
     },
 
-    async listAppModerationBlocks(ctx) {
+    async listAppModerationBlocks(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       // write:blocks may remove any block, so it reads the list it acts on.
       const delegated = await this.requireDelegatedModerationAccess(ctx, ['read:moderation', WRITE_BLOCKS]);
       return { data: await this.listByContainer(ctx, delegated.ownerWebId, 'blocks') };
     },
 
-    async createAppModerationBlock(ctx) {
+    async createAppModerationBlock(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const delegated = await this.requireDelegatedModerationAccess(ctx, [WRITE_BLOCKS, 'write:moderation'], {
         want: [WRITE_BLOCKS]
       });
@@ -2342,7 +3029,7 @@ module.exports = {
      * ActivityPub Undo, the ATProto block or listblock record deleted, the linked account's block removed too.
      * write:moderation never removes a block.
      */
-    async removeAppModerationBlock(ctx) {
+    async removeAppModerationBlock(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const delegated = await this.requireDelegatedModerationAccess(ctx, WRITE_BLOCKS);
       return this.removeSettingsEntry(
         ctx,
@@ -2352,13 +3039,13 @@ module.exports = {
       );
     },
 
-    async listAppModerationMutes(ctx) {
+    async listAppModerationMutes(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const delegated = await this.requireDelegatedModerationAccess(ctx, ['read:moderation', WRITE_MUTES]);
       return { data: await this.listByContainer(ctx, delegated.ownerWebId, 'mutes') };
     },
 
     /** A mute an app adds is the Settings mute itself (private, on the Pod, both protocols), with either scope. */
-    async createAppModerationMute(ctx) {
+    async createAppModerationMute(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const delegated = await this.requireDelegatedModerationAccess(ctx, [WRITE_MUTES, 'write:moderation']);
 
       return ctx.call(
@@ -2376,7 +3063,7 @@ module.exports = {
     },
 
     /** Remove a mute, the owner's or an app's: write:mutes only. */
-    async removeAppModerationMute(ctx) {
+    async removeAppModerationMute(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const delegated = await this.requireDelegatedModerationAccess(ctx, WRITE_MUTES);
       return this.removeSettingsEntry(
         ctx,
@@ -2386,13 +3073,13 @@ module.exports = {
       );
     },
 
-    async listAppModerationFilters(ctx) {
+    async listAppModerationFilters(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const delegated = await this.requireDelegatedModerationAccess(ctx, 'read:moderation');
 
       return { data: await this.listByContainer(ctx, delegated.ownerWebId, 'filters') };
     },
 
-    async createAppModerationFilter(ctx) {
+    async createAppModerationFilter(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const delegated = await this.requireDelegatedModerationAccess(ctx, 'write:moderation');
 
       return ctx.call(
@@ -2409,7 +3096,7 @@ module.exports = {
       );
     },
 
-    async updateAppModerationFilter(ctx) {
+    async updateAppModerationFilter(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const delegated = await this.requireDelegatedModerationAccess(ctx, 'write:moderation');
 
       return ctx.call(
@@ -2427,7 +3114,7 @@ module.exports = {
       );
     },
 
-    async removeAppModerationFilter(ctx) {
+    async removeAppModerationFilter(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const delegated = await this.requireDelegatedModerationAccess(ctx, 'write:moderation');
 
       return ctx.call(
@@ -2444,7 +3131,7 @@ module.exports = {
       );
     },
 
-    async listFollowedHashtags(ctx) {
+    async listFollowedHashtags(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const webId = this.requireWebId(ctx);
       const canonicalAccountId = await this.resolveCanonicalAccountId(ctx, webId);
       const hashtags = await this.getFollowedHashtags(ctx, webId);
@@ -2458,7 +3145,7 @@ module.exports = {
       };
     },
 
-    async followHashtag(ctx) {
+    async followHashtag(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const webId = this.requireWebId(ctx);
       const canonicalAccountId = await this.resolveCanonicalAccountId(ctx, webId);
       const input = this.requirePlainObject(ctx.params?.data || ctx.params || {}, 'data');
@@ -2476,7 +3163,7 @@ module.exports = {
       };
     },
 
-    async unfollowHashtag(ctx) {
+    async unfollowHashtag(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const webId = this.requireWebId(ctx);
       const canonicalAccountId = await this.resolveCanonicalAccountId(ctx, webId);
       const fromData = this.requirePlainObject(ctx.params?.data || {}, 'data');
@@ -2494,7 +3181,7 @@ module.exports = {
       };
     },
 
-    async importFollowedHashtags(ctx) {
+    async importFollowedHashtags(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
       const webId = this.requireWebId(ctx);
       const canonicalAccountId = await this.resolveCanonicalAccountId(ctx, webId);
       const input = this.requirePlainObject(ctx.params?.data || ctx.params || {}, 'data');
@@ -2545,7 +3232,13 @@ module.exports = {
      *  - anyBlock: set by the server only, never from a request: the app holds write:blocks, so it may remove any
      *    block, and the removal undoes it on its protocol (Undo, record delete, list unsubscribe) as in Settings.
      */
-    async removeSettingsEntry(ctx, webId, resourceUri, { delegatedContainer, anyBlock = false } = {}) {
+    async removeSettingsEntry(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      webId: string,
+      resourceUri: string | undefined,
+      { delegatedContainer, anyBlock = false }: { delegatedContainer?: string; anyBlock?: boolean } = {}
+    ) {
       if (!resourceUri) throw new MoleculerError('resourceUri is required', 400);
 
       // Ownership guard: resource must live inside the caller's data container
@@ -2553,7 +3246,7 @@ module.exports = {
         throw new MoleculerError('Forbidden', 403);
       }
 
-      const existing = await ctx.call('ldp.resource.get', {
+      const existing = await ctx.call<SettingsEntry>('ldp.resource.get', {
         resourceUri,
         webId,
         accept: JSON_LD,
@@ -2605,7 +3298,13 @@ module.exports = {
      * stored and answered at once and the sync runs after it, logged. Syncs for the same owner and subject run
      * one after the other on this node, so an unblock never overtakes its block.
      */
-    scheduleBlockSync(ctx, webId, entry, direction) {
+    scheduleBlockSync(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      webId: string,
+      entry: SettingsEntry,
+      direction: BlockDirection
+    ) {
       if (!this.shouldSyncBlockEntry(entry)) return null;
       if (!this._blockSyncChains) this._blockSyncChains = new Map();
       // Keyed by the subject as typed (normalised as blockSubjectKeys does): an entry has it from the start
@@ -2637,8 +3336,8 @@ module.exports = {
         this._queuedUnblocks.add(removedUri);
       }
       const tracked = run.finally(() => {
-        if (removedUri) this._queuedUnblocks.delete(removedUri);
-        if (this._blockSyncChains.get(key) === tracked) this._blockSyncChains.delete(key);
+        if (removedUri) this._queuedUnblocks!.delete(removedUri);
+        if (this._blockSyncChains!.get(key) === tracked) this._blockSyncChains!.delete(key);
       });
       this._blockSyncChains.set(key, tracked);
       return tracked;
@@ -2649,7 +3348,12 @@ module.exports = {
      * the Pod's check reads Settings again at once, even when the repo write that follows fails or is late.
      * Best effort: the cache also expires on its own.
      */
-    async dropAtprotoRelations(ctx, webId, entry) {
+    async dropAtprotoRelations(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      webId: string,
+      entry: SettingsEntry
+    ) {
       // An app's settings-only entry never counts for the check (settingsListsDid), so nothing to drop.
       if (!this.shouldSyncBlockEntry(entry)) return;
       const family = this.blockEntryFamily(entry);
@@ -2665,7 +3369,7 @@ module.exports = {
     },
 
     /** Wait for the block syncs scheduled on this node (tests, shutdown). */
-    async flushBlockSyncs() {
+    async flushBlockSyncs(this: UserSettingsApiServiceThis) {
       while (this._blockSyncChains && this._blockSyncChains.size > 0) {
         // eslint-disable-next-line no-await-in-loop
         await Promise.allSettled([...this._blockSyncChains.values()]);
@@ -2673,19 +3377,25 @@ module.exports = {
     },
 
     /** 'ap', 'atproto' (one account), 'atproto-list' (a Bluesky block list) or null (no protocol of ours). */
-    blockEntryFamily(entry) {
+    blockEntryFamily(this: UserSettingsApiServiceThis, entry: SettingsEntry | null | undefined) {
       if (isAtprotoListProtocol(entry?.subjectProtocol)) return 'atproto-list';
       return protocolFamily(entry?.subjectProtocol);
     },
 
     /** Does this entry act on its protocol (a Block, a record, a subscription)? Not when it is settings-only. */
-    shouldSyncBlockEntry(entry) {
+    shouldSyncBlockEntry(this: UserSettingsApiServiceThis, entry: SettingsEntry | null | undefined) {
       const subjectCanonicalId = typeof entry?.subjectCanonicalId === 'string' ? entry.subjectCanonicalId.trim() : '';
       return Boolean(subjectCanonicalId) && Boolean(this.blockEntryFamily(entry)) && !this.isSettingsOnlyBlock(entry);
     },
 
     /** Never throws: the settings entry is kept whatever happens; a failure is logged. */
-    async syncBlockEntry(ctx, webId, entry, direction) {
+    async syncBlockEntry(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      webId: string,
+      entry: SettingsEntry,
+      direction: BlockDirection
+    ) {
       if (!this.shouldSyncBlockEntry(entry)) return null;
       const family = this.blockEntryFamily(entry);
       try {
@@ -2719,28 +3429,53 @@ module.exports = {
         try {
           linked = await this.applyLinkedBlock(ctx, webId, subject, family, direction, result);
         } catch (error) {
-          this.logger.warn('[user-settings] could not apply the %s to a linked account: %s', direction, error.message);
+          this.logger.warn(
+            '[user-settings] could not apply the %s to a linked account: %s',
+            direction,
+            (error as Error).message
+          );
         }
         return linked ? { ...(result || {}), linked } : result;
       } catch (error) {
-        this.logger.warn('[user-settings] could not apply the %s for a blocks entry: %s', direction, error.message);
+        this.logger.warn(
+          '[user-settings] could not apply the %s for a blocks entry: %s',
+          direction,
+          (error as Error).message
+        );
         return null;
       }
     },
 
     /** Is this entry gone from Settings, with no unblock of it queued on this node? False when not known. */
-    async isBlockEntryRemovedElsewhere(ctx, webId, entry) {
+    async isBlockEntryRemovedElsewhere(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      webId: string,
+      entry: SettingsEntry
+    ) {
       const resourceUri = entry?.['@id'] || entry?.id;
       if (!resourceUri || this._queuedUnblocks?.has(resourceUri)) return false;
       try {
-        return !(await ctx.call('ldp.resource.get', { resourceUri, webId, accept: JSON_LD, jsonContext: CONTEXT }));
+        return !(await ctx.call<SettingsEntry>('ldp.resource.get', {
+          resourceUri,
+          webId,
+          accept: JSON_LD,
+          jsonContext: CONTEXT
+        }));
       } catch (error) {
-        return error?.code === 404 || error?.type === 'NOT_FOUND';
+        return (error as ErrorFields | null)?.code === 404 || (error as ErrorFields | null)?.type === 'NOT_FOUND';
       }
     },
 
     /** Keep what the block was resolved to (actor URI, DID) on the entry, for its unblock and duplicate checks. */
-    async storeResolvedBlockSubject(ctx, webId, entry, family, result) {
+    async storeResolvedBlockSubject(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      webId: string,
+      entry: SettingsEntry,
+      family: BlockFamily,
+      result: BlockSyncResult | null | undefined
+    ) {
       if (family === 'ap') {
         const known = typeof entry.subjectActorUri === 'string' ? entry.subjectActorUri.trim() : '';
         if (result?.actorUri && result.actorUri !== known) {
@@ -2755,12 +3490,24 @@ module.exports = {
      * Set server-resolved subject fields (subjectActorUri, subjectDid) on a stored entry, from its current state.
      * Returns false when the entry is gone (its unblock follows in the same chain) or would not validate.
      */
-    async storeBlockSubjectFields(ctx, webId, entry, container, fields) {
+    async storeBlockSubjectFields(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      webId: string,
+      entry: SettingsEntry,
+      container: string,
+      fields: JsonObject
+    ) {
       const resourceUri = entry?.['@id'] || entry?.id;
       if (!resourceUri) return false;
       let current;
       try {
-        current = await ctx.call('ldp.resource.get', { resourceUri, webId, accept: JSON_LD, jsonContext: CONTEXT });
+        current = await ctx.call<SettingsEntry>('ldp.resource.get', {
+          resourceUri,
+          webId,
+          accept: JSON_LD,
+          jsonContext: CONTEXT
+        });
       } catch {
         return false;
       }
@@ -2786,9 +3533,9 @@ module.exports = {
      *    at://, no leading @, a handle in lower case);
      *  - a Bluesky block list: its at:// list URI, or the subject as typed (normalised) when it is not one.
      */
-    blockSubjectKeys(entry) {
+    blockSubjectKeys(this: UserSettingsApiServiceThis, entry: SettingsEntry) {
       const family = this.blockEntryFamily(entry);
-      const keys = new Set();
+      const keys = new Set<string>();
       if (!family) return keys;
       const typed = String(entry?.subjectCanonicalId || '').trim();
       if (family === 'atproto') {
@@ -2818,7 +3565,12 @@ module.exports = {
      * Does another entry that acts on its protocol (not an app's settings-only entry) still block what `entry`
      * blocked? Then its Undo, record delete or list unsubscribe is not sent. Any protocol.
      */
-    async isBlockSubjectStillListed(ctx, webId, entry) {
+    async isBlockSubjectStillListed(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      webId: string,
+      entry: SettingsEntry
+    ) {
       const keys = this.blockSubjectKeys(entry);
       if (keys.size === 0) return false;
       const family = this.blockEntryFamily(entry);
@@ -2840,7 +3592,13 @@ module.exports = {
      * set by the server, never from a request) opens every block. Without delegatedContainer (the owner's own
      * /settings routes) nothing changes; with it, a caller can only narrow what the action may touch.
      */
-    assertDelegatedTarget(existing, container, delegatedContainer, { anyBlock = false } = {}) {
+    assertDelegatedTarget(
+      this: UserSettingsApiServiceThis,
+      existing: SettingsEntry,
+      container: string | undefined,
+      delegatedContainer: string | undefined,
+      { anyBlock = false }: { anyBlock?: boolean } = {}
+    ) {
       if (delegatedContainer === undefined) return;
       if (!container || container !== delegatedContainer) {
         throw new MoleculerError('This endpoint cannot change that resource', 403, 'RESOURCE_TYPE_MISMATCH');
@@ -2850,17 +3608,24 @@ module.exports = {
       }
     },
 
-    isSettingsOnlyBlock(entry) {
+    isSettingsOnlyBlock(this: UserSettingsApiServiceThis, entry: SettingsEntry | null | undefined) {
       return String(entry?.enforcement || '').trim() === BLOCK_ENFORCEMENT_SETTINGS_ONLY;
     },
 
-    async sendBlockForEntry(ctx, webId, entry, family, direction) {
+    async sendBlockForEntry(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      webId: string,
+      entry: SettingsEntry,
+      family: BlockFamily,
+      direction: BlockDirection
+    ) {
       const action = direction === 'unblock' ? 'unblockFromSettings' : 'blockFromSettings';
       if (family === 'ap') {
         const subjectActorUri = typeof entry.subjectActorUri === 'string' ? entry.subjectActorUri.trim() : '';
-        return ctx.call(`activitypub.block-enforcement.${action}`, {
+        return ctx.call<BlockSyncResult | null>(`activitypub.block-enforcement.${action}`, {
           ownerUri: webId,
-          subjectCanonicalId: entry.subjectCanonicalId.trim(),
+          subjectCanonicalId: entry.subjectCanonicalId!.trim(),
           subjectProtocol: entry.subjectProtocol,
           ...(subjectActorUri ? { subjectActorUri } : {})
         });
@@ -2872,9 +3637,9 @@ module.exports = {
       // is removed meanwhile, its unblock names the handle and still deletes the record).
       // (An unblock is tracked by its caller: scheduleBlockSync, applyLinkedBlock.)
       const send = () =>
-        ctx.call(`atproto.block-enforcement.${action}`, {
+        ctx.call<BlockSyncResult | null>(`atproto.block-enforcement.${action}`, {
           ownerUri: webId,
-          subjectCanonicalId: did || entry.subjectCanonicalId.trim(),
+          subjectCanonicalId: did || entry.subjectCanonicalId!.trim(),
           subjectProtocol: entry.subjectProtocol
         });
       return direction === 'block' && did ? this.withOwnRepoBlockChange(ctx, webId, { did }, 'block', send) : send();
@@ -2885,7 +3650,14 @@ module.exports = {
      * block-list subscription { listUri }, done for Settings) as a change of the Pod's own, known on every node while
      * it runs and for a while after it returned. Untracked when the subject names neither.
      */
-    async withOwnRepoBlockChange(ctx, webId, subject, kind, change) {
+    async withOwnRepoBlockChange<R extends BlockSyncResult | null | undefined>(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      webId: string,
+      subject: OwnRepoSubject,
+      kind: BlockDirection,
+      change: () => Promise<R>
+    ) {
       const write = { webId, ...subject, kind, writeId: ulid().toLowerCase() };
       if (!this.ownRepoChangeKey(write)) return change();
       await this.announceOwnRepoBlockWrite(ctx, { ...write, state: 'pending' });
@@ -2899,20 +3671,27 @@ module.exports = {
     },
 
     /** The key of an own change: owner and DID, or owner and list URI; null when it names neither. */
-    ownRepoChangeKey({ webId, did, listUri } = {}) {
+    ownRepoChangeKey(this: UserSettingsApiServiceThis, { webId, did, listUri }: OwnRepoWriteNotice = {}) {
       if (typeof webId !== 'string' || !webId || webId.length > 2048) return null;
       const subject = didOf(did) || (listUriOf(listUri) && `list:${listUriOf(listUri)}`);
       return subject ? `${webId}\n${subject}` : null;
     },
 
     /** Note a block-record write of this node, here and (by an event) on the other nodes. Never throws. */
-    async announceOwnRepoBlockWrite(ctx, write) {
+    async announceOwnRepoBlockWrite(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      write: OwnRepoWriteNotice
+    ) {
       this.noteOwnRepoBlockWrite(write);
       try {
         if (typeof ctx?.broadcast === 'function') await ctx.broadcast(ATPROTO_OWN_WRITE_EVENT, write);
         else if (this.broker?.broadcast) await this.broker.broadcast(ATPROTO_OWN_WRITE_EVENT, write);
       } catch (error) {
-        this.logger.warn('[user-settings] could not tell the other nodes of an ATProto block write: %s', error.message);
+        this.logger.warn(
+          '[user-settings] could not tell the other nodes of an ATProto block write: %s',
+          (error as Error).message
+        );
       }
     },
 
@@ -2922,7 +3701,10 @@ module.exports = {
      * keyed by owner and DID (or list URI). A write only moves from pending to done, whatever order the
      * local note and the event arrive in. Expired writes are dropped as new ones come; the map is capped.
      */
-    noteOwnRepoBlockWrite({ webId, did, listUri, kind, writeId, state, rkey } = {}) {
+    noteOwnRepoBlockWrite(
+      this: UserSettingsApiServiceThis,
+      { webId, did, listUri, kind, writeId, state, rkey }: OwnRepoWriteNotice = {}
+    ) {
       const key = this.ownRepoChangeKey({ webId, did, listUri });
       if (!key || typeof writeId !== 'string' || !writeId || writeId.length > 64) return;
       if (state !== 'pending' && state !== 'done') return;
@@ -2941,11 +3723,11 @@ module.exports = {
         rkey: (typeof rkey === 'string' && rkey.length <= 512 && rkey) || known?.rkey || null,
         until: now + (state === 'done' ? ATPROTO_OWN_WRITE_GRACE_MS : ATPROTO_OWN_WRITE_PENDING_MAX_MS)
       });
-      while (writes.size > ATPROTO_OWN_WRITES_PER_SUBJECT_MAX) writes.delete(writes.keys().next().value);
+      while (writes.size > ATPROTO_OWN_WRITES_PER_SUBJECT_MAX) writes.delete(writes.keys().next().value!);
       this._ownRepoBlockWrites.delete(key);
       this._ownRepoBlockWrites.set(key, writes);
       while (this._ownRepoBlockWrites.size > ATPROTO_OWN_WRITES_MAX) {
-        this._ownRepoBlockWrites.delete(this._ownRepoBlockWrites.keys().next().value);
+        this._ownRepoBlockWrites.delete(this._ownRepoBlockWrites.keys().next().value!);
       }
     },
 
@@ -2955,7 +3737,13 @@ module.exports = {
      * or when either key is unknown (a block made meanwhile in an ATProto app is then mirrored by the next sync
      * with the repo, reconcileRepoBlocks, rather than now).
      */
-    isOwnRepoBlockEcho(webId, did, rkey, subject = { did }) {
+    isOwnRepoBlockEcho(
+      this: UserSettingsApiServiceThis,
+      webId: string,
+      did: string | null,
+      rkey: string | null | undefined,
+      subject: OwnRepoSubject = { did }
+    ) {
       return this.liveOwnRepoChanges(webId, subject).some(
         write => write.kind === 'block' && (!write.done || !rkey || !write.rkey || write.rkey === rkey)
       );
@@ -2965,7 +3753,7 @@ module.exports = {
      * For a repo sync, whose view of the repo may predate a change of the Pod's own: is a record of this subject the
      * echo of a Settings write, or one a Settings unblock deletes (or just deleted)? It then gets no entry.
      */
-    isOwnRepoChange(webId, subject, rkey) {
+    isOwnRepoChange(this: UserSettingsApiServiceThis, webId: string, subject: OwnRepoSubject, rkey?: string | null) {
       return this.isOwnRepoBlockEcho(webId, null, rkey, subject) || this.isOwnRepoUnblock(webId, subject);
     },
 
@@ -2973,11 +3761,11 @@ module.exports = {
      * Does a Settings unblock of this subject ({ did } or { listUri }) run, or did one just run? Then the repo's
      * view of it is the Pod's own doing: a notice of its deletion is an echo, and a repo sync writes no record for it.
      */
-    isOwnRepoUnblock(webId, subject) {
+    isOwnRepoUnblock(this: UserSettingsApiServiceThis, webId: string, subject: OwnRepoSubject) {
       return this.liveOwnRepoChanges(webId, subject).some(write => write.kind === 'unblock');
     },
 
-    liveOwnRepoChanges(webId, subject) {
+    liveOwnRepoChanges(this: UserSettingsApiServiceThis, webId: string, subject: OwnRepoSubject) {
       const key = this.ownRepoChangeKey({ webId, ...subject });
       const writes = key && this._ownRepoBlockWrites && this._ownRepoBlockWrites.get(key);
       const now = Date.now();
@@ -2988,13 +3776,21 @@ module.exports = {
      * One block, both accounts: when the subject's account on the other protocol is verifiably the same person,
      * block (unblock) it too, with its own Settings entry. The link is checked again when blocking.
      */
-    async applyLinkedBlock(ctx, webId, entry, family, direction, sent) {
+    async applyLinkedBlock(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      webId: string,
+      entry: SettingsEntry,
+      family: BlockFamily,
+      direction: BlockDirection,
+      sent: BlockSyncResult | null | undefined
+    ) {
       if (!isBlockEnforcementEnabled()) return null;
       const actorUri =
         family === 'ap'
           ? [sent?.actorUri, entry.subjectActorUri].find(uri => typeof uri === 'string' && /^https?:\/\//iu.test(uri))
           : undefined;
-      const link = await ctx.call('atproto.block-enforcement.findLinkedSubject', {
+      const link = await ctx.call<LinkedSubject | null>('atproto.block-enforcement.findLinkedSubject', {
         subjectCanonicalId:
           family === 'atproto' ? atprotoEntryDid(entry) || entry.subjectCanonicalId : entry.subjectCanonicalId,
         subjectProtocol: family,
@@ -3039,12 +3835,12 @@ module.exports = {
       return { protocol: link.protocol, subjectCanonicalId: link.subjectCanonicalId, result };
     },
 
-    isExternalAtprotoBinding(binding) {
+    isExternalAtprotoBinding(this: UserSettingsApiServiceThis, binding: IdentityBinding | null | undefined) {
       return binding?.atprotoManaged === false || binding?.atprotoSource === 'external';
     },
 
     /** The list URI of a Settings block-list entry, or null. */
-    listBlockEntryUri(entry) {
+    listBlockEntryUri(this: UserSettingsApiServiceThis, entry: SettingsEntry | null | undefined) {
       if (!entry || !isAtprotoListProtocol(entry.subjectProtocol)) return null;
       return listUriOf(entry.subjectCanonicalId);
     },
@@ -3054,7 +3850,12 @@ module.exports = {
      * URI and refuses anything but a moderation list), then name the list by its at:// URI on the entry. Returns the
      * existing entry when the list is already in Settings (one entry per list). A refusal is the API's answer.
      */
-    async subscribeBlockListEntry(ctx, webId, data) {
+    async subscribeBlockListEntry(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      webId: string,
+      data: SettingsEntry
+    ) {
       const requested = String(data.subjectCanonicalId || '').trim();
       const settingsOnly = this.isSettingsOnlyBlock(data);
       let result = null;
@@ -3062,16 +3863,18 @@ module.exports = {
       // one.
       if (!settingsOnly) {
         try {
-          result = await ctx.call('atproto.block-enforcement.subscribeListFromSettings', {
+          result = await ctx.call<BlockSyncResult | null>('atproto.block-enforcement.subscribeListFromSettings', {
             ownerUri: webId,
             list: requested
           });
         } catch (error) {
-          const status = Number(error?.status || error?.code) || 502;
+          const status = Number((error as ErrorFields | null)?.status || (error as ErrorFields | null)?.code) || 502;
           throw new MoleculerError(
-            error?.message || 'Could not subscribe to the block list',
+            (error as ErrorFields | null)?.message || 'Could not subscribe to the block list',
             status >= 400 && status < 600 ? status : 502,
-            typeof error?.code === 'string' ? error.code : 'ATPROTO_BLOCK_LIST_FAILED'
+            typeof (error as ErrorFields | null)?.code === 'string'
+              ? (error as { code: string }).code
+              : 'ATPROTO_BLOCK_LIST_FAILED'
           );
         }
       }
@@ -3100,17 +3903,22 @@ module.exports = {
     },
 
     /** A Settings block-list entry was removed: leave the list, unless another entry still names it. */
-    async unsubscribeBlockListEntry(ctx, webId, entry) {
+    async unsubscribeBlockListEntry(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      webId: string,
+      entry: SettingsEntry
+    ) {
       const listUri = this.listBlockEntryUri(entry);
       if (!listUri || !this.shouldSyncBlockEntry(entry)) return null;
       try {
         if (await this.isBlockSubjectStillListed(ctx, webId, entry)) return { deleted: 0, reason: 'still-listed' };
-        return await ctx.call('atproto.block-enforcement.unsubscribeListFromSettings', {
+        return await ctx.call<BlockSyncResult | null>('atproto.block-enforcement.unsubscribeListFromSettings', {
           ownerUri: webId,
           list: listUri
         });
       } catch (error) {
-        this.logger.warn('[user-settings] could not leave the block list %s: %s', listUri, error.message);
+        this.logger.warn('[user-settings] could not leave the block list %s: %s', listUri, (error as Error).message);
         return null;
       }
     },
@@ -3120,24 +3928,26 @@ module.exports = {
      * reconcileRepoBlocks does for blocks): a record with no entry gets one; an entry whose records were all
      * deleted after it was made is removed; any other entry with no record gets its record written.
      */
-    async reconcileRepoListBlocks(ctx, webId) {
-      const repo = await ctx.call('atproto.block-enforcement.listRepoListBlocks', { ownerUri: webId });
+    async reconcileRepoListBlocks(this: UserSettingsApiServiceThis, ctx: UserSettingsCaller, webId: string) {
+      const repo = await ctx.call<RepoBlockRecords | null>('atproto.block-enforcement.listRepoListBlocks', {
+        ownerUri: webId
+      });
       const entries = await this.listByContainer(ctx, webId, 'blocks', { skipAtprotoMirror: true });
-      const byList = new Map();
+      const byList = new Map<string, SettingsEntry[]>();
       for (const entry of entries) {
         const listUri = this.listBlockEntryUri(entry);
         // An app's settings-only entry has no record and is never given one or removed with one.
         if (!listUri || this.isSettingsOnlyBlock(entry)) continue;
         if (!byList.has(listUri)) byList.set(listUri, []);
-        byList.get(listUri).push(entry);
+        byList.get(listUri)!.push(entry);
       }
       const active = new Set(
-        (Array.isArray(repo?.lists) ? repo.lists : []).map(r => listUriOf(r?.listUri)).filter(Boolean)
+        (Array.isArray(repo?.lists) ? repo.lists : []).map(r => listUriOf(r?.listUri)).filter(Boolean) as string[]
       );
       const removedAt = new Map(
         (Array.isArray(repo?.removed) ? repo.removed : [])
-          .filter(r => listUriOf(r?.listUri) && !active.has(r.listUri))
-          .map(r => [r.listUri, Date.parse(r.deletedAt) || 0])
+          .filter(r => listUriOf(r?.listUri) && !active.has(r.listUri!))
+          .map((r): [string | undefined, number] => [r.listUri, Date.parse(r.deletedAt) || 0])
       );
       let created = 0;
       let deleted = 0;
@@ -3155,7 +3965,7 @@ module.exports = {
       for (const [listUri, list] of byList.entries()) {
         if (active.has(listUri)) continue;
         const removed = removedAt.get(listUri);
-        if (removed && list.every(entry => (Date.parse(entry?.createdAt) || 0) <= removed)) {
+        if (removed && list.every(entry => (Date.parse(entry?.createdAt as string) || 0) <= removed)) {
           for (const entry of list) {
             const resourceUri = entry?.['@id'] || entry?.id;
             if (!resourceUri) continue;
@@ -3165,18 +3975,25 @@ module.exports = {
         } else if (isBlockEnforcementEnabled() && !this.isOwnRepoUnblock(webId, { listUri })) {
           try {
             await this.withOwnRepoBlockChange(ctx, webId, { listUri }, 'block', () =>
-              ctx.call('atproto.block-enforcement.subscribeListFromSettings', { ownerUri: webId, list: listUri })
+              ctx.call<BlockSyncResult | null>('atproto.block-enforcement.subscribeListFromSettings', {
+                ownerUri: webId,
+                list: listUri
+              })
             );
             rewritten += 1;
           } catch (error) {
-            this.logger.warn('[user-settings] could not write the block-list record of %s: %s', listUri, error.message);
+            this.logger.warn(
+              '[user-settings] could not write the block-list record of %s: %s',
+              listUri,
+              (error as Error).message
+            );
           }
         }
       }
       return { created, deleted, rewritten };
     },
 
-    isAtprotoLabelerSource(resource) {
+    isAtprotoLabelerSource(this: UserSettingsApiServiceThis, resource: SettingsEntry | null | undefined) {
       return String(resource?.sourceType || '').toLowerCase() === 'atproto-labeler';
     },
 
@@ -3185,7 +4002,7 @@ module.exports = {
      * labelersPref the sidecar keeps for accounts hosted there (the default Bluesky labeler is implicit in Bluesky
      * apps and is not listed). Other preferences are kept. Logged, never fatal.
      */
-    async pushLabelersToPreferences(ctx, webId) {
+    async pushLabelersToPreferences(this: UserSettingsApiServiceThis, ctx: UserSettingsCaller, webId: string) {
       try {
         const binding = await this.getAtprotoBindingForWebId(ctx, webId).catch(() => null);
         if (!binding || this.isExternalAtprotoBinding(binding)) return null;
@@ -3198,17 +4015,20 @@ module.exports = {
             sources
               .filter(item => this.isAtprotoLabelerSource(item) && item.enabled !== false && isDid(item.source))
               .filter(item => !this.isDefaultBlueskyTrustSourceSafe(item))
-              .map(item => item.source.trim())
+              .map(item => item.source!.trim())
           )
         ].slice(0, 100);
         return await ctx.call('atproto.block-enforcement.setLabelers', { ownerUri: webId, labelers });
       } catch (error) {
-        this.logger.warn('[user-settings] could not set the ATProto labelers from Settings: %s', error.message);
+        this.logger.warn(
+          '[user-settings] could not set the ATProto labelers from Settings: %s',
+          (error as Error).message
+        );
         return null;
       }
     },
 
-    isDefaultBlueskyTrustSourceSafe(resource) {
+    isDefaultBlueskyTrustSourceSafe(this: UserSettingsApiServiceThis, resource: SettingsEntry) {
       try {
         return this.isDefaultBlueskyTrustSource(resource);
       } catch {
@@ -3217,16 +4037,17 @@ module.exports = {
     },
 
     /** Mutes, blocks and labelers of an account hosted on this PDS, from this Pod and the sidecar (no AppView). */
-    async fetchHostedAtprotoModerationState(ctx, webId) {
+    async fetchHostedAtprotoModerationState(this: UserSettingsApiServiceThis, ctx: UserSettingsCaller, webId: string) {
       const mutes = (await this.listByContainer(ctx, webId, 'mutes', { skipAtprotoMirror: true }))
         .filter(entry => isAtprotoProtocol(entry?.subjectProtocol))
         .map(entry => ({ did: atprotoEntryDid(entry) || undefined, handle: entry.subjectCanonicalId }))
         .map(item => (item.did ? { did: item.did } : { handle: item.handle }));
       const blocks = (
-        (await ctx.call('atproto.block-enforcement.listRepoBlocks', { ownerUri: webId }))?.blocks || []
+        (await ctx.call<RepoBlockRecords | null>('atproto.block-enforcement.listRepoBlocks', { ownerUri: webId }))
+          ?.blocks || []
       ).map(record => ({ did: record.subjectDid, uri: record.uri, createdAt: record.createdAt }));
       const preferences = await ctx
-        .call('atproto.block-enforcement.getPreferences', { ownerUri: webId })
+        .call<AtprotoPreferences | null>('atproto.block-enforcement.getPreferences', { ownerUri: webId })
         .catch(error => {
           this.logger.warn('[ATProtoSync] Could not read the ATProto preferences: %s', error.message);
           return null;
@@ -3242,11 +4063,13 @@ module.exports = {
      *  - any other entry with no record (its write failed, or it predates this) gets its record written.
      * Entries that name a handle are resolved to their DID first (a few per run).
      */
-    async reconcileRepoBlocks(ctx, webId) {
-      const repo = await ctx.call('atproto.block-enforcement.listRepoBlocks', { ownerUri: webId });
+    async reconcileRepoBlocks(this: UserSettingsApiServiceThis, ctx: UserSettingsCaller, webId: string) {
+      const repo = await ctx.call<RepoBlockRecords | null>('atproto.block-enforcement.listRepoBlocks', {
+        ownerUri: webId
+      });
       const entries = await this.listByContainer(ctx, webId, 'blocks', { skipAtprotoMirror: true });
       const enforcing = isBlockEnforcementEnabled();
-      const byDid = new Map();
+      const byDid = new Map<string, SettingsEntry[]>();
       let resolved = 0;
       for (const entry of entries) {
         // An app's settings-only entry has no record and is never given one or removed with one.
@@ -3258,20 +4081,20 @@ module.exports = {
         }
         if (!did) continue;
         if (!byDid.has(did)) byDid.set(did, []);
-        byDid.get(did).push(entry);
+        byDid.get(did)!.push(entry);
       }
 
       // DID -> the record keys of its records.
-      const active = new Map();
+      const active = new Map<string, (string | null | undefined)[]>();
       for (const record of Array.isArray(repo?.blocks) ? repo.blocks : []) {
         const did = didOf(record?.subjectDid);
         if (!did) continue;
         if (!active.has(did)) active.set(did, []);
-        active.get(did).push(rkeyOf(record?.uri));
+        active.get(did)!.push(rkeyOf(record?.uri));
       }
       const removedAt = new Map(
         (Array.isArray(repo?.removed) ? repo.removed : [])
-          .map(record => [didOf(record?.subjectDid), Date.parse(record?.deletedAt) || 0])
+          .map((record): [string | null, number] => [didOf(record?.subjectDid), Date.parse(record?.deletedAt) || 0])
           .filter(([did]) => did && !active.has(did))
       );
 
@@ -3294,7 +4117,7 @@ module.exports = {
       for (const [did, list] of byDid.entries()) {
         if (active.has(did)) continue;
         const removed = removedAt.get(did);
-        if (removed && list.every(entry => (Date.parse(entry?.createdAt) || 0) <= removed)) {
+        if (removed && list.every(entry => (Date.parse(entry?.createdAt as string) || 0) <= removed)) {
           for (const entry of list) {
             const resourceUri = entry?.['@id'] || entry?.id;
             if (!resourceUri) continue;
@@ -3305,7 +4128,7 @@ module.exports = {
           // (Not while a Settings unblock of this DID runs or just ran: this list may predate it.)
           try {
             await this.withOwnRepoBlockChange(ctx, webId, { did }, 'block', () =>
-              ctx.call('atproto.block-enforcement.blockFromSettings', {
+              ctx.call<BlockSyncResult | null>('atproto.block-enforcement.blockFromSettings', {
                 ownerUri: webId,
                 subjectCanonicalId: did,
                 subjectProtocol: 'atproto'
@@ -3313,7 +4136,11 @@ module.exports = {
             );
             rewritten += 1;
           } catch (error) {
-            this.logger.warn('[user-settings] could not write the block record of %s: %s', did, error.message);
+            this.logger.warn(
+              '[user-settings] could not write the block record of %s: %s',
+              did,
+              (error as Error).message
+            );
           }
         }
       }
@@ -3325,7 +4152,7 @@ module.exports = {
      * then the ones tried longest ago. Without this, the same unresolvable handles (gone, or failing lookups) would
      * take the whole budget on every call and a later handle would never be looked up. Kept per process.
      */
-    muteEntriesToResolve(webId, entries) {
+    muteEntriesToResolve(this: UserSettingsApiServiceThis, webId: string, entries: SettingsEntry[]) {
       const attempts = this.muteResolveAttempts();
       const pending = entries
         .filter(entry => !atprotoEntryDid(entry))
@@ -3335,26 +4162,26 @@ module.exports = {
     },
 
     /** Remember when a handle-named mute was looked up and how it went (a bounded, oldest-first map). */
-    noteMuteResolution(webId, entry, status) {
+    noteMuteResolution(this: UserSettingsApiServiceThis, webId: string, entry: SettingsEntry, status: string) {
       const attempts = this.muteResolveAttempts();
       const key = this.muteResolveKey(webId, entry);
       attempts.delete(key);
       if (status === 'resolved') return;
       attempts.set(key, { at: Date.now(), status });
-      while (attempts.size > ATPROTO_MUTE_RESOLVE_MEMORY) attempts.delete(attempts.keys().next().value);
+      while (attempts.size > ATPROTO_MUTE_RESOLVE_MEMORY) attempts.delete(attempts.keys().next().value!);
     },
 
     /** True when the last lookup of this handle-named mute said it names no account. */
-    isKnownMissingMuteSubject(webId, entry) {
+    isKnownMissingMuteSubject(this: UserSettingsApiServiceThis, webId: string, entry: SettingsEntry) {
       return this.muteResolveAttempts().get(this.muteResolveKey(webId, entry))?.status === 'not-found';
     },
 
-    muteResolveAttempts() {
+    muteResolveAttempts(this: UserSettingsApiServiceThis) {
       if (!this._muteResolveAttempts) this._muteResolveAttempts = new Map();
       return this._muteResolveAttempts;
     },
 
-    muteResolveKey(webId, entry) {
+    muteResolveKey(this: UserSettingsApiServiceThis, webId: string, entry: SettingsEntry) {
       return `${webId}\n${normalizeAtSubject(entry?.subjectCanonicalId)}`;
     },
 
@@ -3363,15 +4190,25 @@ module.exports = {
      * { status: 'resolved', did } (stored on the entry), { status: 'not-found', did: null } (the lookup says the
      * subject names no account) or { status: 'unavailable', did: null } (the lookup failed; try again later).
      */
-    async resolveEntrySubjectDidStrict(ctx, webId, entry, container) {
+    async resolveEntrySubjectDidStrict(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      webId: string,
+      entry: SettingsEntry,
+      container: string
+    ) {
       let described;
       try {
-        described = await ctx.call('atproto.block-enforcement.describeSubject', {
+        described = await ctx.call<{ did?: unknown } | null>('atproto.block-enforcement.describeSubject', {
           subject: normalizeAtSubject(entry.subjectCanonicalId)
         });
       } catch (error) {
-        if (error?.code === 'SubjectNotFound' || error?.status === 404) return { status: 'not-found', did: null };
-        this.logger.warn('[user-settings] could not resolve the DID of an ATProto entry: %s', error?.message);
+        if ((error as ErrorFields | null)?.code === 'SubjectNotFound' || (error as ErrorFields | null)?.status === 404)
+          return { status: 'not-found', did: null };
+        this.logger.warn(
+          '[user-settings] could not resolve the DID of an ATProto entry: %s',
+          (error as ErrorFields | null)?.message
+        );
         return { status: 'unavailable', did: null };
       }
       const did = didOf(described?.did);
@@ -3380,17 +4217,26 @@ module.exports = {
         await this.storeBlockSubjectFields(ctx, webId, entry, container, { subjectDid: did });
       } catch (error) {
         // The DID is known for this call; it is looked up again next time.
-        this.logger.warn('[user-settings] could not keep the DID of an ATProto entry: %s', error?.message);
+        this.logger.warn(
+          '[user-settings] could not keep the DID of an ATProto entry: %s',
+          (error as ErrorFields | null)?.message
+        );
       }
       return { status: 'resolved', did };
     },
 
     /** The DID an entry naming an ATProto handle resolves to, kept on the entry; null when not known now. */
-    async resolveEntrySubjectDid(ctx, webId, entry, container = 'blocks') {
+    async resolveEntrySubjectDid(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      webId: string,
+      entry: SettingsEntry,
+      container = 'blocks'
+    ) {
       return (await this.resolveEntrySubjectDidStrict(ctx, webId, entry, container)).did;
     },
 
-    requireModerationCaseDedupeKey(value) {
+    requireModerationCaseDedupeKey(this: UserSettingsApiServiceThis, value: unknown) {
       const dedupeKey = String(value || '').trim();
       if (!/^[a-f0-9]{32,128}$/i.test(dedupeKey)) {
         throw new MoleculerError('dedupeKey must be a hex digest', 400, 'VALIDATION_ERROR');
@@ -3398,7 +4244,7 @@ module.exports = {
       return dedupeKey.toLowerCase();
     },
 
-    inferModerationReasonType(reason) {
+    inferModerationReasonType(this: UserSettingsApiServiceThis, reason: unknown) {
       const normalized = String(reason || '').toLowerCase();
       if (!normalized) return 'other';
       if (/\b(spam|scam|bot|phishing)\b/.test(normalized)) return 'spam';
@@ -3406,7 +4252,7 @@ module.exports = {
       return 'other';
     },
 
-    normalizeModerationReasonType(value) {
+    normalizeModerationReasonType(this: UserSettingsApiServiceThis, value: unknown) {
       const normalized = String(value || '')
         .trim()
         .toLowerCase();
@@ -3418,7 +4264,12 @@ module.exports = {
       throw new MoleculerError('reasonType is invalid', 400, 'VALIDATION_ERROR');
     },
 
-    normalizeModerationActorRef(value, fieldName, options = {}) {
+    normalizeModerationActorRef(
+      this: UserSettingsApiServiceThis,
+      value: ModerationActorRefInput | null | undefined,
+      fieldName: string,
+      options: { allowEmpty?: boolean } = {}
+    ): ModerationActorRef | null {
       if (value === undefined || value === null) {
         if (options.allowEmpty) return null;
         throw new MoleculerError(`${fieldName} is required`, 400, 'VALIDATION_ERROR');
@@ -3449,7 +4300,11 @@ module.exports = {
       return actor;
     },
 
-    normalizeModerationObjectRef(value, fieldName) {
+    normalizeModerationObjectRef(
+      this: UserSettingsApiServiceThis,
+      value: ModerationObjectRefInput | null | undefined,
+      fieldName: string
+    ): ModerationObjectRef {
       if (!value || typeof value !== 'object' || Array.isArray(value)) {
         throw new MoleculerError(`${fieldName} must be an object`, 400, 'VALIDATION_ERROR');
       }
@@ -3481,11 +4336,11 @@ module.exports = {
       };
     },
 
-    inferModerationSubjectAuthority(subject) {
+    inferModerationSubjectAuthority(this: UserSettingsApiServiceThis, subject: ModerationSubject | null | undefined) {
       if (!subject || typeof subject !== 'object') return 'local';
 
       if (subject.kind === 'account') {
-        const actor = subject.actor || {};
+        const actor: ModerationActorRef = subject.actor || {};
         if (actor.webId || actor.canonicalAccountId) return 'local';
         if (actor.did || actor.handle) return 'at';
         if (actor.activityPubActorUri) return 'ap';
@@ -3493,7 +4348,7 @@ module.exports = {
       }
 
       if (subject.kind === 'object') {
-        const object = subject.object || {};
+        const object: Partial<ModerationObjectRef> = subject.object || {};
         if (subject.owner?.webId || subject.owner?.canonicalAccountId) return 'local';
         if (object.atUri) return 'at';
         if (object.activityPubObjectId) return 'ap';
@@ -3502,14 +4357,18 @@ module.exports = {
       return 'local';
     },
 
-    normalizeModerationSubject(value, fieldName = 'subject') {
+    normalizeModerationSubject(
+      this: UserSettingsApiServiceThis,
+      value: ModerationSubjectInput | null | undefined,
+      fieldName = 'subject'
+    ): ModerationSubject {
       if (!value || typeof value !== 'object' || Array.isArray(value)) {
         throw new MoleculerError(`${fieldName} is required`, 400, 'VALIDATION_ERROR');
       }
 
       if (value.kind === 'account') {
         const actor = this.normalizeModerationActorRef(value.actor, `${fieldName}.actor`);
-        const authoritativeProtocol = ['local', 'ap', 'at'].includes(value.authoritativeProtocol)
+        const authoritativeProtocol = ['local', 'ap', 'at'].includes(value.authoritativeProtocol as string)
           ? value.authoritativeProtocol
           : this.inferModerationSubjectAuthority({ kind: 'account', actor });
         return {
@@ -3524,7 +4383,7 @@ module.exports = {
         const owner = value.owner
           ? this.normalizeModerationActorRef(value.owner, `${fieldName}.owner`, { allowEmpty: true })
           : null;
-        const authoritativeProtocol = ['local', 'ap', 'at'].includes(value.authoritativeProtocol)
+        const authoritativeProtocol = ['local', 'ap', 'at'].includes(value.authoritativeProtocol as string)
           ? value.authoritativeProtocol
           : this.inferModerationSubjectAuthority({ kind: 'object', object, owner });
         return {
@@ -3538,7 +4397,7 @@ module.exports = {
       throw new MoleculerError(`${fieldName}.kind must be "account" or "object"`, 400, 'VALIDATION_ERROR');
     },
 
-    normalizeModerationEvidenceObjectRefs(value) {
+    normalizeModerationEvidenceObjectRefs(this: UserSettingsApiServiceThis, value: unknown): ModerationObjectRef[] {
       if (value === undefined || value === null) return [];
       if (!Array.isArray(value)) {
         throw new MoleculerError('evidenceObjectRefs must be an array', 400, 'VALIDATION_ERROR');
@@ -3548,9 +4407,12 @@ module.exports = {
         .map((entry, index) => this.normalizeModerationObjectRef(entry, `evidenceObjectRefs[${index}]`));
     },
 
-    normalizeModerationCanonicalEventState(value) {
+    normalizeModerationCanonicalEventState(
+      this: UserSettingsApiServiceThis,
+      value: ModerationForwardingStateInput | null | undefined
+    ): ModerationForwardingState {
       const raw = value && typeof value === 'object' && !Array.isArray(value) ? value : {};
-      const status = ['pending', 'published', 'failed'].includes(raw.status) ? raw.status : 'pending';
+      const status = ['pending', 'published', 'failed'].includes(raw.status as string) ? raw.status : 'pending';
       const canonicalIntentId = this.normalizeOptionalTrimmedString(raw.canonicalIntentId, 512);
       const lastAttemptAt = this.normalizeOptionalIsoTimestamp(raw.lastAttemptAt);
       const publishedAt = this.normalizeOptionalIsoTimestamp(raw.publishedAt);
@@ -3565,9 +4427,12 @@ module.exports = {
       };
     },
 
-    normalizeModerationActivityPubForwardingState(value) {
+    normalizeModerationActivityPubForwardingState(
+      this: UserSettingsApiServiceThis,
+      value: ModerationForwardingStateInput | null | undefined
+    ): ModerationForwardingState {
       const raw = value && typeof value === 'object' && !Array.isArray(value) ? value : {};
-      const status = ['pending', 'queued', 'delivered', 'failed', 'skipped'].includes(raw.status)
+      const status = ['pending', 'queued', 'delivered', 'failed', 'skipped'].includes(raw.status as string)
         ? raw.status
         : 'pending';
       const canonicalIntentId = this.normalizeOptionalTrimmedString(raw.canonicalIntentId, 512);
@@ -3583,7 +4448,7 @@ module.exports = {
       const lastError = this.normalizeOptionalTrimmedString(raw.lastError, 1024);
       const skippedReason = this.normalizeOptionalTrimmedString(raw.skippedReason, 128);
       const lastStatusCode =
-        Number.isInteger(raw.lastStatusCode) && raw.lastStatusCode >= 100 && raw.lastStatusCode <= 599
+        Number.isInteger(raw.lastStatusCode) && raw.lastStatusCode! >= 100 && raw.lastStatusCode! <= 599
           ? raw.lastStatusCode
           : null;
 
@@ -3605,9 +4470,14 @@ module.exports = {
       };
     },
 
-    normalizeModerationAtprotoForwardingState(value) {
+    normalizeModerationAtprotoForwardingState(
+      this: UserSettingsApiServiceThis,
+      value: ModerationForwardingStateInput | null | undefined
+    ): ModerationForwardingState {
       const raw = value && typeof value === 'object' && !Array.isArray(value) ? value : {};
-      const status = ['pending', 'delivered', 'failed', 'skipped'].includes(raw.status) ? raw.status : 'pending';
+      const status = ['pending', 'delivered', 'failed', 'skipped'].includes(raw.status as string)
+        ? raw.status
+        : 'pending';
       const canonicalIntentId = this.normalizeOptionalTrimmedString(raw.canonicalIntentId, 512);
       const serviceDid = this.normalizeOptionalTrimmedString(raw.serviceDid, 512);
       const pdsUrl = this.normalizeOptionalHttpUrl(raw.pdsUrl);
@@ -3615,13 +4485,13 @@ module.exports = {
       const reporterHandle = this.normalizeOptionalTrimmedString(raw.reporterHandle, 512);
       const subjectDid = this.normalizeOptionalTrimmedString(raw.subjectDid, 512);
       const subjectAtUri = this.normalizeOptionalTrimmedString(raw.subjectAtUri, 2048);
-      const reportId = Number.isInteger(raw.reportId) && raw.reportId >= 0 ? raw.reportId : null;
+      const reportId = Number.isInteger(raw.reportId) && raw.reportId! >= 0 ? raw.reportId : null;
       const lastAttemptAt = this.normalizeOptionalIsoTimestamp(raw.lastAttemptAt);
       const deliveredAt = this.normalizeOptionalIsoTimestamp(raw.deliveredAt);
       const lastError = this.normalizeOptionalTrimmedString(raw.lastError, 1024);
       const skippedReason = this.normalizeOptionalTrimmedString(raw.skippedReason, 128);
       const lastStatusCode =
-        Number.isInteger(raw.lastStatusCode) && raw.lastStatusCode >= 100 && raw.lastStatusCode <= 599
+        Number.isInteger(raw.lastStatusCode) && raw.lastStatusCode! >= 100 && raw.lastStatusCode! <= 599
           ? raw.lastStatusCode
           : null;
 
@@ -3643,7 +4513,10 @@ module.exports = {
       };
     },
 
-    normalizeModerationForwardingState(value) {
+    normalizeModerationForwardingState(
+      this: UserSettingsApiServiceThis,
+      value: ModerationForwardingInput | null | undefined
+    ): ModerationForwarding | null {
       const raw = value && typeof value === 'object' && !Array.isArray(value) ? value : {};
       const activityPub =
         raw.activityPub && typeof raw.activityPub === 'object'
@@ -3662,7 +4535,7 @@ module.exports = {
         : null;
     },
 
-    getModerationCaseRetryProtocols(caseRecord) {
+    getModerationCaseRetryProtocols(this: UserSettingsApiServiceThis, caseRecord: ModerationCase | null | undefined) {
       if (!caseRecord || caseRecord.source !== 'local-user-report') return [];
 
       switch (caseRecord.subject?.authoritativeProtocol) {
@@ -3675,7 +4548,11 @@ module.exports = {
       }
     },
 
-    normalizeModerationForwardingRetryProtocols(value, fallback = []) {
+    normalizeModerationForwardingRetryProtocols(
+      this: UserSettingsApiServiceThis,
+      value: unknown,
+      fallback: string[] = []
+    ) {
       if (value === undefined || value === null) {
         return [...fallback];
       }
@@ -3697,8 +4574,12 @@ module.exports = {
       return normalized;
     },
 
-    buildModerationForwardingRetryResults(caseRecord, protocols) {
-      const results = {};
+    buildModerationForwardingRetryResults(
+      this: UserSettingsApiServiceThis,
+      caseRecord: ModerationCase | null | undefined,
+      protocols: string[]
+    ) {
+      const results: Record<string, ForwardingRetryResult> = {};
 
       for (const protocol of Array.isArray(protocols) ? protocols : []) {
         if (protocol === 'activityPub') {
@@ -3740,15 +4621,23 @@ module.exports = {
       return results;
     },
 
-    normalizeModerationForwardingRetryResultMap(value, protocols) {
+    normalizeModerationForwardingRetryResultMap(
+      this: UserSettingsApiServiceThis,
+      value: ForwardingRetryResultsInput | null | undefined,
+      protocols: string[]
+    ) {
       const source = value && typeof value === 'object' && !Array.isArray(value) ? value : {};
-      const normalized = {};
+      const normalized: Record<string, ForwardingRetryResult> = {};
 
       for (const protocol of Array.isArray(protocols) ? protocols : []) {
         const raw = source[protocol];
         if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
         const status = this.normalizeOptionalTrimmedString(raw.status, 64);
-        if (!['pending', 'ignored', 'skipped', 'queued', 'delivered', 'already-forwarded', 'failed'].includes(status)) {
+        if (
+          !['pending', 'ignored', 'skipped', 'queued', 'delivered', 'already-forwarded', 'failed'].includes(
+            status as string
+          )
+        ) {
           continue;
         }
 
@@ -3766,7 +4655,7 @@ module.exports = {
       return normalized;
     },
 
-    normalizeOptionalTrimmedString(value, maxLen = 2048) {
+    normalizeOptionalTrimmedString(this: UserSettingsApiServiceThis, value: unknown, maxLen = 2048) {
       if (value === undefined || value === null) return null;
       const trimmed = String(value).trim();
       if (!trimmed) return null;
@@ -3776,7 +4665,7 @@ module.exports = {
       return trimmed;
     },
 
-    normalizeOptionalIsoTimestamp(value) {
+    normalizeOptionalIsoTimestamp(this: UserSettingsApiServiceThis, value: unknown) {
       const candidate = this.normalizeOptionalTrimmedString(value, 128);
       if (!candidate) return null;
       const timestamp = Date.parse(candidate);
@@ -3786,7 +4675,7 @@ module.exports = {
       return new Date(timestamp).toISOString();
     },
 
-    normalizeOptionalHttpUrl(value) {
+    normalizeOptionalHttpUrl(this: UserSettingsApiServiceThis, value: unknown) {
       const candidate = this.normalizeOptionalTrimmedString(value, 2048);
       if (!candidate) return null;
       try {
@@ -3800,7 +4689,7 @@ module.exports = {
       }
     },
 
-    buildModerationCaseDedupeKey(input) {
+    buildModerationCaseDedupeKey(this: UserSettingsApiServiceThis, input: ModerationCaseDedupeInput) {
       const payload = JSON.stringify({
         source: input.source,
         reporterWebId: input.reporterWebId || null,
@@ -3813,7 +4702,10 @@ module.exports = {
       return crypto.createHash('sha256').update(payload, 'utf8').digest('hex');
     },
 
-    normalizeModerationCaseRecord(value) {
+    normalizeModerationCaseRecord(
+      this: UserSettingsApiServiceThis,
+      value: ModerationCaseInput | null | undefined
+    ): ModerationCase {
       if (!value || typeof value !== 'object' || Array.isArray(value)) {
         throw new MoleculerError('Moderation case must be an object', 400, 'VALIDATION_ERROR');
       }
@@ -3822,7 +4714,7 @@ module.exports = {
       const legacyReportedActorUris = Array.isArray(value.reportedActorUris)
         ? value.reportedActorUris.filter(Boolean)
         : [];
-      const subject =
+      const subject: ModerationSubject =
         value.subject && typeof value.subject === 'object'
           ? this.normalizeModerationSubject(value.subject, 'subject')
           : legacyReportedActorUris.length > 0
@@ -3879,7 +4771,7 @@ module.exports = {
         Array.isArray(value.evidenceObjectRefs) && value.evidenceObjectRefs.length > 0
           ? this.normalizeModerationEvidenceObjectRefs(value.evidenceObjectRefs)
           : legacyReportedUris
-              .filter(uri => !(subject.kind === 'account' && subject.actor.activityPubActorUri === uri))
+              .filter(uri => !(subject.kind === 'account' && subject.actor!.activityPubActorUri === uri))
               .map(uri =>
                 this.normalizeModerationObjectRef(
                   {
@@ -3947,7 +4839,7 @@ module.exports = {
           ? { createdAt: this.normalizeOptionalIsoTimestamp(value.createdAt) }
           : {}),
         receivedAt: this.normalizeOptionalIsoTimestamp(value.receivedAt) || new Date().toISOString(),
-        status: ['open', 'resolved', 'dismissed'].includes(value.status) ? value.status : 'open',
+        status: ['open', 'resolved', 'dismissed'].includes(value.status as string) ? value.status! : 'open',
         relatedDecisionIds: Array.isArray(value.relatedDecisionIds)
           ? [...new Set(value.relatedDecisionIds.map(item => String(item || '').trim()).filter(Boolean))]
           : [],
@@ -3968,7 +4860,7 @@ module.exports = {
       };
     },
 
-    normalizeModerationCaseNotes(value) {
+    normalizeModerationCaseNotes(this: UserSettingsApiServiceThis, value: unknown): ModerationCaseNote[] {
       if (!Array.isArray(value)) return [];
 
       return value
@@ -3993,10 +4885,10 @@ module.exports = {
             ...(originalFlagId ? { originalFlagId } : {})
           };
         })
-        .filter(Boolean);
+        .filter(Boolean) as ModerationCaseNote[];
     },
 
-    normalizeModerationCaseList(entries) {
+    normalizeModerationCaseList(this: UserSettingsApiServiceThis, entries: unknown) {
       const normalized = [];
       let changed = false;
       for (const entry of Array.isArray(entries) ? entries : []) {
@@ -4008,7 +4900,7 @@ module.exports = {
           }
         } catch (err) {
           changed = true;
-          this.logger.warn('[ModerationCases] Dropping invalid case entry: %s', err.message);
+          this.logger.warn('[ModerationCases] Dropping invalid case entry: %s', (err as Error).message);
         }
       }
       return {
@@ -4017,22 +4909,22 @@ module.exports = {
       };
     },
 
-    sortStoredModerationCases(entries) {
+    sortStoredModerationCases(this: UserSettingsApiServiceThis, entries: ModerationCase[]) {
       return [...entries]
         .sort((left, right) => {
-          const leftTs = Date.parse(left?.receivedAt || left?.updatedAt || 0) || 0;
-          const rightTs = Date.parse(right?.receivedAt || right?.updatedAt || 0) || 0;
+          const leftTs = Date.parse((left?.receivedAt || left?.updatedAt || 0) as string) || 0;
+          const rightTs = Date.parse((right?.receivedAt || right?.updatedAt || 0) as string) || 0;
           return rightTs - leftTs;
         })
         .slice(0, this.settings.auditLogMaxEntries);
     },
 
-    findStoredModerationCaseById(id) {
+    findStoredModerationCaseById(this: UserSettingsApiServiceThis, id: unknown) {
       const normalizedId = String(id || '').trim();
       return this._moderationCases.find(entry => entry?.id === normalizedId) || null;
     },
 
-    findStoredModerationCaseByDedupe(dedupeKey) {
+    findStoredModerationCaseByDedupe(this: UserSettingsApiServiceThis, dedupeKey: unknown) {
       const normalizedDedupe = String(dedupeKey || '')
         .trim()
         .toLowerCase();
@@ -4041,13 +4933,13 @@ module.exports = {
       );
     },
 
-    async replaceStoredModerationCases(entries) {
+    async replaceStoredModerationCases(this: UserSettingsApiServiceThis, entries: ModerationCase[]) {
       this._moderationCases = this.sortStoredModerationCases(entries);
       await this.saveProviderData('moderation-cases', this._moderationCases);
       return this._moderationCases;
     },
 
-    async ingestStoredModerationCase(input) {
+    async ingestStoredModerationCase(this: UserSettingsApiServiceThis, input: ModerationCaseInput) {
       const normalized = this.normalizeModerationCaseRecord(input);
       const duplicate =
         this.findStoredModerationCaseByDedupe(normalized.dedupeKey) || this.findStoredModerationCaseById(normalized.id);
@@ -4059,7 +4951,7 @@ module.exports = {
       return { case: normalized, duplicate: false };
     },
 
-    async patchStoredModerationCase(id, patch) {
+    async patchStoredModerationCase(this: UserSettingsApiServiceThis, id: unknown, patch: ModerationCaseInput) {
       const existing = this.findStoredModerationCaseById(id);
       if (!existing) return null;
 
@@ -4112,7 +5004,11 @@ module.exports = {
       return merged;
     },
 
-    async enqueueModerationCaseOperation(caseId, work) {
+    async enqueueModerationCaseOperation<R>(
+      this: UserSettingsApiServiceThis,
+      caseId: unknown,
+      work: () => R | Promise<R>
+    ) {
       const key = String(caseId || '')
         .trim()
         .toLowerCase();
@@ -4127,7 +5023,7 @@ module.exports = {
       return tracked;
     },
 
-    async enqueueProviderInboxEventOperation(work) {
+    async enqueueProviderInboxEventOperation<R>(this: UserSettingsApiServiceThis, work: () => R | Promise<R>) {
       const previous = this._providerInboxEventOperationChain || Promise.resolve();
       const next = previous.catch(() => undefined).then(work);
       this._providerInboxEventOperationChain = next.catch(() => undefined);
@@ -4146,7 +5042,7 @@ module.exports = {
      * retraction note; ActivityPods (not the sidecar) decides case closure policy.
      * Accept, Reject, and Generic events are stored as raw provider inbox events.
      */
-    async ingestStoredProviderInboxEvent(input) {
+    async ingestStoredProviderInboxEvent(this: UserSettingsApiServiceThis, input: JsonObject) {
       // ── Normalize & validate ──────────────────────────────────────────────
       const receivedAt = this.normalizeProviderInboxTimestamp(input.receivedAt);
       const actorUri = this.requireProviderInboxHttpUrl(input.actorUri, 'actorUri');
@@ -4225,13 +5121,13 @@ module.exports = {
       return { event, duplicate: false };
     },
 
-    normalizeProviderInboxToken(value, maxLength) {
+    normalizeProviderInboxToken(this: UserSettingsApiServiceThis, value: unknown, maxLength: number) {
       if (value === undefined || value === null) return null;
       const normalized = String(value).trim();
       return normalized ? normalized.slice(0, maxLength) : null;
     },
 
-    requireProviderInboxHttpUrl(value, label) {
+    requireProviderInboxHttpUrl(this: UserSettingsApiServiceThis, value: unknown, label: string) {
       const normalized = this.normalizeProviderInboxToken(value, 2048);
       if (!normalized) {
         throw new MoleculerError(`${label} is required`, 400, 'VALIDATION_ERROR');
@@ -4248,7 +5144,7 @@ module.exports = {
       }
     },
 
-    normalizeProviderInboxEnvelopePath(value) {
+    normalizeProviderInboxEnvelopePath(this: UserSettingsApiServiceThis, value: unknown) {
       const normalized = this.normalizeProviderInboxToken(value, 2048);
       if (!normalized) return null;
       if (normalized.startsWith('/')) return normalized;
@@ -4262,7 +5158,7 @@ module.exports = {
       }
     },
 
-    normalizeProviderInboxTimestamp(value) {
+    normalizeProviderInboxTimestamp(this: UserSettingsApiServiceThis, value: unknown) {
       const normalized = this.normalizeProviderInboxToken(value, 64);
       if (!normalized) return new Date().toISOString();
 
@@ -4273,7 +5169,7 @@ module.exports = {
       return parsed.toISOString();
     },
 
-    normalizeProviderInboxRawActivity(value) {
+    normalizeProviderInboxRawActivity(this: UserSettingsApiServiceThis, value: unknown) {
       if (value === undefined || value === null) return null;
 
       let raw;
@@ -4291,14 +5187,19 @@ module.exports = {
       return raw.length > PROVIDER_INBOX_RAW_MAX_CHARS ? raw.slice(0, PROVIDER_INBOX_RAW_MAX_CHARS) : raw;
     },
 
-    async buildCanonicalActorRefForWebId(ctx, webId, canonicalAccountId) {
-      const actor = {
+    async buildCanonicalActorRefForWebId(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      webId: string,
+      canonicalAccountId: string
+    ) {
+      const actor: ModerationActorRef = {
         canonicalAccountId: canonicalAccountId || webId,
         webId
       };
 
       try {
-        const binding = await ctx.call('identitybindings.getByCanonicalAccountId', {
+        const binding = await ctx.call<IdentityBinding | null>('identitybindings.getByCanonicalAccountId', {
           canonicalAccountId
         });
 
@@ -4312,7 +5213,7 @@ module.exports = {
       return actor;
     },
 
-    async publishCanonicalModerationReport(caseRecord) {
+    async publishCanonicalModerationReport(this: UserSettingsApiServiceThis, caseRecord: ModerationCase) {
       if (!this.settings.mrfAdminBaseUrl || !this.settings.internalBridgeToken) {
         return { ok: false, error: 'not_configured' };
       }
@@ -4364,7 +5265,7 @@ module.exports = {
             baseDelayMs: Math.max(25, this.settings.mrfRetryBaseDelayMs),
             maxDelayMs: Math.max(this.settings.mrfRetryBaseDelayMs, this.settings.mrfRetryMaxDelayMs),
             deadlineMs: this.settings.mrfTimeoutMs * Math.max(1, this.settings.mrfRetries),
-            retryIf: err => err?.retryable !== false
+            retryIf: err => (err as ErrorFields | null)?.retryable !== false
           })
         );
         return {
@@ -4373,7 +5274,9 @@ module.exports = {
         };
       } catch (err) {
         const message =
-          err instanceof CircuitOpenError ? err.message : err?.message || 'canonical_report_bridge_failed';
+          err instanceof CircuitOpenError
+            ? err.message
+            : (err as ErrorFields | null)?.message || 'canonical_report_bridge_failed';
         this.logger.warn('[ModerationReport] Failed to publish canonical report create event', {
           caseId: caseRecord.id,
           error: message
@@ -4382,7 +5285,12 @@ module.exports = {
       }
     },
 
-    async createLocalModerationReport(ctx, webId, input) {
+    async createLocalModerationReport(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      webId: string,
+      input: ModerationCaseInput
+    ) {
       const canonicalAccountId = await this.resolveCanonicalAccountId(ctx, webId);
       const reporter = await this.buildCanonicalActorRefForWebId(ctx, webId, canonicalAccountId);
       const subject = this.normalizeModerationSubject(input.subject, 'subject');
@@ -4473,7 +5381,7 @@ module.exports = {
       };
     },
 
-    parseProviderActors(raw) {
+    parseProviderActors(this: UserSettingsApiServiceThis, raw: unknown) {
       const values = String(raw || '')
         .split(',')
         .map(value => value.trim())
@@ -4483,8 +5391,8 @@ module.exports = {
       return new Set(values);
     },
 
-    actorKeyCandidates(webId) {
-      const keys = new Set();
+    actorKeyCandidates(this: UserSettingsApiServiceThis, webId: unknown) {
+      const keys = new Set<string>();
       const normalized = String(webId || '').trim();
       if (!normalized) return keys;
 
@@ -4505,7 +5413,7 @@ module.exports = {
       return keys;
     },
 
-    isProviderActor(webId) {
+    isProviderActor(this: UserSettingsApiServiceThis, webId: unknown) {
       if (this.providerActors.has('*')) return true;
       if (this.providerActors.size === 0) return false;
 
@@ -4517,7 +5425,7 @@ module.exports = {
       return false;
     },
 
-    sanitizePathSegment(value, name) {
+    sanitizePathSegment(this: UserSettingsApiServiceThis, value: unknown, name: string) {
       if (!value || typeof value !== 'string') {
         throw new MoleculerError(`${name} is required`, 400, 'VALIDATION_ERROR');
       }
@@ -4530,15 +5438,15 @@ module.exports = {
       return trimmed;
     },
 
-    requirePlainObject(value, name) {
+    requirePlainObject(this: UserSettingsApiServiceThis, value: unknown, name: string) {
       if (!value || typeof value !== 'object' || Array.isArray(value)) {
         throw new MoleculerError(`${name} must be an object`, 400, 'VALIDATION_ERROR');
       }
-      return value;
+      return value as JsonObject;
     },
 
-    pickAllowedTraceQuery(query) {
-      const out = {};
+    pickAllowedTraceQuery(this: UserSettingsApiServiceThis, query: object) {
+      const out: Record<string, string> = {};
       for (const [key, value] of Object.entries(query)) {
         if (!MRF_TRACE_QUERY_KEYS.has(key)) continue;
         if (value === undefined || value === null || value === '') continue;
@@ -4547,8 +5455,8 @@ module.exports = {
       return out;
     },
 
-    pickAllowedMetricsQuery(query) {
-      const out = {};
+    pickAllowedMetricsQuery(this: UserSettingsApiServiceThis, query: object) {
+      const out: Record<string, string> = {};
       for (const [key, value] of Object.entries(query)) {
         if (!MRF_METRICS_QUERY_KEYS.has(key)) continue;
         if (value === undefined || value === null || value === '') continue;
@@ -4557,8 +5465,8 @@ module.exports = {
       return out;
     },
 
-    pickModerationQuery(query = {}) {
-      const out = {};
+    pickModerationQuery(this: UserSettingsApiServiceThis, query: object = {}) {
+      const out: Record<string, string> = {};
       for (const [key, value] of Object.entries(query)) {
         if (!MODERATION_QUERY_KEYS.has(key)) continue;
         if (value === undefined || value === null || value === '') continue;
@@ -4567,7 +5475,7 @@ module.exports = {
       return out;
     },
 
-    buildModerationDecisionCachePage(query = {}) {
+    buildModerationDecisionCachePage(this: UserSettingsApiServiceThis, query: QueryValues = {}) {
       const limit = Math.min(Number(query.limit) || 100, 500);
       const cursor = typeof query.cursor === 'string' ? query.cursor.trim() : '';
       const includeRevoked = query.includeRevoked !== 'false';
@@ -4601,7 +5509,7 @@ module.exports = {
       };
     },
 
-    mergeModerationCaseCache(entries = []) {
+    mergeModerationCaseCache(this: UserSettingsApiServiceThis, entries: ModerationCase[] = []) {
       const ordered = Array.isArray(this._moderationCases) ? [...this._moderationCases] : [];
       const byId = new Map(ordered.map(entry => [entry?.id, entry]));
       let changed = false;
@@ -4619,8 +5527,8 @@ module.exports = {
       const merged = [...byId.values()]
         .filter(Boolean)
         .sort((left, right) => {
-          const leftTs = Date.parse(left?.receivedAt || left?.updatedAt || 0) || 0;
-          const rightTs = Date.parse(right?.receivedAt || right?.updatedAt || 0) || 0;
+          const leftTs = Date.parse((left?.receivedAt || left?.updatedAt || 0) as string) || 0;
+          const rightTs = Date.parse((right?.receivedAt || right?.updatedAt || 0) as string) || 0;
           return rightTs - leftTs;
         })
         .slice(0, this.settings.auditLogMaxEntries);
@@ -4631,7 +5539,7 @@ module.exports = {
       };
     },
 
-    buildModerationCaseCachePage(query = {}) {
+    buildModerationCaseCachePage(this: UserSettingsApiServiceThis, query: QueryValues = {}) {
       const limit = Math.min(Number(query.limit) || 100, 500);
       const cursor = typeof query.cursor === 'string' ? query.cursor.trim() : '';
       const source = typeof query.source === 'string' ? query.source : '';
@@ -4665,11 +5573,11 @@ module.exports = {
       };
     },
 
-    caseBelongsToReporter(entry, webId) {
+    caseBelongsToReporter(this: UserSettingsApiServiceThis, entry: ModerationCase | null | undefined, webId: unknown) {
       return Boolean(entry?.reporter?.webId && String(entry.reporter.webId).trim() === String(webId).trim());
     },
 
-    buildOwnerModerationCasePage(webId, query = {}) {
+    buildOwnerModerationCasePage(this: UserSettingsApiServiceThis, webId: string, query: QueryValues = {}) {
       const limit = Math.min(Number(query.limit) || 100, 500);
       const cursor = typeof query.cursor === 'string' ? query.cursor.trim() : '';
       const status = typeof query.status === 'string' ? query.status : '';
@@ -4698,7 +5606,11 @@ module.exports = {
       };
     },
 
-    caseMatchesReportedActorUri(entry, actorUri) {
+    caseMatchesReportedActorUri(
+      this: UserSettingsApiServiceThis,
+      entry: ModerationCase | null | undefined,
+      actorUri: string
+    ) {
       if (!entry || !actorUri) return false;
       if (entry.subject?.kind === 'account' && entry.subject?.actor?.activityPubActorUri === actorUri) {
         return true;
@@ -4709,7 +5621,12 @@ module.exports = {
       return false;
     },
 
-    async buildOwnerModerationDecisionPage(ctx, webId, query = {}) {
+    async buildOwnerModerationDecisionPage(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      webId: string,
+      query: QueryValues = {}
+    ) {
       const binding = await this.getOptionalIdentityBindingForWebId(ctx, webId);
       const targetWebId = String(webId).trim();
       const targetActorUri = this.normalizeOptionalHttpUrl(binding?.activityPubActorUri);
@@ -4724,7 +5641,12 @@ module.exports = {
       return this.buildModerationDecisionCachePage(mergedQuery);
     },
 
-    async emitPrivateModerationNotification(ctx, principal, payload) {
+    async emitPrivateModerationNotification(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      principal: unknown,
+      payload: JsonObject
+    ) {
       const normalizedPrincipal = this.normalizeOptionalHttpUrl(principal);
       if (!normalizedPrincipal) return false;
 
@@ -4746,13 +5668,17 @@ module.exports = {
         this.logger.warn('[ModerationNotifications] Failed to emit private moderation notification', {
           principal: normalizedPrincipal,
           kind: payload?.kind,
-          error: error?.message
+          error: (error as ErrorFields | null)?.message
         });
         return false;
       }
     },
 
-    async emitModerationReportCreatedNotification(ctx, caseRecord) {
+    async emitModerationReportCreatedNotification(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      caseRecord: ModerationCase
+    ) {
       const reporterWebId = this.normalizeOptionalHttpUrl(caseRecord?.reporter?.webId);
       if (!reporterWebId) return false;
 
@@ -4769,7 +5695,12 @@ module.exports = {
       });
     },
 
-    async emitModerationCaseUpdateNotifications(ctx, previousCase, nextCase) {
+    async emitModerationCaseUpdateNotifications(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      previousCase: ModerationCase | null | undefined,
+      nextCase: ModerationCase | null | undefined
+    ) {
       const reporterWebId = this.normalizeOptionalHttpUrl(nextCase?.reporter?.webId);
       if (!reporterWebId || !nextCase) return false;
 
@@ -4830,21 +5761,25 @@ module.exports = {
       });
     },
 
-    async resolveDecisionNotificationPrincipal(ctx, decision) {
+    async resolveDecisionNotificationPrincipal(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      decision: ModerationDecision | null | undefined
+    ) {
       const explicitWebId = this.normalizeOptionalHttpUrl(decision?.targetWebId);
       if (explicitWebId) return explicitWebId;
 
       const targetAtDid = this.normalizeOptionalTrimmedString(decision?.targetAtDid, 512);
       if (targetAtDid) {
         try {
-          const projection = await ctx.call('internal-identity-projection.getByDid', {
+          const projection = await ctx.call<{ webId?: string } | null>('internal-identity-projection.getByDid', {
             atprotoDid: targetAtDid
           });
           return this.normalizeOptionalHttpUrl(projection?.webId);
         } catch (error) {
           this.logger.debug?.('[ModerationNotifications] Failed to resolve local DID target', {
             targetAtDid,
-            error: error?.message
+            error: (error as ErrorFields | null)?.message
           });
         }
       }
@@ -4852,14 +5787,14 @@ module.exports = {
       const targetHandle = this.normalizeOptionalTrimmedString(decision?.targetHandle, 512);
       if (targetHandle) {
         try {
-          const projection = await ctx.call('internal-identity-projection.getByHandle', {
+          const projection = await ctx.call<{ webId?: string } | null>('internal-identity-projection.getByHandle', {
             atprotoHandle: targetHandle.toLowerCase()
           });
           return this.normalizeOptionalHttpUrl(projection?.webId);
         } catch (error) {
           this.logger.debug?.('[ModerationNotifications] Failed to resolve local handle target', {
             targetHandle,
-            error: error?.message
+            error: (error as ErrorFields | null)?.message
           });
         }
       }
@@ -4867,7 +5802,12 @@ module.exports = {
       return null;
     },
 
-    async emitModerationDecisionNotification(ctx, decision, lifecycle) {
+    async emitModerationDecisionNotification(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      decision: ModerationDecision,
+      lifecycle: string
+    ) {
       const principal = await this.resolveDecisionNotificationPrincipal(ctx, decision);
       if (!principal) return false;
 
@@ -4890,7 +5830,11 @@ module.exports = {
       });
     },
 
-    async mrfProxy(ctx, { method, path, permission, body }) {
+    async mrfProxy(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      { method, path, permission, body }: MrfRequest
+    ) {
       const webId = this.requireWebId(ctx);
 
       if (!this.isProviderActor(webId)) {
@@ -4951,7 +5895,7 @@ module.exports = {
             maxRetries: Math.max(0, this.settings.mrfRetries - 1),
             baseDelayMs: Math.max(25, this.settings.mrfRetryBaseDelayMs),
             maxDelayMs: Math.max(this.settings.mrfRetryBaseDelayMs, this.settings.mrfRetryMaxDelayMs),
-            retryIf: err => err?.retryable !== false
+            retryIf: err => (err as ErrorFields | null)?.retryable !== false
           })
         );
       } catch (err) {
@@ -4962,7 +5906,7 @@ module.exports = {
       }
     },
 
-    tryParseJson(text) {
+    tryParseJson(this: UserSettingsApiServiceThis, text: string): MrfPayload {
       try {
         return JSON.parse(text);
       } catch {
@@ -4970,7 +5914,7 @@ module.exports = {
       }
     },
 
-    normalizeDomainLike(value, fieldName = 'domain') {
+    normalizeDomainLike(this: UserSettingsApiServiceThis, value: unknown, fieldName = 'domain') {
       const candidate = String(value || '')
         .trim()
         .toLowerCase();
@@ -4992,8 +5936,8 @@ module.exports = {
       }
     },
 
-    normalizeFediseerSourceDomains(values) {
-      const unique = new Set();
+    normalizeFediseerSourceDomains(this: UserSettingsApiServiceThis, values: unknown) {
+      const unique = new Set<string>();
       for (const value of Array.isArray(values) ? values : []) {
         if (value === undefined || value === null || value === '') continue;
         unique.add(this.normalizeDomainLike(value, 'sourceDomain'));
@@ -5001,7 +5945,7 @@ module.exports = {
       return [...unique];
     },
 
-    splitFediseerList(value) {
+    splitFediseerList(this: UserSettingsApiServiceThis, value: unknown) {
       if (Array.isArray(value)) {
         return [...new Set(value.map(item => (typeof item === 'string' ? item.trim() : '')).filter(Boolean))];
       }
@@ -5020,7 +5964,10 @@ module.exports = {
       return [];
     },
 
-    extractFediseerItems(payload) {
+    extractFediseerItems(
+      this: UserSettingsApiServiceThis,
+      payload: JsonObject | FediseerItemValue[] | null | undefined
+    ): FediseerItemValue[] {
       if (Array.isArray(payload)) return payload;
       if (!payload || typeof payload !== 'object') return [];
 
@@ -5033,7 +5980,12 @@ module.exports = {
       return [];
     },
 
-    normalizeFediseerSignalEntries(items, signal, fallbackSourceDomains) {
+    normalizeFediseerSignalEntries(
+      this: UserSettingsApiServiceThis,
+      items: FediseerItemValue[],
+      signal: string,
+      fallbackSourceDomains: string[]
+    ) {
       const out = [];
 
       for (const item of items) {
@@ -5119,7 +6071,7 @@ module.exports = {
       return out;
     },
 
-    buildFediseerServiceUrl(pathname) {
+    buildFediseerServiceUrl(this: UserSettingsApiServiceThis, pathname: string) {
       const base = String(this.settings.fediseerBaseUrl || FEDISEER_DEFAULT_BASE_URL).trim();
       if (!base) {
         throw new MoleculerError('Fediseer is not configured', 503, 'FEDISEER_NOT_CONFIGURED');
@@ -5129,7 +6081,13 @@ module.exports = {
       return new URL(pathname.replace(/^\//, ''), normalizedBase);
     },
 
-    async fetchFediseerSignalEntries(endpoint, sourceDomains, signal, maxPages = 3) {
+    async fetchFediseerSignalEntries(
+      this: UserSettingsApiServiceThis,
+      endpoint: string,
+      sourceDomains: unknown[],
+      signal: string,
+      maxPages = 3
+    ) {
       const normalizedSources = this.normalizeFediseerSourceDomains(sourceDomains);
       if (normalizedSources.length === 0) return [];
 
@@ -5172,7 +6130,7 @@ module.exports = {
           maxRetries: Math.max(0, this.settings.mrfRetries - 1),
           baseDelayMs: Math.max(25, this.settings.mrfRetryBaseDelayMs),
           maxDelayMs: Math.max(this.settings.mrfRetryBaseDelayMs, this.settings.mrfRetryMaxDelayMs),
-          retryIf: err => err?.retryable !== false
+          retryIf: err => (err as ErrorFields | null)?.retryable !== false
         });
 
         const pageEntries = this.normalizeFediseerSignalEntries(
@@ -5196,7 +6154,7 @@ module.exports = {
         if (pageEntries.length < FEDISEER_PAGE_SIZE) break;
       }
 
-      const deduped = new Map();
+      const deduped = new Map<string, FediseerSignalEntry>();
       for (const entry of entries) {
         const key = `${entry.signal}:${entry.targetDomain}`;
         const existing = deduped.get(key);
@@ -5222,8 +6180,12 @@ module.exports = {
       return [...deduped.values()].sort((left, right) => left.targetDomain.localeCompare(right.targetDomain));
     },
 
-    aggregateFediseerSignalEntries(entries, { censureAction, hesitationAction }) {
-      const byDomain = new Map();
+    aggregateFediseerSignalEntries(
+      this: UserSettingsApiServiceThis,
+      entries: FediseerSignalEntry[],
+      { censureAction, hesitationAction }: { censureAction: string; hesitationAction: string }
+    ) {
+      const byDomain = new Map<string, FediseerDomainRule>();
 
       for (const entry of entries) {
         if (!entry?.targetDomain) continue;
@@ -5266,7 +6228,7 @@ module.exports = {
         });
     },
 
-    buildFediseerRuleReason(entry) {
+    buildFediseerRuleReason(this: UserSettingsApiServiceThis, entry: FediseerDomainRule) {
       const sourcePreview = (entry.sourceDomains || []).slice(0, 4).join(', ');
       const sourceSuffix =
         Array.isArray(entry.sourceDomains) && entry.sourceDomains.length > 4
@@ -5296,7 +6258,7 @@ module.exports = {
         .slice(0, 500);
     },
 
-    async getFediseerSourceDomainsForWebId(ctx, webId) {
+    async getFediseerSourceDomainsForWebId(this: UserSettingsApiServiceThis, ctx: UserSettingsCaller, webId: string) {
       const trustSources = await this.listByContainer(ctx, webId, 'trust-sources', { seedProviderDefaults: false });
       return this.normalizeFediseerSourceDomains(
         trustSources
@@ -5305,7 +6267,13 @@ module.exports = {
       );
     },
 
-    async applyFediseerRules(ctx, webId, entries, { replaceExisting }) {
+    async applyFediseerRules(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      webId: string,
+      entries: FediseerDomainRule[],
+      { replaceExisting }: { replaceExisting: boolean }
+    ) {
       const moduleResponse = await this.mrfProxy(ctx, {
         method: 'GET',
         path: '/internal/admin/mrf/modules/activitypub-subject-policy',
@@ -5370,13 +6338,13 @@ module.exports = {
       };
     },
 
-    requireWebId(ctx) {
+    requireWebId(this: UserSettingsApiServiceThis, ctx: UserSettingsCaller) {
       const webId = ctx.meta.webId;
       if (!webId || webId === 'anon') throw new MoleculerError('Unauthorized', 401);
       return webId;
     },
 
-    normalizeClientIdentifier(value) {
+    normalizeClientIdentifier(this: UserSettingsApiServiceThis, value: unknown) {
       if (typeof value !== 'string') return null;
       const trimmed = value.trim();
       if (!trimmed) return null;
@@ -5397,12 +6365,12 @@ module.exports = {
       }
     },
 
-    parseConsentPermissions(value) {
+    parseConsentPermissions(this: UserSettingsApiServiceThis, value: unknown) {
       const list = Array.isArray(value) ? value : value ? [value] : [];
       return [...new Set(list.map(item => (typeof item === 'string' ? item.trim() : '')).filter(Boolean))];
     },
 
-    parseTokenPermissions(tokenPayload) {
+    parseTokenPermissions(this: UserSettingsApiServiceThis, tokenPayload: TokenPayload | null | undefined) {
       if (!tokenPayload || typeof tokenPayload !== 'object') return [];
 
       const fromScopeString = typeof tokenPayload.scope === 'string' ? tokenPayload.scope.split(/\s+/) : [];
@@ -5412,7 +6380,7 @@ module.exports = {
       return this.parseConsentPermissions([...fromScopeString, ...fromScopeArray, ...fromScpArray]);
     },
 
-    hasConsentPermission(permissions, requiredPermission) {
+    hasConsentPermission(this: UserSettingsApiServiceThis, permissions: unknown, requiredPermission: string) {
       if (!requiredPermission) return true;
 
       const scopes = new Set(this.parseConsentPermissions(permissions));
@@ -5430,12 +6398,21 @@ module.exports = {
       return false;
     },
 
-    hasAnyConsentPermission(permissions, requiredPermissions) {
+    hasAnyConsentPermission(
+      this: UserSettingsApiServiceThis,
+      permissions: unknown,
+      requiredPermissions: string | string[]
+    ) {
       const required = Array.isArray(requiredPermissions) ? requiredPermissions : [requiredPermissions];
       return required.some(permission => this.hasConsentPermission(permissions, permission));
     },
 
-    async findAppConsentForClient(ctx, ownerWebId, clientId) {
+    async findAppConsentForClient(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      ownerWebId: string,
+      clientId: unknown
+    ) {
       const client = this.normalizeClientIdentifier(clientId);
       if (!client) return null;
 
@@ -5456,17 +6433,26 @@ module.exports = {
      * The scopes a token carries that count on their own. write:blocks and write:mutes need the owner's grant (an
      * app consent, or the SAI authorisation of a right the app asked for): a token's scope is only the app's ask.
      */
-    tokenGrantedPermissions(tokenPayload) {
+    tokenGrantedPermissions(this: UserSettingsApiServiceThis, tokenPayload: TokenPayload | null | undefined) {
       return this.parseTokenPermissions(tokenPayload).filter(scope => !isOwnerGrantedScope(scope));
     },
 
     /** write:blocks / write:mutes from the special rights the owner granted this app on the SAI screen. */
-    async appSpecialRightPermissions(ctx, ownerWebId, appUri) {
+    async appSpecialRightPermissions(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      ownerWebId: string,
+      appUri: string
+    ) {
       try {
         const rights = await ctx.call('access-authorizations.getSpecialRights', { appUri, podOwner: ownerWebId });
         return scopesFromSpecialRights(rights);
       } catch (error) {
-        this.logger.warn('[user-settings] could not read the special rights of %s: %s', appUri, error.message);
+        this.logger.warn(
+          '[user-settings] could not read the special rights of %s: %s',
+          appUri,
+          (error as Error).message
+        );
         return [];
       }
     },
@@ -5477,7 +6463,12 @@ module.exports = {
      * the special rights granted on the SAI screen. `want` names permissions the caller also needs to know about
      * (delegatedHoldsPermission); they are looked up as far as the required ones.
      */
-    async requireDelegatedModerationAccess(ctx, requiredPermission, { want = [] } = {}) {
+    async requireDelegatedModerationAccess(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      requiredPermission: string | string[],
+      { want = [] }: { want?: string[] } = {}
+    ) {
       const actingWebId = this.requireWebId(ctx);
       const impersonatedUser = typeof ctx.meta?.impersonatedUser === 'string' ? ctx.meta.impersonatedUser.trim() : '';
       const requiredPermissions = Array.isArray(requiredPermission) ? requiredPermission : [requiredPermission];
@@ -5492,7 +6483,7 @@ module.exports = {
       }
 
       const tokenPermissions = this.tokenGrantedPermissions(ctx.meta?.tokenPayload);
-      const lacks = (held, permission) => !this.hasConsentPermission(held, permission);
+      const lacks = (held: unknown, permission: string) => !this.hasConsentPermission(held, permission);
       if (
         this.hasAnyConsentPermission(tokenPermissions, requiredPermissions) &&
         !want.some(permission => lacks(tokenPermissions, permission))
@@ -5530,14 +6521,14 @@ module.exports = {
      * Does the caller requireDelegatedModerationAccess let in hold `permission` (asked for there, as required or
      * wanted)? The owner's own session holds every one.
      */
-    delegatedHoldsPermission(delegated, permission) {
+    delegatedHoldsPermission(this: UserSettingsApiServiceThis, delegated: DelegatedAccess, permission: string) {
       if (!delegated?.clientId) return true;
       return this.hasConsentPermission(delegated.permissions, permission);
     },
 
-    async resolveCanonicalAccountId(ctx, webId) {
+    async resolveCanonicalAccountId(this: UserSettingsApiServiceThis, ctx: UserSettingsCaller, webId: string) {
       try {
-        const binding = await ctx.call('identitybindings.getByCanonicalAccountId', {
+        const binding = await ctx.call<IdentityBinding | null>('identitybindings.getByCanonicalAccountId', {
           canonicalAccountId: webId
         });
 
@@ -5551,9 +6542,9 @@ module.exports = {
       return webId;
     },
 
-    async getOptionalIdentityBindingForWebId(ctx, webId) {
+    async getOptionalIdentityBindingForWebId(this: UserSettingsApiServiceThis, ctx: UserSettingsCaller, webId: string) {
       try {
-        const binding = await ctx.call('identitybindings.getByCanonicalAccountId', {
+        const binding = await ctx.call<IdentityBinding | null>('identitybindings.getByCanonicalAccountId', {
           canonicalAccountId: webId
         });
         return binding && typeof binding === 'object' ? binding : null;
@@ -5562,12 +6553,12 @@ module.exports = {
       }
     },
 
-    requireContainer(c) {
-      if (!ALLOWED.has(c)) throw new MoleculerError('Invalid container', 400);
-      return c;
+    requireContainer(this: UserSettingsApiServiceThis, c: string | undefined) {
+      if (!ALLOWED.has(c as string)) throw new MoleculerError('Invalid container', 400);
+      return c as string;
     },
 
-    base(webId) {
+    base(this: UserSettingsApiServiceThis, webId: string) {
       const u = new URL(webId);
       u.hash = '';
       let b = u.toString();
@@ -5575,15 +6566,15 @@ module.exports = {
       return b;
     },
 
-    dataContainer(webId) {
+    dataContainer(this: UserSettingsApiServiceThis, webId: string) {
       return `${this.base(webId)}data/`;
     },
 
-    resourceTypeForContainer(container) {
+    resourceTypeForContainer(this: UserSettingsApiServiceThis, container: string) {
       return RESOURCE_TYPE_BY_CONTAINER[container];
     },
 
-    containerForResource(resource) {
+    containerForResource(this: UserSettingsApiServiceThis, resource: SettingsEntry) {
       const resourceType = this.normalizeType(resource.type || resource['@type']);
 
       return Object.keys(RESOURCE_TYPE_BY_CONTAINER).find(container => {
@@ -5599,7 +6590,12 @@ module.exports = {
      * DID resolved for the old subject no longer applies: drop it (a DID subject names its account at once; a
      * handle is resolved again on the next read, as for a new entry), so ATProto mutes the account Settings shows.
      */
-    resetMuteSubjectDid(existing, patch, candidate) {
+    resetMuteSubjectDid(
+      this: UserSettingsApiServiceThis,
+      existing: SettingsEntry,
+      patch: JsonObject,
+      candidate: SettingsEntry
+    ) {
       const subjectChanged = ['subjectCanonicalId', 'subjectProtocol'].some(
         field =>
           Object.prototype.hasOwnProperty.call(patch, field) &&
@@ -5617,7 +6613,12 @@ module.exports = {
       if (isDid(subject)) candidate.subjectDid = subject;
     },
 
-    assertImmutableFields(existing, patch, container) {
+    assertImmutableFields(
+      this: UserSettingsApiServiceThis,
+      existing: SettingsEntry,
+      patch: JsonObject,
+      container: string
+    ) {
       const immutableFields = [...IMMUTABLE_FIELDS, ...(IMMUTABLE_FIELDS_BY_CONTAINER[container] || [])];
 
       for (const field of immutableFields) {
@@ -5632,19 +6633,19 @@ module.exports = {
       }
     },
 
-    normalizeType(value) {
+    normalizeType(this: UserSettingsApiServiceThis, value: unknown): string | null {
       if (!value) return null;
       if (Array.isArray(value)) return this.normalizeType(value[0]);
       return String(value);
     },
 
-    normalizeStringOrDefault(value, fallback) {
+    normalizeStringOrDefault(this: UserSettingsApiServiceThis, value: unknown, fallback: string) {
       if (typeof value !== 'string') return fallback;
       const trimmed = value.trim();
       return trimmed.length > 0 ? trimmed : fallback;
     },
 
-    normalizeHttpUrlOrDefault(value, fallback) {
+    normalizeHttpUrlOrDefault(this: UserSettingsApiServiceThis, value: unknown, fallback: unknown) {
       const candidate =
         typeof value === 'string' && value.trim().length > 0 ? value.trim() : String(fallback || '').trim();
       try {
@@ -5660,7 +6661,7 @@ module.exports = {
       }
     },
 
-    normalizeHttpUrl(value, fieldName = 'url') {
+    normalizeHttpUrl(this: UserSettingsApiServiceThis, value: unknown, fieldName = 'url') {
       const candidate = typeof value === 'string' ? value.trim() : '';
       if (!candidate) {
         throw new MoleculerError(`${fieldName} is required`, 400, 'VALIDATION_ERROR');
@@ -5677,7 +6678,7 @@ module.exports = {
       }
     },
 
-    async resolveAtprotoHandleValue(handleInput, pdsUrlInput) {
+    async resolveAtprotoHandleValue(this: UserSettingsApiServiceThis, handleInput: unknown, pdsUrlInput?: unknown) {
       const handle = this.normalizeAtprotoHandle(handleInput || '');
       const pdsUrl = this.normalizeHttpUrlOrDefault(pdsUrlInput, 'https://bsky.social');
       const endpoint = new URL('/xrpc/com.atproto.identity.resolveHandle', pdsUrl);
@@ -5692,7 +6693,7 @@ module.exports = {
           signal: AbortSignal.timeout(8000)
         });
 
-        const payload = await response.json().catch(() => ({}));
+        const payload = (await response.json().catch(() => ({}))) as XrpcPayload;
         if (!response.ok) {
           const error = new MoleculerError(
             payload?.message || `Failed to resolve ATProto handle (${response.status})`,
@@ -5717,11 +6718,11 @@ module.exports = {
         maxRetries: 1,
         baseDelayMs: 100,
         maxDelayMs: 1200,
-        retryIf: err => err?.retryable !== false
+        retryIf: err => (err as ErrorFields | null)?.retryable !== false
       });
     },
 
-    buildPdqHashServiceUrl(imageUrl) {
+    buildPdqHashServiceUrl(this: UserSettingsApiServiceThis, imageUrl: string) {
       if (!this.settings.pdqHashServiceBaseUrl) {
         throw new MoleculerError('PDQ hash service is not configured', 503, 'PDQ_HASH_NOT_CONFIGURED');
       }
@@ -5734,7 +6735,7 @@ module.exports = {
       return endpoint.toString();
     },
 
-    async fetchPdqHashFromService(imageUrl) {
+    async fetchPdqHashFromService(this: UserSettingsApiServiceThis, imageUrl: string) {
       const endpoint = this.buildPdqHashServiceUrl(imageUrl);
       const execute = async () => {
         const response = await fetch(endpoint, {
@@ -5748,7 +6749,7 @@ module.exports = {
           signal: AbortSignal.timeout(Math.max(1000, this.settings.mrfTimeoutMs))
         });
 
-        const payload = await response.json().catch(() => ({}));
+        const payload = (await response.json().catch(() => ({}))) as XrpcPayload;
         if (!response.ok) {
           const error = new MoleculerError(
             payload?.message || `PDQ hash lookup failed (${response.status})`,
@@ -5785,11 +6786,11 @@ module.exports = {
         maxRetries: Math.max(0, this.settings.mrfRetries - 1),
         baseDelayMs: Math.max(25, this.settings.mrfRetryBaseDelayMs),
         maxDelayMs: Math.max(this.settings.mrfRetryBaseDelayMs, this.settings.mrfRetryMaxDelayMs),
-        retryIf: err => err?.retryable !== false
+        retryIf: err => (err as ErrorFields | null)?.retryable !== false
       });
     },
 
-    normalizeAtprotoHandle(value) {
+    normalizeAtprotoHandle(this: UserSettingsApiServiceThis, value: unknown) {
       const handle = String(value || '')
         .trim()
         .toLowerCase();
@@ -5799,7 +6800,7 @@ module.exports = {
       return handle;
     },
 
-    normalizeFollowedHashtagInput(value) {
+    normalizeFollowedHashtagInput(this: UserSettingsApiServiceThis, value: unknown) {
       if (typeof value !== 'string' || value.trim().length === 0) {
         throw new MoleculerError('hashtag is required', 400, 'VALIDATION_ERROR');
       }
@@ -5816,7 +6817,10 @@ module.exports = {
       return normalized;
     },
 
-    normalizeHashtagFollowOptions(input = {}) {
+    normalizeHashtagFollowOptions(
+      this: UserSettingsApiServiceThis,
+      input: { notify?: unknown; includeCrossProtocol?: unknown; includeRelated?: unknown } = {}
+    ) {
       return {
         notify: input.notify === undefined ? true : Boolean(input.notify),
         includeCrossProtocol: input.includeCrossProtocol === undefined ? true : Boolean(input.includeCrossProtocol),
@@ -5824,7 +6828,7 @@ module.exports = {
       };
     },
 
-    parseHashtagFollowImportInput(input) {
+    parseHashtagFollowImportInput(this: UserSettingsApiServiceThis, input: unknown) {
       if (Array.isArray(input)) {
         if (input.length > HASHTAG_FOLLOWS_IMPORT_MAX_ITEMS) {
           throw new MoleculerError('Too many imported hashtags', 400, 'VALIDATION_ERROR');
@@ -5852,7 +6856,7 @@ module.exports = {
       throw new MoleculerError('tags must be an array or string', 400, 'VALIDATION_ERROR');
     },
 
-    dedupeFollowedHashtags(hashtags) {
+    dedupeFollowedHashtags(this: UserSettingsApiServiceThis, hashtags: FollowedHashtag[]) {
       const byTag = new Map();
 
       for (const item of hashtags) {
@@ -5881,7 +6885,7 @@ module.exports = {
       return Array.from(byTag.values());
     },
 
-    enforceFollowedHashtagLimit(hashtags) {
+    enforceFollowedHashtagLimit(this: UserSettingsApiServiceThis, hashtags: FollowedHashtag[]) {
       const deduped = this.dedupeFollowedHashtags(hashtags);
       if (deduped.length > HASHTAG_FOLLOWS_MAX) {
         throw new MoleculerError(`Too many followed hashtags (max ${HASHTAG_FOLLOWS_MAX})`, 400, 'VALIDATION_ERROR');
@@ -5890,7 +6894,7 @@ module.exports = {
       return deduped;
     },
 
-    async getFollowedHashtagsPreference(ctx, webId) {
+    async getFollowedHashtagsPreference(this: UserSettingsApiServiceThis, ctx: UserSettingsCaller, webId: string) {
       const preferences = await this.listByContainer(ctx, webId, 'preferences');
       const pref = preferences.find(item => item?.category === HASHTAG_FOLLOWS_PREF_CATEGORY);
       const raw = pref && typeof pref?.value === 'object' && pref.value ? pref.value : {};
@@ -5921,16 +6925,21 @@ module.exports = {
       };
     },
 
-    async getFollowedHashtags(ctx, webId) {
+    async getFollowedHashtags(this: UserSettingsApiServiceThis, ctx: UserSettingsCaller, webId: string) {
       const pref = await this.getFollowedHashtagsPreference(ctx, webId);
       return pref.hashtags;
     },
 
-    sortFollowedHashtags(hashtags) {
+    sortFollowedHashtags(this: UserSettingsApiServiceThis, hashtags: FollowedHashtag[]) {
       return [...hashtags].sort((a, b) => String(a.tag || '').localeCompare(String(b.tag || '')));
     },
 
-    async setFollowedHashtags(ctx, webId, hashtags) {
+    async setFollowedHashtags(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      webId: string,
+      hashtags: FollowedHashtag[]
+    ) {
       const nextHashtags = this.sortFollowedHashtags(this.enforceFollowedHashtagLimit(hashtags));
       const existing = await this.getFollowedHashtagsPreference(ctx, webId);
       const value = {
@@ -5963,7 +6972,13 @@ module.exports = {
       return nextHashtags;
     },
 
-    async upsertFollowedHashtag(ctx, webId, hashtag, options) {
+    async upsertFollowedHashtag(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      webId: string,
+      hashtag: string,
+      options: HashtagFollowOptions
+    ) {
       const current = await this.getFollowedHashtags(ctx, webId);
       const byTag = new Map(current.map(item => [String(item.tag || '').toLowerCase(), item]));
       const key = hashtag.toLowerCase();
@@ -5982,14 +6997,19 @@ module.exports = {
       return this.setFollowedHashtags(ctx, webId, next);
     },
 
-    async removeFollowedHashtag(ctx, webId, hashtag) {
+    async removeFollowedHashtag(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      webId: string,
+      hashtag: string
+    ) {
       const current = await this.getFollowedHashtags(ctx, webId);
       const key = hashtag.toLowerCase();
       const next = current.filter(item => String(item.tag || '').toLowerCase() !== key);
       return this.setFollowedHashtags(ctx, webId, next);
     },
 
-    requireAtprotoIdentifier(value) {
+    requireAtprotoIdentifier(this: UserSettingsApiServiceThis, value: unknown) {
       const identifier = String(value || '').trim();
       if (!identifier) {
         throw new MoleculerError('ATProto identifier is required', 400, 'ATPROTO_IDENTIFIER_REQUIRED');
@@ -5997,7 +7017,7 @@ module.exports = {
       return identifier;
     },
 
-    requireAtprotoPassword(value) {
+    requireAtprotoPassword(this: UserSettingsApiServiceThis, value: unknown) {
       const password = String(value || '').trim();
       if (!password) {
         throw new MoleculerError('ATProto app password is required', 400, 'ATPROTO_PASSWORD_REQUIRED');
@@ -6005,14 +7025,14 @@ module.exports = {
       return password;
     },
 
-    clampInt(value, fallback, min, max) {
+    clampInt(this: UserSettingsApiServiceThis, value: unknown, fallback: number, min: number, max: number) {
       const numeric = Number(value);
       if (!Number.isFinite(numeric)) return fallback;
       return Math.min(max, Math.max(min, Math.trunc(numeric)));
     },
 
-    async getAtprotoBindingForWebId(ctx, webId) {
-      const binding = await ctx.call('identitybindings.getByCanonicalAccountId', {
+    async getAtprotoBindingForWebId(this: UserSettingsApiServiceThis, ctx: UserSettingsCaller, webId: string) {
+      const binding = await ctx.call<IdentityBinding | null>('identitybindings.getByCanonicalAccountId', {
         canonicalAccountId: webId
       });
 
@@ -6023,7 +7043,12 @@ module.exports = {
       return binding;
     },
 
-    async createAtprotoSession(pdsUrl, identifier, password) {
+    async createAtprotoSession(
+      this: UserSettingsApiServiceThis,
+      pdsUrl: string,
+      identifier: string | undefined,
+      password: string | undefined
+    ) {
       const endpoint = new URL('/xrpc/com.atproto.server.createSession', pdsUrl).toString();
       const response = await fetch(endpoint, {
         method: 'POST',
@@ -6038,7 +7063,7 @@ module.exports = {
         signal: AbortSignal.timeout(10000)
       });
 
-      const payload = await response.json().catch(() => ({}));
+      const payload = (await response.json().catch(() => ({}))) as XrpcPayload;
       if (!response.ok) {
         const code =
           response.status === 401 || response.status === 403
@@ -6061,7 +7086,7 @@ module.exports = {
       };
     },
 
-    async createManagedAtprotoSession(pdsUrl, canonicalAccountId) {
+    async createManagedAtprotoSession(this: UserSettingsApiServiceThis, pdsUrl: string, canonicalAccountId: string) {
       const internalToken = String(process.env.ACTIVITYPODS_TOKEN || '').trim();
       if (!internalToken) {
         throw new MoleculerError(
@@ -6083,7 +7108,7 @@ module.exports = {
         signal: AbortSignal.timeout(10000)
       });
 
-      const payload = await response.json().catch(() => ({}));
+      const payload = (await response.json().catch(() => ({}))) as XrpcPayload;
       if (!response.ok) {
         throw new MoleculerError(
           payload?.message || payload?.error || `Managed ATProto session mint failed (${response.status})`,
@@ -6100,7 +7125,7 @@ module.exports = {
       return { accessJwt };
     },
 
-    async fetchAtprotoPreferences(pdsUrl, accessJwt) {
+    async fetchAtprotoPreferences(this: UserSettingsApiServiceThis, pdsUrl: string, accessJwt: string) {
       const endpoint = new URL('/xrpc/app.bsky.actor.getPreferences', pdsUrl).toString();
       const response = await fetch(endpoint, {
         method: 'GET',
@@ -6111,7 +7136,7 @@ module.exports = {
         signal: AbortSignal.timeout(10000)
       });
 
-      const payload = await response.json().catch(() => ({}));
+      const payload = (await response.json().catch(() => ({}))) as XrpcPayload;
       if (!response.ok) {
         throw new MoleculerError(
           payload?.message || `ATProto preferences fetch failed (${response.status})`,
@@ -6123,10 +7148,10 @@ module.exports = {
       return Array.isArray(payload?.preferences) ? payload.preferences : [];
     },
 
-    extractAtprotoLabelerDids(preferences) {
+    extractAtprotoLabelerDids(this: UserSettingsApiServiceThis, preferences: unknown) {
       const dids = new Set();
 
-      const visit = value => {
+      const visit = (value: unknown) => {
         if (!value || typeof value !== 'object') return;
 
         if (Array.isArray(value)) {
@@ -6134,8 +7159,8 @@ module.exports = {
           return;
         }
 
-        if (Array.isArray(value.labelers)) {
-          for (const labeler of value.labelers) {
+        if (Array.isArray((value as AtprotoLabelersPref).labelers)) {
+          for (const labeler of (value as AtprotoLabelersPref).labelers!) {
             if (typeof labeler?.did === 'string' && labeler.did.trim().startsWith('did:')) {
               dids.add(labeler.did.trim().toLowerCase());
             }
@@ -6151,7 +7176,13 @@ module.exports = {
       return [...dids];
     },
 
-    async fetchAtprotoModerationState(ctx, webId, binding, { includeBlocks = true } = {}) {
+    async fetchAtprotoModerationState(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      webId: string,
+      binding: IdentityBinding,
+      { includeBlocks = true }: { includeBlocks?: boolean } = {}
+    ) {
       if (!this.isExternalAtprotoBinding(binding)) {
         // Hosted on this PDS: Settings mutes, repo blocks, preferences kept by the sidecar. No AppView.
         const state = await this.fetchHostedAtprotoModerationState(ctx, webId);
@@ -6191,7 +7222,17 @@ module.exports = {
       return { mutes, blocks, labelerDids };
     },
 
-    async fetchAtprotoPagedList({ pdsUrl, accessJwt, path, listField, limit, maxPages }) {
+    async fetchAtprotoPagedList(
+      this: UserSettingsApiServiceThis,
+      {
+        pdsUrl,
+        accessJwt,
+        path,
+        listField,
+        limit,
+        maxPages
+      }: { pdsUrl: string; accessJwt: string; path: string; listField: string; limit: number; maxPages: number }
+    ): Promise<AtprotoListItem[]> {
       let cursor = null;
       let page = 0;
       const items = [];
@@ -6210,7 +7251,7 @@ module.exports = {
           signal: AbortSignal.timeout(10000)
         });
 
-        const payload = await response.json().catch(() => ({}));
+        const payload = (await response.json().catch(() => ({}))) as XrpcPayload;
         if (!response.ok) {
           throw new MoleculerError(
             payload?.message || `ATProto list fetch failed (${response.status})`,
@@ -6230,7 +7271,7 @@ module.exports = {
       return items;
     },
 
-    extractAtprotoSubjectId(item) {
+    extractAtprotoSubjectId(this: UserSettingsApiServiceThis, item: AtprotoListItem | null | undefined) {
       if (!item || typeof item !== 'object') return null;
 
       const did = typeof item.did === 'string' ? item.did.trim() : '';
@@ -6248,7 +7289,13 @@ module.exports = {
       return null;
     },
 
-    async createSettingsResource(ctx, webId, container, data) {
+    async createSettingsResource(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      webId: string,
+      container: string,
+      data: JsonObject
+    ) {
       const now = new Date().toISOString();
       const resource = {
         '@context': CONTEXT,
@@ -6258,7 +7305,7 @@ module.exports = {
         ...data
       };
 
-      return ctx.call('ldp.container.post', {
+      return ctx.call<string>('ldp.container.post', {
         containerUri: this.dataContainer(webId),
         resource,
         contentType: JSON_LD,
@@ -6266,7 +7313,14 @@ module.exports = {
       });
     },
 
-    async syncAtprotoSubjectsIntoContainer(ctx, webId, container, subjectIds, replace) {
+    async syncAtprotoSubjectsIntoContainer(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      webId: string,
+      container: string,
+      subjectIds: unknown[],
+      replace: boolean
+    ) {
       const canonicalIds = [...new Set(subjectIds.map(value => String(value || '').trim()).filter(Boolean))];
       const remoteSet = new Set(canonicalIds.map(value => value.toLowerCase()));
       const existing = await this.listByContainer(ctx, webId, container, { skipAtprotoMirror: true });
@@ -6315,7 +7369,12 @@ module.exports = {
       };
     },
 
-    async syncAtprotoLabelersIntoTrustSources(ctx, webId, labelerDids) {
+    async syncAtprotoLabelersIntoTrustSources(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      webId: string,
+      labelerDids: unknown[] | null | undefined
+    ) {
       const remoteDids = [
         ...new Set(
           (labelerDids || [])
@@ -6379,7 +7438,7 @@ module.exports = {
       }
     },
 
-    requireWebIdParam(value) {
+    requireWebIdParam(this: UserSettingsApiServiceThis, value: unknown) {
       if (typeof value !== 'string' || value.trim().length === 0) {
         throw new MoleculerError('webId is required', 400, 'VALIDATION_ERROR');
       }
@@ -6397,7 +7456,7 @@ module.exports = {
       return webId;
     },
 
-    async buildMonthlyModerationSummary(ctx, webId) {
+    async buildMonthlyModerationSummary(this: UserSettingsApiServiceThis, ctx: UserSettingsCaller, webId: string) {
       const [filters, mutes, blocks, preferences] = await Promise.all([
         this.listByContainer(ctx, webId, 'filters'),
         this.listByContainer(ctx, webId, 'mutes'),
@@ -6413,7 +7472,7 @@ module.exports = {
       });
 
       const actionTotals = filters.reduce(
-        (totals, filter) => {
+        (totals: { hide: number; warn: number; filter: number }, filter) => {
           const action = String(filter?.action || 'hide');
           if (action === 'hide' || action === 'warn' || action === 'filter') {
             totals[action] += 1;
@@ -6447,7 +7506,7 @@ module.exports = {
       };
     },
 
-    currentSummaryPeriod() {
+    currentSummaryPeriod(this: UserSettingsApiServiceThis) {
       const now = new Date();
       const year = now.getUTCFullYear();
       const month = now.getUTCMonth();
@@ -6456,14 +7515,19 @@ module.exports = {
       return { start, end };
     },
 
-    async isMonthlySummaryEnabled(ctx, webId) {
+    async isMonthlySummaryEnabled(this: UserSettingsApiServiceThis, ctx: UserSettingsCaller, webId: string) {
       const preferences = await this.listByContainer(ctx, webId, 'preferences');
       const preference = preferences.find(item => item?.category === 'moderation-monthly-summary');
       if (!preference) return true;
       return Boolean(preference.value);
     },
 
-    async dispatchMonthlyModerationSummaryInternal(ctx, webId, { force, reason }) {
+    async dispatchMonthlyModerationSummaryInternal(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      webId: string,
+      { force, reason }: { force: boolean; reason: string }
+    ) {
       const enabled = await this.isMonthlySummaryEnabled(ctx, webId);
       if (!enabled && !force) {
         return {
@@ -6512,20 +7576,26 @@ module.exports = {
         this.logger.warn('[ModerationSummary] Failed to deliver monthly moderation summary', {
           webId,
           reason,
-          error: error?.message
+          error: (error as ErrorFields | null)?.message
         });
 
         return {
           delivered: false,
           skipped: false,
           reason,
-          error: error?.message || 'delivery_failed',
+          error: (error as ErrorFields | null)?.message || 'delivery_failed',
           summary
         };
       }
     },
 
-    async listByContainer(ctx, webId, container, options = {}) {
+    async listByContainer(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      webId: string,
+      container: string,
+      options: { skipAtprotoMirror?: boolean; seedProviderDefaults?: boolean } = {}
+    ): Promise<SettingsEntry[]> {
       if (options.skipAtprotoMirror !== true) {
         await this.maybeSyncAtprotoModerationMirror(ctx, webId, container);
       }
@@ -6543,7 +7613,7 @@ module.exports = {
       const dataset = getDatasetFromUri(webId);
       const dataBase = this.dataContainer(webId);
 
-      const rows = await ctx.call('triplestore.query', {
+      const rows = await ctx.call<{ resource?: { value?: string } }[]>('triplestore.query', {
         query: sanitizeSparqlQuery`
           SELECT DISTINCT ?resource
           WHERE {
@@ -6561,7 +7631,7 @@ module.exports = {
       const resources = await Promise.all(
         uris.map(async resourceUri => {
           try {
-            return await ctx.call('ldp.resource.get', {
+            return await ctx.call<SettingsEntry>('ldp.resource.get', {
               resourceUri,
               webId,
               accept: JSON_LD,
@@ -6573,10 +7643,15 @@ module.exports = {
         })
       );
 
-      return resources.filter(Boolean);
+      return resources.filter(Boolean) as SettingsEntry[];
     },
 
-    async maybeSyncAtprotoModerationMirror(ctx, webId, container) {
+    async maybeSyncAtprotoModerationMirror(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      webId: string,
+      container: string
+    ) {
       if (!['mutes', 'blocks', 'trust-sources'].includes(container)) return;
       if (this._atprotoMirrorInFlightByWebId.has(webId)) return;
 
@@ -6599,7 +7674,7 @@ module.exports = {
             this.logger.warn('[ATProtoSync] Could not sync block lists with the repo: %s', error.message);
           });
           const preferences = await ctx
-            .call('atproto.block-enforcement.getPreferences', { ownerUri: webId })
+            .call<AtprotoPreferences | null>('atproto.block-enforcement.getPreferences', { ownerUri: webId })
             .catch(error => {
               this.logger.warn('[ATProtoSync] Could not read the ATProto preferences: %s', error.message);
               return null;
@@ -6624,7 +7699,7 @@ module.exports = {
       }
     },
 
-    async ensure(ctx, webId, c) {
+    async ensure(this: UserSettingsApiServiceThis, ctx: UserSettingsCaller, webId: string, c: string) {
       const root = `${this.base(webId)}settings/`;
       await this.ensureOne(ctx, root, webId, 'Settings');
 
@@ -6634,23 +7709,29 @@ module.exports = {
       return sub;
     },
 
-    async ensureOne(ctx, uri, webId, title) {
+    async ensureOne(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      uri: string,
+      webId: string,
+      title: string
+    ) {
       try {
         await ctx.call('ldp.container.create', { containerUri: uri, title, webId });
       } catch (error) {
-        if (error?.code !== 400 && error?.code !== 409) {
+        if ((error as ErrorFields | null)?.code !== 400 && (error as ErrorFields | null)?.code !== 409) {
           throw error;
         }
       }
     },
 
-    requireProvider(webId) {
+    requireProvider(this: UserSettingsApiServiceThis, webId: string) {
       if (!this.isProviderActor(webId)) {
         throw new MoleculerError('Provider access is required', 403, 'PROVIDER_ACCESS_REQUIRED');
       }
     },
 
-    enqueueProviderDataWrite(key, writer) {
+    enqueueProviderDataWrite(this: UserSettingsApiServiceThis, key: string, writer: () => Promise<void>) {
       const previous = this._providerDataWriteChains.get(key) || Promise.resolve();
       const next = previous.catch(() => undefined).then(writer);
       const tracked = next.finally(() => {
@@ -6662,7 +7743,7 @@ module.exports = {
       return tracked;
     },
 
-    async loadProviderData(key) {
+    async loadProviderData<T>(this: UserSettingsApiServiceThis, key: string): Promise<T[]> {
       const filePath = path.join(this.settings.providerDataDir, `${key}.json`);
       try {
         const content = await fs.promises.readFile(filePath, 'utf8');
@@ -6673,14 +7754,14 @@ module.exports = {
         this.logger.warn('[ProviderData] Ignoring non-array payload in %s', filePath);
         return [];
       } catch (err) {
-        if (err?.code !== 'ENOENT') {
-          this.logger.warn('[ProviderData] Failed to load %s: %s', filePath, err.message);
+        if ((err as ErrorFields | null)?.code !== 'ENOENT') {
+          this.logger.warn('[ProviderData] Failed to load %s: %s', filePath, (err as Error).message);
         }
         return [];
       }
     },
 
-    async saveProviderData(key, data) {
+    async saveProviderData(this: UserSettingsApiServiceThis, key: string, data: unknown) {
       const dir = this.settings.providerDataDir;
       const filePath = path.join(dir, `${key}.json`);
       const serialized = JSON.stringify(data, null, 2);
@@ -6699,7 +7780,7 @@ module.exports = {
       });
     },
 
-    recordAuditEvent(actor, action, detail = {}) {
+    recordAuditEvent(this: UserSettingsApiServiceThis, actor: string, action: string, detail: JsonObject = {}) {
       const max = this.settings.auditLogMaxEntries;
       const entry = {
         id: ulid(),
@@ -6717,7 +7798,7 @@ module.exports = {
       });
     },
 
-    async mrfProxyRaw({ method, path: reqPath, permission }) {
+    async mrfProxyRaw(this: UserSettingsApiServiceThis, { method, path: reqPath, permission }: MrfRequest) {
       if (!this.settings.mrfAdminToken) return null;
 
       const url = `${this.settings.mrfAdminBaseUrl}${reqPath}`;
@@ -6736,15 +7817,15 @@ module.exports = {
       return text ? this.tryParseJson(text) : null;
     },
 
-    encryptAtprotoSecret(secret) {
+    encryptAtprotoSecret(this: UserSettingsApiServiceThis, secret: string) {
       return encryptWithKey(this._atprotoSyncKeys.current, secret);
     },
 
-    decryptAtprotoSecret(encoded) {
+    decryptAtprotoSecret(this: UserSettingsApiServiceThis, encoded: unknown) {
       return decryptWithKey(this._atprotoSyncKeys.current, encoded);
     },
 
-    publicAtprotoSyncConfig(config) {
+    publicAtprotoSyncConfig(this: UserSettingsApiServiceThis, config: AtprotoSyncConfig | null | undefined) {
       return {
         enabled: Boolean(config?.enabled),
         replace: Boolean(config?.replace),
@@ -6763,7 +7844,7 @@ module.exports = {
       };
     },
 
-    async getAtprotoSyncConfigValue(ctx, webId) {
+    async getAtprotoSyncConfigValue(this: UserSettingsApiServiceThis, ctx: UserSettingsCaller, webId: string) {
       const preferences = await this.listByContainer(ctx, webId, 'preferences');
       const pref = preferences.find(item => item?.category === ATPROTO_SYNC_PREF_CATEGORY);
       const raw = pref && typeof pref?.value === 'object' && pref.value ? pref.value : {};
@@ -6787,7 +7868,12 @@ module.exports = {
       };
     },
 
-    async upsertAtprotoSyncConfig(ctx, webId, config) {
+    async upsertAtprotoSyncConfig(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      webId: string,
+      config: AtprotoSyncConfig
+    ) {
       const existing = await this.getAtprotoSyncConfigValue(ctx, webId);
       const value = {
         enabled: Boolean(config.enabled),
@@ -6829,7 +7915,13 @@ module.exports = {
       });
     },
 
-    async resolveAtprotoSyncCredentials(ctx, webId, input, binding) {
+    async resolveAtprotoSyncCredentials(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      webId: string,
+      input: AtprotoSyncInput,
+      binding: IdentityBinding
+    ): Promise<AtprotoSyncCredentials> {
       const isExternal = binding?.atprotoManaged === false || binding?.atprotoSource === 'external';
       const explicitIdentifier = typeof input?.identifier === 'string' ? input.identifier.trim() : '';
       const explicitPassword = typeof input?.password === 'string' ? input.password.trim() : '';
@@ -6871,7 +7963,12 @@ module.exports = {
       };
     },
 
-    async buildAtprotoModerationForwardingPlan(ctx, caseRecord, { canonicalIntentId } = {}) {
+    async buildAtprotoModerationForwardingPlan(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      caseRecord: ModerationCase,
+      { canonicalIntentId }: { canonicalIntentId?: string } = {}
+    ) {
       if (!caseRecord || caseRecord.source !== 'local-user-report') {
         return { status: 'skipped', reason: 'case_not_local_user_report' };
       }
@@ -6896,7 +7993,7 @@ module.exports = {
         this.logger.warn('[ModerationReport] ATProto reporter binding unavailable', {
           caseId: caseRecord.id,
           reporterWebId,
-          error: error?.message
+          error: (error as ErrorFields | null)?.message
         });
         return { status: 'skipped', reason: 'reporter_atproto_identity_missing' };
       }
@@ -6908,7 +8005,7 @@ module.exports = {
         this.logger.warn('[ModerationReport] ATProto reporter credentials unavailable', {
           caseId: caseRecord.id,
           reporterWebId,
-          error: error?.message
+          error: (error as ErrorFields | null)?.message
         });
         return { status: 'skipped', reason: 'reporter_credentials_unavailable' };
       }
@@ -6924,7 +8021,7 @@ module.exports = {
         this.logger.warn('[ModerationReport] Failed to create ATProto reporting session', {
           caseId: caseRecord.id,
           reporterWebId,
-          error: error?.message
+          error: (error as ErrorFields | null)?.message
         });
         return { status: 'skipped', reason: 'reporter_session_unavailable' };
       }
@@ -6936,7 +8033,7 @@ module.exports = {
         this.logger.warn('[ModerationReport] Failed to resolve ATProto moderation service', {
           caseId: caseRecord.id,
           reporterWebId,
-          error: error?.message
+          error: (error as ErrorFields | null)?.message
         });
         return { status: 'skipped', reason: 'moderation_service_resolution_failed' };
       }
@@ -6951,11 +8048,12 @@ module.exports = {
       } catch (error) {
         this.logger.warn('[ModerationReport] Failed to normalize ATProto moderation subject', {
           caseId: caseRecord.id,
-          error: error?.message
+          error: (error as ErrorFields | null)?.message
         });
         return {
           status: 'skipped',
-          reason: error?.code === 'VALIDATION_ERROR' ? 'invalid_subject' : 'subject_resolution_failed'
+          reason:
+            (error as ErrorFields | null)?.code === 'VALIDATION_ERROR' ? 'invalid_subject' : 'subject_resolution_failed'
         };
       }
 
@@ -6981,7 +8079,14 @@ module.exports = {
       };
     },
 
-    async createModerationReportingAtprotoSession({ reporterWebId, binding, credentials }) {
+    async createModerationReportingAtprotoSession(
+      this: UserSettingsApiServiceThis,
+      {
+        reporterWebId,
+        binding,
+        credentials
+      }: { reporterWebId: string; binding: IdentityBinding; credentials: AtprotoSyncCredentials }
+    ) {
       const execute = async () => {
         return credentials.mode === 'managed-internal'
           ? await this.createManagedAtprotoSession(credentials.pdsUrl, binding.canonicalAccountId || reporterWebId)
@@ -6993,18 +8098,21 @@ module.exports = {
         baseDelayMs: 150,
         maxDelayMs: 1500,
         retryIf: error => {
-          const statusCode = [error?.statusCode, error?.status]
+          const statusCode = [(error as ErrorFields | null)?.statusCode, (error as ErrorFields | null)?.status]
             .map(value => Number(value))
             .find(value => Number.isInteger(value) && value >= 100 && value <= 599);
-          if (error?.code === 'ATPROTO_EXTERNAL_AUTH_FAILED' || error?.code === 'ATPROTO_MANAGED_SESSION_FAILED') {
-            return statusCode === 429 || statusCode >= 500;
+          if (
+            (error as ErrorFields | null)?.code === 'ATPROTO_EXTERNAL_AUTH_FAILED' ||
+            (error as ErrorFields | null)?.code === 'ATPROTO_MANAGED_SESSION_FAILED'
+          ) {
+            return statusCode === 429 || statusCode! >= 500;
           }
-          return error?.retryable !== false;
+          return (error as ErrorFields | null)?.retryable !== false;
         }
       });
     },
 
-    async resolveAtprotoModerationServiceDid(ctx, webId) {
+    async resolveAtprotoModerationServiceDid(this: UserSettingsApiServiceThis, ctx: UserSettingsCaller, webId: string) {
       const candidates = await this.collectEnabledAtprotoModerationServices(ctx, webId);
       if (candidates.length === 0) {
         return this.settings.blueskyDefaultLabelerDid || null;
@@ -7022,7 +8130,11 @@ module.exports = {
       return top[0]?.did || null;
     },
 
-    async collectEnabledAtprotoModerationServices(ctx, webId) {
+    async collectEnabledAtprotoModerationServices(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      webId: string
+    ) {
       const trustSources = await this.listByContainer(ctx, webId, 'trust-sources', { seedProviderDefaults: false });
       return trustSources
         .filter(
@@ -7039,7 +8151,7 @@ module.exports = {
         });
     },
 
-    async buildAtprotoModerationSubject(caseRecord) {
+    async buildAtprotoModerationSubject(this: UserSettingsApiServiceThis, caseRecord: ModerationCase) {
       if (caseRecord.subject.kind === 'account') {
         const actor = caseRecord.subject.actor || {};
         let did = this.normalizeOptionalTrimmedString(actor.did, 512);
@@ -7064,7 +8176,7 @@ module.exports = {
         (String(caseRecord.subject.object?.canonicalObjectId || '')
           .trim()
           .startsWith('at://')
-          ? String(caseRecord.subject.object.canonicalObjectId).trim()
+          ? String(caseRecord.subject.object!.canonicalObjectId).trim()
           : null);
       const cid = this.normalizeOptionalTrimmedString(caseRecord.subject.object?.cid, 512);
 
@@ -7091,7 +8203,7 @@ module.exports = {
       };
     },
 
-    parseAtUri(value) {
+    parseAtUri(this: UserSettingsApiServiceThis, value: unknown) {
       const candidate = String(value || '').trim();
       const match = /^at:\/\/([^/]+)\/([^/]+)\/([^/?#]+)$/.exec(candidate);
       if (!match) {
@@ -7106,7 +8218,7 @@ module.exports = {
       };
     },
 
-    mapCanonicalReasonTypeToAtproto(reasonType) {
+    mapCanonicalReasonTypeToAtproto(this: UserSettingsApiServiceThis, reasonType: unknown) {
       switch (String(reasonType || '').trim()) {
         case 'spam':
           return 'com.atproto.moderation.defs#reasonSpam';
@@ -7124,7 +8236,10 @@ module.exports = {
       }
     },
 
-    buildAtprotoModerationToolMetadata(clientContext) {
+    buildAtprotoModerationToolMetadata(
+      this: UserSettingsApiServiceThis,
+      clientContext: ModerationCase['clientContext']
+    ) {
       const app = this.normalizeOptionalTrimmedString(clientContext?.app, 64);
       const surface = this.normalizeOptionalTrimmedString(clientContext?.surface, 64);
       const toolName = app ? `activitypods/${app.toLowerCase()}` : 'activitypods/moderation';
@@ -7141,7 +8256,12 @@ module.exports = {
       };
     },
 
-    async performConfiguredAtprotoSync(ctx, webId, { reason, force }) {
+    async performConfiguredAtprotoSync(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      webId: string,
+      { reason, force }: { reason: unknown; force: boolean }
+    ) {
       const config = await this.getAtprotoSyncConfigValue(ctx, webId);
       const binding = await this.getAtprotoBindingForWebId(ctx, webId);
       const isExternal = binding?.atprotoManaged === false || binding?.atprotoSource === 'external';
@@ -7174,7 +8294,7 @@ module.exports = {
       }
 
       try {
-        const syncInput = {
+        const syncInput: AtprotoSyncInput = {
           pdsUrl: config.pdsUrl || undefined,
           replace: config.replace,
           limit: 100,
@@ -7218,28 +8338,31 @@ module.exports = {
       } catch (error) {
         await this.upsertAtprotoSyncConfig(ctx, webId, {
           ...config,
-          lastSyncError: String(error?.message || 'sync_failed').slice(0, 500),
+          lastSyncError: String((error as ErrorFields | null)?.message || 'sync_failed').slice(0, 500),
           updatedAt: new Date().toISOString()
         });
 
         return {
           skipped: false,
           reason,
-          error: String(error?.message || 'sync_failed')
+          error: String((error as ErrorFields | null)?.message || 'sync_failed')
         };
       }
     },
 
-    async runAtprotoAutoSyncSweep() {
+    async runAtprotoAutoSyncSweep(this: UserSettingsApiServiceThis) {
       if (this._atprotoAutoSyncInFlight) return;
       this._atprotoAutoSyncInFlight = true;
 
       try {
-        const accounts = await this.broker.call('auth.account.find').catch(() => []);
+        const accounts = await this.broker.call<PodAccount[]>('auth.account.find').catch(() => []);
         for (const account of accounts) {
           const webId = account?.webId || account?.['@id'];
           if (!webId) continue;
-          const fakeCtx = { meta: { webId }, call: (...args) => this.broker.call(...args) };
+          const fakeCtx = {
+            meta: { webId },
+            call: <T,>(...args: Parameters<CallAction>) => this.broker.call<T>(...args)
+          };
           await this.performConfiguredAtprotoSync(fakeCtx, webId, { reason: 'scheduled', force: false }).catch(
             () => null
           );
@@ -7249,7 +8372,7 @@ module.exports = {
       }
     },
 
-    async ensureDefaultBlueskyTrustSource(ctx, webId) {
+    async ensureDefaultBlueskyTrustSource(this: UserSettingsApiServiceThis, ctx: UserSettingsCaller, webId: string) {
       const existing = await this.listByContainer(ctx, webId, 'trust-sources', { seedProviderDefaults: false });
       const alreadyPresent = existing.some(item => {
         const sourceType = String(item?.sourceType || '').toLowerCase();
@@ -7288,7 +8411,7 @@ module.exports = {
       });
     },
 
-    decodeHtmlEntities(value) {
+    decodeHtmlEntities(this: UserSettingsApiServiceThis, value: unknown) {
       return String(value || '')
         .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
         .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(parseInt(dec, 10)))
@@ -7300,7 +8423,7 @@ module.exports = {
         .replace(/&nbsp;/g, ' ');
     },
 
-    normalizeHtmlSnippet(value) {
+    normalizeHtmlSnippet(this: UserSettingsApiServiceThis, value: unknown) {
       return this.decodeHtmlEntities(
         String(value || '')
           .replace(/<!--(?:.|\n|\r)*?-->/g, '')
@@ -7312,8 +8435,8 @@ module.exports = {
         .trim();
     },
 
-    catalogKeysForAtprotoLabeler(entry) {
-      const keys = new Set();
+    catalogKeysForAtprotoLabeler(this: UserSettingsApiServiceThis, entry: LabelerCatalogEntry) {
+      const keys = new Set<string>();
       for (const candidate of [entry?.source, entry?.did, entry?.handle]) {
         if (typeof candidate !== 'string') continue;
         const normalized = candidate.trim().toLowerCase();
@@ -7322,7 +8445,7 @@ module.exports = {
       return [...keys];
     },
 
-    parsePublicAtprotoLabelerDirectory(html) {
+    parsePublicAtprotoLabelerDirectory(this: UserSettingsApiServiceThis, html: string) {
       const defaultScopes = ['label:content', 'label:actor', 'filter:content', 'filter:actor'];
       const pattern =
         /<div class="text-sm font-bold[^>]*">([\s\S]*?)<\/div><div class="bg-mauve-4[\s\S]*?<div class="text-xs text-gray-500">@(?:<!-- -->)?([\s\S]*?)<\/div>[\s\S]*?<a href="https:\/\/bsky\.app\/profile\/(did:[^"]+)" aria-label="View labeler"[\s\S]*?<\/a><\/div><\/div><p class="whitespace-pre-line break-words text-sm text-gray-500">([\s\S]*?)<\/p>/gi;
@@ -7369,7 +8492,7 @@ module.exports = {
       return entries;
     },
 
-    async fetchPublicAtprotoLabelerDirectory() {
+    async fetchPublicAtprotoLabelerDirectory(this: UserSettingsApiServiceThis) {
       const now = Date.now();
       if (this._atprotoLabelerDirectoryCache.expiresAt > now) {
         return this._atprotoLabelerDirectoryCache.entries;
@@ -7397,12 +8520,16 @@ module.exports = {
 
         return entries;
       } catch (error) {
-        this.logger.warn(`[ATProto labelers] Failed to fetch public labeler directory: ${error.message}`);
+        this.logger.warn(`[ATProto labelers] Failed to fetch public labeler directory: ${(error as Error).message}`);
         return this._atprotoLabelerDirectoryCache.entries || [];
       }
     },
 
-    mergeAtprotoLabelerCatalogEntry(existing, incoming) {
+    mergeAtprotoLabelerCatalogEntry(
+      this: UserSettingsApiServiceThis,
+      existing: LabelerCatalogEntry,
+      incoming: LabelerCatalogEntry
+    ) {
       return {
         ...incoming,
         ...existing,
@@ -7425,13 +8552,13 @@ module.exports = {
       };
     },
 
-    async buildAtprotoLabelerCatalog(ctx, webId) {
+    async buildAtprotoLabelerCatalog(this: UserSettingsApiServiceThis, ctx: UserSettingsCaller, webId: string) {
       const trustSources = await this.listByContainer(ctx, webId, 'trust-sources', { seedProviderDefaults: false });
       const defaultScopes = ['label:content', 'label:actor', 'filter:content', 'filter:actor'];
 
       const entries = trustSources
         .filter(item => String(item?.sourceType || '').toLowerCase() === 'atproto-labeler')
-        .map(item => {
+        .map((item): LabelerCatalogEntry => {
           const isDefault = this.isDefaultBlueskyTrustSource(item);
           const source = String(item?.source || '').trim();
 
@@ -7454,8 +8581,8 @@ module.exports = {
           };
         });
 
-      const byKey = new Map();
-      const indexEntry = entry => {
+      const byKey = new Map<string, LabelerCatalogEntry>();
+      const indexEntry = (entry: LabelerCatalogEntry) => {
         for (const key of this.catalogKeysForAtprotoLabeler(entry)) {
           byKey.set(key, entry);
         }
@@ -7516,7 +8643,10 @@ module.exports = {
       });
     },
 
-    isDefaultBlueskyTrustSource(resource) {
+    isDefaultBlueskyTrustSource(
+      this: UserSettingsApiServiceThis,
+      resource: SettingsEntry | LabelerCatalogEntry | null | undefined
+    ) {
       if (!resource || typeof resource !== 'object') return false;
       const sourceType = String(resource?.sourceType || '').toLowerCase();
       if (sourceType !== 'atproto-labeler') return false;
@@ -7528,3 +8658,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default UserSettingsApiService;

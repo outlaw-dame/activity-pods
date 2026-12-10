@@ -482,7 +482,7 @@ describe('validateForContainer', () => {
 // Service-level validation wiring (using Moleculer ServiceBroker)
 // ---------------------------------------------------------------------------
 const { ServiceBroker } = require('moleculer');
-const UserSettingsApiService = require('../services/dashboard/user-settings-api.service');
+const { UserSettingsApiService } = require('../services/dashboard/user-settings-api.service.mts');
 
 describe('user-settings-api.create validation wiring', () => {
   let broker;

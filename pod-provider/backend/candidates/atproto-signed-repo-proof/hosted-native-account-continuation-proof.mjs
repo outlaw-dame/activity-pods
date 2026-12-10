@@ -760,20 +760,20 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
     grantedBy:binding(pendingInput.webId),grantee:binding(grant.appClientId),
     need:binding(approval.manifest.groups[0].uri),right:binding(apods+right.slice(6))
   }));
-  let badNative=false,reads=0;
+  let badNative=false,badSecondRead=false,reads=0;
   const nativeAttestor=await openHostedSaiAttestor({async readNativeSai(request){
     reads++;
     assert.equal(request.ownerWebId,pendingInput.webId);assert.equal(request.dataset,grant.username);
     assert.equal(request.reservationId,settlement.reservationId);assert.equal(request.operationId,issuedOperation);
     assert.match(request.query,/LIMIT 65/);
-    const rows=nativeRows();return badNative?rows.slice(1):rows;
+    const rows=nativeRows();return badNative||(badSecondRead&&reads%2===0)?rows.slice(1):rows;
   }});
   genesisConnections.push(nativeAttestor);
   const evidenceInput={ownerWebId:pendingInput.webId,dataset:grant.username,reservationId:settlement.reservationId,
     operationId:issuedOperation,approval,acceptedAccessNeeds:[],acceptedSpecialRights:mandatoryRights};
   const forged=require('../hosted-sai-manifest').normalizeHostedManifest({...approval.manifest,
     groups:approval.manifest.groups.map(g=>({...g,uri:g.uri+'/forged'}))});
-  const rawAttest='SELECT paper_account_reservation_proof.hosted_attest_native_sai($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) AS ok';
+  const rawAttest='SELECT paper_account_reservation_proof.hosted_prepare_native_sai($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) AS ok';
   const rawArgs=[provider,app,grant.appClientId,settlement.reservationId,issuedOperation,pendingInput.webId,registration,grantUri,
     JSON.stringify(approval.manifest),crypto.randomBytes(32)];
   assert.equal((await consentAttestor.query(rawAttest,[...rawArgs.slice(0,8),JSON.stringify(forged.manifest),rawArgs[9]])).rows[0].ok,false);
@@ -782,12 +782,21 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   await withdrawIssuer();try{await assert.rejects(nativeAttestor.attest(evidenceInput));}finally{await issuerScope();}
   badNative=true;try{await assert.rejects(nativeAttestor.attest(evidenceInput));}finally{badNative=false;}
   assert.equal((await root.query('SELECT state FROM paper_atproto_authority.consents WHERE owner_webid=$1',[pendingInput.webId])).rows[0].state,'pending');
+  // A valid first read followed by incomplete evidence must NOT activate.
+  // Set the parity explicitly; the failed second read occurs after SQL preflight.
+  reads=0;badSecondRead=true;
+  try{await assert.rejects(nativeAttestor.attest(evidenceInput));assert.equal(reads,2);}
+  finally{badSecondRead=false;}
+  assert.equal((await root.query('SELECT state FROM paper_atproto_authority.consents WHERE owner_webid=$1',[pendingInput.webId])).rows[0].state,'pending');
+  assert.equal((await genesis.projector.query(claimSql,claimArgs)).rowCount,0,'failed second read cannot enable genesis');
   const beforeReads=reads;
   const attested=await nativeAttestor.attest(evidenceInput);
   assert.equal(attested.status,'evidence_only');assert.equal(attested.productionReady,false);
   assert.equal(attested.registrationUri,registration);assert.equal(attested.grantUri,grantUri);
   assert.equal(reads-beforeReads,2);
   console.log('HOSTED_EXACT_SAI_ATTESTATION realPg18=true pinnedTls=true scopedRole=true legacyAttestationDenied=true exactManifestBytes=true wrongOwnerDenied=true scopeWithdrawalDenied=true doubleReadback=true nativeReadbackFixture=true productionReleased=false');
+  await withdrawAttestor();try{assert.equal((await genesis.projector.query(claimSql,claimArgs)).rowCount,0);}finally{await attestorScope();}
+  await withdrawIssuer();try{assert.equal((await genesis.projector.query(claimSql,claimArgs)).rowCount,0);}finally{await issuerScope();}
   const source=(await genesis.projector.query(readSql,argsGenesis)).rows[0];
   assert.equal(source.webid,pendingInput.webId);assert.equal(source.head_cid,signed.commitCid);
   const car=await carFromBlocks({commitCid:source.head_cid,rootCid:source.root_cid,commitBytes:source.commit_block,rootBytes:source.root_block});

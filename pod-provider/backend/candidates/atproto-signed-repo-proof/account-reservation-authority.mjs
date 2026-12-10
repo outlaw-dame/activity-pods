@@ -344,10 +344,10 @@ const NATIVE_LOGINS=Object.freeze({
 });
 const NATIVE_SQL=Object.freeze({
   'sai-attestor':Object.freeze({
-    'hosted_attest_native_sai(text,text,text,uuid,uuid,text,text,text,text,bytea)':
-      'SELECT paper_account_reservation_proof.hosted_attest_native_sai($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) AS ok',
-    'hosted_confirm_native_sai(text,text,text,uuid,uuid,text,text,text,text,bytea)':
-      'SELECT paper_account_reservation_proof.hosted_confirm_native_sai($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) AS ok'
+    'hosted_prepare_native_sai(text,text,text,uuid,uuid,text,text,text,text,bytea)':
+      'SELECT paper_account_reservation_proof.hosted_prepare_native_sai($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) AS ok',
+    'hosted_commit_native_sai(text,text,text,uuid,uuid,text,text,text,text,bytea)':
+      'SELECT paper_account_reservation_proof.hosted_commit_native_sai($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) AS ok'
   }),
   'consent-issuer':Object.freeze({
     'hosted_begin_session_owner_consent(text,text,text,text,bytea)':

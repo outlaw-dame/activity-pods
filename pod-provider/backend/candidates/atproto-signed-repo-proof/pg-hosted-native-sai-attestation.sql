@@ -70,7 +70,7 @@ BEGIN
 END $fn$;
 REVOKE ALL ON FUNCTION paper_account_reservation_proof.hosted_exact_sai_scope(text,text,text,uuid,uuid,text,text,text,text) FROM PUBLIC;
 
-CREATE FUNCTION paper_account_reservation_proof.hosted_attest_native_sai(
+CREATE FUNCTION paper_account_reservation_proof.hosted_prepare_native_sai(
   p_provider text,p_app text,p_app_uri text,p_reservation uuid,p_operation uuid,
   p_owner text,p_registration text,p_grant text,p_manifest text,p_native_sha256 bytea
 ) RETURNS boolean LANGUAGE plpgsql VOLATILE STRICT SECURITY DEFINER
@@ -79,21 +79,37 @@ BEGIN
   IF octet_length(p_native_sha256)<>32 OR p_native_sha256=decode(repeat('00',32),'hex') OR NOT
     paper_account_reservation_proof.hosted_exact_sai_scope(p_provider,p_app,p_app_uri,p_reservation,p_operation,p_owner,p_registration,p_manifest,'attest')
   THEN RETURN false; END IF;
-  RETURN paper_atproto_authority.attest_bound_owner_consent(p_reservation,p_operation,p_registration,p_grant,p_native_sha256);
+  -- Preflight only: a failed/changed second native read must never leave
+  -- active consent. Keep the original pending grant and journal untouched.
+  IF length(p_grant) NOT BETWEEN 8 AND 2048 OR left(p_grant,length(p_owner)+1)<>p_owner||'/' THEN RETURN false; END IF;
+  RETURN EXISTS (
+    SELECT 1 FROM paper_atproto_authority.bound_signup_owner_scope(p_reservation,p_operation,'attest') b
+    JOIN paper_atproto_authority.consents c ON c.owner_webid=b.owner_webid AND c.app_uri=b.app_uri
+    WHERE c.activation_operation=p_operation AND c.activation_request_sha256=b.request_sha256
+      AND c.revision=1 AND (c.state='pending' OR (c.state='active' AND c.grant_uri=p_grant
+        AND c.grant_proof_sha256=p_native_sha256 AND c.activation_native_readback_at IS NOT NULL))
+    FOR SHARE OF c
+  );
 END $fn$;
-CREATE FUNCTION paper_account_reservation_proof.hosted_confirm_native_sai(
+CREATE FUNCTION paper_account_reservation_proof.hosted_commit_native_sai(
   p_provider text,p_app text,p_app_uri text,p_reservation uuid,p_operation uuid,
   p_owner text,p_registration text,p_grant text,p_manifest text,p_native_sha256 bytea
 ) RETURNS boolean LANGUAGE plpgsql VOLATILE STRICT SECURITY DEFINER
 SET search_path=pg_catalog,pg_temp SET lock_timeout='2s' AS $fn$
 BEGIN
   IF octet_length(p_native_sha256)<>32 OR p_native_sha256=decode(repeat('00',32),'hex') OR NOT
-    paper_account_reservation_proof.hosted_exact_sai_scope(p_provider,p_app,p_app_uri,p_reservation,p_operation,p_owner,p_registration,p_manifest,'confirm')
+    paper_account_reservation_proof.hosted_exact_sai_scope(p_provider,p_app,p_app_uri,p_reservation,p_operation,p_owner,p_registration,p_manifest,'attest')
   THEN RETURN false; END IF;
-  RETURN paper_atproto_authority.confirm_bound_owner_consent(p_reservation,p_operation,p_registration,p_grant,p_native_sha256);
+  -- Only the final CAS may activate. Confirmation runs in the same
+  -- transaction; raising on a failed confirm rolls back activation.
+  IF NOT paper_atproto_authority.attest_bound_owner_consent(p_reservation,p_operation,p_registration,p_grant,p_native_sha256)
+  THEN RETURN false; END IF;
+  IF NOT paper_atproto_authority.confirm_bound_owner_consent(p_reservation,p_operation,p_registration,p_grant,p_native_sha256)
+  THEN RAISE EXCEPTION 'Hosted consent confirmation failed' USING ERRCODE='40001'; END IF;
+  RETURN true;
 END $fn$;
-REVOKE ALL ON FUNCTION paper_account_reservation_proof.hosted_attest_native_sai(text,text,text,uuid,uuid,text,text,text,text,bytea),
-  paper_account_reservation_proof.hosted_confirm_native_sai(text,text,text,uuid,uuid,text,text,text,text,bytea) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION paper_account_reservation_proof.hosted_attest_native_sai(text,text,text,uuid,uuid,text,text,text,text,bytea),
-  paper_account_reservation_proof.hosted_confirm_native_sai(text,text,text,uuid,uuid,text,text,text,text,bytea) TO paper_atproto_consent_attestor;
+REVOKE ALL ON FUNCTION paper_account_reservation_proof.hosted_prepare_native_sai(text,text,text,uuid,uuid,text,text,text,text,bytea),
+  paper_account_reservation_proof.hosted_commit_native_sai(text,text,text,uuid,uuid,text,text,text,text,bytea) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION paper_account_reservation_proof.hosted_prepare_native_sai(text,text,text,uuid,uuid,text,text,text,text,bytea),
+  paper_account_reservation_proof.hosted_commit_native_sai(text,text,text,uuid,uuid,text,text,text,text,bytea) TO paper_atproto_consent_attestor;
 COMMIT;

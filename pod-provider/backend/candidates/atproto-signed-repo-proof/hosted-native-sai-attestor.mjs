@@ -10,8 +10,8 @@ import manifest from '../hosted-sai-manifest.js';
 import coordinator from '../../services/utils/atproto-account-coordinator-client.js';
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
 const USER=/^claimtest-[a-z0-9]{8,24}$/u;
-const ATTEST='SELECT paper_account_reservation_proof.hosted_attest_native_sai($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) AS ok';
-const CONFIRM='SELECT paper_account_reservation_proof.hosted_confirm_native_sai($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) AS ok';
+const PREPARE='SELECT paper_account_reservation_proof.hosted_prepare_native_sai($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) AS ok';
+const COMMIT='SELECT paper_account_reservation_proof.hosted_commit_native_sai($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) AS ok';
 function deny(){throw Object.assign(Error('Hosted native SAI evidence requires reconciliation'),{code:'HOSTED_SAI_ATTESTATION_REFUSED',retryable:false});}
 export function loadHostedSaiAttestorConfig(){
   return loadHostedProviderRoleConfig({filenameKey:'PAPER_SAI_ATTESTOR_CONFIG_FILE',
@@ -51,12 +51,14 @@ export async function openHostedSaiAttestor({readNativeSai}={}){
           const before=await inspect();
           const args=Object.freeze([provider+'/provider',appScope,app,reservationId,operationId,ownerWebId,
             before.registration,before.grant,JSON.stringify(snapshot.manifest),Buffer.from(before.digest)]);
-          const first=await connection.query(ATTEST,args);
+          // SQL preflight is non-mutating. Both native reads must agree
+          // before the final, transactional activation + confirmation.
+          const first=await connection.query(PREPARE,args);
           if(first.rowCount!==1||first.rows[0]?.ok!==true)deny();
           const after=await inspect();
           if(before.registration!==after.registration||before.grant!==after.grant||
             !crypto.timingSafeEqual(before.digest,after.digest))deny();
-          const final=await connection.query(CONFIRM,args);
+          const final=await connection.query(COMMIT,args);
           admit();
           if(final.rowCount!==1||final.rows[0]?.ok!==true)deny();
           return Object.freeze({registrationUri:after.registration,grantUri:after.grant,

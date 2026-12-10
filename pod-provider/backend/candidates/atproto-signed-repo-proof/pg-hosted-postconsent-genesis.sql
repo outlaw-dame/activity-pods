@@ -30,10 +30,11 @@ BEGIN
     WHERE provider_id=p_provider AND app_client_id=p_app
       AND login_name IN ('paper_account_hosted_coordinator_login','paper_account_hosted_issuer_login',
         'paper_dataset_hosted_admin_login','paper_hosted_native_signup_login','paper_hosted_native_identity_login',
-        'paper_provider_genesis_projector_login','paper_provider_genesis_attestor_login')
+        'paper_provider_genesis_projector_login','paper_provider_genesis_attestor_login',
+        'paper_atproto_consent_issuer_login','paper_atproto_consent_attestor_login')
     ORDER BY login_name FOR SHARE
   ) scoped;
-  IF approved<>7 THEN RETURN false; END IF;
+  IF approved<>9 THEN RETURN false; END IF;
   SELECT * INTO r FROM paper_account_reservation_proof.reservations
     WHERE reservation_id=p_reservation AND provider_id=p_provider AND app_client_id=p_app
       AND v4_app_client_id=p_app_uri AND v4_operation_id=p_operation

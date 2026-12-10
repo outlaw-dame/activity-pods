@@ -175,10 +175,8 @@ async function proveNativeApplicationAcl({ person, token, evidence, dataset }) {
       const status = await request(target, token, 'PATCH', update);
       assert.equal(status, 403, 'Application PATCH was not refused by the authorization boundary');
     }
-    assert.equal((await providerDatasetQuery(dataset, 'SELECT ?value WHERE { <' + target + '> <' + marker + '> ?value } LIMIT 1')).length, 0);
+    assert.equal((await providerDatasetQuery(dataset, 'SELECT ?value WHERE { { <' + target + '> <' + marker + '> ?value } UNION { GRAPH ?g { <' + target + '> <' + marker + '> ?value } } } LIMIT 1')).length, 0);
   }
-  // No QuerySparqlEndpoint special right. Probe the real native route with
-  // a harmless bounded query, never request private-key or token contents.
   // Full effective ACL over every Pod resource is not claimed by this test.
 }
 async function main() {
@@ -355,7 +353,8 @@ async function main() {
   assert(/^p8ms[0-9]{16}$/u.test(dataset), 'Unexpected disposable Pod dataset');
   const nativeEvidence = await hostedProof.verifyPersisted();
   await proveNativeApplicationAcl({ person, token: tokens.id_token, evidence: nativeEvidence, dataset });
-  await hostedProof.verifyPersisted();
+  const afterAcl = await hostedProof.verifyPersisted();
+  assert.deepEqual(afterAcl.digest, nativeEvidence.digest, 'Native registration evidence changed during ACL probes');
   const authRows = await providerDatasetQuery(dataset,
     'SELECT ?right WHERE { ?authorization ' +
     '<http://www.w3.org/ns/solid/interop#grantedBy> ?principal ; ' +

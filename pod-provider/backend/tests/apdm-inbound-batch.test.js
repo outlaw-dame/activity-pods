@@ -1,7 +1,7 @@
 'use strict';
 
 const { ServiceBroker } = require('moleculer');
-const BatchService = require('../services/apdm-inbound-batch.service');
+const { ApdmInboundBatchService: BatchService } = require('../services/apdm-inbound-batch.service.mts');
 const bridge = require('../services/internal-activitypub-bridge-api.service');
 
 const REGISTRY = Symbol.for('semapps-atproto.apdm.merged-local-delivery');

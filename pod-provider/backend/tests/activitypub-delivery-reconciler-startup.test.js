@@ -3,7 +3,9 @@
 process.env.SEMAPPS_AVAILABLE_LOCALES ||= 'en';
 process.env.SEMAPPS_AUTH_RESERVED_USER_NAMES ||= 'admin';
 
-const service = require('../services/activitypub-delivery-reconciler.service');
+const {
+  ActivityPubDeliveryReconcilerService: service
+} = require('../services/activitypub-delivery-reconciler.service.mts');
 
 test('APDM P4 reconciler fails startup when enabled without provider base URI', async () => {
   const context = {

@@ -3,7 +3,9 @@
 process.env.SEMAPPS_AVAILABLE_LOCALES ||= 'en';
 process.env.SEMAPPS_AUTH_RESERVED_USER_NAMES ||= 'admin';
 
-const service = require('../services/activitypub-delivery-reconciler.service');
+const {
+  ActivityPubDeliveryReconcilerService: service
+} = require('../services/activitypub-delivery-reconciler.service.mts');
 
 test('APDM P4 reconciler skips persisted activities outside the lookback window', async () => {
   const oldPublished = new Date(Date.now() - 60 * 60 * 1000).toISOString();

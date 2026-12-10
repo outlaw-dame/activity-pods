@@ -26,7 +26,7 @@ const SideEffectsService = require(`${SUBSERVICES}/side-effects.js`).default;
 const FakeQueueMixin = require('@semapps/activitypub/dist/mixins/fake-queue.js').default;
 const ActivitiesHandlerMixin = require('@semapps/activitypub/dist/mixins/activities-handler.js').default;
 const { ActorBindingMiddleware } = require('../middlewares/actor-binding.mts');
-const InboundBatchService = require('../services/apdm-inbound-batch.service');
+const { ApdmInboundBatchService: InboundBatchService } = require('../services/apdm-inbound-batch.service.mts');
 const signingSchema = require('../services/signing.service');
 const {
   ENV,

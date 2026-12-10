@@ -4,12 +4,9 @@ name: Triplestore migration research (Fuseki vs Oxigraph)
 # settings) to Oxigraph (activitypods/oxigraph, what upstream ActivityPods `next` uses) would change, and rehearses the
 # data migration. Nothing here is used by the running Pod provider. Scripts: pod-provider/scripts/triplestore-migration.
 
+# Run by hand only (Actions > this workflow > Run workflow): the full set is long and heavy, and its
+# results are already recorded in the plan, so a push to a pull request doesn't start it.
 on:
-  pull_request:
-    paths:
-      - 'pod-provider/scripts/triplestore-migration/**'
-      - 'pod-provider/backend/scripts/triplestore-backend-bench.js'
-      - '.github/workflows/triplestore-migration-research.yml'
   workflow_dispatch:
     inputs:
       large:

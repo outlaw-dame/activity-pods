@@ -52,6 +52,20 @@ export function isGroupWebIdSyntax(value: unknown): value is string {
  * Whether groupAccount is a live group account registered for exactly groupWebId and owned by exactly
  * ownerWebId. A trusted provider call (webId 'system') skips only the owner binding: the group must still exist.
  */
+/**
+ * Whether an account flag is set. The account store does not keep booleans' type: SemApps'
+ * updateById (used by every migration) writes each field back as a plain string, and JSON-LD
+ * may return a typed value object, so `true`, `"true"` and `{ "@value": true | "true" }` all count.
+ */
+export function isFlagSet(value: unknown): boolean {
+  if (value === true || value === 'true') return true;
+  if (value && typeof value === 'object' && !Array.isArray(value) && '@value' in value) {
+    const inner = (value as { '@value': unknown })['@value'];
+    return inner === true || inner === 'true';
+  }
+  return false;
+}
+
 export function isClaimableGroup({
   groupWebId,
   groupAccount,
@@ -68,8 +82,8 @@ export function isClaimableGroup({
   const account = groupAccount as GroupAccountShape;
   if (
     account.webId !== groupWebId ||
-    account.group !== true ||
-    account.disabled === true ||
+    !isFlagSet(account.group) ||
+    isFlagSet(account.disabled) ||
     (account.deletedAt !== undefined && account.deletedAt !== null)
   ) {
     return false;

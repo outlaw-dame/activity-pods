@@ -68,7 +68,9 @@ describe('legacy group ownership guards', () => {
     ['arbitrary remote URI', { groupWebId: 'https://remote.example/x', groupAccount: null }],
     ['unknown local group', { groupWebId: GROUP, groupAccount: null }],
     ['regular user account', { groupWebId: GROUP, groupAccount: group({ group: false }) }],
-    ['string-typed group flag', { groupWebId: GROUP, groupAccount: group({ group: 'true' }) }],
+    ['string-typed false group flag', { groupWebId: GROUP, groupAccount: group({ group: 'false' }) }],
+    ['string-typed disabled group', { groupWebId: GROUP, groupAccount: group({ disabled: 'true' }) }],
+    ['typed-value disabled group', { groupWebId: GROUP, groupAccount: group({ disabled: { '@value': true } }) }],
     ['registered ID mismatch', { groupWebId: OTHER, groupAccount: group() }],
     ['disabled group', { groupWebId: GROUP, groupAccount: group({ disabled: true }) }],
     ['deleted group', { groupWebId: GROUP, groupAccount: group({ deletedAt: '2026-11-01T00:00:00.000Z' }) }],
@@ -77,6 +79,14 @@ describe('legacy group ownership guards', () => {
     ['array owner', { groupWebId: GROUP, groupAccount: group({ owner: [ALICE] }) }]
   ])('rejects %s', (_name, args) => {
     expect(isClaimableGroup({ ownerWebId: ALICE, ...args })).toBe(false);
+  });
+
+  test.each([
+    ['a string flag, as migrations write it', 'true'],
+    ['a JSON-LD typed value', { '@value': true }],
+    ['a JSON-LD typed string value', { '@value': 'true' }]
+  ])('accepts a group flag stored as %s', (_name, flag) => {
+    expect(isClaimableGroup({ groupWebId: GROUP, groupAccount: group({ group: flag }), ownerWebId: ALICE })).toBe(true);
   });
 
   test('accepts an exact provider group and its exact owner only', () => {

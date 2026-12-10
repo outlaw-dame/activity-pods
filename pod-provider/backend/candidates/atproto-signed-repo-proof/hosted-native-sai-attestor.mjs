@@ -11,8 +11,8 @@ import coordinator from '../../services/utils/atproto-account-coordinator-client
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
 const USER=/^claimtest-[a-z0-9]{8,24}$/u;
 const READ_SCOPE='SELECT * FROM paper_account_reservation_proof.hosted_read_native_sai_scope($1,$2,$3,$4,$5,$6,$7)';
-const PREPARE='SELECT paper_account_reservation_proof.hosted_prepare_native_sai($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) AS ok';
-const COMMIT='SELECT paper_account_reservation_proof.hosted_commit_native_sai($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) AS ok';
+const PREPARE='SELECT paper_account_reservation_proof.hosted_prepare_native_sai($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) AS ok';
+const COMMIT='SELECT paper_account_reservation_proof.hosted_commit_native_sai($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) AS ok';
 function deny(){throw Object.assign(Error('Hosted native SAI evidence requires reconciliation'),{code:'HOSTED_SAI_ATTESTATION_REFUSED',retryable:false});}
 export function loadHostedSaiAttestorConfig(){
   return loadHostedProviderRoleConfig({filenameKey:'PAPER_SAI_ATTESTOR_CONFIG_FILE',
@@ -82,7 +82,7 @@ export async function openHostedSaiAttestor({readNativeSai}={}){
           };
           const before=await inspect();
           const args=Object.freeze([provider+'/provider',appScope,app,reservationId,operationId,ownerWebId,
-            before.registration,before.grant,manifestBytes,Buffer.from(before.digest)]);
+            before.registration,before.grant,manifestBytes,Buffer.from(before.digest),original.storageServiceId,original.storageGenerationId]);
           // SQL preflight is non-mutating. Both native reads must agree
           // before the final, transactional activation + confirmation.
           const first=await connection.query(PREPARE,args);

@@ -1,16 +1,38 @@
-const fetch = require('node-fetch');
-const { MoleculerError } = require('moleculer').Errors;
+import fetch from 'node-fetch';
+import moleculer from 'moleculer';
 
-function sleep(ms) {
+/** A JSON object: a PDS answer or a JWT payload. */
+type JsonObject = Record<string, unknown>;
+/** The parts of a Moleculer Context the action uses. */
+interface ServiceAuthContext {
+  params: { oldPdsUrl: string; sessionAccessToken: string; aud: string; did: string };
+}
+/** The parts of the service the action and the methods use. */
+interface ServiceAuthServiceThis {
+  settings: {
+    timeoutMs: number;
+    maxAttempts: number;
+    baseDelayMs: number;
+    backoffFactor: number;
+    maxDelayMs: number;
+    allowHttpLocalhost: boolean;
+  };
+  normalizeDid: (did: unknown) => string;
+  normalizePdsUrl: (rawUrl: unknown) => string;
+}
+
+const { MoleculerError } = moleculer.Errors;
+
+function sleep(ms: number) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-function isTransientStatus(status) {
+function isTransientStatus(status: number) {
   return status === 408 || status === 425 || status === 429 || status >= 500;
 }
 
-function isTransientNetworkError(error) {
-  const code = String(error?.code || '').toUpperCase();
+function isTransientNetworkError(error: unknown) {
+  const code = String((error as { code?: unknown } | null | undefined)?.code || '').toUpperCase();
   return (
     code === 'ECONNRESET' ||
     code === 'ECONNREFUSED' ||
@@ -21,29 +43,29 @@ function isTransientNetworkError(error) {
   );
 }
 
-function fullJitterDelayMs(baseMs, factor, attempt, capMs) {
+function fullJitterDelayMs(baseMs: number, factor: number, attempt: number, capMs: number) {
   const exp = Math.min(capMs, Math.floor(baseMs * Math.pow(factor, attempt - 1)));
   return Math.floor(Math.random() * Math.max(1, exp));
 }
 
-function decodeJwtPayloadWithoutVerify(token) {
+function decodeJwtPayloadWithoutVerify(token: unknown): unknown {
   const parts = String(token || '').split('.');
   if (parts.length < 2) return null;
   try {
-    const raw = Buffer.from(parts[1], 'base64url').toString('utf8');
+    const raw = Buffer.from(parts[1]!, 'base64url').toString('utf8');
     return JSON.parse(raw);
   } catch {
     return null;
   }
 }
 
-function sanitizeErrorMessage(message) {
+function sanitizeErrorMessage(message: unknown) {
   return String(message || 'Service auth failed')
     .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/g, 'Bearer [redacted]')
     .replace(/[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}/g, '[redacted-jwt]');
 }
 
-module.exports = {
+export const AtprotoServiceAuthService = {
   name: 'atproto-service-auth',
 
   settings: {
@@ -64,21 +86,21 @@ module.exports = {
         aud: { type: 'string', min: 1 },
         did: { type: 'string', min: 1 }
       },
-      async handler(ctx) {
+      async handler(this: ServiceAuthServiceThis, ctx: ServiceAuthContext) {
         const oldPdsUrl = this.normalizePdsUrl(ctx.params.oldPdsUrl);
         const expectedDid = this.normalizeDid(ctx.params.did);
         const aud = String(ctx.params.aud || '').trim();
 
-        let audOrigin;
+        let audOrigin: string;
         try {
           audOrigin = new URL(aud).origin;
-        } catch (_error) {
+        } catch {
           throw new MoleculerError('Invalid audience URL', 400, 'ATPROTO_MIGRATION_SERVICE_AUTH_FAILED');
         }
 
         const endpoint = new URL('/xrpc/com.atproto.server.getServiceAuth', oldPdsUrl).toString();
 
-        let lastError = null;
+        let lastError: unknown = null;
 
         for (let attempt = 1; attempt <= this.settings.maxAttempts; attempt += 1) {
           try {
@@ -103,7 +125,7 @@ module.exports = {
             clearTimeout(timer);
 
             const text = await response.text();
-            let json = {};
+            let json: JsonObject = {};
             try {
               json = text ? JSON.parse(text) : {};
             } catch {
@@ -139,8 +161,8 @@ module.exports = {
               );
             }
 
-            const payload = decodeJwtPayloadWithoutVerify(token);
-            if (!payload || typeof payload !== 'object') {
+            const decoded = decodeJwtPayloadWithoutVerify(token);
+            if (!decoded || typeof decoded !== 'object') {
               throw new MoleculerError(
                 'Service auth token payload is invalid',
                 502,
@@ -148,6 +170,7 @@ module.exports = {
               );
             }
 
+            const payload = decoded as JsonObject;
             const tokenSub = String(payload.sub || '').trim();
             const tokenAudRaw = payload.aud;
             const tokenAudList = Array.isArray(tokenAudRaw)
@@ -199,7 +222,7 @@ module.exports = {
               throw error;
             }
             throw new MoleculerError(
-              sanitizeErrorMessage(error?.message || 'Service auth request failed'),
+              sanitizeErrorMessage((error as Error | null | undefined)?.message || 'Service auth request failed'),
               502,
               'ATPROTO_MIGRATION_SERVICE_AUTH_FAILED'
             );
@@ -207,7 +230,7 @@ module.exports = {
         }
 
         throw new MoleculerError(
-          sanitizeErrorMessage(lastError?.message || 'Service auth failed after retries'),
+          sanitizeErrorMessage((lastError as Error | null | undefined)?.message || 'Service auth failed after retries'),
           502,
           'ATPROTO_MIGRATION_SERVICE_AUTH_FAILED'
         );
@@ -216,7 +239,7 @@ module.exports = {
   },
 
   methods: {
-    normalizeDid(did) {
+    normalizeDid(did: unknown) {
       const normalized = String(did || '').trim();
       if (!/^did:(plc|web):[A-Za-z0-9._:%-]+$/.test(normalized)) {
         throw new MoleculerError('Invalid DID', 400, 'ATPROTO_MIGRATION_SERVICE_AUTH_FAILED');
@@ -224,11 +247,11 @@ module.exports = {
       return normalized;
     },
 
-    normalizePdsUrl(rawUrl) {
-      let parsed;
+    normalizePdsUrl(this: ServiceAuthServiceThis, rawUrl: unknown) {
+      let parsed: URL;
       try {
         parsed = new URL(String(rawUrl || '').trim());
-      } catch (_error) {
+      } catch {
         throw new MoleculerError('Invalid PDS URL', 400, 'ATPROTO_MIGRATION_SERVICE_AUTH_FAILED');
       }
 
@@ -253,3 +276,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default AtprotoServiceAuthService;

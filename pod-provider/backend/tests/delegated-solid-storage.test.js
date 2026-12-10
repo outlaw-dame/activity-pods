@@ -6,7 +6,7 @@ jest.mock('@semapps/solid', () => ({ StorageService: { name: 'solid-storage' } }
 jest.mock('@semapps/webid', () => ({ WebIdService: { name: 'webid' } }));
 jest.mock('@semapps/activitypub', () => ({ FULL_ACTOR_TYPES: {} }));
 const { SolidStorageService: storage } = require('../services/solid/storage.mts');
-const webid = require('../services/core/webid');
+const { ProviderWebIdService: webid } = require('../services/core/webid.mts');
 
 test('signup uses the prepared dataset exactly once and refuses stale and unrelated callers', async () => {
   const flags = ['APODS_ATPROTO_DATASET_ADMIN_DELEGATION_DISPOSABLE','APODS_ACCOUNT_RESERVATION_DISPOSABLE',

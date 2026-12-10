@@ -3,7 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 
-const fep4adbOutbound = require('../services/core/fep-4adb-outbound');
+const { Fep4adbOutboundService: fep4adbOutbound } = require('../services/core/fep-4adb-outbound.mts');
 
 const backendRoot = path.resolve(__dirname, '..');
 const podProviderRoot = path.resolve(backendRoot, '..');
@@ -51,13 +51,13 @@ describe('APDM Phase 8 runtime environment contracts', () => {
   });
 
   test('FEP-4adb source cannot regress to the invalid actor.get id parameter', () => {
-    const source = fs.readFileSync(path.join(backendRoot, 'services/core/fep-4adb-outbound.js'), 'utf8');
+    const source = fs.readFileSync(path.join(backendRoot, 'services/core/fep-4adb-outbound.mts'), 'utf8');
     expect(source).toContain("ctx.call('activitypub.actor.get', { actorUri: actorId, webId: actorId })");
     expect(source).not.toContain("ctx.call('activitypub.actor.get', { id: actorId })");
   });
 
   test('Phase 8 routes the ActivityPods rate limiter to Compose Redis instead of localhost', () => {
-    const rateLimiterSource = fs.readFileSync(path.join(backendRoot, 'services/core/rate-limiter.service.js'), 'utf8');
+    const rateLimiterSource = fs.readFileSync(path.join(backendRoot, 'services/core/rate-limiter.service.mts'), 'utf8');
     const composeSource = fs.readFileSync(path.join(podProviderRoot, 'docker-compose-phase8.yml'), 'utf8');
 
     expect(rateLimiterSource).toContain("process.env.SEMAPPS_REDIS_CACHE_URL || 'redis://localhost:6379'");

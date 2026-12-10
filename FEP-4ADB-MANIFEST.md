@@ -14,11 +14,11 @@
 | -------------------------- | ----- | ------------------------------ | ----------- |
 | `fep-4adb-dereferencer.js` | 406   | Core identifier resolution     | ✅ Complete |
 | `fep-4adb-processor.js`    | 360   | Object processing & validation | ✅ Complete |
-| `fep-4adb-outbound.js`     | 340   | Outbound activity support      | ✅ Complete |
-| `fep-4adb-webfinger.js`    | 134   | Webfinger integration          | ✅ Complete |
+| `fep-4adb-outbound.mts`    | 340   | Outbound activity support      | ✅ Complete |
+| `fep-4adb-webfinger.mts`   | 134   | Webfinger integration          | ✅ Complete |
 
 **Location**: `/pod-provider/backend/services/core/`  
-**Syntax Validation**: ✅ All 4 files pass `node -c` check
+**Syntax Validation**: ✅ All 4 files load in Node 22 (the `.mts` files through type stripping; `node -c` does not parse `.mts`)
 
 ### Documentation (3 files, 950+ lines)
 
@@ -302,8 +302,8 @@ supportAlternativeSignatures: false
 /pod-provider/backend/services/core/
 ├─ fep-4adb-dereferencer.js
 ├─ fep-4adb-processor.js
-├─ fep-4adb-outbound.js
-└─ fep-4adb-webfinger.js
+├─ fep-4adb-outbound.mts
+└─ fep-4adb-webfinger.mts
 ```
 
 **Documentation**:

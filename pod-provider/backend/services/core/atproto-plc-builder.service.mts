@@ -33,8 +33,33 @@
  *   - https://ipld.io/specs/codecs/dag-cbor/spec/
  */
 
-const crypto = require('crypto');
-const { MoleculerError } = require('moleculer').Errors;
+import crypto from 'crypto';
+import moleculer from 'moleculer';
+
+/** A public key, as signing.getAtprotoPublicKey answers. */
+interface PublicKeyAnswer {
+  publicKeyMultibase?: string;
+}
+/** A signature, as signing.signAtprotoPlcOp answers. */
+interface SignatureAnswer {
+  signatureBase64Url?: unknown;
+}
+/** The options of a call to a signing action. */
+interface SigningCallOptions {
+  meta: { $headers: { authorization: string } };
+}
+/** The parts of a Moleculer Context the actions use. */
+interface PlcBuilderContext {
+  params: { canonicalAccountId: string; handle: string; pdsEndpoint: string; value: unknown };
+  call: (action: string, params: Record<string, unknown>, opts?: SigningCallOptions) => Promise<unknown>;
+}
+/** The parts of the service the actions and the methods use. */
+interface PlcBuilderServiceThis {
+  settings: { internalBearerToken: string };
+  _signingCallMeta: () => SigningCallOptions;
+}
+
+const { MoleculerError } = moleculer.Errors;
 
 // ============================================================================
 // Canonical DAG-CBOR encoder (restricted shape: string | null | array | map)
@@ -49,7 +74,7 @@ const NULL_BYTE = 0xf6;
  * Encode an unsigned major-type-N integer length according to CBOR rules
  * (shortest form, big-endian).
  */
-function encodeTypeAndLength(major, len) {
+function encodeTypeAndLength(major: number, len: number) {
   const head = major << 5;
   if (len < 24) return Buffer.from([head | len]);
   if (len < 256) return Buffer.from([head | 24, len]);
@@ -68,7 +93,7 @@ function encodeTypeAndLength(major, len) {
   throw new MoleculerError('CBOR length out of range', 500, 'CBOR_ENCODE_OVERFLOW');
 }
 
-function encodeText(value) {
+function encodeText(value: unknown) {
   if (typeof value !== 'string') {
     throw new MoleculerError('CBOR encode expected string', 500, 'CBOR_ENCODE_TYPE');
   }
@@ -76,11 +101,11 @@ function encodeText(value) {
   return Buffer.concat([encodeTypeAndLength(MAJOR_TEXT, utf8.length), utf8]);
 }
 
-function encodeArray(value) {
+function encodeArray(value: unknown) {
   if (!Array.isArray(value)) {
     throw new MoleculerError('CBOR encode expected array', 500, 'CBOR_ENCODE_TYPE');
   }
-  const parts = [encodeTypeAndLength(MAJOR_ARRAY, value.length)];
+  const parts: Buffer[] = [encodeTypeAndLength(MAJOR_ARRAY, value.length)];
   for (const item of value) parts.push(encodeAny(item));
   return Buffer.concat(parts);
 }
@@ -89,7 +114,7 @@ function encodeArray(value) {
  * DAG-CBOR canonical map ordering: keys sorted by (length asc, then
  * bytewise ascending on UTF-8 bytes). All keys MUST be strings.
  */
-function encodeMap(value) {
+function encodeMap(value: unknown) {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) {
     throw new MoleculerError('CBOR encode expected plain object', 500, 'CBOR_ENCODE_TYPE');
   }
@@ -104,14 +129,14 @@ function encodeMap(value) {
     if (a.kBuf.length !== b.kBuf.length) return a.kBuf.length - b.kBuf.length;
     return Buffer.compare(a.kBuf, b.kBuf);
   });
-  const parts = [encodeTypeAndLength(MAJOR_MAP, encodedKeys.length)];
+  const parts: Buffer[] = [encodeTypeAndLength(MAJOR_MAP, encodedKeys.length)];
   for (const { kBuf, v } of encodedKeys) {
     parts.push(encodeTypeAndLength(MAJOR_TEXT, kBuf.length), kBuf, encodeAny(v));
   }
   return Buffer.concat(parts);
 }
 
-function encodeAny(value) {
+function encodeAny(value: unknown): Buffer {
   if (value === null) return Buffer.from([NULL_BYTE]);
   if (typeof value === 'string') return encodeText(value);
   if (Array.isArray(value)) return encodeArray(value);
@@ -129,12 +154,12 @@ function encodeAny(value) {
 
 const BASE32_ALPHABET = 'abcdefghijklmnopqrstuvwxyz234567';
 
-function base32LowerEncode(bytes) {
+function base32LowerEncode(bytes: Uint8Array) {
   let bits = 0;
   let value = 0;
   let out = '';
-  for (let i = 0; i < bytes.length; i++) {
-    value = (value << 8) | bytes[i];
+  for (const byte of bytes) {
+    value = (value << 8) | byte;
     bits += 8;
     while (bits >= 5) {
       bits -= 5;
@@ -151,7 +176,7 @@ function base32LowerEncode(bytes) {
 // Service
 // ============================================================================
 
-module.exports = {
+export const AtprotoPlcBuilderService = {
   name: 'atproto-plc-builder',
 
   dependencies: ['signing'],
@@ -183,7 +208,7 @@ module.exports = {
         handle: { type: 'string', min: 1 },
         pdsEndpoint: { type: 'string', min: 1 }
       },
-      async handler(ctx) {
+      async handler(this: PlcBuilderServiceThis, ctx: PlcBuilderContext) {
         const { canonicalAccountId, handle, pdsEndpoint } = ctx.params;
 
         // Defensive normalization — refuse to build an op for inputs that
@@ -199,16 +224,16 @@ module.exports = {
 
         const signingMeta = this._signingCallMeta();
 
-        const verification = await ctx.call(
+        const verification = (await ctx.call(
           'signing.getAtprotoPublicKey',
           { canonicalAccountId, purpose: 'commit' },
           signingMeta
-        );
-        const rotation = await ctx.call(
+        )) as PublicKeyAnswer | null | undefined;
+        const rotation = (await ctx.call(
           'signing.getAtprotoPublicKey',
           { canonicalAccountId, purpose: 'rotation' },
           signingMeta
-        );
+        )) as PublicKeyAnswer | null | undefined;
 
         const verificationKeyMultibase = verification?.publicKeyMultibase;
         const rotationKeyMultibase = rotation?.publicKeyMultibase;
@@ -238,7 +263,7 @@ module.exports = {
         // Sign the canonical CBOR of the unsigned op. The signing service
         // returns base64url (no padding) compact-format secp256k1 with
         // low-S normalization — exactly what plc.directory expects.
-        const signResult = await ctx.call(
+        const signResult = (await ctx.call(
           'signing.signAtprotoPlcOp',
           {
             canonicalAccountId,
@@ -250,7 +275,7 @@ module.exports = {
             operationBytesBase64: unsignedOpCbor.toString('base64')
           },
           signingMeta
-        );
+        )) as SignatureAnswer | null | undefined;
 
         const sig = signResult?.signatureBase64Url;
         if (!sig || typeof sig !== 'string') {
@@ -284,14 +309,14 @@ module.exports = {
      */
     encodeCanonicalCbor: {
       params: { value: { type: 'any' } },
-      async handler(ctx) {
+      async handler(ctx: PlcBuilderContext) {
         return encodeAny(ctx.params.value).toString('base64');
       }
     }
   },
 
   methods: {
-    _signingCallMeta() {
+    _signingCallMeta(this: PlcBuilderServiceThis) {
       // Internal calls to signing.* are gated by Bearer token. Reuse the
       // same env knob as atproto-provisioning so a single secret governs
       // all signing access.
@@ -305,3 +330,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default AtprotoPlcBuilderService;

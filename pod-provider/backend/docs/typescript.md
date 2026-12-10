@@ -80,6 +80,14 @@ parts of the service the handler uses (it is erased like any other annotation).
 `services/blocked-collection-sharing-api.service.mts` and
 `services/solid/storage.mts` show the pattern.
 
+Static imports run before the module's own code, so a service that reads `config/config.js`
+with `createRequire` now loads it after everything it imports. `config/config.js` reads the
+`.env` files; a project module that reads an environment variable when it loads (such as
+`utils/log-privacy.mts`) and was loaded after the configuration before the conversion is
+required after it instead, with its type taken from a type-only import:
+`const { hashForLog } = require('../../utils/log-privacy.mts') as typeof import('../../utils/log-privacy.mts');`
+(`services/core/username-review-worker.service.mts`, `services/core/activitypub.mts`).
+
 A converted service must not be part of an import cycle with CommonJS project code:
 Node refuses to `require()` an ES module that is still loading
 (`ERR_REQUIRE_CYCLE_MODULE`). A service that imports, directly or through other

@@ -13,15 +13,89 @@
  * accepted by a PLC directory, but logs still avoid printing signatures.
  */
 
-const Redis = require('ioredis');
-const { MoleculerError } = require('moleculer').Errors;
+import Redis from 'ioredis';
+import moleculer from 'moleculer';
+import { resolvePlcDirectory } from '../../utils/atproto-plc-directory-policy.mts';
+import { submitPlcGenesis } from '../../utils/atproto-plc-submission.mts';
+import type { PlcSubmissionResult } from '../../utils/atproto-plc-submission.mts';
 
-const { resolvePlcDirectory } = require('../../utils/atproto-plc-directory-policy.mts');
-const { submitPlcGenesis } = require('../../utils/atproto-plc-submission.mts');
+/** A signed PLC genesis operation, as far as the service reads it. */
+interface PlcSignedOp {
+  type?: unknown;
+  prev?: unknown;
+  sig?: unknown;
+  alsoKnownAs?: unknown[];
+  services?: { atproto_pds?: { endpoint?: unknown } };
+}
+/** A submission state kept in Redis (pending, failed or confirmed). */
+interface PlcState {
+  canonicalAccountId: string;
+  did: string;
+  signedOp?: PlcSignedOp;
+  attempts: number;
+  firstAttemptAt?: string | null;
+  lastAttemptAt?: string | null;
+  nextAttemptAt: number;
+  lastDelayMs?: number;
+  lastError?: unknown;
+  createdAt?: string;
+  status?: string;
+  failedAt?: string;
+  confirmedAt?: string;
+}
+/** What plc-builder.buildAndSign answers, as far as the action reads it. */
+interface BuiltOperation {
+  did: string;
+  signedOp: PlcSignedOp;
+  signedOpCborBase64: string;
+}
+/** The parts of a Moleculer Context the actions use. */
+interface PlcSubmitterContext {
+  params: { canonicalAccountId: string; did: string; signedOp: PlcSignedOp; handle: string; pdsEndpoint: string };
+  call: (action: string, params: Record<string, unknown>) => Promise<unknown>;
+}
+/** The parts of the service the lifecycle handlers, the actions and the methods use. */
+interface PlcSubmitterServiceThis {
+  settings: {
+    enabled: boolean;
+    redisUrl: string;
+    plcDirectoryUrl: string;
+    httpTimeoutMs: number;
+    maxAttempts: number;
+    baseDelayMs: number;
+    maxDelayMs: number;
+    reconcilerIntervalMs: number;
+    keyPrefix: string;
+  };
+  logger: {
+    info: (message: string) => void;
+    warn: (message: string) => void;
+    error: (message: string) => void;
+  };
+  redis: Redis | null;
+  reconciler: NodeJS.Timeout | null;
+  reconciling: boolean;
+  _assertEnabled: () => void;
+  _pendingKey: (canonicalAccountId: string) => string;
+  _confirmedKey: (did: string) => string;
+  _confirmedAccountKey: (canonicalAccountId: string) => string;
+  _failedKey: (canonicalAccountId: string) => string;
+  _loadJson: (key: string) => Promise<PlcState | null>;
+  _saveJson: (key: string, value: unknown) => Promise<void>;
+  _submitPending: (canonicalAccountId: string) => Promise<unknown>;
+  _markFailed: (state: PlcState, reason: string) => Promise<unknown>;
+  _attemptSubmission: (state: PlcState) => Promise<PlcSubmissionResult>;
+  _decorrelatedJitter: (previousDelayMs: number) => number;
+  _reconcile: () => Promise<{ reconciled: number; skipped?: boolean }>;
+}
+/** A service whose Redis connection is open, as the actions find it once _assertEnabled has passed. */
+type EnabledPlcSubmitterServiceThis = PlcSubmitterServiceThis & { redis: Redis };
+
+const { MoleculerError } = moleculer.Errors;
 const DEFAULT_REDIS_URL = process.env.SEMAPPS_REDIS_CACHE_URL || process.env.REDIS_URL || 'redis://localhost:6379';
 const TRUNCATED_ERROR_BODY_BYTES = 256;
 
-module.exports = {
+export const AtprotoPlcSubmitterService = {
   name: 'atproto-plc-submitter',
 
   dependencies: ['atproto-plc-builder'],
@@ -38,13 +112,13 @@ module.exports = {
     keyPrefix: process.env.APODS_ATPROTO_PLC_REDIS_KEY_PREFIX || 'plc-submitter:'
   },
 
-  created() {
+  created(this: PlcSubmitterServiceThis) {
     this.redis = null;
     this.reconciler = null;
     this.reconciling = false;
   },
 
-  async started() {
+  async started(this: PlcSubmitterServiceThis) {
     if (!this.settings.enabled) {
       this.logger.info('[atproto-plc-submitter] disabled (set APODS_ATPROTO_ENABLE_PLC_SUBMISSION=true to enable)');
       return;
@@ -56,26 +130,26 @@ module.exports = {
     );
 
     this.reconciler = setInterval(() => {
-      this._reconcile().catch(err => {
+      this._reconcile().catch((err: unknown) => {
         this.logger.warn(`[atproto-plc-submitter] reconcile failed: ${sanitizeError(err)}`);
       });
     }, this.settings.reconcilerIntervalMs);
     this.reconciler.unref?.();
 
     setImmediate(() => {
-      this._reconcile().catch(err => {
+      this._reconcile().catch((err: unknown) => {
         this.logger.warn(`[atproto-plc-submitter] startup reconcile failed: ${sanitizeError(err)}`);
       });
     });
   },
 
-  async stopped() {
+  async stopped(this: PlcSubmitterServiceThis) {
     if (this.reconciler) {
       clearInterval(this.reconciler);
       this.reconciler = null;
     }
     if (this.redis) {
-      await this.redis.quit().catch(() => this.redis.disconnect());
+      await this.redis.quit().catch(() => this.redis!.disconnect());
       this.redis = null;
     }
   },
@@ -87,7 +161,7 @@ module.exports = {
         did: { type: 'string', pattern: /^did:plc:[a-z2-7]{24}$/ },
         signedOp: { type: 'object' }
       },
-      async handler(ctx) {
+      async handler(this: EnabledPlcSubmitterServiceThis, ctx: PlcSubmitterContext) {
         this._assertEnabled();
         const { canonicalAccountId, did, signedOp } = ctx.params;
 
@@ -137,7 +211,7 @@ module.exports = {
         }
 
         const now = Date.now();
-        const state = {
+        const state: PlcState = {
           canonicalAccountId,
           did,
           signedOp,
@@ -181,7 +255,7 @@ module.exports = {
         handle: { type: 'string', min: 1 },
         pdsEndpoint: { type: 'string', min: 1 }
       },
-      async handler(ctx) {
+      async handler(this: EnabledPlcSubmitterServiceThis, ctx: PlcSubmitterContext) {
         this._assertEnabled();
         // ECDSA signing may produce different genesis bytes on each call.
         // Preserve the queued operation/DID before attempting another signing
@@ -198,7 +272,7 @@ module.exports = {
             throw new MoleculerError('Pending PLC identity differs from requested operation',
               409, 'ATPROTO_PLC_PENDING_INTENT_MISMATCH', { retryable: false });
           }
-          const encoded = await ctx.call('atproto-plc-builder.encodeCanonicalCbor', { value: op });
+          const encoded = (await ctx.call('atproto-plc-builder.encodeCanonicalCbor', { value: op })) as string;
           return { enqueued: false, alreadyConfirmed: false, alreadyPending: true,
             did: pending.did, signedOpCborBase64: encoded };
         }
@@ -207,12 +281,12 @@ module.exports = {
           throw new MoleculerError('Existing PLC identity requires reconciliation before rebuilding',
             409, 'ATPROTO_PLC_EXISTING_IDENTITY_REBUILD_REFUSED', { retryable: false });
         }
-        const built = await ctx.call('atproto-plc-builder.buildAndSign', ctx.params);
-        const result = await ctx.call('atproto-plc-submitter.enqueue', {
+        const built = (await ctx.call('atproto-plc-builder.buildAndSign', ctx.params)) as BuiltOperation;
+        const result = (await ctx.call('atproto-plc-submitter.enqueue', {
           canonicalAccountId: ctx.params.canonicalAccountId,
           did: built.did,
           signedOp: built.signedOp
-        });
+        })) as Record<string, unknown>;
         return { ...result, did: built.did, signedOpCborBase64: built.signedOpCborBase64 };
       }
     },
@@ -221,7 +295,7 @@ module.exports = {
       params: {
         canonicalAccountId: { type: 'string', min: 1 }
       },
-      async handler(ctx) {
+      async handler(this: EnabledPlcSubmitterServiceThis, ctx: PlcSubmitterContext) {
         this._assertEnabled();
         return this._submitPending(ctx.params.canonicalAccountId);
       }
@@ -232,7 +306,7 @@ module.exports = {
         canonicalAccountId: { type: 'string', min: 1 },
         did: { type: 'string', optional: true }
       },
-      async handler(ctx) {
+      async handler(this: EnabledPlcSubmitterServiceThis, ctx: PlcSubmitterContext) {
         this._assertEnabled();
         const { canonicalAccountId, did } = ctx.params;
         const pending = await this._loadJson(this._pendingKey(canonicalAccountId));
@@ -251,7 +325,7 @@ module.exports = {
     },
 
     reconcile: {
-      async handler() {
+      async handler(this: PlcSubmitterServiceThis) {
         this._assertEnabled();
         return this._reconcile();
       }
@@ -259,7 +333,7 @@ module.exports = {
   },
 
   methods: {
-    _assertEnabled() {
+    _assertEnabled(this: PlcSubmitterServiceThis) {
       if (!this.settings.enabled || !this.redis) {
         throw new MoleculerError(
           'PLC submission is disabled. Set APODS_ATPROTO_ENABLE_PLC_SUBMISSION=true to enable.',
@@ -269,30 +343,30 @@ module.exports = {
       }
     },
 
-    _pendingKey(canonicalAccountId) {
+    _pendingKey(this: PlcSubmitterServiceThis, canonicalAccountId: string) {
       return `${this.settings.keyPrefix}pending:${canonicalAccountId}`;
     },
 
-    _confirmedKey(did) {
+    _confirmedKey(this: PlcSubmitterServiceThis, did: string) {
       return `${this.settings.keyPrefix}confirmed:${did}`;
     },
 
-    _confirmedAccountKey(canonicalAccountId) {
+    _confirmedAccountKey(this: PlcSubmitterServiceThis, canonicalAccountId: string) {
       return `${this.settings.keyPrefix}confirmed-account:${canonicalAccountId}`;
     },
 
-    _failedKey(canonicalAccountId) {
+    _failedKey(this: PlcSubmitterServiceThis, canonicalAccountId: string) {
       return `${this.settings.keyPrefix}failed:${canonicalAccountId}`;
     },
 
-    async _loadJson(key) {
+    async _loadJson(this: EnabledPlcSubmitterServiceThis, key: string): Promise<PlcState | null> {
       const raw = await this.redis.get(key);
       if (raw === null) return null;
       try {
         const state = JSON.parse(raw);
         if (!state || typeof state !== 'object' || Array.isArray(state)) throw new Error();
         return state;
-      } catch (_) {
+      } catch {
         // Corrupt state is an uncertain identity outcome, not an absent
         // reservation. Keep it for reconciliation instead of allowing another
         // operation to be enqueued under the same account.
@@ -303,11 +377,11 @@ module.exports = {
       }
     },
 
-    async _saveJson(key, value) {
+    async _saveJson(this: EnabledPlcSubmitterServiceThis, key: string, value: unknown) {
       await this.redis.set(key, JSON.stringify(value));
     },
 
-    async _submitPending(canonicalAccountId) {
+    async _submitPending(this: EnabledPlcSubmitterServiceThis, canonicalAccountId: string) {
       const confirmed = await this._loadJson(this._confirmedAccountKey(canonicalAccountId));
       if (confirmed) {
         return {
@@ -334,7 +408,7 @@ module.exports = {
         return this._markFailed(state, `exhausted ${this.settings.maxAttempts} attempts`);
       }
 
-      const nextState = {
+      const nextState: PlcState = {
         ...state,
         attempts: state.attempts + 1,
         firstAttemptAt: state.firstAttemptAt || new Date(now).toISOString(),
@@ -377,7 +451,7 @@ module.exports = {
       };
     },
 
-    async _markFailed(state, reason) {
+    async _markFailed(this: EnabledPlcSubmitterServiceThis, state: PlcState, reason: string) {
       const failed = {
         ...redactState(state),
         status: 'failed',
@@ -390,7 +464,7 @@ module.exports = {
       return { status: 'failed', did: state.did, attempts: state.attempts, lastError: reason };
     },
 
-    async _attemptSubmission(state) {
+    async _attemptSubmission(this: PlcSubmitterServiceThis, state: PlcState) {
       return submitPlcGenesis({
         directory: this.settings.plcDirectoryUrl,
         did: state.did,
@@ -399,13 +473,13 @@ module.exports = {
       });
     },
 
-    _decorrelatedJitter(previousDelayMs) {
+    _decorrelatedJitter(this: PlcSubmitterServiceThis, previousDelayMs: number) {
       const lower = this.settings.baseDelayMs;
       const upper = Math.max(lower, previousDelayMs) * 3;
       return Math.min(this.settings.maxDelayMs, Math.floor(lower + Math.random() * (upper - lower)));
     },
 
-    async _reconcile() {
+    async _reconcile(this: EnabledPlcSubmitterServiceThis) {
       if (this.reconciling) return { reconciled: 0, skipped: true };
       this.reconciling = true;
       let cursor = '0';
@@ -439,7 +513,8 @@ module.exports = {
   }
 };
 
-function sanitizeError(err) {
+function sanitizeError(error: unknown) {
+  const err = error as { name?: unknown; code?: unknown; message?: unknown } | null | undefined;
   if (!err) return 'unknown error';
   if (err.name === 'AbortError') return 'request timed out';
   if (err.code)
@@ -447,13 +522,13 @@ function sanitizeError(err) {
   return redactSensitiveText(String(err.message || err)).slice(0, TRUNCATED_ERROR_BODY_BYTES);
 }
 
-function redactSensitiveText(text) {
+function redactSensitiveText(text: unknown) {
   return String(text || '')
     .replace(/("sig"\s*:\s*")[^"]+(")/gi, '$1<redacted>$2')
     .replace(/("rotationKeys"\s*:\s*)\[[^\]]*\]/gi, '$1["<redacted>"]');
 }
 
-function redactState(state) {
+function redactState(state: PlcState) {
   if (!state) return state;
   const { signedOp, ...rest } = state;
   return {
@@ -462,8 +537,11 @@ function redactState(state) {
   };
 }
 
-function clampInt(value, fallback, min, max) {
+function clampInt(value: string | undefined, fallback: number, min: number, max: number) {
   const parsed = Number.parseInt(String(value || ''), 10);
   if (!Number.isFinite(parsed)) return fallback;
   return Math.max(min, Math.min(max, parsed));
 }
+
+// Moleculer's service loader reads the default export.
+export default AtprotoPlcSubmitterService;

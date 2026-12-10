@@ -18,11 +18,46 @@
  * not advertised until those execution paths exist.
  */
 
-const CONFIG = require('../../config/config');
+import { createRequire } from 'node:module';
+
+/** An Activity Intent the provider advertises. */
+interface IntentDefinition {
+  type: string;
+  frontendPath: string;
+  params: string[];
+  hasWorkflow?: boolean;
+}
+/** An intent's query parameters, as the endpoints read them. */
+type IntentParams = Record<string, string>;
+/** The answer of followable.resolveTarget, as far as the action reads it. */
+interface ResolvedTarget {
+  success?: boolean;
+  recipientUri?: unknown;
+}
+/** The parts of a Moleculer Context the actions and the methods use. */
+interface Fep3b86Context {
+  params: Record<string, unknown> & { baseUrl?: string; object?: string };
+  meta?: { webId?: string; $statusCode?: number; $responseHeaders?: Record<string, string> };
+  call: (action: string, params: Record<string, unknown>) => Promise<unknown>;
+}
+/** The parts of the service the lifecycle handler, the actions and the methods use. */
+interface Fep3b86ServiceThis {
+  settings: { baseUrl: string; frontendUrl: string; intents: IntentDefinition[] };
+  broker: { call: (action: string, params: Record<string, unknown>) => Promise<unknown> };
+  buildLinks: (baseUrl: string) => { rel: string; template: string }[];
+  runIntent: (ctx: Fep3b86Context, type: string) => { error?: string; redirect?: string };
+  sanitizeParams: (raw: Record<string, unknown>, intent: IntentDefinition) => IntentParams;
+  validateParams: (params: IntentParams, intent: IntentDefinition) => { ok: boolean; error?: string };
+  buildFrontendUrl: (intent: IntentDefinition, params: IntentParams) => string;
+}
+
+// config/config.js is still CommonJS.
+const require = createRequire(import.meta.url);
+const CONFIG = require('../../config/config.js') as { BASE_URL: string; FRONTEND_URL?: string };
 
 const REL_NS = 'https://w3id.org/fep/3b86/';
 
-const INTENT_DEFINITIONS = [
+const INTENT_DEFINITIONS: IntentDefinition[] = [
   { type: 'Follow', frontendPath: '/i/follow', params: ['object'] },
   { type: 'Announce', frontendPath: '/i/announce', params: ['object'] },
   {
@@ -41,7 +76,7 @@ const SAFE_PARAM_KEYS = new Set([
   ...WORKFLOW_PARAMS
 ]);
 
-module.exports = {
+export const Fep3b86ActivityIntentsService = {
   name: 'fep-3b86-activity-intents',
   dependencies: ['api', 'followable'],
 
@@ -51,12 +86,12 @@ module.exports = {
     intents: INTENT_DEFINITIONS
   },
 
-  async started() {
+  async started(this: Fep3b86ServiceThis) {
     if (!this.settings.baseUrl) {
       throw new Error('fep-3b86-activity-intents: baseUrl is required');
     }
 
-    const aliases = {};
+    const aliases: Record<string, string> = {};
     for (const intent of this.settings.intents) {
       aliases[`GET /${intent.type.toLowerCase()}`] =
         `fep-3b86-activity-intents.handle${intent.type}`;
@@ -94,31 +129,47 @@ module.exports = {
       params: {
         baseUrl: { type: 'string', optional: true }
       },
-      handler(ctx) {
+      handler(this: Fep3b86ServiceThis, ctx: Fep3b86Context) {
         return this.buildLinks(ctx.params.baseUrl || this.settings.baseUrl);
       }
     },
 
-    handleFollow: { handler(ctx) { return this.runIntent(ctx, 'Follow'); } },
-    handleAnnounce: { handler(ctx) { return this.runIntent(ctx, 'Announce'); } },
-    handleCreate: { handler(ctx) { return this.runIntent(ctx, 'Create'); } },
-    handleObject: { handler(ctx) { return this.runIntent(ctx, 'Object'); } },
+    handleFollow: {
+      handler(this: Fep3b86ServiceThis, ctx: Fep3b86Context) {
+        return this.runIntent(ctx, 'Follow');
+      }
+    },
+    handleAnnounce: {
+      handler(this: Fep3b86ServiceThis, ctx: Fep3b86Context) {
+        return this.runIntent(ctx, 'Announce');
+      }
+    },
+    handleCreate: {
+      handler(this: Fep3b86ServiceThis, ctx: Fep3b86Context) {
+        return this.runIntent(ctx, 'Create');
+      }
+    },
+    handleObject: {
+      handler(this: Fep3b86ServiceThis, ctx: Fep3b86Context) {
+        return this.runIntent(ctx, 'Object');
+      }
+    },
 
     resolveFollowTarget: {
       params: {
         object: { type: 'string', min: 1, max: MAX_PARAM_LENGTH }
       },
-      async handler(ctx) {
+      async handler(ctx: Fep3b86Context) {
         if (!isAbsoluteHttpUrl(ctx.params.object)) {
           if (ctx.meta) ctx.meta.$statusCode = 400;
           return { error: 'Invalid URL for parameter "object"' };
         }
 
-        const resolved = await ctx.call('followable.resolveTarget', {
+        const resolved = (await ctx.call('followable.resolveTarget', {
           objectUri: ctx.params.object,
           webId: ctx.meta?.webId,
           requireFollowersCollection: false
-        });
+        })) as ResolvedTarget | null | undefined;
 
         if (!resolved || resolved.success !== true || !isAbsoluteHttpUrl(resolved.recipientUri)) {
           if (ctx.meta) ctx.meta.$statusCode = 422;
@@ -134,7 +185,7 @@ module.exports = {
   },
 
   methods: {
-    buildLinks(baseUrl) {
+    buildLinks(this: Fep3b86ServiceThis, baseUrl: string) {
       const root = stripTrailingSlash(baseUrl);
       return this.settings.intents.map(intent => {
         const path = `/intents/${intent.type.toLowerCase()}`;
@@ -148,7 +199,7 @@ module.exports = {
       });
     },
 
-    runIntent(ctx, type) {
+    runIntent(this: Fep3b86ServiceThis, ctx: Fep3b86Context, type: string) {
       const intent = this.settings.intents.find(d => d.type === type);
       if (!intent) {
         throw new Error(`fep-3b86-activity-intents: unknown intent type ${type}`);
@@ -169,8 +220,8 @@ module.exports = {
       return { redirect: target };
     },
 
-    sanitizeParams(raw, intent) {
-      const out = {};
+    sanitizeParams(raw: Record<string, unknown>, intent: IntentDefinition) {
+      const out: IntentParams = {};
       const allowed = new Set([
         ...intent.params,
         ...(intent.hasWorkflow !== false ? WORKFLOW_PARAMS : [])
@@ -188,7 +239,7 @@ module.exports = {
       return out;
     },
 
-    validateParams(params, intent) {
+    validateParams(params: IntentParams, intent: IntentDefinition) {
       const urlParams = ['object', 'attachment', 'tag', 'describes'];
       for (const key of urlParams) {
         if (params[key] !== undefined && !isAbsoluteHttpUrl(params[key])) {
@@ -212,7 +263,7 @@ module.exports = {
       return { ok: true };
     },
 
-    buildFrontendUrl(intent, params) {
+    buildFrontendUrl(this: Fep3b86ServiceThis, intent: IntentDefinition, params: IntentParams) {
       const root = stripTrailingSlash(this.settings.frontendUrl);
       const search = new URLSearchParams();
       for (const [key, value] of Object.entries(params)) {
@@ -221,26 +272,30 @@ module.exports = {
       const qs = search.toString();
       return qs ? `${root}${intent.frontendPath}?${qs}` : `${root}${intent.frontendPath}`;
     }
-  }
+  },
+
+  // Exposed on the schema, as they always have been.
+  INTENT_DEFINITIONS,
+  REL_NS,
+  MAX_PARAM_LENGTH
 };
 
-function stripTrailingSlash(url) {
+function stripTrailingSlash(url: unknown) {
   if (typeof url !== 'string') return '';
   return url.endsWith('/') ? url.slice(0, -1) : url;
 }
 
-function isAbsoluteHttpUrl(value) {
+function isAbsoluteHttpUrl(value: unknown) {
   if (typeof value !== 'string' || value.length === 0) return false;
   try {
     const parsed = new URL(value);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
     if (parsed.username !== '' || parsed.password !== '') return false;
     return true;
-  } catch (e) {
+  } catch {
     return false;
   }
 }
 
-module.exports.INTENT_DEFINITIONS = INTENT_DEFINITIONS;
-module.exports.REL_NS = REL_NS;
-module.exports.MAX_PARAM_LENGTH = MAX_PARAM_LENGTH;
+// Moleculer's service loader reads the default export.
+export default Fep3b86ActivityIntentsService;

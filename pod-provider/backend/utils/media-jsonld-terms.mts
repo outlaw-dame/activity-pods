@@ -1,7 +1,7 @@
 /**
  * JSON-LD terms for media attachment fields that ActivityStreams does not
  * define, registered as an ontology so they are part of every context the
- * pod uses (services/core/ontologies.js).
+ * pod uses (services/core/ontologies.mts).
  *
  * Without them the pod's context maps these keys to `_:` blank-node
  * predicates (context-as.json has "@vocab": "_:"), and JSON-LD to RDF drops

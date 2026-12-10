@@ -3,14 +3,14 @@
  * The pod stores JSON-LD as RDF; with context-as.json's "@vocab": "_:",
  * undefined keys become blank-node predicates and JSON-LD to RDF drops them.
  * This checks blurhash and digestMultibase against the context the pod
- * builds from its registered ontologies (services/core/ontologies.js).
+ * builds from its registered ontologies (services/core/ontologies.mts).
  */
 const path = require('path');
 
 jest.mock('../config/config', () => ({ AUTH_ACCOUNTS_DATASET: 'settings' }));
 
 const jsonld = require('jsonld');
-const ontologies = require('../services/core/ontologies');
+const { ProviderOntologiesService: ontologies } = require('../services/core/ontologies.mts');
 const { mediaTerms } = require('../utils/media-jsonld-terms.mts');
 
 const AS = 'https://www.w3.org/ns/activitystreams';

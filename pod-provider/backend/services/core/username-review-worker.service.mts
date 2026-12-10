@@ -1,5 +1,3 @@
-'use strict';
-
 /**
  * Async review worker for borderline username decisions.
  *
@@ -13,13 +11,54 @@
  *   - Completed job retention of 100 entries for operational visibility
  */
 
-const QueueService = require('moleculer-bull');
-const CONFIG = require('../../config/config');
-const { hashForLog } = require('../../utils/log-privacy.mts');
+import { createRequire } from 'node:module';
+import QueueService from 'moleculer-bull';
+import type { UsernameCheckResult } from '../../utils/username-checker.mts';
+
+/** A review job's payload. */
+interface ReviewJobData {
+  normalizedHash: string | null;
+  canonicalHash: string | null;
+  skeletonHash: string | null;
+  ipHash: string | null;
+  emailHash: string | null;
+  reasons: string[];
+  scores?: { fuzzyScore?: number | null; fuzzyMatchedTerm?: string | null; confusableDetected?: boolean };
+  correlationId: string | null;
+  flow?: string;
+  policyVersion: string;
+  enqueuedAt: string;
+}
+/** A moleculer-bull job, as the queue handler reads it. */
+interface ReviewJob {
+  id: unknown;
+  data: ReviewJobData;
+}
+/** The parts of a Moleculer Context the action uses. */
+interface QueueForReviewContext {
+  params: {
+    result: UsernameCheckResult;
+    flow?: string;
+    correlationId?: string;
+    ipHash?: string;
+    emailHash?: string;
+  };
+}
+/** The parts of the service the queue handler and the action use. */
+interface UsernameReviewWorkerServiceThis {
+  logger: { info: (message: string, detail: Record<string, unknown>) => void };
+  createJob?: (queueName: string, payload: object, opts?: object) => Promise<unknown>;
+}
+
+// config/config.js is still CommonJS. utils/log-privacy.mts reads SEMAPPS_LOG_HMAC_KEY when it loads, so it is
+// required after config/config.js has read the .env files, as it always was.
+const require = createRequire(import.meta.url);
+const CONFIG = require('../../config/config.js') as { QUEUE_SERVICE_URL: string };
+const { hashForLog } = require('../../utils/log-privacy.mts') as typeof import('../../utils/log-privacy.mts');
 
 const QUEUE_NAME = 'username.review';
 
-module.exports = {
+export const UsernameReviewWorkerService = {
   name: 'username-review-worker',
 
   // QueueService returns undefined/no-op mixin when CONFIG.QUEUE_SERVICE_URL is unset
@@ -37,7 +76,7 @@ module.exports = {
   queues: {
     [QUEUE_NAME]: {
       concurrency: 4,
-      async process(job) {
+      async process(this: UsernameReviewWorkerServiceThis, job: ReviewJob) {
         const {
           normalizedHash,
           canonicalHash,
@@ -94,7 +133,7 @@ module.exports = {
         ipHash: { type: 'string', optional: true },
         emailHash: { type: 'string', optional: true }
       },
-      async handler(ctx) {
+      async handler(this: UsernameReviewWorkerServiceThis, ctx: QueueForReviewContext) {
         const { result, flow, correlationId, ipHash, emailHash } = ctx.params;
 
         if (!this.createJob) {
@@ -108,7 +147,7 @@ module.exports = {
           return { queued: false, reason: 'queue_unavailable' };
         }
 
-        const jobPayload = {
+        const jobPayload: ReviewJobData = {
           normalizedHash: result.artifacts?.normalized ? hashForLog(result.artifacts.normalized) : null,
           canonicalHash: result.artifacts?.canonical ? hashForLog(result.artifacts.canonical) : null,
           skeletonHash: result.artifacts?.skeleton ? hashForLog(result.artifacts.skeleton) : null,
@@ -138,3 +177,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default UsernameReviewWorkerService;

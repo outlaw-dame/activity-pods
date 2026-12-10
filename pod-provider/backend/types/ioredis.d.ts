@@ -17,6 +17,18 @@ declare module 'ioredis' {
       zscore(key: string, member: string): unknown;
       exec(): Promise<[Error | null, unknown][]>;
     };
+    multi(): {
+      zadd(key: string, score: number, member: string): unknown;
+      zremrangebyscore(key: string, min: string | number, max: string | number): unknown;
+      zcard(key: string): unknown;
+      pexpire(key: string, milliseconds: number): unknown;
+      exec(): Promise<[Error | null, unknown][]>;
+    };
+    del(...keys: string[]): Promise<number>;
+    get(key: string): Promise<string | null>;
+    set(key: string, value: string, ...args: (string | number)[]): Promise<string | null>;
+    exists(...keys: string[]): Promise<number>;
+    scan(cursor: string | number, ...args: (string | number)[]): Promise<[string, string[]]>;
     zrevrangebyscore(
       key: string,
       max: string | number,

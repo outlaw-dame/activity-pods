@@ -29,6 +29,12 @@ import org.apache.shiro.SecurityUtils;
 public final class NativeSaiReadFilter implements Filter {
     private static final int MAX_BODY=16384;
     private static final Semaphore SLOTS=new Semaphore(2);
+    private record Admission(org.apache.shiro.subject.Subject subject,long expires) {}
+    private static final ThreadLocal<Admission> ADMITTED=new ThreadLocal<>();
+    static boolean isAdmitted(Object principal){
+        Admission a=ADMITTED.get();
+        return a!=null && a.subject()==principal && System.currentTimeMillis()/1000<a.expires();
+    }
     private final String dataset,reservation;
     private final byte[] digest;
     private final long expires;
@@ -105,7 +111,9 @@ public final class NativeSaiReadFilter implements Filter {
                 @Override public ServletInputStream getInputStream(){return stream;}
                 @Override public BufferedReader getReader(){return new BufferedReader(new InputStreamReader(stream,StandardCharsets.UTF_8));}
             };
-            chain.doFilter(replay,res);
+            if(ADMITTED.get()!=null){res.sendError(403);return;}
+            ADMITTED.set(new Admission(subject,expires));
+            try{chain.doFilter(replay,res);}finally{ADMITTED.remove();}
         }finally{SLOTS.release();}
     }
     @Override public void destroy(){}

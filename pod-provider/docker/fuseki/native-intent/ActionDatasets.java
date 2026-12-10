@@ -153,6 +153,19 @@ public class ActionDatasets extends ActionContainerItem {
                 !actual.equals(Set.of(data.toString(),acl.toString(),mirror.toString())))
                 throw new IOException("Wrong storage scope");
 
+            // In the single-claim rehearsal only, select the restricted evaluator
+            // for both secured models after validating the original signed input.
+            // The serialized actual configuration is independently journal-bound.
+            if (name.equals(System.getenv("PAPER_NATIVE_SAI_READ_DATASET"))) {
+                var evaluatorClass=model.createProperty("http://apache.org/jena/permissions/Assembler#evaluatorClass");
+                var evaluators=model.listStatements(null,evaluatorClass,(RDFNode)null).toList();
+                if(evaluators.size()!=2)throw new IOException("Wrong evaluator scope");
+                for(Statement evaluator:evaluators){
+                    if(!evaluator.getObject().isLiteral() || !"org.semapps.jena.permissions.ShiroEvaluator".equals(evaluator.getString()))
+                        throw new IOException("Wrong evaluator class");
+                    evaluator.changeObject("org.activitypods.paper.storage.NativeSaiScopedEvaluator");
+                }
+            }
             // Parse and validate the exact pinned assembler before invoking
             // registered assemblers. The physical dirs must not already exist.
             AssemblerUtils.addRegistered(model);

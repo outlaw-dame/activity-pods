@@ -29,6 +29,6 @@ if [ ! -f "$jar" ]; then
   jar="$1"
 fi
 javac --release 17 -cp "$jar:$work/jena/extra/*" -d "$classes" \
-  "$source/NativeCreationIntent.java" "$source/NativeClaimGate.java" "$source/NativeSaiReadFilter.java" "$source/NativePhysicalLayout.java" "$source/NativeSnapshotCapture.java" "$source/ActionDatasets.java"
+  "$source/NativeCreationIntent.java" "$source/NativeClaimGate.java" "$source/NativeSaiReadFilter.java" "$source/NativeSaiScopedEvaluator.java" "$source/NativePhysicalLayout.java" "$source/NativeSnapshotCapture.java" "$source/ActionDatasets.java"
 docker build -f pod-provider/docker/fuseki/hosted-native-gate.dockerfile \
   -t paper-fuseki-hosted-native:ci pod-provider

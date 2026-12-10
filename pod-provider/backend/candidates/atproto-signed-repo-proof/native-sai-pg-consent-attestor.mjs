@@ -25,7 +25,8 @@ function guard(){
   }
 }
 function https(value){
-  if(typeof value!=='string'||value.length<8||value.length>2048||/[\u0000-\u0020<>"{}|^`\\]/u.test(value))fail();
+  if(typeof value!=='string'||value.length<8||value.length>2048||/[<>"{}|^`\\]/u.test(value))fail();
+  for(const ch of value)if(ch.codePointAt(0)<=32)fail();
   let u;
   try{u=new URL(value);}catch{fail();}
   if(u.protocol!=='https:'||u.username||u.password||u.search||u.hash||

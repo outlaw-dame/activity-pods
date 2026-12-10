@@ -260,7 +260,7 @@ export async function proveHostedNativeSql({savedEnv,directory,operator,configFo
     });
     const readSaiFixture=async()=>{
       const res=await saiRequest();
-      assert.equal(res.status,200);
+      assert.equal(res.status,200,'Scoped SAI query did not pass the native evaluator');
       assert.equal(res.headers['x-paper-storage-service'],service);
       assert.equal(res.headers['x-paper-storage-generation'],generation);
       assert.match(res.headers['content-type'],/^application\/sparql-results\+json(?:;|$)/iu);

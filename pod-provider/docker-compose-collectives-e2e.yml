@@ -14,6 +14,7 @@ services:
       # Only disposable test backend may access its private Docker test proxy.
       G1_E2E_ALLOW_PRIVATE_CLIENT_HOST: 'app-e2e.test'
       PROVIDER_COLLECTIVES_CONSENT_BRIDGE_ENABLED: 'true'
+      APODS_SAI_V23_REGISTRATION_READ_ENABLED: 'true'
       PROVIDER_COLLECTIVES_APPROVED_APPS: 'https://app-e2e.test:3443/app'
       PROVIDER_COLLECTIVES_API_ENABLED: 'false'
       PROVIDER_COLLECTIVES_RESERVATIONS_ENABLED: 'false'

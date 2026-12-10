@@ -74,6 +74,11 @@ module.exports = {
     getAppRegistration: {
       params: { $$strict: true, agent: { type: 'string', max: 2048 } },
       async handler(ctx) {
+        ctx.meta.$responseHeaders = {
+          ...ctx.meta.$responseHeaders,
+          'Cache-Control': 'no-store',
+          Vary: 'Authorization, DPoP'
+        };
         try {
           return await readNativeAppRegistration(ctx, process.env.APODS_SAI_V23_REGISTRATION_READ_ENABLED === 'true');
         } catch {

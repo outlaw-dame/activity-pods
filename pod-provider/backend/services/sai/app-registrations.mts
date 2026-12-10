@@ -1,12 +1,14 @@
 import { ControlledContainerMixin, arrayOf } from '@semapps/ldp';
 import { MIME_TYPES } from '@semapps/mime-types';
 import { parseApprovedApps } from '../utils/collective-access-policy.mts';
+import { exactNativeAppRegistration, hasNativeAppLookupIdentity } from '../utils/sai-v23-policy.mts';
 
 /** An ApplicationRegistration, an Application or an authorization, as the actions answer them. */
 type LdResource = Record<string, unknown>;
 /** The parameters of the actions and of the ControlledContainerMixin actions the hooks wrap. */
 interface AppRegistrationsParams {
   appUri?: string;
+  agentUri?: string;
   podOwner?: string;
   acceptedAccessNeeds?: unknown;
   acceptedSpecialRights?: unknown;
@@ -169,6 +171,10 @@ export const AppRegistrationsService = {
     async getForApp(this: AppRegistrationsServiceThis, ctx: AppRegistrationsContext) {
       const { appUri, podOwner } = ctx.params;
 
+      // Native bootstrap and anonymous requests are not application grants.
+      // Deny privilege by returning no registration before any lookup.
+      if (!hasNativeAppLookupIdentity(podOwner, appUri)) return undefined;
+
       const containerUri = await this.actions.getContainerUri({ webId: podOwner }, { parentCtx: ctx });
 
       const filteredContainer = await this.actions.list<{ 'ldp:contains'?: LdResource[] }>(
@@ -183,7 +189,12 @@ export const AppRegistrationsService = {
         { parentCtx: ctx }
       );
 
-      return filteredContainer['ldp:contains']?.[0];
+      return exactNativeAppRegistration(filteredContainer['ldp:contains'], podOwner, appUri);
+    },
+    // Upstream 2.3 action name, same persisted native registration.
+    async getForAgent(this: AppRegistrationsServiceThis, ctx: AppRegistrationsContext) {
+      const { agentUri, podOwner } = ctx.params;
+      return this.actions.getForApp({ appUri: agentUri, podOwner }, { parentCtx: ctx });
     },
     async isRegistered(this: AppRegistrationsServiceThis, ctx: AppRegistrationsContext) {
       const { appUri, podOwner } = ctx.params;

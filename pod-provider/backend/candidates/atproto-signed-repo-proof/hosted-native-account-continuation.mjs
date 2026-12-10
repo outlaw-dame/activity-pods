@@ -127,7 +127,7 @@ export function makeHostedNativeIdentityWriter({query,admit,providerOrigin,appCl
         Buffer.isBuffer(tokenHash)&&tokenHash.length===32&&typeof origin==='string'&&new URL(origin).origin===origin&&
         new URL(origin).protocol==='https:';
       if(!pre&&!consent)deny();
-      const result=await query('SELECT * FROM paper_account_reservation_proof.hosted_pending_native_owner($1,$2,$3,$4,$5,$6,$7,$8,$9)',
+      const result=await query('SELECT * FROM paper_account_reservation_proof.hosted_pending_enrollment_owner($1,$2,$3,$4,$5,$6,$7,$8,$9)',
         [provider,appScope,appClientId,pre?reservationId:null,consent?operationId:null,
           consent?Buffer.from(tokenHash):null,consent?origin:null,webId,username]);
       admit();

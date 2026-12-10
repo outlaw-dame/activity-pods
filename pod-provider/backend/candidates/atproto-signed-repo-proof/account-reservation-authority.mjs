@@ -382,8 +382,8 @@ const NATIVE_SQL=Object.freeze({
       'SELECT paper_account_reservation_proof.hosted_native_identity_current($1,$2,$3,$4,$5,$6) AS ok',
     'hosted_attach_native_webid(text,text,bytea,bytea,uuid,uuid,text)':
       'SELECT paper_account_reservation_proof.hosted_attach_native_webid($1,$2,$3,$4,$5,$6,$7) AS ok',
-    'hosted_pending_native_owner(text,text,text,uuid,uuid,bytea,text,text,text)':
-      'SELECT * FROM paper_account_reservation_proof.hosted_pending_native_owner($1,$2,$3,$4,$5,$6,$7,$8,$9)',
+    'hosted_pending_enrollment_owner(text,text,text,uuid,uuid,bytea,text,text,text)':
+      'SELECT * FROM paper_account_reservation_proof.hosted_pending_enrollment_owner($1,$2,$3,$4,$5,$6,$7,$8,$9)',
     'hosted_bind_and_begin_enrollment(text,text,text,uuid,text,text,text,text,text,text,text,bytea,bytea,text,text,jsonb)':
       'SELECT paper_account_reservation_proof.hosted_bind_and_begin_enrollment($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) AS ok'
   })

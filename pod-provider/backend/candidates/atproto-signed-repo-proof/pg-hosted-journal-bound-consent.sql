@@ -44,4 +44,40 @@ BEGIN
 END $fn$;
 REVOKE ALL ON FUNCTION paper_account_reservation_proof.hosted_begin_session_owner_consent(text,text,text,text,bytea) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION paper_account_reservation_proof.hosted_begin_session_owner_consent(text,text,text,text,bytea) TO paper_atproto_consent_issuer;
+-- The issuer needs the original claim lookup BEFORE creating pending consent.
+-- The native identity writer must instead prove that the exact canonical
+-- consent is STILL pending on every post-reservation lookup. Do not expose
+-- the broader pre-reservation helper to its login.
+CREATE FUNCTION paper_account_reservation_proof.hosted_pending_enrollment_owner(
+  p_provider text,p_app text,p_app_uri text,p_reservation uuid,p_operation uuid,
+  p_token bytea,p_origin text,p_webid text,p_username text
+) RETURNS TABLE(reservation_id uuid,webid text,username text)
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path=pg_catalog,pg_temp
+SET lock_timeout='2s' AS $fn$
+DECLARE resolved record; b record;
+BEGIN
+  IF session_user::text<>'paper_hosted_native_identity_login' THEN RETURN; END IF;
+  SELECT * INTO resolved FROM paper_account_reservation_proof.hosted_pending_native_owner(
+    p_provider,p_app,p_app_uri,p_reservation,p_operation,p_token,p_origin,p_webid,p_username);
+  IF NOT FOUND THEN RETURN; END IF;
+  IF p_reservation IS NULL THEN
+    PERFORM 1 FROM paper_account_reservation_proof.hosted_reservation_scopes s
+      WHERE s.login_name='paper_atproto_consent_issuer_login' AND s.provider_id=p_provider AND s.app_client_id=p_app FOR SHARE;
+    IF NOT FOUND THEN RETURN; END IF;
+    SELECT * INTO b FROM paper_atproto_authority.bound_signup_owner_scope(resolved.reservation_id,p_operation,'begin');
+    IF NOT FOUND OR b.owner_webid IS DISTINCT FROM p_webid OR b.app_uri IS DISTINCT FROM p_app_uri THEN RETURN; END IF;
+    PERFORM 1 FROM paper_atproto_authority.consents c
+      WHERE c.owner_webid=b.owner_webid AND c.app_uri=b.app_uri
+        AND c.state='pending' AND c.revision=1
+        AND c.activation_operation=p_operation AND c.activation_request_sha256=b.request_sha256
+        AND c.activation_native_readback_at IS NULL FOR SHARE;
+    IF NOT FOUND THEN RETURN; END IF;
+  END IF;
+  RETURN QUERY SELECT resolved.reservation_id,resolved.webid,resolved.username;
+END $fn$;
+REVOKE ALL ON FUNCTION paper_account_reservation_proof.hosted_pending_enrollment_owner(text,text,text,uuid,uuid,bytea,text,text,text) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION paper_account_reservation_proof.hosted_pending_native_owner(text,text,text,uuid,uuid,bytea,text,text,text)
+  FROM paper_hosted_native_identity_writer;
+GRANT EXECUTE ON FUNCTION paper_account_reservation_proof.hosted_pending_enrollment_owner(text,text,text,uuid,uuid,bytea,text,text,text)
+  TO paper_hosted_native_identity_writer;
 COMMIT;

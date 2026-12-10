@@ -11,8 +11,9 @@
  * or accepted from public request data. The PG writer also locks consent
  * in the SAME transaction as the signed repository mutation.
  */
+import { isRecordCollectionNsid } from './record-collection-nsid.mjs';
+
 const DID=/^did:plc:[a-z2-7]{24}$/u;
-const COLLECTION=/^[a-z][a-z0-9]*(?:\.[a-z0-9][a-z0-9-]*){2,}$/u;
 const TOKEN=/^DPoP ([A-Za-z0-9._~+/-]{20,8192}={0,2})$/u;
 const PROOF=/^[A-Za-z0-9_-]{10,2048}\.[A-Za-z0-9_-]{10,2048}\.[A-Za-z0-9_-]{10,2048}$/u;
 const EPOCH=/^[1-9][0-9]{0,18}$/u;
@@ -62,7 +63,7 @@ function scopeAllows(scope,collection,action){
     let collections=[];
     if(name.startsWith('repo:')){
       const c=name.slice(5);
-      if(!c||c.includes('%')||!(c==='*'||COLLECTION.test(c)))continue;
+      if(!c||c.includes('%')||!(c==='*'||isRecordCollectionNsid(c)))continue;
       collections=[c];
     }else if(name!=='repo')continue;
     const params=new URLSearchParams(query);
@@ -70,7 +71,7 @@ function scopeAllows(scope,collection,action){
     const declared=params.getAll('collection');
     if(name==='repo'){
       if(!declared.length||declared.length>32||
-         declared.some(c=>c!=='*'&&!COLLECTION.test(c)))continue;
+         declared.some(c=>c!=='*'&&!isRecordCollectionNsid(c)))continue;
       collections=declared;
     }else if(declared.length)continue;
     const actions=params.getAll('action');
@@ -108,7 +109,7 @@ export function createProviderPdsWriteAuthorization({
     const match=typeof authorization==='string'?TOKEN.exec(authorization):null;
     if(!match||typeof dpopProof!=='string'||!PROOF.test(dpopProof)||
        method!=='POST'||!DID.test(did||'')||!canonical(webId)||
-       !COLLECTION.test(collection||'')||
+       !isRecordCollectionNsid(collection)||
        !['create','put','delete'].includes(action)||
        requiredPermission!=='atproto:record-write'||
        !['com.atproto.repo.createRecord','com.atproto.repo.putRecord',

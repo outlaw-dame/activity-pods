@@ -1,6 +1,88 @@
-const crypto = require('crypto');
-const { MoleculerError } = require('moleculer').Errors;
-const { Errors: WebErrors } = require('moleculer-web');
+import crypto from 'crypto';
+import moleculer from 'moleculer';
+import moleculerWeb from 'moleculer-web';
+
+/**
+ * moleculer-web's errors, as the route hook uses them. Its declarations give UnAuthorizedError two parameters;
+ * the hook passes a third, which the constructor ignores.
+ */
+interface WebErrorsUsed {
+  UnAuthorizedError: new (type: string, data: unknown, message: string) => Error;
+  ERR_INVALID_TOKEN: string;
+}
+/** An identity binding, as identitybindings.list returns it. */
+interface IdentityBinding {
+  canonicalAccountId: string;
+  webId?: string;
+  atprotoDid?: unknown;
+  atprotoSource?: string;
+  atprotoManaged?: boolean;
+}
+/** A migration record, as atproto-migration.getMigrationStatus returns it. */
+interface MigrationStatus {
+  migrationState?: unknown;
+  migrationFailedFromState?: unknown;
+  migrationRolledBackFromState?: unknown;
+  migrationHighestStep?: unknown;
+  confirmedAt?: unknown;
+}
+/** What detachOne returns for an account. */
+interface DetachResult {
+  canonicalAccountId: string;
+  detached: boolean;
+  reason: unknown;
+  moderationSyncCleared?: boolean;
+}
+/** The parameters of the actions. */
+interface LinkingRetirementParams {
+  confirm?: unknown;
+  limit?: unknown;
+  after?: unknown;
+}
+/** The parts of a Moleculer Context the route hook, the actions and the methods use. */
+interface LinkingRetirementContext {
+  params: LinkingRetirementParams;
+  meta: { $responseHeaders?: Record<string, string> };
+  call: <T = unknown>(action: string, params?: object) => Promise<T>;
+}
+/** The parts of the HTTP request the route hook reads. */
+interface LinkingRetirementRequest {
+  headers?: { authorization?: string; Authorization?: string };
+}
+/** The parts of the service the lifecycle handler, the actions and the methods use. */
+interface LinkingRetirementServiceThis {
+  settings: { bearerToken: string; routePath: string; managedPdsUrl: string };
+  broker: { call: (action: string, params: Record<string, unknown>) => Promise<unknown> };
+  logger: {
+    info: (message: string, detail?: Record<string, unknown>) => void;
+    warn: (message: string, detail?: Record<string, unknown>) => void;
+  };
+  actions: {
+    count: (params: object, opts: { parentCtx: LinkingRetirementContext }) => Promise<unknown>;
+    detachAll: (params: object, opts: { parentCtx: LinkingRetirementContext }) => Promise<unknown>;
+  };
+  authorizeRequest: (ctx: LinkingRetirementContext, req: LinkingRetirementRequest | null | undefined) => void;
+  parseLimit: (value: unknown) => number | undefined;
+  parseAfter: (value: unknown) => string | undefined;
+  detachOne: (ctx: LinkingRetirementContext, binding: IdentityBinding) => Promise<DetachResult>;
+  clearModerationSync: (ctx: LinkingRetirementContext, canonicalAccountId: string, webId: string) => Promise<boolean>;
+  skipReason: (ctx: LinkingRetirementContext, binding: IdentityBinding) => Promise<string | null>;
+  identitySkipReason: (ctx: LinkingRetirementContext, binding: IdentityBinding) => Promise<string | null>;
+  normalizeOrigin: (value: unknown) => string | null;
+  migrationSkipReason: (ctx: LinkingRetirementContext, canonicalAccountId: string) => Promise<string | null>;
+  furthestStep: (stoppedAt: unknown, status: MigrationStatus | null | undefined) => string | null;
+  stoppedMigrationIsSafe: (from: unknown, status: MigrationStatus) => boolean;
+  isLinked: (binding: IdentityBinding) => boolean;
+  findLinkedBindings: (ctx: LinkingRetirementContext) => Promise<IdentityBinding[]>;
+  parseBearerToken: (authHeader: unknown) => string | null;
+  safeTokenEquals: (expected: unknown, provided: unknown) => boolean;
+}
+
+/** An error's code and type, as the logs and the results report them. */
+type ErrorFields = { type?: unknown; code?: unknown } | null | undefined;
+
+const { MoleculerError } = moleculer.Errors;
+const { Errors: WebErrors } = moleculerWeb as unknown as { Errors: WebErrorsUsed };
 
 /**
  * Account linking (attaching an existing Bluesky account that stays on its
@@ -61,7 +143,7 @@ const MIGRATION_LOCAL_ONLY_STEPS = new Set([
 ]);
 
 // Plain code-unit order, the same on every run and every Node version.
-function compareIds(a, b) {
+function compareIds(a: unknown, b: unknown) {
   const x = String(a);
   const y = String(b);
   if (x < y) return -1;
@@ -69,7 +151,7 @@ function compareIds(a, b) {
   return 0;
 }
 
-module.exports = {
+export const AtprotoLinkingRetirementService = {
   name: 'atproto-linking-retirement',
 
   dependencies: ['api', 'identitybindings', 'atproto-verification'],
@@ -82,7 +164,7 @@ module.exports = {
     managedPdsUrl: process.env.ATPROTO_MANAGED_PDS_URL || process.env.ATPROTO_PDS_URL || ''
   },
 
-  async started() {
+  async started(this: LinkingRetirementServiceThis) {
     if (!this.settings.bearerToken) {
       this.logger.warn('[AtprotoLinkingRetirement] No internal bearer token configured; all requests will be rejected');
     }
@@ -93,7 +175,11 @@ module.exports = {
         authorization: false,
         authentication: false,
         bodyParsers: { json: true },
-        onBeforeCall: (ctx, route, req) => this.authorizeRequest(ctx, req),
+        onBeforeCall: (
+          ctx: LinkingRetirementContext,
+          route: unknown,
+          req: LinkingRetirementRequest | null | undefined
+        ) => this.authorizeRequest(ctx, req),
         aliases: {
           'GET /': 'atproto-linking-retirement.countHttp',
           'POST /': 'atproto-linking-retirement.detachHttp'
@@ -109,9 +195,9 @@ module.exports = {
      * skip, and why. Changes nothing.
      */
     count: {
-      async handler(ctx) {
+      async handler(this: LinkingRetirementServiceThis, ctx: LinkingRetirementContext) {
         const linked = await this.findLinkedBindings(ctx);
-        const skipped = [];
+        const skipped: { canonicalAccountId: string; reason: string }[] = [];
         for (const binding of linked) {
           const skip = await this.skipReason(ctx, binding);
           if (skip) skipped.push({ canonicalAccountId: binding.canonicalAccountId, reason: skip });
@@ -136,19 +222,19 @@ module.exports = {
         limit: { type: 'number', integer: true, min: 1, max: MAX_LIMIT, optional: true },
         after: { type: 'string', min: 1, max: 2048, optional: true }
       },
-      async handler(ctx) {
-        const limit = ctx.params.limit || Infinity;
-        const after = ctx.params.after;
+      async handler(this: LinkingRetirementServiceThis, ctx: LinkingRetirementContext) {
+        const limit = (ctx.params.limit as number | undefined) || Infinity;
+        const after = ctx.params.after as string | undefined;
         // Walk accounts in account-id order so a cursor stays valid between
         // runs: a detached account leaves the list, a failed one keeps its
         // place behind the cursor instead of coming back at the front.
         const linked = (await this.findLinkedBindings(ctx))
           .sort((a, b) => compareIds(a.canonicalAccountId, b.canonicalAccountId))
           .filter(b => after === undefined || compareIds(b.canonicalAccountId, after) > 0);
-        const results = [];
+        const results: DetachResult[] = [];
         let attempted = 0;
         let examined = 0;
-        let lastExamined = null;
+        let lastExamined: string | null = null;
 
         for (const binding of linked) {
           if (attempted >= limit) break;
@@ -191,13 +277,13 @@ module.exports = {
     },
 
     countHttp: {
-      async handler(ctx) {
+      async handler(this: LinkingRetirementServiceThis, ctx: LinkingRetirementContext) {
         return this.actions.count({}, { parentCtx: ctx });
       }
     },
 
     detachHttp: {
-      async handler(ctx) {
+      async handler(this: LinkingRetirementServiceThis, ctx: LinkingRetirementContext) {
         if (ctx.params?.confirm !== true) {
           throw new MoleculerError(
             'Send {"confirm": true} to detach linked accounts; GET counts them first',
@@ -216,7 +302,11 @@ module.exports = {
   },
 
   methods: {
-    authorizeRequest(ctx, req) {
+    authorizeRequest(
+      this: LinkingRetirementServiceThis,
+      ctx: LinkingRetirementContext,
+      req: LinkingRetirementRequest | null | undefined
+    ) {
       const headers = req?.headers || {};
       const token = this.parseBearerToken(headers.authorization || headers.Authorization || '');
       if (!this.safeTokenEquals(this.settings.bearerToken, token)) {
@@ -229,16 +319,16 @@ module.exports = {
       };
     },
 
-    parseLimit(value) {
+    parseLimit(value: unknown) {
       if (value === undefined || value === null || value === '') return undefined;
       const limit = typeof value === 'string' && /^\d+$/.test(value.trim()) ? Number(value.trim()) : value;
-      if (!Number.isInteger(limit) || limit < 1 || limit > MAX_LIMIT) {
+      if (!Number.isInteger(limit) || (limit as number) < 1 || (limit as number) > MAX_LIMIT) {
         throw new MoleculerError(`limit must be a whole number from 1 to ${MAX_LIMIT}`, 400, 'INVALID_INPUT');
       }
-      return limit;
+      return limit as number;
     },
 
-    parseAfter(value) {
+    parseAfter(value: unknown) {
       if (value === undefined || value === null || value === '') return undefined;
       if (typeof value !== 'string' || value.length > 2048) {
         throw new MoleculerError('after must be the nextCursor of an earlier run', 400, 'INVALID_INPUT');
@@ -246,13 +336,13 @@ module.exports = {
       return value;
     },
 
-    async detachOne(ctx, binding) {
+    async detachOne(this: LinkingRetirementServiceThis, ctx: LinkingRetirementContext, binding: IdentityBinding) {
       const { canonicalAccountId } = binding;
-      let result;
+      let result: { detached?: boolean; reason?: unknown; previousDid?: unknown; webId?: string } | null | undefined;
       try {
         result = await ctx.call('identitybindings.detachExternalAtproto', { canonicalAccountId });
       } catch (error) {
-        const reason = error?.type || error?.code || 'error';
+        const reason = (error as ErrorFields)?.type || (error as ErrorFields)?.code || 'error';
         this.logger.warn('[AtprotoLinkingRetirement] detach failed', { canonicalAccountId, reason });
         return { canonicalAccountId, detached: false, reason };
       }
@@ -279,14 +369,22 @@ module.exports = {
      * Turn off ATProto moderation sync and drop the stored sign-in of the
      * outside account. Best effort: the detach itself already happened.
      */
-    async clearModerationSync(ctx, canonicalAccountId, webId) {
+    async clearModerationSync(
+      this: LinkingRetirementServiceThis,
+      ctx: LinkingRetirementContext,
+      canonicalAccountId: string,
+      webId: string
+    ) {
       try {
-        const cleared = await ctx.call('user-settings-api.clearAtprotoSyncConfigInternal', { webId });
+        const cleared = await ctx.call<{ cleared?: unknown } | null | undefined>(
+          'user-settings-api.clearAtprotoSyncConfigInternal',
+          { webId }
+        );
         return Boolean(cleared?.cleared);
       } catch (error) {
         this.logger.warn('[AtprotoLinkingRetirement] moderation sync config not cleared', {
           canonicalAccountId,
-          reason: error?.type || error?.code || 'error'
+          reason: (error as ErrorFields)?.type || (error as ErrorFields)?.code || 'error'
         });
         return false;
       }
@@ -296,7 +394,7 @@ module.exports = {
      * Returns null when the account may be detached, otherwise the reason
      * it must be skipped: first the move record, then the identity itself.
      */
-    async skipReason(ctx, binding) {
+    async skipReason(this: LinkingRetirementServiceThis, ctx: LinkingRetirementContext, binding: IdentityBinding) {
       return (
         (await this.migrationSkipReason(ctx, binding.canonicalAccountId)) ||
         (await this.identitySkipReason(ctx, binding))
@@ -309,18 +407,22 @@ module.exports = {
      * server's PDS was moved here and must not lose its DID and handle. An
      * identity that cannot be read is skipped too.
      */
-    async identitySkipReason(ctx, binding) {
+    async identitySkipReason(
+      this: LinkingRetirementServiceThis,
+      ctx: LinkingRetirementContext,
+      binding: IdentityBinding
+    ) {
       const did = typeof binding.atprotoDid === 'string' ? binding.atprotoDid.trim() : '';
       if (!did) return null; // nothing to erase
       const ourPds = this.normalizeOrigin(this.settings.managedPdsUrl);
       if (!ourPds) return 'managed_pds_unknown';
-      let pdsUrl;
+      let pdsUrl: unknown;
       try {
-        ({ pdsUrl } = await ctx.call('atproto-verification.resolvePdsEndpoint', { did }));
+        ({ pdsUrl } = await ctx.call<{ pdsUrl: unknown }>('atproto-verification.resolvePdsEndpoint', { did }));
       } catch (error) {
         this.logger.warn('[AtprotoLinkingRetirement] identity unreadable', {
           canonicalAccountId: binding.canonicalAccountId,
-          reason: error?.type || error?.code || 'error'
+          reason: (error as ErrorFields)?.type || (error as ErrorFields)?.code || 'error'
         });
         return 'identity_unverified';
       }
@@ -329,36 +431,48 @@ module.exports = {
       return current === ourPds ? 'identity_points_here' : null;
     },
 
-    normalizeOrigin(value) {
+    normalizeOrigin(value: unknown) {
       try {
         const url = new URL(String(value || '').trim());
         if (url.protocol !== 'https:' && url.protocol !== 'http:') return null;
         return url.origin.toLowerCase();
-      } catch (_error) {
+      } catch {
         return null;
       }
     },
 
-    async migrationSkipReason(ctx, canonicalAccountId) {
-      let status;
+    async migrationSkipReason(
+      this: LinkingRetirementServiceThis,
+      ctx: LinkingRetirementContext,
+      canonicalAccountId: string
+    ) {
+      let status: MigrationStatus | null | undefined;
       try {
-        status = await ctx.call('atproto-migration.getMigrationStatus', { canonicalAccountId });
+        status = await ctx.call<MigrationStatus | null | undefined>('atproto-migration.getMigrationStatus', {
+          canonicalAccountId
+        });
       } catch (error) {
         this.logger.warn('[AtprotoLinkingRetirement] migration status unavailable', {
           canonicalAccountId,
-          reason: error?.type || error?.code || 'error'
+          reason: (error as ErrorFields)?.type || (error as ErrorFields)?.code || 'error'
         });
         return 'migration_status_unknown';
       }
       const state = status?.migrationState;
       if (typeof state !== 'string') return 'migration_status_unknown';
       if (state === 'failed') {
-        return this.stoppedMigrationIsSafe(this.furthestStep(status.migrationFailedFromState, status), status)
+        return this.stoppedMigrationIsSafe(
+          this.furthestStep((status as MigrationStatus).migrationFailedFromState, status),
+          status as MigrationStatus
+        )
           ? null
           : 'migration_failed_unresolved';
       }
       if (state === 'rolled_back') {
-        return this.stoppedMigrationIsSafe(this.furthestStep(status.migrationRolledBackFromState, status), status)
+        return this.stoppedMigrationIsSafe(
+          this.furthestStep((status as MigrationStatus).migrationRolledBackFromState, status),
+          status as MigrationStatus
+        )
           ? null
           : 'migration_rollback_unresolved';
       }
@@ -379,32 +493,35 @@ module.exports = {
      * any attempt reached (a resume restarts from pending). null when the
      * record carries neither.
      */
-    furthestStep(stoppedAt, status) {
+    furthestStep(stoppedAt: unknown, status: MigrationStatus | null | undefined) {
       const steps = [stoppedAt, status?.migrationHighestStep].filter(
-        s => typeof s === 'string' && MIGRATION_STEP_ORDER.includes(s)
+        (s): s is string => typeof s === 'string' && MIGRATION_STEP_ORDER.includes(s)
       );
       if (steps.length === 0) return null;
       return steps.reduce((a, b) => (MIGRATION_STEP_ORDER.indexOf(a) >= MIGRATION_STEP_ORDER.indexOf(b) ? a : b));
     },
 
-    stoppedMigrationIsSafe(from, status) {
+    stoppedMigrationIsSafe(from: unknown, status: MigrationStatus) {
       if (typeof from !== 'string') return false;
       if (MIGRATION_LOCAL_ONLY_STEPS.has(from)) return true;
       return from === 'preferences_migrated' && !status.confirmedAt;
     },
 
-    isLinked(binding) {
+    isLinked(binding: IdentityBinding) {
       return Boolean(binding) && (binding.atprotoSource === 'external' || binding.atprotoManaged === false);
     },
 
-    async findLinkedBindings(ctx) {
-      const linked = new Map();
-      let since;
+    async findLinkedBindings(this: LinkingRetirementServiceThis, ctx: LinkingRetirementContext) {
+      const linked = new Map<string, IdentityBinding>();
+      let since: string | undefined;
       for (let page = 0; page < MAX_PAGES; page += 1) {
-        const result = await ctx.call('identitybindings.list', {
-          limit: PAGE_SIZE,
-          ...(since ? { since } : {})
-        });
+        const result = await ctx.call<{ items?: IdentityBinding[]; nextCursor?: string } | null | undefined>(
+          'identitybindings.list',
+          {
+            limit: PAGE_SIZE,
+            ...(since ? { since } : {})
+          }
+        );
         for (const binding of result?.items || []) {
           // The index may repeat an account across pages (its updatedAt can
           // change mid-scan); keep one entry per account.
@@ -418,14 +535,14 @@ module.exports = {
       throw new MoleculerError('Identity binding scan exceeded its page limit', 503, 'IDENTITY_BINDING_SCAN_LIMIT');
     },
 
-    parseBearerToken(authHeader) {
+    parseBearerToken(authHeader: unknown) {
       if (!authHeader || typeof authHeader !== 'string') return null;
       const [scheme, token] = authHeader.split(' ');
       if (scheme !== 'Bearer' || !token) return null;
       return token.trim();
     },
 
-    safeTokenEquals(expected, provided) {
+    safeTokenEquals(expected: unknown, provided: unknown) {
       if (!expected || !provided) return false;
       const a = Buffer.from(String(expected), 'utf8');
       const b = Buffer.from(String(provided), 'utf8');
@@ -434,3 +551,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default AtprotoLinkingRetirementService;

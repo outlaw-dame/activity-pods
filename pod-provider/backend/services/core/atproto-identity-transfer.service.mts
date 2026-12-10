@@ -1,16 +1,84 @@
-const fetch = require('node-fetch');
-const { MoleculerError } = require('moleculer').Errors;
+import fetch from 'node-fetch';
+import type { RequestInit } from 'node-fetch';
+import moleculer from 'moleculer';
 
-function sleep(ms) {
+/** A JSON answer of a PDS or of a DID document host. */
+type JsonObject = Record<string, unknown>;
+/** A service entry of a DID document. */
+interface DidService {
+  id?: unknown;
+  type?: unknown;
+  serviceEndpoint?: unknown;
+}
+/** The parameters of the actions. */
+interface IdentityTransferParams {
+  oldPdsUrl: string;
+  newPdsUrl: string;
+  pdsUrl: string;
+  accessToken: string;
+  token: string;
+  requestedDidCredentials: object;
+  signedOperation: object;
+  did: string;
+  expectedPdsUrl: string;
+}
+/** The parts of a Moleculer Context the actions use. */
+interface IdentityTransferContext {
+  params: IdentityTransferParams;
+}
+/** What callXrpc takes. */
+interface XrpcCall {
+  pdsUrl: string;
+  endpoint: string;
+  method: string;
+  accessToken: string;
+  body?: unknown;
+  errorCode: string;
+}
+/** What verifyDidPlc and verifyDidWeb take. */
+interface VerifyDidArgs {
+  did: string;
+  expectedPds: string;
+}
+/** What verifyDidPlc and verifyDidWeb return. */
+interface VerifiedIdentity {
+  verified: boolean;
+  did: string;
+  pdsUrl: string;
+  method: string;
+}
+/** The parts of the service the actions and the methods use. */
+interface IdentityTransferServiceThis {
+  settings: {
+    plcDirectoryUrl: string;
+    timeoutMs: number;
+    maxAttempts: number;
+    baseDelayMs: number;
+    backoffFactor: number;
+    maxDelayMs: number;
+    verificationMaxWaitMs: number;
+    allowHttpLocalhost: boolean;
+  };
+  verifyDidPlc: (args: VerifyDidArgs) => Promise<VerifiedIdentity>;
+  verifyDidWeb: (args: VerifyDidArgs) => Promise<VerifiedIdentity>;
+  callXrpc: (args: XrpcCall) => Promise<JsonObject>;
+  fetchJsonWithRetry: (url: string, options: RequestInit, errorCode: string) => Promise<JsonObject>;
+  normalizeDid: (did: unknown) => string;
+  normalizePdsUrl: (rawUrl: unknown) => string;
+}
+
+const { MoleculerError } = moleculer.Errors;
+
+function sleep(ms: number) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-function isTransientStatus(status) {
+function isTransientStatus(status: number) {
   return status === 408 || status === 425 || status === 429 || status >= 500;
 }
 
-function isTransientNetworkError(error) {
-  const code = String(error?.code || '').toUpperCase();
+function isTransientNetworkError(error: unknown) {
+  const code = String((error as { code?: unknown } | null | undefined)?.code || '').toUpperCase();
   return (
     code === 'ECONNRESET' ||
     code === 'ECONNREFUSED' ||
@@ -21,18 +89,18 @@ function isTransientNetworkError(error) {
   );
 }
 
-function fullJitterDelayMs(baseMs, factor, attempt, capMs) {
+function fullJitterDelayMs(baseMs: number, factor: number, attempt: number, capMs: number) {
   const exp = Math.min(capMs, Math.floor(baseMs * Math.pow(factor, attempt - 1)));
   return Math.floor(Math.random() * Math.max(1, exp));
 }
 
-function sanitizeErrorMessage(message) {
+function sanitizeErrorMessage(message: unknown) {
   return String(message || 'Identity transfer failed')
     .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/g, 'Bearer [redacted]')
     .replace(/[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}/g, '[redacted-jwt]');
 }
 
-module.exports = {
+export const AtprotoIdentityTransferService = {
   name: 'atproto-identity-transfer',
 
   settings: {
@@ -53,7 +121,7 @@ module.exports = {
         newPdsUrl: { type: 'string', min: 1 },
         accessToken: { type: 'string', min: 20 }
       },
-      async handler(ctx) {
+      async handler(this: IdentityTransferServiceThis, ctx: IdentityTransferContext) {
         return this.callXrpc({
           pdsUrl: this.normalizePdsUrl(ctx.params.newPdsUrl),
           endpoint: '/xrpc/com.atproto.identity.getRecommendedDidCredentials',
@@ -69,7 +137,7 @@ module.exports = {
         oldPdsUrl: { type: 'string', min: 1 },
         accessToken: { type: 'string', min: 20 }
       },
-      async handler(ctx) {
+      async handler(this: IdentityTransferServiceThis, ctx: IdentityTransferContext) {
         return this.callXrpc({
           pdsUrl: this.normalizePdsUrl(ctx.params.oldPdsUrl),
           endpoint: '/xrpc/com.atproto.identity.requestPlcOperationSignature',
@@ -88,7 +156,7 @@ module.exports = {
         token: { type: 'string', min: 1 },
         requestedDidCredentials: { type: 'object' }
       },
-      async handler(ctx) {
+      async handler(this: IdentityTransferServiceThis, ctx: IdentityTransferContext) {
         return this.callXrpc({
           pdsUrl: this.normalizePdsUrl(ctx.params.oldPdsUrl),
           endpoint: '/xrpc/com.atproto.identity.signPlcOperation',
@@ -109,7 +177,7 @@ module.exports = {
         accessToken: { type: 'string', min: 20 },
         signedOperation: { type: 'object' }
       },
-      async handler(ctx) {
+      async handler(this: IdentityTransferServiceThis, ctx: IdentityTransferContext) {
         return this.callXrpc({
           pdsUrl: this.normalizePdsUrl(ctx.params.newPdsUrl),
           endpoint: '/xrpc/com.atproto.identity.submitPlcOperation',
@@ -126,12 +194,12 @@ module.exports = {
         did: { type: 'string', min: 1 },
         expectedPdsUrl: { type: 'string', min: 1 }
       },
-      async handler(ctx) {
+      async handler(this: IdentityTransferServiceThis, ctx: IdentityTransferContext) {
         const did = this.normalizeDid(ctx.params.did);
         const expectedPds = this.normalizePdsUrl(ctx.params.expectedPdsUrl);
         const startedAt = Date.now();
         let attempt = 1;
-        let lastError = null;
+        let lastError: unknown = null;
 
         while (Date.now() - startedAt < this.settings.verificationMaxWaitMs) {
           try {
@@ -162,7 +230,9 @@ module.exports = {
         }
 
         throw new MoleculerError(
-          sanitizeErrorMessage(lastError?.message || 'Identity update verification timed out'),
+          sanitizeErrorMessage(
+            (lastError as Error | null | undefined)?.message || 'Identity update verification timed out'
+          ),
           409,
           'ATPROTO_MIGRATION_VERIFICATION_FAILED'
         );
@@ -174,7 +244,7 @@ module.exports = {
         pdsUrl: { type: 'string', min: 1 },
         accessToken: { type: 'string', min: 20 }
       },
-      async handler(ctx) {
+      async handler(this: IdentityTransferServiceThis, ctx: IdentityTransferContext) {
         await this.callXrpc({
           pdsUrl: this.normalizePdsUrl(ctx.params.pdsUrl),
           endpoint: '/xrpc/com.atproto.server.activateAccount',
@@ -192,7 +262,7 @@ module.exports = {
         pdsUrl: { type: 'string', min: 1 },
         accessToken: { type: 'string', min: 20 }
       },
-      async handler(ctx) {
+      async handler(this: IdentityTransferServiceThis, ctx: IdentityTransferContext) {
         await this.callXrpc({
           pdsUrl: this.normalizePdsUrl(ctx.params.pdsUrl),
           endpoint: '/xrpc/com.atproto.server.deactivateAccount',
@@ -207,14 +277,14 @@ module.exports = {
   },
 
   methods: {
-    async verifyDidPlc({ did, expectedPds }) {
+    async verifyDidPlc(this: IdentityTransferServiceThis, { did, expectedPds }: VerifyDidArgs) {
       const endpoint = `${String(this.settings.plcDirectoryUrl).replace(/\/$/, '')}/${encodeURIComponent(did)}`;
       const doc = await this.fetchJsonWithRetry(endpoint, {
         method: 'GET',
         headers: { accept: 'application/json' }
       }, 'ATPROTO_MIGRATION_VERIFICATION_FAILED');
-      const service = Array.isArray(doc?.service)
-        ? doc.service.find(item => item && typeof item.serviceEndpoint === 'string' && (item.id === '#atproto_pds' || item.type === 'AtprotoPersonalDataServer'))
+      const service: DidService | null | undefined = Array.isArray(doc?.service)
+        ? doc.service.find((item: DidService | null | undefined) => item && typeof item.serviceEndpoint === 'string' && (item.id === '#atproto_pds' || item.type === 'AtprotoPersonalDataServer'))
         : null;
 
       if (!service?.serviceEndpoint) {
@@ -225,7 +295,7 @@ module.exports = {
         );
       }
 
-      const actualOrigin = new URL(service.serviceEndpoint).origin;
+      const actualOrigin = new URL(service.serviceEndpoint as string).origin;
       if (actualOrigin !== expectedPds) {
         throw new MoleculerError(
           'DID document still points to previous PDS endpoint',
@@ -242,7 +312,7 @@ module.exports = {
       };
     },
 
-    async verifyDidWeb({ did, expectedPds }) {
+    async verifyDidWeb(this: IdentityTransferServiceThis, { did, expectedPds }: VerifyDidArgs) {
       const hostPath = did.replace(/^did:web:/, '');
       const host = hostPath.replace(/:/g, '/');
       const didWebUrl = `https://${host}/.well-known/did.json`;
@@ -250,7 +320,7 @@ module.exports = {
         method: 'GET',
         headers: { accept: 'application/json' }
       }, 'ATPROTO_MIGRATION_VERIFICATION_FAILED');
-      const services = Array.isArray(doc?.service) ? doc.service : [];
+      const services: (DidService | null | undefined)[] = Array.isArray(doc?.service) ? doc.service : [];
       const pdsService = services.find(item => item && typeof item.serviceEndpoint === 'string' && (item.id === `${did}#atproto_pds` || item.type === 'AtprotoPersonalDataServer'));
 
       if (!pdsService?.serviceEndpoint) {
@@ -261,7 +331,7 @@ module.exports = {
         );
       }
 
-      const actualOrigin = new URL(pdsService.serviceEndpoint).origin;
+      const actualOrigin = new URL(pdsService.serviceEndpoint as string).origin;
       if (actualOrigin !== expectedPds) {
         throw new MoleculerError(
           'did:web still points to previous PDS endpoint',
@@ -278,7 +348,10 @@ module.exports = {
       };
     },
 
-    async callXrpc({ pdsUrl, endpoint, method, accessToken, body, errorCode }) {
+    async callXrpc(
+      this: IdentityTransferServiceThis,
+      { pdsUrl, endpoint, method, accessToken, body, errorCode }: XrpcCall
+    ) {
       return this.fetchJsonWithRetry(
         new URL(endpoint, pdsUrl).toString(),
         {
@@ -294,8 +367,8 @@ module.exports = {
       );
     },
 
-    async fetchJsonWithRetry(url, options, errorCode) {
-      let lastError = null;
+    async fetchJsonWithRetry(this: IdentityTransferServiceThis, url: string, options: RequestInit, errorCode: string) {
+      let lastError: unknown = null;
 
       for (let attempt = 1; attempt <= this.settings.maxAttempts; attempt += 1) {
         const controller = new AbortController();
@@ -308,7 +381,7 @@ module.exports = {
           });
 
           const text = await response.text();
-          let json = {};
+          let json: JsonObject = {};
           try {
             json = text ? JSON.parse(text) : {};
           } catch {
@@ -342,7 +415,7 @@ module.exports = {
           }
 
           throw new MoleculerError(
-            sanitizeErrorMessage(error?.message || 'ATProto identity operation failed'),
+            sanitizeErrorMessage((error as Error | null | undefined)?.message || 'ATProto identity operation failed'),
             502,
             errorCode
           );
@@ -352,13 +425,15 @@ module.exports = {
       }
 
       throw new MoleculerError(
-        sanitizeErrorMessage(lastError?.message || 'ATProto identity operation failed after retries'),
+        sanitizeErrorMessage(
+          (lastError as Error | null | undefined)?.message || 'ATProto identity operation failed after retries'
+        ),
         502,
         errorCode
       );
     },
 
-    normalizeDid(did) {
+    normalizeDid(did: unknown) {
       const normalized = String(did || '').trim();
       if (!/^did:(plc|web):[A-Za-z0-9._:%-]+$/.test(normalized)) {
         throw new MoleculerError('Invalid DID', 400, 'ATPROTO_MIGRATION_IDENTITY_UPDATE_FAILED');
@@ -366,11 +441,11 @@ module.exports = {
       return normalized;
     },
 
-    normalizePdsUrl(rawUrl) {
-      let parsed;
+    normalizePdsUrl(this: IdentityTransferServiceThis, rawUrl: unknown) {
+      let parsed: URL;
       try {
         parsed = new URL(String(rawUrl || '').trim());
-      } catch (_error) {
+      } catch {
         throw new MoleculerError('Invalid PDS URL', 400, 'ATPROTO_MIGRATION_IDENTITY_UPDATE_FAILED');
       }
 
@@ -395,3 +470,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default AtprotoIdentityTransferService;

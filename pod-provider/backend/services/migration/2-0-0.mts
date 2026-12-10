@@ -1,26 +1,102 @@
-const urlJoin = require('url-join');
-const dataModel = require('@rdfjs/data-model').default || require('@rdfjs/data-model');
-const namedNode = value => dataModel.namedNode(value);
-const literal = value => dataModel.literal(value);
-const triple = (subject, predicate, object) =>
-  dataModel.triple ? dataModel.triple(subject, predicate, object) : dataModel.quad(subject, predicate, object);
-const { arrayOf } = require('@semapps/ldp');
-const { MIME_TYPES } = require('@semapps/mime-types');
-const { MigrationService } = require('@semapps/migration');
-const CONFIG = require('../../config/config');
+import { createRequire } from 'node:module';
+import urlJoin from 'url-join';
+import { arrayOf } from '@semapps/ldp';
+import { MIME_TYPES } from '@semapps/mime-types';
+import { MigrationService } from '@semapps/migration';
 
-module.exports = {
+/** The parts of the @rdfjs/data-model factory the actions use. */
+interface RdfDataModel {
+  namedNode: (value: string) => unknown;
+  literal: (value: string) => unknown;
+  triple?: (subject: unknown, predicate: unknown, object: unknown) => unknown;
+  quad: (subject: unknown, predicate: unknown, object: unknown) => unknown;
+}
+/** An account, as auth.account.find returns it. */
+interface Account {
+  '@id'?: string;
+  webId: string;
+  username: string;
+  version?: string;
+  preferredLocale?: string;
+  podUri?: string;
+  [key: string]: unknown;
+}
+/** A container's options, as ldp.registry.list returns them. */
+interface RegisteredContainer {
+  path: string;
+  acceptedTypes?: unknown;
+  podsContainer?: boolean;
+  permissions?: unknown;
+}
+/** The parts of a Moleculer Context the actions use. */
+interface MigrationContext {
+  params: Account;
+  meta: { dataset?: string; webId?: string; skipObjectsWatcher?: boolean; activateTombstones?: boolean };
+  call: <T = unknown>(action: string, params?: Record<string, unknown>) => Promise<T>;
+}
+/** The parts of the service the actions use. */
+interface MigrationServiceThis {
+  logger: {
+    info: (message: string) => void;
+    warn: (message: string) => void;
+    error: (message: string, error?: unknown) => void;
+  };
+  actions: {
+    migratePreferredLocale: (
+      params: Record<string, unknown>,
+      opts?: { parentCtx: MigrationContext }
+    ) => Promise<unknown>;
+    addSolidPredicates: (params: Record<string, unknown>, opts?: { parentCtx: MigrationContext }) => Promise<unknown>;
+    addTypeIndex: (params: Record<string, unknown>, opts?: { parentCtx: MigrationContext }) => Promise<unknown>;
+    attachCollectionsToContainer: (
+      params: Record<string, unknown>,
+      opts?: { parentCtx: MigrationContext }
+    ) => Promise<unknown>;
+    persistCollectionsOptions: (
+      params: Record<string, unknown>,
+      opts?: { parentCtx: MigrationContext }
+    ) => Promise<unknown>;
+    createNewContainers: (params: Record<string, unknown>, opts?: { parentCtx: MigrationContext }) => Promise<unknown>;
+    attachResourcesToNewContainers: (
+      params: Record<string, unknown>,
+      opts?: { parentCtx: MigrationContext }
+    ) => Promise<unknown>;
+    deleteUnusedContainers: (
+      params: Record<string, unknown>,
+      opts?: { parentCtx: MigrationContext }
+    ) => Promise<unknown>;
+    useNewMutualAidNamespace: (
+      params: Record<string, unknown>,
+      opts?: { parentCtx: MigrationContext }
+    ) => Promise<unknown>;
+    replacePredicate: (params: Record<string, unknown>, opts?: { parentCtx: MigrationContext }) => Promise<unknown>;
+  };
+}
+
+// @rdfjs/data-model is read with require(), as before: under Jest, an .mts file's default import of an ES module
+// package gets the whole module instead of its default export. config/config.js is still CommonJS.
+const require = createRequire(import.meta.url);
+const dataModel = (require('@rdfjs/data-model').default || require('@rdfjs/data-model')) as RdfDataModel;
+const namedNode = (value: string) => dataModel.namedNode(value);
+const literal = (value: string) => dataModel.literal(value);
+const triple = (subject: unknown, predicate: unknown, object: unknown) =>
+  dataModel.triple ? dataModel.triple(subject, predicate, object) : dataModel.quad(subject, predicate, object);
+const CONFIG = require('../../config/config.js') as { BASE_URL: string };
+
+export const Migration2_0_0Service = {
   name: 'migration-2-0-0',
   mixins: [MigrationService],
   settings: {
     baseUrl: CONFIG.BASE_URL
   },
   actions: {
-    async migrate(ctx) {
+    async migrate(this: MigrationServiceThis, ctx: MigrationContext) {
       const { username } = ctx.params;
-      const accounts = await ctx.call('auth.account.find', { query: username === '*' ? undefined : { username } });
+      const accounts = await ctx.call<Account[]>('auth.account.find', {
+        query: username === '*' ? undefined : { username }
+      });
 
-      for (let account of accounts) {
+      for (const account of accounts) {
         if (account.version === '2.0.0') {
           this.logger.info(`Pod of ${account.webId} is already on v2, skipping...`);
         } else {
@@ -55,7 +131,7 @@ module.exports = {
         }
       }
     },
-    async migratePreferredLocale(ctx) {
+    async migratePreferredLocale(this: MigrationServiceThis, ctx: MigrationContext) {
       const account = ctx.params;
       this.logger.info(`Migrating preferred locale...`);
 
@@ -66,7 +142,7 @@ module.exports = {
             triple(
               namedNode(account.webId),
               namedNode('http://schema.org/knowsLanguage'),
-              literal(account.preferredLocale)
+              literal(account.preferredLocale as string)
             )
           ],
           webId: 'system'
@@ -82,7 +158,7 @@ module.exports = {
         this.logger.warn(`No preferred locale found`);
       }
     },
-    async addSolidPredicates(ctx) {
+    async addSolidPredicates(this: MigrationServiceThis, ctx: MigrationContext) {
       const account = ctx.params;
       this.logger.info(`Migrating solid predicates...`);
 
@@ -93,7 +169,7 @@ module.exports = {
             triple(
               namedNode(account.webId),
               namedNode('http://www.w3.org/ns/pim/space#storage'),
-              namedNode(account.podUri)
+              namedNode(account.podUri as string)
             )
           ],
           webId: 'system'
@@ -122,20 +198,24 @@ module.exports = {
         this.logger.warn(`No pod URI found for ${account.webId}`);
       }
     },
-    async addTypeIndex(ctx) {
+    async addTypeIndex(this: MigrationServiceThis, ctx: MigrationContext) {
       const { webId } = ctx.params;
-      const webIdData = await ctx.call('ldp.resource.get', { resourceUri: webId, accept: MIME_TYPES.JSON, webId });
+      const webIdData = await ctx.call<Record<string, unknown>>('ldp.resource.get', {
+        resourceUri: webId,
+        accept: MIME_TYPES.JSON,
+        webId
+      });
 
       if (webIdData['solid:publicTypeIndex']) {
         this.logger.warn(`Skipping TypeIndex as it is already attached to ${webId}...`);
       } else {
         this.logger.info(`Adding TypeIndex to ${webId}...`);
 
-        const podUrl = await ctx.call('solid-storage.getUrl', { webId });
+        const podUrl = await ctx.call<string>('solid-storage.getUrl', { webId });
         await ctx.call('type-indexes.createPublicIndex', { webId });
 
         // Go through each registered container and persist them
-        const registeredContainers = await ctx.call('ldp.registry.list');
+        const registeredContainers = await ctx.call<Record<string, RegisteredContainer>>('ldp.registry.list');
         for (const container of Object.values(registeredContainers)) {
           const containerUri = urlJoin(podUrl, container.path);
           await ctx.call('type-registrations.register', {
@@ -146,7 +226,7 @@ module.exports = {
         }
       }
     },
-    async attachCollectionsToContainer(ctx) {
+    async attachCollectionsToContainer(this: MigrationServiceThis, ctx: MigrationContext) {
       const { username: dataset } = ctx.params;
 
       const collectionsContainerUri = urlJoin(CONFIG.BASE_URL, dataset, '/data/as/collection');
@@ -168,7 +248,7 @@ module.exports = {
         dataset
       });
     },
-    async persistCollectionsOptions(ctx) {
+    async persistCollectionsOptions(this: MigrationServiceThis, ctx: MigrationContext) {
       const { username: dataset } = ctx.params;
 
       await ctx.call('activitypub.follow.updateCollectionsOptions', { dataset });
@@ -190,12 +270,14 @@ module.exports = {
         dataset
       });
     },
-    async createNewContainers(ctx) {
+    async createNewContainers(this: MigrationServiceThis, ctx: MigrationContext) {
       const { webId, username: dataset } = ctx.params;
-      const podUrl = await ctx.call('solid-storage.getUrl', { webId });
+      const podUrl = await ctx.call<string>('solid-storage.getUrl', { webId });
 
       // Go through each registered containers, create and attach it
-      const registeredContainers = await ctx.call('ldp.registry.list', { dataset });
+      const registeredContainers = await ctx.call<Record<string, RegisteredContainer>>('ldp.registry.list', {
+        dataset
+      });
       for (const container of Object.values(registeredContainers)) {
         if (!container.podsContainer) {
           const containerUri = urlJoin(podUrl, container.path);
@@ -212,7 +294,7 @@ module.exports = {
         await ctx.call('ldp.container.createAndAttach', { containerUri: appContainerUri, webId });
       }
     },
-    async attachResourcesToNewContainers(ctx) {
+    async attachResourcesToNewContainers(this: MigrationServiceThis, ctx: MigrationContext) {
       const { webId } = ctx.params;
 
       const containersMapping = {
@@ -233,7 +315,7 @@ module.exports = {
 
         this.logger.info(`Moving all resources from ${oldContainerUri} to ${newContainerUri}`);
 
-        const resourcesUris = await ctx.call('ldp.container.getUris', { containerUri: oldContainerUri });
+        const resourcesUris = await ctx.call<string[]>('ldp.container.getUris', { containerUri: oldContainerUri });
 
         for (const resourceUri of resourcesUris) {
           try {
@@ -250,7 +332,7 @@ module.exports = {
             });
           } catch (e) {
             this.logger.warn(
-              `Could not attach ${resourceUri} to new container ${newContainerUri}. Error: ${e.message}`
+              `Could not attach ${resourceUri} to new container ${newContainerUri}. Error: ${(e as Error).message}`
             );
           }
         }
@@ -265,7 +347,7 @@ module.exports = {
         }
       }
     },
-    async deleteUnusedContainers(ctx) {
+    async deleteUnusedContainers(this: MigrationServiceThis, ctx: MigrationContext) {
       const { webId } = ctx.params;
 
       // Containers which are not used anymore in v2
@@ -293,7 +375,7 @@ module.exports = {
         }
       }
     },
-    async useNewMutualAidNamespace(ctx) {
+    async useNewMutualAidNamespace(this: MigrationServiceThis, ctx: MigrationContext) {
       const { username: dataset } = ctx.params;
 
       const types = [
@@ -344,11 +426,13 @@ module.exports = {
         });
       }
     },
-    async migrateMutualAidData(ctx) {
+    async migrateMutualAidData(this: MigrationServiceThis, ctx: MigrationContext) {
       const { username } = ctx.params;
-      const accounts = await ctx.call('auth.account.find', { query: username === '*' ? undefined : { username } });
+      const accounts = await ctx.call<Account[]>('auth.account.find', {
+        query: username === '*' ? undefined : { username }
+      });
 
-      for (let { username: dataset } of accounts) {
+      for (const { username: dataset } of accounts) {
         await ctx.call('triplestore.update', {
           query: `
             PREFIX maid: <https://mutual-aid.app/ns/core#>
@@ -418,11 +502,13 @@ module.exports = {
         });
       }
     },
-    async migrateWtmpEventsFormats(ctx) {
+    async migrateWtmpEventsFormats(this: MigrationServiceThis, ctx: MigrationContext) {
       // https://data.welcometomyplace.org/formats/music -> https://welcometomyplace.org/api/music
 
       const { username } = ctx.params;
-      const accounts = await ctx.call('auth.account.find', { query: username === '*' ? undefined : { username } });
+      const accounts = await ctx.call<Account[]>('auth.account.find', {
+        query: username === '*' ? undefined : { username }
+      });
 
       for (const { username: dataset } of accounts) {
         await ctx.call('triplestore.update', {
@@ -446,11 +532,13 @@ module.exports = {
         });
       }
     },
-    async migrateBcmEventsFormats(ctx) {
+    async migrateBcmEventsFormats(this: MigrationServiceThis, ctx: MigrationContext) {
       // https://data.bienvenuechezmoi.org/formats/music -> https://bienvenuechezmoi.org/api/music
 
       const { username } = ctx.params;
-      const accounts = await ctx.call('auth.account.find', { query: username === '*' ? undefined : { username } });
+      const accounts = await ctx.call<Account[]>('auth.account.find', {
+        query: username === '*' ? undefined : { username }
+      });
 
       for (const { username: dataset } of accounts) {
         await ctx.call('triplestore.update', {
@@ -476,3 +564,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default Migration2_0_0Service;

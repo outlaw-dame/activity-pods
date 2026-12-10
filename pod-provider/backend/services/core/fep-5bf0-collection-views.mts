@@ -1,7 +1,116 @@
-'use strict';
+import { MIME_TYPES } from '@semapps/mime-types';
+import moleculer from 'moleculer';
 
-const { MIME_TYPES } = require('@semapps/mime-types');
-const { MoleculerError } = require('moleculer').Errors;
+type JsonRecord = Record<string, unknown>;
+/** A SPARQL JSON result binding. */
+type SparqlRow = Record<string, { value: string } | undefined>;
+/** A collection item, as loadItem returns it and the views keep it. */
+type ViewItem = JsonRecord & { __itemUri?: string; __viewId?: string };
+/** A path of a shape: one property, or several followed one after the other. */
+type ShapePath = unknown;
+/** A filter shape (sh:PropertyShape or fep:InCollectionShape). */
+interface FilterShape {
+  type?: string;
+  path?: ShapePath;
+  hasValue?: unknown;
+  minCount?: unknown;
+  inCollection?: unknown;
+}
+/** A sort shape (fep:SortShape). */
+interface SortShape {
+  type?: string;
+  path?: ShapePath;
+  order?: string;
+}
+/** A view that getStaticViewDefinitions defines on a collection. */
+interface ViewDefinition {
+  slug: string;
+  name: string;
+  filter: FilterShape | FilterShape[];
+  sort: SortShape;
+}
+/** A view with its items, as assembleCollectionViews returns it. */
+interface CollectionView {
+  id: string;
+  slug: string;
+  name: string;
+  filter: FilterShape | FilterShape[];
+  sort: SortShape;
+  viewOf: string;
+  totalItems: number;
+  first: string | undefined;
+  last: string | undefined;
+  itemsPerPage: number;
+  orderedItems: ViewItem[];
+  orderedItemUris: string[];
+}
+/** The options of a collection that the queries use. */
+interface CollectionOptions {
+  ordered: boolean;
+  itemsPerPage?: number;
+  sortPredicate?: string;
+  sortOrder?: string;
+}
+/** The parameters of the actions. */
+interface CollectionViewsParams {
+  resourceUri: string;
+  collectionUri: string;
+  webId?: string;
+  beforeEq?: string;
+  afterEq?: string;
+}
+/** The parts of a Moleculer Context the actions and the methods use. */
+interface CollectionViewsContext {
+  params: CollectionViewsParams;
+  meta: { webId?: string; queryString?: { beforeEq?: string; afterEq?: string } };
+  call: <T = unknown>(action: string, params?: JsonRecord) => Promise<T>;
+}
+/** The parts of the service the actions and the methods use. */
+interface CollectionViewsServiceThis {
+  parseViewResourceUri: (resourceUri: unknown) => { collectionUri: string; slug: string } | null;
+  compactJsonLd: (ctx: CollectionViewsContext, input: unknown) => Promise<unknown>;
+  ensureFepContext: (existingContext: unknown) => unknown;
+  assembleCollectionViews: (
+    ctx: CollectionViewsContext,
+    args: { collectionUri: string; webId: string }
+  ) => Promise<{ collectionUri: string; views: CollectionView[] }>;
+  resolveCollectionOwner: (ctx: CollectionViewsContext, collectionUri: string) => Promise<unknown>;
+  getStaticViewDefinitions: (args: { collectionUri: string; owner: unknown }) => ViewDefinition[];
+  materializeCollectionItems: (
+    ctx: CollectionViewsContext,
+    args: { collectionUri: string; webId: string }
+  ) => Promise<{ options: CollectionOptions; items: ViewItem[] }>;
+  getCollectionMetadata: (
+    ctx: CollectionViewsContext,
+    collectionUri: string,
+    webId: string
+  ) => Promise<CollectionOptions>;
+  fetchCollectionItemUris: (
+    ctx: CollectionViewsContext,
+    collectionUri: string,
+    options: CollectionOptions
+  ) => Promise<string[]>;
+  loadItem: (ctx: CollectionViewsContext, itemUri: string, webId: string) => Promise<ViewItem | null>;
+  applyViewDefinition: (
+    ctx: CollectionViewsContext,
+    args: { definition: ViewDefinition; sourceItems: ViewItem[]; webId: string }
+  ) => Promise<ViewItem[]>;
+  matchesPropertyShape: (item: ViewItem, shape: FilterShape) => boolean;
+  getPathValues: (item: unknown, pathSpec: ShapePath) => unknown[];
+  sortItems: (items: ViewItem[], sortShape: unknown) => ViewItem[];
+  buildCollectionViewPage: (args: { view: CollectionView; beforeEq?: string; afterEq?: string }) => JsonRecord;
+  selectPageWindow: (args: {
+    orderedItems: ViewItem[];
+    itemUris: string[];
+    itemsPerPage: number;
+    beforeEq?: string;
+    afterEq?: string;
+  }) => { items: ViewItem[]; prev: string | undefined; next: string | undefined };
+  parseViewIdFromItems: (orderedItems: ViewItem[]) => string | null;
+  sanitizeViewItems: (items: ViewItem[]) => unknown[];
+}
+
+const { MoleculerError } = moleculer.Errors;
 
 const DESC_ORDER = 'http://semapps.org/ns/core#DescOrder';
 const ASC_ORDER = 'http://semapps.org/ns/core#AscOrder';
@@ -27,28 +136,29 @@ const FEP_CONTEXT = {
   minCount: 'sh:minCount'
 };
 
-const isObject = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
-const toArray = value => (Array.isArray(value) ? value : value != null ? [value] : []);
+const isObject = (value: unknown): value is JsonRecord =>
+  Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+const toArray = (value: unknown): unknown[] => (Array.isArray(value) ? value : value != null ? [value] : []);
 
-const normalizeString = value => {
+const normalizeString = (value: unknown) => {
   if (typeof value !== 'string') return null;
   const trimmed = value.trim();
   return trimmed.length > 0 ? trimmed : null;
 };
 
-const parseDateValue = value => {
+const parseDateValue = (value: unknown) => {
   if (typeof value !== 'string') return null;
   const ms = Date.parse(value);
   return Number.isFinite(ms) ? ms : null;
 };
 
-const sameValue = (left, right) => {
+const sameValue = (left: unknown, right: unknown) => {
   if (left === right) return true;
   if (typeof left === 'string' && typeof right === 'string') return left === right;
   return String(left) === String(right);
 };
 
-const extractDatasetFromUri = uri => {
+const extractDatasetFromUri = (uri: unknown) => {
   if (typeof uri !== 'string' || !uri.startsWith('http')) return undefined;
   try {
     const pathname = new URL(uri).pathname;
@@ -59,8 +169,7 @@ const extractDatasetFromUri = uri => {
   }
 };
 
-/** @type {import('moleculer').ServiceSchema} */
-module.exports = {
+export const Fep5bf0CollectionViewsService = {
   name: 'fep-5bf0-collection-views',
   dependencies: ['activitypub.collection', 'activitypub.actor', 'triplestore', 'ldp.resource'],
 
@@ -69,7 +178,7 @@ module.exports = {
       params: {
         resourceUri: { type: 'string' }
       },
-      handler(ctx) {
+      handler(this: CollectionViewsServiceThis, ctx: CollectionViewsContext) {
         return Boolean(this.parseViewResourceUri(ctx.params.resourceUri));
       }
     },
@@ -79,7 +188,7 @@ module.exports = {
         collectionUri: { type: 'string' },
         webId: { type: 'string', optional: true }
       },
-      async handler(ctx) {
+      async handler(this: CollectionViewsServiceThis, ctx: CollectionViewsContext) {
         const webId = ctx.params.webId || ctx.meta.webId || 'anon';
         const assembled = await this.assembleCollectionViews(ctx, {
           collectionUri: ctx.params.collectionUri,
@@ -107,7 +216,7 @@ module.exports = {
         afterEq: { type: 'string', optional: true },
         webId: { type: 'string', optional: true }
       },
-      async handler(ctx) {
+      async handler(this: CollectionViewsServiceThis, ctx: CollectionViewsContext) {
         const parsed = this.parseViewResourceUri(ctx.params.resourceUri);
         if (!parsed) {
           throw new MoleculerError('Not found', 404, 'NOT_FOUND');
@@ -143,7 +252,7 @@ module.exports = {
   },
 
   methods: {
-    parseViewResourceUri(resourceUri) {
+    parseViewResourceUri(resourceUri: unknown) {
       if (typeof resourceUri !== 'string') return null;
       const marker = '/streams/';
       const markerIndex = resourceUri.indexOf(marker);
@@ -156,7 +265,7 @@ module.exports = {
       return { collectionUri, slug };
     },
 
-    async compactJsonLd(ctx, input) {
+    async compactJsonLd(this: CollectionViewsServiceThis, ctx: CollectionViewsContext, input: unknown) {
       const localContext = await ctx.call('jsonld.context.get');
       const mergedContext = this.ensureFepContext(localContext);
 
@@ -166,7 +275,7 @@ module.exports = {
       });
     },
 
-    ensureFepContext(existingContext) {
+    ensureFepContext(existingContext: unknown) {
       const values = toArray(existingContext);
       if (values.some(v => isObject(v) && v.CollectionView === 'fep:CollectionView')) {
         return existingContext;
@@ -174,7 +283,11 @@ module.exports = {
       return [...values, FEP_CONTEXT];
     },
 
-    async assembleCollectionViews(ctx, { collectionUri, webId }) {
+    async assembleCollectionViews(
+      this: CollectionViewsServiceThis,
+      ctx: CollectionViewsContext,
+      { collectionUri, webId }: { collectionUri: string; webId: string }
+    ) {
       const owner = await this.resolveCollectionOwner(ctx, collectionUri);
       const definitions = this.getStaticViewDefinitions({ collectionUri, owner });
       if (definitions.length === 0) {
@@ -183,7 +296,7 @@ module.exports = {
 
       const materialized = await this.materializeCollectionItems(ctx, { collectionUri, webId });
 
-      const views = [];
+      const views: CollectionView[] = [];
       for (const definition of definitions) {
         const filtered = await this.applyViewDefinition(ctx, {
           definition,
@@ -196,7 +309,7 @@ module.exports = {
           ...item,
           __viewId: viewUri
         }));
-        const itemUris = orderedItems.map(item => item.__itemUri).filter(Boolean);
+        const itemUris = orderedItems.map(item => item.__itemUri).filter(Boolean) as string[];
         const itemsPerPage = materialized.options.itemsPerPage || FALLBACK_ITEMS_PER_PAGE;
         const firstCursor = itemUris[0];
         const lastCursor = itemUris[itemUris.length - 1];
@@ -220,7 +333,7 @@ module.exports = {
       return { collectionUri, views };
     },
 
-    async resolveCollectionOwner(ctx, collectionUri) {
+    async resolveCollectionOwner(ctx: CollectionViewsContext, collectionUri: string) {
       const maybeInbox = /\/inbox\/?$/.test(collectionUri);
       const maybeOutbox = /\/outbox\/?$/.test(collectionUri);
       if (!maybeInbox && !maybeOutbox) return null;
@@ -235,14 +348,14 @@ module.exports = {
       }
     },
 
-    getStaticViewDefinitions({ collectionUri, owner }) {
+    getStaticViewDefinitions({ collectionUri, owner }: { collectionUri: string; owner: unknown }) {
       const isInbox = /\/inbox\/?$/.test(collectionUri);
       if (!isInbox) return [];
 
       const ownerUri = normalizeString(owner);
       const coworkersCollection = ownerUri ? `${ownerUri}/friends/coworkers` : null;
 
-      const definitions = [
+      const definitions: ViewDefinition[] = [
         {
           slug: 'likes',
           name: 'Likes',
@@ -300,11 +413,15 @@ module.exports = {
       return definitions;
     },
 
-    async materializeCollectionItems(ctx, { collectionUri, webId }) {
+    async materializeCollectionItems(
+      this: CollectionViewsServiceThis,
+      ctx: CollectionViewsContext,
+      { collectionUri, webId }: { collectionUri: string; webId: string }
+    ) {
       const options = await this.getCollectionMetadata(ctx, collectionUri, webId);
       const itemUris = await this.fetchCollectionItemUris(ctx, collectionUri, options);
 
-      const items = [];
+      const items: ViewItem[] = [];
       for (const itemUri of itemUris) {
         const loaded = await this.loadItem(ctx, itemUri, webId);
         if (loaded) items.push(loaded);
@@ -313,9 +430,9 @@ module.exports = {
       return { options, items };
     },
 
-    async getCollectionMetadata(ctx, collectionUri, webId) {
+    async getCollectionMetadata(ctx: CollectionViewsContext, collectionUri: string, webId: string) {
       const dataset = extractDatasetFromUri(collectionUri);
-      const results = await ctx.call('triplestore.query', {
+      const results = await ctx.call<SparqlRow[]>('triplestore.query', {
         query: `
           PREFIX as: <https://www.w3.org/ns/activitystreams#>
           PREFIX semapps: <http://semapps.org/ns/core#>
@@ -337,7 +454,7 @@ module.exports = {
         throw new MoleculerError('Not found', 404, 'NOT_FOUND');
       }
 
-      const row = results[0];
+      const row = results[0] as SparqlRow;
       return {
         ordered: row.ordered?.value === 'true',
         itemsPerPage: row.itemsPerPage ? Number.parseInt(row.itemsPerPage.value, 10) : undefined,
@@ -346,14 +463,14 @@ module.exports = {
       };
     },
 
-    async fetchCollectionItemUris(ctx, collectionUri, options) {
+    async fetchCollectionItemUris(ctx: CollectionViewsContext, collectionUri: string, options: CollectionOptions) {
       const dataset = extractDatasetFromUri(collectionUri);
       const orderBy =
         options.ordered && options.sortPredicate
           ? `ORDER BY ${options.sortOrder === DESC_ORDER ? 'DESC' : 'ASC'}(?order)`
           : '';
 
-      const result = await ctx.call('triplestore.query', {
+      const result = await ctx.call<SparqlRow[]>('triplestore.query', {
         query: `
           PREFIX as: <https://www.w3.org/ns/activitystreams#>
           SELECT DISTINCT ?itemUri
@@ -371,10 +488,10 @@ module.exports = {
         dataset
       });
 
-      return result.filter(node => node.itemUri).map(node => node.itemUri.value);
+      return result.filter(node => node.itemUri).map(node => (node.itemUri as { value: string }).value);
     },
 
-    async loadItem(ctx, itemUri, webId) {
+    async loadItem(ctx: CollectionViewsContext, itemUri: string, webId: string) {
       const dataset = extractDatasetFromUri(itemUri);
 
       try {
@@ -386,16 +503,20 @@ module.exports = {
         });
 
         if (!isObject(item)) return null;
-        const normalized = { ...item, __itemUri: itemUri };
+        const normalized: ViewItem = { ...item, __itemUri: itemUri };
         delete normalized['@context'];
         return normalized;
       } catch (e) {
-        if (e.code === 403 || e.code === 404) return null;
+        if ((e as { code?: unknown }).code === 403 || (e as { code?: unknown }).code === 404) return null;
         throw e;
       }
     },
 
-    async applyViewDefinition(ctx, { definition, sourceItems, webId }) {
+    async applyViewDefinition(
+      this: CollectionViewsServiceThis,
+      ctx: CollectionViewsContext,
+      { definition, sourceItems }: { definition: ViewDefinition; sourceItems: ViewItem[]; webId: string }
+    ) {
       const filters = toArray(definition.filter);
       let filtered = sourceItems;
 
@@ -409,7 +530,7 @@ module.exports = {
             break;
           }
 
-          let targetUris = [];
+          let targetUris: string[] = [];
           try {
             targetUris = await this.fetchCollectionItemUris(ctx, targetCollection, {
               ordered: true,
@@ -419,7 +540,7 @@ module.exports = {
           } catch {
             targetUris = [];
           }
-          const targetSet = new Set(targetUris);
+          const targetSet = new Set<unknown>(targetUris);
 
           filtered = filtered.filter(item => {
             const values = this.getPathValues(item, filterShape.path);
@@ -435,7 +556,7 @@ module.exports = {
       return filtered;
     },
 
-    matchesPropertyShape(item, shape) {
+    matchesPropertyShape(this: CollectionViewsServiceThis, item: ViewItem, shape: FilterShape) {
       const values = this.getPathValues(item, shape.path);
 
       if (Object.prototype.hasOwnProperty.call(shape, 'hasValue')) {
@@ -443,20 +564,20 @@ module.exports = {
       }
 
       if (Object.prototype.hasOwnProperty.call(shape, 'minCount')) {
-        const minCount = Number.parseInt(shape.minCount, 10);
+        const minCount = Number.parseInt(shape.minCount as string, 10);
         if (Number.isFinite(minCount) && values.length < minCount) return false;
       }
 
       return true;
     },
 
-    getPathValues(item, pathSpec) {
+    getPathValues(item: unknown, pathSpec: ShapePath) {
       const path = Array.isArray(pathSpec) ? pathSpec : [pathSpec];
       if (!path.every(segment => typeof segment === 'string' && segment.length > 0)) return [];
 
-      let values = [item];
-      for (const segment of path) {
-        const next = [];
+      let values: unknown[] = [item];
+      for (const segment of path as string[]) {
+        const next: unknown[] = [];
         for (const value of values) {
           if (!isObject(value)) continue;
           const branch = value[segment];
@@ -476,7 +597,7 @@ module.exports = {
         .filter(v => v !== null && v !== undefined && v !== '');
     },
 
-    sortItems(items, sortShape) {
+    sortItems(this: CollectionViewsServiceThis, items: ViewItem[], sortShape: unknown) {
       if (!isObject(sortShape) || !sortShape.path) return [...items];
 
       const direction = sortShape.order === 'Ascending' ? 1 : -1;
@@ -501,7 +622,10 @@ module.exports = {
       });
     },
 
-    buildCollectionViewPage({ view, beforeEq, afterEq }) {
+    buildCollectionViewPage(
+      this: CollectionViewsServiceThis,
+      { view, beforeEq, afterEq }: { view: CollectionView; beforeEq?: string; afterEq?: string }
+    ) {
       const orderedItems = view.orderedItems;
       const cursors = view.orderedItemUris;
 
@@ -537,7 +661,7 @@ module.exports = {
 
       return {
         '@context': this.ensureFepContext('https://www.w3.org/ns/activitystreams'),
-        id: `${view.id}?${beforeEq ? 'beforeEq' : 'afterEq'}=${encodeURIComponent(beforeEq || afterEq)}`,
+        id: `${view.id}?${beforeEq ? 'beforeEq' : 'afterEq'}=${encodeURIComponent((beforeEq || afterEq) as string)}`,
         type: 'CollectionViewPage',
         partOf: view.id,
         orderedItems: this.sanitizeViewItems(pageWindow.items),
@@ -546,7 +670,16 @@ module.exports = {
       };
     },
 
-    selectPageWindow({ orderedItems, itemUris, itemsPerPage, beforeEq, afterEq }) {
+    selectPageWindow(
+      this: CollectionViewsServiceThis,
+      {
+        orderedItems,
+        itemUris,
+        itemsPerPage,
+        beforeEq,
+        afterEq
+      }: { orderedItems: ViewItem[]; itemUris: string[]; itemsPerPage: number; beforeEq?: string; afterEq?: string }
+    ) {
       const viewId = this.parseViewIdFromItems(orderedItems);
       const pageSize = Number.isFinite(itemsPerPage) && itemsPerPage > 0 ? itemsPerPage : FALLBACK_ITEMS_PER_PAGE;
       if (!orderedItems.length) {
@@ -584,11 +717,11 @@ module.exports = {
       };
     },
 
-    parseViewIdFromItems(orderedItems) {
+    parseViewIdFromItems(orderedItems: ViewItem[]) {
       return orderedItems[0]?.__viewId || null;
     },
 
-    sanitizeViewItems(items) {
+    sanitizeViewItems(items: ViewItem[]) {
       return items.map(item => {
         if (!isObject(item)) return item;
         const sanitized = { ...item };
@@ -599,3 +732,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default Fep5bf0CollectionViewsService;

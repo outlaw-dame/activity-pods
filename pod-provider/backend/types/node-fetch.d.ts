@@ -22,7 +22,7 @@ declare module 'node-fetch' {
   interface RequestInit {
     method?: string;
     headers?: Record<string, string>;
-    body?: string;
+    body?: string | NodeJS.ReadableStream;
     redirect?: 'follow' | 'manual' | 'error';
     signal?: AbortSignal;
     follow?: number;

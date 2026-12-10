@@ -1,22 +1,67 @@
-const dataModel = require('@rdfjs/data-model').default || require('@rdfjs/data-model');
-const namedNode = value => dataModel.namedNode(value);
-const triple = (subject, predicate, object) =>
-  dataModel.triple ? dataModel.triple(subject, predicate, object) : dataModel.quad(subject, predicate, object);
-const { MigrationService } = require('@semapps/migration');
-const { arrayOf } = require('@semapps/ldp');
-const { MIME_TYPES } = require('@semapps/mime-types');
-const CONFIG = require('../../config/config');
+import { createRequire } from 'node:module';
+import { MigrationService } from '@semapps/migration';
+import { arrayOf } from '@semapps/ldp';
+import { MIME_TYPES } from '@semapps/mime-types';
 
-module.exports = {
+/** The parts of the @rdfjs/data-model factory the actions use. */
+interface RdfDataModel {
+  namedNode: (value: string) => unknown;
+  triple?: (subject: unknown, predicate: unknown, object: unknown) => unknown;
+  quad: (subject: unknown, predicate: unknown, object: unknown) => unknown;
+}
+/** An account, as auth.account.find returns it. */
+interface Account {
+  '@id'?: string;
+  webId: string;
+  username: string;
+  version?: string;
+  [key: string]: unknown;
+}
+/** A JSON-LD resource, as the LDP actions return it. */
+type JsonLdResource = Record<string, unknown> & { id: string };
+/** The parts of a Moleculer Context the actions use. */
+interface MigrationContext {
+  params: { username: string; version: string };
+  meta: { dataset?: string; webId?: string; skipObjectsWatcher?: boolean };
+  call: <T = unknown>(action: string, params?: Record<string, unknown>, opts?: Record<string, unknown>) => Promise<T>;
+}
+/** The parts of the service the actions use. */
+interface MigrationServiceThis {
+  logger: {
+    info: (message: string) => void;
+    warn: (message: string) => void;
+  };
+  actions: {
+    addAuthorizationAgent: (params: Record<string, unknown>, opts: { parentCtx: MigrationContext }) => Promise<unknown>;
+    generateRegistries: (params: Record<string, unknown>, opts: { parentCtx: MigrationContext }) => Promise<unknown>;
+    generateAuthorizations: (
+      params: Record<string, unknown>,
+      opts: { parentCtx: MigrationContext }
+    ) => Promise<unknown>;
+  };
+}
+
+// @rdfjs/data-model is read with require(), as before: under Jest, an .mts file's default import of an ES module
+// package gets the whole module instead of its default export. config/config.js is still CommonJS.
+const require = createRequire(import.meta.url);
+const dataModel = (require('@rdfjs/data-model').default || require('@rdfjs/data-model')) as RdfDataModel;
+const namedNode = (value: string) => dataModel.namedNode(value);
+const triple = (subject: unknown, predicate: unknown, object: unknown) =>
+  dataModel.triple ? dataModel.triple(subject, predicate, object) : dataModel.quad(subject, predicate, object);
+const CONFIG = require('../../config/config.js') as { BASE_URL: string };
+
+export const Migration2_0_5Service = {
   name: 'migration-2-0-5',
   mixins: [MigrationService],
   settings: {
     baseUrl: CONFIG.BASE_URL
   },
   actions: {
-    async migrate(ctx) {
+    async migrate(this: MigrationServiceThis, ctx: MigrationContext) {
       const { username, version } = ctx.params;
-      const accounts = await ctx.call('auth.account.find', { query: username === '*' ? undefined : { username } });
+      const accounts = await ctx.call<Account[]>('auth.account.find', {
+        query: username === '*' ? undefined : { username }
+      });
 
       for (const account of accounts) {
         if (account.version === version) {
@@ -45,9 +90,11 @@ module.exports = {
         }
       }
     },
-    async addAuthorizationAgent(ctx) {
+    async addAuthorizationAgent(this: MigrationServiceThis, ctx: MigrationContext) {
       const { username } = ctx.params;
-      const accounts = await ctx.call('auth.account.find', { query: username === '*' ? undefined : { username } });
+      const accounts = await ctx.call<Account[]>('auth.account.find', {
+        query: username === '*' ? undefined : { username }
+      });
 
       for (const { webId } of accounts) {
         const authAgentExist = await ctx.call('auth-agent.exist', { webId });
@@ -58,10 +105,10 @@ module.exports = {
           await ctx.call('auth-agent.initializeResource', { webId });
         }
 
-        const authAgent = await ctx.call('auth-agent.get', { webId });
+        const authAgent = await ctx.call<JsonLdResource>('auth-agent.get', { webId });
 
-        const appRegistrationsContainer = await ctx.call('app-registrations.list', { webId });
-        const appRegistrations = arrayOf(appRegistrationsContainer['ldp:contains']);
+        const appRegistrationsContainer = await ctx.call<Record<string, unknown>>('app-registrations.list', { webId });
+        const appRegistrations = arrayOf(appRegistrationsContainer['ldp:contains']) as JsonLdResource[];
 
         for (const appRegistration of appRegistrations) {
           this.logger.info(
@@ -82,9 +129,11 @@ module.exports = {
         }
       }
     },
-    async generateRegistries(ctx) {
+    async generateRegistries(this: MigrationServiceThis, ctx: MigrationContext) {
       const { username } = ctx.params;
-      const accounts = await ctx.call('auth.account.find', { query: username === '*' ? undefined : { username } });
+      const accounts = await ctx.call<Account[]>('auth.account.find', {
+        query: username === '*' ? undefined : { username }
+      });
 
       for (const { webId } of accounts) {
         const registrySetExist = await ctx.call('registry-set.exist', { webId });
@@ -110,8 +159,10 @@ module.exports = {
           this.logger.info(`Creating AgentRegistry for ${webId}`);
           await ctx.call('agent-registry.initializeResource', { webId });
 
-          const appRegistrationsContainer = await ctx.call('app-registrations.list', { webId });
-          const appRegistrations = arrayOf(appRegistrationsContainer['ldp:contains']);
+          const appRegistrationsContainer = await ctx.call<Record<string, unknown>>('app-registrations.list', {
+            webId
+          });
+          const appRegistrations = arrayOf(appRegistrationsContainer['ldp:contains']) as JsonLdResource[];
 
           for (const appRegistration of appRegistrations) {
             this.logger.info(
@@ -125,25 +176,27 @@ module.exports = {
         }
       }
     },
-    async generateAuthorizations(ctx) {
+    async generateAuthorizations(this: MigrationServiceThis, ctx: MigrationContext) {
       const { username } = ctx.params;
-      const accounts = await ctx.call('auth.account.find', { query: username === '*' ? undefined : { username } });
+      const accounts = await ctx.call<Account[]>('auth.account.find', {
+        query: username === '*' ? undefined : { username }
+      });
 
       for (const { webId } of accounts) {
         this.logger.info(`Generating authorizations for ${webId}...`);
 
         const authAgentUri = await ctx.call('auth-agent.getResourceUri', { webId });
 
-        const accessGrantsContainer = await ctx.call('access-grants.list', { webId });
-        const accessGrants = arrayOf(accessGrantsContainer['ldp:contains']);
+        const accessGrantsContainer = await ctx.call<Record<string, unknown>>('access-grants.list', { webId });
+        const accessGrants = arrayOf(accessGrantsContainer['ldp:contains']) as JsonLdResource[];
 
         for (const accessGrant of accessGrants) {
-          let dataAuthorizationsUris = [];
+          const dataAuthorizationsUris: unknown[] = [];
 
           for (const dataGrantUri of arrayOf(accessGrant['interop:hasDataGrant'])) {
-            const dataGrant = await ctx.call('data-grants.get', { resourceUri: dataGrantUri, webId });
+            const dataGrant = await ctx.call<JsonLdResource>('data-grants.get', { resourceUri: dataGrantUri, webId });
 
-            const dataAuthorization = await ctx.call('data-authorizations.getByAccessNeed', {
+            const dataAuthorization = await ctx.call<JsonLdResource | null>('data-authorizations.getByAccessNeed', {
               accessNeedUri: dataGrant['interop:satisfiesAccessNeed'],
               appUri: dataGrant['interop:grantee'],
               podOwner: webId
@@ -207,3 +260,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default Migration2_0_5Service;

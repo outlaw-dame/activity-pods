@@ -1,16 +1,60 @@
-const fetch = require('node-fetch');
-const { MoleculerError } = require('moleculer').Errors;
+import fetch from 'node-fetch';
+import type { RequestInit, Response } from 'node-fetch';
+import moleculer from 'moleculer';
 
-function sleep(ms) {
+/** A JSON answer of a PDS. */
+type JsonObject = Record<string, unknown>;
+/** The parameters of the actions. */
+interface BlobTransferParams {
+  oldPdsUrl: string;
+  newPdsUrl: string;
+  did: string;
+  accessToken: string;
+  cursor?: string | null;
+  candidates?: string[];
+  cid: string;
+  sourceAccessToken: string;
+  targetAccessToken: string;
+  requiredCompletionRatio?: number;
+}
+/** A page of blob CIDs, as listSourceBlobs and listMissingTargetBlobs return it. */
+interface BlobPage {
+  cids: string[];
+  cursor: string | null;
+}
+/** The parts of a Moleculer Context the actions use. */
+interface BlobTransferContext {
+  params: BlobTransferParams;
+  call: <T = unknown>(action: string, params?: object) => Promise<T>;
+}
+/** The parts of the service the actions and the methods use. */
+interface BlobTransferServiceThis {
+  settings: {
+    timeoutMs: number;
+    maxAttempts: number;
+    baseDelayMs: number;
+    backoffFactor: number;
+    maxDelayMs: number;
+    pageLimit: number;
+    allowHttpLocalhost: boolean;
+  };
+  fetchJsonWithRetry: (url: string, options: RequestInit, errorCode: string) => Promise<JsonObject>;
+  normalizeDid: (did: unknown) => string;
+  normalizePdsUrl: (rawUrl: unknown) => string;
+}
+
+const { MoleculerError } = moleculer.Errors;
+
+function sleep(ms: number) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-function isTransientStatus(status) {
+function isTransientStatus(status: number) {
   return status === 408 || status === 425 || status === 429 || status >= 500;
 }
 
-function isTransientNetworkError(error) {
-  const code = String(error?.code || '').toUpperCase();
+function isTransientNetworkError(error: unknown) {
+  const code = String((error as { code?: unknown } | null | undefined)?.code || '').toUpperCase();
   return (
     code === 'ECONNRESET' ||
     code === 'ECONNREFUSED' ||
@@ -21,18 +65,18 @@ function isTransientNetworkError(error) {
   );
 }
 
-function fullJitterDelayMs(baseMs, factor, attempt, capMs) {
+function fullJitterDelayMs(baseMs: number, factor: number, attempt: number, capMs: number) {
   const exp = Math.min(capMs, Math.floor(baseMs * Math.pow(factor, attempt - 1)));
   return Math.floor(Math.random() * Math.max(1, exp));
 }
 
-function sanitizeErrorMessage(message) {
+function sanitizeErrorMessage(message: unknown) {
   return String(message || 'Blob transfer failed')
     .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/g, 'Bearer [redacted]')
     .replace(/[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}/g, '[redacted-jwt]');
 }
 
-module.exports = {
+export const AtprotoBlobTransferService = {
   name: 'atproto-blob-transfer',
 
   settings: {
@@ -54,7 +98,7 @@ module.exports = {
         accessToken: { type: 'string', min: 20 },
         cursor: { type: 'string', optional: true }
       },
-      async handler(ctx) {
+      async handler(this: BlobTransferServiceThis, ctx: BlobTransferContext) {
         const oldPdsUrl = this.normalizePdsUrl(ctx.params.oldPdsUrl);
         const did = this.normalizeDid(ctx.params.did);
 
@@ -72,7 +116,9 @@ module.exports = {
         }, 'ATPROTO_MIGRATION_BLOB_TRANSFER_FAILED');
 
         return {
-          cids: Array.isArray(json.cids) ? json.cids.filter(cid => typeof cid === 'string' && cid.length > 0) : [],
+          cids: Array.isArray(json.cids)
+            ? json.cids.filter((cid: unknown) => typeof cid === 'string' && cid.length > 0)
+            : [],
           cursor: typeof json.cursor === 'string' && json.cursor ? json.cursor : null
         };
       }
@@ -86,14 +132,14 @@ module.exports = {
         cursor: { type: 'string', optional: true },
         candidates: { type: 'array', items: 'string', optional: true }
       },
-      async handler(ctx) {
+      async handler(this: BlobTransferServiceThis, ctx: BlobTransferContext) {
         const newPdsUrl = this.normalizePdsUrl(ctx.params.newPdsUrl);
         const endpoint = new URL('/xrpc/com.atproto.repo.listMissingBlobs', newPdsUrl);
         endpoint.searchParams.set('did', this.normalizeDid(ctx.params.did));
         endpoint.searchParams.set('limit', String(this.settings.pageLimit));
         if (ctx.params.cursor) endpoint.searchParams.set('cursor', String(ctx.params.cursor));
 
-        const options = {
+        const options: RequestInit = {
           method: 'POST',
           headers: {
             accept: 'application/json',
@@ -112,7 +158,9 @@ module.exports = {
         );
 
         return {
-          cids: Array.isArray(json.cids) ? json.cids.filter(cid => typeof cid === 'string' && cid.length > 0) : [],
+          cids: Array.isArray(json.cids)
+            ? json.cids.filter((cid: unknown) => typeof cid === 'string' && cid.length > 0)
+            : [],
           cursor: typeof json.cursor === 'string' && json.cursor ? json.cursor : null
         };
       }
@@ -127,7 +175,7 @@ module.exports = {
         sourceAccessToken: { type: 'string', min: 20 },
         targetAccessToken: { type: 'string', min: 20 }
       },
-      async handler(ctx) {
+      async handler(this: BlobTransferServiceThis, ctx: BlobTransferContext) {
         const oldPdsUrl = this.normalizePdsUrl(ctx.params.oldPdsUrl);
         const newPdsUrl = this.normalizePdsUrl(ctx.params.newPdsUrl);
         const did = this.normalizeDid(ctx.params.did);
@@ -139,7 +187,7 @@ module.exports = {
 
         const targetEndpoint = new URL('/xrpc/com.atproto.repo.uploadBlob', newPdsUrl).toString();
 
-        let lastError = null;
+        let lastError: unknown = null;
 
         for (let attempt = 1; attempt <= this.settings.maxAttempts; attempt += 1) {
           const sourceController = new AbortController();
@@ -169,7 +217,7 @@ module.exports = {
 
             const uploadController = new AbortController();
             const uploadTimer = setTimeout(() => uploadController.abort(), this.settings.timeoutMs);
-            let uploadRes;
+            let uploadRes: Response;
             try {
               uploadRes = await fetch(targetEndpoint, {
                 method: 'POST',
@@ -186,7 +234,7 @@ module.exports = {
             }
 
             const text = await uploadRes.text();
-            let json = {};
+            let json: { blob?: { ref?: { $link?: unknown }; cid?: unknown } } = {};
             try {
               json = text ? JSON.parse(text) : {};
             } catch {
@@ -234,7 +282,7 @@ module.exports = {
             if (error instanceof MoleculerError) throw error;
 
             throw new MoleculerError(
-              sanitizeErrorMessage(error?.message || 'Blob copy failed'),
+              sanitizeErrorMessage((error as Error | null | undefined)?.message || 'Blob copy failed'),
               502,
               'ATPROTO_MIGRATION_BLOB_TRANSFER_FAILED'
             );
@@ -244,7 +292,7 @@ module.exports = {
         }
 
         throw new MoleculerError(
-          sanitizeErrorMessage(lastError?.message || 'Blob copy failed after retries'),
+          sanitizeErrorMessage((lastError as Error | null | undefined)?.message || 'Blob copy failed after retries'),
           502,
           'ATPROTO_MIGRATION_BLOB_TRANSFER_FAILED'
         );
@@ -260,18 +308,18 @@ module.exports = {
         targetAccessToken: { type: 'string', min: 20 },
         requiredCompletionRatio: { type: 'number', optional: true }
       },
-      async handler(ctx) {
+      async handler(this: BlobTransferServiceThis, ctx: BlobTransferContext) {
         const ratio = Number.isFinite(Number(ctx.params.requiredCompletionRatio))
           ? Math.max(0, Math.min(Number(ctx.params.requiredCompletionRatio), 1))
           : 1;
 
-        let sourceCursor = null;
+        let sourceCursor: string | null = null;
         let copiedCount = 0;
-        const failedCids = [];
+        const failedCids: string[] = [];
         let sourceCount = 0;
 
         do {
-          const sourcePage = await ctx.call('atproto-blob-transfer.listSourceBlobs', {
+          const sourcePage: BlobPage = await ctx.call<BlobPage>('atproto-blob-transfer.listSourceBlobs', {
             oldPdsUrl: ctx.params.oldPdsUrl,
             did: ctx.params.did,
             accessToken: ctx.params.sourceAccessToken,
@@ -285,7 +333,7 @@ module.exports = {
             continue;
           }
 
-          const missing = await ctx.call('atproto-blob-transfer.listMissingTargetBlobs', {
+          const missing = await ctx.call<BlobPage>('atproto-blob-transfer.listMissingTargetBlobs', {
             newPdsUrl: ctx.params.newPdsUrl,
             did: ctx.params.did,
             accessToken: ctx.params.targetAccessToken,
@@ -303,7 +351,7 @@ module.exports = {
                 targetAccessToken: ctx.params.targetAccessToken
               });
               copiedCount += 1;
-            } catch (_error) {
+            } catch {
               failedCids.push(cid);
             }
           }
@@ -325,8 +373,8 @@ module.exports = {
   },
 
   methods: {
-    async fetchJsonWithRetry(url, options, errorCode) {
-      let lastError = null;
+    async fetchJsonWithRetry(this: BlobTransferServiceThis, url: string, options: RequestInit, errorCode: string) {
+      let lastError: unknown = null;
 
       for (let attempt = 1; attempt <= this.settings.maxAttempts; attempt += 1) {
         const controller = new AbortController();
@@ -339,7 +387,7 @@ module.exports = {
           });
 
           const text = await response.text();
-          let json = {};
+          let json: JsonObject = {};
           try {
             json = text ? JSON.parse(text) : {};
           } catch {
@@ -368,7 +416,7 @@ module.exports = {
 
           if (error instanceof MoleculerError) throw error;
           throw new MoleculerError(
-            sanitizeErrorMessage(error?.message || 'ATProto request failed'),
+            sanitizeErrorMessage((error as Error | null | undefined)?.message || 'ATProto request failed'),
             502,
             errorCode
           );
@@ -378,13 +426,15 @@ module.exports = {
       }
 
       throw new MoleculerError(
-        sanitizeErrorMessage(lastError?.message || 'ATProto request failed after retries'),
+        sanitizeErrorMessage(
+          (lastError as Error | null | undefined)?.message || 'ATProto request failed after retries'
+        ),
         502,
         errorCode
       );
     },
 
-    normalizeDid(did) {
+    normalizeDid(did: unknown) {
       const normalized = String(did || '').trim();
       if (!/^did:(plc|web):[A-Za-z0-9._:%-]+$/.test(normalized)) {
         throw new MoleculerError('Invalid DID', 400, 'ATPROTO_MIGRATION_BLOB_TRANSFER_FAILED');
@@ -392,11 +442,11 @@ module.exports = {
       return normalized;
     },
 
-    normalizePdsUrl(rawUrl) {
-      let parsed;
+    normalizePdsUrl(this: BlobTransferServiceThis, rawUrl: unknown) {
+      let parsed: URL;
       try {
         parsed = new URL(String(rawUrl || '').trim());
-      } catch (_error) {
+      } catch {
         throw new MoleculerError('Invalid PDS URL', 400, 'ATPROTO_MIGRATION_BLOB_TRANSFER_FAILED');
       }
 
@@ -421,3 +471,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default AtprotoBlobTransferService;

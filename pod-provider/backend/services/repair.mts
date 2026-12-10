@@ -1,23 +1,71 @@
-const urlJoin = require('url-join');
-const { arrayOf, getParentContainerUri } = require('@semapps/ldp');
-const dataModel = require('@rdfjs/data-model').default || require('@rdfjs/data-model');
-const namedNode = value => dataModel.namedNode(value);
-const triple = (subject, predicate, object) =>
+import { createRequire } from 'node:module';
+import urlJoin from 'url-join';
+import { arrayOf, getParentContainerUri } from '@semapps/ldp';
+import { MIME_TYPES } from '@semapps/mime-types';
+
+/** The parts of the @rdfjs/data-model factory the actions use. */
+interface RdfDataModel {
+  namedNode: (value: string) => unknown;
+  triple?: (subject: unknown, predicate: unknown, object: unknown) => unknown;
+  quad: (subject: unknown, predicate: unknown, object: unknown) => unknown;
+}
+/** A Pod account, as auth.account.find returns it. */
+interface Account {
+  username: string;
+  webId: string;
+}
+/** An LDP container, as the list actions return it. */
+interface Container {
+  'ldp:contains'?: unknown;
+}
+/** A registered container, as ldp.registry.list returns it. */
+interface RegisteredContainer {
+  path: string;
+  permissions?: unknown;
+}
+/** A profile, as profiles.profile.list returns it. */
+interface Profile {
+  id: string;
+  'vcard:given-name'?: unknown;
+}
+/** A row of a SPARQL SELECT answer read as JSON. */
+interface CollectionRow {
+  objectUri: { value: string };
+  collectionUri: { value: string };
+}
+/** The parts of a Moleculer Context the actions use. */
+interface RepairContext {
+  params: { username: string; appUri?: string; oldBaseUrl?: string; newBaseUrl?: string };
+  meta: { dataset?: string; webId?: string };
+  call: <T = unknown>(action: string, params?: Record<string, unknown>, opts?: Record<string, unknown>) => Promise<T>;
+}
+/** The parts of the service the actions use. */
+interface RepairServiceThis {
+  logger: { info: (message: string) => void };
+}
+
+// @rdfjs/data-model is read with require(), as before: under Jest, an .mts file's default import of an ES module
+// package gets the whole module instead of its default export.
+const require = createRequire(import.meta.url);
+const dataModel = (require('@rdfjs/data-model').default || require('@rdfjs/data-model')) as RdfDataModel;
+const namedNode = (value: string) => dataModel.namedNode(value);
+const triple = (subject: unknown, predicate: unknown, object: unknown) =>
   dataModel.triple ? dataModel.triple(subject, predicate, object) : dataModel.quad(subject, predicate, object);
-const { MIME_TYPES } = require('@semapps/mime-types');
 
 /**
  * Service to repair Pods data
  */
-module.exports = {
+export const RepairService = {
   name: 'repair',
   actions: {
     /**
      * Install application with required access needs for the given users
      */
-    async installApp(ctx) {
+    async installApp(this: RepairServiceThis, ctx: RepairContext) {
       const { username, appUri } = ctx.params;
-      const accounts = await ctx.call('auth.account.find', { query: username === '*' ? undefined : { username } });
+      const accounts = await ctx.call<Account[]>('auth.account.find', {
+        query: username === '*' ? undefined : { username }
+      });
 
       for (const { username: dataset, webId } of accounts) {
         ctx.meta.dataset = dataset;
@@ -43,9 +91,11 @@ module.exports = {
     /**
      * Delete all app registrations for the given user
      */
-    async deleteAppRegistrations(ctx) {
+    async deleteAppRegistrations(this: RepairServiceThis, ctx: RepairContext) {
       const { username } = ctx.params;
-      const accounts = await ctx.call('auth.account.find', { query: username === '*' ? undefined : { username } });
+      const accounts = await ctx.call<Account[]>('auth.account.find', {
+        query: username === '*' ? undefined : { username }
+      });
 
       for (const { webId, username: dataset } of accounts) {
         ctx.meta.dataset = dataset;
@@ -53,9 +103,9 @@ module.exports = {
 
         this.logger.info(`Deleting app registrations of ${webId}...`);
 
-        const container = await ctx.call('app-registrations.list', { webId });
+        const container = await ctx.call<Container>('app-registrations.list', { webId });
 
-        for (let appRegistration of arrayOf(container['ldp:contains'])) {
+        for (const appRegistration of arrayOf(container['ldp:contains'])) {
           this.logger.info(`Deleting app ${appRegistration['interop:registeredAgent']}...`);
           await ctx.call('app-registrations.delete', { resourceUri: appRegistration.id, webId });
         }
@@ -65,14 +115,16 @@ module.exports = {
      * Upgrade all existing applications, accepting all required access needs
      * TODO: find existing optional access needs, and grant them also
      */
-    async upgradeAllApps(ctx) {
+    async upgradeAllApps(this: RepairServiceThis, ctx: RepairContext) {
       const { username } = ctx.params;
-      const accounts = await ctx.call('auth.account.find', { query: username === '*' ? undefined : { username } });
+      const accounts = await ctx.call<Account[]>('auth.account.find', {
+        query: username === '*' ? undefined : { username }
+      });
 
       for (const { webId } of accounts) {
-        const container = await ctx.call('applications.list', { webId });
+        const container = await ctx.call<Container>('applications.list', { webId });
 
-        for (let application of arrayOf(container['ldp:contains'])) {
+        for (const application of arrayOf(container['ldp:contains'])) {
           this.logger.info(`Upgrading app ${application.id} for ${webId}...`);
 
           await ctx.call(
@@ -89,15 +141,17 @@ module.exports = {
     /**
      * Create missing containers for the given user
      */
-    async createMissingContainers(ctx) {
+    async createMissingContainers(this: RepairServiceThis, ctx: RepairContext) {
       const { username } = ctx.params;
-      const accounts = await ctx.call('auth.account.find', { query: username === '*' ? undefined : { username } });
+      const accounts = await ctx.call<Account[]>('auth.account.find', {
+        query: username === '*' ? undefined : { username }
+      });
 
       for (const { webId, username: dataset } of accounts) {
         ctx.meta.dataset = dataset;
-        const storageUrl = await ctx.call('solid-storage.getUrl', { webId });
+        const storageUrl = await ctx.call<string>('solid-storage.getUrl', { webId });
 
-        const registeredContainers = await ctx.call('ldp.registry.list');
+        const registeredContainers = await ctx.call<Record<string, RegisteredContainer>>('ldp.registry.list');
         for (const container of Object.values(registeredContainers)) {
           const containerUri = urlJoin(storageUrl, container.path);
           const containerExist = await ctx.call('ldp.container.exist', { containerUri, webId });
@@ -115,9 +169,11 @@ module.exports = {
     /**
      * Ensure there is no orphan container
      */
-    async attachAllContainersToParent(ctx) {
+    async attachAllContainersToParent(this: RepairServiceThis, ctx: RepairContext) {
       const { username } = ctx.params;
-      const accounts = await ctx.call('auth.account.find', { query: username === '*' ? undefined : { username } });
+      const accounts = await ctx.call<Account[]>('auth.account.find', {
+        query: username === '*' ? undefined : { username }
+      });
 
       for (const { webId, username: dataset } of accounts) {
         ctx.meta.dataset = dataset;
@@ -125,7 +181,7 @@ module.exports = {
 
         this.logger.info(`Attaching all containers of ${webId}...`);
 
-        const containersUris = await ctx.call('ldp.container.getAll', { dataset });
+        const containersUris = await ctx.call<string[]>('ldp.container.getAll', { dataset });
 
         for (const containerUri of containersUris) {
           // Ignore root container
@@ -143,9 +199,11 @@ module.exports = {
         }
       }
     },
-    async deleteEmptyCollections(ctx) {
+    async deleteEmptyCollections(this: RepairServiceThis, ctx: RepairContext) {
       const { username } = ctx.params;
-      const accounts = await ctx.call('auth.account.find', { query: username === '*' ? undefined : { username } });
+      const accounts = await ctx.call<Account[]>('auth.account.find', {
+        query: username === '*' ? undefined : { username }
+      });
 
       for (const { webId, username: dataset } of accounts) {
         ctx.meta.dataset = dataset;
@@ -155,13 +213,13 @@ module.exports = {
         const attachPredicates = ['likes', 'replies'];
 
         for (let attachPredicate of attachPredicates) {
-          attachPredicate = await ctx.call('jsonld.parser.expandPredicate', { predicate: attachPredicate });
+          attachPredicate = await ctx.call<string>('jsonld.parser.expandPredicate', { predicate: attachPredicate });
 
           this.logger.info(
             `Getting all collections in dataset ${dataset} attached with predicate ${attachPredicate}...`
           );
 
-          const results = await ctx.call('triplestore.query', {
+          const results = await ctx.call<CollectionRow[]>('triplestore.query', {
             query: `
             SELECT ?objectUri ?collectionUri
             WHERE {
@@ -175,7 +233,10 @@ module.exports = {
             dataset
           });
 
-          for (const [objectUri, collectionUri] of results.map(r => [r.objectUri.value, r.collectionUri.value])) {
+          for (const [objectUri, collectionUri] of results.map((r): [string, string] => [
+            r.objectUri.value,
+            r.collectionUri.value
+          ])) {
             const isEmpty = await ctx.call('activitypub.collection.isEmpty', { collectionUri });
             if (isEmpty) {
               const exist = await ctx.call('ldp.resource.exist', { resourceUri: collectionUri, webId: 'system' });
@@ -193,16 +254,18 @@ module.exports = {
         }
       }
     },
-    async deleteDoubleNameFromProfiles(ctx) {
+    async deleteDoubleNameFromProfiles(this: RepairServiceThis, ctx: RepairContext) {
       const { username } = ctx.params;
-      const accounts = await ctx.call('auth.account.find', { query: username === '*' ? undefined : { username } });
+      const accounts = await ctx.call<Account[]>('auth.account.find', {
+        query: username === '*' ? undefined : { username }
+      });
 
       for (const { webId, username: dataset } of accounts) {
         this.logger.info(`Inspecting Pod of ${webId}...`);
         ctx.meta.dataset = dataset;
         ctx.meta.webId = webId;
 
-        const container = await ctx.call('profiles.profile.list');
+        const container = await ctx.call<{ 'ldp:contains': Profile[] }>('profiles.profile.list');
 
         for (const profile of container['ldp:contains']) {
           if (profile['vcard:given-name'] && Array.isArray(profile['vcard:given-name'])) {
@@ -229,9 +292,11 @@ module.exports = {
         }
       }
     },
-    async changeBaseUrl(ctx) {
+    async changeBaseUrl(this: RepairServiceThis, ctx: RepairContext) {
       const { username, oldBaseUrl, newBaseUrl } = ctx.params;
-      const accounts = await ctx.call('auth.account.find', { query: username === '*' ? undefined : { username } });
+      const accounts = await ctx.call<Account[]>('auth.account.find', {
+        query: username === '*' ? undefined : { username }
+      });
 
       for (const { username: dataset } of accounts) {
         this.logger.info(`Changing base URL for dataset ${dataset}...`);
@@ -327,3 +392,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default RepairService;

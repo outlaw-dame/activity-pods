@@ -1,17 +1,179 @@
-'use strict';
-
-const crypto = require('crypto');
-const Redis = require('ioredis');
-const { MIME_TYPES } = require('@semapps/mime-types');
-const { sanitizeSparqlQuery } = require('@semapps/triplestore');
-const CONFIG = require('../config/config');
-const { isProviderOwnedUri, partitionProviderUris } = require('../utils/activitypub-provider-uri.mts');
-const {
+import { createRequire } from 'node:module';
+import crypto from 'node:crypto';
+import Redis from 'ioredis';
+import { MIME_TYPES } from '@semapps/mime-types';
+import { sanitizeSparqlQuery } from '@semapps/triplestore';
+import { isProviderOwnedUri, partitionProviderUris } from '../utils/activitypub-provider-uri.mts';
+import {
   buildDeliveryPlanV1,
   mapWithConcurrency,
   resolveLocalFollowersUri,
   resolveLocalOutboxUri
-} = require('../utils/activitypub-delivery-planner.mts');
+} from '../utils/activitypub-delivery-planner.mts';
+
+/** The configuration the service reads. */
+interface ReconcilerConfig {
+  ACTIVITYPUB_REMOTE_DELIVERY_MODE?: unknown;
+  BASE_URL: string;
+  QUEUE_SERVICE_URL: string;
+  ACTIVITYPUB_DELIVERY_RECONCILIATION_INTERVAL_MS: unknown;
+  ACTIVITYPUB_DELIVERY_RECONCILIATION_INITIAL_DELAY_MS: unknown;
+  ACTIVITYPUB_DELIVERY_RECONCILIATION_LOOKBACK_MS: unknown;
+  ACTIVITYPUB_DELIVERY_RECONCILIATION_ACCOUNT_BATCH_SIZE: unknown;
+  ACTIVITYPUB_DELIVERY_RECONCILIATION_MAX_ACTIVITIES_PER_ACCOUNT: unknown;
+  ACTIVITYPUB_DELIVERY_RECONCILIATION_CONCURRENCY: unknown;
+  AUTH_ACCOUNTS_DATASET: string;
+}
+/** A reference to an ActivityStreams object: its URI, or the object with its id. */
+interface EntityRef {
+  id?: string;
+  '@id'?: string;
+}
+/** An ActivityPub activity, as the service reads it. */
+interface Activity {
+  actor?: string | EntityRef;
+  type?: unknown;
+  '@type'?: unknown;
+  published?: unknown;
+  object?: unknown;
+  to?: unknown;
+  cc?: unknown;
+  audience?: unknown;
+  [key: string]: unknown;
+}
+/** A row of a SPARQL SELECT answer read as JSON. */
+type SparqlRow = Record<string, { value?: unknown } | undefined> | null | undefined;
+/** A local account, as the account queries return it. */
+interface LocalAccount {
+  '@id': string;
+  webId: string;
+  username: string;
+}
+/** A blind recipient snapshot. */
+interface BlindSnapshot {
+  bto?: string[];
+  bcc?: string[];
+}
+/** An outbox page cursor. */
+interface ActivityCursor {
+  published: string;
+  activityUri: string;
+}
+/** The sender's followers, resolved once per account scan. */
+interface SenderFollowersSnapshot {
+  actorUri: string;
+  items: readonly string[] | null;
+  followersUri?: string;
+}
+/** What reconcileAccount answers. */
+interface AccountResult {
+  activitiesScanned: number;
+  handoffsRequeued: number;
+  failures: number;
+}
+/** The parts of a Moleculer Context the actions and methods use. */
+interface ReconcilerContext<P = unknown> {
+  params: P;
+  call: <T = unknown>(action: string, params?: object, opts?: object) => Promise<T>;
+}
+/** The reconciliation counters getStats answers. */
+interface ReconciliationStats {
+  runs: number;
+  accountsScanned: number;
+  activitiesScanned: number;
+  handoffsRequeued: number;
+  failures: number;
+  accountOffset: number;
+  accountCursor: string | null;
+  distributedLockSkips: number;
+  lastRunStartedAt: string | null;
+  lastRunCompletedAt: string | null;
+  lastError: string | null;
+}
+/** A logger method, as the service calls it. */
+type LogMethod = (message: string, detail?: Record<string, unknown>) => void;
+/** The parts of the service the lifecycle handlers, actions and methods use. */
+interface ActivityPubDeliveryReconcilerServiceThis {
+  settings: {
+    enabled: boolean;
+    baseUri: string;
+    queueServiceUrl: string;
+    intervalMs: unknown;
+    initialDelayMs: unknown;
+    lookbackMs: unknown;
+    accountBatchSize: unknown;
+    maxActivitiesPerAccount: unknown;
+    concurrency: unknown;
+    accountsDataset: string;
+    accountCursorKey: string;
+    reconciliationLockKey: string;
+    blindSnapshotPrefix: string;
+    blindSnapshotTtlSeconds: number;
+  };
+  logger: { error: LogMethod; info: LogMethod; warn: LogMethod; debug?: LogMethod };
+  broker: { call: (action: string, params: object, opts: object) => Promise<unknown> };
+  reconciliationTimer: ReturnType<typeof setInterval> | null;
+  reconciliationStartTimer: ReturnType<typeof setTimeout> | null;
+  reconciliationRedis: Redis | null;
+  reconciliationRunning: boolean;
+  reconciliationStats: ReconciliationStats;
+  loadBlindRecipientSnapshot: (activity: Activity) => Promise<BlindSnapshot | null>;
+  acquireDistributedLease: () => Promise<string | null>;
+  releaseDistributedLease: (token: string | null) => Promise<boolean>;
+  getAccountCursor: () => Promise<string | null>;
+  setAccountCursor: (cursor: string | null) => Promise<void>;
+  listAccountPage: (
+    ctx: ReconcilerContext,
+    options: { cursor: string | null; limit: unknown }
+  ) => Promise<{ accounts: LocalAccount[]; nextCursor: string | null }>;
+  findLocalAccountsByWebIds: (
+    ctx: ReconcilerContext,
+    webIds: unknown[] | null | undefined
+  ) => Promise<Map<string, LocalAccount>>;
+  resolveLocalOutboxUri: (ctx: ReconcilerContext, actorUri: unknown, dataset: unknown) => Promise<string>;
+  listOutboxActivityPage: (
+    ctx: ReconcilerContext,
+    options: {
+      outboxUri: string;
+      dataset: string;
+      cursor: ActivityCursor | null;
+      limit: unknown;
+      cutoffPublished: string;
+    }
+  ) => Promise<{ rows: SparqlRow[]; nextCursor: ActivityCursor | null }>;
+  listSenderFollowerUris: (
+    ctx: ReconcilerContext,
+    actorUri: string,
+    dataset: string,
+    collectionUri?: string | null
+  ) => Promise<string[]>;
+  resolveReconciliationRecipients: (
+    ctx: ReconcilerContext,
+    activity: Activity,
+    dataset: string,
+    senderFollowersSnapshot?: SenderFollowersSnapshot | null
+  ) => Promise<unknown[]>;
+  expandConcreteRecipients: (
+    ctx: ReconcilerContext,
+    activity: Activity,
+    recipients: unknown[] | null | undefined,
+    dataset: string,
+    senderFollowersSnapshot?: SenderFollowersSnapshot | null
+  ) => Promise<string[]>;
+  reconcileActivity: (
+    ctx: ReconcilerContext,
+    activity: Activity,
+    dataset: string,
+    senderFollowersSnapshot?: SenderFollowersSnapshot | null,
+    remoteDeliveryTargetSnapshot?: Map<unknown, unknown> | null,
+    localDeliveryTargetSnapshot?: Map<unknown, unknown> | null
+  ) => Promise<unknown>;
+  reconcileAccount: (ctx: ReconcilerContext, account: LocalAccount) => Promise<AccountResult>;
+}
+
+// config/config.js is still CommonJS.
+const require = createRequire(import.meta.url);
+const CONFIG = require('../config/config.js') as ReconcilerConfig;
 
 const ACCOUNT_CURSOR_KEY = 'apdm:delivery-reconciliation:account-keyset:v2';
 const RECONCILIATION_LOCK_KEY = 'apdm:delivery-reconciliation:lock:v1';
@@ -23,35 +185,43 @@ const LOCAL_ACCOUNT_MAX_WEBID_LENGTH = 4096;
 const PUBLIC_RECIPIENT_URIS = new Set(['https://www.w3.org/ns/activitystreams#Public', 'as:Public', 'Public']);
 
 function isExternalMode() {
-  return String(CONFIG.ACTIVITYPUB_REMOTE_DELIVERY_MODE || 'native').trim().toLowerCase() === 'external';
+  return (
+    String(CONFIG.ACTIVITYPUB_REMOTE_DELIVERY_MODE || 'native')
+      .trim()
+      .toLowerCase() === 'external'
+  );
 }
 
-function actorUriOf(activity) {
+function actorUriOf(activity: Activity): string | null {
   return typeof activity?.actor === 'string' ? activity.actor : activity?.actor?.id || activity?.actor?.['@id'] || null;
 }
 
-function entityId(value) {
+function entityId(value: unknown): string | null {
   if (typeof value === 'string') return value;
-  if (value && typeof value === 'object' && !Array.isArray(value)) return value.id || value['@id'] || null;
+  if (value && typeof value === 'object' && !Array.isArray(value))
+    return (value as EntityRef).id || (value as EntityRef)['@id'] || null;
   return null;
 }
 
-function normalizedStrings(value) {
+function normalizedStrings(value: unknown): string[] {
   const values = Array.isArray(value) ? value : [value];
-  return values.map(entityId).filter(item => typeof item === 'string' && item.length > 0).sort();
+  return values
+    .map(entityId)
+    .filter((item): item is string => typeof item === 'string' && item.length > 0)
+    .sort();
 }
 
-function recipientValues(value) {
+function recipientValues(value: unknown): unknown[] {
   if (value === null || value === undefined) return [];
   return Array.isArray(value) ? value : [value];
 }
 
-function activityTypeValues(activity) {
+function activityTypeValues(activity: Activity) {
   const raw = activity?.type ?? activity?.['@type'];
   return normalizedStrings(raw);
 }
 
-function blindSnapshotIdentity(activity) {
+function blindSnapshotIdentity(activity: Activity) {
   if (!activity || typeof activity !== 'object' || Array.isArray(activity)) {
     throw new TypeError('Blind recipient snapshot requires an Activity object');
   }
@@ -74,8 +244,8 @@ function blindSnapshotIdentity(activity) {
   return crypto.createHash('sha256').update(material).digest('hex');
 }
 
-function sanitizeBlindSnapshot({ bto, bcc }) {
-  const snapshot = {};
+function sanitizeBlindSnapshot({ bto, bcc }: { bto?: unknown; bcc?: unknown }) {
+  const snapshot: BlindSnapshot = {};
   const normalizedBto = normalizedStrings(bto);
   const normalizedBcc = normalizedStrings(bcc);
   if (normalizedBto.length > 0) snapshot.bto = normalizedBto;
@@ -83,24 +253,30 @@ function sanitizeBlindSnapshot({ bto, bcc }) {
   return snapshot;
 }
 
-function collectionItemUris(collection) {
+function collectionItemUris(collection: { items?: unknown; orderedItems?: unknown } | null | undefined): string[] {
   const items = collection?.items || collection?.orderedItems || [];
   return (Array.isArray(items) ? items : [items])
-    .map(item => (typeof item === 'string' ? item : item?.id || item?.['@id']))
-    .filter(uri => typeof uri === 'string' && uri.length > 0);
+    .map(item =>
+      typeof item === 'string' ? item : (item as EntityRef | null)?.id || (item as EntityRef | null)?.['@id']
+    )
+    .filter((uri: unknown): uri is string => typeof uri === 'string' && uri.length > 0);
 }
 
-function normalizeTrailingSlash(value) {
+function normalizeTrailingSlash(value: unknown) {
   return typeof value === 'string' ? value.replace(/\/+$/u, '') : '';
 }
 
-function isSenderFollowersCollection(recipientUri, actorUri) {
+function isSenderFollowersCollection(recipientUri: unknown, actorUri: unknown) {
   const normalizedRecipient = normalizeTrailingSlash(recipientUri);
   const normalizedActor = normalizeTrailingSlash(actorUri);
-  return normalizedRecipient.length > 0 && normalizedActor.length > 0 && normalizedRecipient === `${normalizedActor}/followers`;
+  return (
+    normalizedRecipient.length > 0 &&
+    normalizedActor.length > 0 &&
+    normalizedRecipient === `${normalizedActor}/followers`
+  );
 }
 
-module.exports = {
+export const ActivityPubDeliveryReconcilerService = {
   name: 'activitypub-delivery-reconciler',
 
   dependencies: [
@@ -129,7 +305,7 @@ module.exports = {
     blindSnapshotTtlSeconds: BLIND_SNAPSHOT_TTL_SECONDS
   },
 
-  created() {
+  created(this: ActivityPubDeliveryReconcilerServiceThis) {
     this.reconciliationTimer = null;
     this.reconciliationStartTimer = null;
     this.reconciliationRedis = null;
@@ -149,7 +325,7 @@ module.exports = {
     };
   },
 
-  async started() {
+  async started(this: ActivityPubDeliveryReconcilerServiceThis) {
     if (!this.settings.enabled) return;
     if (typeof this.settings.baseUri !== 'string' || this.settings.baseUri.length === 0) {
       throw new Error('ActivityPub delivery reconciliation requires a configured provider base URI');
@@ -166,7 +342,7 @@ module.exports = {
       maxRetriesPerRequest: 2,
       enableReadyCheck: true
     });
-    this.reconciliationRedis.on('error', error => {
+    this.reconciliationRedis.on('error', (error: Error) => {
       this.logger.error('ActivityPub reconciliation Redis error', { error: error.message });
     });
     await this.reconciliationRedis.connect();
@@ -175,22 +351,24 @@ module.exports = {
     const intervalMs = Math.max(10000, Number(this.settings.intervalMs) || 60000);
     const initialDelayMs = Math.max(1000, Number(this.settings.initialDelayMs) || 15000);
     const run = () => {
-      this.broker.call('activitypub-delivery-reconciler.run', {}, { meta: { webId: 'system' } }).catch(error => {
-        this.logger.error('ActivityPub delivery reconciliation run failed', { error: error.message });
-      });
+      this.broker
+        .call('activitypub-delivery-reconciler.run', {}, { meta: { webId: 'system' } })
+        .catch((error: Error) => {
+          this.logger.error('ActivityPub delivery reconciliation run failed', { error: error.message });
+        });
     };
 
     this.reconciliationStartTimer = setTimeout(run, initialDelayMs);
     this.reconciliationTimer = setInterval(run, intervalMs);
   },
 
-  async stopped() {
+  async stopped(this: ActivityPubDeliveryReconcilerServiceThis) {
     if (this.reconciliationStartTimer) clearTimeout(this.reconciliationStartTimer);
     if (this.reconciliationTimer) clearInterval(this.reconciliationTimer);
     this.reconciliationStartTimer = null;
     this.reconciliationTimer = null;
     if (this.reconciliationRedis) {
-      await this.reconciliationRedis.quit().catch(() => this.reconciliationRedis.disconnect());
+      await this.reconciliationRedis.quit().catch(() => this.reconciliationRedis!.disconnect());
       this.reconciliationRedis = null;
     }
   },
@@ -202,7 +380,10 @@ module.exports = {
         bto: { type: 'any', optional: true },
         bcc: { type: 'any', optional: true }
       },
-      async handler(ctx) {
+      async handler(
+        this: ActivityPubDeliveryReconcilerServiceThis,
+        ctx: ReconcilerContext<{ activity: Activity; bto?: unknown; bcc?: unknown }>
+      ) {
         if (!this.settings.enabled) throw new Error('Blind recipient snapshots require external delivery mode');
         if (!this.reconciliationRedis) throw new Error('ActivityPub reconciliation Redis is not initialized');
         const snapshot = sanitizeBlindSnapshot(ctx.params);
@@ -220,7 +401,7 @@ module.exports = {
     },
 
     run: {
-      async handler(ctx) {
+      async handler(this: ActivityPubDeliveryReconcilerServiceThis, ctx: ReconcilerContext) {
         if (!this.settings.enabled) return { skipped: true, reason: 'external delivery disabled' };
         if (this.reconciliationRunning) return { skipped: true, reason: 'reconciliation already running' };
 
@@ -252,7 +433,7 @@ module.exports = {
             account => this.reconcileAccount(ctx, account)
           );
 
-          const summary = results.reduce(
+          const summary = results.reduce<AccountResult & { accountsScanned: number }>(
             (acc, result) => ({
               accountsScanned: acc.accountsScanned + 1,
               activitiesScanned: acc.activitiesScanned + result.activitiesScanned,
@@ -273,15 +454,18 @@ module.exports = {
           this.reconciliationStats.accountCursor = nextCursor;
           this.reconciliationStats.lastRunCompletedAt = new Date().toISOString();
 
-          this.logger.info('ActivityPub delivery reconciliation completed', { ...summary, nextAccountCursor: nextCursor });
+          this.logger.info('ActivityPub delivery reconciliation completed', {
+            ...summary,
+            nextAccountCursor: nextCursor
+          });
           return { ...summary, nextAccountOffset: 0, nextAccountCursor: nextCursor };
         } catch (error) {
           this.reconciliationStats.failures += 1;
-          this.reconciliationStats.lastError = error.message;
+          this.reconciliationStats.lastError = (error as Error).message;
           throw error;
         } finally {
           this.reconciliationRunning = false;
-          await this.releaseDistributedLease(leaseToken).catch(error => {
+          await this.releaseDistributedLease(leaseToken).catch((error: Error) => {
             this.logger.error('Failed to release ActivityPub reconciliation lease', { error: error.message });
           });
         }
@@ -289,7 +473,7 @@ module.exports = {
     },
 
     getStats: {
-      handler() {
+      handler(this: ActivityPubDeliveryReconcilerServiceThis) {
         return { ...this.reconciliationStats, running: this.reconciliationRunning };
       }
     }
@@ -298,7 +482,7 @@ module.exports = {
   methods: {
     blindSnapshotIdentity,
 
-    async loadBlindRecipientSnapshot(activity) {
+    async loadBlindRecipientSnapshot(this: ActivityPubDeliveryReconcilerServiceThis, activity: Activity) {
       if (!this.reconciliationRedis) return null;
       let identity;
       try {
@@ -316,21 +500,15 @@ module.exports = {
       }
     },
 
-    async acquireDistributedLease() {
+    async acquireDistributedLease(this: ActivityPubDeliveryReconcilerServiceThis) {
       if (!this.reconciliationRedis) throw new Error('ActivityPub reconciliation Redis is not initialized');
       const token = crypto.randomUUID();
       const ttlMs = Math.max(120000, Number(this.settings.intervalMs) * 2 || 120000);
-      const result = await this.reconciliationRedis.set(
-        this.settings.reconciliationLockKey,
-        token,
-        'PX',
-        ttlMs,
-        'NX'
-      );
+      const result = await this.reconciliationRedis.set(this.settings.reconciliationLockKey, token, 'PX', ttlMs, 'NX');
       return result === 'OK' ? token : null;
     },
 
-    async releaseDistributedLease(token) {
+    async releaseDistributedLease(this: ActivityPubDeliveryReconcilerServiceThis, token: string | null) {
       if (!this.reconciliationRedis || !token) return false;
       const result = await this.reconciliationRedis.eval(
         "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end",
@@ -341,13 +519,13 @@ module.exports = {
       return result === 1;
     },
 
-    async getAccountCursor() {
+    async getAccountCursor(this: ActivityPubDeliveryReconcilerServiceThis) {
       if (!this.reconciliationRedis) throw new Error('ActivityPub reconciliation Redis is not initialized');
       const raw = await this.reconciliationRedis.get(this.settings.accountCursorKey);
       return typeof raw === 'string' && raw.length > 0 ? raw : null;
     },
 
-    async setAccountCursor(cursor) {
+    async setAccountCursor(this: ActivityPubDeliveryReconcilerServiceThis, cursor: string | null) {
       if (!this.reconciliationRedis) throw new Error('ActivityPub reconciliation Redis is not initialized');
       if (!cursor) {
         await this.reconciliationRedis.del(this.settings.accountCursorKey);
@@ -356,7 +534,11 @@ module.exports = {
       await this.reconciliationRedis.set(this.settings.accountCursorKey, cursor);
     },
 
-    async listAccountPage(ctx, { cursor, limit }) {
+    async listAccountPage(
+      this: ActivityPubDeliveryReconcilerServiceThis,
+      ctx: ReconcilerContext,
+      { cursor, limit }: { cursor: string | null; limit: unknown }
+    ) {
       const boundedLimit = Math.max(1, Math.min(5000, Math.floor(Number(limit) || 500)));
       const cursorFilter = cursor ? sanitizeSparqlQuery`FILTER(STR(?accountUri) > "${cursor}")` : '';
       const queryBody = `
@@ -371,13 +553,13 @@ module.exports = {
         }
         ORDER BY STR(?accountUri)
       `;
-      const rows = await ctx.call('triplestore.query', {
+      const rows = await ctx.call<unknown>('triplestore.query', {
         query: `${queryBody}\nLIMIT ${boundedLimit}`,
         accept: MIME_TYPES.JSON,
         dataset: this.settings.accountsDataset,
         webId: 'system'
       });
-      const rawRows = Array.isArray(rows) ? rows : [];
+      const rawRows: SparqlRow[] = Array.isArray(rows) ? rows : [];
       const accounts = rawRows
         .map(row => ({
           '@id': row?.accountUri?.value,
@@ -385,7 +567,7 @@ module.exports = {
           username: row?.username?.value
         }))
         .filter(
-          account =>
+          (account): account is LocalAccount =>
             typeof account['@id'] === 'string' &&
             typeof account.webId === 'string' &&
             typeof account.username === 'string'
@@ -397,8 +579,14 @@ module.exports = {
       };
     },
 
-    async findLocalAccountsByWebIds(ctx, webIds) {
-      const requestedWebIds = new Set((webIds || []).filter(value => typeof value === 'string' && value.length > 0));
+    async findLocalAccountsByWebIds(
+      this: ActivityPubDeliveryReconcilerServiceThis,
+      ctx: ReconcilerContext,
+      webIds: unknown[] | null | undefined
+    ) {
+      const requestedWebIds = new Set(
+        (webIds || []).filter((value): value is string => typeof value === 'string' && value.length > 0)
+      );
       if (requestedWebIds.size === 0) return new Map();
 
       const renderedIris = [...requestedWebIds].map(webId => {
@@ -407,8 +595,8 @@ module.exports = {
         }
         return { webId, iri: sanitizeSparqlQuery`<${webId}>` };
       });
-      const batches = [];
-      let batch = [];
+      const batches: { webId: string; iri: string }[][] = [];
+      let batch: { webId: string; iri: string }[] = [];
       let batchBytes = 0;
       for (const entry of renderedIris) {
         const iriBytes = Buffer.byteLength(entry.iri, 'utf8');
@@ -430,7 +618,7 @@ module.exports = {
       }
       if (batch.length > 0) batches.push(batch);
 
-      const accountsByWebId = new Map();
+      const accountsByWebId = new Map<string, LocalAccount>();
       for (const entries of batches) {
         const values = entries.map(entry => entry.iri).join(' ');
         const query = `
@@ -444,13 +632,13 @@ module.exports = {
             FILTER NOT EXISTS { ?accountUri semapps:deletedAt ?deletedAt . }
           }
         `;
-        const rows = await ctx.call('triplestore.query', {
+        const rows = await ctx.call<unknown>('triplestore.query', {
           query,
           accept: MIME_TYPES.JSON,
           dataset: this.settings.accountsDataset,
           webId: 'system'
         });
-        for (const row of Array.isArray(rows) ? rows : []) {
+        for (const row of (Array.isArray(rows) ? rows : []) as SparqlRow[]) {
           const account = {
             '@id': row?.accountUri?.value,
             webId: row?.webId?.value,
@@ -468,17 +656,27 @@ module.exports = {
           if (existing && (existing['@id'] !== account['@id'] || existing.username !== account.username)) {
             throw new Error(`Ambiguous local ActivityPub account records for ${account.webId}`);
           }
-          accountsByWebId.set(account.webId, account);
+          accountsByWebId.set(account.webId, account as LocalAccount);
         }
       }
       return accountsByWebId;
     },
 
-    async resolveLocalOutboxUri(ctx, actorUri, dataset) {
+    async resolveLocalOutboxUri(ctx: ReconcilerContext, actorUri: unknown, dataset: unknown) {
       return resolveLocalOutboxUri(ctx, actorUri, dataset);
     },
 
-    async listOutboxActivityPage(ctx, { outboxUri, dataset, cursor, limit, cutoffPublished }) {
+    async listOutboxActivityPage(
+      this: ActivityPubDeliveryReconcilerServiceThis,
+      ctx: ReconcilerContext,
+      {
+        outboxUri,
+        dataset,
+        cursor,
+        limit,
+        cutoffPublished
+      }: { outboxUri: string; dataset: string; cursor: ActivityCursor | null; limit: unknown; cutoffPublished: string }
+    ) {
       const boundedLimit = Math.max(1, Math.min(1000, Math.floor(Number(limit) || 50)));
       if (typeof cutoffPublished !== 'string' || cutoffPublished.length === 0) {
         throw new Error('Outbox reconciliation requires a cutoff published timestamp');
@@ -488,8 +686,10 @@ module.exports = {
       if (cursor) {
         const published = cursor.published;
         const activityUri = cursor.activityUri;
-        if (typeof published !== 'string' || published.length === 0) throw new Error('Invalid outbox activity cursor published value');
-        if (typeof activityUri !== 'string' || activityUri.length === 0) throw new Error('Invalid outbox activity cursor URI');
+        if (typeof published !== 'string' || published.length === 0)
+          throw new Error('Invalid outbox activity cursor published value');
+        if (typeof activityUri !== 'string' || activityUri.length === 0)
+          throw new Error('Invalid outbox activity cursor URI');
         cursorFilter = sanitizeSparqlQuery`
           FILTER(
             STR(?published) < "${published}" ||
@@ -508,13 +708,13 @@ module.exports = {
         }
         ORDER BY DESC(STR(?published)) ASC(STR(?activityUri))
       `;
-      const rows = await ctx.call('triplestore.query', {
+      const rows = await ctx.call<unknown>('triplestore.query', {
         query: `${queryBody}\nLIMIT ${boundedLimit}`,
         accept: MIME_TYPES.JSON,
         dataset,
         webId: 'system'
       });
-      const page = Array.isArray(rows) ? rows : [];
+      const page: SparqlRow[] = Array.isArray(rows) ? rows : [];
       const lastRow = page[page.length - 1];
       const lastPublished = lastRow?.published?.value;
       const lastActivityUri = lastRow?.activityUri?.value;
@@ -530,7 +730,13 @@ module.exports = {
       };
     },
 
-    async listSenderFollowerUris(ctx, actorUri, dataset, collectionUri = null) {
+    async listSenderFollowerUris(
+      this: ActivityPubDeliveryReconcilerServiceThis,
+      ctx: ReconcilerContext,
+      actorUri: string,
+      dataset: string,
+      collectionUri: string | null = null
+    ) {
       const normalizedActorUri = normalizeTrailingSlash(actorUri);
       if (!normalizedActorUri) throw new Error('Sender follower reconciliation requires an actor URI');
       if (typeof dataset !== 'string' || dataset.length === 0) {
@@ -545,7 +751,7 @@ module.exports = {
           OPTIONAL { <${resolvedCollectionUri}> as:items ?itemUri . }
         }
       `;
-      const rows = await ctx.call('triplestore.query', {
+      const rows = await ctx.call<unknown>('triplestore.query', {
         query,
         accept: MIME_TYPES.SPARQL_JSON,
         dataset,
@@ -555,8 +761,8 @@ module.exports = {
         throw new Error(`Unable to resolve sender followers collection ${resolvedCollectionUri}`);
       }
 
-      const itemUris = [];
-      for (const row of rows) {
+      const itemUris: string[] = [];
+      for (const row of rows as SparqlRow[]) {
         if (!row || typeof row !== 'object') {
           throw new Error(`Malformed sender followers query result for ${resolvedCollectionUri}`);
         }
@@ -570,7 +776,13 @@ module.exports = {
       return [...new Set(itemUris)];
     },
 
-    async resolveReconciliationRecipients(ctx, activity, dataset, senderFollowersSnapshot = null) {
+    async resolveReconciliationRecipients(
+      this: ActivityPubDeliveryReconcilerServiceThis,
+      ctx: ReconcilerContext,
+      activity: Activity,
+      dataset: string,
+      senderFollowersSnapshot: SenderFollowersSnapshot | null = null
+    ) {
       const actorUri = actorUriOf(activity);
       const snapshotActorUri = senderFollowersSnapshot?.actorUri;
       const canUseSelectiveSenderSnapshot =
@@ -582,38 +794,38 @@ module.exports = {
         return ctx.call('activitypub.activity.getRecipients', { activity });
       }
 
-      let followersUri = senderFollowersSnapshot.followersUri;
+      let followersUri = senderFollowersSnapshot!.followersUri;
       if (typeof followersUri !== 'string' || followersUri.length === 0) {
         try {
           followersUri = await resolveLocalFollowersUri(ctx, actorUri, dataset);
-          senderFollowersSnapshot.followersUri = followersUri;
+          senderFollowersSnapshot!.followersUri = followersUri;
         } catch (error) {
           this.logger.debug?.('ActivityPub reconciliation falling back to SemApps recipient resolution', {
             actorUri,
-            error: error.message
+            error: (error as Error).message
           });
           return ctx.call('activitypub.activity.getRecipients', { activity });
         }
       }
 
-      const output = [];
+      const output: unknown[] = [];
       for (const predicate of ['to', 'bto', 'cc', 'bcc']) {
         for (const recipient of recipientValues(activity[predicate])) {
-          if (PUBLIC_RECIPIENT_URIS.has(recipient)) continue;
+          if (PUBLIC_RECIPIENT_URIS.has(recipient as string)) continue;
           if (recipient === followersUri) {
             if (!isProviderOwnedUri(followersUri, this.settings.baseUri)) continue;
             try {
-              let expanded = senderFollowersSnapshot.items;
+              let expanded = senderFollowersSnapshot!.items;
               if (!Array.isArray(expanded)) {
                 expanded = await this.listSenderFollowerUris(ctx, actorUri, dataset, followersUri);
-                senderFollowersSnapshot.items = Object.freeze([...expanded]);
+                senderFollowersSnapshot!.items = Object.freeze([...expanded]);
               }
               output.push(...expanded);
             } catch (error) {
               this.logger.debug?.('ActivityPub reconciliation falling back after selective follower expansion failed', {
                 actorUri,
                 followersUri,
-                error: error.message
+                error: (error as Error).message
               });
               return ctx.call('activitypub.activity.getRecipients', { activity });
             }
@@ -625,9 +837,16 @@ module.exports = {
       return [...new Set(output)];
     },
 
-    async expandConcreteRecipients(ctx, activity, recipients, dataset, senderFollowersSnapshot = null) {
+    async expandConcreteRecipients(
+      this: ActivityPubDeliveryReconcilerServiceThis,
+      ctx: ReconcilerContext,
+      activity: Activity,
+      recipients: unknown[] | null | undefined,
+      dataset: string,
+      senderFollowersSnapshot: SenderFollowersSnapshot | null = null
+    ) {
       const actorUri = actorUriOf(activity);
-      const output = [];
+      const output: string[] = [];
       for (const recipientUri of recipients || []) {
         if (typeof recipientUri !== 'string' || recipientUri.length === 0) continue;
         if (!/\/followers\/?$/u.test(recipientUri)) {
@@ -645,17 +864,17 @@ module.exports = {
           typeof senderFollowersSnapshot === 'object' &&
           normalizeTrailingSlash(actorUri) === normalizeTrailingSlash(snapshotActorUri) &&
           isSenderFollowersCollection(recipientUri, snapshotActorUri);
-        let expanded;
-        if (canReuseSnapshot && Array.isArray(senderFollowersSnapshot.items)) {
-          expanded = senderFollowersSnapshot.items;
+        let expanded: readonly string[];
+        if (canReuseSnapshot && Array.isArray(senderFollowersSnapshot!.items)) {
+          expanded = senderFollowersSnapshot!.items;
         } else if (canReuseSnapshot) {
-          expanded = await this.listSenderFollowerUris(ctx, snapshotActorUri, dataset);
-          senderFollowersSnapshot.items = Object.freeze([...expanded]);
+          expanded = await this.listSenderFollowerUris(ctx, snapshotActorUri as string, dataset);
+          senderFollowersSnapshot!.items = Object.freeze([...expanded]);
           if (expanded.length === 0) {
             this.logger.debug?.('ActivityPub reconciliation expanded an empty followers collection', { recipientUri });
           }
         } else {
-          const collection = await ctx.call(
+          const collection = await ctx.call<{ items?: unknown; orderedItems?: unknown } | null | undefined>(
             'activitypub.collection.get',
             { resourceUri: recipientUri, webId: actorUri || 'system' },
             { meta: { dataset } }
@@ -671,20 +890,21 @@ module.exports = {
     },
 
     async reconcileActivity(
-      ctx,
-      activity,
-      dataset,
-      senderFollowersSnapshot = null,
-      remoteDeliveryTargetSnapshot = null,
-      localDeliveryTargetSnapshot = null
+      this: ActivityPubDeliveryReconcilerServiceThis,
+      ctx: ReconcilerContext,
+      activity: Activity,
+      dataset: string,
+      senderFollowersSnapshot: SenderFollowersSnapshot | null = null,
+      remoteDeliveryTargetSnapshot: Map<unknown, unknown> | null = null,
+      localDeliveryTargetSnapshot: Map<unknown, unknown> | null = null
     ) {
-      const blindSnapshot = typeof this.loadBlindRecipientSnapshot === 'function'
-        ? await this.loadBlindRecipientSnapshot(activity)
-        : null;
+      const blindSnapshot =
+        typeof this.loadBlindRecipientSnapshot === 'function' ? await this.loadBlindRecipientSnapshot(activity) : null;
       const routingActivity = blindSnapshot ? { ...activity, ...blindSnapshot } : activity;
-      const recipients = typeof this.resolveReconciliationRecipients === 'function'
-        ? await this.resolveReconciliationRecipients(ctx, routingActivity, dataset, senderFollowersSnapshot)
-        : await ctx.call('activitypub.activity.getRecipients', { activity: routingActivity });
+      const recipients =
+        typeof this.resolveReconciliationRecipients === 'function'
+          ? await this.resolveReconciliationRecipients(ctx, routingActivity, dataset, senderFollowersSnapshot)
+          : await ctx.call<unknown[]>('activitypub.activity.getRecipients', { activity: routingActivity });
       const concreteRecipients = await this.expandConcreteRecipients(
         ctx,
         routingActivity,
@@ -712,7 +932,11 @@ module.exports = {
       });
     },
 
-    async reconcileAccount(ctx, account) {
+    async reconcileAccount(
+      this: ActivityPubDeliveryReconcilerServiceThis,
+      ctx: ReconcilerContext,
+      account: LocalAccount
+    ) {
       const dataset = account.username;
       let activitiesScanned = 0;
       let handoffsRequeued = 0;
@@ -724,10 +948,10 @@ module.exports = {
         const cutoffMs = Date.now() - Math.max(60000, Number(this.settings.lookbackMs) || 900000);
         const cutoffPublished = new Date(cutoffMs).toISOString();
         const pageSize = Math.max(1, Math.min(1000, Math.floor(Number(this.settings.maxActivitiesPerAccount) || 50)));
-        const senderFollowersSnapshot = { actorUri: account.webId, items: null };
-        const remoteDeliveryTargetSnapshot = new Map();
-        const localDeliveryTargetSnapshot = new Map();
-        let activityCursor = null;
+        const senderFollowersSnapshot: SenderFollowersSnapshot = { actorUri: account.webId, items: null };
+        const remoteDeliveryTargetSnapshot = new Map<unknown, unknown>();
+        const localDeliveryTargetSnapshot = new Map<unknown, unknown>();
+        let activityCursor: ActivityCursor | null = null;
         let reachedCutoff = false;
 
         while (!reachedCutoff) {
@@ -746,12 +970,12 @@ module.exports = {
             activitiesScanned += 1;
 
             try {
-              const activity = await ctx.call(
+              const activity = await ctx.call<Activity>(
                 'activitypub.activity.get',
                 { resourceUri: activityUri, webId: 'system' },
                 { meta: { dataset } }
               );
-              const publishedMs = Date.parse(activity?.published || row?.published?.value || '');
+              const publishedMs = Date.parse((activity?.published || row?.published?.value || '') as string);
               if (!Number.isFinite(publishedMs) || publishedMs < cutoffMs) {
                 reachedCutoff = true;
                 break;
@@ -774,7 +998,7 @@ module.exports = {
               this.logger.warn('Failed to reconcile persisted ActivityPub delivery', {
                 activityUri,
                 actorUri: account.webId,
-                error: error.message
+                error: (error as Error).message
               });
             }
           }
@@ -800,7 +1024,7 @@ module.exports = {
         this.logger.warn('Failed to scan ActivityPub outbox during delivery reconciliation', {
           actorUri: account.webId,
           dataset,
-          error: error.message
+          error: (error as Error).message
         });
       }
 
@@ -808,3 +1032,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default ActivityPubDeliveryReconcilerService;

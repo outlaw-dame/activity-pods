@@ -126,7 +126,7 @@
     "**/node-forge": "1.4.1",
     "**/xmldom": "npm:@xmldom/xmldom@0.9.12",
     "**/@comunica/actor-http-native/parse-link-header": "2.0.0",
-    "**/external-editor/tmp": "0.2.6"
+    "**/external-editor/tmp": "0.2.7"
   },
   "overrides": {
     "handlebars": "$handlebars",
@@ -191,7 +191,7 @@
       "parse-link-header": "2.0.0"
     },
     "external-editor": {
-      "tmp": "0.2.6"
+      "tmp": "0.2.7"
     }
   }
 }

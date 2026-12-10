@@ -16,11 +16,17 @@ assert.equal(result.next.url,'https://fixture.invalid/page/2');
 assert.equal(result.prev.url,'https://fixture.invalid/page/1');
 assert.equal(parse('<https://fixture.invalid/'+ 'a'.repeat(2200) +'>; rel="next"'),null);
 const editor=from('external-editor');
-assert.equal(editor('tmp/package.json').version,'0.2.6');
+assert.equal(editor('tmp/package.json').version,'0.2.7');
+const tmp=editor('tmp');
 const {ExternalEditor}=require('external-editor');
 const dir=fs.mkdtempSync(path.join(os.tmpdir(),'paper-editor-'));
 let instance;
 try {
+  // Malformed option types must be refused before creating any file.
+  for (const key of ['prefix','postfix','template']) {
+    assert.throws(() => tmp.tmpNameSync({tmpdir:dir,[key]:['synthetic']}));
+  }
+  assert.deepEqual(fs.readdirSync(dir),[]);
   instance=new ExternalEditor('synthetic fixture',{dir,mode:0o600});
   const file=instance.tempFile;
   assert.equal(path.dirname(fs.realpathSync(file)),fs.realpathSync(dir));

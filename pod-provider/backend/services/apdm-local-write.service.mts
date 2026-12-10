@@ -1,5 +1,3 @@
-'use strict';
-
 // APDM combined local write.
 //
 // When a post reaches a local follower, SemApps stores the same remote resource (the activity, then
@@ -18,16 +16,83 @@
 // which keep their exact behaviour and errors.
 //
 // Kill switch: APDM_COMBINED_LOCAL_WRITE=false.
-const { MIME_TYPES } = require('@semapps/mime-types');
-const { getDatasetFromUri } = require('@semapps/ldp');
-const {
+import { MIME_TYPES } from '@semapps/mime-types';
+import { getDatasetFromUri } from '@semapps/ldp';
+import {
   getAclUriFromResourceUri,
   processRights,
   FULL_TYPE_URI,
   FULL_MODE_URI,
   FULL_ACCESSTO_URI,
   ACL_NS
-} = require('@semapps/webacl');
+} from '@semapps/webacl';
+
+/** A JSON-LD resource, as the actions receive it. */
+type Resource = Record<string, unknown> & { id?: string; '@id'?: string; type?: unknown; '@type'?: unknown };
+/** A resource to store, as the actions receive it. */
+interface Item {
+  resource: Resource;
+  collectionUris?: string[];
+  containerUris?: string[];
+  publicRead?: boolean;
+}
+/** A resource to store, with its URI and defaults filled in. */
+interface PreparedItem {
+  resource: Resource;
+  resourceUri: string;
+  collectionUris: string[];
+  containerUris: string[];
+  publicRead: boolean;
+}
+/** The parameters storeItems reads. */
+interface StoreItemsParams {
+  webId: string;
+  dataset: string;
+  items: Item[];
+}
+/** The parameters of storeAndLink. */
+interface StoreAndLinkParams {
+  resource: Resource;
+  webId: string;
+  dataset: string;
+  collectionUris: string[];
+  containerUris: string[];
+  publicRead?: boolean;
+}
+/** What storeItems answers. */
+type StoreOutcome = { handled: false; reason: string } | { handled: true; resources: Resource[] };
+/** A row of a SPARQL SELECT answer read as JSON. */
+type SparqlRow = Record<string, { value?: unknown } | undefined>;
+/** An authorization statement, as processRights returns it. */
+interface Right {
+  auth: string;
+  p: string;
+  o: string;
+}
+/** The parts of a service that the WebACL and account lookups read. */
+interface LocalService {
+  settings?: { graphName?: string; baseUrl?: string };
+  adapter?: { dataset?: string; ontology?: string; type?: string };
+}
+/** The parts of a Moleculer Context the actions and methods use. */
+interface LocalWriteContext<P = unknown> {
+  params: P;
+  meta: { skipEmitEvent?: boolean; dataset?: string };
+  call: <T = unknown>(action: string, params?: Record<string, unknown>) => Promise<T>;
+  emit: (event: string, payload: Record<string, unknown>, opts?: Record<string, unknown>) => unknown;
+}
+/** The parts of the service the actions and methods use. */
+interface ApdmLocalWriteServiceThis {
+  settings: { baseUrl: string | null; podProvider: boolean };
+  broker: { getLocalService: (name: string) => LocalService | undefined; cacher?: unknown };
+  rdfCache: Map<string, string>;
+  inFlight: Map<string, Promise<unknown>>;
+  storeItems: (ctx: LocalWriteContext, params: StoreItemsParams) => Promise<StoreOutcome>;
+  storeItemsUnlocked: (ctx: LocalWriteContext, params: StoreItemsParams) => Promise<StoreOutcome>;
+  aclGraphName: () => string | undefined;
+  aclBaseUrl: () => string | null | undefined;
+  toNQuads: (ctx: LocalWriteContext, resource: Resource) => Promise<string>;
+}
 
 const ENV = 'APDM_COMBINED_LOCAL_WRITE';
 const AS_ITEMS = 'https://www.w3.org/ns/activitystreams#items';
@@ -37,21 +102,21 @@ const AS_TOMBSTONE = 'https://www.w3.org/ns/activitystreams#Tombstone';
 const RDF_CACHE_SIZE = 64;
 const ACCOUNT_BATCH_SIZE = 500;
 
-function isEnabled(env = process.env) {
+function isEnabled(env: NodeJS.ProcessEnv = process.env) {
   return env[ENV] !== 'false';
 }
 
 // Only IRIs that are safe to splice into a SPARQL query between angle brackets.
-function isSafeIri(value) {
+function isSafeIri(value: unknown): value is string {
   return typeof value === 'string' && /^https?:\/\/[^\s<>"{}|\\^`]+$/u.test(value);
 }
 
-function resourceTypes(resource) {
+function resourceTypes(resource: Resource): unknown[] {
   const types = resource.type || resource['@type'];
   return Array.isArray(types) ? types : types ? [types] : [];
 }
 
-function isTombstone(resource) {
+function isTombstone(resource: Resource) {
   return resourceTypes(resource).some(type => type === 'Tombstone' || type === 'as:Tombstone' || type === AS_TOMBSTONE);
 }
 
@@ -59,17 +124,17 @@ function isTombstone(resource) {
 // (processRights followed by generateNewAuthNode for each new authorization node). With publicRead,
 // also the statement that the synchronizer's replicatePublicVisibility adds afterwards with
 // webacl.resource.addRights { additionalRights: { anon: { read: true } } }: it shares the #Read node.
-function readAuthorizationTriples(baseUrl, resourceUri, webId, publicRead = false) {
+function readAuthorizationTriples(baseUrl: string, resourceUri: string, webId: string, publicRead = false) {
   const aclUri = `${getAclUriFromResourceUri(baseUrl, resourceUri)}#`;
   const rights = processRights(
     publicRead ? { user: { uri: webId, read: true }, anon: { read: true } } : { user: { uri: webId, read: true } },
     aclUri
-  );
-  const seen = new Set();
+  ) as Right[];
+  const seen = new Set<string>();
   let triples = '';
   for (const right of rights) {
     if (!seen.has(right.auth)) {
-      const [authResource, mode] = right.auth.split('#');
+      const [authResource, mode] = right.auth.split('#') as [string, string];
       const resUrl = authResource.replace('/_acl', '');
       triples += `<${right.auth}> <${FULL_TYPE_URI}> <${ACL_NS}Authorization>.\n`;
       triples += `<${right.auth}> <${FULL_MODE_URI}> <${ACL_NS}${mode}>.\n`;
@@ -81,8 +146,8 @@ function readAuthorizationTriples(baseUrl, resourceUri, webId, publicRead = fals
   return triples;
 }
 
-function probeBinds(resourceUri, collectionUris, containerUris, prefix = '') {
-  const v = name => `?${prefix}${name}`;
+function probeBinds(resourceUri: string, collectionUris: string[], containerUris: string[], prefix = '') {
+  const v = (name: string) => `?${prefix}${name}`;
   const binds = [`BIND(EXISTS { <${resourceUri}> ${v('rp')} ${v('ro')} } AS ${v('resource')})`];
   collectionUris.forEach((uri, index) =>
     binds.push(`BIND(EXISTS { <${uri}> ${v(`c${index}p`)} ${v(`c${index}o`)} } AS ${v(`collection${index}`)})`)
@@ -97,28 +162,28 @@ function probeBinds(resourceUri, collectionUris, containerUris, prefix = '') {
   return binds;
 }
 
-function buildProbeQuery(resourceUri, collectionUris, containerUris) {
+function buildProbeQuery(resourceUri: string, collectionUris: string[], containerUris: string[]) {
   return `SELECT * WHERE {\n  ${probeBinds(resourceUri, collectionUris, containerUris).join('\n  ')}\n}`;
 }
 
 // Item n > 0 gets its variables prefixed with i<n>_.
-function buildProbeQueryMany(items) {
+function buildProbeQueryMany(items: { resourceUri: string; collectionUris: string[]; containerUris: string[] }[]) {
   const binds = items.flatMap((item, n) =>
     probeBinds(item.resourceUri, item.collectionUris, item.containerUris, n === 0 ? '' : `i${n}_`)
   );
   return `SELECT * WHERE {\n  ${binds.join('\n  ')}\n}`;
 }
 
-function bindingTrue(row, name) {
+function bindingTrue(row: SparqlRow | null | undefined, name: string) {
   const term = row && row[name];
-  return Boolean(term) && (term.value === true || term.value === 'true');
+  return Boolean(term) && (term!.value === true || term!.value === 'true');
 }
 
 // Blank node labels are scoped to one toRDF call, so two items' N-Quads both start at _:b0. Jena
 // rejects one update request that reuses a blank node label across INSERT DATA operations
 // ("Blank node label reuse not allowed"), so each item after the first gets its own label prefix.
 // Rewrites only blank node terms: IRIs and literals (which may contain the text "_:b0") are copied as-is.
-function relabelBlankNodes(nquads, tag) {
+function relabelBlankNodes(nquads: string, tag: string) {
   if (!tag) return nquads;
   let output = '';
   let index = 0;
@@ -145,7 +210,21 @@ function relabelBlankNodes(nquads, tag) {
   return output;
 }
 
-function buildUpdate({ rdf, aclTriples, aclGraph, resourceUri, collectionUris, containerUris }) {
+function buildUpdate({
+  rdf,
+  aclTriples,
+  aclGraph,
+  resourceUri,
+  collectionUris,
+  containerUris
+}: {
+  rdf: string;
+  aclTriples: string;
+  aclGraph: string;
+  resourceUri: string;
+  collectionUris: string[];
+  containerUris: string[];
+}) {
   const operations = [`INSERT DATA { ${rdf} }`];
   for (const collectionUri of collectionUris)
     operations.push(`INSERT DATA { <${collectionUri}> <${AS_ITEMS}> <${resourceUri}> }`);
@@ -155,13 +234,13 @@ function buildUpdate({ rdf, aclTriples, aclGraph, resourceUri, collectionUris, c
   return operations.join(' ;\n');
 }
 
-module.exports = {
+export const ApdmLocalWriteService = {
   name: 'apdm.local-write',
   settings: {
     baseUrl: null,
     podProvider: true
   },
-  created() {
+  created(this: ApdmLocalWriteServiceThis) {
     this.rdfCache = new Map();
     // In-flight writes per (dataset, resource): the probe and the update are two requests, so two
     // deliveries of the same activity to the same Pod (a remote retry while the first is still running)
@@ -180,7 +259,7 @@ module.exports = {
         // Also give anonymous read access in the same update (public post copied into this Pod).
         publicRead: { type: 'boolean', optional: true }
       },
-      async handler(ctx) {
+      async handler(this: ApdmLocalWriteServiceThis, ctx: LocalWriteContext<StoreAndLinkParams>) {
         const { resource, webId, dataset, collectionUris, containerUris, publicRead } = ctx.params;
         const outcome = await this.storeItems(ctx, {
           webId,
@@ -211,7 +290,7 @@ module.exports = {
           }
         }
       },
-      async handler(ctx) {
+      async handler(this: ApdmLocalWriteServiceThis, ctx: LocalWriteContext<StoreItemsParams>) {
         return this.storeItems(ctx, ctx.params);
       }
     },
@@ -222,15 +301,15 @@ module.exports = {
     findAccountsByWebIds: {
       visibility: 'public',
       params: { webIds: { type: 'array', items: 'string' } },
-      async handler(ctx) {
-        const result = {};
+      async handler(this: ApdmLocalWriteServiceThis, ctx: LocalWriteContext<{ webIds: string[] }>) {
+        const result: Record<string, { webId: string; username: string; deletedAt?: unknown }> = {};
         const accountService = this.broker.getLocalService('auth.account');
         const adapter = accountService && accountService.adapter;
         if (!isEnabled() || !adapter || !adapter.dataset || !adapter.ontology || !adapter.type) return result;
         const webIds = [...new Set(ctx.params.webIds)].filter(isSafeIri);
         for (let start = 0; start < webIds.length; start += ACCOUNT_BATCH_SIZE) {
           const chunk = webIds.slice(start, start + ACCOUNT_BATCH_SIZE);
-          const rows = await ctx.call('triplestore.query', {
+          const rows = await ctx.call<SparqlRow[] | undefined>('triplestore.query', {
             query: `SELECT ?webId ?username ?deletedAt WHERE {
               ?s a <${adapter.ontology}${adapter.type}> .
               ?s <${adapter.ontology}webId> ?webId .
@@ -242,11 +321,11 @@ module.exports = {
             dataset: adapter.dataset,
             webId: 'system'
           });
-          const found = new Map();
-          const deleted = new Map();
+          const found = new Map<string, string | null>();
+          const deleted = new Map<string, unknown>();
           for (const row of rows || []) {
-            const webId = row.webId && row.webId.value;
-            const username = row.username && row.username.value;
+            const webId = row.webId && (row.webId.value as string);
+            const username = row.username && (row.username.value as string);
             if (!webId || !username) continue;
             found.set(webId, found.has(webId) && found.get(webId) !== username ? null : username);
             if (row.deletedAt && row.deletedAt.value) deleted.set(webId, row.deletedAt.value);
@@ -263,35 +342,41 @@ module.exports = {
     }
   },
   methods: {
-    async storeItems(ctx, params) {
+    async storeItems(this: ApdmLocalWriteServiceThis, ctx: LocalWriteContext, params: StoreItemsParams) {
       const { dataset, items } = params;
       if (!isEnabled() || !this.settings.podProvider || !dataset) return { handled: false, reason: 'disabled' };
       const keys = [
         ...new Set(items.map(item => `${dataset}\n${item.resource && (item.resource.id || item.resource['@id'])}`))
       ].sort();
-      const previous = keys.map(key => this.inFlight.get(key)).filter(Boolean);
-      let release;
+      const previous = keys.map(key => this.inFlight.get(key)).filter(Boolean) as Promise<unknown>[];
+      let release: (value?: unknown) => void;
       const mine = new Promise(resolve => {
         release = resolve;
       });
       for (const key of keys) this.inFlight.set(key, mine);
       try {
         // Wait for every earlier write that shares a key; the probe then sees what they stored.
-        await Promise.all(previous.map(promise => promise.catch(() => {})));
+        await Promise.all(previous.map(promise => promise.catch(() => undefined)));
         return await this.storeItemsUnlocked(ctx, params);
       } finally {
-        release();
+        release!();
         for (const key of keys) if (this.inFlight.get(key) === mine) this.inFlight.delete(key);
       }
     },
-    async storeItemsUnlocked(ctx, { webId, dataset, items }) {
-      const prepared = items.map(item => ({
-        resource: item.resource,
-        resourceUri: item.resource.id || item.resource['@id'],
-        collectionUris: item.collectionUris || [],
-        containerUris: item.containerUris || [],
-        publicRead: item.publicRead === true
-      }));
+    async storeItemsUnlocked(
+      this: ApdmLocalWriteServiceThis,
+      ctx: LocalWriteContext,
+      { webId, dataset, items }: StoreItemsParams
+    ): Promise<StoreOutcome> {
+      const prepared = items.map(
+        (item): PreparedItem => ({
+          resource: item.resource,
+          resourceUri: (item.resource.id || item.resource['@id']) as string,
+          collectionUris: item.collectionUris || [],
+          containerUris: item.containerUris || [],
+          publicRead: item.publicRead === true
+        })
+      );
       const uris = new Set(prepared.map(item => item.resourceUri));
       if (uris.size !== prepared.length) return { handled: false, reason: 'duplicate-resource' };
       for (const item of prepared) {
@@ -315,7 +400,7 @@ module.exports = {
       const baseUrl = this.aclBaseUrl();
       if (!aclGraph || !baseUrl) return { handled: false, reason: 'no-webacl' };
 
-      const rows = await ctx.call('triplestore.query', {
+      const rows = await ctx.call<SparqlRow[] | undefined>('triplestore.query', {
         query: buildProbeQueryMany(prepared),
         accept: MIME_TYPES.JSON,
         webId: 'system',
@@ -334,7 +419,7 @@ module.exports = {
         }
       }
 
-      const operations = [];
+      const operations: string[] = [];
       for (const [n, item] of prepared.entries()) {
         // Same default context as ldp.remote.store adds when it is missing.
         if (!item.resource['@context']) {
@@ -343,7 +428,7 @@ module.exports = {
         operations.push(
           buildUpdate({
             rdf: relabelBlankNodes(await this.toNQuads(ctx, item.resource), n === 0 ? '' : `i${n}_`),
-            aclTriples: readAuthorizationTriples(baseUrl, item.resourceUri, webId, item.publicRead),
+            aclTriples: readAuthorizationTriples(baseUrl as string, item.resourceUri, webId, item.publicRead),
             aclGraph,
             resourceUri: item.resourceUri,
             collectionUris: item.collectionUris,
@@ -391,7 +476,7 @@ module.exports = {
             try {
               await ctx.call('webacl.cache.invalidateResourceRights', { uri: resourceUri, specificUriOnly: true });
             } catch (error) {
-              if (!error || error.name !== 'ServiceNotFoundError') throw error;
+              if (!error || (error as Error).name !== 'ServiceNotFoundError') throw error;
             }
           }
         }
@@ -407,34 +492,50 @@ module.exports = {
       }
       return { handled: true, resources: prepared.map(item => item.resource) };
     },
-    aclGraphName() {
+    aclGraphName(this: ApdmLocalWriteServiceThis) {
       const service = this.broker.getLocalService('webacl.resource') || this.broker.getLocalService('webacl');
       return service && service.settings && service.settings.graphName;
     },
-    aclBaseUrl() {
+    aclBaseUrl(this: ApdmLocalWriteServiceThis) {
       const service = this.broker.getLocalService('webacl.resource') || this.broker.getLocalService('webacl');
       return (service && service.settings && service.settings.baseUrl) || this.settings.baseUrl;
     },
     // The same resource goes to every follower of a post: convert it to N-Quads once.
-    async toNQuads(ctx, resource) {
+    async toNQuads(this: ApdmLocalWriteServiceThis, ctx: LocalWriteContext, resource: Resource) {
       const key = JSON.stringify(resource);
       const cached = this.rdfCache.get(key);
       if (cached) return cached;
-      const rdf = await ctx.call('jsonld.parser.toRDF', {
+      const rdf = await ctx.call<string>('jsonld.parser.toRDF', {
         input: resource,
         options: { format: 'application/n-quads' }
       });
       this.rdfCache.set(key, rdf);
-      if (this.rdfCache.size > RDF_CACHE_SIZE) this.rdfCache.delete(this.rdfCache.keys().next().value);
+      if (this.rdfCache.size > RDF_CACHE_SIZE) this.rdfCache.delete(this.rdfCache.keys().next().value as string);
       return rdf;
     }
   }
 };
 
-module.exports.ENV = ENV;
-module.exports.isEnabled = isEnabled;
-module.exports.readAuthorizationTriples = readAuthorizationTriples;
-module.exports.buildProbeQuery = buildProbeQuery;
-module.exports.buildUpdate = buildUpdate;
-module.exports.buildProbeQueryMany = buildProbeQueryMany;
-module.exports.relabelBlankNodes = relabelBlankNodes;
+// The schema also carries these, as the CommonJS module.exports did.
+Object.assign(ApdmLocalWriteService, {
+  ENV,
+  isEnabled,
+  readAuthorizationTriples,
+  buildProbeQuery,
+  buildUpdate,
+  buildProbeQueryMany,
+  relabelBlankNodes
+});
+
+export {
+  ENV,
+  isEnabled,
+  readAuthorizationTriples,
+  buildProbeQuery,
+  buildUpdate,
+  buildProbeQueryMany,
+  relabelBlankNodes
+};
+
+// Moleculer's service loader reads the default export.
+export default ApdmLocalWriteService;

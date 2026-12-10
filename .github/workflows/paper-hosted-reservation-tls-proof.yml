@@ -81,6 +81,8 @@ on:
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-consent-issuer.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-native-pod-data.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-native-webid-proof.mjs'
+      - 'pod-provider/backend/services/utils/solid-storage-root.mts'
+      - 'pod-provider/backend/services/solid/storage.mts'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-storage-role-config.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-provider-role-config.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/fixed-origin-pds-https.mjs'

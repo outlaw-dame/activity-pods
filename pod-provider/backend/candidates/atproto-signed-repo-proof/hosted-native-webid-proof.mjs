@@ -6,6 +6,8 @@
  */
 import assert from 'node:assert/strict';
 import {createRequire} from 'node:module';
+import mode from '../../utils/paper-release-mode.js';
+import {createStorageRoot} from '../../services/utils/solid-storage-root.mts';
 const require=createRequire(import.meta.url);
 const handler=(schema,name)=>{
   const action=schema.actions[name];
@@ -13,9 +15,13 @@ const handler=(schema,name)=>{
   assert.equal(typeof fn,'function','Missing native action '+name);
   return fn;
 };
-export async function proveHostedNativeWebId({claim,access}){
-  assert.equal(process.env.NODE_ENV,'test');
-  assert.equal(process.env.PAPER_HOSTED_NATIVE_SQL_FIXTURE,'confirmed');
+export async function proveHostedNativeWebId({claim,access,fixtureOnly}){
+  // The surrounding disposable harness intentionally replaces the environment
+  // with a signed production-mode hosted-staging configuration. Require
+  // its explicit fixture admission without re-enabling test env switches.
+  assert.equal(fixtureOnly,true);
+  assert.equal(process.env.NODE_ENV,'production');
+  assert.equal(mode.isHostedStaging(),true);
   const dataset=claim.accountData.username,owner=claim.expectedWebId;
   assert.match(dataset,/^claimtest-[a-z0-9]{8,24}$/u);
   assert.equal(new URL(owner).pathname,'/'+dataset);
@@ -25,7 +31,6 @@ export async function proveHostedNativeWebId({claim,access}){
   const {WebIdService}=require('@semapps/webid');
   const {LdpResourceService,LdpContainerService,ControlledContainerMixin}=require('@semapps/ldp');
   const {JsonLdParserService}=require('@semapps/jsonld');
-  const {SolidStorageService}=require('../../services/solid/storage.mts');
   const jsonRequire=createRequire(require.resolve('@semapps/jsonld'));
   const jsonld=jsonRequire('jsonld');
   const {JsonLdParser}=jsonRequire('jsonld-streaming-parser');
@@ -47,7 +52,7 @@ export async function proveHostedNativeWebId({claim,access}){
   const container={settings:{...LdpContainerService.settings,baseUrl,podProvider:true},logger,broker:localBroker};
   const webid={settings:{...WebIdService.settings,baseUrl,podProvider:true,accept:'application/ld+json'},
     actions:{create:(params)=>call('webid.create',params),get:(params)=>call('webid.get',params)}};
-  const solid={settings:{baseUrl,pathName:'data',secureDataset:true}};
+  const solid={baseUrl,pathName:'data'};
   const storageActions=new Set(['query','update','insert','tripleExist']);
   function context(params,meta={}){
     return {params,meta:{...meta,dataset},broker:localBroker,
@@ -97,7 +102,7 @@ export async function proveHostedNativeWebId({claim,access}){
   // must reconcile ambiguous prior writes instead of rerunning creation.
   assert.equal(await ask('ASK { <'+owner+'> ?p ?o }'),false);
   assert.equal(await ask('ASK { <'+storageUri+'> ?p ?o }'),false);
-  const createdRoot=await SolidStorageService.methods.createStorageRoot.call(solid,context({username:dataset}),dataset);
+  const createdRoot=await createStorageRoot(context({username:dataset}),dataset,solid);
   assert.equal(createdRoot,storageUri);
   assert.equal(await ask('ASK { <'+storageUri+'> a <http://www.w3.org/ns/ldp#Container> }'),true);
   const webId=await handler(WebIdService,'createWebId').call(webid,context({

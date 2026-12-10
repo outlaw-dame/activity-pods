@@ -65,6 +65,7 @@ async function prepareHostedSaiProof({ appUri, returnUri, owner, query }) {
     await assertNoDirectAcl();
     const second = verifyNativeSaiEvidence(await query(dataset, nativeQuery), scope);
     assert.deepEqual(second.digest, evidence.digest);
+    return evidence;
   }
   return Object.freeze({ requiredRights: approval.requirements.required, assertNoDirectAcl, verifyPersisted });
 }

@@ -308,6 +308,22 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
       await update('INSERT DATA { '+fixtureGraph+' }');
       const rows=await nativePod.readSaiFixture();
       assert.equal(rows.length,1);assert.equal(rows[0].registration.value,reg);
+      await nativePod.withSaiReader(scoped,async(reader,scope,withdraw)=>{
+        const actual=await reader.readNativeSai(scope);
+        assert.deepEqual(actual,rows);
+        for(const patch of [{query:'ASK {}'},{storageGenerationId:crypto.randomUUID()},
+          {reservationId:crypto.randomUUID()},{ownerWebId:scope.ownerWebId+'-other'},
+          {registrationUri:'https://other.invalid/registration'},{operationId:'invalid'}]){
+          await assert.rejects(reader.readNativeSai({...scope,...patch}));
+        }
+        let checks=0;
+        await assert.rejects(reader.readNativeSai({...scope,assertCurrent:async()=>++checks<3&&await scope.assertCurrent()}));
+        assert.equal(checks,3);
+        checks=0;
+        await assert.rejects(reader.readNativeSai({...scope,assertCurrent:async()=>++checks<4&&await scope.assertCurrent()}));
+        assert.equal(checks,4);
+        await withdraw();await assert.rejects(reader.readNativeSai(scope));
+      });
     }finally{await update('DELETE DATA { '+fixtureGraph+' }');}
     assert.deepEqual(await nativePod.readSaiFixture(),[]);
     console.log('HOSTED_NATIVE_SAI_READ_FILTER actualOriginalJena=true separateCredential=true exactQueryDigest=true crossDatasetDenied=true mutationDenied=true wrongGenerationDenied=true persistedFixtureGraph=true singleClaimOnly=true productionReleased=false');

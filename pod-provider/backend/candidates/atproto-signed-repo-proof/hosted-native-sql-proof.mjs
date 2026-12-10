@@ -19,6 +19,7 @@ import helperConfig from '../../utils/paper-hosted-helper-config.js';
 import transportLoader from '../../utils/paper-hosted-helper-transport.js';
 import {openHostedNativePodData} from './hosted-native-pod-data.mjs';
 import {fixedNativeSaiReadQuery} from './native-sai-pg-consent-attestor.mjs';
+import {openHostedNativeSaiReader} from './hosted-native-sai-reader.mjs';
 
 const DOMAIN='paper-fuseki.railway.internal';
 const IMAGE='paper-fuseki-hosted-native:ci';
@@ -279,6 +280,34 @@ export async function proveHostedNativeSql({savedEnv,directory,operator,configFo
       storageServiceId:service,storageGenerationId:generation,storageOrigin:'https://'+DOMAIN+':3443',
       caFile:file('ca.pem'),caSha256:pin(ca),certSha256:pin(cert),
       probeNativePod,readSaiFixture,
+      async withSaiReader(claim,exercise){
+        // Operator signs a separate, application-bound role. The native
+        // writer credential never enters this reader's configuration.
+        const baseText=await fs.readFile(process.env.PAPER_STAGING_AUTHORIZATION_FILE,'utf8');
+        const basePayload=JSON.parse(Buffer.from(JSON.parse(baseText).payload,'base64url'));
+        const now=Math.floor(Date.now()/1000),authFile=file('native-sai-reader-auth.json'),credentialFile=file('native-sai-reader-credential.json');
+        const rolePayload={v:1,mode:'hosted-native-sai-reader',role:'native-sai-reader',providerBaseSha256:hash(baseText),
+          storageOrigin:'https://'+DOMAIN+':3443',storageServiceId:service,storageGenerationId:generation,
+          caSha256:pin(ca),certSha256:pin(cert),credentialSha256:hash(saiReader),appUri,
+          notBefore:Math.max(basePayload.notBefore,now-1),expiresAt:Math.min(basePayload.expiresAt,now+300)};
+        const env={...process.env,PAPER_NATIVE_SAI_READER_AUTHORIZATION_FILE:authFile,
+          PAPER_NATIVE_SAI_READER_CREDENTIAL_FILE:credentialFile,PAPER_NATIVE_SAI_READER_CA_FILE:file('ca.pem')};
+        await write(authFile,sign(rolePayload));await write(credentialFile,JSON.stringify({password:saiReader}));
+        let reader;
+        try{
+          assert.throws(()=>openHostedNativeSaiReader({appClientId:appUri+'/other',env}));
+          await write(authFile,sign({...rolePayload,appUri:'https://other.invalid/app'}));
+          assert.throws(()=>openHostedNativeSaiReader({appClientId:'https://other.invalid/app',env}));
+          await write(authFile,sign(rolePayload));
+          reader=openHostedNativeSaiReader({appClientId:appUri,env});
+          const scope={dataset,ownerWebId:material.proof.ownerWebid,reservationId:material.proof.reservationId,
+            operationId:crypto.randomUUID(),registrationUri:material.proof.ownerWebid+'/data/fixture-sai-registration',
+            storageServiceId:service,storageGenerationId:generation,query:saiQuery,
+            assertCurrent:()=>claim.currentStorage({reservationId:material.proof.reservationId,ownerWebId:material.proof.ownerWebid,
+              storageServiceId:service,storageGenerationId:generation})};
+          return await exercise(reader,Object.freeze(scope),async()=>write(authFile,sign({...rolePayload,expiresAt:now-1})));
+        }finally{await reader?.close();await fs.rm(credentialFile,{force:true});await fs.rm(authFile,{force:true});}
+      },
       async withDataScope(claim,exercise,patch={}){
         // Harness signs a data-only grant against the actual provider
         // document. The password and operator key never leave this closure.

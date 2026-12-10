@@ -5,12 +5,14 @@ import mode from '../../utils/paper-release-mode.js';
 const hash=v=>crypto.createHash('sha256').update(v).digest('hex');
 function deny(){throw Object.assign(Error('Hosted storage role configuration refused'),{code:'HOSTED_STORAGE_ROLE_CONFIG_REFUSED',retryable:false});}
 export function loadHostedStorageRoleConfig(role,env=process.env){
-  if(!['projector','attestor','native-pod-data'].includes(role))deny();
-  const native=role==='native-pod-data',prefix=native?'PAPER_NATIVE_POD_':'PAPER_PROTECTED_RDF_';
+  if(!['projector','attestor','native-pod-data','native-sai-reader'].includes(role))deny();
+  const native=role==='native-pod-data',reader=role==='native-sai-reader',
+    prefix=reader?'PAPER_NATIVE_SAI_READER_':native?'PAPER_NATIVE_POD_':'PAPER_PROTECTED_RDF_';
   const fields=['PAPER_STAGING_AUTHORIZATION_FILE',prefix+'AUTHORIZATION_FILE',prefix+'CREDENTIAL_FILE',prefix+'CA_FILE'];
   const files=fields.map(key=>env[key]);
   const [base,authorizationText,raw,ca]=files.map(mode.readOwnerOnlyFile);
-  const verify=()=>native?mode.hostedNativePodAuthorization(authorizationText,base,{env}):
+  const verify=()=>reader?mode.hostedNativeSaiReaderAuthorization(authorizationText,base,{env}):
+    native?mode.hostedNativePodAuthorization(authorizationText,base,{env}):
     mode.hostedProtectedRdfAuthorization(authorizationText,base,role,{env});
   const p=verify(),secret=JSON.parse(raw);
   if(!secret||Object.keys(secret).join()!=='password'||typeof secret.password!=='string'||

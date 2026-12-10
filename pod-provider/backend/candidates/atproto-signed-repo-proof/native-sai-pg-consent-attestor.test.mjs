@@ -1,7 +1,8 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {createDisposableNativeSaiPgAttestor,queryNativeSaiEvidence,
-  verifyNativeSaiEvidence} from './native-sai-pg-consent-attestor.mjs';
+  verifyNativeSaiEvidence,hostedSpecialRightsEvidenceScope} from './native-sai-pg-consent-attestor.mjs';
+import manifest from '../hosted-sai-manifest.js';
 
 const flags=['NODE_ENV','ATPROTO_SAI_ACTIVATION_DISPOSABLE',
   'ATPROTO_FUSEKI_ISOLATION_DISPOSABLE'];
@@ -147,4 +148,34 @@ test('independent PG confirmation denies a revocation between Jena readback and 
   }),e=>e?.code==='SAI_ACTIVATION_PENDING_OR_REVOKED');
   assert.equal(reads,2);
   assert.equal(confirmations,1);
+});
+
+const compactRights=required.map(r=>'apods:'+r.slice(prefix.length));
+const callback='https://app-e2e.test:3443/callback';
+const approval=manifest.normalizeHostedManifest({appUri:app,clientId:app,callbackUri:callback,
+ redirectUris:[callback],groups:[{uri:needGroup,necessity:'required',rights:compactRights,needs:[]}]});
+test('exact hosted readback consumes approved revision and refuses extra or hidden native rights',()=>{
+ const exact=hostedSpecialRightsEvidenceScope({owner,approval,acceptedAccessNeeds:[],acceptedSpecialRights:compactRights});
+ const I='http://www.w3.org/ns/solid/interop#';
+ const rows=valid().map(r=>({...r,registrySet:uri(owner+'/registry-set'),registry:uri(owner+'/agent-registry'),
+   registrationType:uri(I+'ApplicationRegistration'),grantType:uri(I+'AccessGrant')}));
+ assert.equal(exact.manifestRevision,approval.requirements.revision);
+ assert.equal(verifyNativeSaiEvidence(rows,exact).grant,grant);
+ assert.notDeepEqual(verifyNativeSaiEvidence(rows,exact).digest,verifyNativeSaiEvidence(valid(),scope).digest);
+ const query=queryNativeSaiEvidence(exact);
+ assert(!query.includes('i:hasAccessNeedGroup <'+needGroup+'>'));
+ assert.match(query,/orphanGrant/);
+ for(const bad of [
+  [...rows,{...rows[0],grant:uri(owner+'/other-grant'),need:uri(app+'/other-group')}],
+  [{...rows[0],grantType:undefined},...rows.slice(1)],
+  [{...rows[0],dataGrant:uri(owner+'/data-grant')},...rows.slice(1)],
+  [{...rows[0],orphanGrant:uri(owner+'/unlinked')},...rows.slice(1)],
+  [{...rows[0],orphanDataGrant:uri(owner+'/unlinked-data')},...rows.slice(1)],
+  [{...rows[0],orphanRegistration:uri(owner+'/unlinked-registration')},...rows.slice(1)],
+  [{...rows[0],registry:uri(owner+'/other-registry')},...rows.slice(1)]
+ ])expectedCode(()=>verifyNativeSaiEvidence(bad,exact));
+ const optional=prefix+'UpdateWebId';
+ const selection={...exact,optionalRights:[optional],selectedRights:required};
+ expectedCode(()=>verifyNativeSaiEvidence([...rows,{...rows[0],right:uri(optional)}],selection));
+ assert.throws(()=>hostedSpecialRightsEvidenceScope({owner,approval,acceptedAccessNeeds:[],acceptedSpecialRights:compactRights.slice(1)}));
 });

@@ -26,10 +26,19 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$TAG" == node:22-alpine || "$TAG" == node:22-bookworm-slim ]]
-          digest="$(docker buildx imagetools inspect "$TAG" | awk '/^Digest:/ {print $2; exit}')"
+          # Pull the official tag first, then bind the observed repository
+          # digest. Avoid the early-exit awk pipeline under pipefail.
+          for attempt in 1 2 3; do
+            if docker pull --platform linux/amd64 "docker.io/library/$TAG"; then break; fi
+            if [[ "$attempt" == 3 ]]; then exit 1; fi
+            sleep "$((2 ** attempt))"
+          done
+          digest="$(docker image inspect --format '{{json .RepoDigests}}' "$TAG" | jq -er '[.[] | select(test("^(docker.io/library/|library/)?node@sha256:[0-9a-f]{64}$")) | split("@")[1]] | unique | if length==1 then .[0] else error("ambiguous official digest") end')"
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
           image="docker.io/library/node@$digest"
+          tag_id="$(docker image inspect --format '{{.Id}}' "$TAG")"
           docker pull --platform linux/amd64 "$image"
+          [[ "$(docker image inspect --format '{{.Id}}' "$image")" == "$tag_id" ]]
           docker tag "$image" "paper-runtime-base:proof"
           docker run --rm --network none --entrypoint node "$image" -e 'const [major,minor]=process.versions.node.split(".").map(Number); if(major!==22||minor<18)process.exit(1); console.log(process.versions.node)'
           docker run --rm --network none --entrypoint sh "$image" -ec 'command -v sed; command -v sh; id node; test -f /etc/os-release; cat /etc/os-release'

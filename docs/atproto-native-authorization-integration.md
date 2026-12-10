@@ -25,6 +25,8 @@ The Solid-OIDC DPoP verifier is independently OFF by default:
 
 DPoP enforcement affects the existing provider's Solid-OIDC authentication handlers. Before enabling it, verify how the actual provider issues tokens and how the reverse proxy reconstructs the public request URL. Older clients may not send a valid proof.
 
+The provider issues the DPoP-bound ID tokens the verifier requires through the install-time patch `pod-provider/backend/scripts/patch-oidc-provider-solid-token.js` (always on): when a client presents a DPoP proof at the token endpoint for the `webid` scope (authorization code and refresh grants), the ID token carries `cnf.jkt`, the RFC 7638 thumbprint of the proof key, and its `aud` adds `solid`. With enforcement on, the token endpoint also refuses a `webid` ID token without a DPoP proof. The verifier accepts only ES256 (P-256) request proofs while the token endpoint accepts more algorithms, so a client that binds with another key type gets a token it cannot use once enforcement is on.
+
 The PostgreSQL ticket issuer remains limited to explicitly disposable proof environments. No public ticket-mint endpoint or production repository writer is registered.
 
 ## Performance constraints

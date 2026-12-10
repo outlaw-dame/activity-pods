@@ -52,11 +52,51 @@ function isPlainObject(value: unknown): value is JsonRecord {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
 
+// Contexts the Pod loads from its own files (services/core/jsonld.mts), so they never change.
+const STATIC_CONTEXTS = new Set([
+  'https://www.w3.org/ns/activitystreams',
+  'https://purl.archive.org/socialweb/blocked'
+]);
+
+/**
+ * True when every context the resource uses is fixed: one of the static files, one on this server, or inline
+ * (with no remote context inside). A remote context is cached by the document loader, but it can be reloaded
+ * with other content once evicted, so the result of a check is only reused when nothing remote is involved.
+ */
+export function hasFixedContexts(context: unknown, baseOrigin: string | null, depth = 0): boolean {
+  if (depth > 16) return false;
+  if (context === undefined || context === null) return true;
+  if (typeof context === 'string') {
+    if (STATIC_CONTEXTS.has(context)) return true;
+    try {
+      return baseOrigin !== null && new URL(context).origin === baseOrigin;
+    } catch {
+      return false;
+    }
+  }
+  if (Array.isArray(context)) return context.every(item => hasFixedContexts(item, baseOrigin, depth + 1));
+  if (!isPlainObject(context)) return true;
+  for (const [key, value] of Object.entries(context)) {
+    if (key === '@import' && !hasFixedContexts(value, baseOrigin, depth + 1)) return false;
+    // A term definition may carry its own (scoped) context.
+    if (isPlainObject(value) && '@context' in value && !hasFixedContexts(value['@context'], baseOrigin, depth + 1)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export const InboundEmbedCheckMiddleware = ({
   baseUrl = process.env.SEMAPPS_HOME_URL,
   logger: injectedLogger
 }: { baseUrl?: string; logger?: WarnLogger | null } = {}) => {
   let logger = injectedLogger;
+  let baseOrigin: string | null = null;
+  try {
+    baseOrigin = baseUrl ? new URL(baseUrl).origin : null;
+  } catch {
+    baseOrigin = null;
+  }
   // JSON of a checked resource -> JSON of the resource to store instead, or null when it is stored as it is.
   const checked = new Map<string, string | null>();
 
@@ -113,7 +153,9 @@ export const InboundEmbedCheckMiddleware = ({
     } catch {
       key = null;
     }
-    const cacheable = key !== null && key.length <= CACHE_MAX_KEY_LENGTH;
+    // A resource whose contexts may change (a remote context) is checked every time.
+    const cacheable =
+      key !== null && key.length <= CACHE_MAX_KEY_LENGTH && hasFixedContexts(resource['@context'], baseOrigin);
     if (cacheable && checked.has(key!)) {
       const replacement = checked.get(key!);
       // A fresh copy each time: the store actions may add to the resource they are given.

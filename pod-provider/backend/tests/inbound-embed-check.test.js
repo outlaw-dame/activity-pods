@@ -590,3 +590,63 @@ describe('lib/inbound-embed-check', () => {
     expect(expanded).toEqual(copy);
   });
 });
+
+describe('middleware result cache', () => {
+  const { hasFixedContexts } = require('../middlewares/inbound-embed-check.mts');
+
+  test('only contexts that cannot change make a resource cacheable', () => {
+    const origin = 'https://pod.example';
+    expect(hasFixedContexts(AS_URL, origin)).toBe(true);
+    expect(hasFixedContexts([AS_URL, 'https://pod.example/.well-known/context.jsonld'], origin)).toBe(true);
+    expect(hasFixedContexts([AS_URL, { sensitive: 'as:sensitive' }], origin)).toBe(true);
+    expect(hasFixedContexts([AS_URL, 'https://evil.example/ctx'], origin)).toBe(false);
+    expect(hasFixedContexts({ '@import': 'https://evil.example/ctx' }, origin)).toBe(false);
+    expect(
+      hasFixedContexts([AS_URL, { quote: { '@id': 'x:q', '@context': 'https://evil.example/ctx' } }], origin)
+    ).toBe(false);
+  });
+
+  test('a resource with a remote context is checked again when the context changes', async () => {
+    const REMOTE_CTX = 'https://evil.example/ctx';
+    let remoteContext = { '@context': { see: { '@id': 'https://evil.example/ns#see', '@type': '@id' } } };
+    const calls = { toRDF: 0 };
+    const middleware = InboundEmbedCheckMiddleware({ baseUrl: BASE, logger: null });
+    const loader = async url => {
+      if (url === AS_URL) return { contextUrl: null, documentUrl: url, document: AS_CONTEXT_DOCUMENT };
+      if (url === REMOTE_CTX) return { contextUrl: null, documentUrl: url, document: remoteContext };
+      throw new Error(`unexpected ${url}`);
+    };
+    const ctx = {
+      params: {},
+      call: async (action, params) => {
+        if (action === 'jsonld.parser.toRDF') {
+          calls.toRDF += 1;
+          return jsonld.toRDF(params.input, { documentLoader: loader });
+        }
+        if (action === 'jsonld.parser.expand') return jsonld.expand(params.input, { documentLoader: loader });
+        if (action === 'jsonld.parser.compact') {
+          return jsonld.compact(params.input, params.context, { documentLoader: loader });
+        }
+        throw new Error(`unexpected ${action}`);
+      }
+    };
+    const stored = [];
+    const handler = middleware.localAction(c => stored.push(c.params.resource), { name: 'ldp.remote.store' });
+    const resource = {
+      '@context': [AS_URL, REMOTE_CTX],
+      id: 'https://remote.example/activities/9',
+      type: 'Like',
+      actor: 'https://remote.example/users/carol',
+      object: 'https://remote.example/notes/1',
+      see: { id: ALICE_POST, to: PUBLIC }
+    };
+    // First delivery: `see` is a term of its own, so the embedded node about Alice's post is foreign and dropped.
+    await handler({ ...ctx, params: { resource: JSON.parse(JSON.stringify(resource)) } });
+    expect(JSON.stringify(stored[0])).not.toContain('Public');
+    // The context changes (e.g. reloaded after eviction): the same JSON is checked again, not reused.
+    remoteContext = { '@context': { see: { '@id': 'https://evil.example/ns#other', '@type': '@id' } } };
+    await handler({ ...ctx, params: { resource: JSON.parse(JSON.stringify(resource)) } });
+    expect(calls.toRDF).toBeGreaterThanOrEqual(4);
+    expect(JSON.stringify(stored[1])).not.toContain('Public');
+  });
+});

@@ -302,7 +302,9 @@ test('provider-authorized bridge: actual PG18 signed repo, identity drift and du
             '../../utils/atproto-managed-repo-proof-policy.mts':
               requireLocal('../../utils/atproto-managed-repo-proof-policy.mts'),
             '../../utils/atproto-plc-directory-policy.mts':
-              requireLocal('../../utils/atproto-plc-directory-policy.mts')
+              requireLocal('../../utils/atproto-plc-directory-policy.mts'),
+            '../../lib/atproto-repo/repo-router.mts':
+              requireLocal('../../lib/atproto-repo/repo-router.mts')
           });
         const methods = {
           ...provisioning.methods,

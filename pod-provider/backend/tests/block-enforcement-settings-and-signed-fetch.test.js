@@ -14,7 +14,7 @@ jest.mock('../config/config', () => ({
   FRONTEND_URL: 'https://app.example/'
 }));
 
-const userSettings = require('../services/dashboard/user-settings-api.service');
+const { UserSettingsApiService: userSettings } = require('../services/dashboard/user-settings-api.service.mts');
 
 const ALICE = 'https://pod.example/alice';
 const MALLORY = 'https://evil.example/users/mallory';
@@ -543,7 +543,7 @@ describe('app endpoints (write:moderation) never federate a Block or its Undo', 
 });
 
 describe('API gateway: identities from an HTTP signature are marked', () => {
-  const api = require('../services/api');
+  const { ApiService: api } = require('../services/api.mts');
 
   function gateway() {
     return { ...api.methods };

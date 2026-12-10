@@ -27,9 +27,12 @@ describe('Fuseki runtime scalability contract', () => {
 
   test('healthcheck stays compatible with BusyBox wget and does not expose credentials', () => {
     expect(COMPOSE_SOURCE).toContain('wget -q -O /dev/null http://localhost:3030/$$/ping || exit 1');
-    expect(COMPOSE_SOURCE).not.toMatch(/healthcheck:[\s\S]*--user=/);
-    expect(COMPOSE_SOURCE).not.toMatch(/healthcheck:[\s\S]*--password=/);
-    expect(COMPOSE_SOURCE).not.toMatch(/healthcheck:[\s\S]*ADMIN_PASSWORD/);
+    // Each service's healthcheck block (its indented lines), not the rest of the file after it
+    const healthchecks = [...COMPOSE_SOURCE.matchAll(/^( +)healthcheck:\n((?:\1 +.*\n)+)/gm)].map(m => m[2]);
+    expect(healthchecks.length).toBeGreaterThan(0);
+    for (const block of healthchecks) {
+      expect(block).not.toMatch(/--user=|--password=|ADMIN_PASSWORD/);
+    }
   });
 
   test('compacts grown TDB2 datasets before Fuseki starts, on by default with an off switch', () => {

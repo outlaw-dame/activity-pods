@@ -1,6 +1,6 @@
 'use strict';
 
-const schema = require('../services/internal-identity-changes.service');
+const { InternalIdentityChangesService: schema } = require('../services/internal-identity-changes.service.mts');
 
 function createService(overrides = {}) {
   return {

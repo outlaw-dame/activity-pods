@@ -1,5 +1,5 @@
 'use strict';
-const pub = require('../utils/collective-membership-publication');
+const pub = require('../utils/collective-membership-publication.mts');
 const groupId = 'cg_' + 'a'.repeat(32);
 const owner = 'https://provider.example/users/owner';
 const app = 'https://provider.example/app';

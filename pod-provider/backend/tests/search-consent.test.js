@@ -4,7 +4,7 @@ const {
   getSearchableBy,
   normalizeActorSearchConsentForOutput,
   resolvePublicSearchConsent
-} = require('../utils/search-consent');
+} = require('../utils/search-consent.mts');
 
 describe('search consent utilities', () => {
   test('treats empty searchableBy arrays as semantically undefined', () => {

@@ -5,7 +5,7 @@ const followersFixture = require('../contracts/ap.delivery-plan.v1.followers-onl
 const {
   computeDeliveryPlanIntentId,
   validateDeliveryPlanV1
-} = require('../utils/activitypub-delivery-plan');
+} = require('../utils/activitypub-delivery-plan.mts');
 
 function expectedIntent(plan) {
   return computeDeliveryPlanIntentId({

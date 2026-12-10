@@ -3,7 +3,7 @@
 **Status:** pure, release-disabled compaction stage; no Group HTTP route, signer,
 Fedify call, Pod writer, or autonomous database worker.
 
-The `collective-membership-stream-compactor.js` kernel consumes only
+The `collective-membership-stream-compactor.mts` kernel consumes only
 provider-verified immutable base page callbacks and one bounded <=512-key
 membership delta. It validates Group and revision, ordered actors, no
 duplicates, exact expected base member count and exactly one real owner.

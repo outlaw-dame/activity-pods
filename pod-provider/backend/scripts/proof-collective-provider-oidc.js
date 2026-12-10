@@ -99,12 +99,13 @@ async function proof(keyPair, method, uri, nonce) {
 }
 
 async function providerDatasetQuery(dataset, query) {
+  const triplestore = require('../utils/triplestore-config.mts').resolveTriplestoreSettings();
   const origin = (process.env.FUSEKI_URL ||
-    process.env.SEMAPPS_SPARQL_ENDPOINT || 'http://fuseki_test:3030/')
+    triplestore.url || 'http://fuseki_test:3030/')
     .replace(/\/+$/u, '');
   const credentials = 'Basic ' + Buffer.from(
-    (process.env.FUSEKI_USER || process.env.SEMAPPS_JENA_USER || 'admin') +
-    ':' + (process.env.FUSEKI_PASSWORD || process.env.SEMAPPS_JENA_PASSWORD || 'admin')
+    (process.env.FUSEKI_USER || triplestore.user || 'admin') +
+    ':' + (process.env.FUSEKI_PASSWORD || triplestore.password || 'admin')
   ).toString('base64');
   const res = await fetch(origin + '/' + encodeURIComponent(dataset) + '/query', {
     method: 'POST',

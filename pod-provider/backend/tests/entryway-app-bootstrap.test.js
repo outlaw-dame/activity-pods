@@ -99,7 +99,7 @@ describe('entryway-app-bootstrap-api service', () => {
       actions: { getForApp: async () => storedDataAuthorizations }
     });
 
-    const service = require('../services/entryway-app-bootstrap-api.service');
+    const { EntrywayAppBootstrapApiService: service } = require('../services/entryway-app-bootstrap-api.service.mts');
     broker.createService({
       ...service,
       settings: {

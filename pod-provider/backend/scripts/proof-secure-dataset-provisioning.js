@@ -1,9 +1,12 @@
 #!/usr/bin/env node
 
 const baseUrl = process.env.BACKEND_BASE_URL || 'http://localhost:3004';
-const fusekiBase = process.env.SEMAPPS_SPARQL_ENDPOINT || 'http://localhost:3030/';
-const jenaUser = process.env.SEMAPPS_JENA_USER || 'admin';
-const jenaPassword = process.env.SEMAPPS_JENA_PASSWORD || 'admin';
+const { resolveTriplestoreSettings } = require('../utils/triplestore-config.mts');
+
+const triplestore = resolveTriplestoreSettings();
+const fusekiBase = triplestore.url || 'http://localhost:3030/';
+const jenaUser = triplestore.user || 'admin';
+const jenaPassword = triplestore.password || 'admin';
 
 async function parseJsonSafe(response) {
   const text = await response.text();

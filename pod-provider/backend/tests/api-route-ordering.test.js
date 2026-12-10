@@ -1,6 +1,6 @@
 'use strict';
 
-const { optimizeApiRouteOrder } = require('../utils/api-route-ordering');
+const { optimizeApiRouteOrder } = require('../utils/api-route-ordering.mts');
 
 const route = (name, catchAll = false) => ({ name, opts: { catchAll } });
 const alias = (name, routeRef) => ({ name, route: routeRef });
@@ -83,7 +83,7 @@ test('alias regeneration keeps signup ahead of the Pod catch-all', () => {
   jest.isolateModules(() => {
     jest.doMock('../config/config', () => ({ BASE_URL: 'https://paper.example.org/' }));
     const broker = new ServiceBroker({ logger: false });
-    const gateway = broker.createService(require('../services/api'));
+    const gateway = broker.createService(require('../services/api.mts').ApiService);
     gateway.addRoute({ name: 'signup-enrollment', path: '/api/signup-enrollment',
       aliases: { 'POST /verify': 'signup-enrollment.verify' } });
     gateway.addRoute(require('@semapps/ldp/dist/routes/getCatchAllRoute.js').default('/', true));

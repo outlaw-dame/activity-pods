@@ -1,6 +1,6 @@
 'use strict';
 
-const emitterSchema = require('../services/outbox-emitter.service');
+const { OutboxEmitterService: emitterSchema } = require('../services/outbox-emitter.service.mts');
 
 function service(overrides = {}) {
   return {

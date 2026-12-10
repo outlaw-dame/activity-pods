@@ -3,9 +3,9 @@ name: Paper Groups G2 — Solid-OIDC Membership Issuer
 on:
   pull_request:
     paths:
-      - 'pod-provider/backend/services/collective-reservations-api.service.js'
-      - 'pod-provider/backend/services/collective-memberships.service.js'
-      - 'pod-provider/backend/services/utils/collective-membership-grant.js'
+      - 'pod-provider/backend/services/collective-reservations-api.service.mts'
+      - 'pod-provider/backend/services/collective-memberships.service.mts'
+      - 'pod-provider/backend/services/utils/collective-membership-grant.mts'
       - 'pod-provider/backend/tests/collective-membership-issuer.test.js'
       - 'pod-provider/backend/tests/collective-memberships.test.js'
       - 'pod-provider/backend/tests/collective-reservations-api.test.js'
@@ -30,9 +30,7 @@ jobs:
       - name: Check changed source and test syntax
         run: |
           set -euo pipefail
-          node --check pod-provider/backend/services/collective-reservations-api.service.js
-          node --check pod-provider/backend/services/collective-memberships.service.js
-          node --check pod-provider/backend/services/utils/collective-membership-grant.js
+          node -e "require('./pod-provider/backend/services/utils/collective-membership-grant.mts')"
           node --check pod-provider/backend/tests/collective-membership-issuer.test.js
 
       - name: Install backend dependency graph without unrelated native postinstalls
@@ -44,12 +42,21 @@ jobs:
           sed -i 's#ssh://git@github.com/#https://github.com/#g; s#git+ssh://git@github.com/#git+https://github.com/#g; s#git@github.com:#https://github.com/#g' yarn.lock
           yarn install --ignore-scripts --frozen-lockfile
 
+      # node --check does not parse .mts files, and these services import npm
+      # packages, so they are loaded here, once dependencies are installed.
+      - name: Load-check changed services
+        run: |
+          set -euo pipefail
+          node -e "require('./pod-provider/backend/services/collective-reservations-api.service.mts')"
+          node -e "require('./pod-provider/backend/services/collective-memberships.service.mts')"
+
       # Native Sharp/Libvips is intentionally excluded from this light unit lane.
       # The existing full Backend checks workflow runs the real HTTP gateway suite.
       - name: Execute issuer, authority, and existing G1 provider gateway unit regression
         run: |
           set -euo pipefail
-          NODE_ENV=test npm exec --yes --package=jest@29.7.0 -- jest \
+          NODE_ENV=test npm exec --yes --package=jest@29.7.0 --package=esbuild@0.25.4 \
+            --package=esbuild-jest@0.5.0 -- jest \
             --runInBand --testEnvironment=node \
             --runTestsByPath \
             pod-provider/backend/tests/collective-membership-issuer.test.js \

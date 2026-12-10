@@ -16,7 +16,7 @@ const {
   PENDING_FOLLOW_MAX_AGE_MS,
   buildMoveLookupQuery,
   buildFollowLookupQuery
-} = require('../utils/fediverse-move');
+} = require('../utils/fediverse-move.mts');
 
 const OLD = 'https://old.example/users/alice';
 const NEW = 'https://new.example/users/alice';

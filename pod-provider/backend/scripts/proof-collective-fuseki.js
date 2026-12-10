@@ -12,8 +12,10 @@
  */
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
-const service = require('../services/collective-reservations.service');
-const leaseService = require('../services/collective-provisioning-leases.service');
+const { CollectiveReservationsService: service } = require('../services/collective-reservations.service.mts');
+const { CollectiveProvisioningLeasesService: leaseService } = require('../services/collective-provisioning-leases.service.mts');
+// The proof's lease lifetime: short, so that the verify phase can show an expired lease is reclaimable
+const LEASE_TTL_MS = 1500;
 
 const origin = 'https://groups-proof.example';
 const principal = origin + '/users/test-authority';
@@ -109,7 +111,7 @@ async function call(instanceObj, actionName, params, selectedService = service, 
 }
 function leaseInstance() {
   const obj = {
-    settings: { enabled: true, secret: workerSecret, ttlMs: 1500 }
+    settings: { enabled: true, secret: workerSecret, ttlMs: LEASE_TTL_MS }
   };
   obj._load = leaseService.methods._load.bind(obj);
   return obj;
@@ -226,7 +228,10 @@ async function verify() {
   assert.equal(read.stage, 'ap-key-pending');
   assert.equal(read.revision, 2);
   assert((await count(id)) >= 9);
-  // Expired lease from an interrupted worker is reclaimable after restart.
+  // Expired lease from an interrupted worker is reclaimable after restart. Wait out the crashed worker's lease
+  // first: a store that comes back fast (a new Oxigraph container is ready in well under a second) would otherwise
+  // be asked before the lease has expired, which is the case prepare already proves is refused.
+  await new Promise(resolve => setTimeout(resolve, LEASE_TTL_MS + 500));
   const recovered = await leaseCall('claim', leaseParams('claim', 'test-worker-after-crash'));
   assert.equal(recovered.canonicalGroupId, id);
   await assert.rejects(leaseCall('renew', leaseParams('renew', 'test-worker-crash', 'a'.repeat(43))),

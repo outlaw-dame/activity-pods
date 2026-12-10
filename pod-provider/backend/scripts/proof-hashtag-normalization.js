@@ -1,7 +1,7 @@
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
-const { normalizeHashtag, extractHashtagsFromText, normalizeActivityPubObjectHashtags } = require('../utils/hashtags');
+const { normalizeHashtag, extractHashtagsFromText, normalizeActivityPubObjectHashtags } = require('../utils/hashtags.mts');
 
 const conformancePath = path.resolve(
   __dirname,

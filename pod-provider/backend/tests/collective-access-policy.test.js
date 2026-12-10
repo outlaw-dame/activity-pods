@@ -2,7 +2,7 @@
 
 const {
   parseApprovedApps, assertLiveCollectiveConsent
-} = require('../services/utils/collective-access-policy');
+} = require('../services/utils/collective-access-policy.mts');
 
 const ALICE = 'https://provider.example/users/alice';
 const APP_A = 'https://reader.example/app';

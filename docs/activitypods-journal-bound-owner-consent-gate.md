@@ -198,10 +198,12 @@ because the new Redis Lua refresh-policy helper was stored under
 `backend/services/oauth/`. Moleculer's configured recursive service glob
 `services/!(utils)/**/*.js` tries to register any JavaScript file there as
 a service. The helper exports algorithms, not a Moleculer service schema.
-It belongs at `backend/utils/oauth-refresh-atomic-policy.js`, outside that
+It belongs at `backend/utils/oauth-refresh-atomic-policy.mts`, outside that
 loader namespace. Its imports are explicit in the three consuming modules.
 The Redis OAuth workflow now rejects any non-`*.service.js` JavaScript file
-under `backend/services/oauth/` before integration testing. This failure
+under `backend/services/oauth/` before integration testing. (The glob has since
+become `services/!(utils)/**/*.{js,mts}`, so the workflow also rejects any
+non-`*.service.mts` TypeScript file there.) This failure
 was **not** detected by isolated real-Redis tests; the full production-mode
 staging provider-startup test is an independent mandatory acceptance check.
 The private AES key stays required, and no signup/SAI/PDS release fuse changes.
@@ -235,8 +237,8 @@ deployment, hosted PDS, or positive production signup readiness.
 
 ## OAuth owner browser-session cookie hardening (2026-11-21 candidate)
 
-The login/authorization HTTP service previously accepted the fixed
-`dev-oauth-session-secret` HMAC fallback even when `NODE_ENV=production`
+The login/authorization HTTP service previously accepted a fixed built-in
+HMAC fallback even when `NODE_ENV=production`
 if both `OAUTH_SESSION_SECRET` and `ACTIVITYPODS_TOKEN` were unset.
 This would permit forging a WebID-bearing owner browser session and is
 a **production authentication boundary**, not a cosmetic cookie concern.
@@ -339,7 +341,7 @@ The browser never supplies or chooses the SAI application URI.
 
 The actual oauth-code-store, oauth-token and oauth-refresh-session
 handlers now have a disposable test-only PG admission boundary in
-backend/utils/oauth-pg-epoch-policy.js:
+backend/utils/oauth-pg-epoch-policy.mts:
 - Fresh authorization codes carry the PG revision; old/missing-epoch
   codes cannot exchange for signed credentials while the candidate is on.
 - Signed access JWTs include oauth_pg_revision; introspection checks

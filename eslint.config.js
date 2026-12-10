@@ -117,7 +117,11 @@ module.exports = tsEslint.config(
     rules: {
       'jsdoc/require-jsdoc': 'off',
       // Imports name the file they load, extension included, as Node requires.
-      'import-x/extensions': 'off'
+      'import-x/extensions': 'off',
+      // The compiler checks default and namespace imports. import-x would parse the
+      // ES module build of packages such as node-fetch and markdown-it as a script.
+      'import-x/default': 'off',
+      'import-x/namespace': 'off'
     }
   },
   {

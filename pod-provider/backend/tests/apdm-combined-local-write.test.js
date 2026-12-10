@@ -12,7 +12,7 @@ const {
   callsTo
 } = require('./support/apdm-semapps-1.3.6');
 
-const LocalWriteService = require('../services/apdm-local-write.service');
+const { ApdmLocalWriteService: LocalWriteService } = require('../services/apdm-local-write.service.mts');
 const patch = require('../scripts/patch-semapps-activitypub-combined-local-write');
 
 const BASE = 'https://pod.example/';

@@ -5,7 +5,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const crypto = require('node:crypto');
-const policy = require('../utils/atproto-managed-repo-proof-policy');
+const policy = require('../utils/atproto-managed-repo-proof-policy.mts');
+const { requireWithStubs } = require('./support/require-with-stubs.cjs');
 
 const webId = 'https://paper.example.org/users/alice';
 const did = 'did:plc:abcdefghijklmnopqrstuvwx';
@@ -21,20 +22,17 @@ const capability = 'candidate_' + 'x'.repeat(48);
 class MoleculerError extends Error {
   constructor(message, code, type) { super(message); this.code = code; this.type = type; }
 }
+// The service is loaded with stand-ins for its imports, and any other import
+// fails, as the vm sandbox this test used before did (crypto is a Node built-in).
+const provisioningStubs = {
+  moleculer: { Errors: { MoleculerError } },
+  '../../utils/atproto-managed-repo-proof-policy.mts': policy,
+  '../../utils/atproto-plc-directory-policy.mts': require('../utils/atproto-plc-directory-policy.mts')
+};
 function service() {
-  const code = fs.readFileSync(path.resolve(__dirname,
-    '../services/core/atproto-provisioning.js'), 'utf8');
-  const m = { exports: {} };
-  const factory = vm.runInNewContext('(function(require,module){\n' + code + '\n})',
-    { process, URL, Buffer, console, setTimeout, clearTimeout });
-  factory(name => {
-    if (name === 'crypto') return crypto;
-    if (name === 'moleculer') return { Errors: { MoleculerError } };
-    if (name === '../../utils/atproto-managed-repo-proof-policy') return policy;
-    if (name === '../../utils/atproto-plc-directory-policy') return require('../utils/atproto-plc-directory-policy');
-    throw Error('Unexpected dependency: ' + name);
-  }, m);
-  return { ...m.exports.methods, actions: m.exports.actions,
+  const { AtprotoProvisioningService: schema } = requireWithStubs(
+    path.resolve(__dirname, '../services/core/atproto-provisioning.mts'), provisioningStubs);
+  return { ...schema.methods, actions: schema.actions,
     settings: { repoBootstrapRootCid: 'bafyreigenesisplaceholder', repoBootstrapRev: '0' },
     _resolveLocalPdsUrl: () => pds, _signingCallMeta: () => ({}) };
 }
@@ -74,8 +72,8 @@ test('raw signup input cannot hide an existing identity behind protocol override
         throw Error('Coordinator must not execute in normalization-only test');
       } };
     }
-    if (name === '../utils/unified-identity-policy') {
-      return require('../utils/unified-identity-policy');
+    if (name === '../utils/unified-identity-policy.mts') {
+      return require('../utils/unified-identity-policy.mts');
     }
     throw Error('Unexpected API dependency ' + name);
   }, moduleMock);

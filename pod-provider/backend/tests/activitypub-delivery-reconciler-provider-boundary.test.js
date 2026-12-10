@@ -3,7 +3,9 @@
 process.env.SEMAPPS_AVAILABLE_LOCALES ||= 'en';
 process.env.SEMAPPS_AUTH_RESERVED_USER_NAMES ||= 'admin';
 
-const service = require('../services/activitypub-delivery-reconciler.service');
+const {
+  ActivityPubDeliveryReconcilerService: service
+} = require('../services/activitypub-delivery-reconciler.service.mts');
 
 const ACTOR = 'https://pods.example/alice';
 const LOOKALIKE = 'https://pods.example.evil/users/bob';

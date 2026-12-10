@@ -48,7 +48,8 @@ describe('internal-identity-projection', () => {
       }
     });
 
-    broker.createService(require('../services/internal-identity-projection.service'));
+    const { InternalIdentityProjectionService } = require('../services/internal-identity-projection.service.mts');
+    broker.createService(InternalIdentityProjectionService);
 
     await broker.start();
   });
@@ -127,7 +128,9 @@ describe('internal-identity-projection', () => {
   });
 
   test('does not depend directly on triplestore', () => {
-    const schema = require('../services/internal-identity-projection.service');
+    const {
+      InternalIdentityProjectionService: schema
+    } = require('../services/internal-identity-projection.service.mts');
     expect(schema.dependencies).toEqual(['identitybindings']);
     expect(schema.methods.lookupIndexedBinding).toBeUndefined();
     expect(schema.methods.readQueryBinding).toBeUndefined();

@@ -60,7 +60,8 @@ services:
       - '3030'
     environment:
       # At least 16 characters of A-Z a-z 0-9 . _ ~ + / = - (e.g. openssl rand -base64 32).
-      ADMIN_PASSWORD: ${SEMAPPS_JENA_PASSWORD:?Set a unique Fuseki admin password in deployment secrets}
+      # SEMAPPS_TRIPLESTORE_PASSWORD, or its older name SEMAPPS_JENA_PASSWORD (the backend reads the same pair).
+      ADMIN_PASSWORD: ${SEMAPPS_TRIPLESTORE_PASSWORD:-${SEMAPPS_JENA_PASSWORD:?Set a unique Fuseki admin password in deployment secrets}}
       # Preserve the image's documented 1200 MiB default while allowing
       # operators to tune from observed JVM + host page-cache pressure.
       JVM_ARGS: '${FUSEKI_JVM_ARGS:--Xmx1200M}'
@@ -83,6 +84,39 @@ services:
       retries: 4
       # Long enough for compaction at start (about 0.15 s per grown Pod, measured) before checks count.
       start_period: 10m
+
+  # Our Oxigraph build (pod-provider/oxigraph), the store the Pods move to. Opt-in until the move: nothing uses it
+  # unless started with --profile oxigraph, and the backend keeps using Fuseki until SEMAPPS_TRIPLESTORE_URL points
+  # here. Pinned by the digest the "Oxigraph image" workflow published from master.
+  oxigraph:
+    profiles: ['oxigraph']
+    image: ghcr.io/outlaw-dame/activitypods-oxigraph@sha256:4f63fd215c7c07211e47988297aa4265fd85c1fee3c190f5ec04cbca7a9e99ea
+    container_name: oxigraph
+    volumes:
+      - ./data/oxigraph:/data:z
+    # Each open Pod holds about 30 files: without this limit the host's Docker default
+    # (as low as 1,024) stops it at a few dozen open Pods.
+    ulimits:
+      nofile:
+        soft: ${OXIGRAPH_NOFILE:-1048576}
+        hard: ${OXIGRAPH_NOFILE:-1048576}
+    # Same rule as Fuseki: local host only; other services reach it on the compose network.
+    ports:
+      - '127.0.0.1:3031:3030'
+    expose:
+      - '3030'
+    environment:
+      # The same secret as Fuseki's; the image refuses to start without one of at least 16 characters.
+      ADMIN_PASSWORD: ${SEMAPPS_TRIPLESTORE_PASSWORD:-${SEMAPPS_JENA_PASSWORD:?Set a unique triplestore admin password in deployment secrets}}
+      # Pods kept open (about 0.8 MB each, measured); the rest reopen on their next request. Tuned in phase 3 of the move.
+      MAX_OPEN_DATASETS: '${OXIGRAPH_MAX_OPEN_DATASETS:-200}'
+    mem_limit: ${OXIGRAPH_MEMORY_LIMIT:-1g}
+    healthcheck:
+      test: ['CMD', '/usr/local/bin/oxigraph-server', 'healthcheck']
+      interval: 15s
+      timeout: 5s
+      retries: 4
+      start_period: 30s
 
   mailcatcher:
     image: dockage/mailcatcher

@@ -5,7 +5,7 @@
  */
 
 const RemoteFetchRouterMiddleware = require('../middlewares/remote-fetch-router');
-const { SidecarRemoteFetch, readRemoteFetchSettings } = require('../utils/sidecar-remote-fetch');
+const { SidecarRemoteFetch, readRemoteFetchSettings } = require('../utils/sidecar-remote-fetch.mts');
 
 const BASE = 'https://pod.example/';
 const ALICE = 'https://pod.example/alice';

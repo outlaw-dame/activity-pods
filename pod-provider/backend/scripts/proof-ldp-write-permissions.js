@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Proof for middlewares/ldp-write-permissions.js with the real SemApps 1.3.6 LDP and WebACL services against a real
+ * Proof for middlewares/ldp-write-permissions.mts with the real SemApps 1.3.6 LDP and WebACL services against a real
  * store whose Pod dataset is created like production (Fuseki admin form, dbName + dbType=tdb2: a plain dataset).
  *
  * It first runs the attacks with the middleware turned off (control: they must go through, showing the gap is real
@@ -15,7 +15,7 @@ const { JsonLdService } = require('@semapps/jsonld');
 const { OntologiesService, as, dc, pair } = require('@semapps/ontologies');
 const { LdpService } = require('@semapps/ldp');
 const { WebAclService, WebAclMiddleware } = require('@semapps/webacl');
-const LdpWritePermissionsMiddleware = require('../middlewares/ldp-write-permissions');
+const { LdpWritePermissionsMiddleware } = require('../middlewares/ldp-write-permissions.mts');
 
 const BASE = 'http://localhost:3000/';
 const STORE_URL = process.env.STORE_URL || 'http://localhost:3030/';
@@ -175,7 +175,7 @@ const scenario = async enabled => {
     await record('application with Append: PATCH that only adds', 'allowed', () =>
       patch(APP, `INSERT DATA { ${triple(uri, 'added by app')} }`)
     );
-    // The rights services/sai/data-authorizations.js provisions for an append-only data grant on a container
+    // The rights services/sai/data-authorizations.mts provisions for an append-only data grant on a container
     const APPEND_APP = 'https://append-app.example/app';
     await broker.call('webacl.resource.addRights', {
       resourceUri: `${BASE}notes`,

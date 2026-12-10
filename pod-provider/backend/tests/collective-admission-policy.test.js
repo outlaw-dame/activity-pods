@@ -1,5 +1,5 @@
 'use strict';
-const { transition, AdmissionPolicyError } = require('../services/utils/collective-admission-policy');
+const { transition, AdmissionPolicyError } = require('../services/utils/collective-admission-policy.mts');
 
 const owner = 'https://provider.example/users/owner';
 const admin = 'https://provider.example/users/admin';

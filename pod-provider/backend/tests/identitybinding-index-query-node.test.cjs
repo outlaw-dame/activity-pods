@@ -1,11 +1,10 @@
 'use strict';
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
 const path = require('node:path');
-const vm = require('node:vm');
 const { test } = require('node:test');
-const index = require('../utils/identitybinding-index-query');
-const policy = require('../utils/identitybinding-fence-policy');
+const { requireWithStubs } = require('./support/require-with-stubs.cjs');
+const index = require('../utils/identitybinding-index-query.mts');
+const policy = require('../utils/identitybinding-fence-policy.mts');
 
 class MoleculerError extends Error {
   constructor(message, code, type) {
@@ -14,28 +13,21 @@ class MoleculerError extends Error {
     this.type = type;
   }
 }
+// The real service module, with stand-ins for its external imports (Node
+// built-ins such as crypto load as usual; anything else is refused).
+const imported = {
+  '../candidates/local-binding-index.js': { createLocalBindingIndex: () => undefined },
+  'url-join': (...parts) => parts.join('/'),
+  '@semapps/ldp': { ControlledContainerMixin: {} },
+  '@semapps/mime-types': { MIME_TYPES: { JSON: 'application/json' } },
+  '@semapps/triplestore': { sanitizeSparqlQuery: x => x },
+  moleculer: { Errors: { MoleculerError } },
+  '../utils/identitybinding-fence-policy.mts': policy,
+  '../utils/identitybinding-index-query.mts': index
+};
 function serviceModule() {
-  const module = { exports: {} };
-  const file = path.join(__dirname, '..', 'services', 'identitybindings.service.js');
-  const imported = {
-    '../candidates/local-binding-index': { createLocalBindingIndex: () => undefined },
-    'url-join': (...parts) => parts.join('/'),
-    '@semapps/ldp': { ControlledContainerMixin: {} },
-    '@semapps/mime-types': { MIME_TYPES: { JSON: 'application/json' } },
-    '@semapps/triplestore': { sanitizeSparqlQuery: x => x },
-    moleculer: { Errors: { MoleculerError } },
-    '../utils/identitybinding-fence-policy': policy,
-    '../utils/identitybinding-index-query': index
-  };
-  vm.runInNewContext(fs.readFileSync(file, 'utf8'), {
-    module, exports: module.exports, URL, Buffer, console, process,
-    require(name) {
-      if (name === 'crypto') return require('node:crypto');
-      if (Object.hasOwn(imported, name)) return imported[name];
-      throw new Error('Unexpected require: ' + name);
-    }
-  }, { filename: file, timeout: 1500 });
-  return module.exports;
+  const file = path.join(__dirname, '..', 'services', 'identitybindings.service.mts');
+  return requireWithStubs(file, imported).IdentityBindingsService;
 }
 const utc = '2026-11-11T11:00:00.000Z';
 const id = n => 'https://paper.example.org/users/' + n;

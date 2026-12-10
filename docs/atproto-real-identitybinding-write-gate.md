@@ -4,7 +4,7 @@
 
 ## Verified code structure
 
-The canonical RDF association lives in the actual per-WebID LDP ControlledContainerMixin of 'pod-provider/backend/services/identitybindings.service.js'. Its resource URI is computed by the service from the canonical account WebID's 'getContainerUri' and the existing SHA-256-based 'atproto-<24 hex chars>' slug. The global 'settings' SPARQL index is a lookup projection, **not** the canonical identitybinding.
+The canonical RDF association lives in the actual per-WebID LDP ControlledContainerMixin of 'pod-provider/backend/services/identitybindings.service.mts'. Its resource URI is computed by the service from the canonical account WebID's 'getContainerUri' and the existing SHA-256-based 'atproto-<24 hex chars>' slug. The global 'settings' SPARQL index is a lookup projection, **not** the canonical identitybinding.
 
 The legacy 'upsert' action constructs a complete LDP resource and calls PUT/POST, while 'remove' can delete it; both were written before the new 'repoProjectionFence' predicate. Such operations can destroy a fenced root/revision/epoch. In this PR, both actions fail closed when an existing protected LDP binding advertises *any* 'repoProjectionFence' representation (plain, prefixed or expanded IRI), even a malformed value. This is a defensive compatibility guard, not the actual atomic writer.
 
@@ -26,7 +26,7 @@ Keep the recovery ledger's per-account row plus selective due-job/expired-lease 
 
 ## Current guarantee
 
-The helper in 'utils/identitybinding-fence-policy.js' rejects legacy writes/deletes *after a previously fenced binding is observed*. Its dedicated Node tests cover absent bindings, malformed/duplicate RDF fence values, and unknown operations. It is intentionally not a replacement for durable PostgreSQL/Jena fencing and remains unrelated to passkey authentication.
+The helper in 'utils/identitybinding-fence-policy.mts' rejects legacy writes/deletes *after a previously fenced binding is observed*. Its dedicated Node tests cover absent bindings, malformed/duplicate RDF fence values, and unknown operations. It is intentionally not a replacement for durable PostgreSQL/Jena fencing and remains unrelated to passkey authentication.
 
 
 ## Scalability audit and remediation (additional to write fencing)

@@ -16,9 +16,11 @@ jest.mock('../config/config', () => ({
   FRONTEND_URL: 'https://app.example/'
 }));
 
-const userSettings = require('../services/dashboard/user-settings-api.service');
-const enforcementDefinition = require('../services/atproto-block-enforcement.service');
-const { INVALIDATE_EVENT, splitAtprotoRecipients } = require('../lib/atproto-block-enforcement');
+const { UserSettingsApiService: userSettings } = require('../services/dashboard/user-settings-api.service.mts');
+const {
+  AtprotoBlockEnforcementService: enforcementDefinition
+} = require('../services/atproto-block-enforcement.service.mts');
+const { INVALIDATE_EVENT, splitAtprotoRecipients } = require('../lib/atproto-block-enforcement.mts');
 
 const ALICE = 'https://pod.example/alice';
 const BOB = 'https://pod.example/bob';

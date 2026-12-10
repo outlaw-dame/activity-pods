@@ -20,10 +20,10 @@ jest.mock('../config/config', () => ({
   COOKIE_SECRET: 'test-only-solid-oidc-cookie-signing-key',
   SEMAPPS_AVAILABLE_LOCALES: 'en'
 }));
-const solidOidc = require('../services/solid/solid-oidc');
-const groupApi = require('../services/collective-reservations-api.service');
-const membershipAuthority = require('../services/collective-memberships.service');
-const { assertLiveCollectiveConsent } = require('../services/utils/collective-access-policy');
+const { SolidOidcService: solidOidc } = require('../services/solid/solid-oidc.mts');
+const { CollectiveReservationsApiService: groupApi } = require('../services/collective-reservations-api.service.mts');
+const { CollectiveMembershipsService: membershipAuthority } = require('../services/collective-memberships.service.mts');
+const { assertLiveCollectiveConsent } = require('../services/utils/collective-access-policy.mts');
 
 const ORIGIN = 'https://provider.example';
 const APP = 'https://paper.example/app';

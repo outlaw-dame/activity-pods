@@ -4,14 +4,14 @@ const urlJoin = require('url-join');
 const QueueMixin = require('moleculer-bull');
 const { as, sec } = require('@semapps/ontologies');
 const semappsActivityPubPackage = require('@semapps/activitypub/package.json');
-const { buildDeliveryPlanV1 } = require('../utils/activitypub-delivery-planner');
-const { sanitizeDeliveryActivity } = require('../utils/activitypub-delivery-plan');
+const { buildDeliveryPlanV1 } = require('../utils/activitypub-delivery-planner.mts');
+const { sanitizeDeliveryActivity } = require('../utils/activitypub-delivery-plan.mts');
 const {
   DELIVERY_HANDOFF_QUEUE,
   enqueueDeliveryHandoff,
   processDeliveryHandoffJob,
   startDeliveryHandoffRetention
-} = require('../utils/activitypub-delivery-handoff');
+} = require('../utils/activitypub-delivery-handoff.mts');
 
 const SUPPORTED_SEMAPPS_ACTIVITYPUB_VERSION = '1.3.6';
 const REMOTE_DELIVERY_MODES = new Set(['native', 'external']);

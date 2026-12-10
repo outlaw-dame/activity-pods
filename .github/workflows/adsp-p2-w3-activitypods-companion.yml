@@ -6,7 +6,7 @@ on:
       - master
     paths:
       - '.github/workflows/adsp-p2-w3-activitypods-companion.yml'
-      - 'pod-provider/backend/services/activitypub-provisioning.js'
+      - 'pod-provider/backend/services/activitypub-provisioning.mts'
       - 'pod-provider/backend/scripts/adsp-p2-w3-remote-origin-fixture.js'
       - 'pod-provider/backend/scripts/adsp-p2-w3-loopback-bridge.js'
       - 'pod-provider/backend/tests/adsp-p2-w3-companion.test.js'
@@ -58,7 +58,7 @@ jobs:
             --package=esbuild@0.25.4 \
             --package=esbuild-jest@0.5.0 \
             -- \
-            jest --testEnvironment=node \
+            jest --config ../../jest.config.js --testEnvironment=node \
               --runInBand \
               tests/adsp-p2-w3-companion.test.js
 

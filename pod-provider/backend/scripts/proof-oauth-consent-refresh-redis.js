@@ -6,11 +6,11 @@ const assert=require('node:assert/strict');
 const crypto=require('node:crypto');
 const Redis=require('ioredis');
 const {generateKeyPair,exportJWK}=require('jose');
-const consent=require('../services/oauth/oauth-consent.service');
-const code=require('../services/oauth/oauth-code-store.service');
-const refresh=require('../services/oauth/oauth-refresh-session.service');
-const access=require('../services/oauth/oauth-token.service');
-const {FAMILY_MAX_TOKENS,consentKey}=require('../utils/oauth-refresh-atomic-policy');
+const { OauthConsentService: consent }=require('../services/oauth/oauth-consent.service.mts');
+const { OauthCodeStoreService: code }=require('../services/oauth/oauth-code-store.service.mts');
+const { OauthRefreshSessionService: refresh }=require('../services/oauth/oauth-refresh-session.service.mts');
+const { OauthTokenService: access }=require('../services/oauth/oauth-token.service.mts');
+const {FAMILY_MAX_TOKENS,consentKey}=require('../utils/oauth-refresh-atomic-policy.mts');
 
 const url='redis://127.0.0.1:6398';
 if(process.env.NODE_ENV!=='test'||

@@ -47,14 +47,14 @@ Do not create another Group-specific recipient-oriented loop that performs per-u
 
 ## G2-P1 completed components
 
-- `utils/collective-fanout-plan.js`: internal, pure deterministic planning function. It has zero Moleculer calls, Fuseki calls, Redis calls, outbound requests, side effects, keys or authorization decisions.
+- `utils/collective-fanout-plan.mts`: internal, pure deterministic planning function. It has zero Moleculer calls, Fuseki calls, Redis calls, outbound requests, side effects, keys or authorization decisions.
 - Consumes **pre-resolved, authoritative** local targets (`actorUri`, dataset, inbox URI) and remote targets (`actorUri`, inbox URL, optional shared inbox, target domain). It **does not** certify that the snapshot is authoritative.
 - Validates canonical HTTPS actor/recipient identities and resolved targets; rejects duplicate/conflicting recipients and malformed dataset keys.
 - Maximum 1,000 recipients per bounded page; groups local Pod work by dataset into batches of at most 32. Remote public work groups by distinct sharedInbox **destination** with one intent per URL, even when 1,000 members share it; it must not create 16 duplicate remote POSTs. Non-public visibility does not use sharedInbox, and direct actor inboxes are kept distinct even if endpoints coincide.
 - Deterministic plan fingerprints include Group actor, operation intent, visibility, consented membership revision and destinations; not authorization tokens or persisted delivery acknowledgements.
 - `tests/collective-fanout-plan.test.js` and the dedicated Actions workload check the 1/10/100/1,000-recipient levels, source-order invariance, conflicts, privacy, bounded batches and absence of broker/network calls.
 - `scripts/benchmark-collective-fanout-plan.js` reports planning p50/p95 and process RSS. These measurements **do not** estimate delivery throughput or deployment expense.
-- `utils/collective-membership-cursor.js` verifies stable membership revision, lexically increasing keyset actor URI pages, 1,000-entry bounds, no duplicate/overlapping members, explicit continuation and a complete terminal page. It records a rolling digest but **does not authenticate the page source**. The future membership authority must supply and sign/authorize the snapshot before use.
+- `utils/collective-membership-cursor.mts` verifies stable membership revision, lexically increasing keyset actor URI pages, 1,000-entry bounds, no duplicate/overlapping members, explicit continuation and a complete terminal page. It records a rolling digest but **does not authenticate the page source**. The future membership authority must supply and sign/authorize the snapshot before use.
 
 No consumer, Group service action, public endpoint or federation queue is wired to this kernel yet. That is deliberate: ActivityPods has no production-active Group actor or authoritative Group membership source in this G1 branch. Exposing caller-provided recipient lists as an authoritative Group-delivery action would be an IDOR and private-membership leak.
 

@@ -4,12 +4,13 @@ on:
   pull_request:
     paths:
       - '.github/workflows/atproto-fenced-identitybinding-guard.yml'
-      - 'pod-provider/backend/services/identitybindings.service.js'
-      - 'pod-provider/backend/utils/identitybinding-fence-policy.js'
+      - 'pod-provider/backend/services/identitybindings.service.mts'
+      - 'pod-provider/backend/utils/identitybinding-fence-policy.mts'
       - 'pod-provider/backend/tests/identitybinding-fence-policy-node.test.cjs'
       - 'pod-provider/backend/tests/identitybinding-fence-service-node.test.cjs'
       - 'pod-provider/backend/tests/identitybinding-index-query-node.test.cjs'
-      - 'pod-provider/backend/utils/identitybinding-index-query.js'
+      - 'pod-provider/backend/utils/identitybinding-index-query.mts'
+      - 'pod-provider/backend/tests/support/require-with-stubs.cjs'
   workflow_dispatch:
 
 # Never accumulate an unbounded queue of expensive PG/Jena and backend builds
@@ -38,10 +39,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          node --check pod-provider/backend/services/identitybindings.service.js
-          node --check pod-provider/backend/utils/identitybinding-fence-policy.js
+          # node --check does not parse TypeScript, and this job installs no
+          # dependencies to load the service with: check its syntax with the
+          # types removed.
+          node -e "const m=require('node:module');const fs=require('fs');const f=process.argv[1];fs.writeFileSync('/tmp/chk.mjs',m.stripTypeScriptTypes(fs.readFileSync(f,'utf8')))" pod-provider/backend/services/identitybindings.service.mts
+          node --check /tmp/chk.mjs
+          node -e "require('./pod-provider/backend/utils/identitybinding-fence-policy.mts')"
           node --check pod-provider/backend/tests/identitybinding-fence-policy-node.test.cjs
           node --check pod-provider/backend/tests/identitybinding-fence-service-node.test.cjs
           node --check pod-provider/backend/tests/identitybinding-index-query-node.test.cjs
-          node --check pod-provider/backend/utils/identitybinding-index-query.js
+          node --check pod-provider/backend/tests/support/require-with-stubs.cjs
+          node -e "require('./pod-provider/backend/utils/identitybinding-index-query.mts')"
           node --test pod-provider/backend/tests/identitybinding-fence-policy-node.test.cjs pod-provider/backend/tests/identitybinding-fence-service-node.test.cjs pod-provider/backend/tests/identitybinding-index-query-node.test.cjs

@@ -137,7 +137,7 @@ evidence before considering `release=OPEN`.
 ## Disposable read-side integration into the actual OAuth handlers
 
 The optional, **test-only** `PAPER_OAUTH_WITNESS_DISPOSABLE=confirmed`
-gate in `oauth-pg-epoch-policy.js` requires a fresh independent
+gate in `oauth-pg-epoch-policy.mts` requires a fresh independent
 `oauth-witness-epoch.verify` decision **in addition to** canonical
 PG consent generation and Redis state on each real authorization
 code issue/redeem, signed JWT issuance/introspection, refresh

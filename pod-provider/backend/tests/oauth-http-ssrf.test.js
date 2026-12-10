@@ -6,7 +6,7 @@ const {
   assertSafeTarget,
   guardedLookup,
   guardedAgent
-} = require('../utils/oauth-http');
+} = require('../utils/oauth-http.mts');
 
 const mockResolve = answers => {
   jest.spyOn(dns, 'lookup').mockImplementation((hostname, options, callback) => {

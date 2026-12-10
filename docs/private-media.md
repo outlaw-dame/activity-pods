@@ -40,7 +40,7 @@ the same media had a permanent public URL. Rotating `POD_MEDIA_CAPABILITY_SECRET
 The pod and the media pipeline sidecar share `MEDIA_URL_SIGNING_SECRET` (32+ characters). A link is
 `<base>/_s/<exp>/<sig>/private/<name>/<role>` with
 `sig = base64url(HMAC-SHA256(secret, "apods-media-v1\n" + exp + "\n" + "private/<name>/"))`. One signature covers all
-renditions of an asset, including HLS/DASH segments. The algorithm lives in `pod-provider/backend/utils/media-signing.js`
+renditions of an asset, including HLS/DASH segments. The algorithm lives in `pod-provider/backend/utils/media-signing.mts`
 and in `media-pipeline-sidecar/src/storage/mediaSigning.ts` (mastopod-federation-architecture); both test suites pin
 the same vector. Expiries are rounded up to 5-minute windows so readers in one window share a URL and caches stay useful.
 
@@ -57,6 +57,7 @@ the same vector. Expiries are rounded up to 5-minute windows so readers in one w
 | `POD_MEDIA_PRIVATE_MAX_CACHE_SECONDS`     | `3600`                                                         | browser cache cap for non-public files                                                                                                                                            |
 | `POD_MEDIA_PUBLIC_ORIGINAL_CACHE_SECONDS` | `300`                                                          | cache lifetime of a public file's original bytes served by the pod (at most 3600)                                                                                                 |
 | `POD_MEDIA_PROMOTE_WAIT_MS`               | `3000`                                                         | longest a public post waits for its media to be promoted; slower promotions finish in the background                                                                              |
+| `POD_MEDIA_GIF_HOLD_MS`                   | `20000`                                                        | longest a post waits for the media pipeline's result on an attached GIF (for a public post, the public-tier one), so it goes out already describing a GIF published as video; `0` sends at once, and past the limit the post goes out as written |
 | `POD_MEDIA_BINDING_SECRET`                | `POD_MEDIA_CAPABILITY_SECRET`, else `MEDIA_URL_SIGNING_SECRET` | 32+ characters; binds a file to the delivery URL the pipeline reported. With none set the pod never redirects                                                                     |
 | `MEDIA_PUBLIC_ORIGINS`                    | none                                                           | origins of our own public media (CDN). `MEDIA_OBJECT_PUBLIC_BASE_URL`, `S3_PUBLIC_BASE_URL` and `CLOUDFLARE_MEDIA_DOMAIN`, the pipeline's settings, count too when set on the pod |
 | `MEDIA_PRIVATE_BASE_URL`                  | the public media origins                                       | the pipeline's private-tier base; private links are only signed on its origin                                                                                                     |

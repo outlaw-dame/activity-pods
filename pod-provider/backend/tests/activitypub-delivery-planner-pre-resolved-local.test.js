@@ -1,6 +1,6 @@
 'use strict';
 
-const { buildDeliveryPlanV1, resolveLocalInboxUri } = require('../utils/activitypub-delivery-planner');
+const { buildDeliveryPlanV1, resolveLocalInboxUri } = require('../utils/activitypub-delivery-planner.mts');
 
 const ACTOR = 'https://pods.example/alice';
 const LOCAL = 'https://pods.example/bob';

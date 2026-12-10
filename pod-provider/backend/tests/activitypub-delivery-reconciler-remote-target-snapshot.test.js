@@ -3,11 +3,13 @@
 process.env.SEMAPPS_AVAILABLE_LOCALES ||= 'en';
 process.env.SEMAPPS_AUTH_RESERVED_USER_NAMES ||= 'admin';
 
-const service = require('../services/activitypub-delivery-reconciler.service');
+const {
+  ActivityPubDeliveryReconcilerService: service
+} = require('../services/activitypub-delivery-reconciler.service.mts');
 const {
   buildDeliveryPlanV1,
   resolveRemoteDeliveryTargetWithCache
-} = require('../utils/activitypub-delivery-planner');
+} = require('../utils/activitypub-delivery-planner.mts');
 
 const LOCAL_ACTOR = 'https://pods.example/alice';
 const REMOTE_ACTOR = 'https://remote.example/users/bob';

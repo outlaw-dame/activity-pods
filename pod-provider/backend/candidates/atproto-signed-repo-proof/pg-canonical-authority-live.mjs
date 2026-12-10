@@ -10,12 +10,12 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
-import vm from 'node:vm';
+import { fileURLToPath } from 'node:url';
 import { Client } from 'pg';
 
 const require = createRequire(import.meta.url);
 const { createCanonicalAtprotoPgAuthority, assertRestrictedPgAuthorityLogin } =
-  require('../../utils/atproto-canonical-pg-authority.js');
+  require('../../utils/atproto-canonical-pg-authority.mts');
 
 const dsn = process.env.ATPROTO_REPO_PROOF_DSN || '';
 if (process.env.NODE_ENV !== 'test' ||
@@ -128,34 +128,27 @@ async function probeFuseki({ owner, app, grant, did, pgAuthority }) {
       owner,app,grantUri:grant,did,consentRevision:'1'
     }),e=>e?.code==='ATPROTO_PG_PERMISSION_DENIED');
 
-    // Execute the ACTUAL native SAI fence source with only a fake Moleculer
+    // Execute the ACTUAL native SAI fence module with only a fake Moleculer
     // wiring layer. The data reads use real Fuseki and the authorization
     // adapter uses the real, restricted PostgreSQL login. Neither mock is
-    // permitted to override its returned PG permission state.
-    const file = new URL('../../services/utils/atproto-sai-native-fence.js',import.meta.url);
-    const source = await readFile(file,'utf8');
-    const m={exports:{}};
+    // permitted to override its returned PG permission state. The fence is an
+    // ES module (.mts): each of its imports is answered by the stand-in below,
+    // and any other import throws.
     class MoleculerError extends Error {
       constructor(message,status,type) {
         super(message);this.code=status;this.type=type;
       }
     }
-    vm.runInNewContext(source,{
-      module:m,exports:m.exports,process,Buffer,URL,BigInt,Set,
-      require(name) {
-        if(name==='moleculer') return {Errors:{MoleculerError}};
-        if(name==='../../utils/atproto-canonical-pg-authority') {
-          return {getProviderAtprotoPgAuthority: async()=>pgAuthority};
-        }
-        if(name==='../../candidates/atproto-signed-repo-proof/pod-consent-fence.cjs') {
-          return require('./pod-consent-fence.cjs');
-        }
-        if(name==='../../candidates/atproto-signed-repo-proof/pod-account-lookup.cjs') {
-          return require('./pod-account-lookup.cjs');
-        }
-        throw Error('Unexpected provider SAI dependency: '+name);
-      }
-    },{filename:'atproto-sai-native-fence.js',timeout:3000});
+    const { requireWithStubs } = require('../../tests/support/require-with-stubs.cjs');
+    const fence = requireWithStubs(
+      fileURLToPath(new URL('../../services/utils/atproto-sai-native-fence.mts',import.meta.url)),{
+        moleculer:{Errors:{MoleculerError}},
+        '../../utils/atproto-canonical-pg-authority.mts':{
+          getProviderAtprotoPgAuthority: async()=>pgAuthority
+        },
+        '../../candidates/atproto-signed-repo-proof/pod-consent-fence.cjs':require('./pod-consent-fence.cjs'),
+        '../../candidates/atproto-signed-repo-proof/pod-account-lookup.cjs':require('./pod-account-lookup.cjs')
+      });
     const flags=['APODS_ATPROTO_SAI_NATIVE_FENCE_ENABLED',
       'APODS_ATPROTO_CANONICAL_PG_AUTHORITY_ENABLED','APODS_ATPROTO_SAI_FENCED_APPS'];
     const old=Object.fromEntries(flags.map(key=>[key,process.env[key]]));
@@ -177,7 +170,7 @@ async function probeFuseki({ owner, app, grant, did, pgAuthority }) {
         }
       };
       const grantResource={'interop:grantedBy':owner,'interop:grantee':app};
-      const result=await m.exports.beforeSaiMutation(ctx,'access-grants',grantResource,'post');
+      const result=await fence.beforeSaiMutation(ctx,'access-grants',grantResource,'post');
       assert.equal(result.checked,true);
       assert.equal(result.blocked,true);
       assert.equal(observed.includes('triplestore.update'),false);

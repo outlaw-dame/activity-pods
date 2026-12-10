@@ -13,11 +13,13 @@ jest.mock('@semapps/ldp', () => ({
   ControlledContainerMixin: {}
 }));
 
-const contactRequests = require('../services/contacts/request');
-const quoteAuthorization = require('../services/quote-authorization.service');
-const quoteAuthorizationStamps = require('../services/quote-authorization-stamps.service');
-const { QUOTE_AUTHORIZATION_CONTEXT } = require('../lib/quote-authorization');
-const { ENV } = require('../lib/actor-binding');
+const { ContactRequestService: contactRequests } = require('../services/contacts/request.mts');
+const { QuoteAuthorizationService: quoteAuthorization } = require('../services/quote-authorization.service.mts');
+const {
+  QuoteAuthorizationStampsService: quoteAuthorizationStamps
+} = require('../services/quote-authorization-stamps.service.mts');
+const { QUOTE_AUTHORIZATION_CONTEXT } = require('../lib/quote-authorization.mts');
+const { ENV } = require('../lib/actor-binding.mts');
 
 const BASE = 'https://pod.example/';
 const ALICE = `${BASE}alice`; // local user
@@ -636,7 +638,7 @@ describe('quote authorization stamps: stored once per quote, readable by anyone,
   });
 
   test('the LDP write checks leave the stamps service alone and keep everyone else out', async () => {
-    const LdpWritePermissionsMiddleware = require('../middlewares/ldp-write-permissions');
+    const { LdpWritePermissionsMiddleware } = require('../middlewares/ldp-write-permissions.mts');
     const middleware = LdpWritePermissionsMiddleware({ enabled: true });
     // What the service calls internally (as 'system', or with Alice's WebID to create her container) is not the
     // LDP HTTP API, so it is not checked there.

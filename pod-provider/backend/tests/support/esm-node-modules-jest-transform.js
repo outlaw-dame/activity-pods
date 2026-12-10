@@ -26,7 +26,7 @@ const fs = require('fs');
 const path = require('path');
 
 const IMPORT_META_URL = '__esmJestImportMetaUrl';
-const TRANSFORM_VERSION = '2';
+const TRANSFORM_VERSION = '3';
 
 function resolveFromJest(request) {
   const searchFrom = [];
@@ -126,8 +126,11 @@ function stripTypeScript(sourceText, sourcePath) {
       'import.meta.filename': '__filename'
     }
   });
-  if (!code.includes(IMPORT_META_URL)) return code;
-  return `const ${IMPORT_META_URL} = require('url').pathToFileURL(__filename).href;\n${code}`;
+  // An .mts file is an ES module, which Node always runs in strict mode; esbuild's CommonJS output doesn't say so,
+  // so add the directive (on the first line, so the inline source map's line numbers still hold).
+  const strict = sourcePath.endsWith('.mts') ? '"use strict";' : '';
+  if (!code.includes(IMPORT_META_URL)) return `${strict}${code}`;
+  return `${strict}const ${IMPORT_META_URL} = require('url').pathToFileURL(__filename).href;\n${code}`;
 }
 
 function transformEsm(sourceText, sourcePath) {

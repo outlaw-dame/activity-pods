@@ -142,7 +142,9 @@ function resolveServicePatterns(group) {
     // Moleculer CLI interprets each entry as a glob. Loading utilities as
     // service schemas breaks startup because they have no service name.
     // Keep root service files and every non-utils subdirectory recursively.
-    return ['services/*.js', 'services/!(utils)/**/*.js'];
+    // Services are JavaScript (.js) or TypeScript ES modules (.mts, see
+    // docs/typescript.md); Moleculer's glob 7 expands the braces.
+    return ['services/*.{js,mts}', 'services/!(utils)/**/*.{js,mts}'];
   }
   return ['p1-fixtures/services/*.service.js'];
 }

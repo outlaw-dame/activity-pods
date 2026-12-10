@@ -4,12 +4,12 @@ on:
   pull_request:
     paths:
       - 'pod-provider/backend/scripts/proof-collective-sai-persistence.js'
-      - 'pod-provider/backend/services/sai/access-authorizations.js'
-      - 'pod-provider/backend/services/sai/app-registrations.js'
-      - 'pod-provider/backend/services/collective-consent-fence.service.js'
-      - 'pod-provider/backend/services/collective-reservations.service.js'
-      - 'pod-provider/backend/services/utils/collective-access-policy.js'
-      - 'pod-provider/backend/services/utils/collective-grant-claims.js'
+      - 'pod-provider/backend/services/sai/access-authorizations.mts'
+      - 'pod-provider/backend/services/sai/app-registrations.mts'
+      - 'pod-provider/backend/services/collective-consent-fence.service.mts'
+      - 'pod-provider/backend/services/collective-reservations.service.mts'
+      - 'pod-provider/backend/services/utils/collective-access-policy.mts'
+      - 'pod-provider/backend/services/utils/collective-grant-claims.mts'
       - 'pod-provider/backend/yarn.lock'
       - '.github/workflows/collectives-g1-sai-persistence.yml'
   workflow_dispatch:

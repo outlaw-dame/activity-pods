@@ -20,7 +20,7 @@
  */
 const assert = require('node:assert/strict');
 const { queryState, resetQuery, freshNonce } =
-  require('../services/utils/collective-consent-recovery');
+  require('../services/utils/collective-consent-recovery.mts');
 
 const endpoint = (process.env.FUSEKI_URL || 'http://127.0.0.1:3040').replace(/\/+$/u, '');
 const auth = 'Basic ' + Buffer.from((process.env.FUSEKI_USER || 'admin') +

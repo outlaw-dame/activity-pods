@@ -9,7 +9,7 @@ on:
       - 'pod-provider/backend/candidates/local-native-account-store.js'
       - 'pod-provider/backend/sql/paper-local-native-auth.sql'
       - 'pod-provider/backend/tests/local-native-auth-node.test.cjs'
-      - 'pod-provider/backend/middlewares/account-enrollment.js'
+      - 'pod-provider/backend/middlewares/account-enrollment.mts'
       - 'pod-provider/backend/sql/paper-credential-epoch-authority-v1.sql'
       - 'pod-provider/backend/sql/paper-credential-epoch-authority-v2-certified-head.sql'
       - 'pod-provider/backend/sql/paper-credential-epoch-authority-v3-native-bcrypt.sql'
@@ -19,27 +19,27 @@ on:
       - 'pod-provider/backend/candidates/local-paper-app-access.js'
       - 'pod-provider/backend/candidates/local-signup-app.js'
       - 'pod-provider/backend/tests/local-paper-app-access-node.test.cjs'
-      - 'pod-provider/backend/services/solid/solid-oidc.js'
+      - 'pod-provider/backend/services/solid/solid-oidc.mts'
       - 'pod-provider/backend/tests/local-binding-index-node.test.cjs'
-      - 'pod-provider/backend/services/core/triplestore.js'
+      - 'pod-provider/backend/services/core/triplestore.mts'
       - 'pod-provider/backend/config/config.js'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/**'
-      - 'pod-provider/backend/services/core/triplestore.js'
-      - 'pod-provider/backend/services/core/dataset-provisioning.js'
+      - 'pod-provider/backend/services/core/triplestore.mts'
+      - 'pod-provider/backend/services/core/dataset-provisioning.mts'
       - 'pod-provider/backend/services/provider-capabilities.service.js'
       - 'pod-provider/backend/services/unified-account-api.service.js'
-      - 'pod-provider/backend/services/unified-account.service.js'
-      - 'pod-provider/backend/services/accounts.service.js'
+      - 'pod-provider/backend/services/unified-account.service.mts'
+      - 'pod-provider/backend/services/accounts.service.mts'
       - 'pod-provider/backend/services/utils/atproto-account-coordinator-client.js'
       - 'pod-provider/backend/services/utils/atproto-account-coordinated-signup.js'
       - 'pod-provider/backend/tests/authenticated-account-coordinator.test.js'
       - 'pod-provider/backend/services/core/auth.js'
       - 'pod-provider/backend/tests/auth-signup-durable-dataset-ticket.test.js'
       - 'pod-provider/backend/services/utils/atproto-dataset-admin-delegation.js'
-      - 'pod-provider/backend/services/solid/storage.js'
-      - 'pod-provider/backend/services/identitybindings.service.js'
-      - 'pod-provider/backend/services/sai/access-grants.js'
-      - 'pod-provider/backend/services/sai/data-grants.js'
+      - 'pod-provider/backend/services/solid/storage.mts'
+      - 'pod-provider/backend/services/identitybindings.service.mts'
+      - 'pod-provider/backend/services/sai/access-grants.mts'
+      - 'pod-provider/backend/services/sai/data-grants.mts'
   workflow_dispatch:
 
 concurrency:
@@ -117,8 +117,6 @@ jobs:
           node --check backend/services/utils/atproto-account-coordinator-client.js
           node --check backend/services/utils/atproto-account-coordinated-signup.js
           node --check backend/services/unified-account-api.service.js
-          node --check backend/services/unified-account.service.js
-          node --check backend/services/accounts.service.js
           node --check backend/services/provider-capabilities.service.js
           node --check backend/services/core/auth.js
           node --check backend/candidates/atproto-signed-repo-proof/account-reservation-child.mjs
@@ -128,7 +126,15 @@ jobs:
           node --check backend/candidates/atproto-signed-repo-proof/dataset-admin-claim-live.mjs
           node --check backend/candidates/atproto-signed-repo-proof/dataset-admin-ordinary-client-child.mjs
           node --check backend/services/utils/atproto-dataset-admin-delegation.js
-          node --check backend/services/core/dataset-provisioning.js
+          # node --check does not parse TypeScript, and dependencies are not
+          # installed yet: check the service's syntax with its types removed.
+          for file in \
+            backend/services/core/dataset-provisioning.mts \
+            backend/services/unified-account.service.mts \
+            backend/services/accounts.service.mts; do
+              node -e "const m=require('node:module');const fs=require('fs');const f=process.argv[1];fs.writeFileSync('/tmp/chk.mjs',m.stripTypeScriptTypes(fs.readFileSync(f,'utf8')))" "$file"
+              node --check /tmp/chk.mjs
+          done
 
       - name: Prepare fresh temporary Fuseki security configuration
         run: |

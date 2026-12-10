@@ -7,7 +7,7 @@ This slice closes the Phase-1 requirement that tightly coupled Pod/SemApps servi
 ## Contract
 
 - `registry.preferLocal` is explicitly `true` in the ActivityPods Moleculer fabric configuration.
-- The native single-process profile remains one `pod-cell` with the existing full `services/*.js services/**/*.js` service set.
+- The native single-process profile remains one `pod-cell` with the existing full service set (`services/*.{js,mts} services/!(utils)/**/*.{js,mts}`, from `resolveServicePatterns` in `config/moleculer-fabric.js`).
 - No production service is split into a new deployment group by this slice.
 - Locality telemetry is opt-in and bounded. It records local action executions and remote calls without changing routing.
 

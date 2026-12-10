@@ -17,7 +17,7 @@ import { once } from 'node:events';
 import { setTimeout as sleep } from 'node:timers/promises';
 const execFileAsync = promisify(execFile);
 import { createRequire } from 'node:module';
-const { buildIndexPageQuery } = createRequire(import.meta.url)('../../utils/identitybinding-index-query.js');
+const { buildIndexPageQuery } = createRequire(import.meta.url)('../../utils/identitybinding-index-query.mts');
 import { createPodOperationTicketAuthority } from './pod-operation-ticket.mjs';
 import { createPodActivityPodsProjection } from './pod-activitypods-adapter.mjs';
 

@@ -7,9 +7,9 @@
  * doubles. Durable real Fuseki/lease behavior has a separate workflow.
  */
 const { generateKeyPair, exportJWK, SignJWT } = require('jose');
-const jwkService = require('../services/core/jwk');
-const groupApi = require('../services/collective-reservations-api.service');
-const { assertLiveCollectiveConsent } = require('../services/utils/collective-access-policy');
+const { JwkService: jwkService } = require('../services/core/jwk.mts');
+const { CollectiveReservationsApiService: groupApi } = require('../services/collective-reservations-api.service.mts');
+const { assertLiveCollectiveConsent } = require('../services/utils/collective-access-policy.mts');
 
 const ISSUER = 'https://provider.example';
 const APP = 'https://paper.example/app';

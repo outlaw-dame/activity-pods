@@ -1,6 +1,6 @@
 'use strict';
 
-const { normalizeActivityContentWarning } = require('../utils/content-warning');
+const { normalizeActivityContentWarning } = require('../utils/content-warning.mts');
 
 const ContentWarningMiddleware = () => ({
   name: 'ContentWarningMiddleware',

@@ -2,15 +2,15 @@
 
 const fs = require('fs');
 const path = require('path');
-const { startBullAgeRetention } = require('../utils/bull-age-retention');
+const { startBullAgeRetention } = require('../utils/bull-age-retention.mts');
 const {
   DELIVERY_HANDOFF_COMPLETED_RETENTION_MS,
   DELIVERY_HANDOFF_FAILED_RETENTION_MS,
   DELIVERY_HANDOFF_QUEUE,
   DELIVERY_HANDOFF_QUEUE_OPTIONS,
   startDeliveryHandoffRetention
-} = require('../utils/activitypub-delivery-handoff');
-const { MAX_AUTOMATIC_RECONCILIATION_LOOKBACK_MS } = require('../utils/activitypub-delivery-reconciliation-policy');
+} = require('../utils/activitypub-delivery-handoff.mts');
+const { MAX_AUTOMATIC_RECONCILIATION_LOOKBACK_MS } = require('../utils/activitypub-delivery-reconciliation-policy.mts');
 
 function fakeTimers() {
   const intervals = [];
@@ -211,7 +211,7 @@ describe('Delivery Plan handoff queue retention', () => {
   test('does not use a count limit or the ignored { age } object', () => {
     // Loaded with NODE_ENV=test the options are {}, so check the source as well.
     expect(DELIVERY_HANDOFF_QUEUE_OPTIONS.removeOnComplete).toBeUndefined();
-    const source = fs.readFileSync(path.join(__dirname, '..', 'utils', 'activitypub-delivery-handoff.js'), 'utf8');
+    const source = fs.readFileSync(path.join(__dirname, '..', 'utils', 'activitypub-delivery-handoff.mts'), 'utf8');
     expect(source).not.toMatch(/removeOnComplete\s*:/);
     expect(source).not.toMatch(/removeOnFail\s*:/);
   });
@@ -240,7 +240,7 @@ describe('Bull retention options in this repository', () => {
       if (skip.has(entry.name)) continue;
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) listJsFiles(full, out);
-      else if (/\.(c?js|ts)$/.test(entry.name)) out.push(full);
+      else if (/\.(c?js|[cm]?ts)$/.test(entry.name)) out.push(full);
     }
     return out;
   }

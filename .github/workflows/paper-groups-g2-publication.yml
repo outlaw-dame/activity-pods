@@ -3,7 +3,7 @@ name: Paper Groups G2 — Manifest Publication Fencing
 on:
   pull_request:
     paths:
-      - 'pod-provider/backend/utils/collective-membership-publication.js'
+      - 'pod-provider/backend/utils/collective-membership-publication.mts'
       - 'pod-provider/backend/tests/collective-membership-publication.test.js'
       - 'pod-provider/backend/scripts/proof-collective-publication-fuseki.js'
       - '.github/workflows/paper-groups-g2-publication.yml'
@@ -23,13 +23,14 @@ jobs:
           node-version: '22.18.0'
       - name: Check publication source syntax
         run: |
-          node --check pod-provider/backend/utils/collective-membership-publication.js
+          node -e "require('./pod-provider/backend/utils/collective-membership-publication.mts')"
           node --check pod-provider/backend/tests/collective-membership-publication.test.js
           node --check pod-provider/backend/scripts/proof-collective-publication-fuseki.js
       - name: Run permission- and epoch-fenced publication tests
         run: |
           set -euo pipefail
-          NODE_ENV=test npm exec --yes --package=jest@29.7.0 -- jest \
+          NODE_ENV=test npm exec --yes --package=jest@29.7.0 --package=esbuild@0.25.4 \
+            --package=esbuild-jest@0.5.0 -- jest \
             --runInBand --testEnvironment=node --runTestsByPath \
             pod-provider/backend/tests/collective-membership-publication.test.js
       - name: Prove real TDB2 seal, stale epoch, publication and replay

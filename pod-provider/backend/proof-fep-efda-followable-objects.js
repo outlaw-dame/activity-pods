@@ -1,8 +1,8 @@
 'use strict';
 
 const assert = require('assert');
-const { resolveFollowDeliveryTarget, FOLLOWABLE_ERRORS } = require('./utils/followable');
-const followableService = require('./services/followable.service');
+const { resolveFollowDeliveryTarget, FOLLOWABLE_ERRORS } = require('./utils/followable.mts');
+const { FollowableService: followableService } = require('./services/followable.service.mts');
 
 let passed = 0;
 let failed = 0;

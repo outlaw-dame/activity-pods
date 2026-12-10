@@ -1,0 +1,72 @@
+import fs from 'fs';
+import path from 'path';
+import { generateKeyPair, exportJWK, importJWK, jwtVerify } from 'jose';
+import type { JWK } from 'jose';
+
+/** The parts of the service the lifecycle handler and the actions use. */
+interface JwkServiceThis {
+  settings: { jwtPath: string; alg: string };
+  logger: { info: (message: string) => void };
+  actions: { generateKeyPair: (params: { privateKeyPath: string; publicKeyPath: string }) => Promise<unknown> };
+  privateJwk: JWK;
+  publicJwk: JWK;
+}
+
+// See https://github.com/CommunitySolidServer/CommunitySolidServer/blob/15a929a87e4ce00c0ed266e296405c8e4a22d4a7/src/identity/configuration/CachedJwkGenerator.ts
+export const JwkService = {
+  name: 'jwk',
+  settings: {
+    jwtPath: path.resolve(import.meta.dirname, '../../jwt'),
+    alg: 'ES256'
+  },
+  async created(this: JwkServiceThis) {
+    const privateKeyPath = path.resolve(this.settings.jwtPath, 'jwk' + this.settings.alg + '.key');
+    const publicKeyPath = path.resolve(this.settings.jwtPath, 'jwk' + this.settings.alg + '.key.pub');
+
+    if (!fs.existsSync(privateKeyPath) && !fs.existsSync(publicKeyPath)) {
+      this.logger.info('JWK not found, generating...');
+      if (!fs.existsSync(this.settings.jwtPath)) {
+        fs.mkdirSync(this.settings.jwtPath);
+      }
+      await this.actions.generateKeyPair({ privateKeyPath, publicKeyPath });
+    } else {
+      // JSON.parse reads the Buffer as a string, as it always has.
+      this.privateJwk = JSON.parse(fs.readFileSync(privateKeyPath) as unknown as string) as JWK;
+      this.publicJwk = JSON.parse(fs.readFileSync(publicKeyPath) as unknown as string) as JWK;
+    }
+  },
+  actions: {
+    async generateKeyPair(this: JwkServiceThis, ctx: { params: { privateKeyPath: string; publicKeyPath: string } }) {
+      const { privateKeyPath, publicKeyPath } = ctx.params;
+
+      const { privateKey, publicKey } = await generateKeyPair(this.settings.alg);
+
+      this.privateJwk = await exportJWK(privateKey);
+      this.publicJwk = await exportJWK(publicKey);
+
+      this.privateJwk.alg = this.settings.alg;
+      this.publicJwk.alg = this.settings.alg;
+
+      fs.writeFileSync(privateKeyPath, JSON.stringify(this.privateJwk));
+      fs.writeFileSync(publicKeyPath, JSON.stringify(this.publicJwk));
+    },
+    async get(this: JwkServiceThis) {
+      return { privateJwk: this.privateJwk, publicJwk: this.publicJwk };
+    },
+    async verifyToken(this: JwkServiceThis, ctx: { params: { token: string } }) {
+      const { token } = ctx.params;
+
+      const publicKey = await importJWK(this.publicJwk, this.settings.alg);
+
+      try {
+        const { payload } = await jwtVerify(token, publicKey);
+        return payload;
+      } catch {
+        // Return nothing. It will trigger a 401 error.
+      }
+    }
+  }
+};
+
+// Moleculer's service loader reads the default export.
+export default JwkService;

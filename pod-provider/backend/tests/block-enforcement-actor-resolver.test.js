@@ -1,12 +1,12 @@
-// lib/actor-resolver.js (subjects of blocks made in Settings) and the pure helpers of lib/block-enforcement.js.
-const { resolveActorUri } = require('../lib/actor-resolver');
+// lib/actor-resolver.mts (subjects of blocks made in Settings) and the pure helpers of lib/block-enforcement.mts.
+const { resolveActorUri } = require('../lib/actor-resolver.mts');
 const {
   actorsToCheck,
   explicitAddressees,
   isAlwaysAllowed,
   objectToDereference,
   warnThrottled
-} = require('../lib/block-enforcement');
+} = require('../lib/block-enforcement.mts');
 
 const MALLORY = 'https://evil.example/users/mallory';
 

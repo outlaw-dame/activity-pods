@@ -4,7 +4,7 @@
  * as a fresh account it may provision, not refuse it as an incomplete
  * identity; a genuinely half-made identity is still refused.
  */
-const serviceDefinition = require('../services/core/atproto-provisioning');
+const { AtprotoProvisioningService: serviceDefinition } = require('../services/core/atproto-provisioning.mts');
 
 const WEB_ID = 'https://pod.example/alice';
 const PDS = 'https://pod.example';
@@ -132,8 +132,10 @@ describe('atproto-provisioning with a detached (unprovisioned) binding', () => {
 
 describe('identity projection of a detached binding', () => {
   test('reads as an account with no ATProto identity yet', () => {
-    const projection = require('../services/internal-identity-projection.service');
-    const changes = require('../services/internal-identity-changes.service');
+    const {
+      InternalIdentityProjectionService: projection
+    } = require('../services/internal-identity-projection.service.mts');
+    const { InternalIdentityChangesService: changes } = require('../services/internal-identity-changes.service.mts');
     for (const normalize of [projection.methods.normalize, changes.methods.normalize]) {
       const out = normalize.call(
         { normalizeStatus: projection.methods.normalizeStatus },

@@ -1,0 +1,273 @@
+name: Store proofs on Fuseki and Oxigraph
+
+# The backend proofs that depend on how the store answers, run unchanged against the Fuseki image production uses
+# (without production's entrypoint and compaction wrappers, which change start-up, not query answers) and against
+# Oxigraph, so the move off Fuseki cannot change their outcome unnoticed: LDP write checks, the queries the
+# application SPARQL sandbox sends, and the collective and identity compare-and-swap writes across a new store
+# container on the same data folder.
+
+on:
+  pull_request:
+    paths:
+      - 'pod-provider/backend/services/**'
+      - 'pod-provider/backend/middlewares/**'
+      - 'pod-provider/backend/mixins/**'
+      - 'pod-provider/backend/scripts/proof-triplestore-mirror.js'
+      - 'pod-provider/backend/utils/**'
+      - 'pod-provider/backend/config/**'
+      - 'pod-provider/backend/scripts/proof-ldp-write-permissions.js'
+      - 'pod-provider/backend/scripts/proof-app-sparql-store-queries.js'
+      - 'pod-provider/backend/scripts/proof-collective-fuseki.js'
+      - 'pod-provider/backend/scripts/proof-collective-consent-fence.js'
+      # postinstall runs these, and they change the SemApps code the proofs exercise
+      - 'pod-provider/backend/scripts/patch-semapps-*.js'
+      - 'pod-provider/backend/package.json'
+      - 'pod-provider/backend/yarn.lock'
+      - 'pod-provider/scripts/fuseki-bootstrap.sh'
+      - 'pod-provider/oxigraph/**'
+      - '.github/workflows/triplestore-both-stores.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  proofs:
+    name: Store proofs on ${{ matrix.store }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - store: fuseki
+            image: semapps/jena-fuseki-webacl
+            dataPath: /fuseki
+          - store: oxigraph
+            # Upstream's image, for comparison while ours is new
+            image: activitypods/oxigraph:1
+            dataPath: /data
+          - store: our-oxigraph
+            # Our build (pod-provider/oxigraph), the one we deploy
+            image: activitypods-oxigraph:check
+            dataPath: /data
+            build: true
+    env:
+      STORE_URL: http://127.0.0.1:3040/
+      STORE_PASSWORD: store-proof-local-only-${{ github.run_id }}
+    defaults:
+      run:
+        working-directory: pod-provider/backend
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: yarn
+          cache-dependency-path: pod-provider/backend/yarn.lock
+
+      - name: Install backend dependencies (as backend.yml does)
+        env:
+          SHARP_FORCE_GLOBAL_LIBVIPS: '1'
+          npm_config_build_from_source: 'true'
+        run: |
+          set -euo pipefail
+          git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+          sed -i 's#ssh://git@github.com/#https://github.com/#g; s#git+ssh://git@github.com/#git+https://github.com/#g; s#git@github.com:#https://github.com/#g' yarn.lock
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libvips-dev pkg-config build-essential python3
+          for attempt in 1 2 3; do
+            yarn install && exit 0
+            [ "$attempt" -eq 3 ] && exit 1
+            sleep $(( 7 * attempt * attempt ))
+          done
+
+      - name: Prepare our Oxigraph source
+        if: matrix.build
+        working-directory: .
+        run: pod-provider/oxigraph/prepare-source.sh "$RUNNER_TEMP/oxigraph-src"
+
+      - if: matrix.build
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Build our Oxigraph image
+        if: matrix.build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: ${{ runner.temp }}/oxigraph-src
+          platforms: linux/amd64
+          load: true
+          push: false
+          provenance: false
+          tags: activitypods-oxigraph:check
+          cache-from: type=gha,scope=oxigraph
+
+      - name: Start ${{ matrix.store }} on a data folder of the runner
+        env:
+          IMAGE: ${{ matrix.image }}
+          DATA_PATH: ${{ matrix.dataPath }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/store-data
+          docker run --detach --name store --ulimit nofile=1048576:1048576 -e ADMIN_PASSWORD="$STORE_PASSWORD" \
+            -v /tmp/store-data:"$DATA_PATH" --publish 127.0.0.1:3040:3030 "$IMAGE"
+          docker image inspect --format '{{.Id}} {{.RepoDigests}}' "$IMAGE"
+          FUSEKI_URL=http://127.0.0.1:3040 FUSEKI_PASSWORD="$STORE_PASSWORD" WAIT_SECONDS=120 ../scripts/fuseki-bootstrap.sh
+
+      - name: LDP write checks
+        run: node scripts/proof-ldp-write-permissions.js
+
+      - name: Queries the application SPARQL sandbox sends
+        run: node scripts/proof-app-sparql-store-queries.js
+
+      - name: Collective and identity compare-and-swap writes
+        env:
+          FUSEKI_URL: http://127.0.0.1:3040
+          FUSEKI_PASSWORD: ${{ env.STORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          node scripts/proof-collective-fuseki.js prepare
+          node scripts/proof-collective-consent-fence.js prepare
+
+      - name: Replace the store container, keeping only the data folder
+        # A new container, not a restart: a restart would keep the old container's own layer and the image's
+        # anonymous volume, so the writes could survive without ever reaching the data folder.
+        env:
+          IMAGE: ${{ matrix.image }}
+          DATA_PATH: ${{ matrix.dataPath }}
+        run: |
+          set -euo pipefail
+          if [ -z "$(sudo find /tmp/store-data/databases -mindepth 1 -maxdepth 1 2>/dev/null)" ]; then
+            echo 'The store wrote no dataset to the data folder'; sudo find /tmp/store-data -maxdepth 2; exit 1
+          fi
+          docker rm -f store
+          docker run --detach --name store --ulimit nofile=1048576:1048576 -e ADMIN_PASSWORD="$STORE_PASSWORD" \
+            -v /tmp/store-data:"$DATA_PATH" --publish 127.0.0.1:3040:3030 "$IMAGE"
+          FUSEKI_URL=http://127.0.0.1:3040 FUSEKI_PASSWORD="$STORE_PASSWORD" WAIT_SECONDS=120 ../scripts/fuseki-bootstrap.sh
+
+      - name: The collective writes survived in the data folder
+        env:
+          FUSEKI_URL: http://127.0.0.1:3040
+          FUSEKI_PASSWORD: ${{ env.STORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          node scripts/proof-collective-fuseki.js verify
+          node scripts/proof-collective-consent-fence.js verify
+
+      - name: Store logs on failure
+        if: failure()
+        run: docker logs --tail 250 store || true
+
+      - name: Remove the store
+        if: always()
+        run: docker rm -f store || true
+
+  mirror:
+    # Phase 3 of the move: the backend's triplestore mirror (mixins/triplestore-mirror.js) from the Fuseki image
+    # production uses to our Oxigraph build, under concurrent writes and reads of the shapes SemApps sends. Pods that
+    # predate the mirror are copied while traffic writes to them, Pods are created and deleted mid-run, and the
+    # Oxigraph container is restarted mid-run so that mirrored writes fail and the sweep has to repair them. Fails
+    # unless every Pod is identical on both stores at the end and no compared read differed.
+    name: Mirror from Fuseki to our Oxigraph
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      PRIMARY_URL: http://127.0.0.1:3040/
+      MIRROR_URL: http://127.0.0.1:3041/
+      PRIMARY_PASSWORD: mirror-proof-local-only-${{ github.run_id }}
+      MIRROR_PASSWORD: mirror-proof-local-only-${{ github.run_id }}
+    defaults:
+      run:
+        working-directory: pod-provider/backend
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: yarn
+          cache-dependency-path: pod-provider/backend/yarn.lock
+
+      - name: Install backend dependencies (as backend.yml does)
+        env:
+          SHARP_FORCE_GLOBAL_LIBVIPS: '1'
+          npm_config_build_from_source: 'true'
+        run: |
+          set -euo pipefail
+          git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+          sed -i 's#ssh://git@github.com/#https://github.com/#g; s#git+ssh://git@github.com/#git+https://github.com/#g; s#git@github.com:#https://github.com/#g' yarn.lock
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libvips-dev pkg-config build-essential python3
+          for attempt in 1 2 3; do
+            yarn install && exit 0
+            [ "$attempt" -eq 3 ] && exit 1
+            sleep $(( 7 * attempt * attempt ))
+          done
+
+      - name: Prepare our Oxigraph source
+        working-directory: .
+        run: pod-provider/oxigraph/prepare-source.sh "$RUNNER_TEMP/oxigraph-src"
+
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Build our Oxigraph image
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: ${{ runner.temp }}/oxigraph-src
+          platforms: linux/amd64
+          load: true
+          push: false
+          provenance: false
+          tags: activitypods-oxigraph:check
+          cache-from: type=gha,scope=oxigraph
+
+      - name: Start Fuseki (primary) and our Oxigraph (mirror)
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/mirror-fuseki /tmp/mirror-oxigraph
+          docker run --detach --name mirror-primary --ulimit nofile=1048576:1048576 -e ADMIN_PASSWORD="$PRIMARY_PASSWORD" \
+            -v /tmp/mirror-fuseki:/fuseki --publish 127.0.0.1:3040:3030 semapps/jena-fuseki-webacl
+          # A volume, so that the restart mid-run keeps the mirror's data, as a real restart would
+          docker run --detach --name mirror-target --ulimit nofile=1048576:1048576 -e ADMIN_PASSWORD="$MIRROR_PASSWORD" \
+            -v /tmp/mirror-oxigraph:/data --publish 127.0.0.1:3041:3030 activitypods-oxigraph:check
+          FUSEKI_URL=http://127.0.0.1:3040 FUSEKI_PASSWORD="$PRIMARY_PASSWORD" WAIT_SECONDS=120 ../scripts/fuseki-bootstrap.sh
+          FUSEKI_URL=http://127.0.0.1:3041 FUSEKI_PASSWORD="$MIRROR_PASSWORD" WAIT_SECONDS=120 ../scripts/fuseki-bootstrap.sh
+
+      - name: Mirror under traffic, with the mirror restarted mid-run
+        env:
+          PODS: '150'
+          SECONDS: '120'
+          WORKERS: '16'
+          MIRROR_CONTAINER: mirror-target
+          OUT: ${{ runner.temp }}/mirror.json
+        run: |
+          set -euo pipefail
+          status=0
+          node scripts/proof-triplestore-mirror.js || status=$?
+          if [ -f "$OUT" ]; then
+            {
+              echo '### Triplestore mirror, Fuseki to our Oxigraph'
+              echo '```json'
+              cat "$OUT"
+              echo
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
+
+      - name: Store logs on failure
+        if: failure()
+        run: |
+          docker logs --tail 150 mirror-primary || true
+          docker logs --tail 150 mirror-target || true
+
+      - name: Remove the stores
+        if: always()
+        run: docker rm -f mirror-primary mirror-target || true

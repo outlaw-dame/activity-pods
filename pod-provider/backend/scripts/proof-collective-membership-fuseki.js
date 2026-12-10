@@ -6,7 +6,7 @@
  */
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
-const rdf = require('../utils/collective-membership-rdf');
+const rdf = require('../utils/collective-membership-rdf.mts');
 
 const base = process.env.FUSEKI_URL;
 if (!base || !/^(?:http:\/\/127\.0\.0\.1|http:\/\/localhost):[0-9]+\/?$/u.test(base)) {

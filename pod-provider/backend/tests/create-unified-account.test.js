@@ -182,8 +182,8 @@ describe('unified-account service', () => {
       }
     });
 
-    broker.createService(require('../services/core/atproto-provisioning'));
-    broker.createService(require('../services/unified-account.service'));
+    broker.createService(require('../services/core/atproto-provisioning.mts').AtprotoProvisioningService);
+    broker.createService(require('../services/unified-account.service.mts').UnifiedAccountService);
     broker.createService(require('../services/unified-account-api.service'));
 
     await broker.start();

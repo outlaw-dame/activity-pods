@@ -16,8 +16,10 @@ jest.mock('@semapps/ldp', () => ({
   }
 }));
 
-const BlockEnforcementMiddleware = require('../middlewares/block-enforcement');
-const serviceDefinition = require('../services/activitypub-block-enforcement.service');
+const { BlockEnforcementMiddleware } = require('../middlewares/block-enforcement.mts');
+const {
+  ActivityPubBlockEnforcementService: serviceDefinition
+} = require('../services/activitypub-block-enforcement.service.mts');
 const { createFakePodCall, createFakePodState } = require('./fixtures/block-enforcement-fake-pod');
 
 const BASE = 'https://pod.example';

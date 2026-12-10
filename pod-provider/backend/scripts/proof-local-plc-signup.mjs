@@ -15,8 +15,8 @@ import { createSignedRepoProofStore } from '../candidates/atproto-signed-repo-pr
 import { makeTid } from '../candidates/atproto-signed-repo-proof/genesis.mjs';
 
 const require = createRequire(import.meta.url);
-const { submitPlcGenesis } = require('../utils/atproto-plc-submission');
-const builder = require('../services/core/atproto-plc-builder.service');
+const { submitPlcGenesis } = require('../utils/atproto-plc-submission.mts');
+const { AtprotoPlcBuilderService: builder } = require('../services/core/atproto-plc-builder.service.mts');
 const signingSchema = require('../services/signing.service');
 const { Pool } = require('pg');
 const reference = process.env.PAPER_LOCAL_PLC_REFERENCE;

@@ -3,8 +3,8 @@ jest.mock('@semapps/ldp', () => ({
   getDatasetFromUri: uri => new URL(uri).pathname.split('/')[1]
 }));
 
-const serviceDefinition = require('../services/mastodon-import.service');
-const { PENDING_FOLLOW_MAX_AGE_MS } = require('../utils/fediverse-move');
+const { MastodonImportService: serviceDefinition } = require('../services/mastodon-import.service.mts');
+const { PENDING_FOLLOW_MAX_AGE_MS } = require('../utils/fediverse-move.mts');
 const { answerPendingFollowQuery } = require('./support/pending-follow-query');
 
 const ALICE = 'https://pod.example/alice';

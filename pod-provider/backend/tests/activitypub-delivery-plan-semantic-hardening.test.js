@@ -4,8 +4,8 @@ const {
   buildDeliveryPlanV1,
   createDeliveryIntentId,
   determineVisibility
-} = require('../utils/activitypub-delivery-planner');
-const { validateDeliveryPlanV1 } = require('../utils/activitypub-delivery-plan');
+} = require('../utils/activitypub-delivery-planner.mts');
+const { validateDeliveryPlanV1 } = require('../utils/activitypub-delivery-plan.mts');
 
 const ACTOR = 'https://pods.example/alice';
 

@@ -1,47 +1,48 @@
 const { WebAclMiddleware, CacherMiddleware } = require('@semapps/webacl');
 const { ObjectsWatcherMiddleware } = require('@semapps/sync');
-const AccountEnrollmentMiddleware = require('./middlewares/account-enrollment');
-const AppControlMiddleware = require('./middlewares/app-control');
-const LdpWritePermissionsMiddleware = require('./middlewares/ldp-write-permissions');
+const { AccountEnrollmentMiddleware } = require('./middlewares/account-enrollment.mts');
+const { AppControlMiddleware } = require('./middlewares/app-control.mts');
+const { LdpWritePermissionsMiddleware } = require('./middlewares/ldp-write-permissions.mts');
 const RemoteFetchRouterMiddleware = require('./middlewares/remote-fetch-router');
-const SanitizeStatusMessageMiddleware = require('./middlewares/sanitize-status-message');
-const UndoOwnershipMiddleware = require('./middlewares/undo-ownership');
-const HashtagNormalizationMiddleware = require('./middlewares/hashtag-normalization');
+const { SanitizeStatusMessageMiddleware } = require('./middlewares/sanitize-status-message.mts');
+const { UndoOwnershipMiddleware } = require('./middlewares/undo-ownership.mts');
+const { HashtagNormalizationMiddleware } = require('./middlewares/hashtag-normalization.mts');
 const TrustEvaluatorMiddleware = require('./middlewares/trust-evaluator');
 const ContentWarningMiddleware = require('./middlewares/content-warning');
 const LinkPreviewMiddleware = require('./middlewares/link-preview');
-const LongFormTextMiddleware = require('./middlewares/long-form-text');
+const { LongFormTextMiddleware } = require('./middlewares/long-form-text.mts');
 const MediaAttachmentsMiddleware = require('./middlewares/media-attachments');
 const MediaAudienceMiddleware = require('./middlewares/media-audience');
 const MediaFileAccessMiddleware = require('./middlewares/media-file-access');
 const RemoteMediaProxyMiddleware = require('./middlewares/remote-media-proxy');
-const PollsMiddleware = require('./middlewares/polls');
-const ReplyPoliciesMiddleware = require('./middlewares/reply-policies');
-const SearchConsentMiddleware = require('./middlewares/search-consent');
-const QuotePostsMiddleware = require('./middlewares/quote-posts');
-const ActorMetadataMiddleware = require('./middlewares/actor-metadata');
+const { PollsMiddleware } = require('./middlewares/polls.mts');
+const { ReplyPoliciesMiddleware } = require('./middlewares/reply-policies.mts');
+const { SearchConsentMiddleware } = require('./middlewares/search-consent.mts');
+const { QuotePostsMiddleware } = require('./middlewares/quote-posts.mts');
+const { ActorMetadataMiddleware } = require('./middlewares/actor-metadata.mts');
 const AuthorAttributionMiddleware = require('./middlewares/author-attribution');
-const Fep4adbMiddleware = require('./middlewares/fep-4adb');
-const Fep5bf0CollectionViewsMiddleware = require('./middlewares/fep-5bf0-collection-views');
-const SkipOrphanBlankNodesCleanupMiddleware = require('./middlewares/skip-orphan-blank-nodes-cleanup');
+const { Fep4adbMiddleware } = require('./middlewares/fep-4adb.mts');
+const { Fep5bf0CollectionViewsMiddleware } = require('./middlewares/fep-5bf0-collection-views.mts');
+const { SkipOrphanBlankNodesCleanupMiddleware } = require('./middlewares/skip-orphan-blank-nodes-cleanup.mts');
 const ApdmLocalDeliveryDatasetExistMemoMiddleware = require('./middlewares/apdm-local-delivery-dataset-exist-memo');
-const ApdmDatasetExistGuardCacheMiddleware = require('./middlewares/apdm-dataset-exist-guard-cache');
-const AdspActionLocalityMiddleware = require('./middlewares/adsp-action-locality');
-const AdspRootEntryEvidenceMiddleware = require('./middlewares/adsp-root-entry-evidence');
-const AdspLocalOntologyRegistrationMiddleware = require('./middlewares/adsp-local-ontology-registration');
-const ActorBindingMiddleware = require('./middlewares/actor-binding');
-const BlockEnforcementMiddleware = require('./middlewares/block-enforcement');
+const { ApdmDatasetExistGuardCacheMiddleware } = require('./middlewares/apdm-dataset-exist-guard-cache.mts');
+const { AdspActionLocalityMiddleware } = require('./middlewares/adsp-action-locality.mts');
+const { AdspRootEntryEvidenceMiddleware } = require('./middlewares/adsp-root-entry-evidence.mts');
+const { AdspLocalOntologyRegistrationMiddleware } = require('./middlewares/adsp-local-ontology-registration.mts');
+const { ActorBindingMiddleware } = require('./middlewares/actor-binding.mts');
+const { InboundEmbedCheckMiddleware } = require('./middlewares/inbound-embed-check.mts');
+const { BlockEnforcementMiddleware } = require('./middlewares/block-enforcement.mts');
 const { createPhase8Tier1Instrumentation } = require('./lib/apdm-phase8-tier1-instrumentation');
 const { createPhase11QueryAttribution } = require('./lib/apdm-phase11-query-attribution');
-const { createFanoutCallPathProfile } = require('./lib/apdm-fanout-call-path-profile');
+const { createFanoutCallPathProfile } = require('./lib/apdm-fanout-call-path-profile.mts');
 const {
   IndexedRedisCacher,
   CACHE_METADATA_KEY,
   INDEXED_CACHE_KIND,
   INDEXED_PREFIX_SUFFIX
-} = require('./lib/indexed-redis-cacher');
+} = require('./lib/indexed-redis-cacher.mts');
 const CONFIG = require('./config/config');
-const { assertUsableInternalTokens } = require('./lib/internal-bearer-token');
+const { assertUsableInternalTokens } = require('./lib/internal-bearer-token.mts');
 
 // Every node refuses to start while any internal token variable holds a value
 // that was once published in this repository (see
@@ -61,7 +62,7 @@ function createPodCellMiddlewares() {
     ttl: 2592000,
     redis: CONFIG.REDIS_CACHE_URL
   };
-  // Indexed prefix cleans instead of whole-keyspace SCAN (lib/indexed-redis-cacher.js). Default ON;
+  // Indexed prefix cleans instead of whole-keyspace SCAN (lib/indexed-redis-cacher.mts). Default ON;
   // SEMAPPS_INDEXED_CACHE_CLEAN=false switches to the upstream SCAN cleans on the upstream 'action-' keys
   // ('scan' mode). The indexed cacher uses its own key prefix, pauses caching while any node does not
   // advertise the indexed cache (actionCacheKind below), applies every clean to the upstream namespace
@@ -178,6 +179,10 @@ const middlewares = fabric.serviceGroup === GROUP_POD_CELL ? createPodCellMiddle
 // Apply on every broker, innermost, so that it sees what SemApps itself will see: an activity is posted, received,
 // stored and signed only for the actor it comes from. Off switch: POD_ACTOR_BINDING_CHECK=false.
 middlewares.unshift(ActorBindingMiddleware());
+// Also on every broker, innermost: a remote copy stored in a Pod (an activity received or delivered locally, the
+// object of a Create, a fetched resource) only says something about what its sender owns; what it embeds about
+// anything else is stored as a reference. Off switch: POD_INBOUND_EMBED_CHECK=false.
+middlewares.unshift(InboundEmbedCheckMiddleware({ baseUrl: CONFIG.BASE_URL }));
 // Advertised in node metadata so indexed cachers can detect brokers that write unindexed keys.
 const actionCacheKind =
   fabric.serviceGroup === GROUP_POD_CELL && CONFIG.REDIS_CACHE_URL

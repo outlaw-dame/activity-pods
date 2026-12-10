@@ -5,13 +5,13 @@
 // requiring an unrelated deployed server's environment variables.
 jest.mock('../config/config', () => ({ AUTH_ACCOUNTS_DATASET: 'settings' }));
 
-const AdspLocalOntologyRegistrationMiddleware = require('../middlewares/adsp-local-ontology-registration');
+const { AdspLocalOntologyRegistrationMiddleware } = require('../middlewares/adsp-local-ontology-registration.mts');
 const {
   DEFAULT_READINESS_ACTIONS,
   baselinePrefixes,
   isLocalOntologyBaselineReady,
   waitForBrokerStarted
-} = require('../middlewares/adsp-local-ontology-registration');
+} = require('../middlewares/adsp-local-ontology-registration.mts');
 
 function createService({ configured = ['rdfs', 'semapps'], present = ['rdfs', 'semapps'], register } = {}) {
   return {
@@ -35,7 +35,7 @@ function wireLocalAction(options, broker, actionName, next = jest.fn(async ctx =
 
 describe('ADSP distributed local ontology registration middleware', () => {
   test('provider baseline includes unique ActivityStreams and signature vocabularies before dynamic startup', () => {
-    const provider = require('../services/core/ontologies');
+    const { ProviderOntologiesService: provider } = require('../services/core/ontologies.mts');
     const prefixes = provider.settings.ontologies.map(ontology => ontology.prefix);
     expect(prefixes.slice(0, 2)).toEqual(['as', 'sec']);
     expect(new Set(prefixes).size).toBe(prefixes.length);

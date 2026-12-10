@@ -5,7 +5,7 @@
  */
 jest.mock('../config/config', () => ({ BASE_URL: 'https://paper.example.org/' }));
 const { LdpService } = require('@semapps/ldp');
-const localService = require('../services/core/ldp');
+const { ProviderLdpService: localService } = require('../services/core/ldp.mts');
 
 const resource = 'https://paper.example.org/alice/data/identity-bindings/managed-1';
 

@@ -94,13 +94,16 @@ function base32Lower(buf) {
 const path = require('path');
 let serviceModule;
 try {
-  serviceModule = require(path.join(__dirname, '..', 'services', 'core', 'atproto-plc-builder.service.js'));
+  // A TypeScript service: require() gives its module namespace; the schema is the named export.
+  ({ AtprotoPlcBuilderService: serviceModule } = require(
+    path.join(__dirname, '..', 'services', 'core', 'atproto-plc-builder.service.mts')
+  ));
 } catch (e) {
   console.error(`Could not load service module: ${e.message}`);
   process.exit(2);
 }
 if (!serviceModule || serviceModule.name !== 'atproto-plc-builder') {
-  console.error('atproto-plc-builder.service.js did not export the expected service object');
+  console.error('atproto-plc-builder.service.mts did not export the expected service object');
   process.exit(2);
 }
 

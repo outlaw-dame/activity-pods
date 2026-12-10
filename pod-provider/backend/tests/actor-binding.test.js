@@ -25,8 +25,8 @@ const FollowService = require(`${SUBSERVICES}/follow.js`).default;
 const SideEffectsService = require(`${SUBSERVICES}/side-effects.js`).default;
 const FakeQueueMixin = require('@semapps/activitypub/dist/mixins/fake-queue.js').default;
 const ActivitiesHandlerMixin = require('@semapps/activitypub/dist/mixins/activities-handler.js').default;
-const ActorBindingMiddleware = require('../middlewares/actor-binding');
-const InboundBatchService = require('../services/apdm-inbound-batch.service');
+const { ActorBindingMiddleware } = require('../middlewares/actor-binding.mts');
+const { ApdmInboundBatchService: InboundBatchService } = require('../services/apdm-inbound-batch.service.mts');
 const signingSchema = require('../services/signing.service');
 const {
   ENV,
@@ -38,7 +38,7 @@ const {
   storedOwnersQuery,
   storedResourceRefusalReason,
   signedBodyRefusalReason
-} = require('../lib/actor-binding');
+} = require('../lib/actor-binding.mts');
 
 const BASE = 'http://localhost:3000/';
 const ALICE = `${BASE}alice`; // local user, the one posting

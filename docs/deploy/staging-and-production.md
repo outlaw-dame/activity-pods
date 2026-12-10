@@ -86,7 +86,7 @@ shared variable `DEPLOY_SECRETS_CREATED_POD`, so sealing a secret later is safe.
 If you set and seal one of these secrets yourself before the first deploy, add
 its name to `DEPLOY_SECRETS_CREATED_POD` too. This workflow owns `SIDECAR_TOKEN`, `ACTIVITYPODS_TOKEN`,
 `SIGNING_API_TOKEN`, `SEMAPPS_COOKIE_SECRET`, `OAUTH_SESSION_SECRET`,
-`OAUTH_REFRESH_TOKEN_ENC_KEY_HEX`, `ATPROTO_MIGRATION_SECRET_ENC_KEY_HEX`,
+`OAUTH_REFRESH_TOKEN_ENC_KEY_HEX`, `ATPROTO_MIGRATION_SECRET_ENC_KEY_HEX`, `ATPROTO_SYNC_SECRET_KEY`,
 `SEMAPPS_LOG_HMAC_KEY` and `POD_MEDIA_BINDING_SECRET`. The backend refuses to start
 unless `SEMAPPS_COOKIE_SECRET` holds at least 32 characters, so an existing
 empty one must be filled in (`openssl rand -base64 48`) before the deploy;
@@ -107,11 +107,32 @@ Startup checks, on by default with no off switch:
 - With `NODE_ENV=production` the backend refuses to start unless
   `ACTIVITYPODS_TOKEN` itself is set and at least 32 bytes (the PLC builder
   and account provisioning read only that variable).
-- Before rotating `ACTIVITYPODS_TOKEN`, make sure `OAUTH_SESSION_SECRET` and
-  `ATPROTO_SYNC_SECRET_KEY` are set to their own values. When either is unset
-  the backend falls back to `ACTIVITYPODS_TOKEN`, so rotating it would also
-  sign everyone out of OAuth sessions and change the key the ATProto sync
-  settings are encrypted with.
+- `OAUTH_SESSION_SECRET` signs OAuth owner browser-session cookies. It has
+  no fallback any more: production refuses to start unless it holds its own
+  value of at least 32 bytes that differs from every other secret the
+  backend holds (the internal tokens, `SIGNING_API_TOKEN`,
+  `ATPROTO_SYNC_SECRET_KEY`, `SEMAPPS_COOKIE_SECRET`, the two
+  `*_ENC_KEY_HEX` keys, `SEMAPPS_LOG_HMAC_KEY` and `POD_MEDIA_BINDING_SECRET`).
+  Every value once published in these repositories is refused in every
+  environment.
+  Outside production an unset secret is random per process, so OAuth
+  browser sessions end on restart (locally, `scripts/start-local-services.sh`
+  generates one and keeps it). Changing it signs everyone out of OAuth
+  browser sessions.
+- `ATPROTO_SYNC_SECRET_KEY` encrypts the external ATProto passwords users
+  store for list sync. It has no fallback any more: production refuses to
+  start unless it holds its own value of at least 32 bytes that differs from
+  every other secret the backend holds (the same list, with
+  `OAUTH_SESSION_SECRET` in place of itself). Every value once published in
+  these repositories is refused in every environment. Outside production an unset key is random per process,
+  so stored passwords need re-entering after a restart (locally,
+  `scripts/start-local-services.sh` generates one and keeps it).
+- **Before the first deploy that includes these checks**, add
+  `ATPROTO_SYNC_SECRET_KEY=${{shared.ATPROTO_SYNC_SECRET_KEY}}` and
+  `OAUTH_SESSION_SECRET=${{shared.OAUTH_SESSION_SECRET}}` to the
+  pod-backend service's variables in each Railway environment. The deploy
+  workflow creates the shared variables, but only the service references make
+  the backend see them; without them the backend refuses to start.
 - There is no built-in token. Outside production, a backend without one
   starts, but its internal signing API refuses every request.
 
@@ -119,14 +140,48 @@ Startup checks, on by default with no off switch:
 
 `NODE_ENV=production`, `SEMAPPS_HOME_URL` and `SEMAPPS_FRONTEND_URL` (the two
 public domains, with a trailing slash), `SEMAPPS_SPARQL_ENDPOINT=http://fuseki.railway.internal:3030/`,
-`SEMAPPS_JENA_USER=admin`, `SEMAPPS_REDIS_CACHE_URL` / `SEMAPPS_QUEUE_SERVICE_URL` /
+`SEMAPPS_JENA_USER=admin` (or the store-neutral `SEMAPPS_TRIPLESTORE_URL`, `SEMAPPS_TRIPLESTORE_USER` and
+`SEMAPPS_TRIPLESTORE_PASSWORD`, which mean the same; set one name of each pair, not both), `SEMAPPS_REDIS_CACHE_URL` / `SEMAPPS_QUEUE_SERVICE_URL` /
 `SEMAPPS_REDIS_OIDC_PROVIDER_URL` / `REDIS_URL` on databases 0, 1, 2 and 3,
 `SEMAPPS_SHAPE_REPOSITORY_URL=https://shapes.activitypods.org/`, mail off,
 `SIDECAR_DELIVERY_HANDOFF_URL=http://fedify-sidecar.railway.internal:8080/webhook/outbox`,
 `SIDECAR_WEBHOOK_URL`, `POD_REMOTE_FETCH=shadow`,
 `SIDECAR_REMOTE_FETCH_URL=http://fedify-sidecar.railway.internal:8080/internal/ap/fetch`,
-`MEDIA_PRIVATE_BASE_URL` (the pipeline's private base). Frontend:
+`MEDIA_PRIVATE_BASE_URL` (the pipeline's private base),
+`ATPROTO_SYNC_SECRET_KEY=${{shared.ATPROTO_SYNC_SECRET_KEY}}`,
+`OAUTH_SESSION_SECRET=${{shared.OAUTH_SESSION_SECRET}}`. Frontend:
 `REACT_APP_CONFIG_URL=https://<backend>/.well-known/config.js`.
+
+## Moving Pods to Oxigraph: the mirror on staging
+
+Phase 3 of the move off Jena Fuseki runs Oxigraph beside Fuseki on staging, with Fuseki still serving every
+request. The backend's triplestore mirror (`pod-provider/backend/mixins/triplestore-mirror.js`) does the rest:
+
+- when the backend starts, it copies every Pod (and the `settings` dataset) to Oxigraph, two at a time, while
+  Fuseki keeps serving; each copy is read back and compared quad for quad, and logged as a
+  `triplestore mirror copy` line, which is the ledger;
+- every write to a copied Pod goes to Oxigraph too, in the same order, after Fuseki has answered. Writes to one
+  Pod run one at a time while the mirror is on;
+- 2% of reads run on both stores off the request path; a different answer is logged as a
+  `triplestore mirror difference` line, with the query's hash, never its text;
+- a Pod whose mirrored write fails, or whose copy differs, is copied again within a minute, then with back-off;
+- a `triplestore mirror summary` line every 5 minutes gives the counts since the backend started.
+
+To turn it on:
+
+1. Add an `oxigraph` service from our image, pinned by the digest in `pod-provider/docker-compose.yml`, with a
+   volume on `/data`, `ADMIN_PASSWORD=${{secret(32)}}`, `MAX_OPEN_DATASETS=200` and no public domain. The image
+   must be public on GitHub's container registry, as the other images are, or Railway needs registry credentials.
+2. On `pod-backend`: `SEMAPPS_TRIPLESTORE_MIRROR_URL=http://oxigraph.railway.internal:3030/` and
+   `SEMAPPS_TRIPLESTORE_MIRROR_PASSWORD=${{oxigraph.ADMIN_PASSWORD}}`. Optional:
+   `SEMAPPS_TRIPLESTORE_MIRROR_READ_SAMPLE` (default `0.02`), `SEMAPPS_TRIPLESTORE_MIRROR_COPY_CONCURRENCY`
+   (default `2`), `SEMAPPS_TRIPLESTORE_MIRROR_COPY_ON_START=false`.
+3. Run the mirror with the triplestore service on one backend node (the default): the per-Pod lock lives in the
+   process.
+
+The "Staging remote fetch shadow report" workflow sums the mirror up every 6 hours, as counts only. The plan's bar
+for cutover is a week with no difference. To turn the mirror off, remove `SEMAPPS_TRIPLESTORE_MIRROR_URL`; Fuseki
+never depended on it.
 
 ## Rolling back by hand
 

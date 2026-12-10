@@ -1,7 +1,7 @@
 'use strict';
 
 const { createCanonicalAtprotoPgAuthority } =
-  require('../utils/atproto-canonical-pg-authority');
+  require('../utils/atproto-canonical-pg-authority.mts');
 
 const owner='https://paper.example.test/users/alice';
 const app='https://paper.example.test/apps/writer';

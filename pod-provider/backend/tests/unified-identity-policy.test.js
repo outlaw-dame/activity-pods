@@ -1,5 +1,5 @@
 'use strict';
-const { assertUnifiedRequest, assertUnifiedResult } = require('../utils/unified-identity-policy');
+const { assertUnifiedRequest, assertUnifiedResult } = require('../utils/unified-identity-policy.mts');
 
 describe('mandatory unified identity for each newly created account', () => {
   const webId = 'https://paper.example/users/alice';

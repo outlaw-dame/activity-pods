@@ -8,7 +8,7 @@ const {
   internalTokenMatches,
   isRetiredInternalToken,
   readInternalToken
-} = require('../lib/internal-bearer-token');
+} = require('../lib/internal-bearer-token.mts');
 
 const TOKEN_VARS = ['ACTIVITYPODS_TOKEN', 'INTERNAL_API_TOKEN', 'SIDECAR_TOKEN'];
 function freshToken() {
@@ -124,10 +124,13 @@ describe('signing service bearer auth', () => {
     expect(authWith(service, `Bearer ${freshToken()}`)).toThrow('Invalid bearer token');
   });
 
-  test('falls back to SIDECAR_TOKEN when ACTIVITYPODS_TOKEN is unset', () => {
+  test('does not accept SIDECAR_TOKEN (the opposite-direction credential) when ACTIVITYPODS_TOKEN is unset', () => {
     const token = freshToken();
-    const { service } = loadSigningService({ NODE_ENV: 'test', SIDECAR_TOKEN: token });
-    expect(authWith(service, `Bearer ${token}`)).not.toThrow();
+    const { schema, service } = loadSigningService({ NODE_ENV: 'test', SIDECAR_TOKEN: token });
+    expect(service.settings.auth.bearerToken).toBe('');
+    expect(authWith(service, `Bearer ${token}`)).toThrow('Invalid bearer token');
+    expect(() => schema.created.call(service)).not.toThrow();
+    expect(service.logger.warn).toHaveBeenCalledWith(expect.stringContaining('SIDECAR_TOKEN'));
   });
 
   test('refuses to start in production with only SIDECAR_TOKEN set', () => {

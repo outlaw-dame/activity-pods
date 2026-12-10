@@ -1,14 +1,42 @@
-const CONFIG = require('../../config/config');
-const {
-  createActivityPubServiceWithDeliveryStrategy
-} = require('../../lib/activitypub-service-with-delivery-strategy');
-const {
-  describePhase5RemoteAuthority,
-  resolvePhase5RemoteAuthority
-} = require('../../lib/activitypub-phase5-authority.mts');
-const {
-  enqueueDeliveryHandoffWithObservation
-} = require('../../lib/activitypub-phase5-observation-handoff.mts');
+import { createRequire } from 'node:module';
+
+/** The settings config/config.js gives the service. */
+interface ActivityPubConfig {
+  BASE_URL: string;
+  QUEUE_SERVICE_URL: string;
+  ACTIVITYPUB_REMOTE_DELIVERY_MODE: string;
+  ACTIVITYPUB_ALLOW_EXTERNAL_DELIVERY_PREVIEW: boolean;
+  ACTIVITYPUB_EXTERNAL_AUTHORITY_CUTOVER: boolean;
+  ACTIVITYPUB_DELIVERY_HANDOFF_URL: string;
+  ACTIVITYPUB_DELIVERY_HANDOFF_TOKEN: string;
+  ACTIVITYPUB_DELIVERY_HANDOFF_TIMEOUT_MS: number;
+}
+/** The parts of the service the lifecycle handler uses. */
+interface ActivityPubServiceThis {
+  logger: {
+    info: (message: string, detail: Record<string, unknown>) => void;
+    warn: (message: string) => void;
+  };
+}
+/** The service schema the delivery strategy builds, as far as this module changes it. */
+interface ActivityPubSchema {
+  created: (this: ActivityPubServiceThis) => unknown;
+  [key: string]: unknown;
+}
+
+// config/config.js and lib/activitypub-service-with-delivery-strategy.js are still CommonJS. The ES modules are
+// required after them, in the order this service has always loaded them: config/config.js reads the .env files,
+// and the delivery handoff module reads NODE_ENV when it loads.
+const require = createRequire(import.meta.url);
+const CONFIG = require('../../config/config.js') as ActivityPubConfig;
+const { createActivityPubServiceWithDeliveryStrategy } =
+  require('../../lib/activitypub-service-with-delivery-strategy.js') as {
+    createActivityPubServiceWithDeliveryStrategy: (options: Record<string, unknown>) => ActivityPubSchema;
+  };
+const { describePhase5RemoteAuthority, resolvePhase5RemoteAuthority } =
+  require('../../lib/activitypub-phase5-authority.mts') as typeof import('../../lib/activitypub-phase5-authority.mts');
+const { enqueueDeliveryHandoffWithObservation } =
+  require('../../lib/activitypub-phase5-observation-handoff.mts') as typeof import('../../lib/activitypub-phase5-observation-handoff.mts');
 
 const authorityState = resolvePhase5RemoteAuthority({
   remoteDeliveryMode: CONFIG.ACTIVITYPUB_REMOTE_DELIVERY_MODE,
@@ -17,7 +45,7 @@ const authorityState = resolvePhase5RemoteAuthority({
 });
 const authorityDiagnostic = describePhase5RemoteAuthority(authorityState);
 
-const activityPubService = createActivityPubServiceWithDeliveryStrategy({
+export const ProviderActivityPubService = createActivityPubServiceWithDeliveryStrategy({
   remoteDeliveryMode: authorityState.mode,
   // Phase 2-4 adapter compatibility latch. In production authority mode this is
   // enabled only after resolvePhase5RemoteAuthority has validated the explicit
@@ -46,8 +74,8 @@ const activityPubService = createActivityPubServiceWithDeliveryStrategy({
   }
 });
 
-const createActivityPubSubservices = activityPubService.created;
-activityPubService.created = function createdWithAuthorityDiagnostic() {
+const createActivityPubSubservices = ProviderActivityPubService.created;
+ProviderActivityPubService.created = function createdWithAuthorityDiagnostic(this: ActivityPubServiceThis) {
   this.logger.info('ActivityPub remote delivery authority resolved', {
     executor: authorityDiagnostic.deliveryExecutor,
     profile: authorityDiagnostic.authorityProfile,
@@ -66,4 +94,5 @@ activityPubService.created = function createdWithAuthorityDiagnostic() {
   return createActivityPubSubservices.call(this);
 };
 
-module.exports = activityPubService;
+// Moleculer's service loader reads the default export.
+export default ProviderActivityPubService;

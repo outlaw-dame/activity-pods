@@ -1,5 +1,3 @@
-'use strict';
-
 /**
  * Redis-backed sliding-window rate limiter.
  *
@@ -28,14 +26,43 @@
  * Circuit breaker: opens after 5 consecutive Redis failures; probes after 30s.
  */
 
-const Redis = require('ioredis');
-const { retryWithBackoff, CircuitBreaker, CircuitOpenError } = require('../../utils/backoff.mts');
-const { sanitizeIp } = require('../../utils/sanitize.mts');
+import Redis from 'ioredis';
+import { retryWithBackoff, CircuitBreaker, CircuitOpenError } from '../../utils/backoff.mts';
+
+/** The result of a rate-limit check. */
+interface RateLimitResult {
+  allowed: boolean;
+  remaining: number;
+  resetAt: number;
+  failOpen?: boolean;
+}
+/** A bucket and the identifier counted in it. */
+interface BucketItem {
+  bucket: string;
+  identifier: string;
+}
+/** The parts of a Moleculer Context the actions use. */
+interface RateLimiterContext {
+  params: BucketItem & { items: BucketItem[] };
+}
+/** The parts of the service the lifecycle handlers, the actions and the methods use. */
+interface RateLimiterServiceThis {
+  settings: { redisUrl: string; keyPrefix: string };
+  logger: {
+    warn: (message: string, detail?: unknown) => void;
+    error: (message: string, detail: Record<string, unknown>) => void;
+  };
+  redis: Redis;
+  breaker: CircuitBreaker;
+  redisKey: (bucket: string, identifier: string) => string;
+  slidingWindowCheck: (bucket: string, identifier: string) => Promise<RateLimitResult>;
+  failOpen: (nowMs: number, windowMs: number) => RateLimitResult;
+}
 
 // ─── Bucket definitions ───────────────────────────────────────────────────────
 // windowSec: rolling window length in seconds
 // max: maximum allowed requests in that window (inclusive)
-const BUCKETS = {
+const BUCKETS: Record<string, { windowSec: number; max: number }> = {
   signup_ip: { windowSec: 3_600, max: 10 }, // 10 signups  / IP    / hour
   signup_email: { windowSec: 86_400, max: 3 }, // 3 signups   / email / day
   check_ip: { windowSec: 60, max: 30 }, // 30 checks   / IP    / minute
@@ -52,10 +79,11 @@ const REDIS_RETRY_OPTS = {
   baseDelayMs: 25,
   maxDelayMs: 200,
   // Do not retry MOVED/CLUSTERDOWN — those need operator intervention
-  retryIf: err => !err.message?.includes('MOVED') && !err.message?.includes('CLUSTERDOWN')
+  retryIf: (err: unknown) =>
+    !(err as Error).message?.includes('MOVED') && !(err as Error).message?.includes('CLUSTERDOWN')
 };
 
-module.exports = {
+export const RateLimiterService = {
   name: 'rate-limiter',
 
   settings: {
@@ -63,7 +91,7 @@ module.exports = {
     keyPrefix: 'ratelimit'
   },
 
-  created() {
+  created(this: RateLimiterServiceThis) {
     this.redis = new Redis(this.settings.redisUrl, {
       // Prevent ioredis from retrying indefinitely on startup — let the circuit handle it
       maxRetriesPerRequest: 0,
@@ -81,15 +109,18 @@ module.exports = {
     });
   },
 
-  async started() {
+  async started(this: RateLimiterServiceThis) {
     try {
       await this.redis.connect();
     } catch (err) {
-      this.logger.warn('[rate-limiter] Redis connect failed on startup (will retry on first use):', err.message);
+      this.logger.warn(
+        '[rate-limiter] Redis connect failed on startup (will retry on first use):',
+        (err as Error).message
+      );
     }
   },
 
-  async stopped() {
+  async stopped(this: RateLimiterServiceThis) {
     if (this.redis) {
       await this.redis.quit().catch(() => this.redis.disconnect());
     }
@@ -108,7 +139,7 @@ module.exports = {
         bucket: { type: 'string', enum: Object.keys(BUCKETS) },
         identifier: { type: 'string', min: 1, max: 256 }
       },
-      handler(ctx) {
+      handler(this: RateLimiterServiceThis, ctx: RateLimiterContext) {
         return this.slidingWindowCheck(ctx.params.bucket, ctx.params.identifier);
       }
     },
@@ -133,7 +164,7 @@ module.exports = {
           }
         }
       },
-      async handler(ctx) {
+      async handler(this: RateLimiterServiceThis, ctx: RateLimiterContext) {
         const results = await Promise.all(
           ctx.params.items.map(({ bucket, identifier }) => this.slidingWindowCheck(bucket, identifier))
         );
@@ -153,7 +184,7 @@ module.exports = {
         bucket: { type: 'string', enum: Object.keys(BUCKETS) },
         identifier: { type: 'string', min: 1, max: 256 }
       },
-      async handler(ctx) {
+      async handler(this: RateLimiterServiceThis, ctx: RateLimiterContext) {
         const key = this.redisKey(ctx.params.bucket, ctx.params.identifier);
         await this.redis.del(key);
         return { reset: true, key };
@@ -162,12 +193,12 @@ module.exports = {
   },
 
   methods: {
-    redisKey(bucket, identifier) {
+    redisKey(this: RateLimiterServiceThis, bucket: string, identifier: string) {
       // Identifier is already a hash (never contains raw PII)
       return `${this.settings.keyPrefix}:${bucket}:${identifier}`;
     },
 
-    async slidingWindowCheck(bucket, identifier) {
+    async slidingWindowCheck(this: RateLimiterServiceThis, bucket: string, identifier: string) {
       const window = BUCKETS[bucket];
       if (!window) throw new Error(`Unknown rate-limit bucket: ${bucket}`);
 
@@ -200,7 +231,7 @@ module.exports = {
         const pipelineErr = results.find(([err]) => err != null);
         if (pipelineErr) throw pipelineErr[0];
 
-        const count = results[2][1]; // ZCARD result
+        const count = results[2]![1] as number; // ZCARD result
         const allowed = count <= window.max;
         const remaining = Math.max(0, window.max - count);
         const resetAt = nowMs + windowMs;
@@ -212,14 +243,17 @@ module.exports = {
         }
         // Record the failure in the circuit breaker and fail open
         this.breaker._onFailure();
-        this.logger.error('[rate-limiter] Redis error, failing open:', { bucket, message: err.message });
+        this.logger.error('[rate-limiter] Redis error, failing open:', { bucket, message: (err as Error).message });
         return this.failOpen(nowMs, windowMs);
       }
     },
 
     /** Build a "fail open" result — allows the request through when Redis is unavailable. */
-    failOpen(nowMs, windowMs) {
+    failOpen(nowMs: number, windowMs: number) {
       return { allowed: true, remaining: 1, resetAt: nowMs + windowMs, failOpen: true };
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default RateLimiterService;

@@ -1,16 +1,39 @@
-const fetch = require('node-fetch');
-const { MoleculerError } = require('moleculer').Errors;
+import fetch from 'node-fetch';
+import type { RequestInit } from 'node-fetch';
+import moleculer from 'moleculer';
 
-function sleep(ms) {
+/** A JSON answer of a PDS. */
+type JsonObject = Record<string, unknown>;
+/** The parts of a Moleculer Context the actions use. */
+interface PreferencesTransferContext {
+  params: { oldPdsUrl: string; newPdsUrl: string; accessToken: string; preferences?: unknown[] };
+}
+/** The parts of the service the actions and the methods use. */
+interface PreferencesTransferServiceThis {
+  settings: {
+    timeoutMs: number;
+    maxAttempts: number;
+    baseDelayMs: number;
+    backoffFactor: number;
+    maxDelayMs: number;
+    allowHttpLocalhost: boolean;
+  };
+  fetchJsonWithRetry: (url: string, options: RequestInit, errorCode: string) => Promise<JsonObject>;
+  normalizePdsUrl: (rawUrl: unknown) => string;
+}
+
+const { MoleculerError } = moleculer.Errors;
+
+function sleep(ms: number) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-function isTransientStatus(status) {
+function isTransientStatus(status: number) {
   return status === 408 || status === 425 || status === 429 || status >= 500;
 }
 
-function isTransientNetworkError(error) {
-  const code = String(error?.code || '').toUpperCase();
+function isTransientNetworkError(error: unknown) {
+  const code = String((error as { code?: unknown } | null | undefined)?.code || '').toUpperCase();
   return (
     code === 'ECONNRESET' ||
     code === 'ECONNREFUSED' ||
@@ -21,18 +44,18 @@ function isTransientNetworkError(error) {
   );
 }
 
-function fullJitterDelayMs(baseMs, factor, attempt, capMs) {
+function fullJitterDelayMs(baseMs: number, factor: number, attempt: number, capMs: number) {
   const exp = Math.min(capMs, Math.floor(baseMs * Math.pow(factor, attempt - 1)));
   return Math.floor(Math.random() * Math.max(1, exp));
 }
 
-function sanitizeErrorMessage(message) {
+function sanitizeErrorMessage(message: unknown) {
   return String(message || 'Preferences transfer failed')
     .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/g, 'Bearer [redacted]')
     .replace(/[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}/g, '[redacted-jwt]');
 }
 
-module.exports = {
+export const AtprotoPreferencesTransferService = {
   name: 'atproto-preferences-transfer',
 
   settings: {
@@ -51,7 +74,7 @@ module.exports = {
         oldPdsUrl: { type: 'string', min: 1 },
         accessToken: { type: 'string', min: 20 }
       },
-      async handler(ctx) {
+      async handler(this: PreferencesTransferServiceThis, ctx: PreferencesTransferContext) {
         const endpoint = new URL('/xrpc/app.bsky.actor.getPreferences', this.normalizePdsUrl(ctx.params.oldPdsUrl)).toString();
         const json = await this.fetchJsonWithRetry(
           endpoint,
@@ -77,7 +100,7 @@ module.exports = {
         accessToken: { type: 'string', min: 20 },
         preferences: { type: 'array', optional: true }
       },
-      async handler(ctx) {
+      async handler(this: PreferencesTransferServiceThis, ctx: PreferencesTransferContext) {
         const endpoint = new URL('/xrpc/app.bsky.actor.putPreferences', this.normalizePdsUrl(ctx.params.newPdsUrl)).toString();
         await this.fetchJsonWithRetry(
           endpoint,
@@ -104,8 +127,8 @@ module.exports = {
   },
 
   methods: {
-    async fetchJsonWithRetry(url, options, errorCode) {
-      let lastError = null;
+    async fetchJsonWithRetry(this: PreferencesTransferServiceThis, url: string, options: RequestInit, errorCode: string) {
+      let lastError: unknown = null;
 
       for (let attempt = 1; attempt <= this.settings.maxAttempts; attempt += 1) {
         const controller = new AbortController();
@@ -118,7 +141,7 @@ module.exports = {
           });
 
           const text = await response.text();
-          let json = {};
+          let json: JsonObject = {};
           try {
             json = text ? JSON.parse(text) : {};
           } catch {
@@ -150,7 +173,7 @@ module.exports = {
           }
 
           throw new MoleculerError(
-            sanitizeErrorMessage(error?.message || 'ATProto preferences request failed'),
+            sanitizeErrorMessage((error as Error | null | undefined)?.message || 'ATProto preferences request failed'),
             502,
             errorCode
           );
@@ -160,17 +183,19 @@ module.exports = {
       }
 
       throw new MoleculerError(
-        sanitizeErrorMessage(lastError?.message || 'ATProto preferences request failed after retries'),
+        sanitizeErrorMessage(
+          (lastError as Error | null | undefined)?.message || 'ATProto preferences request failed after retries'
+        ),
         502,
         errorCode
       );
     },
 
-    normalizePdsUrl(rawUrl) {
-      let parsed;
+    normalizePdsUrl(this: PreferencesTransferServiceThis, rawUrl: unknown) {
+      let parsed: URL;
       try {
         parsed = new URL(String(rawUrl || '').trim());
-      } catch (_error) {
+      } catch {
         throw new MoleculerError('Invalid PDS URL', 400, 'ATPROTO_MIGRATION_PREFERENCES_TRANSFER_FAILED');
       }
 
@@ -195,3 +220,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default AtprotoPreferencesTransferService;

@@ -23,8 +23,44 @@
  * service entries.
  */
 
-const { MoleculerError } = require('moleculer').Errors;
-const CONFIG = require('../../config/config');
+import { createRequire } from 'node:module';
+import moleculer from 'moleculer';
+
+/** A request whose headers the Host lookup reads. */
+interface HostRequest {
+  headers?: { host?: string };
+}
+/** An identity projection, as internal-identity-projection.getByHandle answers. */
+interface IdentityProjection {
+  atprotoDid?: string;
+}
+/** The parts of a Moleculer Context the actions and the methods use. */
+interface WellKnownContext {
+  options?: { parentCtx?: { params?: { req?: HostRequest } } };
+  params?: { req?: HostRequest };
+  meta: {
+    req?: HostRequest;
+    host?: string;
+    headers?: { host?: string };
+    $responseHeaders?: Record<string, string>;
+  };
+  call: (action: string, params: Record<string, unknown>) => Promise<unknown>;
+}
+/** The parts of the service the lifecycle handler, the actions and the methods use. */
+interface WellKnownServiceThis {
+  settings: { serverDidWebHost: string; serverPdsEndpoint: string; serverVerificationKeyMultibase: string };
+  broker: { call: (action: string, params: Record<string, unknown>) => Promise<unknown> };
+  logger: { info: (message: string) => void };
+  _extractHost: (ctx: WellKnownContext) => string;
+  _normalizeHandle: (host: string) => string;
+  _resolveServerPdsEndpoint: () => string;
+  _assertServerHostValid: (host: string) => void;
+}
+
+const { MoleculerError } = moleculer.Errors;
+// config/config.js is still CommonJS.
+const require = createRequire(import.meta.url);
+const CONFIG = require('../../config/config.js') as { BASE_URL?: string };
 
 // Mirrors the regex in atproto-provisioning.js / atproto-verification.service.js.
 // Centralizing per-handle would require a shared util module — intentionally
@@ -44,7 +80,7 @@ const RESERVED_DEV_TLDS = new Set([
   'onion'
 ]);
 
-module.exports = {
+export const AtprotoWellKnownService = {
   name: 'atproto-well-known',
 
   dependencies: ['api', 'identitybindings'],
@@ -64,7 +100,7 @@ module.exports = {
     serverVerificationKeyMultibase: process.env.APODS_ATPROTO_SERVER_VERIFICATION_KEY_MULTIBASE || ''
   },
 
-  async started() {
+  async started(this: WellKnownServiceThis) {
     await this.broker.call('api.addRoute', {
       route: {
         name: 'atproto-well-known-handle',
@@ -104,7 +140,7 @@ module.exports = {
      * Returns 404 (NOT_FOUND) if the handle is unknown to this PDS, and
      * 400 if the Host header is malformed.
      */
-    async resolveHandle(ctx) {
+    async resolveHandle(this: WellKnownServiceThis, ctx: WellKnownContext) {
       const rawHost = this._extractHost(ctx);
       const handle = this._normalizeHandle(rawHost);
 
@@ -112,13 +148,13 @@ module.exports = {
       // This prevents accidentally serving fake `.test` mappings to remote
       // verifiers. In dev, allowed.
       const tld = handle.split('.').pop();
-      if (process.env.NODE_ENV === 'production' && RESERVED_DEV_TLDS.has(tld)) {
+      if (process.env.NODE_ENV === 'production' && RESERVED_DEV_TLDS.has(tld!)) {
         throw new MoleculerError('Handle uses reserved dev TLD', 404, 'ATPROTO_HANDLE_RESERVED_TLD');
       }
 
-      const projection = await ctx.call('internal-identity-projection.getByHandle', {
+      const projection = (await ctx.call('internal-identity-projection.getByHandle', {
         atprotoHandle: handle
-      });
+      })) as IdentityProjection | null | undefined;
 
       if (!projection || !projection.atprotoDid) {
         throw new MoleculerError('Handle not found', 404, 'NOT_FOUND', { handle });
@@ -142,7 +178,7 @@ module.exports = {
      * Server-level did:web document. Disabled (404) unless
      * APODS_ATPROTO_SERVER_DID_WEB_HOST is configured.
      */
-    async serverDidDocument(ctx) {
+    async serverDidDocument(this: WellKnownServiceThis, ctx: WellKnownContext) {
       const host = this.settings.serverDidWebHost.trim().toLowerCase();
       if (!host) {
         throw new MoleculerError('Server did:web is not configured', 404, 'NOT_FOUND');
@@ -153,7 +189,7 @@ module.exports = {
       const did = `did:web:${host}`;
       const pdsEndpoint = this._resolveServerPdsEndpoint();
 
-      const verificationMethod = [];
+      const verificationMethod: Record<string, string>[] = [];
       if (this.settings.serverVerificationKeyMultibase) {
         verificationMethod.push({
           id: `${did}#atproto`,
@@ -193,7 +229,7 @@ module.exports = {
      * Extract the Host header from a Moleculer-Web request, stripping
      * port, normalizing case, and rejecting unsafe characters.
      */
-    _extractHost(ctx) {
+    _extractHost(ctx: WellKnownContext) {
       const req = ctx.options?.parentCtx?.params?.req || ctx.params?.req || ctx.meta?.req;
       let host = ctx.meta?.host || ctx.meta?.headers?.host || (req && req.headers && req.headers.host) || '';
       host = String(host || '')
@@ -205,7 +241,7 @@ module.exports = {
       return host;
     },
 
-    _normalizeHandle(host) {
+    _normalizeHandle(host: string) {
       if (!host) {
         throw new MoleculerError('Missing Host header', 400, 'BAD_REQUEST');
       }
@@ -218,7 +254,7 @@ module.exports = {
       return host;
     },
 
-    _resolveServerPdsEndpoint() {
+    _resolveServerPdsEndpoint(this: WellKnownServiceThis) {
       const override = this.settings.serverPdsEndpoint.trim();
       if (override) {
         try {
@@ -229,7 +265,7 @@ module.exports = {
           return `${u.protocol}//${u.host}`;
         } catch (e) {
           throw new MoleculerError(
-            `Invalid APODS_ATPROTO_LOCAL_PDS_BASE_URL: ${e.message}`,
+            `Invalid APODS_ATPROTO_LOCAL_PDS_BASE_URL: ${(e as Error).message}`,
             500,
             'ATPROTO_PDS_URL_INVALID'
           );
@@ -238,12 +274,12 @@ module.exports = {
       try {
         const u = new URL(CONFIG.BASE_URL || 'http://localhost:3000');
         return `${u.protocol}//${u.host}`;
-      } catch (_) {
+      } catch {
         throw new MoleculerError('Cannot resolve PDS endpoint', 500, 'ATPROTO_PDS_URL_UNRESOLVED');
       }
     },
 
-    _assertServerHostValid(host) {
+    _assertServerHostValid(host: string) {
       if (host.length > HANDLE_MAX_LENGTH) {
         throw new MoleculerError('Server host too long', 500, 'ATPROTO_SERVER_HOST_TOO_LONG');
       }
@@ -256,7 +292,7 @@ module.exports = {
       }
       if (process.env.NODE_ENV === 'production') {
         const tld = host.split('.').pop();
-        if (RESERVED_DEV_TLDS.has(tld)) {
+        if (RESERVED_DEV_TLDS.has(tld!)) {
           throw new MoleculerError(
             `Server did:web host has reserved dev TLD ".${tld}" in production`,
             500,
@@ -267,3 +303,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default AtprotoWellKnownService;

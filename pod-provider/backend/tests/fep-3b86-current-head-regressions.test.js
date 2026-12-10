@@ -5,7 +5,7 @@ jest.mock('../config/config', () => ({
   FRONTEND_URL: 'https://app.example'
 }));
 
-const serviceDefinition = require('../services/core/fep-3b86-activity-intents');
+const { Fep3b86ActivityIntentsService: serviceDefinition } = require('../services/core/fep-3b86-activity-intents.mts');
 
 function createInstance() {
   return {

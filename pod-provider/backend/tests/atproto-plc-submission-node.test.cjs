@@ -7,7 +7,7 @@ const { resolvePlcDirectory, allowMockAtprotoIdentity } = require('../utils/atpr
 const { submitPlcGenesis } = require('../utils/atproto-plc-submission.mts');
 
 test('retry reuses the queued signed genesis without signing again; changed intents are refused', async () => {
-  const schema = require('../services/core/atproto-plc-submitter.service');
+  const { AtprotoPlcSubmitterService: schema } = require('../services/core/atproto-plc-submitter.service.mts');
   const account = 'https://provider.example.org/alice';
   const pending = { canonicalAccountId: account, did: 'did:plc:' + 'a'.repeat(24),
     signedOp: { type: 'plc_operation', prev: null, sig: 'persisted-signature',
@@ -37,7 +37,7 @@ test('retry reuses the queued signed genesis without signing again; changed inte
 });
 
 test('corrupt durable identity records are retained and cannot become a fresh signup', async () => {
-  const schema = require('../services/core/atproto-plc-submitter.service');
+  const { AtprotoPlcSubmitterService: schema } = require('../services/core/atproto-plc-submitter.service.mts');
   for (const raw of ['', '{broken', 'null', '[]', 'false', '"not an object"']) {
     let deleted = false;
     await assert.rejects(schema.methods._loadJson.call({ redis: {

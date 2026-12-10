@@ -1,5 +1,3 @@
-'use strict';
-
 /**
  * Moleculer service: username-moderation
  *
@@ -22,11 +20,79 @@
  *   - Borderline (review) decisions queued asynchronously for moderator review
  */
 
-const { MoleculerClientError } = require('moleculer').Errors;
-const { checkUsername, POLICY_VERSION } = require('../../utils/username-checker.mts');
-const { sanitizeUsername, sanitizeIp } = require('../../utils/sanitize.mts');
-const { generateSuggestions } = require('../../utils/username-suggestions.mts');
-const { hashForLog } = require('../../utils/log-privacy.mts');
+import moleculer from 'moleculer';
+import { checkUsername, POLICY_VERSION } from '../../utils/username-checker.mts';
+import type { UsernameCheckResult } from '../../utils/username-checker.mts';
+import { sanitizeUsername, sanitizeIp } from '../../utils/sanitize.mts';
+import { generateSuggestions } from '../../utils/username-suggestions.mts';
+import { hashForLog } from '../../utils/log-privacy.mts';
+
+/** A RFC 9457 Problem Details object. */
+interface ProblemDetails {
+  type: string;
+  title: string;
+  status: number;
+  detail?: string;
+  instance?: string;
+}
+/** The answer of rate-limiter.check and rate-limiter.checkMulti, or the fail-open stand-in for it. */
+interface RateLimitAnswer {
+  allowed: boolean;
+  resetAt: number;
+  failOpen?: boolean;
+}
+/** The parts of a Moleculer Context the actions and the IP helper use. */
+interface UsernameModerationContext {
+  id: string;
+  params: {
+    username?: string;
+    displayName?: string;
+    localeHint?: string;
+    flow?: string;
+    email?: string;
+    ipAddress?: string;
+  };
+  meta: {
+    $requestHeaders?: Record<string, string | undefined>;
+    $requestUrl?: string;
+    $responseHeaders?: Record<string, string>;
+    $statusCode?: number;
+    $responseType?: string;
+  };
+  call: (action: string, params: Record<string, unknown>) => Promise<unknown>;
+}
+/** An error the route's error formatter turns into Problem Details. */
+interface RouteError {
+  code?: number;
+  status?: number;
+  type?: string;
+  message?: string;
+}
+/** The parts of the HTTP response the route's error formatter writes. */
+interface RouteResponse {
+  setHeader: (name: string, value: string) => void;
+  writeHead: (status: number) => void;
+  end: (body: string) => void;
+}
+/** What the audit log records. */
+interface AuditLogEntry {
+  correlationId: string;
+  result: UsernameCheckResult;
+  flow?: string;
+  ip: string | null;
+  emailHash?: string;
+}
+/** The parts of the service the lifecycle handler, the actions and the methods use. */
+interface UsernameModerationServiceThis {
+  broker: { call: (action: string, params: Record<string, unknown>) => Promise<unknown> };
+  logger: {
+    info: (message: string, detail?: Record<string, unknown>) => void;
+    warn: (message: string, detail?: unknown) => void;
+  };
+  writeAuditLog: (entry: AuditLogEntry) => void;
+}
+
+const { MoleculerClientError } = moleculer.Errors;
 
 // Base URI for RFC 9457 type URIs — must match your domain in production
 const PROBLEM_BASE = 'https://activitypods.org/problems';
@@ -34,7 +100,7 @@ const PROBLEM_BASE = 'https://activitypods.org/problems';
 // ─── Reason obfuscation map ───────────────────────────────────────────────────
 // Maps internal reason codes to generic external codes.
 // Prevents information leakage about which specific term was matched (enumeration resistance).
-const REASON_MAP = {
+const REASON_MAP: Record<string, string> = {
   invalid_length: 'invalid_format',
   invalid_charset: 'invalid_format',
   invalid_format: 'invalid_format',
@@ -56,7 +122,7 @@ const REASON_MAP = {
   invalid_input: 'invalid_format'
 };
 
-function obfuscateReasons(reasons) {
+function obfuscateReasons(reasons: string[]) {
   return [...new Set(reasons.map(r => REASON_MAP[r] || 'not_available'))];
 }
 
@@ -73,8 +139,8 @@ function obfuscateReasons(reasons) {
  * @param {string} [instance] - The request path
  * @returns {object}
  */
-function problemDetails(status, type, title, detail, instance) {
-  const obj = {
+function problemDetails(status: number, type: string, title: string, detail?: string, instance?: string) {
+  const obj: ProblemDetails = {
     type: `${PROBLEM_BASE}/${type}`,
     title,
     status
@@ -86,24 +152,24 @@ function problemDetails(status, type, title, detail, instance) {
 
 // ─── IP extraction helper ─────────────────────────────────────────────────────
 
-function getClientIp(ctx) {
+function getClientIp(ctx: UsernameModerationContext) {
   const headers = ctx.meta?.$requestHeaders || {};
   // Trust X-Forwarded-For only if the deployment uses a trusted reverse proxy.
   // The first IP in XFF is the client; subsequent IPs are intermediate proxies.
   const xff = headers['x-forwarded-for'];
-  if (xff) return sanitizeIp(xff.split(',')[0].trim());
+  if (xff) return sanitizeIp(xff.split(',')[0]!.trim());
   return sanitizeIp(headers['x-real-ip'] || null);
 }
 
 // ─── Service definition ───────────────────────────────────────────────────────
 
-module.exports = {
+export const UsernameModerationService = {
   name: 'username-moderation',
 
   // Register route after the API gateway starts
   dependencies: ['api'],
 
-  async started() {
+  async started(this: UsernameModerationServiceThis) {
     await this.broker.call('api.addRoute', {
       route: {
         name: 'username-moderation',
@@ -116,7 +182,7 @@ module.exports = {
         },
 
         // RFC 9457 error formatter for this route
-        onError(req, res, err) {
+        onError(req: { url?: string }, res: RouteResponse, err: RouteError) {
           const status = err.code || err.status || 500;
           const body = problemDetails(
             status,
@@ -162,7 +228,7 @@ module.exports = {
         localeHint: { type: 'string', optional: true },
         flow: { type: 'string', optional: true, default: 'check' }
       },
-      async handler(ctx) {
+      async handler(this: UsernameModerationServiceThis, ctx: UsernameModerationContext) {
         const correlationId = ctx.id;
         const requestPath = ctx.meta?.$requestUrl || '/v1/usernames/check';
 
@@ -189,15 +255,15 @@ module.exports = {
         // ── Rate limit: IP-based check bucket ───────────────────────────────
         const ip = getClientIp(ctx);
         if (ip) {
-          const rl = await ctx
+          const rl = (await ctx
             .call('rate-limiter.check', {
               bucket: 'check_ip',
               identifier: hashForLog(ip)
             })
-            .catch(err => {
+            .catch((err: Error) => {
               this.logger.warn('[username-moderation] rate-limit check failed, failing open:', err.message);
               return { allowed: true, failOpen: true };
-            });
+            })) as RateLimitAnswer;
 
           if (!rl.allowed) {
             const retryAfterSec = Math.ceil((rl.resetAt - Date.now()) / 1000);
@@ -229,7 +295,7 @@ module.exports = {
               correlationId,
               ipHash: ip ? hashForLog(ip) : undefined
             })
-            .catch(err => {
+            .catch((err: Error) => {
               this.logger.warn('[username-moderation] failed to queue review:', err.message);
             });
         }
@@ -285,7 +351,7 @@ module.exports = {
       params: {
         username: { type: 'string', optional: true }
       },
-      async handler(ctx) {
+      async handler(this: UsernameModerationServiceThis, ctx: UsernameModerationContext) {
         const correlationId = ctx.id;
         const requestPath = ctx.meta?.$requestUrl || '/v1/usernames/available';
 
@@ -313,18 +379,18 @@ module.exports = {
         // ── Rate limit: shared check_ip bucket ───────────────────────────────
         const ip = getClientIp(ctx);
         if (ip) {
-          const rl = await ctx
+          const rl = (await ctx
             .call('rate-limiter.check', {
               bucket: 'check_ip',
               identifier: hashForLog(ip)
             })
-            .catch(err => {
+            .catch((err: Error) => {
               this.logger.warn(
                 '[username-moderation] availability rate-limit check failed, failing open:',
                 err.message
               );
               return { allowed: true, failOpen: true };
-            });
+            })) as RateLimitAnswer;
 
           if (!rl.allowed) {
             const retryAfterSec = Math.ceil((rl.resetAt - Date.now()) / 1000);
@@ -379,10 +445,10 @@ module.exports = {
         // ── Allow: check database availability ───────────────────────────────
         let taken = false;
         try {
-          taken = await ctx.call('auth.account.usernameExists', { username: raw });
+          taken = (await ctx.call('auth.account.usernameExists', { username: raw })) as boolean;
         } catch (err) {
           // Fail open: database check unavailable — backend will enforce at signup
-          this.logger.warn('[username-moderation] usernameExists check failed, failing open:', err.message);
+          this.logger.warn('[username-moderation] usernameExists check failed, failing open:', (err as Error).message);
         }
 
         const suggestions = taken ? generateSuggestions(raw) : [];
@@ -414,7 +480,7 @@ module.exports = {
         email: { type: 'string', optional: true },
         ipAddress: { type: 'string', optional: true }
       },
-      async handler(ctx) {
+      async handler(this: UsernameModerationServiceThis, ctx: UsernameModerationContext) {
         const correlationId = ctx.id;
         const { flow, email } = ctx.params;
 
@@ -426,16 +492,16 @@ module.exports = {
 
         // ── Rate limiting (signup-specific, tighter limits) ──────────────────
         const ip = ctx.params.ipAddress ? sanitizeIp(ctx.params.ipAddress) : getClientIp(ctx);
-        const rlItems = [];
+        const rlItems: { bucket: string; identifier: string }[] = [];
 
         if (ip) rlItems.push({ bucket: 'signup_ip', identifier: hashForLog(ip) });
         if (email) rlItems.push({ bucket: 'signup_email', identifier: hashForLog(email.toLowerCase().trim()) });
 
         if (rlItems.length > 0) {
-          const rl = await ctx.call('rate-limiter.checkMulti', { items: rlItems }).catch(err => {
+          const rl = (await ctx.call('rate-limiter.checkMulti', { items: rlItems }).catch((err: Error) => {
             this.logger.warn('[username-moderation] signup rate-limit check failed, failing open:', err.message);
             return { allowed: true, failOpen: true };
-          });
+          })) as RateLimitAnswer;
 
           if (!rl.allowed) {
             const retryAfterMs = rl.resetAt - Date.now();
@@ -501,7 +567,7 @@ module.exports = {
               ipHash: ip ? hashForLog(ip) : undefined,
               emailHash: email ? hashForLog(email.toLowerCase().trim()) : undefined
             })
-            .catch(err => {
+            .catch((err: Error) => {
               this.logger.warn('[username-moderation] failed to queue review job:', err.message);
             });
         }
@@ -516,7 +582,7 @@ module.exports = {
         username: { type: 'string', min: 1, max: 200 },
         flow: { type: 'string', optional: true, default: 'check' }
       },
-      handler(ctx) {
+      handler(ctx: UsernameModerationContext) {
         const raw = sanitizeUsername(ctx.params.username);
         if (!raw) {
           return {
@@ -544,7 +610,7 @@ module.exports = {
      * Write a structured, privacy-minimized audit log entry.
      * Never logs raw usernames, emails, or IPs — only keyed HMAC tokens.
      */
-    writeAuditLog({ correlationId, result, flow, ip, emailHash }) {
+    writeAuditLog(this: UsernameModerationServiceThis, { correlationId, result, flow, ip, emailHash }: AuditLogEntry) {
       this.logger.info('[username-moderation] audit', {
         correlationId,
         decision: result.decision,
@@ -563,3 +629,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default UsernameModerationService;

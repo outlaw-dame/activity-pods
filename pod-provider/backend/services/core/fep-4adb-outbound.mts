@@ -9,7 +9,36 @@
  * 3. Outbound activities maintain FEP-4adb compatibility
  */
 
-module.exports = {
+/** An ActivityPub activity, as the actions read and change it. */
+type Activity = Record<string, unknown>;
+/** An ActivityPub actor, as activitypub.actor.get answers. */
+interface ActorData {
+  alsoKnownAs?: unknown;
+  aliases?: unknown;
+}
+/** A recipient field (to, cc or bcc) of an activity. */
+type Recipients = unknown;
+/** The parts of a Moleculer Context the actions and the methods use. */
+interface Fep4adbOutboundContext {
+  params: {
+    activity?: Activity;
+    actorId?: string;
+    recipients?: string[];
+    aliases?: unknown;
+    identifiers?: unknown;
+  };
+  call: (action: string, params: Record<string, unknown>) => Promise<unknown>;
+}
+/** The parts of the service the actions and the methods use. */
+interface Fep4adbOutboundServiceThis {
+  settings: { includeAliasesInActivities: boolean; supportAlternativeSignatures: boolean };
+  logger: { warn: (message: string) => void };
+  extractDomain: (uri: string | null | undefined) => string | null;
+  enrichActorReference: (actorRef: unknown, actorData: ActorData) => unknown;
+  processRecipients: (ctx: Fep4adbOutboundContext, recipients: Recipients) => Promise<unknown>;
+}
+
+export const Fep4adbOutboundService = {
   name: 'fep-4adb-outbound',
   dependencies: ['fep-4adb-dereferencer', 'fep-4adb-processor', 'activitypub.actor'],
 
@@ -29,24 +58,24 @@ module.exports = {
      * @param {string} actorId - The ID of the actor sending the activity
      * @returns {object} The prepared activity with FEP-4adb enhancements
      */
-    async prepareOutboundActivity(ctx) {
+    async prepareOutboundActivity(this: Fep4adbOutboundServiceThis, ctx: Fep4adbOutboundContext) {
       const { activity, actorId } = ctx.params;
 
       if (!activity || !actorId) {
         throw new Error('activity and actorId are required');
       }
 
-      const prepared = JSON.parse(JSON.stringify(activity)); // Deep copy
+      const prepared: Activity = JSON.parse(JSON.stringify(activity)); // Deep copy
 
       // SemApps (1.1.4 through 1.3.6) activitypub.actor.get validates actorUri (not id).
       // Keep webId explicit so the local actor lookup remains requester-scoped;
       // Moleculer inherits ctx.meta.dataset from the originating outbox.post,
       // preserving Pod-provider local-vs-remote dataset authority.
-      let actor;
+      let actor: ActorData;
       try {
-        actor = await ctx.call('activitypub.actor.get', { actorUri: actorId, webId: actorId });
+        actor = (await ctx.call('activitypub.actor.get', { actorUri: actorId, webId: actorId })) as ActorData;
       } catch (err) {
-        this.logger.warn(`Could not fetch actor ${actorId}: ${err.message}`);
+        this.logger.warn(`Could not fetch actor ${actorId}: ${(err as Error).message}`);
         return prepared;
       }
 
@@ -83,13 +112,13 @@ module.exports = {
      * @param {string} actorId - The actor creating the activity
      * @returns {object} The created activity
      */
-    async createActivity(ctx) {
+    async createActivity(ctx: Fep4adbOutboundContext) {
       const { activity, actorId } = ctx.params;
 
-      const prepared = await ctx.call('fep-4adb-outbound.prepareOutboundActivity', {
+      const prepared = (await ctx.call('fep-4adb-outbound.prepareOutboundActivity', {
         activity,
         actorId
-      });
+      })) as Activity;
 
       prepared.actor = actorId;
       prepared.published = prepared.published || new Date().toISOString();
@@ -104,18 +133,18 @@ module.exports = {
      * @param {string[]} recipients - List of recipients (can be alternative identifiers)
      * @returns {object} The send result
      */
-    async sendActivityToRecipients(ctx) {
+    async sendActivityToRecipients(this: Fep4adbOutboundServiceThis, ctx: Fep4adbOutboundContext) {
       const { activity, recipients } = ctx.params;
 
       if (!activity || !recipients || recipients.length === 0) {
         return { sent: [], failed: [] };
       }
 
-      const sent = [];
-      const failed = [];
+      const sent: { original: string; resolved: unknown; sent: boolean }[] = [];
+      const failed: { recipient: string; error: string }[] = [];
 
       // Get domain context from activity for identifier resolution
-      const actorDomain = this.extractDomain(activity.actor);
+      const actorDomain = this.extractDomain(activity.actor as string | undefined);
 
       for (const recipient of recipients) {
         try {
@@ -142,7 +171,7 @@ module.exports = {
         } catch (err) {
           failed.push({
             recipient,
-            error: err.message
+            error: (err as Error).message
           });
         }
       }
@@ -157,7 +186,7 @@ module.exports = {
      * @param {string[]} aliases - New list of aliases
      * @returns {object} Update result
      */
-    async updateActorAliases(ctx) {
+    async updateActorAliases(this: Fep4adbOutboundServiceThis, ctx: Fep4adbOutboundContext) {
       const { actorId, aliases } = ctx.params;
 
       if (!actorId || !aliases || !Array.isArray(aliases)) {
@@ -165,7 +194,7 @@ module.exports = {
       }
 
       // Validate each alias is a proper URI
-      const validAliases = [];
+      const validAliases: string[] = [];
       for (const alias of aliases) {
         if (
           typeof alias === 'string' &&
@@ -179,7 +208,7 @@ module.exports = {
       }
 
       try {
-        const existingAliases = await ctx.call('fep-4adb-dereferencer.listAliases', { actorId });
+        const existingAliases = (await ctx.call('fep-4adb-dereferencer.listAliases', { actorId })) as string[];
 
         // Add newly requested aliases
         for (const alias of validAliases) {
@@ -189,7 +218,7 @@ module.exports = {
               alias
             });
           } catch (err) {
-            this.logger.warn(`Could not register alias ${alias}: ${err.message}`);
+            this.logger.warn(`Could not register alias ${alias}: ${(err as Error).message}`);
           }
         }
 
@@ -202,7 +231,7 @@ module.exports = {
                 alias
               });
             } catch (err) {
-              this.logger.warn(`Could not unregister alias ${alias}: ${err.message}`);
+              this.logger.warn(`Could not unregister alias ${alias}: ${(err as Error).message}`);
             }
           }
         }
@@ -215,7 +244,7 @@ module.exports = {
       } catch (err) {
         return {
           success: false,
-          error: err.message
+          error: (err as Error).message
         };
       }
     },
@@ -230,7 +259,7 @@ module.exports = {
      * @param {string[]} identifiers - Identifiers being claimed
      * @returns {object} The created Announce activity
      */
-    async announceAlternativeIdentities(ctx) {
+    async announceAlternativeIdentities(ctx: Fep4adbOutboundContext) {
       const { actorId, identifiers } = ctx.params;
 
       if (!actorId || !identifiers) {
@@ -266,14 +295,14 @@ module.exports = {
      *
      * @private
      */
-    extractDomain(uri) {
+    extractDomain(uri: string | null | undefined) {
       if (!uri || !uri.startsWith('http')) {
         return null;
       }
 
       try {
         return new URL(uri).hostname;
-      } catch (err) {
+      } catch {
         return null;
       }
     },
@@ -283,7 +312,7 @@ module.exports = {
      *
      * @private
      */
-    enrichActorReference(actorRef, actorData) {
+    enrichActorReference(actorRef: unknown, actorData: ActorData) {
       // If actor ref is just a string ID, keep it as-is
       if (typeof actorRef === 'string') {
         return actorRef;
@@ -291,7 +320,7 @@ module.exports = {
 
       // If it's an object, add alias information
       if (typeof actorRef === 'object') {
-        const enriched = JSON.parse(JSON.stringify(actorRef));
+        const enriched: Record<string, unknown> = JSON.parse(JSON.stringify(actorRef));
 
         if (actorData.alsoKnownAs) {
           enriched.alsoKnownAs = actorData.alsoKnownAs;
@@ -308,7 +337,11 @@ module.exports = {
      *
      * @private
      */
-    async processRecipients(ctx, recipients) {
+    async processRecipients(
+      this: Fep4adbOutboundServiceThis,
+      ctx: Fep4adbOutboundContext,
+      recipients: Recipients
+    ): Promise<unknown> {
       // Handle single recipient as string
       if (typeof recipients === 'string') {
         if (recipients.startsWith('acct:') || recipients.startsWith('did:') || recipients.startsWith('mailto:')) {
@@ -317,7 +350,7 @@ module.exports = {
               identifier: recipients,
               contextDomain: null
             });
-          } catch (err) {
+          } catch {
             return recipients;
           }
         }
@@ -333,3 +366,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default Fep4adbOutboundService;

@@ -1,11 +1,12 @@
-const {
+import { createRequire } from 'node:module';
+import {
   OntologiesService,
   as,
   sec,
   dc,
   did,
   pair,
-  void: voidOntology,
+  void as voidOntology,
   interop,
   notify,
   oidc,
@@ -13,11 +14,14 @@ const {
   apods,
   pim,
   vcard
-} = require('@semapps/ontologies');
-const CONFIG = require('../../config/config');
-const { mediaTerms } = require('../../utils/media-jsonld-terms.mts');
+} from '@semapps/ontologies';
+import { mediaTerms } from '../../utils/media-jsonld-terms.mts';
 
-module.exports = {
+// config/config.js is still CommonJS.
+const require = createRequire(import.meta.url);
+const CONFIG = require('../../config/config.js') as { AUTH_ACCOUNTS_DATASET: string };
+
+export const ProviderOntologiesService = {
   // Don't specify name/dependencies - the mixin provides them
   mixins: [OntologiesService],
   settings: {
@@ -31,3 +35,6 @@ module.exports = {
     settingsDataset: CONFIG.AUTH_ACCOUNTS_DATASET
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default ProviderOntologiesService;

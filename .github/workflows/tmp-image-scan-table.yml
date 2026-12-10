@@ -1,0 +1,61 @@
+name: Temporary image scan table
+
+# Diagnostic only, removed before merge: builds both pod images from this branch
+# and lists the high and critical findings the hosted-staging scan gate counts.
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/tmp-image-scan-table.yml'
+      - 'pod-provider/docker/**'
+      - 'pod-provider/backend/package.json'
+      - 'pod-provider/backend/yarn.lock'
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        component: [backend, frontend]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: pod-provider
+          file: pod-provider/docker/${{ matrix.component }}.dockerfile
+          platforms: linux/amd64
+          load: true
+          push: false
+          provenance: false
+          tags: local/${{ matrix.component }}:scan
+      - name: Smoke the image
+        run: |
+          set -euo pipefail
+          if [ "${{ matrix.component }}" = backend ]; then
+            docker run --rm --entrypoint sh local/backend:scan -c 'command -v pm2-runtime && node -e "require(\"/app/backend/node_modules/sharp\"); console.log(\"sharp ok\")" && test -f /app/backend/ecosystem.config.js && test -d /app/backend/node_modules/@semapps'
+          else
+            docker run --rm --entrypoint sh local/frontend:scan -c 'command -v serve && command -v bash && test -f /app/frontend/build/index.html && test -x /app/frontend/docker-entrypoint.sh'
+          fi
+      - uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439 # v7.4.2
+        with:
+          image: local/${{ matrix.component }}:scan
+          output-format: json
+          output-file: ${{ runner.temp }}/scan.json
+          severity-cutoff: high
+          only-fixed: false
+          fail-build: false
+          cache-db: false
+      - name: Print high and critical findings
+        env:
+          REPORT: ${{ runner.temp }}/scan.json
+        run: |
+          jq -r '.matches[] | select(.vulnerability.severity=="High" or .vulnerability.severity=="Critical")
+            | [.vulnerability.severity, .vulnerability.id, .artifact.type, .artifact.name, .artifact.version,
+               ((.vulnerability.fix.versions // []) | join("|")), ((.artifact.locations // []) | map(.path) | join(";"))] | @tsv' "$REPORT" | sort -u

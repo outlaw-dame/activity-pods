@@ -1,15 +1,16 @@
-FROM node:22-alpine
+# Two stages: the compilers and Python that native modules need at install
+# time stay in the build stage, so the image that runs carries only Node, the
+# installed packages and the backend (fewer packages, fewer vulnerabilities to
+# scan). Both stages use the same base, so native modules built in the first
+# run in the second.
+FROM node:22-alpine AS build
 
 RUN node -v
 RUN npm -v
 
 WORKDIR /app/backend
 
-RUN apk add --update --no-cache autoconf bash libtool automake python3 py3-pip alpine-sdk openssh-keygen yarn nano
-
-RUN yarn global add pm2
-
-ADD docker/ecosystem.config.js /app/backend
+RUN apk add --update --no-cache autoconf bash libtool automake python3 py3-pip alpine-sdk openssh-keygen yarn
 
 # Install packages first so that Docker doesn't run `yarn install` if the packages haven't changed.
 # The APDM/ADSP SemApps compatibility patchers and the oidc-provider Solid-OIDC patcher (every script in the
@@ -38,7 +39,18 @@ ADD backend/scripts/patch-semapps-activitypub-inbound-combined-write.js /app/bac
 ADD backend/scripts/patch-oidc-provider-solid-token.js /app/backend/scripts/patch-oidc-provider-solid-token.js
 RUN yarn install && yarn cache clean
 
+FROM node:22-alpine
+
+# Take the base image's security fixes published since it was built.
+RUN apk upgrade --no-cache
+
+WORKDIR /app/backend
+
+RUN npm install --global pm2 && npm cache clean --force
+
+COPY --from=build /app/backend/node_modules /app/backend/node_modules
 ADD backend /app/backend
+ADD docker/ecosystem.config.js /app/backend
 
 EXPOSE 3000
 

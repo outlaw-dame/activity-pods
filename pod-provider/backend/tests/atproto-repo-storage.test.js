@@ -750,6 +750,68 @@ describe('files, migrations and open handles', () => {
     expect(await writer.deleteRepo({ did })).toMatchObject({ deleted: false });
     store.close();
   });
+
+  test('a deletion interrupted half-way (pod.json already removed) can be retried', async () => {
+    const { store, writer, did } = await setup();
+    await writer.applyWrites({ did, writes: [{ action: 'create', collection: POST, value: post('bye') }] });
+    const head = await writer.getHead({ did });
+    const dir = repoDirFor(store.dir, did);
+    store.close();
+    // The first attempt remembered the deletion, then stopped after removing pod.json but not repo.sqlite.
+    const first = new SqliteRepoStore({ dir: store.dir });
+    await new RepoWriter({ store: first, signer: {} }).deleteRepo({ did }).catch(() => undefined);
+    first.close();
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'repo.sqlite'), 'left over');
+    const again = new SqliteRepoStore({ dir: store.dir });
+    expect(await new RepoWriter({ store: again, signer: {} }).deleteRepo({ did })).toMatchObject({ deleted: true });
+    expect(fs.existsSync(dir)).toBe(false);
+    expect(again.deletedRepos()).toEqual([expect.objectContaining({ did, lastRev: head.rev })]);
+    again.close();
+
+    // The same with a real file whose pod.json is gone.
+    const other = await setup({ did: plcDid('half-deleted') });
+    const otherDir = repoDirFor(other.store.dir, other.did);
+    other.store.close();
+    fs.rmSync(path.join(otherDir, 'pod.json'));
+    const reopened = new SqliteRepoStore({ dir: other.store.dir });
+    await expect(new RepoWriter({ store: reopened, signer: {} }).deleteRepo({ did: other.did })).resolves.toMatchObject({
+      deleted: true
+    });
+    expect(fs.existsSync(otherDir)).toBe(false);
+    reopened.close();
+  });
+
+  test('no file is opened while a repository directory is being removed', async () => {
+    const { store, writer, did } = await setup();
+    const realRm = fs.promises.rm;
+    let unblock;
+    const gate = new Promise(resolve => {
+      unblock = resolve;
+    });
+    let removing;
+    const started = new Promise(resolve => {
+      removing = resolve;
+    });
+    const spy = jest.spyOn(fs.promises, 'rm').mockImplementation(async (...args) => {
+      removing();
+      await gate;
+      return realRm(...args);
+    });
+    try {
+      const deletion = writer.deleteRepo({ did });
+      await started;
+      // A read during the removal must not open (and keep) a handle on the file being removed.
+      await expect(writer.getHead({ did })).rejects.toMatchObject({ code: 503 });
+      unblock();
+      await expect(deletion).resolves.toMatchObject({ deleted: true });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(store.openCount()).toBe(0);
+    await expectType(writer.getHead({ did }), 'RepoNotFound');
+    store.close();
+  });
 });
 
 describe('getRepo', () => {

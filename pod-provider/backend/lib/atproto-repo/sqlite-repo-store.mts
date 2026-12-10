@@ -179,6 +179,8 @@ export class SqliteRepoStore implements RepoStore {
   private readonly migrations: readonly RepoMigration[];
   private readonly now: () => number;
   private readonly open = new Map<string, CacheEntry>();
+  /** DIDs whose directory is being removed: no handle is opened for them meanwhile. */
+  private readonly deleting = new Set<string>();
   private readonly shardDb: Database;
   private idleTimer: NodeJS.Timeout | null = null;
   private closed = false;
@@ -231,6 +233,7 @@ export class SqliteRepoStore implements RepoStore {
   create(did: string, canonicalAccountId: string): PodFileInfo {
     this.assertOpen();
     const dir = repoDirFor(this.dir, did);
+    if (this.deleting.has(did)) throw repoError('Repository is being deleted', 503, 'RepoBusy', { retryable: true });
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     const infoFile = path.join(dir, 'pod.json');
     if (fs.existsSync(infoFile)) {
@@ -284,31 +287,53 @@ export class SqliteRepoStore implements RepoStore {
     const dir = repoDirFor(this.dir, did);
     const entry = this.open.get(did);
     if (entry && entry.inUse > 0) throw repoError('Repository is in use', 503, 'RepoBusy', { retryable: true });
-    let lastRev: string | null = null;
-    let lastCid: string | null = null;
-    let canonicalAccountId: string | null = null;
-    if (fs.existsSync(path.join(dir, 'repo.sqlite'))) {
-      const handle = this.acquire(did, false).handle;
-      const head = handle.storage.head();
-      lastRev = head?.rev ?? null;
-      lastCid = head?.cid ?? null;
-      canonicalAccountId = handle.info.canonicalAccountId;
+    if (this.deleting.has(did)) throw repoError('Repository is being deleted', 503, 'RepoBusy', { retryable: true });
+    // No handle may be opened while the directory is removed: an open during the removal would recreate an empty
+    // file in it (and leave a directory the next attempt cannot read).
+    this.deleting.add(did);
+    try {
+      let lastRev: string | null = null;
+      let lastCid: string | null = null;
+      let canonicalAccountId: string | null = null;
+      this.closeHandle(did);
+      if (fs.existsSync(path.join(dir, 'repo.sqlite'))) {
+        // A directory left half-removed by an interrupted deletion (pod.json gone, or the file unreadable) must not
+        // stop the deletion from being retried: what can be read is remembered, the rest is removed regardless.
+        try {
+          const handle = this.openHandle(did, dir, path.join(dir, 'repo.sqlite'));
+          try {
+            const head = handle.storage.head();
+            lastRev = head?.rev ?? null;
+            lastCid = head?.cid ?? null;
+            canonicalAccountId = handle.info.canonicalAccountId;
+          } finally {
+            handle.db.close();
+          }
+        } catch {
+          // unreadable: deleted without its last revision
+        }
+      }
+      const existed = fs.existsSync(dir);
+      if (existed) {
+        // Remembered first, so the `#account deleted` event (sequenced by the Phase 3 drainer) is never lost. A retry
+        // that could not read the file keeps what an earlier attempt remembered.
+        this.shardDb
+          .prepare(
+            `INSERT INTO deleted_repo (did, canonical_account_id, last_rev, last_commit_cid, deleted_at) VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT (did) DO UPDATE SET
+               canonical_account_id = COALESCE(excluded.canonical_account_id, deleted_repo.canonical_account_id),
+               last_rev = COALESCE(excluded.last_rev, deleted_repo.last_rev),
+               last_commit_cid = COALESCE(excluded.last_commit_cid, deleted_repo.last_commit_cid),
+               deleted_at = excluded.deleted_at`
+          )
+          .run(did, canonicalAccountId, lastRev, lastCid, new Date(this.now()).toISOString());
+        await fs.promises.rm(dir, { recursive: true, force: true });
+      }
+      this.shardDb.prepare('DELETE FROM repo WHERE did = ?').run(did);
+      return { deleted: existed, lastRev };
+    } finally {
+      this.deleting.delete(did);
     }
-    this.closeHandle(did);
-    const existed = fs.existsSync(dir);
-    if (existed) {
-      // Remembered first, so the `#account deleted` event (sequenced by the Phase 3 drainer) is never lost.
-      this.shardDb
-        .prepare(
-          `INSERT INTO deleted_repo (did, canonical_account_id, last_rev, last_commit_cid, deleted_at) VALUES (?, ?, ?, ?, ?)
-           ON CONFLICT (did) DO UPDATE SET last_rev = excluded.last_rev, last_commit_cid = excluded.last_commit_cid,
-             deleted_at = excluded.deleted_at`
-        )
-        .run(did, canonicalAccountId, lastRev, lastCid, new Date(this.now()).toISOString());
-      await fs.promises.rm(dir, { recursive: true, force: true });
-    }
-    this.shardDb.prepare('DELETE FROM repo WHERE did = ?').run(did);
-    return { deleted: existed, lastRev };
   }
 
   /** Repositories deleted whose `#account deleted` event has not been sequenced (drained in Phase 3). */
@@ -371,9 +396,18 @@ export class SqliteRepoStore implements RepoStore {
       cached.lastUsed = this.now();
       return cached;
     }
+    if (this.deleting.has(did)) throw repoError('Repository is being deleted', 503, 'RepoBusy', { retryable: true });
     const dir = repoDirFor(this.dir, did);
     const file = path.join(dir, 'repo.sqlite');
     if (!allowCreate && !fs.existsSync(file)) throw repoError('Repository not found', 404, 'RepoNotFound');
+    const entry: CacheEntry = { handle: this.openHandle(did, dir, file), lastUsed: this.now(), inUse: 0 };
+    this.open.set(did, entry);
+    this.evictOverflow(did);
+    return entry;
+  }
+
+  /** Open (and migrate) a Pod file; not cached. */
+  private openHandle(did: string, dir: string, file: string): RepoHandle {
     const info = this.readInfo(dir);
     if (info.did !== did) throw repoError('Repository metadata names another DID', 500, 'RepoStorageError');
     const db = new BetterSqlite3(file, { timeout: this.busyTimeoutMs });
@@ -384,14 +418,7 @@ export class SqliteRepoStore implements RepoStore {
       db.close();
       throw error;
     }
-    const entry: CacheEntry = {
-      handle: { did, dir, file, db, storage: new SqliteRepoStorage(db, did), info },
-      lastUsed: this.now(),
-      inUse: 0
-    };
-    this.open.set(did, entry);
-    this.evictOverflow(did);
-    return entry;
+    return { did, dir, file, db, storage: new SqliteRepoStorage(db, did), info };
   }
 
   /** Close least recently used handles that are not in use until at most maxOpen are open. */

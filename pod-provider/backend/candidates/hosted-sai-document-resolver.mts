@@ -53,7 +53,7 @@ function uri(v: unknown, fragment = false): string {
 // within their own object, including escaped spellings of the same key.
 function rejectDuplicateMembers(text: string): void {
   const stack: (Set<string> | null)[] = [];
-  const tokens = /"(?:[^"\\]|\\.)*"|[{}\[\]]/gu;
+  const tokens = /"(?:[^"\\]|\\.)*"|[{}[\]]/gu;
   for (const match of text.matchAll(tokens)) {
     const token = match[0];
     if (token === '{') stack.push(new Set());

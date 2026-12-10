@@ -276,6 +276,8 @@ export const AtprotoPlcIdentityService = {
     getStatus: {
       async handler(this: IdentityServiceThis, ctx: IdentityContext) {
         const webId = this.requireWebId(ctx);
+        // Each read fetches the audit log from the PLC directory, which rate-limits this provider as a whole.
+        await enforceUserRateLimit(ctx, 'atproto_identity_status', webId, this.logger);
         let binding: Binding & { atprotoDid: string };
         try {
           binding = await this.getHostedBinding(ctx, webId);

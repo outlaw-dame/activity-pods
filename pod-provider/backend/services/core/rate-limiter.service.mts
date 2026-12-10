@@ -22,6 +22,7 @@
  *   fediverse_move        5 / user / hour   (move this account to another one)
  *   mastodon_import     120 / user / hour   (one CSV chunk of up to 100 rows per request)
  *   atproto_recovery_key  5 / user / hour   (add or replace the did:plc recovery key)
+ *   atproto_identity_status 120 / user / hour (read the did:plc state from the PLC directory)
  *
  * Retry: exponential backoff with full jitter, max 2 retries, max delay 200ms.
  * Circuit breaker: opens after 5 consecutive Redis failures; probes after 30s.
@@ -73,7 +74,9 @@ const BUCKETS: Record<string, { windowSec: number; max: number }> = {
   fediverse_move: { windowSec: 3_600, max: 5 }, // 5 move attempts / user / hour
   mastodon_import: { windowSec: 3_600, max: 120 }, // 120 CSV chunks / user / hour
   // Each one signs and submits a did:plc operation, public and permanent in the directory's log.
-  atproto_recovery_key: { windowSec: 3_600, max: 5 } // 5 recovery key changes / user / hour
+  atproto_recovery_key: { windowSec: 3_600, max: 5 }, // 5 recovery key changes / user / hour
+  // Each one reads the DID's audit log from the PLC directory, which rate-limits this provider as a whole.
+  atproto_identity_status: { windowSec: 3_600, max: 120 } // 120 identity status reads / user / hour
 };
 
 // Backoff configuration for Redis pipeline retries

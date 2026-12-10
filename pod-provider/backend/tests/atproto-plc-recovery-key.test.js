@@ -138,6 +138,7 @@ function makeProvider({ handle = HANDLE } = {}) {
   };
   const mails = [];
   const calls = [];
+  const limited = new Set();
   const logger = { info() {}, warn() {}, error() {}, debug() {} };
   const { signingSchema, Submitter, Identity } = modules;
 
@@ -189,7 +190,7 @@ function makeProvider({ handle = HANDLE } = {}) {
         return { keyRef, publicKeyMultibase: key.didKey.slice('did:key:'.length) };
       }
       case 'rate-limiter.check':
-        return { allowed: true };
+        return { allowed: !limited.has(params.bucket) };
       case 'auth.account.findByWebId':
         return { username: 'alice' };
       case 'auth.account.verify':
@@ -253,6 +254,7 @@ function makeProvider({ handle = HANDLE } = {}) {
     binding,
     mails,
     calls,
+    limited,
     events,
     submitter,
     identity,
@@ -367,6 +369,14 @@ describe('adding the user recovery key', () => {
     const { notices } = await provider.asUser('listNotices');
     expect(notices[0]).toMatchObject({ kind: 'add-recovery-key', status: 'confirmed', undoUntil: null });
     expect(notices[0].message).not.toMatch(/undo it/);
+  });
+
+  test('the status page is rate limited: each read fetches the audit log from the PLC directory', async () => {
+    const provider = makeProvider();
+    await provider.createIdentity();
+    expect(await provider.asUser('getStatus')).toMatchObject({ available: true });
+    provider.limited.add('atproto_identity_status');
+    await expect(provider.asUser('getStatus')).rejects.toMatchObject({ code: 429, type: 'RATE_LIMITED' });
   });
 
   test('the recovery key alone can move the identity, without the provider', async () => {

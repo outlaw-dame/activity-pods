@@ -1,0 +1,63 @@
+name: Pod runtime base qualification (read-only)
+on:
+  pull_request:
+    branches: [fix/hosted-delivery-combined-remediation]
+    paths: ['.github/workflows/pod-runtime-base-qualification.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  base:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - family: alpine
+            tag: node:22-alpine
+          - family: debian
+            tag: node:22-bookworm-slim
+    steps:
+      - name: Resolve, pull and exercise official Linux AMD64 runtime
+        env:
+          TAG: ${{ matrix.tag }}
+          FAMILY: ${{ matrix.family }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" == node:22-alpine || "$TAG" == node:22-bookworm-slim ]]
+          # Pull the official tag first, then bind the observed repository
+          # digest. Avoid the early-exit awk pipeline under pipefail.
+          for attempt in 1 2 3; do
+            if docker pull --platform linux/amd64 "docker.io/library/$TAG"; then break; fi
+            if [[ "$attempt" == 3 ]]; then exit 1; fi
+            sleep "$((2 ** attempt))"
+          done
+          digest="$(docker image inspect --format '{{json .RepoDigests}}' "$TAG" | jq -er '[.[] | select(test("^(docker.io/library/|library/)?node@sha256:[0-9a-f]{64}$")) | split("@")[1]] | unique | if length==1 then .[0] else error("ambiguous official digest") end')"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          image="docker.io/library/node@$digest"
+          tag_id="$(docker image inspect --format '{{.Id}}' "$TAG")"
+          docker pull --platform linux/amd64 "$image"
+          [[ "$(docker image inspect --format '{{.Id}}' "$image")" == "$tag_id" ]]
+          docker tag "$image" "paper-runtime-base:proof"
+          docker run --rm --network none --entrypoint node "$image" -e 'const [major,minor]=process.versions.node.split(".").map(Number); if(major!==22||minor<18)process.exit(1); console.log(process.versions.node)'
+          docker run --rm --network none --entrypoint sh "$image" -ec 'command -v sed; command -v sh; id node; test -f /etc/os-release; cat /etc/os-release'
+          mkdir -p "$RUNNER_TEMP/runtime-base"
+          jq -n --arg tag "$TAG" --arg digest "$digest" --arg image "$image" --arg family "$FAMILY" '{tag:$tag,digest:$digest,image:$image,family:$family,platform:"linux/amd64"}' > "$RUNNER_TEMP/runtime-base/manifest.json"
+      - name: Inventory exact resolved base
+        uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439
+        with:
+          image: docker:paper-runtime-base:proof
+          output-format: json
+          output-file: ${{ runner.temp }}/runtime-base/scan.json
+          severity-cutoff: high
+          only-fixed: false
+          fail-build: false
+          cache-db: false
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: pod-runtime-base-${{ matrix.family }}
+          path: ${{ runner.temp }}/runtime-base/
+          if-no-files-found: error
+          retention-days: 7

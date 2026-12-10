@@ -72,7 +72,7 @@ module.exports = {
     // never a fabricated v2.3 grant projection. No client can use this route
     // to choose a different owner, inspect another Pod, or grant access.
     getAppRegistration: {
-      params: { $strict: true, agent: { type: 'string', max: 2048 } },
+      params: { $$strict: true, agent: { type: 'string', max: 2048 } },
       async handler(ctx) {
         try {
           return await readNativeAppRegistration(ctx, process.env.APODS_SAI_V23_REGISTRATION_READ_ENABLED === 'true');

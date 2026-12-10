@@ -20,6 +20,8 @@ on:
       - 'pod-provider/backend/scripts/patch-semapps-jsonld-distributed-locality.js'
       - 'pod-provider/backend/scripts/patch-semapps-ldp-distributed-semantic-locality.js'
       - 'pod-provider/backend/scripts/patch-semapps-ldp-local-registry-bootstrap.js'
+      - 'pod-provider/backend/scripts/patch-semapps-solid-bootstrap-ordering.js'
+      - 'pod-provider/backend/tests/semapps-solid-bootstrap-ordering.test.js'
       - 'pod-provider/backend/scripts/patch-semapps-ontologies-distributed-cache.js'
       - 'pod-provider/backend/tests/adsp-local-ontology-registration.test.js'
       - 'pod-provider/backend/tests/adsp-root-entry-evidence.test.js'
@@ -112,6 +114,7 @@ jobs:
           const ldpLocalityPatch = require('./scripts/patch-semapps-ldp-distributed-semantic-locality');
           const ontologyCachePatch = require('./scripts/patch-semapps-ontologies-distributed-cache');
           const ldpBootstrapPatch = require('./scripts/patch-semapps-ldp-local-registry-bootstrap');
+          const solidBootstrapPatch = require('./scripts/patch-semapps-solid-bootstrap-ordering');
           assert.equal(localOntologyRegistration.AdspLocalOntologyRegistrationMiddleware({ enabled: false }), null);
           assert.equal(typeof localOntologyRegistration.isLocalOntologyBaselineReady, 'function');
           assert.equal(middleware({ enabled: false }), null);
@@ -138,6 +141,9 @@ jobs:
           assert.equal(ontologyPatchResult.results.every(result => result.changed === false), true);
           const ldpPatchResult = ldpBootstrapPatch.applyPatch();
           assert.equal(ldpPatchResult.changed, false);
+          const solidPatchResult = solidBootstrapPatch.applyPatch();
+          assert.equal(solidPatchResult.changed, false);
+          assert(solidPatchResult.source.includes(solidBootstrapPatch.LOOKUP_NEW));
           process.stdout.write('ADSP P2 production-image node-loss modules: OK\n');
           NODE
 

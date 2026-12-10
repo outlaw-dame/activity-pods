@@ -196,7 +196,7 @@ jobs:
           - { kind: oxigraph, pods: '10000', resources: '100', maxOpen: '2500', workers: '2', spreads: '50,500,2000', arena: '16384', tune: 'openpods' }
           - { kind: oxigraph, pods: '10000', resources: '100', maxOpen: '2500', workers: '2', spreads: '50,500,2000', arena: '16384', writeBuffer: '1048576', maxFiles: '16', tune: 'openpods' }
           - { kind: oxigraph, pods: '10000', resources: '100', maxOpen: '4000', workers: '2', spreads: '50,500,2000,3500', arena: '16384', writeBuffer: '1048576', maxFiles: '16', tune: 'openpods' }
-          # Cheaper reopening (scripts/triplestore-migration/oxigraph-fast-reopen.patch on activitypods/oxigraph-docker
+          # Cheaper reopening (oxigraph/patches/0001-fast-reopen.patch on activitypods/oxigraph-docker
           # 5fb0af4): RocksDB opens table files on the calling thread instead of starting up to 16 threads per column
           # family, and a Pod reopened only to be read is opened read-only. Upstream image in the same run for comparison.
           - { kind: oxigraph, pods: '10000', resources: '100', maxOpen: '600', workers: '2', spreads: '50,500,2000,5000', tune: 'fastreopen upstream' }
@@ -270,7 +270,7 @@ jobs:
           curl -fsSL https://crates.io/api/v1/crates/oxrocksdb-sys/0.5.13/download -o /tmp/oxrocksdb-sys.crate
           echo "b3ab00e254d81066a73af8f26dcfd1acb76c9b4cc51d7d239e3ab37c3065fb4f  /tmp/oxrocksdb-sys.crate" | sha256sum -c -
           tar xzf /tmp/oxrocksdb-sys.crate -C vendor && mv vendor/oxrocksdb-sys-0.5.13 vendor/oxrocksdb-sys
-          git apply "$GITHUB_WORKSPACE/pod-provider/scripts/triplestore-migration/oxigraph-fast-reopen.patch"
+          git apply "$GITHUB_WORKSPACE/pod-provider/oxigraph/patches/0001-fast-reopen.patch"
           git diff --stat
           docker build -q -t oxigraph-fast-reopen:local .
           echo "OXIGRAPH_IMAGE=oxigraph-fast-reopen:local" >> "$GITHUB_ENV"
@@ -478,7 +478,7 @@ jobs:
           curl -fsSL https://crates.io/api/v1/crates/oxrocksdb-sys/0.5.13/download -o /tmp/oxrocksdb-sys.crate
           echo "b3ab00e254d81066a73af8f26dcfd1acb76c9b4cc51d7d239e3ab37c3065fb4f  /tmp/oxrocksdb-sys.crate" | sha256sum -c -
           tar xzf /tmp/oxrocksdb-sys.crate -C vendor && mv vendor/oxrocksdb-sys-0.5.13 vendor/oxrocksdb-sys
-          git apply "$GITHUB_WORKSPACE/pod-provider/scripts/triplestore-migration/oxigraph-fast-reopen.patch"
+          git apply "$GITHUB_WORKSPACE/pod-provider/oxigraph/patches/0001-fast-reopen.patch"
           git diff --stat
           docker build -q -t oxigraph-fast-reopen:local .
           docker pull -q activitypods/oxigraph:1

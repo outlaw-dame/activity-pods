@@ -65,6 +65,17 @@ services:
       SEMAPPS_SMTP_SECURE: 'false'
       SEMAPPS_AUTH_RESERVED_USER_NAMES: 'sparql,auth,common,data,settings,localData,testData'
       SEMAPPS_AUTH_ACCOUNTS_DATASET: 'settings'
+      # Each Pod's ATProto repository is one SQLite file under this directory (services/core/atproto-repo.service.mts).
+      # The backend process owns it alone (one writer per shard), so it is a volume of this container only.
+      ATPROTO_REPO_DIR: /app/backend/data/atproto-repo
+    volumes:
+      - ./data/atproto-repo:/app/backend/data/atproto-repo:z
+    # An open Pod repository holds about 3 file descriptors (database, -wal, -shm); up to ATPROTO_REPO_MAX_OPEN
+    # (default 2,000) stay open.
+    ulimits:
+      nofile:
+        soft: ${ATPROTO_REPO_NOFILE:-65536}
+        hard: ${ATPROTO_REPO_NOFILE:-65536}
 
   arena:
     image: activitypods/arena

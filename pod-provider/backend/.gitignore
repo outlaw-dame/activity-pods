@@ -18,3 +18,4 @@
 *.rdb
 *.aof
 appendonlydir/
+/data

@@ -1,5 +1,6 @@
 import moleculer from 'moleculer';
 import { internalTokenMatches } from '../lib/internal-bearer-token.mts';
+import { PasswordVerifyLimiter, verifyInternalPassword } from '../lib/internal-password-verify.mts';
 
 const { Errors } = moleculer;
 const { MoleculerError } = Errors;
@@ -18,6 +19,7 @@ interface AuthInternalServiceThis {
   settings: { auth: { bearerToken: string } };
   broker: { call: (action: string, params: Record<string, unknown>) => Promise<unknown> };
   logger: { info: (message: string) => void };
+  passwordVerifyLimiter?: PasswordVerifyLimiter;
   _auth: (ctx: AuthInternalContext) => void;
 }
 
@@ -65,30 +67,10 @@ export const AuthInternalService = {
       async handler(this: AuthInternalServiceThis, ctx: AuthInternalContext) {
         this._auth(ctx);
 
-        const { canonicalAccountId, password } = ctx.params;
-        const account = await ctx.call<{ username: string } | null | undefined>('auth.account.findByWebId', {
-          webId: canonicalAccountId
-        });
-
-        if (!account) {
-          ctx.meta.$statusCode = 404;
-          return { ok: false, reason: 'account_not_found' };
-        }
-
-        try {
-          await ctx.call('auth.account.verify', {
-            username: account.username,
-            password
-          });
-
-          return {
-            ok: true,
-            scope: 'full'
-          };
-        } catch (error) {
-          ctx.meta.$statusCode = 401;
-          return { ok: false, reason: 'invalid_password' };
-        }
+        // An unknown account and a wrong password get the same 401, and
+        // failures are rate limited per account (lib/internal-password-verify).
+        this.passwordVerifyLimiter ??= new PasswordVerifyLimiter();
+        return verifyInternalPassword(ctx, this.passwordVerifyLimiter);
       }
     }
   },

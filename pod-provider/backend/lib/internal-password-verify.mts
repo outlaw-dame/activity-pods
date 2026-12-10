@@ -1,0 +1,178 @@
+/**
+ * Password check behind POST /api/internal/auth/verify (the sidecar's ATProto
+ * session login), shared by the signing and auth-internal services.
+ *
+ * - An unknown account and a wrong password get the same answer (401
+ *   invalid_credentials), after the same minimum delay, so the endpoint does
+ *   not tell which accounts exist.
+ * - Failures are counted per account (by SHA-256 of the id) in a bounded
+ *   in-memory map; an account with too many failures in the window gets 429
+ *   until the window ends. The map never holds more than maxTrackedAccounts
+ *   entries: when full, the oldest account that is not blocked is dropped,
+ *   and when every entry is blocked, every account is refused until the first
+ *   block ends (so flooding the map cannot lift a real account's block).
+ *
+ * Ported from auth-password-internal of PR #107. Tuning:
+ * ATPROTO_PASSWORD_VERIFY_MAX_FAILURES (10), ATPROTO_PASSWORD_VERIFY_WINDOW_MS
+ * (5 minutes), ATPROTO_PASSWORD_VERIFY_MIN_FAILURE_LATENCY_MS (120).
+ */
+import crypto from 'crypto';
+import moleculer from 'moleculer';
+
+const { MoleculerError } = moleculer.Errors;
+
+const MAX_PASSWORD_BYTES = 4096;
+const MAX_ACCOUNT_ID_BYTES = 2048;
+const DEFAULT_MAX_TRACKED_ACCOUNTS = 10000;
+
+interface FailureBucket {
+  failures: number;
+  windowStartedAt: number;
+  lastFailureAt: number;
+}
+
+export interface PasswordVerifyLimiterOptions {
+  maxFailures?: number;
+  windowMs?: number;
+  minFailureLatencyMs?: number;
+  maxTrackedAccounts?: number;
+  now?: () => number;
+}
+
+/** The parts of a Moleculer Context the check uses. */
+export interface PasswordVerifyContext {
+  params: { canonicalAccountId: string; password: string };
+  meta: { $statusCode?: number };
+  call: <T = unknown>(action: string, params: Record<string, unknown>) => Promise<T>;
+}
+
+export type PasswordVerifyResult =
+  { ok: true; scope: 'full' } | { ok: false; reason: 'invalid_credentials' | 'rate_limited' };
+
+function positiveNumber(value: unknown, fallback: number): number {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
+}
+
+export class PasswordVerifyLimiter {
+  maxFailures: number;
+  windowMs: number;
+  minFailureLatencyMs: number;
+  maxTrackedAccounts: number;
+  now: () => number;
+  buckets: Map<string, FailureBucket>;
+  overflowBlockedUntil: number;
+
+  constructor(options: PasswordVerifyLimiterOptions = {}, env: NodeJS.ProcessEnv = process.env) {
+    this.maxFailures = options.maxFailures ?? positiveNumber(env.ATPROTO_PASSWORD_VERIFY_MAX_FAILURES, 10);
+    this.windowMs = options.windowMs ?? positiveNumber(env.ATPROTO_PASSWORD_VERIFY_WINDOW_MS, 5 * 60 * 1000);
+    this.minFailureLatencyMs =
+      options.minFailureLatencyMs ?? positiveNumber(env.ATPROTO_PASSWORD_VERIFY_MIN_FAILURE_LATENCY_MS, 120);
+    this.maxTrackedAccounts = options.maxTrackedAccounts ?? DEFAULT_MAX_TRACKED_ACCOUNTS;
+    this.now = options.now ?? (() => Date.now());
+    this.buckets = new Map();
+    this.overflowBlockedUntil = 0;
+  }
+
+  static keyFor(canonicalAccountId: string): string {
+    return crypto.createHash('sha256').update(canonicalAccountId, 'utf8').digest('hex');
+  }
+
+  prune(now: number): void {
+    for (const [key, bucket] of this.buckets) {
+      if (now - bucket.windowStartedAt >= this.windowMs) this.buckets.delete(key);
+    }
+    if (this.overflowBlockedUntil && now >= this.overflowBlockedUntil) this.overflowBlockedUntil = 0;
+  }
+
+  isLimited(key: string): boolean {
+    const now = this.now();
+    this.prune(now);
+    if (this.overflowBlockedUntil && now < this.overflowBlockedUntil) return true;
+    const bucket = this.buckets.get(key);
+    return Boolean(bucket && bucket.failures >= this.maxFailures);
+  }
+
+  recordFailure(key: string): void {
+    const now = this.now();
+    this.prune(now);
+    let bucket = this.buckets.get(key);
+    if (!bucket && this.buckets.size >= this.maxTrackedAccounts) {
+      let evictable: string | null = null;
+      let evictableLastFailureAt = Infinity;
+      let earliestBlockEnd = Infinity;
+      for (const [candidateKey, candidate] of this.buckets) {
+        if (candidate.failures >= this.maxFailures) {
+          earliestBlockEnd = Math.min(earliestBlockEnd, candidate.windowStartedAt + this.windowMs);
+        } else if (candidate.lastFailureAt < evictableLastFailureAt) {
+          evictable = candidateKey;
+          evictableLastFailureAt = candidate.lastFailureAt;
+        }
+      }
+      if (evictable === null) {
+        this.overflowBlockedUntil = Number.isFinite(earliestBlockEnd)
+          ? Math.max(this.overflowBlockedUntil, earliestBlockEnd)
+          : now + this.windowMs;
+        return;
+      }
+      this.buckets.delete(evictable);
+    }
+    bucket = bucket ?? { failures: 0, windowStartedAt: now, lastFailureAt: now };
+    bucket.failures += 1;
+    bucket.lastFailureAt = now;
+    this.buckets.set(key, bucket);
+  }
+
+  clear(key: string): void {
+    this.buckets.delete(key);
+  }
+
+  async padFailureLatency(startedAt: number): Promise<void> {
+    const remaining = this.minFailureLatencyMs + crypto.randomInt(0, 31) - (Date.now() - startedAt);
+    if (this.minFailureLatencyMs > 0 && remaining > 0) {
+      await new Promise(resolve => {
+        setTimeout(resolve, remaining);
+      });
+    }
+  }
+}
+
+/** Check a password for an account. The caller has already checked the bearer token. */
+export async function verifyInternalPassword(
+  ctx: PasswordVerifyContext,
+  limiter: PasswordVerifyLimiter
+): Promise<PasswordVerifyResult> {
+  const canonicalAccountId = String(ctx.params.canonicalAccountId);
+  const password = String(ctx.params.password);
+  if (
+    Buffer.byteLength(canonicalAccountId, 'utf8') > MAX_ACCOUNT_ID_BYTES ||
+    Buffer.byteLength(password, 'utf8') > MAX_PASSWORD_BYTES
+  ) {
+    throw new MoleculerError('Authentication input exceeds allowed size', 400, 'INVALID_INPUT');
+  }
+
+  const key = PasswordVerifyLimiter.keyFor(canonicalAccountId);
+  if (limiter.isLimited(key)) {
+    ctx.meta.$statusCode = 429;
+    return { ok: false, reason: 'rate_limited' };
+  }
+
+  const startedAt = Date.now();
+  const account = await ctx.call<{ webId?: string; username?: string } | null | undefined>('auth.account.findByWebId', {
+    webId: canonicalAccountId
+  });
+  if (account?.webId === canonicalAccountId && account.username) {
+    try {
+      await ctx.call('auth.account.verify', { username: account.username, password });
+      limiter.clear(key);
+      return { ok: true, scope: 'full' };
+    } catch {
+      // A wrong password gets the same answer as an unknown account.
+    }
+  }
+
+  limiter.recordFailure(key);
+  await limiter.padFailureLatency(startedAt);
+  ctx.meta.$statusCode = 401;
+  return { ok: false, reason: 'invalid_credentials' };
+}

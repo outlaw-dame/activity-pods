@@ -132,6 +132,10 @@ async function main() {
   // ID Documents. Use the very same URI registered through native SAI.
   // Never substitute an unrelated dynamically assigned opaque client ID.
   const canonicalClientId = app + '/app';
+  const hostedProof = await require('./proof-hosted-sai-native-readback.cjs').prepareHostedSaiProof({
+    appUri: canonicalClientId, returnUri: callback, owner: person.webId, query: providerDatasetQuery
+  });
+  await hostedProof.assertNoDirectAcl();
 
   const verifier = random(48);
   const state = random(20);
@@ -281,12 +285,13 @@ async function main() {
     body: JSON.stringify({
       appUri: canonicalClientId,
       acceptedAccessNeeds: [],
-      acceptedSpecialRights: ['apods:CreateGroup', 'apods:ReadGroups', 'apods:ManageMembers']
+      acceptedSpecialRights: hostedProof.requiredRights
     })
   });
   ensure(consent, await json(consent), [200, 201], 'Same-user SAI consent');
   const dataset = new URL(person.webId).pathname.split('/').filter(Boolean)[0];
   assert(/^p8ms[0-9]{16}$/u.test(dataset), 'Unexpected disposable Pod dataset');
+  await hostedProof.verifyPersisted();
   const authRows = await providerDatasetQuery(dataset,
     'SELECT ?right WHERE { ?authorization ' +
     '<http://www.w3.org/ns/solid/interop#grantedBy> ?principal ; ' +
@@ -322,6 +327,8 @@ async function main() {
     webId: person.webId,
     issuer: discovery.issuer,
     clientIdType: 'https-url',
+    guardedHttpsManifestAndNativeGrantReadback: true,
+    directOwnerPodAclAbsent: true,
     flow: 'native interaction cookie, PKCE, issuer JWKS verified, same-user SAI consent for exact client URI',
     caveat: 'This automates native HTTP browser interactions, not a rendered frontend/Playwright UI'
   }));

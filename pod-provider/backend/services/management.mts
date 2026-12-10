@@ -338,8 +338,11 @@ export const ManagementService = {
     ) {
       const files = fs.readdirSync(this.settings.exportDir);
       files.sort();
-      // Regex to grab the date and time part of a file name (colons replaced by hyphens)
-      const regex = new RegExp(`${dataset}_([\\d\\-]+)T([\\d\\-.]+)Z?\\.zip`);
+      // Regex to grab the date and time part of a file name (colons replaced by hyphens). It is anchored and
+      // the dataset name is matched literally, so one user is never served another user's export (an export
+      // of "jacobob" must not match "bob").
+      const literalDataset = dataset.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const regex = new RegExp(`^${literalDataset}_([\\d\\-]+)T([\\d\\-.]+)Z?\\.zip$`);
       const recentExportFilename = files
         .map((file): [string, RegExpExecArray | null] => [file, regex.exec(file)])
         .filter(([, matches]) => matches)

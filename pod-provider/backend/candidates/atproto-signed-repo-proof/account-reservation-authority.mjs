@@ -344,6 +344,8 @@ const NATIVE_LOGINS=Object.freeze({
 });
 const NATIVE_SQL=Object.freeze({
   'sai-attestor':Object.freeze({
+    'hosted_read_native_sai_scope(text,text,text,uuid,uuid,text,text)':
+      'SELECT * FROM paper_account_reservation_proof.hosted_read_native_sai_scope($1,$2,$3,$4,$5,$6,$7)',
     'hosted_prepare_native_sai(text,text,text,uuid,uuid,text,text,text,text,bytea)':
       'SELECT paper_account_reservation_proof.hosted_prepare_native_sai($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) AS ok',
     'hosted_commit_native_sai(text,text,text,uuid,uuid,text,text,text,text,bytea)':

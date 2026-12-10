@@ -1,7 +1,6 @@
-'use strict';
-
-const crypto = require('crypto');
-const net = require('net');
+import crypto from 'crypto';
+import net from 'net';
+import moleculerWeb from 'moleculer-web';
 
 /**
  * Sidecar Inbox Receiver — Moleculer Service
@@ -16,9 +15,60 @@ const net = require('net');
  * Auth:  Bearer ${SIDECAR_TOKEN}  (same secret as ACTIVITYPODS_TOKEN on sidecar)
  */
 
-const { Errors: E } = require('moleculer-web');
+/**
+ * moleculer-web's errors, as the route hook uses them. Its declarations give UnAuthorizedError two parameters;
+ * the hook passes a third, which the constructor ignores.
+ */
+interface WebErrorsUsed {
+  UnAuthorizedError: new (type: string, data: unknown, message: string) => Error;
+  ERR_NO_TOKEN: string;
+}
+/** An activity, as the action and the methods read it. */
+type Activity = Record<string, unknown> & { id?: unknown; type?: unknown; actor?: unknown };
+/** The parameters of sidecar.inbox-receiver.receive. */
+interface ReceiveParams {
+  targetInbox?: unknown;
+  activity?: Activity;
+  verifiedActorUri?: unknown;
+  receivedAt?: unknown;
+  remoteIp?: unknown;
+}
+/** An error as a Moleculer call throws it. */
+interface ErrorLike {
+  message: string;
+  code?: unknown;
+  type?: unknown;
+}
+/** The parts of a Moleculer Context the action and the route hook use. */
+interface ReceiverContext {
+  params: ReceiveParams;
+  meta: { $statusCode?: number; $responseHeaders?: Record<string, string> };
+  call: (action: string, params: Record<string, unknown>, opts?: { meta: Record<string, unknown> }) => Promise<unknown>;
+}
+/** An HTTP request, as the route hook reads it. */
+interface RouteRequest {
+  headers: Record<string, string | undefined>;
+}
+/** The parts of the service the action, the methods and started() use. */
+interface ReceiverServiceThis {
+  settings: { sidecarToken: string; maxActivityBytes: number; localInboxOrigins: string };
+  broker: { call: (action: string, params: Record<string, unknown>) => Promise<unknown> };
+  logger: {
+    info: (message: string, details?: Record<string, unknown>) => void;
+    warn: (message: string) => void;
+    error: (message: string, details: Record<string, unknown>) => void;
+  };
+  parseBearerToken: (authHeader: string) => string | null;
+  safeTokenEquals: (expected: string, provided: string | null) => boolean;
+  extractActivityActorUri: (activity: Activity) => string | null;
+  hashRemoteIp: (remoteIp: string) => string;
+  getAllowedInboxOrigins: () => Set<string>;
+  normalizeTrustedInboxUrl: (value: unknown) => string | null;
+}
 
-module.exports = {
+const { Errors: E } = moleculerWeb as unknown as { Errors: WebErrorsUsed };
+
+export const V6InboxReceiverService = {
   name: 'sidecar.inbox-receiver',
 
   dependencies: ['api'],
@@ -30,7 +80,7 @@ module.exports = {
     localInboxOrigins: String(process.env.AP_BRIDGE_LOCAL_INBOX_ORIGINS || '')
   },
 
-  async started() {
+  async started(this: ReceiverServiceThis) {
     const sidecarToken = this.settings.sidecarToken;
 
     if (!sidecarToken) {
@@ -44,7 +94,7 @@ module.exports = {
         authorization: false,
         authentication: false,
         bodyParsers: { json: { strict: false } },
-        onBeforeCall: (ctx, route, req) => {
+        onBeforeCall: (ctx: ReceiverContext, route: unknown, req: RouteRequest) => {
           const authHeader = (req.headers['authorization'] || '').trim();
           const token = this.parseBearerToken(authHeader);
           if (!this.safeTokenEquals(sidecarToken, token)) {
@@ -74,7 +124,7 @@ module.exports = {
      *
      * Params: { targetInbox, activity, verifiedActorUri, receivedAt, remoteIp }
      */
-    async receive(ctx) {
+    async receive(this: ReceiverServiceThis, ctx: ReceiverContext) {
       const { targetInbox, activity, verifiedActorUri, receivedAt, remoteIp } = ctx.params;
 
       // Validate required fields
@@ -96,7 +146,7 @@ module.exports = {
         ctx.meta.$statusCode = 400;
         return { error: 'invalid_request', message: 'verifiedActorUri is required' };
       }
-      if (!Number.isFinite(receivedAt) || receivedAt <= 0) {
+      if (!Number.isFinite(receivedAt) || (receivedAt as number) <= 0) {
         ctx.meta.$statusCode = 400;
         return { error: 'invalid_request', message: 'receivedAt must be a number (timestamp)' };
       }
@@ -132,31 +182,31 @@ module.exports = {
         return { success: true };
       } catch (err) {
         this.logger.error('[SidecarInbox] Failed to deliver activity', {
-          error: err.message,
+          error: (err as ErrorLike).message,
           activityId: activity.id,
           targetInbox: normalizedTargetInbox
         });
 
-        if (err.code === 404 || err.type === 'NOT_FOUND') {
+        if ((err as ErrorLike).code === 404 || (err as ErrorLike).type === 'NOT_FOUND') {
           ctx.meta.$statusCode = 404;
-          return { success: false, error: 'not_found', message: err.message };
+          return { success: false, error: 'not_found', message: (err as ErrorLike).message };
         }
 
         ctx.meta.$statusCode = 500;
-        return { success: false, error: 'processing_error', message: err.message };
+        return { success: false, error: 'processing_error', message: (err as ErrorLike).message };
       }
     }
   },
 
   methods: {
-    parseBearerToken(authHeader) {
+    parseBearerToken(authHeader: string) {
       if (!authHeader || typeof authHeader !== 'string') return null;
       const match = /^Bearer\s+(\S+)$/i.exec(authHeader.trim());
       if (!match) return null;
-      return match[1];
+      return match[1] as string;
     },
 
-    safeTokenEquals(expected, provided) {
+    safeTokenEquals(expected: string, provided: string | null) {
       if (!expected || !provided) return false;
       const exp = Buffer.from(String(expected), 'utf8');
       const got = Buffer.from(String(provided), 'utf8');
@@ -168,7 +218,7 @@ module.exports = {
       return exp.length === got.length && crypto.timingSafeEqual(expPadded, gotPadded);
     },
 
-    extractActivityActorUri(activity) {
+    extractActivityActorUri(activity: Activity) {
       if (typeof activity?.actor === 'string' && activity.actor.length > 0) {
         return activity.actor;
       }
@@ -176,16 +226,16 @@ module.exports = {
       if (
         activity?.actor &&
         typeof activity.actor === 'object' &&
-        typeof activity.actor.id === 'string' &&
-        activity.actor.id.length > 0
+        typeof (activity.actor as { id?: unknown }).id === 'string' &&
+        (activity.actor as { id: string }).id.length > 0
       ) {
-        return activity.actor.id;
+        return (activity.actor as { id: string }).id;
       }
 
       return null;
     },
 
-    hashRemoteIp(remoteIp) {
+    hashRemoteIp(remoteIp: string) {
       return crypto
         .createHash('sha256')
         .update(String(remoteIp || ''), 'utf8')
@@ -193,7 +243,7 @@ module.exports = {
         .slice(0, 16);
     },
 
-    getAllowedInboxOrigins() {
+    getAllowedInboxOrigins(this: ReceiverServiceThis) {
       const fromEnv = String(this.settings.localInboxOrigins || '')
         .split(',')
         .map(value => value.trim())
@@ -208,7 +258,7 @@ module.exports = {
         .map(value => String(value || '').trim())
         .filter(Boolean);
 
-      const allowed = new Set();
+      const allowed = new Set<string>();
       for (const origin of [...defaults, ...fromEnv]) {
         try {
           const parsed = new URL(origin);
@@ -222,11 +272,11 @@ module.exports = {
       return allowed;
     },
 
-    normalizeTrustedInboxUrl(value) {
+    normalizeTrustedInboxUrl(this: ReceiverServiceThis, value: unknown) {
       const normalized = String(value || '').trim();
       if (!normalized) return null;
 
-      let parsed;
+      let parsed: URL;
       try {
         parsed = new URL(normalized);
       } catch {
@@ -243,3 +293,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default V6InboxReceiverService;

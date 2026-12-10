@@ -1,7 +1,93 @@
-const { assertUnifiedRequest, assertUnifiedResult } = require('../utils/unified-identity-policy.mts');
-const { MoleculerError } = require('moleculer').Errors;
+import moleculer from 'moleculer';
+import { assertUnifiedRequest, assertUnifiedResult } from '../utils/unified-identity-policy.mts';
+import type { UnifiedIdentityProtocols } from '../utils/unified-identity-policy.mts';
 
-module.exports = {
+const { MoleculerError } = moleculer.Errors;
+
+/** An error as Moleculer, the identity policy or a called action throws it. */
+interface ErrorLike {
+  message: string;
+  code?: unknown;
+  type?: string;
+}
+/** A profile, as unified-account.create receives it. */
+interface Profile {
+  displayName: string;
+  summary?: string;
+}
+/** The parameters of unified-account.create. */
+interface UnifiedAccountParams {
+  username: string;
+  email?: string;
+  password: string;
+  profile: Profile;
+  solid?: { enabled?: boolean };
+  activitypub?: { enabled?: boolean };
+  datasetAdminTicket?: object;
+  accountCoordinatorAdmission?: object;
+  atproto?: { enabled?: boolean; requestedHandle?: string; didMethod?: 'plc'; force?: boolean };
+}
+/** The completion evidence of auth.signup, as accounts.create answers it. */
+interface SignupEvidence {
+  webId: string;
+  actorId: string | null;
+  activityPubHandle: string | null;
+  did: string | null;
+  atprotoHandle: string | null;
+  atprotoPdsUrl: string | null;
+  repoInitialized: boolean;
+}
+/** A canonical account, as accounts.create answers it. */
+interface CanonicalAccount {
+  canonicalAccountId: string;
+  createdAt?: string;
+  signupProvisioning?: SignupEvidence | null;
+}
+/** A WebID, as webid-provisioning.create answers it. */
+interface SolidIdentity {
+  webId?: string;
+  podBaseUrl?: string;
+}
+/** An ActivityPub actor, as activitypub-provisioning.provisionForAccount answers it. */
+interface ActivityPubIdentity {
+  actorId: string;
+  handle: string;
+  inbox: string;
+  outbox: string;
+}
+/** An ATProto identity, as atproto-provisioning.provisionForAccount answers it or as the signup evidence gives it. */
+interface AtprotoIdentity {
+  did: string | null;
+  handle: string | null;
+  repoInitialized?: unknown;
+  atprotoPdsUrl?: string | null;
+}
+/** An identity binding, as identitybindings.getByCanonicalAccountId answers it. */
+interface IdentityBinding {
+  webId?: string | null;
+  activityPubActorId?: string | null;
+  atprotoDid?: string | null;
+  repoInitialized?: unknown;
+  repoRootCid?: string | null;
+  repoRev?: string | null;
+  atprotoSource?: string;
+  atprotoManaged?: unknown;
+  atSigningKeyRef?: string | null;
+  atRotationKeyRef?: string | null;
+  atprotoPdsUrl?: string | null;
+}
+/** The parts of a Moleculer Context the action reads. */
+interface UnifiedAccountContext {
+  params: UnifiedAccountParams;
+  meta?: { accountProvisioning?: object };
+  call: <T = unknown>(action: string, params: Record<string, unknown>) => Promise<T>;
+}
+/** The parts of the service the action uses. */
+interface UnifiedAccountServiceThis {
+  logger: { warn: (message: string) => void };
+}
+
+export const UnifiedAccountService = {
   name: 'unified-account',
 
   settings: {
@@ -63,13 +149,13 @@ module.exports = {
           }
         }
       },
-      async handler(ctx) {
+      async handler(this: UnifiedAccountServiceThis, ctx: UnifiedAccountContext) {
         const input = ctx.params;
-        let requestedProtocols;
+        let requestedProtocols: UnifiedIdentityProtocols;
         try {
           requestedProtocols = assertUnifiedRequest(input);
         } catch (error) {
-          throw new MoleculerError(error.message, 400, error.code);
+          throw new MoleculerError((error as ErrorLike).message, 400, (error as ErrorLike).code as string);
         }
 
         await ctx.call('provider-capabilities.assertAccountProvisioningGrant', {
@@ -97,19 +183,19 @@ module.exports = {
         const enableAtproto = requestedProtocols.atproto;
         const atprotoDidMethod = 'plc';
 
-        const warnings = [];
-        const failedPhases = [];
+        const warnings: string[] = [];
+        const failedPhases: string[] = [];
 
-        const provisioning = await ctx.call('account-provisioning-state.begin', {
+        const provisioning = await ctx.call<{ provisioningId: string }>('account-provisioning-state.begin', {
           username: input.username
         });
 
         const provisioningId = provisioning.provisioningId;
 
-        let canonical = null;
-        let solid = null;
-        let activitypub = null;
-        let atproto = null;
+        let canonical: CanonicalAccount | null = null;
+        let solid: SolidIdentity | null = null;
+        let activitypub: ActivityPubIdentity | null = null;
+        let atproto: AtprotoIdentity | null = null;
         let currentPhase = 'canonical_account';
         // After a signup RPC starts, transport errors cannot rule out
         // committed PLC/PDS side effects. Preserve the account for recovery.
@@ -124,7 +210,7 @@ module.exports = {
           });
 
           signupStarted = true;
-          canonical = await ctx.call('accounts.create', {
+          canonical = await ctx.call<CanonicalAccount>('accounts.create', {
             username: input.username,
             email: input.email,
             password: input.password,
@@ -158,7 +244,7 @@ module.exports = {
               status: 'started'
             });
 
-            solid = await ctx.call('webid-provisioning.create', {
+            solid = await ctx.call<SolidIdentity>('webid-provisioning.create', {
               canonicalAccountId: canonical.canonicalAccountId,
               username: input.username,
               profile: input.profile
@@ -187,7 +273,7 @@ module.exports = {
               status: 'started'
             });
 
-            activitypub = await ctx.call('activitypub-provisioning.provisionForAccount', {
+            activitypub = await ctx.call<ActivityPubIdentity>('activitypub-provisioning.provisionForAccount', {
               canonicalAccountId: canonical.canonicalAccountId,
               webId: solid.webId,
               username: input.username,
@@ -213,7 +299,7 @@ module.exports = {
               // Use the DID returned by the authoritative signup path,
               // cross-checking its protected identity binding. A second
               // provisioning call can create duplicate keys or PLC operations.
-              const binding = await ctx.call('identitybindings.getByCanonicalAccountId', {
+              const binding = await ctx.call<IdentityBinding | null | undefined>('identitybindings.getByCanonicalAccountId', {
                 canonicalAccountId: canonical.canonicalAccountId
               });
               if (!binding || binding.webId !== solid.webId ||
@@ -240,7 +326,7 @@ module.exports = {
               if (process.env.NODE_ENV === 'production') {
                 throw new MoleculerError('Signup did not complete AT Protocol provisioning', 503, 'UNIFIED_IDENTITY_INCOMPLETE');
               }
-              atproto = await ctx.call('atproto-provisioning.provisionForAccount', {
+              atproto = await ctx.call<AtprotoIdentity>('atproto-provisioning.provisionForAccount', {
                 canonicalAccountId: canonical.canonicalAccountId,
                 webId: solid.webId,
                 requestedHandle: input.atproto?.requestedHandle || input.username,
@@ -258,7 +344,7 @@ module.exports = {
                 did: atproto?.did, repoInitialized: atproto?.repoInitialized
               });
             } catch (error) {
-              throw new MoleculerError(error.message, 503, error.code);
+              throw new MoleculerError((error as ErrorLike).message, 503, (error as ErrorLike).code as string);
             }
 
             await ctx.call('account-provisioning-state.markPhase', {
@@ -310,7 +396,7 @@ module.exports = {
               provisioningId,
               phase: currentPhase,
               status: signupStarted ? 'reconciliation_required' : 'failed',
-              detail: e.type || 'UNIFIED_ACCOUNT_PROVISIONING_FAILED'
+              detail: (e as ErrorLike).type || 'UNIFIED_ACCOUNT_PROVISIONING_FAILED'
             });
 
             await ctx.call('account-provisioning-state.finalize', {
@@ -319,18 +405,18 @@ module.exports = {
             });
           } catch (stateErr) {
             this.logger.warn(
-              `Failed to update provisioning state after error in phase "${currentPhase}": ${stateErr.message}`
+              `Failed to update provisioning state after error in phase "${currentPhase}": ${(stateErr as ErrorLike).message}`
             );
           }
 
-          const statusCode = Number.isFinite(Number(e.code)) ? Number(e.code) : 500;
+          const statusCode = Number.isFinite(Number((e as ErrorLike).code)) ? Number((e as ErrorLike).code) : 500;
 
           throw new MoleculerError(
             signupStarted
               ? 'Unified account outcome requires authoritative reconciliation'
               : 'Unified account provisioning failed before account creation',
             signupStarted ? 503 : statusCode,
-            signupStarted ? 'ACCOUNT_PROVISIONING_UNCERTAIN' : (e.type || 'UNIFIED_ACCOUNT_PROVISIONING_FAILED'),
+            signupStarted ? 'ACCOUNT_PROVISIONING_UNCERTAIN' : ((e as ErrorLike).type || 'UNIFIED_ACCOUNT_PROVISIONING_FAILED'),
             { phase: currentPhase, retryable: false }
           );
         }
@@ -339,7 +425,8 @@ module.exports = {
   },
 
   methods: {
-    requestedProtocolsFromInput(input) {
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars -- every protocol is mandatory, whatever the input
+    requestedProtocolsFromInput(input: unknown) {
       return {
         solid: true,
         activitypub: true,
@@ -348,3 +435,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default UnifiedAccountService;

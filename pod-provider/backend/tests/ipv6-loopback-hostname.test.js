@@ -55,7 +55,7 @@ describe('atproto-verification didWebDocumentUrl', () => {
 });
 
 describe('internal-activitypub-bridge-api normalizeMediaUrl', () => {
-  const bridge = require('../services/internal-activitypub-bridge-api.service.js');
+  const { InternalActivityPubBridgeApiService: bridge } = require('../services/internal-activitypub-bridge-api.service.mts');
   const normalizeMediaUrl = bridge.methods.normalizeMediaUrl;
   test('allows http only on localhost, [::1] included', () => {
     expect(normalizeMediaUrl('http://[::1]:3000/media/a.png')).toBe('http://[::1]:3000/media/a.png');

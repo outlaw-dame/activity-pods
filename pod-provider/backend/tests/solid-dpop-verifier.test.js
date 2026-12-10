@@ -7,7 +7,7 @@ jest.mock('../config/config', () => ({
   FRONTEND_URL: 'https://paper.example.org',
   REDIS_OIDC_PROVIDER_URL: 'redis://127.0.0.1:6379'
 }));
-const solidOidcService = require('../services/solid/solid-oidc');
+const { SolidOidcService: solidOidcService } = require('../services/solid/solid-oidc.mts');
 
 const issuer = 'https://paper.example.org/';
 const appUri = 'https://paper.example.org/client';

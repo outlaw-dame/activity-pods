@@ -1,7 +1,7 @@
 'use strict';
 const { ServiceBroker } = require('moleculer');
-const unified = require('../services/unified-account.service');
-const atproto = require('../services/core/atproto-provisioning');
+const { UnifiedAccountService: unified } = require('../services/unified-account.service.mts');
+const { AtprotoProvisioningService: atproto } = require('../services/core/atproto-provisioning.mts');
 
 describe('unified account: one authoritative signup and no fake production PDS', () => {
   const webId = 'https://pods.example/alice';

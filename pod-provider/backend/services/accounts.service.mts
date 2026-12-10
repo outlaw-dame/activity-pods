@@ -1,6 +1,39 @@
-const { MoleculerError } = require('moleculer').Errors;
+import moleculer from 'moleculer';
 
-module.exports = {
+const { MoleculerError } = moleculer.Errors;
+
+/** The parameters of accounts.create. */
+interface AccountsCreateParams {
+  username: string;
+  email?: string;
+  password: string;
+  datasetAdminTicket?: object;
+  accountCoordinatorAdmission?: object;
+  profile: { displayName: string; summary?: string };
+}
+/** What auth.signup answers. */
+interface SignupResult {
+  webId?: string;
+  activityPubActorId?: string;
+  activityPubHandle?: string;
+  atprotoDid?: string;
+  atprotoHandle?: string;
+  atprotoPdsUrl?: string;
+  atprotoRepoInitialized?: unknown;
+}
+/** An account, as auth.account.findByUsername and auth.account.findByWebId answer it. */
+interface Account {
+  email?: string;
+  createdAt?: string;
+  disabled?: unknown;
+}
+/** The parts of a Moleculer Context the action reads. */
+interface AccountsContext {
+  params: AccountsCreateParams;
+  call: <T = unknown>(action: string, params: Record<string, unknown>) => Promise<T>;
+}
+
+export const AccountsService = {
   name: 'accounts',
   dependencies: ['auth'],
   actions: {
@@ -19,7 +52,7 @@ module.exports = {
           }
         }
       },
-      async handler(ctx) {
+      async handler(ctx: AccountsContext) {
         const { username, email, password, profile,
           datasetAdminTicket, accountCoordinatorAdmission } = ctx.params;
         if ((datasetAdminTicket !== undefined || accountCoordinatorAdmission !== undefined) &&
@@ -30,12 +63,12 @@ module.exports = {
             503,'ACCOUNT_COORDINATOR_NOT_RELEASED',{retryable:false});
         }
 
-        const existing = await ctx.call('auth.account.findByUsername', { username });
+        const existing = await ctx.call<Account | null | undefined>('auth.account.findByUsername', { username });
         if (existing) {
           throw new MoleculerError('An account already exists for this username', 409, 'ACCOUNT_ALREADY_EXISTS');
         }
 
-        const signupPayload = {
+        const signupPayload: Record<string, unknown> = {
           username,
           password,
           name: profile.displayName
@@ -52,12 +85,14 @@ module.exports = {
           signupPayload.accountCoordinatorAdmission = accountCoordinatorAdmission;
         }
 
-        const signupResult = await ctx.call('auth.signup', signupPayload);
+        const signupResult = await ctx.call<SignupResult | null | undefined>('auth.signup', signupPayload);
         if (!signupResult?.webId) {
           throw new MoleculerError('Account signup failed to return a webId', 500, 'ACCOUNT_CREATE_FAILED');
         }
 
-        const account = await ctx.call('auth.account.findByWebId', { webId: signupResult.webId });
+        const account = await ctx.call<Account | null | undefined>('auth.account.findByWebId', {
+          webId: signupResult.webId
+        });
 
         return {
           canonicalAccountId: signupResult.webId,
@@ -82,3 +117,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default AccountsService;

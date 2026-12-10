@@ -1,8 +1,17 @@
-'use strict';
+import { createRequire } from 'node:module';
+import { MIME_TYPES } from '@semapps/mime-types';
+import { retryWithBackoff } from '../utils/backoff.mts';
 
-const { MIME_TYPES } = require('@semapps/mime-types');
-const { namedNode, triple } = require('@rdfjs/data-model');
-const { retryWithBackoff } = require('../utils/backoff.mts');
+const require = createRequire(import.meta.url);
+
+/** The parts of the @rdfjs/data-model factory the methods use. */
+interface RdfDataModel {
+  namedNode: (value: string) => unknown;
+  triple: (subject: unknown, predicate: unknown, object: unknown) => unknown;
+}
+// @rdfjs/data-model is read with require(), as before: under Jest, an .mts file's default import of an ES module
+// package gets the whole module instead of its default export (see docs/typescript.md).
+const { namedNode, triple } = require('@rdfjs/data-model') as RdfDataModel;
 
 const AS_CONTEXT_PREDICATE = 'https://www.w3.org/ns/activitystreams#context';
 const AS_ATTRIBUTED_TO_PREDICATE = 'https://www.w3.org/ns/activitystreams#attributedTo';
@@ -11,11 +20,94 @@ const FEP_BAD1_HISTORY_PREDICATE = 'https://w3id.org/fep/bad1#history';
 const PUBLISHED_PREDICATE = 'https://www.w3.org/ns/activitystreams#published';
 const ASC_ORDER = 'http://semapps.org/ns/core#AscOrder';
 
-const NOTE_LIKE_TYPES = new Set(['Note', 'Article', 'Page', 'Question']);
+const NOTE_LIKE_TYPES = new Set<unknown>(['Note', 'Article', 'Page', 'Question']);
 const SUPPORTED_ACTIVITY_TYPES = new Set(['Create', 'Update', 'Delete', 'Like', 'Add', 'Remove']);
 
-/** @type {import('moleculer').ServiceSchema} */
-module.exports = {
+/** An activity, an object or a collection, as the handler and the methods read them (JSON-LD). */
+type LdObject = Record<string, unknown>;
+/** An object of an activity: its URI or the object itself. */
+type ActivityObject = string | LdObject | null;
+/** An error as a Moleculer call throws it, as the retries test it. */
+interface CodedError {
+  code: number;
+}
+/** A collection's options, as activitypub.collections-registry.register takes them. */
+interface CollectionOptions {
+  path: string;
+  attachToTypes: string[];
+  attachPredicate: string;
+  ordered: boolean;
+  dereferenceItems: boolean;
+  sortPredicate: string;
+  sortOrder: string;
+  permissions: Record<string, unknown>;
+}
+/** Options of a Moleculer call, as the service passes them. */
+interface CallOptions {
+  meta: Record<string, unknown>;
+}
+/** The parts of a Moleculer Context the handler and the methods use. */
+interface ConversationContext {
+  params?: { activity?: unknown };
+  call: <T = unknown>(action: string, params: Record<string, unknown>, opts?: CallOptions) => Promise<T>;
+}
+/** The parts of the service the handler, the methods and started() use. */
+interface ConversationContextServiceThis {
+  settings: { postCollectionOptions: CollectionOptions; historyCollectionOptions: CollectionOptions };
+  broker: { call: (action: string, params: CollectionOptions) => Promise<unknown> };
+  logger: {
+    warn: (message: string, details: Record<string, unknown>) => void;
+    debug: (message: string, details: Record<string, unknown>) => void;
+  };
+  getActivityType: (activity: LdObject) => string;
+  getActorUri: (activity: LdObject) => string | null;
+  getObject: (activity: LdObject) => ActivityObject;
+  getObjectUri: (value: unknown) => string | null;
+  isNoteLikeObject: (value: unknown) => boolean;
+  extractContextCollectionUri: (object: unknown) => string | null;
+  extractInReplyToUri: (object: unknown) => string | null;
+  deriveRootFromContextCollection: (contextCollectionUri: unknown) => string | null;
+  resolveConversationRootUri: (ctx: ConversationContext, input: RootInput) => Promise<string | null>;
+  loadResource: (ctx: ConversationContext, resourceUri: string, dataset: string) => Promise<LdObject | null | undefined>;
+  ensureConversationCollections: (
+    ctx: ConversationContext,
+    rootObjectUri: string,
+    actorUri: string,
+    dataset: string
+  ) => Promise<{ contextCollectionUri: string; historyCollectionUri: string }>;
+  awaitPersistedCollection: (
+    ctx: ConversationContext,
+    collectionUri: string,
+    actorUri: string,
+    dataset: string
+  ) => Promise<void>;
+  attachHistoryPointer: (
+    ctx: ConversationContext,
+    input: { contextCollectionUri: string; historyCollectionUri: string; dataset: string }
+  ) => Promise<void>;
+  attachContextCollectionAttributedTo: (
+    ctx: ConversationContext,
+    input: { contextCollectionUri: string; actorUri: string; dataset: string }
+  ) => Promise<void>;
+  addCollectionItem: (ctx: ConversationContext, input: CollectionItemInput) => Promise<void>;
+}
+/** What resolveConversationRootUri resolves the conversation root from. */
+interface RootInput {
+  activity: LdObject;
+  object: ActivityObject;
+  objectUri: string | null;
+  actorUri: string;
+  dataset: string;
+}
+/** The item addCollectionItem adds, and to which collection. */
+interface CollectionItemInput {
+  collectionUri: string;
+  itemUri: string;
+  actorUri: string;
+  dataset: string;
+}
+
+export const ActivityPubConversationContextService = {
   name: 'activitypub.conversation-context',
 
   settings: {
@@ -43,15 +135,15 @@ module.exports = {
 
   dependencies: ['activitypub.collections-registry', 'activitypub.collection', 'auth.account'],
 
-  async started() {
+  async started(this: ConversationContextServiceThis) {
     await this.broker.call('activitypub.collections-registry.register', this.settings.postCollectionOptions);
     await this.broker.call('activitypub.collections-registry.register', this.settings.historyCollectionOptions);
   },
 
   events: {
     'activitypub.outbox.posted': {
-      async handler(ctx) {
-        const activity = ctx.params?.activity;
+      async handler(this: ConversationContextServiceThis, ctx: ConversationContext) {
+        const activity = ctx.params?.activity as LdObject | null | undefined;
         if (!activity || typeof activity !== 'object') return;
 
         const activityType = this.getActivityType(activity);
@@ -60,7 +152,9 @@ module.exports = {
         const actorUri = this.getActorUri(activity);
         if (!actorUri) return;
 
-        const account = await ctx.call('auth.account.findByWebId', { webId: actorUri }).catch(() => null);
+        const account = await ctx
+          .call<{ username?: string } | null>('auth.account.findByWebId', { webId: actorUri })
+          .catch(() => null);
         if (!account?.username) return;
 
         const object = this.getObject(activity);
@@ -125,7 +219,7 @@ module.exports = {
           }
         } catch (error) {
           this.logger.warn('[conversation-context] failed to update conversation collections', {
-            error: error?.message,
+            error: (error as Error | null | undefined)?.message,
             activityType,
             actorUri,
             rootObjectUri
@@ -136,7 +230,7 @@ module.exports = {
   },
 
   methods: {
-    getActivityType(activity) {
+    getActivityType(activity: LdObject) {
       const raw = activity?.type || activity?.['@type'];
       if (Array.isArray(raw)) {
         return typeof raw[0] === 'string' ? raw[0] : '';
@@ -144,8 +238,8 @@ module.exports = {
       return typeof raw === 'string' ? raw : '';
     },
 
-    getActorUri(activity) {
-      const actor = activity?.actor;
+    getActorUri(activity: LdObject) {
+      const actor = activity?.actor as string | LdObject | null | undefined;
       if (typeof actor === 'string' && actor.trim().length > 0) return actor;
       if (actor && typeof actor === 'object') {
         const id = actor.id || actor['@id'];
@@ -154,57 +248,57 @@ module.exports = {
       return null;
     },
 
-    getObject(activity) {
-      const object = activity?.object;
+    getObject(activity: LdObject) {
+      const object = activity?.object as ActivityObject | unknown[] | undefined;
       if (!object) return null;
       if (typeof object === 'string') return object;
       if (typeof object === 'object' && !Array.isArray(object)) return object;
       return null;
     },
 
-    getObjectUri(value) {
+    getObjectUri(value: unknown) {
       if (typeof value === 'string') {
         const trimmed = value.trim();
         return trimmed.length > 0 ? trimmed : null;
       }
       if (value && typeof value === 'object') {
-        const id = value.id || value['@id'];
+        const id = (value as LdObject).id || (value as LdObject)['@id'];
         if (typeof id === 'string' && id.trim().length > 0) return id;
       }
       return null;
     },
 
-    isNoteLikeObject(value) {
+    isNoteLikeObject(value: unknown) {
       if (!value || typeof value !== 'object') return false;
-      const raw = value.type || value['@type'];
+      const raw = (value as LdObject).type || (value as LdObject)['@type'];
       if (typeof raw === 'string') return NOTE_LIKE_TYPES.has(raw);
       if (Array.isArray(raw)) return raw.some(type => typeof type === 'string' && NOTE_LIKE_TYPES.has(type));
       return false;
     },
 
-    extractContextCollectionUri(object) {
+    extractContextCollectionUri(object: unknown) {
       if (!object || typeof object !== 'object') return null;
-      const context = object.context;
+      const context = (object as LdObject).context;
       if (typeof context === 'string' && context.trim().length > 0) return context;
       if (context && typeof context === 'object') {
-        const id = context.id || context['@id'];
+        const id = (context as LdObject).id || (context as LdObject)['@id'];
         if (typeof id === 'string' && id.trim().length > 0) return id;
       }
       return null;
     },
 
-    extractInReplyToUri(object) {
+    extractInReplyToUri(object: unknown) {
       if (!object || typeof object !== 'object') return null;
-      const inReplyTo = object.inReplyTo;
+      const inReplyTo = (object as LdObject).inReplyTo;
       if (typeof inReplyTo === 'string' && inReplyTo.trim().length > 0) return inReplyTo;
       if (inReplyTo && typeof inReplyTo === 'object') {
-        const id = inReplyTo.id || inReplyTo['@id'];
+        const id = (inReplyTo as LdObject).id || (inReplyTo as LdObject)['@id'];
         if (typeof id === 'string' && id.trim().length > 0) return id;
       }
       return null;
     },
 
-    deriveRootFromContextCollection(contextCollectionUri) {
+    deriveRootFromContextCollection(contextCollectionUri: unknown) {
       if (typeof contextCollectionUri !== 'string') return null;
       const normalized = contextCollectionUri.trim().replace(/\/$/, '');
       if (normalized.endsWith('/context')) {
@@ -213,7 +307,12 @@ module.exports = {
       return null;
     },
 
-    async resolveConversationRootUri(ctx, { activity, object, objectUri, actorUri, dataset }) {
+    async resolveConversationRootUri(
+      this: ConversationContextServiceThis,
+      ctx: ConversationContext,
+      // eslint-disable-next-line @typescript-eslint/no-unused-vars -- actorUri is passed though unused here
+      { activity, object, objectUri, actorUri, dataset }: RootInput
+    ) {
       if (this.isNoteLikeObject(object) && objectUri) {
         const contextCollectionUri = this.extractContextCollectionUri(object);
         const rootFromContext = this.deriveRootFromContextCollection(contextCollectionUri);
@@ -259,8 +358,8 @@ module.exports = {
       return candidateObjectUri;
     },
 
-    async loadResource(ctx, resourceUri, dataset) {
-      return ctx.call(
+    async loadResource(ctx: ConversationContext, resourceUri: string, dataset: string) {
+      return ctx.call<LdObject | null | undefined>(
         'ldp.resource.get',
         {
           resourceUri,
@@ -271,10 +370,16 @@ module.exports = {
       );
     },
 
-    async ensureConversationCollections(ctx, rootObjectUri, actorUri, dataset) {
+    async ensureConversationCollections(
+      this: ConversationContextServiceThis,
+      ctx: ConversationContext,
+      rootObjectUri: string,
+      actorUri: string,
+      dataset: string
+    ) {
       const contextCollectionUri = await retryWithBackoff(
         async () =>
-          ctx.call(
+          ctx.call<string>(
             'activitypub.collections-registry.createAndAttachCollection',
             {
               objectUri: rootObjectUri,
@@ -286,13 +391,13 @@ module.exports = {
           maxRetries: 3,
           baseDelayMs: 100,
           maxDelayMs: 1500,
-          retryIf: err => err?.code === 429 || err?.code >= 500
+          retryIf: (err: unknown) => (err as CodedError)?.code === 429 || (err as CodedError)?.code >= 500
         }
       );
 
       const historyCollectionUri = await retryWithBackoff(
         async () =>
-          ctx.call(
+          ctx.call<string>(
             'activitypub.collections-registry.createAndAttachCollection',
             {
               objectUri: rootObjectUri,
@@ -304,7 +409,7 @@ module.exports = {
           maxRetries: 3,
           baseDelayMs: 100,
           maxDelayMs: 1500,
-          retryIf: err => err?.code === 429 || err?.code >= 500
+          retryIf: (err: unknown) => (err as CodedError)?.code === 429 || (err as CodedError)?.code >= 500
         }
       );
 
@@ -318,7 +423,7 @@ module.exports = {
       return { contextCollectionUri, historyCollectionUri };
     },
 
-    async awaitPersistedCollection(ctx, collectionUri, actorUri, dataset) {
+    async awaitPersistedCollection(ctx: ConversationContext, collectionUri: string, actorUri: string, dataset: string) {
       // Read-only, bounded verification: do not create a duplicate collection
       // or infer existence from a registry URI. No global account scans.
       for (let attempt = 0; attempt < 10; attempt += 1) {
@@ -330,12 +435,16 @@ module.exports = {
         if (exists === true) return;
         if (attempt < 9) await new Promise(resolve => setTimeout(resolve, Math.min(50 * (attempt + 1), 300)));
       }
-      const error = new Error('Conversation collection was not durably created before use');
+      const error: Error & { code?: string } = new Error('Conversation collection was not durably created before use');
       error.code = 'CONVERSATION_COLLECTION_NOT_READY';
       throw error;
     },
 
-    async attachHistoryPointer(ctx, { contextCollectionUri, historyCollectionUri, dataset }) {
+    async attachHistoryPointer(
+      this: ConversationContextServiceThis,
+      ctx: ConversationContext,
+      { contextCollectionUri, historyCollectionUri, dataset }: { contextCollectionUri: string; historyCollectionUri: string; dataset: string }
+    ) {
       await retryWithBackoff(
         async () =>
           ctx.call(
@@ -357,13 +466,13 @@ module.exports = {
           maxRetries: 2,
           baseDelayMs: 50,
           maxDelayMs: 500,
-          retryIf: err => err?.code === 429 || err?.code >= 500
+          retryIf: (err: unknown) => (err as CodedError)?.code === 429 || (err as CodedError)?.code >= 500
         }
       ).catch(error => {
         this.logger.debug('[conversation-context] failed to attach history pointer', {
           contextCollectionUri,
           historyCollectionUri,
-          error: error?.message
+          error: (error as Error | null | undefined)?.message
         });
       });
     },
@@ -378,7 +487,11 @@ module.exports = {
      * is never overwritten by a replier who happens to trigger collection
      * initialisation first.
      */
-    async attachContextCollectionAttributedTo(ctx, { contextCollectionUri, actorUri, dataset }) {
+    async attachContextCollectionAttributedTo(
+      this: ConversationContextServiceThis,
+      ctx: ConversationContext,
+      { contextCollectionUri, actorUri, dataset }: { contextCollectionUri: string; actorUri: string; dataset: string }
+    ) {
       await retryWithBackoff(
         async () =>
           ctx.call(
@@ -396,22 +509,22 @@ module.exports = {
           maxRetries: 2,
           baseDelayMs: 50,
           maxDelayMs: 500,
-          retryIf: err => err?.code === 429 || err?.code >= 500
+          retryIf: (err: unknown) => (err as CodedError)?.code === 429 || (err as CodedError)?.code >= 500
         }
       ).catch(error => {
         this.logger.debug('[conversation-context] failed to attach attributedTo to context collection', {
           contextCollectionUri,
           actorUri,
-          error: error?.message
+          error: (error as Error | null | undefined)?.message
         });
       });
     },
 
-    async addCollectionItem(ctx, { collectionUri, itemUri, actorUri, dataset }) {
+    async addCollectionItem(ctx: ConversationContext, { collectionUri, itemUri, actorUri, dataset }: CollectionItemInput) {
       await retryWithBackoff(
         async () => {
           const alreadyPresent = await ctx
-            .call('activitypub.collection.includes', { collectionUri, itemUri }, { meta: { webId: actorUri, dataset } })
+            .call<boolean>('activitypub.collection.includes', { collectionUri, itemUri }, { meta: { webId: actorUri, dataset } })
             .catch(() => false);
 
           if (alreadyPresent) return;
@@ -426,9 +539,12 @@ module.exports = {
           maxRetries: 3,
           baseDelayMs: 100,
           maxDelayMs: 1000,
-          retryIf: err => err?.code === 429 || err?.code >= 500
+          retryIf: (err: unknown) => (err as CodedError)?.code === 429 || (err as CodedError)?.code >= 500
         }
       );
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default ActivityPubConversationContextService;

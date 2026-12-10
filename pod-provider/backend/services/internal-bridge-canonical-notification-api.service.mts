@@ -1,10 +1,23 @@
-'use strict';
+import crypto from 'crypto';
+import { createRequire } from 'node:module';
+import moleculer from 'moleculer';
+import moleculerWeb from 'moleculer-web';
+import { didOfActorRef, splitAtprotoRecipients } from '../lib/atproto-block-enforcement.mts';
 
-const crypto = require('crypto');
-const { MoleculerError } = require('moleculer').Errors;
-const { Errors: WebErrors } = require('moleculer-web');
-const CONFIG = require('../config/config');
-const { didOfActorRef, splitAtprotoRecipients } = require('../lib/atproto-block-enforcement.mts');
+/**
+ * moleculer-web's errors, as the route hook uses them. Its declarations give UnAuthorizedError two parameters;
+ * the hook passes a third, which the constructor ignores.
+ */
+interface WebErrorsUsed {
+  UnAuthorizedError: new (type: string, data: unknown, message: string) => Error;
+  ERR_INVALID_TOKEN: string;
+}
+
+const require = createRequire(import.meta.url);
+const { MoleculerError } = moleculer.Errors;
+const { Errors: WebErrors } = moleculerWeb as unknown as { Errors: WebErrorsUsed };
+// config/config.js is still CommonJS.
+const CONFIG = require('../config/config.js') as { BASE_URL?: string };
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -34,11 +47,85 @@ const AS_CONTEXT = 'https://www.w3.org/ns/activitystreams';
 // Max actor URI length to accept (prevents excessively large inputs)
 const MAX_URI_LENGTH = 2048;
 
+/** A JSON-LD resource or reference, as the methods read it. */
+type LdObject = Record<string, unknown>;
+/** A canonical actor reference (CanonicalV1ActorRef), as the sidecar sends it. */
+interface ActorRef {
+  activityPubActorUri?: string;
+  webId?: string;
+  did?: unknown;
+  handle?: unknown;
+}
+/** A canonical object reference, as the sidecar sends it. */
+interface ObjectRef {
+  activityPubObjectId?: string;
+  canonicalUrl?: string;
+}
+/** A canonical notification, as the sidecar posts it. */
+interface CanonicalPayload {
+  canonicalIntentId?: unknown;
+  kind?: unknown;
+  sourceProtocol?: unknown;
+  actor?: unknown;
+  createdAt?: unknown;
+  subject?: unknown;
+  object?: unknown;
+  mentions?: unknown;
+  recipient?: unknown;
+  content?: { text?: string; html?: string } | null;
+  text?: unknown;
+}
+/** An error as a Moleculer call throws it. */
+interface ErrorLike {
+  message?: string;
+  code?: unknown;
+  type?: unknown;
+}
+/** The parts of a Moleculer Context the action and the methods use. */
+interface NotificationContext {
+  params?: CanonicalPayload;
+  meta: { $statusCode?: number; $responseHeaders?: Record<string, string> };
+  call: <T = unknown>(
+    action: string,
+    params: Record<string, unknown>,
+    opts?: { meta: Record<string, unknown> }
+  ) => Promise<T>;
+}
+/** An HTTP request, as the route hook reads it. */
+interface RouteRequest {
+  headers: Record<string, string | undefined>;
+}
+/** A log method of the service's logger. */
+type LogMethod = (message: string, details?: Record<string, unknown>) => void;
+/** The parts of the service the action, the methods, created() and started() use. */
+interface NotificationServiceThis {
+  settings: { auth: { bearerToken: string }; routePath: string; dedupeMaxEntries: number; baseUrl: string };
+  processedIds: Set<string>;
+  broker: { call: (action: string, params?: object, opts?: object) => Promise<unknown> };
+  logger: { info: LogMethod; warn: LogMethod; error: LogMethod; debug: LogMethod };
+  parseBearerToken: (authHeader: string) => string | null;
+  safeTokenEquals: (expected: string, provided: string | null) => boolean;
+  isHttpUrl: (value: unknown) => boolean;
+  isValidIso8601: (value: unknown) => boolean;
+  trimDedupeSet: () => void;
+  resolveActorUri: (ctx: NotificationContext, actorRef: unknown) => Promise<string | null>;
+  resolveLocalRecipients: (ctx: NotificationContext, payload: CanonicalPayload) => Promise<string[]>;
+  resolveObjectOwner: (ctx: NotificationContext, objectRef: unknown) => Promise<string | null>;
+  buildBridgeActivity: (payload: CanonicalPayload, recipientWebId: string, actorUri: string) => LdObject;
+  extractObjectId: (objectRef: unknown) => string | null;
+  deliverToLocalInboxes: (
+    ctx: NotificationContext,
+    payload: CanonicalPayload,
+    localRecipients: string[],
+    actorUri: string
+  ) => Promise<string[]>;
+}
+
 // ---------------------------------------------------------------------------
 // Service definition
 // ---------------------------------------------------------------------------
 
-module.exports = {
+export const InternalBridgeCanonicalNotificationApiService = {
   name: 'internal-bridge-canonical-notification-api',
 
   dependencies: ['api', 'activitypub.actor', 'activitypub.inbox', 'internal-identity-projection'],
@@ -52,12 +139,12 @@ module.exports = {
     baseUrl: (CONFIG.BASE_URL || process.env.SEMAPPS_HOME_URL || '').replace(/\/$/, '')
   },
 
-  created() {
+  created(this: NotificationServiceThis) {
     // In-memory idempotency set. Capped at dedupeMaxEntries to prevent unbounded growth.
     this.processedIds = new Set();
   },
 
-  async started() {
+  async started(this: NotificationServiceThis) {
     const bearerToken = this.settings.auth.bearerToken;
 
     if (!bearerToken) {
@@ -77,7 +164,7 @@ module.exports = {
         authorization: false,
         authentication: false,
         bodyParsers: { json: { strict: false, limit: '256kb' } },
-        onBeforeCall: (ctx, route, req) => {
+        onBeforeCall: (ctx: NotificationContext, route: unknown, req: RouteRequest) => {
           const authHeader = (req.headers.authorization || req.headers.Authorization || '').trim();
           const token = this.parseBearerToken(authHeader);
           if (!this.safeTokenEquals(bearerToken, token)) {
@@ -104,8 +191,8 @@ module.exports = {
 
   actions: {
     ingest: {
-      async handler(ctx) {
-        const params = ctx.params || {};
+      async handler(this: NotificationServiceThis, ctx: NotificationContext) {
+        const params: CanonicalPayload = ctx.params || {};
 
         // --------------- Validate required fields ---------------
         const canonicalIntentId = String(params.canonicalIntentId || '').trim();
@@ -156,7 +243,7 @@ module.exports = {
 
         // --------------- Resolve recipients and deliver ---------------
         let delivered = false;
-        let deliveredRecipients = [];
+        let deliveredRecipients: string[] = [];
 
         try {
           const actorUri = await this.resolveActorUri(ctx, params.actor);
@@ -190,7 +277,7 @@ module.exports = {
           this.logger.error('[CanonicalNotificationApi] Delivery error', {
             canonicalIntentId,
             kind,
-            error: err?.message || String(err)
+            error: (err as ErrorLike | null | undefined)?.message || String(err)
           });
         }
 
@@ -222,15 +309,15 @@ module.exports = {
     // Auth helpers
     // ---------------------------------------------------------------------------
 
-    parseBearerToken(authHeader) {
+    parseBearerToken(authHeader: string) {
       if (!authHeader || typeof authHeader !== 'string') return null;
       // Case-insensitive Bearer scheme; single non-whitespace token value
       const match = /^Bearer\s+(\S+)$/i.exec(authHeader.trim());
       if (!match) return null;
-      return match[1];
+      return match[1] as string;
     },
 
-    safeTokenEquals(expected, provided) {
+    safeTokenEquals(expected: string, provided: string | null) {
       if (!expected || !provided) return false;
       const exp = Buffer.from(String(expected), 'utf8');
       const got = Buffer.from(String(provided), 'utf8');
@@ -250,14 +337,14 @@ module.exports = {
     // Validation helpers
     // ---------------------------------------------------------------------------
 
-    isHttpUrl(value) {
+    isHttpUrl(value: unknown): value is string {
       if (!value || typeof value !== 'string') return false;
       if (value.length > MAX_URI_LENGTH) return false;
       const trimmed = value.trim();
       return trimmed.startsWith('http://') || trimmed.startsWith('https://');
     },
 
-    isValidIso8601(value) {
+    isValidIso8601(value: unknown) {
       if (!value || typeof value !== 'string') return false;
       return !Number.isNaN(Date.parse(value));
     },
@@ -266,10 +353,10 @@ module.exports = {
     // Idempotency set management
     // ---------------------------------------------------------------------------
 
-    trimDedupeSet() {
+    trimDedupeSet(this: NotificationServiceThis) {
       const max = this.settings.dedupeMaxEntries;
       while (this.processedIds.size > max) {
-        const oldest = this.processedIds.values().next().value;
+        const oldest = this.processedIds.values().next().value as string;
         this.processedIds.delete(oldest);
       }
     },
@@ -278,25 +365,28 @@ module.exports = {
     // Actor URI resolution: ATProto actor → ActivityPub actor URI
     // ---------------------------------------------------------------------------
 
-    async resolveActorUri(ctx, actorRef) {
+    async resolveActorUri(this: NotificationServiceThis, ctx: NotificationContext, actorRef: unknown) {
       if (!actorRef || typeof actorRef !== 'object') return null;
 
       // 1. Native AP actor – use directly
-      const apUri = actorRef.activityPubActorUri || actorRef.webId;
+      const apUri = (actorRef as ActorRef).activityPubActorUri || (actorRef as ActorRef).webId;
       if (apUri && this.isHttpUrl(apUri)) return apUri.trim();
 
       // 2. Have a DID – look up projection
-      const did = typeof actorRef.did === 'string' ? actorRef.did.trim() : null;
+      const did = typeof (actorRef as ActorRef).did === 'string' ? ((actorRef as ActorRef).did as string).trim() : null;
       if (did) {
         try {
-          const proj = await ctx.call('internal-identity-projection.getByDid', { atprotoDid: did });
+          const proj = await ctx.call<{ activityPubActorId?: string } | null | undefined>(
+            'internal-identity-projection.getByDid',
+            { atprotoDid: did }
+          );
           if (proj?.activityPubActorId && this.isHttpUrl(proj.activityPubActorId)) {
             return proj.activityPubActorId;
           }
         } catch (err) {
           this.logger.debug('[CanonicalNotificationApi] Projection lookup by DID failed', {
             did,
-            error: err?.message
+            error: (err as ErrorLike | null | undefined)?.message
           });
         }
         // Fallback: canonical bsky.app profile URL for the DID (treated as remote AP actor)
@@ -304,10 +394,11 @@ module.exports = {
       }
 
       // 3. Have a handle – look up projection
-      const handle = typeof actorRef.handle === 'string' ? actorRef.handle.trim().toLowerCase() : null;
+      const handle =
+        typeof (actorRef as ActorRef).handle === 'string' ? ((actorRef as ActorRef).handle as string).trim().toLowerCase() : null;
       if (handle) {
         try {
-          const proj = await ctx.call('internal-identity-projection.getByHandle', {
+          const proj = await ctx.call<{ activityPubActorId?: string } | null | undefined>('internal-identity-projection.getByHandle', {
             atprotoHandle: handle
           });
           if (proj?.activityPubActorId && this.isHttpUrl(proj.activityPubActorId)) {
@@ -316,7 +407,7 @@ module.exports = {
         } catch (err) {
           this.logger.debug('[CanonicalNotificationApi] Projection lookup by handle failed', {
             handle,
-            error: err?.message
+            error: (err as ErrorLike | null | undefined)?.message
           });
         }
         return `https://bsky.app/profile/${encodeURIComponent(handle)}`;
@@ -333,16 +424,16 @@ module.exports = {
     // Local recipient resolution (kind-specific)
     // ---------------------------------------------------------------------------
 
-    async resolveLocalRecipients(ctx, payload) {
+    async resolveLocalRecipients(this: NotificationServiceThis, ctx: NotificationContext, payload: CanonicalPayload) {
       const kind = payload.kind;
-      const candidates = new Set();
+      const candidates = new Set<string>();
 
       try {
         if (kind === 'FollowAdd') {
           // subject is the CanonicalV1ActorRef of the person being followed
           const subjectRef = payload.subject;
           if (subjectRef && typeof subjectRef === 'object') {
-            const subjectUri = subjectRef.activityPubActorUri || subjectRef.webId;
+            const subjectUri = (subjectRef as ActorRef).activityPubActorUri || (subjectRef as ActorRef).webId;
             if (subjectUri && this.isHttpUrl(subjectUri)) candidates.add(subjectUri.trim());
           } else if (typeof subjectRef === 'string' && this.isHttpUrl(subjectRef)) {
             // Backwards-compat: accept plain strings sent by older sidecar versions
@@ -366,7 +457,7 @@ module.exports = {
           // Recipient is a CanonicalActorRef describing the intended receiver
           const recipientRef = payload.recipient;
           if (recipientRef && typeof recipientRef === 'object' && !Array.isArray(recipientRef)) {
-            const recipientUri = recipientRef.activityPubActorUri || recipientRef.webId;
+            const recipientUri = (recipientRef as ActorRef).activityPubActorUri || (recipientRef as ActorRef).webId;
             if (recipientUri && typeof recipientUri === 'string' && this.isHttpUrl(recipientUri)) {
               candidates.add(recipientUri.trim());
             }
@@ -375,19 +466,19 @@ module.exports = {
       } catch (err) {
         this.logger.warn('[CanonicalNotificationApi] resolveLocalRecipients error', {
           kind,
-          error: err?.message || String(err)
+          error: (err as ErrorLike | null | undefined)?.message || String(err)
         });
       }
 
-      const locals = [];
+      const locals: string[] = [];
       for (const actorUri of candidates) {
         try {
-          const isLocal = await ctx.call('activitypub.actor.isLocal', { actorUri });
+          const isLocal = await ctx.call<boolean>('activitypub.actor.isLocal', { actorUri });
           if (isLocal) locals.push(actorUri);
         } catch (err) {
           this.logger.warn('[CanonicalNotificationApi] isLocal check failed', {
             actorUri,
-            error: err?.message || String(err)
+            error: (err as ErrorLike | null | undefined)?.message || String(err)
           });
         }
       }
@@ -399,14 +490,14 @@ module.exports = {
     // For ReactionAdd / ShareAdd: find post owner from object reference
     // ---------------------------------------------------------------------------
 
-    async resolveObjectOwner(ctx, objectRef) {
+    async resolveObjectOwner(this: NotificationServiceThis, ctx: NotificationContext, objectRef: unknown) {
       if (!objectRef || typeof objectRef !== 'object') return null;
 
-      const apId = objectRef.activityPubObjectId;
+      const apId = (objectRef as ObjectRef).activityPubObjectId;
       if (!apId || !this.isHttpUrl(apId)) return null;
 
       try {
-        const resource = await ctx.call('ldp.resource.get', {
+        const resource = await ctx.call<LdObject | null | undefined>('ldp.resource.get', {
           resourceUri: apId,
           accept: 'application/ld+json',
           webId: 'system'
@@ -421,7 +512,7 @@ module.exports = {
 
         if (typeof attr === 'string' && this.isHttpUrl(attr)) return attr;
         if (attr && typeof attr === 'object') {
-          const id = attr['@id'] || attr.id;
+          const id = (attr as LdObject)['@id'] || (attr as LdObject).id;
           if (typeof id === 'string' && this.isHttpUrl(id)) return id;
         }
         // Array form
@@ -429,7 +520,7 @@ module.exports = {
           for (const a of attr) {
             if (typeof a === 'string' && this.isHttpUrl(a)) return a;
             if (a && typeof a === 'object') {
-              const id = a['@id'] || a.id;
+              const id = (a as LdObject)['@id'] || (a as LdObject).id;
               if (typeof id === 'string' && this.isHttpUrl(id)) return id;
             }
           }
@@ -437,7 +528,7 @@ module.exports = {
       } catch (err) {
         this.logger.warn('[CanonicalNotificationApi] resolveObjectOwner failed', {
           apId,
-          error: err?.message || String(err)
+          error: (err as ErrorLike | null | undefined)?.message || String(err)
         });
       }
 
@@ -448,14 +539,14 @@ module.exports = {
     // Bridge activity construction
     // ---------------------------------------------------------------------------
 
-    buildBridgeActivity(payload, recipientWebId, actorUri) {
+    buildBridgeActivity(this: NotificationServiceThis, payload: CanonicalPayload, recipientWebId: string, actorUri: string) {
       const { canonicalIntentId, kind, createdAt, object } = payload;
       const baseUrl = this.settings.baseUrl || 'http://localhost:3000';
 
       // Activity ID contains '#' so activitypub.inbox.post takes the transient path:
       // it emits activitypub.collection.added (for websocket/push delivery) without
       // attempting ldp.remote.store on an unresolvable URL.
-      const activityId = `${baseUrl}/_bridge/canonical/${encodeURIComponent(canonicalIntentId)}#event`;
+      const activityId = `${baseUrl}/_bridge/canonical/${encodeURIComponent(canonicalIntentId as string)}#event`;
 
       const base = {
         '@context': AS_CONTEXT,
@@ -499,7 +590,7 @@ module.exports = {
             (payload.content && typeof payload.content === 'object'
               ? payload.content.text || payload.content.html || ''
               : '') || '';
-          const noteId = `${baseUrl}/_bridge/canonical/${encodeURIComponent(canonicalIntentId)}#note`;
+          const noteId = `${baseUrl}/_bridge/canonical/${encodeURIComponent(canonicalIntentId as string)}#note`;
           const mentions = Array.isArray(payload.mentions)
             ? payload.mentions.filter(m => typeof m === 'string' && this.isHttpUrl(m))
             : [];
@@ -521,7 +612,7 @@ module.exports = {
 
         case 'DirectMessage': {
           const text = typeof payload.text === 'string' ? payload.text : '';
-          const noteId = `${baseUrl}/_bridge/canonical/${encodeURIComponent(canonicalIntentId)}#note`;
+          const noteId = `${baseUrl}/_bridge/canonical/${encodeURIComponent(canonicalIntentId as string)}#note`;
           return {
             ...base,
             type: 'Create',
@@ -546,9 +637,9 @@ module.exports = {
       }
     },
 
-    extractObjectId(objectRef) {
+    extractObjectId(this: NotificationServiceThis, objectRef: unknown) {
       if (!objectRef || typeof objectRef !== 'object') return null;
-      const id = objectRef.activityPubObjectId || objectRef.canonicalUrl;
+      const id = (objectRef as ObjectRef).activityPubObjectId || (objectRef as ObjectRef).canonicalUrl;
       return id && this.isHttpUrl(id) ? id : null;
     },
 
@@ -556,13 +647,19 @@ module.exports = {
     // Inbox delivery
     // ---------------------------------------------------------------------------
 
-    async deliverToLocalInboxes(ctx, payload, localRecipients, actorUri) {
-      const delivered = [];
+    async deliverToLocalInboxes(
+      this: NotificationServiceThis,
+      ctx: NotificationContext,
+      payload: CanonicalPayload,
+      localRecipients: string[],
+      actorUri: string
+    ) {
+      const delivered: string[] = [];
 
       for (const recipientWebId of localRecipients) {
         try {
           // Get local actor document to find their inbox URI
-          const actorDoc = await ctx.call('activitypub.actor.get', {
+          const actorDoc = await ctx.call<{ inbox?: string } | null | undefined>('activitypub.actor.get', {
             actorUri: recipientWebId,
             webId: 'system'
           });
@@ -604,9 +701,9 @@ module.exports = {
           this.logger.error('[CanonicalNotificationApi] Failed to deliver to inbox', {
             recipientWebId,
             kind: payload.kind,
-            error: err?.message || String(err),
-            code: err?.code,
-            type: err?.type
+            error: (err as ErrorLike | null | undefined)?.message || String(err),
+            code: (err as ErrorLike | null | undefined)?.code,
+            type: (err as ErrorLike | null | undefined)?.type
           });
           // Continue to next recipient; partial delivery is better than none
         }
@@ -616,3 +713,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default InternalBridgeCanonicalNotificationApiService;

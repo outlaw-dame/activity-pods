@@ -16,17 +16,25 @@ function record(value, keys) {
   if (!value || Object.getPrototypeOf(value) !== Object.prototype ||
       Object.keys(value).sort().join(',') !== [...keys].sort().join(',')) refuse();
 }
-function uri(value, fragment = false) {
+function uri(value, fragment = false, rdfClass = false) {
   if (typeof value !== 'string' || value.length > 2048 || /[\s<>"{}|^`\\]/u.test(value)) refuse();
   let parsed;
   try { parsed = new URL(value); } catch { refuse(); }
-  if (parsed.protocol !== 'https:' || parsed.href !== value || parsed.username ||
+  // RDF class identifiers are not network fetch destinations: common FOAF
+  // and other vocabularies legitimately use http: IRIs. Documents remain HTTPS.
+  if ((!rdfClass && parsed.protocol !== 'https:') ||
+      (rdfClass && !['http:', 'https:'].includes(parsed.protocol)) || parsed.href !== value || parsed.username ||
       parsed.password || (!fragment && parsed.hash)) refuse();
   return value;
 }
 function list(value, max, convert) {
   if (!Array.isArray(value) || value.length > max) refuse();
-  return value.map(convert);
+  const result = [];
+  for (let i = 0; i < value.length; i++) {
+    if (!Object.hasOwn(value, i)) refuse();
+    result.push(convert(value[i]));
+  }
+  return result;
 }
 function unique(values) {
   if (new Set(values).size !== values.length) refuse();
@@ -47,6 +55,7 @@ function normalizeHostedManifest(input, { appUri, returnUri } = {}) {
   const redirectUris = unique(list(input.redirectUris, 32, v => uri(v)));
   if (!redirectUris.includes(callbackUri) || new URL(callbackUri).origin !== new URL(app).origin) refuse();
   const all = [], groupIds = [], needs = [], required = [], optional = [];
+  const shapeDefinitions = new Map(), classTrees = new Map();
   const modes = new Set(['acl:Read','acl:Append','acl:Write','acl:Control']);
   const groups = list(input.groups, 32, group => {
     record(group, ['uri','necessity','rights','needs']);
@@ -67,14 +76,22 @@ function normalizeHostedManifest(input, { appUri, returnUri } = {}) {
       }));
       if (!accessModes.length) refuse();
       const item = { uri: uri(need.uri, true), shapeTreeUri: uri(need.shapeTreeUri, true),
-        shapeUri: uri(need.shapeUri, true), classUri: uri(need.classUri, true),
+        shapeUri: uri(need.shapeUri, true), classUri: uri(need.classUri, true, true),
         accessModes, scope: need.scope };
+      const definition = JSON.stringify([item.shapeUri, item.classUri]);
+      if (shapeDefinitions.has(item.shapeTreeUri) && shapeDefinitions.get(item.shapeTreeUri) !== definition) refuse();
+      // v2.1 data registration paths derive from class and are bound to one
+      // Shape Tree. Don't silently alias distinct trees onto one container.
+      if (classTrees.has(item.classUri) && classTrees.get(item.classUri) !== item.shapeTreeUri) refuse();
+      shapeDefinitions.set(item.shapeTreeUri, definition); classTrees.set(item.classUri, item.shapeTreeUri);
       needs.push(item.uri);
+      if (needs.length > 128) refuse();
       return item;
     }).sort((a,b) => a.uri < b.uri ? -1 : a.uri > b.uri ? 1 : 0);
     const ids = [...rights, ...data.map(n => n.uri)];
     if (!ids.length) refuse();
     groupIds.push(groupUri); all.push(...ids);
+    if (all.length > 128) refuse();
     (group.necessity === 'required' ? required : optional).push(...ids);
     return { uri: groupUri, necessity: group.necessity, rights, needs: data };
   }).sort((a,b) => a.uri < b.uri ? -1 : a.uri > b.uri ? 1 : 0);

@@ -53,3 +53,18 @@ test('reject forged revision, missing required selection, or unknown permissions
   assert.throws(()=>assertHostedSelection(a,{...input,acceptedSpecialRights:['apods:ReadInbox','apods:PostOutbox']}));
   assert.throws(()=>assertHostedSelection(a,{...input,acceptedAccessNeeds:['https://other.example/need']}));
 });
+
+test('preserve HTTP RDF class identity without allowing HTTP fetch documents',()=>{
+  const input=fixture();input.groups[1].needs[0].classUri='http://xmlns.com/foaf/0.1/Person';
+  assert.equal(normalizeHostedManifest(input).manifest.groups[0].needs[0].classUri,'http://xmlns.com/foaf/0.1/Person');
+  input.groups[1].needs[0].shapeUri='http://shapes.example/shape';
+  assert.throws(()=>normalizeHostedManifest(input));
+});
+test('reject conflicting shape or class mappings and sparse arrays',()=>{
+  const a=fixture(),need=a.groups[1].needs[0];
+  a.groups[1].needs.push({...need,uri:app+'/need2',shapeUri:'https://other.example/shape'});
+  assert.throws(()=>normalizeHostedManifest(a));
+  a.groups[1].needs[1]={...need,uri:app+'/need2',shapeTreeUri:'https://other.example/tree'};
+  assert.throws(()=>normalizeHostedManifest(a));
+  const sparse=fixture();delete sparse.groups[1];assert.throws(()=>normalizeHostedManifest(sparse));
+});

@@ -35,15 +35,15 @@ const { JsonLdService } = require('@semapps/jsonld');
 const { OntologiesService, as, dc, pair } = require('@semapps/ontologies');
 const { LdpService } = require('@semapps/ldp');
 const { WebAclService, WebAclMiddleware, CacherMiddleware } = require('@semapps/webacl');
-const LdpWritePermissionsMiddleware = require('../middlewares/ldp-write-permissions');
-const ApdmDatasetExistGuardCacheMiddleware = require('../middlewares/apdm-dataset-exist-guard-cache');
+const { LdpWritePermissionsMiddleware } = require('../middlewares/ldp-write-permissions.mts');
+const { ApdmDatasetExistGuardCacheMiddleware } = require('../middlewares/apdm-dataset-exist-guard-cache.mts');
 const { fork } = require('child_process');
 const {
   IndexedRedisCacher,
   CACHE_METADATA_KEY,
   INDEXED_CACHE_KIND,
   INDEXED_PREFIX_SUFFIX
-} = require('../lib/indexed-redis-cacher');
+} = require('../lib/indexed-redis-cacher.mts');
 
 const { values: args } = parseArgs({
   options: {

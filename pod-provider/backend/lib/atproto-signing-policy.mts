@@ -14,10 +14,11 @@
  *  - a PLC update operation is signed only when its bytes are exactly the
  *    operation one allowlisted transition makes from the DID's current state,
  *    read by the signer itself from the PLC directory's audit log
- *    (assertAuthorizedPlcUpdate): insert the user's recovery key at index 0,
- *    replace it after a fresh re-authentication, rotate one of our own keys,
- *    move the PDS at the user's request, or change the handle. Anything else
- *    (a tombstone, an extra key, a changed service, a stale prev) is refused.
+ *    (assertAuthorizedPlcUpdate): add a key of the user's at index 0, or
+ *    directly after ours, replace a key of the user's after a fresh
+ *    re-authentication, rotate one of our own keys, move the PDS at the user's
+ *    request, or change the handle. Anything else (a tombstone, a removed key,
+ *    a changed service, a stale prev) is refused.
  *
  * Ported from the signing policy of PR #107, adapted to the commits master
  * signs (real DAG-CBOR v3 commits from the signed repository store).
@@ -402,18 +403,27 @@ export interface PlcCurrentState {
 }
 
 /**
- * The transitions a provider-signed PLC update may make. The user's recovery key is never held by the provider: it
- * is only named, by its public did:key.
+ * The transitions a provider-signed PLC update may make. A key of the user's is never held by the provider: the user
+ * makes it on their own machine (goat, plc-touch) and it is only named here, by its public did:key.
+ *
+ *  - add-recovery-key: the user's key at rotationKeys index 0, above ours (goat account plc add-rotation-key --first);
+ *  - append-user-key: the user's key directly after ours, ours being the last key (add-rotation-key without --first,
+ *    which appends to the list);
+ *  - replace-recovery-key: one key of the user's replaced by another in the same place (replacedKey; when omitted, the
+ *    single key above ours);
+ *  - rotate-provider-key, move-pds (optionally with the new host's handle), update-handle.
  */
 export type PlcUpdateTransition =
   | { kind: 'add-recovery-key'; recoveryKey: string }
-  | { kind: 'replace-recovery-key'; recoveryKey: string; userReauthenticatedAt: string }
+  | { kind: 'append-user-key'; key: string }
+  | { kind: 'replace-recovery-key'; recoveryKey: string; replacedKey?: string; userReauthenticatedAt: string }
   | { kind: 'rotate-provider-key'; purpose: 'commit' | 'rotation'; newKey: string }
   | {
       kind: 'move-pds';
       endpoint: string;
       signingKey: string;
       rotationKey?: string;
+      handle?: string;
       userRequested: boolean;
       userReauthenticatedAt: string;
     }
@@ -421,6 +431,7 @@ export type PlcUpdateTransition =
 
 export const PLC_UPDATE_TRANSITIONS = [
   'add-recovery-key',
+  'append-user-key',
   'replace-recovery-key',
   'rotate-provider-key',
   'move-pds',
@@ -525,6 +536,17 @@ function requireRotationKey(value: unknown, label: string): string {
   return key;
 }
 
+/** Sets the handle: the first at:// alias is replaced, or one is put first. */
+function setHandle(op: PlcUnsignedOperation, handle: unknown): void {
+  if (typeof handle !== 'string' || handle.length > 253 || !HANDLE_RE.test(handle)) {
+    notAuthorized('The new handle is not a valid ATProto handle', 400);
+  }
+  const uri = `at://${handle}`;
+  const index = op.alsoKnownAs.findIndex(item => item.startsWith('at://'));
+  if (index < 0) op.alsoKnownAs.unshift(uri);
+  else op.alsoKnownAs[index] = uri;
+}
+
 /**
  * The exact operation one allowlisted transition makes from the DID's current state. Throws for any transition
  * outside the allowlist or whose preconditions do not hold. Both the caller that builds the operation and the signer
@@ -570,16 +592,30 @@ export function buildPlcUpdateOperation({
       base.rotationKeys = [recoveryKey, provider.rotationKey];
       break;
     }
+    case 'append-user-key': {
+      const key = requireRotationKey(transition.key, 'The added key');
+      if (ourIndex !== cur.rotationKeys.length - 1) {
+        notAuthorized('A key can only be added directly after the provider key when the provider key is last', 409);
+      }
+      if (ownKeys.has(key) || cur.rotationKeys.includes(key)) {
+        notAuthorized('The added key must be new and not one of the provider keys', 400);
+      }
+      base.rotationKeys = [...cur.rotationKeys, key];
+      break;
+    }
     case 'replace-recovery-key': {
       requireFreshReauth(transition.userReauthenticatedAt, now);
       const recoveryKey = requireRotationKey(transition.recoveryKey, 'The recovery key');
-      if (cur.rotationKeys.length !== 2 || ourIndex !== 1) {
-        notAuthorized('This DID has no single user recovery key above the provider to replace', 409);
+      const replaced =
+        transition.replacedKey ?? (cur.rotationKeys.length === 2 && ourIndex === 1 ? cur.rotationKeys[0] : undefined);
+      const index = typeof replaced === 'string' ? cur.rotationKeys.indexOf(replaced) : -1;
+      if (index < 0 || replaced === provider.rotationKey) {
+        notAuthorized('This DID has no such user key to replace', 409);
       }
-      if (ownKeys.has(recoveryKey) || recoveryKey === cur.rotationKeys[0]) {
-        notAuthorized('The new recovery key must differ from the current one and from the provider keys', 400);
+      if (ownKeys.has(recoveryKey) || cur.rotationKeys.includes(recoveryKey)) {
+        notAuthorized('The new key must differ from the current keys and from the provider keys', 400);
       }
-      base.rotationKeys = [recoveryKey, provider.rotationKey];
+      base.rotationKeys[index] = recoveryKey;
       break;
     }
     case 'rotate-provider-key': {
@@ -622,18 +658,13 @@ export function buildPlcUpdateOperation({
         }
         base.rotationKeys[ourIndex] = rotationKey;
       }
+      // A move usually comes with the new host's handle (its getRecommendedDidCredentials).
+      if (transition.handle !== undefined) setHandle(base, transition.handle);
       break;
     }
     case 'update-handle': {
       if (transition.userRequested !== true) notAuthorized('A handle change must be requested by the user');
-      const handle = transition.handle;
-      if (typeof handle !== 'string' || handle.length > 253 || !HANDLE_RE.test(handle)) {
-        notAuthorized('The new handle is not a valid ATProto handle', 400);
-      }
-      const uri = `at://${handle}`;
-      const index = base.alsoKnownAs.findIndex(item => item.startsWith('at://'));
-      if (index < 0) base.alsoKnownAs.unshift(uri);
-      else base.alsoKnownAs[index] = uri;
+      setHandle(base, transition.handle);
       break;
     }
     default:
@@ -692,4 +723,170 @@ export function assertAuthorizedPlcUpdate({
     notAuthorized('PLC operation does not exactly match the authorized transition');
   }
   return expected;
+}
+
+// ============================================================================
+// com.atproto.identity.signPlcOperation requests
+// ============================================================================
+
+/**
+ * The body of com.atproto.identity.signPlcOperation, as goat and the reference PDS send it: each field, when given,
+ * replaces that field of the DID's current state (the token is checked by the caller).
+ */
+export interface PlcRequestedUpdate {
+  rotationKeys?: unknown;
+  alsoKnownAs?: unknown;
+  verificationMethods?: unknown;
+  services?: unknown;
+}
+
+function invalidRequest(message: string): never {
+  return fail(message, 'InvalidRequest', 400);
+}
+
+function sameJson(left: unknown, right: unknown): boolean {
+  return encodeCanonicalCbor(left as CborValue).equals(encodeCanonicalCbor(right as CborValue));
+}
+
+function requestedStringArray(value: unknown, field: string): string[] | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (
+    !Array.isArray(value) ||
+    value.length > 20 ||
+    !value.every(item => typeof item === 'string' && item.length <= 512)
+  ) {
+    invalidRequest(`${field} must be an array of strings`);
+  }
+  return [...value];
+}
+
+function requestedServices(value: unknown): Record<string, PlcService> | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (!isPlainMap(value) || Object.keys(value).length > 20) invalidRequest('services must be an object');
+  const services: Record<string, PlcService> = {};
+  for (const [id, service] of Object.entries(value as Record<string, unknown>)) {
+    if (
+      !isPlainMap(service) ||
+      !hasExactKeys(service, ['type', 'endpoint']) ||
+      typeof service.type !== 'string' ||
+      typeof service.endpoint !== 'string'
+    ) {
+      invalidRequest('Each service must be exactly { type, endpoint }');
+    }
+    services[id] = { type: service.type, endpoint: service.endpoint };
+  }
+  return services;
+}
+
+function requestedMethods(value: unknown): Record<string, string> | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (!isStringMap(value) || Object.keys(value).length > 20) {
+    invalidRequest('verificationMethods must be an object of did:key strings');
+  }
+  return { ...value };
+}
+
+/**
+ * Reads a signPlcOperation request as one allowlisted transition from the DID's current state, and returns it with
+ * the exact operation it makes. The request is the document the user wants (each given field replaces the current
+ * one, as the reference PDS does); this host signs it only when one allowlisted transition makes exactly that
+ * document:
+ *  - only rotationKeys change: a key added at index 0 above ours (add-recovery-key), appended directly after ours
+ *    (append-user-key), or one key of the user's replaced in place (replace-recovery-key);
+ *  - only alsoKnownAs changes: a new handle (update-handle);
+ *  - services change: a PDS move with its signing key, and optionally the new host's rotation key in place of ours
+ *    and the new host's handle (move-pds).
+ * Anything else (a removed key, a new verification method without a move, a tombstone) is refused. Every one of
+ * these is the user's own request, made with a full-access session and the emailed token, which counts as the
+ * re-authentication the transitions need.
+ */
+export function plcTransitionForRequest({
+  current,
+  requested,
+  provider,
+  now = Date.now(),
+  production
+}: {
+  current: PlcCurrentState;
+  requested: PlcRequestedUpdate;
+  provider: PlcProviderKeys;
+  now?: number;
+  production?: boolean;
+}): { transition: PlcUpdateTransition; operation: PlcUnsignedOperation } {
+  assertPlcSignedOperationShape(current.operation);
+  const cur = current.operation;
+  const target = {
+    type: 'plc_operation',
+    rotationKeys: requestedStringArray(requested.rotationKeys, 'rotationKeys') ?? [...cur.rotationKeys],
+    verificationMethods: requestedMethods(requested.verificationMethods) ?? { ...cur.verificationMethods },
+    alsoKnownAs: requestedStringArray(requested.alsoKnownAs, 'alsoKnownAs') ?? [...cur.alsoKnownAs],
+    services: requestedServices(requested.services) ?? cur.services
+  };
+  const rotationChanged = !sameJson(target.rotationKeys, cur.rotationKeys);
+  const handleChanged = !sameJson(target.alsoKnownAs, cur.alsoKnownAs);
+  const methodsChanged = !sameJson(target.verificationMethods, cur.verificationMethods);
+  const servicesChanged = !sameJson(target.services, cur.services);
+  const reauthenticatedAt = new Date(now).toISOString();
+  const handleOf = (aliases: string[]) => aliases.find(item => item.startsWith('at://'))?.slice('at://'.length);
+
+  let transition: PlcUpdateTransition | null = null;
+  if (servicesChanged) {
+    const added = target.rotationKeys.filter(key => !cur.rotationKeys.includes(key));
+    transition = {
+      kind: 'move-pds',
+      endpoint: target.services.atproto_pds?.endpoint ?? '',
+      signingKey: target.verificationMethods.atproto ?? '',
+      ...(rotationChanged && added.length === 1 ? { rotationKey: added[0] } : {}),
+      ...(handleChanged ? { handle: handleOf(target.alsoKnownAs) ?? '' } : {}),
+      userRequested: true,
+      userReauthenticatedAt: reauthenticatedAt
+    };
+  } else if (methodsChanged) {
+    transition = null;
+  } else if (handleChanged && !rotationChanged) {
+    transition = { kind: 'update-handle', handle: handleOf(target.alsoKnownAs) ?? '', userRequested: true };
+  } else if (rotationChanged && !handleChanged) {
+    const from = cur.rotationKeys;
+    const to = target.rotationKeys;
+    if (to.length === from.length + 1 && sameJson(to.slice(1), from)) {
+      transition = { kind: 'add-recovery-key', recoveryKey: to[0] as string };
+    } else if (to.length === from.length + 1 && sameJson(to.slice(0, -1), from)) {
+      transition = { kind: 'append-user-key', key: to[to.length - 1] as string };
+    } else if (to.length === from.length) {
+      const changed = to.flatMap((key, index) => (key === from[index] ? [] : [index]));
+      if (changed.length === 1) {
+        const index = changed[0] as number;
+        transition = {
+          kind: 'replace-recovery-key',
+          recoveryKey: to[index] as string,
+          replacedKey: from[index] as string,
+          userReauthenticatedAt: reauthenticatedAt
+        };
+      }
+    }
+  }
+  if (!rotationChanged && !handleChanged && !methodsChanged && !servicesChanged) {
+    notAuthorized('The requested operation changes nothing', 409);
+  }
+  if (!transition) {
+    notAuthorized(
+      'This host signs only these changes: a key of yours added first or directly after its own, one key of yours replaced, a new handle, or a move to another PDS with its signing key'
+    );
+  }
+  const operation = buildPlcUpdateOperation({ current, transition, provider, now, production });
+  const contentOf = (op: {
+    rotationKeys: string[];
+    verificationMethods: object;
+    alsoKnownAs: string[];
+    services: object;
+  }) => ({
+    rotationKeys: op.rotationKeys,
+    verificationMethods: op.verificationMethods,
+    alsoKnownAs: op.alsoKnownAs,
+    services: op.services
+  });
+  if (!sameJson(contentOf(operation), contentOf(target))) {
+    notAuthorized(`The requested operation is not exactly the allowlisted ${transition.kind} change`);
+  }
+  return { transition, operation };
 }

@@ -1,7 +1,8 @@
 'use strict';
 
-// Phase 2 of the ATProto plan: the user's own recovery key on their did:plc, and the provider-signed PLC updates
-// around it. Everything runs against a local PLC directory (tests/support/plc-directory-stand-in.mjs) that accepts or
+// Phase 2 of the ATProto plan: the user's own rotation key on their did:plc, added the way Bluesky's reference PDS
+// does it (com.atproto.identity.requestPlcOperationSignature, signPlcOperation, submitPlcOperation, as goat calls
+// them; the sidecar serves the XRPC methods and calls these actions), and the provider-signed PLC updates around it. Everything runs against a local PLC directory (tests/support/plc-directory-stand-in.mjs) that accepts or
 // refuses each operation with the reference implementation's rules (@did-plc/lib): signatures, prev, the 72-hour
 // rotation-key priority window and the 7,500-byte limit. The provider side is the real code: the genesis builder,
 // the signing service handlers (keys are fixtures), the submitter (with an in-memory Redis) and the identity service.
@@ -15,7 +16,7 @@ const TOKEN = 'c'.repeat(64);
 const ACCOUNT = 'http://localhost:3000/alice';
 const HANDLE = 'alice.example.org';
 const PDS = 'https://pds.example.org';
-const PASSWORD = 'correct horse battery staple';
+const EMAIL = 'alice@example.org';
 const AUTH_META = { $headers: { authorization: `Bearer ${TOKEN}` } };
 const HOUR = 60 * 60 * 1000;
 
@@ -117,6 +118,18 @@ async function userSignedOp(keypair, unsigned) {
   return { ...unsigned, sig: Buffer.from(sig).toString('base64url') };
 }
 
+/** goat's agnostic.IdentitySignPlcOperation_Input, as json.Unmarshal fills it from the directory's /data JSON. */
+function goatSignInput(data, token) {
+  const { rotationKeys, alsoKnownAs, verificationMethods, services } = JSON.parse(JSON.stringify(data));
+  return {
+    ...(alsoKnownAs ? { alsoKnownAs } : {}),
+    ...(rotationKeys ? { rotationKeys } : {}),
+    ...(services ? { services } : {}),
+    ...(token ? { token } : {}),
+    ...(verificationMethods ? { verificationMethods } : {})
+  };
+}
+
 /**
  * One provider: an account with a binding, its key fixtures and the services wired together through ctx.call.
  */
@@ -137,7 +150,9 @@ function makeProvider({ handle = HANDLE } = {}) {
     status: 'pending-plc'
   };
   const mails = [];
+  const sent = [];
   const calls = [];
+  const account = { username: 'alice', email: EMAIL };
   const limited = new Set();
   const logger = { info() {}, warn() {}, error() {}, debug() {} };
   const { signingSchema, Submitter, Identity } = modules;
@@ -192,13 +207,13 @@ function makeProvider({ handle = HANDLE } = {}) {
       case 'rate-limiter.check':
         return { allowed: !limited.has(params.bucket) };
       case 'auth.account.findByWebId':
-        return { username: 'alice' };
-      case 'auth.account.verify':
-        if (params.password !== PASSWORD) throw new Error('wrong password');
-        return { ok: true };
+        return { ...account };
       case 'mail-notifications.notify':
         mails.push(params);
         return { queued: true };
+      case 'mail-notifications.send':
+        sent.push(params);
+        return { sent: true };
       default:
         break;
     }
@@ -236,6 +251,47 @@ function makeProvider({ handle = HANDLE } = {}) {
   const asUser = (action, params = {}) =>
     Identity.actions[action].handler.call(identity, { params, meta: { webId: ACCOUNT }, call });
 
+  /** What the sidecar calls for the account owner's session (it has checked the session; we get its DID). */
+  const asSidecar = (action, params = {}) =>
+    Identity.actions[action].handler.call(identity, {
+      params: { canonicalAccountId: ACCOUNT, did: binding.atprotoDid, ...params },
+      meta: {},
+      call
+    });
+
+  /** goat account plc request-token: the code arrives by mail. */
+  async function requestToken() {
+    expect(await asSidecar('requestPlcOperationSignature')).toEqual({});
+    const mail = sent[sent.length - 1];
+    expect(mail).toMatchObject({ to: EMAIL, template: 'single-mail' });
+    const match = /code within \d+ minutes: ([A-Z2-7]{5}-[A-Z2-7]{5})/.exec(mail.data.content);
+    expect(match).not.toBeNull();
+    expect(mail.data.title).not.toContain(match[1]);
+    return match[1];
+  }
+
+  /**
+   * goat account plc add-rotation-key [--first] --token <code> <did:key>: read the DID's data from the directory,
+   * insert or append the key, have this host sign it (the JSON goes through goat's IdentitySignPlcOperation_Input,
+   * which keeps rotationKeys, alsoKnownAs, verificationMethods and services, drops did, and adds token), then submit
+   * the signed operation here.
+   */
+  async function goatAddRotationKey(key, { first = false, token } = {}) {
+    const data = await (await fetch(`${directoryUrl}/${binding.atprotoDid}/data`)).json();
+    data.rotationKeys = first ? [key, ...data.rotationKeys] : [...data.rotationKeys, key];
+    const body = goatSignInput(data, token ?? (await requestToken()));
+    const { operation } = await asSidecar('signPlcOperation', body);
+    const submitted = await asSidecar('submitPlcOperation', { operation: JSON.parse(JSON.stringify(operation)) });
+    return { operation, submitted };
+  }
+
+  /** The internal path the provider's own transitions take (no token: provider- or admin-initiated). */
+  const addRecoveryKey = recoveryKey =>
+    call('atproto-plc-identity.submitTransition', {
+      canonicalAccountId: ACCOUNT,
+      transition: { kind: 'add-recovery-key', recoveryKey }
+    });
+
   const signUpdate = (did, unsigned, transition, extra = {}) =>
     call(
       'signing.signAtprotoPlcUpdate',
@@ -252,7 +308,9 @@ function makeProvider({ handle = HANDLE } = {}) {
   return {
     keys,
     binding,
+    account,
     mails,
+    sent,
     calls,
     limited,
     events,
@@ -262,6 +320,10 @@ function makeProvider({ handle = HANDLE } = {}) {
     deliverEvents,
     createIdentity,
     asUser,
+    asSidecar,
+    requestToken,
+    goatAddRotationKey,
+    addRecoveryKey,
     signUpdate,
     rotationDidKey: () => keys.get(binding.atRotationKeyRef).didKey,
     commitDidKey: () => keys.get(binding.atSigningKeyRef).didKey
@@ -305,72 +367,392 @@ beforeEach(async () => {
   await setClock(Date.now());
 });
 
-describe('adding the user recovery key', () => {
-  test('puts the browser-made P-256 key at rotationKeys index 0, above the provider key, and tells the user', async () => {
+describe("adding a key of the user's, as goat account plc add-rotation-key does", () => {
+  test('--first: code by mail, sign with the code, submit; the key ranks above the provider key, and the user is told', async () => {
     const provider = makeProvider();
     const did = await provider.createIdentity();
     await provider.deliverEvents();
+    // goat key generate: the key is made on the user's machine; only its did:key reaches this host.
+    const user = await P256Keypair.create();
 
-    // The key a browser makes (the frontend's own code, on Node's WebCrypto).
-    const kit = require('../../frontend/src/utils/recoveryKit.mjs');
-    const recovery = await kit.generateRecoveryKey(crypto.webcrypto.subtle);
-    expect(modules.policy.canonicalDidKey(recovery.didKey, { rotation: true })).toBe(recovery.didKey);
-    expect(recovery.privateKeyMultibase).toMatch(/^z[1-9A-HJ-NP-Za-km-z]+$/);
-
-    const result = await provider.asUser('setRecoveryKey', { recoveryKey: recovery.didKey, password: PASSWORD });
-    expect(result).toMatchObject({ status: 'confirmed', kind: 'add-recovery-key', did });
+    const token = await provider.requestToken();
+    const { operation, submitted } = await provider.goatAddRotationKey(user.did(), { first: true, token });
+    expect(operation.rotationKeys).toEqual([user.did(), provider.rotationDidKey()]);
+    expect(submitted).toMatchObject({ status: 'confirmed', did, opCid: modules.log.plcOperationCid(operation) });
     await provider.deliverEvents();
 
     const log = await audit(did);
     expect(log).toHaveLength(2);
-    expect(log[1].operation.rotationKeys).toEqual([recovery.didKey, provider.rotationDidKey()]);
+    expect(log[1].operation).toEqual(operation);
     expect(log[1].operation.prev).toBe(log[0].cid);
     expect(log[1].nullified).toBe(false);
     // Our CID and DAG-CBOR agree with the reference implementation's.
     expect(modules.log.plcOperationCid(log[1].operation)).toBe(log[1].cid);
 
     const status = await provider.asUser('getStatus');
-    expect(status).toMatchObject({ available: true, did, recoveryKey: recovery.didKey, canReplaceRecoveryKey: true });
+    expect(status).toMatchObject({ available: true, did, providerHasAuthority: true });
+    expect(status.rotationKeys).toEqual([
+      { didKey: user.did(), holder: 'other', ranksAboveProvider: true },
+      { didKey: provider.rotationDidKey(), holder: 'provider', ranksAboveProvider: false }
+    ]);
 
-    // A notice for the genesis and for the update: in-app and by mail; nothing private in either.
+    // A notice for the genesis, the signature and the update: in-app and by mail.
     const { notices } = await provider.asUser('listNotices');
     expect(notices.map(notice => [notice.kind, notice.status])).toEqual([
       ['add-recovery-key', 'confirmed'],
+      ['add-recovery-key', 'signed'],
       ['genesis', 'confirmed']
     ]);
     expect(notices[0].undoUntil).toBeNull();
-    expect(provider.mails).toHaveLength(2);
-    const everything = JSON.stringify({ notices, mails: provider.mails, redis: [...provider.submitter.redis.values] });
-    expect(everything).not.toContain(recovery.privateKeyMultibase);
-    for (const key of provider.keys.values()) expect(everything).not.toContain(key.privateKeyPem.slice(40, 80));
+    expect(notices[0].message).not.toMatch(/undo it/);
+    expect(provider.mails).toHaveLength(3);
+    // The code is used up, and it is stored nowhere: only the mail holds it.
+    await expect(
+      provider.asSidecar('signPlcOperation', { token, alsoKnownAs: ['at://other.example.org'] })
+    ).rejects.toMatchObject({ type: 'InvalidToken' });
+    const stored = JSON.stringify({
+      notices,
+      mails: provider.mails,
+      identity: [...provider.identity.redis.values],
+      submitter: [...provider.submitter.redis.values]
+    });
+    expect(stored).not.toContain(token);
+    for (const key of provider.keys.values()) expect(stored).not.toContain(key.privateKeyPem.slice(40, 80));
   });
 
-  test('needs the password: a session alone cannot put a key above the provider, which nobody could undo', async () => {
+  test('without --first: goat appends the key, directly after the provider key', async () => {
     const provider = makeProvider();
     const did = await provider.createIdentity();
-    await provider.deliverEvents();
-    const thief = await P256Keypair.create();
-
-    await expect(provider.asUser('setRecoveryKey', { recoveryKey: thief.did() })).rejects.toMatchObject({
-      code: 401,
-      type: 'ATPROTO_RECOVERY_KEY_REAUTH_REQUIRED'
-    });
-    await expect(
-      provider.asUser('setRecoveryKey', { recoveryKey: thief.did(), password: 'wrong' })
-    ).rejects.toMatchObject({ code: 401, type: 'ATPROTO_RECOVERY_KEY_REAUTH_FAILED' });
-    expect(provider.calls).not.toContain('signing.signAtprotoPlcUpdate');
-    expect(await audit(did)).toHaveLength(1);
-
-    // With the password it goes through. The provider key ranks below the new key, so the notice must not tell the
-    // user they can undo it: only the new key itself could.
-    const user = await P256Keypair.create();
-    await provider.asUser('setRecoveryKey', { recoveryKey: user.did(), password: PASSWORD });
+    const user = await Secp256k1Keypair.create();
+    const { operation, submitted } = await provider.goatAddRotationKey(user.did());
+    expect(operation.rotationKeys).toEqual([provider.rotationDidKey(), user.did()]);
+    expect(submitted.status).toBe('confirmed');
+    expect((await audit(did))[1].operation.rotationKeys).toEqual([provider.rotationDidKey(), user.did()]);
     await provider.deliverEvents();
     const { notices } = await provider.asUser('listNotices');
-    expect(notices[0]).toMatchObject({ kind: 'add-recovery-key', status: 'confirmed', undoUntil: null });
-    expect(notices[0].message).not.toMatch(/undo it/);
+    expect(notices[0]).toMatchObject({ kind: 'append-user-key', status: 'confirmed' });
+    // The drift check takes a key after ours as expected.
+    const summary = await modules.Identity.methods.runDriftCheck.call(provider.identity);
+    expect(summary).toMatchObject({ checked: 1 });
+    const drift = JSON.parse((await provider.identity.redis.get(`plc-identity:drift:${did}`)) || 'null');
+    expect(drift).toBeNull();
   });
 
+  test('a lower-case code works, as the reference PDS upper-cases it', async () => {
+    const provider = makeProvider();
+    await provider.createIdentity();
+    const user = await P256Keypair.create();
+    const token = await provider.requestToken();
+    const { submitted } = await provider.goatAddRotationKey(user.did(), { first: true, token: token.toLowerCase() });
+    expect(submitted.status).toBe('confirmed');
+  });
+});
+
+describe('the mailed code', () => {
+  test('is needed, must be the one mailed, and is refused when wrong, expired or used', async () => {
+    const provider = makeProvider();
+    const did = await provider.createIdentity();
+    const user = await P256Keypair.create();
+    const body = { rotationKeys: [user.did(), provider.rotationDidKey()] };
+
+    await expect(provider.asSidecar('signPlcOperation', body)).rejects.toMatchObject({
+      code: 400,
+      type: 'InvalidRequest',
+      message: 'email confirmation token required to sign PLC operations'
+    });
+    // No code was asked for yet.
+    await expect(provider.asSidecar('signPlcOperation', { ...body, token: 'AAAAA-AAAAA' })).rejects.toMatchObject({
+      type: 'InvalidToken'
+    });
+
+    const token = await provider.requestToken();
+    for (const wrong of ['AAAAA-AAAAA', 'not a code', 42]) {
+      await expect(provider.asSidecar('signPlcOperation', { ...body, token: wrong })).rejects.toMatchObject({
+        code: 400,
+        type: 'InvalidToken'
+      });
+    }
+    // A newer code replaces the older one.
+    const newer = await provider.requestToken();
+    await expect(provider.asSidecar('signPlcOperation', { ...body, token })).rejects.toMatchObject({
+      type: 'InvalidToken'
+    });
+
+    // 15 minutes later it has expired.
+    const issuedAt = Date.now();
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(issuedAt + 16 * 60 * 1000);
+    try {
+      await expect(provider.asSidecar('signPlcOperation', { ...body, token: newer })).rejects.toMatchObject({
+        code: 400,
+        type: 'ExpiredToken'
+      });
+    } finally {
+      clock.mockRestore();
+    }
+    await expect(provider.asSidecar('signPlcOperation', { ...body, token: newer })).rejects.toMatchObject({
+      type: 'InvalidToken'
+    });
+
+    // A good code signs once.
+    const good = await provider.requestToken();
+    const { operation } = await provider.asSidecar('signPlcOperation', { ...body, token: good });
+    expect(operation.rotationKeys).toEqual(body.rotationKeys);
+    await expect(provider.asSidecar('signPlcOperation', { ...body, token: good })).rejects.toMatchObject({
+      type: 'InvalidToken'
+    });
+    expect(provider.calls.filter(action => action === 'signing.signAtprotoPlcUpdate')).toHaveLength(1);
+    expect(await audit(did)).toHaveLength(1);
+  });
+
+  test('is dropped after five wrong tries', async () => {
+    const provider = makeProvider();
+    await provider.createIdentity();
+    const user = await P256Keypair.create();
+    const body = { rotationKeys: [user.did(), provider.rotationDidKey()] };
+    const token = await provider.requestToken();
+    for (let i = 0; i < 5; i += 1) {
+      await expect(provider.asSidecar('signPlcOperation', { ...body, token: 'AAAAA-AAAAA' })).rejects.toMatchObject({
+        type: 'InvalidToken'
+      });
+    }
+    await expect(provider.asSidecar('signPlcOperation', { ...body, token })).rejects.toMatchObject({
+      type: 'InvalidToken'
+    });
+  });
+
+  test('needs an address to mail it to, and is rate limited', async () => {
+    const provider = makeProvider();
+    await provider.createIdentity();
+    provider.account.email = undefined;
+    await expect(provider.asSidecar('requestPlcOperationSignature')).rejects.toMatchObject({
+      code: 400,
+      type: 'InvalidRequest',
+      message: 'account does not have an email address'
+    });
+    provider.account.email = EMAIL;
+    provider.limited.add('atproto_plc_token');
+    await expect(provider.asSidecar('requestPlcOperationSignature')).rejects.toMatchObject({ code: 429 });
+    expect(provider.sent).toHaveLength(0);
+  });
+
+  test('is for this account and its DID only', async () => {
+    const provider = makeProvider();
+    await provider.createIdentity();
+    await expect(
+      provider.asSidecar('requestPlcOperationSignature', { did: 'did:plc:abcdefghijklmnopqrstuvwx' })
+    ).rejects.toMatchObject({ code: 400, type: 'InvalidRequest' });
+    expect(provider.sent).toHaveLength(0);
+  });
+});
+
+describe('signPlcOperation signs only allowlisted changes, even with a valid code', () => {
+  let provider;
+  let did;
+  beforeEach(async () => {
+    provider = makeProvider();
+    did = await provider.createIdentity();
+  });
+
+  const newKey = () => P256Keypair.create().then(key => key.did());
+
+  test.each([
+    ['the provider key removed', async p => ({ rotationKeys: [await newKey()] })],
+    ['two keys added at once', async p => ({ rotationKeys: [await newKey(), await newKey(), p.rotationDidKey()] })],
+    ['a new signing key without a move', async () => ({ verificationMethods: { atproto: await newKey() } })],
+    [
+      'an extra verification method',
+      async p => ({ verificationMethods: { atproto: p.commitDidKey(), other: await newKey() } })
+    ],
+    [
+      'a key added with a new handle',
+      async p => ({ rotationKeys: [await newKey(), p.rotationDidKey()], alsoKnownAs: ['at://other.example.org'] })
+    ],
+    [
+      'an extra service alongside a move',
+      async () => ({
+        services: {
+          atproto_pds: { type: 'AtprotoPersonalDataServer', endpoint: 'https://new.example' },
+          other: { type: 'X', endpoint: 'https://x.example' }
+        },
+        verificationMethods: { atproto: await newKey() }
+      })
+    ],
+    ['nothing changed', async () => ({})]
+  ])('refuses %s', async (_label, make) => {
+    const body = await make(provider);
+    const token = await provider.requestToken();
+    const error = await provider.asSidecar('signPlcOperation', { ...body, token }).catch(e => e);
+    expect(error).toMatchObject({ type: 'PLC_TRANSITION_NOT_AUTHORIZED' });
+    expect(provider.calls).not.toContain('signing.signAtprotoPlcUpdate');
+    // The code was accepted and used, as the reference PDS does: a new request needs a new code.
+    await expect(provider.asSidecar('signPlcOperation', { ...body, token })).rejects.toMatchObject({
+      type: 'InvalidToken'
+    });
+    expect(await audit(did)).toHaveLength(1);
+  });
+
+  test('refuses malformed fields', async () => {
+    const token = await provider.requestToken();
+    await expect(provider.asSidecar('signPlcOperation', { token, rotationKeys: 'did:key:z' })).rejects.toMatchObject({
+      code: 400,
+      type: 'InvalidRequest'
+    });
+  });
+
+  test("replaces one key of the user's in place", async () => {
+    const lost = await P256Keypair.create();
+    await provider.goatAddRotationKey(lost.did(), { first: true });
+    const replacement = await P256Keypair.create();
+    const data = await (await fetch(`${directoryUrl}/${did}/data`)).json();
+    const token = await provider.requestToken();
+    const { operation } = await provider.asSidecar(
+      'signPlcOperation',
+      goatSignInput({ ...data, rotationKeys: [replacement.did(), provider.rotationDidKey()] }, token)
+    );
+    const submitted = await provider.asSidecar('submitPlcOperation', { operation });
+    expect(submitted.status).toBe('confirmed');
+    const log = await audit(did);
+    expect(log[2].operation.rotationKeys).toEqual([replacement.did(), provider.rotationDidKey()]);
+
+    // Whoever finds the old key can no longer sign for the identity.
+    const hijack = await userSignedOp(lost, {
+      type: 'plc_operation',
+      rotationKeys: [lost.did()],
+      verificationMethods: { atproto: lost.did() },
+      alsoKnownAs: [`at://${HANDLE}`],
+      services: { atproto_pds: { type: 'AtprotoPersonalDataServer', endpoint: 'https://thief.example' } },
+      prev: log[2].cid
+    });
+    expect((await postOp(did, hijack)).status).toBe(400);
+    await provider.deliverEvents();
+    const { notices } = await provider.asUser('listNotices');
+    expect(notices[0]).toMatchObject({ kind: 'replace-recovery-key', status: 'confirmed' });
+  });
+
+  test('signs a handle change', async () => {
+    const token = await provider.requestToken();
+    const { operation } = await provider.asSidecar('signPlcOperation', {
+      token,
+      alsoKnownAs: ['at://alice.other.example']
+    });
+    expect(operation.alsoKnownAs).toEqual(['at://alice.other.example']);
+    // Submitted here it is refused, as the reference PDS refuses a handle that is not the account's.
+    await expect(provider.asSidecar('submitPlcOperation', { operation })).rejects.toMatchObject({
+      type: 'InvalidRequest',
+      message: 'Incorrect handle in alsoKnownAs'
+    });
+  });
+
+  test('signs a move to another PDS as goat account migrate asks for it, for the new host to submit', async () => {
+    // The new host's com.atproto.identity.getRecommendedDidCredentials.
+    const newHost = await Secp256k1Keypair.create();
+    const newSigning = await Secp256k1Keypair.create();
+    const recommended = {
+      alsoKnownAs: ['at://alice.new-host.example'],
+      rotationKeys: [newHost.did()],
+      services: { atproto_pds: { type: 'AtprotoPersonalDataServer', endpoint: 'https://new-host.example' } },
+      verificationMethods: { atproto: newSigning.did() }
+    };
+    const token = await provider.requestToken();
+    const { operation } = await provider.asSidecar('signPlcOperation', { ...recommended, token });
+    expect(operation).toMatchObject({ ...recommended, prev: (await audit(did))[0].cid });
+    // This host refuses to submit a move away from itself (the new host submits it).
+    await expect(provider.asSidecar('submitPlcOperation', { operation })).rejects.toMatchObject({
+      type: 'InvalidRequest',
+      message: "Rotation keys do not include server's rotation key"
+    });
+    expect((await postOp(did, operation)).status).toBe(200);
+    expect((await audit(did))[1].operation.services.atproto_pds.endpoint).toBe('https://new-host.example');
+  });
+});
+
+describe('submitPlcOperation', () => {
+  test("checks the operation as the reference PDS does, and the DID's log", async () => {
+    const provider = makeProvider();
+    const did = await provider.createIdentity();
+    const user = await P256Keypair.create();
+    const [genesis] = await audit(did);
+    const base = { ...genesis.operation };
+    delete base.sig;
+    const valid = { ...base, rotationKeys: [user.did(), provider.rotationDidKey()], prev: genesis.cid };
+    const signedByProvider = async unsigned => {
+      const pem = provider.keys.get(provider.binding.atRotationKeyRef).privateKeyPem;
+      const key = await Secp256k1Keypair.import(
+        Buffer.from(crypto.createPrivateKey(pem).export({ format: 'jwk' }).d, 'base64url')
+      );
+      return userSignedOp(key, unsigned);
+    };
+    const refused = async (operation, message) => {
+      await expect(provider.asSidecar('submitPlcOperation', { operation })).rejects.toMatchObject({
+        code: 400,
+        type: 'InvalidRequest',
+        ...(message ? { message } : {})
+      });
+    };
+    await refused({ hello: 'world' }, 'Invalid operation');
+    await refused(await signedByProvider({ ...valid, prev: null }));
+    await refused(
+      await signedByProvider({ ...valid, rotationKeys: [user.did()] }),
+      "Rotation keys do not include server's rotation key"
+    );
+    await refused(
+      await signedByProvider({
+        ...valid,
+        services: { atproto_pds: { type: 'AtprotoPersonalDataServer', endpoint: 'https://elsewhere.example' } }
+      }),
+      'Incorrect endpoint on atproto_pds service'
+    );
+    await refused(
+      await signedByProvider({ ...valid, verificationMethods: { atproto: user.did() } }),
+      'Incorrect signing key'
+    );
+    await refused(
+      await signedByProvider({ ...valid, prev: 'bafyreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' }),
+      'The operation does not follow the latest operation of this DID'
+    );
+    await refused(await userSignedOp(user, valid), 'The operation is not signed by a rotation key of this DID');
+    expect(await audit(did)).toHaveLength(1);
+
+    // An operation the user signed with their own key, within these rules, goes through too.
+    const ok = await provider.asSidecar('submitPlcOperation', { operation: await signedByProvider(valid) });
+    expect(ok.status).toBe('confirmed');
+    const next = await userSignedOp(user, {
+      ...valid,
+      rotationKeys: [user.did(), provider.rotationDidKey(), (await P256Keypair.create()).did()],
+      prev: (await audit(did))[1].cid
+    });
+    expect((await provider.asSidecar('submitPlcOperation', { operation: next })).status).toBe('confirmed');
+    await provider.deliverEvents();
+    const { notices } = await provider.asUser('listNotices');
+    expect(notices[0]).toMatchObject({ kind: 'append-user-key', status: 'confirmed', undoUntil: null });
+  });
+});
+
+describe('getRecommendedDidCredentials', () => {
+  test("answers this host's keys, handle and endpoint", async () => {
+    const provider = makeProvider();
+    await provider.createIdentity();
+    expect(await provider.asSidecar('getRecommendedDidCredentials')).toEqual({
+      rotationKeys: [provider.rotationDidKey()],
+      alsoKnownAs: [`at://${HANDLE}`],
+      verificationMethods: { atproto: provider.commitDidKey() },
+      services: { atproto_pds: { type: 'AtprotoPersonalDataServer', endpoint: PDS } }
+    });
+  });
+});
+
+describe('the internal route', () => {
+  test('needs the internal bearer token', () => {
+    const { internalTokenMatches } = require('../services/atproto-plc-identity.service.mts');
+    expect(internalTokenMatches(TOKEN, `Bearer ${TOKEN}`)).toBe(true);
+    expect(internalTokenMatches(TOKEN, `bearer ${TOKEN}`)).toBe(true);
+    expect(internalTokenMatches(TOKEN, `Bearer ${TOKEN}x`)).toBe(false);
+    expect(internalTokenMatches(TOKEN, undefined)).toBe(false);
+    expect(internalTokenMatches('', 'Bearer ')).toBe(false);
+  });
+});
+
+describe('the identity status', () => {
   test('the status page is rate limited: each read fetches the audit log from the PLC directory', async () => {
     const provider = makeProvider();
     await provider.createIdentity();
@@ -383,7 +765,7 @@ describe('adding the user recovery key', () => {
     const provider = makeProvider();
     const did = await provider.createIdentity();
     const user = await P256Keypair.create({ exportable: true });
-    await provider.asUser('setRecoveryKey', { recoveryKey: user.did(), password: PASSWORD });
+    await provider.addRecoveryKey(user.did());
     const newHost = await Secp256k1Keypair.create();
 
     const [, last] = await audit(did);
@@ -423,7 +805,7 @@ describe('the 72-hour rotation-key priority window', () => {
     const provider = makeProvider();
     const did = await provider.createIdentity();
     const user = await P256Keypair.create();
-    await provider.asUser('setRecoveryKey', { recoveryKey: user.did(), password: PASSWORD });
+    await provider.addRecoveryKey(user.did());
     const keep = (await audit(did))[1];
 
     // The provider (or someone holding its key) changes the handle.
@@ -462,7 +844,7 @@ describe('the 72-hour rotation-key priority window', () => {
     expect((await audit(did)).map(entry => entry.nullified)).toEqual([false, false, true, false]);
 
     const status = await provider.asUser('getStatus');
-    expect(status.operations[0]).toMatchObject({ signedBy: 'recovery-key' });
+    expect(status.operations[0]).toMatchObject({ signedBy: 'other' });
     expect(status.nullifiedOperations).toHaveLength(1);
   });
 
@@ -470,7 +852,7 @@ describe('the 72-hour rotation-key priority window', () => {
     const provider = makeProvider();
     const did = await provider.createIdentity();
     const user = await P256Keypair.create();
-    await provider.asUser('setRecoveryKey', { recoveryKey: user.did(), password: PASSWORD });
+    await provider.addRecoveryKey(user.did());
     const keep = (await audit(did))[1];
     await provider.call('atproto-plc-identity.submitTransition', {
       canonicalAccountId: ACCOUNT,
@@ -688,44 +1070,11 @@ describe('the signer refuses everything outside the allowlist', () => {
   });
 });
 
-describe('replacing a lost recovery key', () => {
-  test('needs the password, and then the old key loses all authority', async () => {
-    const provider = makeProvider();
-    const did = await provider.createIdentity();
-    const lost = await P256Keypair.create();
-    await provider.asUser('setRecoveryKey', { recoveryKey: lost.did(), password: PASSWORD });
-    const replacement = await P256Keypair.create();
-
-    await expect(provider.asUser('setRecoveryKey', { recoveryKey: replacement.did() })).rejects.toMatchObject({
-      code: 401,
-      type: 'ATPROTO_RECOVERY_KEY_REAUTH_REQUIRED'
-    });
-    await expect(
-      provider.asUser('setRecoveryKey', { recoveryKey: replacement.did(), password: 'wrong' })
-    ).rejects.toMatchObject({ code: 401, type: 'ATPROTO_RECOVERY_KEY_REAUTH_FAILED' });
-    expect(await audit(did)).toHaveLength(2);
-
-    const replaced = await provider.asUser('setRecoveryKey', { recoveryKey: replacement.did(), password: PASSWORD });
-    expect(replaced).toMatchObject({ status: 'confirmed', kind: 'replace-recovery-key' });
-    const log = await audit(did);
-    expect(log[2].operation.rotationKeys).toEqual([replacement.did(), provider.rotationDidKey()]);
-
-    // Whoever finds the old key can no longer sign for the identity.
-    const hijack = await userSignedOp(lost, {
-      type: 'plc_operation',
-      rotationKeys: [lost.did()],
-      verificationMethods: { atproto: lost.did() },
-      alsoKnownAs: [`at://${HANDLE}`],
-      services: { atproto_pds: { type: 'AtprotoPersonalDataServer', endpoint: 'https://thief.example' } },
-      prev: log[2].cid
-    });
-    expect((await postOp(did, hijack)).status).toBe(400);
-  });
-
+describe("replacing a key of the user's", () => {
   test('a stale re-authentication is refused by the signer itself', async () => {
     const provider = makeProvider();
     const did = await provider.createIdentity();
-    await provider.asUser('setRecoveryKey', { recoveryKey: (await P256Keypair.create()).did(), password: PASSWORD });
+    await provider.addRecoveryKey((await P256Keypair.create()).did());
     const log = await audit(did);
     const key = (await P256Keypair.create()).did();
     const stale = new Date(Date.now() - 11 * 60 * 1000).toISOString();
@@ -771,7 +1120,7 @@ describe('the submitter retries update operations', () => {
     const did = await provider.createIdentity();
     await failNext(503, 2);
     const user = await P256Keypair.create();
-    const first = await provider.asUser('setRecoveryKey', { recoveryKey: user.did(), password: PASSWORD });
+    const first = await provider.addRecoveryKey(user.did());
     expect(first).toMatchObject({ status: 'pending', attempts: 1, lastError: 'PLC_SUBMIT_HTTP_503' });
 
     // A second, different update for the same DID is refused while this one is in flight.
@@ -809,7 +1158,7 @@ describe('the submitter retries update operations', () => {
     // Every answer to the POST is lost after the directory commits, and the read-back fails too at first.
     await failNext(503, 1, true);
     const user = await P256Keypair.create();
-    const first = await provider.asUser('setRecoveryKey', { recoveryKey: user.did(), password: PASSWORD });
+    const first = await provider.addRecoveryKey(user.did());
     expect(first).toMatchObject({ status: 'pending', attempts: 1, lastError: 'PLC_SUBMIT_HTTP_503' });
     expect((await audit(did)).map(entry => entry.cid)).toContain(first.opCid);
 
@@ -827,7 +1176,7 @@ describe('the submitter retries update operations', () => {
     const did = await provider.createIdentity();
     await failNext(503, 1);
     const user = await P256Keypair.create();
-    const first = await provider.asUser('setRecoveryKey', { recoveryKey: user.did(), password: PASSWORD });
+    const first = await provider.addRecoveryKey(user.did());
     expect(first).toMatchObject({ status: 'pending' });
     await new Promise(resolve => setTimeout(resolve, 250));
     const outcomes = await Promise.all([provider.submitter._submitUpdate(did), provider.submitter._submitUpdate(did)]);
@@ -843,13 +1192,13 @@ describe('the submitter retries update operations', () => {
     const did = await provider.createIdentity();
     const user = await P256Keypair.create();
     await failNext(400, 1);
-    const result = await provider.asUser('setRecoveryKey', { recoveryKey: user.did(), password: PASSWORD });
+    const result = await provider.addRecoveryKey(user.did());
     expect(result).toMatchObject({ status: 'failed', lastError: 'PLC_UPDATE_REJECTED_HTTP_400' });
     await provider.deliverEvents();
     const { notices } = await provider.asUser('listNotices');
     expect(notices[0]).toMatchObject({ kind: 'add-recovery-key', status: 'failed' });
     // A later attempt is built from the directory's state again and goes through.
-    expect(await provider.asUser('setRecoveryKey', { recoveryKey: user.did(), password: PASSWORD })).toMatchObject({
+    expect(await provider.addRecoveryKey(user.did())).toMatchObject({
       status: 'confirmed'
     });
     expect(await audit(did)).toHaveLength(2);

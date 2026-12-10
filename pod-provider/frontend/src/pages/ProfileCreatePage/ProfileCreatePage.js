@@ -58,12 +58,12 @@ const ProfileCreatePage = () => {
 
           // The redirect query param should be a local path or an URL in the backend (typically /.oidc/auth/auth/{interactionId})
           // If it is not, this is maybe a phishing attack so we shouldn't use it
-          const requested = searchParams.get('redirect');
-          const safeRedirect =
-            isPath(requested) || (isURL(requested) && requested.startsWith(CONFIG.BACKEND_URL)) ? requested : null;
-          // An app's sign-in flow goes on where it was. A plain signup is offered the (optional, strongly
-          // recommended) recovery key for the account's ATProto identity first.
-          redirect(safeRedirect && safeRedirect !== '/' ? safeRedirect : '/settings/recovery-key?onboarding=1');
+          redirect(
+            isPath(searchParams.get('redirect')) ||
+              (isURL(searchParams.get('redirect')) && searchParams.get('redirect').startsWith(CONFIG.BACKEND_URL))
+              ? searchParams.get('redirect')
+              : '/'
+          );
         }
       }}
     >

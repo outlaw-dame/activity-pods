@@ -86,10 +86,10 @@ const SettingsOwnerDashboardPage = () => {
             value={availableLocales.find(l => l.locale === locale)?.name}
           />
           <SettingsItem
-            onClick={() => navigate('/settings/recovery-key')}
+            onClick={() => navigate('/settings/identity')}
             icon={<VpnKeyIcon />}
-            label="app.setting.recovery_key"
-            value={translate('app.setting.recovery_key_description')}
+            label="app.setting.atproto_identity"
+            value={translate('app.setting.atproto_identity_description')}
             actionIcon={<ArrowForwardIosIcon />}
           />
           <SettingsItem

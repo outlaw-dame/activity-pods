@@ -133,17 +133,10 @@ export const dashboardApi = {
       body: JSON.stringify({ alias })
     }),
 
-  // did:plc recovery key and identity notices (backend: services/atproto-plc-identity.service.mts).
-  // Only the recovery key's public did:key is ever sent.
+  // did:plc identity status and notices, read only (backend: services/atproto-plc-identity.service.mts).
   getAtprotoIdentityStatus: () => apiReq('/api/atproto-identity/status'),
 
   listAtprotoIdentityNotices: () => apiReq('/api/atproto-identity/notices'),
-
-  setAtprotoRecoveryKey: (recoveryKey: string, password: string) =>
-    apiReq('/api/atproto-identity/recovery-key', {
-      method: 'POST',
-      body: JSON.stringify({ recoveryKey, password })
-    }),
 
   // Mastodon CSV import (backend: services/mastodon-import.service.mts)
   importMastodonCsv: (type: 'following' | 'blocks' | 'mutes' | 'domain_blocks', csv: string) =>

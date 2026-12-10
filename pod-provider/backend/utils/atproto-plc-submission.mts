@@ -152,7 +152,7 @@ export interface PlcUpdateSubmission {
 /**
  * One bounded attempt to submit a signed PLC update (prev set) and confirm it. A success or a 400/409 answer is not
  * taken on trust: the audit log must hold this exact operation (by CID), not nullified. A nullified copy means a
- * higher-authority key (the user's recovery key) overrode it inside the 72-hour window.
+ * higher-authority key (a key of the user's) overrode it inside the 72-hour window.
  */
 export async function submitPlcUpdate(
   { directory, did, signedOp, timeoutMs, fetchImpl = globalThis.fetch }: PlcUpdateSubmission

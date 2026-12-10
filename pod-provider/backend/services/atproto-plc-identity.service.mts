@@ -1,50 +1,81 @@
 /**
- * The user's control over their did:plc identity.
+ * The user's control over their did:plc identity, the way Bluesky's reference PDS gives it.
  *
- * Today every did:plc this provider creates names one rotation key, the provider's. Here the user can add their own
- * recovery key (made in their browser, only its public did:key is sent) at rotationKeys index 0, above the
- * provider's key, so they can move their identity to any host without this provider's help, and undo within 72
- * hours any operation this provider signs. The provider builds the update operation, the signing service signs it
- * with the provider rotation key only for an allowlisted transition from the state it reads from the PLC directory
- * itself (lib/atproto-signing-policy.mts), and the submitter submits it with retries.
+ * Every did:plc this provider creates names one rotation key, the provider's. A user who wants their own key (most
+ * people don't: https://atproto.com/guides/account-recovery) makes it on their own machine (goat key generate,
+ * plc-touch) and adds it with the standard com.atproto.identity methods, which the ATProto sidecar serves and turns
+ * into calls of the internal actions below (bearer ACTIVITYPODS_TOKEN, on /api/internal/atproto-identity):
  *
- *   GET  /api/atproto-identity/status        DID, rotation keys, recovery key, recent operations, drift, pending update
- *   POST /api/atproto-identity/recovery-key  { recoveryKey, password }  add or replace the key (password required)
- *   GET  /api/atproto-identity/notices       the notices of the operations submitted for this account
+ *   POST /plc/request-signature  requestPlcOperationSignature: a single-use token (15 minutes) mailed to the account
+ *   POST /plc/sign               signPlcOperation: with that token, sign the requested change with the provider
+ *                                rotation key, only when one allowlisted transition makes exactly that change
+ *                                (lib/atproto-signing-policy.mts plcTransitionForRequest); the token is used up
+ *   POST /plc/submit             submitPlcOperation: check a signed operation as the reference PDS does and submit it
+ *                                through the submitter (retries, one update per DID, read-back)
+ *   POST /plc/recommended        getRecommendedDidCredentials
  *
- * Every operation submitted for the user (genesis included) gets a notice: an in-app record they can list, and a
- * mail through mail-notifications, so the 72-hour window to undo a provider-signed operation is useful.
+ * The sidecar lets only the account owner's full-access session (password, not an app password; OAuth with the
+ * identity scope) ask for a token or a signature, as the reference PDS does. The token is stored only as a hash.
+ *
+ * For the owner's Settings (read only):
+ *   GET  /api/atproto-identity/status   DID, rotation keys (ours or others), recent operations, drift, pending update
+ *   GET  /api/atproto-identity/notices  the notices of the operations signed or submitted for this account
+ *
+ * Every operation submitted for the user (genesis included) and every operation signed at their request gets a
+ * notice: an in-app record they can list, and a mail through mail-notifications.
  *
  * A daily drift check compares each hosted DID's document in the directory with the identity binding and logs and
  * records the differences (shown on the status page). APODS_ATPROTO_PLC_DRIFT_CHECK=false turns it off.
  *
- * No private key material is handled here: recovery keys are public did:keys, provider keys stay in the signing
- * service.
+ * No private key material is handled here: user keys are public did:keys, provider keys stay in the signing service.
  */
 import crypto from 'node:crypto';
 import Redis from 'ioredis';
 import moleculer from 'moleculer';
 import { ulid } from 'ulid';
+import moleculerWeb from 'moleculer-web';
 import {
+  assertPlcOperationLimits,
+  assertPlcSignedOperationShape,
   buildPlcUpdateOperation,
-  canonicalDidKey,
   encodeCanonicalCbor,
+  normalizeOriginUrl,
+  plcSignedOperationSize,
+  plcTransitionForRequest,
+  PLC_MAX_OPERATION_BYTES,
   type CborValue,
   type PlcProviderKeys,
+  type PlcSignedOperation,
   type PlcUpdateTransition
 } from '../lib/atproto-signing-policy.mts';
 import {
   comparePlcStateWithBinding,
   plcOperationCid,
+  plcOperationSigner,
   validatePlcAuditLog,
   type PlcDrift,
   type PlcLogState
 } from '../lib/atproto-plc-log.mts';
+import {
+  createPlcOperationToken,
+  hashPlcOperationToken,
+  normalizePlcOperationToken,
+  sameTokenHash,
+  PLC_OPERATION_TOKEN_MAX_ATTEMPTS,
+  PLC_OPERATION_TOKEN_TTL_MS
+} from '../lib/atproto-plc-operation-token.mts';
 import { plcSubmissionEnabled, resolvePlcDirectory } from '../utils/atproto-plc-directory-policy.mts';
 import { fetchPlcAuditLog } from '../utils/atproto-plc-submission.mts';
 import { enforceUserRateLimit } from '../utils/user-rate-limit.mts';
 
 const { MoleculerError } = moleculer.Errors;
+const { Errors: WebErrors } = moleculerWeb as unknown as {
+  Errors: {
+    UnAuthorizedError: new (type: string, data: unknown, message?: string) => Error;
+    ERR_INVALID_TOKEN: string;
+  };
+};
+const DID_PLC = /^did:plc:[a-z2-7]{24}$/;
 
 const DEFAULT_REDIS_URL = process.env.SEMAPPS_REDIS_CACHE_URL || process.env.REDIS_URL || 'redis://localhost:6379';
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -76,13 +107,22 @@ export interface PlcOperationEvent {
   failedAt?: string;
   reason?: string;
 }
+/** confirmed or failed in the directory, or signed at the user's request (and not submitted by us). */
+type NoticeStatus = 'confirmed' | 'failed' | 'signed';
+/** What the token store keeps: a hash of the token, never the token. */
+interface StoredPlcToken {
+  did: string;
+  hash: string;
+  issuedAt: number;
+  attempts: number;
+}
 /** One in-app notice. */
 export interface PlcNotice {
   id: string;
   at: string;
   did: string;
   kind: string;
-  status: 'confirmed' | 'failed';
+  status: NoticeStatus;
   opCid: string | null;
   title: string;
   message: string;
@@ -130,10 +170,18 @@ interface IdentityServiceThis {
       newKeyRef?: string;
     }
   ): Promise<Record<string, unknown>>;
-  verifyPassword(ctx: Pick<IdentityContext, 'call'>, canonicalAccountId: string, password: string): Promise<string>;
+  requireBindingForDid(
+    ctx: Pick<IdentityContext, 'call'>,
+    canonicalAccountId: string,
+    did: string,
+    options: { hostedPlc: boolean }
+  ): Promise<Binding & { atprotoDid: string }>;
+  consumeOperationToken(canonicalAccountId: string, did: string, token: unknown): Promise<void>;
+  tokenKey(canonicalAccountId: string): string;
+  requireRedis(): Redis;
   noticesKey(canonicalAccountId: string): string;
   driftKey(did: string): string;
-  recordNotice(event: PlcOperationEvent, status: 'confirmed' | 'failed'): Promise<PlcNotice | null>;
+  recordNotice(event: PlcOperationEvent, status: NoticeStatus): Promise<PlcNotice | null>;
   applyConfirmedTransition(event: PlcOperationEvent): Promise<void>;
   runDriftCheck(): Promise<Record<string, number>>;
   scheduleDriftCheck(): void;
@@ -143,37 +191,55 @@ function hashAccount(canonicalAccountId: string): string {
   return crypto.createHash('sha256').update(canonicalAccountId).digest('hex');
 }
 
+/** Whether the Authorization header carries the internal bearer token (constant time). */
+export function internalTokenMatches(expected: string, header: unknown): boolean {
+  const match = /^Bearer\s+(\S+)$/iu.exec(String(header || '').trim());
+  if (!expected || !match) return false;
+  const a = Buffer.from(expected, 'utf8');
+  const b = Buffer.from(match[1] as string, 'utf8');
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
 /** Plain text for a notice: no markup and no Handlebars braces (the mail template compiles it). */
 function plain(value: unknown): string {
   return String(value ?? '').replace(/[{}<>]/g, '');
 }
 
 /** The user-facing summary of an operation. */
-export function describePlcOperation(event: PlcOperationEvent, status: 'confirmed' | 'failed'): PlcNotice {
+export function describePlcOperation(event: PlcOperationEvent, status: NoticeStatus): PlcNotice {
   const did = plain(event.did);
   const transition = event.transition || {};
   const at = event.confirmedAt || event.failedAt || new Date().toISOString();
   let title: string;
   let message: string;
-  if (status === 'failed') {
+  if (status === 'signed') {
+    title = 'This host signed a change to your identity';
+    message =
+      `At your request (with the code mailed to you), this host signed a change to ${did} (${plain(event.kind)}). ` +
+      'It takes effect once it is submitted to the PLC directory. If you did not ask for this, change your password now.';
+  } else if (status === 'failed') {
     title = 'A change to your identity was not applied';
     message =
       event.reason === 'PLC_UPDATE_NULLIFIED'
-        ? `A change to ${did} (${plain(event.kind)}) was overridden by a higher-authority key, such as your recovery key.`
+        ? `A change to ${did} (${plain(event.kind)}) was overridden by a higher-authority key.`
         : `A change to ${did} (${plain(event.kind)}) was not accepted by the PLC directory. Nothing changed.`;
   } else {
     switch (event.kind) {
       case 'genesis':
         title = 'Your ATProto identity was created';
-        message = `Your identity ${did} was registered in the PLC directory. Add a recovery key in Settings so you can always move it to another provider.`;
+        message = `Your identity ${did} was registered in the PLC directory.`;
         break;
       case 'add-recovery-key':
-        title = 'Your recovery key was added';
-        message = `Your recovery key now ranks above this provider's key on ${did}. Keep your recovery kit safe.`;
+        title = 'A key of yours was added to your identity';
+        message = `A rotation key of yours now ranks above this host's key on ${did}.`;
+        break;
+      case 'append-user-key':
+        title = 'A key of yours was added to your identity';
+        message = `A rotation key of yours was added to ${did}, ranked after this host's key.`;
         break;
       case 'replace-recovery-key':
-        title = 'Your recovery key was replaced';
-        message = `${did} now has a new recovery key. The previous recovery key no longer has any authority over it.`;
+        title = 'A key of yours was replaced';
+        message = `${did} has a new rotation key in place of one of yours. The replaced key no longer has any authority over it.`;
         break;
       case 'rotate-provider-key':
         title = 'This provider rotated one of its keys';
@@ -192,14 +258,15 @@ export function describePlcOperation(event: PlcOperationEvent, status: 'confirme
         message = `An operation was applied to ${did}.`;
     }
   }
-  // Every operation this provider submits is signed with the provider's key, which a recovery key outranks for 72 h.
-  // Not the one that adds the recovery key: no key outranks the added one, so nobody but its holder can undo it.
+  // An operation signed with the provider's key can be undone for 72 h by a key that ranks above it. Not the genesis,
+  // nor the one that puts the user's key above ours: no key outranks the added one, so only its holder can undo it.
+  const providerSigned = transition.signedBy === undefined || transition.signedBy === 'provider';
   const undoUntil =
-    status === 'confirmed' && event.kind !== 'genesis' && event.kind !== 'add-recovery-key'
+    status === 'confirmed' && providerSigned && event.kind !== 'genesis' && event.kind !== 'add-recovery-key'
       ? new Date(Date.parse(at) + RECOVERY_WINDOW_MS).toISOString()
       : null;
   if (undoUntil) {
-    message += ` If you did not ask for this, you can undo it with your recovery key until ${undoUntil}.`;
+    message += ` If you did not ask for this, a rotation key of yours that ranks above this host's can undo it until ${undoUntil}.`;
   } else if (status === 'confirmed' && event.kind === 'add-recovery-key') {
     message += ' If you did not add this key, change your password now: only the holder of this key can remove it.';
   }
@@ -256,8 +323,40 @@ export const AtprotoPlcIdentityService = {
         bodyParsers: { json: { strict: true, limit: '16kb' } },
         aliases: {
           'GET /status': 'atproto-plc-identity.getStatus',
-          'POST /recovery-key': 'atproto-plc-identity.setRecoveryKey',
           'GET /notices': 'atproto-plc-identity.listNotices'
+        }
+      },
+      toBottom: false
+    });
+    // The sidecar's com.atproto.identity PLC methods (it authenticates the account owner, we check the token).
+    const bearerToken = this.settings.internalBearerToken;
+    if (!bearerToken) {
+      this.logger.warn('[atproto-plc-identity] No internal bearer token configured; the PLC identity methods are off');
+    }
+    await this.broker.call('api.addRoute', {
+      route: {
+        name: 'atproto-plc-identity-internal',
+        path: '/api/internal/atproto-identity',
+        authorization: false,
+        authentication: false,
+        // The sign request carries the mailed code: never log request params here.
+        logging: false,
+        bodyParsers: { json: { strict: true, limit: '32kb' } },
+        onBeforeCall: (
+          ctx: { meta: Record<string, unknown> },
+          _route: unknown,
+          req: { headers: Record<string, string | undefined> }
+        ) => {
+          if (!internalTokenMatches(bearerToken, req.headers.authorization || req.headers.Authorization)) {
+            throw new WebErrors.UnAuthorizedError(WebErrors.ERR_INVALID_TOKEN, null, 'Unauthorized');
+          }
+          ctx.meta.$responseHeaders = { ...((ctx.meta.$responseHeaders as object) || {}), 'Cache-Control': 'no-store' };
+        },
+        aliases: {
+          'POST /plc/request-signature': 'atproto-plc-identity.requestPlcOperationSignature',
+          'POST /plc/sign': 'atproto-plc-identity.signPlcOperation',
+          'POST /plc/submit': 'atproto-plc-identity.submitPlcOperation',
+          'POST /plc/recommended': 'atproto-plc-identity.getRecommendedDidCredentials'
         }
       },
       toBottom: false
@@ -292,7 +391,6 @@ export const AtprotoPlcIdentityService = {
         const state = await this.readState(did);
         const op = state.operation;
         const ourIndex = op.rotationKeys.indexOf(provider.rotationKey);
-        const recoveryKey = ourIndex === 1 ? op.rotationKeys[0] : null;
         const drift = this.redis ? await this.redis.get(this.driftKey(did)) : null;
         let pendingUpdate: unknown = null;
         try {
@@ -306,26 +404,20 @@ export const AtprotoPlcIdentityService = {
           did,
           handle: (op.alsoKnownAs.find(uri => uri.startsWith('at://')) || '').slice('at://'.length) || null,
           pdsEndpoint: op.services.atproto_pds?.endpoint ?? null,
-          rotationKeys: op.rotationKeys.map(key => ({
+          // In priority order: a key listed before this provider's can override its operations for 72 hours.
+          rotationKeys: op.rotationKeys.map((key, index) => ({
             didKey: key,
-            holder: key === provider.rotationKey ? 'provider' : key === recoveryKey ? 'recovery-key' : 'unknown'
+            holder: key === provider.rotationKey ? 'provider' : 'other',
+            ranksAboveProvider: ourIndex >= 0 && index < ourIndex
           })),
-          recoveryKey,
           providerHasAuthority: ourIndex >= 0,
-          canAddRecoveryKey: ourIndex === 0 && op.rotationKeys.length === 1,
-          canReplaceRecoveryKey: ourIndex === 1 && op.rotationKeys.length === 2,
           operations: state.valid
             .slice(-MAX_STATUS_OPERATIONS)
             .reverse()
             .map(item => ({
               cid: item.cid,
               createdAt: item.createdAt,
-              signedBy:
-                item.signedBy === provider.rotationKey
-                  ? 'provider'
-                  : item.signedBy === recoveryKey
-                    ? 'recovery-key'
-                    : 'other'
+              signedBy: item.signedBy === provider.rotationKey ? 'provider' : 'other'
             })),
           nullifiedOperations: state.nullified.map(entry => ({ cid: entry.cid, createdAt: entry.createdAt })),
           drift: drift ? JSON.parse(drift) : null,
@@ -335,58 +427,247 @@ export const AtprotoPlcIdentityService = {
     },
 
     /**
-     * Add the user's recovery key at rotationKeys index 0, or replace it. Both need the account password (a fresh
-     * re-authentication): whoever holds a session alone must not be able to set the key that outranks ours.
+     * com.atproto.identity.requestPlcOperationSignature (internal, for the sidecar): mail a single-use token to the
+     * account's address, as the reference PDS does. Only a hash of the token is kept; a new request replaces it.
      */
-    setRecoveryKey: {
+    requestPlcOperationSignature: {
       params: {
-        recoveryKey: { type: 'string', min: 1, max: 256 },
-        password: { type: 'string', optional: true, max: 1024 }
+        canonicalAccountId: { type: 'string', min: 1, max: 2048 },
+        did: { type: 'string', min: 1, max: 2048 }
       },
       async handler(this: IdentityServiceThis, ctx: IdentityContext) {
-        const webId = this.requireWebId(ctx);
-        const recoveryKey = canonicalDidKey(ctx.params.recoveryKey, { rotation: true });
-        if (!recoveryKey) {
-          throw new MoleculerError(
-            'The recovery key must be a P-256 or secp256k1 did:key',
-            400,
-            'INVALID_RECOVERY_KEY'
-          );
-        }
-        await enforceUserRateLimit(ctx, 'atproto_recovery_key', webId, this.logger);
-        const binding = await this.getHostedBinding(ctx, webId);
-        const provider = await this.providerKeys(ctx, webId);
-        const state = await this.readState(binding.atprotoDid);
-        const keys = state.operation.rotationKeys;
-        const adding = keys.length === 1 && keys[0] === provider.rotationKey;
-        if (!adding && !(keys.length === 2 && keys[1] === provider.rotationKey)) {
-          throw new MoleculerError(
-            "This identity's rotation keys are not in a state this provider can change",
-            409,
-            'ATPROTO_RECOVERY_KEY_STATE_UNSUPPORTED'
-          );
-        }
-        // Adding needs the password as much as replacing: the added key outranks ours, so once it is in place
-        // nobody but its holder can undo it.
-        const password = typeof ctx.params.password === 'string' ? ctx.params.password : '';
-        if (!password) {
-          throw new MoleculerError(
-            'Setting the recovery key needs your password',
-            401,
-            'ATPROTO_RECOVERY_KEY_REAUTH_REQUIRED'
-          );
-        }
-        const userReauthenticatedAt = await this.verifyPassword(ctx, webId, password);
-        const transition: PlcUpdateTransition = adding
-          ? { kind: 'add-recovery-key', recoveryKey }
-          : { kind: 'replace-recovery-key', recoveryKey, userReauthenticatedAt };
-        return this.submitTransition(ctx, {
-          canonicalAccountId: webId,
-          did: binding.atprotoDid,
-          state,
-          provider,
-          transition
+        const canonicalAccountId = ctx.params.canonicalAccountId as string;
+        const did = ctx.params.did as string;
+        const redis = this.requireRedis();
+        await enforceUserRateLimit(ctx, 'atproto_plc_token', canonicalAccountId, this.logger);
+        await this.requireBindingForDid(ctx, canonicalAccountId, did, { hostedPlc: true });
+        const account = await ctx.call<{ email?: string } | null>('auth.account.findByWebId', {
+          webId: canonicalAccountId
         });
+        if (!account?.email) {
+          throw new MoleculerError('account does not have an email address', 400, 'InvalidRequest');
+        }
+        const token = createPlcOperationToken();
+        const record: StoredPlcToken = {
+          did,
+          hash: hashPlcOperationToken(did, token),
+          issuedAt: Date.now(),
+          attempts: 0
+        };
+        // Kept past its expiry so a late try answers ExpiredToken rather than InvalidToken.
+        await redis.set(
+          this.tokenKey(canonicalAccountId),
+          JSON.stringify(record),
+          'PX',
+          PLC_OPERATION_TOKEN_TTL_MS * 4
+        );
+        const minutes = Math.round(PLC_OPERATION_TOKEN_TTL_MS / 60_000);
+        const content =
+          `Someone signed in to your account with your password asked this host to sign a change to your ATProto ` +
+          `identity ${plain(did)}. To go on, use this code within ${minutes} minutes: ${token}\n\n` +
+          'If this was not you, do not share the code, and change your password now.';
+        try {
+          // Sent directly, not through the mail queue, so the code is not kept in the queue's store.
+          await ctx.call('mail-notifications.send', {
+            to: account.email,
+            template: 'single-mail',
+            data: {
+              // The title is also the subject, which the mailer logs: never the code.
+              title: 'Your code to change your ATProto identity',
+              content,
+              contentWithBr: content.replace(/\n/g, '<br />'),
+              actions: []
+            }
+          });
+        } catch (error) {
+          await redis.del(this.tokenKey(canonicalAccountId));
+          this.logger.warn(
+            `[atproto-plc-identity] could not mail a PLC operation code for ${did}: ${(error as Error).message}`
+          );
+          throw new MoleculerError('The code could not be mailed; try again later', 503, 'MAIL_UNAVAILABLE');
+        }
+        return {};
+      }
+    },
+
+    /**
+     * com.atproto.identity.signPlcOperation (internal, for the sidecar): with the mailed token, sign the requested
+     * change with the provider rotation key when one allowlisted transition makes exactly that change. The token is
+     * used up once it is accepted, as the reference PDS does (assertValidEmailTokenAndCleanup). The operation is
+     * returned, not submitted: the user submits it here or at their new host.
+     */
+    signPlcOperation: {
+      params: {
+        canonicalAccountId: { type: 'string', min: 1, max: 2048 },
+        did: { type: 'string', min: 1, max: 2048 },
+        token: { type: 'any', optional: true },
+        rotationKeys: { type: 'any', optional: true },
+        alsoKnownAs: { type: 'any', optional: true },
+        verificationMethods: { type: 'any', optional: true },
+        services: { type: 'any', optional: true }
+      },
+      async handler(this: IdentityServiceThis, ctx: IdentityContext) {
+        const canonicalAccountId = ctx.params.canonicalAccountId as string;
+        const did = ctx.params.did as string;
+        await enforceUserRateLimit(ctx, 'atproto_plc_sign', canonicalAccountId, this.logger);
+        await this.requireBindingForDid(ctx, canonicalAccountId, did, { hostedPlc: true });
+        if (ctx.params.token === undefined || ctx.params.token === null || ctx.params.token === '') {
+          throw new MoleculerError('email confirmation token required to sign PLC operations', 400, 'InvalidRequest');
+        }
+        if (!plcSubmissionEnabled()) {
+          throw new MoleculerError(
+            'PLC operations are turned off on this provider (APODS_ATPROTO_ENABLE_PLC_SUBMISSION=false)',
+            503,
+            'ATPROTO_PLC_SUBMISSION_DISABLED'
+          );
+        }
+        await this.consumeOperationToken(canonicalAccountId, did, ctx.params.token);
+
+        const provider = await this.providerKeys(ctx, canonicalAccountId);
+        const state = await this.readState(did);
+        const { transition, operation } = plcTransitionForRequest({
+          current: state,
+          requested: {
+            rotationKeys: ctx.params.rotationKeys,
+            alsoKnownAs: ctx.params.alsoKnownAs,
+            verificationMethods: ctx.params.verificationMethods,
+            services: ctx.params.services
+          },
+          provider
+        });
+        const bytes = encodeCanonicalCbor(operation as unknown as CborValue);
+        const signed = await ctx.call<{ signatureBase64Url?: string; prev?: string }>(
+          'signing.signAtprotoPlcUpdate',
+          { canonicalAccountId, did, operationBytesBase64: bytes.toString('base64'), transition },
+          this.signingMeta()
+        );
+        if (!signed?.signatureBase64Url || signed.prev !== operation.prev) {
+          throw new MoleculerError(
+            'The identity changed while this operation was prepared; try again',
+            409,
+            'InvalidRequest'
+          );
+        }
+        const signedOp: PlcSignedOperation = { ...operation, sig: signed.signatureBase64Url };
+        await this.recordNotice(
+          {
+            canonicalAccountId,
+            did,
+            kind: transition.kind,
+            opCid: plcOperationCid(signedOp),
+            transition: { ...transitionSummary(transition), source: 'xrpc' }
+          },
+          'signed'
+        );
+        return { operation: signedOp };
+      }
+    },
+
+    /**
+     * com.atproto.identity.submitPlcOperation (internal, for the sidecar): the reference PDS's checks (the operation
+     * keeps this host's rotation key, PDS endpoint, signing key and handle), then ours (the directory's limits, prev is
+     * the DID's latest operation, signed by one of its rotation keys), then the submitter.
+     */
+    submitPlcOperation: {
+      params: {
+        canonicalAccountId: { type: 'string', min: 1, max: 2048 },
+        did: { type: 'string', min: 1, max: 2048 },
+        operation: { type: 'any' }
+      },
+      async handler(this: IdentityServiceThis, ctx: IdentityContext) {
+        const canonicalAccountId = ctx.params.canonicalAccountId as string;
+        const did = ctx.params.did as string;
+        await enforceUserRateLimit(ctx, 'atproto_plc_submit', canonicalAccountId, this.logger);
+        const binding = await this.requireBindingForDid(ctx, canonicalAccountId, did, { hostedPlc: true });
+        const invalidRequest = (message: string): never => {
+          throw new MoleculerError(message, 400, 'InvalidRequest');
+        };
+        const op = ctx.params.operation;
+        try {
+          assertPlcSignedOperationShape(op);
+        } catch {
+          invalidRequest('Invalid operation');
+        }
+        const signedOp = op as PlcSignedOperation;
+        if (typeof signedOp.prev !== 'string')
+          invalidRequest('Invalid operation: a genesis operation is not submitted here');
+
+        const provider = await this.providerKeys(ctx, canonicalAccountId);
+        if (!signedOp.rotationKeys.includes(provider.rotationKey)) {
+          invalidRequest("Rotation keys do not include server's rotation key");
+        }
+        const pds = signedOp.services.atproto_pds;
+        if (pds?.type !== 'AtprotoPersonalDataServer') invalidRequest('Incorrect type on atproto_pds service');
+        const ourEndpoint = normalizeOriginUrl(binding.atprotoPdsUrl);
+        if (!ourEndpoint || pds?.endpoint !== ourEndpoint) invalidRequest('Incorrect endpoint on atproto_pds service');
+        if (signedOp.verificationMethods.atproto !== provider.commitKey) invalidRequest('Incorrect signing key');
+        if (binding.atprotoHandle && signedOp.alsoKnownAs[0] !== `at://${binding.atprotoHandle}`) {
+          invalidRequest('Incorrect handle in alsoKnownAs');
+        }
+        try {
+          assertPlcOperationLimits(signedOp);
+        } catch (error) {
+          invalidRequest((error as Error).message);
+        }
+        if (plcSignedOperationSize(signedOp) > PLC_MAX_OPERATION_BYTES) {
+          invalidRequest(`A PLC operation must stay under ${PLC_MAX_OPERATION_BYTES} bytes`);
+        }
+        if (!plcSubmissionEnabled()) {
+          throw new MoleculerError(
+            'PLC submission is turned off on this provider (APODS_ATPROTO_ENABLE_PLC_SUBMISSION=false)',
+            503,
+            'ATPROTO_PLC_SUBMISSION_DISABLED'
+          );
+        }
+        const state = await this.readState(did);
+        if (signedOp.prev !== state.cid)
+          invalidRequest('The operation does not follow the latest operation of this DID');
+        const signer = await plcOperationSigner(signedOp, state.operation.rotationKeys);
+        if (!signer) invalidRequest('The operation is not signed by a rotation key of this DID');
+
+        // What it does, for the notice (an operation the user signed with their own key may be anything else).
+        let kind = 'user-operation';
+        try {
+          kind = plcTransitionForRequest({ current: state, requested: signedOp, provider }).transition.kind;
+        } catch {
+          kind = 'user-operation';
+        }
+        const transition = { kind, source: 'xrpc', signedBy: signer === provider.rotationKey ? 'provider' : 'other' };
+        const opCid = plcOperationCid(signedOp);
+        await ctx.call('atproto-plc-submitter.enqueueUpdate', { canonicalAccountId, did, signedOp, transition });
+        const result = await ctx.call<{ status?: string; lastError?: unknown }>('atproto-plc-submitter.submitUpdate', {
+          did
+        });
+        if (result?.status === 'failed') {
+          throw new MoleculerError(
+            `The PLC directory refused the operation (${String(result.lastError || 'refused')})`,
+            400,
+            'InvalidRequest'
+          );
+        }
+        return { did, opCid, status: result?.status || 'pending' };
+      }
+    },
+
+    /** com.atproto.identity.getRecommendedDidCredentials (internal, for the sidecar). */
+    getRecommendedDidCredentials: {
+      params: {
+        canonicalAccountId: { type: 'string', min: 1, max: 2048 },
+        did: { type: 'string', min: 1, max: 2048 }
+      },
+      async handler(this: IdentityServiceThis, ctx: IdentityContext) {
+        const canonicalAccountId = ctx.params.canonicalAccountId as string;
+        const did = ctx.params.did as string;
+        const binding = await this.requireBindingForDid(ctx, canonicalAccountId, did, { hostedPlc: false });
+        const provider = await this.providerKeys(ctx, canonicalAccountId);
+        const endpoint = normalizeOriginUrl(binding.atprotoPdsUrl);
+        return {
+          // For did:web the rotation keys mean nothing: left out.
+          ...(did.startsWith('did:plc:') ? { rotationKeys: [provider.rotationKey] } : {}),
+          ...(binding.atprotoHandle ? { alsoKnownAs: [`at://${binding.atprotoHandle}`] } : {}),
+          verificationMethods: { atproto: provider.commitKey },
+          services: endpoint ? { atproto_pds: { type: 'AtprotoPersonalDataServer', endpoint } } : {}
+        };
       }
     },
 
@@ -591,22 +872,77 @@ export const AtprotoPlcIdentityService = {
       return { did, opCid: plcOperationCid(signedOp), kind: transition.kind, ...result };
     },
 
-    async verifyPassword(
+    async requireBindingForDid(
       this: IdentityServiceThis,
       ctx: Pick<IdentityContext, 'call'>,
       canonicalAccountId: string,
-      password: string
+      did: string,
+      { hostedPlc }: { hostedPlc: boolean }
     ) {
-      const account = await ctx.call<{ username?: string } | null>('auth.account.findByWebId', {
-        webId: canonicalAccountId
-      });
-      if (!account?.username) throw new MoleculerError('Account not found', 404, 'ACCOUNT_NOT_FOUND');
-      try {
-        await ctx.call('auth.account.verify', { username: account.username, password });
-      } catch {
-        throw new MoleculerError('The password is not correct', 401, 'ATPROTO_RECOVERY_KEY_REAUTH_FAILED');
+      if (hostedPlc && !DID_PLC.test(did)) {
+        throw new MoleculerError('This account has no did:plc hosted here', 400, 'InvalidRequest');
       }
-      return new Date().toISOString();
+      let binding: Binding & { atprotoDid: string };
+      if (hostedPlc) {
+        try {
+          binding = await this.getHostedBinding(ctx, canonicalAccountId);
+        } catch (error) {
+          const type = (error as { type?: string }).type;
+          if (type === 'ATPROTO_NO_PLC_IDENTITY' || type === 'ATPROTO_IDENTITY_INACTIVE') {
+            throw new MoleculerError((error as Error).message, 400, 'InvalidRequest');
+          }
+          throw error;
+        }
+      } else {
+        const found = await ctx.call<Binding | null>('identitybindings.getByCanonicalAccountId', {
+          canonicalAccountId
+        });
+        if (!found?.atprotoDid || found.atprotoSource === 'external' || found.atprotoManaged === false) {
+          throw new MoleculerError('This account is not hosted here', 400, 'InvalidRequest');
+        }
+        binding = found as Binding & { atprotoDid: string };
+      }
+      if (binding.atprotoDid !== did) {
+        throw new MoleculerError('The session DID is not the DID of this account', 400, 'InvalidRequest');
+      }
+      return binding;
+    },
+
+    /** Checks the mailed token and uses it up (atomically: of two requests with the same token, one gets it). */
+    async consumeOperationToken(this: IdentityServiceThis, canonicalAccountId: string, did: string, token: unknown) {
+      const redis = this.requireRedis();
+      const key = this.tokenKey(canonicalAccountId);
+      const raw = await redis.get(key);
+      let record: StoredPlcToken | null = null;
+      try {
+        record = raw ? (JSON.parse(raw) as StoredPlcToken) : null;
+      } catch {
+        record = null;
+      }
+      const invalid = () => new MoleculerError('Token is invalid', 400, 'InvalidToken');
+      if (!record || record.did !== did || typeof record.hash !== 'string') throw invalid();
+      const normalized = normalizePlcOperationToken(token);
+      if (!normalized || !sameTokenHash(record.hash, hashPlcOperationToken(did, normalized))) {
+        const attempts = (Number(record.attempts) || 0) + 1;
+        const keepMs = record.issuedAt + PLC_OPERATION_TOKEN_TTL_MS * 4 - Date.now();
+        if (attempts >= PLC_OPERATION_TOKEN_MAX_ATTEMPTS || keepMs <= 0) await redis.del(key);
+        else await redis.set(key, JSON.stringify({ ...record, attempts }), 'PX', keepMs);
+        throw invalid();
+      }
+      if (Date.now() - record.issuedAt > PLC_OPERATION_TOKEN_TTL_MS) {
+        await redis.del(key);
+        throw new MoleculerError('Token is expired', 400, 'ExpiredToken');
+      }
+      if ((await redis.del(key)) !== 1) throw invalid();
+    },
+
+    tokenKey(this: IdentityServiceThis, canonicalAccountId: string) {
+      return `${this.settings.keyPrefix}plc-operation-token:${hashAccount(canonicalAccountId)}`;
+    },
+
+    requireRedis(this: IdentityServiceThis) {
+      if (!this.redis) throw new MoleculerError('The identity store is not available', 503, 'SERVICE_UNAVAILABLE');
+      return this.redis;
     },
 
     noticesKey(this: IdentityServiceThis, canonicalAccountId: string) {
@@ -617,7 +953,7 @@ export const AtprotoPlcIdentityService = {
       return `${this.settings.keyPrefix}drift:${did}`;
     },
 
-    async recordNotice(this: IdentityServiceThis, event: PlcOperationEvent, status: 'confirmed' | 'failed') {
+    async recordNotice(this: IdentityServiceThis, event: PlcOperationEvent, status: NoticeStatus) {
       if (!event?.canonicalAccountId || !event.did) return null;
       const notice = describePlcOperation(event, status);
       try {
@@ -659,7 +995,7 @@ export const AtprotoPlcIdentityService = {
           webId: event.canonicalAccountId,
           [field]: transition.newKeyRef
         });
-      } else if (event.kind === 'update-handle' && typeof transition.handle === 'string') {
+      } else if (event.kind === 'update-handle' && typeof transition.handle === 'string' && !transition.source) {
         await this.broker.call('identitybindings.upsert', {
           canonicalAccountId: event.canonicalAccountId,
           webId: event.canonicalAccountId,

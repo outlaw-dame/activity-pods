@@ -204,7 +204,7 @@ export interface PlcDrift {
 
 /**
  * Compare the directory's current state of a hosted DID with the identity binding: the provider's rotation key must
- * still have authority, with at most one key (the user's recovery key) above it and none below; the DID must name the
+ * still have authority, with at most one key of the user's above it (keys after it are fine); the DID must name the
  * provider's commit key, the binding's PDS endpoint and handle. An operation not signed by the provider (a user-signed
  * move, say) and nullified operations are flagged too, since the user should know about both.
  */
@@ -222,7 +222,7 @@ export function comparePlcStateWithBinding({
   const ourIndex = op.rotationKeys.indexOf(provider.rotationKey);
   if (ourIndex < 0) {
     drift.push({ code: 'provider-rotation-key-missing', expected: provider.rotationKey, actual: op.rotationKeys });
-  } else if (ourIndex > 1 || ourIndex !== op.rotationKeys.length - 1) {
+  } else if (ourIndex > 1) {
     drift.push({ code: 'unexpected-rotation-keys', actual: op.rotationKeys });
   }
   if (op.verificationMethods.atproto !== provider.commitKey) {

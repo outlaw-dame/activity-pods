@@ -1,7 +1,7 @@
 /**
  * did:plc operation submitter: the genesis operation of a new identity, and
  * the signed update operations (prev set) atproto-plc-identity builds for an
- * allowlisted transition (a user recovery key, a provider key rotation, a PDS
+ * allowlisted transition (a key of the user's, a provider key rotation, a PDS
  * move, a handle change).
  *
  * On by default. APODS_ATPROTO_ENABLE_PLC_SUBMISSION=false is the escape

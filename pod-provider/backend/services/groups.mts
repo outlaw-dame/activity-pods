@@ -5,6 +5,7 @@ import moleculerWeb from 'moleculer-web';
 import { MIME_TYPES } from '@semapps/mime-types';
 import { arrayOf } from '@semapps/ldp';
 import { throw403, throw404 } from '@semapps/middlewares';
+import { isClaimableGroup, isGroupWebIdSyntax, isSafeGroupSlug } from './utils/group-ownership.mts';
 
 /**
  * moleculer-web's errors, as the actions use them. Its declarations give the constructors a second parameter,
@@ -18,13 +19,15 @@ interface WebErrorsUsed {
 const require = createRequire(import.meta.url);
 const { Errors: E } = moleculerWeb as unknown as { Errors: WebErrorsUsed };
 // config/config.js is still CommonJS.
-const CONFIG = require('../config/config.js') as { BASE_URL: string };
+const CONFIG = require('../config/config.js') as { BASE_URL: string; ENABLE_GROUPS?: boolean };
 
 /** An account, as auth.account.findByUsername and auth.account.findByWebId answer it. */
 interface Account {
   '@id': string;
   webId: string;
   owns?: string | string[];
+  disabled?: boolean;
+  deletedAt?: string | null;
 }
 /** An ActivityPub actor, as activitypub.actor.get answers it. */
 interface Actor {
@@ -86,6 +89,15 @@ export const GroupsService = {
     async create(ctx: GroupsContext) {
       const { id, type } = ctx.params;
       const ownerWebId = ctx.meta.webId;
+
+      // The service stays loaded when groups are disabled, so the provider setting is enforced here and not
+      // only by the frontend, which merely hides the menu entry.
+      if (CONFIG.ENABLE_GROUPS !== true) throw new E.ForbiddenError();
+
+      // Reject ambiguous or path-bearing identifiers before any account or storage is created.
+      if (!isSafeGroupSlug(id)) throw new E.BadRequestError('Invalid group identifier');
+      if (!ownerWebId || ownerWebId === 'system') throw new E.ForbiddenError();
+
       const groupWebId = urlJoin(CONFIG.BASE_URL, id);
 
       if (!['foaf:Organization', 'foaf:Group'].includes(type))
@@ -117,7 +129,7 @@ export const GroupsService = {
       }
 
       // Create WebID
-      await await ctx.call('webid.create', {
+      await ctx.call('webid.create', {
         resource: {
           '@id': groupWebId,
           '@type': type === 'foaf:Organization' ? ['foaf:Organization', 'as:Organization'] : ['foaf:Group', 'as:Group'],
@@ -184,15 +196,39 @@ export const GroupsService = {
 
       const account = await ctx.call<Account | null | undefined>('auth.account.findByUsername', { username });
       if (!account) throw404('Actor not found');
+      if (account.disabled === true || (account.deletedAt !== undefined && account.deletedAt !== null)) {
+        throw403('You are not allowed to claim a group with this actor.');
+      }
 
       if (!webId || (webId !== 'system' && webId !== account.webId)) {
         throw403('You are not allowed to claim a group with this actor.');
       }
 
+      // Check the untrusted URI before it reaches the account datastore.
+      if (!isGroupWebIdSyntax(groupWebId)) throw403('You are not allowed to claim this group.');
+
+      // The URI alone grants nothing: it must name a live group account of this provider whose owner is exactly
+      // this account (any existing group, for a system call).
+      const groupAccount = await ctx.call<unknown>('auth.account.findByWebId', { webId: groupWebId });
+      if (
+        !isClaimableGroup({
+          groupWebId,
+          groupAccount,
+          ownerWebId: account.webId,
+          trustedProviderCall: webId === 'system'
+        })
+      ) {
+        throw403('You are not allowed to claim this group.');
+      }
+
+      // A repeated claim changes nothing. Concurrent claims would still need a transactional update.
+      const owns = arrayOf(account.owns);
+      if (owns.includes(groupWebId)) return;
+
       // Attach group to account
       await ctx.call('auth.account.update', {
         id: account['@id'],
-        owns: account.owns ? [...arrayOf(account.owns), groupWebId] : groupWebId
+        owns: [...owns, groupWebId]
       });
     },
     async undoClaim(ctx: GroupsContext) {

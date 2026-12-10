@@ -317,7 +317,8 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   console.log('HOSTED_NATIVE_SEMAPPS_TRANSPORT realPg18=true actualOriginalJena=true actualSemAppsQueryAndUpdate=true pinnedTls=true exactSettledGeneration=true wrongOwnerAndDatasetDenied=true externalSparqlDenied=true scopeAndAuthorizationWithdrawalDenied=true nativeWebIdNotYetExecuted=true nativeSaiStillFixture=true productionReleased=false');
   // Continue the same original native account. Execute actual Solid/WebID/LDP
   // handlers before attaching the WebID; no second dataset or handwritten RDF.
-  const nativeWebId=await nativePod.withDataScope(scoped,access=>proveHostedNativeWebId({claim:scoped,access}));
+  const nativeWebId=await nativePod.withDataScope(scoped,access=>proveHostedNativeWebId({claim:scoped,access,
+    fixtureOnly:plcFixtureEnv?.NODE_ENV==='test'&&plcFixtureEnv?.PAPER_HOSTED_NATIVE_SQL_FIXTURE==='confirmed'}));
   await nativePod.assertOriginalVolume();
   const bound=await scoped.attachWebId({accountUri:outcome.accountUri,webId:nativeWebId});
   console.log('HOSTED_NATIVE_WEBID_HANDLERS actualSolidRoot=true actualWebIdAction=true actualLdpCreateGet=true actualOriginalJena=true exactNativeAccount=true registryAndEventDeliveryFixtures=true nativeSaiStillFixture=true productionReleased=false');

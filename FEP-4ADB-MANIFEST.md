@@ -18,7 +18,7 @@
 | `fep-4adb-webfinger.mts`   | 134   | Webfinger integration          | ✅ Complete |
 
 **Location**: `/pod-provider/backend/services/core/`  
-**Syntax Validation**: ✅ All 4 files pass `node -c` check
+**Syntax Validation**: ✅ All 4 files load in Node 22 (the `.mts` files through type stripping; `node -c` does not parse `.mts`)
 
 ### Documentation (3 files, 950+ lines)
 

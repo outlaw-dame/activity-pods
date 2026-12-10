@@ -389,7 +389,7 @@ Documentation:           3/3 ✅
 - FEP-4ADB-INTEGRATION-CHECKLIST.md (checklist)
 
 Syntax Validation:       4/4 ✅
-- All service files pass node -c check
+- All service files load in Node 22 (node -c does not parse .mts)
 
 Ready for Integration:   ✅
 - Awaiting broker configuration

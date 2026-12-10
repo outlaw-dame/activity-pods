@@ -26,7 +26,7 @@ broker.loadService('./services/core/fep-4adb-processor.js');
 broker.loadService('./services/core/fep-4adb-outbound.mts');
 
 // Or use glob pattern if available:
-broker.loadService('./services/core/**/*.js');
+broker.loadService('./services/core/**/*.{js,mts}');
 ```
 
 **Verification**:

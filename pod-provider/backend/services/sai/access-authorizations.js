@@ -125,7 +125,7 @@ module.exports = {
                 {
                   resource: accessAuthorizationRecord({
                     podOwner, appUri, agentUri: await ctx.call('auth-agent.getResourceUri', { webId: podOwner }),
-                    groupUri: accessNeedGroupUri, dataAuthorizationUris, specialRightsUris
+                    groupUri: accessNeedGroupUri, dataAuthorizationUris: dataAuthorizationsUris, specialRightsUris
                   }),
                   contentType: MIME_TYPES.JSON
                 },

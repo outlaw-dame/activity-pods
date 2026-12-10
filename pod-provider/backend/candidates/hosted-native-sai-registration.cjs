@@ -65,7 +65,7 @@ function makeHostedNativeSaiRegistration({ providerOrigin, appClientId, composeN
   }
   release();
   return async function registerHostedApp(input = {}) {
-    let scope, entered = false, failed = false;
+    let scope, activeOwner, failed = false;
     try {
       const { ownerWebId, dataset, reservationId, appUri, acceptedAccessNeeds,
         acceptedSpecialRights, approvedManifest, assertCurrent } = input;
@@ -78,7 +78,7 @@ function makeHostedNativeSaiRegistration({ providerOrigin, appClientId, composeN
       const approval = assertHostedGroupApproval(approvedManifest, { appUri, acceptedAccessNeeds, acceptedSpecialRights });
       const group = approval.manifest.groups[0], rights = approval.requirements.required;
       const binding = Object.freeze({ ownerWebId, dataset, reservationId, appUri: app, approvedManifest: approval });
-      active.add(ownerWebId); entered = true;
+      active.add(ownerWebId); activeOwner = ownerWebId;
       const current = async () => {
         release();
         if (await assertCurrent() === false) deny();
@@ -127,7 +127,7 @@ function makeHostedNativeSaiRegistration({ providerOrigin, appClientId, composeN
       try {
         if (scope && typeof scope.close === 'function') await scope.close();
       } catch { if (!failed) deny(); }
-      finally { if (entered) active.delete(input.ownerWebId); }
+      finally { if (activeOwner) active.delete(activeOwner); }
     }
   };
 }

@@ -32,6 +32,8 @@ jobs:
           npm ci --prefix tests --ignore-scripts --no-audit --no-fund
           npm ci --prefix tests/browser-enrollment --ignore-scripts --no-audit --no-fund
           npm ci --prefix pod-provider/backend/candidates/atproto-signed-repo-proof --ignore-scripts --no-audit --no-fund
+      - name: Exercise patched RDF HTTP client dependency
+        run: node pod-provider/backend/candidates/rdf-http-client-compatibility.cjs
       - name: Install Yarn workspaces and documentation
         run: |
           npx --yes yarn@1.22.22 --cwd app-framework install --frozen-lockfile --ignore-scripts --non-interactive

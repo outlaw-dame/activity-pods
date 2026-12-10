@@ -2,6 +2,7 @@
 
 const { Errors: { MoleculerError } } = require('moleculer');
 const { isHostedStaging } = require('../utils/paper-release-mode');
+const { assertHostedSelection } = require('./hosted-sai-manifest');
 const unifiedAccountApi = require('../services/unified-account-api.service');
 const { makeLocalSignupVerifier } = require('./local-browser-signup-verifier');
 const { makeBrowserSignupTransaction } = require('./browser-signup-transaction');
@@ -16,7 +17,7 @@ function makeNativeEnrollmentRegistration({ broker, lookupPendingOwner, register
   if (!broker || typeof broker.call !== 'function' ||
       (hosted && (typeof lookupPendingOwner !== 'function' || typeof registerHostedApp !== 'function')) ||
       (!hosted && registerHostedApp !== undefined)) throw new Error('Native enrollment registration composition required');
-  return async ({ webId, username, appUri, acceptedAccessNeeds, acceptedSpecialRights, pendingOwner, assertCurrent }) => {
+  return async ({ webId, username, appUri, acceptedAccessNeeds, acceptedSpecialRights, pendingOwner, assertCurrent, approvedManifest }) => {
     if (isHostedStaging() !== hosted) throw new Error('Enrollment release mode changed');
     const account = lookupPendingOwner ? pendingOwner : await broker.call('auth.account.findByWebId', { webId },
       { meta: {}, timeout: 5000, retries: 0 });
@@ -35,10 +36,11 @@ function makeNativeEnrollmentRegistration({ broker, lookupPendingOwner, register
       if (!isHostedStaging()) throw new Error('Hosted consent authorization withdrawn');
     };
     await checkpoint();
+    const approval = assertHostedSelection(approvedManifest, { appUri, acceptedAccessNeeds, acceptedSpecialRights });
     const result = await registerHostedApp(Object.freeze({
       ownerWebId: webId, dataset: username, reservationId: account.signupReservationId,
       appUri, acceptedAccessNeeds: Object.freeze([...acceptedAccessNeeds]),
-      acceptedSpecialRights: Object.freeze([...acceptedSpecialRights]), assertCurrent: checkpoint
+      acceptedSpecialRights: Object.freeze([...acceptedSpecialRights]), approvedManifest: approval, assertCurrent: checkpoint
     }));
     await checkpoint();
     return result;

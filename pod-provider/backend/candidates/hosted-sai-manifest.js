@@ -1,0 +1,106 @@
+'use strict';
+
+const { createHash } = require('node:crypto');
+
+// Transient, provider-resolved permission projection, not a second registry.
+// A trusted resolver must resolve and validate JSON-LD contexts, application
+// identity, OIDC metadata, Shape Trees and SHACL before supplying this data.
+// Never use an arbitrary browser body as the resolver. The native composition
+// must consume this exact projection, not re-fetch permission semantics.
+function refuse() {
+  throw Object.assign(new Error('Hosted application permission manifest refused'), {
+    code: 'ENROLLMENT_REQUIREMENTS_INVALID', retryable: false
+  });
+}
+function record(value, keys) {
+  if (!value || Object.getPrototypeOf(value) !== Object.prototype ||
+      Object.keys(value).sort().join(',') !== [...keys].sort().join(',')) refuse();
+}
+function uri(value, fragment = false) {
+  if (typeof value !== 'string' || value.length > 2048 || /[\s<>"{}|^`\\]/u.test(value)) refuse();
+  let parsed;
+  try { parsed = new URL(value); } catch { refuse(); }
+  if (parsed.protocol !== 'https:' || parsed.href !== value || parsed.username ||
+      parsed.password || (!fragment && parsed.hash)) refuse();
+  return value;
+}
+function list(value, max, convert) {
+  if (!Array.isArray(value) || value.length > max) refuse();
+  return value.map(convert);
+}
+function unique(values) {
+  if (new Set(values).size !== values.length) refuse();
+  return values.sort();
+}
+function freeze(value) {
+  if (value && typeof value === 'object') {
+    for (const item of Object.values(value)) freeze(item);
+    Object.freeze(value);
+  }
+  return value;
+}
+function normalizeHostedManifest(input, { appUri, returnUri } = {}) {
+  record(input, ['appUri', 'clientId', 'callbackUri', 'redirectUris', 'groups']);
+  const app = uri(input.appUri), clientId = uri(input.clientId), callbackUri = uri(input.callbackUri);
+  if (app !== clientId || (appUri !== undefined && app !== appUri) ||
+      (returnUri !== undefined && callbackUri !== returnUri)) refuse();
+  const redirectUris = unique(list(input.redirectUris, 32, v => uri(v)));
+  if (!redirectUris.includes(callbackUri) || new URL(callbackUri).origin !== new URL(app).origin) refuse();
+  const all = [], groupIds = [], needs = [], required = [], optional = [];
+  const modes = new Set(['acl:Read','acl:Append','acl:Write','acl:Control']);
+  const groups = list(input.groups, 32, group => {
+    record(group, ['uri','necessity','rights','needs']);
+    const groupUri = uri(group.uri, true);
+    if (!['required','optional'].includes(group.necessity)) refuse();
+    const rights = unique(list(group.rights, 128, value => {
+      if (typeof value !== 'string' || !/^apods:[A-Za-z][A-Za-z0-9]{0,63}$/u.test(value)) refuse();
+      return value;
+    }));
+    const data = list(group.needs, 128, need => {
+      record(need, ['uri','shapeTreeUri','shapeUri','classUri','accessModes','scope']);
+      // The current native v2.1 implementation grants All for a Shape Tree.
+      // Never silently translate a narrower v2.3 scope into that wider grant.
+      if (need.scope !== 'interop:All') refuse();
+      const accessModes = unique(list(need.accessModes, 4, mode => {
+        if (!modes.has(mode)) refuse();
+        return mode;
+      }));
+      if (!accessModes.length) refuse();
+      const item = { uri: uri(need.uri, true), shapeTreeUri: uri(need.shapeTreeUri, true),
+        shapeUri: uri(need.shapeUri, true), classUri: uri(need.classUri, true),
+        accessModes, scope: need.scope };
+      needs.push(item.uri);
+      return item;
+    }).sort((a,b) => a.uri < b.uri ? -1 : a.uri > b.uri ? 1 : 0);
+    const ids = [...rights, ...data.map(n => n.uri)];
+    if (!ids.length) refuse();
+    groupIds.push(groupUri); all.push(...ids);
+    (group.necessity === 'required' ? required : optional).push(...ids);
+    return { uri: groupUri, necessity: group.necessity, rights, needs: data };
+  }).sort((a,b) => a.uri < b.uri ? -1 : a.uri > b.uri ? 1 : 0);
+  if (all.length > 128 || new Set(all).size !== all.length ||
+      new Set(groupIds).size !== groupIds.length ||
+      new Set([app,...groupIds,...needs]).size !== 1+groupIds.length+needs.length) refuse();
+  const manifest = { appUri: app, clientId, callbackUri, redirectUris, groups };
+  const bytes = JSON.stringify(manifest);
+  if (Buffer.byteLength(bytes) > 65536) refuse();
+  const revision = createHash('sha256').update('paper:hosted-sai-manifest:v1\0').update(bytes).digest('hex');
+  return freeze({ manifest, requirements: { required: required.sort(), optional: optional.sort(), revision } });
+}
+function assertHostedSelection(approved, { appUri, acceptedAccessNeeds, acceptedSpecialRights } = {}) {
+  record(approved, ['manifest','requirements']);
+  const snapshot = normalizeHostedManifest(approved.manifest, { appUri });
+  record(approved.requirements, ['required','optional','revision']);
+  if (JSON.stringify(snapshot.requirements) !== JSON.stringify(approved.requirements)) refuse();
+  const data = unique(list(acceptedAccessNeeds, 128, v => uri(v, true)));
+  const rights = unique(list(acceptedSpecialRights, 128, v => {
+    if (typeof v !== 'string' || !/^apods:[A-Za-z][A-Za-z0-9]{0,63}$/u.test(v)) refuse();
+    return v;
+  }));
+  const chosen = [...data,...rights];
+  const {required,optional} = snapshot.requirements;
+  if (required.some(v => !chosen.includes(v)) ||
+      chosen.some(v => !required.includes(v) && !optional.includes(v))) refuse();
+  return snapshot;
+}
+module.exports = { normalizeHostedManifest, assertHostedSelection };

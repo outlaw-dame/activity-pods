@@ -267,7 +267,12 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   await assert.rejects(scoped.currentStorage({...storageScope,storageGenerationId:crypto.randomUUID()}));
   await assert.rejects(scoped.currentStorage({...storageScope,reservationId:crypto.randomUUID()}));
   await nativePod.withDataScope(scoped,async(access,mutateAuthorization,restoreAuthorization)=>{
-    const service={settings:access.settings,fetch:access.fetch,logger:{info(){}}};
+    const negotiatedAccept=[];
+    const service={settings:access.settings,fetch(url,options){
+      const headers=Object.fromEntries(Object.entries(options.headers).map(([k,v])=>[k.toLowerCase(),v]));
+      if(headers['content-type']==='application/sparql-query')negotiatedAccept.push(headers.accept);
+      return access.fetch(url,options);
+    },logger:{info(){}}};
     const ctx=(query,dataset=grant.username,webId='system')=>({
       params:{query,dataset,webId,accept:'application/json'},meta:{},
       async call(action,params){assert.equal(action,'triplestore.dataset.exist');return access.exists(params.dataset);}
@@ -278,6 +283,13 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
     const triple='<'+marker+'> <urn:paper:native-storage-probe> "same-reservation" .';
     const read='ASK { '+triple+' }';
     assert.equal(await ask(read),false);
+    // Prove the real lock-installed handler actually negotiates the pair;
+    // arbitrary combined types and wildcard/header injection remain denied.
+    assert.equal(negotiatedAccept.at(-1),'application/ld+json, application/sparql-results+json');
+    for(const accept of ['*/*','application/json, text/html','application/ld+json, application/sparql-results+json;q=0.1','application/json\r\nX-Injected: yes']){
+      await assert.rejects(access.fetch(nativePod.storageOrigin+'/'+grant.username+'/query',{body:'ASK {}',headers:{
+        'Content-Type':'application/sparql-query','X-SemappsUser':'system',accept}}),{code:'HOSTED_NATIVE_POD_REFUSED',retryable:false});
+    }
     await update('INSERT DATA { '+triple+' }');
     assert.equal(await ask(read),true);
     await assert.rejects(TripleStoreService.actions.query.handler.call(service,ctx('ASK {}','claimtest-otheruser')));

@@ -13,6 +13,13 @@ const require=createRequire(import.meta.url);
 const {Parser}=createRequire(require.resolve('@semapps/triplestore'))('sparqljs');
 const {Response}=fetchPackage;
 const MAX_REQUEST=262144,MAX_RESPONSE=2097152;
+// SemApps negotiates application/json (and application/ld+json) to this
+// exact pair for Fuseki: graph JSON-LD or SPARQL result JSON. Do not accept
+// arbitrary lists, q-values, wildcards, or caller-supplied header parameters.
+const SEMAPPS_JSON_ACCEPT='application/ld+json, application/sparql-results+json';
+const ACCEPT_TYPES=new Set(['application/sparql-results+json','application/json',
+  'application/ld+json','application/rdf+xml','text/turtle','application/n-triples',
+  SEMAPPS_JSON_ACCEPT]);
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
 const USER=/^claimtest-[a-z0-9]{8,24}$/u;
 function refused(){return Object.assign(Error('Native Pod storage requires reconciliation'),{code:'HOSTED_NATIVE_POD_REFUSED',retryable:false});}
@@ -65,7 +72,7 @@ export function openHostedNativePodData({claim,env=process.env}={}){
       if(h['content-type']!==(write?'application/sparql-update':'application/sparql-query')||
         ![owner,'system',...(write?[]:['anon'])].includes(h['x-semappsuser']))deny();
       const accept=h.accept??'application/sparql-results+json';
-      if(typeof accept!=='string'||!/^application\/(?:sparql-results\+json|json|ld\+json|rdf\+xml)$|^text\/turtle$|^application\/n-triples$/u.test(accept))deny();
+      if(typeof accept!=='string'||!ACCEPT_TYPES.has(accept))deny();
       checkedQuery(body,write);
       await current();const address=await resolve(transport.domain);await current();
       return await new Promise((resolveResponse,reject)=>{

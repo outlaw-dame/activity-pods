@@ -14,7 +14,7 @@ jest.mock('../config/config', () => ({
   FRONTEND_URL: 'https://app.example/'
 }));
 
-const userSettings = require('../services/dashboard/user-settings-api.service');
+const { UserSettingsApiService: userSettings } = require('../services/dashboard/user-settings-api.service.mts');
 
 const ALICE = 'https://pod.example/alice';
 const MALLORY = 'https://evil.example/users/mallory';

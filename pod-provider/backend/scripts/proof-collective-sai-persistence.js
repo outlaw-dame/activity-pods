@@ -256,43 +256,49 @@ async function prepare() {
   await sparql('settings', 'update', 'INSERT DATA { ' + account +
     ' a <' + accountNs + 'AuthAccount> ; <' + accountNs + 'webId> ' +
     literal(principal) + ' . }');
+  const outer = await scopedFence.begin({ principal, app });
+  assert.deepEqual(await ledger(), { revision: 1, status: 'blocked' });
   await createRegistration();
-  assert.deepEqual(await ledger(), { revision: 1, status: 'stable' });
-  await assert.rejects(reserve(keyA), err => err.type === 'COLLECTIVE_APP_CONSENT_MISSING');
-
+  assert.deepEqual(await ledger(), { revision: 2, status: 'blocked' });
   await createAuthorization();
-  assert.deepEqual(await ledger(), { revision: 2, status: 'stable' });
+  // Both real native hooks finished, but the registration-wide token still
+  // denies a Group reservation even with complete native capability records.
+  assert.deepEqual(await ledger(), { revision: 3, status: 'blocked' });
+  await assert.rejects(reserve(keyA), err => err.type === 'COLLECTIVE_CONSENT_FENCE_REQUIRED');
+  const finished = await scopedFence.finish({ principal, app, token: outer.token });
+  assert.deepEqual(finished, { revision: 3, status: 'stable' });
+  assert.deepEqual(await ledger(), { revision: 3, status: 'stable' });
   const first = await reserve(keyA);
   assert.equal(first.stage, 'reserved');
-  assert.equal((await stored(keyA)).consentRevision, '2');
+  assert.equal((await stored(keyA)).consentRevision, '3');
 
   await revokeAuthorization({ afterBegin: async () => {
     // The persisted SAI right still exists; durable pending marker must deny.
-    assert.deepEqual(await ledger(), { revision: 3, status: 'blocked' });
+    assert.deepEqual(await ledger(), { revision: 4, status: 'blocked' });
     await assert.rejects(reserve(keyB),
       err => err.type === 'COLLECTIVE_CONSENT_FENCE_REQUIRED');
   } });
-  assert.deepEqual(await ledger(), { revision: 3, status: 'stable' });
+  assert.deepEqual(await ledger(), { revision: 4, status: 'stable' });
   await assert.rejects(reserve(keyB), err => err.type === 'COLLECTIVE_APP_CONSENT_MISSING');
 
   await createAuthorization();
-  assert.deepEqual(await ledger(), { revision: 4, status: 'stable' });
+  assert.deepEqual(await ledger(), { revision: 5, status: 'stable' });
   const second = await reserve(keyB);
   assert.equal(second.stage, 'reserved');
   await assert.rejects(reserve(keyA),
     err => err.type === 'COLLECTIVE_STALE_CONSENT_REVISION');
-  assert.equal((await stored(keyB)).consentRevision, '4');
+  assert.equal((await stored(keyB)).consentRevision, '5');
   console.log(JSON.stringify({ ok: true, proof: 'persisted-sai-revoke-regrant',
-    phase: 'prepare', scopedSettingsFence: true, interruptedFenceBlocked: true,
+    phase: 'prepare', scopedSettingsFence: true, registrationWideFence: true, interruptedFenceBlocked: true,
     caveat: 'LDP, browser OAuth consent and settings storage credentials use fixture adapters' }));
 }
 async function verify() {
   await verifyInterruptedFence();
-  assert.deepEqual(await ledger(), { revision: 4, status: 'stable' });
+  assert.deepEqual(await ledger(), { revision: 5, status: 'stable' });
   assert(await getRegistration());
   assert.deepEqual((await getAuthorization())['apods:hasSpecialRights'], ['apods:CreateGroup']);
-  assert.equal((await stored(keyA)).consentRevision, '2');
-  assert.equal((await stored(keyB)).consentRevision, '4');
+  assert.equal((await stored(keyA)).consentRevision, '3');
+  assert.equal((await stored(keyB)).consentRevision, '5');
   await assert.rejects(reserve(keyA),
     err => err.type === 'COLLECTIVE_STALE_CONSENT_REVISION');
   const response = await reserve(keyB);

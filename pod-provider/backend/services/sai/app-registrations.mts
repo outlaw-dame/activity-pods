@@ -1,7 +1,7 @@
 import { ControlledContainerMixin, arrayOf } from '@semapps/ldp';
 import { MIME_TYPES } from '@semapps/mime-types';
 import { parseApprovedApps } from '../utils/collective-access-policy.mts';
-import { exactNativeAppRegistration } from '../utils/sai-v23-policy.mts';
+import { exactNativeAppRegistration, hasNativeAppLookupIdentity } from '../utils/sai-v23-policy.mts';
 
 /** An ApplicationRegistration, an Application or an authorization, as the actions answer them. */
 type LdResource = Record<string, unknown>;
@@ -170,6 +170,10 @@ export const AppRegistrationsService = {
     },
     async getForApp(this: AppRegistrationsServiceThis, ctx: AppRegistrationsContext) {
       const { appUri, podOwner } = ctx.params;
+
+      // Native bootstrap and anonymous requests are not application grants.
+      // Deny privilege by returning no registration before any lookup.
+      if (!hasNativeAppLookupIdentity(podOwner, appUri)) return undefined;
 
       const containerUri = await this.actions.getContainerUri({ webId: podOwner }, { parentCtx: ctx });
 

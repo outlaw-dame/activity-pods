@@ -1,7 +1,7 @@
 'use strict';
 const {test}=require('node:test');
 const assert=require('node:assert/strict');
-const {normalizeResourceAuthorizationBatch,authorizeDelegatedGrant,exactNativeAppRegistration,readNativeAppRegistration}=require('../services/utils/sai-v23-policy.mts');
+const {normalizeResourceAuthorizationBatch,authorizeDelegatedGrant,exactNativeAppRegistration,readNativeAppRegistration,hasNativeAppLookupIdentity}=require('../services/utils/sai-v23-policy.mts');
 const owner='https://pod.example/alice',friend='https://other.example/bob',app='https://app.example/reader',other='https://third.example/charlie';
 const tree='https://shapes.example/tree#article',registration=owner+'/data/articles',resource=registration+'/one';
 function fixture(){
@@ -87,4 +87,13 @@ test('registration discovery is owner-only, uses exact native dataset, and fails
  }
  assert.equal(calls.length,0);
  await assert.rejects(readNativeAppRegistration({...ctx,async call(){return {webId:owner,username:'settings'};}},true));
+});
+
+test('native system/bootstrap/anonymous identities have no application grant and cannot select an unfiltered registry',()=>{
+ for(const value of [undefined,null,'','system','anon','not-a-uri','https://user:pass@app.example/reader']){
+  assert.equal(hasNativeAppLookupIdentity(owner,value),false);
+  assert.equal(hasNativeAppLookupIdentity(value,app),false);
+ }
+ assert.equal(hasNativeAppLookupIdentity(owner,app),true);
+ assert.equal(hasNativeAppLookupIdentity('http://localhost:3000/alice','http://localhost:3001/app#me'),true);
 });

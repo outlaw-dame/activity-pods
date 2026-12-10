@@ -5,7 +5,6 @@
  */
 const MODES = new Set(['acl:Read','acl:Append','acl:Write','acl:Control']);
 type AccessMode = 'acl:Read' | 'acl:Append' | 'acl:Write' | 'acl:Control';
-type GrantScope = 'interop:All' | 'interop:SelectedFromRegistry';
 type AgentType = 'interop:Application' | 'interop:SocialAgent';
 type JsonRecord = Record<string, unknown>;
 function deny(): never {
@@ -55,12 +54,6 @@ export function normalizeResourceAuthorizationBatch(owner: unknown, resource: un
   // Validate the entire batch before the first mutation. Empty modes are
   // an explicit removal; omission is not an implicit revocation.
   return Object.freeze({owner:principal,resourceUri,authorizations:entries});
-}
-interface ParentEvidence {
-  id: string; dataOwner: string; grantedBy: string; grantee: string;
-  dataRegistration: string; shapeTree: string; scope: GrantScope;
-  instances: readonly string[]; accessModes: readonly AccessMode[];
-  delegationAllowed: boolean; delegationLimit: number;
 }
 interface DelegationContext {
   authenticatedWebId: string;
@@ -116,6 +109,21 @@ export function authorizeDelegatedGrant(parentEvidence: unknown, request: unknow
   return Object.freeze({parentGrant:parentId,dataOwner,grantedBy:grantor,grantee,granteeType:context.verifiedGranteeType,
     dataRegistration:registration,shapeTree,scope:row.scope,instances:requestedInstances,accessModes:requestedModes,
     delegationAllowed:remaining>0,delegationLimit:remaining});
+}
+
+/** Internal app-control uses this lookup even for native system actions and
+ * anonymous visitors. They are not registered applications. Never query
+ * with undefined identity (an omitted filter could broaden the query).
+ */
+export function hasNativeAppLookupIdentity(owner: unknown, app: unknown): boolean {
+  const valid = (value: unknown) => {
+    if (typeof value !== 'string' || value.length > 2048 || /[\s<>"{}|^`\\]/u.test(value)) return false;
+    try {
+      const uri = new URL(value);
+      return ['http:', 'https:'].includes(uri.protocol) && uri.href === value && !uri.username && !uri.password;
+    } catch { return false; }
+  };
+  return valid(owner) && valid(app);
 }
 
 /** Validate the native registration result without inventing a v2.3 grant.

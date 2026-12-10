@@ -257,6 +257,63 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
     [row.id,'https://wrong.invalid/'+grant.username]),{code:'42501'});
   await scoped.current();
   await assertNativePod();
+  // Execute the lock-installed SemApps actions, not a second SPARQL
+  // implementation. Only their transport and dataset existence lookup
+  // are supplied by the service-owned native identity scope.
+  const {TripleStoreService}=await import('@semapps/triplestore');
+  const storageScope={reservationId:settlement.reservationId,ownerWebId:scoped.expectedWebId,
+    storageServiceId:nativePod.storageServiceId,storageGenerationId:nativePod.storageGenerationId};
+  assert.equal(await scoped.currentStorage(storageScope),true);
+  await assert.rejects(scoped.currentStorage({...storageScope,storageGenerationId:crypto.randomUUID()}));
+  await assert.rejects(scoped.currentStorage({...storageScope,reservationId:crypto.randomUUID()}));
+  await nativePod.withDataScope(scoped,async(access,mutateAuthorization,restoreAuthorization)=>{
+    const negotiatedAccept=[];
+    const service={settings:access.settings,fetch(url,options){
+      const headers=Object.fromEntries(Object.entries(options.headers).map(([k,v])=>[k.toLowerCase(),v]));
+      if(headers['content-type']==='application/sparql-query')negotiatedAccept.push(headers.accept);
+      return access.fetch(url,options);
+    },logger:{info(){}}};
+    const ctx=(query,dataset=grant.username,webId='system')=>({
+      params:{query,dataset,webId,accept:'application/json'},meta:{},
+      async call(action,params){assert.equal(action,'triplestore.dataset.exist');return access.exists(params.dataset);}
+    });
+    const ask=query=>TripleStoreService.actions.query.handler.call(service,ctx(query));
+    const update=query=>TripleStoreService.actions.update.handler.call(service,ctx(query));
+    const marker='urn:paper:native-storage-probe:'+settlement.reservationId;
+    const triple='<'+marker+'> <urn:paper:native-storage-probe> "same-reservation" .';
+    const read='ASK { '+triple+' }';
+    assert.equal(await ask(read),false);
+    // Prove the real lock-installed handler actually negotiates the pair;
+    // arbitrary combined types and wildcard/header injection remain denied.
+    assert.equal(negotiatedAccept.at(-1),'application/ld+json, application/sparql-results+json');
+    for(const accept of ['*/*','application/json, text/html','application/ld+json, application/sparql-results+json;q=0.1','application/json\r\nX-Injected: yes']){
+      await assert.rejects(access.fetch(nativePod.storageOrigin+'/'+grant.username+'/query',{body:'ASK {}',headers:{
+        'Content-Type':'application/sparql-query','X-SemappsUser':'system',accept}}),{code:'HOSTED_NATIVE_POD_REFUSED',retryable:false});
+    }
+    await update('INSERT DATA { '+triple+' }');
+    assert.equal(await ask(read),true);
+    await assert.rejects(TripleStoreService.actions.query.handler.call(service,ctx('ASK {}','claimtest-otheruser')));
+    await assert.rejects(TripleStoreService.actions.query.handler.call(service,ctx('ASK {}',grant.username,'https://other.invalid/user')));
+    await assert.rejects(ask('ASK { SERVICE <https://other.invalid/sparql> { ?s ?p ?o } }'));
+    await assert.rejects(ask('ASK FROM <https://other.invalid/graph> { ?s ?p ?o }'));
+    await assert.rejects(update('LOAD <https://other.invalid/graph>'));
+    await assert.rejects(update('CLEAR ALL'));
+    await assert.rejects(access.fetch(nativePod.storageOrigin+'/$/datasets',{method:'POST',body:'ASK {}',headers:{
+      'Content-Type':'application/sparql-query','X-SemappsUser':'system'}}));
+    await withdrawIdentity();
+    try{await assert.rejects(ask(read));await assert.rejects(update('DELETE DATA { '+triple+' }'));}
+    finally{await identityScope();}
+    assert.equal(await ask(read),true);
+    await mutateAuthorization();
+    try{await assert.rejects(ask(read));}finally{await restoreAuthorization();}
+    assert.equal(await ask(read),true);
+    await update('DELETE DATA { '+triple+' }');
+    assert.equal(await ask(read),false);
+  });
+  await nativePod.withDataScope(scoped,async(access)=>{
+    await assert.rejects(access.exists(grant.username));
+  },{storageGenerationId:crypto.randomUUID()});
+  console.log('HOSTED_NATIVE_SEMAPPS_TRANSPORT realPg18=true actualOriginalJena=true actualSemAppsQueryAndUpdate=true pinnedTls=true exactSettledGeneration=true wrongOwnerAndDatasetDenied=true externalSparqlDenied=true scopeAndAuthorizationWithdrawalDenied=true nativeWebIdAndSaiStillFixtures=true productionReleased=false');
   const bound=await scoped.attachWebId({accountUri:outcome.accountUri,webId:scoped.expectedWebId});
   assert.equal(bound.webId,scoped.expectedWebId);await scoped.current();
   await assert.rejects(scoped.attachWebId({accountUri:outcome.accountUri,webId:scoped.expectedWebId}),denied);

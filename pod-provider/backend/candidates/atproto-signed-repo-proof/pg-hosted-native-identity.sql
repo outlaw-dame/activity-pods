@@ -146,4 +146,23 @@ REVOKE ALL ON FUNCTION paper_account_reservation_proof.hosted_claim_native_ident
 GRANT EXECUTE ON FUNCTION paper_account_reservation_proof.hosted_claim_native_identity(text,text,bytea,bytea,uuid,uuid),
   paper_account_reservation_proof.hosted_native_identity_current(text,text,bytea,bytea,uuid,uuid),
   paper_account_reservation_proof.hosted_attach_native_webid(text,text,bytea,bytea,uuid,uuid,text) TO paper_hosted_native_identity_writer;
+-- Only the current claimed native identity may use the original settled
+-- storage service/generation. The signed endpoint grant is not a SQL lease.
+CREATE FUNCTION paper_account_reservation_proof.hosted_native_identity_storage_current(
+  p_provider text,p_app text,p_key bytea,p_request bytea,p_reservation uuid,p_native uuid,
+  p_service uuid,p_generation uuid
+) RETURNS boolean LANGUAGE plpgsql VOLATILE STRICT SECURITY DEFINER SET search_path=pg_catalog,pg_temp
+SET lock_timeout='2s' AS $fn$
+DECLARE r paper_account_reservation_proof.reservations%ROWTYPE;
+BEGIN
+  r:=paper_account_reservation_proof.hosted_native_identity_scope(p_provider,p_app,p_key,p_request,p_reservation,p_native);
+  IF r.reservation_id IS NULL OR r.native_identity_started_at IS NULL THEN RETURN false; END IF;
+  PERFORM 1 FROM paper_dataset_admin_proof.claims c
+    WHERE c.reservation_id=p_reservation AND c.dataset=r.username AND c.owner_webid=r.expected_webid
+      AND c.state='created' AND c.creation_storage_service_id=p_service
+      AND c.creation_storage_generation_id=p_generation FOR SHARE;
+  RETURN FOUND;
+END $fn$;
+REVOKE ALL ON FUNCTION paper_account_reservation_proof.hosted_native_identity_storage_current(text,text,bytea,bytea,uuid,uuid,uuid,uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION paper_account_reservation_proof.hosted_native_identity_storage_current(text,text,bytea,bytea,uuid,uuid,uuid,uuid) TO paper_hosted_native_identity_writer;
 COMMIT;

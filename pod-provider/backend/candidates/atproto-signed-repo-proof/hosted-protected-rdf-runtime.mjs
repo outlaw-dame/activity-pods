@@ -2,37 +2,16 @@
  * typed readback, separate signed storage role and pinned TLS. No arbitrary
  * SPARQL, HTTP action, account activation or projection ACK authority.
  */
-import crypto from 'node:crypto';
 import https from 'node:https';
-import mode from '../../utils/paper-release-mode.js';
+import {loadHostedStorageRoleConfig} from './hosted-storage-role-config.mjs';
 import transportLoader from '../../utils/paper-hosted-helper-transport.js';
 import {makePrivateResolver} from './hosted-private-resolver.mjs';
 import {buildFencedRepoProjectionSparql} from './fuseki-fence.mjs';
 import {buildProtectedBindingReadQuery,verifyProtectedBindingTerms} from './protected-rdf-attestor.mjs';
-const hash=v=>crypto.createHash('sha256').update(v).digest('hex');
 const MAX=16384;
 const DID=/^did:plc:[a-z2-7]{24}$/u,CID=/^bafyre[a-z2-7]{53}$/u,TID=/^[234567abcdefghij][234567abcdefghijklmnopqrstuvwxyz]{12}$/u;
 function refused(){return Object.assign(Error('Protected RDF runtime requires reconciliation'),{code:'HOSTED_PROTECTED_RDF_REFUSED',retryable:false});}
 function deny(){throw refused();}
-const fields=['PAPER_STAGING_AUTHORIZATION_FILE','PAPER_PROTECTED_RDF_AUTHORIZATION_FILE',
-  'PAPER_PROTECTED_RDF_CREDENTIAL_FILE','PAPER_PROTECTED_RDF_CA_FILE'];
-function loadConfig(role,env){
-  const files=fields.map(key=>env[key]);
-  const [base,authorizationText,raw,ca]=files.map(mode.readOwnerOnlyFile);
-  const p=mode.hostedProtectedRdfAuthorization(authorizationText,base,role,{env});
-  const secret=JSON.parse(raw);
-  if(!secret||Object.keys(secret).join()!=='password'||typeof secret.password!=='string'||
-    !/^[a-f0-9]{64}$/u.test(secret.password)||hash(secret.password)!==p.credentialSha256)deny();
-  const snapshots=[base,authorizationText,raw,ca].map(hash);
-  const assertCurrent=()=>{
-    if(fields.some((key,i)=>env[key]!==files[i]||hash(mode.readOwnerOnlyFile(files[i]))!==snapshots[i]))deny();
-    mode.hostedProtectedRdfAuthorization(authorizationText,base,role,{env});
-  };
-  assertCurrent();
-  return Object.freeze({assertCurrent,authorization:Object.freeze({...p,fuseki:p.storageOrigin,
-    fusekiTls:Object.freeze({caSha256:p.caSha256,certSha256:p.certSha256})}),
-    credential:'Basic '+Buffer.from('hosted-'+role+':'+secret.password).toString('base64')});
-}
 
 function checkedScope(p,origin){
   if(!p||typeof p.accountId!=='string'||!p.accountId.startsWith(origin+'/')||
@@ -46,7 +25,8 @@ function checkedScope(p,origin){
 
 export function openHostedProtectedRdf({role,assertScopeCurrent,env=process.env}={}){
   if(typeof assertScopeCurrent!=='function')deny();
-  const config=loadConfig(role,env),transport=transportLoader.loadHostedProtectedRdfTransport(config,env);
+  if(!['projector','attestor'].includes(role))deny();
+  const config=loadHostedStorageRoleConfig(role,env),transport=transportLoader.loadHostedProtectedRdfTransport(config,env);
   const resolve=makePrivateResolver({unavailable:refused});
   let active=0,closed=false;
   const current=async p=>{

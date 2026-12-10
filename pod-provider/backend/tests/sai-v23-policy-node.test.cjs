@@ -11,7 +11,9 @@ function fixture(){
  const request={parentGrant:parent.id,dataOwner:owner,grantedBy:friend,grantee:app,granteeType:'interop:Application',
    dataRegistration:registration,shapeTree:tree,scope:parent.scope,instances:[resource],accessModes:['acl:Read']};
  return {parent,request,context:{authenticatedWebId:friend,verifiedGranteeType:'interop:Application',
-   parentCurrent:true,applicationConsentCurrent:true,applicationAccessModes:['acl:Read']}};
+   verifiedGranteeWebId:app,parentCurrent:true,applicationConsent:{
+     current:true,consentingWebId:friend,appUri:app,dataOwner:owner,dataRegistration:registration,
+     shapeTree:tree,scope:parent.scope,instances:[resource],accessModes:['acl:Read']}}};
 }
 test('complete authorization batch validates before any write; no owner escape, duplicates or unknown modes',()=>{
  const selection=[{grantee:friend,accessModes:['acl:Read']},{grantee:other,accessModes:[]}];
@@ -31,13 +33,25 @@ test('application exception requires verified app identity and current exact app
  const f=fixture();const result=authorizeDelegatedGrant(f.parent,f.request,f.context);
  assert.equal(result.delegationAllowed,false);assert.equal(result.delegationLimit,0);
  for(const patch of [{parentCurrent:false},{authenticatedWebId:other},{verifiedGranteeType:'interop:SocialAgent'},
-   {applicationConsentCurrent:false},{applicationAccessModes:['acl:Write']}]){
+   {verifiedGranteeWebId:other},{applicationConsent:undefined}]){
    assert.throws(()=>authorizeDelegatedGrant(f.parent,f.request,{...f.context,...patch}));
  }
+ for(const patch of [{current:false},{consentingWebId:other},{appUri:other},{dataOwner:friend},
+   {dataRegistration:owner+'/data/photos'},{shapeTree:'https://shapes.example/other'},
+   {accessModes:['acl:Write']},{instances:[registration+'/two']},{scope:'interop:All'},
+   {scope:'interop:SelectedFromRegistry',instances:[]}]){
+   assert.throws(()=>authorizeDelegatedGrant(f.parent,f.request,{...f.context,
+     applicationConsent:{...f.context.applicationConsent,...patch}}));
+ }
+ const all={...f.parent,scope:'interop:All',instances:[]};
+ assert.throws(()=>authorizeDelegatedGrant(all,{...f.request,scope:'interop:All',instances:[]},f.context));
+ const allConsent={...f.context,applicationConsent:{...f.context.applicationConsent,scope:'interop:All',instances:[]}};
+ assert.equal(authorizeDelegatedGrant(all,{...f.request,scope:'interop:All',instances:[]},allConsent).scope,'interop:All');
+ assert.equal(authorizeDelegatedGrant(all,f.request,allConsent).scope,'interop:SelectedFromRegistry');
 });
 test('social delegation denied without explicit allowance and positive depth',()=>{
  const f=fixture(),request={...f.request,grantee:other,granteeType:'interop:SocialAgent'},
-   context={...f.context,verifiedGranteeType:'interop:SocialAgent'};
+   context={...f.context,verifiedGranteeType:'interop:SocialAgent',verifiedGranteeWebId:other};
  assert.throws(()=>authorizeDelegatedGrant(f.parent,request,context));
  assert.throws(()=>authorizeDelegatedGrant({...f.parent,delegationAllowed:true},request,context));
  assert.equal(authorizeDelegatedGrant({...f.parent,delegationAllowed:true,delegationLimit:1},request,context).delegationLimit,0);
@@ -47,7 +61,7 @@ test('no widening modes, instances, scope, grantee or origin authority',()=>{
  const f=fixture();
  for(const patch of [{accessModes:['acl:Write']},{instances:[registration+'/two']},{scope:'interop:All',instances:[]},
   {dataRegistration:owner+'/data/photos'},{shapeTree:'https://other.example/tree'},{grantedBy:other},
-  {grantee:friend},{dataOwner:other},{parentGrant:owner+'/grants/2'}]){
+  {grantee:friend},{grantee:other},{dataOwner:other},{parentGrant:owner+'/grants/2'}]){
    assert.throws(()=>authorizeDelegatedGrant(f.parent,{...f.request,...patch},f.context));
  }
  assert.throws(()=>authorizeDelegatedGrant({...f.parent,grantedBy:other},f.request,f.context));

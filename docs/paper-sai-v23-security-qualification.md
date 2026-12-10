@@ -7,3 +7,7 @@ Next compose these checks into actual owner-authenticated native endpoints; reso
 ## Native registration discovery
 
 The existing app-registrations service now implements getForAgent as a compatibility name over its native getForApp, using exact persisted owner/agent identity and a single-record result. Duplicate and contradictory registrations refuse rather than selecting the first. An opt-in GET /.auth-agent/app-registrations?agent=… route is implemented on the existing Authorization Agent, off by default. It requires authenticated owner identity, refuses impersonated clients and cross-owner selectors, and returns the existing native graph, not a synthetic v2.3 representation. Do not enable until route-level acceptance and review. The v2.3 write endpoints remain disabled pending genuine native scoped registration and revocation.
+
+## Exact delegated application scope
+
+The policy now requires independently verified grantee WebID as well as agent type. The application exception consumes a current native consent evidence object bound to the authenticated grantor, target application, data owner, DataRegistration, Shape Tree, scope, instances and access modes. A bare boolean or unscoped mode list is refused; the requested grant must be contained in both the original owner grant and the separately verified app consent. No endpoint or persistence is enabled by this candidate. Actual native evidence construction and readback remain required.

@@ -58,11 +58,11 @@ export function normalizeResourceAuthorizationBatch(owner: unknown, resource: un
 interface DelegationContext {
   authenticatedWebId: string;
   verifiedGranteeType: AgentType;
+  verifiedGranteeWebId: string;
   parentCurrent: boolean;
-  // For application delegation, verified native registration and exact
-  // approved application permissions must already be independently read.
-  applicationConsentCurrent?: boolean;
-  applicationAccessModes?: readonly AccessMode[];
+  // Independently read native consent for the exact application, grantor,
+  // data owner and resource scope. A generic list of modes is not evidence.
+  applicationConsent?: unknown;
 }
 export function authorizeDelegatedGrant(parentEvidence: unknown, request: unknown, context: DelegationContext) {
   const parent = exact(parentEvidence,['id','dataOwner','grantedBy','grantee','dataRegistration','shapeTree','scope',
@@ -85,7 +85,8 @@ export function authorizeDelegatedGrant(parentEvidence: unknown, request: unknow
   const grantee=iri(row.grantee);
   if (grantee === dataOwner || grantee === grantor || row.parentGrant !== parentId ||
       row.dataOwner !== dataOwner || row.grantedBy !== grantor || row.dataRegistration !== registration ||
-      row.shapeTree !== shapeTree || row.granteeType !== context.verifiedGranteeType) deny();
+      row.shapeTree !== shapeTree || row.granteeType !== context.verifiedGranteeType ||
+      grantee !== context.verifiedGranteeWebId) deny();
   const requestedModes=modes(row.accessModes), requestedInstances=array(row.instances,128,v=>ownerResource(dataOwner,v));
   if (!requestedModes.length || requestedModes.some(v=>!parentModes.includes(v))) deny();
   // Only exact scope or a strict All -> Selected reduction is admitted.
@@ -94,8 +95,20 @@ export function authorizeDelegatedGrant(parentEvidence: unknown, request: unknow
   if (row.scope === 'interop:SelectedFromRegistry' && (!requestedInstances.length ||
       (scope === 'interop:SelectedFromRegistry' && requestedInstances.some(v=>!parentInstances.includes(v))))) deny();
   if (context.verifiedGranteeType === 'interop:Application') {
-    if (context.applicationConsentCurrent !== true || !context.applicationAccessModes ||
-        requestedModes.some(v=>!context.applicationAccessModes!.includes(v))) deny();
+    const consent=exact(context.applicationConsent,['current','consentingWebId','appUri','dataOwner',
+      'dataRegistration','shapeTree','scope','instances','accessModes']);
+    if (consent.current !== true || consent.consentingWebId !== grantor ||
+        consent.appUri !== grantee || consent.dataOwner !== dataOwner ||
+        consent.dataRegistration !== registration || consent.shapeTree !== shapeTree) deny();
+    const consentModes=modes(consent.accessModes);
+    const consentInstances=array(consent.instances,128,v=>ownerResource(dataOwner,v));
+    if (requestedModes.some(v=>!consentModes.includes(v))) deny();
+    if (consent.scope === 'interop:All') {
+      if (consentInstances.length) deny();
+    } else if (consent.scope === 'interop:SelectedFromRegistry') {
+      if (!consentInstances.length || row.scope !== 'interop:SelectedFromRegistry' ||
+          requestedInstances.some(v=>!consentInstances.includes(v))) deny();
+    } else deny();
     // No downstream re-delegation from application exception.
     return Object.freeze({parentGrant:parentId,dataOwner,grantedBy:grantor,grantee,granteeType:context.verifiedGranteeType,
       dataRegistration:registration,shapeTree,scope:row.scope,instances:requestedInstances,accessModes:requestedModes,

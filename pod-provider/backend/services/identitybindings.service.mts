@@ -532,7 +532,7 @@ export const IdentityBindingsService = {
         const exists = await ctx.call('ldp.resource.exist', { resourceUri, webId: 'system' });
         if (!exists) {
           // Still attempt index cleanup in case of partial state.
-          await this._removeBindingIndex(ctx, canonicalAccountId).catch(() => {});
+          await this._removeBindingIndex(ctx, canonicalAccountId).catch(() => undefined);
           return { removed: false, canonicalAccountId };
         }
 

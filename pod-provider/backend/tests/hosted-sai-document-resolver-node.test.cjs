@@ -65,7 +65,7 @@ test('ambiguous JSON members refuse before consent, including escaped aliases',a
  const options={appUri:app,returnUri:callback,allowedShapeOrigins:['https://shapes.example'],
    allowedSpecialRights:['apods:ReadInbox'],trustedContexts:{[contextUri]:{'@context':{
      id:'@id',type:'@type',interop:I,groups:{'@id':'interop:hasAccessNeedGroup','@type':'@id'},
-     callback:{'@id':'interop:hasAuthorizationCallbackEndpoint','@type':'@id'}}}};
+     callback:{'@id':'interop:hasAuthorizationCallbackEndpoint','@type':'@id'}}}}};
  for(const [key,duplicate] of [
    ['oidc '+app,JSON.stringify(f.docs.get('oidc '+app)).replace('"client_id":','"client_id":"https://evil.example/app","client_id":')],
    ['application '+need,JSON.stringify(f.docs.get('application '+need)).replace('"@id":','"\\u0040id":"https://evil.example/need","@id":')],

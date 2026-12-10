@@ -22,7 +22,8 @@ on:
   # Pull requests build both images without publishing them, so a broken
   # Dockerfile shows up before merge. Nothing is deployed from a pull request.
   pull_request:
-    branches: [master, feat/paper-hosted-staging-release-mode]
+    # Nested remediation PRs need the same read-only candidate qualification.
+    branches: [master, feat/paper-hosted-staging-release-mode, fix/hosted-delivery-combined-remediation]
     paths:
       - 'pod-provider/backend/services/nodeinfo.mts'
       - 'pod-provider/backend/services/provider-capabilities.service.js'

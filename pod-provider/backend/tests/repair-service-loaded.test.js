@@ -12,11 +12,11 @@ describe('repair service', () => {
   test('is picked up by the pod-cell service globs', () => {
     const { servicePatterns } = createMoleculerFabricConfig({});
     const loaded = new Set(servicePatterns.flatMap(pattern => glob.sync(pattern, { cwd: backendDir, nodir: true })));
-    expect(loaded.has('services/repair.js')).toBe(true);
+    expect(loaded.has('services/repair.mts')).toBe(true);
   });
 
   test('has every repair action that a migration calls', () => {
-    const repair = require('../services/repair');
+    const { RepairService: repair } = require('../services/repair.mts');
     expect(repair.name).toBe('repair');
     const called = new Set();
     for (const file of fs.readdirSync(path.join(backendDir, 'services/migration'))) {

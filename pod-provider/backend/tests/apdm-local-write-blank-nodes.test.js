@@ -4,7 +4,7 @@
 // reuses a label across INSERT DATA operations. This uses real jsonld output, where every toRDF call
 // numbers its blank nodes from _:b0 (a Create's embedded object and a Note's tags both produce them).
 const jsonld = require('jsonld');
-const { relabelBlankNodes } = require('../services/apdm-local-write.service');
+const { relabelBlankNodes } = require('../services/apdm-local-write.service.mts');
 
 const CONTEXT = { '@vocab': 'https://www.w3.org/ns/activitystreams#', id: '@id', type: '@type' };
 const note = {

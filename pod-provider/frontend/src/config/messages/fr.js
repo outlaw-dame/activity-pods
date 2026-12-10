@@ -352,7 +352,7 @@ module.exports = {
       saved_checkbox: 'J’ai enregistré mon kit de récupération en lieu sûr',
       confirm_label: 'Pour confirmer, saisissez les caractères %{start} à %{end} de votre clé privée',
       password: 'Votre mot de passe',
-      password_help: 'Remplacer la clé de récupération nécessite votre mot de passe.',
+      password_help: 'Ajouter ou remplacer la clé de récupération nécessite votre mot de passe.',
       confirm_add: 'Ajouter cette clé de récupération',
       confirm_replace: 'Remplacer ma clé de récupération',
       added: 'Votre clé de récupération fait maintenant partie de votre identité.',

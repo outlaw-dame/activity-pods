@@ -346,7 +346,7 @@ module.exports = {
       saved_checkbox: 'I have saved my recovery kit somewhere safe',
       confirm_label: 'To confirm, type characters %{start} to %{end} of your private key',
       password: 'Your password',
-      password_help: 'Replacing the recovery key needs your password.',
+      password_help: 'Adding or replacing the recovery key needs your password.',
       confirm_add: 'Add this recovery key',
       confirm_replace: 'Replace my recovery key',
       added: 'Your recovery key is now part of your identity.',

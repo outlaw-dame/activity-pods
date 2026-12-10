@@ -133,13 +133,13 @@ const RecoveryKeyPage = () => {
   }, [kitText, notify]);
 
   const confirmed =
-    Boolean(kit && confirmation) && saved && typed.trim() === confirmation?.expected && (!replacing || password);
+    Boolean(kit && confirmation) && saved && typed.trim() === confirmation?.expected && Boolean(password);
 
   const addKey = useCallback(async () => {
     if (!kit) return;
     setBusy(true);
     try {
-      const result = await dashboardApi.setAtprotoRecoveryKey(kit.didKey, replacing ? password : undefined);
+      const result = await dashboardApi.setAtprotoRecoveryKey(kit.didKey, password);
       setKit(null);
       setPassword('');
       setTyped('');
@@ -152,7 +152,7 @@ const RecoveryKeyPage = () => {
     } finally {
       setBusy(false);
     }
-  }, [kit, load, notify, password, replacing]);
+  }, [kit, load, notify, password]);
 
   const continueOnboarding = () => navigate('/');
 
@@ -279,18 +279,16 @@ const RecoveryKeyPage = () => {
                     value={typed}
                     onChange={event => setTyped(event.target.value)}
                   />
-                  {replacing && (
-                    <TextField
-                      fullWidth
-                      sx={{ mt: 2 }}
-                      type="password"
-                      autoComplete="current-password"
-                      label={translate('app.recovery_key.password')}
-                      helperText={translate('app.recovery_key.password_help')}
-                      value={password}
-                      onChange={event => setPassword(event.target.value)}
-                    />
-                  )}
+                  <TextField
+                    fullWidth
+                    sx={{ mt: 2 }}
+                    type="password"
+                    autoComplete="current-password"
+                    label={translate('app.recovery_key.password')}
+                    helperText={translate('app.recovery_key.password_help')}
+                    value={password}
+                    onChange={event => setPassword(event.target.value)}
+                  />
                   <Box mt={2} display="flex" gap={1} flexWrap="wrap">
                     <Button
                       variant="contained"

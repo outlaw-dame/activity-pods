@@ -9,7 +9,7 @@
  * itself (lib/atproto-signing-policy.mts), and the submitter submits it with retries.
  *
  *   GET  /api/atproto-identity/status        DID, rotation keys, recovery key, recent operations, drift, pending update
- *   POST /api/atproto-identity/recovery-key  { recoveryKey, password? }  add (or, with the password, replace) the key
+ *   POST /api/atproto-identity/recovery-key  { recoveryKey, password }  add or replace the key (password required)
  *   GET  /api/atproto-identity/notices       the notices of the operations submitted for this account
  *
  * Every operation submitted for the user (genesis included) gets a notice: an in-app record they can list, and a
@@ -193,12 +193,15 @@ export function describePlcOperation(event: PlcOperationEvent, status: 'confirme
     }
   }
   // Every operation this provider submits is signed with the provider's key, which a recovery key outranks for 72 h.
+  // Not the one that adds the recovery key: no key outranks the added one, so nobody but its holder can undo it.
   const undoUntil =
-    status === 'confirmed' && event.kind !== 'genesis'
+    status === 'confirmed' && event.kind !== 'genesis' && event.kind !== 'add-recovery-key'
       ? new Date(Date.parse(at) + RECOVERY_WINDOW_MS).toISOString()
       : null;
   if (undoUntil) {
     message += ` If you did not ask for this, you can undo it with your recovery key until ${undoUntil}.`;
+  } else if (status === 'confirmed' && event.kind === 'add-recovery-key') {
+    message += ' If you did not add this key, change your password now: only the holder of this key can remove it.';
   }
   return {
     id: ulid(),
@@ -330,8 +333,8 @@ export const AtprotoPlcIdentityService = {
     },
 
     /**
-     * Add the user's recovery key at rotationKeys index 0, or replace it. Replacing needs the account password (a
-     * fresh re-authentication): whoever holds a session alone must not be able to swap the key that outranks ours.
+     * Add the user's recovery key at rotationKeys index 0, or replace it. Both need the account password (a fresh
+     * re-authentication): whoever holds a session alone must not be able to set the key that outranks ours.
      */
     setRecoveryKey: {
       params: {
@@ -353,27 +356,28 @@ export const AtprotoPlcIdentityService = {
         const provider = await this.providerKeys(ctx, webId);
         const state = await this.readState(binding.atprotoDid);
         const keys = state.operation.rotationKeys;
-        let transition: PlcUpdateTransition;
-        if (keys.length === 1 && keys[0] === provider.rotationKey) {
-          transition = { kind: 'add-recovery-key', recoveryKey };
-        } else if (keys.length === 2 && keys[1] === provider.rotationKey) {
-          const password = typeof ctx.params.password === 'string' ? ctx.params.password : '';
-          if (!password) {
-            throw new MoleculerError(
-              'Replacing the recovery key needs your password',
-              401,
-              'ATPROTO_RECOVERY_KEY_REAUTH_REQUIRED'
-            );
-          }
-          const userReauthenticatedAt = await this.verifyPassword(ctx, webId, password);
-          transition = { kind: 'replace-recovery-key', recoveryKey, userReauthenticatedAt };
-        } else {
+        const adding = keys.length === 1 && keys[0] === provider.rotationKey;
+        if (!adding && !(keys.length === 2 && keys[1] === provider.rotationKey)) {
           throw new MoleculerError(
             "This identity's rotation keys are not in a state this provider can change",
             409,
             'ATPROTO_RECOVERY_KEY_STATE_UNSUPPORTED'
           );
         }
+        // Adding needs the password as much as replacing: the added key outranks ours, so once it is in place
+        // nobody but its holder can undo it.
+        const password = typeof ctx.params.password === 'string' ? ctx.params.password : '';
+        if (!password) {
+          throw new MoleculerError(
+            'Setting the recovery key needs your password',
+            401,
+            'ATPROTO_RECOVERY_KEY_REAUTH_REQUIRED'
+          );
+        }
+        const userReauthenticatedAt = await this.verifyPassword(ctx, webId, password);
+        const transition: PlcUpdateTransition = adding
+          ? { kind: 'add-recovery-key', recoveryKey }
+          : { kind: 'replace-recovery-key', recoveryKey, userReauthenticatedAt };
         return this.submitTransition(ctx, {
           canonicalAccountId: webId,
           did: binding.atprotoDid,

@@ -315,7 +315,7 @@ describe('adding the user recovery key', () => {
     expect(modules.policy.canonicalDidKey(recovery.didKey, { rotation: true })).toBe(recovery.didKey);
     expect(recovery.privateKeyMultibase).toMatch(/^z[1-9A-HJ-NP-Za-km-z]+$/);
 
-    const result = await provider.asUser('setRecoveryKey', { recoveryKey: recovery.didKey });
+    const result = await provider.asUser('setRecoveryKey', { recoveryKey: recovery.didKey, password: PASSWORD });
     expect(result).toMatchObject({ status: 'confirmed', kind: 'add-recovery-key', did });
     await provider.deliverEvents();
 
@@ -336,18 +336,44 @@ describe('adding the user recovery key', () => {
       ['add-recovery-key', 'confirmed'],
       ['genesis', 'confirmed']
     ]);
-    expect(notices[0].undoUntil).toEqual(expect.any(String));
+    expect(notices[0].undoUntil).toBeNull();
     expect(provider.mails).toHaveLength(2);
     const everything = JSON.stringify({ notices, mails: provider.mails, redis: [...provider.submitter.redis.values] });
     expect(everything).not.toContain(recovery.privateKeyMultibase);
     for (const key of provider.keys.values()) expect(everything).not.toContain(key.privateKeyPem.slice(40, 80));
   });
 
+  test('needs the password: a session alone cannot put a key above the provider, which nobody could undo', async () => {
+    const provider = makeProvider();
+    const did = await provider.createIdentity();
+    await provider.deliverEvents();
+    const thief = await P256Keypair.create();
+
+    await expect(provider.asUser('setRecoveryKey', { recoveryKey: thief.did() })).rejects.toMatchObject({
+      code: 401,
+      type: 'ATPROTO_RECOVERY_KEY_REAUTH_REQUIRED'
+    });
+    await expect(
+      provider.asUser('setRecoveryKey', { recoveryKey: thief.did(), password: 'wrong' })
+    ).rejects.toMatchObject({ code: 401, type: 'ATPROTO_RECOVERY_KEY_REAUTH_FAILED' });
+    expect(provider.calls).not.toContain('signing.signAtprotoPlcUpdate');
+    expect(await audit(did)).toHaveLength(1);
+
+    // With the password it goes through. The provider key ranks below the new key, so the notice must not tell the
+    // user they can undo it: only the new key itself could.
+    const user = await P256Keypair.create();
+    await provider.asUser('setRecoveryKey', { recoveryKey: user.did(), password: PASSWORD });
+    await provider.deliverEvents();
+    const { notices } = await provider.asUser('listNotices');
+    expect(notices[0]).toMatchObject({ kind: 'add-recovery-key', status: 'confirmed', undoUntil: null });
+    expect(notices[0].message).not.toMatch(/undo it/);
+  });
+
   test('the recovery key alone can move the identity, without the provider', async () => {
     const provider = makeProvider();
     const did = await provider.createIdentity();
     const user = await P256Keypair.create({ exportable: true });
-    await provider.asUser('setRecoveryKey', { recoveryKey: user.did() });
+    await provider.asUser('setRecoveryKey', { recoveryKey: user.did(), password: PASSWORD });
     const newHost = await Secp256k1Keypair.create();
 
     const [, last] = await audit(did);
@@ -387,7 +413,7 @@ describe('the 72-hour rotation-key priority window', () => {
     const provider = makeProvider();
     const did = await provider.createIdentity();
     const user = await P256Keypair.create();
-    await provider.asUser('setRecoveryKey', { recoveryKey: user.did() });
+    await provider.asUser('setRecoveryKey', { recoveryKey: user.did(), password: PASSWORD });
     const keep = (await audit(did))[1];
 
     // The provider (or someone holding its key) changes the handle.
@@ -434,7 +460,7 @@ describe('the 72-hour rotation-key priority window', () => {
     const provider = makeProvider();
     const did = await provider.createIdentity();
     const user = await P256Keypair.create();
-    await provider.asUser('setRecoveryKey', { recoveryKey: user.did() });
+    await provider.asUser('setRecoveryKey', { recoveryKey: user.did(), password: PASSWORD });
     const keep = (await audit(did))[1];
     await provider.call('atproto-plc-identity.submitTransition', {
       canonicalAccountId: ACCOUNT,
@@ -657,7 +683,7 @@ describe('replacing a lost recovery key', () => {
     const provider = makeProvider();
     const did = await provider.createIdentity();
     const lost = await P256Keypair.create();
-    await provider.asUser('setRecoveryKey', { recoveryKey: lost.did() });
+    await provider.asUser('setRecoveryKey', { recoveryKey: lost.did(), password: PASSWORD });
     const replacement = await P256Keypair.create();
 
     await expect(provider.asUser('setRecoveryKey', { recoveryKey: replacement.did() })).rejects.toMatchObject({
@@ -689,7 +715,7 @@ describe('replacing a lost recovery key', () => {
   test('a stale re-authentication is refused by the signer itself', async () => {
     const provider = makeProvider();
     const did = await provider.createIdentity();
-    await provider.asUser('setRecoveryKey', { recoveryKey: (await P256Keypair.create()).did() });
+    await provider.asUser('setRecoveryKey', { recoveryKey: (await P256Keypair.create()).did(), password: PASSWORD });
     const log = await audit(did);
     const key = (await P256Keypair.create()).did();
     const stale = new Date(Date.now() - 11 * 60 * 1000).toISOString();
@@ -735,7 +761,7 @@ describe('the submitter retries update operations', () => {
     const did = await provider.createIdentity();
     await failNext(503, 2);
     const user = await P256Keypair.create();
-    const first = await provider.asUser('setRecoveryKey', { recoveryKey: user.did() });
+    const first = await provider.asUser('setRecoveryKey', { recoveryKey: user.did(), password: PASSWORD });
     expect(first).toMatchObject({ status: 'pending', attempts: 1, lastError: 'PLC_SUBMIT_HTTP_503' });
 
     // A second, different update for the same DID is refused while this one is in flight.
@@ -771,13 +797,15 @@ describe('the submitter retries update operations', () => {
     const did = await provider.createIdentity();
     const user = await P256Keypair.create();
     await failNext(400, 1);
-    const result = await provider.asUser('setRecoveryKey', { recoveryKey: user.did() });
+    const result = await provider.asUser('setRecoveryKey', { recoveryKey: user.did(), password: PASSWORD });
     expect(result).toMatchObject({ status: 'failed', lastError: 'PLC_UPDATE_REJECTED_HTTP_400' });
     await provider.deliverEvents();
     const { notices } = await provider.asUser('listNotices');
     expect(notices[0]).toMatchObject({ kind: 'add-recovery-key', status: 'failed' });
     // A later attempt is built from the directory's state again and goes through.
-    expect(await provider.asUser('setRecoveryKey', { recoveryKey: user.did() })).toMatchObject({ status: 'confirmed' });
+    expect(await provider.asUser('setRecoveryKey', { recoveryKey: user.did(), password: PASSWORD })).toMatchObject({
+      status: 'confirmed'
+    });
     expect(await audit(did)).toHaveLength(2);
   });
 });

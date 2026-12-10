@@ -139,10 +139,10 @@ export const dashboardApi = {
 
   listAtprotoIdentityNotices: () => apiReq('/api/atproto-identity/notices'),
 
-  setAtprotoRecoveryKey: (recoveryKey: string, password?: string) =>
+  setAtprotoRecoveryKey: (recoveryKey: string, password: string) =>
     apiReq('/api/atproto-identity/recovery-key', {
       method: 'POST',
-      body: JSON.stringify(password ? { recoveryKey, password } : { recoveryKey })
+      body: JSON.stringify({ recoveryKey, password })
     }),
 
   // Mastodon CSV import (backend: services/mastodon-import.service.mts)

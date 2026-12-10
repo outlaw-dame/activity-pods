@@ -43,6 +43,8 @@ on:
       - 'pod-provider/backend/services/utils/atproto-account-coordinator-client.js'
       - 'pod-provider/backend/services/utils/atproto-dataset-admin-delegation.js'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/account-reservation-*.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-native-*.mjs'
+      - 'pod-provider/backend/candidates/provider-browser-enrollment-service.js'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/canonical-coordinator-admission.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/pg-v4-bridge-role-admission.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-admin-claim-service.mjs'

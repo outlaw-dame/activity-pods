@@ -48,7 +48,7 @@ export async function proveHostedNativeWebId({claim,access,fixtureOnly}){
   const localBroker={call:(action,params,opts)=>call(action,params,opts),
     getLocalService:()=>undefined};
   const resource={...LdpResourceService.methods,settings:{...LdpResourceService.settings,baseUrl,podProvider:true},
-    broker:localBroker,logger};
+    broker:localBroker,logger,actions:{getTypes:(params,{parentCtx}={})=>call('ldp.resource.getTypes',params,{meta:parentCtx?.meta})}};
   const container={settings:{...LdpContainerService.settings,baseUrl,podProvider:true},logger,broker:localBroker};
   const webid={settings:{...WebIdService.settings,baseUrl,podProvider:true,accept:'application/ld+json'},
     actions:{create:(params)=>call('webid.create',params),get:(params)=>call('webid.get',params)}};
@@ -89,8 +89,10 @@ export async function proveHostedNativeWebId({claim,access,fixtureOnly}){
       assert.equal(params.resource?.['@id'],owner);
       return handler(LdpResourceService,'create').call(resource,ctx);
     }
-    if(action==='ldp.resource.get'||action==='ldp.resource.exist'){
+    if(['ldp.resource.get','ldp.resource.exist','ldp.resource.getTypes'].includes(action)){
       assert(allowedUri(params.resourceUri));
+      // Match native Moleculer parameter defaults when directly exercising a handler.
+      if(action==='ldp.resource.exist'&&ctx.params.acceptTombstones===undefined)ctx.params={...ctx.params,acceptTombstones:true};
       return handler(LdpResourceService,action.slice('ldp.resource.'.length)).call(resource,ctx);
     }
     if(action==='webid.create')return handler(ControlledContainerMixin,'create').call(webid,ctx);
@@ -109,6 +111,8 @@ export async function proveHostedNativeWebId({claim,access,fixtureOnly}){
     nick:dataset,email:claim.accountData.email,name:'Paper hosted WebID proof','solid:oidcIssuer':new URL(owner).origin
   }));
   assert.equal(webId,owner);
+  assert.equal(await call('ldp.resource.exist',{resourceUri:owner,webId:'system',acceptTombstones:false}),true);
+  assert((await call('ldp.resource.getTypes',{resourceUri:owner})).includes('http://xmlns.com/foaf/0.1/Person'));
   assert.equal(await ask('ASK { <'+owner+'> a <http://xmlns.com/foaf/0.1/Person> ; <http://xmlns.com/foaf/0.1/nick> "'+dataset+'" }'),true);
   assert.equal(await ask('ASK { <'+owner+'> <http://www.w3.org/ns/solid/terms#oidcIssuer> <'+new URL(owner).origin+'> }'),true);
   assert.equal(events.filter(e=>e.name==='ldp.container.created').length,1);

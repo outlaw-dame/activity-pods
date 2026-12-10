@@ -318,6 +318,28 @@ test('hosted identity continuation reuses auth signup sequence, exact WebID, AP 
   const api=require('../services/unified-account-api.service').methods;
   const {fingerprint:fp}=require('../services/utils/atproto-account-coordinated-signup');
   const {makeHostedIdentityContinuation}=await import('../candidates/atproto-signed-repo-proof/hosted-native-account-continuation.mjs');
+  const sha=value=>crypto.createHash('sha256').update(value).digest('hex');
+  const sign=value=>{const bytes=Buffer.from(JSON.stringify(value));return JSON.stringify({
+    payload:bytes.toString('base64url'),signature:crypto.sign(null,bytes,privateKey).toString('base64url')});};
+  const baseFile=process.env.PAPER_STAGING_AUTHORIZATION_FILE;
+  const base=JSON.parse(Buffer.from(JSON.parse(fs.readFileSync(baseFile,'utf8')).payload,'base64url'));
+  base.v=2;base.postgresCaSha256=sha('disposable postgres CA identity');
+  const signedBase=sign(base);fs.writeFileSync(baseFile,signedBase,{mode:0o600});
+  const caFile=path.join(dir,'native-scope-ca.pem'),keyFile=path.join(dir,'native-scope-ca.key');
+  require('node:child_process').execFileSync('openssl',['req','-x509','-newkey','ed25519','-nodes','-days','1',
+    '-subj','/CN=Disposable native scope CA','-addext','basicConstraints=critical,CA:TRUE',
+    '-addext','keyUsage=critical,keyCertSign,cRLSign','-keyout',keyFile,'-out',caFile],{stdio:'ignore'});
+  fs.chmodSync(caFile,0o600);fs.unlinkSync(keyFile);
+  const caPin=sha(new crypto.X509Certificate(fs.readFileSync(caFile)).raw);
+  const password=crypto.randomBytes(32).toString('hex'),storageServiceId=crypto.randomUUID(),storageGenerationId=crypto.randomUUID();
+  const role={v:1,mode:'hosted-native-pod-data',role:'native-pod-data',providerBaseSha256:sha(signedBase),
+    storageOrigin:'https://fuseki.railway.internal:3443',storageServiceId,storageGenerationId,
+    caSha256:caPin,certSha256:sha('unused disposable leaf pin'),credentialSha256:sha(password),
+    notBefore:base.notBefore,expiresAt:base.expiresAt};
+  const roleFile=path.join(dir,'native-scope-role.json'),credentialFile=path.join(dir,'native-scope-credential.json');
+  fs.writeFileSync(roleFile,sign(role),{mode:0o600});fs.writeFileSync(credentialFile,JSON.stringify({password}),{mode:0o600});
+  Object.assign(process.env,{PAPER_NATIVE_POD_AUTHORIZATION_FILE:roleFile,PAPER_NATIVE_POD_CREDENTIAL_FILE:credentialFile,PAPER_NATIVE_POD_CA_FILE:caFile});
+  assert.equal(mode.isHostedStaging(),true);
   const params={username,email:input().email,password:'synthetic-native-password',profile:{displayName:'Pending Owner',summary:'Original profile'},
     appClientId,redirectUri:input().redirectUri,idempotencyKey:input().idempotencyKey};
   const account=api.normalizeAccountCreateParams(params);
@@ -361,11 +383,26 @@ test('hosted identity continuation reuses auth signup sequence, exact WebID, AP 
   const writer={async claim({grant,native:value}){
     stages.push('claim');assert.equal(grant.requestFingerprint,requestFingerprint);assert.deepEqual(value,native);
     if(claimed)throw Error('one-time claim consumed');claimed=true;
-    return {accountData:{'@id':native.accountUri,username,email:params.email},expectedWebId:webId,
+    return {accountData:{'@id':native.accountUri,username,email:params.email},expectedWebId:webId,reservationId:native.reservationId,
+      async currentStorage(scope){assert.deepEqual(scope,{reservationId:native.reservationId,ownerWebId:webId,storageServiceId,storageGenerationId});return true;},
       async current(){},
       async attachWebId(data){stages.push('attach');assert.deepEqual(data,{accountUri:native.accountUri,webId});return {'@id':native.accountUri,username,email:params.email,webId};}};
   }};
-  const run=makeHostedIdentityContinuation({writer,admit(){},authService});
+  const ordinary=authService.broker;
+  authService.broker={async call(action,data,opts){
+    assert.equal(action,'username-moderation.assertSafe','ordinary broker must not dispatch native identity actions');
+    return ordinary.call(action,data,opts);
+  },emit(){assert.fail('ordinary broker must not dispatch registration events');}};
+  let disposed=0;
+  const composeNativeIdentity=async scope=>{
+    assert.equal(scope.reservationId,native.reservationId);assert.equal(scope.ownerWebId,webId);
+    assert.equal(scope.dataset,username);assert.equal(scope.storage.settings.mainDataset,username);
+    await scope.storage.assertCurrent();
+    return {call:(...args)=>ordinary.call(...args),emit:(...args)=>ordinary.emit(...args),
+      async close(){disposed++;await assert.rejects(scope.storage.assertCurrent());}};
+  };
+  assert.throws(()=>makeHostedIdentityContinuation({writer,admit(){},authService}),{code:'HOSTED_NATIVE_ACCOUNT_RECONCILIATION_REQUIRED'});
+  const run=makeHostedIdentityContinuation({writer,admit(){},authService,composeNativeIdentity});
   const denied={code:'HOSTED_NATIVE_ACCOUNT_RECONCILIATION_REQUIRED'};
   const result=await run({ctx,api,native});
   assert.equal(result.outcome,'identity_provisioned_pending_consent');assert.equal(result.webId,webId);
@@ -385,6 +422,7 @@ test('hosted identity continuation reuses auth signup sequence, exact WebID, AP 
   reset();failAt='atproto-provisioning.provisionForAccount';await assert.rejects(run({ctx,api,native}),denied);
   assert.equal(stages.filter(s=>s===failAt).length,1);
   assert.equal(stages.some(s=>/cleanup|remove|generateServerSignedToken/.test(s)),false);
+  assert.equal(disposed,6,'all six admitted native scopes disposed; rejected replay opens none');
 });
 
 test('explicit native recovery requires a fresh exact signed challenge and never reenters credential creation',async()=>{

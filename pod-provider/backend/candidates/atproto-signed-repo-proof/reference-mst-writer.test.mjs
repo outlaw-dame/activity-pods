@@ -292,6 +292,56 @@ test('reference MST immutable multi-record PG18 signing and durability gates',as
         [did,genesisHead]
       );
     });
+    await t.test('Pod block readback and current consent gate signed head publication',async()=>{
+      const durableBlocks=new Map();
+      let dropWrites=true;
+      let revokeDuringStage=false;
+      let canWrite=true;
+      const podWriter=createReferenceMstWriter({
+        pool,reference,fixtureOnly:true,authorize:async()=>canWrite,
+        openRepositoryBlocks:async scope=>{
+          assert.deepEqual(scope,{accountId,did});
+          return {
+            read:async blockCid=>durableBlocks.get(blockCid)??null,
+            put:async(blockCid,bytes)=>{
+              if(!dropWrites)durableBlocks.set(blockCid,Buffer.from(bytes));
+              if(revokeDuringStage)canWrite=false;
+            }
+          };
+        }
+      });
+      const input={
+        accountId,did,...keys,action:'create',path:pathFor(127),
+        record:post(127,'Pod-backed publication'),expectedCommitCid:current.commitCid,
+        expectedRev:current.rev
+      };
+      const currentHead=async()=>(
+        await writer.verify({accountId,did,publicKeyPem:keys.publicKeyPem})
+      ).commitCid;
+
+      await assertError(podWriter.write(input),'REFERENCE_MST_POD_BLOCK_UNVERIFIED');
+      assert.equal(await currentHead(),current.commitCid);
+      const priorBlocks=await pool.query(
+        'SELECT cid,block FROM paper_atproto_repo_proof.blocks WHERE did=$1',
+        [did]
+      );
+      for(const {cid:blockCid,block} of priorBlocks.rows)durableBlocks.set(blockCid,block);
+
+      await assertError(podWriter.write(input),'REFERENCE_MST_POD_BLOCK_UNVERIFIED');
+      assert.equal(await currentHead(),current.commitCid);
+      dropWrites=false;
+      revokeDuringStage=true;
+      await assertError(podWriter.write(input),'REFERENCE_MST_NOT_AUTHORIZED');
+      assert.equal(await currentHead(),current.commitCid);
+      revokeDuringStage=false;
+      canWrite=true;
+
+      const published=await podWriter.write(input);
+      for(const blockCid of [published.commitCid,published.rootCid,published.recordCid]){
+        assert.equal((await cid(durableBlocks.get(blockCid))).toString(),blockCid);
+      }
+      assert.equal(await currentHead(),published.commitCid);
+    });
     await t.test('fixture-only/production release fence cannot be toggled open',async()=>{
       const unavailable=createReferenceMstWriter({
         pool,reference,authorize:async()=>true

@@ -11,6 +11,7 @@ import {carFromBlocks,verifySignedEmptyRepo,makeTid} from './genesis.mjs';
 import {openReferencePlcFixture,buildReferenceProviderIdentity} from './reference-plc-signing-fixture.mjs';
 import {openHostedNativeSql} from './account-reservation-authority.mjs';
 import {openHostedConsentIssuer} from './hosted-consent-issuer.mjs';
+import {openHostedSaiAttestor} from './hosted-native-sai-attestor.mjs';
 import {makeHostedGenesisWorker,loadHostedGenesisWorkerConfig} from './hosted-genesis-worker-runtime.mjs';
 import {makeHostedManagedIdentityVerifier,loadHostedManagedIdentityVerifierConfig,openHostedManagedIdentityVerifier,verifyManagedPlcGenesis} from './hosted-managed-identity-verifier.mjs';
 import mode from '../../utils/paper-release-mode.js';
@@ -79,6 +80,7 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   await root.query('REVOKE paper_atproto_authority_importer FROM paper_legacy_identity_import_fixture');
   await root.query(importMigration);
   await root.query(await fs.readFile(new URL('./pg-hosted-journal-bound-consent.sql',import.meta.url),'utf8'));
+  await root.query(await fs.readFile(new URL('./pg-hosted-native-sai-attestation.sql',import.meta.url),'utf8'));
   const identityLogin='paper_hosted_native_identity_login',identityPassword=crypto.randomBytes(32).toString('base64url');
   await root.query('CREATE ROLE '+identityLogin+" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '"+identityPassword+"'");
   await root.query('GRANT paper_hosted_native_identity_writer TO '+identityLogin+' WITH INHERIT TRUE,SET FALSE,ADMIN FALSE');
@@ -732,18 +734,69 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   const claimArgs=[...argsGenesis,signed.commitCid];
   assert.equal((await genesis.projector.query(claimSql,claimArgs)).rowCount,0);
   assert.equal((await genesis.attestor.query(readSql,argsGenesis)).rowCount,0);
-  // Use the existing native consent issuer and attestor roles. The native
-  // SAI registration/digest below is deliberately a synthetic fixture;
-  // real SAI readback is NOT claimed by this projection qualification.
-  const attestorLogin='paper_atproto_consent_attestor_fixture_login',attestorPassword=crypto.randomBytes(32).toString('base64url');
-  await root.query('CREATE ROLE '+attestorLogin+" LOGIN PASSWORD '"+attestorPassword+"'");
+  // Actual narrow hosted SQL attestor. Native registration/readback rows
+  // are still synthetic in this particular projection integration harness.
+  const attestorLogin='paper_atproto_consent_attestor_login',attestorPassword=crypto.randomBytes(32).toString('base64url');
+  await root.query('CREATE ROLE '+attestorLogin+" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '"+attestorPassword+"'");
   await root.query('GRANT paper_atproto_consent_attestor TO '+attestorLogin+' WITH INHERIT TRUE,SET FALSE,ADMIN FALSE');
+  const attestorScope=()=>root.query('INSERT INTO '+schema+'.hosted_reservation_scopes VALUES($1,$2,$3,20)',[attestorLogin,provider,app]);
+  const withdrawAttestor=()=>root.query('DELETE FROM '+schema+'.hosted_reservation_scopes WHERE login_name=$1',[attestorLogin]);
+  await attestorScope();
   const consentAttestor=restricted(attestorLogin,attestorPassword);
+  await assert.rejects(consentAttestor.query('SELECT paper_atproto_authority.attest_bound_owner_consent($1,$2,$3,$4,$5)',
+    [settlement.reservationId,issuedOperation,registration,grantUri,crypto.randomBytes(32)]),{code:'42501'});
+  await assert.rejects(consentAttestor.query('SELECT enrollment_requirements FROM paper_account_candidate.signup_operations'),{code:'42501'});
   assert.equal((await genesis.projector.query(claimSql,claimArgs)).rowCount,0,'recorded receipt is not independently attested consent');
-  const nativeDigest=crypto.randomBytes(32);
-  const attested=await consentAttestor.query('SELECT paper_atproto_authority.attest_bound_owner_consent($1,$2,$3,$4,$5) AS ok',
-    [settlement.reservationId,issuedOperation,registration,grantUri,nativeDigest]);
-  assert.equal(attested.rows[0].ok,true);
+  const attestorPath=process.env.PAPER_PROVIDER_NATIVE_CONFIG_FILE+'.sai-attestor';
+  process.env.PAPER_SAI_ATTESTOR_CONFIG_FILE=attestorPath;
+  await fs.writeFile(attestorPath,JSON.stringify({appClientId:grant.appClientId,
+    postgresDsn:'postgres://'+attestorLogin+':'+attestorPassword+'@'+importAuth.postgres.host+':5432/'+importAuth.postgres.database}),{mode:0o600});
+  const binding=value=>({type:'uri',value});
+  const nativeRows=()=>mandatoryRights.map(right=>({
+    registrySet:binding(pendingInput.webId+'/data/registry-set'),registry:binding(pendingInput.webId+'/data/agent-registry'),
+    registration:binding(registration),registrationType:binding(interop+'ApplicationRegistration'),
+    grant:binding(grantUri),grantType:binding(interop+'AccessGrant'),
+    registeredBy:binding(pendingInput.webId),registeredAgent:binding(grant.appClientId),
+    grantedBy:binding(pendingInput.webId),grantee:binding(grant.appClientId),
+    need:binding(approval.manifest.groups[0].uri),right:binding(apods+right.slice(6))
+  }));
+  let badNative=false,badSecondRead=false,reads=0;
+  const nativeAttestor=await openHostedSaiAttestor({async readNativeSai(request){
+    reads++;
+    assert.equal(request.ownerWebId,pendingInput.webId);assert.equal(request.dataset,grant.username);
+    assert.equal(request.reservationId,settlement.reservationId);assert.equal(request.operationId,issuedOperation);
+    assert.match(request.query,/LIMIT 65/);
+    const rows=nativeRows();return badNative||(badSecondRead&&reads%2===0)?rows.slice(1):rows;
+  }});
+  genesisConnections.push(nativeAttestor);
+  const evidenceInput={ownerWebId:pendingInput.webId,dataset:grant.username,reservationId:settlement.reservationId,
+    operationId:issuedOperation,approval,acceptedAccessNeeds:[],acceptedSpecialRights:mandatoryRights};
+  const forged=require('../hosted-sai-manifest').normalizeHostedManifest({...approval.manifest,
+    groups:approval.manifest.groups.map(g=>({...g,uri:g.uri+'/forged'}))});
+  const rawAttest='SELECT paper_account_reservation_proof.hosted_prepare_native_sai($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) AS ok';
+  const rawArgs=[provider,app,grant.appClientId,settlement.reservationId,issuedOperation,pendingInput.webId,registration,grantUri,
+    JSON.stringify(approval.manifest),crypto.randomBytes(32)];
+  assert.equal((await consentAttestor.query(rawAttest,[...rawArgs.slice(0,8),JSON.stringify(forged.manifest),rawArgs[9]])).rows[0].ok,false);
+  assert.equal((await consentAttestor.query(rawAttest,[...rawArgs.slice(0,5),pendingInput.webId+'-other',...rawArgs.slice(6)])).rows[0].ok,false);
+  await withdrawAttestor();try{await assert.rejects(nativeAttestor.attest(evidenceInput));}finally{await attestorScope();}
+  await withdrawIssuer();try{await assert.rejects(nativeAttestor.attest(evidenceInput));}finally{await issuerScope();}
+  badNative=true;try{await assert.rejects(nativeAttestor.attest(evidenceInput));}finally{badNative=false;}
+  assert.equal((await root.query('SELECT state FROM paper_atproto_authority.consents WHERE owner_webid=$1',[pendingInput.webId])).rows[0].state,'pending');
+  // A valid first read followed by incomplete evidence must NOT activate.
+  // Set the parity explicitly; the failed second read occurs after SQL preflight.
+  reads=0;badSecondRead=true;
+  try{await assert.rejects(nativeAttestor.attest(evidenceInput));assert.equal(reads,2);}
+  finally{badSecondRead=false;}
+  assert.equal((await root.query('SELECT state FROM paper_atproto_authority.consents WHERE owner_webid=$1',[pendingInput.webId])).rows[0].state,'pending');
+  assert.equal((await genesis.projector.query(claimSql,claimArgs)).rowCount,0,'failed second read cannot enable genesis');
+  const beforeReads=reads;
+  const attested=await nativeAttestor.attest(evidenceInput);
+  assert.equal(attested.status,'evidence_only');assert.equal(attested.productionReady,false);
+  assert.equal(attested.registrationUri,registration);assert.equal(attested.grantUri,grantUri);
+  assert.equal(reads-beforeReads,2);
+  console.log('HOSTED_EXACT_SAI_ATTESTATION realPg18=true pinnedTls=true scopedRole=true legacyAttestationDenied=true exactManifestBytes=true wrongOwnerDenied=true scopeWithdrawalDenied=true doubleReadback=true nativeReadbackFixture=true productionReleased=false');
+  await withdrawAttestor();try{assert.equal((await genesis.projector.query(claimSql,claimArgs)).rowCount,0);}finally{await attestorScope();}
+  await withdrawIssuer();try{assert.equal((await genesis.projector.query(claimSql,claimArgs)).rowCount,0);}finally{await issuerScope();}
   const source=(await genesis.projector.query(readSql,argsGenesis)).rows[0];
   assert.equal(source.webid,pendingInput.webId);assert.equal(source.head_cid,signed.commitCid);
   const car=await carFromBlocks({commitCid:source.head_cid,rootCid:source.root_cid,commitBytes:source.commit_block,rootBytes:source.root_block});

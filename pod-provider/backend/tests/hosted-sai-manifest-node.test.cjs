@@ -1,7 +1,7 @@
 'use strict';
 const {test}=require('node:test');
 const assert=require('node:assert/strict');
-const {normalizeHostedManifest,assertHostedSelection}=require('../candidates/hosted-sai-manifest');
+const {normalizeHostedManifest,assertHostedSelection,assertHostedGroupApproval,HOSTED_GROUP_RIGHTS}=require('../candidates/hosted-sai-manifest');
 const app='https://app.example/app',callback='https://app.example/callback';
 function fixture(){
   return {appUri:app,clientId:app,callbackUri:callback,redirectUris:[callback],groups:[
@@ -67,4 +67,24 @@ test('reject conflicting shape or class mappings and sparse arrays',()=>{
   a.groups[1].needs[1]={...need,uri:app+'/need2',shapeTreeUri:'https://other.example/tree'};
   assert.throws(()=>normalizeHostedManifest(a));
   const sparse=fixture();delete sparse.groups[1];assert.throws(()=>normalizeHostedManifest(sparse));
+});
+
+test('hosted canonical group grant is capability-only and exactly one required group',()=>{
+  const input={appUri:app,clientId:app,callbackUri:callback,redirectUris:[callback],groups:[
+    {uri:app+'/required',necessity:'required',rights:[...HOSTED_GROUP_RIGHTS].reverse(),needs:[]}
+  ]};
+  const approved=normalizeHostedManifest(input);
+  const selection={appUri:app,acceptedAccessNeeds:[],acceptedSpecialRights:[...HOSTED_GROUP_RIGHTS].reverse()};
+  assert.deepEqual(assertHostedGroupApproval(approved,selection),approved);
+  for(const edit of [
+    v=>v.groups[0].rights.push('apods:ReadInbox'),
+    v=>v.groups[0].uri='https://other.example/group',
+    v=>v.groups[0].uri=app+'/required#fragment',
+    v=>v.groups.push({uri:app+'/optional',necessity:'optional',rights:['apods:UpdateWebId'],needs:[]})
+  ]){
+    const changed=structuredClone(input);edit(changed);
+    const resolved=normalizeHostedManifest(changed);
+    assert.throws(()=>assertHostedGroupApproval(resolved,{...selection,
+      acceptedSpecialRights:resolved.requirements.required}),{code:'ENROLLMENT_REQUIREMENTS_INVALID'});
+  }
 });

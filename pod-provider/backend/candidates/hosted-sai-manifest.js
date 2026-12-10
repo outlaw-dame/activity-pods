@@ -120,4 +120,18 @@ function assertHostedSelection(approved, { appUri, acceptedAccessNeeds, accepted
       chosen.some(v => !required.includes(v) && !optional.includes(v))) refuse();
   return snapshot;
 }
-module.exports = { normalizeHostedManifest, assertHostedSelection };
+// The currently qualified canonical receipt has one required capability-only
+// Group grant, not a general-purpose SAI grant. Keep this restriction shared
+// by hosted registration and independent attestation.
+const HOSTED_GROUP_RIGHTS = Object.freeze(['apods:CreateGroup','apods:ManageMembers','apods:ReadGroups']);
+function assertHostedGroupApproval(approved, selection) {
+  const snapshot = assertHostedSelection(approved, selection);
+  const {groups} = snapshot.manifest;
+  if (groups.length !== 1 || groups[0].necessity !== 'required' ||
+      groups[0].needs.length !== 0 || selection.acceptedAccessNeeds.length !== 0 ||
+      JSON.stringify(groups[0].rights) !== JSON.stringify(HOSTED_GROUP_RIGHTS) ||
+      new URL(groups[0].uri).origin !== new URL(snapshot.manifest.appUri).origin ||
+      new URL(groups[0].uri).search || new URL(groups[0].uri).hash) refuse();
+  return snapshot;
+}
+module.exports = { normalizeHostedManifest, assertHostedSelection, assertHostedGroupApproval, HOSTED_GROUP_RIGHTS };

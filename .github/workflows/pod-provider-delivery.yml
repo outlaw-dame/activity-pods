@@ -32,6 +32,7 @@ on:
       - 'pod-provider/backend/yarn.lock'
       - 'pod-provider/backend/scripts/patch-semapps-*.js'
       - 'pod-provider/backend/scripts/lib/semapps-dist-patch.js'
+      - 'pod-provider/backend/candidates/**'
       - 'pod-provider/frontend/package.json'
       - 'pod-provider/frontend/yarn.lock'
       - 'scripts/deploy/**'

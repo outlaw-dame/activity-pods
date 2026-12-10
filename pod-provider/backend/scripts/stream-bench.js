@@ -35,6 +35,11 @@ const N = parseInt(args.messages, 10);
 const BATCH = parseInt(args.batch, 10);
 const MAX_LEN = parseInt(args['max-len'], 10);
 const payload = 'x'.repeat(parseInt(args.size, 10));
+// The backlog phase has no consumers, so a backlog above the cap would wait forever for room
+if (N > MAX_LEN) {
+  console.error(`--messages (${N}) must not exceed --max-len (${MAX_LEN}): the backlog phase would never finish`);
+  process.exit(2);
+}
 const percentile = (values, p) => {
   if (!values.length) return null;
   const sorted = [...values].sort((a, b) => a - b);
@@ -134,6 +139,8 @@ const consume = async (redis, name, stop, latencies) => {
     seconds: +drainSeconds.toFixed(1),
     handled: total,
     handledPerSecond: Math.round(total / drainSeconds),
+    latencyP50ms: percentile(drainLat, 50),
+    latencyP95ms: percentile(drainLat, 95),
     memory: await memory(admin),
     lengthAfter: await admin.xlen(STREAM)
   });

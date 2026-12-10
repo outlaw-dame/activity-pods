@@ -76,7 +76,8 @@ if (!args['skip-load']) {
   console.log(JSON.stringify({ phase: `load ${N} Pods`, seconds: (Date.now() - t) / 1000, ...(await stats()) }));
   await new Promise(r => setTimeout(r, 5000));
 }
-for (const k of args.spreads.split(',').map(Number)) {
+// A spread wider than the Pods there are would query missing datasets, whose fast 404s inflate the rate
+for (const k of [...new Set(args.spreads.split(',').map(Number).map(k => Math.min(k, N)))]) {
   const lat = [];
   let errors = 0;
   const end = Date.now() + parseInt(args.duration, 10) * 1000;

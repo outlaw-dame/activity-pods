@@ -483,9 +483,17 @@ const workerMain = async () => {
       process.send({ type: 'ready' });
     } else if (m.type === 'run') {
       const cpuStart = process.cpuUsage();
-      const out = await runTraffic(broker, template, m.pods, m.durationMs, m.clients);
-      const cpu = process.cpuUsage(cpuStart);
-      process.send({ ...out, cpuSeconds: (cpu.user + cpu.system) / 1e6, rssMiB: process.memoryUsage().rss / 1048576 });
+      try {
+        const out = await runTraffic(broker, template, m.pods, m.durationMs, m.clients);
+        const cpu = process.cpuUsage(cpuStart);
+        process.send({
+          ...out,
+          cpuSeconds: (cpu.user + cpu.system) / 1e6,
+          rssMiB: process.memoryUsage().rss / 1048576
+        });
+      } catch (e) {
+        process.send({ type: 'error', message: String((e && e.stack) || e) });
+      }
     }
   });
 };
@@ -537,6 +545,8 @@ const workerMain = async () => {
       const broker = await startBroker();
       let ready = [];
       let template;
+      let workers = [];
+      let failed = null;
       try {
         // 1. Template Pod through the services, then every other Pod from its dump
         await phase('write the template Pod through LDP + WebACL', async () => {
@@ -613,7 +623,6 @@ const workerMain = async () => {
         console.log('permission check', JSON.stringify(result.permissionCheck));
 
         const WORKERS = parseInt(args.workers, 10);
-        let workers = [];
         if (WORKERS > 1) {
           // Each worker is a backend process with its own broker, sharing the Redis cache and the store
           workers = Array.from({ length: WORKERS }, () =>
@@ -640,8 +649,14 @@ const workerMain = async () => {
               parts = await Promise.all(
                 workers.map(
                   w =>
-                    new Promise(resolve => {
-                      w.once('message', resolve);
+                    new Promise((resolve, reject) => {
+                      const onExit = code => reject(new Error(`worker exited ${code} during ${label}`));
+                      w.once('exit', onExit);
+                      w.once('message', m => {
+                        w.off('exit', onExit);
+                        if (m.type === 'error') reject(new Error(`worker failed during ${label}: ${m.message}`));
+                        else resolve(m);
+                      });
                       w.send({ type: 'run', pods, durationMs, clients: CONCURRENCY });
                     })
                 )
@@ -702,8 +717,13 @@ const workerMain = async () => {
           }
           await phase('idle 30 s', () => wait(30000));
         }
-        for (const w of workers) w.kill();
+      } catch (e) {
+        // Keep how far the store got: the phases so far are written below, with the failure
+        failed = String((e && e.stack) || e);
+        result.failed = failed;
+        console.error(e);
       } finally {
+        for (const w of workers) w.kill();
         sampling = false;
         await sampler;
         await broker.stop().catch(() => {});
@@ -738,7 +758,7 @@ const workerMain = async () => {
         )
       );
       if (args.out) await writeFile(args.out, JSON.stringify(result, null, 2));
-      process.exit(0);
+      process.exit(failed ? 1 : 0);
     })()
 ).catch(e => {
   console.error(e);

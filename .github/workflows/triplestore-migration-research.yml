@@ -144,9 +144,7 @@ jobs:
             --data 'SELECT (COUNT(*) AS ?c) WHERE { ?s ?p ?o }' http://localhost:3030/bench0/query | tee -a /tmp/restart.txt || true
           sleep 20
           docker stats --no-stream --format 'memory_after_restart={{.MemUsage}}' store | tee -a /tmp/restart.txt
-          echo "disk=$(sudo du -sh /tmp/store-data | cut -f1)"
-          docker exec redis sh -c 'redis-cli info memory 2>/dev/null || valkey-cli info memory' | grep -E '^used_memory(_rss)?:' || true
-          docker exec redis sh -c 'redis-cli info server 2>/dev/null || valkey-cli info server' | grep -E '_version:' || true | tee -a /tmp/restart.txt
+          echo "disk=$(sudo du -sh /tmp/store-data | cut -f1)" | tee -a /tmp/restart.txt
           sudo find /tmp/store-data -maxdepth 2 -type d | head -5
       - name: Summary
         if: steps.gate.outputs.run == 'true' && always()

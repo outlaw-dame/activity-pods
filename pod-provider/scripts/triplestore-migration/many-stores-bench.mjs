@@ -87,14 +87,19 @@ out.kbPerOpenPodReadWrite = Math.round(((rw - base) * 1024) / PODS);
 stop();
 
 await start([`MAX_OPEN_DATASETS=${Math.floor(PODS / 3)}`]);
-let n = 0; const lat = []; const end = Date.now() + 30000;
+let n = 0; let failed = 0; const lat = []; const end = Date.now() + 30000;
 await Promise.all(Array.from({ length: 16 }, async () => {
-  while (Date.now() < end) { const pod = pods[Math.floor(Math.random() * PODS)]; const s = performance.now(); await ask(pod); lat.push(performance.now() - s); n++; }
+  while (Date.now() < end) {
+    const pod = pods[Math.floor(Math.random() * PODS)]; const s = performance.now();
+    // A failed read is counted, not fatal, so a store that falls over still gets a result row
+    try { await ask(pod); lat.push(performance.now() - s); n++; } catch { failed++; }
+  }
 }));
 lat.sort((a, b) => a - b);
 out.spreadReqPerSec = Math.round(n / 30);
-out.spreadP50ms = +lat[Math.floor(lat.length / 2)].toFixed(1);
-out.spreadP95ms = +lat[Math.floor(lat.length * 0.95)].toFixed(1);
+out.spreadFailed = failed;
+out.spreadP50ms = lat.length ? +lat[Math.floor(lat.length / 2)].toFixed(1) : null;
+out.spreadP95ms = lat.length ? +lat[Math.floor(lat.length * 0.95)].toFixed(1) : null;
 out.rssSpreadMb = Math.round(rssMb());
 stop();
 sh(`sudo rm -rf ${DATA}`);

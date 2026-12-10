@@ -5,6 +5,7 @@
 import crypto from 'node:crypto';
 import {loadHostedProviderRoleConfig} from './hosted-provider-role-config.mjs';
 import {openHostedNativeSql} from './account-reservation-authority.mjs';
+import {openHostedNativeSaiReader} from './hosted-native-sai-reader.mjs';
 import {hostedSpecialRightsEvidenceScope,queryHostedNativeSaiEvidence,verifyHostedNativeSaiEvidence} from './native-sai-pg-consent-attestor.mjs';
 import manifest from '../hosted-sai-manifest.js';
 import coordinator from '../../services/utils/atproto-account-coordinator-client.js';
@@ -18,9 +19,22 @@ export function loadHostedSaiAttestorConfig(){
   return loadHostedProviderRoleConfig({filenameKey:'PAPER_SAI_ATTESTOR_CONFIG_FILE',
     roles:{'sai-attestor':{login:'paper_atproto_consent_attestor_login',field:'postgresDsn'}}});
 }
-export async function openHostedSaiAttestor({readNativeSai}={}){
-  if(typeof readNativeSai!=='function')deny();
-  const config=loadHostedSaiAttestorConfig(),provider=config.authorization.origins.provider,
+// Runtime callers cannot replace the evidence reader with a callback.
+export async function openHostedSaiAttestor(...args){
+  if(args.length!==0)deny();
+  const config=loadHostedSaiAttestorConfig();
+  const reader=openHostedNativeSaiReader({appClientId:config.appClientId});
+  try{return await openAttestor(config,reader.readNativeSai,reader.close);}
+  catch(error){await reader.close();throw error;}
+}
+// Fault injection is only for the isolated integration harness. Do not
+// install this composition as a runtime service or expose it over RPC.
+export async function openHostedSaiAttestorForProof({fixtureOnly,readNativeSai}={}){
+  if(fixtureOnly!==true||typeof readNativeSai!=='function')deny();
+  return openAttestor(loadHostedSaiAttestorConfig(),readNativeSai,async()=>{});
+}
+async function openAttestor(config,readNativeSai,closeReader){
+  const provider=config.authorization.origins.provider,
     app=config.appClientId,appScope=coordinator.appScopeForClientId(app);
   let closed=false,connection,active=0;
   const admit=()=>{if(closed)deny();config.assertCurrent();};
@@ -102,7 +116,7 @@ export async function openHostedSaiAttestor({readNativeSai}={}){
             evidenceSha256:after.digest.toString('hex'),status:'evidence_only',productionReady:false});
         }catch{deny();}finally{active--;}
       },
-      async close(){if(!closed){closed=true;await connection.close();}}
+      async close(){if(!closed){closed=true;try{await closeReader();}finally{await connection.close();}}}
     });
   }catch{closed=true;await connection?.close();deny();}
 }

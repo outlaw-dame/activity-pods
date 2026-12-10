@@ -293,6 +293,11 @@ export async function proveHostedNativeSql({savedEnv,directory,operator,configFo
         const env={...process.env,PAPER_NATIVE_SAI_READER_AUTHORIZATION_FILE:authFile,
           PAPER_NATIVE_SAI_READER_CREDENTIAL_FILE:credentialFile,PAPER_NATIVE_SAI_READER_CA_FILE:file('ca.pem')};
         await write(authFile,sign(rolePayload));await write(credentialFile,JSON.stringify({password:saiReader}));
+        // This disposable harness owns the process; expose only the same
+        // three reader file paths to the real no-argument runtime factory.
+        const readerKeys=['PAPER_NATIVE_SAI_READER_AUTHORIZATION_FILE','PAPER_NATIVE_SAI_READER_CREDENTIAL_FILE','PAPER_NATIVE_SAI_READER_CA_FILE'];
+        const previous=Object.fromEntries(readerKeys.map(key=>[key,process.env[key]]));
+        for(const key of readerKeys)process.env[key]=env[key];
         let reader;
         try{
           assert.throws(()=>openHostedNativeSaiReader({appClientId:appUri+'/other',env}));
@@ -306,7 +311,10 @@ export async function proveHostedNativeSql({savedEnv,directory,operator,configFo
             assertCurrent:()=>claim.currentStorage({reservationId:material.proof.reservationId,ownerWebId:material.proof.ownerWebid,
               storageServiceId:service,storageGenerationId:generation})};
           return await exercise(reader,Object.freeze(scope),async()=>write(authFile,sign({...rolePayload,expiresAt:now-1})));
-        }finally{await reader?.close();await fs.rm(credentialFile,{force:true});await fs.rm(authFile,{force:true});}
+        }finally{
+          for(const key of readerKeys){if(previous[key]===undefined)delete process.env[key];else process.env[key]=previous[key];}
+          await reader?.close();await fs.rm(credentialFile,{force:true});await fs.rm(authFile,{force:true});
+        }
       },
       async withDataScope(claim,exercise,patch={}){
         // Harness signs a data-only grant against the actual provider

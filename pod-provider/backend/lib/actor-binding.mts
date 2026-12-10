@@ -31,8 +31,9 @@ const ACTOR_KEYS = ['actor', 'as:actor', `${AS}actor`];
 const ATTRIBUTED_TO_KEYS = ['attributedTo', 'as:attributedTo', `${AS}attributedTo`];
 const OBJECT_KEYS = ['object', 'as:object', `${AS}object`];
 const OBJECT_BEARING_TYPES = ['Create', 'Update'];
-// Characters that may not appear in an IRI written between <> in SPARQL.
-const UNSAFE_IRI_CHARACTERS = /[\s<>"{}|\\^`]/u;
+// Characters that may not appear in an IRI written between <> in SPARQL (IRIREF excludes #x00-#x20 too).
+// eslint-disable-next-line no-control-regex
+const UNSAFE_IRI_CHARACTERS = /[\u0000-\u0020\s<>"{}|\\^`]/u;
 
 export function isEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   return env[ENV] !== 'false';

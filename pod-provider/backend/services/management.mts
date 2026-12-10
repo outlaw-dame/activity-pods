@@ -54,7 +54,7 @@ interface ManagementServiceThis {
     call: <T = unknown>(action: string, params?: object) => Promise<T>;
     registry: { hasService: (name: string) => boolean };
   };
-  logger: { warn: (message: string) => void };
+  logger: { warn: (message: string) => void; error: (message: string, error: Error) => void };
   createJob?: (queueName: string, jobName: string, payload: object, opts?: object) => unknown;
   findRecentExport: (dataset: string, offsetMs?: number) => Promise<string | undefined>;
   deleteOutdatedExports: (offsetMs: number) => Promise<void>;
@@ -253,14 +253,30 @@ export const ManagementService = {
         const currentDateStr = new Date().toISOString().replace(/:/g, '-');
         const fileName = path.join(this.settings.exportDir, `${username}_${currentDateStr}.zip`);
 
-        // Create zip archiver.
+        // Create zip archiver. An error it emits fails the export below, once logged.
         const archive = archiver('zip', {});
-        archive.on('error', function (this: { logger: { error: (message: string, error: Error) => void } }, err) {
-          this.logger.error('Error while exporting pod data ', err);
-          throw500(err?.message);
+        const archiveFailed = new Promise<never>((_resolve, reject) => {
+          archive.on('error', err => {
+            this.logger.error('Error while exporting pod data ', err);
+            reject(err);
+          });
         });
+        // Nothing awaits it until finalize: keep an early error from being reported as unhandled.
+        archiveFailed.catch(() => undefined);
         // Create a file to stream archive data to.
         const output = fs.createWriteStream(fileName);
+        // A write error (missing directory, full disk) fails the export instead of crashing the process,
+        // and the zip is read only once the file is fully written and closed.
+        const outputFailed = new Promise<never>((_resolve, reject) => {
+          output.on('error', err => {
+            this.logger.error('Error while writing pod export ', err);
+            reject(err);
+          });
+        });
+        outputFailed.catch(() => undefined);
+        const outputClosed = new Promise<void>(resolve => {
+          output.once('close', () => resolve());
+        });
         archive.pipe(output);
 
         // Add everything rdf into a joined file.
@@ -285,7 +301,15 @@ export const ManagementService = {
         });
 
         // Finish archive creation (closes file).
-        await archive.finalize();
+        try {
+          await Promise.race([Promise.all([archive.finalize(), outputClosed]), archiveFailed, outputFailed]);
+        } catch (err) {
+          archive.abort();
+          // Leave no partial zip behind for findRecentExport to serve.
+          if (!output.closed) await new Promise<void>(resolve => output.destroy().once('close', () => resolve()));
+          await fs.promises.rm(fileName, { force: true });
+          throw500(String((err as Error | null | undefined)?.message || 'Error while exporting pod data'));
+        }
 
         // Schedule cleanup of temporary export file
         if (this.createJob) {

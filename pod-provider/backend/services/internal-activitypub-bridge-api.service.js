@@ -707,7 +707,7 @@ module.exports = {
       if (parsed.protocol === 'https:') return parsed.toString();
       if (parsed.protocol === 'http:') {
         const h = parsed.hostname;
-        if (h === 'localhost' || h === '127.0.0.1' || h === '::1') return parsed.toString();
+        if (h === 'localhost' || h === '127.0.0.1' || h === '[::1]') return parsed.toString();
       }
       return null;
     },

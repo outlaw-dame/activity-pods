@@ -286,7 +286,15 @@ jobs:
           write_epoch_marker() {
             node - "$1" <<'NODE'
           const fs = require('node:fs');
-          fs.writeFileSync(process.argv[2], `${Date.now()}\n`, 'utf8');
+          // Existence is the reader's readiness signal: publish only a complete timestamp.
+          const target = process.argv[2];
+          const temporary = `${target}.${process.pid}.tmp`;
+          try {
+            fs.writeFileSync(temporary, `${Date.now()}\n`, { encoding: 'utf8', flag: 'wx' });
+            fs.renameSync(temporary, target);
+          } finally {
+            fs.rmSync(temporary, { force: true });
+          }
           NODE
           }
 

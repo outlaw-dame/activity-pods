@@ -42,6 +42,9 @@ declare module 'ioredis' {
       ...args: (string | number)[]
     ): Promise<string[]>;
     zrevrange(key: string, start: number, stop: number): Promise<string[]>;
+    lpush(key: string, ...values: string[]): Promise<number>;
+    ltrim(key: string, start: number, stop: number): Promise<string>;
+    lrange(key: string, start: number, stop: number): Promise<string[]>;
   }
 
   export = Redis;

@@ -1,6 +1,10 @@
 import crypto from 'crypto';
 import moleculer from 'moleculer';
-import { resolvePlcDirectory, allowMockAtprotoIdentity } from '../../utils/atproto-plc-directory-policy.mts';
+import {
+  resolvePlcDirectory,
+  allowMockAtprotoIdentity,
+  plcSubmissionEnabled
+} from '../../utils/atproto-plc-directory-policy.mts';
 import { requireVerifiedManagedRepoProof } from '../../utils/atproto-managed-repo-proof-policy.mts';
 import type { VerifiedManagedRepoProof } from '../../utils/atproto-managed-repo-proof-policy.mts';
 import { callRepo } from '../../lib/atproto-repo/repo-router.mts';
@@ -225,7 +229,8 @@ export const AtprotoProvisioningService = {
     // need to be resolvable on plc.directory or via real DNS+HTTPS.
     allowMockAtprotoIdentity:
       allowMockAtprotoIdentity(),
-    plcSubmissionEnabled: process.env.APODS_ATPROTO_ENABLE_PLC_SUBMISSION === 'true'
+    // On by default; APODS_ATPROTO_ENABLE_PLC_SUBMISSION=false is the escape hatch.
+    plcSubmissionEnabled: plcSubmissionEnabled()
   },
 
   actions: {

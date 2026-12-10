@@ -8,15 +8,22 @@
  *  - a commit is signed only when its bytes are an unsigned ATProto v3 commit
  *    (DAG-CBOR, or the JSON skeleton of the sidecar's non-production mock
  *    builder) for the bound DID and the revision the caller names;
- *  - a PLC operation is signed only when its bytes are exactly the canonical
- *    genesis operation of the pending binding: its own rotation and commit
- *    keys, and the handle and PDS endpoint the binding was given. No other PLC
- *    operation (rotation, update) is signed.
+ *  - a PLC genesis operation is signed only when its bytes are exactly the
+ *    canonical genesis operation of the pending binding: its own rotation and
+ *    commit keys, and the handle and PDS endpoint the binding was given;
+ *  - a PLC update operation is signed only when its bytes are exactly the
+ *    operation one allowlisted transition makes from the DID's current state,
+ *    read by the signer itself from the PLC directory's audit log
+ *    (assertAuthorizedPlcUpdate): insert the user's recovery key at index 0,
+ *    replace it after a fresh re-authentication, rotate one of our own keys,
+ *    move the PDS at the user's request, or change the handle. Anything else
+ *    (a tombstone, an extra key, a changed service, a stale prev) is refused.
  *
  * Ported from the signing policy of PR #107, adapted to the commits master
  * signs (real DAG-CBOR v3 commits from the signed repository store).
  */
 import moleculer from 'moleculer';
+import { formatDidKey, parseDidKey } from '@atproto/crypto';
 import { allowMockAtprotoIdentity } from '../utils/atproto-plc-directory-policy.mts';
 
 const { MoleculerError } = moleculer.Errors;
@@ -352,4 +359,337 @@ export function assertAuthorizedPlcGenesis({
   if (!expected.equals(bytes)) {
     notAuthorized('PLC operation does not exactly match the authorized pending genesis operation');
   }
+}
+
+// ============================================================================
+// PLC updates
+// ============================================================================
+
+/** did:plc limits (https://web.plc.directory/spec/v0.1/did-plc). */
+export const PLC_MAX_OPERATION_BYTES = 7500;
+export const PLC_MAX_ROTATION_KEYS = 5;
+export const PLC_MAX_VERIFICATION_METHODS = 10;
+/** How fresh a user re-authentication must be for a transition that needs one. */
+export const PLC_REAUTH_MAX_AGE_MS = 10 * 60 * 1000;
+/** A secp256k1 signature is 64 bytes: 86 base64url characters, unpadded. */
+const PLC_SIG_LENGTH = 86;
+const HANDLE_RE = /^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$/;
+const MAX_ALSO_KNOWN_AS = 10;
+const MAX_URI_LENGTH = 512;
+
+/** The service entry of a PLC operation. */
+export interface PlcService {
+  type: string;
+  endpoint: string;
+}
+/** An unsigned did:plc operation (type plc_operation). */
+export interface PlcUnsignedOperation {
+  type: 'plc_operation';
+  rotationKeys: string[];
+  verificationMethods: Record<string, string>;
+  alsoKnownAs: string[];
+  services: Record<string, PlcService>;
+  prev: string | null;
+}
+/** A signed did:plc operation. */
+export interface PlcSignedOperation extends PlcUnsignedOperation {
+  sig: string;
+}
+/** The DID's current state: its latest valid operation and that operation's CID. */
+export interface PlcCurrentState {
+  operation: PlcSignedOperation;
+  cid: string;
+}
+
+/**
+ * The transitions a provider-signed PLC update may make. The user's recovery key is never held by the provider: it
+ * is only named, by its public did:key.
+ */
+export type PlcUpdateTransition =
+  | { kind: 'add-recovery-key'; recoveryKey: string }
+  | { kind: 'replace-recovery-key'; recoveryKey: string; userReauthenticatedAt: string }
+  | { kind: 'rotate-provider-key'; purpose: 'commit' | 'rotation'; newKey: string }
+  | {
+      kind: 'move-pds';
+      endpoint: string;
+      signingKey: string;
+      rotationKey?: string;
+      userRequested: boolean;
+      userReauthenticatedAt: string;
+    }
+  | { kind: 'update-handle'; handle: string; userRequested: boolean };
+
+export const PLC_UPDATE_TRANSITIONS = [
+  'add-recovery-key',
+  'replace-recovery-key',
+  'rotate-provider-key',
+  'move-pds',
+  'update-handle'
+] as const;
+
+/** The provider's own keys for the DID, as did:key strings. */
+export interface PlcProviderKeys {
+  rotationKey: string;
+  commitKey: string;
+}
+
+/**
+ * The canonical did:key form of a key, or null. Rotation keys must be secp256k1 or P-256 (the only curves the
+ * directory accepts for them); a verification method may be any did:key the atproto crypto library parses.
+ */
+export function canonicalDidKey(value: unknown, { rotation }: { rotation: boolean }): string | null {
+  if (typeof value !== 'string' || !value.startsWith('did:key:z') || value.length > 256) return null;
+  try {
+    const parsed = parseDidKey(value);
+    if (rotation && parsed.jwtAlg !== 'ES256K' && parsed.jwtAlg !== 'ES256') return null;
+    const formatted = formatDidKey(parsed.jwtAlg, parsed.keyBytes);
+    return formatted === value ? formatted : null;
+  } catch {
+    return null;
+  }
+}
+
+function isStringMap(value: unknown): value is Record<string, string> {
+  return isPlainMap(value) && Object.values(value).every(item => typeof item === 'string');
+}
+
+/** Throws unless the value is a signed plc_operation with exactly the spec's fields. */
+export function assertPlcSignedOperationShape(value: unknown): asserts value is PlcSignedOperation {
+  if (!isPlainMap(value) || !hasExactKeys(value, [...PLC_GENESIS_KEYS, 'sig'])) {
+    notAuthorized('Current PLC state is not a plc_operation');
+  }
+  const op = value as Record<string, unknown>;
+  const services = op.services;
+  if (
+    op.type !== 'plc_operation' ||
+    !Array.isArray(op.rotationKeys) ||
+    !op.rotationKeys.every(key => typeof key === 'string') ||
+    !isStringMap(op.verificationMethods) ||
+    !Array.isArray(op.alsoKnownAs) ||
+    !op.alsoKnownAs.every(uri => typeof uri === 'string') ||
+    !isPlainMap(services) ||
+    !Object.values(services).every(
+      service =>
+        isPlainMap(service) &&
+        hasExactKeys(service, ['type', 'endpoint']) &&
+        typeof service.type === 'string' &&
+        typeof service.endpoint === 'string'
+    ) ||
+    (op.prev !== null && typeof op.prev !== 'string') ||
+    typeof op.sig !== 'string' ||
+    op.sig.length === 0
+  ) {
+    notAuthorized('Current PLC state is not a well-formed plc_operation');
+  }
+}
+
+/** Throws unless an operation stays within the did:plc limits on keys, methods and aliases. */
+export function assertPlcOperationLimits(op: PlcUnsignedOperation): void {
+  const { rotationKeys, verificationMethods, alsoKnownAs } = op;
+  if (rotationKeys.length < 1 || rotationKeys.length > PLC_MAX_ROTATION_KEYS) {
+    notAuthorized(`PLC rotationKeys must hold 1 to ${PLC_MAX_ROTATION_KEYS} keys`);
+  }
+  if (new Set(rotationKeys).size !== rotationKeys.length) notAuthorized('PLC rotationKeys must not repeat a key');
+  for (const key of rotationKeys) {
+    if (canonicalDidKey(key, { rotation: true }) === null) {
+      notAuthorized('PLC rotation keys must be secp256k1 or P-256 did:key values');
+    }
+  }
+  const methods = Object.values(verificationMethods);
+  if (methods.length > PLC_MAX_VERIFICATION_METHODS) {
+    notAuthorized(`A DID may have at most ${PLC_MAX_VERIFICATION_METHODS} verification methods`);
+  }
+  if (!methods.every(key => canonicalDidKey(key, { rotation: false }) !== null)) {
+    notAuthorized('PLC verification methods must be did:key values');
+  }
+  if (alsoKnownAs.length > MAX_ALSO_KNOWN_AS || alsoKnownAs.some(uri => !uri || uri.length > MAX_URI_LENGTH)) {
+    notAuthorized('PLC alsoKnownAs is out of bounds');
+  }
+}
+
+/** The DAG-CBOR size of the operation once signed (a secp256k1 or P-256 signature: 86 base64url characters). */
+export function plcSignedOperationSize(op: PlcUnsignedOperation): number {
+  return encodeCanonicalCbor({ ...op, sig: 'A'.repeat(PLC_SIG_LENGTH) } as unknown as CborValue).length;
+}
+
+function requireFreshReauth(value: unknown, now: number): void {
+  const at = typeof value === 'string' ? Date.parse(value) : NaN;
+  if (!Number.isFinite(at) || at > now + 60_000 || now - at > PLC_REAUTH_MAX_AGE_MS) {
+    notAuthorized('This PLC change needs a fresh re-authentication of the user', 401);
+  }
+}
+
+function requireRotationKey(value: unknown, label: string): string {
+  const key = canonicalDidKey(value, { rotation: true });
+  if (!key) notAuthorized(`${label} must be a secp256k1 or P-256 did:key`, 400);
+  return key;
+}
+
+/**
+ * The exact operation one allowlisted transition makes from the DID's current state. Throws for any transition
+ * outside the allowlist or whose preconditions do not hold. Both the caller that builds the operation and the signer
+ * that checks it use this function; the signer reads the current state itself.
+ */
+export function buildPlcUpdateOperation({
+  current,
+  transition,
+  provider,
+  now = Date.now(),
+  production = process.env.NODE_ENV === 'production'
+}: {
+  current: PlcCurrentState;
+  transition: PlcUpdateTransition;
+  provider: PlcProviderKeys;
+  now?: number;
+  production?: boolean;
+}): PlcUnsignedOperation {
+  assertPlcSignedOperationShape(current.operation);
+  if (typeof current.cid !== 'string' || !/^bafyrei[a-z2-7]{52}$/.test(current.cid)) {
+    notAuthorized('Current PLC operation CID is not a dag-cbor sha-256 CIDv1');
+  }
+  const cur = current.operation;
+  const ourIndex = cur.rotationKeys.indexOf(provider.rotationKey);
+  if (ourIndex < 0) notAuthorized('The provider rotation key no longer has authority over this DID', 409);
+  const base: PlcUnsignedOperation = {
+    type: 'plc_operation',
+    rotationKeys: [...cur.rotationKeys],
+    verificationMethods: { ...cur.verificationMethods },
+    alsoKnownAs: [...cur.alsoKnownAs],
+    services: Object.fromEntries(Object.entries(cur.services).map(([id, svc]) => [id, { ...svc }])),
+    prev: current.cid
+  };
+  const ownKeys = new Set([provider.rotationKey, provider.commitKey]);
+
+  switch (transition?.kind) {
+    case 'add-recovery-key': {
+      const recoveryKey = requireRotationKey(transition.recoveryKey, 'The recovery key');
+      if (cur.rotationKeys.length !== 1 || ourIndex !== 0) {
+        notAuthorized('This DID already has a key above the provider; replace it instead', 409);
+      }
+      if (ownKeys.has(recoveryKey)) notAuthorized('The recovery key must not be one of the provider keys', 400);
+      base.rotationKeys = [recoveryKey, provider.rotationKey];
+      break;
+    }
+    case 'replace-recovery-key': {
+      requireFreshReauth(transition.userReauthenticatedAt, now);
+      const recoveryKey = requireRotationKey(transition.recoveryKey, 'The recovery key');
+      if (cur.rotationKeys.length !== 2 || ourIndex !== 1) {
+        notAuthorized('This DID has no single user recovery key above the provider to replace', 409);
+      }
+      if (ownKeys.has(recoveryKey) || recoveryKey === cur.rotationKeys[0]) {
+        notAuthorized('The new recovery key must differ from the current one and from the provider keys', 400);
+      }
+      base.rotationKeys = [recoveryKey, provider.rotationKey];
+      break;
+    }
+    case 'rotate-provider-key': {
+      if (transition.purpose === 'commit') {
+        const newKey = canonicalDidKey(transition.newKey, { rotation: false });
+        if (!newKey || newKey === cur.verificationMethods.atproto || ownKeys.has(newKey)) {
+          notAuthorized('A commit key rotation needs a new did:key', 400);
+        }
+        if (cur.verificationMethods.atproto !== provider.commitKey) {
+          notAuthorized('The DID does not name the provider commit key; refusing to rotate it', 409);
+        }
+        base.verificationMethods.atproto = newKey;
+      } else if (transition.purpose === 'rotation') {
+        const newKey = requireRotationKey(transition.newKey, 'The new provider rotation key');
+        if (cur.rotationKeys.includes(newKey) || ownKeys.has(newKey)) {
+          notAuthorized('The new provider rotation key is already present', 400);
+        }
+        base.rotationKeys[ourIndex] = newKey;
+      } else {
+        notAuthorized('Unknown provider key purpose', 400);
+      }
+      break;
+    }
+    case 'move-pds': {
+      if (transition.userRequested !== true) notAuthorized('A PDS move must be requested by the user');
+      requireFreshReauth(transition.userReauthenticatedAt, now);
+      const endpoint = normalizeOriginUrl(transition.endpoint);
+      if (!endpoint || (production && !endpoint.startsWith('https://'))) {
+        notAuthorized('The new PDS endpoint must be an origin-only HTTPS URL', 400);
+      }
+      const signingKey = canonicalDidKey(transition.signingKey, { rotation: false });
+      if (!signingKey) notAuthorized('The new signing key must be a did:key', 400);
+      base.services.atproto_pds = { type: 'AtprotoPersonalDataServer', endpoint };
+      base.verificationMethods.atproto = signingKey;
+      if (transition.rotationKey !== undefined) {
+        // The new host's rotation key takes the provider's place; every key ranked above it (the user's) stays.
+        const rotationKey = requireRotationKey(transition.rotationKey, 'The new host rotation key');
+        if (cur.rotationKeys.includes(rotationKey) || ownKeys.has(rotationKey)) {
+          notAuthorized('The new host rotation key must be a new key', 400);
+        }
+        base.rotationKeys[ourIndex] = rotationKey;
+      }
+      break;
+    }
+    case 'update-handle': {
+      if (transition.userRequested !== true) notAuthorized('A handle change must be requested by the user');
+      const handle = transition.handle;
+      if (typeof handle !== 'string' || handle.length > 253 || !HANDLE_RE.test(handle)) {
+        notAuthorized('The new handle is not a valid ATProto handle', 400);
+      }
+      const uri = `at://${handle}`;
+      const index = base.alsoKnownAs.findIndex(item => item.startsWith('at://'));
+      if (index < 0) base.alsoKnownAs.unshift(uri);
+      else base.alsoKnownAs[index] = uri;
+      break;
+    }
+    default:
+      notAuthorized('PLC transition is not on the allowlist');
+  }
+
+  const content = (op: PlcUnsignedOperation) =>
+    encodeCanonicalCbor({
+      type: op.type,
+      rotationKeys: op.rotationKeys,
+      verificationMethods: op.verificationMethods,
+      alsoKnownAs: op.alsoKnownAs,
+      services: op.services
+    } as unknown as CborValue);
+  if (content(cur).equals(content(base))) {
+    notAuthorized('The PLC transition changes nothing', 409);
+  }
+  assertPlcOperationLimits(base);
+  if (plcSignedOperationSize(base) > PLC_MAX_OPERATION_BYTES) {
+    notAuthorized(`A PLC operation must stay under ${PLC_MAX_OPERATION_BYTES} bytes`, 400);
+  }
+  return base;
+}
+
+/**
+ * Throws unless the bytes are exactly the canonical DAG-CBOR of the operation the transition makes from the current
+ * state (so its prev is the CID of the latest operation the directory holds). Returns that operation.
+ */
+export function assertAuthorizedPlcUpdate({
+  bytes,
+  current,
+  transition,
+  provider,
+  now,
+  production
+}: {
+  bytes: Buffer;
+  current: PlcCurrentState;
+  transition: PlcUpdateTransition;
+  provider: PlcProviderKeys;
+  now?: number;
+  production?: boolean;
+}): PlcUnsignedOperation {
+  let decoded: CborValue;
+  try {
+    decoded = decodeStrictDagCbor(bytes);
+  } catch {
+    notAuthorized('PLC operation is not a canonical DAG-CBOR operation');
+  }
+  if (!isPlainMap(decoded) || !hasExactKeys(decoded, PLC_GENESIS_KEYS)) {
+    notAuthorized('PLC operation is not an unsigned plc_operation');
+  }
+  if (decoded.prev !== current.cid) notAuthorized('PLC operation prev is not the latest operation of the DID', 409);
+  const expected = buildPlcUpdateOperation({ current, transition, provider, now, production });
+  if (!encodeCanonicalCbor(expected as unknown as CborValue).equals(bytes)) {
+    notAuthorized('PLC operation does not exactly match the authorized transition');
+  }
+  return expected;
 }

@@ -18,6 +18,7 @@ import FileCopyIcon from '@mui/icons-material/FileCopy';
 import ViewListIcon from '@mui/icons-material/ViewList';
 import SwapHorizIcon from '@mui/icons-material/SwapHoriz';
 import FileUploadIcon from '@mui/icons-material/FileUpload';
+import VpnKeyIcon from '@mui/icons-material/VpnKey';
 import Header from '../../common/Header';
 import useContactLink from '../../hooks/useContactLink';
 import SettingsItem from './SettingsItem';
@@ -83,6 +84,13 @@ const SettingsOwnerDashboardPage = () => {
             icon={<TranslateIcon />}
             label="app.setting.locale"
             value={availableLocales.find(l => l.locale === locale)?.name}
+          />
+          <SettingsItem
+            onClick={() => navigate('/settings/recovery-key')}
+            icon={<VpnKeyIcon />}
+            label="app.setting.recovery_key"
+            value={translate('app.setting.recovery_key_description')}
+            actionIcon={<ArrowForwardIosIcon />}
           />
           <SettingsItem
             onClick={() => navigate('/settings/move')}

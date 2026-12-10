@@ -116,6 +116,9 @@ module.exports = {
       export: 'Exporter les données',
       delete: 'Effacer le compte',
       developer_mode: 'Mode développeur',
+      recovery_key: 'Clé de récupération',
+      recovery_key_description:
+        'Vivement recommandé : vous permet de déménager votre identité ATProto chez n’importe quel fournisseur, même sans celui-ci',
       move_account_here: 'Déménager un compte ici',
       move_account_here_description: 'Récupérer vos abonné·es depuis un autre compte du Fédivers',
       mastodon_import: 'Importer depuis Mastodon',
@@ -317,6 +320,48 @@ module.exports = {
       contact_link_copied: 'Lien de contact copié avec succès',
       already_connected: "Tu es déjà connecté avec la personne qui t'a invité.",
       profile_metadata_verification_summary: '%{verified} lien(s) vérifié(s) sur %{total}',
+    },
+    recovery_key: {
+      title: 'Clé de récupération',
+      intro:
+        'Votre identité ATProto (votre DID) liste les clés autorisées à la modifier. Aujourd’hui, seul ce fournisseur en détient une. Une clé de récupération est votre propre clé, créée ici dans votre navigateur et placée au-dessus de celle du fournisseur : avec elle, vous pouvez déménager votre identité chez n’importe quel autre fournisseur sans notre aide, et annuler sous 72 heures toute modification faite par ce fournisseur. Seule sa partie publique est envoyée à ce fournisseur.',
+      loss_warning:
+        'Conservez le kit de récupération en lieu sûr et privé. Si vous le perdez pendant que ce fournisseur fonctionne, vous pourrez mettre une nouvelle clé en place après vous être reconnecté·e. Si vous le perdez ET que ce fournisseur a disparu, plus personne ne peut modifier votre identité : elle reste bloquée là où elle est.',
+      onboarding:
+        'Facultatif, mais vivement recommandé : créez votre clé de récupération maintenant. Vous pourrez aussi le faire plus tard dans les Paramètres.',
+      load_failed: 'Impossible de charger votre identité : %{error}',
+      no_identity: 'Ce compte n’a pas encore d’identité did:plc chez ce fournisseur.',
+      identity: 'Votre identité',
+      current: 'Votre clé de récupération',
+      none: 'Aucune pour l’instant',
+      drift:
+        'Votre identité dans l’annuaire PLC diffère de ce qu’attend ce fournisseur (%{codes}). Si vous n’êtes pas à l’origine de ce changement, vérifiez-le maintenant.',
+      pending: 'Une modification de votre identité est en cours d’envoi à l’annuaire PLC.',
+      provider_has_no_authority:
+        'Ce fournisseur ne détient plus de clé pour votre identité et ne peut donc plus la modifier. Utilisez votre clé de récupération et les outils standard.',
+      create: 'Créer une clé de récupération',
+      replace: 'Remplacer ma clé de récupération',
+      later: 'Plus tard',
+      continue: 'Continuer',
+      kit_title: 'Votre kit de récupération',
+      kit_once:
+        'C’est la seule fois où la clé privée est affichée. Elle n’est pas envoyée à ce fournisseur et ne pourra plus être affichée. Téléchargez-la ou imprimez-la maintenant.',
+      download: 'Télécharger le kit',
+      print: 'Imprimer le kit',
+      print_blocked: 'Votre navigateur a bloqué la fenêtre d’impression. Téléchargez plutôt le kit.',
+      saved_checkbox: 'J’ai enregistré mon kit de récupération en lieu sûr',
+      confirm_label: 'Pour confirmer, saisissez les caractères %{start} à %{end} de votre clé privée',
+      password: 'Votre mot de passe',
+      password_help: 'Remplacer la clé de récupération nécessite votre mot de passe.',
+      confirm_add: 'Ajouter cette clé de récupération',
+      confirm_replace: 'Remplacer ma clé de récupération',
+      added: 'Votre clé de récupération fait maintenant partie de votre identité.',
+      submitted: 'Votre clé de récupération a été envoyée à l’annuaire PLC. Elle sera ajoutée sous peu.',
+      history: 'Modifications récentes de votre identité',
+      signed_by_provider: 'Signée par ce fournisseur',
+      signed_by_recovery_key: 'Signée par votre clé de récupération',
+      signed_by_other: 'Signée par une autre clé',
+      notices: 'Notifications'
     },
     fediverse_move: {
       title: 'Déménager un compte ici',

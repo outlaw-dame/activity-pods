@@ -61,6 +61,10 @@ main() {
   : "${ENABLE_PROVIDER_CAPABILITIES_ENDPOINT:=true}"
   : "${FRONTEND_PORT:=5000}"
   : "${OPENSEARCH_URL:=http://localhost:9200}"
+  # Real did:plc submission is on by default, but this local profile has no PLC directory and mints .test
+  # handles, which the public directory refuses: it uses placeholder DIDs instead. To exercise real did:plc
+  # locally, run a local directory and set APODS_ATPROTO_PLC_DIRECTORY_URL=http://localhost:2582 and this to true.
+  : "${APODS_ATPROTO_ENABLE_PLC_SUBMISSION:=false}"
 
   # This launcher is the integrated ActivityPods + federation-sidecar workspace,
   # not standalone core ActivityPods. In this development profile the sidecar
@@ -80,7 +84,7 @@ main() {
   export MEDIA_ASSET_TOPIC ENABLE_EVENT_PUBLISH ENABLE_MEDIA_ASSET_SYNC ENABLE_PROVIDER_CAPABILITIES_ENDPOINT
   export OPENSEARCH_URL NODE_ENV SEMAPPS_ACTIVITYPUB_REMOTE_DELIVERY_MODE
   export SEMAPPS_ACTIVITYPUB_ALLOW_EXTERNAL_DELIVERY_PREVIEW SEMAPPS_ACTIVITYPUB_EXTERNAL_AUTHORITY_CUTOVER
-  export SIDECAR_DELIVERY_HANDOFF_URL SIDECAR_WEBHOOK_URL
+  export SIDECAR_DELIVERY_HANDOFF_URL SIDECAR_WEBHOOK_URL APODS_ATPROTO_ENABLE_PLC_SUBMISSION
 
   LOG_DIR="$AP_ROOT/.logs"
   PID_DIR="$AP_ROOT/.pids"

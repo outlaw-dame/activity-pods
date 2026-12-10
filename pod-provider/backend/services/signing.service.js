@@ -17,12 +17,16 @@ const {
 } = require('../lib/internal-bearer-token.mts');
 const {
   assertAuthorizedPlcGenesis,
+  assertAuthorizedPlcUpdate,
   assertCommitForBinding,
-  decodeCanonicalBase64
+  decodeCanonicalBase64,
+  PLC_UPDATE_TRANSITIONS
 } = require('../lib/atproto-signing-policy.mts');
+const { validatePlcAuditLog } = require('../lib/atproto-plc-log.mts');
+const { fetchPlcAuditLog } = require('../utils/atproto-plc-submission.mts');
 const { PasswordVerifyLimiter, verifyInternalPassword } = require('../lib/internal-password-verify.mts');
 const { callRepo, hasRepoService } = require('../lib/atproto-repo/repo-router.mts');
-const { allowMockAtprotoIdentity } = require('../utils/atproto-plc-directory-policy.mts');
+const { allowMockAtprotoIdentity, resolvePlcDirectory } = require('../utils/atproto-plc-directory-policy.mts');
 
 // The signing API accepts only ACTIVITYPODS_TOKEN, the sidecar -> ActivityPods
 // credential. SIDECAR_TOKEN authenticates the opposite direction (ActivityPods
@@ -720,6 +724,104 @@ module.exports = {
       }
     },
 
+    /**
+     * Sign a did:plc update operation with the provider's rotation key, only for an allowlisted transition from the
+     * DID's current state (lib/atproto-signing-policy.mts, assertAuthorizedPlcUpdate). The current state is read here,
+     * from the PLC directory's audit log, and checked (lib/atproto-plc-log.mts), never taken from the caller: the
+     * operation's prev must be the CID of the latest valid operation. The caller only names the transition.
+     * A provider key rotation names the new key by its key resource (newKeyRef), which must be this account's.
+     */
+    signAtprotoPlcUpdate: {
+      params: {
+        canonicalAccountId: { type: 'string', min: 1 },
+        did: { type: 'string', pattern: /^did:plc:[a-z2-7]{24}$/ },
+        operationBytesBase64: { type: 'string', min: 1 },
+        transition: { type: 'object' },
+        newKeyRef: { type: 'string', optional: true }
+      },
+
+      async handler(ctx) {
+        this._auth(ctx);
+
+        const { canonicalAccountId, did, operationBytesBase64, transition, newKeyRef } = ctx.params;
+        if (!PLC_UPDATE_TRANSITIONS.includes(transition?.kind)) {
+          throw new MoleculerError('PLC transition is not on the allowlist', 403, 'PLC_TRANSITION_NOT_AUTHORIZED');
+        }
+        const binding = await this._requireManagedBinding(ctx, canonicalAccountId, 'active');
+        if (!binding.atprotoDid || binding.atprotoDid !== did) {
+          throw new MoleculerError('Caller DID does not match bound DID', 400, 'INVALID_INPUT', {
+            supplied: did,
+            bound: binding.atprotoDid || null
+          });
+        }
+        if (!binding.atRotationKeyRef || !binding.atSigningKeyRef) {
+          throw new MoleculerError('AT keys not yet provisioned', 422, 'KEY_UNAVAILABLE', { canonicalAccountId });
+        }
+        const opBytes = decodeCanonicalBase64(operationBytesBase64, 'operationBytesBase64');
+
+        let rotationKeyPair;
+        let commitKeyPair;
+        try {
+          rotationKeyPair = await ctx.call('keys.getAtprotoKeyPair', { keyRef: binding.atRotationKeyRef });
+          commitKeyPair = await ctx.call('keys.getAtprotoKeyPair', { keyRef: binding.atSigningKeyRef });
+        } catch (e) {
+          throw new MoleculerError('AT key lookup failed', 500, 'KEY_UNAVAILABLE');
+        }
+        let provider;
+        try {
+          provider = {
+            rotationKey: `did:key:${keyPairToMultibase(rotationKeyPair)}`,
+            commitKey: `did:key:${keyPairToMultibase(commitKeyPair)}`
+          };
+        } catch (e) {
+          throw new MoleculerError('PLC public key conversion failed', 500, 'KEY_UNAVAILABLE');
+        }
+
+        // A provider key rotation: the new key is one of this account's key resources, never a caller-supplied key.
+        let checkedTransition = transition;
+        if (transition.kind === 'rotate-provider-key') {
+          if (
+            typeof newKeyRef !== 'string' ||
+            !newKeyRef.startsWith(`${canonicalAccountId.replace(/\/+$/, '')}/`) ||
+            newKeyRef === binding.atRotationKeyRef ||
+            newKeyRef === binding.atSigningKeyRef
+          ) {
+            throw new MoleculerError('A provider key rotation needs a new key of this account', 400, 'INVALID_INPUT');
+          }
+          let newKeyPair;
+          try {
+            newKeyPair = await ctx.call('keys.getAtprotoKeyPair', { keyRef: newKeyRef });
+          } catch (e) {
+            throw new MoleculerError('AT key lookup failed', 500, 'KEY_UNAVAILABLE');
+          }
+          checkedTransition = { ...transition, newKey: `did:key:${keyPairToMultibase(newKeyPair)}` };
+        }
+
+        const current = await this._readPlcState(did);
+        assertAuthorizedPlcUpdate({ bytes: opBytes, current, transition: checkedTransition, provider });
+
+        const privateKeyPem = rotationKeyPair?.privateKeyPem || rotationKeyPair?.privateKey;
+        if (!privateKeyPem) {
+          throw new MoleculerError('AT rotation private key not available', 500, 'KEY_UNAVAILABLE');
+        }
+        let signatureBase64Url;
+        try {
+          signatureBase64Url = signSecp256k1(privateKeyPem, opBytes);
+        } catch (e) {
+          throw new MoleculerError('PLC op signing failed', 500, 'SIGNING_FAILED');
+        }
+
+        return {
+          did,
+          keyId: `${did}#atproto-rotation-key`,
+          signatureBase64Url,
+          prev: current.cid,
+          algorithm: 'k256',
+          signedAt: new Date().toISOString()
+        };
+      }
+    },
+
     getAtprotoPublicKey: {
       rest: {
         method: 'GET',
@@ -811,6 +913,27 @@ module.exports = {
   },
 
   methods: {
+    /**
+     * The DID's current PLC state, read from the configured directory's audit log and checked. The directory is the
+     * one PLC submission uses (APODS_ATPROTO_PLC_DIRECTORY_URL).
+     */
+    async _readPlcState(did) {
+      let log;
+      try {
+        log = await fetchPlcAuditLog({
+          directory: resolvePlcDirectory(),
+          did,
+          timeoutMs: Number(process.env.APODS_ATPROTO_PLC_HTTP_TIMEOUT_MS) || 10000
+        });
+      } catch (e) {
+        throw new MoleculerError('The PLC directory could not be read', 503, 'PLC_DIRECTORY_UNAVAILABLE', {
+          retryable: true,
+          reason: e?.message || null
+        });
+      }
+      return validatePlcAuditLog(did, log);
+    },
+
     /**
      * Refuse a commit whose rev is not after the DID's repository head (plan v2 §2.4 step 3). A DID with no
      * repository in this deployment's atproto-repo shards (none deployed, or not created yet) has no head to compare.

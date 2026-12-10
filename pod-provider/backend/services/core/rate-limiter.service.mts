@@ -21,6 +21,7 @@
  *   fediverse_move_alias 20 / user / hour   (add or remove an account alias)
  *   fediverse_move        5 / user / hour   (move this account to another one)
  *   mastodon_import     120 / user / hour   (one CSV chunk of up to 100 rows per request)
+ *   atproto_recovery_key  5 / user / hour   (add or replace the did:plc recovery key)
  *
  * Retry: exponential backoff with full jitter, max 2 retries, max delay 200ms.
  * Circuit breaker: opens after 5 consecutive Redis failures; probes after 30s.
@@ -70,7 +71,9 @@ const BUCKETS: Record<string, { windowSec: number; max: number }> = {
   // User-triggered remote lookups (WebFinger + actor fetch) and federated Updates.
   fediverse_move_alias: { windowSec: 3_600, max: 20 }, // 20 alias changes / user / hour
   fediverse_move: { windowSec: 3_600, max: 5 }, // 5 move attempts / user / hour
-  mastodon_import: { windowSec: 3_600, max: 120 } // 120 CSV chunks / user / hour
+  mastodon_import: { windowSec: 3_600, max: 120 }, // 120 CSV chunks / user / hour
+  // Each one signs and submits a did:plc operation, public and permanent in the directory's log.
+  atproto_recovery_key: { windowSec: 3_600, max: 5 } // 5 recovery key changes / user / hour
 };
 
 // Backoff configuration for Redis pipeline retries

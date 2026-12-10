@@ -5,7 +5,9 @@ process.env.SEMAPPS_AUTH_RESERVED_USER_NAMES ||= 'admin';
 
 const fs = require('fs');
 const path = require('path');
-const service = require('../services/activitypub-delivery-reconciler.service');
+const {
+  ActivityPubDeliveryReconcilerService: service
+} = require('../services/activitypub-delivery-reconciler.service.mts');
 
 function methodContext(overrides = {}) {
   return {
@@ -94,7 +96,7 @@ test('delivery reconciliation rejects a quoted/tampered persisted cursor before 
 
 test('delivery reconciler no longer delegates provider paging to SemApps auth.account.find', () => {
   const source = fs.readFileSync(
-    path.join(__dirname, '../services/activitypub-delivery-reconciler.service.js'),
+    path.join(__dirname, '../services/activitypub-delivery-reconciler.service.mts'),
     'utf8'
   );
 

@@ -1,5 +1,6 @@
 import { ControlledContainerMixin, arrayOf } from '@semapps/ldp';
 import { MIME_TYPES } from '@semapps/mime-types';
+import { applicationRegistrationRecord } from '../utils/sai-native-records.mts';
 import { parseApprovedApps } from '../utils/collective-access-policy.mts';
 import { exactNativeAppRegistration, hasNativeAppLookupIdentity } from '../utils/sai-v23-policy.mts';
 
@@ -151,15 +152,10 @@ export const AppRegistrationsService = {
       } else {
         const appRegistrationUri = await this.actions.post(
           {
-            resource: {
-              type: 'interop:ApplicationRegistration',
-              'interop:registeredBy': podOwner,
-              'interop:registeredWith': await ctx.call('auth-agent.getResourceUri', { webId: podOwner }),
-              'interop:registeredAt': new Date().toISOString(),
-              'interop:updatedAt': new Date().toISOString(),
-              'interop:registeredAgent': appUri,
-              'interop:hasAccessGrant': accessGrants.map(r => r.id || r['@id'])
-            },
+            resource: applicationRegistrationRecord({
+              podOwner, appUri, agentUri: await ctx.call('auth-agent.getResourceUri', { webId: podOwner }),
+              grantUris: accessGrants.map(r => r.id || r['@id'])
+            }),
             contentType: MIME_TYPES.JSON
           },
           { parentCtx: ctx }

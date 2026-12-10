@@ -1,6 +1,6 @@
 'use strict';
 const { isHostedStaging } = require('../utils/paper-release-mode');
-const { normalizeHostedManifest } = require('./hosted-sai-manifest');
+const { normalizeHostedManifest, assertHostedGroupApproval } = require('./hosted-sai-manifest');
 
 // Restricted enrollment only. No normal JWT, identity creation or completion.
 const crypto = require('node:crypto');
@@ -146,7 +146,11 @@ function createProviderBrowserEnrollment({ pool, providerId, appClientId, appUri
         // a resolver-provided revision string is not an authority.
         const approval = normalizeHostedManifest(resolved, { appUri, returnUri });
         requirements(approval.requirements);
-        return approval;
+        // Do not create a hosted enrollment that the current native writer
+        // and canonical attestor cannot complete. Broader scopes need their
+        // own qualified evidence contract; disposable legacy behavior stays unchanged.
+        return assertHostedGroupApproval(approval, { appUri, acceptedAccessNeeds: [],
+          acceptedSpecialRights: approval.requirements.required });
       }
       return { requirements: requirements(resolved) };
     } catch { deny('ENROLLMENT_REQUIREMENTS_UNAVAILABLE'); }

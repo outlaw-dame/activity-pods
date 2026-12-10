@@ -547,14 +547,14 @@ function verifyHostedStorageRoleAuthorization(text,baseText,role,{
   env=process.env,trustedKeys=TRUSTED_STAGING_AUTHORIZATION_KEYS,now=()=>Date.now()
 }={}){
   try{
-    if(!['projector','attestor','native-pod-data'].includes(role))refuse();
-    const native=role==='native-pod-data';
+    if(!['projector','attestor','native-pod-data','native-sai-reader'].includes(role))refuse();
+    const reader=role==='native-sai-reader',native=role==='native-pod-data'||reader;
     const base=verifyHostedStagingAuthorization(baseText,{env,trustedKeys,now});
     const p=verifySignedPayload(text,trustedKeys);
     if(!base.postgresCaSha256||!exactKeys(p,['v','mode','role','providerBaseSha256',
       'storageOrigin','storageServiceId','storageGenerationId','caSha256','certSha256',
-      'credentialSha256','notBefore','expiresAt'])||
-      p.v!==1||p.mode!==(native?'hosted-native-pod-data':'hosted-protected-rdf')||p.role!==role||
+      'credentialSha256','notBefore','expiresAt',...(reader?['appUri']:[])])||
+      p.v!==1||p.mode!==(reader?'hosted-native-sai-reader':native?'hosted-native-pod-data':'hosted-protected-rdf')||p.role!==role||
       p.providerBaseSha256!==crypto.createHash('sha256').update(baseText,'utf8').digest('hex')||
       !privateServiceUrl(p.storageOrigin,'https:')||
       (native?new URL(p.storageOrigin).hostname!==new URL(base.fuseki).hostname:
@@ -564,6 +564,11 @@ function verifyHostedStorageRoleAuthorization(text,baseText,role,{
       p.storageServiceId===p.storageGenerationId||
       !['caSha256','certSha256','credentialSha256'].every(k=>digestHex(p[k]))||
       new Set([base.postgresCaSha256,p.caSha256,p.certSha256,p.credentialSha256]).size!==4)refuse();
+    if(reader){
+      if(typeof p.appUri!=='string'||p.appUri.length>256)refuse();
+      const app=new URL(p.appUri);
+      if(app.href!==p.appUri||app.origin!==base.origins.callback||app.username||app.password||app.search||app.hash)refuse();
+    }
     const seconds=Math.floor(now()/1000);
     if(!Number.isSafeInteger(p.notBefore)||!Number.isSafeInteger(p.expiresAt)||
        p.notBefore<base.notBefore||p.expiresAt>base.expiresAt||p.notBefore>seconds||
@@ -577,6 +582,10 @@ function verifyHostedProtectedRdfAuthorization(text,baseText,role,options){
 }
 function hostedNativePodAuthorization(text,baseText,{env=process.env,now=()=>Date.now()}={}){
   return verifyHostedStorageRoleAuthorization(text,baseText,'native-pod-data',{env,now,
+    trustedKeys:testTrustedKeys||TRUSTED_STAGING_AUTHORIZATION_KEYS});
+}
+function hostedNativeSaiReaderAuthorization(text,baseText,{env=process.env,now=()=>Date.now()}={}){
+  return verifyHostedStorageRoleAuthorization(text,baseText,'native-sai-reader',{env,now,
     trustedKeys:testTrustedKeys||TRUSTED_STAGING_AUTHORIZATION_KEYS});
 }
 function hostedProtectedRdfAuthorization(text,baseText,role,{env=process.env,now=()=>Date.now()}={}){
@@ -628,6 +637,7 @@ module.exports = {
   verifyHostedProtectedRdfAuthorization,
   hostedProtectedRdfAuthorization,
   hostedNativePodAuthorization,
+  hostedNativeSaiReaderAuthorization,
   verifyHostedArchiveAuthorization,
   hostedArchiveAuthorization,
   verifyHostedLocalObservationAuthorization,

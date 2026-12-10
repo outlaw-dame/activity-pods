@@ -21,6 +21,7 @@ const {
   decodeCanonicalBase64
 } = require('../lib/atproto-signing-policy.mts');
 const { PasswordVerifyLimiter, verifyInternalPassword } = require('../lib/internal-password-verify.mts');
+const { callRepo, hasRepoService } = require('../lib/atproto-repo/repo-router.mts');
 const { allowMockAtprotoIdentity } = require('../utils/atproto-plc-directory-policy.mts');
 
 // The signing API accepts only ACTIVITYPODS_TOKEN, the sidecar -> ActivityPods
@@ -594,6 +595,8 @@ module.exports = {
         // Only an unsigned v3 commit for this DID and revision is signed, never arbitrary bytes.
         const commitBytes = decodeCanonicalBase64(unsignedCommitBytesBase64, 'unsignedCommitBytesBase64');
         assertCommitForBinding({ bytes: commitBytes, did: binding.atprotoDid, rev });
+        // A real (DAG-CBOR) commit must move the repository forward: its rev must be after the stored head's.
+        if (commitBytes[0] !== 0x7b) await this._assertRevAfterRepoHead(binding.atprotoDid, rev);
 
         let keyPair;
         try {
@@ -808,6 +811,29 @@ module.exports = {
   },
 
   methods: {
+    /**
+     * Refuse a commit whose rev is not after the DID's repository head (plan v2 §2.4 step 3). A DID with no
+     * repository in this deployment's atproto-repo shards (none deployed, or not created yet) has no head to compare.
+     * The head is read without the caller's metadata, so the bearer token is not passed on.
+     */
+    async _assertRevAfterRepoHead(did, rev) {
+      const broker = this.broker;
+      if (!broker || !broker.registry || !hasRepoService(broker)) return;
+      let head;
+      try {
+        head = await callRepo(broker, broker, 'getHead', { did });
+      } catch (e) {
+        if (e?.type === 'RepoNotFound' || e?.type === 'InvalidDid') return;
+        throw new MoleculerError('Repository head is unavailable', 503, 'REPO_HEAD_UNAVAILABLE', { retryable: true });
+      }
+      if (typeof head?.rev !== 'string' || !(rev > head.rev)) {
+        throw new MoleculerError('Commit revision is not after the repository head', 409, 'REV_NOT_AFTER_HEAD', {
+          rev,
+          head: head?.rev ?? null
+        });
+      }
+    },
+
     _auth(ctx) {
       const auth = ctx.meta?.$headers?.authorization || ctx.meta?.$headers?.Authorization;
       if (!auth || !String(auth).startsWith('Bearer ')) {

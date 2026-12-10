@@ -1,0 +1,154 @@
+/**
+ * The schema of a Pod's repository file and of the shard index, and how a file is opened.
+ *
+ * Every file records its schema version in `meta.schema_version`. Opening a file runs the migrations it lacks, in one
+ * transaction, before anything reads it; a failed migration leaves that one Pod unavailable, not the shard. A file
+ * with a newer version than this code knows is refused (it was written by a newer release). Migrations must be
+ * additive and idempotent.
+ */
+import type BetterSqlite3 from 'better-sqlite3';
+import { repoError } from './repo-paths.mts';
+
+export type Database = BetterSqlite3.Database;
+
+/** One schema migration of a Pod file. */
+export interface RepoMigration {
+  version: number;
+  sql: string;
+}
+
+/** Schema version 1 (plan v2 §2.2). Table shapes follow the reference PDS's actor store, plus outbox and receipts. */
+export const REPO_MIGRATIONS: readonly RepoMigration[] = Object.freeze([
+  {
+    version: 1,
+    sql: `
+      CREATE TABLE IF NOT EXISTS repo_root (
+        did TEXT PRIMARY KEY,
+        cid TEXT NOT NULL,
+        data_cid TEXT NOT NULL,
+        rev TEXT NOT NULL,
+        indexed_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS repo_block (
+        cid TEXT PRIMARY KEY,
+        repo_rev TEXT NOT NULL,
+        size INTEGER NOT NULL,
+        content BLOB NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS repo_block_repo_rev_idx ON repo_block (repo_rev, cid);
+      CREATE TABLE IF NOT EXISTS record (
+        uri TEXT PRIMARY KEY,
+        cid TEXT NOT NULL,
+        collection TEXT NOT NULL,
+        rkey TEXT NOT NULL,
+        repo_rev TEXT NOT NULL,
+        indexed_at TEXT NOT NULL,
+        takedown_ref TEXT
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS record_collection_rkey_idx ON record (collection, rkey);
+      CREATE INDEX IF NOT EXISTS record_cid_idx ON record (cid);
+      CREATE INDEX IF NOT EXISTS record_repo_rev_idx ON record (repo_rev);
+      CREATE TABLE IF NOT EXISTS record_blob (
+        blob_cid TEXT NOT NULL,
+        record_uri TEXT NOT NULL REFERENCES record (uri) ON DELETE CASCADE,
+        PRIMARY KEY (blob_cid, record_uri)
+      );
+      CREATE INDEX IF NOT EXISTS record_blob_record_uri_idx ON record_blob (record_uri);
+      CREATE TABLE IF NOT EXISTS outbox (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        kind TEXT NOT NULL,
+        rev TEXT NOT NULL,
+        commit_cid TEXT,
+        frame_body BLOB NOT NULL,
+        internal TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS write_receipt (
+        idempotency_key TEXT PRIMARY KEY,
+        request_hash TEXT NOT NULL,
+        result TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS write_receipt_created_at_idx ON write_receipt (created_at);
+      CREATE TABLE IF NOT EXISTS meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+    `
+  }
+]);
+
+/** The shard index: which Pods this shard holds, and repositories deleted before their `#account` event is sent. */
+const SHARD_SCHEMA = `
+  CREATE TABLE IF NOT EXISTS repo (
+    did TEXT PRIMARY KEY,
+    vshard TEXT NOT NULL,
+    canonical_account_id TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active',
+    created_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS repo_vshard_idx ON repo (vshard, did);
+  CREATE TABLE IF NOT EXISTS deleted_repo (
+    did TEXT PRIMARY KEY,
+    canonical_account_id TEXT,
+    last_rev TEXT,
+    last_commit_cid TEXT,
+    deleted_at TEXT NOT NULL
+  );
+`;
+
+/** The pragmas of every file: WAL, fsync on every commit (a commit is signed and may already be announced). */
+export function applyPragmas(db: Database, { cacheKib, busyTimeoutMs }: { cacheKib: number; busyTimeoutMs: number }) {
+  db.pragma('journal_mode = WAL');
+  db.pragma('synchronous = FULL');
+  db.pragma('foreign_keys = ON');
+  db.pragma(`busy_timeout = ${Math.max(0, Math.floor(busyTimeoutMs))}`);
+  // Negative cache_size is in KiB: keep each open Pod small so thousands of handles fit in memory.
+  db.pragma(`cache_size = -${Math.max(64, Math.floor(cacheKib))}`);
+  if (db.pragma('journal_mode', { simple: true }) !== 'wal') {
+    throw repoError('Repository file could not be switched to WAL mode', 500, 'RepoStorageError');
+  }
+}
+
+/** Read the file's schema version (0 for a new, empty file). */
+export function schemaVersion(db: Database): number {
+  const hasMeta = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta'").get();
+  if (!hasMeta) return 0;
+  const row = db.prepare("SELECT value FROM meta WHERE key = 'schema_version'").get() as { value?: string } | undefined;
+  return row?.value ? Number(row.value) : 0;
+}
+
+/**
+ * Bring a Pod file to the newest schema in `migrations`, in one transaction, and record its DID. Refuses a file of a
+ * newer version, and a file that belongs to another DID.
+ */
+export function migrateRepoFile(db: Database, did: string, migrations: readonly RepoMigration[] = REPO_MIGRATIONS) {
+  const latest = migrations.reduce((max, m) => Math.max(max, m.version), 0);
+  db.transaction(() => {
+    const current = schemaVersion(db);
+    if (current > latest) {
+      throw repoError(
+        `Repository file has schema version ${current}, newer than this release supports (${latest})`,
+        503,
+        'RepoSchemaTooNew'
+      );
+    }
+    for (const migration of [...migrations].sort((a, b) => a.version - b.version)) {
+      if (migration.version <= current) continue;
+      db.exec(migration.sql);
+      db.prepare(
+        "INSERT INTO meta (key, value) VALUES ('schema_version', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value"
+      ).run(String(migration.version));
+    }
+    const owner = db.prepare("SELECT value FROM meta WHERE key = 'did'").get() as { value?: string } | undefined;
+    if (owner?.value && owner.value !== did) {
+      throw repoError('Repository file belongs to another DID', 500, 'RepoStorageError');
+    }
+    if (!owner?.value) db.prepare("INSERT INTO meta (key, value) VALUES ('did', ?)").run(did);
+  }).immediate();
+}
+
+/** Create the shard index tables. */
+export function migrateShardIndex(db: Database) {
+  db.exec(SHARD_SCHEMA);
+}

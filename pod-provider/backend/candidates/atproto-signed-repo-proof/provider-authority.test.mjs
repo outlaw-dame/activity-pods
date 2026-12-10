@@ -302,7 +302,13 @@ test('provider-authorized bridge: actual PG18 signed repo, identity drift and du
             '../../utils/atproto-managed-repo-proof-policy.mts':
               requireLocal('../../utils/atproto-managed-repo-proof-policy.mts'),
             '../../utils/atproto-plc-directory-policy.mts':
-              requireLocal('../../utils/atproto-plc-directory-policy.mts')
+              requireLocal('../../utils/atproto-plc-directory-policy.mts'),
+            // This proof provisions through the managed-repository path; the per-Pod repo service is not called.
+            '../../lib/atproto-repo/repo-router.mts': {
+              callRepo: async () => {
+                throw new Error('atproto-repo must not be called on the managed-repository path');
+              }
+            }
           });
         const methods = {
           ...provisioning.methods,

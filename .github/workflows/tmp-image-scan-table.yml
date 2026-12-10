@@ -1,0 +1,40 @@
+name: Temporary image scan table
+
+# Diagnostic only: lists the high and critical findings in the published pod
+# images that the hosted-staging qualification gate refuses. Removed once fixed.
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/tmp-image-scan-table.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - ghcr.io/outlaw-dame/activitypods-backend@sha256:84b919d97caee75cb07a670d88c83660a83bf00b873c698ea106f352b43e8f55
+          - ghcr.io/outlaw-dame/activitypods-frontend@sha256:7bdda55096f571f9f020fa29ed9e070074f637279b3f6a4ee79611ca37eac9cb
+    steps:
+      - uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439 # v7.4.2
+        id: scan
+        with:
+          image: ${{ matrix.image }}
+          output-format: json
+          output-file: ${{ runner.temp }}/scan.json
+          severity-cutoff: high
+          only-fixed: false
+          fail-build: false
+          cache-db: false
+      - name: Print high and critical findings
+        env:
+          REPORT: ${{ runner.temp }}/scan.json
+        run: |
+          jq -r '.matches[] | select(.vulnerability.severity=="High" or .vulnerability.severity=="Critical")
+            | [.vulnerability.severity, .vulnerability.id, .artifact.type, .artifact.name, .artifact.version,
+               ((.vulnerability.fix.versions // []) | join("|")), ((.artifact.locations // []) | map(.path) | join(";"))] | @tsv' "$REPORT" | sort -u

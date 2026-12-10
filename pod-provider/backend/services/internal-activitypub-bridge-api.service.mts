@@ -409,7 +409,10 @@ export const InternalActivityPubBridgeApiService = {
 
   settings: {
     auth: {
-      bearerToken: process.env.ACTIVITYPODS_TOKEN || process.env.INTERNAL_API_TOKEN || process.env.SIDECAR_TOKEN || ''
+      // Only the sidecar -> ActivityPods credential. SIDECAR_TOKEN authenticates
+      // the opposite direction and INTERNAL_API_TOKEN is a legacy alias: neither
+      // is accepted here.
+      bearerToken: process.env.ACTIVITYPODS_TOKEN || ''
     },
     routePath: '/api/internal/activitypub-bridge',
     maxRecipientUris: Number(process.env.AP_BRIDGE_MAX_RECIPIENT_URIS || 1000),
@@ -423,6 +426,12 @@ export const InternalActivityPubBridgeApiService = {
 
     if (!bearerToken) {
       this.logger.warn('[ActivityPubBridgeApi] No internal bearer token configured; all requests will be rejected');
+      if (process.env.SIDECAR_TOKEN || process.env.INTERNAL_API_TOKEN) {
+        this.logger.warn(
+          '[ActivityPubBridgeApi] SIDECAR_TOKEN / INTERNAL_API_TOKEN are no longer accepted by the bridge: ' +
+            'set ACTIVITYPODS_TOKEN to the value the sidecar sends'
+        );
+      }
     }
 
     await this.broker.call('api.addRoute', {

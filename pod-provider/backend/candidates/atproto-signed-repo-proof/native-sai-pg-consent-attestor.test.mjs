@@ -1,7 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {createDisposableNativeSaiPgAttestor,queryNativeSaiEvidence,
-  verifyNativeSaiEvidence,hostedSpecialRightsEvidenceScope} from './native-sai-pg-consent-attestor.mjs';
+  verifyNativeSaiEvidence,hostedSpecialRightsEvidenceScope,fixedNativeSaiReadQuery} from './native-sai-pg-consent-attestor.mjs';
 import manifest from '../hosted-sai-manifest.js';
 
 const flags=['NODE_ENV','ATPROTO_SAI_ACTIVATION_DISPOSABLE',
@@ -167,6 +167,9 @@ test('exact hosted readback consumes approved revision and refuses extra or hidd
  assert.equal(verifyNativeSaiEvidence(rows,exact).grant,grant);
  assert.notDeepEqual(verifyNativeSaiEvidence(rows,exact).digest,verifyNativeSaiEvidence(valid(),scope).digest);
  const query=queryNativeSaiEvidence(exact);
+ assert.equal(query,fixedNativeSaiReadQuery(owner,app));
+ for(const malformed of ['https://app-e2e.test/a|b','https://app-e2e.test/a^b','https://app-e2e.test/a<z','https://app-e2e.test/a?z=1','https://app-e2e.test/a#z','https://app-e2e.test/a\u0000b','https://app-e2e.test/a\nb'])
+   expectedCode(()=>fixedNativeSaiReadQuery(owner,malformed));
  assert(!query.includes('i:hasAccessNeedGroup <'+needGroup+'>'));
  assert.match(query,/orphanGrant/);
  assert.match(query,/hasAuthorizationRegistry/);

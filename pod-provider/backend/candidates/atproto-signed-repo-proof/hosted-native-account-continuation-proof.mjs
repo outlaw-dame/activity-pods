@@ -296,6 +296,21 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
     }
     await update('INSERT DATA { '+triple+' }');
     assert.equal(await ask(read),true);
+    // Minimal synthetic SAI graph persisted via the actual native writer,
+    // then independently read through the storage-enforced query permit.
+    const i='http://www.w3.org/ns/solid/interop#',o=scoped.expectedWebId;
+    const reg=o+'/data/fixture-sai-registration';
+    const fixtureGraph='<'+o+'> <'+i+'hasRegistrySet> <'+o+'/data/fixture-sai-set> . '+
+      '<'+o+'/data/fixture-sai-set> <'+i+'hasAgentRegistry> <'+o+'/data/fixture-sai-registry> . '+
+      '<'+o+'/data/fixture-sai-registry> <'+i+'hasApplicationRegistration> <'+reg+'> . '+
+      '<'+reg+'> <'+i+'registeredAgent> <'+grant.appClientId+'> .';
+    try{
+      await update('INSERT DATA { '+fixtureGraph+' }');
+      const rows=await nativePod.readSaiFixture();
+      assert.equal(rows.length,1);assert.equal(rows[0].registration.value,reg);
+    }finally{await update('DELETE DATA { '+fixtureGraph+' }');}
+    assert.deepEqual(await nativePod.readSaiFixture(),[]);
+    console.log('HOSTED_NATIVE_SAI_READ_FILTER actualOriginalJena=true separateCredential=true exactQueryDigest=true crossDatasetDenied=true mutationDenied=true wrongGenerationDenied=true persistedFixtureGraph=true singleClaimOnly=true productionReleased=false');
     await assert.rejects(TripleStoreService.actions.query.handler.call(service,ctx('ASK {}','claimtest-otheruser')));
     await assert.rejects(TripleStoreService.actions.query.handler.call(service,ctx('ASK {}',grant.username,'https://other.invalid/user')));
     await assert.rejects(ask('ASK { SERVICE <https://other.invalid/sparql> { ?s ?p ?o } }'));

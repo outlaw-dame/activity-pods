@@ -52,6 +52,8 @@ const HOSTED_PROVIDER_PRIVILEGED_ENV = Object.freeze([
   'SEMAPPS_JENA_PASSWORD',
   'SEMAPPS_TRIPLESTORE_PASSWORD',
   'SEMAPPS_TRIPLESTORE_MIRROR_PASSWORD',
+  // Storage-launcher credential must never enter the provider process.
+  'PAPER_NATIVE_SAI_READ_PASSWORD',
   // The isolated creation path is outside the ordinary provider mirror
   // hook. A mirror must not be enabled without separately qualified
   // generation/creation evidence and a reviewed dual-store contract.

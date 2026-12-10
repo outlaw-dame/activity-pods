@@ -69,6 +69,25 @@ else
   # Refuse native journal volumes in the broad admin launcher.
   [ ! -e /fuseki/native-intent ] && [ ! -L /fuseki/native-intent ] || fail
 fi
+# Optional single-claim read-only rehearsal. Never install this principal in
+# the legacy launcher or the separate protected RDF store.
+sai_reader="${PAPER_NATIVE_SAI_READ_PASSWORD:-}"
+sai_main=''
+sai_user=''
+sai_query_filter='roles[claim-pod-data]'
+if [ -n "$sai_reader${PAPER_NATIVE_SAI_READ_DATASET:-}${PAPER_NATIVE_SAI_READ_RESERVATION:-}${PAPER_NATIVE_SAI_READ_QUERY_SHA256:-}${PAPER_NATIVE_SAI_READ_EXPIRES:-}" ]; then
+  [ "$native" -eq 1 ] || fail
+  valid_hex "$sai_reader" && valid_hex "${PAPER_NATIVE_SAI_READ_QUERY_SHA256:-}" || fail
+  [ "$sai_reader" != "$data" ] && [ "$sai_reader" != "$provisioner" ] && [ "$sai_reader" != "$tls_password" ] || fail
+  printf '%s\n' "${PAPER_NATIVE_SAI_READ_DATASET:-}" | grep -Eq '^claimtest-[a-z0-9]{8,24}$' || fail
+  printf '%s\n' "${PAPER_NATIVE_SAI_READ_RESERVATION:-}" | grep -Eq '^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$' || fail
+  printf '%s\n' "${PAPER_NATIVE_SAI_READ_EXPIRES:-}" | grep -Eq '^[0-9]{10}$' || fail
+  now="$(date +%s)"
+  [ "$PAPER_NATIVE_SAI_READ_EXPIRES" -gt "$now" ] && [ "$PAPER_NATIVE_SAI_READ_EXPIRES" -le "$((now+600))" ] || fail
+  sai_main='paperSaiRead=org.activitypods.paper.storage.NativeSaiReadFilter'
+  sai_user="hosted-native-sai-reader = $sai_reader, native-sai-reader"
+  sai_query_filter=paperSaiRead
+fi
 fresh=existing
 marker=/fuseki/.paper-hosted-rehearsal-generation
 if [ "$protected" -eq 1 ]; then
@@ -209,14 +228,16 @@ else
 ssl.enabled = false
 plainMatcher=org.apache.shiro.authc.credential.SimpleCredentialsMatcher
 iniRealm.credentialsMatcher = \$plainMatcher
+$sai_main
 [users]
 hosted-provisioner = $provisioner, admins
 admin = $data, claim-pod-data
+$sai_user
 [urls]
 /\$/ping = anon
 /\$/datasets = authcBasic,roles[admins]
 /\$/datasets/* = authcBasic,roles[admins]
-/claimtest-*/query = authcBasic,roles[claim-pod-data]
+/claimtest-*/query = authcBasic,$sai_query_filter
 /claimtest-*/update = authcBasic,roles[claim-pod-data]
 EOF
 ) || fail
@@ -228,6 +249,7 @@ fi
 fi
 chmod 600 "$private/shiro.ini" || fail
 unset PAPER_FUSEKI_PROVISIONER_PASSWORD PAPER_FUSEKI_DATA_PASSWORD provisioner data
+unset PAPER_NATIVE_SAI_READ_PASSWORD sai_reader sai_user
 unset PAPER_FUSEKI_PROJECTOR_PASSWORD PAPER_FUSEKI_ATTESTOR_PASSWORD projector attestor
 unset PAPER_FUSEKI_TLS_PKCS12_B64 PAPER_FUSEKI_TLS_PASSWORD tls_bundle tls_password
 # Explicit private rehearsal launcher; no inherited admin installer and no

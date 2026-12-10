@@ -25,7 +25,8 @@ function guard(){
   }
 }
 function https(value){
-  if(typeof value!=='string'||value.length<8||value.length>2048)fail();
+  if(typeof value!=='string'||value.length<8||value.length>2048||/[<>"{}|^`\\]/u.test(value))fail();
+  for(const ch of value)if(ch.codePointAt(0)<=32)fail();
   let u;
   try{u=new URL(value);}catch{fail();}
   if(u.protocol!=='https:'||u.username||u.password||u.search||u.hash||
@@ -73,6 +74,11 @@ export function hostedSpecialRightsEvidenceScope({owner,approval,acceptedAccessN
   return scope({owner,app:snapshot.manifest.appUri,needGroup:group.uri,
     requiredRights:group.rights.map(expand),optionalRights:[],
     selectedRights:acceptedSpecialRights.map(expand),manifestRevision:snapshot.requirements.revision});
+}
+// Shared fixed query generator for the storage-side permit and attestor.
+// No caller-provided SPARQL is accepted by the scope generator.
+export function fixedNativeSaiReadQuery(owner,app){
+  return exactRegistrationQuery({owner:https(owner),app:https(app)});
 }
 function exactRegistrationQuery(s){
   // Find all links on this registration, not merely the expected matching

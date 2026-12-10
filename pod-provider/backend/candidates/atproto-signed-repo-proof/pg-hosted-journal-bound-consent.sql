@@ -80,4 +80,26 @@ REVOKE EXECUTE ON FUNCTION paper_account_reservation_proof.hosted_pending_native
   FROM paper_hosted_native_identity_writer;
 GRANT EXECUTE ON FUNCTION paper_account_reservation_proof.hosted_pending_enrollment_owner(text,text,text,uuid,uuid,bytea,text,text,text)
   TO paper_hosted_native_identity_writer;
+
+-- Generation-bound storage admission for the existing, browser-claimed
+-- registration operation. No new mutation or raw table privilege.
+CREATE FUNCTION paper_account_reservation_proof.hosted_native_registration_storage_current(
+  p_provider text,p_app text,p_app_uri text,p_reservation uuid,p_operation uuid,
+  p_token bytea,p_origin text,p_webid text,p_username text,p_service uuid,p_generation uuid
+) RETURNS boolean LANGUAGE plpgsql VOLATILE STRICT SECURITY DEFINER
+SET search_path=pg_catalog,pg_temp SET lock_timeout='2s' AS $fn$
+DECLARE owner_scope record;
+BEGIN
+  IF session_user::text<>'paper_hosted_native_identity_login' OR p_service=p_generation THEN RETURN false; END IF;
+  SELECT * INTO owner_scope FROM paper_account_reservation_proof.hosted_pending_enrollment_owner(
+    p_provider,p_app,p_app_uri,NULL,p_operation,p_token,p_origin,p_webid,p_username);
+  IF NOT FOUND OR owner_scope.reservation_id<>p_reservation THEN RETURN false; END IF;
+  PERFORM 1 FROM paper_dataset_admin_proof.claims c WHERE c.reservation_id=p_reservation
+    AND c.dataset=p_username AND c.owner_webid=p_webid AND c.state='created'
+    AND c.creation_storage_service_id=p_service AND c.creation_storage_generation_id=p_generation
+    AND c.creation_receipt_sha256 IS NOT NULL AND c.creation_qualification_sha256 IS NOT NULL FOR SHARE;
+  RETURN FOUND;
+END $fn$;
+REVOKE ALL ON FUNCTION paper_account_reservation_proof.hosted_native_registration_storage_current(text,text,text,uuid,uuid,bytea,text,text,text,uuid,uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION paper_account_reservation_proof.hosted_native_registration_storage_current(text,text,text,uuid,uuid,bytea,text,text,text,uuid,uuid) TO paper_hosted_native_identity_writer;
 COMMIT;

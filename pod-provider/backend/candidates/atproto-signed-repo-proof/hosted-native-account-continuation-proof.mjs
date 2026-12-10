@@ -610,6 +610,27 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   let inspectClaimedOwner=async()=>{throw Error('Claim inspector not configured');};
   const registration=pendingInput.webId+'/apps/fixture-registration',grantUri=pendingInput.webId+'/grants/fixture-grant';
   const csrfKey=crypto.randomBytes(32);
+  let registrationStorage;
+  const registrationGraph=()=>{
+    const owner=pendingInput.webId,set=owner+'/data/registry-set',agent=owner+'/data/agent-registry',
+      registry=owner+'/data/authorization-registry',authorization=owner+'/data/access-authorizations/native',need=approval.manifest.groups[0].uri;
+    const triples=[[owner,interop+'hasRegistrySet',set],[set,interop+'hasAgentRegistry',agent],
+      [set,interop+'hasAuthorizationRegistry',registry],[agent,interop+'hasApplicationRegistration',registration],
+      [registration,'http://www.w3.org/1999/02/22-rdf-syntax-ns#type',interop+'ApplicationRegistration'],
+      [registration,interop+'registeredBy',owner],[registration,interop+'registeredAgent',grant.appClientId],
+      [registration,interop+'hasAccessGrant',grantUri],[grantUri,'http://www.w3.org/1999/02/22-rdf-syntax-ns#type',interop+'AccessGrant'],
+      [grantUri,interop+'grantedBy',owner],[grantUri,interop+'grantee',grant.appClientId],[grantUri,interop+'hasAccessNeedGroup',need],
+      [registry,interop+'hasAccessAuthorization',authorization],[authorization,'http://www.w3.org/1999/02/22-rdf-syntax-ns#type',interop+'AccessAuthorization'],
+      [authorization,interop+'grantedBy',owner],[authorization,interop+'grantee',grant.appClientId],[authorization,interop+'hasAccessNeedGroup',need]];
+    for(const right of mandatoryRights){
+      const iri=apods+right.slice(6);triples.push([grantUri,apods+'hasSpecialRights',iri],[authorization,apods+'hasSpecialRights',iri]);
+    }
+    // All fixture terms are canonical HTTPS/constant HTTP IRIs; never interpolate an unchecked browser value.
+    return triples.map(triple=>triple.map(value=>{
+      const url=new URL(value);assert(['https:','http:'].includes(url.protocol));assert.equal(url.href,value);
+      assert(!/[<>"{}|^\\]/u.test(value));return '<'+value+'>';
+    }).join(' ')+' .').join('\n');
+  };
   const {makeNativeEnrollmentRegistration}=require('../provider-browser-enrollment-service');
   const deniedBroker={async call(){assert.fail('Hosted registration must never use ordinary broker');}};
   assert.throws(()=>makeNativeEnrollmentRegistration({broker:deniedBroker,lookupPendingOwner:identityOne.lookupPendingOwner}),
@@ -654,9 +675,34 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
         await assertNativePod();
         const c=await root.query('SELECT state,revision::int FROM paper_atproto_authority.consents WHERE owner_webid=$1',[pendingInput.webId]);
         assert.deepEqual(c.rows,[{state:'pending',revision:1}]);
-        // Native SAI service composition is still an explicit fixture. The
-        // actual hosted dispatch adapter and journal checkpoint are real.
-        return registration;
+        // The browser-owned pending registration is now coupled to the
+        // original native storage generation. This graph is deliberately
+        // fixture-authored; native SAI service lifecycle composition is
+        // still separate. No fabricated SPARQL results reach the attestor.
+        registrationStorage=await writer.openRegistrationStorage({...consentInput,reservationId:settlement.reservationId});
+        try{
+          const exactStorage={...storageScope};
+          assert.equal(await registrationStorage.currentStorage(exactStorage),true);
+          await assert.rejects(registrationStorage.currentStorage({...exactStorage,storageGenerationId:crypto.randomUUID()}));
+          await assert.rejects(registrationStorage.currentStorage({...exactStorage,reservationId:crypto.randomUUID()}));
+          const wrong=await writer.openRegistrationStorage({...consentInput,reservationId:settlement.reservationId,tokenHash:crypto.randomBytes(32)});
+          try{await assert.rejects(wrong.currentStorage(exactStorage));}finally{wrong.close();}
+          await nativePod.withDataScope(registrationStorage,async(access)=>{
+            const url=nativePod.storageOrigin+'/'+grant.username;
+            const request=(write,body)=>access.fetch(url+(write?'/update':'/query'),{body,headers:{
+              'content-type':write?'application/sparql-update':'application/sparql-query','X-SemappsUser':'system',
+              accept:'application/sparql-results+json'}});
+            const graph=registrationGraph();
+            assert.equal((await (await request(false,'ASK { <'+registration+'> ?p ?o }')).json()).boolean,false);
+            await assertCurrent();
+            await request(true,'INSERT DATA { '+graph+' }');
+            assert.equal((await (await request(false,'ASK { '+graph+' }')).json()).boolean,true);
+            await withdrawIssuer();
+            try{await assert.rejects(request(true,'DELETE DATA { '+graph+' }'));}finally{await issuerScope();}
+            await assertCurrent();
+          });
+          return registration;
+        }finally{registrationStorage.close();}
       }})});
   const firstEnrollment=makeEnrollment(identityOne),secondEnrollment=makeEnrollment(identityTwo);
   await assert.rejects(firstEnrollment.issue({}));
@@ -744,6 +790,9 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   await assert.rejects(secondEnrollment.consent(consentRequest));
   await assert.rejects(consentIssuer.reserve({providerId:origin,origin:appOrigin,tokenHash:token}));
   await assert.rejects(identityOne.lookupPendingOwner(consentInput),denied);
+  await assert.rejects(registrationStorage.currentStorage(storageScope));
+  const expiredRegistration=await identityOne.openRegistrationStorage({...consentInput,reservationId:settlement.reservationId});
+  try{await assert.rejects(expiredRegistration.currentStorage(storageScope));}finally{expiredRegistration.close();}
   await assertNativePod();
   console.log('HOSTED_BROWSER_CONSENT realPg18=true pinnedTls=true exactSession=true actualBrowserHandler=true invalidCsrfAndSelectionDenied=true withdrawnScopeDenied=true oneApproval=true oneNativeRegistrationDispatch=true actualScopedRegistrationAdapter=true actualJsonLdDocumentResolver=true fixtureDocumentTransport=true exactManifestRevision=true changedGroupDenied=true ordinaryBrokerDenied=true nativeRegistrationFixture=true recordedNotActive=true productionReleased=false');
   // Real scoped SQL admission and separate PG18/TLS pools for the
@@ -781,8 +830,8 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   const claimArgs=[...argsGenesis,signed.commitCid];
   assert.equal((await genesis.projector.query(claimSql,claimArgs)).rowCount,0);
   assert.equal((await genesis.attestor.query(readSql,argsGenesis)).rowCount,0);
-  // Actual narrow hosted SQL attestor. Native registration/readback rows
-  // are still synthetic in this particular projection integration harness.
+  // Actual narrow hosted SQL attestor, reading the persisted fixture-authored
+  // registration through the independent signed native storage reader.
   const attestorLogin='paper_atproto_consent_attestor_login',attestorPassword=crypto.randomBytes(32).toString('base64url');
   await root.query('CREATE ROLE '+attestorLogin+" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '"+attestorPassword+"'");
   await root.query('GRANT paper_atproto_consent_attestor TO '+attestorLogin+' WITH INHERIT TRUE,SET FALSE,ADMIN FALSE');
@@ -798,20 +847,7 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   process.env.PAPER_SAI_ATTESTOR_CONFIG_FILE=attestorPath;
   await fs.writeFile(attestorPath,JSON.stringify({appClientId:grant.appClientId,
     postgresDsn:'postgres://'+attestorLogin+':'+attestorPassword+'@'+importAuth.postgres.host+':5432/'+importAuth.postgres.database}),{mode:0o600});
-  const binding=value=>({type:'uri',value});
-  const nativeRows=()=>mandatoryRights.flatMap(right=>mandatoryRights.map(authorizationRight=>({
-    registrySet:binding(pendingInput.webId+'/data/registry-set'),registry:binding(pendingInput.webId+'/data/agent-registry'),
-    registration:binding(registration),registrationType:binding(interop+'ApplicationRegistration'),
-    grant:binding(grantUri),grantType:binding(interop+'AccessGrant'),
-    registeredBy:binding(pendingInput.webId),registeredAgent:binding(grant.appClientId),
-    grantedBy:binding(pendingInput.webId),grantee:binding(grant.appClientId),
-    need:binding(approval.manifest.groups[0].uri),right:binding(apods+right.slice(6)),
-    authorizationRegistry:binding(pendingInput.webId+'/data/authorization-registry'),
-    authorization:binding(pendingInput.webId+'/data/access-authorizations/native'),
-    authorizationType:binding(interop+'AccessAuthorization'),authorizationOwner:binding(pendingInput.webId),
-    authorizationApp:binding(grant.appClientId),authorizationNeed:binding(approval.manifest.groups[0].uri),
-    authorizationRight:binding(apods+authorizationRight.slice(6))
-  })));
+  await nativePod.withSaiReader(scoped,async(reader)=>{
   let badNative=false,badSecondRead=false,withdrawDuringRead=false,reads=0,lastReadAdmission;
   const nativeAttestor=await openHostedSaiAttestor({async readNativeSai(request){
     reads++;
@@ -825,7 +861,9 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
     if(lastReadAdmission)await assert.rejects(lastReadAdmission(),'Prior read scope must never revive');
     lastReadAdmission=request.assertCurrent;
     if(withdrawDuringRead)await withdrawIssuer();
-    const rows=nativeRows();return badNative||(badSecondRead&&reads%2===0)?rows.slice(1):rows;
+    const rows=await reader.readNativeSai(request);
+    assert.equal(rows.length,mandatoryRights.length**2);
+    return badNative||(badSecondRead&&reads%2===0)?rows.slice(1):rows;
   }});
   genesisConnections.push(nativeAttestor);
   const evidenceInput={ownerWebId:pendingInput.webId,dataset:grant.username,reservationId:settlement.reservationId,
@@ -882,7 +920,8 @@ export async function proveHostedNativeAccount({root,restricted,provider,app,gra
   assert.equal(attested.status,'evidence_only');assert.equal(attested.productionReady,false);
   assert.equal(attested.registrationUri,registration);assert.equal(attested.grantUri,grantUri);
   assert.equal(reads-beforeReads,2);
-  console.log('HOSTED_EXACT_SAI_ATTESTATION realPg18=true pinnedTls=true scopedRole=true legacyAttestationDenied=true exactManifestBytes=true wrongOwnerDenied=true scopeWithdrawalDenied=true preReadCanonicalAdmission=true originalStorageGenerationBound=true withdrawnDuringReadDenied=true expiredReadAdmissionDenied=true doubleReadback=true nativeReadbackFixture=true productionReleased=false');
+  console.log('HOSTED_EXACT_SAI_ATTESTATION realPg18=true pinnedTls=true scopedRole=true legacyAttestationDenied=true exactManifestBytes=true wrongOwnerDenied=true scopeWithdrawalDenied=true preReadCanonicalAdmission=true originalStorageGenerationBound=true withdrawnDuringReadDenied=true expiredReadAdmissionDenied=true doubleReadback=true actualOriginalJena=true signedIndependentReader=true nativeRegistrationFixture=true productionReleased=false');
+  });
   await withdrawAttestor();try{assert.equal((await genesis.projector.query(claimSql,claimArgs)).rowCount,0);}finally{await attestorScope();}
   await withdrawIssuer();try{assert.equal((await genesis.projector.query(claimSql,claimArgs)).rowCount,0);}finally{await issuerScope();}
   const source=(await genesis.projector.query(readSql,argsGenesis)).rows[0];

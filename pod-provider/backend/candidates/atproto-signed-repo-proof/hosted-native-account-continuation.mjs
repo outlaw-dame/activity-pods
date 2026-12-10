@@ -136,6 +136,28 @@ export function makeHostedNativeIdentityWriter({query,admit,providerOrigin,appCl
         (pre&&row.reservation_id!==reservationId))deny();
       return Object.freeze({signupReservationId:row.reservation_id,webId,username});
     }catch{deny();}
+  },async openRegistrationStorage(input={}){
+    try{
+      admit();
+      const {webId,username,reservationId,operationId,tokenHash,origin}=input;
+      if(!exact(input,['webId','username','reservationId','operationId','tokenHash','origin'])||
+        !match(username,USER)||webId!==providerOrigin+'/'+username||!match(reservationId,UUID)||
+        !match(operationId,UUID)||!Buffer.isBuffer(tokenHash)||tokenHash.length!==32||
+        typeof origin!=='string'||new URL(origin).origin!==origin||origin!==app.origin)deny();
+      const args=[provider,appScope,appClientId,reservationId,operationId,Buffer.from(tokenHash),origin,webId,username];
+      let closed=false;
+      const currentStorage=async(scope={})=>{
+        admit();
+        if(closed||!exact(scope,['reservationId','ownerWebId','storageServiceId','storageGenerationId'])||
+           scope.reservationId!==reservationId||scope.ownerWebId!==webId||!match(scope.storageServiceId,UUID)||
+           !match(scope.storageGenerationId,UUID)||scope.storageServiceId===scope.storageGenerationId)deny();
+        const result=await query('SELECT paper_account_reservation_proof.hosted_native_registration_storage_current($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) AS ok',
+          [...args,scope.storageServiceId,scope.storageGenerationId]);
+        admit();if(closed||result.rowCount!==1||result.rows[0]?.ok!==true)deny();return true;
+      };
+      return Object.freeze({reservationId,expectedWebId:webId,accountData:Object.freeze({username}),
+        currentStorage,close(){closed=true;}});
+    }catch{deny();}
   },async bindAndBeginEnrollment(input={}){
     try{
       admit();

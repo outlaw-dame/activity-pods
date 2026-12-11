@@ -19,7 +19,7 @@ function lockedVersions(){
   const yarn=[];let name;
   for(const line of fs.readFileSync(path.join(backend,'yarn.lock'),'utf8').split('\n')){
     if(line&&!line.startsWith(' ')&&!line.startsWith('#')){const p=line.split(', ')[0].replace(/^"/,'');name=p.slice(0,p.lastIndexOf('@'));}
-    const m=/^  version "(.*)"$/.exec(line);if(m&&name)yarn.push([name,m[1]]);
+    const m=/^ {2}version "(.*)"$/.exec(line);if(m&&name)yarn.push([name,m[1]]);
   }
   return {npm,yarn};
 }

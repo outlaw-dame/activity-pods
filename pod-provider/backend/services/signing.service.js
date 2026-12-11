@@ -17,7 +17,8 @@ const {
 } = require('../lib/internal-bearer-token.mts');
 const {
   assertRetirementCaller,
-  assertStagingDidRetirementReleased
+  assertStagingDidRetirementReleased,
+  hostedPdsEndpoint
 } = require('../lib/atproto-staging-did-retirement.mts');
 const {
   assertAuthorizedPlcGenesis,
@@ -834,7 +835,7 @@ module.exports = {
      * (paper-release-mode isHostedStagingProvider) and the caller is the retirement action, itself a top-level
      * operator call. The bytes must be exactly { type: 'plc_tombstone', prev } for the DID's current state, read here
      * from the PLC directory's audit log (assertAuthorizedPlcTombstone); the provider rotation key must still be a
-     * rotation key of that state.
+     * rotation key of that state, and its PDS must still be this provider's (hostedPdsEndpoint).
      */
     signAtprotoPlcTombstone: {
       visibility: 'public',
@@ -871,7 +872,13 @@ module.exports = {
         const current = await this._readPlcState(did);
         // The release can be withdrawn while the directory is read: check it again just before signing.
         assertStagingDidRetirementReleased();
-        assertAuthorizedPlcTombstone({ bytes: opBytes, current, provider: { rotationKey } });
+        // Only a DID still hosted here: one the user moved to another PDS (keeping this key) is theirs, not ours.
+        assertAuthorizedPlcTombstone({
+          bytes: opBytes,
+          current,
+          provider: { rotationKey },
+          pdsEndpoint: hostedPdsEndpoint(canonicalAccountId)
+        });
 
         const privateKeyPem = rotationKeyPair?.privateKeyPem || rotationKeyPair?.privateKey;
         if (!privateKeyPem) {

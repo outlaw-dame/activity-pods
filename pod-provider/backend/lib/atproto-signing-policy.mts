@@ -750,15 +750,19 @@ const PLC_TOMBSTONE_KEYS = ['type', 'prev'];
  * The tombstone the provider's rotation key may sign from the DID's current state: exactly
  * { type: 'plc_tombstone', prev: <CID of the latest valid operation> }. Refused when the provider rotation key is no
  * longer a rotation key of that operation (for instance after a key of the user's moved the DID): the directory
- * would refuse its signature. This is not a PLC_UPDATE_TRANSITIONS member and plcTransitionForRequest never makes
- * it; the signer admits it only for the operator's retirement of staging DIDs.
+ * would refuse its signature. Refused too when the DID's current PDS is not this provider's (pdsEndpoint): a user
+ * can move their DID to another host and keep the provider key (move-pds without a new rotation key), and a
+ * tombstone would then destroy an identity that lives elsewhere. This is not a PLC_UPDATE_TRANSITIONS member and
+ * plcTransitionForRequest never makes it; the signer admits it only for the operator's retirement of staging DIDs.
  */
 export function buildPlcTombstoneOperation({
   current,
-  provider
+  provider,
+  pdsEndpoint
 }: {
   current: PlcCurrentState;
   provider: Pick<PlcProviderKeys, 'rotationKey'>;
+  pdsEndpoint: string;
 }): PlcUnsignedTombstone {
   assertPlcSignedOperationShape(current.operation);
   if (typeof current.cid !== 'string' || !/^bafyrei[a-z2-7]{52}$/.test(current.cid)) {
@@ -766,6 +770,11 @@ export function buildPlcTombstoneOperation({
   }
   if (!current.operation.rotationKeys.includes(provider.rotationKey)) {
     notAuthorized('The provider rotation key no longer has authority over this DID', 409);
+  }
+  const hosted = normalizeOriginUrl(pdsEndpoint);
+  const pds = current.operation.services.atproto_pds;
+  if (!hosted || pds?.type !== 'AtprotoPersonalDataServer' || normalizeOriginUrl(pds.endpoint) !== hosted) {
+    notAuthorized('The DID is no longer hosted on this provider', 409);
   }
   return { type: 'plc_tombstone', prev: current.cid };
 }
@@ -777,11 +786,13 @@ export function buildPlcTombstoneOperation({
 export function assertAuthorizedPlcTombstone({
   bytes,
   current,
-  provider
+  provider,
+  pdsEndpoint
 }: {
   bytes: Buffer;
   current: PlcCurrentState;
   provider: Pick<PlcProviderKeys, 'rotationKey'>;
+  pdsEndpoint: string;
 }): PlcUnsignedTombstone {
   let decoded: CborValue;
   try {
@@ -793,7 +804,7 @@ export function assertAuthorizedPlcTombstone({
     notAuthorized('PLC operation is not an unsigned plc_tombstone');
   }
   if (decoded.prev !== current.cid) notAuthorized('PLC tombstone prev is not the latest operation of the DID', 409);
-  const expected = buildPlcTombstoneOperation({ current, provider });
+  const expected = buildPlcTombstoneOperation({ current, provider, pdsEndpoint });
   if (!encodeCanonicalCbor(expected as unknown as CborValue).equals(bytes)) {
     notAuthorized('PLC tombstone does not exactly match the authorized tombstone');
   }

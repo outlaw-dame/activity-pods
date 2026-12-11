@@ -16,10 +16,16 @@
  * signAtprotoPlcUpdate) has no tombstone.
  *
  * Without confirm it only reports what it would retire (the default). A DID whose latest operation no longer names
- * the provider rotation key (a key of the user's moved it) is skipped and reported, as is a DID already tombstoned.
+ * the provider rotation key (a key of the user's moved it), or names another PDS than this provider's (the user
+ * moved it to another host), is skipped and reported, as is a DID already tombstoned.
  */
 import moleculer from 'moleculer';
-import { buildPlcTombstoneOperation, encodeCanonicalCbor, type CborValue } from './atproto-signing-policy.mts';
+import {
+  buildPlcTombstoneOperation,
+  encodeCanonicalCbor,
+  normalizeOriginUrl,
+  type CborValue
+} from './atproto-signing-policy.mts';
 import { validatePlcAuditLog, plcOperationCid } from './atproto-plc-log.mts';
 import { fetchPlcAuditLog, type FetchLike } from '../utils/atproto-plc-submission.mts';
 import paperReleaseMode from '../utils/paper-release-mode.js';
@@ -42,6 +48,23 @@ export interface OperatorCallContext {
 /** True only on the verified hosted-staging provider (re-read on every call). Never throws. */
 export function stagingDidRetirementReleased(): boolean {
   return paperReleaseMode.isHostedStagingProvider() === true;
+}
+
+/**
+ * The PDS origin this provider gives the DIDs it hosts, as provisioning writes it into each genesis
+ * (atproto-provisioning _resolveLocalPdsUrl): APODS_ATPROTO_LOCAL_PDS_BASE_URL when set, otherwise the origin of
+ * the account's WebID. A DID whose directory document names any other PDS has moved to another host (a user can do
+ * that and keep the provider rotation key), so it is not this provider's to retire. Null when there is none.
+ */
+export function hostedPdsEndpoint(canonicalAccountId: string, env: NodeJS.ProcessEnv = process.env): string | null {
+  const override = (env.APODS_ATPROTO_LOCAL_PDS_BASE_URL || '').trim();
+  try {
+    const url = new URL(override || canonicalAccountId);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+    return `${url.protocol}//${url.host}`;
+  } catch {
+    return null;
+  }
 }
 
 /** Throws unless this is the verified hosted-staging provider. */
@@ -208,7 +231,13 @@ export async function retireStagingDids({
           report.skipped.push({ ...entry, reason: 'NOT_SIGNABLE_BY_PROVIDER_KEY' });
           continue;
         }
-        const unsigned = buildPlcTombstoneOperation({ current: state, provider: { rotationKey } });
+        const pdsEndpoint = hostedPdsEndpoint(canonicalAccountId);
+        const pds = state.operation.services.atproto_pds;
+        if (!pdsEndpoint || pds?.type !== 'AtprotoPersonalDataServer' || normalizeOriginUrl(pds.endpoint) !== pdsEndpoint) {
+          report.skipped.push({ ...entry, reason: 'NOT_HOSTED_HERE' });
+          continue;
+        }
+        const unsigned = buildPlcTombstoneOperation({ current: state, provider: { rotationKey }, pdsEndpoint });
         report.retirable.push({ ...entry, prev: unsigned.prev });
         if (!confirm) continue;
 

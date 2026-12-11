@@ -170,6 +170,8 @@ before(async () => {
   });
   directoryUrl = `http://127.0.0.1:${port}`;
   process.env.APODS_ATPROTO_PLC_DIRECTORY_URL = directoryUrl;
+  // The PDS origin provisioning gives the DIDs it hosts (each genesis below names it).
+  process.env.APODS_ATPROTO_LOCAL_PDS_BASE_URL = PDS;
   process.env.ACTIVITYPODS_TOKEN = TOKEN;
   m = {
     atprotoCrypto: require('@atproto/crypto'),
@@ -256,7 +258,8 @@ test('the tombstone is exactly the PLC specification\'s, as @did-plc/lib builds 
   t.after(() => provider.broker.stop());
   const { did, rotation } = await provider.addAccount('lib-check');
   const state = await m.log.validatePlcAuditLog(did, await audit(did));
-  const unsigned = m.policy.buildPlcTombstoneOperation({ current: state, provider: { rotationKey: rotation.didKey } });
+  const unsigned = m.policy.buildPlcTombstoneOperation({ current: state, provider: { rotationKey: rotation.didKey },
+    pdsEndpoint: PDS });
   assert.deepEqual(unsigned, { type: 'plc_tombstone', prev: state.cid });
   const ours = m.policy.encodeCanonicalCbor(unsigned);
   // The reference library's own tombstone for the same prev and key: the same unsigned DAG-CBOR bytes.
@@ -266,7 +269,8 @@ test('the tombstone is exactly the PLC specification\'s, as @did-plc/lib builds 
   assert.deepEqual(Buffer.from(dagCbor.encode(referenceUnsigned)), ours);
   assert.deepEqual(Buffer.from(dagCbor.encode(unsigned)), ours);
   // assertAuthorizedPlcTombstone accepts exactly those bytes and nothing else.
-  assert.deepEqual(m.policy.assertAuthorizedPlcTombstone({ bytes: ours, current: state, provider: { rotationKey: rotation.didKey } }),
+  assert.deepEqual(m.policy.assertAuthorizedPlcTombstone({ bytes: ours, current: state, provider: { rotationKey: rotation.didKey },
+    pdsEndpoint: PDS }),
     unsigned);
   const refusedBytes = [
     m.policy.encodeCanonicalCbor({ type: 'plc_tombstone', prev: 'bafyreie5737gdxlw5i64vzichcalba3z2v5n6icifvx5xytvske7mr3hpm' }),
@@ -276,12 +280,20 @@ test('the tombstone is exactly the PLC specification\'s, as @did-plc/lib builds 
     Buffer.from(JSON.stringify(unsigned))
   ];
   for (const bytes of refusedBytes) {
-    assert.throws(() => m.policy.assertAuthorizedPlcTombstone({ bytes, current: state, provider: { rotationKey: rotation.didKey } }),
+    assert.throws(() => m.policy.assertAuthorizedPlcTombstone({ bytes, current: state, provider: { rotationKey: rotation.didKey },
+      pdsEndpoint: PDS }),
       e => e.type === 'PLC_TRANSITION_NOT_AUTHORIZED' || e.code === 403 || e.code === 409);
   }
   // A key that is not a rotation key of the current state cannot have it signed.
-  assert.throws(() => m.policy.buildPlcTombstoneOperation({ current: state, provider: { rotationKey: makeKey().didKey } }),
-    e => e.code === 409);
+  assert.throws(() => m.policy.buildPlcTombstoneOperation({ current: state, provider: { rotationKey: makeKey().didKey },
+    pdsEndpoint: PDS }), e => e.code === 409);
+  // Nor a DID whose PDS is not this provider's (or with no PDS of this provider's to compare with).
+  for (const pdsEndpoint of ['https://pds.elsewhere.example', 'https://pds.staging.paper.example.org.evil.example', '', null]) {
+    assert.throws(() => m.policy.buildPlcTombstoneOperation({ current: state, provider: { rotationKey: rotation.didKey },
+      pdsEndpoint }), e => e.code === 409, String(pdsEndpoint));
+    assert.throws(() => m.policy.assertAuthorizedPlcTombstone({ bytes: ours, current: state,
+      provider: { rotationKey: rotation.didKey }, pdsEndpoint }), e => e.code === 409, String(pdsEndpoint));
+  }
   // The schema and signature checks of the reference implementation accept a tombstone signed as the signer signs.
   const sig = crypto.sign('sha256', ours, { key: rotation.privateKeyPem, dsaEncoding: 'ieee-p1363' });
   const signed = { ...unsigned, sig: Buffer.from(normalizeLowS(sig)).toString('base64url') };
@@ -390,6 +402,53 @@ test('a DID a key of the user\'s moved away from the provider key is skipped and
     assert.deepEqual(report.skipped, [{ did: kept.did, canonicalAccountId: kept.account, reason: 'NOT_SIGNABLE_BY_PROVIDER_KEY' }]);
     assert.deepEqual(report.retired.map(e => e.did), [other.did]);
     assert.deepEqual(await audit(kept.did), before);
+  } finally {
+    await provider.broker.stop();
+  }
+});
+
+test('a DID the user moved to another PDS, keeping the provider key, is never tombstoned', async t => {
+  useGate(t);
+  released = true;
+  const provider = await makeProvider();
+  const moved = await provider.addAccount('left-for-elsewhere');
+  const other = await provider.addAccount('stays-here');
+  try {
+    // The user's move to another host through this provider (the allowlisted move-pds without a new rotation key):
+    // the provider key stays a rotation key of the DID, which now lives on the other PDS.
+    const state = await m.log.validatePlcAuditLog(moved.did, await audit(moved.did));
+    const transition = { kind: 'move-pds', endpoint: 'https://pds.elsewhere.example', signingKey: makeKey().didKey,
+      userRequested: true, userReauthenticatedAt: new Date().toISOString() };
+    const unsigned = m.policy.buildPlcUpdateOperation({ current: state, transition,
+      provider: { rotationKey: moved.rotation.didKey, commitKey: moved.commit.didKey } });
+    const auth = { meta: { $headers: { authorization: `Bearer ${TOKEN}` } } };
+    const signed = await provider.broker.call('signing.signAtprotoPlcUpdate', {
+      canonicalAccountId: moved.account, did: moved.did, transition,
+      operationBytesBase64: m.policy.encodeCanonicalCbor(unsigned).toString('base64')
+    }, auth);
+    const response = await realFetch(`${directoryUrl}/${moved.did}`, { method: 'POST',
+      headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ...unsigned, sig: signed.signatureBase64Url }) });
+    assert.equal(response.status, 200);
+    const afterMove = await m.log.validatePlcAuditLog(moved.did, await audit(moved.did));
+    assert.ok(afterMove.operation.rotationKeys.includes(moved.rotation.didKey));
+    const before = await audit(moved.did);
+
+    const report = await provider.broker.call('atproto-staging-did-retirement.run', { confirm: true });
+    assert.deepEqual(report.skipped, [{ did: moved.did, canonicalAccountId: moved.account, reason: 'NOT_HOSTED_HERE' }]);
+    assert.deepEqual(report.retired.map(e => e.did), [other.did]);
+    assert.deepEqual(await audit(moved.did), before);
+
+    // The signer refuses it too, even called by the retirement action with the exact tombstone bytes.
+    const signing = provider.broker.getLocalService('signing');
+    const signerCtx = {
+      caller: 'atproto-staging-did-retirement', level: 2, meta: auth.meta,
+      params: { canonicalAccountId: moved.account, did: moved.did,
+        operationBytesBase64: m.policy.encodeCanonicalCbor({ type: 'plc_tombstone', prev: afterMove.cid }).toString('base64') },
+      call: (action, params, opts) => provider.broker.call(action, params, opts)
+    };
+    await assert.rejects(m.signingSchema.actions.signAtprotoPlcTombstone.handler.call(signing, signerCtx),
+      e => e.type === 'PLC_TRANSITION_NOT_AUTHORIZED' && e.code === 409);
+    assert.deepEqual(await audit(moved.did), before);
   } finally {
     await provider.broker.stop();
   }

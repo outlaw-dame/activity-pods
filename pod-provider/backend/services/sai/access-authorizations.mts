@@ -198,7 +198,8 @@ export const AccessAuthorizationsService = {
       const { appUri, podOwner } = ctx.params;
       if (!hasScopedAppIdentity(podOwner, appUri)) return [];
 
-      const containerUri = requireScopedAppContainer(await this.actions.getContainerUri({ webId: podOwner }, { parentCtx: ctx }));
+      const storageRoot = await ctx.call('solid-storage.getUrl', { webId: podOwner });
+      const containerUri = requireScopedAppContainer(await this.actions.getContainerUri({ webId: podOwner }, { parentCtx: ctx }), storageRoot, podOwner);
 
       const filteredContainer = await this.actions.list<LdResource>(
         {
@@ -212,7 +213,7 @@ export const AccessAuthorizationsService = {
         { parentCtx: ctx }
       );
 
-      return exactScopedAppRecords(filteredContainer['ldp:contains'], podOwner, appUri, 'grantedBy', containerUri);
+      return exactScopedAppRecords(filteredContainer['ldp:contains'], podOwner, appUri, 'grantedBy', storageRoot);
     },
     // Get the AccessAuthorization linked with an AccessNeedGroup
     async getByAccessNeedGroup(this: AccessAuthorizationsServiceThis, ctx: AccessAuthorizationsContext) {

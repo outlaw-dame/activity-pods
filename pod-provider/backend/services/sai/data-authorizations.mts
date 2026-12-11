@@ -105,7 +105,8 @@ export const DataAuthorizationsService = {
       const { appUri, podOwner } = ctx.params;
       if (!hasScopedAppIdentity(podOwner, appUri)) return [];
 
-      const containerUri = requireScopedAppContainer(await this.actions.getContainerUri({ webId: podOwner }, { parentCtx: ctx }));
+      const storageRoot = await ctx.call('solid-storage.getUrl', { webId: podOwner });
+      const containerUri = requireScopedAppContainer(await this.actions.getContainerUri({ webId: podOwner }, { parentCtx: ctx }), storageRoot, podOwner);
 
       const filteredContainer = await this.actions.list<LdResource>(
         {
@@ -119,7 +120,7 @@ export const DataAuthorizationsService = {
         { parentCtx: ctx }
       );
 
-      return exactScopedAppRecords(filteredContainer['ldp:contains'], podOwner, appUri, 'dataOwner', containerUri);
+      return exactScopedAppRecords(filteredContainer['ldp:contains'], podOwner, appUri, 'dataOwner', storageRoot);
     },
     // Delete DataAuthorizations which are not linked anymore to an AccessNeed (may happen on app upgrade)
     async deleteOrphans(this: DataAuthorizationsServiceThis, ctx: DataAuthorizationsContext) {

@@ -27,11 +27,21 @@ function canonicalRecordUri(value: unknown): value is string {
       !uri.password && !uri.search && !uri.hash && !/%(?:2e|2f|5c|25)/iu.test(uri.pathname);
   } catch { return false; }
 }
-export function requireScopedAppContainer(value: unknown): string {
-  if (!canonicalRecordUri(value)) throw new Error('Incomplete SAI grant scope');
+// SemApps logical LDP containers may contain flat resources in the Pod
+// storage root. Containment is established by the native list action, not
+// inferred from a lexical container path. Bind both to the same Pod root.
+export function requireScopedAppContainer(value: unknown, storageRoot: unknown, owner: unknown): string {
+  if (!canonicalRecordUri(value) || !canonicalRecordUri(storageRoot) || typeof owner !== 'string')
+    throw new Error('Incomplete SAI grant scope');
+  const principal = new URL(owner);
+  principal.hash = '';
+  if (!canonicalRecordUri(principal.href) ||
+      !storageRoot.startsWith(principal.href.replace(/\/$/u, '') + '/') ||
+      !value.startsWith(storageRoot.replace(/\/$/u, '') + '/'))
+    throw new Error('Incomplete SAI grant scope');
   return value;
 }
-function validateRows(value: unknown, scope: Record<string, unknown>, containerUri?: string): Row[] {
+function validateRows(value: unknown, scope: Record<string, unknown>, storageRoot?: string): Row[] {
   if (value === undefined) return [];
   const rows = Array.isArray(value) ? value : [value];
   const seen = new Set<string>();
@@ -40,7 +50,7 @@ function validateRows(value: unknown, scope: Record<string, unknown>, containerU
     if (!row || typeof row !== 'object' || Array.isArray(row) || !canonicalRecordUri(row.id) ||
         (row['@id'] !== undefined && row['@id'] !== row.id) || seen.has(row.id) ||
         Object.entries(scope).some(([key, expected]) => row['interop:' + key] !== expected) ||
-        (containerUri !== undefined && !row.id.startsWith(containerUri.replace(/\/$/u, '') + '/'))) {
+        (storageRoot !== undefined && !row.id.startsWith(storageRoot.replace(/\/$/u, '') + '/'))) {
       throw new Error('Ambiguous or mismatched SAI grant scope');
     }
     seen.add(row.id);
@@ -48,10 +58,10 @@ function validateRows(value: unknown, scope: Record<string, unknown>, containerU
   return rows as Row[];
 }
 export function exactScopedAppRecords(value: unknown, owner: unknown, app: unknown,
-  ownerProperty: 'grantedBy' | 'dataOwner', containerUri: unknown): Row[] {
-  if (!hasScopedAppIdentity(owner, app) || !canonicalRecordUri(containerUri))
+  ownerProperty: 'grantedBy' | 'dataOwner', storageRoot: unknown): Row[] {
+  if (!hasScopedAppIdentity(owner, app) || !canonicalRecordUri(storageRoot))
     throw new Error('Incomplete SAI grant scope');
-  return validateRows(value, { [ownerProperty]: owner, grantee: app }, containerUri);
+  return validateRows(value, { [ownerProperty]: owner, grantee: app }, storageRoot);
 }
 
 // Grants and authorizations may share need identifiers across applications.

@@ -13,10 +13,11 @@ describe.each([
   ['access grants', AccessGrantsService, 'grantedBy'],
   ['data authorizations', DataAuthorizationsService, 'dataOwner']
 ])('%s exact owner and application listing', (name, schema, ownerProperty) => {
-  const container = owner + '/data/' + name.replaceAll(' ', '-') + '/';
+  const storageRoot = owner + '/data';
+  const container = storageRoot + '/' + name.replaceAll(' ', '-') + '/';
   const row = id => ({ id: container + id, ['interop:' + ownerProperty]: owner, 'interop:grantee': app });
   const fixture = (result, containerUri = container) => {
-    const ctx = { params: { podOwner: owner, appUri: app } };
+    const ctx = { params: { podOwner: owner, appUri: app }, call: jest.fn(async () => storageRoot) };
     const actions = {
       getContainerUri: jest.fn(async () => containerUri),
       list: jest.fn(async () => ({ 'ldp:contains': result }))
@@ -24,7 +25,7 @@ describe.each([
     return { ctx, actions, run: () => schema.actions.getForApp.call({ actions }, ctx) };
   };
   test('retains all valid distinct rows, including singleton JSON-LD and empty lists', async () => {
-    for (const [input, expected] of [[undefined, []], [[], []], [row('1'), [row('1')]], [[row('1'), row('2')], [row('1'), row('2')]]]) {
+    for (const [input, expected] of [[undefined, []], [[], []], [row('1'), [row('1')]], [[row('1'), row('2')], [row('1'), row('2')]], [{ ...row('1'), id: storageRoot + '/flat-uuid' }, [{ ...row('1'), id: storageRoot + '/flat-uuid' }]]]) {
       const f = fixture(input);
       await expect(f.run()).resolves.toEqual(expected);
       expect(f.actions.getContainerUri).toHaveBeenCalledWith({ webId: owner }, { parentCtx: f.ctx });
@@ -38,10 +39,11 @@ describe.each([
       const f = fixture([row('1')]);
       Object.assign(f.ctx.params, params);
       await expect(f.run()).resolves.toEqual([]);
+      expect(f.ctx.call).not.toHaveBeenCalled();
       expect(f.actions.getContainerUri).not.toHaveBeenCalled();
       expect(f.actions.list).not.toHaveBeenCalled();
     }
-    for (const bad of [null, 'settings', container + '?query=1']) {
+    for (const bad of [null, 'settings', container + '?query=1', other + '/data/grants', storageRoot + '-other/grants']) {
       const f = fixture([row('1')], bad);
       await expect(f.run()).rejects.toThrow('Incomplete SAI grant scope');
       expect(f.actions.list).not.toHaveBeenCalled();
@@ -50,7 +52,7 @@ describe.each([
   test('one malformed, cross-owner, duplicate or foreign record rejects the entire batch', async () => {
     for (const bad of [null, {}, { ...row('2'), ['interop:' + ownerProperty]: other },
       { ...row('2'), 'interop:grantee': other }, { ...row('2'), id: other + '/grant' },
-      { ...row('2'), id: container.slice(0, -1) + '-other/grant' }, { ...row('2'), id: container + '%252fsecret' },
+      { ...row('2'), id: storageRoot + '-other/grant' }, { ...row('2'), id: container + '%252fsecret' },
       { ...row('2'), '@id': container + '3' }, row('1')]) {
       const f = fixture([row('1'), bad]);
       await expect(f.run()).rejects.toThrow('Ambiguous or mismatched SAI grant scope');

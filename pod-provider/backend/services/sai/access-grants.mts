@@ -52,7 +52,8 @@ export const AccessGrantsService = {
       const { appUri, podOwner } = ctx.params;
       if (!hasScopedAppIdentity(podOwner, appUri)) return [];
 
-      const containerUri = requireScopedAppContainer(await this.actions.getContainerUri({ webId: podOwner }, { parentCtx: ctx }));
+      const storageRoot = await ctx.call('solid-storage.getUrl', { webId: podOwner });
+      const containerUri = requireScopedAppContainer(await this.actions.getContainerUri({ webId: podOwner }, { parentCtx: ctx }), storageRoot, podOwner);
 
       const filteredContainer = await this.actions.list<Record<string, unknown>>(
         {
@@ -66,7 +67,7 @@ export const AccessGrantsService = {
         { parentCtx: ctx }
       );
 
-      return exactScopedAppRecords(filteredContainer['ldp:contains'], podOwner, appUri, 'grantedBy', containerUri);
+      return exactScopedAppRecords(filteredContainer['ldp:contains'], podOwner, appUri, 'grantedBy', storageRoot);
     },
     // Get the AccessGrant linked with an AccessNeedGroup
     async getByAccessNeedGroup(this: AccessGrantsServiceThis, ctx: AccessGrantsContext) {

@@ -1,0 +1,7 @@
+# SAI 2.3 lifecycle owner admission (compatibility hardening)
+
+The existing native register-app, upgrade-app and remove-app endpoints used a looser owner lookup than the new v2.3 registration discovery endpoint. Reuse its exact authenticated local-account check across all lifecycle operations. Reject impersonated application identities before lookup, disabled/deleted/suspended accounts and reserved datasets; derive dataset from the verified owner account only. Retain legacy HTTP owner WebID compatibility for local development while discovery remains HTTPS-only. No new registration endpoint or vocabulary is introduced. Unit tests cover denied admission; real native HTTPS OIDC/SAI fixture uses a signed registered application credential against all three lifecycle mutation routes and verifies unchanged native evidence. Owner-positive controls remain in the native provider proof. Does not implement the complete v2.3 lifecycle, delegated persistence, strict hosted DPoP or cross-provider acceptance. No production deployment.
+
+## Master integration boundary
+
+This independent master-based candidate ports general SAI lifecycle and registration discovery only. It does not modify hosted signup, account coordination, DID/PLC, PDS/repository implementation, hosted attestation or deployment gates. Existing disposable accounts are test fixtures. Fresh qualification of this exact branch is required.

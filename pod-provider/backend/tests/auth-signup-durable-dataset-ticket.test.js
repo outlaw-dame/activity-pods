@@ -29,6 +29,7 @@ function loadSignup(){
     };
     if(name==='../../config/transport')return{};
     if(name==='../utils/signup-identity-provisioning')return require('../services/utils/signup-identity-provisioning');
+    if(name==='../../utils/paper-release-mode')return require('../utils/paper-release-mode');
     if(name==='../utils/atproto-account-coordinator-client')return{
       consumeCoordinatedSignup:consumeOnce
     };

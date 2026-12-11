@@ -342,7 +342,9 @@ jobs:
       backend_image: ${{ needs.build.outputs.backend }}
       frontend_image: ${{ needs.build.outputs.frontend }}
       rollback_on_failure: false
-      require_closed_signup: ${{ github.ref == 'refs/heads/feat/paper-hosted-staging-release-mode' || inputs.ref == 'feat/paper-hosted-staging-release-mode' }}
+      # The hosted-staging integration branch runs the ordinary provider with a
+      # verified staging authorization: its /auth/signup is open.
+      expected_signup: ${{ (github.ref == 'refs/heads/feat/paper-hosted-staging-release-mode' || inputs.ref == 'feat/paper-hosted-staging-release-mode') && 'open' || '' }}
     secrets: inherit
 
   production:
@@ -358,4 +360,6 @@ jobs:
       backend_image: ${{ needs.build.outputs.backend }}
       frontend_image: ${{ needs.build.outputs.frontend }}
       rollback_on_failure: true
+      # Production is never hosted staging: new accounts stay closed.
+      expected_signup: closed
     secrets: inherit

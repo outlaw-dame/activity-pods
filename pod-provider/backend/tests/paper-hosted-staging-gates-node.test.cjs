@@ -8,6 +8,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const Module = require('node:module');
 const mode = require('../utils/paper-release-mode');
 const { makeBrowserSignupTransaction } = require('../candidates/browser-signup-transaction');
 const { createProviderEnrollmentHandoff } = require('../candidates/provider-enrollment-handoff');
@@ -21,6 +22,22 @@ const scope = require('../utils/paper-deployment-scope');
 const {
   AtprotoProvisioningService: atprotoProvisioning, atprotoProvisioningReleased
 } = require('../services/core/atproto-provisioning.mts');
+
+// The ordinary provider's /auth/signup action and NodeInfo, with a fixed
+// configuration in place of config/config.js (which reads the whole provider env).
+for (const [file, exports] of [
+  ['../config/config.js', {
+    BASE_URL: 'https://paper-provider-staging.up.railway.app/', FRONTEND_URL: 'https://paper-frontend-staging.up.railway.app/',
+    AUTH_ACCOUNTS_DATASET: 'settings', AUTH_RESERVED_USER_NAMES: [], FROM_NAME: 'Paper', FROM_EMAIL: 'noreply@example.invalid'
+  }],
+  ['../config/transport.js', {}]
+]) {
+  const filename = require.resolve(file);
+  const stub = new Module(filename);
+  Object.assign(stub, { filename, loaded: true, exports });
+  require.cache[filename] = stub;
+}
+const authService = require('../services/core/auth.js');
 
 const PROJECT = '93161ec9-89dc-49a2-82a4-45220f357245';
 const ENVIRONMENT = 'ec8fdfe3-31f3-4a77-8ef7-f9c7caa847df';
@@ -130,6 +147,40 @@ async function atprotoLock() {
 }
 const LOCKED = 'ATPROTO_PDS_REPOSITORY_NOT_READY';
 
+// The ordinary /auth/signup action: 'open' when it passes the release gate and
+// reaches its first RPC (username moderation), else the refusal type.
+async function authSignup() {
+  const calls = [];
+  const ctx = {
+    params: { username: 'alice', email: 'alice@example.invalid', password: 'DisposableOnlyPassword123' }, meta: {},
+    async call(action) { calls.push(action); throw Object.assign(new Error('stop'), { type: 'TEST_STOP' }); },
+    emit() { calls.push('emit'); }
+  };
+  try {
+    await authService.actions.signup.call({ logger: { info() {}, warn() {}, error() {} } }, ctx);
+    return 'returned';
+  } catch (error) {
+    if (error.type === 'TEST_STOP') return calls[0] === 'username-moderation.assertSafe' && calls.length === 1 ? 'open' : calls.join();
+    assert.deepEqual(calls, []);
+    return error.type;
+  }
+}
+// NodeInfo's openRegistrations, read through a real broker so the service's
+// own hook (re-checked per request) is what answers.
+async function nodeinfoOpenRegistrations() {
+  const { ServiceBroker } = require('moleculer');
+  const { default: nodeinfo } = await import('../services/nodeinfo.mts');
+  const broker = new ServiceBroker({ logger: false });
+  broker.createService({ name: 'api', actions: { addRoute() {} } });
+  broker.createService({ mixins: [nodeinfo], actions: { getUsersCount: () => ({ total: 0 }) } });
+  await broker.start();
+  try { return (await broker.call('nodeinfo.getSchema')).openRegistrations; } finally { await broker.stop(); }
+}
+// The ordinary provider's own triplestore admin login, on the signed Fuseki.
+const PROVIDER_TRIPLESTORE = {
+  SEMAPPS_SPARQL_ENDPOINT: 'http://fuseki.railway.internal:3030/', SEMAPPS_JENA_PASSWORD: 'provider-admin-password'
+};
+
 beforeEach(() => production());
 after(() => { setEnv(savedEnv); mode._resetForTests(); fs.rmSync(directory, { recursive: true, force: true }); });
 
@@ -160,6 +211,14 @@ test('a verified hosted-staging authorization opens the ATProto provisioning loc
 });
 
 test('production without hosted staging keeps every gate closed', async () => {
+  assert.equal(await authSignup(), LOCKED);
+  assert.equal(await nodeinfoOpenRegistrations(), false);
+  for (const extra of [{}, PROVIDER_TRIPLESTORE]) {
+    setEnv({ NODE_ENV: 'production', ...extra });
+    assert.equal(mode.providerSignupReleased(), false);
+    assert.equal(await authSignup(), LOCKED);
+  }
+  production();
   assert.throws(transaction, /Signup transaction unavailable/);
   assert.throws(handoff, /Enrollment handoff is unavailable/);
   assert.throws(issuer, error => error.code === 'OWNER_CONSENT_ISSUER_NOT_RELEASED');
@@ -170,6 +229,8 @@ test('production without hosted staging keeps every gate closed', async () => {
 test('a verified hosted-staging authorization opens the in-process gates', async () => {
   hosted();
   assert.equal(mode.releaseMode(), 'hosted-staging');
+  // Without any storage credential the provider check passes too.
+  assert.equal(mode.isHostedStagingProvider(), true);
   assert.equal(typeof transaction().bindVerified, 'function');
   const forbidden = async () => { throw new Error('must not dispatch at construction'); };
   assert.throws(handoff, /Hosted pending-owner lookup and atomic issuer required/);
@@ -315,14 +376,54 @@ test('test mode keeps the fixed local scope; production has none', () => {
   assert.throws(() => ownerWebId('claimtest-abcdefgh'));
 });
 
-test('privileged ordinary-provider environment cannot activate partial hosted signup', async () => {
-  for (const [key, secret] of [
-    ['SEMAPPS_JENA_PASSWORD', 'unexpected-admin-credential'],
-    ['SEMAPPS_TRIPLESTORE_PASSWORD', 'unexpected-triplestore-credential'],
-    ['ACCOUNT_ISSUER_SIGNING_PEM_B64', 'unexpected-signing-material']
+test('the ordinary provider with its own triplestore login opens only /auth/signup, NodeInfo and the ATProto lock', async () => {
+  for (const extra of [
+    PROVIDER_TRIPLESTORE,
+    { SEMAPPS_TRIPLESTORE_URL: 'http://fuseki.railway.internal:3030', SEMAPPS_TRIPLESTORE_PASSWORD: 'provider-admin-password' }
   ]) {
-    hosted({ [key]: secret });
+    hosted(extra);
+    assert.equal(mode.isHostedStagingProvider(), true);
+    assert.equal(mode.providerSignupReleased(), true);
+    assert.equal(await authSignup(), 'open');
+    assert.equal(await nodeinfoOpenRegistrations(), true);
+    const lock = await atprotoLock();
+    assert.equal(lock.released, true);
+    assert.equal(lock.verifiedRepoFixture, false);
+    assert.equal(lock.repo, 'returned');
+    assert.deepEqual(lock.calls.slice(0, 2).map(c => c.action),
+      ['identitybindings.getByCanonicalAccountId', 'atproto-repo.createRepo']);
+    // The candidate paths still read "hosted staging" as "no storage credential here".
+    assert.equal(mode.isHostedStaging(), false);
     assert.equal(mode.releaseMode(), 'closed');
+    assert.throws(transaction, /Signup transaction unavailable/);
+    assert.throws(handoff, /Enrollment handoff is unavailable/);
+    assert.throws(issuer, error => error.code === 'OWNER_CONSENT_ISSUER_NOT_RELEASED');
+    assert.equal(await sealEvidence(), 'ACCOUNT_SIGNUP_EVIDENCE_NOT_RELEASED');
+    assert.equal(await unifiedCreate(), 'UNIFIED_ACCOUNT_RELEASE_GATE_CLOSED');
+    assert.throws(() => coordinatorClient.assertDisposable(), error => error.code === 'ACCOUNT_COORDINATOR_NOT_RELEASED');
+    assert.throws(() => datasetDelegation.assertDisposableProvider(),
+      error => error.code === 'DATASET_ADMIN_DELEGATION_NOT_RELEASED');
+    assert.throws(() => scope.deploymentScope(), error => error.code === 'DEPLOYMENT_SCOPE_UNAVAILABLE');
+  }
+});
+
+test('privileged ordinary-provider environment cannot activate partial hosted signup', async () => {
+  for (const extra of [
+    // The triplestore password without the signed Fuseki as its store.
+    { SEMAPPS_JENA_PASSWORD: 'unexpected-admin-credential' },
+    { SEMAPPS_TRIPLESTORE_PASSWORD: 'unexpected-triplestore-credential' },
+    { ...PROVIDER_TRIPLESTORE, SEMAPPS_SPARQL_ENDPOINT: 'http://other.railway.internal:3030/' },
+    // Any other privileged credential, also beside the allowed triplestore login.
+    { ACCOUNT_ISSUER_SIGNING_PEM_B64: 'unexpected-signing-material' },
+    { ...PROVIDER_TRIPLESTORE, ACCOUNT_ISSUER_SIGNING_PEM_B64: 'unexpected-signing-material' },
+    { ...PROVIDER_TRIPLESTORE, SEMAPPS_TRIPLESTORE_MIRROR_PASSWORD: 'unexpected-mirror-credential' },
+    { ...PROVIDER_TRIPLESTORE, PGPASSWORD: 'unexpected-database-credential' }
+  ]) {
+    hosted(extra);
+    assert.equal(mode.releaseMode(), 'closed');
+    assert.equal(mode.isHostedStagingProvider(), false);
+    assert.equal(await authSignup(), LOCKED);
+    assert.equal(await nodeinfoOpenRegistrations(), false);
     const lock = await atprotoLock();
     assert.deepEqual([lock.released, lock.provision, lock.repo, lock.calls.length], [false, LOCKED, LOCKED, 0]);
     assert.throws(transaction, /Signup transaction unavailable/);
@@ -346,15 +447,18 @@ test('the consent issuer still requires its explicit opt-in under hosted staging
 });
 
 for (const [name, apply] of [
-  ['an expired authorization', () => hosted({}, -1)],
-  ['a test fuse beside hosted staging', () => hosted({ PAPER_ACCOUNTS_DISPOSABLE: 'confirmed' })],
-  ['a different Railway environment', () => hosted({ RAILWAY_ENVIRONMENT_ID: '00000000-0000-0000-0000-000000000000' })],
-  ['a provider URL outside the authorization', () => hosted({ SEMAPPS_HOME_URL: 'https://paper.example.org/' })],
-  ['an untrusted signing key', () => { hosted(); mode._resetForTests({ trustedKeys: [] }); }]
-]) {
-  test(`${name} keeps every gate closed`, async () => {
-    apply();
+  ['an expired authorization', extra => hosted(extra, -1)],
+  ['a test fuse beside hosted staging', extra => hosted({ ...extra, PAPER_ACCOUNTS_DISPOSABLE: 'confirmed' })],
+  ['a different Railway environment', extra => hosted({ ...extra, RAILWAY_ENVIRONMENT_ID: '00000000-0000-0000-0000-000000000000' })],
+  ['a provider URL outside the authorization', extra => hosted({ ...extra, SEMAPPS_HOME_URL: 'https://paper.example.org/' })],
+  ['an untrusted signing key', extra => { hosted(extra); mode._resetForTests({ trustedKeys: [] }); }]
+]) for (const [credential, extra] of [['', {}], [' with the provider triplestore login', PROVIDER_TRIPLESTORE]]) {
+  test(`${name}${credential} keeps every gate closed`, async () => {
+    apply(extra);
     assert.equal(mode.releaseMode(), 'closed');
+    assert.equal(mode.isHostedStagingProvider(), false);
+    assert.equal(await authSignup(), LOCKED);
+    assert.equal(await nodeinfoOpenRegistrations(), false);
     const lock = await atprotoLock();
     assert.deepEqual([lock.released, lock.provision, lock.repo, lock.calls.length], [false, LOCKED, LOCKED, 0]);
     assert.throws(transaction, /Signup transaction unavailable/);
@@ -368,3 +472,13 @@ for (const [name, apply] of [
     assert.throws(() => scope.deploymentScope(), error => error.code === 'DEPLOYMENT_SCOPE_UNAVAILABLE');
   });
 }
+
+test('hosted staging is a production mode: another NODE_ENV never verifies it', () => {
+  // Outside production /auth/signup keeps its development and test behaviour;
+  // the hosted-staging checks themselves still refuse.
+  for (const extra of [{}, PROVIDER_TRIPLESTORE]) {
+    hosted({ ...extra, NODE_ENV: 'staging' });
+    assert.equal(mode.isHostedStagingProvider(), false);
+    assert.equal(mode.isHostedStaging(), false);
+  }
+});

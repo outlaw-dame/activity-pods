@@ -191,6 +191,122 @@ test('hosted provider authorization refuses inherited administrator or issuer cr
     'hosted-staging');
 });
 
+// The ordinary provider holds its own primary triplestore admin password; the
+// provider check allows exactly that credential, bound to the signed Fuseki.
+const FUSEKI = 'http://fuseki.railway.internal:3030';
+const providerEnv = (overrides = {}) => env({
+  SEMAPPS_SPARQL_ENDPOINT: FUSEKI + '/', SEMAPPS_JENA_PASSWORD: 'provider-admin-password', ...overrides
+});
+function verifyProvider(text, options = {}) {
+  return mode.verifyHostedStagingProviderAuthorization(text, {
+    env: providerEnv(), trustedKeys: [signer.spki], now: () => NOW * 1000, ...options
+  });
+}
+
+test('the provider check accepts a verified authorization with the provider triplestore password', () => {
+  const signed = sign(payload());
+  const result = verifyProvider(signed);
+  assert.equal(result.mode, 'hosted-staging');
+  assert.equal(result.fuseki, FUSEKI);
+  assert.ok(Object.isFrozen(result));
+  // Either name of the setting, with either URL name, pointing at the signed Fuseki.
+  for (const overrides of [
+    { SEMAPPS_JENA_PASSWORD: undefined, SEMAPPS_TRIPLESTORE_PASSWORD: 'provider-admin-password' },
+    { SEMAPPS_SPARQL_ENDPOINT: undefined, SEMAPPS_TRIPLESTORE_URL: FUSEKI },
+    { SEMAPPS_TRIPLESTORE_URL: FUSEKI + '/', SEMAPPS_TRIPLESTORE_PASSWORD: 'provider-admin-password' }
+  ]) assert.equal(verifyProvider(signed, { env: providerEnv(overrides) }).mode, 'hosted-staging');
+  // Without the credential the provider check is the plain check.
+  assert.deepEqual(verifyProvider(signed, { env: env() }), verify(signed));
+  // The plain check, which other code reads as "no storage credential", still refuses.
+  for (const name of ['SEMAPPS_JENA_PASSWORD', 'SEMAPPS_TRIPLESTORE_PASSWORD']) {
+    refused(() => verify(signed, { env: providerEnv({ SEMAPPS_JENA_PASSWORD: undefined, [name]: 'x' }) }));
+  }
+});
+
+test('the provider triplestore password must go to the signed Fuseki', () => {
+  const signed = sign(payload());
+  for (const overrides of [
+    { SEMAPPS_SPARQL_ENDPOINT: undefined },
+    { SEMAPPS_SPARQL_ENDPOINT: '' },
+    { SEMAPPS_SPARQL_ENDPOINT: 'http://other.railway.internal:3030/' },
+    { SEMAPPS_SPARQL_ENDPOINT: 'http://fuseki.railway.internal:3031/' },
+    { SEMAPPS_SPARQL_ENDPOINT: 'https://fuseki.railway.internal:3030/' },
+    { SEMAPPS_SPARQL_ENDPOINT: 'http://admin:pw@fuseki.railway.internal:3030/' },
+    { SEMAPPS_SPARQL_ENDPOINT: FUSEKI + '/other/' },
+    { SEMAPPS_SPARQL_ENDPOINT: FUSEKI + '/?x=1' },
+    { SEMAPPS_SPARQL_ENDPOINT: 'not a url' },
+    { SEMAPPS_TRIPLESTORE_URL: 'http://other.railway.internal:3030/' }
+  ]) refused(() => verifyProvider(signed, { env: providerEnv(overrides) }));
+});
+
+test('the provider check keeps every other hosted-staging refusal', () => {
+  const signed = sign(payload());
+  // Other privileged variables, the mirror included, still refuse beside the allowed password.
+  for (const key of [
+    'SEMAPPS_TRIPLESTORE_MIRROR_PASSWORD', 'SEMAPPS_TRIPLESTORE_MIRROR_URL',
+    'PAPER_NATIVE_SAI_READ_PASSWORD', 'ATPROTO_REPO_PROOF_DSN', 'PGPASSWORD', 'PGUSER',
+    'DATASET_ADMIN_AGENT_DSN', 'DATASET_ADMIN_FUSEKI_PASSWORD', 'DATASET_ADMIN_SIGNER_PRIVATE_KEY',
+    'ACCOUNT_COORDINATOR_WORKER_DSN', 'ACCOUNT_COORDINATOR_ISSUER_KEY', 'ACCOUNT_ISSUER_DSN',
+    'ACCOUNT_ISSUER_SIGNING_PEM_B64'
+  ]) refused(() => verifyProvider(signed, { env: providerEnv({ [key]: 'privileged-secret' }) }));
+  for (const overrides of [
+    { NODE_ENV: 'test' }, { NODE_ENV: undefined }, { NODE_ENV: 'development' },
+    { PAPER_RELEASE_MODE: 'closed' }, { PAPER_RELEASE_MODE: undefined },
+    { PAPER_ACCOUNTS_DISPOSABLE: 'confirmed' }, { ANYTHING_DISPOSABLE: '' },
+    { PAPER_HELPER_AUTHORIZATION_FILE: '/x' }, { PAPER_HOSTED_PEER_CHANNEL_FILE: '/x' },
+    { RAILWAY_ENVIRONMENT_ID: '00000000-0000-0000-0000-000000000000' }, { RAILWAY_PROJECT_ID: undefined },
+    { SEMAPPS_HOME_URL: 'https://paper.example.org/' }, { SEMAPPS_FRONTEND_URL: undefined },
+    { APODS_ATPROTO_PLC_DIRECTORY_URL: undefined }, { APODS_ATPROTO_PLC_DIRECTORY_URL: 'https://plc.directory' },
+    { ATPROTO_PLC_DIRECTORY_URL: 'https://plc.directory' }, { NODE_TLS_REJECT_UNAUTHORIZED: '0' }
+  ]) refused(() => verifyProvider(signed, { env: providerEnv(overrides) }));
+  // Signature, trust, expiry and payload checks.
+  refused(() => verifyProvider(sign(payload(), keypair().privateKey)));
+  refused(() => verifyProvider(signed, { trustedKeys: [] }));
+  refused(() => mode.verifyHostedStagingProviderAuthorization(signed, { env: providerEnv(), now: () => NOW * 1000 }));
+  refused(() => verifyProvider(sign(payload({ expiresAt: NOW }))));
+  refused(() => verifyProvider(sign(payload({ notBefore: NOW + 3600 }))));
+  refused(() => verifyProvider(sign(payload({ notBefore: NOW, expiresAt: NOW + 7 * 86400 + 1 }))));
+  refused(() => verifyProvider(sign({ ...payload(), admin: true })));
+  refused(() => verifyProvider(sign(payload({ mode: 'production' }))));
+  refused(() => verifyProvider(sign(payload({ fuseki: 'http://fuseki.railway.internal' }))));
+});
+
+test('the provider check re-reads its file and opens provider signup only while it verifies', () => {
+  let clock = NOW * 1000;
+  const now = () => clock;
+  mode._resetForTests({ trustedKeys: [signer.spki] });
+  const file = writeAuthorization(sign(payload({ expiresAt: NOW + 120 })));
+  const e = providerEnv({ PAPER_STAGING_AUTHORIZATION_FILE: file });
+  try {
+    assert.equal(mode.hostedStagingProviderAuthorization({ env: e, now }).mode, 'hosted-staging');
+    assert.equal(mode.isHostedStagingProvider({ env: e, now }), true);
+    assert.equal(mode.providerSignupReleased({ env: e, now }), true);
+    // The provider credential never makes the plain check pass.
+    assert.equal(mode.isHostedStaging({ env: e, now }), false);
+    assert.equal(mode.releaseMode(e), 'closed');
+    fs.chmodSync(file, 0o644);
+    assert.equal(mode.isHostedStagingProvider({ env: e, now }), false);
+    fs.chmodSync(file, 0o600);
+    assert.equal(mode.isHostedStagingProvider({ env: { ...e, RAILWAY_ENVIRONMENT_ID: crypto.randomUUID() }, now }), false);
+    assert.equal(mode.isHostedStagingProvider({ env: { ...e, PAPER_ACCOUNTS_DISPOSABLE: 'confirmed' }, now }), false);
+    assert.equal(mode.isHostedStagingProvider({ env: { ...e, NODE_ENV: 'test' }, now }), false);
+    clock = (NOW + 120) * 1000;
+    refused(() => mode.hostedStagingProviderAuthorization({ env: e, now }));
+    assert.equal(mode.isHostedStagingProvider({ env: e, now }), false);
+    assert.equal(mode.providerSignupReleased({ env: e, now }), false);
+  } finally {
+    fs.rmSync(path.dirname(file), { recursive: true, force: true });
+    mode._resetForTests();
+  }
+  // Closed in every other production configuration; open outside production.
+  assert.equal(mode.providerSignupReleased({ env: { NODE_ENV: 'production' } }), false);
+  assert.equal(mode.providerSignupReleased({ env: providerEnv({ PAPER_STAGING_AUTHORIZATION_FILE: '/nonexistent' }) }), false);
+  assert.equal(mode.hostedStagingProviderAuthorization({ env: { NODE_ENV: 'production' } }), null);
+  refused(() => mode.hostedStagingProviderAuthorization({ env: { PAPER_RELEASE_MODE: 'open' } }));
+  assert.equal(mode.providerSignupReleased({ env: { NODE_ENV: 'test' } }), true);
+  assert.equal(mode.providerSignupReleased({ env: {} }), true);
+});
+
 test('the authorization is bound to one Railway project and environment', () => {
   const text = sign(payload());
   refused(() => verify(text, { env: env({ RAILWAY_ENVIRONMENT_ID: '00000000-0000-0000-0000-000000000000' }) }));

@@ -32,6 +32,13 @@ on:
       - 'pod-provider/backend/tests/paper-hosted-staging-durable-grant-node.test.cjs'
       - 'pod-provider/backend/services/provider-capabilities.service.js'
       - 'pod-provider/backend/services/core/atproto-provisioning.mts'
+      - 'pod-provider/backend/services/core/auth.js'
+      - 'pod-provider/backend/services/nodeinfo.mts'
+      - 'pod-provider/backend/services/utils/signup-identity-provisioning.js'
+      - 'pod-provider/backend/tests/auth-production-pds-release-fuse.test.js'
+      - 'scripts/deploy/smoke-pod-provider*.mjs'
+      - '.github/workflows/pod-provider-deploy.yml'
+      - '.github/workflows/pod-provider-delivery.yml'
       - 'pod-provider/backend/candidates/browser-signup-transaction.js'
       - 'pod-provider/backend/candidates/journal-bound-consent-issuer.js'
       - 'pod-provider/backend/candidates/local-browser-signup-verifier.js'
@@ -70,8 +77,10 @@ jobs:
         run: node --test pod-provider/backend/tests/paper-release-mode-node.test.cjs
       - name: Install locked backend dependencies
         run: npm ci --prefix pod-provider/backend --ignore-scripts --no-audit --no-fund
-      - name: Signup gates open only under a verified hosted-staging authorization
+      - name: Signup gates open only under a verified hosted-staging authorization (provider /auth/signup, NodeInfo and ATProto lock included)
         run: node --test pod-provider/backend/tests/paper-hosted-staging-gates-node.test.cjs
+      - name: Deploy smoke expects open signup only where asked, closed account provisioning always
+        run: node --test scripts/deploy/smoke-pod-provider.test.mjs
       - name: Durable account grants require a signed, fully bound challenge
         run: node --test pod-provider/backend/tests/paper-hosted-staging-durable-grant-node.test.cjs
       - name: Hosted dataset one-dispatch and pinned request regression

@@ -1,5 +1,6 @@
 import { createRequire } from 'node:module';
 import { NodeinfoService } from '@semapps/nodeinfo';
+import paperReleaseMode from '../utils/paper-release-mode.js';
 
 // config/config.js is still CommonJS, and package.json is read as require() reads it.
 const require = createRequire(import.meta.url);
@@ -26,11 +27,21 @@ export const ProviderNodeinfoService = {
       homepage: packageDesc.homepage
     },
     protocols: ['activitypub'],
-    // The legacy auth.signup action refuses every production request. Do
-    // not inherit SemApps' optimistic openRegistrations default.
+    // auth.signup refuses production requests except on a verified
+    // hosted-staging provider. Do not inherit SemApps' optimistic
+    // openRegistrations default; the hook below re-checks every request.
     openRegistrations: process.env.NODE_ENV !== 'production',
     metadata: {
       frontend_url: CONFIG.FRONTEND_URL
+    }
+  },
+  hooks: {
+    after: {
+      // Advertise exactly what auth.signup will do now: the staging
+      // authorization can expire or be withdrawn while the process runs.
+      getSchema(_ctx: unknown, schema: Record<string, unknown>) {
+        return { ...schema, openRegistrations: paperReleaseMode.providerSignupReleased() };
+      }
     }
   },
   actions: {

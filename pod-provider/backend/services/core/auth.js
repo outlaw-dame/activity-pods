@@ -9,6 +9,7 @@ const transport = require('../../config/transport');
 const { mustPreserveFailedSignup } = require('../../utils/account-signup-rollback-policy.mts');
 const { consumeCoordinatedSignup } = require('../utils/atproto-account-coordinator-client');
 const { provisionSignupIdentity } = require('../utils/signup-identity-provisioning');
+const { providerSignupReleased } = require('../../utils/paper-release-mode');
 
 module.exports = {
   mixins: [AuthLocalService],
@@ -47,7 +48,10 @@ module.exports = {
       // external PLC effects. Existing login/session/recovery is untouched.
       // Remove only with a reviewed, cryptographically verified production
       // PDS + durable PostgreSQL/SAI single-writer onboarding cutover.
-      if (process.env.NODE_ENV === 'production') {
+      // The one production exception is the ordinary provider on a verified
+      // hosted-staging deployment (paper-release-mode isHostedStagingProvider,
+      // re-checked on every request); the ATProto lock opens with it.
+      if (!providerSignupReleased()) {
         throw new MoleculerError(
           'New accounts require verified signed PDS repository provisioning',
           503,

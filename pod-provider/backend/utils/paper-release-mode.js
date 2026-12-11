@@ -13,6 +13,13 @@
  *                      authorization that names the exact Railway project,
  *                      environment, origins and database.
  *
+ * Two checks read the hosted-staging authorization. isHostedStaging() also
+ * requires that the process holds no storage or issuer credential; the
+ * candidate paths rely on that. isHostedStagingProvider() is the same check
+ * for the ordinary provider, which holds its own triplestore admin password
+ * (bound to the signed Fuseki); it opens /auth/signup, NodeInfo
+ * openRegistrations and the ATProto provisioning lock, nothing else.
+ *
  * Fixture paths that fabricate evidence (synthetic repo bootstrap, fixture
  * attestations) never consult this module, so they stay unreachable in
  * hosted-staging.
@@ -69,6 +76,17 @@ const HOSTED_PROVIDER_PRIVILEGED_ENV = Object.freeze([
   'ACCOUNT_ISSUER_DSN',
   'ACCOUNT_ISSUER_SIGNING_PEM_B64'
 ]);
+
+// The one exception, and only for the ordinary provider on hosted staging
+// (isHostedStagingProvider, never isHostedStaging): the provider's own primary
+// triplestore admin password. The normal backend needs it to create each
+// Pod's dataset (dataset-provisioning.ensureSecureDataset) and for SemApps
+// writes. Both names are aliases of one setting (utils/triplestore-config.mts).
+// The mirror's password and URL stay refused. When the password is present,
+// the primary triplestore URL must be the Fuseki named in the signed
+// authorization, so the credential can only go to that deployment's store.
+const PROVIDER_TRIPLESTORE_ADMIN_ENV = Object.freeze(['SEMAPPS_JENA_PASSWORD', 'SEMAPPS_TRIPLESTORE_PASSWORD']);
+const PROVIDER_TRIPLESTORE_URL_ENV = Object.freeze(['SEMAPPS_TRIPLESTORE_URL', 'SEMAPPS_SPARQL_ENDPOINT']);
 
 const MAX_LIFETIME_SECONDS = 7 * 24 * 60 * 60;
 const CLOCK_SKEW_SECONDS = 60;
@@ -436,17 +454,48 @@ function hostedHelperAuthorization(expectedRole, { env = process.env, now = () =
  * description of the hosted deployment, or throws HostedStagingRefused.
  * `trustedKeys` and `now` exist for tests; production callers use defaults.
  */
-function verifyHostedStagingAuthorization(text, {
+function verifyHostedStagingAuthorization(text, options = {}) {
+  return verifyHostedStaging(text, options, false);
+}
+
+/**
+ * The same verification for the ordinary ActivityPods provider process, with
+ * one difference: the provider's own primary triplestore admin password
+ * (PROVIDER_TRIPLESTORE_ADMIN_ENV) may be present, provided the primary
+ * triplestore URL is the signed authorization's Fuseki. Every other refusal
+ * of verifyHostedStagingAuthorization applies unchanged.
+ */
+function verifyHostedStagingProviderAuthorization(text, options = {}) {
+  return verifyHostedStaging(text, options, true);
+}
+
+function hasValue(env, name) {
+  return typeof env[name] === 'string' && env[name].length > 0;
+}
+
+function providerTriplestoreIsAuthorized(env, fuseki) {
+  const configured = PROVIDER_TRIPLESTORE_URL_ENV.filter(name => hasValue(env, name));
+  return configured.length > 0 && configured.every(name => {
+    let url;
+    try { url = new URL(env[name]); } catch { return false; }
+    return url.origin === fuseki && url.pathname === '/' && !url.username && !url.password &&
+      !url.search && !url.hash;
+  });
+}
+
+function verifyHostedStaging(text, {
   env = process.env, trustedKeys = TRUSTED_STAGING_AUTHORIZATION_KEYS, now = () => Date.now()
-} = {}) {
+} = {}, providerTriplestore) {
   try {
     if (env.NODE_ENV !== 'production' || env.PAPER_RELEASE_MODE !== 'hosted-staging') refuse();
     // Never mix the test fuses with hosted staging.
     if (Object.keys(env).some(name => name.endsWith('_DISPOSABLE') ||
         name === 'PAPER_HELPER_AUTHORIZATION_FILE' || name === 'PAPER_HELPER_CONFIG_FILE' ||
         name === 'PAPER_HELPER_TRANSPORT_FILE' || name === 'PAPER_HOSTED_PEER_CHANNEL_FILE')) refuse();
-    if (HOSTED_PROVIDER_PRIVILEGED_ENV.some(name =>
-      typeof env[name] === 'string' && env[name].length > 0)) refuse();
+    const triplestoreCredential = providerTriplestore &&
+      PROVIDER_TRIPLESTORE_ADMIN_ENV.some(name => hasValue(env, name));
+    if (HOSTED_PROVIDER_PRIVILEGED_ENV.some(name => hasValue(env, name) &&
+      !(providerTriplestore && PROVIDER_TRIPLESTORE_ADMIN_ENV.includes(name)))) refuse();
     const payload = verifySignedPayload(text, trustedKeys);
     // V1 remains a policy-only staging document. V2 additionally authorizes
     // the exact PostgreSQL CA; the legacy document cannot open a DB transport.
@@ -463,6 +512,7 @@ function verifyHostedStagingAuthorization(text, {
       if (env[name] !== undefined && env[name] !== plc && env[name] !== plc + '/') refuse();
     }
     if (env.APODS_ATPROTO_PLC_DIRECTORY_URL === undefined) refuse();
+    if (triplestoreCredential && !providerTriplestoreIsAuthorized(env, payload.fuseki)) refuse();
 
     return Object.freeze({
       mode: 'hosted-staging',
@@ -618,6 +668,40 @@ function isHostedStaging(options) {
   try { return hostedStagingAuthorization(options) !== null; } catch { return false; }
 }
 
+/**
+ * hostedStagingAuthorization for the ordinary provider process, which holds
+ * its own triplestore admin password (verifyHostedStagingProviderAuthorization).
+ * Re-read and re-verified on every call, like hostedStagingAuthorization.
+ */
+function hostedStagingProviderAuthorization({ env = process.env, now = () => Date.now() } = {}) {
+  if (env.PAPER_RELEASE_MODE === undefined) return null;
+  if (env.PAPER_RELEASE_MODE !== 'hosted-staging') refuse();
+  const text = readOwnerOnlyFile(env.PAPER_STAGING_AUTHORIZATION_FILE);
+  return verifyHostedStagingProviderAuthorization(text, {
+    env, now, trustedKeys: testTrustedKeys || TRUSTED_STAGING_AUTHORIZATION_KEYS
+  });
+}
+/**
+ * True only for the ordinary provider on a verified, unexpired hosted-staging
+ * deployment. This is what opens /auth/signup, NodeInfo openRegistrations and
+ * the ATProto provisioning lock. It never implies isHostedStaging(), which
+ * still means "no storage credential in this process" for the candidate
+ * paths. Never throws.
+ */
+function isHostedStagingProvider(options) {
+  try { return hostedStagingProviderAuthorization(options) !== null; } catch { return false; }
+}
+
+/**
+ * Whether the ordinary provider takes new accounts at /auth/signup: always
+ * outside production (development and tests), and in production only on a
+ * verified hosted-staging provider. Every other production deployment is closed.
+ */
+function providerSignupReleased({ env = process.env, now } = {}) {
+  if (env.NODE_ENV !== 'production') return true;
+  return isHostedStagingProvider({ env, ...(now ? { now } : {}) });
+}
+
 function releaseMode(env = process.env) {
   if (isHostedStaging({ env })) return 'hosted-staging';
   if (env.NODE_ENV === 'test') return 'test-disposable';
@@ -632,6 +716,7 @@ module.exports = {
   TRUSTED_STAGING_AUTHORIZATION_KEYS,
   HostedStagingRefused,
   verifyHostedStagingAuthorization,
+  verifyHostedStagingProviderAuthorization,
   verifyHostedHelperAuthorization,
   verifyHostedPeerAuthorization,
   verifyHostedProtectedRdfAuthorization,
@@ -650,6 +735,9 @@ module.exports = {
   readOwnerOnlyFile,
   hostedStagingAuthorization,
   isHostedStaging,
+  hostedStagingProviderAuthorization,
+  isHostedStagingProvider,
+  providerSignupReleased,
   releaseMode,
   stagingKeyFingerprint,
   // Test-only: optionally trusts a

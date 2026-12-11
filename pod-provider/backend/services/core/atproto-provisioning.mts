@@ -15,14 +15,16 @@ const { MoleculerError } = moleculer.Errors;
 
 /**
  * The production lock on new ATProto identities. Outside production it is open (development and tests). In production
- * it is open only on a verified hosted-staging deployment: PAPER_RELEASE_MODE=hosted-staging with an unexpired
- * staging authorization signed by the staging operator key for this exact Railway project and environment
- * (utils/paper-release-mode.js isHostedStaging, re-checked on every call). Every other production deployment stays
- * locked until the production release (firehose) phase.
+ * it is open only for the ordinary provider on a verified hosted-staging deployment: PAPER_RELEASE_MODE=hosted-staging
+ * with an unexpired staging authorization signed by the staging operator key for this exact Railway project and
+ * environment (utils/paper-release-mode.js isHostedStagingProvider, re-checked on every call). That check allows the
+ * provider's own triplestore admin password, which the normal backend needs to create each Pod's dataset; every other
+ * hosted-staging refusal applies. Every other production deployment stays locked until the production release
+ * (firehose) phase.
  */
 export function atprotoProvisioningReleased(env: NodeJS.ProcessEnv = process.env): boolean {
   if (env.NODE_ENV !== 'production') return true;
-  return paperReleaseMode.isHostedStaging({ env });
+  return paperReleaseMode.isHostedStagingProvider({ env });
 }
 
 // ATProto handle syntax (RFC-1035 hostname, ≥2 labels, TLD does not start

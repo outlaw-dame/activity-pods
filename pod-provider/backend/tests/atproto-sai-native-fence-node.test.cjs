@@ -41,6 +41,7 @@ function loadGrantService(serviceName) {
 // Node keeps a module for the whole process, so each authorization service is
 // loaded once, with the same stand-ins for every test.
 const authorizationStubs = {
+  '../utils/sai-v23-policy.mts': require('../services/utils/sai-v23-policy.mts'),
   '../utils/sai-scoped-lookup.mts': require('../services/utils/sai-scoped-lookup.mts'),
   '../utils/atproto-sai-native-fence.mts': native,
   '../utils/collective-special-rights.mts': { isGroupRight: () => false },

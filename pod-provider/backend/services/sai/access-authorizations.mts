@@ -1,4 +1,4 @@
-import { findScopedRecord } from '../utils/sai-scoped-lookup.mts';
+import { findScopedRecord, exactScopedAppRecords, hasScopedAppIdentity, requireScopedAppContainer } from '../utils/sai-scoped-lookup.mts';
 import type { ScopedLookupService } from '../utils/sai-scoped-lookup.mts';
 import { ControlledContainerMixin, arrayOf } from '@semapps/ldp';
 import { MIME_TYPES } from '@semapps/mime-types';
@@ -196,8 +196,10 @@ export const AccessAuthorizationsService = {
     // Get all the AccessAuthorizations granted to an application
     async getForApp(this: AccessAuthorizationsServiceThis, ctx: AccessAuthorizationsContext) {
       const { appUri, podOwner } = ctx.params;
+      if (!hasScopedAppIdentity(podOwner, appUri)) return [];
 
-      const containerUri = await this.actions.getContainerUri({ webId: podOwner }, { parentCtx: ctx });
+      const storageRoot = await ctx.call('solid-storage.getUrl', { webId: podOwner }, { timeout: 5000 });
+      const containerUri = requireScopedAppContainer(await this.actions.getContainerUri({ webId: podOwner }, { parentCtx: ctx }), storageRoot, podOwner);
 
       const filteredContainer = await this.actions.list<LdResource>(
         {
@@ -211,7 +213,7 @@ export const AccessAuthorizationsService = {
         { parentCtx: ctx }
       );
 
-      return arrayOf(filteredContainer['ldp:contains']);
+      return exactScopedAppRecords(filteredContainer['ldp:contains'], podOwner, appUri, 'grantedBy', storageRoot);
     },
     // Get the AccessAuthorization linked with an AccessNeedGroup
     async getByAccessNeedGroup(this: AccessAuthorizationsServiceThis, ctx: AccessAuthorizationsContext) {

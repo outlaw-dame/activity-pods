@@ -105,11 +105,21 @@ const HOSTED_PROVIDER_PRIVILEGED_ENV = Object.freeze([
 // triplestore admin password. The normal backend needs it to create each
 // Pod's dataset (dataset-provisioning.ensureSecureDataset) and for SemApps
 // writes. Both names are aliases of one setting (utils/triplestore-config.mts).
-// The mirror's password and URL stay refused. When the password is present,
+// The mirror's password and URL are the next exception, below. When the password is present,
 // the primary triplestore URL must be the Fuseki named in the signed
 // authorization, so the credential can only go to that deployment's store.
 const PROVIDER_TRIPLESTORE_ADMIN_ENV = Object.freeze(['SEMAPPS_JENA_PASSWORD', 'SEMAPPS_TRIPLESTORE_PASSWORD']);
 const PROVIDER_TRIPLESTORE_URL_ENV = Object.freeze(['SEMAPPS_TRIPLESTORE_URL', 'SEMAPPS_SPARQL_ENDPOINT']);
+
+// The second exception, also only for the ordinary provider on hosted staging: the
+// Oxigraph mirror (mixins/triplestore-mirror.js) that copies every Pod while Pods
+// move off Fuseki. The ordinary provider creates Pods through ensureSecureDataset,
+// which the mirror hooks (a new Pod is mirrored from its first write); the isolated
+// native creation path, which it does not hook, stays refused because isHostedStaging
+// never takes this exception. Both variables are allowed together and only when the
+// mirror is another private Railway service (http, *.railway.internal, a port, path
+// "/", nothing else) and not the signed Fuseki, beside an authorized triplestore login.
+const PROVIDER_MIRROR_ENV = Object.freeze(['SEMAPPS_TRIPLESTORE_MIRROR_URL', 'SEMAPPS_TRIPLESTORE_MIRROR_PASSWORD']);
 
 const MAX_LIFETIME_SECONDS = 7 * 24 * 60 * 60;
 const CLOCK_SKEW_SECONDS = 60;
@@ -540,6 +550,14 @@ function providerTriplestoreIsAuthorized(env, fuseki) {
   });
 }
 
+function providerMirrorIsAllowed(env, fuseki) {
+  if (!PROVIDER_MIRROR_ENV.every(name => hasValue(env, name))) return false;
+  let url;
+  try { url = new URL(env.SEMAPPS_TRIPLESTORE_MIRROR_URL); } catch { return false; }
+  return url.pathname === '/' && !url.username && !url.password && !url.search && !url.hash &&
+    privateServiceUrl(url.origin) && url.origin !== fuseki;
+}
+
 function verifyHostedStaging(text, {
   env = process.env, trustedKeys = TRUSTED_STAGING_AUTHORIZATION_KEYS, now = () => Date.now()
 } = {}, providerTriplestore) {
@@ -551,8 +569,10 @@ function verifyHostedStaging(text, {
         name === 'PAPER_HELPER_TRANSPORT_FILE' || name === 'PAPER_HOSTED_PEER_CHANNEL_FILE')) refuse();
     const triplestoreCredential = providerTriplestore &&
       PROVIDER_TRIPLESTORE_ADMIN_ENV.some(name => hasValue(env, name));
+    const mirrorConfigured = providerTriplestore && PROVIDER_MIRROR_ENV.some(name => hasValue(env, name));
     if (HOSTED_PROVIDER_PRIVILEGED_ENV.some(name => hasValue(env, name) &&
-      !(providerTriplestore && PROVIDER_TRIPLESTORE_ADMIN_ENV.includes(name)))) refuse();
+      !(providerTriplestore && (PROVIDER_TRIPLESTORE_ADMIN_ENV.includes(name) || PROVIDER_MIRROR_ENV.includes(name)))))
+      refuse();
     const payload = verifySignedPayload(text, trustedKeys);
     // V1 remains a policy-only staging document. V2 additionally authorizes
     // the exact PostgreSQL CA; the legacy document cannot open a DB transport.
@@ -574,6 +594,7 @@ function verifyHostedStaging(text, {
       if (env.APODS_ATPROTO_HANDLE_DOMAIN !== payload.origins.handleDomain) refuse();
     } else if (env.APODS_ATPROTO_PLC_DIRECTORY_URL === undefined) refuse();
     if (triplestoreCredential && !providerTriplestoreIsAuthorized(env, payload.fuseki)) refuse();
+    if (mirrorConfigured && !(triplestoreCredential && providerMirrorIsAllowed(env, payload.fuseki))) refuse();
 
     return Object.freeze({
       mode: 'hosted-staging',

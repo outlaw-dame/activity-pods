@@ -310,9 +310,45 @@ test('the provider triplestore password must go to the signed Fuseki', () => {
   ]) refused(() => verifyProvider(signed, { env: providerEnv(overrides) }));
 });
 
+// The ordinary provider may keep the Oxigraph mirror, which copies every Pod it creates.
+const MIRROR = { SEMAPPS_TRIPLESTORE_MIRROR_URL: 'http://oxigraph.railway.internal:3030/',
+  SEMAPPS_TRIPLESTORE_MIRROR_PASSWORD: 'mirror-admin-password' };
+test('the provider check allows the mirror only as another private Railway store beside its own login', () => {
+  const signed = sign(providerPayload());
+  assert.equal(verifyProvider(signed, { env: providerEnv(MIRROR) }).mode, 'hosted-staging');
+  assert.equal(verifyProvider(signed, { env: providerEnv({ ...MIRROR,
+    SEMAPPS_TRIPLESTORE_MIRROR_URL: 'http://oxigraph.railway.internal:3030' }) }).mode, 'hosted-staging');
+  assert.equal(verifyProvider(signed, { env: providerEnv({ ...MIRROR, SEMAPPS_TRIPLESTORE_MIRROR_USER: 'admin' }) }).mode,
+    'hosted-staging');
+  for (const overrides of [
+    // One of the pair alone.
+    { SEMAPPS_TRIPLESTORE_MIRROR_URL: undefined }, { SEMAPPS_TRIPLESTORE_MIRROR_PASSWORD: undefined },
+    { SEMAPPS_TRIPLESTORE_MIRROR_PASSWORD: '' },
+    // Anything but a plain private Railway service URL, or the signed Fuseki itself.
+    { SEMAPPS_TRIPLESTORE_MIRROR_URL: 'https://oxigraph.railway.internal:3030/' },
+    { SEMAPPS_TRIPLESTORE_MIRROR_URL: 'http://oxigraph.railway.internal/' },
+    { SEMAPPS_TRIPLESTORE_MIRROR_URL: 'http://oxigraph.example.org:3030/' },
+    { SEMAPPS_TRIPLESTORE_MIRROR_URL: 'http://oxigraph-staging.up.railway.app:3030/' },
+    { SEMAPPS_TRIPLESTORE_MIRROR_URL: 'http://admin:pw@oxigraph.railway.internal:3030/' },
+    { SEMAPPS_TRIPLESTORE_MIRROR_URL: 'http://oxigraph.railway.internal:3030/ds/' },
+    { SEMAPPS_TRIPLESTORE_MIRROR_URL: 'http://oxigraph.railway.internal:3030/?x=1' },
+    { SEMAPPS_TRIPLESTORE_MIRROR_URL: 'http://oxigraph.railway.internal:3030/#x' },
+    { SEMAPPS_TRIPLESTORE_MIRROR_URL: FUSEKI + '/' },
+    { SEMAPPS_TRIPLESTORE_MIRROR_URL: 'not a url' },
+    // Without the provider's own authorized triplestore login.
+    NO_PROVIDER_CREDENTIAL,
+    { SEMAPPS_SPARQL_ENDPOINT: 'http://other.railway.internal:3030/' }
+  ]) refused(() => verifyProvider(signed, { env: providerEnv({ ...MIRROR, ...overrides }) }));
+  // Other privileged variables still refuse beside the mirror.
+  refused(() => verifyProvider(signed, { env: providerEnv({ ...MIRROR, PGPASSWORD: 'x' }) }));
+  // The candidate (native) check never takes the exception.
+  refused(() => verify(sign(payload()), { env: env(MIRROR) }));
+  refused(() => verify(signed, { env: providerEnv(MIRROR) }));
+});
+
 test('the provider check keeps every other hosted-staging refusal', () => {
   const signed = sign(providerPayload());
-  // Other privileged variables, the mirror included, still refuse beside the allowed password.
+  // Other privileged variables still refuse beside the allowed password; a lone mirror variable too.
   for (const key of [
     'SEMAPPS_TRIPLESTORE_MIRROR_PASSWORD', 'SEMAPPS_TRIPLESTORE_MIRROR_URL',
     'PAPER_NATIVE_SAI_READ_PASSWORD', 'ATPROTO_REPO_PROOF_DSN', 'PGPASSWORD', 'PGUSER',

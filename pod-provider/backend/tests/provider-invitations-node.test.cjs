@@ -159,7 +159,7 @@ function hostedProvider() {
  * The real /auth/signup action with every RPC recorded. `table` maps codes to invitations (the dashboard store),
  * `gate` (optional) holds the signup at username moderation until it resolves.
  */
-function signupHarness({ redis, table }) {
+function signupHarness({ redis, table, accountLeft = async () => false }) {
   const calls = [];
   const logs = [];
   const service = {
@@ -188,6 +188,9 @@ function signupHarness({ redis, table }) {
             return true;
           case 'auth.account.create':
             return { '@id': 'urn:account:alice', ...callParams };
+          // After a failed signup: whether its account is still stored (a failed rollback leaves it).
+          case 'auth.account.usernameExists':
+            return accountLeft(callParams.username);
           default:
             throw new Error('unexpected call ' + action);
         }
@@ -358,6 +361,21 @@ test('hosted staging: a signup that fails before the account exists does not use
   provisionOutcome = async () => ({ webId: 'https://paper-provider-staging.up.railway.app/alice', newUser: true });
   assert.equal((await signup({ invitationCode: CODE })).error, undefined);
   assert.ok(refusedWith('SIGNUP_INVITATION_INVALID')((await signup({ invitationCode: CODE })).error));
+});
+
+test('hosted staging: a failed signup whose account could not be removed uses the invitation', async () => {
+  hostedProvider();
+  for (const accountLeft of [async () => true, async () => { throw new Error('store unavailable'); }]) {
+    const redis = new ScriptRedis();
+    const { signup, calls } = signupHarness({ redis, table: { [CODE]: invitation() }, accountLeft });
+    // Identity provisioning fails and removing the account fails too: the account record stays.
+    provisionOutcome = async () => { throw new Error('account removal failed'); };
+    assert.equal((await signup({ invitationCode: CODE })).error.message, 'account removal failed');
+    assert.deepEqual(calls.filter(([action]) => action === 'auth.account.usernameExists'),
+      [['auth.account.usernameExists', { username: 'alice' }]]);
+    provisionOutcome = async () => ({ webId: 'https://paper-provider-staging.up.railway.app/bob', newUser: true });
+    assert.ok(refusedWith('SIGNUP_INVITATION_INVALID')((await signup({ invitationCode: CODE, username: 'bob' })).error));
+  }
 });
 
 test('hosted staging: a failed signup whose account is kept for reconciliation uses the invitation', async () => {

@@ -18,11 +18,34 @@ const {
 } = require('../../utils/provider-invitations.mts');
 
 /**
- * Counts or frees an invitation-only signup's reserved use. A failure here is
- * logged without the code and leaves the use reserved, which still counts
- * against the invitation's limit: never a second use of the same invitation.
+ * Whether a failed signup left its account behind: true when it was kept for
+ * reconciliation, false when no account was created or the one created is
+ * gone, null when that is unknown. A failed rollback (auth.account.remove
+ * throwing) surfaces as an ordinary error with the account still stored, so
+ * the account's own username is looked up before its invitation is freed.
+ */
+async function failedSignupLeftAccount(ctx, error, progress) {
+  if (signupKeptAccount(error)) return true;
+  if (progress.accountUsername === undefined) return false;
+  try {
+    const exists = await ctx.call('auth.account.usernameExists', { username: progress.accountUsername });
+    return typeof exists === 'boolean' ? exists : null;
+  } catch (_error) {
+    return null;
+  }
+}
+
+/**
+ * Counts or frees an invitation-only signup's reserved use. A failure here,
+ * or an unknown outcome (accountExists null), is logged without the code and
+ * leaves the use reserved, which still counts against the invitation's
+ * limit: never a second use of the same invitation.
  */
 async function settleInvitation(service, ctx, redeemer, reservation, accountExists) {
+  if (accountExists === null) {
+    service.logger.warn('[Auth] Invitation use not settled: the failed signup may have left its account; it stays reserved');
+    return;
+  }
   try {
     if (accountExists) {
       if (await redeemer.commit(reservation)) {
@@ -43,7 +66,7 @@ async function settleInvitation(service, ctx, redeemer, reservation, accountExis
  * hosted staging, holding a reserved invitation use. Runs with the auth
  * service as this.
  */
-async function admittedSignup(ctx) {
+async function admittedSignup(ctx, progress = {}) {
   // A signed dataset ticket is an operation-scoped bearer capability.
   // Never include it in rest: rest becomes account profile data,
   // WebID attributes and the auth.registered event payload.
@@ -141,6 +164,8 @@ async function admittedSignup(ctx) {
     ...(delegatedDatasetProof
       ? { signupReservationId: accountCoordinatorAdmission.reservationId } : {})
   });
+  // From here a failed signup may leave this account behind (its rollback can fail).
+  progress.accountUsername = accountData?.username ?? username;
 
   return provisionSignupIdentity.call(this, ctx, {
     accountData, username, rest, coordinated: delegatedDatasetProof, mustPreserveFailedSignup
@@ -210,11 +235,12 @@ module.exports = {
         lookup: code => ctx.call('user-settings-api.resolveInvitationForSignup', { code })
       });
       const reservation = await redeemer.reserve(invitationCode);
+      const progress = {};
       let result;
       try {
-        result = await admittedSignup.call(this, ctx);
+        result = await admittedSignup.call(this, ctx, progress);
       } catch (error) {
-        await settleInvitation(this, ctx, redeemer, reservation, signupKeptAccount(error));
+        await settleInvitation(this, ctx, redeemer, reservation, await failedSignupLeftAccount(ctx, error, progress));
         throw error;
       }
       await settleInvitation(this, ctx, redeemer, reservation, true);

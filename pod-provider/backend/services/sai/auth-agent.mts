@@ -1,16 +1,59 @@
-const path = require('path');
-const urlJoin = require('url-join');
-const dataModel = require('@rdfjs/data-model').default || require('@rdfjs/data-model');
-const namedNode = value => dataModel.namedNode(value);
-const triple = (subject, predicate, object) =>
-  dataModel.triple ? dataModel.triple(subject, predicate, object) : dataModel.quad(subject, predicate, object);
-const { MoleculerError } = require('moleculer').Errors;
-const { SingleResourceContainerMixin } = require('@semapps/ldp');
-const { ACTIVITY_TYPES } = require('@semapps/activitypub');
-const CONFIG = require('../../config/config');
-const { readNativeAppRegistration, resolveNativeRegistrationOwner } = require('../utils/sai-v23-policy.mts');
+import { createRequire } from 'node:module';
+import path from 'path';
+import urlJoin from 'url-join';
+import { Errors } from 'moleculer';
+import { SingleResourceContainerMixin } from '@semapps/ldp';
+import { ACTIVITY_TYPES } from '@semapps/activitypub';
+import { readNativeAppRegistration, resolveNativeRegistrationOwner } from '../utils/sai-v23-policy.mts';
 
-async function lifecycleOwner(ctx) {
+/** The parts of the @rdfjs/data-model factory the hook uses. */
+interface RdfDataModel {
+  namedNode: (value: string) => unknown;
+  triple?: (subject: unknown, predicate: unknown, object: unknown) => unknown;
+  quad: (subject: unknown, predicate: unknown, object: unknown) => unknown;
+}
+/** An application registration or an application, as JSON-LD. */
+type LdResource = Record<string, unknown> & { id?: string; inbox?: unknown };
+/** The parameters of the actions and of the SingleResourceContainerMixin action the hook wraps. */
+interface AuthAgentParams {
+  appUri?: string;
+  acceptedAccessNeeds?: unknown;
+  acceptedSpecialRights?: unknown;
+  acceptAllRequirements?: boolean;
+  agent?: string;
+  webId?: string;
+}
+/** The parts of a Moleculer Context the actions and the hook use. */
+interface AuthAgentContext {
+  params: AuthAgentParams;
+  meta: {
+    webId?: unknown;
+    impersonatedUser?: unknown;
+    dataset?: unknown;
+    $responseHeaders?: Record<string, string>;
+  };
+  // The policy helpers pass call options too.
+  call: <T = LdResource>(action: string, params: Record<string, unknown>, opts?: Record<string, unknown>) => Promise<T>;
+}
+/** The parts of the service the started handler and the actions use. */
+interface AuthAgentServiceThis {
+  broker: {
+    call: <T = unknown>(action: string, params?: Record<string, unknown>) => Promise<T>;
+    cacher?: unknown;
+  };
+}
+
+const { MoleculerError } = Errors;
+// @rdfjs/data-model and the configuration are read with require(), as before: under Jest, an .mts file's default
+// import of an ES module package gets the whole module instead of its default export.
+const require = createRequire(import.meta.url);
+const dataModel = (require('@rdfjs/data-model').default || require('@rdfjs/data-model')) as RdfDataModel;
+const namedNode = (value: string) => dataModel.namedNode(value);
+const triple = (subject: unknown, predicate: unknown, object: unknown) =>
+  dataModel.triple ? dataModel.triple(subject, predicate, object) : dataModel.quad(subject, predicate, object);
+const CONFIG = require('../../config/config') as { FRONTEND_URL: string };
+
+async function lifecycleOwner(ctx: AuthAgentContext) {
   ctx.meta.$responseHeaders = { ...ctx.meta.$responseHeaders,
     'Cache-Control': 'no-store', Vary: 'Authorization, DPoP' };
   try {
@@ -20,7 +63,7 @@ async function lifecycleOwner(ctx) {
   }
 }
 
-module.exports = {
+export const AuthAgentService = {
   name: 'auth-agent',
   mixins: [SingleResourceContainerMixin],
   settings: {
@@ -36,8 +79,8 @@ module.exports = {
     }
   },
   dependencies: ['api', 'ldp'],
-  async started() {
-    const basePath = await this.broker.call('ldp.getBasePath');
+  async started(this: AuthAgentServiceThis) {
+    const basePath = await this.broker.call<string>('ldp.getBasePath');
     await this.broker.call('api.addRoute', {
       route: {
         name: 'auth-agent',
@@ -59,13 +102,13 @@ module.exports = {
   },
   actions: {
     // Action from the ControlledContainerMixin, called when we do GET or HEAD requests on resources
-    async getHeaderLinks(ctx) {
+    async getHeaderLinks(ctx: AuthAgentContext) {
       // Only return header if the fetch is made by a registered app
       if (ctx.meta.impersonatedUser) {
         const appUri = ctx.meta.webId;
         const podOwner = ctx.meta.impersonatedUser;
 
-        const appRegistration = await ctx.call('app-registrations.getForApp', { appUri, podOwner });
+        const appRegistration = await ctx.call<LdResource | null>('app-registrations.getForApp', { appUri, podOwner });
 
         if (appRegistration) {
           return [
@@ -83,7 +126,7 @@ module.exports = {
     // to choose a different owner, inspect another Pod, or grant access.
     getAppRegistration: {
       params: { $$strict: true, agent: { type: 'string', max: 2048 } },
-      async handler(ctx) {
+      async handler(ctx: AuthAgentContext) {
         ctx.meta.$responseHeaders = {
           ...ctx.meta.$responseHeaders,
           'Cache-Control': 'no-store',
@@ -96,8 +139,9 @@ module.exports = {
         }
       }
     },
-    async registerApp(ctx) {
-      let { appUri, acceptedAccessNeeds, acceptedSpecialRights, acceptAllRequirements = false } = ctx.params;
+    async registerApp(this: AuthAgentServiceThis, ctx: AuthAgentContext) {
+      const { appUri, acceptAllRequirements = false } = ctx.params;
+      let { acceptedAccessNeeds, acceptedSpecialRights } = ctx.params;
 
       const webId = await lifecycleOwner(ctx);
 
@@ -150,8 +194,9 @@ module.exports = {
 
       return appRegistrationUri;
     },
-    async upgradeApp(ctx) {
-      let { appUri, acceptedAccessNeeds, acceptedSpecialRights, acceptAllRequirements = false } = ctx.params;
+    async upgradeApp(this: AuthAgentServiceThis, ctx: AuthAgentContext) {
+      const { appUri, acceptAllRequirements = false } = ctx.params;
+      let { acceptedAccessNeeds, acceptedSpecialRights } = ctx.params;
 
       const webId = await lifecycleOwner(ctx);
 
@@ -194,7 +239,7 @@ module.exports = {
 
       return appRegistrationUri;
     },
-    async removeApp(ctx) {
+    async removeApp(this: AuthAgentServiceThis, ctx: AuthAgentContext) {
       const { appUri } = ctx.params;
 
       const webId = await lifecycleOwner(ctx);
@@ -230,7 +275,7 @@ module.exports = {
   },
   hooks: {
     after: {
-      async post(ctx, res) {
+      async post(ctx: AuthAgentContext & { params: { webId: string } }, res: string) {
         await ctx.call('ldp.resource.patch', {
           resourceUri: ctx.params.webId,
           triplesToAdd: [
@@ -247,3 +292,6 @@ module.exports = {
     }
   }
 };
+
+// Moleculer's service loader reads the default export.
+export default AuthAgentService;

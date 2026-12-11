@@ -17,6 +17,7 @@ function fixture(overrides = {}) {
       if (Object.hasOwn(overrides, name)) return overrides[name];
       switch (name) {
         case 'solid-storage.getUrl': return root;
+        case 'ldp.remote.isRemote': return false;
         case 'auth.account.findByWebId': return { webId: owner, username: 'alice' };
         case 'triplestore.query': return [row];
         case 'data-registry.get': return { id: root + '/registry-id', type: 'interop:DataRegistry',
@@ -48,6 +49,14 @@ test('unsafe SPARQL identifiers fail before storage dispatch', async () => {
     await expect(f.read()).rejects.toThrow('Native data registration scope refused');
     expect(f.calls).toEqual([]);
   }
+});
+test('remote owners and reserved datasets cannot select a local dataset with a matching path', async () => {
+  const f = fixture({ 'ldp.remote.isRemote': true });
+  await expect(f.read()).rejects.toThrow('Native data registration scope refused');
+  expect(f.calls.map(c => c.name)).toEqual(['ldp.remote.isRemote']);
+  const reserved = fixture(); reserved.ctx.params.podOwner = 'https://provider.example/settings';
+  await expect(reserved.read()).rejects.toThrow();
+  expect(reserved.calls).toEqual([]);
 });
 test('duplicate, mismatched, non-IRI and cross-Pod bindings cannot select a registration', async () => {
   for (const value of [[row, row], [{ ...row, owner: binding(other) }], [{ ...row, tree: binding(tree + '2') }],

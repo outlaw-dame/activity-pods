@@ -183,9 +183,10 @@ export const DataRegistrationsService = {
      */
     async getByShapeTree(this: DataRegistrationsServiceThis, ctx: DataRegistrationsContext) {
       const shapeTreeUri = checkedIri(ctx.params.shapeTreeUri, true), podOwner = checkedIri(ctx.params.podOwner, true);
-      const root = await storageRoot(ctx, podOwner);
       const dataset = getDatasetFromUri(podOwner);
       if (typeof dataset !== 'string' || !/^[a-z0-9][a-z0-9._-]{0,127}$/u.test(dataset) || ['settings', 'system'].includes(dataset)) refuse();
+      if (await ctx.call('ldp.remote.isRemote', { resourceUri: podOwner, dataset }) !== false) refuse();
+      const root = await storageRoot(ctx, podOwner);
       const results = await ctx.call<SparqlRow[]>('triplestore.query', {
         query: `
           PREFIX interop: <http://www.w3.org/ns/solid/interop#>
@@ -217,6 +218,7 @@ export const DataRegistrationsService = {
       params: { $$strict: true, shapeTreeUri: { type: 'string', max: 2048 }, resourceUri: { type: 'string', max: 2048 } },
       async handler(this: DataRegistrationsServiceThis, ctx: DataRegistrationsContext) {
         const owner = await resolveNativeRegistrationOwner(ctx);
+        if (ctx.meta.dataset !== getDatasetFromUri(owner)) refuse();
         const shapeTreeUri = checkedIri(ctx.params.shapeTreeUri, true);
         const root = await storageRoot(ctx, owner), resourceUri = within(root, ctx.params.resourceUri);
         const registration = within(root, await this.actions.getByShapeTree({ shapeTreeUri, podOwner: owner }, { parentCtx: ctx }));

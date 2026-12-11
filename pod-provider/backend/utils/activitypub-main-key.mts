@@ -68,7 +68,7 @@ export const mainKeyIdFor = (actorUri: unknown): string | null => {
  * `publicKey` holds exactly one embedded key with a PEM, owned by the actor
  * itself (as SemApps dereferences it); anything else is returned unchanged.
  */
-export const presentMainKey = <T>(actor: T): T => {
+export function presentMainKey<T>(actor: T): T {
   if (!actor || typeof actor !== 'object' || Array.isArray(actor)) return actor;
   const record = actor as unknown as JsonRecord;
   const types = asArray(record.type ?? record['@type']);
@@ -89,4 +89,4 @@ export const presentMainKey = <T>(actor: T): T => {
 
   const { '@id': _ignoredId, ...rest } = keyRecord;
   return { ...record, publicKey: { ...rest, id: mainKeyId, owner: actorUri } } as unknown as T;
-};
+}

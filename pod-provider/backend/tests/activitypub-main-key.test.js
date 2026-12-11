@@ -54,31 +54,28 @@ describe('Mastodon-style actor key presentation', () => {
     expect(presentMainKey(input)).toBe(input);
   });
 
-  test('middleware rewrites only what an HTTP route returns', async () => {
+  test('middleware rewrites only the HTTP read of a resource', async () => {
     const middleware = ActorMainKeyMiddleware();
-    const wrapped = middleware.localAction(async () => actor(), { name: 'ldp.api.get' });
-    const httpCtx = { meta: { originalHeaders: { accept: 'application/activity+json' } }, parentCtx: {} };
+    const next = jest.fn(async () => actor());
+    expect(middleware.localAction(next, { name: 'webid.get' })).toBe(next);
+    expect(middleware.localAction(next, { name: 'activitypub.actor.get' })).toBe(next);
 
-    expect((await wrapped(httpCtx)).publicKey.id).toBe(`${ACTOR}#main-key`);
-    // nested below another action (webid.get inside ldp.api.get, keys.*, the signer)
-    expect((await wrapped({ ...httpCtx, parentCtx: { action: { name: 'ldp.api.get' } } })).publicKey.id).toBe(
-      `${ACTOR}/keys/main`
-    );
-    // internal broker calls with no HTTP request behind them
-    expect((await wrapped({ meta: {}, parentCtx: {} })).publicKey.id).toBe(`${ACTOR}/keys/main`);
-    expect((await wrapped({})).publicKey.id).toBe(`${ACTOR}/keys/main`);
+    const httpGet = middleware.localAction(next, { name: 'ldp.api.get' });
+    expect((await httpGet({})).publicKey.id).toBe(`${ACTOR}#main-key`);
   });
 
-  test('middleware also rewrites a JSON string result and leaves other strings and files alone', async () => {
+  test('middleware rewrites the JSON string an activity+json read returns, and leaves other strings and files alone', async () => {
     const middleware = ActorMainKeyMiddleware();
-    const httpCtx = { meta: { originalHeaders: {} }, parentCtx: {} };
     const asString = middleware.localAction(async () => JSON.stringify(actor()), { name: 'ldp.api.get' });
-    expect(JSON.parse(await asString(httpCtx)).publicKey.id).toBe(`${ACTOR}#main-key`);
+    expect(JSON.parse(await asString({})).publicKey.id).toBe(`${ACTOR}#main-key`);
 
     const turtle = '<https://pods.example/alice> a <https://www.w3.org/ns/activitystreams#Person> .';
-    expect(await middleware.localAction(async () => turtle, { name: 'ldp.api.get' })(httpCtx)).toBe(turtle);
+    expect(await middleware.localAction(async () => turtle, { name: 'ldp.api.get' })({})).toBe(turtle);
+
+    const note = JSON.stringify({ id: 'https://pods.example/alice/data/1', type: 'Note' });
+    expect(await middleware.localAction(async () => note, { name: 'ldp.api.get' })({})).toBe(note);
 
     const file = Buffer.from('x');
-    expect(await middleware.localAction(async () => file, { name: 'ldp.api.get' })(httpCtx)).toBe(file);
+    expect(await middleware.localAction(async () => file, { name: 'ldp.api.get' })({})).toBe(file);
   });
 });

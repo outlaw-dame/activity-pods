@@ -12,6 +12,8 @@ on:
       - 'pod-provider/backend/services/sai/access-authorizations.mts'
       - 'pod-provider/backend/services/sai/app-registrations.mts'
       - 'pod-provider/backend/services/sai/auth-agent.js'
+      - 'pod-provider/backend/services/utils/sai-v23-policy.mts'
+      - 'pod-provider/backend/tests/sai-v23-policy-node.test.cjs'
       - 'pod-provider/backend/services/solid/solid-oidc.mts'
       # The login flow this check proves depends on these; a change to either
       # (or a missing cookie key in the test stack) must re-run it.

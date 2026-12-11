@@ -137,7 +137,8 @@
     "**/external-editor/tmp": "0.2.7",
     "**/@semapps/ldp/sharp": "0.35.6",
     "**/moleculer-web/@fastify/busboy": "3.2.7",
-    "**/email-templates/juice": "11.1.1"
+    "**/email-templates/juice": "11.1.1",
+    "**/zod": "4.6.7"
   },
   "overrides": {
     "handlebars": "$handlebars",
@@ -208,7 +209,8 @@
     },
     "email-templates": {
       "juice": "11.1.1"
-    }
+    },
+    "zod": "4.6.7"
   },
   "devDependencies": {
     "@did-plc/lib": "^1.0.0"

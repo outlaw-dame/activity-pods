@@ -398,8 +398,44 @@ async function main() {
   assert(Number(ledgerRows[0].revision.value) >= 2,
     'Same-user SAI registration did not advance consent revision');
 
+  // The same owner's registered application credential cannot perform
+  // direct-owner lifecycle mutations. No signup or PDS code is changed.
+  for (const route of ['register-app', 'upgrade-app', 'remove-app']) {
+    const uri = base + '/.auth-agent/' + route;
+    const dpop = await new SignJWT({ htm: 'POST', htu: uri,
+      jti: crypto.randomUUID(), ath: challenge(tokens.id_token) })
+      .setProtectedHeader({ typ: 'dpop+jwt', alg: 'ES256', jwk: keyPair.publicJwk })
+      .setIssuedAt(Math.floor(Date.now() / 1000)).sign(keyPair.privateKey);
+    const denied = await response(uri, {
+      method: 'POST', headers: { 'content-type': 'application/json',
+        authorization: 'DPoP ' + tokens.id_token, DPoP: dpop },
+      body: JSON.stringify(route === 'remove-app' ? { appUri: canonicalClientId } :
+        { appUri: canonicalClientId, acceptedAccessNeeds: [],
+          acceptedSpecialRights: ['apods:CreateGroup', 'apods:ReadGroups', 'apods:ManageMembers'] })
+    });
+    const deniedBody = await json(denied);
+    assert.equal(denied.status, 403, 'App reached owner-only lifecycle: ' + route + ' ' + JSON.stringify(deniedBody).slice(0, 300));
+    assert.equal(deniedBody?.type, 'SAI_REGISTRATION_REFUSED');
+    assert.equal(denied.headers.get('cache-control'), 'no-store');
+  }
+  const afterRows = await providerDatasetQuery(dataset,
+    'SELECT ?right WHERE { ?authorization ' +
+    '<http://www.w3.org/ns/solid/interop#grantedBy> ?principal ; ' +
+    '<http://www.w3.org/ns/solid/interop#grantee> ?app ; ' +
+    '<http://activitypods.org/ns/core#hasSpecialRights> ?right . ' +
+    'FILTER(STR(?principal) = ' + JSON.stringify(person.webId) + ' && ' +
+    'STR(?app) = ' + JSON.stringify(canonicalClientId) + ') }');
+  assert.deepEqual(afterRows.map(r => r.right.value).sort(), authRows.map(r => r.right.value).sort());
+  const afterLedger = await providerDatasetQuery('settings',
+    'PREFIX apods: <http://activitypods.org/ns/core#> ' +
+    'SELECT ?revision ?status ?pending WHERE { ' +
+    '<urn:apods:collective-consent:' + subjectHash + '> ' +
+    'apods:collectiveConsentRevision ?revision ; apods:collectiveConsentStatus ?status . ' +
+    'OPTIONAL { <urn:apods:collective-consent:' + subjectHash + '> apods:collectivePendingMutation ?pending . } } LIMIT 2');
+  assert.deepEqual(afterLedger, ledgerRows, 'Denied lifecycle must leave authorization ledger unchanged');
   console.log(JSON.stringify({
     ok: true, proof: 'real-provider-solid-oidc-authorization-code',
+    ownerOnlyNativeLifecycle: true, deniedAppMutationPreservedRightsAndLedger: true,
     webId: person.webId,
     issuer: discovery.issuer,
     clientIdType: 'https-url',

@@ -16,6 +16,7 @@ assert.equal(process.env.PROVIDER_COLLECTIVES_CONSENT_BRIDGE_ENABLED, 'true',
 const crypto = require('node:crypto');
 const { AccessAuthorizationsService: access } = require('../services/sai/access-authorizations.mts');
 const { AppRegistrationsService: registration } = require('../services/sai/app-registrations.mts');
+const { DataRegistrationsService: dataRegistration } = require('../services/sai/data-registrations.mts');
 const { CollectiveConsentFenceService: fence } = require('../services/collective-consent-fence.service.mts');
 const { makeScopedCollectiveConsentFence } = require('../candidates/scoped-collective-consent-fence.cjs');
 const { CollectiveReservationsService: reservation } = require('../services/collective-reservations.service.mts');
@@ -298,6 +299,76 @@ async function verifyStaleOuter() {
     fence.consentSubject(stalePrincipal, app) + ' apods:collectivePendingMutation ?pending } LIMIT 2');
   assert.equal(pending.length, 1);
 }
+// Actual SELECT executed by the native DataRegistration action on the same
+// disposable persisted Jena dataset. Registry and containment reads use
+// SPARQL fixture adapters; no claim of a mounted LDP gateway here.
+async function proveDataRegistration(phase) {
+  const dataset = 'g1_sai_fixture';
+  const owner = 'https://provider-proof.example/' + dataset;
+  const root = owner + '/data', container = root + '/articles', registry = root + '/registry';
+  const resource = root + '/flat-resource', tree = 'https://shapes-proof.example/articles#tree';
+  const term = value => '<' + value + '>';
+  const pred = name => term(interop + name);
+  const ldpContains = '<http://www.w3.org/ns/ldp#contains>';
+  const statement = id => term(id) + ' a ' + pred('DataRegistration') + ' ; ' +
+    pred('registeredBy') + ' ' + term(owner) + ' ; ' + pred('registeredShapeTree') + ' ' + term(tree) + ' . ';
+  if (phase === 'prepare') {
+    await sparql(dataset, 'update', 'INSERT DATA { ' + statement(container) +
+      term(registry) + ' a ' + pred('DataRegistry') + ' ; ' + pred('hasDataRegistration') + ' ' + term(container) + ' . ' +
+      term(container) + ' ' + ldpContains + ' ' + term(resource) + ' . }');
+  }
+  const calls = [];
+  const context = { params: { podOwner: owner, shapeTreeUri: tree, resourceUri: resource }, meta: { webId: owner },
+    async call(name, params) {
+      calls.push(name);
+      if (name === 'ldp.remote.isRemote') {
+        assert.deepEqual(params, { resourceUri: owner, dataset }); return false;
+      }
+      if (name === 'solid-storage.getUrl') { assert.equal(params.webId, owner); return root; }
+      if (name === 'auth.account.findByWebId') { assert.equal(params.webId, owner); return { webId: owner, username: dataset }; }
+      if (name === 'triplestore.query') {
+        assert.equal(params.dataset, dataset); assert.equal(params.webId, 'system');
+        return sparql(dataset, 'query', params.query);
+      }
+      if (name === 'data-registry.get') {
+        assert.equal(params.webId, owner);
+        const rows = await sparql(dataset, 'query', 'SELECT ?registration WHERE { ' + term(registry) +
+          ' a ' + pred('DataRegistry') + ' ; ' + pred('hasDataRegistration') + ' ?registration }');
+        return { id: registry, type: 'interop:DataRegistry', 'interop:hasDataRegistration': rows.map(r => r.registration.value) };
+      }
+      if (name === 'ldp.container.includes') {
+        assert.deepEqual(params, { containerUri: container, resourceUri: resource, webId: owner });
+        const rows = await sparql(dataset, 'query', 'SELECT ?resource WHERE { ' + term(container) +
+          ' ' + ldpContains + ' ?resource FILTER(?resource = ' + term(resource) + ') }');
+        return rows.length === 1;
+      }
+      throw Error('Unexpected membership action ' + name);
+    } };
+  const self = { actions: { getByShapeTree(params, opts) {
+    return dataRegistration.actions.getByShapeTree.call(self, { ...opts.parentCtx, params });
+  } } };
+  const read = () => dataRegistration.actions.getByShapeTree.call(self, context);
+  const membership = () => dataRegistration.actions.resolveResourceMembership.handler.call(self, context);
+  assert.equal(await read(), container);
+  assert.deepEqual(await membership(), { owner, registryUri: registry, dataRegistrationUri: container, shapeTreeUri: tree, resourceUri: resource });
+  if (phase === 'prepare') {
+    const duplicate = root + '/duplicate-registration';
+    await sparql(dataset, 'update', 'INSERT DATA { ' + statement(duplicate) + ' }');
+    try { await assert.rejects(read, { code: 'SAI_DATA_REGISTRATION_SCOPE_REFUSED' }); }
+    finally { await sparql(dataset, 'update', 'DELETE WHERE { ' + term(duplicate) + ' ?p ?o }'); }
+    const triple = term(container) + ' ' + ldpContains + ' ' + term(resource) + ' .';
+    await sparql(dataset, 'update', 'DELETE DATA { ' + triple + ' }');
+    try { await assert.rejects(membership, { code: 'SAI_DATA_REGISTRATION_SCOPE_REFUSED' }); }
+    finally { await sparql(dataset, 'update', 'INSERT DATA { ' + triple + ' }'); }
+    const registryTriple = term(registry) + ' ' + pred('hasDataRegistration') + ' ' + term(container) + ' .';
+    await sparql(dataset, 'update', 'DELETE DATA { ' + registryTriple + ' }');
+    try { await assert.rejects(membership, { code: 'SAI_DATA_REGISTRATION_SCOPE_REFUSED' }); }
+    finally { await sparql(dataset, 'update', 'INSERT DATA { ' + registryTriple + ' }'); }
+  }
+  console.log(JSON.stringify({ ok: true, proof: 'native-data-registration-membership', phase,
+    realTdb2: true, exactNativeLookup: true, flatResource: true, registryAndContainmentRequired: true,
+    duplicateDenied: phase === 'prepare', caveat: 'Registry and containment actions use SPARQL-backed fixture adapters' }));
+}
 async function prepare() {
   await proveScopedDenials();
   await sparql('settings', 'update', 'INSERT DATA { ' + account +
@@ -357,7 +428,7 @@ async function verify() {
     caveat: 'LDP and browser OAuth consent ceremony use fixture adapters' }));
 }
 (async () => {
-  if (process.argv[2] === 'prepare') await prepare();
-  else if (process.argv[2] === 'verify') await verify();
+  if (process.argv[2] === 'prepare') { await prepare(); await proveDataRegistration('prepare'); }
+  else if (process.argv[2] === 'verify') { await verify(); await proveDataRegistration('verify'); }
   else throw new Error('Expected prepare or verify');
 })().catch(error => { console.error(error); process.exitCode = 1; });

@@ -87,6 +87,7 @@ export function presentMainKey<T>(actor: T): T {
   if (idOf(keyRecord.owner) !== actorUri) return actor;
   if (idOf(keyRecord) === mainKeyId) return actor;
 
-  const { '@id': _ignoredId, ...rest } = keyRecord;
-  return { ...record, publicKey: { ...rest, id: mainKeyId, owner: actorUri } } as unknown as T;
+  const presentedKey: JsonRecord = { ...keyRecord, id: mainKeyId, owner: actorUri };
+  delete presentedKey['@id'];
+  return { ...record, publicKey: presentedKey } as unknown as T;
 }

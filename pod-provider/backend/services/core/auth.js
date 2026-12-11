@@ -10,6 +10,142 @@ const { mustPreserveFailedSignup } = require('../../utils/account-signup-rollbac
 const { consumeCoordinatedSignup } = require('../utils/atproto-account-coordinator-client');
 const { provisionSignupIdentity } = require('../utils/signup-identity-provisioning');
 const { providerSignupReleased } = require('../../utils/paper-release-mode');
+const {
+  createInvitationRedeemer,
+  invitationRequired,
+  providerInvitationRedis,
+  signupKeptAccount
+} = require('../../utils/provider-invitations.mts');
+
+/**
+ * Counts or frees an invitation-only signup's reserved use. A failure here is
+ * logged without the code and leaves the use reserved, which still counts
+ * against the invitation's limit: never a second use of the same invitation.
+ */
+async function settleInvitation(service, ctx, redeemer, reservation, accountExists) {
+  try {
+    if (accountExists) {
+      if (await redeemer.commit(reservation)) {
+        await ctx.call('user-settings-api.recordInvitationUse', { id: reservation.invitationId }).catch(() => {
+          service.logger.warn('[Auth] Invitation use counted; the dashboard count was not updated');
+        });
+      }
+    } else {
+      await redeemer.release(reservation);
+    }
+  } catch (_error) {
+    service.logger.warn(`[Auth] Invitation ${accountExists ? 'use' : 'release'} not recorded; it stays reserved`);
+  }
+}
+
+/**
+ * The ordinary signup once it is admitted: released on this deployment and, on
+ * hosted staging, holding a reserved invitation use. Runs with the auth
+ * service as this.
+ */
+async function admittedSignup(ctx) {
+  // A signed dataset ticket is an operation-scoped bearer capability.
+  // Never include it in rest: rest becomes account profile data,
+  // WebID attributes and the auth.registered event payload.
+  const { username, email, password, datasetAdminTicket,
+    accountCoordinatorAdmission, ...rest } = ctx.params;
+  // This is provider-owned enrollment state, never a profile input.
+  if (Object.prototype.hasOwnProperty.call(rest, 'signupReservationId')) {
+    throw new MoleculerError('Enrollment state is provider-owned',
+      400, 'ACCOUNT_ENROLLMENT_INPUT_DENIED', { retryable: false });
+  }
+  const delegatedDatasetProof =
+    process.env.APODS_ATPROTO_DATASET_ADMIN_DELEGATION_DISPOSABLE === 'confirmed';
+  if ((datasetAdminTicket !== undefined ||
+       accountCoordinatorAdmission !== undefined) && !delegatedDatasetProof) {
+    throw new MoleculerError(
+      'Signed dataset claim is unavailable outside disposable admission',
+      503, 'ACCOUNT_DATASET_CLAIM_NOT_RELEASED', { retryable: false }
+    );
+  }
+  if (delegatedDatasetProof &&
+      (process.env.NODE_ENV !== 'test' ||
+       process.env.APODS_ACCOUNT_RESERVATION_DISPOSABLE !== 'confirmed' ||
+       process.env.APODS_ACCOUNT_COORDINATOR_DISPOSABLE !== 'confirmed' ||
+       typeof username !== 'string' || !username ||
+       !datasetAdminTicket || typeof datasetAdminTicket !== 'object' ||
+       !accountCoordinatorAdmission || typeof accountCoordinatorAdmission !== 'object')) {
+    throw new MoleculerError(
+      'Durable pre-account reservation claim is required',
+      503, 'ACCOUNT_RESERVATION_REQUIRED', { retryable: false }
+    );
+  }
+
+  // Use the same configured base and join as SemApps webid.createWebId.
+  // Catch a provider deployment mismatch before consuming the one-shot admission.
+  if (delegatedDatasetProof && (!CONFIG.BASE_URL ||
+      datasetAdminTicket.claim?.ownerWebid !== urlJoin(CONFIG.BASE_URL, username))) {
+    throw new MoleculerError('Signed dataset owner does not match the provider WebID',
+      403, 'ACCOUNT_DATASET_OWNER_MISMATCH', { retryable: false });
+  }
+
+  ctx.meta.skipObjectsWatcher = true;
+  this.logger.info(`[Auth] signup start for ${username}`);
+
+  if (username) {
+    await ctx.call('username-moderation.assertSafe', {
+      username,
+      flow: 'signup',
+      email: email || undefined
+    });
+    this.logger.info(`[Auth] signup moderation passed for ${username}`);
+
+    if (delegatedDatasetProof) {
+      // The signed dataset claim may be replayed for idempotent Jena
+      // creation. Identity minting must NOT be idempotently re-entered:
+      // consume an independent PG CAS before any dataset/account/WebID/
+      // ActivityPub/PLC/PDS mutation. Unknown consume outcomes remain
+      // fenced for operator reconciliation, never retried automatically.
+      try {
+        const admitted = await consumeCoordinatedSignup({
+          ticket: datasetAdminTicket,
+          admission: accountCoordinatorAdmission,
+          dataset: String(username).trim().toLowerCase()
+        });
+        if (admitted?.admitted !== true) throw new Error('not admitted');
+      } catch (error) {
+        const conflict = error?.code === 'ACCOUNT_COORDINATOR_INVOCATION_ALREADY_CLAIMED';
+        throw new MoleculerError(
+          'Canonical signup invocation requires one-time PostgreSQL admission',
+          conflict ? 409 : 503,
+          conflict ? 'ACCOUNT_SIGNUP_ALREADY_CLAIMED' : 'ACCOUNT_SIGNUP_ADMISSION_UNCERTAIN',
+          { retryable: false }
+        );
+      }
+    }
+
+    await ctx.call('dataset-provisioning.ensureSecureDataset', {
+      dataset: String(username).trim().toLowerCase(),
+      ...(delegatedDatasetProof ? { datasetAdminTicket } : {})
+    });
+
+    const datasetExists = await ctx.call('triplestore.dataset.exist', {
+      dataset: String(username).trim().toLowerCase()
+    });
+
+    this.logger.info(`[Auth] dataset check for ${username}: ${datasetExists ? 'exists' : 'missing'}`);
+  }
+
+  let accountData = await ctx.call('auth.account.create', {
+    username,
+    email,
+    password,
+    ...this.pickAccountData(rest),
+    // Persist the fence with the password, before a WebID or any external
+    // identity effect exists. A failed signup must not become login-ready.
+    ...(delegatedDatasetProof
+      ? { signupReservationId: accountCoordinatorAdmission.reservationId } : {})
+  });
+
+  return provisionSignupIdentity.call(this, ctx, {
+    accountData, username, rest, coordinated: delegatedDatasetProof, mustPreserveFailedSignup
+  });
+}
 
 module.exports = {
   mixins: [AuthLocalService],
@@ -60,107 +196,29 @@ module.exports = {
         );
       }
 
-      // A signed dataset ticket is an operation-scoped bearer capability.
-      // Never include it in rest: rest becomes account profile data,
-      // WebID attributes and the auth.registered event payload.
-      const { username, email, password, datasetAdminTicket,
-        accountCoordinatorAdmission, ...rest } = ctx.params;
-      // This is provider-owned enrollment state, never a profile input.
-      if (Object.prototype.hasOwnProperty.call(rest, 'signupReservationId')) {
-        throw new MoleculerError('Enrollment state is provider-owned',
-          400, 'ACCOUNT_ENROLLMENT_INPUT_DENIED', { retryable: false });
-      }
-      const delegatedDatasetProof =
-        process.env.APODS_ATPROTO_DATASET_ADMIN_DELEGATION_DISPOSABLE === 'confirmed';
-      if ((datasetAdminTicket !== undefined ||
-           accountCoordinatorAdmission !== undefined) && !delegatedDatasetProof) {
-        throw new MoleculerError(
-          'Signed dataset claim is unavailable outside disposable admission',
-          503, 'ACCOUNT_DATASET_CLAIM_NOT_RELEASED', { retryable: false }
-        );
-      }
-      if (delegatedDatasetProof &&
-          (process.env.NODE_ENV !== 'test' ||
-           process.env.APODS_ACCOUNT_RESERVATION_DISPOSABLE !== 'confirmed' ||
-           process.env.APODS_ACCOUNT_COORDINATOR_DISPOSABLE !== 'confirmed' ||
-           typeof username !== 'string' || !username ||
-           !datasetAdminTicket || typeof datasetAdminTicket !== 'object' ||
-           !accountCoordinatorAdmission || typeof accountCoordinatorAdmission !== 'object')) {
-        throw new MoleculerError(
-          'Durable pre-account reservation claim is required',
-          503, 'ACCOUNT_RESERVATION_REQUIRED', { retryable: false }
-        );
-      }
-
-      // Use the same configured base and join as SemApps webid.createWebId.
-      // Catch a provider deployment mismatch before consuming the one-shot admission.
-      if (delegatedDatasetProof && (!CONFIG.BASE_URL ||
-          datasetAdminTicket.claim?.ownerWebid !== urlJoin(CONFIG.BASE_URL, username))) {
-        throw new MoleculerError('Signed dataset owner does not match the provider WebID',
-          403, 'ACCOUNT_DATASET_OWNER_MISMATCH', { retryable: false });
-      }
-
-      ctx.meta.skipObjectsWatcher = true;
-      this.logger.info(`[Auth] signup start for ${username}`);
-
-      if (username) {
-        await ctx.call('username-moderation.assertSafe', {
-          username,
-          flow: 'signup',
-          email: email || undefined
-        });
-        this.logger.info(`[Auth] signup moderation passed for ${username}`);
-
-        if (delegatedDatasetProof) {
-          // The signed dataset claim may be replayed for idempotent Jena
-          // creation. Identity minting must NOT be idempotently re-entered:
-          // consume an independent PG CAS before any dataset/account/WebID/
-          // ActivityPub/PLC/PDS mutation. Unknown consume outcomes remain
-          // fenced for operator reconciliation, never retried automatically.
-          try {
-            const admitted = await consumeCoordinatedSignup({
-              ticket: datasetAdminTicket,
-              admission: accountCoordinatorAdmission,
-              dataset: String(username).trim().toLowerCase()
-            });
-            if (admitted?.admitted !== true) throw new Error('not admitted');
-          } catch (error) {
-            const conflict = error?.code === 'ACCOUNT_COORDINATOR_INVOCATION_ALREADY_CLAIMED';
-            throw new MoleculerError(
-              'Canonical signup invocation requires one-time PostgreSQL admission',
-              conflict ? 409 : 503,
-              conflict ? 'ACCOUNT_SIGNUP_ALREADY_CLAIMED' : 'ACCOUNT_SIGNUP_ADMISSION_UNCERTAIN',
-              { retryable: false }
-            );
-          }
-        }
-
-        await ctx.call('dataset-provisioning.ensureSecureDataset', {
-          dataset: String(username).trim().toLowerCase(),
-          ...(delegatedDatasetProof ? { datasetAdminTicket } : {})
-        });
-
-        const datasetExists = await ctx.call('triplestore.dataset.exist', {
-          dataset: String(username).trim().toLowerCase()
-        });
-
-        this.logger.info(`[Auth] dataset check for ${username}: ${datasetExists ? 'exists' : 'missing'}`);
-      }
-
-      let accountData = await ctx.call('auth.account.create', {
-        username,
-        email,
-        password,
-        ...this.pickAccountData(rest),
-        // Persist the fence with the password, before a WebID or any external
-        // identity effect exists. A failed signup must not become login-ready.
-        ...(delegatedDatasetProof
-          ? { signupReservationId: accountCoordinatorAdmission.reservationId } : {})
+      // An invitation code is a bearer credential: never account or profile
+      // data, never logged. On the verified hosted-staging provider signup is
+      // invitation-only (utils/provider-invitations.mts): one use of a valid,
+      // unexpired, unrevoked invitation is reserved before anything else runs,
+      // counted once the account exists (or is kept for reconciliation), and
+      // freed when the signup leaves no account behind.
+      const { invitationCode, ...signupParams } = ctx.params || {};
+      ctx.params = signupParams;
+      if (!invitationRequired()) return admittedSignup.call(this, ctx);
+      const redeemer = createInvitationRedeemer({
+        redis: this.invitationRedis || providerInvitationRedis,
+        lookup: code => ctx.call('user-settings-api.resolveInvitationForSignup', { code })
       });
-
-      return provisionSignupIdentity.call(this, ctx, {
-        accountData, username, rest, coordinated: delegatedDatasetProof, mustPreserveFailedSignup
-      });
+      const reservation = await redeemer.reserve(invitationCode);
+      let result;
+      try {
+        result = await admittedSignup.call(this, ctx);
+      } catch (error) {
+        await settleInvitation(this, ctx, redeemer, reservation, signupKeptAccount(error));
+        throw error;
+      }
+      await settleInvitation(this, ctx, redeemer, reservation, true);
+      return result;
     },
 
     /**

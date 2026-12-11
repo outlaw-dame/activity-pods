@@ -252,6 +252,10 @@ export function describePlcOperation(event: PlcOperationEvent, status: NoticeSta
         title = 'Your handle changed';
         message = `The handle of ${did} is now ${plain(transition.handle)}.`;
         break;
+      case 'tombstone':
+        title = 'Your staging identity was retired';
+        message = `This staging provider retired ${did} in the PLC directory before its data was wiped. The DID no longer resolves.`;
+        break;
       default:
         title = 'Your identity changed';
         message = `An operation was applied to ${did}.`;

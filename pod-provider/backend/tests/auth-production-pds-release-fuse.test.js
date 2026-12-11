@@ -67,7 +67,9 @@ describe('production new-account signed-PDS release fuse', () => {
       provider: 'https://paper-provider-staging.up.railway.app',
       frontend: 'https://paper-frontend-staging.up.railway.app',
       callback: 'https://paper-callback-staging.up.railway.app',
-      plc: 'https://paper-plc-staging.up.railway.app'
+      // The ordinary provider registers in the public PLC directory, with handles under its signed domain.
+      plc: 'https://plc.directory',
+      handleDomain: 'staging.paper.example.org'
     };
     const { privateKey, publicKey } = crypto.generateKeyPairSync('ed25519');
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'auth-hosted-signup-'));
@@ -91,16 +93,25 @@ describe('production new-account signed-PDS release fuse', () => {
         PAPER_STAGING_AUTHORIZATION_FILE: authorization(expiresIn),
         RAILWAY_PROJECT_ID: project, RAILWAY_ENVIRONMENT_ID: environment,
         SEMAPPS_HOME_URL: origins.provider + '/', SEMAPPS_FRONTEND_URL: origins.frontend + '/',
-        APODS_ATPROTO_PLC_DIRECTORY_URL: origins.plc,
+        APODS_ATPROTO_PLC_DIRECTORY_URL: origins.plc, APODS_ATPROTO_HANDLE_DOMAIN: origins.handleDomain,
         // The ordinary provider's own triplestore login, on the signed Fuseki.
         SEMAPPS_SPARQL_ENDPOINT: 'http://fuseki.railway.internal:3030/', SEMAPPS_JENA_PASSWORD: 'provider-admin-password',
         ...extra
       });
     };
-    const signup = async () => {
-      const call = jest.fn(async () => { throw new Error('TEST_REACHED_MODERATION_BOUNDARY'); });
-      const logger = { info: jest.fn(), error: jest.fn() };
-      const outcome = await schema.actions.signup.call({ logger }, { params, meta: {}, call, emit: jest.fn() })
+    // Signup there is invitation-only: the invitation store knows one valid invitation.
+    const invitationCode = 'a'.repeat(40);
+    const signup = async (extra = { invitationCode }) => {
+      const call = jest.fn(async action => {
+        if (action === 'user-settings-api.resolveInvitationForSignup') {
+          return { id: '01JFAKEINVITATION000000001', maxUses: 1, expiresAt: null, revoked: false };
+        }
+        throw new Error('TEST_REACHED_MODERATION_BOUNDARY');
+      });
+      const logger = { info: jest.fn(), warn: jest.fn(), error: jest.fn() };
+      const invitationRedis = () => ({ eval: async () => 1 });
+      const outcome = await schema.actions.signup.call({ logger, invitationRedis },
+        { params: { ...params, ...extra }, meta: {}, call, emit: jest.fn() })
         .then(() => 'returned', error => error.type || error.message);
       return { outcome, calls: call.mock.calls.map(([action]) => action) };
     };
@@ -112,11 +123,22 @@ describe('production new-account signed-PDS release fuse', () => {
       fs.rmSync(directory, { recursive: true, force: true });
     });
 
-    test('opens production signup on the verified hosted-staging provider', async () => {
+    test('opens production signup on the verified hosted-staging provider, by invitation only', async () => {
       hostedProvider();
       expect(await signup()).toEqual({
-        outcome: 'TEST_REACHED_MODERATION_BOUNDARY', calls: ['username-moderation.assertSafe']
+        outcome: 'TEST_REACHED_MODERATION_BOUNDARY',
+        calls: ['user-settings-api.resolveInvitationForSignup', 'username-moderation.assertSafe']
       });
+      expect(await signup({})).toEqual({ outcome: 'SIGNUP_INVITATION_REQUIRED', calls: [] });
+    });
+
+    test.each([
+      ['a Railway-hosted PLC directory', { APODS_ATPROTO_PLC_DIRECTORY_URL: 'https://paper-plc-staging.up.railway.app' }],
+      ['a missing handle domain', { APODS_ATPROTO_HANDLE_DOMAIN: undefined }]
+    ])('keeps production signup closed with %s', async (_name, extra) => {
+      hostedProvider(extra);
+      for (const [key, value] of Object.entries(extra)) if (value === undefined) delete process.env[key];
+      expect(await signup()).toEqual({ outcome: 'ATPROTO_PDS_REPOSITORY_NOT_READY', calls: [] });
     });
 
     test.each([

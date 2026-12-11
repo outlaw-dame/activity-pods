@@ -11,13 +11,29 @@
  *             node sign-staging-authorization.cjs keygen | age -p -o staging-signer.age
  *
  *   sign    Reads the PKCS#8 PEM private key from stdin and prints a signed
- *           authorization to stdout, for example:
+ *           authorization for the ordinary provider to stdout, for example:
  *             age -d staging-signer.age | node sign-staging-authorization.cjs sign \
  *               --project <railway project id> --environment <railway environment id> \
  *               --provider https://... --frontend https://... --callback https://... \
- *               --plc https://... --pg-host postgres.railway.internal --pg-database paper \
+ *               --handle-domain staging.example.org \
+ *               --pg-host postgres.railway.internal --pg-database paper \
  *               --fuseki http://fuseki.railway.internal:3030 \
  *               --days 7 > authorization.json
+ *
+ *           The ordinary provider registers its did:plc identities in the
+ *           public PLC directory: origins.plc is always https://plc.directory
+ *           (--plc may be given, and must then be exactly that origin). Its
+ *           handles live under --handle-domain, a subdomain of a domain the
+ *           operator controls (at least three labels, no reserved TLD such as
+ *           .test, not a Railway or Bluesky name). Set APODS_ATPROTO_HANDLE_DOMAIN
+ *           to the same value and point wildcard DNS *.<handle domain> at the
+ *           provider. Leave APODS_ATPROTO_PLC_DIRECTORY_URL unset or set it to
+ *           https://plc.directory.
+ *
+ *   sign-candidate  The same arguments, but with --plc <Railway PLC origin> and
+ *           no --handle-domain: a document for the non-activated candidate
+ *           paths (isHostedStaging), which the ordinary provider refuses. It
+ *           is also the provider base document for sign-peer.
  *
  *   For provider PostgreSQL access, include --pg-ca-sha256 <CA DER digest>.
  *   Without it, sign creates a legacy policy-only document; database TLS
@@ -57,8 +73,9 @@
  */
 
 const crypto = require('node:crypto');
-const { stagingKeyFingerprint, verifyHostedStagingAuthorization, verifyHostedHelperAuthorization,
-  verifyHostedPeerAuthorization, verifyHostedArchiveAuthorization, readOwnerOnlyFile } = require('../utils/paper-release-mode');
+const { stagingKeyFingerprint, verifyHostedStagingAuthorization, verifyHostedStagingProviderAuthorization,
+  verifyHostedHelperAuthorization, verifyHostedPeerAuthorization, verifyHostedArchiveAuthorization,
+  readOwnerOnlyFile, HOSTED_STAGING_PLC_DIRECTORY } = require('../utils/paper-release-mode');
 
 function fail(message) {
   process.stderr.write(message + '\n');
@@ -163,11 +180,22 @@ async function main() {
     process.stderr.write(`public key (SPKI, base64): ${spki}\nfingerprint: ${stagingKeyFingerprint(spki)}\n`);
     return;
   }
-  if (!['sign', 'sign-helper'].includes(command)) fail('Usage: sign-staging-authorization.cjs keygen | sign | sign-helper | sign-peer | sign-archive (see header)');
+  if (!['sign', 'sign-candidate', 'sign-helper'].includes(command)) {
+    fail('Usage: sign-staging-authorization.cjs keygen | sign | sign-candidate | sign-helper | sign-peer | sign-archive (see header)');
+  }
   const helper = command === 'sign-helper';
+  // The ordinary provider: public PLC directory and a signed handle domain.
+  const ordinaryProvider = command === 'sign';
 
   const a = args(rest);
+  if (ordinaryProvider) {
+    if (a.plc !== undefined && a.plc !== HOSTED_STAGING_PLC_DIRECTORY) {
+      fail(`The provider's PLC directory is ${HOSTED_STAGING_PLC_DIRECTORY}; omit --plc or give exactly that origin`);
+    }
+    a.plc = HOSTED_STAGING_PLC_DIRECTORY;
+  }
   const required = ['project', 'environment', 'provider', 'frontend', 'callback', 'plc', 'pg-host', 'pg-database', 'fuseki'];
+  if (ordinaryProvider) required.push('handle-domain');
   if (helper) required.push('role', 'service', 'private-domain', 'pg-ca-sha256', 'claim-key-sha256');
   const transportArgs = ['coordinator-domain', 'issuer-domain', 'coordinator-cert-sha256',
     'issuer-cert-sha256', 'transport-ca-sha256'];
@@ -201,7 +229,8 @@ async function main() {
     mode: helper ? 'hosted-staging-helper' : 'hosted-staging',
     railwayProjectId: a.project,
     railwayEnvironmentId: a.environment,
-    origins: { provider: a.provider, frontend: a.frontend, callback: a.callback, plc: a.plc },
+    origins: { provider: a.provider, frontend: a.frontend, callback: a.callback, plc: a.plc,
+      ...(ordinaryProvider ? { handleDomain: a['handle-domain'] } : {}) },
     postgres: { host: a['pg-host'], database: a['pg-database'] },
     fuseki: a.fuseki,
     notBefore,
@@ -239,6 +268,16 @@ async function main() {
           RAILWAY_SERVICE_ID: a.service, RAILWAY_PRIVATE_DOMAIN: a['private-domain']
         }
       });
+    } else if (ordinaryProvider) {
+      verifyHostedStagingProviderAuthorization(envelope, {
+        trustedKeys: [spki],
+        env: {
+          NODE_ENV: 'production', PAPER_RELEASE_MODE: 'hosted-staging',
+          RAILWAY_PROJECT_ID: a.project, RAILWAY_ENVIRONMENT_ID: a.environment,
+          SEMAPPS_HOME_URL: a.provider + '/', SEMAPPS_FRONTEND_URL: a.frontend + '/',
+          APODS_ATPROTO_PLC_DIRECTORY_URL: a.plc, APODS_ATPROTO_HANDLE_DOMAIN: a['handle-domain']
+        }
+      });
     } else {
       verifyHostedStagingAuthorization(envelope, {
         trustedKeys: [spki],
@@ -250,7 +289,9 @@ async function main() {
         }
       });
     }
-  } catch { fail('The authorization would be refused; check role, origins, IDs, database and public-key fingerprints'); }
+  } catch {
+    fail('The authorization would be refused; check role, origins, handle domain, IDs, database and public-key fingerprints');
+  }
 
   process.stdout.write(envelope + '\n');
   process.stderr.write(`signed by ${stagingKeyFingerprint(spki)}; expires ${new Date(payload.expiresAt * 1000).toISOString()}\n`);

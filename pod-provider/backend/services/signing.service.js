@@ -16,7 +16,12 @@ const {
   readInternalToken
 } = require('../lib/internal-bearer-token.mts');
 const {
+  assertRetirementCaller,
+  assertStagingDidRetirementReleased
+} = require('../lib/atproto-staging-did-retirement.mts');
+const {
   assertAuthorizedPlcGenesis,
+  assertAuthorizedPlcTombstone,
   assertAuthorizedPlcUpdate,
   assertCommitForBinding,
   decodeCanonicalBase64,
@@ -811,6 +816,73 @@ module.exports = {
           throw new MoleculerError('PLC op signing failed', 500, 'SIGNING_FAILED');
         }
 
+        return {
+          did,
+          keyId: `${did}#atproto-rotation-key`,
+          signatureBase64Url,
+          prev: current.cid,
+          algorithm: 'k256',
+          signedAt: new Date().toISOString()
+        };
+      }
+    },
+
+    /**
+     * Sign a did:plc tombstone with the provider's rotation key, for the operator's retirement of hosted-staging
+     * DIDs only (lib/atproto-staging-did-retirement.mts). Not a transition of the user-facing update flow and never
+     * aliased to an HTTP route. Refused unless this is the verified hosted-staging provider
+     * (paper-release-mode isHostedStagingProvider) and the caller is the retirement action, itself a top-level
+     * operator call. The bytes must be exactly { type: 'plc_tombstone', prev } for the DID's current state, read here
+     * from the PLC directory's audit log (assertAuthorizedPlcTombstone); the provider rotation key must still be a
+     * rotation key of that state.
+     */
+    signAtprotoPlcTombstone: {
+      visibility: 'public',
+      params: {
+        canonicalAccountId: { type: 'string', min: 1 },
+        did: { type: 'string', pattern: /^did:plc:[a-z2-7]{24}$/ },
+        operationBytesBase64: { type: 'string', min: 1 }
+      },
+
+      async handler(ctx) {
+        assertRetirementCaller(ctx);
+        assertStagingDidRetirementReleased();
+        this._auth(ctx);
+
+        const { canonicalAccountId, did, operationBytesBase64 } = ctx.params;
+        const binding = await this._requireManagedBinding(ctx, canonicalAccountId, null);
+        if (!binding.atprotoDid || binding.atprotoDid !== did) {
+          throw new MoleculerError('Caller DID does not match bound DID', 400, 'INVALID_INPUT');
+        }
+        if (!binding.atRotationKeyRef) {
+          throw new MoleculerError('AT rotation key not yet provisioned', 422, 'KEY_UNAVAILABLE');
+        }
+        const opBytes = decodeCanonicalBase64(operationBytesBase64, 'operationBytesBase64');
+
+        let rotationKeyPair;
+        let rotationKey;
+        try {
+          rotationKeyPair = await ctx.call('keys.getAtprotoKeyPair', { keyRef: binding.atRotationKeyRef });
+          rotationKey = `did:key:${keyPairToMultibase(rotationKeyPair)}`;
+        } catch (e) {
+          throw new MoleculerError('AT key lookup failed', 500, 'KEY_UNAVAILABLE');
+        }
+
+        const current = await this._readPlcState(did);
+        // The release can be withdrawn while the directory is read: check it again just before signing.
+        assertStagingDidRetirementReleased();
+        assertAuthorizedPlcTombstone({ bytes: opBytes, current, provider: { rotationKey } });
+
+        const privateKeyPem = rotationKeyPair?.privateKeyPem || rotationKeyPair?.privateKey;
+        if (!privateKeyPem) {
+          throw new MoleculerError('AT rotation private key not available', 500, 'KEY_UNAVAILABLE');
+        }
+        let signatureBase64Url;
+        try {
+          signatureBase64Url = signSecp256k1(privateKeyPem, opBytes);
+        } catch (e) {
+          throw new MoleculerError('PLC op signing failed', 500, 'SIGNING_FAILED');
+        }
         return {
           did,
           keyId: `${did}#atproto-rotation-key`,

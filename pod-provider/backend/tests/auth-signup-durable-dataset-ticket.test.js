@@ -36,6 +36,7 @@ function loadSignup(){
     if(name==='../../utils/account-signup-rollback-policy.mts')return{
       mustPreserveFailedSignup:()=>false
     };
+    if(name==='../../utils/provider-invitations.mts')return require('../utils/provider-invitations.mts');
     throw Error('Unexpected signup module: '+name);
   },out);
   return out.exports;

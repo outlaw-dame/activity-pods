@@ -47,16 +47,19 @@ const origins = {
   callback: 'https://paper-callback-staging.up.railway.app',
   plc: 'https://paper-plc-staging.up.railway.app'
 };
+// The ordinary provider's own document: the public PLC directory and its signed handle domain.
+const HANDLE_DOMAIN = 'staging.paper.example.org';
+const providerOrigins = { ...origins, plc: 'https://plc.directory', handleDomain: HANDLE_DOMAIN };
 const { privateKey, publicKey } = crypto.generateKeyPairSync('ed25519');
 const spki = publicKey.export({ type: 'spki', format: 'der' }).toString('base64');
 const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'paper-hosted-gates-'));
 const savedEnv = { ...process.env };
 
-function writeAuthorization(lifetimeSeconds) {
+function writeAuthorization(lifetimeSeconds, documentOrigins = origins) {
   const now = Math.floor(Date.now() / 1000);
   const bytes = Buffer.from(JSON.stringify({
     v: 1, mode: 'hosted-staging', railwayProjectId: PROJECT, railwayEnvironmentId: ENVIRONMENT,
-    origins, postgres: { host: 'postgres.railway.internal', database: 'paper' },
+    origins: documentOrigins, postgres: { host: 'postgres.railway.internal', database: 'paper' },
     fuseki: 'http://fuseki.railway.internal:3030',
     notBefore: now - 120, expiresAt: now + lifetimeSeconds
   }));
@@ -78,6 +81,14 @@ const hosted = (extra = {}, lifetimeSeconds = 3600) => setEnv({
   RAILWAY_PROJECT_ID: PROJECT, RAILWAY_ENVIRONMENT_ID: ENVIRONMENT,
   SEMAPPS_HOME_URL: origins.provider + '/', SEMAPPS_FRONTEND_URL: origins.frontend + '/',
   APODS_ATPROTO_PLC_DIRECTORY_URL: origins.plc, ...extra
+});
+// The ordinary provider on hosted staging: public PLC directory, signed handle domain.
+const hostedProvider = (extra = {}, lifetimeSeconds = 3600) => setEnv({
+  NODE_ENV: 'production', PAPER_RELEASE_MODE: 'hosted-staging',
+  PAPER_STAGING_AUTHORIZATION_FILE: writeAuthorization(lifetimeSeconds, providerOrigins),
+  RAILWAY_PROJECT_ID: PROJECT, RAILWAY_ENVIRONMENT_ID: ENVIRONMENT,
+  SEMAPPS_HOME_URL: origins.provider + '/', SEMAPPS_FRONTEND_URL: origins.frontend + '/',
+  APODS_ATPROTO_PLC_DIRECTORY_URL: 'https://plc.directory', APODS_ATPROTO_HANDLE_DOMAIN: HANDLE_DOMAIN, ...extra
 });
 
 const fakePool = { query() {}, connect() {} };
@@ -148,11 +159,13 @@ async function atprotoLock() {
 const LOCKED = 'ATPROTO_PDS_REPOSITORY_NOT_READY';
 
 // The ordinary /auth/signup action: 'open' when it passes the release gate and
-// reaches its first RPC (username moderation), else the refusal type.
-async function authSignup() {
+// reaches its first RPC (username moderation, or on hosted staging the
+// invitation lookup), else the refusal type.
+async function authSignup(params = { invitationCode: 'a'.repeat(40) }) {
   const calls = [];
   const ctx = {
-    params: { username: 'alice', email: 'alice@example.invalid', password: 'DisposableOnlyPassword123' }, meta: {},
+    params: { username: 'alice', email: 'alice@example.invalid', password: 'DisposableOnlyPassword123', ...params },
+    meta: {},
     async call(action) { calls.push(action); throw Object.assign(new Error('stop'), { type: 'TEST_STOP' }); },
     emit() { calls.push('emit'); }
   };
@@ -161,6 +174,10 @@ async function authSignup() {
     return 'returned';
   } catch (error) {
     if (error.type === 'TEST_STOP') return calls[0] === 'username-moderation.assertSafe' && calls.length === 1 ? 'open' : calls.join();
+    // On hosted staging the first RPC is the invitation lookup; its failure is reported as the store being unavailable.
+    if (error.type === 'SIGNUP_INVITATION_UNAVAILABLE') {
+      return calls.length === 1 && calls[0] === 'user-settings-api.resolveInvitationForSignup' ? 'open' : calls.join();
+    }
     assert.deepEqual(calls, []);
     return error.type;
   }
@@ -193,7 +210,7 @@ test('production without hosted staging keeps the ATProto provisioning lock clos
 });
 
 test('a verified hosted-staging authorization opens the ATProto provisioning lock on the real repository', async () => {
-  hosted();
+  hostedProvider();
   const lock = await atprotoLock();
   assert.equal(lock.released, true);
   // The disposable managed-repository fixture is not used; the per-Pod repository service is.
@@ -229,8 +246,8 @@ test('production without hosted staging keeps every gate closed', async () => {
 test('a verified hosted-staging authorization opens the in-process gates', async () => {
   hosted();
   assert.equal(mode.releaseMode(), 'hosted-staging');
-  // Without any storage credential the provider check passes too.
-  assert.equal(mode.isHostedStagingProvider(), true);
+  // A candidate document (Railway PLC, no handle domain) is not an ordinary-provider document.
+  assert.equal(mode.isHostedStagingProvider(), false);
   assert.equal(typeof transaction().bindVerified, 'function');
   const forbidden = async () => { throw new Error('must not dispatch at construction'); };
   assert.throws(handoff, /Hosted pending-owner lookup and atomic issuer required/);
@@ -381,10 +398,12 @@ test('the ordinary provider with its own triplestore login opens only /auth/sign
     PROVIDER_TRIPLESTORE,
     { SEMAPPS_TRIPLESTORE_URL: 'http://fuseki.railway.internal:3030', SEMAPPS_TRIPLESTORE_PASSWORD: 'provider-admin-password' }
   ]) {
-    hosted(extra);
+    hostedProvider(extra);
     assert.equal(mode.isHostedStagingProvider(), true);
     assert.equal(mode.providerSignupReleased(), true);
     assert.equal(await authSignup(), 'open');
+    // Signup there is invitation-only: no code, no call at all.
+    assert.equal(await authSignup({}), 'SIGNUP_INVITATION_REQUIRED');
     assert.equal(await nodeinfoOpenRegistrations(), true);
     const lock = await atprotoLock();
     assert.equal(lock.released, true);
@@ -417,9 +436,14 @@ test('privileged ordinary-provider environment cannot activate partial hosted si
     { ACCOUNT_ISSUER_SIGNING_PEM_B64: 'unexpected-signing-material' },
     { ...PROVIDER_TRIPLESTORE, ACCOUNT_ISSUER_SIGNING_PEM_B64: 'unexpected-signing-material' },
     { ...PROVIDER_TRIPLESTORE, SEMAPPS_TRIPLESTORE_MIRROR_PASSWORD: 'unexpected-mirror-credential' },
-    { ...PROVIDER_TRIPLESTORE, PGPASSWORD: 'unexpected-database-credential' }
+    { ...PROVIDER_TRIPLESTORE, PGPASSWORD: 'unexpected-database-credential' },
+    // Any PLC directory but the public one, and a handle domain other than the signed one.
+    { ...PROVIDER_TRIPLESTORE, APODS_ATPROTO_PLC_DIRECTORY_URL: origins.plc },
+    { ...PROVIDER_TRIPLESTORE, ATPROTO_PLC_DIRECTORY_URL: 'http://127.0.0.1:2582' },
+    { ...PROVIDER_TRIPLESTORE, APODS_ATPROTO_HANDLE_DOMAIN: undefined },
+    { ...PROVIDER_TRIPLESTORE, APODS_ATPROTO_HANDLE_DOMAIN: 'pods.example.test' }
   ]) {
-    hosted(extra);
+    hostedProvider(extra);
     assert.equal(mode.releaseMode(), 'closed');
     assert.equal(mode.isHostedStagingProvider(), false);
     assert.equal(await authSignup(), LOCKED);
@@ -447,14 +471,14 @@ test('the consent issuer still requires its explicit opt-in under hosted staging
 });
 
 for (const [name, apply] of [
-  ['an expired authorization', extra => hosted(extra, -1)],
-  ['a test fuse beside hosted staging', extra => hosted({ ...extra, PAPER_ACCOUNTS_DISPOSABLE: 'confirmed' })],
-  ['a different Railway environment', extra => hosted({ ...extra, RAILWAY_ENVIRONMENT_ID: '00000000-0000-0000-0000-000000000000' })],
-  ['a provider URL outside the authorization', extra => hosted({ ...extra, SEMAPPS_HOME_URL: 'https://paper.example.org/' })],
-  ['an untrusted signing key', extra => { hosted(extra); mode._resetForTests({ trustedKeys: [] }); }]
-]) for (const [credential, extra] of [['', {}], [' with the provider triplestore login', PROVIDER_TRIPLESTORE]]) {
+  ['an expired authorization', (extra, write) => write(extra, -1)],
+  ['a test fuse beside hosted staging', (extra, write) => write({ ...extra, PAPER_ACCOUNTS_DISPOSABLE: 'confirmed' })],
+  ['a different Railway environment', (extra, write) => write({ ...extra, RAILWAY_ENVIRONMENT_ID: '00000000-0000-0000-0000-000000000000' })],
+  ['a provider URL outside the authorization', (extra, write) => write({ ...extra, SEMAPPS_HOME_URL: 'https://paper.example.org/' })],
+  ['an untrusted signing key', (extra, write) => { write(extra); mode._resetForTests({ trustedKeys: [] }); }]
+]) for (const [credential, extra, write] of [['', {}, hosted], [' with the provider triplestore login', PROVIDER_TRIPLESTORE, hostedProvider]]) {
   test(`${name}${credential} keeps every gate closed`, async () => {
-    apply(extra);
+    apply(extra, write);
     assert.equal(mode.releaseMode(), 'closed');
     assert.equal(mode.isHostedStagingProvider(), false);
     assert.equal(await authSignup(), LOCKED);
@@ -476,8 +500,8 @@ for (const [name, apply] of [
 test('hosted staging is a production mode: another NODE_ENV never verifies it', () => {
   // Outside production /auth/signup keeps its development and test behaviour;
   // the hosted-staging checks themselves still refuse.
-  for (const extra of [{}, PROVIDER_TRIPLESTORE]) {
-    hosted({ ...extra, NODE_ENV: 'staging' });
+  for (const [extra, write] of [[{}, hosted], [PROVIDER_TRIPLESTORE, hostedProvider]]) {
+    write({ ...extra, NODE_ENV: 'staging' });
     assert.equal(mode.isHostedStagingProvider(), false);
     assert.equal(mode.isHostedStaging(), false);
   }

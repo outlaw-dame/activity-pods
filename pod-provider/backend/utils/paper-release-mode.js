@@ -17,8 +17,10 @@
  * requires that the process holds no storage or issuer credential; the
  * candidate paths rely on that. isHostedStagingProvider() is the same check
  * for the ordinary provider, which holds its own triplestore admin password
- * (bound to the signed Fuseki); it opens /auth/signup, NodeInfo
- * openRegistrations and the ATProto provisioning lock, nothing else.
+ * (bound to the signed Fuseki), registers its identities in the public PLC
+ * directory and names its signed handle domain; it opens invitation-only
+ * /auth/signup, NodeInfo openRegistrations, the ATProto provisioning lock and
+ * the operator-only staging DID retirement, nothing else.
  *
  * Fixture paths that fabricate evidence (synthetic repo bootstrap, fixture
  * attestations) never consult this module, so they stay unreachable in
@@ -48,6 +50,27 @@ const TRUSTED_STAGING_AUTHORIZATION_KEYS = Object.freeze([
 const PUBLIC_HOST_SUFFIX = '.up.railway.app';
 const PRIVATE_HOST_SUFFIX = '.railway.internal';
 const FORBIDDEN_HOSTS = Object.freeze(['plc.directory', 'bsky.social', 'bsky.app', 'bsky.network']);
+
+// The ordinary provider on hosted staging registers its did:plc identities in
+// the public PLC directory and nowhere else: its signed authorization names
+// exactly this origin as origins.plc, and APODS_ATPROTO_PLC_DIRECTORY_URL (and
+// ATPROTO_PLC_DIRECTORY_URL) are unset or exactly this origin. Any other PLC
+// origin, a Railway-hosted PLC included, refuses the provider authorization.
+// The candidate and helper documents keep their own Railway PLC origin rule;
+// they never submit for the ordinary provider.
+const HOSTED_STAGING_PLC_DIRECTORY = 'https://plc.directory';
+
+// Its handles live under one signed DNS name (origins.handleDomain), which
+// APODS_ATPROTO_HANDLE_DOMAIN must equal. Reserved and special-use TLDs (the
+// ATProto handle specification's list) and names the public network owns are
+// refused, as are Railway's own suffixes, where no wildcard DNS can be set.
+const RESERVED_HANDLE_TLDS = Object.freeze([
+  'alt', 'arpa', 'example', 'internal', 'invalid', 'local', 'localhost', 'onion', 'test'
+]);
+const FORBIDDEN_HANDLE_SUFFIXES = Object.freeze([
+  ...FORBIDDEN_HOSTS, 'up.railway.app', 'railway.app', 'railway.internal'
+]);
+const PROVIDER_ORIGIN_KEYS = Object.freeze(['provider', 'frontend', 'callback', 'plc', 'handleDomain']);
 
 // A hosted provider is NOT an administrator or claim issuer. These names
 // identify privileges that belong only in independently restricted workers.
@@ -124,6 +147,31 @@ function stagingOrigin(value) {
     !FORBIDDEN_HOSTS.some(name => host === name || host.endsWith('.' + name));
 }
 
+/**
+ * A hosted-staging handle domain: a lowercase DNS name of at least three
+ * labels (a subdomain, so the owner can point *.<domain> at the provider),
+ * each label 1-63 characters of [a-z0-9-] without a leading or trailing
+ * hyphen, at most 200 characters so a handle under it stays within the
+ * 244-character ATProto limit, a TLD that does not start with a digit and
+ * is not reserved, and no name the public network or Railway owns.
+ */
+function stagingHandleDomain(value) {
+  if (typeof value !== 'string' || value.length < 5 || value.length > 200) return false;
+  const labels = value.split('.');
+  if (labels.length < 3 || !labels.every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))) return false;
+  const tld = labels[labels.length - 1];
+  if (/^[0-9]/.test(tld) || RESERVED_HANDLE_TLDS.includes(tld)) return false;
+  return !FORBIDDEN_HANDLE_SUFFIXES.some(name => value === name || value.endsWith('.' + name));
+}
+
+// The ordinary provider's origins: the three Railway staging origins, the
+// public PLC directory and the signed handle domain.
+function providerOrigins(origins) {
+  return exactKeys(origins, PROVIDER_ORIGIN_KEYS) &&
+    ['provider', 'frontend', 'callback'].every(name => stagingOrigin(origins[name])) &&
+    origins.plc === HOSTED_STAGING_PLC_DIRECTORY && stagingHandleDomain(origins.handleDomain);
+}
+
 // Private Railway services are reached over Railway's encrypted private
 // network by plain HTTP with an explicit port, e.g. http://fuseki.railway.internal:3030
 function privateServiceUrl(value, protocol = 'http:') {
@@ -186,13 +234,14 @@ function verifySignedPayload(text, trustedKeys) {
   return JSON.parse(payloadBytes.toString('utf8'));
 }
 
-function verifyDeploymentPayload(payload, env, now, fusekiProtocol = 'http:') {
+function verifyDeploymentPayload(payload, env, now, fusekiProtocol = 'http:', ordinaryProvider = false) {
   if (!railwayId(payload.railwayProjectId) || !railwayId(payload.railwayEnvironmentId) ||
       env.RAILWAY_PROJECT_ID !== payload.railwayProjectId ||
       env.RAILWAY_ENVIRONMENT_ID !== payload.railwayEnvironmentId) refuse();
 
-  if (!exactKeys(payload.origins, ORIGIN_KEYS) ||
-      !ORIGIN_KEYS.every(name => stagingOrigin(payload.origins[name]))) refuse();
+  if (ordinaryProvider ? !providerOrigins(payload.origins) :
+    (!exactKeys(payload.origins, ORIGIN_KEYS) ||
+      !ORIGIN_KEYS.every(name => stagingOrigin(payload.origins[name])))) refuse();
 
   if (!exactKeys(payload.postgres, ['host', 'database']) ||
       typeof payload.postgres.host !== 'string' ||
@@ -460,10 +509,18 @@ function verifyHostedStagingAuthorization(text, options = {}) {
 
 /**
  * The same verification for the ordinary ActivityPods provider process, with
- * one difference: the provider's own primary triplestore admin password
- * (PROVIDER_TRIPLESTORE_ADMIN_ENV) may be present, provided the primary
- * triplestore URL is the signed authorization's Fuseki. Every other refusal
- * of verifyHostedStagingAuthorization applies unchanged.
+ * these differences:
+ *  - the provider's own primary triplestore admin password
+ *    (PROVIDER_TRIPLESTORE_ADMIN_ENV) may be present, provided the primary
+ *    triplestore URL is the signed authorization's Fuseki;
+ *  - origins.plc must be exactly the public PLC directory
+ *    (HOSTED_STAGING_PLC_DIRECTORY), and APODS_ATPROTO_PLC_DIRECTORY_URL and
+ *    ATPROTO_PLC_DIRECTORY_URL must be unset or exactly that origin;
+ *  - origins carries handleDomain, a hosted-staging handle domain
+ *    (stagingHandleDomain) that APODS_ATPROTO_HANDLE_DOMAIN must equal.
+ * Every other refusal of verifyHostedStagingAuthorization applies unchanged.
+ * A document for the candidate paths (Railway PLC, no handle domain) is not a
+ * provider document, and the reverse.
  */
 function verifyHostedStagingProviderAuthorization(text, options = {}) {
   return verifyHostedStaging(text, options, true);
@@ -505,13 +562,17 @@ function verifyHostedStaging(text, {
         (pinned && (typeof payload.postgresCaSha256 !== 'string' ||
           !/^[a-f0-9]{64}$/.test(payload.postgresCaSha256)))) refuse();
     if (env.NODE_TLS_REJECT_UNAUTHORIZED === '0') refuse();
-    verifyDeploymentPayload(payload, env, now);
+    verifyDeploymentPayload(payload, env, now, 'http:', providerTriplestore);
     const { provider, frontend, plc } = payload.origins;
     if (env.SEMAPPS_HOME_URL !== provider + '/' || env.SEMAPPS_FRONTEND_URL !== frontend + '/') refuse();
     for (const name of ['APODS_ATPROTO_PLC_DIRECTORY_URL', 'ATPROTO_PLC_DIRECTORY_URL']) {
       if (env[name] !== undefined && env[name] !== plc && env[name] !== plc + '/') refuse();
     }
-    if (env.APODS_ATPROTO_PLC_DIRECTORY_URL === undefined) refuse();
+    if (providerTriplestore) {
+      // The ordinary provider: the public PLC directory (unset means its
+      // default, which is that directory) and the signed handle domain.
+      if (env.APODS_ATPROTO_HANDLE_DOMAIN !== payload.origins.handleDomain) refuse();
+    } else if (env.APODS_ATPROTO_PLC_DIRECTORY_URL === undefined) refuse();
     if (triplestoreCredential && !providerTriplestoreIsAuthorized(env, payload.fuseki)) refuse();
 
     return Object.freeze({
@@ -714,6 +775,8 @@ function stagingKeyFingerprint(spkiBase64) {
 
 module.exports = {
   TRUSTED_STAGING_AUTHORIZATION_KEYS,
+  HOSTED_STAGING_PLC_DIRECTORY,
+  stagingHandleDomain,
   HostedStagingRefused,
   verifyHostedStagingAuthorization,
   verifyHostedStagingProviderAuthorization,

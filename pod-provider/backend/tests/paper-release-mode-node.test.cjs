@@ -194,9 +194,17 @@ test('hosted provider authorization refuses inherited administrator or issuer cr
 // The ordinary provider holds its own primary triplestore admin password; the
 // provider check allows exactly that credential, bound to the signed Fuseki.
 const FUSEKI = 'http://fuseki.railway.internal:3030';
+// It registers its identities in the public PLC directory and its handles
+// live under the signed handle domain.
+const PUBLIC_PLC = 'https://plc.directory';
+const HANDLE_DOMAIN = 'staging.paper.example.org';
+const providerOriginsValue = { ...origins, plc: PUBLIC_PLC, handleDomain: HANDLE_DOMAIN };
+const providerPayload = (overrides = {}) => payload({ origins: { ...providerOriginsValue }, ...overrides });
 const providerEnv = (overrides = {}) => env({
-  SEMAPPS_SPARQL_ENDPOINT: FUSEKI + '/', SEMAPPS_JENA_PASSWORD: 'provider-admin-password', ...overrides
+  SEMAPPS_SPARQL_ENDPOINT: FUSEKI + '/', SEMAPPS_JENA_PASSWORD: 'provider-admin-password',
+  APODS_ATPROTO_PLC_DIRECTORY_URL: PUBLIC_PLC, APODS_ATPROTO_HANDLE_DOMAIN: HANDLE_DOMAIN, ...overrides
 });
+const NO_PROVIDER_CREDENTIAL = { SEMAPPS_SPARQL_ENDPOINT: undefined, SEMAPPS_JENA_PASSWORD: undefined };
 function verifyProvider(text, options = {}) {
   return mode.verifyHostedStagingProviderAuthorization(text, {
     env: providerEnv(), trustedKeys: [signer.spki], now: () => NOW * 1000, ...options
@@ -204,7 +212,7 @@ function verifyProvider(text, options = {}) {
 }
 
 test('the provider check accepts a verified authorization with the provider triplestore password', () => {
-  const signed = sign(payload());
+  const signed = sign(providerPayload());
   const result = verifyProvider(signed);
   assert.equal(result.mode, 'hosted-staging');
   assert.equal(result.fuseki, FUSEKI);
@@ -215,16 +223,79 @@ test('the provider check accepts a verified authorization with the provider trip
     { SEMAPPS_SPARQL_ENDPOINT: undefined, SEMAPPS_TRIPLESTORE_URL: FUSEKI },
     { SEMAPPS_TRIPLESTORE_URL: FUSEKI + '/', SEMAPPS_TRIPLESTORE_PASSWORD: 'provider-admin-password' }
   ]) assert.equal(verifyProvider(signed, { env: providerEnv(overrides) }).mode, 'hosted-staging');
-  // Without the credential the provider check is the plain check.
-  assert.deepEqual(verifyProvider(signed, { env: env() }), verify(signed));
-  // The plain check, which other code reads as "no storage credential", still refuses.
+  // Without the credential the provider check passes too.
+  assert.deepEqual(verifyProvider(signed, { env: providerEnv(NO_PROVIDER_CREDENTIAL) }).origins, providerOriginsValue);
+  // The plain check, which other code reads as "no storage credential", refuses a provider document,
+  // and the provider check refuses a candidate document (Railway PLC, no handle domain).
+  refused(() => verify(signed, { env: providerEnv(NO_PROVIDER_CREDENTIAL) }));
   for (const name of ['SEMAPPS_JENA_PASSWORD', 'SEMAPPS_TRIPLESTORE_PASSWORD']) {
     refused(() => verify(signed, { env: providerEnv({ SEMAPPS_JENA_PASSWORD: undefined, [name]: 'x' }) }));
   }
+  refused(() => verifyProvider(sign(payload())));
+  refused(() => verifyProvider(sign(payload()), { env: providerEnv({ APODS_ATPROTO_PLC_DIRECTORY_URL: origins.plc }) }));
+});
+
+test('the ordinary provider uses the public PLC directory and refuses any other PLC origin', () => {
+  const signed = sign(providerPayload());
+  // The environment may leave the directory unset (its default is the public directory) or name it exactly.
+  for (const overrides of [
+    {}, { APODS_ATPROTO_PLC_DIRECTORY_URL: undefined }, { APODS_ATPROTO_PLC_DIRECTORY_URL: PUBLIC_PLC + '/' },
+    { ATPROTO_PLC_DIRECTORY_URL: PUBLIC_PLC }, { APODS_ATPROTO_PLC_DIRECTORY_URL: undefined, ATPROTO_PLC_DIRECTORY_URL: PUBLIC_PLC }
+  ]) assert.equal(verifyProvider(signed, { env: providerEnv(overrides) }).origins.plc, PUBLIC_PLC);
+  // Any other PLC origin in the environment refuses.
+  for (const value of [
+    origins.plc, 'http://plc.directory', 'https://plc.directory:443', 'https://PLC.directory', 'https://plc.directory.evil.example',
+    'https://evil.plc.directory', 'http://127.0.0.1:2582', 'http://localhost:2582', 'https://plc.example.org', ''
+  ]) {
+    refused(() => verifyProvider(signed, { env: providerEnv({ APODS_ATPROTO_PLC_DIRECTORY_URL: value }) }));
+    refused(() => verifyProvider(signed, { env: providerEnv({ ATPROTO_PLC_DIRECTORY_URL: value }) }));
+  }
+  // Any other PLC origin in the signed document refuses, even when the environment names it.
+  for (const value of [origins.plc, 'http://plc.directory', 'https://plc.directory/', 'https://plc.example.org', undefined]) {
+    const text = sign(providerPayload({ origins: { ...providerOriginsValue, plc: value } }));
+    refused(() => verifyProvider(text));
+    if (value) refused(() => verifyProvider(text, { env: providerEnv({ APODS_ATPROTO_PLC_DIRECTORY_URL: value }) }));
+  }
+});
+
+test('the ordinary provider requires the signed staging handle domain', () => {
+  const withDomain = value => sign(providerPayload({ origins: { ...providerOriginsValue, handleDomain: value } }));
+  for (const value of ['staging.paper.example.org', 'h.paper-staging.co.uk', 'pods.staging.activitypods.org']) {
+    assert.equal(verifyProvider(withDomain(value), { env: providerEnv({ APODS_ATPROTO_HANDLE_DOMAIN: value }) })
+      .origins.handleDomain, value);
+    assert.equal(mode.stagingHandleDomain(value), true);
+  }
+  for (const value of [
+    // Reserved and special-use TLDs.
+    'staging.paper.test', 'staging.paper.example', 'staging.paper.invalid', 'staging.paper.localhost', 'staging.paper.local',
+    'staging.paper.internal', 'staging.paper.alt', 'staging.paper.onion', 'x.in-addr.arpa',
+    // Not a subdomain, not a DNS name, not normalized.
+    'example.org', 'org', '', '.staging.paper.example.org', 'staging.paper.example.org.', 'Staging.paper.example.org',
+    'staging..paper.example.org', '-staging.paper.example.org', 'staging-.paper.example.org', 'staging.paper.example.1org',
+    'staging_paper.example.org', 'staging.paper.example.org:443', '*.staging.paper.example.org', 'a'.repeat(64) + '.example.org',
+    `${'a'.repeat(60)}.${'b'.repeat(60)}.${'c'.repeat(60)}.${'d'.repeat(20)}.example.org`,
+    // Names the public network or Railway owns.
+    'users.bsky.social', 'x.bsky.app', 'x.plc.directory', 'paper.up.railway.app', 'x.railway.app', 'x.railway.internal',
+    // Not a string.
+    null, 42, ['staging.paper.example.org'], { domain: 'staging.paper.example.org' }
+  ]) {
+    assert.equal(mode.stagingHandleDomain(value), false, String(value));
+    refused(() => verifyProvider(withDomain(value), { env: providerEnv({ APODS_ATPROTO_HANDLE_DOMAIN: value }) }));
+  }
+  // The environment must name exactly the signed domain.
+  const signed = sign(providerPayload());
+  for (const value of [undefined, '', 'other.paper.example.org', 'paper.example.org', 'sub.' + HANDLE_DOMAIN,
+    HANDLE_DOMAIN + '.', HANDLE_DOMAIN.toUpperCase(), ' ' + HANDLE_DOMAIN]) {
+    refused(() => verifyProvider(signed, { env: providerEnv({ APODS_ATPROTO_HANDLE_DOMAIN: value }) }));
+  }
+  // A document without a handle domain, or with an extra origin, is not a provider document.
+  const { handleDomain: _omitted, ...withoutDomain } = providerOriginsValue;
+  refused(() => verifyProvider(sign(providerPayload({ origins: withoutDomain }))));
+  refused(() => verifyProvider(sign(providerPayload({ origins: { ...providerOriginsValue, pds: origins.provider } }))));
 });
 
 test('the provider triplestore password must go to the signed Fuseki', () => {
-  const signed = sign(payload());
+  const signed = sign(providerPayload());
   for (const overrides of [
     { SEMAPPS_SPARQL_ENDPOINT: undefined },
     { SEMAPPS_SPARQL_ENDPOINT: '' },
@@ -240,7 +311,7 @@ test('the provider triplestore password must go to the signed Fuseki', () => {
 });
 
 test('the provider check keeps every other hosted-staging refusal', () => {
-  const signed = sign(payload());
+  const signed = sign(providerPayload());
   // Other privileged variables, the mirror included, still refuse beside the allowed password.
   for (const key of [
     'SEMAPPS_TRIPLESTORE_MIRROR_PASSWORD', 'SEMAPPS_TRIPLESTORE_MIRROR_URL',
@@ -256,26 +327,27 @@ test('the provider check keeps every other hosted-staging refusal', () => {
     { PAPER_HELPER_AUTHORIZATION_FILE: '/x' }, { PAPER_HOSTED_PEER_CHANNEL_FILE: '/x' },
     { RAILWAY_ENVIRONMENT_ID: '00000000-0000-0000-0000-000000000000' }, { RAILWAY_PROJECT_ID: undefined },
     { SEMAPPS_HOME_URL: 'https://paper.example.org/' }, { SEMAPPS_FRONTEND_URL: undefined },
-    { APODS_ATPROTO_PLC_DIRECTORY_URL: undefined }, { APODS_ATPROTO_PLC_DIRECTORY_URL: 'https://plc.directory' },
-    { ATPROTO_PLC_DIRECTORY_URL: 'https://plc.directory' }, { NODE_TLS_REJECT_UNAUTHORIZED: '0' }
+    { APODS_ATPROTO_PLC_DIRECTORY_URL: origins.plc }, { ATPROTO_PLC_DIRECTORY_URL: origins.plc },
+    { APODS_ATPROTO_HANDLE_DOMAIN: undefined }, { NODE_TLS_REJECT_UNAUTHORIZED: '0' }
   ]) refused(() => verifyProvider(signed, { env: providerEnv(overrides) }));
   // Signature, trust, expiry and payload checks.
-  refused(() => verifyProvider(sign(payload(), keypair().privateKey)));
+  refused(() => verifyProvider(sign(providerPayload(), keypair().privateKey)));
   refused(() => verifyProvider(signed, { trustedKeys: [] }));
   refused(() => mode.verifyHostedStagingProviderAuthorization(signed, { env: providerEnv(), now: () => NOW * 1000 }));
-  refused(() => verifyProvider(sign(payload({ expiresAt: NOW }))));
-  refused(() => verifyProvider(sign(payload({ notBefore: NOW + 3600 }))));
-  refused(() => verifyProvider(sign(payload({ notBefore: NOW, expiresAt: NOW + 7 * 86400 + 1 }))));
-  refused(() => verifyProvider(sign({ ...payload(), admin: true })));
-  refused(() => verifyProvider(sign(payload({ mode: 'production' }))));
-  refused(() => verifyProvider(sign(payload({ fuseki: 'http://fuseki.railway.internal' }))));
+  refused(() => verifyProvider(sign(providerPayload({ expiresAt: NOW }))));
+  refused(() => verifyProvider(sign(providerPayload({ notBefore: NOW + 3600 }))));
+  refused(() => verifyProvider(sign(providerPayload({ notBefore: NOW, expiresAt: NOW + 7 * 86400 + 1 }))));
+  refused(() => verifyProvider(sign({ ...providerPayload(), admin: true })));
+  refused(() => verifyProvider(sign(providerPayload({ mode: 'production' }))));
+  refused(() => verifyProvider(sign(providerPayload({ fuseki: 'http://fuseki.railway.internal' }))));
+  refused(() => verifyProvider(sign(providerPayload({ origins: { ...providerOriginsValue, callback: 'https://paper.example.org' } }))));
 });
 
 test('the provider check re-reads its file and opens provider signup only while it verifies', () => {
   let clock = NOW * 1000;
   const now = () => clock;
   mode._resetForTests({ trustedKeys: [signer.spki] });
-  const file = writeAuthorization(sign(payload({ expiresAt: NOW + 120 })));
+  const file = writeAuthorization(sign(providerPayload({ expiresAt: NOW + 120 })));
   const e = providerEnv({ PAPER_STAGING_AUTHORIZATION_FILE: file });
   try {
     assert.equal(mode.hostedStagingProviderAuthorization({ env: e, now }).mode, 'hosted-staging');
@@ -468,10 +540,36 @@ test('release mode: closed by default, test mode unchanged, unknown modes refuse
   assert.equal(mode.releaseMode(env({ PAPER_STAGING_AUTHORIZATION_FILE: '/nonexistent' })), 'closed');
 });
 
-test('operator script signs an authorization the provider verifier accepts', () => {
+test('operator script signs an ordinary-provider authorization for the public PLC directory and the handle domain', () => {
   const script = path.join(__dirname, '..', 'scripts', 'sign-staging-authorization.cjs');
   const pem = signer.privateKey.export({ type: 'pkcs8', format: 'pem' });
-  const output = execFileSync(process.execPath, [script, 'sign',
+  const common = ['--project', PROJECT, '--environment', ENVIRONMENT,
+    '--provider', origins.provider, '--frontend', origins.frontend, '--callback', origins.callback,
+    '--pg-host', 'postgres.railway.internal', '--pg-database', 'paper', '--fuseki', 'http://fuseki.railway.internal:3030'];
+  const run = extra => execFileSync(process.execPath, [script, 'sign', ...common, ...extra],
+    { input: pem, stdio: ['pipe', 'pipe', 'pipe'] }).toString();
+  for (const extra of [['--handle-domain', HANDLE_DOMAIN], ['--handle-domain', HANDLE_DOMAIN, '--plc', PUBLIC_PLC]]) {
+    const result = mode.verifyHostedStagingProviderAuthorization(run(extra),
+      { env: providerEnv(), trustedKeys: [signer.spki] });
+    assert.deepEqual({ ...result.origins }, providerOriginsValue);
+    // A provider document is never a candidate document.
+    refused(() => mode.verifyHostedStagingAuthorization(run(extra), { env: providerEnv(NO_PROVIDER_CREDENTIAL),
+      trustedKeys: [signer.spki] }));
+  }
+  assert.equal(mode.verifyHostedStagingProviderAuthorization(run(['--handle-domain', HANDLE_DOMAIN,
+    '--pg-ca-sha256', 'c'.repeat(64)]), { env: providerEnv(), trustedKeys: [signer.spki] }).postgresCaSha256, 'c'.repeat(64));
+  // Any other PLC origin, a missing or reserved handle domain, and candidate-only arguments are refused.
+  for (const extra of [
+    ['--handle-domain', HANDLE_DOMAIN, '--plc', origins.plc], ['--handle-domain', HANDLE_DOMAIN, '--plc', 'https://plc.directory/'],
+    [], ['--plc', PUBLIC_PLC], ['--handle-domain', 'staging.paper.test'], ['--handle-domain', 'example.org'],
+    ['--handle-domain', 'paper.up.railway.app']
+  ]) assert.throws(() => run(extra));
+});
+
+test('operator script signs a candidate authorization the candidate verifier accepts', () => {
+  const script = path.join(__dirname, '..', 'scripts', 'sign-staging-authorization.cjs');
+  const pem = signer.privateKey.export({ type: 'pkcs8', format: 'pem' });
+  const output = execFileSync(process.execPath, [script, 'sign-candidate',
     '--project', PROJECT, '--environment', ENVIRONMENT,
     '--provider', origins.provider, '--frontend', origins.frontend, '--callback', origins.callback,
     '--plc', origins.plc, '--pg-host', 'postgres.railway.internal', '--pg-database', 'paper',
@@ -479,7 +577,7 @@ test('operator script signs an authorization the provider verifier accepts', () 
   ], { input: pem, stdio: ['pipe', 'pipe', 'pipe'] }).toString();
   const result = mode.verifyHostedStagingAuthorization(output, { env: env(), trustedKeys: [signer.spki] });
   assert.equal(result.expiresAt - result.notBefore, 2 * 86400);
-  const pinnedOutput = execFileSync(process.execPath, [script, 'sign',
+  const pinnedOutput = execFileSync(process.execPath, [script, 'sign-candidate',
     '--project', PROJECT, '--environment', ENVIRONMENT,
     '--provider', origins.provider, '--frontend', origins.frontend, '--callback', origins.callback,
     '--plc', origins.plc, '--pg-host', 'postgres.railway.internal', '--pg-database', 'paper',
@@ -487,12 +585,14 @@ test('operator script signs an authorization the provider verifier accepts', () 
   ], { input: pem, stdio: ['pipe', 'pipe', 'pipe'] }).toString();
   assert.equal(mode.verifyHostedStagingAuthorization(pinnedOutput,
     { env: env(), trustedKeys: [signer.spki] }).postgresCaSha256, 'c'.repeat(64));
-  assert.throws(() => execFileSync(process.execPath, [script, 'sign',
-    '--project', PROJECT, '--environment', ENVIRONMENT,
-    '--provider', origins.provider, '--frontend', origins.frontend, '--callback', origins.callback,
-    '--plc', 'https://plc.directory', '--pg-host', 'postgres.railway.internal', '--pg-database', 'paper',
-    '--fuseki', 'http://fuseki.railway.internal:3030'
-  ], { input: pem, stdio: ['pipe', 'pipe', 'pipe'] }));
+  for (const extra of [['--plc', 'https://plc.directory'], ['--plc', origins.plc, '--handle-domain', HANDLE_DOMAIN]]) {
+    assert.throws(() => execFileSync(process.execPath, [script, 'sign-candidate',
+      '--project', PROJECT, '--environment', ENVIRONMENT,
+      '--provider', origins.provider, '--frontend', origins.frontend, '--callback', origins.callback,
+      ...extra, '--pg-host', 'postgres.railway.internal', '--pg-database', 'paper',
+      '--fuseki', 'http://fuseki.railway.internal:3030'
+    ], { input: pem, stdio: ['pipe', 'pipe', 'pipe'] }));
+  }
 });
 
 

@@ -774,6 +774,19 @@ export const AtprotoProvisioningService = {
     },
 
     _assertHandleSafeForEnvironment(this: ProvisioningServiceThis, handle: string) {
+      // On the verified hosted-staging provider every handle lives under the signed staging handle domain
+      // (APODS_ATPROTO_HANDLE_DOMAIN, which the staging authorization's origins.handleDomain pins), where the
+      // operator's wildcard DNS points at this provider and /.well-known/atproto-did answers by Host.
+      if (paperReleaseMode.isHostedStagingProvider()) {
+        const domain = String(process.env.APODS_ATPROTO_HANDLE_DOMAIN || '');
+        if (!domain || !handle.endsWith(`.${domain}`) || handle.slice(0, -domain.length - 1).includes('.')) {
+          throw new MoleculerError(
+            'On hosted staging an AT handle must be one label under the staging handle domain',
+            400,
+            'ATPROTO_HANDLE_OUTSIDE_STAGING_DOMAIN'
+          );
+        }
+      }
       if (this.settings.allowMockAtprotoIdentity) return;
       const tld = handle.split('.').pop();
       if (RESERVED_DEV_TLDS.has(tld)) {

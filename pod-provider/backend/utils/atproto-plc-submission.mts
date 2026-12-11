@@ -158,7 +158,9 @@ export async function submitPlcUpdate(
   { directory, did, signedOp, timeoutMs, fetchImpl = globalThis.fetch }: PlcUpdateSubmission
 ): Promise<PlcSubmissionResult> {
   const op = signedOp as { type?: unknown; prev?: unknown; sig?: unknown } | null | undefined;
-  if (!DID.test((did || '') as string) || op?.type !== 'plc_operation' || typeof op.prev !== 'string' ||
+  // An update operation, or a tombstone: exactly type, prev and sig (https://web.plc.directory/spec/v0.1/did-plc).
+  const tombstone = op?.type === 'plc_tombstone' && Object.keys(op).length === 3;
+  if (!DID.test((did || '') as string) || (op?.type !== 'plc_operation' && !tombstone) || typeof op?.prev !== 'string' ||
       !op.prev || typeof op.sig !== 'string' || op.sig.length === 0) {
     return { kind: 'failed', error: 'PLC_UPDATE_INVALID' };
   }

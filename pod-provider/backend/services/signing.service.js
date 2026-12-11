@@ -27,6 +27,7 @@ const { fetchPlcAuditLog } = require('../utils/atproto-plc-submission.mts');
 const { PasswordVerifyLimiter, verifyInternalPassword } = require('../lib/internal-password-verify.mts');
 const { callRepo, hasRepoService } = require('../lib/atproto-repo/repo-router.mts');
 const { allowMockAtprotoIdentity, resolvePlcDirectory } = require('../utils/atproto-plc-directory-policy.mts');
+const { mainKeyIdFor } = require('../utils/activitypub-main-key.mts');
 
 // The signing API accepts only ACTIVITYPODS_TOKEN, the sidecar -> ActivityPods
 // credential. SIDECAR_TOKEN authenticates the opposite direction (ActivityPods
@@ -1107,9 +1108,15 @@ module.exports = {
       }
 
       const keyPair = candidates[0];
+      // Other servers see this key at <actor>#main-key (ActorMainKeyMiddleware), as Mastodon
+      // publishes it; sign with that keyId so servers that only resolve that form (Bonfire) verify us.
+      const keyId = mainKeyIdFor(actorUri);
+      if (!keyId) {
+        return { ok: false, error: 'KEY_UNAVAILABLE', message: 'actor URI cannot carry a main-key keyId', retryable: false };
+      }
       return {
         ok: true,
-        keyId: keyPair['rdfs:seeAlso'],
+        keyId,
         privateKeyPem: keyPair.privateKeyPem
       };
     },

@@ -396,7 +396,10 @@ test('test mode keeps the fixed local scope; production has none', () => {
 test('the ordinary provider with its own triplestore login opens only /auth/signup, NodeInfo and the ATProto lock', async () => {
   for (const extra of [
     PROVIDER_TRIPLESTORE,
-    { SEMAPPS_TRIPLESTORE_URL: 'http://fuseki.railway.internal:3030', SEMAPPS_TRIPLESTORE_PASSWORD: 'provider-admin-password' }
+    { SEMAPPS_TRIPLESTORE_URL: 'http://fuseki.railway.internal:3030', SEMAPPS_TRIPLESTORE_PASSWORD: 'provider-admin-password' },
+    // With the Oxigraph mirror beside it on the private network.
+    { ...PROVIDER_TRIPLESTORE, SEMAPPS_TRIPLESTORE_MIRROR_URL: 'http://oxigraph.railway.internal:3030/',
+      SEMAPPS_TRIPLESTORE_MIRROR_PASSWORD: 'mirror-admin-password' }
   ]) {
     hostedProvider(extra);
     assert.equal(mode.isHostedStagingProvider(), true);
@@ -436,6 +439,9 @@ test('privileged ordinary-provider environment cannot activate partial hosted si
     { ACCOUNT_ISSUER_SIGNING_PEM_B64: 'unexpected-signing-material' },
     { ...PROVIDER_TRIPLESTORE, ACCOUNT_ISSUER_SIGNING_PEM_B64: 'unexpected-signing-material' },
     { ...PROVIDER_TRIPLESTORE, SEMAPPS_TRIPLESTORE_MIRROR_PASSWORD: 'unexpected-mirror-credential' },
+    // The mirror anywhere but another private Railway service.
+    { ...PROVIDER_TRIPLESTORE, SEMAPPS_TRIPLESTORE_MIRROR_URL: 'https://oxigraph.example.org/',
+      SEMAPPS_TRIPLESTORE_MIRROR_PASSWORD: 'mirror-admin-password' },
     { ...PROVIDER_TRIPLESTORE, PGPASSWORD: 'unexpected-database-credential' },
     // Any PLC directory but the public one, and a handle domain other than the signed one.
     { ...PROVIDER_TRIPLESTORE, APODS_ATPROTO_PLC_DIRECTORY_URL: origins.plc },

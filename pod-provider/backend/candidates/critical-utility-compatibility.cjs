@@ -9,10 +9,17 @@ async function main(){
   const request=require('request');
   const form=reqFrom('request')('form-data');
   const minimist=reqFrom('optimist')('minimist');
-  const crossSpawn=reqFrom('juice')('cross-spawn');
+  // juice 4 carried cross-spawn (scoped to 6.0.8); juice 11 (via email-templates) carries none,
+  // so the candidate exercises the remaining locked cross-spawn line instead.
+  const crossSpawnHost=before?'juice':'foreground-child';
+  const crossSpawn=reqFrom(crossSpawnHost)('cross-spawn');
   assert.equal(reqFrom('request')('form-data/package.json').version,before?'2.3.3':'2.5.6');
   assert.equal(reqFrom('optimist')('minimist/package.json').version,before?'0.0.10':'0.2.4');
-  assert.equal(reqFrom('juice')('cross-spawn/package.json').version,before?'5.1.0':'6.0.8');
+  assert.equal(reqFrom(crossSpawnHost)('cross-spawn/package.json').version,before?'5.1.0':'7.1.1');
+  if(!before){
+    assert.equal(require('juice/package.json').version,'11.1.1');
+    assert.equal(require('juice/package.json').dependencies['cross-spawn'],undefined);
+  }
   // Exercise callers' existing public behavior, including the legacy CLI.
   const argv=require('optimist').parse(['--name','papel','--count','3','--flag']);
   assert.equal(argv.name,'papel');assert.equal(argv.count,3);assert.equal(argv.flag,true);

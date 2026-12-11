@@ -129,13 +129,15 @@
     "**/@semapps/auth/bcrypt": "6.0.0",
     "**/request/form-data": "2.5.6",
     "**/optimist/minimist": "0.2.4",
-    "**/juice/cross-spawn": "6.0.8",
     "**/moleculer-mail/nodemailer": "10.0.6",
     "**/@digitalbazaar/http-client/undici": "6.29.1",
     "**/node-forge": "1.4.1",
     "**/xmldom": "npm:@xmldom/xmldom@0.9.12",
     "**/@comunica/actor-http-native/parse-link-header": "2.0.0",
-    "**/external-editor/tmp": "0.2.7"
+    "**/external-editor/tmp": "0.2.7",
+    "**/@semapps/ldp/sharp": "0.35.6",
+    "**/moleculer-web/@fastify/busboy": "3.2.7",
+    "**/email-templates/juice": "11.1.1"
   },
   "overrides": {
     "handlebars": "$handlebars",
@@ -162,19 +164,24 @@
       "nanoid": "5.1.16"
     },
     "archiver-utils": {
-      "glob": "10.5.0"
+      "glob": {
+        ".": "10.5.0",
+        "minimatch": "9.0.9"
+      }
     },
     "readdir-glob": {
       "minimatch": "5.1.8"
     },
     "moleculer-web": {
-      "path-to-regexp": "3.3.0"
+      "path-to-regexp": "3.3.0",
+      "@fastify/busboy": "3.2.7"
     },
     "@koa/router": {
       "path-to-regexp": "6.3.0"
     },
     "@semapps/ldp": {
-      "path-to-regexp": "6.3.0"
+      "path-to-regexp": "6.3.0",
+      "sharp": "0.35.6"
     },
     "@semapps/auth": {
       "bcrypt": "6.0.0"
@@ -184,9 +191,6 @@
     },
     "optimist": {
       "minimist": "0.2.4"
-    },
-    "juice": {
-      "cross-spawn": "6.0.8"
     },
     "moleculer-mail": {
       "nodemailer": "10.0.6"
@@ -201,6 +205,9 @@
     },
     "external-editor": {
       "tmp": "0.2.7"
+    },
+    "email-templates": {
+      "juice": "11.1.1"
     }
   },
   "devDependencies": {

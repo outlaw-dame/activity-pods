@@ -1,7 +1,7 @@
 import urlJoin from 'url-join';
 import { MIME_TYPES } from '@semapps/mime-types';
 import { getDatasetFromUri, hasType, isURL } from '@semapps/ldp';
-import { resolveNativeRegistrationOwner } from '../utils/sai-v23-policy.mts';
+import { resolveNativeRegistrationOwner, normalizeResourceAuthorizationBatch } from '../utils/sai-v23-policy.mts';
 
 /** The parameters the actions and the event handler read. */
 interface DataRegistrationsParams {
@@ -10,6 +10,7 @@ interface DataRegistrationsParams {
   containerUri: string;
   registeredClass: string;
   resourceUri: string;
+  authorizations?: unknown;
   options?: { shapeTreeUri?: string };
   webId: string;
 }
@@ -27,7 +28,7 @@ type Ontology = Record<string, unknown>;
 interface DataRegistrationsServiceThis {
   broker: { cacher?: unknown };
   actions: Record<
-    'getByShapeTree' | 'registerOntologyFromClass' | 'attachToContainer',
+    'getByShapeTree' | 'registerOntologyFromClass' | 'attachToContainer' | 'resolveResourceMembership',
     (params: Record<string, unknown>, opts?: { parentCtx: DataRegistrationsContext }) => Promise<unknown>
   >;
 }
@@ -233,6 +234,29 @@ export const DataRegistrationsService = {
         // This is read evidence only. A future writer must re-admit it under
         // durable mutation authority; this function grants no rights.
         return Object.freeze({ owner, registryUri, dataRegistrationUri: registration, shapeTreeUri, resourceUri });
+      }
+    },
+    // Compose the existing bounded batch policy with fresh native
+    // membership. This is not a grant, a capability, or a write receipt;
+    // future mutation admission must independently re-resolve this evidence.
+    prepareResourceAuthorizationBatch: {
+      visibility: 'protected',
+      params: { $$strict: true, shapeTreeUri: { type: 'string', max: 2048 },
+        resourceUri: { type: 'string', max: 2048 }, authorizations: { type: 'array', max: 64 } },
+      async handler(this: DataRegistrationsServiceThis, ctx: DataRegistrationsContext) {
+        const owner = await resolveNativeRegistrationOwner(ctx);
+        const shapeTreeUri = checkedIri(ctx.params.shapeTreeUri, true);
+        const batch = normalizeResourceAuthorizationBatch(owner, ctx.params.resourceUri, ctx.params.authorizations);
+        const root = await storageRoot(ctx, owner);
+        within(root, batch.resourceUri);
+        const membership = await this.actions.resolveResourceMembership({ shapeTreeUri, resourceUri: batch.resourceUri },
+          { parentCtx: ctx }) as Record<string, unknown> | undefined;
+        if (!membership || membership.owner !== owner || membership.shapeTreeUri !== shapeTreeUri ||
+            membership.resourceUri !== batch.resourceUri) refuse();
+        return Object.freeze({ owner, registryUri: within(root, membership.registryUri),
+          dataRegistrationUri: within(root, membership.dataRegistrationUri), shapeTreeUri,
+          resourceUri: batch.resourceUri, authorizations: batch.authorizations,
+          evidenceOnly: true, permissionsChanged: false });
       }
     },
     async registerOntologyFromClass(this: DataRegistrationsServiceThis, ctx: DataRegistrationsContext) {

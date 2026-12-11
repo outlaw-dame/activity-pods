@@ -54,17 +54,31 @@ describe('Mastodon-style actor key presentation', () => {
     expect(presentMainKey(input)).toBe(input);
   });
 
-  test('middleware rewrites only the HTTP read of a resource', async () => {
+  test('middleware rewrites only what an HTTP route returns', async () => {
     const middleware = ActorMainKeyMiddleware();
-    const next = jest.fn(async () => actor());
-    const internal = middleware.localAction(next, { name: 'webid.get' });
-    expect(internal).toBe(next);
+    const wrapped = middleware.localAction(async () => actor(), { name: 'ldp.api.get' });
+    const httpCtx = { meta: { originalHeaders: { accept: 'application/activity+json' } }, parentCtx: {} };
 
-    const httpGet = middleware.localAction(next, { name: 'ldp.api.get' });
-    const result = await httpGet({});
-    expect(result.publicKey.id).toBe(`${ACTOR}#main-key`);
+    expect((await wrapped(httpCtx)).publicKey.id).toBe(`${ACTOR}#main-key`);
+    // nested below another action (webid.get inside ldp.api.get, keys.*, the signer)
+    expect((await wrapped({ ...httpCtx, parentCtx: { action: { name: 'ldp.api.get' } } })).publicKey.id).toBe(
+      `${ACTOR}/keys/main`
+    );
+    // internal broker calls with no HTTP request behind them
+    expect((await wrapped({ meta: {}, parentCtx: {} })).publicKey.id).toBe(`${ACTOR}/keys/main`);
+    expect((await wrapped({})).publicKey.id).toBe(`${ACTOR}/keys/main`);
+  });
 
-    const fileGet = middleware.localAction(async () => Buffer.from('x'), { name: 'ldp.api.get' });
-    expect(Buffer.isBuffer(await fileGet({}))).toBe(true);
+  test('middleware also rewrites a JSON string result and leaves other strings and files alone', async () => {
+    const middleware = ActorMainKeyMiddleware();
+    const httpCtx = { meta: { originalHeaders: {} }, parentCtx: {} };
+    const asString = middleware.localAction(async () => JSON.stringify(actor()), { name: 'ldp.api.get' });
+    expect(JSON.parse(await asString(httpCtx)).publicKey.id).toBe(`${ACTOR}#main-key`);
+
+    const turtle = '<https://pods.example/alice> a <https://www.w3.org/ns/activitystreams#Person> .';
+    expect(await middleware.localAction(async () => turtle, { name: 'ldp.api.get' })(httpCtx)).toBe(turtle);
+
+    const file = Buffer.from('x');
+    expect(await middleware.localAction(async () => file, { name: 'ldp.api.get' })(httpCtx)).toBe(file);
   });
 });

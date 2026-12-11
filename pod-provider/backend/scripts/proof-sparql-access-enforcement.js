@@ -5,7 +5,7 @@
  * enforces WebACL on Pod datasets.
  *
  * The backend creates every Pod dataset with the Fuseki admin form
- * (dbName + dbType=tdb2), see services/core/dataset-provisioning.js. This
+ * (dbName + dbType=tdb2), see services/core/dataset-provisioning.mts. This
  * script creates one dataset that way and one from SemApps' secure assembler
  * template, writes the same data and ACL into both, then queries each one as
  * an application WebID through the X-SemappsUser header, which is how
@@ -53,7 +53,7 @@ async function call(url, init) {
 }
 
 async function createPlain(dataset) {
-  // Exactly the request dataset-provisioning.js#createDatasetViaFusekiAdmin sends.
+  // Exactly the request dataset-provisioning.mts#createDatasetViaFusekiAdmin sends.
   await call(`${FUSEKI_URL}$/datasets`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },

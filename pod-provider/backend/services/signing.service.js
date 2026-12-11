@@ -15,9 +15,31 @@ const {
   internalTokenMatches,
   readInternalToken
 } = require('../lib/internal-bearer-token.mts');
+const {
+  assertRetirementCaller,
+  assertStagingDidRetirementReleased,
+  hostedPdsEndpoint
+} = require('../lib/atproto-staging-did-retirement.mts');
+const {
+  assertAuthorizedPlcGenesis,
+  assertAuthorizedPlcTombstone,
+  assertAuthorizedPlcUpdate,
+  assertCommitForBinding,
+  decodeCanonicalBase64,
+  PLC_UPDATE_TRANSITIONS
+} = require('../lib/atproto-signing-policy.mts');
+const { validatePlcAuditLog } = require('../lib/atproto-plc-log.mts');
+const { fetchPlcAuditLog } = require('../utils/atproto-plc-submission.mts');
+const { PasswordVerifyLimiter, verifyInternalPassword } = require('../lib/internal-password-verify.mts');
+const { callRepo, hasRepoService } = require('../lib/atproto-repo/repo-router.mts');
+const { allowMockAtprotoIdentity, resolvePlcDirectory } = require('../utils/atproto-plc-directory-policy.mts');
 
-// The signing API accepts the shared internal token from either variable.
-const SIGNING_TOKEN_ENV_NAMES = ['ACTIVITYPODS_TOKEN', 'SIDECAR_TOKEN'];
+// The signing API accepts only ACTIVITYPODS_TOKEN, the sidecar -> ActivityPods
+// credential. SIDECAR_TOKEN authenticates the opposite direction (ActivityPods
+// -> sidecar) and is no longer accepted here.
+const SIGNING_TOKEN_ENV_NAMES = ['ACTIVITYPODS_TOKEN'];
+const IMF_FIXDATE_RE =
+  /^(Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4} \d{2}:\d{2}:\d{2} GMT$/;
 
 // ============================================================================
 // Utility Functions
@@ -57,6 +79,20 @@ function buildRequestTarget(method, path, query) {
   const q = query ? String(query) : '';
   const qp = q ? (q.startsWith('?') ? q : `?${q}`) : '';
   return `${method.toLowerCase()} ${path}${qp}`;
+}
+
+/**
+ * True when dateString is a canonical IMF-fixdate within maxClockSkewSeconds
+ * of now. An unparseable or non-canonical date is refused.
+ */
+function isDateWithinSkew(dateString, maxClockSkewSeconds, nowMs = Date.now()) {
+  if (typeof dateString !== 'string' || !IMF_FIXDATE_RE.test(dateString)) return false;
+  const maxSkewSeconds = Number(maxClockSkewSeconds);
+  if (!Number.isFinite(maxSkewSeconds) || maxSkewSeconds < 0) return false;
+  const parsedMs = Date.parse(dateString);
+  if (!Number.isFinite(parsedMs)) return false;
+  if (new Date(parsedMs).toUTCString() !== dateString) return false;
+  return Math.abs(nowMs - parsedMs) <= maxSkewSeconds * 1000;
 }
 
 function asArray(value) {
@@ -217,6 +253,33 @@ function signSecp256k1(privateKeyPem, dataBytes) {
   return compact.toString('base64url');
 }
 
+function keyPairToMultibase(keyPair) {
+  if (keyPair?.publicKeyMultibase) return keyPair.publicKeyMultibase;
+  const publicKeyPem = keyPair?.publicKeyPem || keyPair?.publicKey;
+  if (!publicKeyPem) throw new Error('AT public key not available');
+  return secp256k1PubkeyToMultibase(getCompressedPublicKey(publicKeyPem));
+}
+
+/** A binding is locally managed unless marked external or unmanaged (identitybindings' defaults). */
+function isLocalManagedBinding(binding) {
+  return binding.atprotoSource !== 'external' && binding.atprotoManaged !== false;
+}
+
+/** Same rule as atproto-provisioning: a managed binding with no ATProto identity yet. */
+function isUnprovisionedManagedBinding(binding) {
+  return Boolean(
+    isLocalManagedBinding(binding) &&
+    !binding.atprotoDid &&
+    !binding.atprotoHandle &&
+    !binding.atSigningKeyRef &&
+    !binding.atRotationKeyRef &&
+    !binding.repoInitialized &&
+    !binding.repoProjectionFence &&
+    binding.status !== 'suspended' &&
+    binding.status !== 'deactivated'
+  );
+}
+
 // ============================================================================
 // Moleculer Service
 // ============================================================================
@@ -236,6 +299,12 @@ module.exports = {
     assertUsableInternalTokens({ names: ['ACTIVITYPODS_TOKEN'] });
     if (!this.settings.auth.bearerToken) {
       this.logger.warn('[Signing] ACTIVITYPODS_TOKEN is not set: the internal signing API will refuse every request');
+      if (readInternalToken(['SIDECAR_TOKEN'])) {
+        this.logger.warn(
+          '[Signing] SIDECAR_TOKEN is set but is no longer accepted by the internal signing API: ' +
+            'set ACTIVITYPODS_TOKEN to the value the sidecar sends'
+        );
+      }
     }
   },
 
@@ -430,8 +499,47 @@ module.exports = {
       async handler(ctx) {
         this._auth(ctx);
 
+        // This endpoint writes a mock identity (did:plc:<slug>, <slug>.test or a caller-chosen DID and
+        // handle); real accounts are provisioned through atproto-provisioning and the PLC directory.
+        if (!allowMockAtprotoIdentity()) {
+          throw new MoleculerError(
+            'Mock ATProto identity provisioning is disabled (production, or real PLC submission enabled)',
+            403,
+            'MOCK_IDENTITY_DISABLED'
+          );
+        }
+
         const canonicalAccountId = ctx.params.canonicalAccountId;
         const webId = ctx.params.webId || canonicalAccountId;
+        if (webId !== canonicalAccountId) {
+          throw new MoleculerError(
+            'webId must match canonicalAccountId for internal ATProto provisioning',
+            403,
+            'ACCOUNT_BINDING_MISMATCH'
+          );
+        }
+        if (!isSafeHttpUrl(webId)) {
+          throw new MoleculerError(
+            'canonicalAccountId must be an HTTP(S) WebID without credentials',
+            400,
+            'INVALID_INPUT'
+          );
+        }
+
+        // Never overwrite an identity the account already has (its DID, handle
+        // or keys, an external or unmanaged identity, a suspended account):
+        // that is the repair/rotation tooling's job. Only a managed binding
+        // with no ATProto identity yet is provisioned.
+        const existing = await this._getIdentityBinding(ctx, canonicalAccountId);
+        if (existing && !isUnprovisionedManagedBinding(existing)) {
+          throw new MoleculerError(
+            'AT identity binding already exists; use the explicit repair/rotation workflow',
+            409,
+            'IDENTITY_BINDING_EXISTS',
+            { canonicalAccountId, status: existing.status || null }
+          );
+        }
+
         const slug = new URL(webId).pathname.split('/').filter(Boolean).pop() || 'account';
         const did = ctx.params.did || `did:plc:${slug}`;
         const handle = ctx.params.handle || `${slug}.test`;
@@ -481,20 +589,24 @@ module.exports = {
 
         const { canonicalAccountId, did, unsignedCommitBytesBase64, rev } = ctx.params;
 
-        let binding;
-        try {
-          binding = await ctx.call('identitybindings.getByCanonicalAccountId', { canonicalAccountId });
-        } catch (e) {
-          throw new MoleculerError('IdentityBinding lookup failed', 500, 'KEY_UNAVAILABLE', { message: e?.message });
-        }
-        if (!binding) {
-          throw new MoleculerError('IdentityBinding not found', 404, 'ACTOR_NOT_FOUND', { canonicalAccountId });
-        }
+        const binding = await this._requireManagedBinding(ctx, canonicalAccountId, 'active');
         if (!binding.atSigningKeyRef) {
           throw new MoleculerError('atSigningKeyRef not set — AT keys not yet provisioned', 422, 'KEY_UNAVAILABLE', {
             canonicalAccountId
           });
         }
+        if (!binding.atprotoDid || did !== binding.atprotoDid) {
+          throw new MoleculerError('Caller DID does not match bound DID', 400, 'INVALID_INPUT', {
+            supplied: did,
+            bound: binding.atprotoDid || null
+          });
+        }
+
+        // Only an unsigned v3 commit for this DID and revision is signed, never arbitrary bytes.
+        const commitBytes = decodeCanonicalBase64(unsignedCommitBytesBase64, 'unsignedCommitBytesBase64');
+        assertCommitForBinding({ bytes: commitBytes, did: binding.atprotoDid, rev });
+        // A real (DAG-CBOR) commit must move the repository forward: its rev must be after the stored head's.
+        if (commitBytes[0] !== 0x7b) await this._assertRevAfterRepoHead(binding.atprotoDid, rev);
 
         let keyPair;
         try {
@@ -509,19 +621,11 @@ module.exports = {
           });
         }
 
-        if (binding.atprotoDid && did !== binding.atprotoDid) {
-          throw new MoleculerError('Caller DID does not match bound DID', 400, 'INVALID_INPUT', {
-            supplied: did,
-            bound: binding.atprotoDid
-          });
-        }
-
-        const resolvedDid = binding.atprotoDid || did;
+        const resolvedDid = binding.atprotoDid;
         const keyId = `${resolvedDid}#atproto`;
 
         let signatureBase64Url;
         try {
-          const commitBytes = Buffer.from(unsignedCommitBytesBase64, 'base64');
           signatureBase64Url = signSecp256k1(privateKeyPem, commitBytes);
         } catch (e) {
           throw new MoleculerError('Commit signing failed', 500, 'SIGNING_FAILED', { message: e?.message });
@@ -553,44 +657,52 @@ module.exports = {
 
         const { canonicalAccountId, did, operationBytesBase64 } = ctx.params;
 
-        let binding;
-        try {
-          binding = await ctx.call('identitybindings.getByCanonicalAccountId', { canonicalAccountId });
-        } catch (e) {
-          throw new MoleculerError('IdentityBinding lookup failed', 500, 'KEY_UNAVAILABLE', { message: e?.message });
-        }
-        if (!binding) {
-          throw new MoleculerError('IdentityBinding not found', 404, 'ACTOR_NOT_FOUND', { canonicalAccountId });
-        }
-        if (!binding.atRotationKeyRef) {
+        const binding = await this._requireManagedBinding(ctx, canonicalAccountId, null);
+        // Only the genesis operation of a pending identity is signed here. An
+        // identity with a DID gets no generic rotation/update signing.
+        if (binding.atprotoDid) {
           throw new MoleculerError(
-            'atRotationKeyRef not set — rotation key not yet provisioned',
+            'Generic PLC rotation signing is not exposed; use an explicit state-bound rotation workflow',
+            409,
+            'PLC_TRANSITION_NOT_AUTHORIZED'
+          );
+        }
+        this._assertBindingStatus(binding, 'pending-plc');
+        if (did !== 'did:plc:pending') {
+          throw new MoleculerError('PLC genesis requires the pending DID sentinel', 400, 'INVALID_INPUT', {
+            supplied: did
+          });
+        }
+        if (!binding.atRotationKeyRef || !binding.atSigningKeyRef) {
+          throw new MoleculerError(
+            'atRotationKeyRef or atSigningKeyRef not set — keys not yet provisioned',
             422,
             'KEY_UNAVAILABLE',
             { canonicalAccountId }
           );
         }
 
-        if (binding.atprotoDid && did !== binding.atprotoDid) {
-          throw new MoleculerError('Caller DID does not match bound DID', 400, 'INVALID_INPUT', {
-            supplied: did,
-            bound: binding.atprotoDid
-          });
-        }
-
-        const resolvedDid = binding.atprotoDid || did;
-        if (!String(resolvedDid).startsWith('did:plc:')) {
-          throw new MoleculerError('PLC signing is only allowed for did:plc', 400, 'INVALID_INPUT', {
-            did: resolvedDid
-          });
-        }
+        const opBytes = decodeCanonicalBase64(operationBytesBase64, 'operationBytesBase64');
 
         let keyPair;
+        let signingKeyPair;
         try {
           keyPair = await ctx.call('keys.getAtprotoKeyPair', { keyRef: binding.atRotationKeyRef });
+          signingKeyPair = await ctx.call('keys.getAtprotoKeyPair', { keyRef: binding.atSigningKeyRef });
         } catch (e) {
           throw new MoleculerError('AT rotation key lookup failed', 500, 'KEY_UNAVAILABLE', { message: e?.message });
         }
+
+        let rotationKeyMultibase;
+        let verificationKeyMultibase;
+        try {
+          rotationKeyMultibase = keyPairToMultibase(keyPair);
+          verificationKeyMultibase = keyPairToMultibase(signingKeyPair);
+        } catch (e) {
+          throw new MoleculerError('PLC public key conversion failed', 500, 'KEY_UNAVAILABLE', { message: e?.message });
+        }
+        assertAuthorizedPlcGenesis({ bytes: opBytes, binding, rotationKeyMultibase, verificationKeyMultibase });
+
         const privateKeyPem = keyPair?.privateKeyPem || keyPair?.privateKey;
         if (!privateKeyPem) {
           throw new MoleculerError('AT rotation private key not available', 500, 'KEY_UNAVAILABLE', {
@@ -598,11 +710,11 @@ module.exports = {
           });
         }
 
+        const resolvedDid = did;
         const keyId = `${resolvedDid}#atproto-rotation-key`;
 
         let signatureBase64Url;
         try {
-          const opBytes = Buffer.from(operationBytesBase64, 'base64');
           signatureBase64Url = signSecp256k1(privateKeyPem, opBytes);
         } catch (e) {
           throw new MoleculerError('PLC op signing failed', 500, 'SIGNING_FAILED', { message: e?.message });
@@ -612,6 +724,177 @@ module.exports = {
           did: resolvedDid,
           keyId,
           signatureBase64Url,
+          algorithm: 'k256',
+          signedAt: new Date().toISOString()
+        };
+      }
+    },
+
+    /**
+     * Sign a did:plc update operation with the provider's rotation key, only for an allowlisted transition from the
+     * DID's current state (lib/atproto-signing-policy.mts, assertAuthorizedPlcUpdate). The current state is read here,
+     * from the PLC directory's audit log, and checked (lib/atproto-plc-log.mts), never taken from the caller: the
+     * operation's prev must be the CID of the latest valid operation. The caller only names the transition.
+     * A provider key rotation names the new key by its key resource (newKeyRef), which must be this account's.
+     */
+    signAtprotoPlcUpdate: {
+      params: {
+        canonicalAccountId: { type: 'string', min: 1 },
+        did: { type: 'string', pattern: /^did:plc:[a-z2-7]{24}$/ },
+        operationBytesBase64: { type: 'string', min: 1 },
+        transition: { type: 'object' },
+        newKeyRef: { type: 'string', optional: true }
+      },
+
+      async handler(ctx) {
+        this._auth(ctx);
+
+        const { canonicalAccountId, did, operationBytesBase64, transition, newKeyRef } = ctx.params;
+        if (!PLC_UPDATE_TRANSITIONS.includes(transition?.kind)) {
+          throw new MoleculerError('PLC transition is not on the allowlist', 403, 'PLC_TRANSITION_NOT_AUTHORIZED');
+        }
+        const binding = await this._requireManagedBinding(ctx, canonicalAccountId, 'active');
+        if (!binding.atprotoDid || binding.atprotoDid !== did) {
+          throw new MoleculerError('Caller DID does not match bound DID', 400, 'INVALID_INPUT', {
+            supplied: did,
+            bound: binding.atprotoDid || null
+          });
+        }
+        if (!binding.atRotationKeyRef || !binding.atSigningKeyRef) {
+          throw new MoleculerError('AT keys not yet provisioned', 422, 'KEY_UNAVAILABLE', { canonicalAccountId });
+        }
+        const opBytes = decodeCanonicalBase64(operationBytesBase64, 'operationBytesBase64');
+
+        let rotationKeyPair;
+        let commitKeyPair;
+        try {
+          rotationKeyPair = await ctx.call('keys.getAtprotoKeyPair', { keyRef: binding.atRotationKeyRef });
+          commitKeyPair = await ctx.call('keys.getAtprotoKeyPair', { keyRef: binding.atSigningKeyRef });
+        } catch (e) {
+          throw new MoleculerError('AT key lookup failed', 500, 'KEY_UNAVAILABLE');
+        }
+        let provider;
+        try {
+          provider = {
+            rotationKey: `did:key:${keyPairToMultibase(rotationKeyPair)}`,
+            commitKey: `did:key:${keyPairToMultibase(commitKeyPair)}`
+          };
+        } catch (e) {
+          throw new MoleculerError('PLC public key conversion failed', 500, 'KEY_UNAVAILABLE');
+        }
+
+        // A provider key rotation: the new key is one of this account's key resources, never a caller-supplied key.
+        let checkedTransition = transition;
+        if (transition.kind === 'rotate-provider-key') {
+          if (
+            typeof newKeyRef !== 'string' ||
+            !newKeyRef.startsWith(`${canonicalAccountId.replace(/\/+$/, '')}/`) ||
+            newKeyRef === binding.atRotationKeyRef ||
+            newKeyRef === binding.atSigningKeyRef
+          ) {
+            throw new MoleculerError('A provider key rotation needs a new key of this account', 400, 'INVALID_INPUT');
+          }
+          let newKeyPair;
+          try {
+            newKeyPair = await ctx.call('keys.getAtprotoKeyPair', { keyRef: newKeyRef });
+          } catch (e) {
+            throw new MoleculerError('AT key lookup failed', 500, 'KEY_UNAVAILABLE');
+          }
+          checkedTransition = { ...transition, newKey: `did:key:${keyPairToMultibase(newKeyPair)}` };
+        }
+
+        const current = await this._readPlcState(did);
+        assertAuthorizedPlcUpdate({ bytes: opBytes, current, transition: checkedTransition, provider });
+
+        const privateKeyPem = rotationKeyPair?.privateKeyPem || rotationKeyPair?.privateKey;
+        if (!privateKeyPem) {
+          throw new MoleculerError('AT rotation private key not available', 500, 'KEY_UNAVAILABLE');
+        }
+        let signatureBase64Url;
+        try {
+          signatureBase64Url = signSecp256k1(privateKeyPem, opBytes);
+        } catch (e) {
+          throw new MoleculerError('PLC op signing failed', 500, 'SIGNING_FAILED');
+        }
+
+        return {
+          did,
+          keyId: `${did}#atproto-rotation-key`,
+          signatureBase64Url,
+          prev: current.cid,
+          algorithm: 'k256',
+          signedAt: new Date().toISOString()
+        };
+      }
+    },
+
+    /**
+     * Sign a did:plc tombstone with the provider's rotation key, for the operator's retirement of hosted-staging
+     * DIDs only (lib/atproto-staging-did-retirement.mts). Not a transition of the user-facing update flow and never
+     * aliased to an HTTP route. Refused unless this is the verified hosted-staging provider
+     * (paper-release-mode isHostedStagingProvider) and the caller is the retirement action, itself a top-level
+     * operator call. The bytes must be exactly { type: 'plc_tombstone', prev } for the DID's current state, read here
+     * from the PLC directory's audit log (assertAuthorizedPlcTombstone); the provider rotation key must still be a
+     * rotation key of that state, and its PDS must still be this provider's (hostedPdsEndpoint).
+     */
+    signAtprotoPlcTombstone: {
+      visibility: 'public',
+      params: {
+        canonicalAccountId: { type: 'string', min: 1 },
+        did: { type: 'string', pattern: /^did:plc:[a-z2-7]{24}$/ },
+        operationBytesBase64: { type: 'string', min: 1 }
+      },
+
+      async handler(ctx) {
+        assertRetirementCaller(ctx);
+        assertStagingDidRetirementReleased();
+        this._auth(ctx);
+
+        const { canonicalAccountId, did, operationBytesBase64 } = ctx.params;
+        const binding = await this._requireManagedBinding(ctx, canonicalAccountId, null);
+        if (!binding.atprotoDid || binding.atprotoDid !== did) {
+          throw new MoleculerError('Caller DID does not match bound DID', 400, 'INVALID_INPUT');
+        }
+        if (!binding.atRotationKeyRef) {
+          throw new MoleculerError('AT rotation key not yet provisioned', 422, 'KEY_UNAVAILABLE');
+        }
+        const opBytes = decodeCanonicalBase64(operationBytesBase64, 'operationBytesBase64');
+
+        let rotationKeyPair;
+        let rotationKey;
+        try {
+          rotationKeyPair = await ctx.call('keys.getAtprotoKeyPair', { keyRef: binding.atRotationKeyRef });
+          rotationKey = `did:key:${keyPairToMultibase(rotationKeyPair)}`;
+        } catch (e) {
+          throw new MoleculerError('AT key lookup failed', 500, 'KEY_UNAVAILABLE');
+        }
+
+        const current = await this._readPlcState(did);
+        // The release can be withdrawn while the directory is read: check it again just before signing.
+        assertStagingDidRetirementReleased();
+        // Only a DID still hosted here: one the user moved to another PDS (keeping this key) is theirs, not ours.
+        assertAuthorizedPlcTombstone({
+          bytes: opBytes,
+          current,
+          provider: { rotationKey },
+          pdsEndpoint: hostedPdsEndpoint(canonicalAccountId)
+        });
+
+        const privateKeyPem = rotationKeyPair?.privateKeyPem || rotationKeyPair?.privateKey;
+        if (!privateKeyPem) {
+          throw new MoleculerError('AT rotation private key not available', 500, 'KEY_UNAVAILABLE');
+        }
+        let signatureBase64Url;
+        try {
+          signatureBase64Url = signSecp256k1(privateKeyPem, opBytes);
+        } catch (e) {
+          throw new MoleculerError('PLC op signing failed', 500, 'SIGNING_FAILED');
+        }
+        return {
+          did,
+          keyId: `${did}#atproto-rotation-key`,
+          signatureBase64Url,
+          prev: current.cid,
           algorithm: 'k256',
           signedAt: new Date().toISOString()
         };
@@ -700,30 +983,59 @@ module.exports = {
       async handler(ctx) {
         this._auth(ctx);
 
-        const { canonicalAccountId, password } = ctx.params;
-        const account = await ctx.call('auth.account.findByWebId', { webId: canonicalAccountId });
-
-        if (!account) {
-          ctx.meta.$statusCode = 404;
-          return { ok: false, reason: 'account_not_found' };
-        }
-
-        try {
-          await ctx.call('auth.account.verify', {
-            username: account.username,
-            password
-          });
-
-          return { ok: true, scope: 'full' };
-        } catch (error) {
-          ctx.meta.$statusCode = 401;
-          return { ok: false, reason: 'invalid_password' };
-        }
+        // An unknown account and a wrong password get the same 401, and
+        // failures are rate limited per account (lib/internal-password-verify).
+        this.passwordVerifyLimiter ??= new PasswordVerifyLimiter();
+        return verifyInternalPassword(ctx, this.passwordVerifyLimiter);
       }
     }
   },
 
   methods: {
+    /**
+     * The DID's current PLC state, read from the configured directory's audit log and checked. The directory is the
+     * one PLC submission uses (APODS_ATPROTO_PLC_DIRECTORY_URL).
+     */
+    async _readPlcState(did) {
+      let log;
+      try {
+        log = await fetchPlcAuditLog({
+          directory: resolvePlcDirectory(),
+          did,
+          timeoutMs: Number(process.env.APODS_ATPROTO_PLC_HTTP_TIMEOUT_MS) || 10000
+        });
+      } catch (e) {
+        throw new MoleculerError('The PLC directory could not be read', 503, 'PLC_DIRECTORY_UNAVAILABLE', {
+          retryable: true,
+          reason: e?.message || null
+        });
+      }
+      return validatePlcAuditLog(did, log);
+    },
+
+    /**
+     * Refuse a commit whose rev is not after the DID's repository head (plan v2 §2.4 step 3). A DID with no
+     * repository in this deployment's atproto-repo shards (none deployed, or not created yet) has no head to compare.
+     * The head is read without the caller's metadata, so the bearer token is not passed on.
+     */
+    async _assertRevAfterRepoHead(did, rev) {
+      const broker = this.broker;
+      if (!broker || !broker.registry || !hasRepoService(broker)) return;
+      let head;
+      try {
+        head = await callRepo(broker, broker, 'getHead', { did });
+      } catch (e) {
+        if (e?.type === 'RepoNotFound' || e?.type === 'InvalidDid') return;
+        throw new MoleculerError('Repository head is unavailable', 503, 'REPO_HEAD_UNAVAILABLE', { retryable: true });
+      }
+      if (typeof head?.rev !== 'string' || !(rev > head.rev)) {
+        throw new MoleculerError('Commit revision is not after the repository head', 409, 'REV_NOT_AFTER_HEAD', {
+          rev,
+          head: head?.rev ?? null
+        });
+      }
+    },
+
     _auth(ctx) {
       const auth = ctx.meta?.$headers?.authorization || ctx.meta?.$headers?.Authorization;
       if (!auth || !String(auth).startsWith('Bearer ')) {
@@ -732,6 +1044,46 @@ module.exports = {
       const token = String(auth).slice(7);
       if (!internalTokenMatches(token, this.settings.auth.bearerToken)) {
         throw new MoleculerError('Invalid bearer token', 403, 'AUTH_FAILED');
+      }
+    },
+
+    async _getIdentityBinding(ctx, canonicalAccountId) {
+      try {
+        return await ctx.call('identitybindings.getByCanonicalAccountId', { canonicalAccountId });
+      } catch (e) {
+        throw new MoleculerError('IdentityBinding lookup failed', 500, 'KEY_UNAVAILABLE', { message: e?.message });
+      }
+    },
+
+    /**
+     * The account's binding, refused unless it is this account's and locally
+     * managed, and (when expectedStatus is given) in that status.
+     */
+    async _requireManagedBinding(ctx, canonicalAccountId, expectedStatus) {
+      const binding = await this._getIdentityBinding(ctx, canonicalAccountId);
+      if (!binding) {
+        throw new MoleculerError('IdentityBinding not found', 404, 'ACTOR_NOT_FOUND', { canonicalAccountId });
+      }
+      if (
+        binding.canonicalAccountId !== canonicalAccountId ||
+        (binding.webId != null && binding.webId !== canonicalAccountId)
+      ) {
+        throw new MoleculerError('Identity binding account mismatch', 403, 'IDENTITY_BINDING_MISMATCH');
+      }
+      if (!isLocalManagedBinding(binding)) {
+        throw new MoleculerError('AT identity is not locally managed', 403, 'IDENTITY_BINDING_NOT_MANAGED');
+      }
+      if (expectedStatus) this._assertBindingStatus(binding, expectedStatus);
+      return binding;
+    },
+
+    // Every binding the identity binding store writes has a status. A binding
+    // object with none (an in-process fixture) is not refused for it.
+    _assertBindingStatus(binding, expectedStatus) {
+      if (binding.status != null && binding.status !== expectedStatus) {
+        throw new MoleculerError(`AT identity binding is not ${expectedStatus}`, 403, 'IDENTITY_BINDING_INACTIVE', {
+          status: binding.status
+        });
       }
     },
 
@@ -851,11 +1203,7 @@ module.exports = {
     },
 
     _validateDateSkew(dateStr) {
-      const t = Date.parse(dateStr);
-      if (Number.isNaN(t)) return true; // Hardened separately by PR #81.
-      const now = Date.now();
-      const skewMs = Math.abs(now - t);
-      return skewMs <= this.settings.limits.maxClockSkewSeconds * 1000;
+      return isDateWithinSkew(dateStr, this.settings.limits.maxClockSkewSeconds);
     },
 
     async _signOne(ctx, actorUri, keyId, privateKeyPem, r) {

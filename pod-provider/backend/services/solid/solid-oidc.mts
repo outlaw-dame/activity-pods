@@ -1,0 +1,380 @@
+import path from 'path';
+import crypto from 'node:crypto';
+import { createRequire } from 'node:module';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import Redis from 'ioredis';
+import { delay } from '@semapps/ldp';
+import moleculerWeb from 'moleculer-web';
+import fetch from 'node-fetch';
+import type { Interaction } from 'oidc-provider';
+import { verifySolidDpop } from '../../utils/solid-dpop-verifier.mts';
+
+/** moleculer-web's errors, as the actions and the methods use them. Its declarations give the constructor a second parameter. */
+interface WebErrorsUsed {
+  UnAuthorizedError: new (type: string) => Error;
+  ERR_INVALID_TOKEN: string;
+  ERR_NO_TOKEN: string;
+}
+/** An OIDC provider configuration, as config/oidc.js builds it and the service completes it. */
+type OidcConfiguration = Record<string, unknown> & {
+  adapter?: (name: string) => unknown;
+  clientBasedCORS?: (ctx: unknown, origin: string, client: unknown) => boolean;
+};
+/** A verified Solid-OIDC ID token, as jwk.verifyToken answers it. */
+interface TokenPayload {
+  webid?: string;
+  azp?: string;
+}
+/** The account a login is completed for, as the gateway's authentication sets it. */
+interface LoginUser {
+  webId?: string;
+  azp?: unknown;
+}
+/** An HTTP request, as the actions and the methods read it. */
+type OidcRequest = IncomingMessage & {
+  headers: { authorization?: string; dpop?: string; signature?: string };
+  originalUrl?: string;
+  $params: Record<string, string | undefined>;
+  $ctx: { meta: { user?: LoginUser; webId?: string } };
+};
+/** The parameters of authenticate and authorize, as the gateway passes them. */
+interface AuthParams {
+  route: unknown;
+  req: OidcRequest;
+  res: ServerResponse;
+}
+/** The parts of a Moleculer Context the actions use. */
+interface OidcContext {
+  params: AuthParams;
+  meta: { webId?: string; dpopVerified?: boolean; tokenPayload?: TokenPayload; impersonatedUser?: string };
+  call: <T = unknown>(action: string, params: Record<string, unknown>) => Promise<T>;
+}
+/** The parts of the OIDC provider the service uses. */
+interface OidcProvider {
+  proxy: boolean;
+  callback: () => unknown;
+  interactionDetails: (req: OidcRequest, res: ServerResponse) => Promise<Interaction>;
+  interactionResult: (
+    req: OidcRequest,
+    res: ServerResponse,
+    result: Record<string, unknown>,
+    options?: { mergeWithLastSubmission?: boolean }
+  ) => Promise<string>;
+}
+/** The parts of the service the actions, the methods and the lifecycle handlers use. */
+interface SolidOidcServiceThis {
+  settings: { baseUrl: string; frontendUrl: string; redisUrl: string; cookieSecret: string };
+  broker: { call: <T = unknown>(action: string, params?: Record<string, unknown>) => Promise<T> };
+  dpopRedis: Redis | null;
+  oidc: OidcProvider | null;
+  verifyDpopRequest: (req: OidcRequest, token: string, payload: TokenPayload) => Promise<void>;
+  browserInteraction: (req: OidcRequest, res: ServerResponse, submit: boolean) => Promise<void>;
+}
+
+const { Errors: E } = moleculerWeb as unknown as { Errors: WebErrorsUsed };
+// The OIDC configuration, its Redis adapter, config/config.js and the local Paper candidates are still CommonJS.
+const require = createRequire(import.meta.url);
+const RedisAdapter = require('../../config/oidc-adapter.js') as new (name: string, client: Redis) => unknown;
+const baseConfig = require('../../config/oidc.js') as (
+  settings: SolidOidcServiceThis['settings'],
+  privateJwk: unknown
+) => OidcConfiguration;
+const CONFIG = require('../../config/config.js') as {
+  BASE_URL: string;
+  FRONTEND_URL: string;
+  REDIS_OIDC_PROVIDER_URL: string;
+  COOKIE_SECRET: string;
+};
+const { allowedOrigin } = require('../../config/oidc-cors-policy.js') as {
+  allowedOrigin: (origin: string, client: unknown, options?: { allowLocalhost?: boolean }) => boolean;
+};
+
+const { paperAppAccess, installPaperOidcAdmission } = require('../../candidates/local-paper-app-access.js') as {
+  paperAppAccess: (
+    broker: SolidOidcServiceThis['broker'],
+    owner: string | undefined,
+    clientId: string | undefined,
+    issuer: string
+  ) => Promise<boolean>;
+  installPaperOidcAdmission: (
+    config: OidcConfiguration,
+    options: { broker: SolidOidcServiceThis['broker']; issuer: string; AccessDenied: unknown }
+  ) => void;
+};
+
+const localSignupApp = (
+  require('../../candidates/local-signup-app.js') as { createLocalSignupApp: () => { appUri: string } }
+).createLocalSignupApp();
+const validatedRequests = new WeakMap<OidcRequest, string>();
+
+export const SolidOidcService = {
+  name: 'solid-oidc',
+  settings: {
+    baseUrl: CONFIG.BASE_URL,
+    frontendUrl: CONFIG.FRONTEND_URL,
+    redisUrl: CONFIG.REDIS_OIDC_PROVIDER_URL,
+    cookieSecret: CONFIG.COOKIE_SECRET
+  },
+  dependencies: ['jwk', 'api'],
+  stopped(this: SolidOidcServiceThis) {
+    // The OIDC adapter and the replay check share this connection. Close it
+    // when Moleculer stops the service; otherwise restarts leak Redis sockets.
+    const client = this.dpopRedis;
+    this.dpopRedis = null;
+    if (client) client.disconnect();
+  },
+  async started(this: SolidOidcServiceThis) {
+    // Dynamically import Provider since it's an ESM module
+    const { default: Provider, errors } = await import('oidc-provider');
+
+    const { privateJwk } = await this.broker.call<{ privateJwk: unknown }>('jwk.get');
+
+    const config = baseConfig(this.settings, privateJwk);
+
+    // A remembered owner session can bypass the interactive login prompt.
+    // Check both account-claims issuance and the existing-grant path against
+    // the current native SAI registration, never against a cached grant.
+    installPaperOidcAdmission(config, {
+      broker: this.broker, issuer: this.settings.baseUrl, AccessDenied: errors.AccessDenied
+    });
+
+    const redisClient = new Redis(this.settings.redisUrl, { keyPrefix: 'oidc:' });
+    config.adapter = name => new RedisAdapter(name, redisClient);
+    this.dpopRedis = redisClient;
+
+    try {
+      // Permit a browser origin only if that resolved OAuth client's
+      // registered redirect URIs contain the exact origin. Never let one
+      // client authorize another site's origin.
+      config.clientBasedCORS = (_ctx: unknown, origin: string, client: unknown) =>
+        allowedOrigin(origin, client, {
+          allowLocalhost: process.env.NODE_ENV !== 'production'
+        });
+
+      this.oidc = new Provider(this.settings.baseUrl, config);
+
+      // Allow provider to interpret reverse proxy headers.
+      this.oidc.proxy = true;
+
+      await this.broker.call('api.addRoute', {
+        route: {
+          name: 'oidc-config',
+          path: '/.well-known/openid-configuration',
+          aliases: {
+            'GET /': 'solid-oidc.proxyConfig'
+          }
+        }
+      });
+
+      const { pathname: basePath } = new URL(this.settings.baseUrl);
+
+      await this.broker.call('api.addRoute', {
+        route: {
+          name: 'oidc-login-completed',
+          path: path.join(basePath, '/.oidc/login-completed'),
+          authentication: true,
+          bodyParsers: {
+            json: true
+          },
+          aliases: {
+            'GET /': (req: OidcRequest, res: ServerResponse, next: (error: unknown) => void) =>
+              this.browserInteraction(req, res, false).catch(next),
+            'POST /': (req: OidcRequest, res: ServerResponse, next: (error: unknown) => void) =>
+              this.browserInteraction(req, res, true).catch(next)
+          }
+        }
+      });
+
+      // The OIDC provider route must be added after all other routes, otherwise it gets overwritten
+      // TODO find out why ! Probably due to the fact it is only a middleware (adding dummy aliases doesn't help)
+      await delay(10000);
+
+      await this.broker.call('api.addRoute', {
+        route: {
+          name: 'solid-oidc',
+          path: path.join(basePath, '/.oidc/auth'),
+          // moleculer-web rewrites req.url to be relative to this route.
+          // The underlying OIDC callback already expects that relative path.
+          use: [this.oidc.callback()]
+        }
+      });
+    } catch (error) {
+      // A failed OIDC route registration must not leave an orphan Redis
+      // socket or provider reference across service restart attempts.
+      this.oidc = null;
+      if (this.dpopRedis === redisClient) this.dpopRedis = null;
+      redisClient.disconnect();
+      throw error;
+    }
+  },
+  actions: {
+    // See https://moleculer.services/docs/0.13/moleculer-web.html#Authentication
+    async authenticate(this: SolidOidcServiceThis, ctx: OidcContext) {
+      // eslint-disable-next-line @typescript-eslint/no-unused-vars -- route and res are passed though unused here
+      const { route, req, res } = ctx.params;
+      // Extract token from authorization header (do not take the Bearer part)
+      const token = req.headers.authorization && req.headers.authorization.split(' ')[1];
+      if (token) {
+        const payload = await ctx.call<TokenPayload | null | undefined>('jwk.verifyToken', { token });
+        if (payload) {
+          if (process.env.APODS_SOLID_OIDC_DPOP_ENFORCE_ENABLED === 'true') {
+            try {
+              await this.verifyDpopRequest(req, token, payload);
+              // Downstream high-value actions must distinguish a merely
+              // DPoP-shaped claim from proof verified for this HTTP request.
+              ctx.meta.dpopVerified = true;
+            } catch (_error) {
+              ctx.meta.webId = 'anon';
+              return Promise.reject(new E.UnAuthorizedError(E.ERR_INVALID_TOKEN));
+            }
+          }
+          if (!await paperAppAccess(this.broker, payload.webid, payload.azp, this.settings.baseUrl)) {
+            ctx.meta.webId = 'anon';
+            throw new E.UnAuthorizedError(E.ERR_INVALID_TOKEN);
+          }
+          ctx.meta.tokenPayload = payload;
+          ctx.meta.webId = payload.azp; // Use the WebID of the application requesting access
+          ctx.meta.impersonatedUser = payload.webid; // Used by some services which need to know the real user (Attention: webid with a i)
+          return Promise.resolve(payload);
+        }
+        // Invalid token
+        ctx.meta.webId = 'anon';
+        return Promise.reject(new E.UnAuthorizedError(E.ERR_INVALID_TOKEN));
+      }
+      // No token
+      ctx.meta.webId = 'anon';
+      return Promise.resolve(null);
+    },
+    // See https://moleculer.services/docs/0.13/moleculer-web.html#Authorization
+    async authorize(this: SolidOidcServiceThis, ctx: OidcContext) {
+      // eslint-disable-next-line @typescript-eslint/no-unused-vars -- route and res are passed though unused here
+      const { route, req, res } = ctx.params;
+      // Extract token from authorization header (do not take the Bearer part)
+      const token = req.headers.authorization && req.headers.authorization.split(' ')[1];
+      if (token) {
+        const payload = await ctx.call<TokenPayload | null | undefined>('jwk.verifyToken', { token });
+        if (payload) {
+          if (process.env.APODS_SOLID_OIDC_DPOP_ENFORCE_ENABLED === 'true') {
+            try {
+              await this.verifyDpopRequest(req, token, payload);
+            } catch (_error) {
+              ctx.meta.webId = 'anon';
+              return Promise.reject(new E.UnAuthorizedError(E.ERR_INVALID_TOKEN));
+            }
+          }
+          if (!await paperAppAccess(this.broker, payload.webid, payload.azp, this.settings.baseUrl)) {
+            ctx.meta.webId = 'anon';
+            throw new E.UnAuthorizedError(E.ERR_INVALID_TOKEN);
+          }
+          ctx.meta.tokenPayload = payload;
+          ctx.meta.webId = payload.azp; // Use the WebID of the application requesting access
+          ctx.meta.impersonatedUser = payload.webid; // Used by some services which need to know the real user (Attention: webid with a i)
+          return Promise.resolve(payload);
+        }
+        ctx.meta.webId = 'anon';
+        return Promise.reject(new E.UnAuthorizedError(E.ERR_INVALID_TOKEN));
+      }
+      ctx.meta.webId = 'anon';
+      return Promise.reject(new E.UnAuthorizedError(E.ERR_NO_TOKEN));
+    },
+    async proxyConfig(this: SolidOidcServiceThis) {
+      const res = await fetch(`${this.settings.baseUrl}.oidc/auth/.well-known/openid-configuration`);
+      if (res.ok) {
+        return await res.json();
+      } else {
+        throw new Error('OIDC server not loaded');
+      }
+    },
+  },
+  methods: {
+    async verifyDpopRequest(this: SolidOidcServiceThis, req: OidcRequest, token: string, payload: TokenPayload) {
+      if (!req || typeof req !== 'object' || typeof req.method !== 'string' ||
+          !req.headers || typeof req.headers.dpop !== 'string' ||
+          !this.dpopRedis) throw new Error('DPoP request proof is required');
+
+      // A proxy must supply a relative request target. Never let an
+      // attacker-supplied absolute or scheme-relative URL choose the DPoP
+      // audience through req.originalUrl.
+      const requestPath = req.originalUrl || req.url;
+      if (typeof requestPath !== 'string' ||
+          requestPath.length > 4096 || !requestPath.startsWith('/') ||
+          requestPath.startsWith('//') || requestPath.includes('\\')) {
+        throw new Error('Invalid DPoP request target');
+      }
+      const base = new URL(this.settings.baseUrl);
+      const targetUrl = new URL(requestPath, base);
+      if (base.protocol !== 'https:' || targetUrl.origin !== base.origin) {
+        throw new Error('Invalid external DPoP origin');
+      }
+      const target = targetUrl.toString();
+      // The same request may go through both middleware functions.
+      // Don't treat its second authorization check as a replay.
+      const fingerprint = crypto.createHash('sha256')
+        .update(token).update('\0')
+        .update(req.headers.dpop).update('\0')
+        .update(req.method).update('\0')
+        .update(target).digest('hex');
+      if (validatedRequests.get(req) === fingerprint) return;
+
+      await verifySolidDpop({
+        proof: req.headers.dpop, idToken: token, verifiedToken: payload,
+        method: req.method, targetUrl: target,
+        expectedIssuer: this.settings.baseUrl,
+        reserveReplay: async (key: string, ttl: number) => {
+          // Share the OIDC provider's Redis connection and use an atomic
+          // SET NX so every Moleculer replica sees the same replay ledger.
+          const result = await (this.dpopRedis as Redis).set(
+            'atproto:dpop:replay:' + key, '1', 'EX', ttl, 'NX'
+          );
+          return result === 'OK';
+        }
+      });
+      // Keep only a fixed-size fingerprint on the short-lived request.
+      // Raw bearer tokens and signed proofs must not remain in a cache.
+      validatedRequests.set(req, fingerprint);
+    },
+    async browserInteraction(this: SolidOidcServiceThis, req: OidcRequest, res: ServerResponse, submit: boolean) {
+      const interaction = await (this.oidc as OidcProvider).interactionDetails(req, res);
+      if (interaction.prompt?.name !== 'login' || interaction.result) {
+        throw new E.UnAuthorizedError(E.ERR_INVALID_TOKEN);
+      }
+      res.setHeader('Cache-Control', 'no-store');
+      if (!submit) {
+        const login = new URL('login', this.settings.frontendUrl);
+        login.searchParams.set('interaction_id', interaction.uid);
+        login.searchParams.set('client_id', interaction.params.client_id as string);
+        login.searchParams.set('redirect', interaction.returnTo);
+        if (interaction.params.is_signup === 'true' && req.$params.enrolled !== '1') {
+          login.searchParams.set('signup', 'true');
+          if (process.env.NODE_ENV === 'test' && process.env.PAPER_BROWSER_ENROLLMENT_DISPOSABLE === 'confirmed' &&
+              interaction.params.client_id === localSignupApp.appUri) login.searchParams.set('verified_signup', '1');
+        }
+        res.writeHead(303, { Location: login.href });
+      } else {
+        const { user, webId } = req.$ctx.meta;
+        if (!user?.webId || user.webId !== webId || user.azp || req.headers.signature ||
+            req.$params.interactionId !== interaction.uid ||
+            !await paperAppAccess(this.broker, webId, interaction.params.client_id, this.settings.baseUrl)) {
+          throw new E.UnAuthorizedError(E.ERR_INVALID_TOKEN);
+        }
+        // Serialize concurrent submissions across replicas. If the write has
+        // an unknown outcome, the browser can start a new authorization.
+        const ttl = interaction.exp - Math.floor(Date.now() / 1000);
+        if (!Number.isSafeInteger(ttl) || ttl < 1 || ttl > 10800 ||
+            await (this.dpopRedis as Redis).set('login-completion:' + interaction.uid, '1', 'EX', ttl, 'NX') !== 'OK') {
+          throw new E.UnAuthorizedError(E.ERR_INVALID_TOKEN);
+        }
+        const returnTo = await (this.oidc as OidcProvider).interactionResult(req, res, {
+          login: { accountId: webId, remember: true }
+        }, { mergeWithLastSubmission: false });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ returnTo }));
+        return;
+      }
+      res.end();
+    }
+  }
+};
+
+// Moleculer's service loader reads the default export.
+export default SolidOidcService;

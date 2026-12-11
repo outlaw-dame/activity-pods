@@ -10,7 +10,7 @@ jest.mock('@semapps/webfinger', () => ({
 }));
 
 const path = require('path');
-const webfinger = require(path.resolve(__dirname, '../services/core/webfinger'));
+const { ProviderWebfingerService: webfinger } = require(path.resolve(__dirname, '../services/core/webfinger.mts'));
 
 function makeCtxWithIntents(intentLinks, throwInstead = false) {
   return {

@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { smoke } from './smoke-pod-provider.mjs';
+import { smoke, expectedSignup } from './smoke-pod-provider.mjs';
 
 function provider(overrides = {}) {
   const server = createServer((req, res) => {
@@ -89,6 +89,40 @@ test('closed-signup smoke rejects misleading, missing or duplicate capability', 
 });
 test('closed-signup smoke rejects stale-cacheable capability advertisement', async () => {
   await assert.rejects(run(await provider({ '/.well-known/provider-capabilities': send => send(200, { capabilities: [{ id: 'provider.account.provisioning', status: 'disabled' }], security: { failClosed: true } }) }), closed), /must not be cached/);
+});
+
+// The verified hosted-staging provider opens /auth/signup: NodeInfo must say
+// so, while the separate app-driven provisioning capability stays disabled.
+const open = { expectSignup: 'open' };
+const nodeinfo = openRegistrations => ({
+  '/nodeinfo/2.1': send => send(200, { software: { name: 'activitypods' }, protocols: ['activitypub'], openRegistrations })
+});
+test('open-signup smoke passes against a hosted-staging provider advertising open registrations', async () => {
+  assert.equal((await run(await provider(nodeinfo(true)), open)).length, 6);
+});
+test('open-signup smoke rejects closed or missing NodeInfo registration policy', async () => {
+  for (const openRegistrations of [false, undefined, 'true']) {
+    await assert.rejects(run(await provider(nodeinfo(openRegistrations)), open), /open registrations/);
+  }
+});
+test('open-signup smoke still requires the app-driven provisioning capability to stay disabled', async () => {
+  for (const capabilities of [[], [{ id: 'provider.account.provisioning', status: 'enabled' }]]) {
+    await assert.rejects(run(await provider({ ...nodeinfo(true), '/.well-known/provider-capabilities': send => send(200, { capabilities, security: { failClosed: true } }, 'application/json', { 'cache-control': 'no-store' }) }), open), /account provisioning/);
+  }
+});
+test('closed-signup smoke rejects a provider advertising open registrations', async () => {
+  await assert.rejects(run(await provider(nodeinfo(true)), { expectSignup: 'closed' }), /closed registrations/);
+  await assert.rejects(run(await provider(nodeinfo(true)), closed), /closed registrations/);
+});
+test('signup expectation comes from EXPECT_SIGNUP or the older REQUIRE_CLOSED_SIGNUP', async () => {
+  assert.equal(expectedSignup({}), '');
+  assert.equal(expectedSignup({ EXPECT_SIGNUP: 'open' }), 'open');
+  assert.equal(expectedSignup({ EXPECT_SIGNUP: 'closed' }), 'closed');
+  assert.equal(expectedSignup({ REQUIRE_CLOSED_SIGNUP: 'true' }), 'closed');
+  assert.equal(expectedSignup({ REQUIRE_CLOSED_SIGNUP: 'false' }), '');
+  assert.throws(() => expectedSignup({ EXPECT_SIGNUP: 'yes' }), /EXPECT_SIGNUP/);
+  assert.throws(() => expectedSignup({ EXPECT_SIGNUP: 'open', REQUIRE_CLOSED_SIGNUP: 'true' }), /contradicts/);
+  await assert.rejects(smoke({ base: 'https://pods.example.org', log: () => {}, expectSignup: 'maybe' }), /expectSignup/);
 });
 
 test('waits for the NodeInfo backing service and OIDC routes, not just discovery', async () => {

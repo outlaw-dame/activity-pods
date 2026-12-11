@@ -1,8 +1,40 @@
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+
+// The ATProto identity goes through the real provisioning, repository and signing code: a signed genesis commit in a
+// real per-Pod SQLite repository, read back and verified. Only the PLC directory submitter is stubbed (no network);
+// the directory is a loopback sandbox, never the public one. Read when the services load.
+const TOKEN = 'u'.repeat(64);
+const REPO_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'unified-account-repo-'));
+process.env.ATPROTO_REPO_DIR = REPO_DIR;
+process.env.ACTIVITYPODS_TOKEN = TOKEN;
+process.env.APODS_ATPROTO_PLC_DIRECTORY_URL = 'http://127.0.0.1:2582';
+// With real PLC submission a handle needs a public domain (reserved test TLDs are refused).
+process.env.APODS_ATPROTO_HANDLE_DOMAIN = 'pod.example.org';
+delete process.env.APODS_ATPROTO_LOCAL_PDS_BASE_URL;
+delete process.env.ATPROTO_PLC_DIRECTORY_URL;
+delete process.env.APODS_ATPROTO_ENABLE_PLC_SUBMISSION;
+delete process.env.ATPROTO_REPO_SHARDS;
+delete process.env.ATPROTO_REPO_SHARD_ID;
+delete process.env.SEMAPPS_MOLECULER_MODE;
+
 const { ServiceBroker } = require('moleculer');
+const { readCarWithRoot, verifyRepoCar } = require('@atproto/repo');
+const signingSchema = require('../services/signing.service');
+const { AtprotoRepoService } = require('../services/core/atproto-repo.service.mts');
+const { callRepo } = require('../lib/atproto-repo/repo-router.mts');
+
+// The unified-identity policy requires one canonical https WebID that is also the ActivityPub actor.
+const WEBID = 'https://pod.example.org/alice';
 
 describe('unified-account service', () => {
   let broker;
   let accountCreateCalls = 0;
+  const keyPairs = new Map();
+  const plcSubmissions = [];
+  let bindingStore = {};
   const approvedApp = {
     clientId: 'https://memory.example/app',
     bearerTokens: ['memory-signup-token'],
@@ -53,7 +85,7 @@ describe('unified-account service', () => {
   }
 
   beforeAll(async () => {
-    broker = new ServiceBroker({ logger: false });
+    broker = new ServiceBroker({ logger: false, nodeID: 'unified-account-test' });
 
     broker.createService({
       name: 'api',
@@ -91,7 +123,7 @@ describe('unified-account service', () => {
         create: async ctx => {
           accountCreateCalls += 1;
           return {
-            canonicalAccountId: 'http://localhost:3000/alice/profile/card#me',
+            canonicalAccountId: WEBID,
             username: ctx.params.username,
             email: ctx.params.email,
             createdAt: new Date().toISOString(),
@@ -105,8 +137,8 @@ describe('unified-account service', () => {
       name: 'webid-provisioning',
       actions: {
         create: async () => ({
-          webId: 'http://localhost:3000/alice/profile/card#me',
-          podBaseUrl: 'http://localhost:3000/alice/'
+          webId: WEBID,
+          podBaseUrl: 'https://pod.example.org/alice/'
         })
       }
     });
@@ -115,25 +147,34 @@ describe('unified-account service', () => {
       name: 'activitypub-provisioning',
       actions: {
         provisionForAccount: async () => ({
-          actorId: 'http://localhost:3000/alice',
-          handle: '@alice@localhost',
-          inbox: 'http://localhost:3000/alice/inbox',
-          outbox: 'http://localhost:3000/alice/outbox'
+          actorId: WEBID,
+          handle: '@alice@pod.example.org',
+          inbox: 'https://pod.example.org/alice/inbox',
+          outbox: 'https://pod.example.org/alice/outbox'
         })
       }
     });
 
+    // Real secp256k1 key pairs, held by reference like the keys service does.
     broker.createService({
       name: 'keys',
       actions: {
-        generateSecp256k1Key: async () => ({
-          keyRef: `key:${Math.random().toString(36).slice(2)}`,
-          publicKeyMultibase: `zMock${Math.random().toString(36).slice(2)}`
-        })
+        generateSecp256k1Key: async () => {
+          const pair = crypto.generateKeyPairSync('ec', { namedCurve: 'secp256k1' });
+          const keyRef = `key:${crypto.randomUUID()}`;
+          keyPairs.set(keyRef, {
+            privateKeyPem: pair.privateKey.export({ type: 'pkcs8', format: 'pem' }),
+            publicKeyPem: pair.publicKey.export({ type: 'spki', format: 'pem' })
+          });
+          return { keyRef };
+        },
+        getAtprotoKeyPair: async ctx => {
+          const pair = keyPairs.get(ctx.params.keyRef);
+          if (!pair) throw new Error('KEY_NOT_FOUND');
+          return pair;
+        }
       }
     });
-
-    const bindingStore = {};
 
     broker.createService({
       name: 'identitybindings',
@@ -141,16 +182,14 @@ describe('unified-account service', () => {
         getByCanonicalAccountId: async ctx => bindingStore[ctx.params.canonicalAccountId] || null,
         upsert: async ctx => {
           const now = new Date().toISOString();
+          // Merges like the identity binding store: a partial upsert keeps the other fields.
+          const previous = bindingStore[ctx.params.canonicalAccountId] || {};
+          const defined = Object.fromEntries(Object.entries(ctx.params).filter(([, value]) => value !== undefined));
           const rec = {
+            ...previous,
+            ...defined,
             id: `binding:${ctx.params.canonicalAccountId}`,
-            canonicalAccountId: ctx.params.canonicalAccountId,
-            webId: ctx.params.webId,
-            atprotoDid: ctx.params.atprotoDid,
-            atprotoHandle: ctx.params.atprotoHandle,
-            atSigningKeyRef: ctx.params.atSigningKeyRef,
-            atRotationKeyRef: ctx.params.atRotationKeyRef,
-            status: ctx.params.status,
-            createdAt: bindingStore[ctx.params.canonicalAccountId]?.createdAt || now,
+            createdAt: previous.createdAt || now,
             updatedAt: now
           };
           bindingStore[ctx.params.canonicalAccountId] = rec;
@@ -171,19 +210,40 @@ describe('unified-account service', () => {
       }
     });
 
+    // The real signing handlers (the schema's started() registers HTTP routes, which this broker has no gateway for).
+    const signingThis = () => ({
+      settings: { ...signingSchema.settings, auth: { bearerToken: TOKEN } },
+      ...signingSchema.methods,
+      broker
+    });
     broker.createService({
       name: 'signing',
       actions: {
-        getAtprotoPublicKey: async ctx => ({
-          canonicalAccountId: ctx.params.canonicalAccountId,
-          purpose: ctx.params.purpose,
-          publicKeyMultibase: `zMockPublicKey-${ctx.params.purpose}`
-        })
+        signAtprotoCommit: ctx => signingSchema.actions.signAtprotoCommit.handler.call(signingThis(), ctx),
+        getAtprotoPublicKey: ctx => signingSchema.actions.getAtprotoPublicKey.handler.call(signingThis(), ctx)
       }
     });
 
-    broker.createService(require('../services/core/atproto-provisioning'));
-    broker.createService(require('../services/unified-account.service'));
+    // The PLC directory submitter (atproto-plc-submitter) builds and submits the signed genesis operation; its own
+    // tests cover that against a directory. Here it answers a did:plc confirmed by the directory.
+    broker.createService({
+      name: 'atproto-plc-submitter',
+      actions: {
+        buildAndEnqueue: async ctx => {
+          const digest = crypto.createHash('sha256').update(ctx.params.canonicalAccountId).digest();
+          let did = 'did:plc:';
+          for (let i = 0; did.length < 32; i += 1) did += 'abcdefghijklmnopqrstuvwxyz234567'[digest[i] % 32];
+          plcSubmissions.push({ ...ctx.params, did });
+          return { did };
+        },
+        submit: async () => ({ status: 'confirmed' })
+      }
+    });
+
+    broker.createService(AtprotoRepoService);
+
+    broker.createService(require('../services/core/atproto-provisioning.mts').AtprotoProvisioningService);
+    broker.createService(require('../services/unified-account.service.mts').UnifiedAccountService);
     broker.createService(require('../services/unified-account-api.service'));
 
     await broker.start();
@@ -191,6 +251,7 @@ describe('unified-account service', () => {
 
   afterAll(async () => {
     await broker.stop();
+    fs.rmSync(REPO_DIR, { recursive: true, force: true });
   });
 
   test('creates one unified account usable for Solid, ActivityPub, and ATProto', async () => {
@@ -200,22 +261,44 @@ describe('unified-account service', () => {
     });
 
     expect(result).toBeDefined();
-    expect(result.canonicalAccountId).toBe('http://localhost:3000/alice/profile/card#me');
-    expect(result.webId).toBe('http://localhost:3000/alice/profile/card#me');
+    expect(result.canonicalAccountId).toBe(WEBID);
+    expect(result.webId).toBe(WEBID);
 
     expect(result.solid).toEqual({
-      webId: 'http://localhost:3000/alice/profile/card#me',
-      podBaseUrl: 'http://localhost:3000/alice/'
+      webId: WEBID,
+      podBaseUrl: 'https://pod.example.org/alice/'
     });
 
-    expect(result.activitypub.actorId).toBe('http://localhost:3000/alice');
-    expect(result.activitypub.handle).toBe('@alice@localhost');
+    expect(result.activitypub.actorId).toBe(WEBID);
+    expect(result.activitypub.handle).toBe('@alice@pod.example.org');
 
-    expect(result.atproto.did.startsWith('did:plc:')).toBe(true);
-    expect(result.atproto.handle.endsWith('.test')).toBe(true);
+    expect(result.atproto.did).toMatch(/^did:plc:[a-z2-7]{24}$/);
+    expect(result.atproto.handle).toBe('alice.pod.example.org');
     expect(result.atproto.repoInitialized).toBe(true);
 
     expect(result.provisioning.state).toBe('completed');
+
+    // The genesis operation went to the PLC submitter with the Pod's PDS, and the repository is a real signed one.
+    expect(plcSubmissions).toEqual([
+      expect.objectContaining({ canonicalAccountId: result.canonicalAccountId, did: result.atproto.did })
+    ]);
+    expect(plcSubmissions[0]).toMatchObject({ handle: 'alice.pod.example.org', pdsEndpoint: 'https://pod.example.org' });
+    const binding = bindingStore[result.canonicalAccountId];
+    expect(binding).toMatchObject({ atprotoDid: result.atproto.did, repoInitialized: true, status: 'active' });
+    const chunks = [];
+    for await (const chunk of await callRepo(broker, broker, 'getRepo', { did: result.atproto.did })) {
+      chunks.push(Buffer.from(chunk));
+    }
+    const bytes = Buffer.concat(chunks);
+    const { root } = await readCarWithRoot(bytes);
+    expect(root.toString()).toBe(binding.repoRootCid);
+    const commitKey = await broker.call(
+      'signing.getAtprotoPublicKey',
+      { canonicalAccountId: result.canonicalAccountId, purpose: 'commit' },
+      { meta: { $headers: { authorization: `Bearer ${TOKEN}` } } }
+    );
+    const verified = await verifyRepoCar(bytes, result.atproto.did, `did:key:${commitKey.publicKeyMultibase}`);
+    expect(verified.commit.rev).toBe(binding.repoRev);
   });
 
   test('rejects orchestrator calls without an account provisioning grant', async () => {
@@ -302,7 +385,7 @@ describe('unified-account service', () => {
       }
     );
 
-    expect(result.canonicalAccountId).toBe('http://localhost:3000/alice/profile/card#me');
+    expect(result.canonicalAccountId).toBe(WEBID);
     expect(result.atproto.repoInitialized).toBe(true);
   });
 

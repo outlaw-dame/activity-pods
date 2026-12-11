@@ -674,9 +674,13 @@ export const OauthApiService = {
           error.data
         );
       }
-      const status = Number.isFinite(Number(error && error.code)) ? Number(error!.code) : 500;
-      const type = typeof (error && error.type) === 'string' ? error!.type as string : 'OAUTH_REQUEST_FAILED';
-      return new MoleculerError(sanitizeErrorMessage(error && error.message), status, type);
+      // A rejection with no error at all (null, undefined) is an unknown error too.
+      if (!error) {
+        return new MoleculerError(sanitizeErrorMessage(undefined), 500, 'OAUTH_REQUEST_FAILED');
+      }
+      const status = Number.isFinite(Number(error.code)) ? Number(error.code) : 500;
+      const type = typeof error.type === 'string' ? error.type : 'OAUTH_REQUEST_FAILED';
+      return new MoleculerError(sanitizeErrorMessage(error.message), status, type);
     },
 
     requireInternalAuth(this: OauthApiServiceThis, ctx: OauthApiContext) {

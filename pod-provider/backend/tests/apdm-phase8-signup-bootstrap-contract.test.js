@@ -8,7 +8,7 @@ const path = require('path');
 // must not repeat the legacy O(accounts) compatibility walk.
 const AUTH_SOURCE = fs.readFileSync(path.join(__dirname, '../services/core/auth.js'), 'utf8');
 const IDENTITY_SOURCE = fs.readFileSync(path.join(__dirname, '../services/utils/signup-identity-provisioning.js'), 'utf8');
-const API_SOURCE = fs.readFileSync(path.join(__dirname, '../services/api.js'), 'utf8');
+const API_SOURCE = fs.readFileSync(path.join(__dirname, '../services/api.mts'), 'utf8');
 const BLOCKED_SOURCE = fs.readFileSync(
   path.join(__dirname, '../services/activitypub-blocked-collection.service.mts'),
   'utf8'

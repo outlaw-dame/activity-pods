@@ -424,7 +424,7 @@ export const PasskeysApiService = {
         return { ok: false, reason: 'invalid WEBAUTHN_ORIGIN/SEMAPPS_FRONTEND_URL configuration' };
       }
 
-      const isLocalhost = ['localhost', '127.0.0.1', '::1'].includes(parsedOrigin.hostname);
+      const isLocalhost = ['localhost', '127.0.0.1', '[::1]'].includes(parsedOrigin.hostname);
 
       if (parsedOrigin.protocol !== 'https:' && !isLocalhost) {
         return { ok: false, reason: 'WEBAUTHN_ORIGIN must use https in non-local environments' };

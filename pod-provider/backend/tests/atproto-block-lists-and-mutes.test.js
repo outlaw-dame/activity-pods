@@ -16,7 +16,7 @@ jest.mock('../config/config', () => ({
   FRONTEND_URL: 'https://app.example/'
 }));
 
-const userSettings = require('../services/dashboard/user-settings-api.service');
+const { UserSettingsApiService: userSettings } = require('../services/dashboard/user-settings-api.service.mts');
 const {
   AtprotoBlockEnforcementService: enforcementDefinition
 } = require('../services/atproto-block-enforcement.service.mts');

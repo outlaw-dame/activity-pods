@@ -6,9 +6,9 @@ This checklist guides integration of the four FEP-4adb services into ActivityPod
 
 Create/verify these four service files exist in `/pod-provider/backend/services/core/`:
 
-- [ ] `fep-4adb-dereferencer.js` (406 lines)
+- [ ] `fep-4adb-dereferencer.mts` (406 lines)
 - [ ] `fep-4adb-webfinger.mts` (134 lines)
-- [ ] `fep-4adb-processor.js` (360 lines)
+- [ ] `fep-4adb-processor.mts` (360 lines)
 - [ ] `fep-4adb-outbound.mts` (340 lines)
 
 ## Step 1: Register Services with Broker
@@ -20,9 +20,9 @@ Create/verify these four service files exist in `/pod-provider/backend/services/
 const broker = new ServiceBroker({...});
 
 // Load all core services including FEP-4adb
-broker.loadService('./services/core/fep-4adb-dereferencer.js');
+broker.loadService('./services/core/fep-4adb-dereferencer.mts');
 broker.loadService('./services/core/fep-4adb-webfinger.mts');
-broker.loadService('./services/core/fep-4adb-processor.js');
+broker.loadService('./services/core/fep-4adb-processor.mts');
 broker.loadService('./services/core/fep-4adb-outbound.mts');
 
 // Or use glob pattern if available:

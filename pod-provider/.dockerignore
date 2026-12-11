@@ -5,6 +5,7 @@ backend/actors
 backend/uploads
 backend/exports
 backend/jwt
+backend/data
 
 frontend/.yalc
 

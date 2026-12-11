@@ -5,7 +5,7 @@ const {ServiceBroker}=require('moleculer');
 const ApiGateway=require('moleculer-web');
 const api=require('../services/unified-account-api.service');
 const provider=require('../services/provider-capabilities.service');
-const accounts=require('../services/accounts.service');
+const {AccountsService:accounts}=require('../services/accounts.service.mts');
 const wire=require('../services/utils/atproto-account-coordinator-client');
 
 const APP='https://app.paper.example/atlas';

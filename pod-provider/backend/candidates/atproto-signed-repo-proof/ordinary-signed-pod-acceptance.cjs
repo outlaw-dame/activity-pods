@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const { ServiceBroker } = require('moleculer');
 
 async function provePodData(dataset) {
-  const schema = require('../../services/core/triplestore');
+  const { ProviderTripleStoreService: schema } = require('../../services/core/triplestore.mts');
   assert.equal(schema.settings.dataset, false);
   const broker = new ServiceBroker({ logger:false, requestTimeout:5000, retryPolicy:{ enabled:false } });
   try {

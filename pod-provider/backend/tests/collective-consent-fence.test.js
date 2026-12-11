@@ -2,7 +2,7 @@
 
 const crypto = require('node:crypto');
 const { CollectiveConsentFenceService: fence } = require('../services/collective-consent-fence.service.mts');
-const authorizations = require('../services/sai/access-authorizations');
+const { AccessAuthorizationsService: authorizations } = require('../services/sai/access-authorizations.mts');
 const { AppRegistrationsService: registrations } = require('../services/sai/app-registrations.mts');
 
 const principal = 'https://provider.example/users/alice#me';

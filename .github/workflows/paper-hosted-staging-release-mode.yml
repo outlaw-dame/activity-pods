@@ -31,6 +31,14 @@ on:
       - 'pod-provider/backend/tests/paper-hosted-staging-gates-node.test.cjs'
       - 'pod-provider/backend/tests/paper-hosted-staging-durable-grant-node.test.cjs'
       - 'pod-provider/backend/services/provider-capabilities.service.js'
+      - 'pod-provider/backend/services/core/atproto-provisioning.mts'
+      - 'pod-provider/backend/services/core/auth.js'
+      - 'pod-provider/backend/services/nodeinfo.mts'
+      - 'pod-provider/backend/services/utils/signup-identity-provisioning.js'
+      - 'pod-provider/backend/tests/auth-production-pds-release-fuse.test.js'
+      - 'scripts/deploy/smoke-pod-provider*.mjs'
+      - '.github/workflows/pod-provider-deploy.yml'
+      - '.github/workflows/pod-provider-delivery.yml'
       - 'pod-provider/backend/candidates/browser-signup-transaction.js'
       - 'pod-provider/backend/candidates/journal-bound-consent-issuer.js'
       - 'pod-provider/backend/candidates/local-browser-signup-verifier.js'
@@ -48,6 +56,20 @@ on:
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/canonical-coordinator-admission.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/pg-v4-bridge-role-admission.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-admin-claim-service.mjs'
+      - 'pod-provider/backend/utils/provider-invitations.mts'
+      - 'pod-provider/backend/services/dashboard/user-settings-api.service.mts'
+      - 'pod-provider/backend/tests/provider-invitations-node.test.cjs'
+      - 'pod-provider/backend/services/core/atproto-well-known.service.mts'
+      - 'pod-provider/backend/tests/atproto-staging-handle-domain-node.test.cjs'
+      - 'pod-provider/backend/lib/atproto-staging-did-retirement.mts'
+      - 'pod-provider/backend/lib/atproto-signing-policy.mts'
+      - 'pod-provider/backend/services/atproto-staging-did-retirement.service.mts'
+      - 'pod-provider/backend/services/signing.service.js'
+      - 'pod-provider/backend/services/core/atproto-plc-submitter.service.mts'
+      - 'pod-provider/backend/utils/atproto-plc-submission.mts'
+      - 'pod-provider/backend/scripts/staging/**'
+      - 'pod-provider/backend/tests/atproto-staging-did-retirement-node.test.cjs'
+      - 'pod-provider/backend/tests/support/plc-directory-stand-in.mjs'
       - '.github/workflows/paper-hosted-staging-release-mode.yml'
   workflow_dispatch:
 permissions:
@@ -58,7 +80,7 @@ concurrency:
 jobs:
   release-mode:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -69,8 +91,17 @@ jobs:
         run: node --test pod-provider/backend/tests/paper-release-mode-node.test.cjs
       - name: Install locked backend dependencies
         run: npm ci --prefix pod-provider/backend --ignore-scripts --no-audit --no-fund
-      - name: Signup gates open only under a verified hosted-staging authorization
+      - name: Signup gates open only under a verified hosted-staging authorization (provider /auth/signup, NodeInfo and ATProto lock included)
         run: node --test pod-provider/backend/tests/paper-hosted-staging-gates-node.test.cjs
+      # Uses redis-server for the atomic single-use proof when the runner has it; the in-process double always runs.
+      - name: Invitation-only hosted-staging signup, single use under concurrency
+        run: node --test pod-provider/backend/tests/provider-invitations-node.test.cjs
+      - name: Staging handles stay under the signed handle domain and resolve by Host
+        run: node --test pod-provider/backend/tests/atproto-staging-handle-domain-node.test.cjs
+      - name: Operator-only retirement of staging DIDs against the local PLC directory stand-in
+        run: node --test pod-provider/backend/tests/atproto-staging-did-retirement-node.test.cjs
+      - name: Deploy smoke expects open signup only where asked, closed account provisioning always
+        run: node --test scripts/deploy/smoke-pod-provider.test.mjs
       - name: Durable account grants require a signed, fully bound challenge
         run: node --test pod-provider/backend/tests/paper-hosted-staging-durable-grant-node.test.cjs
       - name: Hosted dataset one-dispatch and pinned request regression

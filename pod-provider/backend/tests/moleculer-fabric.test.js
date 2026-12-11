@@ -36,7 +36,7 @@ describe('ADSP P1 Moleculer fabric configuration', () => {
     expect(loaded.size).toBeGreaterThan(40);
     expect(loaded.has('services/collective-consent-fence.service.mts')).toBe(true);
     expect(loaded.has('services/collective-reservations.service.mts')).toBe(true);
-    expect(loaded.has('services/sai/access-authorizations.js')).toBe(true);
+    expect(loaded.has('services/sai/access-authorizations.mts')).toBe(true);
     expect(loaded.has('services/core/auth.js')).toBe(true);
     expect(loaded.has('services/utils/collective-release-gate.mts')).toBe(false);
     expect(loaded.has('services/utils/collective-consent-recovery.mts')).toBe(false);
@@ -213,6 +213,13 @@ describe('ADSP P1 Moleculer fabric configuration', () => {
 
   test('the P1 probe group is isolated from the production service tree', () => {
     expect(resolveServicePatterns('p1-probe')).toEqual(['p1-fixtures/services/*.service.js']);
+  });
+
+  test('an ATProto repository shard process loads only the repository service', () => {
+    expect(resolveServicePatterns('atproto-repo')).toEqual(['services/core/atproto-repo.service.mts']);
+    expect(createMoleculerFabricConfig({ SEMAPPS_MOLECULER_SERVICE_GROUP: 'atproto-repo' }).serviceGroup).toBe(
+      'atproto-repo'
+    );
   });
 
   test('launcher maps child signal termination to conventional process exit status without self-signalling', () => {

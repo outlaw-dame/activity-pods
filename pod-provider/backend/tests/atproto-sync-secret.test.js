@@ -94,7 +94,7 @@ describe('encrypt / decrypt', () => {
 });
 
 describe('user-settings-api uses the resolved key', () => {
-  const serviceDefinition = require('../services/dashboard/user-settings-api.service');
+  const { UserSettingsApiService: serviceDefinition } = require('../services/dashboard/user-settings-api.service.mts');
   const SAVED = {};
 
   beforeEach(() => {

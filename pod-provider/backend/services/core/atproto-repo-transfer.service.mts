@@ -3,6 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import fetch from 'node-fetch';
+import type { Response } from 'node-fetch';
 import moleculer from 'moleculer';
 
 /** The parameters of the actions. */
@@ -109,10 +110,9 @@ export const AtprotoRepoTransferService = {
 
         for (let attempt = 1; attempt <= this.settings.maxAttempts; attempt += 1) {
           const spoolPath = path.join(this.settings.tempDir, `${Date.now()}-${crypto.randomUUID()}.car`);
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), this.settings.timeoutMs);
           try {
-            const controller = new AbortController();
-            const timer = setTimeout(() => controller.abort(), this.settings.timeoutMs);
-
             const response = await fetch(endpoint.toString(), {
               method: 'GET',
               headers: {
@@ -144,10 +144,43 @@ export const AtprotoRepoTransferService = {
             let bytes = 0;
 
             await new Promise<void>((resolve, reject) => {
+              // On a failure, stop the download and close the file; reject once it is closed, so that the
+              // partial file can be removed.
+              let failure: unknown = null;
+              // The request timer stops once the headers arrive: a body that stops sending fails after
+              // timeoutMs without a chunk.
+              let idleTimer: NodeJS.Timeout | null = null;
+              const clearIdle = () => {
+                if (idleTimer) clearTimeout(idleTimer);
+                idleTimer = null;
+              };
+              const fail = (error: unknown) => {
+                if (failure) return;
+                failure = error;
+                clearIdle();
+                response.body.destroy();
+                writer.destroy();
+              };
+              const armIdle = () => {
+                clearIdle();
+                idleTimer = setTimeout(
+                  () =>
+                    fail(
+                      new MoleculerError('Repo CAR download stalled', 504, 'ATPROTO_MIGRATION_REPO_FETCH_FAILED')
+                    ),
+                  this.settings.timeoutMs
+                );
+              };
+              armIdle();
+              writer.on('close', () => {
+                if (failure) reject(failure);
+              });
+
               response.body.on('data', (chunk: Buffer) => {
+                if (failure) return;
                 bytes += chunk.length;
                 if (bytes > this.settings.maxCarBytes) {
-                  reject(
+                  fail(
                     new MoleculerError(
                       `Repo CAR exceeds max size cap (${this.settings.maxCarBytes} bytes)`,
                       413,
@@ -156,15 +189,20 @@ export const AtprotoRepoTransferService = {
                   );
                   return;
                 }
+                armIdle();
                 hasher.update(chunk);
-                writer.write(chunk);
+                if (!writer.write(chunk)) {
+                  response.body.pause();
+                  writer.once('drain', () => response.body.resume());
+                }
               });
 
-              response.body.on('error', reject);
+              response.body.on('error', fail);
               response.body.on('end', () => {
+                clearIdle();
                 writer.end();
               });
-              writer.on('error', reject);
+              writer.on('error', fail);
               writer.on('finish', resolve);
             });
 
@@ -199,6 +237,8 @@ export const AtprotoRepoTransferService = {
               502,
               'ATPROTO_MIGRATION_REPO_FETCH_FAILED'
             );
+          } finally {
+            clearTimeout(timer);
           }
         }
 
@@ -245,10 +285,10 @@ export const AtprotoRepoTransferService = {
         let lastError: unknown = null;
 
         for (let attempt = 1; attempt <= this.settings.maxAttempts; attempt += 1) {
+          // The timeout covers the request and reading the response body.
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), this.settings.timeoutMs);
           try {
-            const controller = new AbortController();
-            const timer = setTimeout(() => controller.abort(), this.settings.timeoutMs);
-
             const response = await fetch(endpoint, {
               method: 'POST',
               headers: {
@@ -260,7 +300,6 @@ export const AtprotoRepoTransferService = {
               signal: controller.signal,
               redirect: 'error'
             });
-            clearTimeout(timer);
 
             const text = await response.text();
             let json: Record<string, unknown> = {};
@@ -309,6 +348,8 @@ export const AtprotoRepoTransferService = {
               502,
               'ATPROTO_MIGRATION_REPO_IMPORT_FAILED'
             );
+          } finally {
+            clearTimeout(timer);
           }
         }
 
@@ -333,16 +374,34 @@ export const AtprotoRepoTransferService = {
         const endpoint = new URL('/xrpc/com.atproto.repo.describeRepo', newPdsUrl);
         endpoint.searchParams.set('repo', did);
 
-        const response = await fetch(endpoint.toString(), {
-          method: 'GET',
-          headers: {
-            accept: 'application/json',
-            authorization: `Bearer ${ctx.params.accessToken}`
-          },
-          redirect: 'error'
-        });
-
-        const text = await response.text();
+        // The timeout covers the request and reading the response body, as for the other calls.
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), this.settings.timeoutMs);
+        let response: Response;
+        let text: string;
+        try {
+          response = await fetch(endpoint.toString(), {
+            method: 'GET',
+            headers: {
+              accept: 'application/json',
+              authorization: `Bearer ${ctx.params.accessToken}`
+            },
+            signal: controller.signal,
+            redirect: 'error'
+          });
+          text = await response.text();
+        } catch (error) {
+          if (controller.signal.aborted) {
+            throw new MoleculerError(
+              'Imported repo verification timed out',
+              504,
+              'ATPROTO_MIGRATION_VERIFICATION_FAILED'
+            );
+          }
+          throw error;
+        } finally {
+          clearTimeout(timer);
+        }
         let json: Record<string, unknown> = {};
         try {
           json = text ? JSON.parse(text) : {};
@@ -527,7 +586,7 @@ export const AtprotoRepoTransferService = {
       const isLocalhost =
         parsed.hostname === 'localhost' ||
         parsed.hostname === '127.0.0.1' ||
-        parsed.hostname === '::1';
+        parsed.hostname === '[::1]';
 
       const allowedScheme =
         parsed.protocol === 'https:' ||

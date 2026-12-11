@@ -9,8 +9,21 @@ import { requireVerifiedManagedRepoProof } from '../../utils/atproto-managed-rep
 import type { VerifiedManagedRepoProof } from '../../utils/atproto-managed-repo-proof-policy.mts';
 import { callRepo } from '../../lib/atproto-repo/repo-router.mts';
 import type { RouterBroker } from '../../lib/atproto-repo/repo-router.mts';
+import paperReleaseMode from '../../utils/paper-release-mode.js';
 
 const { MoleculerError } = moleculer.Errors;
+
+/**
+ * The production lock on new ATProto identities. Outside production it is open (development and tests). In production
+ * it is open only on a verified hosted-staging deployment: PAPER_RELEASE_MODE=hosted-staging with an unexpired
+ * staging authorization signed by the staging operator key for this exact Railway project and environment
+ * (utils/paper-release-mode.js isHostedStaging, re-checked on every call). Every other production deployment stays
+ * locked until the production release (firehose) phase.
+ */
+export function atprotoProvisioningReleased(env: NodeJS.ProcessEnv = process.env): boolean {
+  if (env.NODE_ENV !== 'production') return true;
+  return paperReleaseMode.isHostedStaging({ env });
+}
 
 // ATProto handle syntax (RFC-1035 hostname, ≥2 labels, TLD does not start
 // with a digit). See https://atproto.com/specs/handle
@@ -257,7 +270,7 @@ export const AtprotoProvisioningService = {
         // point, even when neither HTTP signup facade is called. Apply the
         // current production release fuse BEFORE any binding lookup, key
         // generation, PLC submission or other irreversible side effect.
-        if (process.env.NODE_ENV === 'production') {
+        if (!atprotoProvisioningReleased()) {
           throw new MoleculerError(
             'Managed ATProto repository creation is not released for new accounts',
             503,
@@ -878,10 +891,12 @@ export const AtprotoProvisioningService = {
     },
 
     _requiresVerifiedManagedRepo() {
-      // Production always requires real signed repository evidence. The
-      // production signup release fuse is closed while the full PDS, PG/Jena
-      // and SAI integration remains non-activated.
-      return process.env.NODE_ENV === 'production' ||
+      // The disposable managed-repository proof (a non-activated candidate) is
+      // used only where a test asks for it. A locked production deployment
+      // never reaches here (the release lock refuses first); a released one
+      // (hosted staging) uses the real per-Pod repository service, whose
+      // genesis is signed and read back with verifyRepoCar.
+      return (process.env.NODE_ENV === 'production' && !atprotoProvisioningReleased()) ||
         process.env.APODS_ATPROTO_REQUIRE_VERIFIED_REPO === 'true';
     },
 
@@ -938,9 +953,8 @@ export const AtprotoProvisioningService = {
 
     async initializeRepoState(this: ProvisioningServiceThis, ctx: CallContext, { canonicalAccountId, did, handle }: RepoIdentity) {
       // Fail before any helper, provider RPC, RDF write or optional test flag.
-      // A future production release must replace this barrier only after
-      // the one-writer PG/Jena/SAI completion gate is fully accepted.
-      if (process.env.NODE_ENV === 'production') {
+      // Open only where the release lock is (hosted staging); production stays locked.
+      if (!atprotoProvisioningReleased()) {
         throw new MoleculerError(
           'Verified ATProto PDS repository bootstrap is unavailable',
           503,
@@ -967,7 +981,7 @@ export const AtprotoProvisioningService = {
       }
 
       // The Pod's real repository: a signed genesis commit in the atproto-repo shard that owns the DID, read back and
-      // verified (verifyRepoCar) by that service before it answers. The production fuse above stays closed.
+      // verified (verifyRepoCar) by that service before it answers. Production stays locked above, except hosted staging.
       if (typeof did !== 'string' || !did) {
         throw new MoleculerError('Repository bootstrap needs a DID', 500, 'ATPROTO_BINDING_INVALID');
       }
@@ -1001,7 +1015,8 @@ export const AtprotoProvisioningService = {
       { canonicalAccountId, binding, didMethod }: { canonicalAccountId: string; binding: Binding; didMethod: DidMethod }
     ) {
       // No production readiness may depend on a synthetic provider fixture.
-      if (process.env.NODE_ENV === 'production') {
+      // Hosted staging verifies against the real repository service below.
+      if (!atprotoProvisioningReleased()) {
         throw new MoleculerError(
           'Verified ATProto PDS repository readiness is unavailable',
           503,

@@ -31,6 +31,7 @@ on:
       - 'pod-provider/backend/tests/paper-hosted-staging-gates-node.test.cjs'
       - 'pod-provider/backend/tests/paper-hosted-staging-durable-grant-node.test.cjs'
       - 'pod-provider/backend/services/provider-capabilities.service.js'
+      - 'pod-provider/backend/services/core/atproto-provisioning.mts'
       - 'pod-provider/backend/candidates/browser-signup-transaction.js'
       - 'pod-provider/backend/candidates/journal-bound-consent-issuer.js'
       - 'pod-provider/backend/candidates/local-browser-signup-verifier.js'

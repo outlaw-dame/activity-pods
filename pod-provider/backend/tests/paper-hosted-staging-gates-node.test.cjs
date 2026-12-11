@@ -18,6 +18,9 @@ const coordinatorClient = require('../services/utils/atproto-account-coordinator
 const datasetDelegation = require('../services/utils/atproto-dataset-admin-delegation');
 const { ownerWebId } = require('../services/utils/disposable-provider-identity');
 const scope = require('../utils/paper-deployment-scope');
+const {
+  AtprotoProvisioningService: atprotoProvisioning, atprotoProvisioningReleased
+} = require('../services/core/atproto-provisioning.mts');
 
 const PROJECT = '93161ec9-89dc-49a2-82a4-45220f357245';
 const ENVIRONMENT = 'ec8fdfe3-31f3-4a77-8ef7-f9c7caa847df';
@@ -86,8 +89,75 @@ async function sealEvidence() {
   } catch (error) { return error.code || error.message; }
 }
 
+// The ATProto provisioning release lock, exercised through the real handlers: a refused
+// call dispatches nothing; an admitted one reaches its first identity lookup.
+const owner = origins.provider + '/alice';
+const did = 'did:plc:abcdefghijklmnopqrstuvwx';
+function provisioningService(calls) {
+  const repoNode = { name: 'atproto-repo', nodeID: 'repo-0', available: true,
+    metadata: { atprotoRepo: { shardId: '0', ranges: '00-ff' } } };
+  return { ...atprotoProvisioning.methods, settings: { ...atprotoProvisioning.settings },
+    broker: { registry: { getServiceList: () => [repoNode] } },
+    logger: { info() {}, warn() {} }, calls };
+}
+function recordingCtx(calls, answers = {}) {
+  return {
+    async call(action, params, opts) {
+      calls.push({ action, params, nodeID: opts?.nodeID });
+      if (Object.hasOwn(answers, action)) return answers[action];
+      throw Object.assign(new Error('stop after ' + action), { type: 'TEST_STOP' });
+    }
+  };
+}
+async function atprotoLock() {
+  const calls = [];
+  const svc = provisioningService(calls);
+  const params = { canonicalAccountId: owner, webId: owner, didMethod: 'plc' };
+  const outcome = async fn => { try { await fn(); return 'returned'; } catch (e) { return e.type; } };
+  return {
+    released: atprotoProvisioningReleased(),
+    verifiedRepoFixture: svc._requiresVerifiedManagedRepo(),
+    provision: await outcome(() => atprotoProvisioning.actions.provisionForAccount.handler.call(svc,
+      { ...recordingCtx(calls), params })),
+    repo: await outcome(() => svc.initializeRepoState(recordingCtx(calls, {
+      'atproto-repo.createRepo': { cid: 'bafyreigenesis', rev: '3lgenesisrev22' },
+      'identitybindings.upsertRepoBootstrap': {}
+    }), { canonicalAccountId: owner, did, handle: 'alice.pods.example.org' })),
+    verify: await outcome(() => svc.verifyProvisionedState(recordingCtx(calls),
+      { canonicalAccountId: owner, binding: {}, didMethod: 'plc' })),
+    calls
+  };
+}
+const LOCKED = 'ATPROTO_PDS_REPOSITORY_NOT_READY';
+
 beforeEach(() => production());
 after(() => { setEnv(savedEnv); mode._resetForTests(); fs.rmSync(directory, { recursive: true, force: true }); });
+
+test('production without hosted staging keeps the ATProto provisioning lock closed', async () => {
+  const lock = await atprotoLock();
+  assert.equal(lock.released, false);
+  assert.equal(lock.verifiedRepoFixture, true);
+  assert.deepEqual([lock.provision, lock.repo, lock.verify], [LOCKED, LOCKED, LOCKED]);
+  assert.deepEqual(lock.calls, []);
+});
+
+test('a verified hosted-staging authorization opens the ATProto provisioning lock on the real repository', async () => {
+  hosted();
+  const lock = await atprotoLock();
+  assert.equal(lock.released, true);
+  // The disposable managed-repository fixture is not used; the per-Pod repository service is.
+  assert.equal(lock.verifiedRepoFixture, false);
+  assert.equal(lock.provision, 'TEST_STOP');
+  assert.equal(lock.repo, 'returned');
+  assert.notEqual(lock.verify, LOCKED);
+  assert.deepEqual(lock.calls.slice(0, 3).map(c => [c.action, c.nodeID]), [
+    ['identitybindings.getByCanonicalAccountId', undefined],
+    ['atproto-repo.createRepo', 'repo-0'],
+    ['identitybindings.upsertRepoBootstrap', undefined]
+  ]);
+  assert.deepEqual(lock.calls[1].params, { did, canonicalAccountId: owner, handle: 'alice.pods.example.org' });
+  assert.equal(lock.calls[2].params.repoInitialized, true);
+});
 
 test('production without hosted staging keeps every gate closed', async () => {
   assert.throws(transaction, /Signup transaction unavailable/);
@@ -253,6 +323,8 @@ test('privileged ordinary-provider environment cannot activate partial hosted si
   ]) {
     hosted({ [key]: secret });
     assert.equal(mode.releaseMode(), 'closed');
+    const lock = await atprotoLock();
+    assert.deepEqual([lock.released, lock.provision, lock.repo, lock.calls.length], [false, LOCKED, LOCKED, 0]);
     assert.throws(transaction, /Signup transaction unavailable/);
     assert.throws(handoff, /Enrollment handoff is unavailable/);
     assert.throws(issuer,
@@ -283,6 +355,8 @@ for (const [name, apply] of [
   test(`${name} keeps every gate closed`, async () => {
     apply();
     assert.equal(mode.releaseMode(), 'closed');
+    const lock = await atprotoLock();
+    assert.deepEqual([lock.released, lock.provision, lock.repo, lock.calls.length], [false, LOCKED, LOCKED, 0]);
     assert.throws(transaction, /Signup transaction unavailable/);
     assert.throws(handoff, /Enrollment handoff is unavailable/);
     assert.throws(issuer, error => error.code === 'OWNER_CONSENT_ISSUER_NOT_RELEASED');

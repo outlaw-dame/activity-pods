@@ -776,8 +776,14 @@ export const AtprotoProvisioningService = {
     _assertHandleSafeForEnvironment(this: ProvisioningServiceThis, handle: string) {
       // On the verified hosted-staging provider every handle lives under the signed staging handle domain
       // (APODS_ATPROTO_HANDLE_DOMAIN, which the staging authorization's origins.handleDomain pins), where the
-      // operator's wildcard DNS points at this provider and /.well-known/atproto-did answers by Host.
-      if (paperReleaseMode.isHostedStagingProvider()) {
+      // operator's wildcard DNS points at this provider and /.well-known/atproto-did answers by Host. The rule
+      // follows the deployment's mode, not a fresh read of its authorization: the release lock admitted this
+      // provisioning on that authorization, which can lapse or be withdrawn before the handle is checked, and a
+      // stricter handle rule on a hosted-staging deployment is never wrong.
+      if (
+        (process.env.NODE_ENV === 'production' && process.env.PAPER_RELEASE_MODE === 'hosted-staging') ||
+        paperReleaseMode.isHostedStagingProvider()
+      ) {
         const domain = String(process.env.APODS_ATPROTO_HANDLE_DOMAIN || '');
         if (!domain || !handle.endsWith(`.${domain}`) || handle.slice(0, -domain.length - 1).includes('.')) {
           throw new MoleculerError(

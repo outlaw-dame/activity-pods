@@ -85,6 +85,20 @@ test('hosted staging mints handles only as one label under the signed staging ha
     e => e.type === 'ATPROTO_HANDLE_OUTSIDE_STAGING_DOMAIN');
 });
 
+test('the staging handle rule holds when the authorization lapses after the release lock admitted provisioning', async t => {
+  hostedProvider();
+  // The release lock read the authorization and admitted this provisioning; it then lapses before the handle check.
+  t.mock.method(mode, 'isHostedStagingProvider', () => false);
+  const svc = service();
+  for (const handle of ['alice.bsky.social', 'alice.example.org', `alice.other.${DOMAIN}`]) {
+    assert.throws(() => svc._assertHandleSafeForEnvironment(handle), e => e.type === 'ATPROTO_HANDLE_OUTSIDE_STAGING_DOMAIN',
+      handle);
+  }
+  await assert.rejects(svc.resolveHandle({ usernameHint: 'alice.bsky.social', canonicalAccountId: 'x', webId: 'x' }),
+    e => e.type === 'ATPROTO_HANDLE_OUTSIDE_STAGING_DOMAIN');
+  assert.doesNotThrow(() => svc._assertHandleSafeForEnvironment(`bob.${DOMAIN}`));
+});
+
 test('outside hosted staging the handle rules are unchanged', () => {
   setEnv({ NODE_ENV: 'test' });
   const svc = service({ handleDomain: 'pods.example.org' });

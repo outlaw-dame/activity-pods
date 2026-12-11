@@ -27,6 +27,10 @@ function canonicalRecordUri(value: unknown): value is string {
       !uri.password && !uri.search && !uri.hash && !/%(?:2e|2f|5c|25)/iu.test(uri.pathname);
   } catch { return false; }
 }
+export function requireScopedAppContainer(value: unknown): string {
+  if (!canonicalRecordUri(value)) throw new Error('Incomplete SAI grant scope');
+  return value;
+}
 function validateRows(value: unknown, scope: Record<string, unknown>, containerUri?: string): Row[] {
   if (value === undefined) return [];
   const rows = Array.isArray(value) ? value : [value];

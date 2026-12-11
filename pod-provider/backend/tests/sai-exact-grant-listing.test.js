@@ -1,0 +1,72 @@
+const { AccessAuthorizationsService } = require('../services/sai/access-authorizations.mts');
+const { AccessGrantsService } = require('../services/sai/access-grants.mts');
+const { DataAuthorizationsService } = require('../services/sai/data-authorizations.mts');
+const { findScopedRecord } = require('../services/utils/sai-scoped-lookup.mts');
+
+const owner = 'https://provider.example/alice';
+const app = 'https://client.example/app#id';
+const other = 'https://provider.example/bob';
+const namespace = 'http://www.w3.org/ns/solid/interop#';
+
+describe.each([
+  ['access authorizations', AccessAuthorizationsService, 'grantedBy'],
+  ['access grants', AccessGrantsService, 'grantedBy'],
+  ['data authorizations', DataAuthorizationsService, 'dataOwner']
+])('%s exact owner and application listing', (name, schema, ownerProperty) => {
+  const container = owner + '/data/' + name.replaceAll(' ', '-') + '/';
+  const row = id => ({ id: container + id, ['interop:' + ownerProperty]: owner, 'interop:grantee': app });
+  const fixture = (result, containerUri = container) => {
+    const ctx = { params: { podOwner: owner, appUri: app } };
+    const actions = {
+      getContainerUri: jest.fn(async () => containerUri),
+      list: jest.fn(async () => ({ 'ldp:contains': result }))
+    };
+    return { ctx, actions, run: () => schema.actions.getForApp.call({ actions }, ctx) };
+  };
+  test('retains all valid distinct rows, including singleton JSON-LD and empty lists', async () => {
+    for (const [input, expected] of [[undefined, []], [[], []], [row('1'), [row('1')]], [[row('1'), row('2')], [row('1'), row('2')]]]) {
+      const f = fixture(input);
+      await expect(f.run()).resolves.toEqual(expected);
+      expect(f.actions.getContainerUri).toHaveBeenCalledWith({ webId: owner }, { parentCtx: f.ctx });
+      expect(f.actions.list).toHaveBeenCalledWith({
+        containerUri: container, filters: { [namespace + ownerProperty]: owner, [namespace + 'grantee']: app }, webId: 'system'
+      }, { parentCtx: f.ctx });
+    }
+  });
+  test('missing or invalid scope never dispatches a storage lookup', async () => {
+    for (const params of [{ appUri: undefined }, { podOwner: 'system' }, { appUri: 'anon' }, { appUri: 'https://user:pass@client.example/app' }]) {
+      const f = fixture([row('1')]);
+      Object.assign(f.ctx.params, params);
+      await expect(f.run()).resolves.toEqual([]);
+      expect(f.actions.getContainerUri).not.toHaveBeenCalled();
+      expect(f.actions.list).not.toHaveBeenCalled();
+    }
+    for (const bad of [null, 'settings', container + '?query=1']) {
+      const f = fixture([row('1')], bad);
+      await expect(f.run()).rejects.toThrow('Incomplete SAI grant scope');
+      expect(f.actions.list).not.toHaveBeenCalled();
+    }
+  });
+  test('one malformed, cross-owner, duplicate or foreign record rejects the entire batch', async () => {
+    for (const bad of [null, {}, { ...row('2'), ['interop:' + ownerProperty]: other },
+      { ...row('2'), 'interop:grantee': other }, { ...row('2'), id: other + '/grant' },
+      { ...row('2'), id: container.slice(0, -1) + '-other/grant' }, { ...row('2'), id: container + '%252fsecret' },
+      { ...row('2'), '@id': container + '3' }, row('1')]) {
+      const f = fixture([row('1'), bad]);
+      await expect(f.run()).rejects.toThrow('Ambiguous or mismatched SAI grant scope');
+    }
+  });
+});
+
+test('single-need lookup also rejects malformed IDs and contradictory JSON-LD identity', async () => {
+  const need = app + '/need';
+  const ctx = { params: { podOwner: owner, appUri: app } };
+  const row = { id: owner + '/data/grants/1', 'interop:grantedBy': owner, 'interop:grantee': app, 'interop:hasAccessNeedGroup': need };
+  const list = jest.fn(async () => ({ 'ldp:contains': row }));
+  const read = () => findScopedRecord({ actions: { list } }, ctx, 'grantedBy', 'hasAccessNeedGroup', need);
+  await expect(read()).resolves.toEqual(row);
+  for (const patch of [{ id: 'not-a-uri' }, { '@id': owner + '/data/grants/2' }]) {
+    list.mockResolvedValueOnce({ 'ldp:contains': { ...row, ...patch } });
+    await expect(read()).rejects.toThrow('Ambiguous or mismatched SAI grant scope');
+  }
+});

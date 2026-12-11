@@ -1,4 +1,4 @@
-import { findScopedRecord, exactScopedAppRecords, hasScopedAppIdentity } from '../utils/sai-scoped-lookup.mts';
+import { findScopedRecord, exactScopedAppRecords, hasScopedAppIdentity, requireScopedAppContainer } from '../utils/sai-scoped-lookup.mts';
 import type { ScopedLookupService } from '../utils/sai-scoped-lookup.mts';
 import { ControlledContainerMixin } from '@semapps/ldp';
 import { beforeSaiMutation } from '../utils/atproto-sai-native-fence.mts';
@@ -52,7 +52,7 @@ export const AccessGrantsService = {
       const { appUri, podOwner } = ctx.params;
       if (!hasScopedAppIdentity(podOwner, appUri)) return [];
 
-      const containerUri = await this.actions.getContainerUri({ webId: podOwner }, { parentCtx: ctx });
+      const containerUri = requireScopedAppContainer(await this.actions.getContainerUri({ webId: podOwner }, { parentCtx: ctx }));
 
       const filteredContainer = await this.actions.list<Record<string, unknown>>(
         {

@@ -52,7 +52,7 @@ export const AccessGrantsService = {
       const { appUri, podOwner } = ctx.params;
       if (!hasScopedAppIdentity(podOwner, appUri)) return [];
 
-      const storageRoot = await ctx.call('solid-storage.getUrl', { webId: podOwner });
+      const storageRoot = await ctx.call('solid-storage.getUrl', { webId: podOwner }, { timeout: 5000 });
       const containerUri = requireScopedAppContainer(await this.actions.getContainerUri({ webId: podOwner }, { parentCtx: ctx }), storageRoot, podOwner);
 
       const filteredContainer = await this.actions.list<Record<string, unknown>>(

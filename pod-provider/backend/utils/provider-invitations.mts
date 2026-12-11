@@ -89,6 +89,16 @@ export function invitationRequired(env: NodeJS.ProcessEnv = process.env): boolea
   return paperReleaseMode.isHostedStagingProvider({ env });
 }
 
+/**
+ * Whether /auth/signup asks this signup for an invitation, once providerSignupReleased has admitted it. In production
+ * that gate admits only the verified hosted-staging provider, which is invitation-only, so every production signup
+ * needs one. The authorization file is re-read on each check and can lapse or be withdrawn between the gate and this
+ * one: a production signup that got past the gate is never let through without an invitation (fail closed).
+ */
+export function signupInvitationRequired(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.NODE_ENV === 'production' || invitationRequired(env);
+}
+
 function refusal(code: 'SIGNUP_INVITATION_REQUIRED' | 'SIGNUP_INVITATION_INVALID'): never {
   // One answer for every unusable invitation: unknown, revoked, expired or used up.
   throw new MoleculerError(

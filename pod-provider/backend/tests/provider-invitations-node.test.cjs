@@ -311,6 +311,20 @@ test('hosted staging: /auth/signup requires an invitation before any call', asyn
   assert.equal(redis.evals, 0);
 });
 
+test('hosted staging: a signup admitted by the release gate still needs an invitation if the authorization lapses', async t => {
+  hostedProvider();
+  // The release gate reads the authorization and admits the signup; the authorization then lapses (it expires or is
+  // withdrawn) before the invitation check reads it again.
+  t.mock.method(mode, 'isHostedStagingProvider', () => false);
+  assert.equal(mode.providerSignupReleased(), true);
+  assert.equal(invitations.invitationRequired(), false);
+  const redis = new ScriptRedis();
+  const { signup, calls } = signupHarness({ redis, table: { [CODE]: invitation() } });
+  const { error } = await signup({});
+  assert.ok(refusedWith('SIGNUP_INVITATION_REQUIRED')(error), String(error));
+  assert.deepEqual(calls, []);
+});
+
 test('hosted staging: a signup that creates the account uses the invitation exactly once', async () => {
   hostedProvider();
   const redis = new ScriptRedis();

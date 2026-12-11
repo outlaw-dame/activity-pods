@@ -12,7 +12,7 @@ const { provisionSignupIdentity } = require('../utils/signup-identity-provisioni
 const { providerSignupReleased } = require('../../utils/paper-release-mode');
 const {
   createInvitationRedeemer,
-  invitationRequired,
+  signupInvitationRequired,
   providerInvitationRedis,
   signupKeptAccount
 } = require('../../utils/provider-invitations.mts');
@@ -204,7 +204,7 @@ module.exports = {
       // freed when the signup leaves no account behind.
       const { invitationCode, ...signupParams } = ctx.params || {};
       ctx.params = signupParams;
-      if (!invitationRequired()) return admittedSignup.call(this, ctx);
+      if (!signupInvitationRequired()) return admittedSignup.call(this, ctx);
       const redeemer = createInvitationRedeemer({
         redis: this.invitationRedis || providerInvitationRedis,
         lookup: code => ctx.call('user-settings-api.resolveInvitationForSignup', { code })

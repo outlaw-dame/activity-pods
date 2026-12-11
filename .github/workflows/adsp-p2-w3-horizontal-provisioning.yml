@@ -8,7 +8,7 @@ on:
       - '.github/workflows/adsp-p2-w3-horizontal-provisioning.yml'
       - 'pod-provider/backend/package.json'
       - 'pod-provider/docker/backend.dockerfile'
-      - 'pod-provider/backend/services/activitypub-provisioning.js'
+      - 'pod-provider/backend/services/activitypub-provisioning.mts'
       - 'pod-provider/backend/scripts/adsp-p2-w3-horizontal-provisioning-proof.js'
       - 'pod-provider/backend/scripts/adsp-p2-w3-remote-origin-fixture.js'
       - 'pod-provider/backend/scripts/apdm-phase8-real-measure.js'

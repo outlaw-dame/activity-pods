@@ -14,7 +14,7 @@ const assert = require('node:assert/strict');
 assert.equal(process.env.PROVIDER_COLLECTIVES_CONSENT_BRIDGE_ENABLED, 'true',
   'SAI integration requires hooks enabled only inside disposable test process');
 const crypto = require('node:crypto');
-const access = require('../services/sai/access-authorizations');
+const { AccessAuthorizationsService: access } = require('../services/sai/access-authorizations.mts');
 const { AppRegistrationsService: registration } = require('../services/sai/app-registrations.mts');
 const { CollectiveConsentFenceService: fence } = require('../services/collective-consent-fence.service.mts');
 const { makeScopedCollectiveConsentFence } = require('../candidates/scoped-collective-consent-fence.cjs');

@@ -11,7 +11,7 @@ Phase 5 established the production authority split:
 - the sidecar/Fedify executor is the sole external ActivityPub HTTP executor in external mode;
 - `native` remains the tested SemApps rollback executor.
 
-Phase 6 removes the transitional second recipient-routing implementation that existed in `outbox-emitter.service.js` before that authority split was proven.
+Phase 6 removes the transitional second recipient-routing implementation that existed in `outbox-emitter.service.mts` before that authority split was proven.
 
 ## Removed authority
 
@@ -59,7 +59,7 @@ This preserves deterministic rollback without reintroducing a second recipient p
 3. native mode does not reconstruct remote targets in the emitter;
 4. native SemApps rollback remains untouched;
 5. local Pod delivery remains untouched;
-6. no `SIDECAR_WEBHOOK_URL` dependency remains in `outbox-emitter.service.js`;
+6. no `SIDECAR_WEBHOOK_URL` dependency remains in `outbox-emitter.service.mts`;
 7. no raw-Activity recipient parser remains in that service;
 8. Phase 5 durable handoff, reconciliation, search-consent metadata, and Delivery Plan identity remain unchanged.
 

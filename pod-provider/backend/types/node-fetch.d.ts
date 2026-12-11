@@ -4,6 +4,7 @@
 declare module 'node-fetch' {
   import type { Agent as HttpAgent } from 'node:http';
   import type { Agent as HttpsAgent } from 'node:https';
+  import type { Readable } from 'node:stream';
 
   interface Headers {
     get(name: string): string | null;
@@ -14,9 +15,10 @@ declare module 'node-fetch' {
     readonly status: number;
     readonly statusText: string;
     readonly headers: Headers;
-    readonly body: NodeJS.ReadableStream;
+    readonly body: Readable;
     json(): Promise<unknown>;
     text(): Promise<string>;
+    buffer(): Promise<Buffer>;
   }
 
   interface RequestInit {

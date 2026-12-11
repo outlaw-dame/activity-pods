@@ -3,7 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 
-const source = fs.readFileSync(path.join(__dirname, '../services/outbox-emitter.service.js'), 'utf8');
+const source = fs.readFileSync(path.join(__dirname, '../services/outbox-emitter.service.mts'), 'utf8');
 
 function between(start, end) {
   const startIndex = source.indexOf(start);
@@ -43,7 +43,7 @@ describe('APDM Phase 5/6 committed outbox authority contract', () => {
 
   test('native rollback uses only the dedicated targetless observation transport', () => {
     const rawHandler = between("'activitypub.outbox.posted':", "'activitypub.outbox.remote-delivery.handoff-queued':");
-    const observationMethod = between('async deliverObservationToSidecar(event)', '\n    extractObjectId(activity)');
+    const observationMethod = between('async deliverObservationToSidecar(', '\n    extractObjectId(');
     expect(rawHandler).toContain('deliveryTargets: []');
     expect(rawHandler).toContain("ctx.emit('outbox.event.ready', event)");
     expect(rawHandler).toContain('deliverObservationToSidecar(event)');

@@ -153,7 +153,7 @@ const createPrimaryPod = async name => {
   await primaryStore.create(name);
   for (let i = 0; i < 100 && !(await primaryStore.exists(name)); i++) await sleep(50);
 };
-// The marker every Pod gets at creation, after the mirror has registered it (services/core/dataset-provisioning.js)
+// The marker every Pod gets at creation, after the mirror has registered it (services/core/dataset-provisioning.mts)
 const bootstrap = (broker, name) =>
   broker.call('triplestore.update', {
     dataset: name,
@@ -218,10 +218,10 @@ const traffic = async (broker, { seconds, live, lifecycle, onTick }) => {
             live.push(name);
             counts.created += 1;
           } else if (lifecycle && n % 2300 === 0 && live.length > PODS / 2) {
-            // A Pod deleted, as services/core/triplestore.js deletes one
+            // A Pod deleted, as services/core/triplestore.mts deletes one
             const name = live.splice(rand(live.length), 1)[0];
             deleted.push(name);
-            // As services/core/triplestore.js deletes a Pod: on the primary and the mirror, under the Pod's lock.
+            // As services/core/triplestore.mts deletes a Pod: on the primary and the mirror, under the Pod's lock.
             // Fuseki refuses while a read of the Pod is open, so retry as the deletion job does.
             const { mirror } = broker.getLocalService('triplestore');
             for (let attempt = 1; ; attempt++) {

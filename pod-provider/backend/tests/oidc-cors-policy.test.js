@@ -73,7 +73,7 @@ test('localhost redirects are permitted only in explicit development mode', () =
 test('the provider uses the policy rather than an unconditional allow-all function', () => {
   const fs = require('node:fs');
   const path = require('node:path');
-  const source = fs.readFileSync(path.join(__dirname, '../services/solid/solid-oidc.js'), 'utf8');
+  const source = fs.readFileSync(path.join(__dirname, '../services/solid/solid-oidc.mts'), 'utf8');
   expect(source).toMatch(/config\.clientBasedCORS\s*=/);
   expect(source).toMatch(/allowedOrigin\(origin, client/);
   expect(source).not.toMatch(/clientBasedCORS\s*=\s*\([^)]*\)\s*=>\s*true/u);

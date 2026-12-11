@@ -1,4 +1,4 @@
-const serviceDefinition = require('../services/internal-activitypub-bridge-api.service');
+const { InternalActivityPubBridgeApiService: serviceDefinition } = require('../services/internal-activitypub-bridge-api.service.mts');
 
 describe('internal-activitypub-bridge receiveInbound', () => {
   function createServiceContext(overrides = {}) {

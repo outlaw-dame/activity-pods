@@ -1,5 +1,6 @@
 import { MIME_TYPES } from '@semapps/mime-types';
 import moleculer from 'moleculer';
+import { isSparqlSafeIri } from '../../lib/actor-binding.mts';
 
 type JsonRecord = Record<string, unknown>;
 /** A SPARQL JSON result binding. */
@@ -156,6 +157,14 @@ const sameValue = (left: unknown, right: unknown) => {
   if (left === right) return true;
   if (typeof left === 'string' && typeof right === 'string') return left === right;
   return String(left) === String(right);
+};
+
+/** `<iri>` for a SPARQL query, once `iri` is an absolute http(s) IRI that cannot break out of the <>. */
+const sparqlIri = (iri: unknown, what: string) => {
+  if (typeof iri !== 'string' || !isSparqlSafeIri(iri)) {
+    throw new MoleculerError(`Invalid ${what}`, 400, 'BAD_REQUEST');
+  }
+  return `<${iri}>`;
 };
 
 const extractDatasetFromUri = (uri: unknown) => {
@@ -337,6 +346,8 @@ export const Fep5bf0CollectionViewsService = {
       const maybeInbox = /\/inbox\/?$/.test(collectionUri);
       const maybeOutbox = /\/outbox\/?$/.test(collectionUri);
       if (!maybeInbox && !maybeOutbox) return null;
+      // getOwner writes the IRI into SPARQL as it is.
+      if (!isSparqlSafeIri(collectionUri)) return null;
 
       try {
         return await ctx.call('activitypub.collection.getOwner', {
@@ -431,6 +442,7 @@ export const Fep5bf0CollectionViewsService = {
     },
 
     async getCollectionMetadata(ctx: CollectionViewsContext, collectionUri: string, webId: string) {
+      const collection = sparqlIri(collectionUri, 'collection IRI');
       const dataset = extractDatasetFromUri(collectionUri);
       const results = await ctx.call<SparqlRow[]>('triplestore.query', {
         query: `
@@ -438,11 +450,11 @@ export const Fep5bf0CollectionViewsService = {
           PREFIX semapps: <http://semapps.org/ns/core#>
           SELECT ?ordered ?itemsPerPage ?sortPredicate ?sortOrder
           WHERE {
-            <${collectionUri}> a as:Collection .
-            BIND (EXISTS{<${collectionUri}> a as:OrderedCollection} AS ?ordered)
-            OPTIONAL { <${collectionUri}> semapps:itemsPerPage ?itemsPerPage . }
-            OPTIONAL { <${collectionUri}> semapps:sortPredicate ?sortPredicate . }
-            OPTIONAL { <${collectionUri}> semapps:sortOrder ?sortOrder . }
+            ${collection} a as:Collection .
+            BIND (EXISTS{${collection} a as:OrderedCollection} AS ?ordered)
+            OPTIONAL { ${collection} semapps:itemsPerPage ?itemsPerPage . }
+            OPTIONAL { ${collection} semapps:sortPredicate ?sortPredicate . }
+            OPTIONAL { ${collection} semapps:sortOrder ?sortOrder . }
           }
         `,
         accept: MIME_TYPES.JSON,
@@ -464,21 +476,21 @@ export const Fep5bf0CollectionViewsService = {
     },
 
     async fetchCollectionItemUris(ctx: CollectionViewsContext, collectionUri: string, options: CollectionOptions) {
+      const collection = sparqlIri(collectionUri, 'collection IRI');
+      const sortPredicate =
+        options.ordered && options.sortPredicate ? sparqlIri(options.sortPredicate, 'sort predicate') : null;
       const dataset = extractDatasetFromUri(collectionUri);
-      const orderBy =
-        options.ordered && options.sortPredicate
-          ? `ORDER BY ${options.sortOrder === DESC_ORDER ? 'DESC' : 'ASC'}(?order)`
-          : '';
+      const orderBy = sortPredicate ? `ORDER BY ${options.sortOrder === DESC_ORDER ? 'DESC' : 'ASC'}(?order)` : '';
 
       const result = await ctx.call<SparqlRow[]>('triplestore.query', {
         query: `
           PREFIX as: <https://www.w3.org/ns/activitystreams#>
           SELECT DISTINCT ?itemUri
           WHERE {
-            <${collectionUri}> a as:Collection .
+            ${collection} a as:Collection .
             OPTIONAL {
-              <${collectionUri}> as:items ?itemUri .
-              ${options.ordered && options.sortPredicate ? `OPTIONAL { ?itemUri <${options.sortPredicate}> ?order . }` : ''}
+              ${collection} as:items ?itemUri .
+              ${sortPredicate ? `OPTIONAL { ?itemUri ${sortPredicate} ?order . }` : ''}
             }
           }
           ${orderBy}

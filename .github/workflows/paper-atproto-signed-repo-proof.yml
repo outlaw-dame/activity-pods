@@ -5,6 +5,8 @@ on:
     paths:
       - '.github/workflows/paper-atproto-signed-repo-proof.yml'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/**'
+      - 'pod-provider/backend/tests/support/require-with-stubs.cjs'
+      - 'pod-provider/backend/services/core/atproto-provisioning.mts'
       - 'pod-provider/backend/sql/paper-atproto-canonical-authority-v6-repo-writer-oauth-lock.sql'
       - 'pod-provider/backend/sql/paper-atproto-canonical-authority-v7-session-oauth.sql'
   workflow_dispatch:
@@ -90,7 +92,11 @@ jobs:
           node --check pod-provider/backend/candidates/atproto-signed-repo-proof/pg-restricted-projection-ops.mjs
           node --check pod-provider/backend/candidates/atproto-signed-repo-proof/pg-restricted-projection-worker-live.test.mjs
           node -e "require('./pod-provider/backend/utils/atproto-canonical-pg-authority.mts')"
-          node --check pod-provider/backend/services/utils/atproto-sai-native-fence.js
+          # node --check does not parse TypeScript, and no dependencies are
+          # installed yet: check the native fence's syntax with its types removed.
+          node -e "const m=require('node:module');const fs=require('fs');const f=process.argv[1];fs.writeFileSync('/tmp/chk.mjs',m.stripTypeScriptTypes(fs.readFileSync(f,'utf8')))" pod-provider/backend/services/utils/atproto-sai-native-fence.mts
+          node --check /tmp/chk.mjs
+          node --check pod-provider/backend/tests/support/require-with-stubs.cjs
           node --check pod-provider/backend/candidates/atproto-signed-repo-proof/new-signup-cross-authority.mjs
           node --check pod-provider/backend/candidates/atproto-signed-repo-proof/new-signup-cross-authority.test.mjs
           node --check pod-provider/backend/candidates/atproto-signed-repo-proof/sync-xrpc-candidate.mjs

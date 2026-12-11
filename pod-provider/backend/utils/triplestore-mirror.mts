@@ -105,7 +105,7 @@ export const createStoreClient = ({
 
   const client: StoreClient = {
     request,
-    // The same admin form our Pod provider uses (services/core/dataset-provisioning.js): a plain dataset per Pod
+    // The same admin form our Pod provider uses (services/core/dataset-provisioning.mts): a plain dataset per Pod
     async exists(dataset) {
       assertDatasetName(dataset);
       return (await request(`$/datasets/${dataset}`, { method: 'GET', ok: [404] })).status === 200;

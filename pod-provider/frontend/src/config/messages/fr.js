@@ -116,6 +116,8 @@ module.exports = {
       export: 'Exporter les données',
       delete: 'Effacer le compte',
       developer_mode: 'Mode développeur',
+      atproto_identity: 'Identité ATProto',
+      atproto_identity_description: 'Les clés de votre DID et ses modifications récentes',
       move_account_here: 'Déménager un compte ici',
       move_account_here_description: 'Récupérer vos abonné·es depuis un autre compte du Fédivers',
       mastodon_import: 'Importer depuis Mastodon',
@@ -317,6 +319,30 @@ module.exports = {
       contact_link_copied: 'Lien de contact copié avec succès',
       already_connected: "Tu es déjà connecté avec la personne qui t'a invité.",
       profile_metadata_verification_summary: '%{verified} lien(s) vérifié(s) sur %{total}',
+    },
+    atproto_identity: {
+      title: 'Identité ATProto',
+      intro:
+        'Votre identité ATProto (votre DID) liste les clés de rotation autorisées à la modifier, par ordre de priorité. Par défaut, seul ce fournisseur en détient une, comme sur Bluesky.',
+      recovery_key_hint:
+        'La plupart des gens n’ont pas besoin de leur propre clé de récupération. Si vous en voulez une, vous la créez sur votre ordinateur avec des outils standard comme goat, et l’ajoutez avec votre mot de passe et un code envoyé par mail. Voir',
+      recovery_key_guide: 'le guide de récupération de compte ATProto',
+      load_failed: 'Impossible de charger votre identité : %{error}',
+      no_identity: 'Ce compte n’a pas encore d’identité did:plc chez ce fournisseur.',
+      identity: 'Votre identité',
+      rotation_keys: 'Clés de rotation, de la plus prioritaire à la moins prioritaire',
+      key_provider: 'La clé de ce fournisseur',
+      key_other_above: 'Une autre clé, placée au-dessus de celle de ce fournisseur',
+      key_other: 'Une autre clé',
+      drift:
+        'Votre identité dans l’annuaire PLC diffère de ce qu’attend ce fournisseur (%{codes}). Si vous n’êtes pas à l’origine de ce changement, vérifiez-le maintenant.',
+      pending: 'Une modification de votre identité est en cours d’envoi à l’annuaire PLC.',
+      provider_has_no_authority:
+        'Ce fournisseur ne détient plus de clé pour votre identité et ne peut donc plus la modifier. Utilisez votre propre clé et les outils standard.',
+      history: 'Modifications récentes de votre identité',
+      signed_by_provider: 'Signée par ce fournisseur',
+      signed_by_other: 'Signée par une autre clé',
+      notices: 'Notifications'
     },
     fediverse_move: {
       title: 'Déménager un compte ici',

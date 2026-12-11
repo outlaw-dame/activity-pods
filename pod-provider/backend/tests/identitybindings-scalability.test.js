@@ -1,10 +1,10 @@
 const fs = require('fs');
 const path = require('path');
 
-const schema = require('../services/identitybindings.service');
+const { IdentityBindingsService: schema } = require('../services/identitybindings.service.mts');
 
 const SERVICE_SOURCE = fs.readFileSync(
-  path.join(__dirname, '../services/identitybindings.service.js'),
+  path.join(__dirname, '../services/identitybindings.service.mts'),
   'utf8'
 );
 

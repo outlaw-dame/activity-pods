@@ -1,4 +1,4 @@
-const serviceDefinition = require('../services/dashboard/user-settings-api.service');
+const { UserSettingsApiService: serviceDefinition } = require('../services/dashboard/user-settings-api.service.mts');
 
 describe('user-settings hashtag follows', () => {
   function createServiceContext() {

@@ -1,6 +1,6 @@
 'use strict';
 
-const service = require('../services/activitypub-conversation-context.service');
+const { ActivityPubConversationContextService: service } = require('../services/activitypub-conversation-context.service.mts');
 
 describe('conversation collection distributed readiness barrier', () => {
   const uri = 'https://example.test/alice/data/123/context/history';

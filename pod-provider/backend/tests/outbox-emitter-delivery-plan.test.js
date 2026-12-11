@@ -1,6 +1,6 @@
 'use strict';
 
-const emitterSchema = require('../services/outbox-emitter.service');
+const { OutboxEmitterService: emitterSchema } = require('../services/outbox-emitter.service.mts');
 const { createDeliveryIntentId } = require('../utils/activitypub-delivery-planner.mts');
 
 function createActivity() {

@@ -18,8 +18,10 @@ RUN yarn global add pm2@7.1.4 \
 ADD docker/ecosystem.config.js /app/backend
 
 # Install packages first so that Docker doesn't run `yarn install` if the packages haven't changed.
-# The APDM/ADSP SemApps compatibility patchers must be present before dependency installation so production images
-# patch the exact pinned SemApps artifacts and fail closed if their reviewed contracts drift.
+# The APDM/ADSP SemApps compatibility patchers and the oidc-provider Solid-OIDC patcher (every script in the
+# postinstall chain, and the local helpers they require) must be present before dependency installation so
+# production images patch the exact pinned artifacts and fail closed if their reviewed contracts drift.
+# tests/docker-postinstall-patchers.test.js checks this list against package.json.
 # See https://making.close.com/posts/reduce-docker-image-size
 ADD backend/package.json /app/backend
 ADD backend/yarn.lock /app/backend
@@ -39,6 +41,7 @@ ADD backend/scripts/patch-semapps-sync-create-reuse-dataset.js /app/backend/scri
 ADD backend/scripts/patch-semapps-activitypub-combined-local-write.js /app/backend/scripts/patch-semapps-activitypub-combined-local-write.js
 ADD backend/scripts/patch-semapps-ldp-tag-before-created-event.js /app/backend/scripts/patch-semapps-ldp-tag-before-created-event.js
 ADD backend/scripts/patch-semapps-activitypub-inbound-combined-write.js /app/backend/scripts/patch-semapps-activitypub-inbound-combined-write.js
+ADD backend/scripts/patch-oidc-provider-solid-token.js /app/backend/scripts/patch-oidc-provider-solid-token.js
 RUN yarn install --frozen-lockfile --non-interactive && yarn cache clean
 
 ADD backend /app/backend

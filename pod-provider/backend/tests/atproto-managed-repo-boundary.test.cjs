@@ -6,6 +6,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 const crypto = require('node:crypto');
 const policy = require('../utils/atproto-managed-repo-proof-policy.mts');
+const { requireWithStubs } = require('./support/require-with-stubs.cjs');
 
 const webId = 'https://paper.example.org/users/alice';
 const did = 'did:plc:abcdefghijklmnopqrstuvwx';
@@ -21,21 +22,21 @@ const capability = 'candidate_' + 'x'.repeat(48);
 class MoleculerError extends Error {
   constructor(message, code, type) { super(message); this.code = code; this.type = type; }
 }
+// The service is loaded with stand-ins for its imports, and any other import
+// fails, as the vm sandbox this test used before did (crypto is a Node built-in).
+const provisioningStubs = {
+  moleculer: { Errors: { MoleculerError } },
+  '../../utils/atproto-managed-repo-proof-policy.mts': policy,
+  '../../utils/atproto-plc-directory-policy.mts': require('../utils/atproto-plc-directory-policy.mts'),
+  // Routes repository calls to the owning atproto-repo shard; here it records them.
+  '../../lib/atproto-repo/repo-router.mts': {
+    callRepo: (broker, caller, action, params) => caller.call(`atproto-repo.${action}`, params, { nodeID: 'repo-0' })
+  }
+};
 function service() {
-  const code = fs.readFileSync(path.resolve(__dirname,
-    '../services/core/atproto-provisioning.js'), 'utf8');
-  const m = { exports: {} };
-  const factory = vm.runInNewContext('(function(require,module){\n' + code + '\n})',
-    { process, URL, Buffer, console, setTimeout, clearTimeout });
-  factory(name => {
-    if (name === 'crypto') return crypto;
-    if (name === 'moleculer') return { Errors: { MoleculerError } };
-    if (name === '../../utils/atproto-managed-repo-proof-policy.mts') return policy;
-    if (name === '../../utils/atproto-plc-directory-policy.mts') return require('../utils/atproto-plc-directory-policy.mts');
-    throw Error('Unexpected dependency: ' + name);
-  }, m);
-  return { ...m.exports.methods, actions: m.exports.actions,
-    settings: { repoBootstrapRootCid: 'bafyreigenesisplaceholder', repoBootstrapRev: '0' },
+  const { AtprotoProvisioningService: schema } = requireWithStubs(
+    path.resolve(__dirname, '../services/core/atproto-provisioning.mts'), provisioningStubs);
+  return { ...schema.methods, actions: schema.actions, settings: {}, broker: {},
     _resolveLocalPdsUrl: () => pds, _signingCallMeta: () => ({}) };
 }
 async function env(values, fn) {
@@ -192,11 +193,25 @@ test('untrusted signed repository response does not write a ready binding', asyn
     }
   });
 });
-test('ordinary development bootstrap remains explicitly fixture-only', async () => {
+test('ordinary development bootstrap creates the real genesis repository, never a placeholder', async () => {
   await env({NODE_ENV:'test',APODS_ATPROTO_REQUIRE_VERIFIED_REPO:undefined},async()=>{
+    const calls=[];
     const state=await service().initializeRepoState({
-      call:async(action)=>assert.equal(action,'identitybindings.upsertRepoBootstrap')
+      call:async(action,params,options)=>{
+        calls.push(action);
+        if(action==='atproto-repo.createRepo'){
+          assert.equal(options.nodeID,'repo-0');
+          assert.deepEqual(params,{did,canonicalAccountId:webId,handle});
+          return {did,cid:rootCid,rev,created:true};
+        }
+        assert.equal(action,'identitybindings.upsertRepoBootstrap');
+        assert.equal(params.rootCid,rootCid);
+        assert.equal(params.rev,rev);
+        return {};
+      }
     },{canonicalAccountId:webId,did,handle});
-    assert.equal(state.fixtureOnly,true);
+    assert.deepEqual(calls,['atproto-repo.createRepo','identitybindings.upsertRepoBootstrap']);
+    assert.equal(state.fixtureOnly,undefined);
+    assert.equal(state.rootCid,rootCid);
   });
 });

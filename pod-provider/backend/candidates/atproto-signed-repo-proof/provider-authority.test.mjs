@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
-import vm from 'node:vm';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
@@ -287,30 +286,32 @@ test('provider-authorized bridge: actual PG18 signed repo, identity drift and du
         process.env.NODE_ENV = 'test';
         process.env.APODS_ATPROTO_REQUIRE_VERIFIED_REPO = 'true';
         process.env.APODS_ATPROTO_MANAGED_REPO_CAPABILITY = capability;
-        const source = await fs.readFile(
-          new URL('../../services/core/atproto-provisioning.js', import.meta.url), 'utf8');
-        const moduleMock = { exports: {} };
         class LocalError extends Error {
           constructor(message, status, type) {
             super(message); this.code = status; this.type = type;
           }
         }
         const requireLocal = createRequire(import.meta.url);
-        const loader = vm.runInNewContext(
-          '(function(require,module){\n' + source + '\n})',
-          { process, URL, Buffer, console, setTimeout, clearTimeout }
-        );
-        loader(name => {
-          if (name === 'crypto') return crypto;
-          if (name === 'moleculer') return { Errors: { MoleculerError: LocalError } };
-          if (['../../utils/atproto-managed-repo-proof-policy.mts',
-            '../../utils/atproto-plc-directory-policy.mts'].includes(name)) {
-            return requireLocal(name);
-          }
-          throw Error('Unexpected production service dependency: ' + name);
-        }, moduleMock);
+        // The service is loaded with stand-ins for its imports, and any other
+        // import fails, as the vm sandbox this proof used before did (crypto
+        // is a Node built-in).
+        const { requireWithStubs } = requireLocal('../../tests/support/require-with-stubs.cjs');
+        const { AtprotoProvisioningService: provisioning } = requireWithStubs(
+          fileURLToPath(new URL('../../services/core/atproto-provisioning.mts', import.meta.url)), {
+            moleculer: { Errors: { MoleculerError: LocalError } },
+            '../../utils/atproto-managed-repo-proof-policy.mts':
+              requireLocal('../../utils/atproto-managed-repo-proof-policy.mts'),
+            '../../utils/atproto-plc-directory-policy.mts':
+              requireLocal('../../utils/atproto-plc-directory-policy.mts'),
+            // This proof provisions through the managed-repository path; the per-Pod repo service is not called.
+            '../../lib/atproto-repo/repo-router.mts': {
+              callRepo: async () => {
+                throw new Error('atproto-repo must not be called on the managed-repository path');
+              }
+            }
+          });
         const methods = {
-          ...moduleMock.exports.methods,
+          ...provisioning.methods,
           _resolveLocalPdsUrl: () => pds,
           _signingCallMeta: () => ({}),
           settings: { repoBootstrapRootCid: 'bafyreigenesisplaceholder', repoBootstrapRev: '0' }

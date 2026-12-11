@@ -1,0 +1,304 @@
+/**
+ * atproto-repo: each Pod's ATProto repository, one SQLite file per Pod (plan v2 §2, Phase 1a).
+ *
+ * The process that owns a shard of the repository directory (ATPROTO_REPO_SHARD_ID, see lib/atproto-repo/repo-router.mts)
+ * opens the files, commits, and serves reads; it registers `metadata.atprotoRepo` so callers route each DID to it with
+ * `callRepo`. Every other process that loads this service (pod-cell replicas in distributed mode) owns no shard and
+ * refuses calls with 503; callers never reach it, because the router sends calls by nodeID.
+ *
+ * In single-process mode (the default and self-hosted Compose) the backend owns shard "0" itself. In distributed mode a
+ * shard is a dedicated process: SEMAPPS_MOLECULER_SERVICE_GROUP=atproto-repo, ATPROTO_REPO_SHARD_ID set, its own volume.
+ *
+ * Commits are signed by the signing service (signing.signAtprotoCommit); keys never enter this service or its files.
+ *
+ * Environment:
+ *   ATPROTO_REPO_BACKEND      storage backend; only `sqlite` (the default) exists
+ *   ATPROTO_REPO_DIR          directory of the shard (default ./data/atproto-repo; required in production)
+ *   ATPROTO_REPO_SHARDS       shard map JSON (default: shard "0" owns vshards 00-ff)
+ *   ATPROTO_REPO_SHARD_ID     the shard this process owns (default "0" in single-process mode, none when distributed)
+ *   ATPROTO_REPO_MAX_OPEN     open Pod files kept (default 2000, about 3 file descriptors each)
+ *   ATPROTO_REPO_IDLE_CLOSE_MS  close a Pod file unused this long (default 600000)
+ *   ATPROTO_REPO_CACHE_KIB    SQLite page cache per open file (default 512)
+ *   ATPROTO_REPO_HTTP_PORT    internal HTTP endpoint for the sidecar (off when unset); ATPROTO_REPO_HTTP_HOST its address
+ */
+import type { Server } from 'node:http';
+import { Readable } from 'node:stream';
+import moleculer from 'moleculer';
+import { readInternalToken } from '../../lib/internal-bearer-token.mts';
+import { createRepoHttpServer } from '../../lib/atproto-repo/repo-http.mts';
+import { repoError, vshardOf } from '../../lib/atproto-repo/repo-paths.mts';
+import { parseShardMap, REPO_SERVICE_NAME } from '../../lib/atproto-repo/repo-router.mts';
+import type { RepoServiceMetadata, ShardEntry } from '../../lib/atproto-repo/repo-router.mts';
+import { RepoWriter } from '../../lib/atproto-repo/repo-writer.mts';
+import type { CommitSigner } from '../../lib/atproto-repo/repo-writer.mts';
+import { SqliteRepoStore } from '../../lib/atproto-repo/sqlite-repo-store.mts';
+
+const { MoleculerError } = moleculer.Errors;
+
+/** This process's repository configuration, read from the environment. */
+export interface RepoServiceConfig {
+  backend: string;
+  dir: string;
+  shard: ShardEntry | null;
+  maxOpen: number;
+  idleCloseMs: number;
+  cacheKib: number;
+  httpPort: number | null;
+  httpHost: string;
+}
+
+function positiveInt(value: string | undefined, name: string, fallback: number): number {
+  if (value === undefined || value.trim() === '') return fallback;
+  const parsed = Number(value);
+  if (!Number.isInteger(parsed) || parsed <= 0) throw new Error(`${name} must be a positive integer`);
+  return parsed;
+}
+
+/** Read and check the configuration; throws on a malformed or contradictory one. */
+export function readRepoServiceConfig(env: NodeJS.ProcessEnv = process.env): RepoServiceConfig {
+  const backend = (env.ATPROTO_REPO_BACKEND || 'sqlite').trim();
+  if (backend !== 'sqlite') throw new Error(`ATPROTO_REPO_BACKEND=${backend} is not supported (only sqlite)`);
+  const map = parseShardMap(env.ATPROTO_REPO_SHARDS);
+  const explicit = env.ATPROTO_REPO_SHARD_ID?.trim();
+  const distributed = (env.SEMAPPS_MOLECULER_MODE || '').trim() === 'distributed';
+  let shard: ShardEntry | null = null;
+  if (explicit) {
+    shard = map.shards.find(s => s.shardId === explicit) || null;
+    if (!shard) throw new Error(`ATPROTO_REPO_SHARD_ID=${explicit} is not in ATPROTO_REPO_SHARDS`);
+  } else if (!distributed) {
+    shard = map.shards.find(s => s.shardId === '0') || null;
+  }
+  // In production a shard is opened only on a directory named on purpose (a persistent volume), never on the
+  // default path inside the image.
+  if (shard && (env.NODE_ENV || '').trim() === 'production' && !env.ATPROTO_REPO_DIR?.trim()) shard = null;
+  const port = env.ATPROTO_REPO_HTTP_PORT?.trim();
+  return {
+    backend,
+    dir: (env.ATPROTO_REPO_DIR || './data/atproto-repo').trim(),
+    shard,
+    maxOpen: positiveInt(env.ATPROTO_REPO_MAX_OPEN, 'ATPROTO_REPO_MAX_OPEN', 2000),
+    idleCloseMs: positiveInt(env.ATPROTO_REPO_IDLE_CLOSE_MS, 'ATPROTO_REPO_IDLE_CLOSE_MS', 10 * 60 * 1000),
+    cacheKib: positiveInt(env.ATPROTO_REPO_CACHE_KIB, 'ATPROTO_REPO_CACHE_KIB', 512),
+    httpPort: port ? positiveInt(port, 'ATPROTO_REPO_HTTP_PORT', 3100) : null,
+    httpHost: (env.ATPROTO_REPO_HTTP_HOST || '127.0.0.1').trim()
+  };
+}
+
+/** The registry metadata; a broken configuration registers no shard (and `created` then refuses to start). */
+function metadataFor(env: NodeJS.ProcessEnv): RepoServiceMetadata {
+  try {
+    const { shard } = readRepoServiceConfig(env);
+    return { shardId: shard?.shardId ?? null, ranges: shard?.ranges ?? null };
+  } catch {
+    return { shardId: null, ranges: null };
+  }
+}
+
+interface RepoActionContext {
+  params: Record<string, unknown>;
+  meta: Record<string, unknown>;
+}
+
+interface AtprotoRepoServiceThis {
+  name: string;
+  metadata: { atprotoRepo?: RepoServiceMetadata };
+  config: RepoServiceConfig;
+  store: SqliteRepoStore | null;
+  writer: RepoWriter | null;
+  httpServer: Server | null;
+  broker: {
+    call: (action: string, params: Record<string, unknown>, opts?: Record<string, unknown>) => Promise<unknown>;
+  };
+  logger: { info: (message: string) => void; warn: (message: string) => void };
+  requireWriter: () => RepoWriter;
+  createSigner: () => CommitSigner;
+}
+
+export const AtprotoRepoService = {
+  name: REPO_SERVICE_NAME,
+
+  metadata: { atprotoRepo: metadataFor(process.env) },
+
+  created(this: AtprotoRepoServiceThis) {
+    // Fail at start on a malformed configuration rather than at the first write.
+    this.config = readRepoServiceConfig(process.env);
+    // Read again here: the environment files may have been loaded after this module. The registry publishes this
+    // same object when the service starts.
+    this.metadata.atprotoRepo = {
+      shardId: this.config.shard?.shardId ?? null,
+      ranges: this.config.shard?.ranges ?? null
+    };
+    this.store = null;
+    this.writer = null;
+    this.httpServer = null;
+  },
+
+  async started(this: AtprotoRepoServiceThis) {
+    const { shard } = this.config;
+    if (!shard) {
+      this.logger.info('[atproto-repo] this process owns no repository shard; calls are routed to the owner');
+      return;
+    }
+    // Throws when another process holds the directory (exclusive lock on shard.sqlite): one writer per shard.
+    this.store = new SqliteRepoStore({
+      dir: this.config.dir,
+      maxOpen: this.config.maxOpen,
+      idleCloseMs: this.config.idleCloseMs,
+      cacheKib: this.config.cacheKib
+    });
+    const owned = new Set(shard.vshards);
+    this.writer = new RepoWriter({
+      store: this.store,
+      signer: this.createSigner(),
+      ownsDid: did => owned.has(vshardOf(did))
+    });
+    if (this.config.httpPort) {
+      const token = readInternalToken(['ACTIVITYPODS_TOKEN']);
+      if (!token)
+        this.logger.warn(
+          '[atproto-repo] ACTIVITYPODS_TOKEN is not set: the internal HTTP endpoint refuses every request'
+        );
+      const server = createRepoHttpServer({ writer: this.writer, token, logger: this.logger });
+      await new Promise<void>((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(this.config.httpPort as number, this.config.httpHost, () => resolve());
+      });
+      this.httpServer = server;
+    }
+    this.logger.info(
+      `[atproto-repo] shard ${shard.shardId} (vshards ${shard.ranges}) at ${this.config.dir}` +
+        (this.httpServer ? `, internal HTTP on ${this.config.httpHost}:${this.config.httpPort}` : '')
+    );
+  },
+
+  async stopped(this: AtprotoRepoServiceThis) {
+    if (this.httpServer) {
+      const server = this.httpServer;
+      this.httpServer = null;
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+    this.store?.close();
+    this.store = null;
+    this.writer = null;
+  },
+
+  actions: {
+    createRepo: {
+      params: { did: 'string', canonicalAccountId: 'string', handle: { type: 'string', optional: true } },
+      handler(this: AtprotoRepoServiceThis, ctx: RepoActionContext) {
+        return this.requireWriter().createRepo(ctx.params as never);
+      }
+    },
+    applyWrites: {
+      params: {
+        did: 'string',
+        writes: { type: 'array', items: 'object' },
+        swapCommit: { type: 'string', optional: true },
+        idempotencyKey: { type: 'string', optional: true },
+        internal: { type: 'object', optional: true }
+      },
+      handler(this: AtprotoRepoServiceThis, ctx: RepoActionContext) {
+        return this.requireWriter().applyWrites(ctx.params as never);
+      }
+    },
+    getHead: {
+      params: { did: 'string' },
+      handler(this: AtprotoRepoServiceThis, ctx: RepoActionContext) {
+        return this.requireWriter().getHead(ctx.params as never);
+      }
+    },
+    getRecord: {
+      params: { did: 'string', collection: 'string', rkey: 'string', cid: { type: 'string', optional: true } },
+      handler(this: AtprotoRepoServiceThis, ctx: RepoActionContext) {
+        return this.requireWriter().getRecord(ctx.params as never);
+      }
+    },
+    listRecords: {
+      params: {
+        did: 'string',
+        collection: 'string',
+        limit: { type: 'number', optional: true, convert: true },
+        cursor: { type: 'string', optional: true },
+        reverse: { type: 'boolean', optional: true, convert: true }
+      },
+      handler(this: AtprotoRepoServiceThis, ctx: RepoActionContext) {
+        return this.requireWriter().listRecords(ctx.params as never);
+      }
+    },
+    describeRepo: {
+      params: { did: 'string' },
+      handler(this: AtprotoRepoServiceThis, ctx: RepoActionContext) {
+        return this.requireWriter().describeRepo(ctx.params as never);
+      }
+    },
+    /** A streamed CAR (Node Readable); `ctx.meta.atprotoRepo` gets its root and rev. */
+    getRepo: {
+      params: { did: 'string', since: { type: 'string', optional: true } },
+      async handler(this: AtprotoRepoServiceThis, ctx: RepoActionContext) {
+        const stream = await this.requireWriter().openCarStream(ctx.params as never);
+        ctx.meta.atprotoRepo = { root: stream.root, rev: stream.rev };
+        const readable = Readable.from(stream.chunks);
+        readable.on('close', () => void stream.chunks.return(undefined));
+        return readable;
+      }
+    },
+    /** Export the repository and verify it with verifyRepoCar against the DID's commit key. */
+    verifyRepo: {
+      params: { did: 'string' },
+      handler(this: AtprotoRepoServiceThis, ctx: RepoActionContext) {
+        return this.requireWriter().verifyRepo(ctx.params as never);
+      }
+    },
+    deleteRepo: {
+      params: { did: 'string' },
+      handler(this: AtprotoRepoServiceThis, ctx: RepoActionContext) {
+        return this.requireWriter().deleteRepo(ctx.params as never);
+      }
+    }
+  },
+
+  methods: {
+    requireWriter(this: AtprotoRepoServiceThis): RepoWriter {
+      if (!this.writer) {
+        throw repoError('This process owns no repository shard', 503, 'ShardUnavailable', { retryable: true });
+      }
+      return this.writer;
+    },
+
+    /** Commit signing through the signing service, with the internal token it requires. */
+    createSigner(this: AtprotoRepoServiceThis): CommitSigner {
+      const meta = () => {
+        const token = readInternalToken(['ACTIVITYPODS_TOKEN']);
+        if (!token) throw new MoleculerError('ACTIVITYPODS_TOKEN is not set', 503, 'KEY_UNAVAILABLE');
+        return { meta: { $headers: { authorization: `Bearer ${token}` } } };
+      };
+      return {
+        commitDidKey: async ({ canonicalAccountId }) => {
+          const result = (await this.broker.call(
+            'signing.getAtprotoPublicKey',
+            { canonicalAccountId, purpose: 'commit' },
+            meta()
+          )) as { publicKeyMultibase?: string };
+          if (typeof result?.publicKeyMultibase !== 'string' || !result.publicKeyMultibase.startsWith('z')) {
+            throw new MoleculerError('Commit public key unavailable', 502, 'KEY_UNAVAILABLE');
+          }
+          return `did:key:${result.publicKeyMultibase}`;
+        },
+        signCommit: async ({ did, canonicalAccountId, bytes, rev }) => {
+          const result = (await this.broker.call(
+            'signing.signAtprotoCommit',
+            { canonicalAccountId, did, rev, unsignedCommitBytesBase64: Buffer.from(bytes).toString('base64') },
+            meta()
+          )) as { signatureBase64Url?: string };
+          if (typeof result?.signatureBase64Url !== 'string') {
+            throw new MoleculerError('Commit signature unavailable', 502, 'SIGNING_FAILED');
+          }
+          return new Uint8Array(Buffer.from(result.signatureBase64Url, 'base64url'));
+        }
+      };
+    }
+  }
+};
+
+// Moleculer's service loader reads the default export.
+export default AtprotoRepoService;

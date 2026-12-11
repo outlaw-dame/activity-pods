@@ -15,6 +15,15 @@ module.exports = {
   transform: {
     '\\.[cm]?[jt]sx?$': '<rootDir>/pod-provider/backend/tests/support/esm-node-modules-jest-transform.js'
   },
-  // Default is to skip all of node_modules; transform the ES-module-only packages.
-  transformIgnorePatterns: ['/node_modules/(?!(@semapps|@rdfjs)/)']
+  setupFiles: ['<rootDir>/pod-provider/backend/tests/support/jest-symbol-dispose.js'],
+  // Default is to skip all of node_modules; transform the ES-module-only packages (SemApps, RDF/JS, and the
+  // ATProto repository library with the multiformats/CBOR packages it imports).
+  transformIgnorePatterns: ['/node_modules/(?!(@semapps|@rdfjs|@atproto|multiformats|cborg|uint8arrays)/)'],
+  // Those three packages export only an "import" condition, which Jest's CommonJS resolver does not match; point it
+  // at the same files Node loads.
+  moduleNameMapper: {
+    '^multiformats/(.*)$': '<rootDir>/pod-provider/backend/node_modules/multiformats/dist/src/$1.js',
+    '^cborg$': '<rootDir>/pod-provider/backend/node_modules/cborg/cborg.js',
+    '^uint8arrays$': '<rootDir>/pod-provider/backend/node_modules/uint8arrays/dist/src/index.js'
+  }
 };

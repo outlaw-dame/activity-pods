@@ -312,14 +312,27 @@ jobs:
           printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
           docker pull --platform linux/amd64 "$IMAGE"
           docker image inspect --format '{{.Id}} {{.RepoDigests}}' "$IMAGE"
-      - name: Block high or critical findings on the published artifact
+      # Every high or critical finding is reported (qualified-scan-all.json); only one that has a released fix
+      # blocks the deploy. A finding with no fix (for example Alpine BusyBox) cannot be removed by any change of
+      # ours, so blocking on it would hold every deploy until upstream ships one. Fixable findings still block.
+      - name: Report every high or critical finding on the published artifact
+        uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439 # v7.4.2
+        with:
+          image: docker:${{ matrix.image }}
+          output-format: json
+          output-file: ${{ runner.temp }}/qualified-scan-all.json
+          severity-cutoff: high
+          only-fixed: false
+          fail-build: false
+          cache-db: false
+      - name: Block high or critical findings that have a fix on the published artifact
         uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439 # v7.4.2
         with:
           image: docker:${{ matrix.image }}
           output-format: json
           output-file: ${{ runner.temp }}/qualified-scan.json
           severity-cutoff: high
-          only-fixed: false
+          only-fixed: true
           fail-build: true
           cache-db: false
       - name: Retain exact-digest vulnerability report
@@ -327,7 +340,9 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: pod-qualification-${{ matrix.component }}-${{ needs.build.outputs.sha }}
-          path: ${{ runner.temp }}/qualified-scan.json
+          path: |
+            ${{ runner.temp }}/qualified-scan.json
+            ${{ runner.temp }}/qualified-scan-all.json
           if-no-files-found: error
           retention-days: 30
 

@@ -52,7 +52,7 @@ const validateObjectUri = (value: unknown) => {
     host === 'localhost' ||
     host.endsWith('.localhost') ||
     host === '127.0.0.1' ||
-    host === '::1' ||
+    host === '[::1]' ||
     host.startsWith('10.') ||
     host.startsWith('192.168.') ||
     /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||

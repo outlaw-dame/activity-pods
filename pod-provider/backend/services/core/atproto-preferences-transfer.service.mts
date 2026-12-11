@@ -206,7 +206,7 @@ export const AtprotoPreferencesTransferService = {
       const isLocalhost =
         parsed.hostname === 'localhost' ||
         parsed.hostname === '127.0.0.1' ||
-        parsed.hostname === '::1';
+        parsed.hostname === '[::1]';
 
       const allowedScheme =
         parsed.protocol === 'https:' ||

@@ -7,7 +7,7 @@ jest.mock('@semapps/triplestore', () => ({
   sanitizeSparqlQuery: (strings, ...values) => String.raw(strings, ...values)
 }));
 
-const serviceDefinition = require('../services/dashboard/user-settings-api.service');
+const { UserSettingsApiService: serviceDefinition } = require('../services/dashboard/user-settings-api.service.mts');
 
 const WEB_ID = 'https://pod.example/alice';
 const PREF_URI = 'https://pod.example/alice/data/preferences/atproto-sync';
@@ -86,7 +86,7 @@ describe('user-settings-api.clearAtprotoSyncConfigInternal', () => {
 
   test('has no HTTP alias', () => {
     const source = require('fs').readFileSync(
-      require('path').join(__dirname, '../services/dashboard/user-settings-api.service.js'),
+      require('path').join(__dirname, '../services/dashboard/user-settings-api.service.mts'),
       'utf8'
     );
     expect(source).not.toMatch(/'[A-Z]+ [^']*': 'user-settings-api\.clearAtprotoSyncConfigInternal'/);

@@ -4,7 +4,7 @@
  * as a fresh account it may provision, not refuse it as an incomplete
  * identity; a genuinely half-made identity is still refused.
  */
-const serviceDefinition = require('../services/core/atproto-provisioning');
+const { AtprotoProvisioningService: serviceDefinition } = require('../services/core/atproto-provisioning.mts');
 
 const WEB_ID = 'https://pod.example/alice';
 const PDS = 'https://pod.example';

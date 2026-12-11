@@ -1,4 +1,4 @@
-const activityPubProvisioning = require('../services/activitypub-provisioning');
+const { ActivityPubProvisioningService: activityPubProvisioning } = require('../services/activitypub-provisioning.mts');
 
 const WEB_ID = 'https://pod.example/alice';
 const DATASET = 'alice';

@@ -26,8 +26,19 @@ export function resolvePlcDirectory(env: NodeJS.ProcessEnv = process.env): strin
   return values[0] || DEFAULT_DIRECTORY;
 }
 
+/**
+ * Real did:plc submission to the PLC directory is on unless APODS_ATPROTO_ENABLE_PLC_SUBMISSION=false (the escape
+ * hatch). Any other value than true or false is a configuration error, not a silent default.
+ */
+export function plcSubmissionEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const value = env.APODS_ATPROTO_ENABLE_PLC_SUBMISSION;
+  if (value === undefined || value === '' || value === 'true') return true;
+  if (value === 'false') return false;
+  throw new Error('Invalid APODS_ATPROTO_ENABLE_PLC_SUBMISSION (expected true or false)');
+}
+
 export function allowMockAtprotoIdentity(env: NodeJS.ProcessEnv = process.env): boolean {
-  if (env.NODE_ENV === 'production' || env.APODS_ATPROTO_ENABLE_PLC_SUBMISSION === 'true') return false;
+  if (env.NODE_ENV === 'production' || plcSubmissionEnabled(env)) return false;
   const value = env.APODS_ATPROTO_ALLOW_MOCK_IDENTITY;
   if (value !== undefined && value !== 'true' && value !== 'false') {
     throw new Error('Invalid ATProto mock identity configuration');

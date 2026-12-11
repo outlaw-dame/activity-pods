@@ -18,7 +18,9 @@ jest.mock('../config/config', () => ({
 
 const { ServiceBroker } = require('moleculer');
 const { BlockEnforcementMiddleware } = require('../middlewares/block-enforcement.mts');
-const canonicalNotifications = require('../services/internal-bridge-canonical-notification-api.service');
+const {
+  InternalBridgeCanonicalNotificationApiService: canonicalNotifications
+} = require('../services/internal-bridge-canonical-notification-api.service.mts');
 
 const ALICE = 'https://pod.example/alice';
 const MALLORY_DID = 'did:plc:mallory';

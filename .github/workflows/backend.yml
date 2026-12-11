@@ -129,6 +129,9 @@ jobs:
       - name: Type-check backend TypeScript
         run: sh scripts/typecheck.sh
 
+      - name: Qualify independent native SAI policy and exact grant lookup
+        run: node --test tests/sai-v23-policy-node.test.cjs tests/atproto-sai-native-fence-node.test.cjs
+
       - name: Run stable backend unit tests
         working-directory: .
         run: |

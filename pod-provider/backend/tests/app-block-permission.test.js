@@ -20,7 +20,7 @@ jest.mock('../config/config', () => ({
 
 const fs = require('fs');
 const path = require('path');
-const userSettings = require('../services/dashboard/user-settings-api.service');
+const { UserSettingsApiService: userSettings } = require('../services/dashboard/user-settings-api.service.mts');
 const {
   ActivityPubBlockEnforcementService: apBlockEnforcement
 } = require('../services/activitypub-block-enforcement.service.mts');

@@ -6,7 +6,7 @@
  * record and MUST authorize access before invoking this function. The validator
  * never treats caller-supplied data as proof of Group ownership or DID control.
  *
- * Keep this module separate from legacy groups.js and account identitybindings.
+ * Keep this module separate from legacy groups.mts and account identitybindings.
  */
 
 /** A provider-sourced Group record; every field is validated before use. */

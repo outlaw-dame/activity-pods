@@ -34,7 +34,7 @@ the WebID or starts with the WebID and a slash). Everyone else needs the rights 
 `webacl.resource.hasRights`, which applies container default rights. With a Solid-OIDC token the application (`azp`) is
 checked, not the user it acts for, so an application can only write where its SAI data grants gave it rights.
 
-SAI data grants (`services/sai/data-authorizations.js`) now also give an application with `acl:Append` Append on the
+SAI data grants (`services/sai/data-authorizations.mts`) now also give an application with `acl:Append` Append on the
 container itself, so it can POST new resources there; before, Append was only recorded as a default right for the
 contained resources. For grants recorded before that change, a POST refused by WebACL is still allowed when one of the
 application's data authorizations in that Pod has `acl:Append` and registers that very container; the middleware then

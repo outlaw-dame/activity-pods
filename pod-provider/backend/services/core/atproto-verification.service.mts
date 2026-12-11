@@ -97,7 +97,6 @@ interface VerificationServiceThis {
     options: FetchRetryOptions
   ) => Promise<{ status: number; body: string }>;
   fetchWithRetry: (url: string, init: RequestInit, options?: FetchRetryOptions) => Promise<Response>;
-  /** Called by resolveHandleViaDns, but no such method is defined on this service. */
   withRetry: <T>(label: string, operation: () => Promise<T>) => Promise<T>;
   isRetryableStatus: (status: number) => boolean;
   isRetryableError: (error: unknown) => boolean;
@@ -107,7 +106,7 @@ interface VerificationServiceThis {
 
 const { MoleculerError } = moleculer.Errors;
 
-const TRANSIENT_NETWORK_CODES = new Set(['ECONNRESET', 'ECONNREFUSED', 'EAI_AGAIN', 'ENOTFOUND', 'ETIMEDOUT']);
+const TRANSIENT_NETWORK_CODES = new Set(['ECONNRESET', 'ECONNREFUSED', 'EAI_AGAIN', 'ENOTFOUND', 'ETIMEDOUT', 'ETIMEOUT']);
 
 export const AtprotoVerificationService = {
   name: 'atproto-verification',
@@ -282,7 +281,7 @@ export const AtprotoVerificationService = {
       }
 
       const isLocalhost =
-        parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1' || parsed.hostname === '::1';
+        parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1' || parsed.hostname === '[::1]';
 
       const schemeAllowed =
         parsed.protocol === 'https:' ||
@@ -590,7 +589,7 @@ export const AtprotoVerificationService = {
       if (!hostname) {
         throw new MoleculerError('Invalid did:web DID', 400, 'ATPROTO_DID_INVALID');
       }
-      const isLocalhost = hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1';
+      const isLocalhost = hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]';
       const protocol = this.settings.allowHttpLocalhost && isLocalhost ? 'http:' : 'https:';
       const path = parts.length === 0 ? '/.well-known/did.json' : `/${parts.join('/')}/did.json`;
       return `${protocol}//${hostname}${path}`;
@@ -741,7 +740,8 @@ export const AtprotoVerificationService = {
             continue;
           }
 
-          if (!response.ok && !allowStatuses.includes(response.status) && response.status >= 500) {
+          // A retryable status (408, 425, 429, 5xx) that lasted every attempt is a failure, not an answer.
+          if (!response.ok && !allowStatuses.includes(response.status) && this.isRetryableStatus(response.status)) {
             throw new MoleculerError(`${responseLabel || 'remote'} request failed`, 503, 'ATPROTO_REMOTE_UNAVAILABLE');
           }
 
@@ -762,6 +762,31 @@ export const AtprotoVerificationService = {
       }
 
       throw new MoleculerError(`${responseLabel || 'remote'} request failed`, 503, 'ATPROTO_REMOTE_UNAVAILABLE');
+    },
+
+    /** Runs `operation` up to settings.maxAttempts times, as fetchWithRetry retries a request. */
+    async withRetry<T>(this: VerificationServiceThis, label: string, operation: () => Promise<T>) {
+      let lastError: unknown = null;
+
+      for (let attempt = 1; attempt <= this.settings.maxAttempts; attempt += 1) {
+        try {
+          return await operation();
+        } catch (error) {
+          lastError = error;
+
+          if (!this.isRetryableError(error) || attempt === this.settings.maxAttempts) {
+            break;
+          }
+
+          await this.sleep(this.computeFullJitterDelay(attempt));
+        }
+      }
+
+      if (lastError instanceof MoleculerError) {
+        throw lastError;
+      }
+
+      throw new MoleculerError(`${label} request failed`, 503, 'ATPROTO_REMOTE_UNAVAILABLE');
     },
 
     isRetryableStatus(status: number) {

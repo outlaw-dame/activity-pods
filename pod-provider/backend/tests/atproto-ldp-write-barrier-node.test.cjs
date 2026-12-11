@@ -1,9 +1,8 @@
 'use strict';
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
 const path = require('node:path');
-const vm = require('node:vm');
 const { test } = require('node:test');
+const { requireWithStubs } = require('./support/require-with-stubs.cjs');
 
 class MoleculerError extends Error {
   constructor(message, code, type) {
@@ -12,30 +11,21 @@ class MoleculerError extends Error {
     this.type = type;
   }
 }
-function load(filename, imported) {
-  const module = { exports: {} };
-  vm.runInNewContext(fs.readFileSync(filename, 'utf8'), {
-    module, exports: module.exports, process, URL,
-    require(name) {
-      if (!Object.hasOwn(imported, name)) throw Error('Unexpected import: ' + name);
-      return imported[name];
-    }
-  }, { filename, timeout: 2500 });
-  return module.exports;
-}
+// The barrier and the LDP service are ES modules (.mts), loaded with stand-ins
+// for their imports instead of in a vm sandbox; any other import throws.
 const backend = path.resolve(__dirname, '..');
-const guard = load(path.join(backend, 'services/utils/atproto-ldp-write-barrier.js'), {
+const guard = requireWithStubs(path.join(backend, 'services/utils/atproto-ldp-write-barrier.mts'), {
   moleculer: { Errors: { MoleculerError } }
 });
 const root = 'https://paper.example.org/';
 const prefix = root + 'alice/data/';
 const binding = prefix + 'identity-bindings/atproto-abc';
 const elsewhere = prefix + 'articles/a';
-const ldp = load(path.join(backend, 'services/core/ldp.js'), {
+const ldp = requireWithStubs(path.join(backend, 'services/core/ldp.mts'), {
   '@semapps/ldp': { LdpService: {}, DocumentTaggerMixin: {} },
-  '../../config/config': { BASE_URL: root },
-  '../utils/atproto-ldp-write-barrier': guard
-});
+  '../../config/config.js': { BASE_URL: root },
+  '../utils/atproto-ldp-write-barrier.mts': guard
+}).default;
 
 const previous = process.env.APODS_ATPROTO_SAI_NATIVE_FENCE_ENABLED;
 process.on('exit', () => {

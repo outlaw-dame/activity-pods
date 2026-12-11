@@ -8,6 +8,17 @@ const { MoleculerError } = require('moleculer').Errors;
 const { SingleResourceContainerMixin } = require('@semapps/ldp');
 const { ACTIVITY_TYPES } = require('@semapps/activitypub');
 const CONFIG = require('../../config/config');
+const { readNativeAppRegistration, resolveNativeRegistrationOwner } = require('../utils/sai-v23-policy.mts');
+
+async function lifecycleOwner(ctx) {
+  ctx.meta.$responseHeaders = { ...ctx.meta.$responseHeaders,
+    'Cache-Control': 'no-store', Vary: 'Authorization, DPoP' };
+  try {
+    return await resolveNativeRegistrationOwner(ctx);
+  } catch {
+    throw new MoleculerError('Application registration unavailable', 403, 'SAI_REGISTRATION_REFUSED');
+  }
+}
 
 module.exports = {
   name: 'auth-agent',
@@ -39,7 +50,9 @@ module.exports = {
         aliases: {
           'POST /register-app': 'auth-agent.registerApp',
           'POST /upgrade-app': 'auth-agent.upgradeApp',
-          'POST /remove-app': 'auth-agent.removeApp'
+          'POST /remove-app': 'auth-agent.removeApp',
+          ...(process.env.APODS_SAI_V23_REGISTRATION_READ_ENABLED === 'true'
+            ? { 'GET /app-registrations': 'auth-agent.getAppRegistration' } : {})
         }
       }
     });
@@ -65,12 +78,28 @@ module.exports = {
         }
       }
     },
+    // Transitional read endpoint: the existing native record is returned,
+    // never a fabricated v2.3 grant projection. No client can use this route
+    // to choose a different owner, inspect another Pod, or grant access.
+    getAppRegistration: {
+      params: { $$strict: true, agent: { type: 'string', max: 2048 } },
+      async handler(ctx) {
+        ctx.meta.$responseHeaders = {
+          ...ctx.meta.$responseHeaders,
+          'Cache-Control': 'no-store',
+          Vary: 'Authorization, DPoP'
+        };
+        try {
+          return await readNativeAppRegistration(ctx, process.env.APODS_SAI_V23_REGISTRATION_READ_ENABLED === 'true');
+        } catch {
+          throw new MoleculerError('Application registration unavailable', 403, 'SAI_REGISTRATION_REFUSED');
+        }
+      }
+    },
     async registerApp(ctx) {
       let { appUri, acceptedAccessNeeds, acceptedSpecialRights, acceptAllRequirements = false } = ctx.params;
 
-      const webId = ctx.meta.webId;
-      const account = await ctx.call('auth.account.findByWebId', { webId });
-      ctx.meta.dataset = account.username;
+      const webId = await lifecycleOwner(ctx);
 
       // Force to get through network
       const app = await ctx.call('ldp.remote.getNetwork', { resourceUri: appUri });
@@ -124,9 +153,7 @@ module.exports = {
     async upgradeApp(ctx) {
       let { appUri, acceptedAccessNeeds, acceptedSpecialRights, acceptAllRequirements = false } = ctx.params;
 
-      const webId = ctx.meta.webId;
-      const account = await ctx.call('auth.account.findByWebId', { webId });
-      ctx.meta.dataset = account.username;
+      const webId = await lifecycleOwner(ctx);
 
       // Force to get through network
       const app = await ctx.call('ldp.remote.getNetwork', { resourceUri: appUri });
@@ -170,9 +197,7 @@ module.exports = {
     async removeApp(ctx) {
       const { appUri } = ctx.params;
 
-      const webId = ctx.meta.webId;
-      const account = await ctx.call('auth.account.findByWebId', { webId });
-      ctx.meta.dataset = account.username;
+      const webId = await lifecycleOwner(ctx);
 
       const app = await ctx.call('applications.get', { appUri, webId });
       const appRegistration = await ctx.call('app-registrations.getForApp', { appUri, podOwner: webId });

@@ -15,8 +15,10 @@ jest.mock('../config/config', () => ({
   FRONTEND_URL: 'https://app.example/'
 }));
 
-const userSettings = require('../services/dashboard/user-settings-api.service');
-const canonicalNotifications = require('../services/internal-bridge-canonical-notification-api.service');
+const { UserSettingsApiService: userSettings } = require('../services/dashboard/user-settings-api.service.mts');
+const {
+  InternalBridgeCanonicalNotificationApiService: canonicalNotifications
+} = require('../services/internal-bridge-canonical-notification-api.service.mts');
 
 const ALICE = 'https://pod.example/alice';
 const MALLORY_DID = 'did:plc:mallory';

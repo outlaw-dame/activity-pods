@@ -2,7 +2,7 @@
  * Access-controlled SPARQL for applications.
  *
  * Pod datasets are created as plain TDB2 datasets (see
- * services/core/dataset-provisioning.js), so Fuseki ignores the
+ * services/core/dataset-provisioning.mts), so Fuseki ignores the
  * X-SemappsUser header and enforces no WebACL at all. An application query must
  * therefore never run against the Pod dataset. Instead this module:
  *

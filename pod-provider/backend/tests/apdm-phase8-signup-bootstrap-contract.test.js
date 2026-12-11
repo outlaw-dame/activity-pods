@@ -7,7 +7,7 @@ const path = require('path');
 // collection bootstrap carries owning actor context and warm backend restarts
 // must not repeat the legacy O(accounts) compatibility walk.
 const AUTH_SOURCE = fs.readFileSync(path.join(__dirname, '../services/core/auth.js'), 'utf8');
-const API_SOURCE = fs.readFileSync(path.join(__dirname, '../services/api.js'), 'utf8');
+const API_SOURCE = fs.readFileSync(path.join(__dirname, '../services/api.mts'), 'utf8');
 const BLOCKED_SOURCE = fs.readFileSync(
   path.join(__dirname, '../services/activitypub-blocked-collection.service.mts'),
   'utf8'

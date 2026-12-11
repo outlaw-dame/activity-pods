@@ -1,11 +1,19 @@
 /**
- * did:plc genesis operation submitter.
+ * did:plc operation submitter: the genesis operation of a new identity, and
+ * the signed update operations (prev set) atproto-plc-identity builds for an
+ * allowlisted transition (a key of the user's, a provider key rotation, a PDS
+ * move, a handle change).
  *
- * Disabled by default. To validate against a sandbox, run a local PLC
- * directory from https://github.com/did-method-plc/did-method-plc#running-the-server,
- * then set:
- *   APODS_ATPROTO_ENABLE_PLC_SUBMISSION=true
- *   APODS_ATPROTO_PLC_DIRECTORY_URL=http://localhost:2582
+ * On by default. APODS_ATPROTO_ENABLE_PLC_SUBMISSION=false is the escape
+ * hatch. APODS_ATPROTO_PLC_DIRECTORY_URL selects the directory (default
+ * https://plc.directory); for a sandbox, run a local directory from
+ * https://github.com/did-method-plc/did-method-plc#running-the-server and set
+ * it to http://localhost:2582. The production release fuse in
+ * atproto-provisioning stays closed independently of this switch.
+ *
+ * Every operation confirmed or definitively refused is announced with the
+ * events atproto-plc.operation-confirmed / atproto-plc.operation-failed, so
+ * the user gets a notice for each operation submitted for them.
  *
  * The service persists submission state in Redis, uses decorrelated jitter
  * backoff, and self-heals on startup by reconciling pending operations.
@@ -16,11 +24,14 @@
 import Redis from 'ioredis';
 import moleculer from 'moleculer';
 import { resolvePlcDirectory } from '../../utils/atproto-plc-directory-policy.mts';
-import { submitPlcGenesis } from '../../utils/atproto-plc-submission.mts';
+import { plcSubmissionEnabled } from '../../utils/atproto-plc-directory-policy.mts';
+import { readPlcUpdateState, submitPlcGenesis, submitPlcUpdate } from '../../utils/atproto-plc-submission.mts';
+import { plcOperationCid } from '../../lib/atproto-plc-log.mts';
 import type { PlcSubmissionResult } from '../../utils/atproto-plc-submission.mts';
 
 /** A signed PLC genesis operation, as far as the service reads it. */
 interface PlcSignedOp {
+  [key: string]: unknown;
   type?: unknown;
   prev?: unknown;
   sig?: unknown;
@@ -42,6 +53,14 @@ interface PlcState {
   status?: string;
   failedAt?: string;
   confirmedAt?: string;
+  /** Update operations only. */
+  opCid?: string;
+  transition?: PlcTransitionSummary;
+}
+/** What an update operation was for (no key material: public did:keys and handles only). */
+interface PlcTransitionSummary {
+  kind: string;
+  [key: string]: unknown;
 }
 /** What plc-builder.buildAndSign answers, as far as the action reads it. */
 interface BuiltOperation {
@@ -51,7 +70,14 @@ interface BuiltOperation {
 }
 /** The parts of a Moleculer Context the actions use. */
 interface PlcSubmitterContext {
-  params: { canonicalAccountId: string; did: string; signedOp: PlcSignedOp; handle: string; pdsEndpoint: string };
+  params: {
+    canonicalAccountId: string;
+    did: string;
+    signedOp: PlcSignedOp;
+    handle: string;
+    pdsEndpoint: string;
+    transition?: PlcTransitionSummary;
+  };
   call: (action: string, params: Record<string, unknown>) => Promise<unknown>;
 }
 /** The parts of the service the lifecycle handlers, the actions and the methods use. */
@@ -85,6 +111,13 @@ interface PlcSubmitterServiceThis {
   _submitPending: (canonicalAccountId: string) => Promise<unknown>;
   _markFailed: (state: PlcState, reason: string) => Promise<unknown>;
   _attemptSubmission: (state: PlcState) => Promise<PlcSubmissionResult>;
+  _attemptUpdateSubmission: (state: PlcState) => Promise<PlcSubmissionResult>;
+  _updatePendingKey: (did: string) => string;
+  _updateFailedKey: (did: string) => string;
+  _submitUpdate: (did: string) => Promise<Record<string, unknown>>;
+  _submitUpdateLocked: (did: string) => Promise<Record<string, unknown>>;
+  _announce: (event: string, payload: Record<string, unknown>) => void;
+  broker: { emit: (event: string, payload: unknown) => unknown };
   _decorrelatedJitter: (previousDelayMs: number) => number;
   _reconcile: () => Promise<{ reconciled: number; skipped?: boolean }>;
 }
@@ -101,7 +134,7 @@ export const AtprotoPlcSubmitterService = {
   dependencies: ['atproto-plc-builder'],
 
   settings: {
-    enabled: process.env.APODS_ATPROTO_ENABLE_PLC_SUBMISSION === 'true',
+    enabled: plcSubmissionEnabled(),
     redisUrl: DEFAULT_REDIS_URL,
     plcDirectoryUrl: resolvePlcDirectory(),
     httpTimeoutMs: clampInt(process.env.APODS_ATPROTO_PLC_HTTP_TIMEOUT_MS, 10000, 1000, 120000),
@@ -120,7 +153,7 @@ export const AtprotoPlcSubmitterService = {
 
   async started(this: PlcSubmitterServiceThis) {
     if (!this.settings.enabled) {
-      this.logger.info('[atproto-plc-submitter] disabled (set APODS_ATPROTO_ENABLE_PLC_SUBMISSION=true to enable)');
+      this.logger.info('[atproto-plc-submitter] disabled by APODS_ATPROTO_ENABLE_PLC_SUBMISSION=false');
       return;
     }
 
@@ -291,6 +324,87 @@ export const AtprotoPlcSubmitterService = {
       }
     },
 
+    /**
+     * Queue a signed PLC update operation. One update per DID is in flight at a time: a different operation for a
+     * DID with one pending is refused (it would fork the DID's history), the same operation again is a no-op.
+     */
+    enqueueUpdate: {
+      params: {
+        canonicalAccountId: { type: 'string', min: 1 },
+        did: { type: 'string', pattern: /^did:plc:[a-z2-7]{24}$/ },
+        signedOp: { type: 'object' },
+        transition: { type: 'object' }
+      },
+      async handler(this: EnabledPlcSubmitterServiceThis, ctx: PlcSubmitterContext) {
+        this._assertEnabled();
+        const { canonicalAccountId, did, signedOp, transition } = ctx.params;
+        if (signedOp?.type !== 'plc_operation' || typeof signedOp.prev !== 'string' || typeof signedOp.sig !== 'string') {
+          throw new MoleculerError('Not a signed PLC update operation', 400, 'ATPROTO_PLC_UPDATE_INVALID');
+        }
+        let opCid: string;
+        try {
+          opCid = plcOperationCid(signedOp);
+        } catch {
+          throw new MoleculerError('Not a signed PLC update operation', 400, 'ATPROTO_PLC_UPDATE_INVALID');
+        }
+        const now = Date.now();
+        const state: PlcState = {
+          canonicalAccountId,
+          did,
+          signedOp,
+          opCid,
+          transition: transition as PlcTransitionSummary,
+          attempts: 0,
+          firstAttemptAt: null,
+          lastAttemptAt: null,
+          nextAttemptAt: now,
+          lastDelayMs: this.settings.baseDelayMs,
+          lastError: null,
+          createdAt: new Date(now).toISOString()
+        };
+        const inserted = await this.redis.set(this._updatePendingKey(did), JSON.stringify(state), 'NX');
+        if (inserted !== 'OK') {
+          const pending = await this._loadJson(this._updatePendingKey(did));
+          if (pending && pending.opCid !== opCid) {
+            throw new MoleculerError(
+              'Another PLC update for this DID is still being submitted',
+              409,
+              'ATPROTO_PLC_UPDATE_IN_FLIGHT',
+              { did, pendingOpCid: pending.opCid || null, retryable: true }
+            );
+          }
+          return { enqueued: false, alreadyPending: true, did, opCid };
+        }
+        await this.redis.del(this._updateFailedKey(did));
+        return { enqueued: true, alreadyPending: false, did, opCid };
+      }
+    },
+
+    submitUpdate: {
+      params: {
+        did: { type: 'string', pattern: /^did:plc:[a-z2-7]{24}$/ }
+      },
+      async handler(this: EnabledPlcSubmitterServiceThis, ctx: PlcSubmitterContext) {
+        this._assertEnabled();
+        return this._submitUpdate(ctx.params.did);
+      }
+    },
+
+    getUpdateStatus: {
+      params: {
+        did: { type: 'string', pattern: /^did:plc:[a-z2-7]{24}$/ }
+      },
+      async handler(this: EnabledPlcSubmitterServiceThis, ctx: PlcSubmitterContext) {
+        this._assertEnabled();
+        const pending = await this._loadJson(this._updatePendingKey(ctx.params.did));
+        const failed = await this._loadJson(this._updateFailedKey(ctx.params.did));
+        return {
+          pending: pending ? redactState(pending) : null,
+          lastFailed: failed || null
+        };
+      }
+    },
+
     submit: {
       params: {
         canonicalAccountId: { type: 'string', min: 1 }
@@ -336,11 +450,125 @@ export const AtprotoPlcSubmitterService = {
     _assertEnabled(this: PlcSubmitterServiceThis) {
       if (!this.settings.enabled || !this.redis) {
         throw new MoleculerError(
-          'PLC submission is disabled. Set APODS_ATPROTO_ENABLE_PLC_SUBMISSION=true to enable.',
+          'PLC submission is turned off (APODS_ATPROTO_ENABLE_PLC_SUBMISSION=false).',
           503,
           'ATPROTO_PLC_SUBMISSION_DISABLED'
         );
       }
+    },
+
+    _updatePendingKey(this: PlcSubmitterServiceThis, did: string) {
+      return `${this.settings.keyPrefix}update-pending:${did}`;
+    },
+
+    _updateFailedKey(this: PlcSubmitterServiceThis, did: string) {
+      return `${this.settings.keyPrefix}update-failed:${did}`;
+    },
+
+    _announce(this: PlcSubmitterServiceThis, event: string, payload: Record<string, unknown>) {
+      try {
+        this.broker.emit(event, payload);
+      } catch (err) {
+        this.logger.warn(`[atproto-plc-submitter] could not announce ${event}: ${sanitizeError(err)}`);
+      }
+    },
+
+    /**
+     * One submit per DID at a time (the immediate submit and the reconciler can meet): the loser answers pending and
+     * the winner's outcome is announced once.
+     */
+    async _submitUpdate(this: EnabledPlcSubmitterServiceThis, did: string) {
+      const lockKey = `${this.settings.keyPrefix}update-lock:${did}`;
+      const token = `${process.pid}:${Date.now()}:${Math.random().toString(36).slice(2)}`;
+      const ttlMs = this.settings.httpTimeoutMs * 3 + 5000;
+      const locked = await this.redis.set(lockKey, token, 'PX', ttlMs, 'NX');
+      if (!locked) {
+        const pending = await this._loadJson(this._updatePendingKey(did));
+        return { status: 'pending', did, ...(pending ? { opCid: pending.opCid, attempts: pending.attempts } : {}) };
+      }
+      try {
+        return await this._submitUpdateLocked(did);
+      } finally {
+        if ((await this.redis.get(lockKey)) === token) await this.redis.del(lockKey);
+      }
+    },
+
+    async _submitUpdateLocked(this: EnabledPlcSubmitterServiceThis, did: string) {
+      const state = await this._loadJson(this._updatePendingKey(did));
+      if (!state) {
+        const failed = await this._loadJson(this._updateFailedKey(did));
+        return failed ? { status: 'failed', did, opCid: failed.opCid, lastError: failed.lastError } : { status: 'missing', did };
+      }
+      const now = Date.now();
+      if (state.nextAttemptAt && state.nextAttemptAt > now) {
+        return { status: 'pending', did, opCid: state.opCid, nextAttemptAt: state.nextAttemptAt };
+      }
+      const summary = {
+        canonicalAccountId: state.canonicalAccountId,
+        did,
+        kind: state.transition?.kind || 'update',
+        transition: state.transition || null,
+        opCid: state.opCid
+      };
+      const fail = async (reason: string) => {
+        const failed = { ...redactState(state), status: 'failed', failedAt: new Date().toISOString(), lastError: reason };
+        await this._saveJson(this._updateFailedKey(did), failed);
+        await this.redis.del(this._updatePendingKey(did));
+        this.logger.error(`[atproto-plc-submitter] update failed ${did}: ${reason}`);
+        this._announce('atproto-plc.operation-failed', { ...summary, reason, failedAt: failed.failedAt });
+        return { status: 'failed', did, opCid: state.opCid, attempts: state.attempts, lastError: reason };
+      };
+      const confirm = async (attempts: number) => {
+        const confirmedAt = new Date().toISOString();
+        await this.redis.del(this._updatePendingKey(did));
+        this._announce('atproto-plc.operation-confirmed', { ...summary, confirmedAt });
+        return { status: 'confirmed', did, opCid: state.opCid, attempts, confirmedAt };
+      };
+      if (state.attempts >= this.settings.maxAttempts) {
+        // A POST whose answer was lost may still have committed: read the log once before giving up.
+        const seen = await readPlcUpdateState({
+          directory: this.settings.plcDirectoryUrl,
+          did,
+          signedOp: state.signedOp,
+          timeoutMs: this.settings.httpTimeoutMs
+        });
+        if (seen === 'confirmed') return confirm(state.attempts);
+        if (seen === 'nullified') return fail('PLC_UPDATE_NULLIFIED');
+        return fail(`exhausted ${this.settings.maxAttempts} attempts`);
+      }
+
+      const nextState: PlcState = {
+        ...state,
+        attempts: state.attempts + 1,
+        firstAttemptAt: state.firstAttemptAt || new Date(now).toISOString(),
+        lastAttemptAt: new Date(now).toISOString()
+      };
+      await this._saveJson(this._updatePendingKey(did), nextState);
+
+      const result = await this._attemptUpdateSubmission(nextState);
+      if (result.kind === 'confirmed') return confirm(nextState.attempts);
+      if (result.kind === 'failed') return fail(result.error);
+
+      const delayMs = this._decorrelatedJitter(nextState.lastDelayMs || this.settings.baseDelayMs);
+      const retryState = { ...nextState, lastDelayMs: delayMs, nextAttemptAt: Date.now() + delayMs, lastError: result.error };
+      await this._saveJson(this._updatePendingKey(did), retryState);
+      return {
+        status: 'pending',
+        did,
+        opCid: state.opCid,
+        attempts: retryState.attempts,
+        nextAttemptAt: retryState.nextAttemptAt,
+        lastError: retryState.lastError
+      };
+    },
+
+    async _attemptUpdateSubmission(this: PlcSubmitterServiceThis, state: PlcState) {
+      return submitPlcUpdate({
+        directory: this.settings.plcDirectoryUrl,
+        did: state.did,
+        signedOp: state.signedOp,
+        timeoutMs: this.settings.httpTimeoutMs
+      });
     },
 
     _pendingKey(this: PlcSubmitterServiceThis, canonicalAccountId: string) {
@@ -427,6 +655,13 @@ export const AtprotoPlcSubmitterService = {
           confirmedAt
         });
         await this.redis.del(this._pendingKey(canonicalAccountId));
+        this._announce('atproto-plc.operation-confirmed', {
+          canonicalAccountId,
+          did: nextState.did,
+          kind: 'genesis',
+          opCid: nextState.signedOp ? plcOperationCid(nextState.signedOp) : null,
+          confirmedAt
+        });
         return { status: 'confirmed', did: nextState.did, attempts: nextState.attempts };
       }
 
@@ -461,6 +696,14 @@ export const AtprotoPlcSubmitterService = {
       await this._saveJson(this._failedKey(state.canonicalAccountId), failed);
       await this.redis.del(this._pendingKey(state.canonicalAccountId));
       this.logger.error(`[atproto-plc-submitter] failed ${state.did}: ${reason}`);
+      this._announce('atproto-plc.operation-failed', {
+        canonicalAccountId: state.canonicalAccountId,
+        did: state.did,
+        kind: 'genesis',
+        opCid: state.signedOp ? plcOperationCid(state.signedOp) : null,
+        reason,
+        failedAt: failed.failedAt
+      });
       return { status: 'failed', did: state.did, attempts: state.attempts, lastError: reason };
     },
 
@@ -502,6 +745,26 @@ export const AtprotoPlcSubmitterService = {
               reconciled += 1;
             } catch (err) {
               this.logger.warn(`[atproto-plc-submitter] reconcile item failed: ${sanitizeError(err)}`);
+            }
+          }
+        } while (cursor !== '0');
+        do {
+          const [nextCursor, keys] = await this.redis.scan(
+            cursor,
+            'MATCH',
+            `${this.settings.keyPrefix}update-pending:*`,
+            'COUNT',
+            100
+          );
+          cursor = nextCursor;
+          for (const key of keys) {
+            const state = await this._loadJson(key);
+            if (!state || state.nextAttemptAt > Date.now()) continue;
+            try {
+              await this._submitUpdate(state.did);
+              reconciled += 1;
+            } catch (err) {
+              this.logger.warn(`[atproto-plc-submitter] reconcile update failed: ${sanitizeError(err)}`);
             }
           }
         } while (cursor !== '0');

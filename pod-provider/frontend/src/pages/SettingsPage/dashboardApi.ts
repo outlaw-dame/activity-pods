@@ -133,6 +133,11 @@ export const dashboardApi = {
       body: JSON.stringify({ alias })
     }),
 
+  // did:plc identity status and notices, read only (backend: services/atproto-plc-identity.service.mts).
+  getAtprotoIdentityStatus: () => apiReq('/api/atproto-identity/status'),
+
+  listAtprotoIdentityNotices: () => apiReq('/api/atproto-identity/notices'),
+
   // Mastodon CSV import (backend: services/mastodon-import.service.mts)
   importMastodonCsv: (type: 'following' | 'blocks' | 'mutes' | 'domain_blocks', csv: string) =>
     apiReq('/api/mastodon-import', {

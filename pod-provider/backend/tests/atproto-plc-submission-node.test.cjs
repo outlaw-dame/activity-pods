@@ -68,10 +68,13 @@ test('one PLC directory is used for submission and resolution; conflicting or un
 });
 
 test('real PLC submission and production never allow synthetic DID fallback', () => {
-  assert.equal(allowMockAtprotoIdentity({ NODE_ENV: 'test', APODS_ATPROTO_ALLOW_MOCK_IDENTITY: 'false' }), false);
-  assert.equal(allowMockAtprotoIdentity({ NODE_ENV: 'test' }), true);
+  const off = { APODS_ATPROTO_ENABLE_PLC_SUBMISSION: 'false' };
+  assert.equal(allowMockAtprotoIdentity({ NODE_ENV: 'test', ...off, APODS_ATPROTO_ALLOW_MOCK_IDENTITY: 'false' }), false);
+  assert.equal(allowMockAtprotoIdentity({ NODE_ENV: 'test', ...off }), true);
   for (const env of [
-    { NODE_ENV: 'production', APODS_ATPROTO_ALLOW_MOCK_IDENTITY: 'true' },
+    // PLC submission is on by default: no placeholder DIDs unless it is switched off.
+    { NODE_ENV: 'test' },
+    { NODE_ENV: 'production', ...off, APODS_ATPROTO_ALLOW_MOCK_IDENTITY: 'true' },
     { NODE_ENV: 'test', APODS_ATPROTO_ENABLE_PLC_SUBMISSION: 'true', APODS_ATPROTO_ALLOW_MOCK_IDENTITY: 'true' }
   ]) assert.equal(allowMockAtprotoIdentity(env), false);
 });

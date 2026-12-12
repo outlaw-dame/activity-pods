@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { nativeMembershipWhere, checkedIri } from './sai-native-membership.mts';
+import { nativeMembershipWhere, checkedIri, within } from './sai-native-membership.mts';
 import { normalizeResourceAuthorizationBatch } from './sai-v23-policy.mts';
 
 type Evidence = Parameters<typeof nativeMembershipWhere>[0];
@@ -43,6 +43,35 @@ function exactSubject(subject: string, triples: Triple[], g?: string): string {
   return (triples.length ? wrap(statements(triples)) + '\n' : '') +
     'FILTER NOT EXISTS { ' + wrap(subject + ' ?p ?o . ' +
     (allowed ? 'FILTER(!(' + allowed + '))' : '')) + ' }';
+}
+
+const provenanceKeys = ['owner', 'storageRoot', 'registrySetUri', 'registryUri',
+  'dataRegistrationUri', 'shapeTreeUri', 'resourceUri'] as const;
+
+function stateTriples(evidence: Evidence, revision: string): Triple[] {
+  const { state, root } = identities(evidence);
+  return [[state, pred('revision'), revision], ...provenanceKeys.map((k): Triple =>
+    [state, pred(k), term(k === 'storageRoot' ? root : evidence[k])])];
+}
+
+/** Read exactly the previously committed membership identity, without
+ * requiring the former registration to still exist. The caller independently
+ * admits the owner and actual storage root. This is removal-only evidence,
+ * never an alternate way to grant access.
+ */
+export function scopedRevocationEvidenceQuery(owner: string, storageRoot: string, resourceUri: string) {
+  checkedIri(owner);
+  if (!owner.startsWith('https://')) deny();
+  const root = within(owner, storageRoot).replace(/\/$/u, '');
+  const resource = within(root, resourceUri);
+  const state = term(ns + 'resource:' + hash([owner, resource]));
+  const variables = ['registrySetUri', 'registryUri', 'dataRegistrationUri', 'shapeTreeUri'] as const;
+  const fixed: Triple[] = [[state, pred('revision'), '?revision'],
+    [state, pred('owner'), term(owner)], [state, pred('storageRoot'), term(root)],
+    [state, pred('resourceUri'), term(resource)],
+    ...variables.map((key): Triple => [state, pred(key), '?' + key])];
+  return 'SELECT ?revision ' + variables.map(k => '?' + k).join(' ') +
+    ' WHERE { ' + exactSubject(state, fixed, ledger) + ' } LIMIT 2';
 }
 
 function projections(evidence: Evidence, granteeUri: string, modes: string[]) {
@@ -103,8 +132,8 @@ export function scopedRequestOutcomeQuery(evidence: Evidence, input: ScopedReque
   const receiptPattern = exactSubject(receipt, fixed, ledger) +
     ' FILTER(isLiteral(?receiptDigest) && DATATYPE(?receiptDigest) = <http://www.w3.org/2001/XMLSchema#string> && ' +
     'REGEX(STR(?receiptDigest), "^[0-9a-f]{64}$"))';
-  const currentPattern = exactSubject(ids.state, [[ids.state, pred('revision'), String(revision)]], ledger);
-  const laterPattern = exactSubject(ids.state, [[ids.state, pred('revision'), '?laterRevision']], ledger) +
+  const currentPattern = exactSubject(ids.state, stateTriples(evidence, String(revision)), ledger);
+  const laterPattern = exactSubject(ids.state, stateTriples(evidence, '?laterRevision'), ledger) +
     ' FILTER(DATATYPE(?laterRevision) = <http://www.w3.org/2001/XMLSchema#integer> && ' +
     'REGEX(STR(?laterRevision), "^[1-9][0-9]*$") && ?laterRevision > ' + revision +
     ' && ?laterRevision <= ' + Number.MAX_SAFE_INTEGER + ')';
@@ -165,8 +194,11 @@ export function compileScopedTransaction(evidence: Evidence, input: {
     [receipt, pred('resource'), state], [receipt, pred('digest'), '"' + digest + '"'],
     [receipt, pred('requestDigest'), '"' + requestDigest + '"'], [receipt, revision, String(next)]
   ];
-  const oldState: Triple[] = input.expectedRevision === 0 ? [] : [[state, revision, String(input.expectedRevision)]];
-  const newState: Triple[] = [[state, revision, String(next)]];
+  // Membership identity is immutable for this resource ledger. A relocated
+  // resource must be reconciled explicitly; it cannot silently orphan grants
+  // by changing provenance, even when mutating a different grantee.
+  const oldState: Triple[] = input.expectedRevision === 0 ? [] : stateTriples(evidence, String(input.expectedRevision));
+  const newState: Triple[] = stateTriples(evidence, String(next));
   const oldRdf: Triple[] = [], newRdf: Triple[] = [], oldAcl: Triple[] = [], newAcl: Triple[] = [];
   // A removal-only transaction may clean up an existing grant after
   // membership is withdrawn. Its old RDF/ACL must still match exactly.

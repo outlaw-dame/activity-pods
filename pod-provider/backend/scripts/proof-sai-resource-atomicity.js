@@ -10,7 +10,7 @@ const assert = require('node:assert/strict');
 const { createStoreClient } = require('../utils/triplestore-mirror.mts');
 const { nativeMembershipWhere } = require('../services/utils/sai-native-membership.mts');
 const { compileScopedTransaction } = require('../services/utils/sai-scoped-transaction.mts');
-const { executeScopedTransaction, readScopedOutcome, prepareScopedTransaction, runScopedRequest } = require('../services/utils/sai-scoped-execution.mts');
+const { executeScopedTransaction, readScopedOutcome, prepareScopedTransaction, runScopedRequest, readScopedRevocationEvidence } = require('../services/utils/sai-scoped-execution.mts');
 
 const store = createStoreClient({
   url: process.env.STORE_URL || 'http://127.0.0.1:3040/',
@@ -221,11 +221,18 @@ async function scopedVerify() {
   // blocked, but exact cleanup must work without the vanished registry link.
   const link = registration + ' ldp:contains ' + resource + ' .';
   await update('DELETE DATA { ' + link + ' }');
+  // Recovery must derive the original IDs from immutable ledger provenance,
+  // even after live membership is removed and the process has restarted.
+  const historicalEvidence = await readScopedRevocationEvidence(executionStore, owner, storageRoot,
+    evidence.resourceUri, evidence.shapeTreeUri, empty);
+  assert.deepEqual(historicalEvidence, evidence);
+  await assert.rejects(readScopedRevocationEvidence(executionStore, owner, storageRoot,
+    evidence.resourceUri, evidence.shapeTreeUri, modesA));
   const widening = compile(1, 4, before, modesA.map(r => row(r.grantee, ['acl:Read', 'acl:Write'])));
   assert.equal(await executeScopedTransaction(executionStore, widening), 'unconfirmed');
   // Simulate lost response after real commit, not a mock successful update.
   const lostResponse = { ...executionStore, async update(q) { await update(q); throw Error('simulated lost response'); } };
-  assert.equal(await executeScopedTransaction(lostResponse, revoke), 'committed-current');
+  assert.equal(await runScopedRequest(lostResponse, historicalEvidence, { expectedRevision: 1, operationId: operation(3), desired: empty }), 'committed-current');
   assert.equal(await applied(revoke), true);
   assert.equal(await current(revoke), true);
   assert.equal(await current(winning), false);
@@ -337,7 +344,7 @@ async function verify() {
   const phase = process.argv[2];
   assert(['prepare', 'verify'].includes(phase));
   await (phase === 'prepare' ? prepare() : verify());
-  console.log(JSON.stringify({ ok: true, phase, proof: 'sai-resource-atomicity', synthetic: true, nativeMembershipGuard: true, scopedCompiler: true, realWebAclEvaluator: phase === 'verify', scopedExecutionRecovery: true, restartSafeRequestReceipt: true }));
+  console.log(JSON.stringify({ ok: true, phase, proof: 'sai-resource-atomicity', synthetic: true, nativeMembershipGuard: true, scopedCompiler: true, realWebAclEvaluator: phase === 'verify', scopedExecutionRecovery: true, restartSafeRequestReceipt: true, durableRevocationProvenance: true }));
 })().catch(error => {
   console.error(error);
   process.exitCode = 1;

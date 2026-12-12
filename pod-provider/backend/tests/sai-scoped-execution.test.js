@@ -1,4 +1,4 @@
-const { executeScopedTransaction, readScopedOutcome, prepareScopedTransaction, readScopedRequestOutcome, runScopedRequest } = require('../services/utils/sai-scoped-execution.mts');
+const { executeScopedTransaction, readScopedOutcome, prepareScopedTransaction, readScopedRequestOutcome, runScopedRequest, readScopedRevocationEvidence } = require('../services/utils/sai-scoped-execution.mts');
 const plan = { update: 'update', outcomeQuery: 'outcome' };
 const binding = value => ({ type: 'literal', datatype: 'http://www.w3.org/2001/XMLSchema#boolean', value: String(value) });
 const snapshot = (recorded, current, projection) => [{ recorded: binding(recorded), current: binding(current), projection: binding(projection) }];
@@ -96,4 +96,25 @@ test('native RDF/JS bindings support the same exact authoritative read', async (
     revision: { termType: 'Literal', value: '1', datatype: { termType: 'NamedNode', value: 'http://www.w3.org/2001/XMLSchema#integer' } },
     mode: { termType: 'NamedNode', value: read.mode.value } };
   await expect(prepareScopedTransaction({ select: async () => [native] }, evidence, input)).resolves.toMatchObject({ revocationOnly: true });
+});
+
+const provenance = { revision: revision(1), registrySetUri: uri(evidence.registrySetUri),
+  registryUri: uri(evidence.registryUri), dataRegistrationUri: uri(evidence.dataRegistrationUri),
+  shapeTreeUri: uri(evidence.shapeTreeUri) };
+test('recover immutable old registry provenance for removal only', async () => {
+  const store = { select: jest.fn(async () => [provenance]) };
+  await expect(readScopedRevocationEvidence(store, owner, root, evidence.resourceUri, evidence.shapeTreeUri, input.desired))
+    .resolves.toEqual(evidence);
+  expect(store.select.mock.calls[0][0]).toContain('LIMIT 2');
+  await expect(readScopedRevocationEvidence(store, owner, root, evidence.resourceUri, evidence.shapeTreeUri,
+    [{grantee: app, accessModes:['acl:Read']}])).rejects.toThrow();
+  expect(store.select).toHaveBeenCalledTimes(1);
+});
+test.each([[], [provenance,provenance], [{ ...provenance, revision: revision(0) }],
+  [{ ...provenance, registryUri: uri('https://provider.example/bob/data/registry') }],
+  [{ ...provenance, shapeTreeUri: uri('https://shapes.example/other') }],
+  [{ ...provenance, registrySetUri: { value: evidence.registrySetUri } }]
+].map(rows => [rows]))('reject absent, contradictory or cross-Pod historical provenance', async rows => {
+  await expect(readScopedRevocationEvidence({ select: async () => rows },
+    owner, root, evidence.resourceUri, evidence.shapeTreeUri, input.desired)).rejects.toThrow();
 });

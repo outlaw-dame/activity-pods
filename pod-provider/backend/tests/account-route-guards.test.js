@@ -1,0 +1,165 @@
+/**
+ * Guards on the account routes SemApps provides. Before: unlimited password guessing on /auth/login,
+ * /auth/logout redirecting to any site, /auth/account taking a 1-character password or an unchecked,
+ * mixed-case email (and comparing `undefined` when it was left out), and email lookups that missed
+ * addresses typed with capitals.
+ */
+const { AccountRouteGuardsMiddleware, isOwnRedirect } = require('../middlewares/account-route-guards.mts');
+
+const OWN = ['https://app.example.org', 'https://pods.example.org'];
+
+function wrap(actionName, { calls = [], callImpl } = {}) {
+  const mw = AccountRouteGuardsMiddleware({ ownUrls: OWN, logger: { warn: () => {} } });
+  const seen = [];
+  const handler = mw.localAction(ctx => {
+    seen.push(ctx.params);
+    return 'ran';
+  }, { name: actionName });
+  const ctx = params => ({
+    params,
+    meta: { webId: 'https://pods.example.org/alice' },
+    call: async (action, p) => {
+      calls.push({ action, p });
+      return callImpl ? callImpl(action, p) : null;
+    }
+  });
+  return { handler, seen, ctx, calls };
+}
+
+describe('isOwnRedirect', () => {
+  test('keeps our own origins and refuses every other target', () => {
+    expect(isOwnRedirect('https://app.example.org/login?x=1', OWN)).toBe(true);
+    expect(isOwnRedirect('https://evil.example.com/', OWN)).toBe(false);
+    expect(isOwnRedirect('https://app.example.org.evil.com/', OWN)).toBe(false);
+    expect(isOwnRedirect('//evil.example.com', OWN)).toBe(false);
+    expect(isOwnRedirect('javascript:alert(1)', OWN)).toBe(false);
+    expect(isOwnRedirect(undefined, OWN)).toBe(false);
+  });
+});
+
+describe('auth.logout', () => {
+  test('drops a redirect to another site and keeps our own', async () => {
+    const { handler, seen, ctx } = wrap('auth.logout');
+    await handler(ctx({ redirectUrl: 'https://evil.example.com/phish' }));
+    await handler(ctx({ redirectUrl: 'https://app.example.org/bye' }));
+    expect(seen[0]).toEqual({});
+    expect(seen[1]).toEqual({ redirectUrl: 'https://app.example.org/bye' });
+  });
+});
+
+describe('auth.login', () => {
+  test('counts each attempt against the lowercased identifier', async () => {
+    const calls = [];
+    const { handler, ctx } = wrap('auth.login', { calls, callImpl: () => ({ allowed: true }) });
+    await handler(ctx({ username: ' Alice@Example.org ', password: 'x' }));
+    expect(calls).toHaveLength(1);
+    expect(calls[0].action).toBe('rate-limiter.check');
+    expect(calls[0].p.bucket).toBe('login_identifier');
+    const again = [];
+    const second = wrap('auth.login', { calls: again, callImpl: () => ({ allowed: true }) });
+    await second.handler(second.ctx({ username: 'alice@example.org', password: 'x' }));
+    expect(again[0].p.identifier).toBe(calls[0].p.identifier);
+  });
+
+  test('refuses with 429 once the limit is reached, before checking the password', async () => {
+    const { handler, seen, ctx } = wrap('auth.login', { callImpl: () => ({ allowed: false, resetAt: Date.now() + 1000 }) });
+    await expect(handler(ctx({ username: 'alice', password: 'x' }))).rejects.toMatchObject({ code: 429, type: 'RATE_LIMITED' });
+    expect(seen).toHaveLength(0);
+  });
+
+  test('lets the login through when the limiter cannot be reached', async () => {
+    const { handler, seen, ctx } = wrap('auth.login', { callImpl: () => { throw new Error('down'); } });
+    await expect(handler(ctx({ username: 'alice', password: 'x' }))).resolves.toBe('ran');
+    expect(seen).toHaveLength(1);
+  });
+});
+
+describe('auth.account.updateAccountSettings', () => {
+  test('refuses a new password shorter than 8 characters', async () => {
+    const { handler, seen, ctx } = wrap('auth.account.updateAccountSettings');
+    await expect(handler(ctx({ currentPassword: 'old', newPassword: 'a', email: 'a@example.org' })))
+      .rejects.toMatchObject({ code: 400, type: 'ACCOUNT_SETTINGS_WEAK_PASSWORD' });
+    expect(seen).toHaveLength(0);
+  });
+
+  test('lowercases and checks the email address', async () => {
+    const { handler, seen, ctx } = wrap('auth.account.updateAccountSettings');
+    await handler(ctx({ currentPassword: 'old', email: ' Alice@Example.ORG ' }));
+    expect(seen[0].email).toBe('alice@example.org');
+    await expect(handler(ctx({ currentPassword: 'old', email: 'not-an-address' })))
+      .rejects.toMatchObject({ type: 'ACCOUNT_SETTINGS_INVALID_EMAIL' });
+  });
+
+  test('keeps the current email when none is sent', async () => {
+    const { handler, seen, ctx } = wrap('auth.account.updateAccountSettings', {
+      callImpl: action => (action === 'auth.account.findByWebId' ? { email: 'alice@example.org' } : null)
+    });
+    await handler(ctx({ currentPassword: 'old', newPassword: 'long enough password' }));
+    expect(seen[0]).toEqual({ currentPassword: 'old', newPassword: 'long enough password', email: 'alice@example.org' });
+  });
+});
+
+describe('email lookups', () => {
+  test.each(['auth.account.findByEmail', 'auth.account.emailExists', 'auth.resetPassword', 'auth.setNewPassword'])(
+    '%s gets the address trimmed and lowercased',
+    async name => {
+      const { handler, seen, ctx } = wrap(name);
+      await handler(ctx({ email: ' Alice@Example.org ' }));
+      expect(seen[0].email).toBe('alice@example.org');
+    }
+  );
+});
+
+describe('auth.account.verify timing', () => {
+  const failing = () => { throw new Error('account.not-found'); };
+  function verifyWith(exists, inner = failing) {
+    const calls = [];
+    const mw = AccountRouteGuardsMiddleware({ ownUrls: OWN, logger: { warn: () => {} } });
+    const handler = mw.localAction(inner, { name: 'auth.account.verify' });
+    const ctx = params => ({
+      params,
+      meta: {},
+      call: async (action, p) => {
+        calls.push({ action, p });
+        return exists;
+      }
+    });
+    return { handler, ctx, calls };
+  }
+  async function timed(fn) {
+    const start = process.hrtime.bigint();
+    try { await fn(); } catch (error) { return { error, ms: Number(process.hrtime.bigint() - start) / 1e6 }; }
+    return { error: null, ms: Number(process.hrtime.bigint() - start) / 1e6 };
+  }
+
+  test('an unknown username pays a decoy bcrypt comparison and still fails the same way', async () => {
+    const { handler, ctx, calls } = verifyWith(false);
+    await timed(() => handler(ctx({ username: 'warmup', password: 'x' }))); // the decoy hash is built once
+    const { error, ms } = await timed(() => handler(ctx({ username: 'nobody', password: 'guess' })));
+    expect(error.message).toBe('account.not-found');
+    expect(calls.at(-1)).toEqual({ action: 'auth.account.usernameExists', p: { username: 'nobody' } });
+    expect(ms).toBeGreaterThan(10);
+  });
+
+  test('a wrong password for an existing account (bcrypt already ran) adds no second comparison', async () => {
+    const { handler, ctx } = verifyWith(true);
+    const { error, ms } = await timed(() => handler(ctx({ username: 'alice', password: 'wrong' })));
+    expect(error.message).toBe('account.not-found');
+    expect(ms).toBeLessThan(10);
+  });
+
+  test('an email login checks the email, and a successful login adds no lookup', async () => {
+    const miss = verifyWith(false);
+    await timed(() => miss.handler(miss.ctx({ username: 'nobody@example.org', password: 'x' })));
+    expect(miss.calls.at(-1)).toEqual({ action: 'auth.account.emailExists', p: { email: 'nobody@example.org' } });
+    const ok = verifyWith(true, () => ({ webId: 'https://pods.example.org/alice' }));
+    await expect(ok.handler(ok.ctx({ username: 'alice', password: 'right' }))).resolves.toEqual({ webId: 'https://pods.example.org/alice' });
+    expect(ok.calls).toHaveLength(0);
+  });
+
+  test('other verify errors pass through without a decoy', async () => {
+    const { handler, ctx, calls } = verifyWith(false, () => { throw new Error('triplestore down'); });
+    await expect(handler(ctx({ username: 'alice', password: 'x' }))).rejects.toThrow('triplestore down');
+    expect(calls).toHaveLength(0);
+  });
+});

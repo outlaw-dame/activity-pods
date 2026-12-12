@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { useCheckAuthenticated, PasswordStrengthIndicator, validatePasswordStrength } from '@semapps/auth-provider';
-import { required, useAuthProvider, useNotify, useTranslate, SimpleForm, TextInput } from 'react-admin';
+import { required, useAuthProvider, useLogout, useNotify, useTranslate, SimpleForm, TextInput } from 'react-admin';
 import {
   Box,
   Button,
@@ -15,6 +15,7 @@ import {
 } from '@mui/material';
 import scorer from '../../config/scorer';
 import { deletePasskey, listPasskeys, registerPasskey } from '../../utils/passkeys';
+import { SIGNED_OUT_NOTICE_KEY } from '../../utils/signedOutNotice';
 
 const validateConfirmNewPassword = [
   (value, { newPassword, confirmNewPassword }) => {
@@ -30,6 +31,7 @@ const SettingsPasswordPage = () => {
   const notify = useNotify();
   const { identity } = useCheckAuthenticated();
   const authProvider = useAuthProvider();
+  const logout = useLogout();
 
   const [newPassword, setNewPassword] = React.useState('');
   const [passkeys, setPasskeys] = useState([]);
@@ -70,12 +72,22 @@ const SettingsPasswordPage = () => {
     async params => {
       try {
         await authProvider.updateAccountSettings({ ...params });
+        if (params.newPassword) {
+          // The server ends every sign-in when the password changes, this one included.
+          try {
+            window.sessionStorage.setItem(SIGNED_OUT_NOTICE_KEY, 'password_changed');
+          } catch (_error) {
+            // Without storage the log-in form just opens without the note.
+          }
+          await logout();
+          return;
+        }
         notify('auth.message.account_settings_updated', 'success');
       } catch (error) {
         notify(error.message, { type: 'error' });
       }
     },
-    [authProvider, notify]
+    [authProvider, logout, notify]
   );
 
   const handleRegisterPasskey = async () => {

@@ -14,6 +14,8 @@
 // servers that still remember it.
 import moleculer from 'moleculer';
 import { parseHeader } from '@semapps/middlewares';
+import { getDatasetFromUri } from '@semapps/ldp';
+import { MIME_TYPES } from '@semapps/mime-types';
 import { idOf, planSharedInboxRecipients } from '../utils/activitypub-shared-inbox.mts';
 
 const { MoleculerError } = moleculer.Errors;
@@ -68,6 +70,13 @@ interface SharedInboxServiceThis {
   ) => Promise<InboxResult[]>;
   localFollowerInboxes: (ctx: SharedInboxContext, senderUri: string) => Promise<string[]>;
   inboxOf: (ctx: SharedInboxContext, actorUri: string) => Promise<string | null>;
+  lookupInbox: (ctx: SharedInboxContext, actorUri: string) => Promise<{ inbox: string | null; gone: boolean }>;
+}
+
+function isGoneError(err: unknown): boolean {
+  const e = err as { code?: unknown; type?: unknown };
+  const code = Number(e?.code);
+  return code === 404 || code === 410 || e?.type === 'NOT_FOUND' || e?.type === 'GONE';
 }
 
 function sameOrigin(a: string, b: string): boolean {
@@ -336,16 +345,38 @@ export const ActivityPubSharedInboxService = {
     },
 
     async inboxOf(this: SharedInboxServiceThis, ctx: SharedInboxContext, actorUri: string) {
+      return (await this.lookupInbox(ctx, actorUri)).inbox;
+    },
+
+    // Read a local actor from its own Pod. `gone` is true only when the Pod confirms the actor is not
+    // there: a 404 or 410 from the Pod, or no account for that WebID. Any other failure (triplestore
+    // busy, timeout) is thrown as a 503, so the sender retries and nothing is forgotten on a blip.
+    async lookupInbox(this: SharedInboxServiceThis, ctx: SharedInboxContext, actorUri: string) {
+      let actor: Record<string, unknown> | null | undefined;
       try {
-        const inbox = await ctx.call<string | null>('activitypub.actor.getCollectionUri', {
-          actorUri,
-          predicate: 'inbox',
-          webId: 'system'
+        actor = await ctx.call<Record<string, unknown> | null>(
+          'ldp.resource.get',
+          { resourceUri: actorUri, accept: MIME_TYPES.JSON, webId: 'system' },
+          { meta: { dataset: getDatasetFromUri(actorUri), webId: 'system' } }
+        );
+      } catch (err) {
+        if (isGoneError(err)) return { inbox: null, gone: true };
+        let account: unknown;
+        try {
+          account = await ctx.call('auth.account.findByWebId', { webId: actorUri });
+        } catch {
+          account = undefined;
+        }
+        if (account === null) return { inbox: null, gone: true };
+        this.logger.warn('[SharedInbox] Could not read a local actor', {
+          actor: actorUri,
+          error: (err as Error).message
         });
-        return typeof inbox === 'string' && sameOrigin(inbox, this.settings.origin) ? inbox : null;
-      } catch {
-        return null;
+        throw new MoleculerError('Could not read a local recipient', 503, 'RECIPIENT_UNAVAILABLE');
       }
+      if (!actor) return { inbox: null, gone: false };
+      const inbox = idOf(actor.inbox);
+      return { inbox: inbox && sameOrigin(inbox, this.settings.origin) ? inbox : null, gone: false };
     },
 
     // The inboxes of the local actors that follow the sender. Each Pod keeps its `following` in its
@@ -364,9 +395,9 @@ export const ActivityPubSharedInboxService = {
       }
       const local = (actors || []).filter(actor => sameOrigin(actor, this.settings.origin));
       const inboxes = await mapWithConcurrency(local, LOOKUP_CONCURRENCY, async actor => {
-        const inbox = await this.inboxOf(ctx, actor);
-        if (!inbox) {
-          // The Pod is gone: stop looking it up for this sender.
+        const { inbox, gone } = await this.lookupInbox(ctx, actor);
+        if (gone) {
+          // The Pod confirmed the actor is gone: stop looking it up for this sender.
           await ctx
             .call('local-follow-index.forget', { remoteActorUri: senderUri, localActorUri: actor })
             .catch(() => undefined);

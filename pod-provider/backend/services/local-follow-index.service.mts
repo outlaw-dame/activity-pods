@@ -11,8 +11,13 @@
 // It is written when SemApps records a follow (activitypub.follow.added / .removed, emitted by
 // the follow subservice once the following collection has changed) and rebuilt once from every
 // Pod's `following` collection when the marker below is missing, so Pods that existed before the
-// index are covered. A rebuild that skips a Pod leaves the marker unset and runs again at the
-// next start.
+// index are covered.
+//
+// Until the first rebuild pass has read every Pod, the index may be missing follows, and a delivery
+// built from it would silently skip followers. So followersOf answers 503 until then and the shared
+// inbox asks the sender to retry. A Pod that could not be read is tried again on a timer, with backoff,
+// until every Pod has been read and the marker is set.
+import moleculer from 'moleculer';
 import { getDatasetFromUri } from '@semapps/ldp';
 import { MIME_TYPES } from '@semapps/mime-types';
 import { sanitizeSparqlQuery } from '@semapps/triplestore';
@@ -22,12 +27,21 @@ const BUILT_MARKER = 'urn:apods:local-follow-index';
 const BUILT_PREDICATE = 'http://activitypods.org/ns/core#builtVersion';
 const BUILT_VERSION = '1';
 const REBUILD_CONCURRENCY = 4;
+const RETRY_FIRST_MS = 30_000;
+const RETRY_MAX_MS = 15 * 60_000;
+
+const { MoleculerError } = moleculer.Errors;
 
 type SparqlRow = Record<string, { value?: string } | undefined>;
 type Call = <T = unknown>(action: string, params?: Record<string, unknown>, opts?: unknown) => Promise<T>;
 
 interface LocalFollowIndexThis {
   settings: { origin: string };
+  ready: boolean;
+  pending: string[] | null;
+  retryDelay: number;
+  retryTimer: ReturnType<typeof setTimeout> | null;
+  stopping: boolean;
   logger: {
     info: (message: string, details?: Record<string, unknown>) => void;
     warn: (message: string, details?: Record<string, unknown>) => void;
@@ -36,7 +50,9 @@ interface LocalFollowIndexThis {
   isLocal: (uri: unknown) => boolean;
   add: (call: Call, remoteActorUri: string, localActorUri: string) => Promise<void>;
   remove: (call: Call, remoteActorUri: string, localActorUri: string) => Promise<void>;
-  rebuild: () => Promise<{ actors: number; follows: number; failed: number }>;
+  rebuild: (only?: string[] | null) => Promise<{ actors: number; follows: number; failed: number }>;
+  runRebuild: () => Promise<void>;
+  scheduleRetry: () => void;
 }
 
 const originOf = (uri: unknown): string | null => {
@@ -65,14 +81,28 @@ const LocalFollowIndexService = {
     origin: originOf(process.env.SEMAPPS_HOME_URL || '') || ''
   },
 
+  created(this: LocalFollowIndexThis) {
+    this.ready = false;
+    this.pending = null;
+    this.retryDelay = RETRY_FIRST_MS;
+    this.retryTimer = null;
+    this.stopping = false;
+  },
+
   async started(this: LocalFollowIndexThis) {
-    if (!this.settings.origin) return;
+    if (!this.settings.origin) {
+      // No provider origin: nothing is local, so the (empty) answer is already complete.
+      this.ready = true;
+      return;
+    }
     // In the background: a large provider should not wait on this to start serving.
-    this.rebuild().catch(err =>
-      this.logger.warn('[LocalFollowIndex] Rebuild failed; it runs again at the next start', {
-        error: (err as Error).message
-      })
-    );
+    void this.runRebuild();
+  },
+
+  stopped(this: LocalFollowIndexThis) {
+    this.stopping = true;
+    if (this.retryTimer) clearTimeout(this.retryTimer);
+    this.retryTimer = null;
   },
 
   events: {
@@ -105,6 +135,9 @@ const LocalFollowIndexService = {
       async handler(this: LocalFollowIndexThis, ctx: { params: { remoteActorUri: string }; call: Call }) {
         const { remoteActorUri } = ctx.params;
         if (!isHttpUri(remoteActorUri)) return [];
+        if (!this.ready) {
+          throw new MoleculerError('The local follow index is still being built', 503, 'FOLLOW_INDEX_NOT_READY');
+        }
         const rows = await ctx.call<SparqlRow[]>('triplestore.query', {
           query: sanitizeSparqlQuery`
             SELECT DISTINCT ?actor
@@ -134,6 +167,13 @@ const LocalFollowIndexService = {
       async handler(this: LocalFollowIndexThis) {
         return this.rebuild();
       }
+    },
+
+    /** Whether followersOf can answer yet. */
+    status: {
+      handler(this: LocalFollowIndexThis) {
+        return { ready: this.ready, pending: this.pending ? this.pending.length : 0 };
+      }
     }
   },
 
@@ -158,7 +198,37 @@ const LocalFollowIndexService = {
       });
     },
 
-    async rebuild(this: LocalFollowIndexThis) {
+    // Rebuild (or retry the Pods that failed last time), then mark the index ready once every Pod has
+    // been tried at least once. Pods that failed are retried with backoff until none is left.
+    async runRebuild(this: LocalFollowIndexThis) {
+      if (this.stopping) return;
+      try {
+        await this.rebuild(this.pending);
+      } catch (err) {
+        this.logger.warn('[LocalFollowIndex] Rebuild failed; trying again', { error: (err as Error).message });
+        this.scheduleRetry();
+        return;
+      }
+      if (this.pending && this.pending.length > 0) {
+        this.scheduleRetry();
+      } else {
+        this.retryDelay = RETRY_FIRST_MS;
+      }
+    },
+
+    scheduleRetry(this: LocalFollowIndexThis) {
+      if (this.stopping || this.retryTimer) return;
+      const delay = this.retryDelay;
+      this.retryDelay = Math.min(this.retryDelay * 2, RETRY_MAX_MS);
+      this.retryTimer = setTimeout(() => {
+        this.retryTimer = null;
+        void this.runRebuild();
+      }, delay);
+      // Do not keep the process alive just for a retry.
+      (this.retryTimer as { unref?: () => void }).unref?.();
+    },
+
+    async rebuild(this: LocalFollowIndexThis, only: string[] | null = null) {
       const call = this.broker.call.bind(this.broker) as Call;
       const marker = await call<SparqlRow[]>('triplestore.query', {
         query: `SELECT ?v WHERE { <${BUILT_MARKER}> <${BUILT_PREDICATE}> ?v . }`,
@@ -166,12 +236,22 @@ const LocalFollowIndexService = {
         dataset: 'settings',
         webId: 'system'
       });
-      if ((marker || []).some(row => row.v?.value === BUILT_VERSION)) return { actors: 0, follows: 0, failed: 0 };
+      if ((marker || []).some(row => row.v?.value === BUILT_VERSION)) {
+        this.pending = [];
+        this.ready = true;
+        return { actors: 0, follows: 0, failed: 0 };
+      }
 
-      const accounts = (await call<{ webId?: unknown }[]>('auth.account.find')) || [];
-      const actors = accounts.map(account => account?.webId).filter(webId => this.isLocal(webId)) as string[];
+      let actors: string[];
+      if (only && only.length > 0) {
+        actors = only;
+      } else {
+        const accounts = (await call<{ webId?: unknown }[]>('auth.account.find')) || [];
+        actors = accounts.map(account => account?.webId).filter(webId => this.isLocal(webId)) as string[];
+      }
       let follows = 0;
       let failed = 0;
+      const failedActors: string[] = [];
       for (let i = 0; i < actors.length; i += REBUILD_CONCURRENCY) {
         await Promise.all(
           actors.slice(i, i + REBUILD_CONCURRENCY).map(async actor => {
@@ -194,6 +274,7 @@ const LocalFollowIndexService = {
               }
             } catch (err) {
               failed += 1;
+              failedActors.push(actor);
               this.logger.warn('[LocalFollowIndex] Could not read a Pod during rebuild', {
                 actor,
                 error: (err as Error).message
@@ -202,6 +283,9 @@ const LocalFollowIndexService = {
           })
         );
       }
+      this.pending = failedActors;
+      // Every Pod has now been tried once: answer from the index. Pods that failed are retried.
+      this.ready = true;
       if (failed === 0) {
         await call('triplestore.update', {
           query: `INSERT DATA { <${BUILT_MARKER}> <${BUILT_PREDICATE}> "${BUILT_VERSION}" . }`,

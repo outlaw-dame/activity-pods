@@ -166,7 +166,13 @@ describe('actor documents advertise the shared inbox', () => {
 });
 
 describe('POST /inbox', () => {
-  function makeService({ followers = [], verify = { isValid: true, actorUri: SENDER }, failInbox = null } = {}) {
+  function makeService({
+    followers = [],
+    verify = { isValid: true, actorUri: SENDER },
+    failInbox = null,
+    flaky = [],
+    noAccount = []
+  } = {}) {
     const calls = [];
     const ctx = {
       params: {},
@@ -176,10 +182,17 @@ describe('POST /inbox', () => {
         if (action === 'signature.verifyDigest') return true;
         if (action === 'signature.verifyHttpSignature') return verify;
         if (action === 'activitypub.actor.get') return { id: SENDER, followers: SENDER_FOLLOWERS };
-        if (action === 'activitypub.actor.getCollectionUri') {
-          return params.actorUri.startsWith(ORIGIN) && !params.actorUri.endsWith('/inbox')
-            ? `${params.actorUri}/inbox`
-            : null;
+        if (action === 'ldp.resource.get') {
+          const uri = params.resourceUri;
+          if (flaky.includes(uri)) throw Object.assign(new Error('triplestore busy'), { code: 500 });
+          if (noAccount.includes(uri)) throw Object.assign(new Error('dataset missing'), { code: 500 });
+          if (!uri.startsWith(ORIGIN) || uri.endsWith('/inbox')) {
+            throw Object.assign(new Error('Resource not found'), { code: 404, type: 'NOT_FOUND' });
+          }
+          return { id: uri, type: 'Person', inbox: `${uri}/inbox` };
+        }
+        if (action === 'auth.account.findByWebId') {
+          return noAccount.includes(params.webId) ? null : { webId: params.webId };
         }
         if (action === 'local-follow-index.followersOf') return followers;
         if (action === 'local-follow-index.forget') return undefined;
@@ -230,6 +243,34 @@ describe('POST /inbox', () => {
       remoteActorUri: SENDER,
       localActorUri: `${ORIGIN}/gone/inbox`
     });
+  });
+
+  test('a Pod with no account left is dropped too', async () => {
+    const { receive, posted, ctx } = makeService({
+      followers: [`${ORIGIN}/alice`, `${ORIGIN}/deleted`],
+      noAccount: [`${ORIGIN}/deleted`]
+    });
+    await expect(receive(followersPost)).resolves.toMatchObject({ recipients: 1 });
+    expect(posted()).toEqual([`${ORIGIN}/alice/inbox`]);
+    expect(ctx.call).toHaveBeenCalledWith('local-follow-index.forget', {
+      remoteActorUri: SENDER,
+      localActorUri: `${ORIGIN}/deleted`
+    });
+  });
+
+  test('a Pod that cannot be read just now is kept in the index and the sender is asked to retry', async () => {
+    const { receive, posted, ctx } = makeService({
+      followers: [`${ORIGIN}/alice`, `${ORIGIN}/bob`],
+      flaky: [`${ORIGIN}/bob`]
+    });
+    await expect(receive(followersPost)).rejects.toMatchObject({ code: 503, type: 'RECIPIENT_UNAVAILABLE' });
+    expect(posted()).toEqual([]);
+    expect(ctx.call).not.toHaveBeenCalledWith('local-follow-index.forget', expect.anything());
+  });
+
+  test('a mentioned local actor that cannot be read just now asks the sender to retry', async () => {
+    const { receive } = makeService({ flaky: [`${ORIGIN}/carol`] });
+    await expect(receive({ ...followersPost, to: [`${ORIGIN}/carol`] })).rejects.toMatchObject({ code: 503 });
   });
 
   test('a public post for no one here is accepted and written nowhere', async () => {

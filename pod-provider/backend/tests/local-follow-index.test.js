@@ -27,6 +27,7 @@ function makeService({ markerBuilt = false, accounts = [], following = {}, failD
     logger: { info: jest.fn(), warn: jest.fn() },
     broker: { call }
   };
+  LocalFollowIndexService.created.call(service);
   for (const [name, fn] of Object.entries(LocalFollowIndexService.methods)) service[name] = fn.bind(service);
   return { service, call, updates };
 }
@@ -62,6 +63,7 @@ describe('local-follow-index', () => {
 
   test('followersOf answers from the settings dataset and keeps to this provider', async () => {
     const { service, call } = makeService();
+    service.ready = true;
     const result = await LocalFollowIndexService.actions.followersOf.handler.call(service, {
       params: { remoteActorUri: DAVE },
       call
@@ -95,5 +97,73 @@ describe('local-follow-index', () => {
     const { service, call } = makeService({ markerBuilt: true });
     await expect(service.rebuild()).resolves.toEqual({ actors: 0, follows: 0, failed: 0 });
     expect(call).not.toHaveBeenCalledWith('auth.account.find');
+  });
+
+  test('followersOf asks for a retry until every Pod has been read once', async () => {
+    const { service, call } = makeService({ accounts: [{ webId: `${ORIGIN}/alice` }] });
+    const ask = () =>
+      LocalFollowIndexService.actions.followersOf.handler.call(service, { params: { remoteActorUri: DAVE }, call });
+    await expect(ask()).rejects.toMatchObject({ code: 503, type: 'FOLLOW_INDEX_NOT_READY' });
+    await service.runRebuild();
+    await expect(ask()).resolves.toEqual([`${ORIGIN}/alice`]);
+  });
+
+  test('a built index is ready at once', async () => {
+    const { service } = makeService({ markerBuilt: true });
+    await service.runRebuild();
+    expect(service.ready).toBe(true);
+    expect(LocalFollowIndexService.actions.status.handler.call(service)).toEqual({ ready: true, pending: 0 });
+  });
+
+  test('Pods that failed are retried on a timer, alone, until the marker is set', async () => {
+    jest.useFakeTimers();
+    try {
+      const { service, call, updates } = makeService({
+        accounts: [{ webId: `${ORIGIN}/alice` }, { webId: `${ORIGIN}/bob` }],
+        following: { bob: [DAVE] },
+        failDataset: 'alice'
+      });
+      await service.runRebuild();
+      expect(service.ready).toBe(true);
+      expect(service.pending).toEqual([`${ORIGIN}/alice`]);
+      expect(updates.some(u => u.query.includes('builtVersion'))).toBe(false);
+
+      // Alice's Pod comes back; the retry reads only her Pod and then sets the marker.
+      call.mockClear();
+      const original = call.getMockImplementation();
+      call.mockImplementation(async (action, params) => {
+        if (action === 'triplestore.query' && params.dataset === 'alice') return [];
+        return original(action, params);
+      });
+      jest.advanceTimersByTime(30_000);
+      await Promise.resolve();
+      // Let the retry's promise chain finish.
+      for (let i = 0; i < 20; i += 1) await Promise.resolve();
+      expect(call).not.toHaveBeenCalledWith('auth.account.find');
+      expect(call).toHaveBeenCalledWith('triplestore.query', expect.objectContaining({ dataset: 'alice' }));
+      expect(call).not.toHaveBeenCalledWith('triplestore.query', expect.objectContaining({ dataset: 'bob' }));
+      expect(updates.some(u => u.query.includes('builtVersion'))).toBe(true);
+      expect(service.pending).toEqual([]);
+      LocalFollowIndexService.stopped.call(service);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  test('a rebuild that cannot even start is retried, and the index stays not ready', async () => {
+    jest.useFakeTimers();
+    try {
+      const { service, call } = makeService();
+      call.mockImplementationOnce(async () => {
+        throw new Error('triplestore down');
+      });
+      await service.runRebuild();
+      expect(service.ready).toBe(false);
+      expect(service.retryTimer).not.toBeNull();
+      LocalFollowIndexService.stopped.call(service);
+      expect(service.retryTimer).toBeNull();
+    } finally {
+      jest.useRealTimers();
+    }
   });
 });

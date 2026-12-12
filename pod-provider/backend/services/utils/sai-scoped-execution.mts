@@ -1,4 +1,4 @@
-import { compileScopedTransaction, scopedStateReadQuery } from './sai-scoped-transaction.mts';
+import { compileScopedTransaction, scopedStateReadQuery, scopedRequestOutcomeQuery } from './sai-scoped-transaction.mts';
 import { normalizeResourceAuthorizationBatch } from './sai-v23-policy.mts';
 
 type Plan = ReturnType<typeof compileScopedTransaction>;
@@ -18,7 +18,7 @@ function booleanBinding(row: Record<string, unknown>, name: string): boolean {
   const datatype = typeof term.datatype === 'string' ? term.datatype :
     (term.datatype as { value?: unknown } | undefined)?.value;
   if (datatype !== 'http://www.w3.org/2001/XMLSchema#boolean' ||
-      !['true', 'false', '1', '0'].includes(String(term.value))) throw new Error('Malformed scoped transaction readback');
+      typeof term.value !== 'string' || !['true', 'false', '1', '0'].includes(term.value)) throw new Error('Malformed scoped transaction readback');
   return term.value === 'true' || term.value === '1';
 }
 export async function readScopedOutcome(store: ScopedStore, plan: Plan): Promise<ScopedOutcome> {
@@ -126,4 +126,40 @@ export async function prepareScopedTransaction(store: ScopedStore, evidence: Evi
     expectedRevision: input.expectedRevision, operationId: input.operationId, desired,
     previous: [...previous].map(([grantee, modes]) => ({ grantee, accessModes: [...modes].map(m => 'acl:' + m.slice(acl.length)) }))
   });
+}
+
+type Request = Parameters<typeof scopedRequestOutcomeQuery>[1];
+export async function readScopedRequestOutcome(store: ScopedStore, evidence: Evidence, input: Request): Promise<ScopedOutcome> {
+  const rows = await store.select(scopedRequestOutcomeQuery(evidence, input));
+  if (!Array.isArray(rows) || rows.length !== 1 || !rows[0] || typeof rows[0] !== 'object') {
+    throw new Error('Ambiguous scoped request readback');
+  }
+  const present = booleanBinding(rows[0], 'present'), recorded = booleanBinding(rows[0], 'recorded');
+  const current = booleanBinding(rows[0], 'current'), later = booleanBinding(rows[0], 'later');
+  const projection = booleanBinding(rows[0], 'projection');
+  if (!present) return recorded ? 'reconciliation-required' : 'unconfirmed';
+  if (!recorded || current && later) return 'reconciliation-required';
+  if (current) return projection ? 'committed-current' : 'reconciliation-required';
+  return later ? 'committed-not-current' : 'reconciliation-required';
+}
+/** Retry the original admitted desired-state request after restart; do not
+ * require the caller to retain old modes or a compiled SPARQL query. The
+ * caller must still prove current owner/dataset authority independently.
+ */
+export async function runScopedRequest(store: ScopedStore, evidence: Evidence, input: Request): Promise<ScopedOutcome> {
+  const recover = () => readScopedRequestOutcome(store, evidence, input);
+  try {
+    const known = await recover();
+    if (known !== 'unconfirmed') return known;
+  } catch { return 'reconciliation-required'; }
+  let plan: Plan;
+  try {
+    plan = await prepareScopedTransaction(store, evidence, input);
+  } catch {
+    // Another attempt may already have committed while we read old modes.
+    try { return await recover(); } catch { return 'reconciliation-required'; }
+  }
+  await executeScopedTransaction(store, plan);
+  // Only the independently bound request-level snapshot is returned.
+  try { return await recover(); } catch { return 'reconciliation-required'; }
 }

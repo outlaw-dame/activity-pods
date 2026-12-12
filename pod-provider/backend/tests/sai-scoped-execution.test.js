@@ -1,4 +1,4 @@
-const { executeScopedTransaction, readScopedOutcome, prepareScopedTransaction } = require('../services/utils/sai-scoped-execution.mts');
+const { executeScopedTransaction, readScopedOutcome, prepareScopedTransaction, readScopedRequestOutcome, runScopedRequest } = require('../services/utils/sai-scoped-execution.mts');
 const plan = { update: 'update', outcomeQuery: 'outcome' };
 const binding = value => ({ type: 'literal', datatype: 'http://www.w3.org/2001/XMLSchema#boolean', value: String(value) });
 const snapshot = (recorded, current, projection) => [{ recorded: binding(recorded), current: binding(current), projection: binding(projection) }];
@@ -59,4 +59,24 @@ test.each([
   const store = { select: jest.fn(async () => rows), update: jest.fn() };
   await expect(prepareScopedTransaction(store, evidence, input)).rejects.toThrow();
   expect(store.update).not.toHaveBeenCalled();
+});
+
+const requestSnapshot = (present, recorded, current, later, projection) => [{
+  present: binding(present), recorded: binding(recorded), current: binding(current),
+  later: binding(later), projection: binding(projection)
+}];
+test.each([
+  [requestSnapshot(true,true,true,false,true), 'committed-current'],
+  [requestSnapshot(true,true,false,true,false), 'committed-not-current'],
+  [requestSnapshot(true,false,true,false,true), 'reconciliation-required'],
+  [requestSnapshot(true,true,false,false,false), 'reconciliation-required']
+])('restart recovery never writes when the operation identity is already present', async (rows, expected) => {
+  const store = { select: jest.fn(async () => rows), update: jest.fn() };
+  await expect(runScopedRequest(store, evidence, input)).resolves.toBe(expected);
+  expect(store.update).not.toHaveBeenCalled();
+});
+test('request-level readback rejects non-string boolean bindings', async () => {
+  const rows = requestSnapshot(true,true,true,false,true);
+  rows[0].recorded.value = true;
+  await expect(readScopedRequestOutcome({ select: async () => rows }, evidence, input)).rejects.toThrow();
 });

@@ -23,6 +23,35 @@ const graph = (g: string, content: string) => 'GRAPH ' + g + ' { ' + content + '
 const sorted = (rows: Batch) => [...rows].sort((a, b) => a.grantee < b.grantee ? -1 : a.grantee > b.grantee ? 1 : 0)
   .map(row => ({ grantee: row.grantee, accessModes: [...row.accessModes].sort() }));
 
+function identities(evidence: Evidence) {
+  const root = checkedIri(evidence.storageRoot).replace(/\/$/u, '');
+  const key = hash([evidence.owner, evidence.resourceUri]);
+  const state = term(ns + 'resource:' + key);
+  return {
+    root, key, state,
+    forGrantee(grantee: string) {
+      const id = hash([key, grantee]);
+      return { authorization: term(checkedIri(root + '/sai-authorization-' + id)),
+        grant: term(checkedIri(root + '/sai-grant-' + id)), permission: term(ns + 'acl:' + id) };
+    }
+  };
+}
+
+/** One authoritative snapshot of revision and requested grantees' managed
+ * modes. This is a candidate read, not a capability. The later mutation
+ * compares all old RDF/ACL triples atomically and fails on any discrepancy.
+ */
+export function scopedStateReadQuery(evidence: Evidence, desired: unknown) {
+  nativeMembershipWhere(evidence); // Validate all identifiers, even for cleanup.
+  const rows = sorted(normalizeResourceAuthorizationBatch(evidence.owner, evidence.resourceUri, desired).authorizations);
+  if (!rows.length || rows.some(row => row.accessModes.includes('acl:Control'))) deny();
+  const ids = identities(evidence);
+  const values = rows.map(row => '(' + term(row.grantee) + ' ' + ids.forGrantee(row.grantee).authorization + ')').join(' ');
+  return 'SELECT ?grantee ?revision ?mode WHERE { VALUES (?grantee ?authorization) { ' + values + ' } ' +
+    'OPTIONAL { ' + graph(ledger, ids.state + ' ' + pred('revision') + ' ?revision .') + ' } ' +
+    'OPTIONAL { ?authorization ' + term(interop + 'accessMode') + ' ?mode . } } LIMIT ' + (rows.length * 4 + 1);
+}
+
 /** Candidate storage projection, deliberately not wired to a service or HTTP.
  * All input evidence and previous managed modes must come from authenticated
  * native reads, never untrusted caller snapshots. This only supports owner
@@ -49,9 +78,8 @@ export function compileScopedTransaction(evidence: Evidence, input: {
 
   // Identity excludes mutable registration and mode values: relocation or
   // contradictory old state must conflict instead of orphaning an ACL.
-  const root = checkedIri(evidence.storageRoot).replace(/\/$/u, '');
-  const key = hash([evidence.owner, evidence.resourceUri]);
-  const state = term(ns + 'resource:' + key);
+  const ids = identities(evidence);
+  const { root, key, state } = ids;
   const receipt = term(ns + 'operation:' + hash([key, input.operationId]));
   const next = input.expectedRevision + 1;
   const digest = hash([[evidence.owner, root, evidence.registrySetUri, evidence.registryUri,
@@ -65,7 +93,13 @@ export function compileScopedTransaction(evidence: Evidence, input: {
   const oldState: Triple[] = input.expectedRevision === 0 ? [] : [[state, revision, String(input.expectedRevision)]];
   const newState: Triple[] = [[state, revision, String(next)]];
   const oldRdf: Triple[] = [], newRdf: Triple[] = [], oldAcl: Triple[] = [], newAcl: Triple[] = [];
-  const where: string[] = [membership];
+  // A removal-only transaction may clean up an existing grant after
+  // membership is withdrawn. Its old RDF/ACL must still match exactly.
+  // Any nonempty desired permission requires current membership.
+  const revocationOnly = desired.every(r => r.accessModes.length === 0);
+  if (revocationOnly && !previous.some(r => r.accessModes.length)) deny();
+  const where: string[] = revocationOnly ? [] : [membership];
+  const readback: string[] = [];
   // No unknown triples are deleted: verify the complete expected subject
   // shape, including absence, under the same store transaction.
   function exactSubject(subject: string, triples: Triple[], g?: string): string {
@@ -77,10 +111,7 @@ export function compileScopedTransaction(evidence: Evidence, input: {
   }
   where.push(exactSubject(state, oldState, ledger), exactSubject(receipt, [], ledger));
   const rows = desired.map((row, i) => {
-    const id = hash([key, row.grantee]);
-    const authorization = term(checkedIri(root + '/sai-authorization-' + id));
-    const grant = term(checkedIri(root + '/sai-grant-' + id));
-    const permission = term(ns + 'acl:' + id);
+    const { authorization, grant, permission } = ids.forGrantee(row.grantee);
     const owner = term(evidence.owner), resource = term(evidence.resourceUri), grantee = term(row.grantee);
     function projection(subject: string, kind: string, scope: string, modes: string[]): Triple[] {
       if (!modes.length) return [];
@@ -107,18 +138,31 @@ export function compileScopedTransaction(evidence: Evidence, input: {
     const c = aclProjection(before);
     where.push(exactSubject(authorization, a), exactSubject(grant, b), exactSubject(permission, c, aclGraph));
     oldRdf.push(...a, ...b); oldAcl.push(...c);
-    newRdf.push(...projection(authorization, 'DataAuthorization', 'scopeOfAuthorization', row.accessModes),
-      ...projection(grant, 'DataGrant', 'scopeOfGrant', row.accessModes));
-    newAcl.push(...aclProjection(row.accessModes));
+    const nextA = projection(authorization, 'DataAuthorization', 'scopeOfAuthorization', row.accessModes);
+    const nextB = projection(grant, 'DataGrant', 'scopeOfGrant', row.accessModes);
+    const nextC = aclProjection(row.accessModes);
+    newRdf.push(...nextA, ...nextB);
+    newAcl.push(...nextC);
+    readback.push(exactSubject(authorization, nextA), exactSubject(grant, nextB),
+      exactSubject(permission, nextC, aclGraph));
     return Object.freeze({ grantee: row.grantee, authorization, grant, permission });
   });
   const deletion = [statements(oldRdf), graph(aclGraph, statements(oldAcl)), graph(ledger, statements(oldState))].join('\n');
   const insertion = [statements(newRdf), graph(aclGraph, statements(newAcl)),
     graph(ledger, statements([...newState, ...receiptTriples]))].join('\n');
+  const receiptPattern = exactSubject(receipt, receiptTriples, ledger);
+  const currentPattern = exactSubject(state, newState, ledger);
+  // A single snapshot distinguishes historical receipt from current exact
+  // projection; separate ASK requests could race another mutation.
+  const outcomeQuery = 'SELECT ?recorded ?current ?projection WHERE { ' +
+    'BIND(EXISTS { ' + receiptPattern + ' } AS ?recorded) ' +
+    'BIND(EXISTS { ' + currentPattern + ' } AS ?current) ' +
+    'BIND(EXISTS { ' + readback.join('\n') + ' } AS ?projection) }';
   return Object.freeze({
     update: 'DELETE { ' + deletion + ' } INSERT { ' + insertion + ' } WHERE { ' + where.join('\n') + ' }',
-    receiptQuery: 'ASK WHERE { ' + exactSubject(receipt, receiptTriples, ledger) + ' }',
-    currentQuery: 'ASK WHERE { ' + exactSubject(state, newState, ledger) + ' }',
+    receiptQuery: 'ASK WHERE { ' + receiptPattern + ' }',
+    currentQuery: 'ASK WHERE { ' + currentPattern + ' }',
+    outcomeQuery, revocationOnly,
     expectedRevision: input.expectedRevision, revision: next, digest, rows: Object.freeze(rows)
   });
 }

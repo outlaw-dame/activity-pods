@@ -504,7 +504,18 @@ export function compileImmutableAccessGrantCandidate(items:readonly {evidence:Ev
     ...copies.map((c):Triple=>[envelope,term(interop+'hasDataGrant'),c.id])
   ];
   const absent=[exactSubject(envelope,[],g),...copies.map(c=>exactSubject(c.id,[],g))].join('\n');
-  const recorded=[exactSubject(envelope,envelopeTriples,g),...copies.map(c=>exactSubject(c.id,c.triples,g))].join('\n');
+  // RDF stores may canonicalize xsd:dateTime lexical forms (e.g. .000Z
+  // to Z). Match the typed instant, not its lexical spelling, while still
+  // rejecting multiple distinct RDF terms and all unexpected predicates.
+  const timestampPredicate=term(interop+'grantedAt');
+  const timestampTriple=envelopeTriples.find(t=>t[1]===timestampPredicate)!;
+  const timestampVar='?envelopeTimestamp';
+  const recordTriples=envelopeTriples.map((t):Triple=>t[1]===timestampPredicate?[t[0],t[1],timestampVar]:t);
+  const exactTimestamp=' FILTER(isLiteral('+timestampVar+') && DATATYPE('+timestampVar+') = '+
+    '<http://www.w3.org/2001/XMLSchema#dateTime> && '+timestampVar+' = '+timestampTriple[2]+') '+
+    'FILTER NOT EXISTS { '+graph(g,envelope+' '+timestampPredicate+' ?otherEnvelopeTimestamp . '+
+      'FILTER(!sameTerm(?otherEnvelopeTimestamp, '+timestampVar+'))')+' }';
+  const recorded=[exactSubject(envelope,recordTriples,g)+exactTimestamp,...copies.map(c=>exactSubject(c.id,c.triples,g))].join('\n');
   const guard=ordered.map(({parts:p})=>'{ '+p.guard+' '+p.recorded+' }').join('\n');
   return Object.freeze({
     accessGrantUri:envelope.slice(1,-1),

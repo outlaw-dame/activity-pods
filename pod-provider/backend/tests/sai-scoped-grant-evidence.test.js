@@ -153,6 +153,8 @@ test('bounded AccessGrant envelope binds exact current Need-backed DataGrants wi
   expect(plan.update).toContain('satisfiesAccessNeed');
   expect(plan.currentQuery).toContain('approved-need-snapshots:v1');
   expect(plan.recordedQuery).not.toContain('approved-need-snapshots:v1');
+  expect(plan.recordedQuery).toContain('DATATYPE(?envelopeTimestamp)');
+  expect(plan.recordedQuery).toContain('!sameTerm(?otherEnvelopeTimestamp, ?envelopeTimestamp)');
   expect(plan.dataGrantUris).not.toContain(compileImmutableScopedGrantCandidate(evidence,one.input).grantUri);
   const replacement=compileImmutableAccessGrantCandidate([two],at);
   expect(replacement.accessGrantUri).not.toBe(plan.accessGrantUri);

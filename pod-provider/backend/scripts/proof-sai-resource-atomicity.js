@@ -367,6 +367,13 @@ async function consentPrepare(){
   assert.equal(await executeImmutableCandidate(executionStore,secondCandidate),'recorded-current');
   await Promise.all([executeImmutableCandidate(executionStore,envelope),executeImmutableCandidate(executionStore,envelope)]);
   assert.equal(await readImmutableCandidateOutcome(executionStore,envelope),'recorded-current');
+  // Compare typed instants across engines, but a contradictory second
+  // timestamp must never be accepted as a valid immutable envelope.
+  const timestamp=iri(envelope.accessGrantUri)+' interop:grantedAt "2026-12-12T00:00:09Z"^^<http://www.w3.org/2001/XMLSchema#dateTime> .';
+  await update('INSERT DATA { GRAPH '+envelopeGraph+' { '+timestamp+' } }');
+  assert.equal(await readImmutableCandidateOutcome(executionStore,envelope),'reconciliation-required');
+  await update('DELETE DATA { GRAPH '+envelopeGraph+' { '+timestamp+' } }');
+  assert.equal(await readImmutableCandidateOutcome(executionStore,envelope),'recorded-current');
   assert.equal(envelope.dataGrantUris.length,2);
   assert(!envelope.dataGrantUris.includes(consentCandidate.grantUri));
   for(const grant of envelope.dataGrantUris)assert.equal(await ask('GRAPH '+envelopeGraph+' { '+iri(envelope.accessGrantUri)+' interop:hasDataGrant '+iri(grant)+' }'),true);

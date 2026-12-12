@@ -131,6 +131,39 @@ function sweepQuery(cutoff: string) {
   `;
 }
 
+/**
+ * Delete expired KeyPackages in every dataset. KeyPackages live in each Pod's own dataset (getDatasetFromUri of the
+ * actor); the sweep used to target a single `users` dataset, which Pod providers don't have, so it failed on every
+ * run and expired packages were never removed. Datasets are swept one at a time, so a large provider sends one
+ * small update at a time; a dataset that fails is counted and skipped, and the rest are still swept.
+ */
+export async function sweepExpiredKeyPackages(
+  call: (action: string, params: object) => Promise<unknown>,
+  cutoff: string
+): Promise<{ datasets: number; failed: number; firstError: string | null }> {
+  const listed = await call('triplestore.dataset.list', {});
+  const datasets = Array.isArray(listed)
+    ? [...new Set(listed.filter((name): name is string => typeof name === 'string' && name.length > 0))]
+    : [];
+  const query = sweepQuery(cutoff);
+  let failed = 0;
+  let firstError: string | null = null;
+  for (const dataset of datasets) {
+    try {
+      await retryWithBackoff(() => call('triplestore.update', { query, dataset, webId: 'system' }), {
+        maxRetries: 3,
+        baseDelayMs: 60,
+        maxDelayMs: 1200,
+        retryIf: isRetryable
+      });
+    } catch (err) {
+      failed += 1;
+      firstError ??= err instanceof Error ? err.message : String(err);
+    }
+  }
+  return { datasets: datasets.length, failed, firstError };
+}
+
 function readBinding(row: SparqlRow, key: string) {
   const v = row?.[key];
   if (typeof v === 'string') return v;
@@ -256,16 +289,12 @@ export const MlsKeysService = {
       try {
         const ttlDays = this.settings.ttlDays || DEFAULT_TTL_DAYS;
         const cutoff = new Date(Date.now() - ttlDays * 24 * 60 * 60 * 1000).toISOString();
-        await retryWithBackoff(
-          () =>
-            this.broker.call('triplestore.update', {
-              query: sweepQuery(cutoff),
-              dataset: 'users',
-              webId: 'system'
-            }),
-          { maxRetries: 3, baseDelayMs: 60, maxDelayMs: 1200, retryIf: isRetryable }
-        );
-        this.logger.info('[mls.keys] TTL sweep completed', { ttlDays, cutoff });
+        const result = await sweepExpiredKeyPackages((action, params) => this.broker.call(action, params), cutoff);
+        if (result.failed > 0) {
+          this.logger.warn('[mls.keys] TTL sweep finished with failures', { ttlDays, cutoff, ...result });
+        } else {
+          this.logger.info('[mls.keys] TTL sweep completed', { ttlDays, cutoff, datasets: result.datasets });
+        }
       } catch (err) {
         this.logger.warn('[mls.keys] TTL sweep failed', {
           error: err instanceof Error ? err.message : String(err)
@@ -532,13 +561,10 @@ export const MlsKeysService = {
         typeof ctx.params?.ttlDays === 'number' ? ctx.params.ttlDays : this.settings.ttlDays || DEFAULT_TTL_DAYS;
       const cutoff = new Date(Date.now() - ttlDays * 24 * 60 * 60 * 1000).toISOString();
 
-      await retryWithBackoff(
-        () => ctx.call('triplestore.update', { query: sweepQuery(cutoff), dataset: 'users', webId: 'system' }),
-        { maxRetries: 3, baseDelayMs: 60, maxDelayMs: 1200, retryIf: isRetryable }
-      );
+      const result = await sweepExpiredKeyPackages((action, params) => ctx.call(action, params), cutoff);
 
-      this.logger.info('[mls.keys] sweepExpired completed', { ttlDays, cutoff });
-      return { ttlDays, cutoff };
+      this.logger.info('[mls.keys] sweepExpired completed', { ttlDays, cutoff, ...result });
+      return { ttlDays, cutoff, ...result };
     },
 
     /**

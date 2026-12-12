@@ -20,7 +20,6 @@
 import http from 'node:http';
 import https from 'node:https';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import type { Duplex } from 'node:stream';
 import WebSocket from 'ws';
 
 const DEFAULT_UPSTREAM = 'http://fedify-sidecar:8080';
@@ -198,7 +197,7 @@ export function forwardWebSocket(
   for (const name of Object.keys(headers)) if (name.startsWith('sec-websocket-')) delete headers[name];
   const upstream = new WebSocket(wsUrl, { headers: headers as Record<string, string>, handshakeTimeout: settings.responseHeaderTimeoutMs });
   let reader: WebSocket | null = null;
-  const pending: Array<{ data: WebSocket.RawData; isBinary: boolean }> = [];
+  const pending: { data: WebSocket.RawData; isBinary: boolean }[] = [];
 
   const closeBoth = (code: number, reason: string) => {
     if (reader && reader.readyState === WebSocket.OPEN) reader.close(code, reason);

@@ -86,18 +86,21 @@ function makePod() {
   const dataAuthorizations = {
     [APP]: [
       {
+        'interop:scopeOfAuthorization': 'interop:All',
         'interop:dataOwner': OWNER,
         'interop:grantee': APP,
         'interop:accessMode': ['acl:Read', 'acl:Write'],
         'interop:hasDataRegistration': EVENTS
       },
       {
+        'interop:scopeOfAuthorization': 'interop:All',
         'interop:dataOwner': OWNER,
         'interop:grantee': APP,
         'interop:accessMode': 'acl:Read',
         'interop:registeredShapeTree': 'https://shapes.example/note'
       },
       {
+        'interop:scopeOfAuthorization': 'interop:All',
         'interop:dataOwner': OWNER,
         'interop:grantee': APP,
         'interop:accessMode': 'acl:Write',
@@ -105,6 +108,7 @@ function makePod() {
       },
       // A row that names another grantee must never widen scope.
       {
+        'interop:scopeOfAuthorization': 'interop:All',
         'interop:dataOwner': OWNER,
         'interop:grantee': 'http://evil.example/app',
         'interop:accessMode': 'acl:Read',
@@ -240,6 +244,33 @@ describe('SPARQL endpoint access for applications', () => {
     expect(await run(`SELECT ?s WHERE { GRAPH ?g { ?s ?p ?o } }`)).toEqual([]);
     expect(await run(`SELECT ?s WHERE { GRAPH <${WEBACL}> { ?s ?p ?o } }`)).toEqual([]);
     expect(await run(`${PREFIXES} ASK { ?k sec:privateKeyPem ?pem }`)).toBe(false);
+  });
+
+  test.each([
+    {},
+    { 'interop:scopeOfAuthorization': 'interop:SelectedFromRegistry' },
+    { 'interop:scopeOfAuthorization': ['interop:All', 'interop:SelectedFromRegistry'] },
+    { 'interop:scopeOfAuthorization': 'interop:All', 'interop:hasDataInstance': EVENTS + '/e1' },
+    { 'interop:scopeOfAuthorization': 'interop:All',
+      'http://www.w3.org/ns/solid/interop#scopeOfAuthorization': 'interop:SelectedFromRegistry' }
+  ])('does not enumerate a container from unsupported scope: %j', async patch => {
+    const pod = makePod();
+    const realCall = pod.call.getMockImplementation();
+    pod.call.mockImplementation(async (action, params) => {
+      if (action === 'data-authorizations.getForApp') {
+        return [
+          { 'interop:dataOwner': OWNER, 'interop:grantee': APP,
+            'interop:accessMode': 'acl:Read', 'interop:hasDataRegistration': EVENTS, ...patch }
+        ];
+      }
+      return realCall(action, params);
+    });
+    // EVENTS has a real inherited Read ACL. It must not turn selected or
+    // missing SAI scope into permission to copy the entire container.
+    const rows = await wrapQuery(jest.fn())(ctxFor(pod, APP, { query: 'SELECT * WHERE { ?s ?p ?o }' }));
+    expect(rows).toEqual([]);
+    expect(pod.calls.some(c => c.action === 'ldp.container.getUris')).toBe(false);
+    expect(pod.calls.some(c => c.action === 'triplestore.query')).toBe(false);
   });
 
   test('result shapes match what the triplestore returns to the owner', async () => {

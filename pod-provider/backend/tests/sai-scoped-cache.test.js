@@ -28,11 +28,19 @@ test('outermost scoped middleware bypasses both real Moleculer cache reads and w
     expect(calls).toBe(4);
   } finally { await broker.stop(); }
 });
-test('disabled and unrelated actions are unchanged; metadata identity is also honored', () => {
-  const next=jest.fn(ctx=>ctx.meta.$cache);
-  const action={name:'webacl.resource.hasRights'};
-  expect(ScopedAuthorizationCacheMiddleware({enabled:false,grantee}).localAction(next,action)).toBe(next);
-  const middleware=ScopedAuthorizationCacheMiddleware({enabled:true,grantee});
-  expect(middleware.localAction(next,{name:'triplestore.update'})).toBe(next);
-  expect(middleware.localAction(next,action)({params:{},meta:{webId:grantee}})).toBe(false);
+test('disabled and unrelated schemas are unchanged; existing cache predicates and metadata identity are honored', () => {
+  const oldEnabled=jest.fn(function(ctx){return this.name==='webacl.resource' && ctx.meta.permitted===true;});
+  const action={cache:{enabled:oldEnabled,keys:['webId']}};
+  const schema={name:'webacl.resource',actions:{hasRights:action,addRights:action}};
+  ScopedAuthorizationCacheMiddleware({enabled:false,grantee}).serviceCreating(null,schema);
+  expect(schema.actions.hasRights).toBe(action);
+  ScopedAuthorizationCacheMiddleware({enabled:true,grantee}).serviceCreating(null,schema);
+  const predicate=schema.actions.hasRights.cache.enabled;
+  expect(predicate.call({name:'webacl.resource'},{params:{},meta:{webId:grantee,permitted:true}})).toBe(false);
+  expect(oldEnabled).not.toHaveBeenCalled();
+  expect(predicate.call({name:'webacl.resource'},{params:{webId:other},meta:{permitted:true}})).toBe(true);
+  expect(predicate.call({name:'webacl.resource'},{params:{webId:other},meta:{permitted:false}})).toBe(false);
+  expect(schema.actions.addRights).toBe(action);
+  expect(schema.actions.hasRights.cache.keys).toEqual(['webId']);
+  expect(action.cache.enabled).toBe(oldEnabled);
 });

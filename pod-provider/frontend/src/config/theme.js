@@ -2,15 +2,20 @@ import { createTheme, darken } from '@mui/material/styles';
 import { defaultTheme as raTheme } from 'react-admin';
 import { grey } from '@mui/material/colors';
 const muiTheme = createTheme();
+// An unset or invalid colour makes createTheme and darken throw, which leaves the whole app blank.
+const COLOR = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
+const configColor = (value, fallback) => (typeof value === 'string' && COLOR.test(value.trim()) ? value.trim() : fallback);
+const primaryColor = configColor(CONFIG.COLOR_PRIMARY, '#899a44');
+const secondaryColor = configColor(CONFIG.COLOR_SECONDARY, '#314a62');
 const fontFamily = '"Open Sans", "sans-serif"';
 const theme = createTheme({
   ...raTheme,
   palette: {
     primary: {
-      main: CONFIG.COLOR_PRIMARY
+      main: primaryColor
     },
     secondary: {
-      main: CONFIG.COLOR_SECONDARY
+      main: secondaryColor
     },
     black: {
       main: '#000'
@@ -122,15 +127,15 @@ const theme = createTheme({
         },
         outlined: {
           backgroundColor: '#FFFFFF',
-          borderColor: CONFIG.COLOR_PRIMARY,
-          color: darken(CONFIG.COLOR_PRIMARY, 0.2),
+          borderColor: primaryColor,
+          color: darken(primaryColor, 0.2),
           borderWidth: 1.5, // Meilleure visibilité
           '&:hover': {
-            color: darken(CONFIG.COLOR_PRIMARY, 0.6),
-            borderColor: darken(CONFIG.COLOR_PRIMARY, 0.6)
+            color: darken(primaryColor, 0.6),
+            borderColor: darken(primaryColor, 0.6)
           },
           '&:focus': {
-            outline: `2px solid darken(CONFIG.COLOR_PRIMARY, 0.6)`,
+            outline: `2px solid ${darken(primaryColor, 0.6)}`,
             outlineOffset: 2
           },
           '&.Mui-disabled': {
@@ -144,7 +149,7 @@ const theme = createTheme({
       styleOverrides: {
         root: {
           '&.Mui-focused': {
-            color: darken(CONFIG.COLOR_PRIMARY, 0.5) // Darker color for better contrast (WCAG 2.1 standards)
+            color: darken(primaryColor, 0.5) // Darker color for better contrast (WCAG 2.1 standards)
           },
           '&.Mui-disabled': {
             color: grey[700]
@@ -195,7 +200,7 @@ const theme = createTheme({
       styleOverrides: {
         root: {
           '&.RaCreateButton-floating': {
-            backgroundColor: CONFIG.COLOR_SECONDARY,
+            backgroundColor: secondaryColor,
             bottom: 80
           }
         }

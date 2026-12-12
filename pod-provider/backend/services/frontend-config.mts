@@ -25,6 +25,48 @@ interface FrontendConfigContext {
   meta: { $responseType?: string };
 }
 
+// Colours the frontend theme falls back to when none is configured (the documented example values).
+export const DEFAULT_COLOR_PRIMARY = '#899a44';
+export const DEFAULT_COLOR_SECONDARY = '#314a62';
+
+const COLOR = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
+
+/** A configured value, or null when it is unset or blank (never the string "undefined"). */
+function setting(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed ? trimmed : null;
+}
+
+/** A hex colour MUI can parse, or the fallback: an invalid colour makes MUI's createTheme throw and the app render blank. */
+function color(value: unknown, fallback: string): string {
+  const configured = setting(value);
+  return configured && COLOR.test(configured) ? configured : fallback;
+}
+
+/**
+ * The frontend's runtime configuration as a script. Every value goes through JSON.stringify, so a quote or a
+ * backslash in an instance name cannot break the script or inject code, and unset settings are null.
+ */
+export function frontendConfigScript(config: typeof CONFIG): string {
+  const description: Record<string, string | null> = {};
+  for (const [locale, value] of Object.entries(config.INSTANCE_DESCRIPTION || {})) description[locale] = setting(value);
+  const value = {
+    INSTANCE_NAME: setting(config.INSTANCE_NAME),
+    INSTANCE_DESCRIPTION: description,
+    INSTANCE_OWNER: setting(config.INSTANCE_OWNER),
+    INSTANCE_AREA: setting(config.INSTANCE_AREA),
+    AVAILABLE_LOCALES: Array.isArray(config.AVAILABLE_LOCALES) ? config.AVAILABLE_LOCALES : [],
+    DEFAULT_LOCALE: setting(config.DEFAULT_LOCALE),
+    ENABLE_GROUPS: config.ENABLE_GROUPS === true,
+    BACKEND_URL: setting(config.BASE_URL),
+    MAPBOX_ACCESS_TOKEN: setting(config.MAPBOX_ACCESS_TOKEN),
+    COLOR_PRIMARY: color(config.COLOR_PRIMARY, DEFAULT_COLOR_PRIMARY),
+    COLOR_SECONDARY: color(config.COLOR_SECONDARY, DEFAULT_COLOR_SECONDARY)
+  };
+  return `window.CONFIG = ${JSON.stringify(value)};\n`;
+}
+
 export const FrontendConfigService = {
   name: 'frontend-config',
   dependencies: ['api'],
@@ -42,23 +84,7 @@ export const FrontendConfigService = {
   actions: {
     async get(ctx: FrontendConfigContext) {
       ctx.meta.$responseType = 'text/javascript';
-      return `
-        window.CONFIG = {
-          INSTANCE_NAME: "${CONFIG.INSTANCE_NAME}",
-          INSTANCE_DESCRIPTION: {${Object.entries(CONFIG.INSTANCE_DESCRIPTION)
-            .map(([key, value]) => `${key}: "${value}"`)
-            .join(', ')}},
-          INSTANCE_OWNER: "${CONFIG.INSTANCE_OWNER}",
-          INSTANCE_AREA: "${CONFIG.INSTANCE_AREA}",
-          AVAILABLE_LOCALES: [${CONFIG.AVAILABLE_LOCALES.map(l => `"${l}"`).join(', ')}],
-          DEFAULT_LOCALE: "${CONFIG.DEFAULT_LOCALE}",
-          ENABLE_GROUPS: ${CONFIG.ENABLE_GROUPS},
-          BACKEND_URL: "${CONFIG.BASE_URL}",
-          MAPBOX_ACCESS_TOKEN: "${CONFIG.MAPBOX_ACCESS_TOKEN}",
-          COLOR_PRIMARY: "${CONFIG.COLOR_PRIMARY}",
-          COLOR_SECONDARY: "${CONFIG.COLOR_SECONDARY}",
-        };
-      `;
+      return frontendConfigScript(CONFIG);
     }
   }
 };

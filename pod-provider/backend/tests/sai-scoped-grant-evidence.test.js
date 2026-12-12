@@ -1,4 +1,4 @@
-const {compileScopedGrantEvidence}=require('../services/utils/sai-scoped-transaction.mts');
+const {compileScopedGrantEvidence,compileImmutableScopedGrantCandidate}=require('../services/utils/sai-scoped-transaction.mts');
 const {readScopedGrantEvidence}=require('../services/utils/sai-scoped-execution.mts');
 const owner='https://provider.example/alice',root=owner+'/data',grantee='https://agent.example/bob';
 const evidence={owner,storageRoot:root,registrySetUri:root+'/set',registryUri:root+'/registry',
@@ -50,4 +50,24 @@ test('discovery refuses an absent or changed application epoch following preflig
     .rejects.toThrow('admission epoch changed');
   expect(store.select.mock.calls.some(([q])=>q.startsWith('SELECT ?current'))).toBe(false);
   expect(store.update).not.toHaveBeenCalled();
+});
+
+test('immutable candidate is deterministic, revision-bound and links child to replacement parent',()=>{
+  const carol='https://agent.example/carol';
+  const base={...input,accessModes:['acl:Write','acl:Read'],
+    delegation:{grantor:grantee,child:{grantee:carol,accessModes:['acl:Read']}}};
+  const one=compileImmutableScopedGrantCandidate(evidence,base);
+  const same=compileImmutableScopedGrantCandidate(evidence,{...base,accessModes:['acl:Read','acl:Write']});
+  expect(one).toEqual(same);
+  const newer=compileImmutableScopedGrantCandidate(evidence,{...base,revision:2});
+  expect(newer.grantUri).not.toBe(one.grantUri);
+  expect(newer.childGrantUri).not.toBe(one.childGrantUri);
+  expect(one.update).toContain('<'+one.grantUri+'>');
+  expect(one.update).toContain('<'+one.childGrantUri+'>');
+  expect(one.update).toContain('FILTER(?current)');
+  expect(one.update).toContain('FILTER NOT EXISTS');
+  expect(one.update).not.toContain('DELETE {');
+  expect(one.currentQuery).toContain('hasRegistrySet');
+  expect(one.recordedQuery).not.toContain('hasRegistrySet');
+  expect(()=>compileImmutableScopedGrantCandidate(evidence,{...base,accessModes:['acl:Write']})).toThrow();
 });

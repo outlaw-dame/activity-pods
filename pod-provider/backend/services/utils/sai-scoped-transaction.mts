@@ -366,6 +366,42 @@ export function compileScopedGrantEvidence(evidence: Evidence, input: {
   });
 }
 
+/**
+ * Disposable immutable-version candidate. The stable legacy grant and ACL
+ * identities are still the sole internal permission projection. This separate
+ * named graph is NOT an externally readable grant registry, a new permission
+ * writer, or a complete SAI AccessGrant / AccessNeed issuance implementation.
+ * The exact existing current-evidence guard is evaluated in the same update
+ * as insertion; a stale or inconsistent candidate cannot be materialized.
+ */
+export function compileImmutableScopedGrantCandidate(evidence: Evidence,
+  input: Parameters<typeof compileScopedGrantEvidence>[1]) {
+  const current = compileScopedGrantEvidence(evidence,input);
+  const snapshot = current.grant;
+  const epochs = [...(input.admissionEpochs ?? [])].sort((a,b)=>a.grantee < b.grantee ? -1 : a.grantee > b.grantee ? 1 : 0)
+    .map(e=>[e.grantee,e.token]);
+  const root = identities(evidence).root;
+  const version = hash(['apods-sai-grant-version-v1',provenanceKeys.map(k=>k==='storageRoot'?root:evidence[k]),
+    snapshot.revision,snapshot.grantee,snapshot.accessModes,snapshot.delegationAllowed,epochs,
+    snapshot.child ? [snapshot.child.grantee,snapshot.child.accessModes] : null]);
+  const direct = term(checkedIri(root+'/sai-grant-version-'+version));
+  const child = snapshot.child ? term(checkedIri(root+'/sai-delegated-grant-version-'+hash([version,snapshot.child.grantee]))) : undefined;
+  const original = projections(evidence,snapshot.grantee,[...snapshot.accessModes]);
+  const slot = slotProjection(evidence,snapshot.grantee,input.delegation);
+  const versionGraph = '<urn:apods:sai:immutable-grant-candidates:v1>';
+  const directTriples = original.b.map((t):Triple=>[direct,t[1],t[2]]);
+  const childTriples = child ? slot.rdf.map((t):Triple=>[child,t[1],t[2]===original.grant?direct:t[2]]) : [];
+  const guard = '{ '+current.query+' } FILTER(?current)';
+  const absent = [exactSubject(direct,[],versionGraph),...(child?[exactSubject(child,[],versionGraph)]:[])].join('\n');
+  const recorded = [exactSubject(direct,directTriples,versionGraph),...(child?[exactSubject(child,childTriples,versionGraph)]:[])].join('\n');
+  return Object.freeze({
+    grantUri:direct.slice(1,-1), childGrantUri:child?.slice(1,-1),
+    update:'INSERT { '+graph(versionGraph,statements([...directTriples,...childTriples]))+' } WHERE { '+guard+' '+absent+' }',
+    recordedQuery:'ASK WHERE { '+recorded+' }',
+    currentQuery:'ASK WHERE { '+guard+' '+recorded+' }'
+  });
+}
+
 /** One authoritative snapshot of revision and requested grantees' managed
  * modes. This is a candidate read, not a capability. The later mutation
  * compares all old RDF/ACL triples atomically and fails on any discrepancy.

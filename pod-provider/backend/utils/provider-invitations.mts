@@ -152,10 +152,11 @@ export function createInvitationRedeemer({
   /** Told why a code was refused (never the code itself), so a refusal can be traced in the logs. */
   onRefused?: (reason: InvitationRefusalReason, details: { length: number; invitationId?: string }) => void;
 }) {
-  const refuse = (reason: InvitationRefusalReason, details: { length: number; invitationId?: string }): never => {
+  // A function declaration, not an arrow: TypeScript only narrows after a call to a `never` function declared this way.
+  function refuse(reason: InvitationRefusalReason, details: { length: number; invitationId?: string }): never {
     try { onRefused(reason, details); } catch { /* logging never changes the answer */ }
-    refusal('SIGNUP_INVITATION_INVALID');
-  };
+    return refusal('SIGNUP_INVITATION_INVALID');
+  }
   return {
     /** Admits one signup with this code, or throws. Nothing is changed for a refused code. */
     async reserve(code: unknown): Promise<InvitationReservation> {
@@ -170,9 +171,8 @@ export function createInvitationRedeemer({
         unavailable();
       }
       if (!invitation) refuse('unknown', { length: code.length });
-      if (!usable(invitation, now())) {
-        refuse('revoked-or-expired', { length: code.length, invitationId: typeof invitation?.id === 'string' ? invitation.id : undefined });
-      }
+      const invitationId = invitation.id;
+      if (!usable(invitation, now())) refuse('revoked-or-expired', { length: code.length, invitationId });
       const reservationId = crypto.randomUUID();
       const { used, pending } = keys(invitation.id);
       let admitted: unknown;

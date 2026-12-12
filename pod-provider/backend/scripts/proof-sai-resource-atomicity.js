@@ -9,6 +9,7 @@
 const assert = require('node:assert/strict');
 const { createStoreClient } = require('../utils/triplestore-mirror.mts');
 const { nativeMembershipWhere } = require('../services/utils/sai-native-membership.mts');
+const { compileScopedTransaction } = require('../services/utils/sai-scoped-transaction.mts');
 
 const store = createStoreClient({
   url: process.env.STORE_URL || 'http://127.0.0.1:3040/',
@@ -97,6 +98,80 @@ async function assertRevoked() {
   assert.equal(await ask(`GRAPH ${graph} { proof:managed ?p ?o }`), false);
   assert.equal(await ask(`GRAPH ${graph} { proof:independent acl:agent proof:app ; acl:accessTo ${resource} ; acl:mode acl:Read }`), true);
 }
+// Real store qualification of the reusable candidate compiler (no production route).
+const client = 'https://app-proof.example/client', peer = 'https://app-proof.example/peer';
+const row = (grantee, accessModes = []) => ({ grantee, accessModes });
+const empty = [row(client), row(peer)];
+const modesA = [row(client, ['acl:Read']), row(peer, ['acl:Write'])];
+const modesB = [row(client, ['acl:Write']), row(peer, ['acl:Read'])];
+const operation = n => '00000000-0000-4000-8000-' + String(n).padStart(12, '0');
+const compile = (expectedRevision, n, previous, desired) =>
+  compileScopedTransaction(evidence, { expectedRevision, operationId: operation(n), previous, desired });
+const applied = async plan => (await query(plan.receiptQuery)).boolean;
+const current = async plan => (await query(plan.currentQuery)).boolean;
+async function scopedPrepare() {
+  const a = compile(0, 1, empty, modesA), b = compile(0, 2, empty, modesB);
+  // A deterministic subject collision must refuse the ENTIRE batch.
+  await update('INSERT DATA { ' + a.rows[1].grant + ' proof:foreign "preserve" . }');
+  await update(a.update);
+  assert.equal(await applied(a), false);
+  assert.equal(await ask(a.rows[0].authorization + ' ?p ?o'), false);
+  assert.equal(await ask(a.rows[1].grant + ' proof:foreign "preserve"'), true);
+  await update('DELETE DATA { ' + a.rows[1].grant + ' proof:foreign "preserve" . }');
+  // Stale membership must refuse the real compiler's projection too.
+  const link = registration + ' ldp:contains ' + resource + ' .';
+  await update('DELETE DATA { ' + link + ' }');
+  await update(a.update);
+  assert.equal(await applied(a), false);
+  await update('INSERT DATA { ' + link + ' }');
+  await Promise.all([update(a.update), update(b.update)]);
+  const outcomes = await Promise.all([applied(a), applied(b)]);
+  assert.equal(outcomes.filter(Boolean).length, 1);
+  const winning = outcomes[0] ? a : b;
+  assert.equal(await current(winning), true);
+  for (const item of winning.rows) {
+    assert.equal(await ask(item.authorization + ' interop:hasDataInstance ' + resource), true);
+    assert.equal(await ask(item.grant + ' interop:hasDataInstance ' + resource), true);
+    assert.equal(await ask('GRAPH ' + graph + ' { ' + item.permission + ' acl:accessTo ' + resource + ' }'), true);
+    assert.equal(await ask('GRAPH ' + graph + ' { ' + item.permission + ' acl:default ?x }'), false);
+  }
+}
+async function scopedVerify() {
+  const a = compile(0, 1, empty, modesA), b = compile(0, 2, empty, modesB);
+  const wonA = await applied(a);
+  assert.notEqual(wonA, await applied(b));
+  const winning = wonA ? a : b, before = wonA ? modesA : modesB;
+  assert.equal(await current(winning), true);
+  // Replay cannot change a committed operation or reuse its ID with new content.
+  await update(winning.update);
+  const changed = compile(1, wonA ? 1 : 2, before, empty);
+  await update(changed.update);
+  assert.equal(await applied(changed), false);
+  assert.equal(await current(winning), true);
+  // Unexpected provenance must block the entire revoke, not silently delete it.
+  const revoke = compile(1, 3, before, empty);
+  const foreign = revoke.rows[0].grant + ' proof:foreign "preserve" .';
+  await update('INSERT DATA { ' + foreign + ' }');
+  await update(revoke.update);
+  assert.equal(await applied(revoke), false);
+  assert.equal(await ask(foreign), true);
+  await update('DELETE DATA { ' + foreign + ' }');
+  // Independent ACL granting the same grantee access remains intact.
+  await update('INSERT DATA { GRAPH ' + graph + ' { proof:scopedIndependent a acl:Authorization ; acl:agent <' +
+    client + '> ; acl:accessTo ' + resource + ' ; acl:mode acl:Read . } }');
+  await update(revoke.update);
+  assert.equal(await applied(revoke), true);
+  assert.equal(await current(revoke), true);
+  assert.equal(await current(winning), false);
+  for (const item of revoke.rows) {
+    assert.equal(await ask(item.authorization + ' ?p ?o'), false);
+    assert.equal(await ask(item.grant + ' ?p ?o'), false);
+    assert.equal(await ask('GRAPH ' + graph + ' { ' + item.permission + ' ?p ?o }'), false);
+  }
+  await update(winning.update);
+  assert.equal(await current(revoke), true);
+  assert.equal(await ask('GRAPH ' + graph + ' { proof:scopedIndependent acl:agent <' + client + '> ; acl:mode acl:Read }'), true);
+}
 async function prepare() {
   assert.equal(await store.exists(dataset), false, 'Use a fresh disposable proof store');
   await store.create(dataset);
@@ -149,6 +224,7 @@ async function prepare() {
   // Competing writers on one revision: exactly one request commits.
   await Promise.all([update(grant('a', 'Read')), update(grant('b', 'Write'))]);
   await assertCommitted();
+  await scopedPrepare();
 }
 async function verify() {
   // Fresh process and replacement store container must see the same commit.
@@ -175,6 +251,7 @@ async function verify() {
   await assertRevoked();
   await update(grant('a', 'Read'));
   await assertRevoked();
+  await scopedVerify();
   await store.delete(dataset);
 }
 
@@ -182,7 +259,7 @@ async function verify() {
   const phase = process.argv[2];
   assert(['prepare', 'verify'].includes(phase));
   await (phase === 'prepare' ? prepare() : verify());
-  console.log(JSON.stringify({ ok: true, phase, proof: 'sai-resource-atomicity', synthetic: true, nativeMembershipGuard: true }));
+  console.log(JSON.stringify({ ok: true, phase, proof: 'sai-resource-atomicity', synthetic: true, nativeMembershipGuard: true, scopedCompiler: true }));
 })().catch(error => {
   console.error(error);
   process.exitCode = 1;

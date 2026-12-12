@@ -17,6 +17,7 @@ const {
   providerInvitationRedis,
   signupKeptAccount
 } = require('../../utils/provider-invitations.mts');
+const { requestPasswordReset, completePasswordReset } = require('../../utils/password-reset.mts');
 
 /**
  * Whether a failed signup left its account behind: true when it was kept for
@@ -201,6 +202,28 @@ module.exports = {
     }
   },
   actions: {
+    // Replace SemApps' handlers behind POST /auth/reset_password and /auth/new_password
+    // (utils/password-reset.mts says why): the same answer for every address, at most a few emails per
+    // account an hour, and links that need their exact token, work once and lapse after an hour.
+    async resetPassword(ctx) {
+      return requestPasswordReset(ctx.params?.email, {
+        redis: this.passwordResetRedis || providerInvitationRedis,
+        findAccount: email => ctx.call('auth.account.findByEmail', { email }),
+        issueToken: webId => ctx.call('auth.account.generateResetPasswordToken', { webId }),
+        sendEmail: (account, token) => ctx.call('auth.mail.sendResetPasswordEmail', { account, token }),
+        logger: this.logger
+      });
+    },
+
+    async setNewPassword(ctx) {
+      return completePasswordReset(ctx.params || {}, {
+        redis: this.passwordResetRedis || providerInvitationRedis,
+        findAccount: email => ctx.call('auth.account.findByEmail', { email }),
+        setNewPassword: params => ctx.call('auth.account.setNewPassword', params),
+        minPasswordLength: this.settings.minPasswordLength || 8
+      });
+    },
+
     async signup(ctx) {
       // A new production account must be one verified WebID/AP + did:plc
       // identity with a real signed PDS repository. The current managed

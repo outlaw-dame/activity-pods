@@ -205,6 +205,25 @@ async function scopedVerify() {
   await update(changed.update);
   assert.equal(await applied(changed), false);
   assert.equal(await current(winning), true);
+  // Even a currently valid different registry identity may not overwrite
+  // the resource ledger when old grants from the original identity exist.
+  const relocated = { ...evidence, dataRegistrationUri: storageRoot + '/relocated' };
+  const nextRegistration = iri(relocated.dataRegistrationUri);
+  const oldTree = registration + ' interop:registeredShapeTree ' + tree + ' .';
+  const moved = registry + ' interop:hasDataRegistration ' + nextRegistration + ' . ' +
+    nextRegistration + ' a interop:DataRegistration ; interop:registeredBy ' + iri(owner) +
+    ' ; interop:registeredShapeTree ' + tree + ' ; ldp:contains ' + resource + ' .';
+  await update('DELETE DATA { ' + oldTree + ' }');
+  await update('INSERT DATA { ' + moved + ' }');
+  assert.equal(await ask(nativeMembershipWhere(relocated)), true);
+  const newApp = 'https://new-grantee.example/client';
+  assert.equal(await runScopedRequest(executionStore, relocated, {
+    expectedRevision: 1, operationId: operation(5), desired: [row(newApp, ['acl:Read'])]
+  }), 'unconfirmed');
+  assert.equal(await current(winning), true);
+  assert.equal(await ask('GRAPH ' + graph + ' { ?permission acl:agent ' + iri(newApp) + ' }'), false);
+  await update('DELETE DATA { ' + moved + ' }');
+  await update('INSERT DATA { ' + oldTree + ' }');
   // Unexpected provenance must block the entire revoke, not silently delete it.
   const revoke = await prepareScopedTransaction(executionStore, evidence, { expectedRevision: 1, operationId: operation(3), desired: empty });
   assert.deepEqual(revoke, compile(1, 3, before, empty));

@@ -11,6 +11,7 @@
  */
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
+const { proveNativeMembershipHttp } = require('./proof-native-membership-http.cjs');
 
 const provider = 'https://paper-e2e.test:3443';
 const application = 'https://app-e2e.test:3443/app';
@@ -175,6 +176,7 @@ async function main() {
     await expectDiscoveryDenied(undefined);
     assert.notEqual(other.webId, webId);
   }
+  await proveNativeMembershipHttp({ owner: webId, token, other, query });
   const before = await registrationRows(username, webId);
   assert.equal(before.length, 0, 'Unexpected app registration before consent');
 
@@ -258,6 +260,7 @@ async function main() {
     registrationRevisions: [revision1, revision2, revision3, revision4],
     issuer: discovery.data.issuer,
     registrationDiscoveryVerified: verifyDiscovery,
+    actualNativeMembershipGateway: true,
     caveat: 'Native Solid-OIDC discovery and session signup; full authorization-code browser ceremony not included'
   }));
 }

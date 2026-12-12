@@ -248,7 +248,7 @@ export const DataRegistrationsService = {
     // The ASK is diagnostic/admission preparation, not a durable fence.
     prepareResourceMutationEvidence: {
       visibility: 'protected',
-      params: { $strict: true, shapeTreeUri: { type: 'string', max: 2048 },
+      params: { $$strict: true, shapeTreeUri: { type: 'string', max: 2048 },
         resourceUri: { type: 'string', max: 2048 }, authorizations: { type: 'array', max: 64 } },
       async handler(this: DataRegistrationsServiceThis, ctx: DataRegistrationsContext) {
         const owner = await resolveNativeRegistrationOwner(ctx);

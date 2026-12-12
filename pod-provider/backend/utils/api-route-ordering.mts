@@ -31,7 +31,15 @@ const routePriority = (route: GatewayRoute): number => {
 
 // Aliases have their own exact-match resolver, so a GET '/' redirect must
 // not lose its original precedence merely because its parent route is '/'.
-const aliasPriority = (alias: GatewayAlias): number => (alias.route.opts?.catchAll ? 1 : 0);
+// moleculer-web compares alias paths relative to their routes, so an alias
+// under a fixed prefix ('/xrpc' + '/:nsid') ties with one under a parameter
+// ('/:username' + '/:collection') and the tie went to the alphabet. A fixed
+// prefix is the more specific match, so its aliases come first; catch-alls
+// stay last.
+const aliasPriority = (alias: GatewayAlias): number => {
+  if (alias.route.opts?.catchAll) return 2;
+  return String(alias.route.path ?? '').includes(':') ? 1 : 0;
+};
 
 export function prioritizeExplicitAliases(gateway: Pick<ApiGateway, 'aliases'>): void {
   gateway.aliases.sort((a, b) => aliasPriority(a) - aliasPriority(b));

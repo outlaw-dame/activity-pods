@@ -74,7 +74,7 @@ function projections(evidence: Evidence, granteeUri: string, modes: string[]) {
 }
 
 
-type ScopedRequest = { expectedRevision: number; operationId: string; desired: unknown };
+interface ScopedRequest { expectedRevision: number; operationId: string; desired: unknown }
 function requestIdentity(evidence: Evidence, input: ScopedRequest) {
   nativeMembershipWhere(evidence);
   if (!input || !Number.isSafeInteger(input.expectedRevision) || input.expectedRevision < 0 ||

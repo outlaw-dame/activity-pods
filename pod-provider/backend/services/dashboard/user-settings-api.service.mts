@@ -731,7 +731,7 @@ const BLOCK_ENFORCEMENT_SETTINGS_ONLY = 'settings-only';
 
 // Bridgy Fed's bot accounts. Blocking one opts the account out of being bridged to that network
 // (fed.brid.gy/docs, "opt out"). The ATProto bot is named by its DID, which does not change with its handle.
-const BRIDGE_BOT_BLOCKS: ReadonlyArray<{ subjectProtocol: string; subjectCanonicalId: string; aliases: string[] }> = [
+const BRIDGE_BOT_BLOCKS: readonly { subjectProtocol: string; subjectCanonicalId: string; aliases: string[] }[] = [
   {
     subjectProtocol: 'atproto',
     subjectCanonicalId: 'did:plc:xbifsywyv5pka5jlknhv5yv3',

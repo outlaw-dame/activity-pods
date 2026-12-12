@@ -58,6 +58,11 @@ interface SharedInboxServiceThis {
   };
   broker: { call: (action: string, params: Record<string, unknown>) => Promise<unknown> };
   resolveInboxes: (ctx: SharedInboxContext, activity: Activity, senderUri: string) => Promise<string[]>;
+  fanOut: (
+    ctx: SharedInboxContext,
+    activity: Activity,
+    senderUri: string
+  ) => Promise<{ accepted: boolean; recipients: number; failed?: number }>;
   deliver: (
     ctx: SharedInboxContext,
     activity: Activity,
@@ -224,32 +229,27 @@ export const ActivityPubSharedInboxService = {
           throw new MoleculerError("The activity id is not on its actor's server", 400, 'ID_ORIGIN_MISMATCH');
         }
 
-        const inboxes = await this.resolveInboxes(ctx, activity, senderUri);
-        if (inboxes.length === 0) {
-          this.logger.info('[SharedInbox] Activity is for no local Pod', {
-            activityId,
-            type: activity.type,
-            sender: senderUri
-          });
-          ctx.meta.$statusCode = 202;
-          return { accepted: true, recipients: 0 };
-        }
+        return this.fanOut(ctx, activity, senderUri);
+      }
+    },
 
-        const results = await this.deliver(ctx, activity, senderUri, inboxes);
-        const failed = results.filter(result => result.status >= 500);
-        if (failed.length === results.length) {
-          // Nothing was written: let the sender try again.
-          throw new MoleculerError('Delivery failed for every recipient', 500, 'DELIVERY_FAILED');
+    // For an activity the sidecar has already verified at its own /inbox and passed on through the
+    // token-protected bridge: the same checks after the signature, the same fan-out to each Pod.
+    deliverVerified: {
+      params: {
+        activity: { type: 'object' },
+        verifiedActorUri: { type: 'string' }
+      },
+      async handler(this: SharedInboxServiceThis, ctx: SharedInboxContext) {
+        const activity = ctx.params.activity as Activity;
+        const senderUri = ctx.params.verifiedActorUri as string;
+        if (idOf(activity.actor) !== senderUri) {
+          throw new MoleculerError('activity.actor does not match verifiedActorUri', 400, 'ACTOR_MISMATCH');
         }
-        if (failed.length > 0) {
-          this.logger.warn('[SharedInbox] Some recipients failed', {
-            activityId,
-            failed: failed.length,
-            recipients: results.length
-          });
+        if (typeof activity.id === 'string' && !sameOrigin(activity.id, senderUri)) {
+          throw new MoleculerError("The activity id is not on its actor's server", 400, 'ID_ORIGIN_MISMATCH');
         }
-        ctx.meta.$statusCode = 202;
-        return { accepted: true, recipients: results.length, failed: failed.length };
+        return this.fanOut(ctx, activity, senderUri);
       }
     },
 
@@ -271,6 +271,37 @@ export const ActivityPubSharedInboxService = {
   },
 
   methods: {
+    async fanOut(this: SharedInboxServiceThis, ctx: SharedInboxContext, activity: Activity, senderUri: string) {
+      const activityId = typeof activity.id === 'string' ? activity.id : null;
+      const inboxes = await this.resolveInboxes(ctx, activity, senderUri);
+      if (inboxes.length === 0) {
+        this.logger.info('[SharedInbox] Activity is for no local Pod', {
+          activityId,
+          type: activity.type,
+          sender: senderUri
+        });
+        ctx.meta.$statusCode = 202;
+        return { accepted: true, recipients: 0 };
+      }
+
+      const results = await this.deliver(ctx, activity, senderUri, inboxes);
+      const failed = results.filter(result => result.status >= 500);
+      if (failed.length === results.length) {
+        // Nothing was written: let the sender try again.
+        throw new MoleculerError('Delivery failed for every recipient', 500, 'DELIVERY_FAILED');
+      }
+      if (failed.length > 0) {
+        // Pods that took it keep it; a retry by the sender would write it to them twice.
+        this.logger.warn('[SharedInbox] Some recipients failed', {
+          activityId,
+          failed: failed.length,
+          recipients: results.length
+        });
+      }
+      ctx.meta.$statusCode = 202;
+      return { accepted: true, recipients: results.length, failed: failed.length };
+    },
+
     async resolveInboxes(this: SharedInboxServiceThis, ctx: SharedInboxContext, activity: Activity, senderUri: string) {
       let senderFollowers: string | null = null;
       try {

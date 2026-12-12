@@ -314,3 +314,28 @@ describe('reading the body', () => {
     }
   });
 });
+
+describe('deliverVerified (from the sidecar)', () => {
+  test('refuses an actor mismatch and an id on another server, and fans out otherwise', async () => {
+    const handler = ActivityPubSharedInboxService.actions.deliverVerified.handler;
+    const fanOut = jest.fn().mockResolvedValue({ accepted: true, recipients: 1, failed: 0 });
+    const self = { fanOut };
+    const sender = 'https://remote.example/users/alice';
+    const ok = { params: { activity: { id: 'https://remote.example/a/1', actor: sender }, verifiedActorUri: sender } };
+    await expect(handler.call(self, ok)).resolves.toEqual({ accepted: true, recipients: 1, failed: 0 });
+
+    const mismatch = {
+      params: {
+        activity: { id: 'https://remote.example/a/2', actor: 'https://remote.example/users/bob' },
+        verifiedActorUri: sender
+      }
+    };
+    await expect(handler.call(self, mismatch)).rejects.toMatchObject({ code: 400 });
+
+    const foreign = {
+      params: { activity: { id: 'https://other.example/a/3', actor: sender }, verifiedActorUri: sender }
+    };
+    await expect(handler.call(self, foreign)).rejects.toMatchObject({ code: 400 });
+    expect(fanOut).toHaveBeenCalledTimes(1);
+  });
+});

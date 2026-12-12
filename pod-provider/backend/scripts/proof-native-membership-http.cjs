@@ -76,7 +76,7 @@ async function proveNativeMembershipHttp({ owner, token, other, appToken, query 
     ownerOnly: true, otherOwner: Boolean(other), appImpersonation: Boolean(appToken), noAclMutation: true,
     disposableRouteOnly: true }));
 }
-async function proveNativeScopedEndpoint({ owner, token, appToken, app, query }) {
+async function proveNativeScopedEndpoint({ owner, token, appToken, app, query, update }) {
   const { randomUUID } = require('node:crypto');
   assert.equal(process.env.APODS_SAI_SCOPED_ENDPOINT_DISPOSABLE, 'confirmed');
   const e = await findMembership(owner, query);
@@ -132,10 +132,29 @@ async function proveNativeScopedEndpoint({ owner, token, appToken, app, query })
   assert.deepEqual(await managed(), rows);
   const revoke = { ...grant, expectedRevision: 1, operationId: randomUUID(),
     authorizations: [{ grantee: app, accessModes: [] }] };
-  const removed = await submit(token, revoke);
-  assert.equal(removed.status, 200, 'Scoped revoke refused: ' + JSON.stringify(removed.data).slice(0,400));
-  assert.equal(removed.data.revision, 2);
-  assert.equal((await managed()).length, 0);
+  // Withdraw the real persisted registry association while leaving the
+  // resource and its independent permissions intact. No production data.
+  const membershipLink = term(e.registryUri) + ' ' + pred('hasDataRegistration') + ' ' + term(e.dataRegistrationUri) + ' .';
+  await update(e.dataset, 'DELETE DATA { ' + membershipLink + ' }');
+  try {
+    const membership = await query(e.dataset, 'SELECT ?r WHERE { ' + term(e.registryUri) + ' ' + pred('hasDataRegistration') +
+      ' ?r FILTER(sameTerm(?r, ' + term(e.dataRegistrationUri) + ')) }');
+    assert.equal(membership.length, 0);
+    const denied = await submit(token, { ...grant, expectedRevision: 1, operationId: randomUUID(),
+      authorizations: [{ grantee: app, accessModes: ['acl:Write'] }] });
+    assert([403,409,503].includes(denied.status), 'Historical membership permitted widening');
+    assert.deepEqual(await managed(), rows);
+    const removed = await submit(token, revoke);
+    assert.equal(removed.status, 200, 'Scoped revoke refused: ' + JSON.stringify(removed.data).slice(0,400));
+    assert.equal(removed.data.revision, 2);
+    assert.equal((await managed()).length, 0);
+    const retry = await submit(token, revoke);
+    assert.equal(retry.status, 200);
+    assert.deepEqual(retry.data, removed.data);
+    assert([403,404].includes(await get(e.resourceUri, appToken)), 'App retained revoked Read with missing membership');
+  } finally {
+    await update(e.dataset, 'INSERT DATA { ' + membershipLink + ' }');
+  }
   assert([403,404].includes(await get(e.resourceUri, appToken)), 'App retained revoked Read over HTTP');
   assert.equal(await get(e.resourceUri, token), 200);
   const historical = await submit(token, grant);
@@ -144,7 +163,7 @@ async function proveNativeScopedEndpoint({ owner, token, appToken, app, query })
   assert.equal((await managed()).length, 0);
   console.log(JSON.stringify({ ok: true, proof: 'native-scoped-resource-endpoint',
     realOwner: true, registeredAppDeniedMutation: true, exactResourceAcl: true,
-    httpGrantRevoke: true, cachedReadRevocation: true, replay: true, historicalReceipt: true,
+    httpGrantRevoke: true, cachedReadRevocation: true, replay: true, historicalReceipt: true, membershipLossRevocation: true,
     productionReleaseClosed: true }));
 }
 module.exports = { proveNativeMembershipHttp, proveNativeScopedEndpoint };

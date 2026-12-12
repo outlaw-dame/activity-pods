@@ -44,7 +44,7 @@ const uri = value => ({ type: 'uri', value });
 const revision = value => ({ type: 'literal', datatype: 'http://www.w3.org/2001/XMLSchema#integer', value: String(value) });
 const read = { grantee: uri(app), revision: revision(1), mode: uri('http://www.w3.org/ns/auth/acl#Read') };
 test('authoritative previous modes are derived from one bounded store snapshot', async () => {
-  const store = { select: jest.fn(async () => [read]), update: jest.fn() };
+  const store = { select: jest.fn(async q => q.startsWith('SELECT ?grantor') ? [] : [read]), update: jest.fn() };
   const compiled = await prepareScopedTransaction(store, evidence, input);
   expect(compiled.revocationOnly).toBe(true);
   expect(compiled.update).toContain('acl#Read');
@@ -95,7 +95,7 @@ test('native RDF/JS bindings support the same exact authoritative read', async (
   const native = { grantee: { termType: 'NamedNode', value: app },
     revision: { termType: 'Literal', value: '1', datatype: { termType: 'NamedNode', value: 'http://www.w3.org/2001/XMLSchema#integer' } },
     mode: { termType: 'NamedNode', value: read.mode.value } };
-  await expect(prepareScopedTransaction({ select: async () => [native] }, evidence, input)).resolves.toMatchObject({ revocationOnly: true });
+  await expect(prepareScopedTransaction({ select: async q => q.startsWith('SELECT ?grantor') ? [] : [native] }, evidence, input)).resolves.toMatchObject({ revocationOnly: true });
 });
 
 const provenance = { revision: revision(1), registrySetUri: uri(evidence.registrySetUri),
@@ -117,4 +117,11 @@ test.each([[], [provenance,provenance], [{ ...provenance, revision: revision(0) 
 ].map(rows => [rows]))('reject absent, contradictory or cross-Pod historical provenance', async rows => {
   await expect(readScopedRevocationEvidence({ select: async () => rows },
     owner, root, evidence.resourceUri, evidence.shapeTreeUri, input.desired)).rejects.toThrow();
+});
+
+test('unexpected delegation state prevents owner mutation preparation', async () => {
+  const store = { select: jest.fn(async q => q.startsWith('SELECT ?grantor') ?
+    [{grantor:uri(app),parentGrant:uri(root+'/parent'),p:uri('urn:unexpected'),o:uri(app)}] : [read]), update:jest.fn() };
+  await expect(prepareScopedTransaction(store,evidence,input)).rejects.toThrow();
+  expect(store.update).not.toHaveBeenCalled();
 });

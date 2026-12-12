@@ -99,7 +99,7 @@ async function proof(keyPair, method, uri, nonce) {
     .sign(keyPair.privateKey);
 }
 
-async function providerDatasetQuery(dataset, query) {
+async function providerDatasetRequest(dataset, body, kind) {
   const triplestore = require('../utils/triplestore-config.mts').resolveTriplestoreSettings();
   const origin = (process.env.FUSEKI_URL ||
     triplestore.url || 'http://fuseki_test:3030/')
@@ -108,17 +108,23 @@ async function providerDatasetQuery(dataset, query) {
     (process.env.FUSEKI_USER || triplestore.user || 'admin') +
     ':' + (process.env.FUSEKI_PASSWORD || triplestore.password || 'admin')
   ).toString('base64');
-  const res = await fetch(origin + '/' + encodeURIComponent(dataset) + '/query', {
+  assert.equal(process.env.NODE_ENV, 'test');
+  assert.equal(process.env.APODS_ATPROTO_TEST_STORAGE_DISPOSABLE, 'confirmed');
+  if (kind === 'update') assert.match(dataset, /^p8ms[0-9]{16}$/u);
+  const res = await fetch(origin + '/' + encodeURIComponent(dataset) + '/' + kind, {
     method: 'POST',
     headers: { authorization: credentials,
-      'content-type': 'application/sparql-query',
+      'content-type': 'application/sparql-' + kind,
       accept: 'application/sparql-results+json' },
-    body: query,
+    body,
     signal: AbortSignal.timeout(20000)
   });
-  if (!res.ok) throw new Error('Native Pod RDF assertion query failed: HTTP ' + res.status);
+  if (!res.ok) throw new Error('Native Pod RDF assertion ' + kind + ' failed: HTTP ' + res.status);
+  if (kind === 'update') { await res.body?.cancel(); return; }
   return (await res.json()).results.bindings;
 }
+const providerDatasetQuery = (dataset, query) => providerDatasetRequest(dataset, query, 'query');
+const providerDatasetUpdate = (dataset, update) => providerDatasetRequest(dataset, update, 'update');
 
 // Run against real native HTTP routes with the very same issuer-signed app
 // credential and owner session. This disposable provider uses its existing
@@ -357,7 +363,7 @@ async function main() {
   await proveNativeMembershipHttp({ owner: person.webId, token: person.token,
     appToken: tokens.id_token, query: providerDatasetQuery });
   await proveNativeScopedEndpoint({ owner: person.webId, token: person.token,
-    appToken: tokens.id_token, app: canonicalClientId, query: providerDatasetQuery });
+    appToken: tokens.id_token, app: canonicalClientId, query: providerDatasetQuery, update: providerDatasetUpdate });
   // A valid registered application credential may read public registration
   // metadata but can never create, upgrade, or revoke an owner's consent.
   for (const route of ['register-app','upgrade-app','remove-app']) {

@@ -1,4 +1,5 @@
-import { compileScopedTransaction, scopedStateReadQuery, scopedRequestOutcomeQuery, scopedRevocationEvidenceQuery } from './sai-scoped-transaction.mts';
+import { compileScopedTransaction, scopedStateReadQuery, scopedRequestOutcomeQuery, scopedRevocationEvidenceQuery, scopedDelegationSlotReadQuery } from './sai-scoped-transaction.mts';
+import type { ScopedDelegationSlot } from './sai-scoped-transaction.mts';
 import { normalizeResourceAuthorizationBatch } from './sai-v23-policy.mts';
 import { nativeMembershipWhere } from './sai-native-membership.mts';
 
@@ -96,6 +97,56 @@ function readRevision(value: unknown) {
   }
   return Number(term.value);
 }
+
+/** Exact bounded authoritative slot read. The subsequent resource revision
+ * and exact-subject checks serialize it with concurrent delegated writes.
+ */
+export async function readScopedDelegationSlots(store: Pick<ScopedStore, 'select'>, evidence: Evidence,
+  desired: unknown): Promise<readonly ScopedDelegationSlot[]> {
+  const batch = normalizeResourceAuthorizationBatch(evidence.owner, evidence.resourceUri, desired).authorizations;
+  const rows = await store.select(scopedDelegationSlotReadQuery(evidence, desired));
+  if (!Array.isArray(rows) || rows.length > batch.length * 7) throw new Error('Ambiguous delegation state');
+  const allowed = new Set(batch.map(r => r.grantee));
+  const groups = new Map<string, { parent: string; values: Map<string, unknown[]> }>();
+  const prefix = 'urn:apods:sai:mutation:v1:';
+  for (const row of rows) {
+    if (!row || typeof row !== 'object') throw new Error('Malformed delegation state');
+    const grantor = readUri(row.grantor), parent = readUri(row.parentGrant), p = readUri(row.p);
+    if (!allowed.has(grantor) || !['parentGrant','grantor','delegationLimit','childGrantee','childMode'].some(k => p === prefix + k)) {
+      throw new Error('Unexpected delegation state');
+    }
+    const entry = groups.get(grantor) ?? { parent, values: new Map<string, unknown[]>() };
+    if (entry.parent !== parent) throw new Error('Contradictory delegation parent');
+    const values = entry.values.get(p) ?? [];
+    values.push(row.o);
+    entry.values.set(p, values);
+    groups.set(grantor, entry);
+  }
+  const result: ScopedDelegationSlot[] = [];
+  for (const [grantor, entry] of groups) {
+    const value = (key: string) => entry.values.get(prefix + key) ?? [];
+    const one = (key: string) => {
+      const values = value(key);
+      if (values.length !== 1) throw new Error('Ambiguous delegation predicate');
+      return values[0];
+    };
+    if (readUri(one('parentGrant')) !== entry.parent || readUri(one('grantor')) !== grantor ||
+        readRevision(one('delegationLimit')) !== 1) throw new Error('Invalid delegation policy');
+    const children = value('childGrantee'), modes = value('childMode');
+    if (!children.length && !modes.length) { result.push({grantor}); continue; }
+    if (children.length !== 1 || modes.length < 1 || modes.length > 3) throw new Error('Ambiguous child grant');
+    const grantee = readUri(children[0]);
+    const accessModes = modes.map(m => {
+      const mode = readUri(m);
+      if (![acl + 'Read', acl + 'Write', acl + 'Append'].includes(mode)) throw new Error('Invalid child mode');
+      return 'acl:' + mode.slice(acl.length);
+    }).sort();
+    if (new Set(accessModes).size !== accessModes.length) throw new Error('Duplicate child mode');
+    result.push({ grantor, child: { grantee, accessModes } });
+  }
+  return result;
+}
+
 /** Read the previous state for precisely the proposed grantees. The desired
  * input is normalized independently; callers never provide old modes. An
  * exact old projection comparison in the update catches later races and
@@ -132,6 +183,7 @@ export async function prepareScopedTransaction(store: ScopedStore, evidence: Evi
   if (seen.size !== desired.length) throw new Error('Missing managed SAI state');
   return compileScopedTransaction(evidence, {
     expectedRevision: input.expectedRevision, operationId: input.operationId, desired,
+    previousDelegations: await readScopedDelegationSlots(store, evidence, desired),
     previous: [...previous].map(([grantee, modes]) => ({ grantee, accessModes: [...modes].map(m => 'acl:' + m.slice(acl.length)) }))
   });
 }

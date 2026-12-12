@@ -9,7 +9,7 @@
 const assert = require('node:assert/strict');
 const { createStoreClient } = require('../utils/triplestore-mirror.mts');
 const { nativeMembershipWhere } = require('../services/utils/sai-native-membership.mts');
-const { compileScopedTransaction } = require('../services/utils/sai-scoped-transaction.mts');
+const { compileScopedTransaction, compileScopedDelegationPolicy, compileScopedDelegatedGrant } = require('../services/utils/sai-scoped-transaction.mts');
 const { executeScopedTransaction, readScopedOutcome, prepareScopedTransaction, runScopedRequest, readScopedRevocationEvidence } = require('../services/utils/sai-scoped-execution.mts');
 
 const store = createStoreClient({
@@ -38,6 +38,8 @@ const iri = value => '<' + value + '>';
 const resource = iri(evidence.resourceUri);
 const siblingUri = storageRoot + '/sibling';
 const sibling = iri(siblingUri);
+const delegatedResourceUri = storageRoot + '/delegated-resource';
+const delegatedResource = iri(delegatedResourceUri);
 const registration = iri(evidence.dataRegistrationUri);
 const registry = iri(evidence.registryUri);
 const registrySet = iri(evidence.registrySetUri);
@@ -48,9 +50,10 @@ const membershipTriples = `
   ${registrySet} a interop:RegistrySet ; interop:hasDataRegistry ${registry} .
   ${registry} a interop:DataRegistry ; interop:hasDataRegistration ${registration} .
   ${registration} a interop:DataRegistration ; interop:registeredBy ${iri(owner)} ;
-    interop:registeredShapeTree ${tree} ; ldp:contains ${resource}, ${sibling} .
+    interop:registeredShapeTree ${tree} ; ldp:contains ${resource}, ${sibling}, ${delegatedResource} .
   ${resource} a proof:Article .
   ${sibling} a proof:Article .
+  ${delegatedResource} a proof:Article .
 `;
 const update = query => store.update(dataset, prefix + query);
 const query = async q => JSON.parse(await store.query(dataset, prefix + q, 'application/sparql-results+json'));
@@ -279,6 +282,57 @@ async function scopedVerify() {
     assert.equal(await hasRight(peer, evidence.resourceUri, 'write'), false);
   });
 }
+const grantor = 'https://social-proof.example/bob', child = 'https://social-proof.example/carol';
+const delegatedEvidence = { ...evidence, resourceUri: delegatedResourceUri };
+const parentModes = ['acl:Read','acl:Write'];
+const parentRequest = { expectedRevision:0, operationId:operation(21), desired:[row(grantor,parentModes)] };
+const parentPlan = compileScopedTransaction(delegatedEvidence, { ...parentRequest, previous:[row(grantor)] });
+const policyPlan = compileScopedDelegationPolicy(delegatedEvidence, { expectedRevision:1, operationId:operation(22),
+  grantor,parentModes,authenticatedOwner:owner });
+const delegatedRequest = { parentGrant:parentPlan.rows[0].grant.slice(1,-1),dataOwner:owner,grantedBy:grantor,grantee:child,
+  granteeType:'interop:SocialAgent',dataRegistration:evidence.dataRegistrationUri,shapeTree:evidence.shapeTreeUri,
+  scope:'interop:SelectedFromRegistry',instances:[delegatedResourceUri],accessModes:['acl:Read'] };
+const delegatedInput = { expectedRevision:2, operationId:operation(23),grantor,parentModes,request:delegatedRequest,
+  context:{authenticatedWebId:grantor,verifiedGranteeType:'interop:SocialAgent',verifiedGranteeWebId:child,parentCurrent:true} };
+const delegatedPlan = compileScopedDelegatedGrant(delegatedEvidence,delegatedInput);
+async function delegationPrepare() {
+  assert.equal(await runScopedRequest(executionStore,delegatedEvidence,parentRequest),'committed-current');
+  // No owner opt-in: even an otherwise valid child plan at the current revision refuses.
+  const premature=compileScopedDelegatedGrant(delegatedEvidence,{...delegatedInput,expectedRevision:1});
+  assert.equal(await executeScopedTransaction(executionStore,premature),'unconfirmed');
+  assert.equal(await executeScopedTransaction(executionStore,policyPlan),'committed-current');
+  const competing=compileScopedDelegatedGrant(delegatedEvidence,{...delegatedInput,operationId:operation(24)});
+  await Promise.all([executeScopedTransaction(executionStore,delegatedPlan),executeScopedTransaction(executionStore,competing)]);
+  assert.equal(Number(await applied(delegatedPlan))+Number(await applied(competing)),1);
+  assert.equal(await ask(delegatedPlan.childGrant+' interop:delegationOfGrant '+parentPlan.rows[0].grant),true);
+}
+async function delegationVerify() {
+  const competing=compileScopedDelegatedGrant(delegatedEvidence,{...delegatedInput,operationId:operation(24)});
+  assert.equal(Number(await applied(delegatedPlan))+Number(await applied(competing)),1);
+  await withWebAcl(async hasRight=>{
+    assert.equal(await hasRight(child,delegatedResourceUri,'read'),true);
+    assert.equal(await hasRight(child,delegatedResourceUri,'write'),false);
+    assert.equal(await hasRight(child,siblingUri,'read'),false);
+  });
+  // A direct owner mutation reads the existing slot and atomically removes its
+  // exact child projection, even if the registry link has since disappeared.
+  const membershipLink=registration+' ldp:contains '+delegatedResource+' .';
+  await update('DELETE DATA { '+membershipLink+' }');
+  const revoke={expectedRevision:3,operationId:operation(25),desired:[row(grantor)]};
+  const plan=await prepareScopedTransaction(executionStore,delegatedEvidence,revoke);
+  assert(plan.update.includes(delegatedPlan.childPermission));
+  assert.equal(await runScopedRequest(executionStore,delegatedEvidence,revoke),'committed-current');
+  assert.equal(await ask(delegatedPlan.childGrant+' ?p ?o'),false);
+  assert.equal(await ask('GRAPH '+graph+' { '+delegatedPlan.childPermission+' ?p ?o }'),false);
+  await update('INSERT DATA { '+membershipLink+' }');
+  await update(delegatedPlan.update);
+  await update(competing.update);
+  assert.equal(await ask(delegatedPlan.childGrant+' ?p ?o'),false);
+  await withWebAcl(async hasRight=>{
+    assert.equal(await hasRight(grantor,delegatedResourceUri,'read'),false);
+    assert.equal(await hasRight(child,delegatedResourceUri,'read'),false);
+  });
+}
 // Two live independent cached brokers read the same authoritative store.
 // Deliberately seed stale decisions AFTER the store update, as an old
 // in-flight fill could. Neither broker may consume a stale allow or deny.
@@ -360,6 +414,7 @@ async function prepare() {
   await Promise.all([update(grant('a', 'Read')), update(grant('b', 'Write'))]);
   await assertCommitted();
   await scopedPrepare();
+  await delegationPrepare();
 }
 async function verify() {
   // Fresh process and replacement store container must see the same commit.
@@ -387,6 +442,7 @@ async function verify() {
   await update(grant('a', 'Read'));
   await assertRevoked();
   await scopedVerify();
+  await delegationVerify();
   await scopedCacheVerify();
   await store.delete(dataset);
 }
@@ -395,7 +451,7 @@ async function verify() {
   const phase = process.argv[2];
   assert(['prepare', 'verify'].includes(phase));
   await (phase === 'prepare' ? prepare() : verify());
-  console.log(JSON.stringify({ ok: true, phase, proof: 'sai-resource-atomicity', synthetic: true, nativeMembershipGuard: true, scopedCompiler: true, realWebAclEvaluator: phase === 'verify', scopedExecutionRecovery: true, restartSafeRequestReceipt: true, durableRevocationProvenance: true, independentBrokerCacheBypass: phase === 'verify' }));
+  console.log(JSON.stringify({ ok: true, phase, proof: 'sai-resource-atomicity', synthetic: true, nativeMembershipGuard: true, scopedCompiler: true, realWebAclEvaluator: phase === 'verify', scopedExecutionRecovery: true, restartSafeRequestReceipt: true, durableRevocationProvenance: true, boundedDelegationPersistence: true, independentBrokerCacheBypass: phase === 'verify' }));
 })().catch(error => {
   console.error(error);
   process.exitCode = 1;

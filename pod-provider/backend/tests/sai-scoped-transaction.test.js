@@ -31,3 +31,17 @@ test.each([
 ])('rejects invalid scope or revision before compiling: %j', patch => {
   expect(() => compileScopedTransaction(evidence, { ...request, ...patch })).toThrow();
 });
+
+test('only a real removal-only batch may bypass current membership predicates', () => {
+  const removal = compileScopedTransaction(evidence, { ...request, expectedRevision: 1,
+    previous: request.desired, desired: request.previous });
+  expect(removal.revocationOnly).toBe(true);
+  expect(removal.update).not.toContain('hasRegistrySet');
+  expect(removal.update).toContain('accessTo');
+  expect(removal.update).toContain('FILTER NOT EXISTS');
+  const mixed = compileScopedTransaction(evidence, { ...request, expectedRevision: 1,
+    previous: request.desired, desired: [row(app), row(other, ['acl:Read'])] });
+  expect(mixed.revocationOnly).toBe(false);
+  expect(mixed.update).toContain('hasRegistrySet');
+  expect(() => compileScopedTransaction(evidence, { ...request, desired: request.previous })).toThrow();
+});

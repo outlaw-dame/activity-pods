@@ -10,6 +10,7 @@ const assert = require('node:assert/strict');
 const { createStoreClient } = require('../utils/triplestore-mirror.mts');
 const { nativeMembershipWhere } = require('../services/utils/sai-native-membership.mts');
 const { compileScopedTransaction } = require('../services/utils/sai-scoped-transaction.mts');
+const { executeScopedTransaction, readScopedOutcome } = require('../services/utils/sai-scoped-execution.mts');
 
 const store = createStoreClient({
   url: process.env.STORE_URL || 'http://127.0.0.1:3040/',
@@ -113,6 +114,7 @@ const compile = (expectedRevision, n, previous, desired) =>
   compileScopedTransaction(evidence, { expectedRevision, operationId: operation(n), previous, desired });
 const applied = async plan => (await query(plan.receiptQuery)).boolean;
 const current = async plan => (await query(plan.currentQuery)).boolean;
+const executionStore = { update, select: async q => (await query(q)).results.bindings };
 async function scopedPrepare() {
   const a = compile(0, 1, empty, modesA), b = compile(0, 2, empty, modesB);
   // A deterministic subject collision must refuse the ENTIRE batch.
@@ -128,11 +130,12 @@ async function scopedPrepare() {
   await update(a.update);
   assert.equal(await applied(a), false);
   await update('INSERT DATA { ' + link + ' }');
-  await Promise.all([update(a.update), update(b.update)]);
+  await Promise.all([executeScopedTransaction(executionStore, a), executeScopedTransaction(executionStore, b)]);
   const outcomes = await Promise.all([applied(a), applied(b)]);
   assert.equal(outcomes.filter(Boolean).length, 1);
   const winning = outcomes[0] ? a : b;
   assert.equal(await current(winning), true);
+  assert.equal(await readScopedOutcome(executionStore, winning), 'committed-current');
   for (const item of winning.rows) {
     assert.equal(await ask(item.authorization + ' interop:hasDataInstance ' + resource), true);
     assert.equal(await ask(item.grant + ' interop:hasDataInstance ' + resource), true);
@@ -205,10 +208,20 @@ async function scopedVerify() {
   // Independent ACL granting the same grantee access remains intact.
   await update('INSERT DATA { GRAPH ' + graph + ' { proof:scopedIndependent a acl:Authorization ; acl:agent <' +
     client + '> ; acl:accessTo ' + resource + ' ; acl:mode acl:Read . } }');
-  await update(revoke.update);
+  // Remove live membership before revoking: mixed/new permissions remain
+  // blocked, but exact cleanup must work without the vanished registry link.
+  const link = registration + ' ldp:contains ' + resource + ' .';
+  await update('DELETE DATA { ' + link + ' }');
+  const widening = compile(1, 4, before, modesA.map(r => row(r.grantee, ['acl:Read', 'acl:Write'])));
+  assert.equal(await executeScopedTransaction(executionStore, widening), 'unconfirmed');
+  // Simulate lost response after real commit, not a mock successful update.
+  const lostResponse = { ...executionStore, async update(q) { await update(q); throw Error('simulated lost response'); } };
+  assert.equal(await executeScopedTransaction(lostResponse, revoke), 'committed-current');
   assert.equal(await applied(revoke), true);
   assert.equal(await current(revoke), true);
   assert.equal(await current(winning), false);
+  assert.equal(await readScopedOutcome(executionStore, winning), 'committed-not-current');
+  assert.equal(await executeScopedTransaction(executionStore, revoke), 'committed-current');
   for (const item of revoke.rows) {
     assert.equal(await ask(item.authorization + ' ?p ?o'), false);
     assert.equal(await ask(item.grant + ' ?p ?o'), false);
@@ -217,6 +230,7 @@ async function scopedVerify() {
   await update(winning.update);
   assert.equal(await current(revoke), true);
   assert.equal(await ask('GRAPH ' + graph + ' { proof:scopedIndependent acl:agent <' + client + '> ; acl:mode acl:Read }'), true);
+  await update('INSERT DATA { ' + link + ' }');
   await withWebAcl(async hasRight => {
     assert.equal(await hasRight(client, evidence.resourceUri, 'read'), true);
     assert.equal(await hasRight(client, evidence.resourceUri, 'write'), false);
@@ -311,7 +325,7 @@ async function verify() {
   const phase = process.argv[2];
   assert(['prepare', 'verify'].includes(phase));
   await (phase === 'prepare' ? prepare() : verify());
-  console.log(JSON.stringify({ ok: true, phase, proof: 'sai-resource-atomicity', synthetic: true, nativeMembershipGuard: true, scopedCompiler: true, realWebAclEvaluator: phase === 'verify' }));
+  console.log(JSON.stringify({ ok: true, phase, proof: 'sai-resource-atomicity', synthetic: true, nativeMembershipGuard: true, scopedCompiler: true, realWebAclEvaluator: phase === 'verify', scopedExecutionRecovery: true }));
 })().catch(error => {
   console.error(error);
   process.exitCode = 1;

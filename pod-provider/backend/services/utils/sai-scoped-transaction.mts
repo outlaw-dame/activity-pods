@@ -65,7 +65,13 @@ export function compileScopedTransaction(evidence: Evidence, input: {
   const oldState: Triple[] = input.expectedRevision === 0 ? [] : [[state, revision, String(input.expectedRevision)]];
   const newState: Triple[] = [[state, revision, String(next)]];
   const oldRdf: Triple[] = [], newRdf: Triple[] = [], oldAcl: Triple[] = [], newAcl: Triple[] = [];
-  const where: string[] = [membership];
+  // A removal-only transaction may clean up an existing grant after
+  // membership is withdrawn. Its old RDF/ACL must still match exactly.
+  // Any nonempty desired permission requires current membership.
+  const revocationOnly = desired.every(r => r.accessModes.length === 0);
+  if (revocationOnly && !previous.some(r => r.accessModes.length)) deny();
+  const where: string[] = revocationOnly ? [] : [membership];
+  const readback: string[] = [];
   // No unknown triples are deleted: verify the complete expected subject
   // shape, including absence, under the same store transaction.
   function exactSubject(subject: string, triples: Triple[], g?: string): string {
@@ -107,18 +113,31 @@ export function compileScopedTransaction(evidence: Evidence, input: {
     const c = aclProjection(before);
     where.push(exactSubject(authorization, a), exactSubject(grant, b), exactSubject(permission, c, aclGraph));
     oldRdf.push(...a, ...b); oldAcl.push(...c);
-    newRdf.push(...projection(authorization, 'DataAuthorization', 'scopeOfAuthorization', row.accessModes),
-      ...projection(grant, 'DataGrant', 'scopeOfGrant', row.accessModes));
-    newAcl.push(...aclProjection(row.accessModes));
+    const nextA = projection(authorization, 'DataAuthorization', 'scopeOfAuthorization', row.accessModes);
+    const nextB = projection(grant, 'DataGrant', 'scopeOfGrant', row.accessModes);
+    const nextC = aclProjection(row.accessModes);
+    newRdf.push(...nextA, ...nextB);
+    newAcl.push(...nextC);
+    readback.push(exactSubject(authorization, nextA), exactSubject(grant, nextB),
+      exactSubject(permission, nextC, aclGraph));
     return Object.freeze({ grantee: row.grantee, authorization, grant, permission });
   });
   const deletion = [statements(oldRdf), graph(aclGraph, statements(oldAcl)), graph(ledger, statements(oldState))].join('\n');
   const insertion = [statements(newRdf), graph(aclGraph, statements(newAcl)),
     graph(ledger, statements([...newState, ...receiptTriples]))].join('\n');
+  const receiptPattern = exactSubject(receipt, receiptTriples, ledger);
+  const currentPattern = exactSubject(state, newState, ledger);
+  // A single snapshot distinguishes historical receipt from current exact
+  // projection; separate ASK requests could race another mutation.
+  const outcomeQuery = 'SELECT ?recorded ?current ?projection WHERE { ' +
+    'BIND(EXISTS { ' + receiptPattern + ' } AS ?recorded) ' +
+    'BIND(EXISTS { ' + currentPattern + ' } AS ?current) ' +
+    'BIND(EXISTS { ' + readback.join('\n') + ' } AS ?projection) }';
   return Object.freeze({
     update: 'DELETE { ' + deletion + ' } INSERT { ' + insertion + ' } WHERE { ' + where.join('\n') + ' }',
-    receiptQuery: 'ASK WHERE { ' + exactSubject(receipt, receiptTriples, ledger) + ' }',
-    currentQuery: 'ASK WHERE { ' + exactSubject(state, newState, ledger) + ' }',
+    receiptQuery: 'ASK WHERE { ' + receiptPattern + ' }',
+    currentQuery: 'ASK WHERE { ' + currentPattern + ' }',
+    outcomeQuery, revocationOnly,
     expectedRevision: input.expectedRevision, revision: next, digest, rows: Object.freeze(rows)
   });
 }

@@ -18,7 +18,13 @@
  *    directly after ours, replace a key of the user's after a fresh
  *    re-authentication, rotate one of our own keys, move the PDS at the user's
  *    request, or change the handle. Anything else (a tombstone, a removed key,
- *    a changed service, a stale prev) is refused.
+ *    a changed service, a stale prev) is refused;
+ *  - a PLC tombstone is never a transition of that allowlist and is never
+ *    produced from a user's request (plcTransitionForRequest). The only
+ *    tombstone signed is exactly { type: 'plc_tombstone', prev: <latest CID> }
+ *    for the operator's staging DID retirement (assertAuthorizedPlcTombstone),
+ *    which the signer admits only on the verified hosted-staging provider and
+ *    only from a direct operator call.
  *
  * Ported from the signing policy of PR #107, adapted to the commits master
  * signs (real DAG-CBOR v3 commits from the signed repository store).
@@ -721,6 +727,86 @@ export function assertAuthorizedPlcUpdate({
   const expected = buildPlcUpdateOperation({ current, transition, provider, now, production });
   if (!encodeCanonicalCbor(expected as unknown as CborValue).equals(bytes)) {
     notAuthorized('PLC operation does not exactly match the authorized transition');
+  }
+  return expected;
+}
+
+// ============================================================================
+// PLC tombstones (operator-only staging DID retirement)
+// ============================================================================
+
+/**
+ * An unsigned did:plc tombstone, as the PLC specification defines it (https://web.plc.directory/spec/v0.1/did-plc):
+ * the DID's last operation. Signed like any operation: the signature is over the DAG-CBOR of these two fields, and
+ * the signed form adds sig.
+ */
+export interface PlcUnsignedTombstone {
+  type: 'plc_tombstone';
+  prev: string;
+}
+const PLC_TOMBSTONE_KEYS = ['type', 'prev'];
+
+/**
+ * The tombstone the provider's rotation key may sign from the DID's current state: exactly
+ * { type: 'plc_tombstone', prev: <CID of the latest valid operation> }. Refused when the provider rotation key is no
+ * longer a rotation key of that operation (for instance after a key of the user's moved the DID): the directory
+ * would refuse its signature. Refused too when the DID's current PDS is not this provider's (pdsEndpoint): a user
+ * can move their DID to another host and keep the provider key (move-pds without a new rotation key), and a
+ * tombstone would then destroy an identity that lives elsewhere. This is not a PLC_UPDATE_TRANSITIONS member and
+ * plcTransitionForRequest never makes it; the signer admits it only for the operator's retirement of staging DIDs.
+ */
+export function buildPlcTombstoneOperation({
+  current,
+  provider,
+  pdsEndpoint
+}: {
+  current: PlcCurrentState;
+  provider: Pick<PlcProviderKeys, 'rotationKey'>;
+  pdsEndpoint: string;
+}): PlcUnsignedTombstone {
+  assertPlcSignedOperationShape(current.operation);
+  if (typeof current.cid !== 'string' || !/^bafyrei[a-z2-7]{52}$/.test(current.cid)) {
+    notAuthorized('Current PLC operation CID is not a dag-cbor sha-256 CIDv1');
+  }
+  if (!current.operation.rotationKeys.includes(provider.rotationKey)) {
+    notAuthorized('The provider rotation key no longer has authority over this DID', 409);
+  }
+  const hosted = normalizeOriginUrl(pdsEndpoint);
+  const pds = current.operation.services.atproto_pds;
+  if (!hosted || pds?.type !== 'AtprotoPersonalDataServer' || normalizeOriginUrl(pds.endpoint) !== hosted) {
+    notAuthorized('The DID is no longer hosted on this provider', 409);
+  }
+  return { type: 'plc_tombstone', prev: current.cid };
+}
+
+/**
+ * Throws unless the bytes are exactly the canonical DAG-CBOR of the tombstone the provider may sign from the DID's
+ * current state (buildPlcTombstoneOperation). Returns that tombstone.
+ */
+export function assertAuthorizedPlcTombstone({
+  bytes,
+  current,
+  provider,
+  pdsEndpoint
+}: {
+  bytes: Buffer;
+  current: PlcCurrentState;
+  provider: Pick<PlcProviderKeys, 'rotationKey'>;
+  pdsEndpoint: string;
+}): PlcUnsignedTombstone {
+  let decoded: CborValue;
+  try {
+    decoded = decodeStrictDagCbor(bytes);
+  } catch {
+    notAuthorized('PLC tombstone is not a canonical DAG-CBOR operation');
+  }
+  if (!isPlainMap(decoded) || !hasExactKeys(decoded, PLC_TOMBSTONE_KEYS) || decoded.type !== 'plc_tombstone') {
+    notAuthorized('PLC operation is not an unsigned plc_tombstone');
+  }
+  if (decoded.prev !== current.cid) notAuthorized('PLC tombstone prev is not the latest operation of the DID', 409);
+  const expected = buildPlcTombstoneOperation({ current, provider, pdsEndpoint });
+  if (!encodeCanonicalCbor(expected as unknown as CborValue).equals(bytes)) {
+    notAuthorized('PLC tombstone does not exactly match the authorized tombstone');
   }
   return expected;
 }

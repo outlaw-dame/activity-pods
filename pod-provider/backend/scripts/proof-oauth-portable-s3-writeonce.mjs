@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {inspectPortableS3ObjectLock} from '../candidates/oauth-portable-s3-custody-readonly.mjs';
 import {probeDisposableS3ConditionalCreate} from
  '../candidates/oauth-portable-s3-writeonce-probe.mjs';
 
@@ -16,9 +17,11 @@ const conflict=()=>Object.assign(new Error('already exists'),{
   name:'PreconditionFailed',$metadata:{httpStatusCode:412}
 });
 function mock({behavior='one',delMarker=false,wrongRetain=false,
-  versioning=true,bucket=BUCKET}={}){
+  versioning=true,bucket=BUCKET,initialHistory=null,writerAttempts=1,readerAttempts=1,
+  defaultDays=440,retainedMs=NOW+500*DAY}={}){
   const writes=[],reads=[];let stored=null;
-  const writer={send:async command=>{
+  const writer={config:{maxAttempts:async()=>writerAttempts},send:async (command,{abortSignal})=>{
+    assert.equal(abortSignal.aborted,false);
     assert.equal(command.name,'PutObjectCommand');
     const a=command.input;
     writes.push(a);
@@ -39,7 +42,7 @@ function mock({behavior='one',delMarker=false,wrongRetain=false,
     stored={key:a.Key,bytes:Buffer.from(a.Body),version:'immutable-version-1'};
     return {VersionId:stored.version,$metadata:{httpStatusCode:200}};
   }};
-  const reader={send:async command=>{
+  const reader={config:{maxAttempts:async()=>readerAttempts},send:async command=>{
     reads.push(command.name);
     const args=command.input;
     assert.equal(args.Bucket,bucket);
@@ -48,18 +51,19 @@ function mock({behavior='one',delMarker=false,wrongRetain=false,
         return {Status:versioning?'Enabled':'Suspended'};
       case 'GetObjectLockConfigurationCommand':
         return {ObjectLockConfiguration:{ObjectLockEnabled:'Enabled',
-          Rule:{DefaultRetention:{Mode:'COMPLIANCE',Days:440}}}};
+          Rule:{DefaultRetention:{Mode:'COMPLIANCE',Days:defaultDays}}}};
       case 'ListObjectVersionsCommand':
+        if(stored===null&&initialHistory!==null)return initialHistory;
         return {IsTruncated:false,Versions:stored?[{
           Key:stored.key,VersionId:stored.version,IsLatest:true,
-          Size:stored.bytes.length}]:[],DeleteMarkers:delMarker?[{
+          Size:stored.bytes.length}]:[],DeleteMarkers:delMarker&&stored?[{
           Key:stored.key,VersionId:'hidden'}]:[]};
       case 'HeadObjectCommand':
         return {VersionId:stored?.version,
           ContentLength:stored?.bytes?.length,DeleteMarker:false};
       case 'GetObjectRetentionCommand':
         return {Retention:{Mode:wrongRetain?'GOVERNANCE':'COMPLIANCE',
-          RetainUntilDate:new Date(NOW+500*DAY)}};
+          RetainUntilDate:new Date(retainedMs)}};
       case 'GetObjectCommand':
         return {VersionId:stored?.version,Body:stored?.bytes};
       default:throw Error('Unexpected read operation');
@@ -92,6 +96,10 @@ test('genuine single-winner conditional race and exact COMPLIANCE readback',asyn
     assert.equal(result.observedConditionalConflict,true);
     assert.equal(result.observedOneVersionReadback,true);
     assert.equal(result.confirmedObjectRetention,true);
+    assert.equal(result.freshRetentionMinimumDays,400);
+    assert.equal(result.retainUntilMs,NOW+500*DAY);
+    assert.equal(result.writeStartedAtMs,NOW);
+    assert.equal(result.readbackAtMs,NOW);
     assert.equal(result.independentlyAdministered,false);
     assert.equal(result.hostileDeleteRetentionVerified,false);
     assert.equal(result.monotonicLatestHeadVerified,false);
@@ -219,3 +227,120 @@ test('a delete marker or non-COMPLIANCE exact version refuses acceptance',async(
     }
   }finally{restore()}
 });
+
+test('SDK retry settings are enforced before any irreversible write',async()=>{
+  const restore=withGate(true);
+  try{
+    for(const variant of [{writerAttempts:2},{readerAttempts:3}]){
+      const {options,writes,reads}=mock(variant);
+      await refused(()=>probeDisposableS3ConditionalCreate(options),'PORTABLE_WORM_WRITE_RETRY_UNSAFE');
+      assert.equal(writes.length,0);assert.equal(reads.length,0);
+    }
+    const missing=mock();delete missing.options.writer.config;
+    await refused(()=>probeDisposableS3ConditionalCreate(missing.options),'PORTABLE_WORM_WRITE_RETRY_UNSAFE');
+    assert.equal(missing.writes.length,0);
+    const changed=mock();let checks=0;
+    changed.options.writer.config.maxAttempts=async()=>++checks===1?1:2;
+    await refused(()=>probeDisposableS3ConditionalCreate(changed.options),'PORTABLE_WORM_WRITE_RETRY_UNSAFE');
+    assert.equal(changed.writes.length,0);
+  }finally{restore();}
+});
+test('nonempty or ambiguous initial key history refuses without choosing a new key',async()=>{
+  const restore=withGate(true);
+  try{
+    for(const initialHistory of [{IsTruncated:true,Versions:[]},{IsTruncated:false,Versions:[{}]},
+      {IsTruncated:false,Versions:[],DeleteMarkers:[{}]},{IsTruncated:false,Versions:[],CommonPrefixes:[{}]},{}]){
+      const {options,writes}=mock({initialHistory});
+      await refused(()=>probeDisposableS3ConditionalCreate(options),'PORTABLE_WORM_WRITE_INITIAL_HISTORY_UNSAFE');
+      assert.equal(writes.length,0);
+    }
+  }finally{restore();}
+});
+test('withdrawn operator gate between preflight and PUT refuses',async()=>{
+  const restore=withGate(true);
+  try{
+    const {options,writes}=mock();
+    const send=options.reader.send;
+    options.reader.send=async (command,opts)=>{
+      const result=await send(command,opts);
+      if(command.name==='ListObjectVersionsCommand')delete process.env.PAPER_PORTABLE_WORM_WRITE_DISPOSABLE;
+      return result;
+    };
+    await refused(()=>probeDisposableS3ConditionalCreate(options),'PORTABLE_WORM_WRITE_CONFIGURATION_UNSAFE');
+    assert.equal(writes.length,0);
+  }finally{restore();}
+});
+
+test('a transport that ignores cancellation cannot return a winning late ACK', {timeout:12000}, async()=>{
+  const restore=withGate(true);
+  const {options,writes}=mock();
+  const original=options.writer.send;
+  let lateSignal;
+  const keepAlive=setTimeout(()=>{},10000);
+  try{
+    options.writer.send=async (command,opts)=>{
+      if(writes.length===0){
+        lateSignal=opts.abortSignal;
+        const value=await original(command,opts);
+        // The server-side simulated write succeeds but its transport never
+        // settles before cancellation. No third PUT or readback acceptance.
+        await new Promise(resolve=>{
+          if(lateSignal.aborted)resolve();
+          else lateSignal.addEventListener('abort',()=>setTimeout(resolve,10),{once:true});
+        });
+        return value;
+      }
+      return original(command,opts);
+    };
+    await refused(()=>probeDisposableS3ConditionalCreate(options),'PORTABLE_WORM_WRITE_AMBIGUOUS');
+    assert.equal(lateSignal.aborted,true);assert.equal(writes.length,2);
+  }finally{clearTimeout(keepAlive);restore();}
+});
+
+test('actual 30-day Storj policy refuses before either mutation',async()=>{
+  const restore=withGate(true);
+  try{
+    const {options,writes}=mock({defaultDays:30});
+    await refused(()=>probeDisposableS3ConditionalCreate(options),'PORTABLE_WORM_BUCKET_NOT_COMPLIANT');
+    assert.equal(writes.length,0);
+  }finally{restore();}
+});
+test('fresh receipt requires full retention from mutation admission, not historical 30 days',async()=>{
+  const restore=withGate(true);
+  try{
+    for(const retainedMs of [NOW+30*DAY,NOW+399*DAY,NOW+400*DAY-1]){
+      const {options,writes}=mock({defaultDays:400,retainedMs});
+      await refused(()=>probeDisposableS3ConditionalCreate(options),'PORTABLE_WORM_WRITE_FRESH_RETENTION_UNSAFE');
+      assert.equal(writes.length,2);
+    }
+    const exact=mock({defaultDays:400,retainedMs:NOW+400*DAY});
+    exact.options.clock=()=>NOW+999;
+    const result=await probeDisposableS3ConditionalCreate(exact.options);
+    assert.equal(result.retainUntilMs,NOW+400*DAY);
+    assert.equal(result.writeStartedAtMs,NOW+999);
+    assert.equal(exact.writes.length,2);
+  }finally{restore();}
+});
+
+ test('explicit 30-day disposable profile proves full fresh duration without lowering the archive verifier',async()=>{
+  const restore=withGate(true);
+  try{
+    const fixture=mock({bucket:'paper-worm-disposable',defaultDays:30,retainedMs:NOW+30*DAY});
+    const options={...fixture.options,retentionProfile:'disposable-30d',explicitBucketApproval:'retain-disposable-30d:paper-worm-disposable'};
+    await refused(()=>probeDisposableS3ConditionalCreate({...options,explicitBucketApproval:fixture.options.explicitBucketApproval}),'PORTABLE_WORM_WRITE_CONFIGURATION_UNSAFE');
+    await refused(()=>probeDisposableS3ConditionalCreate({...options,retentionProfile:'arbitrary'}),'PORTABLE_WORM_WRITE_CONFIGURATION_UNSAFE');
+    assert.equal(fixture.writes.length,0);
+    await refused(()=>inspectPortableS3ObjectLock({...fixture.options,minRetentionDays:30,minRemainingDays:2}),'PORTABLE_WORM_CONFIGURATION_UNSAFE');
+    const result=await probeDisposableS3ConditionalCreate(options);
+    assert.equal(fixture.writes.length,2);
+    assert.equal(result.schema,'paper.portable-s3.disposable-conditional-create-observation.v1');
+    assert.equal(result.freshRetentionMinimumDays,30);assert.equal(result.retainUntilMs,NOW+30*DAY);
+    assert.equal(result.productionArchiveRetentionVerified,false);assert.equal(result.releaseAccepted,false);
+    const short=mock({defaultDays:30,retainedMs:NOW+29*DAY});
+    await refused(()=>probeDisposableS3ConditionalCreate({...short.options,retentionProfile:'disposable-30d',explicitBucketApproval:'retain-disposable-30d:'+BUCKET}),'PORTABLE_WORM_WRITE_FRESH_RETENTION_UNSAFE');
+    assert.equal(short.writes.length,2);
+    const unsafe=mock({bucket:'production-oauth-archive',defaultDays:30,retainedMs:NOW+30*DAY});
+    await refused(()=>probeDisposableS3ConditionalCreate({...unsafe.options,retentionProfile:'disposable-30d',explicitBucketApproval:'retain-disposable-30d:production-oauth-archive'}),'PORTABLE_WORM_WRITE_CONFIGURATION_UNSAFE');
+    assert.equal(unsafe.writes.length,0);
+  }finally{restore();}
+ });

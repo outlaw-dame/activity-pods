@@ -18,6 +18,7 @@ const { AccessAuthorizationsService: access } = require('../services/sai/access-
 const { AppRegistrationsService: registration } = require('../services/sai/app-registrations.mts');
 const { DataRegistrationsService: dataRegistration } = require('../services/sai/data-registrations.mts');
 const { CollectiveConsentFenceService: fence } = require('../services/collective-consent-fence.service.mts');
+const { makeScopedCollectiveConsentFence } = require('../candidates/scoped-collective-consent-fence.cjs');
 const { CollectiveReservationsService: reservation } = require('../services/collective-reservations.service.mts');
 const { reserveFingerprint } = require('../services/utils/collective-grant-claims.mts');
 
@@ -118,8 +119,7 @@ async function call(name, params) {
   }
   if (name === 'collective-consent-fence.begin' || name === 'collective-consent-fence.finish') {
     const method = name.slice('collective-consent-fence.'.length);
-    return fence.actions[method].handler.call({ settings: { enabled: true } },
-      { params, call });
+    return scopedFence[method](params);
   }
   if (name === 'auth.account.findByWebId') {
     const rows = await sparql('settings', 'query', 'SELECT ?webId WHERE { ' +
@@ -149,6 +149,18 @@ async function call(name, params) {
     'ldp.remote.store', 'applications.attach', 'access-grants.post'].includes(name)) return true;
   throw new Error('Unexpected SAI action ' + name);
 }
+const scopeFor = (person, current = async () => true, onIo = () => {}) =>
+  makeScopedCollectiveConsentFence({ principal: person, app, assertCurrent: current,
+    async executeSettings(request) {
+      assert.equal(request.principal, person); assert.equal(request.app, app);
+      assert.equal(request.subject, fence.consentSubject(person, app));
+      onIo();
+      return sparql('settings', request.kind, request.query);
+    } });
+const scopedFence = scopeFor(principal);
+const interruptedPrincipal = 'https://provider-proof.example/profile/interrupted#me';
+const stalePrincipal = 'https://provider-proof.example/profile/stale-outer#me';
+const concurrentPrincipal = 'https://provider-proof.example/profile/concurrent-outer#me';
 const ctx = params => ({ params, meta: {}, call });
 // ControlledContainer mixin normally provides Moleculer action wrappers that
 // convert params into ctx.params. This isolated adapter must preserve that
@@ -213,6 +225,81 @@ async function ledger() {
   const rows = await sparql('settings', 'query', fence._test.stateQuery(principal, app));
   assert.equal(rows.length, 1);
   return { revision: Number(rows[0].revision.value), status: rows[0].status.value };
+}
+async function verifyInterruptedFence() {
+  const rows = await sparql('settings', 'query', fence._test.stateQuery(interruptedPrincipal, app));
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].status.value, 'blocked');
+  assert.equal(Number(rows[0].revision.value), 1);
+}
+async function proveScopedDenials() {
+  let current = true, io = 0;
+  const scope = scopeFor(interruptedPrincipal, async () => current, () => { io++; });
+  const binding = { principal: interruptedPrincipal, app };
+  const denied = { code: 'SCOPED_COLLECTIVE_CONSENT_REFUSED', retryable: false };
+  await assert.rejects(scope.begin({ ...binding, principal }), denied);
+  await assert.rejects(scope.begin({ ...binding, app: app + '/other' }), denied);
+  await assert.rejects(scope.begin({ ...binding, query: 'CLEAR ALL' }), denied);
+  assert.equal(io, 0);
+  const first = await scope.begin(binding);
+  assert.equal(first.status, 'blocked'); assert.equal(io, 2);
+  // A token from this scope is not a transferable settings capability.
+  await assert.rejects(scopedFence.finish({ principal, app, token: first.token }), denied);
+  await assert.rejects(scope.finish({ ...binding, token: crypto.randomUUID() }), denied);
+  assert.equal(io, 2);
+  current = false;
+  await assert.rejects(scope.finish({ ...binding, token: first.token }), denied);
+  current = true;
+  await assert.rejects(scope.finish({ ...binding, token: first.token }), denied);
+  assert.equal(io, 2);
+  scope.close();
+  await assert.rejects(scope.begin(binding), denied);
+  await verifyInterruptedFence();
+  const stale = scopeFor(stalePrincipal);
+  const staleBinding = { principal: stalePrincipal, app };
+  const outer = await stale.begin(staleBinding);
+  const nested = await stale.begin(staleBinding);
+  // A competing mutation advances the ledger beyond the expected revision.
+  const concurrentScope = scopeFor(stalePrincipal);
+  const external = await concurrentScope.begin(staleBinding);
+  const nestedResult = await stale.finish({ ...staleBinding, token: nested.token });
+  assert.equal(nestedResult.status, 'blocked');
+  await concurrentScope.finish({ ...staleBinding, token: external.token });
+  // Even though competing tokens are now finished, their revision advance
+  // means the outer finish must leave its token durably blocked.
+  await assert.rejects(stale.finish({ ...staleBinding, token: outer.token, expectedRevision: 2 }), denied);
+  stale.close(); concurrentScope.close();
+  await verifyStaleOuter();
+  // Separate real-store control: even a matching revision is insufficient
+  // while another mutation remains pending. The strict finish may not
+  // consume either token.
+  const concurrent = scopeFor(concurrentPrincipal);
+  const concurrentBinding = { principal: concurrentPrincipal, app };
+  const firstToken = await concurrent.begin(concurrentBinding);
+  await concurrent.begin(concurrentBinding);
+  await assert.rejects(concurrent.finish({ ...concurrentBinding, token: firstToken.token, expectedRevision: 2 }), denied);
+  concurrent.close();
+  await verifyConcurrentOuter();
+}
+async function verifyConcurrentOuter() {
+  const rows = await sparql('settings', 'query', fence._test.stateQuery(concurrentPrincipal, app));
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].status.value, 'blocked');
+  assert.equal(Number(rows[0].revision.value), 2);
+  const pending = await sparql('settings', 'query',
+    'PREFIX apods: <http://activitypods.org/ns/core#> SELECT ?pending WHERE { ' +
+    fence.consentSubject(concurrentPrincipal, app) + ' apods:collectivePendingMutation ?pending } LIMIT 3');
+  assert.equal(pending.length, 2);
+}
+async function verifyStaleOuter() {
+  const rows = await sparql('settings', 'query', fence._test.stateQuery(stalePrincipal, app));
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].status.value, 'blocked');
+  assert.equal(Number(rows[0].revision.value), 3);
+  const pending = await sparql('settings', 'query',
+    'PREFIX apods: <http://activitypods.org/ns/core#> SELECT ?pending WHERE { ' +
+    fence.consentSubject(stalePrincipal, app) + ' apods:collectivePendingMutation ?pending } LIMIT 2');
+  assert.equal(pending.length, 1);
 }
 // Actual SELECT executed by the native DataRegistration action on the same
 // disposable persisted Jena dataset. Registry and containment reads use
@@ -318,50 +405,62 @@ async function proveDataRegistration(phase) {
     preflightDidNotMutate: true, mutationEvidenceReadOnly: true, caveat: 'Registry and containment actions use SPARQL-backed fixture adapters' }));
 }
 async function prepare() {
+  await proveScopedDenials();
   await sparql('settings', 'update', 'INSERT DATA { ' + account +
     ' a <' + accountNs + 'AuthAccount> ; <' + accountNs + 'webId> ' +
     literal(principal) + ' . }');
+  const outer = await scopedFence.begin({ principal, app });
+  assert.deepEqual(await ledger(), { revision: 1, status: 'blocked' });
   await createRegistration();
-  assert.deepEqual(await ledger(), { revision: 1, status: 'stable' });
-  await assert.rejects(reserve(keyA), err => err.type === 'COLLECTIVE_APP_CONSENT_MISSING');
-
+  assert.deepEqual(await ledger(), { revision: 2, status: 'blocked' });
   await createAuthorization();
-  assert.deepEqual(await ledger(), { revision: 2, status: 'stable' });
+  // Both real native hooks finished, but the registration-wide token still
+  // denies a Group reservation even with complete native capability records.
+  assert.deepEqual(await ledger(), { revision: 3, status: 'blocked' });
+  await assert.rejects(reserve(keyA), err => err.type === 'COLLECTIVE_CONSENT_FENCE_REQUIRED');
+  const finished = await scopedFence.finish({ principal, app, token: outer.token, expectedRevision: 3 });
+  assert.deepEqual(finished, { revision: 3, status: 'stable' });
+  assert.deepEqual(await ledger(), { revision: 3, status: 'stable' });
   const first = await reserve(keyA);
   assert.equal(first.stage, 'reserved');
-  assert.equal((await stored(keyA)).consentRevision, '2');
+  assert.equal((await stored(keyA)).consentRevision, '3');
 
   await revokeAuthorization({ afterBegin: async () => {
     // The persisted SAI right still exists; durable pending marker must deny.
-    assert.deepEqual(await ledger(), { revision: 3, status: 'blocked' });
+    assert.deepEqual(await ledger(), { revision: 4, status: 'blocked' });
     await assert.rejects(reserve(keyB),
       err => err.type === 'COLLECTIVE_CONSENT_FENCE_REQUIRED');
   } });
-  assert.deepEqual(await ledger(), { revision: 3, status: 'stable' });
+  assert.deepEqual(await ledger(), { revision: 4, status: 'stable' });
   await assert.rejects(reserve(keyB), err => err.type === 'COLLECTIVE_APP_CONSENT_MISSING');
 
   await createAuthorization();
-  assert.deepEqual(await ledger(), { revision: 4, status: 'stable' });
+  assert.deepEqual(await ledger(), { revision: 5, status: 'stable' });
   const second = await reserve(keyB);
   assert.equal(second.stage, 'reserved');
   await assert.rejects(reserve(keyA),
     err => err.type === 'COLLECTIVE_STALE_CONSENT_REVISION');
-  assert.equal((await stored(keyB)).consentRevision, '4');
+  assert.equal((await stored(keyB)).consentRevision, '5');
   console.log(JSON.stringify({ ok: true, proof: 'persisted-sai-revoke-regrant',
-    phase: 'prepare', caveat: 'LDP and browser OAuth consent ceremony use fixture adapters' }));
+    phase: 'prepare', scopedSettingsFence: true, registrationWideFence: true, staleOuterBlocked: true, concurrentOuterBlocked: true, interruptedFenceBlocked: true,
+    caveat: 'LDP, browser OAuth consent and settings storage credentials use fixture adapters' }));
 }
 async function verify() {
-  assert.deepEqual(await ledger(), { revision: 4, status: 'stable' });
+  await verifyInterruptedFence();
+  await verifyStaleOuter();
+  await verifyConcurrentOuter();
+  assert.deepEqual(await ledger(), { revision: 5, status: 'stable' });
   assert(await getRegistration());
   assert.deepEqual((await getAuthorization())['apods:hasSpecialRights'], ['apods:CreateGroup']);
-  assert.equal((await stored(keyA)).consentRevision, '2');
-  assert.equal((await stored(keyB)).consentRevision, '4');
+  assert.equal((await stored(keyA)).consentRevision, '3');
+  assert.equal((await stored(keyB)).consentRevision, '5');
   await assert.rejects(reserve(keyA),
     err => err.type === 'COLLECTIVE_STALE_CONSENT_REVISION');
   const response = await reserve(keyB);
   assert.equal(response.stage, 'reserved');
   console.log(JSON.stringify({ ok: true, proof: 'persisted-sai-revoke-regrant',
-    phase: 'verify', caveat: 'LDP and browser OAuth consent ceremony use fixture adapters' }));
+    phase: 'verify', staleOuterBlockedAfterRestart: true, concurrentOuterBlockedAfterRestart: true, interruptedFenceBlockedAfterRestart: true,
+    caveat: 'LDP and browser OAuth consent ceremony use fixture adapters' }));
 }
 (async () => {
   if (process.argv[2] === 'prepare') { await prepare(); await proveDataRegistration('prepare'); }

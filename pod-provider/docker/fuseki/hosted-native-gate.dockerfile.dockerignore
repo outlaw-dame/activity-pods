@@ -1,0 +1,7 @@
+**
+!docker/
+!docker/fuseki/
+!docker/fuseki/hosted-native-gate-inspect.sh
+!docker/fuseki/hosted-native-snapshot-verify.sh
+!docker/fuseki/native-classes/
+!docker/fuseki/native-classes/**

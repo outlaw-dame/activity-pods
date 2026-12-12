@@ -1,0 +1,50 @@
+--- a/src/datasets.rs
++++ b/src/datasets.rs
+@@ -190,20 +190,46 @@
+     /// Returns false if the dataset already exists
+     pub fn create(&self, name: &str) -> Result<bool, StorageError> {
++        if !is_valid_name(name) {
++            return Ok(false);
++        }
+         let signal = {
+             let mut state = self.lock();
+             if state.deleting.contains(name)
+                 || state.busy.contains_key(name)
+                 || self.path(name).exists()
+             {
+                 return Ok(false);
+             }
+-            fs::create_dir_all(self.path(name))?;
+             mark_busy(&mut state, name)
+         };
++        // Never expose a dataset directory before its RocksDB schema exists.
++        if let Err(error) = self.initialize_dataset(name) {
++            self.lock().busy.remove(name);
++            signal.notify();
++            return Err(error);
++        }
+         self.open(name, &signal, true)?;
+         Ok(true)
+     }
+ 
++    fn initialize_dataset(&self, name: &str) -> Result<(), StorageError> {
++        // Dot-prefixed names are excluded by list() and is_valid_name().
++        // The existing single server owner and per-name busy marker serialize
++        // creation. Only unpublished scratch data may be discarded on retry.
++        let temporary = self.dir.join(format!(".creating-{name}"));
++        if temporary.exists() {
++            fs::remove_dir_all(&temporary)?;
++        }
++        fs::create_dir(&temporary)?;
++        let store = Store::open_with_options(&temporary, self.options.clone())?;
++        store.flush()?;
++        drop(store);
++        fs::File::open(&temporary)?.sync_all()?;
++        fs::rename(&temporary, self.path(name))?;
++        fs::File::open(&self.dir)?.sync_all()?;
++        Ok(())
++    }
++
+     fn open(&self, name: &str, signal: &Signal, write: bool) -> Result<Option<Arc<Dataset>>, StorageError> {
+         let result = if write || !self.read_only_reopen {
+             Store::open_with_options(self.path(name), self.options.clone())

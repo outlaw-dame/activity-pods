@@ -28,6 +28,8 @@ const provisioningStubs = {
   moleculer: { Errors: { MoleculerError } },
   '../../utils/atproto-managed-repo-proof-policy.mts': policy,
   '../../utils/atproto-plc-directory-policy.mts': require('../utils/atproto-plc-directory-policy.mts'),
+  // The real release-mode check: no hosted-staging authorization here, so production stays locked.
+  '../../utils/paper-release-mode.js': require('../utils/paper-release-mode.js'),
   // Routes repository calls to the owning atproto-repo shard; here it records them.
   '../../lib/atproto-repo/repo-router.mts': {
     callRepo: (broker, caller, action, params) => caller.call(`atproto-repo.${action}`, params, { nodeID: 'repo-0' })
@@ -77,6 +79,11 @@ test('raw signup input cannot hide an existing identity behind protocol override
     }
     if (name === '../utils/unified-identity-policy.mts') {
       return require('../utils/unified-identity-policy.mts');
+    }
+    // The signed hosted-staging authority; it opens nothing without a
+    // verified authorization, and this test runs without one.
+    if (name === '../utils/paper-release-mode') {
+      return require('../utils/paper-release-mode');
     }
     throw Error('Unexpected API dependency ' + name);
   }, moduleMock);

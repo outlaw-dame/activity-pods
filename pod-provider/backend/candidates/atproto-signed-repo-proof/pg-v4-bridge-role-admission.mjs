@@ -4,6 +4,10 @@
  * direct table/column DML, or inherits a worker/signing/administrator role.
  * Any ambient privilege drift must refuse BEFORE processing a request.
  */
+import releaseMode from '../../utils/paper-release-mode.js';
+import deploymentScopeModule from '../../utils/paper-deployment-scope.js';
+const { isHostedStaging } = releaseMode;
+const { deploymentScope } = deploymentScopeModule;
 function reject() {
   const error = Error('Restricted v4 completion bridge SQL privileges are unsafe');
   error.code = 'V4_BRIDGE_SQL_PRIVILEGES_UNSAFE';
@@ -31,10 +35,10 @@ const FN_UNSAFE=[
   'paper_account_reservation_proof.dataset_claim_lease(text,text,uuid,uuid,text,text)'
 ];
 export async function assertRestrictedV4BridgeLogin(pool,kind){
-  if(process.env.NODE_ENV!=='test' ||
+  if((!isHostedStaging() && (process.env.NODE_ENV!=='test' ||
      process.env.PAPER_ACCOUNTS_DISPOSABLE!=='confirmed' ||
      process.env.APODS_ACCOUNT_RESERVATION_DISPOSABLE!=='confirmed' ||
-     process.env.ATPROTO_REPO_PROOF_DISPOSABLE!=='confirmed' ||
+     process.env.ATPROTO_REPO_PROOF_DISPOSABLE!=='confirmed')) ||
      !['binder','finalizer'].includes(kind) ||
      !pool || typeof pool.query!=='function')reject();
   const role='paper_account_bridge_'+kind;

@@ -1,8 +1,13 @@
+import releaseMode from '../../utils/paper-release-mode.js';
+import deploymentScopeModule from '../../utils/paper-deployment-scope.js';
+const { isHostedStaging } = releaseMode;
+const { deploymentScope } = deploymentScopeModule;
 import crypto from 'node:crypto';
+import wire from '../../services/utils/atproto-account-coordinator-client.js';
 import lifecycle from '../postgres-account-lifecycle.js';
 import { assertRestrictedV4BridgeLogin } from './pg-v4-bridge-role-admission.mjs';
 
-const PROVIDER = 'https://paper.example.org';
+const providerOrigin = () => deploymentScope().providerOrigin;
 const ROLE = 'paper_account_signup_reserver';
 const POLICY = {
   accounts: {
@@ -21,6 +26,7 @@ function deny() {
   throw error;
 }
 function gate() {
+  if (isHostedStaging()) return;
   if (process.env.NODE_ENV !== 'test' || process.env.PAPER_ACCOUNTS_DISPOSABLE !== 'confirmed' ||
       process.env.APODS_ACCOUNT_RESERVATION_DISPOSABLE !== 'confirmed' ||
       process.env.ATPROTO_REPO_PROOF_DISPOSABLE !== 'confirmed') deny();
@@ -76,6 +82,8 @@ async function assertReserver(client) {
 
 export function createCanonicalCoordinatorAdmission({ reserverPool, binderPool, appClientId, hmacKey, hmacKeyVersion = 1 } = {}) {
   gate();
+  const fixedProviderOrigin=providerOrigin();
+  const assertCurrent=()=>{gate();if(providerOrigin()!==fixedProviderOrigin)deny();};
   let app;
   try { app = new URL(appClientId); } catch { deny(); }
   if (app.protocol !== 'https:' || app.href !== appClientId || app.username || app.password || app.hash ||
@@ -83,40 +91,44 @@ export function createCanonicalCoordinatorAdmission({ reserverPool, binderPool, 
       !Buffer.isBuffer(hmacKey) || hmacKey.length !== 32 ||
       !Number.isSafeInteger(hmacKeyVersion) || hmacKeyVersion < 1 || hmacKeyVersion > 255) deny();
   const secret = Buffer.from(hmacKey);
-  const appScope = crypto.createHash('sha256').update('activitypods:approved-app:v1\0').update(appClientId).digest('hex');
+  const appScope = wire.appScopeForClientId(appClientId);
   const canonical = lifecycle.createCandidate({ fixtureOnly: true, pool: {
     async connect() {
+      assertCurrent();
       const client = await reserverPool.connect();
-      try { await assertReserver(client); return client; }
+      try { await assertReserver(client); assertCurrent(); return client; }
       catch { client.release(true); deny(); }
     }
   } });
-  const digest = (purpose, value) => crypto.createHmac('sha256', secret).update(purpose + '\0').update(value).digest();
   async function admit({ appScope: requestedApp, username, idempotencyKey, requestFingerprint, reservationId } = {}) {
-    gate();
+    assertCurrent();
     if (requestedApp !== appScope || !/^[a-z][a-z0-9_-]{1,31}$/u.test(username || '') ||
         !/^[A-Za-z0-9._:-]{8,128}$/u.test(idempotencyKey || '') || !/^[a-f0-9]{64}$/u.test(requestFingerprint || '') ||
         !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u.test(reservationId || '')) deny();
-    const scope = { providerId: PROVIDER, appClientId, hmacKeyVersion,
-      idempotencyHmac: digest('account-signup-idempotency-v1', idempotencyKey),
-      requestHmac: digest('account-signup-request-v1', requestFingerprint),
+    const scope = { providerId: fixedProviderOrigin, appClientId, hmacKeyVersion,
+      ...wire.deriveCanonicalSignupHmacs(secret,idempotencyKey,requestFingerprint),
       accountId: crypto.randomUUID(), operationId: crypto.randomUUID(), username };
     try {
       const reserved = await canonical.reserveSignup(scope);
+      assertCurrent();
       if (reserved.replay !== false || reserved.state !== 'reserved') deny();
       const client = await binderPool.connect();
       let discard = false;
       try {
         await assertRestrictedV4BridgeLogin(client, 'binder');
+        assertCurrent();
         const keyHash = crypto.createHash('sha256').update('activitypods:account-reservation:key:v1\0')
-          .update(PROVIDER + '/provider').update('\0').update(appScope).update('\0').update(idempotencyKey).digest();
+          .update(fixedProviderOrigin + '/provider').update('\0').update(appScope).update('\0').update(idempotencyKey).digest();
         const bound = await client.query('SELECT paper_account_reservation_proof.bind_v4_signup($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) AS bound',
-          [reservationId, PROVIDER + '/provider', appScope, keyHash, Buffer.from(requestFingerprint, 'hex'),
-            PROVIDER, appClientId, scope.accountId, scope.operationId, hmacKeyVersion, scope.idempotencyHmac, scope.requestHmac]);
-        if (bound.rows[0]?.bound !== true) deny();
+          [reservationId, fixedProviderOrigin + '/provider', appScope, keyHash, Buffer.from(requestFingerprint, 'hex'),
+            fixedProviderOrigin, appClientId, scope.accountId, scope.operationId, hmacKeyVersion, scope.idempotencyHmac, scope.requestHmac]);
+        assertCurrent();
+        if (bound.rowCount!==1 || bound.rows[0]?.bound !== true) deny();
       } catch (error) { discard = true; throw error; }
       finally { client.release(discard); }
+      assertCurrent();
       const fenced = await canonical.markSignupMayHaveSideEffects(scope);
+      assertCurrent();
       if (fenced.replay !== false || fenced.state !== 'reconciliation_required') deny();
       return Object.freeze({ accountId: scope.accountId, operationId: scope.operationId });
     } catch { deny(); }

@@ -1,3 +1,4 @@
+const { isHostedStaging } = require('../utils/paper-release-mode');
 const { assertUnifiedRequest } = require('../utils/unified-identity-policy.mts');
 const { Errors } = require('moleculer');
 const { MoleculerError } = Errors;
@@ -45,7 +46,7 @@ module.exports = {
       // durable PostgreSQL account ledger, and enforceable SAI authority.
       // The current candidates are deliberately nonactivated. Do not
       // allow a config toggle to turn fixture booleans into live accounts.
-      if (process.env.NODE_ENV === 'production') {
+      if (process.env.NODE_ENV === 'production' && !isHostedStaging()) {
         throw new MoleculerError(
           'Unified account release gate is closed until canonical PDS, PostgreSQL and SAI verification',
           503,
@@ -64,7 +65,7 @@ module.exports = {
         throw new MoleculerError('Client-supplied account coordinator authority is forbidden',
           400,'ACCOUNT_COORDINATOR_INPUT_DENIED',{retryable:false});
       }
-      if (process.env.APODS_ACCOUNT_COORDINATOR_DISPOSABLE === 'confirmed') {
+      if (process.env.APODS_ACCOUNT_COORDINATOR_DISPOSABLE === 'confirmed' || isHostedStaging()) {
         return coordinatedDisposableSignup({ctx,api:this,beginEnrollment:this.beginDisposableEnrollment,browserTransaction:this.localBrowserSignupTransaction});
       }
       let provisioningGrant = null;

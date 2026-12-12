@@ -1,5 +1,6 @@
-import { compileScopedTransaction, scopedStateReadQuery, scopedRequestOutcomeQuery } from './sai-scoped-transaction.mts';
+import { compileScopedTransaction, scopedStateReadQuery, scopedRequestOutcomeQuery, scopedRevocationEvidenceQuery } from './sai-scoped-transaction.mts';
 import { normalizeResourceAuthorizationBatch } from './sai-v23-policy.mts';
+import { nativeMembershipWhere } from './sai-native-membership.mts';
 
 type Plan = ReturnType<typeof compileScopedTransaction>;
 interface ScopedStore {
@@ -169,4 +170,26 @@ export async function runScopedRequest(store: ScopedStore, evidence: Evidence, i
   await executeScopedTransaction(store, plan);
   // Only the independently bound request-level snapshot is returned.
   try { return await recover(); } catch { return 'reconciliation-required'; }
+}
+
+/** Reconstruct old evidence only for a removal request. A current
+ * independently authenticated owner/storage root is still mandatory.
+ * Never accept old registry or registration identifiers from the caller.
+ */
+export async function readScopedRevocationEvidence(store: Pick<ScopedStore, 'select'>, owner: string,
+  storageRoot: string, resourceUri: string, shapeTreeUri: string, desired: unknown): Promise<Evidence> {
+  const batch = normalizeResourceAuthorizationBatch(owner, resourceUri, desired);
+  if (!batch.authorizations.length || batch.authorizations.some(r => r.accessModes.length)) {
+    throw new Error('Only removal may recover historical scoped provenance');
+  }
+  const rows = await store.select(scopedRevocationEvidenceQuery(owner, storageRoot, resourceUri));
+  if (!Array.isArray(rows) || rows.length !== 1 || !rows[0] || typeof rows[0] !== 'object' ||
+      readRevision(rows[0].revision) < 1) throw new Error('Missing or ambiguous scoped provenance');
+  const row = rows[0];
+  const evidence = { owner, storageRoot, resourceUri,
+    registrySetUri: readUri(row.registrySetUri), registryUri: readUri(row.registryUri),
+    dataRegistrationUri: readUri(row.dataRegistrationUri), shapeTreeUri: readUri(row.shapeTreeUri) };
+  if (evidence.shapeTreeUri !== shapeTreeUri) throw new Error('Historical scoped Shape Tree mismatch');
+  nativeMembershipWhere(evidence);
+  return Object.freeze(evidence);
 }

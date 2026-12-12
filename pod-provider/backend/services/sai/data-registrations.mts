@@ -22,7 +22,7 @@ interface DataRegistrationsContext {
   call: <T = unknown>(action: string, params: Record<string, unknown>) => Promise<T>;
 }
 /** A SPARQL SELECT result row, as triplestore.query answers. */
-type SparqlBinding = { value?: unknown; type?: unknown; termType?: unknown };
+interface SparqlBinding { value?: unknown; type?: unknown; termType?: unknown }
 type SparqlRow = Record<string, SparqlBinding | undefined>;
 // Real SemApps SELECT returns RDF/JS NamedNode terms; raw SPARQL JSON
 // adapters return type=uri. Reject contradictory or untyped bindings.

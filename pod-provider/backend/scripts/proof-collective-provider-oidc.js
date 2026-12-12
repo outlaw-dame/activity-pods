@@ -13,7 +13,7 @@
  */
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
-const { proveNativeMembershipHttp } = require('./proof-native-membership-http.cjs');
+const { proveNativeMembershipHttp, proveNativeScopedEndpoint } = require('./proof-native-membership-http.cjs');
 const { SignJWT, generateKeyPair, exportJWK, createRemoteJWKSet, jwtVerify } = require('jose');
 
 const base = 'https://paper-e2e.test:3443';
@@ -356,6 +356,8 @@ async function main() {
   await proveNativeApplicationAcl({ person, token: tokens.id_token, evidence: nativeEvidence, dataset });
   await proveNativeMembershipHttp({ owner: person.webId, token: person.token,
     appToken: tokens.id_token, query: providerDatasetQuery });
+  await proveNativeScopedEndpoint({ owner: person.webId, token: person.token,
+    appToken: tokens.id_token, app: canonicalClientId, query: providerDatasetQuery });
   // A valid registered application credential may read public registration
   // metadata but can never create, upgrade, or revoke an owner's consent.
   for (const route of ['register-app','upgrade-app','remove-app']) {

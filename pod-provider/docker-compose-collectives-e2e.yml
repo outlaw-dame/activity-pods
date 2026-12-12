@@ -18,6 +18,7 @@ services:
       PROVIDER_COLLECTIVES_CONSENT_BRIDGE_ENABLED: 'true'
       APODS_SAI_V23_REGISTRATION_READ_ENABLED: 'true'
       APODS_SAI_NATIVE_MEMBERSHIP_PROBE: 'confirmed'
+      APODS_SAI_SCOPED_ENDPOINT_DISPOSABLE: 'confirmed'
       # This legacy native ID-token acceptance is not hosted strict DPoP.
       APODS_SOLID_OIDC_DPOP_ENFORCE_ENABLED: 'false'
       PROVIDER_COLLECTIVES_APPROVED_APPS: 'https://app-e2e.test:3443/app'

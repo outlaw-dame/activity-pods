@@ -46,6 +46,18 @@ describe('API gateway route precedence across distributed pod cells', () => {
       'GET /', 'GET /.well-known/openid-configuration', 'fallback-a', 'fallback-b'
     ]);
   });
+  test('aliases under a fixed prefix beat aliases under a parameter prefix, so /xrpc/:nsid is not taken for a Pod', () => {
+    const pods = { ...route('pods'), path: '/:username([^/.][^/]+)' };
+    const xrpc = { ...route('xrpc'), path: '/xrpc' };
+    const ldp = { ...route('ldp', true), path: '/:username([^/.][^/]+)/:slugParts*' };
+    const gateway = {
+      routes: [pods, ldp, xrpc],
+      aliases: [alias('GET /:collection', pods), alias('GET /', ldp), alias('GET /:nsid', xrpc)]
+    };
+    optimizeApiRouteOrder(gateway);
+    expect(gateway.aliases.map(a => a.name)).toEqual(['GET /:nsid', 'GET /:collection', 'GET /']);
+  });
+
   test('root redirect never intercepts prefixed OIDC discovery or token routes', () => {
     const root = { ...route('root-redirect'), path: '/' };
     const discovery = { ...route('discovery'), path: '/.well-known/openid-configuration' };

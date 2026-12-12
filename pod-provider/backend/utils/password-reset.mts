@@ -65,7 +65,8 @@ function invalidLink(): never {
 
 export function normalizeEmail(value: unknown): string | null {
   if (typeof value !== 'string') return null;
-  const email = value.trim();
+  // SemApps stores email addresses in lowercase.
+  const email = value.trim().toLowerCase();
   if (!email || email.length > EMAIL_MAX_LENGTH || !email.includes('@') || /\s/.test(email)) return null;
   return email;
 }

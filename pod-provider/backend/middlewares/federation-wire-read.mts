@@ -3,10 +3,14 @@ import { varyOnAccept, wantsActivityStreams } from './actor-main-key.mts';
 
 type ActionHandler = (ctx: unknown) => unknown;
 
+const MAY_NEED_SHAPING = /"(?:as:)?Public"|created"/u;
+
 const presentResult = (result: unknown): unknown => {
   if (typeof result === 'string') {
     const trimmed = result.trimStart();
     if (!trimmed.startsWith('{')) return result;
+    // Most reads need nothing; skip the parse unless there is a public alias or a creation date to carry over.
+    if (!MAY_NEED_SHAPING.test(result)) return result;
     let parsed: unknown;
     try {
       parsed = JSON.parse(result);

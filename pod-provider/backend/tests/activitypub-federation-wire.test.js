@@ -254,3 +254,19 @@ describe('documents other servers read from a Pod', () => {
     expect(FederationWireReadMiddleware().localAction(next, { name: 'ldp.resource.get' })).toBe(next);
   });
 });
+
+test('a JSON string read with nothing to shape is returned as is, without a parse', async () => {
+  const { FederationWireReadMiddleware } = require('../middlewares/federation-wire-read.mts');
+  const body = JSON.stringify({
+    id: 'https://pods.example/n',
+    type: 'Note',
+    to: [AS_PUBLIC],
+    published: '2026-01-01T00:00:00Z'
+  });
+  const parse = jest.spyOn(JSON, 'parse');
+  const handler = FederationWireReadMiddleware().localAction(async () => body, { name: 'ldp.api.get' });
+  const value = await handler({ meta: { originalHeaders: { accept: 'application/activity+json' } } });
+  expect(value).toBe(body);
+  expect(parse).not.toHaveBeenCalled();
+  parse.mockRestore();
+});

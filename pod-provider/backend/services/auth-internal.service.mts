@@ -1,5 +1,5 @@
 import moleculer from 'moleculer';
-import { internalTokenMatches } from '../lib/internal-bearer-token.mts';
+import { internalTokenMatches, readInternalToken } from '../lib/internal-bearer-token.mts';
 import { PasswordVerifyLimiter, verifyInternalPassword } from '../lib/internal-password-verify.mts';
 
 const { Errors } = moleculer;
@@ -29,7 +29,9 @@ export const AuthInternalService = {
 
   settings: {
     auth: {
-      bearerToken: process.env.ACTIVITYPODS_TOKEN || ''
+      // The sidecar's password check sends its own token when one is configured (ATPROTO_PASSWORD_VERIFY_TOKEN); only
+      // that token is accepted then. Unset, the shared internal token (ACTIVITYPODS_TOKEN) is, as before.
+      bearerToken: readInternalToken(['ATPROTO_PASSWORD_VERIFY_TOKEN', 'ACTIVITYPODS_TOKEN'])
     }
   },
 

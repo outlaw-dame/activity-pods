@@ -64,6 +64,8 @@ import {
   PLC_OPERATION_TOKEN_MAX_ATTEMPTS,
   PLC_OPERATION_TOKEN_TTL_MS
 } from '../lib/atproto-plc-operation-token.mts';
+import { callRepo, hasRepoService } from '../lib/atproto-repo/repo-router.mts';
+import type { RouterBroker } from '../lib/atproto-repo/repo-router.mts';
 import { plcSubmissionEnabled, resolvePlcDirectory } from '../utils/atproto-plc-directory-policy.mts';
 import { fetchPlcAuditLog } from '../utils/atproto-plc-submission.mts';
 import { enforceUserRateLimit } from '../utils/user-rate-limit.mts';
@@ -182,6 +184,7 @@ interface IdentityServiceThis {
   driftKey(did: string): string;
   recordNotice(event: PlcOperationEvent, status: NoticeStatus): Promise<PlcNotice | null>;
   applyConfirmedTransition(event: PlcOperationEvent): Promise<void>;
+  announceIdentity(event: PlcOperationEvent): Promise<void>;
   runDriftCheck(): Promise<Record<string, number>>;
   scheduleDriftCheck(): void;
 }
@@ -1011,6 +1014,40 @@ export const AtprotoPlcIdentityService = {
           webId: event.canonicalAccountId,
           atprotoHandle: transition.handle
         });
+      }
+      await this.announceIdentity(event);
+    },
+
+    /**
+     * Every confirmed operation changes the DID document (handle, keys, or, for the genesis, makes it resolvable):
+     * queue an `#identity` firehose event, with the current handle, in the Pod's repository outbox. Best effort: a
+     * deployment without a repository service, or a DID with no repository here (not created yet, hosted elsewhere),
+     * has nothing to announce; a failure is logged, not raised.
+     */
+    async announceIdentity(this: IdentityServiceThis, event: PlcOperationEvent) {
+      const broker = this.broker as unknown as RouterBroker;
+      if (!event?.did || !broker.registry || !hasRepoService(broker)) return;
+      try {
+        const transition = event.transition || {};
+        let handle: string | null = null;
+        if (event.kind === 'update-handle' && typeof transition.handle === 'string') {
+          handle = transition.handle;
+        } else {
+          const binding = (await this.broker.call('identitybindings.getByCanonicalAccountId', {
+            canonicalAccountId: event.canonicalAccountId
+          })) as { atprotoDid?: string | null; atprotoHandle?: string | null } | null;
+          if (binding?.atprotoDid === event.did && binding.atprotoHandle) handle = binding.atprotoHandle;
+        }
+        await callRepo(broker, this.broker as never, 'emitIdentity', {
+          did: event.did,
+          ...(handle ? { handle } : {})
+        });
+      } catch (error) {
+        const type = (error as { type?: string }).type;
+        if (type === 'RepoNotFound' || type === 'InvalidDid') return;
+        this.logger.warn(
+          `[atproto-plc-identity] could not queue the #identity event of ${event.did}: ${(error as Error).message}`
+        );
       }
     },
 

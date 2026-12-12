@@ -89,6 +89,16 @@ async function proveNativeScopedEndpoint({ owner, token, appToken, app, query, u
     let data; try { data = JSON.parse(txt); } catch { data = null; }
     return { status: res.status, data, cache: res.headers.get('cache-control') };
   };
+  const discover=async (credential,patch={})=>{
+    const url=new URL(target);
+    const selectors={shapeTreeUri:e.shapeTreeUri,resourceUri:e.resourceUri,agent:app,...patch};
+    for(const [key,value] of Object.entries(selectors))url.searchParams.set(key,value);
+    const res=await fetch(url,{redirect:'manual',headers:{accept:'application/json',
+      ...(credential?{authorization:'Bearer '+credential}:{})},signal:AbortSignal.timeout(30000)});
+    const text=await res.text();
+    let data;try{data=JSON.parse(text);}catch{data=null;}
+    return {status:res.status,data,cache:res.headers.get('cache-control')};
+  };
   const get = async (resource, credential) => {
     const res = await fetch(resource, { redirect: 'manual', headers: { accept: 'application/ld+json',
       ...(credential ? { authorization: 'Bearer ' + credential } : {}) }, signal: AbortSignal.timeout(30000) });
@@ -103,6 +113,7 @@ async function proveNativeScopedEndpoint({ owner, token, appToken, app, query, u
   assert.equal(await get(e.resourceUri, token), 200);
   assert([403,404].includes(await get(e.resourceUri, appToken)), 'App already has native private profile access');
   assert.equal((await managed()).length, 0);
+  assert([403,404].includes((await discover(token)).status),'Discovery fabricated a grant');
   for (const [credential, body] of [[null, grant], [appToken, grant],
     [token, { ...grant, dataset: 'settings' }],
     [token, { ...grant, resourceUri: owner + '/data/missing-scoped-proof' }],
@@ -124,6 +135,23 @@ async function proveNativeScopedEndpoint({ owner, token, appToken, app, query, u
   assert.equal(accessTo[0].o.value, e.resourceUri);
   assert(!rows.some(r => r.p.value === 'http://www.w3.org/ns/auth/acl#default'));
   assert.equal(await get(e.resourceUri, appToken), 200, 'Committed scoped Read not effective over HTTP');
+  const found=await discover(token);
+  assert.equal(found.status,200,'Grant discovery refused owner: '+JSON.stringify(found.data).slice(0,400));
+  assert.equal(found.cache,'no-store');
+  assert.equal(found.data.evidenceOnly,true);
+  assert.equal(found.data.permissionsChanged,false);
+  assert.equal(found.data.grant.owner,owner);
+  assert.equal(found.data.grant.grantee,app);
+  assert.equal(found.data.grant.resourceUri,e.resourceUri);
+  assert.equal(found.data.grant.revision,1);
+  assert.deepEqual(found.data.grant.accessModes,['acl:Read']);
+  assert(found.data.grant.grantUri.startsWith(owner+'/data/'));
+  assert.equal(found.data.grant.delegationAllowed,false);
+  for(const [credential,patch] of [[null,{}],[appToken,{}],[token,{agent:'https://foreign.example/app'}],
+    [token,{resourceUri:'https://foreign.example/data/one'}],[token,{dataset:'settings'}],[token,{revision:'1'}]]){
+    assert([400,401,403,404,422].includes((await discover(credential,patch)).status),'Unauthorized grant discovery');
+  }
+  assert.deepEqual(await managed(),rows);
   const replay = await submit(token, grant);
   assert.equal(replay.status, 200);
   assert.deepEqual(replay.data, accepted.data);
@@ -140,6 +168,7 @@ async function proveNativeScopedEndpoint({ owner, token, appToken, app, query, u
     const membership = await query(e.dataset, 'SELECT ?r WHERE { ' + term(e.registryUri) + ' ' + pred('hasDataRegistration') +
       ' ?r FILTER(sameTerm(?r, ' + term(e.dataRegistrationUri) + ')) }');
     assert.equal(membership.length, 0);
+    assert([403,404].includes((await discover(token)).status),'Historical membership appeared current');
     const denied = await submit(token, { ...grant, expectedRevision: 1, operationId: randomUUID(),
       authorizations: [{ grantee: app, accessModes: ['acl:Write'] }] });
     assert([403,409,503].includes(denied.status), 'Historical membership permitted widening');
@@ -157,6 +186,7 @@ async function proveNativeScopedEndpoint({ owner, token, appToken, app, query, u
   }
   assert([403,404].includes(await get(e.resourceUri, appToken)), 'App retained revoked Read over HTTP');
   assert.equal(await get(e.resourceUri, token), 200);
+  assert([403,404].includes((await discover(token)).status),'Revoked grant appeared current');
   const historical = await submit(token, grant);
   assert.equal(historical.status, 409);
   assert.equal(historical.data.outcome, 'committed-not-current');
@@ -164,12 +194,12 @@ async function proveNativeScopedEndpoint({ owner, token, appToken, app, query, u
   console.log(JSON.stringify({ ok: true, proof: 'native-scoped-resource-endpoint',
     realOwner: true, registeredAppDeniedMutation: true, exactResourceAcl: true,
     httpGrantRevoke: true, cachedReadRevocation: true, replay: true, historicalReceipt: true, membershipLossRevocation: true,
-    productionReleaseClosed: true }));
-  return {grant,submit,get,managed,e};
+    exactOwnerGrantDiscovery:true,productionReleaseClosed: true }));
+  return {grant,submit,get,managed,e,discover};
 }
 async function proveNativeScopedUnregister({ scoped, ownerToken, appToken, app }) {
   const { randomUUID }=require('node:crypto');
-  const {grant,submit,get,managed,e}=scoped;
+  const {grant,submit,get,managed,e,discover}=scoped;
   const request={...grant,expectedRevision:2,operationId:randomUUID()};
   const accepted=await submit(ownerToken,request);
   assert.equal(accepted.status,200,'Lifecycle grant failed: '+JSON.stringify(accepted.data).slice(0,300));
@@ -180,6 +210,7 @@ async function proveNativeScopedUnregister({ scoped, ownerToken, appToken, app }
   const text=await remove.text();
   assert([200,201,204].includes(remove.status),'Owner unregister failed: '+remove.status+' '+text.slice(0,300));
   assert.equal((await managed()).length,0,'Unregistration left managed ACL');
+  assert([403,404].includes((await discover(ownerToken)).status),'Unregistered app grant appeared current');
   assert([401,403,404].includes(await get(e.resourceUri,appToken)),'Unregistered app retained private read');
   const stale=await submit(ownerToken,request);
   assert([403,409,503].includes(stale.status),'Old grant restored after unregister');

@@ -5,7 +5,7 @@ import { Errors } from 'moleculer';
 import { SingleResourceContainerMixin } from '@semapps/ldp';
 import { ACTIVITY_TYPES } from '@semapps/activitypub';
 import { readNativeAppRegistration, resolveNativeRegistrationOwner } from '../utils/sai-v23-policy.mts';
-import { nativeScopedEndpointEnabled, mutateNativeScopedResource } from '../utils/sai-scoped-endpoint.mts';
+import { nativeScopedEndpointEnabled, mutateNativeScopedResource, discoverNativeScopedResource } from '../utils/sai-scoped-endpoint.mts';
 
 /** The parts of the @rdfjs/data-model factory the hook uses. */
 interface RdfDataModel {
@@ -103,7 +103,8 @@ export const AuthAgentService = {
           ...(process.env.APODS_SAI_V23_REGISTRATION_READ_ENABLED === 'true'
             ? { 'GET /app-registrations': 'auth-agent.getAppRegistration' } : {}),
           ...(nativeScopedEndpointEnabled()
-            ? { 'POST /resource-authorizations': 'auth-agent.setResourceAuthorizations' } : {})
+            ? { 'POST /resource-authorizations': 'auth-agent.setResourceAuthorizations',
+              'GET /resource-authorizations': 'auth-agent.getResourceAuthorization' } : {})
         }
       }
     });
@@ -149,6 +150,13 @@ export const AuthAgentService = {
     },
     // Provider-local experimental endpoint. The guard is checked both when
     // mounting the alias and on every invocation, including broker calls.
+    getResourceAuthorization: {
+      params: { $$strict:true, shapeTreeUri:{type:'string',max:2048},resourceUri:{type:'string',max:2048},
+        agent:{type:'string',max:2048} },
+      async handler(ctx:AuthAgentContext) {
+        return discoverNativeScopedResource(ctx);
+      }
+    },
     setResourceAuthorizations: {
       params: { $$strict: true, shapeTreeUri: { type: 'string', max: 2048 },
         resourceUri: { type: 'string', max: 2048 },

@@ -156,17 +156,19 @@ export async function readScopedDelegationSlots(store: Pick<ScopedStore, 'select
  * No owner identity or dataset admission is performed by this helper.
  */
 async function readScopedPreviousModes(store: Pick<ScopedStore,'select'>, evidence: Evidence,
-  expectedRevision: number, desired: ReturnType<typeof normalizeResourceAuthorizationBatch>['authorizations']) {
+  expectedRevision: number | undefined, desired: ReturnType<typeof normalizeResourceAuthorizationBatch>['authorizations']) {
   const rows = await store.select(scopedStateReadQuery(evidence, desired));
   if (!Array.isArray(rows) || rows.length < desired.length || rows.length > desired.length * 3) {
     throw new Error('Ambiguous managed SAI state');
   }
   const previous = new Map(desired.map(row => [row.grantee, new Set<string>()]));
   const seen = new Set<string>(), absent = new Set<string>();
+  let revision = expectedRevision;
   for (const row of rows) {
-    if (!row || typeof row !== 'object' || readRevision(row.revision) !== expectedRevision) {
-      throw new Error('Stale or malformed managed SAI revision');
-    }
+    if (!row || typeof row !== 'object') throw new Error('Malformed managed SAI state');
+    const observed = readRevision(row.revision);
+    if (revision === undefined) revision = observed;
+    if (observed !== revision) throw new Error('Stale or malformed managed SAI revision');
     const grantee = readUri(row.grantee), modes = previous.get(grantee);
     if (!modes) throw new Error('Unexpected managed SAI grantee');
     seen.add(grantee);
@@ -181,13 +183,13 @@ async function readScopedPreviousModes(store: Pick<ScopedStore,'select'>, eviden
     modes.add(mode);
   }
   if (seen.size !== desired.length) throw new Error('Missing managed SAI state');
-  return [...previous].map(([grantee, modes]) => ({ grantee, accessModes: [...modes].map(m => 'acl:' + m.slice(acl.length)) }));
+  return {revision:revision!, previous:[...previous].map(([grantee, modes]) => ({ grantee, accessModes: [...modes].map(m => 'acl:' + m.slice(acl.length)) }))};
 }
 export async function prepareScopedTransaction(store: ScopedStore, evidence: Evidence, input: {
   expectedRevision: number; operationId: string; desired: unknown; admissionEpochs?: readonly ScopedAdmissionEpoch[];
 }) {
   const desired = normalizeResourceAuthorizationBatch(evidence.owner,evidence.resourceUri,input.desired).authorizations;
-  const previous = await readScopedPreviousModes(store,evidence,input.expectedRevision,desired);
+  const { previous } = await readScopedPreviousModes(store,evidence,input.expectedRevision,desired);
   return compileScopedTransaction(evidence, {
     expectedRevision: input.expectedRevision, operationId: input.operationId, desired,
     admissionEpochs: input.admissionEpochs,
@@ -199,12 +201,13 @@ export async function prepareScopedTransaction(store: ScopedStore, evidence: Evi
  * transfer and no cached or historical grant returned as current evidence.
  */
 export async function readScopedGrantEvidence(store: Pick<ScopedStore,'select'>,evidence: Evidence,
-  input:{grantee:string;revision:number}) {
-  if (!Number.isSafeInteger(input.revision) || input.revision < 1) throw new Error('Invalid grant evidence revision');
+  input:{grantee:string;revision?:number}) {
+  if (input.revision !== undefined && (!Number.isSafeInteger(input.revision) || input.revision < 1)) throw new Error('Invalid grant evidence revision');
   const desired = normalizeResourceAuthorizationBatch(evidence.owner,evidence.resourceUri,
     [{grantee:input.grantee,accessModes:[]}]).authorizations;
-  const previous = (await readScopedPreviousModes(store,evidence,input.revision,desired))[0]!;
-  if (!previous.accessModes.length) throw new Error('No current managed grant');
+  const observed = await readScopedPreviousModes(store,evidence,input.revision,desired);
+  const previous = observed.previous[0]!;
+  if (observed.revision < 1 || !previous.accessModes.length) throw new Error('No current managed grant');
   const slots = await readScopedDelegationSlots(store,evidence,desired);
   const slot = slots[0];
   const admissionEpochs: ScopedAdmissionEpoch[] = [];
@@ -213,7 +216,7 @@ export async function readScopedGrantEvidence(store: Pick<ScopedStore,'select'>,
     if (epoch && epoch.status !== 'open') throw new Error('Managed grant lifecycle blocked');
     if (epoch) admissionEpochs.push({grantee,token:epoch.token});
   }
-  const snapshot = compileScopedGrantEvidence(evidence,{revision:input.revision,grantee:previous.grantee,
+  const snapshot = compileScopedGrantEvidence(evidence,{revision:observed.revision,grantee:previous.grantee,
     accessModes:previous.accessModes,delegation:slot,admissionEpochs});
   const rows = await store.select(snapshot.query);
   if (!Array.isArray(rows) || rows.length !== 1 || !rows[0] || typeof rows[0] !== 'object' ||

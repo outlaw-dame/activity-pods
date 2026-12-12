@@ -35,3 +35,11 @@ test('grant evidence compiler rejects child mode expansion and invalid revisions
   expect(()=>compileScopedGrantEvidence(evidence,{...base,delegation:{grantor:grantee,
     child:{grantee:'https://agent.example/carol',accessModes:['acl:Write']}}})).toThrow();
 });
+
+test('discovery obtains revision from authoritative state rather than caller input',async()=>{
+  const store=fixture();
+  await expect(readScopedGrantEvidence(store,evidence,{grantee})).resolves.toMatchObject({revision:1});
+  const read=jest.fn(async q=>q.startsWith('SELECT ?grantee')?[state,{...state,revision:lit(2,'integer'),mode:uri('http://www.w3.org/ns/auth/acl#Write')}]:[]);
+  await expect(readScopedGrantEvidence({select:read},evidence,{grantee})).rejects.toThrow('Stale or malformed');
+  expect(read).toHaveBeenCalledTimes(1);
+});

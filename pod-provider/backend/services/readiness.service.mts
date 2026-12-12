@@ -4,7 +4,9 @@
  * moleculer-web answers as soon as the api service is up, while other services are still starting and adding their
  * routes, so requests that arrived early failed ("auth.authenticate is not registered", or an /api/... path read
  * as a Pod resource). A platform health check on this path (Railway's healthcheckPath) moves traffic to a new
- * deployment only when it can serve it. The path is under /.well-known, so no username can take it.
+ * deployment only when it can serve it. The path is under /.well-known, so no username can take it. Railway's
+ * health check path takes only letters, digits, '/' and '_', so the same answer is also at /api/ready ("api" is a
+ * reserved username).
  */
 
 /** The parts of the broker the action reads. */
@@ -22,6 +24,7 @@ interface ReadinessContext {
 }
 
 export const READY_PATH = '/.well-known/ready';
+export const HEALTHCHECK_PATH = '/api/ready';
 
 /** Whether the node can serve requests: every local service started, and it is not stopping. */
 export function isReady(broker: ReadinessBroker): boolean {
@@ -33,19 +36,24 @@ export const ReadinessService = {
   dependencies: ['api'],
 
   async started(this: ReadinessServiceThis) {
-    await this.broker.call('api.addRoute', {
-      route: {
-        name: 'readiness',
-        path: READY_PATH,
-        authorization: false,
-        authentication: false,
-        aliases: {
-          'GET /': 'readiness.get',
-          'HEAD /': 'readiness.get'
-        }
-      },
-      toBottom: false
-    });
+    for (const [name, path] of [
+      ['readiness', READY_PATH],
+      ['readiness-healthcheck', HEALTHCHECK_PATH]
+    ]) {
+      await this.broker.call('api.addRoute', {
+        route: {
+          name,
+          path,
+          authorization: false,
+          authentication: false,
+          aliases: {
+            'GET /': 'readiness.get',
+            'HEAD /': 'readiness.get'
+          }
+        },
+        toBottom: false
+      });
+    }
   },
 
   actions: {

@@ -1,6 +1,7 @@
-import { compileScopedTransaction, scopedStateReadQuery, scopedRequestOutcomeQuery, scopedRevocationEvidenceQuery, scopedDelegationSlotReadQuery } from './sai-scoped-transaction.mts';
+import { compileScopedTransaction, scopedStateReadQuery, scopedRequestOutcomeQuery, scopedRevocationEvidenceQuery, scopedDelegationSlotReadQuery, compileScopedGrantEvidence } from './sai-scoped-transaction.mts';
 import type { ScopedDelegationSlot } from './sai-scoped-transaction.mts';
 import type { ScopedAdmissionEpoch } from './sai-scoped-epoch.mts';
+import { readScopedEpoch } from './sai-scoped-epoch.mts';
 import { normalizeResourceAuthorizationBatch } from './sai-v23-policy.mts';
 import { nativeMembershipWhere } from './sai-native-membership.mts';
 
@@ -154,10 +155,8 @@ export async function readScopedDelegationSlots(store: Pick<ScopedStore, 'select
  * damaged/incomplete RDF or ACL records, including unseen extra predicates.
  * No owner identity or dataset admission is performed by this helper.
  */
-export async function prepareScopedTransaction(store: ScopedStore, evidence: Evidence, input: {
-  expectedRevision: number; operationId: string; desired: unknown; admissionEpochs?: readonly ScopedAdmissionEpoch[];
-}) {
-  const desired = normalizeResourceAuthorizationBatch(evidence.owner, evidence.resourceUri, input.desired).authorizations;
+async function readScopedPreviousModes(store: Pick<ScopedStore,'select'>, evidence: Evidence,
+  expectedRevision: number, desired: ReturnType<typeof normalizeResourceAuthorizationBatch>['authorizations']) {
   const rows = await store.select(scopedStateReadQuery(evidence, desired));
   if (!Array.isArray(rows) || rows.length < desired.length || rows.length > desired.length * 3) {
     throw new Error('Ambiguous managed SAI state');
@@ -165,7 +164,7 @@ export async function prepareScopedTransaction(store: ScopedStore, evidence: Evi
   const previous = new Map(desired.map(row => [row.grantee, new Set<string>()]));
   const seen = new Set<string>(), absent = new Set<string>();
   for (const row of rows) {
-    if (!row || typeof row !== 'object' || readRevision(row.revision) !== input.expectedRevision) {
+    if (!row || typeof row !== 'object' || readRevision(row.revision) !== expectedRevision) {
       throw new Error('Stale or malformed managed SAI revision');
     }
     const grantee = readUri(row.grantee), modes = previous.get(grantee);
@@ -182,12 +181,44 @@ export async function prepareScopedTransaction(store: ScopedStore, evidence: Evi
     modes.add(mode);
   }
   if (seen.size !== desired.length) throw new Error('Missing managed SAI state');
+  return [...previous].map(([grantee, modes]) => ({ grantee, accessModes: [...modes].map(m => 'acl:' + m.slice(acl.length)) }));
+}
+export async function prepareScopedTransaction(store: ScopedStore, evidence: Evidence, input: {
+  expectedRevision: number; operationId: string; desired: unknown; admissionEpochs?: readonly ScopedAdmissionEpoch[];
+}) {
+  const desired = normalizeResourceAuthorizationBatch(evidence.owner,evidence.resourceUri,input.desired).authorizations;
+  const previous = await readScopedPreviousModes(store,evidence,input.expectedRevision,desired);
   return compileScopedTransaction(evidence, {
     expectedRevision: input.expectedRevision, operationId: input.operationId, desired,
     admissionEpochs: input.admissionEpochs,
-    previousDelegations: await readScopedDelegationSlots(store, evidence, desired),
-    previous: [...previous].map(([grantee, modes]) => ({ grantee, accessModes: [...modes].map(m => 'acl:' + m.slice(acl.length)) }))
+    previousDelegations: await readScopedDelegationSlots(store,evidence,desired), previous
   });
+}
+
+/** Caller must independently admit owner/dataset. Read-only, no authority
+ * transfer and no cached or historical grant returned as current evidence.
+ */
+export async function readScopedGrantEvidence(store: Pick<ScopedStore,'select'>,evidence: Evidence,
+  input:{grantee:string;revision:number}) {
+  if (!Number.isSafeInteger(input.revision) || input.revision < 1) throw new Error('Invalid grant evidence revision');
+  const desired = normalizeResourceAuthorizationBatch(evidence.owner,evidence.resourceUri,
+    [{grantee:input.grantee,accessModes:[]}]).authorizations;
+  const previous = (await readScopedPreviousModes(store,evidence,input.revision,desired))[0]!;
+  if (!previous.accessModes.length) throw new Error('No current managed grant');
+  const slots = await readScopedDelegationSlots(store,evidence,desired);
+  const slot = slots[0];
+  const admissionEpochs: ScopedAdmissionEpoch[] = [];
+  for (const grantee of [previous.grantee,...(slot?.child ? [slot.child.grantee] : [])]) {
+    const epoch = await readScopedEpoch(store,evidence.owner,grantee);
+    if (epoch && epoch.status !== 'open') throw new Error('Managed grant lifecycle blocked');
+    if (epoch) admissionEpochs.push({grantee,token:epoch.token});
+  }
+  const snapshot = compileScopedGrantEvidence(evidence,{revision:input.revision,grantee:previous.grantee,
+    accessModes:previous.accessModes,delegation:slot,admissionEpochs});
+  const rows = await store.select(snapshot.query);
+  if (!Array.isArray(rows) || rows.length !== 1 || !rows[0] || typeof rows[0] !== 'object' ||
+      !booleanBinding(rows[0],'current')) throw new Error('Scoped grant evidence is not current');
+  return snapshot.grant;
 }
 
 type Request = Parameters<typeof scopedRequestOutcomeQuery>[1];

@@ -399,8 +399,11 @@ module.exports = {
           !forceCompleteSignupBootstrap &&
           (process.env.SEMAPPS_ALLOW_INCOMPLETE_SIGNUP_BOOTSTRAP === 'true' || process.env.NODE_ENV !== 'production');
 
+        const bootstrapStarted = Date.now();
         try {
           await ctx.call('auth.awaitBootstrapComplete', { webId: res.webId });
+          if (process.env.SIGNUP_TIMING_LOG !== 'false')
+            this.logger.info(`[signup] timing podBootstrapBarrier=${Date.now() - bootstrapStarted}ms webId=${res.webId}`);
         } catch (e) {
           if (!allowIncompleteSignupBootstrap) throw e;
           this.logger.warn(`[Auth] Continuing signup with incomplete local bootstrap for ${res.webId}: ${e.message}`);

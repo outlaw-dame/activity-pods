@@ -17,6 +17,9 @@ async function provisionSignupIdentity(ctx, {
   }
   let webId = null;
   let irreversibleIdentityStarted = false;
+  // Per-step signup timings, logged once as one line, so a slow signup shows where the time went.
+  // Usernames only, never email or keys. Off switch: SIGNUP_TIMING_LOG=false.
+  const timing = createSignupTiming();
   try {
     if (checkpoint) await checkpoint();
     const profileData = { nick: accountData.username, email: accountData.email, ...rest };
@@ -24,6 +27,7 @@ async function provisionSignupIdentity(ctx, {
       meta: { isSignup: true }
     });
 
+    timing.lap('webid');
     if (expectedWebId !== undefined && webId !== expectedWebId) throw Error('Unexpected WebID');
     if (checkpoint) await checkpoint();
     accountData = attachWebId
@@ -39,18 +43,21 @@ async function provisionSignupIdentity(ctx, {
     // a nested signup call can have changed it (including on a remote cell).
     // Match SemApps' SSO registration contract. The event consumers derive
     // their storage authority from the actual WebID/accountData, not ctx.meta.
+    timing.lap('attachWebId');
     const emitted = ctx.emit(
       'auth.registered',
       { webId, profileData, accountData: { username: accountData.username, webId } },
       { meta: { webId: null, dataset: null } }
     );
     if (checkpoint) { await emitted; await checkpoint(); }
+    timing.lap('registeredEvent');
 
     let activityPubProvisioning = null;
     let atprotoProvisioning = null;
     try {
       await this._waitForKeyContainerWithTimeout(ctx, webId);
       if (checkpoint) await checkpoint();
+      timing.lap('keyContainer');
 
       activityPubProvisioning = await ctx.call('activitypub-provisioning.provisionForAccount', {
         canonicalAccountId: webId,
@@ -66,6 +73,7 @@ async function provisionSignupIdentity(ctx, {
         await checkpoint();
         if (activityPubProvisioning?.actorId !== expectedWebId) throw Error('ActivityPub actor mismatch');
       }
+      timing.lap('activitypub');
       if (this.settings.atproto.autoProvisionOnSignup) {
         // This RPC may create keys, a DID genesis or a PDS record before
         // the transport reports an error. Preserve recovery materials if
@@ -83,6 +91,7 @@ async function provisionSignupIdentity(ctx, {
             ...(rest?.summary ? { summary: rest.summary } : {})
           }
         });
+        timing.lap('atproto');
       }
       if (checkpoint) {
         await checkpoint();
@@ -93,6 +102,7 @@ async function provisionSignupIdentity(ctx, {
           throw Error('Managed ATProto identity incomplete');
         const ready = await ctx.call('auth.awaitBootstrapComplete', { webId });
         await checkpoint();
+        timing.lap('podBootstrap');
         if (ready?.complete !== true || ready.webId !== expectedWebId) throw Error('Solid bootstrap incomplete');
       }
     } catch (e) {
@@ -112,6 +122,8 @@ async function provisionSignupIdentity(ctx, {
     // internal caller must not receive (or transiently mint) a full JWT.
     const token = coordinated ? undefined
       : await ctx.call('auth.jwt.generateServerSignedToken', { payload: { webId } });
+    timing.lap('token');
+    timing.log(this.logger, username, 'ok');
 
     return {
       ...(token === undefined ? {} : { token }),
@@ -130,6 +142,7 @@ async function provisionSignupIdentity(ctx, {
         : {})
     };
   } catch (e) {
+    timing.log(this.logger, username, 'failed');
     // Coordinated signup already consumed a durable reservation and created its signed
     // dataset before the native account was stored. Preserve that recovery binding.
     if (coordinated || irreversibleIdentityStarted) {
@@ -159,4 +172,22 @@ async function provisionSignupIdentity(ctx, {
     throw e;
   }
 }
-module.exports = { provisionSignupIdentity };
+function createSignupTiming({ enabled = process.env.SIGNUP_TIMING_LOG !== 'false', now = Date.now } = {}) {
+  const started = now();
+  let last = started;
+  const steps = [];
+  return {
+    lap(step) {
+      const at = now();
+      steps.push(`${step}=${at - last}ms`);
+      last = at;
+    },
+    log(logger, username, outcome) {
+      if (!enabled) return;
+      logger.info(`[signup] timing user=${username} outcome=${outcome} total=${now() - started}ms ${steps.join(' ')}`);
+    },
+    steps
+  };
+}
+
+module.exports = { provisionSignupIdentity, createSignupTiming };

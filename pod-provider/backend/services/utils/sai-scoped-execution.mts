@@ -222,12 +222,13 @@ async function readScopedPreviousModes(store: Pick<ScopedStore,'select'>, eviden
 }
 export async function prepareScopedTransaction(store: ScopedStore, evidence: Evidence, input: {
   expectedRevision: number; operationId: string; desired: unknown; admissionEpochs?: readonly ScopedAdmissionEpoch[];
+  approvedNeed?:Parameters<typeof compileScopedTransaction>[1]['approvedNeed'];
 }) {
   const desired = normalizeResourceAuthorizationBatch(evidence.owner,evidence.resourceUri,input.desired).authorizations;
   const { previous } = await readScopedPreviousModes(store,evidence,input.expectedRevision,desired);
   return compileScopedTransaction(evidence, {
     expectedRevision: input.expectedRevision, operationId: input.operationId, desired,
-    admissionEpochs: input.admissionEpochs,
+    admissionEpochs: input.admissionEpochs, approvedNeed:input.approvedNeed,
     previousDelegations: await readScopedDelegationSlots(store,evidence,desired), previous
   });
 }

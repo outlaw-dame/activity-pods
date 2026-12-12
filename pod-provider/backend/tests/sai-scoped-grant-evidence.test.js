@@ -117,3 +117,24 @@ test('need-bound candidate requires a revision-bound exact owner-approved snapsh
     expect(()=>compileImmutableScopedGrantCandidate(evidence,{...base,approvedNeed:invalid})).toThrow();
   }
 });
+
+test('owner-approved need receipt participates in the same conditional permission transaction and request fingerprint',()=>{
+  const {compileScopedTransaction,scopedRequestOutcomeQuery}=require('../services/utils/sai-scoped-transaction.mts');
+  const approvedNeed={needUri:'https://agent.example/bob#need',groupUri:'https://agent.example/bob#group',requestedModes:['acl:Read','acl:Write']};
+  const request={expectedRevision:0,operationId:'00000000-0000-4000-8000-000000000001',
+    previous:[{grantee,accessModes:[]}],desired:[{grantee,accessModes:['acl:Read']}],approvedNeed};
+  const plan=compileScopedTransaction(evidence,request);
+  const candidate=compileImmutableScopedGrantCandidate(evidence,{...input,accessModes:['acl:Read'],approvedNeed});
+  expect(plan.approvedNeedReceiptUri).toBe(candidate.approvedNeedReceiptUri);
+  expect(plan.update).toContain('approved-need-snapshots:v1');
+  expect(plan.outcomeQuery).toContain('approved-need-snapshots:v1');
+  expect(scopedRequestOutcomeQuery(evidence,request)).toContain('approved-need-snapshots:v1');
+  expect(plan.requestDigest).not.toBe(compileScopedTransaction(evidence,{...request,approvedNeed:undefined}).requestDigest);
+  expect(plan.requestDigest).not.toBe(compileScopedTransaction(evidence,{...request,
+    approvedNeed:{...approvedNeed,needUri:'https://agent.example/bob#other'}}).requestDigest);
+  expect(plan.requestDigest).toBe(compileScopedTransaction(evidence,{...request,
+    approvedNeed:{...approvedNeed,requestedModes:['acl:Write','acl:Read']}}).requestDigest);
+  expect(()=>compileScopedTransaction(evidence,{...request,desired:[{grantee,accessModes:[]}]})).toThrow();
+  expect(()=>compileScopedTransaction(evidence,{...request,desired:[{grantee,accessModes:['acl:Append']}]})).toThrow();
+  expect(()=>compileScopedTransaction(evidence,{...request,desired:[...request.desired,{grantee:'https://agent.example/carol',accessModes:['acl:Read']}]})).toThrow();
+});

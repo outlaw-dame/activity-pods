@@ -80,3 +80,20 @@ test('request-level readback rejects non-string boolean bindings', async () => {
   rows[0].recorded.value = true;
   await expect(readScopedRequestOutcome({ select: async () => rows }, evidence, input)).rejects.toThrow();
 });
+
+test('contradictory RDF/JS and SPARQL binding types deny before any write', async () => {
+  const rows = requestSnapshot(true,true,true,false,true);
+  rows[0].recorded.termType = 'NamedNode';
+  const store = { select: jest.fn(async () => rows), update: jest.fn() };
+  await expect(runScopedRequest(store, evidence, input)).resolves.toBe('reconciliation-required');
+  expect(store.update).not.toHaveBeenCalled();
+  const contradictory = { ...read, grantee: { ...read.grantee, termType: 'Literal' } };
+  await expect(prepareScopedTransaction({ select: async () => [contradictory], update: store.update }, evidence, input)).rejects.toThrow();
+  expect(store.update).not.toHaveBeenCalled();
+});
+test('native RDF/JS bindings support the same exact authoritative read', async () => {
+  const native = { grantee: { termType: 'NamedNode', value: app },
+    revision: { termType: 'Literal', value: '1', datatype: { termType: 'NamedNode', value: 'http://www.w3.org/2001/XMLSchema#integer' } },
+    mode: { termType: 'NamedNode', value: read.mode.value } };
+  await expect(prepareScopedTransaction({ select: async () => [native] }, evidence, input)).resolves.toMatchObject({ revocationOnly: true });
+});

@@ -187,7 +187,8 @@ async function scopedVerify() {
   const winning = wonA ? a : b, before = wonA ? modesA : modesB;
   assert.equal(await current(winning), true);
   const originalRequest = { expectedRevision: 0, operationId: operation(wonA ? 1 : 2), desired: before };
-  const readOnlyStore = { ...executionStore, update: async () => { throw Error('Recovery attempted another write'); } };
+  let recoveryWriteAttempts = 0;
+  const readOnlyStore = { ...executionStore, update: async () => { recoveryWriteAttempts++; throw Error('Recovery attempted another write'); } };
   assert.equal(await runScopedRequest(readOnlyStore, evidence, originalRequest), 'committed-current');
   assert.equal(await runScopedRequest(readOnlyStore, evidence, { ...originalRequest, desired: empty }), 'reconciliation-required');
   await withWebAcl(async hasRight => {
@@ -232,6 +233,7 @@ async function scopedVerify() {
   assert.equal(await executeScopedTransaction(executionStore, revoke), 'committed-current');
   assert.equal(await runScopedRequest(readOnlyStore, evidence, originalRequest), 'committed-not-current');
   assert.equal(await runScopedRequest(readOnlyStore, evidence, { expectedRevision: 1, operationId: operation(3), desired: empty }), 'committed-current');
+  assert.equal(recoveryWriteAttempts, 0, 'Restart recovery must not even attempt a write');
   for (const item of revoke.rows) {
     assert.equal(await ask(item.authorization + ' ?p ?o'), false);
     assert.equal(await ask(item.grant + ' ?p ?o'), false);

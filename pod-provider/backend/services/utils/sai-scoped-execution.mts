@@ -12,7 +12,9 @@ function booleanBinding(row: Record<string, unknown>, name: string): boolean {
   const binding = row[name];
   if (!binding || typeof binding !== 'object') throw new Error('Malformed scoped transaction readback');
   const term = binding as Record<string, unknown>;
-  if (!['literal', 'typed-literal', 'Literal'].includes(String(term.type ?? term.termType))) {
+  if ((term.type === undefined && term.termType === undefined) ||
+      (term.type !== undefined && !['literal', 'typed-literal'].includes(String(term.type))) ||
+      (term.termType !== undefined && term.termType !== 'Literal')) {
     throw new Error('Malformed scoped transaction readback');
   }
   const datatype = typeof term.datatype === 'string' ? term.datatype :
@@ -69,6 +71,11 @@ function readTerm(value: unknown) {
   if (!value || typeof value !== 'object') throw new Error('Malformed managed SAI state');
   const term = value as Record<string, unknown>;
   const type = term.type ?? term.termType;
+  if (term.type !== undefined && term.termType !== undefined &&
+      !((term.type === 'uri' && term.termType === 'NamedNode') ||
+        (['literal', 'typed-literal'].includes(String(term.type)) && term.termType === 'Literal'))) {
+    throw new Error('Contradictory managed SAI binding');
+  }
   const datatype = typeof term.datatype === 'string' ? term.datatype :
     (term.datatype as { value?: unknown } | undefined)?.value;
   if (typeof term.value !== 'string') throw new Error('Malformed managed SAI state');

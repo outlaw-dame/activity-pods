@@ -2,6 +2,7 @@ import urlJoin from 'url-join';
 import { MIME_TYPES } from '@semapps/mime-types';
 import { getDatasetFromUri, hasType, isURL } from '@semapps/ldp';
 import { resolveNativeRegistrationOwner, normalizeResourceAuthorizationBatch } from '../utils/sai-v23-policy.mts';
+import { refuse, checkedIri, within } from '../utils/sai-native-membership.mts';
 
 /** The parameters the actions and the event handler read. */
 interface DataRegistrationsParams {
@@ -33,23 +34,6 @@ interface DataRegistrationsServiceThis {
   >;
 }
 
-function refuse(): never {
-  throw Object.assign(new Error('Native data registration scope refused'), { code: 'SAI_DATA_REGISTRATION_SCOPE_REFUSED', statusCode: 403 });
-}
-function checkedIri(value: unknown, fragment = false): string {
-  if (typeof value !== 'string' || !value.length || value.length > 2048 || /[\s<>"{}|^`\\]/u.test(value)) refuse();
-  for (const ch of value) if (ch.codePointAt(0)! < 32 || ch.codePointAt(0) === 127) refuse();
-  let uri: URL;
-  try { uri = new URL(value); } catch { refuse(); }
-  if (!['http:', 'https:'].includes(uri.protocol) || uri.href !== value || uri.username ||
-      uri.password || uri.search || (!fragment && uri.hash) || /%(?:2e|2f|5c|25)/iu.test(uri.pathname)) refuse();
-  return value;
-}
-function within(root: string, value: unknown): string {
-  const uri = checkedIri(value);
-  if (!uri.startsWith(root.replace(/\/$/u, '') + '/')) refuse();
-  return uri;
-}
 async function storageRoot(ctx: DataRegistrationsContext, owner: string): Promise<string> {
   const principal = new URL(checkedIri(owner, true));
   principal.hash = '';

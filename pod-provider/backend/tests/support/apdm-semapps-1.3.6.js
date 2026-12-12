@@ -3,7 +3,7 @@
 // Test support for the APDM SemApps 1.3.6 install-time patches.
 //
 // tests/fixtures/semapps-1.3.6/*.js.txt are byte-for-byte copies of the pristine published files
-// (@semapps/activitypub, @semapps/sync and @semapps/ldp 1.3.6, dist/...), kept as .txt so no tool treats
+// (@semapps/activitypub, @semapps/sync, @semapps/ldp and @semapps/crypto 1.3.6, dist/...), kept as .txt so no tool treats
 // them as repository code. pristine() returns them; patchedChain() applies the APDM patches to them in
 // postinstall order, exactly as package.json runs them.
 //
@@ -36,7 +36,13 @@ const FILES = {
     dist: 'services/activitypub/subservices/inbox.js'
   },
   synchronizer: { fixture: 'sync-synchronizer.js.txt', pkg: '@semapps/sync', dist: 'services/synchronizer.js' },
-  ldpCache: { fixture: 'ldp-cache-index.js.txt', pkg: '@semapps/ldp', dist: 'services/cache/index.js' }
+  ldpCache: { fixture: 'ldp-cache-index.js.txt', pkg: '@semapps/ldp', dist: 'services/cache/index.js' },
+  actor: {
+    fixture: 'activitypub-actor.js.txt',
+    pkg: '@semapps/activitypub',
+    dist: 'services/activitypub/subservices/actor.js'
+  },
+  httpSignatures: { fixture: 'crypto-http-signatures.js.txt', pkg: '@semapps/crypto', dist: 'signature/http-signatures.js' }
 };
 
 function pristine(name) {
@@ -51,13 +57,14 @@ function scripts() {
     sideEffects: require('../../scripts/patch-semapps-activitypub-inbox-side-effects'),
     syncReuse: require('../../scripts/patch-semapps-sync-create-reuse-dataset'),
     combined: require('../../scripts/patch-semapps-activitypub-combined-local-write'),
-    inbound: require('../../scripts/patch-semapps-activitypub-inbound-combined-write')
+    inbound: require('../../scripts/patch-semapps-activitypub-inbound-combined-write'),
+    remoteFederation: require('../../scripts/patch-semapps-activitypub-remote-federation')
   };
   /* eslint-enable global-require */
 }
 
 // Postinstall order (package.json): local-delivery, phase9, ..., inbox-side-effects, sync-create-reuse,
-// combined-local-write, ..., inbound-combined-write. `until` stops after the named step.
+// combined-local-write, ..., inbound-combined-write, remote-federation. `until` stops after the named step.
 const STEPS = [
   ['localDelivery', 'outbox', s => s.localDelivery.patchOutboxSource],
   ['phase9', 'outbox', s => s.phase9.patchPhase9OutboxSource],
@@ -67,7 +74,10 @@ const STEPS = [
   ['combined', 'outbox', s => s.combined.patchOutbox],
   ['combined:synchronizer', 'synchronizer', s => s.combined.patchSynchronizer],
   ['combined:ldpCache', 'ldpCache', s => s.combined.patchCache],
-  ['inbound', 'inbox', s => s.inbound.patchInbox]
+  ['inbound', 'inbox', s => s.inbound.patchInbox],
+  ['remoteFederation:actor', 'actor', s => s.remoteFederation.patchActor],
+  ['remoteFederation', 'outbox', s => s.remoteFederation.patchOutbox],
+  ['remoteFederation:httpSignatures', 'httpSignatures', s => s.remoteFederation.patchSignature]
 ];
 
 function patchedChain({ until } = {}) {

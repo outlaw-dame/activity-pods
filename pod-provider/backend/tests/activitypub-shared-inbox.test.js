@@ -1,0 +1,316 @@
+'use strict';
+
+const ORIGIN = 'https://pods.example';
+const previousHomeUrl = process.env.SEMAPPS_HOME_URL;
+beforeAll(() => {
+  process.env.SEMAPPS_HOME_URL = `${ORIGIN}/`;
+});
+afterAll(() => {
+  if (previousHomeUrl === undefined) delete process.env.SEMAPPS_HOME_URL;
+  else process.env.SEMAPPS_HOME_URL = previousHomeUrl;
+});
+
+const {
+  planSharedInboxRecipients,
+  localOwnerOf,
+  isSharedInboxEnabled
+} = require('../utils/activitypub-shared-inbox.mts');
+const { presentActivityStreamsActor } = require('../utils/activitypub-main-key.mts');
+const { ActivityPubSharedInboxService } = require('../services/activitypub-shared-inbox.service.mts');
+
+const SENDER = 'https://remote.example/users/bob';
+const SENDER_FOLLOWERS = `${SENDER}/followers`;
+const PUBLIC = 'https://www.w3.org/ns/activitystreams#Public';
+
+describe('which Pods an activity sent to the shared inbox is for', () => {
+  test('a followers-only post goes to the sender’s local followers', () => {
+    const plan = planSharedInboxRecipients(
+      {
+        type: 'Create',
+        actor: SENDER,
+        to: [SENDER_FOLLOWERS],
+        object: { id: 'https://remote.example/n/1', type: 'Note' }
+      },
+      SENDER,
+      SENDER_FOLLOWERS,
+      ORIGIN
+    );
+    expect(plan).toEqual({ candidateActors: [], includeSenderFollowers: true });
+  });
+
+  test('a public post addressed to no one here and no followers goes to nobody', () => {
+    const plan = planSharedInboxRecipients(
+      { type: 'Create', actor: SENDER, to: [PUBLIC], object: { id: 'https://remote.example/n/2', type: 'Note' } },
+      SENDER,
+      SENDER_FOLLOWERS,
+      ORIGIN
+    );
+    expect(plan).toEqual({ candidateActors: [], includeSenderFollowers: false });
+  });
+
+  test('a mention or a direct message goes to the local actors it addresses, on the object too', () => {
+    const plan = planSharedInboxRecipients(
+      {
+        type: 'Create',
+        actor: SENDER,
+        to: [`${ORIGIN}/alice`],
+        object: {
+          id: 'https://remote.example/n/3',
+          type: 'Note',
+          cc: [`${ORIGIN}/carol`, 'https://elsewhere.example/dan']
+        }
+      },
+      SENDER,
+      SENDER_FOLLOWERS,
+      ORIGIN
+    );
+    expect(plan.candidateActors.sort()).toEqual([`${ORIGIN}/alice`, `${ORIGIN}/carol`]);
+    expect(plan.includeSenderFollowers).toBe(false);
+  });
+
+  test('a like, a boost or a reply of a local post reaches its owner; a follow reaches the followed actor', () => {
+    expect(
+      planSharedInboxRecipients(
+        { type: 'Like', actor: SENDER, object: `${ORIGIN}/alice/data/post-1` },
+        SENDER,
+        null,
+        ORIGIN
+      ).candidateActors
+    ).toEqual([`${ORIGIN}/alice`]);
+    expect(
+      planSharedInboxRecipients({ type: 'Follow', actor: SENDER, object: `${ORIGIN}/carol` }, SENDER, null, ORIGIN)
+        .candidateActors
+    ).toEqual([`${ORIGIN}/carol`]);
+    expect(
+      planSharedInboxRecipients(
+        {
+          type: 'Create',
+          actor: SENDER,
+          to: [PUBLIC],
+          object: { id: 'https://remote.example/n/4', type: 'Note', inReplyTo: `${ORIGIN}/dana/data/post-9` }
+        },
+        SENDER,
+        null,
+        ORIGIN
+      ).candidateActors
+    ).toEqual([`${ORIGIN}/dana`]);
+    expect(
+      planSharedInboxRecipients(
+        { type: 'Undo', actor: SENDER, object: { type: 'Follow', actor: SENDER, object: `${ORIGIN}/erin` } },
+        SENDER,
+        null,
+        ORIGIN
+      ).candidateActors
+    ).toEqual([`${ORIGIN}/erin`]);
+  });
+
+  test("the sender's own Update, Delete or Move of itself goes to its local followers", () => {
+    for (const type of ['Update', 'Delete', 'Move']) {
+      expect(
+        planSharedInboxRecipients({ type, actor: SENDER, to: [PUBLIC], object: SENDER }, SENDER, null, ORIGIN)
+          .includeSenderFollowers
+      ).toBe(true);
+    }
+  });
+
+  test('the followers collection is recognised even when the actor document could not be read', () => {
+    expect(
+      planSharedInboxRecipients(
+        { type: 'Announce', actor: SENDER, cc: [SENDER_FOLLOWERS], object: 'x' },
+        SENDER,
+        null,
+        ORIGIN
+      ).includeSenderFollowers
+    ).toBe(true);
+  });
+
+  test('localOwnerOf keeps to this provider', () => {
+    expect(localOwnerOf(`${ORIGIN}/alice/data/1`, ORIGIN)).toBe(`${ORIGIN}/alice`);
+    expect(localOwnerOf('https://remote.example/alice', ORIGIN)).toBeNull();
+    expect(localOwnerOf(`${ORIGIN}/`, ORIGIN)).toBeNull();
+  });
+});
+
+describe('actor documents advertise the shared inbox', () => {
+  const actor = () => ({
+    '@context': ['https://www.w3.org/ns/activitystreams'],
+    id: `${ORIGIN}/alice`,
+    type: 'Person',
+    inbox: `${ORIGIN}/alice/inbox`
+  });
+
+  test('a local actor gets endpoints.sharedInbox at the provider', () => {
+    expect(presentActivityStreamsActor(actor()).endpoints).toEqual({ sharedInbox: `${ORIGIN}/inbox` });
+  });
+
+  test('existing endpoints are kept and an existing sharedInbox is not replaced', () => {
+    const withEndpoints = { ...actor(), endpoints: { oauthTokenEndpoint: `${ORIGIN}/token` } };
+    expect(presentActivityStreamsActor(withEndpoints).endpoints).toEqual({
+      oauthTokenEndpoint: `${ORIGIN}/token`,
+      sharedInbox: `${ORIGIN}/inbox`
+    });
+    const already = { ...actor(), endpoints: { sharedInbox: `${ORIGIN}/other` } };
+    expect(presentActivityStreamsActor(already).endpoints.sharedInbox).toBe(`${ORIGIN}/other`);
+  });
+
+  test('a remote actor gets none, and the kill switch turns it off', () => {
+    expect(presentActivityStreamsActor({ ...actor(), id: SENDER, inbox: `${SENDER}/inbox` }).endpoints).toBeUndefined();
+    process.env.APDM_SHARED_INBOX = 'false';
+    try {
+      expect(isSharedInboxEnabled()).toBe(false);
+      expect(presentActivityStreamsActor(actor()).endpoints).toBeUndefined();
+    } finally {
+      delete process.env.APDM_SHARED_INBOX;
+    }
+  });
+});
+
+describe('POST /inbox', () => {
+  function makeService({ followers = [], verify = { isValid: true, actorUri: SENDER }, failInbox = null } = {}) {
+    const calls = [];
+    const ctx = {
+      params: {},
+      meta: { rawBody: '{}', originalHeaders: { host: 'pods.example' } },
+      call: jest.fn(async (action, params) => {
+        calls.push({ action, params });
+        if (action === 'signature.verifyDigest') return true;
+        if (action === 'signature.verifyHttpSignature') return verify;
+        if (action === 'activitypub.actor.get') return { id: SENDER, followers: SENDER_FOLLOWERS };
+        if (action === 'activitypub.actor.getCollectionUri') {
+          return params.actorUri.startsWith(ORIGIN) && !params.actorUri.endsWith('/inbox')
+            ? `${params.actorUri}/inbox`
+            : null;
+        }
+        if (action === 'triplestore.query') {
+          return followers.map(uri => ({ actorUri: { value: uri }, inbox: { value: `${uri}/inbox` } }));
+        }
+        if (action === 'activitypub.inbox.post') {
+          if (params.collectionUri === failInbox) throw Object.assign(new Error('boom'), { code: 500 });
+          return undefined;
+        }
+        throw new Error(`unexpected ${action}`);
+      })
+    };
+    const service = {
+      settings: { baseUrl: ORIGIN, origin: ORIGIN },
+      logger: { info: jest.fn(), warn: jest.fn(), error: jest.fn() },
+      ...ActivityPubSharedInboxService.methods
+    };
+    for (const [name, fn] of Object.entries(ActivityPubSharedInboxService.methods)) service[name] = fn.bind(service);
+    const receive = activity => {
+      ctx.params = activity;
+      return ActivityPubSharedInboxService.actions.receive.handler.call(service, ctx);
+    };
+    const posted = () =>
+      calls.filter(call => call.action === 'activitypub.inbox.post').map(call => call.params.collectionUri);
+    return { receive, posted, ctx };
+  }
+
+  const followersPost = {
+    id: 'https://remote.example/activities/1',
+    type: 'Create',
+    actor: SENDER,
+    to: [SENDER_FOLLOWERS],
+    object: { id: 'https://remote.example/notes/1', type: 'Note', content: 'hi' }
+  };
+
+  test('one copy is written once to each local follower’s inbox, and remote followers are left out', async () => {
+    const { receive, posted, ctx } = makeService({
+      followers: [`${ORIGIN}/alice`, `${ORIGIN}/bob`, 'https://elsewhere.example/zed']
+    });
+    await expect(receive(followersPost)).resolves.toEqual({ accepted: true, recipients: 2, failed: 0 });
+    expect(posted().sort()).toEqual([`${ORIGIN}/alice/inbox`, `${ORIGIN}/bob/inbox`]);
+    expect(ctx.meta.$statusCode).toBe(202);
+  });
+
+  test('a public post for no one here is accepted and written nowhere', async () => {
+    const { receive, posted } = makeService();
+    await expect(receive({ ...followersPost, to: [PUBLIC] })).resolves.toEqual({ accepted: true, recipients: 0 });
+    expect(posted()).toEqual([]);
+  });
+
+  test('a bad signature, or a copy signed by someone other than its actor, is refused', async () => {
+    await expect(makeService({ verify: { isValid: false } }).receive(followersPost)).rejects.toMatchObject({
+      code: 401
+    });
+    await expect(
+      makeService({ verify: { isValid: true, actorUri: 'https://relay.example/actor' } }).receive(followersPost)
+    ).rejects.toMatchObject({ code: 401 });
+  });
+
+  test('an activity id on another server than its actor is refused', async () => {
+    await expect(
+      makeService().receive({ ...followersPost, id: 'https://other.example/activities/1' })
+    ).rejects.toMatchObject({ code: 400 });
+  });
+
+  test('one failing Pod does not stop the others; all failing asks the sender to retry', async () => {
+    const some = makeService({ followers: [`${ORIGIN}/alice`, `${ORIGIN}/bob`], failInbox: `${ORIGIN}/bob/inbox` });
+    await expect(some.receive(followersPost)).resolves.toMatchObject({ recipients: 2, failed: 1 });
+
+    const all = makeService({ followers: [`${ORIGIN}/bob`], failInbox: `${ORIGIN}/bob/inbox` });
+    await expect(all.receive(followersPost)).rejects.toMatchObject({ code: 500 });
+  });
+});
+
+describe('reading the body', () => {
+  const { EventEmitter } = require('events');
+  function request(contentType, body) {
+    const req = new EventEmitter();
+    req.headers = { 'content-type': contentType };
+    req.destroy = jest.fn();
+    req.$params = {};
+    req.$ctx = { meta: {} };
+    return {
+      req,
+      send: () => {
+        if (body !== undefined) req.emit('data', Buffer.from(body));
+        req.emit('end');
+      }
+    };
+  }
+  const middleware = () => {
+    const route = { route: null };
+    const service = { settings: { origin: ORIGIN, baseUrl: ORIGIN }, logger: { info() {}, warn() {} } };
+    const broker = {
+      call: jest.fn(async (_action, params) => {
+        route.route = params.route;
+      })
+    };
+    return ActivityPubSharedInboxService.started
+      .call({ ...service, broker })
+      .then(() => route.route.aliases['POST /'][1]);
+  };
+
+  test('takes activity+json and JSON-LD with the ActivityStreams profile, keeping the raw bytes', async () => {
+    const read = await middleware();
+    for (const type of [
+      'application/activity+json',
+      'application/ld+json; profile="https://www.w3.org/ns/activitystreams"'
+    ]) {
+      const { req, send } = request(type, '{"type":"Create","id":"x"}');
+      const next = jest.fn();
+      read(req, null, next);
+      send();
+      expect(next).toHaveBeenCalledWith();
+      expect(req.$params).toEqual({ type: 'Create', id: 'x' });
+      expect(req.$ctx.meta.rawBody).toBe('{"type":"Create","id":"x"}');
+    }
+  });
+
+  test('refuses other media types, non-JSON and arrays', async () => {
+    const read = await middleware();
+    const cases = [
+      ['text/html', '<p>', 415],
+      ['application/activity+json', 'not json', 400],
+      ['application/activity+json', '[1]', 400]
+    ];
+    for (const [type, body, code] of cases) {
+      const { req, send } = request(type, body);
+      const next = jest.fn();
+      read(req, null, next);
+      send();
+      expect(next.mock.calls[0][0]).toMatchObject({ code });
+    }
+  });
+});

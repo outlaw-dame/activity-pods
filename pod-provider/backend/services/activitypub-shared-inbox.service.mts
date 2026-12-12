@@ -1,0 +1,394 @@
+// The provider's ActivityPub shared inbox: POST /inbox.
+//
+// Every Pod's actor document names `${BASE_URL}/inbox` as its `endpoints.sharedInbox`
+// (utils/activitypub-main-key.mts adds it), so a server that follows several Pods sends each
+// activity once to the provider instead of once to each Pod. This service checks that one copy once
+// (HTTP signature and digest, the signer is the activity's actor, the id is on the actor's server),
+// works out once which Pods it is for (utils/activitypub-shared-inbox.mts), and still makes one write per
+// Pod through activitypub.inbox.post, so every per-Pod inbox check and middleware runs as before.
+//
+// The sidecar uses the same resolution: resolveRecipients answers which inboxes an activity it took at
+// its own /inbox is for.
+//
+// Kill switch: APDM_SHARED_INBOX=false stops advertising the shared inbox; this route then only answers
+// servers that still remember it.
+import moleculer from 'moleculer';
+import { parseHeader } from '@semapps/middlewares';
+import { MIME_TYPES } from '@semapps/mime-types';
+import { sanitizeSparqlQuery } from '@semapps/triplestore';
+import { idOf, planSharedInboxRecipients } from '../utils/activitypub-shared-inbox.mts';
+
+const { MoleculerError } = moleculer.Errors;
+
+type Activity = Record<string, unknown>;
+type SparqlRow = Record<string, { value?: string } | undefined>;
+
+/** Pods written to at once for one activity. */
+const DELIVERY_CONCURRENCY = 8;
+/** The most Pods one activity is delivered to through the shared inbox. */
+const MAX_RECIPIENTS = 50_000;
+/** Inbox lookups in flight at once. */
+const LOOKUP_CONCURRENCY = 8;
+/** Parameters the HTTP layer adds next to the activity's own fields. */
+const NON_ACTIVITY_PARAMS = new Set(['username', 'files', 'body']);
+
+interface InboxResult {
+  targetInbox: string;
+  status: number;
+  error?: string | null;
+}
+
+interface SharedInboxContext {
+  params: Record<string, unknown>;
+  meta: {
+    rawBody?: string;
+    originalHeaders?: Record<string, string>;
+    $statusCode?: number;
+    webId?: string;
+  };
+  call: <T = unknown>(action: string, params: Record<string, unknown>, opts?: Record<string, unknown>) => Promise<T>;
+}
+
+interface SharedInboxServiceThis {
+  settings: { baseUrl: string; origin: string };
+  logger: {
+    info: (message: string, details?: Record<string, unknown>) => void;
+    warn: (message: string, details?: Record<string, unknown>) => void;
+    error: (message: string, details?: Record<string, unknown>) => void;
+  };
+  broker: { call: (action: string, params: Record<string, unknown>) => Promise<unknown> };
+  resolveInboxes: (ctx: SharedInboxContext, activity: Activity, senderUri: string) => Promise<string[]>;
+  deliver: (
+    ctx: SharedInboxContext,
+    activity: Activity,
+    senderUri: string,
+    inboxes: string[]
+  ) => Promise<InboxResult[]>;
+  localFollowerInboxes: (ctx: SharedInboxContext, senderUri: string) => Promise<string[]>;
+  inboxOf: (ctx: SharedInboxContext, actorUri: string) => Promise<string | null>;
+}
+
+function sameOrigin(a: string, b: string): boolean {
+  try {
+    return new URL(a).origin === new URL(b).origin;
+  } catch {
+    return false;
+  }
+}
+
+async function mapWithConcurrency<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  const out: R[] = new Array(items.length);
+  let next = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) {
+      const index = next++;
+      out[index] = await fn(items[index] as T);
+    }
+  });
+  await Promise.all(workers);
+  return out;
+}
+
+/** The largest activity read: well above any real post, well below what would strain memory. */
+const MAX_BODY_BYTES = 1024 * 1024;
+/** ActivityPub's media types; JSON-LD may carry a profile parameter, which SemApps' own parser refuses. */
+const ACTIVITY_CONTENT_TYPE = /^application\/(?:activity\+json|ld\+json|json)\b/i;
+
+interface BodyRequest {
+  headers: Record<string, string | undefined>;
+  on: (event: string, listener: (chunk?: Buffer) => void) => void;
+  destroy: () => void;
+  $params: Record<string, unknown>;
+  $ctx: { meta: Record<string, unknown> };
+}
+
+// Keeps the exact bytes for the digest check and parses them as the activity.
+function readActivityBody(req: BodyRequest, _res: unknown, next: (err?: unknown) => void) {
+  if (!ACTIVITY_CONTENT_TYPE.test(String(req.headers['content-type'] || ''))) {
+    next(new MoleculerError('An ActivityPub JSON body is required', 415, 'UNSUPPORTED_MEDIA_TYPE'));
+    return;
+  }
+  const chunks: Buffer[] = [];
+  let size = 0;
+  let done = false;
+  req.on('data', chunk => {
+    if (done || !chunk) return;
+    size += chunk.length;
+    if (size > MAX_BODY_BYTES) {
+      done = true;
+      req.destroy();
+      next(new MoleculerError('Activity too large', 413, 'PAYLOAD_TOO_LARGE'));
+      return;
+    }
+    chunks.push(chunk);
+  });
+  req.on('end', () => {
+    if (done) return;
+    done = true;
+    const body = Buffer.concat(chunks).toString('utf8');
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(body);
+    } catch {
+      next(new MoleculerError('The body is not JSON', 400, 'INVALID_JSON'));
+      return;
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      next(new MoleculerError('The body is not an activity', 400, 'INVALID_ACTIVITY'));
+      return;
+    }
+    req.$params = { ...(parsed as Record<string, unknown>) };
+    req.$ctx.meta.rawBody = body;
+    next();
+  });
+  req.on('error', () => {
+    if (done) return;
+    done = true;
+    next(new MoleculerError('Could not read the body', 400, 'BODY_READ_FAILED'));
+  });
+}
+
+const baseUrl = String(process.env.SEMAPPS_HOME_URL || '').replace(/\/+$/, '');
+
+export const ActivityPubSharedInboxService = {
+  name: 'activitypub-shared-inbox',
+
+  dependencies: ['api', 'activitypub.actor', 'activitypub.inbox', 'signature'],
+
+  settings: {
+    baseUrl,
+    origin: (() => {
+      try {
+        return new URL(baseUrl).origin;
+      } catch {
+        return '';
+      }
+    })()
+  },
+
+  async started(this: SharedInboxServiceThis & { broker: { call: (a: string, p: unknown) => Promise<unknown> } }) {
+    if (!this.settings.origin) {
+      this.logger.warn('[SharedInbox] SEMAPPS_HOME_URL is not set; the shared inbox is not served');
+      return;
+    }
+    await this.broker.call('api.addRoute', {
+      route: {
+        name: 'activitypub-shared-inbox',
+        path: '/inbox',
+        // Read the body ourselves: the digest is checked against the exact bytes received.
+        bodyParsers: false,
+        authorization: false,
+        authentication: false,
+        // Only the alias below: any other address under /inbox is never mapped to an action.
+        mappingPolicy: 'restrict',
+        aliases: {
+          'POST /': [parseHeader, readActivityBody, 'activitypub-shared-inbox.receive']
+        }
+      },
+      toBottom: false
+    });
+    this.logger.info(`[SharedInbox] Serving the shared inbox at ${this.settings.baseUrl}/inbox`);
+  },
+
+  actions: {
+    receive: {
+      async handler(this: SharedInboxServiceThis, ctx: SharedInboxContext) {
+        const { rawBody, originalHeaders } = ctx.meta;
+        if (!rawBody || !originalHeaders) {
+          throw new MoleculerError('An ActivityPub JSON body is required', 415, 'UNSUPPORTED_MEDIA_TYPE');
+        }
+        const activity: Activity = {};
+        for (const [key, value] of Object.entries(ctx.params || {})) {
+          if (!NON_ACTIVITY_PARAMS.has(key)) activity[key] = value;
+        }
+
+        const validDigest = await ctx.call<boolean>('signature.verifyDigest', {
+          body: rawBody,
+          headers: originalHeaders
+        });
+        const { isValid, actorUri } = await ctx.call<{ isValid: boolean; actorUri?: string }>(
+          'signature.verifyHttpSignature',
+          { url: `${this.settings.baseUrl}/inbox`, method: 'POST', headers: originalHeaders }
+        );
+        if (!validDigest || !isValid || !actorUri) {
+          throw new MoleculerError('Invalid HTTP signature', 401, 'INVALID_SIGNATURE');
+        }
+        // Only the activity's own actor may sign it here: a copy passed on by someone else proves
+        // nothing about its author.
+        const senderUri = idOf(activity.actor);
+        if (!senderUri || senderUri !== actorUri) {
+          throw new MoleculerError('The signer is not the activity actor', 401, 'ACTOR_MISMATCH');
+        }
+        const activityId = typeof activity.id === 'string' ? activity.id : null;
+        if (activityId && !sameOrigin(activityId, senderUri)) {
+          throw new MoleculerError("The activity id is not on its actor's server", 400, 'ID_ORIGIN_MISMATCH');
+        }
+
+        const inboxes = await this.resolveInboxes(ctx, activity, senderUri);
+        if (inboxes.length === 0) {
+          this.logger.info('[SharedInbox] Activity is for no local Pod', {
+            activityId,
+            type: activity.type,
+            sender: senderUri
+          });
+          ctx.meta.$statusCode = 202;
+          return { accepted: true, recipients: 0 };
+        }
+
+        const results = await this.deliver(ctx, activity, senderUri, inboxes);
+        const failed = results.filter(result => result.status >= 500);
+        if (failed.length === results.length) {
+          // Nothing was written: let the sender try again.
+          throw new MoleculerError('Delivery failed for every recipient', 500, 'DELIVERY_FAILED');
+        }
+        if (failed.length > 0) {
+          this.logger.warn('[SharedInbox] Some recipients failed', {
+            activityId,
+            failed: failed.length,
+            recipients: results.length
+          });
+        }
+        ctx.meta.$statusCode = 202;
+        return { accepted: true, recipients: results.length, failed: failed.length };
+      }
+    },
+
+    // For the sidecar's own /inbox: which local inboxes an activity it has already verified is for.
+    resolveRecipients: {
+      params: {
+        activity: { type: 'object' },
+        verifiedActorUri: { type: 'string' }
+      },
+      async handler(this: SharedInboxServiceThis, ctx: SharedInboxContext) {
+        const activity = ctx.params.activity as Activity;
+        const senderUri = ctx.params.verifiedActorUri as string;
+        if (idOf(activity.actor) !== senderUri) {
+          throw new MoleculerError('activity.actor does not match verifiedActorUri', 400, 'ACTOR_MISMATCH');
+        }
+        return { inboxes: await this.resolveInboxes(ctx, activity, senderUri) };
+      }
+    }
+  },
+
+  methods: {
+    async resolveInboxes(this: SharedInboxServiceThis, ctx: SharedInboxContext, activity: Activity, senderUri: string) {
+      let senderFollowers: string | null = null;
+      try {
+        const sender = await ctx.call<Record<string, unknown> | null>('activitypub.actor.get', {
+          actorUri: senderUri,
+          webId: 'system'
+        });
+        senderFollowers = sender ? idOf(sender.followers) : null;
+      } catch (err) {
+        this.logger.warn('[SharedInbox] Could not read the sender actor', {
+          sender: senderUri,
+          error: (err as Error).message
+        });
+      }
+
+      const plan = planSharedInboxRecipients(activity, senderUri, senderFollowers, this.settings.origin);
+      const inboxes = new Set<string>();
+      const candidates = plan.candidateActors.filter(uri => uri !== senderUri);
+      const found = await mapWithConcurrency(candidates, LOOKUP_CONCURRENCY, uri => this.inboxOf(ctx, uri));
+      for (const inbox of found) if (inbox) inboxes.add(inbox);
+      if (plan.includeSenderFollowers) {
+        for (const inbox of await this.localFollowerInboxes(ctx, senderUri)) inboxes.add(inbox);
+      }
+
+      const list = [...inboxes];
+      if (list.length > MAX_RECIPIENTS) {
+        this.logger.error('[SharedInbox] Too many recipients; delivering to the first ones only', {
+          activityId: activity.id,
+          recipients: list.length,
+          max: MAX_RECIPIENTS
+        });
+        return list.slice(0, MAX_RECIPIENTS);
+      }
+      return list;
+    },
+
+    async inboxOf(this: SharedInboxServiceThis, ctx: SharedInboxContext, actorUri: string) {
+      try {
+        const inbox = await ctx.call<string | null>('activitypub.actor.getCollectionUri', {
+          actorUri,
+          predicate: 'inbox',
+          webId: 'system'
+        });
+        return typeof inbox === 'string' && sameOrigin(inbox, this.settings.origin) ? inbox : null;
+      } catch {
+        return null;
+      }
+    },
+
+    // The inboxes of the local actors whose `following` holds the sender, as
+    // internal-followers-sync-api.getLocalFollowersOfRemote finds them.
+    async localFollowerInboxes(this: SharedInboxServiceThis, ctx: SharedInboxContext, senderUri: string) {
+      let rows: SparqlRow[];
+      try {
+        rows = await ctx.call<SparqlRow[]>('triplestore.query', {
+          query: sanitizeSparqlQuery`
+            PREFIX as: <https://www.w3.org/ns/activitystreams#>
+            PREFIX ldp: <http://www.w3.org/ns/ldp#>
+            SELECT DISTINCT ?actorUri ?inbox
+            WHERE {
+              ?followingUri as:items <${senderUri}> .
+              ?actorUri as:following ?followingUri .
+              OPTIONAL { ?actorUri ldp:inbox ?inbox . }
+            }
+          `,
+          accept: MIME_TYPES.JSON,
+          webId: 'system'
+        });
+      } catch (err) {
+        this.logger.error('[SharedInbox] Could not find the local followers of the sender', {
+          sender: senderUri,
+          error: (err as Error).message
+        });
+        // Answer 503 so the sender tries again: a late write is better than a missing one.
+        throw new MoleculerError('Could not resolve local followers', 503, 'FOLLOWERS_UNAVAILABLE');
+      }
+      const local = rows.filter(row => row.actorUri?.value && sameOrigin(row.actorUri.value, this.settings.origin));
+      const inboxes = await mapWithConcurrency(local, LOOKUP_CONCURRENCY, async row => {
+        const stored = row.inbox?.value;
+        if (stored && sameOrigin(stored, this.settings.origin)) return stored;
+        return this.inboxOf(ctx, row.actorUri!.value!);
+      });
+      return inboxes.filter((inbox): inbox is string => Boolean(inbox));
+    },
+
+    // One activitypub.inbox.post per Pod: each Pod gets its own write, and every inbox middleware
+    // (reply policies, block checks, attribution, media, quotes, polls, search consent) runs for it, as
+    // for a copy sent to its own inbox. apdm.inbound-batch.deliver is cheaper but skips most of those.
+    async deliver(
+      this: SharedInboxServiceThis,
+      ctx: SharedInboxContext,
+      activity: Activity,
+      senderUri: string,
+      inboxes: string[]
+    ) {
+      return mapWithConcurrency(inboxes, DELIVERY_CONCURRENCY, async (inbox): Promise<InboxResult> => {
+        try {
+          await ctx.call(
+            'activitypub.inbox.post',
+            { collectionUri: inbox, ...activity },
+            { meta: { webId: senderUri, skipSignatureValidation: true } }
+          );
+          return { targetInbox: inbox, status: 202 };
+        } catch (err) {
+          const e = err as { code?: unknown; type?: unknown; message?: string };
+          const status = e.code === 404 || e.type === 'NOT_FOUND' ? 404 : Number(e.code) === 403 ? 403 : 500;
+          if (status >= 500) {
+            this.logger.error('[SharedInbox] Delivery to a Pod failed', {
+              activityId: activity.id,
+              inbox,
+              error: e.message
+            });
+          }
+          return { targetInbox: inbox, status, error: e.message ?? null };
+        }
+      });
+    }
+  }
+};
+
+export default ActivityPubSharedInboxService;

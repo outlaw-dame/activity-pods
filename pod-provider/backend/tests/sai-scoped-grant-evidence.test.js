@@ -138,3 +138,30 @@ test('owner-approved need receipt participates in the same conditional permissio
   expect(()=>compileScopedTransaction(evidence,{...request,desired:[{grantee,accessModes:['acl:Append']}]})).toThrow();
   expect(()=>compileScopedTransaction(evidence,{...request,desired:[...request.desired,{grantee:'https://agent.example/carol',accessModes:['acl:Read']}]})).toThrow();
 });
+
+test('bounded AccessGrant envelope binds exact current Need-backed DataGrants without reusing DataGrant identities',()=>{
+  const {compileImmutableAccessGrantCandidate}=require('../services/utils/sai-scoped-transaction.mts');
+  const approvedNeed={needUri:'https://agent.example/bob#need',groupUri:'https://agent.example/bob#group',requestedModes:['acl:Read']};
+  const one={evidence,input:{...input,accessModes:['acl:Read'],approvedNeed}};
+  const two={evidence:{...evidence,resourceUri:root+'/two'},input:{...one.input,
+    approvedNeed:{...approvedNeed,needUri:'https://agent.example/bob#need-two'}}};
+  const at='2026-12-12T00:00:00.000Z';
+  const plan=compileImmutableAccessGrantCandidate([one,two],at);
+  expect(plan).toEqual(compileImmutableAccessGrantCandidate([two,one],at));
+  expect(plan.dataGrantUris).toHaveLength(2);
+  expect(plan.update).toContain('hasDataGrant');
+  expect(plan.update).toContain('satisfiesAccessNeed');
+  expect(plan.currentQuery).toContain('approved-need-snapshots:v1');
+  expect(plan.recordedQuery).not.toContain('approved-need-snapshots:v1');
+  expect(plan.dataGrantUris).not.toContain(compileImmutableScopedGrantCandidate(evidence,one.input).grantUri);
+  const replacement=compileImmutableAccessGrantCandidate([two],at);
+  expect(replacement.accessGrantUri).not.toBe(plan.accessGrantUri);
+  expect(plan.dataGrantUris).not.toContain(replacement.dataGrantUris[0]);
+  expect(compileImmutableAccessGrantCandidate([one,two],'2026-12-12T00:00:01.000Z').accessGrantUri).toBe(plan.accessGrantUri);
+  for(const bad of [[],[one,one],[one,{...two,input:{...two.input,approvedNeed:undefined}}],
+    [one,{...two,input:{...two.input,approvedNeed:{...two.input.approvedNeed,groupUri:'https://agent.example/bob#foreign'}}}],
+    [{...one,input:{...one.input,delegation:{grantor:grantee}}}]]){
+    expect(()=>compileImmutableAccessGrantCandidate(bad,at)).toThrow();
+  }
+  expect(()=>compileImmutableAccessGrantCandidate([one],'2026-02-30T00:00:00.000Z')).toThrow();
+});

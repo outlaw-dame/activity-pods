@@ -25,7 +25,8 @@ PREFIX ldp: <http://www.w3.org/ns/ldp#>
 PREFIX proof: <urn:apods:sai-atomic-proof:>
 `;
 const graph = '<http://semapps.org/webacl>';
-const owner = 'https://provider-proof.example/alice';
+const providerBase = 'https://provider-proof.example/';
+const owner = providerBase + dataset;
 const storageRoot = owner + '/data';
 const evidence = {
   owner, storageRoot, registrySetUri: storageRoot + '/registries',
@@ -34,6 +35,8 @@ const evidence = {
 };
 const iri = value => '<' + value + '>';
 const resource = iri(evidence.resourceUri);
+const siblingUri = storageRoot + '/sibling';
+const sibling = iri(siblingUri);
 const registration = iri(evidence.dataRegistrationUri);
 const registry = iri(evidence.registryUri);
 const registrySet = iri(evidence.registrySetUri);
@@ -44,8 +47,9 @@ const membershipTriples = `
   ${registrySet} a interop:RegistrySet ; interop:hasDataRegistry ${registry} .
   ${registry} a interop:DataRegistry ; interop:hasDataRegistration ${registration} .
   ${registration} a interop:DataRegistration ; interop:registeredBy ${iri(owner)} ;
-    interop:registeredShapeTree ${tree} ; ldp:contains ${resource}, proof:sibling .
+    interop:registeredShapeTree ${tree} ; ldp:contains ${resource}, ${sibling} .
   ${resource} a proof:Article .
+  ${sibling} a proof:Article .
 `;
 const update = query => store.update(dataset, prefix + query);
 const query = async q => JSON.parse(await store.query(dataset, prefix + q, 'application/sparql-results+json'));
@@ -89,7 +93,7 @@ async function assertCommitted() {
     GRAPH ${graph} { proof:managed acl:accessTo ${resource} ; acl:agent proof:app ; acl:mode acl:${mode} . }`), true);
   assert.equal(await ask(`GRAPH ${graph} { proof:managed acl:mode acl:${mode === 'Read' ? 'Write' : 'Read'} }`), false);
   assert.equal(await ask(`GRAPH ${graph} { proof:managed acl:default ?container }`), false);
-  assert.equal(await ask(`GRAPH ${graph} { proof:managed acl:accessTo proof:sibling }`), false);
+  assert.equal(await ask(`GRAPH ${graph} { proof:managed acl:accessTo ${sibling} }`), false);
 }
 async function assertRevoked() {
   assert.equal(await ask('proof:state proof:revision 2 ; proof:winner ?winner .'), true);
@@ -136,12 +140,54 @@ async function scopedPrepare() {
     assert.equal(await ask('GRAPH ' + graph + ' { ' + item.permission + ' acl:default ?x }'), false);
   }
 }
+// Real SemApps evaluator, not a stub of its permission decision. This broker
+// intentionally does not mount public HTTP or enable the production cache.
+async function withWebAcl(check) {
+  const path = require('node:path');
+  const { ServiceBroker } = require('moleculer');
+  const { TripleStoreService } = require('@semapps/triplestore');
+  const { JsonLdService } = require('@semapps/jsonld');
+  const { OntologiesService, as, dc, pair } = require('@semapps/ontologies');
+  const { LdpService } = require('@semapps/ldp');
+  const { WebAclService } = require('@semapps/webacl');
+  const broker = new ServiceBroker({ nodeID: 'sai-scoped-proof', logger: false });
+  broker.createService({ name: 'api', actions: { addRoute() {}, removeRoute() {} } });
+  broker.createService({ mixins: [OntologiesService], settings: { ontologies: [as, dc, pair] } });
+  broker.createService({ mixins: [JsonLdService], settings: {
+    baseUri: providerBase, cachedContextFiles: [
+      { uri: 'https://www.w3.org/ns/activitystreams', file: path.resolve(__dirname, '../config/context-as.json') }
+    ]
+  } });
+  broker.createService({ mixins: [TripleStoreService], settings: {
+    url: process.env.STORE_URL || 'http://127.0.0.1:3040/',
+    user: process.env.STORE_USER || 'admin', password: process.env.STORE_PASSWORD || 'admin', mainDataset: dataset
+  } });
+  broker.createService({ mixins: [WebAclService], settings: { baseUrl: providerBase, podProvider: true } });
+  broker.createService({ mixins: [LdpService], settings: { baseUrl: providerBase, containers: [] } });
+  await broker.start();
+  try {
+    await check(async (webId, resourceUri, mode) => {
+      const rights = await broker.call('webacl.resource.hasRights', {
+        webId, resourceUri, rights: { [mode]: true }
+      }, { meta: { dataset } });
+      return rights?.[mode] === true;
+    });
+  } finally { await broker.stop(); }
+}
 async function scopedVerify() {
   const a = compile(0, 1, empty, modesA), b = compile(0, 2, empty, modesB);
   const wonA = await applied(a);
   assert.notEqual(wonA, await applied(b));
   const winning = wonA ? a : b, before = wonA ? modesA : modesB;
   assert.equal(await current(winning), true);
+  await withWebAcl(async hasRight => {
+    const reader = wonA ? client : peer, writer = wonA ? peer : client;
+    assert.equal(await hasRight(reader, evidence.resourceUri, 'read'), true);
+    assert.equal(await hasRight(writer, evidence.resourceUri, 'write'), true);
+    assert.equal(await hasRight(reader, siblingUri, 'read'), false);
+    assert.equal(await hasRight(writer, evidence.dataRegistrationUri, 'write'), false);
+    assert.equal(await hasRight('https://ungranted.example/app', evidence.resourceUri, 'read'), false);
+  });
   // Replay cannot change a committed operation or reuse its ID with new content.
   await update(winning.update);
   const changed = compile(1, wonA ? 1 : 2, before, empty);
@@ -171,6 +217,12 @@ async function scopedVerify() {
   await update(winning.update);
   assert.equal(await current(revoke), true);
   assert.equal(await ask('GRAPH ' + graph + ' { proof:scopedIndependent acl:agent <' + client + '> ; acl:mode acl:Read }'), true);
+  await withWebAcl(async hasRight => {
+    assert.equal(await hasRight(client, evidence.resourceUri, 'read'), true);
+    assert.equal(await hasRight(client, evidence.resourceUri, 'write'), false);
+    assert.equal(await hasRight(peer, evidence.resourceUri, 'read'), false);
+    assert.equal(await hasRight(peer, evidence.resourceUri, 'write'), false);
+  });
 }
 async function prepare() {
   assert.equal(await store.exists(dataset), false, 'Use a fresh disposable proof store');
@@ -259,7 +311,7 @@ async function verify() {
   const phase = process.argv[2];
   assert(['prepare', 'verify'].includes(phase));
   await (phase === 'prepare' ? prepare() : verify());
-  console.log(JSON.stringify({ ok: true, phase, proof: 'sai-resource-atomicity', synthetic: true, nativeMembershipGuard: true, scopedCompiler: true }));
+  console.log(JSON.stringify({ ok: true, phase, proof: 'sai-resource-atomicity', synthetic: true, nativeMembershipGuard: true, scopedCompiler: true, realWebAclEvaluator: phase === 'verify' }));
 })().catch(error => {
   console.error(error);
   process.exitCode = 1;

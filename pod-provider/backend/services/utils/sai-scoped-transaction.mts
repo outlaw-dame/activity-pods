@@ -54,7 +54,9 @@ export function compileScopedTransaction(evidence: Evidence, input: {
   const state = term(ns + 'resource:' + key);
   const receipt = term(ns + 'operation:' + hash([key, input.operationId]));
   const next = input.expectedRevision + 1;
-  const digest = hash([evidence, input.expectedRevision, previous, desired]);
+  const digest = hash([[evidence.owner, root, evidence.registrySetUri, evidence.registryUri,
+    evidence.dataRegistrationUri, evidence.shapeTreeUri, evidence.resourceUri],
+    input.expectedRevision, previous, desired]);
   const revision = pred('revision');
   const receiptTriples: Triple[] = [
     [receipt, pred('resource'), state], [receipt, pred('digest'), '"' + digest + '"'],
@@ -66,15 +68,14 @@ export function compileScopedTransaction(evidence: Evidence, input: {
   const where: string[] = [membership];
   // No unknown triples are deleted: verify the complete expected subject
   // shape, including absence, under the same store transaction.
-  function exactSubject(subject: string, triples: Triple[], g?: string) {
+  function exactSubject(subject: string, triples: Triple[], g?: string): string {
     const wrap = (s: string) => g ? graph(g, s) : s;
-    if (triples.length) where.push(wrap(statements(triples)));
     const allowed = triples.map(t => '(sameTerm(?p, ' + t[1] + ') && sameTerm(?o, ' + t[2] + '))').join(' || ');
-    where.push('FILTER NOT EXISTS { ' + wrap(subject + ' ?p ?o . ' +
-      (allowed ? 'FILTER(!(' + allowed + '))' : '')) + ' }');
+    return (triples.length ? wrap(statements(triples)) + '\n' : '') +
+      'FILTER NOT EXISTS { ' + wrap(subject + ' ?p ?o . ' +
+      (allowed ? 'FILTER(!(' + allowed + '))' : '')) + ' }';
   }
-  exactSubject(state, oldState, ledger);
-  exactSubject(receipt, [], ledger);
+  where.push(exactSubject(state, oldState, ledger), exactSubject(receipt, [], ledger));
   const rows = desired.map((row, i) => {
     const id = hash([key, row.grantee]);
     const authorization = term(checkedIri(root + '/sai-authorization-' + id));
@@ -104,7 +105,7 @@ export function compileScopedTransaction(evidence: Evidence, input: {
     const a = projection(authorization, 'DataAuthorization', 'scopeOfAuthorization', before);
     const b = projection(grant, 'DataGrant', 'scopeOfGrant', before);
     const c = aclProjection(before);
-    exactSubject(authorization, a); exactSubject(grant, b); exactSubject(permission, c, aclGraph);
+    where.push(exactSubject(authorization, a), exactSubject(grant, b), exactSubject(permission, c, aclGraph));
     oldRdf.push(...a, ...b); oldAcl.push(...c);
     newRdf.push(...projection(authorization, 'DataAuthorization', 'scopeOfAuthorization', row.accessModes),
       ...projection(grant, 'DataGrant', 'scopeOfGrant', row.accessModes));
@@ -116,8 +117,8 @@ export function compileScopedTransaction(evidence: Evidence, input: {
     graph(ledger, statements([...newState, ...receiptTriples]))].join('\n');
   return Object.freeze({
     update: 'DELETE { ' + deletion + ' } INSERT { ' + insertion + ' } WHERE { ' + where.join('\n') + ' }',
-    receiptQuery: 'ASK WHERE { ' + graph(ledger, statements(receiptTriples)) + ' }',
-    currentQuery: 'ASK WHERE { ' + graph(ledger, statements(newState)) + ' }',
+    receiptQuery: 'ASK WHERE { ' + exactSubject(receipt, receiptTriples, ledger) + ' }',
+    currentQuery: 'ASK WHERE { ' + exactSubject(state, newState, ledger) + ' }',
     expectedRevision: input.expectedRevision, revision: next, digest, rows: Object.freeze(rows)
   });
 }

@@ -12,6 +12,7 @@ test('compiles deterministic native resource projection and immutable operation 
   const b = compileScopedTransaction(evidence, { ...request, previous: [...request.previous].reverse(),
     desired: [row(other, ['acl:Read']), row(app, ['acl:Write', 'acl:Read'])] });
   expect(a).toEqual(b);
+  expect(compileScopedTransaction(Object.fromEntries(Object.entries(evidence).reverse()), request)).toEqual(a);
   expect(a.revision).toBe(1);
   expect(a.update).toContain('hasDataInstance');
   expect(a.update).toContain('SelectedFromRegistry');

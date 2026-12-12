@@ -13,6 +13,7 @@
  * `<actor>#main-key` (same PEM, same owner), and the signer uses that keyId.
  * The `…/keys/main` resource stays as SemApps' own record of the key.
  */
+import { isSharedInboxEnabled } from './activitypub-shared-inbox.mts';
 
 type JsonRecord = Record<string, unknown>;
 
@@ -135,5 +136,40 @@ export function presentActivityStreamsActor<T>(actor: T): T {
       changed = true;
     }
   }
+  const sharedInbox = sharedInboxFor(record);
+  if (sharedInbox) {
+    const endpoints =
+      record.endpoints && typeof record.endpoints === 'object' && !Array.isArray(record.endpoints)
+        ? (record.endpoints as JsonRecord)
+        : {};
+    if (endpoints.sharedInbox === undefined) {
+      presented.endpoints = { ...endpoints, sharedInbox };
+      changed = true;
+    }
+  }
   return changed ? (presented as unknown as T) : actor;
+}
+
+/**
+ * The provider's shared inbox (services/activitypub-shared-inbox.service.mts), for one of the provider's
+ * own actors whose inbox is on the provider: other servers then send an activity once per provider, not
+ * once per Pod. APDM_SHARED_INBOX=false stops advertising it.
+ */
+function sharedInboxFor(record: JsonRecord): string | null {
+  if (!isSharedInboxEnabled()) return null;
+  let origin: string;
+  try {
+    origin = new URL(String(process.env.SEMAPPS_HOME_URL || '')).origin;
+  } catch {
+    return null;
+  }
+  const id = typeof record.id === 'string' ? record.id : typeof record['@id'] === 'string' ? record['@id'] : null;
+  const inbox = record.inbox;
+  if (!id || typeof inbox !== 'string') return null;
+  try {
+    if (new URL(id).origin !== origin || new URL(inbox).origin !== origin) return null;
+  } catch {
+    return null;
+  }
+  return `${origin}/inbox`;
 }

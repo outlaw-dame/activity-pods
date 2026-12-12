@@ -30,12 +30,14 @@ function createExternalHandoff() {
     actorUri: ACTOR_URI,
     activity,
     localRecipients: [],
-    remoteRecipients: [{
-      actorUri: REMOTE_ACTOR_URI,
-      inboxUrl: 'https://mastodon.example/users/bob/inbox',
-      sharedInboxUrl: 'https://mastodon.example/inbox',
-      targetDomain: 'mastodon.example'
-    }],
+    remoteRecipients: [
+      {
+        actorUri: REMOTE_ACTOR_URI,
+        inboxUrl: 'https://mastodon.example/users/bob/inbox',
+        sharedInboxUrl: 'https://mastodon.example/inbox',
+        targetDomain: 'mastodon.example'
+      }
+    ],
     meta: {
       visibility: 'direct',
       isPublicActivity: false
@@ -75,12 +77,14 @@ describe('ActivityPub real federation proof payload', () => {
   });
 
   test('binds external proof evidence to the authoritative shared inbox target', () => {
-    expect(extractExternalDeliveryTarget({
-      handoff: createExternalHandoff(),
-      postResult: { id: ACTIVITY_ID },
-      senderWebId: ACTOR_URI,
-      remoteActorUri: REMOTE_ACTOR_URI
-    })).toEqual({
+    expect(
+      extractExternalDeliveryTarget({
+        handoff: createExternalHandoff(),
+        postResult: { id: ACTIVITY_ID },
+        senderWebId: ACTOR_URI,
+        remoteActorUri: REMOTE_ACTOR_URI
+      })
+    ).toEqual({
       actorUri: REMOTE_ACTOR_URI,
       inboxUrl: 'https://mastodon.example/users/bob/inbox',
       sharedInboxUrl: 'https://mastodon.example/inbox',
@@ -90,19 +94,50 @@ describe('ActivityPub real federation proof payload', () => {
   });
 
   test.each([
-    ['persisted activity drift', handoff => { handoff.deliveryPlan.activityId = 'https://activitypods.example/alice/data/other'; }],
-    ['sender authority drift', handoff => { handoff.deliveryPlan.actorUri = 'https://activitypods.example/mallory'; }],
-    ['remote recipient drift', handoff => { handoff.remoteRecipients[0] = 'https://other.example/users/eve'; }],
-    ['extra remote recipient', handoff => { handoff.deliveryPlan.remoteRecipients.push(handoff.deliveryPlan.remoteRecipients[0]); }],
-    ['local-recipient contamination', handoff => { handoff.deliveryPlan.localRecipients.push({ actorUri: 'https://activitypods.example/carol', dataset: 'carol', inboxUri: 'https://activitypods.example/carol/inbox' }); }]
+    [
+      'persisted activity drift',
+      handoff => {
+        handoff.deliveryPlan.activityId = 'https://activitypods.example/alice/data/other';
+      }
+    ],
+    [
+      'sender authority drift',
+      handoff => {
+        handoff.deliveryPlan.actorUri = 'https://activitypods.example/mallory';
+      }
+    ],
+    [
+      'remote recipient drift',
+      handoff => {
+        handoff.remoteRecipients[0] = 'https://other.example/users/eve';
+      }
+    ],
+    [
+      'extra remote recipient',
+      handoff => {
+        handoff.deliveryPlan.remoteRecipients.push(handoff.deliveryPlan.remoteRecipients[0]);
+      }
+    ],
+    [
+      'local-recipient contamination',
+      handoff => {
+        handoff.deliveryPlan.localRecipients.push({
+          actorUri: 'https://activitypods.example/carol',
+          dataset: 'carol',
+          inboxUri: 'https://activitypods.example/carol/inbox'
+        });
+      }
+    ]
   ])('rejects %s', (_label, mutate) => {
     const handoff = createExternalHandoff();
     mutate(handoff);
-    expect(() => extractExternalDeliveryTarget({
-      handoff,
-      postResult: { id: ACTIVITY_ID },
-      senderWebId: ACTOR_URI,
-      remoteActorUri: REMOTE_ACTOR_URI
-    })).toThrow();
+    expect(() =>
+      extractExternalDeliveryTarget({
+        handoff,
+        postResult: { id: ACTIVITY_ID },
+        senderWebId: ACTOR_URI,
+        remoteActorUri: REMOTE_ACTOR_URI
+      })
+    ).toThrow();
   });
 });

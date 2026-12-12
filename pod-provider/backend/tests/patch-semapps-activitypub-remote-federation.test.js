@@ -31,11 +31,13 @@ describe('SemApps remote federation patch', () => {
     const { source } = patch.patchActor(pristine('actor'));
     expect(source).not.toContain("headers: { Accept: 'application/json' }");
     expect(source).toContain(JSON.stringify(patch.ACCEPT));
-    expect(source).toContain("new URL(webId).origin !== new URL(actorUri).origin");
+    expect(source).toContain('new URL(webId).origin !== new URL(actorUri).origin');
     expect(source).toContain("const account = await ctx.call('auth.account.findByWebId', { webId });");
     expect(source).toContain('if (account && account.webId === webId)');
     expect(source).not.toContain("ctx.call('ldp.remote.isRemote', { resourceUri: webId })");
-    expect(source).toContain("ctx.call('signature.generateSignatureHeaders', { url: actorUri, method: 'GET', actorUri: signer })");
+    expect(source).toContain(
+      "ctx.call('signature.generateSignatureHeaders', { url: actorUri, method: 'GET', actorUri: signer })"
+    );
     // A page that isn't JSON (an HTML profile) reads as no actor rather than throwing.
     expect(source).toMatch(/try \{\s+return await response\.json\(\);\s+\}\s+catch \{\s+return false;/u);
   });
@@ -47,7 +49,9 @@ describe('SemApps remote federation patch', () => {
     expect(remotePost).toContain("'Content-Type': 'application/activity+json'");
     expect(remotePost).not.toContain("'Content-Type': 'application/json',");
     // Local delivery still resolves inboxes as 'system'.
-    expect(source.slice(0, source.indexOf('remotePost: {'))).toContain("predicate: 'inbox',\n                webId: 'system'");
+    expect(source.slice(0, source.indexOf('remotePost: {'))).toContain(
+      "predicate: 'inbox',\n                webId: 'system'"
+    );
   });
 
   test('verifying a signed request fetches the signer as an ActivityPub document and survives an HTML page', () => {
@@ -116,15 +120,25 @@ describe('patched SemApps HTTP signature verification', () => {
     };
   }
 
-  // keys: what the keyId's document lists; documents: what other URIs (a claimed controller) list.
-  function verify(headers, keys, documents = {}) {
+  // keys: what the keyId's document lists; actors: the actor documents a claimed controller fetch returns.
+  // The request is addressed to the Pod "alice", so a controller is fetched signed as her.
+  function verify(headers, keys, actors = {}) {
     fetched = [];
     return service.actions.verifyHttpSignature.handler.call(service, {
       params: { url: 'https://pods.example/alice', path: '/alice', method: 'GET', headers },
-      call: async (action, params) => {
-        expect(action).toBe('keys.getRemotePublicKeys');
-        fetched.push(params.webId);
-        return fetched.length === 1 ? keys : documents[params.webId] ?? false;
+      call: async (action, params, opts) => {
+        if (action === 'keys.getRemotePublicKeys') {
+          fetched.push(params.webId);
+          return keys;
+        }
+        if (action === 'auth.account.findByUsername') {
+          return params.username === 'alice' ? { webId: 'https://pods.example/alice' } : null;
+        }
+        expect(action).toBe('activitypub.actor.get');
+        expect(params.webId).toBe('https://pods.example/alice');
+        expect(opts.meta).toMatchObject({ dataset: undefined, webId: 'https://pods.example/alice' });
+        fetched.push(params.actorUri);
+        return actors[params.actorUri] ?? false;
       }
     });
   }
@@ -135,7 +149,9 @@ describe('patched SemApps HTTP signature verification', () => {
 
   test('accepts hs2019 from an RSA key and names the key controller as the signer (GoToSocial)', async () => {
     const key = { id: `${GTS}/main-key`, owner: GTS, publicKeyPem: signer.publicKey };
-    const result = await verify(signedHeaders({ keyId: `${GTS}/main-key`, algorithm: 'hs2019' }), [key], { [GTS]: [key] });
+    const result = await verify(signedHeaders({ keyId: `${GTS}/main-key`, algorithm: 'hs2019' }), [key], {
+      [GTS]: { id: GTS, type: 'Person', publicKey: key }
+    });
     expect(result).toMatchObject({ isValid: true, actorUri: GTS });
     expect(fetched).toEqual([`${GTS}/main-key`, GTS]);
   });
@@ -145,23 +161,41 @@ describe('patched SemApps HTTP signature verification', () => {
     const ATTACKER_KEY = 'https://gts.example/users/attacker';
     const forged = { id: ATTACKER_KEY, owner: VICTIM, publicKeyPem: signer.publicKey };
     const headers = signedHeaders({ keyId: ATTACKER_KEY, algorithm: 'rsa-sha256' });
-    expect((await verify(headers, [forged], { [VICTIM]: [{ id: `${VICTIM}/main-key`, owner: VICTIM, publicKeyPem: stranger.publicKey }] })).isValid).toBe(false);
-    expect((await verify(headers, [forged], { [VICTIM]: false })).isValid).toBe(false);
+    const victimActor = publicKey => ({ id: VICTIM, type: 'Person', publicKey });
+    expect(
+      (
+        await verify(headers, [forged], {
+          [VICTIM]: victimActor({ id: `${VICTIM}/main-key`, owner: VICTIM, publicKeyPem: stranger.publicKey })
+        })
+      ).isValid
+    ).toBe(false);
+    expect((await verify(headers, [forged], {})).isValid).toBe(false);
     // Listing the same id with another PEM is not enough either.
-    expect((await verify(headers, [forged], { [VICTIM]: [{ ...forged, publicKeyPem: stranger.publicKey }] })).isValid).toBe(false);
+    expect(
+      (await verify(headers, [forged], { [VICTIM]: victimActor({ ...forged, publicKeyPem: stranger.publicKey }) }))
+        .isValid
+    ).toBe(false);
     expect(fetched).toEqual([ATTACKER_KEY, VICTIM]);
   });
 
   test('accepts a fragment keyId only for that exact key, controlled by the document it is in (Mastodon, Pods)', async () => {
     const headers = signedHeaders({ keyId: `${MASTODON}#main-key`, algorithm: 'rsa-sha256' });
-    expect(await verify(headers, [{ id: `${MASTODON}#main-key`, owner: MASTODON, publicKeyPem: signer.publicKey }])).toMatchObject({
+    expect(
+      await verify(headers, [{ id: `${MASTODON}#main-key`, owner: MASTODON, publicKeyPem: signer.publicKey }])
+    ).toMatchObject({
       isValid: true,
       actorUri: MASTODON
     });
     expect(fetched).toEqual([MASTODON]);
-    expect((await verify(headers, [{ id: `${MASTODON}#other`, owner: MASTODON, publicKeyPem: signer.publicKey }])).isValid).toBe(false);
     expect(
-      (await verify(headers, [{ id: `${MASTODON}#main-key`, owner: 'https://elsewhere.example/x', publicKeyPem: signer.publicKey }])).isValid
+      (await verify(headers, [{ id: `${MASTODON}#other`, owner: MASTODON, publicKeyPem: signer.publicKey }])).isValid
+    ).toBe(false);
+    expect(
+      (
+        await verify(headers, [
+          { id: `${MASTODON}#main-key`, owner: 'https://elsewhere.example/x', publicKeyPem: signer.publicKey }
+        ])
+      ).isValid
     ).toBe(false);
   });
 
@@ -185,7 +219,12 @@ describe('patched SemApps HTTP signature verification', () => {
     const headers = await service.actions.generateSignatureHeaders.handler.call(
       { ...service, ...service.methods },
       {
-        params: { url: 'https://remote.example/inbox', method: 'POST', body: '{}', actorUri: 'https://pods.example/alice' },
+        params: {
+          url: 'https://remote.example/inbox',
+          method: 'POST',
+          body: '{}',
+          actorUri: 'https://pods.example/alice'
+        },
         call: async () => [{ privateKeyPem: signer.privateKey }]
       }
     );

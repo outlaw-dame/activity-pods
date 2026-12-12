@@ -35,7 +35,7 @@ interface ProcessActivityParams {
 /** The parts of a Moleculer Context the middleware reads. */
 interface ProcessActivityContext {
   params?: ProcessActivityParams | null;
-  call(action: string, params: Record<string, unknown>): unknown;
+  call(action: string, params: Record<string, unknown>, opts?: { meta?: Record<string, unknown> }): unknown;
 }
 type ActionHandler = (ctx: ProcessActivityContext) => unknown;
 
@@ -66,7 +66,17 @@ export const UndoOwnershipMiddleware = ({ logger: injectedLogger }: { logger?: W
         const reason = await refusalReason(activity, {
           recipientUri: params.actorUri,
           // Runs with the recipient's webId and dataset (ctx.meta), so it reads the recipient's Pod.
-          getStoredActivity: resourceUri => ctx.call('activitypub.activity.get', { resourceUri, webId: 'system' })
+          getStoredActivity: resourceUri => ctx.call('activitypub.activity.get', { resourceUri, webId: 'system' }),
+          // Fetched from its server (no dataset), signed as the recipient for servers with authorized fetch.
+          resolveActorId: async actorUri => {
+            const signer = typeof params.actorUri === 'string' ? params.actorUri : 'system';
+            const actor = (await ctx.call(
+              'activitypub.actor.get',
+              { actorUri, webId: signer },
+              { meta: { dataset: undefined, webId: signer } }
+            )) as { id?: unknown; '@id'?: unknown } | null | false;
+            return actor ? (actor.id ?? actor['@id']) : null;
+          }
         });
         if (!reason) {
           return next(ctx);

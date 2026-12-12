@@ -2,11 +2,7 @@
 
 const crypto = require('crypto');
 const { ServiceBroker } = require('moleculer');
-const {
-  awaitActorBootstrap,
-  normalizeRunId,
-  signupWithCandidateRetries
-} = require('./apdm-phase8-real-measure');
+const { awaitActorBootstrap, normalizeRunId, signupWithCandidateRetries } = require('./apdm-phase8-real-measure');
 const { validateDeliveryPlanV1 } = require('../utils/activitypub-delivery-plan.mts');
 
 const DEFAULT_BASE_URL = 'http://127.0.0.1:3000';
@@ -77,7 +73,8 @@ function createExternalHandoffLatch(broker, senderRef, remoteActorUri, timeoutMs
       [REMOTE_DELIVERY_PLANNED_EVENT]: {
         handler(ctx) {
           const activity = ctx?.params?.activity;
-          if (!senderRef.value || normalizeEntityId(activity?.actor) !== senderRef.value || activity?.type !== 'Follow') return;
+          if (!senderRef.value || normalizeEntityId(activity?.actor) !== senderRef.value || activity?.type !== 'Follow')
+            return;
           const objectId = normalizeEntityId(activity?.object);
           if (objectId !== remoteActorUri) return;
           if (timer) clearTimeout(timer);
@@ -200,9 +197,8 @@ async function run({ remoteActorUri, mode, runId }) {
       }
     );
 
-    const [postResult, handoff] = mode === 'external'
-      ? await Promise.all([postPromise, latch.promise])
-      : [await postPromise, null];
+    const [postResult, handoff] =
+      mode === 'external' ? await Promise.all([postPromise, latch.promise]) : [await postPromise, null];
 
     if (
       !postResult ||

@@ -3,12 +3,14 @@ import { presentActivityStreamsActor, presentMainKey } from '../utils/activitypu
 type ActionHandler = (ctx: unknown) => unknown;
 
 // An ActivityPub server asks for application/activity+json, or for JSON-LD with the ActivityStreams profile.
-const ACTIVITY_STREAMS_ACCEPT = /application\/activity\+json|profile\s*=\s*"?https:\/\/www\.w3\.org\/ns\/activitystreams/iu;
+const ACTIVITY_STREAMS_ACCEPT =
+  /application\/activity\+json|profile\s*=\s*"?https:\/\/www\.w3\.org\/ns\/activitystreams/iu;
 
 // SemApps' negotiateAccept rewrites meta.headers.accept to application/ld+json for any JSON flavour, so the
 // request's own Accept is read from meta.originalHeaders (kept by parseHeader).
 const wantsActivityStreams = (ctx: unknown): boolean => {
-  const meta = (ctx as { meta?: { originalHeaders?: { accept?: unknown }; headers?: { accept?: unknown } } } | null)?.meta;
+  const meta = (ctx as { meta?: { originalHeaders?: { accept?: unknown }; headers?: { accept?: unknown } } } | null)
+    ?.meta;
   const accept = meta?.originalHeaders?.accept ?? meta?.headers?.accept;
   return typeof accept === 'string' && ACTIVITY_STREAMS_ACCEPT.test(accept);
 };
@@ -16,12 +18,15 @@ const wantsActivityStreams = (ctx: unknown): boolean => {
 const varyOnAccept = (ctx: unknown): void => {
   const meta = (ctx as { meta?: Record<string, unknown> } | null)?.meta;
   if (!meta || typeof meta !== 'object') return;
-  const headers = (meta.$responseHeaders && typeof meta.$responseHeaders === 'object'
-    ? meta.$responseHeaders
-    : {}) as Record<string, unknown>;
+  const headers = (
+    meta.$responseHeaders && typeof meta.$responseHeaders === 'object' ? meta.$responseHeaders : {}
+  ) as Record<string, unknown>;
   const existingKey = Object.keys(headers).find(key => key.toLowerCase() === 'vary') ?? 'Vary';
   const existing = typeof headers[existingKey] === 'string' ? (headers[existingKey] as string) : '';
-  const values = existing.split(',').map(value => value.trim()).filter(Boolean);
+  const values = existing
+    .split(',')
+    .map(value => value.trim())
+    .filter(Boolean);
   if (values.includes('*') || values.some(value => value.toLowerCase() === 'accept')) return;
   meta.$responseHeaders = { ...headers, [existingKey]: [...values, 'Accept'].join(', ') };
 };

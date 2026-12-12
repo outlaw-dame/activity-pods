@@ -53,6 +53,7 @@
     "@atproto/repo": "~0.12.1",
     "@atproto/syntax": "^0.8.0",
     "@hpke/core": "^1.9.0",
+    "@noble/ciphers": "2.1.1",
     "@noble/curves": "^2.0.1",
     "@noble/hashes": "^2.2.0",
     "@rdfjs/formats": "4.0.0",

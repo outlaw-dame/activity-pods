@@ -56,12 +56,26 @@ describe('Mastodon-style actor key presentation', () => {
 
   test.each([
     ['a non-actor', { type: 'Note' }],
-    ['a key owned by someone else', { publicKey: { id: 'https://pods.example/bob/keys/main', owner: 'https://pods.example/bob', publicKeyPem: PEM } }],
+    [
+      'a key owned by someone else',
+      { publicKey: { id: 'https://pods.example/bob/keys/main', owner: 'https://pods.example/bob', publicKeyPem: PEM } }
+    ],
     ['a key without a PEM', { publicKey: { id: `${ACTOR}/keys/main`, owner: ACTOR } }],
     ['a key given only by reference', { publicKey: `${ACTOR}/keys/main` }],
-    ['two keys', { publicKey: [{ id: `${ACTOR}/keys/a`, owner: ACTOR, publicKeyPem: PEM }, { id: `${ACTOR}/keys/b`, owner: ACTOR, publicKeyPem: PEM }] }],
+    [
+      'two keys',
+      {
+        publicKey: [
+          { id: `${ACTOR}/keys/a`, owner: ACTOR, publicKeyPem: PEM },
+          { id: `${ACTOR}/keys/b`, owner: ACTOR, publicKeyPem: PEM }
+        ]
+      }
+    ],
     ['no key', { publicKey: undefined }],
-    ['an actor id with a fragment', { id: `${ACTOR}#me`, publicKey: { id: 'k', owner: `${ACTOR}#me`, publicKeyPem: PEM } }]
+    [
+      'an actor id with a fragment',
+      { id: `${ACTOR}#me`, publicKey: { id: 'k', owner: `${ACTOR}#me`, publicKeyPem: PEM } }
+    ]
   ])('leaves %s unchanged', (_label, overrides) => {
     const input = actor(overrides);
     expect(presentMainKey(input)).toBe(input);
@@ -105,7 +119,11 @@ describe('Mastodon-style actor key presentation', () => {
 
     const asObject = middleware.localAction(async () => semappsActor(), { name: 'ldp.api.get' });
     expect(
-      (await asObject({ meta: { headers: { accept: 'application/ld+json' }, originalHeaders: { accept: 'application/ld+json' } } })).type
+      (
+        await asObject({
+          meta: { headers: { accept: 'application/ld+json' }, originalHeaders: { accept: 'application/ld+json' } }
+        })
+      ).type
     ).toEqual(['Person', 'foaf:Person']);
     expect((await asObject({})).type).toEqual(['Person', 'foaf:Person']);
     for (const accept of [

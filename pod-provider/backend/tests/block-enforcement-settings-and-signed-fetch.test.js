@@ -589,4 +589,38 @@ describe('API gateway: identities from an HTTP signature are marked', () => {
     ).rejects.toThrow('invalid signature');
     expect(ctx.meta.httpSignatureActor).toBeUndefined();
   });
+
+  test('a read whose signature cannot be verified is answered as anonymous; a write is still refused', async () => {
+    const refusing = () => {
+      const ctx = {
+        meta: {},
+        call: jest.fn(async () => {
+          ctx.meta.webId = 'anon';
+          throw Object.assign(new Error('Unauthorized'), { code: 401, type: 'INVALID_TOKEN' });
+        })
+      };
+      return ctx;
+    };
+    const signed = method => ({ method, originalUrl: '/alice', headers: { signature: 'keyId="x"' } });
+
+    const read = refusing();
+    await expect(api.methods.authenticate.call(gateway(), read, {}, signed('GET'), {})).resolves.toBeNull();
+    expect(read.meta.webId).toBe('anon');
+    expect(read.meta.httpSignatureActor).toBeUndefined();
+    const head = refusing();
+    await expect(api.methods.authenticate.call(gateway(), head, {}, signed('HEAD'), {})).resolves.toBeNull();
+
+    const write = refusing();
+    await expect(api.methods.authenticate.call(gateway(), write, {}, signed('POST'), {})).rejects.toMatchObject({
+      code: 401
+    });
+    // Anything but a refused signature (say, the store being down) still fails a read.
+    const broken = {
+      meta: {},
+      call: jest.fn(async () => {
+        throw new Error('store down');
+      })
+    };
+    await expect(api.methods.authenticate.call(gateway(), broken, {}, signed('GET'), {})).rejects.toThrow('store down');
+  });
 });

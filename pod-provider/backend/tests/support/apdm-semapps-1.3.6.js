@@ -42,7 +42,11 @@ const FILES = {
     pkg: '@semapps/activitypub',
     dist: 'services/activitypub/subservices/actor.js'
   },
-  httpSignatures: { fixture: 'crypto-http-signatures.js.txt', pkg: '@semapps/crypto', dist: 'signature/http-signatures.js' },
+  httpSignatures: {
+    fixture: 'crypto-http-signatures.js.txt',
+    pkg: '@semapps/crypto',
+    dist: 'signature/http-signatures.js'
+  },
   keys: { fixture: 'crypto-keys.js.txt', pkg: '@semapps/crypto', dist: 'keys/keys.js' }
 };
 

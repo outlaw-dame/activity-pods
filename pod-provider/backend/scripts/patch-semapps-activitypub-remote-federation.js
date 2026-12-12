@@ -16,7 +16,8 @@
 //    GoToSocial keyId (<actor>/main-key) names a "signer" that is not an actor. hs2019 with an RSA key is
 //    verified as rsa-sha256, and the signer is the controller of the exact key the keyId names (or the
 //    keyId itself, when it names the actor, as SemApps peers sign), on the keyId's origin; when the key
-//    document is not the controller's own, the controller's document must list that exact key.
+//    document is not the controller's own, the controller's document must list that exact key (fetched
+//    signed as the Pod the request is addressed to, since GoToSocial refuses unsigned actor fetches).
 //    keys.getRemotePublicKeys also drops a key typed anything but rsa#RSAKey, and Misskey types its key
 //    "Key", so no Misskey signature verified; a key with a PEM is kept (the verifier checks it is RSA).
 //  - signature.generateSignatureHeaders signs with keyId = <actor>. Pods present their key at
@@ -127,6 +128,72 @@ function normalizeHs2019RsaSignatureAlgorithm(headers) {
         signature: signature.replace(algorithmParameters[0], algorithmParameters[0].replace(/hs2019/iu, 'rsa-sha256'))
     };
 }
+// ${MARKER}: does the controller's own actor document list the key? Servers with authorized fetch
+// (GoToSocial) answer an unsigned actor GET with 401, and a Pod provider has no instance actor, so the
+// fetch is signed as the Pod the verified request is addressed to, as other fetches on a Pod's behalf are.
+// That server then fetches the Pod's key with a request signed by the same key: while a check for a
+// controller is in flight, a nested check for it fails at once (the nested read is public, so it is
+// answered as anonymous) instead of waiting on itself. A confirmed key is remembered for ten minutes.
+const CONTROLLER_KEY_TTL_MS = 10 * 60 * 1000;
+const CONTROLLER_KEY_CACHE_MAX = 1000;
+const confirmedControllerKeys = new Map();
+const controllerChecksInFlight = new Set();
+async function controllerListsKey(ctx, requestPath, controllerUri, keyId, publicKeyPem) {
+    const cacheKey = JSON.stringify([controllerUri, keyId, publicKeyPem]);
+    const confirmedUntil = confirmedControllerKeys.get(cacheKey);
+    if (confirmedUntil !== undefined) {
+        if (confirmedUntil > Date.now())
+            return true;
+        confirmedControllerKeys.delete(cacheKey);
+    }
+    if (controllerChecksInFlight.has(controllerUri))
+        return false;
+    const lists = (document) => {
+        if (!document || typeof document !== 'object')
+            return false;
+        if ((document.id || document['@id']) !== controllerUri)
+            return false;
+        return [].concat(document.publicKey || []).some((listed) => {
+            if (typeof listed === 'string')
+                return listed === keyId;
+            if (!listed || typeof listed !== 'object' || (listed.id || listed['@id']) !== keyId)
+                return false;
+            const owner = listed.controller || listed.owner;
+            if (owner !== undefined && owner !== controllerUri)
+                return false;
+            return listed.publicKeyPem === undefined || listed.publicKeyPem === publicKeyPem;
+        });
+    };
+    controllerChecksInFlight.add(controllerUri);
+    try {
+        let signer = 'system';
+        try {
+            const [username] = new URL(requestPath, 'http://request.invalid').pathname.split('/').filter(Boolean);
+            if (username) {
+                const account = await ctx.call('auth.account.findByUsername', { username: decodeURIComponent(username) });
+                if (account && typeof account.webId === 'string' && /^https?:\\/\\//u.test(account.webId))
+                    signer = account.webId;
+            }
+        }
+        catch (e) {
+            signer = 'system';
+        }
+        const controller = await ctx.call('activitypub.actor.get', { actorUri: controllerUri, webId: signer }, { meta: { dataset: undefined, webId: signer } });
+        const listed = lists(controller);
+        if (listed) {
+            if (confirmedControllerKeys.size >= CONTROLLER_KEY_CACHE_MAX)
+                confirmedControllerKeys.delete(confirmedControllerKeys.keys().next().value);
+            confirmedControllerKeys.set(cacheKey, Date.now() + CONTROLLER_KEY_TTL_MS);
+        }
+        return listed;
+    }
+    catch (e) {
+        return false;
+    }
+    finally {
+        controllerChecksInFlight.delete(controllerUri);
+    }
+}
 const HttpSignatureService = {`;
 
 const SIGNATURE_PARSE_BEFORE = `                const parsedSignature = parseRequest({
@@ -134,11 +201,18 @@ const SIGNATURE_PARSE_BEFORE = `                const parsedSignature = parseReq
                     method,
                     headers
                 });`;
-const SIGNATURE_PARSE_AFTER = `                const parsedSignature = parseRequest({
-                    url: path || url.replace(new URL(url).origin, ''), // URL without domain name
-                    method,
-                    headers: normalizeHs2019RsaSignatureAlgorithm(headers) // ${MARKER}
-                });`;
+const SIGNATURE_PARSE_AFTER = `                let parsedSignature;
+                try {
+                    parsedSignature = parseRequest({
+                        url: path || url.replace(new URL(url).origin, ''), // URL without domain name
+                        method,
+                        headers: normalizeHs2019RsaSignatureAlgorithm(headers) // ${MARKER}
+                    });
+                }
+                catch (e) {
+                    // ${MARKER}: a malformed, expired or unsupported signature is not a valid one (401, not 500).
+                    return { isValid: false };
+                }`;
 
 const SIGNATURE_VERIFY_BEFORE = `                const [actorUri] = keyId.split('#');
                 // TODO: Check if keys are outdated
@@ -186,15 +260,9 @@ const SIGNATURE_VERIFY_AFTER = `                // ${MARKER}: verify with the ex
                             continue;
                         // A key document that is not the controller's own (GoToSocial's <actor>/main-key) only claims
                         // its controller: the controller's document has to list this exact key.
-                        if (actorUri !== keyDocumentUri) {
-                            const controllerKeys = await ctx.call('keys.getRemotePublicKeys', { webId: actorUri, keyType: KEY_TYPES.RSA });
-                            const listed = Array.isArray(controllerKeys) &&
-                                controllerKeys.some((listedKey) => (listedKey.id || listedKey['@id']) === keyId &&
-                                    (listedKey.controller || listedKey.owner) === actorUri &&
-                                    listedKey.publicKeyPem === key.publicKeyPem);
-                            if (!listed)
-                                continue;
-                        }
+                        if (actorUri !== keyDocumentUri &&
+                            !(await controllerListsKey(ctx, path || url, actorUri, keyId, key.publicKeyPem)))
+                            continue;
                         return { isValid: true, actorUri, publicKeyPem: key.publicKeyPem };
                     }
                     catch (e) {

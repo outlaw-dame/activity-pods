@@ -113,7 +113,13 @@ export function presentActivityStreamsActor<T>(actor: T): T {
   if (!actor || typeof actor !== 'object' || Array.isArray(actor)) return actor;
   const record = actor as unknown as JsonRecord;
   const typeKey = record.type !== undefined ? 'type' : '@type';
-  const actorTypes = [...new Set(asArray(record[typeKey]).map(shortActorType).filter((t): t is string => t !== null))];
+  const actorTypes = [
+    ...new Set(
+      asArray(record[typeKey])
+        .map(shortActorType)
+        .filter((t): t is string => t !== null)
+    )
+  ];
   if (actorTypes.length !== 1) return actor;
 
   let changed = false;

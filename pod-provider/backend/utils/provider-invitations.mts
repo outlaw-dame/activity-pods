@@ -138,7 +138,10 @@ function usable(invitation: SignupInvitation | null, now: number): invitation is
 }
 
 /** Why a code was refused, for the operator's log only: the caller still gets one answer for all of them. */
-export type InvitationRefusalReason = 'malformed' | 'unknown' | 'revoked-or-expired' | 'used-up';
+export type InvitationRefusalReason = 'malformed' | 'unknown' | 'invitation-id-not-code' | 'revoked-or-expired' | 'used-up';
+
+/** An invitation's id is a ULID: 26 Crockford base32 characters. Not secret, and never a code. */
+const ULID_RE = /^[0-9A-HJKMNP-TV-Z]{26}$/;
 
 export function createInvitationRedeemer({
   redis,
@@ -170,7 +173,7 @@ export function createInvitationRedeemer({
       } catch {
         unavailable();
       }
-      if (!invitation) refuse('unknown', { length: code.length });
+      if (!invitation) refuse(ULID_RE.test(code) ? 'invitation-id-not-code' : 'unknown', { length: code.length });
       const invitationId = invitation.id;
       if (!usable(invitation, now())) refuse('revoked-or-expired', { length: code.length, invitationId });
       const reservationId = crypto.randomUUID();

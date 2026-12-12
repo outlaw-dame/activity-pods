@@ -294,6 +294,9 @@ const SignUpForm = ({ onSignup, interactionId, redirectTarget, verifiedTransacti
     if (!password || password.length < 8) errs.password = 'Password must be at least 8 characters';
     if (invitationRequired && !verifiedTransaction && !invitationCode.trim()) {
       errs.invitationCode = 'An invitation code is required to sign up here';
+    } else if (invitationRequired && !verifiedTransaction && /^[0-9A-HJKMNP-TV-Z]{26}$/.test(invitationCode.trim())) {
+      // An invitation's id (a 26-character ULID) is shown next to its code, but only the code admits a signup.
+      errs.invitationCode = "That's the invitation's id, not its code. Paste the longer code instead.";
     }
     return errs;
   };
@@ -497,7 +500,7 @@ const SignUpForm = ({ onSignup, interactionId, redirectTarget, verifiedTransacti
               value={invitationCode}
               onChange={e => setInvitationCode(e.target.value)}
               error={!!errors.invitationCode}
-              helperText={errors.invitationCode || 'This provider is invitation-only. Ask its operator for a code.'}
+              helperText={errors.invitationCode || 'This provider is invitation-only. Paste the code its operator gave you.'}
               sx={{ ...fieldSx, mb: 2 }}
               inputProps={{
                 'aria-label': 'Invitation code',

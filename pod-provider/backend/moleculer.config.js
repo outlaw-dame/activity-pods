@@ -1,7 +1,10 @@
 const { WebAclMiddleware, CacherMiddleware } = require('@semapps/webacl');
 const { ObjectsWatcherMiddleware } = require('@semapps/sync');
 const { AccountEnrollmentMiddleware } = require('./middlewares/account-enrollment.mts');
+const { UsernameCaseMiddleware } = require('./middlewares/username-case.mts');
 const { AppControlMiddleware } = require('./middlewares/app-control.mts');
+const { ScopedAuthorizationCacheMiddleware } = require('./middlewares/sai-scoped-cache.mts');
+const { ScopedLifecycleAccessMiddleware } = require('./middlewares/sai-scoped-lifecycle-access.mts');
 const { LdpWritePermissionsMiddleware } = require('./middlewares/ldp-write-permissions.mts');
 const RemoteFetchRouterMiddleware = require('./middlewares/remote-fetch-router');
 const { SanitizeStatusMessageMiddleware } = require('./middlewares/sanitize-status-message.mts');
@@ -34,6 +37,7 @@ const { AdspLocalOntologyRegistrationMiddleware } = require('./middlewares/adsp-
 const { ActorBindingMiddleware } = require('./middlewares/actor-binding.mts');
 const { InboundEmbedCheckMiddleware } = require('./middlewares/inbound-embed-check.mts');
 const { BlockEnforcementMiddleware } = require('./middlewares/block-enforcement.mts');
+const { PodContainerBootstrapMiddleware } = require('./middlewares/pod-container-bootstrap.mts');
 const { createPhase8Tier1Instrumentation } = require('./lib/apdm-phase8-tier1-instrumentation');
 const { createPhase11QueryAttribution } = require('./lib/apdm-phase11-query-attribution');
 const { createFanoutCallPathProfile } = require('./lib/apdm-fanout-call-path-profile.mts');
@@ -170,7 +174,9 @@ function createPodCellMiddlewares() {
     RemoteFetchRouterMiddleware({ baseUrl: CONFIG.BASE_URL }),
     // Last, so it wraps outermost: an activity from a blocked actor is dropped before any other inbox
     // middleware does work for it. Off switch: POD_BLOCK_ENFORCEMENT=false.
-    BlockEnforcementMiddleware()
+    BlockEnforcementMiddleware(),
+    ScopedAuthorizationCacheMiddleware(),
+    ScopedLifecycleAccessMiddleware()
   );
 
   // Keep APDM measurement entirely opt-in. Phase 8 is installed first so
@@ -197,7 +203,12 @@ const actionCacheKind =
       : 'scan'
     : 'none';
 // Apply on every broker that may host auth actions, including distributed cells.
+// Usernames are case-insensitive: lowercase them before signup, login and account lookups.
+middlewares.push(UsernameCaseMiddleware());
 middlewares.push(AccountEnrollmentMiddleware());
+// Apply on every broker that may host ldp.registry: a new Pod's containers are created level by level in parallel
+// instead of one at a time, which was most of the signup wait. Off switch: POD_PARALLEL_CONTAINER_BOOTSTRAP=false.
+middlewares.push(PodContainerBootstrapMiddleware());
 // Apply on every broker: any action may set ctx.meta.$statusMessage, and a
 // refused character there crashes the process that writes the HTTP response.
 middlewares.push(SanitizeStatusMessageMiddleware());

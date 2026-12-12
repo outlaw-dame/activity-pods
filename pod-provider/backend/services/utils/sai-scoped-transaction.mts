@@ -1,0 +1,471 @@
+import { createHash } from 'node:crypto';
+import { nativeMembershipWhere, checkedIri, within } from './sai-native-membership.mts';
+import { normalizeResourceAuthorizationBatch, authorizeDelegatedGrant } from './sai-v23-policy.mts';
+import { scopedEpochWhere } from './sai-scoped-epoch.mts';
+import type { ScopedAdmissionEpoch } from './sai-scoped-epoch.mts';
+
+type Evidence = Parameters<typeof nativeMembershipWhere>[0];
+type Batch = ReturnType<typeof normalizeResourceAuthorizationBatch>['authorizations'];
+const interop = 'http://www.w3.org/ns/solid/interop#';
+const acl = 'http://www.w3.org/ns/auth/acl#';
+const rdfType = '<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>';
+const ledger = '<urn:apods:sai:mutation-ledger:v1>';
+const aclGraph = '<http://semapps.org/webacl>';
+const ns = 'urn:apods:sai:mutation:v1:';
+const term = (value: string) => '<' + value + '>';
+const pred = (value: string) => term(ns + value);
+const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+type Triple = readonly [string, string, string];
+function deny(): never {
+  throw Object.assign(new Error('Scoped SAI transaction refused'), { code: 'SAI_SCOPED_TRANSACTION_REFUSED', statusCode: 409 });
+}
+const statement = (t: Triple) => t.join(' ') + ' .';
+const statements = (ts: readonly Triple[]) => ts.map(statement).join('\n');
+const graph = (g: string, content: string) => 'GRAPH ' + g + ' { ' + content + ' }';
+const sorted = (rows: Batch) => [...rows].sort((a, b) => a.grantee < b.grantee ? -1 : a.grantee > b.grantee ? 1 : 0)
+  .map(row => ({ grantee: row.grantee, accessModes: [...row.accessModes].sort() }));
+
+function identities(evidence: Evidence) {
+  const root = checkedIri(evidence.storageRoot).replace(/\/$/u, '');
+  const key = hash([evidence.owner, evidence.resourceUri]);
+  const state = term(ns + 'resource:' + key);
+  return {
+    root, key, state,
+    forGrantee(grantee: string) {
+      const id = hash([key, grantee]);
+      return { authorization: term(checkedIri(root + '/sai-authorization-' + id)),
+        grant: term(checkedIri(root + '/sai-grant-' + id)), permission: term(ns + 'acl:' + id) };
+    }
+  };
+}
+
+function exactSubject(subject: string, triples: Triple[], g?: string): string {
+  const wrap = (s: string) => g ? graph(g, s) : s;
+  const allowed = triples.map(t => '(sameTerm(?p, ' + t[1] + ') && sameTerm(?o, ' + t[2] + '))').join(' || ');
+  return (triples.length ? wrap(statements(triples)) + '\n' : '') +
+    'FILTER NOT EXISTS { ' + wrap(subject + ' ?p ?o . ' +
+    (allowed ? 'FILTER(!(' + allowed + '))' : '')) + ' }';
+}
+
+const provenanceKeys = ['owner', 'storageRoot', 'registrySetUri', 'registryUri',
+  'dataRegistrationUri', 'shapeTreeUri', 'resourceUri'] as const;
+
+function stateTriples(evidence: Evidence, revision: string): Triple[] {
+  const { state, root } = identities(evidence);
+  return [[state, pred('revision'), revision], ...provenanceKeys.map((k): Triple =>
+    [state, pred(k), term(k === 'storageRoot' ? root : evidence[k])])];
+}
+
+/** Read exactly the previously committed membership identity, without
+ * requiring the former registration to still exist. The caller independently
+ * admits the owner and actual storage root. This is removal-only evidence,
+ * never an alternate way to grant access.
+ */
+export function scopedRevocationEvidenceQuery(owner: string, storageRoot: string, resourceUri: string) {
+  checkedIri(owner);
+  if (!owner.startsWith('https://')) deny();
+  const root = within(owner, storageRoot).replace(/\/$/u, '');
+  const resource = within(root, resourceUri);
+  const state = term(ns + 'resource:' + hash([owner, resource]));
+  const variables = ['registrySetUri', 'registryUri', 'dataRegistrationUri', 'shapeTreeUri'] as const;
+  const fixed: Triple[] = [[state, pred('revision'), '?revision'],
+    [state, pred('owner'), term(owner)], [state, pred('storageRoot'), term(root)],
+    [state, pred('resourceUri'), term(resource)],
+    ...variables.map((key): Triple => [state, pred(key), '?' + key])];
+  return 'SELECT ?revision ' + variables.map(k => '?' + k).join(' ') +
+    ' WHERE { ' + exactSubject(state, fixed, ledger) + ' } LIMIT 2';
+}
+
+function projections(evidence: Evidence, granteeUri: string, modes: string[]) {
+  const { authorization, grant, permission } = identities(evidence).forGrantee(granteeUri);
+  const owner = term(evidence.owner), resource = term(evidence.resourceUri), grantee = term(granteeUri);
+  function projection(subject: string, kind: string, scope: string, modes: string[]): Triple[] {
+    if (!modes.length) return [];
+    return [
+      [subject, rdfType, term(interop + kind)],
+      [subject, term(interop + 'dataOwner'), owner],
+      [subject, term(interop + 'grantedBy'), owner],
+      [subject, term(interop + 'grantee'), grantee],
+      [subject, term(interop + 'registeredShapeTree'), term(evidence.shapeTreeUri)],
+      [subject, term(interop + 'hasDataRegistration'), term(evidence.dataRegistrationUri)],
+      [subject, term(interop + 'hasDataInstance'), resource],
+      [subject, term(interop + scope), term(interop + 'SelectedFromRegistry')],
+      ...modes.map((m): Triple => [subject, term(interop + 'accessMode'), term(acl + m.slice(4))])
+    ];
+  }
+  function aclProjection(modes: string[]): Triple[] {
+    return modes.length ? [[permission, rdfType, term(acl + 'Authorization')],
+      [permission, term(acl + 'agent'), grantee], [permission, term(acl + 'accessTo'), resource],
+      ...modes.map((m): Triple => [permission, term(acl + 'mode'), term(acl + m.slice(4))])] : [];
+  }
+
+  return { authorization, grant, permission,
+    a: projection(authorization, 'DataAuthorization', 'scopeOfAuthorization', modes),
+    b: projection(grant, 'DataGrant', 'scopeOfGrant', modes), c: aclProjection(modes) };
+}
+
+
+interface ScopedRequest { expectedRevision: number; operationId: string; desired: unknown; admissionEpochs?: readonly ScopedAdmissionEpoch[] }
+function requestIdentity(evidence: Evidence, input: ScopedRequest) {
+  nativeMembershipWhere(evidence);
+  if (!input || !Number.isSafeInteger(input.expectedRevision) || input.expectedRevision < 0 ||
+      input.expectedRevision >= Number.MAX_SAFE_INTEGER || typeof input.operationId !== 'string' ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(input.operationId)) deny();
+  const desired = sorted(normalizeResourceAuthorizationBatch(evidence.owner, evidence.resourceUri, input.desired).authorizations);
+  if (!desired.length || desired.some(r => r.accessModes.includes('acl:Control'))) deny();
+  const ids = identities(evidence);
+  const canonical = [evidence.owner, ids.root, evidence.registrySetUri, evidence.registryUri,
+    evidence.dataRegistrationUri, evidence.shapeTreeUri, evidence.resourceUri];
+  const requestDigest = hash([canonical, input.expectedRevision, desired]);
+  const receipt = term(ns + 'operation:' + hash([ids.key, input.operationId]));
+  const revision = input.expectedRevision + 1;
+  return { ids, desired, canonical, requestDigest, receipt, revision };
+}
+/** Same live-admission predicate for mutation and current-success readback.
+ * Historical receipts are unchanged; pure removal needs no live membership.
+ * An absent epoch matches only a never-managed principal.
+ */
+function scopedLiveAdmission(evidence: Evidence, desired: ReturnType<typeof sorted>,
+  epochs: readonly ScopedAdmissionEpoch[] = []) {
+  if (new Set(epochs.map(e=>e.grantee)).size !== epochs.length || epochs.some(e=>
+    typeof e.token !== 'string' || !desired.some(row=>row.grantee===e.grantee && row.accessModes.length))) deny();
+  const active = desired.filter(row=>row.accessModes.length);
+  return active.length ? [nativeMembershipWhere(evidence), ...active.map(row=>
+    scopedEpochWhere(evidence.owner,row.grantee,epochs.find(e=>e.grantee===row.grantee)?.token))] : [];
+}
+
+/** Recover an original desired-state request after process restart without
+ * reconstructing the old modes. Exact receipt request fingerprint and
+ * projection are read in one snapshot. A reused operation ID with different
+ * content or malformed revision never authorizes another write.
+ */
+export function scopedRequestOutcomeQuery(evidence: Evidence, input: ScopedRequest): string {
+  const { ids, desired, requestDigest, receipt, revision } = requestIdentity(evidence, input);
+  const fixed: Triple[] = [[receipt, pred('resource'), ids.state],
+    [receipt, pred('requestDigest'), '"' + requestDigest + '"'], [receipt, pred('revision'), String(revision)],
+    [receipt, pred('digest'), '?receiptDigest']];
+  const receiptPattern = exactSubject(receipt, fixed, ledger) +
+    ' FILTER(isLiteral(?receiptDigest) && DATATYPE(?receiptDigest) = <http://www.w3.org/2001/XMLSchema#string> && ' +
+    'REGEX(STR(?receiptDigest), "^[0-9a-f]{64}$"))';
+  const currentPattern = exactSubject(ids.state, stateTriples(evidence, String(revision)), ledger);
+  const laterPattern = exactSubject(ids.state, stateTriples(evidence, '?laterRevision'), ledger) +
+    ' FILTER(DATATYPE(?laterRevision) = <http://www.w3.org/2001/XMLSchema#integer> && ' +
+    'REGEX(STR(?laterRevision), "^[1-9][0-9]*$") && ?laterRevision > ' + revision +
+    ' && ?laterRevision <= ' + Number.MAX_SAFE_INTEGER + ')';
+  const projected = [...scopedLiveAdmission(evidence,desired,input.admissionEpochs), ...desired.flatMap(row => {
+    const { authorization, grant, permission, a, b, c } = projections(evidence, row.grantee, row.accessModes);
+    return [exactSubject(authorization, a), exactSubject(grant, b), exactSubject(permission, c, aclGraph),
+      slotProjection(evidence, row.grantee).pattern];
+  })].join('\n');
+  return 'SELECT ?present ?recorded ?current ?later ?projection WHERE { ' +
+    'BIND(EXISTS { ' + graph(ledger, receipt + ' ?rp ?ro .') + ' } AS ?present) ' +
+    'BIND(EXISTS { ' + receiptPattern + ' } AS ?recorded) ' +
+    'BIND(EXISTS { ' + currentPattern + ' } AS ?current) ' +
+    'BIND(EXISTS { ' + laterPattern + ' } AS ?later) ' +
+    'BIND(EXISTS { ' + projected + ' } AS ?projection) }';
+}
+
+
+/** A deliberately bounded, single-hop delegated slot per direct grantee.
+ * Only an authenticated owner can enable the policy. Child identities are
+ * deterministic; a direct parent mutation clears the policy and child in
+ * the same conditional RDF update. No public service consumes these
+ * primitives. Multi-hop and application-consent exception are withheld.
+ */
+export interface ScopedDelegationSlot {
+  grantor: string;
+  child?: { grantee: string; accessModes: readonly string[] };
+}
+function delegationIds(evidence: Evidence, grantor: string) {
+  const ids = identities(evidence);
+  const id = hash([ids.key, grantor]);
+  return {
+    parentGrant: ids.forGrantee(grantor).grant,
+    slot: term(ns + 'delegation:' + id),
+    childGrant: term(checkedIri(ids.root + '/sai-delegated-grant-' + id)),
+    childPermission: term(ns + 'delegated-acl:' + id)
+  };
+}
+function slotProjection(evidence: Evidence, grantor: string, slot?: ScopedDelegationSlot) {
+  const ids = delegationIds(evidence, grantor);
+  const policy: Triple[] = [], rdf: Triple[] = [], rights: Triple[] = [];
+  if (slot) {
+    if (slot.grantor !== grantor) deny();
+    policy.push([ids.slot, pred('parentGrant'), ids.parentGrant],
+      [ids.slot, pred('grantor'), term(grantor)], [ids.slot, pred('delegationLimit'), '1']);
+    if (slot.child) {
+      const normalized = sorted(normalizeResourceAuthorizationBatch(evidence.owner, evidence.resourceUri,
+        [{ grantee: slot.child.grantee, accessModes: slot.child.accessModes }]).authorizations)[0]!;
+      if (normalized.grantee === grantor || !normalized.accessModes.length ||
+          normalized.accessModes.includes('acl:Control')) deny();
+      const child = term(normalized.grantee), resource = term(evidence.resourceUri);
+      policy.push([ids.slot, pred('childGrantee'), child],
+        ...normalized.accessModes.map((mode): Triple => [ids.slot, pred('childMode'), term(acl + mode.slice(4))]));
+      rdf.push([ids.childGrant, rdfType, term(interop + 'DelegatedDataGrant')],
+        [ids.childGrant, term(interop + 'dataOwner'), term(evidence.owner)],
+        [ids.childGrant, term(interop + 'grantedBy'), term(grantor)],
+        [ids.childGrant, term(interop + 'grantee'), child],
+        [ids.childGrant, term(interop + 'delegationOfGrant'), ids.parentGrant],
+        [ids.childGrant, term(interop + 'registeredShapeTree'), term(evidence.shapeTreeUri)],
+        [ids.childGrant, term(interop + 'hasDataRegistration'), term(evidence.dataRegistrationUri)],
+        [ids.childGrant, term(interop + 'hasDataInstance'), resource],
+        [ids.childGrant, term(interop + 'scopeOfGrant'), term(interop + 'SelectedFromRegistry')],
+        ...normalized.accessModes.map((mode): Triple => [ids.childGrant, term(interop + 'accessMode'), term(acl + mode.slice(4))]));
+      rights.push([ids.childPermission, rdfType, term(acl + 'Authorization')],
+        [ids.childPermission, term(acl + 'agent'), child], [ids.childPermission, term(acl + 'accessTo'), resource],
+        ...normalized.accessModes.map((mode): Triple => [ids.childPermission, term(acl + 'mode'), term(acl + mode.slice(4))]));
+    }
+  }
+  return { ...ids, policy, rdf, rights,
+    pattern: [exactSubject(ids.slot, policy, ledger), exactSubject(ids.childGrant, rdf),
+      exactSubject(ids.childPermission, rights, aclGraph)].join('\n') };
+}
+export function scopedDelegationSlotReadQuery(evidence: Evidence, desired: unknown) {
+  nativeMembershipWhere(evidence);
+  const rows = sorted(normalizeResourceAuthorizationBatch(evidence.owner, evidence.resourceUri, desired).authorizations);
+  if (!rows.length) deny();
+  const values = rows.map(row => {
+    const ids = delegationIds(evidence, row.grantee);
+    return '(' + term(row.grantee) + ' ' + ids.slot + ' ' + ids.parentGrant + ')';
+  }).join(' ');
+  return 'SELECT ?grantor ?parentGrant ?p ?o WHERE { VALUES (?grantor ?slot ?parentGrant) { ' + values +
+    ' } ' + graph(ledger, '?slot ?p ?o .') + ' } LIMIT ' + (rows.length * 7 + 1);
+}
+
+interface DelegationMutationInput {
+  expectedRevision: number;
+  operationId: string;
+  grantor: string;
+  parentModes: unknown;
+}
+function compileDelegationMutation(evidence: Evidence, input: DelegationMutationInput,
+  oldSlot: ScopedDelegationSlot | undefined, newSlot: ScopedDelegationSlot | undefined,
+  kind: string, requiresMembership = true) {
+  const membership = nativeMembershipWhere(evidence);
+  const parentInput = [{ grantee: input.grantor, accessModes: input.parentModes }];
+  const { ids, desired, canonical, receipt, revision: next } = requestIdentity(evidence, {
+    expectedRevision: input.expectedRevision, operationId: input.operationId, desired: parentInput
+  });
+  const parent = desired[0]!;
+  if (!parent.accessModes.length || input.expectedRevision < 1 ||
+      [oldSlot, newSlot].some(slot => slot?.child?.accessModes.some(mode => !parent.accessModes.includes(mode as typeof parent.accessModes[number])))) deny();
+  const before = slotProjection(evidence, parent.grantee, oldSlot);
+  const after = slotProjection(evidence, parent.grantee, newSlot);
+  const parentProjection = projections(evidence, parent.grantee, parent.accessModes);
+  const oldState = stateTriples(evidence, String(input.expectedRevision));
+  const newState = stateTriples(evidence, String(next));
+  const requestDigest = hash([kind, canonical, input.expectedRevision, parent, oldSlot ?? null, newSlot ?? null]);
+  const digest = requestDigest;
+  const receiptTriples: Triple[] = [[receipt, pred('resource'), ids.state],
+    [receipt, pred('digest'), '"' + digest + '"'], [receipt, pred('requestDigest'), '"' + requestDigest + '"'],
+    [receipt, pred('revision'), String(next)]];
+  const live = requiresMembership ? [membership,scopedEpochWhere(evidence.owner,parent.grantee),
+    ...(newSlot?.child ? [scopedEpochWhere(evidence.owner,newSlot.child.grantee)] : [])] : [];
+  const parentExact = [exactSubject(parentProjection.authorization, parentProjection.a),
+    exactSubject(parentProjection.grant, parentProjection.b), exactSubject(parentProjection.permission, parentProjection.c, aclGraph)];
+  const where = [...live,exactSubject(ids.state, oldState, ledger),
+    exactSubject(receipt, [], ledger), ...parentExact, before.pattern].join('\n');
+  const readback = [...live,...parentExact,after.pattern].join('\n');
+  const deletion = [statements(before.rdf), graph(aclGraph, statements(before.rights)),
+    graph(ledger, statements([...oldState, ...before.policy]))].join('\n');
+  const insertion = [statements(after.rdf), graph(aclGraph, statements(after.rights)),
+    graph(ledger, statements([...newState, ...receiptTriples, ...after.policy]))].join('\n');
+  const recorded = exactSubject(receipt, receiptTriples, ledger);
+  const current = exactSubject(ids.state, newState, ledger);
+  return Object.freeze({
+    update: 'DELETE { ' + deletion + ' } INSERT { ' + insertion + ' } WHERE { ' + where + ' }',
+    receiptQuery: 'ASK WHERE { ' + recorded + ' }',
+    currentQuery: 'ASK WHERE { ' + current + ' }',
+    outcomeQuery: 'SELECT ?recorded ?current ?projection WHERE { BIND(EXISTS { ' + recorded +
+      ' } AS ?recorded) BIND(EXISTS { ' + current + ' } AS ?current) BIND(EXISTS { ' + readback + ' } AS ?projection) }',
+    expectedRevision: input.expectedRevision, revision: next, digest, requestDigest,
+    revocationOnly: !newSlot?.child && Boolean(oldSlot?.child), rows: Object.freeze([]),
+    childGrant: after.childGrant, childPermission: after.childPermission
+  });
+}
+/** Explicit owner opt-in, conditional on the exact original direct grant. */
+export function compileScopedDelegationPolicy(evidence: Evidence, input: DelegationMutationInput & { authenticatedOwner: string }) {
+  if (input.authenticatedOwner !== evidence.owner) deny();
+  return compileDelegationMutation(evidence, input, undefined, { grantor: input.grantor }, 'enable-delegation');
+}
+/** The independently verified social agent may delegate only a strict
+ * subset of its exact owner-issued grant for this selected resource.
+ */
+export function compileScopedDelegatedGrant(evidence: Evidence, input: DelegationMutationInput & {
+  request: unknown;
+  context: Parameters<typeof authorizeDelegatedGrant>[2];
+}) {
+  if (input.context.verifiedGranteeType !== 'interop:SocialAgent' ||
+      input.context.authenticatedWebId !== input.grantor) deny();
+  const parent = sorted(normalizeResourceAuthorizationBatch(evidence.owner, evidence.resourceUri,
+    [{ grantee: input.grantor, accessModes: input.parentModes }]).authorizations)[0]!;
+  const parentGrant = delegationIds(evidence, parent.grantee).parentGrant.slice(1,-1);
+  const child = authorizeDelegatedGrant({
+    id: parentGrant, dataOwner: evidence.owner, grantedBy: evidence.owner, grantee: parent.grantee,
+    dataRegistration: evidence.dataRegistrationUri, shapeTree: evidence.shapeTreeUri,
+    scope: 'interop:SelectedFromRegistry', instances: [evidence.resourceUri], accessModes: parent.accessModes,
+    delegationAllowed: true, delegationLimit: 1
+  }, input.request, input.context);
+  if (child.scope !== 'interop:SelectedFromRegistry' || child.instances.length !== 1 ||
+      child.instances[0] !== evidence.resourceUri || child.accessModes.includes('acl:Control') ||
+      child.delegationAllowed !== false || child.delegationLimit !== 0) deny();
+  return compileDelegationMutation(evidence, input, { grantor: parent.grantee },
+    { grantor: parent.grantee, child: { grantee: child.grantee, accessModes: child.accessModes } }, 'delegate-selected');
+}
+/** A grantor or owner may remove the exact child even without membership.
+ * The current direct parent and slot are independently checked at commit.
+ */
+export function compileScopedDelegatedRemoval(evidence: Evidence, input: DelegationMutationInput & {
+  authenticatedWebId: string; previous: ScopedDelegationSlot
+}) {
+  if (input.authenticatedWebId !== evidence.owner && input.authenticatedWebId !== input.grantor) deny();
+  if (input.previous.grantor !== input.grantor || !input.previous.child) deny();
+  return compileDelegationMutation(evidence, input, input.previous, { grantor: input.grantor }, 'revoke-delegation', false);
+}
+
+
+/** Internal exact-current grant evidence. The final store snapshot binds the
+ * candidate modes, complete RDF/ACL projections, membership and lifecycle
+ * epochs together. Not a bearer capability or public grant-listing route.
+ */
+export function compileScopedGrantEvidence(evidence: Evidence, input: {
+  revision: number; grantee: string; accessModes: unknown;
+  delegation?: ScopedDelegationSlot; admissionEpochs?: readonly ScopedAdmissionEpoch[];
+}) {
+  if (!Number.isSafeInteger(input.revision) || input.revision < 1) deny();
+  const membership = nativeMembershipWhere(evidence);
+  const direct = sorted(normalizeResourceAuthorizationBatch(evidence.owner, evidence.resourceUri,
+    [{grantee: input.grantee, accessModes: input.accessModes}]).authorizations)[0]!;
+  if (!direct.accessModes.length || direct.accessModes.includes('acl:Control')) deny();
+  const slot = input.delegation;
+  if (slot && (slot.grantor !== direct.grantee ||
+      slot.child?.accessModes.some(mode => !direct.accessModes.includes(mode as typeof direct.accessModes[number])))) deny();
+  const child = slot?.child ? sorted(normalizeResourceAuthorizationBatch(evidence.owner, evidence.resourceUri,
+    [{grantee:slot.child.grantee,accessModes:slot.child.accessModes}]).authorizations)[0] : undefined;
+  const principals = [direct.grantee, ...(child ? [child.grantee] : [])];
+  const epochs = input.admissionEpochs ?? [];
+  if (new Set(epochs.map(e=>e.grantee)).size !== epochs.length ||
+      epochs.some(e=>typeof e.token !== 'string' || !principals.includes(e.grantee))) deny();
+  const p = projections(evidence,direct.grantee,direct.accessModes);
+  const d = slotProjection(evidence,direct.grantee,slot);
+  const ids = identities(evidence);
+  const where = [membership, exactSubject(ids.state,stateTriples(evidence,String(input.revision)),ledger),
+    exactSubject(p.authorization,p.a), exactSubject(p.grant,p.b), exactSubject(p.permission,p.c,aclGraph),
+    d.pattern, ...principals.map(grantee=>scopedEpochWhere(evidence.owner,grantee,epochs.find(e=>e.grantee===grantee)?.token))].join('\n');
+  return Object.freeze({
+    query:'SELECT ?current WHERE { BIND(EXISTS { '+where+' } AS ?current) }',
+    grant:Object.freeze({
+      owner:evidence.owner,resourceUri:evidence.resourceUri,shapeTreeUri:evidence.shapeTreeUri,
+      dataRegistrationUri:evidence.dataRegistrationUri,revision:input.revision,
+      grantee:direct.grantee,authorizationUri:p.authorization.slice(1,-1),grantUri:p.grant.slice(1,-1),
+      accessModes:Object.freeze([...direct.accessModes]),delegationAllowed:Boolean(slot),
+      delegationLimit:slot ? 1 : 0,
+      ...(child ? {child:Object.freeze({grantee:child.grantee,grantUri:d.childGrant.slice(1,-1),
+        parentGrantUri:p.grant.slice(1,-1),accessModes:Object.freeze([...child.accessModes]),delegationAllowed:false,delegationLimit:0})} : {})
+    })
+  });
+}
+
+/** One authoritative snapshot of revision and requested grantees' managed
+ * modes. This is a candidate read, not a capability. The later mutation
+ * compares all old RDF/ACL triples atomically and fails on any discrepancy.
+ */
+export function scopedStateReadQuery(evidence: Evidence, desired: unknown) {
+  nativeMembershipWhere(evidence); // Validate all identifiers, even for cleanup.
+  const rows = sorted(normalizeResourceAuthorizationBatch(evidence.owner, evidence.resourceUri, desired).authorizations);
+  if (!rows.length || rows.some(row => row.accessModes.includes('acl:Control'))) deny();
+  const ids = identities(evidence);
+  const values = rows.map(row => '(' + term(row.grantee) + ' ' + ids.forGrantee(row.grantee).authorization + ')').join(' ');
+  return 'SELECT ?grantee ?revision ?mode WHERE { VALUES (?grantee ?authorization) { ' + values + ' } ' +
+    'OPTIONAL { ' + graph(ledger, ids.state + ' ' + pred('revision') + ' ?revision .') + ' } ' +
+    'OPTIONAL { ?authorization ' + term(interop + 'accessMode') + ' ?mode . } } LIMIT ' + (rows.length * 4 + 1);
+}
+
+/** Candidate storage projection, deliberately not wired to a service or HTTP.
+ * All input evidence and previous managed modes must come from authenticated
+ * native reads, never untrusted caller snapshots. This only supports owner
+ * direct grants with the existing WebACL modes; Control is withheld.
+ * Native controlled-container indexing, grant visibility, all other writers,
+ * account status and cache invalidation must qualify before activation.
+ */
+export function compileScopedTransaction(evidence: Evidence, input: {
+  expectedRevision: number;
+  operationId: string;
+  previous: unknown;
+  desired: unknown;
+  previousDelegations?: readonly ScopedDelegationSlot[];
+  admissionEpochs?: readonly ScopedAdmissionEpoch[];
+}) {
+  const { ids, desired, canonical, requestDigest, receipt, revision: next } = requestIdentity(evidence, input);
+  const previous = sorted(normalizeResourceAuthorizationBatch(evidence.owner, evidence.resourceUri, input.previous).authorizations);
+  if (!desired.length || previous.length !== desired.length ||
+      previous.some((r, i) => r.grantee !== desired[i]?.grantee) ||
+      [...previous, ...desired].some(r => r.accessModes.includes('acl:Control')) ||
+      (input.expectedRevision === 0 && previous.some(r => r.accessModes.length))) deny();
+
+  // Identity excludes mutable registration and mode values: relocation or
+  // contradictory old state must conflict instead of orphaning an ACL.
+  const { state } = ids;
+  const slots = [...(input.previousDelegations ?? [])].sort((a,b) => a.grantor < b.grantor ? -1 : a.grantor > b.grantor ? 1 : 0);
+  if (new Set(slots.map(s => s.grantor)).size !== slots.length || slots.some(slot => {
+    const parent = previous.find(r => r.grantee === slot.grantor);
+    return !parent?.accessModes.length || slot.child?.accessModes.some(m => !parent.accessModes.includes(m as typeof parent.accessModes[number]));
+  })) deny();
+  const digest = hash([canonical, input.expectedRevision, previous, desired, ...(slots.length ? [slots] : [])]);
+  const revision = pred('revision');
+  const receiptTriples: Triple[] = [
+    [receipt, pred('resource'), state], [receipt, pred('digest'), '"' + digest + '"'],
+    [receipt, pred('requestDigest'), '"' + requestDigest + '"'], [receipt, revision, String(next)]
+  ];
+  // Membership identity is immutable for this resource ledger. A relocated
+  // resource must be reconciled explicitly; it cannot silently orphan grants
+  // by changing provenance, even when mutating a different grantee.
+  const oldState: Triple[] = input.expectedRevision === 0 ? [] : stateTriples(evidence, String(input.expectedRevision));
+  const newState: Triple[] = stateTriples(evidence, String(next));
+  const oldRdf: Triple[] = [], newRdf: Triple[] = [], oldAcl: Triple[] = [], newAcl: Triple[] = [], oldPolicies: Triple[] = [];
+  // A removal-only transaction may clean up an existing grant after
+  // membership is withdrawn. Its old RDF/ACL must still match exactly.
+  // Any nonempty desired permission requires current membership.
+  const revocationOnly = desired.every(r => r.accessModes.length === 0);
+  if (revocationOnly && !previous.some(r => r.accessModes.length)) deny();
+  const live = scopedLiveAdmission(evidence,desired,input.admissionEpochs);
+  const where: string[] = [...live];
+  const readback: string[] = [...live];
+  // No unknown triples are deleted: verify the complete expected subject
+  // shape, including absence, under the same store transaction.
+
+  where.push(exactSubject(state, oldState, ledger), exactSubject(receipt, [], ledger));
+  const rows = desired.map((row, i) => {
+    const { authorization, grant, permission } = ids.forGrantee(row.grantee);
+    const { a, b, c } = projections(evidence, row.grantee, previous[i]!.accessModes);
+    where.push(exactSubject(authorization, a), exactSubject(grant, b), exactSubject(permission, c, aclGraph));
+    const delegation = slotProjection(evidence, row.grantee, slots.find(s => s.grantor === row.grantee));
+    where.push(delegation.pattern);
+    oldRdf.push(...a, ...b, ...delegation.rdf); oldAcl.push(...c, ...delegation.rights);
+    oldPolicies.push(...delegation.policy);
+    const { a: nextA, b: nextB, c: nextC } = projections(evidence, row.grantee, row.accessModes);
+    newRdf.push(...nextA, ...nextB);
+    newAcl.push(...nextC);
+    readback.push(exactSubject(authorization, nextA), exactSubject(grant, nextB),
+      exactSubject(permission, nextC, aclGraph), slotProjection(evidence, row.grantee).pattern);
+    return Object.freeze({ grantee: row.grantee, authorization, grant, permission });
+  });
+  const deletion = [statements(oldRdf), graph(aclGraph, statements(oldAcl)), graph(ledger, statements([...oldState, ...oldPolicies]))].join('\n');
+  const insertion = [statements(newRdf), graph(aclGraph, statements(newAcl)),
+    graph(ledger, statements([...newState, ...receiptTriples]))].join('\n');
+  const receiptPattern = exactSubject(receipt, receiptTriples, ledger);
+  const currentPattern = exactSubject(state, newState, ledger);
+  // A single snapshot distinguishes historical receipt from current exact
+  // projection; separate ASK requests could race another mutation.
+  const outcomeQuery = 'SELECT ?recorded ?current ?projection WHERE { ' +
+    'BIND(EXISTS { ' + receiptPattern + ' } AS ?recorded) ' +
+    'BIND(EXISTS { ' + currentPattern + ' } AS ?current) ' +
+    'BIND(EXISTS { ' + readback.join('\n') + ' } AS ?projection) }';
+  return Object.freeze({
+    update: 'DELETE { ' + deletion + ' } INSERT { ' + insertion + ' } WHERE { ' + where.join('\n') + ' }',
+    receiptQuery: 'ASK WHERE { ' + receiptPattern + ' }',
+    currentQuery: 'ASK WHERE { ' + currentPattern + ' }',
+    outcomeQuery, revocationOnly,
+    expectedRevision: input.expectedRevision, revision: next, digest, requestDigest, rows: Object.freeze(rows)
+  });
+}

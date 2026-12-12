@@ -4,20 +4,10 @@ import { exactNativeAppRegistration, normalizeResourceAuthorizationBatch, resolv
 import { runScopedRequest, readScopedRevocationEvidence } from './sai-scoped-execution.mts';
 import { nativeMembershipWhere } from './sai-native-membership.mts';
 
+import { nativeScopedEndpointEnabled, disposableOrigin as origin, disposableApp } from './sai-scoped-release.mts';
+export { nativeScopedEndpointEnabled } from './sai-scoped-release.mts';
+
 const { MoleculerError } = Errors;
-const origin = 'https://paper-e2e.test:3443';
-const disposableApp = 'https://app-e2e.test:3443/app';
-
-// No environment combination can activate this route at a normal production
-// origin. The eventual production release requires a separately reviewed
-// lifecycle/other-writer and distributed cache fence, not a flag flip.
-export function nativeScopedEndpointEnabled(env = process.env): boolean {
-  return env.NODE_ENV === 'test' &&
-    env.APODS_ATPROTO_TEST_STORAGE_DISPOSABLE === 'confirmed' &&
-    env.APODS_SAI_SCOPED_ENDPOINT_DISPOSABLE === 'confirmed' &&
-    env.SEMAPPS_HOME_URL === origin + '/';
-}
-
 interface EndpointContext {
   params: { shapeTreeUri?: string; resourceUri?: string; expectedRevision?: number;
     operationId?: string; authorizations?: unknown };

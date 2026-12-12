@@ -151,7 +151,7 @@ async function scopedPrepare() {
 }
 // Real SemApps evaluator, not a stub of its permission decision. This broker
 // intentionally does not mount public HTTP or enable the production cache.
-async function withWebAcl(check) {
+async function withWebAcl(check, { nodeID = 'sai-scoped-proof', cacheGrantee } = {}) {
   const path = require('node:path');
   const { ServiceBroker } = require('moleculer');
   const { TripleStoreService } = require('@semapps/triplestore');
@@ -159,7 +159,10 @@ async function withWebAcl(check) {
   const { OntologiesService, as, dc, pair } = require('@semapps/ontologies');
   const { LdpService } = require('@semapps/ldp');
   const { WebAclService } = require('@semapps/webacl');
-  const broker = new ServiceBroker({ nodeID: 'sai-scoped-proof', logger: false });
+  const { ScopedAuthorizationCacheMiddleware } = require('../middlewares/sai-scoped-cache.mts');
+  const broker = new ServiceBroker({ nodeID, logger: false, ...(cacheGrantee ? {
+    cacher: 'Memory', middlewares: [ScopedAuthorizationCacheMiddleware({ enabled: true, grantee: cacheGrantee })]
+  } : {}) });
   broker.createService({ name: 'api', actions: { addRoute() {}, removeRoute() {} } });
   broker.createService({ mixins: [OntologiesService], settings: { ontologies: [as, dc, pair] } });
   broker.createService({ mixins: [JsonLdService], settings: {
@@ -180,7 +183,7 @@ async function withWebAcl(check) {
         webId, resourceUri, rights: { [mode]: true }
       }, { meta: { dataset } });
       return rights?.[mode] === true;
-    });
+    }, broker);
   } finally { await broker.stop(); }
 }
 async function scopedVerify() {
@@ -330,6 +333,34 @@ async function delegationVerify() {
     assert.equal(await hasRight(child,delegatedResourceUri,'read'),false);
   });
 }
+// Two live independent cached brokers read the same authoritative store.
+// Deliberately seed stale decisions AFTER the store update, as an old
+// in-flight fill could. Neither broker may consume a stale allow or deny.
+async function scopedCacheVerify() {
+  const e = { ...evidence, resourceUri: siblingUri };
+  const request = { expectedRevision: 0, operationId: operation(8), desired: [row(client, ['acl:Read'])] };
+  const revoke = { expectedRevision: 1, operationId: operation(9), desired: [row(client)] };
+  await withWebAcl(async (first, brokerA) => {
+    await withWebAcl(async (second, brokerB) => {
+      const params = { webId: client, resourceUri: siblingUri, rights: { read: true } };
+      const poison = async (broker, read) => {
+        const key = broker.cacher.getCacheKey('webacl.resource.hasRights', params, { dataset },
+          ['resourceUri', 'rights', 'webId']);
+        await broker.cacher.set(key, { read });
+        assert.deepEqual(await broker.cacher.get(key), { read });
+      };
+      await Promise.all([poison(brokerA, true), poison(brokerB, true)]);
+      assert.deepEqual(await Promise.all([first(client, siblingUri, 'read'), second(client, siblingUri, 'read')]), [false,false]);
+      assert.equal(await runScopedRequest(executionStore, e, request), 'committed-current');
+      await Promise.all([poison(brokerA, false), poison(brokerB, false)]);
+      assert.deepEqual(await Promise.all([first(client, siblingUri, 'read'), second(client, siblingUri, 'read')]), [true,true]);
+      assert.equal(await runScopedRequest(executionStore, e, revoke), 'committed-current');
+      // A stale fill after revocation must not be used, even with no clean.
+      await Promise.all([poison(brokerA, true), poison(brokerB, true)]);
+      assert.deepEqual(await Promise.all([first(client, siblingUri, 'read'), second(client, siblingUri, 'read')]), [false,false]);
+    }, { nodeID: 'sai-cache-proof-b', cacheGrantee: client });
+  }, { nodeID: 'sai-cache-proof-a', cacheGrantee: client });
+}
 async function prepare() {
   assert.equal(await store.exists(dataset), false, 'Use a fresh disposable proof store');
   await store.create(dataset);
@@ -412,6 +443,7 @@ async function verify() {
   await assertRevoked();
   await scopedVerify();
   await delegationVerify();
+  await scopedCacheVerify();
   await store.delete(dataset);
 }
 
@@ -419,7 +451,7 @@ async function verify() {
   const phase = process.argv[2];
   assert(['prepare', 'verify'].includes(phase));
   await (phase === 'prepare' ? prepare() : verify());
-  console.log(JSON.stringify({ ok: true, phase, proof: 'sai-resource-atomicity', synthetic: true, nativeMembershipGuard: true, scopedCompiler: true, realWebAclEvaluator: phase === 'verify', scopedExecutionRecovery: true, restartSafeRequestReceipt: true, durableRevocationProvenance: true, boundedDelegationPersistence: true }));
+  console.log(JSON.stringify({ ok: true, phase, proof: 'sai-resource-atomicity', synthetic: true, nativeMembershipGuard: true, scopedCompiler: true, realWebAclEvaluator: phase === 'verify', scopedExecutionRecovery: true, restartSafeRequestReceipt: true, durableRevocationProvenance: true, boundedDelegationPersistence: true, independentBrokerCacheBypass: phase === 'verify' }));
 })().catch(error => {
   console.error(error);
   process.exitCode = 1;

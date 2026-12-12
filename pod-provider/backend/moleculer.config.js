@@ -3,6 +3,7 @@ const { ObjectsWatcherMiddleware } = require('@semapps/sync');
 const { AccountEnrollmentMiddleware } = require('./middlewares/account-enrollment.mts');
 const { UsernameCaseMiddleware } = require('./middlewares/username-case.mts');
 const { AppControlMiddleware } = require('./middlewares/app-control.mts');
+const { ScopedAuthorizationCacheMiddleware } = require('./middlewares/sai-scoped-cache.mts');
 const { LdpWritePermissionsMiddleware } = require('./middlewares/ldp-write-permissions.mts');
 const RemoteFetchRouterMiddleware = require('./middlewares/remote-fetch-router');
 const { SanitizeStatusMessageMiddleware } = require('./middlewares/sanitize-status-message.mts');
@@ -169,7 +170,8 @@ function createPodCellMiddlewares() {
     RemoteFetchRouterMiddleware({ baseUrl: CONFIG.BASE_URL }),
     // Last, so it wraps outermost: an activity from a blocked actor is dropped before any other inbox
     // middleware does work for it. Off switch: POD_BLOCK_ENFORCEMENT=false.
-    BlockEnforcementMiddleware()
+    BlockEnforcementMiddleware(),
+    ScopedAuthorizationCacheMiddleware()
   );
 
   // Keep APDM measurement entirely opt-in. Phase 8 is installed first so

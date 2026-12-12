@@ -292,8 +292,18 @@ export function normalizeRemoteDeliveryTarget(actorUri: string, targetInput: unk
   };
 }
 
-export async function resolveRemoteDeliveryTarget(ctx: PlannerContext, actorUri: string): Promise<RemoteDeliveryTarget> {
-  const actor = await ctx.call('activitypub.actor.get', { actorUri, webId: 'system' }) as
+// Remote actor documents are fetched on behalf of the sending actor, so the fetch can be signed:
+// servers with authorized fetch (GoToSocial, Bonfire) refuse unsigned actor GETs.
+function remoteFetchAuthority(signingActorUri: unknown): string {
+  return typeof signingActorUri === 'string' && /^https?:\/\//u.test(signingActorUri) ? signingActorUri : 'system';
+}
+
+export async function resolveRemoteDeliveryTarget(
+  ctx: PlannerContext,
+  actorUri: string,
+  signingActorUri?: unknown
+): Promise<RemoteDeliveryTarget> {
+  const actor = await ctx.call('activitypub.actor.get', { actorUri, webId: remoteFetchAuthority(signingActorUri) }) as
     { inbox?: unknown; endpoints?: { sharedInbox?: unknown } } | null | undefined;
   return normalizeRemoteDeliveryTarget(actorUri, {
     actorUri,
@@ -306,9 +316,10 @@ export async function resolveRemoteDeliveryTargetWithCache(
   ctx: PlannerContext,
   actorUri: string,
   remoteDeliveryTargets: unknown,
-  maxEntries: unknown = DEFAULT_REMOTE_TARGET_CACHE_MAX_ENTRIES
+  maxEntries: unknown = DEFAULT_REMOTE_TARGET_CACHE_MAX_ENTRIES,
+  signingActorUri?: unknown
 ): Promise<RemoteDeliveryTarget> {
-  if (!(remoteDeliveryTargets instanceof Map)) return resolveRemoteDeliveryTarget(ctx, actorUri);
+  if (!(remoteDeliveryTargets instanceof Map)) return resolveRemoteDeliveryTarget(ctx, actorUri, signingActorUri);
 
   if (remoteDeliveryTargets.has(actorUri)) {
     try {
@@ -318,7 +329,7 @@ export async function resolveRemoteDeliveryTargetWithCache(
     }
   }
 
-  const target = await resolveRemoteDeliveryTarget(ctx, actorUri);
+  const target = await resolveRemoteDeliveryTarget(ctx, actorUri, signingActorUri);
   const boundedMaxEntries = Math.max(0, Math.floor(Number(maxEntries) || 0));
   if (remoteDeliveryTargets.size < boundedMaxEntries) {
     remoteDeliveryTargets.set(actorUri, Object.freeze({ ...target }));
@@ -399,7 +410,13 @@ export async function buildDeliveryPlanV1(
               : undefined,
             localDeliveryTargets
           )
-        : await resolveRemoteDeliveryTargetWithCache(ctx, target.actor, remoteDeliveryTargets)
+        : await resolveRemoteDeliveryTargetWithCache(
+            ctx,
+            target.actor,
+            remoteDeliveryTargets,
+            DEFAULT_REMOTE_TARGET_CACHE_MAX_ENTRIES,
+            actorUri
+          )
   }));
   const localRecipients = resolvedTargets
     .filter(target => target.classification === 'local')

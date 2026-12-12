@@ -2,6 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import { generateKeyPair, exportJWK, importJWK, jwtVerify } from 'jose';
 import type { JWK } from 'jose';
+import { resolveJwtKeyDir } from '../../utils/jwt-key-dir.mts';
 
 /** The parts of the service the lifecycle handler and the actions use. */
 interface JwkServiceThis {
@@ -16,7 +17,7 @@ interface JwkServiceThis {
 export const JwkService = {
   name: 'jwk',
   settings: {
-    jwtPath: path.resolve(import.meta.dirname, '../../jwt'),
+    jwtPath: resolveJwtKeyDir(process.env, path.resolve(import.meta.dirname, '../../jwt')),
     alg: 'ES256'
   },
   async created(this: JwkServiceThis) {
@@ -25,9 +26,7 @@ export const JwkService = {
 
     if (!fs.existsSync(privateKeyPath) && !fs.existsSync(publicKeyPath)) {
       this.logger.info('JWK not found, generating...');
-      if (!fs.existsSync(this.settings.jwtPath)) {
-        fs.mkdirSync(this.settings.jwtPath);
-      }
+      fs.mkdirSync(this.settings.jwtPath, { recursive: true, mode: 0o700 });
       await this.actions.generateKeyPair({ privateKeyPath, publicKeyPath });
     } else {
       // JSON.parse reads the Buffer as a string, as it always has.
@@ -47,7 +46,7 @@ export const JwkService = {
       this.privateJwk.alg = this.settings.alg;
       this.publicJwk.alg = this.settings.alg;
 
-      fs.writeFileSync(privateKeyPath, JSON.stringify(this.privateJwk));
+      fs.writeFileSync(privateKeyPath, JSON.stringify(this.privateJwk), { mode: 0o600 });
       fs.writeFileSync(publicKeyPath, JSON.stringify(this.publicJwk));
     },
     async get(this: JwkServiceThis) {

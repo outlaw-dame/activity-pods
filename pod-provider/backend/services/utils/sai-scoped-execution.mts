@@ -68,7 +68,7 @@ export async function executeScopedTransaction(store: ScopedStore, plan: Plan): 
   }
 }
 
-type ImmutableCandidate = ReturnType<typeof compileImmutableScopedGrantCandidate>;
+type ImmutableCandidate = Pick<ReturnType<typeof compileImmutableScopedGrantCandidate>,'update'|'outcomeQuery'>;
 export type ImmutableCandidateOutcome = 'ready' | 'recorded-current' | 'recorded-not-current' |
   'not-admitted' | 'reconciliation-required';
 

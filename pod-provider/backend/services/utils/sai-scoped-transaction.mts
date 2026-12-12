@@ -420,8 +420,8 @@ function approvedScopedNeed(evidence:Evidence,snapshot:Pick<ReturnType<typeof co
   ];
   return {receipt,needUri,groupUri,requested,triples,guard:exactSubject(receipt,triples,approvedNeedGraph)};
 }
-export function compileImmutableScopedGrantCandidate(evidence: Evidence,
-  input: Parameters<typeof compileScopedGrantEvidence>[1] & {approvedNeed?:ApprovedScopedNeed}) {
+type ImmutableScopedInput=Parameters<typeof compileScopedGrantEvidence>[1] & {approvedNeed?:ApprovedScopedNeed};
+function immutableScopedGrantParts(evidence: Evidence,input:ImmutableScopedInput) {
   const current = compileScopedGrantEvidence(evidence,input);
   const snapshot = current.grant;
   const epochs = [...(input.admissionEpochs ?? [])].sort((a,b)=>a.grantee < b.grantee ? -1 : a.grantee > b.grantee ? 1 : 0)
@@ -446,10 +446,81 @@ export function compileImmutableScopedGrantCandidate(evidence: Evidence,
   const guard = '{ '+current.query+' } FILTER(?current)'+(need?' '+need.guard:'');
   const absent = [exactSubject(direct,[],versionGraph),...(child?[exactSubject(child,[],versionGraph)]:[])].join('\n');
   const recorded = [exactSubject(direct,directTriples,versionGraph),...(child?[exactSubject(child,childTriples,versionGraph)]:[])].join('\n');
-  return Object.freeze({
+  const plan=Object.freeze({
     grantUri:direct.slice(1,-1), childGrantUri:child?.slice(1,-1),
     ...(need?{approvedNeedReceiptUri:need.receipt.slice(1,-1)}:{}),
     update:'INSERT { '+graph(versionGraph,statements([...directTriples,...childTriples]))+' } WHERE { '+guard+' '+absent+' }',
+    recordedQuery:'ASK WHERE { '+recorded+' }',
+    currentQuery:'ASK WHERE { '+guard+' '+recorded+' }',
+    outcomeQuery:'SELECT ?admitted ?recorded ?absent WHERE { '+
+      'BIND(EXISTS { '+guard+' } AS ?admitted) '+
+      'BIND(EXISTS { '+recorded+' } AS ?recorded) '+
+      'BIND(EXISTS { '+absent+' } AS ?absent) }'
+  });
+  return {plan,directTriples,guard,recorded,snapshot,need};
+}
+export function compileImmutableScopedGrantCandidate(evidence:Evidence,input:ImmutableScopedInput){
+  return immutableScopedGrantParts(evidence,input).plan;
+}
+
+/** Bounded compatibility envelope for the current SAI AccessGrant shape.
+ * DataGrant copies have identities unique to this envelope; unchanged
+ * underlying evidence can be reused without linking the same DataGrant
+ * to multiple AccessGrants. This graph is internal, not the Agent Registry
+ * and does not change WebACL. The current draft has a proposal to remove
+ * AccessGrant grouping; authorization remains independent of the envelope.
+ *
+ * The caller supplies independently admitted same-dataset candidates and a
+ * trusted issuance timestamp. No delegated or duplicate-Need grouping yet.
+ */
+export function compileImmutableAccessGrantCandidate(items:readonly {evidence:Evidence;input:ImmutableScopedInput}[],grantedAt:string){
+  if(!Array.isArray(items)||!items.length||items.length>16||typeof grantedAt!=='string'||
+    !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/u.test(grantedAt)||
+    !Number.isFinite(Date.parse(grantedAt))||new Date(grantedAt).toISOString()!==grantedAt)deny();
+  const parts=items.map(({evidence,input})=>({evidence,parts:immutableScopedGrantParts(evidence,input)}));
+  const first=parts[0]!;
+  const owner=first.evidence.owner,root=identities(first.evidence).root,grantee=first.parts.snapshot.grantee;
+  const group=first.parts.need?.groupUri;
+  if(!group||parts.some(({evidence,parts:p})=>evidence.owner!==owner||identities(evidence).root!==root||
+      p.snapshot.grantee!==grantee||p.need?.groupUri!==group||p.snapshot.delegationAllowed||p.snapshot.child)||
+      new Set(parts.map(({parts:p})=>p.need?.needUri)).size!==parts.length||
+      new Set(parts.map(({evidence})=>evidence.resourceUri)).size!==parts.length)deny();
+  const ordered=parts.sort((a,b)=>a.parts.plan.grantUri<b.parts.plan.grantUri?-1:a.parts.plan.grantUri>b.parts.plan.grantUri?1:0);
+  // Timestamp deliberately excluded from identity: a retry with a different
+  // issuance timestamp cannot mint a duplicate envelope for the same set.
+  const version=hash(['apods-sai-access-grant-envelope-v1',owner,root,grantee,group,ordered.map(({parts:p})=>p.plan.grantUri)]);
+  const envelope=term(checkedIri(root+'/sai-access-grant-version-'+version));
+  const g='<urn:apods:sai:immutable-access-grant-candidates:v1>';
+  const copies=ordered.map(({parts:p})=>{
+    const id=term(checkedIri(root+'/sai-access-grant-data-'+hash([version,p.plan.grantUri])));
+    return {id,triples:p.directTriples.map((t):Triple=>[id,t[1],t[2]])};
+  });
+  const envelopeTriples:Triple[]=[
+    [envelope,rdfType,term(interop+'AccessGrant')],
+    [envelope,term(interop+'grantedBy'),term(owner)],
+    [envelope,term(interop+'grantee'),term(grantee)],
+    [envelope,term(interop+'grantedAt'),'"'+grantedAt+'"^^<http://www.w3.org/2001/XMLSchema#dateTime>'],
+    [envelope,term(interop+'hasAccessNeedGroup'),term(group)],
+    ...copies.map((c):Triple=>[envelope,term(interop+'hasDataGrant'),c.id])
+  ];
+  const absent=[exactSubject(envelope,[],g),...copies.map(c=>exactSubject(c.id,[],g))].join('\n');
+  // RDF stores may canonicalize xsd:dateTime lexical forms (e.g. .000Z
+  // to Z). Match the typed instant, not its lexical spelling, while still
+  // rejecting multiple distinct RDF terms and all unexpected predicates.
+  const timestampPredicate=term(interop+'grantedAt');
+  const timestampTriple=envelopeTriples.find(t=>t[1]===timestampPredicate)!;
+  const timestampVar='?envelopeTimestamp';
+  const recordTriples=envelopeTriples.map((t):Triple=>t[1]===timestampPredicate?[t[0],t[1],timestampVar]:t);
+  const exactTimestamp=' FILTER(isLiteral('+timestampVar+') && DATATYPE('+timestampVar+') = '+
+    '<http://www.w3.org/2001/XMLSchema#dateTime> && '+timestampVar+' = '+timestampTriple[2]+') '+
+    'FILTER NOT EXISTS { '+graph(g,envelope+' '+timestampPredicate+' ?otherEnvelopeTimestamp . '+
+      'FILTER(!sameTerm(?otherEnvelopeTimestamp, '+timestampVar+'))')+' }';
+  const recorded=[exactSubject(envelope,recordTriples,g)+exactTimestamp,...copies.map(c=>exactSubject(c.id,c.triples,g))].join('\n');
+  const guard=ordered.map(({parts:p})=>'{ '+p.guard+' '+p.recorded+' }').join('\n');
+  return Object.freeze({
+    accessGrantUri:envelope.slice(1,-1),
+    dataGrantUris:Object.freeze(copies.map(c=>c.id.slice(1,-1))),
+    update:'INSERT { '+graph(g,statements([...envelopeTriples,...copies.flatMap(c=>c.triples)]))+' } WHERE { '+guard+' '+absent+' }',
     recordedQuery:'ASK WHERE { '+recorded+' }',
     currentQuery:'ASK WHERE { '+guard+' '+recorded+' }',
     outcomeQuery:'SELECT ?admitted ?recorded ?absent WHERE { '+

@@ -10,7 +10,7 @@ const assert = require('node:assert/strict');
 const { createStoreClient } = require('../utils/triplestore-mirror.mts');
 const { nativeMembershipWhere } = require('../services/utils/sai-native-membership.mts');
 const { beginScopedEpoch, finishScopedEpoch, readScopedEpoch } = require('../services/utils/sai-scoped-epoch.mts');
-const { compileScopedTransaction, compileScopedDelegationPolicy, compileScopedDelegatedGrant, compileImmutableScopedGrantCandidate } = require('../services/utils/sai-scoped-transaction.mts');
+const { compileScopedTransaction, compileScopedDelegationPolicy, compileScopedDelegatedGrant, compileImmutableScopedGrantCandidate, compileImmutableAccessGrantCandidate } = require('../services/utils/sai-scoped-transaction.mts');
 const { executeScopedTransaction, readScopedOutcome, prepareScopedTransaction, runScopedRequest, readScopedRevocationEvidence, readScopedGrantEvidence, executeImmutableCandidate, readImmutableCandidateOutcome } = require('../services/utils/sai-scoped-execution.mts');
 
 const store = createStoreClient({
@@ -41,6 +41,7 @@ const siblingUri = storageRoot + '/sibling';
 const sibling = iri(siblingUri);
 const consentResourceUri=storageRoot+'/consent-resource';
 const consentResource=iri(consentResourceUri);
+const consentSecondUri=storageRoot+'/consent-resource-two', consentSecond=iri(consentSecondUri);
 const delegatedResourceUri = storageRoot + '/delegated-resource';
 const delegatedResource = iri(delegatedResourceUri);
 const registration = iri(evidence.dataRegistrationUri);
@@ -53,11 +54,12 @@ const membershipTriples = `
   ${registrySet} a interop:RegistrySet ; interop:hasDataRegistry ${registry} .
   ${registry} a interop:DataRegistry ; interop:hasDataRegistration ${registration} .
   ${registration} a interop:DataRegistration ; interop:registeredBy ${iri(owner)} ;
-    interop:registeredShapeTree ${tree} ; ldp:contains ${resource}, ${sibling}, ${delegatedResource}, ${consentResource} .
+    interop:registeredShapeTree ${tree} ; ldp:contains ${resource}, ${sibling}, ${delegatedResource}, ${consentResource}, ${consentSecond} .
   ${resource} a proof:Article .
   ${sibling} a proof:Article .
   ${delegatedResource} a proof:Article .
   ${consentResource} a proof:Article .
+  ${consentSecond} a proof:Article .
 `;
 const update = query => store.update(dataset, prefix + query);
 const query = async q => JSON.parse(await store.query(dataset, prefix + q, 'application/sparql-results+json'));
@@ -330,8 +332,16 @@ const consentAgent='https://social-proof.example/consent-app';
 const consentEvidence={...evidence,resourceUri:consentResourceUri};
 const approvedNeed={needUri:consentAgent+'#need',groupUri:consentAgent+'#group',requestedModes:['acl:Read','acl:Write']};
 const consentRequest={expectedRevision:0,operationId:operation(61),desired:[row(consentAgent,['acl:Read'])],approvedNeed};
-const consentCandidate=compileImmutableScopedGrantCandidate(consentEvidence,{revision:1,grantee:consentAgent,
-  accessModes:['acl:Read'],approvedNeed});
+const consentInput={revision:1,grantee:consentAgent,accessModes:['acl:Read'],approvedNeed};
+const consentCandidate=compileImmutableScopedGrantCandidate(consentEvidence,consentInput);
+const secondEvidence={...evidence,resourceUri:consentSecondUri};
+const secondNeed={...approvedNeed,needUri:consentAgent+'#need-two'};
+const secondRequest={expectedRevision:0,operationId:operation(63),desired:[row(consentAgent,['acl:Read'])],approvedNeed:secondNeed};
+const secondInput={...consentInput,approvedNeed:secondNeed};
+const secondCandidate=compileImmutableScopedGrantCandidate(secondEvidence,secondInput);
+const envelopeItems=[{evidence:consentEvidence,input:consentInput},{evidence:secondEvidence,input:secondInput}];
+const envelope=compileImmutableAccessGrantCandidate(envelopeItems,'2026-12-12T00:00:00.000Z');
+const envelopeGraph='<urn:apods:sai:immutable-access-grant-candidates:v1>';
 async function consentPrepare(){
   assert.equal(await executeImmutableCandidate(executionStore,consentCandidate),'not-admitted');
   const plan=await prepareScopedTransaction(executionStore,consentEvidence,consentRequest);
@@ -352,8 +362,27 @@ async function consentPrepare(){
     needUri:consentAgent+'#changed'}}),'reconciliation-required');
   assert.equal(writes,1);
   assert.equal(await executeImmutableCandidate(executionStore,consentCandidate),'recorded-current');
+  assert.equal(await executeImmutableCandidate(executionStore,envelope),'not-admitted');
+  assert.equal(await runScopedRequest(executionStore,secondEvidence,secondRequest),'committed-current');
+  assert.equal(await executeImmutableCandidate(executionStore,secondCandidate),'recorded-current');
+  await Promise.all([executeImmutableCandidate(executionStore,envelope),executeImmutableCandidate(executionStore,envelope)]);
+  assert.equal(await readImmutableCandidateOutcome(executionStore,envelope),'recorded-current');
+  // Compare typed instants across engines, but a contradictory second
+  // timestamp must never be accepted as a valid immutable envelope.
+  const timestamp=iri(envelope.accessGrantUri)+' interop:grantedAt "2026-12-12T00:00:09Z"^^<http://www.w3.org/2001/XMLSchema#dateTime> .';
+  await update('INSERT DATA { GRAPH '+envelopeGraph+' { '+timestamp+' } }');
+  assert.equal(await readImmutableCandidateOutcome(executionStore,envelope),'reconciliation-required');
+  await update('DELETE DATA { GRAPH '+envelopeGraph+' { '+timestamp+' } }');
+  assert.equal(await readImmutableCandidateOutcome(executionStore,envelope),'recorded-current');
+  assert.equal(envelope.dataGrantUris.length,2);
+  assert(!envelope.dataGrantUris.includes(consentCandidate.grantUri));
+  for(const grant of envelope.dataGrantUris)assert.equal(await ask('GRAPH '+envelopeGraph+' { '+iri(envelope.accessGrantUri)+' interop:hasDataGrant '+iri(grant)+' }'),true);
+  const changedTime=compileImmutableAccessGrantCandidate(envelopeItems,'2026-12-12T00:00:01.000Z');
+  assert.equal(changedTime.accessGrantUri,envelope.accessGrantUri);
+  assert.equal(await executeImmutableCandidate(executionStore,changedTime),'reconciliation-required');
 }
 async function consentVerify(){
+  assert.equal(await readImmutableCandidateOutcome(executionStore,envelope),'recorded-current');
   assert.equal(await readImmutableCandidateOutcome(executionStore,consentCandidate),'recorded-current');
   assert.equal(await runScopedRequest(executionStore,consentEvidence,consentRequest),'committed-current');
   const plan=await prepareScopedTransaction(executionStore,consentEvidence,{expectedRevision:1,operationId:operation(62),
@@ -372,6 +401,13 @@ async function consentVerify(){
   assert.equal(await runScopedRequest(executionStore,consentEvidence,consentRequest),'committed-not-current');
   assert.equal(await readImmutableCandidateOutcome(executionStore,consentCandidate),'recorded-not-current');
   assert.equal((await query(consentCandidate.recordedQuery)).boolean,true);
+  assert.equal(await readImmutableCandidateOutcome(executionStore,envelope),'recorded-not-current');
+  assert.equal((await query(envelope.recordedQuery)).boolean,true);
+  assert.equal(await readImmutableCandidateOutcome(executionStore,secondCandidate),'recorded-current');
+  const replacement=compileImmutableAccessGrantCandidate([envelopeItems[1]],'2026-12-12T00:00:02.000Z');
+  assert.notEqual(replacement.accessGrantUri,envelope.accessGrantUri);
+  assert(!envelope.dataGrantUris.includes(replacement.dataGrantUris[0]));
+  assert.equal(await executeImmutableCandidate(executionStore,replacement),'recorded-current');
   await withWebAcl(async hasRight=>assert.equal(await hasRight(consentAgent,consentResourceUri,'read'),false));
 }
 async function delegationPrepare() {
@@ -639,7 +675,7 @@ async function verify() {
   const phase = process.argv[2];
   assert(['prepare', 'verify'].includes(phase));
   await (phase === 'prepare' ? prepare() : verify());
-  console.log(JSON.stringify({ ok: true, phase, proof: 'sai-resource-atomicity', synthetic: true, nativeMembershipGuard: true, scopedCompiler: true, realWebAclEvaluator: phase === 'verify', scopedExecutionRecovery: true, restartSafeRequestReceipt: true, durableRevocationProvenance: true, boundedDelegationPersistence: true, independentBrokerCacheBypass: phase === 'verify', durableAppLifecycleEpoch: phase === 'verify', exactScopedGrantEvidence: phase === 'verify', currentReceiptAdmission: phase === 'verify', atomicNeedApprovalReceipt: phase === 'verify' }));
+  console.log(JSON.stringify({ ok: true, phase, proof: 'sai-resource-atomicity', synthetic: true, nativeMembershipGuard: true, scopedCompiler: true, realWebAclEvaluator: phase === 'verify', scopedExecutionRecovery: true, restartSafeRequestReceipt: true, durableRevocationProvenance: true, boundedDelegationPersistence: true, independentBrokerCacheBypass: phase === 'verify', durableAppLifecycleEpoch: phase === 'verify', exactScopedGrantEvidence: phase === 'verify', currentReceiptAdmission: phase === 'verify', atomicNeedApprovalReceipt: phase === 'verify', immutableAccessGrantEnvelope: phase === 'verify' }));
 })().catch(error => {
   console.error(error);
   process.exitCode = 1;

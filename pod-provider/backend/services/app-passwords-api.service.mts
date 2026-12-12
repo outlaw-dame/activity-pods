@@ -8,6 +8,10 @@
  * Every route needs a verified session (utils/owner-session.mts); creating one also needs a sign-in from the
  * last 10 minutes, and both changes mail the owner. Changes are rate limited per account.
  *
+ * Storage: one resource per app password in the provider's settings dataset (as passkeys are), holding the
+ * WebID, name, SHA-256 digest and creation time. The generic auth.account.update is closed in production
+ * (middlewares/account-enrollment.mts), so they are not kept on the account record.
+ *
  * Signing out ATProto sessions: the sidecar keeps the ATProto sessions, labelled with the credential that
  * started them. revokeAtprotoSessions asks it to end every session of an account, or only those of one app
  * password (POST /api/internal/atproto/sessions/revoke). The emailed password reset and a password change call
@@ -15,14 +19,18 @@
  */
 import crypto from 'node:crypto';
 import { createRequire } from 'node:module';
+import { sanitizeSparqlQuery } from '@semapps/triplestore';
 import moleculer from 'moleculer';
+import { retryWithBackoff } from '../utils/backoff.mts';
 import {
+  type AppPasswordRecord,
   MAX_APP_PASSWORDS,
   appPasswordCredential,
+  isAppPasswordId,
+  matchAppPassword,
   newAppPasswordRecord,
   normalizeAppPasswordName,
-  readAppPasswords,
-  writeAppPasswords
+  toAppPasswordRecord
 } from '../utils/app-passwords.mts';
 import { requireRecentSignIn, verifyOwnerSession } from '../utils/owner-session.mts';
 import { sidecarBaseUrl } from '../utils/sidecar-base-url.mts';
@@ -34,9 +42,10 @@ const CONFIG = require('../config/config.js') as Record<string, string | undefin
 
 const { MoleculerError } = moleculer.Errors;
 
-interface Account { '@id'?: string; webId?: string; appPasswords?: unknown; deletedAt?: unknown }
+interface Account { webId?: string; deletedAt?: unknown }
+type SparqlRow = Record<string, unknown>;
 interface AppPasswordsContext {
-  params: { name?: unknown; id?: unknown; webId?: string; credential?: string };
+  params: { name?: unknown; id?: unknown; webId?: string; password?: string };
   meta: { $headers?: Record<string, unknown>; $statusCode?: number };
   call: <T = unknown>(action: string, params?: Record<string, unknown>, opts?: Record<string, unknown>) => Promise<T>;
 }
@@ -47,13 +56,18 @@ interface AppPasswordsServiceThis {
   now?: () => number;
   fetchImpl?: typeof fetch;
   currentTime(): number;
-  findAccount(ctx: AppPasswordsContext, webId: string): Promise<Account>;
-  saveAppPasswords(ctx: AppPasswordsContext, account: Account, field: string | null): Promise<void>;
+  requireLiveAccount(ctx: AppPasswordsContext, webId: string): Promise<void>;
+  listRecords(ctx: AppPasswordsContext, webId: string): Promise<AppPasswordRecord[]>;
+  insertRecord(ctx: AppPasswordsContext, webId: string, record: AppPasswordRecord): Promise<void>;
+  deleteRecords(ctx: AppPasswordsContext, webId: string, ids: string[]): Promise<void>;
+  recordUri(id: string): string;
+  triplestore(ctx: AppPasswordsContext, action: 'triplestore.query' | 'triplestore.update', query: string): Promise<unknown>;
   revokeSessions(webId: string, credential?: string): Promise<void>;
   notifyOwner(ctx: AppPasswordsContext, webId: string, change: 'added' | 'removed', name: string): void;
 }
 
-const ID_PATTERN = /^[0-9a-f]{32}$/;
+const APODS = 'http://activitypods.org/ns/core#';
+const literal = (value: unknown) => JSON.stringify(String(value));
 
 export const AppPasswordsApiService = {
   name: 'app-passwords-api',
@@ -104,8 +118,8 @@ export const AppPasswordsApiService = {
   actions: {
     async list(this: AppPasswordsServiceThis, ctx: AppPasswordsContext) {
       const { webId } = await verifyOwnerSession(ctx);
-      const account = await this.findAccount(ctx, webId);
-      return readAppPasswords(account.appPasswords).map(({ id, name, createdAt }) => ({ id, name, createdAt }));
+      await this.requireLiveAccount(ctx, webId);
+      return (await this.listRecords(ctx, webId)).map(({ id, name, createdAt }) => ({ id, name, createdAt }));
     },
 
     async create(this: AppPasswordsServiceThis, ctx: AppPasswordsContext) {
@@ -116,8 +130,8 @@ export const AppPasswordsApiService = {
       const name = normalizeAppPasswordName(ctx.params.name);
       await enforceUserRateLimit(ctx, 'app_password_change', webId, this.logger);
 
-      const account = await this.findAccount(ctx, webId);
-      const records = readAppPasswords(account.appPasswords);
+      await this.requireLiveAccount(ctx, webId);
+      const records = await this.listRecords(ctx, webId);
       if (records.length >= MAX_APP_PASSWORDS) {
         throw new MoleculerError(`An account can hold at most ${MAX_APP_PASSWORDS} app passwords; remove one first`,
           409, 'APP_PASSWORD_LIMIT_REACHED');
@@ -127,7 +141,7 @@ export const AppPasswordsApiService = {
       }
 
       const { record, password } = newAppPasswordRecord(name, this.currentTime());
-      await this.saveAppPasswords(ctx, account, writeAppPasswords([...records, record]));
+      await this.insertRecord(ctx, webId, record);
       this.notifyOwner(ctx, webId, 'added', name);
       ctx.meta.$statusCode = 201;
       return { id: record.id, name: record.name, createdAt: record.createdAt, password };
@@ -135,33 +149,47 @@ export const AppPasswordsApiService = {
 
     async remove(this: AppPasswordsServiceThis, ctx: AppPasswordsContext) {
       const { webId } = await verifyOwnerSession(ctx);
-      const id = typeof ctx.params.id === 'string' ? ctx.params.id : '';
-      if (!ID_PATTERN.test(id)) throw new MoleculerError('App password not found', 404, 'APP_PASSWORD_NOT_FOUND');
+      const id = ctx.params.id;
+      if (!isAppPasswordId(id)) throw new MoleculerError('App password not found', 404, 'APP_PASSWORD_NOT_FOUND');
       await enforceUserRateLimit(ctx, 'app_password_change', webId, this.logger);
 
-      const account = await this.findAccount(ctx, webId);
-      const records = readAppPasswords(account.appPasswords);
-      const record = records.find(entry => entry.id === id);
+      await this.requireLiveAccount(ctx, webId);
+      const record = (await this.listRecords(ctx, webId)).find(entry => entry.id === id);
       if (!record) throw new MoleculerError('App password not found', 404, 'APP_PASSWORD_NOT_FOUND');
 
       // Sign out its sessions first: if that fails nothing changed and the person can try again.
       await this.revokeSessions(webId, appPasswordCredential(id));
-      const rest = records.filter(entry => entry.id !== id);
-      await this.saveAppPasswords(ctx, account, rest.length ? writeAppPasswords(rest) : null);
+      await this.deleteRecords(ctx, webId, [id]);
       this.notifyOwner(ctx, webId, 'removed', record.name);
       return { ok: true };
     },
 
-    /** Emailed password reset: sign out every ATProto session, then remove every app password. */
+    /**
+     * Emailed password reset and account deletion: sign out every ATProto session, then remove every app
+     * password. Any failure is thrown, so the reset or deletion stops rather than leaving an app password behind.
+     */
     removeAllForWebId: {
       visibility: 'public',
-      params: { webId: { type: 'string', min: 1 } },
+      params: { webId: { type: 'string', min: 1, max: 2048 } },
       async handler(this: AppPasswordsServiceThis, ctx: AppPasswordsContext) {
         const webId = ctx.params.webId as string;
         await this.revokeSessions(webId);
-        const account = await this.findAccount(ctx, webId).catch(() => null);
-        if (account && readAppPasswords(account.appPasswords).length) await this.saveAppPasswords(ctx, account, null);
-        return { ok: true };
+        const records = await this.listRecords(ctx, webId);
+        if (records.length) await this.deleteRecords(ctx, webId, records.map(record => record.id));
+        return { removed: records.length };
+      }
+    },
+
+    /**
+     * For the ATProto password check (lib/internal-password-verify.mts): which of the account's app passwords
+     * this is, if any. Not reachable over HTTP; a lookup failure is thrown, never read as "no match".
+     */
+    matchForWebId: {
+      visibility: 'public',
+      params: { webId: { type: 'string', min: 1, max: 2048 }, password: { type: 'string', max: 1024 } },
+      async handler(this: AppPasswordsServiceThis, ctx: AppPasswordsContext) {
+        const match = matchAppPassword(await this.listRecords(ctx, ctx.params.webId as string), String(ctx.params.password));
+        return match ? { id: match.id } : null;
       }
     },
 
@@ -181,16 +209,86 @@ export const AppPasswordsApiService = {
       return this.now ? this.now() : Date.now();
     },
 
-    async findAccount(this: AppPasswordsServiceThis, ctx: AppPasswordsContext, webId: string) {
+    async requireLiveAccount(this: AppPasswordsServiceThis, ctx: AppPasswordsContext, webId: string) {
       const account = await ctx.call<Account | null>('auth.account.findByWebId', { webId });
-      if (!account || account.webId !== webId || account.deletedAt || !account['@id']) {
+      if (!account || account.webId !== webId || account.deletedAt) {
         throw new MoleculerError('Authentication required', 401, 'AUTH_REQUIRED');
       }
-      return account;
     },
 
-    async saveAppPasswords(this: AppPasswordsServiceThis, ctx: AppPasswordsContext, account: Account, field: string | null) {
-      await ctx.call('auth.account.update', { id: account['@id'], appPasswords: field });
+    recordUri(id: string) {
+      return `${String(CONFIG.BASE_URL || 'urn:activitypods').replace(/\/$/, '')}/_app-passwords/${id}`;
+    },
+
+    async listRecords(this: AppPasswordsServiceThis, ctx: AppPasswordsContext, webId: string) {
+      const rows = (await this.triplestore(ctx, 'triplestore.query', sanitizeSparqlQuery`
+        PREFIX apods: <${APODS}>
+        SELECT ?id ?name ?digest ?createdAt
+        WHERE {
+          ?record a apods:AppPassword ;
+            apods:webId ${literal(webId)} ;
+            apods:appPasswordId ?id ;
+            apods:name ?name ;
+            apods:digest ?digest ;
+            apods:createdAt ?createdAt .
+        }
+        ORDER BY ?createdAt
+      `)) as SparqlRow[] | null;
+      const value = (row: SparqlRow, key: string) => {
+        const cell = row?.[key];
+        if (typeof cell === 'string') return cell;
+        return cell && typeof cell === 'object' && typeof (cell as { value?: unknown }).value === 'string'
+          ? (cell as { value: string }).value
+          : undefined;
+      };
+      return (rows || [])
+        .map(row => toAppPasswordRecord({
+          id: value(row, 'id'), name: value(row, 'name'), digest: value(row, 'digest'), createdAt: value(row, 'createdAt')
+        }))
+        .filter((record): record is AppPasswordRecord => record !== null)
+        .slice(0, MAX_APP_PASSWORDS);
+    },
+
+    async insertRecord(this: AppPasswordsServiceThis, ctx: AppPasswordsContext, webId: string, record: AppPasswordRecord) {
+      await this.triplestore(ctx, 'triplestore.update', `
+        PREFIX apods: <${APODS}>
+        INSERT DATA {
+          <${this.recordUri(record.id)}> a apods:AppPassword ;
+            apods:webId ${literal(webId)} ;
+            apods:appPasswordId ${literal(record.id)} ;
+            apods:name ${literal(record.name)} ;
+            apods:digest ${literal(record.digest)} ;
+            apods:createdAt ${literal(record.createdAt)} .
+        }
+      `);
+    },
+
+    async deleteRecords(this: AppPasswordsServiceThis, ctx: AppPasswordsContext, webId: string, ids: string[]) {
+      for (const id of ids) {
+        if (!isAppPasswordId(id)) continue;
+        // Bound to the owner's WebID, so one account can never remove another's.
+        await this.triplestore(ctx, 'triplestore.update', sanitizeSparqlQuery`
+          PREFIX apods: <${APODS}>
+          DELETE { <${this.recordUri(id)}> ?p ?o . }
+          WHERE {
+            <${this.recordUri(id)}> apods:webId ${literal(webId)} ;
+              ?p ?o .
+          }
+        `);
+      }
+    },
+
+    async triplestore(this: AppPasswordsServiceThis, ctx: AppPasswordsContext, action: 'triplestore.query' | 'triplestore.update', query: string) {
+      return retryWithBackoff(() => ctx.call(action, { query, dataset: 'settings', webId: 'system' }), {
+        maxRetries: 3,
+        baseDelayMs: 60,
+        maxDelayMs: 1200,
+        retryIf: (error: unknown) => {
+          const code = Number((error as { code?: unknown })?.code);
+          return (error as Error)?.name === 'TimeoutError' || code === 408 || code === 429 || code >= 500 ||
+            /timeout|temporar|unavailable|econn|socket/i.test(String((error as Error)?.message || ''));
+        }
+      });
     },
 
     async revokeSessions(this: AppPasswordsServiceThis, webId: string, credential?: string) {

@@ -6,19 +6,51 @@ process.env.SEMAPPS_AVAILABLE_LOCALES ||= 'en';
 process.env.SEMAPPS_AUTH_RESERVED_USER_NAMES ||= 'admin';
 
 const { AppPasswordsApiService } = require('../services/app-passwords-api.service.mts');
-const {
-  APP_PASSWORD_PATTERN,
-  generateAppPassword,
-  matchAppPassword,
-  readAppPasswords
-} = require('../utils/app-passwords.mts');
+const { APP_PASSWORD_PATTERN, generateAppPassword, matchAppPassword } = require('../utils/app-passwords.mts');
 
 const ALICE = 'https://pods.example.org/alice';
 const START = 1_800_000_000_000;
 
+/**
+ * A stand-in for the settings dataset that reads the SPARQL the service writes: INSERT DATA of one record, SELECT
+ * by WebID and DELETE of one record bound to its WebID.
+ */
+function fakeSettingsDataset() {
+  const records = new Map(); // uri -> { webId, appPasswordId, name, digest, createdAt }
+  const stringOf = (query, predicate) => {
+    const m = query.match(new RegExp(`apods:${predicate} ("(?:[^"\\\\]|\\\\.)*")`));
+    return m ? JSON.parse(m[1]) : undefined;
+  };
+  const calls = [];
+  let failing = false;
+  const run = async (action, { query, dataset, webId }) => {
+    calls.push({ action, dataset, webId });
+    if (failing) throw Object.assign(new Error('Bad request'), { code: 400 });
+    if (action === 'triplestore.update' && /INSERT DATA/.test(query)) {
+      const uri = query.match(/<([^>]+)> a apods:AppPassword/)[1];
+      records.set(uri, Object.fromEntries(['webId', 'appPasswordId', 'name', 'digest', 'createdAt'].map(k => [k, stringOf(query, k)])));
+      return undefined;
+    }
+    if (action === 'triplestore.update' && /DELETE/.test(query)) {
+      const uri = query.match(/DELETE \{ <([^>]+)>/)[1];
+      if (records.get(uri)?.webId === stringOf(query, 'webId')) records.delete(uri);
+      return undefined;
+    }
+    if (action === 'triplestore.query') {
+      const owner = stringOf(query, 'webId');
+      return [...records.values()]
+        .filter(r => r.webId === owner)
+        .map(r => ({ id: { value: r.appPasswordId }, name: { value: r.name }, digest: { value: r.digest }, createdAt: { value: r.createdAt } }));
+    }
+    throw new Error(`unexpected ${action}`);
+  };
+  return { records, run, calls, fail: () => { failing = true; } };
+}
+
 function setup({ sidecarStatus = 200 } = {}) {
   let clock = START;
   const accounts = new Map([[ALICE, { '@id': 'urn:account:alice', webId: ALICE, username: 'alice' }]]);
+  const dataset = fakeSettingsDataset();
   const signed = new Map();
   const revocations = [];
   const mails = [];
@@ -36,11 +68,8 @@ function setup({ sidecarStatus = 200 } = {}) {
     switch (action) {
       case 'auth.jwt.verifyServerSignedToken': return signed.get(params.token) || false;
       case 'auth.account.findByWebId': return accounts.get(params.webId) || null;
-      case 'auth.account.update': {
-        const account = [...accounts.values()].find(a => a['@id'] === params.id);
-        account.appPasswords = params.appPasswords;
-        return account;
-      }
+      case 'triplestore.query':
+      case 'triplestore.update': return dataset.run(action, params);
       case 'rate-limiter.check': return { allowed: true };
       case 'mail-notifications.notify': mails.push(params); return true;
       default: throw new Error(`unexpected ${action}`);
@@ -58,7 +87,10 @@ function setup({ sidecarStatus = 200 } = {}) {
     signed.set(token, { webId: ALICE, iat: Math.floor(clock / 1000) });
     return token;
   };
-  return { ctx, action, signIn, accounts, revocations, mails, advance: ms => { clock += ms; } };
+  const stored = () => [...dataset.records.values()]
+    .filter(r => r.webId === ALICE)
+    .map(r => ({ id: r.appPasswordId, name: r.name, digest: r.digest, createdAt: r.createdAt }));
+  return { ctx, action, signIn, accounts, dataset, stored, revocations, mails, advance: ms => { clock += ms; } };
 }
 
 test('app passwords have the Bluesky format and are random', () => {
@@ -71,9 +103,11 @@ test('creating one shows it once, keeps only its digest and mails the owner', as
   const s = setup();
   const created = await s.action('create')(s.ctx({ name: '  Graysky ' }, s.signIn()));
   expect(created).toMatchObject({ name: 'Graysky', password: expect.stringMatching(APP_PASSWORD_PATTERN) });
-  const stored = s.accounts.get(ALICE).appPasswords;
-  expect(stored).not.toContain(created.password);
-  expect(matchAppPassword(readAppPasswords(stored), created.password)).toMatchObject({ id: created.id });
+  expect(JSON.stringify([...s.dataset.records.values()])).not.toContain(created.password);
+  expect(s.dataset.calls.every(c => c.dataset === 'settings' && c.webId === 'system')).toBe(true);
+  expect(matchAppPassword(s.stored(), created.password)).toMatchObject({ id: created.id });
+  await expect(s.action('matchForWebId')(s.ctx({ webId: ALICE, password: created.password }))).resolves.toEqual({ id: created.id });
+  await expect(s.action('matchForWebId')(s.ctx({ webId: 'https://pods.example.org/bob', password: created.password }))).resolves.toBeNull();
   await expect(s.action('list')(s.ctx({}, s.signIn()))).resolves.toEqual([
     { id: created.id, name: 'Graysky', createdAt: created.createdAt }
   ]);
@@ -108,7 +142,7 @@ test('removing one signs out its ATProto sessions first, then forgets it', async
     auth: 'Bearer internal-token',
     body: { canonicalAccountId: ALICE, credential: `app:${created.id}` }
   }]);
-  expect(readAppPasswords(s.accounts.get(ALICE).appPasswords)).toEqual([]);
+  expect(s.stored()).toEqual([]);
 });
 
 test('when the sidecar cannot sign the sessions out, the app password stays so the removal can be retried', async () => {
@@ -116,7 +150,7 @@ test('when the sidecar cannot sign the sessions out, the app password stays so t
   const created = await s.action('create')(s.ctx({ name: 'Graysky' }, s.signIn()));
   await expect(s.action('remove')(s.ctx({ id: created.id }, s.signIn())))
     .rejects.toMatchObject({ code: 503, type: 'ATPROTO_SESSIONS_UNAVAILABLE' });
-  expect(readAppPasswords(s.accounts.get(ALICE).appPasswords)).toHaveLength(1);
+  expect(s.stored()).toHaveLength(1);
 });
 
 test('an emailed reset signs out every ATProto session and removes every app password', async () => {
@@ -126,10 +160,26 @@ test('an emailed reset signs out every ATProto session and removes every app pas
   await s.action('create')(s.ctx({ name: 'B' }, token));
   await s.action('removeAllForWebId')(s.ctx({ webId: ALICE }));
   expect(s.revocations).toEqual([expect.objectContaining({ body: { canonicalAccountId: ALICE } })]);
-  expect(s.accounts.get(ALICE).appPasswords).toBeNull();
+  expect(s.stored()).toEqual([]);
+});
+
+test('when app passwords cannot be read, a reset or deletion stops instead of leaving them behind', async () => {
+  const s = setup();
+  await s.action('create')(s.ctx({ name: 'A' }, s.signIn()));
+  s.dataset.fail();
+  await expect(s.action('removeAllForWebId')(s.ctx({ webId: ALICE }))).rejects.toMatchObject({ code: 400 });
+  await expect(s.action('matchForWebId')(s.ctx({ webId: ALICE, password: 'abcd-efgh-ijkl-mnop' }))).rejects.toMatchObject({ code: 400 });
+  expect(s.stored()).toHaveLength(1);
+});
+
+test('nothing is stored on the account record, whose generic update is closed in production', async () => {
+  const s = setup();
+  await s.action('create')(s.ctx({ name: 'A' }, s.signIn()));
+  expect(s.accounts.get(ALICE)).not.toHaveProperty('appPasswords');
 });
 
 test('the internal actions are not published to the API gateway', () => {
   expect(AppPasswordsApiService.actions.removeAllForWebId.visibility).toBe('public');
   expect(AppPasswordsApiService.actions.revokeAtprotoSessions.visibility).toBe('public');
+  expect(AppPasswordsApiService.actions.matchForWebId.visibility).toBe('public');
 });

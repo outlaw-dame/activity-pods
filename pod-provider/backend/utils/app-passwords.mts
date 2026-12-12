@@ -6,8 +6,9 @@
  * - Format as on Bluesky: four groups of four lowercase base32 letters (xxxx-xxxx-xxxx-xxxx, 80 random bits).
  *   Shown once; only its SHA-256 is kept. A slow hash adds nothing for 80 random bits, and a fast one lets the
  *   sign-in check compare every stored app password in constant time.
- * - Kept on the account record (field appPasswords, a JSON list) so they move and are deleted with the account:
- *   auth.account.setTombstone clears every field.
+ * - Kept in the provider's settings dataset beside passkeys (services/app-passwords-api.service.mts), one
+ *   resource per app password, removed with the account and on an emailed password reset. Not on the account
+ *   record: in production the generic auth.account.update is closed (middlewares/account-enrollment.mts).
  */
 import crypto from 'node:crypto';
 import moleculer from 'moleculer';
@@ -48,27 +49,23 @@ export function appPasswordCredential(id: string): string {
   return `app:${id}`;
 }
 
-/** The stored list; anything malformed is dropped rather than trusted. */
-export function readAppPasswords(field: unknown): AppPasswordRecord[] {
-  if (typeof field !== 'string' || !field) return [];
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(field);
-  } catch {
-    return [];
+/** A stored record, or null when anything about it is malformed (dropped rather than trusted). */
+export function toAppPasswordRecord(entry: Partial<Record<keyof AppPasswordRecord, unknown>> | null | undefined): AppPasswordRecord | null {
+  if (!entry) return null;
+  const { id, name, digest, createdAt } = entry;
+  if (
+    typeof id !== 'string' || !ID_PATTERN.test(id) ||
+    typeof name !== 'string' || name.length === 0 || name.length > APP_PASSWORD_NAME_MAX ||
+    typeof digest !== 'string' || !DIGEST_PATTERN.test(digest) ||
+    typeof createdAt !== 'string'
+  ) {
+    return null;
   }
-  if (!Array.isArray(parsed)) return [];
-  return parsed.filter((entry): entry is AppPasswordRecord =>
-    !!entry && typeof entry === 'object' &&
-    typeof entry.id === 'string' && ID_PATTERN.test(entry.id) &&
-    typeof entry.name === 'string' && entry.name.length > 0 && entry.name.length <= APP_PASSWORD_NAME_MAX &&
-    typeof entry.digest === 'string' && DIGEST_PATTERN.test(entry.digest) &&
-    typeof entry.createdAt === 'string'
-  ).slice(0, MAX_APP_PASSWORDS);
+  return { id, name, digest, createdAt };
 }
 
-export function writeAppPasswords(records: AppPasswordRecord[]): string {
-  return JSON.stringify(records.map(({ id, name, digest, createdAt }) => ({ id, name, digest, createdAt })));
+export function isAppPasswordId(value: unknown): value is string {
+  return typeof value === 'string' && ID_PATTERN.test(value);
 }
 
 /** The app password this one matches, checked against every stored one so timing says nothing. */

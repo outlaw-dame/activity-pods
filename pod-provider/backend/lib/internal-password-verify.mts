@@ -26,7 +26,7 @@
  */
 import crypto from 'crypto';
 import moleculer from 'moleculer';
-import { appPasswordCredential, matchAppPassword, readAppPasswords } from '../utils/app-passwords.mts';
+import { APP_PASSWORD_PATTERN, appPasswordCredential } from '../utils/app-passwords.mts';
 
 const { MoleculerError } = moleculer.Errors;
 
@@ -183,12 +183,15 @@ export async function verifyInternalPassword(
   // Count the attempt before any await; success clears it.
   limiter.recordFailure(key);
   const startedAt = Date.now();
-  const account = await ctx.call<{ webId?: string; username?: string; appPasswords?: unknown; deletedAt?: unknown } | null | undefined>(
+  const account = await ctx.call<{ webId?: string; username?: string; deletedAt?: unknown } | null | undefined>(
     'auth.account.findByWebId',
     { webId: canonicalAccountId }
   );
   if (account?.webId === canonicalAccountId && account.username && !account.deletedAt) {
-    const appPassword = matchAppPassword(readAppPasswords(account.appPasswords), password);
+    // Only a password shaped like an app password is looked up; a lookup failure is thrown, never read as "no".
+    const appPassword = APP_PASSWORD_PATTERN.test(password)
+      ? await ctx.call<{ id: string } | null>('app-passwords-api.matchForWebId', { webId: canonicalAccountId, password })
+      : null;
     if (appPassword) {
       limiter.observeCheckDuration(Date.now() - startedAt);
       limiter.clear(key);

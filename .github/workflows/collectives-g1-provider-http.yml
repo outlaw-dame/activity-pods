@@ -13,6 +13,8 @@ on:
       - 'pod-provider/backend/services/sai/data-registrations.mts'
       - 'pod-provider/backend/services/utils/sai-native-membership.mts'
       - 'pod-provider/backend/services/utils/sai-scoped-endpoint.mts'
+      - 'pod-provider/backend/services/utils/sai-scoped-release.mts'
+      - 'pod-provider/backend/middlewares/sai-scoped-cache.mts'
       - 'pod-provider/backend/services/utils/sai-scoped-execution.mts'
       - 'pod-provider/backend/services/utils/sai-scoped-transaction.mts'
       - 'pod-provider/backend/scripts/proof-hosted-sai-native-readback.cjs'

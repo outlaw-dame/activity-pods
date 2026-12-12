@@ -11,7 +11,7 @@ const { createStoreClient } = require('../utils/triplestore-mirror.mts');
 const { nativeMembershipWhere } = require('../services/utils/sai-native-membership.mts');
 const { beginScopedEpoch, finishScopedEpoch, readScopedEpoch } = require('../services/utils/sai-scoped-epoch.mts');
 const { compileScopedTransaction, compileScopedDelegationPolicy, compileScopedDelegatedGrant } = require('../services/utils/sai-scoped-transaction.mts');
-const { executeScopedTransaction, readScopedOutcome, prepareScopedTransaction, runScopedRequest, readScopedRevocationEvidence } = require('../services/utils/sai-scoped-execution.mts');
+const { executeScopedTransaction, readScopedOutcome, prepareScopedTransaction, runScopedRequest, readScopedRevocationEvidence, readScopedGrantEvidence } = require('../services/utils/sai-scoped-execution.mts');
 
 const store = createStoreClient({
   url: process.env.STORE_URL || 'http://127.0.0.1:3040/',
@@ -310,6 +310,18 @@ async function delegationPrepare() {
 async function delegationVerify() {
   const competing=compileScopedDelegatedGrant(delegatedEvidence,{...delegatedInput,operationId:operation(24)});
   assert.equal(Number(await applied(delegatedPlan))+Number(await applied(competing)),1);
+  const snapshot=await readScopedGrantEvidence(executionStore,delegatedEvidence,{grantee:grantor,revision:3});
+  assert.equal(snapshot.grantUri,parentPlan.rows[0].grant.slice(1,-1));
+  assert.deepEqual(snapshot.accessModes,['acl:Read','acl:Write']);
+  assert.equal(snapshot.child.grantUri,delegatedPlan.childGrant.slice(1,-1));
+  assert.equal(snapshot.child.parentGrantUri,snapshot.grantUri);
+  assert.deepEqual(snapshot.child.accessModes,['acl:Read']);
+  // Contradictory child RDF must not be published as current grant evidence.
+  const contradictory=delegatedPlan.childGrant+' proof:foreign "preserve" .';
+  await update('INSERT DATA { '+contradictory+' }');
+  await assert.rejects(readScopedGrantEvidence(executionStore,delegatedEvidence,{grantee:grantor,revision:3}));
+  await update('DELETE DATA { '+contradictory+' }');
+  await assert.rejects(readScopedGrantEvidence(executionStore,delegatedEvidence,{grantee:grantor,revision:2}));
   await withWebAcl(async hasRight=>{
     assert.equal(await hasRight(child,delegatedResourceUri,'read'),true);
     assert.equal(await hasRight(child,delegatedResourceUri,'write'),false);
@@ -323,6 +335,7 @@ async function delegationVerify() {
   const plan=await prepareScopedTransaction(executionStore,delegatedEvidence,revoke);
   assert(plan.update.includes(delegatedPlan.childPermission));
   assert.equal(await runScopedRequest(executionStore,delegatedEvidence,revoke),'committed-current');
+  await assert.rejects(readScopedGrantEvidence(executionStore,delegatedEvidence,{grantee:grantor,revision:4}));
   assert.equal(await ask(delegatedPlan.childGrant+' ?p ?o'),false);
   assert.equal(await ask('GRAPH '+graph+' { '+delegatedPlan.childPermission+' ?p ?o }'),false);
   await update('INSERT DATA { '+membershipLink+' }');
@@ -476,7 +489,7 @@ async function verify() {
   const phase = process.argv[2];
   assert(['prepare', 'verify'].includes(phase));
   await (phase === 'prepare' ? prepare() : verify());
-  console.log(JSON.stringify({ ok: true, phase, proof: 'sai-resource-atomicity', synthetic: true, nativeMembershipGuard: true, scopedCompiler: true, realWebAclEvaluator: phase === 'verify', scopedExecutionRecovery: true, restartSafeRequestReceipt: true, durableRevocationProvenance: true, boundedDelegationPersistence: true, independentBrokerCacheBypass: phase === 'verify', durableAppLifecycleEpoch: phase === 'verify' }));
+  console.log(JSON.stringify({ ok: true, phase, proof: 'sai-resource-atomicity', synthetic: true, nativeMembershipGuard: true, scopedCompiler: true, realWebAclEvaluator: phase === 'verify', scopedExecutionRecovery: true, restartSafeRequestReceipt: true, durableRevocationProvenance: true, boundedDelegationPersistence: true, independentBrokerCacheBypass: phase === 'verify', durableAppLifecycleEpoch: phase === 'verify', exactScopedGrantEvidence: phase === 'verify' }));
 })().catch(error => {
   console.error(error);
   process.exitCode = 1;

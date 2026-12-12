@@ -1,0 +1,37 @@
+const {compileScopedGrantEvidence}=require('../services/utils/sai-scoped-transaction.mts');
+const {readScopedGrantEvidence}=require('../services/utils/sai-scoped-execution.mts');
+const owner='https://provider.example/alice',root=owner+'/data',grantee='https://agent.example/bob';
+const evidence={owner,storageRoot:root,registrySetUri:root+'/set',registryUri:root+'/registry',
+  dataRegistrationUri:root+'/reg',resourceUri:root+'/one',shapeTreeUri:'https://shapes.example/tree'};
+const uri=value=>({type:'uri',value});
+const lit=(value,type)=>({type:'literal',value:String(value),datatype:'http://www.w3.org/2001/XMLSchema#'+type});
+const input={grantee,revision:1};
+const state={grantee:uri(grantee),revision:lit(1,'integer'),mode:uri('http://www.w3.org/ns/auth/acl#Read')};
+function fixture(current=true){
+  return {select:jest.fn(async q=>{
+    if(q.startsWith('SELECT ?grantee'))return [state];
+    if(q.startsWith('SELECT ?grantor')||q.startsWith('SELECT ?p ?o'))return [];
+    if(q.startsWith('SELECT ?current'))return [{current:lit(current,'boolean')}];
+    throw Error('unexpected query');
+  }),update:jest.fn()};
+}
+test('exact grant evidence uses bounded authoritative reads and no writes',async()=>{
+  const store=fixture();
+  const result=await readScopedGrantEvidence(store,evidence,input);
+  expect(result).toMatchObject({owner,grantee,revision:1,accessModes:['acl:Read'],delegationAllowed:false});
+  expect(Object.isFrozen(result)).toBe(true);
+  expect(Object.isFrozen(result.accessModes)).toBe(true);
+  expect(store.select.mock.calls.at(-1)[0]).toContain('hasRegistrySet');
+  expect(store.update).not.toHaveBeenCalled();
+});
+test('a missing exact projection or withdrawn membership refuses the candidate evidence',async()=>{
+  const store=fixture(false);
+  await expect(readScopedGrantEvidence(store,evidence,input)).rejects.toThrow('not current');
+  expect(store.update).not.toHaveBeenCalled();
+});
+test('grant evidence compiler rejects child mode expansion and invalid revisions',()=>{
+  const base={...input,accessModes:['acl:Read']};
+  expect(()=>compileScopedGrantEvidence(evidence,{...base,revision:0})).toThrow();
+  expect(()=>compileScopedGrantEvidence(evidence,{...base,delegation:{grantor:grantee,
+    child:{grantee:'https://agent.example/carol',accessModes:['acl:Write']}}})).toThrow();
+});

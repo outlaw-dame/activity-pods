@@ -310,6 +310,49 @@ export function compileScopedDelegatedRemoval(evidence: Evidence, input: Delegat
   return compileDelegationMutation(evidence, input, input.previous, { grantor: input.grantor }, 'revoke-delegation', false);
 }
 
+
+/** Internal exact-current grant evidence. The final store snapshot binds the
+ * candidate modes, complete RDF/ACL projections, membership and lifecycle
+ * epochs together. Not a bearer capability or public grant-listing route.
+ */
+export function compileScopedGrantEvidence(evidence: Evidence, input: {
+  revision: number; grantee: string; accessModes: unknown;
+  delegation?: ScopedDelegationSlot; admissionEpochs?: readonly ScopedAdmissionEpoch[];
+}) {
+  if (!Number.isSafeInteger(input.revision) || input.revision < 1) deny();
+  const membership = nativeMembershipWhere(evidence);
+  const direct = sorted(normalizeResourceAuthorizationBatch(evidence.owner, evidence.resourceUri,
+    [{grantee: input.grantee, accessModes: input.accessModes}]).authorizations)[0]!;
+  if (!direct.accessModes.length || direct.accessModes.includes('acl:Control')) deny();
+  const slot = input.delegation;
+  if (slot && (slot.grantor !== direct.grantee ||
+      slot.child?.accessModes.some(mode => !direct.accessModes.includes(mode as typeof direct.accessModes[number])))) deny();
+  const child = slot?.child ? sorted(normalizeResourceAuthorizationBatch(evidence.owner, evidence.resourceUri,
+    [{grantee:slot.child.grantee,accessModes:slot.child.accessModes}]).authorizations)[0] : undefined;
+  const principals = [direct.grantee, ...(child ? [child.grantee] : [])];
+  const epochs = input.admissionEpochs ?? [];
+  if (new Set(epochs.map(e=>e.grantee)).size !== epochs.length ||
+      epochs.some(e=>typeof e.token !== 'string' || !principals.includes(e.grantee))) deny();
+  const p = projections(evidence,direct.grantee,direct.accessModes);
+  const d = slotProjection(evidence,direct.grantee,slot);
+  const ids = identities(evidence);
+  const where = [membership, exactSubject(ids.state,stateTriples(evidence,String(input.revision)),ledger),
+    exactSubject(p.authorization,p.a), exactSubject(p.grant,p.b), exactSubject(p.permission,p.c,aclGraph),
+    d.pattern, ...principals.map(grantee=>scopedEpochWhere(evidence.owner,grantee,epochs.find(e=>e.grantee===grantee)?.token))].join('\n');
+  return Object.freeze({
+    query:'SELECT ?current WHERE { BIND(EXISTS { '+where+' } AS ?current) }',
+    grant:Object.freeze({
+      owner:evidence.owner,resourceUri:evidence.resourceUri,shapeTreeUri:evidence.shapeTreeUri,
+      dataRegistrationUri:evidence.dataRegistrationUri,revision:input.revision,
+      grantee:direct.grantee,authorizationUri:p.authorization.slice(1,-1),grantUri:p.grant.slice(1,-1),
+      accessModes:Object.freeze([...direct.accessModes]),delegationAllowed:Boolean(slot),
+      delegationLimit:slot ? 1 : 0,
+      ...(child ? {child:Object.freeze({grantee:child.grantee,grantUri:d.childGrant.slice(1,-1),
+        parentGrantUri:p.grant.slice(1,-1),accessModes:Object.freeze([...child.accessModes]),delegationAllowed:false,delegationLimit:0})} : {})
+    })
+  });
+}
+
 /** One authoritative snapshot of revision and requested grantees' managed
  * modes. This is a candidate read, not a capability. The later mutation
  * compares all old RDF/ACL triples atomically and fails on any discrepancy.

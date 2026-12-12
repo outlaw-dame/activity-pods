@@ -1,0 +1,5 @@
+# Disposable actual-provider SAI proof (nonactivated)
+
+Extend the existing real native Solid-OIDC/PKCE acceptance: the provider-owned resolver retrieves the actual CA-trusted HTTPS application, OIDC and access need group documents; the exact approved three Group-only rights are supplied to the existing native SAI registration endpoint for the same signed OIDC WebID. An independent disposable Fuseki query verifies the actual persisted native registration, grant, authorization registry, exact special rights, and absence of linked data grants and explicit application ACL entries on the owner Pod, with repeat readback. The disposable HTTPS gateway rejects redirect, oversized and unknown-context documents; loopback is denied by the existing guarded network policy.
+
+This is real native service execution, not seeded grant RDF. It does not yet implement the hosted snapshot-bound write composition, restricted hosted settings authority, independently credentialed hosted reader, or inherited/group/class effective ACL qualification. The test's administrator is disposable; it must not be used for hosted access. No live route or release flag changes.

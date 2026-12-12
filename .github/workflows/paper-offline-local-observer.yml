@@ -1,0 +1,45 @@
+name: Offline local observer — NONACTIVATED
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/paper-offline-local-observer.yml'
+      - 'pod-provider/docker/hosted-offline-observer.dockerfile*'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/offline-local-observer*.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-signed-local-observation.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-signed-snapshot-acquisition.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-native-local-event.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-claim-codec.mjs'
+      - 'pod-provider/backend/utils/paper-release-mode.js'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: paper-offline-observer-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+jobs:
+  offline-observer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Non-root standalone offline observer and private-file refusal proof
+        run: |
+          test "$(id -u)" -ne 0
+          node --test pod-provider/backend/candidates/atproto-signed-repo-proof/offline-local-observer.test.mjs
+      - name: Build dependency-free observer against resolved official image digest
+        run: |
+          set -euo pipefail
+          docker pull node:22-alpine
+          base="$(docker image inspect node:22-alpine --format '{{index .RepoDigests 0}}')"
+          printf 'Resolved candidate base: %s\n' "$base"
+          docker build --build-arg NODE_IMAGE="$base" -f pod-provider/docker/hosted-offline-observer.dockerfile -t paper-offline-observer:ci pod-provider
+          test "$(docker image inspect paper-offline-observer:ci --format '{{.Config.User}}')" = 1000:1000
+      - name: Verify networkless non-root container with read-only input mounts
+        env:
+          PAPER_OFFLINE_OBSERVER_IMAGE: paper-offline-observer:ci
+        run: node --test pod-provider/backend/candidates/atproto-signed-repo-proof/offline-local-observer.test.mjs

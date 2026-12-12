@@ -1,4 +1,5 @@
 'use strict';
+const { deploymentScope } = require('../../utils/paper-deployment-scope');
 const { ownerWebId } = require('./disposable-provider-identity');
 
 /**
@@ -41,6 +42,7 @@ function isExactObject(value, keys) {
     keys.every(key => Object.hasOwn(value, key));
 }
 function assertDisposableProvider(env = process.env) {
+  // A hosted authorization cannot admit the unauthenticated fixture RPC.
   if (env.NODE_ENV !== 'test' ||
       env.APODS_ATPROTO_DATASET_ADMIN_DELEGATION_DISPOSABLE !== 'confirmed' ||
       env.ATPROTO_REPO_PROOF_DISPOSABLE !== 'confirmed' ||
@@ -62,7 +64,7 @@ function validateTicket(dataset, ticket, now = Date.now()) {
   }
   const claim = ticket.claim;
   if (claim.version !== 1 ||
-      claim.issuer !== 'https://paper.example.org/provider' ||
+      claim.issuer !== deploymentScope().providerOrigin + '/provider' ||
       claim.audience !== 'urn:activitypods:dataset-admin:v1' ||
       claim.dataset !== dataset ||
       claim.ownerWebid !== ownerWebId(dataset) ||

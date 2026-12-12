@@ -41,6 +41,16 @@ const proxy = https.createServer({
       return resource(res, appDocument);
     }
     if (pathname === '/access-need') return resource(res, needDocument);
+    // Only the disposable gateway exposes hostile resolver responses.
+    if (pathname === '/resolver-redirect') {
+      res.writeHead(302, { location: '/app' });
+      return res.end();
+    }
+    if (pathname === '/resolver-oversize') return resource(res, ' '.repeat(65537));
+    if (pathname === '/resolver-context') {
+      return resource(res, JSON.stringify({ '@context': 'https://app-e2e.test:' + port + '/untrusted-context',
+        '@id': 'https://app-e2e.test:' + port + pathname }));
+    }
     if (pathname === '/callback') {
       res.writeHead(200, { 'content-type': 'text/plain', 'cache-control': 'no-store' });
       return res.end('Disposable OAuth callback; no session material logged.');

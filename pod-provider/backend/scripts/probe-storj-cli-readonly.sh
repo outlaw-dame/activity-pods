@@ -108,15 +108,25 @@ observed_versioning=$(aws s3api get-bucket-versioning \
   refuse 'STORJ_VERSIONING_NOT_VERIFIED'
 
 # Object Lock, COMPLIANCE and duration are evaluated on the same read response.
-# Exactly 400 Days qualifies. A whole-year rule needs at least two Years.
+# The archive policy is unchanged; explicitly select the disposable-only lane.
+case "${PAPER_PORTABLE_WORM_RETENTION_PROFILE:-archive-400d}" in
+  archive-400d) minimum_days=400; minimum_years=2; schema=paper.storj-custody.readonly-preflight.v1 ;;
+  disposable-30d) minimum_days=30; minimum_years=1; schema=paper.storj-custody.disposable-readonly-preflight.v1 ;;
+  *) refuse 'STORJ_RETENTION_PROFILE_UNSAFE' ;;
+esac
+# Only fixed numeric values above reach this query.
 lock_pass=$(aws s3api get-object-lock-configuration \
   "${options[@]}" --query \
-  'ObjectLockConfiguration.ObjectLockEnabled==`"Enabled"` && ObjectLockConfiguration.Rule.DefaultRetention.Mode==`"COMPLIANCE"` && (ObjectLockConfiguration.Rule.DefaultRetention.Days>=`400` || ObjectLockConfiguration.Rule.DefaultRetention.Years>=`2`)' \
+  'ObjectLockConfiguration.ObjectLockEnabled==`"Enabled"` && ObjectLockConfiguration.Rule.DefaultRetention.Mode==`"COMPLIANCE"` && (ObjectLockConfiguration.Rule.DefaultRetention.Days>=`'"$minimum_days"'` || ObjectLockConfiguration.Rule.DefaultRetention.Years>=`'"$minimum_years"'`)' \
   2>/dev/null) || refuse 'STORJ_OBJECT_LOCK_READ_UNAVAILABLE'
 case "$lock_pass" in
   True|true) ;;
-  *) refuse 'STORJ_DEFAULT_COMPLIANCE_400D_NOT_VERIFIED' ;;
+  *) refuse "STORJ_DEFAULT_COMPLIANCE_${minimum_days}D_NOT_VERIFIED" ;;
 esac
 
 # Read-only configuration observation, NOT independent live custody certificate.
-printf '%s\n' '{"schema":"paper.storj-custody.readonly-preflight.v1","provider":"storj","bucket":"paper-worm-disposable","versioning":"Enabled","objectLock":"Enabled","defaultRetentionMode":"COMPLIANCE","defaultRetentionAtLeastDays":400,"exactVersionRetentionVerified":false,"operatorIndependenceVerified":false,"monotonicLatestHeadVerified":false,"releaseAccepted":false}'
+if [[ "$minimum_days" == 30 ]]; then
+  printf '%s\n' '{"schema":"paper.storj-custody.disposable-readonly-preflight.v1","provider":"storj","bucket":"paper-worm-disposable","versioning":"Enabled","objectLock":"Enabled","defaultRetentionMode":"COMPLIANCE","defaultRetentionAtLeastDays":30,"qualificationScope":"disposable-capability-only","productionArchiveRetentionVerified":false,"exactVersionRetentionVerified":false,"operatorIndependenceVerified":false,"monotonicLatestHeadVerified":false,"releaseAccepted":false}'
+else
+  printf '{"schema":"%s","provider":"storj","bucket":"paper-worm-disposable","versioning":"Enabled","objectLock":"Enabled","defaultRetentionMode":"COMPLIANCE","defaultRetentionAtLeastDays":%s,"exactVersionRetentionVerified":false,"operatorIndependenceVerified":false,"monotonicLatestHeadVerified":false,"releaseAccepted":false}\n' "$schema" "$minimum_days"
+fi

@@ -45,7 +45,8 @@ const EMPTY_FORM: FormState = { maxUses: '', expiresAt: '', note: '' };
 const invitationStatus = (inv: Invitation): { label: string; color: 'success' | 'warning' | 'error' | 'default' } => {
   if (inv.revoked) return { label: 'Revoked', color: 'error' };
   if (inv.expiresAt && inv.expiresAt < new Date().toISOString()) return { label: 'Expired', color: 'default' };
-  if (inv.maxUses !== null && inv.uses >= inv.maxUses) return { label: 'Used up', color: 'warning' };
+  // An invitation without a limit admits one account.
+  if (inv.uses >= (inv.maxUses ?? 1)) return { label: 'Used up', color: 'warning' };
   return { label: 'Active', color: 'success' };
 };
 
@@ -147,7 +148,8 @@ export const ProviderInvitationsPage: React.FC = () => {
         </Box>
       ) : invitations.length === 0 ? (
         <Typography variant="body2" color="text.secondary" sx={{ py: 4, textAlign: 'center' }}>
-          No invite tokens yet. Generate one to control who can create a pod.
+          No invite tokens yet. Generate one to control who can create a pod. Where signup is invitation-only, each
+          new account needs one: the person pastes the token into the sign-up form's invitation code field.
         </Typography>
       ) : (
         <Stack spacing={2}>
@@ -193,7 +195,7 @@ export const ProviderInvitationsPage: React.FC = () => {
                     <Stack direction="row" spacing={2}>
                       <Typography variant="caption" color="text.secondary">
                         Uses: {inv.uses}
-                        {inv.maxUses !== null ? ` / ${inv.maxUses}` : ' (unlimited)'}
+                        {` / ${inv.maxUses ?? 1}`}
                       </Typography>
                       {inv.expiresAt && (
                         <Typography variant="caption" color="text.secondary">
@@ -235,7 +237,7 @@ export const ProviderInvitationsPage: React.FC = () => {
             />
             <Stack direction="row" spacing={2}>
               <TextField
-                label="Max uses (blank = unlimited)"
+                label="Max uses (blank = 1)"
                 type="number"
                 fullWidth
                 value={form.maxUses}

@@ -1,4 +1,5 @@
 'use strict';
+const { isHostedStaging } = require('../utils/paper-release-mode');
 
 // NONACTIVATED provider-held restricted PostgreSQL issuer. Only an owner-
 // claimed HttpOnly browser enrollment session can reserve a new PENDING
@@ -14,9 +15,9 @@ function createDisposableJournalBoundConsentIssuer({
   pool, providerId, browserOrigin, fixtureOnly = false
 } = {}) {
   const gate = () => {
-    if (fixtureOnly !== true || process.env.NODE_ENV !== 'test' ||
+    if (fixtureOnly !== true || (!isHostedStaging() && (process.env.NODE_ENV !== 'test' ||
         process.env.PAPER_JOURNAL_BOUND_SAI_DISPOSABLE !== 'confirmed' ||
-        process.env.PAPER_ACCOUNTS_DISPOSABLE !== 'confirmed') {
+        process.env.PAPER_ACCOUNTS_DISPOSABLE !== 'confirmed'))) {
       unavailable('OWNER_CONSENT_ISSUER_NOT_RELEASED');
     }
   };

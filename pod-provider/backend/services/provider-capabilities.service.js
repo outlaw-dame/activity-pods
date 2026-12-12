@@ -1,4 +1,5 @@
 const crypto = require('crypto');
+const { isHostedStaging } = require('../utils/paper-release-mode');
 const { MAX_SIGNUP_CHALLENGE_BYTES } = require('./utils/signup-challenge.mts');
 const { MoleculerError } = require('moleculer').Errors;
 
@@ -488,7 +489,11 @@ module.exports = {
     },
 
     buildAccountProvisioningCapability() {
-      const enabled = this.settings.accountProvisioningEnabled === true;
+      // Production signup completion remains unreleased, including signed
+      // hosted precompletion. A configuration flag must not advertise an
+      // account-creation capability that cannot return a complete account.
+      const released = process.env.NODE_ENV !== 'production';
+      const enabled = released && this.settings.accountProvisioningEnabled === true;
       return {
         id: ACCOUNT_PROVISIONING_CAPABILITY,
         version: '1.0.0',
@@ -593,10 +598,13 @@ module.exports = {
     authorizeDurableAccountProvisioning(input) {
       // Source-controlled nonrelease boundary: a production configuration
       // change must not activate new WebID / DID identities.
-      if (process.env.NODE_ENV !== 'test' ||
+      // A signed, unexpired, exact-deployment staging authorization admits
+      // only this higher-assurance grant check, not account completion.
+      // Normal production and unsigned/mis-scoped staging remain CLOSED.
+      if (!isHostedStaging() && (process.env.NODE_ENV !== 'test' ||
           process.env.APODS_ACCOUNT_COORDINATOR_DISPOSABLE !== 'confirmed' ||
           process.env.APODS_ACCOUNT_RESERVATION_DISPOSABLE !== 'confirmed' ||
-          process.env.ATPROTO_REPO_PROOF_DISPOSABLE !== 'confirmed') {
+          process.env.ATPROTO_REPO_PROOF_DISPOSABLE !== 'confirmed')) {
         return this.deny('durable_account_coordinator_not_released',
           'Durable account coordinator is not released', false, 503);
       }
@@ -912,8 +920,12 @@ module.exports = {
       }
 
       if (challengeToken) {
-        if (process.env.APODS_ACCOUNT_COORDINATOR_DISPOSABLE === 'confirmed' &&
-            this.verifyDurableSignupChallenge(input)) {
+        // The legacy reusable verifier is not sufficient for either the
+        // restricted coordinator fixture or signed hosted staging: only the
+        // exact short-lived, account/app/idempotency-bound HMAC is accepted.
+        if (((process.env.NODE_ENV === 'test' &&
+               process.env.APODS_ACCOUNT_COORDINATOR_DISPOSABLE === 'confirmed') ||
+              isHostedStaging()) && this.verifyDurableSignupChallenge(input)) {
           return true;
         }
         const configuredTokens = [

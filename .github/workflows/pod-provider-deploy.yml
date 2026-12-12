@@ -21,6 +21,9 @@ on:
       backend_image: { type: string, required: true }
       frontend_image: { type: string, required: true }
       rollback_on_failure: { type: boolean, required: true }
+      # What the smoke test requires NodeInfo to advertise about new accounts:
+      # 'open' (verified hosted-staging provider), 'closed', or '' (no check).
+      expected_signup: { type: string, required: false, default: '' }
     outputs:
       deployed:
         description: "'true' when the images are live and the smoke test passed"
@@ -97,11 +100,6 @@ jobs:
           [ -n "${SERVICE_BACKEND}" ] || missing+=(var:RAILWAY_SERVICE_POD_BACKEND)
           [ -n "${POD_BASE_URL}" ] || missing+=(var:POD_BASE_URL)
           if [ "${#missing[@]}" -gt 0 ]; then
-            if [ "${TARGET}" = staging ]; then
-              echo "::notice::Staging is not configured yet (${missing[*]}); images were built, nothing was deployed. See docs/deploy/staging-and-production.md"
-              echo "configured=false" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
             echo "::error::${TARGET} is enabled but not configured: ${missing[*]}"
             exit 1
           fi
@@ -154,6 +152,7 @@ jobs:
         env:
           # The first boot on an empty triple store takes longer.
           READY_TIMEOUT_MS: ${{ vars.SMOKE_READY_TIMEOUT_MS || '600000' }}
+          EXPECT_SIGNUP: ${{ inputs.expected_signup }}
 
       - name: Put the earlier images back after a failed smoke test
         # Also runs when the job is cancelled or times out during the smoke test.

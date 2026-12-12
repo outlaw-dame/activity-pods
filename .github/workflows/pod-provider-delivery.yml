@@ -358,9 +358,10 @@ jobs:
       backend_image: ${{ needs.build.outputs.backend }}
       frontend_image: ${{ needs.build.outputs.frontend }}
       rollback_on_failure: false
-      # The hosted-staging integration branch runs the ordinary provider with a
-      # verified staging authorization: its /auth/signup is open.
-      expected_signup: ${{ (github.ref == 'refs/heads/feat/paper-hosted-staging-release-mode' || inputs.ref == 'feat/paper-hosted-staging-release-mode') && 'open' || '' }}
+      # Staging runs the ordinary provider with a verified staging authorization, so
+      # its /auth/signup is open, whether master or the hosted-staging integration
+      # branch is deployed there.
+      expected_signup: ${{ (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/feat/paper-hosted-staging-release-mode' || inputs.ref == 'master' || inputs.ref == 'feat/paper-hosted-staging-release-mode') && 'open' || '' }}
     secrets: inherit
 
   production:

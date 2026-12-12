@@ -18,6 +18,19 @@ function actor(overrides = {}) {
 }
 
 describe('Mastodon-style actor key presentation', () => {
+  test('marks a presented actor read as varying by Accept, keeping other Vary values', async () => {
+    const middleware = ActorMainKeyMiddleware();
+    const get = middleware.localAction(async () => JSON.stringify(actor()), { name: 'ldp.api.get' });
+    const ctx = { meta: { $responseHeaders: { Vary: 'Origin' } } };
+    await get(ctx);
+    expect(ctx.meta.$responseHeaders.Vary).toBe('Origin, Accept');
+    await get(ctx);
+    expect(ctx.meta.$responseHeaders.Vary).toBe('Origin, Accept');
+    const turtleCtx = { meta: {} };
+    await middleware.localAction(async () => '<a> <b> <c> .', { name: 'ldp.api.get' })(turtleCtx);
+    expect(turtleCtx.meta.$responseHeaders).toBeUndefined();
+  });
+
   test('signs with <actor>#main-key, and only for a plain http(s) actor URI', () => {
     expect(mainKeyIdFor(ACTOR)).toBe(`${ACTOR}#main-key`);
     expect(mainKeyIdFor(`${ACTOR}#me`)).toBeNull();

@@ -13,6 +13,19 @@ const wantsActivityStreams = (ctx: unknown): boolean => {
   return typeof accept === 'string' && ACTIVITY_STREAMS_ACCEPT.test(accept);
 };
 
+const varyOnAccept = (ctx: unknown): void => {
+  const meta = (ctx as { meta?: Record<string, unknown> } | null)?.meta;
+  if (!meta || typeof meta !== 'object') return;
+  const headers = (meta.$responseHeaders && typeof meta.$responseHeaders === 'object'
+    ? meta.$responseHeaders
+    : {}) as Record<string, unknown>;
+  const existingKey = Object.keys(headers).find(key => key.toLowerCase() === 'vary') ?? 'Vary';
+  const existing = typeof headers[existingKey] === 'string' ? (headers[existingKey] as string) : '';
+  const values = existing.split(',').map(value => value.trim()).filter(Boolean);
+  if (values.includes('*') || values.some(value => value.toLowerCase() === 'accept')) return;
+  meta.$responseHeaders = { ...headers, [existingKey]: [...values, 'Accept'].join(', ') };
+};
+
 const presentResult = (result: unknown, activityStreams: boolean): unknown => {
   if (typeof result === 'string') {
     const trimmed = result.trimStart();
@@ -51,7 +64,13 @@ export const ActorMainKeyMiddleware = () => ({
   name: 'ActorMainKeyMiddleware',
   localAction(next: ActionHandler, action: { name: string }) {
     if (action.name !== 'ldp.api.get') return next;
-    return async (ctx: unknown) => presentResult(await next(ctx), wantsActivityStreams(ctx));
+    return async (ctx: unknown) => {
+      const result = await next(ctx);
+      const presented = presentResult(result, wantsActivityStreams(ctx));
+      // The actor document now differs by Accept, so a cache in front of the provider must key on it.
+      if (presented !== result) varyOnAccept(ctx);
+      return presented;
+    };
   }
 });
 

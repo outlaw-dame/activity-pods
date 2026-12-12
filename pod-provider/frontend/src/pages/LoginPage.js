@@ -23,6 +23,7 @@ import SignupConsent from './SignupConsent';
 import Header from '../common/Header';
 import { signInWithPasskey } from '../utils/passkeys';
 import { resolveLoginReturn } from './loginNavigationPolicy.mjs';
+import { SIGNED_OUT_NOTICE_KEY } from '../utils/signedOutNotice';
 
 // ─── Shared layout wrapper ────────────────────────────────────────────────────
 
@@ -564,6 +565,18 @@ const LogInForm = ({ onLogin, interactionId, redirectTarget }) => {
   const [loading, setLoading] = useState(false);
   const [passkeyLoading, setPasskeyLoading] = useState(false);
   const [passwordError, setPasswordError] = useState('');
+
+  // A password change ends every sign-in, this one included; the settings page leaves a note to show here.
+  useEffect(() => {
+    try {
+      if (window.sessionStorage.getItem(SIGNED_OUT_NOTICE_KEY) === 'password_changed') {
+        window.sessionStorage.removeItem(SIGNED_OUT_NOTICE_KEY);
+        notify('app.notification.password_changed_sign_in_again', { type: 'info' });
+      }
+    } catch (_error) {
+      // Storage may be unavailable (private mode); the form still works.
+    }
+  }, [notify]);
 
   const normalizeIdentifier = value => {
     const raw = String(value || '').trim();

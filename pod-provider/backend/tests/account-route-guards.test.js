@@ -109,3 +109,57 @@ describe('email lookups', () => {
     }
   );
 });
+
+describe('auth.account.verify timing', () => {
+  const failing = () => { throw new Error('account.not-found'); };
+  function verifyWith(exists, inner = failing) {
+    const calls = [];
+    const mw = AccountRouteGuardsMiddleware({ ownUrls: OWN, logger: { warn: () => {} } });
+    const handler = mw.localAction(inner, { name: 'auth.account.verify' });
+    const ctx = params => ({
+      params,
+      meta: {},
+      call: async (action, p) => {
+        calls.push({ action, p });
+        return exists;
+      }
+    });
+    return { handler, ctx, calls };
+  }
+  async function timed(fn) {
+    const start = process.hrtime.bigint();
+    try { await fn(); } catch (error) { return { error, ms: Number(process.hrtime.bigint() - start) / 1e6 }; }
+    return { error: null, ms: Number(process.hrtime.bigint() - start) / 1e6 };
+  }
+
+  test('an unknown username pays a decoy bcrypt comparison and still fails the same way', async () => {
+    const { handler, ctx, calls } = verifyWith(false);
+    await timed(() => handler(ctx({ username: 'warmup', password: 'x' }))); // the decoy hash is built once
+    const { error, ms } = await timed(() => handler(ctx({ username: 'nobody', password: 'guess' })));
+    expect(error.message).toBe('account.not-found');
+    expect(calls.at(-1)).toEqual({ action: 'auth.account.usernameExists', p: { username: 'nobody' } });
+    expect(ms).toBeGreaterThan(10);
+  });
+
+  test('a wrong password for an existing account (bcrypt already ran) adds no second comparison', async () => {
+    const { handler, ctx } = verifyWith(true);
+    const { error, ms } = await timed(() => handler(ctx({ username: 'alice', password: 'wrong' })));
+    expect(error.message).toBe('account.not-found');
+    expect(ms).toBeLessThan(10);
+  });
+
+  test('an email login checks the email, and a successful login adds no lookup', async () => {
+    const miss = verifyWith(false);
+    await timed(() => miss.handler(miss.ctx({ username: 'nobody@example.org', password: 'x' })));
+    expect(miss.calls.at(-1)).toEqual({ action: 'auth.account.emailExists', p: { email: 'nobody@example.org' } });
+    const ok = verifyWith(true, () => ({ webId: 'https://pods.example.org/alice' }));
+    await expect(ok.handler(ok.ctx({ username: 'alice', password: 'right' }))).resolves.toEqual({ webId: 'https://pods.example.org/alice' });
+    expect(ok.calls).toHaveLength(0);
+  });
+
+  test('other verify errors pass through without a decoy', async () => {
+    const { handler, ctx, calls } = verifyWith(false, () => { throw new Error('triplestore down'); });
+    await expect(handler(ctx({ username: 'alice', password: 'x' }))).rejects.toThrow('triplestore down');
+    expect(calls).toHaveLength(0);
+  });
+});

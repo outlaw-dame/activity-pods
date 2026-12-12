@@ -14,11 +14,25 @@
  *   email keeps the current one.
  * - Email lookups compared letters exactly while SemApps stores addresses in lowercase, so "Alice@…"
  *   found nothing. Every action that takes an email address now gets it trimmed and lowercased.
+ * - A failed login answered faster for an unknown username or email than for a wrong password, because
+ *   SemApps only runs bcrypt when the account exists, so the timing told which accounts exist. A failed
+ *   check now always costs one existence lookup and one bcrypt comparison, whichever way it failed.
  */
+import crypto from 'node:crypto';
+import { createRequire } from 'node:module';
 import moleculer from 'moleculer';
 import { enforceUserRateLimit } from '../utils/user-rate-limit.mts';
 
 const { Errors: { MoleculerError } } = moleculer;
+
+// The bcrypt SemApps itself hashes with, so a decoy comparison costs exactly what a real one does.
+const localRequire = createRequire(import.meta.url);
+const bcrypt = createRequire(localRequire.resolve('@semapps/auth'))('bcrypt') as {
+  hash(data: string, rounds: number): Promise<string>;
+  compare(data: string, hash: string): Promise<boolean>;
+};
+/** SemApps account.hashPassword uses 10 rounds. */
+const SEMAPPS_BCRYPT_ROUNDS = 10;
 
 export const PASSWORD_MIN_LENGTH = 8;
 export const PASSWORD_MAX_LENGTH = 1024;
@@ -75,11 +89,40 @@ function badRequest(message: string, type: string): never {
   throw new MoleculerError(message, 400, type, { retryable: false });
 }
 
+/**
+ * After a failed auth.account.verify: when no account matched, SemApps skipped bcrypt, so run one decoy
+ * comparison. A wrong password already paid for bcrypt. Both failures also pay one existence lookup here,
+ * so they take the same time either way.
+ */
+async function equalizeFailedLogin(ctx: GuardContext, decoyHash: Promise<string>): Promise<void> {
+  const username = typeof ctx.params?.username === 'string' ? ctx.params.username : '';
+  const password = typeof ctx.params?.password === 'string' ? ctx.params.password : '';
+  let exists: unknown = false;
+  try {
+    exists = username.includes('@')
+      ? await ctx.call('auth.account.emailExists', { email: username })
+      : await ctx.call('auth.account.usernameExists', { username });
+  } catch {
+    exists = false;
+  }
+  if (exists === true) return;
+  try {
+    await bcrypt.compare(password.slice(0, PASSWORD_MAX_LENGTH), await decoyHash);
+  } catch {
+    // A decoy that cannot run changes nothing about the answer.
+  }
+}
+
 export function AccountRouteGuardsMiddleware({
   ownUrls = [process.env.SEMAPPS_FRONTEND_URL, process.env.SEMAPPS_HOME_URL],
   logger = null as Logger | null
 }: { ownUrls?: unknown[]; logger?: Logger | null } = {}) {
   const allowedOrigins = originsOf(ownUrls);
+  let decoyHash: Promise<string> | null = null;
+  const decoy = () => {
+    decoyHash ??= bcrypt.hash(crypto.randomBytes(24).toString('base64url'), SEMAPPS_BCRYPT_ROUNDS);
+    return decoyHash;
+  };
   return {
     name: 'AccountRouteGuards',
     localAction(next: ActionHandler, action: { name: string }) {
@@ -89,6 +132,20 @@ export function AccountRouteGuardsMiddleware({
             ctx.params = { ...ctx.params, email: normalizeEmailParam(ctx.params.email) };
           }
           return next(ctx);
+        };
+      }
+
+      if (action.name === 'auth.account.verify') {
+        decoy().catch(() => { decoyHash = null; });
+        return async function evenTimingVerify(ctx: GuardContext) {
+          try {
+            return await next(ctx);
+          } catch (error) {
+            if ((error as { message?: unknown })?.message === 'account.not-found') {
+              await equalizeFailedLogin(ctx, decoy());
+            }
+            throw error;
+          }
         };
       }
 

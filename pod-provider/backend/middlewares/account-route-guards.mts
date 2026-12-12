@@ -103,7 +103,8 @@ export function AccountRouteGuardsMiddleware({
       if (action.name === 'auth.logout') {
         return function ownRedirectOnly(ctx: GuardContext) {
           if (ctx.params && 'redirectUrl' in ctx.params && !isOwnRedirect(ctx.params.redirectUrl, allowedOrigins)) {
-            const { redirectUrl, ...rest } = ctx.params;
+            const rest = { ...ctx.params };
+            delete rest.redirectUrl;
             ctx.params = rest;
           }
           return next(ctx);

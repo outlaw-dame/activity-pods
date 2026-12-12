@@ -63,9 +63,12 @@ export async function main(argv = process.argv.slice(2), {
     err.write('The provider answered without an invitation\n');
     return 2;
   }
+  // The code goes alone on stdout. Everything else goes to stderr and says plainly which line is the code: the
+  // invitation's id looks like a code too, and pasting it into the signup form is refused as an unknown code.
+  err.write(`\nInvitation code (${invitation.token.length} characters). Paste this line into the signup form:\n\n`);
   out.write(`${invitation.token}\n`);
-  err.write(`Invitation ${invitation.id} admits ${invitation.maxUses} account(s)` +
-    `${invitation.expiresAt ? ` until ${invitation.expiresAt}` : ''}. It is listed in Provider -> Invitations, where it can be revoked.\n`);
+  err.write(`\nIt admits ${invitation.maxUses} account(s)${invitation.expiresAt ? ` until ${invitation.expiresAt}` : ''}.` +
+    ` To revoke it, use Provider -> Invitations (its id there is ${invitation.id}, which is not the code).\n`);
   return 0;
 }
 

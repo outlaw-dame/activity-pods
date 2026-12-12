@@ -317,7 +317,9 @@ test('a refused code is logged with its reason and length, never the code', asyn
   assert.ok((await r.reserve(OTHER_CODE)).reservationId);
   await assert.rejects(r.reserve(OTHER_CODE), refusedWith('SIGNUP_INVITATION_INVALID'));
   await assert.rejects(r.reserve(''), refusedWith('SIGNUP_INVITATION_REQUIRED'));
-  assert.deepEqual(seen.map(([reason]) => reason), ['malformed', 'unknown', 'revoked-or-expired', 'used-up']);
+  await assert.rejects(r.reserve('01KCAB2ZJ8Q4N7XW3V5T6R9M0P'), refusedWith('SIGNUP_INVITATION_INVALID'));
+  assert.deepEqual(seen.map(([reason]) => reason), ['malformed', 'unknown', 'revoked-or-expired', 'used-up', 'invitation-id-not-code']);
+  assert.deepEqual(seen[4][1], { length: 26 });
   assert.deepEqual(seen[0][1], { length: 15 });
   assert.equal(seen[3][1].invitationId, used.id);
   assert.ok(!JSON.stringify(seen).includes(CODE) && !JSON.stringify(seen).includes(OTHER_CODE));
@@ -546,6 +548,9 @@ test('the operator invitation script prints the code once and refuses bad argume
   assert.deepEqual(calls.pop(), { maxUses: 2, note: 'beta' });
   assert.equal(out.text(), CODE + '\n');
   assert.ok(!err.text().includes(CODE));
+  // The operator is told which line is the code, and that the id is not it.
+  assert.match(err.text(), /Invitation code \(40 characters\)\. Paste this line into the signup form/);
+  assert.match(err.text(), /which is not the code/);
   for (const argv of [['--max-uses'], ['--max-uses', '0'], ['--max-uses', '1001'], ['--max-uses', '1.5'],
     ['--expires-at', 'soon'], ['--token', 'x'], ['--note', 'a', '--note', 'b']]) {
     assert.equal(await script.main(argv, { call, out: sink(), err: sink() }), 2, argv.join(' '));

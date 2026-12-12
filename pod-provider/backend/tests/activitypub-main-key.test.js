@@ -1,6 +1,6 @@
 'use strict';
 
-const { mainKeyIdFor, presentMainKey } = require('../utils/activitypub-main-key.mts');
+const { mainKeyIdFor, presentActivityStreamsActor, presentMainKey } = require('../utils/activitypub-main-key.mts');
 const { ActorMainKeyMiddleware } = require('../middlewares/actor-main-key.mts');
 
 const ACTOR = 'https://pods.example/alice';
@@ -77,5 +77,31 @@ describe('Mastodon-style actor key presentation', () => {
 
     const file = Buffer.from('x');
     expect(await middleware.localAction(async () => file, { name: 'ldp.api.get' })({})).toBe(file);
+  });
+
+  test('an activity+json read gives the actor one ActivityStreams type and the security context; a JSON-LD read keeps its typing', async () => {
+    const middleware = ActorMainKeyMiddleware();
+    const semappsActor = () =>
+      actor({ '@context': ['https://www.w3.org/ns/activitystreams'], type: ['Person', 'foaf:Person'] });
+
+    const asString = middleware.localAction(async () => JSON.stringify(semappsActor()), { name: 'ldp.api.get' });
+    const presented = JSON.parse(await asString({}));
+    expect(presented.type).toBe('Person');
+    expect(presented['@context']).toEqual(['https://www.w3.org/ns/activitystreams', 'https://w3id.org/security/v1']);
+    expect(presented.publicKey.id).toBe(`${ACTOR}#main-key`);
+
+    const asObject = middleware.localAction(async () => semappsActor(), { name: 'ldp.api.get' });
+    expect((await asObject({})).type).toEqual(['Person', 'foaf:Person']);
+  });
+
+  test('ActivityStreams presentation needs exactly one actor type', () => {
+    expect(presentActivityStreamsActor(actor({ type: ['as:Person', 'foaf:Person'] })).type).toBe('Person');
+    const twoTypes = actor({ type: ['Person', 'Service'] });
+    expect(presentActivityStreamsActor(twoTypes)).toBe(twoTypes);
+    const note = { id: `${ACTOR}/data/1`, type: ['Note'], '@context': 'https://www.w3.org/ns/activitystreams' };
+    expect(presentActivityStreamsActor(note)).toBe(note);
+    // Already plain: returned unchanged.
+    const plain = actor();
+    expect(presentActivityStreamsActor(plain)).toBe(plain);
   });
 });

@@ -7,14 +7,24 @@
 //    content-negotiate (Misskey, Castopod, Inkwell) redirect to their HTML profile page.
 //  - The native remotePost queue resolves the recipient's inbox as 'system', so that fetch can't be
 //    signed either, and it POSTs with `Content-Type: application/json`, which Friendica answers 415.
+//  - keys.getRemotePublicKeys, which verifies a signed request (say, a server fetching a Pod's actor
+//    with authorized fetch), fetches the signer's actor with `Accept: application/json` too. Inkwell
+//    answers with its HTML page and the JSON parse error fails the request with a 500.
+//  - signature.verifyHttpSignature hands the Signature header to http-signature, which refuses
+//    algorithm="hs2019" (GoToSocial, and others following the current draft), so their signed fetch of a
+//    Pod's actor fails with a 500. It also takes the signer to be the keyId minus its fragment, so a
+//    GoToSocial keyId (<actor>/main-key) names a "signer" that is not an actor. hs2019 with an RSA key is
+//    verified as rsa-sha256, and the signer is the controller of the exact key the keyId names (or the
+//    keyId itself, when it names the actor, as SemApps peers sign), on the keyId's origin.
 //  - signature.generateSignatureHeaders signs with keyId = <actor>. Pods present their key at
 //    <actor>#main-key (middlewares/actor-main-key.mts), as Mastodon does; Akkoma requires the keyId to
 //    equal publicKey.id and Bonfire only resolves the fragment form.
 //
-// This patch fetches remote actors as ActivityPub documents, signed on behalf of the local actor the
-// call names (never 'system', never a remote actor), resolves the remotePost inbox on behalf of the
-// sending actor, POSTs as application/activity+json, and signs with <actor>#main-key. A signing failure
-// falls back to the unsigned fetch, and a non-JSON answer reads as "no actor", as a 404 already does.
+// This patch fetches remote actors as ActivityPub documents, signed on behalf of the webId the call
+// names when that is an account of this provider (never 'system', never a remote actor), resolves the
+// remotePost inbox on behalf of the sending actor, POSTs as application/activity+json, and signs with
+// <actor>#main-key. A signing failure falls back to the unsigned fetch, and a non-JSON answer reads as
+// "no actor", as a 404 already does.
 const fs = require('fs');
 const {
   SEMAPPS_VERSION,
@@ -31,6 +41,7 @@ const ACCEPT = 'application/activity+json, application/ld+json; profile="https:/
 const ACTOR_PATH = 'services/activitypub/subservices/actor.js';
 const OUTBOX_PATH = 'services/activitypub/subservices/outbox.js';
 const SIGNATURE_PATH = 'signature/http-signatures.js';
+const KEYS_PATH = 'keys/keys.js';
 
 const ACTOR_FETCH_BEFORE = `                else {
                     const response = await fetch(actorUri, { headers: { Accept: 'application/json' } });
@@ -47,9 +58,12 @@ const ACTOR_FETCH_AFTER = `                else {
                     try {
                         if (typeof webId === 'string' &&
                             /^https?:\\/\\//u.test(webId) &&
-                            new URL(webId).origin !== new URL(actorUri).origin &&
-                            !(await ctx.call('ldp.remote.isRemote', { resourceUri: webId }))) {
-                            signer = webId;
+                            new URL(webId).origin !== new URL(actorUri).origin) {
+                            // Sign only as an account of this provider. (ldp.remote.isRemote can't answer this
+                            // without the webId's dataset in a Pod provider.)
+                            const account = await ctx.call('auth.account.findByWebId', { webId });
+                            if (account && account.webId === webId)
+                                signer = webId;
                         }
                     }
                     catch {
@@ -91,6 +105,88 @@ const OUTBOX_INBOX_AFTER = `                const recipientInbox = await this.br
 const OUTBOX_CONTENT_TYPE_BEFORE = `                        'Content-Type': 'application/json',`;
 const OUTBOX_CONTENT_TYPE_AFTER = `                        'Content-Type': 'application/activity+json', // ${MARKER}`;
 
+const SIGNATURE_IMPORT_BEFORE = `import { createSign, createHash } from 'crypto';`;
+const SIGNATURE_IMPORT_AFTER = `import { createSign, createHash, createPublicKey } from 'crypto';`;
+
+const SIGNATURE_HELPER_BEFORE = `const HttpSignatureService = {`;
+const SIGNATURE_HELPER_AFTER = `// ${MARKER}: http-signature refuses algorithm="hs2019"; with an RSA key it is rsa-sha256.
+function normalizeHs2019RsaSignatureAlgorithm(headers) {
+    const signature = headers.signature;
+    if (typeof signature !== 'string')
+        return headers;
+    const algorithmParameters = signature.match(/(?:^|,)\\s*algorithm\\s*=\\s*(?:"[^"]*"|[^,\\s]+)/giu) || [];
+    if (algorithmParameters.length > 1)
+        throw new Error('Multiple HTTP Signature algorithm parameters are not supported');
+    if (algorithmParameters.length !== 1 || !/algorithm\\s*=\\s*"?hs2019"?$/iu.test(algorithmParameters[0]))
+        return headers;
+    return {
+        ...headers,
+        signature: signature.replace(algorithmParameters[0], algorithmParameters[0].replace(/hs2019/iu, 'rsa-sha256'))
+    };
+}
+const HttpSignatureService = {`;
+
+const SIGNATURE_PARSE_BEFORE = `                const parsedSignature = parseRequest({
+                    url: path || url.replace(new URL(url).origin, ''), // URL without domain name
+                    method,
+                    headers
+                });`;
+const SIGNATURE_PARSE_AFTER = `                const parsedSignature = parseRequest({
+                    url: path || url.replace(new URL(url).origin, ''), // URL without domain name
+                    method,
+                    headers: normalizeHs2019RsaSignatureAlgorithm(headers) // ${MARKER}
+                });`;
+
+const SIGNATURE_VERIFY_BEFORE = `                const [actorUri] = keyId.split('#');
+                // TODO: Check if keys are outdated
+                const publicKeys = await ctx.call('keys.getRemotePublicKeys', { webId: actorUri, keyType: KEY_TYPES.RSA });
+                if (!publicKeys)
+                    return { isValid: false };
+                // Check, if one of the keys is able to verify the signature.
+                const { isValid: keyValid, publicKey: publicKeyPem } = publicKeys
+                    .flatMap((key) => key.publicKeyPem || [])
+                    .map((pubKeyPem) => {
+                    try {
+                        return { isValid: verifySignature(parsedSignature, pubKeyPem), publicKey: pubKeyPem };
+                    }
+                    catch (e) {
+                        return { isValid: false };
+                    }
+                })
+                    .find(({ isValid }) => isValid) || { isValid: false, publicKey: null };
+                return { isValid: keyValid, actorUri, publicKeyPem };`;
+const SIGNATURE_VERIFY_AFTER = `                // ${MARKER}: verify with the exact key the keyId names; its controller is the signer.
+                const keyDocumentUri = keyId.split('#')[0];
+                // TODO: Check if keys are outdated
+                const publicKeys = await ctx.call('keys.getRemotePublicKeys', { webId: keyDocumentUri, keyType: KEY_TYPES.RSA });
+                if (!publicKeys)
+                    return { isValid: false };
+                const verifiedKey = publicKeys
+                    .filter((key) => typeof key.publicKeyPem === 'string')
+                    .map((key) => {
+                    const id = key.id || key['@id'];
+                    const actorUri = key.controller || key.owner;
+                    if (typeof actorUri !== 'string')
+                        return { isValid: false };
+                    // The keyId names this key (Mastodon, GoToSocial), or names its controller (SemApps peers).
+                    if (id !== keyId && actorUri !== keyId)
+                        return { isValid: false };
+                    try {
+                        if (new URL(actorUri).origin !== new URL(keyId).origin)
+                            return { isValid: false };
+                        if (keyId.includes('#') && actorUri !== keyDocumentUri)
+                            return { isValid: false };
+                        if (createPublicKey(key.publicKeyPem).asymmetricKeyType !== 'rsa')
+                            return { isValid: false };
+                        return { isValid: verifySignature(parsedSignature, key.publicKeyPem), actorUri, publicKeyPem: key.publicKeyPem };
+                    }
+                    catch (e) {
+                        return { isValid: false };
+                    }
+                })
+                    .find(({ isValid }) => isValid);
+                return verifiedKey || { isValid: false };`;
+
 const SIGNATURE_KEY_ID_BEFORE = `                    keyId: actorUri,`;
 const SIGNATURE_KEY_ID_AFTER = `                    keyId: (() => {
                         // ${MARKER}: Pods present their key at <actor>#main-key, as Mastodon does.
@@ -105,6 +201,47 @@ const SIGNATURE_KEY_ID_AFTER = `                    keyId: (() => {
                             return actorUri;
                         }
                     })(),`;
+
+const KEYS_ACTOR_FETCH_BEFORE = `                let response = await fetch(webId, { headers: { Accept: 'application/json' } });
+                if (!response.ok)
+                    return false;
+                const actor = await response.json();`;
+const KEYS_ACTOR_FETCH_AFTER = `                // ${MARKER}: fetch the signer as an ActivityPub document; a non-JSON page means no keys.
+                let response = await fetch(webId, { headers: { Accept: ${JSON.stringify(ACCEPT)} } });
+                if (!response.ok)
+                    return false;
+                let actor;
+                try {
+                    actor = await response.json();
+                }
+                catch {
+                    return false;
+                }`;
+
+const KEYS_DIRECT_DOCUMENT_BEFORE = `                let keyObjects = arrayOf(actor?.publicKey).concat(arrayOf(actor?.assertionMethod));`;
+const KEYS_DIRECT_DOCUMENT_AFTER = `                let keyObjects = arrayOf(actor?.publicKey).concat(arrayOf(actor?.assertionMethod));
+                // ${MARKER}: a keyId may dereference to the key document itself.
+                if (keyObjects.length === 0 &&
+                    (actor?.id || actor?.['@id']) === webId &&
+                    typeof actor?.publicKeyPem === 'string' &&
+                    typeof (actor?.controller || actor?.owner) === 'string') {
+                    keyObjects = [actor];
+                }`;
+
+const KEYS_KEY_FETCH_BEFORE = `                        response = await fetch(k, { headers: { Accept: 'application/json' } });
+                        if (!response.ok)
+                            return false;
+                        const dereferencedKey = await response.json();`;
+const KEYS_KEY_FETCH_AFTER = `                        response = await fetch(k, { headers: { Accept: ${JSON.stringify(ACCEPT)} } }); // ${MARKER}
+                        if (!response.ok)
+                            return false;
+                        let dereferencedKey;
+                        try {
+                            dereferencedKey = await response.json();
+                        }
+                        catch {
+                            return false;
+                        }`;
 
 function patchSource(source, replacements, label) {
   if (source.includes(MARKER)) {
@@ -131,13 +268,35 @@ const patchOutbox = source =>
   );
 
 const patchSignature = source =>
-  patchSource(source, [[SIGNATURE_KEY_ID_BEFORE, SIGNATURE_KEY_ID_AFTER]], `${LABEL} http-signatures.js`);
+  patchSource(
+    source,
+    [
+      [SIGNATURE_IMPORT_BEFORE, SIGNATURE_IMPORT_AFTER],
+      [SIGNATURE_HELPER_BEFORE, SIGNATURE_HELPER_AFTER],
+      [SIGNATURE_KEY_ID_BEFORE, SIGNATURE_KEY_ID_AFTER],
+      [SIGNATURE_PARSE_BEFORE, SIGNATURE_PARSE_AFTER],
+      [SIGNATURE_VERIFY_BEFORE, SIGNATURE_VERIFY_AFTER]
+    ],
+    `${LABEL} http-signatures.js`
+  );
+
+const patchKeys = source =>
+  patchSource(
+    source,
+    [
+      [KEYS_ACTOR_FETCH_BEFORE, KEYS_ACTOR_FETCH_AFTER],
+      [KEYS_DIRECT_DOCUMENT_BEFORE, KEYS_DIRECT_DOCUMENT_AFTER],
+      [KEYS_KEY_FETCH_BEFORE, KEYS_KEY_FETCH_AFTER]
+    ],
+    `${LABEL} keys.js`
+  );
 
 function applyPatch() {
   const results = [
     ['@semapps/activitypub', ACTOR_PATH, patchActor],
     ['@semapps/activitypub', OUTBOX_PATH, patchOutbox],
-    ['@semapps/crypto', SIGNATURE_PATH, patchSignature]
+    ['@semapps/crypto', SIGNATURE_PATH, patchSignature],
+    ['@semapps/crypto', KEYS_PATH, patchKeys]
   ].map(([pkg, relativePath, patch]) => {
     const { file } = locatePinnedFile(pkg, relativePath, { label: LABEL, expectedVersion: SEMAPPS_VERSION });
     const original = fs.readFileSync(file, 'utf8');
@@ -148,7 +307,7 @@ function applyPatch() {
   // Write only after every file validated, so a refusal never leaves the patch half applied.
   for (const result of results) writeIfChanged(result.file, result.original, result.source);
   process.stdout.write(
-    `[ActivityPods] ${results.some(r => r.changed) ? 'patched' : 'verified'} SemApps remote federation (signed actor fetch, activity+json, #main-key)\n`
+    `[ActivityPods] ${results.some(r => r.changed) ? 'patched' : 'verified'} SemApps remote federation (signed actor fetch, activity+json, #main-key, signer key fetch)\n`
   );
   return results.map(({ original, ...rest }) => rest);
 }
@@ -169,5 +328,6 @@ module.exports = {
   patchActor,
   patchOutbox,
   patchSignature,
+  patchKeys,
   applyPatch
 };

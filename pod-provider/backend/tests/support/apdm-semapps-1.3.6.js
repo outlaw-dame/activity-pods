@@ -42,7 +42,8 @@ const FILES = {
     pkg: '@semapps/activitypub',
     dist: 'services/activitypub/subservices/actor.js'
   },
-  httpSignatures: { fixture: 'crypto-http-signatures.js.txt', pkg: '@semapps/crypto', dist: 'signature/http-signatures.js' }
+  httpSignatures: { fixture: 'crypto-http-signatures.js.txt', pkg: '@semapps/crypto', dist: 'signature/http-signatures.js' },
+  keys: { fixture: 'crypto-keys.js.txt', pkg: '@semapps/crypto', dist: 'keys/keys.js' }
 };
 
 function pristine(name) {
@@ -77,7 +78,8 @@ const STEPS = [
   ['inbound', 'inbox', s => s.inbound.patchInbox],
   ['remoteFederation:actor', 'actor', s => s.remoteFederation.patchActor],
   ['remoteFederation', 'outbox', s => s.remoteFederation.patchOutbox],
-  ['remoteFederation:httpSignatures', 'httpSignatures', s => s.remoteFederation.patchSignature]
+  ['remoteFederation:httpSignatures', 'httpSignatures', s => s.remoteFederation.patchSignature],
+  ['remoteFederation:keys', 'keys', s => s.remoteFederation.patchKeys]
 ];
 
 function patchedChain({ until } = {}) {

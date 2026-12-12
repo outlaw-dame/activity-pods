@@ -91,3 +91,43 @@ export function presentMainKey<T>(actor: T): T {
   delete presentedKey['@id'];
   return { ...record, publicKey: presentedKey } as unknown as T;
 }
+
+const SECURITY_CONTEXT = 'https://w3id.org/security/v1';
+const AS_PREFIXES = ['https://www.w3.org/ns/activitystreams#', 'as:'];
+const shortActorType = (type: unknown): string | null => {
+  if (typeof type !== 'string' || !ACTOR_TYPES.has(type)) return null;
+  const prefix = AS_PREFIXES.find(candidate => type.startsWith(candidate));
+  return prefix ? type.slice(prefix.length) : type;
+};
+
+/**
+ * Present an actor document as plain ActivityStreams JSON, for an
+ * `application/activity+json` read. SemApps types a Pod's actor
+ * `["Person", "foaf:Person"]`, and many servers (Akkoma among them) only
+ * recognise an actor whose `type` is one ActivityStreams actor type string;
+ * they also look for the `publicKey` terms in the security context. So the
+ * one ActivityStreams actor type stands alone, and the security context is
+ * listed. JSON-LD and Turtle reads (Solid clients) keep the full document.
+ */
+export function presentActivityStreamsActor<T>(actor: T): T {
+  if (!actor || typeof actor !== 'object' || Array.isArray(actor)) return actor;
+  const record = actor as unknown as JsonRecord;
+  const typeKey = record.type !== undefined ? 'type' : '@type';
+  const actorTypes = [...new Set(asArray(record[typeKey]).map(shortActorType).filter((t): t is string => t !== null))];
+  if (actorTypes.length !== 1) return actor;
+
+  let changed = false;
+  const presented: JsonRecord = { ...record };
+  if (presented[typeKey] !== actorTypes[0]) {
+    presented[typeKey] = actorTypes[0];
+    changed = true;
+  }
+  if (record['@context'] !== undefined) {
+    const contexts = asArray(record['@context']);
+    if (!contexts.includes(SECURITY_CONTEXT)) {
+      presented['@context'] = [...contexts, SECURITY_CONTEXT];
+      changed = true;
+    }
+  }
+  return changed ? (presented as unknown as T) : actor;
+}

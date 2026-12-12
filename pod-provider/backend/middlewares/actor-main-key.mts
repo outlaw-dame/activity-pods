@@ -1,4 +1,4 @@
-import { presentMainKey } from '../utils/activitypub-main-key.mts';
+import { presentActivityStreamsActor, presentMainKey } from '../utils/activitypub-main-key.mts';
 
 type ActionHandler = (ctx: unknown) => unknown;
 
@@ -12,7 +12,8 @@ const presentResult = (result: unknown): unknown => {
     } catch {
       return result;
     }
-    const presented = presentMainKey(parsed);
+    // A JSON string is an application/activity+json read: present plain ActivityStreams too.
+    const presented = presentActivityStreamsActor(presentMainKey(parsed));
     return presented === parsed ? result : JSON.stringify(presented);
   }
   if (!result || typeof result !== 'object' || Buffer.isBuffer(result)) return result;
@@ -28,7 +29,10 @@ const presentResult = (result: unknown): unknown => {
  * resource, which they match against `rdfs:seeAlso`. For an
  * `application/activity+json` request, ldp.api.get returns the document as a
  * JSON string (SemApps frames only `application/ld+json` into an object), so
- * both forms are handled.
+ * both forms are handled. The JSON string form, read by other ActivityPub
+ * servers, is also given a single ActivityStreams actor type and the security
+ * context (presentActivityStreamsActor); the JSON-LD object, read by Solid
+ * clients, keeps its full typing.
  */
 export const ActorMainKeyMiddleware = () => ({
   name: 'ActorMainKeyMiddleware',

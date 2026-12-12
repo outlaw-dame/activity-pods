@@ -633,6 +633,85 @@ async function quietly(ctx, fn) {
 }
 
 describe('drainer limits and failures', () => {
+  test('bootstrap announces the account status as of its snapshot, not the listed page', async () => {
+    const before = await setup({ sequencer: false });
+    const did = plcDid('status-race');
+    await before.writer.createRepo({ did, canonicalAccountId: ACCOUNT, handle: 'race.example.org' });
+    const dir = before.dir;
+    before.store.close();
+
+    const store = new SqliteRepoStore({ dir });
+    const keypair = await Secp256k1Keypair.create();
+    const writer = new RepoWriter({
+      store,
+      signer: { commitDidKey: async () => keypair.did(), signCommit: async ({ bytes }) => keypair.sign(bytes) }
+    });
+    const seq = new SqliteEventSequencer({ file: path.join(dir, 'sequencer.sqlite') });
+    let raced = false;
+    const drainer = new OutboxDrainer({
+      store,
+      sequencer: {
+        append: events => seq.append(events),
+        // The status changes after the page was listed and before the outbox snapshot.
+        hasEvents: async d => {
+          if (!raced) {
+            raced = true;
+            await writer.setAccountStatus({ did, active: false, status: 'takendown' });
+          }
+          return seq.hasEvents(d);
+        },
+        getMeta: key => seq.getMeta(key),
+        setMeta: (key, value) => seq.setMeta(key, value)
+      },
+      shardId: '0',
+      sweepMs: 3_600_000
+    });
+    await drainer.start();
+    expect(raced).toBe(true);
+    const accounts = allFrames(seq).filter(f => f.header.t === '#account');
+    expect(accounts).toHaveLength(1);
+    expect(accounts[0].body).toMatchObject({ did, active: false, status: 'takendown' });
+    drainer.stop();
+    seq.close();
+    store.close();
+  });
+
+  test('rows acknowledged after the repository was deleted and created again never delete the new rows', async () => {
+    let reborn = null;
+    let ctx = null;
+    const did = plcDid('reborn');
+    ctx = await setup({
+      wrapSequencer: seq => ({
+        append: async events => {
+          if (!reborn && events.some(e => e.did === did)) {
+            // While the sequencer call is out, the DID is deleted and created again (its outbox ids restart).
+            reborn = (async () => {
+              await ctx.writer.deleteRepo({ did });
+              await ctx.writer.createRepo({ did, canonicalAccountId: ACCOUNT, handle: 'reborn.example.org' });
+            })();
+            await reborn;
+          }
+          return seq.append(events);
+        },
+        hasEvents: d => seq.hasEvents(d),
+        getMeta: key => seq.getMeta(key),
+        setMeta: (key, value) => seq.setMeta(key, value)
+      })
+    });
+    await ctx.writer.createRepo({ did, canonicalAccountId: ACCOUNT, handle: 'reborn.example.org' });
+    await settle(ctx);
+    await settle(ctx);
+    // The second repository's own #identity, #account, #commit and #sync were sequenced, not dropped.
+    const kinds = allFrames(ctx.seq)
+      .filter(f => (f.body.did ?? f.body.repo) === did)
+      .map(f => f.header.t);
+    expect(kinds.filter(k => k === '#identity')).toHaveLength(2);
+    expect(kinds.filter(k => k === '#commit')).toHaveLength(2);
+    expect(kinds.filter(k => k === '#sync')).toHaveLength(2);
+    await ctx.store.use(did, h => expect(h.db.prepare('SELECT count(*) AS n FROM outbox').get().n).toBe(0));
+    ctx.close();
+  });
+
   test('sequencer reads stop at the byte cap: rows are iterated, never all loaded', async () => {
     const dir = freshDir();
     fs.mkdirSync(dir, { recursive: true });

@@ -245,8 +245,9 @@ export class OutboxDrainer {
   async drainDid(did: string): Promise<void> {
     await this.mutex.run(did, async () => {
       for (;;) {
-        const rows = await this.readBatch(did, this.singleRow.has(did) ? 1 : this.batchSize);
-        if (rows === null || rows.length === 0) {
+        const batch = await this.readBatch(did, this.singleRow.has(did) ? 1 : this.batchSize);
+        const rows = batch?.rows ?? null;
+        if (batch === null || rows === null || rows.length === 0) {
           this.singleRow.delete(did);
           this.refusals.delete(did);
           return;
@@ -280,14 +281,16 @@ export class OutboxDrainer {
           const count = last && last.rowId === row.id ? last.count + 1 : 1;
           this.refusals.set(did, { rowId: row.id, count });
           if (count < this.maxRowAttempts) throw error;
-          await this.quarantine(did, row, error, count);
+          await this.quarantine(did, row, error, count, batch.incarnation);
           this.refusals.delete(did);
           this.singleRow.delete(did);
           continue;
         }
         const lastId = (sent[sent.length - 1] as OutboxRow).id;
+        // Outbox ids restart in a recreated repository: acknowledge only in the incarnation the rows were read from.
         const deleted = await this.store
           .use(did, handle => {
+            if (handle.info.createdAt !== batch.incarnation) return false;
             handle.db.prepare('DELETE FROM outbox WHERE id <= ?').run(lastId);
             return true;
           })
@@ -309,7 +312,7 @@ export class OutboxDrainer {
    * The next outbox rows of the DID: at most `limit` and about maxBatchBytes of bodies (at least one). Clears `pending`
    * when the outbox is empty; null when the repository is gone.
    */
-  private async readBatch(did: string, limit: number): Promise<OutboxRow[] | null> {
+  private async readBatch(did: string, limit: number): Promise<{ rows: OutboxRow[]; incarnation: string } | null> {
     try {
       return await this.store.use(did, handle => {
         const iterator = handle.db
@@ -329,7 +332,9 @@ export class OutboxDrainer {
         // Cleared in the same synchronous step that saw the outbox empty: a commit marks the DID again after its
         // transaction, so a row written after this read is never left without its mark.
         if (batch.length === 0) this.store.clearPending(did);
-        return batch;
+        // The Pod file's creation time names this incarnation of the repository (a deleted and recreated DID has a
+        // new one), so rows read here are never acknowledged in a later repository whose ids restarted.
+        return { rows: batch, incarnation: handle.info.createdAt };
       });
     } catch (error) {
       if ((error as { type?: string }).type === 'RepoNotFound') {
@@ -344,7 +349,13 @@ export class OutboxDrainer {
    * Give up on a row the sequencer keeps refusing: keep it in `outbox_quarantine`, log an error, and take it out of
    * the outbox. A `#commit`/`#sync` row is replaced by a `#sync` at the current head (see the module comment).
    */
-  private async quarantine(did: string, row: OutboxRow, error: unknown, attempts: number): Promise<void> {
+  private async quarantine(
+    did: string,
+    row: OutboxRow,
+    error: unknown,
+    attempts: number,
+    incarnation: string
+  ): Promise<void> {
     const message = (error as Error)?.message ?? String(error);
     this.store.quarantineOutboxRow(did, {
       rowId: row.id,
@@ -365,6 +376,7 @@ export class OutboxDrainer {
     );
     if (!replace) {
       await this.store.use(did, handle => {
+        if (handle.info.createdAt !== incarnation) return;
         handle.db.prepare('DELETE FROM outbox WHERE id = ?').run(row.id);
       });
       return;
@@ -387,6 +399,8 @@ export class OutboxDrainer {
       const done = await this.store.use(did, handle =>
         handle.db
           .transaction(() => {
+            // Recreated meanwhile: the row is not in this repository, whose own events stay queued.
+            if (handle.info.createdAt !== incarnation) return true;
             const head = handle.storage.head();
             if ((head?.cid ?? null) !== (state?.head.cid ?? null)) return false;
             handle.db.prepare('DELETE FROM outbox WHERE id = ?').run(row.id);
@@ -490,10 +504,15 @@ export class OutboxDrainer {
     return { bootstrapped, skipped };
   }
 
-  private async bootstrapDid(did: string, canonicalAccountId: string, status: string): Promise<boolean> {
+  private async bootstrapDid(did: string, canonicalAccountId: string, listedStatus: string): Promise<boolean> {
     return this.mutex.run(did, async () => {
       if (await this.sequencer.hasEvents(did)) return false;
-      let state: { head: { cid: string; rev: string }; commitBytes: Uint8Array; handle: string | null } | null;
+      let state: {
+        head: { cid: string; rev: string };
+        commitBytes: Uint8Array;
+        handle: string | null;
+        status: string;
+      } | null;
       try {
         // Synchronous, in one transaction: no commit can land between reading the head and dropping the rows.
         state = await this.store.use(did, handle =>
@@ -517,7 +536,15 @@ export class OutboxDrainer {
               // The rows written before the sequencer existed: superseded by the `#sync` at the head. Dropped before
               // the events are sent, so a crash in between bootstraps this DID again at its (then) head.
               handle.db.prepare('DELETE FROM outbox').run();
-              return { head, commitBytes: new Uint8Array(block.content), handle: outboxHandle };
+              // The status as of this step (the listed page may be stale): a status change writes the index and its
+              // outbox row in one synchronous step, so the row just dropped is never newer than the status read here.
+              const current = this.store.indexEntry(did);
+              return {
+                head,
+                commitBytes: new Uint8Array(block.content),
+                handle: outboxHandle,
+                status: current?.status ?? listedStatus
+              };
             })
             .immediate()
         );
@@ -535,6 +562,7 @@ export class OutboxDrainer {
       const time = new Date(this.now()).toISOString();
       const identity: Record<string, LexValue> = { did, time };
       if (handleName) identity.handle = handleName;
+      const status = state.status;
       const active = status === 'active';
       const account: Record<string, LexValue> = { did, time, active };
       if (!active) account.status = ACCOUNT_STATUSES.includes(status) ? status : 'deactivated';

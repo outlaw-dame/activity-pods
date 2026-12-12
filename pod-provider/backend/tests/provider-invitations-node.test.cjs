@@ -301,6 +301,31 @@ for (const backend of ['in-process', 'redis-server']) {
 }
 
 // ── /auth/signup on the hosted-staging provider ───────────────────────────────────────────────────────────────────
+test('a refused code is logged with its reason and length, never the code', async () => {
+  const redis = new ScriptRedis();
+  const used = invitation({ maxUses: 1 });
+  const table = { [CODE]: invitation({ revoked: true }), [OTHER_CODE]: used, ['a'.repeat(40)]: invitation() };
+  const seen = [];
+  const r = invitations.createInvitationRedeemer({
+    redis: () => redis,
+    lookup: async code => (Object.hasOwn(table, code) ? table[code] : null),
+    onRefused: (reason, details) => seen.push([reason, details])
+  });
+  await assert.rejects(r.reserve('Abcd-efgh-ijkl!'), refusedWith('SIGNUP_INVITATION_INVALID'));
+  await assert.rejects(r.reserve('e'.repeat(40)), refusedWith('SIGNUP_INVITATION_INVALID'));
+  await assert.rejects(r.reserve(CODE), refusedWith('SIGNUP_INVITATION_INVALID'));
+  assert.ok((await r.reserve(OTHER_CODE)).reservationId);
+  await assert.rejects(r.reserve(OTHER_CODE), refusedWith('SIGNUP_INVITATION_INVALID'));
+  await assert.rejects(r.reserve(''), refusedWith('SIGNUP_INVITATION_REQUIRED'));
+  assert.deepEqual(seen.map(([reason]) => reason), ['malformed', 'unknown', 'revoked-or-expired', 'used-up']);
+  assert.deepEqual(seen[0][1], { length: 15 });
+  assert.equal(seen[3][1].invitationId, used.id);
+  assert.ok(!JSON.stringify(seen).includes(CODE) && !JSON.stringify(seen).includes(OTHER_CODE));
+  // A logger that throws never changes the answer.
+  const loud = invitations.createInvitationRedeemer({ redis: () => redis, lookup: async () => null, onRefused: () => { throw new Error('x'); } });
+  await assert.rejects(loud.reserve('b'.repeat(40)), refusedWith('SIGNUP_INVITATION_INVALID'));
+});
+
 test('hosted staging: /auth/signup requires an invitation before any call', async () => {
   hostedProvider();
   assert.equal(invitations.invitationRequired(), true);

@@ -232,7 +232,11 @@ module.exports = {
       if (!signupInvitationRequired()) return admittedSignup.call(this, ctx);
       const redeemer = createInvitationRedeemer({
         redis: this.invitationRedis || providerInvitationRedis,
-        lookup: code => ctx.call('user-settings-api.resolveInvitationForSignup', { code })
+        lookup: code => ctx.call('user-settings-api.resolveInvitationForSignup', { code }),
+        // The reason and the code's length only, never the code: enough to tell a mistyped or autofilled code
+        // from an unknown, expired or used-up invitation.
+        onRefused: (reason, { length, invitationId }) =>
+          this.logger.info(`[signup] invitation refused: ${reason} (code length ${length}${invitationId ? `, invitation ${invitationId}` : ''})`)
       });
       const reservation = await redeemer.reserve(invitationCode);
       const progress = {};

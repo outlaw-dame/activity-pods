@@ -486,17 +486,28 @@ const SignUpForm = ({ onSignup, interactionId, redirectTarget, verifiedTransacti
         {invitationRequired && !verifiedTransaction && (
           <>
             <Typography sx={{ fontSize: 12, fontWeight: 600, color: '#333', mb: 0.75 }}>Invitation code</Typography>
+            {/* A plain text field: as a second password field, browsers (Safari's suggested strong password,
+                password managers) fill it with the new account's password, and the masked value hides that. */}
             <TextField
               fullWidth
               size="small"
-              type="password"
+              type="text"
+              name="invitation-code"
               placeholder="Invitation code"
               value={invitationCode}
               onChange={e => setInvitationCode(e.target.value)}
               error={!!errors.invitationCode}
               helperText={errors.invitationCode || 'This provider is invitation-only. Ask its operator for a code.'}
               sx={{ ...fieldSx, mb: 2 }}
-              inputProps={{ 'aria-label': 'Invitation code', autoComplete: 'off', spellCheck: false }}
+              inputProps={{
+                'aria-label': 'Invitation code',
+                autoComplete: 'off',
+                autoCapitalize: 'none',
+                autoCorrect: 'off',
+                spellCheck: false,
+                'data-1p-ignore': true,
+                'data-lpignore': 'true'
+              }}
             />
           </>
         )}

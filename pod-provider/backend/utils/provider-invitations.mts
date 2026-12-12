@@ -137,27 +137,42 @@ function usable(invitation: SignupInvitation | null, now: number): invitation is
   return true;
 }
 
+/** Why a code was refused, for the operator's log only: the caller still gets one answer for all of them. */
+export type InvitationRefusalReason = 'malformed' | 'unknown' | 'revoked-or-expired' | 'used-up';
+
 export function createInvitationRedeemer({
   redis,
   lookup,
-  now = () => Date.now()
+  now = () => Date.now(),
+  onRefused = () => undefined
 }: {
   redis: () => InvitationRedis | Promise<InvitationRedis>;
   lookup: InvitationLookup;
   now?: () => number;
+  /** Told why a code was refused (never the code itself), so a refusal can be traced in the logs. */
+  onRefused?: (reason: InvitationRefusalReason, details: { length: number; invitationId?: string }) => void;
 }) {
+  const refuse = (reason: InvitationRefusalReason, details: { length: number; invitationId?: string }): never => {
+    try { onRefused(reason, details); } catch { /* logging never changes the answer */ }
+    refusal('SIGNUP_INVITATION_INVALID');
+  };
   return {
     /** Admits one signup with this code, or throws. Nothing is changed for a refused code. */
     async reserve(code: unknown): Promise<InvitationReservation> {
       if (code === undefined || code === null || code === '') refusal('SIGNUP_INVITATION_REQUIRED');
-      if (typeof code !== 'string' || !CODE_RE.test(code)) refusal('SIGNUP_INVITATION_INVALID');
+      if (typeof code !== 'string' || !CODE_RE.test(code)) {
+        refuse('malformed', { length: typeof code === 'string' ? code.length : 0 });
+      }
       let invitation: SignupInvitation | null;
       try {
         invitation = await lookup(code);
       } catch {
         unavailable();
       }
-      if (!usable(invitation, now())) refusal('SIGNUP_INVITATION_INVALID');
+      if (!invitation) refuse('unknown', { length: code.length });
+      if (!usable(invitation, now())) {
+        refuse('revoked-or-expired', { length: code.length, invitationId: typeof invitation?.id === 'string' ? invitation.id : undefined });
+      }
       const reservationId = crypto.randomUUID();
       const { used, pending } = keys(invitation.id);
       let admitted: unknown;
@@ -166,7 +181,7 @@ export function createInvitationRedeemer({
       } catch {
         unavailable();
       }
-      if (Number(admitted) !== 1) refusal('SIGNUP_INVITATION_INVALID');
+      if (Number(admitted) !== 1) refuse('used-up', { length: code.length, invitationId: invitation.id });
       return { invitationId: invitation.id, reservationId };
     },
 

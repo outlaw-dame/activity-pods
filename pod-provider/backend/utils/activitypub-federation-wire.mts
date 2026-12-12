@@ -8,6 +8,8 @@
 // and a `published` date. So, on the way out:
 //   - "as:Public" and "Public" in to, cc and audience become https://www.w3.org/ns/activitystreams#Public;
 //   - an embedded object with no `published` gets one from its `dc:created`.
+// The same shape is served when another server reads a post, a collection page or an actor from a Pod
+// (PeerTube, for one, fetches a reply by its id before storing it as a comment).
 // Nothing else changes, and the stored copy is untouched. Kill switch: APDM_FEDERATION_WIRE_NORMALIZE=false.
 
 type JsonObject = Record<string, unknown>;
@@ -19,6 +21,7 @@ const ADDRESSING_KEYS = ['to', 'cc', 'audience'];
 const CREATED_KEYS = ['dc:created', 'http://purl.org/dc/terms/created'];
 // An activity's object, and an object's object (an Announce of a Create), are the levels servers read.
 const MAX_DEPTH = 3;
+const ITEM_KEYS = ['orderedItems', 'items'];
 
 function isPlainObject(value: unknown): value is JsonObject {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -78,6 +81,22 @@ function normalizeNode(value: JsonObject, depth: number, isEmbedded: boolean): J
     if (object !== value.object) set('object', object);
   }
 
+  // A collection page read by another server (an outbox, a replies page) lists its items inline.
+  if (depth === 0) {
+    for (const key of ITEM_KEYS) {
+      const items = value[key];
+      if (!Array.isArray(items)) continue;
+      let changed = false;
+      const next = items.map(item => {
+        if (!isPlainObject(item)) return item;
+        const normalized = normalizeNode(item, depth + 1, true);
+        if (normalized !== item) changed = true;
+        return normalized;
+      });
+      if (changed) set(key, next);
+    }
+  }
+
   return output || value;
 }
 
@@ -86,4 +105,11 @@ function normalizeNode(value: JsonObject, depth: number, isEmbedded: boolean): J
 export function toFederationWireActivity<T>(activity: T, env: NodeJS.ProcessEnv = process.env): T {
   if (!isPlainObject(activity) || !isFederationWireNormalizeEnabled(env)) return activity;
   return normalizeNode(activity, 0, false) as T;
+}
+
+// The same shaping for a document another server reads from a Pod: the document is itself the object, so it
+// gets `published` from its `dc:created` too.
+export function toFederationWireDocument<T>(document: T, env: NodeJS.ProcessEnv = process.env): T {
+  if (!isPlainObject(document) || !isFederationWireNormalizeEnabled(env)) return document;
+  return normalizeNode(document, 0, true) as T;
 }

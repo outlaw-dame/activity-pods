@@ -193,3 +193,64 @@ describe('sidecar delivery plan wire shape', () => {
     expect(stored.to).toEqual([recipient, 'as:Public']);
   });
 });
+
+describe('documents other servers read from a Pod', () => {
+  const { toFederationWireDocument } = require('../utils/activitypub-federation-wire.mts');
+  const { FederationWireReadMiddleware } = require('../middlewares/federation-wire-read.mts');
+
+  const storedNote = () => ({ ...storedCreate().object, '@context': 'https://www.w3.org/ns/activitystreams' });
+
+  function readThrough(result, accept) {
+    const handler = FederationWireReadMiddleware().localAction(async () => result, { name: 'ldp.api.get' });
+    const ctx = { meta: { originalHeaders: { accept }, headers: { accept: 'application/ld+json' } } };
+    return handler(ctx).then(value => ({ value, ctx }));
+  }
+
+  test('a Note read by another server has the full public address and a published date', () => {
+    const doc = toFederationWireDocument(storedNote(), {});
+    expect(doc.to).toEqual(['https://peertube.example/accounts/bob', AS_PUBLIC]);
+    expect(doc.published).toBe('2026-12-12T11:32:20.633Z');
+  });
+
+  test('collection page items are shaped too', () => {
+    const page = toFederationWireDocument(
+      { id: 'https://pods.example/alice/outbox?page=1', type: 'OrderedCollectionPage', orderedItems: [storedCreate()] },
+      {}
+    );
+    expect(page.orderedItems[0].to).toEqual(['https://peertube.example/accounts/bob', AS_PUBLIC]);
+    expect(page.orderedItems[0].object.published).toBe('2026-12-12T11:32:20.633Z');
+  });
+
+  test('an activity+json read, returned as a JSON string, is reshaped and varies on Accept', async () => {
+    const { value, ctx } = await readThrough(
+      JSON.stringify(storedNote()),
+      'application/activity+json, application/ld+json'
+    );
+    const doc = JSON.parse(value);
+    expect(doc.to).toEqual(['https://peertube.example/accounts/bob', AS_PUBLIC]);
+    expect(doc.published).toBe('2026-12-12T11:32:20.633Z');
+    expect(ctx.meta.$responseHeaders.Vary).toBe('Accept');
+  });
+
+  test('an ActivityStreams-profile JSON-LD read, returned as an object, is reshaped', async () => {
+    const { value } = await readThrough(
+      storedNote(),
+      'application/ld+json; profile="https://www.w3.org/ns/activitystreams"'
+    );
+    expect(value.published).toBe('2026-12-12T11:32:20.633Z');
+  });
+
+  test('a Solid client or Turtle read keeps the stored form', async () => {
+    const note = storedNote();
+    const { value, ctx } = await readThrough(note, 'application/ld+json');
+    expect(value).toBe(note);
+    expect(ctx.meta.$responseHeaders).toBeUndefined();
+    const turtle = '<https://pods.example/n> a <https://www.w3.org/ns/activitystreams#Note> .';
+    expect((await readThrough(turtle, 'application/activity+json')).value).toBe(turtle);
+  });
+
+  test('other actions are not wrapped', () => {
+    const next = jest.fn();
+    expect(FederationWireReadMiddleware().localAction(next, { name: 'ldp.resource.get' })).toBe(next);
+  });
+});

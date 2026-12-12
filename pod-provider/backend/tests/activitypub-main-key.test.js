@@ -91,14 +91,19 @@ describe('Mastodon-style actor key presentation', () => {
     expect(presented.publicKey.id).toBe(`${ACTOR}#main-key`);
 
     const asObject = middleware.localAction(async () => semappsActor(), { name: 'ldp.api.get' });
-    expect((await asObject({ meta: { headers: { accept: 'application/ld+json' } } })).type).toEqual(['Person', 'foaf:Person']);
+    expect(
+      (await asObject({ meta: { headers: { accept: 'application/ld+json' }, originalHeaders: { accept: 'application/ld+json' } } })).type
+    ).toEqual(['Person', 'foaf:Person']);
     expect((await asObject({})).type).toEqual(['Person', 'foaf:Person']);
     for (const accept of [
       'application/activity+json',
       'application/ld+json; profile="https://www.w3.org/ns/activitystreams"',
       'application/activity+json, application/ld+json'
     ]) {
-      const presentedObject = await asObject({ meta: { headers: { accept } } });
+      // SemApps has already narrowed meta.headers.accept to application/ld+json; the original is kept.
+      const presentedObject = await asObject({
+        meta: { headers: { accept: 'application/ld+json' }, originalHeaders: { accept } }
+      });
       expect(presentedObject.type).toBe('Person');
       expect(presentedObject['@context']).toContain('https://w3id.org/security/v1');
       expect(presentedObject.publicKey.id).toBe(`${ACTOR}#main-key`);

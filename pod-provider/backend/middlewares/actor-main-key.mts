@@ -5,8 +5,11 @@ type ActionHandler = (ctx: unknown) => unknown;
 // An ActivityPub server asks for application/activity+json, or for JSON-LD with the ActivityStreams profile.
 const ACTIVITY_STREAMS_ACCEPT = /application\/activity\+json|profile\s*=\s*"?https:\/\/www\.w3\.org\/ns\/activitystreams/iu;
 
+// SemApps' negotiateAccept rewrites meta.headers.accept to application/ld+json for any JSON flavour, so the
+// request's own Accept is read from meta.originalHeaders (kept by parseHeader).
 const wantsActivityStreams = (ctx: unknown): boolean => {
-  const accept = (ctx as { meta?: { headers?: { accept?: unknown } } } | null)?.meta?.headers?.accept;
+  const meta = (ctx as { meta?: { originalHeaders?: { accept?: unknown }; headers?: { accept?: unknown } } } | null)?.meta;
+  const accept = meta?.originalHeaders?.accept ?? meta?.headers?.accept;
   return typeof accept === 'string' && ACTIVITY_STREAMS_ACCEPT.test(accept);
 };
 

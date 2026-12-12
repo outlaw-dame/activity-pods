@@ -168,7 +168,7 @@ const LocalFollowIndexService = {
       });
       if ((marker || []).some(row => row.v?.value === BUILT_VERSION)) return { actors: 0, follows: 0, failed: 0 };
 
-      const accounts = (await call<Array<{ webId?: unknown }>>('auth.account.find')) || [];
+      const accounts = (await call<{ webId?: unknown }[]>('auth.account.find')) || [];
       const actors = accounts.map(account => account?.webId).filter(webId => this.isLocal(webId)) as string[];
       let follows = 0;
       let failed = 0;

@@ -1,0 +1,427 @@
+{
+  "version": "2026-12-12.1",
+  "description": "Server-only username terms for the obscenity matcher, on top of its English dataset. Curated in-house for this project. Never ship this file to a browser. Patterns use obscenity's syntax: | marks a word boundary; write doubled letters once (nn, pp, tt, kk), because the matcher collapses them before matching. Every term here blocks; none is sent for review.",
+  "terms": [
+    {
+      "id": "spic",
+      "pattern": "spic",
+      "allow": [
+        "aspic",
+        "auspic",
+        "conspic",
+        "despic",
+        "hospic",
+        "perspic",
+        "spica",
+        "spicat",
+        "spiccato",
+        "spice",
+        "spici",
+        "spick",
+        "spicul",
+        "spicy",
+        "suspic",
+        "transpicuous"
+      ]
+    },
+    {
+      "id": "wetback",
+      "pattern": "wetback"
+    },
+    {
+      "id": "beaner",
+      "pattern": "beaner",
+      "allow": [
+        "beaneries",
+        "beanery"
+      ]
+    },
+    {
+      "id": "gook",
+      "pattern": "gook",
+      "allow": [
+        "gobbledegook",
+        "gobbledygook"
+      ]
+    },
+    {
+      "id": "coon",
+      "pattern": "coon",
+      "allow": [
+        "barracoon",
+        "cacoon",
+        "cocoon",
+        "cooncan",
+        "coondog",
+        "coonhound",
+        "coonskin",
+        "coontie",
+        "coonty",
+        "moccoon",
+        "pocoon",
+        "puccoon",
+        "raccoon",
+        "racoon",
+        "tycoon"
+      ]
+    },
+    {
+      "id": "raghead",
+      "pattern": "raghead"
+    },
+    {
+      "id": "towelhead",
+      "pattern": "towelhead"
+    },
+    {
+      "id": "paki",
+      "pattern": "|paki",
+      "allow": [
+        "pakihi",
+        "pakirikiri",
+        "pakistan"
+      ]
+    },
+    {
+      "id": "wop",
+      "pattern": "|wop|"
+    },
+    {
+      "id": "jap",
+      "pattern": "|jap|",
+      "allow": [
+        "jaap"
+      ]
+    },
+    {
+      "id": "japs",
+      "pattern": "|japs|",
+      "allow": [
+        "jaaps"
+      ]
+    },
+    {
+      "id": "kyke",
+      "pattern": "kyke"
+    },
+    {
+      "id": "chinaman",
+      "pattern": "chinaman"
+    },
+    {
+      "id": "zipperhead",
+      "pattern": "ziperhead"
+    },
+    {
+      "id": "golliwog",
+      "pattern": "golliwog"
+    },
+    {
+      "id": "gyppo",
+      "pattern": "gypo"
+    },
+    {
+      "id": "pikey",
+      "pattern": "pikey",
+      "allow": [
+        "spikey"
+      ]
+    },
+    {
+      "id": "coolie",
+      "pattern": "coolie"
+    },
+    {
+      "id": "darkie",
+      "pattern": "darkie"
+    },
+    {
+      "id": "darky",
+      "pattern": "|darky"
+    },
+    {
+      "id": "jigaboo",
+      "pattern": "jigaboo"
+    },
+    {
+      "id": "porchmonkey",
+      "pattern": "porchmonkey"
+    },
+    {
+      "id": "junglebunny",
+      "pattern": "junglebuny"
+    },
+    {
+      "id": "kaffir",
+      "pattern": "kaffir"
+    },
+    {
+      "id": "kafir",
+      "pattern": "|kafir"
+    },
+    {
+      "id": "wigger",
+      "pattern": "wigger",
+      "allow": [
+        "swigger",
+        "twigger",
+        "wiggeries",
+        "wiggery"
+      ]
+    },
+    {
+      "id": "redskin",
+      "pattern": "redskin"
+    },
+    {
+      "id": "squaw",
+      "pattern": "squaw",
+      "allow": [
+        "squawbush",
+        "squawfish",
+        "squawk",
+        "squawroot"
+      ]
+    },
+    {
+      "id": "injun",
+      "pattern": "|injun",
+      "allow": [
+        "injunct"
+      ]
+    },
+    {
+      "id": "cameljockey",
+      "pattern": "cameljockey"
+    },
+    {
+      "id": "hymie",
+      "pattern": "|hymie"
+    },
+    {
+      "id": "heeb",
+      "pattern": "|heeb|"
+    },
+    {
+      "id": "yid",
+      "pattern": "|yid|"
+    },
+    {
+      "id": "christkiller",
+      "pattern": "christkiller"
+    },
+    {
+      "id": "dago",
+      "pattern": "|dago|"
+    },
+    {
+      "id": "greaseball",
+      "pattern": "greaseball"
+    },
+    {
+      "id": "polack",
+      "pattern": "polack"
+    },
+    {
+      "id": "shemale",
+      "pattern": "shemale"
+    },
+    {
+      "id": "trannie",
+      "pattern": "tranie"
+    },
+    {
+      "id": "poofter",
+      "pattern": "poofter"
+    },
+    {
+      "id": "battyboy",
+      "pattern": "batyboy"
+    },
+    {
+      "id": "homo",
+      "pattern": "|homo|",
+      "allow": [
+        "homo sapien"
+      ]
+    },
+    {
+      "id": "lesbo",
+      "pattern": "lesbo",
+      "allow": [
+        "blesbok"
+      ]
+    },
+    {
+      "id": "spaz",
+      "pattern": "spaz",
+      "allow": [
+        "spaza"
+      ]
+    },
+    {
+      "id": "mongoloid",
+      "pattern": "mongoloid"
+    },
+    {
+      "id": "tard",
+      "pattern": "|tard|"
+    },
+    {
+      "id": "hitler",
+      "pattern": "hitler",
+      "allow": [
+        "whitler",
+        "whittler"
+      ]
+    },
+    {
+      "id": "siegheil",
+      "pattern": "siegheil"
+    },
+    {
+      "id": "heilhitler",
+      "pattern": "heilhitler"
+    },
+    {
+      "id": "nazi",
+      "pattern": "|nazi",
+      "allow": [
+        "nazir"
+      ]
+    },
+    {
+      "id": "whitepower",
+      "pattern": "whitepower"
+    },
+    {
+      "id": "whitepride",
+      "pattern": "whitepride"
+    },
+    {
+      "id": "maricon",
+      "pattern": "maricon"
+    },
+    {
+      "id": "sudaca",
+      "pattern": "sudaca"
+    },
+    {
+      "id": "bougnoule",
+      "pattern": "bougnoule"
+    },
+    {
+      "id": "youpin",
+      "pattern": "youpin"
+    },
+    {
+      "id": "kanake",
+      "pattern": "kanake"
+    },
+    {
+      "id": "schwuchtel",
+      "pattern": "schwuchtel"
+    },
+    {
+      "id": "neger",
+      "pattern": "|neger"
+    },
+    {
+      "id": "pidor",
+      "pattern": "pidor",
+      "allow": [
+        "cuspidor"
+      ]
+    },
+    {
+      "id": "pidar",
+      "pattern": "pidar",
+      "allow": [
+        "lapidar",
+        "tepidar"
+      ]
+    },
+    {
+      "id": "zhid",
+      "pattern": "|zhid"
+    },
+    {
+      "id": "frocio",
+      "pattern": "frocio"
+    }
+  ],
+  "allow": [
+    "analcime",
+    "analcite",
+    "analect",
+    "analemma",
+    "analeptic",
+    "analges",
+    "analget",
+    "analgia",
+    "annal",
+    "assegaai",
+    "assegai",
+    "assez",
+    "asson",
+    "assort",
+    "assot",
+    "asswage",
+    "assythment",
+    "cockatiel",
+    "cockatoo",
+    "cockerel",
+    "cockpit",
+    "cockscomb",
+    "cocksfoot",
+    "cockshot",
+    "cockshut",
+    "cockshy",
+    "cockspur",
+    "cocksure",
+    "cockswain",
+    "cumacea",
+    "cumar",
+    "cumec",
+    "cumin",
+    "cummer",
+    "cummin",
+    "cumquat",
+    "cumshaw",
+    "dickcissel",
+    "dickens",
+    "dicker",
+    "dickey",
+    "dickie",
+    "dickinson",
+    "feckless",
+    "gasmen",
+    "maffick",
+    "mishit",
+    "nebbich",
+    "pannus",
+    "penistone",
+    "pissasphalt",
+    "pissoir",
+    "porgies",
+    "pussycat",
+    "pussywillow",
+    "rapeseed",
+    "rappe",
+    "rapped",
+    "rappel",
+    "rappen",
+    "retardant",
+    "scatt",
+    "shihtzu",
+    "shiitake",
+    "shitzu",
+    "trafficked",
+    "trafficker",
+    "trafficking",
+    "trafficky",
+    "turdine",
+    "turdion",
+    "turdoid"
+  ]
+}

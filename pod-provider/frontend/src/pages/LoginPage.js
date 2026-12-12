@@ -333,7 +333,8 @@ const SignUpForm = ({ onSignup, interactionId, redirectTarget, verifiedTransacti
         body: JSON.stringify(verifiedTransaction
           ? { browserSignupTransaction: true, ...account }
           : {
-              username,
+              // Accounts take lowercase usernames only, and the availability check already compares in lowercase.
+              username: username.trim().toLowerCase(),
               email,
               password,
               'schema:knowsLanguage': locale,

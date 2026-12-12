@@ -19,6 +19,7 @@ on:
       - 'pod-provider/backend/scripts/proof-app-sparql-store-queries.js'
       - 'pod-provider/backend/scripts/proof-collective-fuseki.js'
       - 'pod-provider/backend/scripts/proof-collective-consent-fence.js'
+      - 'pod-provider/backend/scripts/proof-sai-resource-atomicity.js'
       # postinstall runs these, and they change the SemApps code the proofs exercise
       - 'pod-provider/backend/scripts/patch-semapps-*.js'
       - 'pod-provider/backend/package.json'
@@ -135,6 +136,9 @@ jobs:
           node scripts/proof-collective-fuseki.js prepare
           node scripts/proof-collective-consent-fence.js prepare
 
+      - name: Atomic SAI resource mutation primitive
+        run: node scripts/proof-sai-resource-atomicity.js prepare
+
       - name: Replace the store container, keeping only the data folder
         # A new container, not a restart: a restart would keep the old container's own layer and the image's
         # anonymous volume, so the writes could survive without ever reaching the data folder.
@@ -159,6 +163,9 @@ jobs:
           set -euo pipefail
           node scripts/proof-collective-fuseki.js verify
           node scripts/proof-collective-consent-fence.js verify
+
+      - name: Verify atomic SAI mutation after store replacement
+        run: node scripts/proof-sai-resource-atomicity.js verify
 
       - name: Store logs on failure
         if: failure()

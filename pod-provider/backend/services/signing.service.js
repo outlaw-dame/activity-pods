@@ -1037,9 +1037,15 @@ module.exports = {
         return { ok: false, error: 'ACTOR_NOT_LOCAL', message: 'actorUri is not bound to a local ActivityPods account', retryable: false };
       }
 
+      // Read the actor from its own dataset. Without a dataset SemApps fetches it over HTTP, and the
+      // public document presents the key at <actor>#main-key, which no stored key pair names.
       let actor;
       try {
-        actor = await ctx.call('activitypub.actor.get', { actorUri, webId: 'system' });
+        actor = await ctx.call(
+          'activitypub.actor.get',
+          { actorUri, webId: 'system' },
+          { meta: { ...ctx.meta, dataset: account.username, webId: actorUri } }
+        );
       } catch {
         return { ok: false, error: 'ACTOR_NOT_LOCAL', message: 'local actor verification unavailable', retryable: true };
       }

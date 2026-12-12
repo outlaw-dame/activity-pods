@@ -1,6 +1,6 @@
 'use strict';
 
-const { mainKeyIdFor, presentMainKey } = require('../utils/activitypub-main-key.mts');
+const { mainKeyIdFor, presentActivityStreamsActor, presentMainKey } = require('../utils/activitypub-main-key.mts');
 const { ActorMainKeyMiddleware } = require('../middlewares/actor-main-key.mts');
 
 const ACTOR = 'https://pods.example/alice';
@@ -18,6 +18,19 @@ function actor(overrides = {}) {
 }
 
 describe('Mastodon-style actor key presentation', () => {
+  test('marks a presented actor read as varying by Accept, keeping other Vary values', async () => {
+    const middleware = ActorMainKeyMiddleware();
+    const get = middleware.localAction(async () => JSON.stringify(actor()), { name: 'ldp.api.get' });
+    const ctx = { meta: { $responseHeaders: { Vary: 'Origin' } } };
+    await get(ctx);
+    expect(ctx.meta.$responseHeaders.Vary).toBe('Origin, Accept');
+    await get(ctx);
+    expect(ctx.meta.$responseHeaders.Vary).toBe('Origin, Accept');
+    const turtleCtx = { meta: {} };
+    await middleware.localAction(async () => '<a> <b> <c> .', { name: 'ldp.api.get' })(turtleCtx);
+    expect(turtleCtx.meta.$responseHeaders).toBeUndefined();
+  });
+
   test('signs with <actor>#main-key, and only for a plain http(s) actor URI', () => {
     expect(mainKeyIdFor(ACTOR)).toBe(`${ACTOR}#main-key`);
     expect(mainKeyIdFor(`${ACTOR}#me`)).toBeNull();
@@ -43,12 +56,26 @@ describe('Mastodon-style actor key presentation', () => {
 
   test.each([
     ['a non-actor', { type: 'Note' }],
-    ['a key owned by someone else', { publicKey: { id: 'https://pods.example/bob/keys/main', owner: 'https://pods.example/bob', publicKeyPem: PEM } }],
+    [
+      'a key owned by someone else',
+      { publicKey: { id: 'https://pods.example/bob/keys/main', owner: 'https://pods.example/bob', publicKeyPem: PEM } }
+    ],
     ['a key without a PEM', { publicKey: { id: `${ACTOR}/keys/main`, owner: ACTOR } }],
     ['a key given only by reference', { publicKey: `${ACTOR}/keys/main` }],
-    ['two keys', { publicKey: [{ id: `${ACTOR}/keys/a`, owner: ACTOR, publicKeyPem: PEM }, { id: `${ACTOR}/keys/b`, owner: ACTOR, publicKeyPem: PEM }] }],
+    [
+      'two keys',
+      {
+        publicKey: [
+          { id: `${ACTOR}/keys/a`, owner: ACTOR, publicKeyPem: PEM },
+          { id: `${ACTOR}/keys/b`, owner: ACTOR, publicKeyPem: PEM }
+        ]
+      }
+    ],
     ['no key', { publicKey: undefined }],
-    ['an actor id with a fragment', { id: `${ACTOR}#me`, publicKey: { id: 'k', owner: `${ACTOR}#me`, publicKeyPem: PEM } }]
+    [
+      'an actor id with a fragment',
+      { id: `${ACTOR}#me`, publicKey: { id: 'k', owner: `${ACTOR}#me`, publicKeyPem: PEM } }
+    ]
   ])('leaves %s unchanged', (_label, overrides) => {
     const input = actor(overrides);
     expect(presentMainKey(input)).toBe(input);
@@ -77,5 +104,51 @@ describe('Mastodon-style actor key presentation', () => {
 
     const file = Buffer.from('x');
     expect(await middleware.localAction(async () => file, { name: 'ldp.api.get' })({})).toBe(file);
+  });
+
+  test('an ActivityStreams read gives the actor one ActivityStreams type and the security context; a plain JSON-LD read keeps its typing', async () => {
+    const middleware = ActorMainKeyMiddleware();
+    const semappsActor = () =>
+      actor({ '@context': ['https://www.w3.org/ns/activitystreams'], type: ['Person', 'foaf:Person'] });
+
+    const asString = middleware.localAction(async () => JSON.stringify(semappsActor()), { name: 'ldp.api.get' });
+    const presented = JSON.parse(await asString({}));
+    expect(presented.type).toBe('Person');
+    expect(presented['@context']).toEqual(['https://www.w3.org/ns/activitystreams', 'https://w3id.org/security/v1']);
+    expect(presented.publicKey.id).toBe(`${ACTOR}#main-key`);
+
+    const asObject = middleware.localAction(async () => semappsActor(), { name: 'ldp.api.get' });
+    expect(
+      (
+        await asObject({
+          meta: { headers: { accept: 'application/ld+json' }, originalHeaders: { accept: 'application/ld+json' } }
+        })
+      ).type
+    ).toEqual(['Person', 'foaf:Person']);
+    expect((await asObject({})).type).toEqual(['Person', 'foaf:Person']);
+    for (const accept of [
+      'application/activity+json',
+      'application/ld+json; profile="https://www.w3.org/ns/activitystreams"',
+      'application/activity+json, application/ld+json'
+    ]) {
+      // SemApps has already narrowed meta.headers.accept to application/ld+json; the original is kept.
+      const presentedObject = await asObject({
+        meta: { headers: { accept: 'application/ld+json' }, originalHeaders: { accept } }
+      });
+      expect(presentedObject.type).toBe('Person');
+      expect(presentedObject['@context']).toContain('https://w3id.org/security/v1');
+      expect(presentedObject.publicKey.id).toBe(`${ACTOR}#main-key`);
+    }
+  });
+
+  test('ActivityStreams presentation needs exactly one actor type', () => {
+    expect(presentActivityStreamsActor(actor({ type: ['as:Person', 'foaf:Person'] })).type).toBe('Person');
+    const twoTypes = actor({ type: ['Person', 'Service'] });
+    expect(presentActivityStreamsActor(twoTypes)).toBe(twoTypes);
+    const note = { id: `${ACTOR}/data/1`, type: ['Note'], '@context': 'https://www.w3.org/ns/activitystreams' };
+    expect(presentActivityStreamsActor(note)).toBe(note);
+    // Already plain: returned unchanged.
+    const plain = actor();
+    expect(presentActivityStreamsActor(plain)).toBe(plain);
   });
 });

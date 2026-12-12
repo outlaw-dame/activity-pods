@@ -36,9 +36,13 @@ interface ApiContext {
 /** The parts of the HTTP request the methods read. */
 interface ApiRequest {
   headers: { signature?: string; authorization?: string };
+  method?: string;
+  originalUrl?: string;
 }
+const isSafeMethod = (method: unknown): boolean => method === 'GET' || method === 'HEAD';
 /** The parts of the service the methods use. */
 interface ApiServiceThis extends ApiGateway {
+  logger?: { info: (message: string) => void };
   markSignedRequest: (ctx: ApiContext) => void;
 }
 
@@ -86,7 +90,17 @@ export const ApiService = {
   methods: {
     async authenticate(this: ApiServiceThis, ctx: ApiContext, route: unknown, req: ApiRequest, res: unknown) {
       if (req.headers.signature) {
-        const result = await ctx.call('signature.authenticate', { route, req, res });
+        let result;
+        try {
+          result = await ctx.call('signature.authenticate', { route, req, res });
+        } catch (error) {
+          // A read whose signature can't be verified is answered as anonymous, as Mastodon does: it can only
+          // see what is public, as with no signature at all. A write still needs a valid signature.
+          if (!isSafeMethod(req.method) || (error as { code?: unknown } | null)?.code !== 401) throw error;
+          this.logger?.info(`Answering an unverified signed ${req.method} ${req.originalUrl ?? ''} as anonymous`);
+          ctx.meta.webId = 'anon';
+          return null;
+        }
         this.markSignedRequest(ctx);
         return result;
       }

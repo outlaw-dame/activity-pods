@@ -54,13 +54,15 @@ describe('ActivityPub signing authority boundary', () => {
     ['group account', localAccount({ group: true })]
   ])('accepts an exact local %s only after account and actor proof', async (_label, account) => {
     const ctx = {
-      call: jest.fn(async (action, params) => {
+      call: jest.fn(async (action, params, opts) => {
         if (action === 'auth.account.findByWebId') {
           expect(params).toEqual({ webId: ACTOR });
           return account;
         }
         if (action === 'activitypub.actor.get') {
           expect(params).toEqual({ actorUri: ACTOR, webId: 'system' });
+          // Read from the Pod's own dataset, not over HTTP, so the stored key id is compared.
+          expect(opts.meta).toMatchObject({ dataset: account.username, webId: ACTOR });
           return localActor();
         }
         throw new Error(`Unexpected action: ${action}`);

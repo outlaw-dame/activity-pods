@@ -259,11 +259,24 @@ async function proveDataRegistration(phase) {
     } };
   const self = { actions: { getByShapeTree(params, opts) {
     return dataRegistration.actions.getByShapeTree.call(self, { ...opts.parentCtx, params });
+  }, resolveResourceMembership(params, opts) {
+    return dataRegistration.actions.resolveResourceMembership.handler.call(self, { ...opts.parentCtx, params });
   } } };
   const read = () => dataRegistration.actions.getByShapeTree.call(self, context);
   const membership = () => dataRegistration.actions.resolveResourceMembership.handler.call(self, context);
   assert.equal(await read(), container);
-  assert.deepEqual(await membership(), { owner, registryUri: registry, dataRegistrationUri: container, shapeTreeUri: tree, resourceUri: resource });
+  const expected = { owner, registryUri: registry, dataRegistrationUri: container, shapeTreeUri: tree, resourceUri: resource };
+  assert.deepEqual(await membership(), expected);
+  const batch = [{ grantee: app, accessModes: ['acl:Read'] }, { grantee: 'https://other-proof.example/bob', accessModes: [] }];
+  const preflight = (authorizations = batch) => dataRegistration.actions.prepareResourceAuthorizationBatch.handler.call(self,
+    { ...context, params: { shapeTreeUri: tree, resourceUri: resource, authorizations } });
+  const countTriples = async () => (await sparql(dataset, 'query', 'SELECT (COUNT(*) AS ?count) WHERE { ?s ?p ?o }'))[0].count.value;
+  const before = await countTriples();
+  assert.deepEqual(await preflight(), { ...expected, authorizations: batch, evidenceOnly: true, permissionsChanged: false });
+  const priorCalls = calls.length;
+  await assert.rejects(() => preflight([...batch, { grantee: 'https://invalid-proof.example/app', accessModes: ['acl:Admin'] }]), { code: 'SAI_SCOPE_REFUSED' });
+  assert.deepEqual(calls.slice(priorCalls), ['auth.account.findByWebId']);
+  assert.equal(await countTriples(), before, 'Preflight must not mutate persisted data');
   if (phase === 'prepare') {
     const duplicate = root + '/duplicate-registration';
     await sparql(dataset, 'update', 'INSERT DATA { ' + statement(duplicate) + ' }');
@@ -271,8 +284,10 @@ async function proveDataRegistration(phase) {
     finally { await sparql(dataset, 'update', 'DELETE WHERE { ' + term(duplicate) + ' ?p ?o }'); }
     const triple = term(container) + ' ' + ldpContains + ' ' + term(resource) + ' .';
     await sparql(dataset, 'update', 'DELETE DATA { ' + triple + ' }');
-    try { await assert.rejects(membership, { code: 'SAI_DATA_REGISTRATION_SCOPE_REFUSED' }); }
-    finally { await sparql(dataset, 'update', 'INSERT DATA { ' + triple + ' }'); }
+    try {
+      await assert.rejects(membership, { code: 'SAI_DATA_REGISTRATION_SCOPE_REFUSED' });
+      await assert.rejects(preflight, { code: 'SAI_DATA_REGISTRATION_SCOPE_REFUSED' });
+    } finally { await sparql(dataset, 'update', 'INSERT DATA { ' + triple + ' }'); }
     const registryTriple = term(registry) + ' ' + pred('hasDataRegistration') + ' ' + term(container) + ' .';
     await sparql(dataset, 'update', 'DELETE DATA { ' + registryTriple + ' }');
     try { await assert.rejects(membership, { code: 'SAI_DATA_REGISTRATION_SCOPE_REFUSED' }); }
@@ -280,7 +295,8 @@ async function proveDataRegistration(phase) {
   }
   console.log(JSON.stringify({ ok: true, proof: 'native-data-registration-membership', phase,
     realTdb2: true, exactNativeLookup: true, flatResource: true, registryAndContainmentRequired: true,
-    duplicateDenied: phase === 'prepare', caveat: 'Registry and containment actions use SPARQL-backed fixture adapters' }));
+    duplicateDenied: phase === 'prepare', boundedBatchPreflight: true, invalidBatchDeniedBeforeMembership: true,
+    preflightDidNotMutate: true, caveat: 'Registry and containment actions use SPARQL-backed fixture adapters' }));
 }
 async function prepare() {
   await sparql('settings', 'update', 'INSERT DATA { ' + account +

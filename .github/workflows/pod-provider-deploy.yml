@@ -33,8 +33,47 @@ permissions:
   contents: read
 
 jobs:
+  gate:
+    name: Check ${{ inputs.environment }} is not about to get newer images
+    # Runs for different merges reach the deploy job in the order their builds finish, not the order of the merges,
+    # so an older merge could deploy last and put older images back (staging, Dec 12). For a merge to master, the
+    # deploy is skipped when master already has a later commit that changes the pod provider: that commit's own run
+    # deploys. The check runs here, before the deploy job joins the environment's concurrency group, so a skipped
+    # older run never takes the place of a newer run that is waiting there.
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      skip: ${{ steps.check.outputs.skip }}
+    steps:
+      - id: check
+        run: |
+          set -euo pipefail
+          if [ "${EVENT}" != push ] || [ "${GIT_REF}" != refs/heads/master ]; then
+            echo "skip=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          compare="$(gh api "repos/${REPO}/compare/${REF}...master")"
+          ahead="$(jq -r '.ahead_by' <<<"${compare}")"
+          newer="$(jq -r '[.files[]?.filename
+                           | select(test("^(pod-provider/(backend|frontend|docker)/|scripts/deploy/|\\.github/workflows/pod-provider-(delivery|deploy)\\.yml$)"))]
+                          | length' <<<"${compare}")"
+          files="$(jq -r '.files | length' <<<"${compare}")"
+          if [ "${ahead}" -gt 0 ] && { [ "${newer}" -gt 0 ] || [ "${files}" -ge 300 ]; }; then
+            echo "::notice::master is ${ahead} commit(s) ahead of ${REF} with pod provider changes; that run deploys instead."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          GIT_REF: ${{ github.ref }}
+          REPO: ${{ github.repository }}
+          REF: ${{ inputs.ref }}
+
   deploy:
     name: Deploy to ${{ inputs.environment }}
+    needs: gate
+    if: needs.gate.outputs.skip != 'true'
     runs-on: ubuntu-latest
     # Worst case: two services at 15 min each, 1.5 min settle check, 10 min smoke
     # test, then a rollback of both.
@@ -90,33 +129,7 @@ jobs:
           VAR_POD_BASE_URL: ${{ vars.POD_BASE_URL }}
           VAR_FRONTEND_URL: ${{ vars.FRONTEND_URL }}
 
-      - id: superseded
-        name: Skip when a newer master commit will deploy
-        # Runs for different merges reach this job in the order their builds finish, not the order of the merges, so
-        # an older merge could deploy last and put older images back (staging, Dec 12). For a merge to master, skip
-        # when master already has a later commit that changes the pod provider: that commit's own run deploys.
-        if: github.event_name == 'push' && github.ref == 'refs/heads/master'
-        run: |
-          set -euo pipefail
-          compare="$(gh api "repos/${REPO}/compare/${REF}...master")"
-          ahead="$(jq -r '.ahead_by' <<<"${compare}")"
-          newer="$(jq -r '[.files[]?.filename
-                           | select(test("^(pod-provider/(backend|frontend|docker)/|scripts/deploy/|\\.github/workflows/pod-provider-(delivery|deploy)\\.yml$)"))]
-                          | length' <<<"${compare}")"
-          files="$(jq -r '.files | length' <<<"${compare}")"
-          if [ "${ahead}" -gt 0 ] && { [ "${newer}" -gt 0 ] || [ "${files}" -ge 300 ]; }; then
-            echo "::notice::master is ${ahead} commit(s) ahead of ${REF} with pod provider changes; that run deploys instead."
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "skip=false" >> "$GITHUB_OUTPUT"
-          fi
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          REF: ${{ inputs.ref }}
-
       - id: cfg
-        if: steps.superseded.outputs.skip != 'true'
         name: Check the environment is configured
         run: |
           set -euo pipefail

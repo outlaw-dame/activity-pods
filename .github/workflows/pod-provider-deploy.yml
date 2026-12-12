@@ -56,8 +56,9 @@ jobs:
           newer="$(jq -r '[.files[]?.filename
                            | select(test("^(pod-provider/(backend|frontend|docker)/|scripts/deploy/|\\.github/workflows/pod-provider-(delivery|deploy)\\.yml$)"))]
                           | length' <<<"${compare}")"
-          files="$(jq -r '.files | length' <<<"${compare}")"
-          if [ "${ahead}" -gt 0 ] && { [ "${newer}" -gt 0 ] || [ "${files}" -ge 300 ]; }; then
+          # Only a listed provider change counts: the compare lists at most 300 files, and a long list of other
+          # files is no sign that a newer delivery run exists, so then this run deploys.
+          if [ "${ahead}" -gt 0 ] && [ "${newer}" -gt 0 ]; then
             echo "::notice::master is ${ahead} commit(s) ahead of ${REF} with pod provider changes; that run deploys instead."
             echo "skip=true" >> "$GITHUB_OUTPUT"
           else

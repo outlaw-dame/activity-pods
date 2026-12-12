@@ -47,7 +47,12 @@ const FILES = {
     pkg: '@semapps/crypto',
     dist: 'signature/http-signatures.js'
   },
-  keys: { fixture: 'crypto-keys.js.txt', pkg: '@semapps/crypto', dist: 'keys/keys.js' }
+  keys: { fixture: 'crypto-keys.js.txt', pkg: '@semapps/crypto', dist: 'keys/keys.js' },
+  collectionGet: {
+    fixture: 'activitypub-collection-get.js.txt',
+    pkg: '@semapps/activitypub',
+    dist: 'services/activitypub/subservices/collection/actions/get.js'
+  }
 };
 
 function pristine(name) {
@@ -63,13 +68,16 @@ function scripts() {
     syncReuse: require('../../scripts/patch-semapps-sync-create-reuse-dataset'),
     combined: require('../../scripts/patch-semapps-activitypub-combined-local-write'),
     inbound: require('../../scripts/patch-semapps-activitypub-inbound-combined-write'),
-    remoteFederation: require('../../scripts/patch-semapps-activitypub-remote-federation')
+    remoteFederation: require('../../scripts/patch-semapps-activitypub-remote-federation'),
+    embedAnsweredFollow: require('../../scripts/patch-semapps-activitypub-embed-answered-follow'),
+    collectionUnreadable: require('../../scripts/patch-semapps-activitypub-collection-unreadable-remote-items')
   };
   /* eslint-enable global-require */
 }
 
 // Postinstall order (package.json): local-delivery, phase9, ..., inbox-side-effects, sync-create-reuse,
-// combined-local-write, ..., inbound-combined-write, remote-federation. `until` stops after the named step.
+// combined-local-write, ..., inbound-combined-write, remote-federation, embed-answered-follow,
+// collection-unreadable-remote-items. `until` stops after the named step.
 const STEPS = [
   ['localDelivery', 'outbox', s => s.localDelivery.patchOutboxSource],
   ['phase9', 'outbox', s => s.phase9.patchPhase9OutboxSource],
@@ -83,7 +91,9 @@ const STEPS = [
   ['remoteFederation:actor', 'actor', s => s.remoteFederation.patchActor],
   ['remoteFederation', 'outbox', s => s.remoteFederation.patchOutbox],
   ['remoteFederation:httpSignatures', 'httpSignatures', s => s.remoteFederation.patchSignature],
-  ['remoteFederation:keys', 'keys', s => s.remoteFederation.patchKeys]
+  ['remoteFederation:keys', 'keys', s => s.remoteFederation.patchKeys],
+  ['embedAnsweredFollow', 'outbox', s => s.embedAnsweredFollow.patchOutbox],
+  ['collectionUnreadable', 'collectionGet', s => s.collectionUnreadable.patchGet]
 ];
 
 function patchedChain({ until } = {}) {

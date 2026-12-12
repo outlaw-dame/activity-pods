@@ -24,6 +24,7 @@ const { SearchConsentMiddleware } = require('./middlewares/search-consent.mts');
 const { QuotePostsMiddleware } = require('./middlewares/quote-posts.mts');
 const { ActorMetadataMiddleware } = require('./middlewares/actor-metadata.mts');
 const { ActorMainKeyMiddleware } = require('./middlewares/actor-main-key.mts');
+const { FederationWireReadMiddleware } = require('./middlewares/federation-wire-read.mts');
 const AuthorAttributionMiddleware = require('./middlewares/author-attribution');
 const { Fep4adbMiddleware } = require('./middlewares/fep-4adb.mts');
 const { Fep5bf0CollectionViewsMiddleware } = require('./middlewares/fep-5bf0-collection-views.mts');
@@ -152,6 +153,8 @@ function createPodCellMiddlewares() {
     ActorMetadataMiddleware(),
     // Other servers see the Pod's key at <actor>#main-key, as Mastodon publishes it (Bonfire needs this form).
     ActorMainKeyMiddleware(),
+    // Other servers read posts with the full public address and a published date, as Mastodon serves them.
+    FederationWireReadMiddleware(),
     AuthorAttributionMiddleware(),
     Fep4adbMiddleware(),
     Fep5bf0CollectionViewsMiddleware(CONFIG.BASE_URL),

@@ -12,6 +12,7 @@ import {
   sanitizeDeliveryActivity,
   validateDeliveryPlanV1
 } from './activitypub-delivery-plan.mts';
+import { toFederationWireActivity } from './activitypub-federation-wire.mts';
 import type {
   DeliveryPlanV1,
   DeliveryVisibility,
@@ -426,7 +427,7 @@ export async function buildDeliveryPlanV1(
     .map(target => target.value as RemoteDeliveryTarget);
 
   const visibility = determineVisibility(activity);
-  const deliveryActivity = sanitizeDeliveryActivity(activity);
+  const deliveryActivity = toFederationWireActivity(sanitizeDeliveryActivity(activity));
   const plan: DeliveryPlanV1 = {
     schema: DELIVERY_PLAN_SCHEMA,
     intentId: createDeliveryIntentId({

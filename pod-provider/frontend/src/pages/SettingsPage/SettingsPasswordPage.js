@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { useCheckAuthenticated, PasswordStrengthIndicator, validatePasswordStrength } from '@semapps/auth-provider';
-import { required, useAuthProvider, useNotify, useTranslate, SimpleForm, TextInput } from 'react-admin';
+import { required, useAuthProvider, useLogout, useNotify, useTranslate, SimpleForm, TextInput } from 'react-admin';
 import {
   Box,
   Button,
@@ -31,6 +31,7 @@ const SettingsPasswordPage = () => {
   const notify = useNotify();
   const { identity } = useCheckAuthenticated();
   const authProvider = useAuthProvider();
+  const logout = useLogout();
 
   const [newPassword, setNewPassword] = React.useState('');
   const [passkeys, setPasskeys] = useState([]);
@@ -78,7 +79,7 @@ const SettingsPasswordPage = () => {
           } catch (_error) {
             // Without storage the log-in form just opens without the note.
           }
-          await authProvider.logout();
+          await logout();
           return;
         }
         notify('auth.message.account_settings_updated', 'success');
@@ -86,7 +87,7 @@ const SettingsPasswordPage = () => {
         notify(error.message, { type: 'error' });
       }
     },
-    [authProvider, notify]
+    [authProvider, logout, notify]
   );
 
   const handleRegisterPasskey = async () => {

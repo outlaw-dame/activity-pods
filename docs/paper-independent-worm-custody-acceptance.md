@@ -161,3 +161,7 @@ Keep production and staging CLOSED until all mandatory tests and
 operator attestations actually exist. Do not substitute disposable
 S3 mocks, R2 removable bucket locks or repeated negative signup
 tests for positive release acceptance.
+
+## Policy clarification — disposable capability tests vs. production custody
+
+The 400-day minimum described above is a conservative project archive policy, not an Object Lock protocol mandate. Do not require a 400-day disposable bucket for conditional-create or hostile-retention capability testing. The explicitly separate 30-day nonactivating operator profile in `paper-s3-archive-provider-qualification.md` can exercise those behaviors on a synthetic sample only; it cannot satisfy the production archive policy or authorize any release. Existing production-facing checks remain unchanged pending an approved evidence-lifetime/renewal/recovery policy and independently verified continuity. Do not represent a 30-day trial as long-term independent custody, nor change live retention or perform irreversible tests without scoped approval.

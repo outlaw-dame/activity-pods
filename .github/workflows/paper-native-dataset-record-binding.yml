@@ -1,0 +1,27 @@
+name: Native dataset creation record binding — NONACTIVATED
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/paper-native-dataset-record-binding.yml'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-native-record-binding*.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-creation-evidence.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-claim-codec.mjs'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: paper-native-dataset-record-binding-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+jobs:
+  native-record-binding:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Verify exact historical event binding (synthetic records only)
+        run: node --test pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-native-record-binding.test.mjs

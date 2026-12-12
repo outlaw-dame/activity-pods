@@ -9,6 +9,8 @@ import { MIME_TYPES } from '@semapps/mime-types';
 import { ACTIVITY_TYPES, PUBLIC_URI } from '@semapps/activitypub';
 import { sanitizeSparqlQuery } from '@semapps/triplestore';
 import { arrayOf } from '@semapps/ldp';
+import { deleteAccountRepo } from '../lib/atproto-repo/repo-router.mts';
+import type { RouterBroker } from '../lib/atproto-repo/repo-router.mts';
 
 /** The parts of the @rdfjs/data-model factory the methods use. */
 interface RdfDataModel {
@@ -51,8 +53,8 @@ interface Job<Data> {
 interface ManagementServiceThis {
   settings: { settingsDataset: string; exportDir: string; retainTmpExportsMs: number };
   broker: {
-    call: <T = unknown>(action: string, params?: object) => Promise<T>;
-    registry: { hasService: (name: string) => boolean };
+    call: <T = unknown>(action: string, params?: object, opts?: object) => Promise<T>;
+    registry: { hasService: (name: string) => boolean } & RouterBroker['registry'];
   };
   logger: { warn: (message: string) => void; error: (message: string, error: Error) => void };
   createJob?: (queueName: string, jobName: string, payload: object, opts?: object) => unknown;
@@ -72,6 +74,41 @@ const namedNode = (value: string) => dataModel.namedNode(value);
 const quad = (subject: unknown, predicate: unknown, object: unknown, graph: unknown) =>
   dataModel.quad(subject, predicate, object, graph);
 const CONFIG = require('../config/config.js') as Record<string, string>;
+
+/**
+ * Predicates that hold private key material or other secrets. A Pod export never contains them, for any subject, in
+ * any graph: key resources keep their type, owner, controller and public key, without their private part.
+ * - sec:privateKeyPem: the RSA (ActivityPub) and secp256k1 (ATProto commit and rotation) keys of the `/key` container
+ * - sec:secretKeyMultibase: Ed25519 Multikeys of the same container; the other sec: names are spellings no code here
+ *   writes today, listed so that a key stored under one of them is not exported either
+ * - mls:*PrivateKey: the MLS KeyPackage private keys that mls.keys keeps in the Pod dataset
+ * - semapps:hashedPassword and semapps:resetPasswordToken: the account record that `withSettings` adds
+ */
+const EXPORT_SECRET_PREDICATES = [
+  'https://w3id.org/security#privateKeyPem',
+  'https://w3id.org/security#secretKeyMultibase',
+  'https://w3id.org/security#privateKeyMultibase',
+  'https://w3id.org/security#privateKeyJwk',
+  'https://w3id.org/security#privateKeyBase58',
+  'https://w3id.org/security#privateKeyHex',
+  'https://w3id.org/security#password',
+  'https://purl.archive.org/socialweb/mls#initPrivateKey',
+  'https://purl.archive.org/socialweb/mls#hpkePrivateKey',
+  'https://purl.archive.org/socialweb/mls#signaturePrivateKey',
+  'http://semapps.org/ns/core#hashedPassword',
+  'http://semapps.org/ns/core#resetPasswordToken'
+];
+
+/**
+ * The filters that keep secrets out of an export query's ?s ?p ?o pattern: the predicates above; any predicate whose
+ * last segment names a private or secret key, in whatever vocabulary; and any literal that holds a PEM private key,
+ * whatever its predicate or datatype.
+ */
+const EXPORT_SECRET_FILTERS = `
+  FILTER (?p NOT IN (${EXPORT_SECRET_PREDICATES.map(iri => `<${iri}>`).join(', ')}))
+  FILTER (!REGEX(STR(?p), "(private|secret)[-_]?key[^#/]*$", "i"))
+  FILTER (!(isLiteral(?o) && CONTAINS(STR(?o), "PRIVATE KEY-----")))
+`;
 
 let Readable: ReadableClass, NTriplesSerializer: NTriplesSerializerClass;
 const importAsync = async () => {
@@ -111,6 +148,8 @@ export const ManagementService = {
     });
 
     if (!fs.existsSync(this.settings.exportDir)) fs.mkdirSync(this.settings.exportDir);
+    // An export left from before a restart is never served: one made by an earlier version may hold private keys.
+    await this.deleteOutdatedExports(0);
   },
   actions: {
     deleteAccount: {
@@ -137,6 +176,10 @@ export const ManagementService = {
             throw403('You are not allowed to delete this actor.');
           }
         }
+
+        // Delete the Pod's ATProto repository first: if its shard is unavailable the deletion stops here, before
+        // anything else changed, and can be retried.
+        await deleteAccountRepo(this.broker, this.broker, account.webId);
 
         // Delete account information settings data.
         await ctx.call('auth.account.setTombstone', { webId: account.webId });
@@ -204,10 +247,12 @@ export const ManagementService = {
       }
     },
     /**
-     * Create an export of all actor data (+ backups if requested).
+     * Create an export of all actor data, without private keys or other secrets (see EXPORT_SECRET_PREDICATES).
      * Creates a zip archive file with rdf db dump and binaries.
      * Stores it on disk temporarily in the `settings.exportDir`.
      * If a backup exists which is younger than five minutes, the existing backup is served.
+     * `withBackups` is still accepted but adds nothing: the store's backups are raw copies of the whole dataset,
+     * private keys included.
      * @returns {Promise<object>} The backup file promise as returned by `fs.promises.readFile`
      */
     exportAccount: {
@@ -217,7 +262,7 @@ export const ManagementService = {
         withSettings: { type: 'boolean', default: false, convert: true }
       },
       async handler(this: ManagementServiceThis, ctx: ManagementContext) {
-        const { username, withBackups, withSettings } = ctx.params;
+        const { username, withSettings } = ctx.params;
         const webId = ctx.meta.webId;
 
         // Validate that the actor exists
@@ -282,14 +327,7 @@ export const ManagementService = {
         // Add everything rdf into a joined file.
         archive.append(serializedQuads, { name: 'rdf.nq' });
 
-        // Add backup files, if desired and available.
-        if (withBackups && this.broker.registry.hasService('backup')) {
-          /** @type {string[]} */
-          const backupFilenames = await ctx.call<string[]>('backup.listBackupsForDataset', { dataset: username });
-          for (const backupFilename of backupFilenames) {
-            archive.file(backupFilename, { name: `backups/${path.basename(backupFilename)}` });
-          }
-        }
+        // No backup files: they are raw dumps of the dataset and would bring back the private keys left out above.
 
         // Add non-rdf files.
         const uploadsPath = path.join('./uploads/', username, 'data');
@@ -439,7 +477,7 @@ export const ManagementService = {
     async createRdfDump(this: ManagementServiceThis, dataset: string, webId: string, withSettings = false) {
       /** @type {object[]} */
       const datasetDump = await this.broker.call<SparqlRow[]>('triplestore.query', {
-        query: `SELECT * { { ?s ?p ?o } UNION { GRAPH ?g { ?s ?p ?o } } }`,
+        query: `SELECT * { { { ?s ?p ?o } UNION { GRAPH ?g { ?s ?p ?o } } } ${EXPORT_SECRET_FILTERS} }`,
         webId: 'system',
         dataset,
         accept: MIME_TYPES.JSON
@@ -452,6 +490,7 @@ export const ManagementService = {
               SELECT * WHERE {
                 ?s ?p ?o .
                 FILTER EXISTS { ?s <http://semapps.org/ns/core#webId> "${webId}" }
+                ${EXPORT_SECRET_FILTERS}
               }
             `,
             accept: MIME_TYPES.JSON

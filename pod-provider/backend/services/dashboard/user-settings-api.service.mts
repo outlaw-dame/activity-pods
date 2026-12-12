@@ -13,6 +13,9 @@ import { getDatasetFromUri } from '@semapps/ldp';
 import { sanitizeSparqlQuery } from '@semapps/triplestore';
 import { ulid } from 'ulid';
 import { retryWithBackoff, CircuitBreaker, CircuitOpenError } from '../../utils/backoff.mts';
+import { invitationRequired } from '../../utils/provider-invitations.mts';
+import { assertOperatorCall } from '../../lib/atproto-staging-did-retirement.mts';
+import type { OperatorCallContext } from '../../lib/atproto-staging-did-retirement.mts';
 import { prepareForContainer, prepareAppConsent } from '../../lib/user-settings-validators.mts';
 import { normalizeHashtag } from '../../utils/hashtags.mts';
 import { isEnabled as isBlockEnforcementEnabled, normalizeBlockSubject } from '../../lib/block-enforcement.mts';
@@ -1443,42 +1446,33 @@ export const UserSettingsApiService = {
       this.requireProvider(webId);
 
       const { maxUses, expiresAt, note } = ctx.params.data || ctx.params;
+      return { data: await this.addInvitation(webId, { maxUses, expiresAt, note }) };
+    },
 
-      if (maxUses !== undefined && maxUses !== null) {
-        const n = Number(maxUses);
-        if (!Number.isInteger(n) || n < 1 || n > 1000) {
-          throw new MoleculerError('maxUses must be an integer between 1 and 1000', 400, 'VALIDATION_ERROR');
+    /**
+     * Internal (no route): the operator's first invitation on invitation-only hosted staging, before any provider
+     * account exists to open the dashboard (scripts/staging/create-staging-invitation.mjs). Only a top-level
+     * operator call on the verified hosted-staging provider; answers the invitation with its token, once.
+     */
+    createInvitationForOperator: {
+      visibility: 'public',
+      params: {
+        maxUses: { type: 'number', integer: true, min: 1, max: 1000, optional: true },
+        expiresAt: { type: 'string', optional: true },
+        note: { type: 'string', max: 500, optional: true }
+      },
+      async handler(
+        this: UserSettingsApiServiceThis,
+        ctx: UserSettingsContext<{ maxUses?: number; expiresAt?: string; note?: string }> & OperatorCallContext
+      ) {
+        assertOperatorCall(ctx);
+        if (!invitationRequired()) {
+          throw new MoleculerError('Operator invitations exist only on invitation-only hosted staging', 403,
+            'SIGNUP_INVITATION_NOT_RELEASED');
         }
+        const { maxUses, expiresAt, note } = ctx.params;
+        return { data: await this.addInvitation('operator', { maxUses, expiresAt, note }) };
       }
-
-      if (expiresAt !== undefined && expiresAt !== null) {
-        if (typeof expiresAt !== 'string' || isNaN(new Date(expiresAt).getTime())) {
-          throw new MoleculerError('expiresAt must be a valid ISO 8601 datetime string', 400, 'VALIDATION_ERROR');
-        }
-        if (new Date(expiresAt) <= new Date()) {
-          throw new MoleculerError('expiresAt must be in the future', 400, 'VALIDATION_ERROR');
-        }
-      }
-
-      const token = crypto.randomBytes(20).toString('hex');
-      const now = new Date().toISOString();
-      const invitation = {
-        id: ulid(),
-        token,
-        maxUses: maxUses ? Number(maxUses) : null,
-        uses: 0,
-        expiresAt: expiresAt || null,
-        note: note ? String(note).slice(0, 500) : null,
-        revoked: false,
-        createdAt: now,
-        createdBy: webId
-      };
-
-      this._invitations.push(invitation);
-      await this.saveProviderData('invitations', this._invitations);
-      this.recordAuditEvent(webId, 'create_invitation', { id: invitation.id, maxUses: invitation.maxUses });
-
-      return { data: invitation };
     },
 
     async revokeInvitation(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
@@ -1500,6 +1494,53 @@ export const UserSettingsApiService = {
       this.recordAuditEvent(webId, 'revoke_invitation', { id });
 
       return { data: inv };
+    },
+
+    /**
+     * Internal (no route): the invitation a signup code names, for invitation-only signup
+     * (utils/provider-invitations.mts). Answers its id, limit, expiry and revocation, never its code; null when no
+     * invitation has that code. Codes are compared in constant time and never logged.
+     */
+    resolveInvitationForSignup: {
+      visibility: 'public',
+      params: {
+        code: { type: 'string', min: 16, max: 128 }
+      },
+      handler(this: UserSettingsApiServiceThis, ctx: UserSettingsContext<{ code: string }>) {
+        const wanted = crypto.createHash('sha256').update(ctx.params.code, 'utf8').digest();
+        let found: Invitation | null = null;
+        for (const invitation of this._invitations) {
+          if (typeof invitation.token !== 'string') continue;
+          const candidate = crypto.createHash('sha256').update(invitation.token, 'utf8').digest();
+          if (crypto.timingSafeEqual(candidate, wanted) && !found) found = invitation;
+        }
+        if (!found) return null;
+        return {
+          id: found.id,
+          maxUses: found.maxUses ?? null,
+          expiresAt: typeof found.expiresAt === 'string' ? found.expiresAt : null,
+          revoked: found.revoked === true
+        };
+      }
+    },
+
+    /**
+     * Internal (no route): an account was created with this invitation. Updates the count the dashboard shows; the
+     * authoritative count is the one invitation-only signup keeps in Redis.
+     */
+    recordInvitationUse: {
+      visibility: 'public',
+      params: {
+        id: { type: 'string', min: 1, max: 64 }
+      },
+      async handler(this: UserSettingsApiServiceThis, ctx: UserSettingsContext<{ id: string }>) {
+        const invitation = this._invitations.find(item => item.id === ctx.params.id);
+        if (!invitation) return { recorded: false };
+        invitation.uses = (Number(invitation.uses) || 0) + 1;
+        await this.saveProviderData('invitations', this._invitations);
+        this.recordAuditEvent('system', 'use_invitation', { id: invitation.id });
+        return { recorded: true };
+      }
     },
 
     async listAuditLog(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
@@ -7778,6 +7819,50 @@ export const UserSettingsApiService = {
           throw err;
         }
       });
+    },
+
+    /** Validates and stores a new invitation (one account when it has no limit), and records who created it. */
+    async addInvitation(
+      this: UserSettingsApiServiceThis,
+      createdBy: string,
+      { maxUses, expiresAt, note }: { maxUses?: unknown; expiresAt?: unknown; note?: unknown }
+    ): Promise<Invitation> {
+      if (maxUses !== undefined && maxUses !== null) {
+        const n = Number(maxUses);
+        if (!Number.isInteger(n) || n < 1 || n > 1000) {
+          throw new MoleculerError('maxUses must be an integer between 1 and 1000', 400, 'VALIDATION_ERROR');
+        }
+      }
+
+      if (expiresAt !== undefined && expiresAt !== null) {
+        if (typeof expiresAt !== 'string' || isNaN(new Date(expiresAt).getTime())) {
+          throw new MoleculerError('expiresAt must be a valid ISO 8601 datetime string', 400, 'VALIDATION_ERROR');
+        }
+        if (new Date(expiresAt) <= new Date()) {
+          throw new MoleculerError('expiresAt must be in the future', 400, 'VALIDATION_ERROR');
+        }
+      }
+
+      const token = crypto.randomBytes(20).toString('hex');
+      const now = new Date().toISOString();
+      const invitation = {
+        id: ulid(),
+        token,
+        // Without a limit an invitation admits one account (utils/provider-invitations.mts).
+        maxUses: maxUses ? Number(maxUses) : 1,
+        uses: 0,
+        expiresAt: typeof expiresAt === 'string' ? expiresAt : null,
+        note: note ? String(note).slice(0, 500) : null,
+        revoked: false,
+        createdAt: now,
+        createdBy
+      };
+
+      this._invitations.push(invitation);
+      await this.saveProviderData('invitations', this._invitations);
+      this.recordAuditEvent(createdBy, 'create_invitation', { id: invitation.id, maxUses: invitation.maxUses });
+
+      return invitation;
     },
 
     recordAuditEvent(this: UserSettingsApiServiceThis, actor: string, action: string, detail: JsonObject = {}) {

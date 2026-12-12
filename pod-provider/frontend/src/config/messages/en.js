@@ -117,6 +117,8 @@ module.exports = {
       export: 'Export all my data',
       delete: 'Delete my Pod',
       developer_mode: 'Developer mode',
+      atproto_identity: 'ATProto identity',
+      atproto_identity_description: 'The keys of your DID and the recent changes to it',
       move_account_here: 'Move an account here',
       move_account_here_description: 'Bring your followers from another Fediverse account',
       mastodon_import: 'Import from Mastodon',
@@ -311,6 +313,30 @@ module.exports = {
       already_connected: 'You are already connected with the person who invited you.',
       export_failed: 'The export failed: %{error}',
       profile_metadata_verification_summary: '%{verified} of %{total} links verified',
+    },
+    atproto_identity: {
+      title: 'ATProto identity',
+      intro:
+        'Your ATProto identity (your DID) lists the rotation keys allowed to change it, in priority order. By default only this provider holds one, as on Bluesky.',
+      recovery_key_hint:
+        'Most people don’t need a recovery key of their own. If you want one, you make it on your own computer with standard tools such as goat, and add it with your password and a code sent by mail. See',
+      recovery_key_guide: 'the ATProto account recovery guide',
+      load_failed: 'Unable to load your identity: %{error}',
+      no_identity: 'This account has no did:plc identity on this provider yet.',
+      identity: 'Your identity',
+      rotation_keys: 'Rotation keys, highest priority first',
+      key_provider: 'This provider’s key',
+      key_other_above: 'Another key, ranked above this provider’s',
+      key_other: 'Another key',
+      drift:
+        'Your identity in the PLC directory differs from what this provider expects (%{codes}). If you did not make this change yourself, check it now.',
+      pending: 'A change to your identity is being sent to the PLC directory.',
+      provider_has_no_authority:
+        'This provider no longer holds a key for your identity, so it cannot change it. Use your own key and standard tools.',
+      history: 'Recent changes to your identity',
+      signed_by_provider: 'Signed by this provider',
+      signed_by_other: 'Signed by another key',
+      notices: 'Notices'
     },
     fediverse_move: {
       title: 'Move an account here',

@@ -1,0 +1,840 @@
+/**
+ * Commits and reads of Pod repositories (plan v2 §2.4, §2.6).
+ *
+ * Write path, per commit:
+ *  1. Check the writes: at most 200, valid collection NSIDs and record keys, `$type` equal to the collection, the record
+ *     encodable as DAG-CBOR (no floats) and at most 1,000,000 bytes, no path written twice.
+ *  2. Under the DID's mutex: replay an idempotency key's stored result; check `swapCommit` and each `swapRecord`;
+ *     `Repo.load` + `formatCommit` (rev = TID.next(previous rev), so it never goes backwards).
+ *  3. The commit is signed by the signing service (the signer below): keys never enter this process or the file. The
+ *     signature is verified against the DID's commit key (low-S only) before anything is written.
+ *  4. One SQLite transaction: compare-and-swap of `repo_root`, new blocks, removed blocks nothing references, `record`
+ *     and `record_blob`, the receipt, and the `#commit` outbox row with `since`, `prevData`, `op.prev` and the
+ *     `newBlocks ∪ relevantBlocks` CAR (refused above 2,000,000 bytes). The outbox is not drained yet (Phase 3).
+ * A crash before step 4 commits leaves nothing behind; after it, the commit and its outbox row are both there.
+ */
+import crypto from 'node:crypto';
+import { BlockMap, blocksToCarFile, writeCarStream } from '@atproto/car';
+import { TID } from '@atproto/common-web';
+import { verifySignature } from '@atproto/crypto';
+import type { Keypair } from '@atproto/crypto';
+import { decode, encode } from '@atproto/lex-cbor';
+import type { Cid, LexMap, LexValue } from '@atproto/lex-data';
+import { cidForCbor, getBlobCid, isBlobRef, isLexMap, parseCid } from '@atproto/lex-data';
+import { jsonToLex, lexToJson } from '@atproto/lex-json';
+import { def, Repo, verifyCommitSig, verifyRepoCar, WriteOpAction } from '@atproto/repo';
+import type { RecordWriteOp } from '@atproto/repo';
+import { isValidNsid, isValidRecordKey, isValidTid } from '@atproto/syntax';
+import { assertRepoDid, repoError } from './repo-paths.mts';
+import type { RepoHead, RepoStore } from './sqlite-repo-store.mts';
+import type { Database } from './repo-schema.mts';
+
+export const MAX_WRITES_PER_COMMIT = 200;
+export const MAX_RECORD_BYTES = 1_000_000;
+export const MAX_COMMIT_BLOCKS_BYTES = 2_000_000;
+const MAX_INTERNAL_BYTES = 16 * 1024;
+const MAX_IDEMPOTENCY_KEY_LENGTH = 200;
+const RECEIPT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+/** Signs commits with the DID's commit key, which only the signing service holds. */
+export interface CommitSigner {
+  /** The `did:key` of the DID's commit key. */
+  commitDidKey(input: { did: string; canonicalAccountId: string }): Promise<string>;
+  /** A 64-byte compact signature over the unsigned commit's DAG-CBOR bytes. */
+  signCommit(input: { did: string; canonicalAccountId: string; bytes: Uint8Array; rev: string }): Promise<Uint8Array>;
+}
+
+/** One write of applyWrites, as JSON (records use `$link`/`$bytes` for links and bytes). */
+export interface WriteInput {
+  action: 'create' | 'update' | 'delete';
+  collection: string;
+  rkey?: string;
+  value?: unknown;
+  /** For update/delete: the record CID the caller expects, or null for "must not exist". */
+  swapRecord?: string | null;
+}
+
+export interface ApplyWritesInput {
+  did: string;
+  writes: WriteInput[];
+  swapCommit?: string;
+  idempotencyKey?: string;
+  /** Internal enrichment for the `at.commit.v1` event (bridge metadata); stored with the outbox row. */
+  internal?: Record<string, unknown>;
+}
+
+export interface WriteResult {
+  action: 'create' | 'update' | 'delete';
+  uri: string;
+  cid?: string;
+}
+
+export interface ApplyWritesResult {
+  commit: { cid: string; rev: string };
+  results: WriteResult[];
+}
+
+/** A stage at which tests make the writer fail, to prove what a crash leaves behind. */
+export type FaultStage = 'inside-transaction' | 'after-commit';
+
+export interface RepoWriterOptions {
+  store: RepoStore;
+  signer: CommitSigner;
+  /** Whether this process owns the DID's vshard; a DID of another shard is refused with 503. */
+  ownsDid?: (did: string) => boolean;
+  maxConcurrentStreams?: number;
+  streamPageSize?: number;
+  streamMaxMs?: number;
+  now?: () => number;
+  faultInjection?: (stage: FaultStage) => void;
+}
+
+interface PreparedWrite {
+  op: RecordWriteOp;
+  uri: string;
+  swapRecord: string | null | undefined;
+  hasSwapRecord: boolean;
+  blobCids: string[];
+  /** The record's DAG-CBOR bytes (create/update). */
+  bytes: Uint8Array | null;
+}
+
+/** Serialises async work per key; keys with nothing queued are forgotten. */
+export class KeyedMutex {
+  private readonly tails = new Map<string, Promise<void>>();
+
+  async run<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    const previous = this.tails.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>(resolve => {
+      release = resolve;
+    });
+    const tail = previous.then(() => current);
+    this.tails.set(key, tail);
+    await previous;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.tails.get(key) === tail) this.tails.delete(key);
+    }
+  }
+
+  /** Number of keys with queued or running work (0 when nothing is held: no leak). */
+  size(): number {
+    return this.tails.size;
+  }
+}
+
+/** A `Keypair` whose signing is done by the signing service; the result is checked before it is used. */
+class SigningServiceKeypair implements Keypair {
+  readonly jwtAlg = 'ES256K';
+  private readonly didKey: string;
+  private readonly sign_: (bytes: Uint8Array, rev: string) => Promise<Uint8Array>;
+
+  constructor(didKey: string, sign: (bytes: Uint8Array, rev: string) => Promise<Uint8Array>) {
+    this.didKey = didKey;
+    this.sign_ = sign;
+  }
+
+  did(): string {
+    return this.didKey;
+  }
+
+  async sign(msg: Uint8Array): Promise<Uint8Array> {
+    const unsigned = decode(msg) as { rev?: unknown };
+    if (typeof unsigned?.rev !== 'string') throw repoError('Unsigned commit has no revision', 500, 'RepoStorageError');
+    const sig = await this.sign_(msg, unsigned.rev);
+    // Strict verification: refuses a high-S (malleable) signature, a wrong key or a wrong length.
+    if (!(sig instanceof Uint8Array) || sig.length !== 64 || !(await verifySignature(this.didKey, msg, sig))) {
+      throw repoError('The signing service returned an invalid commit signature', 502, 'CommitSignatureInvalid');
+    }
+    return sig;
+  }
+}
+
+function sha256Hex(value: string | Uint8Array): string {
+  return crypto.createHash('sha256').update(value).digest('hex');
+}
+
+function collectBlobCids(value: LexValue, out: Set<string>, depth = 0) {
+  if (depth > 64 || value === null || typeof value !== 'object') return;
+  if (Array.isArray(value)) {
+    for (const item of value) collectBlobCids(item, out, depth + 1);
+    return;
+  }
+  if (value instanceof Uint8Array) return;
+  if (isBlobRef(value)) {
+    out.add(getBlobCid(value).toString());
+    return;
+  }
+  if (isLexMap(value)) for (const child of Object.values(value)) collectBlobCids(child as LexValue, out, depth + 1);
+}
+
+function invalid(message: string, data?: unknown): never {
+  throw repoError(message, 400, 'InvalidRequest', data);
+}
+
+/** Check one write and turn it into an `@atproto/repo` write op (steps 1 of the write path). */
+function prepareWrite(did: string, input: WriteInput, index: number): PreparedWrite {
+  if (!input || typeof input !== 'object') invalid(`writes[${index}] must be an object`);
+  const { action, collection } = input;
+  if (action !== 'create' && action !== 'update' && action !== 'delete') {
+    invalid(`writes[${index}].action must be create, update or delete`);
+  }
+  if (typeof collection !== 'string' || !isValidNsid(collection)) invalid(`writes[${index}].collection is not an NSID`);
+  let rkey = input.rkey;
+  if (rkey === undefined && action === 'create') rkey = TID.nextStr();
+  if (typeof rkey !== 'string' || !isValidRecordKey(rkey)) invalid(`writes[${index}].rkey is not a valid record key`);
+  const hasSwapRecord = Object.prototype.hasOwnProperty.call(input, 'swapRecord');
+  if (hasSwapRecord && input.swapRecord !== null && typeof input.swapRecord !== 'string') {
+    invalid(`writes[${index}].swapRecord must be a CID or null`);
+  }
+  const uri = `at://${did}/${collection}/${rkey}`;
+  if (action === 'delete') {
+    return {
+      op: { action: WriteOpAction.Delete, collection, rkey } as RecordWriteOp,
+      uri,
+      swapRecord: input.swapRecord,
+      hasSwapRecord,
+      blobCids: [],
+      bytes: null
+    };
+  }
+  const value = input.value;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) invalid(`writes[${index}].value must be an object`);
+  if ((value as { $type?: unknown }).$type !== collection) {
+    invalid(`writes[${index}].value.$type must equal the collection`, { collection });
+  }
+  let record: LexValue;
+  let bytes: Uint8Array;
+  try {
+    record = jsonToLex(value as Parameters<typeof jsonToLex>[0]);
+    bytes = encode(record);
+  } catch (error) {
+    invalid(`writes[${index}].value is not a valid ATProto record: ${(error as Error).message}`);
+  }
+  if (!isLexMap(record)) invalid(`writes[${index}].value must be an object`);
+  if (bytes.length > MAX_RECORD_BYTES) {
+    throw repoError(`writes[${index}] record is larger than ${MAX_RECORD_BYTES} bytes`, 400, 'RecordTooLarge');
+  }
+  const blobs = new Set<string>();
+  collectBlobCids(record, blobs);
+  return {
+    op: {
+      action: action === 'create' ? WriteOpAction.Create : WriteOpAction.Update,
+      collection,
+      rkey,
+      record: record as LexMap
+    } as RecordWriteOp,
+    uri,
+    swapRecord: input.swapRecord,
+    hasSwapRecord,
+    blobCids: [...blobs],
+    bytes
+  };
+}
+
+/** The request's fingerprint for idempotency: the same key with another request is refused. */
+function requestHash(input: ApplyWritesInput): string {
+  return sha256Hex(
+    JSON.stringify({
+      swapCommit: input.swapCommit ?? null,
+      writes: input.writes.map(w => ({
+        action: w.action,
+        collection: w.collection,
+        rkey: w.rkey ?? null,
+        swapRecord: w.swapRecord === undefined ? '<unset>' : w.swapRecord,
+        value: w.value === undefined ? null : sha256Hex(JSON.stringify(w.value))
+      }))
+    })
+  );
+}
+
+export class RepoWriter {
+  private readonly store: RepoStore;
+  private readonly signer: CommitSigner;
+  private readonly ownsDid: (did: string) => boolean;
+  private readonly mutex = new KeyedMutex();
+  private readonly maxConcurrentStreams: number;
+  private readonly streamPageSize: number;
+  private readonly streamMaxMs: number;
+  private readonly now: () => number;
+  private readonly faultInjection?: (stage: FaultStage) => void;
+  private readonly didKeys = new Map<string, string>();
+  private openStreams = 0;
+
+  constructor(options: RepoWriterOptions) {
+    this.store = options.store;
+    this.signer = options.signer;
+    this.ownsDid = options.ownsDid ?? (() => true);
+    this.maxConcurrentStreams = options.maxConcurrentStreams ?? 32;
+    this.streamPageSize = options.streamPageSize ?? 500;
+    this.streamMaxMs = options.streamMaxMs ?? 10 * 60 * 1000;
+    this.now = options.now ?? Date.now;
+    this.faultInjection = options.faultInjection;
+  }
+
+  /** Keys with queued work (for tests: must be 0 once every call has settled). */
+  lockedKeys(): number {
+    return this.mutex.size();
+  }
+
+  private checkDid(did: unknown): string {
+    const checked = assertRepoDid(did);
+    if (!this.ownsDid(checked)) {
+      throw repoError('This repository shard does not own the account', 503, 'WrongShard', { retryable: true });
+    }
+    return checked;
+  }
+
+  private async keypairFor(did: string, canonicalAccountId: string): Promise<Keypair> {
+    let didKey = this.didKeys.get(did);
+    if (!didKey) {
+      didKey = await this.signer.commitDidKey({ did, canonicalAccountId });
+      if (typeof didKey !== 'string' || !didKey.startsWith('did:key:')) {
+        throw repoError('The signing service returned no commit key', 502, 'CommitSignatureInvalid');
+      }
+      this.didKeys.set(did, didKey);
+    }
+    return new SigningServiceKeypair(didKey, (bytes, rev) =>
+      this.signer.signCommit({ did, canonicalAccountId, bytes, rev })
+    );
+  }
+
+  /** Forget a cached commit key (after a key rotation). */
+  forgetKey(did: string) {
+    this.didKeys.delete(did);
+  }
+
+  /**
+   * Create the repository with its signed genesis commit (`formatInitCommit`), then read it back and verify the exported
+   * CAR with `verifyRepoCar` against the commit key. Idempotent: an existing repository is verified and returned.
+   */
+  async createRepo(input: { did: string; canonicalAccountId: string; handle?: string }) {
+    const did = this.checkDid(input.did);
+    if (typeof input.canonicalAccountId !== 'string' || !input.canonicalAccountId) {
+      invalid('canonicalAccountId is required');
+    }
+    const created = await this.mutex.run(did, async () => {
+      this.store.create(did, input.canonicalAccountId);
+      return this.store.use(did, async handle => {
+        const existing = handle.storage.head();
+        if (existing) return { head: existing, created: false };
+        const keypair = await this.keypairFor(did, input.canonicalAccountId);
+        const commit = await Repo.formatInitCommit(handle.storage, did, keypair);
+        const time = new Date(this.now()).toISOString();
+        const carBytes = await blocksToCarFile(commit.cid, commit.newBlocks);
+        const dataCid = (decode(commit.newBlocks.get(commit.cid) as Uint8Array) as { data: Cid }).data.toString();
+        const head: RepoHead = { did, cid: commit.cid.toString(), dataCid, rev: commit.rev };
+        handle.db
+          .transaction(() => {
+            if (handle.storage.head()) throw repoError('Repository was created concurrently', 409, 'RepoAlreadyExists');
+            this.insertBlocks(handle.db, commit.newBlocks, commit.rev);
+            handle.db
+              .prepare('INSERT INTO repo_root (did, cid, data_cid, rev, indexed_at) VALUES (?, ?, ?, ?, ?)')
+              .run(did, head.cid, dataCid, commit.rev, time);
+            const identity: Record<string, LexValue> = { did, time };
+            if (input.handle) identity.handle = input.handle;
+            this.insertOutbox(handle.db, '#identity', commit.rev, null, identity, { did });
+            this.insertOutbox(handle.db, '#account', commit.rev, null, { did, time, active: true }, { did });
+            this.insertOutbox(
+              handle.db,
+              '#commit',
+              commit.rev,
+              head.cid,
+              this.commitFrame({ did, rev: commit.rev, since: null, commit: commit.cid, carBytes, ops: [], time }),
+              { did, rev: commit.rev, commit: head.cid, since: null, ops: [] }
+            );
+          })
+          .immediate();
+        return { head, created: true };
+      });
+    });
+    const verified = await this.verifyRepo({ did });
+    // A write may land between the creation and this read-back: a later head is fine, an older or other one is not.
+    if (verified.cid !== created.head.cid && !(verified.rev > created.head.rev)) {
+      throw repoError('Repository read-back does not match its head', 500, 'RepoVerificationFailed');
+    }
+    return { did, cid: created.head.cid, rev: created.head.rev, created: created.created };
+  }
+
+  /** applyWrites (see the module comment). */
+  async applyWrites(input: ApplyWritesInput): Promise<ApplyWritesResult> {
+    const did = this.checkDid(input?.did);
+    if (!Array.isArray(input.writes) || input.writes.length === 0) invalid('writes must be a non-empty array');
+    if (input.writes.some(write => !write || typeof write !== 'object' || Array.isArray(write))) {
+      invalid('each write must be an object');
+    }
+    if (input.writes.length > MAX_WRITES_PER_COMMIT) {
+      throw repoError(`At most ${MAX_WRITES_PER_COMMIT} writes per commit`, 400, 'InvalidRequest');
+    }
+    if (input.swapCommit !== undefined && typeof input.swapCommit !== 'string') invalid('swapCommit must be a CID');
+    const key = input.idempotencyKey;
+    if (key !== undefined && (typeof key !== 'string' || !key || key.length > MAX_IDEMPOTENCY_KEY_LENGTH)) {
+      invalid(`idempotencyKey must be 1-${MAX_IDEMPOTENCY_KEY_LENGTH} characters`);
+    }
+    let internalJson = 'null';
+    if (input.internal !== undefined) {
+      internalJson = JSON.stringify(input.internal);
+      if (!input.internal || typeof input.internal !== 'object' || internalJson.length > MAX_INTERNAL_BYTES) {
+        invalid(`internal must be an object of at most ${MAX_INTERNAL_BYTES} bytes`);
+      }
+    }
+    const hash = requestHash(input);
+    const prepared = input.writes.map((write, index) => prepareWrite(did, write, index));
+    const recordCids = await Promise.all(
+      prepared.map(async p => (p.bytes ? (await cidForCbor(p.bytes)).toString() : null))
+    );
+    const paths = new Set<string>();
+    for (const write of prepared) {
+      if (paths.has(write.uri)) invalid('A record may be written only once per commit', { uri: write.uri });
+      paths.add(write.uri);
+    }
+
+    return this.mutex.run(did, () =>
+      this.store.use(did, async handle => {
+        if (key !== undefined) {
+          const replay = this.readReceipt(handle.db, key, hash);
+          if (replay) return replay;
+        }
+        const head = handle.storage.head();
+        if (!head) throw repoError('Repository not found', 404, 'RepoNotFound');
+        if (input.swapCommit !== undefined && input.swapCommit !== head.cid) {
+          throw repoError('Commit was at a different revision', 400, 'InvalidSwap', { current: head.cid });
+        }
+        const prevCids = this.checkRecords(handle.db, prepared);
+
+        const repo = await Repo.load(handle.storage, parseCid(head.cid));
+        const keypair = await this.keypairFor(did, handle.info.canonicalAccountId);
+        const commit = await repo.formatCommit(
+          prepared.map(p => p.op),
+          keypair
+        );
+        if (!(commit.rev > head.rev)) {
+          throw repoError('New revision is not after the current head', 500, 'RepoStorageError');
+        }
+        const firehoseBlocks = new BlockMap();
+        firehoseBlocks.addBlocks(commit.newBlocks);
+        firehoseBlocks.addBlocks(commit.relevantBlocks);
+        const carBytes = await blocksToCarFile(commit.cid, firehoseBlocks);
+        if (carBytes.length > MAX_COMMIT_BLOCKS_BYTES) {
+          throw repoError(`Commit is larger than ${MAX_COMMIT_BLOCKS_BYTES} bytes`, 400, 'CommitTooLarge');
+        }
+        const dataCid = (decode(commit.newBlocks.get(commit.cid) as Uint8Array) as { data: Cid }).data.toString();
+        const time = new Date(this.now()).toISOString();
+        const results: WriteResult[] = [];
+        const frameOps: Record<string, LexValue>[] = [];
+        const internalOps: Record<string, unknown>[] = [];
+        for (const [index, write] of prepared.entries()) {
+          const op = write.op;
+          const prev = prevCids.get(write.uri) ?? null;
+          const cid = recordCids[index] ?? null;
+          results.push(cid ? { action: op.action, uri: write.uri, cid } : { action: op.action, uri: write.uri });
+          const frameOp: Record<string, LexValue> = {
+            action: op.action,
+            path: `${op.collection}/${op.rkey}`,
+            cid: cid ? parseCid(cid) : null
+          };
+          if (prev) frameOp.prev = parseCid(prev);
+          frameOps.push(frameOp);
+          internalOps.push({ action: op.action, collection: op.collection, rkey: op.rkey, cid, prev });
+        }
+        const result: ApplyWritesResult = { commit: { cid: commit.cid.toString(), rev: commit.rev }, results };
+
+        handle.db
+          .transaction(() => {
+            const swapped = handle.db
+              .prepare('UPDATE repo_root SET cid = ?, data_cid = ?, rev = ?, indexed_at = ? WHERE did = ? AND cid = ?')
+              .run(result.commit.cid, dataCid, commit.rev, time, did, head.cid);
+            if (swapped.changes !== 1) throw repoError('Repository head moved during the commit', 409, 'InvalidSwap');
+            this.insertBlocks(handle.db, commit.newBlocks, commit.rev);
+            this.indexRecords(handle.db, prepared, results, commit.rev, time);
+            // A removed block may still be the content of another record (identical records share a CID).
+            const removeBlock = handle.db.prepare(
+              'DELETE FROM repo_block WHERE cid = ? AND NOT EXISTS (SELECT 1 FROM record WHERE record.cid = repo_block.cid)'
+            );
+            for (const removed of commit.removedCids.toList()) {
+              if (!commit.newBlocks.has(removed)) removeBlock.run(removed.toString());
+            }
+            if (key !== undefined) {
+              handle.db
+                .prepare(
+                  'INSERT INTO write_receipt (idempotency_key, request_hash, result, created_at) VALUES (?, ?, ?, ?)'
+                )
+                .run(key, hash, JSON.stringify(result), time);
+            }
+            handle.db
+              .prepare('DELETE FROM write_receipt WHERE created_at < ?')
+              .run(new Date(this.now() - RECEIPT_TTL_MS).toISOString());
+            this.insertOutbox(
+              handle.db,
+              '#commit',
+              commit.rev,
+              result.commit.cid,
+              this.commitFrame({
+                did,
+                rev: commit.rev,
+                since: head.rev,
+                commit: commit.cid,
+                carBytes,
+                ops: frameOps,
+                prevData: parseCid(head.dataCid),
+                time
+              }),
+              {
+                did,
+                rev: commit.rev,
+                commit: result.commit.cid,
+                since: head.rev,
+                prevData: head.dataCid,
+                ops: internalOps,
+                meta: JSON.parse(internalJson)
+              }
+            );
+            this.faultInjection?.('inside-transaction');
+          })
+          .immediate();
+        this.faultInjection?.('after-commit');
+        return result;
+      })
+    );
+  }
+
+  private readReceipt(db: Database, key: string, hash: string): ApplyWritesResult | null {
+    const row = db.prepare('SELECT request_hash, result FROM write_receipt WHERE idempotency_key = ?').get(key) as
+      | { request_hash: string; result: string }
+      | undefined;
+    if (!row) return null;
+    if (row.request_hash !== hash) {
+      throw repoError('Idempotency key was used for another request', 409, 'IdempotencyKeyReused');
+    }
+    return JSON.parse(row.result) as ApplyWritesResult;
+  }
+
+  /** Check existence and swapRecord of every write; answers the current CID of each written path. */
+  private checkRecords(db: Database, prepared: PreparedWrite[]): Map<string, string> {
+    const current = new Map<string, string>();
+    const stmt = db.prepare('SELECT cid FROM record WHERE uri = ?');
+    for (const write of prepared) {
+      const row = stmt.get(write.uri) as { cid: string } | undefined;
+      const cid = row?.cid ?? null;
+      if (cid) current.set(write.uri, cid);
+      if (write.op.action === WriteOpAction.Create && cid) {
+        throw repoError('Record already exists', 400, 'InvalidRequest', { uri: write.uri });
+      }
+      if (write.op.action !== WriteOpAction.Create && !cid) {
+        throw repoError('Record not found', 400, 'RecordNotFound', { uri: write.uri });
+      }
+      if (write.hasSwapRecord && (write.swapRecord ?? null) !== cid) {
+        throw repoError('Record was at a different version', 400, 'InvalidSwap', { uri: write.uri, current: cid });
+      }
+    }
+    return current;
+  }
+
+  private insertBlocks(db: Database, blocks: BlockMap, rev: string) {
+    const stmt = db.prepare('INSERT OR IGNORE INTO repo_block (cid, repo_rev, size, content) VALUES (?, ?, ?, ?)');
+    for (const { cid, bytes } of blocks) stmt.run(cid.toString(), rev, bytes.length, Buffer.from(bytes));
+  }
+
+  private indexRecords(db: Database, prepared: PreparedWrite[], results: WriteResult[], rev: string, time: string) {
+    const upsert = db.prepare(
+      `INSERT INTO record (uri, cid, collection, rkey, repo_rev, indexed_at) VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT (uri) DO UPDATE SET cid = excluded.cid, repo_rev = excluded.repo_rev, indexed_at = excluded.indexed_at`
+    );
+    const remove = db.prepare('DELETE FROM record WHERE uri = ?');
+    const clearBlobs = db.prepare('DELETE FROM record_blob WHERE record_uri = ?');
+    const addBlob = db.prepare('INSERT OR IGNORE INTO record_blob (blob_cid, record_uri) VALUES (?, ?)');
+    prepared.forEach((write, index) => {
+      const op = write.op;
+      if (op.action === WriteOpAction.Delete) {
+        remove.run(write.uri);
+        return;
+      }
+      upsert.run(write.uri, results[index]?.cid, op.collection, op.rkey, rev, time);
+      clearBlobs.run(write.uri);
+      for (const blob of write.blobCids) addBlob.run(blob, write.uri);
+    });
+  }
+
+  private insertOutbox(
+    db: Database,
+    kind: string,
+    rev: string,
+    commitCid: string | null,
+    body: Record<string, LexValue>,
+    internal: Record<string, unknown>
+  ) {
+    db.prepare(
+      'INSERT INTO outbox (kind, rev, commit_cid, frame_body, internal, created_at) VALUES (?, ?, ?, ?, ?, ?)'
+    ).run(
+      kind,
+      rev,
+      commitCid,
+      Buffer.from(encode(body)),
+      JSON.stringify(internal),
+      new Date(this.now()).toISOString()
+    );
+  }
+
+  /** The `#commit` body without `seq` (assigned by the sequencer in Phase 3). Deprecated fields kept as the reference. */
+  private commitFrame(input: {
+    did: string;
+    rev: string;
+    since: string | null;
+    commit: Cid;
+    carBytes: Uint8Array;
+    ops: Record<string, LexValue>[];
+    prevData?: Cid;
+    time: string;
+  }): Record<string, LexValue> {
+    const frame: Record<string, LexValue> = {
+      repo: input.did,
+      rev: input.rev,
+      since: input.since,
+      commit: input.commit,
+      blocks: input.carBytes,
+      ops: input.ops,
+      blobs: [],
+      tooBig: false,
+      rebase: false,
+      time: input.time
+    };
+    if (input.prevData) frame.prevData = input.prevData;
+    return frame;
+  }
+
+  // ---------------------------------------------------------------------------------------------------------------
+  // Reads
+  // ---------------------------------------------------------------------------------------------------------------
+
+  async getHead(input: { did: string }): Promise<RepoHead> {
+    const did = this.checkDid(input?.did);
+    return this.store.use(did, handle => {
+      const head = handle.storage.head();
+      if (!head) throw repoError('Repository not found', 404, 'RepoNotFound');
+      return head;
+    });
+  }
+
+  async getRecord(input: { did: string; collection: string; rkey: string; cid?: string }) {
+    const did = this.checkDid(input?.did);
+    if (!isValidNsid(input.collection) || !isValidRecordKey(input.rkey)) invalid('Invalid collection or record key');
+    const uri = `at://${did}/${input.collection}/${input.rkey}`;
+    return this.store.use(did, async handle => {
+      const row = handle.db.prepare('SELECT cid FROM record WHERE uri = ?').get(uri) as { cid: string } | undefined;
+      if (!row || (input.cid && input.cid !== row.cid)) throw repoError('Record not found', 404, 'RecordNotFound');
+      const value = await handle.storage.readRecord(parseCid(row.cid));
+      return { uri, cid: row.cid, value: lexToJson(value) };
+    });
+  }
+
+  async listRecords(input: { did: string; collection: string; limit?: number; cursor?: string; reverse?: boolean }) {
+    const did = this.checkDid(input?.did);
+    if (!isValidNsid(input.collection)) invalid('Invalid collection');
+    const limit = Math.min(100, Math.max(1, Math.floor(Number(input.limit ?? 50)) || 50));
+    if (input.cursor !== undefined && (typeof input.cursor !== 'string' || !isValidRecordKey(input.cursor))) {
+      invalid('Invalid cursor');
+    }
+    // Newest first by default (record keys are usually TIDs), as the reference PDS lists them.
+    const ascending = input.reverse === true;
+    const sql = `SELECT uri, cid, rkey FROM record WHERE collection = ?${
+      input.cursor ? (ascending ? ' AND rkey > ?' : ' AND rkey < ?') : ''
+    } ORDER BY rkey ${ascending ? 'ASC' : 'DESC'} LIMIT ?`;
+    return this.store.use(did, async handle => {
+      const params: unknown[] = [input.collection];
+      if (input.cursor) params.push(input.cursor);
+      params.push(limit);
+      const rows = handle.db.prepare(sql).all(...params) as { uri: string; cid: string; rkey: string }[];
+      const records = [];
+      for (const row of rows) {
+        records.push({
+          uri: row.uri,
+          cid: row.cid,
+          value: lexToJson(await handle.storage.readRecord(parseCid(row.cid)))
+        });
+      }
+      const last = rows[rows.length - 1];
+      return rows.length === limit && last ? { records, cursor: last.rkey } : { records };
+    });
+  }
+
+  async describeRepo(input: { did: string }) {
+    const did = this.checkDid(input?.did);
+    return this.store.use(did, handle => {
+      const head = handle.storage.head();
+      if (!head) throw repoError('Repository not found', 404, 'RepoNotFound');
+      const rows = handle.db.prepare('SELECT DISTINCT collection FROM record ORDER BY collection').all() as {
+        collection: string;
+      }[];
+      return { did, rev: head.rev, collections: rows.map(r => r.collection) };
+    });
+  }
+
+  /**
+   * A streamed CAR of the repository (or, with `since`, of the blocks written after that revision). The blocks are
+   * read in pages inside one read transaction of a separate read-only connection, so the CAR is a consistent snapshot
+   * while writes go on and memory stays bounded. The snapshot is released when the stream ends, fails, is abandoned
+   * (return()), or after streamMaxMs.
+   */
+  async openCarStream(input: { did: string; since?: string }) {
+    const did = this.checkDid(input?.did);
+    if (input.since !== undefined && (typeof input.since !== 'string' || !isValidTid(input.since))) {
+      invalid('since must be a revision (TID)');
+    }
+    if (this.openStreams >= this.maxConcurrentStreams) {
+      throw repoError('Too many repository exports in progress', 503, 'RepoBusy', { retryable: true });
+    }
+    this.openStreams += 1;
+    let released = false;
+    let releaseLease: () => void = () => undefined;
+    const leased = new Promise<void>(resolve => {
+      releaseLease = resolve;
+    });
+    const state: { snapshot: Database | null } = { snapshot: null };
+    const release = () => {
+      if (released) return;
+      released = true;
+      this.openStreams -= 1;
+      try {
+        if (state.snapshot?.inTransaction) state.snapshot.exec('COMMIT');
+        state.snapshot?.close();
+      } catch {
+        // already closed
+      }
+      releaseLease();
+    };
+    // Hold the main handle (and its -wal/-shm files) open for as long as the stream lives.
+    let leaseError: unknown = null;
+    const ready = new Promise<{ head: RepoHead; db: Database }>((resolve, reject) => {
+      this.store
+        .use(did, async () => {
+          try {
+            const snapshot = this.store.openSnapshot(did);
+            state.snapshot = snapshot;
+            snapshot.exec('BEGIN');
+            const root = snapshot.prepare('SELECT did, cid, data_cid, rev FROM repo_root WHERE did = ?').get(did) as
+              | { did: string; cid: string; data_cid: string; rev: string }
+              | undefined;
+            if (!root) throw repoError('Repository not found', 404, 'RepoNotFound');
+            resolve({ head: { did, cid: root.cid, dataCid: root.data_cid, rev: root.rev }, db: snapshot });
+          } catch (error) {
+            reject(error);
+            return;
+          }
+          await leased;
+        })
+        .catch(error => {
+          leaseError = error;
+          reject(error);
+        });
+    });
+    let opened: { head: RepoHead; db: Database };
+    try {
+      opened = await ready;
+    } catch (error) {
+      release();
+      throw leaseError ?? error;
+    }
+    const timer = setTimeout(release, this.streamMaxMs);
+    timer.unref();
+    const { db } = opened;
+    const pageSize = this.streamPageSize;
+    const since = input.since;
+    const deadline = this.now() + this.streamMaxMs;
+    const now = this.now;
+    async function* blocks() {
+      const stmt = since
+        ? db.prepare('SELECT cid, content FROM repo_block WHERE repo_rev > ? AND cid > ? ORDER BY cid LIMIT ?')
+        : db.prepare('SELECT cid, content FROM repo_block WHERE cid > ? ORDER BY cid LIMIT ?');
+      let after = '';
+      for (;;) {
+        if (released || now() > deadline) throw repoError('Repository export took too long', 503, 'RepoBusy');
+        const rows = (since ? stmt.all(since, after, pageSize) : stmt.all(after, pageSize)) as {
+          cid: string;
+          content: Buffer;
+        }[];
+        for (const row of rows) yield { cid: parseCid(row.cid), bytes: new Uint8Array(row.content) };
+        const last = rows[rows.length - 1];
+        if (!last || rows.length < pageSize) return;
+        after = last.cid;
+      }
+    }
+    let started = false;
+    async function* chunks() {
+      started = true;
+      try {
+        yield* writeCarStream(parseCid(opened.head.cid), blocks());
+      } finally {
+        clearTimeout(timer);
+        release();
+      }
+    }
+    const stream = chunks();
+    // return() on a generator that never started does not run its finally block: release here, or an export abandoned
+    // before its first chunk would hold its slot, its snapshot and the Pod's handle until streamMaxMs.
+    // (throw() likewise: a Node Readable destroyed with an error calls it.)
+    const releaseIfNotStarted = () => {
+      if (!started) {
+        clearTimeout(timer);
+        release();
+      }
+    };
+    const returnStream = stream.return.bind(stream);
+    const throwStream = stream.throw.bind(stream);
+    stream.return = value => {
+      releaseIfNotStarted();
+      return returnStream(value);
+    };
+    stream.throw = error => {
+      releaseIfNotStarted();
+      return throwStream(error);
+    };
+    return { root: opened.head.cid, rev: opened.head.rev, chunks: stream };
+  }
+
+  /**
+   * Export the whole repository and verify it (`verifyRepoCar`) against the DID's commit key. A repository larger than
+   * `maxBytes` (default 64 MiB) is not buffered: only its head commit's signature is checked (`complete: false`).
+   */
+  async verifyRepo(input: { did: string; maxBytes?: number }) {
+    const did = this.checkDid(input?.did);
+    const maxBytes = input.maxBytes ?? 64 * 1024 * 1024;
+    const canonicalAccountId = await this.store.use(did, handle => handle.info.canonicalAccountId);
+    const keypair = await this.keypairFor(did, canonicalAccountId);
+    const stream = await this.openCarStream({ did });
+    const parts: Uint8Array[] = [];
+    let size = 0;
+    for await (const chunk of stream.chunks) {
+      size += chunk.length;
+      if (size > maxBytes) {
+        await stream.chunks.return(undefined);
+        const commit = await this.store.use(did, handle => handle.storage.readObj(parseCid(stream.root), def.commit));
+        if (commit.did !== did || !(await verifyCommitSig(commit, keypair.did()))) {
+          throw repoError('Repository head commit does not verify', 500, 'RepoVerificationFailed');
+        }
+        return { did, cid: stream.root, rev: commit.rev, complete: false };
+      }
+      parts.push(chunk);
+    }
+    const verified = await verifyRepoCar(Buffer.concat(parts), did, keypair.did());
+    return {
+      did,
+      cid: verified.commit.cid.toString(),
+      rev: verified.commit.rev,
+      records: verified.creates.length,
+      complete: true
+    };
+  }
+
+  /** Delete the repository: its directory and index row. Its `#account deleted` event is left for Phase 3. */
+  async deleteRepo(input: { did: string }) {
+    const did = this.checkDid(input?.did);
+    return this.mutex.run(did, async () => {
+      const result = await this.store.delete(did);
+      this.didKeys.delete(did);
+      return { did, ...result };
+    });
+  }
+}

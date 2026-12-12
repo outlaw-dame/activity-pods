@@ -74,10 +74,20 @@ threads_after="$(sudo awk '/^Threads:/ {print $2}' "/proc/$pid/status")"
 echo "     threads with QUERY_TIMEOUT=60: $threads_before before 300 queries, $threads_after after"
 check 'queries leave no sleeping thread each' "$([ "$threads_after" -lt $((threads_before + 20)) ] && echo yes || echo no)" yes
 
+# Simulate a crash during initialization before a dataset was published.
+sudo mkdir -p "$data/databases/.creating-interrupted"
+sudo touch "$data/databases/.creating-interrupted/partial"
+check 'interrupted creation is not published' "$(status "${auth[@]}" -X POST -H 'Content-Type: application/sparql-query' --data 'ASK {}' "$url/interrupted/query")" 404
+check 'recreates an interrupted unpublished dataset' "$(status "${auth[@]}" -X POST "$url/\$/datasets" --data-urlencode dbName=interrupted -d dbType=tdb2)" 200
+check 'interrupted scratch directory is gone' "$(sudo test -e "$data/databases/.creating-interrupted" && echo present || echo gone)" gone
+check 'recovered dataset accepts writes' "$(status "${auth[@]}" -X POST -H 'Content-Type: application/sparql-update' --data 'INSERT DATA { <http://a/s> <http://a/p> "recovered" }' "$url/interrupted/update")" 204
+check 'unrelated dataset remains intact' "$(ask)" '{"head":{},"boolean":true}'
+
 # A new container on the same data, as a redeploy does
 start -e ADMIN_PASSWORD="$password"
 wait_ready
 check 'the data survives a new container' "$(ask)" '{"head":{},"boolean":true}'
+check 'recovered dataset survives read-only reopening' "$(curl -fs "${auth[@]}" -X POST -H 'Content-Type: application/sparql-query' -H 'Accept: application/sparql-results+json' --data 'ASK { <http://a/s> <http://a/p> "recovered" }' "$url/interrupted/query" | tr -d ' \n')" '{"head":{},"boolean":true}'
 check 'deletes the Pod dataset' "$(status "${auth[@]}" -X DELETE "$url/\$/datasets/alice")" 200
 check 'and its folder' "$(sudo test -e "$data/databases/alice" && echo present || echo gone)" gone
 check 'the healthcheck passes' "$(docker exec oxigraph-smoke /usr/local/bin/oxigraph-server healthcheck && echo ok)" ok

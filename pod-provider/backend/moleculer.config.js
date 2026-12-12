@@ -20,6 +20,7 @@ const { ReplyPoliciesMiddleware } = require('./middlewares/reply-policies.mts');
 const { SearchConsentMiddleware } = require('./middlewares/search-consent.mts');
 const { QuotePostsMiddleware } = require('./middlewares/quote-posts.mts');
 const { ActorMetadataMiddleware } = require('./middlewares/actor-metadata.mts');
+const { ActorMainKeyMiddleware } = require('./middlewares/actor-main-key.mts');
 const AuthorAttributionMiddleware = require('./middlewares/author-attribution');
 const { Fep4adbMiddleware } = require('./middlewares/fep-4adb.mts');
 const { Fep5bf0CollectionViewsMiddleware } = require('./middlewares/fep-5bf0-collection-views.mts');
@@ -30,6 +31,7 @@ const { AdspActionLocalityMiddleware } = require('./middlewares/adsp-action-loca
 const { AdspRootEntryEvidenceMiddleware } = require('./middlewares/adsp-root-entry-evidence.mts');
 const { AdspLocalOntologyRegistrationMiddleware } = require('./middlewares/adsp-local-ontology-registration.mts');
 const { ActorBindingMiddleware } = require('./middlewares/actor-binding.mts');
+const { InboundEmbedCheckMiddleware } = require('./middlewares/inbound-embed-check.mts');
 const { BlockEnforcementMiddleware } = require('./middlewares/block-enforcement.mts');
 const { createPhase8Tier1Instrumentation } = require('./lib/apdm-phase8-tier1-instrumentation');
 const { createPhase11QueryAttribution } = require('./lib/apdm-phase11-query-attribution');
@@ -144,6 +146,8 @@ function createPodCellMiddlewares() {
     QuotePostsMiddleware(),
     ReplyPoliciesMiddleware(),
     ActorMetadataMiddleware(),
+    // Other servers see the Pod's key at <actor>#main-key, as Mastodon publishes it (Bonfire needs this form).
+    ActorMainKeyMiddleware(),
     AuthorAttributionMiddleware(),
     Fep4adbMiddleware(),
     Fep5bf0CollectionViewsMiddleware(CONFIG.BASE_URL),
@@ -178,6 +182,10 @@ const middlewares = fabric.serviceGroup === GROUP_POD_CELL ? createPodCellMiddle
 // Apply on every broker, innermost, so that it sees what SemApps itself will see: an activity is posted, received,
 // stored and signed only for the actor it comes from. Off switch: POD_ACTOR_BINDING_CHECK=false.
 middlewares.unshift(ActorBindingMiddleware());
+// Also on every broker, innermost: a remote copy stored in a Pod (an activity received or delivered locally, the
+// object of a Create, a fetched resource) only says something about what its sender owns; what it embeds about
+// anything else is stored as a reference. Off switch: POD_INBOUND_EMBED_CHECK=false.
+middlewares.unshift(InboundEmbedCheckMiddleware({ baseUrl: CONFIG.BASE_URL }));
 // Advertised in node metadata so indexed cachers can detect brokers that write unindexed keys.
 const actionCacheKind =
   fabric.serviceGroup === GROUP_POD_CELL && CONFIG.REDIS_CACHE_URL

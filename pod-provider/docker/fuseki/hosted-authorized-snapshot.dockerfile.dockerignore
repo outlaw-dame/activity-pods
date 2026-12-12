@@ -1,0 +1,9 @@
+**
+!backend/
+!backend/utils/
+!backend/utils/paper-release-mode.js
+!backend/candidates/
+!backend/candidates/atproto-signed-repo-proof/
+!backend/candidates/atproto-signed-repo-proof/dataset-claim-codec.mjs
+!backend/candidates/atproto-signed-repo-proof/authorized-snapshot-execution.mjs
+!backend/candidates/atproto-signed-repo-proof/authorized-snapshot-once.mjs

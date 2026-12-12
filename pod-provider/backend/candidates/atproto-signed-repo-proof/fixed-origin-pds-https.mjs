@@ -113,11 +113,11 @@ function validateAddressAnswers(answers,allowed,disposable){
   return answers[0];
 }
 
-export function createFixedOriginPdsHttpsRequester({
+function createFixedOriginHttpsRequester({
   origin,approvedAddresses,resolveAddresses,
   tlsCaForTest,fixtureOnly=false,
   deadlineMs=4500,maxConcurrent=4,maxResponseBytes=MAX_RESPONSE_BYTES
-}={}){
+}={},validatePath,accept){
   const disposable=fixtureOnly===true&&testGate();
   if(fixtureOnly===true&&!disposable) {
     deny('PDS_EGRESS_DISPOSABLE_NOT_RELEASED');
@@ -155,7 +155,7 @@ export function createFixedOriginPdsHttpsRequester({
     if(expectedOrigin!==origin||method!=='GET'||redirect!=='manual'){
       deny('PDS_EGRESS_REQUEST_INVALID');
     }
-    checkedPath(path);
+    validatePath(path);
     if(inFlight>=maxConcurrent)deny('PDS_EGRESS_CAPACITY_EXCEEDED');
     inFlight++;
     let released=false;
@@ -193,7 +193,7 @@ export function createFixedOriginPdsHttpsRequester({
               callback(null,ip,family);
             }
           },
-          headers:{accept:'application/json, application/vnd.ipld.car',
+          headers:{accept,'accept-encoding':'identity',
             'user-agent':'ActivityPods-Hosted-PDS-Proof/1.0',
             connection:'close'}
         };
@@ -202,6 +202,9 @@ export function createFixedOriginPdsHttpsRequester({
           const status=res.statusCode||0;
           const headers=headerView(res.headers);
           const reported=res.headers['content-length'];
+          if(res.headers['content-encoding']&&res.headers['content-encoding']!=='identity'){
+            res.destroy();release();reject(Object.assign(Error('Unexpected response encoding'),{code:'PDS_EGRESS_BODY_INVALID'}));return;
+          }
           if(reported!==undefined&&
              (!/^[0-9]+$/u.test(String(reported))||
               Number(reported)>maxResponseBytes)){
@@ -261,4 +264,37 @@ export function createFixedOriginPdsHttpsRequester({
     }
   }
   return Object.freeze({requestPds});
+}
+
+export function createFixedOriginPdsHttpsRequester(options={}){
+  return createFixedOriginHttpsRequester(options,checkedPath,'application/json, application/vnd.ipld.car');
+}
+
+// Same pinned DNS/TLS, response bounds and refusal policy. PLC reads admit
+// ONLY a DID document and its exact current operation; no generic URL,
+// arbitrary path, write method, caller-controlled redirect or credentials.
+export function createFixedOriginPlcHttpsRequester(options={}){
+  const checked=path=>{
+    if(typeof path!=='string'||!/^\/did:plc:[a-z2-7]{24}(?:\/log\/last)?$/u.test(path))
+      deny('PDS_EGRESS_PATH_INVALID');
+  };
+  const transport=createFixedOriginHttpsRequester({...options,maxResponseBytes:16384},checked,
+    'application/did+ld+json, application/did+json, application/json');
+  return Object.freeze({async read(did,kind){
+    if(!DID.test(did||'')||!['document','operation'].includes(kind))deny('PDS_EGRESS_REQUEST_INVALID');
+    const result=await transport.requestPds({expectedOrigin:options.origin,method:'GET',
+      path:'/'+did+(kind==='operation'?'/log/last':''),redirect:'manual'});
+    if(result.status!==200||result.redirected||
+      !/^application\/(?:did\+(?:ld\+)?json|json)(?:;|$)/iu.test(result.headers.get('content-type')||'')) {
+      // Drain/destroy via the bounded iterator, even when rejecting headers.
+      for await(const ignored of result.body){void ignored;}
+      deny('PDS_EGRESS_BODY_INVALID');
+    }
+    const chunks=[];let size=0;
+    for await(const chunk of result.body){size+=chunk.byteLength;if(size>16384)deny('PDS_EGRESS_BODY_TOO_LARGE');chunks.push(chunk);}
+    try{const parsed=JSON.parse(Buffer.concat(chunks,size).toString('utf8'));
+      if(!parsed||typeof parsed!=='object'||Array.isArray(parsed))throw Error();
+      return parsed;
+    }catch{deny('PDS_EGRESS_BODY_INVALID');}
+  }});
 }

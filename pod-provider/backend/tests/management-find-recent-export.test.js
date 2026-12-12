@@ -26,6 +26,7 @@ const stubs = {
   '@semapps/activitypub': { ACTIVITY_TYPES: {}, PUBLIC_URI: '' },
   '@semapps/triplestore': { sanitizeSparqlQuery: value => value },
   '@semapps/ldp': { arrayOf: value => [].concat(value ?? []) },
+  '../lib/atproto-repo/repo-router.mts': { deleteAccountRepo: async () => false },
   '@rdfjs/data-model': { namedNode: value => value, quad: () => undefined },
   '../config/config.js': {},
   'readable-stream': { Readable: undefined },

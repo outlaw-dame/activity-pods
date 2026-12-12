@@ -28,12 +28,15 @@ function loadSignup(){
       FROM_EMAIL:'noreply@example.org'
     };
     if(name==='../../config/transport')return{};
+    if(name==='../utils/signup-identity-provisioning')return require('../services/utils/signup-identity-provisioning');
+    if(name==='../../utils/paper-release-mode')return require('../utils/paper-release-mode');
     if(name==='../utils/atproto-account-coordinator-client')return{
       consumeCoordinatedSignup:consumeOnce
     };
     if(name==='../../utils/account-signup-rollback-policy.mts')return{
       mustPreserveFailedSignup:()=>false
     };
+    if(name==='../../utils/provider-invitations.mts')return require('../utils/provider-invitations.mts');
     throw Error('Unexpected signup module: '+name);
   },out);
   return out.exports;

@@ -1,192 +1,144 @@
-const fetch = require('node-fetch');
-const Redis = require('ioredis');
+'use strict';
 
-async function parseJsonSafe(response) {
-  const text = await response.text();
+// Disposable loopback-only acceptance. No Redis/SQL writes, identity repair,
+// live credentials, automatic mutation retries, or production release override.
+const assert = require('node:assert/strict');
+const { readOwnerOnlyFile } = require('../utils/paper-release-mode');
+
+function origin(value) {
+  const u = new URL(value);
+  assert.ok(['http:', 'https:'].includes(u.protocol) &&
+    ['127.0.0.1', '[::1]'].includes(u.hostname) &&
+    !u.username && !u.password && !u.search && !u.hash && u.pathname === '/',
+  'disposable loopback origin required');
+  return u.origin;
+}
+function sameOrigin(value, base, allowFragment = false) {
+  const u = new URL(value);
+  assert.equal(u.origin, base, 'unexpected protocol endpoint origin');
+  assert.ok(!u.username && !u.password && (allowFragment || !u.hash), 'invalid endpoint');
+  return u;
+}
+async function request(base, path, { method = 'GET', body, headers = {}, timeout = 15000 } = {}) {
+  const url = sameOrigin(new URL(path, base), base);
+  let response;
   try {
-    return JSON.parse(text);
-  } catch (_e) {
-    return { raw: text };
+    response = await fetch(url, {
+      method, redirect: 'error', signal: AbortSignal.timeout(timeout),
+      headers: { Accept: 'application/json', ...(body ? {'Content-Type':'application/json'} : {}), ...headers },
+      body: body ? JSON.stringify(body) : undefined
+    });
+  } catch {
+    throw Error(method + ' ' + url.pathname + ' transport outcome uncertain; do not replay a mutation');
   }
-}
-
-async function main() {
-  const backendBase = process.env.UNIFIED_BACKEND_BASE || 'http://localhost:3000';
-  const sidecarBase = process.env.UNIFIED_SIDECAR_BASE || 'http://localhost:8085';
-  const redisUrl = process.env.UNIFIED_REDIS_URL || 'redis://localhost:6379';
-  const seedRedisIdentity = process.env.UNIFIED_SEED_REDIS !== 'false';
-
-  const username = process.env.UNIFIED_USERNAME || `unified-${Date.now()}`;
-  const password = process.env.UNIFIED_PASSWORD || 'Phase7LivePass123';
-
-  const createPayload = {
-    username,
-    email: `${username}@example.com`,
-    password,
-    profile: {
-      displayName: username,
-      summary: 'Unified account live proof'
-    },
-    solid: { enabled: true },
-    activitypub: { enabled: true },
-    atproto: { enabled: true, didMethod: 'plc' }
-  };
-
-  const createRes = await fetch(`${backendBase}/api/accounts/create`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(createPayload)
-  });
-
-  const created = await parseJsonSafe(createRes);
-  if (!createRes.ok) {
-    console.error(JSON.stringify({ step: 'createUnifiedAccount', status: createRes.status, body: created }, null, 2));
-    process.exit(1);
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw Error(method + ' ' + url.pathname + ' HTTP ' + response.status + '; acceptance incomplete');
   }
-
-  if (seedRedisIdentity && created?.webId && created?.atproto?.did && created?.atproto?.handle) {
-    const canonical = created.webId;
-    const did = created.atproto.did;
-    const handle = created.atproto.handle.toLowerCase();
-    const didMethod = did.startsWith('did:web:') ? 'did:web' : 'did:plc';
-    const now = new Date().toISOString();
-
-    const binding = {
-      canonicalAccountId: canonical,
-      contextId: 'default',
-      webId: canonical,
-      activityPubActorUri: canonical,
-      atprotoDid: did,
-      atprotoHandle: handle,
-      canonicalDidMethod: didMethod,
-      atprotoPdsEndpoint: sidecarBase,
-      apSigningKeyRef: null,
-      atSigningKeyRef: null,
-      atRotationKeyRef: null,
-      plc: didMethod === 'did:plc'
-        ? {
-            opCid: null,
-            rotationKeyRef: null,
-            plcUpdateState: null,
-            lastSubmittedAt: null,
-            lastConfirmedAt: null,
-            lastError: null
-          }
-        : null,
-      didWeb: didMethod === 'did:web'
-        ? {
-            hostname: null,
-            documentPath: null,
-            lastRenderedAt: null
-          }
-        : null,
-      accountLinks: {
-        apAlsoKnownAs: [],
-        atAlsoKnownAs: [],
-        relMe: [],
-        webIdSameAs: [],
-        webIdAccounts: []
-      },
-      status: 'active',
-      createdAt: now,
-      updatedAt: now
-    };
-
-    const redis = new Redis(redisUrl);
-    try {
-      await redis.set(`identity:binding:${canonical}`, JSON.stringify(binding));
-      await redis.sadd('identity:all', canonical);
-      await redis.set(`identity:idx:did:${did}`, canonical);
-      await redis.set(`identity:idx:handle:${handle}`, canonical);
-      await redis.set(`identity:idx:actor:${canonical}`, canonical);
-      await redis.set(`identity:idx:webid:${canonical}`, canonical);
-    } finally {
-      await redis.quit();
+  const reader = response.body?.getReader();
+  assert.ok(reader, 'missing response body');
+  const chunks = [];
+  let size = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > 1024 * 1024) throw Error('response exceeds acceptance byte limit');
+      chunks.push(Buffer.from(value));
     }
-  }
-
-  const identifier = created?.atproto?.did || created?.webId;
-
-  const sessionRes = await fetch(`${sidecarBase}/xrpc/com.atproto.server.createSession`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ identifier, password })
-  });
-
-  const session = await parseJsonSafe(sessionRes);
-  if (!sessionRes.ok) {
-    console.error(
-      JSON.stringify(
-        {
-          step: 'createSession',
-          status: sessionRes.status,
-          body: session,
-          account: {
-            canonicalAccountId: created?.canonicalAccountId,
-            webId: created?.webId,
-            atproto: created?.atproto || null
-          }
-        },
-        null,
-        2
-      )
-    );
-    process.exit(1);
-  }
-
-  const accessJwt = session.accessJwt;
-  const did = session.did;
-
-  const postRes = await fetch(`${sidecarBase}/xrpc/com.atproto.repo.createRecord`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${accessJwt}`
-    },
-    body: JSON.stringify({
-      repo: did,
-      collection: 'app.bsky.feed.post',
-      record: {
-        $type: 'app.bsky.feed.post',
-        text: `Unified account proof ${Date.now()}`,
-        createdAt: new Date().toISOString()
-      }
-    })
-  });
-
-  const post = await parseJsonSafe(postRes);
-  if (!postRes.ok) {
-    console.error(JSON.stringify({ step: 'createRecord', status: postRes.status, body: post }, null, 2));
-    process.exit(1);
-  }
-
-  console.log(
-    JSON.stringify(
-      {
-        createUnifiedAccount: {
-          status: createRes.status,
-          canonicalAccountId: created.canonicalAccountId,
-          webId: created.webId,
-          atproto: created.atproto
-        },
-        createSession: {
-          status: sessionRes.status,
-          did: session.did,
-          handle: session.handle
-        },
-        createRecord: {
-          status: postRes.status,
-          uri: post.uri,
-          cid: post.cid
-        }
-      },
-      null,
-      2
-    )
-  );
+  } finally { await reader.cancel().catch(() => {}); }
+  try { return JSON.parse(Buffer.concat(chunks).toString('utf8')); }
+  catch { throw Error('invalid acceptance JSON'); }
 }
-
-main().catch(e => {
-  console.error(e);
-  process.exit(1);
-});
+function validateIdentity(created, username, base) {
+  assert.equal(created.provisioning?.state, 'completed', 'account not durably complete');
+  assert.equal(created.canonicalAccountId, created.webId, 'canonical WebID mismatch');
+  assert.equal(created.solid?.webId, created.webId, 'Solid WebID mismatch');
+  assert.equal(created.activitypub?.actorId, created.webId, 'AP actor mismatch');
+  const webId = sameOrigin(created.webId, base, true);
+  assert.equal(webId.pathname.split('/').filter(Boolean)[0], username);
+  assert.equal(created.activitypub.handle, '@' + username + '@' + webId.hostname);
+  assert.match(created.atproto?.did || '', /^did:plc:[a-z2-7]{24}$/);
+  assert.equal(created.atproto.repoInitialized, true);
+  assert.equal(new URL(created.atproto.atprotoPdsUrl).origin, base, 'PDS must be Pod-bound');
+  assert.ok(typeof created.atproto.handle === 'string' && created.atproto.handle.startsWith(username + '.'));
+  return { webId: created.webId, did: created.atproto.did, handle: created.atproto.handle };
+}
+async function run({ base: rawBase, enrollment, password, username, email, confirmed }) {
+  assert.equal(confirmed, 'confirmed-disposable', 'explicit disposable acceptance required');
+  const base = origin(rawBase);
+  assert.match(username, /^proof-[a-z0-9]{12,40}$/);
+  assert.match(email, /^[^@\s]+@example\.test$/);
+  assert.ok(typeof password === 'string' && password.length >= 24, 'strong synthetic password required');
+  assert.ok(enrollment && typeof enrollment.appClientId === 'string' && typeof enrollment.redirectUri === 'string' &&
+    typeof enrollment.bearer === 'string' && enrollment.bearer.length > 0 &&
+    typeof enrollment.origin === 'string' && typeof enrollment.idempotencyKey === 'string' &&
+    enrollment.idempotencyKey.length >= 16 && enrollment.verification &&
+    typeof enrollment.verification === 'object', 'approved enrollment scope required');
+  const created = await request(base, '/api/accounts/create', {
+    method: 'POST', timeout: 300000,
+    headers: { Authorization: 'Bearer ' + enrollment.bearer, Origin: enrollment.origin, 'Idempotency-Key': enrollment.idempotencyKey },
+    body: { username, email, password, appClientId: enrollment.appClientId,
+      redirectUri: enrollment.redirectUri, idempotencyKey: enrollment.idempotencyKey,
+      verification: enrollment.verification,
+      profile: {displayName: username, summary: 'Disposable unified account acceptance'},
+      solid: {enabled:true}, activitypub:{enabled:true}, atproto:{enabled:true,didMethod:'plc'} }
+  });
+  const identity = validateIdentity(created, username, base);
+  const actor = await request(base, identity.webId.split('#')[0], {headers:{Accept:'application/activity+json'}});
+  assert.equal(actor.id || actor['@id'], identity.webId);
+  assert.equal(actor.preferredUsername, username);
+  for (const field of ['inbox','outbox']) {
+    assert.equal(actor[field], created.activitypub[field]);
+    sameOrigin(actor[field], base);
+  }
+  const wf = await request(base, '/.well-known/webfinger?resource=' + encodeURIComponent('acct:' + username + '@' + new URL(base).hostname));
+  assert.ok(wf.links?.some(link => link.rel === 'self' && link.href === identity.webId), 'WebFinger self actor mismatch');
+  const resolved = await request(base, '/xrpc/com.atproto.identity.resolveHandle?handle=' + encodeURIComponent(identity.handle));
+  assert.equal(resolved.did, identity.did, 'ATProto handle resolution mismatch');
+  const session = await request(base, '/xrpc/com.atproto.server.createSession', {
+    method:'POST', body:{identifier:identity.did,password}
+  });
+  assert.equal(session.did, identity.did);
+  assert.equal(session.handle, identity.handle);
+  assert.ok(typeof session.accessJwt === 'string' && session.accessJwt.length > 0, 'missing ATProto access token');
+  const record = {$type:'app.bsky.feed.post',text:'Disposable unified account acceptance',createdAt:new Date().toISOString()};
+  const posted = await request(base, '/xrpc/com.atproto.repo.createRecord', {
+    method:'POST', headers:{Authorization:'Bearer '+session.accessJwt},
+    body:{repo:identity.did,collection:'app.bsky.feed.post',record}
+  });
+  assert.ok(typeof posted.uri === 'string' && posted.uri.startsWith('at://'+identity.did+'/app.bsky.feed.post/'));
+  const rkey = posted.uri.split('/').pop();
+  assert.match(rkey,/^[a-zA-Z0-9._~:-]{1,512}$/);
+  assert.ok(typeof posted.cid === 'string' && posted.cid.length > 0);
+  const read = await request(base, '/xrpc/com.atproto.repo.getRecord?' + new URLSearchParams({repo:identity.did,collection:'app.bsky.feed.post',rkey}));
+  assert.equal(read.uri, posted.uri);
+  assert.equal(read.cid, posted.cid);
+  assert.deepEqual(read.value, record);
+  // This is a partial protocol usability proof, not hosted release certification.
+  return { ok:true, scope:'disposable-loopback', accountCompletion:true, apActorAndWebFinger:true, atHandleSessionAndRecord:true, apWriteAndRemoteFederation:false };
+}
+// Reuse the bounded, owner-only, no-follow runtime file reader. The approved
+// synthetic challenge and bearer are credentials even in a disposable proof.
+function readEnrollmentFile(filename) {
+  const value = JSON.parse(readOwnerOnlyFile(filename));
+  assert.ok(value && Object.getPrototypeOf(value) === Object.prototype &&
+    Object.keys(value).sort().join(',') === 'email,enrollment,password,username', 'invalid enrollment file');
+  return value;
+}
+module.exports = {run, validateIdentity, origin, readEnrollmentFile};
+if (require.main === module) {
+  (async () => {
+    const env = process.env;
+    assert.equal(env.UNIFIED_DISPOSABLE_CONFIRMATION, 'confirmed-disposable');
+    assert.ok(!env.UNIFIED_SEED_REDIS || env.UNIFIED_SEED_REDIS === 'false', 'Redis seeding forbidden');
+    assert.ok(env.UNIFIED_ENROLLMENT_FILE, 'approved synthetic enrollment file required');
+    const config = readEnrollmentFile(env.UNIFIED_ENROLLMENT_FILE);
+    // The challenge is request-bound; the operator must prepare a matching
+    // disposable enrollment rather than silently minting a new identity.
+    const result = await run({base:env.UNIFIED_BACKEND_BASE,confirmed:env.UNIFIED_DISPOSABLE_CONFIRMATION,
+      enrollment:config.enrollment,username:config.username,email:config.email,password:config.password});
+    console.log(JSON.stringify(result));
+  })().catch(() => { console.error('Unified acceptance failed; reconcile before retrying. No response bodies or credentials logged.'); process.exitCode=1; });
+}

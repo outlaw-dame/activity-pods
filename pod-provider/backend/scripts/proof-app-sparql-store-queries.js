@@ -121,12 +121,13 @@ const check = (label, ok, detail = '') => {
     // The production path: listReadableResources with the store queries forwarded to the real triplestore service,
     // and the authorization and container lookups answered as the SAI services would for this Pod
     const perResourceChecks = [];
-    const ctxFor = appUri => ({
+    const ctxFor = (appUri, scope = 'interop:All') => ({
       call: async (action, params, opts) => {
         switch (action) {
           case 'data-authorizations.getForApp':
             return [
               {
+                'interop:scopeOfAuthorization': scope,
                 'interop:grantee': appUri,
                 'interop:dataOwner': POD,
                 'interop:accessMode': 'acl:Read',
@@ -145,8 +146,8 @@ const check = (label, ok, detail = '') => {
         }
       }
     });
-    const readable = async appUri =>
-      listReadableResources(ctxFor(appUri), {
+    const readable = async (appUri, scope) =>
+      listReadableResources(ctxFor(appUri, scope), {
         appUri,
         podOwner: POD,
         dataset: DATASET,
@@ -159,6 +160,9 @@ const check = (label, ok, detail = '') => {
       JSON.stringify(granted.resources) === JSON.stringify([NOTE, PRIVATE, DEEP].sort()) && perResourceChecks.length === 0,
       `${JSON.stringify(granted.resources)}, ${perResourceChecks.length} per-resource checks`
     );
+    const selected = await readable(APP, 'interop:SelectedFromRegistry');
+    check('selected SAI scope cannot use the inherited container ACL shortcut',
+      selected.resources.length === 0 && selected.containerOf.size === 0 && perResourceChecks.length === 0);
     const other = await readable(OTHER_APP);
     check(
       'and not for another application, whose resources each go to a per-resource check',

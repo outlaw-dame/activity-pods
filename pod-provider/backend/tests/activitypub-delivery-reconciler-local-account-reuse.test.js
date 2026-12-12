@@ -47,7 +47,8 @@ test('reconcileActivity resolves accepted local accounts once in a batch and reu
         throw new Error('heavy actor materialization path must not be used');
       }
       if (action === 'activitypub.actor.get') {
-        expect(params).toEqual({ actorUri: REMOTE, webId: 'system' });
+        // Fetched as the sender, so the fetch can be signed for authorized-fetch servers.
+        expect(params).toEqual({ actorUri: REMOTE, webId: 'https://pods.example/alice' });
         return {
           id: REMOTE,
           inbox: `${REMOTE}/inbox`,

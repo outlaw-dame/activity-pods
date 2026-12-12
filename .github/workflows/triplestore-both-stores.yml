@@ -19,6 +19,7 @@ on:
       - 'pod-provider/backend/scripts/proof-app-sparql-store-queries.js'
       - 'pod-provider/backend/scripts/proof-collective-fuseki.js'
       - 'pod-provider/backend/scripts/proof-collective-consent-fence.js'
+      - 'pod-provider/backend/scripts/proof-sai-resource-atomicity.js'
       # postinstall runs these, and they change the SemApps code the proofs exercise
       - 'pod-provider/backend/scripts/patch-semapps-*.js'
       - 'pod-provider/backend/package.json'
@@ -80,8 +81,15 @@ jobs:
           git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
           git config --global url."https://github.com/".insteadOf "git@github.com:"
           sed -i 's#ssh://git@github.com/#https://github.com/#g; s#git+ssh://git@github.com/#git+https://github.com/#g; s#git@github.com:#https://github.com/#g' yarn.lock
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends libvips-dev pkg-config build-essential python3
+          # A partial apt index must not be accepted as a successful refresh.
+          for attempt in 1 2 3; do
+            if sudo apt-get -o Acquire::Retries=2 -o APT::Update::Error-Mode=any update && \
+              sudo apt-get -o Acquire::Retries=2 install -y --no-install-recommends libvips-dev pkg-config build-essential python3; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then exit 1; fi
+            sleep $(( 5 * attempt * attempt ))
+          done
           for attempt in 1 2 3; do
             yarn install && exit 0
             [ "$attempt" -eq 3 ] && exit 1
@@ -135,6 +143,9 @@ jobs:
           node scripts/proof-collective-fuseki.js prepare
           node scripts/proof-collective-consent-fence.js prepare
 
+      - name: Atomic SAI resource mutation primitive
+        run: node scripts/proof-sai-resource-atomicity.js prepare
+
       - name: Replace the store container, keeping only the data folder
         # A new container, not a restart: a restart would keep the old container's own layer and the image's
         # anonymous volume, so the writes could survive without ever reaching the data folder.
@@ -159,6 +170,9 @@ jobs:
           set -euo pipefail
           node scripts/proof-collective-fuseki.js verify
           node scripts/proof-collective-consent-fence.js verify
+
+      - name: Verify atomic SAI mutation after store replacement
+        run: node scripts/proof-sai-resource-atomicity.js verify
 
       - name: Store logs on failure
         if: failure()
@@ -203,8 +217,15 @@ jobs:
           git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
           git config --global url."https://github.com/".insteadOf "git@github.com:"
           sed -i 's#ssh://git@github.com/#https://github.com/#g; s#git+ssh://git@github.com/#git+https://github.com/#g; s#git@github.com:#https://github.com/#g' yarn.lock
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends libvips-dev pkg-config build-essential python3
+          # A partial apt index must not be accepted as a successful refresh.
+          for attempt in 1 2 3; do
+            if sudo apt-get -o Acquire::Retries=2 -o APT::Update::Error-Mode=any update && \
+              sudo apt-get -o Acquire::Retries=2 install -y --no-install-recommends libvips-dev pkg-config build-essential python3; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then exit 1; fi
+            sleep $(( 5 * attempt * attempt ))
+          done
           for attempt in 1 2 3; do
             yarn install && exit 0
             [ "$attempt" -eq 3 ] && exit 1
@@ -227,6 +248,10 @@ jobs:
           provenance: false
           tags: activitypods-oxigraph:check
           cache-from: type=gha,scope=oxigraph
+
+      - name: Verify Oxigraph interrupted dataset creation and reopen
+        working-directory: .
+        run: pod-provider/oxigraph/smoke-test.sh activitypods-oxigraph:check
 
       - name: Start Fuseki (primary) and our Oxigraph (mirror)
         run: |

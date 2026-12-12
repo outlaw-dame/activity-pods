@@ -215,6 +215,13 @@ describe('ADSP P1 Moleculer fabric configuration', () => {
     expect(resolveServicePatterns('p1-probe')).toEqual(['p1-fixtures/services/*.service.js']);
   });
 
+  test('an ATProto repository shard process loads only the repository service', () => {
+    expect(resolveServicePatterns('atproto-repo')).toEqual(['services/core/atproto-repo.service.mts']);
+    expect(createMoleculerFabricConfig({ SEMAPPS_MOLECULER_SERVICE_GROUP: 'atproto-repo' }).serviceGroup).toBe(
+      'atproto-repo'
+    );
+  });
+
   test('launcher maps child signal termination to conventional process exit status without self-signalling', () => {
     expect(childExitCode(0, null)).toBe(0);
     expect(childExitCode(null, 'SIGINT')).toBe(130);

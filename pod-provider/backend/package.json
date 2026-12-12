@@ -12,7 +12,7 @@
   "scripts": {
     "dev": "node scripts/run-moleculer-fabric.js --repl --hot",
     "start": "node scripts/run-moleculer-fabric.js",
-    "postinstall": "node scripts/patch-semapps-activitypub-local-delivery.js && node scripts/patch-semapps-activitypub-local-delivery-phase9.js && node scripts/patch-semapps-ldp-local-registry-bootstrap.js && node scripts/patch-semapps-ldp-special-endpoint-race.js && node scripts/patch-semapps-solid-bootstrap-ordering.js && node scripts/patch-semapps-ldp-single-resource-wait.js &&  node scripts/patch-semapps-jsonld-distributed-context-cache.js && node scripts/patch-semapps-ontologies-distributed-cache.js && node scripts/patch-semapps-jsonld-distributed-locality.js && node scripts/patch-semapps-ldp-distributed-semantic-locality.js && node scripts/patch-semapps-activitypub-inbox-side-effects.js && node scripts/patch-semapps-sync-create-reuse-dataset.js && node scripts/patch-semapps-activitypub-combined-local-write.js && node scripts/patch-semapps-ldp-tag-before-created-event.js && node scripts/patch-semapps-activitypub-inbound-combined-write.js && node scripts/patch-oidc-provider-solid-token.js",
+    "postinstall": "node scripts/patch-semapps-activitypub-local-delivery.js && node scripts/patch-semapps-activitypub-local-delivery-phase9.js && node scripts/patch-semapps-ldp-local-registry-bootstrap.js && node scripts/patch-semapps-ldp-special-endpoint-race.js && node scripts/patch-semapps-solid-bootstrap-ordering.js && node scripts/patch-semapps-ldp-single-resource-wait.js &&  node scripts/patch-semapps-jsonld-distributed-context-cache.js && node scripts/patch-semapps-ontologies-distributed-cache.js && node scripts/patch-semapps-jsonld-distributed-locality.js && node scripts/patch-semapps-ldp-distributed-semantic-locality.js && node scripts/patch-semapps-activitypub-inbox-side-effects.js && node scripts/patch-semapps-sync-create-reuse-dataset.js && node scripts/patch-semapps-activitypub-combined-local-write.js && node scripts/patch-semapps-ldp-tag-before-created-event.js && node scripts/patch-semapps-activitypub-inbound-combined-write.js && node scripts/patch-semapps-activitypub-remote-federation.js && node scripts/patch-oidc-provider-solid-token.js",
     "test": "NODE_ENV=test node scripts/run-moleculer-fabric.js --repl --hot",
     "typecheck": "sh scripts/typecheck.sh",
     "test:unit": "cd ../.. && node tests/node_modules/.bin/jest --testEnvironment=node --roots=pod-provider/backend/tests",
@@ -44,7 +44,16 @@
   },
   "dependencies": {
     "@2toad/profanity": "^3.3.0",
+    "@atproto/car": "^0.1.1",
+    "@atproto/common-web": "^0.5.22",
+    "@atproto/crypto": "^0.5.9",
+    "@atproto/lex-cbor": "^0.1.12",
+    "@atproto/lex-data": "^0.1.12",
+    "@atproto/lex-json": "^0.2.0",
+    "@atproto/repo": "~0.12.1",
+    "@atproto/syntax": "^0.8.0",
     "@hpke/core": "^1.9.0",
+    "@noble/ciphers": "2.1.1",
     "@noble/curves": "^2.0.1",
     "@noble/hashes": "^2.2.0",
     "@rdfjs/formats": "4.0.0",
@@ -70,13 +79,14 @@
     "@types/archiver": "6.0.2",
     "@types/rdfjs__formats": "^4.0.1",
     "archiver": "^7.0.1",
+    "better-sqlite3": "^12.6.2",
     "dotenv-flow": "^3.2.0",
     "fastest-levenshtein": "^1.0.16",
-    "handlebars": "^4.7.7",
+    "handlebars": "4.7.10",
     "ioredis": "^4.27.0",
     "jose": "^5.1.1",
-    "lodash": "4.17.21",
-    "markdown-it": "^14.1.1",
+    "lodash": "4.18.0",
+    "markdown-it": "14.3.3",
     "moleculer": "^0.14.19",
     "moleculer-bull": "0.2.8",
     "moleculer-repl": "^0.6.6",
@@ -91,9 +101,119 @@
     "ulid": "^3.0.2",
     "unicode-confusables": "^0.1.1",
     "url-join": "^4.0.1",
-    "ws": "^8.17.0"
+    "ws": "8.23.0",
+    "xmldom": "npm:@xmldom/xmldom@0.9.12"
   },
   "engines": {
     "node": ">=22.18.0"
+  },
+  "resolutions": {
+    "**/fast-uri": "3.1.9",
+    "**/koa": "2.16.4",
+    "**/tar-fs": "2.1.4",
+    "**/immutable": "3.8.4",
+    "**/underscore": "1.13.8",
+    "**/body-parser": "1.20.9",
+    "**/postcss": "8.5.18",
+    "**/source-map-js": "1.2.2",
+    "**/linkify-it": "5.0.2",
+    "**/foreground-child/cross-spawn": "7.1.1",
+    "**/cheerio/undici": "7.30.1",
+    "**/oidc-provider/nanoid": "5.1.16",
+    "**/postcss/nanoid": "3.3.18",
+    "**/archiver-utils/glob": "10.5.0",
+    "**/readdir-glob/minimatch": "5.1.8",
+    "**/moleculer-web/path-to-regexp": "3.3.0",
+    "**/@koa/router/path-to-regexp": "6.3.0",
+    "**/@semapps/ldp/path-to-regexp": "6.3.0",
+    "**/lodash": "4.18.0",
+    "**/@semapps/auth/bcrypt": "6.0.0",
+    "**/request/form-data": "2.5.6",
+    "**/optimist/minimist": "0.2.4",
+    "**/moleculer-mail/nodemailer": "10.0.6",
+    "**/@digitalbazaar/http-client/undici": "6.29.1",
+    "**/node-forge": "1.4.1",
+    "**/xmldom": "npm:@xmldom/xmldom@0.9.12",
+    "**/@comunica/actor-http-native/parse-link-header": "2.0.0",
+    "**/external-editor/tmp": "0.2.7",
+    "**/@semapps/ldp/sharp": "0.35.6",
+    "**/moleculer-web/@fastify/busboy": "3.2.7",
+    "**/email-templates/juice": "11.1.1",
+    "**/zod": "4.6.7"
+  },
+  "overrides": {
+    "handlebars": "$handlebars",
+    "lodash": "$lodash",
+    "koa": "2.16.4",
+    "fast-uri": "3.1.9",
+    "tar-fs": "2.1.4",
+    "immutable": "3.8.4",
+    "underscore": "1.13.8",
+    "body-parser": "1.20.9",
+    "postcss": {
+      ".": "8.5.18",
+      "nanoid": "3.3.18"
+    },
+    "source-map-js": "1.2.2",
+    "linkify-it": "5.0.2",
+    "foreground-child": {
+      "cross-spawn": "7.1.1"
+    },
+    "cheerio": {
+      "undici": "7.30.1"
+    },
+    "oidc-provider": {
+      "nanoid": "5.1.16"
+    },
+    "archiver-utils": {
+      "glob": {
+        ".": "10.5.0",
+        "minimatch": "9.0.9"
+      }
+    },
+    "readdir-glob": {
+      "minimatch": "5.1.8"
+    },
+    "moleculer-web": {
+      "path-to-regexp": "3.3.0",
+      "@fastify/busboy": "3.2.7"
+    },
+    "@koa/router": {
+      "path-to-regexp": "6.3.0"
+    },
+    "@semapps/ldp": {
+      "path-to-regexp": "6.3.0",
+      "sharp": "0.35.6"
+    },
+    "@semapps/auth": {
+      "bcrypt": "6.0.0"
+    },
+    "request": {
+      "form-data": "2.5.6"
+    },
+    "optimist": {
+      "minimist": "0.2.4"
+    },
+    "moleculer-mail": {
+      "nodemailer": "10.0.6"
+    },
+    "@digitalbazaar/http-client": {
+      "undici": "6.29.1"
+    },
+    "node-forge": "1.4.1",
+    "xmldom": "$xmldom",
+    "@comunica/actor-http-native": {
+      "parse-link-header": "2.0.0"
+    },
+    "external-editor": {
+      "tmp": "0.2.7"
+    },
+    "email-templates": {
+      "juice": "11.1.1"
+    },
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@did-plc/lib": "^1.0.0"
   }
 }

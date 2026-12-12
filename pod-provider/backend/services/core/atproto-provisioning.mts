@@ -1,10 +1,31 @@
 import crypto from 'crypto';
 import moleculer from 'moleculer';
-import { resolvePlcDirectory, allowMockAtprotoIdentity } from '../../utils/atproto-plc-directory-policy.mts';
+import {
+  resolvePlcDirectory,
+  allowMockAtprotoIdentity,
+  plcSubmissionEnabled
+} from '../../utils/atproto-plc-directory-policy.mts';
 import { requireVerifiedManagedRepoProof } from '../../utils/atproto-managed-repo-proof-policy.mts';
 import type { VerifiedManagedRepoProof } from '../../utils/atproto-managed-repo-proof-policy.mts';
+import { callRepo } from '../../lib/atproto-repo/repo-router.mts';
+import type { RouterBroker } from '../../lib/atproto-repo/repo-router.mts';
+import paperReleaseMode from '../../utils/paper-release-mode.js';
 
 const { MoleculerError } = moleculer.Errors;
+
+/**
+ * The production lock on new ATProto identities. Outside production it is open (development and tests). In production
+ * it is open only for the ordinary provider on a verified hosted-staging deployment: PAPER_RELEASE_MODE=hosted-staging
+ * with an unexpired staging authorization signed by the staging operator key for this exact Railway project and
+ * environment (utils/paper-release-mode.js isHostedStagingProvider, re-checked on every call). That check allows the
+ * provider's own triplestore admin password, which the normal backend needs to create each Pod's dataset; every other
+ * hosted-staging refusal applies. Every other production deployment stays locked until the production release
+ * (firehose) phase.
+ */
+export function atprotoProvisioningReleased(env: NodeJS.ProcessEnv = process.env): boolean {
+  if (env.NODE_ENV !== 'production') return true;
+  return paperReleaseMode.isHostedStagingProvider({ env });
+}
 
 // ATProto handle syntax (RFC-1035 hostname, ≥2 labels, TLD does not start
 // with a digit). See https://atproto.com/specs/handle
@@ -96,6 +117,12 @@ interface PlcSubmitResult {
 /** Options of a Moleculer call, as the service passes them. */
 interface CallOptions {
   meta?: Record<string, unknown>;
+  nodeID?: string;
+}
+/** What atproto-repo.createRepo and verifyRepo answer. */
+interface RepoHeadResult {
+  cid: string;
+  rev: string;
 }
 /** The parameters of atproto-provisioning.provisionForAccount. */
 interface ProvisionParams {
@@ -118,8 +145,6 @@ type CallContext = Pick<ProvisioningContext, 'call'>;
 /** The service's settings. */
 interface ProvisioningSettings {
   internalBearerToken: string;
-  repoBootstrapRootCid: string;
-  repoBootstrapRev: string;
   localPdsBaseUrl: string;
   handleDomain: string;
   plcDirectoryUrl: string;
@@ -165,6 +190,7 @@ interface ProvisionResult {
 /** The parts of the service the action, the methods and started() use. */
 interface ProvisioningServiceThis {
   settings: ProvisioningSettings;
+  broker: RouterBroker;
   logger: { info: (message: string) => void; warn: (message: string) => void };
   _buildKeyMeta: (webId: string) => { dataset: string; webId: string };
   _signingCallMeta: () => CallOptions;
@@ -206,8 +232,6 @@ export const AtprotoProvisioningService = {
 
   settings: {
     internalBearerToken: process.env.ACTIVITYPODS_TOKEN || '',
-    repoBootstrapRootCid: process.env.ATPROTO_REPO_BOOTSTRAP_ROOT_CID || 'bafyreigenesisplaceholder',
-    repoBootstrapRev: process.env.ATPROTO_REPO_BOOTSTRAP_REV || '0',
     // Local PDS endpoint for Pod-bound, locally managed AT identities.
     // Defaults to the Pod origin derived from the account's WebID. An explicit
     // override (e.g. when the sidecar is exposed on a different host) is
@@ -220,7 +244,8 @@ export const AtprotoProvisioningService = {
     // need to be resolvable on plc.directory or via real DNS+HTTPS.
     allowMockAtprotoIdentity:
       allowMockAtprotoIdentity(),
-    plcSubmissionEnabled: process.env.APODS_ATPROTO_ENABLE_PLC_SUBMISSION === 'true'
+    // On by default; APODS_ATPROTO_ENABLE_PLC_SUBMISSION=false is the escape hatch.
+    plcSubmissionEnabled: plcSubmissionEnabled()
   },
 
   actions: {
@@ -247,7 +272,7 @@ export const AtprotoProvisioningService = {
         // point, even when neither HTTP signup facade is called. Apply the
         // current production release fuse BEFORE any binding lookup, key
         // generation, PLC submission or other irreversible side effect.
-        if (process.env.NODE_ENV === 'production') {
+        if (!atprotoProvisioningReleased()) {
           throw new MoleculerError(
             'Managed ATProto repository creation is not released for new accounts',
             503,
@@ -307,7 +332,14 @@ export const AtprotoProvisioningService = {
             );
           }
 
-          if (!existing.repoInitialized || !existing.repoRootCid || !existing.repoRev) {
+          // A binding bootstrapped with the old placeholder (development data from before the repository service) has
+          // no repository: give it a real genesis commit.
+          if (
+            !existing.repoInitialized ||
+            !existing.repoRootCid ||
+            !existing.repoRev ||
+            existing.repoRootCid === 'bafyreigenesisplaceholder'
+          ) {
             await this.initializeRepoState(ctx, {
               canonicalAccountId,
               did: existing.atprotoDid,
@@ -742,6 +774,25 @@ export const AtprotoProvisioningService = {
     },
 
     _assertHandleSafeForEnvironment(this: ProvisioningServiceThis, handle: string) {
+      // On the verified hosted-staging provider every handle lives under the signed staging handle domain
+      // (APODS_ATPROTO_HANDLE_DOMAIN, which the staging authorization's origins.handleDomain pins), where the
+      // operator's wildcard DNS points at this provider and /.well-known/atproto-did answers by Host. The rule
+      // follows the deployment's mode, not a fresh read of its authorization: the release lock admitted this
+      // provisioning on that authorization, which can lapse or be withdrawn before the handle is checked, and a
+      // stricter handle rule on a hosted-staging deployment is never wrong.
+      if (
+        (process.env.NODE_ENV === 'production' && process.env.PAPER_RELEASE_MODE === 'hosted-staging') ||
+        paperReleaseMode.isHostedStagingProvider()
+      ) {
+        const domain = String(process.env.APODS_ATPROTO_HANDLE_DOMAIN || '');
+        if (!domain || !handle.endsWith(`.${domain}`) || handle.slice(0, -domain.length - 1).includes('.')) {
+          throw new MoleculerError(
+            'On hosted staging an AT handle must be one label under the staging handle domain',
+            400,
+            'ATPROTO_HANDLE_OUTSIDE_STAGING_DOMAIN'
+          );
+        }
+      }
       if (this.settings.allowMockAtprotoIdentity) return;
       const tld = handle.split('.').pop();
       if (RESERVED_DEV_TLDS.has(tld)) {
@@ -861,10 +912,12 @@ export const AtprotoProvisioningService = {
     },
 
     _requiresVerifiedManagedRepo() {
-      // Production always requires real signed repository evidence. The
-      // production signup release fuse is closed while the full PDS, PG/Jena
-      // and SAI integration remains non-activated.
-      return process.env.NODE_ENV === 'production' ||
+      // The disposable managed-repository proof (a non-activated candidate) is
+      // used only where a test asks for it. A locked production deployment
+      // never reaches here (the release lock refuses first); a released one
+      // (hosted staging) uses the real per-Pod repository service, whose
+      // genesis is signed and read back with verifyRepoCar.
+      return (process.env.NODE_ENV === 'production' && !atprotoProvisioningReleased()) ||
         process.env.APODS_ATPROTO_REQUIRE_VERIFIED_REPO === 'true';
     },
 
@@ -921,9 +974,8 @@ export const AtprotoProvisioningService = {
 
     async initializeRepoState(this: ProvisioningServiceThis, ctx: CallContext, { canonicalAccountId, did, handle }: RepoIdentity) {
       // Fail before any helper, provider RPC, RDF write or optional test flag.
-      // A future production release must replace this barrier only after
-      // the one-writer PG/Jena/SAI completion gate is fully accepted.
-      if (process.env.NODE_ENV === 'production') {
+      // Open only where the release lock is (hosted staging); production stays locked.
+      if (!atprotoProvisioningReleased()) {
         throw new MoleculerError(
           'Verified ATProto PDS repository bootstrap is unavailable',
           503,
@@ -949,20 +1001,32 @@ export const AtprotoProvisioningService = {
         };
       }
 
-      // Transitional NON-PRODUCTION fixture, NEVER evidence that a real
-      // signed PDS exists. Preserve until dependent test harnesses migrate.
+      // The Pod's real repository: a signed genesis commit in the atproto-repo shard that owns the DID, read back and
+      // verified (verifyRepoCar) by that service before it answers. Production stays locked above, except hosted staging.
+      if (typeof did !== 'string' || !did) {
+        throw new MoleculerError('Repository bootstrap needs a DID', 500, 'ATPROTO_BINDING_INVALID');
+      }
+      const head = await callRepo<RepoHeadResult>(this.broker, ctx, 'createRepo', {
+        did,
+        canonicalAccountId,
+        ...(handle ? { handle } : {})
+      });
       await ctx.call('identitybindings.upsertRepoBootstrap', {
-        canonicalAccountId, did, handle,
+        canonicalAccountId,
+        did,
+        handle,
         repoInitialized: true,
-        rootCid: this.settings.repoBootstrapRootCid,
-        rev: this.settings.repoBootstrapRev
+        rootCid: head.cid,
+        rev: head.rev
       });
 
       return {
-        ok: true, fixtureOnly: true,
-        canonicalAccountId, did, handle,
-        rootCid: this.settings.repoBootstrapRootCid,
-        rev: this.settings.repoBootstrapRev
+        ok: true,
+        canonicalAccountId,
+        did,
+        handle,
+        rootCid: head.cid,
+        rev: head.rev
       };
     },
 
@@ -972,7 +1036,8 @@ export const AtprotoProvisioningService = {
       { canonicalAccountId, binding, didMethod }: { canonicalAccountId: string; binding: Binding; didMethod: DidMethod }
     ) {
       // No production readiness may depend on a synthetic provider fixture.
-      if (process.env.NODE_ENV === 'production') {
+      // Hosted staging verifies against the real repository service below.
+      if (!atprotoProvisioningReleased()) {
         throw new MoleculerError(
           'Verified ATProto PDS repository readiness is unavailable',
           503,
@@ -1088,6 +1153,18 @@ export const AtprotoProvisioningService = {
             500,
             'ATPROTO_LOCAL_PDS_URL_DRIFT'
           );
+        }
+        // Read the repository back: the whole CAR must verify against the DID's commit key, and its head can only
+        // have moved forward from the bootstrap revision the binding recorded.
+        if (!this._requiresVerifiedManagedRepo()) {
+          const verified = await callRepo<RepoHeadResult>(this.broker, ctx, 'verifyRepo', { did: binding.atprotoDid });
+          if (typeof verified?.rev !== 'string' || verified.rev < binding.repoRev) {
+            throw new MoleculerError(
+              'Repository read-back does not match the identity binding',
+              500,
+              'ATPROTO_REPO_BINDING_MISMATCH'
+            );
+          }
         }
       }
     }

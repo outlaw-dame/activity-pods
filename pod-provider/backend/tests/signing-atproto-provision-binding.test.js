@@ -38,6 +38,28 @@ function provision(ctx) {
 }
 
 describe('signing.provisionAtprotoIdentity account binding', () => {
+  // Mock identities exist only where real PLC submission (on by default) is switched off.
+  let savedPlcSubmission;
+  beforeAll(() => {
+    savedPlcSubmission = process.env.APODS_ATPROTO_ENABLE_PLC_SUBMISSION;
+    process.env.APODS_ATPROTO_ENABLE_PLC_SUBMISSION = 'false';
+  });
+  afterAll(() => {
+    if (savedPlcSubmission === undefined) delete process.env.APODS_ATPROTO_ENABLE_PLC_SUBMISSION;
+    else process.env.APODS_ATPROTO_ENABLE_PLC_SUBMISSION = savedPlcSubmission;
+  });
+
+  test('is refused while real PLC submission is on (the default)', async () => {
+    delete process.env.APODS_ATPROTO_ENABLE_PLC_SUBMISSION;
+    try {
+      const ctx = makeCtx({ canonicalAccountId: ACCOUNT });
+      await expect(provision(ctx)).rejects.toMatchObject({ code: 403, type: 'MOCK_IDENTITY_DISABLED' });
+      expect(ctx.calls).toEqual([]);
+    } finally {
+      process.env.APODS_ATPROTO_ENABLE_PLC_SUBMISSION = 'false';
+    }
+  });
+
   test('is refused in production, where real accounts go through PLC provisioning', async () => {
     const before = process.env.NODE_ENV;
     process.env.NODE_ENV = 'production';

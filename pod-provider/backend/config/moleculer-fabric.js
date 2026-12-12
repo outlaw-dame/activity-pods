@@ -6,6 +6,9 @@ const MODE_SINGLE = 'single';
 const MODE_DISTRIBUTED = 'distributed';
 const GROUP_POD_CELL = 'pod-cell';
 const GROUP_P1_PROBE = 'p1-probe';
+// A dedicated ATProto repository shard process (services/core/atproto-repo.service.mts): it owns one shard's volume
+// (ATPROTO_REPO_SHARD_ID) and is reached by pod-cell replicas over the transporter.
+const GROUP_ATPROTO_REPO = 'atproto-repo';
 
 // Moleculer 0.14.34 defaults to a 10s heartbeat and 30s timeout, and checks
 // remote nodes only once per timeout. Because expiry is tested with `>` rather
@@ -63,7 +66,7 @@ function parseMode(value) {
 
 function parseServiceGroup(value) {
   const group = optionalString(value) || GROUP_POD_CELL;
-  if (group !== GROUP_POD_CELL && group !== GROUP_P1_PROBE) {
+  if (group !== GROUP_POD_CELL && group !== GROUP_P1_PROBE && group !== GROUP_ATPROTO_REPO) {
     throw new Error(`Unsupported Moleculer service group: ${group}`);
   }
   return group;
@@ -146,6 +149,7 @@ function resolveServicePatterns(group) {
     // docs/typescript.md); Moleculer's glob 7 expands the braces.
     return ['services/*.{js,mts}', 'services/!(utils)/**/*.{js,mts}'];
   }
+  if (group === GROUP_ATPROTO_REPO) return ['services/core/atproto-repo.service.mts'];
   return ['p1-fixtures/services/*.service.js'];
 }
 
@@ -191,6 +195,7 @@ module.exports = {
   MODE_DISTRIBUTED,
   GROUP_POD_CELL,
   GROUP_P1_PROBE,
+  GROUP_ATPROTO_REPO,
   createMoleculerFabricConfig,
   resolveHeartbeatPolicy,
   resolveServicePatterns,

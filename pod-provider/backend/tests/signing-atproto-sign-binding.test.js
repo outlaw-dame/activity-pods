@@ -125,12 +125,25 @@ describe('signing.signAtprotoCommit signs only a commit for the bound DID', () =
     }
   });
 
-  test("signs the sidecar mock builder's JSON commit skeleton", async () => {
-    const bytes = Buffer.from(
-      JSON.stringify({ did: DID, version: 3, data: 'bafyreimockrootcid1', rev: '2', prev: null })
-    );
-    const result = await signCommit(bytes, { rev: '2' });
-    expect(verifies(commitKey.publicKeyPem, bytes, result.signatureBase64Url)).toBe(true);
+  test("signs the sidecar mock builder's JSON commit skeleton where mock identities exist", async () => {
+    // Mock identities exist only where real PLC submission (on by default) is switched off.
+    const before = process.env.APODS_ATPROTO_ENABLE_PLC_SUBMISSION;
+    process.env.APODS_ATPROTO_ENABLE_PLC_SUBMISSION = 'false';
+    try {
+      const bytes = Buffer.from(
+        JSON.stringify({ did: DID, version: 3, data: 'bafyreimockrootcid1', rev: '2', prev: null })
+      );
+      const result = await signCommit(bytes, { rev: '2' });
+      expect(verifies(commitKey.publicKeyPem, bytes, result.signatureBase64Url)).toBe(true);
+    } finally {
+      if (before === undefined) delete process.env.APODS_ATPROTO_ENABLE_PLC_SUBMISSION;
+      else process.env.APODS_ATPROTO_ENABLE_PLC_SUBMISSION = before;
+    }
+  });
+
+  test('refuses the mock JSON commit while real PLC submission is on (the default)', async () => {
+    const bytes = Buffer.from(JSON.stringify({ did: DID, version: 3, data: 'bafyreimockrootcid1', rev: '2', prev: null }));
+    await expect(signCommit(bytes, { rev: '2' })).rejects.toMatchObject({ code: 400 });
   });
 
   test('refuses the mock JSON commit in production', async () => {

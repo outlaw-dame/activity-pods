@@ -1,4 +1,5 @@
-import { findScopedRecord } from '../utils/sai-scoped-lookup.mts';
+import { requireLegacyWholeRegistrationAuthorization } from '../utils/sai-v23-policy.mts';
+import { findScopedRecord, exactScopedAppRecords, hasScopedAppIdentity, requireScopedAppContainer } from '../utils/sai-scoped-lookup.mts';
 import type { ScopedLookupService } from '../utils/sai-scoped-lookup.mts';
 import { ControlledContainerMixin, arrayOf } from '@semapps/ldp';
 import { MIME_TYPES } from '@semapps/mime-types';
@@ -103,8 +104,10 @@ export const DataAuthorizationsService = {
     // Get all the DataAuthorizations granted to an application
     async getForApp(this: DataAuthorizationsServiceThis, ctx: DataAuthorizationsContext) {
       const { appUri, podOwner } = ctx.params;
+      if (!hasScopedAppIdentity(podOwner, appUri)) return [];
 
-      const containerUri = await this.actions.getContainerUri({ webId: podOwner }, { parentCtx: ctx });
+      const storageRoot = await ctx.call('solid-storage.getUrl', { webId: podOwner }, { timeout: 5000 });
+      const containerUri = requireScopedAppContainer(await this.actions.getContainerUri({ webId: podOwner }, { parentCtx: ctx }), storageRoot, podOwner);
 
       const filteredContainer = await this.actions.list<LdResource>(
         {
@@ -118,7 +121,7 @@ export const DataAuthorizationsService = {
         { parentCtx: ctx }
       );
 
-      return arrayOf(filteredContainer['ldp:contains']);
+      return exactScopedAppRecords(filteredContainer['ldp:contains'], podOwner, appUri, 'dataOwner', storageRoot);
     },
     // Delete DataAuthorizations which are not linked anymore to an AccessNeed (may happen on app upgrade)
     async deleteOrphans(this: DataAuthorizationsServiceThis, ctx: DataAuthorizationsContext) {
@@ -143,6 +146,9 @@ export const DataAuthorizationsService = {
   hooks: {
     before: {
       async post(ctx: DataAuthorizationsContext) {
+        // Reject unsupported scopes before the consent fence or any ACL
+        // side effect. Migration imports are nonprojecting below.
+        if (ctx.meta.isMigration !== true) requireLegacyWholeRegistrationAuthorization(ctx.params.resource);
         await beforeSaiMutation(ctx, 'data-authorizations', ctx.params.resource, 'post');
         // For migration, we don't want to handle the following side-effects
         if (ctx.meta.isMigration === true) return;
@@ -202,16 +208,21 @@ export const DataAuthorizationsService = {
         });
       },
       async delete(this: DataAuthorizationsServiceThis, ctx: DataAuthorizationsContext) {
-        if (process.env.APODS_ATPROTO_SAI_NATIVE_FENCE_ENABLED !== 'true') return;
+        // Do not delete a selected-scope record through the old broad ACL
+        // remover, even when the ATProto-specific fence is disabled.
         const resource = await this.actions.get(
           { resourceUri: ctx.params.resourceUri, webId: 'system' },
           { parentCtx: ctx }
         );
-        await beforeSaiMutation(ctx, 'data-authorizations', resource, 'delete');
+        requireLegacyWholeRegistrationAuthorization(resource);
+        if (process.env.APODS_ATPROTO_SAI_NATIVE_FENCE_ENABLED === 'true') {
+          await beforeSaiMutation(ctx, 'data-authorizations', resource, 'delete');
+        }
       }
     },
     after: {
       async delete(ctx: DataAuthorizationsContext, res: DeleteResult) {
+        requireLegacyWholeRegistrationAuthorization(res.oldData);
         const podOwner = res.oldData['interop:dataOwner'];
         const appUri = res.oldData['interop:grantee'];
         const shapeTreeUri = res.oldData['interop:registeredShapeTree'];

@@ -1,7 +1,8 @@
-import { findScopedRecord } from '../utils/sai-scoped-lookup.mts';
+import { findScopedRecord, exactScopedAppRecords, hasScopedAppIdentity, requireScopedAppContainer } from '../utils/sai-scoped-lookup.mts';
 import type { ScopedLookupService } from '../utils/sai-scoped-lookup.mts';
 import { ControlledContainerMixin, arrayOf } from '@semapps/ldp';
 import { MIME_TYPES } from '@semapps/mime-types';
+import { accessAuthorizationRecord } from '../utils/sai-native-records.mts';
 import { beforeSaiMutation } from '../utils/atproto-sai-native-fence.mts';
 import type { SaiMutationContext } from '../utils/atproto-sai-native-fence.mts';
 
@@ -169,16 +170,10 @@ export const AccessAuthorizationsService = {
             accessAuthorizationsUris.push(
               await this.actions.post(
                 {
-                  resource: {
-                    type: 'interop:AccessAuthorization',
-                    'interop:grantedBy': podOwner,
-                    'interop:grantedWith': await ctx.call('auth-agent.getResourceUri', { webId: podOwner }),
-                    'interop:grantedAt': new Date().toISOString(),
-                    'interop:grantee': appUri,
-                    'interop:hasAccessNeedGroup': accessNeedGroupUri,
-                    'interop:hasDataAuthorization': dataAuthorizationsUris,
-                    'apods:hasSpecialRights': specialRightsUris
-                  },
+                  resource: accessAuthorizationRecord({
+                    podOwner, appUri, agentUri: await ctx.call('auth-agent.getResourceUri', { webId: podOwner }),
+                    groupUri: accessNeedGroupUri, dataAuthorizationUris: dataAuthorizationsUris, specialRightsUris
+                  }),
                   contentType: MIME_TYPES.JSON
                 },
                 { parentCtx: ctx }
@@ -196,8 +191,10 @@ export const AccessAuthorizationsService = {
     // Get all the AccessAuthorizations granted to an application
     async getForApp(this: AccessAuthorizationsServiceThis, ctx: AccessAuthorizationsContext) {
       const { appUri, podOwner } = ctx.params;
+      if (!hasScopedAppIdentity(podOwner, appUri)) return [];
 
-      const containerUri = await this.actions.getContainerUri({ webId: podOwner }, { parentCtx: ctx });
+      const storageRoot = await ctx.call('solid-storage.getUrl', { webId: podOwner }, { timeout: 5000 });
+      const containerUri = requireScopedAppContainer(await this.actions.getContainerUri({ webId: podOwner }, { parentCtx: ctx }), storageRoot, podOwner);
 
       const filteredContainer = await this.actions.list<LdResource>(
         {
@@ -211,7 +208,7 @@ export const AccessAuthorizationsService = {
         { parentCtx: ctx }
       );
 
-      return arrayOf(filteredContainer['ldp:contains']);
+      return exactScopedAppRecords(filteredContainer['ldp:contains'], podOwner, appUri, 'grantedBy', storageRoot);
     },
     // Get the AccessAuthorization linked with an AccessNeedGroup
     async getByAccessNeedGroup(this: AccessAuthorizationsServiceThis, ctx: AccessAuthorizationsContext) {

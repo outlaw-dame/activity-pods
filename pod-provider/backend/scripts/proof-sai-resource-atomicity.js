@@ -298,6 +298,10 @@ const delegatedRequest = { parentGrant:parentPlan.rows[0].grant.slice(1,-1),data
 const delegatedInput = { expectedRevision:2, operationId:operation(23),grantor,parentModes,request:delegatedRequest,
   context:{authenticatedWebId:grantor,verifiedGranteeType:'interop:SocialAgent',verifiedGranteeWebId:child,parentCurrent:true} };
 const delegatedPlan = compileScopedDelegatedGrant(delegatedEvidence,delegatedInput);
+const versionInput={revision:3,grantee:grantor,accessModes:parentModes,
+  delegation:{grantor,child:{grantee:child,accessModes:['acl:Read']}}};
+const version=compileImmutableScopedGrantCandidate(delegatedEvidence,versionInput);
+const versionGraph='<urn:apods:sai:immutable-grant-candidates:v1>';
 async function delegationPrepare() {
   assert.equal(await runScopedRequest(executionStore,delegatedEvidence,parentRequest),'committed-current');
   // No owner opt-in: even an otherwise valid child plan at the current revision refuses.
@@ -308,6 +312,12 @@ async function delegationPrepare() {
   await Promise.all([executeScopedTransaction(executionStore,delegatedPlan),executeScopedTransaction(executionStore,competing)]);
   assert.equal(Number(await applied(delegatedPlan))+Number(await applied(competing)),1);
   assert.equal(await ask(delegatedPlan.childGrant+' interop:delegationOfGrant '+parentPlan.rows[0].grant),true);
+  const stale=compileImmutableScopedGrantCandidate(delegatedEvidence,{...versionInput,revision:2});
+  await update(stale.update);
+  assert.equal((await query(stale.recordedQuery)).boolean,false);
+  await Promise.all([update(version.update),update(version.update)]);
+  assert.equal((await query(version.recordedQuery)).boolean,true);
+  assert.equal((await query(version.currentQuery)).boolean,true);
 }
 async function delegationVerify() {
   const competing=compileScopedDelegatedGrant(delegatedEvidence,{...delegatedInput,operationId:operation(24)});
@@ -318,21 +328,23 @@ async function delegationVerify() {
   assert.equal(snapshot.child.grantUri,delegatedPlan.childGrant.slice(1,-1));
   assert.equal(snapshot.child.parentGrantUri,snapshot.grantUri);
   assert.deepEqual(snapshot.child.accessModes,['acl:Read']);
-  const versionInput={revision:3,grantee:grantor,accessModes:parentModes,
-    delegation:{grantor,child:{grantee:child,accessModes:['acl:Read']}}};
-  const version=compileImmutableScopedGrantCandidate(delegatedEvidence,versionInput);
-  const versionGraph='<urn:apods:sai:immutable-grant-candidates:v1>';
+  // The immutable candidate was written before the store restart.
   assert.notEqual(version.grantUri,snapshot.grantUri);
   assert.notEqual(version.childGrantUri,snapshot.child.grantUri);
-  const stale=compileImmutableScopedGrantCandidate(delegatedEvidence,{...versionInput,revision:2});
-  await update(stale.update);
-  assert.equal((await query(stale.recordedQuery)).boolean,false);
-  await Promise.all([update(version.update),update(version.update)]);
   assert.equal((await query(version.recordedQuery)).boolean,true);
   assert.equal((await query(version.currentQuery)).boolean,true);
   assert.equal(await ask('GRAPH '+versionGraph+' { '+iri(version.childGrantUri)+' interop:delegationOfGrant '+iri(version.grantUri)+' }'),true);
   assert.equal(await ask(iri(version.grantUri)+' ?p ?o'),false);
   assert.equal(await ask('GRAPH '+graph+' { '+iri(version.grantUri)+' ?p ?o }'),false);
+  // An unexpected predicate must never be overwritten by a repeat issuance.
+  const corrupt=iri(version.grantUri)+' proof:foreign "preserve" .';
+  await update('INSERT DATA { GRAPH '+versionGraph+' { '+corrupt+' } }');
+  assert.equal((await query(version.recordedQuery)).boolean,false);
+  await update(version.update);
+  assert.equal((await query(version.recordedQuery)).boolean,false);
+  assert.equal(await ask('GRAPH '+versionGraph+' { '+corrupt+' }'),true);
+  await update('DELETE DATA { GRAPH '+versionGraph+' { '+corrupt+' } }');
+  assert.equal((await query(version.currentQuery)).boolean,true);
   // Contradictory child RDF must not be published as current grant evidence.
   const contradictory=delegatedPlan.childGrant+' proof:foreign "preserve" .';
   await update('INSERT DATA { '+contradictory+' }');

@@ -78,7 +78,10 @@ export const REPO_MIGRATIONS: readonly RepoMigration[] = Object.freeze([
   }
 ]);
 
-/** The shard index: which Pods this shard holds, and repositories deleted before their `#account` event is sent. */
+/**
+ * The shard index: which Pods this shard holds, repositories deleted before their `#account` event is sent, and the
+ * DIDs whose outbox may hold rows not yet sequenced (`pending`, Phase 3: marked before every commit transaction).
+ */
 const SHARD_SCHEMA = `
   CREATE TABLE IF NOT EXISTS repo (
     did TEXT PRIMARY KEY,
@@ -94,6 +97,10 @@ const SHARD_SCHEMA = `
     last_rev TEXT,
     last_commit_cid TEXT,
     deleted_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS pending (
+    did TEXT PRIMARY KEY,
+    marked_at TEXT NOT NULL
   );
 `;
 

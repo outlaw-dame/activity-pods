@@ -10,8 +10,14 @@
  *     signature is verified against the DID's commit key (low-S only) before anything is written.
  *  4. One SQLite transaction: compare-and-swap of `repo_root`, new blocks, removed blocks nothing references, `record`
  *     and `record_blob`, the receipt, and the `#commit` outbox row with `since`, `prevData`, `op.prev` and the
- *     `newBlocks ∪ relevantBlocks` CAR (refused above 2,000,000 bytes). The outbox is not drained yet (Phase 3).
+ *     `newBlocks ∪ relevantBlocks` CAR (refused above 2,000,000 bytes).
+ *  5. The DID is marked pending in the shard index before the transaction (and again after it), and the outbox drainer
+ *     is woken (`onCommit`); it sequences the outbox rows (outbox-drainer.mts, Phase 3).
  * A crash before step 4 commits leaves nothing behind; after it, the commit and its outbox row are both there.
+ *
+ * Account events (`emitIdentity`, `setAccountStatus`) go through the same outbox, so a DID's frames keep their order.
+ * The sync reads of Phase 3 are here too: `listRepos` and `getRepoStatus` (shard index) and `getRecordProof` (the
+ * reference PDS's `sync.getRecord` CAR: signed commit, MST path nodes, record block).
  */
 import crypto from 'node:crypto';
 import { BlockMap, blocksToCarFile, writeCarStream } from '@atproto/car';
@@ -22,10 +28,12 @@ import { decode, encode } from '@atproto/lex-cbor';
 import type { Cid, LexMap, LexValue } from '@atproto/lex-data';
 import { cidForCbor, getBlobCid, isBlobRef, isLexMap, parseCid } from '@atproto/lex-data';
 import { jsonToLex, lexToJson } from '@atproto/lex-json';
-import { def, Repo, verifyCommitSig, verifyRepoCar, WriteOpAction } from '@atproto/repo';
+import { def, getRecords, Repo, verifyCommitSig, verifyRepoCar, WriteOpAction } from '@atproto/repo';
 import type { RecordWriteOp } from '@atproto/repo';
 import { isValidNsid, isValidRecordKey, isValidTid } from '@atproto/syntax';
 import { assertRepoDid, repoError } from './repo-paths.mts';
+import { ACCOUNT_STATUSES } from './sequencer.mts';
+import { SqliteRepoStorage } from './sqlite-repo-store.mts';
 import type { RepoHead, RepoStore } from './sqlite-repo-store.mts';
 import type { Database } from './repo-schema.mts';
 
@@ -74,6 +82,25 @@ export interface ApplyWritesResult {
   results: WriteResult[];
 }
 
+/** Hooks of the outbox drainer (Phase 3). */
+export interface WriterEvents {
+  /** After a transaction that added outbox rows for the DID. */
+  onCommit?: (did: string) => void;
+  /** Before a repository is deleted: sequence what its outbox still holds (throws to stop the deletion). */
+  beforeDelete?: (did: string) => Promise<void>;
+  /** After a repository was deleted (its `#account deleted` event waits in the shard index). */
+  afterDelete?: (did: string) => void;
+}
+
+/** One repository of `listRepos`. */
+export interface ListedRepo {
+  did: string;
+  head: string;
+  rev: string;
+  active: boolean;
+  status?: string;
+}
+
 /** A stage at which tests make the writer fail, to prove what a crash leaves behind. */
 export type FaultStage = 'inside-transaction' | 'after-commit';
 
@@ -87,6 +114,7 @@ export interface RepoWriterOptions {
   streamMaxMs?: number;
   now?: () => number;
   faultInjection?: (stage: FaultStage) => void;
+  events?: WriterEvents;
 }
 
 interface PreparedWrite {
@@ -263,6 +291,8 @@ export class RepoWriter {
   private readonly faultInjection?: (stage: FaultStage) => void;
   private readonly didKeys = new Map<string, string>();
   private openStreams = 0;
+  /** Set after construction by the service, once the drainer exists. */
+  events: WriterEvents;
 
   constructor(options: RepoWriterOptions) {
     this.store = options.store;
@@ -273,6 +303,17 @@ export class RepoWriter {
     this.streamMaxMs = options.streamMaxMs ?? 10 * 60 * 1000;
     this.now = options.now ?? Date.now;
     this.faultInjection = options.faultInjection;
+    this.events = options.events ?? {};
+  }
+
+  /** After a transaction that wrote outbox rows: mark the DID pending again and wake the drainer. */
+  private committed(did: string) {
+    this.store.markPending(did);
+    try {
+      this.events.onCommit?.(did);
+    } catch {
+      // the periodic sweep drains it
+    }
   }
 
   /** Keys with queued work (for tests: must be 0 once every call has settled). */
@@ -327,6 +368,7 @@ export class RepoWriter {
         const carBytes = await blocksToCarFile(commit.cid, commit.newBlocks);
         const dataCid = (decode(commit.newBlocks.get(commit.cid) as Uint8Array) as { data: Cid }).data.toString();
         const head: RepoHead = { did, cid: commit.cid.toString(), dataCid, rev: commit.rev };
+        this.store.markPending(did);
         handle.db
           .transaction(() => {
             if (handle.storage.head()) throw repoError('Repository was created concurrently', 409, 'RepoAlreadyExists');
@@ -348,6 +390,7 @@ export class RepoWriter {
             );
           })
           .immediate();
+        this.committed(did);
         return { head, created: true };
       });
     });
@@ -442,6 +485,7 @@ export class RepoWriter {
         }
         const result: ApplyWritesResult = { commit: { cid: commit.cid.toString(), rev: commit.rev }, results };
 
+        this.store.markPending(did);
         handle.db
           .transaction(() => {
             const swapped = handle.db
@@ -495,6 +539,7 @@ export class RepoWriter {
             this.faultInjection?.('inside-transaction');
           })
           .immediate();
+        this.committed(did);
         this.faultInjection?.('after-commit');
         return result;
       })
@@ -578,7 +623,7 @@ export class RepoWriter {
     );
   }
 
-  /** The `#commit` body without `seq` (assigned by the sequencer in Phase 3). Deprecated fields kept as the reference. */
+  /** The `#commit` body without `seq` (assigned by the sequencer). Deprecated fields kept as the reference. */
   private commitFrame(input: {
     did: string;
     rev: string;
@@ -828,13 +873,163 @@ export class RepoWriter {
     };
   }
 
-  /** Delete the repository: its directory and index row. Its `#account deleted` event is left for Phase 3. */
+  /**
+   * Delete the repository: its directory and index row. What its outbox still holds is sequenced first (when a drainer
+   * is configured; its failure stops the deletion, which can be retried); the `#account deleted` event is remembered
+   * in the shard index and sequenced by the drainer.
+   */
   async deleteRepo(input: { did: string }) {
     const did = this.checkDid(input?.did);
-    return this.mutex.run(did, async () => {
-      const result = await this.store.delete(did);
+    const result = await this.mutex.run(did, async () => {
+      if (this.events.beforeDelete && this.store.exists(did)) await this.events.beforeDelete(did);
+      const deleted = await this.store.delete(did);
       this.didKeys.delete(did);
-      return { did, ...result };
+      return { did, ...deleted };
+    });
+    try {
+      this.events.afterDelete?.(did);
+    } catch {
+      // the periodic sweep sends it
+    }
+    return result;
+  }
+
+  // ---------------------------------------------------------------------------------------------------------------
+  // Account events (Phase 3)
+  // ---------------------------------------------------------------------------------------------------------------
+
+  /**
+   * Queue an `#identity` event (handle change, key rotation) in the DID's outbox, after its earlier frames. The cached
+   * commit key is forgotten: the DID document may name another one now.
+   */
+  async emitIdentity(input: { did: string; handle?: string | null }) {
+    const did = this.checkDid(input?.did);
+    if (input.handle !== undefined && input.handle !== null && (typeof input.handle !== 'string' || !input.handle)) {
+      invalid('handle must be a string');
+    }
+    this.didKeys.delete(did);
+    return this.mutex.run(did, () =>
+      this.store.use(did, handle => {
+        const head = handle.storage.head();
+        if (!head) throw repoError('Repository not found', 404, 'RepoNotFound');
+        const time = new Date(this.now()).toISOString();
+        const body: Record<string, LexValue> = { did, time };
+        if (input.handle) body.handle = input.handle.toLowerCase();
+        this.store.markPending(did);
+        handle.db
+          .transaction(() => this.insertOutbox(handle.db, '#identity', head.rev, null, body, { did }))
+          .immediate();
+        this.committed(did);
+        return { did, queued: '#identity' };
+      })
+    );
+  }
+
+  /**
+   * Set the account's status in the shard index and queue its `#account` event: `{active: true}`, or
+   * `{active: false, status}` with a status of the lexicon other than `deleted` (deletion is `deleteRepo`).
+   */
+  async setAccountStatus(input: { did: string; active: boolean; status?: string }) {
+    const did = this.checkDid(input?.did);
+    if (typeof input.active !== 'boolean') invalid('active must be a boolean');
+    if (input.active && input.status !== undefined) invalid('An active account has no status');
+    if (!input.active && (!ACCOUNT_STATUSES.includes(String(input.status)) || input.status === 'deleted')) {
+      invalid('status must be one of takendown, suspended, deactivated, desynchronized, throttled');
+    }
+    return this.mutex.run(did, () =>
+      this.store.use(did, handle => {
+        const head = handle.storage.head();
+        if (!head) throw repoError('Repository not found', 404, 'RepoNotFound');
+        const time = new Date(this.now()).toISOString();
+        const body: Record<string, LexValue> = { did, time, active: input.active };
+        if (!input.active) body.status = input.status as string;
+        this.store.setIndexStatus(did, input.active ? 'active' : (input.status as string));
+        this.store.markPending(did);
+        handle.db
+          .transaction(() => this.insertOutbox(handle.db, '#account', head.rev, null, body, { did }))
+          .immediate();
+        this.committed(did);
+        return { did, active: input.active, ...(input.active ? {} : { status: input.status }) };
+      })
+    );
+  }
+
+  // ---------------------------------------------------------------------------------------------------------------
+  // Sync reads (Phase 3)
+  // ---------------------------------------------------------------------------------------------------------------
+
+  /** `active` and `status` of a shard index entry. */
+  private static accountState(status: string): { active: boolean; status?: string } {
+    if (status === 'active') return { active: true };
+    return { active: false, status: ACCOUNT_STATUSES.includes(status) ? status : 'deactivated' };
+  }
+
+  /** This shard's repositories, by DID ascending after `cursor` (a DID); at most `limit` (default 500, max 1000). */
+  async listRepos(input: { limit?: number; cursor?: string } = {}): Promise<{ repos: ListedRepo[]; cursor?: string }> {
+    const limit = Math.min(1000, Math.max(1, Math.floor(Number(input.limit ?? 500)) || 500));
+    if (input.cursor !== undefined && (typeof input.cursor !== 'string' || input.cursor.length > 2048)) {
+      invalid('Invalid cursor');
+    }
+    const entries = this.store.listIndex({ limit, after: input.cursor || undefined });
+    const repos: ListedRepo[] = [];
+    for (const entry of entries) {
+      if (!this.ownsDid(entry.did)) continue;
+      let head: RepoHead | null = null;
+      try {
+        head = await this.store.use(entry.did, handle => handle.storage.head());
+      } catch (error) {
+        if ((error as { type?: string }).type !== 'RepoNotFound') throw error;
+      }
+      if (!head) continue;
+      repos.push({ did: entry.did, head: head.cid, rev: head.rev, ...RepoWriter.accountState(entry.status) });
+    }
+    const last = entries[entries.length - 1];
+    return entries.length === limit && last ? { repos, cursor: last.did } : { repos };
+  }
+
+  /** `{did, active, status?, rev?}` of a hosted repository; 404 RepoNotFound otherwise. */
+  async getRepoStatus(input: { did: string }) {
+    const did = this.checkDid(input?.did);
+    const entry = this.store.indexEntry(did);
+    if (!entry) throw repoError('Repository not found', 404, 'RepoNotFound');
+    let head: RepoHead | null = null;
+    try {
+      head = await this.store.use(did, handle => handle.storage.head());
+    } catch (error) {
+      if ((error as { type?: string }).type !== 'RepoNotFound') throw error;
+    }
+    return { did, ...RepoWriter.accountState(entry.status), ...(head ? { rev: head.rev } : {}) };
+  }
+
+  /**
+   * The proof CAR of one record at the head, as the reference PDS's `sync.getRecord`: root the signed commit, then the
+   * MST nodes on the record's path and the record block when it exists (else the path proves its absence). Read from
+   * one snapshot of the file.
+   */
+  async getRecordProof(input: { did: string; collection: string; rkey: string }) {
+    const did = this.checkDid(input?.did);
+    if (!isValidNsid(input.collection) || !isValidRecordKey(input.rkey)) invalid('Invalid collection or record key');
+    return this.store.use(did, async () => {
+      const snapshot = this.store.openSnapshot(did);
+      try {
+        snapshot.exec('BEGIN');
+        const storage = new SqliteRepoStorage(snapshot, did);
+        const head = storage.head();
+        if (!head) throw repoError('Repository not found', 404, 'RepoNotFound');
+        const parts: Uint8Array[] = [];
+        for await (const chunk of getRecords(storage, parseCid(head.cid), [
+          { collection: input.collection, rkey: input.rkey }
+        ])) {
+          parts.push(chunk);
+        }
+        return { did, cid: head.cid, rev: head.rev, car: Buffer.concat(parts) };
+      } finally {
+        try {
+          if (snapshot.inTransaction) snapshot.exec('COMMIT');
+        } finally {
+          snapshot.close();
+        }
+      }
     });
   }
 }

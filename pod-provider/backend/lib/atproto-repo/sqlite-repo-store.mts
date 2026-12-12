@@ -37,6 +37,15 @@ export interface PodFileInfo {
   schemaVersion: number;
 }
 
+/** One row of the shard index. */
+export interface IndexEntry {
+  did: string;
+  vshard: string;
+  canonicalAccountId: string;
+  status: string;
+  createdAt: string;
+}
+
 /** `@atproto/repo` storage over one Pod file. Reads only; see the module comment. */
 export class SqliteRepoStorage extends ReadableBlockstore implements RepoStorage {
   readonly db: Database;
@@ -139,6 +148,15 @@ export interface RepoStore {
   delete(did: string): Promise<{ deleted: boolean; lastRev: string | null }>;
   /** Close every handle and the shard index. */
   close(): void;
+  // The shard index, for the outbox drainer and the sync reads (Phase 3).
+  markPending(did: string): void;
+  clearPending(did: string): void;
+  pendingDids(): string[];
+  listIndex(input: { limit: number; after?: string }): IndexEntry[];
+  indexEntry(did: string): IndexEntry | null;
+  setIndexStatus(did: string, status: string): boolean;
+  deletedRepos(): { did: string; lastRev: string | null; deletedAt: string }[];
+  clearDeleted(did: string, deletedAt: string): void;
 }
 
 export interface SqliteRepoStoreOptions {
@@ -315,7 +333,7 @@ export class SqliteRepoStore implements RepoStore {
       }
       const existed = fs.existsSync(dir);
       if (existed) {
-        // Remembered first, so the `#account deleted` event (sequenced by the Phase 3 drainer) is never lost. A retry
+        // Remembered first, so the `#account deleted` event (sequenced by the outbox drainer) is never lost. A retry
         // that could not read the file keeps what an earlier attempt remembered.
         this.shardDb
           .prepare(
@@ -336,7 +354,81 @@ export class SqliteRepoStore implements RepoStore {
     }
   }
 
-  /** Repositories deleted whose `#account deleted` event has not been sequenced (drained in Phase 3). */
+  /** Mark a DID as having outbox rows that may not be sequenced yet (before and after each commit transaction). */
+  markPending(did: string): void {
+    this.assertOpen();
+    this.shardDb
+      .prepare('INSERT INTO pending (did, marked_at) VALUES (?, ?) ON CONFLICT (did) DO NOTHING')
+      .run(did, new Date(this.now()).toISOString());
+  }
+
+  /** Forget a pending DID (its outbox is empty). */
+  clearPending(did: string): void {
+    this.assertOpen();
+    this.shardDb.prepare('DELETE FROM pending WHERE did = ?').run(did);
+  }
+
+  /** The DIDs whose outbox may hold unsequenced rows. */
+  pendingDids(): string[] {
+    this.assertOpen();
+    return (this.shardDb.prepare('SELECT did FROM pending ORDER BY did').all() as { did: string }[]).map(r => r.did);
+  }
+
+  /** A page of the shard index, by DID ascending, after `after`. */
+  listIndex({ limit, after }: { limit: number; after?: string }): IndexEntry[] {
+    this.assertOpen();
+    const rows = (
+      after
+        ? this.shardDb
+            .prepare(
+              'SELECT did, vshard, canonical_account_id, status, created_at FROM repo WHERE did > ? ORDER BY did LIMIT ?'
+            )
+            .all(after, limit)
+        : this.shardDb
+            .prepare('SELECT did, vshard, canonical_account_id, status, created_at FROM repo ORDER BY did LIMIT ?')
+            .all(limit)
+    ) as { did: string; vshard: string; canonical_account_id: string; status: string; created_at: string }[];
+    return rows.map(row => ({
+      did: row.did,
+      vshard: row.vshard,
+      canonicalAccountId: row.canonical_account_id,
+      status: row.status,
+      createdAt: row.created_at
+    }));
+  }
+
+  /** The DID's shard index entry, or null. */
+  indexEntry(did: string): IndexEntry | null {
+    this.assertOpen();
+    const row = this.shardDb
+      .prepare('SELECT did, vshard, canonical_account_id, status, created_at FROM repo WHERE did = ?')
+      .get(did) as
+      | { did: string; vshard: string; canonical_account_id: string; status: string; created_at: string }
+      | undefined;
+    return row
+      ? {
+          did: row.did,
+          vshard: row.vshard,
+          canonicalAccountId: row.canonical_account_id,
+          status: row.status,
+          createdAt: row.created_at
+        }
+      : null;
+  }
+
+  /** Set the account status of an indexed DID (`active`, or an `#account` status such as `deactivated`). */
+  setIndexStatus(did: string, status: string): boolean {
+    this.assertOpen();
+    return this.shardDb.prepare('UPDATE repo SET status = ? WHERE did = ?').run(status, did).changes === 1;
+  }
+
+  /** Forget a deleted repository once its `#account deleted` event is sequenced (unless it was deleted again). */
+  clearDeleted(did: string, deletedAt: string): void {
+    this.assertOpen();
+    this.shardDb.prepare('DELETE FROM deleted_repo WHERE did = ? AND deleted_at = ?').run(did, deletedAt);
+  }
+
+  /** Repositories deleted whose `#account deleted` event has not been sequenced (drained by the outbox drainer). */
   deletedRepos(): { did: string; lastRev: string | null; deletedAt: string }[] {
     return (
       this.shardDb.prepare('SELECT did, last_rev, deleted_at FROM deleted_repo ORDER BY deleted_at').all() as {

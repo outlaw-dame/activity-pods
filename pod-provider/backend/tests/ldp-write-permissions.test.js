@@ -155,7 +155,8 @@ describe('LDP write permissions middleware', () => {
       run({ name: 'ldp.api.post', webId: app, params: { slugParts: ['data', 'note'] }, rights: {}, handlers });
     const grant = (modes, registered = container) => ({
       'data-authorizations.getForApp': () => [
-        { 'interop:accessMode': modes, 'interop:registeredShapeTree': 'https://shapes.example/note' }
+        { 'interop:accessMode': modes, 'interop:registeredShapeTree': 'https://shapes.example/note',
+          'interop:scopeOfAuthorization': 'interop:All', 'interop:hasDataRegistration': registered }
       ],
       'data-registrations.getByShapeTree': () => registered
     });
@@ -185,6 +186,24 @@ describe('LDP write permissions middleware', () => {
       }
     });
 
+    test('does not repair container rights from selected, absent, contradictory or mismatched scope', async () => {
+      const base = { 'interop:accessMode': ['acl:Append'], 'interop:registeredShapeTree': 'https://shapes.example/note',
+        'interop:hasDataRegistration': container };
+      for (const patch of [
+        {}, { 'interop:scopeOfAuthorization': 'interop:SelectedFromRegistry' },
+        { 'interop:scopeOfAuthorization': ['interop:All', 'interop:SelectedFromRegistry'] },
+        { 'interop:scopeOfAuthorization': 'interop:All', 'interop:hasDataInstance': ALICE + '/data/one' },
+        { 'interop:scopeOfAuthorization': 'interop:All', 'interop:hasDataRegistration': ALICE + '/data/other' },
+        { 'interop:scopeOfAuthorization': 'interop:All', 'http://www.w3.org/ns/solid/interop#scopeOfAuthorization': 'interop:SelectedFromRegistry' }
+      ]) {
+        const outcome = await post({
+          'data-authorizations.getForApp': () => [{ ...base, ...patch }],
+          'data-registrations.getByShapeTree': () => container
+        });
+        expect(outcome.error.code).toBe(403);
+        expect(outcome.calls.some(([n]) => n === 'webacl.resource.addRights')).toBe(false);
+      }
+    });
     test('is never looked up for anonymous callers or other methods', async () => {
       const anon = await run({ name: 'ldp.api.post', webId: undefined, handlers: grant(['acl:Append']) });
       expect(anon.error.code).toBe(403);

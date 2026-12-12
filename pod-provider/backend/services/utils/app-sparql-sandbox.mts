@@ -25,6 +25,7 @@
 import path from 'path';
 import { Worker } from 'worker_threads';
 import moleculer from 'moleculer';
+import { isLegacyWholeRegistrationAuthorization } from './sai-v23-policy.mts';
 
 const { MoleculerError } = moleculer.Errors;
 
@@ -169,6 +170,9 @@ export async function listReadableResources(
 
   const containers = new Set<string>();
   for (const authorization of authorizations as Authorization[]) {
+    // Selected-resource and ambiguous grants cannot authorize container enumeration.
+    // The native scoped read path must be implemented separately before enabling them.
+    if (!isLegacyWholeRegistrationAuthorization(authorization)) continue;
     // getForApp already filters on these; re-check so a wrong row cannot widen scope.
     if (asUri(authorization['interop:grantee']) !== appUri) continue;
     if (asUri(authorization['interop:dataOwner']) !== podOwner) continue;

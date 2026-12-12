@@ -10,6 +10,8 @@ on:
       - 'pod-provider/backend/scripts/proof-collective-provider-oidc.js'
       - 'pod-provider/docker-compose-collectives-e2e.yml'
       - 'pod-provider/backend/services/sai/access-authorizations.mts'
+      - 'pod-provider/backend/services/sai/data-authorizations.mts'
+      - 'pod-provider/backend/middlewares/ldp-write-permissions.mts'
       - 'pod-provider/backend/services/sai/app-registrations.mts'
       - 'pod-provider/backend/services/sai/auth-agent.mts'
       - 'pod-provider/backend/services/utils/sai-v23-policy.mts'

@@ -30,7 +30,7 @@ def main():
           """import assert from 'node:assert/strict';import fs from 'node:fs';
           assert.equal(process.getuid(),1000);assert.equal(process.getgid(),1000);
           assert.throws(()=>fs.accessSync('/app/backend/scripts',fs.constants.W_OK));
-          for(const p of ['services/unified-account.service.js','scripts/run-moleculer-fabric.js',
+          for(const p of ['services/unified-account.service.mts','scripts/run-moleculer-fabric.js',
             'candidates/atproto-signed-repo-proof/hosted-reservation-tls-live.mjs','node_modules/@ipld/car'])
             assert.equal(fs.existsSync(p),false);
           for(const p of ['/usr/local/lib/node_modules/npm','/usr/local/lib/node_modules/corepack',

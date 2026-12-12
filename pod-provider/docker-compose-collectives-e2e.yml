@@ -7,6 +7,8 @@ services:
       - "app-e2e.test:host-gateway"
     volumes:
       - ./e2e-tls:/app/e2e-tls:ro
+      # The probe exists in the runner's service glob only in this disposable stack.
+      - ./backend/scripts/fixtures/sai-native-membership-probe.cjs:/app/backend/services/sai-native-membership-probe.service.js:ro
     environment:
       SEMAPPS_HOME_URL: 'https://paper-e2e.test:3443/'
       SEMAPPS_FRONTEND_URL: 'https://paper-e2e.test:3443/'
@@ -15,6 +17,7 @@ services:
       G1_E2E_ALLOW_PRIVATE_CLIENT_HOST: 'app-e2e.test'
       PROVIDER_COLLECTIVES_CONSENT_BRIDGE_ENABLED: 'true'
       APODS_SAI_V23_REGISTRATION_READ_ENABLED: 'true'
+      APODS_SAI_NATIVE_MEMBERSHIP_PROBE: 'confirmed'
       # This legacy native ID-token acceptance is not hosted strict DPoP.
       APODS_SOLID_OIDC_DPOP_ENFORCE_ENABLED: 'false'
       PROVIDER_COLLECTIVES_APPROVED_APPS: 'https://app-e2e.test:3443/app'

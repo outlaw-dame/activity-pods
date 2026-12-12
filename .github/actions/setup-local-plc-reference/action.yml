@@ -1,0 +1,28 @@
+name: Build disposable pinned PLC reference
+description: Reuse the exact integrity-locked upstream reference PLC build in the local and same-reservation tests
+runs:
+  using: composite
+  steps:
+    - name: Checkout pinned reference directory
+      uses: actions/checkout@v4
+      with:
+        repository: did-method-plc/did-method-plc
+        ref: 29f1a70ee9f6f80a25946cac103b2f745e371334
+        path: .local-plc-reference
+        persist-credentials: false
+    - name: Install pinned reference package manager outside upstream workspace
+      shell: bash
+      run: npm install --prefix "$RUNNER_TEMP/plc-tools" --ignore-scripts --no-audit --no-fund pnpm@11.11.0
+    - name: Build integrity-locked reference directory
+      shell: bash
+      working-directory: .local-plc-reference
+      run: |
+        set -euo pipefail
+        "$RUNNER_TEMP/plc-tools/node_modules/.bin/pnpm" install --frozen-lockfile --ignore-scripts --filter @did-plc/server...
+        "$RUNNER_TEMP/plc-tools/node_modules/.bin/pnpm" exec tsc --build packages/server/tsconfig.build.json
+    - name: Configure disposable reference database
+      shell: bash
+      run: |
+        set -euo pipefail
+        umask 077
+        node -e 'require("fs").writeFileSync(process.env.RUNNER_TEMP+"/local-plc.json", JSON.stringify({databaseUrl:"postgres://paper_local_plc:disposable_ci_only@127.0.0.1:5549/paper_local_plc"}), {mode:0o600,flag:"wx"})'

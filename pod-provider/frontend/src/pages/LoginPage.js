@@ -177,6 +177,9 @@ const SignUpForm = ({ onSignup, interactionId, redirectTarget, verifiedTransacti
   const [username, setUsername] = useState('');
   const [email, setEmail] = useState('');
   const [invitation, setInvitation] = useState('');
+  // Invitation-only signup: the provider says so in its NodeInfo metadata.
+  const [invitationRequired, setInvitationRequired] = useState(false);
+  const [invitationCode, setInvitationCode] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -187,6 +190,29 @@ const SignUpForm = ({ onSignup, interactionId, redirectTarget, verifiedTransacti
   const [suggestions, setSuggestions] = useState([]);
   const abortRef = useRef(null);
 
+
+  // ── Does this provider require an invitation code? (NodeInfo metadata) ──────
+  useEffect(() => {
+    if (verifiedTransaction || !CONFIG.BACKEND_URL) return undefined;
+    const controller = new AbortController();
+    const backendOrigin = new URL(CONFIG.BACKEND_URL).origin;
+    fetch(urlJoin(CONFIG.BACKEND_URL, '.well-known/nodeinfo'), { signal: controller.signal, redirect: 'error' })
+      .then(res => (res.ok ? res.json() : null))
+      .then(links => {
+        const href = links?.links?.find(link => /\/ns\/schema\/2\.[01]$/.test(link?.rel || ''))?.href;
+        // Only the provider's own NodeInfo document is read.
+        if (!href || new URL(href, backendOrigin).origin !== backendOrigin) return null;
+        return fetch(new URL(href, backendOrigin).href, { signal: controller.signal, redirect: 'error' })
+          .then(res => (res.ok ? res.json() : null));
+      })
+      .then(nodeinfo => {
+        if (!controller.signal.aborted) setInvitationRequired(nodeinfo?.metadata?.invitationRequired === true);
+      })
+      .catch(() => {
+        // The server is the final arbiter: it answers SIGNUP_INVITATION_REQUIRED when a code is needed.
+      });
+    return () => controller.abort();
+  }, [verifiedTransaction]);
 
   // ── Debounced real-time availability check ────────────────────────────────
   useEffect(() => {
@@ -266,6 +292,12 @@ const SignUpForm = ({ onSignup, interactionId, redirectTarget, verifiedTransacti
       errs.username = 'Username not available';
     }
     if (!password || password.length < 8) errs.password = 'Password must be at least 8 characters';
+    if (invitationRequired && !verifiedTransaction && !invitationCode.trim()) {
+      errs.invitationCode = 'An invitation code is required to sign up here';
+    } else if (invitationRequired && !verifiedTransaction && /^[0-9A-HJKMNP-TV-Z]{26}$/.test(invitationCode.trim())) {
+      // An invitation's id (a 26-character ULID) is shown next to its code, but only the code admits a signup.
+      errs.invitationCode = "That's the invitation's id, not its code. Paste the longer code instead.";
+    }
     return errs;
   };
 
@@ -300,13 +332,22 @@ const SignUpForm = ({ onSignup, interactionId, redirectTarget, verifiedTransacti
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(verifiedTransaction
           ? { browserSignupTransaction: true, ...account }
-          : { username, email, password, 'schema:knowsLanguage': locale })
+          : {
+              username,
+              email,
+              password,
+              'schema:knowsLanguage': locale,
+              ...(invitationCode.trim() ? { invitationCode: invitationCode.trim() } : {})
+            })
       });
 
       if (!res.ok) {
         const data = await res.json().catch(() => ({}));
         const msg = data?.message || data?.error || 'Sign-up failed. Please try again.';
-        if (msg.toLowerCase().includes('username')) setErrors({ username: msg });
+        if (data?.type === 'SIGNUP_INVITATION_REQUIRED' || data?.type === 'SIGNUP_INVITATION_INVALID') {
+          setInvitationRequired(true);
+          setErrors({ invitationCode: msg });
+        } else if (msg.toLowerCase().includes('username')) setErrors({ username: msg });
         else if (msg.toLowerCase().includes('email')) setErrors({ email: msg });
         else notify(msg, { type: 'error' });
         return;
@@ -445,6 +486,34 @@ const SignUpForm = ({ onSignup, interactionId, redirectTarget, verifiedTransacti
           }}
         />
 
+        {invitationRequired && !verifiedTransaction && (
+          <>
+            <Typography sx={{ fontSize: 12, fontWeight: 600, color: '#333', mb: 0.75 }}>Invitation code</Typography>
+            {/* A plain text field: as a second password field, browsers (Safari's suggested strong password,
+                password managers) fill it with the new account's password, and the masked value hides that. */}
+            <TextField
+              fullWidth
+              size="small"
+              type="text"
+              name="invitation-code"
+              placeholder="Invitation code"
+              value={invitationCode}
+              onChange={e => setInvitationCode(e.target.value)}
+              error={!!errors.invitationCode}
+              helperText={errors.invitationCode || 'This provider is invitation-only. Paste the code its operator gave you.'}
+              sx={{ ...fieldSx, mb: 2 }}
+              inputProps={{
+                'aria-label': 'Invitation code',
+                autoComplete: 'off',
+                autoCapitalize: 'none',
+                autoCorrect: 'off',
+                spellCheck: false,
+                'data-1p-ignore': true,
+                'data-lpignore': 'true'
+              }}
+            />
+          </>
+        )}
         {verifiedTransaction && <TextField label="Local signup invitation" type="password" fullWidth
           autoComplete="off" size="small" value={invitation} onChange={event => setInvitation(event.target.value)}
           helperText="Enter the invitation from your local provider, or leave blank if already verified."

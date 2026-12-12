@@ -1,0 +1,215 @@
+name: Hosted isolated helper image candidate
+on:
+  pull_request:
+    paths:
+      - 'pod-provider/docker/hosted-helper.dockerfile'
+      - 'pod-provider/docker/hosted-helper.dockerfile.dockerignore'
+      - 'pod-provider/backend/scripts/paper-hosted-image-dependencies.cjs'
+      - 'pod-provider/backend/scripts/paper-hosted-image-proof.py'
+      - 'pod-provider/backend/scripts/paper-hosted-helper-image-build.sh'
+      - 'pod-provider/backend/scripts/paper-hosted-helper-manifest*.py'
+      - 'pod-provider/backend/scripts/paper-hosted-helper-scan.sh'
+      - 'pod-provider/backend/scripts/paper-hosted-helper-alpine-coverage*.py'
+      - 'pod-provider/backend/scripts/paper-hosted-helper-node-*'
+      - 'pod-provider/backend/scripts/paper-hosted-helper-registry-read.sh'
+      - 'pod-provider/backend/scripts/paper-hosted-railway-launch*.py'
+      - 'pod-provider/backend/package-lock.json'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/package*.json'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-*.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/account-reservation-*.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-claim-codec.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-native-claim-wire.mjs'
+      - 'pod-provider/backend/utils/paper-*.js'
+      - 'pod-provider/backend/services/utils/atproto-account-coordinator-client.js'
+      - 'pod-provider/backend/services/utils/atproto-dataset-admin-delegation.js'
+      - 'pod-provider/backend/services/utils/disposable-provider-identity.js'
+      - '.github/workflows/paper-hosted-helper-image.yml'
+  push:
+    branches: ['feat/paper-hosted-staging-release-mode']
+    paths:
+      - 'pod-provider/docker/hosted-helper.dockerfile*'
+      - 'pod-provider/backend/scripts/paper-hosted-*'
+      - 'pod-provider/backend/package-lock.json'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/package*.json'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-*.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/account-reservation-*.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-claim-codec.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-native-claim-wire.mjs'
+      - 'pod-provider/backend/utils/paper-*.js'
+      - 'pod-provider/backend/services/utils/atproto-account-coordinator-client.js'
+      - 'pod-provider/backend/services/utils/atproto-dataset-admin-delegation.js'
+      - 'pod-provider/backend/services/utils/disposable-provider-identity.js'
+      - '.github/workflows/paper-hosted-helper-image.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: paper-hosted-helper-image-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'push' }}
+jobs:
+  image:
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - name: Build pinned candidate and prove actual isolation
+        run: bash pod-provider/backend/scripts/paper-hosted-helper-image-build.sh
+      - name: Manifest identity regression
+        run: |
+          python3 -I -S pod-provider/backend/scripts/paper-hosted-helper-manifest-test.py
+          python3 -I -S pod-provider/backend/scripts/paper-hosted-helper-alpine-coverage-test.py
+          python3 -I -S pod-provider/backend/scripts/paper-hosted-helper-node-coverage-test.py
+      - name: Assess tested local image (findings are evidence, not release authorization)
+        run: |
+          bash pod-provider/backend/scripts/paper-hosted-helper-scan.sh paper-helper:ci local "$RUNNER_TEMP/paper-helper-assessment"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hosted-helper-local-assessment-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/paper-helper-assessment/
+          if-no-files-found: warn
+          retention-days: 30
+
+  publish:
+    # No pull_request, manual dispatch, fork, master or production publication.
+    if: github.event_name == 'push' && github.repository == 'outlaw-dame/activity-pods' && github.ref == 'refs/heads/feat/paper-hosted-staging-release-mode'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      image: ${{ steps.publish.outputs.image }}
+      config: ${{ steps.publish.outputs.config }}
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - name: Build and prove exact integrated image before obtaining registry login
+        run: bash pod-provider/backend/scripts/paper-hosted-helper-image-build.sh
+      - name: Publish tested image and independently read back digest
+        id: publish
+        shell: bash
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REPOSITORY" == outlaw-dame/activity-pods ]]
+          [[ "$GITHUB_REF" == refs/heads/feat/paper-hosted-staging-release-mode ]]
+          [[ "$GITHUB_SHA" =~ ^[a-f0-9]{40}$ && "$GITHUB_RUN_ID" =~ ^[0-9]+$ && "$GITHUB_RUN_ATTEMPT" =~ ^[0-9]+$ ]]
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          repo=ghcr.io/outlaw-dame/activitypods-hosted-helper
+          tag="$repo:sha-$GITHUB_SHA-run-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          tested="$(docker image inspect paper-helper:ci --format '{{.Id}}')"
+          [[ "$tested" =~ ^sha256:[a-f0-9]{64}$ ]]
+          docker save --platform linux/amd64 -o "$RUNNER_TEMP/paper-helper-tested.tar" paper-helper:ci
+          config="$(python3 -I -S pod-provider/backend/scripts/paper-hosted-helper-manifest.py archive-config "$RUNNER_TEMP/paper-helper-tested.tar")"
+          rm -f "$RUNNER_TEMP/paper-helper-tested.tar"
+          [[ "$(docker image inspect paper-helper:ci --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" == "$GITHUB_SHA" ]]
+          export DOCKER_CONFIG="$(mktemp -d)"
+          trap 'rm -rf -- "$DOCKER_CONFIG"' EXIT
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_ACTOR" --password-stdin
+          unset GHCR_TOKEN
+          docker tag "$tested" "$tag"
+          # No latest tag, no mutable deployment pointer, no deploy credentials.
+          docker push "$tag" | tee "$RUNNER_TEMP/paper-helper-push.log"
+          digest="$(sed -nE 's/^.*digest: (sha256:[a-f0-9]{64}) size: [0-9]+$/\1/p' "$RUNNER_TEMP/paper-helper-push.log")"
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          image="$repo@$digest"
+          mkdir -p "$RUNNER_TEMP/paper-helper-publication"
+          bash pod-provider/backend/scripts/paper-hosted-helper-registry-read.sh "$image" "$config" "$RUNNER_TEMP/paper-helper-publication"
+          docker pull --platform linux/amd64 "$image"
+          docker save --platform linux/amd64 -o "$RUNNER_TEMP/paper-helper-pulled.tar" "$image"
+          [[ "$(python3 -I -S pod-provider/backend/scripts/paper-hosted-helper-manifest.py archive-config "$RUNNER_TEMP/paper-helper-pulled.tar")" == "$config" ]]
+          rm -f "$RUNNER_TEMP/paper-helper-pulled.tar"
+          [[ "$(docker image inspect "$image" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" == "$GITHUB_SHA" ]]
+          [[ "$(docker image inspect "$image" --format '{{.Config.User}}')" == 1000:1000 ]]
+          mkdir -p "$RUNNER_TEMP/paper-helper-publication"
+          jq -n --arg source "$GITHUB_SHA" --arg image "$image" --arg tag "$tag" --arg id "$tested" --arg config "$config" \
+            --arg base 'node@sha256:4e5e4d771c83a7427bf92fa7706b43a3bb0e0374ff2583319a4af2e46e05e694' \
+            '{schema:"paper.hosted-helper-publication.v1",sourceCommit:$source,image:$image,tag:$tag,imageId:$id,configDigest:$config,baseImage:$base,platform:"linux/amd64",isolationProofPassed:true,registryDigestReadbackMatched:true,independentCustodyVerified:false,deploymentAuthorized:false,releaseAccepted:false}' \
+            > "$RUNNER_TEMP/paper-helper-publication/publication.json"
+          docker run --rm --network=none --read-only --cap-drop=ALL \
+            --security-opt=no-new-privileges --entrypoint /sbin/apk "$image" info -v \
+            > "$RUNNER_TEMP/paper-helper-publication/alpine-packages.txt"
+          printf 'Published nonactivated candidate: %s\n' "$image" >> "$GITHUB_STEP_SUMMARY"
+          printf 'image=%s\nconfig=%s\n' "$image" "$config" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hosted-helper-publication-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/paper-helper-publication/
+          if-no-files-found: error
+          retention-days: 30
+
+  registry-assessment:
+    # Fresh runner, read-only registry access. Also assess the first observed
+    # publication from #472 during the PR, without granting deployment.
+    needs: [image, publish]
+    if: always() && github.repository == 'outlaw-dame/activity-pods' && ((github.event_name == 'push' && needs.publish.result == 'success') || (github.event_name == 'pull_request' && github.event.pull_request.number == 473 && github.event.pull_request.head.repo.full_name == github.repository && needs.image.result == 'success'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - name: Fresh registry readback, exact manifest and config
+        id: registry
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_ACTOR: ${{ github.actor }}
+          PUBLISHED_IMAGE: ${{ needs.publish.outputs.image }}
+          PUBLISHED_CONFIG: ${{ needs.publish.outputs.config }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/paper-helper-registry-assessment"
+          mkdir -p "$out"
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            # Historical #472 index and actual config digest from build exporter.
+            # A refusal is evidence, not a PR merge veto.
+            PUBLISHED_IMAGE=ghcr.io/outlaw-dame/activitypods-hosted-helper@sha256:cb084041e7c393ed6f8db5ae13e5cc700ba8e28022212b681224666e4d3e3443
+            PUBLISHED_CONFIG=sha256:6702509622c1a2cbf4416288ae3c0e6e047021b12442ff429f777ff6406db821
+          fi
+          [[ "$PUBLISHED_IMAGE" =~ ^ghcr\.io/outlaw-dame/activitypods-hosted-helper@sha256:[a-f0-9]{64}$ ]]
+          [[ "$PUBLISHED_CONFIG" =~ ^sha256:[a-f0-9]{64}$ ]]
+          export DOCKER_CONFIG="$(mktemp -d)"
+          trap 'rm -rf -- "$DOCKER_CONFIG"' EXIT
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_ACTOR" --password-stdin
+          unset GHCR_TOKEN
+          if ! bash pod-provider/backend/scripts/paper-hosted-helper-registry-read.sh "$PUBLISHED_IMAGE" "$PUBLISHED_CONFIG" "$out"; then
+            jq -n --arg image "$PUBLISHED_IMAGE" '{image:$image,registryManifestVerified:false,vulnerabilityAssessmentCompleted:false,deploymentAuthorized:false,releaseAccepted:false}' > "$out/refusal.json"
+            cat "$out/refusal.json"
+            [[ "$GITHUB_EVENT_NAME" == pull_request ]] && exit 0
+            exit 1
+          fi
+          docker pull --platform linux/amd64 "$PUBLISHED_IMAGE"
+          [[ "$(docker image inspect "$PUBLISHED_IMAGE" --format '{{.Config.User}}')" == 1000:1000 ]]
+          expected_source="$GITHUB_SHA"
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then expected_source=1e9987eeb35add0e49e3c76ff9f1f8eae61d7165; fi
+          [[ "$(docker image inspect "$PUBLISHED_IMAGE" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" == "$expected_source" ]]
+          printf 'verified=true\nimage=%s\nconfig=%s\n' "$PUBLISHED_IMAGE" "$PUBLISHED_CONFIG" >> "$GITHUB_OUTPUT"
+      - name: Assess independently pulled image
+        if: steps.registry.outputs.verified == 'true'
+        env:
+          VERIFIED_IMAGE: ${{ steps.registry.outputs.image }}
+          VERIFIED_CONFIG: ${{ steps.registry.outputs.config }}
+        run: |
+          bash pod-provider/backend/scripts/paper-hosted-helper-scan.sh "$VERIFIED_IMAGE" "$VERIFIED_CONFIG" "$RUNNER_TEMP/paper-helper-registry-assessment"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hosted-helper-registry-assessment-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/paper-helper-registry-assessment/
+          if-no-files-found: error
+          retention-days: 30

@@ -143,6 +143,17 @@ async function boundedRead(response){
   try{return JSON.parse(Buffer.concat(chunks,size).toString('utf8'));}
   catch{deny('PROTECTED_RDF_HTTP_INVALID');}
 }
+export function buildProtectedBindingReadQuery(bootstrapDid){
+  // Explicit class filter prevents extra legitimate rdf:types from
+  // affecting the bounded cardinality test. Missing or mismatched binding
+  // class still results in one absent required row, and fails closed.
+  if(bootstrapDid!==undefined && !DID.test(bootstrapDid))deny();
+  const subject=bootstrapDid===undefined?SUBJECT:'urn:paper:bootstrap:'+bootstrapDid;
+  return 'SELECT ?p ?o WHERE { VALUES ?p { '+
+    PREDICATES.map(p=>'<'+p+'>').join(' ')+' } <'+subject+
+    '> ?p ?o . FILTER(?p != <'+RDF_TYPE+'> || ?o = <'+BINDING_TYPE+
+    '>) } LIMIT 16';
+}
 export function makeDisposableProtectedFusekiReader({
   origin,password,username='fixture-attestor',bootstrapDid
 }={}){
@@ -150,15 +161,7 @@ export function makeDisposableProtectedFusekiReader({
      username!=='fixture-attestor'||password!=='fixture-attestor-only'){
     deny('PROTECTED_RDF_READER_NOT_RELEASED');
   }
-  // Explicit class filter prevents extra legitimate rdf:types from
-  // affecting the bounded cardinality test. Missing or mismatched binding
-  // class still results in one absent required row, and fails closed.
-  if(bootstrapDid!==undefined && !DID.test(bootstrapDid))deny();
-  const subject=bootstrapDid===undefined?SUBJECT:'urn:paper:bootstrap:'+bootstrapDid;
-  const query='SELECT ?p ?o WHERE { VALUES ?p { '+
-    PREDICATES.map(p=>'<'+p+'>').join(' ')+' } <'+subject+
-    '> ?p ?o . FILTER(?p != <'+RDF_TYPE+'> || ?o = <'+BINDING_TYPE+
-    '>) } LIMIT 16';
+  const query=buildProtectedBindingReadQuery(bootstrapDid);
   const credential='Basic '+Buffer.from(username+':'+password).toString('base64');
   return async function readProtectedRdf(){
     if(!enabled())deny('PROTECTED_RDF_READER_NOT_RELEASED');

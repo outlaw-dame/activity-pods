@@ -1,4 +1,5 @@
 'use strict';
+const { isHostedStaging } = require('../utils/paper-release-mode');
 // Experimental and never autoloaded; does not own authentication or WebID.
 // Only a disposable fixture can construct an enabled candidate.
 const crypto=require('node:crypto');
@@ -281,9 +282,11 @@ function createCandidate({pool,fixtureOnly=false,verifyNewSignupEvidence=null}={
    */
   async function sealSignupEvidence(input) {
     gate();
-    if (process.env.NODE_ENV === 'production' ||
+    // Real signed-repo evidence is still required below; hosted staging
+    // only replaces the test fuses with the verified authorization.
+    if (!isHostedStaging() && (process.env.NODE_ENV === 'production' ||
         process.env.PAPER_ACCOUNTS_DISPOSABLE !== 'confirmed' ||
-        process.env.ATPROTO_REPO_PROOF_DISPOSABLE !== 'confirmed') {
+        process.env.ATPROTO_REPO_PROOF_DISPOSABLE !== 'confirmed')) {
       fail('ACCOUNT_SIGNUP_EVIDENCE_NOT_RELEASED');
     }
     assertSignupScope(input);

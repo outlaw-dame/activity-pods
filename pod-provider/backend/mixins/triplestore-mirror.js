@@ -77,6 +77,8 @@ const createMirror = ({ settings, primary, logger }) => {
   };
   let readChecks = 0;
   let sweeping = null;
+  let copying = null;
+  let copyingOptions = null;
 
   // The mirror must be another store than the primary: mirrored writes applied twice to one store would duplicate
   // blank nodes. A URL check can't see two names for one store, so a probe dataset made on the mirror must not show
@@ -105,10 +107,16 @@ const createMirror = ({ settings, primary, logger }) => {
     }
   };
 
-  const bump = dataset => versions.set(dataset, (versions.get(dataset) || 0) + 1);
+  let versionClock = 0;
+  const bump = dataset => versions.set(dataset, ++versionClock);
   const setState = (dataset, state) => {
     states.set(dataset, state);
     if (state === SYNCED) retry.delete(dataset);
+  };
+  const forget = dataset => {
+    states.delete(dataset);
+    retry.delete(dataset);
+    versions.delete(dataset);
   };
   const markRecopy = (dataset, reason) => {
     if (states.get(dataset) !== RECOPY) logger.warn(`triplestore mirror recopy ${JSON.stringify({ dataset, reason })}`);
@@ -182,6 +190,9 @@ const createMirror = ({ settings, primary, logger }) => {
         counters.differences[kind] = (counters.differences[kind] || 0) + 1;
         // The query itself can hold a Pod's content: only its hash is logged
         logger.warn(`triplestore mirror difference ${JSON.stringify({ kind, form, dataset, query: hashOf(query) })}`);
+        // A sampled, non-racing mismatch is not authority to keep this
+        // Pod synced. A later full copy verifies the actual dataset.
+        markRecopy(dataset, 'sampled read differs');
       }
     } catch (error) {
       skip('error');
@@ -207,10 +218,12 @@ const createMirror = ({ settings, primary, logger }) => {
         if (!(await primary.exists(dataset))) {
           // Deleted since it was listed
           await store.delete(dataset);
-          states.delete(dataset);
-          retry.delete(dataset);
+          forget(dataset);
           return { dataset, result: 'gone' };
         }
+        // An explicit recopy must not present itself as synced while a
+        // partial replacement or uncertain response is outstanding.
+        setState(dataset, RECOPY);
         const source = await primary.dump(dataset);
         const expected = fingerprint(parseNQuads(source));
         await store.ensure(dataset);
@@ -226,6 +239,7 @@ const createMirror = ({ settings, primary, logger }) => {
         const line = { dataset, quads: expected.total, loaded, same, ms: Date.now() - started };
         if (same) {
           counters.copies += 1;
+          bump(dataset);
           setState(dataset, SYNCED);
           logger.info(`triplestore mirror copy ${JSON.stringify(line)}`);
           return { ...line, result: 'synced' };
@@ -269,21 +283,24 @@ const createMirror = ({ settings, primary, logger }) => {
   const removeOrphan = dataset =>
     lock.run(dataset, async () => {
       if (await primary.exists(dataset)) return false;
-      await store.delete(dataset);
-      states.delete(dataset);
-      retry.delete(dataset);
-      logger.info(`triplestore mirror orphan removed ${JSON.stringify({ dataset })}`);
-      return true;
+      const exists = await store.exists(dataset);
+      if (exists) await store.delete(dataset);
+      // Clear stale state even if the dataset is already absent on BOTH
+      // stores. This can happen when a listing raced a Pod deletion.
+      forget(dataset);
+      if (exists) logger.info(`triplestore mirror orphan removed ${JSON.stringify({ dataset })}`);
+      return exists;
     });
 
-  const copyAll = async ({ force = false, due = false } = {}) => {
+  const runCopyAll = async ({ force = false, due = false } = {}) => {
     await checkDistinct();
     const onMirror = await store.list();
     const listed = await primary.list();
     const known = new Set(listed);
-    const orphans = onMirror.filter(dataset => !known.has(dataset) && !dataset.startsWith('mirror-probe-'));
+    const orphans = [...new Set([...onMirror, ...states.keys()])].filter(
+      dataset => !known.has(dataset) && !dataset.startsWith('mirror-probe-')
+    );
     const removed = (await runPool(orphans, options.copyConcurrency, removeOrphan)).filter(Boolean).length;
-    for (const dataset of listed) if (!states.has(dataset)) setState(dataset, PENDING);
     const now = Date.now();
     const todo = listed.filter(
       dataset =>
@@ -297,6 +314,32 @@ const createMirror = ({ settings, primary, logger }) => {
       gone: results.filter(r => r.result === 'gone').length,
       orphansRemoved: removed
     };
+  };
+
+  // Periodic and manual repair share one copy-all operation. An operator
+  // requiring a stronger pass waits for the current bounded-concurrency
+  // pass, then reevaluates; equivalent calls coalesce instead of queuing
+  // a second scan. A failed current sweep does not suppress manual repair.
+  const copyAll = async ({ force = false, due = false } = {}) => {
+    while (copying) {
+      const current = copying;
+      const currentOptions = copyingOptions;
+      if ((!force || currentOptions.force) && (due || !currentOptions.due)) return current;
+      try {
+        await current;
+      } catch {
+        // Reevaluate the caller's stronger request after failure.
+      }
+    }
+    copyingOptions = { force, due };
+    const current = runCopyAll(copyingOptions).finally(() => {
+      if (copying === current) {
+        copying = null;
+        copyingOptions = null;
+      }
+    });
+    copying = current;
+    return current;
   };
 
   const sweep = () => {
@@ -319,6 +362,7 @@ const createMirror = ({ settings, primary, logger }) => {
         await checkDistinct();
         await store.ensure(dataset);
         await store.replace(dataset, '');
+        bump(dataset);
         setState(dataset, SYNCED);
       } catch (error) {
         markRecopy(dataset, `creation failed: ${error.message}`);
@@ -330,8 +374,7 @@ const createMirror = ({ settings, primary, logger }) => {
   const deleted = (dataset, primaryDelete) =>
     lock.run(dataset, async () => {
       const result = primaryDelete ? await primaryDelete() : undefined;
-      states.delete(dataset);
-      retry.delete(dataset);
+      forget(dataset);
       try {
         await store.delete(dataset);
       } catch (error) {

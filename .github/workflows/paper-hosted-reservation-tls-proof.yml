@@ -1,0 +1,298 @@
+name: Hosted reservation SQL and verified TLS candidate
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/paper-hosted-reservation-tls-proof.yml'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/pg-preaccount-reservations.sql'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/pg-hosted-precompletion-role.sql'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/pg-dataset-admin-claim.sql'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/pg-hosted-dataset-claim.sql'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/pg-hosted-dataset-reconciliation.sql'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/pg-hosted-storage-transition.sql'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-storage-transition-proof.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-storage-transition-archive-proof.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/storage-transition-receipt.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/storage-transition-current-checkpoint.mjs'
+      - 'pod-provider/independent-authority/storage-transition-current-authority.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/storage-checkpoint-commitment.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/storage-checkpoint-commitment-fixture.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/storage-checkpoint-initialization-fixture.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/storage-checkpoint-claim-codec.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/storage-checkpoint-immutable-claim-proof.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/storage-checkpoint-recovery-manifest-fixture.mjs'
+      - 'pod-provider/independent-authority/storage-checkpoint-recovery-manifest.mjs'
+      - 'pod-provider/independent-authority/storage-checkpoint-attempt-journal.mjs'
+      - 'pod-provider/independent-authority/storage-checkpoint-immutable-claim.mjs'
+      - 'pod-provider/independent-authority/storage-transition-checkpoint-provisioning.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/account-reservation-authority.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/account-reservation-issuer.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-claim-codec.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-admin-claim-service.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-claim-issuer-protocol.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-issuer-https.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-peer-https*.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-helper-runtime*.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-start-*.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-reconcile-once.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-archive-reconciliation*.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-signed-local-observation.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-signed-snapshot-acquisition.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-local-observation-fixture.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-native-local-event.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-local-observation*.mjs'
+      - 'pod-provider/backend/candidates/oauth-portable-s3-custody-readonly.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-creation-evidence.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-provider-*.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-private-resolver*.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-dataset-protocol*.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-rpc-codec.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-coordinator-protocol*.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-issuer-network-proof.mjs'
+      - 'pod-provider/backend/utils/paper-hosted-helper-transport.js'
+      - 'pod-provider/backend/utils/paper-hosted-peer-channel.js'
+      - 'pod-provider/backend/tests/paper-hosted-peer-channel.test.cjs'
+      - 'pod-provider/backend/services/utils/atproto-account-coordinator-client.js'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-reservation-tls-live.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-fuseki-*.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-native-sql-proof.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-dataset-settlement-proof.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/pg-hosted-canonical-signup-admission.sql'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/pg-hosted-dataset-settlement.sql'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-native-account-continuation.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-native-account-continuation-proof.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/reference-plc-signing-fixture.mjs'
+      - '.github/actions/setup-local-plc-reference/**'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-protected-rdf-proof.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-protected-rdf-runtime.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/protected-rdf-attestor.mjs'
+      - 'pod-provider/backend/utils/paper-hosted-helper-transport.js'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/pg-hosted-native-signup.sql'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/pg-hosted-native-identity.sql'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/pg-hosted-native-account-recovery.sql'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/pg-hosted-native-credential-epoch.sql'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/pg-hosted-pending-owner-lookup.sql'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/pg-hosted-enrollment-identity-bind.sql'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/pg-hosted-atomic-enrollment-issue.sql'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/pg-hosted-postconsent-genesis.sql'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/pg-hosted-managed-identity-import.sql'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-managed-identity-verifier.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-genesis-worker-runtime.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/pg-hosted-journal-bound-consent.sql'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-consent-issuer.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-native-sai-attestor.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-native-sai-reader.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/pg-hosted-native-sai-attestation.sql'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/native-sai-pg-consent-attestor.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-native-pod-data.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-native-webid-proof.mjs'
+      - 'pod-provider/backend/services/utils/solid-storage-root.mts'
+      - 'pod-provider/backend/services/solid/storage.mts'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-storage-role-config.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-provider-role-config.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/fixed-origin-pds-https.mjs'
+      - 'pod-provider/backend/sql/paper-atproto-canonical-authority-v2-owner-consent.sql'
+      - 'pod-provider/backend/sql/paper-atproto-canonical-authority-v3-bound-enrollment.sql'
+      - 'pod-provider/backend/sql/paper-provider-genesis-readback.sql'
+      - 'pod-provider/backend/sql/paper-provider-genesis-projection.sql'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/store.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/genesis.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/pg-enrollment-handoff.sql'
+      - 'pod-provider/backend/sql/paper-account-postgres-candidate-v6-enrollment.sql'
+      - 'pod-provider/backend/candidates/provider-enrollment-handoff.js'
+      - 'pod-provider/backend/candidates/provider-browser-enrollment-service.js'
+      - 'pod-provider/backend/candidates/provider-browser-enrollment.js'
+      - 'pod-provider/backend/candidates/hosted-sai-manifest.js'
+      - 'pod-provider/backend/candidates/hosted-native-sai-registration.cjs'
+      - 'pod-provider/backend/services/utils/sai-native-records.mts'
+      - 'pod-provider/backend/tests/hosted-native-sai-registration-node.test.cjs'
+      - 'pod-provider/backend/candidates/hosted-sai-document-resolver.mts'
+      - 'pod-provider/backend/tests/hosted-sai-document-resolver-node.test.cjs'
+      - 'pod-provider/backend/tests/hosted-sai-manifest-node.test.cjs'
+      - 'pod-provider/backend/sql/paper-credential-epoch-authority-v1.sql'
+      - 'pod-provider/backend/sql/paper-credential-epoch-authority-v2-certified-head.sql'
+      - 'pod-provider/backend/sql/paper-credential-epoch-authority-v3-native-bcrypt.sql'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-native-provider-runtime.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-native-identity-scope.test.mjs'
+      - 'pod-provider/backend/services/utils/signup-identity-provisioning.js'
+      - 'pod-provider/backend/sql/paper-local-native-auth.sql'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/pg-v4-reservation-completion-bridge.sql'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/pg-canonical-signup-reserver.sql'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-native-claim-wire.mjs'
+      - 'pod-provider/docker/fuseki/native-intent/**'
+      - 'pod-provider/docker/fuseki/hosted-native-*'
+      - 'pod-provider/docker/fuseki/hosted-rehearsal-entrypoint.sh'
+      - 'pod-provider/docker/fuseki/build-hosted-native-gate.sh'
+      - 'pod-provider/docker-compose-fuseki-isolation.yml'
+      - 'pod-provider/scripts/fixtures/fuseki-isolation-shiro.ini'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/package*.json'
+      - 'pod-provider/backend/utils/paper-release-mode.js'
+      - 'pod-provider/backend/utils/paper-hosted-helper-config.js'
+      - 'pod-provider/backend/utils/paper-deployment-scope.js'
+      - 'pod-provider/backend/utils/paper-postgres-tls.js'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: paper-hosted-reservation-tls-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+jobs:
+  hosted-reservation-tls:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_DB: atproto_signed_repo_proof_test
+          POSTGRES_USER: paper_probe
+          POSTGRES_PASSWORD: probe_local_only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U paper_probe -d atproto_signed_repo_proof_test"
+          --health-interval 3s
+          --health-timeout 3s
+          --health-retries 30
+      plc-postgres:
+        image: postgres:18@sha256:2ea8630df176ad090ec92136dee850397c5af8781e4bcf2e4162593691c61bbc
+        env:
+          POSTGRES_USER: paper_local_plc
+          POSTGRES_PASSWORD: disposable_ci_only
+          POSTGRES_DB: paper_local_plc
+        ports:
+          - 5549:5432
+        options: >-
+          --health-cmd "pg_isready -U paper_local_plc -d paper_local_plc"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install locked proof dependencies
+        run: npm ci --prefix pod-provider/backend/candidates/atproto-signed-repo-proof --ignore-scripts --no-audit --no-fund
+      - name: Install locked SemApps assembler dependencies
+        run: npm ci --prefix pod-provider/backend --ignore-scripts --no-audit --no-fund
+      # The native WebID/LDP package imports the image processor, even
+      # though this proof does not process media. Sharp 0.35 ships its
+      # native addon and libvips as locked optional packages, so the
+      # script-free install already has them; fail before storage setup
+      # if the actual service modules cannot load.
+      - name: Load-check locked Sharp and actual native handlers
+        working-directory: pod-provider/backend
+        run: |
+          set -euo pipefail
+          node -e "const s=require('sharp'),v=s.versions.sharp; if(v!==require('./package-lock.json').packages['node_modules/sharp'].version) throw Error('Sharp package version drift'); s({create:{width:1,height:1,channels:3,background:'white'}}).raw().toBuffer().then(b=>{if(b.length!==3||!b.every(x=>x===255))throw Error('Native Sharp output mismatch'); console.log('Native Sharp ready',v,'libvips',s.versions.vips)}).catch(e=>{console.error(e.message);process.exitCode=1})"
+          npm run postinstall
+          node -e "for(const [pkg,exportName] of [['@semapps/webid','WebIdService'],['@semapps/ldp','LdpResourceService'],['@semapps/ldp','LdpContainerService'],['@semapps/ldp','ControlledContainerMixin'],['@semapps/jsonld','JsonLdParserService'],['@semapps/triplestore','TripleStoreService']]) {if(!require(pkg)[exportName]?.actions) throw Error('Missing actual native schema '+exportName)}"
+          git diff --exit-code -- package.json package-lock.json
+      - name: Hosted SAI permission manifest semantics regression
+        run: node --test pod-provider/backend/tests/hosted-sai-manifest-node.test.cjs pod-provider/backend/tests/hosted-sai-document-resolver-node.test.cjs pod-provider/backend/tests/hosted-native-sai-registration-node.test.cjs
+      - name: Native identity composition admission and cleanup regression
+        run: node --test pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-native-identity-scope.test.mjs
+      - name: Prepare persistent disposable Jena with isolated credentials
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p pod-provider/data/fuseki_isolation
+          admin_secret="$(openssl rand -hex 32)"
+          data_secret="$(openssl rand -hex 32)"
+          printf '{"admin":"%s","data":"%s"}\n' "$admin_secret" "$data_secret" > "$RUNNER_TEMP/paper-hosted-fuseki-secrets.json"
+          sed -e "s/^fixture-provisioner = fixture-admin-only, admins$/hosted-provisioner = $admin_secret, admins/" \
+              -e "s/^admin = fixture-ordinary-only, ordinary, claim-pod-data$/admin = $data_secret, ordinary, claim-pod-data/" \
+              pod-provider/scripts/fixtures/fuseki-isolation-shiro.ini > pod-provider/data/fuseki_isolation/shiro.ini
+          chmod 0644 pod-provider/data/fuseki_isolation/shiro.ini
+          docker compose -p paper-hosted-fuseki -f pod-provider/docker-compose-fuseki-isolation.yml up -d
+          for i in $(seq 1 30); do
+            if curl --silent --fail --max-time 2 'http://127.0.0.1:3041/$/ping' >/dev/null; then break; fi
+            sleep 1
+          done
+          curl --silent --fail --max-time 2 'http://127.0.0.1:3041/$/ping' >/dev/null
+      - name: Install an ephemeral CA and hostname-verified PostgreSQL certificate
+        env:
+          PG_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          set -euo pipefail
+          umask 077
+          dir="$RUNNER_TEMP/paper-hosted-tls"
+          mkdir -m 700 "$dir"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+            -keyout "$dir/ca.key" -out "$dir/ca.pem" -subj "/CN=Paper disposable CI CA" \
+            -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign"
+          openssl req -new -newkey rsa:2048 -nodes \
+            -keyout "$dir/server.key" -out "$dir/server.csr" -subj "/CN=postgres.railway.internal"
+          printf '%s\n' 'subjectAltName=DNS:postgres.railway.internal' 'extendedKeyUsage=serverAuth' \
+            'basicConstraints=critical,CA:FALSE' > "$dir/server.ext"
+          openssl x509 -req -in "$dir/server.csr" -CA "$dir/ca.pem" -CAkey "$dir/ca.key" \
+            -CAcreateserial -days 1 -extfile "$dir/server.ext" -out "$dir/server.crt"
+          docker cp "$dir/server.crt" "$PG_CONTAINER:/tmp/paper-server.crt"
+          docker cp "$dir/server.key" "$PG_CONTAINER:/tmp/paper-server.key"
+          docker exec -u root "$PG_CONTAINER" sh -ec 'chown postgres:postgres /tmp/paper-server.crt /tmp/paper-server.key; chmod 0600 /tmp/paper-server.crt /tmp/paper-server.key'
+          docker exec "$PG_CONTAINER" psql -U paper_probe -d atproto_signed_repo_proof_test -X -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET ssl_cert_file = '/tmp/paper-server.crt'"
+          docker exec "$PG_CONTAINER" psql -U paper_probe -d atproto_signed_repo_proof_test -X -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET ssl_key_file = '/tmp/paper-server.key'"
+          docker exec "$PG_CONTAINER" psql -U paper_probe -d atproto_signed_repo_proof_test -X -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET ssl = 'on'"
+          docker restart "$PG_CONTAINER" >/dev/null
+          for i in $(seq 1 30); do
+            if docker exec "$PG_CONTAINER" pg_isready -U paper_probe -d atproto_signed_repo_proof_test >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          test "$(docker exec "$PG_CONTAINER" psql -U paper_probe -d atproto_signed_repo_proof_test -XAt -c 'SHOW ssl')" = on
+          printf '%s\n' '127.0.0.1 postgres.railway.internal wrong-postgres.railway.internal' | sudo tee -a /etc/hosts >/dev/null
+          rm -f "$dir/ca.key" "$dir/server.key"
+          # A separate, disposable transport CA and three leaf identities.
+          # The third leaf has the correct SAN but is not the pinned client.
+          openssl req -x509 -newkey ed25519 -nodes -days 1 \
+            -keyout "$dir/transport-ca.key" -out "$dir/transport-ca.pem" \
+            -subj '/CN=Paper disposable transport CA' \
+            -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign'
+          for identity in issuer coordinator alternate; do
+            if [ "$identity" = issuer ]; then
+              domain=paper-issuer.railway.internal
+              usage=serverAuth
+            else
+              domain=paper-coordinator.railway.internal
+              usage=clientAuth
+            fi
+            openssl req -new -newkey ed25519 -nodes -keyout "$dir/$identity.key" \
+              -out "$dir/$identity.csr" -subj "/CN=$domain"
+            printf '%s\n' "subjectAltName=DNS:$domain" "extendedKeyUsage=$usage" \
+              'basicConstraints=critical,CA:FALSE' > "$dir/$identity.ext"
+            openssl x509 -req -in "$dir/$identity.csr" -CA "$dir/transport-ca.pem" \
+              -CAkey "$dir/transport-ca.key" -CAcreateserial -days 1 \
+              -extfile "$dir/$identity.ext" -out "$dir/$identity.crt"
+          done
+          rm -f "$dir/transport-ca.key"
+          private_ip="$(ip -4 -o addr show scope global | awk '{split($4,a,"/"); if(a[1] ~ /^(10\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.)/){print a[1];exit}}')"
+          test -n "$private_ip"
+          printf '%s\n' "$private_ip paper-issuer.railway.internal paper-coordinator.railway.internal paper-fuseki.railway.internal paper-protected-rdf.railway.internal paper-provider.railway.internal paper-dataset-admin.railway.internal" | sudo tee -a /etc/hosts >/dev/null
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Build the exact isolated native Jena gate candidate
+        run: bash pod-provider/docker/fuseki/build-hosted-native-gate.sh all
+      - uses: ./.github/actions/setup-local-plc-reference
+      - name: Real PG18 scoped coordinator and issuer, TLS and denial tests
+        env:
+          NODE_ENV: test
+          PAPER_HOSTED_RESERVATION_TLS_FIXTURE: confirmed
+          PAPER_HOSTED_FUSEKI_FIXTURE: confirmed
+          PAPER_HOSTED_NATIVE_SQL_FIXTURE: confirmed
+          PAPER_LOCAL_PLC_DISPOSABLE: confirmed
+          ATPROTO_REPO_PROOF_DISPOSABLE: confirmed
+          PAPER_LOCAL_PLC_REFERENCE: ${{ github.workspace }}/.local-plc-reference
+          PAPER_LOCAL_PLC_CONFIG: ${{ runner.temp }}/local-plc.json
+          PAPER_HOSTED_FUSEKI_SECRET_FILE: ${{ runner.temp }}/paper-hosted-fuseki-secrets.json
+          PAPER_HOSTED_TLS_CA_FILE: ${{ runner.temp }}/paper-hosted-tls/ca.pem
+        run: node pod-provider/backend/candidates/atproto-signed-repo-proof/hosted-reservation-tls-live.mjs
+      - name: Remove ephemeral test certificates
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/paper-hosted-tls" "$RUNNER_TEMP/local-plc.json"
+      - name: Destroy disposable persistent Jena and secrets
+        if: always()
+        run: |
+          docker compose -p paper-hosted-fuseki -f pod-provider/docker-compose-fuseki-isolation.yml down -v --remove-orphans
+          sudo rm -rf pod-provider/data/fuseki_isolation
+          rm -f "$RUNNER_TEMP/paper-hosted-fuseki-secrets.json"

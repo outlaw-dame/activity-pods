@@ -61,9 +61,15 @@ case "$2" in
  get-object-lock-configuration)
   [[ "$*" == *'ObjectLockConfiguration.ObjectLockEnabled'* ]] || exit 29
   [[ "$*" == *'Rule.DefaultRetention.Mode'* ]] || exit 30
-  [[ "$*" == *'Days>='*'400'* ]] || exit 31
-  [[ "$*" == *'Years>='*'2'* ]] || exit 32
+  if [[ "$(printenv PAPER_PORTABLE_WORM_RETENTION_PROFILE || true)" == disposable-30d ]]; then
+   [[ "$*" == *'Days>='*'30'* ]] || exit 31
+   [[ "$*" == *'Years>='*'1'* ]] || exit 32
+  else
+   [[ "$*" == *'Days>='*'400'* ]] || exit 31
+   [[ "$*" == *'Years>='*'2'* ]] || exit 32
+  fi
   case "$MOCK_CASE" in
+   thirtyday) if [[ "$(printenv PAPER_PORTABLE_WORM_RETENTION_PROFILE || true)" == disposable-30d ]]; then echo 'True'; else echo 'False'; fi;;
    badlock|governance|noretention) echo 'False';;
    lockabsent) echo 'None';;
    faillock) exit 43;;
@@ -87,7 +93,7 @@ function run(kind='pass',changes={}){
   'AWS_ROLE_ARN','AWS_WEB_IDENTITY_TOKEN_FILE',
   'AWS_CONTAINER_CREDENTIALS_RELATIVE_URI','AWS_CONTAINER_CREDENTIALS_FULL_URI',
   'AWS_CONTAINER_AUTHORIZATION_TOKEN','AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE',
-  'BOTO_CONFIG'
+  'BOTO_CONFIG','PAPER_PORTABLE_WORM_RETENTION_PROFILE'
  ])delete env[name];
  Object.assign(env,changes);
  try{
@@ -241,4 +247,14 @@ test('accepts repeated printable ASCII config without od duplicate compression',
  assert.equal(JSON.parse(r.stdout).releaseAccepted,false);
  assert.ok(r.commands.some(c=>c.startsWith('s3api get-bucket-versioning')));
  assert.ok(r.commands.some(c=>c.startsWith('s3api get-object-lock-configuration')));
+});
+
+test('30-day Storj default is an explicit disposable-only observation, never archive-policy evidence',()=>{
+ const strict=run('thirtyday');assert.notEqual(strict.status,0);assert.match(strict.stderr,/400D_NOT_VERIFIED/u);
+ const short=run('thirtyday',{PAPER_PORTABLE_WORM_RETENTION_PROFILE:'disposable-30d'});
+ assert.equal(short.status,0,short.stderr);const v=JSON.parse(short.stdout);
+ assert.equal(v.schema,'paper.storj-custody.disposable-readonly-preflight.v1');
+ assert.equal(v.defaultRetentionAtLeastDays,30);assert.equal(v.productionArchiveRetentionVerified,false);assert.equal(v.releaseAccepted,false);
+ assert.ok(short.commands.every(c=>!/(put-object|delete-object|put-bucket)/u.test(c)));
+ const invalid=run('pass',{PAPER_PORTABLE_WORM_RETENTION_PROFILE:'1'});assert.notEqual(invalid.status,0);assert.match(invalid.stderr,/STORJ_RETENTION_PROFILE_UNSAFE/u);
 });

@@ -243,6 +243,7 @@ describe('the mirror', () => {
     await tick();
     expect(mirror.status()).toMatchObject({ readsCompared: 2, readsDifferent: 1, differences: { rows: 1 } });
     expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('triplestore mirror difference'));
+    expect(mirror.status().byState).toEqual({ recopy: 1 });
     // The query text never reaches the log, only its hash
     expect(JSON.stringify(logger.warn.mock.calls)).not.toContain('?s ?p ?o');
   });
@@ -287,6 +288,74 @@ describe('the mirror', () => {
     mirrorStore.datasets.set('gone', '<http://x/a> <http://x/p> "1" .\n');
     expect(await mirror.copyAll()).toMatchObject({ orphansRemoved: 1, copied: 1 });
     expect([...mirrorStore.datasets.keys()]).toEqual(['kept']);
+  });
+
+  test('retires stale absent state after both stores no longer have the Pod', async () => {
+    const { mirror, mirrorStore, primaryData } = setup({ primaryData: { retired: '' } });
+    await mirror.copyAll();
+    delete primaryData.retired;
+    mirrorStore.datasets.delete('retired');
+    // A late failed write left a bookkeeping entry after deletion.
+    await mirror.write('retired', 'INSERT DATA {}', undefined, async () => ok);
+    await mirror.settle('retired');
+    expect(mirror.status().notSynced).toEqual([{ dataset: 'retired', state: 'recopy' }]);
+    expect(await mirror.copyAll()).toMatchObject({ listed: 0, orphansRemoved: 0 });
+    expect(mirror.status()).toMatchObject({ pods: 0, busyPods: 0, notSynced: [] });
+  });
+
+  test('coalesces equivalent full repairs and serializes stronger repair after a sweep', async () => {
+    const mirrorStore = fakeStore();
+    let listCalls = 0;
+    let release;
+    const primary = {
+      exists: async d => d === 'alice',
+      dump: async () => '',
+      list: async () => {
+        listCalls++;
+        if (listCalls === 1) await new Promise(resolve => { release = resolve; });
+        return ['alice'];
+      }
+    };
+    const mirror = createMirror({
+      settings: { url: 'http://mirror.test/', fetchImpl: mirrorStore.fetchImpl },
+      primary, logger
+    });
+    const sweep = mirror.sweep();
+    while (!release) await tick();
+    const manual = mirror.copyAll({ force: true });
+    const duplicate = mirror.copyAll({ force: true });
+    await tick();
+    expect(listCalls).toBe(1);
+    release();
+    await Promise.all([sweep, manual, duplicate]);
+    expect(listCalls).toBe(2);
+    expect(mirror.status()).toMatchObject({ pods: 1, byState: { synced: 1 }, busyPods: 0 });
+  });
+
+  test('a stale primary listing cannot resurrect an already deleted Pod state', async () => {
+    const mirrorStore = fakeStore();
+    let release;
+    let present = true;
+    const primary = {
+      exists: async d => d === 'stale' && present,
+      dump: async () => '',
+      list: async () => {
+        const snapshot = present ? ['stale'] : [];
+        await new Promise(resolve => { release = resolve; });
+        return snapshot;
+      }
+    };
+    const mirror = createMirror({
+      settings: { url: 'http://mirror.test/', fetchImpl: mirrorStore.fetchImpl },
+      primary, logger
+    });
+    const pass = mirror.copyAll();
+    while (!release) await tick();
+    present = false;
+    await mirror.deleted('stale');
+    release();
+    await pass;
+    expect(mirror.status()).toMatchObject({ pods: 0, notSynced: [], busyPods: 0 });
   });
 
   test('copies again at the next sweep once a mirror that was down answers, without backing off', async () => {

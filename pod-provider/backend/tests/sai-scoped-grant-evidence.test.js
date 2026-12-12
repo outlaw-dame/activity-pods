@@ -91,3 +91,29 @@ test('candidate execution admits exactly one write and requires authoritative re
   expect(unconfirmed.update).toHaveBeenCalledTimes(1);
   await expect(readImmutableCandidateOutcome({select:async()=>bindings(true,false,true)},plan)).resolves.toBe('ready');
 });
+
+test('need-bound candidate requires a revision-bound exact owner-approved snapshot and never expands modes',()=>{
+  const approvedNeed={needUri:'https://agent.example/bob#need',groupUri:'https://agent.example/bob#group',
+    requestedModes:['acl:Write','acl:Read']};
+  const base={...input,accessModes:['acl:Read'],approvedNeed};
+  const bound=compileImmutableScopedGrantCandidate(evidence,base);
+  const unbound=compileImmutableScopedGrantCandidate(evidence,{...input,accessModes:['acl:Read']});
+  expect(bound.grantUri).not.toBe(unbound.grantUri);
+  expect(bound.approvedNeedReceiptUri).toMatch(/^urn:apods:sai:approved-need:v1:[a-f0-9]{64}$/);
+  expect(bound.update).toContain('satisfiesAccessNeed');
+  expect(bound.update).toContain('approved-need-snapshots:v1');
+  expect(bound.currentQuery).toContain('approved-need-snapshots:v1');
+  expect(bound.recordedQuery).not.toContain('approved-need-snapshots:v1');
+  expect(bound).toEqual(compileImmutableScopedGrantCandidate(evidence,{...base,
+    approvedNeed:{...approvedNeed,requestedModes:['acl:Read','acl:Write']}}));
+  const alternate=compileImmutableScopedGrantCandidate(evidence,{...base,
+    approvedNeed:{...approvedNeed,needUri:'https://agent.example/bob#alternate'}});
+  expect(alternate.approvedNeedReceiptUri).toBe(bound.approvedNeedReceiptUri);
+  expect(alternate.grantUri).not.toBe(bound.grantUri);
+  expect(compileImmutableScopedGrantCandidate(evidence,{...base,revision:2}).approvedNeedReceiptUri).not.toBe(bound.approvedNeedReceiptUri);
+  for(const invalid of [{...approvedNeed,requestedModes:['acl:Write']},{...approvedNeed,requestedModes:['acl:Read','acl:Control']},
+    {...approvedNeed,requestedModes:['acl:Read','acl:Read']},{...approvedNeed,needUri:'http://agent.example/need'},
+    {...approvedNeed,needUri:approvedNeed.groupUri},{...approvedNeed,needUri:'https://agent.example/need> ?p ?o'}]){
+    expect(()=>compileImmutableScopedGrantCandidate(evidence,{...base,approvedNeed:invalid})).toThrow();
+  }
+});

@@ -374,16 +374,57 @@ export function compileScopedGrantEvidence(evidence: Evidence, input: {
  * The exact existing current-evidence guard is evaluated in the same update
  * as insertion; a stale or inconsistent candidate cannot be materialized.
  */
+export interface ApprovedScopedNeed {
+  needUri:string;
+  groupUri:string;
+  requestedModes:readonly string[];
+}
+const approvedNeedGraph='<urn:apods:sai:approved-need-snapshots:v1>';
+
+/** An independently admitted, owner-approved, same-dataset snapshot is
+ * required. This compiler cannot establish external document provenance or
+ * mint consent. The receipt has one deterministic identity per exact
+ * resource revision and grantee; competing Need bindings cannot coexist.
+ * Only the bounded WebACL mode subset and explicit resource scope qualify.
+ */
+function approvedScopedNeed(evidence:Evidence,snapshot:ReturnType<typeof compileScopedGrantEvidence>['grant'],
+  need:ApprovedScopedNeed){
+  const needUri=checkedIri(need.needUri,true),groupUri=checkedIri(need.groupUri,true);
+  if(!needUri.startsWith('https://')||!groupUri.startsWith('https://')||needUri===groupUri||
+    !Array.isArray(need.requestedModes)||need.requestedModes.length<1||need.requestedModes.length>3||
+    new Set(need.requestedModes).size!==need.requestedModes.length||
+    need.requestedModes.some(mode=>!['acl:Read','acl:Write','acl:Append'].includes(mode)))deny();
+  const requested=[...need.requestedModes].sort();
+  if(snapshot.accessModes.some(mode=>!requested.includes(mode)))deny();
+  const receipt=term('urn:apods:sai:approved-need:v1:'+hash([evidence.owner,evidence.resourceUri,snapshot.grantee,snapshot.revision]));
+  const triples:Triple[]=[
+    [receipt,pred('owner'),term(evidence.owner)],
+    [receipt,pred('grantee'),term(snapshot.grantee)],
+    [receipt,pred('resourceUri'),term(evidence.resourceUri)],
+    [receipt,pred('shapeTreeUri'),term(evidence.shapeTreeUri)],
+    [receipt,pred('revision'),String(snapshot.revision)],
+    [receipt,pred('accessNeed'),term(needUri)],
+    [receipt,pred('accessNeedGroup'),term(groupUri)],
+    ...requested.map((m):Triple=>[receipt,pred('requestedMode'),term(acl+m.slice(4))]),
+    ...snapshot.accessModes.map((m):Triple=>[receipt,pred('approvedMode'),term(acl+m.slice(4))])
+  ];
+  return {receipt,needUri,groupUri,requested,guard:exactSubject(receipt,triples,approvedNeedGraph)};
+}
 export function compileImmutableScopedGrantCandidate(evidence: Evidence,
-  input: Parameters<typeof compileScopedGrantEvidence>[1]) {
+  input: Parameters<typeof compileScopedGrantEvidence>[1] & {approvedNeed?:ApprovedScopedNeed}) {
   const current = compileScopedGrantEvidence(evidence,input);
   const snapshot = current.grant;
   const epochs = [...(input.admissionEpochs ?? [])].sort((a,b)=>a.grantee < b.grantee ? -1 : a.grantee > b.grantee ? 1 : 0)
     .map(e=>[e.grantee,e.token]);
   const root = identities(evidence).root;
-  const version = hash(['apods-sai-grant-version-v1',provenanceKeys.map(k=>k==='storageRoot'?root:evidence[k]),
+  const need=input.approvedNeed===undefined?undefined:approvedScopedNeed(evidence,snapshot,input.approvedNeed);
+  // Keep all existing unbound version IDs stable. The approved binding is
+  // a different immutable version and includes the exact reviewed need.
+  const version = hash([need?'apods-sai-need-bound-grant-version-v1':'apods-sai-grant-version-v1',
+    provenanceKeys.map(k=>k==='storageRoot'?root:evidence[k]),
     snapshot.revision,snapshot.grantee,snapshot.accessModes,snapshot.delegationAllowed,epochs,
-    snapshot.child ? [snapshot.child.grantee,snapshot.child.accessModes] : null]);
+    snapshot.child ? [snapshot.child.grantee,snapshot.child.accessModes] : null,
+    ...(need?[[need.needUri,need.groupUri,need.requested]]:[])]);
   const direct = term(checkedIri(root+'/sai-grant-version-'+version));
   const child = snapshot.child ? term(checkedIri(root+'/sai-delegated-grant-version-'+hash([version,snapshot.child.grantee]))) : undefined;
   const original = projections(evidence,snapshot.grantee,[...snapshot.accessModes]);
@@ -391,11 +432,13 @@ export function compileImmutableScopedGrantCandidate(evidence: Evidence,
   const versionGraph = '<urn:apods:sai:immutable-grant-candidates:v1>';
   const directTriples = original.b.map((t):Triple=>[direct,t[1],t[2]]);
   const childTriples = child ? slot.rdf.map((t):Triple=>[child,t[1],t[2]===original.grant?direct:t[2]]) : [];
-  const guard = '{ '+current.query+' } FILTER(?current)';
+  if(need)directTriples.push([direct,term(interop+'satisfiesAccessNeed'),term(need.needUri)]);
+  const guard = '{ '+current.query+' } FILTER(?current)'+(need?' '+need.guard:'');
   const absent = [exactSubject(direct,[],versionGraph),...(child?[exactSubject(child,[],versionGraph)]:[])].join('\n');
   const recorded = [exactSubject(direct,directTriples,versionGraph),...(child?[exactSubject(child,childTriples,versionGraph)]:[])].join('\n');
   return Object.freeze({
     grantUri:direct.slice(1,-1), childGrantUri:child?.slice(1,-1),
+    ...(need?{approvedNeedReceiptUri:need.receipt.slice(1,-1)}:{}),
     update:'INSERT { '+graph(versionGraph,statements([...directTriples,...childTriples]))+' } WHERE { '+guard+' '+absent+' }',
     recordedQuery:'ASK WHERE { '+recorded+' }',
     currentQuery:'ASK WHERE { '+guard+' '+recorded+' }',

@@ -302,6 +302,24 @@ const versionInput={revision:3,grantee:grantor,accessModes:parentModes,
   delegation:{grantor,child:{grantee:child,accessModes:['acl:Read']}}};
 const version=compileImmutableScopedGrantCandidate(delegatedEvidence,versionInput);
 const versionGraph='<urn:apods:sai:immutable-grant-candidates:v1>';
+const needGraph='<urn:apods:sai:approved-need-snapshots:v1>';
+const need='https://social-proof.example/bob#need-articles',group='https://social-proof.example/bob#need-group';
+const bound=compileImmutableScopedGrantCandidate(delegatedEvidence,{...versionInput,approvedNeed:{
+  needUri:need,groupUri:group,requestedModes:['acl:Read','acl:Write']}});
+const receipt=iri(bound.approvedNeedReceiptUri);
+const needPred=k=>iri('urn:apods:sai:mutation:v1:'+k);
+// Disposable independently specified consent receipt. No production writer
+// or remote request is authorized by this test fixture.
+const needTriples=`${receipt} ${needPred('owner')} ${iri(owner)} ;
+  ${needPred('grantee')} ${iri(grantor)} ;
+  ${needPred('resourceUri')} ${delegatedResource} ;
+  ${needPred('shapeTreeUri')} ${tree} ;
+  ${needPred('revision')} 3 ;
+  ${needPred('accessNeed')} ${iri(need)} ;
+  ${needPred('accessNeedGroup')} ${iri(group)} ;
+  ${needPred('requestedMode')} acl:Read, acl:Write ;
+  ${needPred('approvedMode')} acl:Read, acl:Write .`;
+
 async function delegationPrepare() {
   assert.equal(await runScopedRequest(executionStore,delegatedEvidence,parentRequest),'committed-current');
   // No owner opt-in: even an otherwise valid child plan at the current revision refuses.
@@ -326,6 +344,20 @@ async function delegationPrepare() {
   await Promise.all([update(version.update),update(version.update)]);
   assert.equal((await query(version.recordedQuery)).boolean,true);
   assert.equal((await query(version.currentQuery)).boolean,true);
+  // A caller's need identifiers and a valid existing permission do not
+  // authorize creation of a need-bound immutable grant.
+  assert.equal(await executeImmutableCandidate(executionStore,bound),'not-admitted');
+  await update('INSERT DATA { GRAPH '+needGraph+' { '+needTriples+' } }');
+  const wrong=compileImmutableScopedGrantCandidate(delegatedEvidence,{...versionInput,approvedNeed:{
+    needUri:need+'-other',groupUri:group,requestedModes:['acl:Read','acl:Write']}});
+  assert.equal(await executeImmutableCandidate(executionStore,wrong),'not-admitted');
+  const contradict=receipt+' '+needPred('approvedMode')+' acl:Append .';
+  await update('INSERT DATA { GRAPH '+needGraph+' { '+contradict+' } }');
+  assert.equal(await executeImmutableCandidate(executionStore,bound),'not-admitted');
+  await update('DELETE DATA { GRAPH '+needGraph+' { '+contradict+' } }');
+  assert.equal(await executeImmutableCandidate(executionStore,bound),'recorded-current');
+  assert.equal(await ask('GRAPH '+versionGraph+' { '+iri(bound.grantUri)+' interop:satisfiesAccessNeed '+iri(need)+' }'),true);
+  assert.equal(await ask('GRAPH '+versionGraph+' { '+iri(bound.childGrantUri)+' interop:satisfiesAccessNeed ?need }'),false);
 }
 async function delegationVerify() {
   const competing=compileScopedDelegatedGrant(delegatedEvidence,{...delegatedInput,operationId:operation(24)});
@@ -336,6 +368,13 @@ async function delegationVerify() {
   assert.equal(snapshot.child.grantUri,delegatedPlan.childGrant.slice(1,-1));
   assert.equal(snapshot.child.parentGrantUri,snapshot.grantUri);
   assert.deepEqual(snapshot.child.accessModes,['acl:Read']);
+  // The need-bound record and independently approved snapshot survive
+  // restart; loss of approval invalidates currentness without altering history.
+  assert.equal(await readImmutableCandidateOutcome(executionStore,bound),'recorded-current');
+  await update('DELETE DATA { GRAPH '+needGraph+' { '+needTriples+' } }');
+  assert.equal(await readImmutableCandidateOutcome(executionStore,bound),'recorded-not-current');
+  await update('INSERT DATA { GRAPH '+needGraph+' { '+needTriples+' } }');
+  assert.equal(await readImmutableCandidateOutcome(executionStore,bound),'recorded-current');
   // The immutable candidate was written before the store restart.
   assert.notEqual(version.grantUri,snapshot.grantUri);
   assert.notEqual(version.childGrantUri,snapshot.child.grantUri);
@@ -380,6 +419,7 @@ async function delegationVerify() {
   assert.equal((await query(version.currentQuery)).boolean,false);
   let historicalWrites=0;
   assert.equal(await readImmutableCandidateOutcome(executionStore,version),'recorded-not-current');
+  assert.equal(await readImmutableCandidateOutcome(executionStore,bound),'recorded-not-current');
   assert.equal(await executeImmutableCandidate({...executionStore,update:async()=>{historicalWrites++;}},version),'recorded-not-current');
   assert.equal(historicalWrites,0);
   await update(version.update);

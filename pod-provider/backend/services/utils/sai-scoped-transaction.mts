@@ -121,6 +121,19 @@ function requestIdentity(evidence: Evidence, input: ScopedRequest) {
   const revision = input.expectedRevision + 1;
   return { ids, desired, canonical, requestDigest, receipt, revision };
 }
+/** Same live-admission predicate for mutation and current-success readback.
+ * Historical receipts are unchanged; pure removal needs no live membership.
+ * An absent epoch matches only a never-managed principal.
+ */
+function scopedLiveAdmission(evidence: Evidence, desired: ReturnType<typeof sorted>,
+  epochs: readonly ScopedAdmissionEpoch[] = []) {
+  if (new Set(epochs.map(e=>e.grantee)).size !== epochs.length || epochs.some(e=>
+    typeof e.token !== 'string' || !desired.some(row=>row.grantee===e.grantee && row.accessModes.length))) deny();
+  const active = desired.filter(row=>row.accessModes.length);
+  return active.length ? [nativeMembershipWhere(evidence), ...active.map(row=>
+    scopedEpochWhere(evidence.owner,row.grantee,epochs.find(e=>e.grantee===row.grantee)?.token))] : [];
+}
+
 /** Recover an original desired-state request after process restart without
  * reconstructing the old modes. Exact receipt request fingerprint and
  * projection are read in one snapshot. A reused operation ID with different
@@ -139,11 +152,11 @@ export function scopedRequestOutcomeQuery(evidence: Evidence, input: ScopedReque
     ' FILTER(DATATYPE(?laterRevision) = <http://www.w3.org/2001/XMLSchema#integer> && ' +
     'REGEX(STR(?laterRevision), "^[1-9][0-9]*$") && ?laterRevision > ' + revision +
     ' && ?laterRevision <= ' + Number.MAX_SAFE_INTEGER + ')';
-  const projected = desired.flatMap(row => {
+  const projected = [...scopedLiveAdmission(evidence,desired,input.admissionEpochs), ...desired.flatMap(row => {
     const { authorization, grant, permission, a, b, c } = projections(evidence, row.grantee, row.accessModes);
     return [exactSubject(authorization, a), exactSubject(grant, b), exactSubject(permission, c, aclGraph),
       slotProjection(evidence, row.grantee).pattern];
-  }).join('\n');
+  })].join('\n');
   return 'SELECT ?present ?recorded ?current ?later ?projection WHERE { ' +
     'BIND(EXISTS { ' + graph(ledger, receipt + ' ?rp ?ro .') + ' } AS ?present) ' +
     'BIND(EXISTS { ' + receiptPattern + ' } AS ?recorded) ' +
@@ -246,13 +259,13 @@ function compileDelegationMutation(evidence: Evidence, input: DelegationMutation
   const receiptTriples: Triple[] = [[receipt, pred('resource'), ids.state],
     [receipt, pred('digest'), '"' + digest + '"'], [receipt, pred('requestDigest'), '"' + requestDigest + '"'],
     [receipt, pred('revision'), String(next)]];
-  const where = [requiresMembership ? membership : '',
-    ...(requiresMembership ? [scopedEpochWhere(evidence.owner,parent.grantee),
-      ...(newSlot?.child ? [scopedEpochWhere(evidence.owner,newSlot.child.grantee)] : [])] : []),
-    exactSubject(ids.state, oldState, ledger),
-    exactSubject(receipt, [], ledger), exactSubject(parentProjection.authorization, parentProjection.a),
-    exactSubject(parentProjection.grant, parentProjection.b), exactSubject(parentProjection.permission, parentProjection.c, aclGraph),
-    before.pattern].join('\n');
+  const live = requiresMembership ? [membership,scopedEpochWhere(evidence.owner,parent.grantee),
+    ...(newSlot?.child ? [scopedEpochWhere(evidence.owner,newSlot.child.grantee)] : [])] : [];
+  const parentExact = [exactSubject(parentProjection.authorization, parentProjection.a),
+    exactSubject(parentProjection.grant, parentProjection.b), exactSubject(parentProjection.permission, parentProjection.c, aclGraph)];
+  const where = [...live,exactSubject(ids.state, oldState, ledger),
+    exactSubject(receipt, [], ledger), ...parentExact, before.pattern].join('\n');
+  const readback = [...live,...parentExact,after.pattern].join('\n');
   const deletion = [statements(before.rdf), graph(aclGraph, statements(before.rights)),
     graph(ledger, statements([...oldState, ...before.policy]))].join('\n');
   const insertion = [statements(after.rdf), graph(aclGraph, statements(after.rights)),
@@ -264,7 +277,7 @@ function compileDelegationMutation(evidence: Evidence, input: DelegationMutation
     receiptQuery: 'ASK WHERE { ' + recorded + ' }',
     currentQuery: 'ASK WHERE { ' + current + ' }',
     outcomeQuery: 'SELECT ?recorded ?current ?projection WHERE { BIND(EXISTS { ' + recorded +
-      ' } AS ?recorded) BIND(EXISTS { ' + current + ' } AS ?current) BIND(EXISTS { ' + after.pattern + ' } AS ?projection) }',
+      ' } AS ?recorded) BIND(EXISTS { ' + current + ' } AS ?current) BIND(EXISTS { ' + readback + ' } AS ?projection) }',
     expectedRevision: input.expectedRevision, revision: next, digest, requestDigest,
     revocationOnly: !newSlot?.child && Boolean(oldSlot?.child), rows: Object.freeze([]),
     childGrant: after.childGrant, childPermission: after.childPermission
@@ -383,7 +396,6 @@ export function compileScopedTransaction(evidence: Evidence, input: {
   previousDelegations?: readonly ScopedDelegationSlot[];
   admissionEpochs?: readonly ScopedAdmissionEpoch[];
 }) {
-  const membership = nativeMembershipWhere(evidence);
   const { ids, desired, canonical, requestDigest, receipt, revision: next } = requestIdentity(evidence, input);
   const previous = sorted(normalizeResourceAuthorizationBatch(evidence.owner, evidence.resourceUri, input.previous).authorizations);
   if (!desired.length || previous.length !== desired.length ||
@@ -416,12 +428,9 @@ export function compileScopedTransaction(evidence: Evidence, input: {
   // Any nonempty desired permission requires current membership.
   const revocationOnly = desired.every(r => r.accessModes.length === 0);
   if (revocationOnly && !previous.some(r => r.accessModes.length)) deny();
-  const epochs = input.admissionEpochs ?? [];
-  if (new Set(epochs.map(e=>e.grantee)).size !== epochs.length || epochs.some(e=>
-    typeof e.token !== 'string' || !desired.some(row=>row.grantee===e.grantee && row.accessModes.length))) deny();
-  const where: string[] = revocationOnly ? [] : [membership, ...desired.filter(row=>row.accessModes.length)
-    .map(row=>scopedEpochWhere(evidence.owner,row.grantee,epochs.find(e=>e.grantee===row.grantee)?.token))];
-  const readback: string[] = [];
+  const live = scopedLiveAdmission(evidence,desired,input.admissionEpochs);
+  const where: string[] = [...live];
+  const readback: string[] = [...live];
   // No unknown triples are deleted: verify the complete expected subject
   // shape, including absence, under the same store transaction.
 

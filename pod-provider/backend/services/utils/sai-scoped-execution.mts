@@ -201,7 +201,7 @@ export async function prepareScopedTransaction(store: ScopedStore, evidence: Evi
  * transfer and no cached or historical grant returned as current evidence.
  */
 export async function readScopedGrantEvidence(store: Pick<ScopedStore,'select'>,evidence: Evidence,
-  input:{grantee:string;revision?:number}) {
+  input:{grantee:string;revision?:number;admittedEpoch?:string}) {
   if (input.revision !== undefined && (!Number.isSafeInteger(input.revision) || input.revision < 1)) throw new Error('Invalid grant evidence revision');
   const desired = normalizeResourceAuthorizationBatch(evidence.owner,evidence.resourceUri,
     [{grantee:input.grantee,accessModes:[]}]).authorizations;
@@ -214,6 +214,8 @@ export async function readScopedGrantEvidence(store: Pick<ScopedStore,'select'>,
   for (const grantee of [previous.grantee,...(slot?.child ? [slot.child.grantee] : [])]) {
     const epoch = await readScopedEpoch(store,evidence.owner,grantee);
     if (epoch && epoch.status !== 'open') throw new Error('Managed grant lifecycle blocked');
+    if (grantee===previous.grantee && input.admittedEpoch!==undefined && epoch?.token!==input.admittedEpoch)
+      throw new Error('Managed grant admission epoch changed');
     if (epoch) admissionEpochs.push({grantee,token:epoch.token});
   }
   const snapshot = compileScopedGrantEvidence(evidence,{revision:observed.revision,grantee:previous.grantee,

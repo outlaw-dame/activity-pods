@@ -76,4 +76,75 @@ async function proveNativeMembershipHttp({ owner, token, other, appToken, query 
     ownerOnly: true, otherOwner: Boolean(other), appImpersonation: Boolean(appToken), noAclMutation: true,
     disposableRouteOnly: true }));
 }
-module.exports = { proveNativeMembershipHttp };
+async function proveNativeScopedEndpoint({ owner, token, appToken, app, query }) {
+  const { randomUUID } = require('node:crypto');
+  assert.equal(process.env.APODS_SAI_SCOPED_ENDPOINT_DISPOSABLE, 'confirmed');
+  const e = await findMembership(owner, query);
+  const target = base + '/.auth-agent/resource-authorizations';
+  const submit = async (credential, body) => {
+    const res = await fetch(target, { method: 'POST', redirect: 'manual',
+      headers: { 'content-type': 'application/json', ...(credential ? { authorization: 'Bearer ' + credential } : {}) },
+      body: JSON.stringify(body), signal: AbortSignal.timeout(30000) });
+    const txt = await res.text();
+    let data; try { data = JSON.parse(txt); } catch { data = null; }
+    return { status: res.status, data, cache: res.headers.get('cache-control') };
+  };
+  const get = async (resource, credential) => {
+    const res = await fetch(resource, { redirect: 'manual', headers: { accept: 'application/ld+json',
+      ...(credential ? { authorization: 'Bearer ' + credential } : {}) }, signal: AbortSignal.timeout(30000) });
+    await res.body?.cancel();
+    return res.status;
+  };
+  const managed = async () => query(e.dataset, 'SELECT ?s ?p ?o WHERE { GRAPH <http://semapps.org/webacl> { ' +
+    '?s <http://www.w3.org/ns/auth/acl#agent> ' + term(app) + ' ; ?p ?o . ' +
+    'FILTER(STRSTARTS(STR(?s), "urn:apods:sai:mutation:v1:acl:")) } } ORDER BY ?s ?p ?o');
+  const grant = { shapeTreeUri: e.shapeTreeUri, resourceUri: e.resourceUri, expectedRevision: 0,
+    operationId: randomUUID(), authorizations: [{ grantee: app, accessModes: ['acl:Read'] }] };
+  assert.equal(await get(e.resourceUri, token), 200);
+  assert([403,404].includes(await get(e.resourceUri, appToken)), 'App already has native private profile access');
+  assert.equal((await managed()).length, 0);
+  for (const [credential, body] of [[null, grant], [appToken, grant],
+    [token, { ...grant, dataset: 'settings' }],
+    [token, { ...grant, resourceUri: owner + '/data/missing-scoped-proof' }],
+    [token, { ...grant, authorizations: [{ grantee: app, accessModes: ['acl:Control'] }] }],
+    [token, { ...grant, authorizations: [{ grantee: 'https://unregistered.example/client', accessModes: ['acl:Read'] }] }]]) {
+    const denied = await submit(credential, body);
+    assert([400,401,403,409,422].includes(denied.status), 'Invalid scoped operation admitted: ' + denied.status);
+  }
+  assert.equal((await managed()).length, 0);
+  const accepted = await submit(token, grant);
+  assert.equal(accepted.status, 200, 'Scoped grant refused: ' + JSON.stringify(accepted.data).slice(0,400));
+  assert.equal(accepted.cache, 'no-store');
+  assert.equal(accepted.data.outcome, 'committed-current');
+  assert.equal(accepted.data.revision, 1);
+  const rows = await managed();
+  assert(rows.length > 0);
+  const accessTo = rows.filter(r => r.p.value === 'http://www.w3.org/ns/auth/acl#accessTo');
+  assert.equal(accessTo.length, 1);
+  assert.equal(accessTo[0].o.value, e.resourceUri);
+  assert(!rows.some(r => r.p.value === 'http://www.w3.org/ns/auth/acl#default'));
+  assert.equal(await get(e.resourceUri, appToken), 200, 'Committed scoped Read not effective over HTTP');
+  const replay = await submit(token, grant);
+  assert.equal(replay.status, 200);
+  assert.deepEqual(replay.data, accepted.data);
+  const conflict = await submit(token, { ...grant, authorizations: [{ grantee: app, accessModes: ['acl:Write'] }] });
+  assert([409,503].includes(conflict.status));
+  assert.deepEqual(await managed(), rows);
+  const revoke = { ...grant, expectedRevision: 1, operationId: randomUUID(),
+    authorizations: [{ grantee: app, accessModes: [] }] };
+  const removed = await submit(token, revoke);
+  assert.equal(removed.status, 200, 'Scoped revoke refused: ' + JSON.stringify(removed.data).slice(0,400));
+  assert.equal(removed.data.revision, 2);
+  assert.equal((await managed()).length, 0);
+  assert([403,404].includes(await get(e.resourceUri, appToken)), 'App retained revoked Read over HTTP');
+  assert.equal(await get(e.resourceUri, token), 200);
+  const historical = await submit(token, grant);
+  assert.equal(historical.status, 409);
+  assert.equal(historical.data.outcome, 'committed-not-current');
+  assert.equal((await managed()).length, 0);
+  console.log(JSON.stringify({ ok: true, proof: 'native-scoped-resource-endpoint',
+    realOwner: true, registeredAppDeniedMutation: true, exactResourceAcl: true,
+    httpGrantRevoke: true, cachedReadRevocation: true, replay: true, historicalReceipt: true,
+    productionReleaseClosed: true }));
+}
+module.exports = { proveNativeMembershipHttp, proveNativeScopedEndpoint };

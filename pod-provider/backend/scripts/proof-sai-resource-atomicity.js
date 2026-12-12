@@ -10,7 +10,7 @@ const assert = require('node:assert/strict');
 const { createStoreClient } = require('../utils/triplestore-mirror.mts');
 const { nativeMembershipWhere } = require('../services/utils/sai-native-membership.mts');
 const { compileScopedTransaction } = require('../services/utils/sai-scoped-transaction.mts');
-const { executeScopedTransaction, readScopedOutcome, prepareScopedTransaction } = require('../services/utils/sai-scoped-execution.mts');
+const { executeScopedTransaction, readScopedOutcome, prepareScopedTransaction, runScopedRequest } = require('../services/utils/sai-scoped-execution.mts');
 
 const store = createStoreClient({
   url: process.env.STORE_URL || 'http://127.0.0.1:3040/',
@@ -186,6 +186,11 @@ async function scopedVerify() {
   assert.notEqual(wonA, await applied(b));
   const winning = wonA ? a : b, before = wonA ? modesA : modesB;
   assert.equal(await current(winning), true);
+  const originalRequest = { expectedRevision: 0, operationId: operation(wonA ? 1 : 2), desired: before };
+  let recoveryWriteAttempts = 0;
+  const readOnlyStore = { ...executionStore, update: async () => { recoveryWriteAttempts++; throw Error('Recovery attempted another write'); } };
+  assert.equal(await runScopedRequest(readOnlyStore, evidence, originalRequest), 'committed-current');
+  assert.equal(await runScopedRequest(readOnlyStore, evidence, { ...originalRequest, desired: empty }), 'reconciliation-required');
   await withWebAcl(async hasRight => {
     const reader = wonA ? client : peer, writer = wonA ? peer : client;
     assert.equal(await hasRight(reader, evidence.resourceUri, 'read'), true);
@@ -226,6 +231,9 @@ async function scopedVerify() {
   assert.equal(await current(winning), false);
   assert.equal(await readScopedOutcome(executionStore, winning), 'committed-not-current');
   assert.equal(await executeScopedTransaction(executionStore, revoke), 'committed-current');
+  assert.equal(await runScopedRequest(readOnlyStore, evidence, originalRequest), 'committed-not-current');
+  assert.equal(await runScopedRequest(readOnlyStore, evidence, { expectedRevision: 1, operationId: operation(3), desired: empty }), 'committed-current');
+  assert.equal(recoveryWriteAttempts, 0, 'Restart recovery must not even attempt a write');
   for (const item of revoke.rows) {
     assert.equal(await ask(item.authorization + ' ?p ?o'), false);
     assert.equal(await ask(item.grant + ' ?p ?o'), false);
@@ -329,7 +337,7 @@ async function verify() {
   const phase = process.argv[2];
   assert(['prepare', 'verify'].includes(phase));
   await (phase === 'prepare' ? prepare() : verify());
-  console.log(JSON.stringify({ ok: true, phase, proof: 'sai-resource-atomicity', synthetic: true, nativeMembershipGuard: true, scopedCompiler: true, realWebAclEvaluator: phase === 'verify', scopedExecutionRecovery: true }));
+  console.log(JSON.stringify({ ok: true, phase, proof: 'sai-resource-atomicity', synthetic: true, nativeMembershipGuard: true, scopedCompiler: true, realWebAclEvaluator: phase === 'verify', scopedExecutionRecovery: true, restartSafeRequestReceipt: true }));
 })().catch(error => {
   console.error(error);
   process.exitCode = 1;

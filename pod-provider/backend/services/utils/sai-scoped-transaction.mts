@@ -37,6 +37,89 @@ function identities(evidence: Evidence) {
   };
 }
 
+function exactSubject(subject: string, triples: Triple[], g?: string): string {
+  const wrap = (s: string) => g ? graph(g, s) : s;
+  const allowed = triples.map(t => '(sameTerm(?p, ' + t[1] + ') && sameTerm(?o, ' + t[2] + '))').join(' || ');
+  return (triples.length ? wrap(statements(triples)) + '\n' : '') +
+    'FILTER NOT EXISTS { ' + wrap(subject + ' ?p ?o . ' +
+    (allowed ? 'FILTER(!(' + allowed + '))' : '')) + ' }';
+}
+
+function projections(evidence: Evidence, granteeUri: string, modes: string[]) {
+  const { authorization, grant, permission } = identities(evidence).forGrantee(granteeUri);
+  const owner = term(evidence.owner), resource = term(evidence.resourceUri), grantee = term(granteeUri);
+  function projection(subject: string, kind: string, scope: string, modes: string[]): Triple[] {
+    if (!modes.length) return [];
+    return [
+      [subject, rdfType, term(interop + kind)],
+      [subject, term(interop + 'dataOwner'), owner],
+      [subject, term(interop + 'grantedBy'), owner],
+      [subject, term(interop + 'grantee'), grantee],
+      [subject, term(interop + 'registeredShapeTree'), term(evidence.shapeTreeUri)],
+      [subject, term(interop + 'hasDataRegistration'), term(evidence.dataRegistrationUri)],
+      [subject, term(interop + 'hasDataInstance'), resource],
+      [subject, term(interop + scope), term(interop + 'SelectedFromRegistry')],
+      ...modes.map((m): Triple => [subject, term(interop + 'accessMode'), term(acl + m.slice(4))])
+    ];
+  }
+  function aclProjection(modes: string[]): Triple[] {
+    return modes.length ? [[permission, rdfType, term(acl + 'Authorization')],
+      [permission, term(acl + 'agent'), grantee], [permission, term(acl + 'accessTo'), resource],
+      ...modes.map((m): Triple => [permission, term(acl + 'mode'), term(acl + m.slice(4))])] : [];
+  }
+
+  return { authorization, grant, permission,
+    a: projection(authorization, 'DataAuthorization', 'scopeOfAuthorization', modes),
+    b: projection(grant, 'DataGrant', 'scopeOfGrant', modes), c: aclProjection(modes) };
+}
+
+
+interface ScopedRequest { expectedRevision: number; operationId: string; desired: unknown }
+function requestIdentity(evidence: Evidence, input: ScopedRequest) {
+  nativeMembershipWhere(evidence);
+  if (!input || !Number.isSafeInteger(input.expectedRevision) || input.expectedRevision < 0 ||
+      input.expectedRevision >= Number.MAX_SAFE_INTEGER || typeof input.operationId !== 'string' ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(input.operationId)) deny();
+  const desired = sorted(normalizeResourceAuthorizationBatch(evidence.owner, evidence.resourceUri, input.desired).authorizations);
+  if (!desired.length || desired.some(r => r.accessModes.includes('acl:Control'))) deny();
+  const ids = identities(evidence);
+  const canonical = [evidence.owner, ids.root, evidence.registrySetUri, evidence.registryUri,
+    evidence.dataRegistrationUri, evidence.shapeTreeUri, evidence.resourceUri];
+  const requestDigest = hash([canonical, input.expectedRevision, desired]);
+  const receipt = term(ns + 'operation:' + hash([ids.key, input.operationId]));
+  const revision = input.expectedRevision + 1;
+  return { ids, desired, canonical, requestDigest, receipt, revision };
+}
+/** Recover an original desired-state request after process restart without
+ * reconstructing the old modes. Exact receipt request fingerprint and
+ * projection are read in one snapshot. A reused operation ID with different
+ * content or malformed revision never authorizes another write.
+ */
+export function scopedRequestOutcomeQuery(evidence: Evidence, input: ScopedRequest): string {
+  const { ids, desired, requestDigest, receipt, revision } = requestIdentity(evidence, input);
+  const fixed: Triple[] = [[receipt, pred('resource'), ids.state],
+    [receipt, pred('requestDigest'), '"' + requestDigest + '"'], [receipt, pred('revision'), String(revision)],
+    [receipt, pred('digest'), '?receiptDigest']];
+  const receiptPattern = exactSubject(receipt, fixed, ledger) +
+    ' FILTER(isLiteral(?receiptDigest) && DATATYPE(?receiptDigest) = <http://www.w3.org/2001/XMLSchema#string> && ' +
+    'REGEX(STR(?receiptDigest), "^[0-9a-f]{64}$"))';
+  const currentPattern = exactSubject(ids.state, [[ids.state, pred('revision'), String(revision)]], ledger);
+  const laterPattern = exactSubject(ids.state, [[ids.state, pred('revision'), '?laterRevision']], ledger) +
+    ' FILTER(DATATYPE(?laterRevision) = <http://www.w3.org/2001/XMLSchema#integer> && ' +
+    'REGEX(STR(?laterRevision), "^[1-9][0-9]*$") && ?laterRevision > ' + revision +
+    ' && ?laterRevision <= ' + Number.MAX_SAFE_INTEGER + ')';
+  const projected = desired.flatMap(row => {
+    const { authorization, grant, permission, a, b, c } = projections(evidence, row.grantee, row.accessModes);
+    return [exactSubject(authorization, a), exactSubject(grant, b), exactSubject(permission, c, aclGraph)];
+  }).join('\n');
+  return 'SELECT ?present ?recorded ?current ?later ?projection WHERE { ' +
+    'BIND(EXISTS { ' + graph(ledger, receipt + ' ?rp ?ro .') + ' } AS ?present) ' +
+    'BIND(EXISTS { ' + receiptPattern + ' } AS ?recorded) ' +
+    'BIND(EXISTS { ' + currentPattern + ' } AS ?current) ' +
+    'BIND(EXISTS { ' + laterPattern + ' } AS ?later) ' +
+    'BIND(EXISTS { ' + projected + ' } AS ?projection) }';
+}
+
 /** One authoritative snapshot of revision and requested grantees' managed
  * modes. This is a candidate read, not a capability. The later mutation
  * compares all old RDF/ACL triples atomically and fails on any discrepancy.
@@ -66,11 +149,8 @@ export function compileScopedTransaction(evidence: Evidence, input: {
   desired: unknown;
 }) {
   const membership = nativeMembershipWhere(evidence);
-  if (!input || !Number.isSafeInteger(input.expectedRevision) || input.expectedRevision < 0 ||
-      input.expectedRevision >= Number.MAX_SAFE_INTEGER || typeof input.operationId !== 'string' ||
-      !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(input.operationId)) deny();
+  const { ids, desired, canonical, requestDigest, receipt, revision: next } = requestIdentity(evidence, input);
   const previous = sorted(normalizeResourceAuthorizationBatch(evidence.owner, evidence.resourceUri, input.previous).authorizations);
-  const desired = sorted(normalizeResourceAuthorizationBatch(evidence.owner, evidence.resourceUri, input.desired).authorizations);
   if (!desired.length || previous.length !== desired.length ||
       previous.some((r, i) => r.grantee !== desired[i]?.grantee) ||
       [...previous, ...desired].some(r => r.accessModes.includes('acl:Control')) ||
@@ -78,17 +158,12 @@ export function compileScopedTransaction(evidence: Evidence, input: {
 
   // Identity excludes mutable registration and mode values: relocation or
   // contradictory old state must conflict instead of orphaning an ACL.
-  const ids = identities(evidence);
-  const { root, key, state } = ids;
-  const receipt = term(ns + 'operation:' + hash([key, input.operationId]));
-  const next = input.expectedRevision + 1;
-  const digest = hash([[evidence.owner, root, evidence.registrySetUri, evidence.registryUri,
-    evidence.dataRegistrationUri, evidence.shapeTreeUri, evidence.resourceUri],
-    input.expectedRevision, previous, desired]);
+  const { state } = ids;
+  const digest = hash([canonical, input.expectedRevision, previous, desired]);
   const revision = pred('revision');
   const receiptTriples: Triple[] = [
     [receipt, pred('resource'), state], [receipt, pred('digest'), '"' + digest + '"'],
-    [receipt, revision, String(next)]
+    [receipt, pred('requestDigest'), '"' + requestDigest + '"'], [receipt, revision, String(next)]
   ];
   const oldState: Triple[] = input.expectedRevision === 0 ? [] : [[state, revision, String(input.expectedRevision)]];
   const newState: Triple[] = [[state, revision, String(next)]];
@@ -102,45 +177,14 @@ export function compileScopedTransaction(evidence: Evidence, input: {
   const readback: string[] = [];
   // No unknown triples are deleted: verify the complete expected subject
   // shape, including absence, under the same store transaction.
-  function exactSubject(subject: string, triples: Triple[], g?: string): string {
-    const wrap = (s: string) => g ? graph(g, s) : s;
-    const allowed = triples.map(t => '(sameTerm(?p, ' + t[1] + ') && sameTerm(?o, ' + t[2] + '))').join(' || ');
-    return (triples.length ? wrap(statements(triples)) + '\n' : '') +
-      'FILTER NOT EXISTS { ' + wrap(subject + ' ?p ?o . ' +
-      (allowed ? 'FILTER(!(' + allowed + '))' : '')) + ' }';
-  }
+
   where.push(exactSubject(state, oldState, ledger), exactSubject(receipt, [], ledger));
   const rows = desired.map((row, i) => {
     const { authorization, grant, permission } = ids.forGrantee(row.grantee);
-    const owner = term(evidence.owner), resource = term(evidence.resourceUri), grantee = term(row.grantee);
-    function projection(subject: string, kind: string, scope: string, modes: string[]): Triple[] {
-      if (!modes.length) return [];
-      return [
-        [subject, rdfType, term(interop + kind)],
-        [subject, term(interop + 'dataOwner'), owner],
-        [subject, term(interop + 'grantedBy'), owner],
-        [subject, term(interop + 'grantee'), grantee],
-        [subject, term(interop + 'registeredShapeTree'), term(evidence.shapeTreeUri)],
-        [subject, term(interop + 'hasDataRegistration'), term(evidence.dataRegistrationUri)],
-        [subject, term(interop + 'hasDataInstance'), resource],
-        [subject, term(interop + scope), term(interop + 'SelectedFromRegistry')],
-        ...modes.map((m): Triple => [subject, term(interop + 'accessMode'), term(acl + m.slice(4))])
-      ];
-    }
-    function aclProjection(modes: string[]): Triple[] {
-      return modes.length ? [[permission, rdfType, term(acl + 'Authorization')],
-        [permission, term(acl + 'agent'), grantee], [permission, term(acl + 'accessTo'), resource],
-        ...modes.map((m): Triple => [permission, term(acl + 'mode'), term(acl + m.slice(4))])] : [];
-    }
-    const before = previous[i]!.accessModes;
-    const a = projection(authorization, 'DataAuthorization', 'scopeOfAuthorization', before);
-    const b = projection(grant, 'DataGrant', 'scopeOfGrant', before);
-    const c = aclProjection(before);
+    const { a, b, c } = projections(evidence, row.grantee, previous[i]!.accessModes);
     where.push(exactSubject(authorization, a), exactSubject(grant, b), exactSubject(permission, c, aclGraph));
     oldRdf.push(...a, ...b); oldAcl.push(...c);
-    const nextA = projection(authorization, 'DataAuthorization', 'scopeOfAuthorization', row.accessModes);
-    const nextB = projection(grant, 'DataGrant', 'scopeOfGrant', row.accessModes);
-    const nextC = aclProjection(row.accessModes);
+    const { a: nextA, b: nextB, c: nextC } = projections(evidence, row.grantee, row.accessModes);
     newRdf.push(...nextA, ...nextB);
     newAcl.push(...nextC);
     readback.push(exactSubject(authorization, nextA), exactSubject(grant, nextB),
@@ -163,6 +207,6 @@ export function compileScopedTransaction(evidence: Evidence, input: {
     receiptQuery: 'ASK WHERE { ' + receiptPattern + ' }',
     currentQuery: 'ASK WHERE { ' + currentPattern + ' }',
     outcomeQuery, revocationOnly,
-    expectedRevision: input.expectedRevision, revision: next, digest, rows: Object.freeze(rows)
+    expectedRevision: input.expectedRevision, revision: next, digest, requestDigest, rows: Object.freeze(rows)
   });
 }

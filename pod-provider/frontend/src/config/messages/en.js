@@ -284,7 +284,7 @@ module.exports = {
       signup_network_error: 'Network error. Please try again.',
       password_changed: 'Password changed successfully',
       password_changed_sign_in_again: 'Your password was changed, so you were signed out everywhere. Sign in with your new password.',
-      passkey_sign_in_again: 'For your safety, adding or removing a passkey needs a recent sign-in. Sign in again to continue.',
+      passkey_sign_in_again: 'For your safety, changing passkeys or app passwords needs a recent sign-in. Sign in again to continue.',
       new_password_error: 'An error occurred',
       invalid_password: 'Invalid password',
       locale_changed: 'Language changed successfully',

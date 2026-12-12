@@ -16,6 +16,7 @@ import {
 import scorer from '../../config/scorer';
 import { deletePasskey, listPasskeys, registerPasskey } from '../../utils/passkeys';
 import { SIGNED_OUT_NOTICE_KEY } from '../../utils/signedOutNotice';
+import AppPasswordsCard from './AppPasswordsCard';
 
 const validateConfirmNewPassword = [
   (value, { newPassword, confirmNewPassword }) => {
@@ -255,6 +256,9 @@ const SettingsPasswordPage = () => {
             </List>
           )}
         </Card>
+      </Box>
+      <Box mt={2}>
+        <AppPasswordsCard onReauthRequired={signInAgainForPasskeys} />
       </Box>
     </>
   );

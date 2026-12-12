@@ -26,6 +26,7 @@
  */
 import crypto from 'crypto';
 import moleculer from 'moleculer';
+import { appPasswordCredential, matchAppPassword, readAppPasswords } from '../utils/app-passwords.mts';
 
 const { MoleculerError } = moleculer.Errors;
 
@@ -54,8 +55,14 @@ export interface PasswordVerifyContext {
   call: <T = unknown>(action: string, params: Record<string, unknown>) => Promise<T>;
 }
 
+/**
+ * credential names what signed in, for the sidecar to keep with the session so it can be signed out later:
+ * "password", or "app:<id>" for an app password (utils/app-passwords.mts), which gets the restricted scope.
+ */
 export type PasswordVerifyResult =
-  { ok: true; scope: 'full' } | { ok: false; reason: 'invalid_credentials' | 'rate_limited' };
+  | { ok: true; scope: 'full'; credential: 'password' }
+  | { ok: true; scope: 'app_password_restricted'; credential: string }
+  | { ok: false; reason: 'invalid_credentials' | 'rate_limited' };
 
 function positiveNumber(value: unknown, fallback: number): number {
   const parsed = Number(value);
@@ -176,15 +183,22 @@ export async function verifyInternalPassword(
   // Count the attempt before any await; success clears it.
   limiter.recordFailure(key);
   const startedAt = Date.now();
-  const account = await ctx.call<{ webId?: string; username?: string } | null | undefined>('auth.account.findByWebId', {
-    webId: canonicalAccountId
-  });
-  if (account?.webId === canonicalAccountId && account.username) {
+  const account = await ctx.call<{ webId?: string; username?: string; appPasswords?: unknown; deletedAt?: unknown } | null | undefined>(
+    'auth.account.findByWebId',
+    { webId: canonicalAccountId }
+  );
+  if (account?.webId === canonicalAccountId && account.username && !account.deletedAt) {
+    const appPassword = matchAppPassword(readAppPasswords(account.appPasswords), password);
+    if (appPassword) {
+      limiter.observeCheckDuration(Date.now() - startedAt);
+      limiter.clear(key);
+      return { ok: true, scope: 'app_password_restricted', credential: appPasswordCredential(appPassword.id) };
+    }
     try {
       await ctx.call('auth.account.verify', { username: account.username, password });
       limiter.observeCheckDuration(Date.now() - startedAt);
       limiter.clear(key);
-      return { ok: true, scope: 'full' };
+      return { ok: true, scope: 'full', credential: 'password' };
     } catch {
       // A wrong password gets the same answer as an unknown account.
       limiter.observeCheckDuration(Date.now() - startedAt);

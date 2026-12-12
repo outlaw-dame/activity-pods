@@ -28,6 +28,7 @@
  *   passkey_signin_credential 20 / passkey / 15 minutes
  *   passkey_signin_address  60 / IP  / minute
  *   passkey_change          10 / user / hour   (add or remove a passkey)
+ *   app_password_change     10 / user / hour   (add or remove an app password)
  *
  * Retry: exponential backoff with full jitter, max 2 retries, max delay 200ms.
  * Circuit breaker: opens after 5 consecutive Redis failures; probes after 30s.
@@ -80,6 +81,7 @@ const BUCKETS: Record<string, { windowSec: number; max: number }> = {
   passkey_signin_credential: { windowSec: 900, max: 20 }, // 20 passkey sign-ins / passkey / 15 minutes
   passkey_signin_address: { windowSec: 60, max: 60 }, // 60 passkey sign-in requests / address / minute
   passkey_change: { windowSec: 3_600, max: 10 }, // 10 passkey additions or removals / user / hour
+  app_password_change: { windowSec: 3_600, max: 10 }, // 10 app password additions or removals / user / hour
   // User-triggered remote lookups (WebFinger + actor fetch) and federated Updates.
   fediverse_move_alias: { windowSec: 3_600, max: 20 }, // 20 alias changes / user / hour
   fediverse_move: { windowSec: 3_600, max: 5 }, // 5 move attempts / user / hour

@@ -10,6 +10,7 @@ import {
   type ChallengeRedis
 } from '../utils/passkey-challenges.mts';
 import { providerInvitationRedis } from '../utils/provider-invitations.mts';
+import { requireRecentSignIn, verifyOwnerSession } from '../utils/owner-session.mts';
 import { enforceUserRateLimit } from '../utils/user-rate-limit.mts';
 
 /**
@@ -119,7 +120,6 @@ interface PasskeysApiServiceThis {
   credentialDigest: (credentialId: unknown) => string;
   notifyOwner: (ctx: PasskeysApiContext, webId: string, change: 'added' | 'removed') => void;
   currentTime: () => number;
-  readBearerToken: (ctx: PasskeysApiContext) => string | null;
   userHandleForWebId: (webId: unknown) => Buffer;
   ticketSecret: () => string | undefined;
   signTicket: (payload: TicketPayload) => string;
@@ -610,32 +610,12 @@ export const PasskeysApiService = {
      * passkey the session was started with. Never decodeToken: it does not check the signature.
      */
     async resolveSession(this: PasskeysApiServiceThis, ctx: PasskeysApiContext) {
-      const token = this.readBearerToken(ctx);
-      if (!token) throw new MoleculerError('Authentication required', 401, 'AUTH_REQUIRED');
-
-      let payload: unknown;
-      try {
-        payload = await ctx.call('auth.jwt.verifyServerSignedToken', { token });
-      } catch (_error) {
-        throw new MoleculerError('Authentication required', 401, 'AUTH_REQUIRED');
-      }
-      const webId = (payload as { webId?: unknown } | null)?.webId;
-      if (!payload || typeof payload !== 'object' || typeof webId !== 'string' || !webId.trim()) {
-        throw new MoleculerError('Authentication required', 401, 'AUTH_REQUIRED');
-      }
-      return payload as SessionPayload;
+      return verifyOwnerSession(ctx) as Promise<SessionPayload>;
     },
 
-    /** A session token is minted only when someone signs in, so its iat is when they last did. */
     requireRecentSignIn(this: PasskeysApiServiceThis, session: SessionPayload) {
-      const issued = Number(session.iat);
-      const nowSec = Math.floor(this.currentTime() / 1000);
-      const maxAge = this.settings.reauthMaxAgeSec;
-      if (!Number.isSafeInteger(issued) || issued > nowSec + 60 || nowSec - issued > maxAge) {
-        throw new MoleculerError('Sign in again to change your passkeys', 401, 'PASSKEY_REAUTH_REQUIRED', {
-          maxAgeSec: maxAge
-        });
-      }
+      requireRecentSignIn(session, this.currentTime(), this.settings.reauthMaxAgeSec, 'PASSKEY_REAUTH_REQUIRED',
+        'Sign in again to change your passkeys');
     },
 
     currentTime(this: PasskeysApiServiceThis) {
@@ -676,13 +656,6 @@ export const PasskeysApiService = {
       }).catch((error: unknown) => {
         this.logger.warn(`[Passkeys] could not mail the owner about a passkey change: ${(error as Error)?.message}`);
       });
-    },
-
-    readBearerToken(ctx: PasskeysApiContext) {
-      const authHeader = ctx.meta?.$headers?.authorization || ctx.meta?.$headers?.Authorization;
-      if (!authHeader || typeof authHeader !== 'string') return null;
-      const match = authHeader.match(/^Bearer\s+(.+)$/i);
-      return match?.[1]?.trim() || null;
     },
 
     userHandleForWebId(this: PasskeysApiServiceThis, webId: unknown) {

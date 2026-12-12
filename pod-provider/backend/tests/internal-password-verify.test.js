@@ -7,7 +7,11 @@
 const signingSchema = require('../services/signing.service');
 const { AuthInternalService } = require('../services/auth-internal.service.mts');
 
+const { newAppPasswordRecord, writeAppPasswords } = require('../utils/app-passwords.mts');
+
 const TOKEN = 'c'.repeat(64);
+const APP = newAppPasswordRecord('Graysky', Date.now());
+let aliceAppPasswords = writeAppPasswords([APP.record]);
 const ALICE = 'http://localhost:3000/alice';
 const PASSWORD = 'correct horse battery staple';
 const SAVED = {};
@@ -48,7 +52,7 @@ async function verify(action, service, canonicalAccountId, password) {
     meta: { $headers: { authorization: `Bearer ${TOKEN}` } },
     async call(name, input) {
       if (name === 'auth.account.findByWebId') {
-        return input.webId === ALICE ? { username: 'alice', webId: ALICE } : null;
+        return input.webId === ALICE ? { username: 'alice', webId: ALICE, appPasswords: aliceAppPasswords } : null;
       }
       if (name === 'auth.account.verify') {
         if (input.username === 'alice' && input.password === PASSWORD) return true;
@@ -70,7 +74,7 @@ describe.each(endpoints)('%s', (_name, schema, action) => {
     expect(wrong).toEqual(unknown);
     await expect(verify(action, service, ALICE, PASSWORD)).resolves.toEqual({
       status: 200,
-      body: { ok: true, scope: 'full' }
+      body: { ok: true, scope: 'full', credential: 'password' }
     });
   });
 
@@ -159,5 +163,29 @@ describe('failure tracking memory', () => {
     now += 60000;
     expect(limiter.isLimited(blocked)).toBe(false);
     expect(limiter.buckets.size).toBe(0);
+  });
+});
+
+describe.each(endpoints)('%s with app passwords', (_name, schema, action) => {
+  afterEach(() => { aliceAppPasswords = writeAppPasswords([APP.record]); });
+
+  test('an app password signs in with the restricted scope and names itself', async () => {
+    const service = makeService(schema);
+    await expect(verify(action, service, ALICE, APP.password)).resolves.toEqual({
+      status: 200,
+      body: { ok: true, scope: 'app_password_restricted', credential: `app:${APP.record.id}` }
+    });
+  });
+
+  test('a removed app password, or one in the right format that was never issued, is refused', async () => {
+    const service = makeService(schema);
+    await expect(verify(action, service, ALICE, 'abcd-efgh-ijkl-mnop')).resolves.toMatchObject({ status: 401 });
+    aliceAppPasswords = null;
+    await expect(verify(action, service, ALICE, APP.password)).resolves.toMatchObject({ status: 401 });
+  });
+
+  test("one account's app password does not open another", async () => {
+    const service = makeService(schema);
+    await expect(verify(action, service, 'http://localhost:3000/nobody', APP.password)).resolves.toMatchObject({ status: 401 });
   });
 });

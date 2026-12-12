@@ -219,15 +219,17 @@ module.exports = {
       return completePasswordReset(ctx.params || {}, {
         redis: this.passwordResetRedis || providerInvitationRedis,
         findAccount: email => ctx.call('auth.account.findByEmail', { email }),
-        // A reset by email is how an owner takes the account back, so it also removes every passkey: one a
-        // stolen session added must not outlive the reset. They are removed first, so a failure leaves the
-        // password unchanged (the person asks for a new link) rather than a reset that kept the passkeys.
-        // The new password then ends every session (middlewares/session-lifetime.mts).
+        // A reset by email is how an owner takes the account back, so it also removes every passkey and app
+        // password and signs out every ATProto app: none that a stolen session added may outlive the reset.
+        // They are removed first, so a failure leaves the password unchanged (the person asks for a new link)
+        // rather than a reset that kept them. The new password then ends every session
+        // (middlewares/session-lifetime.mts).
         setNewPassword: async params => {
           // Always called (no hasService check), so a passkeys service that is down or not yet started stops
           // the reset instead of letting it finish with the passkeys still there.
           try {
             await ctx.call('passkeys-api.removeAllForWebId', { webId: params.webId });
+            await ctx.call('app-passwords-api.removeAllForWebId', { webId: params.webId });
           } catch (_error) {
             throw new MoleculerError('Password reset is unavailable right now; ask for a new link in a few minutes',
               503, 'PASSWORD_RESET_UNAVAILABLE', { retryable: true });

@@ -1,4 +1,4 @@
-import { compileScopedTransaction, scopedStateReadQuery, scopedRequestOutcomeQuery, scopedRevocationEvidenceQuery, scopedDelegationSlotReadQuery, compileScopedGrantEvidence } from './sai-scoped-transaction.mts';
+import { compileScopedTransaction, scopedStateReadQuery, scopedRequestOutcomeQuery, scopedRevocationEvidenceQuery, scopedDelegationSlotReadQuery, compileScopedGrantEvidence, compileImmutableScopedGrantCandidate } from './sai-scoped-transaction.mts';
 import type { ScopedDelegationSlot } from './sai-scoped-transaction.mts';
 import type { ScopedAdmissionEpoch } from './sai-scoped-epoch.mts';
 import { readScopedEpoch } from './sai-scoped-epoch.mts';
@@ -66,6 +66,41 @@ export async function executeScopedTransaction(store: ScopedStore, plan: Plan): 
   } catch {
     return 'reconciliation-required';
   }
+}
+
+type ImmutableCandidate = ReturnType<typeof compileImmutableScopedGrantCandidate>;
+export type ImmutableCandidateOutcome = 'ready' | 'recorded-current' | 'recorded-not-current' |
+  'not-admitted' | 'reconciliation-required';
+
+/** Internal proof only. One read distinguishes historical records, stale
+ * authority and conflicting/incomplete candidate data; never infer grant
+ * currentness from an immutable record's existence. */
+export async function readImmutableCandidateOutcome(store: Pick<ScopedStore,'select'>,
+  plan: ImmutableCandidate): Promise<ImmutableCandidateOutcome> {
+  const rows=await store.select(plan.outcomeQuery);
+  if(!Array.isArray(rows)||rows.length!==1||!rows[0]||typeof rows[0]!=='object')
+    throw new Error('Ambiguous immutable candidate readback');
+  const admitted=booleanBinding(rows[0],'admitted');
+  const recorded=booleanBinding(rows[0],'recorded');
+  const absent=booleanBinding(rows[0],'absent');
+  if(recorded===absent)return 'reconciliation-required';
+  if(recorded)return admitted?'recorded-current':'recorded-not-current';
+  return admitted?'ready':'not-admitted';
+}
+
+/** Caller must independently admit owner, dataset and exact original plan.
+ * No public issuance, no ACL writes, no automatic retry after uncertainty.
+ * A transport acknowledgement alone does not prove an insertion. */
+export async function executeImmutableCandidate(store: ScopedStore,
+  plan: ImmutableCandidate): Promise<Exclude<ImmutableCandidateOutcome,'ready'>> {
+  let before:ImmutableCandidateOutcome;
+  try{before=await readImmutableCandidateOutcome(store,plan);}catch{return 'reconciliation-required';}
+  if(before!=='ready')return before;
+  try{await store.update(plan.update);}catch{ /* Resolve lost acknowledgement via authoritative readback. */ }
+  try{
+    const after=await readImmutableCandidateOutcome(store,plan);
+    return after==='ready'?'reconciliation-required':after;
+  }catch{return 'reconciliation-required';}
 }
 
 type Evidence = Parameters<typeof compileScopedTransaction>[0];

@@ -11,7 +11,7 @@ const { createStoreClient } = require('../utils/triplestore-mirror.mts');
 const { nativeMembershipWhere } = require('../services/utils/sai-native-membership.mts');
 const { beginScopedEpoch, finishScopedEpoch, readScopedEpoch } = require('../services/utils/sai-scoped-epoch.mts');
 const { compileScopedTransaction, compileScopedDelegationPolicy, compileScopedDelegatedGrant, compileImmutableScopedGrantCandidate } = require('../services/utils/sai-scoped-transaction.mts');
-const { executeScopedTransaction, readScopedOutcome, prepareScopedTransaction, runScopedRequest, readScopedRevocationEvidence, readScopedGrantEvidence } = require('../services/utils/sai-scoped-execution.mts');
+const { executeScopedTransaction, readScopedOutcome, prepareScopedTransaction, runScopedRequest, readScopedRevocationEvidence, readScopedGrantEvidence, executeImmutableCandidate, readImmutableCandidateOutcome } = require('../services/utils/sai-scoped-execution.mts');
 
 const store = createStoreClient({
   url: process.env.STORE_URL || 'http://127.0.0.1:3040/',
@@ -313,8 +313,16 @@ async function delegationPrepare() {
   assert.equal(Number(await applied(delegatedPlan))+Number(await applied(competing)),1);
   assert.equal(await ask(delegatedPlan.childGrant+' interop:delegationOfGrant '+parentPlan.rows[0].grant),true);
   const stale=compileImmutableScopedGrantCandidate(delegatedEvidence,{...versionInput,revision:2});
-  await update(stale.update);
+  let staleWrites=0;
+  assert.equal(await executeImmutableCandidate({...executionStore,update:async()=>{staleWrites++;throw Error('unexpected write');}},stale),'not-admitted');
+  assert.equal(staleWrites,0);
   assert.equal((await query(stale.recordedQuery)).boolean,false);
+  let lostWrites=0;
+  const lostResponse={...executionStore,update:async q=>{lostWrites++;await update(q);throw Error('lost acknowledgement');}};
+  assert.equal(await executeImmutableCandidate(lostResponse,version),'recorded-current');
+  assert.equal(lostWrites,1);
+  assert.equal(await executeImmutableCandidate(lostResponse,version),'recorded-current');
+  assert.equal(lostWrites,1);
   await Promise.all([update(version.update),update(version.update)]);
   assert.equal((await query(version.recordedQuery)).boolean,true);
   assert.equal((await query(version.currentQuery)).boolean,true);
@@ -340,6 +348,9 @@ async function delegationVerify() {
   const corrupt=iri(version.grantUri)+' proof:foreign "preserve" .';
   await update('INSERT DATA { GRAPH '+versionGraph+' { '+corrupt+' } }');
   assert.equal((await query(version.recordedQuery)).boolean,false);
+  let corruptWrites=0;
+  assert.equal(await executeImmutableCandidate({...executionStore,update:async()=>{corruptWrites++;}},version),'reconciliation-required');
+  assert.equal(corruptWrites,0);
   await update(version.update);
   assert.equal((await query(version.recordedQuery)).boolean,false);
   assert.equal(await ask('GRAPH '+versionGraph+' { '+corrupt+' }'),true);
@@ -367,6 +378,10 @@ async function delegationVerify() {
   await assert.rejects(readScopedGrantEvidence(executionStore,delegatedEvidence,{grantee:grantor,revision:4}));
   assert.equal((await query(version.recordedQuery)).boolean,true);
   assert.equal((await query(version.currentQuery)).boolean,false);
+  let historicalWrites=0;
+  assert.equal(await readImmutableCandidateOutcome(executionStore,version),'recorded-not-current');
+  assert.equal(await executeImmutableCandidate({...executionStore,update:async()=>{historicalWrites++;}},version),'recorded-not-current');
+  assert.equal(historicalWrites,0);
   await update(version.update);
   assert.equal((await query(version.currentQuery)).boolean,false);
   assert.equal(await ask(delegatedPlan.childGrant+' ?p ?o'),false);

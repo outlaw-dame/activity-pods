@@ -1,5 +1,5 @@
 const {compileScopedGrantEvidence,compileImmutableScopedGrantCandidate}=require('../services/utils/sai-scoped-transaction.mts');
-const {readScopedGrantEvidence}=require('../services/utils/sai-scoped-execution.mts');
+const {readScopedGrantEvidence,executeImmutableCandidate,readImmutableCandidateOutcome}=require('../services/utils/sai-scoped-execution.mts');
 const owner='https://provider.example/alice',root=owner+'/data',grantee='https://agent.example/bob';
 const evidence={owner,storageRoot:root,registrySetUri:root+'/set',registryUri:root+'/registry',
   dataRegistrationUri:root+'/reg',resourceUri:root+'/one',shapeTreeUri:'https://shapes.example/tree'};
@@ -70,4 +70,24 @@ test('immutable candidate is deterministic, revision-bound and links child to re
   expect(one.currentQuery).toContain('hasRegistrySet');
   expect(one.recordedQuery).not.toContain('hasRegistrySet');
   expect(()=>compileImmutableScopedGrantCandidate(evidence,{...base,accessModes:['acl:Write']})).toThrow();
+});
+
+test('candidate execution admits exactly one write and requires authoritative readback',async()=>{
+  const plan=compileImmutableScopedGrantCandidate(evidence,{...input,accessModes:['acl:Read']});
+  const bindings=(admitted,recorded,absent)=>[{admitted:lit(admitted,'boolean'),recorded:lit(recorded,'boolean'),absent:lit(absent,'boolean')}];
+  const select=jest.fn().mockResolvedValueOnce(bindings(true,false,true)).mockResolvedValueOnce(bindings(true,true,false));
+  const update=jest.fn().mockRejectedValue(new Error('lost acknowledgement'));
+  await expect(executeImmutableCandidate({select,update},plan)).resolves.toBe('recorded-current');
+  expect(update).toHaveBeenCalledTimes(1);
+  expect(select.mock.calls).toEqual([[plan.outcomeQuery],[plan.outcomeQuery]]);
+  for(const [row,expected] of [[bindings(false,false,true),'not-admitted'],[bindings(false,true,false),'recorded-not-current'],
+    [bindings(true,false,false),'reconciliation-required'],[bindings(true,true,true),'reconciliation-required'],[[],'reconciliation-required']]){
+    const update=jest.fn();
+    await expect(executeImmutableCandidate({select:async()=>row,update},plan)).resolves.toBe(expected);
+    expect(update).not.toHaveBeenCalled();
+  }
+  const unconfirmed={select:jest.fn().mockResolvedValue(bindings(true,false,true)),update:jest.fn().mockResolvedValue(undefined)};
+  await expect(executeImmutableCandidate(unconfirmed,plan)).resolves.toBe('reconciliation-required');
+  expect(unconfirmed.update).toHaveBeenCalledTimes(1);
+  await expect(readImmutableCandidateOutcome({select:async()=>bindings(true,false,true)},plan)).resolves.toBe('ready');
 });

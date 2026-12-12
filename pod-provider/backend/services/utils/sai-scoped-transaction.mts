@@ -398,7 +398,11 @@ export function compileImmutableScopedGrantCandidate(evidence: Evidence,
     grantUri:direct.slice(1,-1), childGrantUri:child?.slice(1,-1),
     update:'INSERT { '+graph(versionGraph,statements([...directTriples,...childTriples]))+' } WHERE { '+guard+' '+absent+' }',
     recordedQuery:'ASK WHERE { '+recorded+' }',
-    currentQuery:'ASK WHERE { '+guard+' '+recorded+' }'
+    currentQuery:'ASK WHERE { '+guard+' '+recorded+' }',
+    outcomeQuery:'SELECT ?admitted ?recorded ?absent WHERE { '+
+      'BIND(EXISTS { '+guard+' } AS ?admitted) '+
+      'BIND(EXISTS { '+recorded+' } AS ?recorded) '+
+      'BIND(EXISTS { '+absent+' } AS ?absent) }'
   });
 }
 

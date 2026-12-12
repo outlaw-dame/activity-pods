@@ -14,14 +14,11 @@
 // servers that still remember it.
 import moleculer from 'moleculer';
 import { parseHeader } from '@semapps/middlewares';
-import { MIME_TYPES } from '@semapps/mime-types';
-import { sanitizeSparqlQuery } from '@semapps/triplestore';
 import { idOf, planSharedInboxRecipients } from '../utils/activitypub-shared-inbox.mts';
 
 const { MoleculerError } = moleculer.Errors;
 
 type Activity = Record<string, unknown>;
-type SparqlRow = Record<string, { value?: string } | undefined>;
 
 /** Pods written to at once for one activity. */
 const DELIVERY_CONCURRENCY = 8;
@@ -158,7 +155,7 @@ const baseUrl = String(process.env.SEMAPPS_HOME_URL || '').replace(/\/+$/, '');
 export const ActivityPubSharedInboxService = {
   name: 'activitypub-shared-inbox',
 
-  dependencies: ['api', 'activitypub.actor', 'activitypub.inbox', 'signature'],
+  dependencies: ['api', 'activitypub.actor', 'activitypub.inbox', 'signature', 'local-follow-index'],
 
   settings: {
     baseUrl,
@@ -351,25 +348,12 @@ export const ActivityPubSharedInboxService = {
       }
     },
 
-    // The inboxes of the local actors whose `following` holds the sender, as
-    // internal-followers-sync-api.getLocalFollowersOfRemote finds them.
+    // The inboxes of the local actors that follow the sender. Each Pod keeps its `following` in its
+    // own dataset, so no single query can find them: local-follow-index keeps the answer.
     async localFollowerInboxes(this: SharedInboxServiceThis, ctx: SharedInboxContext, senderUri: string) {
-      let rows: SparqlRow[];
+      let actors: string[];
       try {
-        rows = await ctx.call<SparqlRow[]>('triplestore.query', {
-          query: sanitizeSparqlQuery`
-            PREFIX as: <https://www.w3.org/ns/activitystreams#>
-            PREFIX ldp: <http://www.w3.org/ns/ldp#>
-            SELECT DISTINCT ?actorUri ?inbox
-            WHERE {
-              ?followingUri as:items <${senderUri}> .
-              ?actorUri as:following ?followingUri .
-              OPTIONAL { ?actorUri ldp:inbox ?inbox . }
-            }
-          `,
-          accept: MIME_TYPES.JSON,
-          webId: 'system'
-        });
+        actors = await ctx.call<string[]>('local-follow-index.followersOf', { remoteActorUri: senderUri });
       } catch (err) {
         this.logger.error('[SharedInbox] Could not find the local followers of the sender', {
           sender: senderUri,
@@ -378,11 +362,16 @@ export const ActivityPubSharedInboxService = {
         // Answer 503 so the sender tries again: a late write is better than a missing one.
         throw new MoleculerError('Could not resolve local followers', 503, 'FOLLOWERS_UNAVAILABLE');
       }
-      const local = rows.filter(row => row.actorUri?.value && sameOrigin(row.actorUri.value, this.settings.origin));
-      const inboxes = await mapWithConcurrency(local, LOOKUP_CONCURRENCY, async row => {
-        const stored = row.inbox?.value;
-        if (stored && sameOrigin(stored, this.settings.origin)) return stored;
-        return this.inboxOf(ctx, row.actorUri!.value!);
+      const local = (actors || []).filter(actor => sameOrigin(actor, this.settings.origin));
+      const inboxes = await mapWithConcurrency(local, LOOKUP_CONCURRENCY, async actor => {
+        const inbox = await this.inboxOf(ctx, actor);
+        if (!inbox) {
+          // The Pod is gone: stop looking it up for this sender.
+          await ctx
+            .call('local-follow-index.forget', { remoteActorUri: senderUri, localActorUri: actor })
+            .catch(() => undefined);
+        }
+        return inbox;
       });
       return inboxes.filter((inbox): inbox is string => Boolean(inbox));
     },

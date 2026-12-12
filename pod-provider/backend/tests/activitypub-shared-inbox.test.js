@@ -181,9 +181,8 @@ describe('POST /inbox', () => {
             ? `${params.actorUri}/inbox`
             : null;
         }
-        if (action === 'triplestore.query') {
-          return followers.map(uri => ({ actorUri: { value: uri }, inbox: { value: `${uri}/inbox` } }));
-        }
+        if (action === 'local-follow-index.followersOf') return followers;
+        if (action === 'local-follow-index.forget') return undefined;
         if (action === 'activitypub.inbox.post') {
           if (params.collectionUri === failInbox) throw Object.assign(new Error('boom'), { code: 500 });
           return undefined;
@@ -221,6 +220,16 @@ describe('POST /inbox', () => {
     await expect(receive(followersPost)).resolves.toEqual({ accepted: true, recipients: 2, failed: 0 });
     expect(posted().sort()).toEqual([`${ORIGIN}/alice/inbox`, `${ORIGIN}/bob/inbox`]);
     expect(ctx.meta.$statusCode).toBe(202);
+  });
+
+  test('a follower whose Pod is gone is skipped and dropped from the index', async () => {
+    const { receive, posted, ctx } = makeService({ followers: [`${ORIGIN}/alice`, `${ORIGIN}/gone/inbox`] });
+    await expect(receive(followersPost)).resolves.toEqual({ accepted: true, recipients: 1, failed: 0 });
+    expect(posted()).toEqual([`${ORIGIN}/alice/inbox`]);
+    expect(ctx.call).toHaveBeenCalledWith('local-follow-index.forget', {
+      remoteActorUri: SENDER,
+      localActorUri: `${ORIGIN}/gone/inbox`
+    });
   });
 
   test('a public post for no one here is accepted and written nowhere', async () => {

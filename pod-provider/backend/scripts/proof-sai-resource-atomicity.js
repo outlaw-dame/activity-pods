@@ -9,6 +9,7 @@
 const assert = require('node:assert/strict');
 const { createStoreClient } = require('../utils/triplestore-mirror.mts');
 const { nativeMembershipWhere } = require('../services/utils/sai-native-membership.mts');
+const { beginScopedEpoch, finishScopedEpoch, readScopedEpoch } = require('../services/utils/sai-scoped-epoch.mts');
 const { compileScopedTransaction, compileScopedDelegationPolicy, compileScopedDelegatedGrant } = require('../services/utils/sai-scoped-transaction.mts');
 const { executeScopedTransaction, readScopedOutcome, prepareScopedTransaction, runScopedRequest, readScopedRevocationEvidence } = require('../services/utils/sai-scoped-execution.mts');
 
@@ -361,6 +362,29 @@ async function scopedCacheVerify() {
     }, { nodeID: 'sai-cache-proof-b', cacheGrantee: client });
   }, { nodeID: 'sai-cache-proof-a', cacheGrantee: client });
 }
+async function lifecycleEpochVerify(){
+  const grantee='https://epoch-proof.example/app', e=delegatedEvidence;
+  const first=await beginScopedEpoch(executionStore,owner,grantee);
+  await assert.rejects(beginScopedEpoch(executionStore,owner,grantee));
+  await finishScopedEpoch(executionStore,owner,grantee,first.token,'open');
+  const desired=[row(grantee,['acl:Read'])];
+  const old={expectedRevision:4,operationId:operation(31),desired,admissionEpochs:[{grantee,token:first.token}]};
+  const prepared=await prepareScopedTransaction(executionStore,e,old);
+  const blocked=await beginScopedEpoch(executionStore,owner,grantee);
+  assert.equal(await executeScopedTransaction(executionStore,prepared),'unconfirmed');
+  await finishScopedEpoch(executionStore,owner,grantee,blocked.token,'closed');
+  const reopened=await beginScopedEpoch(executionStore,owner,grantee);
+  await finishScopedEpoch(executionStore,owner,grantee,reopened.token,'open');
+  assert.equal(await executeScopedTransaction(executionStore,prepared),'unconfirmed');
+  assert.equal(await runScopedRequest(executionStore,e,{...old,admissionEpochs:undefined}),'unconfirmed');
+  assert.equal(await runScopedRequest(executionStore,e,{...old,operationId:operation(32),
+    admissionEpochs:[{grantee,token:reopened.token}]}),'committed-current');
+  const removing=await beginScopedEpoch(executionStore,owner,grantee);
+  assert.equal(await runScopedRequest(executionStore,e,{expectedRevision:5,operationId:operation(33),
+    desired:[row(grantee)]}),'committed-current');
+  await finishScopedEpoch(executionStore,owner,grantee,removing.token,'closed');
+  assert.deepEqual(await readScopedEpoch(executionStore,owner,grantee),{token:removing.token,status:'closed'});
+}
 async function prepare() {
   assert.equal(await store.exists(dataset), false, 'Use a fresh disposable proof store');
   await store.create(dataset);
@@ -444,6 +468,7 @@ async function verify() {
   await scopedVerify();
   await delegationVerify();
   await scopedCacheVerify();
+  await lifecycleEpochVerify();
   await store.delete(dataset);
 }
 
@@ -451,7 +476,7 @@ async function verify() {
   const phase = process.argv[2];
   assert(['prepare', 'verify'].includes(phase));
   await (phase === 'prepare' ? prepare() : verify());
-  console.log(JSON.stringify({ ok: true, phase, proof: 'sai-resource-atomicity', synthetic: true, nativeMembershipGuard: true, scopedCompiler: true, realWebAclEvaluator: phase === 'verify', scopedExecutionRecovery: true, restartSafeRequestReceipt: true, durableRevocationProvenance: true, boundedDelegationPersistence: true, independentBrokerCacheBypass: phase === 'verify' }));
+  console.log(JSON.stringify({ ok: true, phase, proof: 'sai-resource-atomicity', synthetic: true, nativeMembershipGuard: true, scopedCompiler: true, realWebAclEvaluator: phase === 'verify', scopedExecutionRecovery: true, restartSafeRequestReceipt: true, durableRevocationProvenance: true, boundedDelegationPersistence: true, independentBrokerCacheBypass: phase === 'verify', durableAppLifecycleEpoch: phase === 'verify' }));
 })().catch(error => {
   console.error(error);
   process.exitCode = 1;

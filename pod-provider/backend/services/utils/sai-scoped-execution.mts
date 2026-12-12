@@ -1,5 +1,6 @@
 import { compileScopedTransaction, scopedStateReadQuery, scopedRequestOutcomeQuery, scopedRevocationEvidenceQuery, scopedDelegationSlotReadQuery } from './sai-scoped-transaction.mts';
 import type { ScopedDelegationSlot } from './sai-scoped-transaction.mts';
+import type { ScopedAdmissionEpoch } from './sai-scoped-epoch.mts';
 import { normalizeResourceAuthorizationBatch } from './sai-v23-policy.mts';
 import { nativeMembershipWhere } from './sai-native-membership.mts';
 
@@ -154,7 +155,7 @@ export async function readScopedDelegationSlots(store: Pick<ScopedStore, 'select
  * No owner identity or dataset admission is performed by this helper.
  */
 export async function prepareScopedTransaction(store: ScopedStore, evidence: Evidence, input: {
-  expectedRevision: number; operationId: string; desired: unknown;
+  expectedRevision: number; operationId: string; desired: unknown; admissionEpochs?: readonly ScopedAdmissionEpoch[];
 }) {
   const desired = normalizeResourceAuthorizationBatch(evidence.owner, evidence.resourceUri, input.desired).authorizations;
   const rows = await store.select(scopedStateReadQuery(evidence, desired));
@@ -183,6 +184,7 @@ export async function prepareScopedTransaction(store: ScopedStore, evidence: Evi
   if (seen.size !== desired.length) throw new Error('Missing managed SAI state');
   return compileScopedTransaction(evidence, {
     expectedRevision: input.expectedRevision, operationId: input.operationId, desired,
+    admissionEpochs: input.admissionEpochs,
     previousDelegations: await readScopedDelegationSlots(store, evidence, desired),
     previous: [...previous].map(([grantee, modes]) => ({ grantee, accessModes: [...modes].map(m => 'acl:' + m.slice(acl.length)) }))
   });

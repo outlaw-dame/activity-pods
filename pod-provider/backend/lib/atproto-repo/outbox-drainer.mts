@@ -10,11 +10,27 @@
  *
  * Besides commits it sequences:
  *  - after a genesis `#commit` (since = null), a `#sync` at that commit, so a relay can start from either;
- *  - for each deleted repository in the shard index's `deleted_repo`, `#account {active: false, status: "deleted"}`;
+ *  - for each deleted repository in the shard index's `deleted_repo`, `#account {active: false, status: "deleted"}`.
+ *    A deletion does not wait for the sequencer: rows still in the outbox are dropped with the repository (the final
+ *    `#account deleted` supersedes them), and that event waits in `deleted_repo` until the sequencer takes it;
  *  - once per shard (recorded in the sequencer's meta as `bootstrap:<shardId>`), for every indexed repository that has
  *    no sequenced frame yet: `#identity` (with its handle), `#account` and `#sync` at its current head. Outbox rows
  *    written before the sequencer existed are dropped then: the `#sync` at the head supersedes them. Draining waits
  *    until the bootstrap is done, so no older frame of a bootstrapped DID follows its `#sync`.
+ *
+ * Batches are capped by rows (batchSize) and by bytes (maxBatchBytes, at least one row), so one `sequencerAppend`
+ * never carries more than a few MB over the transporter.
+ *
+ * A row the sequencer keeps refusing (it fails validation, or its body cannot be decoded here) must not stall its DID
+ * forever. After a refused batch the DID is drained one row at a time, so the refused row is known; after
+ * maxRowAttempts consecutive refusals of the same row it is moved to the shard index's `outbox_quarantine` (its data
+ * kept), an error is logged with the DID and row id, and the DID goes on:
+ *  - a `#identity`/`#account` row is simply skipped (a later event of its kind supersedes it);
+ *  - a `#commit`/`#sync` row cannot be skipped silently: the next `#commit` would name a `since`/`prevData` the relays
+ *    never saw. So, in one transaction of the Pod file, the remaining `#commit`/`#sync` rows are dropped and a `#sync`
+ *    at the repository's current head is queued in their place (Sync 1.1: a relay resynchronises the repository from a
+ *    `#sync`); later commits follow that head.
+ * A sequencer that is unreachable is not a refusal: the rows stay and are retried, however long it takes.
  */
 import { BlockMap, blocksToCarFile, readCarWithRoot } from '@atproto/car';
 import { decode, encode } from '@atproto/lex-cbor';
@@ -33,10 +49,20 @@ export interface OutboxDrainerOptions {
   resolveHandle?: (did: string, canonicalAccountId: string) => Promise<string | null>;
   /** Periodic sweep of `pending` and `deleted_repo` (default 60 s); also the retry delay after a failure. */
   sweepMs?: number;
-  /** Outbox rows sent per sequencer call (default 100). */
+  /** Outbox rows sent per sequencer call, at most (default 100). */
   batchSize?: number;
+  /** Bytes of outbox bodies sent per sequencer call, about (default 3 MiB, ~4 MiB as base64; at least one row). */
+  maxBatchBytes?: number;
+  /** Consecutive refusals of one row before it is quarantined (default 5). */
+  maxRowAttempts?: number;
   now?: () => number;
-  logger?: { info: (message: string) => void; warn: (message: string) => void };
+  logger?: DrainerLogger;
+}
+
+export interface DrainerLogger {
+  info: (message: string) => void;
+  warn: (message: string) => void;
+  error?: (message: string) => void;
 }
 
 interface OutboxRow {
@@ -45,7 +71,27 @@ interface OutboxRow {
   rev: string;
   commit_cid: string | null;
   frame_body: Buffer;
+  internal: string | null;
+  created_at: string | null;
 }
+
+/** An outbox row whose events could not be built here (its body does not decode, or its kind is unknown). */
+class BadRowError extends Error {
+  readonly index: number;
+  constructor(index: number, cause: unknown) {
+    super((cause as Error)?.message ?? String(cause));
+    this.index = index;
+  }
+}
+
+/** Whether the sequencer refused the events themselves (as opposed to being unreachable or failing for a while). */
+export function isRefusal(error: unknown): boolean {
+  if (error instanceof BadRowError) return true;
+  const { code, type } = (error ?? {}) as { code?: unknown; type?: unknown };
+  return code === 400 || code === 413 || code === 422 || type === 'InvalidRequest' || type === 'VALIDATION_ERROR';
+}
+
+const COMMIT_KINDS = new Set(['#commit', '#sync']);
 
 const KINDS = new Set(['#commit', '#sync', '#identity', '#account']);
 
@@ -69,10 +115,18 @@ export class OutboxDrainer {
   private readonly resolveHandle: (did: string, canonicalAccountId: string) => Promise<string | null>;
   private readonly sweepMs: number;
   private readonly batchSize: number;
+  private readonly maxBatchBytes: number;
+  private readonly maxRowAttempts: number;
   private readonly now: () => number;
-  private readonly logger: { info: (message: string) => void; warn: (message: string) => void };
+  private readonly logger: DrainerLogger;
   private readonly mutex = new KeyedMutex();
   private readonly queued = new Set<string>();
+  /** DIDs woken while their drain was running: drained once more when it ends (a wake must never be lost). */
+  private readonly rewake = new Set<string>();
+  /** DIDs drained one row at a time after a refused batch, until the refused row is found and dealt with. */
+  private readonly singleRow = new Set<string>();
+  /** Per DID: the row refused last and how many times in a row. */
+  private readonly refusals = new Map<string, { rowId: number; count: number }>();
   private timer: NodeJS.Timeout | null = null;
   private retryTimer: NodeJS.Timeout | null = null;
   private retries = 0;
@@ -87,6 +141,8 @@ export class OutboxDrainer {
     this.resolveHandle = options.resolveHandle ?? (async () => null);
     this.sweepMs = Math.max(10, options.sweepMs ?? 60_000);
     this.batchSize = Math.max(1, options.batchSize ?? 100);
+    this.maxBatchBytes = Math.max(1, options.maxBatchBytes ?? 3 * 1024 * 1024);
+    this.maxRowAttempts = Math.max(1, options.maxRowAttempts ?? 5);
     this.now = options.now ?? Date.now;
     this.logger = options.logger ?? { info: () => undefined, warn: () => undefined };
   }
@@ -128,11 +184,18 @@ export class OutboxDrainer {
       void this.drainDeleted().catch(error => this.warn('deleted repositories', error));
       return;
     }
-    if (this.queued.has(did)) return;
+    if (this.queued.has(did)) {
+      // The running drain may already have seen the outbox empty (and cleared `pending`): drain again after it.
+      this.rewake.add(did);
+      return;
+    }
     this.queued.add(did);
     void this.drainDid(did)
       .catch(error => this.warn(did, error))
-      .finally(() => this.queued.delete(did));
+      .finally(() => {
+        this.queued.delete(did);
+        if (this.rewake.delete(did)) this.wake(did);
+      });
   }
 
   /** One pass: bootstrap if needed, every pending DID, every deleted repository. Never throws. */
@@ -176,39 +239,182 @@ export class OutboxDrainer {
 
   /**
    * Sequence the DID's outbox in `id` order, deleting rows once confirmed, and clear `pending` when it is empty.
-   * Throws when the sequencer is unreachable (the rows stay and are retried).
+   * Throws when the sequencer is unreachable (the rows stay and are retried), and when it refused a row that is not
+   * yet quarantined (see the module comment).
    */
   async drainDid(did: string): Promise<void> {
     await this.mutex.run(did, async () => {
       for (;;) {
-        let rows: OutboxRow[];
-        try {
-          rows = await this.store.use(did, handle => {
-            const batch = handle.db
-              .prepare('SELECT id, kind, rev, commit_cid, frame_body FROM outbox ORDER BY id LIMIT ?')
-              .all(this.batchSize) as OutboxRow[];
-            // Cleared in the same synchronous step that saw the outbox empty: a commit marks the DID again after its
-            // transaction, so a row written after this read is never left without its mark.
-            if (batch.length === 0) this.store.clearPending(did);
-            return batch;
-          });
-        } catch (error) {
-          if ((error as { type?: string }).type === 'RepoNotFound') {
-            this.store.clearPending(did);
-            return;
-          }
-          throw error;
+        const rows = await this.readBatch(did, this.singleRow.has(did) ? 1 : this.batchSize);
+        if (rows === null || rows.length === 0) {
+          this.singleRow.delete(did);
+          this.refusals.delete(did);
+          return;
         }
-        if (rows.length === 0) return;
-        const events: SequenceEvent[] = [];
-        for (const row of rows) events.push(...(await this.eventsOf(did, row)));
-        await this.sequencer.append(events);
-        const lastId = (rows[rows.length - 1] as OutboxRow).id;
-        await this.store.use(did, handle => {
-          handle.db.prepare('DELETE FROM outbox WHERE id <= ?').run(lastId);
-        });
+        let sent: OutboxRow[] = rows;
+        try {
+          const events: SequenceEvent[] = [];
+          for (let index = 0; index < rows.length; index += 1) {
+            try {
+              events.push(...(await this.eventsOf(did, rows[index] as OutboxRow)));
+            } catch (error) {
+              if (index === 0) {
+                sent = rows.slice(0, 1);
+                throw new BadRowError(0, error);
+              }
+              // Send the rows before it (their events are built); the bad one is then first on the next round.
+              sent = rows.slice(0, index);
+              break;
+            }
+          }
+          await this.sequencer.append(events);
+        } catch (error) {
+          if (!isRefusal(error)) throw error;
+          if (sent.length > 1) {
+            // Which row was refused is unknown: go one row at a time until the refused one is first.
+            this.singleRow.add(did);
+            continue;
+          }
+          const row = sent[0] as OutboxRow;
+          const last = this.refusals.get(did);
+          const count = last && last.rowId === row.id ? last.count + 1 : 1;
+          this.refusals.set(did, { rowId: row.id, count });
+          if (count < this.maxRowAttempts) throw error;
+          await this.quarantine(did, row, error, count);
+          this.refusals.delete(did);
+          this.singleRow.delete(did);
+          continue;
+        }
+        const lastId = (sent[sent.length - 1] as OutboxRow).id;
+        const deleted = await this.store
+          .use(did, handle => {
+            handle.db.prepare('DELETE FROM outbox WHERE id <= ?').run(lastId);
+            return true;
+          })
+          .catch(error => {
+            // Deleted meanwhile: its `#account deleted` follows (drainDeleted waits for this drain).
+            if ((error as { type?: string }).type === 'RepoNotFound') return false;
+            throw error;
+          });
+        if (this.refusals.get(did)?.rowId === (sent[0] as OutboxRow).id) this.refusals.delete(did);
+        if (!deleted) {
+          this.store.clearPending(did);
+          return;
+        }
       }
     });
+  }
+
+  /**
+   * The next outbox rows of the DID: at most `limit` and about maxBatchBytes of bodies (at least one). Clears `pending`
+   * when the outbox is empty; null when the repository is gone.
+   */
+  private async readBatch(did: string, limit: number): Promise<OutboxRow[] | null> {
+    try {
+      return await this.store.use(did, handle => {
+        const iterator = handle.db
+          .prepare('SELECT id, kind, rev, commit_cid, frame_body, internal, created_at FROM outbox ORDER BY id LIMIT ?')
+          .iterate(limit) as IterableIterator<OutboxRow>;
+        const batch: OutboxRow[] = [];
+        let bytes = 0;
+        try {
+          for (const row of iterator) {
+            if (batch.length > 0 && bytes + row.frame_body.length > this.maxBatchBytes) break;
+            batch.push(row);
+            bytes += row.frame_body.length;
+          }
+        } finally {
+          iterator.return?.();
+        }
+        // Cleared in the same synchronous step that saw the outbox empty: a commit marks the DID again after its
+        // transaction, so a row written after this read is never left without its mark.
+        if (batch.length === 0) this.store.clearPending(did);
+        return batch;
+      });
+    } catch (error) {
+      if ((error as { type?: string }).type === 'RepoNotFound') {
+        this.store.clearPending(did);
+        return null;
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Give up on a row the sequencer keeps refusing: keep it in `outbox_quarantine`, log an error, and take it out of
+   * the outbox. A `#commit`/`#sync` row is replaced by a `#sync` at the current head (see the module comment).
+   */
+  private async quarantine(did: string, row: OutboxRow, error: unknown, attempts: number): Promise<void> {
+    const message = (error as Error)?.message ?? String(error);
+    this.store.quarantineOutboxRow(did, {
+      rowId: row.id,
+      kind: row.kind,
+      rev: row.rev,
+      commitCid: row.commit_cid,
+      frameBody: new Uint8Array(row.frame_body),
+      internal: row.internal,
+      createdAt: row.created_at,
+      error: message,
+      attempts
+    });
+    const replace = COMMIT_KINDS.has(row.kind);
+    (this.logger.error ?? this.logger.warn)(
+      `[atproto-repo] outbox row ${row.id} of ${did} (${row.kind} rev ${row.rev}) was refused ${attempts} times and ` +
+        `is quarantined in outbox_quarantine: ${message}` +
+        (replace ? '; its commit chain is replaced by a #sync at the current head' : '')
+    );
+    if (!replace) {
+      await this.store.use(did, handle => {
+        handle.db.prepare('DELETE FROM outbox WHERE id = ?').run(row.id);
+      });
+      return;
+    }
+    // The #sync body is built outside the transaction (async); the transaction checks the head did not move meanwhile.
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const state = await this.store.use(did, handle => {
+        const head = handle.storage.head();
+        if (!head) return null;
+        const block = handle.db.prepare('SELECT content FROM repo_block WHERE cid = ?').get(head.cid) as
+          | { content: Buffer }
+          | undefined;
+        if (!block) throw new Error(`head commit block of ${did} is missing`);
+        return { head, commitBytes: new Uint8Array(block.content) };
+      });
+      const time = new Date(this.now()).toISOString();
+      const body = state
+        ? await syncBody(did, state.head.rev, parseCid(state.head.cid), state.commitBytes, time)
+        : null;
+      const done = await this.store.use(did, handle =>
+        handle.db
+          .transaction(() => {
+            const head = handle.storage.head();
+            if ((head?.cid ?? null) !== (state?.head.cid ?? null)) return false;
+            handle.db.prepare('DELETE FROM outbox WHERE id = ?').run(row.id);
+            // Every #commit/#sync still queued is older than (or at) the head: superseded by the #sync below.
+            const dropped = handle.db.prepare("DELETE FROM outbox WHERE kind IN ('#commit', '#sync')").run().changes;
+            // A refused #sync of this very head would only be refused again.
+            const sameSync = row.kind === '#sync' && row.commit_cid === state?.head.cid;
+            if (state && body && !sameSync) {
+              handle.db
+                .prepare(
+                  'INSERT INTO outbox (kind, rev, commit_cid, frame_body, internal, created_at) VALUES (?, ?, ?, ?, ?, ?)'
+                )
+                .run(
+                  '#sync',
+                  state.head.rev,
+                  state.head.cid,
+                  Buffer.from(body),
+                  JSON.stringify({ did, supersedes: row.id, dropped }),
+                  time
+                );
+            }
+            return true;
+          })
+          .immediate()
+      );
+      if (done) return;
+    }
+    throw new Error(`the head of ${did} kept moving while replacing quarantined row ${row.id}; retried later`);
   }
 
   /** The sequencer events of one outbox row (a genesis `#commit` is followed by its `#sync`). */
@@ -244,15 +450,18 @@ export class OutboxDrainer {
   async drainDeleted(): Promise<void> {
     for (const deleted of this.store.deletedRepos()) {
       if (this.stopped) return;
-      await this.sequencer.append([
-        {
-          did: deleted.did,
-          kind: '#account',
-          eventId: `deleted:${deleted.did}:${deleted.deletedAt}`,
-          body: encode({ did: deleted.did, time: deleted.deletedAt, active: false, status: 'deleted' })
-        }
-      ]);
-      this.store.clearDeleted(deleted.did, deleted.deletedAt);
+      // After any drain of the DID still running (it may be sending commits read before the deletion).
+      await this.mutex.run(deleted.did, async () => {
+        await this.sequencer.append([
+          {
+            did: deleted.did,
+            kind: '#account',
+            eventId: `deleted:${deleted.did}:${deleted.deletedAt}`,
+            body: encode({ did: deleted.did, time: deleted.deletedAt, active: false, status: 'deleted' })
+          }
+        ]);
+        this.store.clearDeleted(deleted.did, deleted.deletedAt);
+      });
     }
   }
 

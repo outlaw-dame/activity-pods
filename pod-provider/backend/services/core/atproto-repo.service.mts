@@ -390,7 +390,6 @@ export const AtprotoRepoService = {
       this.drainer = drainer;
       this.writer.events = {
         onCommit: did => drainer.wake(did),
-        beforeDelete: did => drainer.drainDid(did),
         afterDelete: () => drainer.wake()
       };
       // In the background: a sequencer on another shard may not be reachable yet; the drainer retries.

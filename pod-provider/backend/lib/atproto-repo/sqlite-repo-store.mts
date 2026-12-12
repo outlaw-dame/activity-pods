@@ -157,6 +157,22 @@ export interface RepoStore {
   setIndexStatus(did: string, status: string): boolean;
   deletedRepos(): { did: string; lastRev: string | null; deletedAt: string }[];
   clearDeleted(did: string, deletedAt: string): void;
+  quarantineOutboxRow(did: string, row: QuarantinedOutboxRow): void;
+  quarantinedOutboxRows(did?: string): QuarantinedOutboxRow[];
+}
+
+/** An outbox row the drainer gave up on, as kept in the shard index's `outbox_quarantine`. */
+export interface QuarantinedOutboxRow {
+  rowId: number;
+  kind: string;
+  rev: string;
+  commitCid: string | null;
+  frameBody: Uint8Array;
+  internal: string | null;
+  createdAt: string | null;
+  error: string;
+  attempts: number;
+  quarantinedAt?: string;
 }
 
 export interface SqliteRepoStoreOptions {
@@ -426,6 +442,67 @@ export class SqliteRepoStore implements RepoStore {
   clearDeleted(did: string, deletedAt: string): void {
     this.assertOpen();
     this.shardDb.prepare('DELETE FROM deleted_repo WHERE did = ? AND deleted_at = ?').run(did, deletedAt);
+  }
+
+  /** Keep an outbox row the drainer gave up on (idempotent: a second copy of the same row replaces the first). */
+  quarantineOutboxRow(did: string, row: QuarantinedOutboxRow): void {
+    this.assertOpen();
+    this.shardDb
+      .prepare(
+        `INSERT INTO outbox_quarantine
+           (did, row_id, kind, rev, commit_cid, frame_body, internal, created_at, error, attempts, quarantined_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (did, row_id) DO UPDATE SET
+           error = excluded.error, attempts = excluded.attempts, quarantined_at = excluded.quarantined_at`
+      )
+      .run(
+        did,
+        row.rowId,
+        row.kind,
+        row.rev,
+        row.commitCid,
+        Buffer.from(row.frameBody),
+        row.internal,
+        row.createdAt,
+        row.error.slice(0, 2000),
+        row.attempts,
+        new Date(this.now()).toISOString()
+      );
+  }
+
+  /** The quarantined outbox rows (of one DID, or all), oldest first. */
+  quarantinedOutboxRows(did?: string): QuarantinedOutboxRow[] {
+    this.assertOpen();
+    const sql =
+      'SELECT did, row_id, kind, rev, commit_cid, frame_body, internal, created_at, error, attempts, quarantined_at ' +
+      'FROM outbox_quarantine' +
+      (did ? ' WHERE did = ?' : '') +
+      ' ORDER BY did, row_id';
+    const statement = this.shardDb.prepare(sql);
+    const rows = (did ? statement.all(did) : statement.all()) as {
+      row_id: number;
+      kind: string;
+      rev: string;
+      commit_cid: string | null;
+      frame_body: Buffer;
+      internal: string | null;
+      created_at: string | null;
+      error: string;
+      attempts: number;
+      quarantined_at: string;
+    }[];
+    return rows.map(row => ({
+      rowId: row.row_id,
+      kind: row.kind,
+      rev: row.rev,
+      commitCid: row.commit_cid,
+      frameBody: new Uint8Array(row.frame_body),
+      internal: row.internal,
+      createdAt: row.created_at,
+      error: row.error,
+      attempts: row.attempts,
+      quarantinedAt: row.quarantined_at
+    }));
   }
 
   /** Repositories deleted whose `#account deleted` event has not been sequenced (drained by the outbox drainer). */

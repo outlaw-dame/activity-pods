@@ -278,18 +278,27 @@ export class SqliteEventSequencer implements EventSequencer {
     return { head, oldest: oldest ?? head + 1 };
   }
 
-  /** Frames with seq > `after`, in seq order: at most `limit` of them and about `maxBytes` (at least one). */
+  /**
+   * Frames with seq > `after`, in seq order: at most `limit` of them and about `maxBytes` (always at least one). Rows
+   * are read one by one and the read stops at the byte cap, so a page of large frames never loads more than it sends.
+   */
   read({ after, limit, maxBytes = 8 * 1024 * 1024 }: { after: number; limit: number; maxBytes?: number }) {
     this.assertOpen();
     const rows = this.db
       .prepare('SELECT seq, frame FROM repo_seq WHERE seq > ? ORDER BY seq LIMIT ?')
-      .all(after, Math.max(1, Math.floor(limit))) as { seq: number; frame: Buffer }[];
+      .iterate(after, Math.max(1, Math.floor(limit))) as IterableIterator<{ seq: number; frame: Buffer }>;
     const frames: SequencedFrame[] = [];
     let size = 0;
-    for (const row of rows) {
-      if (frames.length > 0 && size + row.frame.length > maxBytes) break;
-      size += row.frame.length;
-      frames.push({ seq: row.seq, frame: new Uint8Array(row.frame) });
+    try {
+      for (const row of rows) {
+        if (frames.length > 0 && size + row.frame.length > maxBytes) break;
+        size += row.frame.length;
+        frames.push({ seq: row.seq, frame: new Uint8Array(row.frame) });
+        if (size >= maxBytes) break;
+      }
+    } finally {
+      // Ends the statement when the loop stopped early (a `break` already does; this also covers a throw).
+      rows.return?.();
     }
     return frames;
   }

@@ -86,9 +86,10 @@ export interface ApplyWritesResult {
 export interface WriterEvents {
   /** After a transaction that added outbox rows for the DID. */
   onCommit?: (did: string) => void;
-  /** Before a repository is deleted: sequence what its outbox still holds (throws to stop the deletion). */
-  beforeDelete?: (did: string) => Promise<void>;
-  /** After a repository was deleted (its `#account deleted` event waits in the shard index). */
+  /**
+   * After a repository was deleted (its `#account deleted` event waits in the shard index). A deletion never waits
+   * for the sequencer: what the outbox still held is dropped with the repository, superseded by that event.
+   */
   afterDelete?: (did: string) => void;
 }
 
@@ -874,14 +875,14 @@ export class RepoWriter {
   }
 
   /**
-   * Delete the repository: its directory and index row. What its outbox still holds is sequenced first (when a drainer
-   * is configured; its failure stops the deletion, which can be retried); the `#account deleted` event is remembered
-   * in the shard index and sequenced by the drainer.
+   * Delete the repository: its directory and index row. It does not wait for the firehose sequencer (an account
+   * deletion must work while it is down): frames still in the outbox are dropped with the repository, and the
+   * `#account {active: false, status: "deleted"}` event that supersedes them is remembered in the shard index
+   * (`deleted_repo`) and sequenced by the drainer whenever the sequencer takes it.
    */
   async deleteRepo(input: { did: string }) {
     const did = this.checkDid(input?.did);
     const result = await this.mutex.run(did, async () => {
-      if (this.events.beforeDelete && this.store.exists(did)) await this.events.beforeDelete(did);
       const deleted = await this.store.delete(did);
       this.didKeys.delete(did);
       return { did, ...deleted };

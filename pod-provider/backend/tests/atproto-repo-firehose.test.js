@@ -89,7 +89,6 @@ async function setup({ sequencer = true, drainerOptions = {}, wrapSequencer } = 
     });
     writer.events = {
       onCommit: did => drainer.wake(did),
-      beforeDelete: did => drainer.drainDid(did),
       afterDelete: () => drainer.wake()
     };
     await drainer.start();
@@ -402,20 +401,21 @@ describe('drainer and lifecycle', () => {
       ['#account', true]
     ]);
 
-    // Deletion: what the outbox holds is sequenced first, then #account deleted.
+    // Deletion does not wait for the outbox: a commit not yet sequenced is dropped, superseded by #account deleted.
     const events = ctx.writer.events;
-    ctx.writer.events = { ...events, onCommit: () => undefined }; // no wake: the deletion itself must drain the outbox
-    const c3 = await ctx.writer.applyWrites({ did, writes: [{ action: 'delete', collection: POST, rkey: 'a' }] });
+    ctx.writer.events = { ...events, onCommit: () => undefined }; // no wake: the row is still queued at deletion
+    await ctx.writer.applyWrites({ did, writes: [{ action: 'delete', collection: POST, rkey: 'a' }] });
     ctx.writer.events = events;
     await ctx.store.use(did, h => expect(h.db.prepare('SELECT count(*) AS n FROM outbox').get().n).toBe(1));
+    const before = allFrames(ctx.seq).length;
     await ctx.writer.deleteRepo({ did });
     await ctx.drainer.drainDeleted();
+    await settle(ctx);
     frames = allFrames(ctx.seq);
     for (const frame of frames) expectLexiconFrame(frame);
-    expect(frames.slice(-2).map(f => f.header.t)).toEqual(['#commit', '#account']);
-    expect(frames[frames.length - 2].body.rev).toBe(c3.commit.rev);
-    await verifyCommitFrame(frames[frames.length - 2].body, ctx.didKey);
+    expect(frames.slice(before).map(f => f.header.t)).toEqual(['#account']);
     expect(frames[frames.length - 1].body).toMatchObject({ did, active: false, status: 'deleted' });
+    expect(ctx.store.pendingDids()).toEqual([]);
     expect(ctx.store.deletedRepos()).toEqual([]);
     // Sent once.
     await ctx.drainer.drainDeleted();
@@ -600,6 +600,309 @@ describe('drainer and lifecycle', () => {
     drainer.stop();
     seq.close();
     store.close();
+  });
+});
+
+/** A sequencer wrapper that records each append and can refuse or fail some of them. */
+function scriptedSequencer(seq, { refuse = () => false, down = () => false } = {}) {
+  const calls = [];
+  return {
+    calls,
+    append: async events => {
+      if (down()) throw Object.assign(new Error('sequencer unavailable'), { code: 503, type: 'SequencerUnavailable' });
+      const refused = events.find(refuse);
+      calls.push({ events, refused: Boolean(refused) });
+      if (refused) throw Object.assign(new Error('refused by validation'), { code: 400, type: 'InvalidRequest' });
+      return seq.append(events);
+    },
+    hasEvents: did => (down() ? Promise.reject(new Error('down')) : seq.hasEvents(did)),
+    getMeta: key => (down() ? Promise.reject(new Error('down')) : seq.getMeta(key)),
+    setMeta: (key, value) => seq.setMeta(key, value)
+  };
+}
+
+/** Run writes with no drainer wake, so they wait in the outbox. */
+async function quietly(ctx, fn) {
+  const events = ctx.writer.events;
+  ctx.writer.events = { ...events, onCommit: () => undefined };
+  try {
+    return await fn();
+  } finally {
+    ctx.writer.events = events;
+  }
+}
+
+describe('drainer limits and failures', () => {
+  test('sequencer reads stop at the byte cap: rows are iterated, never all loaded', async () => {
+    const dir = freshDir();
+    fs.mkdirSync(dir, { recursive: true });
+    const seq = new SqliteEventSequencer({ file: path.join(dir, 'sequencer.sqlite') });
+    const did = plcDid('big-frames');
+    const big = i => ({
+      did,
+      kind: '#identity',
+      eventId: `big${i}`,
+      body: encode({ did, handle: `${'h'.repeat(60_000)}${i}.example.org` })
+    });
+    await seq.append(Array.from({ length: 20 }, (_, i) => big(i)));
+    // Count the rows the read pulls from SQLite.
+    const db = seq.db;
+    const prepare = db.prepare.bind(db);
+    let pulled = 0;
+    db.prepare = sql => {
+      const statement = prepare(sql);
+      if (!/FROM repo_seq WHERE seq > \?/.test(sql)) return statement;
+      return {
+        all: () => {
+          throw new Error('read must not load every row');
+        },
+        iterate: (...args) => {
+          const inner = statement.iterate(...args);
+          return {
+            [Symbol.iterator]() {
+              return this;
+            },
+            next: () => {
+              const step = inner.next();
+              if (!step.done) pulled += 1;
+              return step;
+            },
+            return: value => inner.return(value)
+          };
+        }
+      };
+    };
+    const frames = seq.read({ after: 0, limit: 1000, maxBytes: 150_000 });
+    expect(frames.map(f => f.seq)).toEqual([1, 2]);
+    expect(pulled).toBeLessThanOrEqual(3);
+    // Always at least one frame, even above the cap.
+    pulled = 0;
+    expect(seq.read({ after: 5, limit: 1000, maxBytes: 10 }).map(f => f.seq)).toEqual([6]);
+    expect(pulled).toBeLessThanOrEqual(2);
+    db.prepare = prepare;
+    seq.close();
+  });
+
+  test('each sequencer call carries at most maxBatchBytes of outbox bodies (and always one row)', async () => {
+    let wrapped;
+    const ctx = await setup({
+      drainerOptions: { maxBatchBytes: 1 },
+      wrapSequencer: seq => (wrapped = scriptedSequencer(seq))
+    });
+    const did = plcDid('bytes');
+    await quietly(ctx, async () => {
+      await ctx.writer.createRepo({ did, canonicalAccountId: ACCOUNT, handle: 'bytes.example.org' });
+      for (let i = 0; i < 3; i += 1) {
+        await ctx.writer.applyWrites({
+          did,
+          writes: [{ action: 'create', collection: POST, rkey: `b${i}`, value: post(`${i}`) }]
+        });
+      }
+    });
+    await settle(ctx);
+    // One outbox row per call: #identity, #account, genesis (#commit + its #sync), three commits.
+    expect(wrapped.calls.map(c => c.events.map(e => e.kind))).toEqual([
+      ['#identity'],
+      ['#account'],
+      ['#commit', '#sync'],
+      ['#commit'],
+      ['#commit'],
+      ['#commit']
+    ]);
+    ctx.close();
+
+    let roomy;
+    const ctx2 = await setup({
+      drainerOptions: { maxBatchBytes: 64 * 1024 * 1024 },
+      wrapSequencer: seq => (roomy = scriptedSequencer(seq))
+    });
+    await quietly(ctx2, () => ctx2.writer.createRepo({ did, canonicalAccountId: ACCOUNT, handle: 'b.example.org' }));
+    await settle(ctx2);
+    expect(roomy.calls).toHaveLength(1);
+    ctx2.close();
+  });
+
+  test('a #commit the sequencer keeps refusing is quarantined and replaced by a #sync at the head', async () => {
+    let poisonRev = null;
+    const errors = [];
+    let wrapped;
+    const ctx = await setup({
+      drainerOptions: {
+        maxRowAttempts: 3,
+        logger: { info: () => undefined, warn: () => undefined, error: m => errors.push(m) }
+      },
+      wrapSequencer: seq =>
+        (wrapped = scriptedSequencer(seq, { refuse: e => e.kind === '#commit' && e.rev === poisonRev }))
+    });
+    const did = plcDid('poison');
+    const { c1, c2, c3 } = await quietly(ctx, async () => {
+      await ctx.writer.createRepo({ did, canonicalAccountId: ACCOUNT, handle: 'poison.example.org' });
+      const write = rkey =>
+        ctx.writer.applyWrites({ did, writes: [{ action: 'create', collection: POST, rkey, value: post(rkey) }] });
+      return { c1: await write('p1'), c2: await write('p2'), c3: await write('p3') };
+    });
+    poisonRev = c2.commit.rev;
+    const poisonRowId = await ctx.store.use(
+      did,
+      h => h.db.prepare('SELECT id FROM outbox WHERE rev = ? AND kind = ?').get(poisonRev, '#commit').id
+    );
+
+    // A refused batch goes one row at a time: the rows before the refused one are sequenced at once.
+    await expect(ctx.drainer.drainDid(did)).rejects.toMatchObject({ type: 'InvalidRequest' });
+    expect(allFrames(ctx.seq).map(f => f.header.t)).toEqual(['#identity', '#account', '#commit', '#sync', '#commit']);
+    // Refused a second time (alone now): still kept in the outbox, retried later.
+    await expect(ctx.drainer.drainDid(did)).rejects.toMatchObject({ type: 'InvalidRequest' });
+    expect(ctx.store.quarantinedOutboxRows()).toEqual([]);
+    await ctx.drainer.drainDid(did); // third refusal: quarantined, the DID goes on
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toContain(did);
+    expect(errors[0]).toContain(`outbox row ${poisonRowId}`);
+    const quarantined = ctx.store.quarantinedOutboxRows(did);
+    expect(quarantined).toHaveLength(1);
+    expect(quarantined[0]).toMatchObject({ rowId: poisonRowId, kind: '#commit', rev: poisonRev, attempts: 3 });
+    expect(decode(quarantined[0].frameBody).rev).toBe(poisonRev); // the data is kept
+
+    let frames = allFrames(ctx.seq);
+    for (const frame of frames) expectLexiconFrame(frame);
+    // No #commit after c1: c2 is refused and c3's since/prevData would name c2. A #sync at the head (c3) instead.
+    expect(frames.map(f => f.header.t)).toEqual(['#identity', '#account', '#commit', '#sync', '#commit', '#sync']);
+    expect(frames[4].body.rev).toBe(c1.commit.rev);
+    const sync = frames[5].body;
+    expect(sync).toMatchObject({ did, rev: c3.commit.rev });
+    const car = await readCarWithRoot(sync.blocks);
+    expect(car.root.toString()).toBe(c3.commit.cid);
+    expect(await verifyCommitSig(decode(car.blocks.get(car.root)), ctx.didKey)).toBe(true);
+    await ctx.store.use(did, h => expect(h.db.prepare('SELECT count(*) AS n FROM outbox').get().n).toBe(0));
+    expect(ctx.store.pendingDids()).toEqual([]);
+
+    // Later commits follow the head the #sync announced.
+    const c4 = await ctx.writer.applyWrites({
+      did,
+      writes: [{ action: 'create', collection: POST, rkey: 'p4', value: post('p4') }]
+    });
+    await settle(ctx);
+    frames = allFrames(ctx.seq);
+    expect(frames[frames.length - 1].body).toMatchObject({ repo: did, rev: c4.commit.rev, since: c3.commit.rev });
+    await verifyCommitFrame(frames[frames.length - 1].body, ctx.didKey);
+    expect(wrapped.calls.filter(c => c.refused)).toHaveLength(4); // the first batch, then the row alone three times
+    ctx.close();
+  });
+
+  test('refusals only count for the same row in a row; an unreachable sequencer never quarantines', async () => {
+    let down = false;
+    let refuseIdentity = true;
+    const ctx = await setup({
+      drainerOptions: { maxRowAttempts: 2, logger: { info: () => undefined, warn: () => undefined } },
+      wrapSequencer: seq =>
+        scriptedSequencer(seq, { refuse: e => refuseIdentity && e.kind === '#identity', down: () => down })
+    });
+    const did = plcDid('flaky');
+    await quietly(ctx, () => ctx.writer.createRepo({ did, canonicalAccountId: ACCOUNT, handle: 'flaky.example.org' }));
+    await expect(ctx.drainer.drainDid(did)).rejects.toMatchObject({ type: 'InvalidRequest' });
+    down = true;
+    for (let i = 0; i < 5; i += 1) {
+      await expect(ctx.drainer.drainDid(did)).rejects.toMatchObject({ type: 'SequencerUnavailable' });
+    }
+    expect(ctx.store.quarantinedOutboxRows()).toEqual([]);
+    down = false;
+    await ctx.drainer.drainDid(did); // second refusal of the same #identity: quarantined and skipped
+    expect(ctx.store.quarantinedOutboxRows(did).map(r => r.kind)).toEqual(['#identity']);
+    expect(allFrames(ctx.seq).map(f => f.header.t)).toEqual(['#account', '#commit', '#sync']);
+
+    // A row whose body cannot even be decoded here is dealt with the same way.
+    refuseIdentity = false;
+    await ctx.store.use(did, h =>
+      h.db
+        .prepare(
+          "INSERT INTO outbox (kind, rev, commit_cid, frame_body, internal, created_at) VALUES ('#account', 'x', NULL, ?, '{}', 't')"
+        )
+        .run(Buffer.from([0xff, 0x00]))
+    );
+    ctx.store.markPending(did);
+    await expect(ctx.drainer.drainDid(did)).rejects.toThrow();
+    await ctx.drainer.drainDid(did);
+    expect(ctx.store.quarantinedOutboxRows(did).map(r => r.kind)).toEqual(['#identity', '#account']);
+    expect(ctx.store.pendingDids()).toEqual([]);
+    ctx.close();
+  });
+
+  test('deleting a repository works while the sequencer is down; #account deleted follows when it is back', async () => {
+    let down = false;
+    const ctx = await setup({
+      drainerOptions: { logger: { info: () => undefined, warn: () => undefined } },
+      wrapSequencer: seq => scriptedSequencer(seq, { down: () => down })
+    });
+    const did = plcDid('delete-down');
+    await ctx.writer.createRepo({ did, canonicalAccountId: ACCOUNT, handle: 'dd.example.org' });
+    await settle(ctx);
+    const before = allFrames(ctx.seq).length;
+    down = true;
+    await ctx.writer.applyWrites({
+      did,
+      writes: [{ action: 'create', collection: POST, rkey: 'z', value: post('z') }]
+    });
+    await expect(ctx.writer.deleteRepo({ did })).resolves.toMatchObject({ did, deleted: true });
+    await expect(ctx.drainer.drainDeleted()).rejects.toThrow('sequencer unavailable');
+    expect(ctx.store.deletedRepos().map(d => d.did)).toEqual([did]);
+    expect(allFrames(ctx.seq)).toHaveLength(before);
+
+    down = false;
+    await ctx.drainer.sweep();
+    const frames = allFrames(ctx.seq).slice(before);
+    for (const frame of frames) expectLexiconFrame(frame);
+    // The commit still queued at deletion was dropped with the repository; #account deleted supersedes it.
+    expect(frames.map(f => [f.header.t, f.body.status])).toEqual([['#account', 'deleted']]);
+    expect(ctx.store.deletedRepos()).toEqual([]);
+    expect(ctx.store.pendingDids()).toEqual([]);
+    ctx.close();
+  });
+
+  test('a wake that lands while a drain is finishing is not lost', async () => {
+    const ctx = await setup();
+    const did = plcDid('wake-race');
+    await ctx.writer.createRepo({ did, canonicalAccountId: ACCOUNT, handle: 'wake.example.org' });
+    await settle(ctx);
+    const before = allFrames(ctx.seq).length;
+    // Two commits wait in the outbox; the second is taken out, to land the moment the drain sees the outbox empty.
+    let db = null;
+    let held = null;
+    await quietly(ctx, async () => {
+      for (const rkey of ['v', 'w']) {
+        await ctx.writer.applyWrites({
+          did,
+          writes: [{ action: 'create', collection: POST, rkey, value: post(rkey) }]
+        });
+      }
+    });
+    await ctx.store.use(did, h => {
+      db = h.db;
+      held = h.db.prepare('SELECT * FROM outbox ORDER BY id DESC LIMIT 1').get();
+      h.db.prepare('DELETE FROM outbox WHERE id = ?').run(held.id);
+    });
+    const clearPending = ctx.store.clearPending.bind(ctx.store);
+    ctx.store.clearPending = d => {
+      clearPending(d);
+      if (!held) return;
+      // A commit: its row, `pending` marked again after the transaction, and a wake; all before the drain ends.
+      db.prepare(
+        'INSERT INTO outbox (id, kind, rev, commit_cid, frame_body, internal, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
+      ).run(held.id, held.kind, held.rev, held.commit_cid, held.frame_body, held.internal, held.created_at);
+      held = null;
+      ctx.store.markPending(d);
+      ctx.drainer.wake(d);
+    };
+    ctx.drainer.wake(did);
+    const deadline = Date.now() + 5000;
+    while (allFrames(ctx.seq).length < before + 2 && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    // Both commits sequenced without waiting for the periodic sweep (an hour in this setup).
+    expect(
+      allFrames(ctx.seq)
+        .slice(before)
+        .map(f => f.header.t)
+    ).toEqual(['#commit', '#commit']);
+    ctx.close();
   });
 });
 

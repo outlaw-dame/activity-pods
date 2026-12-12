@@ -22,7 +22,17 @@ interface DataRegistrationsContext {
   call: <T = unknown>(action: string, params: Record<string, unknown>) => Promise<T>;
 }
 /** A SPARQL SELECT result row, as triplestore.query answers. */
-type SparqlRow = Record<string, { value: string; type?: string } | undefined>;
+type SparqlBinding = { value?: unknown; type?: unknown; termType?: unknown };
+type SparqlRow = Record<string, SparqlBinding | undefined>;
+// Real SemApps SELECT returns RDF/JS NamedNode terms; raw SPARQL JSON
+// adapters return type=uri. Reject contradictory or untyped bindings.
+function namedNodeValue(binding: SparqlBinding | undefined): string {
+  if (!binding || typeof binding !== 'object' || typeof binding.value !== 'string' ||
+      (binding.type === undefined && binding.termType === undefined) ||
+      (binding.type !== undefined && binding.type !== 'uri') ||
+      (binding.termType !== undefined && binding.termType !== 'NamedNode')) refuse();
+  return binding.value;
+}
 /** An ontology, as ontologies.get answers or as registerOntologyFromClass builds it. */
 type Ontology = Record<string, unknown>;
 /** The parts of the service the actions and the event handler use. */
@@ -191,9 +201,8 @@ export const DataRegistrationsService = {
       if (!Array.isArray(results) || results.length > 1) refuse();
       if (results.length === 0) return undefined;
       const row = results[0];
-      if (row?.owner?.type !== 'uri' || row.owner.value !== podOwner || row.tree?.type !== 'uri' ||
-          row.tree.value !== shapeTreeUri || row.dataRegistrationUri?.type !== 'uri') refuse();
-      return within(root, row.dataRegistrationUri.value);
+      if (namedNodeValue(row?.owner) !== podOwner || namedNodeValue(row?.tree) !== shapeTreeUri) refuse();
+      return within(root, namedNodeValue(row?.dataRegistrationUri));
     },
     // Internal owner-only evidence read. No new HTTP alias, no mutation.
     // Direct LDP membership matters because native resources may have flat

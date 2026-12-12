@@ -1,5 +1,5 @@
 {
-  "version": "2026-03-29.1",
+  "version": "2026-12-12.1",
   "description": "Versioned blocklist for username moderation. Add terms here — never in code.",
   "terms": [
     {
@@ -64,6 +64,7 @@
       "matchModes": ["exact", "canonical", "fuzzy"]
     },
     { "term": "verify", "category": "phishing", "severity": "review", "matchModes": ["exact", "canonical"] },
-    { "term": "official-support", "category": "phishing", "severity": "block", "matchModes": ["exact", "canonical"] }
+    { "term": "official-support", "category": "phishing", "severity": "block", "matchModes": ["exact", "canonical"] },
+    { "term": "kkk", "category": "hate", "severity": "block", "matchModes": ["exact", "canonical"] }
   ]
 }

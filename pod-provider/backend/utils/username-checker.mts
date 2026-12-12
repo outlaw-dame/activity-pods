@@ -6,14 +6,20 @@
  *   B  Unicode normalize    — NFKC + casefold + strip controls
  *   C  Unicode security     — confusable detection via unicode-confusables (UTS #39 fallback)
  *   D  Canonicalize         — no separators, collapse repeats, leet decode
- *   E  Lexical blocklist    — @2toad/profanity + custom lists
+ *   E  Lexical blocklist    — obscenity (English dataset + server-only curated terms) + custom lists
  *   F  Fuzzy matching       — Levenshtein distance against blocked/reserved terms
  *   G  Protected namespaces — exact + canonical exact match
  */
 
 import { createRequire } from 'node:module';
 import { isConfusing, rectifyConfusion } from 'unicode-confusables';
-import { Profanity, ProfanityOptions } from '@2toad/profanity';
+import {
+  DataSet,
+  RegExpMatcher,
+  englishDataset,
+  englishRecommendedTransformers,
+  parseRawPattern
+} from 'obscenity';
 import { distance } from 'fastest-levenshtein';
 
 interface BlockedTerm {
@@ -25,6 +31,16 @@ interface BlockedTerm {
 interface BlockedTermsConfig {
   version: string;
   terms: BlockedTerm[];
+}
+interface CuratedTerm {
+  id: string;
+  pattern: string;
+  allow?: string[];
+}
+interface CuratedTermsConfig {
+  version: string;
+  terms: CuratedTerm[];
+  allow: string[];
 }
 interface ReservedNamesConfig {
   version: string;
@@ -73,6 +89,8 @@ interface NamespaceResult {
 const require = createRequire(import.meta.url);
 const blockedConfig = require('../config/moderation/blocked-terms.json') as BlockedTermsConfig;
 const reservedConfig = require('../config/moderation/reserved-names.json') as ReservedNamesConfig;
+// Server-only: this list never ships to the browser, which asks GET /v1/usernames/available instead.
+const curatedConfig = require('../config/moderation/curated-terms.json') as CuratedTermsConfig;
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
@@ -110,11 +128,41 @@ const LEET_MAP: Record<string, string> = {
   '+': 't'
 };
 
-// ─── Profanity filter setup ───────────────────────────────────────────────────
+// ─── Profanity and slur matcher ───────────────────────────────────────────────
+// obscenity (MIT, pinned in package.json) handles lookalike letters, leetspeak and stretched spellings, and lets each
+// term carry the ordinary words that contain it ("classic", "raccoon"), so sub-word matches don't block real words.
+// Its English dataset is topped up with our curated terms; `allow` holds words that contain a term but are innocent.
 
-const profanityOptions = new ProfanityOptions();
-profanityOptions.wholeWord = false; // catch sub-word matches for usernames
-const profanityFilter = new Profanity(profanityOptions);
+export const CURATED_TERMS_VERSION = curatedConfig.version;
+
+function buildObscenityMatcher(): RegExpMatcher {
+  const dataset = new DataSet<{ originalWord: string }>().addAll(englishDataset);
+  for (const term of curatedConfig.terms) {
+    dataset.addPhrase(phrase => {
+      phrase.setMetadata({ originalWord: term.id }).addPattern(parseRawPattern(term.pattern));
+      for (const word of term.allow || []) phrase.addWhitelistedTerm(word);
+      return phrase;
+    });
+  }
+  const built = dataset.build();
+  return new RegExpMatcher({
+    ...built,
+    whitelistedTerms: [...(built.whitelistedTerms || []), ...curatedConfig.allow],
+    ...englishRecommendedTransformers
+  });
+}
+
+const obscenityMatcher = buildObscenityMatcher();
+
+/**
+ * True when a username form contains profanity or a slur. Separators are tried both as word breaks (so `|jap|`
+ * matches "jap_x" but not "japan") and removed (so "n.i.g.g.e.r" is still one word).
+ */
+export function containsObscenity(form: string): boolean {
+  const spaced = form.replace(/[._-]+/g, ' ');
+  const joined = form.replace(/[._-]+/g, '');
+  return obscenityMatcher.hasMatch(spaced) || (joined !== spaced && obscenityMatcher.hasMatch(joined));
+}
 
 // ─── Blocklist helpers ────────────────────────────────────────────────────────
 
@@ -253,13 +301,13 @@ function canonicalize(normalized: string): string {
 // ─── Stage E: lexical blocklist ───────────────────────────────────────────────
 
 /**
- * Run @2toad/profanity and custom blocklist against multiple forms.
+ * Run the obscenity matcher and the custom blocklist against multiple forms.
  * Returns { blocked: bool, severity: 'block'|'review'|null, matchedTerm: string|null }
  */
-function checkLexical(forms: string[]): LexicalResult {
-  for (const form of forms) {
-    // @2toad/profanity (covers standard English profanity)
-    if (profanityFilter.exists(form)) {
+function checkLexical(forms: string[], obscenityForms: string[] = forms): LexicalResult {
+  for (const form of obscenityForms) {
+    // Profanity and slurs always block; they are never sent for review.
+    if (containsObscenity(form)) {
       return { blocked: true, severity: 'block', matchedTerm: form, reason: 'profanity' };
     }
   }
@@ -421,9 +469,13 @@ export function checkUsername(rawUsername: unknown): UsernameCheckResult {
 
   // Build candidate forms for lexical checks
   const forms = Array.from(new Set([normalized, canonical, skeleton, canonicalFromSkeleton]));
+  // The confusables skeleton suits our own short blocklist (it maps "adrnin" to "admin"), but for plain ASCII it
+  // rewrites letters ("manuscript" to "rnanuscript"), which defeats the obscenity matcher's allowlist. obscenity
+  // resolves lookalike characters itself, so it gets the skeleton forms only for non-ASCII input.
+  const obscenityForms = hasNonAscii ? forms : Array.from(new Set([normalized, canonical]));
 
   // Stage E: lexical
-  const lexResult = checkLexical(forms);
+  const lexResult = checkLexical(forms, obscenityForms);
   if (lexResult.blocked) {
     if (lexResult.severity === 'block') {
       return {

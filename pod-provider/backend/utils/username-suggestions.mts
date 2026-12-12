@@ -11,7 +11,9 @@
  *   4. Fall back to generic neutral bases + random numbers (for when the base itself is blocked).
  *   5. Validate every candidate through checkUsername before returning it.
  *
- * Enumeration resistance: suggestions do not surface which specific term was matched.
+ * Enumeration resistance: suggestions do not surface which specific term was matched, and a name refused for what
+ * it says (profanity, a slur, a blocked or reserved term) is never echoed back as a base: only the neutral fallbacks
+ * are offered then. A name that is only taken or badly shaped keeps its base.
  */
 
 import { checkUsername } from './username-checker.mts';
@@ -45,10 +47,11 @@ const FALLBACK_BASES = [
  */
 export function generateSuggestions(rawUsername: string | null | undefined, max: number = MAX_SUGGESTIONS): string[] {
   // Derive safe base: keep only alphanumeric, lowercase, cap length
-  const base = (rawUsername || '')
+  const derived = (rawUsername || '')
     .toLowerCase()
     .replace(/[^a-z0-9]/g, '')
     .slice(0, MAX_BASE_LEN);
+  const base = derived && refusedForContent(rawUsername as string) ? '' : derived;
 
   const candidates = new Set<string>();
 
@@ -90,4 +93,10 @@ export function generateSuggestions(rawUsername: string | null | undefined, max:
   }
 
   return suggestions;
+}
+
+/** True when the name itself was refused for its content, not for being taken or badly shaped. */
+function refusedForContent(rawUsername: string): boolean {
+  const result = checkUsername(rawUsername);
+  return result.decision === 'block' && result.reasons.some(reason => !reason.startsWith('invalid_'));
 }

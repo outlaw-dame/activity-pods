@@ -249,10 +249,13 @@ const resolveTrustEvalMode = (value = process.env.TRUST_EVAL_MODE) => (value ===
  * }|null>}
  */
 async function evaluateActivity(ctx, blockThreshold) {
-  const webId = ctx.meta.webId;
-  if (!webId || webId === 'anon') return null;
-
   const { collectionUri, ...activity } = ctx.params;
+  // The trust sources are the recipient's: the owner of the inbox. ctx.meta.webId is the sender once an
+  // HTTP signature is verified, a remote actor with no dataset here.
+  if (typeof collectionUri !== 'string') return null;
+  const webId = await ctx.broker.call('activitypub.collection.getOwner', { collectionUri, collectionKey: 'inbox' });
+  if (typeof webId !== 'string' || !/^https?:\/\//u.test(webId)) return null;
+
   const activityId = activity.id || activity['@id'];
   const actorUri = typeof activity.actor === 'string' ? activity.actor : activity.actor?.id || activity.actor?.['@id'];
   const activityType = normalizeType(activity.type || activity['@type']);

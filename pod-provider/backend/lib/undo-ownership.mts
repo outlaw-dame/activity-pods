@@ -31,6 +31,8 @@ type JsonRecord = Record<string, unknown>;
 export interface RefusalOptions {
   recipientUri?: unknown;
   getStoredActivity?: (id: string) => unknown;
+  /** The id of the actor document `uri` dereferences to (an actor can be reached by more than one URI). */
+  resolveActorId?: (uri: string) => unknown;
 }
 
 export const ENV = 'POD_UNDO_OWNERSHIP_CHECK';
@@ -136,10 +138,28 @@ function isFollowAnswer(value: unknown): value is JsonRecord & { object: JsonRec
  * Why `follow`, answered by `senderUri`, is not a Follow the recipient sent to the sender, or null when it is.
  * The Follow is checked against the copy stored on the recipient's Pod, never against what the sender says.
  */
+/**
+ * True when `value` names one actor URI, on the sender's origin, whose document is the sender's. Mastodon 4.5
+ * gives an account a numeric id (`/ap/users/<n>`) while `/users/<name>` still serves the same document, so a
+ * Follow addressed by one is answered by the other.
+ */
+async function resolvesToSender(value: unknown, senderUri: string, resolveActorId: RefusalOptions['resolveActorId']) {
+  if (typeof resolveActorId !== 'function') return false;
+  const list = listOf(value);
+  if (list.length !== 1) return false;
+  const uri = idOf(list[0]);
+  if (!uri || !sameOrigin(uri, senderUri)) return false;
+  try {
+    return sameUri(await resolveActorId(uri), senderUri);
+  } catch {
+    return false;
+  }
+}
+
 async function answeredFollowRefusalReason(
   follow: unknown,
   senderUri: string,
-  { recipientUri, getStoredActivity }: RefusalOptions
+  { recipientUri, getStoredActivity, resolveActorId }: RefusalOptions
 ): Promise<string | null> {
   const followId = idOf(follow);
   if (!followId) return 'answered Follow has no id, so it cannot be matched with a Follow sent from this Pod';
@@ -154,15 +174,20 @@ async function answeredFollowRefusalReason(
   }
   if (!isObject(stored) || !hasType(stored, 'Follow')) return 'answered Follow is not a Follow stored on this Pod';
   if (!namesOnly(stored.actor, recipientUri)) return 'answered Follow was not sent by the recipient';
-  const addressed =
+  const addressedDirectly =
     namesOnly(stored.object, senderUri) || ADDRESS_FIELDS.some(field => names(stored[field], senderUri));
-  if (!addressed) return 'answered Follow was not addressed to the sender';
+  const objectIsSender = !addressedDirectly && (await resolvesToSender(stored.object, senderUri, resolveActorId));
+  if (!addressedDirectly && !objectIsSender) return 'answered Follow was not addressed to the sender';
 
   if (isObject(follow)) {
     if (isPresent(follow.actor) && !sameIds(follow.actor, stored.actor)) {
       return 'answered Follow names another actor than the stored Follow';
     }
-    if (isPresent(follow.object) && !sameIds(follow.object, stored.object)) {
+    if (
+      isPresent(follow.object) &&
+      !sameIds(follow.object, stored.object) &&
+      !(objectIsSender && namesOnly(follow.object, senderUri))
+    ) {
       return 'answered Follow names another object than the stored Follow';
     }
   }

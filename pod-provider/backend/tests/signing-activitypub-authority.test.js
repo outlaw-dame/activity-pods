@@ -4,6 +4,8 @@ const signingSchema = require('../services/signing.service');
 
 const ACTOR = 'http://localhost:3000/alice';
 const KEY_ID = 'http://localhost:3000/public-key/alice-rsa';
+// Other servers see the key at <actor>#main-key (ActorMainKeyMiddleware); the signer uses that keyId.
+const MAIN_KEY_ID = `${ACTOR}#main-key`;
 const RSA_KEY_TYPE = 'https://www.w3.org/ns/auth/rsa#RSAKey';
 
 function makeService(overrides = {}) {
@@ -52,13 +54,15 @@ describe('ActivityPub signing authority boundary', () => {
     ['group account', localAccount({ group: true })]
   ])('accepts an exact local %s only after account and actor proof', async (_label, account) => {
     const ctx = {
-      call: jest.fn(async (action, params) => {
+      call: jest.fn(async (action, params, opts) => {
         if (action === 'auth.account.findByWebId') {
           expect(params).toEqual({ webId: ACTOR });
           return account;
         }
         if (action === 'activitypub.actor.get') {
           expect(params).toEqual({ actorUri: ACTOR, webId: 'system' });
+          // Read from the Pod's own dataset, not over HTTP, so the stored key id is compared.
+          expect(opts.meta).toMatchObject({ dataset: account.username, webId: ACTOR });
           return localActor();
         }
         throw new Error(`Unexpected action: ${action}`);
@@ -188,7 +192,7 @@ describe('ActivityPub signing authority boundary', () => {
 
     expect(result).toEqual({
       ok: true,
-      keyId: KEY_ID,
+      keyId: MAIN_KEY_ID,
       privateKeyPem: 'PRIVATE'
     });
   });
@@ -304,7 +308,7 @@ describe('ActivityPub signing authority boundary', () => {
         requestId: 'req-1',
         ok: true,
         actorUri: ACTOR,
-        keyId: KEY_ID,
+        keyId: MAIN_KEY_ID,
         privateKeyPem: 'PRIVATE'
       }
     ]);

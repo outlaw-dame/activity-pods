@@ -28,6 +28,7 @@
 // a check cannot run, the interaction goes through and a warning is logged.
 import crypto from 'crypto';
 import moleculerWeb from 'moleculer-web';
+import { sidecarBaseUrl } from '../utils/sidecar-base-url.mts';
 import { getDatasetFromUri } from '@semapps/ldp';
 import { MIME_TYPES } from '@semapps/mime-types';
 import { sanitizeSparqlQuery } from '@semapps/triplestore';
@@ -193,12 +194,7 @@ class SidecarError extends Error {
 export const AtprotoBlockEnforcementService = {
   name: 'atproto.block-enforcement',
   settings: {
-    sidecarBaseUrl: (
-      process.env.ATPROTO_BLOCKS_SIDECAR_URL ||
-      process.env.MRF_ADMIN_BASE_URL ||
-      process.env.SIDECAR_WEBHOOK_URL ||
-      'http://fedify-sidecar:8080'
-    ).replace(/\/$/u, ''),
+    sidecarBaseUrl: sidecarBaseUrl(process.env, ['ATPROTO_BLOCKS_SIDECAR_URL', 'MRF_ADMIN_BASE_URL']),
     token: process.env.ACTIVITYPODS_TOKEN || process.env.INTERNAL_API_TOKEN || process.env.SIDECAR_TOKEN || '',
     timeoutMs: positiveInteger(process.env.ATPROTO_BLOCKS_TIMEOUT_MS, 5000),
     cacheTtlMs: positiveInteger(process.env.POD_BLOCK_ENFORCEMENT_CACHE_TTL_MS, DEFAULT_CACHE_TTL_MS),

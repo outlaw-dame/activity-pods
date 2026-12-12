@@ -25,6 +25,7 @@ import {
   isOwnerGrantedScope,
   scopesFromSpecialRights
 } from '../../lib/app-block-permissions.mts';
+import { sidecarBaseUrl } from '../../utils/sidecar-base-url.mts';
 import {
   ATPROTO_LIST_PROTOCOL,
   didOf,
@@ -876,11 +877,7 @@ export const UserSettingsApiService = {
 
   settings: {
     routePath: '/api/dashboard',
-    mrfAdminBaseUrl: (
-      process.env.MRF_ADMIN_BASE_URL ||
-      process.env.SIDECAR_WEBHOOK_URL ||
-      'http://fedify-sidecar:8080'
-    ).replace(/\/$/, ''),
+    mrfAdminBaseUrl: sidecarBaseUrl(process.env, ['MRF_ADMIN_BASE_URL']),
     mrfAdminToken: process.env.MRF_ADMIN_TOKEN || '',
     internalBridgeToken:
       process.env.ACTIVITYPODS_TOKEN || process.env.INTERNAL_API_TOKEN || process.env.SIDECAR_TOKEN || '',

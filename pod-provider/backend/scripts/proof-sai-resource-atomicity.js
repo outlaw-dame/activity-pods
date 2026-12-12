@@ -10,7 +10,7 @@ const assert = require('node:assert/strict');
 const { createStoreClient } = require('../utils/triplestore-mirror.mts');
 const { nativeMembershipWhere } = require('../services/utils/sai-native-membership.mts');
 const { compileScopedTransaction } = require('../services/utils/sai-scoped-transaction.mts');
-const { executeScopedTransaction, readScopedOutcome } = require('../services/utils/sai-scoped-execution.mts');
+const { executeScopedTransaction, readScopedOutcome, prepareScopedTransaction } = require('../services/utils/sai-scoped-execution.mts');
 
 const store = createStoreClient({
   url: process.env.STORE_URL || 'http://127.0.0.1:3040/',
@@ -116,7 +116,10 @@ const applied = async plan => (await query(plan.receiptQuery)).boolean;
 const current = async plan => (await query(plan.currentQuery)).boolean;
 const executionStore = { update, select: async q => (await query(q)).results.bindings };
 async function scopedPrepare() {
-  const a = compile(0, 1, empty, modesA), b = compile(0, 2, empty, modesB);
+  const a = await prepareScopedTransaction(executionStore, evidence, { expectedRevision: 0, operationId: operation(1), desired: modesA });
+  const b = await prepareScopedTransaction(executionStore, evidence, { expectedRevision: 0, operationId: operation(2), desired: modesB });
+  assert.deepEqual(a, compile(0, 1, empty, modesA));
+  assert.deepEqual(b, compile(0, 2, empty, modesB));
   // A deterministic subject collision must refuse the ENTIRE batch.
   await update('INSERT DATA { ' + a.rows[1].grant + ' proof:foreign "preserve" . }');
   await update(a.update);
@@ -198,7 +201,8 @@ async function scopedVerify() {
   assert.equal(await applied(changed), false);
   assert.equal(await current(winning), true);
   // Unexpected provenance must block the entire revoke, not silently delete it.
-  const revoke = compile(1, 3, before, empty);
+  const revoke = await prepareScopedTransaction(executionStore, evidence, { expectedRevision: 1, operationId: operation(3), desired: empty });
+  assert.deepEqual(revoke, compile(1, 3, before, empty));
   const foreign = revoke.rows[0].grant + ' proof:foreign "preserve" .';
   await update('INSERT DATA { ' + foreign + ' }');
   await update(revoke.update);

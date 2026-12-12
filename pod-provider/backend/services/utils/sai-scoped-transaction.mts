@@ -23,6 +23,35 @@ const graph = (g: string, content: string) => 'GRAPH ' + g + ' { ' + content + '
 const sorted = (rows: Batch) => [...rows].sort((a, b) => a.grantee < b.grantee ? -1 : a.grantee > b.grantee ? 1 : 0)
   .map(row => ({ grantee: row.grantee, accessModes: [...row.accessModes].sort() }));
 
+function identities(evidence: Evidence) {
+  const root = checkedIri(evidence.storageRoot).replace(/\/$/u, '');
+  const key = hash([evidence.owner, evidence.resourceUri]);
+  const state = term(ns + 'resource:' + key);
+  return {
+    root, key, state,
+    forGrantee(grantee: string) {
+      const id = hash([key, grantee]);
+      return { authorization: term(checkedIri(root + '/sai-authorization-' + id)),
+        grant: term(checkedIri(root + '/sai-grant-' + id)), permission: term(ns + 'acl:' + id) };
+    }
+  };
+}
+
+/** One authoritative snapshot of revision and requested grantees' managed
+ * modes. This is a candidate read, not a capability. The later mutation
+ * compares all old RDF/ACL triples atomically and fails on any discrepancy.
+ */
+export function scopedStateReadQuery(evidence: Evidence, desired: unknown) {
+  nativeMembershipWhere(evidence); // Validate all identifiers, even for cleanup.
+  const rows = sorted(normalizeResourceAuthorizationBatch(evidence.owner, evidence.resourceUri, desired).authorizations);
+  if (!rows.length || rows.some(row => row.accessModes.includes('acl:Control'))) deny();
+  const ids = identities(evidence);
+  const values = rows.map(row => '(' + term(row.grantee) + ' ' + ids.forGrantee(row.grantee).authorization + ')').join(' ');
+  return 'SELECT ?grantee ?revision ?mode WHERE { VALUES (?grantee ?authorization) { ' + values + ' } ' +
+    'OPTIONAL { ' + graph(ledger, ids.state + ' ' + pred('revision') + ' ?revision .') + ' } ' +
+    'OPTIONAL { ?authorization ' + term(interop + 'accessMode') + ' ?mode . } } LIMIT ' + (rows.length * 4 + 1);
+}
+
 /** Candidate storage projection, deliberately not wired to a service or HTTP.
  * All input evidence and previous managed modes must come from authenticated
  * native reads, never untrusted caller snapshots. This only supports owner
@@ -49,9 +78,8 @@ export function compileScopedTransaction(evidence: Evidence, input: {
 
   // Identity excludes mutable registration and mode values: relocation or
   // contradictory old state must conflict instead of orphaning an ACL.
-  const root = checkedIri(evidence.storageRoot).replace(/\/$/u, '');
-  const key = hash([evidence.owner, evidence.resourceUri]);
-  const state = term(ns + 'resource:' + key);
+  const ids = identities(evidence);
+  const { root, key, state } = ids;
   const receipt = term(ns + 'operation:' + hash([key, input.operationId]));
   const next = input.expectedRevision + 1;
   const digest = hash([[evidence.owner, root, evidence.registrySetUri, evidence.registryUri,
@@ -83,10 +111,7 @@ export function compileScopedTransaction(evidence: Evidence, input: {
   }
   where.push(exactSubject(state, oldState, ledger), exactSubject(receipt, [], ledger));
   const rows = desired.map((row, i) => {
-    const id = hash([key, row.grantee]);
-    const authorization = term(checkedIri(root + '/sai-authorization-' + id));
-    const grant = term(checkedIri(root + '/sai-grant-' + id));
-    const permission = term(ns + 'acl:' + id);
+    const { authorization, grant, permission } = ids.forGrantee(row.grantee);
     const owner = term(evidence.owner), resource = term(evidence.resourceUri), grantee = term(row.grantee);
     function projection(subject: string, kind: string, scope: string, modes: string[]): Triple[] {
       if (!modes.length) return [];

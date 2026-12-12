@@ -59,8 +59,8 @@ export async function discoverNativeScopedResource(ctx:EndpointContext) {
     if(ctx.params.agent!==disposableApp)refused();
     const batch=normalizeResourceAuthorizationBatch(owner,ctx.params.resourceUri,
       [{grantee:disposableApp,accessModes:[]}]);
-    const {evidence}=await liveScopedEvidence(ctx,owner,dataset,batch);
-    const grant=await readScopedGrantEvidence(scopedReader(ctx,dataset),evidence,{grantee:disposableApp});
+    const {evidence,epoch}=await liveScopedEvidence(ctx,owner,dataset,batch);
+    const grant=await readScopedGrantEvidence(scopedReader(ctx,dataset),evidence,{grantee:disposableApp,admittedEpoch:epoch.token});
     if(await resolveNativeRegistrationOwner(ctx)!==owner||ctx.meta.dataset!==dataset)refused();
     return Object.freeze({evidenceOnly:true,permissionsChanged:false,grant});
   }catch{refused();}

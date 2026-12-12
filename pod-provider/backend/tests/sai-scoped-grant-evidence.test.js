@@ -43,3 +43,11 @@ test('discovery obtains revision from authoritative state rather than caller inp
   await expect(readScopedGrantEvidence({select:read},evidence,{grantee})).rejects.toThrow('Stale or malformed');
   expect(read).toHaveBeenCalledTimes(1);
 });
+
+test('discovery refuses an absent or changed application epoch following preflight',async()=>{
+  const store=fixture();
+  await expect(readScopedGrantEvidence(store,evidence,{grantee,admittedEpoch:'00000000-0000-4000-8000-000000000001'}))
+    .rejects.toThrow('admission epoch changed');
+  expect(store.select.mock.calls.some(([q])=>q.startsWith('SELECT ?current'))).toBe(false);
+  expect(store.update).not.toHaveBeenCalled();
+});

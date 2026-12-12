@@ -247,6 +247,8 @@ async function scopedVerify() {
   // blocked, but exact cleanup must work without the vanished registry link.
   const link = registration + ' ldp:contains ' + resource + ' .';
   await update('DELETE DATA { ' + link + ' }');
+  assert.equal(await runScopedRequest(readOnlyStore,evidence,originalRequest),'reconciliation-required');
+  assert.equal(await readScopedOutcome(executionStore,winning),'reconciliation-required');
   // Recovery must derive the original IDs from immutable ledger provenance,
   // even after live membership is removed and the process has restarted.
   const historicalEvidence = await readScopedRevocationEvidence(executionStore, owner, storageRoot,
@@ -390,9 +392,15 @@ async function lifecycleEpochVerify(){
   await finishScopedEpoch(executionStore,owner,grantee,reopened.token,'open');
   assert.equal(await executeScopedTransaction(executionStore,prepared),'unconfirmed');
   assert.equal(await runScopedRequest(executionStore,e,{...old,admissionEpochs:undefined}),'unconfirmed');
-  assert.equal(await runScopedRequest(executionStore,e,{...old,operationId:operation(32),
-    admissionEpochs:[{grantee,token:reopened.token}]}),'committed-current');
+  const fresh={...old,operationId:operation(32),admissionEpochs:[{grantee,token:reopened.token}]};
+  const freshPlan=await prepareScopedTransaction(executionStore,e,fresh);
+  assert.equal(await runScopedRequest(executionStore,e,fresh),'committed-current');
+  await assert.rejects(readScopedGrantEvidence(executionStore,e,{grantee,admittedEpoch:first.token}));
+  assert.equal((await readScopedGrantEvidence(executionStore,e,{grantee,admittedEpoch:reopened.token})).revision,5);
   const removing=await beginScopedEpoch(executionStore,owner,grantee);
+  assert.equal(await readScopedOutcome(executionStore,freshPlan),'reconciliation-required');
+  assert.equal(await runScopedRequest({...executionStore,update:async()=>{throw Error('Blocked replay attempted write');}},e,fresh),'reconciliation-required');
+  await assert.rejects(readScopedGrantEvidence(executionStore,e,{grantee,admittedEpoch:reopened.token}));
   assert.equal(await runScopedRequest(executionStore,e,{expectedRevision:5,operationId:operation(33),
     desired:[row(grantee)]}),'committed-current');
   await finishScopedEpoch(executionStore,owner,grantee,removing.token,'closed');
@@ -489,7 +497,7 @@ async function verify() {
   const phase = process.argv[2];
   assert(['prepare', 'verify'].includes(phase));
   await (phase === 'prepare' ? prepare() : verify());
-  console.log(JSON.stringify({ ok: true, phase, proof: 'sai-resource-atomicity', synthetic: true, nativeMembershipGuard: true, scopedCompiler: true, realWebAclEvaluator: phase === 'verify', scopedExecutionRecovery: true, restartSafeRequestReceipt: true, durableRevocationProvenance: true, boundedDelegationPersistence: true, independentBrokerCacheBypass: phase === 'verify', durableAppLifecycleEpoch: phase === 'verify', exactScopedGrantEvidence: phase === 'verify' }));
+  console.log(JSON.stringify({ ok: true, phase, proof: 'sai-resource-atomicity', synthetic: true, nativeMembershipGuard: true, scopedCompiler: true, realWebAclEvaluator: phase === 'verify', scopedExecutionRecovery: true, restartSafeRequestReceipt: true, durableRevocationProvenance: true, boundedDelegationPersistence: true, independentBrokerCacheBypass: phase === 'verify', durableAppLifecycleEpoch: phase === 'verify', exactScopedGrantEvidence: phase === 'verify', currentReceiptAdmission: phase === 'verify' }));
 })().catch(error => {
   console.error(error);
   process.exitCode = 1;

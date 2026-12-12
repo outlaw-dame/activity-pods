@@ -105,7 +105,11 @@ function projections(evidence: Evidence, granteeUri: string, modes: string[]) {
 }
 
 
-interface ScopedRequest { expectedRevision: number; operationId: string; desired: unknown; admissionEpochs?: readonly ScopedAdmissionEpoch[] }
+interface ScopedRequest { expectedRevision: number; operationId: string; desired: unknown; admissionEpochs?: readonly ScopedAdmissionEpoch[];
+  /** Internal only: independently admitted owner decision and reviewed Need
+   * snapshot; never forward an untrusted HTTP body directly. */
+  approvedNeed?:ApprovedScopedNeed;
+}
 function requestIdentity(evidence: Evidence, input: ScopedRequest) {
   nativeMembershipWhere(evidence);
   if (!input || !Number.isSafeInteger(input.expectedRevision) || input.expectedRevision < 0 ||
@@ -116,10 +120,16 @@ function requestIdentity(evidence: Evidence, input: ScopedRequest) {
   const ids = identities(evidence);
   const canonical = [evidence.owner, ids.root, evidence.registrySetUri, evidence.registryUri,
     evidence.dataRegistrationUri, evidence.shapeTreeUri, evidence.resourceUri];
-  const requestDigest = hash([canonical, input.expectedRevision, desired]);
-  const receipt = term(ns + 'operation:' + hash([ids.key, input.operationId]));
   const revision = input.expectedRevision + 1;
-  return { ids, desired, canonical, requestDigest, receipt, revision };
+  if(input.approvedNeed!==undefined&&(desired.length!==1||!desired[0]?.accessModes.length))deny();
+  const approval=input.approvedNeed===undefined?undefined:approvedScopedNeed(evidence,
+    {revision,grantee:desired[0]!.grantee,accessModes:desired[0]!.accessModes},input.approvedNeed);
+  // Keep legacy request digests stable. Bound requests include the exact
+  // normalized reviewed Need and approved modes through the desired batch.
+  const requestDigest = hash([canonical, input.expectedRevision, desired,
+    ...(approval?[[approval.needUri,approval.groupUri,approval.requested]]:[])]);
+  const receipt = term(ns + 'operation:' + hash([ids.key, input.operationId]));
+  return { ids, desired, canonical, requestDigest, receipt, revision,approval };
 }
 /** Same live-admission predicate for mutation and current-success readback.
  * Historical receipts are unchanged; pure removal needs no live membership.
@@ -140,7 +150,7 @@ function scopedLiveAdmission(evidence: Evidence, desired: ReturnType<typeof sort
  * content or malformed revision never authorizes another write.
  */
 export function scopedRequestOutcomeQuery(evidence: Evidence, input: ScopedRequest): string {
-  const { ids, desired, requestDigest, receipt, revision } = requestIdentity(evidence, input);
+  const { ids, desired, requestDigest, receipt, revision,approval } = requestIdentity(evidence, input);
   const fixed: Triple[] = [[receipt, pred('resource'), ids.state],
     [receipt, pred('requestDigest'), '"' + requestDigest + '"'], [receipt, pred('revision'), String(revision)],
     [receipt, pred('digest'), '?receiptDigest']];
@@ -152,7 +162,7 @@ export function scopedRequestOutcomeQuery(evidence: Evidence, input: ScopedReque
     ' FILTER(DATATYPE(?laterRevision) = <http://www.w3.org/2001/XMLSchema#integer> && ' +
     'REGEX(STR(?laterRevision), "^[1-9][0-9]*$") && ?laterRevision > ' + revision +
     ' && ?laterRevision <= ' + Number.MAX_SAFE_INTEGER + ')';
-  const projected = [...scopedLiveAdmission(evidence,desired,input.admissionEpochs), ...desired.flatMap(row => {
+  const projected = [...scopedLiveAdmission(evidence,desired,input.admissionEpochs), ...(approval?[approval.guard]:[]), ...desired.flatMap(row => {
     const { authorization, grant, permission, a, b, c } = projections(evidence, row.grantee, row.accessModes);
     return [exactSubject(authorization, a), exactSubject(grant, b), exactSubject(permission, c, aclGraph),
       slotProjection(evidence, row.grantee).pattern];
@@ -387,7 +397,7 @@ const approvedNeedGraph='<urn:apods:sai:approved-need-snapshots:v1>';
  * resource revision and grantee; competing Need bindings cannot coexist.
  * Only the bounded WebACL mode subset and explicit resource scope qualify.
  */
-function approvedScopedNeed(evidence:Evidence,snapshot:ReturnType<typeof compileScopedGrantEvidence>['grant'],
+function approvedScopedNeed(evidence:Evidence,snapshot:Pick<ReturnType<typeof compileScopedGrantEvidence>['grant'],'revision'|'grantee'|'accessModes'>,
   need:ApprovedScopedNeed){
   const needUri=checkedIri(need.needUri,true),groupUri=checkedIri(need.groupUri,true);
   if(!needUri.startsWith('https://')||!groupUri.startsWith('https://')||needUri===groupUri||
@@ -408,7 +418,7 @@ function approvedScopedNeed(evidence:Evidence,snapshot:ReturnType<typeof compile
     ...requested.map((m):Triple=>[receipt,pred('requestedMode'),term(acl+m.slice(4))]),
     ...snapshot.accessModes.map((m):Triple=>[receipt,pred('approvedMode'),term(acl+m.slice(4))])
   ];
-  return {receipt,needUri,groupUri,requested,guard:exactSubject(receipt,triples,approvedNeedGraph)};
+  return {receipt,needUri,groupUri,requested,triples,guard:exactSubject(receipt,triples,approvedNeedGraph)};
 }
 export function compileImmutableScopedGrantCandidate(evidence: Evidence,
   input: Parameters<typeof compileScopedGrantEvidence>[1] & {approvedNeed?:ApprovedScopedNeed}) {
@@ -478,8 +488,9 @@ export function compileScopedTransaction(evidence: Evidence, input: {
   desired: unknown;
   previousDelegations?: readonly ScopedDelegationSlot[];
   admissionEpochs?: readonly ScopedAdmissionEpoch[];
+  approvedNeed?:ApprovedScopedNeed;
 }) {
-  const { ids, desired, canonical, requestDigest, receipt, revision: next } = requestIdentity(evidence, input);
+  const { ids, desired, canonical, requestDigest, receipt, revision: next,approval } = requestIdentity(evidence, input);
   const previous = sorted(normalizeResourceAuthorizationBatch(evidence.owner, evidence.resourceUri, input.previous).authorizations);
   if (!desired.length || previous.length !== desired.length ||
       previous.some((r, i) => r.grantee !== desired[i]?.grantee) ||
@@ -494,7 +505,8 @@ export function compileScopedTransaction(evidence: Evidence, input: {
     const parent = previous.find(r => r.grantee === slot.grantor);
     return !parent?.accessModes.length || slot.child?.accessModes.some(m => !parent.accessModes.includes(m as typeof parent.accessModes[number]));
   })) deny();
-  const digest = hash([canonical, input.expectedRevision, previous, desired, ...(slots.length ? [slots] : [])]);
+  const digest = hash([canonical, input.expectedRevision, previous, desired, ...(slots.length ? [slots] : []),
+    ...(approval?[[approval.needUri,approval.groupUri,approval.requested]]:[])]);
   const revision = pred('revision');
   const receiptTriples: Triple[] = [
     [receipt, pred('resource'), state], [receipt, pred('digest'), '"' + digest + '"'],
@@ -518,6 +530,10 @@ export function compileScopedTransaction(evidence: Evidence, input: {
   // shape, including absence, under the same store transaction.
 
   where.push(exactSubject(state, oldState, ledger), exactSubject(receipt, [], ledger));
+  if(approval){
+    where.push(exactSubject(approval.receipt,[],approvedNeedGraph));
+    readback.push(approval.guard);
+  }
   const rows = desired.map((row, i) => {
     const { authorization, grant, permission } = ids.forGrantee(row.grantee);
     const { a, b, c } = projections(evidence, row.grantee, previous[i]!.accessModes);
@@ -535,7 +551,8 @@ export function compileScopedTransaction(evidence: Evidence, input: {
   });
   const deletion = [statements(oldRdf), graph(aclGraph, statements(oldAcl)), graph(ledger, statements([...oldState, ...oldPolicies]))].join('\n');
   const insertion = [statements(newRdf), graph(aclGraph, statements(newAcl)),
-    graph(ledger, statements([...newState, ...receiptTriples]))].join('\n');
+    graph(ledger, statements([...newState, ...receiptTriples])),
+    ...(approval?[graph(approvedNeedGraph,statements(approval.triples))]:[])].join('\n');
   const receiptPattern = exactSubject(receipt, receiptTriples, ledger);
   const currentPattern = exactSubject(state, newState, ledger);
   // A single snapshot distinguishes historical receipt from current exact
@@ -549,6 +566,7 @@ export function compileScopedTransaction(evidence: Evidence, input: {
     receiptQuery: 'ASK WHERE { ' + receiptPattern + ' }',
     currentQuery: 'ASK WHERE { ' + currentPattern + ' }',
     outcomeQuery, revocationOnly,
-    expectedRevision: input.expectedRevision, revision: next, digest, requestDigest, rows: Object.freeze(rows)
+    expectedRevision: input.expectedRevision, revision: next, digest, requestDigest, rows: Object.freeze(rows),
+    ...(approval?{approvedNeedReceiptUri:approval.receipt.slice(1,-1)}:{})
   });
 }

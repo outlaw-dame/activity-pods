@@ -39,6 +39,8 @@ const iri = value => '<' + value + '>';
 const resource = iri(evidence.resourceUri);
 const siblingUri = storageRoot + '/sibling';
 const sibling = iri(siblingUri);
+const consentResourceUri=storageRoot+'/consent-resource';
+const consentResource=iri(consentResourceUri);
 const delegatedResourceUri = storageRoot + '/delegated-resource';
 const delegatedResource = iri(delegatedResourceUri);
 const registration = iri(evidence.dataRegistrationUri);
@@ -51,10 +53,11 @@ const membershipTriples = `
   ${registrySet} a interop:RegistrySet ; interop:hasDataRegistry ${registry} .
   ${registry} a interop:DataRegistry ; interop:hasDataRegistration ${registration} .
   ${registration} a interop:DataRegistration ; interop:registeredBy ${iri(owner)} ;
-    interop:registeredShapeTree ${tree} ; ldp:contains ${resource}, ${sibling}, ${delegatedResource} .
+    interop:registeredShapeTree ${tree} ; ldp:contains ${resource}, ${sibling}, ${delegatedResource}, ${consentResource} .
   ${resource} a proof:Article .
   ${sibling} a proof:Article .
   ${delegatedResource} a proof:Article .
+  ${consentResource} a proof:Article .
 `;
 const update = query => store.update(dataset, prefix + query);
 const query = async q => JSON.parse(await store.query(dataset, prefix + q, 'application/sparql-results+json'));
@@ -320,6 +323,57 @@ const needTriples=`${receipt} ${needPred('owner')} ${iri(owner)} ;
   ${needPred('requestedMode')} acl:Read, acl:Write ;
   ${needPred('approvedMode')} acl:Read, acl:Write .`;
 
+// Independent direct owner-consent transaction fixture: same request
+// commits exact ACL, approval evidence and operation receipt together.
+// No synthetic approval graph seed for this case.
+const consentAgent='https://social-proof.example/consent-app';
+const consentEvidence={...evidence,resourceUri:consentResourceUri};
+const approvedNeed={needUri:consentAgent+'#need',groupUri:consentAgent+'#group',requestedModes:['acl:Read','acl:Write']};
+const consentRequest={expectedRevision:0,operationId:operation(61),desired:[row(consentAgent,['acl:Read'])],approvedNeed};
+const consentCandidate=compileImmutableScopedGrantCandidate(consentEvidence,{revision:1,grantee:consentAgent,
+  accessModes:['acl:Read'],approvedNeed});
+async function consentPrepare(){
+  assert.equal(await executeImmutableCandidate(executionStore,consentCandidate),'not-admitted');
+  const plan=await prepareScopedTransaction(executionStore,consentEvidence,consentRequest);
+  assert.equal(plan.approvedNeedReceiptUri,consentCandidate.approvedNeedReceiptUri);
+  // A contradictory occupied approval identity prevents every write.
+  const occupied=iri(plan.approvedNeedReceiptUri)+' proof:foreign "preserve" .';
+  await update('INSERT DATA { GRAPH '+needGraph+' { '+occupied+' } }');
+  assert.equal(await runScopedRequest(executionStore,consentEvidence,consentRequest),'unconfirmed');
+  assert.equal(await ask(plan.rows[0].grant+' ?p ?o'),false);
+  await update('DELETE DATA { GRAPH '+needGraph+' { '+occupied+' } }');
+  let writes=0;
+  const lost={...executionStore,update:async q=>{writes++;await update(q);throw Error('lost consent acknowledgement');}};
+  assert.equal(await runScopedRequest(lost,consentEvidence,consentRequest),'committed-current');
+  assert.equal(writes,1);
+  assert.equal(await runScopedRequest(lost,consentEvidence,consentRequest),'committed-current');
+  assert.equal(writes,1);
+  assert.equal(await runScopedRequest(lost,consentEvidence,{...consentRequest,approvedNeed:{...approvedNeed,
+    needUri:consentAgent+'#changed'}}),'reconciliation-required');
+  assert.equal(writes,1);
+  assert.equal(await executeImmutableCandidate(executionStore,consentCandidate),'recorded-current');
+}
+async function consentVerify(){
+  assert.equal(await readImmutableCandidateOutcome(executionStore,consentCandidate),'recorded-current');
+  assert.equal(await runScopedRequest(executionStore,consentEvidence,consentRequest),'committed-current');
+  const plan=await prepareScopedTransaction(executionStore,consentEvidence,{expectedRevision:1,operationId:operation(62),
+    desired:[row(consentAgent)]});
+  const approval=iri(consentCandidate.approvedNeedReceiptUri)+' '+needPred('approvedMode')+' acl:Read .';
+  await update('DELETE DATA { GRAPH '+needGraph+' { '+approval+' } }');
+  assert.equal(await runScopedRequest(executionStore,consentEvidence,consentRequest),'reconciliation-required');
+  assert.equal(await readImmutableCandidateOutcome(executionStore,consentCandidate),'recorded-not-current');
+  await update('INSERT DATA { GRAPH '+needGraph+' { '+approval+' } }');
+  await withWebAcl(async hasRight=>{
+    assert.equal(await hasRight(consentAgent,consentResourceUri,'read'),true);
+    assert.equal(await hasRight(consentAgent,consentResourceUri,'write'),false);
+    assert.equal(await hasRight(consentAgent,evidence.resourceUri,'read'),false);
+  });
+  assert.equal(await executeScopedTransaction(executionStore,plan),'committed-current');
+  assert.equal(await runScopedRequest(executionStore,consentEvidence,consentRequest),'committed-not-current');
+  assert.equal(await readImmutableCandidateOutcome(executionStore,consentCandidate),'recorded-not-current');
+  assert.equal((await query(consentCandidate.recordedQuery)).boolean,true);
+  await withWebAcl(async hasRight=>assert.equal(await hasRight(consentAgent,consentResourceUri,'read'),false));
+}
 async function delegationPrepare() {
   assert.equal(await runScopedRequest(executionStore,delegatedEvidence,parentRequest),'committed-current');
   // No owner opt-in: even an otherwise valid child plan at the current revision refuses.
@@ -546,6 +600,7 @@ async function prepare() {
   await assertCommitted();
   await scopedPrepare();
   await delegationPrepare();
+  await consentPrepare();
 }
 async function verify() {
   // Fresh process and replacement store container must see the same commit.
@@ -574,6 +629,7 @@ async function verify() {
   await assertRevoked();
   await scopedVerify();
   await delegationVerify();
+  await consentVerify();
   await scopedCacheVerify();
   await lifecycleEpochVerify();
   await store.delete(dataset);
@@ -583,7 +639,7 @@ async function verify() {
   const phase = process.argv[2];
   assert(['prepare', 'verify'].includes(phase));
   await (phase === 'prepare' ? prepare() : verify());
-  console.log(JSON.stringify({ ok: true, phase, proof: 'sai-resource-atomicity', synthetic: true, nativeMembershipGuard: true, scopedCompiler: true, realWebAclEvaluator: phase === 'verify', scopedExecutionRecovery: true, restartSafeRequestReceipt: true, durableRevocationProvenance: true, boundedDelegationPersistence: true, independentBrokerCacheBypass: phase === 'verify', durableAppLifecycleEpoch: phase === 'verify', exactScopedGrantEvidence: phase === 'verify', currentReceiptAdmission: phase === 'verify' }));
+  console.log(JSON.stringify({ ok: true, phase, proof: 'sai-resource-atomicity', synthetic: true, nativeMembershipGuard: true, scopedCompiler: true, realWebAclEvaluator: phase === 'verify', scopedExecutionRecovery: true, restartSafeRequestReceipt: true, durableRevocationProvenance: true, boundedDelegationPersistence: true, independentBrokerCacheBypass: phase === 'verify', durableAppLifecycleEpoch: phase === 'verify', exactScopedGrantEvidence: phase === 'verify', currentReceiptAdmission: phase === 'verify', atomicNeedApprovalReceipt: phase === 'verify' }));
 })().catch(error => {
   console.error(error);
   process.exitCode = 1;

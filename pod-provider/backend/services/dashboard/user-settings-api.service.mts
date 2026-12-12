@@ -729,6 +729,29 @@ const IMMUTABLE_FIELDS_BY_CONTAINER: Record<string, string[]> = {
 // deleted when the entry goes), no linked account blocked. See createAppModerationBlock.
 const BLOCK_ENFORCEMENT_SETTINGS_ONLY = 'settings-only';
 
+// Bridgy Fed's bot accounts. Blocking one opts the account out of being bridged to that network
+// (fed.brid.gy/docs, "opt out"). The ATProto bot is named by its DID, which does not change with its handle.
+const BRIDGE_BOT_BLOCKS: readonly { subjectProtocol: string; subjectCanonicalId: string; aliases: string[] }[] = [
+  {
+    subjectProtocol: 'atproto',
+    subjectCanonicalId: 'did:plc:xbifsywyv5pka5jlknhv5yv3',
+    aliases: ['did:plc:xbifsywyv5pka5jlknhv5yv3', 'ap.brid.gy', '@ap.brid.gy']
+  },
+  {
+    subjectProtocol: 'activitypub',
+    subjectCanonicalId: '@bsky.brid.gy@bsky.brid.gy',
+    aliases: ['@bsky.brid.gy@bsky.brid.gy', 'bsky.brid.gy@bsky.brid.gy', 'https://bsky.brid.gy/bsky.brid.gy']
+  }
+];
+
+export function isBridgeBotOptOutEnabled(): boolean {
+  return (
+    String(process.env.APDM_BRIDGY_OPTOUT_DEFAULT ?? '')
+      .trim()
+      .toLowerCase() !== 'false'
+  );
+}
+
 // Entries naming an ATProto handle that one unmute call resolves to their DID (see removeAtprotoMute).
 const ATPROTO_MUTE_RESOLVE_LIMIT = 20;
 
@@ -2027,6 +2050,43 @@ export const UserSettingsApiService = {
           source: 'builtin'
         };
       }
+    },
+
+    /**
+     * Opt a new account out of Bridgy Fed on both networks, by default. Our users are on ActivityPub and ATProto
+     * natively, so a Bridgy copy of them would be a second account under their name on the other network. Bridgy
+     * treats a block of its bot as opting out: @ap.brid.gy on Bluesky and @bsky.brid.gy@bsky.brid.gy on the
+     * fediverse. The blocks are ordinary entries in the account's Settings "blocks" list, so the person can remove
+     * them like any other block, and they are added once, at signup: a removed one is never added back.
+     *
+     * Internal: called after signup provisioning, never from the API. APDM_BRIDGY_OPTOUT_DEFAULT=false turns it off.
+     */
+    async seedBridgeBotBlocks(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      const webId = typeof ctx.params?.webId === 'string' ? ctx.params.webId : '';
+      if (!webId) throw new MoleculerError('webId is required', 400, 'VALIDATION_ERROR');
+      if (!isBridgeBotOptOutEnabled()) return { seeded: 0, reason: 'disabled' };
+      const existing = await this.listByContainer(ctx, webId, 'blocks', { skipAtprotoMirror: true });
+      const listed = new Set(
+        existing.map(entry =>
+          String(entry?.subjectCanonicalId || '')
+            .trim()
+            .toLowerCase()
+        )
+      );
+      let seeded = 0;
+      for (const subject of BRIDGE_BOT_BLOCKS) {
+        if (subject.aliases.some(alias => listed.has(alias))) continue;
+        await ctx.call(
+          'user-settings-api.create',
+          {
+            container: 'blocks',
+            data: { subjectProtocol: subject.subjectProtocol, subjectCanonicalId: subject.subjectCanonicalId }
+          },
+          { meta: { webId } }
+        );
+        seeded += 1;
+      }
+      return { seeded };
     },
 
     async providerDefaultModerationSourceStatus(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {

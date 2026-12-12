@@ -125,6 +125,14 @@ async function provisionSignupIdentity(ctx, {
     timing.lap('token');
     timing.log(this.logger, username, 'ok');
 
+    // Opt the new account out of Bridgy Fed on both networks (it is already on both natively). Off the
+    // signup's path: the blocks are Settings entries, sent after the answer, and a failure is only logged.
+    if (!coordinated) {
+      ctx
+        .call('user-settings-api.seedBridgeBotBlocks', { webId }, { meta: { webId: null, dataset: null } })
+        .catch(e => this.logger.warn(`[Auth] Could not add the default Bridgy Fed blocks for ${webId}: ${e.message}`));
+    }
+
     return {
       ...(token === undefined ? {} : { token }),
       webId,

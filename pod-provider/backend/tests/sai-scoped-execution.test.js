@@ -1,0 +1,62 @@
+const { executeScopedTransaction, readScopedOutcome, prepareScopedTransaction } = require('../services/utils/sai-scoped-execution.mts');
+const plan = { update: 'update', outcomeQuery: 'outcome' };
+const binding = value => ({ type: 'literal', datatype: 'http://www.w3.org/2001/XMLSchema#boolean', value: String(value) });
+const snapshot = (recorded, current, projection) => [{ recorded: binding(recorded), current: binding(current), projection: binding(projection) }];
+test('lost write response is resolved by the persisted receipt and exact projection', async () => {
+  const store = { select: jest.fn().mockResolvedValueOnce(snapshot(false, false, false))
+    .mockResolvedValueOnce(snapshot(true, true, true)), update: jest.fn(async () => { throw Error('timeout'); }) };
+  await expect(executeScopedTransaction(store, plan)).resolves.toBe('committed-current');
+  expect(store.update).toHaveBeenCalledTimes(1);
+});
+test.each([
+  [snapshot(true, true, true), 'committed-current'],
+  [snapshot(true, false, false), 'committed-not-current'],
+  [snapshot(true, true, false), 'reconciliation-required']
+])('known outcome is read-only on retries', async (rows, expected) => {
+  const store = { select: jest.fn(async () => rows), update: jest.fn() };
+  await expect(executeScopedTransaction(store, plan)).resolves.toBe(expected);
+  expect(store.update).not.toHaveBeenCalled();
+});
+test('unconfirmed update is not silently retried or reported successful', async () => {
+  const store = { select: jest.fn(async () => snapshot(false, false, false)), update: jest.fn(async () => {}) };
+  await expect(executeScopedTransaction(store, plan)).resolves.toBe('unconfirmed');
+  expect(store.update).toHaveBeenCalledTimes(1);
+});
+test.each([[], [{ recorded: true }], [...snapshot(true,true,true), ...snapshot(true,true,true)]].map(rows => [rows]))(
+  'ambiguous or malformed readback denies before writing', async rows => {
+    const store = { select: jest.fn(async () => rows), update: jest.fn() };
+    await expect(executeScopedTransaction(store, plan)).resolves.toBe('reconciliation-required');
+    expect(store.update).not.toHaveBeenCalled();
+    await expect(readScopedOutcome(store, plan)).rejects.toThrow();
+  });
+test('failed post-update readback requires reconciliation', async () => {
+  const store = { select: jest.fn().mockResolvedValueOnce(snapshot(false,false,false)).mockRejectedValueOnce(Error('down')),
+    update: jest.fn(async () => {}) };
+  await expect(executeScopedTransaction(store, plan)).resolves.toBe('reconciliation-required');
+});
+
+const owner = 'https://provider.example/alice', root = owner + '/data', app = 'https://app.example/client';
+const evidence = { owner, storageRoot: root, registrySetUri: root + '/set', registryUri: root + '/registry',
+  dataRegistrationUri: root + '/articles', resourceUri: root + '/one', shapeTreeUri: 'https://shapes.example/tree' };
+const input = { expectedRevision: 1, operationId: '00000000-0000-4000-8000-000000000001',
+  desired: [{ grantee: app, accessModes: [] }] };
+const uri = value => ({ type: 'uri', value });
+const revision = value => ({ type: 'literal', datatype: 'http://www.w3.org/2001/XMLSchema#integer', value: String(value) });
+const read = { grantee: uri(app), revision: revision(1), mode: uri('http://www.w3.org/ns/auth/acl#Read') };
+test('authoritative previous modes are derived from one bounded store snapshot', async () => {
+  const store = { select: jest.fn(async () => [read]), update: jest.fn() };
+  const compiled = await prepareScopedTransaction(store, evidence, input);
+  expect(compiled.revocationOnly).toBe(true);
+  expect(compiled.update).toContain('acl#Read');
+  expect(store.select.mock.calls[0][0]).toContain('VALUES');
+  expect(store.update).not.toHaveBeenCalled();
+});
+test.each([
+  [], [{ ...read, revision: revision(2) }], [{ ...read, grantee: uri('https://foreign.example/app') }],
+  [{ ...read, mode: uri('http://www.w3.org/ns/auth/acl#Control') }], [read, read],
+  [read, { grantee: read.grantee, revision: read.revision }]
+].map(rows => [rows]))('invalid managed state refuses before writing', async rows => {
+  const store = { select: jest.fn(async () => rows), update: jest.fn() };
+  await expect(prepareScopedTransaction(store, evidence, input)).rejects.toThrow();
+  expect(store.update).not.toHaveBeenCalled();
+});

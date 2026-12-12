@@ -182,9 +182,14 @@ function createSignupTiming({ enabled = process.env.SIGNUP_TIMING_LOG !== 'false
       steps.push(`${step}=${at - last}ms`);
       last = at;
     },
+    // Logging must never change a signup's outcome, so a missing or throwing logger is ignored.
     log(logger, username, outcome) {
-      if (!enabled) return;
-      logger.info(`[signup] timing user=${username} outcome=${outcome} total=${now() - started}ms ${steps.join(' ')}`);
+      if (!enabled || typeof logger?.info !== 'function') return;
+      try {
+        logger.info(`[signup] timing user=${username} outcome=${outcome} total=${now() - started}ms ${steps.join(' ')}`);
+      } catch (_error) {
+        // ignore
+      }
     },
     steps
   };

@@ -402,7 +402,7 @@ module.exports = {
         const bootstrapStarted = Date.now();
         try {
           await ctx.call('auth.awaitBootstrapComplete', { webId: res.webId });
-          if (process.env.SIGNUP_TIMING_LOG !== 'false')
+          if (process.env.SIGNUP_TIMING_LOG !== 'false' && typeof this.logger?.info === 'function')
             this.logger.info(`[signup] timing podBootstrapBarrier=${Date.now() - bootstrapStarted}ms webId=${res.webId}`);
         } catch (e) {
           if (!allowIncompleteSignupBootstrap) throw e;

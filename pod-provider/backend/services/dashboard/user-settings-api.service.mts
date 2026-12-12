@@ -2076,12 +2076,13 @@ export const UserSettingsApiService = {
       let seeded = 0;
       for (const subject of BRIDGE_BOT_BLOCKS) {
         if (subject.aliases.some(alias => listed.has(alias))) continue;
-        await this.actions.create(
+        await ctx.call(
+          'user-settings-api.create',
           {
             container: 'blocks',
             data: { subjectProtocol: subject.subjectProtocol, subjectCanonicalId: subject.subjectCanonicalId }
           },
-          { parentCtx: ctx, meta: { webId } }
+          { meta: { webId } }
         );
         seeded += 1;
       }

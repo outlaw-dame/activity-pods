@@ -26,15 +26,18 @@ function makeService(entries = []) {
   const service = {
     settings: {},
     logger: { warn: jest.fn(), info: jest.fn(), error: jest.fn() },
-    listByContainer: jest.fn(async (_ctx, _webId, container) => (container === 'blocks' ? entries : [])),
-    actions: {
-      create: jest.fn(async (params, opts) => {
-        created.push({ ...params, webId: opts.meta.webId });
-        return { data: params.data };
-      })
-    }
+    listByContainer: jest.fn(async (_ctx, _webId, container) => (container === 'blocks' ? entries : []))
   };
-  const seed = webId => userSettings.actions.seedBridgeBotBlocks.call(service, { params: { webId }, meta: {} });
+  const ctx = webId => ({
+    params: { webId },
+    meta: {},
+    call: jest.fn(async (action, params, opts) => {
+      if (action !== 'user-settings-api.create') throw new Error(`unexpected ${action}`);
+      created.push({ ...params, webId: opts.meta.webId });
+      return { data: params.data };
+    })
+  });
+  const seed = webId => userSettings.actions.seedBridgeBotBlocks.call(service, ctx(webId));
   return { service, created, seed };
 }
 

@@ -1,6 +1,7 @@
 const { WebAclMiddleware, CacherMiddleware } = require('@semapps/webacl');
 const { ObjectsWatcherMiddleware } = require('@semapps/sync');
 const { AccountEnrollmentMiddleware } = require('./middlewares/account-enrollment.mts');
+const { UsernameCaseMiddleware } = require('./middlewares/username-case.mts');
 const { AppControlMiddleware } = require('./middlewares/app-control.mts');
 const { LdpWritePermissionsMiddleware } = require('./middlewares/ldp-write-permissions.mts');
 const RemoteFetchRouterMiddleware = require('./middlewares/remote-fetch-router');
@@ -195,6 +196,8 @@ const actionCacheKind =
       : 'scan'
     : 'none';
 // Apply on every broker that may host auth actions, including distributed cells.
+// Usernames are case-insensitive: lowercase them before signup, login and account lookups.
+middlewares.push(UsernameCaseMiddleware());
 middlewares.push(AccountEnrollmentMiddleware());
 // Apply on every broker that may host ldp.registry: a new Pod's containers are created level by level in parallel
 // instead of one at a time, which was most of the signup wait. Off switch: POD_PARALLEL_CONTAINER_BOOTSTRAP=false.

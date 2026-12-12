@@ -2,7 +2,15 @@ import { presentActivityStreamsActor, presentMainKey } from '../utils/activitypu
 
 type ActionHandler = (ctx: unknown) => unknown;
 
-const presentResult = (result: unknown): unknown => {
+// An ActivityPub server asks for application/activity+json, or for JSON-LD with the ActivityStreams profile.
+const ACTIVITY_STREAMS_ACCEPT = /application\/activity\+json|profile\s*=\s*"?https:\/\/www\.w3\.org\/ns\/activitystreams/iu;
+
+const wantsActivityStreams = (ctx: unknown): boolean => {
+  const accept = (ctx as { meta?: { headers?: { accept?: unknown } } } | null)?.meta?.headers?.accept;
+  return typeof accept === 'string' && ACTIVITY_STREAMS_ACCEPT.test(accept);
+};
+
+const presentResult = (result: unknown, activityStreams: boolean): unknown => {
   if (typeof result === 'string') {
     const trimmed = result.trimStart();
     if (!trimmed.startsWith('{')) return result;
@@ -12,12 +20,13 @@ const presentResult = (result: unknown): unknown => {
     } catch {
       return result;
     }
-    // A JSON string is an application/activity+json read: present plain ActivityStreams too.
+    // A JSON string is itself an application/activity+json read.
     const presented = presentActivityStreamsActor(presentMainKey(parsed));
     return presented === parsed ? result : JSON.stringify(presented);
   }
   if (!result || typeof result !== 'object' || Buffer.isBuffer(result)) return result;
-  return presentMainKey(result);
+  const presented = presentMainKey(result);
+  return activityStreams ? presentActivityStreamsActor(presented) : presented;
 };
 
 /**
@@ -29,16 +38,17 @@ const presentResult = (result: unknown): unknown => {
  * resource, which they match against `rdfs:seeAlso`. For an
  * `application/activity+json` request, ldp.api.get returns the document as a
  * JSON string (SemApps frames only `application/ld+json` into an object), so
- * both forms are handled. The JSON string form, read by other ActivityPub
- * servers, is also given a single ActivityStreams actor type and the security
- * context (presentActivityStreamsActor); the JSON-LD object, read by Solid
- * clients, keeps its full typing.
+ * both forms are handled. A read that asks for ActivityStreams (activity+json,
+ * or JSON-LD with the ActivityStreams profile), as other ActivityPub servers
+ * do, also gets a single ActivityStreams actor type and the security context
+ * (presentActivityStreamsActor); a plain JSON-LD or Turtle read, as Solid
+ * clients make, keeps its full typing.
  */
 export const ActorMainKeyMiddleware = () => ({
   name: 'ActorMainKeyMiddleware',
   localAction(next: ActionHandler, action: { name: string }) {
     if (action.name !== 'ldp.api.get') return next;
-    return async (ctx: unknown) => presentResult(await next(ctx));
+    return async (ctx: unknown) => presentResult(await next(ctx), wantsActivityStreams(ctx));
   }
 });
 

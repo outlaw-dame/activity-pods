@@ -79,7 +79,7 @@ describe('Mastodon-style actor key presentation', () => {
     expect(await middleware.localAction(async () => file, { name: 'ldp.api.get' })({})).toBe(file);
   });
 
-  test('an activity+json read gives the actor one ActivityStreams type and the security context; a JSON-LD read keeps its typing', async () => {
+  test('an ActivityStreams read gives the actor one ActivityStreams type and the security context; a plain JSON-LD read keeps its typing', async () => {
     const middleware = ActorMainKeyMiddleware();
     const semappsActor = () =>
       actor({ '@context': ['https://www.w3.org/ns/activitystreams'], type: ['Person', 'foaf:Person'] });
@@ -91,7 +91,18 @@ describe('Mastodon-style actor key presentation', () => {
     expect(presented.publicKey.id).toBe(`${ACTOR}#main-key`);
 
     const asObject = middleware.localAction(async () => semappsActor(), { name: 'ldp.api.get' });
+    expect((await asObject({ meta: { headers: { accept: 'application/ld+json' } } })).type).toEqual(['Person', 'foaf:Person']);
     expect((await asObject({})).type).toEqual(['Person', 'foaf:Person']);
+    for (const accept of [
+      'application/activity+json',
+      'application/ld+json; profile="https://www.w3.org/ns/activitystreams"',
+      'application/activity+json, application/ld+json'
+    ]) {
+      const presentedObject = await asObject({ meta: { headers: { accept } } });
+      expect(presentedObject.type).toBe('Person');
+      expect(presentedObject['@context']).toContain('https://w3id.org/security/v1');
+      expect(presentedObject.publicKey.id).toBe(`${ACTOR}#main-key`);
+    }
   });
 
   test('ActivityStreams presentation needs exactly one actor type', () => {

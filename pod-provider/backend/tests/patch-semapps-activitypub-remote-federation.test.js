@@ -57,6 +57,8 @@ describe('SemApps remote federation patch', () => {
     expect(handler.split(JSON.stringify(patch.ACCEPT)).length - 1).toBe(2);
     expect(handler).toMatch(/try \{\s+actor = await response\.json\(\);\s+\}\s+catch \{\s+return false;/u);
     expect(handler).toMatch(/try \{\s+dereferencedKey = await response\.json\(\);\s+\}\s+catch \{\s+return false;/u);
+    // Misskey types its key "Key": a PEM key is kept for the verifier, which checks it is RSA.
+    expect(handler).toContain("types.includes(KEY_TYPES.RSA) || typeof key.publicKeyPem === 'string'");
   });
 
   test('signs with <actor>#main-key, the key id Pods present', async () => {

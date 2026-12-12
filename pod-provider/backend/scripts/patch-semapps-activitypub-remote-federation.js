@@ -16,6 +16,8 @@
 //    GoToSocial keyId (<actor>/main-key) names a "signer" that is not an actor. hs2019 with an RSA key is
 //    verified as rsa-sha256, and the signer is the controller of the exact key the keyId names (or the
 //    keyId itself, when it names the actor, as SemApps peers sign), on the keyId's origin.
+//    keys.getRemotePublicKeys also drops a key typed anything but rsa#RSAKey, and Misskey types its key
+//    "Key", so no Misskey signature verified; a key with a PEM is kept (the verifier checks it is RSA).
 //  - signature.generateSignatureHeaders signs with keyId = <actor>. Pods present their key at
 //    <actor>#main-key (middlewares/actor-main-key.mts), as Mastodon does; Akkoma requires the keyId to
 //    equal publicKey.id and Bonfire only resolves the fragment form.
@@ -228,6 +230,16 @@ const KEYS_DIRECT_DOCUMENT_AFTER = `                let keyObjects = arrayOf(act
                     keyObjects = [actor];
                 }`;
 
+const KEYS_RSA_FILTER_BEFORE = `                        return keyObjects.filter(key => {
+                            const types = arrayOf(key.type || key['@type']);
+                            return types.length === 0 || types.includes(KEY_TYPES.RSA);
+                        });`;
+const KEYS_RSA_FILTER_AFTER = `                        return keyObjects.filter(key => {
+                            const types = arrayOf(key.type || key['@type']);
+                            // ${MARKER}: Misskey types its key "Key"; a PEM key is checked as RSA where it is used.
+                            return types.length === 0 || types.includes(KEY_TYPES.RSA) || typeof key.publicKeyPem === 'string';
+                        });`;
+
 const KEYS_KEY_FETCH_BEFORE = `                        response = await fetch(k, { headers: { Accept: 'application/json' } });
                         if (!response.ok)
                             return false;
@@ -286,7 +298,8 @@ const patchKeys = source =>
     [
       [KEYS_ACTOR_FETCH_BEFORE, KEYS_ACTOR_FETCH_AFTER],
       [KEYS_DIRECT_DOCUMENT_BEFORE, KEYS_DIRECT_DOCUMENT_AFTER],
-      [KEYS_KEY_FETCH_BEFORE, KEYS_KEY_FETCH_AFTER]
+      [KEYS_KEY_FETCH_BEFORE, KEYS_KEY_FETCH_AFTER],
+      [KEYS_RSA_FILTER_BEFORE, KEYS_RSA_FILTER_AFTER]
     ],
     `${LABEL} keys.js`
   );

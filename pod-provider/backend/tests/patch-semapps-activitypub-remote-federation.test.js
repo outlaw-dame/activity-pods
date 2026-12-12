@@ -116,13 +116,15 @@ describe('patched SemApps HTTP signature verification', () => {
     };
   }
 
-  function verify(headers, keys) {
+  // keys: what the keyId's document lists; documents: what other URIs (a claimed controller) list.
+  function verify(headers, keys, documents = {}) {
+    fetched = [];
     return service.actions.verifyHttpSignature.handler.call(service, {
       params: { url: 'https://pods.example/alice', path: '/alice', method: 'GET', headers },
       call: async (action, params) => {
         expect(action).toBe('keys.getRemotePublicKeys');
-        fetched = params.webId;
-        return keys;
+        fetched.push(params.webId);
+        return fetched.length === 1 ? keys : documents[params.webId] ?? false;
       }
     });
   }
@@ -132,11 +134,22 @@ describe('patched SemApps HTTP signature verification', () => {
   const SEMAPPS = 'https://semapps.example/dave';
 
   test('accepts hs2019 from an RSA key and names the key controller as the signer (GoToSocial)', async () => {
-    const result = await verify(signedHeaders({ keyId: `${GTS}/main-key`, algorithm: 'hs2019' }), [
-      { id: `${GTS}/main-key`, owner: GTS, publicKeyPem: signer.publicKey }
-    ]);
+    const key = { id: `${GTS}/main-key`, owner: GTS, publicKeyPem: signer.publicKey };
+    const result = await verify(signedHeaders({ keyId: `${GTS}/main-key`, algorithm: 'hs2019' }), [key], { [GTS]: [key] });
     expect(result).toMatchObject({ isValid: true, actorUri: GTS });
-    expect(fetched).toBe(`${GTS}/main-key`);
+    expect(fetched).toEqual([`${GTS}/main-key`, GTS]);
+  });
+
+  test('refuses a key document that names a same-origin controller whose own document does not list it', async () => {
+    const VICTIM = 'https://gts.example/users/victim';
+    const ATTACKER_KEY = 'https://gts.example/users/attacker';
+    const forged = { id: ATTACKER_KEY, owner: VICTIM, publicKeyPem: signer.publicKey };
+    const headers = signedHeaders({ keyId: ATTACKER_KEY, algorithm: 'rsa-sha256' });
+    expect((await verify(headers, [forged], { [VICTIM]: [{ id: `${VICTIM}/main-key`, owner: VICTIM, publicKeyPem: stranger.publicKey }] })).isValid).toBe(false);
+    expect((await verify(headers, [forged], { [VICTIM]: false })).isValid).toBe(false);
+    // Listing the same id with another PEM is not enough either.
+    expect((await verify(headers, [forged], { [VICTIM]: [{ ...forged, publicKeyPem: stranger.publicKey }] })).isValid).toBe(false);
+    expect(fetched).toEqual([ATTACKER_KEY, VICTIM]);
   });
 
   test('accepts a fragment keyId only for that exact key, controlled by the document it is in (Mastodon, Pods)', async () => {
@@ -145,7 +158,7 @@ describe('patched SemApps HTTP signature verification', () => {
       isValid: true,
       actorUri: MASTODON
     });
-    expect(fetched).toBe(MASTODON);
+    expect(fetched).toEqual([MASTODON]);
     expect((await verify(headers, [{ id: `${MASTODON}#other`, owner: MASTODON, publicKeyPem: signer.publicKey }])).isValid).toBe(false);
     expect(
       (await verify(headers, [{ id: `${MASTODON}#main-key`, owner: 'https://elsewhere.example/x', publicKeyPem: signer.publicKey }])).isValid
@@ -157,6 +170,7 @@ describe('patched SemApps HTTP signature verification', () => {
       { id: `${SEMAPPS}/key/1`, owner: SEMAPPS, publicKeyPem: signer.publicKey }
     ]);
     expect(result).toMatchObject({ isValid: true, actorUri: SEMAPPS });
+    expect(fetched).toEqual([SEMAPPS]);
   });
 
   test('refuses a signature from another key', async () => {

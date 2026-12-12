@@ -15,7 +15,8 @@
 //    Pod's actor fails with a 500. It also takes the signer to be the keyId minus its fragment, so a
 //    GoToSocial keyId (<actor>/main-key) names a "signer" that is not an actor. hs2019 with an RSA key is
 //    verified as rsa-sha256, and the signer is the controller of the exact key the keyId names (or the
-//    keyId itself, when it names the actor, as SemApps peers sign), on the keyId's origin.
+//    keyId itself, when it names the actor, as SemApps peers sign), on the keyId's origin; when the key
+//    document is not the controller's own, the controller's document must list that exact key.
 //    keys.getRemotePublicKeys also drops a key typed anything but rsa#RSAKey, and Misskey types its key
 //    "Key", so no Misskey signature verified; a key with a PEM is kept (the verifier checks it is RSA).
 //  - signature.generateSignatureHeaders signs with keyId = <actor>. Pods present their key at
@@ -157,37 +158,50 @@ const SIGNATURE_VERIFY_BEFORE = `                const [actorUri] = keyId.split(
                 })
                     .find(({ isValid }) => isValid) || { isValid: false, publicKey: null };
                 return { isValid: keyValid, actorUri, publicKeyPem };`;
-const SIGNATURE_VERIFY_AFTER = `                // ${MARKER}: verify with the exact key the keyId names; its controller is the signer.
+const SIGNATURE_VERIFY_AFTER = `                // ${MARKER}: verify with the exact key the keyId names; its controller is the signer, and only
+                // once the controller's own document lists that key.
                 const keyDocumentUri = keyId.split('#')[0];
                 // TODO: Check if keys are outdated
                 const publicKeys = await ctx.call('keys.getRemotePublicKeys', { webId: keyDocumentUri, keyType: KEY_TYPES.RSA });
                 if (!publicKeys)
                     return { isValid: false };
-                const verifiedKey = publicKeys
-                    .filter((key) => typeof key.publicKeyPem === 'string')
-                    .map((key) => {
+                for (const key of publicKeys) {
+                    if (typeof key.publicKeyPem !== 'string')
+                        continue;
                     const id = key.id || key['@id'];
                     const actorUri = key.controller || key.owner;
                     if (typeof actorUri !== 'string')
-                        return { isValid: false };
+                        continue;
                     // The keyId names this key (Mastodon, GoToSocial), or names its controller (SemApps peers).
                     if (id !== keyId && actorUri !== keyId)
-                        return { isValid: false };
+                        continue;
                     try {
                         if (new URL(actorUri).origin !== new URL(keyId).origin)
-                            return { isValid: false };
+                            continue;
                         if (keyId.includes('#') && actorUri !== keyDocumentUri)
-                            return { isValid: false };
+                            continue;
                         if (createPublicKey(key.publicKeyPem).asymmetricKeyType !== 'rsa')
-                            return { isValid: false };
-                        return { isValid: verifySignature(parsedSignature, key.publicKeyPem), actorUri, publicKeyPem: key.publicKeyPem };
+                            continue;
+                        if (!verifySignature(parsedSignature, key.publicKeyPem))
+                            continue;
+                        // A key document that is not the controller's own (GoToSocial's <actor>/main-key) only claims
+                        // its controller: the controller's document has to list this exact key.
+                        if (actorUri !== keyDocumentUri) {
+                            const controllerKeys = await ctx.call('keys.getRemotePublicKeys', { webId: actorUri, keyType: KEY_TYPES.RSA });
+                            const listed = Array.isArray(controllerKeys) &&
+                                controllerKeys.some((listedKey) => (listedKey.id || listedKey['@id']) === keyId &&
+                                    (listedKey.controller || listedKey.owner) === actorUri &&
+                                    listedKey.publicKeyPem === key.publicKeyPem);
+                            if (!listed)
+                                continue;
+                        }
+                        return { isValid: true, actorUri, publicKeyPem: key.publicKeyPem };
                     }
                     catch (e) {
-                        return { isValid: false };
+                        continue;
                     }
-                })
-                    .find(({ isValid }) => isValid);
-                return verifiedKey || { isValid: false };`;
+                }
+                return { isValid: false };`;
 
 const SIGNATURE_KEY_ID_BEFORE = `                    keyId: actorUri,`;
 const SIGNATURE_KEY_ID_AFTER = `                    keyId: (() => {

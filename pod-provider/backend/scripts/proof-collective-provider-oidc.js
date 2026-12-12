@@ -13,7 +13,7 @@
  */
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
-const { proveNativeMembershipHttp, proveNativeScopedEndpoint } = require('./proof-native-membership-http.cjs');
+const { proveNativeMembershipHttp, proveNativeScopedEndpoint, proveNativeScopedUnregister } = require('./proof-native-membership-http.cjs');
 const { SignJWT, generateKeyPair, exportJWK, createRemoteJWKSet, jwtVerify } = require('jose');
 
 const base = 'https://paper-e2e.test:3443';
@@ -362,7 +362,7 @@ async function main() {
   await proveNativeApplicationAcl({ person, token: tokens.id_token, evidence: nativeEvidence, dataset });
   await proveNativeMembershipHttp({ owner: person.webId, token: person.token,
     appToken: tokens.id_token, query: providerDatasetQuery });
-  await proveNativeScopedEndpoint({ owner: person.webId, token: person.token,
+  const scoped = await proveNativeScopedEndpoint({ owner: person.webId, token: person.token,
     appToken: tokens.id_token, app: canonicalClientId, query: providerDatasetQuery, update: providerDatasetUpdate });
   // A valid registered application credential may read public registration
   // metadata but can never create, upgrade, or revoke an owner's consent.
@@ -444,6 +444,7 @@ async function main() {
     'apods:collectiveConsentRevision ?revision ; apods:collectiveConsentStatus ?status . ' +
     'OPTIONAL { <urn:apods:collective-consent:' + subjectHash + '> apods:collectivePendingMutation ?pending . } } LIMIT 2');
   assert.deepEqual(afterLedger, ledgerRows, 'Denied lifecycle must leave authorization ledger unchanged');
+  await proveNativeScopedUnregister({scoped,ownerToken:person.token,appToken:tokens.id_token,app:canonicalClientId});
   console.log(JSON.stringify({
     ok: true, proof: 'real-provider-solid-oidc-authorization-code',
     ownerOnlyNativeLifecycle: true, deniedAppMutationPreservedRightsAndLedger: true,

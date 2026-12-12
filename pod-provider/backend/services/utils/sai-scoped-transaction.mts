@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto';
 import { nativeMembershipWhere, checkedIri, within } from './sai-native-membership.mts';
 import { normalizeResourceAuthorizationBatch, authorizeDelegatedGrant } from './sai-v23-policy.mts';
+import { scopedEpochWhere } from './sai-scoped-epoch.mts';
+import type { ScopedAdmissionEpoch } from './sai-scoped-epoch.mts';
 
 type Evidence = Parameters<typeof nativeMembershipWhere>[0];
 type Batch = ReturnType<typeof normalizeResourceAuthorizationBatch>['authorizations'];
@@ -103,7 +105,7 @@ function projections(evidence: Evidence, granteeUri: string, modes: string[]) {
 }
 
 
-interface ScopedRequest { expectedRevision: number; operationId: string; desired: unknown }
+interface ScopedRequest { expectedRevision: number; operationId: string; desired: unknown; admissionEpochs?: readonly ScopedAdmissionEpoch[] }
 function requestIdentity(evidence: Evidence, input: ScopedRequest) {
   nativeMembershipWhere(evidence);
   if (!input || !Number.isSafeInteger(input.expectedRevision) || input.expectedRevision < 0 ||
@@ -244,7 +246,10 @@ function compileDelegationMutation(evidence: Evidence, input: DelegationMutation
   const receiptTriples: Triple[] = [[receipt, pred('resource'), ids.state],
     [receipt, pred('digest'), '"' + digest + '"'], [receipt, pred('requestDigest'), '"' + requestDigest + '"'],
     [receipt, pred('revision'), String(next)]];
-  const where = [requiresMembership ? membership : '', exactSubject(ids.state, oldState, ledger),
+  const where = [requiresMembership ? membership : '',
+    ...(requiresMembership ? [scopedEpochWhere(evidence.owner,parent.grantee),
+      ...(newSlot?.child ? [scopedEpochWhere(evidence.owner,newSlot.child.grantee)] : [])] : []),
+    exactSubject(ids.state, oldState, ledger),
     exactSubject(receipt, [], ledger), exactSubject(parentProjection.authorization, parentProjection.a),
     exactSubject(parentProjection.grant, parentProjection.b), exactSubject(parentProjection.permission, parentProjection.c, aclGraph),
     before.pattern].join('\n');
@@ -333,6 +338,7 @@ export function compileScopedTransaction(evidence: Evidence, input: {
   previous: unknown;
   desired: unknown;
   previousDelegations?: readonly ScopedDelegationSlot[];
+  admissionEpochs?: readonly ScopedAdmissionEpoch[];
 }) {
   const membership = nativeMembershipWhere(evidence);
   const { ids, desired, canonical, requestDigest, receipt, revision: next } = requestIdentity(evidence, input);
@@ -367,7 +373,11 @@ export function compileScopedTransaction(evidence: Evidence, input: {
   // Any nonempty desired permission requires current membership.
   const revocationOnly = desired.every(r => r.accessModes.length === 0);
   if (revocationOnly && !previous.some(r => r.accessModes.length)) deny();
-  const where: string[] = revocationOnly ? [] : [membership];
+  const epochs = input.admissionEpochs ?? [];
+  if (new Set(epochs.map(e=>e.grantee)).size !== epochs.length || epochs.some(e=>
+    typeof e.token !== 'string' || !desired.some(row=>row.grantee===e.grantee && row.accessModes.length))) deny();
+  const where: string[] = revocationOnly ? [] : [membership, ...desired.filter(row=>row.accessModes.length)
+    .map(row=>scopedEpochWhere(evidence.owner,row.grantee,epochs.find(e=>e.grantee===row.grantee)?.token))];
   const readback: string[] = [];
   // No unknown triples are deleted: verify the complete expected subject
   // shape, including absence, under the same store transaction.

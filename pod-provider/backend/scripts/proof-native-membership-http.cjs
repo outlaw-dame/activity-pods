@@ -165,5 +165,25 @@ async function proveNativeScopedEndpoint({ owner, token, appToken, app, query, u
     realOwner: true, registeredAppDeniedMutation: true, exactResourceAcl: true,
     httpGrantRevoke: true, cachedReadRevocation: true, replay: true, historicalReceipt: true, membershipLossRevocation: true,
     productionReleaseClosed: true }));
+  return {grant,submit,get,managed,e};
 }
-module.exports = { proveNativeMembershipHttp, proveNativeScopedEndpoint };
+async function proveNativeScopedUnregister({ scoped, ownerToken, appToken, app }) {
+  const { randomUUID }=require('node:crypto');
+  const {grant,submit,get,managed,e}=scoped;
+  const request={...grant,expectedRevision:2,operationId:randomUUID()};
+  const accepted=await submit(ownerToken,request);
+  assert.equal(accepted.status,200,'Lifecycle grant failed: '+JSON.stringify(accepted.data).slice(0,300));
+  assert.equal(await get(e.resourceUri,appToken),200);
+  const remove=await fetch(base+'/.auth-agent/remove-app',{method:'POST',redirect:'manual',
+    headers:{authorization:'Bearer '+ownerToken,'content-type':'application/json'},
+    body:JSON.stringify({appUri:app}),signal:AbortSignal.timeout(30000)});
+  const text=await remove.text();
+  assert([200,201,204].includes(remove.status),'Owner unregister failed: '+remove.status+' '+text.slice(0,300));
+  assert.equal((await managed()).length,0,'Unregistration left managed ACL');
+  assert([401,403,404].includes(await get(e.resourceUri,appToken)),'Unregistered app retained private read');
+  const stale=await submit(ownerToken,request);
+  assert([403,409,503].includes(stale.status),'Old grant restored after unregister');
+  assert.equal((await managed()).length,0);
+  console.log(JSON.stringify({ok:true,proof:'native-scoped-app-unregister',owner:true,cleanup:true,staleReplayDenied:true}));
+}
+module.exports = { proveNativeMembershipHttp, proveNativeScopedEndpoint, proveNativeScopedUnregister };

@@ -3,6 +3,8 @@ import { MIME_TYPES } from '@semapps/mime-types';
 import { exactNativeAppRegistration, normalizeResourceAuthorizationBatch, resolveNativeRegistrationOwner } from './sai-v23-policy.mts';
 import { runScopedRequest, readScopedRevocationEvidence } from './sai-scoped-execution.mts';
 import { nativeMembershipWhere } from './sai-native-membership.mts';
+import { readScopedEpoch } from './sai-scoped-epoch.mts';
+import type { ScopedAdmissionEpoch } from './sai-scoped-epoch.mts';
 
 import { nativeScopedEndpointEnabled, disposableOrigin as origin, disposableApp } from './sai-scoped-release.mts';
 export { nativeScopedEndpointEnabled } from './sai-scoped-release.mts';
@@ -26,6 +28,7 @@ export async function mutateNativeScopedResource(ctx: EndpointContext, hasCache:
   if (!nativeScopedEndpointEnabled()) refused();
   let owner: string, batch: ReturnType<typeof normalizeResourceAuthorizationBatch>;
   let evidence: Evidence;
+  let admissionEpochs: readonly ScopedAdmissionEpoch[] | undefined;
   try {
     owner = await resolveNativeRegistrationOwner(ctx);
     const dataset = ctx.meta.dataset;
@@ -42,6 +45,10 @@ export async function mutateNativeScopedResource(ctx: EndpointContext, hasCache:
         select: query => ctx.call('triplestore.query', { query, dataset, webId: 'system', accept: MIME_TYPES.JSON }, opts)
       }, owner, storageRoot, batch.resourceUri, ctx.params.shapeTreeUri ?? '', batch.authorizations);
     } else {
+      const epoch = await readScopedEpoch({ select: query => ctx.call('triplestore.query',
+        { query, dataset, webId: 'system', accept: MIME_TYPES.JSON }, opts) }, owner, disposableApp);
+      if (epoch?.status !== 'open') refused();
+      admissionEpochs = [{grantee:disposableApp,token:epoch.token}];
       if (!exactNativeAppRegistration(await ctx.call('app-registrations.getForAgent',
         { agentUri: disposableApp, podOwner: owner }, opts), owner, disposableApp)) refused();
       evidence = await ctx.call<Evidence>('data-registrations.prepareResourceMutationEvidence', {
@@ -66,7 +73,7 @@ export async function mutateNativeScopedResource(ctx: EndpointContext, hasCache:
       return ctx.call('triplestore.update', { query, dataset, webId: 'system', accept: MIME_TYPES.JSON }, opts);
     }
   };
-  const outcome = await runScopedRequest(store, evidence, { expectedRevision, operationId, desired: batch.authorizations });
+  const outcome = await runScopedRequest(store, evidence, { expectedRevision, operationId, desired: batch.authorizations, admissionEpochs });
   // Evict on uncertain outcomes as well: the database may have committed
   // despite a lost response. This is a disposable sequential cache proof,
   // not a distributed invalidation fence or protection from in-flight fills.

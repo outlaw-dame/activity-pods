@@ -34,6 +34,7 @@ const { AdspLocalOntologyRegistrationMiddleware } = require('./middlewares/adsp-
 const { ActorBindingMiddleware } = require('./middlewares/actor-binding.mts');
 const { InboundEmbedCheckMiddleware } = require('./middlewares/inbound-embed-check.mts');
 const { BlockEnforcementMiddleware } = require('./middlewares/block-enforcement.mts');
+const { PodContainerBootstrapMiddleware } = require('./middlewares/pod-container-bootstrap.mts');
 const { createPhase8Tier1Instrumentation } = require('./lib/apdm-phase8-tier1-instrumentation');
 const { createPhase11QueryAttribution } = require('./lib/apdm-phase11-query-attribution');
 const { createFanoutCallPathProfile } = require('./lib/apdm-fanout-call-path-profile.mts');
@@ -198,6 +199,9 @@ const actionCacheKind =
 // Usernames are case-insensitive: lowercase them before signup, login and account lookups.
 middlewares.push(UsernameCaseMiddleware());
 middlewares.push(AccountEnrollmentMiddleware());
+// Apply on every broker that may host ldp.registry: a new Pod's containers are created level by level in parallel
+// instead of one at a time, which was most of the signup wait. Off switch: POD_PARALLEL_CONTAINER_BOOTSTRAP=false.
+middlewares.push(PodContainerBootstrapMiddleware());
 // Apply on every broker: any action may set ctx.meta.$statusMessage, and a
 // refused character there crashes the process that writes the HTTP response.
 middlewares.push(SanitizeStatusMessageMiddleware());

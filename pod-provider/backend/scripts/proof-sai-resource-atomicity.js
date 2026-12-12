@@ -10,7 +10,7 @@ const assert = require('node:assert/strict');
 const { createStoreClient } = require('../utils/triplestore-mirror.mts');
 const { nativeMembershipWhere } = require('../services/utils/sai-native-membership.mts');
 const { beginScopedEpoch, finishScopedEpoch, readScopedEpoch } = require('../services/utils/sai-scoped-epoch.mts');
-const { compileScopedTransaction, compileScopedDelegationPolicy, compileScopedDelegatedGrant } = require('../services/utils/sai-scoped-transaction.mts');
+const { compileScopedTransaction, compileScopedDelegationPolicy, compileScopedDelegatedGrant, compileImmutableScopedGrantCandidate } = require('../services/utils/sai-scoped-transaction.mts');
 const { executeScopedTransaction, readScopedOutcome, prepareScopedTransaction, runScopedRequest, readScopedRevocationEvidence, readScopedGrantEvidence } = require('../services/utils/sai-scoped-execution.mts');
 
 const store = createStoreClient({
@@ -318,6 +318,21 @@ async function delegationVerify() {
   assert.equal(snapshot.child.grantUri,delegatedPlan.childGrant.slice(1,-1));
   assert.equal(snapshot.child.parentGrantUri,snapshot.grantUri);
   assert.deepEqual(snapshot.child.accessModes,['acl:Read']);
+  const versionInput={revision:3,grantee:grantor,accessModes:parentModes,
+    delegation:{grantor,child:{grantee:child,accessModes:['acl:Read']}}};
+  const version=compileImmutableScopedGrantCandidate(delegatedEvidence,versionInput);
+  const versionGraph='<urn:apods:sai:immutable-grant-candidates:v1>';
+  assert.notEqual(version.grantUri,snapshot.grantUri);
+  assert.notEqual(version.childGrantUri,snapshot.child.grantUri);
+  const stale=compileImmutableScopedGrantCandidate(delegatedEvidence,{...versionInput,revision:2});
+  await update(stale.update);
+  assert.equal((await query(stale.recordedQuery)).boolean,false);
+  await Promise.all([update(version.update),update(version.update)]);
+  assert.equal((await query(version.recordedQuery)).boolean,true);
+  assert.equal((await query(version.currentQuery)).boolean,true);
+  assert.equal(await ask('GRAPH '+versionGraph+' { '+iri(version.childGrantUri)+' interop:delegationOfGrant '+iri(version.grantUri)+' }'),true);
+  assert.equal(await ask(iri(version.grantUri)+' ?p ?o'),false);
+  assert.equal(await ask('GRAPH '+graph+' { '+iri(version.grantUri)+' ?p ?o }'),false);
   // Contradictory child RDF must not be published as current grant evidence.
   const contradictory=delegatedPlan.childGrant+' proof:foreign "preserve" .';
   await update('INSERT DATA { '+contradictory+' }');
@@ -338,6 +353,10 @@ async function delegationVerify() {
   assert(plan.update.includes(delegatedPlan.childPermission));
   assert.equal(await runScopedRequest(executionStore,delegatedEvidence,revoke),'committed-current');
   await assert.rejects(readScopedGrantEvidence(executionStore,delegatedEvidence,{grantee:grantor,revision:4}));
+  assert.equal((await query(version.recordedQuery)).boolean,true);
+  assert.equal((await query(version.currentQuery)).boolean,false);
+  await update(version.update);
+  assert.equal((await query(version.currentQuery)).boolean,false);
   assert.equal(await ask(delegatedPlan.childGrant+' ?p ?o'),false);
   assert.equal(await ask('GRAPH '+graph+' { '+delegatedPlan.childPermission+' ?p ?o }'),false);
   await update('INSERT DATA { '+membershipLink+' }');

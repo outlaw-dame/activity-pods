@@ -2,7 +2,7 @@
  * Deploys moved traffic to a new backend before its services had started, and those requests failed. The readiness
  * route answers 200 only once every service on the node has started, so a health check can wait for it.
  */
-const { ReadinessService, isReady, READY_PATH } = require('../services/readiness.service.mts');
+const { ReadinessService, isReady, READY_PATH, HEALTHCHECK_PATH } = require('../services/readiness.service.mts');
 
 function call(broker) {
   const ctx = { meta: {} };
@@ -29,15 +29,18 @@ test('503 again while the node stops', () => {
   expect(call({ started: true, stopping: true }).status).toBe(503);
 });
 
-test('the route sits under /.well-known, open to the health check, before the catch-all routes', async () => {
+test('the routes sit under /.well-known and /api/ready, open to the health check, before the catch-all routes', async () => {
   const calls = [];
   const broker = { started: false, stopping: false, call: async (action, params) => calls.push({ action, params }) };
   await ReadinessService.started.call({ broker });
   expect(READY_PATH).toBe('/.well-known/ready');
-  expect(calls).toHaveLength(1);
-  const { action, params } = calls[0];
-  expect(action).toBe('api.addRoute');
-  expect(params.toBottom).toBe(false);
-  expect(params.route).toMatchObject({ path: READY_PATH, authentication: false, authorization: false });
-  expect(params.route.aliases).toEqual({ 'GET /': 'readiness.get', 'HEAD /': 'readiness.get' });
+  // Railway's health check path takes only letters, digits, '/' and '_'.
+  expect(HEALTHCHECK_PATH).toMatch(/^[A-Za-z0-9/_]+$/);
+  expect(calls.map(c => c.params.route.path)).toEqual([READY_PATH, HEALTHCHECK_PATH]);
+  for (const { action, params } of calls) {
+    expect(action).toBe('api.addRoute');
+    expect(params.toBottom).toBe(false);
+    expect(params.route).toMatchObject({ authentication: false, authorization: false });
+    expect(params.route.aliases).toEqual({ 'GET /': 'readiness.get', 'HEAD /': 'readiness.get' });
+  }
 });

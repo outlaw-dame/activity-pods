@@ -90,7 +90,33 @@ jobs:
           VAR_POD_BASE_URL: ${{ vars.POD_BASE_URL }}
           VAR_FRONTEND_URL: ${{ vars.FRONTEND_URL }}
 
+      - id: superseded
+        name: Skip when a newer master commit will deploy
+        # Runs for different merges reach this job in the order their builds finish, not the order of the merges, so
+        # an older merge could deploy last and put older images back (staging, Dec 12). For a merge to master, skip
+        # when master already has a later commit that changes the pod provider: that commit's own run deploys.
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+        run: |
+          set -euo pipefail
+          compare="$(gh api "repos/${REPO}/compare/${REF}...master")"
+          ahead="$(jq -r '.ahead_by' <<<"${compare}")"
+          newer="$(jq -r '[.files[]?.filename
+                           | select(test("^(pod-provider/(backend|frontend|docker)/|scripts/deploy/|\\.github/workflows/pod-provider-(delivery|deploy)\\.yml$)"))]
+                          | length' <<<"${compare}")"
+          files="$(jq -r '.files | length' <<<"${compare}")"
+          if [ "${ahead}" -gt 0 ] && { [ "${newer}" -gt 0 ] || [ "${files}" -ge 300 ]; }; then
+            echo "::notice::master is ${ahead} commit(s) ahead of ${REF} with pod provider changes; that run deploys instead."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          REF: ${{ inputs.ref }}
+
       - id: cfg
+        if: steps.superseded.outputs.skip != 'true'
         name: Check the environment is configured
         run: |
           set -euo pipefail

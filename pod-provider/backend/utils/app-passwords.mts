@@ -84,7 +84,7 @@ export function matchAppPassword(records: AppPasswordRecord[], password: string)
 
 export function normalizeAppPasswordName(value: unknown): string {
   const name = typeof value === 'string' ? value.normalize('NFC').replace(/\s+/g, ' ').trim() : '';
-  if (!name || name.length > APP_PASSWORD_NAME_MAX || /[\u0000-\u001f\u007f]/.test(name)) {
+  if (!name || name.length > APP_PASSWORD_NAME_MAX || /\p{Cc}/u.test(name)) {
     throw new MoleculerError(`Give the app password a name of 1 to ${APP_PASSWORD_NAME_MAX} characters`, 400,
       'APP_PASSWORD_INVALID_NAME');
   }

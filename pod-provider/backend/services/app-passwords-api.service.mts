@@ -14,6 +14,7 @@
  * it for the whole account. A failure stops the removal, so it can be retried.
  */
 import crypto from 'node:crypto';
+import { createRequire } from 'node:module';
 import moleculer from 'moleculer';
 import {
   MAX_APP_PASSWORDS,
@@ -28,7 +29,7 @@ import { sidecarBaseUrl } from '../utils/sidecar-base-url.mts';
 import { enforceUserRateLimit } from '../utils/user-rate-limit.mts';
 
 // config/config.js is still CommonJS.
-// eslint-disable-next-line @typescript-eslint/no-require-imports
+const require = createRequire(import.meta.url);
 const CONFIG = require('../config/config.js') as Record<string, string | undefined>;
 
 const { MoleculerError } = moleculer.Errors;

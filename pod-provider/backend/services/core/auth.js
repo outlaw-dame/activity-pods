@@ -7,6 +7,7 @@ const { AuthLocalService } = require('@semapps/auth');
 const CONFIG = require('../../config/config');
 const transport = require('../../config/transport');
 const { mustPreserveFailedSignup } = require('../../utils/account-signup-rollback-policy.mts');
+const { resolveJwtKeyDir } = require('../../utils/jwt-key-dir.mts');
 const { consumeCoordinatedSignup } = require('../utils/atproto-account-coordinator-client');
 const { provisionSignupIdentity } = require('../utils/signup-identity-provisioning');
 const { providerSignupReleased } = require('../../utils/paper-release-mode');
@@ -177,7 +178,7 @@ module.exports = {
   dependencies: ['dataset-provisioning', 'activitypub-provisioning', 'atproto-provisioning'],
   settings: {
     baseUrl: CONFIG.BASE_URL,
-    jwtPath: path.resolve(__dirname, '../../jwt'),
+    jwtPath: resolveJwtKeyDir(process.env, path.resolve(__dirname, '../../jwt')),
     accountsDataset: process.env.PAPER_LOCAL_NATIVE_AUTH === 'confirmed' ? 'paper-private-auth' : CONFIG.AUTH_ACCOUNTS_DATASET,
     reservedUsernames: CONFIG.AUTH_RESERVED_USER_NAMES,
     minPasswordLength: 8,

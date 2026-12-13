@@ -1,5 +1,5 @@
 {
-  "version": "2026-12-12.1",
+  "version": "2026-12-13.1",
   "description": "Exact reserved usernames that can never be registered. Supplement the blocklist with specific protected handles.",
   "reserved": [
     "admin",
@@ -71,6 +71,19 @@
     "outbox",
     "users",
     "well-known",
-    "nodeinfo"
+    "nodeinfo",
+    "apps",
+    "authorize",
+    "data",
+    "group",
+    "groups",
+    "initialize",
+    "invite",
+    "network",
+    "profile",
+    "reset-password",
+    "settings",
+    "static",
+    "fonts"
   ]
 }

@@ -1,4 +1,20 @@
 /** Configured origins, never string prefixes, authorize post-login navigation. */
+// First path segments of the app's pages (App.js), as the backend's app shell (backend/utils/app-shell.mts) lists them.
+const APP_PAGES = new Set(['', 'apps', 'authorize', 'data', 'group', 'groups', 'i', 'initialize', 'invite', 'login',
+  'network', 'profile', 'r', 'reset-password', 'settings', 'u']);
+
+function isAppPath(pathname) {
+  return APP_PAGES.has((pathname.split('/')[1] || '').toLowerCase());
+}
+
+function sameOrigin(frontend, backendUrl) {
+  try {
+    return new URL(backendUrl).origin === frontend.origin;
+  } catch {
+    return false;
+  }
+}
+
 export function resolveLoginReturn(value, { backendUrl, frontendOrigin }) {
   const fallback = { mode: 'internal', url: '/network' };
   if (typeof value !== 'string' || !value || value.length > 4096 || value !== value.trim() ||
@@ -14,6 +30,11 @@ export function resolveLoginReturn(value, { backendUrl, frontendOrigin }) {
       // Dot-segment normalization can turn /safe/..//host into //host.
       // Recheck the exact string passed to location.href or the router.
       if (new URL(internal, frontend.origin).origin !== frontend.origin) return fallback;
+      // When the app is served from the backend's own address, a path outside the app's pages (an OIDC return URL,
+      // say) belongs to the backend and needs a full page load, not the app's router.
+      if (!isAppPath(parsed.pathname) && sameOrigin(frontend, backendUrl)) {
+        return { mode: 'external', url: parsed.href };
+      }
       return { mode: 'internal', url: internal };
     }
     const backend = new URL(backendUrl);

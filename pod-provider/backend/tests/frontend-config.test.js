@@ -59,3 +59,8 @@ test('quotes, backslashes and script tags in values cannot break or extend the s
   expect(window.CONFIG.INSTANCE_NAME).toBe(name);
   expect(window.pwned).toBeUndefined();
 });
+
+test('names the address the app lives at, or null', () => {
+  expect(run({ ...base, FRONTEND_URL: 'https://pods.example/' }).APP_URL).toBe('https://pods.example/');
+  expect(run(base).APP_URL).toBeNull();
+});

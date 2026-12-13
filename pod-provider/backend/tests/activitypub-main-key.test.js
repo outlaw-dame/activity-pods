@@ -187,9 +187,12 @@ describe('Saving an actor document read over HTTP', () => {
   test('puts the stored key reference back in place of the presented <actor>#main-key', async () => {
     const presented = presentMainKey(actor({ publicKey: { id: STORED_KEY, owner: ACTOR, publicKeyPem: PEM } }));
     expect(presented.publicKey.id).toBe(MAIN_KEY);
-    const ctx = writeCtx({ ...presented, icon: 'https://pods.example/alice/data/pic' }, {
-      stored: actor({ publicKey: STORED_KEY })
-    });
+    const ctx = writeCtx(
+      { ...presented, icon: 'https://pods.example/alice/data/pic' },
+      {
+        stored: actor({ publicKey: STORED_KEY })
+      }
+    );
     const written = await put(ctx);
     expect(written.resource.publicKey).toEqual({ '@id': STORED_KEY });
     expect(written.resource.icon).toBe('https://pods.example/alice/data/pic');

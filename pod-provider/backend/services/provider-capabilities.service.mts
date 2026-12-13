@@ -1,11 +1,170 @@
-const crypto = require('crypto');
-const { isHostedStaging } = require('../utils/paper-release-mode');
-const { MAX_SIGNUP_CHALLENGE_BYTES } = require('./utils/signup-challenge.mts');
-const { MoleculerError } = require('moleculer').Errors;
+import { createRequire } from 'node:module';
+import crypto from 'crypto';
+import moleculer from 'moleculer';
+import paperReleaseMode from '../utils/paper-release-mode.js';
+import { MAX_SIGNUP_CHALLENGE_BYTES } from './utils/signup-challenge.mts';
+
+const { isHostedStaging } = paperReleaseMode;
+const { MoleculerError } = moleculer.Errors;
+
+// pg and the disposable PostgreSQL bootstrap candidate are CommonJS, and are loaded only in that disposable mode.
+const require = createRequire(import.meta.url);
 
 const ACCOUNT_PROVISIONING_CAPABILITY = 'provider.account.provisioning';
 
-function parseBoolean(value, fallback = false) {
+/** An approved application, normalized from the provider's configuration. */
+interface ApprovedApp {
+  clientId: string;
+  bearerTokens: string[];
+  verificationTokens: string[];
+  allowedOrigins: string[];
+  allowedRedirectUris: string[];
+  allowAtproto: boolean;
+  allowUnsigned: boolean;
+  maxAccountsPerDay: number | null;
+}
+/** An approved application, as the configuration lists it (every field is checked before it is used). */
+type ApprovedAppEntry = Record<string, unknown>;
+/** Requested protocols, as a caller gives them. */
+interface ProtocolsInput {
+  solid?: unknown;
+  activitypub?: unknown;
+  atproto?: unknown;
+}
+/** The protocols a provisioning request asks for. */
+interface RequestedProtocols {
+  solid: boolean;
+  activitypub: boolean;
+  atproto: boolean;
+}
+/** User verification, as a caller gives it. */
+interface VerificationInput {
+  method?: unknown;
+  challengeToken?: unknown;
+  token?: unknown;
+  verified?: unknown;
+}
+/** An account provisioning request, as the actions receive it. */
+interface ProvisioningInput {
+  appClientId?: unknown;
+  authorization?: unknown;
+  origin?: unknown;
+  redirectUri?: unknown;
+  idempotencyKey?: unknown;
+  requestFingerprint?: unknown;
+  username?: unknown;
+  email?: unknown;
+  requestedProtocols?: ProtocolsInput;
+  verification?: VerificationInput;
+}
+/** A refused provisioning decision. */
+interface Denial {
+  allowed: false;
+  capabilityId: string;
+  providerProfile: string;
+  reasonCode: string;
+  message: string;
+  retryable: boolean;
+  statusCode: number;
+}
+/** An allowed provisioning decision, with what the granting step adds. */
+interface Grant {
+  allowed: true;
+  capabilityId: string;
+  providerProfile: string;
+  appClientId: string;
+  approvedApp: boolean;
+  verifiedUser: true;
+  verificationMethod: string;
+  requestedProtocols: RequestedProtocols;
+  idempotencyKey: string | null;
+  requestFingerprint: string | null;
+  issuedAt: string;
+  retryable: false;
+  username?: string;
+  dailyLimit?: number;
+  idempotency?: {
+    key: string;
+    state: string;
+    replay: boolean;
+    response?: unknown;
+    statusCode?: number;
+  };
+}
+/** A provisioning grant, as a caller hands it back (every field is checked before it is trusted). */
+interface GrantInput {
+  allowed?: unknown;
+  approvedApp?: unknown;
+  verifiedUser?: unknown;
+  capabilityId?: unknown;
+  appClientId?: unknown;
+  idempotencyKey?: unknown;
+  idempotency?: { key?: unknown } | null;
+  issuedAt?: unknown;
+  requestedProtocols?: { atproto?: unknown } | null;
+}
+/** A completed account, as unified-account.create answers it and the idempotency record keeps it. */
+interface CompletedAccount {
+  canonicalAccountId?: unknown;
+  webId?: unknown;
+  solid?: { webId?: unknown; podBaseUrl?: unknown } | null;
+  activitypub?: { actorId?: unknown } | null;
+  atproto?: { did?: unknown; handle?: unknown } | null;
+}
+/** An idempotency record of the volatile, non-production provisioning ledger. */
+interface IdempotencyRecord {
+  key: string;
+  appClientId: string;
+  username: string;
+  requestFingerprint: string;
+  status: string;
+  createdAt: number;
+  updatedAt: number;
+  expiresAt: number;
+  usageDay: string;
+  response?: unknown;
+  statusCode?: number;
+  completedAt?: number;
+  failedAt?: number;
+  failure?: { reasonCode: string; message: string | null };
+}
+/** The parameters of assertCompletedAccountBootstrap. */
+interface BootstrapInput {
+  appClientId: string;
+  idempotencyKey: string;
+  username: string;
+  canonicalAccountId: string;
+  webId: string;
+  actorId: string;
+  podStorageUrl: string;
+  atprotoDid?: string;
+  atprotoHandle?: string;
+}
+/** The disposable PostgreSQL bootstrap reader of candidates/postgres-bootstrap-readiness.js. */
+interface PgBootstrapReadiness {
+  assertReaderRole: () => Promise<unknown>;
+  assertCurrent: (input: Record<string, unknown>) => Promise<unknown>;
+}
+/** The parts of a pg Pool the service uses. */
+interface PgPool {
+  end: () => Promise<void>;
+}
+/** A Moleculer Context, with the parameters of the action. */
+interface ActionContext<P> {
+  params: P;
+}
+type ProviderCapabilitiesMethods = (typeof ProviderCapabilitiesService)['methods'];
+/** The parts of the service the lifecycle handlers, the actions and the methods use. */
+interface ProviderCapabilitiesThis extends ProviderCapabilitiesMethods {
+  settings: (typeof ProviderCapabilitiesService)['settings'];
+  idempotencyRecords: Map<string, IdempotencyRecord>;
+  dailyUsage: Map<string, number>;
+  pgBootstrapReadiness: PgBootstrapReadiness | null;
+  pgBootstrapPool: PgPool | null;
+  pgBootstrapAppClientId: string | null;
+}
+
+function parseBoolean(value: unknown, fallback = false) {
   if (value === undefined || value === null || value === '') return fallback;
   const normalized = String(value).trim().toLowerCase();
   if (['1', 'true', 'yes', 'on'].includes(normalized)) return true;
@@ -13,47 +172,47 @@ function parseBoolean(value, fallback = false) {
   return fallback;
 }
 
-function parseInteger(value, fallback, min, max) {
+function parseInteger(value: unknown, fallback: number, min: number, max: number) {
   const parsed = Number.parseInt(String(value || ''), 10);
   if (!Number.isFinite(parsed)) return fallback;
   return Math.min(Math.max(parsed, min), max);
 }
 
-function splitCsv(value) {
+function splitCsv(value: unknown) {
   return String(value || '')
     .split(',')
     .map(item => item.trim())
     .filter(Boolean);
 }
 
-function asArray(value) {
+function asArray(value: unknown): unknown[] {
   if (Array.isArray(value)) return value;
   if (value === undefined || value === null || value === '') return [];
   return [value];
 }
 
-function normalizeString(value) {
+function normalizeString(value: unknown) {
   return typeof value === 'string' ? value.trim() : '';
 }
 
-function normalizeStringArray(value) {
+function normalizeStringArray(value: unknown) {
   return asArray(value)
     .flatMap(item => (typeof item === 'string' && item.includes(',') ? splitCsv(item) : [item]))
     .map(normalizeString)
     .filter(Boolean);
 }
 
-function parseApprovedApps(value) {
+function parseApprovedApps(value: unknown) {
   const raw = String(value || '').trim();
   if (!raw) return [];
 
   try {
-    const parsed = JSON.parse(raw);
-    const entries = Array.isArray(parsed)
+    const parsed = JSON.parse(raw) as unknown;
+    const entries = (Array.isArray(parsed)
       ? parsed
-      : Array.isArray(parsed.apps)
-        ? parsed.apps
-        : Object.entries(parsed).map(([clientId, config]) => ({ clientId, ...(config || {}) }));
+      : Array.isArray((parsed as { apps?: unknown }).apps)
+        ? (parsed as { apps: unknown[] }).apps
+        : Object.entries(parsed as object).map(([clientId, config]) => ({ clientId, ...((config as object | null) || {}) }))) as ApprovedAppEntry[];
 
     return entries.map(normalizeApprovedApp).filter(app => app.clientId);
   } catch (_error) {
@@ -61,7 +220,7 @@ function parseApprovedApps(value) {
   }
 }
 
-function normalizeApprovedApp(entry) {
+function normalizeApprovedApp(entry: string | ApprovedAppEntry): ApprovedApp {
   if (typeof entry === 'string') {
     return {
       clientId: entry.trim(),
@@ -100,7 +259,7 @@ function normalizeApprovedApp(entry) {
   };
 }
 
-function timingSafeEquals(a, b) {
+function timingSafeEquals(a: unknown, b: unknown) {
   if (!a || !b) return false;
   const left = Buffer.from(String(a), 'utf8');
   const right = Buffer.from(String(b), 'utf8');
@@ -108,7 +267,7 @@ function timingSafeEquals(a, b) {
   return crypto.timingSafeEqual(left, right);
 }
 
-module.exports = {
+export const ProviderCapabilitiesService = {
   name: 'provider-capabilities',
 
   settings: {
@@ -158,7 +317,7 @@ module.exports = {
     verificationSecret: process.env.PROVIDER_ACCOUNT_PROVISIONING_VERIFICATION_SECRET || ''
   },
 
-  created() {
+  created(this: ProviderCapabilitiesThis) {
     this.idempotencyRecords = new Map();
     this.dailyUsage = new Map();
     this.pgBootstrapReadiness = null;
@@ -187,8 +346,10 @@ module.exports = {
 
     // Sensitive pool credentials and the HMAC key remain in process-local
     // provider ownership, never Moleculer settings/meta or HTTP responses.
-    const { Pool } = require('pg');
-    const { createPgBootstrapReadiness } = require('../candidates/postgres-bootstrap-readiness');
+    const { Pool } = require('pg') as { Pool: new (config: Record<string, unknown>) => PgPool };
+    const { createPgBootstrapReadiness } = require('../candidates/postgres-bootstrap-readiness') as {
+      createPgBootstrapReadiness: (options: Record<string, unknown>) => PgBootstrapReadiness;
+    };
     const pool = new Pool({
       connectionString: dsn,
       max: 2,
@@ -217,7 +378,7 @@ module.exports = {
     }
   },
 
-  async started() {
+  async started(this: ProviderCapabilitiesThis) {
     if (!this.pgBootstrapReadiness) return;
     try {
       // The provider must not start serving bootstrap requests with a DB
@@ -237,7 +398,7 @@ module.exports = {
     }
   },
 
-  async stopped() {
+  async stopped(this: ProviderCapabilitiesThis) {
     if (this.pgBootstrapPool) {
       const pool = this.pgBootstrapPool;
       this.pgBootstrapPool = null;
@@ -249,7 +410,7 @@ module.exports = {
 
   actions: {
     getDocument: {
-      handler() {
+      handler(this: ProviderCapabilitiesThis) {
         return this.buildDocument();
       }
     },
@@ -266,7 +427,7 @@ module.exports = {
         requestedProtocols: { type: 'object', optional: true, strict: false },
         verification: { type: 'object', optional: true, strict: false }
       },
-      handler(ctx) {
+      handler(this: ProviderCapabilitiesThis, ctx: ActionContext<ProvisioningInput>) {
         return this.evaluateAccountProvisioning(ctx.params);
       }
     },
@@ -283,7 +444,7 @@ module.exports = {
         requestedProtocols: { type: 'object', optional: true, strict: false },
         verification: { type: 'object', optional: true, strict: false }
       },
-      handler(ctx) {
+      handler(this: ProviderCapabilitiesThis, ctx: ActionContext<ProvisioningInput>) {
         const result = this.evaluateAccountProvisioning(ctx.params);
         if (!result.allowed) {
           this.throwDenied(result);
@@ -307,7 +468,7 @@ module.exports = {
         requestedProtocols: { type: 'object', strict: false },
         verification: { type: 'object', strict: false }
       },
-      handler(ctx) {
+      handler(this: ProviderCapabilitiesThis, ctx: ActionContext<ProvisioningInput>) {
         const decision = this.authorizeDurableAccountProvisioning(ctx.params);
         if (!decision.allowed) this.throwDenied(decision);
         return decision;
@@ -327,7 +488,7 @@ module.exports = {
         requestedProtocols: { type: 'object', optional: true, strict: false },
         verification: { type: 'object', optional: true, strict: false }
       },
-      handler(ctx) {
+      handler(this: ProviderCapabilitiesThis, ctx: ActionContext<ProvisioningInput>) {
         const result = this.reserveAccountProvisioning(ctx.params);
         if (!result.allowed) {
           this.throwDenied(result);
@@ -342,7 +503,7 @@ module.exports = {
         response: { type: 'object', optional: true, strict: false },
         statusCode: { type: 'number', optional: true }
       },
-      handler(ctx) {
+      handler(this: ProviderCapabilitiesThis, ctx: ActionContext<{ grant?: GrantInput; response?: unknown; statusCode?: number }>) {
         return this.completeAccountProvisioning(
           ctx.params.grant || {},
           ctx.params.response || {},
@@ -357,7 +518,7 @@ module.exports = {
         reasonCode: { type: 'string', optional: true },
         message: { type: 'string', optional: true }
       },
-      handler(ctx) {
+      handler(this: ProviderCapabilitiesThis, ctx: ActionContext<{ grant?: GrantInput; reasonCode?: string; message?: string }>) {
         return this.failAccountProvisioning(ctx.params.grant || {}, {
           reasonCode: ctx.params.reasonCode,
           message: ctx.params.message
@@ -370,7 +531,7 @@ module.exports = {
         grant: { type: 'object', optional: true, strict: false },
         requestedProtocols: { type: 'object', optional: true, strict: false }
       },
-      handler(ctx) {
+      handler(this: ProviderCapabilitiesThis, ctx: ActionContext<{ grant?: GrantInput; requestedProtocols?: ProtocolsInput }>) {
         const result = this.assertGrant(ctx.params.grant || {}, ctx.params.requestedProtocols || {});
         if (!result.allowed) {
           this.throwDenied(result);
@@ -393,7 +554,7 @@ module.exports = {
         atprotoDid: { type: 'string', optional: true },
         atprotoHandle: { type: 'string', optional: true }
       },
-      async handler(ctx) {
+      async handler(this: ProviderCapabilitiesThis, ctx: ActionContext<BootstrapInput>) {
         // This is a disposable integration, not a production cutover.
         // Even an erroneously injected reader cannot bypass the existing
         // production signup / bootstrap release fuses.
@@ -424,7 +585,7 @@ module.exports = {
             });
           } catch (error) {
             throw new MoleculerError('Durable account bootstrap proof unavailable',
-              503, error?.code === 'BOOTSTRAP_PG_NOT_READY'
+              503, (error as { code?: unknown } | null)?.code === 'BOOTSTRAP_PG_NOT_READY'
                 ? 'BOOTSTRAP_PG_NOT_READY' : 'BOOTSTRAP_PG_PROOF_UNAVAILABLE',
               { retryable: false });
           }
@@ -436,7 +597,7 @@ module.exports = {
   },
 
   methods: {
-    buildDocument() {
+    buildDocument(this: ProviderCapabilitiesThis) {
       const profile = this.getProviderProfile();
       const accountCapability = this.buildAccountProvisioningCapability();
 
@@ -488,7 +649,7 @@ module.exports = {
       };
     },
 
-    buildAccountProvisioningCapability() {
+    buildAccountProvisioningCapability(this: ProviderCapabilitiesThis) {
       // Production signup completion remains unreleased, including signed
       // hosted precompletion. A configuration flag must not advertise an
       // account-creation capability that cannot return a complete account.
@@ -509,11 +670,11 @@ module.exports = {
       };
     },
 
-    getProviderProfile() {
+    getProviderProfile(this: ProviderCapabilitiesThis): string {
       return this.settings.providerProfile || (this.settings.atprotoEnabled ? 'dual-protocol-standard' : 'ap-scale');
     },
 
-    evaluateAccountProvisioning(input) {
+    evaluateAccountProvisioning(this: ProviderCapabilitiesThis, input: ProvisioningInput): Grant | Denial {
       if (!this.settings.accountProvisioningEnabled) {
         return this.deny('feature_disabled', 'Account provisioning is disabled for this provider profile', false, 403);
       }
@@ -595,7 +756,7 @@ module.exports = {
       };
     },
 
-    authorizeDurableAccountProvisioning(input) {
+    authorizeDurableAccountProvisioning(this: ProviderCapabilitiesThis, input: ProvisioningInput): Grant | Denial {
       // Source-controlled nonrelease boundary: a production configuration
       // change must not activate new WebID / DID identities.
       // A signed, unexpired, exact-deployment staging authorization admits
@@ -660,7 +821,7 @@ module.exports = {
       };
     },
 
-    reserveAccountProvisioning(input) {
+    reserveAccountProvisioning(this: ProviderCapabilitiesThis, input: ProvisioningInput): Grant | Denial {
       // The in-memory Map is intentionally a non-production fixture. A
       // successful reserve must survive another Pod cell and process death
       // before account/DID/PDS side effects become possible.
@@ -766,7 +927,7 @@ module.exports = {
       };
     },
 
-    completeAccountProvisioning(grant, response, statusCode) {
+    completeAccountProvisioning(this: ProviderCapabilitiesThis, grant: GrantInput, response: unknown, statusCode: unknown) {
       const idempotencyKey = normalizeString(grant.idempotencyKey || grant.idempotency?.key);
       const appClientId = normalizeString(grant.appClientId) || 'provider';
       if (!idempotencyKey) return { ok: true, stored: false };
@@ -789,7 +950,7 @@ module.exports = {
       return { ok: true, stored: true };
     },
 
-    assertCompletedAccountBootstrap(input) {
+    assertCompletedAccountBootstrap(this: ProviderCapabilitiesThis, input: BootstrapInput): void {
       // This volatile map is non-production only. Never release production
       // grants until the canonical PostgreSQL ledger provides durable proof.
       if (process.env.NODE_ENV === 'production') {
@@ -804,7 +965,7 @@ module.exports = {
       }
       const record = this.idempotencyRecords.get(
         this.buildIdempotencyRecordKey(appClientId, key));
-      const account = record?.response;
+      const account = record?.response as CompletedAccount | null | undefined;
       if (!record || record.status !== 'completed' || record.expiresAt <= Date.now() ||
           record.appClientId !== appClientId ||
           !record.requestFingerprint ||
@@ -823,7 +984,7 @@ module.exports = {
       }
     },
 
-    failAccountProvisioning(grant, failure) {
+    failAccountProvisioning(this: ProviderCapabilitiesThis, grant: GrantInput, failure: { reasonCode?: string; message?: string }) {
       const idempotencyKey = normalizeString(grant.idempotencyKey || grant.idempotency?.key);
       const appClientId = normalizeString(grant.appClientId) || 'provider';
       if (!idempotencyKey) return { ok: true, stored: false };
@@ -848,7 +1009,8 @@ module.exports = {
       return { ok: true, stored: true };
     },
 
-    assertGrant(grant, requestedProtocols) {
+    assertGrant(this: ProviderCapabilitiesThis, grant: GrantInput, requestedProtocols: ProtocolsInput):
+      Denial | { allowed: true; capabilityId: string; providerProfile: string } {
       if (!this.settings.accountProvisioningEnabled) {
         return this.deny('feature_disabled', 'Account provisioning is disabled for this provider profile', false, 403);
       }
@@ -886,21 +1048,24 @@ module.exports = {
       };
     },
 
-    normalizeRequestedProtocols(protocols) {
+    normalizeRequestedProtocols(input: ProtocolsInput | null | undefined): RequestedProtocols {
+      // A missing or malformed protocol list asks for no ATProto, so a unified
+      // signup is turned down as protocol_disabled instead of throwing.
+      const protocols: ProtocolsInput = input && typeof input === 'object' ? input : {};
       return {
         solid: protocols.solid !== false,
         activitypub: protocols.activitypub !== false,
-        atproto: protocols.atproto === true || protocols.atproto?.enabled === true
+        atproto: protocols.atproto === true || (protocols.atproto as { enabled?: unknown } | null | undefined)?.enabled === true
       };
     },
 
-    findApprovedApp(appClientId) {
+    findApprovedApp(this: ProviderCapabilitiesThis, appClientId: string): ApprovedApp | null {
       if (!appClientId) return null;
       const apps = Array.isArray(this.settings.approvedApps) ? this.settings.approvedApps : [];
       return apps.find(app => app.clientId === appClientId) || null;
     },
 
-    verifyAppAuthorization(app, authorization) {
+    verifyAppAuthorization(this: ProviderCapabilitiesThis, app: ApprovedApp, authorization: unknown): boolean {
       if (app.allowUnsigned === true && this.settings.requireBearerToken !== true) return true;
 
       const token = this.parseBearerToken(authorization);
@@ -909,7 +1074,7 @@ module.exports = {
       return app.bearerTokens.some(expected => timingSafeEquals(expected, token));
     },
 
-    verifyUser(input, app) {
+    verifyUser(this: ProviderCapabilitiesThis, input: ProvisioningInput, app: ApprovedApp | null): boolean {
       if (!this.settings.requiresUserVerification) return true;
 
       const verification = input.verification || {};
@@ -945,7 +1110,7 @@ module.exports = {
       return false;
     },
 
-    verifyDurableSignupChallenge(input) {
+    verifyDurableSignupChallenge(input: ProvisioningInput): boolean {
       // The legacy provider accepts reusable, static verification tokens.
       // New canonical identities require a short-lived provider-signed
       // challenge bound to the *entire* approved signup + idempotency scope.
@@ -958,7 +1123,7 @@ module.exports = {
           !/^[A-Za-z0-9_-]{43}$/.test(secret)) return false;
       const key = Buffer.from(secret, 'base64url');
       if (key.length !== 32 || key.toString('base64url') !== secret) return false;
-      const pieces = token.split('.');
+      const pieces = token.split('.') as [string, string];
       if (pieces.length !== 2 ||
           !/^[A-Za-z0-9_-]{32,1300}$/.test(pieces[0]) ||
           !/^[A-Za-z0-9_-]{43}$/.test(pieces[1])) return false;
@@ -972,8 +1137,8 @@ module.exports = {
       const bytes = Buffer.from(pieces[0], 'base64url');
       if (bytes.toString('base64url') !== pieces[0] ||
           bytes.length > MAX_SIGNUP_CHALLENGE_BYTES) return false;
-      let payload;
-      try { payload = JSON.parse(bytes.toString('utf8')); }
+      let payload: Record<string, unknown> | null;
+      try { payload = JSON.parse(bytes.toString('utf8')) as Record<string, unknown> | null; }
       catch { return false; }
       const keys = [
         'version','purpose','appClientId','username','email','origin',
@@ -983,7 +1148,7 @@ module.exports = {
       if (!payload || typeof payload !== 'object' ||
           Array.isArray(payload) ||
           Object.keys(payload).length !== keys.length ||
-          keys.some((name,index) => Object.keys(payload)[index] !== name) ||
+          keys.some((name,index) => Object.keys(payload as object)[index] !== name) ||
           JSON.stringify(payload) !== bytes.toString('utf8')) return false;
       const now = Date.now();
       return payload.version === 1 &&
@@ -997,15 +1162,15 @@ module.exports = {
         payload.requestFingerprint === normalizeString(input.requestFingerprint) &&
         Number.isSafeInteger(payload.issuedAtMs) &&
         Number.isSafeInteger(payload.expiresAtMs) &&
-        now >= payload.issuedAtMs - 30000 &&
-        now < payload.expiresAtMs &&
-        payload.expiresAtMs - payload.issuedAtMs >= 1000 &&
-        payload.expiresAtMs - payload.issuedAtMs <= 120000 &&
+        now >= (payload.issuedAtMs as number) - 30000 &&
+        now < (payload.expiresAtMs as number) &&
+        (payload.expiresAtMs as number) - (payload.issuedAtMs as number) >= 1000 &&
+        (payload.expiresAtMs as number) - (payload.issuedAtMs as number) <= 120000 &&
         typeof payload.nonce === 'string' &&
         /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(payload.nonce);
     },
 
-    verifySignedVerificationToken(token, input) {
+    verifySignedVerificationToken(this: ProviderCapabilitiesThis, token: unknown, input: ProvisioningInput): boolean {
       if (!this.settings.verificationSecret) return false;
 
       const [payloadSegment, signatureSegment] = String(token).split('.');
@@ -1018,9 +1183,9 @@ module.exports = {
 
       if (!timingSafeEquals(expected, signatureSegment)) return false;
 
-      let payload;
+      let payload: Record<string, unknown>;
       try {
-        payload = JSON.parse(Buffer.from(payloadSegment, 'base64url').toString('utf8'));
+        payload = JSON.parse(Buffer.from(payloadSegment, 'base64url').toString('utf8')) as Record<string, unknown>;
       } catch (_error) {
         return false;
       }
@@ -1038,7 +1203,7 @@ module.exports = {
       return true;
     },
 
-    parseBearerToken(authorization) {
+    parseBearerToken(authorization: unknown): string {
       const header = normalizeString(authorization);
       if (!header) return '';
       const [scheme, token] = header.split(' ');
@@ -1046,21 +1211,21 @@ module.exports = {
       return token.trim();
     },
 
-    matchesAllowedValue(allowedValues, value) {
+    matchesAllowedValue(allowedValues: unknown, value: unknown): boolean {
       if (!Array.isArray(allowedValues) || allowedValues.length === 0) return true;
       const normalized = normalizeString(value);
       if (!normalized) return true;
       return allowedValues.includes(normalized);
     },
 
-    isGrantFresh(grant) {
+    isGrantFresh(this: ProviderCapabilitiesThis, grant: GrantInput): boolean {
       if (!this.settings.grantTtlMs) return true;
-      const issuedAt = Date.parse(grant.issuedAt || '');
+      const issuedAt = Date.parse((grant.issuedAt as string) || '');
       if (!Number.isFinite(issuedAt)) return false;
       return Date.now() - issuedAt <= this.settings.grantTtlMs;
     },
 
-    fingerprintProvisioningRequest(input) {
+    fingerprintProvisioningRequest(this: ProviderCapabilitiesThis, input: ProvisioningInput): string {
       return crypto
         .createHash('sha256')
         .update(
@@ -1074,19 +1239,19 @@ module.exports = {
         .digest('hex');
     },
 
-    buildIdempotencyRecordKey(appClientId, idempotencyKey) {
+    buildIdempotencyRecordKey(appClientId: string, idempotencyKey: string): string {
       const scopedKey = `${appClientId}\n${idempotencyKey}`;
       return crypto.createHash('sha256').update(scopedKey).digest('hex');
     },
 
-    resolveDailyLimit(app) {
+    resolveDailyLimit(this: ProviderCapabilitiesThis, app: ApprovedApp | null): number {
       if (app?.maxAccountsPerDay != null && Number.isFinite(Number(app.maxAccountsPerDay))) {
         return Math.max(1, Number(app.maxAccountsPerDay));
       }
       return Math.max(1, Number(this.settings.maxAccountsPerAppPerDay) || 1);
     },
 
-    reserveDailyUsage(appClientId, limit) {
+    reserveDailyUsage(this: ProviderCapabilitiesThis, appClientId: string, limit: number) {
       const day = new Date().toISOString().slice(0, 10);
       const key = `${appClientId}:${day}`;
       const current = this.dailyUsage.get(key) || 0;
@@ -1098,7 +1263,7 @@ module.exports = {
       return { allowed: true, day, count: current + 1, limit };
     },
 
-    pruneIdempotencyRecords() {
+    pruneIdempotencyRecords(this: ProviderCapabilitiesThis): void {
       const now = Date.now();
       for (const [key, record] of this.idempotencyRecords.entries()) {
         if (record.expiresAt <= now) {
@@ -1107,7 +1272,7 @@ module.exports = {
       }
     },
 
-    enforceIdempotencyMaxEntries() {
+    enforceIdempotencyMaxEntries(this: ProviderCapabilitiesThis): void {
       const maxEntries = this.settings.idempotencyMaxEntries;
       if (this.idempotencyRecords.size <= maxEntries) return;
 
@@ -1120,7 +1285,7 @@ module.exports = {
       }
     },
 
-    deny(reasonCode, message, retryable, statusCode) {
+    deny(this: ProviderCapabilitiesThis, reasonCode: string, message: string, retryable: boolean, statusCode: number): Denial {
       return {
         allowed: false,
         capabilityId: ACCOUNT_PROVISIONING_CAPABILITY,
@@ -1132,7 +1297,7 @@ module.exports = {
       };
     },
 
-    throwDenied(result) {
+    throwDenied(result: Denial): never {
       throw new MoleculerError(result.message, result.statusCode || 403, result.reasonCode || 'feature_disabled', {
         capabilityId: result.capabilityId,
         providerProfile: result.providerProfile,
@@ -1142,3 +1307,5 @@ module.exports = {
     }
   }
 };
+
+export default ProviderCapabilitiesService;

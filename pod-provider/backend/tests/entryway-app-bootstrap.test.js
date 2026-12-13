@@ -50,7 +50,7 @@ describe('entryway-app-bootstrap-api service', () => {
       }
     });
 
-    const provider = require('../services/provider-capabilities.service');
+    const provider = require('../services/provider-capabilities.service.mts').ProviderCapabilitiesService;
     broker.createService({
       ...provider,
       settings: {

@@ -1,6 +1,8 @@
-'use strict';
-const { deploymentScope } = require('../../utils/paper-deployment-scope');
-const { ownerWebId } = require('./disposable-provider-identity');
+import paperDeploymentScope from '../../utils/paper-deployment-scope.js';
+import { ownerWebId } from './disposable-provider-identity.mts';
+
+// utils/paper-deployment-scope.js is still CommonJS; deploymentScope refuses (throws) rather than return nothing.
+const { deploymentScope } = paperDeploymentScope as unknown as { deploymentScope: () => { providerOrigin: string } };
 
 /**
  * Candidate ordinary-provider client for a separate dataset administrator.
@@ -29,19 +31,29 @@ const CLAIM_KEYS = Object.freeze([
   'reservationId','nonce','issuedAtMs','expiresAtMs'
 ]);
 
-function refusal(code, status = 503) {
-  const error = new Error('Restricted dataset administration is unavailable');
+/** A dataset administration refusal: the Error carries its code and HTTP status. */
+type RefusalError = Error & { code?: string; status?: number };
+/** A dataset ticket: a claim and its signature, each checked before it is trusted. */
+export interface DatasetTicket {
+  claim: Record<string, unknown>;
+  signature: unknown;
+}
+/** The process environment, or the part of it these checks read. */
+type Env = Record<string, string | undefined>;
+
+function refusal(code: string, status = 503): never {
+  const error: RefusalError = new Error('Restricted dataset administration is unavailable');
   error.code = code;
   error.status = status;
   throw error;
 }
-function isExactObject(value, keys) {
+function isExactObject(value: unknown, keys: readonly string[]): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' &&
     !Array.isArray(value) && Object.getPrototypeOf(value) === Object.prototype &&
     Object.keys(value).length === keys.length &&
     keys.every(key => Object.hasOwn(value, key));
 }
-function assertDisposableProvider(env = process.env) {
+export function assertDisposableProvider(env: Env = process.env): void {
   // A hosted authorization cannot admit the unauthenticated fixture RPC.
   if (env.NODE_ENV !== 'test' ||
       env.APODS_ATPROTO_DATASET_ADMIN_DELEGATION_DISPOSABLE !== 'confirmed' ||
@@ -56,13 +68,13 @@ function assertDisposableProvider(env = process.env) {
     refusal('DATASET_ADMIN_DELEGATION_PRIVILEGE_LEAK');
   }
 }
-function validateTicket(dataset, ticket, now = Date.now()) {
+export function validateTicket(dataset: unknown, ticket: unknown, now = Date.now()): DatasetTicket {
   if (typeof dataset !== 'string' || !DATASET.test(dataset) ||
       !isExactObject(ticket, ['claim','signature']) ||
       !isExactObject(ticket.claim, CLAIM_KEYS)) {
     refusal('DATASET_ADMIN_DELEGATION_CLAIM_INVALID', 403);
   }
-  const claim = ticket.claim;
+  const claim = (ticket as unknown as DatasetTicket).claim;
   if (claim.version !== 1 ||
       claim.issuer !== deploymentScope().providerOrigin + '/provider' ||
       claim.audience !== 'urn:activitypods:dataset-admin:v1' ||
@@ -74,24 +86,35 @@ function validateTicket(dataset, ticket, now = Date.now()) {
       !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(claim.nonce) ||
       !Number.isSafeInteger(claim.issuedAtMs) ||
       !Number.isSafeInteger(claim.expiresAtMs) ||
-      claim.expiresAtMs - claim.issuedAtMs < 1000 ||
-      claim.expiresAtMs - claim.issuedAtMs > 120000 ||
-      claim.issuedAtMs - now > 30000 ||
-      now - claim.issuedAtMs > 120000 ||
-      now >= claim.expiresAtMs ||
-      typeof ticket.signature !== 'string' ||
-      !/^[A-Za-z0-9_-]{86}$/u.test(ticket.signature)) {
+      (claim.expiresAtMs as number) - (claim.issuedAtMs as number) < 1000 ||
+      (claim.expiresAtMs as number) - (claim.issuedAtMs as number) > 120000 ||
+      (claim.issuedAtMs as number) - now > 30000 ||
+      now - (claim.issuedAtMs as number) > 120000 ||
+      now >= (claim.expiresAtMs as number) ||
+      typeof (ticket as unknown as DatasetTicket).signature !== 'string' ||
+      !/^[A-Za-z0-9_-]{86}$/u.test((ticket as unknown as DatasetTicket).signature as string)) {
     refusal('DATASET_ADMIN_DELEGATION_CLAIM_INVALID', 403);
   }
   // This is a fast local format/scope check, NOT signature verification.
   // Only the sidecar holding the issuer PUBLIC key may authenticate it.
-  return ticket;
+  return ticket as unknown as DatasetTicket;
 }
-async function readBoundedJson(response) {
+/** The parts of a fetch Response this module reads. */
+interface FetchResponse {
+  status: number;
+  body?: {
+    getReader?: () => ReadableStreamDefaultReader<Uint8Array>;
+    cancel?: () => Promise<void>;
+  } | null;
+}
+/** The fetch this module calls, or a stand-in for it. */
+type FetchImpl = (url: string, init: Record<string, unknown>) => Promise<FetchResponse>;
+
+async function readBoundedJson(response: FetchResponse): Promise<unknown> {
   const reader = response.body?.getReader?.();
   if (!reader) refusal('DATASET_ADMIN_DELEGATION_RESPONSE_INVALID');
   let size = 0;
-  const parts = [];
+  const parts: Buffer[] = [];
   try {
     while (true) {
       const next = await reader.read();
@@ -101,7 +124,7 @@ async function readBoundedJson(response) {
       parts.push(Buffer.from(next.value));
     }
   } finally {
-    if (reader) await reader.cancel().catch(() => {});
+    if (reader) await reader.cancel().catch(() => undefined);
     reader?.releaseLock();
   }
   try { return JSON.parse(Buffer.concat(parts, size).toString('utf8')); }
@@ -113,8 +136,14 @@ async function readBoundedJson(response) {
  * ctx.meta is not considered an authority: the admin sidecar verifies the
  * Ed25519 signature, expected owner and unique PostgreSQL reservation.
  */
-async function createDelegatedDisposableDataset({
-  dataset, ticket, env = process.env, fetchImpl = globalThis.fetch, now = Date.now()
+export async function createDelegatedDisposableDataset({
+  dataset, ticket, env = process.env, fetchImpl = globalThis.fetch as unknown as FetchImpl, now = Date.now()
+}: {
+  dataset?: unknown;
+  ticket?: unknown;
+  env?: Env;
+  fetchImpl?: unknown;
+  now?: number;
 } = {}) {
   assertDisposableProvider(env);
   validateTicket(dataset, ticket, now);
@@ -127,15 +156,15 @@ async function createDelegatedDisposableDataset({
   }
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), 6000);
-  let response;
+  let response: FetchResponse;
   try {
-    response = await fetchImpl(ENDPOINT, {
+    response = await (fetchImpl as FetchImpl)(ENDPOINT, {
       method: 'POST', redirect: 'manual', signal: ctl.signal,
       headers: {'content-type': 'application/json'},
       body: payload
     });
     if (response.status !== 200) {
-      if (response.body?.cancel) await response.body.cancel().catch(() => {});
+      if (response.body?.cancel) await response.body.cancel().catch(() => undefined);
       refusal(response.status === 409 ? 'DATASET_ADMIN_DELEGATION_CONFLICT' :
         response.status === 403 ? 'DATASET_ADMIN_DELEGATION_REJECTED' :
           'DATASET_ADMIN_DELEGATION_UNAVAILABLE',
@@ -151,13 +180,10 @@ async function createDelegatedDisposableDataset({
       strategy: 'isolated_claim_admin_disposable'
     });
   } catch (error) {
-    if (typeof error?.code === 'string' &&
-        error.code.startsWith('DATASET_ADMIN_DELEGATION_')) throw error;
+    if (typeof (error as RefusalError | null)?.code === 'string' &&
+        ((error as RefusalError).code as string).startsWith('DATASET_ADMIN_DELEGATION_')) throw error;
     refusal('DATASET_ADMIN_DELEGATION_UNAVAILABLE');
   } finally {
     clearTimeout(timer);
   }
 }
-module.exports = {
-  assertDisposableProvider, validateTicket, createDelegatedDisposableDataset
-};

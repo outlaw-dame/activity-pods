@@ -3,16 +3,16 @@
 const fs = require('fs');
 const path = require('path');
 
-const auth = fs.readFileSync(path.join(__dirname, '../services/core/auth.js'), 'utf8');
+const auth = fs.readFileSync(path.join(__dirname, '../services/core/auth.mts'), 'utf8');
 
-const identity = fs.readFileSync(path.join(__dirname, '../services/utils/signup-identity-provisioning.js'), 'utf8');
+const identity = fs.readFileSync(path.join(__dirname, '../services/utils/signup-identity-provisioning.mts'), 'utf8');
 
 // A regression guard on the real signup emitter, not a replacement lifecycle
 // handler. Registration consumers are distributed over separate service groups
 // and must resolve the correct RDF dataset from their own WebID parameters.
 describe('cross-replica Solid signup event context', () => {
   test('publishes exactly one canonical registration event with cleared routing metadata', () => {
-    expect(auth).toContain("require('../utils/signup-identity-provisioning')");
+    expect(auth).toContain("import { provisionSignupIdentity } from '../utils/signup-identity-provisioning.mts';");
     expect(auth).toContain('return provisionSignupIdentity.call(this, ctx, {');
     const emits = [...(auth + identity).matchAll(/ctx\.emit\(\s*['"]auth\.registered['"]/g)];
     expect(emits).toHaveLength(1);

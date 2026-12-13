@@ -8,7 +8,7 @@ import {openHostedNativeSql} from './account-reservation-authority.mjs';
 import {openHostedNativeSaiReader} from './hosted-native-sai-reader.mjs';
 import {hostedSpecialRightsEvidenceScope,queryHostedNativeSaiEvidence,verifyHostedNativeSaiEvidence} from './native-sai-pg-consent-attestor.mjs';
 import manifest from '../hosted-sai-manifest.js';
-import coordinator from '../../services/utils/atproto-account-coordinator-client.js';
+import coordinator from '../../services/utils/atproto-account-coordinator-client.mts';
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
 const USER=/^claimtest-[a-z0-9]{8,24}$/u;
 const READ_SCOPE='SELECT * FROM paper_account_reservation_proof.hosted_read_native_sai_scope($1,$2,$3,$4,$5,$6,$7)';

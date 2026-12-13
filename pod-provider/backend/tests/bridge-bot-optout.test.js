@@ -88,7 +88,7 @@ describe('default Bridgy Fed opt-out', () => {
   });
 
   test('runs after an ordinary signup, off its path', () => {
-    const source = fs.readFileSync(path.join(__dirname, '../services/utils/signup-identity-provisioning.js'), 'utf8');
+    const source = fs.readFileSync(path.join(__dirname, '../services/utils/signup-identity-provisioning.mts'), 'utf8');
     const call = source.indexOf("'user-settings-api.seedBridgeBotBlocks'");
     expect(call).toBeGreaterThan(source.indexOf("timing.log(this.logger, username, 'ok')"));
     // Not awaited, and its failure is caught.

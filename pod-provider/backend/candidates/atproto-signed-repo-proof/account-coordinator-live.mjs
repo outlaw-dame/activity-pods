@@ -13,11 +13,11 @@ import path from 'node:path';
 import {spawn} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {Pool} from 'pg';
-import client from '../../services/utils/atproto-account-coordinator-client.js';
+import client from '../../services/utils/atproto-account-coordinator-client.mts';
 import {createRequire} from 'node:module';
 const require=createRequire(import.meta.url);
 const {createDelegatedDisposableDataset}=require(
-  '../../services/utils/atproto-dataset-admin-delegation.js');
+  '../../services/utils/atproto-dataset-admin-delegation.mts');
 import {verifyDisposableDatasetClaim} from './dataset-admin-claim-service.mjs';
 
 const PHASE=process.argv[2];

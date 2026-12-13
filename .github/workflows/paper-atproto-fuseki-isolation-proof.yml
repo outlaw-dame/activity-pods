@@ -26,16 +26,16 @@ on:
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/**'
       - 'pod-provider/backend/services/core/triplestore.mts'
       - 'pod-provider/backend/services/core/dataset-provisioning.mts'
-      - 'pod-provider/backend/services/provider-capabilities.service.js'
-      - 'pod-provider/backend/services/unified-account-api.service.js'
+      - 'pod-provider/backend/services/provider-capabilities.service.mts'
+      - 'pod-provider/backend/services/unified-account-api.service.mts'
       - 'pod-provider/backend/services/unified-account.service.mts'
       - 'pod-provider/backend/services/accounts.service.mts'
-      - 'pod-provider/backend/services/utils/atproto-account-coordinator-client.js'
-      - 'pod-provider/backend/services/utils/atproto-account-coordinated-signup.js'
+      - 'pod-provider/backend/services/utils/atproto-account-coordinator-client.mts'
+      - 'pod-provider/backend/services/utils/atproto-account-coordinated-signup.mts'
       - 'pod-provider/backend/tests/authenticated-account-coordinator.test.js'
-      - 'pod-provider/backend/services/core/auth.js'
+      - 'pod-provider/backend/services/core/auth.mts'
       - 'pod-provider/backend/tests/auth-signup-durable-dataset-ticket.test.js'
-      - 'pod-provider/backend/services/utils/atproto-dataset-admin-delegation.js'
+      - 'pod-provider/backend/services/utils/atproto-dataset-admin-delegation.mts'
       - 'pod-provider/backend/services/solid/storage.mts'
       - 'pod-provider/backend/services/identitybindings.service.mts'
       - 'pod-provider/backend/services/sai/access-grants.mts'
@@ -114,21 +114,21 @@ jobs:
           node --check backend/candidates/atproto-signed-repo-proof/account-coordinator-issuer-http.mjs
           node --check backend/candidates/atproto-signed-repo-proof/account-coordinator-worker-http.mjs
           node --check backend/candidates/atproto-signed-repo-proof/account-coordinator-live.mjs
-          node --check backend/services/utils/atproto-account-coordinator-client.js
-          node --check backend/services/utils/atproto-account-coordinated-signup.js
-          node --check backend/services/unified-account-api.service.js
-          node --check backend/services/provider-capabilities.service.js
-          node --check backend/services/core/auth.js
           node --check backend/candidates/atproto-signed-repo-proof/account-reservation-child.mjs
           node --check backend/candidates/atproto-signed-repo-proof/account-reservation-live.mjs
           node --check backend/candidates/atproto-signed-repo-proof/dataset-admin-claim-service.mjs
           node --check backend/candidates/atproto-signed-repo-proof/dataset-admin-claim-child.mjs
           node --check backend/candidates/atproto-signed-repo-proof/dataset-admin-claim-live.mjs
           node --check backend/candidates/atproto-signed-repo-proof/dataset-admin-ordinary-client-child.mjs
-          node --check backend/services/utils/atproto-dataset-admin-delegation.js
           # node --check does not parse TypeScript, and dependencies are not
           # installed yet: check the service's syntax with its types removed.
           for file in \
+            backend/services/utils/atproto-account-coordinator-client.mts \
+            backend/services/utils/atproto-account-coordinated-signup.mts \
+            backend/services/unified-account-api.service.mts \
+            backend/services/provider-capabilities.service.mts \
+            backend/services/core/auth.mts \
+            backend/services/utils/atproto-dataset-admin-delegation.mts \
             backend/services/core/dataset-provisioning.mts \
             backend/services/unified-account.service.mts \
             backend/services/accounts.service.mts; do

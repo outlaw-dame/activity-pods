@@ -143,7 +143,7 @@ describe('PodContainerBootstrapMiddleware', () => {
 
 describe('signup timing', () => {
   test('records each step once and logs one line without email', () => {
-    const { createSignupTiming } = require('../services/utils/signup-identity-provisioning');
+    const { createSignupTiming } = require('../services/utils/signup-identity-provisioning.mts');
     let t = 1000;
     const timing = createSignupTiming({ enabled: true, now: () => t });
     t = 1200;

@@ -20,9 +20,9 @@ on:
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-claim-codec.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-native-claim-wire.mjs'
       - 'pod-provider/backend/utils/paper-*.js'
-      - 'pod-provider/backend/services/utils/atproto-account-coordinator-client.js'
-      - 'pod-provider/backend/services/utils/atproto-dataset-admin-delegation.js'
-      - 'pod-provider/backend/services/utils/disposable-provider-identity.js'
+      - 'pod-provider/backend/services/utils/atproto-account-coordinator-client.mts'
+      - 'pod-provider/backend/services/utils/atproto-dataset-admin-delegation.mts'
+      - 'pod-provider/backend/services/utils/disposable-provider-identity.mts'
       - '.github/workflows/paper-hosted-helper-image.yml'
   push:
     branches: ['feat/paper-hosted-staging-release-mode']
@@ -36,9 +36,9 @@ on:
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-claim-codec.mjs'
       - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-native-claim-wire.mjs'
       - 'pod-provider/backend/utils/paper-*.js'
-      - 'pod-provider/backend/services/utils/atproto-account-coordinator-client.js'
-      - 'pod-provider/backend/services/utils/atproto-dataset-admin-delegation.js'
-      - 'pod-provider/backend/services/utils/disposable-provider-identity.js'
+      - 'pod-provider/backend/services/utils/atproto-account-coordinator-client.mts'
+      - 'pod-provider/backend/services/utils/atproto-dataset-admin-delegation.mts'
+      - 'pod-provider/backend/services/utils/disposable-provider-identity.mts'
       - '.github/workflows/paper-hosted-helper-image.yml'
   workflow_dispatch:
 permissions:

@@ -3,22 +3,17 @@ import moleculer from 'moleculer';
 import urlJoin from 'url-join';
 import fetch from 'node-fetch';
 import { podDatasetNameProblem } from '../../utils/pod-dataset-name.mts';
+import { createDelegatedDisposableDataset } from '../utils/atproto-dataset-admin-delegation.mts';
 
 const { MoleculerError } = moleculer.Errors;
 
-// config/config.js and services/utils/atproto-dataset-admin-delegation.js are still CommonJS.
+// config/config.js is still CommonJS.
 const require = createRequire(import.meta.url);
 const CONFIG = require('../../config/config.js') as {
   SPARQL_ENDPOINT: string;
   JENA_USER: string;
   JENA_PASSWORD: string;
   TRIPLESTORE_MIRROR: unknown;
-};
-const { createDelegatedDisposableDataset } = require('../utils/atproto-dataset-admin-delegation.js') as {
-  createDelegatedDisposableDataset: (args: {
-    dataset: string;
-    ticket: unknown;
-  }) => Promise<{ idempotent?: boolean; strategy?: string }>;
 };
 
 const WEBACL_GRAPH = 'http://semapps.org/webacl';

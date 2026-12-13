@@ -9,7 +9,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const mode = require('../utils/paper-release-mode');
-const provider = require('../services/provider-capabilities.service');
+const provider = require('../services/provider-capabilities.service.mts').ProviderCapabilitiesService;
 
 const savedEnv = { ...process.env };
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'paper-hosted-grant-'));
@@ -179,6 +179,15 @@ test('signed hosted staging still rejects wrong users, origins, apps, scopes, re
     'durable_account_policy_unsafe');
 });
 
+test('a durable grant request without its protocol list is turned down, not crashed', () => {
+  hosted();
+  for (const requestedProtocols of [undefined, null]) {
+    const result = authorize({ requestedProtocols });
+    assert.equal(result.allowed, false);
+    assert.equal(result.reasonCode, 'protocol_disabled');
+  }
+});
+
 test('removing hosted authorization closes the durable grant check immediately', () => {
   const file = hosted();
   assert.equal(authorize().allowed, true);
@@ -201,10 +210,10 @@ test('privileged ordinary provider or wrong Railway environment cannot issue a d
 test('hosted precompletion uses actual provider policy at each boundary and returns observation only',async()=>{
   hosted();
   process.env.APODS_ACCOUNT_REQUEST_FINGERPRINT_KEY=crypto.randomBytes(32).toString('base64url');
-  const api=require('../services/unified-account-api.service').methods;
-  const {prepareCoordinatedSignupGrant,fingerprint:fp}=require('../services/utils/atproto-account-coordinated-signup');
+  const api=require('../services/unified-account-api.service.mts').UnifiedAccountApiService.methods;
+  const {prepareCoordinatedSignupGrant,fingerprint:fp}=require('../services/utils/atproto-account-coordinated-signup.mts');
   const {makeHostedProviderPrecompletion}=await import('../candidates/atproto-signed-repo-proof/hosted-provider-precompletion.mjs');
-  const wire=require('../services/utils/atproto-account-coordinator-client');
+  const wire=require('../services/utils/atproto-account-coordinator-client.mts');
   const params={username,email:input().email,password:'synthetic-password-only',appClientId,
     redirectUri:input().redirectUri,idempotencyKey:input().idempotencyKey};
   const account=api.normalizeAccountCreateParams(params);
@@ -260,8 +269,8 @@ test('production capability discovery never advertises completed signup before r
 test('native continuation reauthenticates the original normalized account and never accepts historical receipt as owner proof',async()=>{
   hosted();
   process.env.APODS_ACCOUNT_REQUEST_FINGERPRINT_KEY=crypto.randomBytes(32).toString('base64url');
-  const api=require('../services/unified-account-api.service').methods;
-  const {fingerprint:fp}=require('../services/utils/atproto-account-coordinated-signup');
+  const api=require('../services/unified-account-api.service.mts').UnifiedAccountApiService.methods;
+  const {fingerprint:fp}=require('../services/utils/atproto-account-coordinated-signup.mts');
   const {makeHostedNativeAccountContinuation}=await import('../candidates/atproto-signed-repo-proof/hosted-native-account-continuation.mjs');
   const {createRequire}=require('node:module');
   const bcrypt=createRequire(require.resolve('@semapps/auth'))('bcrypt');
@@ -315,8 +324,8 @@ test('native continuation reauthenticates the original normalized account and ne
 test('hosted identity continuation reuses auth signup sequence, exact WebID, AP and managed ATProto without account recreation or tokens',async()=>{
   hosted();
   process.env.APODS_ACCOUNT_REQUEST_FINGERPRINT_KEY=crypto.randomBytes(32).toString('base64url');
-  const api=require('../services/unified-account-api.service').methods;
-  const {fingerprint:fp}=require('../services/utils/atproto-account-coordinated-signup');
+  const api=require('../services/unified-account-api.service.mts').UnifiedAccountApiService.methods;
+  const {fingerprint:fp}=require('../services/utils/atproto-account-coordinated-signup.mts');
   const {makeHostedIdentityContinuation}=await import('../candidates/atproto-signed-repo-proof/hosted-native-account-continuation.mjs');
   const sha=value=>crypto.createHash('sha256').update(value).digest('hex');
   const sign=value=>{const bytes=Buffer.from(JSON.stringify(value));return JSON.stringify({
@@ -428,8 +437,8 @@ test('hosted identity continuation reuses auth signup sequence, exact WebID, AP 
 test('explicit native recovery requires a fresh exact signed challenge and never reenters credential creation',async()=>{
   hosted();
   process.env.APODS_ACCOUNT_REQUEST_FINGERPRINT_KEY=crypto.randomBytes(32).toString('base64url');
-  const api=require('../services/unified-account-api.service').methods;
-  const {fingerprint:fp}=require('../services/utils/atproto-account-coordinated-signup');
+  const api=require('../services/unified-account-api.service.mts').UnifiedAccountApiService.methods;
+  const {fingerprint:fp}=require('../services/utils/atproto-account-coordinated-signup.mts');
   const {makeHostedNativeAccountContinuation}=await import('../candidates/atproto-signed-repo-proof/hosted-native-account-continuation.mjs');
   const params={username,email:input().email,password:'synthetic-native-password',appClientId,
     redirectUri:input().redirectUri,idempotencyKey:input().idempotencyKey};

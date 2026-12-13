@@ -4,7 +4,7 @@
  * No listener, raw credentials, caller-selected endpoint or account success.
  */
 import crypto from 'node:crypto';
-import wire from '../../services/utils/atproto-account-coordinator-client.js';
+import wire from '../../services/utils/atproto-account-coordinator-client.mts';
 import {digest,exact,matches,makeEnvelopeCodec} from './hosted-rpc-codec.mjs';
 import {verifyScopedDatasetClaim} from './dataset-claim-codec.mjs';
 

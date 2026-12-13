@@ -4,7 +4,7 @@
  * Exposes:
  *   POST /v1/usernames/check      (HTTP, public — full moderation pipeline, no availability check)
  *   GET  /v1/usernames/available  (HTTP, public — moderation + database availability check)
- *   username-moderation.assertSafe (internal — called from auth.js before.signup hook)
+ *   username-moderation.assertSafe (internal — called from auth.mts before.signup hook)
  *   username-moderation.check      (internal — raw pipeline result, no side effects)
  *   username-moderation.policyVersion
  *
@@ -468,7 +468,7 @@ export const UsernameModerationService = {
 
     // ── Internal: assert safe — throws MoleculerClientError on block ─────────
     /**
-     * Called from auth.js before.signup hook.
+     * Called from auth.mts before.signup hook.
      * Performs rate limiting (signup buckets), moderation pipeline, audit, review queue.
      * Throws on block or rate-limit exceeded.
      * Allows through on review (Phase 1) with async queue.

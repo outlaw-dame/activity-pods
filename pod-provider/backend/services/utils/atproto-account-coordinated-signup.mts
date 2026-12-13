@@ -1,5 +1,3 @@
-'use strict';
-
 /**
  * Actual unified-account HTTP action -> trusted disposable coordinator.
  * A public user can supply an app ID and credentials, NEVER a reservation
@@ -10,12 +8,91 @@
  * Solid/SAI/signed-CAR + hosted PDS post-seal verifier has been joined to
  * the same PostgreSQL completion compare-and-swap transaction.
  */
-const crypto = require('node:crypto');
-const {MoleculerError} = require('moleculer').Errors;
-const {parseSecret,reserveCoordinatedDataset,assertDisposable}
-  = require('./atproto-account-coordinator-client');
+import crypto from 'node:crypto';
+import moleculer from 'moleculer';
+import {parseSecret,reserveCoordinatedDataset,assertDisposable}
+  from './atproto-account-coordinator-client.mts';
 
-function deny(type,code=503){
+const {MoleculerError} = moleculer.Errors;
+
+/** The process environment, or the part of it these checks read. */
+type Env = Record<string, string | undefined>;
+/** Normalized unified-account parameters, as unified-account-api.normalizeAccountCreateParams answers them. */
+type AccountParams = Record<string, unknown> & { username?: unknown; email?: unknown };
+/** The protocols a signup asks for. */
+interface RequestedProtocols {
+  solid: boolean;
+  activitypub: boolean;
+  atproto: boolean;
+}
+/** The unified-account-api service methods this module uses. */
+export interface UnifiedAccountApi {
+  normalizeAccountCreateParams: (params: Record<string, unknown>) => AccountParams;
+  requestedProtocolsFromAccountParams: (params: AccountParams) => RequestedProtocols;
+  stableStringify: (value: unknown) => string;
+}
+/** The provider's account provisioning grant, as provider-capabilities answers it. */
+interface ProvisioningGrant {
+  allowed?: unknown;
+  approvedApp?: unknown;
+  verifiedUser?: unknown;
+  appClientId?: unknown;
+  username?: unknown;
+  requestFingerprint?: string;
+  idempotencyKey?: string;
+  dailyLimit?: unknown;
+  capabilityId?: unknown;
+}
+/** The parts of a Moleculer broker this module calls. */
+interface Broker {
+  call: (action: string, params: Record<string, unknown>, opts: Record<string, unknown>) => Promise<unknown>;
+}
+/** The parts of a Moleculer Context this module reads and writes. */
+export interface SignupContext {
+  broker: Broker;
+  params?: Record<string, unknown> | null;
+  meta: {
+    $headers?: Record<string, string | undefined>;
+    $statusCode?: number;
+    $responseHeaders?: Record<string, unknown>;
+  };
+}
+/** What unified-account.create answers, as far as the enrollment check reads it. */
+interface ProvisionedAccount {
+  webId?: unknown;
+  canonicalAccountId?: unknown;
+  solid?: { webId?: unknown } | null;
+  activitypub?: { actorId?: unknown } | null;
+  atproto?: { repoInitialized?: unknown } | null;
+}
+/** A process-local enrollment starter (candidates/provider-browser-enrollment-service.js). */
+type BeginEnrollment = (input: {
+  reservationId: string;
+  appClientId: unknown;
+  redirectUri: unknown;
+  username: unknown;
+  webId: string;
+  setCookie: (cookie: unknown) => void;
+}) => Promise<{ state?: unknown } | null | undefined>;
+/** A process-local browser signup transaction (candidates/browser-signup-transaction.js). */
+interface BrowserTransaction {
+  appClientId: unknown;
+  redirectUri: unknown;
+  bearer: string;
+  consume: (input: { cookie: unknown; origin: unknown; fingerprint: string }) => Promise<{
+    idempotencyKey: unknown;
+    challengeToken: unknown;
+  }>;
+}
+/** The coordinator reservation call, or a stand-in for it. */
+type ReserveImpl = (input: {
+  grant: ProvisioningGrant;
+  username: unknown;
+  appClientId: unknown;
+  env: Env;
+}) => Promise<{ ticket: unknown; admission: { reservationId: string } }>;
+
+function deny(type: string,code=503): never{
   throw new MoleculerError('New account requires trusted coordinator reconciliation',
     code,type,{retryable:false});
 }
@@ -27,14 +104,21 @@ const RESERVED_INPUT = Object.freeze([
   'accountProvisioning','reservationId','fenceToken','dailyLimit',
   'requestFingerprint','issuer','signedTicket'
 ]);
-function rejectUntrustedInput(params,normalized){
+export function rejectUntrustedInput(params: unknown,normalized: Record<string, unknown>): void{
   if (!params || typeof params!=='object' ||
       RESERVED_INPUT.some(key=>Object.prototype.hasOwnProperty.call(params,key)) ||
       Object.keys(normalized).some(key=>!ALLOWED_PARAMS.has(key))) {
     deny('ACCOUNT_COORDINATOR_INPUT_DENIED',400);
   }
 }
-function fingerprint({api,appClientId,redirectUri,accountParams,protocols,env}){
+export function fingerprint({api,appClientId,redirectUri,accountParams,protocols,env}: {
+  api: UnifiedAccountApi;
+  appClientId: unknown;
+  redirectUri: unknown;
+  accountParams: AccountParams;
+  protocols: RequestedProtocols;
+  env: Env;
+}): string{
   const secret=parseSecret(env.APODS_ACCOUNT_REQUEST_FINGERPRINT_KEY);
   const ordered=api.stableStringify({
     appClientId,redirectUri,account:accountParams,requestedProtocols:protocols
@@ -47,7 +131,11 @@ function fingerprint({api,appClientId,redirectUri,accountParams,protocols,env}){
 }
 // Shared provider-authenticated scope; do not let a caller inject a grant.
 // Snapshot the exact challenge/origin/request binding before awaited work.
-function prepareCoordinatedSignupGrant({ctx,api,env=process.env}){
+export function prepareCoordinatedSignupGrant({ctx,api,env=process.env}: {
+  ctx: SignupContext;
+  api: UnifiedAccountApi;
+  env?: Env;
+}){
   const accountParams=structuredClone(api.normalizeAccountCreateParams(ctx.params || {}));
   rejectUntrustedInput(ctx.params,accountParams);
   const headers=ctx.meta?.$headers || {};
@@ -86,21 +174,28 @@ function prepareCoordinatedSignupGrant({ctx,api,env=process.env}){
   const broker=ctx.broker;
   const authorize=async()=>{
     const grant=await broker.call('provider-capabilities.authorizeDurableAccountProvisioning',structuredClone(scope),
-      {timeout:5000,retries:0,meta:{}});
+      {timeout:5000,retries:0,meta:{}}) as ProvisioningGrant | null;
     if(grant?.allowed!==true || grant?.approvedApp!==true ||
        grant?.verifiedUser!==true || grant?.appClientId!==appClientId ||
        grant?.username!==scope.username ||
        grant?.requestFingerprint!==requestFingerprint ||
        grant?.idempotencyKey!==idempotencyKey)deny('ACCOUNT_COORDINATOR_AUTHORITY_MISMATCH');
-    return grant;
+    return grant as ProvisioningGrant;
   };
   return {accountParams,appClientId,redirectUri,authorize};
 }
 
-async function coordinatedDisposableSignup({
+export async function coordinatedDisposableSignup({
   ctx,api,env=process.env,
-  reserveImpl=reserveCoordinatedDataset, beginEnrollment, browserTransaction
-}={}){
+  reserveImpl=reserveCoordinatedDataset as unknown as ReserveImpl, beginEnrollment, browserTransaction
+}: {
+  ctx: SignupContext;
+  api: UnifiedAccountApi;
+  env?: Env;
+  reserveImpl?: ReserveImpl;
+  beginEnrollment?: BeginEnrollment;
+  browserTransaction?: BrowserTransaction;
+} = {} as never): Promise<{ state: string }>{
   assertDisposable(env);
   if (ctx.params?.browserSignupTransaction === true) {
     if (!browserTransaction || !beginEnrollment) deny('BROWSER_SIGNUP_UNAVAILABLE');
@@ -113,10 +208,10 @@ async function coordinatedDisposableSignup({
     const headers = ctx.meta?.$headers || {};
     const fp = fingerprint({ api, appClientId, redirectUri, accountParams: account,
       protocols: api.requestedProtocolsFromAccountParams(account), env });
-    let verified;
+    let verified: Awaited<ReturnType<BrowserTransaction['consume']>>;
     try { verified = await consume({ cookie: headers.cookie, origin: headers.origin, fingerprint: fp }); }
     catch { deny('BROWSER_SIGNUP_TRANSACTION_REFUSED',403); }
-    const privateContext = { broker: ctx.broker, params: { ...input, appClientId, redirectUri,
+    const privateContext: SignupContext = { broker: ctx.broker, params: { ...input, appClientId, redirectUri,
       idempotencyKey: verified.idempotencyKey,
       verification: { method: 'provider-signed', challengeToken: verified.challengeToken } },
       meta: { $headers: { authorization: 'Bearer ' + bearer, origin: headers.origin } } };
@@ -131,7 +226,7 @@ async function coordinatedDisposableSignup({
   // After this RPC is submitted, a lost acknowledgment could mean a
   // PostgreSQL reservation and signing fence have already committed.
   // Fail closed: NEVER repeat it with a new key or mint a second identity.
-  let ticket,admission;
+  let ticket: unknown,admission: { reservationId: string };
   try{
     const receipt=await reserveImpl({
       grant,username:accountParams.username,appClientId,env
@@ -139,13 +234,14 @@ async function coordinatedDisposableSignup({
     ticket=receipt.ticket;
     admission=receipt.admission;
   }catch(error){
-    if(error?.code==='ACCOUNT_COORDINATOR_CONFLICT') {
+    if((error as { code?: unknown } | null)?.code==='ACCOUNT_COORDINATOR_CONFLICT') {
       deny('ACCOUNT_COORDINATOR_RECONCILIATION_REQUIRED',409);
     }
     deny('ACCOUNT_COORDINATOR_RECONCILIATION_REQUIRED');
   }
 
-  let provisioned;
+  // The checks below still read it as possibly missing.
+  let provisioned: ProvisionedAccount;
   try{
     // Ticket is an explicit operation parameter, never Moleculer ctx.meta.
     // Grant is non-secret policy evidence and is separately checked by the
@@ -155,7 +251,7 @@ async function coordinatedDisposableSignup({
       accountCoordinatorAdmission:admission
     },{
       meta:{accountProvisioning:grant},timeout:120000,retries:0
-    });
+    }) as ProvisionedAccount;
   }catch(error){
     // The actual signup RPC may have created a WebID and a DID before its
     // transport failed. The PostgreSQL fence is intentionally retained.
@@ -171,11 +267,11 @@ async function coordinatedDisposableSignup({
           provisioned.atproto?.repoInitialized !== true) {
         deny('ACCOUNT_COORDINATOR_IDENTITY_MISMATCH');
       }
-      let enrollmentCookie;
+      let enrollmentCookie: unknown;
       const pending = await beginEnrollment({
         reservationId: admission.reservationId, appClientId, redirectUri,
         username: accountParams.username, webId,
-        setCookie(cookie) { enrollmentCookie = cookie; }
+        setCookie(cookie: unknown) { enrollmentCookie = cookie; }
       });
       if (pending?.state !== 'awaiting_consent' || typeof enrollmentCookie !== 'string') {
         deny('ACCOUNT_ENROLLMENT_UNAVAILABLE');
@@ -194,4 +290,6 @@ async function coordinatedDisposableSignup({
   // No 201, replay token, or completed reservation may be fabricated.
   deny('ACCOUNT_COMPLETION_ATTESTATION_PENDING');
 }
-module.exports={coordinatedDisposableSignup,prepareCoordinatedSignupGrant,rejectUntrustedInput,fingerprint};
+// The candidates import this module as one object (import signup from ...), as
+// they did while it was CommonJS.
+export default {coordinatedDisposableSignup,prepareCoordinatedSignupGrant,rejectUntrustedInput,fingerprint};

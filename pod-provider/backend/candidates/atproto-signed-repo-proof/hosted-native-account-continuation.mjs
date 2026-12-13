@@ -5,10 +5,10 @@
  */
 import crypto from 'node:crypto';
 import {createRequire} from 'node:module';
-import coordinator from '../../services/utils/atproto-account-coordinator-client.js';
-import signup from '../../services/utils/atproto-account-coordinated-signup.js';
+import coordinator from '../../services/utils/atproto-account-coordinator-client.mts';
+import signup from '../../services/utils/atproto-account-coordinated-signup.mts';
 import mode from '../../utils/paper-release-mode.js';
-import identity from '../../services/utils/signup-identity-provisioning.js';
+import identity from '../../services/utils/signup-identity-provisioning.mts';
 import {openHostedNativePodData} from './hosted-native-pod-data.mjs';
 const require=createRequire(import.meta.url);
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;

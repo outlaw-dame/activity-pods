@@ -24,7 +24,7 @@ import { enforceUserRateLimit } from '../utils/user-rate-limit.mts';
  *   list, add or remove that account's passkeys.
  * - Adding or removing a passkey needs a sign-in from the last 10 minutes (the session token's iat), is
  *   rate limited per account, and mails the owner, so a stolen session cannot quietly add a passkey of its
- *   own. An emailed password reset removes every passkey (services/core/auth.js).
+ *   own. An emailed password reset removes every passkey (services/core/auth.mts).
  * - Each challenge works once (utils/passkey-challenges.mts) and lapses after 2 minutes.
  * - A session started with a passkey carries cid, the passkey's digest; removing that passkey ends the
  *   sessions it started (middlewares/session-lifetime.mts checks cid through isCredentialActive).
@@ -522,7 +522,7 @@ export const PasskeysApiService = {
     },
 
     /**
-     * Removes every passkey of an account: after an emailed password reset (services/core/auth.js) and when the
+     * Removes every passkey of an account: after an emailed password reset (services/core/auth.mts) and when the
      * account is deleted (services/management.mts). Not reachable over HTTP.
      */
     removeAllForWebId: {

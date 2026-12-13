@@ -12,7 +12,7 @@
 
 ## Actual existing ActivityPods architecture and risks
 
-The current `backend/services/core/auth.js` uses `@semapps/auth` `AuthLocalService` with `accountsDataset=SEMAPPS_AUTH_ACCOUNTS_DATASET`; during signup it calls:
+The current `backend/services/core/auth.mts` uses `@semapps/auth` `AuthLocalService` with `accountsDataset=SEMAPPS_AUTH_ACCOUNTS_DATASET`; during signup it calls:
 - `username-moderation.assertSafe`, `dataset-provisioning.ensureSecureDataset`, `triplestore.dataset.exist`;
 - `auth.account.create`, `webid.createWebId`, `auth.account.attachWebId`, `ctx.emit('auth.registered')`;
 - keys readiness, `activitypub-provisioning.provisionForAccount`, optionally `atproto-provisioning.provisionForAccount`; followed by JWT issuance;

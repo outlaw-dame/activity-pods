@@ -5,7 +5,7 @@ on:
     paths:
       - '.github/workflows/paper-atproto-provider-repo-gate.yml'
       - 'pod-provider/backend/services/core/atproto-provisioning.mts'
-      - 'pod-provider/backend/services/unified-account-api.service.js'
+      - 'pod-provider/backend/services/unified-account-api.service.mts'
       - 'pod-provider/backend/utils/atproto-managed-repo-proof-policy.mts'
       - 'pod-provider/backend/tests/atproto-managed-repo-boundary.test.cjs'
       - 'pod-provider/backend/tests/support/require-with-stubs.cjs'
@@ -14,7 +14,7 @@ on:
     paths:
       - '.github/workflows/paper-atproto-provider-repo-gate.yml'
       - 'pod-provider/backend/services/core/atproto-provisioning.mts'
-      - 'pod-provider/backend/services/unified-account-api.service.js'
+      - 'pod-provider/backend/services/unified-account-api.service.mts'
       - 'pod-provider/backend/utils/atproto-managed-repo-proof-policy.mts'
       - 'pod-provider/backend/tests/atproto-managed-repo-boundary.test.cjs'
       - 'pod-provider/backend/tests/support/require-with-stubs.cjs'
@@ -43,7 +43,8 @@ jobs:
           # installed: check the service's syntax with its types removed.
           node -e "const m=require('node:module');const fs=require('fs');const f=process.argv[1];fs.writeFileSync('/tmp/chk.mjs',m.stripTypeScriptTypes(fs.readFileSync(f,'utf8')))" pod-provider/backend/services/core/atproto-provisioning.mts
           node --check /tmp/chk.mjs
-          node --check pod-provider/backend/services/unified-account-api.service.js
+          node -e "const m=require('node:module');const fs=require('fs');const f=process.argv[1];fs.writeFileSync('/tmp/chk.mjs',m.stripTypeScriptTypes(fs.readFileSync(f,'utf8')))" pod-provider/backend/services/unified-account-api.service.mts
+          node --check /tmp/chk.mjs
           node -e "require('./pod-provider/backend/utils/atproto-managed-repo-proof-policy.mts')"
           node --check pod-provider/backend/tests/atproto-managed-repo-boundary.test.cjs
       - name: Prove provider capability and release-fuse invariants

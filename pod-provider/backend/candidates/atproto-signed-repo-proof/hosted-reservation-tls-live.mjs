@@ -14,7 +14,7 @@ import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import mode from '../../utils/paper-release-mode.js';
 import providerScope from '../../utils/paper-deployment-scope.js';
-import wire from '../../services/utils/atproto-account-coordinator-client.js';
+import wire from '../../services/utils/atproto-account-coordinator-client.mts';
 import { createHostedIssuerRequest, verifyHostedIssuerResponse } from './hosted-claim-issuer-protocol.mjs';
 import { createHostedReserveRequest,verifyHostedReserveResponse,createHostedConsumeRequest,verifyHostedConsumeResponse } from './hosted-coordinator-protocol.mjs';
 import { verifyScopedDatasetClaim,verifyScopedDatasetClaimMaterial } from './dataset-claim-codec.mjs';

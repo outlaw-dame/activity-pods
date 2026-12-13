@@ -2,7 +2,7 @@
  * The calling protocol chooses fixed domains and supplies its own refusal.
  */
 import crypto from 'node:crypto';
-import wire from '../../services/utils/atproto-account-coordinator-client.js';
+import wire from '../../services/utils/atproto-account-coordinator-client.mts';
 export const digest = raw => crypto.createHash('sha256').update(raw,'utf8').digest('hex');
 export function exact(value,keys){
   return value!==null && typeof value==='object' && Object.getPrototypeOf(value)===Object.prototype &&

@@ -7,7 +7,7 @@ import {verifyStableManagedGenesis,loadHostedManagedGenesisRoleConfig} from './h
 import {createFixedOriginPlcHttpsRequester} from './fixed-origin-pds-https.mjs';
 import {openHostedNativeSql} from './account-reservation-authority.mjs';
 import {openHostedProtectedRdf} from './hosted-protected-rdf-runtime.mjs';
-import coordinator from '../../services/utils/atproto-account-coordinator-client.js';
+import coordinator from '../../services/utils/atproto-account-coordinator-client.mts';
 import crypto from 'node:crypto';
 import mode from '../../utils/paper-release-mode.js';
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u,DID=/^did:plc:[a-z2-7]{24}$/u;

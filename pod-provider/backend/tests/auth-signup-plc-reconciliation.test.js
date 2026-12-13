@@ -4,11 +4,11 @@ const path = require('node:path');
 const { mustPreserveFailedSignup } = require('../utils/account-signup-rollback-policy.mts');
 
 const signupSource = () => fs.readFileSync(
-  path.join(__dirname, '../services/core/auth.js'), 'utf8'
+  path.join(__dirname, '../services/core/auth.mts'), 'utf8'
 );
 
 const identitySource = () => fs.readFileSync(
-  path.join(__dirname, '../services/utils/signup-identity-provisioning.js'), 'utf8'
+  path.join(__dirname, '../services/utils/signup-identity-provisioning.mts'), 'utf8'
 );
 
 describe('irreversible PLC signup rollback safety', () => {

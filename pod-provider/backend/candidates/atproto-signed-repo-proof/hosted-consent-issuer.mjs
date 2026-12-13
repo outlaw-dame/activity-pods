@@ -4,7 +4,7 @@
  */
 import {loadHostedProviderRoleConfig} from './hosted-provider-role-config.mjs';
 import {openHostedNativeSql} from './account-reservation-authority.mjs';
-import coordinator from '../../services/utils/atproto-account-coordinator-client.js';
+import coordinator from '../../services/utils/atproto-account-coordinator-client.mts';
 const SQL='SELECT paper_account_reservation_proof.hosted_begin_session_owner_consent($1,$2,$3,$4,$5) AS ok';
 function deny(){throw Object.assign(Error('Hosted pending owner consent requires reconciliation'),{code:'HOSTED_CONSENT_ISSUER_REFUSED',retryable:false});}
 export function loadHostedConsentIssuerConfig(){

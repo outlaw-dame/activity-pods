@@ -20,7 +20,7 @@ import {listenHostedPeer} from './hosted-peer-https.mjs';
 import deploymentScopeModule from '../../utils/paper-deployment-scope.js';
 const { deploymentScope } = deploymentScopeModule;
 import crypto from 'node:crypto';
-import wire from '../../services/utils/atproto-account-coordinator-client.js';
+import wire from '../../services/utils/atproto-account-coordinator-client.mts';
 
 // Provider scope bound into every reservation row and HMAC.
 const FP = /^[a-f0-9]{64}$/u;

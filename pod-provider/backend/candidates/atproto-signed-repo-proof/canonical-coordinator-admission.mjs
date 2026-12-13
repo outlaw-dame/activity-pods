@@ -3,7 +3,7 @@ import deploymentScopeModule from '../../utils/paper-deployment-scope.js';
 const { isHostedStaging } = releaseMode;
 const { deploymentScope } = deploymentScopeModule;
 import crypto from 'node:crypto';
-import wire from '../../services/utils/atproto-account-coordinator-client.js';
+import wire from '../../services/utils/atproto-account-coordinator-client.mts';
 import lifecycle from '../postgres-account-lifecycle.js';
 import { assertRestrictedV4BridgeLogin } from './pg-v4-bridge-role-admission.mjs';
 

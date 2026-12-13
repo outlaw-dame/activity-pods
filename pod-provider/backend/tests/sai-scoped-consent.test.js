@@ -36,7 +36,7 @@ test('owner review is read only; fresh commit refuses changed document, selectio
   try{
     const {ctx,call,changeEpoch}=fixture();
     let resolved=manifest;
-    const resolve=jest.fn(async()=>structuredClone(resolved));
+    const resolve=jest.fn(async()=>JSON.parse(JSON.stringify(resolved)));
     const flow=makeNativeScopedConsentFlow(resolve);
     const reviewed=await flow.review(ctx,selection);
     expect(reviewed).toMatchObject({owner,resourceUri:resource,appUri:app,approvedModes:['acl:Read']});
@@ -46,7 +46,7 @@ test('owner review is read only; fresh commit refuses changed document, selectio
     expect(resolve).toHaveBeenCalledTimes(2);
     expect(call.mock.calls.find(([action,params])=>action==='triplestore.query'&&params.query.startsWith('SELECT ?present'))[1].query)
       .toContain(reviewed.reviewDigest);
-    resolved=structuredClone(manifest);resolved.groups[0].needs[0].classUri='https://shapes.example/Changed';
+    resolved=JSON.parse(JSON.stringify(manifest));resolved.groups[0].needs[0].classUri='https://shapes.example/Changed';
     await expect(flow.commit(ctx,selection,reviewed.reviewDigest,false)).rejects.toMatchObject({code:403});
     resolved=manifest;
     await expect(flow.commit(ctx,{...selection,needUri:app+'#unknown'},reviewed.reviewDigest,false)).rejects.toMatchObject({code:403});

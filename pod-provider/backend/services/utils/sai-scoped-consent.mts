@@ -5,13 +5,13 @@ import {disposableApp} from './sai-scoped-release.mts';
 import type {ApprovedScopedNeed} from './sai-scoped-transaction.mts';
 
 const require=createRequire(import.meta.url);
-type Need={uri:string;shapeTreeUri:string;shapeUri:string;classUri:string;accessModes:string[];scope:string};
-type Manifest={appUri:string;groups:{uri:string;necessity:string;rights:string[];needs:Need[]}[]};
+interface Need {uri:string;shapeTreeUri:string;shapeUri:string;classUri:string;accessModes:string[];scope:string}
+interface Manifest {appUri:string;groups:{uri:string;necessity:string;rights:string[];needs:Need[]}[]}
 const {normalizeHostedManifest}=require('../../candidates/hosted-sai-manifest.js') as {
   normalizeHostedManifest:(value:unknown,scope:{appUri:string})=>{manifest:Manifest;requirements:{revision:string}}
 };
 type Resolver=(appUri:string)=>Promise<unknown>;
-type Selection={groupUri:string;needUri:string};
+interface Selection {groupUri:string;needUri:string}
 function deny():never{throw new Error('Scoped consent review refused');}
 function selectionOf(value:unknown):Selection{
   if(!value||typeof value!=='object'||Object.getPrototypeOf(value)!==Object.prototype||

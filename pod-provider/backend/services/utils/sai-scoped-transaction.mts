@@ -535,11 +535,11 @@ export function compileImmutableAccessGrantCandidate(items:AccessGrantItems,gran
   return immutableAccessGrantParts(items,grantedAt).plan;
 }
 
-interface ScopedRegistryIdentity {
+export interface ScopedRegistryIdentity {
   owner:string;storageRoot:string;registrySetUri:string;agentRegistryUri:string;
   appRegistrationUri:string;grantee:string;groupUri:string;
 }
-interface ScopedRegistryPrevious {revision:number;accessGrantUri:string|null}
+export interface ScopedRegistryPrevious {revision:number;accessGrantUri:string|null}
 const selectionGraph='<urn:apods:sai:scoped-registry-selections:v1>';
 function registryIdentity(input:ScopedRegistryIdentity){
   const owner=checkedIri(input.owner),root=within(owner,input.storageRoot).replace(/\/$/u,'');
@@ -549,6 +549,17 @@ function registryIdentity(input:ScopedRegistryIdentity){
     owner===grantee||new Set([registrySet,agentRegistry,registration]).size!==3)deny();
   const state=term(ns+'registry-selection:'+hash([owner,root,grantee,group]));
   return {owner,root,registrySet,agentRegistry,registration,grantee,group,state};
+}
+/** One bounded read of the exact managed subject; never filter out damage
+ * and mistake it for an absent predecessor. Identity terms are derived by
+ * the same validation path as the conditional mutation. */
+export function scopedRegistrySelectionReadQuery(input:ScopedRegistryIdentity){
+  const i=registryIdentity(input);
+  return Object.freeze({
+    query:'SELECT ?p ?o WHERE { '+graph(selectionGraph,i.state+' ?p ?o .')+' } LIMIT 11',
+    identity:Object.freeze({owner:i.owner,storageRoot:i.root,registrySetUri:i.registrySet,
+      agentRegistryUri:i.agentRegistry,appRegistrationUri:i.registration,grantee:i.grantee,accessNeedGroup:i.group})
+  });
 }
 function registryMembership(i:ReturnType<typeof registryIdentity>){
   const o=term(i.owner),rs=term(i.registrySet),ar=term(i.agentRegistry),r=term(i.registration),a=term(i.grantee);

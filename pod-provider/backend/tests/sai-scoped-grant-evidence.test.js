@@ -194,3 +194,24 @@ test('private grant registry selection binds exact registration, immutable curre
   expect(()=>compileScopedRegistryReplacement(items,at,{...reg,appRegistrationUri:'https://foreign.example/app'},previous)).toThrow();
   expect(()=>compileScopedRegistryReplacement(items,at,reg,{revision:1,accessGrantUri:plan.accessGrantUri})).toThrow();
 });
+
+test('registry predecessor read refuses mixed identity, missing fields and contradictory selection state',async()=>{
+  const {readScopedRegistrySelection}=require('../services/utils/sai-scoped-execution.mts');
+  const reg={owner,storageRoot:root,registrySetUri:evidence.registrySetUri,agentRegistryUri:root+'/agents',
+    appRegistrationUri:root+'/app-registration',grantee,groupUri:grantee+'#group'};
+  const prefix='urn:apods:sai:mutation:v1:';
+  const grant=root+'/sai-access-grant-version-'+'a'.repeat(64);
+  const fields={owner,storageRoot:root,registrySetUri:reg.registrySetUri,agentRegistryUri:reg.agentRegistryUri,
+    appRegistrationUri:reg.appRegistrationUri,grantee,accessNeedGroup:reg.groupUri,accessGrantUri:grant};
+  const rows=[...Object.entries(fields).map(([k,v])=>({p:uri(prefix+k),o:uri(v)})),
+    {p:uri(prefix+'revision'),o:lit(1,'integer')},{p:uri(prefix+'selectionStatus'),o:lit('selected','string')}];
+  const store={select:jest.fn().mockResolvedValue(rows),update:jest.fn()};
+  await expect(readScopedRegistrySelection(store,reg)).resolves.toEqual({revision:1,accessGrantUri:grant});
+  expect(store.select.mock.calls[0][0]).toContain('LIMIT 11');
+  expect(store.update).not.toHaveBeenCalled();
+  for(const bad of [rows.slice(1),[...rows,rows[0]],rows.map(r=>r.p.value===prefix+'grantee'?{...r,o:uri('https://foreign.example/app')}:r),
+    rows.map(r=>r.p.value===prefix+'selectionStatus'?{...r,o:lit('withdrawn','string')}:r)]){
+    await expect(readScopedRegistrySelection({select:async()=>bad},reg)).rejects.toThrow();
+  }
+  await expect(readScopedRegistrySelection({select:async()=>[]},reg)).resolves.toEqual({revision:0,accessGrantUri:null});
+});

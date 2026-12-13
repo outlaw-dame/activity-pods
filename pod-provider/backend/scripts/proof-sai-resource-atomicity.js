@@ -11,7 +11,7 @@ const { createStoreClient } = require('../utils/triplestore-mirror.mts');
 const { nativeMembershipWhere } = require('../services/utils/sai-native-membership.mts');
 const { beginScopedEpoch, finishScopedEpoch, readScopedEpoch } = require('../services/utils/sai-scoped-epoch.mts');
 const { compileScopedTransaction, compileScopedDelegationPolicy, compileScopedDelegatedGrant, compileImmutableScopedGrantCandidate, compileImmutableAccessGrantCandidate, compileScopedRegistryReplacement, compileScopedRegistryWithdrawal } = require('../services/utils/sai-scoped-transaction.mts');
-const { executeScopedTransaction, readScopedOutcome, prepareScopedTransaction, runScopedRequest, readScopedRevocationEvidence, readScopedGrantEvidence, executeImmutableCandidate, readImmutableCandidateOutcome } = require('../services/utils/sai-scoped-execution.mts');
+const { executeScopedTransaction, readScopedOutcome, prepareScopedTransaction, runScopedRequest, readScopedRevocationEvidence, readScopedGrantEvidence, executeImmutableCandidate, readImmutableCandidateOutcome, readScopedRegistrySelection } = require('../services/utils/sai-scoped-execution.mts');
 
 const store = createStoreClient({
   url: process.env.STORE_URL || 'http://127.0.0.1:3040/',
@@ -390,6 +390,7 @@ async function consentPrepare(){
   assert.equal(changedTime.accessGrantUri,envelope.accessGrantUri);
   assert.equal(await executeImmutableCandidate(executionStore,changedTime),'reconciliation-required');
   // A genuine current grant is insufficient without exact native app registration.
+  assert.deepEqual(await readScopedRegistrySelection(executionStore,registryIdentity),{revision:0,accessGrantUri:null});
   assert.equal(await executeImmutableCandidate(executionStore,registrySelection),'not-admitted');
   await update('INSERT DATA { '+nativeAgentLink+' '+nativeRegistrationLink+' '+agentRegistry+
     ' a interop:AgentRegistry . '+appRegistration+' a interop:ApplicationRegistration ; interop:registeredBy '+iri(owner)+
@@ -401,6 +402,11 @@ async function consentPrepare(){
   const lostRegistry={...executionStore,update:async q=>{await update(q);throw Error('lost selection acknowledgement');}};
   assert.equal(await executeImmutableCandidate(lostRegistry,registrySelection),'recorded-current');
   assert.equal(await executeImmutableCandidate(executionStore,registrySelection),'recorded-current');
+  assert.deepEqual(await readScopedRegistrySelection(executionStore,registryIdentity),{revision:1,accessGrantUri:envelope.accessGrantUri});
+  const extra=iri(registrySelection.selectionUri)+' proof:foreign "preserve" .';
+  await update('INSERT DATA { GRAPH '+selectionGraph+' { '+extra+' } }');
+  await assert.rejects(readScopedRegistrySelection(executionStore,registryIdentity));
+  await update('DELETE DATA { GRAPH '+selectionGraph+' { '+extra+' } }');
   assert.equal(await ask(appRegistration+' interop:hasAccessGrant '+iri(envelope.accessGrantUri)),false);
   assert.equal(await ask(appRegistration+' interop:hasAccessGrant proof:unrelated'),true);
 }
@@ -434,16 +440,19 @@ async function consentVerify(){
   assert.equal(await executeImmutableCandidate(executionStore,replacement),'recorded-current');
   assert.equal(await readImmutableCandidateOutcome(executionStore,registrySelection),'recorded-not-current');
   const next=compileScopedRegistryReplacement([envelopeItems[1]],'2026-12-12T00:00:02.000Z',registryIdentity,
-    {revision:1,accessGrantUri:envelope.accessGrantUri});
+    await readScopedRegistrySelection(executionStore,registryIdentity));
   await update('DELETE DATA { '+nativeRegistrationLink+' }');
   assert.equal(await executeImmutableCandidate(executionStore,next),'not-admitted');
   await update('INSERT DATA { '+nativeRegistrationLink+' }');
   assert.equal(await executeImmutableCandidate(executionStore,next),'recorded-current');
   assert.equal(await executeImmutableCandidate(executionStore,registrySelection),'recorded-not-current');
-  const withdrawn=compileScopedRegistryWithdrawal(registryIdentity,{revision:2,accessGrantUri:replacement.accessGrantUri});
+  const previous=await readScopedRegistrySelection(executionStore,registryIdentity);
+  assert.deepEqual(previous,{revision:2,accessGrantUri:replacement.accessGrantUri});
+  const withdrawn=compileScopedRegistryWithdrawal(registryIdentity,previous);
   await update('DELETE DATA { '+nativeRegistrationLink+' }');
   assert.equal(await executeImmutableCandidate(executionStore,withdrawn),'recorded-current');
   assert.equal(await readImmutableCandidateOutcome(executionStore,next),'recorded-not-current');
+  assert.deepEqual(await readScopedRegistrySelection(executionStore,registryIdentity),{revision:3,accessGrantUri:null});
   assert.equal(await ask('GRAPH '+selectionGraph+' { '+iri(withdrawn.selectionUri)+' <urn:apods:sai:mutation:v1:accessGrantUri> ?grant }'),false);
   assert.equal(await ask(appRegistration+' interop:hasAccessGrant proof:unrelated'),true);
   assert.equal(await readImmutableCandidateOutcome(executionStore,replacement),'recorded-current');

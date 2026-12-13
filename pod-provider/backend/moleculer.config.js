@@ -1,7 +1,12 @@
 const { WebAclMiddleware, CacherMiddleware } = require('@semapps/webacl');
 const { ObjectsWatcherMiddleware } = require('@semapps/sync');
 const { AccountEnrollmentMiddleware } = require('./middlewares/account-enrollment.mts');
+const { UsernameCaseMiddleware } = require('./middlewares/username-case.mts');
+const { AccountRouteGuardsMiddleware } = require('./middlewares/account-route-guards.mts');
+const { SessionLifetimeMiddleware } = require('./middlewares/session-lifetime.mts');
 const { AppControlMiddleware } = require('./middlewares/app-control.mts');
+const { ScopedAuthorizationCacheMiddleware } = require('./middlewares/sai-scoped-cache.mts');
+const { ScopedLifecycleAccessMiddleware } = require('./middlewares/sai-scoped-lifecycle-access.mts');
 const { LdpWritePermissionsMiddleware } = require('./middlewares/ldp-write-permissions.mts');
 const RemoteFetchRouterMiddleware = require('./middlewares/remote-fetch-router');
 const { SanitizeStatusMessageMiddleware } = require('./middlewares/sanitize-status-message.mts');
@@ -21,6 +26,7 @@ const { SearchConsentMiddleware } = require('./middlewares/search-consent.mts');
 const { QuotePostsMiddleware } = require('./middlewares/quote-posts.mts');
 const { ActorMetadataMiddleware } = require('./middlewares/actor-metadata.mts');
 const { ActorMainKeyMiddleware } = require('./middlewares/actor-main-key.mts');
+const { FederationWireReadMiddleware } = require('./middlewares/federation-wire-read.mts');
 const AuthorAttributionMiddleware = require('./middlewares/author-attribution');
 const { Fep4adbMiddleware } = require('./middlewares/fep-4adb.mts');
 const { Fep5bf0CollectionViewsMiddleware } = require('./middlewares/fep-5bf0-collection-views.mts');
@@ -33,6 +39,7 @@ const { AdspLocalOntologyRegistrationMiddleware } = require('./middlewares/adsp-
 const { ActorBindingMiddleware } = require('./middlewares/actor-binding.mts');
 const { InboundEmbedCheckMiddleware } = require('./middlewares/inbound-embed-check.mts');
 const { BlockEnforcementMiddleware } = require('./middlewares/block-enforcement.mts');
+const { PodContainerBootstrapMiddleware } = require('./middlewares/pod-container-bootstrap.mts');
 const { createPhase8Tier1Instrumentation } = require('./lib/apdm-phase8-tier1-instrumentation');
 const { createPhase11QueryAttribution } = require('./lib/apdm-phase11-query-attribution');
 const { createFanoutCallPathProfile } = require('./lib/apdm-fanout-call-path-profile.mts');
@@ -148,6 +155,8 @@ function createPodCellMiddlewares() {
     ActorMetadataMiddleware(),
     // Other servers see the Pod's key at <actor>#main-key, as Mastodon publishes it (Bonfire needs this form).
     ActorMainKeyMiddleware(),
+    // Other servers read posts with the full public address and a published date, as Mastodon serves them.
+    FederationWireReadMiddleware(),
     AuthorAttributionMiddleware(),
     Fep4adbMiddleware(),
     Fep5bf0CollectionViewsMiddleware(CONFIG.BASE_URL),
@@ -167,7 +176,9 @@ function createPodCellMiddlewares() {
     RemoteFetchRouterMiddleware({ baseUrl: CONFIG.BASE_URL }),
     // Last, so it wraps outermost: an activity from a blocked actor is dropped before any other inbox
     // middleware does work for it. Off switch: POD_BLOCK_ENFORCEMENT=false.
-    BlockEnforcementMiddleware()
+    BlockEnforcementMiddleware(),
+    ScopedAuthorizationCacheMiddleware(),
+    ScopedLifecycleAccessMiddleware()
   );
 
   // Keep APDM measurement entirely opt-in. Phase 8 is installed first so
@@ -194,7 +205,14 @@ const actionCacheKind =
       : 'scan'
     : 'none';
 // Apply on every broker that may host auth actions, including distributed cells.
+// Usernames are case-insensitive: lowercase them before signup, login and account lookups.
+middlewares.push(UsernameCaseMiddleware());
+middlewares.push(AccountRouteGuardsMiddleware({ ownUrls: [CONFIG.FRONTEND_URL, CONFIG.BASE_URL] }));
+middlewares.push(SessionLifetimeMiddleware());
 middlewares.push(AccountEnrollmentMiddleware());
+// Apply on every broker that may host ldp.registry: a new Pod's containers are created level by level in parallel
+// instead of one at a time, which was most of the signup wait. Off switch: POD_PARALLEL_CONTAINER_BOOTSTRAP=false.
+middlewares.push(PodContainerBootstrapMiddleware());
 // Apply on every broker: any action may set ctx.meta.$statusMessage, and a
 // refused character there crashes the process that writes the HTTP response.
 middlewares.push(SanitizeStatusMessageMiddleware());

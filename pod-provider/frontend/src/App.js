@@ -90,6 +90,7 @@ const App = () => (
           <Route path="/" element={<HomePage />} />
           <Route path="/u/:id" element={<UserPage />} />
           <Route path="/r" element={<RedirectPage />} />
+          <Route path="/reset-password" element={<Navigate to="/login?reset_password=1" replace />} />
           <Route path="/initialize" element={<ProfileCreatePage />} />
           <Route path="/authorize" element={<AuthorizePage />} />
           <Route path="/invite/:capability" element={<InvitePage />} />

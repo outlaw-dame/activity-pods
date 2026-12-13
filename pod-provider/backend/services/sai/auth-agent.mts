@@ -5,6 +5,7 @@ import { Errors } from 'moleculer';
 import { SingleResourceContainerMixin } from '@semapps/ldp';
 import { ACTIVITY_TYPES } from '@semapps/activitypub';
 import { readNativeAppRegistration, resolveNativeRegistrationOwner } from '../utils/sai-v23-policy.mts';
+import { nativeScopedEndpointEnabled, mutateNativeScopedResource, discoverNativeScopedResource } from '../utils/sai-scoped-endpoint.mts';
 
 /** The parts of the @rdfjs/data-model factory the hook uses. */
 interface RdfDataModel {
@@ -22,6 +23,11 @@ interface AuthAgentParams {
   acceptAllRequirements?: boolean;
   agent?: string;
   webId?: string;
+  resourceUri?: string;
+  shapeTreeUri?: string;
+  expectedRevision?: number;
+  operationId?: string;
+  authorizations?: unknown;
 }
 /** The parts of a Moleculer Context the actions and the hook use. */
 interface AuthAgentContext {
@@ -95,7 +101,10 @@ export const AuthAgentService = {
           'POST /upgrade-app': 'auth-agent.upgradeApp',
           'POST /remove-app': 'auth-agent.removeApp',
           ...(process.env.APODS_SAI_V23_REGISTRATION_READ_ENABLED === 'true'
-            ? { 'GET /app-registrations': 'auth-agent.getAppRegistration' } : {})
+            ? { 'GET /app-registrations': 'auth-agent.getAppRegistration' } : {}),
+          ...(nativeScopedEndpointEnabled()
+            ? { 'POST /resource-authorizations': 'auth-agent.setResourceAuthorizations',
+              'GET /resource-authorizations': 'auth-agent.getResourceAuthorization' } : {})
         }
       }
     });
@@ -137,6 +146,25 @@ export const AuthAgentService = {
         } catch {
           throw new MoleculerError('Application registration unavailable', 403, 'SAI_REGISTRATION_REFUSED');
         }
+      }
+    },
+    // Provider-local experimental endpoint. The guard is checked both when
+    // mounting the alias and on every invocation, including broker calls.
+    getResourceAuthorization: {
+      params: { $$strict:true, shapeTreeUri:{type:'string',max:2048},resourceUri:{type:'string',max:2048},
+        agent:{type:'string',max:2048} },
+      async handler(ctx:AuthAgentContext) {
+        return discoverNativeScopedResource(ctx);
+      }
+    },
+    setResourceAuthorizations: {
+      params: { $$strict: true, shapeTreeUri: { type: 'string', max: 2048 },
+        resourceUri: { type: 'string', max: 2048 },
+        expectedRevision: { type: 'number', integer: true, min: 0 },
+        operationId: { type: 'string', max: 36 },
+        authorizations: { type: 'array', min: 1, max: 64 } },
+      async handler(this: AuthAgentServiceThis, ctx: AuthAgentContext) {
+        return mutateNativeScopedResource(ctx, Boolean(this.broker.cacher));
       }
     },
     async registerApp(this: AuthAgentServiceThis, ctx: AuthAgentContext) {

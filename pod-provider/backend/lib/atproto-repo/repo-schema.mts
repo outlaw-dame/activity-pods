@@ -78,7 +78,11 @@ export const REPO_MIGRATIONS: readonly RepoMigration[] = Object.freeze([
   }
 ]);
 
-/** The shard index: which Pods this shard holds, and repositories deleted before their `#account` event is sent. */
+/**
+ * The shard index: which Pods this shard holds, repositories deleted before their `#account` event is sent, and the
+ * DIDs whose outbox may hold rows not yet sequenced (`pending`, Phase 3: marked before every commit transaction), and
+ * outbox rows the drainer gave up on (`outbox_quarantine`: the sequencer kept refusing them; kept for inspection).
+ */
 const SHARD_SCHEMA = `
   CREATE TABLE IF NOT EXISTS repo (
     did TEXT PRIMARY KEY,
@@ -94,6 +98,24 @@ const SHARD_SCHEMA = `
     last_rev TEXT,
     last_commit_cid TEXT,
     deleted_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS pending (
+    did TEXT PRIMARY KEY,
+    marked_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS outbox_quarantine (
+    did TEXT NOT NULL,
+    row_id INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    rev TEXT NOT NULL,
+    commit_cid TEXT,
+    frame_body BLOB NOT NULL,
+    internal TEXT,
+    created_at TEXT,
+    error TEXT NOT NULL,
+    attempts INTEGER NOT NULL,
+    quarantined_at TEXT NOT NULL,
+    PRIMARY KEY (did, row_id)
   );
 `;
 

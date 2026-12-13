@@ -52,7 +52,9 @@ async function sparql(dataset, kind, query) {
   const result = await response.text();
   if (!response.ok) throw new Error('Fuseki ' + dataset + '/' + kind +
     ': HTTP ' + response.status + ': ' + result.slice(0, 600));
-  return kind === 'query' ? JSON.parse(result).results.bindings : null;
+  if (kind !== 'query') return null;
+  const parsed = JSON.parse(result);
+  return typeof parsed.boolean === 'boolean' ? parsed.boolean : parsed.results.bindings;
 }
 
 const literal = JSON.stringify;
@@ -307,6 +309,7 @@ async function proveDataRegistration(phase) {
   const owner = 'https://provider-proof.example/' + dataset;
   const root = owner + '/data', container = root + '/articles', registry = root + '/registry';
   const resource = root + '/flat-resource', tree = 'https://shapes-proof.example/articles#tree';
+  const registrySet = root + '/registry-set';
   const term = value => '<' + value + '>';
   const pred = name => term(interop + name);
   const ldpContains = '<http://www.w3.org/ns/ldp#contains>';
@@ -315,7 +318,10 @@ async function proveDataRegistration(phase) {
   if (phase === 'prepare') {
     await sparql(dataset, 'update', 'INSERT DATA { ' + statement(container) +
       term(registry) + ' a ' + pred('DataRegistry') + ' ; ' + pred('hasDataRegistration') + ' ' + term(container) + ' . ' +
-      term(container) + ' ' + ldpContains + ' ' + term(resource) + ' . }');
+      term(container) + ' ' + ldpContains + ' ' + term(resource) + ' . ' +
+      term(owner) + ' ' + pred('hasRegistrySet') + ' ' + term(registrySet) + ' . ' +
+      term(registrySet) + ' a ' + pred('RegistrySet') + ' ; ' + pred('hasDataRegistry') + ' ' + term(registry) + ' . ' +
+      term(resource) + ' a <urn:apods:proof:Article> . }');
   }
   const calls = [];
   const context = { params: { podOwner: owner, shapeTreeUri: tree, resourceUri: resource }, meta: { webId: owner },
@@ -330,6 +336,7 @@ async function proveDataRegistration(phase) {
         assert.equal(params.dataset, dataset); assert.equal(params.webId, 'system');
         return sparql(dataset, 'query', params.query);
       }
+      if (name === 'registry-set.getResourceUri') { assert.equal(params.webId, owner); return registrySet; }
       if (name === 'data-registry.get') {
         assert.equal(params.webId, owner);
         const rows = await sparql(dataset, 'query', 'SELECT ?registration WHERE { ' + term(registry) +
@@ -348,6 +355,8 @@ async function proveDataRegistration(phase) {
     return dataRegistration.actions.getByShapeTree.call(self, { ...opts.parentCtx, params });
   }, resolveResourceMembership(params, opts) {
     return dataRegistration.actions.resolveResourceMembership.handler.call(self, { ...opts.parentCtx, params });
+  }, prepareResourceAuthorizationBatch(params, opts) {
+    return dataRegistration.actions.prepareResourceAuthorizationBatch.handler.call(self, { ...opts.parentCtx, params });
   } } };
   const read = () => dataRegistration.actions.getByShapeTree.call(self, context);
   const membership = () => dataRegistration.actions.resolveResourceMembership.handler.call(self, context);
@@ -357,14 +366,24 @@ async function proveDataRegistration(phase) {
   const batch = [{ grantee: app, accessModes: ['acl:Read'] }, { grantee: 'https://other-proof.example/bob', accessModes: [] }];
   const preflight = (authorizations = batch) => dataRegistration.actions.prepareResourceAuthorizationBatch.handler.call(self,
     { ...context, params: { shapeTreeUri: tree, resourceUri: resource, authorizations } });
+  const mutationEvidence = () => dataRegistration.actions.prepareResourceMutationEvidence.handler.call(self,
+    { ...context, params: { shapeTreeUri: tree, resourceUri: resource, authorizations: batch } });
   const countTriples = async () => (await sparql(dataset, 'query', 'SELECT (COUNT(*) AS ?count) WHERE { ?s ?p ?o }'))[0].count.value;
   const before = await countTriples();
   assert.deepEqual(await preflight(), { ...expected, authorizations: batch, evidenceOnly: true, permissionsChanged: false });
+  assert.deepEqual(await mutationEvidence(), { ...expected, storageRoot: root, registrySetUri: registrySet,
+    authorizations: batch, evidenceOnly: true, permissionsChanged: false });
   const priorCalls = calls.length;
   await assert.rejects(() => preflight([...batch, { grantee: 'https://invalid-proof.example/app', accessModes: ['acl:Admin'] }]), { code: 'SAI_SCOPE_REFUSED' });
   assert.deepEqual(calls.slice(priorCalls), ['auth.account.findByWebId']);
   assert.equal(await countTriples(), before, 'Preflight must not mutate persisted data');
   if (phase === 'prepare') {
+    const registrySetLink = term(registrySet) + ' ' + pred('hasDataRegistry') + ' ' + term(registry) + ' .';
+    await sparql(dataset, 'update', 'DELETE DATA { ' + registrySetLink + ' }');
+    try {
+      await preflight(); // Legacy evidence alone does not see the withdrawn link.
+      await assert.rejects(mutationEvidence, { code: 'SAI_DATA_REGISTRATION_SCOPE_REFUSED' });
+    } finally { await sparql(dataset, 'update', 'INSERT DATA { ' + registrySetLink + ' }'); }
     const duplicate = root + '/duplicate-registration';
     await sparql(dataset, 'update', 'INSERT DATA { ' + statement(duplicate) + ' }');
     try { await assert.rejects(read, { code: 'SAI_DATA_REGISTRATION_SCOPE_REFUSED' }); }
@@ -383,7 +402,7 @@ async function proveDataRegistration(phase) {
   console.log(JSON.stringify({ ok: true, proof: 'native-data-registration-membership', phase,
     realTdb2: true, exactNativeLookup: true, flatResource: true, registryAndContainmentRequired: true,
     duplicateDenied: phase === 'prepare', boundedBatchPreflight: true, invalidBatchDeniedBeforeMembership: true,
-    preflightDidNotMutate: true, caveat: 'Registry and containment actions use SPARQL-backed fixture adapters' }));
+    preflightDidNotMutate: true, mutationEvidenceReadOnly: true, caveat: 'Registry and containment actions use SPARQL-backed fixture adapters' }));
 }
 async function prepare() {
   await proveScopedDenials();

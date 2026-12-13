@@ -2,6 +2,7 @@ import urlJoin from 'url-join';
 import { MIME_TYPES } from '@semapps/mime-types';
 import { getDatasetFromUri, hasType, isURL } from '@semapps/ldp';
 import { resolveNativeRegistrationOwner, normalizeResourceAuthorizationBatch } from '../utils/sai-v23-policy.mts';
+import { refuse, checkedIri, within, nativeMembershipWhere } from '../utils/sai-native-membership.mts';
 
 /** The parameters the actions and the event handler read. */
 interface DataRegistrationsParams {
@@ -21,35 +22,28 @@ interface DataRegistrationsContext {
   call: <T = unknown>(action: string, params: Record<string, unknown>) => Promise<T>;
 }
 /** A SPARQL SELECT result row, as triplestore.query answers. */
-type SparqlRow = Record<string, { value: string; type?: string } | undefined>;
+interface SparqlBinding { value?: unknown; type?: unknown; termType?: unknown }
+type SparqlRow = Record<string, SparqlBinding | undefined>;
+// Real SemApps SELECT returns RDF/JS NamedNode terms; raw SPARQL JSON
+// adapters return type=uri. Reject contradictory or untyped bindings.
+function namedNodeValue(binding: SparqlBinding | undefined): string {
+  if (!binding || typeof binding !== 'object' || typeof binding.value !== 'string' ||
+      (binding.type === undefined && binding.termType === undefined) ||
+      (binding.type !== undefined && binding.type !== 'uri') ||
+      (binding.termType !== undefined && binding.termType !== 'NamedNode')) refuse();
+  return binding.value;
+}
 /** An ontology, as ontologies.get answers or as registerOntologyFromClass builds it. */
 type Ontology = Record<string, unknown>;
 /** The parts of the service the actions and the event handler use. */
 interface DataRegistrationsServiceThis {
   broker: { cacher?: unknown };
   actions: Record<
-    'getByShapeTree' | 'registerOntologyFromClass' | 'attachToContainer' | 'resolveResourceMembership',
+    'getByShapeTree' | 'registerOntologyFromClass' | 'attachToContainer' | 'resolveResourceMembership' | 'prepareResourceAuthorizationBatch',
     (params: Record<string, unknown>, opts?: { parentCtx: DataRegistrationsContext }) => Promise<unknown>
   >;
 }
 
-function refuse(): never {
-  throw Object.assign(new Error('Native data registration scope refused'), { code: 'SAI_DATA_REGISTRATION_SCOPE_REFUSED', statusCode: 403 });
-}
-function checkedIri(value: unknown, fragment = false): string {
-  if (typeof value !== 'string' || !value.length || value.length > 2048 || /[\s<>"{}|^`\\]/u.test(value)) refuse();
-  for (const ch of value) if (ch.codePointAt(0)! < 32 || ch.codePointAt(0) === 127) refuse();
-  let uri: URL;
-  try { uri = new URL(value); } catch { refuse(); }
-  if (!['http:', 'https:'].includes(uri.protocol) || uri.href !== value || uri.username ||
-      uri.password || uri.search || (!fragment && uri.hash) || /%(?:2e|2f|5c|25)/iu.test(uri.pathname)) refuse();
-  return value;
-}
-function within(root: string, value: unknown): string {
-  const uri = checkedIri(value);
-  if (!uri.startsWith(root.replace(/\/$/u, '') + '/')) refuse();
-  return uri;
-}
 async function storageRoot(ctx: DataRegistrationsContext, owner: string): Promise<string> {
   const principal = new URL(checkedIri(owner, true));
   principal.hash = '';
@@ -207,9 +201,8 @@ export const DataRegistrationsService = {
       if (!Array.isArray(results) || results.length > 1) refuse();
       if (results.length === 0) return undefined;
       const row = results[0];
-      if (row?.owner?.type !== 'uri' || row.owner.value !== podOwner || row.tree?.type !== 'uri' ||
-          row.tree.value !== shapeTreeUri || row.dataRegistrationUri?.type !== 'uri') refuse();
-      return within(root, row.dataRegistrationUri.value);
+      if (namedNodeValue(row?.owner) !== podOwner || namedNodeValue(row?.tree) !== shapeTreeUri) refuse();
+      return within(root, namedNodeValue(row?.dataRegistrationUri));
     },
     // Internal owner-only evidence read. No new HTTP alias, no mutation.
     // Direct LDP membership matters because native resources may have flat
@@ -256,6 +249,39 @@ export const DataRegistrationsService = {
         return Object.freeze({ owner, registryUri: within(root, membership.registryUri),
           dataRegistrationUri: within(root, membership.dataRegistrationUri), shapeTreeUri,
           resourceUri: batch.resourceUri, authorizations: batch.authorizations,
+          evidenceOnly: true, permissionsChanged: false });
+      }
+    },
+    // Internal evidence for a future transaction writer. No caller-selected
+    // dataset or registry identifiers; recheck the RDF chain directly.
+    // The ASK is diagnostic/admission preparation, not a durable fence.
+    prepareResourceMutationEvidence: {
+      visibility: 'protected',
+      params: { $$strict: true, shapeTreeUri: { type: 'string', max: 2048 },
+        resourceUri: { type: 'string', max: 2048 }, authorizations: { type: 'array', max: 64 } },
+      async handler(this: DataRegistrationsServiceThis, ctx: DataRegistrationsContext) {
+        const owner = await resolveNativeRegistrationOwner(ctx);
+        const dataset = getDatasetFromUri(owner);
+        if (ctx.meta.dataset !== dataset) refuse();
+        const shapeTreeUri = checkedIri(ctx.params.shapeTreeUri, true);
+        const batch = normalizeResourceAuthorizationBatch(owner, ctx.params.resourceUri, ctx.params.authorizations);
+        const preflight = await this.actions.prepareResourceAuthorizationBatch({
+          shapeTreeUri, resourceUri: batch.resourceUri, authorizations: batch.authorizations
+        }, { parentCtx: ctx }) as Record<string, unknown> | undefined;
+        if (!preflight || preflight.owner !== owner || preflight.shapeTreeUri !== shapeTreeUri ||
+            preflight.resourceUri !== batch.resourceUri || ctx.meta.dataset !== dataset) refuse();
+        const root = await storageRoot(ctx, owner);
+        const evidence = {
+          owner, storageRoot: root, shapeTreeUri, resourceUri: within(root, batch.resourceUri),
+          registrySetUri: within(root, await ctx.call('registry-set.getResourceUri', { webId: owner })),
+          registryUri: within(root, preflight.registryUri),
+          dataRegistrationUri: within(root, preflight.dataRegistrationUri)
+        };
+        if (await ctx.call('triplestore.query', {
+          query: 'ASK WHERE { ' + nativeMembershipWhere(evidence) + ' }',
+          accept: MIME_TYPES.JSON, dataset, webId: 'system'
+        }) !== true) refuse();
+        return Object.freeze({ ...evidence, authorizations: batch.authorizations,
           evidenceOnly: true, permissionsChanged: false });
       }
     },

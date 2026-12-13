@@ -13,6 +13,7 @@
  */
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
+const { proveNativeMembershipHttp, proveNativeScopedEndpoint, proveNativeScopedUnregister } = require('./proof-native-membership-http.cjs');
 const { SignJWT, generateKeyPair, exportJWK, createRemoteJWKSet, jwtVerify } = require('jose');
 
 const base = 'https://paper-e2e.test:3443';
@@ -98,7 +99,7 @@ async function proof(keyPair, method, uri, nonce) {
     .sign(keyPair.privateKey);
 }
 
-async function providerDatasetQuery(dataset, query) {
+async function providerDatasetRequest(dataset, body, kind) {
   const triplestore = require('../utils/triplestore-config.mts').resolveTriplestoreSettings();
   const origin = (process.env.FUSEKI_URL ||
     triplestore.url || 'http://fuseki_test:3030/')
@@ -107,17 +108,23 @@ async function providerDatasetQuery(dataset, query) {
     (process.env.FUSEKI_USER || triplestore.user || 'admin') +
     ':' + (process.env.FUSEKI_PASSWORD || triplestore.password || 'admin')
   ).toString('base64');
-  const res = await fetch(origin + '/' + encodeURIComponent(dataset) + '/query', {
+  assert.equal(process.env.NODE_ENV, 'test');
+  assert.equal(process.env.APODS_ATPROTO_TEST_STORAGE_DISPOSABLE, 'confirmed');
+  if (kind === 'update') assert.match(dataset, /^p8ms[0-9]{16}$/u);
+  const res = await fetch(origin + '/' + encodeURIComponent(dataset) + '/' + kind, {
     method: 'POST',
     headers: { authorization: credentials,
-      'content-type': 'application/sparql-query',
+      'content-type': 'application/sparql-' + kind,
       accept: 'application/sparql-results+json' },
-    body: query,
+    body,
     signal: AbortSignal.timeout(20000)
   });
-  if (!res.ok) throw new Error('Native Pod RDF assertion query failed: HTTP ' + res.status);
+  if (!res.ok) throw new Error('Native Pod RDF assertion ' + kind + ' failed: HTTP ' + res.status);
+  if (kind === 'update') { await res.body?.cancel(); return; }
   return (await res.json()).results.bindings;
 }
+const providerDatasetQuery = (dataset, query) => providerDatasetRequest(dataset, query, 'query');
+const providerDatasetUpdate = (dataset, update) => providerDatasetRequest(dataset, update, 'update');
 
 // Run against real native HTTP routes with the very same issuer-signed app
 // credential and owner session. This disposable provider uses its existing
@@ -353,6 +360,10 @@ async function main() {
   assert(/^p8ms[0-9]{16}$/u.test(dataset), 'Unexpected disposable Pod dataset');
   const nativeEvidence = await hostedProof.verifyPersisted();
   await proveNativeApplicationAcl({ person, token: tokens.id_token, evidence: nativeEvidence, dataset });
+  await proveNativeMembershipHttp({ owner: person.webId, token: person.token,
+    appToken: tokens.id_token, query: providerDatasetQuery });
+  const scoped = await proveNativeScopedEndpoint({ owner: person.webId, token: person.token,
+    appToken: tokens.id_token, app: canonicalClientId, query: providerDatasetQuery, update: providerDatasetUpdate });
   // A valid registered application credential may read public registration
   // metadata but can never create, upgrade, or revoke an owner's consent.
   for (const route of ['register-app','upgrade-app','remove-app']) {
@@ -433,6 +444,7 @@ async function main() {
     'apods:collectiveConsentRevision ?revision ; apods:collectiveConsentStatus ?status . ' +
     'OPTIONAL { <urn:apods:collective-consent:' + subjectHash + '> apods:collectivePendingMutation ?pending . } } LIMIT 2');
   assert.deepEqual(afterLedger, ledgerRows, 'Denied lifecycle must leave authorization ledger unchanged');
+  await proveNativeScopedUnregister({scoped,ownerToken:person.token,appToken:tokens.id_token,app:canonicalClientId});
   console.log(JSON.stringify({
     ok: true, proof: 'real-provider-solid-oidc-authorization-code',
     ownerOnlyNativeLifecycle: true, deniedAppMutationPreservedRightsAndLedger: true,
@@ -445,6 +457,7 @@ async function main() {
     actualNativePrivateAuthorizationPatchesDenied: true,
     actualNativeApplicationLifecycleMutationDenied: true,
     actualNativeOwnerAndPublicReadControls: true,
+    actualNativeMembershipOwnerAndAppBoundary: true,
     legacySolidIdTokenProfile: true,
     flow: 'native interaction cookie, PKCE, issuer JWKS verified, same-user SAI consent for exact client URI',
     caveat: 'This automates native HTTP browser interactions, not a rendered frontend/Playwright UI'

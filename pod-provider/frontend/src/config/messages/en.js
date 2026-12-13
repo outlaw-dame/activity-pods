@@ -283,6 +283,7 @@ module.exports = {
       reset_password_error: 'An error occurred',
       signup_network_error: 'Network error. Please try again.',
       password_changed: 'Password changed successfully',
+      password_changed_sign_in_again: 'Your password was changed, so you were signed out everywhere. Sign in with your new password.',
       new_password_error: 'An error occurred',
       invalid_password: 'Invalid password',
       locale_changed: 'Language changed successfully',

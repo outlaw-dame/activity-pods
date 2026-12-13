@@ -8,14 +8,14 @@ const ACTIVITY_STREAMS_ACCEPT =
 
 // SemApps' negotiateAccept rewrites meta.headers.accept to application/ld+json for any JSON flavour, so the
 // request's own Accept is read from meta.originalHeaders (kept by parseHeader).
-const wantsActivityStreams = (ctx: unknown): boolean => {
+export const wantsActivityStreams = (ctx: unknown): boolean => {
   const meta = (ctx as { meta?: { originalHeaders?: { accept?: unknown }; headers?: { accept?: unknown } } } | null)
     ?.meta;
   const accept = meta?.originalHeaders?.accept ?? meta?.headers?.accept;
   return typeof accept === 'string' && ACTIVITY_STREAMS_ACCEPT.test(accept);
 };
 
-const varyOnAccept = (ctx: unknown): void => {
+export const varyOnAccept = (ctx: unknown): void => {
   const meta = (ctx as { meta?: Record<string, unknown> } | null)?.meta;
   if (!meta || typeof meta !== 'object') return;
   const headers = (

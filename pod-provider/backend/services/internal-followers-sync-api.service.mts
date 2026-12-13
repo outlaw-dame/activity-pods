@@ -163,6 +163,7 @@ export const InternalFollowersSyncApiService = {
     'activitypub.collection',
     'activitypub.follower-domain-index',
     'auth.account',
+    'local-follow-index',
     'triplestore'
   ],
 
@@ -313,30 +314,13 @@ export const InternalFollowersSyncApiService = {
           return { error: 'invalid_request', message: 'remoteActorUri must be a valid http(s) URL' };
         }
 
-        // Query across all datasets (webId: 'system') to find every local actor
-        // whose `following` collection contains the remote actor URI. Lead with
-        // the bound predicate/object membership pattern so TDB2 can use the
-        // selective object index before joining back to owning actors.
-        //
-        // This works in pod-provider mode because triplestore queries with
-        // webId: 'system' have cross-dataset read access (same as collection.getOwner).
+        // Each Pod keeps its `following` collection in its own dataset, so no single SPARQL query can
+        // see them all; local-follow-index keeps which local actors follow each remote actor.
         let actorUris: string[] = [];
         try {
-          const rows = await ctx.call<SparqlRow[]>('triplestore.query', {
-            query: sanitizeSparqlQuery`
-              PREFIX as: <https://www.w3.org/ns/activitystreams#>
-              SELECT DISTINCT ?actorUri
-              WHERE {
-                ?followingUri as:items <${remoteActorUri}> .
-                ?actorUri as:following ?followingUri .
-              }
-            `,
-            accept: MIME_TYPES.JSON,
-            webId: 'system'
-          });
-          actorUris = rows.filter(row => row.actorUri?.value).map(row => row.actorUri!.value!);
+          actorUris = (await ctx.call<string[]>('local-follow-index.followersOf', { remoteActorUri })) || [];
         } catch (err) {
-          this.logger.error('[FollowersSyncApi] getLocalFollowersOfRemote: SPARQL query failed', {
+          this.logger.error('[FollowersSyncApi] getLocalFollowersOfRemote: follow index lookup failed', {
             remoteActorUri,
             error: (err as Error).message
           });

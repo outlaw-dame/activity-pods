@@ -20,8 +20,17 @@
  *   ATPROTO_REPO_IDLE_CLOSE_MS  close a Pod file unused this long (default 600000)
  *   ATPROTO_REPO_CACHE_KIB    SQLite page cache per open file (default 512)
  *   ATPROTO_REPO_HTTP_PORT    internal HTTP endpoint for the sidecar (off when unset); ATPROTO_REPO_HTTP_HOST its address
+ *   ATPROTO_SEQUENCER         `false` turns off the firehose sequencer and the outbox drainers (default on)
+ *   ATPROTO_SEQUENCER_SHARD   the shard whose process owns the sequencer (`sequencer.sqlite` in its directory; default "0")
+ *   ATPROTO_SEQUENCER_RETENTION_HOURS  frames kept by the sequencer (default 72)
+ *
+ * Firehose (Phase 3): every shard runs an outbox drainer (lib/atproto-repo/outbox-drainer.mts) that sends its Pods'
+ * outbox rows, account events and deletions to the one sequencer (lib/atproto-repo/sequencer.mts), in-process on the
+ * sequencer's shard and over Moleculer (`sequencerAppend`, by nodeID) from the others. The sequencer's process serves
+ * the frames on the internal HTTP endpoint (`events`).
  */
 import type { Server } from 'node:http';
+import path from 'node:path';
 import { Readable } from 'node:stream';
 import moleculer from 'moleculer';
 import { readInternalToken } from '../../lib/internal-bearer-token.mts';
@@ -32,6 +41,11 @@ import type { RepoServiceMetadata, ShardEntry } from '../../lib/atproto-repo/rep
 import { RepoWriter } from '../../lib/atproto-repo/repo-writer.mts';
 import type { CommitSigner } from '../../lib/atproto-repo/repo-writer.mts';
 import { SqliteRepoStore } from '../../lib/atproto-repo/sqlite-repo-store.mts';
+import { OutboxDrainer } from '../../lib/atproto-repo/outbox-drainer.mts';
+import { SqliteEventSequencer } from '../../lib/atproto-repo/sequencer.mts';
+import type { EventSequencer } from '../../lib/atproto-repo/sequencer.mts';
+import { fromWire, readSequencerConfig, RemoteSequencer } from '../../lib/atproto-repo/sequencer-client.mts';
+import type { SequencerConfig, WireSequenceEvent } from '../../lib/atproto-repo/sequencer-client.mts';
 
 const { MoleculerError } = moleculer.Errors;
 
@@ -45,6 +59,9 @@ export interface RepoServiceConfig {
   cacheKib: number;
   httpPort: number | null;
   httpHost: string;
+  sequencer: SequencerConfig;
+  /** Whether this process owns the sequencer (it owns the sequencer's shard and the sequencer is on). */
+  ownsSequencer: boolean;
 }
 
 function positiveInt(value: string | undefined, name: string, fallback: number): number {
@@ -72,6 +89,7 @@ export function readRepoServiceConfig(env: NodeJS.ProcessEnv = process.env): Rep
   // default path inside the image.
   if (shard && (env.NODE_ENV || '').trim() === 'production' && !env.ATPROTO_REPO_DIR?.trim()) shard = null;
   const port = env.ATPROTO_REPO_HTTP_PORT?.trim();
+  const sequencer = readSequencerConfig(env);
   return {
     backend,
     dir: (env.ATPROTO_REPO_DIR || './data/atproto-repo').trim(),
@@ -80,17 +98,19 @@ export function readRepoServiceConfig(env: NodeJS.ProcessEnv = process.env): Rep
     idleCloseMs: positiveInt(env.ATPROTO_REPO_IDLE_CLOSE_MS, 'ATPROTO_REPO_IDLE_CLOSE_MS', 10 * 60 * 1000),
     cacheKib: positiveInt(env.ATPROTO_REPO_CACHE_KIB, 'ATPROTO_REPO_CACHE_KIB', 512),
     httpPort: port ? positiveInt(port, 'ATPROTO_REPO_HTTP_PORT', 3100) : null,
-    httpHost: (env.ATPROTO_REPO_HTTP_HOST || '127.0.0.1').trim()
+    httpHost: (env.ATPROTO_REPO_HTTP_HOST || '127.0.0.1').trim(),
+    sequencer,
+    ownsSequencer: Boolean(shard && sequencer.enabled && shard.shardId === sequencer.shardId)
   };
 }
 
 /** The registry metadata; a broken configuration registers no shard (and `created` then refuses to start). */
 function metadataFor(env: NodeJS.ProcessEnv): RepoServiceMetadata {
   try {
-    const { shard } = readRepoServiceConfig(env);
-    return { shardId: shard?.shardId ?? null, ranges: shard?.ranges ?? null };
+    const { shard, ownsSequencer } = readRepoServiceConfig(env);
+    return { shardId: shard?.shardId ?? null, ranges: shard?.ranges ?? null, sequencer: ownsSequencer };
   } catch {
-    return { shardId: null, ranges: null };
+    return { shardId: null, ranges: null, sequencer: false };
   }
 }
 
@@ -106,11 +126,16 @@ interface AtprotoRepoServiceThis {
   store: SqliteRepoStore | null;
   writer: RepoWriter | null;
   httpServer: Server | null;
+  sequencer: SqliteEventSequencer | null;
+  drainer: OutboxDrainer | null;
+  retentionTimer: NodeJS.Timeout | null;
   broker: {
     call: (action: string, params: Record<string, unknown>, opts?: Record<string, unknown>) => Promise<unknown>;
   };
   logger: { info: (message: string) => void; warn: (message: string) => void };
   requireWriter: () => RepoWriter;
+  requireSequencer: () => SqliteEventSequencer;
+  startFirehose: () => void;
   createSigner: () => CommitSigner;
 }
 
@@ -126,11 +151,15 @@ export const AtprotoRepoService = {
     // same object when the service starts.
     this.metadata.atprotoRepo = {
       shardId: this.config.shard?.shardId ?? null,
-      ranges: this.config.shard?.ranges ?? null
+      ranges: this.config.shard?.ranges ?? null,
+      sequencer: this.config.ownsSequencer
     };
     this.store = null;
     this.writer = null;
     this.httpServer = null;
+    this.sequencer = null;
+    this.drainer = null;
+    this.retentionTimer = null;
   },
 
   async started(this: AtprotoRepoServiceThis) {
@@ -152,13 +181,19 @@ export const AtprotoRepoService = {
       signer: this.createSigner(),
       ownsDid: did => owned.has(vshardOf(did))
     });
+    this.startFirehose();
     if (this.config.httpPort) {
       const token = readInternalToken(['ACTIVITYPODS_TOKEN']);
       if (!token)
         this.logger.warn(
           '[atproto-repo] ACTIVITYPODS_TOKEN is not set: the internal HTTP endpoint refuses every request'
         );
-      const server = createRepoHttpServer({ writer: this.writer, token, logger: this.logger });
+      const server = createRepoHttpServer({
+        writer: this.writer,
+        token,
+        sequencer: this.sequencer,
+        logger: this.logger
+      });
       await new Promise<void>((resolve, reject) => {
         server.once('error', reject);
         server.listen(this.config.httpPort as number, this.config.httpHost, () => resolve());
@@ -167,7 +202,12 @@ export const AtprotoRepoService = {
     }
     this.logger.info(
       `[atproto-repo] shard ${shard.shardId} (vshards ${shard.ranges}) at ${this.config.dir}` +
-        (this.httpServer ? `, internal HTTP on ${this.config.httpHost}:${this.config.httpPort}` : '')
+        (this.httpServer ? `, internal HTTP on ${this.config.httpHost}:${this.config.httpPort}` : '') +
+        (this.config.sequencer.enabled
+          ? this.sequencer
+            ? ', firehose sequencer here'
+            : `, firehose sequencer on shard ${this.config.sequencer.shardId}`
+          : ', firehose sequencer off (ATPROTO_SEQUENCER=false)')
     );
   },
 
@@ -177,6 +217,12 @@ export const AtprotoRepoService = {
       this.httpServer = null;
       await new Promise<void>(resolve => server.close(() => resolve()));
     }
+    this.drainer?.stop();
+    this.drainer = null;
+    if (this.retentionTimer) clearInterval(this.retentionTimer);
+    this.retentionTimer = null;
+    this.sequencer?.close();
+    this.sequencer = null;
     this.store?.close();
     this.store = null;
     this.writer = null;
@@ -254,10 +300,111 @@ export const AtprotoRepoService = {
       handler(this: AtprotoRepoServiceThis, ctx: RepoActionContext) {
         return this.requireWriter().deleteRepo(ctx.params as never);
       }
+    },
+    /** Queue an `#identity` event (handle change, key rotation). */
+    emitIdentity: {
+      params: { did: 'string', handle: { type: 'string', optional: true } },
+      handler(this: AtprotoRepoServiceThis, ctx: RepoActionContext) {
+        return this.requireWriter().emitIdentity(ctx.params as never);
+      }
+    },
+    /** Set the account status and queue its `#account` event. */
+    setAccountStatus: {
+      params: { did: 'string', active: 'boolean', status: { type: 'string', optional: true } },
+      handler(this: AtprotoRepoServiceThis, ctx: RepoActionContext) {
+        return this.requireWriter().setAccountStatus(ctx.params as never);
+      }
+    },
+    getRepoStatus: {
+      params: { did: 'string' },
+      handler(this: AtprotoRepoServiceThis, ctx: RepoActionContext) {
+        return this.requireWriter().getRepoStatus(ctx.params as never);
+      }
+    },
+    // The sequencer, on the process that owns it; called by the other shards' drainers (sequencer-client.mts).
+    sequencerAppend: {
+      params: { events: { type: 'array', items: 'object', max: 1000 } },
+      async handler(this: AtprotoRepoServiceThis, ctx: RepoActionContext) {
+        const events = (ctx.params.events as WireSequenceEvent[]).map(fromWire);
+        return { seqs: await this.requireSequencer().append(events) };
+      }
+    },
+    sequencerHasEvents: {
+      params: { did: 'string' },
+      async handler(this: AtprotoRepoServiceThis, ctx: RepoActionContext) {
+        return { has: await this.requireSequencer().hasEvents(ctx.params.did as string) };
+      }
+    },
+    sequencerMeta: {
+      params: { key: { type: 'string', min: 1, max: 200 }, value: { type: 'string', optional: true, max: 2000 } },
+      async handler(this: AtprotoRepoServiceThis, ctx: RepoActionContext) {
+        const sequencer = this.requireSequencer();
+        const key = ctx.params.key as string;
+        if (typeof ctx.params.value === 'string') await sequencer.setMeta(key, ctx.params.value);
+        return { value: await sequencer.getMeta(key) };
+      }
     }
   },
 
   methods: {
+    /** The sequencer (on its shard), the retention sweep, and this shard's outbox drainer; nothing when turned off. */
+    startFirehose(this: AtprotoRepoServiceThis) {
+      const { sequencer: config, shard } = this.config;
+      if (!config.enabled || !this.store || !this.writer || !shard) return;
+      if (this.config.ownsSequencer) {
+        const sequencer = new SqliteEventSequencer({
+          file: path.join(this.store.dir, 'sequencer.sqlite'),
+          retentionHours: config.retentionHours
+        });
+        this.sequencer = sequencer;
+        const sweep = () => {
+          try {
+            sequencer.sweep();
+          } catch (error) {
+            this.logger.warn(`[atproto-repo] sequencer retention sweep failed: ${(error as Error).message}`);
+          }
+        };
+        sweep();
+        this.retentionTimer = setInterval(sweep, 10 * 60 * 1000);
+        this.retentionTimer.unref();
+      }
+      const client: EventSequencer =
+        this.sequencer ??
+        new RemoteSequencer({
+          broker: this.broker as never,
+          caller: this.broker as never,
+          shardId: config.shardId
+        });
+      const drainer = new OutboxDrainer({
+        store: this.store,
+        sequencer: client,
+        shardId: shard.shardId,
+        logger: this.logger,
+        resolveHandle: async (did, canonicalAccountId) => {
+          const binding = (await this.broker.call('identitybindings.getByCanonicalAccountId', {
+            canonicalAccountId
+          })) as { atprotoDid?: string | null; atprotoHandle?: string | null } | null;
+          return binding?.atprotoDid === did && binding.atprotoHandle ? binding.atprotoHandle : null;
+        }
+      });
+      this.drainer = drainer;
+      this.writer.events = {
+        onCommit: did => drainer.wake(did),
+        afterDelete: () => drainer.wake()
+      };
+      // In the background: a sequencer on another shard may not be reachable yet; the drainer retries.
+      void drainer.start();
+    },
+
+    requireSequencer(this: AtprotoRepoServiceThis): SqliteEventSequencer {
+      if (!this.sequencer) {
+        throw repoError('This process does not own the firehose sequencer', 503, 'SequencerUnavailable', {
+          retryable: true
+        });
+      }
+      return this.sequencer;
+    },
+
     requireWriter(this: AtprotoRepoServiceThis): RepoWriter {
       if (!this.writer) {
         throw repoError('This process owns no repository shard', 503, 'ShardUnavailable', { retryable: true });

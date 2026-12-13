@@ -71,6 +71,7 @@ const BUCKETS: Record<string, { windowSec: number; max: number }> = {
   signup_email: { windowSec: 86_400, max: 3 }, // 3 signups   / email / day
   check_ip: { windowSec: 60, max: 30 }, // 30 checks   / IP    / minute
   check_session: { windowSec: 60, max: 20 }, // 20 checks   / session / minute
+  login_identifier: { windowSec: 900, max: 10 }, // 10 password logins / username or email / 15 minutes
   // User-triggered remote lookups (WebFinger + actor fetch) and federated Updates.
   fediverse_move_alias: { windowSec: 3_600, max: 20 }, // 20 alias changes / user / hour
   fediverse_move: { windowSec: 3_600, max: 5 }, // 5 move attempts / user / hour

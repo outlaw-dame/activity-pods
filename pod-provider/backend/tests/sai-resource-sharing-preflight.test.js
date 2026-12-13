@@ -47,3 +47,41 @@ test('impersonation, foreign resources and mismatched membership refuse before r
     await expect(fixture(batch, { ...evidence, ...patch }).run()).rejects.toThrow();
   }
 });
+
+test('mutation preparation derives registry-set and queries the authenticated dataset without writing', async () => {
+  const f = fixture([{ grantee, accessModes: ['acl:Read'] }]);
+  const original = f.ctx.call.getMockImplementation();
+  f.ctx.call.mockImplementation(async (name, params) => {
+    if (name === 'registry-set.getResourceUri') return root + '/registry-set';
+    if (name === 'triplestore.query') {
+      expect(params.dataset).toBe('alice');
+      expect(params.webId).toBe('system');
+      expect(params.query).toContain('ASK WHERE');
+      expect(params.query).toContain('hasRegistrySet');
+      return true;
+    }
+    return original(name, params);
+  });
+  const self = { actions: { prepareResourceAuthorizationBatch: jest.fn(async () => evidence) } };
+  const result = await service.actions.prepareResourceMutationEvidence.handler.call(self, f.ctx);
+  expect(result).toEqual({ ...evidence, storageRoot: root, registrySetUri: root + '/registry-set',
+    authorizations: f.ctx.params.authorizations, evidenceOnly: true, permissionsChanged: false });
+  expect(f.ctx.call.mock.calls.map(c => c[0])).toEqual([
+    'auth.account.findByWebId', 'solid-storage.getUrl', 'registry-set.getResourceUri', 'triplestore.query'
+  ]);
+  for (const denied of [false, undefined, { boolean: true }]) {
+    f.ctx.call.mockImplementation(async (name, params) => {
+      if (name === 'registry-set.getResourceUri') return root + '/registry-set';
+      if (name === 'triplestore.query') return denied;
+      return original(name, params);
+    });
+    await expect(service.actions.prepareResourceMutationEvidence.handler.call(self, f.ctx)).rejects.toThrow();
+  }
+  f.ctx.call.mockImplementation(async (name, params) => {
+    if (name === 'registry-set.getResourceUri') return 'https://foreign.example/bob/data/registry-set';
+    if (name === 'triplestore.query') throw Error('Unexpected query');
+    return original(name, params);
+  });
+  await expect(service.actions.prepareResourceMutationEvidence.handler.call(self, f.ctx))
+    .rejects.toMatchObject({ code: 'SAI_DATA_REGISTRATION_SCOPE_REFUSED' });
+});

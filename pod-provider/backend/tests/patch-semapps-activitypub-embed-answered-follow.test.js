@@ -1,0 +1,168 @@
+'use strict';
+
+jest.mock('@semapps/crypto', () => ({ credentialsContext: [] }));
+
+const { assertModuleSyntax } = require('../scripts/lib/semapps-dist-patch');
+const embed = require('../scripts/patch-semapps-activitypub-embed-answered-follow');
+const unreadable = require('../scripts/patch-semapps-activitypub-collection-unreadable-remote-items');
+const {
+  ALICE,
+  ACTIVITY_ID,
+  pristine,
+  patchedChain,
+  loadPatchedModule,
+  createOutboxHarness
+} = require('./support/apdm-semapps-1.3.6');
+
+// A WAFRN user's Follow of Alice, as WAFRN sends it.
+const FOLLOW = {
+  '@context': 'https://www.w3.org/ns/activitystreams',
+  id: 'https://wafrn.example/fediverse/follows/1/2',
+  type: 'Follow',
+  actor: 'https://wafrn.example/fediverse/blog/interop',
+  object: ALICE
+};
+
+describe('embed the answered Follow in a delivered Accept or Reject', () => {
+  test('patches the chained outbox into a valid module, verifies on a second run and refuses drift', () => {
+    const chained = patchedChain({ until: 'remoteFederation:keys' }).outbox;
+    const result = embed.patchOutbox(chained);
+    expect(result.changed).toBe(true);
+    expect(() => assertModuleSyntax(result.source)).not.toThrow();
+    expect(embed.patchOutbox(result.source)).toEqual({ source: result.source, changed: false });
+    expect(() => embed.patchOutbox(result.source.replace('var apdmPostedObject', 'var apdmOther'))).toThrow(/drifted/u);
+    expect(() => embed.patchOutbox(chained.replace(embed.PERSIST_BEFORE, ''))).toThrow(/refusing/u);
+    // It also applies to the pristine file, so it does not depend on the earlier patches' text.
+    expect(embed.patchOutbox(pristine('outbox')).changed).toBe(true);
+  });
+
+  describe('outbox.post', () => {
+    let outbox;
+    beforeAll(() => {
+      outbox = loadPatchedModule('outbox', patchedChain().outbox);
+    });
+    afterEach(() => {
+      delete process.env[embed.ENV];
+    });
+
+    // The read-back after persisting gives the Follow, which the Pod does not store, as its id.
+    const post = async ({ type = 'Accept', object = FOLLOW } = {}) => {
+      const { service, jobs, ctx } = createOutboxHarness(outbox, {
+        recipients: [FOLLOW.actor],
+        respond: {
+          'activitypub.activity.get': () => ({
+            id: ACTIVITY_ID,
+            type,
+            actor: ALICE,
+            object: typeof object === 'object' ? object.id : object,
+            to: FOLLOW.actor
+          })
+        }
+      });
+      const previous = process.env.NODE_ENV;
+      process.env.NODE_ENV = 'production';
+      try {
+        await outbox.actions.post.handler.call(
+          service,
+          ctx({ collectionUri: `${ALICE}/outbox`, '@context': 'c', type, actor: ALICE, object, to: FOLLOW.actor })
+        );
+      } finally {
+        process.env.NODE_ENV = previous;
+      }
+      const remote = jobs.filter(job => job.queue === 'remotePost');
+      expect(remote).toHaveLength(1);
+      return remote[0].data.activity;
+    };
+
+    test('an Accept is delivered with the Follow it answers, without its @context', async () => {
+      const { '@context': ignored, ...follow } = FOLLOW;
+      expect((await post()).object).toEqual(follow);
+    });
+
+    test('a Reject is delivered with the Follow too', async () => {
+      expect((await post({ type: 'Reject' })).object).toMatchObject({ id: FOLLOW.id, type: 'Follow' });
+    });
+
+    test('other activities, an object posted as an id, and the kill switch keep the read-back', async () => {
+      expect((await post({ type: 'Announce' })).object).toBe(FOLLOW.id);
+      expect((await post({ object: FOLLOW.id })).object).toBe(FOLLOW.id);
+      process.env[embed.ENV] = 'false';
+      expect((await post()).object).toBe(FOLLOW.id);
+    });
+  });
+});
+
+describe('collection pages skip unreadable items on other servers', () => {
+  test('patches the pristine collection get into a valid module, verifies on a second run and refuses drift', () => {
+    const result = unreadable.patchGet(pristine('collectionGet'));
+    expect(result.changed).toBe(true);
+    expect(() => assertModuleSyntax(result.source)).not.toThrow();
+    expect(unreadable.patchGet(result.source)).toEqual({ source: result.source, changed: false });
+    expect(() => unreadable.patchGet(result.source.replace(unreadable.AFTER, unreadable.BEFORE))).toThrow(/drifted/u);
+    expect(() => unreadable.patchGet(pristine('collectionGet').replace(unreadable.BEFORE, ''))).toThrow(/refusing/u);
+  });
+
+  describe('collection.get', () => {
+    const COLLECTION = `${ALICE}/inbox`;
+    const LOCAL = `${ALICE}/data/as/activity/1`;
+    const PEERTUBE_ACCEPT = 'https://peertube.example/accepts/follows/1';
+    let schema;
+    beforeAll(() => {
+      schema = loadPatchedModule('collectionGet', patchedChain().collectionGet);
+    });
+    afterEach(() => {
+      delete process.env[unreadable.ENV];
+    });
+
+    const failure = (code, message) => Object.assign(new Error(message), { code });
+
+    // A page that starts at the local item; `fail` maps an item to the error its read throws.
+    const page = async fail => {
+      const ctx = {
+        params: { resourceUri: COLLECTION, afterEq: LOCAL, webId: 'system' },
+        meta: {},
+        broker: { logger: { debug() {} } },
+        call: async (action, params) => {
+          switch (action) {
+            case 'jsonld.context.get':
+              return {};
+            case 'triplestore.query':
+              // The cursor check, the collection's metadata, then its items.
+              if (/\?itemExists/u.test(params.query)) return [{ itemExists: { value: 'true' } }];
+              if (/\?dereferenceItems/u.test(params.query)) {
+                const bool = value => ({ value, datatype: { value: 'http://www.w3.org/2001/XMLSchema#boolean' } });
+                return [
+                  {
+                    ordered: bool('true'),
+                    dereferenceItems: bool('true'),
+                    itemsPerPage: { value: '10', datatype: { value: 'http://www.w3.org/2001/XMLSchema#integer' } }
+                  }
+                ];
+              }
+              return [{ itemUri: { value: LOCAL } }, { itemUri: { value: PEERTUBE_ACCEPT } }];
+            case 'ldp.resource.get':
+              if (fail[params.resourceUri]) throw fail[params.resourceUri];
+              return { id: params.resourceUri, type: 'Create' };
+            case 'jsonld.parser.compact':
+              return params.input;
+            default:
+              return undefined;
+          }
+        }
+      };
+      const service = { getCollectionDataset: () => 'alice' };
+      return schema.handler.call(service, ctx);
+    };
+
+    test('an item another server will not serve is skipped instead of failing the page', async () => {
+      const result = await page({ [PEERTUBE_ACCEPT]: failure(406, 'Not Acceptable') });
+      expect(result.orderedItems.map(item => item.id)).toEqual([LOCAL]);
+    });
+
+    test('an unreadable item on the collection’s own server, and the kill switch, still fail the page', async () => {
+      await expect(page({ [LOCAL]: failure(500, 'Fuseki is down') })).rejects.toThrow('Fuseki is down');
+      process.env[unreadable.ENV] = 'false';
+      await expect(page({ [PEERTUBE_ACCEPT]: failure(401, 'Unauthorized') })).rejects.toThrow('Unauthorized');
+    });
+  });
+});

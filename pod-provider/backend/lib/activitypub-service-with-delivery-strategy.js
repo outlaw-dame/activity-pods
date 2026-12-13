@@ -6,6 +6,7 @@ const { as, sec } = require('@semapps/ontologies');
 const semappsActivityPubPackage = require('@semapps/activitypub/package.json');
 const { buildDeliveryPlanV1 } = require('../utils/activitypub-delivery-planner.mts');
 const { sanitizeDeliveryActivity } = require('../utils/activitypub-delivery-plan.mts');
+const { toFederationWireActivity } = require('../utils/activitypub-federation-wire.mts');
 const {
   DELIVERY_HANDOFF_QUEUE,
   enqueueDeliveryHandoff,
@@ -412,7 +413,23 @@ function createOutboxPostHandler(
     if (mode === 'external') assertExternalDeliveryConfiguration(this.settings);
 
     const privacySafeCtx = createPrivacySafeOutboxContext(ctx, { persistBlindSnapshot: mode === 'external' });
-    if (mode === 'native') return nativePostHandler.call(this, privacySafeCtx);
+    if (mode === 'native' && typeof this.createJob !== 'function') return nativePostHandler.call(this, privacySafeCtx);
+    if (mode === 'native') {
+      // Native delivery sends each remotePost job's activity as is, so shape it for other servers here
+      // (full public address, `published` on the object). Local jobs keep the stored form.
+      const nativeExecutionContext = Object.create(this);
+      const nativeJob = this.createJob.bind(this);
+      nativeExecutionContext.createJob = (queueName, jobId, payload, ...rest) =>
+        nativeJob(
+          queueName,
+          jobId,
+          queueName === 'remotePost' && payload && typeof payload === 'object' && !Array.isArray(payload)
+            ? { ...payload, activity: toFederationWireActivity(payload.activity) }
+            : payload,
+          ...rest
+        );
+      return nativePostHandler.call(nativeExecutionContext, privacySafeCtx);
+    }
 
     const capturedRemotePosts = [];
     const capturedLocalPosts = [];

@@ -36,6 +36,8 @@ export interface ShardMap {
 export interface RepoServiceMetadata {
   shardId: string | null;
   ranges: string | null;
+  /** Whether this process owns the firehose sequencer (sequencer-client.mts). */
+  sequencer?: boolean;
 }
 
 function hexByte(value: number): string {

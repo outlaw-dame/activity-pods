@@ -179,6 +179,15 @@ test('signed hosted staging still rejects wrong users, origins, apps, scopes, re
     'durable_account_policy_unsafe');
 });
 
+test('a durable grant request without its protocol list is turned down, not crashed', () => {
+  hosted();
+  for (const requestedProtocols of [undefined, null]) {
+    const result = authorize({ requestedProtocols });
+    assert.equal(result.allowed, false);
+    assert.equal(result.reasonCode, 'protocol_disabled');
+  }
+});
+
 test('removing hosted authorization closes the durable grant check immediately', () => {
   const file = hosted();
   assert.equal(authorize().allowed, true);

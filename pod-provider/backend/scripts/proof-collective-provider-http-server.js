@@ -11,6 +11,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { createScopedConsentFixture } = require('./fixtures/sai-scoped-consent-app.cjs');
 
+const { providerOrigin } = require('./fixtures/g1-provider-origin.cjs');
+const providerHost = new URL(providerOrigin()).hostname;
 const port = Number(process.env.G1_E2E_HTTPS_PORT || 3443);
 const { createLocalSignupApp } = require('../candidates/local-signup-app');
 const { appDocument, needDocument, oidcDocument } = createLocalSignupApp(port);
@@ -69,7 +71,7 @@ const proxy = https.createServer({
     res.writeHead(404);
     return res.end();
   }
-  if (host !== 'paper-e2e.test') {
+  if (host !== providerHost) {
     res.writeHead(421);
     return res.end();
   }

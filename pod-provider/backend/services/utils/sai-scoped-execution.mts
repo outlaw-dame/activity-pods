@@ -420,7 +420,7 @@ async function readScopedProvenance(store:Pick<ScopedStore,'select'>,owner:strin
 export async function runReviewedScopedGrantPublication(store:ScopedStore,
   items:Parameters<typeof compileReviewedScopedGrantPublication>[0],registration:ScopedRegistryIdentity,
   previous:ScopedRegistryPrevious,now:()=>string=()=>new Date().toISOString(),recoveryOnly=false){
-  type Result={outcome:Exclude<ImmutableCandidateOutcome,'ready'>;accessGrantUri?:string;dataGrantUris?:readonly string[];revision?:number};
+  interface Result {outcome:Exclude<ImmutableCandidateOutcome,'ready'>;accessGrantUri?:string;dataGrantUris?:readonly string[];revision?:number}
   const failure:Result={outcome:'reconciliation-required'};
   const result=(outcome:Exclude<ImmutableCandidateOutcome,'ready'>,plan:ReturnType<typeof compileReviewedScopedGrantPublication>):Result=>
     outcome==='recorded-current'&&plan.accessGrantUri?

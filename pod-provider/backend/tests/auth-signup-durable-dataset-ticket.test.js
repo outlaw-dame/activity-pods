@@ -40,6 +40,7 @@ const SPECIFIERS=[
   '../../utils/password-reset.mts',
   '../../utils/provider-invitations.mts',
   '../utils/atproto-account-coordinator-client.mts',
+  '../utils/fast-container-wait.mts',
   '../utils/signup-identity-provisioning.mts',
   '@semapps/auth',
   'moleculer',

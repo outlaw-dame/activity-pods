@@ -57,7 +57,7 @@ test('a paged outbox is followed to its first page before liking', async () => {
     }
     if (url.endsWith('/outbox?page=1')) {
       calls.push({ url, method: init.method });
-      return new Response(JSON.stringify({ orderedItems: [{ type: ['Create'], object: { id: 'https://staging.example/oxb/data/n2' } }] }), { status: 200 });
+      return new Response(JSON.stringify({ orderedItems: [{ type: ['Create'], object: { type: 'Note', current: 'https://staging.example/oxb/data/n2' } }] }), { status: 200 });
     }
     return base(url, init);
   };

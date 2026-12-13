@@ -95,7 +95,11 @@ function firstItemId(collection) {
     const activity = typeof item === 'object' ? item : null;
     const object = activity?.object;
     const types = Array.isArray(activity?.type) ? activity.type : [activity?.type];
-    if (types.includes('Create') && object) return typeof object === 'string' ? object : object.id;
+    if (!types.includes('Create') || !object) continue;
+    if (typeof object === 'string') return object;
+    // The paged outbox embeds the Note without its id; SemApps gives it as "current" there.
+    const id = object.id || object.current;
+    if (typeof id === 'string') return id;
   }
   return null;
 }

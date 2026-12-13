@@ -10,7 +10,7 @@ import {publicKeyPemFromMultibase} from './provider-authority.mjs';
 import {createFixedOriginPlcHttpsRequester} from './fixed-origin-pds-https.mjs';
 import {loadHostedProviderRoleConfig} from './hosted-provider-role-config.mjs';
 import {openHostedNativeSql} from './account-reservation-authority.mjs';
-import coordinator from '../../services/utils/atproto-account-coordinator-client.js';
+import coordinator from '../../services/utils/atproto-account-coordinator-client.mts';
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
 const USER=/^claimtest-[a-z0-9]{8,24}$/u;
 const DID=/^did:plc:[a-z2-7]{24}$/u,CID=/^bafyre[a-z2-7]{53}$/u,REV=/^[234567abcdefghij][234567abcdefghijklmnopqrstuvwxyz]{12}$/u;

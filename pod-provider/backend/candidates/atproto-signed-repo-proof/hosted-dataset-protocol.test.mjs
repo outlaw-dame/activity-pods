@@ -1,7 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
-import wire from '../../services/utils/atproto-account-coordinator-client.js';
+import wire from '../../services/utils/atproto-account-coordinator-client.mts';
 import {signScopedDatasetClaim} from './dataset-claim-codec.mjs';
 import {createHostedDatasetRequest,verifyHostedDatasetResponse,makeHostedDatasetProtocol} from './hosted-dataset-protocol.mjs';
 const providerOrigin='https://provider.up.railway.app';

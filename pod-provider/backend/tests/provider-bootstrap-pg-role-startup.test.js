@@ -1,6 +1,6 @@
 'use strict';
 
-const service = require('../services/provider-capabilities.service');
+const service = require('../services/provider-capabilities.service.mts').ProviderCapabilitiesService;
 
 describe('provider bootstrap PostgreSQL least-privilege startup gate', () => {
   test('refuses service startup and closes the pool when the reader role is unsafe', async () => {

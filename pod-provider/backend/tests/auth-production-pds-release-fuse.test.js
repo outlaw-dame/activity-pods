@@ -14,7 +14,7 @@ jest.mock('../config/config', () => ({
 }));
 jest.mock('../config/transport', () => ({}));
 
-const schema = require('../services/core/auth');
+const { AuthService: schema } = require('../services/core/auth.mts');
 
 describe('production new-account signed-PDS release fuse', () => {
   const saved = {

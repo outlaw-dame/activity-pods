@@ -2,7 +2,7 @@
  * obtain a fresh provider-authenticated grant through a trusted callback.
  * No HTTP route, browser enrollment, account creation or completion.
  */
-import wire from '../../services/utils/atproto-account-coordinator-client.js';
+import wire from '../../services/utils/atproto-account-coordinator-client.mts';
 const USERNAME=/^claimtest-[a-z0-9]{8,24}$/u;
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
 const HEX=/^[a-f0-9]{64}$/u;

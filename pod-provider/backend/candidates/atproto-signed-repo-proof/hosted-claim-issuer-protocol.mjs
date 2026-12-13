@@ -5,7 +5,7 @@
  * for the ticket itself.
  */
 import crypto from 'node:crypto';
-import wire from '../../services/utils/atproto-account-coordinator-client.js';
+import wire from '../../services/utils/atproto-account-coordinator-client.mts';
 import { verifyScopedDatasetClaim } from './dataset-claim-codec.mjs';
 import { digest, exact, matches, makeEnvelopeCodec } from './hosted-rpc-codec.mjs';
 

@@ -88,9 +88,9 @@ test('canonical coordinator: actual restricted SQL, durable fence and no duplica
       [{ idempotencyKey, challengeToken: proof }]);
     assert.equal((await owner.query('SELECT sealed_proof IS NULL AS cleared FROM paper_browser_signup.transactions')).rows[0].cleared,true);
     const { makeLocalSignupVerifier, issueLocalInvitation } = require('../candidates/local-browser-signup-verifier');
-    const api = require('../services/unified-account-api.service').methods;
-    const policy = require('../services/provider-capabilities.service').methods;
-    const { fingerprint: signupFingerprint } = require('../services/utils/atproto-account-coordinated-signup');
+    const api = require('../services/unified-account-api.service.mts').UnifiedAccountApiService.methods;
+    const policy = require('../services/provider-capabilities.service.mts').ProviderCapabilitiesService.methods;
+    const { fingerprint: signupFingerprint } = require('../services/utils/atproto-account-coordinated-signup.mts');
     const invitationKeys = crypto.generateKeyPairSync('ed25519');
     const scope = { ...txConfig };
     const verificationKey = crypto.randomBytes(32).toString('base64url');

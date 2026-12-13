@@ -3,7 +3,7 @@
 const { Errors: { MoleculerError } } = require('moleculer');
 const { isHostedStaging } = require('../utils/paper-release-mode');
 const { assertHostedGroupApproval } = require('./hosted-sai-manifest');
-const unifiedAccountApi = require('../services/unified-account-api.service');
+const unifiedAccountApi = require('../services/unified-account-api.service.mts').UnifiedAccountApiService;
 const { makeLocalSignupVerifier } = require('./local-browser-signup-verifier');
 const { makeBrowserSignupTransaction } = require('./browser-signup-transaction');
 const { createProviderEnrollmentHandoff } = require('./provider-enrollment-handoff');

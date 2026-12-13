@@ -1,7 +1,7 @@
 'use strict';
 const { ServiceBroker } = require('moleculer');
-const api = require('../services/unified-account-api.service');
-const provider = require('../services/provider-capabilities.service');
+const api = require('../services/unified-account-api.service.mts').UnifiedAccountApiService;
+const provider = require('../services/provider-capabilities.service.mts').ProviderCapabilitiesService;
 
 describe('unified account completion is fail-closed after side effects', () => {
   it('rejects production unified API before reserving a username or creating a DID', async () => {

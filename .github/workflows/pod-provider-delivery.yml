@@ -26,7 +26,7 @@ on:
     branches: [master, feat/paper-hosted-staging-release-mode, fix/hosted-delivery-combined-remediation]
     paths:
       - 'pod-provider/backend/services/nodeinfo.mts'
-      - 'pod-provider/backend/services/provider-capabilities.service.js'
+      - 'pod-provider/backend/services/provider-capabilities.service.mts'
       - 'pod-provider/docker/**'
       - 'pod-provider/backend/package.json'
       - 'pod-provider/backend/yarn.lock'

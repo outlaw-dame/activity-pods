@@ -5,7 +5,7 @@ import { Errors } from 'moleculer';
 import { SingleResourceContainerMixin } from '@semapps/ldp';
 import { ACTIVITY_TYPES } from '@semapps/activitypub';
 import { readNativeAppRegistration, resolveNativeRegistrationOwner } from '../utils/sai-v23-policy.mts';
-import { nativeScopedEndpointEnabled, mutateNativeScopedResource, discoverNativeScopedResource } from '../utils/sai-scoped-endpoint.mts';
+import { nativeScopedEndpointEnabled, mutateNativeScopedResource, discoverNativeScopedResource, discoverNativeScopedRegistry } from '../utils/sai-scoped-endpoint.mts';
 
 /** The parts of the @rdfjs/data-model factory the hook uses. */
 interface RdfDataModel {
@@ -28,6 +28,7 @@ interface AuthAgentParams {
   expectedRevision?: number;
   operationId?: string;
   authorizations?: unknown;
+  groupUri?: string;
 }
 /** The parts of a Moleculer Context the actions and the hook use. */
 interface AuthAgentContext {
@@ -104,7 +105,8 @@ export const AuthAgentService = {
             ? { 'GET /app-registrations': 'auth-agent.getAppRegistration' } : {}),
           ...(nativeScopedEndpointEnabled()
             ? { 'POST /resource-authorizations': 'auth-agent.setResourceAuthorizations',
-              'GET /resource-authorizations': 'auth-agent.getResourceAuthorization' } : {})
+              'GET /resource-authorizations': 'auth-agent.getResourceAuthorization',
+              'GET /scoped-grants': 'auth-agent.getScopedGrant' } : {})
         }
       }
     });
@@ -155,6 +157,12 @@ export const AuthAgentService = {
         agent:{type:'string',max:2048} },
       async handler(ctx:AuthAgentContext) {
         return discoverNativeScopedResource(ctx);
+      }
+    },
+    getScopedGrant: {
+      params: { $$strict:true, agent:{type:'string',max:2048},groupUri:{type:'string',max:2048} },
+      async handler(ctx:AuthAgentContext) {
+        return discoverNativeScopedRegistry(ctx);
       }
     },
     setResourceAuthorizations: {

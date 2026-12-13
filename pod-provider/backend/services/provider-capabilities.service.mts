@@ -803,7 +803,7 @@ export const ProviderCapabilitiesService = {
         return this.deny('invalid_reservation_scope',
           'Canonical account reservation scope is invalid', false, 400);
       }
-      const protocols = this.normalizeRequestedProtocols(input.requestedProtocols as ProtocolsInput);
+      const protocols = this.normalizeRequestedProtocols(input.requestedProtocols);
       if (!protocols.solid || !protocols.activitypub || !protocols.atproto) {
         return this.deny('protocol_disabled',
           'New unified accounts must provision Solid, ActivityPub and ATProto together', false, 403);
@@ -1048,7 +1048,10 @@ export const ProviderCapabilitiesService = {
       };
     },
 
-    normalizeRequestedProtocols(protocols: ProtocolsInput): RequestedProtocols {
+    normalizeRequestedProtocols(input: ProtocolsInput | null | undefined): RequestedProtocols {
+      // A missing or malformed protocol list asks for no ATProto, so a unified
+      // signup is turned down as protocol_disabled instead of throwing.
+      const protocols: ProtocolsInput = input && typeof input === 'object' ? input : {};
       return {
         solid: protocols.solid !== false,
         activitypub: protocols.activitypub !== false,

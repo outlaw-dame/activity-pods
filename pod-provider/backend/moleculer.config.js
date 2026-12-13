@@ -40,6 +40,7 @@ const { ActorBindingMiddleware } = require('./middlewares/actor-binding.mts');
 const { InboundEmbedCheckMiddleware } = require('./middlewares/inbound-embed-check.mts');
 const { BlockEnforcementMiddleware } = require('./middlewares/block-enforcement.mts');
 const { PodContainerBootstrapMiddleware } = require('./middlewares/pod-container-bootstrap.mts');
+const { ActorCollectionsBootstrapMiddleware } = require('./middlewares/actor-collections-bootstrap.mts');
 const { createPhase8Tier1Instrumentation } = require('./lib/apdm-phase8-tier1-instrumentation');
 const { createPhase11QueryAttribution } = require('./lib/apdm-phase11-query-attribution');
 const { createFanoutCallPathProfile } = require('./lib/apdm-fanout-call-path-profile.mts');
@@ -213,6 +214,11 @@ middlewares.push(AccountEnrollmentMiddleware());
 // Apply on every broker that may host ldp.registry: a new Pod's containers are created level by level in parallel
 // instead of one at a time, which was most of the signup wait. Off switch: POD_PARALLEL_CONTAINER_BOOTSTRAP=false.
 middlewares.push(PodContainerBootstrapMiddleware());
+// Apply on every broker that may host activitypub.collections-registry: a new actor's collections are attached in
+// parallel (ACTOR_COLLECTIONS_CONCURRENCY, default 6) instead of one at a time, so signup's wait for inbox, outbox,
+// followers and following doesn't run out. Signup adds the actor type with ldp.resource.patch, so the patched event
+// is the one that matters; created and updated are covered too. Off switch: ACTOR_PARALLEL_COLLECTIONS=false.
+middlewares.push(ActorCollectionsBootstrapMiddleware());
 // Apply on every broker: any action may set ctx.meta.$statusMessage, and a
 // refused character there crashes the process that writes the HTTP response.
 middlewares.push(SanitizeStatusMessageMiddleware());

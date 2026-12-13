@@ -11,6 +11,7 @@ import type { CoordinatorAdmission } from '../utils/atproto-account-coordinator-
 import type { DatasetTicket } from '../utils/atproto-dataset-admin-delegation.mts';
 import { provisionSignupIdentity } from '../utils/signup-identity-provisioning.mts';
 import type { SignupIdentityContext, SignupIdentityService } from '../utils/signup-identity-provisioning.mts';
+import { waitForControlledContainer } from '../utils/fast-container-wait.mts';
 import paperReleaseMode from '../../utils/paper-release-mode.js';
 import {
   createInvitationRedeemer,
@@ -458,7 +459,10 @@ export const AuthService = {
         if (typeof timer.unref === 'function') timer.unref();
       });
       try {
-        await Promise.race([ctx.call('keys.container.waitForContainerCreation', { webId }), timeoutPromise]);
+        await Promise.race([
+          waitForControlledContainer(ctx, 'keys.container', webId, { maxWaitMs: timeoutMs }),
+          timeoutPromise
+        ]);
       } finally {
         if (timer) clearTimeout(timer);
       }

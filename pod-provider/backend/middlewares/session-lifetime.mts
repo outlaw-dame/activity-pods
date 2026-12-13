@@ -13,6 +13,10 @@
  *   from data the account already keeps, so nothing new is stored and an account that moves to another
  *   provider carries its state with it.
  *
+ * - cid (sessions started with a passkey only): the SHA-256 of that passkey's credential ID. The session
+ *   verifies only while that passkey is still stored for the account (passkeys-api.isCredentialActive), so
+ *   removing a passkey signs out the sessions it started.
+ *
  * A signed token without exp or sv (issued before this change) no longer verifies; the person signs in
  * again. Fingerprints are cached per WebID for a few seconds so a session check does not add a query to
  * every request; a password change on this instance clears the cache at once, and other instances see it
@@ -29,6 +33,7 @@ const MAX_SESSION_TTL_SECONDS = 365 * 24 * 60 * 60;
 const DEFAULT_CACHE_MS = 15_000;
 const MAX_CACHE_ENTRIES = 10_000;
 const FINGERPRINT_PATTERN = /^[A-Za-z0-9_-]{22}$/;
+const PASSKEY_DIGEST_PATTERN = /^[0-9a-f]{64}$/;
 
 /** Actions after which an account's password hash may have changed. */
 const CREDENTIAL_CHANGES = new Set([
@@ -36,6 +41,12 @@ const CREDENTIAL_CHANGES = new Set([
   'auth.account.setNewPassword',
   'auth.account.update',
   'auth.account.remove'
+]);
+
+/** Actions after which a passkey a session was started with may be gone. */
+const PASSKEY_CHANGES = new Set([
+  'passkeys-api.deleteCredential',
+  'passkeys-api.removeAllForWebId'
 ]);
 
 interface Account { webId?: unknown; hashedPassword?: unknown }
@@ -84,6 +95,19 @@ export function SessionLifetimeMiddleware({
 }: { ttlSeconds?: number; cacheMs?: number; now?: () => number; logger?: Logger } = {}) {
   const ttl = ttlSeconds ?? sessionTtlSeconds(undefined, logger);
   const cache = new Map<string, { fingerprint: string | null; until: number }>();
+  const passkeyCache = new Map<string, { active: boolean; until: number }>();
+
+  /** Whether the passkey a session was started with is still stored for its account. Throws when unknown. */
+  const passkeyActive = async (ctx: SessionContext, webId: string, cid: string) => {
+    const key = `${webId}\0${cid}`;
+    const cached = passkeyCache.get(key);
+    if (cached && cached.until > now()) return cached.active;
+    const active = await ctx.broker.call('passkeys-api.isCredentialActive', { webId, cid },
+      { meta: {}, timeout: 5000, retries: 0 }) === true;
+    if (passkeyCache.size >= MAX_CACHE_ENTRIES) passkeyCache.delete(passkeyCache.keys().next().value as string);
+    passkeyCache.set(key, { active, until: now() + cacheMs });
+    return active;
+  };
 
   /** The account's current fingerprint, or null when it has no account. Throws when the lookup fails. */
   const currentFingerprint = async (ctx: SessionContext, webId: string, fresh: boolean) => {
@@ -131,9 +155,13 @@ export function SessionLifetimeMiddleware({
           if (!plainObject(payload)) return payload;
           if (typeof payload.webId !== 'string' || !payload.webId ||
               !Number.isSafeInteger(payload.exp) || typeof payload.sv !== 'string') return false;
+          if (payload.cid !== undefined &&
+              (typeof payload.cid !== 'string' || !PASSKEY_DIGEST_PATTERN.test(payload.cid))) return false;
           try {
             const fingerprint = await currentFingerprint(ctx, payload.webId, false);
-            return fingerprint && sameFingerprint(payload.sv, fingerprint) ? payload : false;
+            if (!fingerprint || !sameFingerprint(payload.sv, fingerprint)) return false;
+            if (typeof payload.cid === 'string' && !(await passkeyActive(ctx, payload.webId, payload.cid))) return false;
+            return payload;
           } catch {
             return false;
           }
@@ -146,6 +174,16 @@ export function SessionLifetimeMiddleware({
             return await next(ctx);
           } finally {
             cache.clear();
+          }
+        };
+      }
+
+      if (PASSKEY_CHANGES.has(action.name)) {
+        return async function changePasskeys(ctx: SessionContext) {
+          try {
+            return await next(ctx);
+          } finally {
+            passkeyCache.clear();
           }
         };
       }

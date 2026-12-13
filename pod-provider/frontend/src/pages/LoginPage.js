@@ -566,12 +566,17 @@ const LogInForm = ({ onLogin, interactionId, redirectTarget }) => {
   const [passkeyLoading, setPasskeyLoading] = useState(false);
   const [passwordError, setPasswordError] = useState('');
 
-  // A password change ends every sign-in, this one included; the settings page leaves a note to show here.
+  // A password change ends every sign-in, this one included, and changing passkeys needs a recent sign-in; the
+  // settings page leaves a note to show here.
   useEffect(() => {
     try {
-      if (window.sessionStorage.getItem(SIGNED_OUT_NOTICE_KEY) === 'password_changed') {
+      const notice = window.sessionStorage.getItem(SIGNED_OUT_NOTICE_KEY);
+      if (notice === 'password_changed') {
         window.sessionStorage.removeItem(SIGNED_OUT_NOTICE_KEY);
         notify('app.notification.password_changed_sign_in_again', { type: 'info' });
+      } else if (notice === 'passkey_reauth') {
+        window.sessionStorage.removeItem(SIGNED_OUT_NOTICE_KEY);
+        notify('app.notification.passkey_sign_in_again', { type: 'info' });
       }
     } catch (_error) {
       // Storage may be unavailable (private mode); the form still works.

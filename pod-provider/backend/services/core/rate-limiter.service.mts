@@ -25,6 +25,10 @@
  *   atproto_plc_sign     10 / user / hour   (sign a did:plc operation with that code)
  *   atproto_plc_submit   10 / user / hour   (submit a signed did:plc operation)
  *   atproto_identity_status 120 / user / hour (read the did:plc state from the PLC directory)
+ *   passkey_signin_credential 20 / passkey / 15 minutes
+ *   passkey_signin_address  60 / IP  / minute
+ *   passkey_change          10 / user / hour   (add or remove a passkey)
+ *   app_password_change     10 / user / hour   (add or remove an app password)
  *
  * Retry: exponential backoff with full jitter, max 2 retries, max delay 200ms.
  * Circuit breaker: opens after 5 consecutive Redis failures; probes after 30s.
@@ -72,6 +76,12 @@ const BUCKETS: Record<string, { windowSec: number; max: number }> = {
   check_ip: { windowSec: 60, max: 30 }, // 30 checks   / IP    / minute
   check_session: { windowSec: 60, max: 20 }, // 20 checks   / session / minute
   login_identifier: { windowSec: 900, max: 10 }, // 10 password logins / username or email / 15 minutes
+  // Passkeys (services/passkeys-api.service.mts): sign-in has no username, so it is counted per passkey and per
+  // client address; adding or removing a passkey is counted per account.
+  passkey_signin_credential: { windowSec: 900, max: 20 }, // 20 passkey sign-ins / passkey / 15 minutes
+  passkey_signin_address: { windowSec: 60, max: 60 }, // 60 passkey sign-in requests / address / minute
+  passkey_change: { windowSec: 3_600, max: 10 }, // 10 passkey additions or removals / user / hour
+  app_password_change: { windowSec: 3_600, max: 10 }, // 10 app password additions or removals / user / hour
   // User-triggered remote lookups (WebFinger + actor fetch) and federated Updates.
   fediverse_move_alias: { windowSec: 3_600, max: 20 }, // 20 alias changes / user / hour
   fediverse_move: { windowSec: 3_600, max: 5 }, // 5 move attempts / user / hour

@@ -32,6 +32,7 @@ import {
   normalizeAppPasswordName,
   toAppPasswordRecord
 } from '../utils/app-passwords.mts';
+import { credentialFenceAt, credentialsResetError, predatesFence } from '../utils/credential-fence.mts';
 import { requireRecentSignIn, verifyOwnerSession } from '../utils/owner-session.mts';
 import { sidecarBaseUrl } from '../utils/sidecar-base-url.mts';
 import { enforceUserRateLimit } from '../utils/user-rate-limit.mts';
@@ -45,7 +46,7 @@ const { MoleculerError } = moleculer.Errors;
 interface Account { webId?: string; deletedAt?: unknown }
 type SparqlRow = Record<string, unknown>;
 /** A stored app password; removing is set once its removal has begun, after which it no longer signs anything in. */
-type StoredAppPassword = AppPasswordRecord & { removing: boolean };
+type StoredAppPassword = AppPasswordRecord & { removing: boolean; sessionIssuedAt: number | null };
 interface AppPasswordsContext {
   params: { name?: unknown; id?: unknown; webId?: string; password?: string };
   meta: { $headers?: Record<string, unknown>; $statusCode?: number };
@@ -61,7 +62,8 @@ interface AppPasswordsServiceThis {
   requireLiveAccount(ctx: AppPasswordsContext, webId: string): Promise<void>;
   listRecords(ctx: AppPasswordsContext, webId: string): Promise<StoredAppPassword[]>;
   fenceRecords(ctx: AppPasswordsContext, webId: string, ids: string[]): Promise<void>;
-  insertRecord(ctx: AppPasswordsContext, webId: string, record: AppPasswordRecord): Promise<void>;
+  insertRecord(ctx: AppPasswordsContext, webId: string, record: AppPasswordRecord, sessionIssuedAt: number): Promise<void>;
+  fenceAt(ctx: AppPasswordsContext, webId: string): Promise<number>;
   deleteRecords(ctx: AppPasswordsContext, webId: string, ids: string[]): Promise<void>;
   recordUri(id: string): string;
   triplestore(ctx: AppPasswordsContext, action: 'triplestore.query' | 'triplestore.update', query: string): Promise<unknown>;
@@ -136,6 +138,8 @@ export const AppPasswordsApiService = {
       await enforceUserRateLimit(ctx, 'app_password_change', webId, this.logger);
 
       await this.requireLiveAccount(ctx, webId);
+      // A session from before an emailed reset adds nothing (utils/credential-fence.mts).
+      if (predatesFence(session.iat, await this.fenceAt(ctx, webId))) throw credentialsResetError();
       const records = await this.listRecords(ctx, webId);
       if (records.length >= MAX_APP_PASSWORDS) {
         throw new MoleculerError(`An account can hold at most ${MAX_APP_PASSWORDS} app passwords; remove one first`,
@@ -146,7 +150,13 @@ export const AppPasswordsApiService = {
       }
 
       const { record, password } = newAppPasswordRecord(name, this.currentTime());
-      await this.insertRecord(ctx, webId, record);
+      const sessionIssuedAt = Number(session.iat);
+      await this.insertRecord(ctx, webId, record, sessionIssuedAt);
+      // A reset that began while this was written: take it back. (The password check ignores it either way.)
+      if (predatesFence(sessionIssuedAt, await this.fenceAt(ctx, webId))) {
+        await this.deleteRecords(ctx, webId, [record.id]);
+        throw credentialsResetError();
+      }
       this.notifyOwner(ctx, webId, 'added', name);
       ctx.meta.$statusCode = 201;
       return { id: record.id, name: record.name, createdAt: record.createdAt, password };
@@ -198,7 +208,10 @@ export const AppPasswordsApiService = {
       visibility: 'public',
       params: { webId: { type: 'string', min: 1, max: 2048 }, password: { type: 'string', max: 1024 } },
       async handler(this: AppPasswordsServiceThis, ctx: AppPasswordsContext) {
-        const usable = (await this.listRecords(ctx, ctx.params.webId as string)).filter(record => !record.removing);
+        const webId = ctx.params.webId as string;
+        const [records, fencedAt] = await Promise.all([this.listRecords(ctx, webId), this.fenceAt(ctx, webId)]);
+        // Not one being removed, and not one added by a session from before the latest emailed reset.
+        const usable = records.filter(record => !record.removing && !predatesFence(record.sessionIssuedAt, fencedAt));
         const match = matchAppPassword(usable, String(ctx.params.password));
         return match ? { id: match.id } : null;
       }
@@ -234,7 +247,7 @@ export const AppPasswordsApiService = {
     async listRecords(this: AppPasswordsServiceThis, ctx: AppPasswordsContext, webId: string) {
       const rows = (await this.triplestore(ctx, 'triplestore.query', sanitizeSparqlQuery`
         PREFIX apods: <${APODS}>
-        SELECT ?id ?name ?digest ?createdAt ?removedAt
+        SELECT ?id ?name ?digest ?createdAt ?removedAt ?sessionIssuedAt
         WHERE {
           ?record a apods:AppPassword ;
             apods:webId ${literal(webId)} ;
@@ -243,6 +256,7 @@ export const AppPasswordsApiService = {
             apods:digest ?digest ;
             apods:createdAt ?createdAt .
           OPTIONAL { ?record apods:removedAt ?removedAt . }
+          OPTIONAL { ?record apods:sessionIssuedAt ?sessionIssuedAt . }
         }
         ORDER BY ?createdAt
       `)) as SparqlRow[] | null;
@@ -258,7 +272,10 @@ export const AppPasswordsApiService = {
         const record = toAppPasswordRecord({
           id: value(row, 'id'), name: value(row, 'name'), digest: value(row, 'digest'), createdAt: value(row, 'createdAt')
         });
-        if (record) stored.push({ ...record, removing: value(row, 'removedAt') !== undefined });
+        const issued = Number(value(row, 'sessionIssuedAt'));
+        if (record) {
+          stored.push({ ...record, removing: value(row, 'removedAt') !== undefined, sessionIssuedAt: Number.isFinite(issued) ? issued : null });
+        }
       }
       return stored;
     },
@@ -276,7 +293,12 @@ export const AppPasswordsApiService = {
       }
     },
 
-    async insertRecord(this: AppPasswordsServiceThis, ctx: AppPasswordsContext, webId: string, record: AppPasswordRecord) {
+    async fenceAt(this: AppPasswordsServiceThis, ctx: AppPasswordsContext, webId: string) {
+      return credentialFenceAt((action, params) => ctx.call(action, params), webId);
+    },
+
+    async insertRecord(this: AppPasswordsServiceThis, ctx: AppPasswordsContext, webId: string, record: AppPasswordRecord,
+      sessionIssuedAt: number) {
       await this.triplestore(ctx, 'triplestore.update', `
         PREFIX apods: <${APODS}>
         INSERT DATA {
@@ -285,7 +307,8 @@ export const AppPasswordsApiService = {
             apods:appPasswordId ${literal(record.id)} ;
             apods:name ${literal(record.name)} ;
             apods:digest ${literal(record.digest)} ;
-            apods:createdAt ${literal(record.createdAt)} .
+            apods:createdAt ${literal(record.createdAt)} ;
+            apods:sessionIssuedAt ${literal(sessionIssuedAt)} .
         }
       `);
     },

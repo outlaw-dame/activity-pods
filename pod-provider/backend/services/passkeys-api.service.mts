@@ -10,6 +10,7 @@ import {
   type ChallengeRedis
 } from '../utils/passkey-challenges.mts';
 import { providerInvitationRedis } from '../utils/provider-invitations.mts';
+import { credentialFenceAt, credentialsResetError, predatesFence } from '../utils/credential-fence.mts';
 import { requireRecentSignIn, verifyOwnerSession } from '../utils/owner-session.mts';
 import { enforceUserRateLimit } from '../utils/user-rate-limit.mts';
 
@@ -281,7 +282,8 @@ export const PasskeysApiService = {
 
     async registrationVerify(this: PasskeysApiServiceThis, ctx: PasskeysApiContext) {
       // The ticket's challenge was issued, single-use and for 2 minutes, only after a recent sign-in.
-      const { webId } = await this.resolveSession(ctx);
+      const session = await this.resolveSession(ctx);
+      const { webId } = session;
       const ticket = this.readTicket(ctx.params.ticket, 'registration');
 
       if (ticket.webId !== webId) {
@@ -316,6 +318,10 @@ export const PasskeysApiService = {
       if (await this.getCredentialByCredentialId(ctx, credential.id)) {
         throw new MoleculerError('This passkey is already registered', 409, 'PASSKEY_ALREADY_REGISTERED');
       }
+      // A session from before an emailed reset adds nothing (utils/credential-fence.mts).
+      if (predatesFence(session.iat, await credentialFenceAt((a, p) => ctx.call(a, p), webId))) {
+        throw credentialsResetError();
+      }
       const existing = await this.listCredentialsByWebId(ctx, webId);
       if (existing.length >= this.settings.maxPasskeysPerAccount) {
         throw new MoleculerError(
@@ -336,6 +342,18 @@ export const PasskeysApiService = {
         backedUp: typeof credentialBackedUp === 'boolean' ? credentialBackedUp : null,
         lastUsedAt: null
       });
+      // A reset that began while this was written: take the passkey back out.
+      if (predatesFence(session.iat, await credentialFenceAt((a, p) => ctx.call(a, p), webId))) {
+        await this.triplestoreUpdateWithBackoff(ctx, {
+          query: sanitizeSparqlQuery`
+            DELETE { <${this.credentialUri(record.credentialId)}> ?p ?o . }
+            WHERE { OPTIONAL { <${this.credentialUri(record.credentialId)}> ?p ?o . } }
+          `,
+          dataset: 'settings',
+          webId: 'system'
+        });
+        throw credentialsResetError();
+      }
       this.notifyOwner(ctx, webId, 'added');
 
       ctx.meta.$statusCode = 201;

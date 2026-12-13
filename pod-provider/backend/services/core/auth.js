@@ -5,6 +5,7 @@ const {
 } = require('moleculer');
 const { AuthLocalService } = require('@semapps/auth');
 const CONFIG = require('../../config/config');
+const { raiseCredentialFence } = require('../../utils/credential-fence.mts');
 const transport = require('../../config/transport');
 const { mustPreserveFailedSignup } = require('../../utils/account-signup-rollback-policy.mts');
 const { resolveJwtKeyDir } = require('../../utils/jwt-key-dir.mts');
@@ -228,6 +229,9 @@ module.exports = {
           // Always called (no hasService check), so a passkeys service that is down or not yet started stops
           // the reset instead of letting it finish with the passkeys still there.
           try {
+            // Fence first: a passkey or app password that a session from before this reset adds while it runs
+            // is refused, even if it lands after the lists below were read (utils/credential-fence.mts).
+            await raiseCredentialFence((action, input) => ctx.call(action, input), params.webId, Date.now());
             await ctx.call('passkeys-api.removeAllForWebId', { webId: params.webId });
             await ctx.call('app-passwords-api.removeAllForWebId', { webId: params.webId });
           } catch (_error) {

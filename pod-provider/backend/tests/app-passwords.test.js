@@ -7,6 +7,7 @@ process.env.SEMAPPS_AUTH_RESERVED_USER_NAMES ||= 'admin';
 
 const { AppPasswordsApiService } = require('../services/app-passwords-api.service.mts');
 const { APP_PASSWORD_PATTERN, generateAppPassword, matchAppPassword } = require('../utils/app-passwords.mts');
+const { raiseCredentialFence } = require('../utils/credential-fence.mts');
 
 const ALICE = 'https://pods.example.org/alice';
 const START = 1_800_000_000_000;
@@ -23,12 +24,19 @@ function fakeSettingsDataset() {
   };
   const calls = [];
   let failing = false;
+  const fences = new Map();
   const run = async (action, { query, dataset, webId }) => {
     calls.push({ action, dataset, webId });
     if (failing) throw Object.assign(new Error('Bad request'), { code: 400 });
+    if (query.includes('_credential-fence/')) {
+      const owner = stringOf(query, 'webId');
+      if (action === 'triplestore.update') { fences.set(owner, stringOf(query, 'fencedAt')); return undefined; }
+      return fences.has(owner) ? [{ fencedAt: { value: fences.get(owner) } }] : [];
+    }
     if (action === 'triplestore.update' && /INSERT DATA/.test(query)) {
       const uri = query.match(/<([^>]+)> a apods:AppPassword/)[1];
-      records.set(uri, Object.fromEntries(['webId', 'appPasswordId', 'name', 'digest', 'createdAt'].map(k => [k, stringOf(query, k)])));
+      records.set(uri, Object.fromEntries(
+        ['webId', 'appPasswordId', 'name', 'digest', 'createdAt', 'sessionIssuedAt'].map(k => [k, stringOf(query, k)])));
       return undefined;
     }
     if (action === 'triplestore.update' && /apods:removedAt/.test(query)) {
@@ -47,7 +55,8 @@ function fakeSettingsDataset() {
         .filter(r => r.webId === owner)
         .map(r => ({
           id: { value: r.appPasswordId }, name: { value: r.name }, digest: { value: r.digest }, createdAt: { value: r.createdAt },
-          ...(r.removedAt ? { removedAt: { value: r.removedAt } } : {})
+          ...(r.removedAt ? { removedAt: { value: r.removedAt } } : {}),
+          ...(r.sessionIssuedAt ? { sessionIssuedAt: { value: r.sessionIssuedAt } } : {})
         }));
     }
     throw new Error(`unexpected ${action}`);
@@ -99,7 +108,8 @@ function setup({ sidecarStatus = 200, duringSignOut } = {}) {
   const stored = () => [...dataset.records.values()]
     .filter(r => r.webId === ALICE)
     .map(r => ({ id: r.appPasswordId, name: r.name, digest: r.digest, createdAt: r.createdAt }));
-  return { ctx, action, signIn, accounts, dataset, stored, revocations, mails, advance: ms => { clock += ms; } };
+  const raiseFence = () => raiseCredentialFence(call, ALICE, clock);
+  return { ctx, action, signIn, accounts, dataset, stored, revocations, mails, raiseFence, advance: ms => { clock += ms; } };
 }
 
 test('app passwords have the Bluesky format and are random', () => {
@@ -205,6 +215,49 @@ test('when app passwords cannot be read, a reset or deletion stops instead of le
   await expect(s.action('removeAllForWebId')(s.ctx({ webId: ALICE }))).rejects.toMatchObject({ code: 400 });
   await expect(s.action('matchForWebId')(s.ctx({ webId: ALICE, password: 'abcd-efgh-ijkl-mnop' }))).rejects.toMatchObject({ code: 400 });
   expect(s.stored()).toHaveLength(1);
+});
+
+test('a session from before an emailed reset cannot add an app password, even if the reset starts mid-write', async () => {
+  const s = setup();
+  const old = s.signIn();
+  s.advance(2000);
+  await s.raiseFence();
+  await expect(s.action('create')(s.ctx({ name: 'Late' }, old))).rejects.toMatchObject({ type: 'CREDENTIALS_RESET_SIGN_IN_AGAIN' });
+  expect(s.stored()).toEqual([]);
+
+  // The reset begins while the write is in flight: the app password is taken back out and never signs in.
+  const s2 = setup();
+  const token = s2.signIn();
+  s2.advance(2000);
+  let insertedDigest;
+  const create = s2.action('create');
+  const original = s2.dataset.run;
+  s2.dataset.run = async (action, params) => {
+    const result = await original(action, params);
+    if (/INSERT DATA/.test(params.query)) {
+      await s2.raiseFence();
+      insertedDigest = JSON.parse(/apods:digest ("[^"]*")/.exec(params.query)[1]);
+    }
+    return result;
+  };
+  await expect(create(s2.ctx({ name: 'Racing' }, token))).rejects.toMatchObject({ type: 'CREDENTIALS_RESET_SIGN_IN_AGAIN' });
+  expect(insertedDigest).toMatch(/^[0-9a-f]{64}$/);
+  expect(s2.stored()).toEqual([]);
+
+  // After signing in again with the new password, adding one works.
+  s2.dataset.run = original;
+  s2.advance(2000);
+  const fresh = await create(s2.ctx({ name: 'Fresh' }, s2.signIn()));
+  await expect(s2.action('matchForWebId')(s2.ctx({ webId: ALICE, password: fresh.password }))).resolves.toEqual({ id: fresh.id });
+});
+
+test('an app password a pre-reset session left behind no longer signs in', async () => {
+  const s = setup();
+  const created = await s.action('create')(s.ctx({ name: 'Old' }, s.signIn()));
+  s.advance(2000);
+  await s.raiseFence();
+  // Suppose its removal never ran: the password check still refuses it.
+  await expect(s.action('matchForWebId')(s.ctx({ webId: ALICE, password: created.password }))).resolves.toBeNull();
 });
 
 test('nothing is stored on the account record, whose generic update is closed in production', async () => {

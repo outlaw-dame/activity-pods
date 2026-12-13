@@ -15,6 +15,7 @@ process.env.WEBAUTHN_ORIGIN = ORIGIN;
 process.env.WEBAUTHN_TICKET_SECRET = 'test-ticket-secret-that-is-long-enough-0123456789';
 
 const { PasskeysApiService } = require('../services/passkeys-api.service.mts');
+const { raiseCredentialFence } = require('../utils/credential-fence.mts');
 const { createSoftAuthenticator } = require('./support/soft-authenticator');
 
 const ALICE = 'https://pods.example.org/alice';
@@ -82,6 +83,16 @@ function setup() {
   svc.triplestoreUpdateWithBackoff = async (_ctx, { query }) => {
     records.delete(/<([^>]+)>/.exec(query)[1]);
   };
+  // Emailed-reset fences (utils/credential-fence.mts), by WebID.
+  const fences = new Map();
+  const fenceStore = async (action, query) => {
+    const webId = JSON.parse(/apods:webId ("(?:[^"\\]|\\.)*")/.exec(query)[1]);
+    if (action === 'triplestore.update') {
+      fences.set(webId, JSON.parse(/apods:fencedAt ("[^"]*")/.exec(query)[1]));
+      return undefined;
+    }
+    return fences.has(webId) ? [{ fencedAt: { value: fences.get(webId) } }] : [];
+  };
 
   const call = async (action, params) => {
     calls.push(action);
@@ -102,6 +113,10 @@ function setup() {
       case 'mail-notifications.notify':
         mails.push(params);
         return true;
+      case 'triplestore.query':
+      case 'triplestore.update':
+        if (params.query.includes('_credential-fence/')) return fenceStore(action, params.query);
+        throw new Error(`unexpected ${action}`);
       default:
         throw new Error(`unexpected ${action}`);
     }
@@ -136,6 +151,7 @@ function setup() {
 
   return {
     svc, ctx, action, signIn, addPasskey, passkeySignIn, records, accounts, signed, calls, mails, valkey,
+    raiseFence: webId => raiseCredentialFence(call, webId, clock),
     advance: ms => { clock += ms; }
   };
 }
@@ -205,6 +221,34 @@ describe('the signed-in passkey routes', () => {
     await expect(s.action('registrationVerify')(s.ctx({ ticket, response: authenticator.register(options) }, mallory)))
       .rejects.toMatchObject({ code: 409, type: 'PASSKEY_ALREADY_REGISTERED' });
     expect([...s.records.values()].map(r => r.webId)).toEqual([ALICE]);
+  });
+
+  test('a session from before an emailed reset cannot add a passkey, even if the reset starts mid-write', async () => {
+    const s = setup();
+    const old = s.signIn(ALICE);
+    s.advance(2000);
+    await s.raiseFence(ALICE);
+    await expect(s.addPasskey(old)).rejects.toMatchObject({ type: 'CREDENTIALS_RESET_SIGN_IN_AGAIN' });
+
+    // The reset begins while the write is in flight: the passkey is taken back out.
+    const s2 = setup();
+    const token = s2.signIn(ALICE);
+    s2.advance(2000);
+    const upsert = s2.svc.upsertCredential;
+    s2.svc.upsertCredential = async (...args) => {
+      const record = await upsert(...args);
+      await s2.raiseFence(ALICE);
+      return record;
+    };
+    await expect(s2.addPasskey(token)).rejects.toMatchObject({ type: 'CREDENTIALS_RESET_SIGN_IN_AGAIN' });
+    expect(s2.records.size).toBe(0);
+    expect(s2.mails).toHaveLength(0);
+
+    // Signing in again after the reset works.
+    s2.svc.upsertCredential = upsert;
+    s2.advance(2000);
+    await s2.addPasskey(s2.signIn(ALICE));
+    expect(s2.records.size).toBe(1);
   });
 
   test('an account holds at most 20 passkeys', async () => {

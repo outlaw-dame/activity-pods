@@ -127,7 +127,7 @@ function requestIdentity(evidence: Evidence, input: ScopedRequest) {
   // Keep legacy request digests stable. Bound requests include the exact
   // normalized reviewed Need and approved modes through the desired batch.
   const requestDigest = hash([canonical, input.expectedRevision, desired,
-    ...(approval?[[approval.needUri,approval.groupUri,approval.requested]]:[])]);
+    ...(approval?[approval.binding]:[])]);
   const receipt = term(ns + 'operation:' + hash([ids.key, input.operationId]));
   return { ids, desired, canonical, requestDigest, receipt, revision,approval };
 }
@@ -388,6 +388,8 @@ export interface ApprovedScopedNeed {
   needUri:string;
   groupUri:string;
   requestedModes:readonly string[];
+  /** Provider-derived exact reviewed document/decision digest. */
+  reviewDigest?:string;
 }
 const approvedNeedGraph='<urn:apods:sai:approved-need-snapshots:v1>';
 
@@ -405,6 +407,7 @@ function approvedScopedNeed(evidence:Evidence,snapshot:Pick<ReturnType<typeof co
     new Set(need.requestedModes).size!==need.requestedModes.length||
     need.requestedModes.some(mode=>!['acl:Read','acl:Write','acl:Append'].includes(mode)))deny();
   const requested=[...need.requestedModes].sort();
+  if(need.reviewDigest!==undefined&&(typeof need.reviewDigest!=='string'||!/^[a-f0-9]{64}$/u.test(need.reviewDigest)))deny();
   if(snapshot.accessModes.some(mode=>!requested.includes(mode)))deny();
   const receipt=term('urn:apods:sai:approved-need:v1:'+hash([evidence.owner,evidence.resourceUri,snapshot.grantee,snapshot.revision]));
   const triples:Triple[]=[
@@ -415,10 +418,12 @@ function approvedScopedNeed(evidence:Evidence,snapshot:Pick<ReturnType<typeof co
     [receipt,pred('revision'),String(snapshot.revision)],
     [receipt,pred('accessNeed'),term(needUri)],
     [receipt,pred('accessNeedGroup'),term(groupUri)],
+    ...(need.reviewDigest?[[receipt,pred('reviewDigest'),'"'+need.reviewDigest+'"'] as Triple]:[]),
     ...requested.map((m):Triple=>[receipt,pred('requestedMode'),term(acl+m.slice(4))]),
     ...snapshot.accessModes.map((m):Triple=>[receipt,pred('approvedMode'),term(acl+m.slice(4))])
   ];
-  return {receipt,needUri,groupUri,requested,triples,guard:exactSubject(receipt,triples,approvedNeedGraph)};
+  const binding=[needUri,groupUri,requested,...(need.reviewDigest?[need.reviewDigest]:[])];
+  return {receipt,needUri,groupUri,requested,binding,triples,guard:exactSubject(receipt,triples,approvedNeedGraph)};
 }
 type ImmutableScopedInput=Parameters<typeof compileScopedGrantEvidence>[1] & {approvedNeed?:ApprovedScopedNeed};
 function immutableScopedGrantParts(evidence: Evidence,input:ImmutableScopedInput) {
@@ -434,7 +439,7 @@ function immutableScopedGrantParts(evidence: Evidence,input:ImmutableScopedInput
     provenanceKeys.map(k=>k==='storageRoot'?root:evidence[k]),
     snapshot.revision,snapshot.grantee,snapshot.accessModes,snapshot.delegationAllowed,epochs,
     snapshot.child ? [snapshot.child.grantee,snapshot.child.accessModes] : null,
-    ...(need?[[need.needUri,need.groupUri,need.requested]]:[])]);
+    ...(need?[need.binding]:[])]);
   const direct = term(checkedIri(root+'/sai-grant-version-'+version));
   const child = snapshot.child ? term(checkedIri(root+'/sai-delegated-grant-version-'+hash([version,snapshot.child.grantee]))) : undefined;
   const original = projections(evidence,snapshot.grantee,[...snapshot.accessModes]);
@@ -698,7 +703,7 @@ export function compileScopedTransaction(evidence: Evidence, input: {
     return !parent?.accessModes.length || slot.child?.accessModes.some(m => !parent.accessModes.includes(m as typeof parent.accessModes[number]));
   })) deny();
   const digest = hash([canonical, input.expectedRevision, previous, desired, ...(slots.length ? [slots] : []),
-    ...(approval?[[approval.needUri,approval.groupUri,approval.requested]]:[])]);
+    ...(approval?[approval.binding]:[])]);
   const revision = pred('revision');
   const receiptTriples: Triple[] = [
     [receipt, pred('resource'), state], [receipt, pred('digest'), '"' + digest + '"'],

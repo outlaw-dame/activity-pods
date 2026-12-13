@@ -168,6 +168,22 @@ test('bounded AccessGrant envelope binds exact current Need-backed DataGrants wi
   expect(()=>compileImmutableAccessGrantCandidate([one],'2026-02-30T00:00:00.000Z')).toThrow();
 });
 
+test('reviewed semantic digest is bound to immutable candidate and exact operation receipt',()=>{
+  const {compileScopedTransaction}=require('../services/utils/sai-scoped-transaction.mts');
+  const approvedNeed={needUri:'https://agent.example/bob#need',groupUri:'https://agent.example/bob#group',requestedModes:['acl:Read'],reviewDigest:'a'.repeat(64)};
+  const request={expectedRevision:0,operationId:'00000000-0000-4000-8000-000000000001',
+    previous:[{grantee,accessModes:[]}],desired:[{grantee,accessModes:['acl:Read']}],approvedNeed};
+  const plan=compileScopedTransaction(evidence,request);
+  const one=compileImmutableScopedGrantCandidate(evidence,{...input,accessModes:['acl:Read'],approvedNeed});
+  const other={...approvedNeed,reviewDigest:'b'.repeat(64)};
+  expect(plan.approvedNeedReceiptUri).toBe(one.approvedNeedReceiptUri);
+  expect(plan.update).toContain('reviewDigest');
+  expect(one.currentQuery).toContain('reviewDigest');
+  expect(one.grantUri).not.toBe(compileImmutableScopedGrantCandidate(evidence,{...input,accessModes:['acl:Read'],approvedNeed:other}).grantUri);
+  expect(plan.requestDigest).not.toBe(compileScopedTransaction(evidence,{...request,approvedNeed:other}).requestDigest);
+  expect(()=>compileScopedTransaction(evidence,{...request,approvedNeed:{...approvedNeed,reviewDigest:'not-a-digest'}})).toThrow();
+});
+
 test('private grant registry selection binds exact registration, immutable current envelope and predecessor',()=>{
   const {compileScopedRegistryReplacement,compileScopedRegistryWithdrawal,compileImmutableAccessGrantCandidate}=require('../services/utils/sai-scoped-transaction.mts');
   const approvedNeed={needUri:grantee+'#need',groupUri:grantee+'#group',requestedModes:['acl:Read']};

@@ -189,6 +189,32 @@ describe('createAppShellProxy', () => {
     await new Promise(resolve => down.close(resolve));
   });
 
+  test("closes the browser's response when the frontend's answer breaks off", async () => {
+    const broken = http.createServer((request, response) => {
+      response.writeHead(200, { 'Content-Type': 'text/html', 'Content-Length': '1000' });
+      response.write('<html>part');
+      setTimeout(() => response.socket.destroy(), 20);
+    });
+    const brokenUrl = await listen(broken);
+    const proxy = createAppShellProxy({ baseUrl: 'http://127.0.0.1/', upstreamUrl: brokenUrl });
+    const front = http.createServer((request, response) => proxy(request, response));
+    const frontUrl = await listen(front);
+    const outcome = await new Promise(resolve => {
+      http
+        .get(`${frontUrl}/network`, { headers: { accept: 'text/html' } }, res => {
+          res.on('data', () => {});
+          res.on('aborted', () => resolve('aborted'));
+          res.on('error', () => resolve('aborted'));
+          res.on('end', () => resolve('ended'));
+        })
+        .on('error', () => resolve('aborted'));
+      setTimeout(() => resolve('hung'), 3000);
+    });
+    expect(outcome).toBe('aborted');
+    await new Promise(resolve => front.close(resolve));
+    await new Promise(resolve => broken.close(resolve));
+  });
+
   test('is off unless a usable frontend URL is configured', () => {
     expect(createAppShellProxy({ baseUrl: 'http://pods.example/', upstreamUrl: '' })).toBeNull();
     expect(createAppShellProxy({ baseUrl: 'http://pods.example/', upstreamUrl: 'not a url' })).toBeNull();

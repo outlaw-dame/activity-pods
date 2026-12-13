@@ -18,6 +18,7 @@
  * applyContentIsolationHeaders. Those apply whether or not the app is served here.
  */
 import http from 'node:http';
+import { pipeline } from 'node:stream';
 import https from 'node:https';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 
@@ -203,7 +204,14 @@ export function createAppShellProxy({ baseUrl, upstreamUrl, logger }: AppShellPr
           res.setHeader('Cache-Control', IMMUTABLE);
         }
         res.writeHead(status);
-        upstreamResponse.pipe(res);
+        // pipeline, not pipe: when the frontend's answer breaks off, the browser's response is closed too instead of
+        // being left open.
+        pipeline(upstreamResponse, res, error => {
+          if (error) {
+            logger?.warn(`[AppShell] The frontend's answer for ${path} broke off: ${error.message}`);
+            res.destroy();
+          }
+        });
       }
     );
     upstreamRequest.on('timeout', () => upstreamRequest.destroy(new Error('timed out')));

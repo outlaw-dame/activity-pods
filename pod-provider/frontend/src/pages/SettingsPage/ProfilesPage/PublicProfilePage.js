@@ -18,6 +18,7 @@ import {
 import { Link } from 'react-router-dom';
 import { Box, Alert, Card, Chip, Stack, Typography } from '@mui/material';
 import { ImageInput } from '@semapps/input-components';
+import { IMAGE_DROPZONE_OPTIONS } from '../../../common/dropzoneOptions';
 import VisibilityIcon from '@mui/icons-material/Visibility';
 import VerifiedIcon from '@mui/icons-material/Verified';
 import LinkIcon from '@mui/icons-material/Link';
@@ -235,6 +236,7 @@ export const PublicProfilePage = () => {
             <ImageInput
               source="icon"
               accept="image/*"
+              options={IMAGE_DROPZONE_OPTIONS}
               format={v => {
                 if (v?.url) {
                   return { src: v.url };

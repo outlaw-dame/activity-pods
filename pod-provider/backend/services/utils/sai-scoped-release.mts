@@ -10,9 +10,9 @@ function disposableTestMarkers(env: NodeJS.ProcessEnv): boolean {
 
 function selectedOrigin(env: NodeJS.ProcessEnv): string | null {
   if (!disposableTestMarkers(env)) return null;
-  const second = env.APODS_SAI_SECOND_PROVIDER_DISPOSABLE;
+  const second = env['APODS_SAI_SECOND_PROVIDER_DISPOSABLE'];
   if (second === 'confirmed' && env.SEMAPPS_HOME_URL === secondaryOrigin + '/') return secondaryOrigin;
-  if (second === undefined && env.SEMAPPS_HOME_URL === primaryOrigin + '/') return primaryOrigin;
+  if ((second === undefined || second === '') && env.SEMAPPS_HOME_URL === primaryOrigin + '/') return primaryOrigin;
   return null;
 }
 
@@ -23,5 +23,6 @@ export const disposableOrigin = selectedOrigin(process.env) ?? primaryOrigin;
 // Production release still requires separately reviewed lifecycle/other-writer
 // and distributed cache fencing. Neither fixture can activate normal origins.
 export function nativeScopedEndpointEnabled(env = process.env): boolean {
-  return selectedOrigin(env) !== null;
+  const origin = selectedOrigin(env);
+  return origin !== null && (env !== process.env || origin === disposableOrigin);
 }

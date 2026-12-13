@@ -1,6 +1,6 @@
 import { compileScopedTransaction, scopedStateReadQuery, scopedRequestOutcomeQuery, scopedRevocationEvidenceQuery, scopedDelegationSlotReadQuery, compileScopedGrantEvidence, compileImmutableScopedGrantCandidate } from './sai-scoped-transaction.mts';
 import type { ScopedDelegationSlot, ScopedRegistryIdentity, ScopedRegistryPrevious } from './sai-scoped-transaction.mts';
-import { scopedRegistrySelectionReadQuery, compileScopedRegistryDiscovery, scopedRegistryReconstructionQueries, scopedApprovedNeedReadQuery } from './sai-scoped-transaction.mts';
+import { scopedRegistrySelectionReadQuery, compileScopedRegistryDiscovery, scopedRegistryReconstructionQueries, scopedApprovedNeedReadQuery, compileReviewedScopedGrantPublication } from './sai-scoped-transaction.mts';
 import type { ScopedAdmissionEpoch } from './sai-scoped-epoch.mts';
 import { readScopedEpoch } from './sai-scoped-epoch.mts';
 import { normalizeResourceAuthorizationBatch } from './sai-v23-policy.mts';
@@ -120,6 +120,13 @@ function readTerm(value: unknown) {
     (term.datatype as { value?: unknown } | undefined)?.value;
   if (typeof term.value !== 'string') throw new Error('Malformed managed SAI state');
   return { type, datatype, value: term.value };
+}
+function readGrantTimestamp(value:unknown){
+  const t=readTerm(value);
+  if(!['literal','typed-literal','Literal'].includes(String(t.type))||t.datatype!==xsd+'dateTime'||
+    !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/u.test(t.value)||
+    !Number.isFinite(Date.parse(t.value)))throw new Error('Malformed grant timestamp');
+  return new Date(t.value).toISOString();
 }
 function readUri(value: unknown) {
   const term = readTerm(value);
@@ -402,6 +409,50 @@ async function readScopedProvenance(store:Pick<ScopedStore,'select'>,owner:strin
   return Object.freeze({evidence:Object.freeze(evidence),revision:readRevision(row.revision)});
 }
 
+/** Recover a prior publication attempt using its deterministic envelope
+ * identity, not a caller-retained issuance timestamp. The independently
+ * admitted original predecessor and reviewed items MUST be unchanged.
+ * An existing envelope is read-only recovery, never permission to select
+ * it again. Use the separate explicit replacement flow for that decision.
+ * If two fresh attempts race with different provider timestamps, reconcile
+ * only the actual stored timestamp and the exact original selection receipt.
+ */
+export async function runReviewedScopedGrantPublication(store:ScopedStore,
+  items:Parameters<typeof compileReviewedScopedGrantPublication>[0],registration:ScopedRegistryIdentity,
+  previous:ScopedRegistryPrevious,now:()=>string=()=>new Date().toISOString()){
+  interface Result {outcome:Exclude<ImmutableCandidateOutcome,'ready'>;accessGrantUri?:string;dataGrantUris?:readonly string[];revision?:number}
+  const failure:Result={outcome:'reconciliation-required'};
+  const result=(outcome:Exclude<ImmutableCandidateOutcome,'ready'>,plan:ReturnType<typeof compileReviewedScopedGrantPublication>):Result=>
+    outcome==='recorded-current'&&plan.accessGrantUri?
+      Object.freeze({outcome,accessGrantUri:plan.accessGrantUri,dataGrantUris:plan.dataGrantUris,revision:plan.revision}):{outcome};
+  try{
+    const initial=compileReviewedScopedGrantPublication(items,now(),registration,previous);
+    const readTimestamp=async()=>{
+      const rows=await store.select(initial.timestampQuery);
+      if(!Array.isArray(rows)||rows.length>1)throw Error('Ambiguous grant publication timestamp');
+      if(!rows.length)return null;
+      if(!rows[0]||typeof rows[0]!=='object')throw Error('Malformed grant publication timestamp');
+      return readGrantTimestamp(rows[0].timestamp);
+    };
+    const recover=async(timestamp:string)=>{
+      const exact=compileReviewedScopedGrantPublication(items,timestamp,registration,previous);
+      const outcome=await readImmutableCandidateOutcome(store,exact);
+      return outcome==='ready'?failure:result(outcome,exact);
+    };
+    const before=await readTimestamp();
+    if(before!==null)return await recover(before);
+    const outcome=await executeImmutableCandidate(store,initial);
+    if(outcome==='recorded-current')return result(outcome,initial);
+    // A competing timestamp can make the exact receipt appear recorded
+    // but not current under our tentative plan. Reconstruct the stored
+    // instant even for that outcome; only the exact final proof can
+    // distinguish a true historical selection from a timestamp race.
+    // No second write, even when the original response was ambiguous.
+    const after=await readTimestamp();
+    return after===null?result(outcome,initial):await recover(after);
+  }catch{return failure;}
+}
+
 /** Recover the current selection from existing durable RDF records without
  * a caller-retained issuance request or a second source of grant truth.
  * Every preliminary value is only reconstruction input; discovery refuses
@@ -424,16 +475,9 @@ async function reconstructScopedRegistryGrant(store:Pick<ScopedStore,'select'>,r
     throw new Error('Contradictory selection predecessor');
   const previous={revision:prior,accessGrantUri:one.previousGrant===undefined?null:readUri(one.previousGrant)};
   const envelope=await bounded(queries.envelope,1,16);
-  const timestamp=(value:unknown)=>{
-    const t=readTerm(value);
-    if(!['literal','typed-literal','Literal'].includes(String(t.type))||t.datatype!==xsd+'dateTime'||
-      !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/u.test(t.value)||
-      !Number.isFinite(Date.parse(t.value)))throw new Error('Malformed grant timestamp');
-    return new Date(t.value).toISOString();
-  };
-  const grantedAt=timestamp(envelope[0]!.grantedAt);
+  const grantedAt=readGrantTimestamp(envelope[0]!.grantedAt);
   const dataGrants=envelope.map(row=>{
-    if(timestamp(row.grantedAt)!==grantedAt)throw new Error('Contradictory grant timestamp');
+    if(readGrantTimestamp(row.grantedAt)!==grantedAt)throw new Error('Contradictory grant timestamp');
     return readUri(row.dataGrant);
   });
   const records=await bounded(queries.dataGrants(dataGrants),1,dataGrants.length*3);

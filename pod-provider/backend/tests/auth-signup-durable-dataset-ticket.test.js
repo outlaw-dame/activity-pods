@@ -29,6 +29,31 @@ function loadSignup(){
   });
   return service;
 }
+// Every runtime import of auth.mts. A new one must be stubbed or kept real on purpose above.
+const SPECIFIERS=[
+  '../../config/config.js',
+  '../../config/transport.js',
+  '../../utils/account-signup-rollback-policy.mts',
+  '../../utils/credential-fence.mts',
+  '../../utils/jwt-key-dir.mts',
+  '../../utils/paper-release-mode.js',
+  '../../utils/password-reset.mts',
+  '../../utils/provider-invitations.mts',
+  '../utils/atproto-account-coordinator-client.mts',
+  '../utils/signup-identity-provisioning.mts',
+  '@semapps/auth',
+  'moleculer',
+  'node:module',
+  'path',
+  'url-join',
+];
+test('auth imports only the modules this test stands in for or keeps real', () => {
+  const source = require('node:fs').readFileSync(
+    require('node:path').join(__dirname, '../services/core/auth.mts'), 'utf8');
+  const specifiers = [...source.matchAll(/^(?!import type)[^\n]*?(?:\bfrom\s+'([^']+)'|\brequire\(\s*'([^']+)'\s*\))/gm)]
+    .map(match => match[1] || match[2]).sort();
+  expect(specifiers).toEqual(SPECIFIERS);
+});
 async function withFlags(values,fn){
   const keys=['NODE_ENV','APODS_ACCOUNT_RESERVATION_DISPOSABLE',
     'APODS_ACCOUNT_COORDINATOR_DISPOSABLE',

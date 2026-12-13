@@ -85,8 +85,8 @@ interface UnifiedAccountApiThis {
   localBrowserRuntime?: LocalBrowserRuntime;
   broker: { call: (action: string, params: Record<string, unknown>) => Promise<unknown> };
   logger: { info: (message: string) => void; warn: (message: string) => void; error: (message: string) => void };
-  beginDisposableEnrollment?: Parameters<typeof coordinatedDisposableSignup>[0]['beginEnrollment'];
-  localBrowserSignupTransaction?: Parameters<typeof coordinatedDisposableSignup>[0]['browserTransaction'];
+  beginDisposableEnrollment?: NonNullable<Parameters<typeof coordinatedDisposableSignup>[0]>['beginEnrollment'];
+  localBrowserSignupTransaction?: NonNullable<Parameters<typeof coordinatedDisposableSignup>[0]>['browserTransaction'];
   normalizeAccountCreateParams: (params: CreateParams) => AccountParams;
   normalizeDidMethod: (value: unknown) => unknown;
   requestedProtocolsFromAccountParams: (params: AccountParams) => RequestedProtocols;

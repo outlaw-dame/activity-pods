@@ -195,7 +195,7 @@ export async function coordinatedDisposableSignup({
   reserveImpl?: ReserveImpl;
   beginEnrollment?: BeginEnrollment;
   browserTransaction?: BrowserTransaction;
-}): Promise<{ state: string }>{
+} = {} as never): Promise<{ state: string }>{
   assertDisposable(env);
   if (ctx.params?.browserSignupTransaction === true) {
     if (!browserTransaction || !beginEnrollment) deny('BROWSER_SIGNUP_UNAVAILABLE');

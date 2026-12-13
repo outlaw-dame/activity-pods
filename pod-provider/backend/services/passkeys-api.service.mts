@@ -437,10 +437,15 @@ export const PasskeysApiService = {
         throw new MoleculerError('Passkey authentication failed', 401, 'PASSKEY_AUTHENTICATION_FAILED');
       }
 
-      await this.touchCredential(ctx, storedCredential.credentialId, {
+      const touched = await this.touchCredential(ctx, storedCredential.credentialId, {
         counter: verification.authenticationInfo.newCounter,
         lastUsedAt: new Date().toISOString()
       });
+      // Removed meanwhile (a reset, a removal): no session. One removed after this check is still ended by the
+      // session's cid (middlewares/session-lifetime.mts).
+      if (!touched || touched.webId !== storedCredential.webId) {
+        throw new MoleculerError('Passkey authentication failed', 401, 'PASSKEY_AUTHENTICATION_FAILED');
+      }
 
       const token = await ctx.call('auth.jwt.generateServerSignedToken', {
         payload: { webId: storedCredential.webId, cid: this.credentialDigest(storedCredential.credentialId) }
@@ -821,13 +826,27 @@ ${triples.join('\n')}
       credentialId: string,
       updates: { counter?: unknown; lastUsedAt?: string | null }
     ) {
-      const existing = await this.getCredentialByCredentialId(ctx, credentialId);
-      if (!existing) return null;
-      return this.upsertCredential(ctx, {
-        ...existing,
-        counter: Number.isFinite(Number(updates.counter)) ? Number(updates.counter) : existing.counter,
-        lastUsedAt: updates.lastUsedAt || existing.lastUsedAt
+      // One conditional update: it changes only a passkey that is still stored, so a sign-in racing a reset or a
+      // removal can never write a deleted passkey back. Returns the passkey as stored afterwards, or null.
+      const uri = this.credentialUri(credentialId);
+      const values: Record<string, string> = { updatedAt: new Date().toISOString() };
+      if (Number.isFinite(Number(updates.counter))) values.counter = String(Number(updates.counter));
+      if (updates.lastUsedAt) values.lastUsedAt = String(updates.lastUsedAt);
+      const keys = Object.keys(values);
+      await this.triplestoreUpdateWithBackoff(ctx, {
+        query: `
+          PREFIX apods: <${APODS}>
+          DELETE { ${keys.map(key => `<${uri}> apods:${key} ?old_${key} .`).join(' ')} }
+          INSERT { ${keys.map(key => `<${uri}> apods:${key} ${this.sparqlLiteral(values[key])} .`).join(' ')} }
+          WHERE {
+            <${uri}> a ${PASSKEY_TYPE} .
+            ${keys.map(key => `OPTIONAL { <${uri}> apods:${key} ?old_${key} . }`).join('\n            ')}
+          }
+        `,
+        dataset: 'settings',
+        webId: 'system'
       });
+      return this.getCredentialByCredentialId(ctx, credentialId);
     },
 
     async getCredentialByCredentialId(this: PasskeysApiServiceThis, ctx: PasskeysApiContext, credentialId: unknown) {

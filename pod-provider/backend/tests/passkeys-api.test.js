@@ -81,6 +81,17 @@ function setup() {
     return records.has(uri) ? [records.get(uri)] : [];
   };
   svc.triplestoreUpdateWithBackoff = async (_ctx, { query }) => {
+    const touched = /<([^>]+)> a apods:PasskeyCredential/.exec(query);
+    if (touched) {
+      // touchCredential's conditional update: only a passkey that is still stored changes.
+      const record = records.get(touched[1]);
+      if (!record) return;
+      for (const key of ['counter', 'lastUsedAt', 'updatedAt']) {
+        const m = new RegExp(`apods:${key} ("[^"]*")`).exec(query.slice(query.indexOf('INSERT')));
+        if (m) record[key] = key === 'counter' ? Number(JSON.parse(m[1])) : JSON.parse(m[1]);
+      }
+      return;
+    }
     records.delete(/<([^>]+)>/.exec(query)[1]);
   };
   // Emailed-reset fences (utils/credential-fence.mts), by WebID.
@@ -288,6 +299,21 @@ describe('passkey sign-in', () => {
     await expect(s.action('authenticationVerify')(s.ctx({ ticket, response: authenticator.authenticate(options) })))
       .rejects.toMatchObject({ code: 503, type: 'PASSKEYS_UNAVAILABLE' });
     await expect(s.action('authenticationOptions')(s.ctx())).rejects.toMatchObject({ code: 503 });
+  });
+
+  test('a passkey removed while its sign-in is being checked is not written back, and no session is made', async () => {
+    const s = setup();
+    const authenticator = await s.addPasskey(s.signIn(ALICE));
+    const findByWebId = s.svc.getCredentialByCredentialId;
+    let reads = 0;
+    s.svc.getCredentialByCredentialId = async (...args) => {
+      const record = await findByWebId(...args);
+      // The reset removes every passkey right after the sign-in read this one.
+      if (++reads === 1) await s.action('removeAllForWebId')(s.ctx({ webId: ALICE }));
+      return record;
+    };
+    await expect(s.passkeySignIn(authenticator)).rejects.toMatchObject({ type: 'PASSKEY_AUTHENTICATION_FAILED' });
+    expect(s.records.size).toBe(0);
   });
 
   test('a deleted account cannot sign in with a passkey', async () => {

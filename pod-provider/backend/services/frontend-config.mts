@@ -11,6 +11,7 @@ const CONFIG = require('../config/config.js') as {
   DEFAULT_LOCALE: string;
   ENABLE_GROUPS: boolean;
   BASE_URL: string;
+  FRONTEND_URL?: string;
   MAPBOX_ACCESS_TOKEN: string;
   COLOR_PRIMARY: string;
   COLOR_SECONDARY: string;
@@ -60,6 +61,8 @@ export function frontendConfigScript(config: typeof CONFIG): string {
     DEFAULT_LOCALE: setting(config.DEFAULT_LOCALE),
     ENABLE_GROUPS: config.ENABLE_GROUPS === true,
     BACKEND_URL: setting(config.BASE_URL),
+    // The address the app lives at. An app opened anywhere else moves there (frontend/src/canonicalAddress.js).
+    APP_URL: setting(config.FRONTEND_URL),
     MAPBOX_ACCESS_TOKEN: setting(config.MAPBOX_ACCESS_TOKEN),
     COLOR_PRIMARY: color(config.COLOR_PRIMARY, DEFAULT_COLOR_PRIMARY),
     COLOR_SECONDARY: color(config.COLOR_SECONDARY, DEFAULT_COLOR_SECONDARY)

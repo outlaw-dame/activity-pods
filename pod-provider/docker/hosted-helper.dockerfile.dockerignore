@@ -13,9 +13,9 @@
 !backend/utils/paper-hosted-peer-channel.js
 !backend/services/
 !backend/services/utils/
-!backend/services/utils/atproto-account-coordinator-client.js
-!backend/services/utils/atproto-dataset-admin-delegation.js
-!backend/services/utils/disposable-provider-identity.js
+!backend/services/utils/atproto-account-coordinator-client.mts
+!backend/services/utils/atproto-dataset-admin-delegation.mts
+!backend/services/utils/disposable-provider-identity.mts
 !backend/candidates/
 !backend/candidates/atproto-signed-repo-proof/
 !backend/candidates/atproto-signed-repo-proof/package.json

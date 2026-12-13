@@ -5,7 +5,7 @@
  */
 import http from 'node:http';
 import assert from 'node:assert/strict';
-import wire from '../../services/utils/atproto-account-coordinator-client.js';
+import wire from '../../services/utils/atproto-account-coordinator-client.mts';
 
 export function refuse(status=403){
   const err=Error('Admission rejected');

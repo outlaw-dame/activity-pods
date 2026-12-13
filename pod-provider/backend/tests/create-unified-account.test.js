@@ -94,7 +94,7 @@ describe('unified-account service', () => {
       }
     });
 
-    const providerCapabilitiesService = require('../services/provider-capabilities.service');
+    const providerCapabilitiesService = require('../services/provider-capabilities.service.mts').ProviderCapabilitiesService;
     broker.createService({
       ...providerCapabilitiesService,
       settings: {
@@ -244,7 +244,7 @@ describe('unified-account service', () => {
 
     broker.createService(require('../services/core/atproto-provisioning.mts').AtprotoProvisioningService);
     broker.createService(require('../services/unified-account.service.mts').UnifiedAccountService);
-    broker.createService(require('../services/unified-account-api.service'));
+    broker.createService(require('../services/unified-account-api.service.mts').UnifiedAccountApiService);
 
     await broker.start();
   });

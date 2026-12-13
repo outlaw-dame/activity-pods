@@ -1,24 +1,83 @@
-const path = require('path');
-const urlJoin = require('url-join');
-const {
-  Errors: { MoleculerError }
-} = require('moleculer');
-const { AuthLocalService } = require('@semapps/auth');
-const CONFIG = require('../../config/config');
-const { raiseCredentialFence } = require('../../utils/credential-fence.mts');
-const transport = require('../../config/transport');
-const { mustPreserveFailedSignup } = require('../../utils/account-signup-rollback-policy.mts');
-const { resolveJwtKeyDir } = require('../../utils/jwt-key-dir.mts');
-const { consumeCoordinatedSignup } = require('../utils/atproto-account-coordinator-client');
-const { provisionSignupIdentity } = require('../utils/signup-identity-provisioning');
-const { providerSignupReleased } = require('../../utils/paper-release-mode');
-const {
+import { createRequire } from 'node:module';
+import path from 'path';
+import urlJoin from 'url-join';
+import moleculer from 'moleculer';
+import { AuthLocalService } from '@semapps/auth';
+import { raiseCredentialFence } from '../../utils/credential-fence.mts';
+import { mustPreserveFailedSignup } from '../../utils/account-signup-rollback-policy.mts';
+import { resolveJwtKeyDir } from '../../utils/jwt-key-dir.mts';
+import { consumeCoordinatedSignup } from '../utils/atproto-account-coordinator-client.mts';
+import type { CoordinatorAdmission } from '../utils/atproto-account-coordinator-client.mts';
+import type { DatasetTicket } from '../utils/atproto-dataset-admin-delegation.mts';
+import { provisionSignupIdentity } from '../utils/signup-identity-provisioning.mts';
+import type { SignupIdentityContext, SignupIdentityService } from '../utils/signup-identity-provisioning.mts';
+import paperReleaseMode from '../../utils/paper-release-mode.js';
+import {
   createInvitationRedeemer,
   signupInvitationRequired,
   providerInvitationRedis,
   signupKeptAccount
-} = require('../../utils/provider-invitations.mts');
-const { requestPasswordReset, completePasswordReset } = require('../../utils/password-reset.mts');
+} from '../../utils/provider-invitations.mts';
+import type { InvitationLookup, InvitationRedis, InvitationReservation } from '../../utils/provider-invitations.mts';
+import { requestPasswordReset, completePasswordReset } from '../../utils/password-reset.mts';
+import type { ResetAccount, ResetRedis } from '../../utils/password-reset.mts';
+
+const {
+  Errors: { MoleculerError }
+} = moleculer;
+const { providerSignupReleased } = paperReleaseMode;
+// config/config.js and config/transport.js are still CommonJS.
+const require = createRequire(import.meta.url);
+const CONFIG = require('../../config/config.js') as {
+  BASE_URL?: string;
+  FRONTEND_URL?: string;
+  AUTH_ACCOUNTS_DATASET?: string;
+  AUTH_RESERVED_USER_NAMES?: unknown;
+  FROM_NAME?: string;
+  FROM_EMAIL?: string;
+  DEFAULT_LOCALE?: string;
+};
+const transport = require('../../config/transport.js') as Record<string, unknown>;
+
+/** The parts of a Moleculer Context the actions, the hook and the methods use. */
+interface AuthContext extends SignupIdentityContext {
+  params: Record<string, unknown>;
+  meta: Record<string, unknown>;
+}
+/** The signup's own parameters; the rest is profile data. */
+interface SignupParams {
+  username?: unknown;
+  email?: unknown;
+  password?: unknown;
+  datasetAdminTicket?: DatasetTicket;
+  accountCoordinatorAdmission?: CoordinatorAdmission;
+  invitationCode?: unknown;
+  [key: string]: unknown;
+}
+/** How far a signup got: the username of the account it created, once there is one. */
+interface SignupProgress {
+  accountUsername?: unknown;
+}
+/** An invitation redeemer, as createInvitationRedeemer makes it. */
+type InvitationRedeemer = ReturnType<typeof createInvitationRedeemer>;
+/** The settings of the service. */
+interface AuthSettings {
+  baseUrl: string;
+  minPasswordLength: number;
+  atproto: { autoProvisionOnSignup: boolean; didMethod: string; keyContainerWaitTimeoutMs: number };
+}
+/** The parts of the service (with SemApps' AuthLocalService mixed in) the actions, the hooks and the methods use. */
+interface AuthThis extends SignupIdentityService {
+  settings: AuthSettings;
+  logger: SignupIdentityService['logger'] & {
+    info: (message: string) => void;
+    warn: (message: string) => void;
+  };
+  broker: { call: (action: string, params?: Record<string, unknown>) => Promise<unknown> };
+  passwordResetRedis?: () => Promise<ResetRedis>;
+  invitationRedis?: () => InvitationRedis | Promise<InvitationRedis>;
+  pickAccountData: (data: Record<string, unknown>) => Record<string, unknown>;
+}
 
 /**
  * Whether a failed signup left its account behind: true when it was kept for
@@ -27,7 +86,7 @@ const { requestPasswordReset, completePasswordReset } = require('../../utils/pas
  * throwing) surfaces as an ordinary error with the account still stored, so
  * the account's own username is looked up before its invitation is freed.
  */
-async function failedSignupLeftAccount(ctx, error, progress) {
+async function failedSignupLeftAccount(ctx: AuthContext, error: unknown, progress: SignupProgress) {
   if (signupKeptAccount(error)) return true;
   if (progress.accountUsername === undefined) return false;
   try {
@@ -44,7 +103,13 @@ async function failedSignupLeftAccount(ctx, error, progress) {
  * leaves the use reserved, which still counts against the invitation's
  * limit: never a second use of the same invitation.
  */
-async function settleInvitation(service, ctx, redeemer, reservation, accountExists) {
+async function settleInvitation(
+  service: AuthThis,
+  ctx: AuthContext,
+  redeemer: InvitationRedeemer,
+  reservation: InvitationReservation,
+  accountExists: boolean | null
+) {
   if (accountExists === null) {
     service.logger.warn('[Auth] Invitation use not settled: the failed signup may have left its account; it stays reserved');
     return;
@@ -69,12 +134,12 @@ async function settleInvitation(service, ctx, redeemer, reservation, accountExis
  * hosted staging, holding a reserved invitation use. Runs with the auth
  * service as this.
  */
-async function admittedSignup(ctx, progress = {}) {
+async function admittedSignup(this: AuthThis, ctx: AuthContext, progress: SignupProgress = {}) {
   // A signed dataset ticket is an operation-scoped bearer capability.
   // Never include it in rest: rest becomes account profile data,
   // WebID attributes and the auth.registered event payload.
   const { username, email, password, datasetAdminTicket,
-    accountCoordinatorAdmission, ...rest } = ctx.params;
+    accountCoordinatorAdmission, ...rest } = ctx.params as SignupParams;
   // This is provider-owned enrollment state, never a profile input.
   if (Object.prototype.hasOwnProperty.call(rest, 'signupReservationId')) {
     throw new MoleculerError('Enrollment state is provider-owned',
@@ -105,7 +170,7 @@ async function admittedSignup(ctx, progress = {}) {
   // Use the same configured base and join as SemApps webid.createWebId.
   // Catch a provider deployment mismatch before consuming the one-shot admission.
   if (delegatedDatasetProof && (!CONFIG.BASE_URL ||
-      datasetAdminTicket.claim?.ownerWebid !== urlJoin(CONFIG.BASE_URL, username))) {
+      (datasetAdminTicket as DatasetTicket).claim?.ownerWebid !== urlJoin(CONFIG.BASE_URL, username as string))) {
     throw new MoleculerError('Signed dataset owner does not match the provider WebID',
       403, 'ACCOUNT_DATASET_OWNER_MISMATCH', { retryable: false });
   }
@@ -135,7 +200,7 @@ async function admittedSignup(ctx, progress = {}) {
         });
         if (admitted?.admitted !== true) throw new Error('not admitted');
       } catch (error) {
-        const conflict = error?.code === 'ACCOUNT_COORDINATOR_INVOCATION_ALREADY_CLAIMED';
+        const conflict = (error as { code?: unknown } | null)?.code === 'ACCOUNT_COORDINATOR_INVOCATION_ALREADY_CLAIMED';
         throw new MoleculerError(
           'Canonical signup invocation requires one-time PostgreSQL admission',
           conflict ? 409 : 503,
@@ -157,7 +222,7 @@ async function admittedSignup(ctx, progress = {}) {
     this.logger.info(`[Auth] dataset check for ${username}: ${datasetExists ? 'exists' : 'missing'}`);
   }
 
-  let accountData = await ctx.call('auth.account.create', {
+  const accountData = await ctx.call('auth.account.create', {
     username,
     email,
     password,
@@ -165,22 +230,22 @@ async function admittedSignup(ctx, progress = {}) {
     // Persist the fence with the password, before a WebID or any external
     // identity effect exists. A failed signup must not become login-ready.
     ...(delegatedDatasetProof
-      ? { signupReservationId: accountCoordinatorAdmission.reservationId } : {})
-  });
+      ? { signupReservationId: (accountCoordinatorAdmission as CoordinatorAdmission).reservationId } : {})
+  }) as { username?: string } | null;
   // From here a failed signup may leave this account behind (its rollback can fail).
   progress.accountUsername = accountData?.username ?? username;
 
   return provisionSignupIdentity.call(this, ctx, {
-    accountData, username, rest, coordinated: delegatedDatasetProof, mustPreserveFailedSignup
+    accountData: accountData as NonNullable<typeof accountData>, username, rest, coordinated: delegatedDatasetProof, mustPreserveFailedSignup
   });
 }
 
-module.exports = {
+export const AuthService = {
   mixins: [AuthLocalService],
   dependencies: ['dataset-provisioning', 'activitypub-provisioning', 'atproto-provisioning'],
   settings: {
     baseUrl: CONFIG.BASE_URL,
-    jwtPath: resolveJwtKeyDir(process.env, path.resolve(__dirname, '../../jwt')),
+    jwtPath: resolveJwtKeyDir(process.env, path.resolve(import.meta.dirname, '../../jwt')),
     accountsDataset: process.env.PAPER_LOCAL_NATIVE_AUTH === 'confirmed' ? 'paper-private-auth' : CONFIG.AUTH_ACCOUNTS_DATASET,
     reservedUsernames: CONFIG.AUTH_RESERVED_USER_NAMES,
     minPasswordLength: 8,
@@ -206,20 +271,20 @@ module.exports = {
     // Replace SemApps' handlers behind POST /auth/reset_password and /auth/new_password
     // (utils/password-reset.mts says why): the same answer for every address, at most a few emails per
     // account an hour, and links that need their exact token, work once and lapse after an hour.
-    async resetPassword(ctx) {
+    async resetPassword(this: AuthThis, ctx: AuthContext) {
       return requestPasswordReset(ctx.params?.email, {
         redis: this.passwordResetRedis || providerInvitationRedis,
-        findAccount: email => ctx.call('auth.account.findByEmail', { email }),
+        findAccount: email => ctx.call('auth.account.findByEmail', { email }) as Promise<ResetAccount | null | undefined>,
         issueToken: webId => ctx.call('auth.account.generateResetPasswordToken', { webId }),
         sendEmail: (account, token) => ctx.call('auth.mail.sendResetPasswordEmail', { account, token }),
         logger: this.logger
       });
     },
 
-    async setNewPassword(ctx) {
+    async setNewPassword(this: AuthThis, ctx: AuthContext) {
       return completePasswordReset(ctx.params || {}, {
         redis: this.passwordResetRedis || providerInvitationRedis,
-        findAccount: email => ctx.call('auth.account.findByEmail', { email }),
+        findAccount: email => ctx.call('auth.account.findByEmail', { email }) as Promise<ResetAccount | null | undefined>,
         // A reset by email is how an owner takes the account back, so it also removes every passkey and app
         // password and signs out every ATProto app: none that a stolen session added may outlive the reset.
         // They are removed first, so a failure leaves the password unchanged (the person asks for a new link)
@@ -231,7 +296,7 @@ module.exports = {
           try {
             // Fence first: a passkey or app password that a session from before this reset adds while it runs
             // is refused, even if it lands after the lists below were read (utils/credential-fence.mts).
-            await raiseCredentialFence((action, input) => ctx.call(action, input), params.webId, Date.now());
+            await raiseCredentialFence((action, input) => ctx.call(action, input as Record<string, unknown>), params.webId, Date.now());
             await ctx.call('passkeys-api.removeAllForWebId', { webId: params.webId });
             await ctx.call('app-passwords-api.removeAllForWebId', { webId: params.webId });
           } catch (_error) {
@@ -244,7 +309,7 @@ module.exports = {
       });
     },
 
-    async signup(ctx) {
+    async signup(this: AuthThis, ctx: AuthContext) {
       // A new production account must be one verified WebID/AP + did:plc
       // identity with a real signed PDS repository. The current managed
       // repository service remains a non-activated fixture, and the legacy
@@ -271,20 +336,20 @@ module.exports = {
       // unexpired, unrevoked invitation is reserved before anything else runs,
       // counted once the account exists (or is kept for reconciliation), and
       // freed when the signup leaves no account behind.
-      const { invitationCode, ...signupParams } = ctx.params || {};
+      const { invitationCode, ...signupParams } = (ctx.params || {}) as SignupParams;
       ctx.params = signupParams;
       if (!signupInvitationRequired()) return admittedSignup.call(this, ctx);
       const redeemer = createInvitationRedeemer({
         redis: this.invitationRedis || providerInvitationRedis,
-        lookup: code => ctx.call('user-settings-api.resolveInvitationForSignup', { code }),
+        lookup: code => ctx.call('user-settings-api.resolveInvitationForSignup', { code }) as ReturnType<InvitationLookup>,
         // The reason and the code's length only, never the code: enough to tell a mistyped or autofilled code
         // from an unknown, expired or used-up invitation.
         onRefused: (reason, { length, invitationId }) =>
           this.logger.info(`[signup] invitation refused: ${reason} (code length ${length}${invitationId ? `, invitation ${invitationId}` : ''})`)
       });
       const reservation = await redeemer.reserve(invitationCode);
-      const progress = {};
-      let result;
+      const progress: SignupProgress = {};
+      let result: Awaited<ReturnType<typeof admittedSignup>>;
       try {
         result = await admittedSignup.call(this, ctx, progress);
       } catch (error) {
@@ -305,19 +370,19 @@ module.exports = {
       params: {
         webId: { type: 'string' }
       },
-      async handler(ctx) {
-        const { webId } = ctx.params;
+      async handler(this: AuthThis, ctx: AuthContext) {
+        const { webId } = ctx.params as { webId: string };
         const forceCompleteSignupBootstrap = process.env.APODS_FORCE_COMPLETE_SIGNUP_BOOTSTRAP === 'true';
         const forcedBootstrapReadinessAttempts = forceCompleteSignupBootstrap
           ? Math.max(1, Number(process.env.APODS_FORCE_COMPLETE_SIGNUP_BOOTSTRAP_ATTEMPTS || 1))
           : 1;
 
-        const isRetryableBootstrapTimeout = error => {
-          const message = String(error?.message || '');
+        const isRetryableBootstrapTimeout = (error: unknown) => {
+          const message = String((error as { message?: unknown } | null)?.message || '');
           return /after\s+30s|still has not been created after\s+30s|timed out waiting|Waiting for resource failed\. No results after [0-9]+ tries\./i.test(message);
         };
 
-        const callBootstrapReadiness = async (actionName, params) => {
+        const callBootstrapReadiness = async (actionName: string, params: Record<string, unknown>) => {
           for (let attempt = 1; attempt <= forcedBootstrapReadinessAttempts; attempt += 1) {
             try {
               return await ctx.call(actionName, params);
@@ -363,7 +428,7 @@ module.exports = {
       }
     }
   },
-  async started() {
+  async started(this: AuthThis) {
     const { pathname: basePath } = new URL(this.settings.baseUrl);
     await this.broker.call('api.removeRoute', { name: 'auth-signup' });
     await this.broker.call('api.addRoute', {
@@ -377,9 +442,9 @@ module.exports = {
     this.logger.info('[Auth] /auth/signup route promoted above LDP catch-all');
   },
   methods: {
-    async _waitForKeyContainerWithTimeout(ctx, webId) {
+    async _waitForKeyContainerWithTimeout(this: AuthThis, ctx: SignupIdentityContext, webId: string): Promise<void> {
       const timeoutMs = Math.max(1_000, Number(this.settings.atproto.keyContainerWaitTimeoutMs) || 30_000);
-      let timer;
+      let timer: ReturnType<typeof setTimeout> | undefined;
       const timeoutPromise = new Promise((_, reject) => {
         timer = setTimeout(() => {
           reject(
@@ -399,10 +464,10 @@ module.exports = {
       }
     },
 
-    async _cleanupPartialAtprotoArtifacts(ctx, webId) {
+    async _cleanupPartialAtprotoArtifacts(this: AuthThis, ctx: SignupIdentityContext, webId: string): Promise<void> {
       // Non-production fixture or a failure before irreversible ATProto work.
       // If either cleanup fails, leave the account reserved for reconciliation.
-      const failures = [];
+      const failures: string[] = [];
       try {
         await ctx.call('identitybindings.remove', { canonicalAccountId: webId });
       } catch (_err) {
@@ -427,7 +492,7 @@ module.exports = {
   },
   hooks: {
     after: {
-      async signup(ctx, res) {
+      async signup(this: AuthThis, ctx: AuthContext, res: { webId: string }) {
         const forceCompleteSignupBootstrap = process.env.APODS_FORCE_COMPLETE_SIGNUP_BOOTSTRAP === 'true';
         const deferCompleteSignupBootstrap =
           process.env.NODE_ENV !== 'production' && process.env.APODS_DEFER_COMPLETE_SIGNUP_BOOTSTRAP === 'true';
@@ -450,7 +515,7 @@ module.exports = {
             this.logger.info(`[signup] timing podBootstrapBarrier=${Date.now() - bootstrapStarted}ms webId=${res.webId}`);
         } catch (e) {
           if (!allowIncompleteSignupBootstrap) throw e;
-          this.logger.warn(`[Auth] Continuing signup with incomplete local bootstrap for ${res.webId}: ${e.message}`);
+          this.logger.warn(`[Auth] Continuing signup with incomplete local bootstrap for ${res.webId}: ${(e as Error).message}`);
         }
 
         return res;
@@ -458,3 +523,5 @@ module.exports = {
     }
   }
 };
+
+export default AuthService;

@@ -1,5 +1,5 @@
 'use strict';
-const { assertDisposableProvider } = require('../services/utils/atproto-dataset-admin-delegation');
+const { assertDisposableProvider } = require('../services/utils/atproto-dataset-admin-delegation.mts');
 const origin = 'http://127.0.0.1:3041';
 const claimDataset = /^claimtest-[a-z0-9]{8,24}$/u;
 

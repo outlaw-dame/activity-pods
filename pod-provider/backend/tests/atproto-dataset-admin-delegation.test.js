@@ -3,7 +3,7 @@
 const crypto = require('node:crypto');
 const {
   assertDisposableProvider, validateTicket, createDelegatedDisposableDataset
-} = require('../services/utils/atproto-dataset-admin-delegation');
+} = require('../services/utils/atproto-dataset-admin-delegation.mts');
 
 const dataset = 'claimtest-abcdef123456';
 const env = Object.freeze({
@@ -44,7 +44,7 @@ function loadRealService(client) {
       SPARQL_ENDPOINT: 'http://127.0.0.1:3041/',
       JENA_USER: 'admin', JENA_PASSWORD: 'fixture-admin-only'
     }));
-    jest.doMock('../services/utils/atproto-dataset-admin-delegation.js', () => ({
+    jest.doMock('../services/utils/atproto-dataset-admin-delegation.mts', () => ({
       createDelegatedDisposableDataset: client
     }));
     service = require('../services/core/dataset-provisioning.mts').DatasetProvisioningService;
@@ -62,7 +62,7 @@ test('dataset-provisioning imports only the modules this test stands in for', ()
   expect(specifiers).toEqual([
     '../../config/config.js',
     '../../utils/pod-dataset-name.mts',
-    '../utils/atproto-dataset-admin-delegation.js',
+    '../utils/atproto-dataset-admin-delegation.mts',
     'moleculer',
     'node-fetch',
     'node:module',

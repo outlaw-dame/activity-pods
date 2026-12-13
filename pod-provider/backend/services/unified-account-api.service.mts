@@ -1,25 +1,120 @@
-const { isHostedStaging } = require('../utils/paper-release-mode');
-const { assertUnifiedRequest } = require('../utils/unified-identity-policy.mts');
-const { Errors } = require('moleculer');
-const { MoleculerError } = Errors;
-const crypto = require('crypto');
-const {coordinatedDisposableSignup}
-  = require('./utils/atproto-account-coordinated-signup');
+import { createRequire } from 'node:module';
+import crypto from 'crypto';
+import moleculer from 'moleculer';
+import paperReleaseMode from '../utils/paper-release-mode.js';
+import { assertUnifiedRequest } from '../utils/unified-identity-policy.mts';
+import {coordinatedDisposableSignup}
+  from './utils/atproto-account-coordinated-signup.mts';
+import type { SignupContext } from './utils/atproto-account-coordinated-signup.mts';
 
-module.exports = {
+const { isHostedStaging } = paperReleaseMode;
+const { Errors } = moleculer;
+const { MoleculerError } = Errors;
+
+// The local browser runtime (a disposable candidate) is still CommonJS, and is loaded only when it is configured.
+const require = createRequire(import.meta.url);
+
+/** An error as Moleculer, the identity policy or a called action throws it. */
+interface ErrorLike {
+  message: string;
+  code?: unknown;
+  type?: string;
+  data?: { phase?: unknown; capabilityId?: unknown; reasonCode?: unknown; retryable?: unknown };
+}
+/** The parameters of unified-account-api.create, as the HTTP route passes them. */
+type CreateParams = Record<string, unknown> & {
+  appClientId?: unknown;
+  redirectUri?: unknown;
+  idempotencyKey?: unknown;
+  verification?: unknown;
+  protocols?: unknown;
+};
+/** Requested protocols, as the account parameters give them. */
+interface ProtocolsInput {
+  solid?: unknown;
+  activitypub?: unknown;
+  atproto?: unknown;
+}
+/** ATProto settings, as a request or its protocol overlay gives them. */
+interface AtprotoInput {
+  enabled?: unknown;
+  handle?: unknown;
+  requestedHandle?: unknown;
+  didMethod?: unknown;
+  force?: unknown;
+}
+/** Normalized account parameters, as unified-account.create receives them. */
+type AccountParams = Record<string, unknown> & {
+  solid?: { enabled?: unknown } & Record<string, unknown>;
+  activitypub?: { enabled?: unknown } & Record<string, unknown>;
+  atproto?: AtprotoInput & Record<string, unknown>;
+  username?: unknown;
+  email?: unknown;
+};
+/** The protocols a signup asks for. */
+interface RequestedProtocols {
+  solid: boolean;
+  activitypub: boolean;
+  atproto: boolean;
+}
+/** A provisioning grant, as provider-capabilities.reserveAccountProvisioning answers it. */
+interface ProvisioningGrant {
+  idempotencyKey?: unknown;
+  idempotency?: { replay?: boolean; statusCode?: number; response?: unknown };
+}
+/** The parts of a Moleculer Context the action uses. */
+interface CreateContext {
+  params: CreateParams | null;
+  meta: {
+    $headers?: Record<string, string | undefined>;
+    $statusCode?: number;
+    $responseHeaders?: Record<string, unknown>;
+  };
+  call: (action: string, params: Record<string, unknown>) => Promise<unknown>;
+  broker: {
+    call: (action: string, params: Record<string, unknown>, opts?: Record<string, unknown>) => Promise<unknown>;
+  };
+}
+/** The local browser runtime of candidates/local-browser-provider-runtime.js. */
+interface LocalBrowserRuntime {
+  start: () => Promise<void>;
+  close: () => Promise<void>;
+}
+/** The parts of the service the lifecycle handlers, the action and the methods use. */
+interface UnifiedAccountApiThis {
+  localBrowserRuntime?: LocalBrowserRuntime;
+  broker: { call: (action: string, params: Record<string, unknown>) => Promise<unknown> };
+  logger: { info: (message: string) => void; warn: (message: string) => void; error: (message: string) => void };
+  beginDisposableEnrollment?: Parameters<typeof coordinatedDisposableSignup>[0]['beginEnrollment'];
+  localBrowserSignupTransaction?: Parameters<typeof coordinatedDisposableSignup>[0]['browserTransaction'];
+  normalizeAccountCreateParams: (params: CreateParams) => AccountParams;
+  normalizeDidMethod: (value: unknown) => unknown;
+  requestedProtocolsFromAccountParams: (params: AccountParams) => RequestedProtocols;
+  fingerprintAccountCreateRequest: (input: {
+    appClientId: unknown;
+    redirectUri: unknown;
+    accountParams: AccountParams;
+    requestedProtocols: RequestedProtocols;
+  }) => string;
+  stableStringify: (value: unknown) => string;
+}
+
+export const UnifiedAccountApiService = {
   name: 'unified-account-api',
   dependencies: ['api', 'provider-capabilities', 'unified-account'],
 
-  created() {
+  created(this: UnifiedAccountApiThis) {
     if (process.env.PAPER_LOCAL_BROWSER_CONFIG !== undefined) {
-      this.localBrowserRuntime = require('../candidates/local-browser-provider-runtime')
+      this.localBrowserRuntime = (require('../candidates/local-browser-provider-runtime') as {
+        createLocalBrowserRuntime: (service: UnifiedAccountApiThis, config: string) => LocalBrowserRuntime;
+      })
         .createLocalBrowserRuntime(this, process.env.PAPER_LOCAL_BROWSER_CONFIG);
     }
   },
-  async stopped() {
+  async stopped(this: UnifiedAccountApiThis) {
     await this.localBrowserRuntime?.close();
   },
-  async started() {
+  async started(this: UnifiedAccountApiThis) {
     await this.localBrowserRuntime?.start();
     await this.broker.call('api.addRoute', {
       route: {
@@ -27,7 +122,7 @@ module.exports = {
         authorization: false,
         authentication: false,
         bodyParsers: { json: { strict: false } },
-        onBeforeCall(ctx, route, req) {
+        onBeforeCall(ctx: CreateContext, route: unknown, req: { headers: Record<string, string | undefined> }) {
           ctx.meta.$headers = req.headers;
         },
         aliases: {
@@ -41,7 +136,7 @@ module.exports = {
   },
 
   actions: {
-    async create(ctx) {
+    async create(this: UnifiedAccountApiThis, ctx: CreateContext) {
       // This entry point requires an *actual* verified signed PDS repo,
       // durable PostgreSQL account ledger, and enforceable SAI authority.
       // The current candidates are deliberately nonactivated. Do not
@@ -66,9 +161,9 @@ module.exports = {
           400,'ACCOUNT_COORDINATOR_INPUT_DENIED',{retryable:false});
       }
       if (process.env.APODS_ACCOUNT_COORDINATOR_DISPOSABLE === 'confirmed' || isHostedStaging()) {
-        return coordinatedDisposableSignup({ctx,api:this,beginEnrollment:this.beginDisposableEnrollment,browserTransaction:this.localBrowserSignupTransaction});
+        return coordinatedDisposableSignup({ctx:ctx as SignupContext,api:this,beginEnrollment:this.beginDisposableEnrollment,browserTransaction:this.localBrowserSignupTransaction});
       }
-      let provisioningGrant = null;
+      let provisioningGrant: ProvisioningGrant | null = null;
       let accountCreationStarted = false;
 
       try {
@@ -94,7 +189,7 @@ module.exports = {
           email: accountParams.email,
           requestedProtocols,
           verification: ctx.params?.verification
-        });
+        }) as ProvisioningGrant;
 
         if (provisioningGrant.idempotency?.replay === true) {
           ctx.meta.$statusCode = provisioningGrant.idempotency.statusCode || 201;
@@ -120,7 +215,7 @@ module.exports = {
             grant: provisioningGrant,
             response: result,
             statusCode: ctx.meta.$statusCode || 201
-          });
+          }) as { ok?: unknown; stored?: unknown } | null;
           // A lost/expired reservation must never be interpreted as
           // successful durable completion. For opt-in idempotency, the
           // completed record must be visible to the authoritative store.
@@ -140,7 +235,8 @@ module.exports = {
 
         ctx.meta.$statusCode = 201;
         return result;
-      } catch (e) {
+      } catch (error) {
+        const e = error as ErrorLike;
         if (accountCreationStarted) {
           // The underlying lifecycle may have succeeded before failing at
           // the transport layer. Keep the reservation in-progress until the
@@ -162,7 +258,7 @@ module.exports = {
               message: e.message
             });
           } catch (stateErr) {
-            this.logger.warn(`[UnifiedAccount] Failed to mark provisioning idempotency failure: ${stateErr.message}`);
+            this.logger.warn(`[UnifiedAccount] Failed to mark provisioning idempotency failure: ${(stateErr as ErrorLike).message}`);
           }
         }
 
@@ -183,9 +279,9 @@ module.exports = {
   },
 
   methods: {
-    normalizeAccountCreateParams(params) {
-      const accountParams = { ...params };
-      const protocols = params.protocols && typeof params.protocols === 'object' ? params.protocols : null;
+    normalizeAccountCreateParams(this: UnifiedAccountApiThis, params: CreateParams): AccountParams {
+      const accountParams: AccountParams = { ...params };
+      const protocols = (params.protocols && typeof params.protocols === 'object' ? params.protocols : null) as ProtocolsInput | null;
       const requested = {
         ...accountParams,
         ...(protocols ? {
@@ -202,7 +298,7 @@ module.exports = {
         assertUnifiedRequest(params);
         assertUnifiedRequest(requested);
       } catch (error) {
-        throw new MoleculerError(error.message, 400, error.code);
+        throw new MoleculerError((error as ErrorLike).message, 400, (error as ErrorLike).code as string);
       }
 
       if (protocols) {
@@ -222,7 +318,7 @@ module.exports = {
 
         if (Object.prototype.hasOwnProperty.call(protocols, 'atproto')) {
           const atproto = protocols.atproto;
-          const atprotoConfig = atproto && typeof atproto === 'object' ? atproto : { enabled: atproto === true };
+          const atprotoConfig = (atproto && typeof atproto === 'object' ? atproto : { enabled: atproto === true }) as AtprotoInput;
           accountParams.atproto = {
             ...(accountParams.atproto || {}),
             enabled: atprotoConfig.enabled !== false,
@@ -251,11 +347,11 @@ module.exports = {
       return accountParams;
     },
 
-    normalizeDidMethod(value) {
+    normalizeDidMethod(value: unknown) {
       return value === 'did:plc' ? 'plc' : value;
     },
 
-    requestedProtocolsFromAccountParams(params) {
+    requestedProtocolsFromAccountParams(params: AccountParams): RequestedProtocols {
       return {
         solid: params.solid?.enabled !== false,
         activitypub: params.activitypub?.enabled !== false,
@@ -263,7 +359,12 @@ module.exports = {
       };
     },
 
-    fingerprintAccountCreateRequest(input) {
+    fingerprintAccountCreateRequest(this: UnifiedAccountApiThis, input: {
+      appClientId: unknown;
+      redirectUri: unknown;
+      accountParams: AccountParams;
+      requestedProtocols: RequestedProtocols;
+    }) {
       return crypto
         .createHash('sha256')
         .update(
@@ -277,7 +378,7 @@ module.exports = {
         .digest('hex');
     },
 
-    stableStringify(value) {
+    stableStringify(this: UnifiedAccountApiThis, value: unknown): string {
       if (Array.isArray(value)) {
         return `[${value.map(item => this.stableStringify(item)).join(',')}]`;
       }
@@ -285,7 +386,7 @@ module.exports = {
       if (value && typeof value === 'object') {
         return `{${Object.keys(value)
           .sort()
-          .map(key => `${JSON.stringify(key)}:${this.stableStringify(value[key])}`)
+          .map(key => `${JSON.stringify(key)}:${this.stableStringify((value as Record<string, unknown>)[key])}`)
           .join(',')}}`;
       }
 
@@ -293,3 +394,5 @@ module.exports = {
     }
   }
 };
+
+export default UnifiedAccountApiService;

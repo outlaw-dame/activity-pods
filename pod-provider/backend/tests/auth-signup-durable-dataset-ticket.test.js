@@ -1,48 +1,33 @@
 'use strict';
 
-const fs=require('node:fs');
-const path=require('node:path');
-const vm=require('node:vm');
 const crypto=require('node:crypto');
 const consumeOnce=jest.fn(async()=>({admitted:true}));
 beforeEach(()=>consumeOnce.mockReset().mockResolvedValue({admitted:true}));
 
-class MoleculerError extends Error{
-  constructor(message,code,type,data){
-    super(message);this.code=code;this.type=type;this.data=data;
-  }
-}
+// The real signup action, with its configuration and its side-effecting
+// helpers replaced; the identity provisioning, release mode, invitation and
+// password-reset modules are the real ones.
 function loadSignup(){
-  const source=fs.readFileSync(path.join(__dirname,'../services/core/auth.js'),'utf8');
-  const out={exports:{}};
-  const factory=vm.runInNewContext('(function(require,module){\n'+source+'\n})',
-    {process,Buffer,console,__dirname:path.join(__dirname,'../services/core')});
-  factory(name=>{
-    if(name==='path')return require('node:path');
-    if(name==='url-join')return require('url-join');
-    if(name==='moleculer')return{Errors:{MoleculerError}};
-    if(name==='@semapps/auth')return{AuthLocalService:{}};
-    if(name==='../../config/config')return{
+  let service;
+  jest.isolateModules(()=>{
+    jest.doMock('@semapps/auth',()=>({AuthLocalService:{}}));
+    jest.doMock('../config/config.js',()=>({
       BASE_URL:'https://paper.example.org',AUTH_ACCOUNTS_DATASET:'settings',
       AUTH_RESERVED_USER_NAMES:[],FRONTEND_URL:null,FROM_NAME:'Paper',
       FROM_EMAIL:'noreply@example.org'
-    };
-    if(name==='../../config/transport')return{};
-    if(name==='../utils/signup-identity-provisioning')return require('../services/utils/signup-identity-provisioning');
-    if(name==='../../utils/paper-release-mode')return require('../utils/paper-release-mode');
-    if(name==='../utils/atproto-account-coordinator-client')return{
+    }));
+    jest.doMock('../config/transport.js',()=>({}));
+    jest.doMock('../services/utils/atproto-account-coordinator-client.mts',()=>({
       consumeCoordinatedSignup:consumeOnce
-    };
-    if(name==='../../utils/account-signup-rollback-policy.mts')return{
+    }));
+    jest.doMock('../utils/account-signup-rollback-policy.mts',()=>({
       mustPreserveFailedSignup:()=>false
-    };
-    if(name==='../../utils/provider-invitations.mts')return require('../utils/provider-invitations.mts');
-    if(name==='../../utils/jwt-key-dir.mts')return{resolveJwtKeyDir:(env,fallback)=>fallback};
-    if(name==='../../utils/password-reset.mts')return require('../utils/password-reset.mts');
-    if(name==='../../utils/credential-fence.mts')return{raiseCredentialFence:async()=>{}};
-    throw Error('Unexpected signup module: '+name);
-  },out);
-  return out.exports;
+    }));
+    jest.doMock('../utils/jwt-key-dir.mts',()=>({resolveJwtKeyDir:(env,fallback)=>fallback}));
+    jest.doMock('../utils/credential-fence.mts',()=>({raiseCredentialFence:async()=>undefined}));
+    service=require('../services/core/auth.mts').AuthService;
+  });
+  return service;
 }
 async function withFlags(values,fn){
   const keys=['NODE_ENV','APODS_ACCOUNT_RESERVATION_DISPOSABLE',

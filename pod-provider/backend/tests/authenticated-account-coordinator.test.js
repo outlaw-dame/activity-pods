@@ -3,10 +3,10 @@
 const crypto=require('node:crypto');
 const {ServiceBroker}=require('moleculer');
 const ApiGateway=require('moleculer-web');
-const api=require('../services/unified-account-api.service');
-const provider=require('../services/provider-capabilities.service');
+const api=require('../services/unified-account-api.service.mts').UnifiedAccountApiService;
+const provider=require('../services/provider-capabilities.service.mts').ProviderCapabilitiesService;
 const {AccountsService:accounts}=require('../services/accounts.service.mts');
-const wire=require('../services/utils/atproto-account-coordinator-client');
+const wire=require('../services/utils/atproto-account-coordinator-client.mts');
 
 const APP='https://app.paper.example/atlas';
 const ORIGIN='https://app.paper.example';
@@ -49,7 +49,7 @@ function app(overrides={}){
   };
 }
 function issueSignedChallenge(params){
-  const helper=require('../services/utils/atproto-account-coordinated-signup');
+  const helper=require('../services/utils/atproto-account-coordinated-signup.mts');
   const normalized=api.methods.normalizeAccountCreateParams.call(
     api.methods,params);
   const protocols=api.methods.requestedProtocolsFromAccountParams.call(

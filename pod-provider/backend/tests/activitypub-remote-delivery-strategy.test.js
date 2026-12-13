@@ -181,7 +181,8 @@ describe('APDM Phase 2-4 ActivityPub remote delivery strategy', () => {
         activity,
         localRecipientUris: ['https://pods.example/bob', 'https://pods.example/dan'],
         remoteRecipientUris: ['https://remote.example/users/bob', 'https://remote.example/users/carol'],
-        podProvider: true
+        podProvider: true,
+        captureSearchConsent: true
       })
     );
     expect(enqueueHandoff).toHaveBeenCalledWith(service, plan);

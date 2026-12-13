@@ -180,6 +180,23 @@ public domains, with a trailing slash), `SEMAPPS_SPARQL_ENDPOINT=http://fuseki.r
 `OAUTH_SESSION_SECRET=${{shared.OAUTH_SESSION_SECRET}}`. Frontend:
 `REACT_APP_CONFIG_URL=https://<backend>/.well-known/config.js`.
 
+### Serving the app from the backend's address
+
+Pod resources live at absolute URLs on the backend's address. When the app is opened from another address, every
+signed-in read is cross-origin and the browser sends a CORS preflight before the first read of each URL. To make
+those reads same-origin, the backend can serve the app itself: set `SEMAPPS_APP_SHELL_URL` to the frontend service's
+internal URL (on Railway `http://pod-frontend.railway.internal:5001`) and `SEMAPPS_FRONTEND_URL` to the backend's own
+address (the same value as `SEMAPPS_HOME_URL`). The backend then forwards the root, the build files (`/static`,
+`/fonts`, the manifest and logos) and, for a browser navigating there, the app's pages (`/network`, `/settings`, and the
+rest of `frontend/src/App.js`) to the frontend; those page names are reserved usernames. The app opened at its old
+address moves to the new one by itself (`CONFIG.APP_URL`), keeping the page. Passkeys are tied to the address they
+were made on, so a passkey made on the old address has to be added again on the new one.
+
+Whether or not the app is served there, every backend response carries `X-Content-Type-Options: nosniff`, and a
+stored HTML, SVG or XML file is answered with `Content-Security-Policy: sandbox` (the backend's own `/.oidc` and
+`/oauth` pages and any response with its own policy excepted), so a file someone uploads to a Pod can neither run
+script nor read the app's sign-in.
+
 ## Moving Pods to Oxigraph: the mirror on staging
 
 Phase 3 of the move off Jena Fuseki runs Oxigraph beside Fuseki on staging, with Fuseki still serving every

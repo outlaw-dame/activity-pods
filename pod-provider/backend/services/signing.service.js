@@ -34,6 +34,13 @@ const { PasswordVerifyLimiter, verifyInternalPassword } = require('../lib/intern
 const { callRepo, hasRepoService } = require('../lib/atproto-repo/repo-router.mts');
 const { allowMockAtprotoIdentity, resolvePlcDirectory } = require('../utils/atproto-plc-directory-policy.mts');
 const { mainKeyIdFor } = require('../utils/activitypub-main-key.mts');
+const {
+  LdSignatureError,
+  createContextLoader,
+  isLdSigningEnabled,
+  ldSignableRefusalReason,
+  signRsaSignature2017
+} = require('../lib/ld-signature.mts');
 
 // The signing API accepts only ACTIVITYPODS_TOKEN, the sidecar -> ActivityPods
 // credential. SIDECAR_TOKEN authenticates the opposite direction (ActivityPods
@@ -478,6 +485,79 @@ module.exports = {
         }
 
         return { results };
+      }
+    },
+
+    /**
+     * Embed an RsaSignature2017 Linked Data signature in a public activity the sidecar publishes through a relay,
+     * so the servers the relay passes it to can verify it is the actor's without fetching it again. Same key,
+     * actor checks and binding check as signHttpRequestsBatch. Only public Create, Update, Delete and Announce
+     * activities are signed. A refusal is not an error for the caller: it sends the activity unsigned.
+     */
+    signActivityLd: {
+      rest: {
+        method: 'POST',
+        path: '/api/internal/signatures/ld'
+      },
+      params: {
+        actorUri: { type: 'string', min: 1 },
+        activity: { type: 'object' }
+      },
+
+      async handler(ctx) {
+        this._auth(ctx);
+        if (!isLdSigningEnabled()) {
+          return { ok: false, error: { code: 'DISABLED', message: 'LD signing is off', retryable: false } };
+        }
+        const { actorUri, activity } = ctx.params;
+
+        const shapeReason = ldSignableRefusalReason(activity);
+        if (shapeReason) {
+          return { ok: false, error: { code: 'NOT_SIGNABLE', message: shapeReason, retryable: false } };
+        }
+
+        const authority = await this._validateLocalActor(ctx, actorUri);
+        if (!authority.ok) {
+          return {
+            ok: false,
+            error: { code: authority.error, message: authority.message, retryable: authority.retryable === true }
+          };
+        }
+
+        const bindingReason = isActorBindingEnabled() ? signedBodyRefusalReason(activity, actorUri) : null;
+        if (bindingReason) {
+          this.logger.warn(`[Signing] refused to LD-sign for ${actorUri}: ${bindingReason}`);
+          return { ok: false, error: { code: 'ACTOR_MISMATCH', message: bindingReason, retryable: false } };
+        }
+
+        const material = await this._resolveActivityPubSigningMaterial(
+          ctx,
+          actorUri,
+          authority.account,
+          authority.actor
+        );
+        if (!material.ok) {
+          return {
+            ok: false,
+            error: { code: material.error, message: material.message, retryable: material.retryable === true }
+          };
+        }
+
+        try {
+          const documentLoader = await this._ldContextLoader(ctx);
+          const signed = await signRsaSignature2017(activity, {
+            keyId: material.keyId,
+            privateKeyPem: material.privateKeyPem,
+            documentLoader
+          });
+          return { ok: true, activity: signed };
+        } catch (error) {
+          if (error instanceof LdSignatureError) {
+            return { ok: false, error: { code: error.code, message: error.message, retryable: false } };
+          }
+          this.logger.warn(`[Signing] LD signature failed for ${actorUri}: ${error?.message || error}`);
+          return { ok: false, error: { code: 'SIGN_FAILED', message: 'LD signature failed', retryable: true } };
+        }
       }
     },
 
@@ -1035,6 +1115,27 @@ module.exports = {
           head: head?.rev ?? null
         });
       }
+    },
+
+    /**
+     * Context loader for LD signatures: bundled activitystreams, security/v1 and identity/v1, plus the contexts
+     * this provider itself puts on its activities (served from SemApps' cache). Nothing else is fetched.
+     */
+    async _ldContextLoader(ctx) {
+      let allowed = [];
+      try {
+        const context = await ctx.call('jsonld.context.get');
+        allowed = (Array.isArray(context) ? context : [context]).filter(c => typeof c === 'string');
+      } catch {
+        allowed = [];
+      }
+      return createContextLoader({
+        allowed,
+        fallback: async url => {
+          const loaded = await ctx.call('jsonld.document-loader.loadWithCache', { url });
+          return loaded?.document;
+        }
+      });
     },
 
     _auth(ctx) {

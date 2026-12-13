@@ -3,6 +3,7 @@
 module.exports = {
   app: {
     action: {
+      choose_profile_picture: 'Choisir une photo de profil',
       accept: 'Accepter',
       accept_contact_request: 'Accepter la demande',
       add: 'Ajouter',
@@ -104,7 +105,7 @@ module.exports = {
       private_profile: 'Profil privé',
       private_profile_desc: 'Visible seulement par mes contacts',
       public_profile: 'Profil public',
-      public_profile_desc: 'Visible de tout le monde, sans restriction',
+      public_profile_desc: 'Votre nom, photo et bio, visibles de tout le monde',
       profile_metadata: 'Champs de profil',
       profile_metadata_field: 'Champ',
       author_attribution: "Domaines d'attribution d'auteur",
@@ -202,9 +203,11 @@ module.exports = {
       profile_field_type_link: 'Lien',
       profile_field_value: 'Valeur',
       profile_field_rel_me: 'Utiliser rel=me',
-      author_attribution_domain: 'Domaine autorisé'
+      author_attribution_domain: 'Domaine autorisé',
+      profile_picture: 'Photo de profil'
     },
     helper: {
+      profile_picture: 'Touchez le cadre pour choisir une photo sur votre appareil, puis enregistrez.',
       add_contact:
         "Pour faire une demande de mise en relation, vous devez connaître l'identifiant de la personne (au format @bob@serveur.com).",
       user_id: "Entrez l'identifiant de la personne que vous souhaitez contacter",

@@ -38,3 +38,14 @@ describe('image drop zones', () => {
     expect(offenders).toEqual([]);
   });
 });
+
+describe('ProfilePictureInput', () => {
+  it('keeps the real file input on top of the box so a tap opens the picker on phones', () => {
+    const { PROFILE_PICTURE_INPUT_STYLE } = require('./dropzoneOptions');
+    expect(PROFILE_PICTURE_INPUT_STYLE.display).toBeUndefined();
+    expect(PROFILE_PICTURE_INPUT_STYLE.position).toBe('absolute');
+    expect(PROFILE_PICTURE_INPUT_STYLE.width).toBe('100%');
+    expect(PROFILE_PICTURE_INPUT_STYLE.height).toBe('100%');
+    expect(Object.isFrozen(PROFILE_PICTURE_INPUT_STYLE)).toBe(true);
+  });
+});

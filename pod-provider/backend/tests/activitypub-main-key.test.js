@@ -152,3 +152,96 @@ describe('Mastodon-style actor key presentation', () => {
     expect(presentActivityStreamsActor(plain)).toBe(plain);
   });
 });
+
+describe('Saving an actor document read over HTTP', () => {
+  const MAIN_KEY = `${ACTOR}#main-key`;
+  const STORED_KEY = `${ACTOR}/public-key/abc`;
+
+  function writeCtx(resource, { stored, keyPairs = [] } = {}) {
+    const calls = [];
+    return {
+      params: { resource, contentType: 'application/ld+json', webId: ACTOR },
+      meta: { dataset: 'alice' },
+      calls,
+      async call(action, params) {
+        calls.push(action);
+        if (action === 'ldp.resource.get') return stored;
+        if (action === 'keys.getByType') return keyPairs;
+        throw new Error(`unexpected ${action}`);
+      }
+    };
+  }
+
+  async function put(ctx) {
+    const middleware = ActorMainKeyMiddleware({ logger: { warn: () => {} } });
+    let written;
+    await middleware.localAction(
+      async c => {
+        written = c.params;
+      },
+      { name: 'ldp.resource.put' }
+    )(ctx);
+    return written;
+  }
+
+  test('puts the stored key reference back in place of the presented <actor>#main-key', async () => {
+    const presented = presentMainKey(actor({ publicKey: { id: STORED_KEY, owner: ACTOR, publicKeyPem: PEM } }));
+    expect(presented.publicKey.id).toBe(MAIN_KEY);
+    const ctx = writeCtx(
+      { ...presented, icon: 'https://pods.example/alice/data/pic' },
+      {
+        stored: actor({ publicKey: STORED_KEY })
+      }
+    );
+    const written = await put(ctx);
+    expect(written.resource.publicKey).toEqual({ '@id': STORED_KEY });
+    expect(written.resource.icon).toBe('https://pods.example/alice/data/pic');
+    expect(ctx.calls).toEqual(['ldp.resource.get']);
+  });
+
+  test('repairs a document already saved with <actor>#main-key from the actor key pair', async () => {
+    const ctx = writeCtx(actor({ publicKey: { id: MAIN_KEY, owner: ACTOR, publicKeyPem: PEM } }), {
+      stored: actor({ publicKey: MAIN_KEY }),
+      keyPairs: [{ id: `${ACTOR}/key/1`, 'rdfs:seeAlso': STORED_KEY, controller: ACTOR }]
+    });
+    const written = await put(ctx);
+    expect(written.resource.publicKey).toEqual({ '@id': STORED_KEY });
+    expect(ctx.calls).toEqual(['ldp.resource.get', 'keys.getByType']);
+  });
+
+  test('handles the sec:publicKey and full-IRI forms, and a JSON body string', async () => {
+    const ctx = writeCtx(
+      { '@id': ACTOR, '@type': 'Person', 'https://w3id.org/security#publicKey': { '@id': MAIN_KEY } },
+      { stored: { '@id': ACTOR, 'sec:publicKey': { '@id': STORED_KEY } } }
+    );
+    const written = await put(ctx);
+    expect(written.resource['https://w3id.org/security#publicKey']).toEqual({ '@id': STORED_KEY });
+
+    const bodyCtx = writeCtx(undefined, { stored: actor({ publicKey: STORED_KEY }) });
+    bodyCtx.params = { body: JSON.stringify(actor({ publicKey: MAIN_KEY })), contentType: 'application/ld+json' };
+    const writtenBody = await put(bodyCtx);
+    expect(JSON.parse(writtenBody.body).publicKey).toEqual({ '@id': STORED_KEY });
+  });
+
+  test('leaves other writes alone without reading anything', async () => {
+    for (const resource of [
+      actor({ publicKey: STORED_KEY }),
+      { id: 'https://pods.example/alice/data/note', type: 'Note', content: 'hi' },
+      actor({ publicKey: { id: 'https://pods.example/bob#main-key' } })
+    ]) {
+      const ctx = writeCtx(resource);
+      const written = await put(ctx);
+      expect(written.resource).toBe(resource);
+      expect(ctx.calls).toEqual([]);
+    }
+    const turtle = writeCtx(undefined);
+    turtle.params = { body: '<a> <b> <c> .', contentType: 'text/turtle' };
+    expect((await put(turtle)).body).toBe('<a> <b> <c> .');
+  });
+
+  test('drops the bogus reference rather than writing it when no key can be found', async () => {
+    const ctx = writeCtx(actor({ publicKey: MAIN_KEY }), { stored: actor({ publicKey: MAIN_KEY }), keyPairs: [] });
+    const written = await put(ctx);
+    expect(written.resource).not.toHaveProperty('publicKey');
+  });
+});

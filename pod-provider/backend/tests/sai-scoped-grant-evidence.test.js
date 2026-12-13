@@ -297,3 +297,26 @@ test('reviewed grant publication composes immutable issuance and registry select
   expect(issue.update).toContain('approved-need-snapshots:v1');
   expect(()=>compileReviewedScopedGrantPublication([{evidence,input:{...items[0].input,approvedNeed:{...approvedNeed,reviewDigest:undefined}}}],at,reg,previous)).toThrow();
 });
+
+test('reviewed publication recovery refuses ambiguous timestamps and never writes an existing envelope',async()=>{
+  const {runReviewedScopedGrantPublication}=require('../services/utils/sai-scoped-execution.mts');
+  const approvedNeed={needUri:grantee+'#need',groupUri:grantee+'#group',requestedModes:['acl:Read'],reviewDigest:'a'.repeat(64)};
+  const items=[{evidence,input:{...input,accessModes:['acl:Read'],approvedNeed}}];
+  const reg={owner,storageRoot:root,registrySetUri:evidence.registrySetUri,agentRegistryUri:root+'/agents',
+    appRegistrationUri:root+'/app-registration',grantee,groupUri:approvedNeed.groupUri};
+  const previous={revision:0,accessGrantUri:null};
+  const now=()=> '2026-12-12T00:00:05.000Z';
+  const time={timestamp:lit('2026-12-12T00:00:00Z','dateTime')};
+  const store={select:jest.fn(),update:jest.fn()};
+  for(const bad of [[{}],[time,time],[{timestamp:lit('not-a-time','dateTime')}]]){
+    store.select.mockResolvedValueOnce(bad);
+    await expect(runReviewedScopedGrantPublication(store,items,reg,previous,now)).resolves.toEqual({outcome:'reconciliation-required'});
+  }
+  store.select.mockResolvedValueOnce([time]).mockResolvedValueOnce([{admitted:lit(true,'boolean'),recorded:lit(true,'boolean'),absent:lit(false,'boolean')}]);
+  const recovered=await runReviewedScopedGrantPublication(store,items,reg,previous,now);
+  expect(recovered).toMatchObject({outcome:'recorded-current',revision:1});
+  expect(store.select.mock.calls.at(-1)[0]).toContain('2026-12-12T00:00:00.000Z');
+  store.select.mockResolvedValueOnce([time]).mockResolvedValueOnce([{admitted:lit(false,'boolean'),recorded:lit(true,'boolean'),absent:lit(false,'boolean')}]);
+  await expect(runReviewedScopedGrantPublication(store,items,reg,previous,now)).resolves.toEqual({outcome:'recorded-not-current'});
+  expect(store.update).not.toHaveBeenCalled();
+});

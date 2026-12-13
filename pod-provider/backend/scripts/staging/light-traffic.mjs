@@ -94,7 +94,8 @@ function firstItemId(collection) {
   for (const item of list) {
     const activity = typeof item === 'object' ? item : null;
     const object = activity?.object;
-    if (activity?.type === 'Create' && object) return typeof object === 'string' ? object : object.id;
+    const types = Array.isArray(activity?.type) ? activity.type : [activity?.type];
+    if (types.includes('Create') && object) return typeof object === 'string' ? object : object.id;
   }
   return null;
 }
@@ -128,7 +129,13 @@ export async function round(config, { fetchImpl = fetch, log = console.log, now 
 
     const peerOutbox = await call(fetchImpl, `${them}/outbox`, { token });
     if (peerOutbox.ok) tally.reads += 1; else failed(`read ${peer} outbox`, peerOutbox.status);
-    const target = peerOutbox.ok ? firstItemId(peerOutbox.data) : null;
+    let target = peerOutbox.ok ? firstItemId(peerOutbox.data) : null;
+    // ActivityPods pages its outbox: the collection names its first page by URL. Read that page too.
+    const firstPage = peerOutbox.ok ? peerOutbox.data?.first : null;
+    if (!target && typeof firstPage === 'string' && firstPage.startsWith(`${config.base}/`)) {
+      const page = await call(fetchImpl, firstPage, { token });
+      if (page.ok) { tally.reads += 1; target = firstItemId(page.data); } else failed(`read ${peer} outbox page`, page.status);
+    }
     if (target && target.startsWith(`${config.base}/`)) {
       const like = await call(fetchImpl, `${me}/outbox`, {
         method: 'POST', token, body: {

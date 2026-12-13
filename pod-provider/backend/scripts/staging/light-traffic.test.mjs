@@ -47,6 +47,40 @@ test('a round posts, likes the peer\'s latest note and reads, and logs no secret
   for (const secret of ['t0k', seed, derivePassword(seed, 'oxa')]) assert.ok(!logged.includes(secret));
 });
 
+test('a paged outbox is followed to its first page before liking', async () => {
+  const calls = [];
+  const base = fakeFetch(calls);
+  const paged = async (url, init) => {
+    if (init.method !== 'POST' && url.endsWith('/outbox')) {
+      calls.push({ url, method: init.method });
+      return new Response(JSON.stringify({ type: 'OrderedCollection', first: `${url}?page=1` }), { status: 200 });
+    }
+    if (url.endsWith('/outbox?page=1')) {
+      calls.push({ url, method: init.method });
+      return new Response(JSON.stringify({ orderedItems: [{ type: ['Create'], object: { id: 'https://staging.example/oxb/data/n2' } }] }), { status: 200 });
+    }
+    return base(url, init);
+  };
+  const tally = await round(readConfig(env), { fetchImpl: paged, log: () => {} });
+  assert.deepEqual(tally, { posts: 2, likes: 2, reads: 10, failed: 0 });
+  assert.ok(calls.some(c => c.body?.type === 'Like' && c.body.object === 'https://staging.example/oxb/data/n2'));
+});
+
+test('an outbox page on another host is not followed', async () => {
+  const calls = [];
+  const base = fakeFetch(calls);
+  const offsite = async (url, init) => {
+    if (init.method !== 'POST' && url.endsWith('/outbox')) {
+      return new Response(JSON.stringify({ type: 'OrderedCollection', first: 'https://elsewhere.example/page' }), { status: 200 });
+    }
+    if (url.startsWith('https://elsewhere')) throw new Error('left staging');
+    return base(url, init);
+  };
+  const tally = await round(readConfig(env), { fetchImpl: offsite, log: () => {} });
+  assert.equal(tally.likes, 0);
+  assert.equal(tally.failed, 0);
+});
+
 test('a failed login counts as a failure and skips that account', async () => {
   const tally = await round(readConfig(env), { fetchImpl: fakeFetch([], { loginStatus: 401 }), log: () => {} });
   assert.equal(tally.failed, 2);

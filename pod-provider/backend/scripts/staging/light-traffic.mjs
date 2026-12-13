@@ -135,10 +135,16 @@ export async function round(config, { fetchImpl = fetch, log = console.log, now 
     if (peerOutbox.ok) tally.reads += 1; else failed(`read ${peer} outbox`, peerOutbox.status);
     let target = peerOutbox.ok ? firstItemId(peerOutbox.data) : null;
     // ActivityPods pages its outbox: the collection names its first page by URL. Read that page too.
-    const firstPage = peerOutbox.ok ? peerOutbox.data?.first : null;
+    const first = peerOutbox.ok ? peerOutbox.data?.first : null;
+    const firstPage = typeof first === 'string' ? first : (first && typeof first === 'object' ? first.id : null);
     if (!target && typeof firstPage === 'string' && firstPage.startsWith(`${config.base}/`)) {
       const page = await call(fetchImpl, firstPage, { token });
       if (page.ok) { tally.reads += 1; target = firstItemId(page.data); } else failed(`read ${peer} outbox page`, page.status);
+    }
+    if (!target && peerOutbox.ok) {
+      // Shape only (keys and types), so a miss can be diagnosed from the log without any content.
+      const shape = Object.keys(peerOutbox.data || {}).map(k => `${k}:${typeof peerOutbox.data[k]}`).join(',');
+      log(`no post to like in ${peer} outbox (${shape})`);
     }
     if (target && target.startsWith(`${config.base}/`)) {
       const like = await call(fetchImpl, `${me}/outbox`, {

@@ -22,7 +22,7 @@ delete process.env.SEMAPPS_MOLECULER_MODE;
 
 const { ServiceBroker } = require('moleculer');
 const { readCarWithRoot, verifyRepoCar } = require('@atproto/repo');
-const signingSchema = require('../services/signing.service');
+const signingSchema = require('../services/signing.service.mts').SigningService;
 const { AtprotoRepoService } = require('../services/core/atproto-repo.service.mts');
 const { callRepo } = require('../lib/atproto-repo/repo-router.mts');
 

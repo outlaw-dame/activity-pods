@@ -64,7 +64,7 @@ on:
       - 'pod-provider/backend/lib/atproto-staging-did-retirement.mts'
       - 'pod-provider/backend/lib/atproto-signing-policy.mts'
       - 'pod-provider/backend/services/atproto-staging-did-retirement.service.mts'
-      - 'pod-provider/backend/services/signing.service.js'
+      - 'pod-provider/backend/services/signing.service.mts'
       - 'pod-provider/backend/services/core/atproto-plc-submitter.service.mts'
       - 'pod-provider/backend/utils/atproto-plc-submission.mts'
       - 'pod-provider/backend/scripts/staging/**'

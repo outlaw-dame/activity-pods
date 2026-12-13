@@ -1,6 +1,6 @@
 'use strict';
 
-const signingSchema = require('../services/signing.service');
+const signingSchema = require('../services/signing.service.mts').SigningService;
 
 const ACTOR = 'http://localhost:3000/alice';
 const KEY_ID = 'http://localhost:3000/public-key/alice-rsa';

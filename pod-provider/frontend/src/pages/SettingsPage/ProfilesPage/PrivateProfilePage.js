@@ -3,6 +3,7 @@ import { SimpleForm, TextInput, ImageField, useGetIdentity, useNotify, useTransl
 import { Link } from 'react-router-dom';
 import { Box, Alert } from '@mui/material';
 import { ImageInput } from '@semapps/input-components';
+import { IMAGE_DROPZONE_OPTIONS } from '../../../common/dropzoneOptions';
 import Edit from '../../../layout/Edit';
 import BlockAnonymous from '../../../common/BlockAnonymous';
 import QuickCreateLocationInput from '../../../common/inputs/QuickCreateLocationInput/QuickCreateLocationInput';
@@ -58,7 +59,7 @@ export const PrivateProfilePage = () => {
           <PrivateProfileWarning />
           <TextInput source="vcard:given-name" fullWidth />
           <TextInput source="vcard:note" fullWidth />
-          <ImageInput source="vcard:photo" accept="image/*">
+          <ImageInput source="vcard:photo" accept="image/*" options={IMAGE_DROPZONE_OPTIONS}>
             <ImageField source="src" />
           </ImageInput>
           {CONFIG.MAPBOX_ACCESS_TOKEN && (

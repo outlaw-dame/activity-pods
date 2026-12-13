@@ -14,7 +14,7 @@ import {publicKeyPemFromMultibase} from './provider-authority.mjs';
 const require=createRequire(import.meta.url);
 const {submitPlcGenesis}=require('../../utils/atproto-plc-submission.mts');
 const {AtprotoPlcBuilderService:builder}=require('../../services/core/atproto-plc-builder.service.mts');
-const signingSchema=require('../../services/signing.service');
+const {SigningService:signingSchema}=require('../../services/signing.service.mts');
 export const referenceRevision='29f1a70ee9f6f80a25946cac103b2f745e371334';
 
 export async function openReferencePlcFixture(env=process.env){

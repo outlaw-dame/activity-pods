@@ -25,7 +25,7 @@ const {
   verifyRepoCar,
   MST
 } = require('@atproto/repo');
-const signingSchema = require('../services/signing.service');
+const signingSchema = require('../services/signing.service.mts').SigningService;
 const { assertRepoDid, repoDirFor, vshardOf } = require('../lib/atproto-repo/repo-paths.mts');
 const { parseShardMap, resolveRepoNode } = require('../lib/atproto-repo/repo-router.mts');
 const { REPO_MIGRATIONS } = require('../lib/atproto-repo/repo-schema.mts');

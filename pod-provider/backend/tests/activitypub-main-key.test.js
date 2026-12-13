@@ -84,8 +84,10 @@ describe('Mastodon-style actor key presentation', () => {
   test('middleware rewrites only the HTTP read of a resource', async () => {
     const middleware = ActorMainKeyMiddleware();
     const next = jest.fn(async () => actor());
-    expect(middleware.localAction(next, { name: 'webid.get' })).toBe(next);
     expect(middleware.localAction(next, { name: 'activitypub.actor.get' })).toBe(next);
+    // webid.get is wrapped only to repair a broken store; internal callers still see SemApps' own key.
+    const stored = actor();
+    expect(await middleware.localAction(async () => stored, { name: 'webid.get' })({})).toBe(stored);
 
     const httpGet = middleware.localAction(next, { name: 'ldp.api.get' });
     expect((await httpGet({})).publicKey.id).toBe(`${ACTOR}#main-key`);
@@ -243,5 +245,98 @@ describe('Saving an actor document read over HTTP', () => {
     const ctx = writeCtx(actor({ publicKey: MAIN_KEY }), { stored: actor({ publicKey: MAIN_KEY }), keyPairs: [] });
     const written = await put(ctx);
     expect(written.resource).not.toHaveProperty('publicKey');
+  });
+});
+
+describe('Repairing a stored WebID that names <actor>#main-key', () => {
+  const MAIN_KEY = `${ACTOR}#main-key`;
+  const STORED_KEY = `${ACTOR}/public-key/abc`;
+  const KEY_PAIRS = [{ id: `${ACTOR}/key/1`, 'rdfs:seeAlso': STORED_KEY, controller: ACTOR }];
+
+  function readCtx({ stored, keyPairs = KEY_PAIRS } = {}) {
+    const calls = [];
+    return {
+      params: { resourceUri: ACTOR },
+      meta: {},
+      calls,
+      async call(action, params) {
+        calls.push({ action, params });
+        if (action === 'ldp.resource.get') return stored;
+        if (action === 'keys.getByType') return keyPairs;
+        if (action === 'ldp.resource.patch') return undefined;
+        throw new Error(`unexpected ${action}`);
+      }
+    };
+  }
+
+  const read = (doc, ctx) =>
+    ActorMainKeyMiddleware({ logger: { warn: () => {} } }).localAction(async () => doc, { name: 'webid.get' })(ctx);
+
+  test('swaps the stored <actor>#main-key triple for the key pair reference', async () => {
+    const doc = actor({ publicKey: { id: MAIN_KEY } });
+    const ctx = readCtx({ stored: doc });
+    const result = await read(doc, ctx);
+    expect(result.publicKey).toEqual({ id: STORED_KEY });
+    const patch = ctx.calls.find(call => call.action === 'ldp.resource.patch').params;
+    expect(patch.resourceUri).toBe(ACTOR);
+    expect(patch.webId).toBe('system');
+    expect(patch.triplesToRemove.map(q => q.object.value)).toEqual([MAIN_KEY]);
+    expect(patch.triplesToAdd.map(q => [q.subject.value, q.predicate.value, q.object.value])).toEqual([
+      [ACTOR, 'https://w3id.org/security#publicKey', STORED_KEY]
+    ]);
+  });
+
+  test('keeps the shape of a bare string reference', async () => {
+    const doc = actor({ publicKey: MAIN_KEY });
+    const result = await read(doc, readCtx({ stored: doc }));
+    expect(result.publicKey).toBe(STORED_KEY);
+  });
+
+  test('leaves a healthy WebID alone with no calls', async () => {
+    const doc = actor({ publicKey: { id: STORED_KEY } });
+    const ctx = readCtx({ stored: doc });
+    expect(await read(doc, ctx)).toBe(doc);
+    expect(ctx.calls).toEqual([]);
+  });
+
+  test('returns the read unchanged when no key pair is found or the repair fails', async () => {
+    const doc = actor({ publicKey: { id: MAIN_KEY } });
+    const noKeys = readCtx({ stored: doc, keyPairs: [] });
+    expect(await read(doc, noKeys)).toBe(doc);
+    expect(noKeys.calls.some(call => call.action === 'ldp.resource.patch')).toBe(false);
+
+    const failing = readCtx({ stored: doc });
+    failing.call = async action => {
+      if (action === 'ldp.resource.get') return doc;
+      if (action === 'keys.getByType') return KEY_PAIRS;
+      throw new Error('triplestore down');
+    };
+    expect(await read(doc, failing)).toBe(doc);
+  });
+});
+
+describe('Fragments of a Pod document are local to that Pod', () => {
+  const { LocalFragmentMiddleware, withoutFragment } = require('../middlewares/local-fragment.mts');
+  const isRemote = async resourceUri => {
+    let seen;
+    await LocalFragmentMiddleware().localAction(
+      async ctx => {
+        seen = ctx.params.resourceUri;
+      },
+      { name: 'ldp.remote.isRemote' }
+    )({ params: { resourceUri, dataset: 'alice' } });
+    return seen;
+  };
+
+  test('checks the document URI, not the fragment', async () => {
+    expect(withoutFragment(`${ACTOR}#main-key`)).toBe(ACTOR);
+    expect(await isRemote(`${ACTOR}#main-key`)).toBe(ACTOR);
+    expect(await isRemote('https://remote.example/users/bob#main-key')).toBe('https://remote.example/users/bob');
+    expect(await isRemote(`${ACTOR}/data/post`)).toBe(`${ACTOR}/data/post`);
+  });
+
+  test('does not wrap other actions', () => {
+    const next = () => {};
+    expect(LocalFragmentMiddleware().localAction(next, { name: 'ldp.remote.get' })).toBe(next);
   });
 });

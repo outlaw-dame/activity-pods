@@ -1,4 +1,14 @@
+import { createRequire } from 'node:module';
 import { mainKeyIdFor, presentActivityStreamsActor, presentMainKey } from '../utils/activitypub-main-key.mts';
+
+interface RdfDataModel {
+  namedNode(value: string): unknown;
+  quad(subject: unknown, predicate: unknown, object: unknown): unknown;
+}
+// @rdfjs/data-model is read with require(): under Jest, an .mts file's default import of an ES module package
+// gets the whole module instead of its default export.
+const require = createRequire(import.meta.url);
+const dataModel = (require('@rdfjs/data-model').default || require('@rdfjs/data-model')) as RdfDataModel;
 
 type ActionHandler = (ctx: unknown) => unknown;
 
@@ -51,6 +61,7 @@ const presentResult = (result: unknown, activityStreams: boolean): unknown => {
 };
 
 const RSA_KEY_TYPE = 'https://www.w3.org/ns/auth/rsa#RSAKey';
+const SEC_PUBLIC_KEY = 'https://w3id.org/security#publicKey';
 const PUBLIC_KEY_TERMS = ['publicKey', 'sec:publicKey', 'https://w3id.org/security#publicKey'];
 
 type JsonRecord = Record<string, unknown>;
@@ -119,6 +130,44 @@ async function restoreKeyRefs(ctx: WriteContext, resource: JsonRecord): Promise<
 }
 
 /**
+ * Repairs a stored WebID that names the presented `<actor>#main-key` (saved by a profile page before the write
+ * guard existed): swaps that triple for the actor's real key references. Returns true when it changed the store.
+ */
+async function repairStoredWebId(ctx: WriteContext, webIdDoc: JsonRecord): Promise<JsonRecord | null> {
+  const actorUri = idOf(webIdDoc);
+  const mainKeyId = mainKeyIdFor(actorUri);
+  if (!actorUri || !mainKeyId) return null;
+  const terms = PUBLIC_KEY_TERMS.filter(term => asArray(webIdDoc[term]).some(key => idOf(key) === mainKeyId));
+  if (terms.length === 0) return null;
+  const refs = await storedKeyRefs(ctx, actorUri, mainKeyId);
+  if (refs.length === 0) return null;
+  const actor = dataModel.namedNode(actorUri);
+  const predicate = dataModel.namedNode(SEC_PUBLIC_KEY);
+  await ctx.call('ldp.resource.patch', {
+    resourceUri: actorUri,
+    triplesToRemove: [dataModel.quad(actor, predicate, dataModel.namedNode(mainKeyId))],
+    triplesToAdd: refs.map(ref => dataModel.quad(actor, predicate, dataModel.namedNode(ref))),
+    webId: 'system'
+  });
+  // The repaired document, in the shape the read returned (the cache is cleared by SemApps' patched event).
+  const repaired: JsonRecord = { ...webIdDoc };
+  for (const term of terms) {
+    const entries = asArray(webIdDoc[term]);
+    const kept = entries.filter(key => idOf(key) !== mainKeyId);
+    const sample = entries.find(key => idOf(key) === mainKeyId);
+    const asEntry = (ref: string): unknown =>
+      typeof sample === 'string'
+        ? ref
+        : sample && typeof sample === 'object' && 'id' in sample
+          ? { id: ref }
+          : { '@id': ref };
+    const value = [...kept, ...refs.filter(ref => !kept.some(key => idOf(key) === ref)).map(asEntry)];
+    repaired[term] = value.length === 1 ? value[0] : value;
+  }
+  return repaired;
+}
+
+/**
  * Presents a Pod's actor document to other servers with its key at
  * `<actor>#main-key`, as Mastodon does (see utils/activitypub-main-key.mts),
  * and undoes that presentation when the document is written back.
@@ -143,48 +192,79 @@ async function restoreKeyRefs(ctx: WriteContext, resource: JsonRecord): Promise<
  * stored key reference before SemApps writes. A document already saved that way
  * is repaired on its next save, from the actor's key pairs.
  */
-export const ActorMainKeyMiddleware = (options: { logger?: Logger } = {}) => ({
-  name: 'ActorMainKeyMiddleware',
-  created(broker: { getLogger?: (name: string) => Logger }) {
-    if (!options.logger) options.logger = broker?.getLogger?.('ActorMainKey');
-  },
-  localAction(next: ActionHandler, action: { name: string }) {
-    if (action.name === 'ldp.resource.put') {
-      return async (rawCtx: unknown) => {
-        const ctx = rawCtx as WriteContext;
-        const params = ctx.params;
-        if (params && params.resource && typeof params.resource === 'object' && !Array.isArray(params.resource)) {
-          const restored = await restoreKeyRefs(ctx, params.resource as JsonRecord);
-          if (restored !== params.resource) {
-            ctx.params = { ...params, resource: restored };
-            options.logger?.warn?.('Restored the stored key reference on an actor write that named <actor>#main-key', {
-              actorUri: idOf(restored)
-            });
+export const ActorMainKeyMiddleware = (options: { logger?: Logger } = {}) => {
+  const repairing = new Set<string>();
+  return {
+    name: 'ActorMainKeyMiddleware',
+    created(broker: { getLogger?: (name: string) => Logger }) {
+      if (!options.logger) options.logger = broker?.getLogger?.('ActorMainKey');
+    },
+    localAction(next: ActionHandler, action: { name: string }) {
+      if (action.name === 'ldp.resource.put') {
+        return async (rawCtx: unknown) => {
+          const ctx = rawCtx as WriteContext;
+          const params = ctx.params;
+          if (params && params.resource && typeof params.resource === 'object' && !Array.isArray(params.resource)) {
+            const restored = await restoreKeyRefs(ctx, params.resource as JsonRecord);
+            if (restored !== params.resource) {
+              ctx.params = { ...params, resource: restored };
+              options.logger?.warn?.(
+                'Restored the stored key reference on an actor write that named <actor>#main-key',
+                {
+                  actorUri: idOf(restored)
+                }
+              );
+            }
+          } else if (params && typeof params.body === 'string' && params.body.trimStart().startsWith('{')) {
+            let parsed: unknown;
+            try {
+              parsed = JSON.parse(params.body);
+            } catch {
+              parsed = null;
+            }
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+              const restored = await restoreKeyRefs(ctx, parsed as JsonRecord);
+              if (restored !== parsed) ctx.params = { ...params, body: JSON.stringify(restored) };
+            }
           }
-        } else if (params && typeof params.body === 'string' && params.body.trimStart().startsWith('{')) {
-          let parsed: unknown;
+          return next(rawCtx);
+        };
+      }
+      if (action.name === 'webid.get') {
+        // A stored WebID that names <actor>#main-key sends every signature for that actor into a failing key read,
+        // so it is repaired the first time it is read, once per actor at a time.
+        return async (rawCtx: unknown) => {
+          const result = await next(rawCtx);
+          if (!result || typeof result !== 'object' || Array.isArray(result)) return result;
+          const actorUri = idOf(result);
+          if (!actorUri || repairing.has(actorUri)) return result;
+          repairing.add(actorUri);
           try {
-            parsed = JSON.parse(params.body);
-          } catch {
-            parsed = null;
+            const repaired = await repairStoredWebId(rawCtx as WriteContext, result as JsonRecord);
+            if (!repaired) return result;
+            options.logger?.warn?.('Repaired a stored WebID that named <actor>#main-key', { actorUri });
+            return repaired;
+          } catch (error) {
+            options.logger?.warn?.('Could not repair a stored WebID that names <actor>#main-key', {
+              actorUri,
+              error: (error as Error)?.message
+            });
+            return result;
+          } finally {
+            repairing.delete(actorUri);
           }
-          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-            const restored = await restoreKeyRefs(ctx, parsed as JsonRecord);
-            if (restored !== parsed) ctx.params = { ...params, body: JSON.stringify(restored) };
-          }
-        }
-        return next(rawCtx);
+        };
+      }
+      if (action.name !== 'ldp.api.get') return next;
+      return async (ctx: unknown) => {
+        const result = await next(ctx);
+        const presented = presentResult(result, wantsActivityStreams(ctx));
+        // The actor document now differs by Accept, so a cache in front of the provider must key on it.
+        if (presented !== result) varyOnAccept(ctx);
+        return presented;
       };
     }
-    if (action.name !== 'ldp.api.get') return next;
-    return async (ctx: unknown) => {
-      const result = await next(ctx);
-      const presented = presentResult(result, wantsActivityStreams(ctx));
-      // The actor document now differs by Accept, so a cache in front of the provider must key on it.
-      if (presented !== result) varyOnAccept(ctx);
-      return presented;
-    };
-  }
-});
+  };
+};
 
 export default ActorMainKeyMiddleware;

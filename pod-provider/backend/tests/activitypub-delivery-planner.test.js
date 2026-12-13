@@ -8,6 +8,7 @@ const {
   mapWithConcurrency
 } = require('../utils/activitypub-delivery-planner.mts');
 const { validateDeliveryPlanV1 } = require('../utils/activitypub-delivery-plan.mts');
+const { toSidecarOutboxPayload } = require('../utils/activitypub-delivery-handoff.mts');
 
 const ACTOR = 'https://pods.example/alice';
 const ACTIVITY_ID = 'https://pods.example/alice/activities/phase3';
@@ -98,6 +99,57 @@ describe('APDM Phase 3 authoritative delivery planner', () => {
     expect(localInboxQuery.params.query).toContain('<https://pods.example/bob> ldp:inbox ?inboxUri');
     expect(localInboxQuery.params.query).toMatch(/LIMIT 2/u);
     expect(calls.some(call => call.action === 'activitypub.actor.getCollectionUri')).toBe(false);
+  });
+
+  test('captures an exact provider actor consent observation on a fresh zero-target public handoff', async () => {
+    const activity = createActivity({ cc: [] });
+    activity.object.to = activity.to;
+    const call = jest.fn(async () => ({ id: ACTOR, indexable: true, discoverable: true }));
+    const plan = await buildDeliveryPlanV1({ call }, { activity, captureSearchConsent: true });
+    expect(validateDeliveryPlanV1(plan)).toBe(true);
+    expect(plan.remoteRecipients).toEqual([]);
+    expect(plan.localRecipients).toEqual([]);
+    expect(plan.meta).toMatchObject({
+      visibility: 'public', isPublicActivity: true, isPublicIndexable: true,
+      searchConsent: { isPublic: true, explicitlySet: true, source: 'actor_indexable', actorIndexable: true }
+    });
+    expect(call).toHaveBeenCalledWith('activitypub.actor.get', { actorUri: ACTOR, webId: 'system' }, { timeout: 1000, retries: 0 });
+    expect(toSidecarOutboxPayload(plan).meta).toMatchObject(plan.meta);
+    const reconstructed = await buildDeliveryPlanV1({ call: jest.fn() }, { activity });
+    expect(reconstructed.intentId).toBe(plan.intentId);
+    expect(reconstructed.meta).toEqual({ visibility: 'public', isPublicActivity: true });
+  });
+
+  test('retains zero-target observation but excludes missing, opted-out or mismatched consent', async () => {
+    for (const actor of [
+      null, { id: ACTOR, indexable: false }, { id: ACTOR, indexable: true, discoverable: false },
+      { id: ACTOR, indexable: true, summary: '#NoIndex' }, { id: 'https://pods.example/other', indexable: true },
+      { id: ACTOR, '@id': 'https://pods.example/other', indexable: true }
+    ]) {
+      const activity = createActivity({ cc: [] });
+      activity.object.to = activity.to;
+      const plan = await buildDeliveryPlanV1({ call: async () => actor }, { activity, captureSearchConsent: true });
+      expect(plan.meta).toMatchObject({ visibility: 'public', isPublicActivity: true, isPublicIndexable: false });
+      expect(plan.remoteRecipients).toEqual([]);
+    }
+    const activity = createActivity({ cc: [] });
+    activity.object.to = activity.to;
+    const failed = await buildDeliveryPlanV1({ call: async () => { throw new Error('provider unavailable'); } }, { activity, captureSearchConsent: true });
+    expect(failed.meta.isPublicIndexable).toBe(false);
+    expect(failed.meta.isPublicActivity).toBe(true);
+  });
+
+  test('does not broaden object visibility or perform provider lookup for nonpublic plans', async () => {
+    const call = jest.fn(async () => ({ id: ACTOR, indexable: true }));
+    const activity = createActivity({ cc: [] });
+    const missingObjectAudience = await buildDeliveryPlanV1({ call }, { activity, captureSearchConsent: true });
+    expect(missingObjectAudience.meta.isPublicIndexable).toBe(false);
+    expect(call).not.toHaveBeenCalled();
+    const unlisted = createActivity({ to: [], cc: activity.to });
+    unlisted.object.cc = activity.to;
+    const plan = await buildDeliveryPlanV1({ call }, { activity: unlisted, captureSearchConsent: true });
+    expect(plan.meta).toEqual({ visibility: 'unlisted', isPublicActivity: true });
+    expect(call).not.toHaveBeenCalled();
   });
 
   test('followers-only addressing produces concrete remote follower targets, never the collection URI', async () => {

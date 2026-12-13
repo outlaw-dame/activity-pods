@@ -484,7 +484,8 @@ function createOutboxPostHandler(
       activity,
       localRecipientUris,
       remoteRecipientUris,
-      podProvider: this.settings.podProvider
+      podProvider: this.settings.podProvider,
+      captureSearchConsent: true
     });
 
     await enqueueHandoff(this, deliveryPlan);

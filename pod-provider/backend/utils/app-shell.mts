@@ -36,10 +36,12 @@ const APP_FILES = new Set([
 const APP_FOLDERS = new Set(['static', 'fonts']);
 
 /**
- * First path segments of the app's own pages (frontend/src/App.js). Matched without regard to case, as usernames are.
- * Each one longer than two letters is also a reserved username.
+ * First path segments of the app's own pages (frontend/src/App.js): its custom routes and the React Admin resources
+ * with screens (frontend/src/resources: Actor, Location, Profile, Tag). Matched without regard to case, as usernames
+ * are. Each one longer than two letters is also a reserved username.
  */
 export const APP_PAGES = new Set([
+  'actor',
   'apps',
   'authorize',
   'data',
@@ -48,12 +50,14 @@ export const APP_PAGES = new Set([
   'i',
   'initialize',
   'invite',
+  'location',
   'login',
   'network',
   'profile',
   'r',
   'reset-password',
   'settings',
+  'tag',
   'u'
 ]);
 
@@ -111,8 +115,9 @@ export function classifyAppShellRequest(req: IncomingMessage, baseHost: string):
   if (hostWithoutPort(req.headers.host) !== baseHost) return null;
 
   const rawPath = String(req.url || '/').split(/[?#]/u)[0] || '/';
-  // Refuse anything that could be read as climbing out of a folder, encoded or not, before URL parsing tidies it.
-  if (/(^|\/)\.\.?(\/|$)|%2e|%2f|%5c|\\/iu.test(rawPath)) return null;
+  // A file path that could be read as climbing out of a folder, encoded or not, is refused before URL parsing tidies
+  // it. A page is forwarded as / whatever its path, so it may carry an encoded URI (/data/https%3A%2F%2F...).
+  const suspicious = /(^|\/)\.\.?(\/|$)|%2e|%2f|%5c|\\/iu.test(rawPath);
   let pathname: string;
   try {
     pathname = new URL(rawPath, 'http://app.invalid').pathname;
@@ -123,9 +128,9 @@ export function classifyAppShellRequest(req: IncomingMessage, baseHost: string):
   const segments = pathname.split('/');
   const first = segments[1] ?? '';
 
-  if (pathname === '/') return 'page';
-  if (segments.length === 2 && APP_FILES.has(first)) return 'file';
-  if (segments.length > 2 && APP_FOLDERS.has(first)) return 'file';
+  if (pathname === '/' && !suspicious) return 'page';
+  if (!suspicious && segments.length === 2 && APP_FILES.has(first)) return 'file';
+  if (!suspicious && segments.length > 2 && APP_FOLDERS.has(first)) return 'file';
   // A page of the app is only served to a browser that navigates there; anything else keeps reaching the backend.
   if (APP_PAGES.has(first.toLowerCase()) && wantsHtml(req)) return 'page';
   return null;

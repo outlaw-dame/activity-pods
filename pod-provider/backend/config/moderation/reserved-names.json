@@ -84,6 +84,9 @@
     "reset-password",
     "settings",
     "static",
-    "fonts"
+    "fonts",
+    "actor",
+    "location",
+    "tag"
   ]
 }

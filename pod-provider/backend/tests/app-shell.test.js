@@ -57,6 +57,18 @@ describe('classifyAppShellRequest', () => {
     expect(classifyAppShellRequest(req('/static/../index.html'), BASE_HOST)).toBeNull();
     expect(classifyAppShellRequest(req('/static/%2e%2e/secret'), BASE_HOST)).toBeNull();
     expect(classifyAppShellRequest(req('/static/a%2fb'), BASE_HOST)).toBeNull();
+    expect(classifyAppShellRequest(req('/manifest.json/%2e%2e'), BASE_HOST)).toBeNull();
+  });
+
+  test('opens a page whose path carries an encoded resource URI', () => {
+    expect(classifyAppShellRequest(req('/data/https%3A%2F%2Fpods.example%2Falice%2Fdata'), BASE_HOST)).toBe('page');
+  });
+
+  test("opens the screens of the app's resources", () => {
+    expect(classifyAppShellRequest(req('/Tag'), BASE_HOST)).toBe('page');
+    expect(classifyAppShellRequest(req('/Tag/create'), BASE_HOST)).toBe('page');
+    expect(classifyAppShellRequest(req('/Location/abc'), BASE_HOST)).toBe('page');
+    expect(classifyAppShellRequest(req('/Actor/abc/show'), BASE_HOST)).toBe('page');
   });
 
   test('every page of the app longer than two letters is a reserved username', () => {

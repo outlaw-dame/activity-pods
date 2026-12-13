@@ -1,7 +1,8 @@
 /** Configured origins, never string prefixes, authorize post-login navigation. */
-// First path segments of the app's pages (App.js), as the backend's app shell (backend/utils/app-shell.mts) lists them.
-const APP_PAGES = new Set(['', 'apps', 'authorize', 'data', 'group', 'groups', 'i', 'initialize', 'invite', 'login',
-  'network', 'profile', 'r', 'reset-password', 'settings', 'u']);
+// First path segments of the app's pages (App.js routes and resource screens), as the backend's app shell
+// (backend/utils/app-shell.mts) lists them.
+const APP_PAGES = new Set(['', 'actor', 'apps', 'authorize', 'data', 'group', 'groups', 'i', 'initialize', 'invite',
+  'location', 'login', 'network', 'profile', 'r', 'reset-password', 'settings', 'tag', 'u']);
 
 function isAppPath(pathname) {
   return APP_PAGES.has((pathname.split('/')[1] || '').toLowerCase());

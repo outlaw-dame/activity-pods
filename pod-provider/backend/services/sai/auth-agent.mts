@@ -6,6 +6,7 @@ import { SingleResourceContainerMixin } from '@semapps/ldp';
 import { ACTIVITY_TYPES } from '@semapps/activitypub';
 import { readNativeAppRegistration, resolveNativeRegistrationOwner } from '../utils/sai-v23-policy.mts';
 import { nativeScopedEndpointEnabled, mutateNativeScopedResource, discoverNativeScopedResource, discoverNativeScopedRegistry } from '../utils/sai-scoped-endpoint.mts';
+import { disposableConsentHttpEnabled, handleDisposableConsentHttp } from '../utils/sai-scoped-consent-http.mts';
 
 /** The parts of the @rdfjs/data-model factory the hook uses. */
 interface RdfDataModel {
@@ -29,6 +30,9 @@ interface AuthAgentParams {
   operationId?: string;
   authorizations?: unknown;
   groupUri?: string;
+  selection?: unknown;
+  reviewDigest?: unknown;
+  previous?: unknown;
 }
 /** The parts of a Moleculer Context the actions and the hook use. */
 interface AuthAgentContext {
@@ -106,7 +110,10 @@ export const AuthAgentService = {
           ...(nativeScopedEndpointEnabled()
             ? { 'POST /resource-authorizations': 'auth-agent.setResourceAuthorizations',
               'GET /resource-authorizations': 'auth-agent.getResourceAuthorization',
-              'GET /scoped-grants': 'auth-agent.getScopedGrant' } : {})
+              'GET /scoped-grants': 'auth-agent.getScopedGrant' } : {}),
+          ...(disposableConsentHttpEnabled()
+            ? { 'POST /scoped-consent/review': 'auth-agent.reviewScopedConsent',
+              'POST /scoped-consent/confirm': 'auth-agent.confirmScopedConsent' } : {})
         }
       }
     });
@@ -163,6 +170,23 @@ export const AuthAgentService = {
       params: { $$strict:true, agent:{type:'string',max:2048},groupUri:{type:'string',max:2048} },
       async handler(ctx:AuthAgentContext) {
         return discoverNativeScopedRegistry(ctx);
+      }
+    },
+    reviewScopedConsent: {
+      params: { $$strict:true, shapeTreeUri:{type:'string',max:2048},resourceUri:{type:'string',max:2048},
+        expectedRevision:{type:'number',integer:true,min:0},operationId:{type:'string',max:36},
+        authorizations:{type:'array',min:1,max:1},selection:{type:'object'} },
+      async handler(ctx:AuthAgentContext) {
+        return handleDisposableConsentHttp(ctx,false);
+      }
+    },
+    confirmScopedConsent: {
+      params: { $$strict:true, shapeTreeUri:{type:'string',max:2048},resourceUri:{type:'string',max:2048},
+        expectedRevision:{type:'number',integer:true,min:0},operationId:{type:'string',max:36},
+        authorizations:{type:'array',min:1,max:1},selection:{type:'object'},
+        reviewDigest:{type:'string',length:64},previous:{type:'object'} },
+      async handler(this:AuthAgentServiceThis,ctx:AuthAgentContext) {
+        return handleDisposableConsentHttp(ctx,true,Boolean(this.broker.cacher));
       }
     },
     setResourceAuthorizations: {

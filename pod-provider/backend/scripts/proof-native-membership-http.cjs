@@ -269,6 +269,149 @@ async function proveNativeScopedEndpoint({ owner, token, appToken, app, query, u
     noAclMutationOnRead:true,revocationDenied:true,withdrawalDenied:true,disposableOnly:true}));
   return {grant,submit,get,managed,e,discover,revision:4};
 }
+/** Positive owner review and confirmation over the real HTTPS gateway,
+ * using the live native membership, real hosted application documents and
+ * configured Shape Repository. No seeded grant or synthetic review digest. */
+async function proveHostedScopedConsentHttp({scoped,ownerToken,appToken,app}) {
+  const {randomUUID}=require('node:crypto');
+  const fs=require('node:fs/promises');
+  const {createScopedConsentFixture}=require('./fixtures/sai-scoped-consent-app.cjs');
+  const {createLocalSignupApp}=require('../candidates/local-signup-app.js');
+  assert.equal(process.env.NODE_ENV,'test');
+  assert.equal(process.env.APODS_SAI_SCOPED_CONSENT_HTTP_DISPOSABLE,'confirmed');
+  assert.equal(app,'https://app-e2e.test:3443/app');
+  const {grant,get,managed,e,submit}=scoped;
+  const fixture=createScopedConsentFixture(3443,createLocalSignupApp(3443).appDocument);
+  assert.equal(e.shapeTreeUri,fixture.profileTree,'Real profile membership must match the hosted Need');
+  const marker='/app/e2e-scoped-consent-fixture/active';
+  const request={...grant,expectedRevision:scoped.revision,operationId:randomUUID(),
+    selection:{groupUri:fixture.group,needUri:fixture.need}};
+  const post=async(route,credential,body)=>{
+    const res=await fetch(base+'/.auth-agent/scoped-consent/'+route,{
+      method:'POST',redirect:'manual',headers:{'content-type':'application/json',
+        ...(credential?{authorization:'Bearer '+credential}:{})},
+      body:JSON.stringify(body),signal:AbortSignal.timeout(60000)});
+    let data;try{data=await res.json();}catch{data=null;}
+    return {status:res.status,data,cache:res.headers.get('cache-control')};
+  };
+  const selection=async()=>{
+    const url=new URL(base+'/.auth-agent/scoped-grants');
+    url.searchParams.set('agent',app);url.searchParams.set('groupUri',fixture.group);
+    const res=await fetch(url,{redirect:'manual',headers:{accept:'application/json',authorization:'Bearer '+ownerToken},
+      signal:AbortSignal.timeout(30000)});
+    let data;try{data=await res.json();}catch{data=null;}
+    return {status:res.status,data,cache:res.headers.get('cache-control')};
+  };
+  assert.equal((await managed()).length,0);
+  assert([403,404].includes(await get(e.resourceUri,appToken)));
+  await fs.writeFile(marker,'confirmed\n',{flag:'wx',mode:0o600});
+  try {
+    const remote=await fetch(app,{headers:{accept:'application/ld+json'},redirect:'error',signal:AbortSignal.timeout(10000)});
+    assert.equal(remote.status,200);
+    assert.equal(await remote.text(),fixture.appDocument,'Independent hosted fixture was not selected');
+    // Independently qualify the actual provider-owned document resolver
+    // before calling the HTTP composition. Do not print remote documents,
+    // credential material or arbitrary error messages.
+    const {createHostedRequirementsResolver,activityPodsProfileShapeSubjectAliases}=require('../candidates/hosted-sai-document-resolver.mts');
+    const resolve=createHostedRequirementsResolver({appUri:app,returnUri:'https://app-e2e.test:3443/callback',
+      allowedShapeOrigins:[new URL(process.env.SEMAPPS_SHAPE_REPOSITORY_URL).origin],
+      allowedSpecialRights:['apods:CreateGroup','apods:ReadGroups','apods:ManageMembers'],trustedContexts:{},
+      shapeSubjectAliases:activityPodsProfileShapeSubjectAliases});
+    let manifest;
+    try { manifest=await resolve(app); }
+    catch(error) {
+      const frames=String(error?.stack||'').split('\n').flatMap(line=>{
+        const match=line.match(/(hosted-sai-document-resolver\.mts|hosted-sai-manifest\.js):(\d+):\d+/u);
+        return match?[match[1]+':'+match[2]]:[];
+      }).slice(0,5);
+      console.error(JSON.stringify({proof:'hosted-scoped-resolver-preflight',ok:false,frames}));
+      // The Profile Shape Tree is a fixed PUBLIC document, not a Pod
+      // resource. In this disposable proof only, identify whether its
+      // response uses a default graph wrapper or different subject IRI.
+      // No credentials, arbitrary URLs, remote context fetches or raw body
+      // in diagnostics.
+      try {
+        const {createRequire}=require('node:module');
+        const jsonld=createRequire(require.resolve('@semapps/jsonld'))('jsonld');
+        const fetchGuarded=require('node-fetch');
+        const {clientFetchOptions}=require('../config/oidc-client-network-policy.js');
+        const uri=fixture.profileTree;
+        const result=await fetchGuarded(uri,{...clientFetchOptions(uri),
+          headers:{Accept:'application/ld+json'},signal:AbortSignal.timeout(6000)});
+        try {
+          const raw=await result.text();
+          assert(Buffer.byteLength(raw)<=65536);
+          const expanded=await jsonld.expand(JSON.parse(raw),{base:uri,documentLoader:async()=>{throw Error('Unpinned context');}});
+          const safeSubject=value=>{
+            if(typeof value!=='string'||value.length>2048)return null;
+            try {
+              const parsed=new URL(value);
+              if(parsed.origin!==new URL(uri).origin||parsed.username||parsed.password||parsed.search)return null;
+              return parsed.pathname+parsed.hash;
+            }catch{return null;}
+          };
+          console.error(JSON.stringify({proof:'public-profile-shape-subject-diagnostic',status:result.status,
+            rows:expanded.slice(0,8).map(row=>({subject:safeSubject(row['@id']),graph:Array.isArray(row['@graph']),
+              nested:Array.isArray(row['@graph'])?row['@graph'].slice(0,8).map(node=>safeSubject(node['@id'])):[],
+              hasShape:Array.isArray(row['http://www.w3.org/ns/shapetrees#shape'])}))}));
+        }finally{result.body?.destroy();}
+      }catch{console.error(JSON.stringify({proof:'public-profile-shape-subject-diagnostic',ok:false}));}
+      throw Error('Hosted scoped resolver preflight refused');
+    }
+    const group=manifest.groups.find(row=>row.uri===fixture.group);
+    assert.equal(group?.necessity,'optional');
+    assert.equal(group?.needs.length,1);
+    assert.equal(group.needs[0].uri,fixture.need);
+    assert.equal(group.needs[0].shapeTreeUri,e.shapeTreeUri);
+    assert.deepEqual(group.needs[0].accessModes,['acl:Read']);
+    console.log(JSON.stringify({proof:'hosted-scoped-resolver-preflight',ok:true}));
+    const reviewed=await post('review',ownerToken,request);
+    assert.equal(reviewed.status,200,'Hosted owner review refused: '+JSON.stringify(reviewed.data).slice(0,300));
+    assert.equal(reviewed.cache,'no-store');
+    assert.match(reviewed.data.reviewDigest,/^[a-f0-9]{64}$/u);
+    assert.equal(reviewed.data.owner, e.resourceUri.split('/data/')[0]);
+    assert.equal(reviewed.data.resourceUri,e.resourceUri);
+    assert.deepEqual(reviewed.data.approvedModes,['acl:Read']);
+    assert.deepEqual(reviewed.data.previous,{revision:0,accessGrantUri:null});
+    assert.equal((await managed()).length,0,'Review must not mutate ACL');
+    assert([403,404].includes((await selection()).status),'Review published a grant');
+    for(const credential of [null,appToken]){
+      const denied=await post('review',credential,request);
+      assert([400,401,403,422].includes(denied.status),'Nonowner review accepted');
+    }
+    const confirmation={...request,reviewDigest:reviewed.data.reviewDigest,previous:reviewed.data.previous};
+    const confirmed=await post('confirm',ownerToken,confirmation);
+    assert.equal(confirmed.status,200,'Hosted owner confirmation refused: '+JSON.stringify(confirmed.data).slice(0,400));
+    assert.equal(confirmed.cache,'no-store');
+    assert.equal(confirmed.data.permission.outcome,'committed-current');
+    assert.equal(confirmed.data.permission.revision,scoped.revision+1);
+    assert.equal(confirmed.data.publication.outcome,'recorded-current');
+    assert.equal(await get(e.resourceUri,appToken),200,'Confirmed Read not effective');
+    const found=await selection();
+    assert.equal(found.status,200);
+    assert.equal(found.cache,'no-store');
+    assert.equal(found.data.groupUri,fixture.group);
+    assert.equal(found.data.revision,1);
+    assert(found.data.accessGrantUri);
+    assert.equal(found.data.dataGrantUris.length,1);
+    const replay=await post('confirm',ownerToken,confirmation);
+    assert.equal(replay.status,200,'Exact confirmation recovery refused');
+    assert.equal(replay.data.permission.outcome,'committed-current');
+    assert.equal(replay.data.publication.outcome,'recorded-current');
+    assert.deepEqual((await selection()).data,found.data,'Replay changed selected grant');
+    const revoked=await submit(ownerToken,{...grant,expectedRevision:scoped.revision+1,
+      operationId:randomUUID(),authorizations:[{grantee:app,accessModes:[]}]});
+    assert.equal(revoked.status,200);
+    assert.equal(revoked.data.revision,scoped.revision+2);
+    assert.equal((await managed()).length,0);
+    assert([403,404].includes(await get(e.resourceUri,appToken)));
+    assert([403,404].includes((await selection()).status),'Revoked grant remained discoverable');
+    scoped.revision=revoked.data.revision;
+    console.log(JSON.stringify({ok:true,proof:'hosted-scoped-owner-confirmation-real-https',
+      realNativeMembership:true,hostedNeed:true,configuredShapeRepository:true,reviewReadOnly:true,
+      ownerOnly:true,exactEffectiveAcl:true,nativeGrantDiscovery:true,recovery:true,revocation:true,disposableOnly:true}));
+  } finally { await fs.unlink(marker); }
+}
 async function proveNativeScopedUnregister({ scoped, ownerToken, appToken, app }) {
   const { randomUUID }=require('node:crypto');
   const {grant,submit,get,managed,e,discover}=scoped;
@@ -289,4 +432,4 @@ async function proveNativeScopedUnregister({ scoped, ownerToken, appToken, app }
   assert.equal((await managed()).length,0);
   console.log(JSON.stringify({ok:true,proof:'native-scoped-app-unregister',owner:true,cleanup:true,staleReplayDenied:true}));
 }
-module.exports = { proveNativeMembershipHttp, proveNativeScopedEndpoint, proveNativeScopedUnregister };
+module.exports = { proveNativeMembershipHttp, proveNativeScopedEndpoint, proveHostedScopedConsentHttp, proveNativeScopedUnregister };

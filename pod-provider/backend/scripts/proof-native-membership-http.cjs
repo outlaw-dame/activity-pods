@@ -324,6 +324,37 @@ async function proveHostedScopedConsentHttp({scoped,ownerToken,appToken,app}) {
         return match?[match[1]+':'+match[2]]:[];
       }).slice(0,5);
       console.error(JSON.stringify({proof:'hosted-scoped-resolver-preflight',ok:false,frames}));
+      // The Profile Shape Tree is a fixed PUBLIC document, not a Pod
+      // resource. In this disposable proof only, identify whether its
+      // response uses a default graph wrapper or different subject IRI.
+      // No credentials, arbitrary URLs, remote context fetches or raw body
+      // in diagnostics.
+      try {
+        const {createRequire}=require('node:module');
+        const jsonld=createRequire(require.resolve('@semapps/jsonld'))('jsonld');
+        const fetchGuarded=require('node-fetch');
+        const {clientFetchOptions}=require('../config/oidc-client-network-policy.js');
+        const uri=fixture.profileTree;
+        const result=await fetchGuarded(uri,{...clientFetchOptions(uri),
+          headers:{Accept:'application/ld+json'},signal:AbortSignal.timeout(6000)});
+        try {
+          const raw=await result.text();
+          assert(Buffer.byteLength(raw)<=65536);
+          const expanded=await jsonld.expand(JSON.parse(raw),{base:uri,documentLoader:async()=>{throw Error('Unpinned context');}});
+          const safeSubject=value=>{
+            if(typeof value!=='string'||value.length>2048)return null;
+            try {
+              const parsed=new URL(value);
+              if(parsed.origin!==new URL(uri).origin||parsed.username||parsed.password||parsed.search)return null;
+              return parsed.pathname+parsed.hash;
+            }catch{return null;}
+          };
+          console.error(JSON.stringify({proof:'public-profile-shape-subject-diagnostic',status:result.status,
+            rows:expanded.slice(0,8).map(row=>({subject:safeSubject(row['@id']),graph:Array.isArray(row['@graph']),
+              nested:Array.isArray(row['@graph'])?row['@graph'].slice(0,8).map(node=>safeSubject(node['@id'])):[],
+              hasShape:Array.isArray(row['http://www.w3.org/ns/shapetrees#shape'])}))}));
+        }finally{result.body?.destroy();}
+      }catch{console.error(JSON.stringify({proof:'public-profile-shape-subject-diagnostic',ok:false}));}
       throw Error('Hosted scoped resolver preflight refused');
     }
     const group=manifest.groups.find(row=>row.uri===fixture.group);

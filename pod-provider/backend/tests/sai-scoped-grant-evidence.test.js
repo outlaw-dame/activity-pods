@@ -260,3 +260,16 @@ test('authenticated discovery checks the exact recorded current selection in one
   await expect(discoverCurrentScopedRegistryGrant(async()=>({...principal,principal:'https://foreign.example/actor'}),resolve)).rejects.toThrow();
   expect(store.update).not.toHaveBeenCalled();
 });
+
+test('durable registry discovery refuses unauthorized principal before reading private grant state',async()=>{
+  const {discoverDurableScopedRegistryGrant}=require('../services/utils/sai-scoped-execution.mts');
+  const registration={owner,storageRoot:root,registrySetUri:evidence.registrySetUri,agentRegistryUri:root+'/agents',
+    appRegistrationUri:root+'/app-registration',grantee,groupUri:grantee+'#group'};
+  const store={select:jest.fn().mockResolvedValue([]),update:jest.fn()};
+  const resolve=async()=>({store,registration});
+  await expect(discoverDurableScopedRegistryGrant(async()=>({owner,principal:'https://foreign.example/actor',dataset:'alice'}),resolve)).rejects.toThrow();
+  expect(store.select).not.toHaveBeenCalled();
+  await expect(discoverDurableScopedRegistryGrant(async()=>({owner,principal:grantee,dataset:'alice'}),resolve)).rejects.toThrow();
+  expect(store.select).toHaveBeenCalledTimes(1);
+  expect(store.update).not.toHaveBeenCalled();
+});

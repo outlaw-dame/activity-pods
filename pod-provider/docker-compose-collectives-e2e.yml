@@ -3,7 +3,7 @@ services:
     # Disposable HTTPS origins only. Keep G1 public routes and worker leases
     # disabled with the immutable code release fuse.
     extra_hosts:
-      - "paper-e2e.test:host-gateway"
+      - "${G1_E2E_PROVIDER_HOST:-paper-e2e.test}:host-gateway"
       - "app-e2e.test:host-gateway"
     volumes:
       - ./e2e-tls:/app/e2e-tls:ro
@@ -12,10 +12,12 @@ services:
       # The probe exists in the runner's service glob only in this disposable stack.
       - ./backend/scripts/fixtures/sai-native-membership-probe.cjs:/app/backend/services/sai-native-membership-probe.service.js:ro
     environment:
-      SEMAPPS_HOME_URL: 'https://paper-e2e.test:3443/'
-      SEMAPPS_FRONTEND_URL: 'https://paper-e2e.test:3443/'
+      SEMAPPS_HOME_URL: 'https://${G1_E2E_PROVIDER_HOST:-paper-e2e.test}:3443/'
+      SEMAPPS_FRONTEND_URL: 'https://${G1_E2E_PROVIDER_HOST:-paper-e2e.test}:3443/'
       NODE_EXTRA_CA_CERTS: '/app/e2e-tls/ca.crt'
       # Only disposable test backend may access its private Docker test proxy.
+      G1_E2E_PROVIDER_HOST: '${G1_E2E_PROVIDER_HOST:-paper-e2e.test}'
+      APODS_SAI_SECOND_PROVIDER_DISPOSABLE: '${G1_E2E_SECOND_PROVIDER:-}'
       G1_E2E_ALLOW_PRIVATE_CLIENT_HOST: 'app-e2e.test'
       PROVIDER_COLLECTIVES_CONSENT_BRIDGE_ENABLED: 'true'
       APODS_SAI_V23_REGISTRATION_READ_ENABLED: 'true'

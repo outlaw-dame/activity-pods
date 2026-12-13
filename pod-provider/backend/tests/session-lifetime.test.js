@@ -20,8 +20,15 @@ function setup({ ttlSeconds = 3600, cacheMs = 15000 } = {}) {
   const accounts = new Map([[WEBID, { webId: WEBID, hashedPassword: '$2b$10$original' }]]);
   let lookups = 0;
   let failLookup = false;
+  const activePasskeys = new Set();
+  let passkeyLookups = 0;
   const broker = {
     async call(action, params) {
+      if (action === 'passkeys-api.isCredentialActive') {
+        passkeyLookups += 1;
+        if (failLookup) throw new Error('triplestore down');
+        return activePasskeys.has(`${params.webId} ${params.cid}`);
+      }
       if (action !== 'auth.account.findByWebId') throw new Error(`unexpected ${action}`);
       lookups += 1;
       if (failLookup) throw new Error('triplestore down');
@@ -43,8 +50,16 @@ function setup({ ttlSeconds = 3600, cacheMs = 15000 } = {}) {
     accounts.get(ctx.params.webId).hashedPassword = ctx.params.hashedPassword;
     return true;
   }, { name: 'auth.account.setNewPassword' });
+  const removePasskey = mw.localAction(async ctx => {
+    activePasskeys.delete(`${ctx.params.webId} ${ctx.params.cid}`);
+    return { ok: true };
+  }, { name: 'passkeys-api.deleteCredential' });
   return {
     mint: (payload = { webId: WEBID }) => sign({ params: { payload }, broker }),
+    addPasskey: cid => activePasskeys.add(`${WEBID} ${cid}`),
+    dropPasskeyElsewhere: cid => activePasskeys.delete(`${WEBID} ${cid}`),
+    removePasskey: cid => removePasskey({ params: { webId: WEBID, cid }, broker }),
+    passkeyLookups: () => passkeyLookups,
     check: token => verify({ params: { token }, broker }),
     setNewPassword: hashedPassword => setNewPassword({ params: { webId: WEBID, hashedPassword }, broker }),
     accounts,
@@ -159,4 +174,57 @@ test('session length: default 30 days, configurable within 5 minutes to 365 days
   expect(sessionTtlSeconds('99999999999', { warn })).toBe(2_592_000);
   expect(sessionTtlSeconds('abc', { warn })).toBe(2_592_000);
   expect(warn).toHaveBeenCalledTimes(3);
+});
+
+describe('sessions started with a passkey', () => {
+  const CID = 'a'.repeat(64);
+
+  test('verify while that passkey is stored for the account', async () => {
+    const s = setup();
+    s.addPasskey(CID);
+    const token = await s.mint({ webId: WEBID, cid: CID });
+    await expect(s.check(token)).resolves.toMatchObject({ webId: WEBID, cid: CID });
+  });
+
+  test('end at once when that passkey is removed on this instance', async () => {
+    const s = setup();
+    s.addPasskey(CID);
+    const token = await s.mint({ webId: WEBID, cid: CID });
+    await expect(s.check(token)).resolves.toMatchObject({ webId: WEBID });
+    await s.removePasskey(CID);
+    await expect(s.check(token)).resolves.toBe(false);
+  });
+
+  test('end within the short cache window when the passkey is removed elsewhere', async () => {
+    const s = setup({ cacheMs: 15000 });
+    s.addPasskey(CID);
+    const token = await s.mint({ webId: WEBID, cid: CID });
+    await expect(s.check(token)).resolves.toMatchObject({ webId: WEBID });
+    s.dropPasskeyElsewhere(CID);
+    s.advance(16_000);
+    await expect(s.check(token)).resolves.toBe(false);
+  });
+
+  test('a session whose passkey is not stored, or whose cid is malformed, does not verify', async () => {
+    const s = setup();
+    await expect(s.check(await s.mint({ webId: WEBID, cid: CID }))).resolves.toBe(false);
+    s.addPasskey('A'.repeat(64));
+    await expect(s.check(await s.mint({ webId: WEBID, cid: 'A'.repeat(64) }))).resolves.toBe(false);
+    await expect(s.check(await s.mint({ webId: WEBID, cid: 42 }))).resolves.toBe(false);
+  });
+
+  test('a failed passkey lookup refuses the session', async () => {
+    const s = setup();
+    s.addPasskey(CID);
+    const token = await s.mint({ webId: WEBID, cid: CID });
+    s.advance(16_000);
+    s.failLookups(true);
+    await expect(s.check(token)).resolves.toBe(false);
+  });
+
+  test('password sessions never look up passkeys', async () => {
+    const s = setup();
+    await expect(s.check(await s.mint())).resolves.toMatchObject({ webId: WEBID });
+    expect(s.passkeyLookups()).toBe(0);
+  });
 });

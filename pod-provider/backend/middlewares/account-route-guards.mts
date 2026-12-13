@@ -194,7 +194,17 @@ export function AccountRouteGuardsMiddleware({
             params.email = email;
           }
           ctx.params = params;
-          return next(ctx);
+          const result = await next(ctx);
+          // A new password signs out ATProto apps too (their sessions live in the sidecar). The change has
+          // already happened, so a failure is logged rather than undoing it.
+          if (params.newPassword && ctx.meta?.webId) {
+            try {
+              await ctx.call('app-passwords-api.revokeAtprotoSessions', { webId: ctx.meta.webId });
+            } catch (error) {
+              logger?.warn?.(`[AccountRouteGuards] could not sign out ATProto apps after a password change: ${(error as Error)?.message}`);
+            }
+          }
+          return result;
         };
       }
 

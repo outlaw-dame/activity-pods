@@ -5,6 +5,7 @@ const {
 } = require('moleculer');
 const { AuthLocalService } = require('@semapps/auth');
 const CONFIG = require('../../config/config');
+const { raiseCredentialFence } = require('../../utils/credential-fence.mts');
 const transport = require('../../config/transport');
 const { mustPreserveFailedSignup } = require('../../utils/account-signup-rollback-policy.mts');
 const { resolveJwtKeyDir } = require('../../utils/jwt-key-dir.mts');
@@ -219,7 +220,26 @@ module.exports = {
       return completePasswordReset(ctx.params || {}, {
         redis: this.passwordResetRedis || providerInvitationRedis,
         findAccount: email => ctx.call('auth.account.findByEmail', { email }),
-        setNewPassword: params => ctx.call('auth.account.setNewPassword', params),
+        // A reset by email is how an owner takes the account back, so it also removes every passkey and app
+        // password and signs out every ATProto app: none that a stolen session added may outlive the reset.
+        // They are removed first, so a failure leaves the password unchanged (the person asks for a new link)
+        // rather than a reset that kept them. The new password then ends every session
+        // (middlewares/session-lifetime.mts).
+        setNewPassword: async params => {
+          // Always called (no hasService check), so a passkeys service that is down or not yet started stops
+          // the reset instead of letting it finish with the passkeys still there.
+          try {
+            // Fence first: a passkey or app password that a session from before this reset adds while it runs
+            // is refused, even if it lands after the lists below were read (utils/credential-fence.mts).
+            await raiseCredentialFence((action, input) => ctx.call(action, input), params.webId, Date.now());
+            await ctx.call('passkeys-api.removeAllForWebId', { webId: params.webId });
+            await ctx.call('app-passwords-api.removeAllForWebId', { webId: params.webId });
+          } catch (_error) {
+            throw new MoleculerError('Password reset is unavailable right now; ask for a new link in a few minutes',
+              503, 'PASSWORD_RESET_UNAVAILABLE', { retryable: true });
+          }
+          return ctx.call('auth.account.setNewPassword', params);
+        },
         minPasswordLength: this.settings.minPasswordLength || 8
       });
     },

@@ -39,6 +39,7 @@ function loadSignup(){
     if(name==='../../utils/provider-invitations.mts')return require('../utils/provider-invitations.mts');
     if(name==='../../utils/jwt-key-dir.mts')return{resolveJwtKeyDir:(env,fallback)=>fallback};
     if(name==='../../utils/password-reset.mts')return require('../utils/password-reset.mts');
+    if(name==='../../utils/credential-fence.mts')return{raiseCredentialFence:async()=>{}};
     throw Error('Unexpected signup module: '+name);
   },out);
   return out.exports;

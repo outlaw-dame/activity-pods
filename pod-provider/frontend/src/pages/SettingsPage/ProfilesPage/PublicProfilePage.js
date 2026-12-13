@@ -7,7 +7,6 @@ import {
   Button,
   useDataProvider,
   useTranslate,
-  useRecordContext,
   ArrayInput,
   SimpleFormIterator,
   SelectInput,
@@ -17,15 +16,14 @@ import {
 } from 'react-admin';
 import { Link } from 'react-router-dom';
 import { Box, Alert, Card, Chip, Stack, Typography } from '@mui/material';
-import { ImageInput } from '@semapps/input-components';
-import { IMAGE_DROPZONE_OPTIONS } from '../../../common/dropzoneOptions';
+import ProfilePictureInput from '../../../common/inputs/ProfilePictureInput';
 import VisibilityIcon from '@mui/icons-material/Visibility';
 import VerifiedIcon from '@mui/icons-material/Verified';
 import LinkIcon from '@mui/icons-material/Link';
 import urlJoin from 'url-join';
 import BlockAnonymous from '../../../common/BlockAnonymous';
-import useWebfingerId from '../../../hooks/useWebfingerId';
 import useRealmContext from '../../../hooks/useRealmContext';
+import { getPublicProfilePath } from '../../../common/publicProfilePath';
 import {
   buildProfileFormDefaults,
   createEmptyProfileField,
@@ -48,11 +46,12 @@ const PublicProfileWarning = () => {
   );
 };
 
-const ShowPublicProfileButton = props => {
-  const record = useRecordContext();
-  const webfingerId = useWebfingerId(record?.id);
+const ShowPublicProfileButton = ({ actorUri, preferredUsername, ...props }) => {
+  const to = getPublicProfilePath(actorUri, preferredUsername);
+  // A router Link needs a target, so it is only used once the path is known.
+  const linkProps = to ? { component: Link, to } : { disabled: true };
   return (
-    <Button label="ra.action.show" href={`/network/${webfingerId}?public=true`} {...props}>
+    <Button label="ra.action.show" {...linkProps} {...props}>
       <VisibilityIcon />
     </Button>
   );
@@ -206,7 +205,9 @@ export const PublicProfilePage = () => {
 
   const ProfileActions = () => (
     <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1} mb={2}>
-      {!isGroup && <ShowPublicProfileButton />}
+      {!isGroup && (
+        <ShowPublicProfileButton actorUri={data?.id} preferredUsername={data?.webIdData?.preferredUsername} />
+      )}
       <Button label="app.action.verify_profile_links" onClick={onVerifyLinks} disabled={isVerifying}>
         <VerifiedIcon />
       </Button>
@@ -224,19 +225,10 @@ export const PublicProfilePage = () => {
         <ProfileActions />
         <SimpleForm defaultValues={defaultValues} onSubmit={onSubmit} toolbar={<ProfileToolbar />}>
           {!isGroup && <PublicProfileWarning />}
-          <TextInput
-            source="preferredUsername"
-            fullWidth
-            disabled
-            helperText="app.helper.username_cannot_be_modified"
-          />
-          <TextInput source="name" fullWidth />
-          {!isGroup && <TextInput source="summary" fullWidth />}
           {!isGroup && (
-            <ImageInput
+            <ProfilePictureInput
               source="icon"
-              accept="image/*"
-              options={IMAGE_DROPZONE_OPTIONS}
+              helperText="app.helper.profile_picture"
               format={v => {
                 if (v?.url) {
                   return { src: v.url };
@@ -248,8 +240,16 @@ export const PublicProfilePage = () => {
               }}
             >
               <ImageField source="src" />
-            </ImageInput>
+            </ProfilePictureInput>
           )}
+          <TextInput
+            source="preferredUsername"
+            fullWidth
+            disabled
+            helperText="app.helper.username_cannot_be_modified"
+          />
+          <TextInput source="name" fullWidth />
+          {!isGroup && <TextInput source="summary" fullWidth />}
 
           <Box mt={1} width="100%">
             <BooleanInput source="discoverable" label="app.setting.discoverable" helperText="app.helper.discoverable" />

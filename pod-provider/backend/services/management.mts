@@ -181,6 +181,15 @@ export const ManagementService = {
         // anything else changed, and can be retried.
         await deleteAccountRepo(this.broker, this.broker, account.webId);
 
+        // Remove the account's passkeys and app passwords (which also signs its ATProto sessions out) while the
+        // deletion can still stop and be retried: a deleted account keeps no way to sign in.
+        if (this.broker.registry.hasService('passkeys-api')) {
+          await ctx.call('passkeys-api.removeAllForWebId', { webId: account.webId });
+        }
+        if (this.broker.registry.hasService('app-passwords-api')) {
+          await ctx.call('app-passwords-api.removeAllForWebId', { webId: account.webId });
+        }
+
         // Delete account information settings data.
         await ctx.call('auth.account.setTombstone', { webId: account.webId });
 

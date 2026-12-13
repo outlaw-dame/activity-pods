@@ -195,12 +195,75 @@ async function proveNativeScopedEndpoint({ owner, token, appToken, app, query, u
     realOwner: true, registeredAppDeniedMutation: true, exactResourceAcl: true,
     httpGrantRevoke: true, cachedReadRevocation: true, replay: true, historicalReceipt: true, membershipLossRevocation: true,
     exactOwnerGrantDiscovery:true,productionReleaseClosed: true }));
-  return {grant,submit,get,managed,e,discover};
+  // Independent positive HTTP acceptance for immutable registry discovery.
+  // Issue from the exact live provider state through the same conditional
+  // compiler/executor, not a seeded pointer or mocked endpoint. The review
+  // digest below is synthetic fixture evidence, not a test of remote
+  // owner-confirmation UI or hosted document resolution.
+  const {runScopedRequest,executeImmutableCandidate,readScopedRegistrySelection}=require('../services/utils/sai-scoped-execution.mts');
+  const {compileReviewedScopedGrantPublication,compileScopedRegistryWithdrawal}=require('../services/utils/sai-scoped-transaction.mts');
+  const {readScopedEpoch}=require('../services/utils/sai-scoped-epoch.mts');
+  const storageRoot=owner+'/data';
+  const evidence={owner,storageRoot,registrySetUri:e.registrySetUri,registryUri:e.registryUri,
+    dataRegistrationUri:e.dataRegistrationUri,resourceUri:e.resourceUri,shapeTreeUri:e.shapeTreeUri};
+  const store={select:q=>query(e.dataset,q),update:q=>update(e.dataset,q)};
+  const native=await query(e.dataset,'SELECT ?agentRegistry ?appRegistration WHERE { '+term(e.registrySetUri)+' '+
+    pred('hasAgentRegistry')+' ?agentRegistry . ?agentRegistry '+pred('hasApplicationRegistration')+' ?appRegistration . '+
+    '?appRegistration '+pred('registeredAgent')+' '+term(app)+' ; '+pred('registeredBy')+' '+term(owner)+' . } LIMIT 2');
+  assert.equal(native.length,1,'Missing exact native Agent Registry membership');
+  const groupUri=app+'#scoped-http-proof',needUri=app+'#scoped-http-need';
+  const registryIdentity={owner,storageRoot,registrySetUri:e.registrySetUri,
+    agentRegistryUri:native[0].agentRegistry.value,appRegistrationUri:native[0].appRegistration.value,grantee:app,groupUri};
+  const epoch=await readScopedEpoch(store,owner,app);
+  assert.equal(epoch?.status,'open');
+  const admissionEpochs=[{grantee:app,token:epoch.token}];
+  const approvedNeed={needUri,groupUri,requestedModes:['acl:Read'],reviewDigest:require('node:crypto').createHash('sha256')
+    .update(JSON.stringify(['disposable-reviewed-consent-proof',owner,e.resourceUri])).digest('hex')};
+  const reviewedRequest={expectedRevision:2,operationId:randomUUID(),desired:grant.authorizations,admissionEpochs,approvedNeed};
+  const select=async(credential,patch={})=>{
+    const url=new URL(base+'/.auth-agent/scoped-grants');
+    for(const [k,v] of Object.entries({agent:app,groupUri,...patch}))url.searchParams.set(k,v);
+    const res=await fetch(url,{redirect:'manual',headers:{accept:'application/json',
+      ...(credential?{authorization:'Bearer '+credential}:{})},signal:AbortSignal.timeout(30000)});
+    let data;try{data=await res.json();}catch{data=null;}
+    return {status:res.status,data,cache:res.headers.get('cache-control')};
+  };
+  assert([403,404].includes((await select(token)).status),'Unissued registry selection appeared current');
+  assert.equal(await runScopedRequest(store,evidence,reviewedRequest),'committed-current');
+  const previous=await readScopedRegistrySelection(store,registryIdentity);
+  assert.deepEqual(previous,{revision:0,accessGrantUri:null});
+  const publication=compileReviewedScopedGrantPublication([{evidence,input:{revision:3,grantee:app,
+    accessModes:['acl:Read'],admissionEpochs,approvedNeed}}],'2026-12-12T00:00:00.000Z',registryIdentity,previous);
+  assert.equal(await executeImmutableCandidate(store,publication),'recorded-current');
+  const beforeDiscovery=await managed();
+  const selected=await select(token);
+  assert.equal(selected.status,200,'Live registry discovery refused owner: '+JSON.stringify(selected.data).slice(0,400));
+  assert.equal(selected.cache,'no-store');
+  assert.deepEqual(selected.data,{evidenceOnly:true,permissionsChanged:false,owner,grantee:app,groupUri,
+    revision:1,accessGrantUri:publication.accessGrantUri,dataGrantUris:publication.dataGrantUris});
+  for(const [credential,patch] of [[null,{}],[appToken,{}],[token,{agent:'https://foreign.example/app'}],
+    [token,{groupUri:'https://foreign.example/group'}],[token,{dataset:'settings'}],
+    [token,{grantUri:publication.accessGrantUri}],[token,{revision:'1'}]]){
+    assert([400,401,403,404,422].includes((await select(credential,patch)).status),'Unauthorized private registry discovery');
+  }
+  assert.deepEqual(await managed(),beforeDiscovery,'Registry discovery changed WebACL');
+  const revoked=await submit(token,{...revoke,expectedRevision:3,operationId:randomUUID()});
+  assert.equal(revoked.status,200,'Reviewed fixture grant revoke refused: '+JSON.stringify(revoked.data).slice(0,400));
+  assert.equal(revoked.data.revision,4);
+  assert.equal((await managed()).length,0);
+  assert([403,404].includes((await select(token)).status),'Revoked permission remained discoverable');
+  const withdrawn=compileScopedRegistryWithdrawal(registryIdentity,await readScopedRegistrySelection(store,registryIdentity));
+  assert.equal(await executeImmutableCandidate(store,withdrawn),'recorded-current');
+  assert([403,404].includes((await select(token)).status),'Withdrawn selection remained discoverable');
+  console.log(JSON.stringify({ok:true,proof:'native-private-registry-live-https',ownerOnly:true,
+    realNativeRegistration:true,persistedReviewedFixture:true,atomicGrantSelection:true,exactDiscovery:true,
+    noAclMutationOnRead:true,revocationDenied:true,withdrawalDenied:true,disposableOnly:true}));
+  return {grant,submit,get,managed,e,discover,revision:4};
 }
 async function proveNativeScopedUnregister({ scoped, ownerToken, appToken, app }) {
   const { randomUUID }=require('node:crypto');
   const {grant,submit,get,managed,e,discover}=scoped;
-  const request={...grant,expectedRevision:2,operationId:randomUUID()};
+  const request={...grant,expectedRevision:scoped.revision,operationId:randomUUID()};
   const accepted=await submit(ownerToken,request);
   assert.equal(accepted.status,200,'Lifecycle grant failed: '+JSON.stringify(accepted.data).slice(0,300));
   assert.equal(await get(e.resourceUri,appToken),200);

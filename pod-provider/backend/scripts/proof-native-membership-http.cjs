@@ -8,7 +8,7 @@ const pred = name => term(ns + name);
 async function findMembership(owner, query) {
   assert.match(owner, /^https:\/\/paper-e2e\.test:3443\/p8ms[0-9]{16}$/u);
   const dataset = new URL(owner).pathname.slice(1);
-  const rows = await query(dataset, 'SELECT DISTINCT ?set ?registry ?registration ?tree ?resource WHERE { ' +
+  const membershipQuery = 'SELECT DISTINCT ?set ?registry ?registration ?tree ?resource WHERE { ' +
     term(owner) + ' ' + pred('hasRegistrySet') + ' ?set . ' +
     '?set ' + pred('hasDataRegistry') + ' ?registry . ' +
     '?registry ' + pred('hasDataRegistration') + ' ?registration . ' +
@@ -16,7 +16,16 @@ async function findMembership(owner, query) {
     pred('registeredShapeTree') + ' ?tree ; <http://www.w3.org/ns/ldp#contains> ?resource . ' +
     'FILTER(STRENDS(STR(?tree), "/shapetrees/as/Profile")) ' +
     'FILTER(STRSTARTS(STR(?resource), ' + JSON.stringify(owner + '/data/') + ')) ' +
-    'FILTER EXISTS { ?resource ?p ?o } } ORDER BY ?resource LIMIT 2');
+    'FILTER EXISTS { ?resource ?p ?o } } ORDER BY ?resource LIMIT 2';
+  // Native membership is installed by asynchronous provider listeners.
+  // Await the real durable precondition, not a fixed startup delay or
+  // fabricated registry. Missing membership still fails the proof.
+  const deadline=Date.now()+15000;
+  let rows=await query(dataset,membershipQuery);
+  while(!rows.length&&Date.now()<deadline){
+    await new Promise(resolve=>setTimeout(resolve,250));
+    rows=await query(dataset,membershipQuery);
+  }
   assert(rows.length >= 1, 'Native profile registry membership missing');
   const row = rows[0];
   for (const key of ['set', 'registry', 'registration', 'resource']) {

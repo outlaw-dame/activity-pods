@@ -5,7 +5,7 @@ import type { EndpointContext } from './sai-scoped-endpoint.mts';
 
 type Flow=Awaited<ReturnType<typeof createNativeScopedConsentFlow>>;
 type ConsentParams=EndpointContext['params']&{selection?:unknown;reviewDigest?:unknown;previous?:unknown};
-type Context=Omit<EndpointContext,'params'>&{params:ConsentParams};
+interface Context extends Omit<EndpointContext,'params'> {params:ConsentParams}
 const {MoleculerError}=Errors;
 const reviewFields='authorizations,expectedRevision,operationId,resourceUri,selection,shapeTreeUri';
 const confirmFields='authorizations,expectedRevision,operationId,previous,resourceUri,reviewDigest,selection,shapeTreeUri';

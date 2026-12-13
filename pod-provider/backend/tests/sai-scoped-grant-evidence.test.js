@@ -231,3 +231,32 @@ test('registry predecessor read refuses mixed identity, missing fields and contr
   }
   await expect(readScopedRegistrySelection({select:async()=>[]},reg)).resolves.toEqual({revision:0,accessGrantUri:null});
 });
+
+test('authenticated discovery checks the exact recorded current selection in one read, refuses changed principal and never writes',async()=>{
+  const {discoverCurrentScopedRegistryGrant}=require('../services/utils/sai-scoped-execution.mts');
+  const approvedNeed={needUri:grantee+'#need',groupUri:grantee+'#group',requestedModes:['acl:Read']};
+  const registration={owner,storageRoot:root,registrySetUri:evidence.registrySetUri,agentRegistryUri:root+'/agents',
+    appRegistrationUri:root+'/app-registration',grantee,groupUri:approvedNeed.groupUri};
+  const items=[{evidence,input:{...input,accessModes:['acl:Read'],approvedNeed}}];
+  const bindings=(a,r,b)=>[{admitted:lit(a,'boolean'),recorded:lit(r,'boolean'),absent:lit(b,'boolean')}];
+  const store={select:jest.fn(async()=>bindings(true,true,false)),update:jest.fn()};
+  const principal={principal:grantee,owner,dataset:'alice'};
+  const resolve=jest.fn(async()=>({store,items,registration,grantedAt:'2026-12-12T00:00:00.000Z',previous:{revision:0,accessGrantUri:null}}));
+  const result=await discoverCurrentScopedRegistryGrant(async()=>principal,resolve);
+  expect(result).toMatchObject({owner,grantee,revision:1,evidenceOnly:true,permissionsChanged:false});
+  expect(store.select).toHaveBeenCalledTimes(1);
+  expect(store.select.mock.calls[0][0]).toContain('scoped-registry-selections:v1');
+  expect(store.select.mock.calls[0][0]).toContain('approved-need-snapshots:v1');
+  expect(store.update).not.toHaveBeenCalled();
+  for(const row of [bindings(true,false,true),bindings(false,true,false),bindings(true,true,true),[]]){
+    store.select.mockResolvedValueOnce(row);
+    await expect(discoverCurrentScopedRegistryGrant(async()=>principal,resolve)).rejects.toThrow();
+  }
+  const changed=jest.fn().mockResolvedValueOnce(principal).mockResolvedValueOnce({...principal,principal:'https://foreign.example/actor'});
+  await expect(discoverCurrentScopedRegistryGrant(changed,resolve)).rejects.toThrow();
+  const noResolve=jest.fn();
+  await expect(discoverCurrentScopedRegistryGrant(async()=>null,noResolve)).rejects.toThrow();
+  expect(noResolve).not.toHaveBeenCalled();
+  await expect(discoverCurrentScopedRegistryGrant(async()=>({...principal,principal:'https://foreign.example/actor'}),resolve)).rejects.toThrow();
+  expect(store.update).not.toHaveBeenCalled();
+});

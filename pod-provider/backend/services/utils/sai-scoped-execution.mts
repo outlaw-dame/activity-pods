@@ -443,7 +443,11 @@ export async function runReviewedScopedGrantPublication(store:ScopedStore,
     if(before!==null)return await recover(before);
     if(recoveryOnly)return {outcome:'not-admitted' as const};
     const outcome=await executeImmutableCandidate(store,initial);
-    if(outcome==='recorded-current'||outcome==='recorded-not-current')return result(outcome,initial);
+    if(outcome==='recorded-current')return result(outcome,initial);
+    // A competing timestamp can make the exact receipt appear recorded
+    // but not current under our tentative plan. Reconstruct the stored
+    // instant even for that outcome; only the exact final proof can
+    // distinguish a true historical selection from a timestamp race.
     // No second write, even when the original response was ambiguous.
     const after=await readTimestamp();
     return after===null?result(outcome,initial):await recover(after);

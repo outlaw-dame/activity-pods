@@ -108,6 +108,7 @@ module.exports = {
       profile_metadata: 'Champs de profil',
       profile_metadata_field: 'Champ',
       author_attribution: "Domaines d'attribution d'auteur",
+      discoverable: 'Découvrable',
       email: 'Adresse mail',
       password: 'Mot de passe',
       addresses: 'Mes adresses',
@@ -239,6 +240,8 @@ module.exports = {
         'Ajoutez des champs de profil comme les pronoms, votre site web ou votre portfolio. Les champs de type lien peuvent utiliser rel=me pour la vérification.',
       author_attribution:
         'Autorisez des sites web à créditer votre profil fediverse dans les aperçus de liens. Entrez des domaines nus comme example.com.',
+      discoverable:
+        "Votre profil peut être suggéré, vos publications publiques peuvent apparaître dans les recherches et les relais peuvent les partager avec d'autres serveurs. Désactivez cette option pour les en exclure.",
       public_profile_view: 'Vous visualisez votre profil public, visible de tout le monde.',
       private_profile_view: 'Vous visualisez votre profil privé, visible seulement de vos contacts.',
       create_group:

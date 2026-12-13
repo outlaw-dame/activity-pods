@@ -48,8 +48,10 @@ const PublicProfileWarning = () => {
 
 const ShowPublicProfileButton = ({ actorUri, preferredUsername, ...props }) => {
   const to = getPublicProfilePath(actorUri, preferredUsername);
+  // A router Link needs a target, so it is only used once the path is known.
+  const linkProps = to ? { component: Link, to } : { disabled: true };
   return (
-    <Button label="ra.action.show" component={Link} to={to} disabled={!to} {...props}>
+    <Button label="ra.action.show" {...linkProps} {...props}>
       <VisibilityIcon />
     </Button>
   );

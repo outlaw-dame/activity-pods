@@ -123,7 +123,7 @@ export async function readNativeScopedPublicationContext(ctx:EndpointContext,con
  * would turn a recovery into a new replacement. This internal capability
  * does not accept caller-supplied registry identities or SPARQL. */
 export async function publishNativeScopedConsent(ctx:EndpointContext,context:ScopedConsentContext,
-  approvedNeed:ApprovedScopedNeed,previous:ScopedRegistryPrevious){
+  approvedNeed:ApprovedScopedNeed,previous:ScopedRegistryPrevious,recoveryOnly=false){
   noStore(ctx);
   if(!nativeScopedEndpointEnabled()||!approvedNeed.reviewDigest)refused();
   const {owner,dataset}=await admitScopedOwner(ctx);
@@ -144,7 +144,7 @@ export async function publishNativeScopedConsent(ctx:EndpointContext,context:Sco
   if(context.desired.length!==1||!desired||desired.grantee!==disposableApp||!desired.accessModes.length)refused();
   const result=await runReviewedScopedGrantPublication(store,[{evidence:context.evidence,input:{
     revision:context.expectedRevision+1,grantee:disposableApp,accessModes:desired.accessModes,admissionEpochs,approvedNeed
-  }}],registration,previous);
+  }}],registration,previous,undefined,recoveryOnly);
   if(await resolveNativeRegistrationOwner(ctx)!==owner||ctx.meta.dataset!==dataset)refused();
   return result;
 }

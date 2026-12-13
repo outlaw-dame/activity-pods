@@ -107,10 +107,9 @@ export function makeNativeScopedConsentFlow(resolve:Resolver){
         const reviewed=await resolveReview(context,selection,resolve,{registration:current.registration,previous});
         if(!matches(reviewed.reviewDigest,reviewDigest))deny();
         if(!samePrevious(current.previous,previous)){
-          // This helper is read-only unless the original exact ACL receipt
-          // is current and the original publication is recoverable. Do
-          // not attempt a new ACL write on a changed predecessor.
-          const recovered=await publishNativeScopedConsent(ctx,context,reviewed.approvedNeed,previous);
+          // Strict read-only recovery on a changed predecessor. Do not
+          // attempt either a new ACL mutation or publication write.
+          const recovered=await publishNativeScopedConsent(ctx,context,reviewed.approvedNeed,previous,true);
           if(recovered.outcome!=='recorded-current')deny();
         }
         admitted={context,need:reviewed.approvedNeed};

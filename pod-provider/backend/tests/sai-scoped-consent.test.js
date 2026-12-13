@@ -100,3 +100,23 @@ test('provider consent publication binds the original registry predecessor and d
     expect(ctx.meta.$statusCode).toBe(503);
   }finally{for(const [key,value] of Object.entries(old)){if(value===undefined)delete process.env[key];else process.env[key]=value;}}
 });
+
+test('changed registry predecessor cannot trigger a fresh publication or permission write',async()=>{
+  const old=Object.fromEntries(Object.keys(env).map(k=>[k,process.env[k]]));Object.assign(process.env,env);
+  try{
+    const {ctx,call}=fixture(),flow=makeNativeScopedConsentFlow(async()=>JSON.parse(JSON.stringify(manifest)));
+    const review=await flow.reviewPublication(ctx,selection);
+    const ns='urn:apods:sai:mutation:v1:',original=call.getMockImplementation();
+    const fields={owner,storageRoot:root,registrySetUri:root+'/set',agentRegistryUri:root+'/agent-registry',
+      appRegistrationUri:root+'/registration-app',grantee:app,accessNeedGroup:selection.groupUri};
+    call.mockImplementation(async(action,p)=>{
+      if(action==='triplestore.query'&&p.query.startsWith('SELECT ?p ?o')&&p.query.includes('scoped-registry-selections:v1'))
+        return [...Object.entries(fields).map(([k,v])=>({p:uri(ns+k),o:uri(v)})),
+          {p:uri(ns+'revision'),o:lit(1,'integer')},{p:uri(ns+'selectionStatus'),o:lit('withdrawn','string')}];
+      if(action==='triplestore.query'&&p.query.startsWith('SELECT DISTINCT ?timestamp'))return [];
+      return original(action,p);
+    });
+    await expect(flow.commitPublication(ctx,selection,review.reviewDigest,review.previous,false)).rejects.toMatchObject({code:403});
+    expect(call.mock.calls.some(([action])=>action==='triplestore.update')).toBe(false);
+  }finally{for(const [key,value] of Object.entries(old)){if(value===undefined)delete process.env[key];else process.env[key]=value;}}
+});

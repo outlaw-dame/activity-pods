@@ -108,6 +108,22 @@ export const getIndexableValue = (actor: unknown): boolean | null => {
   return null;
 };
 
+export const TOOT_DISCOVERABLE_IRI = 'http://joinmastodon.org/ns#discoverable';
+export const TOOT_DISCOVERABLE_SHORT = 'toot:discoverable';
+
+/** The actor's toot:discoverable, or null when it does not say. */
+export const getDiscoverableValue = (actor: unknown): boolean | null => {
+  const record = asRecord(actor);
+  if (!record) return null;
+
+  const raw = record.discoverable ?? record[TOOT_DISCOVERABLE_IRI] ?? record[TOOT_DISCOVERABLE_SHORT] ?? null;
+
+  if (typeof raw === 'boolean') return raw;
+  if (raw === 'true') return true;
+  if (raw === 'false') return false;
+  return null;
+};
+
 const isActorIncludedIn = (searchableByUris: string[], actorUri: unknown, actorFollowersUri: unknown): boolean => {
   for (const uri of searchableByUris) {
     if (uri === AS_PUBLIC) return true;

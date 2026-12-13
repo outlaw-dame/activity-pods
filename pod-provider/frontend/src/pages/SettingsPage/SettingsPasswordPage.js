@@ -16,6 +16,7 @@ import {
 import scorer from '../../config/scorer';
 import { deletePasskey, listPasskeys, registerPasskey } from '../../utils/passkeys';
 import { SIGNED_OUT_NOTICE_KEY } from '../../utils/signedOutNotice';
+import AppPasswordsCard from './AppPasswordsCard';
 
 const validateConfirmNewPassword = [
   (value, { newPassword, confirmNewPassword }) => {
@@ -90,6 +91,16 @@ const SettingsPasswordPage = () => {
     [authProvider, logout, notify]
   );
 
+  // Adding or removing a passkey needs a sign-in from the last 10 minutes. Sign out and come back here after.
+  const signInAgainForPasskeys = useCallback(async () => {
+    try {
+      window.sessionStorage.setItem(SIGNED_OUT_NOTICE_KEY, 'passkey_reauth');
+    } catch (_error) {
+      // Without storage the log-in form just opens without the note.
+    }
+    await logout({}, `/login?redirect=${encodeURIComponent('/settings/password')}`);
+  }, [logout]);
+
   const handleRegisterPasskey = async () => {
     const token = localStorage.getItem('token');
     if (!token) {
@@ -103,6 +114,10 @@ const SettingsPasswordPage = () => {
       notify('Passkey saved to your account.', { type: 'success' });
       await loadPasskeys();
     } catch (error) {
+      if (error.code === 'PASSKEY_REAUTH_REQUIRED') {
+        await signInAgainForPasskeys();
+        return;
+      }
       notify(error.message || 'Passkey registration failed.', { type: 'error' });
     } finally {
       setPasskeyBusy(false);
@@ -122,6 +137,10 @@ const SettingsPasswordPage = () => {
       notify('Passkey removed.', { type: 'success' });
       await loadPasskeys();
     } catch (error) {
+      if (error.code === 'PASSKEY_REAUTH_REQUIRED') {
+        await signInAgainForPasskeys();
+        return;
+      }
       notify(error.message || 'Unable to remove the passkey.', { type: 'error' });
     } finally {
       setPasskeyBusy(false);
@@ -237,6 +256,9 @@ const SettingsPasswordPage = () => {
             </List>
           )}
         </Card>
+      </Box>
+      <Box mt={2}>
+        <AppPasswordsCard onReauthRequired={signInAgainForPasskeys} />
       </Box>
     </>
   );

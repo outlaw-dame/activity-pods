@@ -4,7 +4,7 @@
 // refuse a webId that is not the account's own HTTP(S) WebID, and must never
 // overwrite an identity binding the account already has.
 
-const signingSchema = require('../services/signing.service');
+const signingSchema = require('../services/signing.service.mts').SigningService;
 
 const TOKEN = 'a'.repeat(64);
 const ACCOUNT = 'http://localhost:3000/alice';

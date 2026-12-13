@@ -19,7 +19,7 @@ delete process.env.ATPROTO_SEQUENCER;
 delete process.env.ATPROTO_SEQUENCER_SHARD;
 
 const { ServiceBroker } = require('moleculer');
-const signingSchema = require('../services/signing.service');
+const signingSchema = require('../services/signing.service.mts').SigningService;
 const { AtprotoRepoService } = require('../services/core/atproto-repo.service.mts');
 const { callRepo } = require('../lib/atproto-repo/repo-router.mts');
 const { vshardOf } = require('../lib/atproto-repo/repo-paths.mts');

@@ -83,7 +83,7 @@ describe('internal ActivityPub bridge credential direction', () => {
 
 describe('internal signing API credential direction', () => {
   function signingAuth(env) {
-    const schema = loadWithEnv('signing.service', env);
+    const { SigningService: schema } = loadWithEnv('signing.service.mts', env);
     const service = { settings: schema.settings, ...schema.methods };
     return token => {
       try {

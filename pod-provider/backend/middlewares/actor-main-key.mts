@@ -110,7 +110,11 @@ async function restoreKeyRefs(ctx: WriteContext, resource: JsonRecord): Promise<
   const restored: JsonRecord = { ...resource };
   for (const term of terms) {
     const kept = asArray(resource[term]).filter(key => idOf(key) !== mainKeyId);
-    const value = [...kept, ...refs.filter(ref => !kept.some(key => idOf(key) === ref))];
+    // A node reference, so the value stays an IRI whatever context (or none) the client sent.
+    const value = [
+      ...kept,
+      ...refs.filter(ref => !kept.some(key => idOf(key) === ref)).map(ref => ({ '@id': ref }))
+    ];
     if (value.length === 0) delete restored[term];
     else restored[term] = value.length === 1 ? value[0] : value;
   }

@@ -191,7 +191,7 @@ describe('Saving an actor document read over HTTP', () => {
       stored: actor({ publicKey: STORED_KEY })
     });
     const written = await put(ctx);
-    expect(written.resource.publicKey).toBe(STORED_KEY);
+    expect(written.resource.publicKey).toEqual({ '@id': STORED_KEY });
     expect(written.resource.icon).toBe('https://pods.example/alice/data/pic');
     expect(ctx.calls).toEqual(['ldp.resource.get']);
   });
@@ -202,7 +202,7 @@ describe('Saving an actor document read over HTTP', () => {
       keyPairs: [{ id: `${ACTOR}/key/1`, 'rdfs:seeAlso': STORED_KEY, controller: ACTOR }]
     });
     const written = await put(ctx);
-    expect(written.resource.publicKey).toBe(STORED_KEY);
+    expect(written.resource.publicKey).toEqual({ '@id': STORED_KEY });
     expect(ctx.calls).toEqual(['ldp.resource.get', 'keys.getByType']);
   });
 
@@ -212,12 +212,12 @@ describe('Saving an actor document read over HTTP', () => {
       { stored: { '@id': ACTOR, 'sec:publicKey': { '@id': STORED_KEY } } }
     );
     const written = await put(ctx);
-    expect(written.resource['https://w3id.org/security#publicKey']).toBe(STORED_KEY);
+    expect(written.resource['https://w3id.org/security#publicKey']).toEqual({ '@id': STORED_KEY });
 
     const bodyCtx = writeCtx(undefined, { stored: actor({ publicKey: STORED_KEY }) });
     bodyCtx.params = { body: JSON.stringify(actor({ publicKey: MAIN_KEY })), contentType: 'application/ld+json' };
     const writtenBody = await put(bodyCtx);
-    expect(JSON.parse(writtenBody.body).publicKey).toBe(STORED_KEY);
+    expect(JSON.parse(writtenBody.body).publicKey).toEqual({ '@id': STORED_KEY });
   });
 
   test('leaves other writes alone without reading anything', async () => {

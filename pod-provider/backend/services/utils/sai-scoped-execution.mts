@@ -407,7 +407,7 @@ async function readScopedProvenance(store:Pick<ScopedStore,'select'>,owner:strin
  * Every preliminary value is only reconstruction input; discovery refuses
  * unless the final exact receipt/selection/current ACL query succeeds.
  */
-async function reconstructScopedRegistryGrant(store:Pick<ScopedStore,'select'>,registration:ScopedRegistryIdentity){
+async function reconstructScopedRegistryGrant(store:Pick<ScopedStore,'select'>,registration:ScopedRegistryIdentity,requiredEpoch?:string){
   const selected=await readScopedRegistrySelection(store,registration);
   if(!selected.accessGrantUri)throw new Error('Scoped grant discovery refused');
   const queries=scopedRegistryReconstructionQueries(registration,selected);
@@ -455,7 +455,8 @@ async function reconstructScopedRegistryGrant(store:Pick<ScopedStore,'select'>,r
   // All grouped direct grants have the same grantee. Read lifecycle once;
   // final exact proof checks it again for every current resource.
   const epoch=await readScopedEpoch(store,registration.owner,registration.grantee);
-  if(epoch&&epoch.status!=='open')throw new Error('Scoped grant discovery refused');
+  if((epoch&&epoch.status!=='open')||(requiredEpoch!==undefined&&epoch?.token!==requiredEpoch))
+    throw new Error('Scoped grant discovery refused');
   const admissionEpochs=epoch?[{grantee:registration.grantee,token:epoch.token}]:[];
   const items:Parameters<typeof compileScopedRegistryDiscovery>[0][number][]=[];
   for(const item of byGrant.values()){
@@ -488,13 +489,13 @@ async function reconstructScopedRegistryGrant(store:Pick<ScopedStore,'select'>,r
 export async function discoverDurableScopedRegistryGrant(
   authenticate:Parameters<typeof discoverCurrentScopedRegistryGrant>[0],
   resolveRegistration:(admission:Readonly<{principal:string;dataset:string;owner:string}>)=>Promise<{
-    store:Pick<ScopedStore,'select'>;registration:ScopedRegistryIdentity
+    store:Pick<ScopedStore,'select'>;registration:ScopedRegistryIdentity;requiredEpoch?:string
   }|null>){
   return discoverCurrentScopedRegistryGrant(authenticate,async scope=>{
     const resolved=await resolveRegistration(scope);
     if(!resolved||resolved.registration.owner!==scope.owner||
       ![resolved.registration.owner,resolved.registration.grantee].includes(scope.principal))
       throw new Error('Scoped grant discovery refused');
-    return reconstructScopedRegistryGrant(resolved.store,resolved.registration);
+    return reconstructScopedRegistryGrant(resolved.store,resolved.registration,resolved.requiredEpoch);
   });
 }

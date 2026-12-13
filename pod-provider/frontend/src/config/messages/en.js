@@ -3,6 +3,7 @@
 module.exports = {
   app: {
     action: {
+      choose_profile_picture: 'Choose a profile picture',
       accept: 'Accept',
       accept_contact_request: 'Accept contact request',
       add: 'Add',
@@ -105,7 +106,7 @@ module.exports = {
       private_profile: 'Private profile',
       private_profile_desc: 'Visible only by my contact',
       public_profile: 'Public profile',
-      public_profile_desc: 'Visible by everyone, without restriction',
+      public_profile_desc: 'Your name, picture and bio, visible to everyone',
       profile_metadata: 'Profile fields',
       profile_metadata_field: 'Field',
       author_attribution: 'Author attribution domains',
@@ -202,9 +203,11 @@ module.exports = {
       profile_field_type_link: 'Link',
       profile_field_value: 'Value',
       profile_field_rel_me: 'Use rel=me',
-      author_attribution_domain: 'Allowed domain'
+      author_attribution_domain: 'Allowed domain',
+      profile_picture: 'Profile picture'
     },
     helper: {
+      profile_picture: 'Tap the box to pick a photo from your device, then press Save.',
       add_contact: 'To add an user to your network, you need to know his ID (format: @bob@server.com).',
       user_id: 'Enter the ID of the person you want to contact',
       about_you: 'Introduce yourself briefly so the person can identify you',

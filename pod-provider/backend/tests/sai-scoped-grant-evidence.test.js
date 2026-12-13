@@ -167,3 +167,30 @@ test('bounded AccessGrant envelope binds exact current Need-backed DataGrants wi
   }
   expect(()=>compileImmutableAccessGrantCandidate([one],'2026-02-30T00:00:00.000Z')).toThrow();
 });
+
+test('private grant registry selection binds exact registration, immutable current envelope and predecessor',()=>{
+  const {compileScopedRegistryReplacement,compileScopedRegistryWithdrawal,compileImmutableAccessGrantCandidate}=require('../services/utils/sai-scoped-transaction.mts');
+  const approvedNeed={needUri:grantee+'#need',groupUri:grantee+'#group',requestedModes:['acl:Read']};
+  const items=[{evidence,input:{...input,accessModes:['acl:Read'],approvedNeed}}];
+  const at='2026-12-12T00:00:00.000Z';
+  const reg={owner,storageRoot:root,registrySetUri:evidence.registrySetUri,agentRegistryUri:root+'/agents',
+    appRegistrationUri:root+'/app-registration',grantee,groupUri:approvedNeed.groupUri};
+  const previous={revision:0,accessGrantUri:null};
+  const plan=compileScopedRegistryReplacement(items,at,reg,previous);
+  expect(plan).toEqual(compileScopedRegistryReplacement(items,at,reg,previous));
+  expect(plan.accessGrantUri).toBe(compileImmutableAccessGrantCandidate(items,at).accessGrantUri);
+  expect(plan.update).toContain('hasApplicationRegistration');
+  expect(plan.update).toContain('approved-need-snapshots:v1');
+  expect(plan.update).toContain('scoped-registry-selections:v1');
+  expect(plan.update).not.toContain('interop:hasAccessGrant');
+  expect(plan.recordedQuery).not.toContain('hasApplicationRegistration');
+  const remove=compileScopedRegistryWithdrawal(reg,{revision:1,accessGrantUri:plan.accessGrantUri});
+  expect(remove.revision).toBe(2);
+  expect(remove.accessGrantUri).toBeNull();
+  expect(remove.selectionUri).toBe(plan.selectionUri);
+  expect(remove.currentQuery).not.toContain('hasApplicationRegistration');
+  expect(()=>compileScopedRegistryWithdrawal(reg,previous)).toThrow();
+  expect(()=>compileScopedRegistryReplacement(items,at,{...reg,grantee:'https://agent.example/foreign'},previous)).toThrow();
+  expect(()=>compileScopedRegistryReplacement(items,at,{...reg,appRegistrationUri:'https://foreign.example/app'},previous)).toThrow();
+  expect(()=>compileScopedRegistryReplacement(items,at,reg,{revision:1,accessGrantUri:plan.accessGrantUri})).toThrow();
+});

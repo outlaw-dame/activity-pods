@@ -330,7 +330,7 @@ const needTriples=`${receipt} ${needPred('owner')} ${iri(owner)} ;
 // No synthetic approval graph seed for this case.
 const consentAgent='https://social-proof.example/consent-app';
 const consentEvidence={...evidence,resourceUri:consentResourceUri};
-const approvedNeed={needUri:consentAgent+'#need',groupUri:consentAgent+'#group',requestedModes:['acl:Read','acl:Write']};
+const approvedNeed={needUri:consentAgent+'#need',groupUri:consentAgent+'#group',requestedModes:['acl:Read','acl:Write'],reviewDigest:'a'.repeat(64)};
 const consentRequest={expectedRevision:0,operationId:operation(61),desired:[row(consentAgent,['acl:Read'])],approvedNeed};
 const consentInput={revision:1,grantee:consentAgent,accessModes:['acl:Read'],approvedNeed};
 const consentCandidate=compileImmutableScopedGrantCandidate(consentEvidence,consentInput);

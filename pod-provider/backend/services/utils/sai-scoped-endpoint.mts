@@ -5,12 +5,13 @@ import { runScopedRequest, readScopedRevocationEvidence, readScopedGrantEvidence
 import { nativeMembershipWhere } from './sai-native-membership.mts';
 import { readScopedEpoch } from './sai-scoped-epoch.mts';
 import type { ScopedAdmissionEpoch } from './sai-scoped-epoch.mts';
+import type { ApprovedScopedNeed } from './sai-scoped-transaction.mts';
 
 import { nativeScopedEndpointEnabled, disposableOrigin as origin, disposableApp } from './sai-scoped-release.mts';
 export { nativeScopedEndpointEnabled } from './sai-scoped-release.mts';
 
 const { MoleculerError } = Errors;
-interface EndpointContext {
+export interface EndpointContext {
   params: { shapeTreeUri?: string; resourceUri?: string; expectedRevision?: number;
     operationId?: string; authorizations?: unknown; agent?: string };
   meta: { webId?: unknown; impersonatedUser?: unknown; dataset?: unknown;
@@ -66,7 +67,38 @@ export async function discoverNativeScopedResource(ctx:EndpointContext) {
   }catch{refused();}
 }
 
-export async function mutateNativeScopedResource(ctx: EndpointContext, hasCache: boolean) {
+function requestParameters(ctx:EndpointContext){
+  const expectedRevision=ctx.params.expectedRevision,operationId=ctx.params.operationId;
+  if(typeof expectedRevision!=='number'||!Number.isSafeInteger(expectedRevision)||expectedRevision<0||
+    expectedRevision>=Number.MAX_SAFE_INTEGER||typeof operationId!=='string'||
+    !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(operationId))refused();
+  return {expectedRevision,operationId};
+}
+export interface ScopedConsentContext {
+  owner:string;dataset:string;evidence:Evidence;epoch:string;
+  desired:ReturnType<typeof normalizeResourceAuthorizationBatch>['authorizations'];
+  expectedRevision:number;operationId:string;
+}
+/** Read only: authenticate owner and exact app/resource membership before
+ * resolving any external permission documents. No caller evidence fields. */
+export async function readNativeScopedConsentContext(ctx:EndpointContext):Promise<ScopedConsentContext>{
+  noStore(ctx);
+  if(!nativeScopedEndpointEnabled())refused();
+  try{
+    const {owner,dataset}=await admitScopedOwner(ctx);
+    const batch=normalizeResourceAuthorizationBatch(owner,ctx.params.resourceUri,ctx.params.authorizations);
+    if(batch.authorizations.length!==1||batch.authorizations[0]?.grantee!==disposableApp||
+      !batch.authorizations[0].accessModes.length||batch.authorizations[0].accessModes.includes('acl:Control'))refused();
+    const request=requestParameters(ctx);
+    const {evidence,epoch}=await liveScopedEvidence(ctx,owner,dataset,batch);
+    return {owner,dataset,evidence,epoch:epoch.token,desired:batch.authorizations,...request};
+  }catch{refused();}
+}
+
+// The approval callback is an in-process provider capability, not a broker
+// action parameter or HTTP field. Existing route passes no callback.
+export async function mutateNativeScopedResource(ctx: EndpointContext, hasCache: boolean,
+  approve?:(context:ScopedConsentContext)=>Promise<ApprovedScopedNeed>) {
   noStore(ctx);
   if (!nativeScopedEndpointEnabled()) refused();
   let owner: string, batch: ReturnType<typeof normalizeResourceAuthorizationBatch>;
@@ -81,6 +113,7 @@ export async function mutateNativeScopedResource(ctx: EndpointContext, hasCache:
         batch.authorizations.some(r => r.accessModes.includes('acl:Control'))) refused();
     const removal = batch.authorizations.every(row => row.accessModes.length === 0);
     if (removal) {
+      if(approve)refused();
       // Removal must not depend on current application registration or live
       // resource membership. Recover only the exact durable historical IDs.
       const storageRoot = await ctx.call<string>('solid-storage.getUrl', { webId: owner }, opts);
@@ -96,10 +129,16 @@ export async function mutateNativeScopedResource(ctx: EndpointContext, hasCache:
     nativeMembershipWhere(evidence);
   } catch { refused(); }
   const dataset = ctx.meta.dataset as string;
-  const expectedRevision = ctx.params.expectedRevision, operationId = ctx.params.operationId;
-  if (typeof expectedRevision !== 'number' || !Number.isSafeInteger(expectedRevision) || expectedRevision < 0 ||
-      expectedRevision >= Number.MAX_SAFE_INTEGER || typeof operationId !== 'string' ||
-      !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(operationId)) refused();
+  const {expectedRevision,operationId}=requestParameters(ctx);
+  let approvedNeed:ApprovedScopedNeed|undefined;
+  if(approve){
+    try{
+      const epoch=admissionEpochs?.[0]?.token;
+      if(!epoch)refused();
+      approvedNeed=await approve({owner,dataset,evidence,epoch,desired:batch.authorizations,expectedRevision,operationId});
+      if(!approvedNeed?.reviewDigest||await resolveNativeRegistrationOwner(ctx)!==owner||ctx.meta.dataset!==dataset)refused();
+    }catch{refused();}
+  }
   const store = {
     ...scopedReader(ctx,dataset),
     update: async (query: string) => {
@@ -109,7 +148,7 @@ export async function mutateNativeScopedResource(ctx: EndpointContext, hasCache:
       return ctx.call('triplestore.update', { query, dataset, webId: 'system', accept: MIME_TYPES.JSON }, opts);
     }
   };
-  const outcome = await runScopedRequest(store, evidence, { expectedRevision, operationId, desired: batch.authorizations, admissionEpochs });
+  const outcome = await runScopedRequest(store, evidence, { expectedRevision, operationId, desired: batch.authorizations, admissionEpochs,approvedNeed });
   // Evict on uncertain outcomes as well: the database may have committed
   // despite a lost response. This is a disposable sequential cache proof,
   // not a distributed invalidation fence or protection from in-flight fills.

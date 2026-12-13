@@ -38,7 +38,18 @@ const ensureCredentialId = credentialId => {
   return credentialId;
 };
 
+// Messages for the error codes the passkey API answers with (services/passkeys-api.service.mts).
+const CODE_MESSAGES = {
+  PASSKEY_REAUTH_REQUIRED: 'For your safety, sign in again before adding or removing a passkey.',
+  PASSKEY_LIMIT_REACHED: 'This account already has the most passkeys it can hold. Remove one first.',
+  PASSKEY_ALREADY_REGISTERED: 'This passkey is already registered.',
+  PASSKEY_TICKET_EXPIRED: 'The passkey request expired. Please try again.',
+  PASSKEYS_UNAVAILABLE: 'Passkeys are unavailable right now. Try again shortly, or sign in with your password.',
+  RATE_LIMITED: 'Too many passkey attempts. Please wait a few minutes and try again.'
+};
+
 const normalizeErrorMessage = error => {
+  if (error?.code && CODE_MESSAGES[error.code]) return CODE_MESSAGES[error.code];
   const name = String(error?.name || '');
   if (name === 'NotAllowedError') return 'Passkey request was cancelled or timed out.';
   if (name === 'InvalidStateError') return 'This passkey is already registered on this account.';
@@ -73,28 +84,40 @@ const fetchWithTimeout = async (url, options = {}) => {
   }
 };
 
-const requestWithRetry = async (path, options = {}) => {
+// A verify request uses up its one-time challenge, so it is sent once (retry: false): a second try could only fail.
+const requestWithRetry = async (path, options = {}, { retry = true } = {}) => {
   let lastError = null;
+  const attempts = retry ? RETRY_ATTEMPTS : 0;
 
-  for (let attempt = 0; attempt <= RETRY_ATTEMPTS; attempt++) {
+  for (let attempt = 0; attempt <= attempts; attempt++) {
     try {
       const response = await fetchWithTimeout(urlJoin(passkeyBaseUrl, path), options);
       if (!response.ok) {
+        const body = await response.json().catch(() => ({}));
         const error = new Error(`Passkey request failed with status ${response.status}`);
         error.status = response.status;
+        if (typeof body?.type === 'string') error.code = body.type;
         throw error;
       }
       return response;
     } catch (error) {
       lastError = error;
       const status = Number(error?.status);
-      const isLast = attempt === RETRY_ATTEMPTS;
+      const isLast = attempt === attempts;
       if (isLast || !shouldRetry(status, error)) throw error;
       await sleep(jitterDelayMs(attempt));
     }
   }
 
   throw lastError;
+};
+
+/** An Error with the user-facing message and, when the server sent one, its code. */
+const passkeyError = error => {
+  const wrapped = new Error(normalizeErrorMessage(error));
+  if (error?.code) wrapped.code = error.code;
+  if (error?.status) wrapped.status = error.status;
+  return wrapped;
 };
 
 const readJson = async response => {
@@ -142,11 +165,11 @@ export const signInWithPasskey = async () => {
       method: 'POST',
       headers: defaultHeaders,
       body: JSON.stringify({ response, ticket })
-    });
+    }, { retry: false });
 
     return ensureAuthResult(await readJson(verifyResponse));
   } catch (error) {
-    throw new Error(normalizeErrorMessage(error));
+    throw passkeyError(error);
   }
 };
 
@@ -166,26 +189,34 @@ export const registerPasskey = async token => {
       method: 'POST',
       headers: authHeaders(token),
       body: JSON.stringify({ response, ticket })
-    });
+    }, { retry: false });
 
     return readJson(verifyResponse);
   } catch (error) {
-    throw new Error(normalizeErrorMessage(error));
+    throw passkeyError(error);
   }
 };
 
 export const listPasskeys = async token => {
-  const response = await requestWithRetry('credentials', {
-    method: 'GET',
-    headers: authHeaders(token)
-  });
-  return readJson(response);
+  try {
+    const response = await requestWithRetry('credentials', {
+      method: 'GET',
+      headers: authHeaders(token)
+    });
+    return readJson(response);
+  } catch (error) {
+    throw passkeyError(error);
+  }
 };
 
 export const deletePasskey = async (token, credentialId) => {
-  const response = await requestWithRetry(`credentials/${encodeURIComponent(ensureCredentialId(credentialId))}`, {
-    method: 'DELETE',
-    headers: authHeaders(token)
-  });
-  return readJson(response);
+  try {
+    const response = await requestWithRetry(`credentials/${encodeURIComponent(ensureCredentialId(credentialId))}`, {
+      method: 'DELETE',
+      headers: authHeaders(token)
+    }, { retry: false });
+    return readJson(response);
+  } catch (error) {
+    throw passkeyError(error);
+  }
 };

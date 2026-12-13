@@ -476,7 +476,8 @@ function immutableScopedGrantParts(evidence: Evidence,input:ImmutableScopedInput
       'BIND(EXISTS { '+recorded+' } AS ?recorded) '+
       'BIND(EXISTS { '+absent+' } AS ?absent) }'
   });
-  return {plan,directTriples,guard,recorded,snapshot,need};
+  return {plan,directTriples,guard,recorded,absent,snapshot,need,
+    insertion:graph(versionGraph,statements([...directTriples,...childTriples]))};
 }
 export function compileImmutableScopedGrantCandidate(evidence:Evidence,input:ImmutableScopedInput){
   return immutableScopedGrantParts(evidence,input).plan;
@@ -548,7 +549,14 @@ function immutableAccessGrantParts(items:AccessGrantItems,grantedAt:string){
       'BIND(EXISTS { '+recorded+' } AS ?recorded) '+
       'BIND(EXISTS { '+absent+' } AS ?absent) }'
   });
-  return {plan,guard,recorded,owner,root,grantee,group,registrySetUri:first.evidence.registrySetUri};
+  // A newly issued envelope may atomically materialize missing immutable
+  // direct versions, but must never overwrite contradictory versions or
+  // an already occupied envelope identity. Existing versions must match
+  // exactly; existing envelopes use the regular replacement path instead.
+  const issueGuard=ordered.map(({parts:p})=>'{ '+p.guard+' { { '+p.absent+' } UNION { '+p.recorded+' } } }').join('\n')+' '+absent;
+  const issueInsertion=[...ordered.map(({parts:p})=>p.insertion),
+    graph(g,statements([...envelopeTriples,...copies.flatMap(c=>c.triples)]))].join('\n');
+  return {plan,guard,recorded,issueGuard,issueInsertion,owner,root,grantee,group,registrySetUri:first.evidence.registrySetUri};
 }
 export function compileImmutableAccessGrantCandidate(items:AccessGrantItems,grantedAt:string){
   return immutableAccessGrantParts(items,grantedAt).plan;
@@ -627,7 +635,8 @@ export function scopedRegistryReconstructionQueries(registration:ScopedRegistryI
     }
   });
 }
-function registrySelectionPlan(input:ScopedRegistryIdentity,previous:ScopedRegistryPrevious,nextGrant:string|null,live:string){
+function registrySelectionPlan(input:ScopedRegistryIdentity,previous:ScopedRegistryPrevious,nextGrant:string|null,live:string,
+  issuance?:{readyLive:string;insertion:string}){
   const i=registryIdentity(input);
   if(!previous||!Number.isSafeInteger(previous.revision)||previous.revision<0||previous.revision>=Number.MAX_SAFE_INTEGER||
     (previous.revision===0&&previous.accessGrantUri!==null)||previous.accessGrantUri===nextGrant)deny();
@@ -655,7 +664,7 @@ function registrySelectionPlan(input:ScopedRegistryIdentity,previous:ScopedRegis
   ];
   const oldExact=exactSubject(i.state,before,selectionGraph),newExact=exactSubject(i.state,after,selectionGraph);
   const emptyReceipt=exactSubject(receipt,[],selectionGraph),recorded=exactSubject(receipt,receiptTriples,selectionGraph);
-  const ready=oldExact+' '+emptyReceipt+' '+live;
+  const ready=oldExact+' '+emptyReceipt+' '+(issuance?.readyLive??live);
   const current=newExact+' '+recorded+' '+live;
   // Existing immutable-outcome executor may be reused: before write only
   // the exact absent receipt + predecessor admits; after write only exact
@@ -664,7 +673,7 @@ function registrySelectionPlan(input:ScopedRegistryIdentity,previous:ScopedRegis
   return Object.freeze({
     selectionUri:i.state.slice(1,-1),receiptUri:receipt.slice(1,-1),revision,accessGrantUri:nextGrant,
     update:'DELETE { '+graph(selectionGraph,statements(before))+' } INSERT { '+
-      graph(selectionGraph,statements([...after,...receiptTriples]))+' } WHERE { '+ready+' }',
+      graph(selectionGraph,statements([...after,...receiptTriples]))+' '+(issuance?.insertion??'')+' } WHERE { '+ready+' }',
     recordedQuery:'ASK WHERE { '+recorded+' }',
     currentQuery:'ASK WHERE { '+current+' }',
     outcomeQuery:'SELECT ?admitted ?recorded ?absent WHERE { '+
@@ -679,16 +688,32 @@ function registrySelectionPlan(input:ScopedRegistryIdentity,previous:ScopedRegis
  * authenticated discovery service must re-evaluate currentQuery, not trust
  * the pointer alone. Previous revision must come from authoritative read.
  */
-function registryReplacementParts(items:AccessGrantItems,grantedAt:string,registration:ScopedRegistryIdentity,previous:ScopedRegistryPrevious){
+function registryReplacementParts(items:AccessGrantItems,grantedAt:string,registration:ScopedRegistryIdentity,previous:ScopedRegistryPrevious,
+  issue=false){
   const p=immutableAccessGrantParts(items,grantedAt),i=registryIdentity(registration);
   if(p.owner!==i.owner||p.root!==i.root||p.grantee!==i.grantee||p.group!==i.group||
     p.registrySetUri!==i.registrySet||items.some(({evidence})=>evidence.registrySetUri!==i.registrySet))deny();
+  const membership=registryMembership(i);
+  if(issue&&items.some(({input})=>!input.approvedNeed?.reviewDigest))deny();
   return {replacement:registrySelectionPlan(registration,previous,p.plan.accessGrantUri,
-    registryMembership(i)+' '+p.guard+' '+p.recorded),envelope:p.plan};
+    membership+' '+p.guard+' '+p.recorded,issue?{readyLive:membership+' '+p.issueGuard,insertion:p.issueInsertion}:undefined),envelope:p.plan};
 }
 export function compileScopedRegistryReplacement(items:AccessGrantItems,grantedAt:string,
   registration:ScopedRegistryIdentity,previous:ScopedRegistryPrevious){
   return registryReplacementParts(items,grantedAt,registration,previous).replacement;
+}
+/** One same-dataset conditional publication for previously committed,
+ * current owner-reviewed direct permissions. Atomically issue missing
+ * immutable Data Grant versions, a new envelope, private registry
+ * selection and its receipt. No ACL writes or public LDP link. The
+ * original trusted timestamp and expected predecessor must be retained
+ * for a retry; an already issued envelope is handled by replacement.
+ * A lost response is recovered with the existing immutable outcome proof.
+ */
+export function compileReviewedScopedGrantPublication(items:AccessGrantItems,grantedAt:string,
+  registration:ScopedRegistryIdentity,previous:ScopedRegistryPrevious){
+  const {replacement,envelope}=registryReplacementParts(items,grantedAt,registration,previous,true);
+  return Object.freeze({...replacement,dataGrantUris:envelope.dataGrantUris});
 }
 /** Reconstruct the exact selection receipt from provider-admitted grant
  * evidence and the authoritative predecessor. No external caller supplies

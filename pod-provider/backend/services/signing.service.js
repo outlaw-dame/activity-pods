@@ -331,6 +331,7 @@ module.exports = {
         },
         aliases: {
           'POST /signatures/batch': 'signing.signHttpRequestsBatch',
+          'POST /signatures/ld': 'signing.signActivityLd',
           'POST /atproto/provision': 'signing.provisionAtprotoIdentity',
           'POST /atproto/commit-sign': 'signing.signAtprotoCommit',
           'POST /atproto/plc-sign': 'signing.signAtprotoPlcOp',

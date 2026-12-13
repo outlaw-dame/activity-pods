@@ -107,3 +107,19 @@ describe('signActivityLd', () => {
     expect(result).toMatchObject({ ok: false, error: { code: 'DISABLED' } });
   });
 });
+
+describe('internal routes', () => {
+  test('POST /api/internal/signatures/ld reaches signActivityLd', async () => {
+    const routes = [];
+    const service = {
+      settings: signingSchema.settings,
+      logger: { warn: jest.fn(), info: jest.fn() },
+      broker: { call: jest.fn(async (action, params) => action === 'api.addRoute' && routes.push(params.route)) }
+    };
+    await signingSchema.started.call(service);
+    const internal = routes.find(route => route.path === '/api/internal');
+    expect(internal.aliases['POST /signatures/ld']).toBe('signing.signActivityLd');
+    // The alias names an action that exists.
+    expect(signingSchema.actions.signActivityLd).toBeDefined();
+  });
+});

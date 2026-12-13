@@ -13,7 +13,7 @@
  */
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
-const { proveNativeMembershipHttp, proveNativeScopedEndpoint, proveNativeScopedUnregister } = require('./proof-native-membership-http.cjs');
+const { proveNativeMembershipHttp, proveNativeScopedEndpoint, proveHostedScopedConsentHttp, proveNativeScopedUnregister } = require('./proof-native-membership-http.cjs');
 const { SignJWT, generateKeyPair, exportJWK, createRemoteJWKSet, jwtVerify } = require('jose');
 
 const base = 'https://paper-e2e.test:3443';
@@ -444,6 +444,7 @@ async function main() {
     'apods:collectiveConsentRevision ?revision ; apods:collectiveConsentStatus ?status . ' +
     'OPTIONAL { <urn:apods:collective-consent:' + subjectHash + '> apods:collectivePendingMutation ?pending . } } LIMIT 2');
   assert.deepEqual(afterLedger, ledgerRows, 'Denied lifecycle must leave authorization ledger unchanged');
+  await proveHostedScopedConsentHttp({scoped,ownerToken:person.token,appToken:tokens.id_token,app:canonicalClientId});
   await proveNativeScopedUnregister({scoped,ownerToken:person.token,appToken:tokens.id_token,app:canonicalClientId});
   console.log(JSON.stringify({
     ok: true, proof: 'real-provider-solid-oidc-authorization-code',

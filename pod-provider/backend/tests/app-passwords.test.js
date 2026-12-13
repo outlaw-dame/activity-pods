@@ -31,6 +31,11 @@ function fakeSettingsDataset() {
       records.set(uri, Object.fromEntries(['webId', 'appPasswordId', 'name', 'digest', 'createdAt'].map(k => [k, stringOf(query, k)])));
       return undefined;
     }
+    if (action === 'triplestore.update' && /apods:removedAt/.test(query)) {
+      const uri = query.match(/INSERT \{ <([^>]+)> apods:removedAt/)[1];
+      if (records.get(uri)?.webId === stringOf(query, 'webId')) records.get(uri).removedAt = stringOf(query, 'removedAt');
+      return undefined;
+    }
     if (action === 'triplestore.update' && /DELETE/.test(query)) {
       const uri = query.match(/DELETE \{ <([^>]+)>/)[1];
       if (records.get(uri)?.webId === stringOf(query, 'webId')) records.delete(uri);
@@ -40,14 +45,17 @@ function fakeSettingsDataset() {
       const owner = stringOf(query, 'webId');
       return [...records.values()]
         .filter(r => r.webId === owner)
-        .map(r => ({ id: { value: r.appPasswordId }, name: { value: r.name }, digest: { value: r.digest }, createdAt: { value: r.createdAt } }));
+        .map(r => ({
+          id: { value: r.appPasswordId }, name: { value: r.name }, digest: { value: r.digest }, createdAt: { value: r.createdAt },
+          ...(r.removedAt ? { removedAt: { value: r.removedAt } } : {})
+        }));
     }
     throw new Error(`unexpected ${action}`);
   };
   return { records, run, calls, fail: () => { failing = true; } };
 }
 
-function setup({ sidecarStatus = 200 } = {}) {
+function setup({ sidecarStatus = 200, duringSignOut } = {}) {
   let clock = START;
   const accounts = new Map([[ALICE, { '@id': 'urn:account:alice', webId: ALICE, username: 'alice' }]]);
   const dataset = fakeSettingsDataset();
@@ -60,6 +68,7 @@ function setup({ sidecarStatus = 200 } = {}) {
     now: () => clock,
     fetchImpl: async (url, init) => {
       revocations.push({ url, auth: init.headers.authorization, body: JSON.parse(init.body) });
+      if (duringSignOut) await duringSignOut();
       return { status: sidecarStatus };
     }
   };
@@ -151,6 +160,32 @@ test('when the sidecar cannot sign the sessions out, the app password stays so t
   await expect(s.action('remove')(s.ctx({ id: created.id }, s.signIn())))
     .rejects.toMatchObject({ code: 503, type: 'ATPROTO_SESSIONS_UNAVAILABLE' });
   expect(s.stored()).toHaveLength(1);
+  // It no longer signs anything in, and it stays listed so the removal can be retried.
+  await expect(s.action('matchForWebId')(s.ctx({ webId: ALICE, password: created.password }))).resolves.toBeNull();
+  await expect(s.action('list')(s.ctx({}, s.signIn()))).resolves.toEqual([
+    expect.objectContaining({ id: created.id, removing: true })
+  ]);
+});
+
+test('no new sign-in can start while a removal signs the sessions out', async () => {
+  let s;
+  const seen = [];
+  s = setup({
+    duringSignOut: async () => {
+      for (const password of passwords) seen.push(await s.action('matchForWebId')(s.ctx({ webId: ALICE, password })));
+    }
+  });
+  const passwords = [];
+  const token = s.signIn();
+  const a = await s.action('create')(s.ctx({ name: 'A' }, token));
+  const b = await s.action('create')(s.ctx({ name: 'B' }, token));
+  passwords.push(a.password, b.password);
+  await s.action('remove')(s.ctx({ id: a.id }, s.signIn()));
+  expect(seen).toEqual([null, { id: b.id }]);
+  seen.length = 0;
+  await s.action('removeAllForWebId')(s.ctx({ webId: ALICE }));
+  expect(seen).toEqual([null, null]);
+  expect(s.stored()).toEqual([]);
 });
 
 test('an emailed reset signs out every ATProto session and removes every app password', async () => {

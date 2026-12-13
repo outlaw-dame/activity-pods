@@ -44,6 +44,8 @@ const { MoleculerError } = moleculer.Errors;
 
 interface Account { webId?: string; deletedAt?: unknown }
 type SparqlRow = Record<string, unknown>;
+/** A stored app password; removing is set once its removal has begun, after which it no longer signs anything in. */
+type StoredAppPassword = AppPasswordRecord & { removing: boolean };
 interface AppPasswordsContext {
   params: { name?: unknown; id?: unknown; webId?: string; password?: string };
   meta: { $headers?: Record<string, unknown>; $statusCode?: number };
@@ -57,7 +59,8 @@ interface AppPasswordsServiceThis {
   fetchImpl?: typeof fetch;
   currentTime(): number;
   requireLiveAccount(ctx: AppPasswordsContext, webId: string): Promise<void>;
-  listRecords(ctx: AppPasswordsContext, webId: string): Promise<AppPasswordRecord[]>;
+  listRecords(ctx: AppPasswordsContext, webId: string): Promise<StoredAppPassword[]>;
+  fenceRecords(ctx: AppPasswordsContext, webId: string, ids: string[]): Promise<void>;
   insertRecord(ctx: AppPasswordsContext, webId: string, record: AppPasswordRecord): Promise<void>;
   deleteRecords(ctx: AppPasswordsContext, webId: string, ids: string[]): Promise<void>;
   recordUri(id: string): string;
@@ -119,7 +122,9 @@ export const AppPasswordsApiService = {
     async list(this: AppPasswordsServiceThis, ctx: AppPasswordsContext) {
       const { webId } = await verifyOwnerSession(ctx);
       await this.requireLiveAccount(ctx, webId);
-      return (await this.listRecords(ctx, webId)).map(({ id, name, createdAt }) => ({ id, name, createdAt }));
+      // One whose removal did not finish is still listed, so it can be removed again.
+      return (await this.listRecords(ctx, webId)).map(({ id, name, createdAt, removing }) =>
+        removing ? { id, name, createdAt, removing } : { id, name, createdAt });
     },
 
     async create(this: AppPasswordsServiceThis, ctx: AppPasswordsContext) {
@@ -157,7 +162,9 @@ export const AppPasswordsApiService = {
       const record = (await this.listRecords(ctx, webId)).find(entry => entry.id === id);
       if (!record) throw new MoleculerError('App password not found', 404, 'APP_PASSWORD_NOT_FOUND');
 
-      // Sign out its sessions first: if that fails nothing changed and the person can try again.
+      // Fence it first so no new sign-in can start between the sign-out and the deletion, then sign its sessions
+      // out, then delete it. If the sign-out fails it stays fenced and listed, and the removal can be retried.
+      await this.fenceRecords(ctx, webId, [id]);
       await this.revokeSessions(webId, appPasswordCredential(id));
       await this.deleteRecords(ctx, webId, [id]);
       this.notifyOwner(ctx, webId, 'removed', record.name);
@@ -165,17 +172,20 @@ export const AppPasswordsApiService = {
     },
 
     /**
-     * Emailed password reset and account deletion: sign out every ATProto session, then remove every app
-     * password. Any failure is thrown, so the reset or deletion stops rather than leaving an app password behind.
+     * Emailed password reset and account deletion: fence every app password, sign out every ATProto session,
+     * then remove the app passwords. Any failure is thrown, so the reset or deletion stops rather than leaving an
+     * app password or a session behind.
      */
     removeAllForWebId: {
       visibility: 'public',
       params: { webId: { type: 'string', min: 1, max: 2048 } },
       async handler(this: AppPasswordsServiceThis, ctx: AppPasswordsContext) {
         const webId = ctx.params.webId as string;
-        await this.revokeSessions(webId);
         const records = await this.listRecords(ctx, webId);
-        if (records.length) await this.deleteRecords(ctx, webId, records.map(record => record.id));
+        const ids = records.map(record => record.id);
+        if (ids.length) await this.fenceRecords(ctx, webId, ids);
+        await this.revokeSessions(webId);
+        if (ids.length) await this.deleteRecords(ctx, webId, ids);
         return { removed: records.length };
       }
     },
@@ -188,7 +198,8 @@ export const AppPasswordsApiService = {
       visibility: 'public',
       params: { webId: { type: 'string', min: 1, max: 2048 }, password: { type: 'string', max: 1024 } },
       async handler(this: AppPasswordsServiceThis, ctx: AppPasswordsContext) {
-        const match = matchAppPassword(await this.listRecords(ctx, ctx.params.webId as string), String(ctx.params.password));
+        const usable = (await this.listRecords(ctx, ctx.params.webId as string)).filter(record => !record.removing);
+        const match = matchAppPassword(usable, String(ctx.params.password));
         return match ? { id: match.id } : null;
       }
     },
@@ -223,7 +234,7 @@ export const AppPasswordsApiService = {
     async listRecords(this: AppPasswordsServiceThis, ctx: AppPasswordsContext, webId: string) {
       const rows = (await this.triplestore(ctx, 'triplestore.query', sanitizeSparqlQuery`
         PREFIX apods: <${APODS}>
-        SELECT ?id ?name ?digest ?createdAt
+        SELECT ?id ?name ?digest ?createdAt ?removedAt
         WHERE {
           ?record a apods:AppPassword ;
             apods:webId ${literal(webId)} ;
@@ -231,6 +242,7 @@ export const AppPasswordsApiService = {
             apods:name ?name ;
             apods:digest ?digest ;
             apods:createdAt ?createdAt .
+          OPTIONAL { ?record apods:removedAt ?removedAt . }
         }
         ORDER BY ?createdAt
       `)) as SparqlRow[] | null;
@@ -241,12 +253,27 @@ export const AppPasswordsApiService = {
           ? (cell as { value: string }).value
           : undefined;
       };
-      return (rows || [])
-        .map(row => toAppPasswordRecord({
+      const stored: StoredAppPassword[] = [];
+      for (const row of rows || []) {
+        const record = toAppPasswordRecord({
           id: value(row, 'id'), name: value(row, 'name'), digest: value(row, 'digest'), createdAt: value(row, 'createdAt')
-        }))
-        .filter((record): record is AppPasswordRecord => record !== null)
-        .slice(0, MAX_APP_PASSWORDS);
+        });
+        if (record) stored.push({ ...record, removing: value(row, 'removedAt') !== undefined });
+      }
+      return stored;
+    },
+
+    async fenceRecords(this: AppPasswordsServiceThis, ctx: AppPasswordsContext, webId: string, ids: string[]) {
+      const removedAt = literal(new Date(this.currentTime()).toISOString());
+      for (const id of ids) {
+        if (!isAppPasswordId(id)) continue;
+        // Bound to the owner's WebID; marking twice is harmless.
+        await this.triplestore(ctx, 'triplestore.update', sanitizeSparqlQuery`
+          PREFIX apods: <${APODS}>
+          INSERT { <${this.recordUri(id)}> apods:removedAt ${removedAt} . }
+          WHERE { <${this.recordUri(id)}> apods:webId ${literal(webId)} . }
+        `);
+      }
     },
 
     async insertRecord(this: AppPasswordsServiceThis, ctx: AppPasswordsContext, webId: string, record: AppPasswordRecord) {

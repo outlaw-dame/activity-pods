@@ -146,6 +146,11 @@ export async function round(config, { fetchImpl = fetch, log = console.log, now 
       const shape = Object.keys(peerOutbox.data || {}).map(k => `${k}:${typeof peerOutbox.data[k]}`).join(',');
       log(`no post to like in ${peer} outbox (${shape})`);
     }
+    if (target && !target.startsWith(`${config.base}/`)) {
+      let where = 'not a URL';
+      try { where = new URL(target).origin; } catch { /* keep */ }
+      log(`like skipped: ${peer}'s latest post is on ${where}`);
+    }
     if (target && target.startsWith(`${config.base}/`)) {
       const like = await call(fetchImpl, `${me}/outbox`, {
         method: 'POST', token, body: {

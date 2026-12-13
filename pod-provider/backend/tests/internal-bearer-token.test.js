@@ -95,7 +95,7 @@ describe('signing service bearer auth', () => {
     jest.isolateModules(() => {
       // dotenv-flow must not refill the variables this test controls.
       jest.doMock('dotenv-flow', () => ({ config: () => ({}) }));
-      schema = require(path.join('..', 'services', 'signing.service'));
+      ({ SigningService: schema } = require(path.join('..', 'services', 'signing.service.mts')));
     });
     const logger = { warn: jest.fn(), info: jest.fn(), error: jest.fn() };
     const service = { settings: schema.settings, logger, ...schema.methods };

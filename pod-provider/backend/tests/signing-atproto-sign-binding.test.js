@@ -6,7 +6,7 @@
 // genesis operation (not any operation, and no rotation for a DID that exists).
 
 const crypto = require('crypto');
-const signingSchema = require('../services/signing.service');
+const signingSchema = require('../services/signing.service.mts').SigningService;
 const { AtprotoPlcBuilderService: builder } = require('../services/core/atproto-plc-builder.service.mts');
 
 const TOKEN = 'b'.repeat(64);

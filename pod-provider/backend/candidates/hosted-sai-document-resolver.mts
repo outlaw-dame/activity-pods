@@ -201,10 +201,10 @@ export function makeResolver(options: ResolverOptions, read: ReadDocument) {
     // consumes the target-class assertion, not arbitrary SHACL execution.
     // Require exactly one targetClass assertion across all fragments; keep
     // strict single-node semantics for application, Need and group documents.
-    async function shapeTargetClass(address: string): Promise<string> {
+    async function shapeAssertion(address: string, predicate: string): Promise<string> {
       const rows = await subjectRows(address, shapeOrigins);
       if (!rows.length) refuse();
-      return one(rows.flatMap(row => ids(row, SH + 'targetClass')));
+      return one(rows.flatMap(row => ids(row, predicate)));
     }
     const appOrigins = new Set([origin]);
     const profile = await node(app, appOrigins);
@@ -237,9 +237,8 @@ export function makeResolver(options: ResolverOptions, read: ReadDocument) {
         optionalEnum(need, 'accessNecessity', necessity);
         optionalEnum(need, 'scopeOfAuthorization', 'interop:All');
         const shapeTreeUri = one(ids(need, I + 'registeredShapeTree'));
-        const tree = await node(shapeTreeUri, shapeOrigins);
-        const shapeUri = one(ids(tree, ST + 'shape'));
-        const classUri = await shapeTargetClass(shapeUri);
+        const shapeUri = await shapeAssertion(shapeTreeUri, ST + 'shape');
+        const classUri = await shapeAssertion(shapeUri, SH + 'targetClass');
         needs.push({ uri: needUri, shapeTreeUri, shapeUri, classUri,
           accessModes: enums(need, I + 'accessMode', ACL, 'acl:'), scope: 'interop:All' });
       }

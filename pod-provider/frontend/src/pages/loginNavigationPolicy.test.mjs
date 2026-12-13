@@ -19,3 +19,16 @@ test('rejects lookalike hosts, credentials, backslashes and unsafe schemes', () 
     assert.deepEqual(resolveLoginReturn(value, config), { mode: 'internal', url: '/network' }, value);
   }
 });
+
+test('sends backend paths to a full page load when the app shares the backend address', () => {
+  const shared = { backendUrl: 'https://pods.example/', frontendOrigin: 'https://pods.example' };
+  assert.deepEqual(resolveLoginReturn('https://pods.example/.oidc/auth/interaction/123', shared),
+    { mode: 'external', url: 'https://pods.example/.oidc/auth/interaction/123' });
+  assert.deepEqual(resolveLoginReturn('/.oidc/auth/interaction/123', shared),
+    { mode: 'external', url: 'https://pods.example/.oidc/auth/interaction/123' });
+  assert.deepEqual(resolveLoginReturn('/authorize?client_id=x', shared), { mode: 'internal', url: '/authorize?client_id=x' });
+  assert.deepEqual(resolveLoginReturn('https://pods.example/network/request', shared),
+    { mode: 'internal', url: '/network/request' });
+  assert.deepEqual(resolveLoginReturn('/', shared), { mode: 'internal', url: '/' });
+  assert.deepEqual(resolveLoginReturn('//attacker.test', shared), { mode: 'internal', url: '/network' });
+});

@@ -86,3 +86,12 @@ test('RDF shape fragments preserve one exact class assertion without relaxing ap
  rows.push({'@id':shape,[SH+'targetClass']:[ref('http://xmlns.com/foaf/0.1/Person')]});
  await assert.rejects(f.resolve(app),{code:'ENROLLMENT_REQUIREMENTS_INVALID'});
 });
+
+test('RDF Shape Tree fragments preserve exactly one shape assertion',async()=>{
+ const f=fixture();
+ const rows=f.docs.get('application '+tree.split('#')[0]);
+ rows.push({'@id':tree,'@type':[ST+'ShapeTree']});
+ assert.equal((await f.resolve(app)).groups[0].needs[0].shapeUri,shape);
+ rows.push({'@id':tree,[ST+'shape']:[ref(shape)]});
+ await assert.rejects(f.resolve(app),{code:'ENROLLMENT_REQUIREMENTS_INVALID'});
+});

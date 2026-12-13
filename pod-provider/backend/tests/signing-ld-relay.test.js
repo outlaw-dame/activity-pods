@@ -3,7 +3,7 @@
 // POST /api/internal/signatures/ld: the Pod LD-signs a public activity it posted, for publishing through a relay,
 // with the same actor and binding checks as HTTP signing, and declines anything else without signing.
 const crypto = require('crypto');
-const signingSchema = require('../services/signing.service');
+const signingSchema = require('../services/signing.service.mts').SigningService;
 const { createContextLoader, verifyRsaSignature2017 } = require('../lib/ld-signature.mts');
 
 const ACTOR = 'http://localhost:3000/alice';

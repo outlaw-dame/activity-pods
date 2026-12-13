@@ -4,7 +4,7 @@
 // and auth-internal.verify) must not tell which accounts exist, and must limit
 // password guessing per account with bounded memory.
 
-const signingSchema = require('../services/signing.service');
+const signingSchema = require('../services/signing.service.mts').SigningService;
 const { AuthInternalService } = require('../services/auth-internal.service.mts');
 
 const { matchAppPassword, newAppPasswordRecord } = require('../utils/app-passwords.mts');

@@ -176,7 +176,8 @@ export const OutboxEmitterService = {
         deliveryTargets,
         meta: {
           isPublicActivity,
-          isPublicIndexable: isPublicActivity && searchConsent.isPublic,
+          isPublicIndexable: visibility === 'public' && searchConsent.isPublic &&
+            searchConsent.explicitlySet && searchConsent.policyOptOut !== true,
           isDeleteOrTombstone: this.isDeleteOrTombstone(activity),
           visibility,
           searchConsent,
@@ -273,7 +274,12 @@ export const OutboxEmitterService = {
           return null;
         });
       }
-      return resolvePublicSearchConsent(obj, { attributedToActor });
+      const actor = attributedToActor && typeof attributedToActor === 'object' && !Array.isArray(attributedToActor)
+        ? attributedToActor as Record<string, unknown> : null;
+      // Local profile consent must come from the exact provider actor, not
+      // a missing or unrelated record. Ordinary delivery is independent.
+      const exactActor = actorUri && actor && (actor.id ?? actor['@id']) === actorUri ? actor : null;
+      return resolvePublicSearchConsent(obj, { attributedToActor: exactActor, localActor: true });
     },
     extractMetadataHashtags(activity: Activity) {
       const obj = (activity.object && typeof activity.object === 'object' ? activity.object : activity) as Activity;

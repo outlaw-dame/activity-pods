@@ -27,7 +27,7 @@ const FakeQueueMixin = require('@semapps/activitypub/dist/mixins/fake-queue.js')
 const ActivitiesHandlerMixin = require('@semapps/activitypub/dist/mixins/activities-handler.js').default;
 const { ActorBindingMiddleware } = require('../middlewares/actor-binding.mts');
 const { ApdmInboundBatchService: InboundBatchService } = require('../services/apdm-inbound-batch.service.mts');
-const signingSchema = require('../services/signing.service');
+const signingSchema = require('../services/signing.service.mts').SigningService;
 const {
   ENV,
   sameIri,

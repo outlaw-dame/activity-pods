@@ -1,6 +1,6 @@
 import React from 'react';
 import { TextInput, SimpleForm, Toolbar, SaveButton, useTranslate, ImageField } from 'react-admin';
-import { ImageInput } from '@semapps/input-components';
+import ProfilePictureInput from '../../common/inputs/ProfilePictureInput';
 import AccountCircleIcon from '@mui/icons-material/AccountCircle';
 import { Box, Button } from '@mui/material';
 import ArrowBackIcon from '@mui/icons-material/ArrowBack';
@@ -37,9 +37,9 @@ const ProfileCreatePageView = () => {
       <SimpleForm toolbar={<ToolbarWithBackButton />} component="div">
         <TextInput source="vcard:given-name" fullWidth />
         <TextInput source="vcard:note" fullWidth />
-        <ImageInput source="vcard:photo" accept="image/*">
+        <ProfilePictureInput source="vcard:photo">
           <ImageField source="src" />
-        </ImageInput>
+        </ProfilePictureInput>
       </SimpleForm>
     </SimpleBox>
   );

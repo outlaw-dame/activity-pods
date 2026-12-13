@@ -179,7 +179,7 @@ before(async () => {
     policy: require('../lib/atproto-signing-policy.mts'),
     log: require('../lib/atproto-plc-log.mts'),
     retirement: require('../lib/atproto-staging-did-retirement.mts'),
-    signingSchema: require('../services/signing.service'),
+    signingSchema: require('../services/signing.service.mts').SigningService,
     Builder: require('../services/core/atproto-plc-builder.service.mts').AtprotoPlcBuilderService,
     Submitter: require('../services/core/atproto-plc-submitter.service.mts').AtprotoPlcSubmitterService,
     Retirement: require('../services/atproto-staging-did-retirement.service.mts').AtprotoStagingDidRetirementService

@@ -15,6 +15,8 @@
  *   normalizeActorSearchConsentForOutput(actor) → actor with normalized fields
  */
 
+import { extractHashtagsFromActivityPubTags, extractHashtagsFromText } from './hashtags.mts';
+
 type JsonRecord = Record<string, unknown>;
 
 export type SearchConsentSource = 'object_searchableBy' | 'actor_searchableBy' | 'actor_indexable' | 'none';
@@ -28,10 +30,14 @@ export interface PublicSearchConsent {
   actorSearchableBy: string[];
   actorIndexable: boolean | null;
   actorIndexableExplicit: boolean;
+  actorDiscoverable?: boolean | null;
+  policyOptOut?: boolean;
 }
 
 export interface PublicSearchConsentOptions {
   attributedToActor?: unknown;
+  /** A provider-owned local actor lookup is required for global indexing. */
+  localActor?: boolean;
 }
 
 export interface IsSearchableByOptions {
@@ -151,12 +157,40 @@ export const isPublicAddressed = (object: unknown): boolean => {
 };
 
 const includesPublic = (searchableBy: string[]): boolean => searchableBy.includes(AS_PUBLIC);
+const SEARCH_OPTOUT_TAGS = new Set(['noindex', 'nosearch', 'nobot', 'nobots', 'noscrape']);
+const isFalse = (value: unknown): boolean => value === false || value === 'false';
+
+/** Local global-index policy only. Do not alter permissioned personal search. */
+export const hasPublicSearchOptOut = (value: unknown): boolean => {
+  const record = asRecord(value);
+  if (!record) return false;
+  if (record.noindex === true || record.noindex === 'true' ||
+      [record.indexable, record[TOOT_INDEXABLE_IRI], record[TOOT_INDEXABLE_SHORT]].some(isFalse)) return true;
+  const tags = extractHashtagsFromActivityPubTags(record.tag);
+  for (const field of ['summary', 'content', 'name']) tags.push(...extractHashtagsFromText(record[field]));
+  return tags.some(tag => SEARCH_OPTOUT_TAGS.has(tag));
+};
 
 export const resolvePublicSearchConsent = (
   object: unknown,
   opts: PublicSearchConsentOptions = {}
 ): PublicSearchConsent => {
   const objectSearchableBy = getSearchableBy(object);
+  const actor = asRecord(opts.attributedToActor);
+  const actorSearchableBy = getSearchableBy(actor);
+  const actorIndexable = getIndexableValue(actor);
+  const actorDiscoverable = getDiscoverableValue(actor);
+  const localDiscoveryDisabled = opts.localActor === true && !!actor &&
+    [actor.discoverable, actor[TOOT_DISCOVERABLE_IRI], actor[TOOT_DISCOVERABLE_SHORT]].some(isFalse);
+  const optOut = hasPublicSearchOptOut(object) || hasPublicSearchOptOut(actor) || localDiscoveryDisabled;
+  if (optOut || (opts.localActor === true && !actor)) {
+    return {
+      raw: [], isPublic: false, explicitlySet: optOut, source: 'none',
+      objectSearchableBy, actorSearchableBy, actorIndexable,
+      actorIndexableExplicit: actorIndexable !== null, actorDiscoverable,
+      ...(optOut ? { policyOptOut: true } : {})
+    };
+  }
   if (objectSearchableBy.length > 0) {
     return {
       raw: objectSearchableBy,
@@ -164,13 +198,13 @@ export const resolvePublicSearchConsent = (
       explicitlySet: true,
       source: 'object_searchableBy',
       objectSearchableBy,
-      actorSearchableBy: [],
-      actorIndexable: null,
-      actorIndexableExplicit: false
+      actorSearchableBy,
+      actorIndexable,
+      actorIndexableExplicit: actorIndexable !== null,
+      actorDiscoverable
     };
   }
 
-  const actorSearchableBy = getSearchableBy(opts.attributedToActor);
   if (actorSearchableBy.length > 0) {
     return {
       raw: actorSearchableBy,
@@ -179,12 +213,12 @@ export const resolvePublicSearchConsent = (
       source: 'actor_searchableBy',
       objectSearchableBy: [],
       actorSearchableBy,
-      actorIndexable: null,
-      actorIndexableExplicit: false
+      actorIndexable,
+      actorIndexableExplicit: actorIndexable !== null,
+      actorDiscoverable
     };
   }
 
-  const actorIndexable = getIndexableValue(opts.attributedToActor);
   if (actorIndexable !== null) {
     return {
       raw: [],
@@ -194,7 +228,8 @@ export const resolvePublicSearchConsent = (
       objectSearchableBy: [],
       actorSearchableBy: [],
       actorIndexable,
-      actorIndexableExplicit: true
+      actorIndexableExplicit: true,
+      actorDiscoverable
     };
   }
 
@@ -206,7 +241,8 @@ export const resolvePublicSearchConsent = (
     objectSearchableBy: [],
     actorSearchableBy: [],
     actorIndexable: null,
-    actorIndexableExplicit: false
+    actorIndexableExplicit: false,
+    actorDiscoverable
   };
 };
 

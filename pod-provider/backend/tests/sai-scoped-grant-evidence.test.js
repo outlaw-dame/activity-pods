@@ -183,3 +183,51 @@ test('reviewed semantic digest is bound to immutable candidate and exact operati
   expect(plan.requestDigest).not.toBe(compileScopedTransaction(evidence,{...request,approvedNeed:other}).requestDigest);
   expect(()=>compileScopedTransaction(evidence,{...request,approvedNeed:{...approvedNeed,reviewDigest:'not-a-digest'}})).toThrow();
 });
+
+test('private grant registry selection binds exact registration, immutable current envelope and predecessor',()=>{
+  const {compileScopedRegistryReplacement,compileScopedRegistryWithdrawal,compileImmutableAccessGrantCandidate}=require('../services/utils/sai-scoped-transaction.mts');
+  const approvedNeed={needUri:grantee+'#need',groupUri:grantee+'#group',requestedModes:['acl:Read']};
+  const items=[{evidence,input:{...input,accessModes:['acl:Read'],approvedNeed}}];
+  const at='2026-12-12T00:00:00.000Z';
+  const reg={owner,storageRoot:root,registrySetUri:evidence.registrySetUri,agentRegistryUri:root+'/agents',
+    appRegistrationUri:root+'/app-registration',grantee,groupUri:approvedNeed.groupUri};
+  const previous={revision:0,accessGrantUri:null};
+  const plan=compileScopedRegistryReplacement(items,at,reg,previous);
+  expect(plan).toEqual(compileScopedRegistryReplacement(items,at,reg,previous));
+  expect(plan.accessGrantUri).toBe(compileImmutableAccessGrantCandidate(items,at).accessGrantUri);
+  expect(plan.update).toContain('hasApplicationRegistration');
+  expect(plan.update).toContain('approved-need-snapshots:v1');
+  expect(plan.update).toContain('scoped-registry-selections:v1');
+  expect(plan.update).not.toContain('interop:hasAccessGrant');
+  expect(plan.recordedQuery).not.toContain('hasApplicationRegistration');
+  const remove=compileScopedRegistryWithdrawal(reg,{revision:1,accessGrantUri:plan.accessGrantUri});
+  expect(remove.revision).toBe(2);
+  expect(remove.accessGrantUri).toBeNull();
+  expect(remove.selectionUri).toBe(plan.selectionUri);
+  expect(remove.currentQuery).not.toContain('hasApplicationRegistration');
+  expect(()=>compileScopedRegistryWithdrawal(reg,previous)).toThrow();
+  expect(()=>compileScopedRegistryReplacement(items,at,{...reg,grantee:'https://agent.example/foreign'},previous)).toThrow();
+  expect(()=>compileScopedRegistryReplacement(items,at,{...reg,appRegistrationUri:'https://foreign.example/app'},previous)).toThrow();
+  expect(()=>compileScopedRegistryReplacement(items,at,reg,{revision:1,accessGrantUri:plan.accessGrantUri})).toThrow();
+});
+
+test('registry predecessor read refuses mixed identity, missing fields and contradictory selection state',async()=>{
+  const {readScopedRegistrySelection}=require('../services/utils/sai-scoped-execution.mts');
+  const reg={owner,storageRoot:root,registrySetUri:evidence.registrySetUri,agentRegistryUri:root+'/agents',
+    appRegistrationUri:root+'/app-registration',grantee,groupUri:grantee+'#group'};
+  const prefix='urn:apods:sai:mutation:v1:';
+  const grant=root+'/sai-access-grant-version-'+'a'.repeat(64);
+  const fields={owner,storageRoot:root,registrySetUri:reg.registrySetUri,agentRegistryUri:reg.agentRegistryUri,
+    appRegistrationUri:reg.appRegistrationUri,grantee,accessNeedGroup:reg.groupUri,accessGrantUri:grant};
+  const rows=[...Object.entries(fields).map(([k,v])=>({p:uri(prefix+k),o:uri(v)})),
+    {p:uri(prefix+'revision'),o:lit(1,'integer')},{p:uri(prefix+'selectionStatus'),o:lit('selected','string')}];
+  const store={select:jest.fn().mockResolvedValue(rows),update:jest.fn()};
+  await expect(readScopedRegistrySelection(store,reg)).resolves.toEqual({revision:1,accessGrantUri:grant});
+  expect(store.select.mock.calls[0][0]).toContain('LIMIT 11');
+  expect(store.update).not.toHaveBeenCalled();
+  for(const bad of [rows.slice(1),[...rows,rows[0]],rows.map(r=>r.p.value===prefix+'grantee'?{...r,o:uri('https://foreign.example/app')}:r),
+    rows.map(r=>r.p.value===prefix+'selectionStatus'?{...r,o:lit('withdrawn','string')}:r)]){
+    await expect(readScopedRegistrySelection({select:async()=>bad},reg)).rejects.toThrow();
+  }
+  await expect(readScopedRegistrySelection({select:async()=>[]},reg)).resolves.toEqual({revision:0,accessGrantUri:null});
+});

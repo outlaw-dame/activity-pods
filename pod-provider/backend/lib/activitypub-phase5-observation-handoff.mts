@@ -1,6 +1,6 @@
 import { enqueueDeliveryHandoff } from '../utils/activitypub-delivery-handoff.mts';
 import type { DeliveryPlan, HandoffService } from '../utils/activitypub-delivery-handoff.mts';
-import { resolvePublicSearchConsent } from '../utils/search-consent.mts';
+import { getDiscoverableValue, resolvePublicSearchConsent } from '../utils/search-consent.mts';
 
 /** The part of a Moleculer service the observation handoff uses, besides what the durable handoff needs. */
 export interface ObservationHandoffService extends HandoffService {
@@ -42,7 +42,8 @@ export async function enrichDeliveryPlanObservation(
   deliveryPlan.meta = {
     ...deliveryPlan.meta,
     isPublicIndexable: deliveryPlan.meta.isPublicActivity === true && searchConsent.isPublic,
-    searchConsent
+    // The sidecar keeps posts of a discoverable: false author off relays.
+    searchConsent: { ...searchConsent, actorDiscoverable: getDiscoverableValue(attributedToActor) }
   };
   return deliveryPlan;
 }

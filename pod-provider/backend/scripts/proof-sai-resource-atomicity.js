@@ -10,8 +10,8 @@ const assert = require('node:assert/strict');
 const { createStoreClient } = require('../utils/triplestore-mirror.mts');
 const { nativeMembershipWhere } = require('../services/utils/sai-native-membership.mts');
 const { beginScopedEpoch, finishScopedEpoch, readScopedEpoch } = require('../services/utils/sai-scoped-epoch.mts');
-const { compileScopedTransaction, compileScopedDelegationPolicy, compileScopedDelegatedGrant, compileImmutableScopedGrantCandidate, compileImmutableAccessGrantCandidate, compileScopedRegistryReplacement, compileScopedRegistryWithdrawal } = require('../services/utils/sai-scoped-transaction.mts');
-const { executeScopedTransaction, readScopedOutcome, prepareScopedTransaction, runScopedRequest, readScopedRevocationEvidence, readScopedGrantEvidence, executeImmutableCandidate, readImmutableCandidateOutcome, readScopedRegistrySelection, discoverCurrentScopedRegistryGrant } = require('../services/utils/sai-scoped-execution.mts');
+const { compileScopedTransaction, compileScopedDelegationPolicy, compileScopedDelegatedGrant, compileImmutableScopedGrantCandidate, compileImmutableAccessGrantCandidate, compileScopedRegistryReplacement, compileScopedRegistryWithdrawal, compileReviewedScopedGrantPublication } = require('../services/utils/sai-scoped-transaction.mts');
+const { executeScopedTransaction, readScopedOutcome, prepareScopedTransaction, runScopedRequest, readScopedRevocationEvidence, readScopedGrantEvidence, executeImmutableCandidate, readImmutableCandidateOutcome, readScopedRegistrySelection, discoverCurrentScopedRegistryGrant, discoverDurableScopedRegistryGrant } = require('../services/utils/sai-scoped-execution.mts');
 
 const store = createStoreClient({
   url: process.env.STORE_URL || 'http://127.0.0.1:3040/',
@@ -418,6 +418,11 @@ async function consentVerify(){
   assert.equal(discovered.accessGrantUri,envelope.accessGrantUri);
   assert.deepEqual(discovered.dataGrantUris,envelope.dataGrantUris);
   assert.equal(discovered.permissionsChanged,false);
+  const resolveRegistration=async()=>({store:executionStore,registration:registryIdentity});
+  // Restart reconstruction from existing records only, no original items,
+  // issuance timestamp, predecessor or caller-provided grant URI.
+  assert.deepEqual(await discoverDurableScopedRegistryGrant(auth,resolveRegistration),discovered);
+  await assert.rejects(discoverDurableScopedRegistryGrant(async()=>({principal:peer,owner,dataset}),resolveRegistration));
   await assert.rejects(discoverCurrentScopedRegistryGrant(async()=>({principal:peer,owner,dataset}),resolver));
   assert.equal(await readImmutableCandidateOutcome(executionStore,registrySelection),'recorded-current');
   assert.equal(await readImmutableCandidateOutcome(executionStore,envelope),'recorded-current');
@@ -445,15 +450,25 @@ async function consentVerify(){
   const replacement=compileImmutableAccessGrantCandidate([envelopeItems[1]],'2026-12-12T00:00:02.000Z');
   assert.notEqual(replacement.accessGrantUri,envelope.accessGrantUri);
   assert(!envelope.dataGrantUris.includes(replacement.dataGrantUris[0]));
-  assert.equal(await executeImmutableCandidate(executionStore,replacement),'recorded-current');
+  // The new envelope is not separately materialized: issuance and
+  // selection must commit together, or not at all.
+  assert.equal(await readImmutableCandidateOutcome(executionStore,replacement),'ready');
   assert.equal(await readImmutableCandidateOutcome(executionStore,registrySelection),'recorded-not-current');
   await assert.rejects(discoverCurrentScopedRegistryGrant(auth,resolver));
-  const next=compileScopedRegistryReplacement([envelopeItems[1]],'2026-12-12T00:00:02.000Z',registryIdentity,
+  await assert.rejects(discoverDurableScopedRegistryGrant(auth,resolveRegistration));
+  const next=compileReviewedScopedGrantPublication([envelopeItems[1]],'2026-12-12T00:00:02.000Z',registryIdentity,
     await readScopedRegistrySelection(executionStore,registryIdentity));
   await update('DELETE DATA { '+nativeRegistrationLink+' }');
   assert.equal(await executeImmutableCandidate(executionStore,next),'not-admitted');
+  assert.equal((await query(replacement.recordedQuery)).boolean,false);
   await update('INSERT DATA { '+nativeRegistrationLink+' }');
+  const lostPublication={...executionStore,update:async q=>{await update(q);throw Error('lost atomic publication acknowledgement');}};
+  assert.equal(await executeImmutableCandidate(lostPublication,next),'recorded-current');
   assert.equal(await executeImmutableCandidate(executionStore,next),'recorded-current');
+  assert.equal(await readImmutableCandidateOutcome(executionStore,replacement),'recorded-current');
+  const durableReplacement=await discoverDurableScopedRegistryGrant(auth,resolveRegistration);
+  assert.equal(durableReplacement.accessGrantUri,replacement.accessGrantUri);
+  assert.equal(durableReplacement.revision,2);
   assert.equal(await executeImmutableCandidate(executionStore,registrySelection),'recorded-not-current');
   const previous=await readScopedRegistrySelection(executionStore,registryIdentity);
   assert.deepEqual(previous,{revision:2,accessGrantUri:replacement.accessGrantUri});
@@ -464,10 +479,41 @@ async function consentVerify(){
   await assert.rejects(discoverCurrentScopedRegistryGrant(auth,async()=>({store:executionStore,items:[envelopeItems[1]],
     grantedAt:'2026-12-12T00:00:02.000Z',registration:registryIdentity,previous:{revision:1,accessGrantUri:envelope.accessGrantUri}})));
   assert.deepEqual(await readScopedRegistrySelection(executionStore,registryIdentity),{revision:3,accessGrantUri:null});
+  await assert.rejects(discoverDurableScopedRegistryGrant(auth,resolveRegistration));
   assert.equal(await ask('GRAPH '+selectionGraph+' { '+iri(withdrawn.selectionUri)+' <urn:apods:sai:mutation:v1:accessGrantUri> ?grant }'),false);
   assert.equal(await ask(appRegistration+' interop:hasAccessGrant proof:unrelated'),true);
   assert.equal(await readImmutableCandidateOutcome(executionStore,replacement),'recorded-current');
   await withWebAcl(async hasRight=>assert.equal(await hasRight(consentAgent,consentResourceUri,'read'),false));
+  // New resource revision, new reviewed consent, no previously issued
+  // direct version or envelope. Publication must materialize both and
+  // advance the withdrawn selection in a single conditional update.
+  await update('INSERT DATA { '+nativeRegistrationLink+' }');
+  const newNeed={...secondNeed,reviewDigest:'b'.repeat(64)};
+  const newRequest={expectedRevision:1,operationId:operation(64),desired:[row(consentAgent,['acl:Write'])],approvedNeed:newNeed};
+  const newInput={revision:2,grantee:consentAgent,accessModes:['acl:Write'],approvedNeed:newNeed};
+  const newItems=[{evidence:secondEvidence,input:newInput}];
+  const newDirect=compileImmutableScopedGrantCandidate(secondEvidence,newInput);
+  const newEnvelope=compileImmutableAccessGrantCandidate(newItems,'2026-12-12T00:00:03.000Z');
+  const fresh=compileReviewedScopedGrantPublication(newItems,'2026-12-12T00:00:03.000Z',registryIdentity,{revision:3,accessGrantUri:null});
+  assert.equal(await executeImmutableCandidate(executionStore,fresh),'not-admitted');
+  assert.equal(await runScopedRequest(executionStore,secondEvidence,newRequest),'committed-current');
+  const directGraph='<urn:apods:sai:immutable-grant-candidates:v1>';
+  const conflict=iri(newDirect.grantUri)+' proof:foreign "preserve" .';
+  await update('INSERT DATA { GRAPH '+directGraph+' { '+conflict+' } }');
+  assert.equal(await executeImmutableCandidate(executionStore,fresh),'not-admitted');
+  assert.equal((await query(newEnvelope.recordedQuery)).boolean,false);
+  assert.deepEqual(await readScopedRegistrySelection(executionStore,registryIdentity),{revision:3,accessGrantUri:null});
+  await update('DELETE DATA { GRAPH '+directGraph+' { '+conflict+' } }');
+  assert.equal(await readImmutableCandidateOutcome(executionStore,newDirect),'ready');
+  await Promise.all([executeImmutableCandidate(executionStore,fresh),executeImmutableCandidate(executionStore,fresh)]);
+  assert.equal(await readImmutableCandidateOutcome(executionStore,fresh),'recorded-current');
+  assert.equal(await readImmutableCandidateOutcome(executionStore,newDirect),'recorded-current');
+  assert.equal(await readImmutableCandidateOutcome(executionStore,newEnvelope),'recorded-current');
+  const reconstructed=await discoverDurableScopedRegistryGrant(auth,resolveRegistration);
+  assert.equal(reconstructed.revision,4);
+  assert.equal(reconstructed.accessGrantUri,newEnvelope.accessGrantUri);
+  assert.deepEqual(reconstructed.dataGrantUris,newEnvelope.dataGrantUris);
+  assert.equal(await executeImmutableCandidate(executionStore,next),'recorded-not-current');
 }
 async function delegationPrepare() {
   assert.equal(await runScopedRequest(executionStore,delegatedEvidence,parentRequest),'committed-current');

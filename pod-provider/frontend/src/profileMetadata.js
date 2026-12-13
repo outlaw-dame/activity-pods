@@ -137,10 +137,17 @@ export const createEmptyProfileField = () => ({
   relMe: false
 });
 
+// Discoverable is opt-out: only an explicit false turns it off. The Pod may hand back a stored boolean as a string.
+export const readDiscoverable = actor => {
+  const raw = actor?.discoverable ?? actor?.['toot:discoverable'];
+  return !(raw === false || raw === 'false');
+};
+
 export const buildProfileFormDefaults = actor => ({
   ...actor,
   metadataFields: extractProfileFields(actor?.attachment),
-  attributionDomains: extractAuthorAttributionDomains(actor?.attributionDomains)
+  attributionDomains: extractAuthorAttributionDomains(actor?.attributionDomains),
+  discoverable: readDiscoverable(actor)
 });
 
 export const extractAuthorAttributionDomains = value => [

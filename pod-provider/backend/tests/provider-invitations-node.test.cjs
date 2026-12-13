@@ -43,6 +43,7 @@ const { AuthService: authService } = requireWithStubs(path.join(__dirname, '../s
   '../../utils/jwt-key-dir.mts': require('../utils/jwt-key-dir.mts'),
   '../utils/atproto-account-coordinator-client.mts': require('../services/utils/atproto-account-coordinator-client.mts'),
   '../utils/signup-identity-provisioning.mts': { provisionSignupIdentity: (...args) => provisionOutcome(...args) },
+  '../utils/fast-container-wait.mts': require('../services/utils/fast-container-wait.mts'),
   '../../utils/paper-release-mode.js': mode,
   '../../utils/provider-invitations.mts': invitations,
   '../../utils/password-reset.mts': require('../utils/password-reset.mts'),

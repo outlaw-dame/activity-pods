@@ -79,7 +79,7 @@ describe('search consent utilities', () => {
     expect(consent.explicitlySet).toBe(false);
   });
 
-  test('normalizes actor output and defaults missing consent to indexable false', () => {
+  test('normalizes remote actor output and defaults missing consent to indexable false', () => {
     const actor = normalizeActorSearchConsentForOutput({
       id: 'https://example.com/users/alice',
       type: 'Person',

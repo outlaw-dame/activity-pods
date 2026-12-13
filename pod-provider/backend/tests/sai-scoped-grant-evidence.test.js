@@ -260,3 +260,40 @@ test('authenticated discovery checks the exact recorded current selection in one
   await expect(discoverCurrentScopedRegistryGrant(async()=>({...principal,principal:'https://foreign.example/actor'}),resolve)).rejects.toThrow();
   expect(store.update).not.toHaveBeenCalled();
 });
+
+test('durable registry discovery refuses unauthorized principal before reading private grant state',async()=>{
+  const {discoverDurableScopedRegistryGrant}=require('../services/utils/sai-scoped-execution.mts');
+  const registration={owner,storageRoot:root,registrySetUri:evidence.registrySetUri,agentRegistryUri:root+'/agents',
+    appRegistrationUri:root+'/app-registration',grantee,groupUri:grantee+'#group'};
+  const store={select:jest.fn().mockResolvedValue([]),update:jest.fn()};
+  const resolve=async()=>({store,registration});
+  await expect(discoverDurableScopedRegistryGrant(async()=>({owner,principal:'https://foreign.example/actor',dataset:'alice'}),resolve)).rejects.toThrow();
+  expect(store.select).not.toHaveBeenCalled();
+  await expect(discoverDurableScopedRegistryGrant(async()=>({owner,principal:grantee,dataset:'alice'}),resolve)).rejects.toThrow();
+  expect(store.select).toHaveBeenCalledTimes(1);
+  expect(store.update).not.toHaveBeenCalled();
+});
+
+test('reviewed grant publication composes immutable issuance and registry selection without mutating ACL',()=>{
+  const {compileReviewedScopedGrantPublication,compileScopedRegistryReplacement,compileImmutableAccessGrantCandidate}=require('../services/utils/sai-scoped-transaction.mts');
+  const approvedNeed={needUri:grantee+'#need',groupUri:grantee+'#group',requestedModes:['acl:Read'],reviewDigest:'a'.repeat(64)};
+  const items=[{evidence,input:{...input,accessModes:['acl:Read'],approvedNeed}}];
+  const at='2026-12-12T00:00:00.000Z';
+  const reg={owner,storageRoot:root,registrySetUri:evidence.registrySetUri,agentRegistryUri:root+'/agents',
+    appRegistrationUri:root+'/app-registration',grantee,groupUri:approvedNeed.groupUri};
+  const previous={revision:0,accessGrantUri:null};
+  const issue=compileReviewedScopedGrantPublication(items,at,reg,previous);
+  const replace=compileScopedRegistryReplacement(items,at,reg,previous);
+  const envelope=compileImmutableAccessGrantCandidate(items,at);
+  expect(issue.accessGrantUri).toBe(envelope.accessGrantUri);
+  expect(issue.dataGrantUris).toEqual(envelope.dataGrantUris);
+  expect(issue.receiptUri).toBe(replace.receiptUri);
+  expect(issue.currentQuery).toEqual(replace.currentQuery);
+  const mutation=issue.update.split(' WHERE { ')[0];
+  expect(mutation).toContain('immutable-grant-candidates:v1');
+  expect(mutation).toContain('immutable-access-grant-candidates:v1');
+  expect(mutation).toContain('scoped-registry-selections:v1');
+  expect(mutation).not.toContain('http://semapps.org/webacl');
+  expect(issue.update).toContain('approved-need-snapshots:v1');
+  expect(()=>compileReviewedScopedGrantPublication([{evidence,input:{...items[0].input,approvedNeed:{...approvedNeed,reviewDigest:undefined}}}],at,reg,previous)).toThrow();
+});

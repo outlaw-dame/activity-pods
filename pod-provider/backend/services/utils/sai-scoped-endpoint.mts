@@ -1,8 +1,8 @@
 import { Errors } from 'moleculer';
 import { MIME_TYPES } from '@semapps/mime-types';
 import { exactNativeAppRegistration, normalizeResourceAuthorizationBatch, resolveNativeRegistrationOwner } from './sai-v23-policy.mts';
-import { runScopedRequest, readScopedRevocationEvidence, readScopedGrantEvidence } from './sai-scoped-execution.mts';
-import { nativeMembershipWhere } from './sai-native-membership.mts';
+import { runScopedRequest, readScopedRevocationEvidence, readScopedGrantEvidence, discoverDurableScopedRegistryGrant } from './sai-scoped-execution.mts';
+import { nativeMembershipWhere, checkedIri, within } from './sai-native-membership.mts';
 import { readScopedEpoch } from './sai-scoped-epoch.mts';
 import type { ScopedAdmissionEpoch } from './sai-scoped-epoch.mts';
 import type { ApprovedScopedNeed } from './sai-scoped-transaction.mts';
@@ -13,7 +13,7 @@ export { nativeScopedEndpointEnabled } from './sai-scoped-release.mts';
 const { MoleculerError } = Errors;
 export interface EndpointContext {
   params: { shapeTreeUri?: string; resourceUri?: string; expectedRevision?: number;
-    operationId?: string; authorizations?: unknown; agent?: string };
+    operationId?: string; authorizations?: unknown; agent?: string; groupUri?: string };
   meta: { webId?: unknown; impersonatedUser?: unknown; dataset?: unknown;
     $responseHeaders?: Record<string, string>; $statusCode?: number };
   call: <T = unknown>(action: string, params: Record<string, unknown>, opts?: Record<string, unknown>) => Promise<T>;
@@ -64,6 +64,40 @@ export async function discoverNativeScopedResource(ctx:EndpointContext) {
     const grant=await readScopedGrantEvidence(scopedReader(ctx,dataset),evidence,{grantee:disposableApp,admittedEpoch:epoch.token});
     if(await resolveNativeRegistrationOwner(ctx)!==owner||ctx.meta.dataset!==dataset)refused();
     return Object.freeze({evidenceOnly:true,permissionsChanged:false,grant});
+  }catch{refused();}
+}
+
+/** Owner-only disposable discovery of a selected immutable Access Grant.
+ * The client cannot choose a dataset, owner, registry, receipt, grant URI
+ * or historical revision. App-authentication remains independently gated.
+ */
+export async function discoverNativeScopedRegistry(ctx:EndpointContext) {
+  noStore(ctx);
+  if(!nativeScopedEndpointEnabled())refused();
+  try{
+    if(Object.keys(ctx.params).sort().join(',')!=='agent,groupUri'||ctx.params.agent!==disposableApp)refused();
+    const groupUri=checkedIri(ctx.params.groupUri,true);
+    if(new URL(groupUri).origin!==new URL(disposableApp).origin)refused();
+    const authenticate=async()=>{
+      const {owner,dataset}=await admitScopedOwner(ctx);
+      return {principal:owner,owner,dataset};
+    };
+    return await discoverDurableScopedRegistryGrant(authenticate,async scope=>{
+      const {owner,dataset}=scope;
+      const store=scopedReader(ctx,dataset);
+      const epoch=await readScopedEpoch(store,owner,disposableApp);
+      if(epoch?.status!=='open')refused();
+      const app=exactNativeAppRegistration(await ctx.call('app-registrations.getForAgent',
+        {agentUri:disposableApp,podOwner:owner},opts),owner,disposableApp);
+      if(!app)refused();
+      const storageRoot=within(owner,await ctx.call('solid-storage.getUrl',{webId:owner},opts));
+      const registrySetUri=within(storageRoot,await ctx.call('registry-set.getResourceUri',{webId:owner},opts));
+      const agentRegistryUri=within(storageRoot,await ctx.call('agent-registry.getResourceUri',{webId:owner},opts));
+      const appRegistrationUri=within(storageRoot,app.id??app['@id']);
+      if(ctx.meta.dataset!==dataset)refused();
+      return {store,requiredEpoch:epoch.token,registration:{owner,storageRoot,registrySetUri,agentRegistryUri,
+        appRegistrationUri,grantee:disposableApp,groupUri}};
+    });
   }catch{refused();}
 }
 

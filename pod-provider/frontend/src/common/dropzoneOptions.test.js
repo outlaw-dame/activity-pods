@@ -1,3 +1,4 @@
+/* global __dirname */
 import fs from 'fs';
 import path from 'path';
 import { IMAGE_DROPZONE_OPTIONS } from './dropzoneOptions';

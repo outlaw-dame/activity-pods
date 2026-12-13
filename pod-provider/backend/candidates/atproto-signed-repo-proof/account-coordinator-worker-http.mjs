@@ -4,12 +4,12 @@
  * independently performed by provider-capabilities before this request.
  * This process cannot sign Ed25519 tickets or administer Jena.
  */
-import { ownerWebId } from '../../services/utils/disposable-provider-identity.js';
+import { ownerWebId } from '../../services/utils/disposable-provider-identity.mts';
 import assert from 'node:assert/strict';
 import {loadCanonicalCoordinator} from './canonical-coordinator-config.mjs';
 import crypto from 'node:crypto';
 import {Pool} from 'pg';
-import wire from '../../services/utils/atproto-account-coordinator-client.js';
+import wire from '../../services/utils/atproto-account-coordinator-client.mts';
 import {makeAccountReservationAuthority,
   assertRestrictedAccountProofLogin} from './account-reservation-authority.mjs';
 import {verifyDisposableDatasetClaim} from './dataset-admin-claim-service.mjs';

@@ -26,7 +26,7 @@ if(Object.keys(process.env).some(key=>!ALLOWED.has(key))||
 
 const require=createRequire(import.meta.url);
 const {createDelegatedDisposableDataset}=
-  require('../../services/utils/atproto-dataset-admin-delegation.js');
+  require('../../services/utils/atproto-dataset-admin-delegation.mts');
 const ticket=JSON.parse(Buffer.from(
   process.env.DATASET_ADMIN_ORDINARY_TICKET||'','base64').toString('utf8'));
 const mode=process.env.DATASET_ADMIN_ORDINARY_MODE;

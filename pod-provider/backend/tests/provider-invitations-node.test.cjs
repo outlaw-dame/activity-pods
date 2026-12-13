@@ -1,7 +1,7 @@
 'use strict';
 
 // Invitation-only signup on the verified hosted-staging provider (utils/provider-invitations.mts,
-// services/core/auth.js): a valid, unexpired, unrevoked, unused invitation is required, each use is reserved
+// services/core/auth.mts): a valid, unexpired, unrevoked, unused invitation is required, each use is reserved
 // atomically before the account is created, counted once it exists, and freed when no account was created.
 // The atomic scripts run against a real redis-server when one is installed (the concurrency proof), and always
 // against an in-process double that applies each script in one synchronous step, as Redis runs a script.
@@ -16,6 +16,7 @@ const Module = require('node:module');
 const { spawn, spawnSync } = require('node:child_process');
 const mode = require('../utils/paper-release-mode');
 const invitations = require('../utils/provider-invitations.mts');
+const { requireWithStubs } = require('./support/require-with-stubs.cjs');
 
 for (const [file, exports] of [
   ['../config/config.js', {
@@ -31,13 +32,23 @@ for (const [file, exports] of [
 }
 // The identity provisioning after the account record is created; each test says how it ends.
 let provisionOutcome = async () => ({ webId: 'https://paper-provider-staging.up.railway.app/alice', newUser: true });
-{
-  const filename = require.resolve('../services/utils/signup-identity-provisioning.js');
-  const stub = new Module(filename);
-  Object.assign(stub, { filename, loaded: true, exports: { provisionSignupIdentity: (...args) => provisionOutcome(...args) } });
-  require.cache[filename] = stub;
-}
-const authService = require('../services/core/auth.js');
+// The real auth service with that provisioning (an ES module, so its imports are answered by
+// tests/support/require-with-stubs.cjs); its other imports are the real modules.
+const { AuthService: authService } = requireWithStubs(path.join(__dirname, '../services/core/auth.mts'), {
+  'url-join': require('url-join'),
+  moleculer: require('moleculer'),
+  '@semapps/auth': require('@semapps/auth'),
+  '../../utils/credential-fence.mts': require('../utils/credential-fence.mts'),
+  '../../utils/account-signup-rollback-policy.mts': require('../utils/account-signup-rollback-policy.mts'),
+  '../../utils/jwt-key-dir.mts': require('../utils/jwt-key-dir.mts'),
+  '../utils/atproto-account-coordinator-client.mts': require('../services/utils/atproto-account-coordinator-client.mts'),
+  '../utils/signup-identity-provisioning.mts': { provisionSignupIdentity: (...args) => provisionOutcome(...args) },
+  '../../utils/paper-release-mode.js': mode,
+  '../../utils/provider-invitations.mts': invitations,
+  '../../utils/password-reset.mts': require('../utils/password-reset.mts'),
+  '../../config/config.js': require('../config/config.js'),
+  '../../config/transport.js': require('../config/transport.js')
+});
 
 // ── Redis: an in-process double, and a real server when one is installed ──────────────────────────────────────────
 class ScriptRedis {

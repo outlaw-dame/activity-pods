@@ -14,10 +14,10 @@ const { makeBrowserSignupTransaction } = require('../candidates/browser-signup-t
 const { createProviderEnrollmentHandoff } = require('../candidates/provider-enrollment-handoff');
 const { createDisposableJournalBoundConsentIssuer } = require('../candidates/journal-bound-consent-issuer');
 const { createCandidate } = require('../candidates/postgres-account-lifecycle');
-const unifiedAccountApi = require('../services/unified-account-api.service');
-const coordinatorClient = require('../services/utils/atproto-account-coordinator-client');
-const datasetDelegation = require('../services/utils/atproto-dataset-admin-delegation');
-const { ownerWebId } = require('../services/utils/disposable-provider-identity');
+const { UnifiedAccountApiService: unifiedAccountApi } = require('../services/unified-account-api.service.mts');
+const coordinatorClient = require('../services/utils/atproto-account-coordinator-client.mts');
+const datasetDelegation = require('../services/utils/atproto-dataset-admin-delegation.mts');
+const { ownerWebId } = require('../services/utils/disposable-provider-identity.mts');
 const scope = require('../utils/paper-deployment-scope');
 const {
   AtprotoProvisioningService: atprotoProvisioning, atprotoProvisioningReleased
@@ -37,7 +37,7 @@ for (const [file, exports] of [
   Object.assign(stub, { filename, loaded: true, exports });
   require.cache[filename] = stub;
 }
-const authService = require('../services/core/auth.js');
+const { AuthService: authService } = require('../services/core/auth.mts');
 
 const PROJECT = '93161ec9-89dc-49a2-82a4-45220f357245';
 const ENVIRONMENT = 'ec8fdfe3-31f3-4a77-8ef7-f9c7caa847df';

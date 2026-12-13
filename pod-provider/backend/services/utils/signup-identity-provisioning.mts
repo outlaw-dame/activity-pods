@@ -1,13 +1,70 @@
-'use strict';
-const { Errors: { MoleculerError } } = require('moleculer');
+import moleculer from 'moleculer';
+
+const { Errors: { MoleculerError } } = moleculer;
+
+/** A logger, as the auth service has it. */
+interface Logger {
+  info: (message: string) => void;
+  warn: (message: string) => void;
+  error: (message: string) => void;
+}
+/** The auth service (services/core/auth.mts) this runs as. */
+export interface SignupIdentityService {
+  settings: { atproto: { autoProvisionOnSignup: boolean; didMethod: string } };
+  logger: Logger;
+  pickWebIdData: (profileData: Record<string, unknown>) => Record<string, unknown>;
+  _waitForKeyContainerWithTimeout: (ctx: SignupIdentityContext, webId: string) => Promise<void>;
+  _cleanupPartialAtprotoArtifacts: (ctx: SignupIdentityContext, webId: string) => Promise<void>;
+}
+/** The parts of a Moleculer Context the identity provisioning uses. */
+export interface SignupIdentityContext {
+  call: (action: string, params?: Record<string, unknown>, opts?: Record<string, unknown>) => Promise<unknown>;
+  emit: (event: string, payload: Record<string, unknown>, opts: Record<string, unknown>) => unknown;
+}
+/** The account record, as auth.account.create and auth.account.attachWebId answer it. */
+interface AccountData {
+  '@id'?: string;
+  username?: string;
+  email?: string;
+  webId?: unknown;
+}
+/** The profile fields of the signup request (name, summary and the rest). */
+type SignupRest = Record<string, unknown> & { name?: string; summary?: string };
+/** ActivityPub provisioning, as the activitypub-provisioning service's provisionForAccount action answers it. */
+interface ActivityPubProvisioning {
+  actorId?: string;
+  handle?: string;
+}
+/** ATProto provisioning, as the atproto-provisioning service's provisionForAccount action answers it. */
+interface AtprotoProvisioning {
+  did?: string;
+  handle?: unknown;
+  atprotoPdsUrl?: unknown;
+  repoInitialized?: unknown;
+}
+/** An error as a failed RPC throws it. */
+interface ErrorLike {
+  message?: string;
+  code?: unknown;
+  type?: string;
+}
 
 // Shared post-account identity path. Ordinary signup retains its prior
 // behavior. The hosted candidate can only enter after its own durable
 // one-shot admission; it supplies an exact owner, a restricted native
 // attachment callback and a reauthorization checkpoint. Not an RPC action.
-async function provisionSignupIdentity(ctx, {
+export async function provisionSignupIdentity(this: SignupIdentityService, ctx: SignupIdentityContext, {
   accountData, username, rest, coordinated, mustPreserveFailedSignup,
   expectedWebId, attachWebId, checkpoint
+}: {
+  accountData: AccountData;
+  username: unknown;
+  rest: SignupRest;
+  coordinated: boolean;
+  mustPreserveFailedSignup?: () => boolean;
+  expectedWebId?: string;
+  attachWebId?: (input: { accountUri: string | undefined; webId: string }) => Promise<AccountData>;
+  checkpoint?: () => Promise<void>;
 }) {
   if (checkpoint && (!coordinated || typeof attachWebId !== 'function' ||
       typeof expectedWebId !== 'string' || !this.settings.atproto.autoProvisionOnSignup ||
@@ -15,7 +72,7 @@ async function provisionSignupIdentity(ctx, {
     throw new MoleculerError('Hosted identity provisioning unavailable', 503,
       'ACCOUNT_IDENTITY_RECONCILIATION_REQUIRED', { retryable: false });
   }
-  let webId = null;
+  let webId: string | null = null;
   let irreversibleIdentityStarted = false;
   // Per-step signup timings, logged once as one line, so a slow signup shows where the time went.
   // Usernames only, never email or keys. Off switch: SIGNUP_TIMING_LOG=false.
@@ -25,14 +82,14 @@ async function provisionSignupIdentity(ctx, {
     const profileData = { nick: accountData.username, email: accountData.email, ...rest };
     webId = await ctx.call('webid.createWebId', this.pickWebIdData(profileData), {
       meta: { isSignup: true }
-    });
+    }) as string;
 
     timing.lap('webid');
     if (expectedWebId !== undefined && webId !== expectedWebId) throw Error('Unexpected WebID');
     if (checkpoint) await checkpoint();
     accountData = attachWebId
       ? await attachWebId({ accountUri: accountData['@id'], webId })
-      : await ctx.call('auth.account.attachWebId', { accountUri: accountData['@id'], webId });
+      : await ctx.call('auth.account.attachWebId', { accountUri: accountData['@id'], webId }) as AccountData;
     if (checkpoint) {
       await checkpoint();
       if (accountData?.webId !== expectedWebId || accountData.username !== username)
@@ -52,8 +109,8 @@ async function provisionSignupIdentity(ctx, {
     if (checkpoint) { await emitted; await checkpoint(); }
     timing.lap('registeredEvent');
 
-    let activityPubProvisioning = null;
-    let atprotoProvisioning = null;
+    let activityPubProvisioning: ActivityPubProvisioning | null = null;
+    let atprotoProvisioning: AtprotoProvisioning | null = null;
     try {
       await this._waitForKeyContainerWithTimeout(ctx, webId);
       if (checkpoint) await checkpoint();
@@ -67,7 +124,7 @@ async function provisionSignupIdentity(ctx, {
           displayName: rest?.name || accountData?.username || username,
           ...(rest?.summary ? { summary: rest.summary } : {})
         }
-      });
+      }) as ActivityPubProvisioning | null;
 
       if (checkpoint) {
         await checkpoint();
@@ -90,7 +147,7 @@ async function provisionSignupIdentity(ctx, {
             displayName: rest?.name || accountData?.username || username,
             ...(rest?.summary ? { summary: rest.summary } : {})
           }
-        });
+        }) as AtprotoProvisioning | null;
         timing.lap('atproto');
       }
       if (checkpoint) {
@@ -100,12 +157,13 @@ async function provisionSignupIdentity(ctx, {
             typeof atprotoProvisioning.handle !== 'string' ||
             typeof atprotoProvisioning.atprotoPdsUrl !== 'string')
           throw Error('Managed ATProto identity incomplete');
-        const ready = await ctx.call('auth.awaitBootstrapComplete', { webId });
+        const ready = await ctx.call('auth.awaitBootstrapComplete', { webId }) as { complete?: unknown; webId?: unknown } | null;
         await checkpoint();
         timing.lap('podBootstrap');
         if (ready?.complete !== true || ready.webId !== expectedWebId) throw Error('Solid bootstrap incomplete');
       }
-    } catch (e) {
+    } catch (error) {
+      const e = error as ErrorLike;
       const provisioningStage = this.settings.atproto.autoProvisionOnSignup
         ? 'ActivityPub/ATProto provisioning'
         : 'ActivityPub provisioning';
@@ -130,7 +188,7 @@ async function provisionSignupIdentity(ctx, {
     if (!coordinated) {
       ctx
         .call('user-settings-api.seedBridgeBotBlocks', { webId }, { meta: { webId: null, dataset: null } })
-        .catch(e => this.logger.warn(`[Auth] Could not add the default Bridgy Fed blocks for ${webId}: ${e.message}`));
+        .catch((e: ErrorLike) => this.logger.warn(`[Auth] Could not add the default Bridgy Fed blocks for ${webId}: ${e.message}`));
     }
 
     return {
@@ -180,18 +238,21 @@ async function provisionSignupIdentity(ctx, {
     throw e;
   }
 }
-function createSignupTiming({ enabled = process.env.SIGNUP_TIMING_LOG !== 'false', now = Date.now } = {}) {
+export function createSignupTiming({ enabled = process.env.SIGNUP_TIMING_LOG !== 'false', now = Date.now }: {
+  enabled?: boolean;
+  now?: () => number;
+} = {}) {
   const started = now();
   let last = started;
-  const steps = [];
+  const steps: string[] = [];
   return {
-    lap(step) {
+    lap(step: string) {
       const at = now();
       steps.push(`${step}=${at - last}ms`);
       last = at;
     },
     // Logging must never change a signup's outcome, so a missing or throwing logger is ignored.
-    log(logger, username, outcome) {
+    log(logger: { info?: (message: string) => void } | null | undefined, username: unknown, outcome: string) {
       if (!enabled || typeof logger?.info !== 'function') return;
       try {
         logger.info(`[signup] timing user=${username} outcome=${outcome} total=${now() - started}ms ${steps.join(' ')}`);
@@ -203,4 +264,6 @@ function createSignupTiming({ enabled = process.env.SIGNUP_TIMING_LOG !== 'false
   };
 }
 
-module.exports = { provisionSignupIdentity, createSignupTiming };
+// The candidates import this module as one object (import identity from ...), as
+// they did while it was CommonJS.
+export default { provisionSignupIdentity, createSignupTiming };

@@ -1,46 +1,56 @@
-// services/signing.service.js
+// services/signing.service.mts
 // ActivityPods Signing Service - Formal Contract Implementation
 // Implements signing.signHttpRequestsBatch as per Fediverse interop baseline (Cavage-style HTTP Signatures)
-'use strict';
-
-require('dotenv-flow').config();
-
-const crypto = require('crypto');
-const { URL } = require('url');
-const { MoleculerError } = require('moleculer').Errors;
-const { isEnabled: isActorBindingEnabled, signedBodyRefusalReason } = require('../lib/actor-binding.mts');
-const {
+import { createRequire } from 'node:module';
+import crypto from 'crypto';
+import { URL } from 'url';
+import moleculer from 'moleculer';
+import { isEnabled as isActorBindingEnabled, signedBodyRefusalReason } from '../lib/actor-binding.mts';
+import {
   INTERNAL_TOKEN_ENV_NAMES,
   assertUsableInternalTokens,
   internalTokenMatches,
   readInternalToken
-} = require('../lib/internal-bearer-token.mts');
-const {
+} from '../lib/internal-bearer-token.mts';
+import {
   assertRetirementCaller,
   assertStagingDidRetirementReleased,
   hostedPdsEndpoint
-} = require('../lib/atproto-staging-did-retirement.mts');
-const {
+} from '../lib/atproto-staging-did-retirement.mts';
+import {
   assertAuthorizedPlcGenesis,
   assertAuthorizedPlcTombstone,
   assertAuthorizedPlcUpdate,
   assertCommitForBinding,
   decodeCanonicalBase64,
   PLC_UPDATE_TRANSITIONS
-} = require('../lib/atproto-signing-policy.mts');
-const { validatePlcAuditLog } = require('../lib/atproto-plc-log.mts');
-const { fetchPlcAuditLog } = require('../utils/atproto-plc-submission.mts');
-const { PasswordVerifyLimiter, verifyInternalPassword } = require('../lib/internal-password-verify.mts');
-const { callRepo, hasRepoService } = require('../lib/atproto-repo/repo-router.mts');
-const { allowMockAtprotoIdentity, resolvePlcDirectory } = require('../utils/atproto-plc-directory-policy.mts');
-const { mainKeyIdFor } = require('../utils/activitypub-main-key.mts');
-const {
+} from '../lib/atproto-signing-policy.mts';
+import type { PlcUpdateTransition } from '../lib/atproto-signing-policy.mts';
+import { validatePlcAuditLog } from '../lib/atproto-plc-log.mts';
+import type { PlcLogState } from '../lib/atproto-plc-log.mts';
+import { fetchPlcAuditLog } from '../utils/atproto-plc-submission.mts';
+import { PasswordVerifyLimiter, verifyInternalPassword } from '../lib/internal-password-verify.mts';
+import { callRepo, hasRepoService } from '../lib/atproto-repo/repo-router.mts';
+import type { RepoCaller, RouterBroker } from '../lib/atproto-repo/repo-router.mts';
+import { allowMockAtprotoIdentity, resolvePlcDirectory } from '../utils/atproto-plc-directory-policy.mts';
+import { mainKeyIdFor } from '../utils/activitypub-main-key.mts';
+import {
   LdSignatureError,
   createContextLoader,
   isLdSigningEnabled,
   ldSignableRefusalReason,
   signRsaSignature2017
-} = require('../lib/ld-signature.mts');
+} from '../lib/ld-signature.mts';
+import type { DocumentLoader } from '../lib/ld-signature.mts';
+
+// dotenv-flow is CommonJS. None of the modules imported above reads the environment when it loads; the settings
+// below do, so .env* is loaded before them.
+const require = createRequire(import.meta.url);
+require('dotenv-flow').config();
+
+const {
+  Errors: { MoleculerError }
+} = moleculer;
 
 // The signing API accepts only ACTIVITYPODS_TOKEN, the sidecar -> ActivityPods
 // credential. SIDECAR_TOKEN authenticates the opposite direction (ActivityPods
@@ -48,6 +58,114 @@ const {
 const SIGNING_TOKEN_ENV_NAMES = ['ACTIVITYPODS_TOKEN'];
 const IMF_FIXDATE_RE =
   /^(Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4} \d{2}:\d{2}:\d{2} GMT$/;
+
+// ============================================================================
+// Types
+// ============================================================================
+
+/** Request headers, as the API gateway passes them on in ctx.meta.$headers. */
+type RequestHeaders = Record<string, string | string[] | undefined>;
+/** The metadata of a call to the signing actions. */
+interface SigningMeta extends Record<string, unknown> {
+  $headers?: RequestHeaders;
+  $statusCode?: number;
+}
+/** The parts of a Moleculer Context the actions and the methods use. */
+interface SigningContext<P = Record<string, unknown>> {
+  params: P;
+  meta: SigningMeta;
+  call: <T = unknown>(
+    action: string,
+    params?: Record<string, unknown>,
+    opts?: { meta?: Record<string, unknown> }
+  ) => Promise<T>;
+}
+/** An ATProto (secp256k1) key pair, as keys.getAtprotoKeyPair returns it. */
+interface AtprotoKeyPair {
+  keyRef?: string;
+  privateKeyPem?: string;
+  privateKey?: string;
+  publicKeyPem?: string;
+  publicKey?: string;
+  publicKeyMultibase?: string;
+}
+/** An RSA key pair, as keys.getOrCreateWebIdKeys returns it. */
+interface RsaKeyPair {
+  owner?: unknown;
+  controller?: unknown;
+  privateKeyPem?: unknown;
+  'rdfs:seeAlso'?: unknown;
+}
+/** The fields of an identity binding the actions read. */
+interface IdentityBinding {
+  canonicalAccountId?: string;
+  webId?: string | null;
+  atprotoDid?: string | null;
+  atprotoHandle?: string | null;
+  atSigningKeyRef?: string | null;
+  atRotationKeyRef?: string | null;
+  atprotoSource?: unknown;
+  atprotoManaged?: unknown;
+  repoInitialized?: unknown;
+  repoProjectionFence?: unknown;
+  status?: string | null;
+}
+/** A local account, as auth.account.findByWebId returns it. */
+interface LocalAccount {
+  webId?: unknown;
+  username?: unknown;
+}
+/** A resource with an id. */
+type Resource = Record<string, unknown>;
+/** One request of a signHttpRequestsBatch batch. */
+interface SignRequest {
+  requestId?: unknown;
+  actorUri?: string;
+  method?: unknown;
+  profile?: string;
+  target?: { host?: unknown; path?: unknown; query?: unknown };
+  headers?: { date?: string; contentType?: string };
+  digest?: { mode?: string; value?: string; bodyHashSha256Base64?: string };
+  body?: { bytes?: unknown; encoding?: unknown };
+}
+/** A signing profile (settings.profiles). */
+interface SigningProfile {
+  algorithm: string;
+  signedHeaders: string[];
+  requireDigest: boolean;
+  signContentType: boolean;
+}
+/** A refusal of one batch request. */
+interface SignError {
+  requestId: unknown;
+  ok: false;
+  error: { code: string; message: string; retryable: boolean };
+}
+/** A refusal by one of the checks. */
+interface CheckFailure {
+  ok: false;
+  error: string;
+  message: string;
+  retryable: boolean;
+}
+type ActorAuthority = { ok: true; account: LocalAccount; actor: Resource } | CheckFailure;
+type SigningMaterial = { ok: true; keyId: string; privateKeyPem: string } | CheckFailure;
+/** The parts of the broker the service uses. */
+type SigningBroker = RouterBroker &
+  RepoCaller & {
+    call: (action: string, params?: Record<string, unknown>) => Promise<unknown>;
+  };
+type SigningMethods = (typeof SigningService)['methods'];
+/** The parts of the service the lifecycle handlers, the actions and the methods use. */
+interface SigningThis extends SigningMethods {
+  settings: (typeof SigningService)['settings'];
+  logger: {
+    info: (message: string) => void;
+    warn: (message: string, meta?: Record<string, unknown>) => void;
+  };
+  broker: SigningBroker;
+  passwordVerifyLimiter?: PasswordVerifyLimiter;
+}
 
 // ============================================================================
 // Utility Functions
@@ -59,7 +177,7 @@ function toHttpDate(d = new Date()) {
   return d.toUTCString(); // IMF-fixdate format
 }
 
-function assertHost(host) {
+function assertHost(host: unknown): host is string {
   if (!host || typeof host !== 'string') return false;
   if (host.includes('://')) return false;
   if (host.includes('/')) return false;
@@ -67,23 +185,19 @@ function assertHost(host) {
   return true;
 }
 
-function assertPath(path) {
+function assertPath(path: unknown): path is string {
   return typeof path === 'string' && path.startsWith('/');
 }
 
-function sha256Base64(buf) {
+function sha256Base64(buf: Buffer): string {
   return crypto.createHash('sha256').update(buf).digest('base64');
 }
 
-function digestHeaderFromBytes(buf) {
-  return `SHA-256=${sha256Base64(buf)}`;
-}
-
-function normalizeMethod(m) {
+function normalizeMethod(m: unknown): string {
   return String(m || '').toUpperCase();
 }
 
-function buildRequestTarget(method, path, query) {
+function buildRequestTarget(method: string, path: string, query: unknown): string {
   const q = query ? String(query) : '';
   const qp = q ? (q.startsWith('?') ? q : `?${q}`) : '';
   return `${method.toLowerCase()} ${path}${qp}`;
@@ -93,7 +207,7 @@ function buildRequestTarget(method, path, query) {
  * True when dateString is a canonical IMF-fixdate within maxClockSkewSeconds
  * of now. An unparseable or non-canonical date is refused.
  */
-function isDateWithinSkew(dateString, maxClockSkewSeconds, nowMs = Date.now()) {
+function isDateWithinSkew(dateString: unknown, maxClockSkewSeconds: unknown, nowMs = Date.now()): boolean {
   if (typeof dateString !== 'string' || !IMF_FIXDATE_RE.test(dateString)) return false;
   const maxSkewSeconds = Number(maxClockSkewSeconds);
   if (!Number.isFinite(maxSkewSeconds) || maxSkewSeconds < 0) return false;
@@ -103,25 +217,21 @@ function isDateWithinSkew(dateString, maxClockSkewSeconds, nowMs = Date.now()) {
   return Math.abs(nowMs - parsedMs) <= maxSkewSeconds * 1000;
 }
 
-function asArray(value) {
+function asArray(value: unknown): unknown[] {
   if (value == null) return [];
   return Array.isArray(value) ? value : [value];
 }
 
-function getResourceId(resource) {
+function getResourceId(resource: unknown): unknown {
   if (!resource || typeof resource !== 'object') return null;
-  return resource.id || resource['@id'] || null;
+  return (resource as Resource).id || (resource as Resource)['@id'] || null;
 }
 
-function isSafeHttpUrl(value) {
+function isSafeHttpUrl(value: unknown): value is string {
   if (!value || typeof value !== 'string') return false;
   try {
     const parsed = new URL(value);
-    return (
-      (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
-      !parsed.username &&
-      !parsed.password
-    );
+    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && !parsed.username && !parsed.password;
   } catch {
     return false;
   }
@@ -131,8 +241,17 @@ function isSafeHttpUrl(value) {
  * Build the Cavage-style signing string from covered headers.
  * Header names MUST be lowercase; order MUST match headers="..." parameter.
  */
-function buildSigningString({ requestTarget, host, date, digest, contentType }, signedHeaders) {
-  const lines = [];
+function buildSigningString(
+  {
+    requestTarget,
+    host,
+    date,
+    digest,
+    contentType
+  }: { requestTarget: string; host: string; date: string; digest: string | null; contentType: string },
+  signedHeaders: string[]
+): string {
+  const lines: string[] = [];
   for (const h of signedHeaders) {
     const hl = h.toLowerCase();
     if (hl === '(request-target)') lines.push(`(request-target): ${requestTarget}`);
@@ -148,7 +267,7 @@ function buildSigningString({ requestTarget, host, date, digest, contentType }, 
   return lines.join('\n');
 }
 
-function signRsaSha256(privateKeyPem, signingString) {
+function signRsaSha256(privateKeyPem: string, signingString: string): string {
   const signer = crypto.createSign('RSA-SHA256');
   signer.update(signingString);
   signer.end();
@@ -172,19 +291,19 @@ const BASE58_CHARS = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz
  * and normalize s to low-S as required by ATProto.
  * DER layout: 0x30 <totalLen> 0x02 <rLen> <r…> 0x02 <sLen> <s…>
  */
-function derToCompact(derBuf) {
+function derToCompact(derBuf: Buffer): Buffer {
   let offset = 2; // skip 0x30 + total-length byte
   if (derBuf[offset++] !== 0x02) throw new Error('DER: expected 0x02 for r');
-  const rLen = derBuf[offset++];
+  const rLen = derBuf[offset++] as number;
   const rBytes = derBuf.slice(offset, offset + rLen);
   offset += rLen;
   if (derBuf[offset++] !== 0x02) throw new Error('DER: expected 0x02 for s');
-  const sLen = derBuf[offset++];
+  const sLen = derBuf[offset++] as number;
   const sBytes = derBuf.slice(offset, offset + sLen);
 
   // Normalize each scalar to exactly 32 bytes.
   // DER may prefix a 0x00 sign byte, which makes length 33.
-  const to32 = bytes => {
+  const to32 = (bytes: Buffer): Buffer => {
     if (bytes.length === 32) return Buffer.from(bytes);
     if (bytes.length > 32) return bytes.slice(bytes.length - 32);
     const out = Buffer.alloc(32);
@@ -208,7 +327,7 @@ function derToCompact(derBuf) {
 /**
  * Encode a Buffer as base58 (Bitcoin alphabet, no checksum).
  */
-function toBase58(buf) {
+function toBase58(buf: Buffer): string {
   if (buf.length === 0) return '';
   let num = BigInt('0x' + buf.toString('hex'));
   let result = '';
@@ -227,7 +346,7 @@ function toBase58(buf) {
  * Format: 'z' + base58( [0xe7, 0x01] + compressedKey )
  * This is the did:key / ATProto standard for secp256k1 public keys.
  */
-function secp256k1PubkeyToMultibase(compressedKeyBytes) {
+function secp256k1PubkeyToMultibase(compressedKeyBytes: Buffer): string {
   return 'z' + toBase58(Buffer.concat([SECP256K1_MULTICODEC, compressedKeyBytes]));
 }
 
@@ -236,7 +355,7 @@ function secp256k1PubkeyToMultibase(compressedKeyBytes) {
  * Node exports SPKI DER with an uncompressed 65-byte point (0x04 x y).
  * Compression: prefix 0x02 (y even) or 0x03 (y odd) + x.
  */
-function getCompressedPublicKey(publicKeyPem) {
+function getCompressedPublicKey(publicKeyPem: string): Buffer {
   const pubKey = crypto.createPublicKey(publicKeyPem);
   const der = pubKey.export({ type: 'spki', format: 'der' });
   // Last 65 bytes of SPKI DER for an uncompressed EC point are 0x04 + x(32) + y(32)
@@ -244,7 +363,7 @@ function getCompressedPublicKey(publicKeyPem) {
   if (raw[0] !== 0x04) throw new Error('Expected uncompressed EC point (0x04 prefix)');
   const x = raw.slice(1, 33);
   const y = raw.slice(33, 65);
-  const prefix = (y[31] & 1) === 0 ? 0x02 : 0x03;
+  const prefix = ((y[31] as number) & 1) === 0 ? 0x02 : 0x03;
   return Buffer.concat([Buffer.from([prefix]), x]);
 }
 
@@ -252,7 +371,7 @@ function getCompressedPublicKey(publicKeyPem) {
  * Sign arbitrary bytes with a secp256k1 private key.
  * Returns the compact signature as a base64url string (ATProto wire format).
  */
-function signSecp256k1(privateKeyPem, dataBytes) {
+function signSecp256k1(privateKeyPem: string, dataBytes: Buffer): string {
   const signer = crypto.createSign('SHA256');
   signer.update(dataBytes);
   signer.end();
@@ -261,7 +380,7 @@ function signSecp256k1(privateKeyPem, dataBytes) {
   return compact.toString('base64url');
 }
 
-function keyPairToMultibase(keyPair) {
+function keyPairToMultibase(keyPair: AtprotoKeyPair | null | undefined): string {
   if (keyPair?.publicKeyMultibase) return keyPair.publicKeyMultibase;
   const publicKeyPem = keyPair?.publicKeyPem || keyPair?.publicKey;
   if (!publicKeyPem) throw new Error('AT public key not available');
@@ -269,12 +388,12 @@ function keyPairToMultibase(keyPair) {
 }
 
 /** A binding is locally managed unless marked external or unmanaged (identitybindings' defaults). */
-function isLocalManagedBinding(binding) {
+function isLocalManagedBinding(binding: IdentityBinding): boolean {
   return binding.atprotoSource !== 'external' && binding.atprotoManaged !== false;
 }
 
 /** Same rule as atproto-provisioning: a managed binding with no ATProto identity yet. */
-function isUnprovisionedManagedBinding(binding) {
+function isUnprovisionedManagedBinding(binding: IdentityBinding): boolean {
   return Boolean(
     isLocalManagedBinding(binding) &&
     !binding.atprotoDid &&
@@ -292,12 +411,12 @@ function isUnprovisionedManagedBinding(binding) {
 // Moleculer Service
 // ============================================================================
 
-module.exports = {
+export const SigningService = {
   name: 'signing',
 
   dependencies: ['api', 'keys', 'activitypub.actor', 'identitybindings', 'auth.account'],
 
-  created() {
+  created(this: SigningThis) {
     // Refuse to start with a formerly published token, and in production with
     // a missing or short ACTIVITYPODS_TOKEN. Elsewhere a missing token leaves the signing API
     // refusing every request.
@@ -316,7 +435,7 @@ module.exports = {
     }
   },
 
-  async started() {
+  async started(this: SigningThis) {
     // Register all internal signing endpoints with the API Gateway.
     // Bearer token auth is enforced inside each handler via this._auth(ctx).
     await this.broker.call('api.addRoute', {
@@ -326,7 +445,7 @@ module.exports = {
         authorization: false,
         authentication: false,
         bodyParsers: { json: { strict: false, limit: this.settings.limits.maxBodyBytes } },
-        onBeforeCall(ctx, route, req) {
+        onBeforeCall(ctx: { meta: SigningMeta }, route: unknown, req: { headers: RequestHeaders }) {
           ctx.meta.$headers = req.headers;
         },
         aliases: {
@@ -348,7 +467,7 @@ module.exports = {
         authorization: false,
         authentication: false,
         bodyParsers: { json: { strict: false } },
-        onBeforeCall(ctx, route, req) {
+        onBeforeCall(ctx: { meta: SigningMeta }, route: unknown, req: { headers: RequestHeaders }) {
           ctx.meta.$headers = req.headers;
         },
         aliases: {
@@ -394,7 +513,7 @@ module.exports = {
         requireDigest: true,
         signContentType: true
       }
-    }
+    } as Record<string, SigningProfile>
   },
 
   actions: {
@@ -422,7 +541,13 @@ module.exports = {
         }
       },
 
-      async handler(ctx) {
+      async handler(
+        this: SigningThis,
+        ctx: SigningContext<{
+          requests: SignRequest[];
+          options?: { maxPerBatch?: number; failClosedIfActorUnknown?: boolean };
+        }>
+      ) {
         this._auth(ctx);
 
         const reqs = ctx.params.requests;
@@ -441,14 +566,14 @@ module.exports = {
         }
 
         // Group by actor for one authoritative account/actor/key resolution per batch.
-        const byActor = new Map();
+        const byActor = new Map<string, SignRequest[]>();
         for (const r of reqs) {
           const a = r?.actorUri || '';
           if (!byActor.has(a)) byActor.set(a, []);
-          byActor.get(a).push(r);
+          (byActor.get(a) as SignRequest[]).push(r);
         }
 
-        const results = [];
+        const results: (SignError | Record<string, unknown>)[] = [];
 
         for (const [actorUri, items] of byActor) {
           const authority = await this._validateLocalActor(ctx, actorUri);
@@ -459,7 +584,12 @@ module.exports = {
             continue;
           }
 
-          const material = await this._resolveActivityPubSigningMaterial(ctx, actorUri, authority.account, authority.actor);
+          const material = await this._resolveActivityPubSigningMaterial(
+            ctx,
+            actorUri,
+            authority.account,
+            authority.actor
+          );
           if (!material.ok) {
             for (const r of items) {
               results.push(this._err(r, material.error, material.message, material.retryable === true));
@@ -505,7 +635,7 @@ module.exports = {
         activity: { type: 'object' }
       },
 
-      async handler(ctx) {
+      async handler(this: SigningThis, ctx: SigningContext<{ actorUri: string; activity: Record<string, unknown> }>) {
         this._auth(ctx);
         if (!isLdSigningEnabled()) {
           return { ok: false, error: { code: 'DISABLED', message: 'LD signing is off', retryable: false } };
@@ -556,7 +686,9 @@ module.exports = {
           if (error instanceof LdSignatureError) {
             return { ok: false, error: { code: error.code, message: error.message, retryable: false } };
           }
-          this.logger.warn(`[Signing] LD signature failed for ${actorUri}: ${error?.message || error}`);
+          this.logger.warn(
+            `[Signing] LD signature failed for ${actorUri}: ${(error as Error | null | undefined)?.message || error}`
+          );
           return { ok: false, error: { code: 'SIGN_FAILED', message: 'LD signature failed', retryable: true } };
         }
       }
@@ -578,7 +710,10 @@ module.exports = {
         handle: { type: 'string', optional: true }
       },
 
-      async handler(ctx) {
+      async handler(
+        this: SigningThis,
+        ctx: SigningContext<{ canonicalAccountId: string; webId?: string; did?: string; handle?: string }>
+      ) {
         this._auth(ctx);
 
         // This endpoint writes a mock identity (did:plc:<slug>, <slug>.test or a caller-chosen DID and
@@ -633,8 +768,16 @@ module.exports = {
           webId
         };
 
-        const commitKey = await ctx.call('keys.generateSecp256k1Key', { webId }, { meta: keyCallMeta });
-        const rotationKey = await ctx.call('keys.generateSecp256k1Key', { webId }, { meta: keyCallMeta });
+        const commitKey = await ctx.call<{ keyRef: string }>(
+          'keys.generateSecp256k1Key',
+          { webId },
+          { meta: keyCallMeta }
+        );
+        const rotationKey = await ctx.call<{ keyRef: string }>(
+          'keys.generateSecp256k1Key',
+          { webId },
+          { meta: keyCallMeta }
+        );
 
         const binding = await ctx.call('identitybindings.upsert', {
           canonicalAccountId,
@@ -666,7 +809,10 @@ module.exports = {
         rev: { type: 'string', min: 1 }
       },
 
-      async handler(ctx) {
+      async handler(
+        this: SigningThis,
+        ctx: SigningContext<{ canonicalAccountId: string; did: string; unsignedCommitBytesBase64: string; rev: string }>
+      ) {
         this._auth(ctx);
 
         const { canonicalAccountId, did, unsignedCommitBytesBase64, rev } = ctx.params;
@@ -690,11 +836,13 @@ module.exports = {
         // A real (DAG-CBOR) commit must move the repository forward: its rev must be after the stored head's.
         if (commitBytes[0] !== 0x7b) await this._assertRevAfterRepoHead(binding.atprotoDid, rev);
 
-        let keyPair;
+        let keyPair: AtprotoKeyPair | null | undefined;
         try {
           keyPair = await ctx.call('keys.getAtprotoKeyPair', { keyRef: binding.atSigningKeyRef });
         } catch (e) {
-          throw new MoleculerError('AT key lookup failed', 500, 'KEY_UNAVAILABLE', { message: e?.message });
+          throw new MoleculerError('AT key lookup failed', 500, 'KEY_UNAVAILABLE', {
+            message: (e as Error | null | undefined)?.message
+          });
         }
         const privateKeyPem = keyPair?.privateKeyPem || keyPair?.privateKey;
         if (!privateKeyPem) {
@@ -706,11 +854,13 @@ module.exports = {
         const resolvedDid = binding.atprotoDid;
         const keyId = `${resolvedDid}#atproto`;
 
-        let signatureBase64Url;
+        let signatureBase64Url: string;
         try {
           signatureBase64Url = signSecp256k1(privateKeyPem, commitBytes);
         } catch (e) {
-          throw new MoleculerError('Commit signing failed', 500, 'SIGNING_FAILED', { message: e?.message });
+          throw new MoleculerError('Commit signing failed', 500, 'SIGNING_FAILED', {
+            message: (e as Error | null | undefined)?.message
+          });
         }
 
         return {
@@ -734,7 +884,10 @@ module.exports = {
         operationBytesBase64: { type: 'string', min: 1 }
       },
 
-      async handler(ctx) {
+      async handler(
+        this: SigningThis,
+        ctx: SigningContext<{ canonicalAccountId: string; did: string; operationBytesBase64: string }>
+      ) {
         this._auth(ctx);
 
         const { canonicalAccountId, did, operationBytesBase64 } = ctx.params;
@@ -766,22 +919,26 @@ module.exports = {
 
         const opBytes = decodeCanonicalBase64(operationBytesBase64, 'operationBytesBase64');
 
-        let keyPair;
-        let signingKeyPair;
+        let keyPair: AtprotoKeyPair | null | undefined;
+        let signingKeyPair: AtprotoKeyPair | null | undefined;
         try {
           keyPair = await ctx.call('keys.getAtprotoKeyPair', { keyRef: binding.atRotationKeyRef });
           signingKeyPair = await ctx.call('keys.getAtprotoKeyPair', { keyRef: binding.atSigningKeyRef });
         } catch (e) {
-          throw new MoleculerError('AT rotation key lookup failed', 500, 'KEY_UNAVAILABLE', { message: e?.message });
+          throw new MoleculerError('AT rotation key lookup failed', 500, 'KEY_UNAVAILABLE', {
+            message: (e as Error | null | undefined)?.message
+          });
         }
 
-        let rotationKeyMultibase;
-        let verificationKeyMultibase;
+        let rotationKeyMultibase: string;
+        let verificationKeyMultibase: string;
         try {
           rotationKeyMultibase = keyPairToMultibase(keyPair);
           verificationKeyMultibase = keyPairToMultibase(signingKeyPair);
         } catch (e) {
-          throw new MoleculerError('PLC public key conversion failed', 500, 'KEY_UNAVAILABLE', { message: e?.message });
+          throw new MoleculerError('PLC public key conversion failed', 500, 'KEY_UNAVAILABLE', {
+            message: (e as Error | null | undefined)?.message
+          });
         }
         assertAuthorizedPlcGenesis({ bytes: opBytes, binding, rotationKeyMultibase, verificationKeyMultibase });
 
@@ -795,11 +952,13 @@ module.exports = {
         const resolvedDid = did;
         const keyId = `${resolvedDid}#atproto-rotation-key`;
 
-        let signatureBase64Url;
+        let signatureBase64Url: string;
         try {
           signatureBase64Url = signSecp256k1(privateKeyPem, opBytes);
         } catch (e) {
-          throw new MoleculerError('PLC op signing failed', 500, 'SIGNING_FAILED', { message: e?.message });
+          throw new MoleculerError('PLC op signing failed', 500, 'SIGNING_FAILED', {
+            message: (e as Error | null | undefined)?.message
+          });
         }
 
         return {
@@ -828,11 +987,20 @@ module.exports = {
         newKeyRef: { type: 'string', optional: true }
       },
 
-      async handler(ctx) {
+      async handler(
+        this: SigningThis,
+        ctx: SigningContext<{
+          canonicalAccountId: string;
+          did: string;
+          operationBytesBase64: string;
+          transition: { kind?: unknown; [key: string]: unknown };
+          newKeyRef?: string;
+        }>
+      ) {
         this._auth(ctx);
 
         const { canonicalAccountId, did, operationBytesBase64, transition, newKeyRef } = ctx.params;
-        if (!PLC_UPDATE_TRANSITIONS.includes(transition?.kind)) {
+        if (!(PLC_UPDATE_TRANSITIONS as readonly unknown[]).includes(transition?.kind)) {
           throw new MoleculerError('PLC transition is not on the allowlist', 403, 'PLC_TRANSITION_NOT_AUTHORIZED');
         }
         const binding = await this._requireManagedBinding(ctx, canonicalAccountId, 'active');
@@ -847,15 +1015,15 @@ module.exports = {
         }
         const opBytes = decodeCanonicalBase64(operationBytesBase64, 'operationBytesBase64');
 
-        let rotationKeyPair;
-        let commitKeyPair;
+        let rotationKeyPair: AtprotoKeyPair | null | undefined;
+        let commitKeyPair: AtprotoKeyPair | null | undefined;
         try {
           rotationKeyPair = await ctx.call('keys.getAtprotoKeyPair', { keyRef: binding.atRotationKeyRef });
           commitKeyPair = await ctx.call('keys.getAtprotoKeyPair', { keyRef: binding.atSigningKeyRef });
         } catch (e) {
           throw new MoleculerError('AT key lookup failed', 500, 'KEY_UNAVAILABLE');
         }
-        let provider;
+        let provider: { rotationKey: string; commitKey: string };
         try {
           provider = {
             rotationKey: `did:key:${keyPairToMultibase(rotationKeyPair)}`,
@@ -876,7 +1044,7 @@ module.exports = {
           ) {
             throw new MoleculerError('A provider key rotation needs a new key of this account', 400, 'INVALID_INPUT');
           }
-          let newKeyPair;
+          let newKeyPair: AtprotoKeyPair | null | undefined;
           try {
             newKeyPair = await ctx.call('keys.getAtprotoKeyPair', { keyRef: newKeyRef });
           } catch (e) {
@@ -886,13 +1054,18 @@ module.exports = {
         }
 
         const current = await this._readPlcState(did);
-        assertAuthorizedPlcUpdate({ bytes: opBytes, current, transition: checkedTransition, provider });
+        assertAuthorizedPlcUpdate({
+          bytes: opBytes,
+          current,
+          transition: checkedTransition as PlcUpdateTransition,
+          provider
+        });
 
         const privateKeyPem = rotationKeyPair?.privateKeyPem || rotationKeyPair?.privateKey;
         if (!privateKeyPem) {
           throw new MoleculerError('AT rotation private key not available', 500, 'KEY_UNAVAILABLE');
         }
-        let signatureBase64Url;
+        let signatureBase64Url: string;
         try {
           signatureBase64Url = signSecp256k1(privateKeyPem, opBytes);
         } catch (e) {
@@ -927,7 +1100,10 @@ module.exports = {
         operationBytesBase64: { type: 'string', min: 1 }
       },
 
-      async handler(ctx) {
+      async handler(
+        this: SigningThis,
+        ctx: SigningContext<{ canonicalAccountId: string; did: string; operationBytesBase64: string }>
+      ) {
         assertRetirementCaller(ctx);
         assertStagingDidRetirementReleased();
         this._auth(ctx);
@@ -942,8 +1118,8 @@ module.exports = {
         }
         const opBytes = decodeCanonicalBase64(operationBytesBase64, 'operationBytesBase64');
 
-        let rotationKeyPair;
-        let rotationKey;
+        let rotationKeyPair: AtprotoKeyPair | null | undefined;
+        let rotationKey: string;
         try {
           rotationKeyPair = await ctx.call('keys.getAtprotoKeyPair', { keyRef: binding.atRotationKeyRef });
           rotationKey = `did:key:${keyPairToMultibase(rotationKeyPair)}`;
@@ -959,14 +1135,15 @@ module.exports = {
           bytes: opBytes,
           current,
           provider: { rotationKey },
-          pdsEndpoint: hostedPdsEndpoint(canonicalAccountId)
+          // null when the provider has no PDS origin: the check then refuses every tombstone.
+          pdsEndpoint: hostedPdsEndpoint(canonicalAccountId) as string
         });
 
         const privateKeyPem = rotationKeyPair?.privateKeyPem || rotationKeyPair?.privateKey;
         if (!privateKeyPem) {
           throw new MoleculerError('AT rotation private key not available', 500, 'KEY_UNAVAILABLE');
         }
-        let signatureBase64Url;
+        let signatureBase64Url: string;
         try {
           signatureBase64Url = signSecp256k1(privateKeyPem, opBytes);
         } catch (e) {
@@ -993,16 +1170,21 @@ module.exports = {
         purpose: { type: 'enum', values: ['commit', 'rotation'] }
       },
 
-      async handler(ctx) {
+      async handler(
+        this: SigningThis,
+        ctx: SigningContext<{ canonicalAccountId: string; purpose: 'commit' | 'rotation' }>
+      ) {
         this._auth(ctx);
 
         const { canonicalAccountId, purpose } = ctx.params;
 
-        let binding;
+        let binding: IdentityBinding | null | undefined;
         try {
           binding = await ctx.call('identitybindings.getByCanonicalAccountId', { canonicalAccountId });
         } catch (e) {
-          throw new MoleculerError('IdentityBinding lookup failed', 500, 'KEY_UNAVAILABLE', { message: e?.message });
+          throw new MoleculerError('IdentityBinding lookup failed', 500, 'KEY_UNAVAILABLE', {
+            message: (e as Error | null | undefined)?.message
+          });
         }
         if (!binding) {
           throw new MoleculerError('IdentityBinding not found', 404, 'ACTOR_NOT_FOUND', { canonicalAccountId });
@@ -1018,11 +1200,13 @@ module.exports = {
           );
         }
 
-        let keyPair;
+        let keyPair: AtprotoKeyPair | null | undefined;
         try {
           keyPair = await ctx.call('keys.getAtprotoKeyPair', { keyRef });
         } catch (e) {
-          throw new MoleculerError('AT key lookup failed', 500, 'KEY_UNAVAILABLE', { message: e?.message });
+          throw new MoleculerError('AT key lookup failed', 500, 'KEY_UNAVAILABLE', {
+            message: (e as Error | null | undefined)?.message
+          });
         }
         const publicKeyPem = keyPair?.publicKeyPem || keyPair?.publicKey;
         if (!publicKeyPem && !keyPair?.publicKeyMultibase) {
@@ -1032,10 +1216,12 @@ module.exports = {
         let publicKeyMultibase = keyPair?.publicKeyMultibase;
         if (!publicKeyMultibase) {
           try {
-            const compressed = getCompressedPublicKey(publicKeyPem);
+            const compressed = getCompressedPublicKey(publicKeyPem as string);
             publicKeyMultibase = secp256k1PubkeyToMultibase(compressed);
           } catch (e) {
-            throw new MoleculerError('Public key conversion failed', 500, 'KEY_UNAVAILABLE', { message: e?.message });
+            throw new MoleculerError('Public key conversion failed', 500, 'KEY_UNAVAILABLE', {
+              message: (e as Error | null | undefined)?.message
+            });
           }
         }
 
@@ -1062,7 +1248,7 @@ module.exports = {
         password: { type: 'string', min: 1 }
       },
 
-      async handler(ctx) {
+      async handler(this: SigningThis, ctx: SigningContext<{ canonicalAccountId: string; password: string }>) {
         this._auth(ctx);
 
         // An unknown account and a wrong password get the same 401, and
@@ -1078,8 +1264,8 @@ module.exports = {
      * The DID's current PLC state, read from the configured directory's audit log and checked. The directory is the
      * one PLC submission uses (APODS_ATPROTO_PLC_DIRECTORY_URL).
      */
-    async _readPlcState(did) {
-      let log;
+    async _readPlcState(this: SigningThis, did: string): Promise<PlcLogState> {
+      let log: unknown;
       try {
         log = await fetchPlcAuditLog({
           directory: resolvePlcDirectory(),
@@ -1089,7 +1275,7 @@ module.exports = {
       } catch (e) {
         throw new MoleculerError('The PLC directory could not be read', 503, 'PLC_DIRECTORY_UNAVAILABLE', {
           retryable: true,
-          reason: e?.message || null
+          reason: (e as Error | null | undefined)?.message || null
         });
       }
       return validatePlcAuditLog(did, log);
@@ -1100,14 +1286,18 @@ module.exports = {
      * repository in this deployment's atproto-repo shards (none deployed, or not created yet) has no head to compare.
      * The head is read without the caller's metadata, so the bearer token is not passed on.
      */
-    async _assertRevAfterRepoHead(did, rev) {
+    async _assertRevAfterRepoHead(this: SigningThis, did: string, rev: string): Promise<void> {
       const broker = this.broker;
       if (!broker || !broker.registry || !hasRepoService(broker)) return;
-      let head;
+      let head: { rev?: unknown } | null | undefined;
       try {
         head = await callRepo(broker, broker, 'getHead', { did });
       } catch (e) {
-        if (e?.type === 'RepoNotFound' || e?.type === 'InvalidDid') return;
+        if (
+          (e as { type?: unknown } | null | undefined)?.type === 'RepoNotFound' ||
+          (e as { type?: unknown } | null | undefined)?.type === 'InvalidDid'
+        )
+          return;
         throw new MoleculerError('Repository head is unavailable', 503, 'REPO_HEAD_UNAVAILABLE', { retryable: true });
       }
       if (typeof head?.rev !== 'string' || !(rev > head.rev)) {
@@ -1122,8 +1312,8 @@ module.exports = {
      * Context loader for LD signatures: bundled activitystreams, security/v1 and identity/v1, plus the contexts
      * this provider itself puts on its activities (served from SemApps' cache). Nothing else is fetched.
      */
-    async _ldContextLoader(ctx) {
-      let allowed = [];
+    async _ldContextLoader(this: SigningThis, ctx: SigningContext): Promise<DocumentLoader> {
+      let allowed: string[] = [];
       try {
         const context = await ctx.call('jsonld.context.get');
         allowed = (Array.isArray(context) ? context : [context]).filter(c => typeof c === 'string');
@@ -1133,13 +1323,16 @@ module.exports = {
       return createContextLoader({
         allowed,
         fallback: async url => {
-          const loaded = await ctx.call('jsonld.document-loader.loadWithCache', { url });
+          const loaded = await ctx.call<{ document?: unknown } | null | undefined>(
+            'jsonld.document-loader.loadWithCache',
+            { url }
+          );
           return loaded?.document;
         }
       });
     },
 
-    _auth(ctx) {
+    _auth(this: SigningThis, ctx: { meta?: SigningMeta }): void {
       const auth = ctx.meta?.$headers?.authorization || ctx.meta?.$headers?.Authorization;
       if (!auth || !String(auth).startsWith('Bearer ')) {
         throw new MoleculerError('Missing bearer token', 401, 'AUTH_FAILED');
@@ -1150,11 +1343,19 @@ module.exports = {
       }
     },
 
-    async _getIdentityBinding(ctx, canonicalAccountId) {
+    async _getIdentityBinding(
+      this: SigningThis,
+      ctx: SigningContext,
+      canonicalAccountId: string
+    ): Promise<IdentityBinding | null> {
       try {
-        return await ctx.call('identitybindings.getByCanonicalAccountId', { canonicalAccountId });
+        return await ctx.call<IdentityBinding | null>('identitybindings.getByCanonicalAccountId', {
+          canonicalAccountId
+        });
       } catch (e) {
-        throw new MoleculerError('IdentityBinding lookup failed', 500, 'KEY_UNAVAILABLE', { message: e?.message });
+        throw new MoleculerError('IdentityBinding lookup failed', 500, 'KEY_UNAVAILABLE', {
+          message: (e as Error | null | undefined)?.message
+        });
       }
     },
 
@@ -1162,7 +1363,12 @@ module.exports = {
      * The account's binding, refused unless it is this account's and locally
      * managed, and (when expectedStatus is given) in that status.
      */
-    async _requireManagedBinding(ctx, canonicalAccountId, expectedStatus) {
+    async _requireManagedBinding(
+      this: SigningThis,
+      ctx: SigningContext,
+      canonicalAccountId: string,
+      expectedStatus: string | null
+    ): Promise<IdentityBinding> {
       const binding = await this._getIdentityBinding(ctx, canonicalAccountId);
       if (!binding) {
         throw new MoleculerError('IdentityBinding not found', 404, 'ACTOR_NOT_FOUND', { canonicalAccountId });
@@ -1182,7 +1388,7 @@ module.exports = {
 
     // Every binding the identity binding store writes has a status. A binding
     // object with none (an in-process fixture) is not refused for it.
-    _assertBindingStatus(binding, expectedStatus) {
+    _assertBindingStatus(this: SigningThis, binding: IdentityBinding, expectedStatus: string): void {
       if (binding.status != null && binding.status !== expectedStatus) {
         throw new MoleculerError(`AT identity binding is not ${expectedStatus}`, 403, 'IDENTITY_BINDING_INACTIVE', {
           status: binding.status
@@ -1190,7 +1396,13 @@ module.exports = {
       }
     },
 
-    _err(r, code, message, retryable) {
+    _err(
+      this: SigningThis,
+      r: SignRequest | null | undefined,
+      code: string,
+      message: string,
+      retryable: boolean
+    ): SignError {
       return {
         requestId: r?.requestId,
         ok: false,
@@ -1202,25 +1414,40 @@ module.exports = {
      * Prove that actorUri is an actor controlled by an account in this exact
      * ActivityPods deployment. Same-host URL shape is never sufficient.
      */
-    async _validateLocalActor(ctx, actorUri) {
+    async _validateLocalActor(this: SigningThis, ctx: SigningContext, actorUri: string): Promise<ActorAuthority> {
       if (!isSafeHttpUrl(actorUri)) {
-        return { ok: false, error: 'INVALID_INPUT', message: 'actorUri must be an HTTP(S) URL without credentials', retryable: false };
+        return {
+          ok: false,
+          error: 'INVALID_INPUT',
+          message: 'actorUri must be an HTTP(S) URL without credentials',
+          retryable: false
+        };
       }
 
-      let account;
+      let account: LocalAccount | null | undefined;
       try {
         account = await ctx.call('auth.account.findByWebId', { webId: actorUri });
       } catch {
-        return { ok: false, error: 'ACTOR_NOT_LOCAL', message: 'local account verification unavailable', retryable: true };
+        return {
+          ok: false,
+          error: 'ACTOR_NOT_LOCAL',
+          message: 'local account verification unavailable',
+          retryable: true
+        };
       }
 
       if (!account || account.webId !== actorUri || !account.username) {
-        return { ok: false, error: 'ACTOR_NOT_LOCAL', message: 'actorUri is not bound to a local ActivityPods account', retryable: false };
+        return {
+          ok: false,
+          error: 'ACTOR_NOT_LOCAL',
+          message: 'actorUri is not bound to a local ActivityPods account',
+          retryable: false
+        };
       }
 
       // Read the actor from its own dataset. Without a dataset SemApps fetches it over HTTP, and the
       // public document presents the key at <actor>#main-key, which no stored key pair names.
-      let actor;
+      let actor: Resource | null | undefined;
       try {
         actor = await ctx.call(
           'activitypub.actor.get',
@@ -1228,11 +1455,21 @@ module.exports = {
           { meta: { ...ctx.meta, dataset: account.username, webId: actorUri } }
         );
       } catch {
-        return { ok: false, error: 'ACTOR_NOT_LOCAL', message: 'local actor verification unavailable', retryable: true };
+        return {
+          ok: false,
+          error: 'ACTOR_NOT_LOCAL',
+          message: 'local actor verification unavailable',
+          retryable: true
+        };
       }
 
       if (!actor || getResourceId(actor) !== actorUri) {
-        return { ok: false, error: 'ACTOR_NOT_LOCAL', message: 'local account does not resolve to the requested ActivityPub actor', retryable: false };
+        return {
+          ok: false,
+          error: 'ACTOR_NOT_LOCAL',
+          message: 'local account does not resolve to the requested ActivityPub actor',
+          retryable: false
+        };
       }
 
       return { ok: true, account, actor };
@@ -1243,13 +1480,24 @@ module.exports = {
      * The private key stays inside ActivityPods; the keyId comes from the
      * signer-controlled public-key linkage, never from the caller.
      */
-    async _resolveActivityPubSigningMaterial(ctx, actorUri, account, actor) {
+    async _resolveActivityPubSigningMaterial(
+      this: SigningThis,
+      ctx: SigningContext,
+      actorUri: string,
+      account: LocalAccount,
+      actor: Resource
+    ): Promise<SigningMaterial> {
       const dataset = String(account?.username || '').trim();
       if (!dataset) {
-        return { ok: false, error: 'KEY_UNAVAILABLE', message: 'local account dataset is unavailable', retryable: false };
+        return {
+          ok: false,
+          error: 'KEY_UNAVAILABLE',
+          message: 'local account dataset is unavailable',
+          retryable: false
+        };
       }
 
-      let keyPairs;
+      let keyPairs: unknown;
       try {
         keyPairs = await ctx.call(
           'keys.getOrCreateWebIdKeys',
@@ -1261,7 +1509,12 @@ module.exports = {
       }
 
       if (!Array.isArray(keyPairs)) {
-        return { ok: false, error: 'KEY_UNAVAILABLE', message: 'RSA key lookup returned an invalid result', retryable: false };
+        return {
+          ok: false,
+          error: 'KEY_UNAVAILABLE',
+          message: 'RSA key lookup returned an invalid result',
+          retryable: false
+        };
       }
 
       const attachedPublicKeyIds = new Set(
@@ -1270,7 +1523,7 @@ module.exports = {
           .filter(id => typeof id === 'string' && id.length > 0)
       );
 
-      const candidates = keyPairs.filter(key => {
+      const candidates = (keyPairs as (RsaKeyPair | null | undefined)[]).filter(key => {
         const keyId = key?.['rdfs:seeAlso'];
         return (
           key &&
@@ -1287,28 +1540,35 @@ module.exports = {
         return {
           ok: false,
           error: 'KEY_UNAVAILABLE',
-          message: candidates.length === 0
-            ? 'no unambiguous actor-controlled RSA signing key is attached to the actor'
-            : 'multiple actor-controlled RSA signing keys are attached to the actor',
+          message:
+            candidates.length === 0
+              ? 'no unambiguous actor-controlled RSA signing key is attached to the actor'
+              : 'multiple actor-controlled RSA signing keys are attached to the actor',
           retryable: false
         };
       }
 
-      const keyPair = candidates[0];
+      // The filter above checked that it exists and that its private key is a non-empty string.
+      const keyPair = candidates[0] as RsaKeyPair;
       // Other servers see this key at <actor>#main-key (ActorMainKeyMiddleware), as Mastodon
       // publishes it; sign with that keyId so servers that only resolve that form (Bonfire) verify us.
       const keyId = mainKeyIdFor(actorUri);
       if (!keyId) {
-        return { ok: false, error: 'KEY_UNAVAILABLE', message: 'actor URI cannot carry a main-key keyId', retryable: false };
+        return {
+          ok: false,
+          error: 'KEY_UNAVAILABLE',
+          message: 'actor URI cannot carry a main-key keyId',
+          retryable: false
+        };
       }
       return {
         ok: true,
         keyId,
-        privateKeyPem: keyPair.privateKeyPem
+        privateKeyPem: keyPair.privateKeyPem as string
       };
     },
 
-    _parseBodyBytes(r) {
+    _parseBodyBytes(this: SigningThis, r: SignRequest | null | undefined): Buffer | null {
       const body = r?.body;
       if (!body) return null;
 
@@ -1317,17 +1577,24 @@ module.exports = {
       return Buffer.from(bytesStr, body?.encoding === 'utf8' ? 'utf8' : 'utf8');
     },
 
-    _validateDateSkew(dateStr) {
+    _validateDateSkew(this: SigningThis, dateStr: string): boolean {
       return isDateWithinSkew(dateStr, this.settings.limits.maxClockSkewSeconds);
     },
 
-    async _signOne(ctx, actorUri, keyId, privateKeyPem, r) {
+    async _signOne(
+      this: SigningThis,
+      ctx: SigningContext,
+      actorUri: string,
+      keyId: string,
+      privateKeyPem: string,
+      r: SignRequest
+    ): Promise<SignError | Record<string, unknown>> {
       try {
         const requestId = r?.requestId;
         const method = normalizeMethod(r?.method);
         const profileName = r?.profile;
 
-        const profile = this.settings.profiles[profileName];
+        const profile = this.settings.profiles[profileName as string];
         if (!profile) {
           return this._err(r, 'PROFILE_NOT_ALLOWED', `unknown profile: ${profileName}`, false);
         }
@@ -1419,7 +1686,7 @@ module.exports = {
           `signature="${signature}"`
         ].join(',');
 
-        const outHeaders = {
+        const outHeaders: Record<string, string> = {
           Date: date,
           Signature: signatureHeader
         };
@@ -1446,8 +1713,10 @@ module.exports = {
           }
         };
       } catch (e) {
-        return this._err(r, 'INTERNAL_ERROR', e?.message || 'signing failed', true);
+        return this._err(r, 'INTERNAL_ERROR', (e as Error | null | undefined)?.message || 'signing failed', true);
       }
     }
   }
 };
+
+export default SigningService;

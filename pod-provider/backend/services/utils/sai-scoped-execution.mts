@@ -1,5 +1,6 @@
 import { compileScopedTransaction, scopedStateReadQuery, scopedRequestOutcomeQuery, scopedRevocationEvidenceQuery, scopedDelegationSlotReadQuery, compileScopedGrantEvidence, compileImmutableScopedGrantCandidate } from './sai-scoped-transaction.mts';
-import type { ScopedDelegationSlot } from './sai-scoped-transaction.mts';
+import type { ScopedDelegationSlot, ScopedRegistryIdentity, ScopedRegistryPrevious } from './sai-scoped-transaction.mts';
+import { scopedRegistrySelectionReadQuery, compileScopedRegistryDiscovery } from './sai-scoped-transaction.mts';
 import type { ScopedAdmissionEpoch } from './sai-scoped-epoch.mts';
 import { readScopedEpoch } from './sai-scoped-epoch.mts';
 import { normalizeResourceAuthorizationBatch } from './sai-v23-policy.mts';
@@ -133,6 +134,81 @@ function readRevision(value: unknown) {
     throw new Error('Malformed managed SAI revision');
   }
   return Number(term.value);
+}
+
+/** Internal authoritative predecessor read. This is NOT a grant discovery
+ * result: a selected envelope may be stale or revoked. The caller must
+ * independently admit owner/dataset and compile the exact conditional
+ * replacement or withdrawal. No writes or caller-provided revision.
+ */
+export async function readScopedRegistrySelection(store:Pick<ScopedStore,'select'>,
+  registration:ScopedRegistryIdentity):Promise<Readonly<ScopedRegistryPrevious>>{
+  const {query,identity}=scopedRegistrySelectionReadQuery(registration);
+  const rows=await store.select(query);
+  if(!Array.isArray(rows)||rows.length>10)throw new Error('Ambiguous scoped registry selection');
+  if(!rows.length)return Object.freeze({revision:0,accessGrantUri:null});
+  const prefix='urn:apods:sai:mutation:v1:';
+  const allowed=new Set([...Object.keys(identity),'revision','selectionStatus','accessGrantUri']);
+  const values=new Map<string,unknown>();
+  for(const row of rows){
+    if(!row||typeof row!=='object')throw new Error('Malformed scoped registry selection');
+    const p=readUri(row.p);
+    const key=p.slice(prefix.length);
+    if(!p.startsWith(prefix)||!allowed.has(key)||values.has(key)||row.o===undefined)
+      throw new Error('Unexpected scoped registry selection');
+    values.set(key,row.o);
+  }
+  for(const [key,expected] of Object.entries(identity))
+    if(readUri(values.get(key))!==expected)throw new Error('Contradictory scoped registry identity');
+  const revision=readRevision(values.get('revision')),status=readTerm(values.get('selectionStatus'));
+  const rawStatus=values.get('selectionStatus') as Record<string,unknown>;
+  if(!revision||!['literal','typed-literal','Literal'].includes(String(status.type))||
+    (status.datatype!==undefined&&status.datatype!==xsd+'string')||rawStatus.language||rawStatus['xml:lang'])
+    throw new Error('Invalid scoped registry selection status');
+  let accessGrantUri:string|null=null;
+  if(status.value==='selected'){
+    accessGrantUri=readUri(values.get('accessGrantUri'));
+    const root=identity.storageRoot+'/sai-access-grant-version-';
+    if(!accessGrantUri.startsWith(root)||!/^[a-f0-9]{64}$/u.test(accessGrantUri.slice(root.length))||values.size!==10)
+      throw new Error('Invalid scoped registry grant identity');
+  }else if(status.value!=='withdrawn'||values.has('accessGrantUri')||values.size!==9)
+    throw new Error('Contradictory scoped registry selection status');
+  return Object.freeze({revision,accessGrantUri});
+}
+
+/** Provider-internal authenticated read composition. authenticate must be
+ * the provider's direct-principal authentication capability, not a request
+ * field, asserted caller URI or impersonation metadata. The resolve callback
+ * must obtain the grant inputs and predecessor from the admitted Pod dataset,
+ * not deserialize a caller-supplied proof. No broker/HTTP route here.
+ */
+export async function discoverCurrentScopedRegistryGrant(
+  authenticate:()=>Promise<{principal:string;dataset:string;owner:string}|null>,
+  resolve:(admission:Readonly<{principal:string;dataset:string;owner:string}>)=>Promise<{
+    store:Pick<ScopedStore,'select'>;items:Parameters<typeof compileScopedRegistryDiscovery>[0];
+    grantedAt:string;registration:ScopedRegistryIdentity;previous:ScopedRegistryPrevious;
+  }|null>){
+  const admitted=await authenticate();
+  if(!admitted||typeof admitted.principal!=='string'||typeof admitted.owner!=='string'||
+    typeof admitted.dataset!=='string'||!/^[a-z0-9][a-z0-9._-]{0,127}$/u.test(admitted.dataset)||
+    ['system','settings'].includes(admitted.dataset))throw new Error('Scoped grant discovery refused');
+  const scope=Object.freeze({principal:admitted.principal,dataset:admitted.dataset,owner:admitted.owner});
+  const resolved=await resolve(scope);
+  if(!resolved||resolved.registration.owner!==scope.owner||
+    ![resolved.registration.owner,resolved.registration.grantee].includes(scope.principal))
+    throw new Error('Scoped grant discovery refused');
+  const plan=compileScopedRegistryDiscovery(resolved.items,resolved.grantedAt,resolved.registration,resolved.previous);
+  // Use a single boolean snapshot of receipt, pointer, current membership,
+  // grant and WebACL, rather than returning the result of a pointer lookup.
+  const rows=await resolved.store.select(plan.outcomeQuery);
+  if(!Array.isArray(rows)||rows.length!==1||!rows[0]||typeof rows[0]!=='object'||
+    !booleanBinding(rows[0],'admitted')||!booleanBinding(rows[0],'recorded')||
+    booleanBinding(rows[0],'absent'))throw new Error('Scoped grant discovery refused');
+  const after=await authenticate();
+  if(!after||after.principal!==scope.principal||after.dataset!==scope.dataset||after.owner!==scope.owner)
+    throw new Error('Scoped grant discovery refused');
+  return Object.freeze({evidenceOnly:true,permissionsChanged:false,owner:plan.owner,grantee:plan.grantee,
+    groupUri:plan.groupUri,revision:plan.revision,accessGrantUri:plan.accessGrantUri,dataGrantUris:plan.dataGrantUris});
 }
 
 /** Exact bounded authoritative slot read. The subsequent resource revision

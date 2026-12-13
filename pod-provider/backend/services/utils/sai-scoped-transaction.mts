@@ -478,7 +478,8 @@ export function compileImmutableScopedGrantCandidate(evidence:Evidence,input:Imm
  * The caller supplies independently admitted same-dataset candidates and a
  * trusted issuance timestamp. No delegated or duplicate-Need grouping yet.
  */
-export function compileImmutableAccessGrantCandidate(items:readonly {evidence:Evidence;input:ImmutableScopedInput}[],grantedAt:string){
+type AccessGrantItems=readonly {evidence:Evidence;input:ImmutableScopedInput}[];
+function immutableAccessGrantParts(items:AccessGrantItems,grantedAt:string){
   if(!Array.isArray(items)||!items.length||items.length>16||typeof grantedAt!=='string'||
     !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/u.test(grantedAt)||
     !Number.isFinite(Date.parse(grantedAt))||new Date(grantedAt).toISOString()!==grantedAt)deny();
@@ -522,7 +523,7 @@ export function compileImmutableAccessGrantCandidate(items:readonly {evidence:Ev
       'FILTER(!sameTerm(?otherEnvelopeTimestamp, '+timestampVar+'))')+' }';
   const recorded=[exactSubject(envelope,recordTriples,g)+exactTimestamp,...copies.map(c=>exactSubject(c.id,c.triples,g))].join('\n');
   const guard=ordered.map(({parts:p})=>'{ '+p.guard+' '+p.recorded+' }').join('\n');
-  return Object.freeze({
+  const plan=Object.freeze({
     accessGrantUri:envelope.slice(1,-1),
     dataGrantUris:Object.freeze(copies.map(c=>c.id.slice(1,-1))),
     update:'INSERT { '+graph(g,statements([...envelopeTriples,...copies.flatMap(c=>c.triples)]))+' } WHERE { '+guard+' '+absent+' }',
@@ -533,6 +534,142 @@ export function compileImmutableAccessGrantCandidate(items:readonly {evidence:Ev
       'BIND(EXISTS { '+recorded+' } AS ?recorded) '+
       'BIND(EXISTS { '+absent+' } AS ?absent) }'
   });
+  return {plan,guard,recorded,owner,root,grantee,group,registrySetUri:first.evidence.registrySetUri};
+}
+export function compileImmutableAccessGrantCandidate(items:AccessGrantItems,grantedAt:string){
+  return immutableAccessGrantParts(items,grantedAt).plan;
+}
+
+export interface ScopedRegistryIdentity {
+  owner:string;storageRoot:string;registrySetUri:string;agentRegistryUri:string;
+  appRegistrationUri:string;grantee:string;groupUri:string;
+}
+export interface ScopedRegistryPrevious {revision:number;accessGrantUri:string|null}
+const selectionGraph='<urn:apods:sai:scoped-registry-selections:v1>';
+function registryIdentity(input:ScopedRegistryIdentity){
+  const owner=checkedIri(input.owner),root=within(owner,input.storageRoot).replace(/\/$/u,'');
+  const registrySet=within(root,input.registrySetUri),agentRegistry=within(root,input.agentRegistryUri);
+  const registration=within(root,input.appRegistrationUri),grantee=checkedIri(input.grantee),group=checkedIri(input.groupUri,true);
+  if(!owner.startsWith('https://')||!grantee.startsWith('https://')||!group.startsWith('https://')||
+    owner===grantee||new Set([registrySet,agentRegistry,registration]).size!==3)deny();
+  const state=term(ns+'registry-selection:'+hash([owner,root,grantee,group]));
+  return {owner,root,registrySet,agentRegistry,registration,grantee,group,state};
+}
+/** One bounded read of the exact managed subject; never filter out damage
+ * and mistake it for an absent predecessor. Identity terms are derived by
+ * the same validation path as the conditional mutation. */
+export function scopedRegistrySelectionReadQuery(input:ScopedRegistryIdentity){
+  const i=registryIdentity(input);
+  return Object.freeze({
+    query:'SELECT ?p ?o WHERE { '+graph(selectionGraph,i.state+' ?p ?o .')+' } LIMIT 11',
+    identity:Object.freeze({owner:i.owner,storageRoot:i.root,registrySetUri:i.registrySet,
+      agentRegistryUri:i.agentRegistry,appRegistrationUri:i.registration,grantee:i.grantee,accessNeedGroup:i.group})
+  });
+}
+function registryMembership(i:ReturnType<typeof registryIdentity>){
+  const o=term(i.owner),rs=term(i.registrySet),ar=term(i.agentRegistry),r=term(i.registration),a=term(i.grantee);
+  const p=(s:string)=>term(interop+s);
+  return [
+    o+' '+p('hasRegistrySet')+' '+rs+' .',
+    rs+' '+rdfType+' '+p('RegistrySet')+' ; '+p('hasAgentRegistry')+' '+ar+' .',
+    ar+' '+rdfType+' '+p('AgentRegistry')+' ; '+p('hasApplicationRegistration')+' '+r+' .',
+    r+' '+rdfType+' '+p('ApplicationRegistration')+' ; '+p('registeredBy')+' '+o+' ; '+p('registeredAgent')+' '+a+' .',
+    'FILTER NOT EXISTS { '+o+' '+p('hasRegistrySet')+' ?otherSet . FILTER(!sameTerm(?otherSet,'+rs+')) }',
+    'FILTER NOT EXISTS { '+rs+' '+p('hasAgentRegistry')+' ?otherAgentRegistry . FILTER(!sameTerm(?otherAgentRegistry,'+ar+')) }',
+    'FILTER NOT EXISTS { '+r+' '+p('registeredBy')+' ?otherOwner . FILTER(!sameTerm(?otherOwner,'+o+')) }',
+    'FILTER NOT EXISTS { '+r+' '+p('registeredAgent')+' ?otherAgent . FILTER(!sameTerm(?otherAgent,'+a+')) }',
+    'FILTER NOT EXISTS { ?otherRegistration '+rdfType+' '+p('ApplicationRegistration')+' ; '+p('registeredBy')+' '+o+' ; '+p('registeredAgent')+' '+a+' . FILTER(!sameTerm(?otherRegistration,'+r+')) }'
+  ].join('\n');
+}
+function registrySelectionPlan(input:ScopedRegistryIdentity,previous:ScopedRegistryPrevious,nextGrant:string|null,live:string){
+  const i=registryIdentity(input);
+  if(!previous||!Number.isSafeInteger(previous.revision)||previous.revision<0||previous.revision>=Number.MAX_SAFE_INTEGER||
+    (previous.revision===0&&previous.accessGrantUri!==null)||previous.accessGrantUri===nextGrant)deny();
+  function accessGrant(uri:string|null){
+    if(uri===null)return null;
+    const value=within(i.root,uri),prefix=i.root+'/sai-access-grant-version-';
+    if(!value.startsWith(prefix)||! /^[a-f0-9]{64}$/u.test(value.slice(prefix.length)))deny();
+    return term(value);
+  }
+  const oldGrant=accessGrant(previous.accessGrantUri),newGrant=accessGrant(nextGrant);
+  const revision=previous.revision+1;
+  const receipt=term(ns+'registry-selection-receipt:'+hash([i.state,revision]));
+  const identity:Triple[]=[
+    [i.state,pred('owner'),term(i.owner)],[i.state,pred('storageRoot'),term(i.root)],
+    [i.state,pred('registrySetUri'),term(i.registrySet)],[i.state,pred('agentRegistryUri'),term(i.agentRegistry)],
+    [i.state,pred('appRegistrationUri'),term(i.registration)],[i.state,pred('grantee'),term(i.grantee)],
+    [i.state,pred('accessNeedGroup'),term(i.group)]
+  ];
+  const state=(rev:number,grant:string|null):Triple[]=>[
+    ...identity,[i.state,pred('revision'),String(rev)],
+    [i.state,pred('selectionStatus'),grant?'"selected"':'"withdrawn"'],
+    ...(grant?[[i.state,pred('accessGrantUri'),grant] as Triple]:[])
+  ];
+  const before=previous.revision===0?[]:state(previous.revision,oldGrant);
+  const after=state(revision,newGrant);
+  const receiptTriples:Triple[]=[
+    ...after.map((t):Triple=>[receipt,t[1],t[2]]),
+    [receipt,pred('selection'),i.state],
+    [receipt,pred('previousRevision'),String(previous.revision)],
+    ...(oldGrant?[[receipt,pred('previousAccessGrantUri'),oldGrant] as Triple]:[])
+  ];
+  const oldExact=exactSubject(i.state,before,selectionGraph),newExact=exactSubject(i.state,after,selectionGraph);
+  const emptyReceipt=exactSubject(receipt,[],selectionGraph),recorded=exactSubject(receipt,receiptTriples,selectionGraph);
+  const ready=oldExact+' '+emptyReceipt+' '+live;
+  const current=newExact+' '+recorded+' '+live;
+  // Existing immutable-outcome executor may be reused: before write only
+  // the exact absent receipt + predecessor admits; after write only exact
+  // receipt + successor admits. A historic receipt cannot restore a pointer.
+  const admitted='{ '+ready+' } UNION { '+current+' }';
+  return Object.freeze({
+    selectionUri:i.state.slice(1,-1),receiptUri:receipt.slice(1,-1),revision,accessGrantUri:nextGrant,
+    update:'DELETE { '+graph(selectionGraph,statements(before))+' } INSERT { '+
+      graph(selectionGraph,statements([...after,...receiptTriples]))+' } WHERE { '+ready+' }',
+    recordedQuery:'ASK WHERE { '+recorded+' }',
+    currentQuery:'ASK WHERE { '+current+' }',
+    outcomeQuery:'SELECT ?admitted ?recorded ?absent WHERE { '+
+      'BIND(EXISTS { '+admitted+' } AS ?admitted) BIND(EXISTS { '+recorded+' } AS ?recorded) '+
+      'BIND(EXISTS { '+emptyReceipt+' } AS ?absent) }'
+  });
+}
+/** Private current-selection index. Exact native Agent Registry membership
+ * and all immutable grant/current ACL evidence are checked in the same
+ * conditional operation. No public LDP link or ACL mutation here: existing
+ * ApplicationRegistration documents may be anonymously readable. A later
+ * authenticated discovery service must re-evaluate currentQuery, not trust
+ * the pointer alone. Previous revision must come from authoritative read.
+ */
+export function compileScopedRegistryReplacement(items:AccessGrantItems,grantedAt:string,
+  registration:ScopedRegistryIdentity,previous:ScopedRegistryPrevious){
+  const p=immutableAccessGrantParts(items,grantedAt),i=registryIdentity(registration);
+  if(p.owner!==i.owner||p.root!==i.root||p.grantee!==i.grantee||p.group!==i.group||
+    p.registrySetUri!==i.registrySet||items.some(({evidence})=>evidence.registrySetUri!==i.registrySet))deny();
+  return registrySelectionPlan(registration,previous,p.plan.accessGrantUri,
+    registryMembership(i)+' '+p.guard+' '+p.recorded);
+}
+/** Reconstruct the exact selection receipt from provider-admitted grant
+ * evidence and the authoritative predecessor. No external caller supplies
+ * a SPARQL query, receipt or arbitrary grant identity. Currentness must
+ * include all live resource ACL, reviewed Need, application membership,
+ * and selection revision guards in a single store snapshot.
+ */
+export function compileScopedRegistryDiscovery(items:AccessGrantItems,grantedAt:string,
+  registration:ScopedRegistryIdentity,previous:ScopedRegistryPrevious){
+  const replacement=compileScopedRegistryReplacement(items,grantedAt,registration,previous);
+  const envelope=compileImmutableAccessGrantCandidate(items,grantedAt);
+  // Reuse the exact replacement outcome predicate, without executing a write.
+  return Object.freeze({outcomeQuery:replacement.outcomeQuery,selectionUri:replacement.selectionUri,
+    revision:replacement.revision,accessGrantUri:envelope.accessGrantUri,
+    dataGrantUris:envelope.dataGrantUris,owner:registration.owner,grantee:registration.grantee,
+    groupUri:registration.groupUri});
+}
+/** Removal-only: no live application registration or old grant required.
+ * Independent owner/dataset admission remains the caller's responsibility.
+ * A tombstone preserves revision monotonicity; history is never deleted.
+ */
+export function compileScopedRegistryWithdrawal(registration:ScopedRegistryIdentity,previous:ScopedRegistryPrevious){
+  if(!previous?.accessGrantUri||previous.revision<1)deny();
+  return registrySelectionPlan(registration,previous,null,'');
 }
 
 /** One authoritative snapshot of revision and requested grantees' managed

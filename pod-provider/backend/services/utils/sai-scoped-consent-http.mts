@@ -34,7 +34,19 @@ export function makeDisposableConsentHttp(factory:()=>Promise<Flow>){
       const flow=await factory();
       return confirm?await flow.commitPublication(scoped,selection,reviewDigest,previous,hasCache):
         await flow.reviewPublication(scoped,selection);
-    }catch{refused();}
+    }catch(error){
+      // The route is already restricted to an isolated test deployment.
+      // Emit only a bounded allowlisted source location for CI diagnosis;
+      // never return the internal error or log request/credential contents.
+      if(process.env.APODS_SAI_SCOPED_CONSENT_DIAGNOSTICS==='confirmed'){
+        const frames=String(error instanceof Error?error.stack:'').split('\n').flatMap(line=>{
+          const match=line.match(/(sai-scoped-(?:consent|endpoint|execution|transaction)\.mts|hosted-sai-document-resolver\.mts|hosted-sai-manifest\.js):(\d+):\d+/u);
+          return match?[match[1]+':'+match[2]]:[];
+        }).slice(0,5);
+        console.warn(JSON.stringify({proof:'disposable-scoped-consent-refusal',phase:confirm?'confirm':'review',frames}));
+      }
+      refused();
+    }
     finally{pending--;}
   };
 }

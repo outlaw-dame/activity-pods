@@ -22,6 +22,7 @@ services:
       APODS_SAI_NATIVE_MEMBERSHIP_PROBE: 'confirmed'
       APODS_SAI_SCOPED_ENDPOINT_DISPOSABLE: 'confirmed'
       APODS_SAI_SCOPED_CONSENT_HTTP_DISPOSABLE: 'confirmed'
+      APODS_SAI_SCOPED_CONSENT_DIAGNOSTICS: 'confirmed'
       # This legacy native ID-token acceptance is not hosted strict DPoP.
       APODS_SOLID_OIDC_DPOP_ENFORCE_ENABLED: 'false'
       PROVIDER_COLLECTIVES_APPROVED_APPS: 'https://app-e2e.test:3443/app'

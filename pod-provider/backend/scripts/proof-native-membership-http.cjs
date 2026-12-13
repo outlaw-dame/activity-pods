@@ -309,6 +309,30 @@ async function proveHostedScopedConsentHttp({scoped,ownerToken,appToken,app}) {
     const remote=await fetch(app,{headers:{accept:'application/ld+json'},redirect:'error',signal:AbortSignal.timeout(10000)});
     assert.equal(remote.status,200);
     assert.equal(await remote.text(),fixture.appDocument,'Independent hosted fixture was not selected');
+    // Independently qualify the actual provider-owned document resolver
+    // before calling the HTTP composition. Do not print remote documents,
+    // credential material or arbitrary error messages.
+    const {createHostedRequirementsResolver}=require('../candidates/hosted-sai-document-resolver.mts');
+    const resolve=createHostedRequirementsResolver({appUri:app,returnUri:'https://app-e2e.test:3443/callback',
+      allowedShapeOrigins:[new URL(process.env.SEMAPPS_SHAPE_REPOSITORY_URL).origin],
+      allowedSpecialRights:['apods:CreateGroup','apods:ReadGroups','apods:ManageMembers'],trustedContexts:{}});
+    let manifest;
+    try { manifest=await resolve(app); }
+    catch(error) {
+      const frames=String(error?.stack||'').split('\n').flatMap(line=>{
+        const match=line.match(/(hosted-sai-document-resolver\.mts|hosted-sai-manifest\.js):(\d+):\d+/u);
+        return match?[match[1]+':'+match[2]]:[];
+      }).slice(0,5);
+      console.error(JSON.stringify({proof:'hosted-scoped-resolver-preflight',ok:false,frames}));
+      throw Error('Hosted scoped resolver preflight refused');
+    }
+    const group=manifest.groups.find(row=>row.uri===fixture.group);
+    assert.equal(group?.necessity,'optional');
+    assert.equal(group?.needs.length,1);
+    assert.equal(group.needs[0].uri,fixture.need);
+    assert.equal(group.needs[0].shapeTreeUri,e.shapeTreeUri);
+    assert.deepEqual(group.needs[0].accessModes,['acl:Read']);
+    console.log(JSON.stringify({proof:'hosted-scoped-resolver-preflight',ok:true}));
     const reviewed=await post('review',ownerToken,request);
     assert.equal(reviewed.status,200,'Hosted owner review refused: '+JSON.stringify(reviewed.data).slice(0,300));
     assert.equal(reviewed.cache,'no-store');

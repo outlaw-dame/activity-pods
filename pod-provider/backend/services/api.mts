@@ -58,7 +58,10 @@ export const ApiService = {
     cors: {
       origin: '*',
       methods: ['GET', 'PUT', 'PATCH', 'POST', 'DELETE', 'HEAD', 'OPTIONS'],
-      exposedHeaders: '*'
+      exposedHeaders: '*',
+      // Every authenticated read from the web app is a CORS request with a preflight. Letting the browser keep the
+      // preflight answer for 10 minutes (Safari's ceiling) saves one round trip per request after the first.
+      maxAge: 600
     },
     routes: [
       {

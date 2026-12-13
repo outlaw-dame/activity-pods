@@ -1,4 +1,4 @@
-import { presentActivityStreamsActor, presentMainKey } from '../utils/activitypub-main-key.mts';
+import { mainKeyIdFor, presentActivityStreamsActor, presentMainKey } from '../utils/activitypub-main-key.mts';
 
 type ActionHandler = (ctx: unknown) => unknown;
 
@@ -50,11 +50,79 @@ const presentResult = (result: unknown, activityStreams: boolean): unknown => {
   return activityStreams ? presentActivityStreamsActor(presented) : presented;
 };
 
+const RSA_KEY_TYPE = 'https://www.w3.org/ns/auth/rsa#RSAKey';
+const PUBLIC_KEY_TERMS = ['publicKey', 'sec:publicKey', 'https://w3id.org/security#publicKey'];
+
+type JsonRecord = Record<string, unknown>;
+interface WriteContext {
+  params?: { resource?: unknown; body?: unknown; webId?: unknown } | null;
+  meta?: Record<string, unknown> | null;
+  call(action: string, params: Record<string, unknown>, opts?: object): Promise<unknown>;
+}
+interface Logger {
+  warn?: (message: string, meta?: Record<string, unknown>) => void;
+}
+
+const asArray = (value: unknown): unknown[] => (value == null ? [] : Array.isArray(value) ? value : [value]);
+const idOf = (value: unknown): string | null => {
+  if (typeof value === 'string') return value;
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    const id = (value as JsonRecord).id ?? (value as JsonRecord)['@id'];
+    return typeof id === 'string' ? id : null;
+  }
+  return null;
+};
+
+/**
+ * The key references SemApps keeps for an actor: what its stored WebID names, or, when that only names the
+ * presented `<actor>#main-key` (a document saved before this guard existed), the public key each of the actor's
+ * RSA key pairs points to with rdfs:seeAlso.
+ */
+async function storedKeyRefs(ctx: WriteContext, actorUri: string, mainKeyId: string): Promise<string[]> {
+  const stored = (await ctx.call('ldp.resource.get', {
+    resourceUri: actorUri,
+    accept: 'application/ld+json',
+    webId: 'system'
+  })) as JsonRecord | null;
+  const fromStore = PUBLIC_KEY_TERMS.flatMap(term => asArray(stored?.[term]).map(idOf)).filter(
+    (id): id is string => !!id && id !== mainKeyId
+  );
+  if (fromStore.length > 0) return [...new Set(fromStore)];
+  const keyPairs = asArray(await ctx.call('keys.getByType', { keyType: RSA_KEY_TYPE, webId: actorUri }));
+  const fromKeys = keyPairs
+    .flatMap(pair => asArray((pair as JsonRecord | null)?.['rdfs:seeAlso']).map(idOf))
+    .filter((id): id is string => !!id && id !== mainKeyId);
+  return [...new Set(fromKeys)];
+}
+
+/**
+ * Puts back the stored key reference when a written actor document names the presented `<actor>#main-key`.
+ * Returns the document unchanged when it does not.
+ */
+async function restoreKeyRefs(ctx: WriteContext, resource: JsonRecord): Promise<JsonRecord> {
+  const actorUri = idOf(resource);
+  const mainKeyId = mainKeyIdFor(actorUri);
+  if (!actorUri || !mainKeyId) return resource;
+  const terms = PUBLIC_KEY_TERMS.filter(term => asArray(resource[term]).some(key => idOf(key) === mainKeyId));
+  if (terms.length === 0) return resource;
+
+  const refs = await storedKeyRefs(ctx, actorUri, mainKeyId);
+  const restored: JsonRecord = { ...resource };
+  for (const term of terms) {
+    const kept = asArray(resource[term]).filter(key => idOf(key) !== mainKeyId);
+    const value = [...kept, ...refs.filter(ref => !kept.some(key => idOf(key) === ref))];
+    if (value.length === 0) delete restored[term];
+    else restored[term] = value.length === 1 ? value[0] : value;
+  }
+  return restored;
+}
+
 /**
  * Presents a Pod's actor document to other servers with its key at
- * `<actor>#main-key`, as Mastodon does (see utils/activitypub-main-key.mts).
+ * `<actor>#main-key`, as Mastodon does (see utils/activitypub-main-key.mts),
+ * and undoes that presentation when the document is written back.
  *
- * Only `ldp.api.get`, the HTTP read of a resource, is rewritten: internal
+ * Read: only `ldp.api.get`, the HTTP read of a resource, is rewritten: internal
  * callers (webid.get, keys.*, the signer) keep seeing SemApps' own key
  * resource, which they match against `rdfs:seeAlso`. For an
  * `application/activity+json` request, ldp.api.get returns the document as a
@@ -64,10 +132,49 @@ const presentResult = (result: unknown, activityStreams: boolean): unknown => {
  * do, also gets a single ActivityStreams actor type and the security context
  * (presentActivityStreamsActor); a plain JSON-LD or Turtle read, as Solid
  * clients make, keeps its full typing.
+ *
+ * Write: a client that reads the actor over HTTP and saves it back (the profile
+ * pages do: they PUT the whole document) would otherwise store
+ * `sec:publicKey <actor>#main-key`. SemApps keeps only the actor's own triples
+ * on a PUT, so the key's PEM is dropped and the WebID ends up naming a key that
+ * does not exist: every signature for that actor then fails, and each failed key
+ * read is retried. So `ldp.resource.put` turns `<actor>#main-key` back into the
+ * stored key reference before SemApps writes. A document already saved that way
+ * is repaired on its next save, from the actor's key pairs.
  */
-export const ActorMainKeyMiddleware = () => ({
+export const ActorMainKeyMiddleware = (options: { logger?: Logger } = {}) => ({
   name: 'ActorMainKeyMiddleware',
+  created(broker: { getLogger?: (name: string) => Logger }) {
+    if (!options.logger) options.logger = broker?.getLogger?.('ActorMainKey');
+  },
   localAction(next: ActionHandler, action: { name: string }) {
+    if (action.name === 'ldp.resource.put') {
+      return async (rawCtx: unknown) => {
+        const ctx = rawCtx as WriteContext;
+        const params = ctx.params;
+        if (params && params.resource && typeof params.resource === 'object' && !Array.isArray(params.resource)) {
+          const restored = await restoreKeyRefs(ctx, params.resource as JsonRecord);
+          if (restored !== params.resource) {
+            ctx.params = { ...params, resource: restored };
+            options.logger?.warn?.('Restored the stored key reference on an actor write that named <actor>#main-key', {
+              actorUri: idOf(restored)
+            });
+          }
+        } else if (params && typeof params.body === 'string' && params.body.trimStart().startsWith('{')) {
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(params.body);
+          } catch {
+            parsed = null;
+          }
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            const restored = await restoreKeyRefs(ctx, parsed as JsonRecord);
+            if (restored !== parsed) ctx.params = { ...params, body: JSON.stringify(restored) };
+          }
+        }
+        return next(rawCtx);
+      };
+    }
     if (action.name !== 'ldp.api.get') return next;
     return async (ctx: unknown) => {
       const result = await next(ctx);

@@ -49,7 +49,7 @@ const PublicProfileWarning = () => {
 const ShowPublicProfileButton = ({ actorUri, preferredUsername, ...props }) => {
   const to = getPublicProfilePath(actorUri, preferredUsername);
   return (
-    <Button label="ra.action.show" to={to} disabled={!to} {...props}>
+    <Button label="ra.action.show" component={Link} to={to} disabled={!to} {...props}>
       <VisibilityIcon />
     </Button>
   );

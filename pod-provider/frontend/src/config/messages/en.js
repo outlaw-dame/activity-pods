@@ -109,6 +109,7 @@ module.exports = {
       profile_metadata: 'Profile fields',
       profile_metadata_field: 'Field',
       author_attribution: 'Author attribution domains',
+      discoverable: 'Discoverable',
       email: 'Email address',
       password: 'Password',
       addresses: 'My addresses',
@@ -236,6 +237,8 @@ module.exports = {
         'Add profile fields like pronouns, website or portfolio links. Link fields may include rel=me for verification.',
       author_attribution:
         'Allow websites to credit your fediverse profile in link previews. Enter bare domains like example.com.',
+      discoverable:
+        'Your profile can be suggested to people, your public posts can show up in search, and relays can share them with other servers. Turn this off to keep them out.',
       public_profile_view: 'You are viewing your public profile, visible by everyone',
       private_profile_view: 'You are viewing your private profile, visible only by your contacts',
       create_group: 'Please select on the list below the provider that you wish to use to create your group',

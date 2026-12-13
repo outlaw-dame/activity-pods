@@ -12,8 +12,10 @@
  *    normalized signal on ctx.meta.searchConsent for downstream consumers.
  *
  * 3. ACTOR READS (activitypub.actor.get / activitypub.actor.getProfile)
- *    Normalizes actor-level searchableBy / indexable output and explicitly
- *    defaults missing actor consent to indexable: false for AP consumers.
+ *    Normalizes actor-level searchableBy / indexable / discoverable output.
+ *    Our own accounts are discoverable and indexable unless their owner
+ *    turned Discoverable off (opt-out); remote actors with no stated consent
+ *    default to indexable: false (FEP-5feb).
  */
 import {
   injectSearchableBy,
@@ -102,7 +104,19 @@ const attachSearchConsentMeta = async (ctx: SearchConsentContext, activity: Json
   ctx.meta.searchConsent = resolvePublicSearchConsent(obj, { attributedToActor });
 };
 
-export const SearchConsentMiddleware = () => ({
+/** True when the actor's id is on this provider's own origin (its base URL). */
+export const isLocalActorDocument = (actor: unknown, baseUrl: string | undefined): boolean => {
+  if (!baseUrl || !actor || typeof actor !== 'object' || Array.isArray(actor)) return false;
+  const id = (actor as JsonRecord).id ?? (actor as JsonRecord)['@id'];
+  if (typeof id !== 'string') return false;
+  try {
+    return new URL(id).origin === new URL(baseUrl).origin;
+  } catch {
+    return false;
+  }
+};
+
+export const SearchConsentMiddleware = ({ baseUrl = process.env.SEMAPPS_HOME_URL }: { baseUrl?: string } = {}) => ({
   name: 'SearchConsentMiddleware',
 
   localAction: (next: ActionHandler, action: { name: string }) => {
@@ -135,7 +149,7 @@ export const SearchConsentMiddleware = () => ({
       const result = await next(ctx);
 
       if (shouldNormalizeActorResult && result && typeof result === 'object') {
-        return normalizeActorSearchConsentForOutput(result);
+        return normalizeActorSearchConsentForOutput(result, { local: isLocalActorDocument(result, baseUrl) });
       }
 
       return result;

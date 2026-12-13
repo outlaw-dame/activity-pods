@@ -18,6 +18,9 @@
  *                    own apods: namespace; the federation sidecar reads it
  *                    to set `presentation: "gif"` on Bluesky video embeds.
  *
+ * The same toot: prefix also carries the actor's discoverable and indexable
+ * flags (the Discoverable setting on the public profile).
+ *
  * focalPoint (toot:focalPoint) is an ordered pair that Mastodon defines as an
  * RDF list; it is left out until list storage is verified on both triple
  * stores.
@@ -33,6 +36,10 @@ export const mediaTerms = {
   jsonldContext: {
     toot: TOOT,
     blurhash: 'toot:blurhash',
+    // Actor search consent (Mastodon's spellings). Without these the Discoverable setting on the public profile
+    // would map to a blank-node predicate and be dropped when stored.
+    discoverable: { '@id': 'toot:discoverable', '@type': 'http://www.w3.org/2001/XMLSchema#boolean' },
+    indexable: { '@id': 'toot:indexable', '@type': 'http://www.w3.org/2001/XMLSchema#boolean' },
     digestMultibase: { '@id': `${SEC}digestMultibase`, '@type': `${SEC}multibase` },
     // A plain string ("gif"); no @type, so it is stored as xsd:string.
     presentation: { '@id': PRESENTATION }

@@ -14,7 +14,9 @@ const { createScopedConsentFixture } = require('./fixtures/sai-scoped-consent-ap
 const port = Number(process.env.G1_E2E_HTTPS_PORT || 3443);
 const { createLocalSignupApp } = require('../candidates/local-signup-app');
 const { appDocument, needDocument, oidcDocument } = createLocalSignupApp(port);
-const fixture = createScopedConsentFixture(port, appDocument);
+// This gateway may also be used by other disposable tests on alternate
+// ports; only the exact G1 fixture origin supports scoped consent.
+const fixture = port === 3443 ? createScopedConsentFixture(port, appDocument) : null;
 const fixtureMarker = path.join(path.dirname(process.env.G1_E2E_CERT), 'scoped-consent-fixture', 'active');
 function resource(res, body) {
   res.writeHead(200, {
@@ -42,12 +44,12 @@ const proxy = https.createServer({
           'https://www.w3.org/ns/solid/oidc-context.jsonld') {
         return resource(res, oidcDocument);
       }
-      return resource(res, fs.existsSync(fixtureMarker) ? fixture.appDocument : appDocument);
+      return resource(res, fixture && fs.existsSync(fixtureMarker) ? fixture.appDocument : appDocument);
     }
     if (pathname === '/access-need') return resource(res, needDocument);
     // The optional Need exists only during the isolated post-enrollment
     // owner-confirmation proof. No network endpoint can enable this fixture.
-    if (fs.existsSync(fixtureMarker) && fixture.documents.has(pathname)) {
+    if (fixture && fs.existsSync(fixtureMarker) && fixture.documents.has(pathname)) {
       return resource(res, fixture.documents.get(pathname));
     }
     // Only the disposable gateway exposes hostile resolver responses.

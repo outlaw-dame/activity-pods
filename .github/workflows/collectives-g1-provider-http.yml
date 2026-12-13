@@ -13,6 +13,7 @@ on:
       - 'pod-provider/backend/scripts/fixtures/sai-scoped-consent-app.cjs'
       - 'pod-provider/backend/services/utils/sai-scoped-consent-http.mts'
       - 'pod-provider/backend/services/utils/sai-scoped-consent.mts'
+      - 'pod-provider/backend/tests/hosted-sai-document-resolver-node.test.cjs'
       - 'pod-provider/backend/services/sai/data-registrations.mts'
       - 'pod-provider/backend/services/utils/sai-native-membership.mts'
       - 'pod-provider/backend/services/utils/sai-scoped-endpoint.mts'

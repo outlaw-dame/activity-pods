@@ -187,11 +187,24 @@ export function makeResolver(options: ResolverOptions, read: ReadDocument) {
       cached.set(key, result);
       return result;
     }
-    async function node(address: string, allowedOrigins: Set<string>) {
+    async function subjectRows(address: string, allowedOrigins: Set<string>): Promise<Row[]> {
       if (!allowedOrigins.has(new URL(uri(address, true)).origin)) refuse();
       const graph = await document(address, 'application');
       if (!Array.isArray(graph) || graph.length > 128) refuse();
-      return one(graph.map(object).filter(row => row['@id'] === address));
+      return graph.map(object).filter(row => row['@id'] === address);
+    }
+    async function node(address: string, allowedOrigins: Set<string>) {
+      return one(await subjectRows(address, allowedOrigins));
+    }
+    // RDF shape repositories may serialize one subject as several node
+    // fragments (e.g. one sh:property per fragment). This resolver only
+    // consumes the target-class assertion, not arbitrary SHACL execution.
+    // Require exactly one targetClass assertion across all fragments; keep
+    // strict single-node semantics for application, Need and group documents.
+    async function shapeTargetClass(address: string): Promise<string> {
+      const rows = await subjectRows(address, shapeOrigins);
+      if (!rows.length) refuse();
+      return one(rows.flatMap(row => ids(row, SH + 'targetClass')));
     }
     const appOrigins = new Set([origin]);
     const profile = await node(app, appOrigins);
@@ -226,8 +239,7 @@ export function makeResolver(options: ResolverOptions, read: ReadDocument) {
         const shapeTreeUri = one(ids(need, I + 'registeredShapeTree'));
         const tree = await node(shapeTreeUri, shapeOrigins);
         const shapeUri = one(ids(tree, ST + 'shape'));
-        const shape = await node(shapeUri, shapeOrigins);
-        const classUri = one(ids(shape, SH + 'targetClass'));
+        const classUri = await shapeTargetClass(shapeUri);
         needs.push({ uri: needUri, shapeTreeUri, shapeUri, classUri,
           accessModes: enums(need, I + 'accessMode', ACL, 'acl:'), scope: 'interop:All' });
       }

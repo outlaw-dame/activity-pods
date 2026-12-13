@@ -77,3 +77,12 @@ test('ambiguous JSON members refuse before consent, including escaped aliases',a
  const resolve=makeResolver(options,async(uri,mode)=>JSON.stringify(f.docs.get(mode+' '+uri)));
  assert.equal((await resolve(app)).appUri,app);
 });
+
+test('RDF shape fragments preserve one exact class assertion without relaxing application document admission',async()=>{
+ const f=fixture();
+ const rows=f.docs.get('application '+shape.split('#')[0]);
+ rows.push({'@id':shape,[SH+'property']:[ref('https://shapes.example/property')]});
+ assert.equal((await f.resolve(app)).groups[0].needs[0].classUri,'http://xmlns.com/foaf/0.1/Person');
+ rows.push({'@id':shape,[SH+'targetClass']:[ref('http://xmlns.com/foaf/0.1/Person')]});
+ await assert.rejects(f.resolve(app),{code:'ENROLLMENT_REQUIREMENTS_INVALID'});
+});

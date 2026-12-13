@@ -419,7 +419,7 @@ async function readScopedProvenance(store:Pick<ScopedStore,'select'>,owner:strin
  */
 export async function runReviewedScopedGrantPublication(store:ScopedStore,
   items:Parameters<typeof compileReviewedScopedGrantPublication>[0],registration:ScopedRegistryIdentity,
-  previous:ScopedRegistryPrevious,now:()=>string=()=>new Date().toISOString()){
+  previous:ScopedRegistryPrevious,now:()=>string=()=>new Date().toISOString(),recoveryOnly=false){
   interface Result {outcome:Exclude<ImmutableCandidateOutcome,'ready'>;accessGrantUri?:string;dataGrantUris?:readonly string[];revision?:number}
   const failure:Result={outcome:'reconciliation-required'};
   const result=(outcome:Exclude<ImmutableCandidateOutcome,'ready'>,plan:ReturnType<typeof compileReviewedScopedGrantPublication>):Result=>
@@ -441,6 +441,7 @@ export async function runReviewedScopedGrantPublication(store:ScopedStore,
     };
     const before=await readTimestamp();
     if(before!==null)return await recover(before);
+    if(recoveryOnly)return {outcome:'not-admitted' as const};
     const outcome=await executeImmutableCandidate(store,initial);
     if(outcome==='recorded-current')return result(outcome,initial);
     // A competing timestamp can make the exact receipt appear recorded

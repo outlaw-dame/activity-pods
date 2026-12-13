@@ -1,11 +1,11 @@
 import { Errors } from 'moleculer';
 import { MIME_TYPES } from '@semapps/mime-types';
 import { exactNativeAppRegistration, normalizeResourceAuthorizationBatch, resolveNativeRegistrationOwner } from './sai-v23-policy.mts';
-import { runScopedRequest, readScopedRevocationEvidence, readScopedGrantEvidence, discoverDurableScopedRegistryGrant } from './sai-scoped-execution.mts';
+import { runScopedRequest, readScopedRevocationEvidence, readScopedGrantEvidence, discoverDurableScopedRegistryGrant, readScopedRegistrySelection, readScopedRequestOutcome, runReviewedScopedGrantPublication } from './sai-scoped-execution.mts';
 import { nativeMembershipWhere, checkedIri, within } from './sai-native-membership.mts';
 import { readScopedEpoch } from './sai-scoped-epoch.mts';
 import type { ScopedAdmissionEpoch } from './sai-scoped-epoch.mts';
-import type { ApprovedScopedNeed } from './sai-scoped-transaction.mts';
+import type { ApprovedScopedNeed, ScopedRegistryPrevious } from './sai-scoped-transaction.mts';
 
 import { nativeScopedEndpointEnabled, disposableOrigin as origin, disposableApp } from './sai-scoped-release.mts';
 export { nativeScopedEndpointEnabled } from './sai-scoped-release.mts';
@@ -83,22 +83,70 @@ export async function discoverNativeScopedRegistry(ctx:EndpointContext) {
       return {principal:owner,owner,dataset};
     };
     return await discoverDurableScopedRegistryGrant(authenticate,async scope=>{
-      const {owner,dataset}=scope;
-      const store=scopedReader(ctx,dataset);
-      const epoch=await readScopedEpoch(store,owner,disposableApp);
-      if(epoch?.status!=='open')refused();
-      const app=exactNativeAppRegistration(await ctx.call('app-registrations.getForAgent',
-        {agentUri:disposableApp,podOwner:owner},opts),owner,disposableApp);
-      if(!app)refused();
-      const storageRoot=within(owner,await ctx.call('solid-storage.getUrl',{webId:owner},opts));
-      const registrySetUri=within(storageRoot,await ctx.call('registry-set.getResourceUri',{webId:owner},opts));
-      const agentRegistryUri=within(storageRoot,await ctx.call('agent-registry.getResourceUri',{webId:owner},opts));
-      const appRegistrationUri=within(storageRoot,app.id??app['@id']);
-      if(ctx.meta.dataset!==dataset)refused();
-      return {store,requiredEpoch:epoch.token,registration:{owner,storageRoot,registrySetUri,agentRegistryUri,
-        appRegistrationUri,grantee:disposableApp,groupUri}};
+      return resolveNativeScopedRegistryContext(ctx,scope.owner,scope.dataset,groupUri);
     });
   }catch{refused();}
+}
+
+/** Shared provider-derived native registry identities. No raw registry
+ * identifiers supplied by the external caller. */
+async function resolveNativeScopedRegistryContext(ctx:EndpointContext,owner:string,dataset:string,groupUri:string){
+  if(new URL(checkedIri(groupUri,true)).origin!==new URL(disposableApp).origin)refused();
+  const store=scopedReader(ctx,dataset);
+  const epoch=await readScopedEpoch(store,owner,disposableApp);
+  if(epoch?.status!=='open')refused();
+  const app=exactNativeAppRegistration(await ctx.call('app-registrations.getForAgent',
+    {agentUri:disposableApp,podOwner:owner},opts),owner,disposableApp);
+  if(!app)refused();
+  const storageRoot=within(owner,await ctx.call('solid-storage.getUrl',{webId:owner},opts));
+  const registrySetUri=within(storageRoot,await ctx.call('registry-set.getResourceUri',{webId:owner},opts));
+  const agentRegistryUri=within(storageRoot,await ctx.call('agent-registry.getResourceUri',{webId:owner},opts));
+  const appRegistrationUri=within(storageRoot,app.id??app['@id']);
+  if(ctx.meta.dataset!==dataset)refused();
+  return {store,requiredEpoch:epoch.token,registration:{owner,storageRoot,registrySetUri,agentRegistryUri,
+    appRegistrationUri,grantee:disposableApp,groupUri}};
+}
+export async function readNativeScopedPublicationContext(ctx:EndpointContext,context:ScopedConsentContext,groupUri:string){
+  noStore(ctx);
+  if(!nativeScopedEndpointEnabled())refused();
+  const {owner,dataset}=await admitScopedOwner(ctx);
+  if(owner!==context.owner||dataset!==context.dataset)refused();
+  const {store,registration,requiredEpoch}=await resolveNativeScopedRegistryContext(ctx,owner,dataset,groupUri);
+  if(requiredEpoch!==context.epoch||registration.storageRoot!==context.evidence.storageRoot||
+    registration.registrySetUri!==context.evidence.registrySetUri)refused();
+  const previous=await readScopedRegistrySelection(store,registration);
+  if(await resolveNativeRegistrationOwner(ctx)!==owner||ctx.meta.dataset!==dataset)refused();
+  return Object.freeze({registration:Object.freeze(registration),previous});
+}
+/** The reviewed ACL receipt must be current before publication. The
+ * predecessor is the exact original reviewed one, not a fresh read that
+ * would turn a recovery into a new replacement. This internal capability
+ * does not accept caller-supplied registry identities or SPARQL. */
+export async function publishNativeScopedConsent(ctx:EndpointContext,context:ScopedConsentContext,
+  approvedNeed:ApprovedScopedNeed,previous:ScopedRegistryPrevious,recoveryOnly=false){
+  noStore(ctx);
+  if(!nativeScopedEndpointEnabled()||!approvedNeed.reviewDigest)refused();
+  const {owner,dataset}=await admitScopedOwner(ctx);
+  if(owner!==context.owner||dataset!==context.dataset)refused();
+  const {store:reader,registration,requiredEpoch}=await resolveNativeScopedRegistryContext(ctx,owner,dataset,approvedNeed.groupUri);
+  if(requiredEpoch!==context.epoch||registration.storageRoot!==context.evidence.storageRoot||
+    registration.registrySetUri!==context.evidence.registrySetUri)refused();
+  const store={...reader,update:async(query:string)=>{
+    if(await resolveNativeRegistrationOwner(ctx)!==owner||ctx.meta.dataset!==dataset)refused();
+    return ctx.call('triplestore.update',{query,dataset,webId:'system',accept:MIME_TYPES.JSON},opts);
+  }};
+  const admissionEpochs=[{grantee:disposableApp,token:context.epoch}];
+  const request={expectedRevision:context.expectedRevision,operationId:context.operationId,
+    desired:context.desired,admissionEpochs,approvedNeed};
+  if(await readScopedRequestOutcome(store,context.evidence,request)!=='committed-current')
+    return {outcome:'not-admitted' as const};
+  const desired=context.desired[0];
+  if(context.desired.length!==1||!desired||desired.grantee!==disposableApp||!desired.accessModes.length)refused();
+  const result=await runReviewedScopedGrantPublication(store,[{evidence:context.evidence,input:{
+    revision:context.expectedRevision+1,grantee:disposableApp,accessModes:desired.accessModes,admissionEpochs,approvedNeed
+  }}],registration,previous,undefined,recoveryOnly);
+  if(await resolveNativeRegistrationOwner(ctx)!==owner||ctx.meta.dataset!==dataset)refused();
+  return result;
 }
 
 function requestParameters(ctx:EndpointContext){

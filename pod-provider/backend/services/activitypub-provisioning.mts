@@ -39,14 +39,14 @@ interface ProvisioningContext {
  * on 2026-12-13 timed out at 20 s, and its followers and following were attached 7 s later. Waiting longer is safe:
  * the wait only reads, and it returns as soon as the actor is complete.
  * ACTIVITYPUB_ACTOR_READY_TIMEOUT_MS (default 90000, at least 20000) and ACTIVITYPUB_ACTOR_READY_POLL_MS
- * (default 1000, 250 to 5000) tune it.
+ * (default 250, 250 to 5000) tune it.
  */
 export function actorReadyWait(env: Record<string, string | undefined> = process.env) {
   const number = (value: string | undefined, fallback: number) => {
     const parsed = Number(value);
     return value !== undefined && value !== '' && Number.isFinite(parsed) ? parsed : fallback;
   };
-  const delayMs = Math.min(5_000, Math.max(250, Math.round(number(env.ACTIVITYPUB_ACTOR_READY_POLL_MS, 1_000))));
+  const delayMs = Math.min(5_000, Math.max(250, Math.round(number(env.ACTIVITYPUB_ACTOR_READY_POLL_MS, 250))));
   const timeoutMs = Math.min(600_000, Math.max(20_000, Math.round(number(env.ACTIVITYPUB_ACTOR_READY_TIMEOUT_MS, 90_000))));
   return { delayMs, maxTries: Math.ceil(timeoutMs / delayMs) };
 }

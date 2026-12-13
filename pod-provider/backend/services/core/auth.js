@@ -11,6 +11,7 @@ const { mustPreserveFailedSignup } = require('../../utils/account-signup-rollbac
 const { resolveJwtKeyDir } = require('../../utils/jwt-key-dir.mts');
 const { consumeCoordinatedSignup } = require('../utils/atproto-account-coordinator-client');
 const { provisionSignupIdentity } = require('../utils/signup-identity-provisioning');
+const { waitForControlledContainer } = require('../utils/fast-container-wait.mts');
 const { providerSignupReleased } = require('../../utils/paper-release-mode');
 const {
   createInvitationRedeemer,
@@ -393,7 +394,10 @@ module.exports = {
         if (typeof timer.unref === 'function') timer.unref();
       });
       try {
-        await Promise.race([ctx.call('keys.container.waitForContainerCreation', { webId }), timeoutPromise]);
+        await Promise.race([
+          waitForControlledContainer(ctx, 'keys.container', webId, { maxWaitMs: timeoutMs }),
+          timeoutPromise
+        ]);
       } finally {
         if (timer) clearTimeout(timer);
       }

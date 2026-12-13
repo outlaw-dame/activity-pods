@@ -215,8 +215,9 @@ middlewares.push(AccountEnrollmentMiddleware());
 // instead of one at a time, which was most of the signup wait. Off switch: POD_PARALLEL_CONTAINER_BOOTSTRAP=false.
 middlewares.push(PodContainerBootstrapMiddleware());
 // Apply on every broker that may host activitypub.collections-registry: a new actor's collections are attached in
-// parallel instead of one at a time, so signup's wait for inbox, outbox, followers and following doesn't run out.
-// Off switch: ACTOR_PARALLEL_COLLECTIONS=false.
+// parallel (ACTOR_COLLECTIONS_CONCURRENCY, default 6) instead of one at a time, so signup's wait for inbox, outbox,
+// followers and following doesn't run out. Signup adds the actor type with ldp.resource.patch, so the patched event
+// is the one that matters; created and updated are covered too. Off switch: ACTOR_PARALLEL_COLLECTIONS=false.
 middlewares.push(ActorCollectionsBootstrapMiddleware());
 // Apply on every broker: any action may set ctx.meta.$statusMessage, and a
 // refused character there crashes the process that writes the HTTP response.

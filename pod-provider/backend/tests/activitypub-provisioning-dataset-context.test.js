@@ -52,8 +52,8 @@ describe('ActivityPub provisioning dataset authority', () => {
       params: {
         actorUri: WEB_ID,
         additionalKeys: ['preferredUsername', 'inbox', 'outbox', 'followers', 'following'],
-        delayMs: 1000,
-        maxTries: 90
+        delayMs: 250,
+        maxTries: 360
       },
       options: { meta: { dataset: DATASET } }
     });
@@ -87,8 +87,8 @@ describe('ActivityPub provisioning dataset authority', () => {
 });
 
 describe('ActivityPub actor readiness wait', () => {
-  test('waits up to 90 seconds by default, polling every second', () => {
-    expect(actorReadyWait({})).toEqual({ delayMs: 1000, maxTries: 90 });
+  test('waits up to 90 seconds by default, polling 4 times a second', () => {
+    expect(actorReadyWait({})).toEqual({ delayMs: 250, maxTries: 360 });
   });
 
   test('takes a longer budget and another poll interval from the environment', () => {
@@ -105,9 +105,9 @@ describe('ActivityPub actor readiness wait', () => {
 
   test('ignores values that are not numbers and caps the wait at 10 minutes', () => {
     expect(actorReadyWait({ ACTIVITYPUB_ACTOR_READY_TIMEOUT_MS: 'soon', ACTIVITYPUB_ACTOR_READY_POLL_MS: '' })).toEqual({
-      delayMs: 1000,
-      maxTries: 90
+      delayMs: 250,
+      maxTries: 360
     });
-    expect(actorReadyWait({ ACTIVITYPUB_ACTOR_READY_TIMEOUT_MS: '99999999' })).toEqual({ delayMs: 1000, maxTries: 600 });
+    expect(actorReadyWait({ ACTIVITYPUB_ACTOR_READY_TIMEOUT_MS: '99999999' })).toEqual({ delayMs: 250, maxTries: 2400 });
   });
 });

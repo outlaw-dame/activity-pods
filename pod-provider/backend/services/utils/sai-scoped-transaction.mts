@@ -647,6 +647,22 @@ export function compileScopedRegistryReplacement(items:AccessGrantItems,grantedA
   return registrySelectionPlan(registration,previous,p.plan.accessGrantUri,
     registryMembership(i)+' '+p.guard+' '+p.recorded);
 }
+/** Reconstruct the exact selection receipt from provider-admitted grant
+ * evidence and the authoritative predecessor. No external caller supplies
+ * a SPARQL query, receipt or arbitrary grant identity. Currentness must
+ * include all live resource ACL, reviewed Need, application membership,
+ * and selection revision guards in a single store snapshot.
+ */
+export function compileScopedRegistryDiscovery(items:AccessGrantItems,grantedAt:string,
+  registration:ScopedRegistryIdentity,previous:ScopedRegistryPrevious){
+  const replacement=compileScopedRegistryReplacement(items,grantedAt,registration,previous);
+  const envelope=compileImmutableAccessGrantCandidate(items,grantedAt);
+  // Reuse the exact replacement outcome predicate, without executing a write.
+  return Object.freeze({outcomeQuery:replacement.outcomeQuery,selectionUri:replacement.selectionUri,
+    revision:replacement.revision,accessGrantUri:envelope.accessGrantUri,
+    dataGrantUris:envelope.dataGrantUris,owner:registration.owner,grantee:registration.grantee,
+    groupUri:registration.groupUri});
+}
 /** Removal-only: no live application registration or old grant required.
  * Independent owner/dataset admission remains the caller's responsibility.
  * A tombstone preserves revision monotonicity; history is never deleted.

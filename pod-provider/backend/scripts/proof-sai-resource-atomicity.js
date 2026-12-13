@@ -11,7 +11,7 @@ const { createStoreClient } = require('../utils/triplestore-mirror.mts');
 const { nativeMembershipWhere } = require('../services/utils/sai-native-membership.mts');
 const { beginScopedEpoch, finishScopedEpoch, readScopedEpoch } = require('../services/utils/sai-scoped-epoch.mts');
 const { compileScopedTransaction, compileScopedDelegationPolicy, compileScopedDelegatedGrant, compileImmutableScopedGrantCandidate, compileImmutableAccessGrantCandidate, compileScopedRegistryReplacement, compileScopedRegistryWithdrawal } = require('../services/utils/sai-scoped-transaction.mts');
-const { executeScopedTransaction, readScopedOutcome, prepareScopedTransaction, runScopedRequest, readScopedRevocationEvidence, readScopedGrantEvidence, executeImmutableCandidate, readImmutableCandidateOutcome, readScopedRegistrySelection } = require('../services/utils/sai-scoped-execution.mts');
+const { executeScopedTransaction, readScopedOutcome, prepareScopedTransaction, runScopedRequest, readScopedRevocationEvidence, readScopedGrantEvidence, executeImmutableCandidate, readImmutableCandidateOutcome, readScopedRegistrySelection, discoverCurrentScopedRegistryGrant } = require('../services/utils/sai-scoped-execution.mts');
 
 const store = createStoreClient({
   url: process.env.STORE_URL || 'http://127.0.0.1:3040/',
@@ -411,6 +411,14 @@ async function consentPrepare(){
   assert.equal(await ask(appRegistration+' interop:hasAccessGrant proof:unrelated'),true);
 }
 async function consentVerify(){
+  const auth=async()=>({principal:consentAgent,owner,dataset});
+  const resolver=async()=>({store:executionStore,items:envelopeItems,grantedAt:'2026-12-12T00:00:00.000Z',
+    registration:registryIdentity,previous:{revision:0,accessGrantUri:null}});
+  const discovered=await discoverCurrentScopedRegistryGrant(auth,resolver);
+  assert.equal(discovered.accessGrantUri,envelope.accessGrantUri);
+  assert.deepEqual(discovered.dataGrantUris,envelope.dataGrantUris);
+  assert.equal(discovered.permissionsChanged,false);
+  await assert.rejects(discoverCurrentScopedRegistryGrant(async()=>({principal:peer,owner,dataset}),resolver));
   assert.equal(await readImmutableCandidateOutcome(executionStore,registrySelection),'recorded-current');
   assert.equal(await readImmutableCandidateOutcome(executionStore,envelope),'recorded-current');
   assert.equal(await readImmutableCandidateOutcome(executionStore,consentCandidate),'recorded-current');
@@ -439,6 +447,7 @@ async function consentVerify(){
   assert(!envelope.dataGrantUris.includes(replacement.dataGrantUris[0]));
   assert.equal(await executeImmutableCandidate(executionStore,replacement),'recorded-current');
   assert.equal(await readImmutableCandidateOutcome(executionStore,registrySelection),'recorded-not-current');
+  await assert.rejects(discoverCurrentScopedRegistryGrant(auth,resolver));
   const next=compileScopedRegistryReplacement([envelopeItems[1]],'2026-12-12T00:00:02.000Z',registryIdentity,
     await readScopedRegistrySelection(executionStore,registryIdentity));
   await update('DELETE DATA { '+nativeRegistrationLink+' }');
@@ -452,6 +461,8 @@ async function consentVerify(){
   await update('DELETE DATA { '+nativeRegistrationLink+' }');
   assert.equal(await executeImmutableCandidate(executionStore,withdrawn),'recorded-current');
   assert.equal(await readImmutableCandidateOutcome(executionStore,next),'recorded-not-current');
+  await assert.rejects(discoverCurrentScopedRegistryGrant(auth,async()=>({store:executionStore,items:[envelopeItems[1]],
+    grantedAt:'2026-12-12T00:00:02.000Z',registration:registryIdentity,previous:{revision:1,accessGrantUri:envelope.accessGrantUri}})));
   assert.deepEqual(await readScopedRegistrySelection(executionStore,registryIdentity),{revision:3,accessGrantUri:null});
   assert.equal(await ask('GRAPH '+selectionGraph+' { '+iri(withdrawn.selectionUri)+' <urn:apods:sai:mutation:v1:accessGrantUri> ?grant }'),false);
   assert.equal(await ask(appRegistration+' interop:hasAccessGrant proof:unrelated'),true);

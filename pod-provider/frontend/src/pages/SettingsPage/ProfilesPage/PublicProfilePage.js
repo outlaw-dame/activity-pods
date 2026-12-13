@@ -68,7 +68,7 @@ export const PublicProfilePage = () => {
   const defaultValues = useMemo(() => buildProfileFormDefaults(data?.webIdData || {}), [data]);
 
   const onSubmit = useCallback(
-    async ({ name, icon, metadataFields = [], attributionDomains = [], ...rest }) => {
+    async ({ name, icon, metadataFields = [], attributionDomains = [], discoverable = true, ...rest }) => {
       try {
         let nextIcon = icon;
 
@@ -97,7 +97,10 @@ export const PublicProfilePage = () => {
             preferredUsername: data?.webIdData?.preferredUsername,
             icon: nextIcon,
             attachment,
-            attributionDomains: normalizedAttributionDomains
+            attributionDomains: normalizedAttributionDomains,
+            // One switch: when it is off the account is neither featured nor indexed.
+            discoverable: discoverable !== false,
+            indexable: discoverable !== false
           },
           previousData: data?.webIdData
         });
@@ -245,6 +248,10 @@ export const PublicProfilePage = () => {
               <ImageField source="src" />
             </ImageInput>
           )}
+
+          <Box mt={1} width="100%">
+            <BooleanInput source="discoverable" label="app.setting.discoverable" helperText="app.helper.discoverable" />
+          </Box>
 
           <Box mt={1} width="100%">
             <Typography variant="h6" gutterBottom>

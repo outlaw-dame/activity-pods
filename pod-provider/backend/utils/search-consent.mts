@@ -48,7 +48,8 @@ export const TOOT_INDEXABLE_IRI = 'http://joinmastodon.org/ns#indexable';
 export const TOOT_INDEXABLE_SHORT = 'toot:indexable';
 export const TOOT_CONTEXT = {
   toot: 'http://joinmastodon.org/ns#',
-  indexable: TOOT_INDEXABLE_SHORT
+  indexable: TOOT_INDEXABLE_SHORT,
+  discoverable: 'toot:discoverable'
 };
 
 export const toArray = (value: unknown): unknown[] => (Array.isArray(value) ? value : value != null ? [value] : []);
@@ -323,17 +324,45 @@ export const normalizeSearchableByForOutput = (value: unknown): string | string[
   return normalized.length === 1 ? normalized[0] : normalized;
 };
 
-export const normalizeActorSearchConsentForOutput = <T,>(actor: T): T | JsonRecord => {
+export interface ActorSearchConsentOutputOptions {
+  /**
+   * The actor is one of this provider's own accounts. Our accounts are discoverable unless their owner turned the
+   * Discoverable setting off (opt-out), so a missing indexable / discoverable reads as true. Remote actors keep
+   * FEP-5feb's default: missing consent is not indexable.
+   */
+  local?: boolean;
+}
+
+export const normalizeActorSearchConsentForOutput = <T,>(
+  actor: T,
+  opts: ActorSearchConsentOutputOptions = {}
+): T | JsonRecord => {
   const record = asRecord(actor);
   if (!record) return actor;
 
   const searchableBy = getSearchableBy(record);
-  const indexable = getIndexableValue(record);
+  const storedIndexable = getIndexableValue(record);
+  const storedDiscoverable = getDiscoverableValue(record);
+  // For our own accounts, Discoverable off also turns indexing off, so the one setting keeps the account out of
+  // search, directories and relays. A remote actor's two values are taken as they are.
+  let indexable = storedIndexable;
+  if (opts.local === true) {
+    if (storedDiscoverable === false) indexable = false;
+    else if (storedIndexable === null && searchableBy.length === 0) indexable = true;
+  }
+  const discoverable = storedDiscoverable !== null ? storedDiscoverable : opts.local === true ? true : null;
   const nextRecord: JsonRecord = { ...record };
 
   delete nextRecord[SEARCHABLE_BY_IRI];
   delete nextRecord[TOOT_INDEXABLE_IRI];
   delete nextRecord[TOOT_INDEXABLE_SHORT];
+  delete nextRecord[TOOT_DISCOVERABLE_IRI];
+  delete nextRecord[TOOT_DISCOVERABLE_SHORT];
+  if (discoverable !== null) {
+    nextRecord.discoverable = discoverable;
+  } else {
+    delete nextRecord.discoverable;
+  }
 
   if (searchableBy.length > 0) {
     nextRecord.searchableBy = normalizeSearchableByForOutput(searchableBy);
@@ -353,11 +382,23 @@ export const normalizeActorSearchConsentForOutput = <T,>(actor: T): T | JsonReco
   if (searchableBy.length > 0 && !contextIncludesFep268d(enriched['@context'])) {
     enriched = withContextEntry(enriched, FEP_268D_CONTEXT);
   }
-  if (typeof enriched.indexable === 'boolean' && !contextIncludesTootIndexable(enriched['@context'])) {
+  if (
+    (typeof enriched.indexable === 'boolean' && !contextIncludesTootIndexable(enriched['@context'])) ||
+    (typeof enriched.discoverable === 'boolean' && !contextDefinesDiscoverable(enriched['@context']))
+  ) {
     enriched = withContextEntry(enriched, TOOT_CONTEXT);
   }
 
   return enriched;
+};
+
+const contextDefinesDiscoverable = (value: unknown): boolean => {
+  if (Array.isArray(value)) return value.some(entry => contextDefinesDiscoverable(entry));
+  const record = asRecord(value);
+  if (!record) return false;
+  const term = record.discoverable;
+  const id = asRecord(term)?.['@id'] ?? term;
+  return id === TOOT_DISCOVERABLE_SHORT || id === TOOT_DISCOVERABLE_IRI;
 };
 
 export const deriveDefaultSearchableBy = (object: unknown): unknown => {

@@ -312,10 +312,11 @@ async function proveHostedScopedConsentHttp({scoped,ownerToken,appToken,app}) {
     // Independently qualify the actual provider-owned document resolver
     // before calling the HTTP composition. Do not print remote documents,
     // credential material or arbitrary error messages.
-    const {createHostedRequirementsResolver}=require('../candidates/hosted-sai-document-resolver.mts');
+    const {createHostedRequirementsResolver,activityPodsProfileShapeSubjectAliases}=require('../candidates/hosted-sai-document-resolver.mts');
     const resolve=createHostedRequirementsResolver({appUri:app,returnUri:'https://app-e2e.test:3443/callback',
       allowedShapeOrigins:[new URL(process.env.SEMAPPS_SHAPE_REPOSITORY_URL).origin],
-      allowedSpecialRights:['apods:CreateGroup','apods:ReadGroups','apods:ManageMembers'],trustedContexts:{}});
+      allowedSpecialRights:['apods:CreateGroup','apods:ReadGroups','apods:ManageMembers'],trustedContexts:{},
+      shapeSubjectAliases:activityPodsProfileShapeSubjectAliases});
     let manifest;
     try { manifest=await resolve(app); }
     catch(error) {

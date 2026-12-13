@@ -61,10 +61,15 @@ export const handleDisposableConsentHttp=makeDisposableConsentHttp(async()=>{
   if(!configured)refused();
   const shape=new URL(configured);
   if(shape.protocol!=='https:'||shape.username||shape.password||shape.hash||shape.search)refused();
+  const {activityPodsProfileShapeSubjectAliases}=await import('../../candidates/hosted-sai-document-resolver.mts');
   return createNativeScopedConsentFlow({
     returnUri:new URL('/callback',disposableApp).href,
     allowedShapeOrigins:[shape.origin],
     allowedSpecialRights:['apods:CreateGroup','apods:ReadGroups','apods:ManageMembers'],
-    trustedContexts:{}
+    trustedContexts:{},
+    // Explicit compatibility for the provider-configured official repository
+    // only; no remote application controls this mapping.
+    shapeSubjectAliases:shape.origin==='https://shapes.activitypods.org'
+      ?activityPodsProfileShapeSubjectAliases:{}
   });
 });

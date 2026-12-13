@@ -95,3 +95,25 @@ test('RDF Shape Tree fragments preserve exactly one shape assertion',async()=>{
  rows.push({'@id':tree,[ST+'shape']:[ref(shape)]});
  await assert.rejects(f.resolve(app),{code:'ENROLLMENT_REQUIREMENTS_INVALID'});
 });
+
+test('pinned shape document aliases are exact and not an application identity fallback',async()=>{
+ const f=fixture(),treeAlias='https://shapes.example/Note',shapeAlias='https://shapes.example/NoteShape';
+ const treeKey='application '+tree.split('#')[0],shapeKey='application '+shape.split('#')[0];
+ f.docs.set(treeKey,[{'@id':treeAlias,'@type':[ST+'ShapeTree'],[ST+'shape']:[ref(shape)]}]);
+ f.docs.set(shapeKey,[{'@id':shapeAlias,'@type':[SH+'NodeShape'],[SH+'targetClass']:[ref('http://xmlns.com/foaf/0.1/Person')]}]);
+ await assert.rejects(f.resolve(app));
+ const context={'@context':{id:'@id',type:'@type',interop:I,
+   groups:{'@id':'interop:hasAccessNeedGroup','@type':'@id'},callback:{'@id':'interop:hasAuthorizationCallbackEndpoint','@type':'@id'}}};
+ const options={appUri:app,returnUri:callback,allowedShapeOrigins:['https://shapes.example'],
+   allowedSpecialRights:['apods:ReadInbox'],trustedContexts:{[contextUri]:context},
+   shapeSubjectAliases:{[tree]:treeAlias,[shape]:shapeAlias}};
+ const resolve=makeResolver(options,async(uri,mode)=>JSON.stringify(f.docs.get(mode+' '+uri)));
+ assert.equal((await resolve(app)).groups[0].needs[0].shapeTreeUri,tree);
+ assert.equal((await resolve(app)).groups[0].needs[0].shapeUri,shape);
+ assert.throws(()=>makeResolver({...options,shapeSubjectAliases:{[tree]:'https://foreign.example/Note'}},async()=>'')); 
+ f.docs.get(treeKey).push({'@id':tree,[ST+'shape']:[ref(shape)]});
+ await assert.rejects(resolve(app));
+ f.docs.get(treeKey).pop();
+ delete f.docs.get(treeKey)[0]['@type'];
+ await assert.rejects(resolve(app));
+});

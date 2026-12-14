@@ -2,7 +2,10 @@
  * Internal search orchestration for independently authorized source adapters.
  * No HTTP route, session/SAI authorization implementation, raw database access,
  * or public indexing. A caller must construct an already authorized plan from
- * trusted provider context. Each adapter remains responsible for current
+ * trusted provider context. Adapters are bound per invocation, not registered
+ * globally against a possibly different user's session. The caller is still
+ * responsible for creating the bindings from trusted authorization context.
+ * Each adapter remains responsible for current
  * source-specific eligibility and cursor validation. This component does not
  * grant access or turn a public search failure into a private/app search.
  */
@@ -38,8 +41,8 @@ function checkedPage(page:SourceSearchPage,limit:number):SourceSearchPage {
   if (!page||!Array.isArray(page.results)||page.results.length>limit||
     (page.cursor!==undefined&&!validText(page.cursor,8192))) throw Error('Invalid search source page');
   const seen=new Set<string>();
-  const results=page.results.map(row=>{
-    if(!row||!validText(row.resourceId,2048)||seen.has(row.resourceId)) throw Error('Invalid search source page');
+  const results=Array.from(page.results,(row,index)=>{
+    if(!Object.hasOwn(page.results,index)||!row||!validText(row.resourceId,2048)||seen.has(row.resourceId)) throw Error('Invalid search source page');
     seen.add(row.resourceId);
     return {resourceId:row.resourceId};
   });
@@ -50,27 +53,22 @@ function checkedPage(page:SourceSearchPage,limit:number):SourceSearchPage {
  * which ignore cancellation. Return each source in plan order. Never merge
  * raw scores, deduplicate across authorities, or turn failures into emptiness. */
 export class ProviderSearchCoordinator {
-  private readonly sources:ReadonlyMap<SearchScope,SearchSource>;
   private active=0;
   private readonly timeoutMs:number;
   private readonly maxActive:number;
-  constructor(sources:ReadonlyMap<SearchScope,SearchSource>,
-    timeoutMs=5000,maxActive=8) {
+  constructor(timeoutMs=5000,maxActive=8) {
     if(!Number.isSafeInteger(timeoutMs)||timeoutMs<100||timeoutMs>15000||
       !Number.isSafeInteger(maxActive)||maxActive<1||maxActive>32) throw Error('Invalid search coordinator configuration');
     this.timeoutMs=timeoutMs;
     this.maxActive=maxActive;
-    this.sources=new Map(sources);
-    for(const [scope,adapter] of this.sources){
-      if(!SCOPES.includes(scope)||!adapter||typeof adapter.search!=='function')throw Error('Invalid search source');
-    }
   }
 
-  async search(plan:readonly AuthorizedSourceSearch[],signal?:AbortSignal):Promise<SourceOutcome[]>{
+  async search(plan:readonly AuthorizedSourceSearch[],sources:ReadonlyMap<SearchScope,SearchSource>,
+    signal?:AbortSignal):Promise<SourceOutcome[]>{
     if(!Array.isArray(plan)||plan.length<1||plan.length>SCOPES.length)throw Error('Invalid search plan');
     const seen=new Set<SearchScope>();
-    const checked=plan.map(item=>{
-      if(!item||!SCOPES.includes(item.scope)||seen.has(item.scope)||!item.request||
+    const checked=Array.from(plan,(item,index)=>{
+      if(!Object.hasOwn(plan,index)||!item||!SCOPES.includes(item.scope)||seen.has(item.scope)||!item.request||
         !validText(item.request.query,2048)||!validLimit(item.request.limit)||
         (item.request.cursor!==undefined&&!validText(item.request.cursor,8192)))throw Error('Invalid search plan');
       seen.add(item.scope);
@@ -78,11 +76,17 @@ export class ProviderSearchCoordinator {
       return {scope:item.scope,request:Object.freeze({query:item.request.query,limit:item.request.limit,
         ...(item.request.cursor!==undefined?{cursor:item.request.cursor}:{})})};
     });
-    return Promise.all(checked.map(item=>this.run(item,signal)));
+    // Resolve every binding before starting any work. No adapter lookup can
+    // observe a later mutation of a caller's request-local registry.
+    const bound=checked.map(item=>{
+      const source=sources.get(item.scope);
+      if(source!==undefined&&(!source||typeof source.search!=='function'))throw Error('Invalid search source');
+      return {item,source};
+    });
+    return Promise.all(bound.map(({item,source})=>this.run(item,source,signal)));
   }
 
-  private async run(item:AuthorizedSourceSearch,signal?:AbortSignal):Promise<SourceOutcome>{
-    const source=this.sources.get(item.scope);
+  private async run(item:AuthorizedSourceSearch,source:SearchSource|undefined,signal?:AbortSignal):Promise<SourceOutcome>{
     if(!source||signal?.aborted||this.active>=this.maxActive)return unavailable(item.scope);
     this.active++;
     const controller=new AbortController();

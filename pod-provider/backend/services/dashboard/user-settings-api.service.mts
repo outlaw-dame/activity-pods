@@ -237,6 +237,8 @@ interface AtprotoSyncConfig {
   encryptedSecret?: string | null;
   lastSyncAt?: string | null;
   lastSyncError?: string | null;
+  lastAttemptAt?: string | null;
+  failureCount?: number | null;
   updatedAt?: string | null;
 }
 
@@ -884,6 +886,11 @@ const HASHTAG_INPUT_MAX_CHARS = 256;
 const DEFAULT_SYNC_INTERVAL_HOURS = 6;
 const MIN_SYNC_INTERVAL_HOURS = 1;
 const MAX_SYNC_INTERVAL_HOURS = 24;
+// After a failed scheduled sync, wait 15 min, then 30, 60... (never longer than the sync interval) before trying
+// again. Without this a sync that keeps failing never stores lastSyncAt, so every 15-minute sweep retried it and
+// rewrote the config resource of every account, which on Fuseki (TDB2 copies index blocks on each write) grew the
+// disk by hundreds of MB a day with no one using the Pods.
+const SYNC_RETRY_BASE_MS = 15 * 60 * 1000;
 const ATPROTO_LABELER_DIRECTORY_URL = 'https://www.bluesky-labelers.io/';
 const ATPROTO_LABELER_DIRECTORY_CACHE_TTL_MS = 15 * 60 * 1000;
 const FEDISEER_MANAGED_RULE_PREFIX = 'fediseer:domain:';
@@ -8006,6 +8013,8 @@ export const UserSettingsApiService = {
         encryptedSecret: typeof raw.encryptedSecret === 'string' ? raw.encryptedSecret : null,
         lastSyncAt: typeof raw.lastSyncAt === 'string' ? raw.lastSyncAt : null,
         lastSyncError: typeof raw.lastSyncError === 'string' ? raw.lastSyncError : null,
+        lastAttemptAt: typeof raw.lastAttemptAt === 'string' ? raw.lastAttemptAt : null,
+        failureCount: this.clampInt(raw.failureCount, 0, 0, 1000),
         updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : null
       };
     },
@@ -8031,6 +8040,8 @@ export const UserSettingsApiService = {
         encryptedSecret: config.encryptedSecret || null,
         lastSyncAt: config.lastSyncAt || null,
         lastSyncError: config.lastSyncError || null,
+        lastAttemptAt: config.lastAttemptAt || null,
+        failureCount: this.clampInt(config.failureCount, 0, 0, 1000),
         updatedAt: config.updatedAt || new Date().toISOString()
       };
 
@@ -8435,6 +8446,19 @@ export const UserSettingsApiService = {
         };
       }
 
+      const failureCount = this.clampInt(config.failureCount, 0, 0, 1000);
+      const lastAttemptAtMs = config.lastAttemptAt ? Date.parse(config.lastAttemptAt) : 0;
+      if (!force && failureCount > 0 && lastAttemptAtMs > 0) {
+        const retryAfterMs = Math.min(intervalMs, SYNC_RETRY_BASE_MS * 2 ** Math.min(failureCount - 1, 20));
+        if (now - lastAttemptAtMs < retryAfterMs) {
+          return {
+            skipped: true,
+            reason: 'retry_backoff',
+            nextDueAt: new Date(lastAttemptAtMs + retryAfterMs).toISOString()
+          };
+        }
+      }
+
       try {
         const syncInput: AtprotoSyncInput = {
           pdsUrl: config.pdsUrl || undefined,
@@ -8469,6 +8493,8 @@ export const UserSettingsApiService = {
           ...config,
           lastSyncAt: new Date().toISOString(),
           lastSyncError: null,
+          lastAttemptAt: new Date().toISOString(),
+          failureCount: 0,
           updatedAt: new Date().toISOString()
         });
 
@@ -8478,9 +8504,18 @@ export const UserSettingsApiService = {
           result: result?.data || null
         };
       } catch (error) {
+        this.logger.warn(
+          '[ATProtoSync] %s sync for %s failed (attempt %d): %s',
+          String(reason),
+          webId,
+          failureCount + 1,
+          String((error as ErrorFields | null)?.message || 'sync_failed').slice(0, 200)
+        );
         await this.upsertAtprotoSyncConfig(ctx, webId, {
           ...config,
           lastSyncError: String((error as ErrorFields | null)?.message || 'sync_failed').slice(0, 500),
+          lastAttemptAt: new Date().toISOString(),
+          failureCount: failureCount + 1,
           updatedAt: new Date().toISOString()
         });
 

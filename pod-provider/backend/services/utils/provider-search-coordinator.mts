@@ -27,6 +27,7 @@ export interface SearchSource {
 export type SourceOutcome =
   | {scope:SearchScope;status:'ok';page:SourceSearchPage}
   | {scope:SearchScope;status:'unavailable'};
+// eslint-disable-next-line no-control-regex -- Reject control code points at the typed input boundary.
 const control=/[\u0000-\u001f\u007f]/u;
 const validText=(value:unknown,max:number):value is string=>
   typeof value==='string'&&value.trim().length>0&&Buffer.byteLength(value)<=max&&!control.test(value);
@@ -51,10 +52,14 @@ function checkedPage(page:SourceSearchPage,limit:number):SourceSearchPage {
 export class ProviderSearchCoordinator {
   private readonly sources:ReadonlyMap<SearchScope,SearchSource>;
   private active=0;
+  private readonly timeoutMs:number;
+  private readonly maxActive:number;
   constructor(sources:ReadonlyMap<SearchScope,SearchSource>,
-    private readonly timeoutMs=5000,private readonly maxActive=8) {
+    timeoutMs=5000,maxActive=8) {
     if(!Number.isSafeInteger(timeoutMs)||timeoutMs<100||timeoutMs>15000||
       !Number.isSafeInteger(maxActive)||maxActive<1||maxActive>32) throw Error('Invalid search coordinator configuration');
+    this.timeoutMs=timeoutMs;
+    this.maxActive=maxActive;
     this.sources=new Map(sources);
     for(const [scope,adapter] of this.sources){
       if(!SCOPES.includes(scope)||!adapter||typeof adapter.search!=='function')throw Error('Invalid search source');

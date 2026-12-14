@@ -1,0 +1,109 @@
+/**
+ * Internal search orchestration for independently authorized source adapters.
+ * No HTTP route, session/SAI authorization implementation, raw database access,
+ * or public indexing. A caller must construct an already authorized plan from
+ * trusted provider context. Each adapter remains responsible for current
+ * source-specific eligibility and cursor validation. This component does not
+ * grant access or turn a public search failure into a private/app search.
+ */
+const SCOPES = ['public','provider','personal','application'] as const;
+export type SearchScope = typeof SCOPES[number];
+export interface SourceSearchRequest {
+  readonly query: string;
+  readonly limit: number;
+  readonly cursor?: string;
+}
+export interface AuthorizedSourceSearch {
+  readonly scope: SearchScope;
+  readonly request: SourceSearchRequest;
+}
+export interface SourceSearchPage {
+  readonly results: readonly {readonly resourceId:string}[];
+  readonly cursor?: string;
+}
+export interface SearchSource {
+  search(request:SourceSearchRequest,signal:AbortSignal):Promise<SourceSearchPage>;
+}
+export type SourceOutcome =
+  | {scope:SearchScope;status:'ok';page:SourceSearchPage}
+  | {scope:SearchScope;status:'unavailable'};
+const control=/[\u0000-\u001f\u007f]/u;
+const validText=(value:unknown,max:number):value is string=>
+  typeof value==='string'&&value.trim().length>0&&Buffer.byteLength(value)<=max&&!control.test(value);
+const validLimit=(value:number)=>Number.isSafeInteger(value)&&value>=1&&value<=100;
+const unavailable=(scope:SearchScope):SourceOutcome=>({scope,status:'unavailable'});
+
+function checkedPage(page:SourceSearchPage,limit:number):SourceSearchPage {
+  if (!page||!Array.isArray(page.results)||page.results.length>limit||
+    (page.cursor!==undefined&&!validText(page.cursor,8192))) throw Error('Invalid search source page');
+  const seen=new Set<string>();
+  const results=page.results.map(row=>{
+    if(!row||!validText(row.resourceId,2048)||seen.has(row.resourceId)) throw Error('Invalid search source page');
+    seen.add(row.resourceId);
+    return {resourceId:row.resourceId};
+  });
+  return {results,...(page.cursor!==undefined?{cursor:page.cursor}:{})};
+}
+
+/** Bound outstanding source operations across requests, including adapters
+ * which ignore cancellation. Return each source in plan order. Never merge
+ * raw scores, deduplicate across authorities, or turn failures into emptiness. */
+export class ProviderSearchCoordinator {
+  private readonly sources:ReadonlyMap<SearchScope,SearchSource>;
+  private active=0;
+  constructor(sources:ReadonlyMap<SearchScope,SearchSource>,
+    private readonly timeoutMs=5000,private readonly maxActive=8) {
+    if(!Number.isSafeInteger(timeoutMs)||timeoutMs<100||timeoutMs>15000||
+      !Number.isSafeInteger(maxActive)||maxActive<1||maxActive>32) throw Error('Invalid search coordinator configuration');
+    this.sources=new Map(sources);
+    for(const [scope,adapter] of this.sources){
+      if(!SCOPES.includes(scope)||!adapter||typeof adapter.search!=='function')throw Error('Invalid search source');
+    }
+  }
+
+  async search(plan:readonly AuthorizedSourceSearch[],signal?:AbortSignal):Promise<SourceOutcome[]>{
+    if(!Array.isArray(plan)||plan.length<1||plan.length>SCOPES.length)throw Error('Invalid search plan');
+    const seen=new Set<SearchScope>();
+    const checked=plan.map(item=>{
+      if(!item||!SCOPES.includes(item.scope)||seen.has(item.scope)||!item.request||
+        !validText(item.request.query,2048)||!validLimit(item.request.limit)||
+        (item.request.cursor!==undefined&&!validText(item.request.cursor,8192)))throw Error('Invalid search plan');
+      seen.add(item.scope);
+      // Only forward the exact source's typed fields, never the entire plan.
+      return {scope:item.scope,request:Object.freeze({query:item.request.query,limit:item.request.limit,
+        ...(item.request.cursor!==undefined?{cursor:item.request.cursor}:{})})};
+    });
+    return Promise.all(checked.map(item=>this.run(item,signal)));
+  }
+
+  private async run(item:AuthorizedSourceSearch,signal?:AbortSignal):Promise<SourceOutcome>{
+    const source=this.sources.get(item.scope);
+    if(!source||signal?.aborted||this.active>=this.maxActive)return unavailable(item.scope);
+    this.active++;
+    const controller=new AbortController();
+    const combined=signal?AbortSignal.any([signal,controller.signal]):controller.signal;
+    let timeout:ReturnType<typeof setTimeout>|undefined;
+    let stop=()=>{};
+    const work=Promise.resolve().then(async()=>{
+      combined.throwIfAborted();
+      const page=checkedPage(await source.search(item.request,combined),item.request.limit);
+      combined.throwIfAborted();
+      return {scope:item.scope,status:'ok' as const,page};
+    });
+    void work.then(()=>{this.active--;},()=>{this.active--;});
+    try{
+      const deadline=new Promise<SourceOutcome>(resolve=>{
+        stop=()=>resolve(unavailable(item.scope));
+        combined.addEventListener('abort',stop,{once:true});
+        timeout=setTimeout(()=>controller.abort(),this.timeoutMs);
+        if(combined.aborted)stop();
+      });
+      return await Promise.race([work,deadline]);
+    }catch{
+      return unavailable(item.scope);
+    }finally{
+      if(timeout!==undefined)clearTimeout(timeout);
+      combined.removeEventListener('abort',stop);
+    }
+  }
+}

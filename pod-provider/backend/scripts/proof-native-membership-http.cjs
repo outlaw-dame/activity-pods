@@ -1,12 +1,13 @@
 'use strict';
 const assert = require('node:assert/strict');
-const base = 'https://paper-e2e.test:3443';
+const base = require('./fixtures/g1-provider-origin.cjs').providerOrigin();
 const endpoint = base + '/.disposable-sai-membership/';
 const ns = 'http://www.w3.org/ns/solid/interop#';
 const term = value => '<' + value + '>';
 const pred = name => term(ns + name);
 async function findMembership(owner, query) {
-  assert.match(owner, /^https:\/\/paper-e2e\.test:3443\/p8ms[0-9]{16}$/u);
+  assert.equal(new URL(owner).origin, base);
+  assert.match(new URL(owner).pathname, /^\/p8ms[0-9]{16}$/u);
   const dataset = new URL(owner).pathname.slice(1);
   const membershipQuery = 'SELECT DISTINCT ?set ?registry ?registration ?tree ?resource WHERE { ' +
     term(owner) + ' ' + pred('hasRegistrySet') + ' ?set . ' +

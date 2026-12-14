@@ -16,7 +16,7 @@ const crypto = require('node:crypto');
 const { proveNativeMembershipHttp, proveNativeScopedEndpoint, proveHostedScopedConsentHttp, proveNativeScopedUnregister } = require('./proof-native-membership-http.cjs');
 const { SignJWT, generateKeyPair, exportJWK, createRemoteJWKSet, jwtVerify } = require('jose');
 
-const base = 'https://paper-e2e.test:3443';
+const base = require('./fixtures/g1-provider-origin.cjs').providerOrigin();
 const app = 'https://app-e2e.test:3443';
 const callback = app + '/callback';
 const timeoutMs = 30000;

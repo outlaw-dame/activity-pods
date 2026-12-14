@@ -88,7 +88,7 @@ export class ProviderSearchCoordinator {
     const controller=new AbortController();
     const combined=signal?AbortSignal.any([signal,controller.signal]):controller.signal;
     let timeout:ReturnType<typeof setTimeout>|undefined;
-    let stop=()=>{};
+    let stop:(()=>void)|undefined;
     const work=Promise.resolve().then(async()=>{
       combined.throwIfAborted();
       const page=checkedPage(await source.search(item.request,combined),item.request.limit);
@@ -108,7 +108,7 @@ export class ProviderSearchCoordinator {
       return unavailable(item.scope);
     }finally{
       if(timeout!==undefined)clearTimeout(timeout);
-      combined.removeEventListener('abort',stop);
+      if(stop)combined.removeEventListener('abort',stop);
     }
   }
 }

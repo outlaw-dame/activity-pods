@@ -875,6 +875,44 @@ const DEFAULT_AT_LABELS = [
   'spam'
 ];
 
+// Object-valued preferences (the ATProto sync config, followed hashtags) are stored as a JSON string in apods:value.
+// Stored as a nested object, JSON-LD expansion kept only the keys CONTEXT defines (enabled, updatedAt) and silently
+// dropped the rest (lastSyncAt, intervalHours, identifier, encryptedSecret, failureCount, hashtags...), so those
+// settings were never saved and the 15-minute sweep re-synced and rewrote every account each time.
+function encodePreferenceObject(value: JsonObject): string {
+  return JSON.stringify(value);
+}
+
+function decodePreferenceObject(raw: unknown): JsonObject {
+  let value = raw;
+  if (typeof value === 'string') {
+    try {
+      value = JSON.parse(value);
+    } catch {
+      return {};
+    }
+  }
+  return value && typeof value === 'object' && !Array.isArray(value) ? (value as JsonObject) : {};
+}
+
+// The newest stored preference of a category, and the URIs of any older copies. SemApps returns the resource's
+// URI as `id` (CONTEXT maps id to @id), so reading only '@id' found none and every save created another copy.
+function pickPreference(
+  preferences: SettingsEntry[],
+  category: string
+): { pref: SettingsEntry | null; resourceUri: string | null; duplicateUris: string[] } {
+  const uriOf = (item: SettingsEntry) => String(item?.['@id'] || item?.id || '') || null;
+  const matching = preferences
+    .filter(item => item?.category === category && uriOf(item))
+    .sort((a, b) => String(b?.updatedAt || '').localeCompare(String(a?.updatedAt || '')));
+  const pref = matching[0] || null;
+  return {
+    pref,
+    resourceUri: pref ? uriOf(pref) : null,
+    duplicateUris: matching.slice(1).map(item => uriOf(item) as string)
+  };
+}
+
 const ATPROTO_SYNC_PREF_CATEGORY = 'atproto-moderation-sync';
 const ATPROTO_MIRROR_TRUST_SOURCE_MARKER = 'atproto-preferences-sync';
 const HASHTAG_FOLLOWS_PREF_CATEGORY = 'followed-hashtags-v1';
@@ -7001,8 +7039,8 @@ export const UserSettingsApiService = {
 
     async getFollowedHashtagsPreference(this: UserSettingsApiServiceThis, ctx: UserSettingsCaller, webId: string) {
       const preferences = await this.listByContainer(ctx, webId, 'preferences');
-      const pref = preferences.find(item => item?.category === HASHTAG_FOLLOWS_PREF_CATEGORY);
-      const raw = pref && typeof pref?.value === 'object' && pref.value ? pref.value : {};
+      const { pref, resourceUri, duplicateUris } = pickPreference(preferences, HASHTAG_FOLLOWS_PREF_CATEGORY);
+      const raw = decodePreferenceObject(pref?.value);
       const hashtags = Array.isArray(raw.hashtags) ? raw.hashtags : [];
 
       const normalized = [];
@@ -7025,7 +7063,8 @@ export const UserSettingsApiService = {
       }
 
       return {
-        resourceUri: pref?.['@id'] || null,
+        resourceUri,
+        duplicateUris,
         hashtags: this.sortFollowedHashtags(this.enforceFollowedHashtagLimit(normalized))
       };
     },
@@ -7060,19 +7099,20 @@ export const UserSettingsApiService = {
             '@context': CONTEXT,
             type: this.resourceTypeForContainer('preferences'),
             category: HASHTAG_FOLLOWS_PREF_CATEGORY,
-            value,
+            value: encodePreferenceObject(value),
             updatedAt: value.updatedAt,
             createdAt: value.updatedAt
           },
           contentType: JSON_LD,
           webId
         });
+        await this.removeDuplicatePreferences(ctx, webId, existing.duplicateUris);
         return nextHashtags;
       }
 
       await this.createSettingsResource(ctx, webId, 'preferences', {
         category: HASHTAG_FOLLOWS_PREF_CATEGORY,
-        value
+        value: encodePreferenceObject(value)
       });
       return nextHashtags;
     },
@@ -7993,13 +8033,37 @@ export const UserSettingsApiService = {
       };
     },
 
+    // Older copies of a preference left by saves that could not find the stored one. Removed once, after the
+    // newest copy was written; a failure is logged and retried on the next save.
+    async removeDuplicatePreferences(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      webId: string,
+      uris: string[] | undefined
+    ) {
+      if (!uris?.length) return;
+      const dataset = getDatasetFromUri(webId);
+      for (const resourceUri of uris) {
+        try {
+          // eslint-disable-next-line no-await-in-loop
+          await ctx.call('ldp.resource.delete', { resourceUri, webId }, { meta: { dataset } });
+        } catch (error) {
+          this.logger.warn(
+            '[UserSettings] Could not remove an older copy of a preference: %s',
+            String((error as ErrorFields | null)?.message || error).slice(0, 200)
+          );
+        }
+      }
+    },
+
     async getAtprotoSyncConfigValue(this: UserSettingsApiServiceThis, ctx: UserSettingsCaller, webId: string) {
       const preferences = await this.listByContainer(ctx, webId, 'preferences');
-      const pref = preferences.find(item => item?.category === ATPROTO_SYNC_PREF_CATEGORY);
-      const raw = pref && typeof pref?.value === 'object' && pref.value ? pref.value : {};
+      const { pref, resourceUri, duplicateUris } = pickPreference(preferences, ATPROTO_SYNC_PREF_CATEGORY);
+      const raw = decodePreferenceObject(pref?.value);
 
       return {
-        resourceUri: pref?.['@id'] || null,
+        resourceUri,
+        duplicateUris,
         enabled: Boolean(raw.enabled),
         replace: raw.replace === undefined ? false : Boolean(raw.replace),
         intervalHours: this.clampInt(
@@ -8052,19 +8116,20 @@ export const UserSettingsApiService = {
             '@context': CONTEXT,
             type: this.resourceTypeForContainer('preferences'),
             category: ATPROTO_SYNC_PREF_CATEGORY,
-            value,
+            value: encodePreferenceObject(value),
             updatedAt: value.updatedAt,
             createdAt: existing.updatedAt || value.updatedAt
           },
           contentType: JSON_LD,
           webId
         });
+        await this.removeDuplicatePreferences(ctx, webId, existing.duplicateUris);
         return existing.resourceUri;
       }
 
       return this.createSettingsResource(ctx, webId, 'preferences', {
         category: ATPROTO_SYNC_PREF_CATEGORY,
-        value
+        value: encodePreferenceObject(value)
       });
     },
 

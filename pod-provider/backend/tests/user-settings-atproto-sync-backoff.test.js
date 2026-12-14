@@ -48,7 +48,7 @@ function createService(prefValue, { syncFails = true } = {}) {
   const run = (opts = { reason: 'scheduled', force: false }) =>
     serviceDefinition.methods.performConfiguredAtprotoSync.call(service, ctx, WEB_ID, opts);
   const writes = () => ctx.call.mock.calls.filter(([action]) => action === 'ldp.resource.put').length;
-  return { run, ctx, service, writes, stored: () => stored };
+  return { run, ctx, service, writes, stored: () => (typeof stored === 'string' ? JSON.parse(stored) : stored) };
 }
 
 describe('user-settings-api.performConfiguredAtprotoSync retry backoff', () => {

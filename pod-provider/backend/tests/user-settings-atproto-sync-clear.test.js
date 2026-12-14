@@ -52,7 +52,8 @@ describe('user-settings-api.clearAtprotoSyncConfigInternal', () => {
     expect(params.resourceUri).toBe(PREF_URI);
     expect(params.webId).toBe(WEB_ID);
     expect(params.resource.category).toBe('atproto-moderation-sync');
-    expect(params.resource.value).toMatchObject({
+    expect(typeof params.resource.value).toBe('string');
+    expect(JSON.parse(params.resource.value)).toMatchObject({
       enabled: false,
       replace: true,
       intervalHours: 12,

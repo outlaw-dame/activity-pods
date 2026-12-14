@@ -5,6 +5,7 @@
  *
  *   node scripts/staging/light-traffic.mjs signup   # once: create the test accounts (needs INVITATION_CODE)
  *   node scripts/staging/light-traffic.mjs run      # each run: one small round of posts, likes and reads
+ *   node scripts/staging/light-traffic.mjs hold     # maintenance: no requests, no credential access
  *
  * Environment:
  *   STAGING_BASE_URL       the provider, e.g. https://pod-backend-staging-ab77a5f7.up.railway.app (https only)
@@ -172,9 +173,13 @@ export async function round(config, { fetchImpl = fetch, log = console.log, now 
 export async function main(argv = process.argv.slice(2), env = process.env, deps = {}) {
   const command = argv[0] || 'run';
   const err = deps.err || (line => process.stderr.write(`${line}\n`));
+  if (command === 'hold' && argv.length <= 1) {
+    (deps.log || console.log)('staging-light-traffic: MAINTENANCE HOLD; no requests attempted');
+    return 0;
+  }
   let config;
   try {
-    if (!['run', 'signup'].includes(command) || argv.length > 1) throw new Error('Usage: light-traffic.mjs [run|signup]');
+    if (!['run', 'signup'].includes(command) || argv.length > 1) throw new Error('Usage: light-traffic.mjs [run|signup|hold]');
     config = readConfig(env);
   } catch (error) {
     err(error.message);

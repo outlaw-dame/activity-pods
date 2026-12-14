@@ -101,3 +101,26 @@ test('main rejects unknown commands and bad config with status 2', async () => {
   assert.equal(await main(['nope'], env, { err: () => {} }), 2);
   assert.equal(await main(['run'], { ...env, STAGING_TRAFFIC_SEED: '' }, { err: () => {} }), 2);
 });
+
+
+test('maintenance hold does not read credentials or make network requests', async () => {
+  const lines = [];
+  const guarded = new Proxy({}, { get() { throw new Error('environment must not be read'); } });
+  const result = await main(['hold'], guarded, {
+    log: line => lines.push(line),
+    fetchImpl: async () => { throw new Error('network must not be used'); }
+  });
+  assert.equal(result, 0);
+  assert.deepEqual(lines, ['staging-light-traffic: MAINTENANCE HOLD; no requests attempted']);
+  assert.equal(await main(['hold','extra'], env, {err: () => {}}), 2);
+});
+
+test('forbidden synthetic logins remain a real failure and cannot create writes', async () => {
+  const calls = [];
+  const lines = [];
+  const result = await main(['run'], env, { fetchImpl: fakeFetch(calls, { loginStatus: 403 }), log: line => lines.push(line) });
+  assert.equal(result, 1);
+  assert.equal(calls.length, 2);
+  assert.ok(calls.every(call => call.url.endsWith('/auth/login')));
+  assert.ok(lines.includes('round: 0 posts, 0 likes, 0 reads, 2 failed'));
+});

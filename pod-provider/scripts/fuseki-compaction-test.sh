@@ -31,11 +31,15 @@ fail=0
 check() { if eval "$2"; then echo "PASS $1"; else echo "FAIL $1"; fail=1; fi; }
 
 start_fuseki() {
+  local -a wrapper_args=()
+  if [ "${FUSEKI_BAKED_MAINTENANCE:-false}" != true ]; then
+    wrapper_args=(-v "$(pwd)/docker/fuseki:/fuseki-maintenance:ro" --entrypoint /fuseki-maintenance/entrypoint-with-compaction.sh)
+  fi
   docker rm -f "${NAME}" >/dev/null 2>&1 || true
   docker run -d --name "${NAME}" -p "${PORT}:3030" --ulimit "nofile=${NOFILE:-1048576}:${NOFILE:-1048576}" \
     -e ADMIN_PASSWORD=admin -e JVM_ARGS=-Xmx1200m -e FUSEKI_COMPACT_ON_START="$1" -e FUSEKI_COMPACT_MIN_MB="${FUSEKI_COMPACT_MIN_MB:-8}" \
-    -v "${DATA}:/fuseki" -v "$(pwd)/docker/fuseki:/fuseki-maintenance:ro" \
-    --entrypoint /fuseki-maintenance/entrypoint-with-compaction.sh "${IMAGE}" /jena-fuseki/fuseki-server >/dev/null
+    -v "${DATA}:/fuseki" "${wrapper_args[@]}" \
+    "${IMAGE}" /jena-fuseki/fuseki-server >/dev/null
   for _ in $(seq 1 600); do curl -s -o /dev/null --max-time 2 "${F}/\$/ping" && return 0; sleep 1; done
   echo "Fuseki did not start" >&2; docker logs --tail 80 "${NAME}" >&2; exit 1
 }

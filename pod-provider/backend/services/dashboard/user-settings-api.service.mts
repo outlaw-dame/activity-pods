@@ -7097,6 +7097,8 @@ export const UserSettingsApiService = {
           resourceUri: existing.resourceUri,
           resource: {
             '@context': CONTEXT,
+            // ldp.resource.put takes the URI from the resource itself; without it the call fails validation.
+            id: existing.resourceUri,
             type: this.resourceTypeForContainer('preferences'),
             category: HASHTAG_FOLLOWS_PREF_CATEGORY,
             value: encodePreferenceObject(value),
@@ -8114,6 +8116,8 @@ export const UserSettingsApiService = {
           resourceUri: existing.resourceUri,
           resource: {
             '@context': CONTEXT,
+            // ldp.resource.put takes the URI from the resource itself; without it the call fails validation.
+            id: existing.resourceUri,
             type: this.resourceTypeForContainer('preferences'),
             category: ATPROTO_SYNC_PREF_CATEGORY,
             value: encodePreferenceObject(value),
@@ -8606,7 +8610,13 @@ export const UserSettingsApiService = {
             call: <T,>(...args: Parameters<CallAction>) => this.broker.call<T>(...args)
           };
           await this.performConfiguredAtprotoSync(fakeCtx, webId, { reason: 'scheduled', force: false }).catch(
-            () => null
+            (error: unknown) => {
+              this.logger.warn(
+                '[ATProtoSync] scheduled sync for %s could not finish: %s',
+                webId,
+                String((error as ErrorFields | null)?.message || error).slice(0, 200)
+              );
+            }
           );
         }
       } finally {

@@ -415,3 +415,62 @@ describe('sandbox limits and modes', () => {
     expect(checked).toEqual([`${NOTES}/n1`]);
   });
 });
+
+
+describe('typed application-authorized pod search over the real RDF worker',()=>{
+  const {createAuthorizedAppPodSearch}=require('../services/utils/authorized-app-pod-search.mts');
+  const {ProviderSearchCoordinator}=require('../services/utils/provider-search-coordinator.mts');
+  const auth=(appUri=APP)=>async()=>({appUri,podOwner:OWNER,dataset:'alice',epoch:'fixture-1'});
+  const signal=new AbortController().signal;
+  const search=(source,query,limit=10)=>source.search({query,limit},signal);
+  test('only approved text fields and readable resources are searched',async()=>{
+    const pod=makePod();
+    const source=createAuthorizedAppPodSearch({call:pod.call},auth(),readSandboxConfig({}));
+    expect(await search(source,'NOTE')).toEqual({results:[{resourceId:NOTES+'/n1'}]});
+    expect(await search(source,'Picnic')).toEqual({results:[{resourceId:EVENTS+'/e1'}]});
+    expect(await search(source,'Private note')).toEqual({results:[]});
+    expect(await search(source,SECRET)).toEqual({results:[]});
+    expect(await search(source,'Bob')).toEqual({results:[]});
+    expect(await search(source,'Write-only')).toEqual({results:[]});
+    expect(await search(source,'City')).toEqual({results:[]});
+  });
+  test('unregistered app and missing special right cannot run search',async()=>{
+    const pod=makePod();
+    for(const app of [UNREGISTERED_CLIENT,APP_WITHOUT_RIGHT]){
+      const source=createAuthorizedAppPodSearch({call:pod.call},auth(app),readSandboxConfig({}));
+      await expect(search(source,'note')).rejects.toThrow('Authorized pod search unavailable');
+    }
+    expect(pod.calls.some(c=>c.action==='triplestore.query')).toBe(false);
+  });
+  test('authorization loss after evaluation cannot disclose previous matches',async()=>{
+    const pod=makePod();
+    let calls=0;
+    const source=createAuthorizedAppPodSearch({call:pod.call},async()=>{
+      calls++;
+      return calls===1?{appUri:APP,podOwner:OWNER,dataset:'alice',epoch:'fixture-1'}:null;
+    },readSandboxConfig({}));
+    await expect(search(source,'note')).rejects.toThrow('Authorized pod search unavailable');
+    expect(calls).toBe(2);
+  });
+  test('revoked resource access is refused even when the admission epoch is unchanged',async()=>{
+    const pod=makePod();
+    const real=pod.call.getMockImplementation();
+    let checks=0;
+    pod.call.mockImplementation(async(action,params)=>{
+      if(action==='webacl.resource.hasRights'&&params.resourceUri===NOTES+'/n1'&&++checks>1)return {read:false};
+      return real(action,params);
+    });
+    const source=createAuthorizedAppPodSearch({call:pod.call},auth(),readSandboxConfig({}));
+    await expect(search(source,'note')).rejects.toThrow('Authorized pod search unavailable');
+  });
+  test('bounded overflow is unavailable, not falsely empty or silently incomplete',async()=>{
+    const pod=makePod();
+    const source=createAuthorizedAppPodSearch({call:pod.call},auth(),readSandboxConfig({}));
+    const coordinator=new ProviderSearchCoordinator(5000,2);
+    expect(await coordinator.search([{scope:'personal',request:{query:'note',limit:10}}],new Map([['personal',source]])))
+      .toEqual([{scope:'personal',status:'ok',page:{results:[{resourceId:NOTES+'/n1'}]}}]);
+    // Two readable event names contain the letter c.
+    await expect(search(source,'c',1)).rejects.toThrow('Authorized pod search unavailable');
+    await expect(source.search({query:'note',limit:10,cursor:'unqualified'},signal)).rejects.toThrow('Authorized pod search unavailable');
+  });
+});

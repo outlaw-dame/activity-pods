@@ -35,7 +35,7 @@ function typedQuery(request:SourceSearchRequest):string {
   // JSON string escaping for quote/backslash is valid SPARQL; exclude control
   // code points and malformed Unicode rather than allowing other escape forms.
   if(typeof request.query!=='string'||!request.query.trim()||Buffer.byteLength(request.query)>512||
-    request.query!==request.query.toWellFormed()||[...request.query].some(ch=>ch.codePointAt(0)!<32||ch.codePointAt(0)===127)||
+    request.query!==Buffer.from(request.query,'utf8').toString('utf8')||[...request.query].some(ch=>ch.codePointAt(0)!<32||ch.codePointAt(0)===127)||
     !Number.isSafeInteger(request.limit)||request.limit<1||request.limit>100||request.cursor!==undefined)throw fail();
   const literal=JSON.stringify(request.query.trim());
   const pairs=FIELDS.map(([type,field])=>`(<${AS}${type}> <${AS}${field}>)`).join(' ');
@@ -69,6 +69,7 @@ export function createAuthorizedAppPodSearch(ctx:SandboxContext,authenticate:Aut
   return {async search(request:SourceSearchRequest,signal:AbortSignal):Promise<SourceSearchPage>{
     signal.throwIfAborted();
     const query=typedQuery(request);
+    const limit=request.limit;
     const admission=await authenticate();
     if(!admitted(admission))throw fail();
     const scope=Object.freeze({...admission});
@@ -77,7 +78,7 @@ export function createAuthorizedAppPodSearch(ctx:SandboxContext,authenticate:Aut
     const input={appUri:scope.appUri,podOwner:scope.podOwner,dataset:scope.dataset,config};
     const result=await executeAppSparqlQuery(ctx,{...input,query,accept:MIME.SPARQL_JSON});
     signal.throwIfAborted();
-    if(result.responseType!==MIME.SPARQL_JSON||!Array.isArray(result.body)||result.body.length>request.limit)throw fail();
+    if(result.responseType!==MIME.SPARQL_JSON||!Array.isArray(result.body)||result.body.length>limit)throw fail();
     const seen=new Set<string>();
     const results=Array.from(result.body,(row:unknown)=>{
       if(!row||typeof row!=='object')throw fail();

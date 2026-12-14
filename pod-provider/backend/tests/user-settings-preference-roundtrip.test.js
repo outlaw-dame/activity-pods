@@ -20,7 +20,8 @@ const MINUTE = 60 * 1000;
 const NOW = Date.parse('2026-12-14T12:00:00.000Z');
 
 async function roundTrip(uri, resource) {
-  const expanded = await jsonld.expand({ ...resource, '@id': uri });
+  const { id: _id, '@id': _atId, ...rest } = resource;
+  const expanded = await jsonld.expand({ ...rest, '@id': uri });
   const { '@context': _context, ...compacted } = await jsonld.compact(expanded, resource['@context']);
   return compacted;
 }
@@ -40,7 +41,12 @@ function createStore() {
         return uri;
       }
       if (action === 'ldp.resource.put') {
-        resources.set(params.resourceUri, await roundTrip(params.resourceUri, params.resource));
+        // SemApps 1.3.6 ldp.resource.put has no resourceUri parameter: it takes the URI from the resource
+        // itself and fails parameter validation when the resource has none.
+        const uri = params.resource?.id || params.resource?.['@id'];
+        if (!uri) throw new Error('Parameters validation error!');
+        if (!resources.has(uri)) throw new Error(`Not found: ${uri}`);
+        resources.set(uri, await roundTrip(uri, params.resource));
         return true;
       }
       if (action === 'ldp.resource.delete') {

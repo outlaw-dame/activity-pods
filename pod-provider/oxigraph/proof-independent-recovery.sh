@@ -37,9 +37,13 @@ start() {
 }
 start "$src" "$root/source"
 timeout 90 node pod-provider/oxigraph/proof-independent-recovery.mjs prepare
-docker stop -t 30 "$src"
+# The deployed server did not complete a graceful SIGTERM within the first
+# rehearsal's 30-second deadline. Explicitly test abrupt process loss instead.
+# This remains a stopped-volume copy, not an online snapshot consistency proof.
+docker kill --signal KILL "$src"
 code="$(docker inspect -f '{{.State.ExitCode}}' "$src")"
-[[ "$code" == 0 || "$code" == 143 ]]
+[[ "$code" == 137 ]]
+printf 'source_exit=%s\n' "$code" > "$out/source-stop.txt"
 [[ "$(docker inspect -f '{{.State.OOMKilled}}' "$src")" == false ]]
 sudo cp -a "$root/source/." "$root/target/"
 # The original remains stopped; target is a distinct directory/volume.

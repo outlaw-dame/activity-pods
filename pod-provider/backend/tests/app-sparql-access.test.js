@@ -517,3 +517,59 @@ describe('authorization-bound encrypted pod search continuation',()=>{
     await expect(wrongKey.search({query:'c',limit:1,cursor:first.cursor},signal)).rejects.toThrow('Authorized pod search unavailable');
   });
 });
+
+
+describe('direct owner registered content search over existing RDF worker',()=>{
+  const {createDirectOwnerPodSearch,createAuthorizedAppPodSearch}=require('../services/utils/authorized-app-pod-search.mts');
+  const {randomBytes}=require('node:crypto');
+  const shape='https://shapes.example/owner-note';
+  const root=OWNER+'/data';
+  const admission={appUri:OWNER,podOwner:OWNER,dataset:'alice',epoch:'owner-1'};
+  const signal=new AbortController().signal;
+  function ownerPod(){
+    const pod=makePod();
+    const real=pod.call.getMockImplementation();
+    pod.call.mockImplementation(async(action,params,opts)=>{
+      if(action==='solid-storage.getUrl')return root;
+      if(action==='data-registry.get')return {id:root+'/registry',type:'interop:DataRegistry','interop:hasDataRegistration':[NOTES,EVENTS]};
+      if(action==='data-registrations.getByShapeTree'&&params.shapeTreeUri===shape)return NOTES;
+      if(action==='webacl.resource.hasRights'&&params.webId===OWNER)return {read:params.resourceUri===NOTES+'/n1'||params.resourceUri===NOTES+'/n2'};
+      return real(action,params,opts);
+    });
+    return pod;
+  }
+  test('direct owner sees own private and public note data; app remains separately scoped',async()=>{
+    const pod=ownerPod(),auth=async()=>admission;
+    const source=createDirectOwnerPodSearch({call:pod.call},auth,[shape],readSandboxConfig({}));
+    expect(await source.search({query:'note',limit:10},signal)).toEqual({results:[{resourceId:NOTES+'/n1'},{resourceId:NOTES+'/n2'}]});
+    expect(await source.search({query:SECRET,limit:10},signal)).toEqual({results:[]});
+    expect(await source.search({query:'Picnic',limit:10},signal)).toEqual({results:[]});
+    const app=createAuthorizedAppPodSearch({call:pod.call},async()=>({...admission,appUri:APP}),readSandboxConfig({}));
+    expect(await app.search({query:'note',limit:10},signal)).toEqual({results:[{resourceId:NOTES+'/n1'}]});
+  });
+  test('refuses non-owner admission and out-of-registry container before reading it',async()=>{
+    const pod=ownerPod();
+    const denied=createDirectOwnerPodSearch({call:pod.call},async()=>({...admission,appUri:APP}),[shape],readSandboxConfig({}));
+    await expect(denied.search({query:'note',limit:10},signal)).rejects.toThrow('Authorized pod search unavailable');
+    const real=pod.call.getMockImplementation();
+    pod.call.mockImplementation(async(action,params,opts)=>{
+      if(action==='data-registrations.getByShapeTree')return root+'/unregistered';
+      return real(action,params,opts);
+    });
+    const source=createDirectOwnerPodSearch({call:pod.call},async()=>admission,[shape],readSandboxConfig({}));
+    await expect(source.search({query:'note',limit:10},signal)).rejects.toThrow('Owner search scope refused');
+    expect(pod.call.mock.calls.some(([action,params])=>action==='ldp.container.getUris'&&params.containerUri===root+'/unregistered')).toBe(false);
+  });
+  test('owner pagination cannot be reused by a delegated app or after epoch changes',async()=>{
+    const pod=ownerPod(),key=randomBytes(32);
+    let epoch='owner-1';
+    const source=createDirectOwnerPodSearch({call:pod.call},async()=>({...admission,epoch}),[shape],readSandboxConfig({}),{key});
+    const first=await source.search({query:'note',limit:1},signal);
+    expect(first.results).toEqual([{resourceId:NOTES+'/n1'}]);
+    expect(await source.search({query:'note',limit:1,cursor:first.cursor},signal)).toEqual({results:[{resourceId:NOTES+'/n2'}]});
+    const app=createAuthorizedAppPodSearch({call:pod.call},async()=>({...admission,appUri:APP}),readSandboxConfig({}),{key});
+    await expect(app.search({query:'note',limit:1,cursor:first.cursor},signal)).rejects.toThrow('Authorized pod search unavailable');
+    epoch='owner-2';
+    await expect(source.search({query:'note',limit:1,cursor:first.cursor},signal)).rejects.toThrow('Authorized pod search unavailable');
+  });
+});

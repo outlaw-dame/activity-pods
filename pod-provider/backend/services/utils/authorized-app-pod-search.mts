@@ -1,5 +1,5 @@
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
-import { executeAppSparqlQuery, listReadableResources, readSandboxConfig, MIME,
+import { executeAppSparqlQuery, listReadableResources, executeOwnerSearchSnapshot, listOwnerSearchResources, readSandboxConfig, MIME,
   type SandboxContext, type SandboxConfig } from './app-sparql-sandbox.mts';
 import type { SearchSource, SourceSearchRequest, SourceSearchPage } from './provider-search-coordinator.mts';
 
@@ -25,8 +25,8 @@ function checkedClock(now:number):number {
 function tokenShape(token:unknown):token is string {
   return typeof token==='string'&&token.length>0&&token.length<=MAX_CURSOR&&/^[A-Za-z0-9_-]+$/u.test(token);
 }
-function cursorScope(scope:Admission,query:string,limit:number):Buffer {
-  return Buffer.from(JSON.stringify(['papel-authorized-app-pod-search-v1',scope.appUri,scope.podOwner,scope.dataset,scope.epoch,query.trim(),limit]));
+function cursorScope(scope:Admission,query:string,limit:number,ownerShapes?:readonly string[]):Buffer {
+  return Buffer.from(JSON.stringify(ownerShapes?['papel-direct-owner-pod-search-v1',scope.podOwner,scope.dataset,scope.epoch,ownerShapes,query.trim(),limit]:['papel-authorized-app-pod-search-v1',scope.appUri,scope.podOwner,scope.dataset,scope.epoch,query.trim(),limit]));
 }
 function sealCursor(key:Buffer,scope:Buffer,last:string,now:number):string {
   const nonce=randomBytes(12);
@@ -62,14 +62,14 @@ const iri=(value:unknown):value is string=>{
   try{const url=new URL(value);return ['http:','https:'].includes(url.protocol)&&!url.username&&!url.password&&!url.hash&&!url.search;}
   catch{return false;}
 };
-function admitted(value:Admission|null):value is Admission {
-  return !!value&&iri(value.appUri)&&iri(value.podOwner)&&value.appUri!==value.podOwner&&
+function admitted(value:Admission|null,ownerMode=false):value is Admission {
+  return !!value&&iri(value.appUri)&&iri(value.podOwner)&&(ownerMode?value.appUri===value.podOwner:value.appUri!==value.podOwner)&&
     typeof value.dataset==='string'&&/^[a-z0-9][a-z0-9._-]{0,127}$/u.test(value.dataset)&&
     !['system','settings'].includes(value.dataset)&&typeof value.epoch==='string'&&
     value.epoch.length>0&&Buffer.byteLength(value.epoch)<=256;
 }
-function same(a:Admission,b:Admission|null):boolean {
-  return admitted(b)&&a.appUri===b.appUri&&a.podOwner===b.podOwner&&a.dataset===b.dataset&&a.epoch===b.epoch;
+function same(a:Admission,b:Admission|null,ownerMode=false):boolean {
+  return admitted(b,ownerMode)&&a.appUri===b.appUri&&a.podOwner===b.podOwner&&a.dataset===b.dataset&&a.epoch===b.epoch;
 }
 function typedQuery(request:SourceSearchRequest,after?:string):string {
   // No arbitrary SPARQL, field names, shapes or predicates from the client.
@@ -109,6 +109,20 @@ async function verifyApp(ctx:SandboxContext,scope:Admission):Promise<void>{
  */
 export function createAuthorizedAppPodSearch(ctx:SandboxContext,authenticate:Authenticate,
   config:SandboxConfig=readSandboxConfig(),pagination?:PaginationOptions):SearchSource {
+  return createPodSearch(ctx,authenticate,config,pagination);
+}
+
+/** Trusted direct-principal admission only. shapeTrees must be a fixed provider
+ * policy of searchable content shapes, not a client option or a general grant.
+ * This searches the owner's own registered data, not shared remote resources. */
+export function createDirectOwnerPodSearch(ctx:SandboxContext,authenticate:Authenticate,
+  shapeTrees:readonly string[],config:SandboxConfig=readSandboxConfig(),pagination?:PaginationOptions):SearchSource {
+  if(!Array.isArray(shapeTrees)||shapeTrees.length<1||shapeTrees.length>32||new Set(shapeTrees).size!==shapeTrees.length)throw fail();
+  return createPodSearch(ctx,authenticate,config,pagination,Object.freeze([...shapeTrees].sort()));
+}
+function createPodSearch(ctx:SandboxContext,authenticate:Authenticate,config:SandboxConfig,
+  pagination?:PaginationOptions,ownerShapes?:readonly string[]):SearchSource {
+  const ownerMode=ownerShapes!==undefined;
   const key=pagination?Buffer.from(pagination.key):undefined;
   if(key&&key.length!==32)throw fail();
   const now=pagination?.now??Date.now;
@@ -120,15 +134,16 @@ export function createAuthorizedAppPodSearch(ctx:SandboxContext,authenticate:Aut
     if(inputRequest.cursor!==undefined&&!key)throw fail();
     const limit=inputRequest.limit;
     const admission=await authenticate();
-    if(!admitted(admission))throw fail();
+    if(!admitted(admission,ownerMode))throw fail();
     const scope=Object.freeze({...admission});
-    const binding=cursorScope(scope,inputRequest.query,limit);
+    const binding=cursorScope(scope,inputRequest.query,limit,ownerShapes);
     const after=inputRequest.cursor===undefined?undefined:openCursor(key!,binding,inputRequest.cursor,now());
     const query=typedQuery(inputRequest,after);
-    await verifyApp(ctx,scope);
+    if(!ownerMode)await verifyApp(ctx,scope);
     signal.throwIfAborted();
     const input={appUri:scope.appUri,podOwner:scope.podOwner,dataset:scope.dataset,config};
-    const result=await executeAppSparqlQuery(ctx,{...input,query,accept:MIME.SPARQL_JSON});
+    const result=ownerShapes?await executeOwnerSearchSnapshot(ctx,{...input,shapeTrees:ownerShapes,query}):
+      await executeAppSparqlQuery(ctx,{...input,query,accept:MIME.SPARQL_JSON});
     signal.throwIfAborted();
     if(result.responseType!==MIME.SPARQL_JSON||!Array.isArray(result.body)||result.body.length>limit+1||(!key&&result.body.length>limit))throw fail();
     const seen=new Set<string>();
@@ -145,12 +160,12 @@ export function createAuthorizedAppPodSearch(ctx:SandboxContext,authenticate:Aut
     });
     // Re-evaluate grants and resource ACLs after snapshot execution; do not
     // return a partial answer from a scope that changed while querying.
-    if(!same(scope,await authenticate()))throw fail();
-    await verifyApp(ctx,scope);
-    const readable=await listReadableResources(ctx,input);
+    if(!same(scope,await authenticate(),ownerMode))throw fail();
+    if(!ownerMode)await verifyApp(ctx,scope);
+    const readable=ownerShapes?await listOwnerSearchResources(ctx,{...input,shapeTrees:ownerShapes}):await listReadableResources(ctx,input);
     const current=new Set(readable.resources);
     if(results.some(row=>!current.has(row.resourceId)))throw fail();
-    if(!same(scope,await authenticate()))throw fail();
+    if(!same(scope,await authenticate(),ownerMode))throw fail();
     signal.throwIfAborted();
     const page=results.slice(0,limit);
     return {results:page,...(key&&results.length>limit?{cursor:sealCursor(key,binding,page[page.length-1]!.resourceId,now())}:{})};

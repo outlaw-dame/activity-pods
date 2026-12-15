@@ -253,6 +253,46 @@ describe('sequencer', () => {
     seq.close();
   });
 
+  test('a persisted sequencer restart preserves replay bytes, deduplication and wakes reconnecting readers', async () => {
+    const dir = freshDir();
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, 'sequencer.sqlite');
+    const did = plcDid('restart-replay');
+    const event = i => ({
+      did,
+      kind: '#identity',
+      eventId: `restart-${i}`,
+      body: encode({ did, handle: `h${i}.example.org` })
+    });
+    let seq = new SqliteEventSequencer({ file });
+    try {
+      expect(await seq.append([event(1), event(2), event(3)])).toEqual([1, 2, 3]);
+      const before = seq.read({ after: 1, limit: 10 }).map(f => Buffer.from(f.frame));
+      await seq.setMeta('restart-proof', 'checkpoint');
+      const waiting = seq.waitForNewer(3, 10000);
+      seq.close();
+      await expect(waiting).resolves.toBe(false);
+      expect(seq.waiting()).toBe(0);
+      seq = new SqliteEventSequencer({ file });
+      expect(seq.range()).toEqual({ head: 3, oldest: 1 });
+      expect(await seq.getMeta('restart-proof')).toBe('checkpoint');
+      expect(seq.read({ after: 1, limit: 10 }).map(f => Buffer.from(f.frame))).toEqual(before);
+      expect(await seq.append([event(2)])).toEqual([2]);
+      const readers = Array.from({ length: 8 }, () => seq.waitForNewer(3, 10000));
+      const cancelled = new AbortController();
+      const abandoned = seq.waitForNewer(3, 10000, cancelled.signal);
+      cancelled.abort();
+      await expect(abandoned).resolves.toBe(false);
+      expect(await seq.append([event(4), event(5)])).toEqual([4, 5]);
+      expect(await Promise.all(readers)).toEqual(Array(8).fill(true));
+      expect(seq.waiting()).toBe(0);
+      expect(seq.read({ after: 3, limit: 10 }).map(f => f.seq)).toEqual([4, 5]);
+      expect(seq.range()).toEqual({ head: 5, oldest: 1 });
+    } finally {
+      seq.close();
+    }
+  });
+
   test('retention sweeps old rows and never reuses a seq; reads are capped by limit and bytes', async () => {
     const dir = freshDir();
     fs.mkdirSync(dir, { recursive: true });

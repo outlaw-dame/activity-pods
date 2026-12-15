@@ -1,6 +1,6 @@
 # Our Oxigraph image
 
-The triplestore we are moving the Pods to, built from upstream ActivityPods' Oxigraph server at a pinned commit, with
+The primary triplestore for Papel staging, built from upstream ActivityPods' Oxigraph server at a pinned commit, with
 our patches. CI builds it, checks it and, on master, publishes it as `ghcr.io/outlaw-dame/activitypods-oxigraph`;
 deployments use it by digest.
 
@@ -40,10 +40,40 @@ is deployed.
 To upgrade upstream: change the commit in `source.env`, rebase the patches on it and let CI run the smoke test and the
 backend proofs (`.github/workflows/triplestore-both-stores.yml`) on the result.
 
-`pod-provider/docker-compose.yml` has an `oxigraph` service for it, opt-in with `--profile oxigraph`, on
-`127.0.0.1:3031`, pinned by digest, sharing Fuseki's admin password. After a new image is published, update the digest
-there from the workflow's job summary.
+`pod-provider/docker-compose.yml` defines the pinned `oxigraph` service on `127.0.0.1:3031`. The base Compose
+file still supports existing Fuseki installations and compatibility tests; it must not be interpreted as a requirement
+to run both stores. For a **new, empty** installation start only the intended services (from `pod-provider`):
+
+```sh
+docker compose --profile oxigraph up -d traefik domain-guard oxigraph redis mailcatcher
+```
+
+The `redis` service name is retained for compatibility but runs Valkey. Configure the backend's effective
+`SEMAPPS_TRIPLESTORE_URL` (or `SEMAPPS_SPARQL_ENDPOINT`, not conflicting values) to `http://localhost:3031/`
+when the backend runs on the host, or `http://oxigraph:3030/` on the Compose network. Use the same unique secret
+as the Oxigraph container. Leave `SEMAPPS_TRIPLESTORE_MIRROR_URL` unset or empty. The legacy TripleAdmin Compose
+service still depends on Fuseki; do not start it with this profile until its Oxigraph compatibility is qualified.
+Existing installations must verify dataset inventory, whole RDF dataset fingerprints including named graphs and ACLs,
+and application compatibility before moving authority; never point an existing provider at an unverified empty store.
+Do not change the base Compose default silently for existing installations. After a new image is published, update the
+digest from the workflow's job summary.
 
 ### Crash-consistent dataset publication
 
 New dataset creation initializes and flushes a hidden per-name scratch directory before renaming it into the dataset namespace and syncing the parent. Retrying may discard only unpublished scratch data, which could not have accepted acknowledged dataset writes. This assumes the existing single server owner of the volume. Published datasets are never automatically deleted or repaired. Keep the primary authoritative and use reviewed recovery procedures for damage to an existing published dataset. The image smoke checks interrupted initialization, unrelated dataset preservation and read-only reopen after container replacement; the full mirror restart proof remains required.
+
+### Papel staging consolidation (2026-12-15 UTC)
+
+A private read-only probe using the deployed backend's own `createStoreClient`, `parseNQuads`, `fingerprint` and
+`sameFingerprint` verified nine datasets and 38,845 quads in both Oxigraph and the temporary reverse Fuseki mirror.
+The primary endpoint was already Oxigraph; this was mirror retirement, not a primary-store change. The inventory
+and content proof was repeated as the backend configuration changed and still matched. The probe rejects cyclic
+blank-node graphs and checks for concurrent mutation by reading the source twice; it is bounded staging evidence,
+not a general proof of all RDF graph isomorphism cases or a substitute for authorization tests.
+
+The deployed backend's mirror URL and password were cleared, its 228 services started and `/api/ready` returned 200.
+The old Fuseki process was replaced with a one-shot retirement command and its volume retained. Both stores received
+fresh backups; Oxigraph daily and weekly backups are enabled. Do not re-enable Fuseki as a second primary or switch
+back to its retained snapshot without reconciling subsequent Oxigraph writes. Recovery testing and sustained mixed
+workload acceptance remain open. Existing release/authorization gates, native Fuseki compatibility proofs, and
+historical maintenance paths are intentionally not removed by operational consolidation.

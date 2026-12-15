@@ -43,3 +43,27 @@ version 80.
 `VALKEY_MAXMEMORY` (default `1gb`) caps memory with `noeviction`, so a full
 server rejects writes instead of being killed by the kernel. Size it for your
 pods.
+
+## Papel staging routing and retirement (2026-12-15 UTC)
+
+The deployed endpoints were independently resolved without logging credentials. All inspected Redis-compatible
+application routes use the same Valkey server (logical DB separation preserved):
+
+| Role | Logical database |
+| --- | ---: |
+| SemApps cache | 0 |
+| SemApps queue service | 1 |
+| OIDC provider | 2 |
+| ActivityPods general Redis URL | 3 |
+| Moleculer transporter and Fedify | 4 |
+| Media ingress and workers | 5 |
+
+The separate Redis 8.2 server was empty and had no non-probe connections in the preceding diagnostic, with only 12
+lifetime commands. It was parked after a fresh backup; the original volume remains intact. Valkey received a fresh
+backup and daily/weekly schedules. No logical databases, queue checkpoints, session keys or authentication settings
+were moved or reset. Redis-named environment variables, client libraries and Redis Streams command names remain
+valid wire-compatible interfaces; do not introduce a second database server just to rename them. The isolated
+Valkey Streams proof used a unique temporary key in DB 15, confirmed delivery, pending recovery with XAUTOCLAIM,
+acknowledgment and deletion, and removed its own key. This is a smoke test, not a full workload recovery proof.
+Logical DB numbers are namespace separation, not a tenant security boundary; future scale-out must explicitly
+qualify queue/sessions isolation and Redis Cluster limitations before changing topology.

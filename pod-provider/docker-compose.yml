@@ -90,7 +90,7 @@ services:
   # here. Pinned by the digest the "Oxigraph image" workflow published from master.
   oxigraph:
     profiles: ['oxigraph']
-    image: ghcr.io/outlaw-dame/activitypods-oxigraph@sha256:4f63fd215c7c07211e47988297aa4265fd85c1fee3c190f5ec04cbca7a9e99ea
+    image: ghcr.io/outlaw-dame/activitypods-oxigraph@sha256:a9c9201976e53ae58b7096113666d570a55ad8baf2b74e232f47f55be029032c
     container_name: oxigraph
     volumes:
       - ./data/oxigraph:/data:z

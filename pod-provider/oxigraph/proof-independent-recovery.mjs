@@ -1,3 +1,6 @@
+/* global fetch, AbortSignal */
+import { Buffer } from 'node:buffer';
+import console from 'node:console';
 import assert from 'node:assert/strict';
 import { readFile, writeFile } from 'node:fs/promises';
 import { createClient, parseNQuads, fingerprint, sameFingerprint } from '../scripts/triplestore-migration/store.mjs';

@@ -1,3 +1,4 @@
+import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { executeAppSparqlQuery, listReadableResources, readSandboxConfig, MIME,
   type SandboxContext, type SandboxConfig } from './app-sparql-sandbox.mts';
 import type { SearchSource, SourceSearchRequest, SourceSearchPage } from './provider-search-coordinator.mts';
@@ -9,6 +10,46 @@ interface Admission {
   readonly epoch:string;
 }
 type Authenticate=()=>Promise<Admission|null>;
+interface PaginationOptions {
+  // Provider-managed secret, shared only across instances of this source.
+  // No caller-supplied keys, default key or plaintext fallback.
+  readonly key:Uint8Array;
+  readonly now?:()=>number;
+}
+const TTL=5*60*1000;
+const MAX_CURSOR=8192;
+function checkedClock(now:number):number {
+  if(!Number.isSafeInteger(now)||now<0||now>Number.MAX_SAFE_INTEGER-TTL)throw fail();
+  return now;
+}
+function tokenShape(token:unknown):token is string {
+  return typeof token==='string'&&token.length>0&&token.length<=MAX_CURSOR&&/^[A-Za-z0-9_-]+$/u.test(token);
+}
+function cursorScope(scope:Admission,query:string,limit:number):Buffer {
+  return Buffer.from(JSON.stringify(['papel-authorized-app-pod-search-v1',scope.appUri,scope.podOwner,scope.dataset,scope.epoch,query.trim(),limit]));
+}
+function sealCursor(key:Buffer,scope:Buffer,last:string,now:number):string {
+  const nonce=randomBytes(12);
+  const cipher=createCipheriv('aes-256-gcm',key,nonce);
+  cipher.setAAD(scope);
+  const ciphertext=Buffer.concat([cipher.update(JSON.stringify({last,expires:checkedClock(now)+TTL}),'utf8'),cipher.final()]);
+  const token=Buffer.concat([nonce,cipher.getAuthTag(),ciphertext]).toString('base64url');
+  if(!tokenShape(token))throw fail();
+  return token;
+}
+function openCursor(key:Buffer,scope:Buffer,token:string,now:number):string {
+  try{
+    if(!tokenShape(token))throw fail();
+    const bytes=Buffer.from(token,'base64url');
+    if(bytes.length<29||bytes.toString('base64url')!==token)throw fail();
+    const cipher=createDecipheriv('aes-256-gcm',key,bytes.subarray(0,12));
+    cipher.setAAD(scope);
+    cipher.setAuthTag(bytes.subarray(12,28));
+    const value=JSON.parse(Buffer.concat([cipher.update(bytes.subarray(28)),cipher.final()]).toString('utf8'));
+    if(!value||!iri(value.last)||!Number.isSafeInteger(value.expires)||value.expires<=checkedClock(now)||value.expires>now+TTL)throw fail();
+    return value.last;
+  }catch{throw fail();}
+}
 const AS='https://www.w3.org/ns/activitystreams#';
 const FIELDS=[
   ['Note','name'],['Note','content'],['Note','summary'],
@@ -30,13 +71,13 @@ function admitted(value:Admission|null):value is Admission {
 function same(a:Admission,b:Admission|null):boolean {
   return admitted(b)&&a.appUri===b.appUri&&a.podOwner===b.podOwner&&a.dataset===b.dataset&&a.epoch===b.epoch;
 }
-function typedQuery(request:SourceSearchRequest):string {
+function typedQuery(request:SourceSearchRequest,after?:string):string {
   // No arbitrary SPARQL, field names, shapes or predicates from the client.
   // JSON string escaping for quote/backslash is valid SPARQL; exclude control
   // code points and malformed Unicode rather than allowing other escape forms.
   if(typeof request.query!=='string'||!request.query.trim()||Buffer.byteLength(request.query)>512||
     request.query!==Buffer.from(request.query,'utf8').toString('utf8')||[...request.query].some(ch=>ch.codePointAt(0)!<32||ch.codePointAt(0)===127)||
-    !Number.isSafeInteger(request.limit)||request.limit<1||request.limit>100||request.cursor!==undefined)throw fail();
+    !Number.isSafeInteger(request.limit)||request.limit<1||request.limit>100||(request.cursor!==undefined&&!tokenShape(request.cursor)))throw fail();
   const literal=JSON.stringify(request.query.trim());
   const pairs=FIELDS.map(([type,field])=>`(<${AS}${type}> <${AS}${field}>)`).join(' ');
   return `SELECT DISTINCT ?resource WHERE {
@@ -45,6 +86,7 @@ function typedQuery(request:SourceSearchRequest):string {
     VALUES (?kind ?field) { ${pairs} }
     FILTER(isIRI(?resource) && isLiteral(?value))
     FILTER(CONTAINS(LCASE(STR(?value)),LCASE(${literal})))
+    ${after===undefined?'':`FILTER(STR(?resource) > ${JSON.stringify(after)})`}
   } ORDER BY STR(?resource) LIMIT ${request.limit+1}`;
 }
 async function verifyApp(ctx:SandboxContext,scope:Admission):Promise<void>{
@@ -62,29 +104,43 @@ async function verifyApp(ctx:SandboxContext,scope:Admission):Promise<void>{
  * Only legacy whole-registration grants supported by the existing sandbox are
  * admitted. Native selected-resource and direct owner search need separate
  * authorization sources. No HTTP route, public indexing, snippets or counts.
- * Until scoped encrypted pagination qualifies, over-limit results are refused.
+ * Pagination is optional and requires a provider-managed key and current
+ * authorization epoch. Without that key, over-limit results are refused.
  */
 export function createAuthorizedAppPodSearch(ctx:SandboxContext,authenticate:Authenticate,
-  config:SandboxConfig=readSandboxConfig()):SearchSource {
+  config:SandboxConfig=readSandboxConfig(),pagination?:PaginationOptions):SearchSource {
+  const key=pagination?Buffer.from(pagination.key):undefined;
+  if(key&&key.length!==32)throw fail();
+  const now=pagination?.now??Date.now;
   return {async search(request:SourceSearchRequest,signal:AbortSignal):Promise<SourceSearchPage>{
     signal.throwIfAborted();
-    const query=typedQuery(request);
-    const limit=request.limit;
+    // Snapshot the typed request before asynchronous admission.
+    const inputRequest=Object.freeze({query:request.query,limit:request.limit,cursor:request.cursor});
+    typedQuery(inputRequest);
+    if(inputRequest.cursor!==undefined&&!key)throw fail();
+    const limit=inputRequest.limit;
     const admission=await authenticate();
     if(!admitted(admission))throw fail();
     const scope=Object.freeze({...admission});
+    const binding=cursorScope(scope,inputRequest.query,limit);
+    const after=inputRequest.cursor===undefined?undefined:openCursor(key!,binding,inputRequest.cursor,now());
+    const query=typedQuery(inputRequest,after);
     await verifyApp(ctx,scope);
     signal.throwIfAborted();
     const input={appUri:scope.appUri,podOwner:scope.podOwner,dataset:scope.dataset,config};
     const result=await executeAppSparqlQuery(ctx,{...input,query,accept:MIME.SPARQL_JSON});
     signal.throwIfAborted();
-    if(result.responseType!==MIME.SPARQL_JSON||!Array.isArray(result.body)||result.body.length>limit)throw fail();
+    if(result.responseType!==MIME.SPARQL_JSON||!Array.isArray(result.body)||result.body.length>limit+1||(!key&&result.body.length>limit))throw fail();
     const seen=new Set<string>();
+    // Oxigraph orders Unicode scalar values. Compare UTF-8 bytes to match
+    // that order rather than UTF-16 JS relational ordering.
+    let previous=after;
     const results=Array.from(result.body,(row:unknown)=>{
       if(!row||typeof row!=='object')throw fail();
       const term=(row as {resource?:{termType?:unknown;value?:unknown}}).resource;
-      if(!term||term.termType!=='NamedNode'||!iri(term.value)||seen.has(term.value))throw fail();
+      if(!term||term.termType!=='NamedNode'||!iri(term.value)||seen.has(term.value)||(previous!==undefined&&Buffer.compare(Buffer.from(previous),Buffer.from(term.value))>=0))throw fail();
       seen.add(term.value);
+      previous=term.value;
       return {resourceId:term.value};
     });
     // Re-evaluate grants and resource ACLs after snapshot execution; do not
@@ -96,6 +152,7 @@ export function createAuthorizedAppPodSearch(ctx:SandboxContext,authenticate:Aut
     if(results.some(row=>!current.has(row.resourceId)))throw fail();
     if(!same(scope,await authenticate()))throw fail();
     signal.throwIfAborted();
-    return {results};
+    const page=results.slice(0,limit);
+    return {results:page,...(key&&results.length>limit?{cursor:sealCursor(key,binding,page[page.length-1]!.resourceId,now())}:{})};
   }};
 }

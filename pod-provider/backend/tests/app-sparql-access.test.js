@@ -474,3 +474,46 @@ describe('typed application-authorized pod search over the real RDF worker',()=>
     await expect(source.search({query:'note',limit:10,cursor:'unqualified'},signal)).rejects.toThrow('Authorized pod search unavailable');
   });
 });
+
+
+describe('authorization-bound encrypted pod search continuation',()=>{
+  const {createAuthorizedAppPodSearch}=require('../services/utils/authorized-app-pod-search.mts');
+  const {randomBytes}=require('node:crypto');
+  const signal=new AbortController().signal;
+  test('paginates without overlap and refuses changed scope, query, limit, tampering and expiry',async()=>{
+    const pod=makePod();
+    const key=randomBytes(32);
+    let epoch='fixture-1',clock=1700000000000;
+    const auth=async()=>({appUri:APP,podOwner:OWNER,dataset:'alice',epoch});
+    const source=createAuthorizedAppPodSearch({call:pod.call},auth,readSandboxConfig({}),{key,now:()=>clock});
+    const first=await source.search({query:'c',limit:1},signal);
+    expect(first.results).toEqual([{resourceId:EVENTS+'/e1'}]);
+    expect(typeof first.cursor).toBe('string');
+    expect(Buffer.from(first.cursor,'base64url').includes(Buffer.from(EVENTS))).toBe(false);
+    const second=await source.search({query:'c',limit:1,cursor:first.cursor},signal);
+    expect(second.results).toEqual([{resourceId:EVENTS+'/e2'}]);
+    expect(second.cursor).toBeUndefined();
+    const invalid=async(request)=>expect(source.search(request,signal)).rejects.toThrow('Authorized pod search unavailable');
+    await invalid({query:'note',limit:1,cursor:first.cursor});
+    await invalid({query:'c',limit:2,cursor:first.cursor});
+    await invalid({query:'c',limit:1,cursor:(first.cursor[0]==='A'?'B':'A')+first.cursor.slice(1)});
+    epoch='fixture-2';
+    await invalid({query:'c',limit:1,cursor:first.cursor});
+    epoch='fixture-1';
+    clock+=5*60*1000;
+    await invalid({query:'c',limit:1,cursor:first.cursor});
+  });
+  test('another application or Pod cannot reuse a continuation',async()=>{
+    const pod=makePod(),key=randomBytes(32);
+    const opts={key};
+    const auth=(appUri,podOwner,dataset)=>async()=>({appUri,podOwner,dataset,epoch:'fixture-1'});
+    const source=createAuthorizedAppPodSearch({call:pod.call},auth(APP,OWNER,'alice'),readSandboxConfig({}),opts);
+    const first=await source.search({query:'c',limit:1},signal);
+    for(const other of [auth(APP_WITHOUT_RIGHT,OWNER,'alice'),auth(APP,BASE+'/bob','bob')]){
+      const next=createAuthorizedAppPodSearch({call:pod.call},other,readSandboxConfig({}),opts);
+      await expect(next.search({query:'c',limit:1,cursor:first.cursor},signal)).rejects.toThrow('Authorized pod search unavailable');
+    }
+    const wrongKey=createAuthorizedAppPodSearch({call:pod.call},auth(APP,OWNER,'alice'),readSandboxConfig({}),{key:randomBytes(32)});
+    await expect(wrongKey.search({query:'c',limit:1,cursor:first.cursor},signal)).rejects.toThrow('Authorized pod search unavailable');
+  });
+});

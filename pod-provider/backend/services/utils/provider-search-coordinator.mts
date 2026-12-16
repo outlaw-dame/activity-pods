@@ -51,14 +51,26 @@ function checkedPage(page:SourceSearchPage,limit:number):SourceSearchPage {
 
 /** Bound outstanding source operations across requests, including adapters
  * which ignore cancellation. Return each source in plan order. Never merge
- * raw scores, deduplicate across authorities, or turn failures into emptiness. */
+ * raw scores, deduplicate across authorities, or turn failures into emptiness.
+ * Optional provider-configured scope caps limit expensive sources independently;
+ * the global cap still applies and no pending queue is introduced. */
 export class ProviderSearchCoordinator {
   private active=0;
+  private readonly activeByScope=new Map<SearchScope,number>();
+  private readonly scopeLimits:ReadonlyMap<SearchScope,number>;
   private readonly timeoutMs:number;
   private readonly maxActive:number;
-  constructor(timeoutMs=5000,maxActive=8) {
+  constructor(timeoutMs=5000,maxActive=8,scopeLimits:Partial<Record<SearchScope,number>>={}) {
     if(!Number.isSafeInteger(timeoutMs)||timeoutMs<100||timeoutMs>15000||
       !Number.isSafeInteger(maxActive)||maxActive<1||maxActive>32) throw Error('Invalid search coordinator configuration');
+    if(!scopeLimits||typeof scopeLimits!=='object'||Array.isArray(scopeLimits))throw Error('Invalid search coordinator configuration');
+    const limits=new Map<SearchScope,number>();
+    for(const [scope,limit] of Object.entries(scopeLimits)) {
+      if(!SCOPES.includes(scope as SearchScope)||typeof limit!=='number'||!Number.isSafeInteger(limit)||limit<1||limit>maxActive)
+        throw Error('Invalid search coordinator configuration');
+      limits.set(scope as SearchScope,limit);
+    }
+    this.scopeLimits=limits;
     this.timeoutMs=timeoutMs;
     this.maxActive=maxActive;
   }
@@ -87,8 +99,16 @@ export class ProviderSearchCoordinator {
   }
 
   private async run(item:AuthorizedSourceSearch,source:SearchSource|undefined,signal?:AbortSignal):Promise<SourceOutcome>{
-    if(!source||signal?.aborted||this.active>=this.maxActive)return unavailable(item.scope);
+    const scopeActive=this.activeByScope.get(item.scope)??0;
+    if(!source||signal?.aborted||this.active>=this.maxActive||scopeActive>=(this.scopeLimits.get(item.scope)??this.maxActive))return unavailable(item.scope);
     this.active++;
+    this.activeByScope.set(item.scope,scopeActive+1);
+    const release=()=>{
+      this.active--;
+      const remaining=(this.activeByScope.get(item.scope)??1)-1;
+      if(remaining===0)this.activeByScope.delete(item.scope);
+      else this.activeByScope.set(item.scope,remaining);
+    };
     const controller=new AbortController();
     const combined=signal?AbortSignal.any([signal,controller.signal]):controller.signal;
     let timeout:ReturnType<typeof setTimeout>|undefined;
@@ -99,7 +119,7 @@ export class ProviderSearchCoordinator {
       combined.throwIfAborted();
       return {scope:item.scope,status:'ok' as const,page};
     });
-    void work.then(()=>{this.active--;},()=>{this.active--;});
+    void work.then(release,release);
     try{
       const deadline=new Promise<SourceOutcome>(resolve=>{
         stop=()=>resolve(unavailable(item.scope));

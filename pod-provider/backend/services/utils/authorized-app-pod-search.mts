@@ -133,17 +133,31 @@ function createPodSearch(ctx:SandboxContext,authenticate:Authenticate,config:San
     typedQuery(inputRequest);
     if(inputRequest.cursor!==undefined&&!key)throw fail();
     const limit=inputRequest.limit;
-    const admission=await authenticate();
+    // Stop dispatching new provider work after cancellation, but do not
+    // abandon an already-started call. The coordinator counts actual work.
+    const searchCtx:SandboxContext={call:async(action,params,opts)=>{
+      signal.throwIfAborted();
+      const response=await ctx.call(action,params,opts);
+      signal.throwIfAborted();
+      return response;
+    }};
+    const currentAdmission=async()=>{
+      signal.throwIfAborted();
+      const value=await authenticate();
+      signal.throwIfAborted();
+      return value;
+    };
+    const admission=await currentAdmission();
     if(!admitted(admission,ownerMode))throw fail();
     const scope=Object.freeze({...admission});
     const binding=cursorScope(scope,inputRequest.query,limit,ownerShapes);
     const after=inputRequest.cursor===undefined?undefined:openCursor(key!,binding,inputRequest.cursor,now());
     const query=typedQuery(inputRequest,after);
-    if(!ownerMode)await verifyApp(ctx,scope);
+    if(!ownerMode)await verifyApp(searchCtx,scope);
     signal.throwIfAborted();
-    const input={appUri:scope.appUri,podOwner:scope.podOwner,dataset:scope.dataset,config};
-    const result=ownerShapes?await executeOwnerSearchSnapshot(ctx,{...input,shapeTrees:ownerShapes,query}):
-      await executeAppSparqlQuery(ctx,{...input,query,accept:MIME.SPARQL_JSON});
+    const input={appUri:scope.appUri,podOwner:scope.podOwner,dataset:scope.dataset,config,signal};
+    const result=ownerShapes?await executeOwnerSearchSnapshot(searchCtx,{...input,shapeTrees:ownerShapes,query}):
+      await executeAppSparqlQuery(searchCtx,{...input,query,accept:MIME.SPARQL_JSON});
     signal.throwIfAborted();
     if(result.responseType!==MIME.SPARQL_JSON||!Array.isArray(result.body)||result.body.length>limit+1||(!key&&result.body.length>limit))throw fail();
     const seen=new Set<string>();
@@ -160,12 +174,12 @@ function createPodSearch(ctx:SandboxContext,authenticate:Authenticate,config:San
     });
     // Re-evaluate grants and resource ACLs after snapshot execution; do not
     // return a partial answer from a scope that changed while querying.
-    if(!same(scope,await authenticate(),ownerMode))throw fail();
-    if(!ownerMode)await verifyApp(ctx,scope);
-    const readable=ownerShapes?await listOwnerSearchResources(ctx,{...input,shapeTrees:ownerShapes}):await listReadableResources(ctx,input);
+    if(!same(scope,await currentAdmission(),ownerMode))throw fail();
+    if(!ownerMode)await verifyApp(searchCtx,scope);
+    const readable=ownerShapes?await listOwnerSearchResources(searchCtx,{...input,shapeTrees:ownerShapes}):await listReadableResources(searchCtx,input);
     const current=new Set(readable.resources);
     if(results.some(row=>!current.has(row.resourceId)))throw fail();
-    if(!same(scope,await authenticate(),ownerMode))throw fail();
+    if(!same(scope,await currentAdmission(),ownerMode))throw fail();
     signal.throwIfAborted();
     const page=results.slice(0,limit);
     return {results:page,...(key&&results.length>limit?{cursor:sealCursor(key,binding,page[page.length-1]!.resourceId,now())}:{})};

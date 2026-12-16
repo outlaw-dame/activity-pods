@@ -573,3 +573,58 @@ describe('direct owner registered content search over existing RDF worker',()=>{
     await expect(source.search({query:'note',limit:1,cursor:first.cursor},signal)).rejects.toThrow('Authorized pod search unavailable');
   });
 });
+
+describe('bounded search cancellation and provider work drain',()=>{
+  const {createAuthorizedAppPodSearch}=require('../services/utils/authorized-app-pod-search.mts');
+  const auth=async()=>({appUri:APP,podOwner:OWNER,dataset:'alice',epoch:'cancel-fixture'});
+  test('waits for an admitted provider call and does not dispatch new reads after cancellation',async()=>{
+    const pod=makePod(),controller=new AbortController();
+    const original=pod.call.getMockImplementation();
+    let enter,release;
+    const entered=new Promise(resolve=>{enter=resolve;});
+    const barrier=new Promise(resolve=>{release=resolve;});
+    pod.call.mockImplementation(async(action,params,opts)=>{
+      if(action==='data-authorizations.getForApp'){enter();await barrier;}
+      return original(action,params,opts);
+    });
+    const source=createAuthorizedAppPodSearch({call:pod.call},auth,readSandboxConfig({}));
+    const pending=source.search({query:'note',limit:10},controller.signal);
+    let settled=false;
+    void pending.then(()=>{settled=true;},()=>{settled=true;});
+    try{
+      await entered;
+      controller.abort();
+      await new Promise(resolve=>setImmediate(resolve));
+      expect(settled).toBe(false);
+    }finally{release();}
+    await expect(pending).rejects.toMatchObject({name:'AbortError'});
+    expect(pod.call.mock.calls.some(([action])=>action==='ldp.container.getUris')).toBe(false);
+  });
+  test('drains parallel ACL checks after a failed check before settling',async()=>{
+    const pod=makePod();
+    const original=pod.call.getMockImplementation();
+    let enter,release,checks=0;
+    const entered=new Promise(resolve=>{enter=resolve;});
+    const barrier=new Promise(resolve=>{release=resolve;});
+    pod.call.mockImplementation(async(action,params,opts)=>{
+      if(action==='webacl.resource.hasRights'){
+        checks++;
+        if(params.resourceUri===NOTES+'/n1'){enter();await barrier;}
+        else throw Error('fixture ACL unavailable');
+      }
+      return original(action,params,opts);
+    });
+    const source=createAuthorizedAppPodSearch({call:pod.call},auth,{...readSandboxConfig({}),aclConcurrency:2});
+    const pending=source.search({query:'note',limit:10},new AbortController().signal);
+    let settled=false;
+    void pending.then(()=>{settled=true;},()=>{settled=true;});
+    try{
+      await entered;
+      await new Promise(resolve=>setImmediate(resolve));
+      expect(checks).toBe(2);
+      expect(settled).toBe(false);
+    }finally{release();}
+    await expect(pending).rejects.toThrow('fixture ACL unavailable');
+    expect(pod.calls.some(({action,params})=>action==='triplestore.query'&&params.accept==='application/n-triples')).toBe(false);
+  });
+});

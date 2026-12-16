@@ -320,3 +320,29 @@ test('reviewed publication recovery refuses ambiguous timestamps and never write
   await expect(runReviewedScopedGrantPublication(store,items,reg,previous,now)).resolves.toEqual({outcome:'recorded-not-current'});
   expect(store.update).not.toHaveBeenCalled();
 });
+
+test('selected read scope uses only direct Read members of the exact current envelope',async()=>{
+  const {discoverCurrentScopedRegistryReadSelection}=require('../services/utils/sai-scoped-execution.mts');
+  const epoch='a'.repeat(64);
+  const approvedNeed={needUri:grantee+'#need',groupUri:grantee+'#group',requestedModes:['acl:Read','acl:Write']};
+  const registration={owner,storageRoot:root,registrySetUri:evidence.registrySetUri,agentRegistryUri:root+'/agents',
+    appRegistrationUri:root+'/app-registration',grantee,groupUri:approvedNeed.groupUri};
+  const one={evidence,input:{...input,accessModes:['acl:Read'],admissionEpochs:[{grantee,token:epoch}],approvedNeed}};
+  const two={evidence:{...evidence,resourceUri:root+'/two'},input:{...one.input,accessModes:['acl:Write'],
+    approvedNeed:{...approvedNeed,needUri:grantee+'#need-two'}}};
+  const store={select:jest.fn(async()=>[{admitted:lit(true,'boolean'),recorded:lit(true,'boolean'),absent:lit(false,'boolean')}]),update:jest.fn()};
+  const principal={principal:grantee,owner,dataset:'alice'};
+  const resolve=async()=>({store,items:[one,two],registration,grantedAt:'2026-12-12T00:00:00.000Z',previous:{revision:0,accessGrantUri:null}});
+  const result=await discoverCurrentScopedRegistryReadSelection(async()=>principal,resolve,epoch);
+  expect(result.resources).toEqual([{resourceUri:evidence.resourceUri,dataRegistrationUri:evidence.dataRegistrationUri,
+    shapeTreeUri:evidence.shapeTreeUri,revision:input.revision}]);
+  expect(Object.isFrozen(result.resources)).toBe(true);
+  expect(store.select).toHaveBeenCalledTimes(1);
+  expect(store.update).not.toHaveBeenCalled();
+  await expect(discoverCurrentScopedRegistryReadSelection(async()=>({...principal,principal:owner}),resolve,epoch)).rejects.toThrow();
+  await expect(discoverCurrentScopedRegistryReadSelection(async()=>principal,resolve,'b'.repeat(64))).rejects.toThrow();
+  store.select.mockResolvedValueOnce([{admitted:lit(false,'boolean'),recorded:lit(true,'boolean'),absent:lit(false,'boolean')}]);
+  await expect(discoverCurrentScopedRegistryReadSelection(async()=>principal,resolve,epoch)).rejects.toThrow();
+  const changed=jest.fn().mockResolvedValueOnce(principal).mockResolvedValueOnce({...principal,dataset:'bob'});
+  await expect(discoverCurrentScopedRegistryReadSelection(changed,resolve,epoch)).rejects.toThrow();
+});

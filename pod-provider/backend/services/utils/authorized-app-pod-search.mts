@@ -123,7 +123,7 @@ export function createDirectOwnerPodSearch(ctx:SandboxContext,authenticate:Authe
   return createPodSearch(ctx,authenticate,config,pagination,Object.freeze([...shapeTrees].sort()));
 }
 type NativeReadSelection=Awaited<ReturnType<typeof discoverDurableScopedRegistryReadSelection>>;
-type SelectedPolicy={readonly shapeTrees:readonly string[];readonly resolve:()=>Promise<NativeReadSelection>};
+interface SelectedPolicy {readonly shapeTrees:readonly string[];readonly resolve:()=>Promise<NativeReadSelection>}
 
 /** Internal candidate: native direct-app Read selection only. Resolver is
  * a provider-owned current receipt reader, never client input or cached grant

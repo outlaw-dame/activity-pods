@@ -1,6 +1,8 @@
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
-import { executeAppSparqlQuery, listReadableResources, executeOwnerSearchSnapshot, listOwnerSearchResources, readSandboxConfig, MIME,
-  type SandboxContext, type SandboxConfig } from './app-sparql-sandbox.mts';
+import { executeAppSparqlQuery, listReadableResources, executeOwnerSearchSnapshot, listOwnerSearchResources, executeSelectedSearchSnapshot, readSandboxConfig, MIME,
+  type SandboxContext, type SandboxConfig, type ReadableResources } from './app-sparql-sandbox.mts';
+import type { discoverDurableScopedRegistryReadSelection } from './sai-scoped-execution.mts';
+import { checkedIri, within } from './sai-native-membership.mts';
 import type { SearchSource, SourceSearchRequest, SourceSearchPage } from './provider-search-coordinator.mts';
 
 interface Admission {
@@ -120,8 +122,47 @@ export function createDirectOwnerPodSearch(ctx:SandboxContext,authenticate:Authe
   if(!Array.isArray(shapeTrees)||shapeTrees.length<1||shapeTrees.length>32||new Set(shapeTrees).size!==shapeTrees.length)throw fail();
   return createPodSearch(ctx,authenticate,config,pagination,Object.freeze([...shapeTrees].sort()));
 }
+type NativeReadSelection=Awaited<ReturnType<typeof discoverDurableScopedRegistryReadSelection>>;
+interface SelectedPolicy {readonly shapeTrees:readonly string[];readonly resolve:()=>Promise<NativeReadSelection>}
+
+/** Internal candidate: native direct-app Read selection only. Resolver is
+ * a provider-owned current receipt reader, never client input or cached grant
+ * evidence. The existing app registration and special query right still apply. */
+export function createSelectedAppPodSearch(ctx:SandboxContext,authenticate:Authenticate,
+  resolve:SelectedPolicy['resolve'],shapeTrees:readonly string[],config:SandboxConfig=readSandboxConfig(),
+  pagination?:PaginationOptions):SearchSource{
+  if(!Array.isArray(shapeTrees)||shapeTrees.length<1||shapeTrees.length>32||new Set(shapeTrees).size!==shapeTrees.length)
+    throw fail();
+  const shapes=Object.freeze(shapeTrees.map(tree=>checkedIri(tree,true)).sort());
+  return createPodSearch(ctx,authenticate,config,pagination,undefined,{shapeTrees:shapes,resolve});
+}
+
+function selectedScope(selection:NativeReadSelection,scope:Admission,policy:SelectedPolicy,config:SandboxConfig){
+  if(!selection||selection.owner!==scope.podOwner||selection.grantee!==scope.appUri||
+    selection.epoch!==scope.epoch||selection.evidenceOnly!==true||selection.permissionsChanged!==false||
+    !iri(selection.accessGrantUri)||!Number.isSafeInteger(selection.revision)||selection.revision<1||
+    !Array.isArray(selection.resources)||selection.resources.length>16)throw fail();
+  const resources:string[]=[];
+  const containerOf=new Map<string,string>();
+  const members=selection.resources.map(row=>{
+    if(!row||!Number.isSafeInteger(row.revision)||row.revision<1)throw fail();
+    const resource=within(scope.podOwner,row.resourceUri),container=within(scope.podOwner,row.dataRegistrationUri);
+    const shape=checkedIri(row.shapeTreeUri,true);
+    if(resource===container||containerOf.has(resource))throw fail();
+    // Keep non-searchable shape members in the grant binding, never copy them.
+    containerOf.set(resource,container);
+    if(policy.shapeTrees.includes(shape))resources.push(resource);
+    return [resource,container,shape,row.revision] as const;
+  }).sort((x,y)=>x[0]<y[0]?-1:x[0]>y[0]?1:0);
+  if(resources.length>config.maxResources)throw fail();
+  resources.sort();
+  const readable:ReadableResources={resources,containerOf:new Map(resources.map(uri=>[uri,containerOf.get(uri)!]))};
+  const identity=JSON.stringify([selection.accessGrantUri,selection.revision,policy.shapeTrees,members]);
+  return {readable,identity};
+}
+
 function createPodSearch(ctx:SandboxContext,authenticate:Authenticate,config:SandboxConfig,
-  pagination?:PaginationOptions,ownerShapes?:readonly string[]):SearchSource {
+  pagination?:PaginationOptions,ownerShapes?:readonly string[],selected?:SelectedPolicy):SearchSource {
   const ownerMode=ownerShapes!==undefined;
   const key=pagination?Buffer.from(pagination.key):undefined;
   if(key&&key.length!==32)throw fail();
@@ -150,13 +191,23 @@ function createPodSearch(ctx:SandboxContext,authenticate:Authenticate,config:San
     const admission=await currentAdmission();
     if(!admitted(admission,ownerMode))throw fail();
     const scope=Object.freeze({...admission});
-    const binding=cursorScope(scope,inputRequest.query,limit,ownerShapes);
+    if(!ownerMode)await verifyApp(searchCtx,scope);
+    const readSelection=async()=>{
+      if(!selected)throw fail();
+      signal.throwIfAborted();
+      const value=await selected.resolve();
+      signal.throwIfAborted();
+      return selectedScope(value,scope,selected,config);
+    };
+    const exact=selected?await readSelection():undefined;
+    const baseBinding=cursorScope(scope,inputRequest.query,limit,ownerShapes);
+    const binding=exact?Buffer.from(JSON.stringify(['papel-native-selected-pod-search-v1',baseBinding.toString('utf8'),exact.identity])):baseBinding;
     const after=inputRequest.cursor===undefined?undefined:openCursor(key!,binding,inputRequest.cursor,now());
     const query=typedQuery(inputRequest,after);
-    if(!ownerMode)await verifyApp(searchCtx,scope);
     signal.throwIfAborted();
     const input={appUri:scope.appUri,podOwner:scope.podOwner,dataset:scope.dataset,config,signal};
-    const result=ownerShapes?await executeOwnerSearchSnapshot(searchCtx,{...input,shapeTrees:ownerShapes,query}):
+    const result=exact?await executeSelectedSearchSnapshot(searchCtx,{...input,readable:exact.readable,query}):
+      ownerShapes?await executeOwnerSearchSnapshot(searchCtx,{...input,shapeTrees:ownerShapes,query}):
       await executeAppSparqlQuery(searchCtx,{...input,query,accept:MIME.SPARQL_JSON});
     signal.throwIfAborted();
     if(result.responseType!==MIME.SPARQL_JSON||!Array.isArray(result.body)||result.body.length>limit+1||(!key&&result.body.length>limit))throw fail();
@@ -176,7 +227,9 @@ function createPodSearch(ctx:SandboxContext,authenticate:Authenticate,config:San
     // return a partial answer from a scope that changed while querying.
     if(!same(scope,await currentAdmission(),ownerMode))throw fail();
     if(!ownerMode)await verifyApp(searchCtx,scope);
-    const readable=ownerShapes?await listOwnerSearchResources(searchCtx,{...input,shapeTrees:ownerShapes}):await listReadableResources(searchCtx,input);
+    const fresh=exact?await readSelection():undefined;
+    if(exact&&fresh?.identity!==exact.identity)throw fail();
+    const readable=fresh?fresh.readable:ownerShapes?await listOwnerSearchResources(searchCtx,{...input,shapeTrees:ownerShapes}):await listReadableResources(searchCtx,input);
     const current=new Set(readable.resources);
     if(results.some(row=>!current.has(row.resourceId)))throw fail();
     if(!same(scope,await currentAdmission(),ownerMode))throw fail();

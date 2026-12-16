@@ -525,3 +525,28 @@ export async function executeOwnerSearchSnapshot(ctx:SandboxContext,input:{
   const chunks=readable.resources.length?await copyReadableTriples(ctx,{dataset,config,...readable}):[];
   return shapeResult(await evaluateInWorker({query,chunks,rdfFormat:MIME.JSON,config,signal:input.signal}),MIME.SPARQL_JSON);
 }
+
+/** Internal fixed-query evaluator for an exact, already authenticated native
+ * selected-resource proof. No registration enumeration. The caller must
+ * re-prove selection and authorization before releasing any result. */
+export async function executeSelectedSearchSnapshot(ctx:SandboxContext,input:{
+  podOwner:string;dataset:string;config:SandboxConfig;query:string;readable:ReadableResources;signal:AbortSignal
+}):Promise<ShapedResult>{
+  const {podOwner,dataset,config,query,readable,signal}=input;
+  signal.throwIfAborted();
+  const owner=checkedIri(podOwner);
+  if(config.mode!=='filtered'||!/^[a-z0-9][a-z0-9._-]{0,127}$/u.test(dataset)||['system','settings'].includes(dataset)||
+    typeof query!=='string'||!query.trim()||Buffer.byteLength(query)>config.maxQueryBytes||
+    !Array.isArray(readable.resources)||readable.resources.length>Math.min(16,config.maxResources)||
+    new Set(readable.resources).size!==readable.resources.length||readable.containerOf.size!==readable.resources.length)
+    throw forbidden('Selected search scope refused');
+  const resources=readable.resources.map(uri=>within(owner,uri));
+  const containerOf=new Map(resources.map(uri=>{
+    const container=within(owner,readable.containerOf.get(uri));
+    if(uri===container)throw forbidden('Selected search scope refused');
+    return [uri,container] as const;
+  }));
+  const chunks=resources.length?await copyReadableTriples(ctx,{dataset,config,resources,containerOf}):[];
+  signal.throwIfAborted();
+  return shapeResult(await evaluateInWorker({query,chunks,rdfFormat:MIME.JSON,config,signal}),MIME.SPARQL_JSON);
+}

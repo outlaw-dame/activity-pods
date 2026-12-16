@@ -628,3 +628,37 @@ describe('bounded search cancellation and provider work drain',()=>{
     expect(pod.calls.some(({action,params})=>action==='triplestore.query'&&params.accept==='application/n-triples')).toBe(false);
   });
 });
+
+describe('native exact selected-resource search over the RDF worker',()=>{
+  const {createSelectedAppPodSearch,createAuthorizedAppPodSearch}=require('../services/utils/authorized-app-pod-search.mts');
+  const {randomBytes}=require('node:crypto');
+  const shape='https://shapes.example/note';
+  const epoch='00000000-0000-4000-8000-000000000011';
+  const auth=async()=>({appUri:APP,podOwner:OWNER,dataset:'alice',epoch});
+  const selection=(resources=[{resourceUri:NOTES+'/n1',dataRegistrationUri:NOTES,shapeTreeUri:shape,revision:1}])=>({
+    owner:OWNER,grantee:APP,epoch,evidenceOnly:true,permissionsChanged:false,accessGrantUri:OWNER+'/data/grant-v1',revision:1,resources
+  });
+  test('searches the exact selected member without listing containers or using legacy whole grants',async()=>{
+    const pod=makePod();
+    const source=createSelectedAppPodSearch({call:pod.call},auth,async()=>selection(),[shape],readSandboxConfig({}));
+    const signal=new AbortController().signal;
+    expect(await source.search({query:'note',limit:10},signal)).toEqual({results:[{resourceId:NOTES+'/n1'}]});
+    expect(await source.search({query:'Private note',limit:10},signal)).toEqual({results:[]});
+    expect(pod.calls.some(({action})=>action==='ldp.container.getUris'||action==='data-authorizations.getForApp')).toBe(false);
+    expect(pod.calls.filter(({action,params})=>action==='triplestore.query'&&params.accept==='application/n-triples')
+      .every(({params})=>!params.query.includes(NOTES+'/n2'))).toBe(true);
+  });
+  test('refuses changed selection after evaluation, mismatched owner, and legacy cursor reuse',async()=>{
+    const pod=makePod(),signal=new AbortController().signal;
+    let reads=0;
+    const changed=createSelectedAppPodSearch({call:pod.call},auth,async()=>++reads===1?selection():{...selection(),revision:2},[shape],readSandboxConfig({}));
+    await expect(changed.search({query:'note',limit:10},signal)).rejects.toThrow('Authorized pod search unavailable');
+    const wrong=createSelectedAppPodSearch({call:pod.call},auth,async()=>({...selection(),owner:BASE+'/bob'}),[shape],readSandboxConfig({}));
+    await expect(wrong.search({query:'note',limit:10},signal)).rejects.toThrow('Authorized pod search unavailable');
+    const key=randomBytes(32);
+    const legacy=createAuthorizedAppPodSearch({call:pod.call},auth,readSandboxConfig({}),{key});
+    const first=await legacy.search({query:'c',limit:1},signal);
+    const exact=createSelectedAppPodSearch({call:pod.call},auth,async()=>selection(),[shape],readSandboxConfig({}),{key});
+    await expect(exact.search({query:'c',limit:1,cursor:first.cursor},signal)).rejects.toThrow('Authorized pod search unavailable');
+  });
+});

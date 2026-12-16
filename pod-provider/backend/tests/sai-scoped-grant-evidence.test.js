@@ -323,7 +323,7 @@ test('reviewed publication recovery refuses ambiguous timestamps and never write
 
 test('selected read scope uses only direct Read members of the exact current envelope',async()=>{
   const {discoverCurrentScopedRegistryReadSelection}=require('../services/utils/sai-scoped-execution.mts');
-  const epoch='a'.repeat(64);
+  const epoch='00000000-0000-4000-8000-000000000011';
   const approvedNeed={needUri:grantee+'#need',groupUri:grantee+'#group',requestedModes:['acl:Read','acl:Write']};
   const registration={owner,storageRoot:root,registrySetUri:evidence.registrySetUri,agentRegistryUri:root+'/agents',
     appRegistrationUri:root+'/app-registration',grantee,groupUri:approvedNeed.groupUri};
@@ -340,7 +340,7 @@ test('selected read scope uses only direct Read members of the exact current env
   expect(store.select).toHaveBeenCalledTimes(1);
   expect(store.update).not.toHaveBeenCalled();
   await expect(discoverCurrentScopedRegistryReadSelection(async()=>({...principal,principal:owner}),resolve,epoch)).rejects.toThrow();
-  await expect(discoverCurrentScopedRegistryReadSelection(async()=>principal,resolve,'b'.repeat(64))).rejects.toThrow();
+  await expect(discoverCurrentScopedRegistryReadSelection(async()=>principal,resolve,'00000000-0000-4000-8000-000000000012')).rejects.toThrow();
   store.select.mockResolvedValueOnce([{admitted:lit(false,'boolean'),recorded:lit(true,'boolean'),absent:lit(false,'boolean')}]);
   await expect(discoverCurrentScopedRegistryReadSelection(async()=>principal,resolve,epoch)).rejects.toThrow();
   const changed=jest.fn().mockResolvedValueOnce(principal).mockResolvedValueOnce({...principal,dataset:'bob'});

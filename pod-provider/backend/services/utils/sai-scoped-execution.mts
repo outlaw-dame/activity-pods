@@ -205,8 +205,7 @@ async function readCurrentScopedRegistryGrant(
     ![resolved.registration.owner,resolved.registration.grantee].includes(scope.principal))
     throw new Error('Scoped grant discovery refused');
   if(readEpoch!==undefined&&(scope.principal!==resolved.registration.grantee||
-    scope.principal===scope.owner||typeof readEpoch!=='string'||!readEpoch.length||
-    Buffer.byteLength(readEpoch)>256||resolved.items.some(item=>
+    scope.principal===scope.owner||typeof readEpoch!=='string'||!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(readEpoch)||resolved.items.some(item=>
       !item.input.admissionEpochs?.some(epoch=>epoch.grantee===scope.principal&&epoch.token===readEpoch))))
     throw new Error('Scoped grant discovery refused');
   const plan=compileScopedRegistryDiscovery(resolved.items,resolved.grantedAt,resolved.registration,resolved.previous);

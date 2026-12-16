@@ -105,3 +105,45 @@ test('capacity is shared across separate request binding maps',async()=>{
   await wait();
   expect(await c.search(plan,new Map([['personal',b]]))).toEqual([{scope:'personal',status:'ok',page:page('b-only')}]);
 });
+
+test('scope budgets preserve capacity for unrelated sources until actual settlement',async()=>{
+  const c=new ProviderSearchCoordinator(1000,2,{personal:1});
+  let finish;
+  const slow={search:jest.fn(()=>new Promise(resolve=>{finish=resolve;}))};
+  const pub={search:jest.fn(async()=>page('public-only'))};
+  const sources=new Map([['personal',slow],['public',pub]]);
+  const ctl=new AbortController();
+  const first=c.search([req('personal','first')],sources,ctl.signal);
+  await wait();
+  ctl.abort();
+  expect(await first).toEqual([{scope:'personal',status:'unavailable'}]);
+  expect(await c.search([req('personal','second'),req('public','public')],sources)).toEqual([
+    {scope:'personal',status:'unavailable'},{scope:'public',status:'ok',page:page('public-only')}]);
+  expect(slow.search).toHaveBeenCalledTimes(1);
+  finish(page('late'));
+  await wait();
+  slow.search.mockResolvedValueOnce(page('fresh'));
+  expect(await c.search([req('personal','third')],sources)).toEqual([{scope:'personal',status:'ok',page:page('fresh')}]);
+});
+test('scope budgets validate configuration, snapshot limits and preserve global capacity',async()=>{
+  for(const limits of [{personal:0},{personal:3},{unknown:1},{personal:1.5},{personal:'1'},null,[]])
+    expect(()=>new ProviderSearchCoordinator(1000,2,limits)).toThrow('Invalid search coordinator configuration');
+  const limits={personal:1};
+  const c=new ProviderSearchCoordinator(1000,2,limits);
+  limits.personal=2;
+  let finishPersonal,finishPublic;
+  const personal={search:jest.fn(()=>new Promise(resolve=>{finishPersonal=resolve;}))};
+  const pub={search:jest.fn(()=>new Promise(resolve=>{finishPublic=resolve;}))};
+  const provider={search:jest.fn(async()=>page('provider'))};
+  const sources=new Map([['personal',personal],['public',pub],['provider',provider]]);
+  const first=c.search([req('personal','a'),req('public','b')],sources);
+  await wait();
+  expect(await c.search([req('personal','c'),req('provider','d')],sources)).toEqual([
+    {scope:'personal',status:'unavailable'},{scope:'provider',status:'unavailable'}]);
+  expect(provider.search).not.toHaveBeenCalled();
+  finishPersonal(page('personal'));
+  finishPublic(page('public'));
+  await first;
+  await wait();
+  expect(await c.search([req('provider','d')],sources)).toEqual([{scope:'provider',status:'ok',page:page('provider')}]);
+});

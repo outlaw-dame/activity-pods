@@ -95,6 +95,7 @@ export interface AppSparqlQueryInput {
   query: unknown;
   accept: string;
   config?: SandboxConfig;
+  signal?: AbortSignal;
 }
 type Authorization = Record<string, unknown>;
 
@@ -141,14 +142,22 @@ const asUri = (value: unknown): unknown =>
 
 async function mapWithConcurrency<T>(items: T[], concurrency: number, fn: (item: T) => Promise<void>): Promise<void> {
   let next = 0;
+  let failed = false;
+  let failure: unknown;
   const runners = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
-    while (next < items.length) {
+    while (!failed && next < items.length) {
       const index = next;
       next += 1;
-      await fn(items[index]!);
+      try {
+        await fn(items[index]!);
+      } catch (error) {
+        if (!failed) { failed = true; failure = error; }
+      }
     }
   });
+  // Drain already dispatched checks before releasing caller capacity.
   await Promise.all(runners);
+  if (failed) throw failure;
 }
 
 /**
@@ -327,14 +336,17 @@ function evaluateInWorker({
   query,
   chunks,
   rdfFormat,
-  config
+  config,
+  signal
 }: {
   query: string;
   chunks: string[];
   rdfFormat: string;
   config: SandboxConfig;
+  signal?: AbortSignal;
 }): Promise<WorkerResult> {
   return new Promise<WorkerResult>((resolve, reject) => {
+    signal?.throwIfAborted();
     const worker = new Worker(WORKER_PATH, {
       workerData: {
         query,
@@ -351,9 +363,16 @@ function evaluateInWorker({
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      // eslint-disable-next-line @typescript-eslint/no-empty-function -- the worker is being discarded either way
-      worker.terminate().catch(() => {});
-      fn(value);
+      signal?.removeEventListener('abort', onAbort);
+      // Search capacity must not be released while its RDF worker is still
+      // terminating. Legacy direct callers retain their original semantics.
+      if (signal) {
+        void worker.terminate().then(() => fn(value), reject);
+      } else {
+        // eslint-disable-next-line @typescript-eslint/no-empty-function -- the worker is being discarded either way
+        worker.terminate().catch(() => {});
+        fn(value);
+      }
     };
     const timer = setTimeout(
       () =>
@@ -363,6 +382,8 @@ function evaluateInWorker({
         ),
       config.timeoutMs
     );
+    const onAbort = () => settle(reject, signal?.reason ?? new Error('SPARQL query cancelled'));
+    signal?.addEventListener('abort', onAbort, { once: true });
     worker.once('message', (message: WorkerMessage) => {
       if (message.ok) return settle(resolve, message.result);
       const status =
@@ -386,6 +407,7 @@ function evaluateInWorker({
         settle(reject, new MoleculerError(`The SPARQL sandbox exited with code ${code}`, 503, 'SPARQL_SANDBOX_FAILED'));
       }
     });
+    if (signal?.aborted) onAbort();
   });
 }
 
@@ -417,7 +439,7 @@ function shapeResult(result: WorkerResult, accept: string): ShapedResult {
  */
 export async function executeAppSparqlQuery(
   ctx: SandboxContext,
-  { appUri, podOwner, dataset, query, accept, config = readSandboxConfig() }: AppSparqlQueryInput
+  { appUri, podOwner, dataset, query, accept, config = readSandboxConfig(), signal }: AppSparqlQueryInput
 ): Promise<ShapedResult> {
   if (config.mode === 'deny') {
     throw forbidden('SPARQL queries by applications are disabled on this Pod provider (APODS_APP_SPARQL_MODE=deny)');
@@ -435,7 +457,7 @@ export async function executeAppSparqlQuery(
   const { resources, containerOf } = await listReadableResources(ctx, { appUri, podOwner, dataset, config });
   const chunks = resources.length ? await copyReadableTriples(ctx, { dataset, resources, containerOf, config }) : [];
   const rdfFormat = accept === MIME.TURTLE || accept === MIME.TRIPLE ? accept : MIME.JSON;
-  const result = await evaluateInWorker({ query, chunks, rdfFormat, config });
+  const result = await evaluateInWorker({ query, chunks, rdfFormat, config, signal });
   return shapeResult(result, accept);
 }
 
@@ -494,12 +516,12 @@ export async function listOwnerSearchResources(
  * a fixed typed content query and an independently authenticated direct-owner
  * admission. Never expose this as a general SPARQL route. */
 export async function executeOwnerSearchSnapshot(ctx:SandboxContext,input:{
-  podOwner:string;dataset:string;config:SandboxConfig;shapeTrees:readonly string[];query:string
+  podOwner:string;dataset:string;config:SandboxConfig;shapeTrees:readonly string[];query:string;signal?:AbortSignal
 }):Promise<ShapedResult>{
   const {config,query,dataset}=input;
   if(config.mode!=='filtered'||typeof query!=='string'||!query.trim()||Buffer.byteLength(query)>config.maxQueryBytes)
     throw forbidden('Owner search scope refused');
   const readable=await listOwnerSearchResources(ctx,input);
   const chunks=readable.resources.length?await copyReadableTriples(ctx,{dataset,config,...readable}):[];
-  return shapeResult(await evaluateInWorker({query,chunks,rdfFormat:MIME.JSON,config}),MIME.SPARQL_JSON);
+  return shapeResult(await evaluateInWorker({query,chunks,rdfFormat:MIME.JSON,config,signal:input.signal}),MIME.SPARQL_JSON);
 }

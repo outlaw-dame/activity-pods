@@ -12,6 +12,10 @@ on:
         description: Samples per interaction (posts use a third of this, at least 3)
         required: false
         default: '12'
+      actions:
+        description: Space-separated actions to measure (default all)
+        required: false
+        default: 'post-1 post-10 post-100 post-hashtag like unlike reply boost follow unfollow'
   push:
     branches:
       - 'claude/project-thread-t82x2k-writes-per-action'
@@ -148,11 +152,13 @@ jobs:
           ${COMPOSE} logs --no-color --timestamps backend 2>/dev/null | grep -F "${pod}" | grep -v '^\S* *at ' | cut -c1-500 | head -150
 
       - name: Measure each action
+        env:
+          ACTIONS_TO_RUN: ${{ github.event.inputs.actions || 'post-1 post-10 post-100 post-hashtag like unlike reply boost follow unfollow' }}
         run: |
           set -euo pipefail
           posts=$(( SAMPLES / 3 )); [ "${posts}" -lt 3 ] && posts=3
           : > measurements/disk.tsv
-          for action in post-1 post-10 post-100 post-hashtag like unlike reply boost follow unfollow; do
+          for action in ${ACTIONS_TO_RUN}; do
             n="${SAMPLES}"; case "${action}" in post-*) n="${posts}" ;; esac
             sync; before=$(sudo du -sb data/oxigraph_measure | cut -f1)
             ${COMPOSE} exec -T backend node scripts/store-writes-per-action.js \
@@ -241,6 +247,13 @@ jobs:
       - name: Backend errors
         if: always()
         run: ${COMPOSE} logs --no-color backend 2>/dev/null | grep -E 'ERROR|level":"error|\[ERROR\]' | tail -40 || true
+
+      - name: Follow, unfollow and conversation diagnostics
+        if: always()
+        run: |
+          ${COMPOSE} logs --no-color --timestamps backend 2>/dev/null \
+            | grep -E -A6 'processor\(s\) follow|Cannot (attach|detach)|conversation-context|CONVERSATION_COLLECTION|Conversation collection' \
+            | tail -120 || true
 
       - name: Save store and backend logs
         if: always()

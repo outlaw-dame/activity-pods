@@ -16,7 +16,7 @@ const { positiveInteger, readJsonLines } = require('./apdm-phase8-real-measure')
 
 const AS = 'https://www.w3.org/ns/activitystreams#';
 const AS_PUBLIC = `${AS}Public`;
-const ACTIONS = ['post-1', 'post-10', 'post-100', 'like', 'unlike', 'reply', 'boost', 'follow', 'unfollow'];
+const ACTIONS = ['post-1', 'post-10', 'post-100', 'post-hashtag', 'like', 'unlike', 'reply', 'boost', 'follow', 'unfollow'];
 // Recipients that follow the sender in the follow/unfollow samples: past every follower set the posts use.
 const FOLLOW_INDEX_START = 100;
 const SETTLE_MS = 2_000;
@@ -147,7 +147,13 @@ async function measureOne(broker, profilePath, label, actor, activity, datasets)
   const requestId = `spa-${label}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
   const before = await countAll(broker, datasets);
   const startedAt = Date.now();
-  const result = await post(broker, actor, activity, requestId);
+  let result;
+  try {
+    result = await post(broker, actor, activity, requestId);
+  } catch (error) {
+    // Keep measuring the other samples and actions; the report counts failures per action.
+    return { label, requestId, error: String(error && error.message ? error.message : error).slice(0, 400) };
+  }
   const record = await waitForRecord(profilePath, requestId);
   const elapsedMs = Date.now() - startedAt;
   // Side-effect jobs can finish after the profile record; let them land before counting stored data.
@@ -184,7 +190,9 @@ async function run({ manifestPath, action, samples, profilePath, resultPath, tra
     await broker.waitForServices(['activitypub.outbox', 'activitypub.actor', 'triplestore'], 120_000);
 
     if (action.startsWith('post-')) {
-      const n = Number(action.slice(5));
+      // post-hashtag: a hashtag in the text only, as a person types it; the backend adds the Hashtag tag itself.
+      const hashtag = action === 'post-hashtag';
+      const n = hashtag ? 0 : Number(action.slice(5));
       const followers = recipients.slice(0, n);
       const followersUri = await setFollowers(broker, sender, followers);
       const datasets = [sender.username, ...followers.map(r => r.username)];
@@ -199,7 +207,10 @@ async function run({ manifestPath, action, samples, profilePath, resultPath, tra
               type: 'Create',
               to: [AS_PUBLIC],
               cc: [followersUri],
-              object: { type: 'Note', content: `Writes per action ${action} ${i} #storewrites`, tag: [{ type: 'Hashtag', name: '#storewrites' }] }
+              object: {
+                type: 'Note',
+                content: hashtag ? `Writes per action ${i} #storewrites` : `Writes per action ${action} ${i}`
+              }
             },
             datasets
           )

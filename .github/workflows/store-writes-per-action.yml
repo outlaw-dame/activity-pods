@@ -123,12 +123,13 @@ jobs:
           set -euo pipefail
           posts=$(( SAMPLES / 3 )); [ "${posts}" -lt 3 ] && posts=3
           : > measurements/disk.tsv
-          for action in post-1 post-10 post-100 like unlike reply boost follow unfollow; do
+          for action in post-1 post-10 post-100 post-hashtag like unlike reply boost follow unfollow; do
             n="${SAMPLES}"; case "${action}" in post-*) n="${posts}" ;; esac
             sync; before=$(sudo du -sb data/oxigraph_measure | cut -f1)
             ${COMPOSE} exec -T backend node scripts/store-writes-per-action.js \
               /app/backend/measurements/actors.json "${action}" "${n}" \
-              /app/backend/measurements/apdm-fanout-actions.jsonl "/app/backend/measurements/result-${action}.json"
+              /app/backend/measurements/apdm-fanout-actions.jsonl "/app/backend/measurements/result-${action}.json" \
+              || echo "::warning::${action} driver failed"
             sleep 5; sync; after=$(sudo du -sb data/oxigraph_measure | cut -f1)
             printf '%s\t%s\t%s\t%s\n' "${action}" "${n}" "${before}" "${after}" >> measurements/disk.tsv
           done
@@ -176,17 +177,22 @@ jobs:
               .trim().split('\n').filter(Boolean).map(l => { const [a, n, b, c] = l.split('\t'); return [a, { n: +n, bytes: +c - +b }]; })
           );
           const med = xs => { const s = [...xs].sort((a, b) => a - b); return s[Math.floor(s.length / 2)]; };
-          console.log('| action | samples | writes | reads | dataset checks | store calls | quads added | ms | disk bytes/action |');
-          console.log('|---|---:|---:|---:|---:|---:|---:|---:|---:|');
+          console.log('| action | samples | failed | writes | reads | dataset checks | store calls | quads added | ms | disk bytes/action |');
+          console.log('|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|');
+          const failures = {};
           const paths = {};
-          for (const action of ['post-1', 'post-10', 'post-100', 'like', 'unlike', 'reply', 'boost', 'follow', 'unfollow']) {
+          for (const action of ['post-1', 'post-10', 'post-100', 'post-hashtag', 'like', 'unlike', 'reply', 'boost', 'follow', 'unfollow']) {
             const file = `measurements/result-${action}.json`;
-            if (!fs.existsSync(file)) { console.log(`| ${action} | missing | | | | | | | |`); continue; }
-            const { samples } = JSON.parse(fs.readFileSync(file, 'utf8'));
+            if (!fs.existsSync(file)) { console.log(`| ${action} | missing | | | | | | | | |`); continue; }
+            const all = JSON.parse(fs.readFileSync(file, 'utf8')).samples;
+            const failed = all.filter(s => s.error);
+            if (failed.length) failures[action] = failed[0].error;
+            const samples = all.filter(s => !s.error);
+            if (!samples.length) { console.log(`| ${action} | ${all.length} | ${failed.length} | | | | | | | |`); continue; }
             const m = k => med(samples.map(s => s[k]));
             const quads = med(samples.map(s => s.quadDelta.defaultGraph + s.quadDelta.namedGraphs));
             const d = disk[action] ? Math.round(disk[action].bytes / disk[action].n) : '';
-            console.log(`| ${action} | ${samples.length} | ${m('writes')} | ${m('reads')} | ${m('datasetExistChecks')} | ${m('triplestoreCalls')} | ${quads} | ${m('elapsedMs')} | ${d} |`);
+            console.log(`| ${action} | ${all.length} | ${failed.length} | ${m('writes')} | ${m('reads')} | ${m('datasetExistChecks')} | ${m('triplestoreCalls')} | ${quads} | ${m('elapsedMs')} | ${d} |`);
             const last = samples[samples.length - 1];
             paths[action] = Object.entries(last.writePaths).sort((a, b) => b[1] - a[1]);
           }
@@ -194,6 +200,7 @@ jobs:
             const p = disk['reopen-probe'];
             console.log(`\nReopen probe: ${p.n} reads that each reopened a Pod added ${p.bytes} bytes (${Math.round(p.bytes / p.n)} per reopen).`);
           }
+          for (const [action, error] of Object.entries(failures)) console.log(`\n**${action} failed:** ${error.split('\n')[0].slice(0, 300)}`);
           console.log('\n### Write paths (last sample)\n');
           for (const [action, list] of Object.entries(paths)) {
             console.log(`**${action}**\n`);

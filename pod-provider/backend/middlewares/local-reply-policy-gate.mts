@@ -24,7 +24,7 @@ interface GateContext {
   params?: JsonRecord | null;
   meta?: JsonRecord | null;
   call: (action: string, params?: Record<string, unknown>) => Promise<unknown>;
-  broker?: { logger?: { debug?: (...args: unknown[]) => void } };
+  broker?: { logger?: { debug?: (...args: unknown[]) => void; warn?: (...args: unknown[]) => void } };
 }
 type ActionHandler = (ctx: GateContext) => unknown;
 interface GateOptions {
@@ -32,18 +32,35 @@ interface GateOptions {
   enabled?: boolean;
 }
 
-/** The reply's author, read from the Pod that holds the reply (a dataset parameter, never ctx.meta). */
+/** The WebID of the Pod that holds a URI on this provider (`${base}${dataset}`), or null. */
+export function podOwnerOf(uri: unknown, baseUrl: string | undefined) {
+  const dataset = podDatasetOf(uri, baseUrl);
+  if (!dataset || !baseUrl) return null;
+  try {
+    return new URL(encodeURIComponent(dataset), baseUrl.endsWith('/') ? baseUrl : `${baseUrl}/`).href;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The reply's author: the owner of the Pod that holds it, since on this provider only a Pod's owner
+ * posts into it. SemApps doesn't require `attributedTo`, so a reply without one is still the Pod
+ * owner's; a stored `attributedTo` naming anyone else marks a reply we won't attribute (null).
+ * Read with a dataset parameter, never ctx.meta.
+ */
 export async function readReplyAuthor(ctx: GateContext, replyUri: string, baseUrl: string | undefined) {
   const dataset = podDatasetOf(replyUri, baseUrl);
-  if (!dataset) return null;
+  const owner = podOwnerOf(replyUri, baseUrl);
+  if (!dataset || !owner) return null;
   const rows = (await ctx.call('triplestore.query', {
-    query: `SELECT ?author WHERE { <${replyUri}> <${AS_ATTRIBUTED_TO}> ?author . FILTER(isIRI(?author)) } LIMIT 1`,
+    query: `SELECT ?author WHERE { <${replyUri}> <${AS_ATTRIBUTED_TO}> ?author . FILTER(isIRI(?author)) }`,
     accept: 'application/ld+json',
     dataset,
     webId: 'system'
   })) as { author?: { value?: unknown } }[] | null;
-  const value = rows?.[0]?.author?.value;
-  return typeof value === 'string' && value ? value : null;
+  const stored = (rows || []).map(row => row?.author?.value).filter(value => typeof value === 'string' && value);
+  return stored.every(value => value === owner) ? owner : null;
 }
 
 /** Whether a URI is in the Pod of the actor whose WebID is given (`${webId}/...`). */
@@ -65,7 +82,7 @@ export const LocalReplyPolicyGateMiddleware = ({ baseUrl, enabled = true }: Gate
       let verdict: { accepted?: boolean; reason?: unknown } | null = null;
       try {
         const author = await readReplyAuthor(ctx, replyUri, base);
-        if (!author) return null; // A reply we can't attribute doesn't go in a replies collection.
+        if (!author) return null; // A reply naming someone else as its author doesn't go in a replies collection.
         // A post's author may always answer under their own post.
         if (isInPodOf(objectUri, author)) return next(ctx);
         verdict = (await ctx.call('reply-policies.precheckInboundReply', {
@@ -79,7 +96,7 @@ export const LocalReplyPolicyGateMiddleware = ({ baseUrl, enabled = true }: Gate
       } catch (error) {
         // No reply-policies service means no reply policies; any other failure keeps the reply out.
         if ((error as { type?: unknown } | null)?.type === 'SERVICE_NOT_FOUND') return next(ctx);
-        ctx.broker?.logger?.debug?.('[local-reply-policy-gate] could not check the reply policy; reply not added', {
+        ctx.broker?.logger?.warn?.('[local-reply-policy-gate] could not check the reply policy; reply not added', {
           objectUri,
           replyUri,
           error: (error as Error | null)?.message

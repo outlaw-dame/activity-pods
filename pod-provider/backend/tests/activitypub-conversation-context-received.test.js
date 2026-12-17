@@ -254,3 +254,58 @@ describe('lazy registration', () => {
     });
   });
 });
+
+describe('a reply to a reply on a server that keeps its own context (Mastodon)', () => {
+  const R1 = 'https://remote.example/users/carol/statuses/8';
+  const R2 = 'https://remote.example/users/carol/statuses/10';
+  const r1 = { id: R1, type: 'Note', attributedTo: CAROL, inReplyTo: ROOT, context: 'https://remote.example/contexts/x' };
+  const r2 = { id: R2, type: 'Note', attributedTo: CAROL, inReplyTo: R1, context: 'https://remote.example/contexts/x' };
+  const activity = { id: `${CAROL}/activities/2`, type: 'Create', actor: CAROL, object: r2 };
+
+  function ctxServing(remote) {
+    const ctx = receivedCtx(activity);
+    const base = ctx.call.getMockImplementation();
+    ctx.call.mockImplementation(async (action, params, opts) => {
+      if (action === 'ldp.remote.get') {
+        expect(params).toMatchObject({ webId: ALICE, strategy: 'networkOnly' });
+        return remote[params.resourceUri] || null;
+      }
+      return base(action, params, opts);
+    });
+    return ctx;
+  }
+
+  test("follows the chain up from each post's own server to the root in the Pod", async () => {
+    const self = buildService({ resources: { [ROOT]: rootNote }, existing: [`${ROOT}/context`] });
+    await handler.call(self, ctxServing({ [R1]: r1 }));
+    expect(itemsAdded(self)).toEqual([`${ROOT}/context ${R2}`, `${ROOT}/context/history ${CAROL}/activities/2`]);
+  });
+
+  test('a chain that never reaches the Pod, loops, or is answered with another post adds nothing', async () => {
+    const elsewhere = { ...r1, inReplyTo: 'https://other.example/notes/1' };
+    const loop = { ...r1, inReplyTo: R1 };
+    const swapped = { ...r1, id: 'https://remote.example/users/carol/statuses/999' };
+    for (const served of [{ [R1]: elsewhere }, { [R1]: loop }, { [R1]: swapped }, {}]) {
+      const self = buildService({ resources: { [ROOT]: rootNote }, existing: [`${ROOT}/context`] });
+      await handler.call(self, ctxServing(served));
+      expect(self.addCollectionItem).not.toHaveBeenCalled();
+    }
+  });
+
+  test('stops after eight posts', async () => {
+    const chain = {};
+    let parent = ROOT;
+    for (let i = 0; i < 9; i += 1) {
+      const id = `https://remote.example/users/carol/statuses/c${i}`;
+      chain[id] = { id, type: 'Note', attributedTo: CAROL, inReplyTo: parent };
+      parent = id;
+    }
+    const deep = { ...r2, inReplyTo: parent };
+    const self = buildService({ resources: { [ROOT]: rootNote }, existing: [`${ROOT}/context`] });
+    const ctx = ctxServing(chain);
+    ctx.params.activity = { ...activity, object: deep };
+    await handler.call(self, ctx);
+    expect(self.addCollectionItem).not.toHaveBeenCalled();
+    expect(ctx.call.mock.calls.filter(([a]) => a === 'ldp.remote.get')).toHaveLength(8);
+  });
+});

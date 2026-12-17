@@ -29,6 +29,8 @@ const NOTE_LIKE_TYPES = new Set<unknown>(['Note', 'Article', 'Page', 'Question']
 const SUPPORTED_ACTIVITY_TYPES = new Set(['Create', 'Update', 'Delete', 'Like', 'Add', 'Remove']);
 const RECEIVED_ACTIVITY_TYPES = new Set(['Create', 'Update', 'Delete']);
 const SAFE_IRI = /^https?:\/\/[^\s<>"{}|\\^`]+$/;
+/** How many posts up a received reply's chain is followed to find its conversation. */
+const MAX_ANCESTOR_HOPS = 8;
 
 /** An activity, an object or a collection, as the handler and the methods read them (JSON-LD). */
 type LdObject = Record<string, unknown>;
@@ -122,6 +124,11 @@ interface ConversationContextServiceThis {
     ctx: ConversationContext,
     input: { object: LdObject; recipientUri: string; dataset: string }
   ) => Promise<string | null>;
+  rootFromAncestors: (
+    ctx: ConversationContext,
+    input: { parentUri: string; recipientUri: string; dataset: string }
+  ) => Promise<string | null>;
+  fetchAncestor: (ctx: ConversationContext, uri: string, recipientUri: string, dataset: string) => Promise<LdObject | null>;
   isReplyAllowed: (ctx: ConversationContext, activity: LdObject, senderUri: string) => Promise<boolean>;
   isSameAuthority: (uri: string, actorUri: string) => boolean;
   removeFromConversations: (
@@ -502,8 +509,65 @@ export const ActivityPubConversationContextService = {
       }
 
       const claimedRoot = this.deriveRootFromContextCollection(this.extractContextCollectionUri(object));
-      if (!claimedRoot || !this.isInActorPod(claimedRoot, recipientUri)) return null;
-      return (await this.collectionIncludes(ctx, `${claimedRoot}/context`, parentUri, dataset)) ? claimedRoot : null;
+      if (
+        claimedRoot &&
+        this.isInActorPod(claimedRoot, recipientUri) &&
+        (await this.collectionIncludes(ctx, `${claimedRoot}/context`, parentUri, dataset))
+      ) {
+        return claimedRoot;
+      }
+      // Servers that keep a context of their own (Mastodon) don't name ours on a reply to a
+      // reply: follow the reply chain up, reading each post from its own server.
+      return this.rootFromAncestors(ctx, { parentUri, recipientUri, dataset });
+    },
+
+    /**
+     * The root in the recipient's Pod that a remote parent leads to, following inReplyTo from
+     * each post's own server (never a copy someone sent), for at most MAX_ANCESTOR_HOPS posts.
+     */
+    async rootFromAncestors(
+      this: ConversationContextServiceThis,
+      ctx: ConversationContext,
+      { parentUri, recipientUri, dataset }: { parentUri: string; recipientUri: string; dataset: string }
+    ) {
+      const seen = new Set<string>();
+      let current = parentUri;
+      for (let hop = 0; hop < MAX_ANCESTOR_HOPS; hop += 1) {
+        if (seen.has(current)) return null;
+        seen.add(current);
+        if (this.isInActorPod(current, recipientUri)) {
+          const post = await this.loadResource(ctx, current, dataset).catch(() => null);
+          if (!post || !this.isNoteLikeObject(post)) return null;
+          if (!this.extractInReplyToUri(post)) return current;
+          const root = this.deriveRootFromContextCollection(this.extractContextCollectionUri(post));
+          return root && this.isInActorPod(root, recipientUri) ? root : null;
+        }
+        const ancestor = await this.fetchAncestor(ctx, current, recipientUri, dataset).catch(() => null);
+        if (!ancestor || !this.isNoteLikeObject(ancestor) || this.getObjectUri(ancestor) !== current) return null;
+        const next = this.extractInReplyToUri(ancestor);
+        if (!next || !SAFE_IRI.test(next)) return null;
+        current = next;
+      }
+      return null;
+    },
+
+    /** A post read from where it lives: its Pod on this provider, otherwise its server, signed as the recipient. */
+    async fetchAncestor(
+      this: ConversationContextServiceThis,
+      ctx: ConversationContext,
+      uri: string,
+      recipientUri: string,
+      dataset: string
+    ) {
+      const podDataset = this.datasetFor(uri, '');
+      if (podDataset) return (await this.loadResource(ctx, uri, podDataset)) || null;
+      return (
+        (await ctx.call<LdObject | null | undefined>(
+          'ldp.remote.get',
+          { resourceUri: uri, accept: MIME_TYPES.JSON, webId: recipientUri, strategy: 'networkOnly' },
+          { meta: { webId: recipientUri, dataset } }
+        )) || null
+      );
     },
 
     /** Whether the parent's reply policy lets this reply in (the precheck remote replies already get). */

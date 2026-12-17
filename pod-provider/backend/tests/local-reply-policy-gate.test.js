@@ -2,7 +2,7 @@
 
 jest.mock('../config/config', () => ({ BASE_URL: 'https://pods.example/' }));
 
-const { LocalReplyPolicyGateMiddleware, isInPodOf } = require('../middlewares/local-reply-policy-gate.mts');
+const { LocalReplyPolicyGateMiddleware, isInPodOf, podOwnerOf } = require('../middlewares/local-reply-policy-gate.mts');
 const { ReplyPoliciesService: replyPolicies } = require('../services/reply-policies.service.mts');
 
 const BASE = 'https://pods.example/';
@@ -30,7 +30,7 @@ function ctxFor({
   return {
     params: { objectUri, replyUri },
     meta: { dataset: 'alice' },
-    broker: { logger: { debug: jest.fn() } },
+    broker: { logger: { debug: jest.fn(), warn: jest.fn() } },
     call: jest.fn(async (action, params) => {
       if (action === 'triplestore.query') {
         expect(params.dataset).toBe(replyUri.split('/')[3]);
@@ -82,10 +82,25 @@ describe('replies between two Pods on this provider follow the post’s reply po
     expect(none.next).toHaveBeenCalled();
   });
 
-  test('a reply with no author stays out', async () => {
-    const { next, handler } = gate();
-    await expect(handler(ctxFor({ author: null }))).resolves.toBeNull();
-    expect(next).not.toHaveBeenCalled();
+  test('a reply without attributedTo is its Pod owner’s; one naming someone else stays out', async () => {
+    const plain = gate();
+    const ctx = ctxFor({ author: null });
+    await expect(plain.handler(ctx)).resolves.toBe('added');
+    expect(ctx.call).toHaveBeenCalledWith(
+      'reply-policies.precheckInboundReply',
+      expect.objectContaining({ replyActorUri: BOB })
+    );
+
+    const forged = gate();
+    const forgedCtx = ctxFor({ author: 'https://pods.example/carol' });
+    await expect(forged.handler(forgedCtx)).resolves.toBeNull();
+    expect(forged.next).not.toHaveBeenCalled();
+  });
+
+  test('podOwnerOf gives the WebID of the Pod that holds a URI', () => {
+    expect(podOwnerOf(BOB_REPLY, BASE)).toBe(BOB);
+    expect(podOwnerOf('https://elsewhere.example/bob/data/1', BASE)).toBeNull();
+    expect(podOwnerOf(BASE, BASE)).toBeNull();
   });
 
   test("the post's author may always answer under it", async () => {

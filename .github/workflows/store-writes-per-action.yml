@@ -213,6 +213,15 @@ jobs:
         if: always()
         run: ${COMPOSE} logs --no-color backend 2>/dev/null | grep -E 'ERROR|level":"error|\[ERROR\]' | tail -40 || true
 
+      - name: Save store and backend logs
+        if: always()
+        run: |
+          mkdir -p measurements
+          ${COMPOSE} logs --no-color --timestamps fuseki_test > measurements/store.log 2>&1 || true
+          ${COMPOSE} logs --no-color --timestamps backend > measurements/backend.log 2>&1 || true
+          docker stats --no-stream > measurements/stats.txt 2>&1 || true
+          gzip -f measurements/store.log measurements/backend.log || true
+
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -220,6 +229,8 @@ jobs:
           path: |
             pod-provider/measurements/result-*.json
             pod-provider/measurements/disk.tsv
+            pod-provider/measurements/*.log.gz
+            pod-provider/measurements/stats.txt
           retention-days: 14
 
       - name: Stop the stack

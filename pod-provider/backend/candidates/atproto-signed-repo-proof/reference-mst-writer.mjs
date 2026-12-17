@@ -185,7 +185,7 @@ async function signedNewCommit({did,rev,rootCid,signer,publicKey}) {
  */
 export function createReferenceMstWriter({
   pool,reference,authorize,lockCanonicalConsent=null,
-  reserveWitnessIntent=null,verifyWitnessIntentSealed=null,
+  reserveWitnessIntent=null,verifyWitnessIntentSealed=null,openRepositoryBlocks=null,
   restrictedProjectionTransition=false,fixtureOnly=false
 }={}) {
   if(fixtureOnly!==true || process.env.NODE_ENV==='production' ||
@@ -197,6 +197,7 @@ export function createReferenceMstWriter({
   if(typeof pool?.query!=='function' ||
      typeof pool?.connect!=='function' ||
      typeof authorize!=='function' ||
+     (openRepositoryBlocks!==null && typeof openRepositoryBlocks!=='function') ||
      (lockCanonicalConsent!==null && typeof lockCanonicalConsent!=='function') ||
      (reserveWitnessIntent!==null && typeof reserveWitnessIntent!=='function') ||
      (verifyWitnessIntentSealed!==null &&
@@ -402,6 +403,32 @@ export function createReferenceMstWriter({
     });
     await addBlock(signed.cid,signed.bytes);
     await auth(accountId,did,expectedCommitCid);
+
+    if(openRepositoryBlocks!==null){
+      const storage=await openRepositoryBlocks(Object.freeze({accountId,did}));
+      if(typeof storage?.put!=='function' || typeof storage?.read!=='function'){
+        fail('REFERENCE_MST_POD_BLOCK_STORE_INVALID');
+      }
+      const verifyStoredBlock=async blockCid=>{
+        const bytes=await storage.read(blockCid);
+        if(!(bytes instanceof Uint8Array) || bytes.byteLength<1 ||
+           bytes.byteLength>MAX_BLOCK_BYTES || !(await cid(bytes)).equals(checkedCid(blockCid))){
+          fail('REFERENCE_MST_POD_BLOCK_UNVERIFIED');
+        }
+      };
+      // An unseeded Pod may not start from a PostgreSQL-only head.
+      await verifyStoredBlock(prior.commitCid);
+      await verifyStoredBlock(prior.rootCid);
+      // Stage immutable bytes before opening a transaction or reserving a
+      // witness intent. A failure or losing the head CAS leaves no published
+      // head and only unreachable bytes. Never delete them on a retry.
+      for(const [blockCid,bytes] of blocks){
+        await storage.put(blockCid,bytes);
+        await verifyStoredBlock(blockCid);
+      }
+      if(!blocks.has(rootCid))await verifyStoredBlock(rootCid);
+      await auth(accountId,did,expectedCommitCid);
+    }
 
     // A unique durable intent is reserved in the INDEPENDENT witness PG18
     // before the primary-PG signed repository transaction begins. The

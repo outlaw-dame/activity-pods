@@ -340,7 +340,7 @@ export const ActivityPubConversationContextService = {
       const locks = (this.conversationLocks ??= new Map<string, Promise<void>>());
       const key = `${input.dataset}\u0000${input.rootObjectUri}`;
       const previous = locks.get(key) ?? Promise.resolve();
-      let release: () => void = () => {};
+      let release: (() => void) | undefined;
       const current = new Promise<void>(resolve => {
         release = resolve;
       });
@@ -350,7 +350,7 @@ export const ActivityPubConversationContextService = {
       try {
         await this.recordInConversationNow(ctx, input);
       } finally {
-        release();
+        release?.();
         if (locks.get(key) === tail) locks.delete(key);
       }
     },

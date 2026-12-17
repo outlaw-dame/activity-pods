@@ -41,7 +41,7 @@ export async function readReplyAuthor(ctx: GateContext, replyUri: string, baseUr
     accept: 'application/ld+json',
     dataset,
     webId: 'system'
-  })) as Array<{ author?: { value?: unknown } }> | null;
+  })) as { author?: { value?: unknown } }[] | null;
   const value = rows?.[0]?.author?.value;
   return typeof value === 'string' && value ? value : null;
 }

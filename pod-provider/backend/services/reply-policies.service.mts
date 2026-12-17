@@ -347,17 +347,21 @@ export const ReplyPoliciesService = {
       const uri = normalizeIri(resourceUri);
       if (!uri) return null;
 
-      try {
-        const storedResource = await ctx.call<ApObject | null>('ldp.remote.store', {
-          resourceUri: uri,
-          webId: webId || 'system'
-        });
-        if (storedResource && typeof storedResource === 'object') return storedResource;
-      } catch (error) {
-        this.logger.debug('[reply-policies] remote store skipped', {
-          resourceUri: uri,
-          error: (error as Error).message
-        });
+      // ldp.remote.store refuses a URI on this provider, so a local object is read directly.
+      const isLocal = !!CONFIG.BASE_URL && uri.startsWith(CONFIG.BASE_URL);
+      if (!isLocal) {
+        try {
+          const storedResource = await ctx.call<ApObject | null>('ldp.remote.store', {
+            resourceUri: uri,
+            webId: webId || 'system'
+          });
+          if (storedResource && typeof storedResource === 'object') return storedResource;
+        } catch (error) {
+          this.logger.debug('[reply-policies] remote store skipped', {
+            resourceUri: uri,
+            error: (error as Error).message
+          });
+        }
       }
 
       try {

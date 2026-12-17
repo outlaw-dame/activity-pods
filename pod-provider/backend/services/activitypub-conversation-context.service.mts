@@ -547,7 +547,7 @@ export const ActivityPubConversationContextService = {
       }: { objectUri: string; activityUri: string | null; recipientUri: string; dataset: string }
     ) {
       const rows = await ctx
-        .call<Array<{ root?: { value?: unknown } }> | null>('triplestore.query', {
+        .call<{ root?: { value?: unknown } }[] | null>('triplestore.query', {
           query: `SELECT DISTINCT ?root WHERE { ?root <${AS_CONTEXT_PREDICATE}> ?collection . ?collection <https://www.w3.org/ns/activitystreams#items> <${objectUri}> . }`,
           accept: MIME_TYPES.JSON,
           dataset,

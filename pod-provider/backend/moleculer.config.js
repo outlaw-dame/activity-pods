@@ -42,6 +42,7 @@ const { InboundEmbedCheckMiddleware } = require('./middlewares/inbound-embed-che
 const { BlockEnforcementMiddleware } = require('./middlewares/block-enforcement.mts');
 const { PodContainerBootstrapMiddleware } = require('./middlewares/pod-container-bootstrap.mts');
 const { ActorCollectionsBootstrapMiddleware } = require('./middlewares/actor-collections-bootstrap.mts');
+const { CollectionPodDatasetMiddleware } = require('./middlewares/collection-pod-dataset.mts');
 const { createPhase8Tier1Instrumentation } = require('./lib/apdm-phase8-tier1-instrumentation');
 const { createPhase11QueryAttribution } = require('./lib/apdm-phase11-query-attribution');
 const { createFanoutCallPathProfile } = require('./lib/apdm-fanout-call-path-profile.mts');
@@ -144,6 +145,9 @@ function createPodCellMiddlewares() {
     CacherMiddleware(cacherConfig),
     WebAclMiddleware({ baseUrl: CONFIG.BASE_URL, podProvider: true }),
     SkipOrphanBlankNodesCleanupMiddleware({ enabled: CONFIG.SKIP_ORPHAN_BLANK_NODE_CLEANUP }),
+    // Collection add/remove between two Pods on this provider (follow, unfollow) checks the
+    // collection in its own Pod. SEMAPPS_COLLECTION_POD_DATASET=false turns it off.
+    CollectionPodDatasetMiddleware({ baseUrl: CONFIG.BASE_URL, enabled: CONFIG.COLLECTION_POD_DATASET_ENABLED }),
     // Phase 10 remains default-OFF. When explicitly enabled it owns exactly one
     // process-global local-delivery scope seam and refuses ambiguous duplicate ownership.
     ApdmLocalDeliveryDatasetExistMemoMiddleware({ enabled: CONFIG.APDM_LOCAL_DELIVERY_DATASET_EXIST_MEMO_ENABLED }),

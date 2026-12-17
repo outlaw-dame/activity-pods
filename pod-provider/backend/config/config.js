@@ -44,6 +44,9 @@ module.exports = {
   TRIPLESTORE_MIRROR,
   FUSEKI_BASE: process.env.SEMAPPS_FUSEKI_BASE,
   SKIP_ORPHAN_BLANK_NODE_CLEANUP: process.env.SEMAPPS_SKIP_ORPHAN_BLANK_NODE_CLEANUP === 'true',
+  // Answer activitypub.collection.exist for a local collection from its own Pod, so follow and unfollow
+  // between two Pods on this provider work (on by default; SEMAPPS_COLLECTION_POD_DATASET=false turns it off).
+  COLLECTION_POD_DATASET_ENABLED: process.env.SEMAPPS_COLLECTION_POD_DATASET !== 'false',
   // ActivityPub delivery migration (APDM)
   ACTIVITYPUB_REMOTE_DELIVERY_MODE: process.env.SEMAPPS_ACTIVITYPUB_REMOTE_DELIVERY_MODE || 'native',
   ACTIVITYPUB_ALLOW_EXTERNAL_DELIVERY_PREVIEW:

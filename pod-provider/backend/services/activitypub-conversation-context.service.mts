@@ -59,6 +59,7 @@ interface ConversationContextServiceThis {
     warn: (message: string, details: Record<string, unknown>) => void;
     debug: (message: string, details: Record<string, unknown>) => void;
   };
+  isInActorPod: (uri: unknown, actorUri: unknown) => boolean;
   getActivityType: (activity: LdObject) => string;
   getActorUri: (activity: LdObject) => string | null;
   getObject: (activity: LdObject) => ActivityObject;
@@ -170,6 +171,19 @@ export const ActivityPubConversationContextService = {
 
         if (!rootObjectUri) return;
 
+        // A conversation's collections live in the Pod that holds its root post. When the root is in
+        // another Pod (another person on this provider, or another server), this Pod can neither create
+        // nor add to them: every attempt failed with "Cannot create resource in non-existing
+        // container" after spending writes and retries. Leave them to the root's own Pod.
+        if (!this.isInActorPod(rootObjectUri, actorUri)) {
+          this.logger.debug('[conversation-context] root is in another Pod; not touching its collections', {
+            activityType,
+            actorUri,
+            rootObjectUri
+          });
+          return;
+        }
+
         try {
           const { contextCollectionUri, historyCollectionUri } = await this.ensureConversationCollections(
             ctx,
@@ -230,6 +244,17 @@ export const ActivityPubConversationContextService = {
   },
 
   methods: {
+    /**
+     * Whether a URI is inside the actor's own Pod. Pod resources sit under the actor's WebID
+     * (`${webId}/data/...`), so a prefix match on the WebID with a path separator is exact; a
+     * look-alike username (alice vs alice2) does not match.
+     */
+    isInActorPod(uri: unknown, actorUri: unknown) {
+      if (typeof uri !== 'string' || typeof actorUri !== 'string' || !actorUri) return false;
+      const podRoot = actorUri.endsWith('/') ? actorUri : `${actorUri}/`;
+      return uri.startsWith(podRoot);
+    },
+
     getActivityType(activity: LdObject) {
       const raw = activity?.type || activity?.['@type'];
       if (Array.isArray(raw)) {

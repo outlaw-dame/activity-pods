@@ -40,6 +40,7 @@ ADD backend/scripts/patch-semapps-activitypub-inbox-side-effects.js /app/backend
 ADD backend/scripts/patch-semapps-sync-create-reuse-dataset.js /app/backend/scripts/patch-semapps-sync-create-reuse-dataset.js
 ADD backend/scripts/patch-semapps-activitypub-combined-local-write.js /app/backend/scripts/patch-semapps-activitypub-combined-local-write.js
 ADD backend/scripts/patch-semapps-ldp-tag-before-created-event.js /app/backend/scripts/patch-semapps-ldp-tag-before-created-event.js
+ADD backend/scripts/patch-semapps-ldp-sparql-terms.js /app/backend/scripts/patch-semapps-ldp-sparql-terms.js
 ADD backend/scripts/patch-semapps-activitypub-inbound-combined-write.js /app/backend/scripts/patch-semapps-activitypub-inbound-combined-write.js
 ADD backend/scripts/patch-semapps-activitypub-remote-federation.js /app/backend/scripts/patch-semapps-activitypub-remote-federation.js
 ADD backend/scripts/patch-semapps-activitypub-embed-answered-follow.js /app/backend/scripts/patch-semapps-activitypub-embed-answered-follow.js

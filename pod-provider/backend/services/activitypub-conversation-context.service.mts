@@ -111,6 +111,8 @@ interface ConversationContextServiceThis {
   addCollectionItem: (ctx: ConversationContext, input: CollectionItemInput) => Promise<void>;
   registrationOptions: (options: CollectionOptions) => CollectionOptions;
   recordInConversation: (ctx: ConversationContext, input: RecordInput) => Promise<void>;
+  recordInConversationNow: (ctx: ConversationContext, input: RecordInput) => Promise<void>;
+  conversationLocks?: Map<string, Promise<void>>;
   collectionExists: (ctx: ConversationContext, collectionUri: string, dataset: string) => Promise<boolean>;
   collectionIncludes: (
     ctx: ConversationContext,
@@ -331,7 +333,29 @@ export const ActivityPubConversationContextService = {
      * the collections first when they don't exist yet and `materialize` is set; otherwise leaves
      * a conversation that doesn't exist yet alone (lazy mode: nothing to record).
      */
-    async recordInConversation(
+    async recordInConversation(this: ConversationContextServiceThis, ctx: ConversationContext, input: RecordInput) {
+      // One conversation at a time per Pod: a server may deliver the same reply to a shared inbox and to a
+      // personal one within milliseconds (WAFRN does), and two first replies racing to make the collections
+      // left one of them adding to a history collection that the other had not made yet.
+      const locks = (this.conversationLocks ??= new Map<string, Promise<void>>());
+      const key = `${input.dataset}\u0000${input.rootObjectUri}`;
+      const previous = locks.get(key) ?? Promise.resolve();
+      let release: () => void = () => {};
+      const current = new Promise<void>(resolve => {
+        release = resolve;
+      });
+      const tail = previous.then(() => current);
+      locks.set(key, tail);
+      await previous;
+      try {
+        await this.recordInConversationNow(ctx, input);
+      } finally {
+        release();
+        if (locks.get(key) === tail) locks.delete(key);
+      }
+    },
+
+    async recordInConversationNow(
       this: ConversationContextServiceThis,
       ctx: ConversationContext,
       { rootObjectUri, ownerUri, dataset, itemUri, activityUri, isRootPost, materialize }: RecordInput
@@ -345,6 +369,10 @@ export const ActivityPubConversationContextService = {
           if (!materialize) return;
           await this.ensureConversationCollections(ctx, rootObjectUri, ownerUri, dataset);
           created = true;
+        } else if (activityUri && !(await this.collectionExists(ctx, historyCollectionUri, dataset))) {
+          // A conversation left without its history (an earlier attempt stopped halfway) gets it now.
+          await this.ensureConversationCollections(ctx, rootObjectUri, ownerUri, dataset);
+          await this.attachHistoryPointer(ctx, { contextCollectionUri, historyCollectionUri, dataset });
         }
       } else {
         await this.ensureConversationCollections(ctx, rootObjectUri, ownerUri, dataset);

@@ -9,6 +9,8 @@ import type { DeliveryPlanV1, DeliveryVisibility } from '../utils/activitypub-de
 import { resolvePublicSearchConsent } from '../utils/search-consent.mts';
 import type { PublicSearchConsent } from '../utils/search-consent.mts';
 import { extractHashtagsFromText } from '../utils/hashtags.mts';
+import { bridgeForPostedActivity } from '../utils/protocol-bridge-metadata.mts';
+import type { ProtocolBridgeMetadata } from '../utils/protocol-bridge-metadata.mts';
 
 /** The observation settings, as resolvePhase6ObservationConfig answers them. */
 interface ObservationConfig {
@@ -62,6 +64,11 @@ interface CommittedEvent {
   activity: Activity;
   deliveryTargets: { targetDomain: string; inboxUrl: string; sharedInboxUrl?: string }[];
   meta: Record<string, unknown>;
+  /**
+   * Present when the activity is the Pod's copy of an action its user made on ATProto (posted by
+   * internal-atproto-bridge-api): the sidecar then does not project it back to ATProto.
+   */
+  bridge?: ProtocolBridgeMetadata;
 }
 /** What buildCommittedEvent builds an event from. */
 interface CommittedEventInput {
@@ -72,13 +79,14 @@ interface CommittedEventInput {
   isPublicActivity: boolean;
   searchConsent: PublicSearchConsent;
   deliveryPlanIntentId?: string;
+  bridge?: ProtocolBridgeMetadata | null;
 }
 /** An error of the observation webhook, with whether to retry it. */
 type WebhookError = Error & { retryable?: boolean };
 /** The parts of a Moleculer Context the handlers and the methods use. */
 interface EmitterContext {
   params: { activity: Activity; deliveryPlan: DeliveryPlanV1 };
-  meta?: { podDataset?: unknown };
+  meta?: { podDataset?: unknown } & Record<string, unknown>;
   call: (action: string, params: Record<string, unknown>) => Promise<unknown>;
   emit: (event: string, payload: CommittedEvent) => void;
 }
@@ -121,7 +129,9 @@ export const OutboxEmitterService = {
           deliveryTargets: [],
           visibility,
           isPublicActivity,
-          searchConsent
+          searchConsent,
+          // SemApps emits outbox.posted from the outbox.post context, so the caller's meta reaches this handler.
+          bridge: bridgeForPostedActivity(ctx.meta, activity)
         });
         ctx.emit('outbox.event.ready', event);
         await this.deliverObservationToSidecar(event);
@@ -151,7 +161,8 @@ export const OutboxEmitterService = {
           visibility,
           isPublicActivity,
           searchConsent,
-          deliveryPlanIntentId: deliveryPlan.intentId
+          deliveryPlanIntentId: deliveryPlan.intentId,
+          bridge: bridgeForPostedActivity(ctx.meta, activity)
         });
         ctx.emit('outbox.event.ready', event);
       }
@@ -161,7 +172,7 @@ export const OutboxEmitterService = {
     async buildCommittedEvent(
       this: EmitterServiceThis,
       ctx: EmitterContext,
-      { activity, actorUri, deliveryTargets, visibility, isPublicActivity, searchConsent, deliveryPlanIntentId }: CommittedEventInput
+      { activity, actorUri, deliveryTargets, visibility, isPublicActivity, searchConsent, deliveryPlanIntentId, bridge }: CommittedEventInput
     ): Promise<CommittedEvent> {
       return {
         schema: 'ap.outbox.committed.v1',
@@ -183,15 +194,19 @@ export const OutboxEmitterService = {
           searchConsent,
           hashtags: this.extractMetadataHashtags(activity),
           ...(deliveryPlanIntentId ? { deliveryPlanIntentId } : {})
-        }
+        },
+        ...(bridge ? { bridge } : {})
       };
     },
     async deliverObservationToSidecar(this: EmitterServiceThis, event: CommittedEvent) {
+      // The bridge metadata goes top-level (the sidecar's ActivityPub source events read `bridge`) and also in
+      // meta, which the sidecar carries unchanged through its outbox intent queue into the Stream1 event.
       const payload = {
         actorUri: event.actorUri,
         activityId: event.activityId,
         activity: event.activity,
-        meta: event.meta
+        meta: event.bridge ? { ...event.meta, protocolBridge: event.bridge } : event.meta,
+        ...(event.bridge ? { bridge: event.bridge } : {})
       };
       const expectedIntentId = `apdm-observation:${event.eventId}`;
       try {

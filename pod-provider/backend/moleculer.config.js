@@ -45,6 +45,7 @@ const { ActorCollectionsBootstrapMiddleware } = require('./middlewares/actor-col
 const { CollectionPodDatasetMiddleware } = require('./middlewares/collection-pod-dataset.mts');
 const { FollowTargetAliasMiddleware } = require('./middlewares/follow-target-alias.mts');
 const { InboxActorMismatchLogMiddleware } = require('./middlewares/inbox-actor-mismatch-log.mts');
+const { SignerKeyCacheMiddleware } = require('./middlewares/signer-key-cache.mts');
 const { createPhase8Tier1Instrumentation } = require('./lib/apdm-phase8-tier1-instrumentation');
 const { createPhase11QueryAttribution } = require('./lib/apdm-phase11-query-attribution');
 const { createFanoutCallPathProfile } = require('./lib/apdm-fanout-call-path-profile.mts');
@@ -150,6 +151,7 @@ function createPodCellMiddlewares() {
     // Unfollow also removes a remote account's published id when it was followed by another of its URLs.
     FollowTargetAliasMiddleware({ baseUrl: CONFIG.BASE_URL, enabled: CONFIG.UNFOLLOW_BY_ACTOR_ID_ENABLED, logger: console }),
     InboxActorMismatchLogMiddleware({ logger: console }),
+    SignerKeyCacheMiddleware(),
     // Phase 10 remains default-OFF. When explicitly enabled it owns exactly one
     // process-global local-delivery scope seam and refuses ambiguous duplicate ownership.
     ApdmLocalDeliveryDatasetExistMemoMiddleware({ enabled: CONFIG.APDM_LOCAL_DELIVERY_DATASET_EXIST_MEMO_ENABLED }),

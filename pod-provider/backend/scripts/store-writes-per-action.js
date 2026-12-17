@@ -16,7 +16,18 @@ const { positiveInteger, readJsonLines } = require('./apdm-phase8-real-measure')
 
 const AS = 'https://www.w3.org/ns/activitystreams#';
 const AS_PUBLIC = `${AS}Public`;
-const ACTIONS = ['post-1', 'post-10', 'post-100', 'post-hashtag', 'like', 'unlike', 'reply', 'boost', 'follow', 'unfollow'];
+const ACTIONS = [
+  'post-1',
+  'post-10',
+  'post-100',
+  'post-hashtag',
+  'like',
+  'unlike',
+  'reply',
+  'boost',
+  'follow',
+  'unfollow'
+];
 // Recipients that follow the sender in the follow/unfollow samples: past every follower set the posts use.
 const FOLLOW_INDEX_START = 100;
 const SETTLE_MS = 2_000;
@@ -46,7 +57,12 @@ async function collectionUri(broker, actor, predicate) {
 
 async function countQuads(broker, dataset) {
   const run = async query => {
-    const rows = await broker.call('triplestore.query', { query, accept: 'application/json', dataset, webId: 'system' });
+    const rows = await broker.call('triplestore.query', {
+      query,
+      accept: 'application/json',
+      dataset,
+      webId: 'system'
+    });
     return Number(rows?.[0]?.n?.value ?? 0);
   };
   const defaultGraph = await run('SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?o }');
@@ -143,6 +159,48 @@ function summarise(record) {
   };
 }
 
+/**
+ * After a reply: is it in the root post's `context` and `replies` (made on the first reply), and does a
+ * fresh post's not-yet-made `replies` and `context` answer an anonymous GET?
+ */
+async function threadCheck(broker, sender, noteId) {
+  await sleep(SETTLE_MS * 3);
+  const result = {};
+  const meta = { dataset: sender.username, webId: 'system' };
+  for (const kind of ['context', 'replies']) {
+    try {
+      const collection = await broker.call(
+        'activitypub.collection.get',
+        { resourceUri: `${noteId}/${kind}`, webId: 'system' },
+        { meta }
+      );
+      const items = [].concat(collection?.orderedItems || collection?.items || []);
+      result[kind] = { items: items.length, root: items.some(item => (item?.id || item) === noteId) };
+    } catch (error) {
+      result[kind] = { error: error.message };
+    }
+  }
+  try {
+    const fresh = await post(
+      broker,
+      sender,
+      { type: 'Create', to: [AS_PUBLIC], object: { type: 'Note', content: 'Fresh post for the placeholder check' } },
+      `spa-thread-check-${Date.now()}`
+    );
+    const freshId = typeof fresh.object === 'string' ? fresh.object : fresh.object?.id;
+    await sleep(SETTLE_MS);
+    for (const kind of ['replies', 'context']) {
+      const response = await fetch(`${freshId}/${kind}`, { headers: { accept: 'application/activity+json' } });
+      const body = await response.json().catch(() => null);
+      result[`fresh-${kind}`] = { status: response.status, totalItems: body?.totalItems, type: body?.type };
+    }
+  } catch (error) {
+    result.fresh = { error: error.message };
+  }
+  process.stdout.write(`[store-writes] thread check: ${JSON.stringify(result)}\n`);
+  return result;
+}
+
 async function measureOne(broker, profilePath, label, actor, activity, datasets) {
   const requestId = `spa-${label}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
   const before = await countAll(broker, datasets);
@@ -224,7 +282,14 @@ async function run({ manifestPath, action, samples, profilePath, resultPath, tra
         const followActivity = { type: 'Follow', object: sender.webId, to: [sender.webId] };
         if (action === 'follow') {
           out.samples.push(
-            await measureOne(broker, profilePath, `follow-${i}`, follower, followActivity, datasets(FOLLOW_INDEX_START + i))
+            await measureOne(
+              broker,
+              profilePath,
+              `follow-${i}`,
+              follower,
+              followActivity,
+              datasets(FOLLOW_INDEX_START + i)
+            )
           );
         } else {
           // Setup (not measured): the follow this Undo cancels.
@@ -266,13 +331,20 @@ async function run({ manifestPath, action, samples, profilePath, resultPath, tra
             object: { type: 'Note', content: `Reply ${i}`, inReplyTo: noteId }
           };
         }
-        if (action === 'boost') activity = { type: 'Announce', object: noteId, to: [AS_PUBLIC], cc: [sender.webId, actorFollowers] };
+        if (action === 'boost')
+          activity = { type: 'Announce', object: noteId, to: [AS_PUBLIC], cc: [sender.webId, actorFollowers] };
         if (action === 'unlike') {
-          const like = await post(broker, actor, { type: 'Like', object: noteId, to: [sender.webId] }, `spa-setup-like-${i}-${Date.now()}`);
+          const like = await post(
+            broker,
+            actor,
+            { type: 'Like', object: noteId, to: [sender.webId] },
+            `spa-setup-like-${i}-${Date.now()}`
+          );
           await sleep(SETTLE_MS);
           activity = { type: 'Undo', object: like.id, to: [sender.webId] };
         }
         out.samples.push(await measureOne(broker, profilePath, `${action}-${i}`, actor, activity, datasets));
+        if (action === 'reply' && i === samples - 1) out.threadCheck = await threadCheck(broker, sender, noteId);
       }
     }
   } finally {

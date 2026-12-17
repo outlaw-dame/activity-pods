@@ -130,14 +130,16 @@ test('forbidden synthetic logins remain a real failure and cannot create writes'
 test('remote reads default to the public list, can be turned off, and refuse unsafe entries', () => {
   assert.deepEqual(readConfig(env).remote, DEFAULT_REMOTE_READS);
   assert.ok(DEFAULT_REMOTE_READS.every(u => u.startsWith('https://')));
+  assert.deepEqual(readRemoteReads(DEFAULT_REMOTE_READS.join(','), 'https://staging.example'), DEFAULT_REMOTE_READS);
   assert.deepEqual(readConfig({ ...env, STAGING_REMOTE_READS: 'off' }).remote, []);
-  assert.deepEqual(readRemoteReads('https://a.example/users/x, https://b.example/users/y', 'https://staging.example'),
-    ['https://a.example/users/x', 'https://b.example/users/y']);
+  assert.deepEqual(readRemoteReads('https://a.social/users/x, https://b.social/users/y', 'https://staging.example'),
+    ['https://a.social/users/x', 'https://b.social/users/y']);
   for (const bad of ['http://a.example/users/x', 'https://u:p@a.example/users/x', 'https://a.example/x#f',
-    'https://staging.example/oxa', 'not a url', 'https://a.example/x,https://a.example/x']) {
+    'https://staging.example/oxa', 'not a url', 'https://a.social/x,https://a.social/x', 'https://a.social',
+    'https://127.0.0.1/x', 'https://[::1]/x', 'https://pod-backend.railway.internal/x', 'https://localhost/x', 'https://intranet/x']) {
     assert.throws(() => readRemoteReads(bad, 'https://staging.example'), undefined, bad);
   }
-  assert.throws(() => readRemoteReads(Array.from({ length: 21 }, (_, i) => `https://a.example/${i}`).join(','), 'https://staging.example'));
+  assert.throws(() => readRemoteReads(Array.from({ length: 21 }, (_, i) => `https://a.social/${i}`).join(','), 'https://staging.example'));
 });
 
 test('each account reads a different remote URL, and the hour moves the window', () => {
@@ -154,7 +156,7 @@ test('each account reads a different remote URL, and the hour moves the window',
 test('a remote read goes through the account\'s own proxy as a signed GET form and logs only host and status', async () => {
   const calls = [];
   const lines = [];
-  const tally = await round(readConfig({ ...env, STAGING_REMOTE_READS: 'https://remote.example/users/r' }),
+  const tally = await round(readConfig({ ...env, STAGING_REMOTE_READS: 'https://remote.social/users/r' }),
     { fetchImpl: fakeFetch(calls), log: l => lines.push(l), now: () => new Date(0) });
   const proxied = calls.filter(c => c.url.endsWith('/proxy'));
   assert.deepEqual(proxied.map(c => c.url), ['https://staging.example/oxa/proxy', 'https://staging.example/oxb/proxy']);
@@ -162,10 +164,10 @@ test('a remote read goes through the account\'s own proxy as a signed GET form a
     assert.equal(c.method, 'POST');
     assert.equal(c.auth, 'Bearer t0k');
     assert.equal(c.contentType, undefined);
-    assert.deepEqual(c.form, { id: 'https://remote.example/users/r', method: 'GET', headers: '{"accept":"application/activity+json"}' });
+    assert.deepEqual(c.form, { id: 'https://remote.social/users/r', method: 'GET', headers: '{"accept":"application/activity+json"}' });
   }
   assert.equal(tally.remoteReads, 2);
-  assert.equal(lines.filter(l => l === 'remote read remote.example: HTTP 200').length, 2);
+  assert.equal(lines.filter(l => l === 'remote read remote.social: HTTP 200').length, 2);
   assert.ok(!lines.join('\n').includes('Person'));
 });
 
@@ -178,10 +180,10 @@ test('a remote server failing is logged but does not fail the round', async () =
     if (url.endsWith('/proxy')) { n += 1; if (n === 1) return new Response('', { status: 502 }); throw new TypeError('fetch failed'); }
     return base(url, init);
   };
-  const result = await main(['run'], { ...env, STAGING_REMOTE_READS: 'https://remote.example/users/r' }, { fetchImpl: flaky, log: l => lines.push(l) });
+  const result = await main(['run'], { ...env, STAGING_REMOTE_READS: 'https://remote.social/users/r' }, { fetchImpl: flaky, log: l => lines.push(l) });
   assert.equal(result, 0);
-  assert.ok(lines.includes('remote read remote.example: HTTP 502'));
-  assert.ok(lines.includes('remote read remote.example: TypeError'));
+  assert.ok(lines.includes('remote read remote.social: HTTP 502'));
+  assert.ok(lines.includes('remote read remote.social: TypeError'));
   assert.ok(lines.at(-1).endsWith('0 remote reads, 2 remote not read'));
 });
 

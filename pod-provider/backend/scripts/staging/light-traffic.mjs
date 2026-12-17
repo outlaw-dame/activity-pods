@@ -85,12 +85,20 @@ export function readRemoteReads(value, base) {
     let url;
     try { url = new URL(entry); } catch { throw new Error('STAGING_REMOTE_READS must list https URLs'); }
     if (url.protocol !== 'https:' || url.username || url.password || url.hash || url.href !== entry) {
-      throw new Error('STAGING_REMOTE_READS must list plain https URLs with no credentials or fragment');
+      throw new Error('STAGING_REMOTE_READS must list plain https URLs, written in full, with no credentials or fragment');
     }
     if (url.origin === base) throw new Error('STAGING_REMOTE_READS must point at other servers, not staging itself');
+    // Public servers only: the Pod's proxy would otherwise sign reads of private-network or internal addresses.
+    if (!isPublicHostname(url.hostname)) throw new Error('STAGING_REMOTE_READS must name public hosts, not IP addresses or internal names');
   }
   if (new Set(list).size !== list.length) throw new Error('STAGING_REMOTE_READS has a duplicate');
   return list;
+}
+
+function isPublicHostname(hostname) {
+  const host = hostname.toLowerCase();
+  if (host.startsWith('[') || /^[0-9.]+$/u.test(host) || !host.includes('.')) return false;
+  return !/(^|\.)(localhost|local|internal|localdomain|home\.arpa|invalid|test|example)$/u.test(host);
 }
 
 // Which remote URL an account reads this round: consecutive entries, starting where the hour puts it, so the

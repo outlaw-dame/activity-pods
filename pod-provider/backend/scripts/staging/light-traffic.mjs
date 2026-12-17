@@ -12,17 +12,43 @@
  *   STAGING_TRAFFIC_SEED   secret; each account's password is derived from it, so only this one value is stored
  *   STAGING_TRAFFIC_USERS  comma-separated usernames (default oxload1..oxload5)
  *   INVITATION_CODE        signup only: one invitation with at least as many uses as there are accounts
+ *   STAGING_REMOTE_READS   optional: comma-separated https URLs of public ActivityPub profiles and outboxes on
+ *                          other servers, or "off". Unset uses DEFAULT_REMOTE_READS below.
  *
  * A round per account: log in, post one public note that mentions the next account, like that account's latest
  * note, then read its own inbox and outbox and the next account's outbox and profile. Five accounts make about
- * 5 notes, 5 likes and 25 reads a round. It prints counts and HTTP statuses only: never a token, password,
- * invitation code or note text. Exit status: 0 when every account's round went through, 1 otherwise, 2 on a
- * usage error.
+ * 5 notes, 5 likes and 25 reads a round.
+ *
+ * Each account then reads one public profile or outbox on another server through its own Pod's proxy endpoint,
+ * the way apps read remote content, so the remote-fetch shadow comparison (POD_REMOTE_FETCH=shadow) has real
+ * remote reads to compare. The list is walked a few entries per round, starting where the hour puts it, so five
+ * accounts make five remote reads an hour spread over several servers. A remote server being slow or down is
+ * logged with its host and status but does not fail the round, because the job checks staging, not them.
+ *
+ * It prints counts, hosts and HTTP statuses only: never a token, password, invitation code, note text or remote
+ * content. Exit status: 0 when every account's own round went through, 1 otherwise, 2 on a usage error.
  */
 import crypto from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 
 export const DEFAULT_USERS = ['oxload1', 'oxload2', 'oxload3', 'oxload4', 'oxload5'];
+// Official project accounts on large, long-running servers of several kinds (Mastodon, Pixelfed). Profiles and
+// outboxes, both public. Five a round, so each server sees one or two signed reads an hour, plus the sidecar's
+// copy of each while shadow mode is on.
+export const DEFAULT_REMOTE_READS = [
+  'https://mastodon.social/users/Mastodon',
+  'https://fosstodon.org/users/fosstodon',
+  'https://pixelfed.social/users/pixelfed',
+  'https://framapiaf.org/users/Framasoft',
+  'https://mastodon.social/users/MastodonEngineering',
+  'https://mastodon.social/users/Mastodon/outbox',
+  'https://fosstodon.org/users/fosstodon/outbox',
+  'https://pixelfed.social/users/pixelfed/outbox',
+  'https://framapiaf.org/users/Framasoft/outbox',
+  'https://mastodon.social/users/MastodonEngineering/outbox'
+];
+const MAX_REMOTE_READS = 20;
+const ACTIVITY_JSON = 'application/activity+json';
 const AS_PUBLIC = 'https://www.w3.org/ns/activitystreams#Public';
 const TIMEOUT_MS = 90_000;
 
@@ -47,19 +73,49 @@ export function readConfig(env = process.env) {
   }
   if (new Set(users).size !== users.length) throw new Error('STAGING_TRAFFIC_USERS has a duplicate');
   derivePassword(env.STAGING_TRAFFIC_SEED, users[0]);
-  return { base: url.origin, users, seed: env.STAGING_TRAFFIC_SEED };
+  return { base: url.origin, users, seed: env.STAGING_TRAFFIC_SEED, remote: readRemoteReads(env.STAGING_REMOTE_READS, url.origin) };
 }
 
-async function call(fetchImpl, url, { method = 'GET', body, token, accept = 'application/ld+json' } = {}) {
+export function readRemoteReads(value, base) {
+  if (value === undefined || value === null || String(value).trim() === '') return [...DEFAULT_REMOTE_READS];
+  if (String(value).trim().toLowerCase() === 'off') return [];
+  const list = String(value).split(',').map(u => u.trim()).filter(Boolean);
+  if (list.length > MAX_REMOTE_READS) throw new Error(`STAGING_REMOTE_READS lists at most ${MAX_REMOTE_READS} URLs`);
+  for (const entry of list) {
+    let url;
+    try { url = new URL(entry); } catch { throw new Error('STAGING_REMOTE_READS must list https URLs'); }
+    if (url.protocol !== 'https:' || url.username || url.password || url.hash || url.href !== entry) {
+      throw new Error('STAGING_REMOTE_READS must list plain https URLs with no credentials or fragment');
+    }
+    if (url.origin === base) throw new Error('STAGING_REMOTE_READS must point at other servers, not staging itself');
+  }
+  if (new Set(list).size !== list.length) throw new Error('STAGING_REMOTE_READS has a duplicate');
+  return list;
+}
+
+// Which remote URL an account reads this round: consecutive entries, starting where the hour puts it, so the
+// whole list is covered over a few hours and no server gets every read of a round.
+export function remoteReadFor(remote, users, index, now) {
+  if (!remote.length) return null;
+  const hour = Math.floor(now.getTime() / 3_600_000);
+  return remote[(hour * users + index) % remote.length];
+}
+
+const hostOf = value => {
+  try { return new URL(value).host; } catch { return 'unknown host'; }
+};
+
+async function call(fetchImpl, url, { method = 'GET', body, form, token, accept = 'application/ld+json' } = {}) {
   const response = await fetchImpl(url, {
     method,
     redirect: 'manual',
     headers: {
       accept,
-      ...(body ? { 'content-type': method === 'POST' && url.endsWith('/outbox') ? 'application/ld+json' : 'application/json' } : {}),
+      // A form sets its own multipart content type, with the boundary.
+      ...(body && !form ? { 'content-type': method === 'POST' && url.endsWith('/outbox') ? 'application/ld+json' : 'application/json' } : {}),
       ...(token ? { authorization: `Bearer ${token}` } : {})
     },
-    body: body ? JSON.stringify(body) : undefined,
+    body: form || (body ? JSON.stringify(body) : undefined),
     signal: AbortSignal.timeout(TIMEOUT_MS)
   });
   const text = await response.text();
@@ -106,7 +162,8 @@ function firstItemId(collection) {
 }
 
 export async function round(config, { fetchImpl = fetch, log = console.log, now = () => new Date() } = {}) {
-  const tally = { posts: 0, likes: 0, reads: 0, failed: 0 };
+  const tally = { posts: 0, likes: 0, reads: 0, failed: 0, remoteReads: 0, remoteFailed: 0 };
+  const startedAt = now();
   const failed = (what, status) => { tally.failed += 1; log(`${what}: HTTP ${status}`); };
   for (let i = 0; i < config.users.length; i += 1) {
     const username = config.users[i];
@@ -165,8 +222,29 @@ export async function round(config, { fetchImpl = fetch, log = console.log, now 
       const read = await call(fetchImpl, url, { token });
       if (read.ok) tally.reads += 1; else failed(`read ${username} ${what}`, read.status);
     }
+
+    const remote = remoteReadFor(config.remote, config.users.length, i, startedAt);
+    if (remote) {
+      // The proxy endpoint SemApps gives each Pod (as:proxyUrl): the Pod signs the read as this account and, in
+      // shadow mode, the same read also goes through the sidecar and any difference is logged by the backend.
+      const form = new FormData();
+      form.set('id', remote);
+      form.set('method', 'GET');
+      form.set('headers', JSON.stringify({ accept: ACTIVITY_JSON }));
+      let status = 'error';
+      try {
+        const read = await call(fetchImpl, `${me}/proxy`, { method: 'POST', token, form, accept: ACTIVITY_JSON });
+        status = read.status;
+        if (read.ok) tally.remoteReads += 1; else tally.remoteFailed += 1;
+      } catch (error) {
+        status = error?.name || 'error';
+        tally.remoteFailed += 1;
+      }
+      log(`remote read ${hostOf(remote)}: ${typeof status === 'number' ? `HTTP ${status}` : status}`);
+    }
   }
-  log(`round: ${tally.posts} posts, ${tally.likes} likes, ${tally.reads} reads, ${tally.failed} failed`);
+  log(`round: ${tally.posts} posts, ${tally.likes} likes, ${tally.reads} reads, ${tally.failed} failed; ` +
+    `${tally.remoteReads} remote reads, ${tally.remoteFailed} remote not read`);
   return tally;
 }
 

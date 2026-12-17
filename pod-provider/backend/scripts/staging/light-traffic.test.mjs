@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { derivePassword, readConfig, round, signup, main } from './light-traffic.mjs';
+import { derivePassword, readConfig, readRemoteReads, remoteReadFor, round, signup, main, DEFAULT_REMOTE_READS } from './light-traffic.mjs';
 
 const seed = 'x'.repeat(40);
 const env = { STAGING_BASE_URL: 'https://staging.example', STAGING_TRAFFIC_SEED: seed, STAGING_TRAFFIC_USERS: 'oxa,oxb' };
@@ -23,10 +23,12 @@ test('config refuses plain http, paths, bad names and duplicates', () => {
 
 function fakeFetch(calls, { loginStatus = 200 } = {}) {
   return async (url, init) => {
-    calls.push({ url, method: init.method, body: init.body ? JSON.parse(init.body) : null, auth: init.headers.authorization });
+    const form = init.body instanceof FormData ? Object.fromEntries(init.body) : null;
+    calls.push({ url, method: init.method, body: init.body && !form ? JSON.parse(init.body) : null, form, auth: init.headers.authorization, contentType: init.headers['content-type'] });
     const json = (status, data) => new Response(JSON.stringify(data), { status, headers: { 'content-type': 'application/json' } });
     if (url.endsWith('/auth/login')) return json(loginStatus, loginStatus === 200 ? { token: 't0k' } : { error: 'no' });
     if (url.endsWith('/auth/signup')) return json(200, { token: 't', webId: 'w' });
+    if (url.endsWith('/proxy')) return json(200, { type: 'Person' });
     if (init.method === 'POST') return new Response(null, { status: 201, headers: { location: 'https://staging.example/x/data/1' } });
     if (url.endsWith('/outbox')) {
       return json(200, { type: 'OrderedCollection', first: { orderedItems: [{ type: 'Create', object: 'https://staging.example/oxb/data/n1' }] } });
@@ -39,7 +41,7 @@ test('a round posts, likes the peer\'s latest note and reads, and logs no secret
   const calls = [];
   const lines = [];
   const tally = await round(readConfig(env), { fetchImpl: fakeFetch(calls), log: l => lines.push(l) });
-  assert.deepEqual(tally, { posts: 2, likes: 2, reads: 8, failed: 0 });
+  assert.deepEqual(tally, { posts: 2, likes: 2, reads: 8, failed: 0, remoteReads: 2, remoteFailed: 0 });
   const like = calls.find(c => c.body?.type === 'Like');
   assert.equal(like.body.object, 'https://staging.example/oxb/data/n1');
   assert.ok(calls.filter(c => c.url.endsWith('/outbox') && c.method === 'POST').every(c => c.auth === 'Bearer t0k'));
@@ -62,7 +64,7 @@ test('a paged outbox is followed to its first page before liking', async () => {
     return base(url, init);
   };
   const tally = await round(readConfig(env), { fetchImpl: paged, log: () => {} });
-  assert.deepEqual(tally, { posts: 2, likes: 2, reads: 10, failed: 0 });
+  assert.deepEqual(tally, { posts: 2, likes: 2, reads: 10, failed: 0, remoteReads: 2, remoteFailed: 0 });
   assert.ok(calls.some(c => c.body?.type === 'Like' && c.body.object === 'https://staging.example/oxb/data/n2'));
 });
 
@@ -122,5 +124,70 @@ test('forbidden synthetic logins remain a real failure and cannot create writes'
   assert.equal(result, 1);
   assert.equal(calls.length, 2);
   assert.ok(calls.every(call => call.url.endsWith('/auth/login')));
-  assert.ok(lines.includes('round: 0 posts, 0 likes, 0 reads, 2 failed'));
+  assert.ok(lines.includes('round: 0 posts, 0 likes, 0 reads, 2 failed; 0 remote reads, 0 remote not read'));
+});
+
+test('remote reads default to the public list, can be turned off, and refuse unsafe entries', () => {
+  assert.deepEqual(readConfig(env).remote, DEFAULT_REMOTE_READS);
+  assert.ok(DEFAULT_REMOTE_READS.every(u => u.startsWith('https://')));
+  assert.deepEqual(readConfig({ ...env, STAGING_REMOTE_READS: 'off' }).remote, []);
+  assert.deepEqual(readRemoteReads('https://a.example/users/x, https://b.example/users/y', 'https://staging.example'),
+    ['https://a.example/users/x', 'https://b.example/users/y']);
+  for (const bad of ['http://a.example/users/x', 'https://u:p@a.example/users/x', 'https://a.example/x#f',
+    'https://staging.example/oxa', 'not a url', 'https://a.example/x,https://a.example/x']) {
+    assert.throws(() => readRemoteReads(bad, 'https://staging.example'), undefined, bad);
+  }
+  assert.throws(() => readRemoteReads(Array.from({ length: 21 }, (_, i) => `https://a.example/${i}`).join(','), 'https://staging.example'));
+});
+
+test('each account reads a different remote URL, and the hour moves the window', () => {
+  const list = ['https://a.example/1', 'https://b.example/2', 'https://c.example/3'];
+  const at = hour => new Date(hour * 3_600_000);
+  assert.deepEqual([0, 1].map(i => remoteReadFor(list, 2, i, at(0))), ['https://a.example/1', 'https://b.example/2']);
+  assert.deepEqual([0, 1].map(i => remoteReadFor(list, 2, i, at(1))), ['https://c.example/3', 'https://a.example/1']);
+  assert.equal(remoteReadFor([], 2, 0, at(0)), null);
+  const seen = new Set();
+  for (let h = 0; h < 4; h += 1) for (let i = 0; i < 5; i += 1) seen.add(remoteReadFor(DEFAULT_REMOTE_READS, 5, i, at(h)));
+  assert.equal(seen.size, DEFAULT_REMOTE_READS.length);
+});
+
+test('a remote read goes through the account\'s own proxy as a signed GET form and logs only host and status', async () => {
+  const calls = [];
+  const lines = [];
+  const tally = await round(readConfig({ ...env, STAGING_REMOTE_READS: 'https://remote.example/users/r' }),
+    { fetchImpl: fakeFetch(calls), log: l => lines.push(l), now: () => new Date(0) });
+  const proxied = calls.filter(c => c.url.endsWith('/proxy'));
+  assert.deepEqual(proxied.map(c => c.url), ['https://staging.example/oxa/proxy', 'https://staging.example/oxb/proxy']);
+  for (const c of proxied) {
+    assert.equal(c.method, 'POST');
+    assert.equal(c.auth, 'Bearer t0k');
+    assert.equal(c.contentType, undefined);
+    assert.deepEqual(c.form, { id: 'https://remote.example/users/r', method: 'GET', headers: '{"accept":"application/activity+json"}' });
+  }
+  assert.equal(tally.remoteReads, 2);
+  assert.equal(lines.filter(l => l === 'remote read remote.example: HTTP 200').length, 2);
+  assert.ok(!lines.join('\n').includes('Person'));
+});
+
+test('a remote server failing is logged but does not fail the round', async () => {
+  const calls = [];
+  const base = fakeFetch(calls);
+  const lines = [];
+  let n = 0;
+  const flaky = async (url, init) => {
+    if (url.endsWith('/proxy')) { n += 1; if (n === 1) return new Response('', { status: 502 }); throw new TypeError('fetch failed'); }
+    return base(url, init);
+  };
+  const result = await main(['run'], { ...env, STAGING_REMOTE_READS: 'https://remote.example/users/r' }, { fetchImpl: flaky, log: l => lines.push(l) });
+  assert.equal(result, 0);
+  assert.ok(lines.includes('remote read remote.example: HTTP 502'));
+  assert.ok(lines.includes('remote read remote.example: TypeError'));
+  assert.ok(lines.at(-1).endsWith('0 remote reads, 2 remote not read'));
+});
+
+test('with remote reads off, no proxy request is made', async () => {
+  const calls = [];
+  const tally = await round(readConfig({ ...env, STAGING_REMOTE_READS: 'off' }), { fetchImpl: fakeFetch(calls), log: () => {} });
+  assert.equal(calls.filter(c => c.url.endsWith('/proxy')).length, 0);
+  assert.equal(tally.remoteReads + tally.remoteFailed, 0);
 });

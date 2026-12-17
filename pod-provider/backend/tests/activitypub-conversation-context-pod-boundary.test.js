@@ -1,5 +1,7 @@
 'use strict';
 
+jest.mock('../config/config.js', () => ({ BASE_URL: 'https://pods.example/' }));
+
 const {
   ActivityPubConversationContextService: service
 } = require('../services/activitypub-conversation-context.service.mts');
@@ -9,10 +11,10 @@ const BOB = 'https://pods.example/bob';
 const BOB_NOTE = `${BOB}/data/notes/1`;
 const ALICE_NOTE = `${ALICE}/data/notes/1`;
 
-function buildService() {
+function buildService(settings = {}) {
   const self = {
     ...service.methods,
-    settings: service.settings,
+    settings: { ...service.settings, ...settings },
     logger: { warn: jest.fn(), debug: jest.fn() }
   };
   self.ensureConversationCollections = jest.fn(async () => ({
@@ -99,8 +101,18 @@ describe('conversation collections stay in the Pod that holds the root post', ()
     );
   });
 
-  test('a new post of your own still gets its collections', async () => {
+  test('a new post of your own makes no collections until something goes in them', async () => {
     const self = buildService();
+    const note = { id: ALICE_NOTE, type: 'Note' };
+    const ctx = postedContext({ id: `${ALICE}/data/activities/3`, type: 'Create', actor: ALICE, object: note });
+    await handler.call(self, ctx);
+    expect(self.ensureConversationCollections).not.toHaveBeenCalled();
+    expect(self.addCollectionItem).not.toHaveBeenCalled();
+    expect(self.logger.warn).not.toHaveBeenCalled();
+  });
+
+  test('with lazy collections switched off, a new post of your own still gets them up front', async () => {
+    const self = buildService({ lazyCollections: false });
     const note = { id: ALICE_NOTE, type: 'Note' };
     const ctx = postedContext({ id: `${ALICE}/data/activities/3`, type: 'Create', actor: ALICE, object: note });
     await handler.call(self, ctx);

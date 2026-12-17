@@ -480,12 +480,17 @@ export const ReplyPoliciesService = {
       parentObjectUri: string | null | undefined
     ) {
       const existingCollectionUri = this.getRepliesCollectionUri(parentObject);
-      if (existingCollectionUri) {
+      const isLocalParent = !!parentObjectUri && !!CONFIG.BASE_URL && parentObjectUri.startsWith(CONFIG.BASE_URL);
+      // A local post advertises `${post}/replies` from creation (FEP-7458), but the collection is made
+      // on the first reply. Only that URI may still be missing, so only it goes through
+      // createAndAttachCollection, which returns it as is when it already exists.
+      const lazyCollectionUri = isLocalParent ? `${parentObjectUri!.replace(/\/+$/, '')}/replies` : null;
+      if (existingCollectionUri && existingCollectionUri !== lazyCollectionUri) {
         return existingCollectionUri;
       }
 
-      if (!parentObjectUri || !parentObjectUri.startsWith(CONFIG.BASE_URL!)) {
-        return null;
+      if (!isLocalParent) {
+        return existingCollectionUri;
       }
 
       try {

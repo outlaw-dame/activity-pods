@@ -3,6 +3,11 @@ import { MIME_TYPES } from '@semapps/mime-types';
 import { retryWithBackoff } from '../utils/backoff.mts';
 
 const require = createRequire(import.meta.url);
+const CONFIG = require('../config/config.js') as {
+  BASE_URL?: string;
+  LAZY_POST_COLLECTIONS?: boolean;
+  CONVERSATION_RECORD_RECEIVED?: boolean;
+};
 
 /** The parts of the @rdfjs/data-model factory the methods use. */
 interface RdfDataModel {
@@ -22,6 +27,8 @@ const ASC_ORDER = 'http://semapps.org/ns/core#AscOrder';
 
 const NOTE_LIKE_TYPES = new Set<unknown>(['Note', 'Article', 'Page', 'Question']);
 const SUPPORTED_ACTIVITY_TYPES = new Set(['Create', 'Update', 'Delete', 'Like', 'Add', 'Remove']);
+const RECEIVED_ACTIVITY_TYPES = new Set(['Create', 'Update', 'Delete']);
+const SAFE_IRI = /^https?:\/\/[^\s<>"{}|\\^`]+$/;
 
 /** An activity, an object or a collection, as the handler and the methods read them (JSON-LD). */
 type LdObject = Record<string, unknown>;
@@ -34,7 +41,7 @@ interface CodedError {
 /** A collection's options, as activitypub.collections-registry.register takes them. */
 interface CollectionOptions {
   path: string;
-  attachToTypes: string[];
+  attachToTypes?: string[];
   attachPredicate: string;
   ordered: boolean;
   dereferenceItems: boolean;
@@ -48,12 +55,17 @@ interface CallOptions {
 }
 /** The parts of a Moleculer Context the handler and the methods use. */
 interface ConversationContext {
-  params?: { activity?: unknown };
+  params?: { activity?: unknown; recipients?: unknown };
   call: <T = unknown>(action: string, params: Record<string, unknown>, opts?: CallOptions) => Promise<T>;
 }
 /** The parts of the service the handler, the methods and started() use. */
 interface ConversationContextServiceThis {
-  settings: { postCollectionOptions: CollectionOptions; historyCollectionOptions: CollectionOptions };
+  settings: {
+    postCollectionOptions: CollectionOptions;
+    historyCollectionOptions: CollectionOptions;
+    lazyCollections: boolean;
+    recordReceived: boolean;
+  };
   broker: { call: (action: string, params: CollectionOptions) => Promise<unknown> };
   logger: {
     warn: (message: string, details: Record<string, unknown>) => void;
@@ -69,7 +81,11 @@ interface ConversationContextServiceThis {
   extractInReplyToUri: (object: unknown) => string | null;
   deriveRootFromContextCollection: (contextCollectionUri: unknown) => string | null;
   resolveConversationRootUri: (ctx: ConversationContext, input: RootInput) => Promise<string | null>;
-  loadResource: (ctx: ConversationContext, resourceUri: string, dataset: string) => Promise<LdObject | null | undefined>;
+  loadResource: (
+    ctx: ConversationContext,
+    resourceUri: string,
+    dataset: string
+  ) => Promise<LdObject | null | undefined>;
   ensureConversationCollections: (
     ctx: ConversationContext,
     rootObjectUri: string,
@@ -91,6 +107,44 @@ interface ConversationContextServiceThis {
     input: { contextCollectionUri: string; actorUri: string; dataset: string }
   ) => Promise<void>;
   addCollectionItem: (ctx: ConversationContext, input: CollectionItemInput) => Promise<void>;
+  registrationOptions: (options: CollectionOptions) => CollectionOptions;
+  recordInConversation: (ctx: ConversationContext, input: RecordInput) => Promise<void>;
+  collectionExists: (ctx: ConversationContext, collectionUri: string, dataset: string) => Promise<boolean>;
+  collectionIncludes: (
+    ctx: ConversationContext,
+    collectionUri: string,
+    itemUri: string,
+    dataset: string
+  ) => Promise<boolean>;
+  datasetFor: (uri: string, fallback: string) => string;
+  recordReceived: (ctx: ConversationContext, input: ReceivedInput) => Promise<void>;
+  verifiedRootInPod: (
+    ctx: ConversationContext,
+    input: { object: LdObject; recipientUri: string; dataset: string }
+  ) => Promise<string | null>;
+  isReplyAllowed: (ctx: ConversationContext, activity: LdObject, senderUri: string) => Promise<boolean>;
+  isSameAuthority: (uri: string, actorUri: string) => boolean;
+  removeFromConversations: (
+    ctx: ConversationContext,
+    input: { objectUri: string; activityUri: string | null; recipientUri: string; dataset: string }
+  ) => Promise<void>;
+}
+/** What recordInConversation records, and where. */
+interface RecordInput {
+  rootObjectUri: string;
+  ownerUri: string;
+  dataset: string;
+  itemUri: string | null;
+  activityUri: string | null;
+  isRootPost: boolean;
+  materialize: boolean;
+}
+/** A received activity, as recordReceived takes it. */
+interface ReceivedInput {
+  activity: LdObject;
+  activityType: string;
+  senderUri: string;
+  recipientUri: string;
 }
 /** What resolveConversationRootUri resolves the conversation root from. */
 interface RootInput {
@@ -120,7 +174,10 @@ export const ActivityPubConversationContextService = {
       dereferenceItems: true,
       sortPredicate: PUBLISHED_PREDICATE,
       sortOrder: ASC_ORDER,
-      permissions: {}
+      // Anyone may read the collection; each reader sees only the posts they may read
+      // (activitypub.collection.get dereferences every item with the reader's rights), as the
+      // W3C Primer on replies asks and as SemApps' own replies collections already do.
+      permissions: { anon: { read: true } }
     },
     historyCollectionOptions: {
       path: '/context/history',
@@ -130,15 +187,26 @@ export const ActivityPubConversationContextService = {
       dereferenceItems: true,
       sortPredicate: PUBLISHED_PREDICATE,
       sortOrder: ASC_ORDER,
-      permissions: {}
-    }
+      permissions: { anon: { read: true } }
+    },
+    // Make the collections on the first reply instead of with every post (write cut 1). The
+    // post carries links to them from the start: see middlewares/lazy-post-collections.mts.
+    lazyCollections: CONFIG.LAZY_POST_COLLECTIONS !== false,
+    // Add replies that other Pods and servers send to the root's conversation (FEP-7888).
+    recordReceived: CONFIG.CONVERSATION_RECORD_RECEIVED !== false
   },
 
   dependencies: ['activitypub.collections-registry', 'activitypub.collection', 'auth.account'],
 
   async started(this: ConversationContextServiceThis) {
-    await this.broker.call('activitypub.collections-registry.register', this.settings.postCollectionOptions);
-    await this.broker.call('activitypub.collections-registry.register', this.settings.historyCollectionOptions);
+    await this.broker.call(
+      'activitypub.collections-registry.register',
+      this.registrationOptions(this.settings.postCollectionOptions)
+    );
+    await this.broker.call(
+      'activitypub.collections-registry.register',
+      this.registrationOptions(this.settings.historyCollectionOptions)
+    );
   },
 
   events: {
@@ -184,53 +252,21 @@ export const ActivityPubConversationContextService = {
           return;
         }
 
+        const isNoteLike = this.isNoteLikeObject(object);
+        const isRootPost = isNoteLike && objectUri === rootObjectUri;
+        const isReplyPost = isNoteLike && Boolean(objectUri) && objectUri !== rootObjectUri;
+
         try {
-          const { contextCollectionUri, historyCollectionUri } = await this.ensureConversationCollections(
-            ctx,
+          await this.recordInConversation(ctx, {
             rootObjectUri,
-            actorUri,
-            account.username
-          );
-
-          // Keep the posts collection linked to its activity-history collection (FEP-bad1 style).
-          await this.attachHistoryPointer(ctx, {
-            contextCollectionUri,
-            historyCollectionUri,
-            dataset: account.username
+            ownerUri: actorUri,
+            dataset: account.username,
+            itemUri: isNoteLike ? objectUri : null,
+            activityUri: this.getObjectUri(activity),
+            isRootPost,
+            // A new top-level post has no conversation yet; its first reply makes one.
+            materialize: !this.settings.lazyCollections || isReplyPost
           });
-
-          // FEP-7888 §"Dereferencing and resolving": set `attributedTo` on the
-          // context collection so consumers can identify the context owner.
-          // We only do this when the root post belongs to this local actor —
-          // i.e., when objectUri === rootObjectUri (this IS the root post) —
-          // to avoid overwriting attribution when a replier triggers collection
-          // creation for a root they don't own.
-          if (this.isNoteLikeObject(object) && objectUri === rootObjectUri) {
-            await this.attachContextCollectionAttributedTo(ctx, {
-              contextCollectionUri,
-              actorUri,
-              dataset: account.username
-            });
-          }
-
-          if (this.isNoteLikeObject(object) && objectUri) {
-            await this.addCollectionItem(ctx, {
-              collectionUri: contextCollectionUri,
-              itemUri: objectUri,
-              actorUri,
-              dataset: account.username
-            });
-          }
-
-          const activityUri = this.getObjectUri(activity);
-          if (activityUri) {
-            await this.addCollectionItem(ctx, {
-              collectionUri: historyCollectionUri,
-              itemUri: activityUri,
-              actorUri,
-              dataset: account.username
-            });
-          }
         } catch (error) {
           this.logger.warn('[conversation-context] failed to update conversation collections', {
             error: (error as Error | null | undefined)?.message,
@@ -240,10 +276,303 @@ export const ActivityPubConversationContextService = {
           });
         }
       }
+    },
+
+    // FEP-7888: participants send their activity to the context's owner, and the owner adds it.
+    // A reply from another Pod on this provider or from another server reaches the root's Pod
+    // here; until now only the owner's own replies were ever added.
+    'activitypub.inbox.received': {
+      async handler(this: ConversationContextServiceThis, ctx: ConversationContext) {
+        if (!this.settings.recordReceived) return;
+        const activity = ctx.params?.activity as LdObject | null | undefined;
+        const recipients = (ctx.params as { recipients?: unknown } | undefined)?.recipients;
+        if (!activity || typeof activity !== 'object' || !Array.isArray(recipients)) return;
+
+        const activityType = this.getActivityType(activity);
+        if (!RECEIVED_ACTIVITY_TYPES.has(activityType)) return;
+        const senderUri = this.getActorUri(activity);
+        if (!senderUri) return;
+
+        for (const recipientUri of recipients) {
+          if (typeof recipientUri !== 'string' || recipientUri === senderUri) continue;
+          try {
+            await this.recordReceived(ctx, { activity, activityType, senderUri, recipientUri });
+          } catch (error) {
+            this.logger.warn('[conversation-context] failed to record a received reply', {
+              error: (error as Error | null | undefined)?.message,
+              activityType,
+              senderUri,
+              recipientUri
+            });
+          }
+        }
+      }
     }
   },
 
   methods: {
+    /** The options to register a collection with: without attachToTypes when it is made on first use. */
+    registrationOptions(this: ConversationContextServiceThis, options: CollectionOptions) {
+      if (!this.settings.lazyCollections) return options;
+      // eslint-disable-next-line @typescript-eslint/no-unused-vars -- attachToTypes is what is left out
+      const { attachToTypes, ...rest } = options;
+      return rest as CollectionOptions;
+    },
+
+    /**
+     * Add a post and its activity to the conversation of a root post in the owner's Pod. Makes
+     * the collections first when they don't exist yet and `materialize` is set; otherwise leaves
+     * a conversation that doesn't exist yet alone (lazy mode: nothing to record).
+     */
+    async recordInConversation(
+      this: ConversationContextServiceThis,
+      ctx: ConversationContext,
+      { rootObjectUri, ownerUri, dataset, itemUri, activityUri, isRootPost, materialize }: RecordInput
+    ) {
+      const contextCollectionUri = `${rootObjectUri}/context`;
+      const historyCollectionUri = `${rootObjectUri}/context/history`;
+      let created = false;
+      if (this.settings.lazyCollections) {
+        const exists = await this.collectionExists(ctx, contextCollectionUri, dataset);
+        if (!exists) {
+          if (!materialize) return;
+          await this.ensureConversationCollections(ctx, rootObjectUri, ownerUri, dataset);
+          created = true;
+        }
+      } else {
+        await this.ensureConversationCollections(ctx, rootObjectUri, ownerUri, dataset);
+      }
+
+      // The links between the collections and their owner are written once, when they are made.
+      // Up front (lazy mode off), the registry makes them, so they are written as before.
+      if (created || !this.settings.lazyCollections) {
+        await this.attachHistoryPointer(ctx, { contextCollectionUri, historyCollectionUri, dataset });
+      }
+      if (created || (!this.settings.lazyCollections && isRootPost)) {
+        // FEP-7888: the context's attributedTo is its owner, the root post's author.
+        await this.attachContextCollectionAttributedTo(ctx, { contextCollectionUri, actorUri: ownerUri, dataset });
+      }
+      // FEP-f228: the posts collection holds at least the top-level post.
+      if (created && itemUri !== rootObjectUri) {
+        await this.addCollectionItem(ctx, {
+          collectionUri: contextCollectionUri,
+          itemUri: rootObjectUri,
+          actorUri: ownerUri,
+          dataset
+        });
+      }
+      if (itemUri) {
+        await this.addCollectionItem(ctx, {
+          collectionUri: contextCollectionUri,
+          itemUri,
+          actorUri: ownerUri,
+          dataset
+        });
+      }
+      if (activityUri) {
+        await this.addCollectionItem(ctx, {
+          collectionUri: historyCollectionUri,
+          itemUri: activityUri,
+          actorUri: ownerUri,
+          dataset
+        });
+      }
+    },
+
+    async collectionExists(ctx: ConversationContext, collectionUri: string, dataset: string) {
+      const exists = await ctx
+        .call(
+          'activitypub.collection.exist',
+          { resourceUri: collectionUri, webId: 'system' },
+          { meta: { dataset, webId: 'system' } }
+        )
+        .catch(() => false);
+      return exists === true;
+    },
+
+    async collectionIncludes(ctx: ConversationContext, collectionUri: string, itemUri: string, dataset: string) {
+      const included = await ctx
+        .call('activitypub.collection.includes', { collectionUri, itemUri }, { meta: { dataset, webId: 'system' } })
+        .catch(() => false);
+      return included === true;
+    },
+
+    /** The dataset a URI is read from: its own Pod when it is on this provider, else the reader's. */
+    datasetFor(this: ConversationContextServiceThis, uri: string, fallback: string) {
+      const base = CONFIG.BASE_URL;
+      if (!base || !uri.startsWith(base.endsWith('/') ? base : `${base}/`)) return fallback;
+      const [first] = uri.slice((base.endsWith('/') ? base : `${base}/`).length).split('/');
+      try {
+        return first ? decodeURIComponent(first) : fallback;
+      } catch {
+        return fallback;
+      }
+    },
+
+    /** Record, in the recipient's Pod, a reply someone else sent into one of its conversations. */
+    async recordReceived(
+      this: ConversationContextServiceThis,
+      ctx: ConversationContext,
+      { activity, activityType, senderUri, recipientUri }: ReceivedInput
+    ) {
+      const account = await ctx
+        .call<{ username?: string } | null>('auth.account.findByWebId', { webId: recipientUri })
+        .catch(() => null);
+      if (!account?.username) return;
+      const dataset = account.username;
+      const activityUri = this.getObjectUri(activity);
+      let object = this.getObject(activity);
+      const objectUri = this.getObjectUri(object);
+      if (!objectUri || !SAFE_IRI.test(objectUri)) return;
+
+      // A post belongs to its author's Pod (on this provider) or server (elsewhere): no one else can
+      // create, edit or delete it, and an activity naming someone else's post is ignored.
+      if (!this.isSameAuthority(objectUri, senderUri)) return;
+
+      if (activityType === 'Delete') {
+        await this.removeFromConversations(ctx, { objectUri, activityUri, recipientUri, dataset });
+        return;
+      }
+
+      if (typeof object === 'string') {
+        object = (await this.loadResource(ctx, object, this.datasetFor(object, dataset)).catch(() => null)) || null;
+      }
+      if (!this.isNoteLikeObject(object)) return;
+      // A post's author sends it: an activity can't put someone else's post in a conversation.
+      const author = this.getObjectUri((object as LdObject).attributedTo);
+      if (author && author !== senderUri) return;
+
+      const rootObjectUri = await this.verifiedRootInPod(ctx, { object: object as LdObject, recipientUri, dataset });
+      if (!rootObjectUri || rootObjectUri === objectUri) return;
+
+      if (activityType === 'Update') {
+        // An edit is recorded only for a post the conversation already holds.
+        if (!(await this.collectionIncludes(ctx, `${rootObjectUri}/context`, objectUri, dataset))) return;
+        await this.recordInConversation(ctx, {
+          rootObjectUri,
+          ownerUri: recipientUri,
+          dataset,
+          itemUri: null,
+          activityUri,
+          isRootPost: false,
+          materialize: false
+        });
+        return;
+      }
+
+      if (!(await this.isReplyAllowed(ctx, { ...activity, object }, senderUri))) {
+        this.logger.debug("[conversation-context] reply not allowed by the post's reply policy; not added", {
+          objectUri,
+          rootObjectUri
+        });
+        return;
+      }
+
+      await this.recordInConversation(ctx, {
+        rootObjectUri,
+        ownerUri: recipientUri,
+        dataset,
+        itemUri: objectUri,
+        activityUri,
+        isRootPost: false,
+        materialize: true
+      });
+    },
+
+    /**
+     * The root of the conversation a received reply belongs to, when that root is in the
+     * recipient's Pod and the reply provably belongs to it (FEP-7888 asks the owner to check):
+     * its parent is in the recipient's Pod and leads to that root, or its parent is already in
+     * the root's conversation. A `context` the reply only claims is never enough.
+     */
+    async verifiedRootInPod(
+      this: ConversationContextServiceThis,
+      ctx: ConversationContext,
+      { object, recipientUri, dataset }: { object: LdObject; recipientUri: string; dataset: string }
+    ) {
+      const parentUri = this.extractInReplyToUri(object);
+      if (!parentUri || !SAFE_IRI.test(parentUri)) return null;
+
+      if (this.isInActorPod(parentUri, recipientUri)) {
+        const parent = await this.loadResource(ctx, parentUri, dataset).catch(() => null);
+        if (!parent || !this.isNoteLikeObject(parent)) return null;
+        if (!this.extractInReplyToUri(parent)) return parentUri;
+        const parentRoot = this.deriveRootFromContextCollection(this.extractContextCollectionUri(parent));
+        return parentRoot && this.isInActorPod(parentRoot, recipientUri) ? parentRoot : null;
+      }
+
+      const claimedRoot = this.deriveRootFromContextCollection(this.extractContextCollectionUri(object));
+      if (!claimedRoot || !this.isInActorPod(claimedRoot, recipientUri)) return null;
+      return (await this.collectionIncludes(ctx, `${claimedRoot}/context`, parentUri, dataset)) ? claimedRoot : null;
+    },
+
+    /** Whether the parent's reply policy lets this reply in (the precheck remote replies already get). */
+    async isReplyAllowed(
+      this: ConversationContextServiceThis,
+      ctx: ConversationContext,
+      activity: LdObject,
+      senderUri: string
+    ) {
+      try {
+        const verdict = await ctx.call<{ accepted?: boolean } | null>('reply-policies.precheckInboundReply', {
+          activity,
+          replyActorUri: senderUri
+        });
+        return verdict?.accepted !== false;
+      } catch (error) {
+        // No reply-policies service means no reply policies; any other failure keeps the reply out.
+        return (error as { type?: unknown } | null)?.type === 'SERVICE_NOT_FOUND';
+      }
+    },
+
+    /** Same Pod (on this provider) or same origin (elsewhere) as the actor. */
+    isSameAuthority(this: ConversationContextServiceThis, uri: string, actorUri: string) {
+      if (this.datasetFor(actorUri, '') !== '') return this.isInActorPod(uri, actorUri);
+      try {
+        return new URL(uri).origin === new URL(actorUri).origin;
+      } catch {
+        return false;
+      }
+    },
+
+    /** Take a deleted post out of every conversation in the recipient's Pod that holds it. */
+    async removeFromConversations(
+      this: ConversationContextServiceThis,
+      ctx: ConversationContext,
+      {
+        objectUri,
+        activityUri,
+        recipientUri,
+        dataset
+      }: { objectUri: string; activityUri: string | null; recipientUri: string; dataset: string }
+    ) {
+      const rows = await ctx
+        .call<Array<{ root?: { value?: unknown } }> | null>('triplestore.query', {
+          query: `SELECT DISTINCT ?root WHERE { ?root <${AS_CONTEXT_PREDICATE}> ?collection . ?collection <https://www.w3.org/ns/activitystreams#items> <${objectUri}> . }`,
+          accept: MIME_TYPES.JSON,
+          dataset,
+          webId: 'system'
+        })
+        .catch(() => null);
+      for (const row of rows || []) {
+        const rootObjectUri = row?.root?.value;
+        if (typeof rootObjectUri !== 'string' || !this.isInActorPod(rootObjectUri, recipientUri)) continue;
+        await ctx.call(
+          'activitypub.collection.remove',
+          { collectionUri: `${rootObjectUri}/context`, itemUri: objectUri },
+          { meta: { dataset, webId: 'system' } }
+        );
+        if (activityUri) {
+          await this.addCollectionItem(ctx, {
+            collectionUri: `${rootObjectUri}/context/history`,
+            itemUri: activityUri,
+            actorUri: recipientUri,
+            dataset
+          });
+        }
+      }
+    },
+
     /**
      * Whether a URI is inside the actor's own Pod. Pod resources sit under the actor's WebID
      * (`${webId}/data/...`), so a prefix match on the WebID with a path separator is exact; a
@@ -468,7 +797,11 @@ export const ActivityPubConversationContextService = {
     async attachHistoryPointer(
       this: ConversationContextServiceThis,
       ctx: ConversationContext,
-      { contextCollectionUri, historyCollectionUri, dataset }: { contextCollectionUri: string; historyCollectionUri: string; dataset: string }
+      {
+        contextCollectionUri,
+        historyCollectionUri,
+        dataset
+      }: { contextCollectionUri: string; historyCollectionUri: string; dataset: string }
     ) {
       await retryWithBackoff(
         async () =>
@@ -545,11 +878,18 @@ export const ActivityPubConversationContextService = {
       });
     },
 
-    async addCollectionItem(ctx: ConversationContext, { collectionUri, itemUri, actorUri, dataset }: CollectionItemInput) {
+    async addCollectionItem(
+      ctx: ConversationContext,
+      { collectionUri, itemUri, actorUri, dataset }: CollectionItemInput
+    ) {
       await retryWithBackoff(
         async () => {
           const alreadyPresent = await ctx
-            .call<boolean>('activitypub.collection.includes', { collectionUri, itemUri }, { meta: { webId: actorUri, dataset } })
+            .call<boolean>(
+              'activitypub.collection.includes',
+              { collectionUri, itemUri },
+              { meta: { webId: actorUri, dataset } }
+            )
             .catch(() => false);
 
           if (alreadyPresent) return;

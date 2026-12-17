@@ -54,13 +54,13 @@ export function signatureKeyId(headers: unknown): string | null {
     const value = record[name];
     if (typeof value !== 'string') continue;
     const match = /keyId="([^"]+)"/u.exec(value);
-    if (match) return match[1];
+    if (match?.[1]) return match[1];
   }
   return null;
 }
 
 function keyDocumentOf(keyId: string) {
-  return keyId.split('#')[0];
+  return keyId.split('#')[0] ?? keyId;
 }
 
 /** The inline public keys of an actor document whose id is the URI it was fetched as. */

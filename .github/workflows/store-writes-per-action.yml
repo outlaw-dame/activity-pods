@@ -120,6 +120,33 @@ jobs:
           ${COMPOSE} exec -T backend node scripts/apdm-phase8-real-measure.js provision \
             /app/backend/measurements/actors.json "${RECIPIENTS}"
 
+      - name: Look at a stuck account in the store
+        if: failure()
+        run: |
+          set -uo pipefail
+          pod=$(${COMPOSE} logs --no-color backend 2>/dev/null | grep -oE 'user http://localhost:3000/[a-z0-9]+ has only' | tail -1 | sed -E 's#.*/([a-z0-9]+) has only#\1#')
+          if [ -z "${pod}" ]; then echo 'No stuck account named in the backend log'; exit 0; fi
+          web="http://localhost:3000/${pod}"
+          echo "Stuck account: ${pod}"
+          curl -sS -u "admin:${STORE_PASSWORD}" "http://localhost:3040/\$/datasets/${pod}"; echo
+          q() {
+            curl -sS -u "admin:${STORE_PASSWORD}" -H 'Accept: text/csv' --data-urlencode "query=$1" "http://localhost:3040/${pod}/query" | head -80
+          }
+          look() {
+            echo "== $1: the WebID document's solid links"
+            q "SELECT ?g ?p ?o WHERE { { <${web}> ?p ?o } UNION { GRAPH ?g { <${web}> ?p ?o } } FILTER(STRSTARTS(STR(?p), 'http://www.w3.org/ns/solid/terms#')) }"
+            echo "== $1: type indexes and registrations"
+            q "PREFIX solid: <http://www.w3.org/ns/solid/terms#> SELECT ?s ?t ?class WHERE { { ?s a ?t OPTIONAL { ?s solid:forClass ?class } } UNION { GRAPH ?g { ?s a ?t OPTIONAL { ?s solid:forClass ?class } } } FILTER(?t IN (solid:TypeIndex, solid:ListedDocument, solid:UnlistedDocument, solid:TypeRegistration)) } ORDER BY ?t ?s"
+            echo "== $1: the WebID document as the backend serves it"
+            curl -sS -H 'Accept: application/ld+json' "${web}" | head -c 3000; echo
+          }
+          look 'before restarting the store'
+          ${COMPOSE} restart fuseki_test >/dev/null 2>&1
+          for i in $(seq 1 60); do curl -sS --max-time 2 -u "admin:${STORE_PASSWORD}" http://localhost:3040/\$/ping >/dev/null 2>&1 && break; sleep 1; done
+          look 'after restarting the store'
+          echo "== backend lines about ${pod} (no stacks)"
+          ${COMPOSE} logs --no-color --timestamps backend 2>/dev/null | grep -F "${pod}" | grep -v '^\S* *at ' | cut -c1-500 | head -150
+
       - name: Measure each action
         run: |
           set -euo pipefail

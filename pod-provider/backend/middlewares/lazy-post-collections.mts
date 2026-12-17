@@ -39,7 +39,7 @@ const AS_PROFILE_TYPE = 'application/ld+json; profile="https://www.w3.org/ns/act
 export const POST_TYPES = new Set(['Note', 'Article', 'Page', 'Question']);
 
 export type LazyKind = 'replies' | 'context' | 'history';
-const SUFFIXES: Array<[string, LazyKind]> = [
+const SUFFIXES: [string, LazyKind][] = [
   ['/context/history', 'history'],
   ['/replies', 'replies'],
   ['/context', 'context']
@@ -216,7 +216,7 @@ export const LazyPostCollectionsMiddleware = ({ baseUrl, enabled = true }: LazyO
           accept: 'application/ld+json',
           dataset,
           webId: 'system'
-        })) as Array<{ context?: { value?: unknown } }> | null;
+        })) as { context?: { value?: unknown } }[] | null;
         const value = rows?.[0]?.context?.value;
         if (typeof value === 'string' && value) return value;
       } catch {

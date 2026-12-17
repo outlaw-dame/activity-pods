@@ -220,6 +220,10 @@ jobs:
           ${COMPOSE} logs --no-color --timestamps fuseki_test > measurements/store.log 2>&1 || true
           ${COMPOSE} logs --no-color --timestamps backend > measurements/backend.log 2>&1 || true
           docker stats --no-stream > measurements/stats.txt 2>&1 || true
+          echo '::group::store log (last 200 lines)'; tail -200 measurements/store.log || true; echo '::endgroup::'
+          echo '::group::backend warnings and errors (last 200, without validation noise)'
+          grep -iE 'warn|error|timeout|timed out|ECONN|socket|SPARQL' measurements/backend.log | grep -v 'VALIDATION_ERROR\|Parameters validation' | cut -c1-400 | tail -200 || true
+          echo '::endgroup::'
           gzip -f measurements/store.log measurements/backend.log || true
 
       - uses: actions/upload-artifact@v4

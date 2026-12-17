@@ -132,10 +132,37 @@ jobs:
             sleep 5; sync; after=$(sudo du -sb data/oxigraph_measure | cut -f1)
             printf '%s\t%s\t%s\t%s\n' "${action}" "${n}" "${before}" "${after}" >> measurements/disk.tsv
           done
+          # Reopen probe: 124 Pods cycled in order with 100 kept open means every read reopens a Pod.
+          count_old_logs() { sudo find data/oxigraph_measure -type f -name 'LOG.old.*' | wc -l; }
+          sync; logs_before=$(count_old_logs); bytes_before=$(sudo du -sb data/oxigraph_measure | cut -f1)
+          pods=$(node -e 'const m=require("./measurements/actors.json"); console.log([m.sender,...m.recipients].map(a=>a.username).join(" "))')
+          reopens=0
+          for round in 1 2 3; do
+            for pod in ${pods}; do
+              curl -sS -o /dev/null -u "admin:${STORE_PASSWORD}" --data-urlencode 'query=ASK { ?s ?p ?o }' \
+                "http://localhost:3040/${pod}/query" && reopens=$((reopens + 1))
+            done
+          done
+          sleep 5; sync; logs_after=$(count_old_logs); bytes_after=$(sudo du -sb data/oxigraph_measure | cut -f1)
+          echo "=== REOPEN PROBE === reads ${reopens}, old info logs ${logs_before} -> ${logs_after}, bytes ${bytes_before} -> ${bytes_after}"
+          printf 'reopen-probe\t%s\t%s\t%s\n' "${reopens}" "${bytes_before}" "${bytes_after}" >> measurements/disk.tsv
           echo "=== STORE MEMORY ==="
           docker stats --no-stream --format '{{.Name}} {{.MemUsage}} {{.CPUPerc}}'
           echo "=== STORE DISK ==="
           sudo du -sh data/oxigraph_measure
+          # Where the bytes are: RocksDB info logs (LOG, LOG.old.*, rolled at each reopen), WAL, tables, metadata.
+          sudo find data/oxigraph_measure -type f -printf '%s %f\n' | awk '
+            { k = "other" }
+            $2 ~ /^LOG\.old\./ { k = "LOG.old.* (old info logs)" }
+            $2 == "LOG" { k = "LOG (info log)" }
+            $2 ~ /\.sst$/ { k = "*.sst (tables)" }
+            $2 ~ /^[0-9]+\.log$/ { k = "*.log (WAL)" }
+            $2 ~ /^MANIFEST/ { k = "MANIFEST*" }
+            $2 ~ /^OPTIONS/ { k = "OPTIONS*" }
+            { n[k]++; b[k] += $1 }
+            END { for (k in n) printf "%-28s files %7d  bytes %12d\n", k, n[k], b[k] }' | sort
+          echo "=== MOST OLD INFO LOGS IN ONE POD ==="
+          sudo find data/oxigraph_measure -type f -name 'LOG.old.*' -printf '%h\n' | sort | uniq -c | sort -rn | head -3
 
       - name: Report
         if: always()
@@ -162,6 +189,10 @@ jobs:
             console.log(`| ${action} | ${samples.length} | ${m('writes')} | ${m('reads')} | ${m('datasetExistChecks')} | ${m('triplestoreCalls')} | ${quads} | ${m('elapsedMs')} | ${d} |`);
             const last = samples[samples.length - 1];
             paths[action] = Object.entries(last.writePaths).sort((a, b) => b[1] - a[1]);
+          }
+          if (disk['reopen-probe']) {
+            const p = disk['reopen-probe'];
+            console.log(`\nReopen probe: ${p.n} reads that each reopened a Pod added ${p.bytes} bytes (${Math.round(p.bytes / p.n)} per reopen).`);
           }
           console.log('\n### Write paths (last sample)\n');
           for (const [action, list] of Object.entries(paths)) {

@@ -54,6 +54,8 @@ jobs:
       APDM_INBOUND: 'true'
       APDM_P8_ENABLED: 'false'
       APDM_P8_COUNT: 'actions'
+      # 4 signups at once lose a type registration on Oxigraph (see thread notes); one at a time for this measurement.
+      APDM_P8_PROVISION_CONCURRENCY: '1'
       APDM_FANOUT_PROFILE_ENABLED: 'true'
       APDM_FANOUT_VARIANT: 'defaults'
     steps:

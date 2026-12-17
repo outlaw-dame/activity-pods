@@ -42,6 +42,11 @@ Principles kept: pull from the origin, ActivityPub and ATProto both first class,
    Pod on this provider or from another server. Before adding, it checks that the reply's chain
    leads to a root in its own Pod, by reading its own data. It also checks reply policies. Today
    only the owner's own replies get in. `attributedTo` on the context is the root's author.
+   SemApps' collection formatter drops stored `attributedTo` and `contextHistory`, so a middleware
+   adds both to the served context collection (FEP-f228 consumers need the history link).
+   Servers that keep their own `context`, such as Mastodon, send a reply to a reply without ours.
+   The root's Pod then walks `inReplyTo` up to 8 posts, fetching each from its own server (pull
+   from origin) and requiring the fetched id to match, until it reaches a post in the Pod.
 3. **Replies copy the parent's `context`** when the parent can be read from this provider (a local
    Pod or a cached remote copy), as 7888 asks.
 4. **Deferred:** FEP-171b (needs object integrity proofs first), FEP-400e (`target` writes into

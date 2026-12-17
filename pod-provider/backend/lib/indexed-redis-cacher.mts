@@ -766,33 +766,33 @@ export class IndexedRedisCacher extends RedisCacher {
     if (!this.readGuard) return base;
     const getCacheKey = this.getCacheKey as unknown as (...args: unknown[]) => string;
     this.cleanByUri = (action: string, uri: string) => this.cleanByUriGuarded(action, uri);
-    const cacher = this;
     const guarded: CacherMiddlewareShape = {
       ...base,
-      localAction(handler: ActionHandler, action: CachedActionDef): ActionHandler {
+      // Arrow functions keep `this` bound to the cacher whatever Moleculer calls them on.
+      localAction: (handler: ActionHandler, action: CachedActionDef): ActionHandler => {
         const opts: CacheOptions = isPlainObject(action.cache)
           ? { ...(action.cache as CacheOptions) }
           : { enabled: !!action.cache };
         const lockEnabled = isPlainObject(opts.lock) ? opts.lock.enabled !== false : !!opts.lock;
         if (opts.enabled === false || lockEnabled) return base.localAction(handler, action);
         const enabledFn = typeof opts.enabled === 'function' ? (opts.enabled as (ctx: CacherContext) => unknown) : null;
-        return function guardedCacherMiddleware(ctx: CacherContext): Promise<unknown> {
+        return (ctx: CacherContext): Promise<unknown> => {
           // The same checks, in the same order, as Moleculer's cacher middleware.
           if (enabledFn && !enabledFn.call(ctx.service, ctx)) return handler(ctx);
           if (ctx.meta.$cache === false) return handler(ctx);
-          if (cacher.connected === false) return handler(ctx);
-          const cacheKey = getCacheKey.call(cacher, action.name, ctx.params, ctx.meta, opts.keys, opts.keygen);
-          return cacher.get(cacheKey).then(content => {
+          if (this.connected === false) return handler(ctx);
+          const cacheKey = getCacheKey.call(this, action.name, ctx.params, ctx.meta, opts.keys, opts.keygen);
+          return this.get(cacheKey).then(content => {
             if (content != null) {
               ctx.cachedResult = true;
               return content;
             }
-            return cacher.readGenerations(cacheKey).then(
+            return this.readGenerations(cacheKey).then(
               generations =>
                 handler(ctx).then(result => {
-                  cacher
+                  this
                     .guardedSet(cacheKey, result, opts.ttl, generations)
-                    .catch(error => cacher.logger.warn('Indexed cacher: guarded set failed', error));
+                    .catch(error => this.logger.warn('Indexed cacher: guarded set failed', error));
                   return result;
                 }),
               // Without the tokens a set could store a stale copy: serve the result and cache nothing.

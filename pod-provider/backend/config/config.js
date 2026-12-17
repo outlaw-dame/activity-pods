@@ -78,6 +78,10 @@ module.exports = {
   // Redis cache prefix cleans via a lexicographic index instead of whole-keyspace SCAN.
   // Default ON; SEMAPPS_INDEXED_CACHE_CLEAN=false is the kill switch (upstream SCAN cleans).
   INDEXED_CACHE_CLEAN_ENABLED: process.env.SEMAPPS_INDEXED_CACHE_CLEAN !== 'false',
+  // A cache miss stores its result only if no clean covering it ran while it read the store, so a slow read
+  // cannot cache a copy older than the last write for the whole TTL. Default ON (indexed cache only);
+  // SEMAPPS_CACHE_READ_GUARD=false is the kill switch.
+  CACHE_READ_GUARD_ENABLED: process.env.SEMAPPS_CACHE_READ_GUARD !== 'false',
   // Local fan-out call-path profile: measurement only, default OFF.
   APDM_FANOUT_CALL_PATH_PROFILE_ENABLED: process.env.SEMAPPS_APDM_FANOUT_CALL_PATH_PROFILE_ENABLED === 'true',
   APDM_FANOUT_CALL_PATH_PROFILE_OUTPUT:

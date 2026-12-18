@@ -50,6 +50,9 @@ module.exports = {
   // Make a post's replies, context and context history collections on first use, with links to
   // them in the post from the start (on by default; SEMAPPS_LAZY_POST_COLLECTIONS=false makes them up front).
   LAZY_POST_COLLECTIONS: process.env.SEMAPPS_LAZY_POST_COLLECTIONS !== 'false',
+  // An edited post keeps its publish time, gets `updated` set to the edit time, and keeps its earlier
+  // versions in the post itself (on by default; SEMAPPS_POST_EDIT_HISTORY=false stores puts as sent).
+  POST_EDIT_HISTORY: process.env.SEMAPPS_POST_EDIT_HISTORY !== 'false',
   // Add replies that other Pods and servers send to the root post's conversation (FEP-7888), and hold
   // replies between two Pods on this provider to the parent's reply policy (on by default;
   // SEMAPPS_CONVERSATION_RECORD_RECEIVED=false turns both off).

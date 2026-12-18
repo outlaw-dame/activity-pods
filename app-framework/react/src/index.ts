@@ -14,3 +14,6 @@ export { default as frenchMessages } from './messages/fr';
 // Media
 export { prepareMediaUpload } from './media/prepareMediaUpload';
 export type { PreparedMedia, PrepareMediaOptions } from './media/prepareMediaUpload';
+
+// Direct messages (ActivityPub with MLS, and ATProto chat)
+export * from './dm/index';

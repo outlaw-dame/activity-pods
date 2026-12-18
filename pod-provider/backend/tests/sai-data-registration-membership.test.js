@@ -42,6 +42,21 @@ test('lookup returns the exact owner/tree/container and bounds ambiguity at the 
   expect(query.query).toContain('<' + tree + '>');
   await expect(fixture({ 'triplestore.query': [] }).read()).resolves.toBeUndefined();
 });
+test('native RDF/JS SELECT named nodes and raw SPARQL URI bindings are equivalent, never literals', async () => {
+  const native = Object.fromEntries(Object.entries(row).map(([key, term]) =>
+    [key, { termType: 'NamedNode', value: term.value }]));
+  await expect(fixture({ 'triplestore.query': [native] }).read()).resolves.toBe(registration);
+  await expect(fixture({ 'triplestore.query': [native] }).membership()).resolves.toMatchObject({ dataRegistrationUri: registration });
+  for (const bad of [
+    { value: registration }, { termType: 'Literal', value: registration },
+    { type: 'uri', termType: 'Literal', value: registration },
+    { type: 'literal', termType: 'NamedNode', value: registration },
+    { termType: 'NamedNode', value: 7 }
+  ]) {
+    await expect(fixture({ 'triplestore.query': [{ ...native, dataRegistrationUri: bad }] }).read())
+      .rejects.toThrow('Native data registration scope refused');
+  }
+});
 test('unsafe SPARQL identifiers fail before storage dispatch', async () => {
   for (const value of ['https://shapes.example/a> } #', 'https://shapes.example/a\u0000b',
     'https://shapes.example/a%252fb', 'urn:bad', 'https://user:pass@shapes.example/a']) {

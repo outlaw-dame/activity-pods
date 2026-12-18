@@ -1,0 +1,117 @@
+// Who on this provider an activity sent to the shared inbox is for.
+//
+// A server that sees `endpoints.sharedInbox` on our actors sends an activity once per provider instead
+// of once per Pod. The provider then works out, once, which Pods it is for, and each of those Pods still
+// gets its own write (apdm.inbound-batch.deliver). An activity is for:
+//   - every local actor it addresses (to, cc, audience, on the activity or on the object it carries);
+//   - every local follower of the sender, when it addresses the sender's followers collection, or when
+//     it is the sender's own Update, Delete or Move of itself (Mastodon sends those to Public only);
+//   - the local actor a Follow, Block, Undo or similar is about, and the owner of a local post a Like,
+//     Announce or reply is about, when the activity names it.
+// A public post addressed to no local actor and sent by someone no local Pod follows is for nobody.
+
+type JsonObject = Record<string, unknown>;
+
+const AS_PUBLIC = 'https://www.w3.org/ns/activitystreams#Public';
+const PUBLIC_ALIASES = new Set([AS_PUBLIC, 'as:Public', 'Public']);
+const ADDRESSING_KEYS = ['to', 'cc', 'audience'];
+const ACTOR_SELF_TYPES = new Set(['Update', 'Delete', 'Move']);
+
+export const SHARED_INBOX_ENV = 'APDM_SHARED_INBOX';
+
+export function isSharedInboxEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const raw = String(env[SHARED_INBOX_ENV] ?? '')
+    .trim()
+    .toLowerCase();
+  return !['0', 'false', 'off', 'no'].includes(raw);
+}
+
+function isPlainObject(value: unknown): value is JsonObject {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+/** The id of a value that is an id or an object with one. */
+export function idOf(value: unknown): string | null {
+  if (typeof value === 'string' && value.length > 0) return value;
+  if (isPlainObject(value) && typeof value.id === 'string' && value.id.length > 0) return value.id;
+  return null;
+}
+
+function addressesOf(node: unknown): string[] {
+  if (!isPlainObject(node)) return [];
+  const out: string[] = [];
+  for (const key of ADDRESSING_KEYS) {
+    const value = node[key];
+    for (const entry of Array.isArray(value) ? value : [value]) {
+      const id = idOf(entry);
+      if (id && !PUBLIC_ALIASES.has(id)) out.push(id);
+    }
+  }
+  return out;
+}
+
+function sameOrigin(uri: string, origin: string): boolean {
+  try {
+    return new URL(uri).origin === origin;
+  } catch {
+    return false;
+  }
+}
+
+/** The actor that owns a local resource: the provider origin and the resource's first path segment. */
+export function localOwnerOf(uri: string, origin: string): string | null {
+  try {
+    const url = new URL(uri);
+    if (url.origin !== origin) return null;
+    const first = url.pathname.split('/').filter(Boolean)[0];
+    return first ? `${origin}/${first}` : null;
+  } catch {
+    return null;
+  }
+}
+
+export interface SharedInboxPlan {
+  /** Local URIs the activity names that may be actors (their inboxes still have to be looked up). */
+  candidateActors: string[];
+  /** True when the sender's local followers are recipients too. */
+  includeSenderFollowers: boolean;
+}
+
+/**
+ * What the activity itself says about its recipients, before any lookup. `senderFollowers` is the
+ * followers collection the sender's actor document names, if it could be read.
+ */
+export function planSharedInboxRecipients(
+  activity: JsonObject,
+  senderUri: string,
+  senderFollowers: string | null,
+  origin: string
+): SharedInboxPlan {
+  const object = activity.object;
+  const addressed = [...addressesOf(activity), ...addressesOf(object)];
+  const candidates = new Set<string>();
+
+  for (const uri of addressed) {
+    if (sameOrigin(uri, origin)) {
+      const owner = localOwnerOf(uri, origin);
+      if (owner) candidates.add(owner);
+    }
+  }
+
+  // What the activity is about: a local actor (Follow, Block, Undo of those) or a local post (Like,
+  // Announce, a reply's inReplyTo). Its owner hears about it, as a personal-inbox delivery would tell it.
+  const about = [idOf(object), isPlainObject(object) ? idOf(object.object) : null];
+  if (isPlainObject(object)) about.push(idOf(object.inReplyTo));
+  for (const uri of about) {
+    if (!uri) continue;
+    const owner = localOwnerOf(uri, origin);
+    if (owner) candidates.add(owner);
+  }
+
+  const followersAddressed =
+    (senderFollowers !== null && addressed.includes(senderFollowers)) || addressed.includes(`${senderUri}/followers`);
+  const type = typeof activity.type === 'string' ? activity.type : '';
+  const aboutSelf = ACTOR_SELF_TYPES.has(type) && idOf(object) === senderUri;
+
+  return { candidateActors: [...candidates], includeSenderFollowers: followersAddressed || aboutSelf };
+}

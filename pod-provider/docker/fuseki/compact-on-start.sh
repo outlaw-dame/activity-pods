@@ -20,6 +20,7 @@
 #   FUSEKI_BASE                 Fuseki run area                              (default /fuseki)
 #   FUSEKI_COMPACT_MIN_MB       compact a database whose newest generation is at least this size (default 8)
 #   FUSEKI_COMPACT_MAX_DATABASES at most this many databases per start, largest first (default 0 = no limit)
+#   FUSEKI_COMPACT_RESERVE_MB   minimum free space beyond estimated copy (default 256 MiB)
 #   FUSEKI_COMPACT_BATCH        databases per compaction JVM                  (default 100)
 #   FUSEKI_COMPACT_JVM_ARGS     JVM options for the compaction JVM            (default -Xmx512m)
 #   FUSEKI_HOME                 Fuseki install with fuseki-server.jar         (default /jena-fuseki)
@@ -47,6 +48,7 @@ MAX_DBS="${FUSEKI_COMPACT_MAX_DATABASES:-0}"
 # Fuseki 3.17 keeps a compacted database's old files open until its JVM exits (about 43 per database),
 # so one JVM per batch keeps open files bounded instead of growing with the number of databases.
 BATCH="${FUSEKI_COMPACT_BATCH:-100}"
+RESERVE_MB="${FUSEKI_COMPACT_RESERVE_MB:-256}"
 JVM_ARGS_COMPACT="${FUSEKI_COMPACT_JVM_ARGS:--Xmx512m}"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 MODE=compact
@@ -142,7 +144,19 @@ ls -1t "${WORK}"/ledger.*.done 2>/dev/null | tail -n +6 | xargs -r rm -f
 [[ "${MIN_MB}" =~ ^[0-9]+$ ]] || { log "FUSEKI_COMPACT_MIN_MB must be a whole number"; exit 1; }
 [[ "${MAX_DBS}" =~ ^[0-9]+$ ]] || { log "FUSEKI_COMPACT_MAX_DATABASES must be a whole number"; exit 1; }
 [[ "${BATCH}" =~ ^[1-9][0-9]*$ ]] || { log "FUSEKI_COMPACT_BATCH must be a positive whole number"; exit 1; }
-mkdir -p "${WORK}"
+[[ "${RESERVE_MB}" =~ ^[1-9][0-9]{0,5}$ ]] && [ "${RESERVE_MB}" -ge 128 ] || { log "FUSEKI_COMPACT_RESERVE_MB must be 128-999999"; exit 1; }
+# A copy can consume additional blocks before any old generation can be
+# reclaimed. Reserve space for the ledger and database runtime as well.
+available_kb() {
+  local output available
+  output=$(LC_ALL=C df -Pk "${DB_ROOT}") || return 1
+  available=$(printf '%s\n' "${output}" | awk 'NR==2 {print $4}')
+  [[ "${available}" =~ ^[0-9]{1,15}$ ]] || return 1
+  printf '%s\n' "${available}"
+}
+free_kb=$(available_kb) || { log "cannot determine free space; skipping compaction"; exit 1; }
+[ "${free_kb}" -gt $((RESERVE_MB * 1024)) ] || { log "insufficient free space reserve; skipping compaction"; exit 1; }
+mkdir -p "${WORK}" || { log "cannot create maintenance work directory; skipping compaction"; exit 1; }
 
 # 2. Candidates: databases whose newest generation is at least MIN_MB, largest first.
 # Each run works in a fresh directory, so lists or batches left by an interrupted run are never executed.
@@ -173,6 +187,23 @@ JJS="${JAVA_HOME:-/usr/lib/jvm/default-jvm/jre}/bin/jjs"
 started_at=$(date +%s)
 split -l "${BATCH}" "${LIST}" "${LIST}.batch."
 for batch in "${LIST}".batch.*; do
+  # Re-evaluate between batches. Budget twice the allocated size of the
+  # current generations plus a fixed reserve. This is conservative planning,
+  # not a guarantee of the actual JVM/filesystem allocation.
+  batch_kb=0
+  while IFS= read -r db; do
+    g=$(newest "${db}")
+    [ -n "${g}" ] || { log "missing generation; stopping compaction"; exit 1; }
+    measured=$(du -sk "${db}/${g}") || { log "cannot measure generation; stopping compaction"; exit 1; }
+    kb=$(printf '%s\n' "${measured}" | cut -f1)
+    [[ "${kb}" =~ ^[0-9]{1,15}$ ]] || { log "invalid generation size; stopping compaction"; exit 1; }
+    batch_kb=$((batch_kb + kb))
+  done < "${batch}"
+  free_kb=$(available_kb) || { log "cannot determine free space; stopping compaction"; exit 1; }
+  if [ "${free_kb}" -lt $((RESERVE_MB * 1024 + 2 * batch_kb)) ]; then
+    log "insufficient copy headroom for next batch; stopping compaction"
+    break
+  fi
   # shellcheck disable=SC2086
   "${JJS}" -J-Djava.awt.headless=true $(for a in ${JVM_ARGS_COMPACT}; do printf -- '-J%s ' "$a"; done) \
     -cp "${FUSEKI_HOME}/fuseki-server.jar" "${SCRIPT_DIR}/compact-databases.js" -- "${batch}" "${LEDGER}"
@@ -188,7 +219,7 @@ done
 # 4. Totals (apply_ledger already ran after each batch; it is idempotent).
 done_n=$(grep -c '^DONE' "${LEDGER}" 2>/dev/null || true)
 fail_n=$(grep -c '^FAIL' "${LEDGER}" 2>/dev/null || true)
-mv -f "${LEDGER}" "${LEDGER}.$(date +%s).done"
+[ ! -s "${LEDGER}" ] || mv -f "${LEDGER}" "${LEDGER}.$(date +%s).done"
 after_kb=0
 while read -r db; do g=$(newest "${db}"); [ -n "${g}" ] && after_kb=$((after_kb + $(du -sk "${db}" | cut -f1))); done < "${LIST}"
 log "done in $(( $(date +%s) - started_at ))s: ${done_n} compacted, ${fail_n} failed; ${before_kb} KB -> ${after_kb} KB"

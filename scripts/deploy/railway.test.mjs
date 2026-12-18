@@ -192,11 +192,23 @@ test('rolls changed services back to their earlier images when asked', async () 
   assert.equal(fake.images.get(SVC_B), img(2));
 });
 
-test('a lost deploy answer reuses the deployment that started instead of starting two', async () => {
+test('a lost deploy answer never adopts or starts a second deployment', async () => {
   const fake = fakeRailway({ failFirstDeployCall: true });
-  const id = await startDeployment(client(fake), SVC_A, ENV);
-  assert.equal(id, 'dep-1');
+  await assert.rejects(startDeployment(client(fake), SVC_A, ENV), error => error.ambiguous && /observed deployment: dep-1/.test(error.message));
   assert.equal(fake.deployCalls(), 1);
+});
+
+test('ambiguous start with rollback enabled stops all subsequent mutations', async () => {
+  const fake = fakeRailway({ failFirstDeployCall: true });
+  await assert.rejects(deployPlan(client(fake), plan([{label:'a',serviceId:SVC_A,image:img(3)},{label:'b',serviceId:SVC_B,image:img(4)}]), {...quiet,rollbackOnFailure:true}), error => {
+    assert.equal(error.ambiguous,true);
+    assert.equal(error.results[0].requiresReconciliation,true);
+    assert.equal(error.results.length,1);
+    return true;
+  });
+  assert.equal(fake.deployCalls(),1);
+  assert.equal(fake.images.get(SVC_A),img(3));
+  assert.equal(fake.images.get(SVC_B),img(2));
 });
 
 test('retries rate limits, never leaks the token in errors', async () => {
@@ -349,7 +361,7 @@ test('rollback never puts back an image that is not digest-pinned under the pref
   assert.match(error.results[0].rollbackError, /not digest-pinned/);
 });
 
-test('a GraphQL timeout on starting a deploy is resolved by looking, not by a second deploy', async () => {
+test('a GraphQL timeout on starting a deploy requires reconciliation, not a second deploy', async () => {
   let deployCalls = 0;
   const fetchImpl = async (_url, init) => {
     const { query } = JSON.parse(init.body);
@@ -362,8 +374,7 @@ test('a GraphQL timeout on starting a deploy is resolved by looking, not by a se
       return ok({ deployments: { edges: deployCalls ? [{ node: { id: 'dep-new', status: 'BUILDING' } }] : [{ node: { id: 'dep-old', status: 'SUCCESS' } }] } });
     throw new Error(`unexpected ${query}`);
   };
-  const id = await startDeployment(new RailwayClient({ token: 'secret-token', fetchImpl, baseDelayMs: 1 }), SVC_A, ENV);
-  assert.equal(id, 'dep-new');
+  await assert.rejects(startDeployment(new RailwayClient({ token: 'secret-token', fetchImpl, baseDelayMs: 1 }), SVC_A, ENV), error => error.ambiguous && /observed deployment: dep-new/.test(error.message));
   assert.equal(deployCalls, 1);
 });
 
@@ -415,4 +426,23 @@ test('a settle check that cannot read a status rolls back and keeps the results'
   assert.match(error.message, /a is UNKNOWN \(Railway API HTTP 503\)/);
   assert.equal(error.results[0].previousImage, img(1));
   assert.equal(fake.images.get(SVC_A), img(1));
+});
+
+test('ambiguous response without visible deployment never replays the start', async () => {
+  for (const failure of ['network','invalid-json','missing-id','try-again','http-503']) {
+    let starts = 0;
+    const fetchImpl = async (_url, init) => {
+      const {query} = JSON.parse(init.body);
+      if (query.includes('deployments(')) return {ok:true,status:200,json:async()=>({data:{deployments:{edges:[]}}})};
+      if (!query.includes('serviceInstanceDeployV2')) throw Error('unexpected mutation');
+      starts++;
+      if (failure === 'network') throw new TypeError('lost');
+      if (failure === 'invalid-json') return {ok:true,status:200,json:async()=>{throw Error('invalid')}};
+      if (failure === 'try-again') return {ok:true,status:200,json:async()=>({errors:[{message:'try again'}]})};
+      if (failure === 'http-503') return {ok:false,status:503,json:async()=>({})};
+      return {ok:true,status:200,json:async()=>({data:{serviceInstanceDeployV2:null}})};
+    };
+    await assert.rejects(startDeployment(new RailwayClient({token:'secret-token',fetchImpl,baseDelayMs:1}),SVC_A,ENV),error=>error.ambiguous && /no retry or automatic rollback/.test(error.message));
+    assert.equal(starts,1,failure);
+  }
 });

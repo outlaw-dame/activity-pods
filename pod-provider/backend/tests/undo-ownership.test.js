@@ -111,6 +111,33 @@ describe('refusalReason', () => {
     ).toMatch(/another actor/);
   });
 
+  test("Accept{Follow} from the followed account's other URI (Mastodon 4.5 numeric ids) is the followed account's", async () => {
+    const stored = ALICE_SENT[ALICE_FOLLOWS_CAROL];
+    const CAROL_NUMERIC = 'https://remote.example/ap/users/117770365766511160';
+    const resolving = documents => ({ ...storedOnAlicePod, resolveActorId: async uri => documents[uri] ?? null });
+    // Alice followed /users/carol; the server answers as /ap/users/<n>, which /users/carol dereferences to.
+    const aliases = resolving({ [CAROL]: CAROL_NUMERIC });
+    expect(await refusalReason(accept(CAROL_NUMERIC, stored), aliases)).toBeNull();
+    expect(await refusalReason(accept(CAROL_NUMERIC, { ...stored, object: CAROL_NUMERIC }), aliases)).toBeNull();
+    // Without the lookup, or when /users/carol is someone else, it is still refused.
+    expect(await refusalReason(accept(CAROL_NUMERIC, stored), storedOnAlicePod)).toMatch(/not addressed to the sender/);
+    expect(await refusalReason(accept(CAROL_NUMERIC, stored), resolving({ [CAROL]: CAROL }))).toMatch(
+      /not addressed to the sender/
+    );
+    // Another origin never stands in for the followed account, whatever its document says.
+    expect(await refusalReason(accept(MALLORY, stored), resolving({ [CAROL]: MALLORY }))).toMatch(
+      /not addressed to the sender/
+    );
+    // A lookup failure is a refusal.
+    const failing = {
+      ...storedOnAlicePod,
+      resolveActorId: async () => {
+        throw new Error('offline');
+      }
+    };
+    expect(await refusalReason(accept(CAROL_NUMERIC, stored), failing)).toMatch(/not addressed to the sender/);
+  });
+
   test('Accept/Reject{Follow}: the Follow must be one the recipient stored and sent to the sender', async () => {
     const stored = ALICE_SENT[ALICE_FOLLOWS_CAROL];
     // Genuine: embedded as sent, embedded with the id only, without the Accept's own actor, a Reject.

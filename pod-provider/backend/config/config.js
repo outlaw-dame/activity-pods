@@ -44,6 +44,19 @@ module.exports = {
   TRIPLESTORE_MIRROR,
   FUSEKI_BASE: process.env.SEMAPPS_FUSEKI_BASE,
   SKIP_ORPHAN_BLANK_NODE_CLEANUP: process.env.SEMAPPS_SKIP_ORPHAN_BLANK_NODE_CLEANUP === 'true',
+  // Answer activitypub.collection.exist for a local collection from its own Pod, so follow and unfollow
+  // between two Pods on this provider work (on by default; SEMAPPS_COLLECTION_POD_DATASET=false turns it off).
+  COLLECTION_POD_DATASET_ENABLED: process.env.SEMAPPS_COLLECTION_POD_DATASET !== 'false',
+  // Make a post's replies, context and context history collections on first use, with links to
+  // them in the post from the start (on by default; SEMAPPS_LAZY_POST_COLLECTIONS=false makes them up front).
+  LAZY_POST_COLLECTIONS: process.env.SEMAPPS_LAZY_POST_COLLECTIONS !== 'false',
+  // Add replies that other Pods and servers send to the root post's conversation (FEP-7888), and hold
+  // replies between two Pods on this provider to the parent's reply policy (on by default;
+  // SEMAPPS_CONVERSATION_RECORD_RECEIVED=false turns both off).
+  CONVERSATION_RECORD_RECEIVED: process.env.SEMAPPS_CONVERSATION_RECORD_RECEIVED !== 'false',
+  // Unfollowing a remote account followed by another of its URLs (Mastodon 4.4+ /users/name vs /ap/users/N)
+  // also removes the id its server publishes (on by default; SEMAPPS_UNFOLLOW_BY_ACTOR_ID=false turns it off).
+  UNFOLLOW_BY_ACTOR_ID_ENABLED: process.env.SEMAPPS_UNFOLLOW_BY_ACTOR_ID !== 'false',
   // ActivityPub delivery migration (APDM)
   ACTIVITYPUB_REMOTE_DELIVERY_MODE: process.env.SEMAPPS_ACTIVITYPUB_REMOTE_DELIVERY_MODE || 'native',
   ACTIVITYPUB_ALLOW_EXTERNAL_DELIVERY_PREVIEW:
@@ -53,7 +66,8 @@ module.exports = {
   // default, Dec 4 2026); APDM_LOCAL_DELIVERY_DATASET_EXIST_MEMO_ENABLED=false is the kill switch.
   // The fan-out benchmark has always run with it on. See docs/apdm-phase10-closure.md for the
   // earlier opt-in decision.
-  APDM_LOCAL_DELIVERY_DATASET_EXIST_MEMO_ENABLED: process.env.APDM_LOCAL_DELIVERY_DATASET_EXIST_MEMO_ENABLED !== 'false',
+  APDM_LOCAL_DELIVERY_DATASET_EXIST_MEMO_ENABLED:
+    process.env.APDM_LOCAL_DELIVERY_DATASET_EXIST_MEMO_ENABLED !== 'false',
   // Reuse a positive dataset-exists answer for the check SemApps makes before every data operation.
   // Default ON; APDM_DATASET_EXIST_GUARD_CACHE=false turns it off (see middlewares/apdm-dataset-exist-guard-cache.js).
   // A TTL of 0 also turns it off.

@@ -13,6 +13,9 @@ import { getDatasetFromUri } from '@semapps/ldp';
 import { sanitizeSparqlQuery } from '@semapps/triplestore';
 import { ulid } from 'ulid';
 import { retryWithBackoff, CircuitBreaker, CircuitOpenError } from '../../utils/backoff.mts';
+import { invitationRequired } from '../../utils/provider-invitations.mts';
+import { assertOperatorCall } from '../../lib/atproto-staging-did-retirement.mts';
+import type { OperatorCallContext } from '../../lib/atproto-staging-did-retirement.mts';
 import { prepareForContainer, prepareAppConsent } from '../../lib/user-settings-validators.mts';
 import { normalizeHashtag } from '../../utils/hashtags.mts';
 import { isEnabled as isBlockEnforcementEnabled, normalizeBlockSubject } from '../../lib/block-enforcement.mts';
@@ -22,6 +25,7 @@ import {
   isOwnerGrantedScope,
   scopesFromSpecialRights
 } from '../../lib/app-block-permissions.mts';
+import { sidecarBaseUrl } from '../../utils/sidecar-base-url.mts';
 import {
   ATPROTO_LIST_PROTOCOL,
   didOf,
@@ -233,6 +237,8 @@ interface AtprotoSyncConfig {
   encryptedSecret?: string | null;
   lastSyncAt?: string | null;
   lastSyncError?: string | null;
+  lastAttemptAt?: string | null;
+  failureCount?: number | null;
   updatedAt?: string | null;
 }
 
@@ -725,6 +731,29 @@ const IMMUTABLE_FIELDS_BY_CONTAINER: Record<string, string[]> = {
 // deleted when the entry goes), no linked account blocked. See createAppModerationBlock.
 const BLOCK_ENFORCEMENT_SETTINGS_ONLY = 'settings-only';
 
+// Bridgy Fed's bot accounts. Blocking one opts the account out of being bridged to that network
+// (fed.brid.gy/docs, "opt out"). The ATProto bot is named by its DID, which does not change with its handle.
+const BRIDGE_BOT_BLOCKS: readonly { subjectProtocol: string; subjectCanonicalId: string; aliases: string[] }[] = [
+  {
+    subjectProtocol: 'atproto',
+    subjectCanonicalId: 'did:plc:xbifsywyv5pka5jlknhv5yv3',
+    aliases: ['did:plc:xbifsywyv5pka5jlknhv5yv3', 'ap.brid.gy', '@ap.brid.gy']
+  },
+  {
+    subjectProtocol: 'activitypub',
+    subjectCanonicalId: '@bsky.brid.gy@bsky.brid.gy',
+    aliases: ['@bsky.brid.gy@bsky.brid.gy', 'bsky.brid.gy@bsky.brid.gy', 'https://bsky.brid.gy/bsky.brid.gy']
+  }
+];
+
+export function isBridgeBotOptOutEnabled(): boolean {
+  return (
+    String(process.env.APDM_BRIDGY_OPTOUT_DEFAULT ?? '')
+      .trim()
+      .toLowerCase() !== 'false'
+  );
+}
+
 // Entries naming an ATProto handle that one unmute call resolves to their DID (see removeAtprotoMute).
 const ATPROTO_MUTE_RESOLVE_LIMIT = 20;
 
@@ -846,6 +875,44 @@ const DEFAULT_AT_LABELS = [
   'spam'
 ];
 
+// Object-valued preferences (the ATProto sync config, followed hashtags) are stored as a JSON string in apods:value.
+// Stored as a nested object, JSON-LD expansion kept only the keys CONTEXT defines (enabled, updatedAt) and silently
+// dropped the rest (lastSyncAt, intervalHours, identifier, encryptedSecret, failureCount, hashtags...), so those
+// settings were never saved and the 15-minute sweep re-synced and rewrote every account each time.
+function encodePreferenceObject(value: JsonObject): string {
+  return JSON.stringify(value);
+}
+
+function decodePreferenceObject(raw: unknown): JsonObject {
+  let value = raw;
+  if (typeof value === 'string') {
+    try {
+      value = JSON.parse(value);
+    } catch {
+      return {};
+    }
+  }
+  return value && typeof value === 'object' && !Array.isArray(value) ? (value as JsonObject) : {};
+}
+
+// The newest stored preference of a category, and the URIs of any older copies. SemApps returns the resource's
+// URI as `id` (CONTEXT maps id to @id), so reading only '@id' found none and every save created another copy.
+function pickPreference(
+  preferences: SettingsEntry[],
+  category: string
+): { pref: SettingsEntry | null; resourceUri: string | null; duplicateUris: string[] } {
+  const uriOf = (item: SettingsEntry) => String(item?.['@id'] || item?.id || '') || null;
+  const matching = preferences
+    .filter(item => item?.category === category && uriOf(item))
+    .sort((a, b) => String(b?.updatedAt || '').localeCompare(String(a?.updatedAt || '')));
+  const pref = matching[0] || null;
+  return {
+    pref,
+    resourceUri: pref ? uriOf(pref) : null,
+    duplicateUris: matching.slice(1).map(item => uriOf(item) as string)
+  };
+}
+
 const ATPROTO_SYNC_PREF_CATEGORY = 'atproto-moderation-sync';
 const ATPROTO_MIRROR_TRUST_SOURCE_MARKER = 'atproto-preferences-sync';
 const HASHTAG_FOLLOWS_PREF_CATEGORY = 'followed-hashtags-v1';
@@ -857,6 +924,11 @@ const HASHTAG_INPUT_MAX_CHARS = 256;
 const DEFAULT_SYNC_INTERVAL_HOURS = 6;
 const MIN_SYNC_INTERVAL_HOURS = 1;
 const MAX_SYNC_INTERVAL_HOURS = 24;
+// After a failed scheduled sync, wait 15 min, then 30, 60... (never longer than the sync interval) before trying
+// again. Without this a sync that keeps failing never stores lastSyncAt, so every 15-minute sweep retried it and
+// rewrote the config resource of every account, which on Fuseki (TDB2 copies index blocks on each write) grew the
+// disk by hundreds of MB a day with no one using the Pods.
+const SYNC_RETRY_BASE_MS = 15 * 60 * 1000;
 const ATPROTO_LABELER_DIRECTORY_URL = 'https://www.bluesky-labelers.io/';
 const ATPROTO_LABELER_DIRECTORY_CACHE_TTL_MS = 15 * 60 * 1000;
 const FEDISEER_MANAGED_RULE_PREFIX = 'fediseer:domain:';
@@ -873,11 +945,7 @@ export const UserSettingsApiService = {
 
   settings: {
     routePath: '/api/dashboard',
-    mrfAdminBaseUrl: (
-      process.env.MRF_ADMIN_BASE_URL ||
-      process.env.SIDECAR_WEBHOOK_URL ||
-      'http://fedify-sidecar:8080'
-    ).replace(/\/$/, ''),
+    mrfAdminBaseUrl: sidecarBaseUrl(process.env, ['MRF_ADMIN_BASE_URL']),
     mrfAdminToken: process.env.MRF_ADMIN_TOKEN || '',
     internalBridgeToken:
       process.env.ACTIVITYPODS_TOKEN || process.env.INTERNAL_API_TOKEN || process.env.SIDECAR_TOKEN || '',
@@ -1443,42 +1511,33 @@ export const UserSettingsApiService = {
       this.requireProvider(webId);
 
       const { maxUses, expiresAt, note } = ctx.params.data || ctx.params;
+      return { data: await this.addInvitation(webId, { maxUses, expiresAt, note }) };
+    },
 
-      if (maxUses !== undefined && maxUses !== null) {
-        const n = Number(maxUses);
-        if (!Number.isInteger(n) || n < 1 || n > 1000) {
-          throw new MoleculerError('maxUses must be an integer between 1 and 1000', 400, 'VALIDATION_ERROR');
+    /**
+     * Internal (no route): the operator's first invitation on invitation-only hosted staging, before any provider
+     * account exists to open the dashboard (scripts/staging/create-staging-invitation.mjs). Only a top-level
+     * operator call on the verified hosted-staging provider; answers the invitation with its token, once.
+     */
+    createInvitationForOperator: {
+      visibility: 'public',
+      params: {
+        maxUses: { type: 'number', integer: true, min: 1, max: 1000, optional: true },
+        expiresAt: { type: 'string', optional: true },
+        note: { type: 'string', max: 500, optional: true }
+      },
+      async handler(
+        this: UserSettingsApiServiceThis,
+        ctx: UserSettingsContext<{ maxUses?: number; expiresAt?: string; note?: string }> & OperatorCallContext
+      ) {
+        assertOperatorCall(ctx);
+        if (!invitationRequired()) {
+          throw new MoleculerError('Operator invitations exist only on invitation-only hosted staging', 403,
+            'SIGNUP_INVITATION_NOT_RELEASED');
         }
+        const { maxUses, expiresAt, note } = ctx.params;
+        return { data: await this.addInvitation('operator', { maxUses, expiresAt, note }) };
       }
-
-      if (expiresAt !== undefined && expiresAt !== null) {
-        if (typeof expiresAt !== 'string' || isNaN(new Date(expiresAt).getTime())) {
-          throw new MoleculerError('expiresAt must be a valid ISO 8601 datetime string', 400, 'VALIDATION_ERROR');
-        }
-        if (new Date(expiresAt) <= new Date()) {
-          throw new MoleculerError('expiresAt must be in the future', 400, 'VALIDATION_ERROR');
-        }
-      }
-
-      const token = crypto.randomBytes(20).toString('hex');
-      const now = new Date().toISOString();
-      const invitation = {
-        id: ulid(),
-        token,
-        maxUses: maxUses ? Number(maxUses) : null,
-        uses: 0,
-        expiresAt: expiresAt || null,
-        note: note ? String(note).slice(0, 500) : null,
-        revoked: false,
-        createdAt: now,
-        createdBy: webId
-      };
-
-      this._invitations.push(invitation);
-      await this.saveProviderData('invitations', this._invitations);
-      this.recordAuditEvent(webId, 'create_invitation', { id: invitation.id, maxUses: invitation.maxUses });
-
-      return { data: invitation };
     },
 
     async revokeInvitation(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
@@ -1500,6 +1559,53 @@ export const UserSettingsApiService = {
       this.recordAuditEvent(webId, 'revoke_invitation', { id });
 
       return { data: inv };
+    },
+
+    /**
+     * Internal (no route): the invitation a signup code names, for invitation-only signup
+     * (utils/provider-invitations.mts). Answers its id, limit, expiry and revocation, never its code; null when no
+     * invitation has that code. Codes are compared in constant time and never logged.
+     */
+    resolveInvitationForSignup: {
+      visibility: 'public',
+      params: {
+        code: { type: 'string', min: 16, max: 128 }
+      },
+      handler(this: UserSettingsApiServiceThis, ctx: UserSettingsContext<{ code: string }>) {
+        const wanted = crypto.createHash('sha256').update(ctx.params.code, 'utf8').digest();
+        let found: Invitation | null = null;
+        for (const invitation of this._invitations) {
+          if (typeof invitation.token !== 'string') continue;
+          const candidate = crypto.createHash('sha256').update(invitation.token, 'utf8').digest();
+          if (crypto.timingSafeEqual(candidate, wanted) && !found) found = invitation;
+        }
+        if (!found) return null;
+        return {
+          id: found.id,
+          maxUses: found.maxUses ?? null,
+          expiresAt: typeof found.expiresAt === 'string' ? found.expiresAt : null,
+          revoked: found.revoked === true
+        };
+      }
+    },
+
+    /**
+     * Internal (no route): an account was created with this invitation. Updates the count the dashboard shows; the
+     * authoritative count is the one invitation-only signup keeps in Redis.
+     */
+    recordInvitationUse: {
+      visibility: 'public',
+      params: {
+        id: { type: 'string', min: 1, max: 64 }
+      },
+      async handler(this: UserSettingsApiServiceThis, ctx: UserSettingsContext<{ id: string }>) {
+        const invitation = this._invitations.find(item => item.id === ctx.params.id);
+        if (!invitation) return { recorded: false };
+        invitation.uses = (Number(invitation.uses) || 0) + 1;
+        await this.saveProviderData('invitations', this._invitations);
+        this.recordAuditEvent('system', 'use_invitation', { id: invitation.id });
+        return { recorded: true };
+      }
     },
 
     async listAuditLog(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
@@ -1989,6 +2095,43 @@ export const UserSettingsApiService = {
           source: 'builtin'
         };
       }
+    },
+
+    /**
+     * Opt a new account out of Bridgy Fed on both networks, by default. Our users are on ActivityPub and ATProto
+     * natively, so a Bridgy copy of them would be a second account under their name on the other network. Bridgy
+     * treats a block of its bot as opting out: @ap.brid.gy on Bluesky and @bsky.brid.gy@bsky.brid.gy on the
+     * fediverse. The blocks are ordinary entries in the account's Settings "blocks" list, so the person can remove
+     * them like any other block, and they are added once, at signup: a removed one is never added back.
+     *
+     * Internal: called after signup provisioning, never from the API. APDM_BRIDGY_OPTOUT_DEFAULT=false turns it off.
+     */
+    async seedBridgeBotBlocks(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
+      const webId = typeof ctx.params?.webId === 'string' ? ctx.params.webId : '';
+      if (!webId) throw new MoleculerError('webId is required', 400, 'VALIDATION_ERROR');
+      if (!isBridgeBotOptOutEnabled()) return { seeded: 0, reason: 'disabled' };
+      const existing = await this.listByContainer(ctx, webId, 'blocks', { skipAtprotoMirror: true });
+      const listed = new Set(
+        existing.map(entry =>
+          String(entry?.subjectCanonicalId || '')
+            .trim()
+            .toLowerCase()
+        )
+      );
+      let seeded = 0;
+      for (const subject of BRIDGE_BOT_BLOCKS) {
+        if (subject.aliases.some(alias => listed.has(alias))) continue;
+        await ctx.call(
+          'user-settings-api.create',
+          {
+            container: 'blocks',
+            data: { subjectProtocol: subject.subjectProtocol, subjectCanonicalId: subject.subjectCanonicalId }
+          },
+          { meta: { webId } }
+        );
+        seeded += 1;
+      }
+      return { seeded };
     },
 
     async providerDefaultModerationSourceStatus(this: UserSettingsApiServiceThis, ctx: UserSettingsContext) {
@@ -6896,8 +7039,8 @@ export const UserSettingsApiService = {
 
     async getFollowedHashtagsPreference(this: UserSettingsApiServiceThis, ctx: UserSettingsCaller, webId: string) {
       const preferences = await this.listByContainer(ctx, webId, 'preferences');
-      const pref = preferences.find(item => item?.category === HASHTAG_FOLLOWS_PREF_CATEGORY);
-      const raw = pref && typeof pref?.value === 'object' && pref.value ? pref.value : {};
+      const { pref, resourceUri, duplicateUris } = pickPreference(preferences, HASHTAG_FOLLOWS_PREF_CATEGORY);
+      const raw = decodePreferenceObject(pref?.value);
       const hashtags = Array.isArray(raw.hashtags) ? raw.hashtags : [];
 
       const normalized = [];
@@ -6920,7 +7063,8 @@ export const UserSettingsApiService = {
       }
 
       return {
-        resourceUri: pref?.['@id'] || null,
+        resourceUri,
+        duplicateUris,
         hashtags: this.sortFollowedHashtags(this.enforceFollowedHashtagLimit(normalized))
       };
     },
@@ -6953,21 +7097,24 @@ export const UserSettingsApiService = {
           resourceUri: existing.resourceUri,
           resource: {
             '@context': CONTEXT,
+            // ldp.resource.put takes the URI from the resource itself; without it the call fails validation.
+            id: existing.resourceUri,
             type: this.resourceTypeForContainer('preferences'),
             category: HASHTAG_FOLLOWS_PREF_CATEGORY,
-            value,
+            value: encodePreferenceObject(value),
             updatedAt: value.updatedAt,
             createdAt: value.updatedAt
           },
           contentType: JSON_LD,
           webId
         });
+        await this.removeDuplicatePreferences(ctx, webId, existing.duplicateUris);
         return nextHashtags;
       }
 
       await this.createSettingsResource(ctx, webId, 'preferences', {
         category: HASHTAG_FOLLOWS_PREF_CATEGORY,
-        value
+        value: encodePreferenceObject(value)
       });
       return nextHashtags;
     },
@@ -7780,6 +7927,50 @@ export const UserSettingsApiService = {
       });
     },
 
+    /** Validates and stores a new invitation (one account when it has no limit), and records who created it. */
+    async addInvitation(
+      this: UserSettingsApiServiceThis,
+      createdBy: string,
+      { maxUses, expiresAt, note }: { maxUses?: unknown; expiresAt?: unknown; note?: unknown }
+    ): Promise<Invitation> {
+      if (maxUses !== undefined && maxUses !== null) {
+        const n = Number(maxUses);
+        if (!Number.isInteger(n) || n < 1 || n > 1000) {
+          throw new MoleculerError('maxUses must be an integer between 1 and 1000', 400, 'VALIDATION_ERROR');
+        }
+      }
+
+      if (expiresAt !== undefined && expiresAt !== null) {
+        if (typeof expiresAt !== 'string' || isNaN(new Date(expiresAt).getTime())) {
+          throw new MoleculerError('expiresAt must be a valid ISO 8601 datetime string', 400, 'VALIDATION_ERROR');
+        }
+        if (new Date(expiresAt) <= new Date()) {
+          throw new MoleculerError('expiresAt must be in the future', 400, 'VALIDATION_ERROR');
+        }
+      }
+
+      const token = crypto.randomBytes(20).toString('hex');
+      const now = new Date().toISOString();
+      const invitation = {
+        id: ulid(),
+        token,
+        // Without a limit an invitation admits one account (utils/provider-invitations.mts).
+        maxUses: maxUses ? Number(maxUses) : 1,
+        uses: 0,
+        expiresAt: typeof expiresAt === 'string' ? expiresAt : null,
+        note: note ? String(note).slice(0, 500) : null,
+        revoked: false,
+        createdAt: now,
+        createdBy
+      };
+
+      this._invitations.push(invitation);
+      await this.saveProviderData('invitations', this._invitations);
+      this.recordAuditEvent(createdBy, 'create_invitation', { id: invitation.id, maxUses: invitation.maxUses });
+
+      return invitation;
+    },
+
     recordAuditEvent(this: UserSettingsApiServiceThis, actor: string, action: string, detail: JsonObject = {}) {
       const max = this.settings.auditLogMaxEntries;
       const entry = {
@@ -7844,13 +8035,37 @@ export const UserSettingsApiService = {
       };
     },
 
+    // Older copies of a preference left by saves that could not find the stored one. Removed once, after the
+    // newest copy was written; a failure is logged and retried on the next save.
+    async removeDuplicatePreferences(
+      this: UserSettingsApiServiceThis,
+      ctx: UserSettingsCaller,
+      webId: string,
+      uris: string[] | undefined
+    ) {
+      if (!uris?.length) return;
+      const dataset = getDatasetFromUri(webId);
+      for (const resourceUri of uris) {
+        try {
+          // eslint-disable-next-line no-await-in-loop
+          await ctx.call('ldp.resource.delete', { resourceUri, webId }, { meta: { dataset } });
+        } catch (error) {
+          this.logger.warn(
+            '[UserSettings] Could not remove an older copy of a preference: %s',
+            String((error as ErrorFields | null)?.message || error).slice(0, 200)
+          );
+        }
+      }
+    },
+
     async getAtprotoSyncConfigValue(this: UserSettingsApiServiceThis, ctx: UserSettingsCaller, webId: string) {
       const preferences = await this.listByContainer(ctx, webId, 'preferences');
-      const pref = preferences.find(item => item?.category === ATPROTO_SYNC_PREF_CATEGORY);
-      const raw = pref && typeof pref?.value === 'object' && pref.value ? pref.value : {};
+      const { pref, resourceUri, duplicateUris } = pickPreference(preferences, ATPROTO_SYNC_PREF_CATEGORY);
+      const raw = decodePreferenceObject(pref?.value);
 
       return {
-        resourceUri: pref?.['@id'] || null,
+        resourceUri,
+        duplicateUris,
         enabled: Boolean(raw.enabled),
         replace: raw.replace === undefined ? false : Boolean(raw.replace),
         intervalHours: this.clampInt(
@@ -7864,6 +8079,8 @@ export const UserSettingsApiService = {
         encryptedSecret: typeof raw.encryptedSecret === 'string' ? raw.encryptedSecret : null,
         lastSyncAt: typeof raw.lastSyncAt === 'string' ? raw.lastSyncAt : null,
         lastSyncError: typeof raw.lastSyncError === 'string' ? raw.lastSyncError : null,
+        lastAttemptAt: typeof raw.lastAttemptAt === 'string' ? raw.lastAttemptAt : null,
+        failureCount: this.clampInt(raw.failureCount, 0, 0, 1000),
         updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : null
       };
     },
@@ -7889,6 +8106,8 @@ export const UserSettingsApiService = {
         encryptedSecret: config.encryptedSecret || null,
         lastSyncAt: config.lastSyncAt || null,
         lastSyncError: config.lastSyncError || null,
+        lastAttemptAt: config.lastAttemptAt || null,
+        failureCount: this.clampInt(config.failureCount, 0, 0, 1000),
         updatedAt: config.updatedAt || new Date().toISOString()
       };
 
@@ -7897,21 +8116,24 @@ export const UserSettingsApiService = {
           resourceUri: existing.resourceUri,
           resource: {
             '@context': CONTEXT,
+            // ldp.resource.put takes the URI from the resource itself; without it the call fails validation.
+            id: existing.resourceUri,
             type: this.resourceTypeForContainer('preferences'),
             category: ATPROTO_SYNC_PREF_CATEGORY,
-            value,
+            value: encodePreferenceObject(value),
             updatedAt: value.updatedAt,
             createdAt: existing.updatedAt || value.updatedAt
           },
           contentType: JSON_LD,
           webId
         });
+        await this.removeDuplicatePreferences(ctx, webId, existing.duplicateUris);
         return existing.resourceUri;
       }
 
       return this.createSettingsResource(ctx, webId, 'preferences', {
         category: ATPROTO_SYNC_PREF_CATEGORY,
-        value
+        value: encodePreferenceObject(value)
       });
     },
 
@@ -8293,6 +8515,19 @@ export const UserSettingsApiService = {
         };
       }
 
+      const failureCount = this.clampInt(config.failureCount, 0, 0, 1000);
+      const lastAttemptAtMs = config.lastAttemptAt ? Date.parse(config.lastAttemptAt) : 0;
+      if (!force && failureCount > 0 && lastAttemptAtMs > 0) {
+        const retryAfterMs = Math.min(intervalMs, SYNC_RETRY_BASE_MS * 2 ** Math.min(failureCount - 1, 20));
+        if (now - lastAttemptAtMs < retryAfterMs) {
+          return {
+            skipped: true,
+            reason: 'retry_backoff',
+            nextDueAt: new Date(lastAttemptAtMs + retryAfterMs).toISOString()
+          };
+        }
+      }
+
       try {
         const syncInput: AtprotoSyncInput = {
           pdsUrl: config.pdsUrl || undefined,
@@ -8327,6 +8562,8 @@ export const UserSettingsApiService = {
           ...config,
           lastSyncAt: new Date().toISOString(),
           lastSyncError: null,
+          lastAttemptAt: new Date().toISOString(),
+          failureCount: 0,
           updatedAt: new Date().toISOString()
         });
 
@@ -8336,9 +8573,18 @@ export const UserSettingsApiService = {
           result: result?.data || null
         };
       } catch (error) {
+        this.logger.warn(
+          '[ATProtoSync] %s sync for %s failed (attempt %d): %s',
+          String(reason),
+          webId,
+          failureCount + 1,
+          String((error as ErrorFields | null)?.message || 'sync_failed').slice(0, 200)
+        );
         await this.upsertAtprotoSyncConfig(ctx, webId, {
           ...config,
           lastSyncError: String((error as ErrorFields | null)?.message || 'sync_failed').slice(0, 500),
+          lastAttemptAt: new Date().toISOString(),
+          failureCount: failureCount + 1,
           updatedAt: new Date().toISOString()
         });
 
@@ -8364,7 +8610,13 @@ export const UserSettingsApiService = {
             call: <T,>(...args: Parameters<CallAction>) => this.broker.call<T>(...args)
           };
           await this.performConfiguredAtprotoSync(fakeCtx, webId, { reason: 'scheduled', force: false }).catch(
-            () => null
+            (error: unknown) => {
+              this.logger.warn(
+                '[ATProtoSync] scheduled sync for %s could not finish: %s',
+                webId,
+                String((error as ErrorFields | null)?.message || error).slice(0, 200)
+              );
+            }
           );
         }
       } finally {

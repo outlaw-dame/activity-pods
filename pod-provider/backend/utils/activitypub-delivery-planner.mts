@@ -12,6 +12,8 @@ import {
   sanitizeDeliveryActivity,
   validateDeliveryPlanV1
 } from './activitypub-delivery-plan.mts';
+import { toFederationWireActivity } from './activitypub-federation-wire.mts';
+import { resolvePublicSearchConsent } from './search-consent.mts';
 import type {
   DeliveryPlanV1,
   DeliveryVisibility,
@@ -22,7 +24,7 @@ import type {
 type JsonObject = Record<string, unknown>;
 /** The part of a Moleculer context the planner uses. */
 export interface PlannerContext {
-  call(action: string, params?: object): Promise<unknown> | unknown;
+  call(action: string, params?: object, options?: object): Promise<unknown> | unknown;
 }
 export type LocalCollection = 'followers' | 'inbox' | 'outbox';
 export interface LocalCollectionInput {
@@ -45,6 +47,8 @@ export interface BuildDeliveryPlanOptions {
   remoteDeliveryTargets?: unknown;
   podProvider?: unknown;
   concurrency?: number;
+  /** Only fresh committed outbox plans capture provider consent. */
+  captureSearchConsent?: boolean;
 }
 interface LocalAccount {
   username?: unknown;
@@ -292,8 +296,18 @@ export function normalizeRemoteDeliveryTarget(actorUri: string, targetInput: unk
   };
 }
 
-export async function resolveRemoteDeliveryTarget(ctx: PlannerContext, actorUri: string): Promise<RemoteDeliveryTarget> {
-  const actor = await ctx.call('activitypub.actor.get', { actorUri, webId: 'system' }) as
+// Remote actor documents are fetched on behalf of the sending actor, so the fetch can be signed:
+// servers with authorized fetch (GoToSocial, Bonfire) refuse unsigned actor GETs.
+function remoteFetchAuthority(signingActorUri: unknown): string {
+  return typeof signingActorUri === 'string' && /^https?:\/\//u.test(signingActorUri) ? signingActorUri : 'system';
+}
+
+export async function resolveRemoteDeliveryTarget(
+  ctx: PlannerContext,
+  actorUri: string,
+  signingActorUri?: unknown
+): Promise<RemoteDeliveryTarget> {
+  const actor = await ctx.call('activitypub.actor.get', { actorUri, webId: remoteFetchAuthority(signingActorUri) }) as
     { inbox?: unknown; endpoints?: { sharedInbox?: unknown } } | null | undefined;
   return normalizeRemoteDeliveryTarget(actorUri, {
     actorUri,
@@ -306,9 +320,10 @@ export async function resolveRemoteDeliveryTargetWithCache(
   ctx: PlannerContext,
   actorUri: string,
   remoteDeliveryTargets: unknown,
-  maxEntries: unknown = DEFAULT_REMOTE_TARGET_CACHE_MAX_ENTRIES
+  maxEntries: unknown = DEFAULT_REMOTE_TARGET_CACHE_MAX_ENTRIES,
+  signingActorUri?: unknown
 ): Promise<RemoteDeliveryTarget> {
-  if (!(remoteDeliveryTargets instanceof Map)) return resolveRemoteDeliveryTarget(ctx, actorUri);
+  if (!(remoteDeliveryTargets instanceof Map)) return resolveRemoteDeliveryTarget(ctx, actorUri, signingActorUri);
 
   if (remoteDeliveryTargets.has(actorUri)) {
     try {
@@ -318,7 +333,7 @@ export async function resolveRemoteDeliveryTargetWithCache(
     }
   }
 
-  const target = await resolveRemoteDeliveryTarget(ctx, actorUri);
+  const target = await resolveRemoteDeliveryTarget(ctx, actorUri, signingActorUri);
   const boundedMaxEntries = Math.max(0, Math.floor(Number(maxEntries) || 0));
   if (remoteDeliveryTargets.size < boundedMaxEntries) {
     remoteDeliveryTargets.set(actorUri, Object.freeze({ ...target }));
@@ -349,6 +364,46 @@ export function assertSourceRecipientCoverage(activity: unknown, localRecipientU
   }
 }
 
+/** Attach a consent observation to a newly committed local content plan.
+ * Failure of the bounded provider actor lookup disables indexing, not
+ * federation or Stream1 observation. Never derive a new grant from a
+ * historical/reconstructed Delivery Plan. */
+async function captureCommittedSearchConsent(
+  ctx: PlannerContext, activity: unknown, actorUri: string, visibility: DeliveryVisibility
+): Promise<Pick<DeliveryPlanV1['meta'], 'searchConsent' | 'isPublicIndexable'>> {
+  if (visibility !== 'public' || !activity || typeof activity !== 'object' || Array.isArray(activity)) return {};
+  const node = activity as JsonObject;
+  const type = node.type ?? node['@type'];
+  if (type !== 'Create' && type !== 'Update') return {};
+  const obj = node.object;
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return {};
+  const object = obj as JsonObject;
+  if (!['Note', 'Article', 'Page'].includes(String(object.type ?? object['@type']))) return {};
+  // Only a locally committed author's own content can carry a positive
+  // provider consent observation; do not infer an author from recipients.
+  const attributedTo = object.attributedTo;
+  const author = normalizeActorUri(Array.isArray(attributedTo) && attributedTo.length === 1 ? attributedTo[0] : attributedTo);
+  let exactActor: JsonObject | null = null;
+  if (author === actorUri && determineActivityVisibility(object) === 'public') {
+    try {
+      const row = await ctx.call('activitypub.actor.get', { actorUri, webId: 'system' }, { timeout: 1000, retries: 0 });
+      if (row && typeof row === 'object' && !Array.isArray(row)) {
+        const candidate = row as JsonObject;
+        if ((candidate.id ?? candidate['@id']) === actorUri &&
+            (candidate.id === undefined || candidate.id === actorUri) &&
+            (candidate['@id'] === undefined || candidate['@id'] === actorUri)) exactActor = candidate;
+      }
+    } catch {
+      // Ordinary delivery is independent of optional public-index consent.
+    }
+  }
+  const consent = resolvePublicSearchConsent(object, { attributedToActor: exactActor, localActor: true });
+  return {
+    searchConsent: { ...consent },
+    isPublicIndexable: consent.isPublic && consent.explicitlySet && consent.policyOptOut !== true
+  };
+}
+
 export async function buildDeliveryPlanV1(
   ctx: PlannerContext,
   {
@@ -359,7 +414,8 @@ export async function buildDeliveryPlanV1(
     localDeliveryTargets,
     remoteDeliveryTargets,
     podProvider = true,
-    concurrency = DEFAULT_TARGET_RESOLUTION_CONCURRENCY
+    concurrency = DEFAULT_TARGET_RESOLUTION_CONCURRENCY,
+    captureSearchConsent = false
   }: BuildDeliveryPlanOptions
 ): Promise<DeliveryPlanV1> {
   const actorUri = normalizeActorUri((activity as JsonObject | null | undefined)?.actor);
@@ -399,7 +455,13 @@ export async function buildDeliveryPlanV1(
               : undefined,
             localDeliveryTargets
           )
-        : await resolveRemoteDeliveryTargetWithCache(ctx, target.actor, remoteDeliveryTargets)
+        : await resolveRemoteDeliveryTargetWithCache(
+            ctx,
+            target.actor,
+            remoteDeliveryTargets,
+            DEFAULT_REMOTE_TARGET_CACHE_MAX_ENTRIES,
+            actorUri
+          )
   }));
   const localRecipients = resolvedTargets
     .filter(target => target.classification === 'local')
@@ -409,7 +471,7 @@ export async function buildDeliveryPlanV1(
     .map(target => target.value as RemoteDeliveryTarget);
 
   const visibility = determineVisibility(activity);
-  const deliveryActivity = sanitizeDeliveryActivity(activity);
+  const deliveryActivity = toFederationWireActivity(sanitizeDeliveryActivity(activity));
   const plan: DeliveryPlanV1 = {
     schema: DELIVERY_PLAN_SCHEMA,
     intentId: createDeliveryIntentId({
@@ -425,7 +487,10 @@ export async function buildDeliveryPlanV1(
     remoteRecipients,
     meta: {
       visibility,
-      isPublicActivity: visibility === 'public' || visibility === 'unlisted'
+      isPublicActivity: visibility === 'public' || visibility === 'unlisted',
+      ...(captureSearchConsent === true
+        ? await captureCommittedSearchConsent(ctx, deliveryActivity, actorUri as string, visibility)
+        : {})
     }
   };
 

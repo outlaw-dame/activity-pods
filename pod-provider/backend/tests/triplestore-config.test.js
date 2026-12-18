@@ -92,7 +92,7 @@ describe('store-neutral triplestore settings', () => {
   });
 
   test('the disposable dataset delegation refuses a store password under either name', () => {
-    const { assertDisposableProvider } = require('../services/utils/atproto-dataset-admin-delegation');
+    const { assertDisposableProvider } = require('../services/utils/atproto-dataset-admin-delegation.mts');
     const disposable = {
       NODE_ENV: 'test',
       APODS_ATPROTO_DATASET_ADMIN_DELEGATION_DISPOSABLE: 'confirmed',

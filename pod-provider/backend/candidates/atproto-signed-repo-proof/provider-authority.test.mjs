@@ -303,6 +303,8 @@ test('provider-authorized bridge: actual PG18 signed repo, identity drift and du
               requireLocal('../../utils/atproto-managed-repo-proof-policy.mts'),
             '../../utils/atproto-plc-directory-policy.mts':
               requireLocal('../../utils/atproto-plc-directory-policy.mts'),
+            // Node built-ins only; NODE_ENV=test here, so the hosted-staging release never applies.
+            '../../utils/paper-release-mode.js': requireLocal('../../utils/paper-release-mode.js'),
             // This proof provisions through the managed-repository path; the per-Pod repo service is not called.
             '../../lib/atproto-repo/repo-router.mts': {
               callRepo: async () => {

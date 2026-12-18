@@ -1,6 +1,6 @@
 import { createRequire } from 'node:module';
 import { StorageService } from '@semapps/solid';
-import urlJoin from 'url-join';
+import { createStorageRoot } from '../utils/solid-storage-root.mts';
 import moleculer from 'moleculer';
 import { podDatasetNameProblem } from '../../utils/pod-dataset-name.mts';
 
@@ -103,12 +103,7 @@ export const SolidStorageService = {
   },
   methods: {
     async createStorageRoot(this: StorageServiceThis, ctx: StorageContext, username: string) {
-      ctx.meta.dataset = username;
-
-      const storageRootUri = urlJoin(this.settings.baseUrl, username, this.settings.pathName);
-      await ctx.call('ldp.container.create', { containerUri: storageRootUri, webId: 'system' });
-
-      return storageRootUri;
+      return createStorageRoot(ctx, username, this.settings);
     }
   }
 };

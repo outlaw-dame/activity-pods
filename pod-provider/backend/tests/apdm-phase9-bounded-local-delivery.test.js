@@ -104,7 +104,7 @@ describe('APDM Phase 9 bounded local delivery concurrency (SemApps 1.3.6)', () =
     const dockerfile = fs.readFileSync(path.resolve(__dirname, '../../docker/backend.dockerfile'), 'utf8');
     const p7 = dockerfile.indexOf('ADD backend/scripts/patch-semapps-activitypub-local-delivery.js');
     const p9 = dockerfile.indexOf('ADD backend/scripts/patch-semapps-activitypub-local-delivery-phase9.js');
-    const install = dockerfile.indexOf('RUN yarn install && yarn cache clean');
+    const install = dockerfile.indexOf('RUN yarn install --frozen-lockfile --non-interactive && yarn cache clean');
     expect(p7).toBeGreaterThan(-1);
     expect(p9).toBeGreaterThan(p7);
     expect(install).toBeGreaterThan(p9);

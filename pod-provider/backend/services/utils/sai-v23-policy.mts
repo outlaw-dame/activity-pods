@@ -41,6 +41,27 @@ function array<T>(value: unknown, max: number, parse: (entry: unknown) => T): re
 function modes(value: unknown): readonly AccessMode[] {
   return array(value,4,v=>{ if (typeof v !== 'string' || !MODES.has(v)) deny(); return v as AccessMode; });
 }
+/** Legacy DataAuthorization hooks install container/default ACLs. Only
+ * an explicit unqualified All grant can use that path. Selected resources
+ * and delegation must never be interpreted as a whole-container grant. */
+export function isLegacyWholeRegistrationAuthorization(value: unknown): boolean {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const row = value as JsonRecord;
+  const ns = 'http://www.w3.org/ns/solid/interop#';
+  if (row['interop:scopeOfAuthorization'] !== 'interop:All' ||
+      (row[ns+'scopeOfAuthorization'] !== undefined && row[ns+'scopeOfAuthorization'] !== ns+'All')) return false;
+  // Scope-bearing instance/delegation fields are not understood by the
+  // legacy ACL projector. Reject their presence instead of widening them.
+  for (const key of Object.keys(row)) {
+    const term = key.startsWith('interop:') ? key.slice(8) : key.startsWith(ns) ? key.slice(ns.length) : key;
+    if (/^(hasDataInstance|hasSelectedDataInstance|hasDataInstanceUri|hasDelegatedDataGrant|hasParentGrant|delegationAllowed|delegationLimit|scopeOfGrant)$/u.test(term) &&
+        row[key] !== undefined) return false;
+  }
+  return true;
+}
+export function requireLegacyWholeRegistrationAuthorization(value: unknown): void {
+  if (!isLegacyWholeRegistrationAuthorization(value)) deny();
+}
 export function normalizeResourceAuthorizationBatch(owner: unknown, resource: unknown, input: unknown) {
   const principal = iri(owner);
   const resourceUri = ownerResource(principal,resource);

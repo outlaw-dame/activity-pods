@@ -89,6 +89,22 @@ describe('APDM Phase 1 contract hardening', () => {
     expect(target.sharedInboxUrl).toBe('https://remote.example./inbox');
   });
 
+  test('remote target resolution fetches the actor as the sender, and as system without one', async () => {
+    const webIds = [];
+    const ctx = {
+      async call(action, params) {
+        expect(action).toBe('activitypub.actor.get');
+        webIds.push(params.webId);
+        return { id: params.actorUri, inbox: `${params.actorUri}/inbox` };
+      }
+    };
+
+    await resolveRemoteDeliveryTarget(ctx, 'https://remote.example/users/carol', 'https://pods.example/alice');
+    await resolveRemoteDeliveryTarget(ctx, 'https://remote.example/users/carol');
+    await resolveRemoteDeliveryTarget(ctx, 'https://remote.example/users/carol', 'system');
+    expect(webIds).toEqual(['https://pods.example/alice', 'system', 'system']);
+  });
+
   test('only the sender own followers collection is classified as followers visibility', () => {
     const actor = 'https://pods.example/alice';
     expect(determineVisibility({ actor, to: [`${actor}/followers`], cc: [] })).toBe('followers');

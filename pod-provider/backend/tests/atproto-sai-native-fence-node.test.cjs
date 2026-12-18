@@ -41,8 +41,10 @@ function loadGrantService(serviceName) {
 // Node keeps a module for the whole process, so each authorization service is
 // loaded once, with the same stand-ins for every test.
 const authorizationStubs = {
+  '../utils/sai-v23-policy.mts': require('../services/utils/sai-v23-policy.mts'),
   '../utils/sai-scoped-lookup.mts': require('../services/utils/sai-scoped-lookup.mts'),
   '../utils/atproto-sai-native-fence.mts': native,
+  '../utils/sai-native-records.mts': require('../services/utils/sai-native-records.mts'),
   '../utils/collective-special-rights.mts': { isGroupRight: () => false },
   '../../lib/app-block-permissions.mts': require('../lib/app-block-permissions.mts'),
   '@semapps/ldp': { ControlledContainerMixin: {}, arrayOf: x => Array.isArray(x) ? x : x ? [x] : [] },
@@ -479,4 +481,27 @@ test('native SAI grant and authorization lookups require a unique owner, applica
       await assert.rejects(lookup);
     }
   }
+});
+
+// Run the ordinary remote-document generator too: a constructor refactor
+// must preserve both data authorizations and selected special rights.
+test('native access authorization generator forwards actual data grant identifiers', async () => {
+  const s = loadAuthorizationService('access-authorizations');
+  const group = app + '/group', need = app + '/need', agent = owner + '/agent', data = owner + '/data/authorization';
+  let written;
+  const ctx = { params: { accessNeedGroups: [group], acceptedAccessNeeds: [need],
+    acceptedSpecialRights: ['apods:ReadGroups'], podOwner: owner, appUri: app },
+    async call(action) {
+      if (action === 'ldp.remote.get') return { 'interop:hasAccessNeed': [need], 'apods:hasSpecialRights': ['apods:ReadGroups'] };
+      if (action === 'data-authorizations.generateFromAccessNeed') return data;
+      if (action === 'auth-agent.getResourceUri') return agent;
+      assert.fail('Unexpected call ' + action);
+    } };
+  await s.actions.generateFromAccessNeedGroups.call({ actions: {
+    async getByAccessNeedGroup() { return undefined; },
+    async post({ resource }) { written = resource; return owner + '/auth'; }
+  } }, ctx);
+  assert.deepEqual(written['interop:hasDataAuthorization'], [data]);
+  assert.deepEqual(written['apods:hasSpecialRights'], ['apods:ReadGroups']);
+  assert.equal(written['interop:grantedWith'], agent);
 });

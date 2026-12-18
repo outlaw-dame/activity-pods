@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { useCheckAuthenticated, PasswordStrengthIndicator, validatePasswordStrength } from '@semapps/auth-provider';
-import { required, useAuthProvider, useNotify, useTranslate, SimpleForm, TextInput } from 'react-admin';
+import { required, useAuthProvider, useLogout, useNotify, useTranslate, SimpleForm, TextInput } from 'react-admin';
 import {
   Box,
   Button,
@@ -15,6 +15,8 @@ import {
 } from '@mui/material';
 import scorer from '../../config/scorer';
 import { deletePasskey, listPasskeys, registerPasskey } from '../../utils/passkeys';
+import { SIGNED_OUT_NOTICE_KEY } from '../../utils/signedOutNotice';
+import AppPasswordsCard from './AppPasswordsCard';
 
 const validateConfirmNewPassword = [
   (value, { newPassword, confirmNewPassword }) => {
@@ -30,6 +32,7 @@ const SettingsPasswordPage = () => {
   const notify = useNotify();
   const { identity } = useCheckAuthenticated();
   const authProvider = useAuthProvider();
+  const logout = useLogout();
 
   const [newPassword, setNewPassword] = React.useState('');
   const [passkeys, setPasskeys] = useState([]);
@@ -70,13 +73,33 @@ const SettingsPasswordPage = () => {
     async params => {
       try {
         await authProvider.updateAccountSettings({ ...params });
+        if (params.newPassword) {
+          // The server ends every sign-in when the password changes, this one included.
+          try {
+            window.sessionStorage.setItem(SIGNED_OUT_NOTICE_KEY, 'password_changed');
+          } catch (_error) {
+            // Without storage the log-in form just opens without the note.
+          }
+          await logout();
+          return;
+        }
         notify('auth.message.account_settings_updated', 'success');
       } catch (error) {
         notify(error.message, { type: 'error' });
       }
     },
-    [authProvider, notify]
+    [authProvider, logout, notify]
   );
+
+  // Adding or removing a passkey needs a sign-in from the last 10 minutes. Sign out and come back here after.
+  const signInAgainForPasskeys = useCallback(async () => {
+    try {
+      window.sessionStorage.setItem(SIGNED_OUT_NOTICE_KEY, 'passkey_reauth');
+    } catch (_error) {
+      // Without storage the log-in form just opens without the note.
+    }
+    await logout({}, `/login?redirect=${encodeURIComponent('/settings/password')}`);
+  }, [logout]);
 
   const handleRegisterPasskey = async () => {
     const token = localStorage.getItem('token');
@@ -91,6 +114,10 @@ const SettingsPasswordPage = () => {
       notify('Passkey saved to your account.', { type: 'success' });
       await loadPasskeys();
     } catch (error) {
+      if (error.code === 'PASSKEY_REAUTH_REQUIRED') {
+        await signInAgainForPasskeys();
+        return;
+      }
       notify(error.message || 'Passkey registration failed.', { type: 'error' });
     } finally {
       setPasskeyBusy(false);
@@ -110,6 +137,10 @@ const SettingsPasswordPage = () => {
       notify('Passkey removed.', { type: 'success' });
       await loadPasskeys();
     } catch (error) {
+      if (error.code === 'PASSKEY_REAUTH_REQUIRED') {
+        await signInAgainForPasskeys();
+        return;
+      }
       notify(error.message || 'Unable to remove the passkey.', { type: 'error' });
     } finally {
       setPasskeyBusy(false);
@@ -225,6 +256,9 @@ const SettingsPasswordPage = () => {
             </List>
           )}
         </Card>
+      </Box>
+      <Box mt={2}>
+        <AppPasswordsCard onReauthRequired={signInAgainForPasskeys} />
       </Box>
     </>
   );

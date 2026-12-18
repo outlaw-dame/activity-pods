@@ -1,0 +1,15 @@
+{
+  "schema": "paper.hosted-helper-node-review.v1",
+  "major": 22,
+  "reviewedVersion": "22.23.5",
+  "minimumVersion": "22.23.5",
+  "reviewedOn": "2026-12-07",
+  "reviewUntil": "2026-12-09",
+  "releaseUrl": "https://nodejs.org/en/blog/release/v22.23.5",
+  "pendingNotice": {
+    "url": "https://nodejs.org/en/blog/vulnerability/december-2026-security-releases",
+    "scheduledDate": "2026-12-09",
+    "severity": "HIGH"
+  },
+  "releaseAuthorized": false
+}

@@ -1,10 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
 const path = require('node:path');
-const vm = require('node:vm');
-const crypto = require('node:crypto');
 const policy = require('../utils/atproto-managed-repo-proof-policy.mts');
 const { requireWithStubs } = require('./support/require-with-stubs.cjs');
 
@@ -28,6 +25,8 @@ const provisioningStubs = {
   moleculer: { Errors: { MoleculerError } },
   '../../utils/atproto-managed-repo-proof-policy.mts': policy,
   '../../utils/atproto-plc-directory-policy.mts': require('../utils/atproto-plc-directory-policy.mts'),
+  // The real release-mode check: no hosted-staging authorization here, so production stays locked.
+  '../../utils/paper-release-mode.js': require('../utils/paper-release-mode.js'),
   // Routes repository calls to the owning atproto-repo shard; here it records them.
   '../../lib/atproto-repo/repo-router.mts': {
     callRepo: (broker, caller, action, params) => caller.call(`atproto-repo.${action}`, params, { nodeID: 'repo-0' })
@@ -62,25 +61,22 @@ function binding() {
     atSigningKeyRef:'commit-ref', atRotationKeyRef:'rotation-ref' };
 }
 test('raw signup input cannot hide an existing identity behind protocol overrides', () => {
-  const source = fs.readFileSync(path.resolve(__dirname,
-    '../services/unified-account-api.service.js'), 'utf8');
-  const moduleMock = { exports: {} };
-  const factory = vm.runInNewContext('(function(require,module){\n' + source + '\n})',
-    { process, URL, Buffer, console, setTimeout, clearTimeout });
-  factory(name => {
-    if (name === 'crypto') return crypto;
-    if (name === 'moleculer') return { Errors: { MoleculerError } };
-    if (name === './utils/atproto-account-coordinated-signup') {
-      return { coordinatedDisposableSignup: async () => {
-        throw Error('Coordinator must not execute in normalization-only test');
-      } };
-    }
-    if (name === '../utils/unified-identity-policy.mts') {
-      return require('../utils/unified-identity-policy.mts');
-    }
-    throw Error('Unexpected API dependency ' + name);
-  }, moduleMock);
-  const methods = moduleMock.exports.methods;
+  // Loaded with stand-ins for its imports, and any other import fails, as the
+  // vm sandbox this test used before did (crypto is a Node built-in).
+  const { UnifiedAccountApiService: api } = requireWithStubs(
+    path.resolve(__dirname, '../services/unified-account-api.service.mts'), {
+      moleculer: { Errors: { MoleculerError } },
+      './utils/atproto-account-coordinated-signup.mts': {
+        coordinatedDisposableSignup: async () => {
+          throw Error('Coordinator must not execute in normalization-only test');
+        }
+      },
+      '../utils/unified-identity-policy.mts': require('../utils/unified-identity-policy.mts'),
+      // The signed hosted-staging authority; it opens nothing without a
+      // verified authorization, and this test runs without one.
+      '../utils/paper-release-mode.js': require('../utils/paper-release-mode.js')
+    });
+  const methods = api.methods;
   const base = { username:'alice', password:'local_fixture_password',
     protocols:{ atproto:{enabled:true}, activitypub:{enabled:true}, solid:{enabled:true} } };
   for(const shadow of [

@@ -3,6 +3,13 @@
 module.exports = {
   app: {
     action: {
+      adjust_profile_picture: 'Ajuster votre photo de profil',
+      fit_whole_photo: 'Afficher toute la photo',
+      use_photo_as_is: 'Garder la photo telle quelle',
+      use_this_crop: 'Utiliser ce cadrage',
+      zoom_in: 'Zoomer',
+      zoom_out: 'Dézoomer',
+      choose_profile_picture: 'Choisir une photo de profil',
       accept: 'Accepter',
       accept_contact_request: 'Accepter la demande',
       add: 'Ajouter',
@@ -104,10 +111,11 @@ module.exports = {
       private_profile: 'Profil privé',
       private_profile_desc: 'Visible seulement par mes contacts',
       public_profile: 'Profil public',
-      public_profile_desc: 'Visible de tout le monde, sans restriction',
+      public_profile_desc: 'Votre nom, photo et bio, visibles de tout le monde',
       profile_metadata: 'Champs de profil',
       profile_metadata_field: 'Champ',
       author_attribution: "Domaines d'attribution d'auteur",
+      discoverable: 'Découvrable',
       email: 'Adresse mail',
       password: 'Mot de passe',
       addresses: 'Mes adresses',
@@ -178,6 +186,7 @@ module.exports = {
       contact_requests: 'Nouvelles demandes de contact'
     },
     input: {
+      zoom: 'Zoom',
       about_you: 'Quelques mots sur vous',
       message: 'Message',
       atproto_pds_url: 'URL du PDS ATProto',
@@ -201,9 +210,13 @@ module.exports = {
       profile_field_type_link: 'Lien',
       profile_field_value: 'Valeur',
       profile_field_rel_me: 'Utiliser rel=me',
-      author_attribution_domain: 'Domaine autorisé'
+      author_attribution_domain: 'Domaine autorisé',
+      profile_picture: 'Photo de profil'
     },
     helper: {
+      adjust_profile_picture:
+        'Faites glisser la photo pour la déplacer et utilisez le curseur ou pincez pour zoomer. Le cercle montre ce que les autres verront.',
+      profile_picture: 'Touchez le cadre pour choisir une photo sur votre appareil, puis enregistrez.',
       add_contact:
         "Pour faire une demande de mise en relation, vous devez connaître l'identifiant de la personne (au format @bob@serveur.com).",
       user_id: "Entrez l'identifiant de la personne que vous souhaitez contacter",
@@ -239,6 +252,8 @@ module.exports = {
         'Ajoutez des champs de profil comme les pronoms, votre site web ou votre portfolio. Les champs de type lien peuvent utiliser rel=me pour la vérification.',
       author_attribution:
         'Autorisez des sites web à créditer votre profil fediverse dans les aperçus de liens. Entrez des domaines nus comme example.com.',
+      discoverable:
+        "Votre profil peut être suggéré, vos publications publiques peuvent apparaître dans les recherches et les relais peuvent les partager avec d'autres serveurs. Désactivez cette option pour les en exclure.",
       public_profile_view: 'Vous visualisez votre profil public, visible de tout le monde.',
       private_profile_view: 'Vous visualisez votre profil privé, visible seulement de vos contacts.',
       create_group:
@@ -272,6 +287,7 @@ module.exports = {
       cannot_display_resource: 'Pour des raisons de sécurité, cette ressource ne peut être affichée ici'
     },
     notification: {
+      profile_picture_crop_failed: "Cette photo n'a pas pu être recadrée. Réessayez, ou gardez la photo telle quelle.",
       contact_request_accepted: 'Demande de contact acceptée',
       contact_request_ignored: 'Demande de contact ignorée',
       contact_request_rejected: 'Demande de contact refusée',
@@ -289,6 +305,10 @@ module.exports = {
       reset_password_error: "Une erreur s'est produite",
       signup_network_error: 'Erreur réseau. Veuillez réessayer.',
       password_changed: 'Le mot de passe a été changé avec succès',
+      password_changed_sign_in_again:
+        'Votre mot de passe a été changé, vous avez donc été déconnecté partout. Connectez-vous avec votre nouveau mot de passe.',
+      passkey_sign_in_again:
+        'Par sécurité, modifier les clés d’accès ou les mots de passe d’application demande une connexion récente. Reconnectez-vous pour continuer.',
       new_password_error: "Une erreur s'est produite",
       invalid_password: 'Mot de passe incorrect',
       locale_changed: 'La langue a été changée avec succès',
@@ -318,7 +338,7 @@ module.exports = {
       contact_link_copying_failed: 'La copie du lien de contact a échoué. Veuillez le copier manuellement : \n%{link}',
       contact_link_copied: 'Lien de contact copié avec succès',
       already_connected: "Tu es déjà connecté avec la personne qui t'a invité.",
-      profile_metadata_verification_summary: '%{verified} lien(s) vérifié(s) sur %{total}',
+      profile_metadata_verification_summary: '%{verified} lien(s) vérifié(s) sur %{total}'
     },
     atproto_identity: {
       title: 'Identité ATProto',

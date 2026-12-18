@@ -43,7 +43,7 @@ function fixture(options={}){
  const provider=options.provider??'custom-s3';
  const origin=provider==='storj'?'https://gateway.storjshare.io/':endpoint;
  const state={reads:[],mutations:[],retentionReads:0,
-  original:NOW+440*DAY,retention:NOW+440*DAY,deleted:false,
+  original:NOW+(options.retainedDays??440)*DAY,retention:NOW+(options.retainedDays??440)*DAY,deleted:false,
   markers:[],versions:1};
  const reader={config:{maxAttempts:async()=>options.readerAttempts??1},
   send:async cmd=>{
@@ -56,7 +56,7 @@ function fixture(options={}){
    if(name==='GetObjectLockConfigurationCommand')
     return {ObjectLockConfiguration:{ObjectLockEnabled:'Enabled',
      Rule:{DefaultRetention:{Mode:options.governance?'GOVERNANCE':'COMPLIANCE',
-      Days:450}}}};
+      Days:options.defaultDays??450}}}};
    if(name==='ListObjectVersionsCommand')
     return {IsTruncated:!!options.truncated,
      Versions:state.deleted?[]:Array.from({length:state.versions},(_,i)=>({
@@ -126,7 +126,7 @@ function fixture(options={}){
   approvedEndpoint:provider==='custom-s3'?origin:null,
   bucket,reader,adversary:null,
   commands,sample,phase:'preflight',clock:()=>NOW,
-  plannedAdversaryProfile:'dedicated-hostile-principal'};
+  plannedAdversaryProfile:'dedicated-hostile-principal',retentionProfile:options.retentionProfile};
  const observe=()=>probeDisposableS3HostileObjectLock(args);
  const hostile=async approval=>probeDisposableS3HostileObjectLock({
   ...args,phase:'hostile',adversary,explicitApproval:approval});
@@ -373,3 +373,19 @@ test('phase separation is strict; unknown extra profile or approval never enable
  }), 'PORTABLE_WORM_HOSTILE_CONFIG_UNSAFE');
  assert.equal(f.state.mutations.length,0);
 });
+
+ test('30-day capability-only hostile proof binds profile and refuses short or expired sample',async()=>{
+  await withGate(async()=>{
+    const f=fixture({bucket:'paper-worm-disposable',provider:'storj',defaultDays:30,retainedDays:29,retentionProfile:'disposable-30d'});
+    const before=await f.observe();assert.equal(before.schema,'paper.portable-s3.disposable-hostile-retention.v1');
+    assert.equal(before.productionArchiveRetentionVerified,false);assert.equal(f.state.mutations.length,0);
+    const result=await f.hostile('hostile-locked-version:'+before.approvalChallenge);
+    assert.equal(result.releaseAccepted,false);assert.equal(result.productionArchiveRetentionVerified,false);
+    assert.equal(result.exactVersionDeleteRejected,true);assert.equal(result.shorteningRejected,true);assert.equal(f.state.mutations.length,2);
+    const old=fixture({retentionProfile:'archive-400d'});const oldAck=await approval(old);
+    old.args.retentionProfile='disposable-30d';
+    await refused(()=>old.hostile(oldAck),'PORTABLE_WORM_HOSTILE_OPERATOR_APPROVAL_REQUIRED');assert.equal(old.state.mutations.length,0);
+    const near=fixture({defaultDays:30,retainedDays:2,retentionProfile:'disposable-30d'});
+    await refused(()=>near.observe(),'PORTABLE_WORM_HOSTILE_RETENTION_INVALID');assert.equal(near.state.mutations.length,0);
+  });
+ });

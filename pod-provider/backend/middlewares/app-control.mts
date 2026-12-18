@@ -5,6 +5,7 @@ import { arrayOf, hasType, getWebIdFromUri, getParentContainerUri } from '@semap
 import { FULL_ACTIVITY_TYPES, FULL_ACTOR_TYPES } from '@semapps/activitypub';
 import { MIME_TYPES, negotiateTypeMime } from '@semapps/mime-types';
 import { executeAppSparqlQuery } from '../services/utils/app-sparql-sandbox.mts';
+import { isLegacyWholeRegistrationAuthorization } from '../services/utils/sai-v23-policy.mts';
 
 type JsonRecord = Record<string, unknown>;
 
@@ -63,7 +64,9 @@ const getAllowedTypes = async (ctx: AppControlContext, appUri: unknown, podOwner
 
   const types = [...DEFAULT_ALLOWED_TYPES];
   for (const dataAuthorization of dataAuthorizations) {
-    if (arrayOf(dataAuthorization['interop:accessMode']).includes(accessMode)) {
+    // Selected-instance permissions must never expand into a type-wide grant.
+    if (isLegacyWholeRegistrationAuthorization(dataAuthorization) &&
+        arrayOf(dataAuthorization['interop:accessMode']).includes(accessMode)) {
       const shapeUri = await ctx.call('shape-trees.getShapeUri', {
         resourceUri: dataAuthorization['interop:registeredShapeTree']
       });

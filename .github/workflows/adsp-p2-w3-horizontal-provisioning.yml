@@ -164,6 +164,12 @@ jobs:
               exit "$status"
             fi
             node -e "const v=require(process.argv[1]); const n=Number(process.argv[2]); if(v.schema!=='adsp.p2.w3.horizontal-provisioning.v1'||v.ok!==true||v.expectedReplicas!==n||v.observedReplicas!==n||v.observedReplicasBeforeProvisioning!==n||v.observedReplicasAfterBootstrap!==n||!v.webId||!v.outbox) process.exit(1)" "$arm_dir/proof.json" "$replicas"
+            # Other servers must see the actor's key at <actor>#main-key, the keyId Pods sign with
+            # (Mastodon's form; Bonfire and Akkoma require it).
+            web_id="$(node -p "require(process.argv[1]).webId" "$arm_dir/proof.json")"
+            actor_path="$(node -p "new URL(process.argv[1]).pathname" "$web_id")"
+            curl -fsS -H 'Accept: application/activity+json' "http://127.0.0.1:3000${actor_path}" > "$arm_dir/actor-document.json"
+            node -e "const d=require(process.argv[1]); const k=Array.isArray(d.publicKey)?d.publicKey:[d.publicKey]; console.log(JSON.stringify({id:d.id,publicKey:k.map(x=>x&&x.id)})); if(k.length!==1||!k[0]||k[0].id!==process.argv[2]+'#main-key'||typeof k[0].publicKeyPem!=='string') process.exit(1)" "$arm_dir/actor-document.json" "$web_id"
           done
 
       - name: Upload horizontal provisioning evidence

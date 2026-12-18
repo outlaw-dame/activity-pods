@@ -21,6 +21,7 @@ const source = (id, extra) => ({
 
 const brokerWith = sources => ({
   call: jest.fn(async (action, params) => {
+    if (action === 'activitypub.collection.getOwner') return params.collectionUri === `${ALICE}/inbox` ? ALICE : null;
     if (action === 'triplestore.query') return sources.map(ts => ({ resource: { value: ts['@id'] } }));
     if (action === 'ldp.resource.get') return sources.find(ts => ts['@id'] === params.resourceUri) || null;
     throw new Error(`unexpected call ${action}`);
@@ -70,6 +71,23 @@ describe('domain block patterns', () => {
 });
 
 describe('trust evaluator: domain-blocklist sources', () => {
+  test("evaluates the inbox owner's sources, not the verified sender's", async () => {
+    const broker = brokerWith([source('d1', { source: 'bad.example', sourceType: 'domain-blocklist' })]);
+    const ctx = inboxCtx(broker, 'https://bad.example/users/x');
+    ctx.meta.webId = 'https://bad.example/users/x';
+    const result = await evaluateActivity(ctx, 0.9);
+    expect(result).toMatchObject({ recipientWebId: ALICE, shouldBlock: true });
+    const query = broker.call.mock.calls.find(([action]) => action === 'triplestore.query');
+    expect(query[1].dataset).toBe('alice');
+  });
+
+  test('skips an inbox with no local owner', async () => {
+    const broker = brokerWith([source('d1', { source: 'bad.example', sourceType: 'domain-blocklist' })]);
+    const ctx = inboxCtx(broker, 'https://bad.example/users/x');
+    ctx.params.collectionUri = 'https://pod.example/nobody/inbox';
+    expect(await evaluateActivity(ctx, 0.9)).toBeNull();
+  });
+
   test('a domain block applies only to actors on that domain', async () => {
     const broker = brokerWith([source('d1', { source: 'bad.example', sourceType: 'domain-blocklist' })]);
 

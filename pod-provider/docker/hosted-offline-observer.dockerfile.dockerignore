@@ -1,0 +1,11 @@
+**
+!backend/
+!backend/utils/
+!backend/utils/paper-release-mode.js
+!backend/candidates/
+!backend/candidates/atproto-signed-repo-proof/
+!backend/candidates/atproto-signed-repo-proof/dataset-claim-codec.mjs
+!backend/candidates/atproto-signed-repo-proof/dataset-native-local-event.mjs
+!backend/candidates/atproto-signed-repo-proof/dataset-signed-local-observation.mjs
+!backend/candidates/atproto-signed-repo-proof/offline-local-observer.mjs
+!backend/candidates/atproto-signed-repo-proof/offline-local-observer-once.mjs

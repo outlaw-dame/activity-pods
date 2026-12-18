@@ -2,6 +2,7 @@ import { findScopedRecord, exactScopedAppRecords, hasScopedAppIdentity, requireS
 import type { ScopedLookupService } from '../utils/sai-scoped-lookup.mts';
 import { ControlledContainerMixin, arrayOf } from '@semapps/ldp';
 import { MIME_TYPES } from '@semapps/mime-types';
+import { accessAuthorizationRecord } from '../utils/sai-native-records.mts';
 import { beforeSaiMutation } from '../utils/atproto-sai-native-fence.mts';
 import type { SaiMutationContext } from '../utils/atproto-sai-native-fence.mts';
 
@@ -169,16 +170,10 @@ export const AccessAuthorizationsService = {
             accessAuthorizationsUris.push(
               await this.actions.post(
                 {
-                  resource: {
-                    type: 'interop:AccessAuthorization',
-                    'interop:grantedBy': podOwner,
-                    'interop:grantedWith': await ctx.call('auth-agent.getResourceUri', { webId: podOwner }),
-                    'interop:grantedAt': new Date().toISOString(),
-                    'interop:grantee': appUri,
-                    'interop:hasAccessNeedGroup': accessNeedGroupUri,
-                    'interop:hasDataAuthorization': dataAuthorizationsUris,
-                    'apods:hasSpecialRights': specialRightsUris
-                  },
+                  resource: accessAuthorizationRecord({
+                    podOwner, appUri, agentUri: await ctx.call('auth-agent.getResourceUri', { webId: podOwner }),
+                    groupUri: accessNeedGroupUri, dataAuthorizationUris: dataAuthorizationsUris, specialRightsUris
+                  }),
                   contentType: MIME_TYPES.JSON
                 },
                 { parentCtx: ctx }

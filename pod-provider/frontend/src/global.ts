@@ -3,13 +3,13 @@ export {};
 interface GlobalConfig {
   INSTANCE_NAME: string;
   INSTANCE_DESCRIPTION: object;
-  INSTANCE_OWNER: string;
-  INSTANCE_AREA: string;
+  INSTANCE_OWNER: string | null;
+  INSTANCE_AREA: string | null;
   AVAILABLE_LOCALES: string[];
   DEFAULT_LOCALE: string;
   ENABLE_GROUPS: boolean;
   BACKEND_URL: string;
-  MAPBOX_ACCESS_TOKEN: string;
+  MAPBOX_ACCESS_TOKEN: string | null;
   COLOR_PRIMARY: string;
   COLOR_SECONDARY: string;
 }

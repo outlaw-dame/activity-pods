@@ -5,7 +5,7 @@
 // check because Date.parse gave NaN).
 
 const crypto = require('crypto');
-const signingSchema = require('../services/signing.service');
+const signingSchema = require('../services/signing.service.mts').SigningService;
 
 const ACTOR = 'http://localhost:3000/alice';
 const KEY_ID = 'http://localhost:3000/alice#main-key';

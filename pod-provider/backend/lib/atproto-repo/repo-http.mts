@@ -13,6 +13,18 @@
  *   GET  /internal/atproto/repo/listRecords   ?did&collection[&limit&cursor&reverse=true]
  *   GET  /internal/atproto/repo/describeRepo  ?did
  *   GET  /internal/atproto/repo/getRepo       ?did[&since]   streamed application/vnd.ipld.car, header Atproto-Repo-Rev
+ *   GET  /internal/atproto/repo/listRepos     [?limit<=1000&cursor=<did>]  {repos: [{did, head, rev, active, status?}], cursor?}
+ *   GET  /internal/atproto/repo/getRepoStatus ?did   {did, active, status?, rev?}; 404 RepoNotFound
+ *   GET  /internal/atproto/repo/getRecordProof ?did&collection&rkey   application/vnd.ipld.car (the signed commit as
+ *        root, the MST nodes on the record's path and the record block, or the proof of its absence), Atproto-Repo-Rev
+ *   GET  /internal/atproto/repo/events        [?cursor=<seq>&limit=<n<=1000>&wait=<ms<=25000>]  only on the process that
+ *        owns the sequencer (else 503 SequencerUnavailable). Body `application/vnd.atproto.frames`: for each frame with
+ *        seq > cursor, in seq order, a 4-byte big-endian length then the frame (the complete WebSocket message). No
+ *        cursor: from the newest (no backlog). With nothing newer, waits up to `wait` ms for a frame. Headers
+ *        `Atproto-Seq-Head` (latest seq, 0 before any) and `Atproto-Seq-Oldest` (oldest retained, head + 1 when none);
+ *        a cursor from before the oldest retained frame (frames were swept) is answered from the oldest with
+ *        `Atproto-Outdated-Cursor: true`; a cursor above the head is `400 {"error": "FutureCursor"}`. A response holds
+ *        at most `limit` frames (default 500) and about 8 MiB, at least one frame when there is one.
  *
  * Errors are JSON `{error, message}` with the error's HTTP status (XRPC error names where they exist).
  */
@@ -20,13 +32,20 @@ import http from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { internalTokenMatches } from '../internal-bearer-token.mts';
 import type { RepoWriter } from './repo-writer.mts';
+import type { SqliteEventSequencer } from './sequencer.mts';
 
 const PREFIX = '/internal/atproto/repo/';
 export const MAX_HTTP_BODY_BYTES = 4 * 1024 * 1024;
 
+export const FRAMES_CONTENT_TYPE = 'application/vnd.atproto.frames';
+export const MAX_EVENTS_LIMIT = 1000;
+export const MAX_EVENTS_WAIT_MS = 25_000;
+
 export interface RepoHttpOptions {
   writer: RepoWriter;
   token: string;
+  /** The sequencer, on the process that owns it (serves `events`). */
+  sequencer?: SqliteEventSequencer | null;
   maxBodyBytes?: number;
   logger?: { warn: (message: string) => void };
 }
@@ -100,6 +119,63 @@ function query(url: URL, name: string, required = true): string | undefined {
   return value;
 }
 
+/** A non-negative integer query parameter within `max`, or the fallback when absent. */
+function intParam(url: URL, name: string, fallback: number | undefined, max: number): number | undefined {
+  const raw = url.searchParams.get(name);
+  if (raw === null || raw === '') return fallback;
+  if (!/^[0-9]{1,16}$/.test(raw)) throw new HttpError(400, 'InvalidRequest', `${name} must be a non-negative integer`);
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value > max) {
+    throw new HttpError(400, 'InvalidRequest', `${name} must be at most ${max}`);
+  }
+  return value;
+}
+
+/** The `events` endpoint (see the module comment). */
+async function serveEvents(sequencer: SqliteEventSequencer | null | undefined, url: URL, res: ServerResponse) {
+  if (!sequencer) throw new HttpError(503, 'SequencerUnavailable', 'This process does not own the firehose sequencer');
+  const cursor = intParam(url, 'cursor', undefined, Number.MAX_SAFE_INTEGER);
+  const limit = Math.max(1, intParam(url, 'limit', 500, MAX_EVENTS_LIMIT) as number);
+  const wait = intParam(url, 'wait', 0, MAX_EVENTS_WAIT_MS) as number;
+  const start = sequencer.range();
+  if (cursor !== undefined && cursor > start.head) {
+    throw new HttpError(400, 'FutureCursor', 'Cursor is ahead of the latest event');
+  }
+  const after = cursor ?? start.head;
+  let frames = sequencer.read({ after, limit });
+  if (frames.length === 0 && wait > 0) {
+    const abort = new AbortController();
+    const onClose = () => abort.abort();
+    res.on('close', onClose);
+    try {
+      await sequencer.waitForNewer(after, wait, abort.signal);
+    } finally {
+      res.off('close', onClose);
+    }
+    if (res.destroyed) return;
+    frames = sequencer.read({ after, limit });
+  }
+  const range = sequencer.range();
+  const headers: Record<string, string | number> = {
+    'Content-Type': FRAMES_CONTENT_TYPE,
+    'Cache-Control': 'no-store',
+    'Atproto-Seq-Head': String(range.head),
+    'Atproto-Seq-Oldest': String(range.oldest)
+  };
+  // Outdated when frames after the cursor were swept: the first retained one is later than cursor + 1.
+  if (cursor !== undefined && cursor + 1 < range.oldest) headers['Atproto-Outdated-Cursor'] = 'true';
+  const parts: Buffer[] = [];
+  for (const { frame } of frames) {
+    const length = Buffer.alloc(4);
+    length.writeUInt32BE(frame.length, 0);
+    parts.push(length, Buffer.from(frame.buffer, frame.byteOffset, frame.byteLength));
+  }
+  const body = Buffer.concat(parts);
+  headers['Content-Length'] = body.length;
+  res.writeHead(200, headers);
+  res.end(body);
+}
+
 /** Wait until the response can take more data or is gone; leaves no listener behind. */
 function drained(res: ServerResponse): Promise<void> {
   if (res.destroyed) return Promise.resolve();
@@ -134,8 +210,35 @@ export function repoHttpHandler(options: RepoHttpOptions) {
         return;
       }
       if (req.method !== 'GET') throw new HttpError(405, 'MethodNotAllowed', 'Method not allowed');
+      if (method === 'events') {
+        await serveEvents(options.sequencer, url, res);
+        return;
+      }
+      if (method === 'listRepos') {
+        const limit = intParam(url, 'limit', undefined, 1000);
+        sendJson(res, 200, await writer.listRepos({ limit, cursor: query(url, 'cursor', false) }));
+        return;
+      }
       const did = query(url, 'did') as string;
       switch (method) {
+        case 'getRepoStatus':
+          sendJson(res, 200, await writer.getRepoStatus({ did }));
+          return;
+        case 'getRecordProof': {
+          const proof = await writer.getRecordProof({
+            did,
+            collection: query(url, 'collection') as string,
+            rkey: query(url, 'rkey') as string
+          });
+          res.writeHead(200, {
+            'Content-Type': 'application/vnd.ipld.car',
+            'Content-Length': proof.car.length,
+            'Cache-Control': 'no-store',
+            'Atproto-Repo-Rev': proof.rev
+          });
+          res.end(proof.car);
+          return;
+        }
         case 'getHead':
           sendJson(res, 200, await writer.getHead({ did }));
           return;

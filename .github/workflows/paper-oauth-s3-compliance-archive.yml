@@ -14,6 +14,8 @@ on:
       - 'pod-provider/backend/scripts/proof-oauth-s3-independent-custody.mjs'
       - 'pod-provider/backend/scripts/probe-oauth-independent-s3-custody.mjs'
       - 'pod-provider/backend/candidates/oauth-portable-s3-custody-readonly.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-creation-*.mjs'
+      - 'pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-claim-codec.mjs'
       - 'pod-provider/backend/scripts/proof-oauth-portable-s3-custody.mjs'
       - 'pod-provider/backend/scripts/probe-oauth-portable-s3-custody.mjs'
       - 'pod-provider/backend/scripts/probe-storj-cli-readonly.sh'
@@ -150,6 +152,7 @@ jobs:
           node --check pod-provider/backend/scripts/proof-oauth-portable-s3-hostile-lock.mjs
           node pod-provider/backend/scripts/proof-oauth-portable-s3-hostile-lock.mjs
           node pod-provider/backend/scripts/proof-oauth-portable-s3-custody.mjs
+          node --test pod-provider/backend/candidates/atproto-signed-repo-proof/dataset-creation-archive.test.mjs
           if grep -R -nE 'oauth-portable-s3-custody-readonly|probe-oauth-portable-s3-custody|probe-storj-cli-readonly|proof-storj-cli-readonly|oauth-portable-s3-receipt-writer|oauth-portable-s3-writeonce-probe|probe-oauth-portable-s3-writeonce|oauth-portable-s3-hostile-lock-probe|probe-oauth-portable-s3-hostile-lock' pod-provider/backend/services; then
             echo '::error::Do not wire unapproved portable S3 evidence into production'
             exit 1

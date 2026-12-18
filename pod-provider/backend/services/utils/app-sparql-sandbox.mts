@@ -25,6 +25,8 @@
 import path from 'path';
 import { Worker } from 'worker_threads';
 import moleculer from 'moleculer';
+import { isLegacyWholeRegistrationAuthorization } from './sai-v23-policy.mts';
+import { checkedIri, within } from './sai-native-membership.mts';
 
 const { MoleculerError } = moleculer.Errors;
 
@@ -93,6 +95,7 @@ export interface AppSparqlQueryInput {
   query: unknown;
   accept: string;
   config?: SandboxConfig;
+  signal?: AbortSignal;
 }
 type Authorization = Record<string, unknown>;
 
@@ -139,14 +142,22 @@ const asUri = (value: unknown): unknown =>
 
 async function mapWithConcurrency<T>(items: T[], concurrency: number, fn: (item: T) => Promise<void>): Promise<void> {
   let next = 0;
+  let failed = false;
+  let failure: unknown;
   const runners = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
-    while (next < items.length) {
+    while (!failed && next < items.length) {
       const index = next;
       next += 1;
-      await fn(items[index]!);
+      try {
+        await fn(items[index]!);
+      } catch (error) {
+        if (!failed) { failed = true; failure = error; }
+      }
     }
   });
+  // Drain already dispatched checks before releasing caller capacity.
   await Promise.all(runners);
+  if (failed) throw failure;
 }
 
 /**
@@ -169,6 +180,9 @@ export async function listReadableResources(
 
   const containers = new Set<string>();
   for (const authorization of authorizations as Authorization[]) {
+    // Selected-resource and ambiguous grants cannot authorize container enumeration.
+    // The native scoped read path must be implemented separately before enabling them.
+    if (!isLegacyWholeRegistrationAuthorization(authorization)) continue;
     // getForApp already filters on these; re-check so a wrong row cannot widen scope.
     if (asUri(authorization['interop:grantee']) !== appUri) continue;
     if (asUri(authorization['interop:dataOwner']) !== podOwner) continue;
@@ -322,14 +336,17 @@ function evaluateInWorker({
   query,
   chunks,
   rdfFormat,
-  config
+  config,
+  signal
 }: {
   query: string;
   chunks: string[];
   rdfFormat: string;
   config: SandboxConfig;
+  signal?: AbortSignal;
 }): Promise<WorkerResult> {
   return new Promise<WorkerResult>((resolve, reject) => {
+    signal?.throwIfAborted();
     const worker = new Worker(WORKER_PATH, {
       workerData: {
         query,
@@ -346,9 +363,16 @@ function evaluateInWorker({
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      // eslint-disable-next-line @typescript-eslint/no-empty-function -- the worker is being discarded either way
-      worker.terminate().catch(() => {});
-      fn(value);
+      signal?.removeEventListener('abort', onAbort);
+      // Search capacity must not be released while its RDF worker is still
+      // terminating. Legacy direct callers retain their original semantics.
+      if (signal) {
+        void worker.terminate().then(() => fn(value), reject);
+      } else {
+        // eslint-disable-next-line @typescript-eslint/no-empty-function -- the worker is being discarded either way
+        worker.terminate().catch(() => {});
+        fn(value);
+      }
     };
     const timer = setTimeout(
       () =>
@@ -358,6 +382,8 @@ function evaluateInWorker({
         ),
       config.timeoutMs
     );
+    const onAbort = () => settle(reject, signal?.reason ?? new Error('SPARQL query cancelled'));
+    signal?.addEventListener('abort', onAbort, { once: true });
     worker.once('message', (message: WorkerMessage) => {
       if (message.ok) return settle(resolve, message.result);
       const status =
@@ -381,6 +407,7 @@ function evaluateInWorker({
         settle(reject, new MoleculerError(`The SPARQL sandbox exited with code ${code}`, 503, 'SPARQL_SANDBOX_FAILED'));
       }
     });
+    if (signal?.aborted) onAbort();
   });
 }
 
@@ -412,7 +439,7 @@ function shapeResult(result: WorkerResult, accept: string): ShapedResult {
  */
 export async function executeAppSparqlQuery(
   ctx: SandboxContext,
-  { appUri, podOwner, dataset, query, accept, config = readSandboxConfig() }: AppSparqlQueryInput
+  { appUri, podOwner, dataset, query, accept, config = readSandboxConfig(), signal }: AppSparqlQueryInput
 ): Promise<ShapedResult> {
   if (config.mode === 'deny') {
     throw forbidden('SPARQL queries by applications are disabled on this Pod provider (APODS_APP_SPARQL_MODE=deny)');
@@ -430,6 +457,71 @@ export async function executeAppSparqlQuery(
   const { resources, containerOf } = await listReadableResources(ctx, { appUri, podOwner, dataset, config });
   const chunks = resources.length ? await copyReadableTriples(ctx, { dataset, resources, containerOf, config }) : [];
   const rdfFormat = accept === MIME.TURTLE || accept === MIME.TRIPLE ? accept : MIME.JSON;
-  const result = await evaluateInWorker({ query, chunks, rdfFormat, config });
+  const result = await evaluateInWorker({ query, chunks, rdfFormat, config, signal });
   return shapeResult(result, accept);
+}
+
+/** Direct owner search only: a provider policy supplies searchable shape trees,
+ * never arbitrary container URLs from the caller. Resolve current native
+ * registry membership and independently check resource Read as the owner.
+ * No system/operational dataset scan or inherited application permission. */
+export async function listOwnerSearchResources(
+  ctx:SandboxContext,
+  input:{podOwner:string;dataset:string;config:SandboxConfig;shapeTrees:readonly string[]}
+):Promise<ReadableResources>{
+  const {podOwner,dataset,config,shapeTrees}=input;
+  const owner=checkedIri(podOwner);
+  if(!/^[a-z0-9][a-z0-9._-]{0,127}$/u.test(dataset)||['system','settings'].includes(dataset)||
+    !Array.isArray(shapeTrees)||shapeTrees.length<1||shapeTrees.length>32||
+    new Set(shapeTrees).size!==shapeTrees.length)throw forbidden('Owner search scope refused');
+  const opts={meta:{dataset}};
+  const root=within(owner,await ctx.call('solid-storage.getUrl',{webId:owner},opts));
+  const registry=await ctx.call('data-registry.get',{webId:owner},opts) as Authorization|null;
+  if(!registry||!asArray(registry.type??registry['@type']).includes('interop:DataRegistry'))throw forbidden('Owner search scope refused');
+  const registryUri=within(root,asUri(registry));
+  const registrations=asArray(registry['interop:hasDataRegistration']).map(value=>within(root,asUri(value)));
+  if(registrations.length>1024||new Set(registrations).size!==registrations.length)throw forbidden('Owner search scope refused');
+  const registered=new Set(registrations),containers=new Set<string>();
+  for(const shapeTree of shapeTrees){
+    const tree=checkedIri(shapeTree,true);
+    const value=await ctx.call('data-registrations.getByShapeTree',{shapeTreeUri:tree,podOwner:owner},opts);
+    if(value===undefined||value===null)continue;
+    const container=within(root,value);
+    if(!registered.has(container)||container===registryUri||containers.has(container))throw forbidden('Owner search scope refused');
+    containers.add(container);
+  }
+  const containerOf=new Map<string,string>();
+  for(const containerUri of containers){
+    const listing=await ctx.call('ldp.container.getUris',{containerUri,webId:owner},opts);
+    if(!Array.isArray(listing))throw forbidden('Owner search scope refused');
+    for(const value of listing){
+      const resource=within(root,value);
+      if(resource===registryUri||registered.has(resource))throw forbidden('Owner search scope refused');
+      const prior=containerOf.get(resource);
+      if(prior&&prior!==containerUri)throw forbidden('Owner search scope refused');
+      containerOf.set(resource,containerUri);
+      if(containerOf.size>config.maxResources)throw new MoleculerError('Owner search scope too large',413,'SPARQL_SCOPE_TOO_LARGE');
+    }
+  }
+  const resources:string[]=[];
+  await mapWithConcurrency([...containerOf.keys()],config.aclConcurrency,async resourceUri=>{
+    const rights=await ctx.call('webacl.resource.hasRights',{resourceUri,rights:{read:true},webId:owner},opts) as {read?:unknown}|null;
+    if(rights?.read===true)resources.push(resourceUri);
+  });
+  resources.sort();
+  return {resources,containerOf};
+}
+
+/** Internal owner-only bounded snapshot evaluation. The only caller supplies
+ * a fixed typed content query and an independently authenticated direct-owner
+ * admission. Never expose this as a general SPARQL route. */
+export async function executeOwnerSearchSnapshot(ctx:SandboxContext,input:{
+  podOwner:string;dataset:string;config:SandboxConfig;shapeTrees:readonly string[];query:string;signal?:AbortSignal
+}):Promise<ShapedResult>{
+  const {config,query,dataset}=input;
+  if(config.mode!=='filtered'||typeof query!=='string'||!query.trim()||Buffer.byteLength(query)>config.maxQueryBytes)
+    throw forbidden('Owner search scope refused');
+  const readable=await listOwnerSearchResources(ctx,input);
+  const chunks=readable.resources.length?await copyReadableTriples(ctx,{dataset,config,...readable}):[];
+  return shapeResult(await evaluateInWorker({query,chunks,rdfFormat:MIME.JSON,config,signal:input.signal}),MIME.SPARQL_JSON);
 }

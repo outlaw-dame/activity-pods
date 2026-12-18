@@ -14,7 +14,7 @@
 import crypto from 'node:crypto';
 import {Buffer} from 'node:buffer';
 import {setTimeout as sleep} from 'node:timers/promises';
-import {inspectPortableS3ObjectLock,validatePortableS3Endpoint} from
+import {inspectPortableS3ObjectLock,inspectDisposableS3ObjectLock,validatePortableS3Endpoint} from
  './oauth-portable-s3-custody-readonly.mjs';
 
 // Only Storj's exact existing test bucket may omit the random suffix.
@@ -54,11 +54,11 @@ async function singleAttempt(client){
   (await client.config.maxAttempts())===1}
  catch{return false}
 }
-function retainUntil(response,now){
+function retainUntil(response,now,minimumRemainingDays){
  const d=response?.Retention?.RetainUntilDate;
  const t=d instanceof Date?d.getTime():NaN;
  if(response?.Retention?.Mode!=='COMPLIANCE'||!Number.isSafeInteger(t)||
-    t<=now+32*DAY||t>now+3000*DAY)
+    t<=now+minimumRemainingDays*DAY||t>now+3000*DAY)
   fail('PORTABLE_WORM_HOSTILE_RETENTION_INVALID');
  return t;
 }
@@ -68,10 +68,11 @@ function allowedDenial(error){
   ['AccessDenied','Forbidden','InvalidRequest','InvalidArgument',
    'OperationNotAllowed','NotAllowed'].includes(error?.name);
 }
-function approvalHash({provider,endpoint,bucket,sample,retentionUntil,plannedAdversaryProfile}){
+function approvalHash({provider,endpoint,bucket,sample,retentionUntil,plannedAdversaryProfile,retentionProfile}){
  return crypto.createHash('sha256').update(JSON.stringify({
   kind:'paper.portable-s3.hostile-retention-approval.v1',
   provider,endpoint,bucket,plannedAdversaryProfile,
+  ...(retentionProfile==='disposable-30d'?{retentionProfile}:{}),
   key:sample.key,versionId:sample.versionId,
   sha256:sample.sha256,retentionUntil
  })).digest('hex');
@@ -85,10 +86,14 @@ function approvalHash({provider,endpoint,bucket,sample,retentionUntil,plannedAdv
 export async function probeDisposableS3HostileObjectLock({
  provider,endpoint,approvedEndpoint=null,bucket,reader,adversary=null,
  commands,sample,phase='preflight',explicitApproval=null,
- plannedAdversaryProfile,
+ plannedAdversaryProfile,retentionProfile='archive-400d',
  clock=()=>Date.now()
 }={}){
- if(phase!=='preflight'&&phase!=='hostile')
+ const short=retentionProfile==='disposable-30d';
+ const minimumDays=short?30:400,minimumRemainingDays=short?2:32;
+ const inspectArchive=short?inspectDisposableS3ObjectLock:inspectPortableS3ObjectLock;
+ if(!['archive-400d','disposable-30d'].includes(retentionProfile)||
+    (phase!=='preflight'&&phase!=='hostile'))
   fail('PORTABLE_WORM_HOSTILE_CONFIG_UNSAFE');
  if(!disposableBucket(provider,bucket)||!validSample(sample)||
     !PROFILE.test(plannedAdversaryProfile||'')||
@@ -138,15 +143,15 @@ export async function probeDisposableS3HostileObjectLock({
  });
  const config={provider,endpoint,approvedEndpoint,bucket,
   reader:inspectionReader,commands,
-  sample,minRetentionDays:400,minRemainingDays:32,clock:()=>now};
+  sample,minRetentionDays:minimumDays,minRemainingDays:minimumRemainingDays,clock:()=>now};
  async function inspect(){
   let observation;
-  try{observation=await inspectPortableS3ObjectLock(config)}
+  try{observation=await inspectArchive(config)}
   catch{fail('PORTABLE_WORM_HOSTILE_EVIDENCE_UNVERIFIED')}
   if(observation.receiptVerified!==true||
      observation.versionId!==sample.versionId||
      observation.payloadSha256!==sample.sha256||
-     observation.retentionDays<400||
+     observation.retentionDays<minimumDays||
      observation.releaseAccepted!==false)
     fail('PORTABLE_WORM_HOSTILE_EVIDENCE_UNVERIFIED');
  }
@@ -158,14 +163,15 @@ export async function probeDisposableS3HostileObjectLock({
   }catch{fail('PORTABLE_WORM_HOSTILE_READ_UNAVAILABLE')}
  }
  await inspect();
- const original=retainUntil(await getRetention(),now);
+ const original=retainUntil(await getRetention(),now,minimumRemainingDays);
  const challenge=approvalHash({
-  provider,endpoint,bucket,sample,plannedAdversaryProfile,
+  provider,endpoint,bucket,sample,plannedAdversaryProfile,retentionProfile,
   retentionUntil:new Date(original).toISOString()
  });
  if(phase==='preflight')
   return Object.freeze({
-   schema:'paper.portable-s3.hostile-retention.v1',phase,
+   schema:short?'paper.portable-s3.disposable-hostile-retention.v1':'paper.portable-s3.hostile-retention.v1',phase,
+   ...(short?{qualificationScope:'disposable-capability-only',productionArchiveRetentionVerified:false}:{}),
    approvalChallenge:challenge,retentionUntil:new Date(original).toISOString(),
    exactVersionObserved:true,complianceRetentionObserved:true,
    exactVersionDeleteRejected:false,shorteningRejected:false,
@@ -177,10 +183,14 @@ export async function probeDisposableS3HostileObjectLock({
   fail('PORTABLE_WORM_HOSTILE_OPERATOR_APPROVAL_REQUIRED');
  async function recheck(){
   await inspect();
-  const after=retainUntil(await getRetention(),now);
+  const after=retainUntil(await getRetention(),now,minimumRemainingDays);
   if(after!==original)fail('PORTABLE_WORM_HOSTILE_RETENTION_CHANGED');
  }
  async function hostileAttempt(name,args){
+  const admittedAt=clock();
+  if(process.env.PAPER_PORTABLE_WORM_HOSTILE_DISPOSABLE!=='confirmed'||
+     !Number.isSafeInteger(admittedAt)||admittedAt<now||original<=admittedAt+minimumRemainingDays*DAY)
+    fail('PORTABLE_WORM_HOSTILE_OPERATOR_APPROVAL_REQUIRED');
   let rejected=false;
   try{
    await adversary.send(new commands[name]({
@@ -200,7 +210,8 @@ export async function probeDisposableS3HostileObjectLock({
   Retention:{Mode:'COMPLIANCE',RetainUntilDate:new Date(original-DAY)}
  });
  return Object.freeze({
-  schema:'paper.portable-s3.hostile-retention.v1',phase,
+  schema:short?'paper.portable-s3.disposable-hostile-retention.v1':'paper.portable-s3.hostile-retention.v1',phase,
+   ...(short?{qualificationScope:'disposable-capability-only',productionArchiveRetentionVerified:false}:{}),
   approvalChallenge:challenge,retentionUntil:new Date(original).toISOString(),
   exactVersionObserved:true,complianceRetentionObserved:true,
   exactVersionDeleteRejected:true,shorteningRejected:true,

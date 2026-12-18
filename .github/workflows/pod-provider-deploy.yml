@@ -21,6 +21,9 @@ on:
       backend_image: { type: string, required: true }
       frontend_image: { type: string, required: true }
       rollback_on_failure: { type: boolean, required: true }
+      # What the smoke test requires NodeInfo to advertise about new accounts:
+      # 'open' (verified hosted-staging provider), 'closed', or '' (no check).
+      expected_signup: { type: string, required: false, default: '' }
     outputs:
       deployed:
         description: "'true' when the images are live and the smoke test passed"
@@ -30,8 +33,48 @@ permissions:
   contents: read
 
 jobs:
+  gate:
+    name: Check ${{ inputs.environment }} is not about to get newer images
+    # Runs for different merges reach the deploy job in the order their builds finish, not the order of the merges,
+    # so an older merge could deploy last and put older images back (staging, Dec 12). For a merge to master, the
+    # deploy is skipped when master already has a later commit that changes the pod provider: that commit's own run
+    # deploys. The check runs here, before the deploy job joins the environment's concurrency group, so a skipped
+    # older run never takes the place of a newer run that is waiting there.
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      skip: ${{ steps.check.outputs.skip }}
+    steps:
+      - id: check
+        run: |
+          set -euo pipefail
+          if [ "${EVENT}" != push ] || [ "${GIT_REF}" != refs/heads/master ]; then
+            echo "skip=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          compare="$(gh api "repos/${REPO}/compare/${REF}...master")"
+          ahead="$(jq -r '.ahead_by' <<<"${compare}")"
+          newer="$(jq -r '[.files[]?.filename
+                           | select(test("^(pod-provider/(backend|frontend|docker)/|scripts/deploy/|\\.github/workflows/pod-provider-(delivery|deploy)\\.yml$)"))]
+                          | length' <<<"${compare}")"
+          # Only a listed provider change counts: the compare lists at most 300 files, and a long list of other
+          # files is no sign that a newer delivery run exists, so then this run deploys.
+          if [ "${ahead}" -gt 0 ] && [ "${newer}" -gt 0 ]; then
+            echo "::notice::master is ${ahead} commit(s) ahead of ${REF} with pod provider changes; that run deploys instead."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          GIT_REF: ${{ github.ref }}
+          REPO: ${{ github.repository }}
+          REF: ${{ inputs.ref }}
+
   deploy:
     name: Deploy to ${{ inputs.environment }}
+    needs: gate
+    if: needs.gate.outputs.skip != 'true'
     runs-on: ubuntu-latest
     # Worst case: two services at 15 min each, 1.5 min settle check, 10 min smoke
     # test, then a rollback of both.
@@ -97,11 +140,6 @@ jobs:
           [ -n "${SERVICE_BACKEND}" ] || missing+=(var:RAILWAY_SERVICE_POD_BACKEND)
           [ -n "${POD_BASE_URL}" ] || missing+=(var:POD_BASE_URL)
           if [ "${#missing[@]}" -gt 0 ]; then
-            if [ "${TARGET}" = staging ]; then
-              echo "::notice::Staging is not configured yet (${missing[*]}); images were built, nothing was deployed. See docs/deploy/staging-and-production.md"
-              echo "configured=false" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
             echo "::error::${TARGET} is enabled but not configured: ${missing[*]}"
             exit 1
           fi
@@ -154,6 +192,7 @@ jobs:
         env:
           # The first boot on an empty triple store takes longer.
           READY_TIMEOUT_MS: ${{ vars.SMOKE_READY_TIMEOUT_MS || '600000' }}
+          EXPECT_SIGNUP: ${{ inputs.expected_signup }}
 
       - name: Put the earlier images back after a failed smoke test
         # Also runs when the job is cancelled or times out during the smoke test.

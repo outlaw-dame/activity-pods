@@ -8,10 +8,18 @@
 const https = require('node:https');
 const http = require('node:http');
 const fs = require('node:fs');
+const path = require('node:path');
+const { createScopedConsentFixture } = require('./fixtures/sai-scoped-consent-app.cjs');
 
+const { providerOrigin } = require('./fixtures/g1-provider-origin.cjs');
+const providerHost = new URL(providerOrigin()).hostname;
 const port = Number(process.env.G1_E2E_HTTPS_PORT || 3443);
 const { createLocalSignupApp } = require('../candidates/local-signup-app');
 const { appDocument, needDocument, oidcDocument } = createLocalSignupApp(port);
+// This gateway may also be used by other disposable tests on alternate
+// ports; only the exact G1 fixture origin supports scoped consent.
+const fixture = port === 3443 ? createScopedConsentFixture(port, appDocument) : null;
+const fixtureMarker = path.join(path.dirname(process.env.G1_E2E_CERT), 'scoped-consent-fixture', 'active');
 function resource(res, body) {
   res.writeHead(200, {
     'content-type': 'application/ld+json; charset=utf-8',
@@ -38,9 +46,24 @@ const proxy = https.createServer({
           'https://www.w3.org/ns/solid/oidc-context.jsonld') {
         return resource(res, oidcDocument);
       }
-      return resource(res, appDocument);
+      return resource(res, fixture && fs.existsSync(fixtureMarker) ? fixture.appDocument : appDocument);
     }
     if (pathname === '/access-need') return resource(res, needDocument);
+    // The optional Need exists only during the isolated post-enrollment
+    // owner-confirmation proof. No network endpoint can enable this fixture.
+    if (fixture && fs.existsSync(fixtureMarker) && fixture.documents.has(pathname)) {
+      return resource(res, fixture.documents.get(pathname));
+    }
+    // Only the disposable gateway exposes hostile resolver responses.
+    if (pathname === '/resolver-redirect') {
+      res.writeHead(302, { location: '/app' });
+      return res.end();
+    }
+    if (pathname === '/resolver-oversize') return resource(res, ' '.repeat(65537));
+    if (pathname === '/resolver-context') {
+      return resource(res, JSON.stringify({ '@context': 'https://app-e2e.test:' + port + '/untrusted-context',
+        '@id': 'https://app-e2e.test:' + port + pathname }));
+    }
     if (pathname === '/callback') {
       res.writeHead(200, { 'content-type': 'text/plain', 'cache-control': 'no-store' });
       return res.end('Disposable OAuth callback; no session material logged.');
@@ -48,7 +71,7 @@ const proxy = https.createServer({
     res.writeHead(404);
     return res.end();
   }
-  if (host !== 'paper-e2e.test') {
+  if (host !== providerHost) {
     res.writeHead(421);
     return res.end();
   }

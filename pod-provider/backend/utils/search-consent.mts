@@ -15,6 +15,8 @@
  *   normalizeActorSearchConsentForOutput(actor) → actor with normalized fields
  */
 
+import { extractHashtagsFromActivityPubTags, extractHashtagsFromText } from './hashtags.mts';
+
 type JsonRecord = Record<string, unknown>;
 
 export type SearchConsentSource = 'object_searchableBy' | 'actor_searchableBy' | 'actor_indexable' | 'none';
@@ -28,10 +30,14 @@ export interface PublicSearchConsent {
   actorSearchableBy: string[];
   actorIndexable: boolean | null;
   actorIndexableExplicit: boolean;
+  actorDiscoverable?: boolean | null;
+  policyOptOut?: boolean;
 }
 
 export interface PublicSearchConsentOptions {
   attributedToActor?: unknown;
+  /** A provider-owned local actor lookup is required for global indexing. */
+  localActor?: boolean;
 }
 
 export interface IsSearchableByOptions {
@@ -48,7 +54,8 @@ export const TOOT_INDEXABLE_IRI = 'http://joinmastodon.org/ns#indexable';
 export const TOOT_INDEXABLE_SHORT = 'toot:indexable';
 export const TOOT_CONTEXT = {
   toot: 'http://joinmastodon.org/ns#',
-  indexable: TOOT_INDEXABLE_SHORT
+  indexable: TOOT_INDEXABLE_SHORT,
+  discoverable: 'toot:discoverable'
 };
 
 export const toArray = (value: unknown): unknown[] => (Array.isArray(value) ? value : value != null ? [value] : []);
@@ -108,6 +115,22 @@ export const getIndexableValue = (actor: unknown): boolean | null => {
   return null;
 };
 
+export const TOOT_DISCOVERABLE_IRI = 'http://joinmastodon.org/ns#discoverable';
+export const TOOT_DISCOVERABLE_SHORT = 'toot:discoverable';
+
+/** The actor's toot:discoverable, or null when it does not say. */
+export const getDiscoverableValue = (actor: unknown): boolean | null => {
+  const record = asRecord(actor);
+  if (!record) return null;
+
+  const raw = record.discoverable ?? record[TOOT_DISCOVERABLE_IRI] ?? record[TOOT_DISCOVERABLE_SHORT] ?? null;
+
+  if (typeof raw === 'boolean') return raw;
+  if (raw === 'true') return true;
+  if (raw === 'false') return false;
+  return null;
+};
+
 const isActorIncludedIn = (searchableByUris: string[], actorUri: unknown, actorFollowersUri: unknown): boolean => {
   for (const uri of searchableByUris) {
     if (uri === AS_PUBLIC) return true;
@@ -134,12 +157,40 @@ export const isPublicAddressed = (object: unknown): boolean => {
 };
 
 const includesPublic = (searchableBy: string[]): boolean => searchableBy.includes(AS_PUBLIC);
+const SEARCH_OPTOUT_TAGS = new Set(['noindex', 'nosearch', 'nobot', 'nobots', 'noscrape']);
+const isFalse = (value: unknown): boolean => value === false || value === 'false';
+
+/** Local global-index policy only. Do not alter permissioned personal search. */
+export const hasPublicSearchOptOut = (value: unknown): boolean => {
+  const record = asRecord(value);
+  if (!record) return false;
+  if (record.noindex === true || record.noindex === 'true' ||
+      [record.indexable, record[TOOT_INDEXABLE_IRI], record[TOOT_INDEXABLE_SHORT]].some(isFalse)) return true;
+  const tags = extractHashtagsFromActivityPubTags(record.tag);
+  for (const field of ['summary', 'content', 'name']) tags.push(...extractHashtagsFromText(record[field]));
+  return tags.some(tag => SEARCH_OPTOUT_TAGS.has(tag));
+};
 
 export const resolvePublicSearchConsent = (
   object: unknown,
   opts: PublicSearchConsentOptions = {}
 ): PublicSearchConsent => {
   const objectSearchableBy = getSearchableBy(object);
+  const actor = asRecord(opts.attributedToActor);
+  const actorSearchableBy = getSearchableBy(actor);
+  const actorIndexable = getIndexableValue(actor);
+  const actorDiscoverable = getDiscoverableValue(actor);
+  const localDiscoveryDisabled = opts.localActor === true && !!actor &&
+    [actor.discoverable, actor[TOOT_DISCOVERABLE_IRI], actor[TOOT_DISCOVERABLE_SHORT]].some(isFalse);
+  const optOut = hasPublicSearchOptOut(object) || hasPublicSearchOptOut(actor) || localDiscoveryDisabled;
+  if (optOut || (opts.localActor === true && !actor)) {
+    return {
+      raw: [], isPublic: false, explicitlySet: optOut, source: 'none',
+      objectSearchableBy, actorSearchableBy, actorIndexable,
+      actorIndexableExplicit: actorIndexable !== null, actorDiscoverable,
+      ...(optOut ? { policyOptOut: true } : {})
+    };
+  }
   if (objectSearchableBy.length > 0) {
     return {
       raw: objectSearchableBy,
@@ -147,13 +198,13 @@ export const resolvePublicSearchConsent = (
       explicitlySet: true,
       source: 'object_searchableBy',
       objectSearchableBy,
-      actorSearchableBy: [],
-      actorIndexable: null,
-      actorIndexableExplicit: false
+      actorSearchableBy,
+      actorIndexable,
+      actorIndexableExplicit: actorIndexable !== null,
+      actorDiscoverable
     };
   }
 
-  const actorSearchableBy = getSearchableBy(opts.attributedToActor);
   if (actorSearchableBy.length > 0) {
     return {
       raw: actorSearchableBy,
@@ -162,12 +213,12 @@ export const resolvePublicSearchConsent = (
       source: 'actor_searchableBy',
       objectSearchableBy: [],
       actorSearchableBy,
-      actorIndexable: null,
-      actorIndexableExplicit: false
+      actorIndexable,
+      actorIndexableExplicit: actorIndexable !== null,
+      actorDiscoverable
     };
   }
 
-  const actorIndexable = getIndexableValue(opts.attributedToActor);
   if (actorIndexable !== null) {
     return {
       raw: [],
@@ -177,7 +228,8 @@ export const resolvePublicSearchConsent = (
       objectSearchableBy: [],
       actorSearchableBy: [],
       actorIndexable,
-      actorIndexableExplicit: true
+      actorIndexableExplicit: true,
+      actorDiscoverable
     };
   }
 
@@ -189,7 +241,8 @@ export const resolvePublicSearchConsent = (
     objectSearchableBy: [],
     actorSearchableBy: [],
     actorIndexable: null,
-    actorIndexableExplicit: false
+    actorIndexableExplicit: false,
+    actorDiscoverable
   };
 };
 
@@ -307,17 +360,45 @@ export const normalizeSearchableByForOutput = (value: unknown): string | string[
   return normalized.length === 1 ? normalized[0] : normalized;
 };
 
-export const normalizeActorSearchConsentForOutput = <T,>(actor: T): T | JsonRecord => {
+export interface ActorSearchConsentOutputOptions {
+  /**
+   * The actor is one of this provider's own accounts. Our accounts are discoverable unless their owner turned the
+   * Discoverable setting off (opt-out), so a missing indexable / discoverable reads as true. Remote actors keep
+   * FEP-5feb's default: missing consent is not indexable.
+   */
+  local?: boolean;
+}
+
+export const normalizeActorSearchConsentForOutput = <T,>(
+  actor: T,
+  opts: ActorSearchConsentOutputOptions = {}
+): T | JsonRecord => {
   const record = asRecord(actor);
   if (!record) return actor;
 
   const searchableBy = getSearchableBy(record);
-  const indexable = getIndexableValue(record);
+  const storedIndexable = getIndexableValue(record);
+  const storedDiscoverable = getDiscoverableValue(record);
+  // For our own accounts, Discoverable off also turns indexing off, so the one setting keeps the account out of
+  // search, directories and relays. A remote actor's two values are taken as they are.
+  let indexable = storedIndexable;
+  if (opts.local === true) {
+    if (storedDiscoverable === false) indexable = false;
+    else if (storedIndexable === null && searchableBy.length === 0) indexable = true;
+  }
+  const discoverable = storedDiscoverable !== null ? storedDiscoverable : opts.local === true ? true : null;
   const nextRecord: JsonRecord = { ...record };
 
   delete nextRecord[SEARCHABLE_BY_IRI];
   delete nextRecord[TOOT_INDEXABLE_IRI];
   delete nextRecord[TOOT_INDEXABLE_SHORT];
+  delete nextRecord[TOOT_DISCOVERABLE_IRI];
+  delete nextRecord[TOOT_DISCOVERABLE_SHORT];
+  if (discoverable !== null) {
+    nextRecord.discoverable = discoverable;
+  } else {
+    delete nextRecord.discoverable;
+  }
 
   if (searchableBy.length > 0) {
     nextRecord.searchableBy = normalizeSearchableByForOutput(searchableBy);
@@ -337,11 +418,23 @@ export const normalizeActorSearchConsentForOutput = <T,>(actor: T): T | JsonReco
   if (searchableBy.length > 0 && !contextIncludesFep268d(enriched['@context'])) {
     enriched = withContextEntry(enriched, FEP_268D_CONTEXT);
   }
-  if (typeof enriched.indexable === 'boolean' && !contextIncludesTootIndexable(enriched['@context'])) {
+  if (
+    (typeof enriched.indexable === 'boolean' && !contextIncludesTootIndexable(enriched['@context'])) ||
+    (typeof enriched.discoverable === 'boolean' && !contextDefinesDiscoverable(enriched['@context']))
+  ) {
     enriched = withContextEntry(enriched, TOOT_CONTEXT);
   }
 
   return enriched;
+};
+
+const contextDefinesDiscoverable = (value: unknown): boolean => {
+  if (Array.isArray(value)) return value.some(entry => contextDefinesDiscoverable(entry));
+  const record = asRecord(value);
+  if (!record) return false;
+  const term = record.discoverable;
+  const id = asRecord(term)?.['@id'] ?? term;
+  return id === TOOT_DISCOVERABLE_SHORT || id === TOOT_DISCOVERABLE_IRI;
 };
 
 export const deriveDefaultSearchableBy = (object: unknown): unknown => {

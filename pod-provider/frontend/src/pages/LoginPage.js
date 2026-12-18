@@ -23,6 +23,7 @@ import SignupConsent from './SignupConsent';
 import Header from '../common/Header';
 import { signInWithPasskey } from '../utils/passkeys';
 import { resolveLoginReturn } from './loginNavigationPolicy.mjs';
+import { SIGNED_OUT_NOTICE_KEY } from '../utils/signedOutNotice';
 
 // ─── Shared layout wrapper ────────────────────────────────────────────────────
 
@@ -177,6 +178,9 @@ const SignUpForm = ({ onSignup, interactionId, redirectTarget, verifiedTransacti
   const [username, setUsername] = useState('');
   const [email, setEmail] = useState('');
   const [invitation, setInvitation] = useState('');
+  // Invitation-only signup: the provider says so in its NodeInfo metadata.
+  const [invitationRequired, setInvitationRequired] = useState(false);
+  const [invitationCode, setInvitationCode] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -187,6 +191,29 @@ const SignUpForm = ({ onSignup, interactionId, redirectTarget, verifiedTransacti
   const [suggestions, setSuggestions] = useState([]);
   const abortRef = useRef(null);
 
+
+  // ── Does this provider require an invitation code? (NodeInfo metadata) ──────
+  useEffect(() => {
+    if (verifiedTransaction || !CONFIG.BACKEND_URL) return undefined;
+    const controller = new AbortController();
+    const backendOrigin = new URL(CONFIG.BACKEND_URL).origin;
+    fetch(urlJoin(CONFIG.BACKEND_URL, '.well-known/nodeinfo'), { signal: controller.signal, redirect: 'error' })
+      .then(res => (res.ok ? res.json() : null))
+      .then(links => {
+        const href = links?.links?.find(link => /\/ns\/schema\/2\.[01]$/.test(link?.rel || ''))?.href;
+        // Only the provider's own NodeInfo document is read.
+        if (!href || new URL(href, backendOrigin).origin !== backendOrigin) return null;
+        return fetch(new URL(href, backendOrigin).href, { signal: controller.signal, redirect: 'error' })
+          .then(res => (res.ok ? res.json() : null));
+      })
+      .then(nodeinfo => {
+        if (!controller.signal.aborted) setInvitationRequired(nodeinfo?.metadata?.invitationRequired === true);
+      })
+      .catch(() => {
+        // The server is the final arbiter: it answers SIGNUP_INVITATION_REQUIRED when a code is needed.
+      });
+    return () => controller.abort();
+  }, [verifiedTransaction]);
 
   // ── Debounced real-time availability check ────────────────────────────────
   useEffect(() => {
@@ -266,6 +293,12 @@ const SignUpForm = ({ onSignup, interactionId, redirectTarget, verifiedTransacti
       errs.username = 'Username not available';
     }
     if (!password || password.length < 8) errs.password = 'Password must be at least 8 characters';
+    if (invitationRequired && !verifiedTransaction && !invitationCode.trim()) {
+      errs.invitationCode = 'An invitation code is required to sign up here';
+    } else if (invitationRequired && !verifiedTransaction && /^[0-9A-HJKMNP-TV-Z]{26}$/.test(invitationCode.trim())) {
+      // An invitation's id (a 26-character ULID) is shown next to its code, but only the code admits a signup.
+      errs.invitationCode = "That's the invitation's id, not its code. Paste the longer code instead.";
+    }
     return errs;
   };
 
@@ -300,13 +333,23 @@ const SignUpForm = ({ onSignup, interactionId, redirectTarget, verifiedTransacti
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(verifiedTransaction
           ? { browserSignupTransaction: true, ...account }
-          : { username, email, password, 'schema:knowsLanguage': locale })
+          : {
+              // Accounts take lowercase usernames only, and the availability check already compares in lowercase.
+              username: username.trim().toLowerCase(),
+              email,
+              password,
+              'schema:knowsLanguage': locale,
+              ...(invitationCode.trim() ? { invitationCode: invitationCode.trim() } : {})
+            })
       });
 
       if (!res.ok) {
         const data = await res.json().catch(() => ({}));
         const msg = data?.message || data?.error || 'Sign-up failed. Please try again.';
-        if (msg.toLowerCase().includes('username')) setErrors({ username: msg });
+        if (data?.type === 'SIGNUP_INVITATION_REQUIRED' || data?.type === 'SIGNUP_INVITATION_INVALID') {
+          setInvitationRequired(true);
+          setErrors({ invitationCode: msg });
+        } else if (msg.toLowerCase().includes('username')) setErrors({ username: msg });
         else if (msg.toLowerCase().includes('email')) setErrors({ email: msg });
         else notify(msg, { type: 'error' });
         return;
@@ -445,6 +488,34 @@ const SignUpForm = ({ onSignup, interactionId, redirectTarget, verifiedTransacti
           }}
         />
 
+        {invitationRequired && !verifiedTransaction && (
+          <>
+            <Typography sx={{ fontSize: 12, fontWeight: 600, color: '#333', mb: 0.75 }}>Invitation code</Typography>
+            {/* A plain text field: as a second password field, browsers (Safari's suggested strong password,
+                password managers) fill it with the new account's password, and the masked value hides that. */}
+            <TextField
+              fullWidth
+              size="small"
+              type="text"
+              name="invitation-code"
+              placeholder="Invitation code"
+              value={invitationCode}
+              onChange={e => setInvitationCode(e.target.value)}
+              error={!!errors.invitationCode}
+              helperText={errors.invitationCode || 'This provider is invitation-only. Paste the code its operator gave you.'}
+              sx={{ ...fieldSx, mb: 2 }}
+              inputProps={{
+                'aria-label': 'Invitation code',
+                autoComplete: 'off',
+                autoCapitalize: 'none',
+                autoCorrect: 'off',
+                spellCheck: false,
+                'data-1p-ignore': true,
+                'data-lpignore': 'true'
+              }}
+            />
+          </>
+        )}
         {verifiedTransaction && <TextField label="Local signup invitation" type="password" fullWidth
           autoComplete="off" size="small" value={invitation} onChange={event => setInvitation(event.target.value)}
           helperText="Enter the invitation from your local provider, or leave blank if already verified."
@@ -494,6 +565,23 @@ const LogInForm = ({ onLogin, interactionId, redirectTarget }) => {
   const [loading, setLoading] = useState(false);
   const [passkeyLoading, setPasskeyLoading] = useState(false);
   const [passwordError, setPasswordError] = useState('');
+
+  // A password change ends every sign-in, this one included, and changing passkeys needs a recent sign-in; the
+  // settings page leaves a note to show here.
+  useEffect(() => {
+    try {
+      const notice = window.sessionStorage.getItem(SIGNED_OUT_NOTICE_KEY);
+      if (notice === 'password_changed') {
+        window.sessionStorage.removeItem(SIGNED_OUT_NOTICE_KEY);
+        notify('app.notification.password_changed_sign_in_again', { type: 'info' });
+      } else if (notice === 'passkey_reauth') {
+        window.sessionStorage.removeItem(SIGNED_OUT_NOTICE_KEY);
+        notify('app.notification.passkey_sign_in_again', { type: 'info' });
+      }
+    } catch (_error) {
+      // Storage may be unavailable (private mode); the form still works.
+    }
+  }, [notify]);
 
   const normalizeIdentifier = value => {
     const raw = String(value || '').trim();
@@ -683,12 +771,246 @@ const LogInForm = ({ onLogin, interactionId, redirectTarget }) => {
         </Box>
 
         <Box sx={{ display: 'flex', justifyContent: 'center', gap: 1 }}>
-          <Link to="/reset-password" style={{ color: '#aaa', fontSize: 13, textDecoration: 'none' }}>
+          <Link to="/login?reset_password=1" style={{ color: '#aaa', fontSize: 13, textDecoration: 'none' }}>
             Reset password
           </Link>
           <Typography sx={{ color: '#aaa', fontSize: 13 }}>·</Typography>
           <Link to={signupHref} style={{ color: '#aaa', fontSize: 13, textDecoration: 'none' }}>
             Sign-Up
+          </Link>
+        </Box>
+      </Paper>
+    </PageShell>
+  );
+};
+
+// ─── Password reset ───────────────────────────────────────────────────────────
+
+const primaryButtonSx = {
+  backgroundColor: '#5B57E5',
+  color: '#fff',
+  borderRadius: 50,
+  textTransform: 'none',
+  fontWeight: 600,
+  fontSize: 13,
+  py: 1.1,
+  boxShadow: 'none',
+  '&:hover': { backgroundColor: '#4a46d4', boxShadow: 'none' }
+};
+
+const cardSx = {
+  width: '100%',
+  maxWidth: 380,
+  borderRadius: '18px',
+  p: '32px 36px 28px',
+  backgroundColor: '#fff',
+  boxShadow: '0 4px 32px rgba(0,0,0,0.08)'
+};
+
+const RESET_MIN_PASSWORD_LENGTH = 8;
+
+async function postAuth(pathname, body) {
+  const response = await fetch(urlJoin(CONFIG.BACKEND_URL, pathname), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body)
+  });
+  if (response.ok) return null;
+  let type = '';
+  try {
+    type = (await response.json())?.type || '';
+  } catch {
+    // An answer without JSON keeps the generic message.
+  }
+  return { status: response.status, type };
+}
+
+const ResetRequestForm = () => {
+  const [email, setEmail] = useState('');
+  const [loading, setLoading] = useState(false);
+  const [sent, setSent] = useState(false);
+  const [error, setError] = useState('');
+
+  const handleSubmit = async e => {
+    e.preventDefault();
+    if (!email.trim().includes('@')) {
+      setError('Enter the email address of your account.');
+      return;
+    }
+    setError('');
+    setLoading(true);
+    try {
+      const failure = await postAuth('auth/reset_password', { email: email.trim() });
+      if (failure) setError('We could not send the link just now. Try again in a few minutes.');
+      else setSent(true);
+    } catch {
+      setError('We could not reach the server. Check your connection and try again.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <PageShell titleKey="app.titles.login">
+      <Paper elevation={0} component="form" onSubmit={handleSubmit} sx={cardSx}>
+        <Typography sx={{ fontWeight: 700, fontSize: 26, color: '#1a1a1a', mb: 0.5 }}>Reset password</Typography>
+        {sent ? (
+          <Typography sx={{ fontSize: 14, color: '#444', mb: 3 }}>
+            If an account uses that address, we have emailed it a link to set a new password. The link works once,
+            for one hour.
+          </Typography>
+        ) : (
+          <>
+            <Typography sx={{ fontSize: 13, color: '#888', mb: 3 }}>
+              We will email you a link to set a new password.
+            </Typography>
+            <Typography sx={{ fontSize: 12, fontWeight: 600, color: '#333', mb: 0.75 }}>E-Mail Address</Typography>
+            <TextField
+              fullWidth
+              size="small"
+              type="email"
+              placeholder="you@example.org"
+              value={email}
+              onChange={e => setEmail(e.target.value)}
+              error={!!error}
+              helperText={error}
+              sx={error ? { ...errorFieldSx, mb: 3 } : { ...fieldSx, mb: 3 }}
+              inputProps={{ 'aria-label': 'E-Mail' }}
+              autoComplete="email"
+            />
+            <Button type="submit" fullWidth variant="contained" disabled={loading} sx={{ ...primaryButtonSx, mb: 2 }}>
+              {loading ? <CircularProgress size={18} sx={{ color: '#fff' }} /> : 'Email me a link'}
+            </Button>
+          </>
+        )}
+        <Box sx={{ display: 'flex', justifyContent: 'center' }}>
+          <Link to="/login" style={{ color: '#aaa', fontSize: 13, textDecoration: 'none' }}>
+            Back to log-in
+          </Link>
+        </Box>
+      </Paper>
+    </PageShell>
+  );
+};
+
+const NewPasswordForm = ({ token }) => {
+  const navigate = useNavigate();
+  const notify = useNotify();
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [confirm, setConfirm] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+  const [linkInvalid, setLinkInvalid] = useState(false);
+
+  // Take the token out of the address bar, so it is not kept in history or sent on as a referrer.
+  useEffect(() => {
+    if (typeof window !== 'undefined' && window.history?.replaceState) {
+      window.history.replaceState(window.history.state, '', '/login?new_password=true');
+    }
+  }, []);
+
+  const handleSubmit = async e => {
+    e.preventDefault();
+    if (!email.trim().includes('@')) return setError('Enter the email address of your account.');
+    if (password.length < RESET_MIN_PASSWORD_LENGTH) {
+      return setError(`The password needs at least ${RESET_MIN_PASSWORD_LENGTH} characters.`);
+    }
+    if (password !== confirm) return setError('The two passwords are not the same.');
+    setError('');
+    setLoading(true);
+    try {
+      const failure = await postAuth('auth/new_password', { email: email.trim(), token, password });
+      if (!failure) {
+        notify('Your password is set. You can log in now.', { type: 'success' });
+        navigate('/login', { replace: true });
+        return;
+      }
+      if (failure.type === 'PASSWORD_RESET_INVALID') {
+        setLinkInvalid(true);
+        setError('This link is invalid or has expired, or the email address is not the one it was sent to.');
+      } else if (failure.type === 'PASSWORD_RESET_WEAK_PASSWORD') {
+        setError(`The password needs at least ${RESET_MIN_PASSWORD_LENGTH} characters.`);
+      } else {
+        setError('We could not set the password just now. Try again in a few minutes.');
+      }
+    } catch {
+      setError('We could not reach the server. Check your connection and try again.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const passwordAdornment = {
+    endAdornment: (
+      <InputAdornment position="end">
+        <IconButton size="small" onClick={() => setShowPassword(v => !v)} edge="end" tabIndex={-1}>
+          {showPassword ? <VisibilityOff fontSize="small" /> : <Visibility fontSize="small" />}
+        </IconButton>
+      </InputAdornment>
+    )
+  };
+
+  return (
+    <PageShell titleKey="app.titles.login">
+      <Paper elevation={0} component="form" onSubmit={handleSubmit} sx={cardSx}>
+        <Typography sx={{ fontWeight: 700, fontSize: 26, color: '#1a1a1a', mb: 0.5 }}>Set a new password</Typography>
+        <Typography sx={{ fontSize: 13, color: '#888', mb: 3 }}>Use the email address the link was sent to.</Typography>
+
+        <Typography sx={{ fontSize: 12, fontWeight: 600, color: '#333', mb: 0.75 }}>E-Mail Address</Typography>
+        <TextField
+          fullWidth
+          size="small"
+          type="email"
+          value={email}
+          onChange={e => setEmail(e.target.value)}
+          sx={{ ...fieldSx, mb: 2 }}
+          inputProps={{ 'aria-label': 'E-Mail' }}
+          autoComplete="email"
+        />
+
+        <Typography sx={{ fontSize: 12, fontWeight: 600, color: '#333', mb: 0.75 }}>New password</Typography>
+        <TextField
+          fullWidth
+          size="small"
+          type={showPassword ? 'text' : 'password'}
+          value={password}
+          onChange={e => setPassword(e.target.value)}
+          sx={{ ...fieldSx, mb: 2 }}
+          inputProps={{ 'aria-label': 'New password' }}
+          autoComplete="new-password"
+          InputProps={passwordAdornment}
+        />
+
+        <Typography sx={{ fontSize: 12, fontWeight: 600, color: '#333', mb: 0.75 }}>Repeat the new password</Typography>
+        <TextField
+          fullWidth
+          size="small"
+          type={showPassword ? 'text' : 'password'}
+          value={confirm}
+          onChange={e => setConfirm(e.target.value)}
+          error={!!error}
+          helperText={error}
+          sx={error ? { ...errorFieldSx, mb: 3 } : { ...fieldSx, mb: 3 }}
+          inputProps={{ 'aria-label': 'Repeat the new password' }}
+          autoComplete="new-password"
+        />
+
+        <Button type="submit" fullWidth variant="contained" disabled={loading} sx={{ ...primaryButtonSx, mb: 2 }}>
+          {loading ? <CircularProgress size={18} sx={{ color: '#fff' }} /> : 'Set password'}
+        </Button>
+        <Box sx={{ display: 'flex', justifyContent: 'center', gap: 1 }}>
+          {linkInvalid && (
+            <>
+              <Link to="/login?reset_password=1" style={{ color: '#5B57E5', fontSize: 13, textDecoration: 'none' }}>
+                Send a new link
+              </Link>
+              <Typography sx={{ color: '#aaa', fontSize: 13 }}>·</Typography>
+            </>
+          )}
+          <Link to="/login" style={{ color: '#aaa', fontSize: 13, textDecoration: 'none' }}>
+            Back to log-in
           </Link>
         </Box>
       </Paper>
@@ -703,6 +1025,11 @@ const LoginPage = () => {
   const interactionId = searchParams.get('interaction_id');
   const isSignup = searchParams.get('signup') !== null;
   const redirectTarget = searchParams.get('redirect') || '/network';
+
+  // The reset email links to /login?new_password=true&token=… (SemApps' mail template).
+  const resetToken = searchParams.get('token');
+  if (searchParams.get('new_password') === 'true' && resetToken) return <NewPasswordForm token={resetToken} />;
+  if (searchParams.get('reset_password') !== null) return <ResetRequestForm />;
 
   if (searchParams.get('enrollment') === '1') return <PageShell titleKey="app.titles.signup"><SignupConsent resumeInteraction={searchParams.get('resume') === '1'} /></PageShell>;
 

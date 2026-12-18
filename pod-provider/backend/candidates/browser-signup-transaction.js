@@ -1,4 +1,5 @@
 'use strict';
+const { isHostedStaging } = require('../utils/paper-release-mode');
 
 const crypto = require('node:crypto');
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
@@ -8,6 +9,7 @@ function refuse() {
   throw Object.assign(new Error('Signup transaction unavailable'), { retryable: false });
 }
 function gate() {
+  if (isHostedStaging()) return;
   if (
     process.env.NODE_ENV !== 'test' ||
     process.env.PAPER_ACCOUNTS_DISPOSABLE !== 'confirmed' ||

@@ -1,8 +1,9 @@
 'use strict';
+const { isHostedStaging } = require('../utils/paper-release-mode');
 
 const crypto = require('node:crypto');
-const api = require('../services/unified-account-api.service').methods;
-const { fingerprint } = require('../services/utils/atproto-account-coordinated-signup');
+const api = require('../services/unified-account-api.service.mts').UnifiedAccountApiService.methods;
+const { fingerprint } = require('../services/utils/atproto-account-coordinated-signup.mts');
 const { MAX_SIGNUP_CHALLENGE_BYTES } = require('../services/utils/signup-challenge.mts');
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const purpose = 'activitypods:local-browser-signup-invitation:v1';
@@ -11,6 +12,7 @@ function refuse() {
   throw Object.assign(new Error('Local signup verification refused'), { retryable: false });
 }
 function gate(env) {
+  if (env === process.env && isHostedStaging()) return;
   if (
     env.NODE_ENV !== 'test' ||
     env.APODS_ACCOUNT_COORDINATOR_DISPOSABLE !== 'confirmed' ||

@@ -19,6 +19,7 @@ on:
       - 'pod-provider/backend/scripts/proof-app-sparql-store-queries.js'
       - 'pod-provider/backend/scripts/proof-collective-fuseki.js'
       - 'pod-provider/backend/scripts/proof-collective-consent-fence.js'
+      - 'pod-provider/backend/scripts/proof-sai-resource-atomicity.js'
       # postinstall runs these, and they change the SemApps code the proofs exercise
       - 'pod-provider/backend/scripts/patch-semapps-*.js'
       - 'pod-provider/backend/package.json'
@@ -80,8 +81,15 @@ jobs:
           git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
           git config --global url."https://github.com/".insteadOf "git@github.com:"
           sed -i 's#ssh://git@github.com/#https://github.com/#g; s#git+ssh://git@github.com/#git+https://github.com/#g; s#git@github.com:#https://github.com/#g' yarn.lock
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends libvips-dev pkg-config build-essential python3
+          # A partial apt index must not be accepted as a successful refresh.
+          for attempt in 1 2 3; do
+            if sudo apt-get -o Acquire::Retries=2 -o APT::Update::Error-Mode=any update && \
+              sudo apt-get -o Acquire::Retries=2 install -y --no-install-recommends libvips-dev pkg-config build-essential python3; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then exit 1; fi
+            sleep $(( 5 * attempt * attempt ))
+          done
           for attempt in 1 2 3; do
             yarn install && exit 0
             [ "$attempt" -eq 3 ] && exit 1
@@ -135,6 +143,9 @@ jobs:
           node scripts/proof-collective-fuseki.js prepare
           node scripts/proof-collective-consent-fence.js prepare
 
+      - name: Atomic SAI resource mutation primitive
+        run: node scripts/proof-sai-resource-atomicity.js prepare
+
       - name: Replace the store container, keeping only the data folder
         # A new container, not a restart: a restart would keep the old container's own layer and the image's
         # anonymous volume, so the writes could survive without ever reaching the data folder.
@@ -160,6 +171,9 @@ jobs:
           node scripts/proof-collective-fuseki.js verify
           node scripts/proof-collective-consent-fence.js verify
 
+      - name: Verify atomic SAI mutation after store replacement
+        run: node scripts/proof-sai-resource-atomicity.js verify
+
       - name: Store logs on failure
         if: failure()
         run: docker logs --tail 250 store || true
@@ -174,9 +188,27 @@ jobs:
     # predate the mirror are copied while traffic writes to them, Pods are created and deleted mid-run, and the
     # Oxigraph container is restarted mid-run so that mirrored writes fail and the sweep has to repair them. Fails
     # unless every Pod is identical on both stores at the end and no compared read differed.
-    name: Mirror from Fuseki to our Oxigraph
+    # The second direction is the staging cutover: our Oxigraph becomes the primary and Fuseki keeps every write as
+    # the mirror, so switching back is one setting. Same traffic, same restart of the mirror mid-run, same checks.
+    name: Mirror from ${{ matrix.direction.primary }} to ${{ matrix.direction.mirror }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        direction:
+          - primary: Fuseki
+            mirror: our Oxigraph
+            primary_image: semapps/jena-fuseki-webacl
+            primary_data: /fuseki
+            mirror_image: activitypods-oxigraph:check
+            mirror_data: /data
+          - primary: our Oxigraph
+            mirror: Fuseki
+            primary_image: activitypods-oxigraph:check
+            primary_data: /data
+            mirror_image: semapps/jena-fuseki-webacl
+            mirror_data: /fuseki
     env:
       PRIMARY_URL: http://127.0.0.1:3040/
       MIRROR_URL: http://127.0.0.1:3041/
@@ -203,8 +235,15 @@ jobs:
           git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
           git config --global url."https://github.com/".insteadOf "git@github.com:"
           sed -i 's#ssh://git@github.com/#https://github.com/#g; s#git+ssh://git@github.com/#git+https://github.com/#g; s#git@github.com:#https://github.com/#g' yarn.lock
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends libvips-dev pkg-config build-essential python3
+          # A partial apt index must not be accepted as a successful refresh.
+          for attempt in 1 2 3; do
+            if sudo apt-get -o Acquire::Retries=2 -o APT::Update::Error-Mode=any update && \
+              sudo apt-get -o Acquire::Retries=2 install -y --no-install-recommends libvips-dev pkg-config build-essential python3; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then exit 1; fi
+            sleep $(( 5 * attempt * attempt ))
+          done
           for attempt in 1 2 3; do
             yarn install && exit 0
             [ "$attempt" -eq 3 ] && exit 1
@@ -228,15 +267,24 @@ jobs:
           tags: activitypods-oxigraph:check
           cache-from: type=gha,scope=oxigraph
 
-      - name: Start Fuseki (primary) and our Oxigraph (mirror)
+      - name: Verify Oxigraph interrupted dataset creation and reopen
+        working-directory: .
+        run: pod-provider/oxigraph/smoke-test.sh activitypods-oxigraph:check
+
+      - name: Start ${{ matrix.direction.primary }} (primary) and ${{ matrix.direction.mirror }} (mirror)
+        env:
+          PRIMARY_IMAGE: ${{ matrix.direction.primary_image }}
+          PRIMARY_DATA: ${{ matrix.direction.primary_data }}
+          MIRROR_IMAGE: ${{ matrix.direction.mirror_image }}
+          MIRROR_DATA: ${{ matrix.direction.mirror_data }}
         run: |
           set -euo pipefail
-          mkdir -p /tmp/mirror-fuseki /tmp/mirror-oxigraph
+          mkdir -p /tmp/mirror-primary /tmp/mirror-target
           docker run --detach --name mirror-primary --ulimit nofile=1048576:1048576 -e ADMIN_PASSWORD="$PRIMARY_PASSWORD" \
-            -v /tmp/mirror-fuseki:/fuseki --publish 127.0.0.1:3040:3030 semapps/jena-fuseki-webacl
+            -v /tmp/mirror-primary:"$PRIMARY_DATA" --publish 127.0.0.1:3040:3030 "$PRIMARY_IMAGE"
           # A volume, so that the restart mid-run keeps the mirror's data, as a real restart would
           docker run --detach --name mirror-target --ulimit nofile=1048576:1048576 -e ADMIN_PASSWORD="$MIRROR_PASSWORD" \
-            -v /tmp/mirror-oxigraph:/data --publish 127.0.0.1:3041:3030 activitypods-oxigraph:check
+            -v /tmp/mirror-target:"$MIRROR_DATA" --publish 127.0.0.1:3041:3030 "$MIRROR_IMAGE"
           FUSEKI_URL=http://127.0.0.1:3040 FUSEKI_PASSWORD="$PRIMARY_PASSWORD" WAIT_SECONDS=120 ../scripts/fuseki-bootstrap.sh
           FUSEKI_URL=http://127.0.0.1:3041 FUSEKI_PASSWORD="$MIRROR_PASSWORD" WAIT_SECONDS=120 ../scripts/fuseki-bootstrap.sh
 
@@ -246,6 +294,7 @@ jobs:
           SECONDS: '120'
           WORKERS: '16'
           MIRROR_CONTAINER: mirror-target
+          DIRECTION: ${{ matrix.direction.primary }} to ${{ matrix.direction.mirror }}
           OUT: ${{ runner.temp }}/mirror.json
         run: |
           set -euo pipefail
@@ -253,7 +302,7 @@ jobs:
           node scripts/proof-triplestore-mirror.js || status=$?
           if [ -f "$OUT" ]; then
             {
-              echo '### Triplestore mirror, Fuseki to our Oxigraph'
+              echo "### Triplestore mirror, $DIRECTION"
               echo '```json'
               cat "$OUT"
               echo

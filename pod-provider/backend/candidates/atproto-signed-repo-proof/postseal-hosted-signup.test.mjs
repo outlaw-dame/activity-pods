@@ -25,7 +25,7 @@ import {createReadOnlySyncXrpc} from './sync-xrpc-candidate.mjs';
 import {createNewSignupCrossAuthority} from './new-signup-cross-authority.mjs';
 import {createHostedSignupPdsAttestation} from './hosted-signup-pds-attestation.mjs';
 import {createPostSealSignupCompletionEvidence} from './postseal-signup-completion-evidence.mjs';
-import {createFixedOriginPdsHttpsRequester} from './fixed-origin-pds-https.mjs';
+import {createFixedOriginPdsHttpsRequester,createFixedOriginPlcHttpsRequester} from './fixed-origin-pds-https.mjs';
 
 const require=createRequire(import.meta.url);
 const {createCandidate}=require('../postgres-account-lifecycle.js');
@@ -192,7 +192,7 @@ test('one sealed new signup gets independently signed hosted PDS proof before PG
     const keyPem=await fs.readFile(keyPath,'utf8');
     const certPem=await fs.readFile(certPath,'utf8');
     let corruptCar=false,wrongLatest=false,redirectOnce=false,oversized=false;
-    let httpXrpc=null;
+    let httpXrpc=null,plcOversized=false;
     let requests=0;
     server=https.createServer({key:keyPem,cert:certPem},(req,res)=>{
       requests++;
@@ -204,6 +204,13 @@ test('one sealed new signup gets independently signed hosted PDS proof before PG
         res.writeHead(200,{'content-type':'application/vnd.ipld.car',
           'content-length':'300000'});
         res.end();return;
+      }
+      if(req.url==='/'+did||req.url==='/'+did+'/log/last'){
+        assert.equal(req.method,'GET');
+        assert.equal(req.headers.authorization,undefined);
+        res.writeHead(200,{'content-type':req.url.endsWith('/log/last')?'application/json':'application/did+ld+json',
+          ...(plcOversized?{'content-length':'20000'}:{})});
+        res.end(JSON.stringify({id:did,kind:req.url.endsWith('/log/last')?'operation':'document'}));return;
       }
       if(corruptCar&&req.url.includes('.getRepo?')){
         res.writeHead(200,{'content-type':'application/vnd.ipld.car'});
@@ -453,6 +460,23 @@ test('one sealed new signup gets independently signed hosted PDS proof before PG
       tlsCaForTest:certPem,fixtureOnly:true
     };
     const {requestPds}=createFixedOriginPdsHttpsRequester(egressConfig);
+    await t.test('PLC read-only transport shares pinned HTTPS and rejects unsafe input',async()=>{
+      const plc=createFixedOriginPlcHttpsRequester(egressConfig);
+      assert.deepEqual(await plc.read(did,'document'),{id:did,kind:'document'});
+      assert.deepEqual(await plc.read(did,'operation'),{id:did,kind:'operation'});
+      const before=requests;
+      await assert.rejects(plc.read(did+'/log/last','document'));
+      await assert.rejects(plc.read(did,'write'));
+      assert.equal(requests,before);
+      redirectOnce=true;try{await assert.rejects(plc.read(did,'document'));}finally{redirectOnce=false;}
+      assert.equal(requests,before+1);
+      plcOversized=true;try{await assert.rejects(plc.read(did,'operation'));}finally{plcOversized=false;}
+      const untrusted=createFixedOriginPlcHttpsRequester({...egressConfig,tlsCaForTest:undefined});
+      await assert.rejects(untrusted.read(did,'document'));
+      const rebound=createFixedOriginPlcHttpsRequester({...egressConfig,
+        resolveAddresses:async()=>[{address:'127.0.0.1',family:4},{address:'169.254.169.254',family:4}]});
+      await assert.rejects(rebound.read(did,'operation'));
+    });
     const hostedProof=createHostedSignupPdsAttestation({
       repositoryAuthority:repoAuthority,projectionAuthority:projection,
       resolvePublicKey:async()=>pem,requestPds,fixtureOnly:true

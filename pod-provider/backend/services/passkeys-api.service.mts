@@ -3,6 +3,34 @@ import crypto from 'crypto';
 import { sanitizeSparqlQuery } from '@semapps/triplestore';
 import moleculer from 'moleculer';
 import { retryWithBackoff } from '../utils/backoff.mts';
+import {
+  challengeBinding,
+  consumeChallenge,
+  rememberChallenge,
+  type ChallengeRedis
+} from '../utils/passkey-challenges.mts';
+import { providerInvitationRedis } from '../utils/provider-invitations.mts';
+import { credentialFenceAt, credentialsResetError, predatesFence } from '../utils/credential-fence.mts';
+import { requireRecentSignIn, verifyOwnerSession } from '../utils/owner-session.mts';
+import { enforceUserRateLimit } from '../utils/user-rate-limit.mts';
+
+/**
+ * Passkey sign-in (WebAuthn) for provider accounts.
+ *
+ * Hardened on Dec 12 after the passkey review (design: "Passkey sign-in for ActivityPods"):
+ * - The signed-in routes read the session through auth.jwt.verifyServerSignedToken, so the signature,
+ *   the expiry and the password fingerprint (middlewares/session-lifetime.mts) are all checked. They used
+ *   auth.jwt.decodeToken, which does not verify the signature, so an unsigned token naming any WebID could
+ *   list, add or remove that account's passkeys.
+ * - Adding or removing a passkey needs a sign-in from the last 10 minutes (the session token's iat), is
+ *   rate limited per account, and mails the owner, so a stolen session cannot quietly add a passkey of its
+ *   own. An emailed password reset removes every passkey (services/core/auth.mts).
+ * - Each challenge works once (utils/passkey-challenges.mts) and lapses after 2 minutes.
+ * - A session started with a passkey carries cid, the passkey's digest; removing that passkey ends the
+ *   sessions it started (middlewares/session-lifetime.mts checks cid through isCredentialActive).
+ * - Sign-in is rate limited per passkey and per client address; an account holds at most 20 passkeys; a
+ *   credential ID already registered (to any account) is refused; a deleted account cannot sign in.
+ */
 
 /** A stored passkey credential, as the methods read and write it. */
 interface PasskeyRecord {
@@ -18,6 +46,12 @@ interface PasskeyRecord {
   createdAt?: string;
   updatedAt?: string;
   lastUsedAt: string | null;
+}
+/** A verified session token's payload. */
+interface SessionPayload {
+  webId: string;
+  iat?: unknown;
+  cid?: unknown;
 }
 /** A signed ticket's payload. */
 interface TicketPayload {
@@ -55,7 +89,7 @@ interface SimpleWebAuthnServer {
 }
 /** The parts of a Moleculer Context the actions, the route hook and the methods use. */
 interface PasskeysApiContext {
-  params: { ticket?: unknown; response?: WebauthnResponse; credentialId?: unknown };
+  params: { ticket?: unknown; response?: WebauthnResponse; credentialId?: unknown; webId?: unknown; cid?: unknown };
   meta: { webId?: string; $headers?: Record<string, unknown>; $statusCode?: number };
   call: <T = unknown>(action: string, params: object) => Promise<T>;
 }
@@ -67,7 +101,11 @@ interface PasskeysApiServiceThis {
     ticketTtlSec: number;
     challengeTimeoutMs: number;
     userVerification: string;
+    reauthMaxAgeSec: number;
+    maxPasskeysPerAccount: number;
   };
+  challengeRedis?: () => Promise<ChallengeRedis>;
+  now?: () => number;
   broker: { call: (action: string, params: object) => Promise<unknown> };
   logger: { info: (message: string) => void; warn: (message: string) => void; error: (message: string) => void };
   passkeysDisabledReason?: string;
@@ -76,13 +114,19 @@ interface PasskeysApiServiceThis {
   validateSecurityConfiguration: (origin: string) => { ok: boolean; reason?: string };
   buildUnavailableResponse: (ctx: PasskeysApiContext) => { ok: boolean; code: string; message: string };
   getRpId: () => string;
-  resolveAuthenticatedWebId: (ctx: PasskeysApiContext, options?: { required?: boolean }) => Promise<string | null>;
-  readBearerToken: (ctx: PasskeysApiContext) => string | null;
+  resolveSession: (ctx: PasskeysApiContext) => Promise<SessionPayload>;
+  requireRecentSignIn: (session: SessionPayload) => void;
+  challengeStore: () => () => Promise<ChallengeRedis>;
+  clientAddress: (ctx: PasskeysApiContext) => string | null;
+  credentialDigest: (credentialId: unknown) => string;
+  notifyOwner: (ctx: PasskeysApiContext, webId: string, change: 'added' | 'removed') => void;
+  currentTime: () => number;
   userHandleForWebId: (webId: unknown) => Buffer;
   ticketSecret: () => string | undefined;
   signTicket: (payload: TicketPayload) => string;
   readTicket: (ticket: unknown, expectedKind: string) => TicketPayload;
   credentialUri: (credentialId: unknown) => string;
+  credentialUriForDigest: (digest: string) => string;
   sparqlLiteral: (value: unknown) => string | null;
   normalizeCredentialId: (response: WebauthnResponse) => string;
   requireWebauthnResponse: (response: unknown) => WebauthnResponse;
@@ -132,9 +176,13 @@ export const PasskeysApiService = {
   settings: {
     routePath: '/auth/passkeys',
     rpName: CONFIG.INSTANCE_NAME || 'ActivityPods',
-    ticketTtlSec: 5 * 60,
+    // A challenge is remembered for 2 minutes: the browser prompt times out after 1.
+    ticketTtlSec: 2 * 60,
     challengeTimeoutMs: 60 * 1000,
-    userVerification: 'required'
+    userVerification: 'required',
+    // Adding or removing a passkey needs a sign-in this recent.
+    reauthMaxAgeSec: 10 * 60,
+    maxPasskeysPerAccount: 20
   },
 
   async started(this: PasskeysApiServiceThis) {
@@ -185,9 +233,19 @@ export const PasskeysApiService = {
 
   actions: {
     async registrationOptions(this: PasskeysApiServiceThis, ctx: PasskeysApiContext) {
-      const webId = await this.resolveAuthenticatedWebId(ctx, { required: true });
+      const session = await this.resolveSession(ctx);
+      this.requireRecentSignIn(session);
+      const { webId } = session;
+      await enforceUserRateLimit(ctx, 'passkey_change', webId, this.logger);
       const account = await ctx.call<{ username?: string } | null>('auth.account.findByWebId', { webId });
-      const credentials = await this.listCredentialsByWebId(ctx, webId!);
+      const credentials = await this.listCredentialsByWebId(ctx, webId);
+      if (credentials.length >= this.settings.maxPasskeysPerAccount) {
+        throw new MoleculerError(
+          `An account can hold at most ${this.settings.maxPasskeysPerAccount} passkeys; remove one first`,
+          409,
+          'PASSKEY_LIMIT_REACHED'
+        );
+      }
       const options = await generateRegistrationOptions({
         rpName: this.settings.rpName,
         rpID: this.getRpId(),
@@ -200,12 +258,17 @@ export const PasskeysApiService = {
           residentKey: 'required',
           userVerification: this.settings.userVerification
         },
+        // @simplewebauthn/server 13 takes the stored base64url ID as is; a Buffer here throws, which made adding
+        // a second passkey to any account fail.
         excludeCredentials: credentials.map(credential => ({
-          id: Buffer.from(credential.credentialId, 'base64url'),
+          id: credential.credentialId,
           transports: credential.transports
         })),
         supportedAlgorithmIDs: [-8, -7, -257]
       });
+
+      await rememberChallenge(this.challengeStore(), options.challenge,
+        challengeBinding('registration', webId), this.settings.ticketTtlSec);
 
       return {
         options,
@@ -218,7 +281,9 @@ export const PasskeysApiService = {
     },
 
     async registrationVerify(this: PasskeysApiServiceThis, ctx: PasskeysApiContext) {
-      const webId = await this.resolveAuthenticatedWebId(ctx, { required: true });
+      // The ticket's challenge was issued, single-use and for 2 minutes, only after a recent sign-in.
+      const session = await this.resolveSession(ctx);
+      const { webId } = session;
       const ticket = this.readTicket(ctx.params.ticket, 'registration');
 
       if (ticket.webId !== webId) {
@@ -228,6 +293,7 @@ export const PasskeysApiService = {
           'PASSKEY_TICKET_MISMATCH'
         );
       }
+      await consumeChallenge(this.challengeStore(), ticket.challenge, challengeBinding('registration', webId));
 
       let verification;
       try {
@@ -247,9 +313,27 @@ export const PasskeysApiService = {
       }
 
       const { credential, credentialBackedUp, credentialDeviceType } = verification.registrationInfo;
+      // With attestation 'none' a client chooses the credential ID it reports, so an ID that is already
+      // stored, for this account or another, is refused rather than overwritten.
+      if (await this.getCredentialByCredentialId(ctx, credential.id)) {
+        throw new MoleculerError('This passkey is already registered', 409, 'PASSKEY_ALREADY_REGISTERED');
+      }
+      // A session from before an emailed reset adds nothing (utils/credential-fence.mts).
+      if (predatesFence(session.iat, await credentialFenceAt((a, p) => ctx.call(a, p), webId))) {
+        throw credentialsResetError();
+      }
+      const existing = await this.listCredentialsByWebId(ctx, webId);
+      if (existing.length >= this.settings.maxPasskeysPerAccount) {
+        throw new MoleculerError(
+          `An account can hold at most ${this.settings.maxPasskeysPerAccount} passkeys; remove one first`,
+          409,
+          'PASSKEY_LIMIT_REACHED'
+        );
+      }
+
       const record = await this.upsertCredential(ctx, {
         credentialId: credential.id,
-        webId: webId!,
+        webId,
         userHandle: this.userHandleForWebId(webId).toString('base64url'),
         publicKey: Buffer.from(credential.publicKey).toString('base64url'),
         counter: credential.counter || 0,
@@ -258,6 +342,19 @@ export const PasskeysApiService = {
         backedUp: typeof credentialBackedUp === 'boolean' ? credentialBackedUp : null,
         lastUsedAt: null
       });
+      // A reset that began while this was written: take the passkey back out.
+      if (predatesFence(session.iat, await credentialFenceAt((a, p) => ctx.call(a, p), webId))) {
+        await this.triplestoreUpdateWithBackoff(ctx, {
+          query: sanitizeSparqlQuery`
+            DELETE { <${this.credentialUri(record.credentialId)}> ?p ?o . }
+            WHERE { OPTIONAL { <${this.credentialUri(record.credentialId)}> ?p ?o . } }
+          `,
+          dataset: 'settings',
+          webId: 'system'
+        });
+        throw credentialsResetError();
+      }
+      this.notifyOwner(ctx, webId, 'added');
 
       ctx.meta.$statusCode = 201;
       return {
@@ -267,13 +364,17 @@ export const PasskeysApiService = {
       };
     },
 
-    // eslint-disable-next-line @typescript-eslint/no-unused-vars -- an action handler is passed its context
     async authenticationOptions(this: PasskeysApiServiceThis, ctx: PasskeysApiContext) {
+      const address = this.clientAddress(ctx);
+      if (address) await enforceUserRateLimit(ctx, 'passkey_signin_address', address, this.logger);
       const options = await generateAuthenticationOptions({
         rpID: this.getRpId(),
         timeout: this.settings.challengeTimeoutMs,
         userVerification: this.settings.userVerification
       });
+
+      await rememberChallenge(this.challengeStore(), options.challenge,
+        challengeBinding('authentication'), this.settings.ticketTtlSec);
 
       return {
         options,
@@ -287,6 +388,12 @@ export const PasskeysApiService = {
     async authenticationVerify(this: PasskeysApiServiceThis, ctx: PasskeysApiContext) {
       const ticket = this.readTicket(ctx.params.ticket, 'authentication');
       const credentialId = this.normalizeCredentialId(this.requireWebauthnResponse(ctx.params.response));
+      const address = this.clientAddress(ctx);
+      if (address) await enforceUserRateLimit(ctx, 'passkey_signin_address', address, this.logger);
+      await enforceUserRateLimit(ctx, 'passkey_signin_credential', credentialId, this.logger);
+      // Used up by this attempt whatever its outcome: one challenge, one try.
+      await consumeChallenge(this.challengeStore(), ticket.challenge, challengeBinding('authentication'));
+
       const storedCredential = await this.getCredentialByCredentialId(ctx, credentialId);
 
       if (!storedCredential) {
@@ -321,13 +428,27 @@ export const PasskeysApiService = {
         throw new MoleculerError('Passkey authentication failed', 401, 'PASSKEY_AUTHENTICATION_FAILED');
       }
 
-      await this.touchCredential(ctx, storedCredential.credentialId, {
+      // A deleted (tombstoned) account keeps no way in, even if a record outlived its deletion.
+      const account = await ctx.call<{ webId?: unknown; deletedAt?: unknown } | null>('auth.account.findByWebId', {
+        webId: storedCredential.webId
+      });
+      if (!account || account.webId !== storedCredential.webId ||
+          (account.deletedAt !== undefined && account.deletedAt !== null)) {
+        throw new MoleculerError('Passkey authentication failed', 401, 'PASSKEY_AUTHENTICATION_FAILED');
+      }
+
+      const touched = await this.touchCredential(ctx, storedCredential.credentialId, {
         counter: verification.authenticationInfo.newCounter,
         lastUsedAt: new Date().toISOString()
       });
+      // Removed meanwhile (a reset, a removal): no session. One removed after this check is still ended by the
+      // session's cid (middlewares/session-lifetime.mts).
+      if (!touched || touched.webId !== storedCredential.webId) {
+        throw new MoleculerError('Passkey authentication failed', 401, 'PASSKEY_AUTHENTICATION_FAILED');
+      }
 
       const token = await ctx.call('auth.jwt.generateServerSignedToken', {
-        payload: { webId: storedCredential.webId }
+        payload: { webId: storedCredential.webId, cid: this.credentialDigest(storedCredential.credentialId) }
       });
 
       return {
@@ -338,8 +459,8 @@ export const PasskeysApiService = {
     },
 
     async listCredentials(this: PasskeysApiServiceThis, ctx: PasskeysApiContext) {
-      const webId = await this.resolveAuthenticatedWebId(ctx, { required: true });
-      const credentials = await this.listCredentialsByWebId(ctx, webId!);
+      const { webId } = await this.resolveSession(ctx);
+      const credentials = await this.listCredentialsByWebId(ctx, webId);
       return credentials.map(credential => ({
         credentialId: credential.credentialId,
         createdAt: credential.createdAt,
@@ -352,7 +473,10 @@ export const PasskeysApiService = {
     },
 
     async deleteCredential(this: PasskeysApiServiceThis, ctx: PasskeysApiContext) {
-      const webId = await this.resolveAuthenticatedWebId(ctx, { required: true });
+      const session = await this.resolveSession(ctx);
+      this.requireRecentSignIn(session);
+      const { webId } = session;
+      await enforceUserRateLimit(ctx, 'passkey_change', webId, this.logger);
       const credentialId = String(ctx.params.credentialId || '').trim();
       const credential = await this.getCredentialByCredentialId(ctx, credentialId);
 
@@ -372,8 +496,59 @@ export const PasskeysApiService = {
         dataset: 'settings',
         webId: 'system'
       });
+      this.notifyOwner(ctx, webId, 'removed');
 
       return { ok: true };
+    },
+
+    /**
+     * Whether the passkey a session was started with (its cid) is still stored for that account. Called by
+     * middlewares/session-lifetime.mts; not reachable over HTTP.
+     */
+    isCredentialActive: {
+      visibility: 'public',
+      params: {
+        webId: { type: 'string', min: 1, max: 2048 },
+        cid: { type: 'string', pattern: /^[0-9a-f]{64}$/ }
+      },
+      async handler(this: PasskeysApiServiceThis, ctx: PasskeysApiContext) {
+        const uri = this.credentialUriForDigest(String(ctx.params.cid));
+        const records = await this.queryCredentials(ctx, `
+          VALUES ?credential { <${uri}> }
+          ?credential a apods:PasskeyCredential .
+        `);
+        return records.some(record => record.webId === ctx.params.webId);
+      }
+    },
+
+    /**
+     * Removes every passkey of an account: after an emailed password reset (services/core/auth.mts) and when the
+     * account is deleted (services/management.mts). Not reachable over HTTP.
+     */
+    removeAllForWebId: {
+      visibility: 'public',
+      params: {
+        webId: { type: 'string', min: 1, max: 2048 }
+      },
+      async handler(this: PasskeysApiServiceThis, ctx: PasskeysApiContext) {
+        const webId = String(ctx.params.webId);
+        const credentials = await this.listCredentialsByWebId(ctx, webId);
+        for (const credential of credentials) {
+          await this.triplestoreUpdateWithBackoff(ctx, {
+            query: sanitizeSparqlQuery`
+              DELETE {
+                <${this.credentialUri(credential.credentialId)}> ?p ?o .
+              }
+              WHERE {
+                OPTIONAL { <${this.credentialUri(credential.credentialId)}> ?p ?o . }
+              }
+            `,
+            dataset: 'settings',
+            webId: 'system'
+          });
+        }
+        return { removed: credentials.length };
+      }
     },
 
     unavailable(this: PasskeysApiServiceThis, ctx: PasskeysApiContext) {
@@ -452,42 +627,58 @@ export const PasskeysApiService = {
       return new URL(this.getExpectedOrigin()).hostname;
     },
 
-    async resolveAuthenticatedWebId(
-      this: PasskeysApiServiceThis,
-      ctx: PasskeysApiContext,
-      { required = false }: { required?: boolean } = {}
-    ) {
-      const explicitWebId = ctx.meta?.webId;
-      if (explicitWebId && explicitWebId !== 'anon') return explicitWebId;
-
-      const token = this.readBearerToken(ctx);
-      if (!token) {
-        if (required) throw new MoleculerError('Authentication required', 401, 'AUTH_REQUIRED');
-        return null;
-      }
-
-      let payload;
-      try {
-        payload = await ctx.call<{ webId?: unknown } | null>('auth.jwt.decodeToken', { token });
-      } catch (_error) {
-        throw new MoleculerError('Authentication required', 401, 'AUTH_REQUIRED');
-      }
-
-      const webId =
-        typeof payload?.webId === 'string' && (payload.webId as string).trim().length > 0
-          ? (payload.webId as string)
-          : null;
-      if (!webId && required) {
-        throw new MoleculerError('Authentication required', 401, 'AUTH_REQUIRED');
-      }
-      return webId;
+    /**
+     * The verified session behind the request's bearer token. auth.jwt.verifyServerSignedToken checks the
+     * signature and, through middlewares/session-lifetime.mts, the expiry, the password fingerprint and the
+     * passkey the session was started with. Never decodeToken: it does not check the signature.
+     */
+    async resolveSession(this: PasskeysApiServiceThis, ctx: PasskeysApiContext) {
+      return verifyOwnerSession(ctx) as Promise<SessionPayload>;
     },
 
-    readBearerToken(ctx: PasskeysApiContext) {
-      const authHeader = ctx.meta?.$headers?.authorization || ctx.meta?.$headers?.Authorization;
-      if (!authHeader || typeof authHeader !== 'string') return null;
-      const match = authHeader.match(/^Bearer\s+(.+)$/i);
-      return match?.[1]?.trim() || null;
+    requireRecentSignIn(this: PasskeysApiServiceThis, session: SessionPayload) {
+      requireRecentSignIn(session, this.currentTime(), this.settings.reauthMaxAgeSec, 'PASSKEY_REAUTH_REQUIRED',
+        'Sign in again to change your passkeys');
+    },
+
+    currentTime(this: PasskeysApiServiceThis) {
+      return this.now ? this.now() : Date.now();
+    },
+
+    challengeStore(this: PasskeysApiServiceThis) {
+      return this.challengeRedis || providerInvitationRedis;
+    },
+
+    /** The client's address as the edge proxy reports it, for the sign-in rate limit; null when unknown. */
+    clientAddress(ctx: PasskeysApiContext) {
+      const headers = ctx.meta?.$headers || {};
+      const forwarded = headers['x-forwarded-for'];
+      const first = typeof forwarded === 'string' ? forwarded.split(',')[0]?.trim() : '';
+      const real = typeof headers['x-real-ip'] === 'string' ? (headers['x-real-ip'] as string).trim() : '';
+      const address = first || real;
+      return address && address.length <= 64 && /^[0-9A-Fa-f:.]+$/.test(address) ? address : null;
+    },
+
+    credentialDigest(credentialId: unknown) {
+      return crypto.createHash('sha256').update(String(credentialId)).digest('hex');
+    },
+
+    /** Mails the owner that a passkey was added or removed. A mail that fails is logged; the change stands. */
+    notifyOwner(this: PasskeysApiServiceThis, ctx: PasskeysApiContext, webId: string, change: 'added' | 'removed') {
+      const when = new Date(this.currentTime()).toUTCString();
+      const title = change === 'added' ? 'A passkey was added to your account' : 'A passkey was removed from your account';
+      const content = change === 'added'
+        ? `A new passkey was added to your account on ${when}. If you did not add it, reset your password from ` +
+          'the sign-in page: a reset signs out every session and removes every passkey.'
+        : `A passkey was removed from your account on ${when}. Sessions started with it have been signed out. ` +
+          'If you did not remove it, reset your password from the sign-in page.';
+      ctx.call('mail-notifications.notify', {
+        template: { title, content },
+        recipientUri: webId,
+        activity: { actor: webId, type: 'apods:PasskeyChange', id: `urn:activitypods:passkey-change:${crypto.randomUUID()}` }
+      }).catch((error: unknown) => {
+        this.logger.warn(`[Passkeys] could not mail the owner about a passkey change: ${(error as Error)?.message}`);
+      });
     },
 
     userHandleForWebId(this: PasskeysApiServiceThis, webId: unknown) {
@@ -537,7 +728,11 @@ export const PasskeysApiService = {
     },
 
     credentialUri(this: PasskeysApiServiceThis, credentialId: unknown) {
-      const digest = crypto.createHash('sha256').update(String(credentialId)).digest('hex');
+      return this.credentialUriForDigest(this.credentialDigest(credentialId));
+    },
+
+    /** The record's URI from the SHA-256 of its credential ID (a session's cid). */
+    credentialUriForDigest(this: PasskeysApiServiceThis, digest: string) {
       return `${String(CONFIG.BASE_URL || this.getExpectedOrigin()).replace(/\/$/, '')}/_passkeys/${digest}`;
     },
 
@@ -631,13 +826,27 @@ ${triples.join('\n')}
       credentialId: string,
       updates: { counter?: unknown; lastUsedAt?: string | null }
     ) {
-      const existing = await this.getCredentialByCredentialId(ctx, credentialId);
-      if (!existing) return null;
-      return this.upsertCredential(ctx, {
-        ...existing,
-        counter: Number.isFinite(Number(updates.counter)) ? Number(updates.counter) : existing.counter,
-        lastUsedAt: updates.lastUsedAt || existing.lastUsedAt
+      // One conditional update: it changes only a passkey that is still stored, so a sign-in racing a reset or a
+      // removal can never write a deleted passkey back. Returns the passkey as stored afterwards, or null.
+      const uri = this.credentialUri(credentialId);
+      const values: Record<string, string> = { updatedAt: new Date().toISOString() };
+      if (Number.isFinite(Number(updates.counter))) values.counter = String(Number(updates.counter));
+      if (updates.lastUsedAt) values.lastUsedAt = String(updates.lastUsedAt);
+      const keys = Object.keys(values);
+      await this.triplestoreUpdateWithBackoff(ctx, {
+        query: `
+          PREFIX apods: <${APODS}>
+          DELETE { ${keys.map(key => `<${uri}> apods:${key} ?old_${key} .`).join(' ')} }
+          INSERT { ${keys.map(key => `<${uri}> apods:${key} ${this.sparqlLiteral(values[key])} .`).join(' ')} }
+          WHERE {
+            <${uri}> a ${PASSKEY_TYPE} .
+            ${keys.map(key => `OPTIONAL { <${uri}> apods:${key} ?old_${key} . }`).join('\n            ')}
+          }
+        `,
+        dataset: 'settings',
+        webId: 'system'
       });
+      return this.getCredentialByCredentialId(ctx, credentialId);
     },
 
     async getCredentialByCredentialId(this: PasskeysApiServiceThis, ctx: PasskeysApiContext, credentialId: unknown) {

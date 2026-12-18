@@ -359,7 +359,7 @@ beforeAll(async () => {
     policy: require('../lib/atproto-signing-policy.mts'),
     log: require('../lib/atproto-plc-log.mts'),
     submission: require('../utils/atproto-plc-submission.mts'),
-    signingSchema: require('../services/signing.service'),
+    signingSchema: require('../services/signing.service.mts').SigningService,
     builder: require('../services/core/atproto-plc-builder.service.mts').AtprotoPlcBuilderService,
     Submitter: require('../services/core/atproto-plc-submitter.service.mts').AtprotoPlcSubmitterService,
     Identity: require('../services/atproto-plc-identity.service.mts').AtprotoPlcIdentityService

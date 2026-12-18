@@ -4,6 +4,9 @@ import path from 'path';
 import ApiGatewayService from 'moleculer-web';
 import { optimizeApiRouteOrder, prioritizeExplicitAliases } from '../utils/api-route-ordering.mts';
 import type { ApiGateway } from '../utils/api-route-ordering.mts';
+import { applyContentIsolationHeaders, createAppShellProxy } from '../utils/app-shell.mts';
+import type { AppShellProxy } from '../utils/app-shell.mts';
+import type { IncomingMessage, ServerResponse } from 'node:http';
 
 /**
  * moleculer-web's errors and the gateway method the service overrides, as the service uses them. Its declarations
@@ -14,7 +17,10 @@ interface ApiGatewayUsed {
     UnAuthorizedError: new (type: string) => Error;
     ERR_NO_TOKEN: string;
   };
-  methods: { optimizeAliasesOrder: (this: ApiServiceThis) => void };
+  methods: {
+    optimizeAliasesOrder: (this: ApiServiceThis) => void;
+    httpHandler: (this: ApiServiceThis, req: IncomingMessage, res: ServerResponse, next?: unknown) => unknown;
+  };
 }
 const { Errors: E } = ApiGatewayService as unknown as ApiGatewayUsed;
 // The WebSocket mixin and config/config.js are still CommonJS.
@@ -36,9 +42,14 @@ interface ApiContext {
 /** The parts of the HTTP request the methods read. */
 interface ApiRequest {
   headers: { signature?: string; authorization?: string };
+  method?: string;
+  originalUrl?: string;
 }
+const isSafeMethod = (method: unknown): boolean => method === 'GET' || method === 'HEAD';
 /** The parts of the service the methods use. */
 interface ApiServiceThis extends ApiGateway {
+  logger?: { info: (message: string) => void; warn: (message: string) => void };
+  appShellProxy?: AppShellProxy | null;
   markSignedRequest: (ctx: ApiContext) => void;
 }
 
@@ -54,7 +65,10 @@ export const ApiService = {
     cors: {
       origin: '*',
       methods: ['GET', 'PUT', 'PATCH', 'POST', 'DELETE', 'HEAD', 'OPTIONS'],
-      exposedHeaders: '*'
+      exposedHeaders: '*',
+      // Every authenticated read from the web app is a CORS request with a preflight. Letting the browser keep the
+      // preflight answer for 10 minutes (Safari's ceiling) saves one round trip per request after the first.
+      maxAge: 600
     },
     routes: [
       {
@@ -73,6 +87,15 @@ export const ApiService = {
       }
     ]
   },
+  created(this: ApiServiceThis) {
+    // Serve the web app from this address when SEMAPPS_APP_SHELL_URL names the frontend service (utils/app-shell.mts).
+    this.appShellProxy = createAppShellProxy({
+      baseUrl: CONFIG.BASE_URL,
+      upstreamUrl: process.env.SEMAPPS_APP_SHELL_URL || '',
+      logger: this.logger
+    });
+    if (this.appShellProxy) this.logger?.info('[AppShell] Serving the web app from this address');
+  },
   actions: {
     favicon(ctx: ApiContext) {
       ctx.meta.$responseType = 'image/x-icon';
@@ -86,7 +109,17 @@ export const ApiService = {
   methods: {
     async authenticate(this: ApiServiceThis, ctx: ApiContext, route: unknown, req: ApiRequest, res: unknown) {
       if (req.headers.signature) {
-        const result = await ctx.call('signature.authenticate', { route, req, res });
+        let result;
+        try {
+          result = await ctx.call('signature.authenticate', { route, req, res });
+        } catch (error) {
+          // A read whose signature can't be verified is answered as anonymous, as Mastodon does: it can only
+          // see what is public, as with no signature at all. A write still needs a valid signature.
+          if (!isSafeMethod(req.method) || (error as { code?: unknown } | null)?.code !== 401) throw error;
+          this.logger?.info(`Answering an unverified signed ${req.method} ${req.originalUrl ?? ''} as anonymous`);
+          ctx.meta.webId = 'anon';
+          return null;
+        }
         this.markSignedRequest(ctx);
         return result;
       }
@@ -130,6 +163,15 @@ export const ApiService = {
       if (typeof webId === 'string' && /^https?:\/\//u.test(webId)) {
         ctx.meta.httpSignatureActor = webId;
       }
+    },
+    // Every request reaches the gateway through this method (moleculer-web creates its server with it).
+    httpHandler(this: ApiServiceThis, req: IncomingMessage, res: ServerResponse, next?: unknown) {
+      // A WebSocket upgrade (mixins/websocket.js) also comes through here; it is never a page or a file.
+      if (!req.headers.upgrade) {
+        if (this.appShellProxy?.(req, res)) return undefined;
+        applyContentIsolationHeaders(req, res);
+      }
+      return (ApiGatewayService as unknown as ApiGatewayUsed).methods.httpHandler.call(this, req, res, next);
     },
     // Overwrite optimization method to put catchAll routes at the end
     // See https://github.com/moleculerjs/moleculer-web/issues/335

@@ -9,7 +9,8 @@ const path = require('path');
 const backend = path.resolve(__dirname, '..');
 const dockerfile = fs.readFileSync(path.resolve(backend, '../docker/backend.dockerfile'), 'utf8');
 const { scripts } = JSON.parse(fs.readFileSync(path.join(backend, 'package.json'), 'utf8'));
-const INSTALL = 'RUN yarn install && yarn cache clean';
+// The image installs exactly the committed lockfile (--frozen-lockfile).
+const INSTALL = 'RUN yarn install --frozen-lockfile --non-interactive && yarn cache clean';
 
 function postinstallScripts() {
   return scripts.postinstall

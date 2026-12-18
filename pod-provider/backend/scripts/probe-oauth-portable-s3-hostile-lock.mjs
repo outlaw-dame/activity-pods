@@ -23,7 +23,8 @@ function refuse(code='PORTABLE_WORM_HOSTILE_CONFIG_UNSAFE'){
 }
 function config(){
  const phase=env.PAPER_PORTABLE_WORM_HOSTILE_PHASE;
- if(!['preflight','hostile'].includes(phase)||
+ const retentionProfile=env.PAPER_PORTABLE_WORM_RETENTION_PROFILE??'archive-400d';
+ if(!['archive-400d','disposable-30d'].includes(retentionProfile)||!['preflight','hostile'].includes(phase)||
     !path.isAbsolute(env.PAPER_WORM_SDK_ROOT||'')||
     !PROFILE.test(env.PAPER_PORTABLE_WORM_READER_PROFILE||'')||
     !PROFILE.test(env.PAPER_PORTABLE_WORM_PLANNED_ADVERSARY_PROFILE||'')||
@@ -64,10 +65,10 @@ function config(){
   env.PAPER_PORTABLE_WORM_PROVIDER==='storj'?'us-east-1':host.split('.')[1];
  if(typeof region!=='string'||!/^[a-z0-9-]{2,32}$/u.test(region))
   refuse();
- return {phase,region,approvedEndpoint};
+ return {phase,region,approvedEndpoint,retentionProfile};
 }
 async function main(){
- const {phase,region,approvedEndpoint}=config();
+ const {phase,region,approvedEndpoint,retentionProfile}=config();
  let s3,provider;
  try{
   const req=createRequire(path.join(env.PAPER_WORM_SDK_ROOT,'package.json'));
@@ -96,7 +97,7 @@ async function main(){
     key:env.PAPER_PORTABLE_WORM_RECEIPT_KEY,
     versionId:env.PAPER_PORTABLE_WORM_RECEIPT_VERSION,
     sha256:env.PAPER_PORTABLE_WORM_RECEIPT_SHA256
-   },phase,
+   },phase,retentionProfile,
    plannedAdversaryProfile:env.PAPER_PORTABLE_WORM_PLANNED_ADVERSARY_PROFILE,
    explicitApproval:phase==='hostile'?
     env.PAPER_PORTABLE_WORM_HOSTILE_ACK:null

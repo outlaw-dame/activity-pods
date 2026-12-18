@@ -389,6 +389,10 @@ interface BridgeServiceThis {
   hashRemoteIp: (remoteIp: string) => string;
   getAllowedInboxOrigins: () => Set<string>;
   receiveInboundBatch: (ctx: BridgeContext, input: BatchInput) => Promise<unknown>;
+  receiveSharedInbox: (
+    ctx: BridgeContext,
+    input: { activity: Activity; verifiedActorUri: string; remoteIp: string }
+  ) => Promise<unknown>;
   normalizeTrustedInboxUrl: (value: unknown) => string | null;
   parseBearerToken: (authHeader: string) => string | null;
   safeTokenEquals: (expected: string, provided: string | null) => boolean;
@@ -519,6 +523,10 @@ export const InternalActivityPubBridgeApiService = {
 
         if (batch)
           return this.receiveInboundBatch(ctx, { targetInboxes, activity, verifiedActorUri, remoteIp, benchmarkMode });
+
+        // The provider's shared inbox names no Pod: work out which Pods it is for and write it to each.
+        if (new URL(normalizedTargetInbox as string).pathname === '/inbox')
+          return this.receiveSharedInbox(ctx, { activity, verifiedActorUri, remoteIp });
 
         this.logger.info(
           `[ActivityPubBridgeApi] ${activity.type || 'Activity'} from ${verifiedActorUri} -> ${normalizedTargetInbox}`,
@@ -758,7 +766,9 @@ export const InternalActivityPubBridgeApiService = {
       const trusted: { value: unknown; normalized: string }[] = [];
       for (const value of targetInboxes) {
         const normalized = this.normalizeTrustedInboxUrl(value);
-        if (normalized) trusted.push({ value, normalized });
+        if (normalized && new URL(normalized).pathname === '/inbox')
+          results.push({ targetInbox: String(value), status: 400, error: 'the shared inbox takes one activity per call' });
+        else if (normalized) trusted.push({ value, normalized });
         else results.push({ targetInbox: String(value), status: 400, error: 'not a trusted local inbox URL' });
       }
       this.logger.info(
@@ -794,6 +804,38 @@ export const InternalActivityPubBridgeApiService = {
       }
       ctx.meta.$statusCode = 200;
       return { success: results.every(result => result.status < 300), batch: true, results };
+    },
+
+    async receiveSharedInbox(
+      this: BridgeServiceThis,
+      ctx: BridgeContext,
+      { activity, verifiedActorUri, remoteIp }: { activity: Activity; verifiedActorUri: string; remoteIp: string }
+    ) {
+      this.logger.info(
+        `[ActivityPubBridgeApi] ${activity.type || 'Activity'} from ${verifiedActorUri} -> shared inbox`,
+        { activityId: activity.id, remoteIpHash: this.hashRemoteIp(remoteIp) }
+      );
+      try {
+        const result = await ctx.call<{ recipients: number; failed?: number }>(
+          'activitypub-shared-inbox.deliverVerified',
+          { activity, verifiedActorUri }
+        );
+        ctx.meta.$statusCode = 202;
+        return { success: true, recipients: result?.recipients ?? 0, failed: result?.failed ?? 0 };
+      } catch (err) {
+        const e = err as ErrorLike;
+        const code = Number(e.code);
+        // A refused activity is final; a failure on our side is worth a retry.
+        const status = code >= 400 && code < 500 ? code : code === 503 ? 503 : 500;
+        if (status >= 500) {
+          this.logger.error('[ActivityPubBridgeApi] Shared inbox delivery failed', {
+            error: e.message,
+            activityId: activity.id
+          });
+        }
+        ctx.meta.$statusCode = status;
+        return { success: false, error: status >= 500 ? 'processing_error' : 'rejected', message: e.message };
+      }
     },
 
     normalizeTrustedInboxUrl(this: BridgeServiceThis, value: unknown) {

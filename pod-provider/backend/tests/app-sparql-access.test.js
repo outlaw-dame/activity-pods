@@ -86,18 +86,21 @@ function makePod() {
   const dataAuthorizations = {
     [APP]: [
       {
+        'interop:scopeOfAuthorization': 'interop:All',
         'interop:dataOwner': OWNER,
         'interop:grantee': APP,
         'interop:accessMode': ['acl:Read', 'acl:Write'],
         'interop:hasDataRegistration': EVENTS
       },
       {
+        'interop:scopeOfAuthorization': 'interop:All',
         'interop:dataOwner': OWNER,
         'interop:grantee': APP,
         'interop:accessMode': 'acl:Read',
         'interop:registeredShapeTree': 'https://shapes.example/note'
       },
       {
+        'interop:scopeOfAuthorization': 'interop:All',
         'interop:dataOwner': OWNER,
         'interop:grantee': APP,
         'interop:accessMode': 'acl:Write',
@@ -105,6 +108,7 @@ function makePod() {
       },
       // A row that names another grantee must never widen scope.
       {
+        'interop:scopeOfAuthorization': 'interop:All',
         'interop:dataOwner': OWNER,
         'interop:grantee': 'http://evil.example/app',
         'interop:accessMode': 'acl:Read',
@@ -240,6 +244,33 @@ describe('SPARQL endpoint access for applications', () => {
     expect(await run(`SELECT ?s WHERE { GRAPH ?g { ?s ?p ?o } }`)).toEqual([]);
     expect(await run(`SELECT ?s WHERE { GRAPH <${WEBACL}> { ?s ?p ?o } }`)).toEqual([]);
     expect(await run(`${PREFIXES} ASK { ?k sec:privateKeyPem ?pem }`)).toBe(false);
+  });
+
+  test.each([
+    {},
+    { 'interop:scopeOfAuthorization': 'interop:SelectedFromRegistry' },
+    { 'interop:scopeOfAuthorization': ['interop:All', 'interop:SelectedFromRegistry'] },
+    { 'interop:scopeOfAuthorization': 'interop:All', 'interop:hasDataInstance': EVENTS + '/e1' },
+    { 'interop:scopeOfAuthorization': 'interop:All',
+      'http://www.w3.org/ns/solid/interop#scopeOfAuthorization': 'interop:SelectedFromRegistry' }
+  ])('does not enumerate a container from unsupported scope: %j', async patch => {
+    const pod = makePod();
+    const realCall = pod.call.getMockImplementation();
+    pod.call.mockImplementation(async (action, params) => {
+      if (action === 'data-authorizations.getForApp') {
+        return [
+          { 'interop:dataOwner': OWNER, 'interop:grantee': APP,
+            'interop:accessMode': 'acl:Read', 'interop:hasDataRegistration': EVENTS, ...patch }
+        ];
+      }
+      return realCall(action, params);
+    });
+    // EVENTS has a real inherited Read ACL. It must not turn selected or
+    // missing SAI scope into permission to copy the entire container.
+    const rows = await wrapQuery(jest.fn())(ctxFor(pod, APP, { query: 'SELECT * WHERE { ?s ?p ?o }' }));
+    expect(rows).toEqual([]);
+    expect(pod.calls.some(c => c.action === 'ldp.container.getUris')).toBe(false);
+    expect(pod.calls.some(c => c.action === 'triplestore.query')).toBe(false);
   });
 
   test('result shapes match what the triplestore returns to the owner', async () => {
@@ -382,5 +413,218 @@ describe('sandbox limits and modes', () => {
     expect(values(rows, 's')).toEqual([EVENTS, `${EVENTS}/e1`, `${EVENTS}/e2`, NOTES, `${NOTES}/n1`].sort());
     const checked = pod.calls.filter(c => c.action === 'webacl.resource.hasRights').map(c => c.params.resourceUri);
     expect(checked).toEqual([`${NOTES}/n1`]);
+  });
+});
+
+
+describe('typed application-authorized pod search over the real RDF worker',()=>{
+  const {createAuthorizedAppPodSearch}=require('../services/utils/authorized-app-pod-search.mts');
+  const {ProviderSearchCoordinator}=require('../services/utils/provider-search-coordinator.mts');
+  const auth=(appUri=APP)=>async()=>({appUri,podOwner:OWNER,dataset:'alice',epoch:'fixture-1'});
+  const signal=new AbortController().signal;
+  const search=(source,query,limit=10)=>source.search({query,limit},signal);
+  test('only approved text fields and readable resources are searched',async()=>{
+    const pod=makePod();
+    const source=createAuthorizedAppPodSearch({call:pod.call},auth(),readSandboxConfig({}));
+    expect(await search(source,'NOTE')).toEqual({results:[{resourceId:NOTES+'/n1'}]});
+    expect(await search(source,'Picnic')).toEqual({results:[{resourceId:EVENTS+'/e1'}]});
+    expect(await search(source,'Private note')).toEqual({results:[]});
+    expect(await search(source,SECRET)).toEqual({results:[]});
+    expect(await search(source,'Bob')).toEqual({results:[]});
+    expect(await search(source,'Write-only')).toEqual({results:[]});
+    expect(await search(source,'City')).toEqual({results:[]});
+  });
+  test('unregistered app and missing special right cannot run search',async()=>{
+    const pod=makePod();
+    for(const app of [UNREGISTERED_CLIENT,APP_WITHOUT_RIGHT]){
+      const source=createAuthorizedAppPodSearch({call:pod.call},auth(app),readSandboxConfig({}));
+      await expect(search(source,'note')).rejects.toThrow('Authorized pod search unavailable');
+    }
+    expect(pod.calls.some(c=>c.action==='triplestore.query')).toBe(false);
+  });
+  test('authorization loss after evaluation cannot disclose previous matches',async()=>{
+    const pod=makePod();
+    let calls=0;
+    const source=createAuthorizedAppPodSearch({call:pod.call},async()=>{
+      calls++;
+      return calls===1?{appUri:APP,podOwner:OWNER,dataset:'alice',epoch:'fixture-1'}:null;
+    },readSandboxConfig({}));
+    await expect(search(source,'note')).rejects.toThrow('Authorized pod search unavailable');
+    expect(calls).toBe(2);
+  });
+  test('revoked resource access is refused even when the admission epoch is unchanged',async()=>{
+    const pod=makePod();
+    const real=pod.call.getMockImplementation();
+    let checks=0;
+    pod.call.mockImplementation(async(action,params)=>{
+      if(action==='webacl.resource.hasRights'&&params.resourceUri===NOTES+'/n1'&&++checks>1)return {read:false};
+      return real(action,params);
+    });
+    const source=createAuthorizedAppPodSearch({call:pod.call},auth(),readSandboxConfig({}));
+    await expect(search(source,'note')).rejects.toThrow('Authorized pod search unavailable');
+  });
+  test('bounded overflow is unavailable, not falsely empty or silently incomplete',async()=>{
+    const pod=makePod();
+    const source=createAuthorizedAppPodSearch({call:pod.call},auth(),readSandboxConfig({}));
+    const coordinator=new ProviderSearchCoordinator(5000,2);
+    expect(await coordinator.search([{scope:'personal',request:{query:'note',limit:10}}],new Map([['personal',source]])))
+      .toEqual([{scope:'personal',status:'ok',page:{results:[{resourceId:NOTES+'/n1'}]}}]);
+    // Two readable event names contain the letter c.
+    await expect(search(source,'c',1)).rejects.toThrow('Authorized pod search unavailable');
+    await expect(source.search({query:'note',limit:10,cursor:'unqualified'},signal)).rejects.toThrow('Authorized pod search unavailable');
+  });
+});
+
+
+describe('authorization-bound encrypted pod search continuation',()=>{
+  const {createAuthorizedAppPodSearch}=require('../services/utils/authorized-app-pod-search.mts');
+  const {randomBytes}=require('node:crypto');
+  const signal=new AbortController().signal;
+  test('paginates without overlap and refuses changed scope, query, limit, tampering and expiry',async()=>{
+    const pod=makePod();
+    const key=randomBytes(32);
+    let epoch='fixture-1',clock=1700000000000;
+    const auth=async()=>({appUri:APP,podOwner:OWNER,dataset:'alice',epoch});
+    const source=createAuthorizedAppPodSearch({call:pod.call},auth,readSandboxConfig({}),{key,now:()=>clock});
+    const first=await source.search({query:'c',limit:1},signal);
+    expect(first.results).toEqual([{resourceId:EVENTS+'/e1'}]);
+    expect(typeof first.cursor).toBe('string');
+    expect(Buffer.from(first.cursor,'base64url').includes(Buffer.from(EVENTS))).toBe(false);
+    const second=await source.search({query:'c',limit:1,cursor:first.cursor},signal);
+    expect(second.results).toEqual([{resourceId:EVENTS+'/e2'}]);
+    expect(second.cursor).toBeUndefined();
+    const invalid=async(request)=>expect(source.search(request,signal)).rejects.toThrow('Authorized pod search unavailable');
+    await invalid({query:'note',limit:1,cursor:first.cursor});
+    await invalid({query:'c',limit:2,cursor:first.cursor});
+    await invalid({query:'c',limit:1,cursor:(first.cursor[0]==='A'?'B':'A')+first.cursor.slice(1)});
+    epoch='fixture-2';
+    await invalid({query:'c',limit:1,cursor:first.cursor});
+    epoch='fixture-1';
+    clock+=5*60*1000;
+    await invalid({query:'c',limit:1,cursor:first.cursor});
+  });
+  test('another application or Pod cannot reuse a continuation',async()=>{
+    const pod=makePod(),key=randomBytes(32);
+    const opts={key};
+    const auth=(appUri,podOwner,dataset)=>async()=>({appUri,podOwner,dataset,epoch:'fixture-1'});
+    const source=createAuthorizedAppPodSearch({call:pod.call},auth(APP,OWNER,'alice'),readSandboxConfig({}),opts);
+    const first=await source.search({query:'c',limit:1},signal);
+    for(const other of [auth(APP_WITHOUT_RIGHT,OWNER,'alice'),auth(APP,BASE+'/bob','bob')]){
+      const next=createAuthorizedAppPodSearch({call:pod.call},other,readSandboxConfig({}),opts);
+      await expect(next.search({query:'c',limit:1,cursor:first.cursor},signal)).rejects.toThrow('Authorized pod search unavailable');
+    }
+    const wrongKey=createAuthorizedAppPodSearch({call:pod.call},auth(APP,OWNER,'alice'),readSandboxConfig({}),{key:randomBytes(32)});
+    await expect(wrongKey.search({query:'c',limit:1,cursor:first.cursor},signal)).rejects.toThrow('Authorized pod search unavailable');
+  });
+});
+
+
+describe('direct owner registered content search over existing RDF worker',()=>{
+  const {createDirectOwnerPodSearch,createAuthorizedAppPodSearch}=require('../services/utils/authorized-app-pod-search.mts');
+  const {randomBytes}=require('node:crypto');
+  const shape='https://shapes.example/owner-note';
+  const root=OWNER+'/data';
+  const admission={appUri:OWNER,podOwner:OWNER,dataset:'alice',epoch:'owner-1'};
+  const signal=new AbortController().signal;
+  function ownerPod(){
+    const pod=makePod();
+    const real=pod.call.getMockImplementation();
+    pod.call.mockImplementation(async(action,params,opts)=>{
+      if(action==='solid-storage.getUrl')return root;
+      if(action==='data-registry.get')return {id:root+'/registry',type:'interop:DataRegistry','interop:hasDataRegistration':[NOTES,EVENTS]};
+      if(action==='data-registrations.getByShapeTree'&&params.shapeTreeUri===shape)return NOTES;
+      if(action==='webacl.resource.hasRights'&&params.webId===OWNER)return {read:params.resourceUri===NOTES+'/n1'||params.resourceUri===NOTES+'/n2'};
+      return real(action,params,opts);
+    });
+    return pod;
+  }
+  test('direct owner sees own private and public note data; app remains separately scoped',async()=>{
+    const pod=ownerPod(),auth=async()=>admission;
+    const source=createDirectOwnerPodSearch({call:pod.call},auth,[shape],readSandboxConfig({}));
+    expect(await source.search({query:'note',limit:10},signal)).toEqual({results:[{resourceId:NOTES+'/n1'},{resourceId:NOTES+'/n2'}]});
+    expect(await source.search({query:SECRET,limit:10},signal)).toEqual({results:[]});
+    expect(await source.search({query:'Picnic',limit:10},signal)).toEqual({results:[]});
+    const app=createAuthorizedAppPodSearch({call:pod.call},async()=>({...admission,appUri:APP}),readSandboxConfig({}));
+    expect(await app.search({query:'note',limit:10},signal)).toEqual({results:[{resourceId:NOTES+'/n1'}]});
+  });
+  test('refuses non-owner admission and out-of-registry container before reading it',async()=>{
+    const pod=ownerPod();
+    const denied=createDirectOwnerPodSearch({call:pod.call},async()=>({...admission,appUri:APP}),[shape],readSandboxConfig({}));
+    await expect(denied.search({query:'note',limit:10},signal)).rejects.toThrow('Authorized pod search unavailable');
+    const real=pod.call.getMockImplementation();
+    pod.call.mockImplementation(async(action,params,opts)=>{
+      if(action==='data-registrations.getByShapeTree')return root+'/unregistered';
+      return real(action,params,opts);
+    });
+    const source=createDirectOwnerPodSearch({call:pod.call},async()=>admission,[shape],readSandboxConfig({}));
+    await expect(source.search({query:'note',limit:10},signal)).rejects.toThrow('Owner search scope refused');
+    expect(pod.call.mock.calls.some(([action,params])=>action==='ldp.container.getUris'&&params.containerUri===root+'/unregistered')).toBe(false);
+  });
+  test('owner pagination cannot be reused by a delegated app or after epoch changes',async()=>{
+    const pod=ownerPod(),key=randomBytes(32);
+    let epoch='owner-1';
+    const source=createDirectOwnerPodSearch({call:pod.call},async()=>({...admission,epoch}),[shape],readSandboxConfig({}),{key});
+    const first=await source.search({query:'note',limit:1},signal);
+    expect(first.results).toEqual([{resourceId:NOTES+'/n1'}]);
+    expect(await source.search({query:'note',limit:1,cursor:first.cursor},signal)).toEqual({results:[{resourceId:NOTES+'/n2'}]});
+    const app=createAuthorizedAppPodSearch({call:pod.call},async()=>({...admission,appUri:APP}),readSandboxConfig({}),{key});
+    await expect(app.search({query:'note',limit:1,cursor:first.cursor},signal)).rejects.toThrow('Authorized pod search unavailable');
+    epoch='owner-2';
+    await expect(source.search({query:'note',limit:1,cursor:first.cursor},signal)).rejects.toThrow('Authorized pod search unavailable');
+  });
+});
+
+describe('bounded search cancellation and provider work drain',()=>{
+  const {createAuthorizedAppPodSearch}=require('../services/utils/authorized-app-pod-search.mts');
+  const auth=async()=>({appUri:APP,podOwner:OWNER,dataset:'alice',epoch:'cancel-fixture'});
+  test('waits for an admitted provider call and does not dispatch new reads after cancellation',async()=>{
+    const pod=makePod(),controller=new AbortController();
+    const original=pod.call.getMockImplementation();
+    let enter,release;
+    const entered=new Promise(resolve=>{enter=resolve;});
+    const barrier=new Promise(resolve=>{release=resolve;});
+    pod.call.mockImplementation(async(action,params,opts)=>{
+      if(action==='data-authorizations.getForApp'){enter();await barrier;}
+      return original(action,params,opts);
+    });
+    const source=createAuthorizedAppPodSearch({call:pod.call},auth,readSandboxConfig({}));
+    const pending=source.search({query:'note',limit:10},controller.signal);
+    let settled=false;
+    void pending.then(()=>{settled=true;},()=>{settled=true;});
+    try{
+      await entered;
+      controller.abort();
+      await new Promise(resolve=>setImmediate(resolve));
+      expect(settled).toBe(false);
+    }finally{release();}
+    await expect(pending).rejects.toMatchObject({name:'AbortError'});
+    expect(pod.call.mock.calls.some(([action])=>action==='ldp.container.getUris')).toBe(false);
+  });
+  test('drains parallel ACL checks after a failed check before settling',async()=>{
+    const pod=makePod();
+    const original=pod.call.getMockImplementation();
+    let enter,release,checks=0;
+    const entered=new Promise(resolve=>{enter=resolve;});
+    const barrier=new Promise(resolve=>{release=resolve;});
+    pod.call.mockImplementation(async(action,params,opts)=>{
+      if(action==='webacl.resource.hasRights'){
+        checks++;
+        if(params.resourceUri===NOTES+'/n1'){enter();await barrier;}
+        else throw Error('fixture ACL unavailable');
+      }
+      return original(action,params,opts);
+    });
+    const source=createAuthorizedAppPodSearch({call:pod.call},auth,{...readSandboxConfig({}),aclConcurrency:2});
+    const pending=source.search({query:'note',limit:10},new AbortController().signal);
+    let settled=false;
+    void pending.then(()=>{settled=true;},()=>{settled=true;});
+    try{
+      await entered;
+      await new Promise(resolve=>setImmediate(resolve));
+      expect(checks).toBe(2);
+      expect(settled).toBe(false);
+    }finally{release();}
+    await expect(pending).rejects.toThrow('fixture ACL unavailable');
+    expect(pod.calls.some(({action,params})=>action==='triplestore.query'&&params.accept==='application/n-triples')).toBe(false);
   });
 });

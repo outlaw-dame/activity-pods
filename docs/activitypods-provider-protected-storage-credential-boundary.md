@@ -215,7 +215,7 @@ after that pass should a separate review consider production release.
 ## P1b — actual provider service delegates creation in disposable acceptance
 
 `backend/services/core/dataset-provisioning.mts` now has a **test-only**
-delegation branch calling the shared `backend/services/utils/atproto-dataset-admin-delegation.js`
+delegation branch calling the shared `backend/services/utils/atproto-dataset-admin-delegation.mts`
 client. The change occurs before *any* triplestore existence check or
 admin fallback. When enabled by the exact disposable testing combination,
 the service requires the explicit operation-scoped `ctx.params.datasetAdminTicket`, checks exact

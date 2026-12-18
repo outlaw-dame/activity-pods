@@ -1,7 +1,12 @@
 const { WebAclMiddleware, CacherMiddleware } = require('@semapps/webacl');
 const { ObjectsWatcherMiddleware } = require('@semapps/sync');
 const { AccountEnrollmentMiddleware } = require('./middlewares/account-enrollment.mts');
+const { UsernameCaseMiddleware } = require('./middlewares/username-case.mts');
+const { AccountRouteGuardsMiddleware } = require('./middlewares/account-route-guards.mts');
+const { SessionLifetimeMiddleware } = require('./middlewares/session-lifetime.mts');
 const { AppControlMiddleware } = require('./middlewares/app-control.mts');
+const { ScopedAuthorizationCacheMiddleware } = require('./middlewares/sai-scoped-cache.mts');
+const { ScopedLifecycleAccessMiddleware } = require('./middlewares/sai-scoped-lifecycle-access.mts');
 const { LdpWritePermissionsMiddleware } = require('./middlewares/ldp-write-permissions.mts');
 const RemoteFetchRouterMiddleware = require('./middlewares/remote-fetch-router');
 const { SanitizeStatusMessageMiddleware } = require('./middlewares/sanitize-status-message.mts');
@@ -20,6 +25,9 @@ const { ReplyPoliciesMiddleware } = require('./middlewares/reply-policies.mts');
 const { SearchConsentMiddleware } = require('./middlewares/search-consent.mts');
 const { QuotePostsMiddleware } = require('./middlewares/quote-posts.mts');
 const { ActorMetadataMiddleware } = require('./middlewares/actor-metadata.mts');
+const { ActorMainKeyMiddleware } = require('./middlewares/actor-main-key.mts');
+const { LocalFragmentMiddleware } = require('./middlewares/local-fragment.mts');
+const { FederationWireReadMiddleware } = require('./middlewares/federation-wire-read.mts');
 const AuthorAttributionMiddleware = require('./middlewares/author-attribution');
 const { Fep4adbMiddleware } = require('./middlewares/fep-4adb.mts');
 const { Fep5bf0CollectionViewsMiddleware } = require('./middlewares/fep-5bf0-collection-views.mts');
@@ -32,6 +40,14 @@ const { AdspLocalOntologyRegistrationMiddleware } = require('./middlewares/adsp-
 const { ActorBindingMiddleware } = require('./middlewares/actor-binding.mts');
 const { InboundEmbedCheckMiddleware } = require('./middlewares/inbound-embed-check.mts');
 const { BlockEnforcementMiddleware } = require('./middlewares/block-enforcement.mts');
+const { PodContainerBootstrapMiddleware } = require('./middlewares/pod-container-bootstrap.mts');
+const { ActorCollectionsBootstrapMiddleware } = require('./middlewares/actor-collections-bootstrap.mts');
+const { CollectionPodDatasetMiddleware } = require('./middlewares/collection-pod-dataset.mts');
+const { LazyPostCollectionsMiddleware } = require('./middlewares/lazy-post-collections.mts');
+const { LocalReplyPolicyGateMiddleware } = require('./middlewares/local-reply-policy-gate.mts');
+const { FollowTargetAliasMiddleware } = require('./middlewares/follow-target-alias.mts');
+const { InboxActorMismatchLogMiddleware } = require('./middlewares/inbox-actor-mismatch-log.mts');
+const { SignerKeyCacheMiddleware } = require('./middlewares/signer-key-cache.mts');
 const { createPhase8Tier1Instrumentation } = require('./lib/apdm-phase8-tier1-instrumentation');
 const { createPhase11QueryAttribution } = require('./lib/apdm-phase11-query-attribution');
 const { createFanoutCallPathProfile } = require('./lib/apdm-fanout-call-path-profile.mts');
@@ -131,6 +147,17 @@ function createPodCellMiddlewares() {
     CacherMiddleware(cacherConfig),
     WebAclMiddleware({ baseUrl: CONFIG.BASE_URL, podProvider: true }),
     SkipOrphanBlankNodesCleanupMiddleware({ enabled: CONFIG.SKIP_ORPHAN_BLANK_NODE_CLEANUP }),
+    // Collection add/remove between two Pods on this provider (follow, unfollow) checks the
+    // collection in its own Pod. SEMAPPS_COLLECTION_POD_DATASET=false turns it off.
+    CollectionPodDatasetMiddleware({ baseUrl: CONFIG.BASE_URL, enabled: CONFIG.COLLECTION_POD_DATASET_ENABLED }),
+    // A post links its replies/context/history collections from the start; they are made on first use.
+    LazyPostCollectionsMiddleware({ baseUrl: CONFIG.BASE_URL, enabled: CONFIG.LAZY_POST_COLLECTIONS }),
+    // Replies between two Pods on this provider skip the inbox's reply-policy check; check them here.
+    LocalReplyPolicyGateMiddleware({ baseUrl: CONFIG.BASE_URL, enabled: CONFIG.CONVERSATION_RECORD_RECEIVED }),
+    // Unfollow also removes a remote account's published id when it was followed by another of its URLs.
+    FollowTargetAliasMiddleware({ baseUrl: CONFIG.BASE_URL, enabled: CONFIG.UNFOLLOW_BY_ACTOR_ID_ENABLED, logger: console }),
+    InboxActorMismatchLogMiddleware({ logger: console }),
+    SignerKeyCacheMiddleware(),
     // Phase 10 remains default-OFF. When explicitly enabled it owns exactly one
     // process-global local-delivery scope seam and refuses ambiguous duplicate ownership.
     ApdmLocalDeliveryDatasetExistMemoMiddleware({ enabled: CONFIG.APDM_LOCAL_DELIVERY_DATASET_EXIST_MEMO_ENABLED }),
@@ -145,6 +172,12 @@ function createPodCellMiddlewares() {
     QuotePostsMiddleware(),
     ReplyPoliciesMiddleware(),
     ActorMetadataMiddleware(),
+    // Other servers see the Pod's key at <actor>#main-key, as Mastodon publishes it (Bonfire needs this form).
+    ActorMainKeyMiddleware(),
+    // A fragment of a Pod's own document (<actor>#main-key) is local to that Pod, not another server's resource.
+    LocalFragmentMiddleware(),
+    // Other servers read posts with the full public address and a published date, as Mastodon serves them.
+    FederationWireReadMiddleware(),
     AuthorAttributionMiddleware(),
     Fep4adbMiddleware(),
     Fep5bf0CollectionViewsMiddleware(CONFIG.BASE_URL),
@@ -164,7 +197,9 @@ function createPodCellMiddlewares() {
     RemoteFetchRouterMiddleware({ baseUrl: CONFIG.BASE_URL }),
     // Last, so it wraps outermost: an activity from a blocked actor is dropped before any other inbox
     // middleware does work for it. Off switch: POD_BLOCK_ENFORCEMENT=false.
-    BlockEnforcementMiddleware()
+    BlockEnforcementMiddleware(),
+    ScopedAuthorizationCacheMiddleware(),
+    ScopedLifecycleAccessMiddleware()
   );
 
   // Keep APDM measurement entirely opt-in. Phase 8 is installed first so
@@ -191,7 +226,19 @@ const actionCacheKind =
       : 'scan'
     : 'none';
 // Apply on every broker that may host auth actions, including distributed cells.
+// Usernames are case-insensitive: lowercase them before signup, login and account lookups.
+middlewares.push(UsernameCaseMiddleware());
+middlewares.push(AccountRouteGuardsMiddleware({ ownUrls: [CONFIG.FRONTEND_URL, CONFIG.BASE_URL] }));
+middlewares.push(SessionLifetimeMiddleware());
 middlewares.push(AccountEnrollmentMiddleware());
+// Apply on every broker that may host ldp.registry: a new Pod's containers are created level by level in parallel
+// instead of one at a time, which was most of the signup wait. Off switch: POD_PARALLEL_CONTAINER_BOOTSTRAP=false.
+middlewares.push(PodContainerBootstrapMiddleware());
+// Apply on every broker that may host activitypub.collections-registry: a new actor's collections are attached in
+// parallel (ACTOR_COLLECTIONS_CONCURRENCY, default 6) instead of one at a time, so signup's wait for inbox, outbox,
+// followers and following doesn't run out. Signup adds the actor type with ldp.resource.patch, so the patched event
+// is the one that matters; created and updated are covered too. Off switch: ACTOR_PARALLEL_COLLECTIONS=false.
+middlewares.push(ActorCollectionsBootstrapMiddleware());
 // Apply on every broker: any action may set ctx.meta.$statusMessage, and a
 // refused character there crashes the process that writes the HTTP response.
 middlewares.push(SanitizeStatusMessageMiddleware());

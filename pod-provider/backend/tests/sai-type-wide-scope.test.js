@@ -1,0 +1,51 @@
+jest.mock('@semapps/activitypub', () => ({ FULL_ACTIVITY_TYPES: {}, FULL_ACTOR_TYPES: {} }));
+jest.mock('@semapps/ldp', () => ({
+  arrayOf: value => value == null ? [] : [].concat(value),
+  hasType: (value, type) => value.type === type,
+  getParentContainerUri: uri => uri.slice(0, uri.lastIndexOf('/')),
+  getWebIdFromUri: uri => uri
+}));
+const { AppControlMiddleware } = require('../middlewares/app-control.mts');
+const baseUrl = 'https://provider.example/', owner = baseUrl + 'alice', app = 'https://app.example/client';
+const type = 'https://shapes.example/Article';
+const legacy = { 'interop:scopeOfAuthorization': 'interop:All', 'interop:accessMode': ['acl:Read', 'acl:Write'],
+  'interop:registeredShapeTree': 'https://shapes.example/articles' };
+const middleware = AppControlMiddleware({ baseUrl });
+function fixture(action, grant) {
+  const next = jest.fn(async () => ({ type }));
+  const ctx = { meta: { webId: app }, params: action === 'activitypub.outbox.post' ?
+    { collectionUri: owner + '/outbox', type: 'Update', object: { id: owner + '/data/other' } } :
+    { username: 'alice', id: 'https://remote.example/article', method: 'PUT' },
+    call: jest.fn(async (name, args) => {
+      if (name === 'app-registrations.isRegistered') return true;
+      if (name === 'access-authorizations.getSpecialRights') return ['apods:PostOutbox'];
+      if (name === 'data-authorizations.getForApp') return [grant];
+      if (name === 'ldp.resource.get' || name === 'ldp.remote.get') return { type };
+      if (name === 'shape-trees.getShapeUri') return 'https://shapes.example/shape';
+      if (name === 'shacl.getTypes') return [type];
+      if (name === 'jsonld.parser.expandTypes') return [].concat(args.types);
+      throw Error('Unexpected service call ' + name);
+    }) };
+  return { ctx, next, run: () => middleware.localAction(next, { name: action })(ctx) };
+}
+describe.each(['activitypub.outbox.post', 'signature.proxy.api_query'])('%s type-wide grant boundary', action => {
+  test('explicit whole-registration grant keeps existing permitted behavior', async () => {
+    const f = fixture(action, legacy);
+    await expect(f.run()).resolves.toEqual({ type });
+    expect(f.next).toHaveBeenCalledTimes(1);
+    expect(f.ctx.call.mock.calls.some(c => c[0] === 'shape-trees.getShapeUri')).toBe(true);
+  });
+  test.each([
+    { 'interop:scopeOfAuthorization': 'interop:SelectedFromRegistry' },
+    { 'interop:scopeOfAuthorization': undefined },
+    { 'interop:scopeOfAuthorization': ['interop:All', 'interop:SelectedFromRegistry'] },
+    { 'interop:hasDataInstance': owner + '/data/selected' },
+    { 'http://www.w3.org/ns/solid/interop#scopeOfAuthorization': 'interop:SelectedFromRegistry' }
+  ])('never expands selected or contradictory authorization into type-wide access %j', async patch => {
+    const f = fixture(action, { ...legacy, ...patch });
+    await expect(f.run()).rejects.toThrow();
+    expect(f.next).not.toHaveBeenCalled();
+    expect(f.ctx.meta.webId).toBe(app);
+    expect(f.ctx.call.mock.calls.some(c => c[0] === 'shape-trees.getShapeUri')).toBe(false);
+  });
+});

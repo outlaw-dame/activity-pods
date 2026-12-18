@@ -79,7 +79,32 @@ describe('search consent utilities', () => {
     expect(consent.explicitlySet).toBe(false);
   });
 
-  test('normalizes actor output and defaults missing consent to indexable false', () => {
+  test('global search honors account opt-out tags and explicit false even when a post grants public search', () => {
+    for (const actor of [
+      { indexable: false },
+      { indexable: true, 'toot:indexable': false },
+      { indexable: true, noindex: true },
+      { indexable: true, summary: '<p>#NoIndex</p>' },
+      { indexable: true, tag: [{ type: 'Hashtag', name: '#NoBots' }] },
+      { indexable: true, summary: '#NoSearch #NoScrape' },
+    ]) {
+      expect(resolvePublicSearchConsent({ to: [AS_PUBLIC], searchableBy: AS_PUBLIC }, { attributedToActor: actor }))
+        .toMatchObject({ isPublic: false, explicitlySet: true, policyOptOut: true });
+    }
+  });
+
+  test('requires a current local actor lookup and honors its provider discovery switch', () => {
+    const object = { to: [AS_PUBLIC], searchableBy: AS_PUBLIC };
+    expect(resolvePublicSearchConsent(object, { localActor: true })).toMatchObject({ isPublic: false, explicitlySet: false });
+    expect(resolvePublicSearchConsent(object, { localActor: true, attributedToActor: { indexable: true, discoverable: false } }))
+      .toMatchObject({ isPublic: false, actorDiscoverable: false, policyOptOut: true });
+    expect(resolvePublicSearchConsent(object, { attributedToActor: { indexable: true, discoverable: false } }))
+      .toMatchObject({ isPublic: true, actorDiscoverable: false });
+    expect(resolvePublicSearchConsent(object, { localActor: true, attributedToActor: { indexable: true, summary: '#NoIndexingExample' } }))
+      .toMatchObject({ isPublic: true, explicitlySet: true });
+  });
+
+  test('normalizes remote actor output and defaults missing consent to indexable false', () => {
     const actor = normalizeActorSearchConsentForOutput({
       id: 'https://example.com/users/alice',
       type: 'Person',

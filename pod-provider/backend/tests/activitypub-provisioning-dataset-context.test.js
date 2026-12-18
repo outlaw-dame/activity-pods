@@ -1,4 +1,7 @@
-const { ActivityPubProvisioningService: activityPubProvisioning } = require('../services/activitypub-provisioning.mts');
+const {
+  ActivityPubProvisioningService: activityPubProvisioning,
+  actorReadyWait
+} = require('../services/activitypub-provisioning.mts');
 
 const WEB_ID = 'https://pod.example/alice';
 const DATASET = 'alice';
@@ -48,7 +51,9 @@ describe('ActivityPub provisioning dataset authority', () => {
       action: 'activitypub.actor.awaitCreateComplete',
       params: {
         actorUri: WEB_ID,
-        additionalKeys: ['preferredUsername', 'inbox', 'outbox', 'followers', 'following']
+        additionalKeys: ['preferredUsername', 'inbox', 'outbox', 'followers', 'following'],
+        delayMs: 250,
+        maxTries: 360
       },
       options: { meta: { dataset: DATASET } }
     });
@@ -78,5 +83,31 @@ describe('ActivityPub provisioning dataset authority', () => {
       type: 'ACTIVITYPUB_PROVISIONING_DATASET_MISMATCH'
     });
     expect(calls.map(call => call.action)).toEqual(['auth.account.findByWebId']);
+  });
+});
+
+describe('ActivityPub actor readiness wait', () => {
+  test('waits up to 90 seconds by default, polling 4 times a second', () => {
+    expect(actorReadyWait({})).toEqual({ delayMs: 250, maxTries: 360 });
+  });
+
+  test('takes a longer budget and another poll interval from the environment', () => {
+    expect(
+      actorReadyWait({ ACTIVITYPUB_ACTOR_READY_TIMEOUT_MS: '120000', ACTIVITYPUB_ACTOR_READY_POLL_MS: '500' })
+    ).toEqual({ delayMs: 500, maxTries: 240 });
+  });
+
+  test('never waits less than SemApps own 20 seconds, nor polls faster than 4 times a second', () => {
+    expect(
+      actorReadyWait({ ACTIVITYPUB_ACTOR_READY_TIMEOUT_MS: '1000', ACTIVITYPUB_ACTOR_READY_POLL_MS: '10' })
+    ).toEqual({ delayMs: 250, maxTries: 80 });
+  });
+
+  test('ignores values that are not numbers and caps the wait at 10 minutes', () => {
+    expect(actorReadyWait({ ACTIVITYPUB_ACTOR_READY_TIMEOUT_MS: 'soon', ACTIVITYPUB_ACTOR_READY_POLL_MS: '' })).toEqual({
+      delayMs: 250,
+      maxTries: 360
+    });
+    expect(actorReadyWait({ ACTIVITYPUB_ACTOR_READY_TIMEOUT_MS: '99999999' })).toEqual({ delayMs: 250, maxTries: 2400 });
   });
 });

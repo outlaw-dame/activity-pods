@@ -4,10 +4,15 @@
 // and auth-internal.verify) must not tell which accounts exist, and must limit
 // password guessing per account with bounded memory.
 
-const signingSchema = require('../services/signing.service');
+const signingSchema = require('../services/signing.service.mts').SigningService;
 const { AuthInternalService } = require('../services/auth-internal.service.mts');
 
+const { matchAppPassword, newAppPasswordRecord } = require('../utils/app-passwords.mts');
+
 const TOKEN = 'c'.repeat(64);
+const APP = newAppPasswordRecord('Graysky', Date.now());
+let aliceAppPasswords = [APP.record];
+let appPasswordLookups = 0;
 const ALICE = 'http://localhost:3000/alice';
 const PASSWORD = 'correct horse battery staple';
 const SAVED = {};
@@ -50,6 +55,12 @@ async function verify(action, service, canonicalAccountId, password) {
       if (name === 'auth.account.findByWebId') {
         return input.webId === ALICE ? { username: 'alice', webId: ALICE } : null;
       }
+      if (name === 'app-passwords-api.matchForWebId') {
+        appPasswordLookups += 1;
+        if (aliceAppPasswords === 'down') throw new Error('triplestore unavailable');
+        const match = input.webId === ALICE ? matchAppPassword(aliceAppPasswords, input.password) : null;
+        return match ? { id: match.id } : null;
+      }
       if (name === 'auth.account.verify') {
         if (input.username === 'alice' && input.password === PASSWORD) return true;
         throw new Error('Invalid password');
@@ -70,7 +81,7 @@ describe.each(endpoints)('%s', (_name, schema, action) => {
     expect(wrong).toEqual(unknown);
     await expect(verify(action, service, ALICE, PASSWORD)).resolves.toEqual({
       status: 200,
-      body: { ok: true, scope: 'full' }
+      body: { ok: true, scope: 'full', credential: 'password' }
     });
   });
 
@@ -159,5 +170,41 @@ describe('failure tracking memory', () => {
     now += 60000;
     expect(limiter.isLimited(blocked)).toBe(false);
     expect(limiter.buckets.size).toBe(0);
+  });
+});
+
+describe.each(endpoints)('%s with app passwords', (_name, schema, action) => {
+  afterEach(() => { aliceAppPasswords = [APP.record]; appPasswordLookups = 0; });
+
+  test('an app password signs in with the restricted scope and names itself', async () => {
+    const service = makeService(schema);
+    await expect(verify(action, service, ALICE, APP.password)).resolves.toEqual({
+      status: 200,
+      body: { ok: true, scope: 'app_password_restricted', credential: `app:${APP.record.id}` }
+    });
+  });
+
+  test('a removed app password, or one in the right format that was never issued, is refused', async () => {
+    const service = makeService(schema);
+    await expect(verify(action, service, ALICE, 'abcd-efgh-ijkl-mnop')).resolves.toMatchObject({ status: 401 });
+    aliceAppPasswords = [];
+    await expect(verify(action, service, ALICE, APP.password)).resolves.toMatchObject({ status: 401 });
+  });
+
+  test('an ordinary password is never looked up as an app password', async () => {
+    const service = makeService(schema);
+    await expect(verify(action, service, ALICE, PASSWORD)).resolves.toMatchObject({ status: 200 });
+    expect(appPasswordLookups).toBe(0);
+  });
+
+  test('when app passwords cannot be read, the check fails rather than answering no', async () => {
+    const service = makeService(schema);
+    aliceAppPasswords = 'down';
+    await expect(verify(action, service, ALICE, APP.password)).rejects.toThrow('triplestore unavailable');
+  });
+
+  test("one account's app password does not open another", async () => {
+    const service = makeService(schema);
+    await expect(verify(action, service, 'http://localhost:3000/nobody', APP.password)).resolves.toMatchObject({ status: 401 });
   });
 });

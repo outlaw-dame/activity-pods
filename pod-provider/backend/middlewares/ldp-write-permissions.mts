@@ -21,6 +21,7 @@
  * On by default. APODS_LDP_WRITE_CHECKS=false turns it off (escape hatch only).
  */
 import sparqljs from 'sparqljs';
+import { isLegacyWholeRegistrationAuthorization } from '../services/utils/sai-v23-policy.mts';
 import type { UpdateOperation } from 'sparqljs';
 import moleculer from 'moleculer';
 
@@ -108,11 +109,12 @@ const appendGrantedByDataAuthorization = async (
       | null
       | undefined;
     for (const authorization of authorizations || []) {
+      if (!isLegacyWholeRegistrationAuthorization(authorization)) continue;
       const modes: unknown[] = ([] as unknown[]).concat(authorization?.['interop:accessMode'] || []);
       const shapeTreeUri = authorization?.['interop:registeredShapeTree'];
       if (!modes.includes('acl:Append') || !shapeTreeUri) continue;
       const registered = await ctx.call('data-registrations.getByShapeTree', { shapeTreeUri, podOwner });
-      if (registered !== containerUri) continue;
+      if (registered !== containerUri || authorization?.['interop:hasDataRegistration'] !== containerUri) continue;
       await ctx.call('webacl.resource.addRights', {
         resourceUri: containerUri,
         additionalRights: { user: { uri: appUri, append: true } },

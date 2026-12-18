@@ -284,6 +284,7 @@ const main = async () => {
   // 3. The mirror on, copying the Pods while traffic writes to them
   const broker = await startBroker(true);
   let restarted = false;
+  let restartTask;
   const live = [...podNames];
   const restartAt = Date.now() + SECONDS * 400;
   report.withMirror = await traffic(broker, {
@@ -294,16 +295,20 @@ const main = async () => {
       if (MIRROR_CONTAINER && !restarted && Date.now() > restartAt) {
         restarted = true;
         // Without blocking: traffic keeps running while the mirror is down for a few seconds
-        (async () => {
+        restartTask = (async () => {
           console.log(`stopping ${MIRROR_CONTAINER} for 5 s mid-run`);
           await docker('stop', '--timeout', '1', MIRROR_CONTAINER);
           await sleep(5000);
           await docker('start', MIRROR_CONTAINER);
           console.log(`${MIRROR_CONTAINER} started again`);
-        })().catch(error => console.error(`restart failed: ${error.message}`));
+        })();
+        // Attach a handler immediately, but propagate the failure when
+        // the traffic phase finishes instead of silently continuing.
+        restartTask.catch(() => {});
       }
     }
   });
+  if (restartTask) await restartTask;
   report.mirrorRestarted = restarted;
 
   // Every queued mirrored write finished, then the sweep repairs what failed

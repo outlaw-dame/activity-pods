@@ -125,6 +125,20 @@ interface PlcSubmitterServiceThis {
 type EnabledPlcSubmitterServiceThis = PlcSubmitterServiceThis & { redis: Redis };
 
 const { MoleculerError } = moleculer.Errors;
+
+/** A signed did:plc tombstone: exactly { type: 'plc_tombstone', prev, sig } (https://web.plc.directory/spec/v0.1/did-plc). */
+function isSignedTombstone(op: PlcSignedOp | null | undefined): boolean {
+  return (
+    !!op &&
+    typeof op === 'object' &&
+    op.type === 'plc_tombstone' &&
+    Object.keys(op).length === 3 &&
+    typeof op.prev === 'string' &&
+    op.prev.length > 0 &&
+    typeof op.sig === 'string' &&
+    op.sig.length > 0
+  );
+}
 const DEFAULT_REDIS_URL = process.env.SEMAPPS_REDIS_CACHE_URL || process.env.REDIS_URL || 'redis://localhost:6379';
 const TRUNCATED_ERROR_BODY_BYTES = 256;
 
@@ -338,7 +352,15 @@ export const AtprotoPlcSubmitterService = {
       async handler(this: EnabledPlcSubmitterServiceThis, ctx: PlcSubmitterContext) {
         this._assertEnabled();
         const { canonicalAccountId, did, signedOp, transition } = ctx.params;
-        if (signedOp?.type !== 'plc_operation' || typeof signedOp.prev !== 'string' || typeof signedOp.sig !== 'string') {
+        // A tombstone (exactly type, prev and sig) is queued only as the operator's staging DID retirement
+        // (lib/atproto-staging-did-retirement.mts); the signer is what admits it, this only keeps the two apart.
+        const tombstone = isSignedTombstone(signedOp);
+        if (
+          (signedOp?.type !== 'plc_operation' && !tombstone) ||
+          typeof signedOp.prev !== 'string' ||
+          typeof signedOp.sig !== 'string' ||
+          tombstone !== (transition?.kind === 'tombstone')
+        ) {
           throw new MoleculerError('Not a signed PLC update operation', 400, 'ATPROTO_PLC_UPDATE_INVALID');
         }
         let opCid: string;

@@ -47,6 +47,18 @@ REVOKE ALL ON paper_credential_epoch.native_writes FROM
 -- preferences. The PostgreSQL trigger enforces the boundary even if an
 -- untrusted adapter or action tries a direct bcrypt update. A writer must
 -- first atomically record an op-specific receipt in THIS transaction.
+-- Keep the existing credential guard shared across local and hosted
+-- native stores. The hosted migration replaces only this fixture-origin
+-- predicate with the immutable reservation-derived WebID check.
+CREATE FUNCTION paper_credential_epoch.initial_native_webid_allowed(
+  p_native uuid,p_old jsonb,p_webid text
+) RETURNS boolean LANGUAGE sql STABLE STRICT SECURITY DEFINER
+SET search_path=pg_catalog AS $scope$
+  SELECT p_old ? 'signupReservationId' AND NOT(p_old ? 'webId')
+    AND p_webid='https://paper.example.org/' || (p_old->>'username');
+$scope$;
+REVOKE ALL ON FUNCTION paper_credential_epoch.initial_native_webid_allowed(uuid,jsonb,text) FROM PUBLIC;
+
 CREATE FUNCTION paper_credential_epoch.guard_native_account()
 RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER
 SET search_path=pg_catalog AS $guard$
@@ -89,8 +101,7 @@ BEGIN
         -- rebinding. This also agrees with guard_identity on the table.
         IF OLD.data ? 'webId'
           OR NOT (OLD.data ? 'signupReservationId')
-          OR NEW.data->>'webId' IS DISTINCT FROM
-             'https://paper.example.org/' || (OLD.data->>'username')
+          OR paper_credential_epoch.initial_native_webid_allowed(OLD.id,OLD.data,NEW.data->>'webId') IS DISTINCT FROM true
           OR EXISTS (
             SELECT 1 FROM paper_credential_epoch.owners e
             WHERE e.webid=NEW.data->>'webId'

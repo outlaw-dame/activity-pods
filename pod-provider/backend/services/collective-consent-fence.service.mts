@@ -28,6 +28,7 @@ interface CollectiveConsentFenceParams {
   principal: string;
   app: string;
   token: string;
+  expectedRevision?: number;
   grant?: BootstrapGrant;
 }
 /** The parts of a Moleculer Context the actions use. */
@@ -186,10 +187,20 @@ function pendingQuery(principal: unknown, app: unknown, token: string) {
   );
 }
 
-function completeQuery(principal: unknown, app: unknown, token: string, receipt: string) {
+function completeQuery(principal: unknown, app: unknown, token: string, receipt: string, expectedRevision?: number) {
   const s = subject(principal, app);
   const t = JSON.stringify(token);
   const r = JSON.stringify(receipt);
+  // For an outer registration fence, compare the revision and sole pending
+  // token inside the SAME dataset transaction as its consumption.
+  // Never interpolate a caller-supplied string as SPARQL.
+  if (expectedRevision !== undefined && (!Number.isSafeInteger(expectedRevision) || expectedRevision < 1)) throw invalid();
+  const guard = expectedRevision === undefined ? '' :
+    s + ' apods:collectiveConsentRevision ?expected ; apods:collectiveConsentStatus "blocked" . ' +
+    'FILTER(?expected = ' + expectedRevision + ') ' +
+    'FILTER NOT EXISTS { ' + s + ' apods:collectiveConsentRevision ?otherRevision . FILTER(!sameTerm(?expected, ?otherRevision)) } ' +
+    'FILTER NOT EXISTS { ' + s + ' apods:collectiveConsentStatus ?otherStatus . FILTER(!sameTerm(?otherStatus, "blocked")) } ' +
+    'FILTER NOT EXISTS { ' + s + ' apods:collectivePendingMutation ?otherToken . FILTER(!sameTerm(?otherToken, ' + t + ')) } ';
   // Keep a one-update-only proof that THIS invocation removed a pending
   // mutation. A historical completedMutation alone must never restore stable:
   // after offline recovery it remains as audit evidence, and replaying finish
@@ -220,7 +231,7 @@ function completeQuery(principal: unknown, app: unknown, token: string, receipt:
     s +
     ' apods:collectivePendingMutation ' +
     t +
-    ' . };\n' +
+    ' . ' + guard + '};\n' +
     'DELETE { ' +
     s +
     ' apods:collectiveConsentStatus "blocked" ; ' +
@@ -234,16 +245,14 @@ function completeQuery(principal: unknown, app: unknown, token: string, receipt:
     s +
     ' apods:collectiveCompletionReady ' +
     t +
-    ' ; ' +
-    'apods:collectiveConsentStatus "blocked" . ' +
+    ' ; apods:collectiveFinishReceipt ' + r +
+    ' ; apods:collectiveConsentStatus "blocked" . ' +
     'FILTER NOT EXISTS { ' +
     s +
     ' apods:collectivePendingMutation ?other . } };\n' +
-    'DELETE WHERE { ' +
-    s +
-    ' apods:collectiveCompletionReady ' +
-    t +
-    ' . }'
+    'DELETE { ' + s + ' apods:collectiveCompletionReady ' + t + ' . } ' +
+    'WHERE { ' + s + ' apods:collectiveCompletionReady ' + t +
+    ' ; apods:collectiveFinishReceipt ' + r + ' . }'
   );
 }
 
@@ -373,26 +382,28 @@ export const CollectiveConsentFenceService = {
       }
     },
     finish: {
-      params: { principal: 'string|min:1', app: 'string|min:1', token: 'string' },
+      params: { principal: 'string|min:1', app: 'string|min:1', token: 'string', expectedRevision: { type: 'number', integer: true, min: 1, optional: true } },
       async handler(this: CollectiveConsentFenceServiceThis, ctx: CollectiveConsentFenceContext) {
         if (!this.settings.enabled) {
           throw new MoleculerError('COLLECTIVE_CONSENT_BRIDGE_DISABLED', 503, 'COLLECTIVE_CONSENT_BRIDGE_DISABLED');
         }
-        const { principal, app, token } = ctx.params;
+        const { principal, app, token, expectedRevision } = ctx.params;
         if (!TOKEN.test(token))
           throw new MoleculerError('COLLECTIVE_INVALID_MUTATION_TOKEN', 400, 'COLLECTIVE_INVALID_MUTATION_TOKEN');
         const receipt = crypto.randomUUID();
         await ctx.call('triplestore.update', {
           dataset: 'settings',
           webId: 'system',
-          query: completeQuery(principal, app, token, receipt)
+          query: completeQuery(principal, app, token, receipt, expectedRevision)
         });
         const rows = await ctx.call('triplestore.query', {
           dataset: 'settings',
           webId: 'system',
           query: completedQuery(principal, app, token, receipt)
         });
-        return ensureRevision(rows);
+        const state = ensureRevision(rows, expectedRevision === undefined ? undefined : 'stable');
+        if (expectedRevision !== undefined && state.revision !== expectedRevision) throw invalid();
+        return state;
       }
     }
   },

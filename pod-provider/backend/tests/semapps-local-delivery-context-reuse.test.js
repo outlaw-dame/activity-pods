@@ -59,7 +59,7 @@ describe('APDM Phase 7 SemApps 1.3.6 local delivery patch', () => {
   test('production Docker image copies the lifecycle patcher before yarn install', () => {
     const dockerfile = fs.readFileSync(path.resolve(__dirname, '../../docker/backend.dockerfile'), 'utf8');
     const patcherCopy = dockerfile.indexOf('ADD backend/scripts/patch-semapps-activitypub-local-delivery.js');
-    const install = dockerfile.indexOf('RUN yarn install && yarn cache clean');
+    const install = dockerfile.indexOf('RUN yarn install --frozen-lockfile --non-interactive && yarn cache clean');
     expect(patcherCopy).toBeGreaterThan(-1);
     expect(install).toBeGreaterThan(patcherCopy);
   });

@@ -80,6 +80,16 @@ Test and measure: `scripts/fuseki-compaction-test.sh` (workflow `Fuseki compacti
 
 Newer Jena releases make the online path sufficient: later Fuseki versions accept `deleteOld=true` on `/$/compact` (JENA-2096), and the Jena 6 release notes add releasing database files promptly on deletion, including after compaction (apache/jena#3240). After such an upgrade, compaction can run online without a restart.
 
+## Hosted capacity incidents and maintenance gates
+
+Papel staging incident, 2026-12-14: the existing Railway Fuseki service was online on the raw pinned SemApps image, mounted at /fuseki, but the dedicated volume metric showed 928,038,912 bytes used of 1,002,438,656 bytes (92.58%). Four-hour growth was approximately 119 MB. The live startup command did not invoke the repository compaction wrapper. This is evidence of a deployment/configuration gap, not proof that every allocated block is TDB2 historical state.
+
+Immediate operator action: use Railway Live Resize on the existing volume (5 GB recommended for this incident). Never replace or detach it, lower the alert threshold to hide the condition, or run a second JVM against active datasets. Railway paid-plan live resize normally preserves the service and volume; confirm the volume identity, increased capacity and serving health. The connected integration did not expose resize. A Railway protective backup was requested separately; a completed filesystem backup is not by itself a restored, application-consistent recovery qualification.
+
+Before a compaction rollout: inventory allocated usage by dataset generations, backup files and other files without exporting RDF or private identifiers; verify the exact deployed image; establish backup and restore evidence; quiesce writes; confirm sufficient free copy space; qualify the wrapper and maintenance image against disposable data using the same pinned base; then perform an approved bounded maintenance restart and check RDF graph/content parity and representative reads/writes. Do not enable compaction on the raw production image or blindly delete a Data-NNNN directory. The startup compactor now requires an available-space reserve (FUSEKI_COMPACT_RESERVE_MB, default 256 MiB, minimum 128) and rechecks a conservative budget of twice the allocated current-generation size of the next batch plus that reserve. It skips new copies when headroom cannot be established. This is a conservative preflight, not a guarantee of allocation or a replacement for verified recovery. Existing interrupted-ledger recovery still precedes new copy selection.
+
+References: https://docs.railway.com/volumes ; https://jena.apache.org/documentation/tdb2/tdb2_admin.html .
+
 ## Query and update timeouts
 
 Apache Fuseki supports `arq:queryTimeout` and `arq:updateTimeout` in server, dataset, or endpoint configuration. ActivityPods does not inject those settings blindly here because datasets are dynamically created and the SemApps image carries custom WebACL behavior. A timeout rollout must prove dynamic TDB2 creation, WebACL enforcement, normal Pod writes, and long-but-valid maintenance operations first.

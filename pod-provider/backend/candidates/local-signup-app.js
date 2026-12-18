@@ -11,7 +11,11 @@ function createLocalSignupApp(port = 3443) {
   const returnUri = origin + '/callback';
   const groupUri = origin + '/access-need';
   const context = { id: '@id', type: '@type', interop: 'http://www.w3.org/ns/solid/interop#',
-    apods: 'http://activitypods.org/ns/core#', oidc: 'http://www.w3.org/ns/solid/oidc#' };
+    apods: 'http://activitypods.org/ns/core#', oidc: 'http://www.w3.org/ns/solid/oidc#',
+    'interop:hasAccessNeedGroup': { '@id': 'http://www.w3.org/ns/solid/interop#hasAccessNeedGroup', '@type': '@id' },
+    'interop:hasAuthorizationCallbackEndpoint': {
+      '@id': 'http://www.w3.org/ns/solid/interop#hasAuthorizationCallbackEndpoint', '@type': '@id'
+    } };
   const appDocument = JSON.stringify({ '@context': context, '@id': appUri, '@type': 'interop:Application',
     'interop:hasAccessNeedGroup': groupUri, 'interop:hasAuthorizationCallbackEndpoint': returnUri });
   const required = ['apods:CreateGroup', 'apods:ReadGroups', 'apods:ManageMembers'];

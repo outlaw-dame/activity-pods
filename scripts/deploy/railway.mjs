@@ -137,7 +137,7 @@ export class RailwayClient {
     try {
       payload = await response.json();
     } catch {
-      throw new RailwayError(`Railway API HTTP ${response.status} with a body that is not JSON`, { retryable: response.ok });
+      throw new RailwayError(`Railway API HTTP ${response.status} with a body that is not JSON`, { retryable: response.ok, ambiguous: response.ok });
     }
     if (Array.isArray(payload?.errors) && payload.errors.length > 0) {
       const message = payload.errors.map(e => String(e?.message || 'error')).join('; ').slice(0, 500);
@@ -146,7 +146,7 @@ export class RailwayClient {
       const timedOut = /timeout|timed out/i.test(message);
       throw new RailwayError(`Railway API: ${message}`, {
         retryable: timedOut || /rate limit|try again/i.test(message),
-        ambiguous: timedOut
+        ambiguous: timedOut || /try again/i.test(message)
       });
     }
     if (!response.ok) throw new RailwayError(`Railway API HTTP ${response.status}`);
@@ -244,8 +244,10 @@ export async function runningDeployment(client, serviceId, environmentId) {
 }
 
 /**
- * Starts one deployment. Not blindly retried: a lost answer is resolved by
- * looking for a deployment newer than the one that was latest before the call.
+ * Start one deployment. A lost response cannot prove whether the mutation
+ * committed or whether another operator created the observed deployment.
+ * Do not replay or adopt a deployment solely by its recency. Reconcile
+ * externally before another mutation or automatic rollback.
  */
 export async function startDeployment(client, serviceId, environmentId) {
   const mutation =
@@ -254,18 +256,22 @@ export async function startDeployment(client, serviceId, environmentId) {
   try {
     const data = await client.request(mutation, { serviceId, environmentId }, { idempotent: false });
     const id = data?.serviceInstanceDeployV2;
-    if (typeof id !== 'string' || !id) throw new RailwayError('Railway did not return a deployment id');
+    if (typeof id !== 'string' || !id) throw new RailwayError('Railway did not return a deployment id', { ambiguous: true });
     return id;
   } catch (error) {
     if (!(error instanceof RailwayError) || !error.ambiguous) throw error;
-    // The deploy may have started. Use it if so, rather than starting a second one.
-    await sleep(3000);
-    const latest = await latestDeployment(client, serviceId, environmentId);
-    if (latest?.id && latest.id !== before) return latest.id;
-    const data = await client.request(mutation, { serviceId, environmentId }, { idempotent: false });
-    const id = data?.serviceInstanceDeployV2;
-    if (typeof id !== 'string' || !id) throw new RailwayError('Railway did not return a deployment id');
-    return id;
+    // A read can aid reconciliation, but it cannot establish causality.
+    let observed = null;
+    try {
+      observed = (await latestDeployment(client, serviceId, environmentId))?.id ?? null;
+    } catch {
+      // Failure to read is not evidence that the deploy was rejected.
+    }
+    const safeId = id => typeof id === 'string' && /^[a-zA-Z0-9-]{1,128}$/.test(id) ? id : 'unknown';
+    throw new RailwayError(
+      `Ambiguous deployment start; no retry or automatic rollback. Previous deployment: ${safeId(before)}; observed deployment: ${safeId(observed)}. Reconcile service state in Railway before retrying.`,
+      { ambiguous: true }
+    );
   }
 }
 
@@ -322,8 +328,10 @@ export async function deployPlan(client, plan, options = {}) {
       result.status = 'FAILED';
       result.error = error.message;
       log(`${service.label}: ${error.message}`);
-      if (rollbackOnFailure) await rollback(client, plan.environmentId, changed, { timeoutMs, pollMs, log, imagePrefix });
-      const failure = new RailwayError(`${service.label} did not deploy: ${error.message}`);
+      // The first request might still be running; rollback is also a mutation.
+      if (rollbackOnFailure && !error.ambiguous) await rollback(client, plan.environmentId, changed, { timeoutMs, pollMs, log, imagePrefix });
+      if (error.ambiguous) result.requiresReconciliation = true;
+      const failure = new RailwayError(`${service.label} did not deploy: ${error.message}`, { ambiguous: Boolean(error.ambiguous) });
       failure.results = results;
       throw failure;
     }
@@ -386,6 +394,11 @@ async function rollback(client, environmentId, changed, { timeoutMs, pollMs, log
     } catch (error) {
       result.rollbackError = error.message;
       log(`${result.label}: rollback failed: ${error.message}`);
+      if (error.ambiguous) {
+        result.requiresReconciliation = true;
+        log('Rollback stopped: reconcile ambiguous deployment before any further mutation');
+        break;
+      }
     }
   }
 }

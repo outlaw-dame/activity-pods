@@ -1,4 +1,8 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { createRequire } from 'node:module';
 import moleculer from 'moleculer';
+
+const require = createRequire(import.meta.url);
 
 const { Errors: { MoleculerError } } = moleculer;
 
@@ -40,6 +44,14 @@ const ENROLLED_MUTATIONS = new Set([
   'auth.account.updateAccountSettings',
   'auth.account.deleteByWebId',
   'auth.account.setTombstone'
+]);
+
+// The identity writes the ordinary /auth/signup makes itself: the account, its WebID, and the account's
+// removal when a failed signup rolls back. On a released provider (paper-release-mode: development and
+// tests, or the verified hosted-staging provider in production) they are allowed inside a local
+// auth.signup call, and nowhere else. The generic insert/update stay closed even there.
+const SIGNUP_IDENTITY_WRITES = new Set([
+  'auth.account.create', 'auth.account.attachWebId', 'auth.account.remove'
 ]);
 
 function refuseMutation(): never {
@@ -84,19 +96,46 @@ async function assertOwnerAccess(broker: Broker, account: Account | null | undef
   if (ready !== true) deny();
 }
 
-export function AccountEnrollmentMiddleware() {
+function denyUnscopedIdentityWrite(): never {
+  throw new MoleculerError('Unscoped account identity mutation is unavailable',
+    403, 'ACCOUNT_UNSCOPED_IDENTITY_WRITE_DENIED',
+    { retryable: false });
+}
+
+export function AccountEnrollmentMiddleware({
+  signupReleased = () => require('../utils/paper-release-mode.js').providerSignupReleased() as boolean
+}: { signupReleased?: () => boolean } = {}) {
   // Capture the production boundary once at construction. Never let
   // runtime environment mutation, broker-call metadata or action params
   // reopen an inherited generic database write route.
   const closedUnscopedIdentityWrites = process.env.NODE_ENV === 'production';
+  // Set only while this process runs its own auth.signup action. An async
+  // context cannot be carried by a remote node, broker metadata or params,
+  // so a caller elsewhere in the cluster cannot claim to be the signup.
+  // The scope closes when the signup answers, so work it leaves running
+  // (a timer, an event handler) cannot write afterwards.
+  const insideLocalSignup = new AsyncLocalStorage<{ open: boolean }>();
   return {
     name: 'AccountEnrollment',
     localAction(next: ActionHandler, action: { name: string }) {
+      if (closedUnscopedIdentityWrites && action.name === 'auth.signup') {
+        return async function scopedSignup(ctx: EnrollmentContext) {
+          const scope = { open: true };
+          try {
+            return await insideLocalSignup.run(scope, () => next(ctx));
+          } finally {
+            scope.open = false;
+          }
+        };
+      }
       if (closedUnscopedIdentityWrites && UNSCOPED_IDENTITY_WRITES.has(action.name)) {
-        return async function denyUnscopedIdentityWrite() {
-          throw new MoleculerError('Unscoped account identity mutation is unavailable',
-            403, 'ACCOUNT_UNSCOPED_IDENTITY_WRITE_DENIED',
-            { retryable: false });
+        if (!SIGNUP_IDENTITY_WRITES.has(action.name)) return async function deniedIdentityWrite() { denyUnscopedIdentityWrite(); };
+        return async function signupIdentityWrite(ctx: EnrollmentContext) {
+          // Re-checked on every call: the hosted-staging authorization can expire or be withdrawn.
+          let released = false;
+          try { released = insideLocalSignup.getStore()?.open === true && signupReleased() === true; } catch { released = false; }
+          if (!released) denyUnscopedIdentityWrite();
+          return next(ctx);
         };
       }
       if (ENROLLED_MUTATIONS.has(action.name)) {

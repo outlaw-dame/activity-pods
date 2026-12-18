@@ -19,7 +19,8 @@
  *                    to set `presentation: "gif"` on Bluesky video embeds.
  *
  * The same toot: prefix also carries the actor's discoverable and indexable
- * flags (the Discoverable setting on the public profile).
+ * flags (the Discoverable setting on the public profile), and featured, the
+ * collection of the actor's pinned posts.
  *
  * It also names the tag and attachment types the pod writes that the
  * ActivityStreams context leaves out (Hashtag, Emoji, PropertyValue), so they
@@ -46,6 +47,9 @@ export const mediaTerms = {
     // would map to a blank-node predicate and be dropped when stored.
     discoverable: { '@id': 'toot:discoverable', '@type': 'http://www.w3.org/2001/XMLSchema#boolean' },
     indexable: { '@id': 'toot:indexable', '@type': 'http://www.w3.org/2001/XMLSchema#boolean' },
+    // The actor's pinned posts (Mastodon's spelling). Without @type @id the collection URI would be read as a
+    // string, and Mastodon would not find the collection a pin is added to.
+    featured: { '@id': 'toot:featured', '@type': '@id' },
     digestMultibase: { '@id': `${SEC}digestMultibase`, '@type': `${SEC}multibase` },
     // A plain string ("gif"); no @type, so it is stored as xsd:string.
     presentation: { '@id': PRESENTATION },

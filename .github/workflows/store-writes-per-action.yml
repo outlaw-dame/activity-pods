@@ -16,6 +16,10 @@ on:
         description: Space-separated actions to measure (default all)
         required: false
         default: 'post-1 post-10 post-100 post-hashtag like unlike reply boost follow unfollow'
+      one_write:
+        description: One write per new item (APDM_ONE_WRITE_PER_ITEM); 'false' measures without it
+        required: false
+        default: 'true'
   push:
     branches:
       - 'claude/project-thread-t82x2k-writes-per-action'
@@ -39,6 +43,7 @@ jobs:
         working-directory: pod-provider
     env:
       SAMPLES: "${{ github.event.inputs.samples || '12' }}"
+      ONE_WRITE: "${{ github.event.inputs.one_write == 'false' && 'false' || 'true' }}"
       RECIPIENTS: '124'
       STORE_PASSWORD: writes-per-action-local-only-${{ github.run_id }}
       COMPOSE: >-
@@ -100,6 +105,7 @@ jobs:
             backend:
               environment:
                 SEMAPPS_JENA_PASSWORD: '${STORE_PASSWORD}'
+                APDM_ONE_WRITE_PER_ITEM: '${ONE_WRITE}'
           YAML
           cat docker-compose-oxigraph-measure.yml
 

@@ -1,3 +1,4 @@
+require('./utils/outbound-user-agent').installOutboundUserAgent();
 const { WebAclMiddleware, CacherMiddleware } = require('@semapps/webacl');
 const { ObjectsWatcherMiddleware } = require('@semapps/sync');
 const { AccountEnrollmentMiddleware } = require('./middlewares/account-enrollment.mts');

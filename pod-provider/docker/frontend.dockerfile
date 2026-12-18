@@ -1,6 +1,6 @@
 # Build tooling stays in the builder. Refresh the Node candidate digest after
 # the pending security release; the runtime uses the same reviewed base.
-FROM node:22-alpine@sha256:4e5e4d771c83a7427bf92fa7706b43a3bb0e0374ff2583319a4af2e46e05e694 AS builder
+FROM node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400 AS builder
 WORKDIR /app/frontend
 RUN apk add --no-cache autoconf bash libtool automake python3 py3-pip alpine-sdk openssh-keygen yarn
 COPY frontend/package.json frontend/yarn.lock ./
@@ -11,7 +11,7 @@ RUN yarn global add serve@14.2.8 && mkdir -p /opt/frontend-serve && \
 COPY frontend ./
 RUN yarn run build
 
-FROM node:22-alpine@sha256:4e5e4d771c83a7427bf92fa7706b43a3bb0e0374ff2583319a4af2e46e05e694
+FROM node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400
 WORKDIR /app/frontend
 # The application is a compiled static bundle, not a development server.
 # No package manager, project dependencies or compiler is needed at runtime.

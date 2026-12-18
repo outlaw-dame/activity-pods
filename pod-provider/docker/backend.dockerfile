@@ -1,5 +1,5 @@
 # Reviewed candidate base; refresh after the pending December Node security release.
-FROM node:22-alpine@sha256:4e5e4d771c83a7427bf92fa7706b43a3bb0e0374ff2583319a4af2e46e05e694 AS builder
+FROM node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400 AS builder
 
 RUN node -v
 RUN npm -v
@@ -51,7 +51,7 @@ RUN yarn install --frozen-lockfile --non-interactive && yarn cache clean
 ADD backend /app/backend
 
 # Fresh runtime: do not copy compilers, apk build dependencies or npm/Yarn.
-FROM node:22-alpine@sha256:4e5e4d771c83a7427bf92fa7706b43a3bb0e0374ff2583319a4af2e46e05e694 AS runtime
+FROM node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400 AS runtime
 WORKDIR /app/backend
 # Preserve shell, key-generation, Git/SSH and Python compatibility during
 # the first candidate. Prove application startup before removing more tools.

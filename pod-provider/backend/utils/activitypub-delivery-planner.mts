@@ -476,7 +476,7 @@ export async function buildDeliveryPlanV1(
 
   const visibility = determineVisibility(activity);
   const wireSource = EMBED_SELF_ACTOR
-    ? await embedSelfActor(activity as JsonObject, actorUri, (action, params) => Promise.resolve(ctx.call(action, params)))
+    ? await embedSelfActor(activity as JsonObject, actorUri as string, (action, params) => Promise.resolve(ctx.call(action, params)))
     : activity;
   const deliveryActivity = toFederationWireActivity(sanitizeDeliveryActivity(wireSource));
   const plan: DeliveryPlanV1 = {

@@ -14,6 +14,10 @@ import {
 } from './activitypub-delivery-plan.mts';
 import { toFederationWireActivity } from './activitypub-federation-wire.mts';
 import { resolvePublicSearchConsent } from './search-consent.mts';
+import { embedSelfActor } from './embed-self-actor.mts';
+
+// An actor's Update of itself goes out with the public actor embedded (off switch: SEMAPPS_ACTOR_PROFILE_UPDATE=false).
+const EMBED_SELF_ACTOR = process.env.SEMAPPS_ACTOR_PROFILE_UPDATE !== 'false';
 import type {
   DeliveryPlanV1,
   DeliveryVisibility,
@@ -471,7 +475,10 @@ export async function buildDeliveryPlanV1(
     .map(target => target.value as RemoteDeliveryTarget);
 
   const visibility = determineVisibility(activity);
-  const deliveryActivity = toFederationWireActivity(sanitizeDeliveryActivity(activity));
+  const wireSource = EMBED_SELF_ACTOR
+    ? await embedSelfActor(activity as JsonObject, actorUri as string, (action, params) => Promise.resolve(ctx.call(action, params)))
+    : activity;
+  const deliveryActivity = toFederationWireActivity(sanitizeDeliveryActivity(wireSource));
   const plan: DeliveryPlanV1 = {
     schema: DELIVERY_PLAN_SCHEMA,
     intentId: createDeliveryIntentId({

@@ -51,6 +51,7 @@ const { LocalReplyPolicyGateMiddleware } = require('./middlewares/local-reply-po
 const { FollowTargetAliasMiddleware } = require('./middlewares/follow-target-alias.mts');
 const { SameServerFollowDedupeMiddleware } = require('./middlewares/same-server-follow-dedupe.mts');
 const { LocalPodActorReadMiddleware } = require('./middlewares/local-pod-actor-read.mts');
+const { ActorProfileUpdateMiddleware } = require('./middlewares/actor-profile-update.mts');
 const { PollVotesNotRepliesMiddleware } = require('./middlewares/poll-votes-not-replies.mts');
 const { InboxActorMismatchLogMiddleware } = require('./middlewares/inbox-actor-mismatch-log.mts');
 const { SignerKeyCacheMiddleware } = require('./middlewares/signer-key-cache.mts');
@@ -186,6 +187,8 @@ function createPodCellMiddlewares() {
       ttlMs: CONFIG.APDM_DATASET_EXIST_GUARD_CACHE_TTL_MS
     }),
     ObjectsWatcherMiddleware({ baseUrl: CONFIG.BASE_URL, podProvider: true, postWithoutRecipients: true }),
+    // After the watcher, so it wraps it: a person's own profile save goes out as a public Update(actor).
+    ActorProfileUpdateMiddleware({ baseUrl: CONFIG.BASE_URL, enabled: CONFIG.ACTOR_PROFILE_UPDATE_ENABLED }),
     LongFormTextMiddleware(),
     ContentWarningMiddleware(),
     PollsMiddleware(),

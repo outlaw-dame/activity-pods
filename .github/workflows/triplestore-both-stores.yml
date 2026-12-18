@@ -16,6 +16,8 @@ on:
       - 'pod-provider/backend/utils/**'
       - 'pod-provider/backend/config/**'
       - 'pod-provider/backend/scripts/proof-ldp-write-permissions.js'
+      - 'pod-provider/backend/scripts/proof-ldp-store-terms.js'
+      - 'pod-provider/backend/utils/media-jsonld-terms.mts'
       - 'pod-provider/backend/scripts/proof-app-sparql-store-queries.js'
       - 'pod-provider/backend/scripts/proof-collective-fuseki.js'
       - 'pod-provider/backend/scripts/proof-collective-consent-fence.js'
@@ -130,6 +132,9 @@ jobs:
 
       - name: LDP write checks
         run: node scripts/proof-ldp-write-permissions.js
+
+      - name: Posts with hashtags, emoji, profile fields and backslashes are stored exactly
+        run: node scripts/proof-ldp-store-terms.js
 
       - name: Queries the application SPARQL sandbox sends
         run: node scripts/proof-app-sparql-store-queries.js

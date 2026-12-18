@@ -47,6 +47,28 @@ const OUTBOX_PATH = 'services/activitypub/subservices/outbox.js';
 const SIGNATURE_PATH = 'signature/http-signatures.js';
 const KEYS_PATH = 'keys/keys.js';
 
+
+// ActivityPods: the webId of the Pod named by this call's dataset, if it is an account of this provider and the
+// URL is not on its own origin. Used to sign a fetch a remote server refused unsigned (authorized fetch).
+const DATASET_POD_SIGNER = `async function datasetPodSigner(ctx, url) {
+    const dataset = ctx && ctx.meta && ctx.meta.dataset;
+    if (typeof dataset !== 'string' || !dataset || dataset === 'settings')
+        return null;
+    try {
+        const account = await ctx.call('auth.account.findByUsername', { username: dataset });
+        const webId = account && account.webId;
+        if (typeof webId !== 'string' || !/^https?:\\/\\//u.test(webId))
+            return null;
+        if (new URL(webId).origin === new URL(url).origin)
+            return null;
+        return webId;
+    }
+    catch {
+        return null;
+    }
+}
+`;
+
 const ACTOR_FETCH_BEFORE = `                else {
                     const response = await fetch(actorUri, { headers: { Accept: 'application/json' } });
                     if (!response.ok)
@@ -81,7 +103,22 @@ const ACTOR_FETCH_AFTER = `                else {
                             this.logger.warn(\`Fetching \${actorUri} unsigned: signing for \${signer} failed: \${error && error.message}\`);
                         }
                     }
-                    const response = await fetch(actorUri, { headers });
+                    let response = await fetch(actorUri, { headers });
+                    if (!signer && (response.status === 401 || response.status === 403)) {
+                        // A server with authorized fetch refuses unsigned fetches: ask again as the Pod
+                        // whose data this is (the dataset of this call).
+                        try {
+                            const podSigner = await datasetPodSigner(ctx, actorUri);
+                            if (podSigner) {
+                                const signed = { Accept: ${JSON.stringify(ACCEPT)} };
+                                Object.assign(signed, await ctx.call('signature.generateSignatureHeaders', { url: actorUri, method: 'GET', actorUri: podSigner }));
+                                response = await fetch(actorUri, { headers: signed });
+                            }
+                        }
+                        catch (error) {
+                            this.logger.warn(\`Signed retry of \${actorUri} failed: \${error && error.message}\`);
+                        }
+                    }
                     if (!response.ok)
                         return false;
                     try {
@@ -91,6 +128,38 @@ const ACTOR_FETCH_AFTER = `                else {
                         return false;
                     }
                 }`;
+
+const ACTOR_HELPER_BEFORE = `const ActorService = {`;
+const ACTOR_HELPER_AFTER = `${DATASET_POD_SIGNER}const ActorService = {`;
+
+const REMOTE_GET_NETWORK_PATH = 'services/remote/actions/getNetwork.js';
+
+const REMOTE_HELPER_BEFORE = `const Schema = {`;
+const REMOTE_HELPER_AFTER = `${DATASET_POD_SIGNER}const Schema = {`;
+
+const REMOTE_UNSIGNED_BEFORE = `        else {
+            const response = await fetch(resourceUri, { headers });
+            if (response.ok) {`;
+
+const REMOTE_UNSIGNED_AFTER = `        else {
+            let response = await fetch(resourceUri, { headers });
+            // ${MARKER}: a server with authorized fetch refuses unsigned fetches; ask again signed as the
+            // Pod whose data this is (the dataset of this call).
+            if ((response.status === 401 || response.status === 403) && (await this.proxyAvailable())) {
+                const podSigner = await datasetPodSigner(ctx, resourceUri);
+                if (podSigner) {
+                    const signed = await ctx.call('signature.proxy.query', {
+                        url: resourceUri,
+                        method: 'GET',
+                        headers,
+                        actorUri: podSigner
+                    });
+                    if (signed.ok)
+                        return signed.body;
+                    throw new MoleculerError(signed.statusText, signed.status);
+                }
+            }
+            if (response.ok) {`;
 
 const OUTBOX_INBOX_BEFORE = `                const recipientInbox = await this.broker.call('activitypub.actor.getCollectionUri', {
                     actorUri: recipientUri,
@@ -418,7 +487,25 @@ function patchSource(source, replacements, label) {
   return { source: patched, changed: true };
 }
 
-const patchActor = source => patchSource(source, [[ACTOR_FETCH_BEFORE, ACTOR_FETCH_AFTER]], `${LABEL} actor.js`);
+const patchActor = source =>
+  patchSource(
+    source,
+    [
+      [ACTOR_HELPER_BEFORE, ACTOR_HELPER_AFTER],
+      [ACTOR_FETCH_BEFORE, ACTOR_FETCH_AFTER]
+    ],
+    `${LABEL} actor.js`
+  );
+
+const patchRemoteGetNetwork = source =>
+  patchSource(
+    source,
+    [
+      [REMOTE_HELPER_BEFORE, REMOTE_HELPER_AFTER],
+      [REMOTE_UNSIGNED_BEFORE, REMOTE_UNSIGNED_AFTER]
+    ],
+    `${LABEL} getNetwork.js`
+  );
 
 const patchOutbox = source =>
   patchSource(
@@ -462,7 +549,8 @@ function applyPatch() {
     ['@semapps/activitypub', ACTOR_PATH, patchActor],
     ['@semapps/activitypub', OUTBOX_PATH, patchOutbox],
     ['@semapps/crypto', SIGNATURE_PATH, patchSignature],
-    ['@semapps/crypto', KEYS_PATH, patchKeys]
+    ['@semapps/crypto', KEYS_PATH, patchKeys],
+    ['@semapps/ldp', REMOTE_GET_NETWORK_PATH, patchRemoteGetNetwork]
   ].map(([pkg, relativePath, patch]) => {
     const { file } = locatePinnedFile(pkg, relativePath, { label: LABEL, expectedVersion: SEMAPPS_VERSION });
     const original = fs.readFileSync(file, 'utf8');
@@ -473,7 +561,7 @@ function applyPatch() {
   // Write only after every file validated, so a refusal never leaves the patch half applied.
   for (const result of results) writeIfChanged(result.file, result.original, result.source);
   process.stdout.write(
-    `[ActivityPods] ${results.some(r => r.changed) ? 'patched' : 'verified'} SemApps remote federation (signed actor fetch, activity+json, #main-key, signer key fetch)\n`
+    `[ActivityPods] ${results.some(r => r.changed) ? 'patched' : 'verified'} SemApps remote federation (signed actor fetch, activity+json, #main-key, signer key fetch, signed retry of refused fetches)\n`
   );
   return results.map(({ original, ...rest }) => rest);
 }
@@ -495,5 +583,6 @@ module.exports = {
   patchOutbox,
   patchSignature,
   patchKeys,
+  patchRemoteGetNetwork,
   applyPatch
 };

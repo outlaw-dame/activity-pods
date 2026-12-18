@@ -16,7 +16,8 @@ describe('SemApps remote federation patch', () => {
       [patch.patchActor, pristine('actor')],
       [patch.patchOutbox, chain.outbox],
       [patch.patchSignature, pristine('httpSignatures')],
-      [patch.patchKeys, pristine('keys')]
+      [patch.patchKeys, pristine('keys')],
+      [patch.patchRemoteGetNetwork, pristine('remoteGetNetwork')]
     ]) {
       const result = patcher(source);
       expect(result.changed).toBe(true);
@@ -364,5 +365,93 @@ describe('patched SemApps signer key fetch', () => {
     expect(status).toBe(401);
     expect(calls).toEqual([]);
     expect(seen[0].signature).toBeNull();
+  });
+});
+
+describe('patched SemApps fetches that follow a delivery (objects, replied-to and quoted posts, actors)', () => {
+  // A server with authorized fetch: everything it serves needs a signature.
+  const http = require('http');
+  let server;
+  let origin;
+  let seen;
+
+  beforeAll(async () => {
+    server = http.createServer((req, res) => {
+      seen.push({ url: req.url, signature: req.headers.signature || null });
+      res.writeHead(req.headers.signature ? 200 : 401, { 'content-type': 'application/activity+json' });
+      res.end(req.headers.signature ? JSON.stringify({ id: `${origin}${req.url}`, type: 'Note' }) : '{}');
+    });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    origin = `http://127.0.0.1:${server.address().port}`;
+  });
+
+  afterAll(() => new Promise(resolve => (server ? server.close(resolve) : resolve())));
+
+  // The helper both patches add, taken from the patched source and run on its own.
+  function podSigner() {
+    const source = patch.patchRemoteGetNetwork(pristine('remoteGetNetwork')).source;
+    const start = source.indexOf('async function datasetPodSigner');
+    const end = source.indexOf('const Schema = {');
+    // eslint-disable-next-line no-new-func
+    return new Function(`${source.slice(start, end)}\nreturn datasetPodSigner;`)();
+  }
+
+  function ctxFor(dataset, accounts = { alice: 'https://pods.example/alice' }) {
+    const calls = [];
+    return {
+      calls,
+      meta: { dataset },
+      call: async (action, params) => {
+        calls.push([action, params]);
+        if (action === 'auth.account.findByUsername') {
+          return accounts[params.username] ? { webId: accounts[params.username] } : null;
+        }
+        throw new Error(`unexpected ${action}`);
+      }
+    };
+  }
+
+  test('the Pod that signs is the one whose dataset the call is for, only for this provider and another origin', async () => {
+    const datasetPodSigner = podSigner();
+    expect(await datasetPodSigner(ctxFor('alice'), `${origin}/notes/1`)).toBe('https://pods.example/alice');
+    expect(await datasetPodSigner(ctxFor('mallory'), `${origin}/notes/1`)).toBeNull();
+    expect(await datasetPodSigner(ctxFor(undefined), `${origin}/notes/1`)).toBeNull();
+    expect(await datasetPodSigner(ctxFor('settings'), `${origin}/notes/1`)).toBeNull();
+    expect(await datasetPodSigner(ctxFor('alice'), 'https://pods.example/bob')).toBeNull();
+  });
+
+  test('a remote object refused unsigned is fetched again signed as the Pod, and other refusals stand', async () => {
+    const source = patch.patchRemoteGetNetwork(pristine('remoteGetNetwork')).source;
+    const unsigned = source.slice(source.indexOf('        else {\n            let response = await fetch(resourceUri'));
+    // Only after a 401 or 403, through the signing proxy, as the dataset's Pod.
+    expect(unsigned).toMatch(/response\.status === 401 \|\| response\.status === 403/u);
+    expect(unsigned).toContain("ctx.call('signature.proxy.query', {");
+    expect(unsigned).toContain('actorUri: podSigner');
+    // Answered or refused again, the signed result is the result: no third fetch.
+    expect(unsigned).toMatch(/if \(signed\.ok\)\s+return signed\.body;\s+throw new MoleculerError\(signed\.statusText, signed\.status\);/u);
+    // A webId of this provider still goes through the proxy first, as before.
+    expect(source).toContain("webId !== 'system' &&");
+  });
+
+  test('a remote actor refused unsigned is fetched again signed as the Pod', async () => {
+    const source = patch.patchActor(pristine('actor')).source;
+    const fetchPart = source.slice(source.indexOf('let response = await fetch(actorUri, { headers });'));
+    expect(fetchPart).toMatch(/if \(!signer && \(response\.status === 401 \|\| response\.status === 403\)\)/u);
+    expect(fetchPart).toContain('const podSigner = await datasetPodSigner(ctx, actorUri);');
+    expect(fetchPart).toContain(
+      "ctx.call('signature.generateSignatureHeaders', { url: actorUri, method: 'GET', actorUri: podSigner })"
+    );
+    // Run the retry against the refusing server: unsigned first, then signed as alice.
+    seen = [];
+    const datasetPodSigner = podSigner();
+    const ctx = ctxFor('alice');
+    const url = `${origin}/users/carol`;
+    let response = await fetch(url);
+    if (response.status === 401) {
+      const signer = await datasetPodSigner(ctx, url);
+      response = await fetch(url, { headers: { Signature: `keyId="${signer}#main-key"` } });
+    }
+    expect(response.status).toBe(200);
+    expect(seen.map(r => Boolean(r.signature))).toEqual([false, true]);
   });
 });

@@ -209,6 +209,8 @@ jobs:
 
       - name: Report
         if: always()
+        env:
+          ACTIONS_TO_RUN: ${{ github.event.inputs.actions || 'post-1 post-10 post-100 post-hashtag like unlike reply boost follow unfollow quote quote-request mention dm' }}
         run: |
           set -euo pipefail
           sudo chmod -R a+r measurements || true
@@ -223,7 +225,7 @@ jobs:
           console.log('|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|');
           const failures = {};
           const paths = {};
-          for (const action of ['post-1', 'post-10', 'post-100', 'post-hashtag', 'like', 'unlike', 'reply', 'boost', 'follow', 'unfollow', 'quote', 'quote-request', 'mention', 'dm']) {
+          for (const action of (process.env.ACTIONS_TO_RUN || '').split(/\s+/).filter(Boolean)) {
             const file = `measurements/result-${action}.json`;
             if (!fs.existsSync(file)) { console.log(`| ${action} | missing | | | | | | | | |`); continue; }
             const all = JSON.parse(fs.readFileSync(file, 'utf8')).samples;

@@ -58,7 +58,9 @@ WORKDIR /app/backend
 # Grype CVE-2026-119170: refuse the vulnerable 3.14.10-r1 runtime package.
 # APK resolves the matching Python subpackages together; fail closed if the
 # reviewed Alpine repository cannot supply the fixed minimum.
-RUN apk add --no-cache bash openssh-keygen openssh-client-default git 'python3>=3.14.11-r0' \
+# Pick up Alpine fixes released after the base image (Grype CVE-2026-38753 busybox, CVE-2026-119586 sqlite-libs).
+RUN apk upgrade --no-cache \
+    && apk add --no-cache bash openssh-keygen openssh-client-default git 'python3>=3.14.11-r0' \
     && python3 -c 'import sys; assert sys.version_info >= (3, 14, 11), sys.version' \
     && rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack /opt/yarn* \
     && rm -f /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack /usr/local/bin/yarn /usr/local/bin/yarnpkg \

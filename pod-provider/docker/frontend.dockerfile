@@ -15,7 +15,9 @@ FROM node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f
 WORKDIR /app/frontend
 # The application is a compiled static bundle, not a development server.
 # No package manager, project dependencies or compiler is needed at runtime.
-RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx \
+# Pick up Alpine fixes released after the base image (Grype CVE-2026-38753 busybox).
+RUN apk upgrade --no-cache \
+    && rm -rf /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx \
     /usr/local/bin/yarn /usr/local/bin/yarnpkg /opt/yarn-v*
 COPY --from=builder --chown=node:node /app/frontend/build ./build
 COPY --from=builder /opt/frontend-serve/node_modules /opt/frontend-serve/node_modules

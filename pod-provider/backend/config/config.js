@@ -57,6 +57,11 @@ module.exports = {
   // Unfollowing a remote account followed by another of its URLs (Mastodon 4.4+ /users/name vs /ap/users/N)
   // also removes the id its server publishes (on by default; SEMAPPS_UNFOLLOW_BY_ACTOR_ID=false turns it off).
   UNFOLLOW_BY_ACTOR_ID_ENABLED: process.env.SEMAPPS_UNFOLLOW_BY_ACTOR_ID !== 'false',
+  // A follow or unfollow between two Pods on this provider writes each side once, not once as sent and again as
+  // received (on by default; SEMAPPS_SAME_SERVER_FOLLOW_DEDUPE=false turns it off).
+  SAME_SERVER_FOLLOW_DEDUPE_ENABLED: process.env.SEMAPPS_SAME_SERVER_FOLLOW_DEDUPE !== 'false',
+  // Poll votes stay out of the poll's replies collection (on by default; SEMAPPS_POLL_VOTES_NOT_REPLIES=false).
+  POLL_VOTES_NOT_REPLIES_ENABLED: process.env.SEMAPPS_POLL_VOTES_NOT_REPLIES !== 'false',
   // ActivityPub delivery migration (APDM)
   ACTIVITYPUB_REMOTE_DELIVERY_MODE: process.env.SEMAPPS_ACTIVITYPUB_REMOTE_DELIVERY_MODE || 'native',
   ACTIVITYPUB_ALLOW_EXTERNAL_DELIVERY_PREVIEW:

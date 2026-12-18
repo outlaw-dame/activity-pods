@@ -72,6 +72,9 @@ COPY --from=builder /opt/pod-supervisor /opt/pod-supervisor
 COPY --from=builder /app/backend /app/backend
 # Keep the existing runtime UID and volume ownership contract in this proof.
 # Non-root conversion requires separate persistent-data acceptance.
+# Uploaded files live on the persistent volume, not in the image layer
+# (utils/persistent-uploads.js links ./uploads there at startup).
+ENV POD_UPLOADS_DIR=/data/uploads
 EXPOSE 3000
 
 CMD [ "pm2-runtime", "ecosystem.config.js" ]

@@ -80,7 +80,9 @@ describe('patched SemApps verification of RFC 9421 signatures', () => {
       [...components.map(name => `"${name}": ${value(name)}`), `"@signature-params": ${signatureParams}`].join('\n')
     );
     const signature =
-      alg === 'rsa-pss-sha512'
+      typeof privateKey === 'object' && privateKey.asymmetricKeyType === 'ed25519'
+        ? cryptoSign(null, Buffer.from(base), privateKey)
+        : alg === 'rsa-pss-sha512'
         ? cryptoSign('sha512', Buffer.from(base), { key: privateKey, padding: constants.RSA_PKCS1_PSS_PADDING, saltLength: 64 })
         : cryptoSign('sha256', Buffer.from(base), { key: privateKey, padding: constants.RSA_PKCS1_PADDING });
     return {
@@ -90,11 +92,15 @@ describe('patched SemApps verification of RFC 9421 signatures', () => {
     };
   }
 
+  const keyTypesAsked = [];
   function verify(headers, { url = INBOX, path, method = 'POST', publicKeys = keys } = {}) {
     return service.actions.verifyHttpSignature.handler.call(service, {
       params: { url, path, method, headers },
-      call: async action => {
-        if (action === 'keys.getRemotePublicKeys') return publicKeys;
+      call: async (action, params) => {
+        if (action === 'keys.getRemotePublicKeys') {
+          keyTypesAsked.push(params.keyType);
+          return publicKeys;
+        }
         if (action === 'auth.account.findByUsername') return null;
         throw new Error(`unexpected ${action}`);
       }
@@ -161,8 +167,45 @@ describe('patched SemApps verification of RFC 9421 signatures', () => {
     expect((await verify(signed({ params: `;created=${now};expires=${now + 60};keyid="${KEY_ID}"` }))).isValid).toBe(true);
   });
 
+  // Mastodon 4.7 signs with Ed25519 and publishes the key as a FEP-521a Multikey in assertionMethod.
+  const edSigner = generateKeyPairSync('ed25519');
+  const edStranger = generateKeyPairSync('ed25519');
+  const BASE58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+  function multibase(publicKey) {
+    const raw = publicKey.export({ type: 'spki', format: 'der' }).subarray(-32);
+    let value = BigInt(`0x${Buffer.concat([Buffer.from([0xed, 0x01]), raw]).toString('hex')}`);
+    let text = '';
+    while (value > 0n) {
+      text = BASE58[Number(value % 58n)] + text;
+      value /= 58n;
+    }
+    return `z${text}`;
+  }
+  const ED_KEY_ID = `${MASTODON}#ed25519-key`;
+  const edKeys = [{ id: ED_KEY_ID, type: 'Multikey', controller: MASTODON, publicKeyMultibase: multibase(edSigner.publicKey) }];
+  test('accepts an Ed25519 signature from a Multikey, with alg ed25519 or no alg, and asks for every key type', async () => {
+    keyTypesAsked.length = 0;
+    const now = Math.floor(Date.now() / 1000);
+    const ed = (alg, privateKey = edSigner.privateKey) =>
+      signed({ alg, privateKey, params: `;created=${now};keyid="${ED_KEY_ID}"${alg ? `;alg="${alg}"` : ''}` });
+    expect(await verify(ed('ed25519'), { publicKeys: edKeys })).toMatchObject({ isValid: true, actorUri: MASTODON });
+    expect((await verify(ed(null), { publicKeys: edKeys })).isValid).toBe(true);
+    expect(keyTypesAsked.every(type => type === null)).toBe(true);
+    // Another Ed25519 key, an RSA alg on an Ed25519 signature, or a Multikey that isn't Ed25519 is refused.
+    expect((await verify(ed('ed25519', edStranger.privateKey), { publicKeys: edKeys })).isValid).toBe(false);
+    expect((await verify(ed('rsa-v1_5-sha256'), { publicKeys: edKeys })).isValid).toBe(false);
+    const notEd = [{ ...edKeys[0], publicKeyMultibase: 'zQ3shokFTS3brHcDQrn82RUDfCZESWL1ZdCEJwekUDPQiYBme' }];
+    expect((await verify(ed('ed25519'), { publicKeys: notEd })).isValid).toBe(false);
+    // Both kinds of key on one actor: each signature finds its own.
+    expect((await verify(ed('ed25519'), { publicKeys: [...keys, ...edKeys] })).isValid).toBe(true);
+    expect((await verify(signed(), { publicKeys: [...keys, ...edKeys] })).isValid).toBe(true);
+    process.env[patch.ENV] = 'false';
+    expect((await verify(ed('ed25519'), { publicKeys: edKeys })).isValid).toBe(false);
+  });
+
   test('refuses what it cannot check rather than guessing: other algorithms, component parameters, unknown components', async () => {
-    expect((await verify(signed({ alg: 'ed25519' }))).isValid).toBe(false);
+    // An RSA key cannot make an ed25519 signature.
+    expect((await verify(signed({ alg: 'ed25519', privateKey: signer.privateKey }), { publicKeys: keys })).isValid).toBe(false);
     expect((await verify(signed({ alg: 'hmac-sha256' }))).isValid).toBe(false);
     const sf = signed();
     sf['signature-input'] = sf['signature-input'].replace('"content-digest"', '"content-digest";sf');

@@ -13,9 +13,11 @@
 //  - exactly one signature, with `keyid` and `created` parameters; `created` within 5 minutes of now (the
 //    clock skew a cavage Date header is allowed) and `expires`, when given, not passed;
 //  - `@method` and `@target-uri` covered, and `content-digest` too on a request with a body;
-//  - rsa-v1_5-sha256 (the algorithm Mastodon signs with, assumed when `alg` is absent) or rsa-pss-sha512, with
-//    an RSA key; any other algorithm, a component with parameters (`;sf`, `;key`, `;req`, ...) or a derived
-//    component this verifier doesn't know is refused rather than guessed at.
+//  - rsa-v1_5-sha256 (the algorithm Mastodon signs with, assumed when `alg` is absent and the key is RSA) or
+//    rsa-pss-sha512 with an RSA key, or ed25519 (assumed when `alg` is absent and the key is Ed25519) with
+//    an Ed25519 Multikey (FEP-521a, as Mastodon 4.7 publishes); any other algorithm, a component with
+//    parameters (`;sf`, `;key`, `;req`, ...) or a derived component this verifier doesn't know is refused
+//    rather than guessed at.
 //
 // signature.verifyDigest also checks a `Content-Digest` header (RFC 9530, sha-256 or sha-512) against the
 // exact body received, as it already checks `Digest`, so the digest an RFC 9421 signature covers is the body's.
@@ -219,7 +221,7 @@ function parseRfc9421Signature({ url, path, method, headers }) {
         throw new Error('The signature has no created time, or it is out of range');
     if (expires !== undefined && (!Number.isInteger(expires) || expires < now - RFC9421_CLOCK_SKEW_SECONDS))
         throw new Error('The signature has expired');
-    if (alg !== undefined && alg !== 'rsa-v1_5-sha256' && alg !== 'rsa-pss-sha512')
+    if (alg !== undefined && alg !== 'rsa-v1_5-sha256' && alg !== 'rsa-pss-sha512' && alg !== 'ed25519')
         throw new Error('Unsupported RFC 9421 algorithm');
     const requestMethod = String(method || '').toUpperCase();
     const target = rfc9421TargetUri(url, path, headers);
@@ -274,17 +276,24 @@ function parseRfc9421Signature({ url, path, method, headers }) {
     return {
         rfc9421: true,
         params: { keyId: keyid },
-        algorithm: alg || 'rsa-v1_5-sha256',
+        // With no alg, the key decides: Mastodon's RSA key means rsa-v1_5-sha256, an Ed25519 key means ed25519.
+        algorithm: alg,
         signatureBase: lines.join('\\n'),
         signature: signature.value.bytes
     };
 }
 function verifyRfc9421Signature(parsedSignature, publicKeyPem) {
     const key = rfc9421CreatePublicKey(publicKeyPem);
-    if (key.asymmetricKeyType !== 'rsa')
-        return false;
     const data = Buffer.from(parsedSignature.signatureBase, 'utf8');
-    if (parsedSignature.algorithm === 'rsa-pss-sha512')
+    const algorithm = parsedSignature.algorithm;
+    if (key.asymmetricKeyType === 'ed25519') {
+        if (algorithm !== undefined && algorithm !== 'ed25519')
+            return false;
+        return parsedSignature.signature.length === 64 && rfc9421Verify(null, data, key, parsedSignature.signature);
+    }
+    if (key.asymmetricKeyType !== 'rsa' || algorithm === 'ed25519')
+        return false;
+    if (algorithm === 'rsa-pss-sha512')
         return rfc9421Verify('sha512', data, { key, padding: rfc9421Constants.RSA_PKCS1_PSS_PADDING, saltLength: 64 }, parsedSignature.signature);
     return rfc9421Verify('sha256', data, { key, padding: rfc9421Constants.RSA_PKCS1_PADDING }, parsedSignature.signature);
 }

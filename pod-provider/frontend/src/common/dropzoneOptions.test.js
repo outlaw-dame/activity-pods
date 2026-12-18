@@ -1,7 +1,7 @@
 /* global __dirname */
 import fs from 'fs';
 import path from 'path';
-import { IMAGE_DROPZONE_OPTIONS } from './dropzoneOptions';
+import { IMAGE_DROPZONE_OPTIONS, withImageDropzoneOptions } from './dropzoneOptions';
 
 const SRC = path.resolve(__dirname, '..');
 
@@ -25,13 +25,25 @@ describe('image drop zones', () => {
     expect(Object.isFrozen(IMAGE_DROPZONE_OPTIONS)).toBe(true);
   });
 
+  it('extra options keep the plain file input, even when they try to change it', () => {
+    const onDrop = () => {};
+    const options = withImageDropzoneOptions({ onDrop, useFsAccessApi: true });
+    expect(options.useFsAccessApi).toBe(false);
+    expect(options.onDrop).toBe(onDrop);
+    expect(Object.isFrozen(options)).toBe(true);
+  });
+
   it('every ImageInput and FileInput passes the shared drop zone options', () => {
     const offenders = [];
     let count = 0;
     for (const file of sourceFiles(SRC)) {
       for (const tag of dropZoneTags(fs.readFileSync(file, 'utf8'))) {
         count += 1;
-        if (!/options=\{IMAGE_DROPZONE_OPTIONS\}/.test(tag)) offenders.push(path.relative(SRC, file));
+        const shared = /options=\{IMAGE_DROPZONE_OPTIONS\}/.test(tag);
+        // Or a local options object built with withImageDropzoneOptions(...) in the same file.
+        const built =
+          /options=\{dropzoneOptions\}/.test(tag) && /\bwithImageDropzoneOptions\(/.test(fs.readFileSync(file, 'utf8'));
+        if (!shared && !built) offenders.push(path.relative(SRC, file));
       }
     }
     expect(count).toBeGreaterThan(0);

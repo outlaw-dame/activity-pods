@@ -188,7 +188,7 @@ jobs:
         run: docker rm -f store || true
 
   mirror:
-    # Phase 3 of the move: the backend's triplestore mirror (mixins/triplestore-mirror.js) from the Fuseki image
+    # Phase 3 of the move: the backend's triplestore mirror (mixins/triplestore-mirror.mts) from the Fuseki image
     # production uses to our Oxigraph build, under concurrent writes and reads of the shapes SemApps sends. Pods that
     # predate the mirror are copied while traffic writes to them, Pods are created and deleted mid-run, and the
     # Oxigraph container is restarted mid-run so that mirrored writes fail and the sweep has to repair them. Fails

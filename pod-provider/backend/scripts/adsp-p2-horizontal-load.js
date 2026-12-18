@@ -5,7 +5,7 @@ const fs = require('fs');
 const path = require('path');
 const { performance } = require('perf_hooks');
 const { ServiceBroker } = require('moleculer');
-const RdfJSONSerializer = require('../RdfJSONSerializer');
+const { RdfJSONSerializer } = require('../RdfJSONSerializer.mts');
 
 const DEFAULT_TRANSPORTER_URL = 'redis://redis:6379/12';
 const DEFAULT_READY_TIMEOUT_MS = 120000;

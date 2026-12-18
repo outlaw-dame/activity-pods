@@ -30,7 +30,7 @@ describe('reply policy remote-store return reuse', () => {
     expect(ctx.call).toHaveBeenCalledWith('ldp.remote.store', { resourceUri, webId });
   });
 
-  test('falls back to ldp.resource.get when remote.store rejects a local resource', async () => {
+  test('reads a local resource directly, without asking remote.store (which refuses it)', async () => {
     const service = createService();
     const resourceUri = 'https://local.example/alice/notes/1';
     const webId = 'https://local.example/alice';
@@ -46,8 +46,8 @@ describe('reply policy remote-store return reuse', () => {
     };
 
     await expect(service.loadObject(ctx, resourceUri, webId)).resolves.toBe(local);
-    expect(calls.map(call => call.action)).toEqual(['ldp.remote.store', 'ldp.resource.get']);
-    expect(calls[1].params).toEqual({ resourceUri, accept: MIME_TYPES.JSON, webId });
+    expect(calls.map(call => call.action)).toEqual(['ldp.resource.get']);
+    expect(calls[0].params).toEqual({ resourceUri, accept: MIME_TYPES.JSON, webId });
   });
 
   test('preserves cached/local fallback when a remote refresh fails', async () => {

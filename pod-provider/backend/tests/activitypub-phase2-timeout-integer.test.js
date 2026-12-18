@@ -2,7 +2,7 @@
 
 const {
   assertExternalDeliveryConfiguration
-} = require('../lib/activitypub-service-with-delivery-strategy');
+} = require('../lib/activitypub-service-with-delivery-strategy.mts');
 
 function settings(timeout) {
   return {

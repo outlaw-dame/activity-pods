@@ -2,7 +2,7 @@
 
 const {
   createActivityPubServiceWithDeliveryStrategy
-} = require('../lib/activitypub-service-with-delivery-strategy');
+} = require('../lib/activitypub-service-with-delivery-strategy.mts');
 
 function namedService(name, extra = {}) {
   return { name, ...extra };

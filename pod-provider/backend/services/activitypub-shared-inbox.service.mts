@@ -16,7 +16,7 @@ import moleculer from 'moleculer';
 import { parseHeader } from '@semapps/middlewares';
 import { getDatasetFromUri } from '@semapps/ldp';
 import { MIME_TYPES } from '@semapps/mime-types';
-import { idOf, planSharedInboxRecipients } from '../utils/activitypub-shared-inbox.mts';
+import { idOf, localOwnerOf, planSharedInboxRecipients } from '../utils/activitypub-shared-inbox.mts';
 
 const { MoleculerError } = moleculer.Errors;
 
@@ -30,6 +30,13 @@ const MAX_RECIPIENTS = 50_000;
 const LOOKUP_CONCURRENCY = 8;
 /** Parameters the HTTP layer adds next to the activity's own fields. */
 const NON_ACTIVITY_PARAMS = new Set(['username', 'files', 'body']);
+
+interface SignatureCheck {
+  isValid: boolean;
+  actorUri?: string;
+  /** No key could be had for the keyId (not found, or refused). */
+  keysUnavailable?: boolean;
+}
 
 interface InboxResult {
   targetInbox: string;
@@ -69,6 +76,11 @@ interface SharedInboxServiceThis {
     inboxes: string[]
   ) => Promise<InboxResult[]>;
   localFollowerInboxes: (ctx: SharedInboxContext, senderUri: string) => Promise<string[]>;
+  verifySignature: (
+    ctx: SharedInboxContext,
+    activity: Activity,
+    headers: Record<string, string>
+  ) => Promise<SignatureCheck>;
   inboxOf: (ctx: SharedInboxContext, actorUri: string) => Promise<string | null>;
   lookupInbox: (ctx: SharedInboxContext, actorUri: string) => Promise<{ inbox: string | null; gone: boolean }>;
 }
@@ -217,11 +229,9 @@ export const ActivityPubSharedInboxService = {
           body: rawBody,
           headers: originalHeaders
         });
-        const { isValid, actorUri } = await ctx.call<{ isValid: boolean; actorUri?: string }>(
-          'signature.verifyHttpSignature',
-          { url: `${this.settings.baseUrl}/inbox`, method: 'POST', headers: originalHeaders }
-        );
-        if (!validDigest || !isValid || !actorUri) {
+        if (!validDigest) throw new MoleculerError('Invalid HTTP signature', 401, 'INVALID_SIGNATURE');
+        const { isValid, actorUri } = await this.verifySignature(ctx, activity, originalHeaders);
+        if (!isValid || !actorUri) {
           throw new MoleculerError('Invalid HTTP signature', 401, 'INVALID_SIGNATURE');
         }
         // Only the activity's own actor may sign it here: a copy passed on by someone else proves
@@ -277,6 +287,46 @@ export const ActivityPubSharedInboxService = {
   },
 
   methods: {
+    // Checks the signature. A server with authorized fetch (Mastodon in secure mode, GoToSocial, Bonfire)
+    // answers an unsigned fetch of its actor with 401, so the signer's key is fetched signed as a Pod the
+    // activity is for: a local actor it names, or else (only when the key could not be had otherwise) one
+    // of the sender's local followers. The activity is not trusted yet; it only picks which Pod signs a GET.
+    async verifySignature(
+      this: SharedInboxServiceThis,
+      ctx: SharedInboxContext,
+      activity: Activity,
+      headers: Record<string, string>
+    ) {
+      const url = `${this.settings.baseUrl}/inbox`;
+      const claimedSender = idOf(activity.actor);
+      const addressed = claimedSender
+        ? planSharedInboxRecipients(activity, claimedSender, null, this.settings.origin).candidateActors
+        : [];
+      // A Pod signs only a fetch to the sender's own server, so a forged keyId elsewhere can't learn
+      // which Pods here follow someone.
+      const keyId = /keyId="([^"]+)"/u.exec(headers.signature || headers.Signature || '')?.[1];
+      const signable = Boolean(claimedSender && keyId && sameOrigin(keyId, claimedSender));
+      const signAs = signable
+        ? (addressed.map(uri => localOwnerOf(uri, this.settings.origin)).find(Boolean) ?? null)
+        : null;
+      const result = await ctx.call<SignatureCheck>('signature.verifyHttpSignature', {
+        url,
+        method: 'POST',
+        headers,
+        signAs
+      });
+      if (result.isValid || !result.keysUnavailable || signAs || !signable || !claimedSender) return result;
+      let follower: string | null = null;
+      try {
+        const followers = await ctx.call<string[]>('local-follow-index.followersOf', { remoteActorUri: claimedSender });
+        follower = (followers || []).map(uri => localOwnerOf(uri, this.settings.origin)).find(Boolean) ?? null;
+      } catch {
+        follower = null;
+      }
+      if (!follower) return result;
+      return ctx.call<SignatureCheck>('signature.verifyHttpSignature', { url, method: 'POST', headers, signAs: follower });
+    },
+
     async fanOut(this: SharedInboxServiceThis, ctx: SharedInboxContext, activity: Activity, senderUri: string) {
       const activityId = typeof activity.id === 'string' ? activity.id : null;
       const inboxes = await this.resolveInboxes(ctx, activity, senderUri);

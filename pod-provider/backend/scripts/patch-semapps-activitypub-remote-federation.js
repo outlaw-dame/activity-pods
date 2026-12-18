@@ -47,6 +47,28 @@ const OUTBOX_PATH = 'services/activitypub/subservices/outbox.js';
 const SIGNATURE_PATH = 'signature/http-signatures.js';
 const KEYS_PATH = 'keys/keys.js';
 
+
+// ActivityPods: the webId of the Pod named by this call's dataset, if it is an account of this provider and the
+// URL is not on its own origin. Used to sign a fetch a remote server refused unsigned (authorized fetch).
+const DATASET_POD_SIGNER = `async function datasetPodSigner(ctx, url) {
+    const dataset = ctx && ctx.meta && ctx.meta.dataset;
+    if (typeof dataset !== 'string' || !dataset || dataset === 'settings')
+        return null;
+    try {
+        const account = await ctx.call('auth.account.findByUsername', { username: dataset });
+        const webId = account && account.webId;
+        if (typeof webId !== 'string' || !/^https?:\\/\\//u.test(webId))
+            return null;
+        if (new URL(webId).origin === new URL(url).origin)
+            return null;
+        return webId;
+    }
+    catch {
+        return null;
+    }
+}
+`;
+
 const ACTOR_FETCH_BEFORE = `                else {
                     const response = await fetch(actorUri, { headers: { Accept: 'application/json' } });
                     if (!response.ok)
@@ -81,7 +103,22 @@ const ACTOR_FETCH_AFTER = `                else {
                             this.logger.warn(\`Fetching \${actorUri} unsigned: signing for \${signer} failed: \${error && error.message}\`);
                         }
                     }
-                    const response = await fetch(actorUri, { headers });
+                    let response = await fetch(actorUri, { headers });
+                    if (!signer && (response.status === 401 || response.status === 403)) {
+                        // A server with authorized fetch refuses unsigned fetches: ask again as the Pod
+                        // whose data this is (the dataset of this call).
+                        try {
+                            const podSigner = await datasetPodSigner(ctx, actorUri);
+                            if (podSigner) {
+                                const signed = { Accept: ${JSON.stringify(ACCEPT)} };
+                                Object.assign(signed, await ctx.call('signature.generateSignatureHeaders', { url: actorUri, method: 'GET', actorUri: podSigner }));
+                                response = await fetch(actorUri, { headers: signed });
+                            }
+                        }
+                        catch (error) {
+                            this.logger.warn(\`Signed retry of \${actorUri} failed: \${error && error.message}\`);
+                        }
+                    }
                     if (!response.ok)
                         return false;
                     try {
@@ -91,6 +128,38 @@ const ACTOR_FETCH_AFTER = `                else {
                         return false;
                     }
                 }`;
+
+const ACTOR_HELPER_BEFORE = `const ActorService = {`;
+const ACTOR_HELPER_AFTER = `${DATASET_POD_SIGNER}const ActorService = {`;
+
+const REMOTE_GET_NETWORK_PATH = 'services/remote/actions/getNetwork.js';
+
+const REMOTE_HELPER_BEFORE = `const Schema = {`;
+const REMOTE_HELPER_AFTER = `${DATASET_POD_SIGNER}const Schema = {`;
+
+const REMOTE_UNSIGNED_BEFORE = `        else {
+            const response = await fetch(resourceUri, { headers });
+            if (response.ok) {`;
+
+const REMOTE_UNSIGNED_AFTER = `        else {
+            let response = await fetch(resourceUri, { headers });
+            // ${MARKER}: a server with authorized fetch refuses unsigned fetches; ask again signed as the
+            // Pod whose data this is (the dataset of this call).
+            if ((response.status === 401 || response.status === 403) && (await this.proxyAvailable())) {
+                const podSigner = await datasetPodSigner(ctx, resourceUri);
+                if (podSigner) {
+                    const signed = await ctx.call('signature.proxy.query', {
+                        url: resourceUri,
+                        method: 'GET',
+                        headers,
+                        actorUri: podSigner
+                    });
+                    if (signed.ok)
+                        return signed.body;
+                    throw new MoleculerError(signed.statusText, signed.status);
+                }
+            }
+            if (response.ok) {`;
 
 const OUTBOX_INBOX_BEFORE = `                const recipientInbox = await this.broker.call('activitypub.actor.getCollectionUri', {
                     actorUri: recipientUri,
@@ -138,7 +207,23 @@ const CONTROLLER_KEY_TTL_MS = 10 * 60 * 1000;
 const CONTROLLER_KEY_CACHE_MAX = 1000;
 const confirmedControllerKeys = new Map();
 const controllerChecksInFlight = new Set();
-async function controllerListsKey(ctx, requestPath, controllerUri, keyId, publicKeyPem) {
+// ${MARKER}: the account of this provider a verified request is addressed to, to sign the fetches the check
+// needs: the caller names it (signAs, null for none), or it is the Pod the request path starts with.
+async function localAccountForRequest(ctx, params, requestPath) {
+    if (Object.prototype.hasOwnProperty.call(params, 'signAs'))
+        return typeof params.signAs === 'string' ? params.signAs : null;
+    try {
+        const [username] = new URL(requestPath, 'http://request.invalid').pathname.split('/').filter(Boolean);
+        if (!username)
+            return null;
+        const account = await ctx.call('auth.account.findByUsername', { username: decodeURIComponent(username) });
+        return account && typeof account.webId === 'string' && /^https?:\\/\\//u.test(account.webId) ? account.webId : null;
+    }
+    catch (e) {
+        return null;
+    }
+}
+async function controllerListsKey(ctx, localAccount, controllerUri, keyId, publicKeyPem) {
     const cacheKey = JSON.stringify([controllerUri, keyId, publicKeyPem]);
     const confirmedUntil = confirmedControllerKeys.get(cacheKey);
     if (confirmedUntil !== undefined) {
@@ -166,18 +251,7 @@ async function controllerListsKey(ctx, requestPath, controllerUri, keyId, public
     };
     controllerChecksInFlight.add(controllerUri);
     try {
-        let signer = 'system';
-        try {
-            const [username] = new URL(requestPath, 'http://request.invalid').pathname.split('/').filter(Boolean);
-            if (username) {
-                const account = await ctx.call('auth.account.findByUsername', { username: decodeURIComponent(username) });
-                if (account && typeof account.webId === 'string' && /^https?:\\/\\//u.test(account.webId))
-                    signer = account.webId;
-            }
-        }
-        catch (e) {
-            signer = 'system';
-        }
+        const signer = (await localAccount()) || 'system';
         const controller = await ctx.call('activitypub.actor.get', { actorUri: controllerUri, webId: signer }, { meta: { dataset: undefined, webId: signer } });
         const listed = lists(controller);
         if (listed) {
@@ -235,10 +309,23 @@ const SIGNATURE_VERIFY_BEFORE = `                const [actorUri] = keyId.split(
 const SIGNATURE_VERIFY_AFTER = `                // ${MARKER}: verify with the exact key the keyId names; its controller is the signer, and only
                 // once the controller's own document lists that key.
                 const keyDocumentUri = keyId.split('#')[0];
+                let localAccountUri;
+                const localAccount = async () => {
+                    if (localAccountUri === undefined)
+                        localAccountUri = await localAccountForRequest(ctx, ctx.params, path || url);
+                    return localAccountUri;
+                };
                 // TODO: Check if keys are outdated
-                const publicKeys = await ctx.call('keys.getRemotePublicKeys', { webId: keyDocumentUri, keyType: KEY_TYPES.RSA });
-                if (!publicKeys)
-                    return { isValid: false };
+                let publicKeys = await ctx.call('keys.getRemotePublicKeys', { webId: keyDocumentUri, keyType: KEY_TYPES.RSA });
+                if (!publicKeys || publicKeys.length === 0) {
+                    // A server with authorized fetch refuses the unsigned fetch: ask again, signed as the Pod the
+                    // request is addressed to.
+                    const signAs = await localAccount();
+                    if (signAs)
+                        publicKeys = await ctx.call('keys.getRemotePublicKeys', { webId: keyDocumentUri, keyType: KEY_TYPES.RSA, signAs });
+                }
+                if (!publicKeys || publicKeys.length === 0)
+                    return { isValid: false, keysUnavailable: true };
                 for (const key of publicKeys) {
                     if (typeof key.publicKeyPem !== 'string')
                         continue;
@@ -261,7 +348,7 @@ const SIGNATURE_VERIFY_AFTER = `                // ${MARKER}: verify with the ex
                         // A key document that is not the controller's own (GoToSocial's <actor>/main-key) only claims
                         // its controller: the controller's document has to list this exact key.
                         if (actorUri !== keyDocumentUri &&
-                            !(await controllerListsKey(ctx, path || url, actorUri, keyId, key.publicKeyPem)))
+                            !(await controllerListsKey(ctx, localAccount, actorUri, keyId, key.publicKeyPem)))
                             continue;
                         return { isValid: true, actorUri, publicKeyPem: key.publicKeyPem };
                     }
@@ -291,7 +378,7 @@ const KEYS_ACTOR_FETCH_BEFORE = `                let response = await fetch(webI
                     return false;
                 const actor = await response.json();`;
 const KEYS_ACTOR_FETCH_AFTER = `                // ${MARKER}: fetch the signer as an ActivityPub document; a non-JSON page means no keys.
-                let response = await fetch(webId, { headers: { Accept: ${JSON.stringify(ACCEPT)} } });
+                let response = await fetchSignerDocument(ctx, webId, signAs);
                 if (!response.ok)
                     return false;
                 let actor;
@@ -301,6 +388,57 @@ const KEYS_ACTOR_FETCH_AFTER = `                // ${MARKER}: fetch the signer a
                 catch {
                     return false;
                 }`;
+
+const KEYS_PARAMS_BEFORE = `                keyType: { type: 'string', optional: true, default: KEY_TYPES.RSA, nullable: true }
+            },
+            async handler(ctx) {
+                const { webId, keyType } = ctx.params;`;
+const KEYS_PARAMS_AFTER = `                keyType: { type: 'string', optional: true, default: KEY_TYPES.RSA, nullable: true },
+                signAs: { type: 'string', optional: true, nullable: true } // ${MARKER}
+            },
+            async handler(ctx) {
+                const { webId, keyType, signAs } = ctx.params;`;
+
+const KEYS_HELPER_BEFORE = `const KeysService = {`;
+const KEYS_HELPER_AFTER = `// ${MARKER}: servers with authorized fetch (Mastodon in secure mode, GoToSocial, Bonfire) answer an
+// unsigned GET for an actor with 401, so a signature from one of them could never be checked and every
+// delivery it sent was refused. A Pod provider has no instance actor: when the verifier names the account
+// of this provider the request is addressed to (signAs), the signer's document is fetched signed as that
+// account, as other fetches on a Pod's behalf are. A nested fetch of the same document while one is in
+// flight goes unsigned, so two servers checking each other's keys never wait on themselves.
+const signedSignerFetchesInFlight = new Set();
+async function fetchSignerDocument(ctx, url, signAs) {
+    const headers = { Accept: ${JSON.stringify(ACCEPT)} };
+    let signer = null;
+    if (typeof signAs === 'string' && !signedSignerFetchesInFlight.has(url)) {
+        try {
+            if (/^https?:\\/\\//u.test(signAs) && new URL(signAs).origin !== new URL(url).origin) {
+                const account = await ctx.call('auth.account.findByWebId', { webId: signAs });
+                if (account && account.webId === signAs)
+                    signer = signAs;
+            }
+        }
+        catch {
+            signer = null;
+        }
+    }
+    if (!signer)
+        return fetch(url, { headers });
+    try {
+        Object.assign(headers, await ctx.call('signature.generateSignatureHeaders', { url, method: 'GET', actorUri: signer }));
+    }
+    catch {
+        return fetch(url, { headers });
+    }
+    signedSignerFetchesInFlight.add(url);
+    try {
+        return await fetch(url, { headers });
+    }
+    finally {
+        signedSignerFetchesInFlight.delete(url);
+    }
+}
+const KeysService = {`;
 
 const KEYS_DIRECT_DOCUMENT_BEFORE = `                let keyObjects = arrayOf(actor?.publicKey).concat(arrayOf(actor?.assertionMethod));`;
 const KEYS_DIRECT_DOCUMENT_AFTER = `                let keyObjects = arrayOf(actor?.publicKey).concat(arrayOf(actor?.assertionMethod));
@@ -326,7 +464,7 @@ const KEYS_KEY_FETCH_BEFORE = `                        response = await fetch(k,
                         if (!response.ok)
                             return false;
                         const dereferencedKey = await response.json();`;
-const KEYS_KEY_FETCH_AFTER = `                        response = await fetch(k, { headers: { Accept: ${JSON.stringify(ACCEPT)} } }); // ${MARKER}
+const KEYS_KEY_FETCH_AFTER = `                        response = await fetchSignerDocument(ctx, k, signAs); // ${MARKER}
                         if (!response.ok)
                             return false;
                         let dereferencedKey;
@@ -349,7 +487,25 @@ function patchSource(source, replacements, label) {
   return { source: patched, changed: true };
 }
 
-const patchActor = source => patchSource(source, [[ACTOR_FETCH_BEFORE, ACTOR_FETCH_AFTER]], `${LABEL} actor.js`);
+const patchActor = source =>
+  patchSource(
+    source,
+    [
+      [ACTOR_HELPER_BEFORE, ACTOR_HELPER_AFTER],
+      [ACTOR_FETCH_BEFORE, ACTOR_FETCH_AFTER]
+    ],
+    `${LABEL} actor.js`
+  );
+
+const patchRemoteGetNetwork = source =>
+  patchSource(
+    source,
+    [
+      [REMOTE_HELPER_BEFORE, REMOTE_HELPER_AFTER],
+      [REMOTE_UNSIGNED_BEFORE, REMOTE_UNSIGNED_AFTER]
+    ],
+    `${LABEL} getNetwork.js`
+  );
 
 const patchOutbox = source =>
   patchSource(
@@ -378,6 +534,8 @@ const patchKeys = source =>
   patchSource(
     source,
     [
+      [KEYS_HELPER_BEFORE, KEYS_HELPER_AFTER],
+      [KEYS_PARAMS_BEFORE, KEYS_PARAMS_AFTER],
       [KEYS_ACTOR_FETCH_BEFORE, KEYS_ACTOR_FETCH_AFTER],
       [KEYS_DIRECT_DOCUMENT_BEFORE, KEYS_DIRECT_DOCUMENT_AFTER],
       [KEYS_KEY_FETCH_BEFORE, KEYS_KEY_FETCH_AFTER],
@@ -391,7 +549,8 @@ function applyPatch() {
     ['@semapps/activitypub', ACTOR_PATH, patchActor],
     ['@semapps/activitypub', OUTBOX_PATH, patchOutbox],
     ['@semapps/crypto', SIGNATURE_PATH, patchSignature],
-    ['@semapps/crypto', KEYS_PATH, patchKeys]
+    ['@semapps/crypto', KEYS_PATH, patchKeys],
+    ['@semapps/ldp', REMOTE_GET_NETWORK_PATH, patchRemoteGetNetwork]
   ].map(([pkg, relativePath, patch]) => {
     const { file } = locatePinnedFile(pkg, relativePath, { label: LABEL, expectedVersion: SEMAPPS_VERSION });
     const original = fs.readFileSync(file, 'utf8');
@@ -402,7 +561,7 @@ function applyPatch() {
   // Write only after every file validated, so a refusal never leaves the patch half applied.
   for (const result of results) writeIfChanged(result.file, result.original, result.source);
   process.stdout.write(
-    `[ActivityPods] ${results.some(r => r.changed) ? 'patched' : 'verified'} SemApps remote federation (signed actor fetch, activity+json, #main-key, signer key fetch)\n`
+    `[ActivityPods] ${results.some(r => r.changed) ? 'patched' : 'verified'} SemApps remote federation (signed actor fetch, activity+json, #main-key, signer key fetch, signed retry of refused fetches)\n`
   );
   return results.map(({ original, ...rest }) => rest);
 }
@@ -424,5 +583,6 @@ module.exports = {
   patchOutbox,
   patchSignature,
   patchKeys,
+  patchRemoteGetNetwork,
   applyPatch
 };

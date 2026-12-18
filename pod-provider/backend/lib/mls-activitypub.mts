@@ -136,12 +136,45 @@ export function checkMlsObject(object: unknown): MlsCheck {
   return { ok: true };
 }
 
+/** The `to` of an activity or object, as a set of URIs. */
+function toSet(value: unknown): Set<string> {
+  const out = new Set<string>();
+  if (!value || typeof value !== 'object') return out;
+  for (const entry of listOf((value as ApObject).to)) {
+    const id = idOf(entry);
+    if (id) out.add(id);
+  }
+  return out;
+}
+
 /**
- * Checks the addressing of an MLS message the actor is sending: only actors, named one by one. The public
+ * Checks the addressing of an MLS message the actor is sending: only actors, named one by one in `to`. The public
  * address and the sender's own followers collection are refused; other collections cannot be told apart from
  * actors without a fetch, so the client's own check (the spec's MUST NOT) covers them.
+ *
+ * cc, bto, bcc and audience are refused, so every recipient is in plain view, none hidden; and the Create and its
+ * object must name the same people, so what is delivered and what the message says it is for never differ.
  */
 export function checkMlsMessageAddressing(activity: unknown, actor?: ApObject | null): MlsCheck {
+  if (activity && typeof activity === 'object') {
+    const candidates = [activity as ApObject, (activity as ApObject).object as ApObject | undefined];
+    for (const node of candidates) {
+      if (!node || typeof node !== 'object') continue;
+      for (const key of ['cc', 'bto', 'bcc', 'audience']) {
+        if (listOf(node[key]).length > 0) {
+          return { ok: false, reason: `an MLS message names its recipients in to only, not ${key}` };
+        }
+      }
+    }
+    const object = (activity as ApObject).object;
+    if (object && typeof object === 'object' && (object as ApObject).to !== undefined) {
+      const outer = toSet(activity);
+      const inner = toSet(object);
+      if (outer.size !== inner.size || [...outer].some(uri => !inner.has(uri))) {
+        return { ok: false, reason: 'the Create and its MLS object must name the same recipients' };
+      }
+    }
+  }
   const addresses = addressesOf(activity);
   if (addresses.length === 0) return { ok: false, reason: 'an MLS message must name its recipients' };
   const followers = idOf(actor?.followers);

@@ -74,6 +74,36 @@ describe('MLS object checks', () => {
     expect(lib.checkMlsMessageAddressing({ bcc: [`${ALICE}/following`] }, actor).ok).toBe(false);
   });
 
+  test('every recipient is in plain view in to, and the Create and its object name the same people', () => {
+    const actor = { followers: `${ALICE}/followers`, following: `${ALICE}/following` };
+    const CAROL = 'https://carol.example/users/carol';
+    // no hidden or side recipients, on the Create or its object
+    for (const key of ['cc', 'bto', 'bcc', 'audience']) {
+      const onCreate = lib.checkMlsMessageAddressing({ to: [BOB], [key]: [CAROL] }, actor);
+      expect(onCreate).toEqual({ ok: false, reason: `an MLS message names its recipients in to only, not ${key}` });
+      const onObject = lib.checkMlsMessageAddressing({ to: [BOB], object: { to: [BOB], [key]: CAROL } }, actor);
+      expect(onObject.ok).toBe(false);
+    }
+    // an empty cc is no recipient
+    expect(lib.checkMlsMessageAddressing({ to: [BOB], cc: [] }, actor).ok).toBe(true);
+    // delivered to one person while the message says it is for another
+    expect(lib.checkMlsMessageAddressing({ to: [BOB, CAROL], object: { to: [BOB] } }, actor)).toEqual({
+      ok: false,
+      reason: 'the Create and its MLS object must name the same recipients'
+    });
+    expect(lib.checkMlsMessageAddressing({ to: [BOB], object: { to: [CAROL] } }, actor).ok).toBe(false);
+    expect(lib.checkMlsMessageAddressing({ to: [BOB, CAROL], object: { to: [{ id: CAROL }, BOB] } }, actor).ok).toBe(
+      true
+    );
+    // a mention tag adds no recipient and needs no check: delivery follows to alone
+    expect(
+      lib.checkMlsMessageAddressing(
+        { to: [BOB], object: { to: [BOB], tag: [{ type: 'Mention', href: CAROL }] } },
+        actor
+      ).ok
+    ).toBe(true);
+  });
+
   test('a copy counts as received only by an actor it names', () => {
     expect(lib.isAddressedTo({ to: [{ id: BOB }] }, BOB)).toBe(true);
     expect(lib.isAddressedTo({ cc: [BOB] }, BOB)).toBe(true);

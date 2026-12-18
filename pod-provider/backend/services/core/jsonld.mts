@@ -19,6 +19,10 @@ export const ProviderJsonLdService = {
       {
         uri: 'https://purl.archive.org/socialweb/blocked',
         file: path.resolve(import.meta.dirname, '../../config/context-blocked.json')
+      },
+      {
+        uri: 'https://purl.archive.org/socialweb/mls',
+        file: path.resolve(import.meta.dirname, '../../config/context-mls.json')
       }
     ]
   }

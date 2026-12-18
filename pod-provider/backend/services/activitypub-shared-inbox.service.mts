@@ -17,6 +17,7 @@ import { parseHeader } from '@semapps/middlewares';
 import { getDatasetFromUri } from '@semapps/ldp';
 import { MIME_TYPES } from '@semapps/mime-types';
 import { describeSignature, idOf, localOwnerOf, planSharedInboxRecipients } from '../utils/activitypub-shared-inbox.mts';
+import { signatureKeyId } from '../middlewares/signer-key-cache.mts';
 
 const { MoleculerError } = moleculer.Errors;
 
@@ -318,7 +319,7 @@ export const ActivityPubSharedInboxService = {
         : [];
       // A Pod signs only a fetch to the sender's own server, so a forged keyId elsewhere can't learn
       // which Pods here follow someone.
-      const keyId = /keyId="([^"]+)"/u.exec(headers.signature || headers.Signature || '')?.[1];
+      const keyId = signatureKeyId(headers);
       const signable = Boolean(claimedSender && keyId && sameOrigin(keyId, claimedSender));
       const signAs = signable
         ? (addressed.map(uri => localOwnerOf(uri, this.settings.origin)).find(Boolean) ?? null)

@@ -45,6 +45,7 @@ ADD backend/scripts/patch-semapps-one-write-per-item.js /app/backend/scripts/pat
 ADD backend/scripts/patch-semapps-audience-rights-one-write.js /app/backend/scripts/patch-semapps-audience-rights-one-write.js
 ADD backend/scripts/patch-semapps-activitypub-inbound-combined-write.js /app/backend/scripts/patch-semapps-activitypub-inbound-combined-write.js
 ADD backend/scripts/patch-semapps-activitypub-remote-federation.js /app/backend/scripts/patch-semapps-activitypub-remote-federation.js
+ADD backend/scripts/patch-semapps-rfc9421-signatures.js /app/backend/scripts/patch-semapps-rfc9421-signatures.js
 ADD backend/scripts/patch-semapps-activitypub-embed-answered-follow.js /app/backend/scripts/patch-semapps-activitypub-embed-answered-follow.js
 ADD backend/scripts/patch-semapps-activitypub-collection-unreadable-remote-items.js /app/backend/scripts/patch-semapps-activitypub-collection-unreadable-remote-items.js
 ADD backend/scripts/patch-semapps-middlewares-content-type-params.js /app/backend/scripts/patch-semapps-middlewares-content-type-params.js

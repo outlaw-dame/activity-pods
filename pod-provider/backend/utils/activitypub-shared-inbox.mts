@@ -125,9 +125,13 @@ export function describeSignature(headers: Record<string, string | undefined>, a
     const found = Object.keys(headers || {}).find(key => key.toLowerCase() === name);
     return found ? headers[found] : undefined;
   };
-  const cavage = get('signature') || '';
-  const rfc9421 = Boolean(get('signature-input'));
-  const param = (name: string) => new RegExp(`${name}="([^"]*)"`, 'u').exec(cavage)?.[1] ?? null;
+  const signatureInput = get('signature-input') || '';
+  const rfc9421 = Boolean(signatureInput);
+  const cavage = rfc9421 ? '' : get('signature') || '';
+  const param = (name: string) =>
+    rfc9421
+      ? (new RegExp(`;\\s*${name.toLowerCase()}="([^"]*)"`, 'u').exec(signatureInput)?.[1] ?? null)
+      : (new RegExp(`${name}="([^"]*)"`, 'u').exec(cavage)?.[1] ?? null);
   const hostOf = (value: unknown) => {
     try {
       return typeof value === 'string' ? new URL(value).host : null;
@@ -135,15 +139,18 @@ export function describeSignature(headers: Record<string, string | undefined>, a
       return null;
     }
   };
-  const algorithm = param('algorithm');
-  const signedHeaders = param('headers');
+  const algorithm = rfc9421 ? param('alg') : param('algorithm');
+  // RFC 9421 lists its signed components as an inner list: ("@method" "@target-uri" "content-digest").
+  const signedHeaders = rfc9421
+    ? (/=\(([^)]*)\)/u.exec(signatureInput)?.[1]?.replace(/"/gu, '') ?? null)
+    : param('headers');
   return {
     scheme: rfc9421 ? 'rfc9421' : cavage ? 'cavage' : 'none',
     keyIdHost: hostOf(param('keyId')),
     senderHost: hostOf(idOf(activity.actor)),
     activityType: typeof activity.type === 'string' ? activity.type : null,
     algorithm: algorithm && /^[\w-]{1,40}$/u.test(algorithm) ? algorithm : null,
-    signedHeaders: signedHeaders && /^[\w() -]{1,200}$/u.test(signedHeaders) ? signedHeaders : null,
+    signedHeaders: signedHeaders && /^[\w()@ -]{1,200}$/u.test(signedHeaders) ? signedHeaders : null,
     hasDigest: Boolean(get('digest')),
     hasContentDigest: Boolean(get('content-digest')),
     forwardedHost: Boolean(get('x-forwarded-host'))

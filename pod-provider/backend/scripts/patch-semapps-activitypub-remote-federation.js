@@ -182,7 +182,42 @@ const SIGNATURE_IMPORT_BEFORE = `import { createSign, createHash } from 'crypto'
 const SIGNATURE_IMPORT_AFTER = `import { createSign, createHash, createPublicKey } from 'crypto';`;
 
 const SIGNATURE_HELPER_BEFORE = `const HttpSignatureService = {`;
-const SIGNATURE_HELPER_AFTER = `// ${MARKER}: http-signature refuses algorithm="hs2019"; with an RSA key it is rsa-sha256.
+const SIGNATURE_HELPER_AFTER = `// ${MARKER}: an Ed25519 Multikey (FEP-521a, publicKeyMultibase) as a PEM key, for RFC 9421 ed25519
+// signatures (Mastodon 4.7 publishes one in assertionMethod). Anything that isn't one gives undefined.
+const SIGNER_BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+function ed25519MultikeyPem(key) {
+    const multibase = key && key.publicKeyMultibase;
+    if (typeof multibase !== 'string' || multibase[0] !== 'z' || multibase.length > 64)
+        return undefined;
+    let value = 0n;
+    for (const character of multibase.slice(1)) {
+        const digit = SIGNER_BASE58_ALPHABET.indexOf(character);
+        if (digit < 0)
+            return undefined;
+        value = value * 58n + BigInt(digit);
+    }
+    const bytes = [];
+    while (value > 0n) {
+        bytes.unshift(Number(value & 0xffn));
+        value >>= 8n;
+    }
+    // 0xed01 is the multicodec prefix of an Ed25519 public key, which is 32 bytes.
+    if (bytes.length !== 34 || bytes[0] !== 0xed || bytes[1] !== 0x01)
+        return undefined;
+    const der = Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), Buffer.from(bytes.slice(2))]);
+    try {
+        return createPublicKey({ key: der, format: 'der', type: 'spki' }).export({ type: 'spki', format: 'pem' });
+    }
+    catch (e) {
+        return undefined;
+    }
+}
+function signerKeyPem(key, allowEd25519) {
+    if (key && typeof key.publicKeyPem === 'string')
+        return key.publicKeyPem;
+    return allowEd25519 ? ed25519MultikeyPem(key) : undefined;
+}
+// ${MARKER}: http-signature refuses algorithm="hs2019"; with an RSA key it is rsa-sha256.
 function normalizeHs2019RsaSignatureAlgorithm(headers) {
     const signature = headers.signature;
     if (typeof signature !== 'string')
@@ -238,7 +273,7 @@ async function controllerListsKey(ctx, localAccount, controllerUri, keyId, publi
             return false;
         if ((document.id || document['@id']) !== controllerUri)
             return false;
-        return [].concat(document.publicKey || []).some((listed) => {
+        return [].concat(document.publicKey || [], document.assertionMethod || []).some((listed) => {
             if (typeof listed === 'string')
                 return listed === keyId;
             if (!listed || typeof listed !== 'object' || (listed.id || listed['@id']) !== keyId)
@@ -246,7 +281,8 @@ async function controllerListsKey(ctx, localAccount, controllerUri, keyId, publi
             const owner = listed.controller || listed.owner;
             if (owner !== undefined && owner !== controllerUri)
                 return false;
-            return listed.publicKeyPem === undefined || listed.publicKeyPem === publicKeyPem;
+            const listedPem = signerKeyPem(listed, true);
+            return listedPem === undefined || listedPem === publicKeyPem;
         });
     };
     controllerChecksInFlight.add(controllerUri);
@@ -309,6 +345,9 @@ const SIGNATURE_VERIFY_BEFORE = `                const [actorUri] = keyId.split(
 const SIGNATURE_VERIFY_AFTER = `                // ${MARKER}: verify with the exact key the keyId names; its controller is the signer, and only
                 // once the controller's own document lists that key.
                 const keyDocumentUri = keyId.split('#')[0];
+                // Only an RFC 9421 signature may come from an Ed25519 key; a cavage one is RSA.
+                const rfc9421Signature = parsedSignature.rfc9421 === true;
+                const signerKeyType = rfc9421Signature ? null : KEY_TYPES.RSA;
                 let localAccountUri;
                 const localAccount = async () => {
                     if (localAccountUri === undefined)
@@ -316,18 +355,19 @@ const SIGNATURE_VERIFY_AFTER = `                // ${MARKER}: verify with the ex
                     return localAccountUri;
                 };
                 // TODO: Check if keys are outdated
-                let publicKeys = await ctx.call('keys.getRemotePublicKeys', { webId: keyDocumentUri, keyType: KEY_TYPES.RSA });
+                let publicKeys = await ctx.call('keys.getRemotePublicKeys', { webId: keyDocumentUri, keyType: signerKeyType });
                 if (!publicKeys || publicKeys.length === 0) {
                     // A server with authorized fetch refuses the unsigned fetch: ask again, signed as the Pod the
                     // request is addressed to.
                     const signAs = await localAccount();
                     if (signAs)
-                        publicKeys = await ctx.call('keys.getRemotePublicKeys', { webId: keyDocumentUri, keyType: KEY_TYPES.RSA, signAs });
+                        publicKeys = await ctx.call('keys.getRemotePublicKeys', { webId: keyDocumentUri, keyType: signerKeyType, signAs });
                 }
                 if (!publicKeys || publicKeys.length === 0)
                     return { isValid: false, keysUnavailable: true };
                 for (const key of publicKeys) {
-                    if (typeof key.publicKeyPem !== 'string')
+                    const publicKeyPem = signerKeyPem(key, rfc9421Signature);
+                    if (!publicKeyPem)
                         continue;
                     const id = key.id || key['@id'];
                     const actorUri = key.controller || key.owner;
@@ -341,16 +381,17 @@ const SIGNATURE_VERIFY_AFTER = `                // ${MARKER}: verify with the ex
                             continue;
                         if (keyId.includes('#') && actorUri !== keyDocumentUri)
                             continue;
-                        if (createPublicKey(key.publicKeyPem).asymmetricKeyType !== 'rsa')
+                        const keyKind = createPublicKey(publicKeyPem).asymmetricKeyType;
+                        if (keyKind !== 'rsa' && !(rfc9421Signature && keyKind === 'ed25519'))
                             continue;
-                        if (!verifySignature(parsedSignature, key.publicKeyPem))
+                        if (!verifySignature(parsedSignature, publicKeyPem))
                             continue;
                         // A key document that is not the controller's own (GoToSocial's <actor>/main-key) only claims
                         // its controller: the controller's document has to list this exact key.
                         if (actorUri !== keyDocumentUri &&
-                            !(await controllerListsKey(ctx, localAccount, actorUri, keyId, key.publicKeyPem)))
+                            !(await controllerListsKey(ctx, localAccount, actorUri, keyId, publicKeyPem)))
                             continue;
-                        return { isValid: true, actorUri, publicKeyPem: key.publicKeyPem };
+                        return { isValid: true, actorUri, publicKeyPem };
                     }
                     catch (e) {
                         continue;

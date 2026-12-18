@@ -386,6 +386,28 @@ describe('POST /inbox', () => {
     expect(asked).toEqual([null]);
   });
 
+  test('an RFC 9421 signature names its key in Signature-Input, and a key on the sender’s server is fetched as the Pod addressed', async () => {
+    for (const [keyid, expected] of [
+      [`${SENDER}#main-key`, [`${ORIGIN}/alice`]],
+      ['https://elsewhere.example/key', [null]]
+    ]) {
+      const asked = [];
+      const { receive } = makeService({
+        headers: {
+          host: 'pods.example',
+          'signature-input': `sig1=("@method" "@target-uri" "content-digest");created=1;keyid="${keyid}"`,
+          signature: 'sig1=:AAAA:'
+        },
+        verify: params => {
+          asked.push(params.signAs);
+          return { isValid: false, keysUnavailable: true };
+        }
+      });
+      await expect(receive({ ...followersPost, to: [`${ORIGIN}/alice`] })).rejects.toMatchObject({ code: 401 });
+      expect(asked).toEqual(expected);
+    }
+  });
+
   test('an activity id on another server than its actor is refused', async () => {
     await expect(
       makeService().receive({ ...followersPost, id: 'https://other.example/activities/1' })
@@ -495,6 +517,21 @@ describe('describeSignature', () => {
     expect(
       describeSignature({ 'Signature-Input': 'sig1=("@method");keyid="x"', Signature: 'sig1=:AAA:', 'Content-Digest': 'sha-256=:x:' }, activity)
     ).toMatchObject({ scheme: 'rfc9421', hasContentDigest: true, hasDigest: false });
+    expect(
+      describeSignature(
+        {
+          'signature-input':
+            'sig1=("@method" "@target-uri" "content-digest");created=1;keyid="https://remote.example/users/bob#main-key";alg="rsa-v1_5-sha256"',
+          signature: 'sig1=:AAA:'
+        },
+        activity
+      )
+    ).toMatchObject({
+      scheme: 'rfc9421',
+      keyIdHost: 'remote.example',
+      algorithm: 'rsa-v1_5-sha256',
+      signedHeaders: '@method @target-uri content-digest'
+    });
     expect(describeSignature({}, activity)).toMatchObject({ scheme: 'none', keyIdHost: null, algorithm: null });
   });
 

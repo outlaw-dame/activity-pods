@@ -113,6 +113,14 @@ test('reads the keyId from a Signature or an Authorization header', () => {
   expect(signatureKeyId({ Authorization: `Signature keyId="${ACTOR}/main-key",signature="x"` })).toBe(`${ACTOR}/main-key`);
   expect(signatureKeyId({ authorization: 'Bearer token' })).toBeNull();
   expect(signatureKeyId(null)).toBeNull();
+  // RFC 9421 carries the key in Signature-Input; its Signature header has no keyId.
+  expect(
+    signatureKeyId({
+      'Signature-Input': `sig1=("@method" "@target-uri" "content-digest");created=1;keyid="${ACTOR}#main-key"`,
+      Signature: 'sig1=:AAAA:'
+    })
+  ).toBe(`${ACTOR}#main-key`);
+  expect(signatureKeyId({ 'signature-input': 'sig1=("@method");created=1', signature: 'sig1=:AAAA:' })).toBeNull();
 });
 
 test('other actions pass through untouched', () => {

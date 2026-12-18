@@ -135,6 +135,28 @@ describe('media attachment terms', () => {
     expect(quads).toMatch(new RegExp(`${PRESENTATION} "gif" \\.`));
   });
 
+  // Tag and attachment types the AS context leaves out. Undefined, the type became the IRI <_:Hashtag>, which
+  // Oxigraph refuses, so the whole post failed to save.
+  test.each([
+    [
+      'Hashtag',
+      { tag: [{ type: 'Hashtag', name: '#cats', href: 'https://pod.example/tags/cats' }] },
+      `<${AS}#Hashtag>`
+    ],
+    ['Emoji', { tag: [{ type: 'Emoji', name: ':blob:' }] }, '<http://joinmastodon.org/ns#Emoji>'],
+    ['PropertyValue', { attachment: [{ type: 'PropertyValue', name: 'Site' }] }, '<http://schema.org#PropertyValue>']
+  ])('%s is stored as its real type IRI and read back under its key', async (type, extra, iri) => {
+    const context = podContext(registered);
+    const doc = { '@context': context, id: 'https://pod.example/alice/data/as/note/n3', type: 'Note', ...extra };
+    const quads = await jsonld.toRDF(doc, { format: 'application/n-quads', documentLoader });
+    expect(quads).toContain(`<http://www.w3.org/1999/02/22-rdf-syntax-ns#type> ${iri} .`);
+
+    const back = await jsonld.compact(await jsonld.fromRDF(quads, { format: 'application/n-quads' }), context, {
+      documentLoader
+    });
+    expect((back['@graph'] || [back]).some(node => node.type === type)).toBe(true);
+  });
+
   test('no other registered ontology already claims the toot prefix', () => {
     expect(registered.filter(o => o.prefix === 'toot')).toEqual([mediaTerms]);
     expect(path.basename(require.resolve('../utils/media-jsonld-terms.mts'))).toBe('media-jsonld-terms.mts');

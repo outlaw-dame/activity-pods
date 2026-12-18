@@ -182,7 +182,13 @@ function summarise(record) {
       datasetExistChecks += entry.count;
     }
   }
+  const slowest = (record.actions || [])
+    .filter(entry => typeof entry.totalDurationMs === 'number')
+    .sort((a, b) => b.totalDurationMs - a.totalDurationMs)
+    .slice(0, 12)
+    .map(entry => `${Math.round(entry.totalDurationMs)}ms x${entry.count} ${entry.path}`);
   return {
+    slowest,
     writes,
     reads,
     datasetExistChecks,
@@ -528,6 +534,10 @@ async function run({ manifestPath, action, samples, profilePath, resultPath, tra
     `[store-writes] ${action}: writes ${med('writes')}, reads ${med('reads')}, triplestore calls ${med('triplestoreCalls')}, ` +
       `elapsed ${med('elapsedMs')} ms (medians of ${out.samples.length})\n`
   );
+  for (const sample of out.samples) {
+    process.stdout.write(`[store-writes-slow] ${action} ${sample.label} elapsed ${sample.elapsedMs} ms\n`);
+    for (const line of sample.slowest || []) process.stdout.write(`[store-writes-slow]   ${line}\n`);
+  }
 }
 
 if (require.main === module) {

@@ -4,7 +4,7 @@ const fs = require('fs');
 const http = require('http');
 const os = require('os');
 const path = require('path');
-const RdfJSONSerializer = require('../RdfJSONSerializer');
+const { RdfJSONSerializer } = require('../RdfJSONSerializer.mts');
 const {
   CORRELATION_SCHEMA,
   createW3RunnerBroker,

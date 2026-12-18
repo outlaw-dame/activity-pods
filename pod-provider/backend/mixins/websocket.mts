@@ -1,6 +1,71 @@
-const { WebSocketServer } = require('ws');
-const http = require('http');
-const urlJoin = require('url-join');
+import { WebSocketServer } from 'ws';
+import type WebSocket from 'ws';
+import http from 'http';
+import type { IncomingMessage, ServerResponse } from 'http';
+import type { Socket } from 'node:net';
+import urlJoin from 'url-join';
+
+/** A moleculer-web request, with what this mixin and the gateway add to it. */
+export interface WebSocketRequest extends IncomingMessage {
+  baseUrl: string;
+  originalUrl: string;
+  parsedUrl: string;
+  $params: Record<string, unknown>;
+  $ctx: { meta: Record<string, unknown> };
+  webSocketRequestHandler?: () => Promise<WebSocket>;
+}
+
+/** A WebSocket connection, as the handlers receive it. */
+export interface Connection {
+  server: WebSocketServer;
+  request: WebSocketRequest;
+  response: ServerResponse;
+  requestUrl: string;
+  baseUrl: string;
+  parsedUrl: string;
+  params: Record<string, unknown>;
+  webSocket: WebSocket;
+  send: WebSocket['send'];
+}
+
+/** The callbacks a WebSocket route registers. */
+export interface WebSocketHandlers {
+  onConnection: (connection: Connection) => void;
+  onClose: (event: unknown, connection: Connection) => void;
+  onMessage: (message: WebSocket.RawData | string, connection: Connection) => void;
+  onError: (event: unknown, connection: Connection) => void;
+}
+
+/** The parameters of the addWebSocketRoute action, once Moleculer's validator has applied the defaults. */
+interface AddWebSocketRouteParams {
+  name: string;
+  route: string;
+  authorization: boolean;
+  authentication: boolean;
+  use: unknown[];
+  handlers: WebSocketHandlers;
+}
+
+/** The parts of the API gateway service (moleculer-web plus this mixin) the mixin uses. */
+interface WebSocketMixinThis {
+  name: string;
+  settings: { baseUrl: string | null };
+  connections: Connection[];
+  wss?: WebSocketServer;
+  server: { on: (event: 'upgrade', listener: WebSocketMixinThis['upgradeHandler']) => void };
+  logger: { info: (...args: unknown[]) => void };
+  actions: { addRoute: (params: { route: Record<string, unknown> }) => unknown };
+  httpHandler: (request: IncomingMessage, response: ServerResponse) => unknown;
+  upgradeHandler: (request: WebSocketRequest, socket: Socket, head: Buffer) => unknown;
+  handleWsRequest: (
+    request: WebSocketRequest,
+    response: ServerResponse,
+    next: () => void,
+    handlers: WebSocketHandlers
+  ) => Promise<void>;
+  delayConnectionClosing: (incomingRequest: WebSocketRequest, serverResponse: ServerResponse) => Promise<void>;
+}
+
 /**
  * This mixin adds the ability to create WebSocket routes to the moleculer-web API Gateway.
  * The mixin adds a new action `addWebSocketRoute` to the service.
@@ -15,19 +80,17 @@ const urlJoin = require('url-join');
  * - onClose: (event, connection)
  * - onMessage: (message, connection)
  * - onError: (event, connection)
- * @type {import('moleculer').ServiceSchema}
  */
-module.exports = {
+export const WebSocketMixin = {
   name: 'websocket',
   settings: {
     baseUrl: null
   },
-  created() {
-    /** @type {import("./websocket").Connection[]} */
+  created(this: WebSocketMixinThis) {
     this.connections = [];
     if (!this.settings.baseUrl) throw new Error('The websocket api mixin requires the `baseUrl` setting.');
   },
-  started() {
+  started(this: WebSocketMixinThis) {
     // Listen to upgrade requests and handle them with `upgradeHandler`.
     // This will attach a `webSocketRequestHandler` to upgrade the
     // connection and get a web socket object.
@@ -46,13 +109,17 @@ module.exports = {
         use: { type: 'array', items: 'function', default: [] },
         handlers: {
           $$type: 'object',
+          // eslint-disable-next-line @typescript-eslint/no-empty-function
           onConnection: { type: 'function', default: () => {} },
+          // eslint-disable-next-line @typescript-eslint/no-empty-function
           onClose: { type: 'function', default: () => {} },
+          // eslint-disable-next-line @typescript-eslint/no-empty-function
           onMessage: { type: 'function', default: () => {} },
+          // eslint-disable-next-line @typescript-eslint/no-empty-function
           onError: { type: 'function', default: () => {} }
         }
       },
-      async handler(ctx) {
+      async handler(this: WebSocketMixinThis, ctx: { params: AddWebSocketRouteParams }) {
         const { name, route, authorization, authentication, use, handlers } = ctx.params;
 
         // Use the service's regular route handler but add some mixins.
@@ -69,19 +136,25 @@ module.exports = {
                 // Add provided mixins.
                 ...use,
                 // Handle the upgrade and register the callbacks (or error on non-ws requests).
-                (request, response, next) => this.handleWsRequest(request, response, next, handlers),
+                (request: WebSocketRequest, response: ServerResponse, next: () => void) =>
+                  this.handleWsRequest(request, response, next, handlers),
                 // The alias route array needs to have an action after the middleware functions.
                 `${this.name}.onWsConnection`
               ]
             },
             // Prevent ws connections from being closed by the lifecycle methods.
-            onAfterCall: (ctx, bla, incomingRequest, serverResponse) =>
-              this.delayConnectionClosing(incomingRequest, serverResponse)
+            onAfterCall: (
+              ctx: unknown,
+              bla: unknown,
+              incomingRequest: WebSocketRequest,
+              serverResponse: ServerResponse
+            ) => this.delayConnectionClosing(incomingRequest, serverResponse)
           }
         });
       }
     },
-    onWsConnection(ctx) {
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
+    onWsConnection(ctx: unknown) {
       // Just a dummy function to satisfy the alias middleware handler above.
       // You can access the connection object with `ctx.meta.connection`.
       // Warning: This action is also called, if the connection fails.
@@ -91,12 +164,18 @@ module.exports = {
 
   methods: {
     /**
-     * @param {import('moleculer-web').IncomingMessage} request The moleculer-web request.
-     * @param {import('http').ServerResponse} response The node http server response.
-     * @param {() => void} next The next callback.
-     * @param {import("./websocket").WebSocketHandlers} handlers The handlers to register.
+     * @param request The moleculer-web request.
+     * @param response The node http server response.
+     * @param next The next callback.
+     * @param handlers The handlers to register.
      */
-    async handleWsRequest(request, response, next, handlers) {
+    async handleWsRequest(
+      this: WebSocketMixinThis,
+      request: WebSocketRequest,
+      response: ServerResponse,
+      next: () => void,
+      handlers: WebSocketHandlers
+    ) {
       if (!request.webSocketRequestHandler) {
         response.statusCode = 426;
         response.statusMessage = 'Upgrade Required: Not a WebSocket request';
@@ -112,9 +191,8 @@ module.exports = {
       const webSocket = await request.webSocketRequestHandler();
 
       // Create a new connection object (passed to all event handlers).
-      const wsBase = this.settings.baseUrl.replace(/^http/, 'ws');
-      /** @type {import("./websocket").Connection} */
-      const connection = {
+      const wsBase = (this.settings.baseUrl as string).replace(/^http/, 'ws');
+      const connection: Connection = {
         server: wss,
         request,
         response,
@@ -157,12 +235,12 @@ module.exports = {
 
     /**
      * Inspired by https://codeberg.org/kitten/app/src/branch/main/src/Server.js#L1042
-     * @param {http.IncomingMessage} request The request
-     * @param {import('node:net').Socket} socket The socket
-     * @param {Buffer} head The first packet of the request
-     * @returns  {object} `this.httpHandler(request, response)`
+     * @param request The request
+     * @param socket The socket
+     * @param head The first packet of the request
+     * @returns `this.httpHandler(request, response)`
      */
-    upgradeHandler(request, socket, head) {
+    upgradeHandler(this: WebSocketMixinThis, request: WebSocketRequest, socket: Socket, head: Buffer) {
       const response = new http.ServerResponse(request);
       response.assignSocket(socket);
 
@@ -192,19 +270,23 @@ module.exports = {
 
     /**
      * Delay the connection closing until the web socket is closed, if this is a websocket connection.
-     * @param {import('moleculer-web').IncomingMessage} incomingRequest The incoming moleculer-web request.
-     * @param {import('http').ServerResponse} serverResponse The node http server response.
+     * @param incomingRequest The incoming moleculer-web request.
+     * @param serverResponse The node http server response.
      */
-    async delayConnectionClosing(incomingRequest, serverResponse) {
+    async delayConnectionClosing(
+      this: WebSocketMixinThis,
+      incomingRequest: WebSocketRequest,
+      serverResponse: ServerResponse
+    ) {
       // Don't return, if this is an open websocket, otherwise the connection will be closed.
       if (incomingRequest.webSocketRequestHandler) {
         // Only resolve, once the socket closes.
-        await new Promise((resolve, reject) => {
-          serverResponse.socket.on('close', resolve);
-          serverResponse.socket.on('error', reject);
+        await new Promise<void>((resolve, reject) => {
+          serverResponse.socket!.on('close', resolve);
+          serverResponse.socket!.on('error', reject);
 
           // If already closed, return immediately.
-          if (serverResponse.socket.closed) {
+          if (serverResponse.socket!.closed) {
             resolve();
           }
         });

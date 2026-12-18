@@ -7,7 +7,7 @@ const {
   validateRedisTransporterUrl
 } = require('../config/moleculer-fabric');
 const { childExitCode } = require('../scripts/run-moleculer-fabric');
-const RdfJSONSerializer = require('../RdfJSONSerializer');
+const { RdfJSONSerializer } = require('../RdfJSONSerializer.mts');
 const path = require('node:path');
 const glob = require('glob');
 const dockerEcosystem = require('../../docker/ecosystem.config');

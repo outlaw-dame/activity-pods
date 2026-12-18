@@ -5,7 +5,7 @@ const {
   toFederationWireActivity,
   isFederationWireNormalizeEnabled
 } = require('../utils/activitypub-federation-wire.mts');
-const { createOutboxPostHandler } = require('../lib/activitypub-service-with-delivery-strategy');
+const { createOutboxPostHandler } = require('../lib/activitypub-service-with-delivery-strategy.mts');
 
 // The shape a Pod's outbox hands to delivery after reading the activity back through its own context.
 function storedCreate() {

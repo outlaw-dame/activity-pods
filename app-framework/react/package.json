@@ -22,6 +22,7 @@
     "http-link-header": "^1.1.2",
     "jwt-decode": "^3.0.0",
     "mediabunny": "1.66.5",
+    "ts-mls": "^1.6.2",
     "url-join": "^4.0.1"
   },
   "peerDependencies": {

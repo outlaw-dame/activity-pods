@@ -43,6 +43,8 @@ const { BlockEnforcementMiddleware } = require('./middlewares/block-enforcement.
 const { PodContainerBootstrapMiddleware } = require('./middlewares/pod-container-bootstrap.mts');
 const { ActorCollectionsBootstrapMiddleware } = require('./middlewares/actor-collections-bootstrap.mts');
 const { CollectionPodDatasetMiddleware } = require('./middlewares/collection-pod-dataset.mts');
+const { LazyPostCollectionsMiddleware } = require('./middlewares/lazy-post-collections.mts');
+const { LocalReplyPolicyGateMiddleware } = require('./middlewares/local-reply-policy-gate.mts');
 const { FollowTargetAliasMiddleware } = require('./middlewares/follow-target-alias.mts');
 const { InboxActorMismatchLogMiddleware } = require('./middlewares/inbox-actor-mismatch-log.mts');
 const { SignerKeyCacheMiddleware } = require('./middlewares/signer-key-cache.mts');
@@ -148,6 +150,10 @@ function createPodCellMiddlewares() {
     // Collection add/remove between two Pods on this provider (follow, unfollow) checks the
     // collection in its own Pod. SEMAPPS_COLLECTION_POD_DATASET=false turns it off.
     CollectionPodDatasetMiddleware({ baseUrl: CONFIG.BASE_URL, enabled: CONFIG.COLLECTION_POD_DATASET_ENABLED }),
+    // A post links its replies/context/history collections from the start; they are made on first use.
+    LazyPostCollectionsMiddleware({ baseUrl: CONFIG.BASE_URL, enabled: CONFIG.LAZY_POST_COLLECTIONS }),
+    // Replies between two Pods on this provider skip the inbox's reply-policy check; check them here.
+    LocalReplyPolicyGateMiddleware({ baseUrl: CONFIG.BASE_URL, enabled: CONFIG.CONVERSATION_RECORD_RECEIVED }),
     // Unfollow also removes a remote account's published id when it was followed by another of its URLs.
     FollowTargetAliasMiddleware({ baseUrl: CONFIG.BASE_URL, enabled: CONFIG.UNFOLLOW_BY_ACTOR_ID_ENABLED, logger: console }),
     InboxActorMismatchLogMiddleware({ logger: console }),

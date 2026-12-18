@@ -347,17 +347,21 @@ export const ReplyPoliciesService = {
       const uri = normalizeIri(resourceUri);
       if (!uri) return null;
 
-      try {
-        const storedResource = await ctx.call<ApObject | null>('ldp.remote.store', {
-          resourceUri: uri,
-          webId: webId || 'system'
-        });
-        if (storedResource && typeof storedResource === 'object') return storedResource;
-      } catch (error) {
-        this.logger.debug('[reply-policies] remote store skipped', {
-          resourceUri: uri,
-          error: (error as Error).message
-        });
+      // ldp.remote.store refuses a URI on this provider, so a local object is read directly.
+      const isLocal = !!CONFIG.BASE_URL && uri.startsWith(CONFIG.BASE_URL);
+      if (!isLocal) {
+        try {
+          const storedResource = await ctx.call<ApObject | null>('ldp.remote.store', {
+            resourceUri: uri,
+            webId: webId || 'system'
+          });
+          if (storedResource && typeof storedResource === 'object') return storedResource;
+        } catch (error) {
+          this.logger.debug('[reply-policies] remote store skipped', {
+            resourceUri: uri,
+            error: (error as Error).message
+          });
+        }
       }
 
       try {
@@ -480,12 +484,17 @@ export const ReplyPoliciesService = {
       parentObjectUri: string | null | undefined
     ) {
       const existingCollectionUri = this.getRepliesCollectionUri(parentObject);
-      if (existingCollectionUri) {
+      const isLocalParent = !!parentObjectUri && !!CONFIG.BASE_URL && parentObjectUri.startsWith(CONFIG.BASE_URL);
+      // A local post advertises `${post}/replies` from creation (FEP-7458), but the collection is made
+      // on the first reply. Only that URI may still be missing, so only it goes through
+      // createAndAttachCollection, which returns it as is when it already exists.
+      const lazyCollectionUri = isLocalParent ? `${parentObjectUri!.replace(/\/+$/, '')}/replies` : null;
+      if (existingCollectionUri && existingCollectionUri !== lazyCollectionUri) {
         return existingCollectionUri;
       }
 
-      if (!parentObjectUri || !parentObjectUri.startsWith(CONFIG.BASE_URL!)) {
-        return null;
+      if (!isLocalParent) {
+        return existingCollectionUri;
       }
 
       try {

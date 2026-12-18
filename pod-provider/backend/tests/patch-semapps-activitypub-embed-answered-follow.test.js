@@ -202,12 +202,14 @@ describe('collection pages skip unreadable items on other servers', () => {
     const failure = (code, message) => Object.assign(new Error(message), { code });
 
     // A page that starts at the local item; `fail` maps an item to the error its read throws.
-    const page = async fail => {
+    const page = async (fail, stored = {}, calls = []) => {
+      const service = { getCollectionDataset: () => 'alice' };
       const ctx = {
+        service,
         params: { resourceUri: COLLECTION, afterEq: LOCAL, webId: 'system' },
         meta: {},
         broker: { logger: { debug() {} } },
-        call: async (action, params) => {
+        call: async (action, params, opts) => {
           switch (action) {
             case 'jsonld.context.get':
               return {};
@@ -228,6 +230,10 @@ describe('collection pages skip unreadable items on other servers', () => {
             case 'ldp.resource.get':
               if (fail[params.resourceUri]) throw fail[params.resourceUri];
               return { id: params.resourceUri, type: 'Create' };
+            case 'ldp.remote.getStored':
+              calls.push({ params, meta: opts && opts.meta });
+              if (stored[params.resourceUri] instanceof Error) throw stored[params.resourceUri];
+              return stored[params.resourceUri];
             case 'jsonld.parser.compact':
               return params.input;
             default:
@@ -235,7 +241,6 @@ describe('collection pages skip unreadable items on other servers', () => {
           }
         }
       };
-      const service = { getCollectionDataset: () => 'alice' };
       return schema.handler.call(service, ctx);
     };
 
@@ -248,6 +253,47 @@ describe('collection pages skip unreadable items on other servers', () => {
       await expect(page({ [LOCAL]: failure(500, 'Fuseki is down') })).rejects.toThrow('Fuseki is down');
       process.env[unreadable.ENV] = 'false';
       await expect(page({ [PEERTUBE_ACCEPT]: failure(401, 'Unauthorized') })).rejects.toThrow('Unauthorized');
+    });
+
+    test('the Pod’s stored copy of an item its server will not serve is listed when it is public', async () => {
+      const calls = [];
+      const copy = {
+        '@context': 'https://www.w3.org/ns/activitystreams',
+        id: PEERTUBE_ACCEPT,
+        type: 'Note',
+        to: ['as:Public'],
+        cc: 'https://peertube.example/followers'
+      };
+      const result = await page({ [PEERTUBE_ACCEPT]: failure(401, 'Unauthorized') }, { [PEERTUBE_ACCEPT]: copy }, calls);
+      expect(result.orderedItems.map(item => item.id)).toEqual([LOCAL, PEERTUBE_ACCEPT]);
+      expect(result.orderedItems[1]['@context']).toBeUndefined();
+      expect(calls).toEqual([
+        {
+          params: expect.objectContaining({ resourceUri: PEERTUBE_ACCEPT, webId: 'system' }),
+          meta: { dataset: 'alice', webId: 'system' }
+        }
+      ]);
+      const full = await page(
+        { [PEERTUBE_ACCEPT]: failure(401, 'Unauthorized') },
+        { [PEERTUBE_ACCEPT]: { ...copy, to: [{ id: 'https://www.w3.org/ns/activitystreams#Public' }] } }
+      );
+      expect(full.orderedItems.map(item => item.id)).toEqual([LOCAL, PEERTUBE_ACCEPT]);
+    });
+
+    test('a stored copy that is not public, another id, a failed read or the kill switch is never listed', async () => {
+      const fail = { [PEERTUBE_ACCEPT]: failure(401, 'Unauthorized') };
+      const followersOnly = { id: PEERTUBE_ACCEPT, type: 'Note', to: ['https://peertube.example/followers'] };
+      for (const stored of [
+        { [PEERTUBE_ACCEPT]: followersOnly },
+        { [PEERTUBE_ACCEPT]: { id: 'https://peertube.example/other', type: 'Note', to: ['as:Public'] } },
+        { [PEERTUBE_ACCEPT]: failure(500, 'store down') },
+        {}
+      ]) {
+        const result = await page(fail, stored);
+        expect(result.orderedItems.map(item => item.id)).toEqual([LOCAL]);
+      }
+      process.env[unreadable.ENV] = 'false';
+      await expect(page(fail, { [PEERTUBE_ACCEPT]: { id: PEERTUBE_ACCEPT, to: ['as:Public'] } })).rejects.toThrow('Unauthorized');
     });
   });
 });

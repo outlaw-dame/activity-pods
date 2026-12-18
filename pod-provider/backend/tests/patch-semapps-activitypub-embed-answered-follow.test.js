@@ -92,6 +92,91 @@ describe('embed the answered Follow in a delivered Accept or Reject', () => {
   });
 });
 
+describe('embed the undone activity in a delivered Undo', () => {
+  // Alice's own Follow of a Misskey user, as the Pod stored it.
+  const MISSKEY = 'https://misskey.example/users/9x1';
+  const OWN_FOLLOW_ID = `${ALICE}/data/as/activity/follow-1`;
+  const OWN_FOLLOW = {
+    '@context': 'https://www.w3.org/ns/activitystreams',
+    id: OWN_FOLLOW_ID,
+    type: 'Follow',
+    actor: ALICE,
+    object: MISSKEY,
+    to: MISSKEY
+  };
+  let outbox;
+  beforeAll(() => {
+    outbox = loadPatchedModule('outbox', patchedChain().outbox);
+  });
+  afterEach(() => {
+    delete process.env[embed.UNDO_ENV];
+  });
+
+  test('the patched outbox verifies on a second run and refuses an older patch', () => {
+    const chained = patchedChain({ until: 'remoteFederation:keys' }).outbox;
+    const result = embed.patchOutbox(chained);
+    expect(embed.patchOutbox(result.source).changed).toBe(false);
+    expect(() => embed.patchOutbox(result.source.replace(embed.UNDO_MARKER, 'APDM_OTHER'))).toThrow(/drifted/u);
+  });
+
+  // The read-back gives the undone activity as its id; `stored` is what the Pod's activity store returns for it.
+  const undo = async ({ stored = OWN_FOLLOW, object = OWN_FOLLOW_ID, type = 'Undo', transient } = {}) => {
+    const { service, jobs, ctx } = createOutboxHarness(outbox, {
+      recipients: [MISSKEY],
+      respond: {
+        'activitypub.activity.get': params => {
+          if (params.resourceUri === ACTIVITY_ID) return { id: ACTIVITY_ID, type, actor: ALICE, object, to: MISSKEY };
+          if (stored instanceof Error) throw stored;
+          return stored;
+        }
+      }
+    });
+    const previous = process.env.NODE_ENV;
+    process.env.NODE_ENV = 'production';
+    try {
+      await outbox.actions.post.handler.call(
+        service,
+        ctx({ collectionUri: `${ALICE}/outbox`, '@context': 'c', type, actor: ALICE, object, to: MISSKEY, transient })
+      );
+    } finally {
+      process.env.NODE_ENV = previous;
+    }
+    const remote = jobs.filter(job => job.queue === 'remotePost');
+    expect(remote).toHaveLength(1);
+    return remote[0].data.activity;
+  };
+
+  test('an Undo of the Pod’s own Follow is delivered with that Follow, without its @context', async () => {
+    const { '@context': ignored, ...follow } = OWN_FOLLOW;
+    expect((await undo()).object).toEqual(follow);
+  });
+
+  test('an Undo of a Like, Announce or Block is delivered with it too', async () => {
+    for (const type of ['Like', 'Announce', 'Block']) {
+      expect((await undo({ stored: { ...OWN_FOLLOW, type } })).object).toMatchObject({ id: OWN_FOLLOW_ID, type });
+    }
+  });
+
+  test('someone else’s activity, another type, a different id, a remote id or a failed read keep the id', async () => {
+    expect((await undo({ stored: { ...OWN_FOLLOW, actor: MISSKEY } })).object).toBe(OWN_FOLLOW_ID);
+    expect((await undo({ stored: { ...OWN_FOLLOW, actor: { id: MISSKEY } } })).object).toBe(OWN_FOLLOW_ID);
+    expect((await undo({ stored: { ...OWN_FOLLOW, type: 'Create' } })).object).toBe(OWN_FOLLOW_ID);
+    expect((await undo({ stored: { ...OWN_FOLLOW, id: `${ALICE}/data/as/activity/other` } })).object).toBe(OWN_FOLLOW_ID);
+    expect((await undo({ object: 'https://misskey.example/follows/1' })).object).toBe('https://misskey.example/follows/1');
+    expect((await undo({ stored: new Error('not found') })).object).toBe(OWN_FOLLOW_ID);
+  });
+
+  test('an actor given as an object still counts as the Pod’s own', async () => {
+    expect((await undo({ stored: { ...OWN_FOLLOW, actor: { id: ALICE } } })).object).toMatchObject({ id: OWN_FOLLOW_ID });
+  });
+
+  test('other activities and the kill switch keep the read-back', async () => {
+    expect((await undo({ type: 'Delete' })).object).toBe(OWN_FOLLOW_ID);
+    process.env[embed.UNDO_ENV] = 'false';
+    expect((await undo()).object).toBe(OWN_FOLLOW_ID);
+  });
+});
+
 describe('collection pages skip unreadable items on other servers', () => {
   test('patches the pristine collection get into a valid module, verifies on a second run and refuses drift', () => {
     const result = unreadable.patchGet(pristine('collectionGet'));

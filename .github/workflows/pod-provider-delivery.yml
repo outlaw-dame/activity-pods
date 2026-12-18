@@ -167,6 +167,20 @@ jobs:
           only-fixed: false
           fail-build: false
           cache-db: false
+      - name: List high or critical candidate findings in the log
+        if: always()
+        env:
+          REPORTS: ${{ runner.temp }}/backend-scan.json ${{ runner.temp }}/frontend-scan.json
+        run: |
+          set -uo pipefail
+          for f in $REPORTS; do
+            [ -s "$f" ] || continue
+            echo "== $(basename "$f")"
+            jq -r '.matches[] | select(.vulnerability.severity == "High" or .vulnerability.severity == "Critical")
+              | [.vulnerability.severity, .vulnerability.id, .artifact.type, .artifact.name, .artifact.version,
+                 (.vulnerability.fix.state // "-"), ((.vulnerability.fix.versions // []) | join(","))] | @tsv' "$f" \
+              | sort -u | tee -a "$GITHUB_STEP_SUMMARY"
+          done
       - name: Retain candidate scan reports
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -335,6 +349,20 @@ jobs:
           only-fixed: true
           fail-build: true
           cache-db: false
+      - name: List high or critical published findings in the log
+        if: always()
+        env:
+          REPORTS: ${{ runner.temp }}/qualified-scan-all.json ${{ runner.temp }}/qualified-scan.json
+        run: |
+          set -uo pipefail
+          for f in $REPORTS; do
+            [ -s "$f" ] || continue
+            echo "== $(basename "$f")"
+            jq -r '.matches[] | select(.vulnerability.severity == "High" or .vulnerability.severity == "Critical")
+              | [.vulnerability.severity, .vulnerability.id, .artifact.type, .artifact.name, .artifact.version,
+                 (.vulnerability.fix.state // "-"), ((.vulnerability.fix.versions // []) | join(","))] | @tsv' "$f" \
+              | sort -u | tee -a "$GITHUB_STEP_SUMMARY"
+          done
       - name: Retain exact-digest vulnerability report
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

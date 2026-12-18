@@ -410,29 +410,54 @@ const signedSignerFetchesInFlight = new Set();
 async function fetchSignerDocument(ctx, url, signAs) {
     const headers = { Accept: ${JSON.stringify(ACCEPT)} };
     let signer = null;
-    if (typeof signAs === 'string' && !signedSignerFetchesInFlight.has(url)) {
+    let unsigned = typeof signAs === 'string' ? 'not_this_providers_account' : 'no_pod_named';
+    if (typeof signAs === 'string' && signedSignerFetchesInFlight.has(url))
+        unsigned = 'already_in_flight';
+    else if (typeof signAs === 'string') {
         try {
             if (/^https?:\\/\\//u.test(signAs) && new URL(signAs).origin !== new URL(url).origin) {
                 const account = await ctx.call('auth.account.findByWebId', { webId: signAs });
                 if (account && account.webId === signAs)
                     signer = signAs;
             }
+            else
+                unsigned = 'same_origin';
         }
         catch {
             signer = null;
         }
     }
+    // A refused fetch is logged with its status and whether it was signed, never with a header or a body,
+    // so a delivery refused for want of a key shows which side said no.
+    const logged = response => {
+        if (!response.ok) {
+            let host = null;
+            try {
+                host = new URL(url).host;
+            }
+            catch { }
+            ctx.service?.logger?.warn?.('[Keys] Could not fetch a signer document', {
+                host,
+                status: response.status,
+                signed: Boolean(signer),
+                ...(signer ? {} : { unsigned })
+            });
+        }
+        return response;
+    };
     if (!signer)
-        return fetch(url, { headers });
+        return logged(await fetch(url, { headers }));
     try {
         Object.assign(headers, await ctx.call('signature.generateSignatureHeaders', { url, method: 'GET', actorUri: signer }));
     }
     catch {
-        return fetch(url, { headers });
+        signer = null;
+        unsigned = 'signing_failed';
+        return logged(await fetch(url, { headers }));
     }
     signedSignerFetchesInFlight.add(url);
     try {
-        return await fetch(url, { headers });
+        return logged(await fetch(url, { headers }));
     }
     finally {
         signedSignerFetchesInFlight.delete(url);

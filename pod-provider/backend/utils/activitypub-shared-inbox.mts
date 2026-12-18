@@ -115,3 +115,37 @@ export function planSharedInboxRecipients(
 
   return { candidateActors: [...candidates], includeSenderFollowers: followersAddressed || aboutSelf };
 }
+
+/**
+ * What a refused delivery's signature looked like, for the log: never the signature itself, the body or
+ * any header value but the public key id's host, the algorithm and which headers were signed.
+ */
+export function describeSignature(headers: Record<string, string | undefined>, activity: JsonObject) {
+  const get = (name: string) => {
+    const found = Object.keys(headers || {}).find(key => key.toLowerCase() === name);
+    return found ? headers[found] : undefined;
+  };
+  const cavage = get('signature') || '';
+  const rfc9421 = Boolean(get('signature-input'));
+  const param = (name: string) => new RegExp(`${name}="([^"]*)"`, 'u').exec(cavage)?.[1] ?? null;
+  const hostOf = (value: unknown) => {
+    try {
+      return typeof value === 'string' ? new URL(value).host : null;
+    } catch {
+      return null;
+    }
+  };
+  const algorithm = param('algorithm');
+  const signedHeaders = param('headers');
+  return {
+    scheme: rfc9421 ? 'rfc9421' : cavage ? 'cavage' : 'none',
+    keyIdHost: hostOf(param('keyId')),
+    senderHost: hostOf(idOf(activity.actor)),
+    activityType: typeof activity.type === 'string' ? activity.type : null,
+    algorithm: algorithm && /^[\w-]{1,40}$/u.test(algorithm) ? algorithm : null,
+    signedHeaders: signedHeaders && /^[\w() -]{1,200}$/u.test(signedHeaders) ? signedHeaders : null,
+    hasDigest: Boolean(get('digest')),
+    hasContentDigest: Boolean(get('content-digest')),
+    forwardedHost: Boolean(get('x-forwarded-host'))
+  };
+}

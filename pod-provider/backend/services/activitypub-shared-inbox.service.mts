@@ -16,7 +16,7 @@ import moleculer from 'moleculer';
 import { parseHeader } from '@semapps/middlewares';
 import { getDatasetFromUri } from '@semapps/ldp';
 import { MIME_TYPES } from '@semapps/mime-types';
-import { idOf, localOwnerOf, planSharedInboxRecipients } from '../utils/activitypub-shared-inbox.mts';
+import { describeSignature, idOf, localOwnerOf, planSharedInboxRecipients } from '../utils/activitypub-shared-inbox.mts';
 
 const { MoleculerError } = moleculer.Errors;
 
@@ -36,6 +36,8 @@ interface SignatureCheck {
   actorUri?: string;
   /** No key could be had for the keyId (not found, or refused). */
   keysUnavailable?: boolean;
+  /** Whether the key fetch could be signed as a local Pod (set by verifySignature). */
+  signedFetch?: boolean;
 }
 
 interface InboxResult {
@@ -229,9 +231,21 @@ export const ActivityPubSharedInboxService = {
           body: rawBody,
           headers: originalHeaders
         });
-        if (!validDigest) throw new MoleculerError('Invalid HTTP signature', 401, 'INVALID_SIGNATURE');
-        const { isValid, actorUri } = await this.verifySignature(ctx, activity, originalHeaders);
+        if (!validDigest) {
+          this.logger.warn('[SharedInbox] Refused a delivery', {
+            reason: 'digest_mismatch',
+            ...describeSignature(originalHeaders, activity)
+          });
+          throw new MoleculerError('Invalid HTTP signature', 401, 'INVALID_SIGNATURE');
+        }
+        const check = await this.verifySignature(ctx, activity, originalHeaders);
+        const { isValid, actorUri } = check;
         if (!isValid || !actorUri) {
+          this.logger.warn('[SharedInbox] Refused a delivery', {
+            reason: check.keysUnavailable ? 'signer_key_unavailable' : 'signature_not_verified',
+            signedKeyFetch: Boolean(check.signedFetch),
+            ...describeSignature(originalHeaders, activity)
+          });
           throw new MoleculerError('Invalid HTTP signature', 401, 'INVALID_SIGNATURE');
         }
         // Only the activity's own actor may sign it here: a copy passed on by someone else proves
@@ -315,7 +329,9 @@ export const ActivityPubSharedInboxService = {
         headers,
         signAs
       });
-      if (result.isValid || !result.keysUnavailable || signAs || !signable || !claimedSender) return result;
+      if (result.isValid || !result.keysUnavailable || signAs || !signable || !claimedSender) {
+        return { ...result, signedFetch: Boolean(signAs) };
+      }
       let follower: string | null = null;
       try {
         const followers = await ctx.call<string[]>('local-follow-index.followersOf', { remoteActorUri: claimedSender });
@@ -323,8 +339,14 @@ export const ActivityPubSharedInboxService = {
       } catch {
         follower = null;
       }
-      if (!follower) return result;
-      return ctx.call<SignatureCheck>('signature.verifyHttpSignature', { url, method: 'POST', headers, signAs: follower });
+      if (!follower) return { ...result, signedFetch: false };
+      const retry = await ctx.call<SignatureCheck>('signature.verifyHttpSignature', {
+        url,
+        method: 'POST',
+        headers,
+        signAs: follower
+      });
+      return { ...retry, signedFetch: true };
     },
 
     async fanOut(this: SharedInboxServiceThis, ctx: SharedInboxContext, activity: Activity, senderUri: string) {

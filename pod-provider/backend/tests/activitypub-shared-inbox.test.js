@@ -13,7 +13,8 @@ afterAll(() => {
 const {
   planSharedInboxRecipients,
   localOwnerOf,
-  isSharedInboxEnabled
+  isSharedInboxEnabled,
+  describeSignature
 } = require('../utils/activitypub-shared-inbox.mts');
 const { presentActivityStreamsActor } = require('../utils/activitypub-main-key.mts');
 const { ActivityPubSharedInboxService } = require('../services/activitypub-shared-inbox.service.mts');
@@ -216,7 +217,7 @@ describe('POST /inbox', () => {
     };
     const posted = () =>
       calls.filter(call => call.action === 'activitypub.inbox.post').map(call => call.params.collectionUri);
-    return { receive, posted, ctx };
+    return { receive, posted, ctx, service };
   }
 
   const followersPost = {
@@ -335,6 +336,42 @@ describe('POST /inbox', () => {
     }
   });
 
+  test('a refused delivery is logged with why, and never with the signature or the body', async () => {
+    const headers = {
+      host: 'pods.example',
+      digest: 'SHA-256=abc',
+      signature: `keyId="${SENDER}#main-key",algorithm="rsa-sha256",headers="(request-target) host date digest",signature="SECRETSIG"`
+    };
+    const { receive, service } = makeService({ headers, verify: { isValid: false, keysUnavailable: true } });
+    await expect(receive({ ...followersPost, to: [`${ORIGIN}/alice`] })).rejects.toMatchObject({ code: 401 });
+    expect(service.logger.warn).toHaveBeenCalledWith('[SharedInbox] Refused a delivery', {
+      reason: 'signer_key_unavailable',
+      signedKeyFetch: true,
+      scheme: 'cavage',
+      keyIdHost: 'remote.example',
+      senderHost: 'remote.example',
+      activityType: 'Create',
+      algorithm: 'rsa-sha256',
+      signedHeaders: '(request-target) host date digest',
+      hasDigest: true,
+      hasContentDigest: false,
+      forwardedHost: false
+    });
+    const logged = JSON.stringify(service.logger.warn.mock.calls);
+    expect(logged).not.toContain('SECRETSIG');
+    expect(logged).not.toContain('abc');
+    expect(logged).not.toContain('hi');
+  });
+
+  test('a signature that does not check out is logged apart from a key that could not be fetched', async () => {
+    const { receive, service } = makeService({ verify: { isValid: false } });
+    await expect(receive(followersPost)).rejects.toMatchObject({ code: 401 });
+    expect(service.logger.warn.mock.calls[0][1]).toMatchObject({
+      reason: 'signature_not_verified',
+      signedKeyFetch: false
+    });
+  });
+
   test('no Pod signs a fetch for a keyId on another server than the sender', async () => {
     const asked = [];
     const { receive } = makeService({
@@ -448,5 +485,24 @@ describe('deliverVerified (from the sidecar)', () => {
     };
     await expect(handler.call(self, foreign)).rejects.toMatchObject({ code: 400 });
     expect(fanOut).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('describeSignature', () => {
+  const activity = { type: 'Create', actor: SENDER };
+
+  test('tells an RFC 9421 signature from a draft-cavage one', () => {
+    expect(
+      describeSignature({ 'Signature-Input': 'sig1=("@method");keyid="x"', Signature: 'sig1=:AAA:', 'Content-Digest': 'sha-256=:x:' }, activity)
+    ).toMatchObject({ scheme: 'rfc9421', hasContentDigest: true, hasDigest: false });
+    expect(describeSignature({}, activity)).toMatchObject({ scheme: 'none', keyIdHost: null, algorithm: null });
+  });
+
+  test('drops header values that are not plain names, so nothing odd reaches the logs', () => {
+    const described = describeSignature(
+      { signature: 'keyId="not a url",algorithm="rsa\nfake log line",headers="host <script>"' },
+      { type: 'Create', actor: { id: 'https://remote.example/users/bob' } }
+    );
+    expect(described).toMatchObject({ keyIdHost: null, algorithm: null, signedHeaders: null, senderHost: 'remote.example' });
   });
 });

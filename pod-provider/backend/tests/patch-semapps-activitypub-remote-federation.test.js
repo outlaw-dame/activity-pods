@@ -314,8 +314,9 @@ describe('patched SemApps signer key fetch', () => {
     // A server with authorized fetch: its actor is served only to a signed request.
     server = http.createServer((req, res) => {
       seen.push({ url: req.url, signature: req.headers.signature || null, accept: req.headers.accept });
-      res.writeHead(req.headers.signature ? 200 : 401, { 'content-type': 'application/activity+json' });
-      res.end(req.headers.signature ? JSON.stringify({ id: `${origin}${req.url}` }) : '{"error":"Request not signed"}');
+      const ok = Boolean(req.headers.signature) && !req.url.startsWith('/refuse');
+      res.writeHead(ok ? 200 : 401, { 'content-type': 'application/activity+json' });
+      res.end(ok ? JSON.stringify({ id: `${origin}${req.url}` }) : '{"error":"Request not signed"}');
     });
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
     origin = `http://127.0.0.1:${server.address().port}`;
@@ -335,11 +336,29 @@ describe('patched SemApps signer key fetch', () => {
         expect(action).toBe('signature.generateSignatureHeaders');
         expect(params).toMatchObject({ url, method: 'GET', actorUri: signAs });
         return { Date: new Date().toUTCString(), Signature: `keyId="${params.actorUri}#main-key",signature="x"` };
-      }
+      },
+      service: { logger: { warn: (...args) => warned.push(args) } }
     };
+    const warned = [];
     const response = await fetchSignerDocument(ctx, url, signAs);
-    return { status: response.status, calls };
+    return { status: response.status, calls, warned };
   }
+
+  test('a refused fetch is logged with its host, status and whether it was signed, and nothing else', async () => {
+    let { warned } = await get(`${origin}/users/carol`, undefined);
+    expect(warned).toEqual([
+      ['[Keys] Could not fetch a signer document', { host: new URL(origin).host, status: 401, signed: false, unsigned: 'no_pod_named' }]
+    ]);
+    ({ warned } = await get(`${origin}/refuse/carol`, 'https://pods.example/alice'));
+    expect(warned).toEqual([
+      ['[Keys] Could not fetch a signer document', { host: new URL(origin).host, status: 401, signed: true }]
+    ]);
+    ({ warned } = await get(`${origin}/users/carol`, 'https://pods.example/mallory'));
+    expect(warned[0][1]).toMatchObject({ signed: false, unsigned: 'not_this_providers_account' });
+    expect(JSON.stringify(warned)).not.toContain('signature=');
+    ({ warned } = await get(`${origin}/users/carol`, 'https://pods.example/alice'));
+    expect(warned).toEqual([]);
+  });
 
   test('fetches unsigned when no Pod is named, and the refusal stands', async () => {
     const { status, calls } = await get(`${origin}/users/carol`, undefined);

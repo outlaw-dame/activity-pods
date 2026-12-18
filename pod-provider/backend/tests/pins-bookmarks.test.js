@@ -34,7 +34,7 @@ const instance = service => {
 };
 
 /** A fake broker: `exists` for collections, `pinned` (the featured items) answered from SPARQL. */
-const fakeCtx = ({ exists = true, pinned = [], params = {}, meta = {} } = {}) => {
+const fakeCtx = ({ exists = true, pinned = [], params = {}, meta = {}, stored = post() } = {}) => {
   const calls = [];
   const items = [...pinned];
   return {
@@ -45,6 +45,7 @@ const fakeCtx = ({ exists = true, pinned = [], params = {}, meta = {} } = {}) =>
     call: jest.fn(async (action, p) => {
       calls.push([action, p]);
       if (action === 'activitypub.collection.exist') return exists;
+      if (action === 'ldp.resource.get') return stored;
       if (action === 'triplestore.query') {
         if (/^\s*ASK/.test(p.query)) return items.some(uri => p.query.includes(`<${uri}>`));
         return items.map(uri => ({ item: { value: uri } }));
@@ -173,6 +174,18 @@ describe('featured collection (pinned posts)', () => {
       to: `${ALICE}/followers`
     });
     expect(sent.id.startsWith(`${ALICE}#add-featured-`)).toBe(true);
+    // A public post: the pin is unlisted-public, so the bridge sees it and search does not.
+    expect(sent.cc).toBe(PUBLIC);
+  });
+
+  test('a followers-only pin goes to the followers alone', async () => {
+    const self = instance(svc);
+    const stored = post({ to: [`${ALICE}/followers`], cc: [] });
+    const ctx = fakeCtx({ stored, params: { actorUri: ALICE, object: post().id } });
+    await svc.actions.pin.handler.call(self, ctx);
+    const [, sent] = ctx.calls.find(c => c[0] === 'activitypub.outbox.post');
+    expect(sent.to).toBe(`${ALICE}/followers`);
+    expect(sent.cc).toBeUndefined();
   });
 
   test('an actor made before pins gets the collection on its first pin', async () => {

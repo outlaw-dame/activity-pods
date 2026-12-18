@@ -56,6 +56,7 @@ interface FeaturedServiceThis {
   isPinned: (ctx: Caller, actorUri: string, postUri: string) => Promise<boolean>;
   matchFeaturedTarget: (activity: ApObject, type: string, fetcher?: Fetcher) => Promise<MatchResult>;
   checkPinnable: (post: ApObject, actorUri: string) => void;
+  readOwnPost: (ctx: Caller, actorUri: string, postUri: string) => Promise<ApObject | null>;
   sendPinActivity: (ctx: FeaturedContext, type: string, postUri: string) => Promise<{ pinned: string[] }>;
 }
 
@@ -286,6 +287,19 @@ const ActivityPubFeaturedService = {
       }
       return { match: true, dereferencedActivity: { ...activity, object } };
     },
+    /** The actor's own post as stored, or null when it is gone (an unpin of a deleted post). */
+    async readOwnPost(this: FeaturedServiceThis, ctx: Caller, actorUri: string, postUri: string) {
+      try {
+        const post = await ctx.call<ApObject>(
+          'ldp.resource.get',
+          { resourceUri: postUri, accept: MIME_TYPES.JSON, webId: actorUri },
+          this.systemOpts(actorUri)
+        );
+        return post && typeof post === 'object' ? post : null;
+      } catch {
+        return null;
+      }
+    },
     checkPinnable(post: ApObject, actorUri: string) {
       if (!post || typeof post !== 'object' || typesOf(post).length === 0) {
         throw new MoleculerError('The post to pin could not be read', 400, 'PIN_OBJECT');
@@ -307,6 +321,10 @@ const ActivityPubFeaturedService = {
       if (!outbox) throw new MoleculerError('Actor has no outbox', 404, 'NOT_FOUND');
       const target =
         type === ACTIVITY_TYPES.ADD ? await this.ensureFeatured(ctx, actorUri) : this.featuredUri(actorUri);
+      // Addressed like the post: a public pin is also unlisted-public (cc Public), so it reaches the bridge that sets
+      // the pinned post on Bluesky, and is left out of search; a followers-only pin goes to the followers alone.
+      const post = await this.readOwnPost(ctx, actorUri, postUri);
+      const audience = !post || isPublicAudience(post) ? { cc: AS_PUBLIC[0] } : {};
       await ctx.call(
         'activitypub.outbox.post',
         {
@@ -320,7 +338,8 @@ const ActivityPubFeaturedService = {
           actor: actorUri,
           object: postUri,
           target,
-          ...(followers ? { to: followers } : {})
+          ...(followers ? { to: followers } : {}),
+          ...audience
         },
         { meta: { webId: actorUri, dataset: getDatasetFromUri(actorUri) } }
       );

@@ -81,7 +81,8 @@ const CONFIG = require('../config/config.js') as Record<string, string>;
  * - sec:privateKeyPem: the RSA (ActivityPub) and secp256k1 (ATProto commit and rotation) keys of the `/key` container
  * - sec:secretKeyMultibase: Ed25519 Multikeys of the same container; the other sec: names are spellings no code here
  *   writes today, listed so that a key stored under one of them is not exported either
- * - mls:*PrivateKey: the MLS KeyPackage private keys that mls.keys keeps in the Pod dataset
+ * - mls:*PrivateKey: MLS KeyPackage private keys, which an earlier mls.keys service kept in the Pod dataset (MLS keys now
+ *   stay on the user's devices; still filtered so that a Pod holding old ones never exports them)
  * - semapps:hashedPassword and semapps:resetPasswordToken: the account record that `withSettings` adds
  */
 const EXPORT_SECRET_PREDICATES = [

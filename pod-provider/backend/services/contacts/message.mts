@@ -17,6 +17,23 @@ interface NoteActivity {
   object: { id?: string };
 }
 
+// Polls (as:Question) are stored with notes, so a Pod can post one. Pods made
+// before polls were accepted get the type added to their type registration
+// once, the first time the provider starts with this version.
+const ACCEPTED_TYPES = ['as:Note', 'as:Question'];
+const TYPES_BOOTSTRAP_MARKER = 'urn:activitypods:migration:message-container-types-v1';
+
+/** The parts of the service the type backfill uses. */
+interface MessageServiceThis {
+  broker: {
+    call: <T = unknown>(action: string, params?: Record<string, unknown>) => Promise<T>;
+    waitForServices: (names: string[]) => Promise<unknown>;
+  };
+  actions: { getContainerUri: (params: { webId: string }) => Promise<string> };
+  logger: { info: (...args: unknown[]) => void; warn: (...args: unknown[]) => void };
+  backfillTypeRegistrations: () => Promise<void>;
+}
+
 const PUBLIC_ADDRESSES = new Set(['https://www.w3.org/ns/activitystreams#Public', 'as:Public', 'Public']);
 
 /** The `to` recipients of a Note that are actors to add to the emitter's contacts group. */
@@ -35,11 +52,63 @@ export const ContactsMessageService = {
   name: 'contacts.message',
   mixins: [ControlledContainerMixin, ActivitiesHandlerMixin],
   settings: {
-    acceptedTypes: ['as:Note'],
+    // The path is given because it is no longer derived from one accepted type;
+    // it is the path SemApps derived for as:Note, so existing Pods keep their container.
+    path: '/as/note',
+    acceptedTypes: ACCEPTED_TYPES,
     shapeTreeUri: urlJoin(CONFIG.SHAPE_REPOSITORY_URL, 'shapetrees/as/Note'),
     permissions: {},
     newResourcesPermissions: {},
     typeIndex: 'public'
+  },
+  started(this: MessageServiceThis) {
+    // In the background, so a provider with many Pods starts at once.
+    this.backfillTypeRegistrations().catch(error =>
+      this.logger.warn('[contacts.message] type registration backfill failed', {
+        error: error instanceof Error ? error.message : String(error)
+      })
+    );
+  },
+  methods: {
+    async backfillTypeRegistrations(this: MessageServiceThis) {
+      await this.broker.waitForServices(['triplestore', 'auth.account', 'type-registrations']);
+      const markerRows = await this.broker.call('triplestore.query', {
+        query: `ASK { <${TYPES_BOOTSTRAP_MARKER}> <http://activitypods.org/ns/core#completed> true }`,
+        accept: 'application/json',
+        dataset: 'settings',
+        webId: 'system'
+      });
+      if (markerRows === true) return;
+
+      const accounts = await this.broker.call<{ webId?: string }[]>('auth.account.find');
+      let failures = 0;
+      for (const { webId } of accounts || []) {
+        if (!webId) continue;
+        try {
+          // Idempotent: one read when the registration already lists every type.
+          await this.broker.call('type-registrations.register', {
+            types: ACCEPTED_TYPES,
+            containerUri: await this.actions.getContainerUri({ webId }),
+            webId
+          });
+        } catch (error) {
+          failures += 1;
+          this.logger.warn('[contacts.message] type registration backfill skipped for actor', {
+            webId,
+            error: error instanceof Error ? error.message : String(error)
+          });
+        }
+      }
+
+      if (failures === 0) {
+        await this.broker.call('triplestore.update', {
+          query: `INSERT DATA { <${TYPES_BOOTSTRAP_MARKER}> <http://activitypods.org/ns/core#completed> true }`,
+          dataset: 'settings',
+          webId: 'system'
+        });
+        this.logger.info('[contacts.message] type registrations list every accepted type');
+      }
+    }
   },
   activities: {
     createNote: {

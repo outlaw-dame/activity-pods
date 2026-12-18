@@ -3,7 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 const { ServiceBroker } = require('moleculer');
-const RdfJSONSerializer = require('../RdfJSONSerializer');
+const { RdfJSONSerializer } = require('../RdfJSONSerializer.mts');
 const {
   awaitActorBootstrap,
   boundedMap,

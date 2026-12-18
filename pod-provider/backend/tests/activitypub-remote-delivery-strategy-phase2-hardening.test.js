@@ -7,7 +7,7 @@ const {
   createOutboxPostHandler,
   validateCapturedLocalPosts,
   validateCapturedRemotePosts
-} = require('../lib/activitypub-service-with-delivery-strategy');
+} = require('../lib/activitypub-service-with-delivery-strategy.mts');
 
 function activity(id = 'https://pods.example/as/activity/hardening') {
   return { id, actor: 'https://pods.example/alice', type: 'Create' };

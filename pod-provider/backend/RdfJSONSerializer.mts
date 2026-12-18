@@ -1,4 +1,6 @@
-const BaseSerializer = require('moleculer').Serializers.Base;
+import moleculer from 'moleculer';
+
+const BaseSerializer = moleculer.Serializers.Base;
 
 /**
  * Custom serializer which correctly handle RDF.js data model objects
@@ -8,12 +10,12 @@ const BaseSerializer = require('moleculer').Serializers.Base;
  * https://moleculer.services/docs/0.14/networking#Avro-serializer
  * https://github.com/mtth/avsc/wiki/Advanced-usage#logical-types
  *  */
-class RdfJSONSerializer extends BaseSerializer {
-  serialize(obj) {
+export class RdfJSONSerializer extends BaseSerializer {
+  override serialize(obj: object): Buffer {
     return Buffer.from(
-      JSON.stringify(obj, (_, value) => {
+      JSON.stringify(obj, (_, value: unknown) => {
         if (value && typeof value === 'object') {
-          const proto = Object.getPrototypeOf(value);
+          const proto = Object.getPrototypeOf(value) as { termType?: unknown } | null;
           if (proto?.termType) {
             return {
               termType: proto.termType,
@@ -26,9 +28,8 @@ class RdfJSONSerializer extends BaseSerializer {
     );
   }
 
-  deserialize(buf) {
-    return JSON.parse(buf);
+  override deserialize(buf: Buffer): Record<string, unknown> {
+    // JSON.parse reads the Buffer as its string, as it always has.
+    return JSON.parse(buf as unknown as string) as Record<string, unknown>;
   }
 }
-
-module.exports = RdfJSONSerializer;

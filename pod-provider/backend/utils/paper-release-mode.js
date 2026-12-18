@@ -112,7 +112,7 @@ const PROVIDER_TRIPLESTORE_ADMIN_ENV = Object.freeze(['SEMAPPS_JENA_PASSWORD', '
 const PROVIDER_TRIPLESTORE_URL_ENV = Object.freeze(['SEMAPPS_TRIPLESTORE_URL', 'SEMAPPS_SPARQL_ENDPOINT']);
 
 // The second exception, also only for the ordinary provider on hosted staging: the
-// Oxigraph mirror (mixins/triplestore-mirror.js) that copies every Pod while Pods
+// Oxigraph mirror (mixins/triplestore-mirror.mts) that copies every Pod while Pods
 // move off Fuseki. The ordinary provider creates Pods through ensureSecureDataset,
 // which the mirror hooks (a new Pod is mirrored from its first write); the isolated
 // native creation path, which it does not hook, stays refused because isHostedStaging

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Proof for the triplestore mirror (mixins/triplestore-mirror.js), phase 3 of the move from Fuseki to Oxigraph: the
+ * Proof for the triplestore mirror (mixins/triplestore-mirror.mts), phase 3 of the move from Fuseki to Oxigraph: the
  * real SemApps 1.3.6 triplestore service with the mirror on, a primary store and a mirror store, under concurrent
  * writes and reads of the shapes SemApps sends.
  *
@@ -23,7 +23,7 @@ const { promisify } = require('util');
 const fs = require('fs');
 const { ServiceBroker } = require('moleculer');
 const { TripleStoreService } = require('@semapps/triplestore');
-const { TriplestoreMirrorMixin } = require('../mixins/triplestore-mirror');
+const { TriplestoreMirrorMixin } = require('../mixins/triplestore-mirror.mts');
 const { createStoreClient, parseNQuads, fingerprint, sameFingerprint } = require('../utils/triplestore-mirror.mts');
 
 const docker = (...args) => promisify(execFile)('docker', args);

@@ -10,7 +10,7 @@ const { TripleStoreAdapter } = require('@semapps/triplestore');
 const { WebAclMiddleware } = require('@semapps/webacl');
 const { interop, oidc, notify, apods } = require('@semapps/ontologies');
 const { NotificationsListenerService } = require('@semapps/solid');
-const RdfJSONSerializer = require('../pod-provider/backend/RdfJSONSerializer');
+const { RdfJSONSerializer } = require('../pod-provider/backend/RdfJSONSerializer.mts');
 const { clearMails } = require('./utils');
 const CONFIG = require('./config');
 

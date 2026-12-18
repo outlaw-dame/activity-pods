@@ -12,6 +12,12 @@
 export const IMAGE_DROPZONE_OPTIONS = Object.freeze({ useFsAccessApi: false });
 
 /**
+ * The shared options plus extra ones (an onDrop, say). The plain-input setting always wins, so
+ * an extra option can never turn the File System Access API picker back on.
+ */
+export const withImageDropzoneOptions = (extra = {}) => Object.freeze({ ...extra, ...IMAGE_DROPZONE_OPTIONS });
+
+/**
  * The real file input covers the whole box, invisible, so a tap lands on the input itself and the
  * browser opens its own picker. Phones (iOS Safari above all) do not reliably open a picker from a
  * script's click on a hidden input, which is what react-dropzone does by default. Drag and drop

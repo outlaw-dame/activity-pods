@@ -1,4 +1,4 @@
-// Building blocks of the triplestore mirror (mixins/triplestore-mirror.js), used while Pods move from Jena Fuseki to
+// Building blocks of the triplestore mirror (mixins/triplestore-mirror.mts), used while Pods move from Jena Fuseki to
 // Oxigraph: a client for the second store, a per-Pod lock, and the comparisons that decide whether both stores hold
 // the same data and answer the same. Nothing here knows about Moleculer, so it is tested on its own.
 

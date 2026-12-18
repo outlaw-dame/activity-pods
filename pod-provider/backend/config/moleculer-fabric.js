@@ -1,6 +1,6 @@
 'use strict';
 
-const RdfJSONSerializer = require('../RdfJSONSerializer');
+const { RdfJSONSerializer } = require('../RdfJSONSerializer.mts');
 
 const MODE_SINGLE = 'single';
 const MODE_DISTRIBUTED = 'distributed';

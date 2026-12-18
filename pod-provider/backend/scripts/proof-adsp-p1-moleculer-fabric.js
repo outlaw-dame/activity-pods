@@ -1,7 +1,7 @@
 'use strict';
 
 const { ServiceBroker } = require('moleculer');
-const RdfJSONSerializer = require('../RdfJSONSerializer');
+const { RdfJSONSerializer } = require('../RdfJSONSerializer.mts');
 const { AdspActionLocalityMiddleware } = require('../middlewares/adsp-action-locality.mts');
 const probeService = require('../p1-fixtures/services/rdf-probe.service');
 

@@ -188,6 +188,16 @@ describe('featured collection (pinned posts)', () => {
     expect(sent.cc).toBeUndefined();
   });
 
+  test('pinning a pinned post or unpinning an unpinned one delivers nothing', async () => {
+    const self = instance(svc);
+    const pinned = fakeCtx({ pinned: [post().id], params: { actorUri: ALICE, object: post().id } });
+    expect(await svc.actions.pin.handler.call(self, pinned)).toEqual({ pinned: [post().id] });
+    expect(pinned.calls.some(c => c[0] === 'activitypub.outbox.post')).toBe(false);
+    const unpinned = fakeCtx({ params: { actorUri: ALICE, object: post().id } });
+    await svc.actions.unpin.handler.call(instance(svc), unpinned);
+    expect(unpinned.calls.some(c => c[0] === 'activitypub.outbox.post')).toBe(false);
+  });
+
   test('an actor made before pins gets the collection on its first pin', async () => {
     const self = instance(svc);
     const ctx = fakeCtx({ exists: false });

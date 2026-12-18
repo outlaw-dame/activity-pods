@@ -319,6 +319,11 @@ const ActivityPubFeaturedService = {
       const outbox = idOf(actor?.outbox);
       const followers = idOf(actor?.followers);
       if (!outbox) throw new MoleculerError('Actor has no outbox', 404, 'NOT_FOUND');
+      // Nothing to tell anyone when the pin is already as asked: no delivery to every follower for a no-op.
+      const alreadyPinned = await this.isPinned(ctx, actorUri, postUri);
+      if (alreadyPinned === (type === ACTIVITY_TYPES.ADD)) {
+        return { pinned: await this.listPinned(ctx, actorUri) };
+      }
       const target =
         type === ACTIVITY_TYPES.ADD ? await this.ensureFeatured(ctx, actorUri) : this.featuredUri(actorUri);
       // Addressed like the post: a public pin is also unlisted-public (cc Public), so it reaches the bridge that sets

@@ -50,7 +50,7 @@ function requestDeps(overrides = {}) {
   const sent = [];
   const deps = {
     redis: async () => redis,
-    findAccount: async email => (email === 'alice@example.org' ? { webId: WEBID, email } : null),
+    findAccount: async email => (email === 'alice@mail.provider.net' ? { webId: WEBID, email } : null),
     issueToken: async () => TOKEN,
     sendEmail: async (account, token) => sent.push({ account, token }),
     logger: { info: () => {}, warn: () => {} },
@@ -65,7 +65,7 @@ function completeDeps({ stored = TOKEN, marker = WEBID, overrides = {} } = {}) {
   const calls = [];
   const deps = {
     redis: async () => redis,
-    findAccount: async email => (email === 'alice@example.org' ? { webId: WEBID, resetPasswordToken: stored } : null),
+    findAccount: async email => (email === 'alice@mail.provider.net' ? { webId: WEBID, resetPasswordToken: stored } : null),
     setNewPassword: async params => calls.push(params),
     minPasswordLength: 8,
     ...overrides
@@ -76,7 +76,7 @@ function completeDeps({ stored = TOKEN, marker = WEBID, overrides = {} } = {}) {
 describe('requestPasswordReset', () => {
   test('sends a link for a known address and remembers its token for an hour', async () => {
     const { deps, redis, sent } = requestDeps();
-    await expect(requestPasswordReset(' alice@example.org ', deps)).resolves.toEqual({ ok: true });
+    await expect(requestPasswordReset(' alice@mail.provider.net ', deps)).resolves.toEqual({ ok: true });
     expect(sent).toHaveLength(1);
     expect(sent[0].token).toBe(TOKEN);
     const key = `apods:password-reset:token:${sha(TOKEN)}`;
@@ -86,9 +86,15 @@ describe('requestPasswordReset', () => {
 
   test('gives an unknown address the same answer and sends nothing', async () => {
     const { deps, sent } = requestDeps();
-    await expect(requestPasswordReset('nobody@example.org', deps)).resolves.toEqual({ ok: true });
+    await expect(requestPasswordReset('nobody@mail.provider.net', deps)).resolves.toEqual({ ok: true });
     await expect(requestPasswordReset('not an email', deps)).resolves.toEqual({ ok: true });
     await expect(requestPasswordReset(undefined, deps)).resolves.toEqual({ ok: true });
+    expect(sent).toHaveLength(0);
+  });
+
+  test('sends nothing to a reserved test address, with the same answer', async () => {
+    const { deps, sent } = requestDeps({ findAccount: async () => ({ webId: WEBID }) });
+    await expect(requestPasswordReset('oxload1@example.invalid', deps)).resolves.toEqual({ ok: true });
     expect(sent).toHaveLength(0);
   });
 
@@ -100,19 +106,19 @@ describe('requestPasswordReset', () => {
         throw error;
       }
     });
-    await expect(requestPasswordReset('alice@example.org', deps)).resolves.toEqual({ ok: true });
+    await expect(requestPasswordReset('alice@mail.provider.net', deps)).resolves.toEqual({ ok: true });
     expect(sent).toHaveLength(0);
   });
 
   test(`sends at most ${REQUEST_LIMIT} emails per account per hour`, async () => {
     const { deps, sent } = requestDeps();
-    for (let i = 0; i < REQUEST_LIMIT + 2; i += 1) await requestPasswordReset('alice@example.org', deps);
+    for (let i = 0; i < REQUEST_LIMIT + 2; i += 1) await requestPasswordReset('alice@mail.provider.net', deps);
     expect(sent).toHaveLength(REQUEST_LIMIT);
   });
 });
 
 describe('completePasswordReset', () => {
-  const valid = { email: 'alice@example.org', token: TOKEN, password: 'correct horse battery' };
+  const valid = { email: 'alice@mail.provider.net', token: TOKEN, password: 'correct horse battery' };
 
   test('sets the new password with the stored token, once', async () => {
     const { deps, calls } = completeDeps();
@@ -150,7 +156,7 @@ describe('completePasswordReset', () => {
 
   test('gives an unknown address the same refusal as a wrong token', async () => {
     const { deps } = completeDeps();
-    await expect(completePasswordReset({ ...valid, email: 'nobody@example.org' }, deps))
+    await expect(completePasswordReset({ ...valid, email: 'nobody@mail.provider.net' }, deps))
       .rejects.toMatchObject({ type: 'PASSWORD_RESET_INVALID' });
   });
 

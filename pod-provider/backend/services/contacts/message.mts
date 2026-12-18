@@ -14,6 +14,7 @@ interface MessageContext {
 /** The parts of a Create activity of a Note the handlers read. */
 interface NoteActivity {
   to?: unknown;
+  cc?: unknown;
   object: { id?: string };
 }
 
@@ -46,6 +47,18 @@ export function contactCandidates(activity: NoteActivity, emitterUri: string): s
     out.add(target);
   }
   return [...out];
+}
+
+/**
+ * Whether a received Note should email its recipient as a message: only when the recipient is in `to`
+ * and the Note is not public. A public or unlisted post that mentions someone is read in the feed; some
+ * servers (Pleroma, Akkoma) put mentions in `to`, so `to` alone does not make a post a direct message.
+ */
+export function isDirectMessageTo(activity: NoteActivity, recipientUri: string): boolean {
+  if (!arrayOf(activity.to).includes(recipientUri)) return false;
+  return ![...arrayOf(activity.to), ...arrayOf(activity.cc)].some(
+    target => typeof target === 'string' && PUBLIC_ADDRESSES.has(target)
+  );
 }
 
 export const ContactsMessageService = {
@@ -135,9 +148,9 @@ export const ContactsMessageService = {
         }
       },
       async onReceive(ctx: MessageContext, activity: NoteActivity, recipientUri: string) {
-        // For now, only send notification for direct messages (not sent through followers list, nor CCed)
+        // Only direct messages are emailed: not posts sent through a followers list, CCed or public.
         // Otherwise we may get dozens of messages from Mastodon actors, which should be read on Mastopod feed
-        if (arrayOf(activity.to).includes(recipientUri)) {
+        if (isDirectMessageTo(activity, recipientUri)) {
           return await ctx.call('mail-notifications.notify', {
             template: {
               title: {

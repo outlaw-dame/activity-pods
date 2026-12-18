@@ -15,6 +15,7 @@
  */
 import { createHash, timingSafeEqual } from 'node:crypto';
 import moleculer from 'moleculer';
+import { isUndeliverableEmail } from './mail-recipient.mts';
 
 const { Errors: { MoleculerError } } = moleculer;
 
@@ -90,7 +91,8 @@ export interface RequestResetDeps {
  */
 export async function requestPasswordReset(emailInput: unknown, deps: RequestResetDeps): Promise<{ ok: true }> {
   const email = normalizeEmail(emailInput);
-  if (!email) return { ok: true };
+  // A reserved test address can never receive the link; the answer stays the same.
+  if (!email || isUndeliverableEmail(email)) return { ok: true };
   try {
     const account = await deps.findAccount(email);
     const webId = account?.webId;

@@ -22,6 +22,7 @@ const MediaFileAccessMiddleware = require('./middlewares/media-file-access');
 const RemoteMediaProxyMiddleware = require('./middlewares/remote-media-proxy');
 const { PollsMiddleware } = require('./middlewares/polls.mts');
 const { ReplyPoliciesMiddleware } = require('./middlewares/reply-policies.mts');
+const { MlsOutboxMiddleware } = require('./middlewares/mls-outbox.mts');
 const { SearchConsentMiddleware } = require('./middlewares/search-consent.mts');
 const { QuotePostsMiddleware } = require('./middlewares/quote-posts.mts');
 const { ActorMetadataMiddleware } = require('./middlewares/actor-metadata.mts');
@@ -174,6 +175,8 @@ function createPodCellMiddlewares() {
     PollsMiddleware(),
     QuotePostsMiddleware(),
     ReplyPoliciesMiddleware(),
+    // End-to-end encrypted DMs (MLS in ActivityPub): checks what a device posts. Off switch: MLS_OUTBOX_CHECK=false.
+    MlsOutboxMiddleware(),
     ActorMetadataMiddleware(),
     // Other servers see the Pod's key at <actor>#main-key, as Mastodon publishes it (Bonfire needs this form).
     ActorMainKeyMiddleware(),

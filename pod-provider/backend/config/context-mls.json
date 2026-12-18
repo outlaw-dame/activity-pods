@@ -1,0 +1,18 @@
+{
+  "@context": {
+    "mls": "https://purl.archive.org/socialweb/mls#",
+    "PublicMessage": "mls:PublicMessage",
+    "PrivateMessage": "mls:PrivateMessage",
+    "KeyPackage": "mls:KeyPackage",
+    "GroupInfo": "mls:GroupInfo",
+    "Welcome": "mls:Welcome",
+    "Topology": "mls:Topology",
+    "FullMesh": "mls:FullMesh",
+    "encoding": "mls:encoding",
+    "ciphersuite": "mls:ciphersuite",
+    "keyPackages": { "@id": "mls:keyPackages", "@type": "@id" },
+    "messages": { "@id": "mls:messages", "@type": "@id" },
+    "conversation": { "@id": "mls:conversation", "@type": "@id" },
+    "topology": { "@id": "mls:topology", "@type": "@vocab" }
+  }
+}

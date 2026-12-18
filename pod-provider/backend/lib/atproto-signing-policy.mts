@@ -976,3 +976,73 @@ export function plcTransitionForRequest({
   }
   return { transition, operation };
 }
+
+// ---------------------------------------------------------------------------
+// Inter-service auth tokens (the PDS's atproto-proxy)
+// ---------------------------------------------------------------------------
+
+/**
+ * Services a Pod's ATProto key may sign an inter-service token for, by bare DID.
+ * Bluesky's chat service is the only one by default: our PDS passes chat.bsky.*
+ * calls on to it with a token for the caller, the way the reference PDS does.
+ * ATPROTO_SERVICE_AUTH_AUDIENCES (comma-separated DIDs) replaces the list.
+ */
+export const SERVICE_AUTH_DEFAULT_AUDIENCES: readonly string[] = ['did:web:api.bsky.chat'];
+
+/** How long a token lives, as the reference PDS sets it (createServiceJwt). */
+export const SERVICE_AUTH_TTL_SECONDS = 60;
+
+/** A chat.bsky method NSID: chat.bsky.<group>.<method>. */
+const SERVICE_AUTH_LXM_RE = /^chat\.bsky\.[a-z][a-zA-Z0-9]{0,62}\.[a-z][a-zA-Z0-9]{0,62}$/;
+
+/** A bare did:web (host only) or did:plc. A fragment, path or port is refused. */
+const SERVICE_AUTH_AUD_RE = /^(did:web:[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?|did:plc:[a-z2-7]{24})$/;
+
+export function serviceAuthAudiences(env: Record<string, string | undefined> = process.env): string[] {
+  const raw = env.ATPROTO_SERVICE_AUTH_AUDIENCES;
+  if (raw === undefined || raw.trim() === '') return [...SERVICE_AUTH_DEFAULT_AUDIENCES];
+  return [
+    ...new Set(
+      raw
+        .split(',')
+        .map(entry => entry.trim())
+        .filter(entry => SERVICE_AUTH_AUD_RE.test(entry))
+    )
+  ];
+}
+
+/**
+ * The exact bytes to sign for an inter-service token: the signer builds them
+ * itself from an allowlisted audience and a chat.bsky method, so the internal
+ * API never signs a caller's bytes with a Pod's key. Same header and claims as
+ * the reference PDS: { typ: JWT, alg: ES256K } and iat, iss, aud, exp, lxm, jti.
+ */
+export function buildServiceAuthSigningInput({
+  iss,
+  aud,
+  lxm,
+  nowSeconds,
+  jti,
+  audiences
+}: {
+  iss: string;
+  aud: unknown;
+  lxm: unknown;
+  nowSeconds: number;
+  jti: string;
+  audiences: readonly string[];
+}): { signingInput: string; exp: number } {
+  if (typeof aud !== 'string' || !audiences.includes(aud)) {
+    fail('This host signs service tokens only for its allowlisted services', 'SERVICE_NOT_ALLOWED', 403);
+  }
+  if (typeof lxm !== 'string' || !SERVICE_AUTH_LXM_RE.test(lxm)) {
+    fail('A service token is signed only for one chat.bsky method', 'METHOD_NOT_ALLOWED', 403);
+  }
+  if (!/^[0-9a-f]{32}$/.test(jti)) fail('Invalid token id');
+  if (!Number.isSafeInteger(nowSeconds) || nowSeconds <= 0) fail('Invalid clock');
+  const exp = nowSeconds + SERVICE_AUTH_TTL_SECONDS;
+  const header = { typ: 'JWT', alg: 'ES256K' };
+  const payload = { iat: nowSeconds, iss, aud, exp, lxm, jti };
+  const encode = (value: object) => Buffer.from(JSON.stringify(value)).toString('base64url');
+  return { signingInput: `${encode(header)}.${encode(payload)}`, exp };
+}

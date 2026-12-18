@@ -17,11 +17,14 @@
     "test": "node --test tests/*.test.ts"
   },
   "dependencies": {
+    "@noble/ciphers": "2.1.1",
+    "@noble/hashes": "^2.2.0",
     "@semapps/activitypub-components": "1.1.2",
     "@semapps/semantic-data-provider": "1.1.2",
     "http-link-header": "^1.1.2",
     "jwt-decode": "^3.0.0",
     "mediabunny": "1.66.5",
+    "ts-mls": "^1.6.2",
     "url-join": "^4.0.1"
   },
   "peerDependencies": {

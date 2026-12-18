@@ -13,6 +13,6 @@ export function isUndeliverableEmail(address: unknown): boolean {
   const domain = address.slice(at + 1).trim().toLowerCase().replace(/\.+$/u, '');
   if (!domain) return true;
   const labels = domain.split('.');
-  if (RESERVED_TLDS.has(labels[labels.length - 1])) return true;
+  if (RESERVED_TLDS.has(labels[labels.length - 1] ?? '')) return true;
   return RESERVED_DOMAINS.has(labels.slice(-2).join('.'));
 }

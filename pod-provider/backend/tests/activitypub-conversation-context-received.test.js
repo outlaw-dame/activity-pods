@@ -84,7 +84,10 @@ describe("replies others send into a conversation are added by the root's Pod (F
       inReplyTo: ROOT,
       context: `${ROOT}/context`
     };
-    const self = buildService({ resources: { [ALICE_REPLY]: aliceReply }, existing: [`${ROOT}/context`] });
+    const self = buildService({
+      resources: { [ALICE_REPLY]: aliceReply },
+      existing: [`${ROOT}/context`, `${ROOT}/context/history`]
+    });
     const reply = { id: BOB_REPLY, type: 'Note', attributedTo: BOB, inReplyTo: ALICE_REPLY };
     await handler.call(
       self,
@@ -177,7 +180,7 @@ describe("replies others send into a conversation are added by the root's Pod (F
     const held = buildService({
       resources: { [ROOT]: rootNote },
       included: [`${ROOT}/context ${BOB_REPLY}`],
-      existing: [`${ROOT}/context`]
+      existing: [`${ROOT}/context`, `${ROOT}/context/history`]
     });
     await handler.call(held, receivedCtx(activity));
     expect(held.ensureConversationCollections).not.toHaveBeenCalled();
@@ -243,6 +246,52 @@ describe("replies others send into a conversation are added by the root's Pod (F
   });
 });
 
+describe('the same reply delivered twice at once (WAFRN)', () => {
+  test('the two deliveries are recorded one after the other, so only the first makes the conversation', async () => {
+    const existing = [];
+    const self = buildService({ resources: { [ROOT]: rootNote }, existing });
+    let making = 0;
+    let overlapped = false;
+    self.ensureConversationCollections = jest.fn(async () => {
+      making += 1;
+      if (making > 1) overlapped = true;
+      await new Promise(resolve => setTimeout(resolve, 5));
+      existing.push(`${ROOT}/context`, `${ROOT}/context/history`);
+      making -= 1;
+    });
+    const reply = { id: CAROL_REPLY, type: 'Note', attributedTo: CAROL, inReplyTo: ROOT };
+    const activity = { id: `${CAROL_REPLY}/activity`, type: 'Create', actor: CAROL, object: reply };
+    await Promise.all([handler.call(self, receivedCtx(activity)), handler.call(self, receivedCtx(activity))]);
+    expect(overlapped).toBe(false);
+    expect(self.ensureConversationCollections).toHaveBeenCalledTimes(1);
+    expect(self.conversationLocks.size).toBe(0);
+  });
+
+  test('a failed recording does not block the next one for that conversation', async () => {
+    const self = buildService({ resources: { [ROOT]: rootNote }, existing: [`${ROOT}/context`, `${ROOT}/context/history`] });
+    self.recordInConversationNow = jest
+      .fn()
+      .mockRejectedValueOnce(new Error('store down'))
+      .mockResolvedValueOnce(undefined);
+    const input = { rootObjectUri: ROOT, ownerUri: ALICE, dataset: 'alice', itemUri: BOB_REPLY };
+    await expect(self.recordInConversation({}, input)).rejects.toThrow('store down');
+    await expect(self.recordInConversation({}, input)).resolves.toBeUndefined();
+    expect(self.conversationLocks.size).toBe(0);
+  });
+
+  test('a conversation left without its history gets one before the activity is added', async () => {
+    const self = buildService({ resources: { [ROOT]: rootNote }, existing: [`${ROOT}/context`] });
+    const reply = { id: BOB_REPLY, type: 'Note', attributedTo: BOB, inReplyTo: ROOT };
+    await handler.call(self, receivedCtx({ id: `${BOB}/data/activities/1`, type: 'Create', actor: BOB, object: reply }));
+    expect(self.ensureConversationCollections).toHaveBeenCalledTimes(1);
+    expect(self.attachHistoryPointer).toHaveBeenCalledTimes(1);
+    expect(itemsAdded(self)).toEqual([
+      `${ROOT}/context ${BOB_REPLY}`,
+      `${ROOT}/context/history ${BOB}/data/activities/1`
+    ]);
+  });
+});
+
 describe('lazy registration', () => {
   test('collections registered without attachToTypes when made on first use', () => {
     const self = buildService();
@@ -252,5 +301,60 @@ describe('lazy registration', () => {
       path: '/context',
       attachToTypes: ['Note']
     });
+  });
+});
+
+describe('a reply to a reply on a server that keeps its own context (Mastodon)', () => {
+  const R1 = 'https://remote.example/users/carol/statuses/8';
+  const R2 = 'https://remote.example/users/carol/statuses/10';
+  const r1 = { id: R1, type: 'Note', attributedTo: CAROL, inReplyTo: ROOT, context: 'https://remote.example/contexts/x' };
+  const r2 = { id: R2, type: 'Note', attributedTo: CAROL, inReplyTo: R1, context: 'https://remote.example/contexts/x' };
+  const activity = { id: `${CAROL}/activities/2`, type: 'Create', actor: CAROL, object: r2 };
+
+  function ctxServing(remote) {
+    const ctx = receivedCtx(activity);
+    const base = ctx.call.getMockImplementation();
+    ctx.call.mockImplementation(async (action, params, opts) => {
+      if (action === 'ldp.remote.get') {
+        expect(params).toMatchObject({ webId: ALICE, strategy: 'networkOnly' });
+        return remote[params.resourceUri] || null;
+      }
+      return base(action, params, opts);
+    });
+    return ctx;
+  }
+
+  test("follows the chain up from each post's own server to the root in the Pod", async () => {
+    const self = buildService({ resources: { [ROOT]: rootNote }, existing: [`${ROOT}/context`] });
+    await handler.call(self, ctxServing({ [R1]: r1 }));
+    expect(itemsAdded(self)).toEqual([`${ROOT}/context ${R2}`, `${ROOT}/context/history ${CAROL}/activities/2`]);
+  });
+
+  test('a chain that never reaches the Pod, loops, or is answered with another post adds nothing', async () => {
+    const elsewhere = { ...r1, inReplyTo: 'https://other.example/notes/1' };
+    const loop = { ...r1, inReplyTo: R1 };
+    const swapped = { ...r1, id: 'https://remote.example/users/carol/statuses/999' };
+    for (const served of [{ [R1]: elsewhere }, { [R1]: loop }, { [R1]: swapped }, {}]) {
+      const self = buildService({ resources: { [ROOT]: rootNote }, existing: [`${ROOT}/context`] });
+      await handler.call(self, ctxServing(served));
+      expect(self.addCollectionItem).not.toHaveBeenCalled();
+    }
+  });
+
+  test('stops after eight posts', async () => {
+    const chain = {};
+    let parent = ROOT;
+    for (let i = 0; i < 9; i += 1) {
+      const id = `https://remote.example/users/carol/statuses/c${i}`;
+      chain[id] = { id, type: 'Note', attributedTo: CAROL, inReplyTo: parent };
+      parent = id;
+    }
+    const deep = { ...r2, inReplyTo: parent };
+    const self = buildService({ resources: { [ROOT]: rootNote }, existing: [`${ROOT}/context`] });
+    const ctx = ctxServing(chain);
+    ctx.params.activity = { ...activity, object: deep };
+    await handler.call(self, ctx);
+    expect(self.addCollectionItem).not.toHaveBeenCalled();
+    expect(ctx.call.mock.calls.filter(([a]) => a === 'ldp.remote.get')).toHaveLength(8);
   });
 });

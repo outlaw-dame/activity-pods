@@ -40,7 +40,7 @@ module.exports = {
   JENA_USER: TRIPLESTORE.user,
   JENA_PASSWORD: TRIPLESTORE.password,
   // Second store every Pod is copied and every write mirrored to while Pods move to Oxigraph; null when off
-  // (SEMAPPS_TRIPLESTORE_MIRROR_*, utils/triplestore-config.mts and mixins/triplestore-mirror.js)
+  // (SEMAPPS_TRIPLESTORE_MIRROR_*, utils/triplestore-config.mts and mixins/triplestore-mirror.mts)
   TRIPLESTORE_MIRROR,
   FUSEKI_BASE: process.env.SEMAPPS_FUSEKI_BASE,
   SKIP_ORPHAN_BLANK_NODE_CLEANUP: process.env.SEMAPPS_SKIP_ORPHAN_BLANK_NODE_CLEANUP === 'true',
@@ -54,6 +54,9 @@ module.exports = {
   // replies between two Pods on this provider to the parent's reply policy (on by default;
   // SEMAPPS_CONVERSATION_RECORD_RECEIVED=false turns both off).
   CONVERSATION_RECORD_RECEIVED: process.env.SEMAPPS_CONVERSATION_RECORD_RECEIVED !== 'false',
+  // Unfollowing a remote account followed by another of its URLs (Mastodon 4.4+ /users/name vs /ap/users/N)
+  // also removes the id its server publishes (on by default; SEMAPPS_UNFOLLOW_BY_ACTOR_ID=false turns it off).
+  UNFOLLOW_BY_ACTOR_ID_ENABLED: process.env.SEMAPPS_UNFOLLOW_BY_ACTOR_ID !== 'false',
   // ActivityPub delivery migration (APDM)
   ACTIVITYPUB_REMOTE_DELIVERY_MODE: process.env.SEMAPPS_ACTIVITYPUB_REMOTE_DELIVERY_MODE || 'native',
   ACTIVITYPUB_ALLOW_EXTERNAL_DELIVERY_PREVIEW:

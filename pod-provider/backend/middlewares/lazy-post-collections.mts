@@ -190,6 +190,35 @@ export function placeholderCollection(collectionUri: string, kind: LazyKind, pos
   return collection;
 }
 
+const F228_TERM = { contextHistory: { '@id': F228_CONTEXT_HISTORY, '@type': '@id' } };
+
+/** A JSON-LD @context with the FEP-f228 `contextHistory` term added, when it isn't there yet. */
+function withF228Term(context: unknown): unknown {
+  const entries = context === undefined ? [] : Array.isArray(context) ? context : [context];
+  const defined = entries.some(
+    entry => entry && typeof entry === 'object' && 'contextHistory' in (entry as JsonRecord)
+  );
+  return defined ? context : [...entries, F228_TERM];
+}
+
+/**
+ * A conversation (`context`) collection as served, with what FEP-7888 and FEP-f228 ask it to
+ * show: `attributedTo` (the owner, the top-level post's author) and `contextHistory`. SemApps'
+ * collection.get serves only its own fields, so both were stored but never shown.
+ */
+export function decorateContextCollection(
+  collection: JsonRecord,
+  { attributedTo, contextHistory }: { attributedTo: string | null; contextHistory: string | null }
+): JsonRecord {
+  const decorated: JsonRecord = { ...collection };
+  if (attributedTo && decorated.attributedTo === undefined) decorated.attributedTo = attributedTo;
+  if (contextHistory && decorated.contextHistory === undefined && decorated[F228_CONTEXT_HISTORY] === undefined) {
+    decorated.contextHistory = contextHistory;
+    decorated['@context'] = withF228Term(decorated['@context']);
+  }
+  return decorated;
+}
+
 function isMissingCollectionError(error: unknown) {
   const message = (error as CodedError | null)?.message;
   return typeof message === 'string' && /non-existing collection/i.test(message);
@@ -288,6 +317,53 @@ export const LazyPostCollectionsMiddleware = ({ baseUrl, enabled = true }: LazyO
     return placeholderCollection(uri, parsed.kind, post, parsed.postUri);
   }
 
+  /** The owner and history of a conversation collection, as stored (or the top-level post's author). */
+  async function contextCollectionLinks(ctx: MiddlewareContext, collectionUri: string, postUri: string) {
+    const dataset = podDatasetOf(collectionUri, baseUrl);
+    if (!dataset) return null;
+    const rows = (await ctx.call('triplestore.query', {
+      query:
+        `SELECT ?owner ?author ?history WHERE { ` +
+        `OPTIONAL { <${collectionUri}> <${AS}attributedTo> ?owner . FILTER(isIRI(?owner)) } ` +
+        `OPTIONAL { <${postUri}> <${AS}attributedTo> ?author . FILTER(isIRI(?author)) } ` +
+        `OPTIONAL { <${collectionUri}> <${F228_CONTEXT_HISTORY}> ?history . FILTER(isIRI(?history)) } ` +
+        `} LIMIT 1`,
+      accept: 'application/ld+json',
+      dataset,
+      webId: 'system'
+    })) as { owner?: { value?: unknown }; author?: { value?: unknown }; history?: { value?: unknown } }[] | null;
+    const row = rows?.[0];
+    const text = (value: unknown) => (typeof value === 'string' && isSafeIri(value) ? value : null);
+    return {
+      attributedTo: text(row?.owner?.value) ?? text(row?.author?.value),
+      contextHistory: text(row?.history?.value) ?? lazyCollectionUris(postUri).contextHistory
+    };
+  }
+
+  /** A served conversation collection with its FEP-7888 owner and FEP-f228 history shown. */
+  async function decorateServed(ctx: MiddlewareContext, action: ActionDefinition, result: unknown) {
+    if (!result || typeof result !== 'object' || Array.isArray(result)) return result;
+    const served = result as JsonRecord;
+    const types = typesOf(served);
+    if (!types.includes('OrderedCollection') && !types.includes('Collection')) return result;
+    const servedId = idOf(served.id ?? served['@id']);
+    const parsed = parseLazyCollectionUri(servedId);
+    if (!servedId || !parsed || parsed.kind !== 'context' || !isLocalUri(servedId, baseUrl) || !isSafeIri(servedId)) {
+      return result;
+    }
+    // Only the collection the request named, not a page of it.
+    let requested: string | null = null;
+    try {
+      const { username, slugParts } = (ctx.params || {}) as JsonRecord;
+      requested = action.service?.getUriFromSlugParts?.call(action.service, slugParts, username) ?? null;
+    } catch {
+      requested = null;
+    }
+    if (requested && requested !== servedId) return result;
+    const links = await contextCollectionLinks(ctx, servedId, parsed.postUri).catch(() => null);
+    return links ? decorateContextCollection(served, links) : result;
+  }
+
   function wrapApiGet(next: ActionHandler, action: ActionDefinition): ActionHandler {
     return async ctx => {
       // SemApps' ldp.api.get answers a missing resource by setting the status (404, or 403 when
@@ -303,7 +379,7 @@ export const LazyPostCollectionsMiddleware = ({ baseUrl, enabled = true }: LazyO
       const missing = status === 404 || status === 403 || status === '404' || status === '403';
       if (!missing || !wantsJson(ctx.meta)) {
         if (thrown) throw thrown;
-        return result;
+        return missing ? result : decorateServed(ctx, action, result);
       }
       const placeholder = await placeholderFor(ctx, action).catch(() => null);
       if (!placeholder) {
@@ -315,7 +391,22 @@ export const LazyPostCollectionsMiddleware = ({ baseUrl, enabled = true }: LazyO
         delete ctx.meta.$statusMessage;
         ctx.meta.$responseType = AS_PROFILE_TYPE;
       }
-      return placeholder;
+      const parsed = parseLazyCollectionUri(idOf(placeholder.id));
+      return parsed?.kind === 'context'
+        ? decorateContextCollection(placeholder, {
+            attributedTo: null,
+            contextHistory: lazyCollectionUris(parsed.postUri).contextHistory
+          })
+        : placeholder;
+    };
+  }
+
+  function wrapServedOnly(next: ActionHandler, action: ActionDefinition): ActionHandler {
+    return async ctx => {
+      const result = await next(ctx);
+      const status = ctx.meta?.$statusCode;
+      if (status !== undefined && status !== 200 && status !== '200') return result;
+      return decorateServed(ctx, action, result);
     };
   }
 
@@ -340,7 +431,8 @@ export const LazyPostCollectionsMiddleware = ({ baseUrl, enabled = true }: LazyO
   return {
     name: 'LazyPostCollectionsMiddleware',
     localAction(next: ActionHandler, action: ActionDefinition) {
-      if (!enabled) return next;
+      // Collections made up front are served with their owner and history too.
+      if (!enabled) return action.name === 'ldp.api.get' ? wrapServedOnly(next, action) : next;
       switch (action.name) {
         case 'ldp.resource.create':
         case 'ldp.resource.put':

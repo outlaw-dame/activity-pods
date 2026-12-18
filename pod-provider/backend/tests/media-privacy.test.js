@@ -481,7 +481,7 @@ describe('MediaAudienceMiddleware', () => {
   });
 
   test('blind (bto/bcc) recipients get read on the files of the post they receive, without being disclosed', async () => {
-    const { createOutboxPostHandler } = require('../lib/activitypub-service-with-delivery-strategy');
+    const { createOutboxPostHandler } = require('../lib/activitypub-service-with-delivery-strategy.mts');
     const visible = 'https://remote.example/users/bea';
     const blindTo = 'https://remote.example/users/hidden-bto';
     const blindCc = 'https://pod.example/carl';

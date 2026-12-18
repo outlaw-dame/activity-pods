@@ -296,3 +296,73 @@ test('switched off, it wraps nothing', () => {
   const next = jest.fn();
   expect(middleware.localAction(next, { name: 'ldp.resource.create' })).toBe(next);
 });
+
+describe('serving a conversation collection that exists', () => {
+  const service = {
+    getUriFromSlugParts(slugParts, username) {
+      return `https://pods.example/${username}/${slugParts.join('/')}`;
+    }
+  };
+  const CONTEXT = `${POST}/context`;
+  const served = () => ({
+    '@context': 'https://www.w3.org/ns/activitystreams',
+    id: CONTEXT,
+    type: 'OrderedCollection',
+    orderedItems: [POST, 'https://remote.example/notes/9']
+  });
+
+  function ctxWith(rows, slug = 'data/notes/1/context') {
+    return {
+      params: { username: 'alice', slugParts: slug.split('/') },
+      meta: { webId: 'anon', headers: { accept: 'application/activity+json' } },
+      call: jest.fn(async (action, params) => {
+        expect(action).toBe('triplestore.query');
+        expect(params.dataset).toBe('alice');
+        return rows;
+      })
+    };
+  }
+
+  for (const enabled of [true, false]) {
+    test(`shows the owner and the history FEP-7888 and FEP-f228 ask for (lazy ${enabled ? 'on' : 'off'})`, async () => {
+      const middleware = LazyPostCollectionsMiddleware({ baseUrl: BASE, enabled });
+      const handler = middleware.localAction(async () => served(), { name: 'ldp.api.get', service });
+      const result = await handler(
+        ctxWith([{ owner: { value: ALICE }, history: { value: `${CONTEXT}/history` } }])
+      );
+      expect(result).toMatchObject({ attributedTo: ALICE, contextHistory: `${CONTEXT}/history` });
+      expect(result['@context']).toEqual([
+        'https://www.w3.org/ns/activitystreams',
+        { contextHistory: { '@id': F228_CONTEXT_HISTORY, '@type': '@id' } }
+      ]);
+      expect(result.orderedItems).toHaveLength(2);
+    });
+  }
+
+  test("falls back to the top-level post's author when the owner wasn't stored", async () => {
+    const handler = handlerFor('ldp.api.get', async () => served(), { service });
+    const result = await handler(ctxWith([{ author: { value: ALICE } }]));
+    expect(result.attributedTo).toBe(ALICE);
+    expect(result.contextHistory).toBe(`${CONTEXT}/history`);
+  });
+
+  test('leaves a replies collection, a page and a value it cannot use alone', async () => {
+    const replies = { id: `${POST}/replies`, type: 'OrderedCollection', orderedItems: [] };
+    const ctx = ctxWith([]);
+    expect(await handlerFor('ldp.api.get', async () => replies, { service })(ctx)).toEqual(replies);
+    const page = { id: `${CONTEXT}?afterEq=x`, type: 'OrderedCollectionPage', orderedItems: [] };
+    expect(await handlerFor('ldp.api.get', async () => page, { service })(ctxWith([]))).toEqual(page);
+    const odd = await handlerFor('ldp.api.get', async () => served(), { service })(
+      ctxWith([{ owner: { value: `${ALICE}> } ; DROP ALL ; <x` } }])
+    );
+    expect(odd.attributedTo).toBeUndefined();
+    expect(ctx.call).not.toHaveBeenCalled();
+  });
+
+  test('a store error leaves the collection as SemApps served it', async () => {
+    const ctx = ctxWith([]);
+    ctx.call.mockRejectedValueOnce(new Error('store down'));
+    const result = await handlerFor('ldp.api.get', async () => served(), { service })(ctx);
+    expect(result).toEqual(served());
+  });
+});

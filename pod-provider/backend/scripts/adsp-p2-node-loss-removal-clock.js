@@ -3,7 +3,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { ServiceBroker } = require('moleculer');
-const RdfJSONSerializer = require('../RdfJSONSerializer');
+const { RdfJSONSerializer } = require('../RdfJSONSerializer.mts');
 const {
   DEFAULT_DISTRIBUTED_HEARTBEAT_INTERVAL,
   DEFAULT_DISTRIBUTED_HEARTBEAT_TIMEOUT

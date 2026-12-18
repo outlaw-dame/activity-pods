@@ -29,6 +29,8 @@ const NOTE_LIKE_TYPES = new Set<unknown>(['Note', 'Article', 'Page', 'Question']
 const SUPPORTED_ACTIVITY_TYPES = new Set(['Create', 'Update', 'Delete', 'Like', 'Add', 'Remove']);
 const RECEIVED_ACTIVITY_TYPES = new Set(['Create', 'Update', 'Delete']);
 const SAFE_IRI = /^https?:\/\/[^\s<>"{}|\\^`]+$/;
+/** How many posts up a received reply's chain is followed to find its conversation. */
+const MAX_ANCESTOR_HOPS = 8;
 
 /** An activity, an object or a collection, as the handler and the methods read them (JSON-LD). */
 type LdObject = Record<string, unknown>;
@@ -109,6 +111,8 @@ interface ConversationContextServiceThis {
   addCollectionItem: (ctx: ConversationContext, input: CollectionItemInput) => Promise<void>;
   registrationOptions: (options: CollectionOptions) => CollectionOptions;
   recordInConversation: (ctx: ConversationContext, input: RecordInput) => Promise<void>;
+  recordInConversationNow: (ctx: ConversationContext, input: RecordInput) => Promise<void>;
+  conversationLocks?: Map<string, Promise<void>>;
   collectionExists: (ctx: ConversationContext, collectionUri: string, dataset: string) => Promise<boolean>;
   collectionIncludes: (
     ctx: ConversationContext,
@@ -122,6 +126,11 @@ interface ConversationContextServiceThis {
     ctx: ConversationContext,
     input: { object: LdObject; recipientUri: string; dataset: string }
   ) => Promise<string | null>;
+  rootFromAncestors: (
+    ctx: ConversationContext,
+    input: { parentUri: string; recipientUri: string; dataset: string }
+  ) => Promise<string | null>;
+  fetchAncestor: (ctx: ConversationContext, uri: string, recipientUri: string, dataset: string) => Promise<LdObject | null>;
   isReplyAllowed: (ctx: ConversationContext, activity: LdObject, senderUri: string) => Promise<boolean>;
   isSameAuthority: (uri: string, actorUri: string) => boolean;
   removeFromConversations: (
@@ -324,7 +333,29 @@ export const ActivityPubConversationContextService = {
      * the collections first when they don't exist yet and `materialize` is set; otherwise leaves
      * a conversation that doesn't exist yet alone (lazy mode: nothing to record).
      */
-    async recordInConversation(
+    async recordInConversation(this: ConversationContextServiceThis, ctx: ConversationContext, input: RecordInput) {
+      // One conversation at a time per Pod: a server may deliver the same reply to a shared inbox and to a
+      // personal one within milliseconds (WAFRN does), and two first replies racing to make the collections
+      // left one of them adding to a history collection that the other had not made yet.
+      const locks = (this.conversationLocks ??= new Map<string, Promise<void>>());
+      const key = `${input.dataset}\u0000${input.rootObjectUri}`;
+      const previous = locks.get(key) ?? Promise.resolve();
+      let release: (() => void) | undefined;
+      const current = new Promise<void>(resolve => {
+        release = resolve;
+      });
+      const tail = previous.then(() => current);
+      locks.set(key, tail);
+      await previous;
+      try {
+        await this.recordInConversationNow(ctx, input);
+      } finally {
+        release?.();
+        if (locks.get(key) === tail) locks.delete(key);
+      }
+    },
+
+    async recordInConversationNow(
       this: ConversationContextServiceThis,
       ctx: ConversationContext,
       { rootObjectUri, ownerUri, dataset, itemUri, activityUri, isRootPost, materialize }: RecordInput
@@ -338,6 +369,10 @@ export const ActivityPubConversationContextService = {
           if (!materialize) return;
           await this.ensureConversationCollections(ctx, rootObjectUri, ownerUri, dataset);
           created = true;
+        } else if (activityUri && !(await this.collectionExists(ctx, historyCollectionUri, dataset))) {
+          // A conversation left without its history (an earlier attempt stopped halfway) gets it now.
+          await this.ensureConversationCollections(ctx, rootObjectUri, ownerUri, dataset);
+          await this.attachHistoryPointer(ctx, { contextCollectionUri, historyCollectionUri, dataset });
         }
       } else {
         await this.ensureConversationCollections(ctx, rootObjectUri, ownerUri, dataset);
@@ -502,8 +537,65 @@ export const ActivityPubConversationContextService = {
       }
 
       const claimedRoot = this.deriveRootFromContextCollection(this.extractContextCollectionUri(object));
-      if (!claimedRoot || !this.isInActorPod(claimedRoot, recipientUri)) return null;
-      return (await this.collectionIncludes(ctx, `${claimedRoot}/context`, parentUri, dataset)) ? claimedRoot : null;
+      if (
+        claimedRoot &&
+        this.isInActorPod(claimedRoot, recipientUri) &&
+        (await this.collectionIncludes(ctx, `${claimedRoot}/context`, parentUri, dataset))
+      ) {
+        return claimedRoot;
+      }
+      // Servers that keep a context of their own (Mastodon) don't name ours on a reply to a
+      // reply: follow the reply chain up, reading each post from its own server.
+      return this.rootFromAncestors(ctx, { parentUri, recipientUri, dataset });
+    },
+
+    /**
+     * The root in the recipient's Pod that a remote parent leads to, following inReplyTo from
+     * each post's own server (never a copy someone sent), for at most MAX_ANCESTOR_HOPS posts.
+     */
+    async rootFromAncestors(
+      this: ConversationContextServiceThis,
+      ctx: ConversationContext,
+      { parentUri, recipientUri, dataset }: { parentUri: string; recipientUri: string; dataset: string }
+    ) {
+      const seen = new Set<string>();
+      let current = parentUri;
+      for (let hop = 0; hop < MAX_ANCESTOR_HOPS; hop += 1) {
+        if (seen.has(current)) return null;
+        seen.add(current);
+        if (this.isInActorPod(current, recipientUri)) {
+          const post = await this.loadResource(ctx, current, dataset).catch(() => null);
+          if (!post || !this.isNoteLikeObject(post)) return null;
+          if (!this.extractInReplyToUri(post)) return current;
+          const root = this.deriveRootFromContextCollection(this.extractContextCollectionUri(post));
+          return root && this.isInActorPod(root, recipientUri) ? root : null;
+        }
+        const ancestor = await this.fetchAncestor(ctx, current, recipientUri, dataset).catch(() => null);
+        if (!ancestor || !this.isNoteLikeObject(ancestor) || this.getObjectUri(ancestor) !== current) return null;
+        const next = this.extractInReplyToUri(ancestor);
+        if (!next || !SAFE_IRI.test(next)) return null;
+        current = next;
+      }
+      return null;
+    },
+
+    /** A post read from where it lives: its Pod on this provider, otherwise its server, signed as the recipient. */
+    async fetchAncestor(
+      this: ConversationContextServiceThis,
+      ctx: ConversationContext,
+      uri: string,
+      recipientUri: string,
+      dataset: string
+    ) {
+      const podDataset = this.datasetFor(uri, '');
+      if (podDataset) return (await this.loadResource(ctx, uri, podDataset)) || null;
+      return (
+        (await ctx.call<LdObject | null | undefined>(
+          'ldp.remote.get',
+          { resourceUri: uri, accept: MIME_TYPES.JSON, webId: recipientUri, strategy: 'networkOnly' },
+          { meta: { webId: recipientUri, dataset } }
+        )) || null
+      );
     },
 
     /** Whether the parent's reply policy lets this reply in (the precheck remote replies already get). */

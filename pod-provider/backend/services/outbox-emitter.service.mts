@@ -1,7 +1,6 @@
 /**
  * ActivityPods Outbox Event Emitter Service
  */
-import { createRequire } from 'node:module';
 import { ulid } from 'ulid';
 import { retryWithBackoff } from '../utils/backoff.mts';
 import { validateDeliveryPlanV1 } from '../utils/activitypub-delivery-plan.mts';
@@ -9,6 +8,7 @@ import type { DeliveryPlanV1, DeliveryVisibility } from '../utils/activitypub-de
 import { resolvePublicSearchConsent } from '../utils/search-consent.mts';
 import type { PublicSearchConsent } from '../utils/search-consent.mts';
 import { extractHashtagsFromText } from '../utils/hashtags.mts';
+import { resolvePhase6ObservationConfig } from '../lib/activitypub-phase6-observation-config.mts';
 
 /** The observation settings, as resolvePhase6ObservationConfig answers them. */
 interface ObservationConfig {
@@ -18,12 +18,6 @@ interface ObservationConfig {
   observationWebhookRetries: number;
   observationWebhookTimeoutMs: number;
 }
-
-const require = createRequire(import.meta.url);
-// lib/activitypub-phase6-observation-config.js is still CommonJS.
-const { resolvePhase6ObservationConfig } = require('../lib/activitypub-phase6-observation-config.js') as {
-  resolvePhase6ObservationConfig: (input: Record<string, unknown>) => ObservationConfig;
-};
 
 const observationConfig = resolvePhase6ObservationConfig({
   remoteDeliveryMode: process.env.SEMAPPS_ACTIVITYPUB_REMOTE_DELIVERY_MODE || 'native',
@@ -35,7 +29,7 @@ const observationConfig = resolvePhase6ObservationConfig({
   sidecarToken: process.env.SIDECAR_TOKEN || (process.env.NODE_ENV === 'test' ? 'apdm-test-sidecar-token' : ''),
   observationWebhookRetries: process.env.OBSERVATION_WEBHOOK_RETRIES,
   observationWebhookTimeoutMs: process.env.OBSERVATION_WEBHOOK_TIMEOUT_MS
-});
+}) as ObservationConfig;
 
 /** An activity or object, as the handlers and the methods read them (JSON-LD). */
 type Activity = Record<string, unknown> & {

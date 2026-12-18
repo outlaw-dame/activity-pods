@@ -22,8 +22,10 @@ import {
   assertAuthorizedPlcTombstone,
   assertAuthorizedPlcUpdate,
   assertCommitForBinding,
+  buildServiceAuthSigningInput,
   decodeCanonicalBase64,
-  PLC_UPDATE_TRANSITIONS
+  PLC_UPDATE_TRANSITIONS,
+  serviceAuthAudiences
 } from '../lib/atproto-signing-policy.mts';
 import type { PlcUpdateTransition } from '../lib/atproto-signing-policy.mts';
 import { validatePlcAuditLog } from '../lib/atproto-plc-log.mts';
@@ -870,6 +872,80 @@ export const SigningService = {
           algorithm: 'k256',
           signedAt: new Date().toISOString()
         };
+      }
+    },
+
+    signAtprotoServiceAuth: {
+      rest: {
+        method: 'POST',
+        path: '/api/internal/atproto/service-auth-sign'
+      },
+      params: {
+        canonicalAccountId: { type: 'string', min: 1 },
+        did: { type: 'string', min: 1 },
+        aud: { type: 'string', min: 1, max: 300 },
+        lxm: { type: 'string', min: 1, max: 200 }
+      },
+
+      /**
+       * A 60-second inter-service token for one chat.bsky method at one
+       * allowlisted service, signed with the account's ATProto key, for the
+       * PDS's atproto-proxy. The signer builds the token itself.
+       */
+      async handler(
+        this: SigningThis,
+        ctx: SigningContext<{ canonicalAccountId: string; did: string; aud: string; lxm: string }>
+      ) {
+        this._auth(ctx);
+
+        const { canonicalAccountId, did, aud, lxm } = ctx.params;
+        const binding = await this._requireManagedBinding(ctx, canonicalAccountId, 'active');
+        if (!binding.atprotoDid || did !== binding.atprotoDid) {
+          throw new MoleculerError('Caller DID does not match bound DID', 400, 'INVALID_INPUT', {
+            supplied: did,
+            bound: binding.atprotoDid || null
+          });
+        }
+        if (!binding.atSigningKeyRef) {
+          throw new MoleculerError('atSigningKeyRef not set — AT keys not yet provisioned', 422, 'KEY_UNAVAILABLE', {
+            canonicalAccountId
+          });
+        }
+
+        const { signingInput, exp } = buildServiceAuthSigningInput({
+          iss: binding.atprotoDid,
+          aud,
+          lxm,
+          nowSeconds: Math.floor(Date.now() / 1000),
+          jti: crypto.randomBytes(16).toString('hex'),
+          audiences: serviceAuthAudiences()
+        });
+
+        let keyPair: AtprotoKeyPair | null | undefined;
+        try {
+          keyPair = await ctx.call('keys.getAtprotoKeyPair', { keyRef: binding.atSigningKeyRef });
+        } catch (e) {
+          throw new MoleculerError('AT key lookup failed', 500, 'KEY_UNAVAILABLE', {
+            message: (e as Error | null | undefined)?.message
+          });
+        }
+        const privateKeyPem = keyPair?.privateKeyPem || keyPair?.privateKey;
+        if (!privateKeyPem) {
+          throw new MoleculerError('AT private key not available', 500, 'KEY_UNAVAILABLE', {
+            keyRef: binding.atSigningKeyRef
+          });
+        }
+
+        let signature: string;
+        try {
+          signature = signSecp256k1(privateKeyPem, Buffer.from(signingInput, 'utf8'));
+        } catch (e) {
+          throw new MoleculerError('Service token signing failed', 500, 'SIGNING_FAILED', {
+            message: (e as Error | null | undefined)?.message
+          });
+        }
+
+        return { token: `${signingInput}.${signature}`, exp };
       }
     },
 

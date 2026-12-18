@@ -413,7 +413,7 @@ const ActivityPubMlsService = {
       if (!(await this.collectionExists(ctx, actorUri, kind))) return { items: [], next: null };
       const cursor = rawCursor ? decodeCursor(rawCursor) : null;
       if (rawCursor && !cursor) throw Object.assign(new Error('Invalid cursor'), { code: 400, type: 'INVALID_CURSOR' });
-      const rows = await ctx.call<Array<Record<string, { value: string }>>>('triplestore.query', {
+      const rows = await ctx.call<Record<string, { value: string }>[]>('triplestore.query', {
         query: pageQuery(this.collectionUri(actorUri, kind), limit, cursor),
         accept: MIME_TYPES.JSON,
         dataset: getDatasetFromUri(actorUri),

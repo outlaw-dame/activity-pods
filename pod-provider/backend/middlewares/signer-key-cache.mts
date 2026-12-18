@@ -44,11 +44,21 @@ function ttl() {
 
 const cacheKey = (webId: string, keyType: unknown) => `${typeof keyType === 'string' ? keyType : ''}\u0000${webId}`;
 
-/** The keyId of a request's Signature (or `Authorization: Signature`) header, if it has one. */
+/**
+ * The keyId of a request's signature, if it has one: the keyId of a draft-cavage Signature (or
+ * `Authorization: Signature`) header, or the keyid parameter of an RFC 9421 Signature-Input header.
+ */
 export function signatureKeyId(headers: unknown): string | null {
   if (!headers || typeof headers !== 'object') return null;
   const record = headers as Record<string, unknown>;
-  for (const name of Object.keys(record)) {
+  const names = Object.keys(record);
+  const signatureInput = names.find(name => name.toLowerCase() === 'signature-input');
+  if (signatureInput) {
+    const value = record[signatureInput];
+    const match = typeof value === 'string' ? /;\s*keyid="([^"\\]+)"/u.exec(value) : null;
+    return match?.[1] ?? null;
+  }
+  for (const name of names) {
     const lower = name.toLowerCase();
     if (lower !== 'signature' && lower !== 'authorization') continue;
     const value = record[name];

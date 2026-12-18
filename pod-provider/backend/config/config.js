@@ -100,6 +100,11 @@ module.exports = {
   APDM_FANOUT_CALL_PATH_PROFILE_ENABLED: process.env.SEMAPPS_APDM_FANOUT_CALL_PATH_PROFILE_ENABLED === 'true',
   APDM_FANOUT_CALL_PATH_PROFILE_OUTPUT:
     process.env.SEMAPPS_APDM_FANOUT_CALL_PATH_PROFILE_OUTPUT || './apdm-fanout-call-path-profile.jsonl',
+  // Comma-separated extra root actions for the call-path profile (measurement only).
+  APDM_FANOUT_CALL_PATH_PROFILE_ROOTS: (process.env.SEMAPPS_APDM_FANOUT_CALL_PATH_PROFILE_ROOTS || '')
+    .split(',')
+    .map(name => name.trim())
+    .filter(Boolean),
   APDM_FANOUT_CALL_PATH_PROFILE_VARIANT: process.env.SEMAPPS_APDM_FANOUT_CALL_PATH_PROFILE_VARIANT || '',
   // The durable APDM handoff is intentionally isolated from the legacy
   // SIDECAR_WEBHOOK_URL. That older setting may point at the sidecar origin

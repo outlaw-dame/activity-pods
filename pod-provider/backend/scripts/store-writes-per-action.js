@@ -30,8 +30,28 @@ const ACTIONS = [
   'quote',
   'quote-request',
   'mention',
-  'dm'
+  'dm',
+  'post-emoji',
+  'emoji-react',
+  'unboost',
+  'edit',
+  'delete',
+  'poll',
+  'vote',
+  'block',
+  'unblock',
+  'mute',
+  'unmute',
+  'hashtag-follow'
 ];
+// Actions that go through the settings API (as the app's block, mute and hashtag-follow buttons do), not the outbox.
+const SETTINGS_ACTIONS = new Set(['block', 'unblock', 'mute', 'unmute', 'hashtag-follow']);
+// A custom emoji as Mastodon and Misskey send it: a :shortcode: in the text and an Emoji tag with its image.
+const CUSTOM_EMOJI = {
+  type: 'Emoji',
+  name: ':storewrites:',
+  icon: { type: 'Image', mediaType: 'image/png', url: 'https://example.org/emoji/storewrites.png' }
+};
 // FEP-044f quote property and QuoteRequest, as full IRIs so they survive whatever context the outbox applies.
 const FEP044F = 'https://w3id.org/fep/044f#';
 // Recipients that follow the sender in the follow/unfollow samples: past every follower set the posts use.
@@ -128,6 +148,14 @@ async function post(broker, actor, activity, requestID) {
   return result;
 }
 
+async function settingsCall(broker, actor, action, params, requestID) {
+  return broker.call(`user-settings-api.${action}`, params, {
+    meta: { webId: actor.webId, dataset: actor.username },
+    requestID,
+    timeout: RECORD_TIMEOUT_MS
+  });
+}
+
 async function waitForRecord(profilePath, requestId) {
   const deadline = Date.now() + RECORD_TIMEOUT_MS;
   while (Date.now() < deadline) {
@@ -213,7 +241,8 @@ async function measureOne(broker, profilePath, label, actor, activity, datasets)
   const startedAt = Date.now();
   let result;
   try {
-    result = await post(broker, actor, activity, requestId);
+    result =
+      typeof activity === 'function' ? await activity(requestId) : await post(broker, actor, activity, requestId);
   } catch (error) {
     // Keep measuring the other samples and actions; the report counts failures per action.
     return { label, requestId, error: String(error && error.message ? error.message : error).slice(0, 400) };
@@ -232,7 +261,7 @@ async function measureOne(broker, profilePath, label, actor, activity, datasets)
       defaultGraph: after.defaultGraph - before.defaultGraph,
       namedGraphs: after.namedGraphs - before.namedGraphs
     },
-    activityId: result.id
+    activityId: result?.id || result?.data?.id
   };
 }
 
@@ -256,7 +285,9 @@ async function run({ manifestPath, action, samples, profilePath, resultPath, tra
     if (action.startsWith('post-')) {
       // post-hashtag: a hashtag in the text only, as a person types it; the backend adds the Hashtag tag itself.
       const hashtag = action === 'post-hashtag';
-      const n = hashtag ? 0 : Number(action.slice(5));
+      // post-emoji: a custom emoji in the text, with its Emoji tag.
+      const emoji = action === 'post-emoji';
+      const n = hashtag || emoji ? 0 : Number(action.slice(5));
       const followers = recipients.slice(0, n);
       const followersUri = await setFollowers(broker, sender, followers);
       const datasets = [sender.username, ...followers.map(r => r.username)];
@@ -271,14 +302,48 @@ async function run({ manifestPath, action, samples, profilePath, resultPath, tra
               type: 'Create',
               to: [AS_PUBLIC],
               cc: [followersUri],
-              object: {
-                type: 'Note',
-                content: hashtag ? `Writes per action ${i} #storewrites` : `Writes per action ${action} ${i}`
-              }
+              object: emoji
+                ? { type: 'Note', content: `Writes per action ${i} :storewrites:`, tag: [CUSTOM_EMOJI] }
+                : {
+                    type: 'Note',
+                    content: hashtag ? `Writes per action ${i} #storewrites` : `Writes per action ${action} ${i}`
+                  }
             },
             datasets
           )
         );
+      }
+    } else if (SETTINGS_ACTIONS.has(action)) {
+      // Each sample by a different recipient, about the sender: a block, a mute, or a hashtag follow.
+      for (let i = 0; i < samples; i += 1) {
+        // Each settings action uses its own recipients, after the follow ones, so one action's block or mute
+        // is not still in place for the next.
+        const who = recipients[FOLLOW_INDEX_START + samples * (1 + [...SETTINGS_ACTIONS].indexOf(action)) + i];
+        if (!who) throw new Error(`Provision more recipients for ${samples} samples of ${action}`);
+        const datasets = [sender.username, who.username];
+        const container = action.endsWith('block') ? 'blocks' : 'mutes';
+        const entry = { subjectCanonicalId: sender.webId, subjectProtocol: 'ap' };
+        let call;
+        if (action === 'hashtag-follow') {
+          call = requestId =>
+            settingsCall(broker, who, 'followHashtag', { data: { tag: `storewrites${i}` } }, requestId);
+        } else if (action === 'block' || action === 'mute') {
+          call = requestId => settingsCall(broker, who, 'create', { container, data: entry }, requestId);
+        } else {
+          // Setup (not measured): the block or mute this removes.
+          const created = await settingsCall(
+            broker,
+            who,
+            'create',
+            { container, data: entry },
+            `spa-setup-${action}-${i}-${Date.now()}`
+          );
+          const resourceUri = created?.data?.id || created?.data?.['@id'];
+          if (!resourceUri) throw new Error(`${container} entry has no id: ${JSON.stringify(created).slice(0, 200)}`);
+          await sleep(SETTLE_MS);
+          call = requestId => settingsCall(broker, who, 'remove', { resourceUri }, requestId);
+        }
+        out.samples.push(await measureOne(broker, profilePath, `${action}-${i}`, who, call, datasets));
       }
     } else if (action === 'follow' || action === 'unfollow') {
       const datasets = actorIndex => [sender.username, recipients[actorIndex].username];
@@ -322,7 +387,22 @@ async function run({ manifestPath, action, samples, profilePath, resultPath, tra
         const note = await post(
           broker,
           sender,
-          { type: 'Create', to: [AS_PUBLIC], object: { type: 'Note', content: `Target ${action} ${i}` } },
+          {
+            type: 'Create',
+            to: [AS_PUBLIC],
+            object:
+              action === 'vote'
+                ? {
+                    type: 'Question',
+                    content: `Poll ${i}`,
+                    oneOf: [
+                      { type: 'Note', name: 'Yes' },
+                      { type: 'Note', name: 'No' }
+                    ],
+                    endTime: new Date(Date.now() + 86_400_000).toISOString()
+                  }
+                : { type: 'Note', content: `Target ${action} ${i}` }
+          },
           `spa-setup-note-${i}-${Date.now()}`
         );
         const noteId = typeof note.object === 'string' ? note.object : note.object?.id;
@@ -371,6 +451,56 @@ async function run({ manifestPath, action, samples, profilePath, resultPath, tra
             object: { type: 'Note', content: `@${sender.username} direct ${i}`, to: [sender.webId], tag: [mention] }
           };
         }
+        // The author edits or deletes their own post.
+        let by = actor;
+        if (action === 'edit') {
+          by = sender;
+          activity = {
+            type: 'Update',
+            to: [AS_PUBLIC],
+            object: { id: noteId, type: 'Note', content: `Edited ${i}`, to: [AS_PUBLIC] }
+          };
+        }
+        if (action === 'delete') {
+          by = sender;
+          activity = { type: 'Delete', to: [AS_PUBLIC], object: noteId };
+        }
+        if (action === 'emoji-react') {
+          activity = { type: 'EmojiReact', object: noteId, content: '🔥', to: [sender.webId] };
+        }
+        if (action === 'poll') {
+          activity = {
+            type: 'Create',
+            to: [AS_PUBLIC],
+            cc: [actorFollowers],
+            object: {
+              type: 'Question',
+              content: `Poll ${i}`,
+              oneOf: [
+                { type: 'Note', name: 'Yes' },
+                { type: 'Note', name: 'No' }
+              ],
+              endTime: new Date(Date.now() + 86_400_000).toISOString()
+            }
+          };
+        }
+        if (action === 'vote') {
+          activity = {
+            type: 'Create',
+            to: [sender.webId],
+            object: { type: 'Note', name: 'Yes', inReplyTo: noteId, to: [sender.webId] }
+          };
+        }
+        if (action === 'unboost') {
+          const boost = await post(
+            broker,
+            actor,
+            { type: 'Announce', object: noteId, to: [AS_PUBLIC], cc: [sender.webId, actorFollowers] },
+            `spa-setup-boost-${i}-${Date.now()}`
+          );
+          await sleep(SETTLE_MS);
+          activity = { type: 'Undo', object: boost.id, to: [AS_PUBLIC], cc: [sender.webId, actorFollowers] };
+        }
         if (action === 'unlike') {
           const like = await post(
             broker,
@@ -381,7 +511,7 @@ async function run({ manifestPath, action, samples, profilePath, resultPath, tra
           await sleep(SETTLE_MS);
           activity = { type: 'Undo', object: like.id, to: [sender.webId] };
         }
-        out.samples.push(await measureOne(broker, profilePath, `${action}-${i}`, actor, activity, datasets));
+        out.samples.push(await measureOne(broker, profilePath, `${action}-${i}`, by, activity, datasets));
         if (action === 'reply' && i === samples - 1) out.threadCheck = await threadCheck(broker, sender, noteId);
       }
     }

@@ -67,6 +67,7 @@ jobs:
       APDM_P8_PROVISION_CONCURRENCY: '1'
       APDM_FANOUT_PROFILE_ENABLED: 'true'
       APDM_FANOUT_VARIANT: 'defaults'
+      APDM_FANOUT_PROFILE_ROOTS: 'user-settings-api.create,user-settings-api.remove,user-settings-api.followHashtag'
     steps:
       - uses: actions/checkout@v4
 

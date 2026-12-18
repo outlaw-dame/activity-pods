@@ -76,7 +76,8 @@ const LITERAL_AFTER = `            case 'Literal':
                         return \`'''\${apdmEscape(node.value, "'")}'''\`;
                     if (node.datatype.value === 'http://www.w3.org/1999/02/22-rdf-syntax-ns#langString')
                         return \`'''\${apdmEscape(node.value, "'")}'''@\${node.language}\`;
-                    return \`"\${apdmEscape(node.value, '"')}"^^<\${node.datatype.value}>\`;
+                    // a short "..." string may not hold a raw line break, so those are escaped too
+                    return \`"\${apdmEscape(node.value, '"').replace(/\\n/g, '\\\\n').replace(/\\r/g, '\\\\r')}"^^<\${node.datatype.value}>\`;
                 }
                 if (node.datatype.value === 'http://www.w3.org/2001/XMLSchema#string') {
                     // Use triple quotes SPARQL notation to allow new lines and double quotes

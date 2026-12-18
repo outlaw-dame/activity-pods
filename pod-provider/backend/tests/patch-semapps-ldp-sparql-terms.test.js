@@ -110,6 +110,11 @@ describe('LDP SPARQL terms and literal escaping patch', () => {
       'a typed literal with a double quote',
       literal('a"b', named('http://example.test/dt')),
       '"a\\"b"^^<http://example.test/dt>'
+    ],
+    [
+      'a typed literal with line breaks',
+      literal('a\nb\rc', named('http://example.test/dt')),
+      '"a\\nb\\rc"^^<http://example.test/dt>'
     ]
   ])('escapes %s', (_label, node, expected) => {
     expect(patched().nodeToString(node)).toBe(expected);

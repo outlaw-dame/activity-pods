@@ -82,7 +82,17 @@ export interface PublishedKeyPackage {
 export type ReceiveResult =
   | { kind: 'message'; conversation: string; groupId: string; sender: string; activity: ApObject }
   | { kind: 'joined'; conversation: string; groupId: string; sender: string; members: string[]; followUp: ApObject[] }
-  | { kind: 'updated'; conversation: string; groupId: string; sender: string; members: string[]; removed: boolean }
+  | {
+      kind: 'updated';
+      conversation: string;
+      groupId: string;
+      sender: string;
+      members: string[];
+      /** People this change brought in, and people it took out, so the app can show who did what. */
+      added: string[];
+      left: string[];
+      removed: boolean;
+    }
   | { kind: 'ignored'; reason: string }
   | { kind: 'rejected'; reason: string };
 
@@ -91,6 +101,29 @@ export class MlsClientError extends Error {
     super(message);
     this.name = 'MlsClientError';
   }
+}
+
+/**
+ * Thrown by send() when the conversation's members are not the people the sender was shown, for example because
+ * another member added someone since. Nothing was encrypted or sent.
+ */
+export class MlsMembersChangedError extends MlsClientError {
+  readonly added: string[];
+  readonly left: string[];
+  readonly members: string[];
+  constructor(members: string[], added: string[], left: string[]) {
+    super('the people in this conversation changed: show them to the sender before sending');
+    this.name = 'MlsMembersChangedError';
+    this.members = members;
+    this.added = added;
+    this.left = left;
+  }
+}
+
+function diffMembers(before: Iterable<string>, after: Iterable<string>): { added: string[]; left: string[] } {
+  const a = new Set(before);
+  const b = new Set(after);
+  return { added: [...b].filter(m => !a.has(m)).sort(), left: [...a].filter(m => !b.has(m)).sort() };
 }
 
 const encoder = new TextEncoder();
@@ -364,11 +397,25 @@ export class MlsClient {
     });
   }
 
-  /** Encrypts an ActivityStreams object or activity (a Note, a Like, a Read...) for everyone in the conversation. */
-  async send(conversation: string, content: ApObject): Promise<ApObject> {
+  /**
+   * Encrypts an ActivityStreams object or activity (a Note, a Like, a Read...) for everyone in the conversation.
+   *
+   * `expectedMembers` is who the sender was shown as being in the conversation (their own actor may be left out).
+   * When the conversation holds anyone else, or lacks anyone listed, nothing is sent and MlsMembersChangedError
+   * says who changed, so a message never reaches a person the sender did not see. Mentions and addressing inside
+   * the content never add anyone: only the conversation's members receive it.
+   */
+  async send(conversation: string, content: ApObject, options: { expectedMembers: string[] }): Promise<ApObject> {
+    if (!options || !Array.isArray(options.expectedMembers)) {
+      throw new MlsClientError('send needs expectedMembers: the people the sender was shown');
+    }
     return this.#store.exclusive(async () => {
       const group = await this.#groupByConversation(conversation);
       const state = this.#load(group);
+      const current = membersOf(state);
+      const expected = new Set([...options.expectedMembers, this.actor]);
+      const { added, left } = diffMembers(expected, current);
+      if (added.length || left.length) throw new MlsMembersChangedError(current, added, left);
       const plaintext = encodePlaintext(this.actor, content);
       const result = await createApplicationMessage(state, plaintext, this.#impl);
       const saved = await this.#save(group.groupId, group.conversation, result.newState);
@@ -507,7 +554,17 @@ export class MlsClient {
     const saved = await this.#save(groupId, group.conversation, result.newState);
     result.consumed.forEach(zeroOutUint8Array);
     const removed = result.newState.groupActiveState.kind === 'removedFromGroup';
-    return { kind: 'updated', conversation: group.conversation, groupId, sender, members: saved.members, removed };
+    const { added, left } = diffMembers(group.members, saved.members);
+    return {
+      kind: 'updated',
+      conversation: group.conversation,
+      groupId,
+      sender,
+      members: saved.members,
+      added,
+      left,
+      removed
+    };
   }
 
   async #receivePublic(
@@ -526,6 +583,16 @@ export class MlsClient {
     const saved = await this.#save(groupId, group.conversation, result.newState);
     result.consumed.forEach(zeroOutUint8Array);
     const removed = result.newState.groupActiveState.kind === 'removedFromGroup';
-    return { kind: 'updated', conversation: group.conversation, groupId, sender, members: saved.members, removed };
+    const { added, left } = diffMembers(group.members, saved.members);
+    return {
+      kind: 'updated',
+      conversation: group.conversation,
+      groupId,
+      sender,
+      members: saved.members,
+      added,
+      left,
+      removed
+    };
   }
 }

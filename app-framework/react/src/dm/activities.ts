@@ -137,12 +137,26 @@ function checkPlaintextIds(value: unknown, depth = 0): void {
 
 /**
  * The plaintext of an application message. Adds a urn:uuid id (and the object's) when missing, sets the actor,
- * and refuses types the spec does not list, web URLs as ids, and an actor other than the sender.
+ * drops any addressing, and refuses types the spec does not list, web URLs as ids, and an actor other than the
+ * sender.
  */
+/** Addressing properties: in a conversation the members are the audience, so plaintext carries none of these. */
+export const ADDRESSING_KEYS = ['to', 'cc', 'bto', 'bcc', 'audience'] as const;
+
+function withoutAddressing(value: ApObject, depth = 0): ApObject {
+  const out: ApObject = { ...value };
+  for (const key of ADDRESSING_KEYS) delete out[key];
+  if (depth < 4 && out.object && typeof out.object === 'object' && !Array.isArray(out.object)) {
+    out.object = withoutAddressing(out.object as ApObject, depth + 1);
+  }
+  return out;
+}
+
 export function encodePlaintext(actor: string, activity: ApObject): Uint8Array {
   const type = typesOf(activity).find(t => PLAINTEXT_TYPES.has(t));
   if (!type) throw new MlsActivityError('plaintext type is not one the spec lists');
-  const out: ApObject = { '@context': AS_CONTEXT, ...activity };
+  // to/cc/bto/bcc/audience are dropped: who receives it is the conversation, never what the content says.
+  const out: ApObject = { '@context': AS_CONTEXT, ...withoutAddressing(activity) };
   if (out.id === undefined) out.id = newUrn();
   const isActivity = !['Note', 'Article', 'Image', 'Audio', 'Video'].includes(type);
   const owner = isActivity ? 'actor' : 'attributedTo';
@@ -179,5 +193,6 @@ export function decodePlaintext(sender: string, bytes: Uint8Array): ApObject {
     if (activity[key] !== undefined && idOf(activity[key]) !== sender)
       throw new MlsActivityError(`${key} is not the sender`);
   }
-  return activity;
+  // A sender's own to/cc must not make the app show an audience other than the conversation's members.
+  return withoutAddressing(activity);
 }

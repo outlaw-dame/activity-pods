@@ -6,12 +6,12 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { MlsClient } from '../src/dm/client.ts';
+import { MlsClient, MlsMembersChangedError } from '../src/dm/client.ts';
 import { MemoryMlsStore } from '../src/dm/store.ts';
 import { fetchKeyPackages } from '../src/dm/keyPackages.ts';
 import { fromApObject, toApObject, AS_PUBLIC } from '../src/dm/codec.ts';
 import { encodePlaintext, decodePlaintext, mlsMessageCreate } from '../src/dm/activities.ts';
-import { BskyChatClient } from '../src/dm/atprotoChat.ts';
+import { BskyChatClient, BskyChatMembersError } from '../src/dm/atprotoChat.ts';
 import { fromBskyConvos, fromMlsGroups, mergeConversations } from '../src/dm/conversations.ts';
 
 const ALICE = 'https://alice.example/users/alice';
@@ -68,7 +68,9 @@ test('Alice starts a conversation with both of Bob’s devices, and messages go 
     );
   }
 
-  const hello = posted(await alice.send(started.conversation, { type: 'Note', content: 'Hello Bob' }));
+  const hello = posted(
+    await alice.send(started.conversation, { type: 'Note', content: 'Hello Bob' }, { expectedMembers: [BOB] })
+  );
   assert.deepEqual(hello.to, [BOB]);
   for (const bob of [bob1, bob2]) {
     const got = await bob.receive(hello);
@@ -82,7 +84,9 @@ test('Alice starts a conversation with both of Bob’s devices, and messages go 
   // Alice reads her own message back from her messages collection
   assert.deepEqual(await alice.receive(hello), { kind: 'ignored', reason: 'sent by this device' });
 
-  const reply = posted(await bob1.send(started.conversation, { type: 'Note', content: 'Hi Alice' }));
+  const reply = posted(
+    await bob1.send(started.conversation, { type: 'Note', content: 'Hi Alice' }, { expectedMembers: [ALICE] })
+  );
   assert.deepEqual(reply.to, [ALICE]);
   const gotReply = await alice.receive(reply);
   assert.equal(gotReply.kind === 'message' && gotReply.activity.content, 'Hi Alice');
@@ -108,7 +112,11 @@ test('one member cannot pass a message off as another member’s', async () => {
   await bob.receive(welcome);
   await carol.receive(welcome);
 
-  const fromCarol = await carol.send(started.conversation, { type: 'Note', content: 'I am Bob' });
+  const fromCarol = await carol.send(
+    started.conversation,
+    { type: 'Note', content: 'I am Bob' },
+    { expectedMembers: [ALICE, BOB] }
+  );
   const forged = posted({ ...fromCarol, actor: BOB, object: { ...(fromCarol.object as object), attributedTo: BOB } });
   assert.deepEqual(await alice.receive(forged), { kind: 'rejected', reason: 'MLS sender is not the activity actor' });
 
@@ -143,11 +151,29 @@ test('adding Carol to a conversation updates Bob and lets Carol read new message
   assert.deepEqual([...(welcome.to as string[])].sort(), [BOB, CAROL]);
   const updated = await bob.receive(commit);
   assert.equal(updated.kind, 'updated');
-  assert.deepEqual(updated.kind === 'updated' && updated.members, [ALICE, BOB, CAROL]);
+  if (updated.kind !== 'updated') return;
+  assert.deepEqual(updated.members, [ALICE, BOB, CAROL]);
+  // Bob is told who brought whom in
+  assert.equal(updated.sender, ALICE);
+  assert.deepEqual(updated.added, [CAROL]);
+  assert.deepEqual(updated.left, []);
+  // and cannot send to the conversation as he last saw it: Carol would get it without his knowing
+  await assert.rejects(
+    bob.send(started.conversation, { type: 'Note', content: 'just us' }, { expectedMembers: [ALICE] }),
+    (err: unknown) => err instanceof MlsMembersChangedError && err.added.join() === CAROL && err.left.length === 0
+  );
   assert.equal((await carol.receive(welcome)).kind, 'joined');
   assert.deepEqual(await bob.receive(welcome), { kind: 'ignored', reason: 'Welcome is for another device' });
 
-  const note = posted(await alice.send(started.conversation, { type: 'Note', content: 'Welcome Carol' }));
+  const note = posted(
+    await alice.send(
+      started.conversation,
+      { type: 'Note', content: 'Welcome Carol' },
+      {
+        expectedMembers: [BOB, CAROL]
+      }
+    )
+  );
   for (const reader of [bob, carol]) {
     const got = await reader.receive(note);
     assert.equal(got.kind === 'message' && got.activity.content, 'Welcome Carol');
@@ -160,7 +186,9 @@ test('MLS objects must be what their type says, and messages are never public', 
   const kp = await publish(bob);
   assert.equal(fromApObject(kp, 'KeyPackage').wireformat, 'mls_key_package');
   assert.throws(() => fromApObject({ ...kp, type: ['Object', 'PrivateMessage'] }), /not PrivateMessage/);
-  assert.throws(() => fromApObject({ ...kp, content: `${kp.content}AAAA` }), /trailing bytes|not an MLS message/);
+  // three zero bytes after the KeyPackage (appending text to the base64 breaks it when the content ends in padding)
+  const withTrailing = Buffer.concat([Buffer.from(kp.content as string, 'base64'), Buffer.alloc(3)]).toString('base64');
+  assert.throws(() => fromApObject({ ...kp, content: withTrailing }), /trailing bytes|not an MLS message/);
   assert.throws(() => fromApObject({ ...kp, mediaType: 'text/plain' }), /mediaType/);
   const message = fromApObject(kp, 'KeyPackage');
   assert.throws(() => mlsMessageCreate(ALICE, message, [AS_PUBLIC]), /never public/);
@@ -211,19 +239,115 @@ test('Bluesky chat calls go to the PDS with the chat service named', async () =>
   const calls: { url: string; init: RequestInit }[] = [];
   const chat = new BskyChatClient({
     service: 'https://pds.example',
+    did: ME,
     fetchImpl: (async (url: string, init: RequestInit) => {
       calls.push({ url, init });
       if (url.includes('sendMessage')) return new Response(JSON.stringify({ message: 'blocked' }), { status: 400 });
+      if (url.includes('getConvo?')) return Response.json({ convo: convo('c1', [ME, BOBDID]) });
       return new Response(JSON.stringify({ convos: [] }), { status: 200 });
     }) as typeof fetch
   });
   assert.deepEqual(await chat.listConvos({ limit: 500 }), { convos: [] });
   assert.equal(calls[0].url, 'https://pds.example/xrpc/chat.bsky.convo.listConvos?limit=100');
   assert.equal((calls[0].init.headers as Record<string, string>)['atproto-proxy'], 'did:web:api.bsky.chat#bsky_chat');
-  await assert.rejects(chat.sendMessage('c1', 'hi'), /blocked/);
-  assert.equal(calls[1].init.method, 'POST');
-  assert.deepEqual(JSON.parse(calls[1].init.body as string), { convoId: 'c1', message: { text: 'hi' } });
-  assert.throws(() => chat.sendMessage('c1', '   '), /1 to 1000/);
+  await assert.rejects(chat.sendMessage('c1', 'hi', { expectedMembers: [BOBDID] }), /blocked/);
+  assert.equal(calls[2].init.method, 'POST');
+  assert.deepEqual(JSON.parse(calls[2].init.body as string), { convoId: 'c1', message: { text: 'hi' } });
+  await assert.rejects(chat.sendMessage('c1', '   ', { expectedMembers: [BOBDID] }), /1 to 1000/);
+});
+
+const ME = 'did:plc:aaaaaaaaaaaaaaaaaaaaaaaa';
+const BOBDID = 'did:plc:bbbbbbbbbbbbbbbbbbbbbbbb';
+const MALLORY = 'did:plc:mmmmmmmmmmmmmmmmmmmmmmmm';
+function convo(id: string, dids: string[]) {
+  return { id, rev: '1', muted: false, unreadCount: 0, members: dids.map(did => ({ did })) };
+}
+
+test('a Bluesky DM reaches only the people the sender named and was shown', async () => {
+  const sent: string[] = [];
+  let members = [ME, BOBDID];
+  const chat = new BskyChatClient({
+    service: 'https://pds.example',
+    did: ME,
+    fetchImpl: (async (url: string) => {
+      if (url.includes('sendMessage')) {
+        sent.push(url);
+        return Response.json({ id: 'm1' });
+      }
+      return Response.json({ convo: convo('c1', members) });
+    }) as typeof fetch
+  });
+  // handles are refused: they can be re-pointed or look like someone else's
+  await assert.rejects(chat.getConvoForMembers(['bob.bsky.social']), /DIDs, not handles/);
+  await assert.rejects(chat.getConvoForMembers(['did:plc:short']), /DIDs, not handles/);
+  assert.equal((await chat.getConvoForMembers([BOBDID])).convo.id, 'c1');
+
+  // the chat service answering with someone else in the conversation is refused
+  members = [ME, BOBDID, MALLORY];
+  await assert.rejects(chat.getConvoForMembers([BOBDID]), BskyChatMembersError);
+  await assert.rejects(chat.sendMessage('c1', 'hi', { expectedMembers: [BOBDID] }), BskyChatMembersError);
+  members = [ME, MALLORY];
+  await assert.rejects(chat.getConvoForMembers([BOBDID]), BskyChatMembersError);
+  assert.equal(sent.length, 0);
+
+  // sending needs the people the sender was shown
+  members = [ME, BOBDID];
+  // @ts-expect-error expectedMembers is required
+  await assert.rejects(chat.sendMessage('c1', 'hi'), /expectedMembers/);
+  await chat.sendMessage('c1', 'hi @mallory.bsky.social', { expectedMembers: [BOBDID] });
+  assert.equal(sent.length, 1);
+  assert.throws(
+    () => new BskyChatClient({ service: 'https://pds.example', did: 'alice.bsky.social', fetchImpl: fetch }),
+    /DID/
+  );
+});
+
+test('a mention or addressing inside an encrypted DM never adds anyone', async () => {
+  const alice = await device(ALICE);
+  const bob = await device(BOB);
+  const started = await alice.startConversation([{ actor: BOB, keyPackages: [await publish(bob)] }]);
+  await bob.receive(posted(started.activities[0]));
+
+  const note = posted(
+    await alice.send(
+      started.conversation,
+      {
+        type: 'Note',
+        content: 'Hi Bob, did @carol see this?',
+        to: [CAROL],
+        cc: [CAROL, AS_PUBLIC],
+        bcc: [CAROL],
+        tag: [{ type: 'Mention', href: CAROL, name: '@carol' }]
+      },
+      { expectedMembers: [BOB] }
+    )
+  );
+  assert.deepEqual(note.to, [BOB]);
+  assert.deepEqual((note.object as { to: string[] }).to, [BOB]);
+  for (const key of ['cc', 'bto', 'bcc', 'audience']) {
+    assert.equal(note[key], undefined);
+    assert.equal((note.object as Record<string, unknown>)[key], undefined);
+  }
+  const got = await bob.receive(note);
+  assert.equal(got.kind, 'message');
+  if (got.kind !== 'message') return;
+  for (const key of ['to', 'cc', 'bto', 'bcc', 'audience']) assert.equal(got.activity[key], undefined);
+  // the mention stays for display, and reached no one
+  assert.deepEqual(got.activity.tag, [{ type: 'Mention', href: CAROL, name: '@carol' }]);
+
+  // a sender naming people who are not in the conversation sends nothing
+  await assert.rejects(
+    alice.send(started.conversation, { type: 'Note', content: 'x' }, { expectedMembers: [BOB, CAROL] }),
+    (err: unknown) => err instanceof MlsMembersChangedError && err.left.join() === CAROL
+  );
+  // @ts-expect-error expectedMembers is required
+  await assert.rejects(alice.send(started.conversation, { type: 'Note', content: 'x' }), /expectedMembers/);
+
+  // addressing a sender put in the plaintext is dropped on reading too
+  const bytes = new TextEncoder().encode(JSON.stringify({ type: 'Note', content: 'x', to: [CAROL], cc: [AS_PUBLIC] }));
+  const read = decodePlaintext(ALICE, bytes);
+  assert.equal(read.to, undefined);
+  assert.equal(read.cc, undefined);
 });
 
 test('both networks share one conversation list, newest first', () => {

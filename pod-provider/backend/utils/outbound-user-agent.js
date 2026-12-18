@@ -1,13 +1,15 @@
 'use strict';
 
-// Node's fetch sends "User-Agent: node" unless told otherwise, and the SemApps fetches for actors, keys
-// and deliveries set no User-Agent. Some servers' front doors refuse that outright: flipboard.social
+// Node's fetch sends "User-Agent: node" and node-fetch, which SemApps uses for its fetches of actors, keys
+// and deliveries, sends "node-fetch/1.0" unless told otherwise; neither names the Pod provider. Some servers' front doors refuse that outright: flipboard.social
 // answered 403 to every fetch of a sender's key, signed or not, so none of its deliveries could be
 // checked. Every outbound fetch from the Pod provider now names itself the way Mastodon does, with the
 // provider's address, unless the caller set its own. ACTIVITYPODS_OUTBOUND_USER_AGENT=off turns it off;
-// any other value replaces the default.
+// any other value replaces the default. scripts/patch-node-fetch-user-agent.js has node-fetch read the
+// value published here under VALUE_KEY.
 
 const MARKER = Symbol.for('activitypods.outboundUserAgent');
+const VALUE_KEY = Symbol.for('activitypods.outboundUserAgent.value');
 
 function defaultUserAgent(env = process.env) {
   let version = '1.0';
@@ -47,11 +49,13 @@ function withUserAgent(fetchImpl, userAgent) {
 }
 
 function installOutboundUserAgent(env = process.env, target = globalThis) {
-  if (typeof target.fetch !== 'function' || target.fetch[MARKER]) return false;
   const userAgent = resolveUserAgent(env);
   if (!userAgent) return false;
+  // Read by the patched node-fetch on each request that sets no User-Agent of its own.
+  target[VALUE_KEY] = userAgent;
+  if (typeof target.fetch !== 'function' || target.fetch[MARKER]) return false;
   target.fetch = withUserAgent(target.fetch.bind(target), userAgent);
   return true;
 }
 
-module.exports = { installOutboundUserAgent, resolveUserAgent, withUserAgent, defaultUserAgent };
+module.exports = { installOutboundUserAgent, resolveUserAgent, withUserAgent, defaultUserAgent, VALUE_KEY };

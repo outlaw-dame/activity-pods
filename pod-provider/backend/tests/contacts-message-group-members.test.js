@@ -10,7 +10,7 @@ jest.mock('@semapps/ldp', () => ({
   ControlledContainerMixin: {}
 }));
 
-const { ContactsMessageService, contactCandidates } = require('../services/contacts/message.mts');
+const { ContactsMessageService, contactCandidates, isDirectMessageTo } = require('../services/contacts/message.mts');
 
 const ALICE = 'https://pod.example/alice';
 const BOB = 'https://pod.example/bob';
@@ -114,5 +114,31 @@ describe('contacts.message: polls are stored with notes', () => {
     expect(called('type-registrations.register')).toHaveLength(2);
     expect(called('triplestore.update')).toHaveLength(0);
     expect(service.logger.warn).toHaveBeenCalled();
+  });
+});
+
+describe('which received notes are emailed as messages', () => {
+  test('a note addressed only to the recipient is a direct message', () => {
+    expect(isDirectMessageTo({ to: [BOB], object: {} }, BOB)).toBe(true);
+  });
+  test('a public note that mentions the recipient in `to` is not', () => {
+    expect(isDirectMessageTo({ to: [PUBLIC, BOB], cc: [`${ALICE}/followers`], object: {} }, BOB)).toBe(false);
+  });
+  test('an unlisted note (public address in `cc`) is not', () => {
+    expect(isDirectMessageTo({ to: [BOB], cc: ['as:Public'], object: {} }, BOB)).toBe(false);
+  });
+  test('a note where the recipient is only in `cc` is not', () => {
+    expect(isDirectMessageTo({ to: [CAROL], cc: [BOB], object: {} }, BOB)).toBe(false);
+  });
+  test('the onReceive handler sends no mail for a public mention', async () => {
+    const ctx = makeCtx();
+    const activity = { to: [PUBLIC, BOB], cc: [`${ALICE}/followers`], object: { id: 'https://pod.example/alice/n/1' } };
+    await ContactsMessageService.activities.createNote.onReceive(ctx, activity, BOB);
+    expect(ctx.called('mail-notifications.notify')).toHaveLength(0);
+  });
+  test('the onReceive handler mails a direct message', async () => {
+    const ctx = makeCtx();
+    await ContactsMessageService.activities.createNote.onReceive(ctx, { to: [BOB], object: { id: 'https://pod.example/alice/n/2' } }, BOB);
+    expect(ctx.called('mail-notifications.notify')).toHaveLength(1);
   });
 });
